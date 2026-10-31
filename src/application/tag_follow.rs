@@ -1,63 +1,74 @@
-//! ファイル操作へのタグ追従（#1319）。
+//! Tag following for file operations (#1319).
 //!
-//! タグの付与先は正規 URL（#1317）なので、実体を動かすとキーが変わる。追従させないと
-//! 「整理したらタグが全部外れた」になり、タグを付ける動機そのものが失われる。
+//! The target of a tag assignment is a canonical URL (#1317), so moving the entity changes the key.
+//! If it did not follow, it would become "I organized and all the tags came off", and the very
+//! motivation for attaching tags would be lost.
 //!
-//! # 実績で確定する
+//! # Settled by the results
 //!
-//! 追従は**投入時に組み、完了時に実績と突き合わせて適用する**（[`TagFollowPlan`]）。投入時に
-//! 確定させられないのは、宛先の名前がワーカー側で決まるから——一意名の解決（`a (2).txt`）も
-//! 部分失敗もそこで起きる。投入した一覧をそのまま信じると、作られなかった宛先へタグが移る
-//! （#1079 / #935 / #1427 と同じ「実績で確定する」型）。
+//! Following is **built at submission and applied at completion after matching against the
+//! results** ([`TagFollowPlan`]). It cannot be settled at submission because the destination's name
+//! is decided on the worker side — resolving a unique name (`a (2).txt`) and partial failure both
+//! happen there. Trusting the submitted list as it is would move a tag to a destination that was
+//! never created (the same "settle by results" pattern as #1079 / #935 / #1427).
 //!
-//! # 逆向きは導出し直さない
+//! # The reverse direction is not derived again
 //!
-//! Undo / Redo の投入経路（`UndoController::submit_reverse` / `submit_forward`）は前向きの
-//! 合流点（`submit_transfer` など）を**通らない**。そこで逆向きの導出をもう一度書くと、
-//! 経路の数だけ取りこぼしが再発する。代わりに、前向きで実際に動かした対を
-//! [`TagKeyChange`] として履歴の 1 段（`HistoryEntry`）へ載せ、Undo は
-//! [`TagKeyChange::revert`] を適用するだけにしてある——逆適用に FS の形の知識が要らない。
+//! The submission routes of Undo / Redo (`UndoController::submit_reverse` / `submit_forward`) **do
+//! not pass** through the forward merge point (`submit_transfer` etc.). Writing the derivation of
+//! the reverse direction once more there would recur missed cases as many times as there are
+//! routes. Instead, the pair actually moved in the forward direction is carried as [`TagKeyChange`]
+//! in one entry of the history (`HistoryEntry`), and Undo only applies [`TagKeyChange::revert`] —
+//! applying the reverse needs no knowledge of the shape of the FS.
 //!
-//! # フォルダーは配下ごと動く
+//! # A folder moves together with what is under it
 //!
-//! フォルダーを 1 つ動かすだけで配下の付与すべてが対象になる。実体を列挙する必要は無く、
-//! 付与表（`tags.toml` の中身＝小さい）を走査して接頭辞で拾えばよい。
+//! Moving just one folder makes all the assignments under it the target. There is no need to
+//! enumerate the entities; it is enough to scan the assignment table (the contents of `tags.toml` =
+//! small) and pick by prefix.
 //!
-//! **フラット ID のクラウド（Google Drive / Box）だけは接頭辞で拾えない**（#2531）。キーは項目
-//! 自身の ID（`gdrive://{id}`）で、子のキーは親のキーの配下にならない。跨 FS 転送のジョブが
-//! 降りながら控えた配下の着地（`TransferUndoInfo::descendant_items`）から、子ごとにキーを組む。
-//! 戻し転送で子が作り直されて ID が変わったときも、同じ材料で新しい ID へ付け替える
-//! （[`descendant_flat_landings`]）。
+//! **Only flat-ID clouds (Google Drive / Box) cannot be picked by prefix** (#2531). The key is the
+//! item's own ID (`gdrive://{id}`), and the key of a child is not under the parent's key. The key
+//! is built per child from the landings of the descendants (`TransferUndoInfo::descendant_items`)
+//! that the cross-FS transfer job recorded as it descended. When a child is recreated by a revert
+//! transfer and the ID changes, it is re-pointed to the new ID with the same material
+//! ([`descendant_flat_landings`]).
 //!
-//! **出所が残った項目は、頂点も配下も移さず写す**（#2543）。移動でも、変換して書き出した項目
-//! （Google ドキュメント → `.docx`）と出所の削除で消えなかった項目は出所にまだ実体が在る
-//! （`TransferUndoInfo::retained_sources`。鍵は出所 FS と境界パスの対）。ジョブの「移動」をそのまま `Moved` にすると、残って
-//! いる実体からタグが剥がれて宛先の写しにだけ付く。判定は項目ごと——同じ移動で実際に消えた項目は
-//! 移す（ジョブ全体の `move_source_retained` で倒すと、消えた項目の付与が旧キーの残骸になる）。
+//! **An item whose source remained is copied, moving neither the apex nor what is under it**
+//! (#2543). Even for a move, an item that was converted on export (a Google Doc → `.docx`) and an
+//! item that was not removed by the deletion of the source still have their entity at the source
+//! (`TransferUndoInfo::retained_sources`. The key is a pair of the source FS and the boundary
+//! path). If the job's "move" were made `Moved` as it is, the tag would be stripped from the entity
+//! that remains and attach only to the copy at the destination. The decision is per item — an item
+//! that was actually removed by the same move is moved (deciding by the job-wide
+//! `move_source_retained` would leave the assignment of a removed item as a leftover of the old
+//! key).
 //!
-//! # 展開する転送は配置から出所キーを組み直す
+//! # A transfer that expands rebuilds the source key from the placement
 //!
-//! 降下集約（`Descend::Flatten`、#1984）と引き上げ（`Descend::Lift`、#1439）は
-//! `group_transfer_items` の前で選択項目を配下の子へ展開するので、実績（`outcome`）の `src`
-//! は投入時の一覧（[`TagFollowPlan::Transfer`] の `sources`）に無い。取りこぼすと、引き上げた
-//! 子や畳んだファイルに付いていたタグが旧ロケーションに残ったまま、移動後は見えなくなる
-//! （PR#2070 レビュー）。展開時の配置（[`DescendedPlacement::origin`] と
-//! [`DescendedPlacement::top_src`]）から子の出所キーを組み、投入時の表と結び付ける
-//! （[`descended_source_key`]）。`origin` が `None`（一覧が所在を載せていた場合など、
-//! #2033 の「導けない」）の項目はここでも対象外のまま。
+//! Descent flattening (`Descend::Flatten`, #1984) and lift (`Descend::Lift`, #1439) expand the
+//! selected items into the children under them before `group_transfer_items`, so the `src` of the
+//! results (`outcome`) is not in the list at submission (`sources` of [`TagFollowPlan::Transfer`]).
+//! If missed, the tags attached to a lifted child or a flattened file would remain at the old
+//! location and become invisible after the move (PR#2070 review). The source key of the child is
+//! built from the placement at expansion ([`DescendedPlacement::origin`] and
+//! [`DescendedPlacement::top_src`]) and tied to the table at submission ([`descended_source_key`]).
+//! An item whose `origin` is `None` (for example when the list carried the location, the "cannot be
+//! derived" of #2033) is still out of scope here too.
 //!
-//! 出所が MEGA なら実名は連ねない（#2780）。キーの区間はハンドルで、子の境界パスが既に
-//! ハンドルの連鎖なので、頂点からの相対区間を頂点のキーへ連ねる（フラット ID と同じく
-//! `origin` を見ない）。
+//! If the source is MEGA, the real names are not strung together (#2780). The segments of the key
+//! are handles, and since the boundary path of a child is already a chain of handles, the segments
+//! relative to the apex are strung onto the apex's key (like flat IDs, `origin` is not looked at).
 //!
-//! # 出所キーの鍵は `(出所 FS, 境界パス)`（#2073）
+//! # The key of the source key is `(source FS, boundary path)` (#2073)
 //!
-//! 境界パスだけを鍵にすると、横断集約一覧（`tag://{id}` / `pinned://`）で**別の接続先の同じ
-//! パス**（`sftp://host-a/home/a.txt` と `sftp://host-b/home/a.txt` はどちらも `/home/a.txt`）を
-//! 同時に扱ったときに項目を区別できない。[`TagSourceKeys`] は FS ごとに表を分けて持ち、
-//! 完了実績（`TransferUndoInfo::item_src_fs` / `deleted_src_fs`）が運ぶ出所 FS で引き当てる。
-//! FS の同一性はジョブのグループ分けと同じ [`is_same_filesystem`]（`Arc` の番地。委譲ラッパーは
-//! 剥がす）。
+//! If only the boundary path were the key, items could not be told apart when the cross-cutting
+//! aggregate list (`tag://{id}` / `pinned://`) handles **the same path of different connection
+//! destinations** (`sftp://host-a/home/a.txt` and `sftp://host-b/home/a.txt` are both
+//! `/home/a.txt`) at the same time. [`TagSourceKeys`] keeps a separate table per FS, and looks up
+//! by the source FS that the completion results (`TransferUndoInfo::item_src_fs` /
+//! `deleted_src_fs`) carry. The identity of an FS is the same [`is_same_filesystem`] as the job's
+//! grouping (the address of the `Arc`; delegating wrappers are stripped).
 
 use crate::application::navigator::{
     is_key_at_or_under, names_by_identity, natively_moved_identity_key, rebase_identity_key,
@@ -71,28 +82,30 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// 1 つの操作がタグの付与へ加えた変更 1 件（#1319）。
+/// One change that one operation made to the tag assignments (#1319).
 ///
-/// 履歴の 1 段が**実績として**持つ。Undo は [`revert`](Self::revert) したものを適用する。
+/// One entry of the history holds it **as a result**. Undo applies the one that was
+/// [`revert`](Self::revert)ed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TagKeyChange {
-    /// 付け替え（移動 / リネーム）。出所の付与は消える。
+    /// Re-pointing (move / rename). The source's assignment disappears.
     Moved {
         from: String,
         to: String,
         tags: Vec<TagId>,
     },
-    /// 複写（コピー / 複製）。出所の付与はそのまま残る。
+    /// Copying (copy / duplicate). The source's assignment stays as it is.
     Copied { to: String, tags: Vec<TagId> },
-    /// 消去（恒久削除 / 残骸の掃除）。
+    /// Erasure (permanent deletion / cleanup of leftovers).
     Forgotten { key: String, tags: Vec<TagId> },
 }
 
 impl TagKeyChange {
-    /// この変更を打ち消す変更。
+    /// The change that cancels this change.
     ///
-    /// **全域関数**にしてあるのが要点で、Undo 側は種別ごとの分岐を持たない。動かした対を
-    /// そのまま覚えているので、逆向きのキーを導出し直す必要も無い。
+    /// The point is that it is a **total function**, so the Undo side has no branch per kind. It
+    /// remembers the pair that was moved as it is, so there is no need to derive the reverse key
+    /// again.
     pub fn revert(&self) -> Self {
         match self {
             Self::Moved { from, to, tags } => Self::Moved {
@@ -111,16 +124,19 @@ impl TagKeyChange {
         }
     }
 
-    /// ストアへ適用する。1 つでも付与が変われば `true`（呼び出し側の保存・再描画の判断に使う）。
+    /// Applies to the store. `true` if even one assignment changed (used for the caller's decision
+    /// to save and redraw).
     ///
-    /// 定義から消えたタグは [`TagManager::assign_all`] が黙って飛ばす。操作と Undo の間に
-    /// タグそのものを消した場合で、消えたタグが蘇らないのが正しい。
+    /// A tag that disappeared from the definitions is silently skipped by
+    /// [`TagManager::assign_all`]. This is the case where the tag itself was deleted between the
+    /// operation and Undo, and it is correct that a deleted tag does not revive.
     pub fn apply(&self, store: &TagManager) -> bool {
         match self {
             Self::Moved { from, to, tags } => {
                 let removed = store.unassign_all(from, tags);
-                // 付け替えは「外して付ける」。付ける側だけが効くこともある（出所の付与が
-                // 別経路で先に消えていた場合）ので、変化の有無は両方の OR で見る。
+                // Re-pointing is "remove and attach". Sometimes only the attaching side takes
+                // effect (when the source's assignment had already disappeared by another route),
+                // so the presence of change is judged by the OR of both.
                 store.assign_all(to, tags) || removed
             }
             Self::Copied { to, tags } => store.assign_all(to, tags),
@@ -129,12 +145,12 @@ impl TagKeyChange {
     }
 }
 
-/// 変更列をまとめて適用する。1 件でも変化があれば `true`。
+/// Applies a list of changes together. `true` if even one changed.
 pub fn apply_all(store: &TagManager, changes: &[TagKeyChange]) -> bool {
     changes.iter().fold(false, |acc, c| c.apply(store) | acc)
 }
 
-/// 変更列を打ち消す（Undo）。適用順の逆で戻す。
+/// Cancels a list of changes (Undo). Restores in the reverse of the order applied.
 pub fn revert_all(store: &TagManager, changes: &[TagKeyChange]) -> bool {
     changes
         .iter()
@@ -142,32 +158,39 @@ pub fn revert_all(store: &TagManager, changes: &[TagKeyChange]) -> bool {
         .fold(false, |acc, c| c.revert().apply(store) | acc)
 }
 
-/// 改名した項目 1 件の、計画上の着地と実際の着地（#2353）。名前だけを持つ（親は変わらない）。
+/// The planned landing and the actual landing of one renamed item (#2353). It holds only the name
+/// (the parent does not change).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LandingRename {
-    /// 出発側の名前（Redo なら改名前の名前、Undo なら改名後の名前）。
+    /// The name on the departure side (for Redo the name before the rename, for Undo the name after
+    /// the rename).
     pub depart_name: String,
-    /// 計画上の着地の名前。
+    /// The name of the planned landing.
     pub planned: String,
-    /// 実際の着地の名前（ローカルは衝突回避で `b (2).txt` になりうる）。
+    /// The name of the actual landing (for local, it can become `b (2).txt` by collision
+    /// avoidance).
     pub actual: String,
 }
 
-/// 履歴の 1 段が記録した付け替えを、**着地が計画と違った項目だけ**実名へ直す（#2353）。
+/// Fixes the re-pointing recorded by one entry of the history to the real name, **only for items
+/// whose landing differed from the plan** (#2353).
 ///
-/// リネームの Undo / Redo は記録済みの変更列を当て直すだけで、完了の実績を見ない。戻し・やり直しが
-/// 衝突回避で `a (2).txt` に着地したのに記録どおり `a.txt` へ当てると、**その間に利用者が作った
-/// `a.txt` にタグが付き**、自分のファイルからは外れる。
+/// The Undo / Redo of a rename only re-applies the recorded list of changes and does not look at
+/// the completion results. If the revert or redo landed at `a (2).txt` by collision avoidance but
+/// applied to `a.txt` as recorded, **the tag would be attached to the `a.txt` the user created in
+/// between**, and would come off one's own file.
 ///
-/// `landing_is_to` は、変更の `to` 側が着地か。Redo は記録をそのまま当てるので `true`、Undo は
-/// 打ち消し（`from` へ戻す）なので `false`。
+/// `landing_is_to` is whether the `to` side of the change is the landing. Redo applies the record
+/// as it is so it is `true`, and Undo is a cancellation (returning to `from`) so it is `false`.
 ///
-/// 項目の頂点は**変更の出発キーの祖先（自身を含む）から導く**。頂点自身の変更があるとは限らない
-/// ——付け替えはタグの付いたキーにしか作られないので、フォルダー自身は未タグで配下だけにタグが
-/// ある通常のケースでは、記録に残るのは配下の変更（`…/a/x -> …/b/x`）だけ（PR#2355 レビュー P2）。
-/// 出発キーの祖先 `Dp` のうち「名前が `depart_name`」で、`Dp` を計画上の名前へ改名したキー `Lp` の
-/// 下へ出発キーを付け替えると着地キーに一致するものが頂点。頂点が見つからない（ID ベースで名前から
-/// キーを組めない FS 等）項目は直さない。
+/// The apex of an item is **derived from the ancestors of the change's departure key (including
+/// itself)**. There is not necessarily a change of the apex itself — a re-pointing is made only for
+/// a key that has a tag, so in the normal case where the folder itself is untagged and only what is
+/// under it has tags, what remains in the record is only the changes of what is under it (`…/a/x ->
+/// …/b/x`) (PR#2355 review P2). Among the ancestors `Dp` of the departure key, the one whose "name
+/// is `depart_name`" and for which re-pointing the departure key under the key `Lp` (`Dp` renamed
+/// to the planned name) matches the landing key is the apex. An item whose apex is not found (an FS
+/// where a key cannot be built from a name because it is ID-based, etc.) is not fixed.
 pub fn retarget_landings(
     changes: &[TagKeyChange],
     renames: &[LandingRename],
@@ -178,7 +201,7 @@ pub fn retarget_landings(
         TagKeyChange::Moved { from, to, .. } => Some((to.clone(), from.clone())),
         _ => None,
     };
-    // (計画上の着地の頂点キー, 実際の着地の頂点キー)
+    // (the apex key of the planned landing, the apex key of the actual landing)
     let tops: Vec<(String, String)> = renames
         .iter()
         .filter(|r| r.planned != r.actual)
@@ -204,41 +227,48 @@ pub fn retarget_landings(
     rebase_landing_side(changes, &tops, side)
 }
 
-/// 移動した項目 1 件の、計画上の着地と実際の着地（#2499）。どちらも FS 境界パス。コピーの
-/// やり直しの着地（[`retarget_copy_landings`]。#2514）にも使う。
+/// The planned landing and the actual landing of one moved item (#2499). Both are FS boundary
+/// paths. Also used for the landing of redoing a copy ([`retarget_copy_landings`]. #2514).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MoveLanding {
-    /// 計画上の着地（記録の着く側のパス）。
+    /// The planned landing (the path on the side the record attaches to).
     pub planned: PathBuf,
-    /// 実際の着地（OS の衝突確認で［両方残す］を選ぶと `a (2).txt` になりうる）。
+    /// The actual landing (if the OS collision check's "Keep both" is chosen, it can become `a
+    /// (2).txt`).
     pub actual: PathBuf,
 }
 
-/// 移動の Undo / Redo が記録した付け替えを、**着地が計画と違った項目だけ**実際の着地へ直す
-/// （#2499）。[`retarget_landings`] の移動版。
+/// Fixes the re-pointing recorded by the Undo / Redo of a move to the actual landing, **only for
+/// items whose landing differed from the plan** (#2499). The move version of [`retarget_landings`].
 ///
-/// 移動は親が変わるので、出発側の名前から頂点を導く [`retarget_landings`] は使えない。頂点は
-/// **着地側のキーの祖先（自身を含む）のうち、FS 境界パスが計画上の着地と一致するもの**（物理パスは
-/// 大小文字を畳む）で特定する
-/// ——名前だけで探すと、同じ名前の入れ子（`a\a\f.txt`）や同じ名前の祖先で取り違える。頂点自身に
-/// 変更が無くても（未タグのフォルダーの配下だけにタグがある）、配下のキーの祖先として見つかる。
+/// A move changes the parent, so [`retarget_landings`], which derives the apex from the departure
+/// side's name, cannot be used. The apex is identified as **the one among the ancestors of the
+/// landing-side key (including itself) whose FS boundary path matches the planned landing** (a
+/// physical path folds case) — searching by name alone would mix up nested same names (`a\a\f.txt`)
+/// or ancestors of the same name. Even if the apex itself has no change (only what is under an
+/// untagged folder has tags), it is found as an ancestor of a key under it.
 ///
-/// 直すのは計画と実際の親が同じ（衝突回避の改名）ときだけ。頂点が見つからない項目は直さない
-/// （記録どおり）。
+/// It fixes only when the planned and actual parents are the same (a rename by collision
+/// avoidance). An item whose apex is not found is not fixed (as recorded).
 ///
-/// フラット ID のクラウド（Google Drive / Box）へ戻した項目は別扱い（#2508）。戻し転送は実体を
-/// 作り直すので ID が変わり、キー（＝ID）も変わる。旧 ID のキーへ戻すと、新しい実体には付かず
-/// 旧キーは残骸になる。着地側のキーが計画上の着地の ID と一致したら、実績の ID のキーへ付け替える
-/// （[`relanded_flat_id_key`]）。直せるのは記録の項目自身のキーだけ——フラット ID では配下のキーは
-/// 頂点の配下に無い。展開（降下集約・引き上げ）した移動では子がそれぞれ記録の項目で、自分の着地を
-/// 持つので、子ごとに付け替わる。展開していないフォルダーの配下は、ジョブが控えた配下の着地を
-/// [`descendant_flat_landings`] で `landings` へ足すと子ごとに付け替わる（#2531）。
+/// An item returned to a flat-ID cloud (Google Drive / Box) is treated separately (#2508). A revert
+/// transfer recreates the entity, so the ID changes, and the key (= the ID) changes too. Returning
+/// to the old ID's key would not attach to the new entity and the old key would become a leftover.
+/// If the landing-side key matches the ID of the planned landing, it is re-pointed to the key of
+/// the ID in the results ([`relanded_flat_id_key`]). What can be fixed is only the key of the
+/// recorded item itself — with flat IDs the keys under it are not under the apex. In a move that
+/// expanded (descent aggregation, lift), each child is a recorded item and has its own landing, so
+/// each is re-pointed individually. For what is under a folder that was not expanded, adding the
+/// landings of the descendants the job recorded to `landings` with [`descendant_flat_landings`]
+/// re-points each child (#2531).
 ///
-/// MEGA へ作り直した項目も同じ（#2764）。キーはハンドルの連鎖なので、実績の新しいハンドルの
-/// キーへ付け替える（[`relanded_handle_key`]）。頂点が未タグでも配下のキーの祖先から見つける。
-/// 配下は頂点のキーの配下にあるが、接頭辞の差し替えでは実在しないキーになるので、配下自身の着地
-/// （[`descendant_flat_landings`]）を足す。付け替えは計画上の頂点キーが最も長い着地を選ぶので、
-/// 配下の着地が頂点の接頭辞差し替えに負けない。
+/// The same for an item recreated in MEGA (#2764). The key is a chain of handles, so it is
+/// re-pointed to the key of the new handle in the results ([`relanded_handle_key`]). Even if the
+/// apex is untagged, it is found from the ancestors of a key under it. What is under it is under
+/// the apex's key, but replacing the prefix would give a key that does not exist, so the landings
+/// of the descendants themselves ([`descendant_flat_landings`]) are added. Since the re-pointing
+/// picks the landing whose planned apex key is longest, the landings of the descendants do not lose
+/// to the apex's prefix replacement.
 pub fn retarget_move_landings(
     changes: &[TagKeyChange],
     landings: &[MoveLanding],
@@ -252,14 +282,16 @@ pub fn retarget_move_landings(
     rebase_landing_side(changes, &landing_tops(changes, landings, side), side)
 }
 
-/// 移動の後始末（#2029）で消えたフォルダーを落とした変更（`Forgotten`）の戻し先を、Undo の戻し転送が
-/// 作り直したフォルダーへ付け替える（#2784）。`landings` は消えたフォルダーごとの
-/// `(消える前の境界パス, 作り直した境界パス)`。
+/// Re-points the restore destination of a change that dropped a folder removed by the cleanup of a
+/// move (#2029) (`Forgotten`) to the folder that the revert transfer of Undo recreated (#2784).
+/// `landings` is, for each removed folder, `(the boundary path before removal, the recreated
+/// boundary path)`.
 ///
-/// フラット ID（Box など）・MEGA では作り直すと ID・ハンドルが変わるので、記録どおりの旧キーへ
-/// 打ち消し（`Copied`）を当てると、作り直したフォルダーは未タグのまま、旧キーが残骸として蘇る
-/// （PR#2793 レビュー P2）。パス型では作り直しても同じパスなので、どの着地にも当たらず変わらない。
-/// `Forgotten` 以外には触らない。
+/// For flat IDs (Box etc.) and MEGA, recreating changes the ID / handle, so applying the
+/// cancellation (`Copied`) to the old key as recorded would leave the recreated folder untagged and
+/// revive the old key as a leftover (PR#2793 review P2). For path types the path is the same even
+/// when recreated, so it matches no landing and does not change. Anything other than `Forgotten` is
+/// not touched.
 pub fn retarget_removed_folders(
     changes: &[TagKeyChange],
     landings: &[MoveLanding],
@@ -285,18 +317,21 @@ pub fn retarget_removed_folders(
         .collect()
 }
 
-/// フラット ID のクラウドへ戻した**配下の項目**の着地（#2531）。[`retarget_move_landings`] へ
-/// 記録の項目の着地と一緒に渡す。
+/// The landings of the **items under it** returned to a flat-ID cloud (#2531). Passed to
+/// [`retarget_move_landings`] together with the landings of the recorded items.
 ///
-/// 戻し転送は配下も作り直すので、子の ID も変わる。記録の項目（頂点）の着地は実績の `items` に
-/// 載るが、子はフラット ID では頂点のキーの配下に無く、頂点の付け替えでは動かない。ジョブが降り
-/// ながら控えた配下の着地（`TransferUndoInfo::descendant_items`）から、出発側のキーの境界が子の
-/// 出所と一致し、着地側のキーがフラット ID の `Moved` を探して、`(旧 ID, 新 ID)` の着地にする。
-/// あとは [`landing_tops`] のフラット ID の分岐が新しい ID のキーへ付け替える。
+/// A revert transfer recreates what is under it too, so the IDs of the children change as well. The
+/// landing of a recorded item (the apex) appears in the results' `items`, but with flat IDs a child
+/// is not under the apex's key and does not move with the apex's re-pointing. From the landings of
+/// the descendants the job recorded as it descended (`TransferUndoInfo::descendant_items`), it
+/// looks for a `Moved` whose departure-side key's boundary matches the child's source and whose
+/// landing-side key is a flat ID, and makes it the landing `(old ID, new ID)`. After that, the
+/// flat-ID branch of [`landing_tops`] re-points to the key of the new ID.
 ///
-/// MEGA（#2764）も同じ: 戻し・やり直しで作り直すとハンドルが変わり、配下のキーは頂点のキーの
-/// 配下にあっても頂点の接頭辞差し替えでは実在しないキーになる。着地側が MEGA のキーの変更も
-/// 拾い、子ごとの着地にして [`landing_tops`] の MEGA の分岐が新しいハンドルのキーへ付け替える。
+/// MEGA (#2764) is the same: recreating by revert or redo changes the handle, and even though the
+/// keys under it are under the apex's key, replacing the apex's prefix gives a key that does not
+/// exist. It also picks up changes whose landing-side key is MEGA, makes them landings per child,
+/// and the MEGA branch of [`landing_tops`] re-points to the key of the new handle.
 pub fn descendant_flat_landings<'a>(
     changes: &[TagKeyChange],
     descendants: impl IntoIterator<Item = &'a crate::application::job_manager::DescendantLanding>,
@@ -307,13 +342,16 @@ pub fn descendant_flat_landings<'a>(
     } else {
         (LandingSide::MovedTo, LandingSide::MovedFrom)
     };
-    // 着地側がフラット ID の変更を、出発側のキーで 1 回だけ引けるようにしておく。子ごとに
-    // 変更列を走査して解析し直すと、配下の件数 × 変更数になる。
+    // Make it so that changes whose landing side is a flat ID can be looked up only once by the
+    // departure-side key. If the list of changes were scanned and parsed again per child, it would
+    // be the number of descendants × the number of changes.
     //
-    // 索引は 2 本。`landing_tops` が「`fs_boundary_path() == planned || same_location(...)`」の
-    // 2 段で照合しているのと同じ見方——境界パスの完全一致を先に、無ければ照合キー（物理パスの
-    // 大小文字の違いを吸収）で引く。接続型 FS の境界パス（`/home/Top/a.txt`）は `boundary_url` で
-    // 接続先を復元できず、照合キーだけでは履歴の `sftp://host/home/Top/a.txt` と一致しない。
+    // There are two indexes. The same view as `landing_tops` matching in the two steps of
+    // "`fs_boundary_path() == planned || same_location(...)`" — an exact match of the boundary path
+    // first, and if none, look up by the matching key (absorbing differences in the case of a
+    // physical path). The boundary path of a connection FS (`/home/Top/a.txt`) cannot restore the
+    // connection destination with `boundary_url`, and the matching key alone does not match the
+    // history's `sftp://host/home/Top/a.txt`.
     let mut by_boundary: HashMap<PathBuf, &String> = HashMap::new();
     let mut by_match_key: HashMap<String, &String> = HashMap::new();
     for c in changes {
@@ -345,30 +383,35 @@ pub fn descendant_flat_landings<'a>(
         .collect()
 }
 
-/// MEGA へ作り直したコピーの**配下の項目**の着地を、前回の着地と今回の着地の対で返す（#2781）。
-/// [`retarget_copy_landings`] へ記録の項目の着地と一緒に渡す。
+/// Returns the landings of the **items under** a copy recreated in MEGA as pairs of the previous
+/// landing and this landing (#2781). Passed to [`retarget_copy_landings`] together with the
+/// landings of the recorded items.
 ///
-/// 移動の [`descendant_flat_landings`] は `Moved { from, to }` の `from`（出発側のキー）で子を
-/// 引くが、コピーの `Copied` は出発側のキーを持たず、付け替え元の旧ハンドルを特定できない。
-/// そこで記録が控えた前回の着地（`previous`）と、今回のやり直しでジョブが控えた着地（`current`）を、
-/// 同じトップレベル項目のキーの下で子の出所（`DescendantLanding::src`）で突き合わせる。
-/// 着地（`dest`）が違う子だけ `(前回の dest, 今回の dest)` の対にする——あとは [`landing_tops`] の
-/// MEGA の分岐が、前回のキーを今回のハンドルのキーへ付け替える。どちらかにしか無い子と、同じ着地の
-/// 子は含めない（直す材料が無い・直す必要が無い）。
+/// [`descendant_flat_landings`] of a move looks up children by the `from` (departure-side key) of
+/// `Moved { from, to }`, but a `Copied` of a copy has no departure-side key, and the old handle to
+/// re-point from cannot be identified. So the previous landing the record kept (`previous`) and the
+/// landing the job kept for this redo (`current`) are matched, under the key of the same top-level
+/// item, by the child's source (`DescendantLanding::src`). Only children whose landing (`dest`)
+/// differs become a pair `(previous dest, this dest)` — after that the MEGA branch of
+/// [`landing_tops`] re-points the previous key to the key of this handle. Children that exist on
+/// only one side and children with the same landing are not included (there is no material to fix,
+/// and no need to fix).
 pub fn relanded_copy_descendants(
     previous: &HashMap<PathBuf, Vec<crate::application::job_manager::DescendantLanding>>,
     current: &HashMap<PathBuf, Vec<crate::application::job_manager::DescendantLanding>>,
 ) -> Vec<MoveLanding> {
     let mut out = Vec::new();
-    // 頂点のキー順に並べる。`rebase_landing_side` は同じ長さの計画キーなら先に並んだ着地を選ぶので、
-    // `HashMap` の走査順のままだと結果が実行ごとに変わりうる。
+    // Sort by the apex key. `rebase_landing_side` picks the landing that came first for planned
+    // keys of the same length, so if left in the scan order of `HashMap` the result could change
+    // from run to run.
     let mut tops: Vec<(&PathBuf, &Vec<_>)> = current.iter().collect();
     tops.sort_by(|a, b| a.0.cmp(b.0));
     for (top, now) in tops {
         let Some(before) = previous.get(top) else {
             continue;
         };
-        // 子の出所で 1 回だけ引けるようにする（件数の 2 乗の比較にしない）。
+        // Make it so that lookup by the child's source happens only once (do not make it a
+        // comparison of the square of the count).
         let by_src: HashMap<&Path, &PathBuf> =
             before.iter().map(|c| (c.src.as_path(), &c.dest)).collect();
         for child in now {
@@ -385,12 +428,14 @@ pub fn relanded_copy_descendants(
     out
 }
 
-/// コピーのやり直しが写したタグを、**着地が計画と違った項目だけ**実際の着地へ直す（#2514）。
-/// [`retarget_move_landings`] のコピー版で、頂点の特定も直す条件も同じ。
+/// Fixes the tags copied by a redo of a copy to the actual landing, **only for items whose landing
+/// differed from the plan** (#2514). The copy version of [`retarget_move_landings`], with the same
+/// identification of the apex and the same condition for fixing.
 ///
-/// 着地側のキーは写しの宛先（`Copied::to`）と、その打ち消し（`Forgotten::key`）。記録どおりの
-/// キーへ当てると、衝突回避で別名（`a (2).txt`）に着地したとき、計画上の宛先に居る**利用者の
-/// 同名ファイル**にタグが付く。
+/// The landing-side keys are the copy's destination (`Copied::to`) and its cancellation
+/// (`Forgotten::key`). If applied to the key as recorded, when it landed under another name (`a
+/// (2).txt`) by collision avoidance, the tag would attach to the **user's file of the same name**
+/// that sits at the planned destination.
 pub fn retarget_copy_landings(
     changes: &[TagKeyChange],
     landings: &[MoveLanding],
@@ -399,14 +444,18 @@ pub fn retarget_copy_landings(
     rebase_landing_side(changes, &landing_tops(changes, landings, side), side)
 }
 
-/// コピーの写し（`Copied::to` / `Forgotten::key`）を、着地側のキーが `tops`（FS 境界パス）の
-/// どれの配下（自身を含む）にあるかで振り分ける（#2521）。戻り値は `tops` と同順・同数。
+/// Sorts the copy's copies (`Copied::to` / `Forgotten::key`) by which of `tops` (FS boundary paths)
+/// the landing-side key is under (including itself) (#2521). The return value has the same order
+/// and count as `tops`.
 ///
-/// コピーのやり直しが宛先の同名フォルダーへ降りて子を運んだとき、記録の項目（フォルダー）の写しを
-/// 運んだ子ごとに分けるためのもの。**どの `tops` の配下でもない変更は捨てる**——降りたフォルダー
-/// 自身と、運ばなかった（スキップした）子の写しの宛先は利用者の既存物で、当てると利用者の物に
-/// タグが付く。頂点の照合は [`landing_tops`] と同じ見方（物理パスは大小文字を畳む）。`tops` は
-/// 互いに入れ子にならないこと（降りた先の子は兄弟か、別のフォルダーの配下）。
+/// This is for when the redo of a copy descended into a same-named folder at the destination and
+/// carried children, to divide the copies of the recorded item (folder) per carried child.
+/// **Changes that are not under any of `tops` are discarded** — the folder descended into itself
+/// and the destinations of copies of children that were not carried (skipped) are the user's
+/// existing things, and applying would attach tags to the user's things. The matching of the apex
+/// is the same view as [`landing_tops`] (a physical path folds case). `tops` must not be nested
+/// within each other (the children of the folder descended into are siblings, or under a different
+/// folder).
 pub fn partition_copies_under(
     changes: &[TagKeyChange],
     tops: &[PathBuf],
@@ -414,10 +463,11 @@ pub fn partition_copies_under(
     partition_under(changes, tops, LandingSide::Copied)
 }
 
-/// 移動の付け替え（`Moved`）を、着地側のキーが `tops` のどれの配下（自身を含む）にあるかで
-/// 振り分ける（#2527）。[`partition_copies_under`] の移動版で、捨てる変更も同じ——降りた
-/// フォルダー自身と運ばなかった子の付け替えを当てると、利用者の既存フォルダーにタグが付く。
-/// 着地側はやり直しなら `to`（`landing_is_to`）、戻しなら `from`。
+/// Sorts a move's re-pointing (`Moved`) by which of `tops` the landing-side key is under (including
+/// itself) (#2527). The move version of [`partition_copies_under`], and what is discarded is the
+/// same — if the re-pointing of the folder descended into and of children that were not carried
+/// were applied, tags would attach to the user's existing folder. The landing side is `to` for redo
+/// (`landing_is_to`) and `from` for revert.
 pub fn partition_moves_under(
     changes: &[TagKeyChange],
     tops: &[PathBuf],
@@ -431,7 +481,7 @@ pub fn partition_moves_under(
     partition_under(changes, tops, side)
 }
 
-/// [`partition_copies_under`] / [`partition_moves_under`] の本体。
+/// The body of [`partition_copies_under`] / [`partition_moves_under`].
 fn partition_under(
     changes: &[TagKeyChange],
     tops: &[PathBuf],
@@ -456,20 +506,21 @@ fn partition_under(
     out
 }
 
-/// 変更のどのキーが着地側か（[`retarget_landings`] / [`retarget_move_landings`] /
-/// [`retarget_copy_landings`]）。
+/// Which key of a change is the landing side ([`retarget_landings`] / [`retarget_move_landings`] /
+/// [`retarget_copy_landings`]).
 #[derive(Clone, Copy)]
 enum LandingSide {
-    /// 移動の着地側は `to`（やり直し）。
+    /// The landing side of a move is `to` (redo).
     MovedTo,
-    /// 移動の着地側は `from`（戻し）。
+    /// The landing side of a move is `from` (revert).
     MovedFrom,
-    /// コピーの写し（`Copied::to` / `Forgotten::key`）。
+    /// A copy's copy (`Copied::to` / `Forgotten::key`).
     Copied,
 }
 
 impl LandingSide {
-    /// `change` の着地側のキー。この向きで着地を語らない変更は `None`。
+    /// The landing-side key of `change`. `None` for a change that does not describe a landing in
+    /// this direction.
     fn key(self, change: &TagKeyChange) -> Option<&String> {
         match (self, change) {
             (Self::MovedTo, TagKeyChange::Moved { to, .. }) => Some(to),
@@ -480,7 +531,7 @@ impl LandingSide {
         }
     }
 
-    /// `change` の着地側のキーを `retarget` で付け替えた変更。
+    /// The change with the landing-side key of `change` re-pointed by `retarget`.
     fn rebase(self, change: &TagKeyChange, retarget: impl Fn(&String) -> String) -> TagKeyChange {
         match (self, change) {
             (Self::MovedTo, TagKeyChange::Moved { from, to, tags }) => TagKeyChange::Moved {
@@ -506,7 +557,8 @@ impl LandingSide {
     }
 }
 
-/// 着地が計画と違った項目の `(計画上の着地の頂点キー, 実際の着地の頂点キー)`（#2499 / #2514）。
+/// `(the apex key of the planned landing, the apex key of the actual landing)` of items whose
+/// landing differed from the plan (#2499 / #2514).
 fn landing_tops(
     changes: &[TagKeyChange],
     landings: &[MoveLanding],
@@ -516,9 +568,10 @@ fn landing_tops(
         .iter()
         .filter(|l| l.planned != l.actual)
         .filter_map(|l| {
-            // フラット ID のクラウドへ作り直した着地（#2508）。キーは項目自身の ID なので、
-            // 旧 ID のキーそのものが頂点で、実績の新しい ID のキーへ付け替える。親の比較も
-            // 名前からの組み立ても効かない（境界形は ID 単体）。
+            // A landing recreated in a flat-ID cloud (#2508). The key is the item's own ID, so the
+            // old ID's key itself is the apex, and it is re-pointed to the key of the new ID in the
+            // results. Neither the comparison of parents nor the construction from a name works
+            // (the boundary form is the ID alone).
             let flat = changes.iter().filter_map(|c| side.key(c)).find_map(|key| {
                 let actual = relanded_flat_id_key(key, &l.planned, &l.actual)?;
                 Some((key.clone(), actual))
@@ -526,12 +579,14 @@ fn landing_tops(
             if flat.is_some() {
                 return flat;
             }
-            // MEGA へ作り直した着地（#2764）。キーはハンドルの連鎖で、頂点が未タグでも配下の
-            // キーの祖先から旧ハンドルのキーを見つけて、実績の新しいハンドルのキーへ付け替える。
-            // 配下は自分の着地（`descendant_flat_landings`）が最長一致で勝つ。自分の着地の無い
-            // 配下は頂点の接頭辞差し替えになり、子も作り直されているので実在しないキーのまま
-            // （旧キーに残しても同じく残骸で、直す材料が無い）。
-            // 名前の改名分岐へは進めない（MEGA の改名ではキーが変わらない）。
+            // A landing recreated in MEGA (#2764). The key is a chain of handles, and even if the
+            // apex is untagged, the old handle's key is found from the ancestors of a key under it
+            // and re-pointed to the key of the new handle in the results. For what is under it, its
+            // own landing (`descendant_flat_landings`) wins by the longest match. What is under it
+            // that has no own landing of its own becomes a prefix replacement of the apex, and
+            // since the children are also recreated, it stays a key that does not exist (leaving it
+            // at the old key is also a leftover, and there is no material to fix). It does not
+            // proceed to the name's rename branch (a rename in MEGA does not change the key).
             let mega = changes.iter().filter_map(|c| side.key(c)).find_map(|key| {
                 key_and_ancestors(key).find_map(|a| {
                     let actual = relanded_handle_key(a, &l.planned, &l.actual)?;
@@ -545,8 +600,9 @@ fn landing_tops(
                 return None;
             }
             let name = l.actual.file_name()?.to_string_lossy().into_owned();
-            // 別名に着地した記録は作り直し（`rebuild_move_landings`）で実体の綴りになるが、キーは
-            // 前回の付け替えで利用者の綴りのまま残る。物理パスは大小文字を畳んで照合する。
+            // A record that landed under another name becomes the entity's spelling on rebuild
+            // (`rebuild_move_landings`), but the key stays as the user's spelling from the previous
+            // re-pointing. A physical path is matched with case folded.
             let planned_url = boundary_url(&l.planned);
             let top = changes.iter().filter_map(|c| side.key(c)).find_map(|key| {
                 key_and_ancestors(key)
@@ -562,9 +618,10 @@ fn landing_tops(
         .collect()
 }
 
-/// 2 つの境界パスの親が同じ場所か。物理パスは大小文字を畳んで比べる（[`same_location`]）——
-/// 実際の着地はシェルが実体の綴り（`C:\Work\a (2).txt`）で返し、記録は利用者が開いた綴り
-/// （`c:\work\a.txt`）のことがある。
+/// Whether the parents of two boundary paths are the same place. A physical path is compared with
+/// case folded ([`same_location`]) — the actual landing is returned by the shell in the entity's
+/// spelling (`C:\Work\a (2).txt`), and the record may be in the spelling the user opened
+/// (`c:\work\a.txt`).
 fn same_parent(a: &Path, b: &Path) -> bool {
     match (a.parent(), b.parent()) {
         (Some(x), Some(y)) => x == y || same_location(&boundary_url(x), &boundary_url(y)),
@@ -572,14 +629,15 @@ fn same_parent(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// 境界パスを正規 URL へ（[`same_location`] で比べるため）。
+/// A boundary path to a canonical URL (to compare with [`same_location`]).
 fn boundary_url(p: &Path) -> String {
     VirtualPath::from_string(&p.to_string_lossy()).to_canonical_url()
 }
 
-/// 変更列の着地側（[`LandingSide`]）のキーを、`tops`（計画上の
-/// 頂点キー, 実際の頂点キー）の配下なら実際の頂点の下へ付け替える。各変更は 1 度だけ付け替える
-/// ——ある項目の実際の着地が別の項目の計画上の着地と同じでも、付け替えが連鎖しない。
+/// Re-points the landing-side ([`LandingSide`]) keys of a list of changes, if they are under `tops`
+/// (the planned apex key, the actual apex key), to under the actual apex. Each change is re-pointed
+/// only once — even if the actual landing of an item is the same as the planned landing of another
+/// item, the re-pointing does not chain.
 fn rebase_landing_side(
     changes: &[TagKeyChange],
     tops: &[(String, String)],
@@ -588,9 +646,10 @@ fn rebase_landing_side(
     if tops.is_empty() {
         return changes.to_vec();
     }
-    // 当たったもののうち計画上の頂点キーが最も長いものを選ぶ（同じ長さなら先に並んだもの）。
-    // MEGA（#2764）は配下のキーが頂点のキーの配下にあるので、配下自身の着地（`…/<新頂点>/<旧子>` で
-    // なく自分の新ハンドル）が頂点の接頭辞差し替えに負けてはいけない。
+    // Of those that matched, pick the one with the longest planned apex key (the one that came
+    // first for the same length). For MEGA (#2764), the keys under it are under the apex's key, so
+    // the landing of what is under it (its own new handle, not `…/<new apex>/<old child>`) must not
+    // lose to the apex's prefix replacement.
     let retarget = |key: &String| {
         let mut best: Option<(usize, String)> = None;
         for (planned, actual) in tops {
@@ -605,28 +664,31 @@ fn rebase_landing_side(
     changes.iter().map(|c| side.rebase(c, retarget)).collect()
 }
 
-/// `key` 自身と、`/` の区切りで切った祖先のキー（長い順）。正規 URL はセグメントを `/` で連ねた
-/// 形なので、区切りで切った接頭辞が祖先になる（スキーム部分の `file:` などは余分に出るが、
-/// 呼び出し側の照合で落ちる）。
+/// `key` itself, and its ancestor keys cut at the `/` separator (longest first). A canonical URL is
+/// a form that strings segments with `/`, so prefixes cut at the separator are the ancestors (a
+/// scheme part such as `file:` comes out extra, but is dropped by the caller's matching).
 fn key_and_ancestors(key: &str) -> impl Iterator<Item = &str> {
     std::iter::once(key).chain(key.rmatch_indices('/').map(move |(i, _)| &key[..i]))
 }
 
-/// 出所の項目 → その項目の同一性キーの表（#2069 / #2073）。鍵は **(出所 FS, FS 境界パス)** の対。
+/// A table from a source item → the identity key of that item (#2069 / #2073). The key is a pair of
+/// **(source FS, FS boundary path)**.
 ///
-/// 境界パスだけを鍵にすると、横断集約一覧で別の接続先の同じパス（`sftp://host-a/home/a.txt` と
-/// `sftp://host-b/home/a.txt` はどちらも `/home/a.txt`）を区別できない。FS の同一性はジョブの
-/// グループ分けと同じ [`is_same_filesystem`]（`Arc` の番地）。完了実績は
-/// `TransferUndoInfo::item_src_fs` / `deleted_src_fs` で同じ FS を運んでくる。
+/// If only the boundary path were the key, the same path of different connection destinations in
+/// the cross-cutting aggregate list (`sftp://host-a/home/a.txt` and `sftp://host-b/home/a.txt` are
+/// both `/home/a.txt`) could not be told apart. The identity of an FS is the same
+/// [`is_same_filesystem`] as the job's grouping (the address of the `Arc`). The completion results
+/// carry the same FS with `TransferUndoInfo::item_src_fs` / `deleted_src_fs`.
 #[derive(Clone, Default)]
 pub struct TagSourceKeys {
-    /// FS ごとの表。FS の数は選択に現れた接続先の数（通常 1〜数個）なので線形に探す。
+    /// A table per FS. The number of FSes is the number of connection destinations that appeared in
+    /// the selection (normally 1 to a few), so it is searched linearly.
     by_fs: Vec<(Arc<dyn FileSystem>, HashMap<PathBuf, String>)>,
 }
 
 impl TagSourceKeys {
-    /// `fs` の表へ `path → key` を記録する。既存の FS（`is_same_filesystem`）が見つかればそこへ、
-    /// 無ければ新しい FS の表を追加する。
+    /// Records `path → key` in the table of `fs`. If an existing FS (`is_same_filesystem`) is
+    /// found, in that one; otherwise a table for the new FS is added.
     pub fn insert(&mut self, fs: &Arc<dyn FileSystem>, path: PathBuf, key: String) {
         match self
             .by_fs
@@ -642,7 +704,7 @@ impl TagSourceKeys {
         }
     }
 
-    /// `fs` の表から `path` のキーを引く。
+    /// Looks up the key of `path` in the table of `fs`.
     pub fn get(&self, fs: &dyn FileSystem, path: &Path) -> Option<&String> {
         self.by_fs
             .iter()
@@ -650,31 +712,32 @@ impl TagSourceKeys {
             .and_then(|(_, map)| map.get(path))
     }
 
-    /// 単一 FS の表（クリップボードの `CF_HDROP` / 実体化貼り付け / 複製など、出所が 1 つの FS
-    /// と分かっている経路）。
+    /// A single-FS table (a route where the source is known to be one FS, such as the clipboard's
+    /// `CF_HDROP` / materializing paste / duplicate ).
     pub fn single_fs(fs: Arc<dyn FileSystem>, keys: HashMap<PathBuf, String>) -> Self {
         Self {
             by_fs: vec![(fs, keys)],
         }
     }
 
-    /// 全 FS の表を合わせて 1 件も無いか。
+    /// Whether the tables of all the FSes together hold not a single entry.
     pub fn is_empty(&self) -> bool {
         self.by_fs.iter().all(|(_, map)| map.is_empty())
     }
 
-    /// 全 FS の表の合計件数。
+    /// The total count of the tables of all the FSes.
     pub fn len(&self) -> usize {
         self.by_fs.iter().map(|(_, map)| map.len()).sum()
     }
 
-    /// 全 FS の表の値（同一性キー）を FS を問わず並べる。
+    /// Lines up the values (identity keys) of the tables of all the FSes regardless of FS.
     pub fn values(&self) -> impl Iterator<Item = &String> {
         self.by_fs.iter().flat_map(|(_, map)| map.values())
     }
 }
 
-/// `Arc<dyn FileSystem>` は `Debug` を持たないので、`SourceFs`（#2073）と同じくポインタで表す。
+/// `Arc<dyn FileSystem>` does not have `Debug`, so it is expressed by pointer, like `SourceFs`
+/// (#2073).
 impl std::fmt::Debug for TagSourceKeys {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_map()
@@ -687,8 +750,8 @@ impl std::fmt::Debug for TagSourceKeys {
     }
 }
 
-/// 同じ数の FS があり、各 FS が相手側のどれかと [`is_same_filesystem`] で一致し、その表が
-/// `==` であること。
+/// There is the same number of FSes, each FS matches one on the other side by
+/// [`is_same_filesystem`], and its table is `==`.
 impl PartialEq for TagSourceKeys {
     fn eq(&self, other: &Self) -> bool {
         self.by_fs.len() == other.by_fs.len()
@@ -700,78 +763,95 @@ impl PartialEq for TagSourceKeys {
     }
 }
 
-/// 投入時に組み、完了時に実績と突き合わせて適用する追従計画（#1319）。
+/// A following plan built at submission and applied at completion after matching against the
+/// results (#1319).
 ///
-/// 出所側のキーは**投入時に、境界形へ落とす前の値から**しか導けない（一覧のカレントを見ないと
-/// `sftp://host/...` のような正規 URL を組めず、完了通知が返す FS 境界パスからは復元できない）。
-/// 宛先側は逆に**完了時にしか確定しない**。両端の材料が別の時点にあるので、計画という形で
-/// 橋渡しする。
+/// The source-side key can be derived **only at submission, from the value before dropping to the
+/// boundary form** (without looking at the list's current location, a canonical URL such as
+/// `sftp://host/...` cannot be built, and it cannot be restored from the FS boundary path that the
+/// completion notification returns). The destination side, conversely, is **settled only at
+/// completion**. The materials of the two ends are at different times, so they are bridged in the
+/// form of a plan.
 #[derive(Debug, Clone)]
 pub enum TagFollowPlan {
-    /// コピー / 移動。実績の `(出所, 宛先)` 対から宛先キーを組む。
+    /// Copy / move. Builds the destination key from the pair `(source, destination)` of the
+    /// results.
     Transfer {
         is_move: bool,
-        /// 宛先ロケーション。FS 境界パスではなく**正規 URL を組める側**を持つ。
+        /// The destination location. It holds the side **from which a canonical URL can be built**,
+        /// not the FS boundary path.
         dest_dir: VirtualPath,
-        /// 出所の `(FS, 境界パス)` → その項目の同一性キー。実績は出所の出所 FS と境界パスで
-        /// 返るので、突き合わせのキーはこちら（#2073）。
+        /// The source's `(FS, boundary path)` → the identity key of that item. The results return
+        /// with the source's source FS and boundary path, so this is the key for matching (#2073).
         sources: TagSourceKeys,
-        /// 階層再現（#1645）の配置。出所の境界パス → 宛先の下へ切ったセグメント列。
-        /// 通さないと**追従だけが黙って平坦化する**。
+        /// The placement of hierarchy preservation (#1645). The source's boundary path → the list
+        /// of segments cut under the destination. If it does not pass, **only the following
+        /// silently flattens**.
         ///
-        /// **FS を持たない**——階層再現（#1645）は基底 FS 1 つの一覧（`search://` の委譲）から
-        /// しか起きず、横断集約一覧は必ず `Flat` へ倒す（`selection_sources_inner`）ので、境界
-        /// パスが FS を跨いで重なることが無い。
+        /// **Holds no FS** — hierarchy preservation (#1645) occurs only from a list of a single
+        /// base FS (the delegation of `search://`), and the cross-cutting aggregate list always
+        /// falls to `Flat` (`selection_sources_inner`), so the boundary paths do not overlap across
+        /// FSes.
         rel_dirs: HashMap<PathBuf, Vec<String>>,
-        /// 宛先の FS。ネイティブ着地（出所 FS と同一インスタンス、#2755）とストリーミング着地
-        /// （別インスタンス、#2763）の判別用。`None` はどちらも判別できないので MEGA へは追わない
-        /// ——本番の入口（[`TagFollowPlan::from_transfer_sources`]）は必ず `Some` を入れる（引数を
-        /// `Option` にしないのは、そこで `None` を渡すと MEGA への追従だけが黙って止まり、テストでは
-        /// 見えないため）。`None` はテストが直に組む計画だけ。
-        /// `Arc<dyn FileSystem>` は `Debug` を持たないので、FS を番地で表示する既存の `SourceFs` で持つ。
+        /// The destination's FS. For distinguishing native landing (the same instance as the source
+        /// FS, #2755) from streaming landing (a different instance, #2763). `None` can distinguish
+        /// neither, so it does not follow to MEGA — the production entry point
+        /// ([`TagFollowPlan::from_transfer_sources`]) always puts `Some` (the reason the argument
+        /// is not made an `Option` is that passing `None` there would silently stop only the
+        /// following to MEGA, and tests would not see it). `None` is only for plans that tests
+        /// build directly. `Arc<dyn FileSystem>` does not have `Debug`, so it is held with the
+        /// existing `SourceFs`, which displays an FS by address.
         dest_fs: Option<crate::application::job_manager::SourceFs>,
     },
-    /// 単一リネーム。成功が条件で、実績があればその実名を使う（#2353）。ローカルは衝突回避で
-    /// シェルが付けた実際の宛先（`b (2).txt`）を実績として返すので、投入時の `new_name` より
-    /// そちらを優先する。実績を返さない FS は `new_name`（計画どおり）で確定する。
+    /// A single rename. Success is the condition, and if there are results, its real name is used
+    /// (#2353). For local, the shell returns the actual destination (`b (2).txt`) it gave by
+    /// collision avoidance as the results, so that is preferred over the `new_name` at submission.
+    /// An FS that returns no results settles with `new_name` (as planned).
     Rename { key: String, new_name: String },
-    /// 一括リネーム（#935）。実績の `(旧パス, 新パス)` 対のうち、投入した項目に現れたものだけ
-    /// を適用する（途中キャンセル・部分失敗で残りへ触らない）。
+    /// Batch rename (#935). Of the results' `(old path, new path)` pairs, applies only those that
+    /// appeared among the submitted items (the rest is not touched on cancellation partway or
+    /// partial failure).
     BatchRename {
-        /// 出所の FS 境界パス → その項目の同一性キー。
+        /// The source's FS boundary path → the identity key of that item.
         sources: HashMap<PathBuf, String>,
     },
-    /// 恒久削除。**実際に消えた項目**の付与を落とす（#1764）。ごみ箱送りはここへ来ない
-    /// ——あちらは「退避」で、復元（Undo でも Explorer からでも）したときにタグが残って
-    /// いるべきだから。
+    /// Permanent deletion. Drops the assignments of **items that were actually removed** (#1764).
+    /// Sending to the Recycle Bin does not come here — that is "setting aside", and tags should
+    /// remain when restored (whether by Undo or from Explorer).
     ///
-    /// 成功だけを条件にすると、部分失敗で**消えた側のタグが残る**。逆に部分失敗でも全件
-    /// 落とすと、**実体は在るのにタグだけ黙って消える**。成功は「投入した全件を消した」と
-    /// いう契約なのでそのまま全件、失敗のときだけ実績で絞る。突き合わせのキーは実績と同じ
-    /// `(出所 FS, FS 境界パス)`（#2073）。
+    /// If success alone were the condition, with partial failure **the tags of the removed side
+    /// would remain**. Conversely, if everything were dropped even on partial failure, **the entity
+    /// would exist but only the tag would silently vanish**. Success is the contract "everything
+    /// submitted was removed", so all are dropped as they are, and only on failure it narrows by
+    /// the results. The key for matching is the same as the results', `(source FS, FS boundary
+    /// path)` (#2073).
     Forget {
-        /// 消えた項目の `(FS, FS 境界パス)` → その項目の同一性キー。
+        /// The removed item's `(FS, FS boundary path)` → the identity key of that item.
         sources: TagSourceKeys,
     },
-    /// 複製（#1319 / #2261）。コピーと同じく実績の `(出所, 生成物)` 対から宛先キーを組むが、
-    /// **宛先が項目ごとに違いうる**点が [`Transfer`](Self::Transfer) と異なる——検索結果からの
-    /// 複製は項目ごとに親フォルダーが違うため。階層再現（`rel_dir`）は複製に無い。
+    /// Duplicate (#1319 / #2261). Like copy, it builds the destination key from the results'
+    /// `(source, product)` pair, but **the destination can differ per item**, which differs from
+    /// [`Transfer`](Self::Transfer) — a duplicate from search results has a different parent folder
+    /// per item. Hierarchy preservation (`rel_dir`) does not exist for duplicate.
     Duplicate {
-        /// 出所の `(FS, 境界パス)` → その項目の同一性キー。
+        /// The source's `(FS, boundary path)` → the identity key of that item.
         sources: TagSourceKeys,
-        /// 出所の境界パス（`DuplicateItem::source`）→ その項目の複製先ロケーション。
+        /// The source's boundary path (`DuplicateItem::source`) → the duplicate destination
+        /// location of that item.
         dest_dirs: HashMap<PathBuf, VirtualPath>,
     },
 }
 
 impl TagFollowPlan {
-    /// 転送の計画を、**ジョブへ渡すのと同じ項目列**から組む（#1319）。
+    /// Builds the transfer plan from **the same list of items as is passed to the job** (#1319).
     ///
-    /// 出所キーも配置（`rel_dir`）もここでしか導かない。呼び出し側に組み立てさせると、
-    /// 同じ材料から 2 度導く形になって片方だけ更新し忘れる（#1645 で実際に踏んだ）。
+    /// The source key and the placement (`rel_dir`) are derived only here. If the caller were made
+    /// to assemble them, it would be derived twice from the same material and one of them would be
+    /// forgotten to be updated (actually hit in #1645).
     ///
-    /// `tag_keys` は境界形へ落とす前に確定した表（`TagController::transfer_tag_keys`）。
-    /// 境界パスから導き直してはいけない（#2069）。
+    /// `tag_keys` is the table settled before dropping to the boundary form
+    /// (`TagController::transfer_tag_keys`). It must not be derived again from the boundary path
+    /// (#2069).
     pub fn from_transfer_sources(
         is_move: bool,
         sources: &[crate::domain::file_system::TransferSource],
@@ -792,7 +872,8 @@ impl TagFollowPlan {
         }
     }
 
-    /// 計画が 1 件も対象を持たないか。空なら登録しない（完了時の突き合わせが無駄になる）。
+    /// Whether the plan has not a single target. If empty it is not registered (matching at
+    /// completion would be wasted).
     pub fn is_empty(&self) -> bool {
         match self {
             Self::Transfer { sources, .. }
@@ -803,33 +884,38 @@ impl TagFollowPlan {
         }
     }
 
-    /// 成功を適用の条件にする操作か。
+    /// Whether it is an operation whose application is conditioned on success.
     ///
-    /// 実績（`TransferUndoInfo`）を持つ操作は**実績のぶんだけ**追う（成否に関わらず。部分失敗
-    /// でも実際に動いたものは動いている）。単一リネームは 1 件の成否が確定材料なので、
-    /// **成功したときだけ**適用する。ローカルは実宛先を実績として返す（#2353）が、条件は
-    /// 成功のままで、実績は付け替え先の名前にだけ使う。
+    /// An operation that has results (`TransferUndoInfo`) follows **only as much as the results**
+    /// (regardless of success. Even with partial failure, what actually moved has moved). A single
+    /// rename is settled by the success or failure of one item, so it applies **only when it
+    /// succeeded**. Local returns the actual destination as results (#2353), but the condition
+    /// stays success, and the results are used only for the name of the re-pointing destination.
     ///
-    /// `Forget` はここに含めない（#1764）——恒久削除は実績（どれが消えたか）を返すように
-    /// なったので、部分失敗でも消えた分だけを落とせる。
+    /// `Forget` is not included here (#1764) — permanent deletion now returns results (which were
+    /// removed), so even with partial failure only the removed part can be dropped.
     fn needs_success(&self) -> bool {
         matches!(self, Self::Rename { .. })
     }
 
-    /// 完了した操作の実績と突き合わせ、実際に適用すべき変更列を組む。
+    /// Matches against the results of the completed operation and builds the list of changes that
+    /// should actually be applied.
     ///
-    /// `info` は完了通知が運ぶ実績（`TransferUndoInfo`）。実績を持つ操作でそこに現れなかった
-    /// 項目には触らない——投入した一覧で代用すると、作られなかった宛先へタグが移り、実在する
-    /// ほうからは消える。削除も同じで、消えていない項目の付与を落とすと**実体は在るのに
-    /// タグだけ黙って消える**。
+    /// `info` is the results that the completion notification carries. It does not touch items that
+    /// did not appear there for an operation that has results — substituting the submitted list
+    /// would move the tag to a destination that was never created and remove it from the one that
+    /// exists. The same for deletion: dropping the assignment of an item that was not removed would
+    /// make **the entity exist but only the tag silently vanish**.
     ///
-    /// `Transfer` / `Forget` の失敗時の突き合わせは `info.item_src_fs` / `deleted_src_fs` が
-    /// `items` / `deleted_paths` と**同数**であることを前提にする（#2073）。ジョブが埋め損なって
-    /// 長さが合わない実績は、黙って `zip` で切り詰めず**丸ごと対象外**にする——既定へ倒すと
-    /// そこから下だけ壊れる（#1947 と同じ型）。
+    /// The matching on failure of `Transfer` / `Forget` presupposes that `info.item_src_fs` /
+    /// `deleted_src_fs` have the **same count** as `items` / `deleted_paths` (#2073). Results whose
+    /// lengths do not match because the job failed to fill them are not silently truncated with
+    /// `zip` but **excluded as a whole** — falling to the default would break only from there down
+    /// (the same pattern as #1947).
     ///
-    /// **テスト専用**（#2358）。本番は [`Self::resolve_with_spans`] を通す——こちらは一括
-    /// リネームの項目ごとの件数を捨てるので、本番で使うと履歴に区切りが残らない。
+    /// **Test only** (#2358). Production goes through [`Self::resolve_with_spans`] — this one
+    /// discards the per-item counts of batch rename, so using it in production would leave no
+    /// boundaries in the history.
     #[cfg(test)]
     pub fn resolve(
         &self,
@@ -840,15 +926,18 @@ impl TagFollowPlan {
         self.resolve_with_spans(store, success, info).0
     }
 
-    /// [`resolve`](Self::resolve) と同じ変更列に加え、`BatchRename`（#2358）と `Transfer`
-    /// （#2496）だけ**項目ごとの変更件数**を返す。
+    /// In addition to the same list of changes as [`resolve`](Self::resolve), returns **the number
+    /// of changes per item** only for `BatchRename` (#2358) and `Transfer` (#2496).
     ///
-    /// 第 2 要素は実績 `info.items` の各 `(旧パス, 新パス)` について、その項目が生んだ変更の
-    /// 件数を `(旧パス, 件数)` で**実績順**に積む。変更列は項目順に連結して作るので、各件数は
-    /// 変更列の連続区間になり、合計は変更列の長さに一致する。`sources` に無い項目・名前や
-    /// キーを組めない項目は**件数 0 で積む**（実績と 1 対 1 に保つ）。`Transfer` は旧パスの代わりに
-    /// 出所（`items` の左）で積む。それ以外は `None`。キー名の照合では配下だけタグ付きの項目（頂点の変更が無い）や検索結果の同名を
-    /// 区別できないので、前向きに記録する時点で区切りを残す。
+    /// The second element stacks, for each `(old path, new path)` of the results' `info.items`, the
+    /// number of changes that item produced, as `(old path, count)` in **results order**. The list
+    /// of changes is made by concatenating in item order, so each count is a contiguous span of the
+    /// list of changes, and the total matches the length of the list of changes. Items not in
+    /// `sources`, and items whose name or key cannot be built, are **stacked with count 0** (kept
+    /// 1-to-1 with the results). `Transfer` stacks by the source (the left of `items`) instead of
+    /// the old path. Otherwise `None`. Matching by key name cannot tell apart an item with tags
+    /// only under it (no change of the apex) or a same name in search results, so the boundaries
+    /// are left at the time of forward recording.
     pub fn resolve_with_spans(
         &self,
         store: &TagManager,
@@ -862,7 +951,8 @@ impl TagFollowPlan {
                 let (changes, spans) = batch_rename_changes(store, &keys, sources, outcome);
                 (changes, Some(spans))
             }
-            // 移動の Undo / Redo の部分失敗も項目ごとにタグを分ける（#2496）。
+            // The partial failure of the Undo / Redo of a move also separates tags per item
+            // (#2496).
             Self::Transfer { .. } => {
                 let (changes, spans) = self.resolve_transfer(store, info);
                 (changes, Some(spans))
@@ -871,11 +961,13 @@ impl TagFollowPlan {
         }
     }
 
-    /// 当てるが**記録には積まない**変更（#2784）。移動の後始末で消えたフォルダーのうち、配下を
-    /// 通る項目が無い（Undo で作り直されない）もの。記録に積むと、Undo の打ち消しが実体の無い
-    /// キーへタグを戻す。`Transfer` の移動以外は空。
+    /// Changes that are applied but **not put in the record** (#2784). Among the folders removed by
+    /// the cleanup of a move, those for which no item passes through what is under them (not
+    /// recreated by Undo). If put in the record, Undo's cancellation would return tags to a key
+    /// with no entity. Empty except for a `Transfer` move.
     ///
-    /// [`resolve_with_spans`](Self::resolve_with_spans) と同じ（適用前の）ストアで組むこと。
+    /// Build it with the same store (before application) as
+    /// [`resolve_with_spans`](Self::resolve_with_spans).
     pub fn unrecorded_changes(
         &self,
         store: &TagManager,
@@ -895,7 +987,8 @@ impl TagFollowPlan {
         removed_source_forgets(store, info, sources).unanchored
     }
 
-    /// [`Transfer`](Self::Transfer) の変更列と項目ごとの件数。実績が無ければ両方空。
+    /// The list of changes and the per-item counts of [`Transfer`](Self::Transfer). Both empty if
+    /// there are no results.
     fn resolve_transfer(
         &self,
         store: &TagManager,
@@ -914,7 +1007,8 @@ impl TagFollowPlan {
         else {
             return (Vec::new(), Vec::new());
         };
-        // 付与表の走査は 1 操作につき 1 回。項目ごとに引き直すと項目数 × 付与数になる。
+        // The scan of the assignment table is once per operation. Looking up again per item would
+        // be the number of items × the number of assignments.
         let keys = store.assigned_keys();
         resolve_transfer_like(
             store,
@@ -943,7 +1037,8 @@ impl TagFollowPlan {
         if self.needs_success() && !success {
             return Vec::new();
         }
-        // 付与表の走査は 1 操作につき 1 回。項目ごとに引き直すと項目数 × 付与数になる。
+        // The scan of the assignment table is once per operation. Looking up again per item would
+        // be the number of items × the number of assignments.
         let keys = store.assigned_keys();
         match self {
             Self::Transfer { .. } => self.resolve_transfer(store, info).0,
@@ -951,8 +1046,9 @@ impl TagFollowPlan {
                 let Some(info) = info else {
                     return Vec::new();
                 };
-                // 複製はコピー（`is_move: false`）で、階層再現（`rel_dir`）を持たない。宛先は
-                // 項目ごと（`dest_dirs`）——検索結果からの複製は項目ごとに親が違いうる（#2261）。
+                // A duplicate is a copy (`is_move: false`) and has no hierarchy preservation
+                // (`rel_dir`). The destination is per item (`dest_dirs`) — a duplicate from search
+                // results can have a different parent per item (#2261).
                 resolve_transfer_like(
                     store,
                     &keys,
@@ -965,7 +1061,8 @@ impl TagFollowPlan {
                 .0
             }
             Self::Rename { key, new_name } => {
-                // 衝突回避で付いた実名があればそれを使う（#2353）。無ければ投入時の名前。
+                // If there is a real name given by collision avoidance, use it (#2353). If not, the
+                // name at submission.
                 let actual = info
                     .and_then(|i| i.items.first())
                     .and_then(|(_, new)| new.file_name())
@@ -981,9 +1078,10 @@ impl TagFollowPlan {
                 batch_rename_changes(store, &keys, sources, outcome).0
             }
             Self::Forget { sources } => {
-                // **`Ok` は「投入した全件を消した」という契約**（`DeleteOutcome::from_progress`
-                // と同じ規則）。成功したときに実績を数え直すと、実績を載せない経路で
-                // 消えた項目のタグが残る。失敗したときだけ、消えたと言えるものへ絞る。
+                // **`Ok` is the contract "everything submitted was removed"** (the same rule as
+                // `DeleteOutcome::from_progress`). If the results were counted again on success,
+                // the tags of items removed through a route that does not carry results would
+                // remain. Only on failure is it narrowed to what can be said to have been removed.
                 let targets: Vec<&String> = if success {
                     sources.values().collect()
                 } else {
@@ -992,7 +1090,7 @@ impl TagFollowPlan {
                     };
                     if info.deleted_src_fs.len() != info.deleted_paths.len() {
                         log::error!(
-                            "タグ追従: 実績の削除出所 FS の列（{}）が削除項目数（{}）と合わないため追従しない",
+                            "Tag following: the list of deleted source FSes in the results ({}) does not match the number of deleted items ({}), so it does not follow",
                             info.deleted_src_fs.len(),
                             info.deleted_paths.len()
                         );
@@ -1013,8 +1111,9 @@ impl TagFollowPlan {
     }
 }
 
-/// 一括リネームの実績 `(旧パス, 新パス)` から、項目ごとの変更列と件数を組む（#2358）。
-/// 件数は実績と同順・同数で、`sources` に無い項目などは 0。
+/// From the results' `(old path, new path)` of a batch rename, builds the list of changes and the
+/// counts per item (#2358). The counts have the same order and count as the results, and are 0 for
+/// items not in `sources`, etc.
 fn batch_rename_changes(
     store: &TagManager,
     keys: &[String],
@@ -1036,32 +1135,39 @@ fn batch_rename_changes(
     (changes, spans)
 }
 
-/// [`TagFollowPlan::Transfer`] / [`TagFollowPlan::Duplicate`] が共有する、実績の
-/// `(出所, 生成物)` 対から宛先キーを組んで移動 / 複写する変更列を作るループ（#2261）。
+/// The loop shared by [`TagFollowPlan::Transfer`] / [`TagFollowPlan::Duplicate`] that builds the
+/// list of changes that moves / copies by building the destination key from the results' `(source,
+/// product)` pairs (#2261).
 ///
-/// 両者の違いは**宛先の引き方だけ**——`Transfer` は全項目が同じ `dest_dir` を使い、
-/// `Duplicate` は項目（出所の境界パス）ごとに違う宛先を持ちうる。ここへ切り出す前は同じ
-/// ループが 2 か所に複製されていて、`item_src_fs` の長さ検査・展開の出所キー復元
-/// （[`descended_source_key`]）・`transferred_identity_key` の呼び出しが 1 つ増えるたびに
-/// 2 度直す必要があった。
+/// The two differ **only in how the destination is looked up** — `Transfer` uses the same
+/// `dest_dir` for all items, and `Duplicate` can have a different destination per item (source
+/// boundary path). Before it was cut out here, the same loop was duplicated in two places, and
+/// every time the length check of `item_src_fs`, the restoration of the source key of expansion
+/// ([`descended_source_key`]) or the call of `transferred_identity_key` grew by one, it had to be
+/// fixed twice.
 ///
-/// `dest_dir_for` は出所の境界パスから `(宛先ロケーション, rel_dir セグメント列)` を返す。
-/// `None` を返した項目は宛先を導けないので対象外（複製で `dest_dirs` に無い項目など）。
+/// `dest_dir_for` returns `(destination location, rel_dir segment list)` from the source's boundary
+/// path. An item for which it returned `None` cannot derive a destination and is out of scope (such
+/// as an item not in `dest_dirs` for a duplicate).
 ///
-/// `landed_natively` は出所 FS から見て、その項目の実績の宛先がネイティブ転送の着地か
-/// （`Some(true)`）、ストリーミング転送の着地か（`Some(false)`）を返す。判別できない（宛先 FS を
-/// 持たない計画・複製）なら `None`。判定しているのは**出所 FS と宛先 FS が同一インスタンスか**だけで、
-/// ジョブの経路選択（`use_native_transfer`）にある `supports_native_transfer` は見ない。両者が一致
-/// するのは、宛先が MEGA（常に `supports_native_transfer = true`）のときに限ってこの述語が効くから
-/// ——MEGA 以外の宛先は従来の規則で組むので、述語の値で結果が変わらない。
+/// `landed_natively` returns, as seen from the source FS, whether the item's result destination is
+/// the landing of a native transfer (`Some(true)`) or of a streaming transfer (`Some(false)`).
+/// `None` if it cannot be distinguished (a plan or duplicate that does not hold a destination FS).
+/// What is decided is **only whether the source FS and the destination FS are the same instance**,
+/// and `supports_native_transfer` in the job's route selection (`use_native_transfer`) is not
+/// looked at. The two coincide because this predicate takes effect only when the destination is
+/// MEGA (which always has `supports_native_transfer = true`) — destinations other than MEGA are
+/// built by the conventional rules, so the result does not change with the value of the predicate.
 ///
-/// - ネイティブかつ移動（#2755）: 宛先キーを [`natively_moved_identity_key`] で組み、配下は接頭辞で
-///   移す（`m` はハンドルを変えない）。
-/// - ストリーミング（#2763）: ジョブは実績を書いたノードのハンドルで記録する（`landed_identity`）。
-///   頂点も配下も新しいハンドルなので、接頭辞では組めない——[`streamed_into_handles_changes`]。
+/// - Native and move (#2755): builds the destination key with [`natively_moved_identity_key`], and
+///   moves what is under it by prefix (`m` does not change the handle).
+/// - Streaming (#2763): the job records with the handle of the node that wrote the results
+///   (`landed_identity`). Both the apex and what is under it are new handles, so they cannot be
+///   built by prefix — [`streamed_into_handles_changes`].
 ///
-/// 第 2 要素は項目ごとの変更件数 `(出所, 件数)`（#2496）。規約は [`batch_rename_changes`] と
-/// 同じ——実績と同順・同数で、対象外の項目は 0。実績の列が壊れていて追従しないときは空。
+/// The second element is the number of changes per item `(source, count)` (#2496). The convention
+/// is the same as [`batch_rename_changes`] — the same order and count as the results, and 0 for
+/// out-of-scope items. Empty when the results' lists are broken and it does not follow.
 fn resolve_transfer_like<'a>(
     store: &TagManager,
     keys: &[String],
@@ -1073,7 +1179,7 @@ fn resolve_transfer_like<'a>(
 ) -> (Vec<TagKeyChange>, Vec<(PathBuf, usize)>) {
     if info.item_src_fs.len() != info.items.len() {
         log::error!(
-            "タグ追従: 実績の出所 FS の列（{}）が項目数（{}）と合わないため追従しない",
+            "Tag following: the list of source FSes in the results ({}) does not match the number of items ({}), so it does not follow",
             info.item_src_fs.len(),
             info.items.len()
         );
@@ -1082,18 +1188,23 @@ fn resolve_transfer_like<'a>(
     let item_changes = |src: &PathBuf, dest: &Path, fs: &dyn FileSystem| {
         let from = match sources.get(fs, src) {
             Some(from) => from.clone(),
-            // 展開（#1984 / #1439）で子へ分かれた項目。配置から出所キーを組み直す。
-            // 導けない（一覧が所在を載せていた等）は対象外。
+            // An item that was split into children by expansion (#1984 / #1439). The source key is
+            // rebuilt from the placement. One that cannot be derived (the list carried the
+            // location, etc.) is out of scope.
             None => descended_source_key(sources, fs, &info.descended_placements, src)?,
         };
-        // 宛先を導けない項目（複製で `dest_dirs` に無い等）は対象外。
+        // An item whose destination cannot be derived (such as one not in `dest_dirs` for a
+        // duplicate) is out of scope.
         let (dest_dir, rel) = dest_dir_for(src)?;
-        // 出所が残る移動（このトップレベル項目が `retained_sources` に在る：変換した項目・出所の
-        // 削除で消えなかった）では、頂点も配下も移さず写す（#2543）。実体はまだ出所に在るので、
-        // 移すと残っている実体からタグが剥がれる。ジョブ全体のフラグでは決めない——同じ移動で
-        // 実際に消えた項目まで写しになり、消えた項目の付与が旧キーの残骸になる。
-        // 照合は `(出所 FS, 境界パス)` の対——横断集約一覧で別の接続先の同じパスを同時に移すと、
-        // パスだけでは消えた側まで残存になる（PR#2547 レビュー）。
+        // In a move where the source remains (this top-level item is in `retained_sources`: a
+        // converted item, or one not removed by the deletion of the source), it is copied, moving
+        // neither the apex nor what is under it (#2543). The entity is still at the source, so
+        // moving would strip the tag from the entity that remains. Not decided by the job-wide flag
+        // — an item actually removed by the same move would also become a copy, and the assignment
+        // of the removed item would become a leftover of the old key. The matching is by the pair
+        // `(source FS, boundary path)` — if the same path of different connection destinations is
+        // moved at the same time in the cross-cutting aggregate list, the path alone would make
+        // even the removed side remain (PR#2547 review).
         let item_is_move = is_move && !info.is_source_retained(fs, src);
         let native = landed_natively(fs);
         if names_by_identity(dest_dir) && native == Some(false) {
@@ -1107,17 +1218,20 @@ fn resolve_transfer_like<'a>(
                 item_is_move,
             ));
         }
-        // 宛先の同一性キーを導けない（フラット ID のクラウド）。同一 FS 内のネイティブ移動は
-        // 実宛先がハンドルで返る（#2755）ので専用の規則で組む。
+        // The destination's identity key cannot be derived (a flat-ID cloud). A native move within
+        // the same FS returns the real destination as a handle (#2755), so it is built by a
+        // dedicated rule.
         let to = if item_is_move && native == Some(true) {
             natively_moved_identity_key(dest_dir, rel, dest)?
         } else {
             transferred_identity_key(dest_dir, rel, dest)?
         };
-        // MEGA の出所（#2764）では子のキーの区間がハンドルで、宛先の名前の区間へ接頭辞では
-        // 差し替えられない（`…/Top/<ハンドル>` という実在しないキーになる）。頂点のキーだけを
-        // 動かし、子は下の控えた着地から組む。宛先が MEGA の経路は上（ストリーミング）と
-        // ネイティブ移動（ハンドル不変なので接頭辞で正しい）が受け持つ。
+        // For a MEGA source (#2764), the segments of a child's key are handles and cannot be
+        // replaced by prefix with the segments of the destination's name (it would become a
+        // nonexistent key `…/Top/<handle>`). Only the apex's key is moved, and children are built
+        // from the recorded landings below. Routes where the destination is MEGA are handled by the
+        // one above (streaming) and native move (the handle does not change so the prefix is
+        // correct).
         let from_by_identity =
             names_by_identity(&VirtualPath::from_string(&from)) && !names_by_identity(dest_dir);
         let mut changes = if from_by_identity {
@@ -1125,12 +1239,14 @@ fn resolve_transfer_like<'a>(
         } else {
             subtree_changes(store, keys, &from, &to, item_is_move)
         };
-        // フラット ID の出所では子のキーが `from` の配下に無く、上の接頭辞では拾えない（#2531）。
-        // ジョブが降りながら控えた配下の着地から、子ごとにキーを組む。パス型の出所の子は既に
-        // 上で拾われているので、ここで足すと二重になる。
+        // With a flat-ID source, the keys of children are not under `from`, and the prefix above
+        // does not pick them up (#2531). The key is built per child from the landings of the
+        // descendants the job recorded as it descended. Children of a path-type source were already
+        // picked up above, so adding them here would double.
         //
-        // フラット ID のキーは配下を持たないので、子は自分のキーの付与だけを見る。付与表の全キーを
-        // 子ごとに走査すると、配下の件数 × 付与数になる。
+        // A flat-ID key has nothing under it, so a child looks only at the assignments of its own
+        // key. If all keys of the assignment table were scanned per child, it would be the number
+        // of descendants × the number of assignments.
         if is_flat_id_key(&from) || from_by_identity {
             let items = info.descendant_items.get(src);
             for child in items.into_iter().flatten() {
@@ -1180,30 +1296,34 @@ fn resolve_transfer_like<'a>(
     (changes, spans)
 }
 
-/// [`removed_source_forgets`] の結果。
+/// The result of [`removed_source_forgets`].
 struct RemovedSourceForgets {
-    /// 実績の項目の番号 → その項目の区間へ足す変更。
+    /// The number of an item in the results → the changes to add to that item's span.
     anchored: HashMap<usize, Vec<TagKeyChange>>,
-    /// 配下を通る項目が 1 件も無いフォルダーの変更。記録には積まない。
+    /// Changes for folders that no item passes under. Not put in the record.
     unanchored: Vec<TagKeyChange>,
 }
 
-/// 移動の後始末（#2029）で消えた出所フォルダーの付与を落とす変更を、**どの項目の区間へ足すか**
-/// ごとに組む（#2784）。
+/// Builds, per **which item's span to add it to**, the changes that drop the assignments of the
+/// source folders removed by the cleanup of a move (#2029) (#2784).
 ///
-/// フォルダーは記録の項目ではない（降下集約・引き上げが運ぶのは配下）ので、ここで落とさないと
-/// 実体の無いキーが残骸として残る。落とすのは**そのフォルダーのキーちょうど**だけ——配下は項目
-/// として既に動いている（`Moved`）か、残っていれば後始末が失敗してここへ来ない。
+/// A folder is not a recorded item (what descent aggregation and lift carry is what is under it),
+/// so unless dropped here, a key with no entity remains as a leftover. What is dropped is **exactly
+/// the folder's key** — what is under it is already moved as items (`Moved`), or if it remained,
+/// the cleanup fails and does not come here.
 ///
-/// 区間（`tag_spans`、#2496）は実績の項目と 1 対 1 で、合計が変更列の長さに一致しなければ記録が
-/// 区切りを失う。そこで、**そのフォルダーの配下にあった項目すべて**の区間へ同じ変更を 1 件ずつ
-/// 足す——部分的な Undo で配下の**どれか 1 つ**が戻れば、戻し転送がフォルダーを作り直す
-/// （`ensure_dest_subdir`）ので、その項目の区間の打ち消しがタグを戻す（1 つの項目にだけ足すと、
-/// その項目を［スキップ］して別の子だけ戻したときに作り直した親へタグが戻らない。PR#2793
-/// レビュー P2）。重ねて当てても結果は同じ（落とす・戻すはどちらも冪等）。配下を通る項目が
-/// 無いフォルダー（元から空だった・一覧が所在を載せていて居場所を導けない）は Undo で作り直され
-/// ないので、記録に積むと打ち消し（`Copied`）が実体の無いキーへタグを戻して残骸を再生する。
-/// それらは `unanchored` へ分け、前向きでだけ当てる（[`TagFollowPlan::unrecorded_changes`]）。
+/// The spans (`tag_spans`, #2496) are 1-to-1 with the results' items, and if the total does not
+/// match the length of the list of changes, the record loses its boundaries. So the same change is
+/// added one at a time to the spans of **all items that were under that folder** — if **any one**
+/// of what is under it returns by a partial Undo, the revert transfer recreates the folder
+/// (`ensure_dest_subdir`), so the cancellation of that item's span returns the tag (if added to
+/// only one item, when that item is "Skip"ped and only another child is returned, the tag would not
+/// return to the recreated parent. PR#2793 review P2). Applying it repeatedly gives the same result
+/// (both dropping and returning are idempotent). A folder that no item passes under (originally
+/// empty, or the list carried the location and its place cannot be derived) is not recreated by
+/// Undo, so if put in the record, the cancellation (`Copied`) would return tags to a key with no
+/// entity and regenerate a leftover. Those are separated into `unanchored` and applied only in the
+/// forward direction ([`TagFollowPlan::unrecorded_changes`]).
 fn removed_source_forgets(
     store: &TagManager,
     info: &crate::application::job_manager::TransferUndoInfo,
@@ -1214,7 +1334,7 @@ fn removed_source_forgets(
         unanchored: Vec::new(),
     };
     if info.item_src_fs.len() != info.items.len() {
-        return out; // 実績の列が壊れている（`resolve_transfer_like` が追従しない）。
+        return out; // The results' lists are broken (`resolve_transfer_like` does not follow).
     }
     for removed in &info.removed_sources {
         let Some(key) = removed_source_key(sources, removed) else {
@@ -1250,11 +1370,13 @@ fn removed_source_forgets(
     out
 }
 
-/// 展開した項目の配置 `p` が、消えたフォルダー `removed` の配下にあったか（#2784）。
+/// Whether the placement `p` of an expanded item was under the removed folder `removed` (#2784).
 ///
-/// 起点（`sub_dirs` が空）なら同じトップレベル項目から展開しただけで配下。サブフォルダーなら
-/// 出所での居場所（`origin.rel_dir` の 2 番目以降。先頭は起点自身の実名）が `sub_dirs` で始まる
-/// こと——`origin` を導けない項目（一覧が所在を載せていた等）は配下と言えない。
+/// If it is the starting point (`sub_dirs` is empty), it is under it merely by having been expanded
+/// from the same top-level item. If it is a subfolder, its place at the source (the 2nd and later
+/// of `origin.rel_dir`; the first is the starting point's own real name) begins with `sub_dirs` —
+/// an item whose `origin` cannot be derived (the list carried the location, etc.) cannot be said to
+/// be under it.
 fn placed_under(
     p: &DescendedPlacement,
     removed: &crate::application::job_manager::RemovedSource,
@@ -1271,11 +1393,12 @@ fn placed_under(
         .is_some_and(|rel| rel.starts_with(&removed.sub_dirs))
 }
 
-/// 消えた出所フォルダーの同一性キー（#2784）。導けなければ `None`。
+/// The identity key of a removed source folder (#2784). `None` if it cannot be derived.
 ///
-/// 頂点（`top_src`）のキーは投入時の表から引く。子の組み方は [`descended_source_key`] と同じ
-/// 分け方——フラット ID はそのフォルダー自身の境界パス、MEGA は頂点からの相対区間（ハンドル）、
-/// パス型は頂点のキーへ実名（`sub_dirs`）を連ねる。
+/// The apex (`top_src`) key is looked up from the table at submission. How children are built
+/// follows the same split as [`descended_source_key`] — for flat IDs it is that folder's own
+/// boundary path, for MEGA the segments relative to the apex (handles), and for path types the real
+/// names (`sub_dirs`) are strung onto the apex's key.
 fn removed_source_key(
     sources: &TagSourceKeys,
     removed: &crate::application::job_manager::RemovedSource,
@@ -1297,17 +1420,19 @@ fn removed_source_key(
     Some(target.to_canonical_url())
 }
 
-/// 境界パスの区間が同一性の宛先（MEGA）へ、別の FS からストリーミングで運んだ 1 項目の変更列
-/// （#2763）。
+/// The list of changes for one item carried by streaming from another FS to a destination whose
+/// boundary-path segments are identity (MEGA) (#2763).
 ///
-/// ジョブは頂点と配下の着地を書いたノードの境界パス（`/<連鎖>/<新ハンドル>`）で記録する
-/// （`landed_identity`）。頂点も配下も新しいハンドルなので、[`subtree_changes`] の接頭辞の差し替え
-/// （`…/<頂点のハンドル>/x.txt`）は実在しないキーになる。頂点は実績の着地から、配下は控えた着地
-/// （`descendants`）から 1 件ずつ組む。
+/// The job records the landings of the apex and what is under it by the boundary path of the node
+/// that was written (`/<chain>/<new handle>`) (`landed_identity`). Both the apex and what is under
+/// it are new handles, so the prefix replacement of [`subtree_changes`] (`…/<apex handle>/x.txt`)
+/// would give a nonexistent key. The apex is built from the results' landing, and what is under it
+/// from the recorded landings (`descendants`), one at a time.
 ///
-/// 配下の出所キーは、フラット ID の出所なら子の境界パスそのもの（#2531）、それ以外は頂点のキーに
-/// 子の境界パスの相対区間を連ねる（[`descendant_source_key`]）。着地の末尾がハンドルの形でない
-/// （引き直せなかった）項目は追わない。
+/// The source key of what is under it is, for a flat-ID source, the child's boundary path itself
+/// (#2531); otherwise the apex's key strung with the segments of the child's boundary path relative
+/// to it ([`descendant_source_key`]). An item whose landing's end is not in the form of a handle
+/// (could not be looked up again) is not followed.
 fn streamed_into_handles_changes(
     store: &TagManager,
     from: &str,
@@ -1352,11 +1477,12 @@ fn streamed_into_handles_changes(
     changes
 }
 
-/// 頂点のキー `top_key` に、子の境界パス `child` の `top` からの相対区間を連ねた子のキー（#2763）。
-/// `child` が `top` の配下でなければ `None`。
+/// The child's key made by stringing onto the apex's key `top_key` the segments of the child's
+/// boundary path `child` relative to `top` (#2763). `None` if `child` is not under `top`.
 ///
-/// パス型の FS と MEGA の出所は、境界パスの区間がそのままキーの区間になる（名前・ハンドル）。
-/// 符号化はキーの組み立て（[`VirtualPath::join`]）に任せる。
+/// For path-type FSes and MEGA sources, the segments of the boundary path become the segments of
+/// the key as they are (names, handles). The encoding is left to the key construction
+/// ([`VirtualPath::join`]).
 fn descendant_source_key(top_key: &str, top: &Path, child: &Path) -> Option<String> {
     let segments = |p: &Path| -> Vec<String> {
         p.to_string_lossy()
@@ -1378,20 +1504,24 @@ fn descendant_source_key(top_key: &str, top: &Path, child: &Path) -> Option<Stri
     Some(key.to_canonical_url())
 }
 
-/// 展開（`Descend::Flatten` / `Descend::Lift`）で子へ分かれた項目の出所キーを、投入時の表
-/// （`sources`）と展開時の配置（`descended`）から組む（PR#2070 レビュー）。導けなければ `None`。
+/// Builds the source key of an item that was split into children by expansion (`Descend::Flatten` /
+/// `Descend::Lift`) from the table at submission (`sources`) and the placement at expansion
+/// (`descended`) (PR#2070 review). `None` if it cannot be derived.
 ///
-/// `src` は実績（`outcome`）の出所——投入した項目そのものではなく、展開後の子の FS 境界パス。
-/// `descended` からその配置を引き、[`DescendedPlacement::top_src`] で投入時のキーへ結び付ける。
-/// パス型の出所は頂点のキーに `origin` の実名を連ねる。フラット ID の出所は子の境界パスそのもの、
-/// MEGA の出所は頂点のキーに子の境界パスの相対区間（ハンドル）を連ねる（#2780）——この 2 つは
-/// `origin` を見ない。
+/// `src` is the source of the results (`outcome`) — not the submitted item itself, but the FS
+/// boundary path of a child after expansion. Its placement is looked up in `descended` and tied to
+/// the key at submission by [`DescendedPlacement::top_src`]. For a path-type source, the real names
+/// of `origin` are strung onto the apex's key. For a flat-ID source it is the child's boundary path
+/// itself, and for a MEGA source the segments of the child's boundary path relative to it (handles)
+/// are strung onto the apex's key (#2780) — these two do not look at `origin`.
 ///
-/// `descended` の鍵は子の境界パスで、別の接続先の同じパスの子は 1 件に上書きされる。それでも
-/// 導く鍵は正しい——`DescendedPlacement` の内容（`origin` の実名列・`dest_name` / `dest_rel_dir`・
-/// `top_src`）は境界パスの構造と展開前の器（横断集約は必ず `Flat`）だけから決まるので、同じ
-/// パスなら同じ内容になり、出所 FS で `top_src` を表から引き分ければホストごとの子キーになる
-/// （#2073）。
+/// The key of `descended` is the child's boundary path, and children with the same path from
+/// different connection destinations are overwritten into one. Even so, the key that is derived is
+/// correct — the contents of `DescendedPlacement` (the list of real names of `origin`, `dest_name`
+/// / `dest_rel_dir`, `top_src`) are decided only by the structure of the boundary path and the
+/// container before expansion (the cross-cutting aggregate always uses `Flat`), so the same path
+/// gives the same contents, and looking up `top_src` in the table by the source FS gives a per-host
+/// child key (#2073).
 fn descended_source_key(
     sources: &TagSourceKeys,
     fs: &dyn FileSystem,
@@ -1401,23 +1531,26 @@ fn descended_source_key(
     let placement = descended.get(src)?;
     let top_key = sources.get(fs, &placement.top_src)?;
     if is_flat_id_key(top_key) {
-        // フラット ID のクラウドは、子自身の境界パス（`gdrive://{id}` 形）が既にその項目
-        // 自身を指す。祖先を連ねる必要が無い（[`identity_key_of`] と同じ規則）。
-        // **`origin` は見ない**——Google Drive は名前に `/` を置けるので `origin_of` が
-        // `None` を返す子があるが、キーは名前と無関係に確定する（PR#2070 再レビュー）。
+        // For a flat-ID cloud, the child's own boundary path (the `gdrive://{id}` form) already
+        // points to that item itself. There is no need to string ancestors (the same rule as
+        // [`identity_key_of`]). **`origin` is not looked at** — Google Drive can put `/` in a name,
+        // so there are children for which `origin_of` returns `None`, but the key is settled
+        // regardless of the name (PR#2070 re-review).
         //
         // [`identity_key_of`]: crate::application::navigator::identity_key_of
         return Some(VirtualPath::from_string(&src.to_string_lossy()).to_canonical_url());
     }
     if names_by_identity(&VirtualPath::from_string(top_key)) {
-        // MEGA（#2780）はキーの区間がハンドルで、`origin` の実名を連ねると実在しないキー
-        // （`…/<頂点>/S/b.txt`）になる。子の境界パスが既にハンドルの連鎖なので、頂点からの
-        // 相対区間を頂点のキーへ連ねる。名前と無関係に確定するので `origin` は見ない。
+        // For MEGA (#2780), the segments of the key are handles, and stringing the real names of
+        // `origin` would give a nonexistent key (`…/<apex>/S/b.txt`). The child's boundary path is
+        // already a chain of handles, so the segments relative to the apex are strung onto the
+        // apex's key. It is settled regardless of the name, so `origin` is not looked at.
         return descendant_source_key(top_key, &placement.top_src, src);
     }
     let origin = placement.origin.as_ref()?;
-    // `origin.rel_dir` の先頭はトップレベル項目自身の実名——`top_key` が既にその項目を
-    // 指しているので飛ばし、2 番目以降のセグメントと `origin.name` を継ぐ。
+    // The first of `origin.rel_dir` is the real name of the top-level item itself — `top_key`
+    // already points to that item, so skip it and continue with the 2nd and later segments and
+    // `origin.name`.
     let mut target = VirtualPath::from_string(top_key);
     for seg in origin.rel_dir.iter().skip(1) {
         target = target.join(seg)?;
@@ -1425,8 +1558,8 @@ fn descended_source_key(
     Some(target.join(&origin.name)?.to_canonical_url())
 }
 
-/// `key` がフラット ID のクラウド（Google Drive / Box / pCloud）のキーか。キーは項目自身の ID で、
-/// 子のキーは親のキーの配下にならない。
+/// Whether `key` is the key of a flat-ID cloud (Google Drive / Box / pCloud). The key is the item's
+/// own ID, and the key of a child is not under the parent's key.
 fn is_flat_id_key(key: &str) -> bool {
     matches!(
         VirtualPath::from_string(key),
@@ -1434,9 +1567,11 @@ fn is_flat_id_key(key: &str) -> bool {
     )
 }
 
-/// `from` とその配下の付与を `to` の下へ動かす（`is_move`）／複写する変更を組む。
+/// Builds the changes that move (`is_move`) / copy the assignments of `from` and what is under it
+/// to under `to`.
 ///
-/// `keys` は付与表の全キー（1 操作につき 1 回だけ取る）。`from` にも配下にも付与が無ければ空。
+/// `keys` are all the keys of the assignment table (taken only once per operation). Empty if
+/// neither `from` nor what is under it has assignments.
 fn subtree_changes(
     store: &TagManager,
     keys: &[String],
@@ -1445,7 +1580,7 @@ fn subtree_changes(
     is_move: bool,
 ) -> Vec<TagKeyChange> {
     if from == to {
-        return Vec::new(); // 同じ場所への転送（名前も変わらない）。動かすものが無い。
+        return Vec::new(); // A transfer to the same place (the name does not change either). There is nothing to move.
     }
     keys.iter()
         .filter(|key| is_key_at_or_under(key, from))
@@ -1468,7 +1603,7 @@ fn subtree_changes(
         .collect()
 }
 
-/// `target` とその配下の付与を落とす変更を組む。
+/// Builds the changes that drop the assignments of `target` and what is under it.
 fn forget_subtree(store: &TagManager, keys: &[String], target: &str) -> Vec<TagKeyChange> {
     keys.iter()
         .filter(|key| is_key_at_or_under(key, target))
@@ -1482,21 +1617,23 @@ fn forget_subtree(store: &TagManager, keys: &[String], target: &str) -> Vec<TagK
         .collect()
 }
 
-/// 出所の項目列から「FS 境界パス → 同一性キー」の表を組む（#1319）。
+/// Builds a table of "FS boundary path → identity key" from the list of source items (#1319).
 ///
-/// 使えるのは**行の値が境界形へ落ちていない一覧**（書庫からの取り出し・複製・単一/一括
-/// リネーム）と、`None`＝外部ローカルパス（外部ドロップ・`CF_HDROP`・完了一覧からの再試行）
-/// だけ。**境界形へ落とす経路**（`selection_transfer_sources` を通る転送 / 削除、ツリー由来の
-/// クリップボード・登録フォルダー転送）はここを使わず `TagController::transfer_tag_keys` を
-/// 使う——落とした値からは戻せない（#2069）。
+/// It can be used only for **lists whose row values have not dropped to the boundary form**
+/// (extraction from an archive, duplicate, single/batch rename) and `None` = an external local path
+/// (external drop, `CF_HDROP`, retry from the completion list). **Routes that drop to the boundary
+/// form** (a transfer / deletion that goes through `selection_transfer_sources`, a tree-derived
+/// clipboard / bookmark transfer) do not use this but use `TagController::transfer_tag_keys` — it
+/// cannot be restored from the dropped value (#2069).
 ///
-/// `entries` は `(FS 境界パス, 表示名)`。**ジョブへ渡すのと同じ項目列**から組むこと——
-/// 一覧の `FileItem` を別途引き直すと、同じ材料から 2 度導く形になり片方だけ古くなる（#1645）。
-/// キーを導けない項目（セクション見出しの配下など）は落ちる。
+/// `entries` is `(FS boundary path, display name)`. Build it from **the same list of items as is
+/// passed to the job** — looking up the list's `FileItem` separately would derive twice from the
+/// same material and only one of them would go stale (#1645). Items whose key cannot be derived
+/// (under a section heading, etc.) are dropped.
 ///
-/// `current` が `None` なのは、アプリの一覧を経由しない出所（外部ドロップ・クリップボードの
-/// `CF_HDROP`）。項目パス自身をロケーションとして解釈する——これらはローカル物理パスなので、
-/// 一覧を通した場合と同じキーになる。
+/// `current` is `None` for sources that do not go through the app's list (external drop, the
+/// clipboard's `CF_HDROP`). The item path itself is interpreted as the location — these are local
+/// physical paths, so it gives the same key as when going through a list.
 pub fn source_keys<'a>(
     current: Option<&VirtualPath>,
     entries: impl IntoIterator<Item = (&'a Path, &'a str)>,
@@ -1507,11 +1644,12 @@ pub fn source_keys<'a>(
         .collect()
 }
 
-/// 出所の項目列から `(出所 FS, 境界パス) → 同一性キー` の表を組む（#2073）。[`source_keys`] と
-/// 同じ導出で、FS を鍵に添える版。
+/// Builds a table of `(source FS, boundary path) → identity key` from the list of source items
+/// (#2073). The same derivation as [`source_keys`], a version that attaches the FS as the key.
 ///
-/// 使いどころは [`source_keys`] と同じく、行の値が境界形へ落ちていない一覧（外部ドロップ・
-/// 書庫からの取り出し等）。境界形へ落とす経路は `TagController::transfer_tag_keys` を使う。
+/// It is used where [`source_keys`] is, lists whose row values have not dropped to the boundary
+/// form (external drop, extraction from an archive, etc.). Routes that drop to the boundary form
+/// use `TagController::transfer_tag_keys`.
 pub fn source_keys_of<'a>(
     current: Option<&VirtualPath>,
     entries: impl IntoIterator<Item = (&'a Arc<dyn FileSystem>, &'a Path, &'a str)>,
@@ -1525,11 +1663,12 @@ pub fn source_keys_of<'a>(
     table
 }
 
-/// 出所の項目 1 件の同一性キー。[`source_keys`] / [`source_keys_of`] が共有する導出（#2073）。
+/// The identity key of one source item. The derivation shared by [`source_keys`] /
+/// [`source_keys_of`] (#2073).
 ///
-/// `current` が `None` なのは、アプリの一覧を経由しない出所（外部ドロップ・クリップボードの
-/// `CF_HDROP`）。項目パス自身をロケーションとして解釈する——これらはローカル物理パスなので、
-/// 一覧を通した場合と同じキーになる。
+/// `current` is `None` for sources that do not go through the app's list (external drop, the
+/// clipboard's `CF_HDROP`). The item path itself is interpreted as the location — these are local
+/// physical paths, so it gives the same key as when going through a list.
 fn source_key(current: Option<&VirtualPath>, name: &str, path: &Path) -> Option<String> {
     match current {
         Some(listing) => crate::application::navigator::identity_key_of(listing, name, path),
@@ -1551,13 +1690,13 @@ mod tests {
         physical(p).to_canonical_url()
     }
 
-    /// 出所 1 つぶんのモック FS。`Arc` の番地で識別されるので、テストごと・FS ごとに
-    /// 新しく作る（同じ変数を使い回した箇所だけが「同じ FS」になる）。
+    /// A mock FS for one source. It is identified by the address of the `Arc`, so create a new one
+    /// for each test and each FS (only places that reuse the same variable become "the same FS").
     fn mock_fs() -> Arc<dyn FileSystem> {
         Arc::new(crate::tests::mocks::MockFileSystem::new(vec![]))
     }
 
-    /// 2 タグを定義し、`assignments` の各キーへ最初のタグを付けたストア。
+    /// A store with 2 tags defined and the first tag attached to each key of `assignments`.
     fn store_with(assigned: &[&str]) -> (TagManager, TagId, TagId) {
         let store = TagManager::new();
         let red = store.create("作業中", TagColor::Red).id;
@@ -1568,7 +1707,8 @@ mod tests {
         (store, red, blue)
     }
 
-    /// 単一 FS の転送計画（テストの大半はこれで足りる。別 FS を跨ぐケースは直接組む）。
+    /// A transfer plan for a single FS (most tests are fine with this. Cases that cross FSes are
+    /// built directly).
     fn transfer(
         fs: &Arc<dyn FileSystem>,
         is_move: bool,
@@ -1589,7 +1729,8 @@ mod tests {
         }
     }
 
-    /// 恒久削除の計画を組む。`entries` は `(FS 境界パス, 同一性キー)`、単一 FS。
+    /// Builds a plan for permanent deletion. `entries` is `(FS boundary path, identity key)`, a
+    /// single FS.
     fn forget(fs: &Arc<dyn FileSystem>, entries: &[(&str, &str)]) -> TagFollowPlan {
         TagFollowPlan::Forget {
             sources: TagSourceKeys::single_fs(
@@ -1602,9 +1743,10 @@ mod tests {
         }
     }
 
-    /// `TransferUndoInfo` の骨組み。テストが気にする欄（`items` / `item_src_fs` /
-    /// `deleted_paths` / `deleted_src_fs` / `descended_placements`）だけを渡し、他は既定値
-    /// （`clean: true`・成否に関わらないその他は `false` / 空）にする。
+    /// The skeleton of `TransferUndoInfo`. Pass only the fields the tests care about (`items` /
+    /// `item_src_fs` / `deleted_paths` / `deleted_src_fs` / `descended_placements`) and leave the
+    /// others at their defaults (`clean: true`; the other things that do not depend on success are
+    /// `false` / empty).
     fn info(
         items: Vec<(PathBuf, PathBuf)>,
         item_src_fs: Vec<SourceFs>,
@@ -1635,7 +1777,7 @@ mod tests {
         }
     }
 
-    /// 単一 FS・単一項目の転送実績。多くのテストがこの形。
+    /// Results of a transfer with a single FS and a single item. Many tests have this shape.
     fn transfer_info(fs: &Arc<dyn FileSystem>, src: &str, dest: &str) -> TransferUndoInfo {
         info(
             vec![(PathBuf::from(src), PathBuf::from(dest))],
@@ -1646,7 +1788,7 @@ mod tests {
         )
     }
 
-    /// MEGA 宛ての転送計画。`dest_fs` を渡すとネイティブ着地を追う（#2755）。
+    /// A transfer plan to MEGA. Passing `dest_fs` makes it follow native landings (#2755).
     fn mega_transfer(
         src_fs: &Arc<dyn FileSystem>,
         dest_fs: Option<&Arc<dyn FileSystem>>,
@@ -1667,7 +1809,8 @@ mod tests {
 
     const MEGA_SUB: &str = "mega://me@example.com/DIRA0001/SUBC0003";
 
-    /// 同一 FS 内の MEGA 移動は、ハンドルが変わらない実宛先へ頂点と配下のタグを移す（#2755）。
+    /// A MEGA move within the same FS moves the tags of the apex and what is under it to the actual
+    /// destination whose handle does not change (#2755).
     #[test]
     fn a_native_mega_move_moves_the_tag_and_its_descendants() {
         let child = format!("{MEGA_SUB}/FILE0002");
@@ -1692,8 +1835,9 @@ mod tests {
         }));
     }
 
-    /// ストリーミング着地の実績は書いたノードのハンドル（#2763）。引き直せず末尾が名前の形のまま
-    /// 残った実績は追わない——`/<連鎖>/report.txt` は実在しないキーになる。
+    /// The results of a streaming landing are the handle of the node written (#2763). Results that
+    /// could not be looked up again and whose end stayed in the form of a name are not followed —
+    /// `/<chain>/report.txt` would be a nonexistent key.
     #[test]
     fn a_streamed_landing_left_as_a_name_is_not_followed() {
         let (store, _, _) = store_with(&[MEGA_SUB]);
@@ -1707,7 +1851,8 @@ mod tests {
 
     const MEGA_DEST: &str = "mega://me@example.com/DIRB0002";
 
-    /// 任意の出所（`src_path` → `src_key`）から MEGA の `DIRB0002` への転送計画（#2763）。
+    /// A transfer plan from an arbitrary source (`src_path` → `src_key`) to MEGA's `DIRB0002`
+    /// (#2763).
     fn into_mega(
         src_fs: &Arc<dyn FileSystem>,
         dest_fs: &Arc<dyn FileSystem>,
@@ -1727,9 +1872,10 @@ mod tests {
         }
     }
 
-    /// 別の FS インスタンスの MEGA から運んだ項目は、ジョブが記録した着地（新しいハンドル）へ頂点も
-    /// 配下も移る（#2763）。配下は接頭辞の差し替えでなく、控えた着地から組む。
-    /// 落ちる条件: 頂点を追わない／配下を `<新頂点>/<旧ハンドル>` の実在しないキーへ移す。
+    /// An item carried from MEGA of a different FS instance moves both the apex and what is under
+    /// it to the landings the job recorded (new handles) (#2763). What is under it is built from
+    /// the recorded landings, not by prefix replacement. Fails when: it does not follow the apex /
+    /// it moves what is under it to a nonexistent key `<new apex>/<old handle>`.
     #[test]
     fn a_mega_move_from_another_fs_instance_follows_the_landed_handles() {
         let child = format!("{MEGA_SUB}/FILE0002");
@@ -1766,9 +1912,10 @@ mod tests {
         );
     }
 
-    /// ローカルのフォルダーを MEGA へ移すと、頂点と配下のタグが新しいハンドルのキーへ移る（#2763）。
-    /// 配下の出所キーは頂点のキーに子の相対区間を連ねて組む。
-    /// 落ちる条件: 配下のタグが出所に残る（残骸）／`<新頂点>/a.txt` のような名前のキーへ移す。
+    /// Moving a local folder to MEGA moves the tags of the apex and what is under it to the key of
+    /// the new handle (#2763). The source key of what is under it is built by stringing the child's
+    /// relative segments onto the apex's key. Fails when: the tags of what is under it remain at
+    /// the source (leftovers) / it moves to a name-based key such as `<new apex>/a.txt`.
     #[test]
     fn a_local_folder_moved_into_mega_carries_tags_to_the_new_handles() {
         let top = url(r"C:\work\dir");
@@ -1806,8 +1953,8 @@ mod tests {
         assert_eq!(changes.len(), 2, "{changes:?}");
     }
 
-    /// ローカルのファイルを MEGA へコピーすると、出所のタグを残したまま新しいハンドルのキーにも付く
-    /// （#2763）。落ちる条件: 追わない／出所から剥がす。
+    /// Copying a local file to MEGA leaves the source's tag and also attaches to the key of the new
+    /// handle (#2763). Fails when: it does not follow / it strips from the source.
     #[test]
     fn a_local_file_copied_into_mega_tags_the_new_handle() {
         let src = url(r"C:\work\a.txt");
@@ -1827,8 +1974,9 @@ mod tests {
         );
     }
 
-    /// フラット ID（Google Drive）のフォルダーを MEGA へ移すと、配下は子の境界パス（ID）のキーから
-    /// 新しいハンドルのキーへ移る（#2763）。落ちる条件: フラット ID の配下を追わない。
+    /// Moving a flat-ID (Google Drive) folder to MEGA moves what is under it from the key of the
+    /// child's boundary path (ID) to the key of the new handle (#2763). Fails when: it does not
+    /// follow what is under a flat ID.
     #[test]
     fn a_flat_id_folder_moved_into_mega_carries_descendant_tags() {
         let top = VirtualPath::from_string("gdrive://top").to_canonical_url();
@@ -1859,8 +2007,9 @@ mod tests {
         );
     }
 
-    /// 宛先 FS を持たない複製・計画は着地の種類を判別できないので、MEGA へは従来どおり追わない
-    /// （#2763）。落ちる条件: 判別できないのにストリーミングとして追う。
+    /// A duplicate or plan with no destination FS cannot distinguish the kind of landing, so it
+    /// does not follow to MEGA as before (#2763). Fails when: it follows as streaming though it
+    /// cannot distinguish.
     #[test]
     fn a_duplicate_into_mega_is_not_followed() {
         let (store, _, _) = store_with(&[MEGA_SUB]);
@@ -1881,7 +2030,7 @@ mod tests {
         assert!(plan.resolve(&store, true, Some(&info)).is_empty());
     }
 
-    /// コピーは配下が新ハンドルになるので追わない（#2755）。
+    /// A copy does not follow because what is under it becomes new handles (#2755).
     #[test]
     fn a_native_mega_copy_is_not_followed() {
         let (store, _, _) = store_with(&[MEGA_SUB]);
@@ -1892,7 +2041,7 @@ mod tests {
         assert!(plan.resolve(&store, true, Some(&info)).is_empty());
     }
 
-    /// `dest_fs` が無い計画はネイティブ着地を判定できないので追わない（#2755）。
+    /// A plan without `dest_fs` cannot judge a native landing, so it does not follow (#2755).
     #[test]
     fn a_plan_without_dest_fs_does_not_follow_into_mega() {
         let (store, _, _) = store_with(&[MEGA_SUB]);
@@ -1925,7 +2074,8 @@ mod tests {
         assert_eq!(store.assigned_ids(&url(r"D:\dst\a.txt")), vec![red]);
     }
 
-    /// コピーは出所のタグを**残したまま**複製先にも付ける（Finder / DOpus と同じ挙動）。
+    /// A copy attaches to the copy destination **while leaving** the source's tag (the same
+    /// behavior as Finder / DOpus).
     #[test]
     fn a_copy_tags_the_new_item_without_losing_the_source() {
         let (store, red, _) = store_with(&[&url(r"C:\work\a.txt")]);
@@ -1951,8 +2101,9 @@ mod tests {
         assert_eq!(store.assigned_ids(&url(r"D:\dst\a.txt")), vec![red]);
     }
 
-    /// #2261: 複製は出所ごとに違う宛先を追従できること。検索結果からの複製は項目ごとに親
-    /// フォルダーが違うため、1 つの `dest_dir` を全項目へ使い回す `Transfer` の形では表せない。
+    /// #2261: a duplicate can follow a different destination for each source. A duplicate from
+    /// search results has a different parent folder per item, so it cannot be expressed in the
+    /// shape of `Transfer`, which reuses one `dest_dir` for all items.
     #[test]
     fn duplicate_plan_uses_each_sources_own_destination() {
         let (store, red, _) = store_with(&[&url(r"C:\dir1\a.txt"), &url(r"C:\dir2\b.txt")]);
@@ -1997,9 +2148,9 @@ mod tests {
         );
         assert!(apply_all(&store, &changes));
 
-        // 出所のタグは残ったまま（複製はコピー）、それぞれ**自分の**宛先にも付くこと。
-        // 全項目を 1 つの宛先へまとめる変異では、b~1.txt が dir1 の下（誤ったキー）へ付いて
-        // ここが赤になる。
+        // The source's tag stays (a duplicate is a copy), and each also attaches to **its own**
+        // destination. A mutation that gathers all items to one destination would attach b~1.txt
+        // under dir1 (a wrong key) and this would turn red.
         assert_eq!(
             store.assigned_ids(&url(r"C:\dir1\a.txt")),
             vec![red.clone()]
@@ -2015,8 +2166,9 @@ mod tests {
         assert_eq!(store.assigned_ids(&url(r"C:\dir2\b~1.txt")), vec![red]);
     }
 
-    /// 宛先の名前は**実績**から取る。一意名の解決（`a (2).txt`）はワーカー側で起きるので、
-    /// 投入した名前で組むと存在しないキーへタグが移る。
+    /// The destination's name is taken from the **results**. Resolving a unique name (`a (2).txt`)
+    /// happens on the worker side, so building with the submitted name would move the tag to a key
+    /// that does not exist.
     #[test]
     fn the_destination_name_comes_from_the_outcome_not_from_the_source() {
         let (store, red, _) = store_with(&[&url(r"C:\work\a.txt")]);
@@ -2039,8 +2191,9 @@ mod tests {
         assert!(store.assigned_ids(&url(r"D:\dst\a.txt")).is_empty());
     }
 
-    /// 実績に現れなかった項目（失敗・スキップ）へは触らない。投入した一覧をそのまま信じると、
-    /// 作られなかった宛先へタグが移り、実在するほうからは消える。
+    /// It does not touch items that did not appear in the results (failure, skip). Trusting the
+    /// submitted list as it is would move the tag to a destination that was never created and
+    /// remove it from the one that exists.
     #[test]
     fn items_missing_from_the_outcome_keep_their_tags() {
         let (store, red, _) = store_with(&[&url(r"C:\work\a.txt"), &url(r"C:\work\b.txt")]);
@@ -2055,7 +2208,7 @@ mod tests {
             ],
         );
 
-        // b.txt は失敗して実績に現れない。
+        // b.txt failed and does not appear in the results.
         let changes = plan.resolve(
             &store,
             true,
@@ -2068,8 +2221,9 @@ mod tests {
         assert!(store.assigned_ids(&url(r"D:\dst\b.txt")).is_empty());
     }
 
-    /// フォルダーを動かすと配下の付与ごと動く。1 件ずつの移動より起きやすい経路で、
-    /// 「整理したらタグが全部外れた」の主犯。
+    /// Moving a folder moves the assignments under it along with it. A route that occurs more
+    /// easily than moving one at a time, and the main culprit of "I organized and all the tags came
+    /// off".
     #[test]
     fn moving_a_folder_carries_the_tags_of_everything_under_it() {
         let (store, red, _) = store_with(&[
@@ -2092,12 +2246,13 @@ mod tests {
             store.assigned_ids(&url(r"D:\dst\work\docs\a.txt")),
             vec![red.clone()]
         );
-        // 名前が伸びただけの隣のフォルダーは巻き込まない。
+        // A neighboring folder whose name is merely longer is not dragged in.
         assert_eq!(store.assigned_ids(&url(r"C:\work2\other.txt")), vec![red]);
     }
 
-    /// 階層再現（#1645）の配置を通す。通さないと追従だけが平坦化し、別フォルダーの同名
-    /// ファイル 2 件が 1 つのキーへ集まって片方のタグが消える。
+    /// Passes the placement of hierarchy preservation (#1645). If not passed, only the following
+    /// flattens, and two files of the same name in different folders gather into one key and one
+    /// tag vanishes.
     #[test]
     fn the_recreated_hierarchy_is_carried_into_the_new_key() {
         let (store, red, _) = store_with(&[&url(r"C:\src\2024\a.txt")]);
@@ -2136,21 +2291,25 @@ mod tests {
         assert!(store.assigned_ids(&url(r"D:\dst\a.txt")).is_empty());
     }
 
-    /// 集中複写 / 集中移動（#1479）で畳んだ名前にも追従する。**計画に欄を足す必要は無い**。
+    /// It also follows the names folded by flatten copy / flatten move (#1479). **There is no need
+    /// to add a field to the plan**.
     ///
-    /// 宛先キーの名前は [`transferred_identity_key`] が**実績の宛先パスから**採るので、
-    /// 畳んだ名前はそこにもう入っている。`rel_dirs` を別に持っているのは、宛先ディレクトリを
-    /// FS 境界パスでなく正規 URL の側から組み直すために**セグメント列だけ**が要るからで、
-    /// 名前はそれとは別の経路で届く。
+    /// The destination key's name is taken by [`transferred_identity_key`] **from the results'
+    /// destination path**, so the folded name is already in it. The reason `rel_dirs` is held
+    /// separately is that, in order to rebuild the destination directory from the canonical URL
+    /// side rather than the FS boundary path, **only the segment list** is needed, and the name
+    /// arrives by a different route from that.
     ///
-    /// 記録しておかないと、追従の欄を増やす向きで直そうとして同じ材料を 2 度導く形になる。
+    /// If this is not recorded, someone trying to fix it in the direction of adding a field to the
+    /// following would end up deriving the same material twice.
     ///
     /// [`transferred_identity_key`]: crate::application::navigator::transferred_identity_key
     #[test]
     fn a_folded_name_is_followed_without_a_field_of_its_own() {
         let (store, red, _) = store_with(&[&url(r"C:\src\2024\a.txt")]);
         let fs = mock_fs();
-        // 集中複写はサブフォルダーを切らない＝ `rel_dirs` は空のまま（`transfer` 既定と同じ）。
+        // Flatten copy does not cut subfolders = `rel_dirs` stays empty (the same as the `transfer`
+        // default).
         let plan = transfer(
             &fs,
             true,
@@ -2204,9 +2363,11 @@ mod tests {
         }
     }
 
-    /// #2527: 移動のやり直しが宛先の同名フォルダー `D\a` へ降りて子を運んだら、付け替えは着地側
-    /// （`to`）が運んだ子の配下にあるものだけを子ごとに分ける。降りたフォルダー自身（`D\a`）と
-    /// 運ばなかった子（`D\a\skip.txt`）の付け替えは捨てる——当てると利用者のフォルダーにタグが付く。
+    /// #2527: when the redo of a move descended into the same-named folder `D\a` at the destination
+    /// and carried children, the re-pointing is divided, for each child, only for those whose
+    /// landing side (`to`) is under the carried child. The re-pointing of the folder descended into
+    /// (`D\a`) itself and of the children that were not carried (`D\a\skip.txt`) is discarded —
+    /// applying it would attach tags to the user's folder.
     #[test]
     fn partition_moves_under_splits_by_the_landing_to() {
         let changes = vec![
@@ -2226,8 +2387,8 @@ mod tests {
         );
     }
 
-    /// #2527: 戻し（Undo）の着地側は `from`。同じ変更でも、`from` 側の頂点で振り分ける——`to` 側で
-    /// 見ると 1 件も当たらない。
+    /// #2527: the landing side of a revert (Undo) is `from`. Even for the same change, it is sorted
+    /// by the apex on the `from` side — looking at the `to` side gives not a single hit.
     #[test]
     fn partition_moves_under_splits_by_the_landing_from_on_undo() {
         let changes = vec![
@@ -2245,9 +2406,10 @@ mod tests {
         );
     }
 
-    /// #2353: フォルダー `a -> b` の改名の記録（配下 `x.txt` の付け替えを含む）。Undo の戻しが
-    /// `a (2)` に着地したら、打ち消しの着地（`from` 側）を頂点も配下も `a (2)` へ直す。`to` 側
-    /// （出発）と、別の項目の変更には触らない。
+    /// #2353: the record of renaming the folder `a -> b` (including the re-pointing of `x.txt`
+    /// under it). If Undo's revert landed at `a (2)`, the cancellation's landing (`from` side) is
+    /// fixed to `a (2)` for both the apex and what is under it. The `to` side (departure) and the
+    /// changes of other items are not touched.
     #[test]
     fn retarget_landings_moves_the_undo_landing_to_the_actual_name() {
         let changes = vec![
@@ -2266,16 +2428,17 @@ mod tests {
         );
     }
 
-    /// #2353（PR#2355 レビュー P2）: フォルダー自身は未タグで配下だけにタグがある——記録に頂点の
-    /// 変更が無い——場合も、配下の着地を実際の頂点の下へ直す。頂点の変更を手がかりにすると
-    /// 何も直らず、タグは衝突相手の同名の子（`a\x.txt`）へ戻される。
+    /// #2353 (PR#2355 review P2): even when the folder itself is untagged and only what is under it
+    /// has tags — the record has no change of the apex — the landings of what is under it are fixed
+    /// to under the actual apex. Taking the apex's change as the clue would fix nothing, and the
+    /// tag would be returned to the same-named child of the collision counterpart (`a\x.txt`).
     #[test]
     fn retarget_landings_fixes_descendants_without_a_change_for_the_top() {
         let changes = vec![
             moved(r"C:\w\a\x.txt", r"C:\w\b\x.txt"),
             moved(r"C:\w\a\s\y.txt", r"C:\w\b\s\y.txt"),
         ];
-        // Undo（`b -> a` の戻しが `a (2)` に着地）。
+        // Undo (the revert of `b -> a` landed at `a (2)`).
         assert_eq!(
             retarget_landings(&changes, &[landing("b", "a", "a (2)")], false),
             vec![
@@ -2283,7 +2446,7 @@ mod tests {
                 moved(r"C:\w\a (2)\s\y.txt", r"C:\w\b\s\y.txt"),
             ]
         );
-        // Redo（`a -> b` のやり直しが `b (2)` に着地）。
+        // Redo (the redo of `a -> b` landed at `b (2)`).
         assert_eq!(
             retarget_landings(&changes, &[landing("a", "b", "b (2)")], true),
             vec![
@@ -2293,8 +2456,9 @@ mod tests {
         );
     }
 
-    /// #2353: Redo（記録をそのまま当てる）は `to` 側が着地。`b.txt` が埋まっていて `b (2).txt` に
-    /// 着地したら `to` を直す。計画どおりの着地・頂点の見つからない改名では変えない。
+    /// #2353: Redo (applying the record as it is) has the `to` side as the landing. If `b.txt` was
+    /// occupied and it landed at `b (2).txt`, `to` is fixed. A landing as planned, or a rename
+    /// whose apex is not found, is not changed.
     #[test]
     fn retarget_landings_moves_the_redo_landing_and_keeps_the_rest() {
         let changes = vec![moved(r"C:\w\a.txt", r"C:\w\b.txt")];
@@ -2305,12 +2469,12 @@ mod tests {
         assert_eq!(
             retarget_landings(&changes, &[landing("a.txt", "b.txt", "b.txt")], true),
             changes,
-            "計画どおりなら変えない"
+            "unchanged if as planned"
         );
         assert_eq!(
             retarget_landings(&changes, &[landing("zzz.txt", "b.txt", "b (2).txt")], true),
             changes,
-            "出発の名前が合わない（別の項目）なら変えない"
+            "unchanged if the departure name does not match (a different item)"
         );
     }
 
@@ -2321,8 +2485,9 @@ mod tests {
         }
     }
 
-    /// #2499: 移動 `C:\src\a.txt -> C:\dst\a.txt` の戻しが `a (2).txt` に着地したら、打ち消しの
-    /// 着地（`from` 側）を直す。出発側（`to`）と、別の項目の変更には触らない。
+    /// #2499: if the revert of the move `C:\src\a.txt -> C:\dst\a.txt` landed at `a (2).txt`, the
+    /// cancellation's landing (`from` side) is fixed. The departure side (`to`) and the changes of
+    /// other items are not touched.
     #[test]
     fn retarget_move_landings_moves_the_undo_landing_to_the_actual_name() {
         let changes = vec![
@@ -2342,8 +2507,8 @@ mod tests {
         );
     }
 
-    /// #2499: やり直し（`to` 側が着地）が `C:\dst\a (2).txt` に着地したら `to` を直す。計画
-    /// どおりの着地の項目はそのまま。
+    /// #2499: if the redo (the `to` side is the landing) landed at `C:\dst\a (2).txt`, `to` is
+    /// fixed. An item whose landing is as planned is left as it is.
     #[test]
     fn retarget_move_landings_moves_the_redo_landing_and_keeps_the_rest() {
         let changes = vec![
@@ -2366,9 +2531,10 @@ mod tests {
         );
     }
 
-    /// #2499: 頂点は名前でなくパスで特定する。フォルダー `C:\s\a`（未タグ）の配下 `a\f.txt` に
-    /// だけタグがある。名前 `a` で探すと内側の `a` を頂点と取り違え、`C:\s\a\a (2)\f.txt` へ
-    /// 付く（衝突相手の配下）。正しくは `C:\s\a (2)\a\f.txt`。
+    /// #2499: the apex is identified not by name but by path. Only `a\f.txt` under the folder
+    /// `C:\s\a` (untagged) has a tag. Searching by the name `a` would mistake the inner `a` for the
+    /// apex and attach to `C:\s\a\a (2)\f.txt` (under the collision counterpart). Correctly it is
+    /// `C:\s\a (2)\a\f.txt`.
     #[test]
     fn retarget_move_landings_finds_the_top_by_path_not_by_name() {
         let changes = vec![moved(r"C:\s\a\a\f.txt", r"C:\d\a\a\f.txt")];
@@ -2378,8 +2544,9 @@ mod tests {
         );
     }
 
-    /// 入れ子の頂点が両方当たるときは、着地の並び順によらず計画上の頂点が長い方で付け替える
-    /// （#2764 で先着から最長一致へ変えた）。落ちる条件: 先に並んだ頂点が勝つ。
+    /// When nested apexes both match, it re-points by the one whose planned apex is longer,
+    /// regardless of the order of the landings (#2764 changed from first-come to longest match).
+    /// Fails when: the apex that came first wins.
     #[test]
     fn retarget_move_landings_prefers_the_longest_top_regardless_of_order() {
         let changes = vec![moved(r"C:\s\a\b\f.txt", r"C:\d\a\b\f.txt")];
@@ -2396,8 +2563,9 @@ mod tests {
         );
     }
 
-    /// #2499: 親が変わった着地・記録に頂点の見つからない着地は直さない（記録どおり）。フラット ID の
-    /// クラウドの着地は実績の ID で直る（下のテスト。#2508）。
+    /// #2499: a landing whose parent changed, and a landing whose apex is not found in the record,
+    /// are not fixed (as recorded). The landing of a flat-ID cloud is fixed by the results' ID (the
+    /// test below. #2508).
     #[test]
     fn retarget_move_landings_leaves_reparented_or_unrecorded_landings() {
         let changes = vec![moved(r"C:\src\a.txt", r"C:\dst\a.txt")];
@@ -2408,7 +2576,7 @@ mod tests {
                 false
             ),
             changes,
-            "親が違うなら変えない"
+            "unchanged if the parent differs"
         );
         assert_eq!(
             retarget_move_landings(
@@ -2417,14 +2585,16 @@ mod tests {
                 false
             ),
             changes,
-            "頂点が記録に無いなら変えない"
+            "unchanged if the apex is not in the record"
         );
     }
 
-    /// #2508: Google Drive / Box からローカルへ移した項目の戻しはクラウドへ作り直すので ID が
-    /// 変わる。打ち消しの着地（`from` 側＝旧 ID のキー）を実績の新しい ID のキーへ直す——旧 ID へ
-    /// 戻すと新しい実体にタグが付かず、旧キーは残骸になる。記録上の着地は初回が `gdrive://{id}`、
-    /// 作り直した記録（2 回目以降の戻し）では裸の ID。ID の違う別の項目には触らない。
+    /// #2508: the revert of an item moved from Google Drive / Box to local recreates it in the
+    /// cloud, so the ID changes. The cancellation's landing (`from` side = the old ID's key) is
+    /// fixed to the key of the new ID in the results — returning to the old ID would not attach the
+    /// tag to the new entity, and the old key would become a leftover. The landing in the record is
+    /// `gdrive://{id}` the first time, and a bare ID in a rebuilt record (the second and later
+    /// reverts). Another item with a different ID is not touched.
     #[test]
     fn retarget_move_landings_rekeys_a_flat_id_undo_landing_by_the_actual_id() {
         let key = |s: &str| VirtualPath::from_string(s).to_canonical_url();
@@ -2469,9 +2639,10 @@ mod tests {
         );
     }
 
-    /// #2499（セルフレビュー medium）: 実際の着地はシェルが実体の綴りで返し、記録は利用者が
-    /// 開いた綴りのことがある。親の大小文字が違うだけなら同じ親として直す——別の親と見なすと
-    /// タグは利用者が作った同名の `a.txt` に付く。
+    /// #2499 (self-review medium): the actual landing is returned by the shell in the entity's
+    /// spelling, and the record may be in the spelling the user opened. If only the case of the
+    /// parent differs, it is fixed as the same parent — if regarded as a different parent, the tag
+    /// would attach to the `a.txt` of the same name that the user created.
     #[test]
     fn retarget_move_landings_treats_a_case_only_parent_difference_as_the_same_parent() {
         let changes = vec![moved(r"c:\work\a.txt", r"C:\dst\a.txt")];
@@ -2485,9 +2656,11 @@ mod tests {
         );
     }
 
-    /// #2499（PR#2505 レビュー P2）: 記録は着地の作り直しで実体の綴り（`C:\Work\a (2).txt`）に
-    /// なるが、タグのキーは前回の付け替えで利用者の綴り（`c:/work/…`）のまま。次の衝突でも頂点を
-    /// 見つけて直す——厳密比較だと素通りし、利用者の同名の `a (2).txt` にタグが付く。
+    /// #2499 (PR#2505 review P2): the record becomes the entity's spelling (`C:\Work\a (2).txt`) by
+    /// rebuilding the landing, but the tag's key stays as the user's spelling (`c:/work/…`) from
+    /// the previous re-pointing. The apex is still found at the next collision and fixed — a strict
+    /// comparison would pass through and the tag would attach to the user's `a (2).txt` of the same
+    /// name.
     #[test]
     fn retarget_move_landings_finds_a_top_whose_key_is_spelled_differently() {
         let changes = vec![moved(r"c:\work\a (2).txt", r"C:\dst\a.txt")];
@@ -2501,8 +2674,8 @@ mod tests {
         );
     }
 
-    /// #2499: やり直しでも、頂点のフォルダー自身は未タグで配下だけにタグがある場合に、配下の
-    /// 着地を実際の頂点の下へ直す。
+    /// #2499: also for redo, when the apex folder itself is untagged and only what is under it has
+    /// tags, the landings of what is under it are fixed to under the actual apex.
     #[test]
     fn retarget_move_landings_fixes_redo_descendants_without_a_change_for_the_top() {
         let changes = vec![moved(r"C:\s\a\x.txt", r"C:\d\a\x.txt")];
@@ -2519,9 +2692,11 @@ mod tests {
         }
     }
 
-    /// #2514: コピーのやり直しが `C:\dst\a (2).txt` に着地したら、写しの宛先（`Copied::to`）と
-    /// その打ち消し（`Forgotten::key`）を着地へ直す。頂点のフォルダーが未タグで配下だけに写しが
-    /// ある場合も直す。計画どおりの着地の項目と、着地を語らない付け替えには触らない。
+    /// #2514: if the redo of a copy landed at `C:\dst\a (2).txt`, the copy's destination
+    /// (`Copied::to`) and its cancellation (`Forgotten::key`) are fixed to the landing. It also
+    /// fixes the case where the apex folder is untagged and the copies are only under it. Items
+    /// whose landing is as planned, and re-pointings that do not describe a landing, are not
+    /// touched.
     #[test]
     fn retarget_copy_landings_moves_copies_to_the_actual_landing() {
         let changes = vec![
@@ -2556,7 +2731,8 @@ mod tests {
         );
     }
 
-    /// #2514: 親が変わった着地・記録に頂点の見つからない着地は直さない（移動と同じ条件）。
+    /// #2514: a landing whose parent changed and a landing whose apex is not found in the record
+    /// are not fixed (the same condition as a move).
     #[test]
     fn retarget_copy_landings_leaves_reparented_or_unknown_landings() {
         let changes = vec![copied(r"C:\dst\a.txt")];
@@ -2566,7 +2742,7 @@ mod tests {
                 &[move_landing(r"C:\dst\a.txt", r"C:\other\a (2).txt")]
             ),
             changes,
-            "親が違うなら変えない"
+            "unchanged if the parent differs"
         );
         assert_eq!(
             retarget_copy_landings(
@@ -2574,12 +2750,12 @@ mod tests {
                 &[move_landing(r"C:\zzz\a.txt", r"C:\zzz\a (2).txt")]
             ),
             changes,
-            "頂点が記録に無いなら変えない"
+            "unchanged if the apex is not in the record"
         );
     }
 
-    /// #2353: 単一リネームは、実績が運ぶ実名（衝突回避で付いた `b (2).txt`）へ付け替える。
-    /// 実績が無ければ投入時の名前。
+    /// #2353: a single rename is re-pointed to the real name the results carry (the `b (2).txt`
+    /// given by collision avoidance). If there are no results, the name at submission.
     #[test]
     fn a_rename_follows_the_actual_destination_when_reported() {
         let (store, red, _) = store_with(&[&url(r"C:\work\a.txt")]);
@@ -2609,8 +2785,9 @@ mod tests {
         assert!(store.assigned_ids(&url(r"C:\work\a.txt")).is_empty());
     }
 
-    /// 一括リネーム（#935）は**実際に改名できた分だけ**。途中キャンセルで残った項目へ触ると、
-    /// 画面上は旧名のままなのにタグだけ新名へ移る。
+    /// Batch rename (#935) is **only for those that could actually be renamed**. Touching the items
+    /// left by a cancellation partway would make only the tag move to the new name while the screen
+    /// still shows the old name.
     #[test]
     fn a_batch_rename_follows_only_what_actually_got_renamed() {
         let (store, red, _) = store_with(&[&url(r"C:\work\a.txt"), &url(r"C:\work\b.txt")]);
@@ -2645,11 +2822,13 @@ mod tests {
         assert_eq!(store.assigned_ids(&url(r"C:\work\b.txt")), vec![red]);
     }
 
-    /// 一括リネームは項目ごとの変更件数を実績順に返す（#2358）。配下だけにタグがある項目は
-    /// 頂点の変更が無くても件数を持ち、タグの無い項目・`sources` に無い項目は 0。
+    /// Batch rename returns the number of changes per item in results order (#2358). An item with
+    /// tags only under it has a count even without a change of the apex, and an item without tags
+    /// or not in `sources` is 0.
     #[test]
     fn batch_rename_resolve_with_spans_counts_changes_per_item() {
-        // a は配下（x, y）だけタグ付き（頂点 a にタグ無し）。b は頂点と配下 z にタグ付き。
+        // a has tags only under it (x, y) (the apex a has no tag). b has tags on the apex and on z
+        // under it.
         let (store, _, _) = store_with(&[
             &url(r"C:\work\a\x.txt"),
             &url(r"C:\work\a\y.txt"),
@@ -2687,17 +2866,19 @@ mod tests {
                 (PathBuf::from(r"C:\work\unknown"), 0),
             ])
         );
-        assert_eq!(changes.len(), 4, "合計は変更列の長さに一致する");
+        assert_eq!(changes.len(), 4, "total equals the number of changes");
 
-        // `resolve` は同じ変更列を返す。
+        // `resolve` returns the same list of changes.
         let only_a = outcome(vec![pair(r"C:\work\a", r"C:\work\001")]);
         let (from_spans, _) = plan.resolve_with_spans(&store, true, Some(&only_a));
         assert_eq!(from_spans.len(), 2);
         assert_eq!(plan.resolve(&store, true, Some(&only_a)), from_spans);
     }
 
-    /// #2496: 転送も項目ごとの件数を実績順に返す（移動の Undo / Redo の部分失敗でタグを分ける
-    /// 区切り）。出所キーを引けない項目も件数 0 で積み、合計は変更列の長さに一致する。
+    /// #2496: a transfer also returns the number of changes per item in results order (the boundary
+    /// for separating tags in the partial failure of the Undo / Redo of a move). Items whose source
+    /// key cannot be looked up are also stacked with count 0, and the total matches the length of
+    /// the list of changes.
     #[test]
     fn transfer_resolve_with_spans_counts_changes_per_item() {
         let (store, _, _) = store_with(&[
@@ -2737,35 +2918,38 @@ mod tests {
                 (PathBuf::from(r"C:\work\b"), 1),
             ])
         );
-        assert_eq!(changes.len(), 3, "合計は変更列の長さに一致する");
+        assert_eq!(changes.len(), 3, "total equals the number of changes");
         assert_eq!(plan.resolve(&store, true, Some(&outcome)), changes);
 
-        // 実績が無ければ両方空（区切りは `Some` のまま）。
+        // With no results both are empty (the boundaries stay `Some`).
         assert_eq!(
             plan.resolve_with_spans(&store, true, None),
             (Vec::new(), Some(Vec::new()))
         );
     }
 
-    /// 恒久削除は配下ごと落とす。
+    /// Permanent deletion drops what is under it too.
     #[test]
     fn a_permanent_delete_forgets_the_subtree() {
         let (store, _, _) = store_with(&[&url(r"C:\work"), &url(r"C:\work\docs\a.txt")]);
         let fs = mock_fs();
         let plan = forget(&fs, &[(r"C:\work", &url(r"C:\work"))]);
 
-        // 成功時は実績を見ない（投入した全件を消したという契約）。
+        // On success the results are not looked at (the contract that everything submitted was
+        // removed).
         let changes = plan.resolve(&store, true, None);
         apply_all(&store, &changes);
         assert!(store.snapshot().assignments.is_empty());
     }
 
-    /// **部分的にしか消えなかった恒久削除は、消えた分のタグだけを落とす**（#1764）。
+    /// **A permanent deletion that removed only part drops only the tags of what was removed**
+    /// (#1764).
     ///
-    /// 以前はジョブ全体の成功を条件にしていたので、2 件のうち 1 件だけ消えた削除では
-    /// **消えた側のタグが残った**（`changed_any` は「何かは消えた」までしか言わないので
-    /// 判定材料にできなかった）。逆に成功へ賭けて全件落とすと、実体は在るのにタグだけ
-    /// 黙って消える——だから実績（どれが消えたか）で絞る。
+    /// It used to be conditioned on the success of the whole job, so in a deletion where only 1 of
+    /// 2 was removed, **the tag of the removed side remained** (`changed_any` says only "something
+    /// was removed", so it could not be the material for the decision). Conversely, betting on
+    /// success and dropping all would make only the tag silently vanish while the entity exists —
+    /// so it narrows by the results (which were removed).
     #[test]
     fn a_partially_failed_permanent_delete_forgets_only_what_it_destroyed() {
         let (store, red, _) = store_with(&[&url(r"C:\work\gone.txt"), &url(r"C:\work\left.txt")]);
@@ -2778,7 +2962,7 @@ mod tests {
             ],
         );
 
-        // 1 件目は消えて 2 件目が失敗＝ジョブは Err。
+        // The 1st was removed and the 2nd failed = the job is Err.
         let changes = plan.resolve(
             &store,
             false,
@@ -2794,16 +2978,17 @@ mod tests {
 
         assert!(
             store.assigned_ids(&url(r"C:\work\gone.txt")).is_empty(),
-            "消えた側の付与は落とす"
+            "the assignment of the removed side is dropped"
         );
         assert_eq!(
             store.assigned_ids(&url(r"C:\work\left.txt")),
             vec![red],
-            "残った側の付与は触らない"
+            "the assignment of the remaining side is not touched"
         );
     }
 
-    /// 1 件も消えていなければ何も落とさない（成功していても実績が無ければ触らない）。
+    /// If nothing was removed, nothing is dropped (even on success, if there are no results it is
+    /// not touched).
     #[test]
     fn a_permanent_delete_that_destroyed_nothing_forgets_nothing() {
         let (store, red, _) = store_with(&[&url(r"C:\work\a.txt")]);
@@ -2825,8 +3010,9 @@ mod tests {
         assert_eq!(store.assigned_ids(&url(r"C:\work\a.txt")), vec![red]);
     }
 
-    /// Undo は前向きの実績を打ち消すだけ。逆向きのキーを導出し直さないので、Undo/Redo の
-    /// 投入経路が前向きの合流点を通らなくても取りこぼさない。
+    /// Undo only cancels the forward results. It does not derive the reverse key again, so it does
+    /// not miss anything even if the submission route of Undo/Redo does not go through the forward
+    /// merge point.
     #[test]
     fn reverting_a_move_puts_the_tag_back() {
         let (store, red, _) = store_with(&[&url(r"C:\work\a.txt")]);
@@ -2848,12 +3034,13 @@ mod tests {
         assert_eq!(store.assigned_ids(&url(r"C:\work\a.txt")), vec![red]);
         assert!(store.assigned_ids(&url(r"D:\dst\a.txt")).is_empty());
 
-        // Redo（もう一度適用）で元へ戻る。
+        // Redo (applying again) returns it to the original.
         apply_all(&store, &changes);
         assert!(store.assigned_ids(&url(r"C:\work\a.txt")).is_empty());
     }
 
-    /// コピーの Undo は複製先の付与だけを落とす。出所には触らない。
+    /// The Undo of a copy drops only the assignments of the copy destination. It does not touch the
+    /// source.
     #[test]
     fn reverting_a_copy_only_drops_the_new_items_tags() {
         let (store, red, _) = store_with(&[&url(r"C:\work\a.txt")]);
@@ -2876,7 +3063,8 @@ mod tests {
         assert!(store.assigned_ids(&url(r"D:\dst\a.txt")).is_empty());
     }
 
-    /// 宛先に元から付いていたタグは、追従で消えない（上書きコピーで踏む）。
+    /// Tags that were already attached to the destination are not erased by following (hit with an
+    /// overwriting copy).
     #[test]
     fn the_destinations_own_tags_survive_the_follow() {
         let (store, red, blue) = store_with(&[&url(r"C:\work\a.txt")]);
@@ -2899,7 +3087,8 @@ mod tests {
         assert_eq!(store.assigned_ids(&url(r"D:\dst\a.txt")), vec![blue, red]);
     }
 
-    /// 付与の無い項目の転送では、追従の対象が 1 件も出ない（保存も再描画も起こさない）。
+    /// For a transfer of items without assignments, no target of following appears (no save or
+    /// redraw occurs).
     #[test]
     fn a_transfer_of_untagged_items_changes_nothing() {
         let (store, _, _) = store_with(&[]);
@@ -2919,7 +3108,8 @@ mod tests {
         assert!(!apply_all(&store, &changes));
     }
 
-    /// 出所の項目列からキーを組む。合成一覧（`tag://{id}`）の行は項目パス自身がロケーション。
+    /// Builds keys from the list of source items. For a row of a synthetic list (`tag://{id}`), the
+    /// item path itself is the location.
     #[test]
     fn source_keys_follow_the_listings_own_rules() {
         let local = physical(r"C:\work");
@@ -2934,9 +3124,9 @@ mod tests {
             Some(&aggregate),
             [(Path::new("sftp://host/home/alice/a.txt"), "a.txt")],
         );
-        // 接続型 FS の通常一覧: 項目パスは**境界形**なので、一覧のロケーションが無いと
-        // キーを導けない。クリップボードがコピー時の一覧を覚えている理由がこれ
-        // （`VirtualClipboardSource::listing`, PR #1775 レビュー P2）。
+        // Normal list of a connection FS: the item path is the **boundary form**, so without the
+        // list's location the key cannot be derived. This is why the clipboard remembers the list
+        // at copy time (`VirtualClipboardSource::listing`, PR #1775 review P2).
         let sftp = VirtualPath::from_string("sftp://host/remote");
         let with_listing = source_keys(Some(&sftp), [(Path::new("/remote/a.txt"), "a.txt")]);
         assert_eq!(
@@ -2945,7 +3135,7 @@ mod tests {
                 .map(String::as_str),
             Some(
                 sftp.join("a.txt")
-                    .expect("配下を持つ場所")
+                    .expect("a location that has children")
                     .to_canonical_url()
                     .as_str()
             )
@@ -2953,11 +3143,12 @@ mod tests {
         let without_listing = source_keys(None, [(Path::new("/remote/a.txt"), "a.txt")]);
         assert!(
             without_listing[Path::new("/remote/a.txt")].starts_with("file://"),
-            "一覧が分からないと `file://` に化ける: {:?}",
+            "without the list it turns into `file://`: {:?}",
             without_listing
         );
 
-        // 合成一覧の行が持つのは正規 URL そのもの。往復で正規形（既定ポートの補完など）へ揃う。
+        // What a row of a synthetic list holds is the canonical URL itself. It is aligned to the
+        // canonical form (completion of the default port, etc.) by round-trip.
         let canonical = VirtualPath::from_string("sftp://host/home/alice/a.txt").to_canonical_url();
         assert_eq!(
             cross
@@ -2968,7 +3159,7 @@ mod tests {
         assert!(canonical.starts_with("sftp://"), "{canonical}");
     }
 
-    /// [`source_keys_of`] は [`source_keys`] と同じ導出に FS を添える（#2073）。
+    /// [`source_keys_of`] attaches the FS to the same derivation as [`source_keys`] (#2073).
     #[test]
     fn source_keys_of_attaches_the_fs_to_the_same_derivation() {
         let fs = mock_fs();
@@ -2978,17 +3169,18 @@ mod tests {
             table.get(fs.as_ref(), Path::new(r"C:\work\a.txt")),
             Some(&url(r"C:\work\a.txt"))
         );
-        // 別の FS からは引けない（鍵は `(FS, パス)` の対）。
+        // It cannot be looked up from another FS (the key is the pair `(FS, path)`).
         assert_eq!(
             table.get(mock_fs().as_ref(), Path::new(r"C:\work\a.txt")),
             None
         );
     }
 
-    // ─── 展開する転送（#1984 / #1439）の出所キー（PR#2070 レビュー） ────────────
+    // ─── Source keys of expanding transfers (#1984 / #1439) (PR#2070 review) ────────────
 
-    /// 展開時の配置 1 件。`origin` は「戻し先から見た元の親の実名列」と「元の実名」、
-    /// `top_src` は投入したトップレベル項目の FS 境界パス。
+    /// One placement at expansion. `origin` is "the list of real names of the original parent as
+    /// seen from the restore destination" and "the original real name", and `top_src` is the FS
+    /// boundary path of the submitted top-level item.
     fn descended_placement(
         top_src: &str,
         origin_rel: &[&str],
@@ -3005,11 +3197,12 @@ mod tests {
         }
     }
 
-    /// 引き上げ（#1439）で親へ運ばれた子は、投入時の表に無くても配置から出所キーを組んで
-    /// 追従する。
+    /// A child carried to the parent by lift (#1439) follows by building the source key from the
+    /// placement even if it is not in the table at submission.
     ///
-    /// 落ちる条件: 子を対象外にする（従来の `sources.get(fs, src)` が無ければ `continue` する
-    /// だけの実装）——引き上げた子に付いていたタグが旧ロケーションに残る。
+    /// Fails when: it makes the child out of scope (an implementation that merely does `continue`
+    /// if the old `sources.get(fs, src)` is missing) — the tag attached to the lifted child remains
+    /// at the old location.
     #[test]
     fn a_lifted_child_carries_its_tag_to_the_new_key() {
         let (store, red, _) = store_with(&[&url(r"C:\p\sub\a.txt")]);
@@ -3040,8 +3233,9 @@ mod tests {
         assert_eq!(store.assigned_ids(&url(r"C:\p\a.txt")), vec![red]);
     }
 
-    /// 引き上げた子がフォルダーなら、その配下ごと追従する（`subtree_changes` が既に持つ
-    /// 「配下ごと動く」規則が、展開由来のキーでも効くことの確認）。
+    /// If the lifted child is a folder, it follows together with what is under it (confirming that
+    /// the rule "moves together with what is under it" that `subtree_changes` already has also
+    /// works for keys derived from expansion).
     #[test]
     fn a_lifted_subfolder_carries_its_subtree() {
         let (store, red, _) = store_with(&[&url(r"C:\p\sub\inner\c.txt")]);
@@ -3072,7 +3266,8 @@ mod tests {
         assert_eq!(store.assigned_ids(&url(r"C:\p\inner\c.txt")), vec![red]);
     }
 
-    /// 降下集約（#1984）で畳んだ名前へ落ちたファイルも、配置から出所キーを組んで追従する。
+    /// A file that fell to the name folded by descent aggregation (#1984) also follows by building
+    /// the source key from the placement.
     #[test]
     fn a_flattened_descendant_carries_its_tag_with_the_folded_name() {
         let (store, red, _) = store_with(&[&url(r"C:\proj\img\a\x.png")]);
@@ -3108,7 +3303,7 @@ mod tests {
         assert_eq!(store.assigned_ids(&url(r"D:\out\img_a_x.png")), vec![red]);
     }
 
-    /// 移動の後始末（#2029）が消した出所フォルダー 1 件。
+    /// One source folder removed by the cleanup of a move (#2029).
     fn removed_source(
         fs: &Arc<dyn FileSystem>,
         path: &str,
@@ -3127,7 +3322,8 @@ mod tests {
         }
     }
 
-    /// `C:\p\Sub`（`a.txt`・`S\b.txt`）を畳んで `D:\out` へ移動し、`S` と `Sub` が消えた実績。
+    /// The results of folding `C:\p\Sub` (`a.txt`, `S\b.txt`) and moving it to `D:\out`, with `S`
+    /// and `Sub` removed.
     fn flattened_sub_info(fs: &Arc<dyn FileSystem>) -> TransferUndoInfo {
         let mut i = info(
             vec![
@@ -3161,10 +3357,13 @@ mod tests {
         i
     }
 
-    /// #2784: 階層を畳んで移動で空になって消えた出所フォルダー（起点 `Sub` とサブフォルダー `S`）の
-    /// 付与を落とし、Undo（`revert_all`）で戻す。運んだファイルのタグは畳んだ名前の着地へ移る。
+    /// #2784: drops the assignments of the source folders (the starting point `Sub` and the
+    /// subfolder `S`) that became empty and were removed by a move that folded the hierarchy, and
+    /// restores them with Undo (`revert_all`). The tags of the carried files move to the landing of
+    /// the folded name.
     ///
-    /// 落ちる条件: 消えたフォルダーのキーが残骸として残る／Undo で戻らない。
+    /// Fails when: the key of the removed folder remains as a leftover / it does not come back with
+    /// Undo.
     #[test]
     fn a_flattened_move_forgets_the_removed_source_folders() {
         let (store, red, _) = store_with(&[
@@ -3207,11 +3406,14 @@ mod tests {
         }
     }
 
-    /// #2784: 消えたフォルダーの変更は、その配下にあった項目すべての区間へ数える——区間の合計が
-    /// 変更列の長さと一致しないと記録が項目ごとの区切り（#2496）を失い、1 つの項目にだけ数えると
-    /// その項目を［スキップ］した部分的な Undo で作り直した親へタグが戻らない（PR#2793 レビュー P2）。
+    /// #2784: the change of a removed folder is counted in the spans of all the items that were
+    /// under it — if the total of the spans does not match the length of the list of changes, the
+    /// record loses its per-item boundaries (#2496), and counting in only one item would, with a
+    /// partial Undo that "Skip"s that item, not return the tag to the recreated parent (PR#2793
+    /// review P2).
     ///
-    /// 落ちる条件: フォルダーの変更をどの区間にも数えない／配下でない項目へ数える／配下の一部にしか数えない。
+    /// Fails when: the folder's change is not counted in any span / it is counted for an item that
+    /// is not under it / it is counted for only part of what is under it.
     #[test]
     fn removed_folder_forgets_are_counted_in_the_spans_of_every_item_under_it() {
         let (store, red, _) = store_with(&[
@@ -3224,7 +3426,7 @@ mod tests {
         let info = flattened_sub_info(&fs);
 
         let (changes, spans) = plan.resolve_with_spans(&store, true, Some(&info));
-        let spans = spans.expect("移動は区切りを返す");
+        let spans = spans.expect("a move returns boundaries");
         let forgotten = |p: &str| TagKeyChange::Forgotten {
             key: url(p),
             tags: vec![red.clone()],
@@ -3241,7 +3443,7 @@ mod tests {
                 forgotten(r"C:\p\Sub\S"),
                 forgotten(r"C:\p\Sub"),
             ],
-            "起点 Sub は配下の a.txt・b.txt 両方の区間、S は配下の b.txt の区間"
+            "the starting point Sub has the spans of both a.txt and b.txt under it, and S has the span of b.txt under it"
         );
         assert_eq!(
             spans,
@@ -3253,11 +3455,13 @@ mod tests {
         assert!(plan.unrecorded_changes(&store, Some(&info)).is_empty());
     }
 
-    /// #2784: 配下を通る項目が無いフォルダー（元から空だった `E`）は Undo で作り直されないので、
-    /// 記録には積まず、前向きでだけ当てる（`unrecorded_changes`）。
+    /// #2784: a folder that no item passes under (`E`, which was empty from the start) is not
+    /// recreated by Undo, so it is not put in the record and is applied only in the forward
+    /// direction (`unrecorded_changes`).
     ///
-    /// 落ちる条件: 記録に積む（Undo の打ち消しが実体の無い `E` へタグを戻し、残骸を再生する）／
-    /// 当てない（`E` のキーが残骸のまま残る）。
+    /// Fails when: it is put in the record (Undo's cancellation returns the tag to the `E` with no
+    /// entity and regenerates a leftover) / it is not applied (the key of `E` remains as a
+    /// leftover).
     #[test]
     fn a_removed_folder_without_items_under_it_is_forgotten_unrecorded() {
         let (store, red, _) = store_with(&[&url(r"C:\p\Sub\E")]);
@@ -3276,15 +3480,16 @@ mod tests {
                 tags: vec![red],
             }]
         );
-        // コピーには後始末が無い。
+        // A copy has no cleanup.
         let copy = transfer(&fs, false, r"D:\out", &[(r"C:\p\Sub", &url(r"C:\p\Sub"))]);
         assert!(copy.unrecorded_changes(&store, Some(&info)).is_empty());
     }
 
-    /// #2784: MEGA の出所のサブフォルダーのキーは、頂点のキーへ境界パスの相対区間（ハンドル）を
-    /// 連ねたもの。実名を連ねると実在しないキー（`…/SUBC0003/S`）になる。
+    /// #2784: the key of a subfolder of a MEGA source is the apex's key strung with the boundary
+    /// path's relative segments (handles). Stringing real names would give a nonexistent key
+    /// (`…/SUBC0003/S`).
     ///
-    /// 落ちる条件: MEGA でも `sub_dirs` の実名を連ねる。
+    /// Fails when: it strings the real names of `sub_dirs` even for MEGA.
     #[test]
     fn a_removed_mega_folder_is_forgotten_by_its_handle_chain() {
         let sub = format!("{MEGA_SUB}/DIRS0004");
@@ -3308,7 +3513,7 @@ mod tests {
         assert!(store.assigned_ids(&sub).is_empty(), "{changes:?}");
     }
 
-    /// #2784: 付与の無いフォルダーは変更を作らない（空の `Forgotten` を積まない）。
+    /// #2784: a folder without assignments makes no change (an empty `Forgotten` is not stacked).
     #[test]
     fn an_untagged_removed_folder_makes_no_change() {
         let (store, red, _) = store_with(&[&url(r"C:\p\Sub\a.txt")]);
@@ -3326,10 +3531,11 @@ mod tests {
         );
     }
 
-    /// #2784: フラット ID のクラウド（Google Drive）のサブフォルダーのキーは、そのフォルダー自身の
-    /// 境界パス（`gdrive://{id}`）。頂点のキーへ名前を連ねると実在しないキーになる。
+    /// #2784: the key of a subfolder of a flat-ID cloud (Google Drive) is that folder's own
+    /// boundary path (`gdrive://{id}`). Stringing names onto the apex's key would give a
+    /// nonexistent key.
     ///
-    /// 落ちる条件: フラット ID でも実名を連ねる。
+    /// Fails when: it strings real names even for flat IDs.
     #[test]
     fn a_removed_flat_id_folder_is_forgotten_by_its_own_id() {
         let sub_key = VirtualPath::from_string("gdrive://sub1").to_canonical_url();
@@ -3362,8 +3568,8 @@ mod tests {
         assert!(store.assigned_ids(&sub_key).is_empty());
     }
 
-    /// #2784: 別の出所 FS で消えた同じ境界パスのフォルダーは、その FS の頂点のキーで引く（#2073）。
-    /// 投入時の表に無い FS のフォルダーには触らない。
+    /// #2784: a folder of the same boundary path removed on a different source FS is looked up by
+    /// that FS's apex key (#2073). A folder on an FS not in the table at submission is not touched.
     #[test]
     fn a_removed_folder_of_an_unknown_fs_is_left_alone() {
         let (store, _, _) = store_with(&[&url(r"C:\p\Sub")]);
@@ -3382,8 +3588,9 @@ mod tests {
         );
     }
 
-    /// `origin` が `None`（一覧が所在を載せていた等、#2033 の「導けない」）の展開項目は、
-    /// 従来どおり対象外のまま——導けないものを既定の場所へ化けさせない（#1947）。
+    /// An expanded item whose `origin` is `None` (the list carried the location, etc.; the "cannot
+    /// be derived" of #2033) stays out of scope as before — what cannot be derived is not turned
+    /// into a default place (#1947).
     #[test]
     fn a_descendant_without_an_origin_is_left_alone() {
         let (store, _, _) = store_with(&[&url(r"C:\p\sub\x.txt")]);
@@ -3416,12 +3623,13 @@ mod tests {
         assert!(changes.is_empty());
     }
 
-    /// フラット ID のクラウド（Google Drive）から降りて運んだ子は、`origin` が無くても追従する
-    /// （PR#2070 再レビュー）。Google Drive は名前に `/` を置けるので `origin_of` が `None` を
-    /// 返す子があるが、キーは子自身の id（`gdrive://{id}`）で名前と無関係に確定する。
+    /// A child that descended from a flat-ID cloud (Google Drive) and was carried follows even
+    /// without `origin` (PR#2070 re-review). Google Drive can put `/` in a name, so there are
+    /// children for which `origin_of` returns `None`, but the key is the child's own id
+    /// (`gdrive://{id}`) and is settled regardless of the name.
     ///
-    /// 落ちる条件: `origin` の有無をフラット ID の判定より先に見る（`/` を含む名前の子だけ
-    /// 追従から漏れる）。
+    /// Fails when: it looks at the presence of `origin` before the flat-ID decision (only children
+    /// whose name contains `/` drop out of following).
     #[test]
     fn a_flat_id_descendant_follows_even_without_an_origin() {
         let child_key = VirtualPath::from_string("gdrive://child1").to_canonical_url();
@@ -3434,7 +3642,8 @@ mod tests {
             DescendedPlacement {
                 dest_name: Some("img_a_b.png".to_string()),
                 dest_rel_dir: Vec::new(),
-                // 名前 `a/b.png` は 1 段の子として解釈できないので `origin_of` は `None`。
+                // The name `a/b.png` cannot be interpreted as a one-level child, so `origin_of` is
+                // `None`.
                 origin: None,
                 top_src: PathBuf::from("gdrive://top1"),
             },
@@ -3460,10 +3669,12 @@ mod tests {
         assert_eq!(store.assigned_ids(&url(r"D:\out\img_a_b.png")), vec![red]);
     }
 
-    // ─── #2073: 出所 FS を分ける横断集約一覧（別の接続先の同じ境界パス） ────────────
+    // ─── #2073: cross-cutting aggregate lists that separate the source FS (the same boundary path
+    // on different connection destinations) ────────────
 
-    /// 別の接続先の同じ境界パス（`/home/a.txt`）に付いた別々のタグが、それぞれ自分の宛先へ
-    /// 追従する。片方だけを残す・両方とも落とす・パスだけで引く実装では落ちる。
+    /// Separate tags attached to the same boundary path (`/home/a.txt`) of different connection
+    /// destinations each follow to their own destination. Fails in an implementation that keeps
+    /// only one, drops both, or looks up by path alone.
     #[test]
     fn two_sources_with_the_same_boundary_path_move_their_own_tags() {
         let fs_a = mock_fs();
@@ -3505,7 +3716,7 @@ mod tests {
                 HashMap::new(),
             )),
         );
-        assert_eq!(changes.len(), 2, "両方の宛先へ 1 件ずつ: {changes:?}");
+        assert_eq!(changes.len(), 2, "one for each destination: {changes:?}");
         apply_all(&store, &changes);
 
         assert_eq!(store.assigned_ids(&url(r"C:\d\a.txt")), vec![tag1]);
@@ -3514,10 +3725,11 @@ mod tests {
         assert!(store.assigned_ids(&key_b).is_empty());
     }
 
-    /// 別の接続先の同じ境界パスで、片方（host-b）だけ出所の削除に失敗したとき、残存は
-    /// host-b の項目だけ——host-a は消えたので移り、host-b は写す（PR#2547 レビュー）。
-    /// 落ちる条件: 残存を境界パスだけで引く（消えた host-a まで写しになり、旧キーの付与が
-    /// 残骸になる）。
+    /// With the same boundary path on different connection destinations, when only one (host-b)
+    /// failed to delete the source, what remains is only host-b's item — host-a was removed so it
+    /// moves, and host-b is copied (PR#2547 review). Fails when: it looks up what remains by
+    /// boundary path alone (even the removed host-a becomes a copy, and the assignment of the old
+    /// key becomes a leftover).
     #[test]
     fn a_retained_source_does_not_shadow_the_same_path_on_another_host() {
         let fs_a = mock_fs();
@@ -3555,24 +3767,25 @@ mod tests {
             Vec::new(),
             HashMap::new(),
         );
-        // host-b だけ出所の削除に失敗した。
+        // Only host-b failed to delete the source.
         info.move_source_retained = true;
         info.retained_sources = vec![(SourceFs(fs_b.clone()), PathBuf::from("/home/a.txt"))];
 
         let changes = plan.resolve(&store, true, Some(&info));
-        assert_eq!(changes.len(), 2, "両方の宛先へ 1 件ずつ: {changes:?}");
+        assert_eq!(changes.len(), 2, "one for each destination: {changes:?}");
         apply_all(&store, &changes);
 
-        // host-a は移った（旧キーの付与は無く、宛先に付く）。
+        // host-a moved (there is no assignment on the old key, and it attaches at the destination).
         assert!(store.assigned_ids(&key_a).is_empty());
         assert_eq!(store.assigned_ids(&url(r"C:\d\a.txt")), vec![tag1]);
-        // host-b は出所が残ったので写し（旧キーの付与も残る）。
+        // host-b's source remained, so it is a copy (the assignment on the old key also remains).
         assert_eq!(store.assigned_ids(&key_b), vec![tag2.clone()]);
         assert_eq!(store.assigned_ids(&url(r"C:\d\a (2).txt")), vec![tag2]);
     }
 
-    /// 部分失敗した恒久削除は、消えたと言える出所 FS の分だけ忘れる。境界パスが同じ別の
-    /// 接続先の付与を巻き添えにしない。
+    /// A partially failed permanent deletion forgets only the part for the source FS that can be
+    /// said to have been removed. It does not drag in the assignments of another connection
+    /// destination with the same boundary path.
     #[test]
     fn forget_narrows_by_source_fs_on_partial_failure() {
         let fs_a = mock_fs();
@@ -3590,7 +3803,7 @@ mod tests {
         sources.insert(&fs_b, PathBuf::from("/home/a.txt"), key_b.clone());
         let plan = TagFollowPlan::Forget { sources };
 
-        // host-b だけ消えた（失敗）。
+        // Only host-b was removed (failure).
         let changes = plan.resolve(
             &store,
             false,
@@ -3604,12 +3817,13 @@ mod tests {
         );
         apply_all(&store, &changes);
 
-        assert!(store.assigned_ids(&key_b).is_empty(), "host-b だけ忘れる");
-        assert_eq!(store.assigned_ids(&key_a), vec![tag], "host-a は残る");
+        assert!(store.assigned_ids(&key_b).is_empty(), "host-b forgotten");
+        assert_eq!(store.assigned_ids(&key_a), vec![tag], "host-a remains");
     }
 
-    /// 実績の出所 FS の列が項目数と合わないときは、`zip` で黙って切り詰めず丸ごと対象外に
-    /// する（#1947 と同じ「既定へ倒さない」規則）。
+    /// When the list of the results' source FSes does not match the item count, it is excluded as a
+    /// whole rather than silently truncated with `zip` (the same "do not fall to the default" rule
+    /// as #1947).
     #[test]
     fn resolve_refuses_an_outcome_whose_fs_column_is_misaligned() {
         let fs = mock_fs();
@@ -3638,7 +3852,7 @@ mod tests {
                         PathBuf::from(r"D:\dst\b.txt"),
                     ),
                 ],
-                vec![SourceFs(fs.clone())], // 項目は 2 件なのに FS は 1 件しかない。
+                vec![SourceFs(fs.clone())], // There are 2 items but only 1 FS.
                 Vec::new(),
                 Vec::new(),
                 HashMap::new(),
@@ -3646,7 +3860,7 @@ mod tests {
         );
         assert!(
             changes.is_empty(),
-            "出所 FS の列がずれた実績は転送側も対象外"
+            "results whose list of source FSes is off are out of scope on the transfer side too"
         );
 
         let forget_plan = forget(
@@ -3666,18 +3880,19 @@ mod tests {
                     PathBuf::from(r"C:\work\a.txt"),
                     PathBuf::from(r"C:\work\b.txt"),
                 ],
-                vec![SourceFs(fs.clone())], // 削除項目は 2 件なのに FS は 1 件しかない。
+                vec![SourceFs(fs.clone())], // There are 2 deleted items but only 1 FS.
                 HashMap::new(),
             )),
         );
         assert!(
             changes.is_empty(),
-            "出所 FS の列がずれた実績は削除側も対象外"
+            "results whose list of source FSes is off are out of scope on the deletion side too"
         );
     }
 
-    /// 展開（引き上げ・降下集約）で子へ分かれた項目も、出所 FS ごとに正しい親のキーへ
-    /// 結び付く。境界パスが同じ別の接続先の子でも取り違えない。
+    /// An item split into children by expansion (lift, descent aggregation) is also tied to the
+    /// correct parent key for each source FS. Children of different connection destinations with
+    /// the same boundary path are not mixed up.
     #[test]
     fn descended_children_of_two_hosts_follow_their_own_top_key() {
         let fs_a = mock_fs();
@@ -3703,8 +3918,9 @@ mod tests {
             sources,
             rel_dirs: HashMap::new(),
         };
-        // 子の境界パスはどちらのホストでも `/A/x` で重なるが、`DescendedPlacement` の内容は
-        // 構造だけから決まるので同じ内容で構わない（出所 FS で `top_src` を引き分ける）。
+        // The child's boundary path overlaps as `/A/x` on both hosts, but the contents of
+        // `DescendedPlacement` are decided only by the structure so the same contents are fine
+        // (`top_src` is looked up separately by the source FS).
         let descended = HashMap::from([(
             PathBuf::from("/A/x"),
             descended_placement("/A", &["A"], "x"),
@@ -3732,7 +3948,7 @@ mod tests {
         assert!(store.assigned_ids(&child_b).is_empty());
     }
 
-    // ─── #2531: フラット ID のフォルダーを他の FS へ運んだときの配下 ────────────
+    // ─── #2531: what is under a flat-ID folder when carried to another FS ────────────
 
     fn flat_key(s: &str) -> String {
         VirtualPath::from_string(s).to_canonical_url()
@@ -3750,7 +3966,8 @@ mod tests {
         }
     }
 
-    /// `gdrive://top` を `D:\out\Top` へ運んだ実績。配下は `a.txt`・`S`・`S\b.txt`。
+    /// The results of carrying `gdrive://top` to `D:\out\Top`. What is under it is `a.txt`, `S` and
+    /// `S\b.txt`.
     fn flat_folder_info(fs: &Arc<dyn FileSystem>) -> TransferUndoInfo {
         let mut info = transfer_info(fs, "gdrive://top", r"D:\out\Top");
         info.descendant_items = HashMap::from([(
@@ -3764,9 +3981,10 @@ mod tests {
         info
     }
 
-    /// フラット ID のフォルダーを移すと、配下（子・孫）のタグが宛先の階層のキーへ移る。
-    /// 子のキー `gdrive://{id}` は親のキーの配下に無いので、接頭辞では拾えない。
-    /// 落ちる条件: 配下の着地（`descendant_items`）を読まない。
+    /// Moving a flat-ID folder moves the tags of what is under it (children, grandchildren) to the
+    /// keys of the destination's hierarchy. The child's key `gdrive://{id}` is not under the
+    /// parent's key, so it cannot be picked by prefix. Fails when: it does not read the landings of
+    /// what is under it (`descendant_items`).
     #[test]
     fn moving_a_flat_id_folder_to_a_local_dir_moves_descendant_tags() {
         let (store, red, _) = store_with(&[&flat_key("gdrive://a"), &flat_key("gdrive://b")]);
@@ -3790,7 +4008,7 @@ mod tests {
         assert_eq!(store.assigned_ids(&url(r"D:\out\Top\S\b.txt")), vec![red]);
     }
 
-    /// コピーなら配下のタグは写す（出所にも残る）。
+    /// For a copy, the tags of what is under it are copied (they also remain at the source).
     #[test]
     fn copying_a_flat_id_folder_copies_descendant_tags() {
         let (store, red, _) = store_with(&[&flat_key("gdrive://b")]);
@@ -3812,10 +4030,10 @@ mod tests {
         assert_eq!(store.assigned_ids(&url(r"D:\out\Top\S\b.txt")), vec![red]);
     }
 
-    // ─── #2764: MEGA のフォルダーを他の FS へ運んだときの配下 ────────────
+    // ─── #2764: what is under a MEGA folder when carried to another FS ────────────
 
-    /// MEGA の `SUBC0003`（表示名 `Sub`）を `D:\out\Sub` へ運んだ実績。配下は `FILE0002`
-    /// （`a.txt`）・`DIRS0004`（`S`）・`DIRS0004/FILE0005`（`S\b.txt`）。
+    /// The results of carrying MEGA's `SUBC0003` (display name `Sub`) to `D:\out\Sub`. What is
+    /// under it is `FILE0002` (`a.txt`), `DIRS0004` (`S`) and `DIRS0004/FILE0005` (`S\b.txt`).
     fn mega_folder_info(fs: &Arc<dyn FileSystem>) -> TransferUndoInfo {
         let mut info = transfer_info(fs, "/DIRA0001/SUBC0003", r"D:\out\Sub");
         info.descendant_items = HashMap::from([(
@@ -3833,9 +4051,10 @@ mod tests {
         info
     }
 
-    /// MEGA のフォルダーをローカルへ移すと、頂点と配下のタグが宛先の名前のキーへ移る。配下の
-    /// キーの区間はハンドルなので、接頭辞の差し替えでは `D:\out\Sub\FILE0002` という実在しない
-    /// キーになる。落ちる条件: 配下を接頭辞で移す／控えた配下の着地を読まない。
+    /// Moving a MEGA folder to local moves the tags of the apex and what is under it to the keys of
+    /// the destination's names. The segments of the keys under it are handles, so prefix
+    /// replacement would give a nonexistent key `D:\out\Sub\FILE0002`. Fails when: it moves what is
+    /// under it by prefix / it does not read the recorded landings of what is under it.
     #[test]
     fn moving_a_mega_folder_to_a_local_dir_moves_descendant_tags_by_name() {
         let a = format!("{MEGA_SUB}/FILE0002");
@@ -3859,8 +4078,8 @@ mod tests {
         assert_eq!(store.assigned_ids(&url(r"D:\out\Sub\S\b.txt")), vec![red]);
     }
 
-    /// コピーなら配下のタグは名前のキーへ写す（出所にも残る）。
-    /// 落ちる条件: コピーでも配下を接頭辞で写す。
+    /// For a copy, the tags of what is under it are copied to the keys of the names (they also
+    /// remain at the source). Fails when: it copies what is under it by prefix even for a copy.
     #[test]
     fn copying_a_mega_folder_copies_descendant_tags_by_name() {
         let b = format!("{MEGA_SUB}/DIRS0004/FILE0005");
@@ -3880,12 +4099,12 @@ mod tests {
         assert_eq!(store.assigned_ids(&url(r"D:\out\Sub\S\b.txt")), vec![red]);
     }
 
-    // ─── #2780: 出所が MEGA の展開（Flatten / Lift） ────────────
+    // ─── #2780: expansion (Flatten / Lift) where the source is MEGA ────────────
 
-    /// MEGA の孫 `DIRS0004/FILE0005`（`S\b.txt`）の境界パス。
+    /// The boundary path of MEGA's grandchild `DIRS0004/FILE0005` (`S\b.txt`).
     const MEGA_GRANDCHILD_SRC: &str = "/DIRA0001/SUBC0003/DIRS0004/FILE0005";
 
-    /// 展開した子 1 件を運んだ実績（出所は MEGA の `SUBC0003`）。
+    /// The results of carrying one expanded child (the source is MEGA's `SUBC0003`).
     fn descended_mega_info(
         fs: &Arc<dyn FileSystem>,
         src: &str,
@@ -3901,9 +4120,10 @@ mod tests {
         )
     }
 
-    /// MEGA のフォルダーをローカルへ降下集約すると、畳んだ孫のタグが宛先の名前のキーへ移る。
-    /// 落ちる条件: 子の出所キーを `origin` の実名で組む（`…/SUBC0003/S/b.txt` は実在しない
-    /// キーで、付与が見つからず追従しない）。
+    /// Descent-flattening a MEGA folder to local moves the tags of the folded grandchild to the key
+    /// of the destination's name. Fails when: it builds the child's source key from the real names
+    /// of `origin` (`…/SUBC0003/S/b.txt` is a nonexistent key, the assignment is not found and it
+    /// does not follow).
     #[test]
     fn a_flattened_mega_descendant_carries_its_tag_by_name() {
         let b = format!("{MEGA_SUB}/DIRS0004/FILE0005");
@@ -3924,8 +4144,10 @@ mod tests {
         assert_eq!(store.assigned_ids(&url(r"D:\out\Sub_S_b.txt")), vec![red]);
     }
 
-    /// MEGA の子フォルダーをローカルへ引き上げると、子と配下（控えた着地）のタグが名前のキーへ
-    /// 移る。落ちる条件: 子の出所キーを実名で組む（子の付与も配下の出所キーも見つからない）。
+    /// Lifting a MEGA child folder to local moves the tags of the child and of what is under it
+    /// (the recorded landings) to the keys of names. Fails when: it builds the child's source key
+    /// from real names (neither the child's assignment nor the source key of what is under it is
+    /// found).
     #[test]
     fn a_lifted_mega_subfolder_carries_its_descendants_by_name() {
         let s = format!("{MEGA_SUB}/DIRS0004");
@@ -3954,8 +4176,9 @@ mod tests {
         assert_eq!(store.assigned_ids(&url(r"D:\out\S\b.txt")), vec![red]);
     }
 
-    /// 同じ MEGA の中での引き上げ（ネイティブ移動、ハンドル不変）では、子の配下のタグが
-    /// 親の連鎖の下へ移る。落ちる条件: 子の出所キーを実名で組む（接頭辞が付与に当たらない）。
+    /// In a lift within the same MEGA (native move, the handle does not change), the tags of what
+    /// is under the child move to under the parent's chain. Fails when: it builds the child's
+    /// source key from real names (the prefix does not hit the assignments).
     #[test]
     fn a_mega_descendant_lifted_natively_keeps_its_handle_chain() {
         let b = format!("{MEGA_SUB}/DIRS0004/FILE0005");
@@ -3988,9 +4211,10 @@ mod tests {
         );
     }
 
-    /// 展開した MEGA の孫を別の MEGA（別の FS インスタンス）へ運ぶと、ジョブが記録した新しい
-    /// ハンドルへタグが移る（ストリーミング、#2763 の経路）。コピーなら出所にも残る。
-    /// 落ちる条件: 子の出所キーを実名で組む／ストリーミング経路へ正しい出所キーを渡さない。
+    /// Carrying an expanded MEGA grandchild to another MEGA (another FS instance) moves the tag to
+    /// the new handle the job recorded (streaming, the route of #2763). For a copy it also remains
+    /// at the source. Fails when: it builds the child's source key from real names / it does not
+    /// pass the correct source key to the streaming route.
     #[test]
     fn a_flattened_mega_descendant_streamed_into_another_mega_follows_the_new_handle() {
         let b = format!("{MEGA_SUB}/DIRS0004/FILE0005");
@@ -4017,15 +4241,16 @@ mod tests {
             );
             let left = store.assigned_ids(&b);
             if is_move {
-                assert!(left.is_empty(), "移動は出所の付与を外す");
+                assert!(left.is_empty(), "a move removes the source assignment");
             } else {
-                assert_eq!(left, vec![red], "コピーは出所に残す");
+                assert_eq!(left, vec![red], "a copy leaves the source assignment");
             }
         }
     }
 
-    /// MEGA の子は `origin` が無くても追従する——キーはハンドルの連鎖で、名前と無関係に確定する。
-    /// 落ちる条件: `origin` の有無を MEGA の判定より先に見る。
+    /// A MEGA child follows even without `origin` — the key is a chain of handles and is settled
+    /// regardless of the name. Fails when: it looks at the presence of `origin` before the MEGA
+    /// decision.
     #[test]
     fn a_mega_descendant_follows_even_without_an_origin() {
         let b = format!("{MEGA_SUB}/DIRS0004/FILE0005");
@@ -4051,9 +4276,10 @@ mod tests {
         assert_eq!(store.assigned_ids(&url(r"D:\out\Sub_S_b.txt")), vec![red]);
     }
 
-    /// 出所が残る移動（変換した項目を含む・出所の削除に失敗した）では、配下のタグを移さず写す。
-    /// 子はまだ Drive に在るので、移すと残っている実体からタグが剥がれる（セルフレビュー high）。
-    /// 落ちる条件: 項目の `retained_sources` を見ずに `Moved` を作る。
+    /// In a move where the source remains (it includes a converted item / deleting the source
+    /// failed), the tags of what is under it are copied rather than moved. The child is still on
+    /// Drive, so moving would strip the tag from the entity that remains (self-review high). Fails
+    /// when: it makes `Moved` without looking at the item's `retained_sources`.
     #[test]
     fn a_move_that_keeps_its_sources_copies_descendant_tags() {
         let (store, red, _) = store_with(&[&flat_key("gdrive://a")]);
@@ -4078,10 +4304,10 @@ mod tests {
         assert_eq!(store.assigned_ids(&url(r"D:\out\Top\a.txt")), vec![red]);
     }
 
-    /// 出所が残る移動では、トップレベル項目自身のタグも移さず写す（#2543）。Google ドキュメント
-    /// を含むフォルダーは `Converted` で Drive に残るので、移すと残っている `Top` からタグが剥がれ、
-    /// ローカルの写しにだけ付く。
-    /// 落ちる条件: 頂点の `subtree_changes` にジョブの `is_move` をそのまま渡す。
+    /// In a move where the source remains, the top-level item's own tag is also copied rather than
+    /// moved (#2543). A folder that contains a Google Doc stays on Drive as `Converted`, so moving
+    /// would strip the tag from the remaining `Top`, and it would attach only to the local copy.
+    /// Fails when: it passes the job's `is_move` as it is to the apex's `subtree_changes`.
     #[test]
     fn a_move_that_keeps_its_top_level_source_copies_its_tag() {
         let (store, red, _) = store_with(&[&flat_key("gdrive://top")]);
@@ -4113,10 +4339,11 @@ mod tests {
         assert_eq!(store.assigned_ids(&url(r"D:\out\Top")), vec![red]);
     }
 
-    /// パス型の出所（SFTP）で出所の削除に失敗したときも、頂点と接頭辞で拾う配下を移さず写す
-    /// （#2543）。配下は `descendant_items` でなく接頭辞で拾われるので、子だけ直した #2531 の経路
-    /// には乗らない。
-    /// 落ちる条件: 頂点か接頭辞配下のどちらかを `Moved` にする（出所側のタグが消える）。
+    /// Also when deleting the source failed for a path-type source (SFTP), the apex and what is
+    /// picked up under it by prefix are copied rather than moved (#2543). What is under it is
+    /// picked up by prefix, not by `descendant_items`, so it does not ride on the route of #2531
+    /// that fixed only children. Fails when: it makes either the apex or what is under it by prefix
+    /// `Moved` (the source side's tag disappears).
     #[test]
     fn a_retained_path_keyed_source_copies_its_subtree_tags() {
         let top = VirtualPath::from_string("sftp://host/home/U").to_canonical_url();
@@ -4133,7 +4360,7 @@ mod tests {
             changes
                 .iter()
                 .all(|c| matches!(c, TagKeyChange::Copied { .. })),
-            "出所が残った項目の変更はすべて写し: {changes:?}"
+            "all changes of an item whose source remained are copies: {changes:?}"
         );
         assert!(apply_all(&store, &changes));
 
@@ -4143,10 +4370,12 @@ mod tests {
         assert_eq!(store.assigned_ids(&url(r"D:\out\U\a.txt")), vec![red]);
     }
 
-    /// 出所が残ったかは項目ごとに決まる。同じ移動で `Converted`（出所が残る）の B の隣にある、
-    /// 実際に削除された A の子は移る（`gdrive://a1` のタグが消え宛先に付く）。B の子は写す。
-    /// 落ちる条件: ジョブ全体のフラグ（`move_source_retained`）で子の移動か写しかを決める
-    /// （A の子まで写しになり、消えた A の子の付与が残骸になる）。
+    /// Whether the source remained is decided per item. A child of A, which was actually deleted,
+    /// next to B, which is `Converted` (the source remains) in the same move, moves (the tag of
+    /// `gdrive://a1` disappears and attaches at the destination). A child of B is copied. Fails
+    /// when: it decides whether children move or are copied by the job-wide flag
+    /// (`move_source_retained`) (even A's children become copies, and the assignments of the
+    /// removed A's children become leftovers).
     #[test]
     fn a_move_keeps_descendants_of_a_deleted_top_moving_beside_a_retained_one() {
         let (store, red, _) = store_with(&[&flat_key("gdrive://a1"), &flat_key("gdrive://b1")]);
@@ -4193,8 +4422,9 @@ mod tests {
         assert_eq!(store.assigned_ids(&url(r"D:\out\TB\b1.txt")), vec![red]);
     }
 
-    /// 配下の変更は頂点の項目の件数に入る（#2496 の部分失敗の分割が項目ごとの区間で切るため）。
-    /// 落ちる条件: 配下の変更を項目のループの外で足す。
+    /// The changes of what is under it go into the count of the apex's item (because the
+    /// partial-failure split of #2496 cuts by per-item spans). Fails when: it adds the changes of
+    /// what is under it outside the item loop.
     #[test]
     fn descendant_changes_count_toward_their_top_item_span() {
         let (store, _, _) = store_with(&[
@@ -4215,8 +4445,9 @@ mod tests {
         assert_eq!(spans, Some(vec![(PathBuf::from("gdrive://top"), 3)]));
     }
 
-    /// パス型の出所の子は接頭辞で拾われるので、配下の着地が実績に載っていても足さない。
-    /// 落ちる条件: 出所の形を見ずに配下を足す（同じ付け替えが 2 度積まれる）。
+    /// Children of a path-type source are picked up by prefix, so it does not add the landings of
+    /// what is under it even if they are in the results. Fails when: it adds what is under it
+    /// without looking at the shape of the source (the same re-pointing is stacked twice).
     #[test]
     fn descendants_of_a_path_keyed_source_are_not_followed_twice() {
         let child = url(r"C:\work\Top\a.txt");
@@ -4249,9 +4480,11 @@ mod tests {
         );
     }
 
-    /// 戻し（ローカル → Google Drive）は配下も作り直すので、子の ID も変わる。配下の着地から
-    /// 子の打ち消しの着地を新しい ID のキーへ直す。頂点の着地と一緒に渡しても互いを壊さない。
-    /// 落ちる条件: 配下の着地を足さない（子が旧 ID のキーへ戻って残骸になる）。
+    /// The revert (local → Google Drive) recreates what is under it too, so the children's IDs also
+    /// change. From the landings of what is under it, the children's cancellation landings are
+    /// fixed to the keys of the new IDs. Passing them together with the apex's landing does not
+    /// break each other. Fails when: it does not add the landings of what is under it (the children
+    /// return to the old ID's keys and become leftovers).
     #[test]
     fn undo_relands_descendant_tags_on_new_flat_ids() {
         let changes = vec![
@@ -4266,7 +4499,7 @@ mod tests {
                 tags: Vec::new(),
             },
         ];
-        // 戻しのジョブは `D:\out\Top` を送り、配下を裸の新しい ID へ作り直す。
+        // The revert job sends `D:\out\Top` and recreates what is under it with bare new IDs.
         let reverse = [
             descendant(r"D:\out\Top\S", "new_s", &["Top"]),
             descendant(r"D:\out\Top\S\b.txt", "new_b", &["Top", "S"]),
@@ -4291,9 +4524,10 @@ mod tests {
         );
     }
 
-    /// MEGA から運び出した項目の戻しは実体を作り直すので、頂点のハンドルが変わる。実績の新しい
-    /// ハンドルのキーへ付け替える（#2764）。
-    /// 落ちる条件: MEGA の着地を付け替えない（旧ハンドルのキーへ戻って残骸になる）。
+    /// The revert of an item carried out of MEGA recreates the entity, so the apex's handle
+    /// changes. It is re-pointed to the key of the new handle in the results (#2764). Fails when:
+    /// it does not re-point MEGA's landing (it returns to the old handle's key and becomes a
+    /// leftover).
     #[test]
     fn undo_relands_a_mega_top_on_the_new_handle() {
         let changes = vec![TagKeyChange::Moved {
@@ -4313,9 +4547,10 @@ mod tests {
         );
     }
 
-    /// 配下は自分の着地で 1 件ずつ新しいハンドルのキーへ付け替わり、頂点の接頭辞差し替えに負けない。
-    /// 落ちる条件: 配下の着地を拾わない／頂点の接頭辞差し替えが勝って
-    /// `…/NEWTOP01/DIRS0004/FILE0005` になる（最長一致を外す）。
+    /// What is under it is re-pointed one at a time to the key of a new handle by its own landing,
+    /// and does not lose to the apex's prefix replacement. Fails when: it does not pick up the
+    /// landings of what is under it / the apex's prefix replacement wins and gives
+    /// `…/NEWTOP01/DIRS0004/FILE0005` (the longest match is dropped).
     #[test]
     fn undo_relands_mega_descendants_on_new_handles() {
         let child = format!("{MEGA_SUB}/DIRS0004/FILE0005");
@@ -4359,9 +4594,11 @@ mod tests {
         );
     }
 
-    /// 頂点が未タグで配下だけにタグがあっても、配下は自分の着地で新しいハンドルのキーへ付け替わる。
-    /// 頂点の着地は配下のキーの祖先として見つかるが、最長一致で配下自身の着地が勝つ。
-    /// 落ちる条件: 頂点の接頭辞差し替えが勝って `…/NEWTOP01/FILE0002`（実在しないキー）になる。
+    /// Even if the apex is untagged and only what is under it has tags, what is under it is
+    /// re-pointed to the key of a new handle by its own landing. The apex's landing is found as an
+    /// ancestor of the keys under it, but by the longest match the landing of what is under it
+    /// itself wins. Fails when: the apex's prefix replacement wins and gives `…/NEWTOP01/FILE0002`
+    /// (a nonexistent key).
     #[test]
     fn undo_relands_a_descendant_of_an_untagged_mega_top_on_its_own_handle() {
         let changes = vec![TagKeyChange::Moved {
@@ -4387,8 +4624,9 @@ mod tests {
         );
     }
 
-    /// ローカル → MEGA の移動のやり直しは MEGA へ作り直すので、着地側の `to` を実績のハンドルへ直す。
-    /// 落ちる条件: やり直しの向き（`landing_is_to`）で MEGA の着地を付け替えない。
+    /// The redo of a local → MEGA move recreates it in MEGA, so the landing-side `to` is fixed to
+    /// the results' handle. Fails when: it does not re-point MEGA's landing in the direction of
+    /// redo (`landing_is_to`).
     #[test]
     fn redo_into_mega_relands_on_new_handles() {
         let changes = vec![TagKeyChange::Moved {
@@ -4408,9 +4646,11 @@ mod tests {
         );
     }
 
-    /// 接続型 FS（SFTP）へ移した記録の戻しでも、配下の着地を拾う。接続型の境界パスは
-    /// `/home/Top/b.txt` で、`boundary_url` では接続先を復元できず照合キーでは一致しない。
-    /// 落ちる条件: 子を照合キーだけで引く（境界パスの完全一致を見ない）。
+    /// Even for the revert of a record moved to a connection FS (SFTP), the landings of what is
+    /// under it are picked up. The boundary path of a connection FS is `/home/Top/b.txt`, and
+    /// `boundary_url` cannot restore the connection destination, so it does not match by the
+    /// matching key. Fails when: it looks up children by the matching key alone (it does not look
+    /// at an exact match of the boundary path).
     #[test]
     fn undo_relands_descendant_tags_landed_on_a_connection_fs() {
         let sftp = VirtualPath::from_string("sftp://host/home/Top/b.txt");
@@ -4433,9 +4673,10 @@ mod tests {
         );
     }
 
-    /// #2781: コピーの Redo の配下は、前回の着地と今回の着地を子の出所で突き合わせる。着地が変わった
-    /// 子だけが `(前回, 今回)` の対になる。
-    /// 落ちる条件: 出所での突き合わせを取り違える／同じ着地の子を除かない／片側にしか無い子を含める。
+    /// #2781: for the Redo of a copy, what is under it matches the previous landing and this
+    /// landing by the child's source. Only children whose landing changed become a pair of
+    /// `(previous, this)`. Fails when: it mistakes the matching by source / it does not exclude
+    /// children with the same landing / it includes children that exist on only one side.
     #[test]
     fn relanded_copy_descendants_pairs_children_by_source() {
         let top = PathBuf::from("/SRC/Top");

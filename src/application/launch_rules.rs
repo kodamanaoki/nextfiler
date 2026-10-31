@@ -1,64 +1,72 @@
-//! 「どのファイル名をどの前置きで開くか」の表（#1384 / #1358 / #1919）。
+//! The table of "which file name is opened with which prefix" (#1384 / #1358 / #1919).
 //!
-//! `V`（閲覧）の振り分け（[`ViewerDispatch`](crate::application::viewer_rules::ViewerDispatch)）と
-//! `X` / Enter の振り分け（`[[open_rules]]`）が共有する。**器（config のセクション）は分ける
-//! が、行の読み方は 1 つ**——どちらに書いても同じパターンが同じ意味になる、という利用者から
-//! 見た一貫性はここが単独で持つ。
+//! Shared by the dispatch of `V` (view)
+//! ([`ViewerDispatch`](crate::application::viewer_rules::ViewerDispatch)) and the dispatch of `X` /
+//! Enter (`[[open_rules]]`). **The containers (config sections) are separate, but there is one way
+//! of reading a row** -- the consistency from the user's point of view that the same pattern means
+//! the same thing whichever one it is written in is owned by this alone.
 //!
-//! 設定側（[`LaunchRuleConfig`]）は生の値を運ぶだけで、「どのパターンをどう読むか」「どの順に
-//! 評価するか」「不完全な行をどう扱うか」はこの型が持つ
-//! （[`IconTuning`](crate::application::icon_tuning::IconTuning) と同じ方針）。解釈が config 側と
-//! 実行側に散ると、設定パネルが書いた値と実行が読む値の食い違いが静かに入る。
+//! The config side ([`LaunchRuleConfig`]) only carries raw values; "how to read which pattern", "in
+//! what order to evaluate" and "how to treat an incomplete row" are owned by this type (the same
+//! policy as [`IconTuning`](crate::application::icon_tuning::IconTuning)). If interpretation were
+//! scattered across the config side and the execution side, a discrepancy between the value the
+//! settings panel wrote and the value execution reads would creep in quietly.
 //!
-//! # パターンの読み方は即時フィルターと同じ
+//! # Patterns are read the same as the instant filter
 //!
-//! 照合は [`NameMatcher`] をそのまま使う——`;` 区切りの複数マスクを OR で見て、`*` / `?` を
-//! 含めばファイル名**全体**に対するマスク、含まなければ部分一致になる。ここだけ独自の読み方を
-//! 作ると、同じ `img[0-9]?.txt` が絞り込み（`/`）・一括マーク・振り分けで違う意味を持つ。
+//! Matching uses [`NameMatcher`] as it is -- multiple `;`-separated masks are seen with OR, and if
+//! `*` / `?` is included it is a mask against the **whole** file name, and if not it is a substring
+//! match. If only this place made its own way of reading, the same `img[0-9]?.txt` would mean
+//! different things in narrowing (`/`), bulk marking and dispatch.
 //!
-//! **代償は明示しておく:** `log` のようにワイルドカードを含まない登録は部分一致なので
-//! `catalog.txt` にも当たる。拡張子だけに効かせたいなら `*.log` と書く（docs にもこの形で
-//! 載せてある）。同じ理由で **`;` が区切りとして効くのもマスクのときだけ**——`"log;txt"` は
-//! `log;txt` という並びの部分一致になり、事実上どのファイルにも当たらない。即時フィルターなら
-//! 0 件表示で気付けるが、振り分けは黙って未一致へ落ちるので、文言と docs でそこを補う。
+//! **The cost is stated explicitly:** an entry that has no wildcard, like `log`, is a substring
+//! match, so it also matches `catalog.txt`. To make it apply only to the extension, write `*.log`
+//! (the docs also carry it in this form). For the same reason **`;` works as a separator only for
+//! masks** -- `"log;txt"` becomes a substring match of the sequence `log;txt`, and effectively
+//! matches no file. With the instant filter you would notice from the 0-item display, but
+//! dispatch silently falls to no match, so it is supplemented by the wording and the docs.
 //!
-//! # 1 行が持つ開き先は 1 件とは限らない（#1919）
+//! # The opening targets of one row are not necessarily one (#1919)
 //!
-//! [`resolve`](LaunchRules::resolve) が返すのは**並び**で、2 件以上なら呼び出し側が実行時に
-//! 選択メニューを出す。「最初に一致した行が勝つ」という評価順は #1358 のまま変えていない
-//! ——理由は [`resolve`](LaunchRules::resolve) の doc に書いた。
+//! What [`resolve`](LaunchRules::resolve) returns is a **sequence**, and if there are two or more,
+//! the caller shows a selection menu at run time. The evaluation order "the first matching row
+//! wins" is unchanged from #1358 -- the reason is written in the doc of
+//! [`resolve`](LaunchRules::resolve).
 
 use crate::domain::config::LaunchRuleConfig;
 use crate::domain::name_matcher::NameMatcher;
 
-/// 解決済みの振り分け表（#1384 / #1358）。
+/// The resolved dispatch table (#1384 / #1358).
 ///
-/// パターンは構築時に 1 度だけコンパイルする。振り分けは打鍵のたびに 1 回しか引かないので
-/// 速度のためではなく、**読めないパターンの扱いを 1 か所に閉じる**ため——
-/// [`NameMatcher::parse`] が `None` を返す行（空白のみ）はここで落ちきり、照合の側には
-/// 「使える行」だけが残る。
+/// Patterns are compiled only once at construction. Dispatch is looked up only once per keystroke,
+/// so it is not for speed but to **confine the handling of unreadable patterns to one place** --
+/// rows for which [`NameMatcher::parse`] returns `None` (whitespace only) are dropped completely
+/// here, and only "usable rows" remain on the matching side.
 pub struct LaunchRules {
-    /// (照合器, 前置きの並び)。config の登録順のまま＝評価順。
+    /// (matcher, sequence of prefixes). Kept in the registration order of config = the evaluation
+    /// order.
     ///
-    /// 1 行が持つ前置きは**1 件とは限らない**（#1919）。並びは空にならない
-    /// （[`from_rules`](LaunchRules::from_rules) が 0 件の行を落とす）ので、
-    /// 「一致した行がある」なら必ず開き先が 1 件以上ある。
+    /// The prefixes one row holds are **not necessarily one** (#1919). The sequence is never empty
+    /// ([`from_rules`](LaunchRules::from_rules) drops rows with 0 entries), so
+    /// if "there is a matching row", there is always at least one opening target.
     rules: Vec<(NameMatcher, Vec<String>)>,
 }
 
 impl LaunchRules {
-    /// `AppConfig::viewer_rules()` / `AppConfig::open_rules()` が返す行から表を組む。
+    /// Builds the table from the rows returned by `AppConfig::viewer_rules()` /
+    /// `AppConfig::open_rules()`.
     ///
-    /// 引数が「絞り込み済みの参照の列」なのは、**不完全な行を落とすのは config 側の役目**
-    /// だから（設定ダイアログは打ちかけの行もそのまま保存する）。ここは受け取った行のうち
-    /// 照合器を作れたものだけを残す。
+    /// The argument is a "sequence of already narrowed references" because **dropping incomplete
+    /// rows is the job of the config side** (the settings dialog saves even half-typed rows as they
+    /// are). Of the rows received, this keeps only those for which a matcher could be made.
     pub fn from_rules<'a>(rules: impl IntoIterator<Item = &'a LaunchRuleConfig>) -> Self {
         let rules = rules
             .into_iter()
             .filter_map(|rule| {
                 let matcher = NameMatcher::parse(rule.patterns()?)?;
-                // 前置きが 1 件も無い行は表に載せない。載せると「一致はしたが開き先が無い」
-                // という、呼び出し側がどう扱うか決めようのない状態が表の中に残る。
+                // A row with no prefix at all is not put in the table. If it were, a state of
+                // "matched but has no opening target", which the caller cannot decide how to treat,
+                // would remain in the table.
                 let commands: Vec<String> =
                     rule.commands().into_iter().map(str::to_string).collect();
                 (!commands.is_empty()).then_some((matcher, commands))
@@ -67,27 +75,30 @@ impl LaunchRules {
         Self { rules }
     }
 
-    /// 使える行が 1 件も無いか。
+    /// Whether there is not a single usable row.
     pub fn is_empty(&self) -> bool {
         self.rules.is_empty()
     }
 
-    /// `file_name` に**最初に一致した行**の前置きの並び。どれにも一致しなければ `None`。
+    /// The sequence of prefixes of the **first row that matches** `file_name`. `None` if none
+    /// match.
     ///
-    /// 返る並びは**空にならない**。2 件以上なら呼び出し側が実行時に選択メニューを出す
-    /// （#1919）。
+    /// The returned sequence is **never empty**. If there are two or more, the caller shows a
+    /// selection menu at run time (#1919).
     ///
-    /// # 「最初に一致した行」のままにしてある理由（#1919）
+    /// # Why it stays "the first matching row" (#1919)
     ///
-    /// 「同じ名前に複数の開くアプリ」は**1 行が複数の前置きを持つ**形で表し、**一致した行を
-    /// 全部集める形にはしない**。パターンはワイルドカードを含まなければ**部分一致**なので
-    /// （モジュール doc 参照）、`log` の行と `*.txt` の行のように**互いに無関係な 2 行が同じ
-    /// 名前に当たる**ことが普通に起きる——集める形にすると、`catalog.txt` を開くたびに
-    /// 書いた覚えのない 2 択が出る。行の中に並べる形なら、選ばせたい組み合わせを書いた
-    /// ときだけメニューが出る。
+    /// "Multiple apps to open the same name" is expressed in the form where **one row holds
+    /// multiple prefixes**, and **not in the form of collecting all the matching rows**. A pattern
+    /// without a wildcard is a **substring match** (see the module doc), so it commonly happens
+    /// that **two unrelated rows hit the same name**, like a `log` row and a `*.txt` row -- with
+    /// the collecting form, a choice of two the user has no memory of writing would appear every
+    /// time `catalog.txt` is opened. With the form of listing inside a row, the menu appears only
+    /// when the user wrote a combination they want to be offered a choice of.
     ///
-    /// 引数は**表示名**（`FileItem::name`）で、大文字小文字は無視する。フルパスを渡しては
-    /// いけない——`*.txt` のようなマスクは全体一致なので、`C:\dir\a.txt` を渡すと当たらない。
+    /// The argument is the **display name** (`FileItem::name`), and case is ignored. A full path
+    /// must not be passed -- a mask like `*.txt` is a whole match, so passing `C:\dir\a.txt` would
+    /// not match.
     pub fn resolve(&self, file_name: &str) -> Option<&[String]> {
         let name_lower = file_name.to_lowercase();
         self.rules
@@ -101,7 +112,7 @@ impl LaunchRules {
 mod tests {
     use super::*;
 
-    /// (パターン, 前置き) の並びから表を組む。前置きは 1 件。
+    /// Builds a table from a sequence of (pattern, prefix). One prefix.
     fn rules(entries: &[(&str, &str)]) -> LaunchRules {
         let configs: Vec<LaunchRuleConfig> = entries
             .iter()
@@ -114,15 +125,15 @@ mod tests {
         LaunchRules::from_rules(configs.iter())
     }
 
-    /// 解決結果を `&str` の並びで見る。`Option<&[String]>` のまま比較すると、期待値の
-    /// `String` 化がテストの本題を覆い隠す。
+    /// Looks at the resolution result as a sequence of `&str`. Comparing as `Option<&[String]>`
+    /// would let converting the expected values to `String` hide the main point of the test.
     fn resolved<'a>(table: &'a LaunchRules, file_name: &str) -> Option<Vec<&'a str>> {
         table
             .resolve(file_name)
             .map(|commands| commands.iter().map(String::as_str).collect())
     }
 
-    /// 空の表はどの名前にも当たらない。
+    /// An empty table matches no name.
     #[test]
     fn an_empty_table_matches_nothing() {
         let table = rules(&[]);
@@ -131,17 +142,18 @@ mod tests {
         assert_eq!(resolved(&table, "a.txt"), None);
     }
 
-    /// 先頭から最初に一致した行で決まる。後ろの行が同じ名前に当たっても勝たない。
+    /// It is decided by the first matching row from the top. Even if a later row matches the same
+    /// name, it does not win.
     #[test]
     fn the_first_matching_rule_wins() {
         let table = rules(&[("*.log", "tail.exe"), ("*.log;*.txt", "editor.exe")]);
 
         assert_eq!(resolved(&table, "app.log"), Some(vec!["tail.exe"]));
-        // 1 行目に当たらない名前は 2 行目で拾われる。
+        // A name that does not match row 1 is picked up by row 2.
         assert_eq!(resolved(&table, "readme.txt"), Some(vec!["editor.exe"]));
     }
 
-    /// `;` 区切りは OR。大文字小文字は無視する（パターン側・名前側のどちらも）。
+    /// `;` separation is OR. Case is ignored (both on the pattern side and the name side).
     #[test]
     fn semicolon_separated_masks_match_case_insensitively() {
         let table = rules(&[("*.BIN;*.dat", "hex.exe")]);
@@ -151,7 +163,7 @@ mod tests {
         assert_eq!(resolved(&table, "dump.txt"), None);
     }
 
-    /// マスクは**名前全体**に当てる。複合拡張子もそのまま書ける。
+    /// A mask is applied to the **whole name**. Compound extensions can be written as they are.
     #[test]
     fn masks_are_anchored_to_the_whole_name() {
         let table = rules(&[("*.tar.gz", "arc.exe")]);
@@ -160,9 +172,10 @@ mod tests {
         assert_eq!(resolved(&table, "backup.gz"), None);
     }
 
-    /// ワイルドカードを含まない登録は**部分一致**（即時フィルターと同じ規則）。
+    /// An entry without a wildcard is a **substring match** (the same rule as the immediate
+    /// filter).
     ///
-    /// 拡張子だけに効かせたいなら `*.log` と書く必要がある、という規約をここで固定する。
+    /// Pins here the convention that to make it apply only to the extension you must write `*.log`.
     #[test]
     fn a_pattern_without_wildcards_matches_as_a_substring() {
         let table = rules(&[("log", "tail.exe")]);
@@ -171,33 +184,34 @@ mod tests {
         assert_eq!(
             resolved(&table, "catalog.txt"),
             Some(vec!["tail.exe"]),
-            "部分一致なので名前の途中に含まれても当たる（#1384 の既知の代償）"
+            "it matches even if contained in the middle of a name because it is a substring match (the known cost of #1384)"
         );
     }
 
-    /// **`;` が区切りとして効くのはマスクのときだけ**（`NameMatcher` の規約）。
+    /// **`;` works as a separator only for masks** (the convention of `NameMatcher`).
     ///
-    /// これは実装の副作用ではなく規約なので、ここで固定して文書と対にしておく。`"log;txt"`
-    /// は「`log` または `txt`」ではなく `log;txt` という並びの部分一致で、事実上どのファイル
-    /// にも当たらない。即時フィルターなら 0 件表示で即座に気付けるが、振り分けは**黙って
-    /// 未一致へ落ちる**ので、書き方を誤ったことに画面から気付けない。
+    /// This is a convention, not a side effect of the implementation, so it is pinned here and
+    /// paired with the docs. `"log;txt"` is not "`log` or `txt`" but a substring match of the
+    /// sequence `log;txt`, and effectively matches no file. With the instant filter you would
+    /// notice immediately from the 0-item display, but dispatch **silently falls to no match**, so
+    /// from the screen you cannot notice that the way of writing was wrong.
     #[test]
     fn a_semicolon_is_a_separator_only_inside_a_mask() {
         let table = rules(&[("log;txt", "tail.exe")]);
 
         assert_eq!(resolved(&table, "app.log"), None);
         assert_eq!(resolved(&table, "readme.txt"), None);
-        // 書いたとおりの並びを含む名前になら当たる。
+        // It matches a name that contains the sequence as written.
         assert_eq!(resolved(&table, "a log;txt b"), Some(vec!["tail.exe"]));
 
-        // 同じ意図はマスクで書けば通る。
+        // The same intent works if written as a mask.
         let masked = rules(&[("*.log;*.txt", "tail.exe")]);
         assert_eq!(resolved(&masked, "app.log"), Some(vec!["tail.exe"]));
         assert_eq!(resolved(&masked, "readme.txt"), Some(vec!["tail.exe"]));
     }
 
-    /// `m/…/` は正規表現として照合する（即時フィルターと同じ読み方、`NameMatcher::parse`
-    /// 経由の入口はすべてこれを継承する）。
+    /// `m/…/` is matched as a regular expression (the same reading as the instant filter; every
+    /// entrance via `NameMatcher::parse` inherits this).
     #[test]
     fn a_regex_pattern_resolves_like_the_quick_filter() {
         let table = rules(&[(r"m/\.log$/", "tail.exe")]);
@@ -206,10 +220,12 @@ mod tests {
         assert_eq!(resolved(&table, "a.logx"), None);
     }
 
-    /// 照合器を作れない行（空白のみのパターン）は表から落ちる。
+    /// A row for which a matcher cannot be made (a whitespace-only pattern) is dropped from the
+    /// table.
     ///
-    /// 前置きだけ欠く行を落とすのは config 側（`viewer_rules()` / `open_rules()`）だが、
-    /// ここでも開き先を 1 件も持たない行は残さない——表に載る行は必ず起動先を持つ。
+    /// It is the config side (`viewer_rules()` / `open_rules()`) that drops rows lacking only the
+    /// prefix, but here too a row with no opening target is not kept -- every row in the table
+    /// always has a launch target.
     #[test]
     fn rules_without_a_usable_pattern_or_command_are_dropped() {
         let configs = [
@@ -239,12 +255,13 @@ mod tests {
         assert_eq!(
             resolved(&table, "app.log"),
             Some(vec!["tail.exe"]),
-            "前置きが空白のみの行は飛ばして、その後ろの完全な行が当たる"
+            "a row whose prefix is whitespace only is skipped, and the complete row after it matches"
         );
         assert_eq!(resolved(&table, "other.txt"), None);
     }
 
-    /// パターンと前置きの前後の空白は落とす（間の空白は引数の区切りなので残す）。
+    /// Whitespace around the pattern and the prefix is dropped (whitespace in between is an
+    /// argument separator, so it is kept).
     #[test]
     fn surrounding_blanks_are_trimmed_but_inner_ones_are_kept() {
         let table = rules(&[("  *.log  ", "  v.exe -a -b  ")]);
@@ -252,10 +269,12 @@ mod tests {
         assert_eq!(resolved(&table, "app.log"), Some(vec!["v.exe -a -b"]));
     }
 
-    /// 1 行に複数の前置きを書くと、**書いた順のまま**並びで返る（#1919）。
+    /// When multiple prefixes are written in one row, they are returned in the sequence **in the
+    /// order written** (#1919).
     ///
-    /// `command` が常に先頭で、`commands` がその後ろへ続く。並びはそのままメニューの並びに
-    /// なるので、ここが入れ替わると利用者が「1 つ目」と思って書いたものが 2 番目に出る。
+    /// `command` is always first, and `commands` follows it. The sequence becomes the order of the
+    /// menu as it is, so if this is swapped, what the user wrote thinking it was "the first one"
+    /// would appear second.
     #[test]
     fn a_rule_can_carry_several_commands_in_written_order() {
         let configs = [LaunchRuleConfig {
@@ -271,11 +290,12 @@ mod tests {
         );
     }
 
-    /// **複数の前置きを持つ行でも「最初に一致した行が勝つ」は変わらない**（#1919）。
+    /// **Even for a row with multiple prefixes, "the first matching row wins" does not change**
+    /// (#1919).
     ///
-    /// 一致した行を全部集める形にはしていないので、後ろの行の前置きは並びに混ざらない
-    /// ——混ざると、ワイルドカードなしの部分一致（`log`）で偶然当たった無関係な行が
-    /// メニューに現れる。
+    /// It is not the form that collects all the matching rows, so the prefixes of later rows do not
+    /// mix into the sequence -- if they mixed in, an unrelated row that happened to match by a
+    /// substring match without a wildcard (`log`) would appear in the menu.
     #[test]
     fn commands_of_later_matching_rules_are_not_collected() {
         let configs = [
@@ -295,13 +315,15 @@ mod tests {
         assert_eq!(
             resolved(&table, "catalog.txt"),
             Some(vec!["tail.exe", "hex.exe"]),
-            "両方の行に当たる名前でも、勝つのは先頭の行だけ"
+            "even for a name that matches both rows, only the first row wins"
         );
     }
 
-    /// `command` を空にして `commands` にだけ書いた行も表に載る（#1919）。
+    /// A row where `command` is emptied and written only in `commands` is also put in the table
+    /// (#1919).
     ///
-    /// 落とすと「保存できたのに効かない」になる。空白のみの要素は落ちる。
+    /// Dropping it would become "it could be saved but has no effect". Whitespace-only elements are
+    /// dropped.
     #[test]
     fn a_rule_with_only_extra_commands_is_still_usable() {
         let configs = [LaunchRuleConfig {
@@ -321,7 +343,8 @@ mod tests {
         );
     }
 
-    /// 使える前置きが 1 件も無い行は、パターンが読めても表から落ちる（#1919）。
+    /// A row with not even one usable prefix is dropped from the table even if the pattern is
+    /// readable (#1919).
     #[test]
     fn a_rule_whose_commands_are_all_blank_is_dropped() {
         let configs = [LaunchRuleConfig {

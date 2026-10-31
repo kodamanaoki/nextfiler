@@ -1,33 +1,37 @@
-//! クラウド上のファイルを外部で開くための URI を決める（#857 / #858 / #1063）。
+//! Decides the URI used to open a file on the cloud externally (#857 / #858 / #1063).
 //!
-//! OS シェルで実行できないクラウドの項目は、デスクトップ Office かブラウザーのどちらかへ
-//! 渡す。この振り分けは 2 か所から必要になる:
+//! A cloud item that the OS shell cannot execute is handed to either desktop Office or the
+//! browser. This routing is needed from two places:
 //!
-//! 1. ペイン内で項目を Enter したとき（presentation の `FileExecuteController`）
-//! 2. `.url` のリンク先がクラウド上のファイルだったとき（`ShortcutResolveJob`、#1063）
+//! 1. When an item is entered in a pane (`FileExecuteController` in presentation)
+//! 2. When the target of a `.url` link is a file on the cloud (`ShortcutResolveJob`, #1063)
 //!
-//! 同じファイルが経路によって違う開き方をしないよう、判断はここ 1 か所に置く（#1063 は
-//! まさに 2 が 1 と食い違っていた不具合）。domain の純粋な判定（[`office_uri`]）と FS の
-//! 能力（[`WebOpenableFileSystem`]）を組み合わせるだけなので application 層に置く。
+//! The decision lives in this one place so the same file is not opened differently depending on the
+//! route (#1063 was exactly a defect where 2 disagreed with 1). It only combines the pure domain
+//! decision ([`office_uri`]) with the FS capability ([`WebOpenableFileSystem`]), so it belongs in
+//! the application layer.
 
 use crate::domain::error::AppError;
 use crate::domain::file_system::WebOpenableFileSystem;
 use crate::domain::office_uri;
 use std::path::Path;
 
-/// クラウド上のファイル `path`（FS 境界のパス）を外部で開くための URI を返す（#858 / #1063）。
+/// Returns the URI for opening the file `path` (a path at the FS boundary) on the cloud externally
+/// (#858 / #1063).
 ///
-/// - Office 対象拡張子かつ `document_url()` の直リンクが取れる → `ms-excel:ofe|u|<url>` 等。
-///   デスクトップ Office が開き、編集・保存が本体へ反映される。
-/// - そうでなければ `browser_url()`（＝既定ブラウザーで表示）。
+/// - An Office target extension and a direct link is available from `document_url()` ->
+///   `ms-excel:ofe|u|<url>` etc. Desktop Office opens it, and edits and saves are reflected on the
+///   original.
+/// - Otherwise `browser_url()` (= shown in the default browser).
 ///
-/// 拡張子の判定を先に済ませるのは、直リンクの取得に API 往復を要する FS（個人用 OneDrive）で、
-/// Office 対象外のファイルまでその往復を発生させないため。`document_url()` の失敗は
-/// ブラウザー経路が残っているので通知せずフォールバックする。
+/// The extension is checked first so that, for an FS where getting the direct link needs an API
+/// round trip (personal OneDrive), that round trip is not incurred even for non-Office files.
+/// A failure of `document_url()` falls back without notifying, since the browser route remains.
 ///
-/// URL を解決できないときのエラーは [`AppError::ExternalOpenUnavailable`] へ**正規化する**。
-/// provider 固有エラー（`GoogleDriveError` 等）は `severity()` が `Blocking` でモーダル
-/// ダイアログになるが、ユーザーにとっては「開く先が無い」以上の意味を持たない。原因はログへ残す。
+/// An error when the URL cannot be resolved is **normalized** to
+/// [`AppError::ExternalOpenUnavailable`]. A provider-specific error (`GoogleDriveError` etc.) has
+/// `severity()` of `Blocking` and would become a modal dialog, but for the user it means nothing
+/// more than "there is nowhere to open it". The cause is left in the log.
 pub fn web_open_uri(
     web_fs: &dyn WebOpenableFileSystem,
     path: &Path,
@@ -59,7 +63,7 @@ mod tests {
     const VIEWER_URL: &str = "https://contoso.sharepoint.com/sites/Team/_layouts/15/Doc.aspx\
         ?sourcedoc=%7BA765C1B0%7D&file=a.xlsx&action=default";
 
-    /// `document_url()` / `browser_url()` を登録した web_openable なモックを作る。
+    /// Builds a web_openable mock with `document_url()` / `browser_url()` registered.
     fn web_fs(document: Option<&str>, browser: Option<&str>, path: &Path) -> Arc<MockFileSystem> {
         let fs = Arc::new(MockFileSystem::new(vec![]).web_openable());
         if let Some(url) = document {
@@ -77,7 +81,7 @@ mod tests {
         fs
     }
 
-    /// Office 対象拡張子で直リンクが取れたらデスクトップ Office の URI に包む。
+    /// If an Office target extension has a direct link, wrap it in a desktop Office URI.
     #[test]
     fn wraps_office_document_in_office_uri() {
         let path = PathBuf::from(DOC_URL);
@@ -85,11 +89,12 @@ mod tests {
         assert_eq!(
             web_open_uri(fs.as_web_openable().unwrap(), &path, "a.xlsx").unwrap(),
             format!("ms-excel:ofe|u|{DOC_URL}"),
-            "Office 対象は直リンクを Office URI に包むべき"
+            "an Office target should wrap the direct link in an Office URI"
         );
     }
 
-    /// Office 対象外の拡張子では `document_url()` を**問い合わせない**（API 往復を避ける）。
+    /// For a non-Office extension, `document_url()` is **not queried** (avoiding the API round
+    /// trip).
     #[test]
     fn skips_document_url_for_non_office_extension() {
         let path = PathBuf::from("https://contoso.sharepoint.com/sites/Team/Docs/a.pdf");
@@ -103,13 +108,14 @@ mod tests {
             !fs.get_calls()
                 .iter()
                 .any(|c| matches!(c, CallLog::DocumentUrl(_))),
-            "Office 対象外では直リンクを問い合わせないべき: {:?}",
+            "a non-Office target should not query the direct link: {:?}",
             fs.get_calls()
         );
     }
 
-    /// 直リンクでない URL（`Doc.aspx` の Web ビューアー）は Office へ渡さずブラウザーへ落とす。
-    /// 包むと Office が「コマンドを認識できなかった」で失敗する。
+    /// A URL that is not a direct link (the web viewer `Doc.aspx`) is not handed to Office but
+    /// falls back to the browser. Wrapping it makes Office fail with "the command was not
+    /// recognized" (`コマンドを認識できなかった`).
     #[test]
     fn falls_back_to_browser_when_document_url_is_not_direct() {
         let path = PathBuf::from(DOC_URL);
@@ -124,7 +130,7 @@ mod tests {
         );
     }
 
-    /// `document_url()` が失敗してもブラウザー経路が残っているので通知しない。
+    /// Even if `document_url()` fails, no notification is made since the browser route remains.
     #[test]
     fn falls_back_to_browser_when_document_url_fails() {
         let path = PathBuf::from(DOC_URL);
@@ -135,7 +141,7 @@ mod tests {
         );
     }
 
-    /// どちらの URL も取れないときは「開く先が無い」へ正規化する（モーダルにしない）。
+    /// When neither URL is available, it normalizes to "there is nowhere to open it" (not a modal).
     #[test]
     fn normalizes_failure_to_external_open_unavailable() {
         let path = PathBuf::from(DOC_URL);

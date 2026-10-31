@@ -1,20 +1,28 @@
-//! 一括リネームのヘッドレス中核（#934, 親 #43 P0）。
+//! The headless core of bulk rename (#934, parent #43 P0).
 //!
-//! ダイアログ・プレビュー・F2 導線を持たず、ルール適用・新旧名算出・名前衝突検出・
-//! 複数リネームの順次実行・一括 Undo 用の逆操作リスト構築までを提供し、ユニットテストで
-//! 完結する。UI 配線（`OperationRecord::BatchRename` 化して Undo スタックへ積む等）は、
-//! 呼び出し口（F2 複数選択・ダイアログ）を持つ #935 側が本モジュールの成果物を流用して行う。
+//! It has no dialog, preview or F2 entry point, and provides everything up to rule application,
+//! computing new and old names, detecting name collisions, sequential execution of multiple
+//! renames, and building the inverse-operation list for bulk undo, all completed within unit tests.
+//! The UI wiring (turning it into `OperationRecord::BatchRename` and pushing it onto the undo
+//! stack, and so on) is done by #935, which owns the entry points (F2 multi-selection and the
+//! dialog), reusing the products of this module.
 //!
-//! 設計方針:
-//! - [`RenameRule`] は「入力名（の対象部分）＋ index → 新名」の純粋変換。置換系は固定文字列・
-//!   ワイルドカード・正規表現を [`build_replace_rule`] で切り替え(#936)、既存数値の桁揃えは
-//!   [`PadNumbers`] (#937)、大文字小文字は [`ConvertCase`] (#938)。連番は `{counter}` トークン
-//!   （#1386。[`crate::application::rename_tokens`]）で、名前テンプレートにも置換文字列にも書ける。
-//! - ダイアログが使うのは、これらを固定順（名前テンプレート → 置換 → 桁揃え → 大文字小文字）で
-//!   同時に掛ける [`ComposedRule`]（#1386）。各段は既定で何もしないので、触った段だけが効く。
-//! - [`build_plan`] は FS を直接触らず、存在確認だけをクロージャで注入する純粋関数。
-//! - [`apply_plan`] は衝突の無い項目のみ順次 rename し、成功済みを逆操作リストへ蓄積する。
-//!   部分失敗時は自動ロールバックせず成功分を残し、まとめて手動 Undo できる状態にする（#544 踏襲）。
+//! Design policy:
+//! - [`RenameRule`] is a pure transformation of "(the target part of) the input name + index -> new
+//!   name". The replacement family switches between fixed string, wildcard and regular expression
+//!   with [`build_replace_rule`] (#936), padding existing numbers is [`PadNumbers`] (#937), and
+//!   case is [`ConvertCase`] (#938). The counter is the `{counter}` token (#1386;
+//!   [`crate::application::rename_tokens`]), which can be written in both the name template and the
+//!   replacement string.
+//! - What the dialog uses is [`ComposedRule`] (#1386), which applies these together in a fixed
+//!   order (name template -> replacement -> padding -> case). Each stage does nothing by default,
+//!   so only the stages that were touched take effect.
+//! - [`build_plan`] is a pure function that does not touch the FS directly and has only the
+//!   existence check injected as a closure.
+//! - [`apply_plan`] renames only the items without collisions, in order, and accumulates the
+//!   succeeded ones into the inverse-operation list. On partial failure it does not roll back
+//!   automatically, leaving the succeeded part so that it can be undone manually all at once
+//!   (following #544).
 
 use crate::application::rename_tokens::{
     CounterDefaults, ItemContext, RenameTemplate, TemplateError, TokenLookup, TokenUnavailable,
@@ -30,19 +38,24 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-/// 入力ファイル名（と index）から新ファイル名を算出する変換の抽象。
+/// An abstraction of the transformation that computes a new file name from the input file name (and
+/// the index).
 ///
-/// `index` は 0 始まりのバッチ内順序。固定文字列置換では未使用だが、後続の連番付与（#937）
-/// 等が使うため今から受け取る。実装は対象範囲（[`ExtensionScope`] で切り出した名前部 or
-/// 全体）の文字列を受け取り、変換後の同じ範囲の文字列を返す。拡張子の再結合は呼び出し側
-/// （[`build_plan`]）が行うため、実装は与えられた文字列だけを見ればよい。
+/// `index` is the 0-based order within the batch. It is unused in fixed-string replacement, but it
+/// is accepted from the start because the later counter assignment (#937) and the like use it. An
+/// implementation receives the string of the target range (the name part cut out by
+/// [`ExtensionScope`], or the whole) and returns the transformed string of the same range.
+/// Re-joining the extension is done by the caller ([`build_plan`]), so an implementation only needs
+/// to look at the string it is given.
 pub trait RenameRule: Send + Sync {
-    /// メタデータ無しで新名を算出する。トークン（#2573）を含むルールでは、値を引けないときに
-    /// `input` をそのまま返す（トークンを含まないルールの挙動は変わらない）。
+    /// Computes the new name without metadata. For a rule containing a token (#2573), when the
+    /// value cannot be looked up it returns `input` as is (the behavior of a rule without tokens
+    /// does not change).
     fn apply(&self, input: &str, index: usize) -> String;
 
-    /// トークン（#2573 / #1370）を展開しつつ新名を算出する。値を引けなければ理由を返し、
-    /// [`build_plan`] が項目を `Pending` / `MissingValue` にする。既定実装は [`Self::apply`]。
+    /// Computes the new name while expanding tokens (#2573 / #1370). If a value cannot be looked up
+    /// it returns the reason, and [`build_plan`] makes the item `Pending` / `MissingValue`. The
+    /// default implementation is [`Self::apply`].
     fn apply_with(
         &self,
         input: &str,
@@ -52,20 +65,23 @@ pub trait RenameRule: Send + Sync {
         Ok(self.apply(input, index))
     }
 
-    /// 背景読み取り（メタデータ・日時）が要るトークンを含むルールか。`{parent}` /
-    /// `{grandparent}` だけなら偽（パスから組めるので読み込みを待たない, #1370）。
+    /// Whether the rule contains a token that needs a background read (metadata, dates). False for
+    /// `{parent}` / `{grandparent}` alone (they can be built from the path, so they do not wait for
+    /// a read, #1370).
     fn needs_scan(&self) -> bool {
         false
     }
 
-    /// FS の日時（`{created}` / `{modified}`）を要るトークンを含むルールか（#1370）。背景読み取りは
-    /// これが真のときだけ `fs.get_item` を呼ぶ（クラウド・接続型では 1 件ごとに往復するため）。
+    /// Whether the rule contains a token that needs the FS dates (`{created}` / `{modified}`)
+    /// (#1370). The background read calls `fs.get_item` only when this is true (on cloud and
+    /// connection-type FSs it costs a round trip per item).
     fn needs_fs_times(&self) -> bool {
         false
     }
 }
 
-/// MVP 実装: 固定文字列の全置換（大文字小文字を区別）。`search` が空なら無変換。
+/// MVP implementation: replace all of a fixed string (case-sensitive). If `search` is empty, no
+/// transformation.
 pub struct FixedStringReplace {
     pub search: String,
     pub replace: String,
@@ -89,48 +105,56 @@ impl RenameRule for FixedStringReplace {
     }
 }
 
-/// 検索文字列の解釈方法（#936）。
+/// How to interpret the search string (#936).
 ///
-/// 3 モードとも「対象範囲（[`ExtensionScope`] で切り出した名前部 or 全体）の文字列を
-/// 検索して置換する」点は共通で、パターンの読み方だけが異なる。
+/// All three modes share the point that they "search the string of the target range (the name part
+/// cut out by [`ExtensionScope`], or the whole) and replace", and only the way the pattern is read
+/// differs.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum SearchMode {
-    /// 固定文字列。検索文字列を literal として全置換する（従来動作）。
+    /// A fixed string. Replaces all occurrences of the search string as a literal (the conventional
+    /// behavior).
     #[default]
     Fixed,
-    /// ワイルドカード。`*`（0 文字以上）・`?`（任意 1 文字）・`[...]`（文字集合）を解釈し、
-    /// **対象範囲の全体一致**で判定する。パターンの読み方は [`crate::domain::wildcard`]
-    /// に集約してあり、即時フィルターのファイルマスク（#859）と同一。置換側の `*` / `?` は検索側の `*` / `?` に
-    /// 出現順で対応し、一致した実文字列へ差し替わる（DOS の `ren *.txt *.bak` と同じ感覚）。
-    /// 一致しない名前は無変換（＝プレビュー上「変更なし」）。
+    /// A wildcard. Interprets `*` (zero or more characters), `?` (any one character) and `[...]` (a
+    /// character set), and decides by a **whole match of the target range**. How the pattern is
+    /// read is concentrated in [`crate::domain::wildcard`] and is the same as the file mask of the
+    /// instant filter (#859). A `*` / `?` on the replacement side corresponds to a `*` / `?` on
+    /// the search side in order of appearance and is replaced by the actual matched string (the
+    /// same feel as DOS's `ren *.txt *.bak`). A name that does not match is left untransformed (=
+    /// "no change" in the preview).
     Wildcard,
-    /// 正規表現。`regex` クレートの構文。置換側で `$1` / `${name}` のキャプチャ参照が使える。
-    /// `$1` の直後に識別子文字が続くと名前付き参照として読まれる（`$1_x` は「`1_x` という
-    /// 名前のグループ」）ため、区切りが要る場合は `${1}_x` と書く。
+    /// A regular expression. The syntax of the `regex` crate. Capture references `$1` / `${name}`
+    /// can be used on the replacement side. If an identifier character follows `$1`, it is read as
+    /// a named reference (`$1_x` is "the group named `1_x`"), so write `${1}_x` when a delimiter is
+    /// needed.
     Regex,
 }
 
-/// 検索置換ルールの入力一式。UI（ダイアログ）の入力欄と 1 対 1 に対応する。
+/// The full set of inputs of a search-and-replace rule. It corresponds one to one to the input
+/// fields of the UI (dialog).
 #[derive(Clone, Debug, Default)]
 pub struct ReplaceSpec {
     pub mode: SearchMode,
     pub search: String,
     pub replace: String,
-    /// 大文字小文字を区別しない。全モードに効く。
+    /// Case-insensitive. Applies to all modes.
     pub case_insensitive: bool,
-    /// 置換文字列の `{counter}` の省略値（#1386）。
+    /// The omitted-value default of `{counter}` in the replacement string (#1386).
     pub counter: CounterDefaults,
 }
 
-/// パターンが不正でルールを構築できなかったことを表す。`message` はそのままユーザーへ
-/// 見せる想定の 1 行メッセージ（プレビュー段階でのエラー表示・実行抑止に使う）。
+/// Indicates that the rule could not be built because the pattern is invalid. `message` is a
+/// one-line message intended to be shown to the user as is (used for the error display at the
+/// preview stage and for suppressing execution).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PatternError {
     pub message: String,
 }
 
 impl From<TemplateError> for PatternError {
-    /// 置換文字列のテンプレート解析エラー（#2573）。文言の i18n 化は presentation 側の仕事。
+    /// A template parse error of the replacement string (#2573). The i18n of the wording is the
+    /// presentation side's job.
     fn from(err: TemplateError) -> Self {
         PatternError {
             message: err.to_string(),
@@ -138,17 +162,18 @@ impl From<TemplateError> for PatternError {
     }
 }
 
-/// `regex::Error` の説明から、ユーザーに見せる 1 行を取り出す。
+/// Extracts the one line to show the user from the description of a `regex::Error`.
 ///
-/// `regex` の構文エラーは
+/// A syntax error of `regex` is
 /// ```text
 /// regex parse error:
 ///     a(
 ///     ^
 /// error: unclosed group
 /// ```
-/// のような複数行で、最後の `error: ` 行だけが原因を端的に述べている。ダイアログの 1 行
-/// ラベルに全文は載らないため、その行（無ければ全体を 1 行へ畳んだもの）を採る。
+/// multi-line like this, and only the last `error: ` line states the cause concisely. The whole
+/// text does not fit in the one-line label of the dialog, so that line (or, if there is none, the
+/// whole collapsed into one line) is taken.
 fn concise_regex_error(err: &regex::Error) -> String {
     let text = err.to_string();
     if let Some(line) = text
@@ -161,19 +186,21 @@ fn concise_regex_error(err: &regex::Error) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// 置換文字列の解釈方法。
+/// How to interpret the replacement string.
 ///
-/// どちらもメタデータトークン（#2573）を含みうるテンプレートで、トークンの値は項目ごとに
-/// 展開する。`Expand` に入る値は `$` を `$$` へ退避するので、値がキャプチャ参照にならない。
+/// Both are templates that may contain metadata tokens (#2573), and the token values are expanded
+/// per item. The values that go into `Expand` have `$` escaped to `$$`, so a value does not become
+/// a capture reference.
 enum Replacement {
-    /// そのまま挿入する（`$` もリテラル）。固定文字列モード用。
+    /// Insert as is (`$` is also literal). For fixed-string mode.
     Literal(RenameTemplate),
-    /// `$1` / `${name}` を展開する。正規表現モードと、リテラル部分の `*` / `?` を `${n}` へ
-    /// 変換済みのワイルドカードモードで使う。
+    /// Expands `$1` / `${name}`. Used in regular expression mode, and in wildcard mode where the
+    /// `*` / `?` of the literal parts have already been converted to `${n}`.
     Expand(RenameTemplate),
 }
 
-/// 正規表現による全置換ルール。ワイルドカードモードも変換後はこの実装に載る。
+/// A replace-all rule by regular expression. Wildcard mode also rides on this implementation after
+/// conversion.
 struct RegexReplace {
     re: regex::Regex,
     replacement: Replacement,
@@ -191,8 +218,9 @@ impl RenameRule for RegexReplace {
         _index: usize,
         meta: &TokenLookup<'_>,
     ) -> Result<String, TokenUnavailable> {
-        // 一致しない項目は置換文字列を使わないので、トークンも引かない。引くと、値の無い項目が
-        // 「変更なし」ではなく「値なし（スキップ）」と表示される。
+        // An item that does not match does not use the replacement string, so tokens are not looked
+        // up either. If they were, an item without a value would be displayed as "no value
+        // (skipped)" instead of "no change".
         if !self.re.is_match(input) {
             return Ok(input.to_string());
         }
@@ -221,7 +249,7 @@ impl RenameRule for RegexReplace {
     }
 }
 
-/// 何も変えないルール。検索文字列が空のときに使う（全モード共通）。
+/// A rule that changes nothing. Used when the search string is empty (common to all modes).
 struct IdentityRule;
 
 impl RenameRule for IdentityRule {
@@ -230,15 +258,17 @@ impl RenameRule for IdentityRule {
     }
 }
 
-/// ワイルドカードの置換文字列（のリテラル部分）を、[`wildcard_to_regex`] が作ったキャプチャを参照する
-/// 展開用文字列へ変換する。
+/// Converts the (literal parts of the) wildcard replacement string into an expansion string that
+/// refers to the captures built by [`wildcard_to_regex`].
 ///
-/// - `$` は `$$` へ退避する（利用者の `$` はリテラル。キャプチャ参照は `*` / `?` で書く）。
-/// - `*` / `?` は出現順に `${1}`, `${2}`, … へ割り当てる。検索側のワイルドカード数
-///   （`groups`）を超えた分は参照先が無いのでその文字自身をリテラルとして残す。
+/// - `$` is escaped to `$$` (the user's `$` is a literal; capture references are written with `*` /
+///   `?`).
+/// - `*` / `?` are assigned to `${1}`, `${2}`, ... in order of appearance. Those beyond the number
+///   of wildcards on the search side (`groups`) have nothing to refer to, so the character itself
+///   is left as a literal.
 ///
-/// `used` は割り当て済みのワイルドカード数で、メタデータトークン（#2573）で区切られた複数の
-/// リテラル部分の間でカウンタを共有するために外から渡す。
+/// `used` is the number of wildcards already assigned, passed in from outside so that the counter
+/// is shared among the multiple literal parts separated by metadata tokens (#2573).
 fn wildcard_text_to_expand(replacement: &str, groups: usize, used: &mut usize) -> String {
     let mut out = String::new();
     for c in replacement.chars() {
@@ -254,12 +284,12 @@ fn wildcard_text_to_expand(replacement: &str, groups: usize, used: &mut usize) -
     out
 }
 
-/// 置換文字列をモードに応じたテンプレートとして解析する（#2573）。正規表現モードでは `${name}`
-/// をキャプチャ参照として残し、`$1` 等の参照を区切りの明確な形へ正規化する
-/// （[`RenameTemplate::parse_regex_replacement`]）。
+/// Parses the replacement string as a template according to the mode (#2573). In regular expression
+/// mode `${name}` is kept as a capture reference, and references such as `$1` are normalized into a
+/// form with clear delimiters ([`RenameTemplate::parse_regex_replacement`]).
 ///
-/// [`build_replace_rule`] と、書式エラーを種類で拾いたい呼び出し側（ダイアログ）が同じ規則で
-/// 解析するための共有点。
+/// The shared point so that [`build_replace_rule`] and callers that want to pick up format errors
+/// by kind (the dialog) parse by the same rule.
 pub fn parse_replacement(mode: SearchMode, replace: &str) -> Result<RenameTemplate, TemplateError> {
     match mode {
         SearchMode::Regex => RenameTemplate::parse_regex_replacement(replace),
@@ -267,13 +297,15 @@ pub fn parse_replacement(mode: SearchMode, replace: &str) -> Result<RenameTempla
     }
 }
 
-/// [`ReplaceSpec`] から検索置換ルールを構築する（#936）。
+/// Builds a search-and-replace rule from [`ReplaceSpec`] (#936).
 ///
-/// 検索文字列が空のときは全モードで無変換（従来の固定文字列置換の挙動を踏襲し、入力途中の
-/// 空欄で名前が壊れないようにする）。固定文字列かつ大文字小文字を区別する組み合わせだけは
-/// 正規表現エンジンを通さず [`FixedStringReplace`] をそのまま使う。
+/// When the search string is empty, nothing is transformed in all modes (following the behavior of
+/// the conventional fixed-string replacement, so that an empty field in the middle of typing does
+/// not break names). Only the combination of fixed string and case-sensitive uses
+/// [`FixedStringReplace`] as is, without going through the regular expression engine.
 ///
-/// 不正な正規表現は `Err` を返す。呼び出し側（プレビュー UI）はこれを表示して実行を抑止する。
+/// An invalid regular expression returns `Err`. The caller (the preview UI) displays it and
+/// suppresses execution.
 pub fn build_replace_rule(spec: &ReplaceSpec) -> Result<Box<dyn RenameRule>, PatternError> {
     if spec.search.is_empty() {
         return Ok(Box::new(IdentityRule));
@@ -281,7 +313,8 @@ pub fn build_replace_rule(spec: &ReplaceSpec) -> Result<Box<dyn RenameRule>, Pat
     let template = parse_replacement(spec.mode, &spec.replace)
         .map_err(PatternError::from)?
         .with_counter_defaults(spec.counter);
-    // トークンを含まない置換文字列は、解析前の文字列と同じ意味なので従来の最適化を使う。
+    // A replacement string without tokens means the same as the string before parsing, so the
+    // conventional optimization is used.
     if spec.mode == SearchMode::Fixed && !spec.case_insensitive && !template.has_tokens() {
         return Ok(Box::new(FixedStringReplace::new(
             spec.search.as_str(),
@@ -293,8 +326,9 @@ pub fn build_replace_rule(spec: &ReplaceSpec) -> Result<Box<dyn RenameRule>, Pat
         SearchMode::Fixed => (regex::escape(&spec.search), Replacement::Literal(template)),
         SearchMode::Wildcard => {
             let (pattern, groups) = wildcard_to_regex(&spec.search);
-            // リテラル部分だけを `*` / `?` → `${n}` へ変換する（カウンタは全部分で共有）。
-            // トークンの値は展開時に `$` だけ退避され、`*` / `?` は変換されない。
+            // Convert only the literal parts from `*` / `?` to `${n}` (the counter is shared by all
+            // parts). Of a token value, only `$` is escaped at expansion, and `*` / `?` are not
+            // converted.
             let mut used = 0usize;
             let converted =
                 template.map_text(|text| wildcard_text_to_expand(text, groups, &mut used));
@@ -312,37 +346,41 @@ pub fn build_replace_rule(spec: &ReplaceSpec) -> Result<Box<dyn RenameRule>, Pat
     Ok(Box::new(RegexReplace { re, replacement }))
 }
 
-/// 名前テンプレートの既定（#1386）。元の名前そのままで、何も変えない。
+/// The default of the name template (#1386). The original name as it is; changes nothing.
 pub const DEFAULT_NAME_TEMPLATE: &str = "{name}";
 
-/// 桁揃えの幅（#1386）。
+/// The width of padding (#1386).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PadWidth {
-    /// 桁揃えに入る名前（名前テンプレートと置換を通した後）の最大桁に合わせる。
+    /// Match the maximum digit count of the names entering padding (after going through the name
+    /// template and replacement).
     Auto,
-    /// 指定の桁数。
+    /// The specified digit count.
     Fixed(usize),
 }
 
-/// 桁揃えの段の指定（#1386）。
+/// The specification of the padding stage (#1386).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct PadSpec {
     pub target: NumberTarget,
     pub width: PadWidth,
 }
 
-/// [`ComposedRule`] の入力一式（#1386）。ダイアログの各段と 1 対 1 に対応する。
+/// The full set of inputs of [`ComposedRule`] (#1386). It corresponds one to one to each stage of
+/// the dialog.
 #[derive(Clone, Debug)]
 pub struct ComposeSpec {
-    /// 名前テンプレート。空なら [`DEFAULT_NAME_TEMPLATE`] と同じ（何も変えない）——入力途中で
-    /// 欄を空にした瞬間に全件が無効名にならないように。
+    /// The name template. If empty it is the same as [`DEFAULT_NAME_TEMPLATE`] (changes nothing) --
+    /// so that all items do not become invalid names the moment the field is emptied in the middle
+    /// of typing.
     pub template: String,
     pub replace: ReplaceSpec,
-    /// `{counter}` の省略値。名前テンプレートにも置換文字列にも効く。
+    /// The omitted-value default of `{counter}`. Takes effect in both the name template and the
+    /// replacement string.
     pub counter: CounterDefaults,
-    /// `None` なら桁揃えしない。
+    /// If `None`, no padding.
     pub pad: Option<PadSpec>,
-    /// `None` なら大文字小文字を変えない。
+    /// If `None`, case is not changed.
     pub case: Option<CaseMode>,
 }
 
@@ -358,25 +396,29 @@ impl Default for ComposeSpec {
     }
 }
 
-/// [`ComposedRule::build`] が組めなかった理由。文言の i18n は presentation 側の仕事。
+/// The reason [`ComposedRule::build`] could not build. The i18n of the wording is the presentation
+/// side's job.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ComposeError {
-    /// 名前テンプレート・置換文字列のトークンの書式が不正。
+    /// The format of a token in the name template or replacement string is invalid.
     Template(TemplateError),
-    /// 検索パターンが不正（`regex` の説明の 1 行）。
+    /// The search pattern is invalid (one line of the `regex` description).
     Pattern(String),
 }
 
-/// 名前テンプレート → 置換 → 桁揃え → 大文字小文字を、この順で同時に掛けるルール（#1386）。
+/// A rule that applies name template -> replacement -> padding -> case together in this order
+/// (#1386).
 ///
-/// 順は Total Commander の Multi-Rename Tool / Directory Opus の Advanced Rename と同じで、
-/// 置換は名前テンプレートの結果を、桁揃えは置換の結果を見る。各段は既定で何もしない
-/// （[`ComposeSpec::default`]）ので、1 つの段だけを使えば従来の排他の操作と同じ結果になる。
+/// The order is the same as Total Commander's Multi-Rename Tool and Directory Opus's Advanced
+/// Rename: the replacement sees the result of the name template, and the padding sees the result of
+/// the replacement. Each stage does nothing by default ([`ComposeSpec::default`]), so using only
+/// one stage gives the same result as the conventional exclusive operation.
 ///
-/// `{name}` / `{counter}` は、[`build_plan`] が渡す項目ではなくこのルールが受けた `input` /
-/// `index` から引く。段の入力は前の段の出力なので、置換文字列の `{name}` も**元の名前**を指す。
+/// `{name}` / `{counter}` are looked up not from the item that [`build_plan`] passes but from the
+/// `input` / `index` this rule received. The input of a stage is the output of the previous stage,
+/// so `{name}` in the replacement string also points at the **original name**.
 pub struct ComposedRule {
-    /// `None` なら何も変えない（[`DEFAULT_NAME_TEMPLATE`] と同じ）。
+    /// If `None`, changes nothing (the same as [`DEFAULT_NAME_TEMPLATE`]).
     template: Option<RenameTemplate>,
     replace: Box<dyn RenameRule>,
     pad: Option<PadNumbers>,
@@ -384,12 +426,13 @@ pub struct ComposedRule {
 }
 
 impl ComposedRule {
-    /// `spec` からルールを組む。
+    /// Builds the rule from `spec`.
     ///
-    /// 桁揃えの「自動」はバッチ全体の名前を見ないと幅が決まらないので、ここで `items` の全項目に
-    /// 名前テンプレートと置換を掛け、その結果の最大桁で幅を確定する（[`RenameRule::apply`] は
-    /// 1 件ずつしか見られない）。値の無い・読み込み中の項目は幅の計算から外す。`lookup` と
-    /// `scope` は [`build_plan`] へ渡すものと同じにすること。
+    /// The width of padding "auto" cannot be decided without looking at the names of the whole
+    /// batch, so here the name template and replacement are applied to every item of `items`, and
+    /// the width is settled by the maximum digit count of the result ([`RenameRule::apply`] can
+    /// only look at one item at a time). Items with no value or being read are excluded from the
+    /// width calculation. `lookup` and `scope` must be the same as those passed to [`build_plan`].
     pub fn build<'m>(
         spec: &ComposeSpec,
         items: &[(PathBuf, String)],
@@ -405,8 +448,10 @@ impl ComposedRule {
                     .with_counter_defaults(spec.counter),
             )
         };
-        // 置換文字列の書式エラーは、`build_replace_rule` の Err（正規表現の構文エラー）と混ざらない
-        // よう先に解析して拾う。検索文字列が空のとき置換は何もしないので、書式も見ない。
+        // A format error of the replacement string is parsed first and picked up so that it does
+        // not mix with the Err of `build_replace_rule` (a regular expression syntax error). When
+        // the search string is empty the replacement does nothing, so the format is not looked at
+        // either.
         if !spec.replace.search.is_empty() {
             parse_replacement(spec.replace.mode, &spec.replace.replace)
                 .map_err(ComposeError::Template)?;
@@ -432,8 +477,9 @@ impl ComposedRule {
         Ok(rule)
     }
 
-    /// 桁揃えより前の段（名前テンプレート・置換）を全項目に掛け、その結果の最大桁を返す。
-    /// 呼ぶ時点で `self.pad` と `self.case` は効いていてもよい——前の段だけを掛ける。
+    /// Applies the stages before padding (name template, replacement) to all items and returns the
+    /// maximum digit count of the result. `self.pad` and `self.case` may already be in effect at
+    /// the time of the call -- only the earlier stages are applied.
     fn auto_pad_width<'m>(
         &self,
         items: &[(PathBuf, String)],
@@ -449,7 +495,7 @@ impl ComposedRule {
                 self.before_pad(scoped_part(name, scope), i, &meta).ok()
             })
             .collect();
-        // 既に対象範囲で切り出した名前なので、さらに拡張子を外さない。
+        // It is already a name cut out in the target range, so the extension is not removed again.
         auto_pad_width(
             names.iter().map(String::as_str),
             ExtensionScope::FullName,
@@ -457,15 +503,16 @@ impl ComposedRule {
         )
     }
 
-    /// 名前テンプレートと置換だけを掛ける。
+    /// Applies only the name template and the replacement.
     fn before_pad(
         &self,
         input: &str,
         index: usize,
         meta: &TokenLookup<'_>,
     ) -> Result<String, TokenUnavailable> {
-        // `{name}` / `{counter}` はこのルールが受けた名前と順序から引く。拡張子だけは
-        // [`build_plan`] が渡す項目にしか無い（`input` は拡張子を外した後でありうる）。
+        // `{name}` / `{counter}` are looked up from the name and order this rule received. Only the
+        // extension exists solely in the item that [`build_plan`] passes (`input` may already have
+        // had its extension removed).
         let meta = meta.with_item(ItemContext {
             original: input,
             ext: meta.item.map_or("", |item| item.ext),
@@ -516,8 +563,9 @@ impl RenameRule for ComposedRule {
     }
 }
 
-/// `base` に項目そのもの（`{name}` / `{ext}` / `{counter}` の出所, #1386）を足す。`original` は
-/// `scope` で切り出した旧名、`ext` は旧名の拡張子（`.` 付き）。
+/// Adds the item itself (the source of `{name}` / `{ext}` / `{counter}`, #1386) to `base`.
+/// `original` is the old name cut out by `scope`, and `ext` is the extension of the old name (with
+/// the `.`).
 fn item_lookup<'x>(
     base: TokenLookup<'x>,
     old_name: &'x str,
@@ -531,45 +579,45 @@ fn item_lookup<'x>(
     })
 }
 
-/// ゼロ埋め桁数の上限（[`PadNumbers`] と `{counter}` 共通）。
+/// The upper limit of the zero-padding width (common to [`PadNumbers`] and `{counter}`).
 ///
-/// ゼロ埋めは指定桁数ぶんの文字を実際に確保するため、上限が無いと呼び出し側が
-/// `usize::MAX` 相当を渡しただけでメモリを食い潰す。UI 側でも入力を制限しているが、
-/// application は presentation に依存しない層なので、ここでも頭打ちにしておく
-/// （`start`/`step` を `saturating_*` で守っているのと同じ趣旨）。
-/// ファイル名に現実的な桁数として 32 を採る。
+/// Zero padding actually allocates as many characters as the specified width, so without a limit a
+/// caller could exhaust memory just by passing something like `usize::MAX`. The UI side also
+/// restricts the input, but the application layer does not depend on presentation, so it is capped
+/// here as well (the same intent as guarding `start`/`step` with `saturating_*`). 32 is taken as a
+/// realistic digit count for a file name.
 pub const MAX_ZERO_PAD_WIDTH: usize = 32;
 
-/// 名前の中に数値が複数あるとき、桁揃えの対象をどれにするか（#937）。
+/// Which one to pad when there are multiple numbers in a name (#937).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum NumberTarget {
-    /// 全ての数値。
+    /// All numbers.
     All,
-    /// 先頭（左端）の数値のみ。
+    /// Only the first (leftmost) number.
     First,
-    /// 末尾（右端）の数値のみ。
+    /// Only the last (rightmost) number.
     Last,
-    /// 左から n 番目の数値のみ（**1 始まり**）。`0` や範囲外は対象なし。
+    /// Only the n-th number from the left (**1-based**). `0` and out of range mean no target.
     Nth(usize),
 }
 
-/// 既存の名前に含まれる数値の桁をゼロパディングで揃えるルール（#937）。
+/// A rule that aligns the digits of numbers contained in an existing name by zero padding (#937).
 ///
-/// 対象の数字列を「**先頭ゼロを落として `width` までゼロ埋め**」で正規化する
-/// （`img1` → `img01`、`img007` を `width = 2` なら `img07`）。`width` 以上の桁を持つ数値は
-/// 切り詰めず、そのまま残す。`width == 0` は無変換。
+/// The target digit string is normalized by "**dropping leading zeros and zero-padding to
+/// `width`**" (`img1` -> `img01`; `img007` with `width = 2` gives `img07`). A number with `width`
+/// or more digits is left as it is without truncation. `width == 0` means no transformation.
 ///
-/// 数値としてパースせず文字列のまま扱うのは、`u64` に収まらない長さの数字列
-/// （`20250722123456789012345`）で桁が壊れるのを避けるため。
+/// The reason for handling it as a string rather than parsing it as a number is to avoid breaking
+/// digits in a digit string too long to fit in `u64` (`20250722123456789012345`).
 pub struct PadNumbers {
     pub target: NumberTarget,
     pub width: usize,
 }
 
-/// 文字列中の ASCII 数字の連なりをバイト範囲で列挙する。
+/// Enumerates the runs of ASCII digits in a string as byte ranges.
 ///
-/// ASCII 数字は UTF-8 で 1 バイトなので、返す範囲は常に文字境界に一致する
-/// （マルチバイト文字の途中を指すことはない）。
+/// An ASCII digit is 1 byte in UTF-8, so the returned ranges always coincide with character
+/// boundaries (they never point into the middle of a multibyte character).
 fn digit_runs(s: &str) -> Vec<(usize, usize)> {
     let bytes = s.as_bytes();
     let mut runs = Vec::new();
@@ -588,13 +636,14 @@ fn digit_runs(s: &str) -> Vec<(usize, usize)> {
     runs
 }
 
-/// 数字列から先頭ゼロを除いた「有効桁」の部分を返す。全て `0` なら `"0"`。
+/// Returns the "significant digits" part of a digit string with leading zeros removed. `"0"` if all
+/// are `0`.
 fn significant_digits(digits: &str) -> &str {
     let trimmed = digits.trim_start_matches('0');
     if trimmed.is_empty() { "0" } else { trimmed }
 }
 
-/// [`NumberTarget`] が選ぶ数字ランの添字を返す。対象が無ければ空。
+/// Returns the indices of the digit runs chosen by [`NumberTarget`]. Empty if there is no target.
 fn selected_runs(run_count: usize, target: NumberTarget) -> Vec<usize> {
     if run_count == 0 {
         return Vec::new();
@@ -603,7 +652,7 @@ fn selected_runs(run_count: usize, target: NumberTarget) -> Vec<usize> {
         NumberTarget::All => (0..run_count).collect(),
         NumberTarget::First => vec![0],
         NumberTarget::Last => vec![run_count - 1],
-        // Nth は 1 始まり。0 と範囲外は対象なし。
+        // Nth is 1-based. 0 and out of range mean no target.
         NumberTarget::Nth(n) if n >= 1 && n <= run_count => vec![n - 1],
         NumberTarget::Nth(_) => Vec::new(),
     }
@@ -637,30 +686,33 @@ impl RenameRule for PadNumbers {
     }
 }
 
-/// 大文字小文字変換の種類（#938）。
+/// The kind of case conversion (#938).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum CaseMode {
-    /// すべて大文字。
+    /// All uppercase.
     #[default]
     Upper,
-    /// すべて小文字。
+    /// All lowercase.
     Lower,
-    /// 単語の先頭だけ大文字、残りは小文字。
+    /// Only the first letter of a word is uppercase, the rest lowercase.
     Title,
 }
 
-/// 大文字小文字を変換するルール（#938）。
+/// A rule that converts case (#938).
 ///
-/// 変換は Unicode 対応の [`str::to_uppercase`] / [`str::to_lowercase`] に委ねる。1 文字が
-/// 複数文字へ展開される場合（`ß` → `SS`）もそのまま通し、長さが変わることを許容する
-/// （ファイル名として妥当なら [`build_plan`] が通し、そうでなければ衝突として弾かれる）。
+/// The conversion is delegated to the Unicode-aware [`str::to_uppercase`] / [`str::to_lowercase`].
+/// When one character expands into multiple characters (`ß` -> `SS`) it is passed through as is,
+/// and a change in length is tolerated (if it is valid as a file name [`build_plan`] lets it
+/// through, and otherwise it is rejected as a collision).
 ///
-/// [`CaseMode::Title`] は「**英数字の連なりが 1 単語**」と定義する（[`char::is_alphanumeric`]）。
-/// `my_file-name 2nd.txt` → `My_File-Name 2nd`（`2` の直後の `n` は同じ単語なので小文字のまま）。
-/// 区切り記号を列挙する方式ではなく英数字の側を定義することで、`_`・`-`・空白・記号のいずれでも
-/// 同じ規則で切れる。例外は語中のアポストロフィだけで、両隣が英数字なら単語をまたぐ
-/// （`john's` → `John's`。これが無いと `John'S` になる）。裏返しに `o'brien` は `O'brien` に
-/// しかならないが、人名だけを大文字化するには辞書が要るため、誤変換が目立つ所有格・短縮形の側を採る。
+/// [`CaseMode::Title`] defines "**a run of alphanumerics is one word**"
+/// ([`char::is_alphanumeric`]). `my_file-name 2nd.txt` -> `My_File-Name 2nd` (the `n` right after
+/// the `2` is in the same word, so it stays lowercase). By defining the alphanumeric side rather
+/// than enumerating separators, it splits by the same rule on `_`, `-`, whitespace and any symbol.
+/// The only exception is an apostrophe inside a word: if both neighbors are alphanumeric, it does
+/// not split the word (`john's` -> `John's`; without this it would be `John'S`). The flip side is
+/// that `o'brien` can only become `O'brien`, but capitalizing only personal names needs a
+/// dictionary, so the side where mistakes stand out, possessives and contractions, is taken.
 pub struct ConvertCase {
     pub mode: CaseMode,
 }
@@ -675,36 +727,43 @@ impl RenameRule for ConvertCase {
     }
 }
 
-/// 単語頭のみ大文字・残りは小文字へ変換する（[`CaseMode::Title`]）。
+/// Converts to uppercase only the first letter of a word and lowercase for the rest
+/// ([`CaseMode::Title`]).
 ///
-/// 小文字化は 1 文字ずつではなく**単語全体を** [`str::to_lowercase`] に通す。[`char::to_lowercase`] は
-/// 文脈非依存でギリシャ語の語末シグマを扱えず、`ΟΔΟΣ` が `Οδοσ`（正しくは `Οδος`）になって
-/// [`CaseMode::Lower`] の結果と食い違うため。「先頭を除いた残り」を小文字化するのでも不十分で、
-/// `ΑΣ` のような 2 文字語では Σ の直前に文字が無くなり語末条件が成立しない。
+/// Lowercasing passes **the whole word** through [`str::to_lowercase`] rather than one character at
+/// a time. [`char::to_lowercase`] is context-independent and cannot handle the Greek final sigma,
+/// so `ΟΔΟΣ` becomes `Οδοσ` (correctly `Οδος`) and disagrees with the result of
+/// [`CaseMode::Lower`]. Lowercasing "the rest excluding the first" is not enough either: for a
+/// two-letter word such as `ΑΣ`, there is no character before the Σ and the final condition does
+/// not hold.
 ///
-/// 先頭の大文字化は、小文字化した結果からではなく**元の 1 文字**から作る。`İ`(U+0130) は小文字化で
-/// `i` + U+0307 の 2 文字へ伸びる唯一の文字で、そこから大文字へ戻すと `İ` ではなく `I` + U+0307 に
-/// なる。見た目は同じでもこの結合文字は次の変換で単語区切りとして読まれ、もう一度タイトルケースを
-/// 掛けると `İstanbul` → `İStanbul` と割れてしまう（冪等でなくなる）。語中の `İ` は小文字化で
-/// 分解されたまま残るため、[`COMBINING_DOT_ABOVE`] を単語の一部として扱って同じ割れ方を塞ぐ
-/// （`ŞEHİR` → `Şehi̇r` が再変換で `Şehi̇R` にならない）。
+/// The capitalization of the first letter is made from **the original single character**, not from
+/// the lowercased result. `İ`(U+0130) is the only character that stretches into the 2 characters
+/// `i` + U+0307 when lowercased, and turning that back to uppercase gives `I` + U+0307 rather than
+/// `İ`. Even though it looks the same, this combining character would be read as a word separator
+/// in the next conversion, and applying title case again would split `İstanbul` into `İStanbul` (it
+/// would no longer be idempotent). A `İ` inside a word stays decomposed after lowercasing, so
+/// [`COMBINING_DOT_ABOVE`] is treated as part of a word to close the same split (`ŞEHİR` ->
+/// `Şehi̇r` does not become `Şehi̇R` on re-conversion).
 ///
-/// 既知の制限:
-/// - 結合文字（NFD の `e` + U+0301 など）は [`char::is_alphanumeric`] が false なので区切り扱いに
-///   なり、`école` が NFD のままだと `ÉCole` になる。std だけでは Unicode の Mark カテゴリを判定
-///   できず、専用クレートを足す価値がこの頻度に見合わないため未対応とする（Windows のファイル名は
-///   通常 NFC で、[`CaseMode::Upper`] / [`CaseMode::Lower`] は影響を受けない）。
-/// - 語頭には Uppercase_Mapping（[`char::to_uppercase`]）を使う。std に Titlecase_Mapping が無い
-///   ためで、両者が異なる 98 文字（`ß` → `SS`／正しくは `Ss`、`ǰ` → `J` + U+030C 等）では 1 回目の
-///   出力が Unicode 既定のタイトルケースと異なり、再変換でも安定しない。いずれもドイツ語・
-///   ギリシャ語の綴り規則上、語頭には現れない文字。
+/// Known limitations:
+/// - Combining characters (such as NFD `e` + U+0301) are false for [`char::is_alphanumeric`], so
+///   they are treated as separators, and `école` left in NFD becomes `ÉCole`. The std alone cannot
+///   determine the Unicode Mark category, and adding a dedicated crate is not worth it at this
+///   frequency, so it is not supported (Windows file names are normally NFC, and
+///   [`CaseMode::Upper`] / [`CaseMode::Lower`] are unaffected).
+/// - Uppercase_Mapping ([`char::to_uppercase`]) is used for the first letter. This is because the
+///   std has no Titlecase_Mapping, and for the 98 characters where the two differ (`ß` -> `SS` /
+///   correctly `Ss`, `ǰ` -> `J` + U+030C and so on) the output of the first run differs from the
+///   Unicode default title case and is not stable on re-conversion either. All of them are
+///   characters that do not appear at the start of a word in German or Greek spelling rules.
 fn to_title_case(input: &str) -> String {
     let chars: Vec<char> = input.chars().collect();
     let mut out = String::with_capacity(input.len());
     let mut i = 0;
     while i < chars.len() {
         if !chars[i].is_alphanumeric() {
-            // 単語の外（区切り記号）。大小を持たないのでそのまま通す。
+            // Outside a word (a separator). It has no case, so it passes through as is.
             out.push(chars[i]);
             i += 1;
             continue;
@@ -718,25 +777,28 @@ fn to_title_case(input: &str) -> String {
         {
             i += 1;
         }
-        // `chars[start]` は単語の先頭 1 文字。上のループは英数字でしか単語を開始しないので必ずある。
+        // `chars[start]` is the single first character of the word. The loop above starts a word
+        // only on an alphanumeric, so it always exists.
         let first = chars[start];
         let lowered = chars[start..i].iter().collect::<String>().to_lowercase();
         out.extend(first.to_uppercase());
-        // 小文字化された先頭文字が占める分だけ読み飛ばして残りを繋ぐ。単語の先頭には「直前の
-        // cased 文字」が無く語末シグマの条件も絡まないので、`lowered` の頭は必ず
-        // `first.to_lowercase()` と一致する。
+        // Skip the part occupied by the lowercased first character and join the rest. There is no
+        // "preceding cased character" at the start of a word, so the final-sigma condition is not
+        // involved, and the head of `lowered` always matches `first.to_lowercase()`.
         out.extend(lowered.chars().skip(first.to_lowercase().count()));
     }
     out
 }
 
-/// 結合文字 COMBINING DOT ABOVE。[`str::to_lowercase`] が結合文字を生むのは `İ`(U+0130) →
-/// `i` + この文字だけなので、単語の一部として扱う対象もこれだけでよい（[`to_title_case`] が
-/// 自分の出力を再入力されたときに単語を割らないための最小限の例外）。
+/// The combining character COMBINING DOT ABOVE. The only case where [`str::to_lowercase`] produces
+/// a combining character is `İ`(U+0130) -> `i` + this character, so this is all that needs to be
+/// treated as part of a word (the minimal exception so that [`to_title_case`] does not split a word
+/// when its own output is fed back in).
 const COMBINING_DOT_ABOVE: char = '\u{307}';
 
-/// `chars[i]` が語中のアポストロフィか（両隣が英数字）。`john's` を 1 単語として扱うための例外。
-/// タイプライター用の `'` と、テキストからコピーされがちな約物 `’` の双方を見る。
+/// Whether `chars[i]` is an apostrophe inside a word (alphanumerics on both sides). An exception to
+/// treat `john's` as one word. It looks at both the typewriter `'` and the punctuation `’` that
+/// tends to be copied from text.
 fn is_word_apostrophe(chars: &[char], i: usize) -> bool {
     matches!(chars[i], '\'' | '\u{2019}')
         && i > 0
@@ -744,7 +806,7 @@ fn is_word_apostrophe(chars: &[char], i: usize) -> bool {
         && chars.get(i + 1).is_some_and(|c| c.is_alphanumeric())
 }
 
-/// ルールが実際に見る範囲（[`ExtensionScope`] で切り出した部分）を返す。
+/// Returns the range the rule actually looks at (the part cut out by [`ExtensionScope`]).
 fn scoped_part(name: &str, scope: ExtensionScope) -> &str {
     match scope {
         ExtensionScope::FullName => name,
@@ -752,18 +814,21 @@ fn scoped_part(name: &str, scope: ExtensionScope) -> &str {
     }
 }
 
-/// 「バッチ内の最大桁に自動で合わせる」ための桁数を求める（#937）。
+/// Finds the digit count for "automatically match the maximum digits in the batch" (#937).
 ///
-/// [`RenameRule::apply`] は 1 件ずつしか見られないため、バッチ全体を要する自動桁揃えは
-/// **ルールを組み立てる前に**この関数で幅を確定し、[`PadNumbers`] の `width` へ渡す。
-/// トレイトに「事前にバッチ全体を渡す」段階を足すと他ルール（#936/#938）へ波及するため、
-/// 呼び出し側の 1 パスに寄せている。
+/// [`RenameRule::apply`] can only look at one item at a time, so automatic padding, which needs the
+/// whole batch, **settles the width with this function before building the rule** and passes it to
+/// the `width` of [`PadNumbers`]. Adding a stage to the trait that "hands over the whole batch
+/// beforehand" would spill over to the other rules (#936/#938), so it is kept in a single pass on
+/// the caller's side.
 ///
-/// 返すのは対象数値の**有効桁（先頭ゼロを除いた桁数）の最大**。対象の数値が 1 つも無ければ
-/// `0`（＝[`PadNumbers`] は無変換）。
+/// What is returned is the **maximum of the significant digits (the digit count without leading
+/// zeros)** of the target numbers. If there is no target number at all, it is `0` (= [`PadNumbers`]
+/// does no transformation).
 ///
-/// 見るのは名前だけ。呼び出し元は [`ComposedRule`] で、名前テンプレートと置換を掛けた後の
-/// 中間名を（既に対象範囲で切り出してあるので）`ExtensionScope::FullName` として渡す。
+/// Only the name is looked at. The caller is [`ComposedRule`], which passes the intermediate name
+/// after applying the name template and replacement (already cut out in the target range) as
+/// `ExtensionScope::FullName`.
 pub fn auto_pad_width<'a, I>(names: I, scope: ExtensionScope, target: NumberTarget) -> usize
 where
     I: IntoIterator<Item = &'a str>,
@@ -785,44 +850,48 @@ where
         .unwrap_or(0)
 }
 
-/// ルールを名前のどの範囲に適用するか（拡張子の扱い）。
+/// To which range of the name the rule is applied (the handling of the extension).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ExtensionScope {
-    /// 拡張子を除く名前部のみに適用する（`a.txt` の `a`）。変換後に拡張子を再結合する。
+    /// Applies only to the name part without the extension (the `a` of `a.txt`). The extension is
+    /// re-joined after the transformation.
     Stem,
-    /// 拡張子を含む名前全体に適用する。
+    /// Applies to the whole name including the extension.
     FullName,
 }
 
-/// 生成名が実行に適さない理由。プレビュー UI（#935）が赤字表示・実行可否判定に使う。
+/// The reason a generated name is unsuitable for execution. The preview UI (#935) uses it for
+/// red-text display and for deciding whether it can run.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ConflictKind {
-    /// 同一バッチ内で新名が他項目と重複する。
+    /// The new name duplicates another item's within the same batch.
     DuplicateInBatch,
-    /// 既存のファイル/フォルダー（自分自身を除く）と衝突する。
+    /// Collides with an existing file/folder (excluding itself).
     ExistsOnDisk,
-    /// 空・不正文字・予約名等でファイル名として無効。
+    /// Invalid as a file name: empty, an illegal character, a reserved name, and so on.
     Invalid,
 }
 
-/// プラン 1 項目の状態。
+/// The state of one item of the plan.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum EntryStatus {
-    /// 実行対象（衝突なし・名前が変化する）。
+    /// A target of execution (no collision, and the name changes).
     Ok,
-    /// 変化なし（新名 == 旧名）。実行しない。
+    /// Unchanged (new name == old name). Not executed.
     Unchanged,
-    /// 衝突あり。実行しない。
+    /// Has a collision. Not executed.
     Conflict(ConflictKind),
-    /// メタデータの読み込みが未完了でトークンを展開できない（#2573）。実行しない。
-    /// 呼び出し側は [`RenamePlan::has_pending`] で実行そのものを止める。
+    /// Reading the metadata is not finished, so the token cannot be expanded (#2573). Not executed.
+    /// The caller stops the run itself with [`RenamePlan::has_pending`].
     Pending,
-    /// トークンの参照先に値が無いのでこの項目だけスキップする（#2573）。実行しない。
-    /// 衝突ではないので [`RenamePlan::has_conflicts`] には数えず、実行は止めない。
+    /// The token's referenced value does not exist, so only this item is skipped (#2573). Not
+    /// executed. It is not a collision, so it is not counted in [`RenamePlan::has_conflicts`], and
+    /// the run is not stopped.
     MissingValue,
 }
 
-/// プラン 1 項目。`old_path`/`old_name` は入力、`new_name`/`new_path` は算出結果。
+/// One item of the plan. `old_path`/`old_name` are inputs, and `new_name`/`new_path` are the
+/// computed result.
 #[derive(Clone, Debug)]
 pub struct RenamePlanEntry {
     pub old_path: PathBuf,
@@ -833,44 +902,45 @@ pub struct RenamePlanEntry {
 }
 
 impl RenamePlanEntry {
-    /// 実行対象（`Ok`）か。
+    /// Whether it is a target of execution (`Ok`).
     pub fn is_applicable(&self) -> bool {
         self.status == EntryStatus::Ok
     }
 }
 
-/// 一括リネームのプラン。入力と同順の [`RenamePlanEntry`] 列。
+/// The bulk rename plan. A sequence of [`RenamePlanEntry`] in the same order as the input.
 #[derive(Clone, Debug, Default)]
 pub struct RenamePlan {
     pub entries: Vec<RenamePlanEntry>,
 }
 
 impl RenamePlan {
-    /// 実行対象（`Ok`）項目のイテレータ。
+    /// An iterator over the target-of-execution (`Ok`) items.
     pub fn applicable(&self) -> impl Iterator<Item = &RenamePlanEntry> {
         self.entries.iter().filter(|e| e.is_applicable())
     }
 
-    /// 1 件でも衝突があるか（プレビュー UI の実行可否判定に使う）。
+    /// Whether there is even one collision (used by the preview UI to decide whether it can run).
     pub fn has_conflicts(&self) -> bool {
         self.entries
             .iter()
             .any(|e| matches!(e.status, EntryStatus::Conflict(_)))
     }
 
-    /// 実行対象が 1 件以上あるか。
+    /// Whether there is at least one target of execution.
     pub fn has_applicable(&self) -> bool {
         self.entries.iter().any(|e| e.is_applicable())
     }
 
-    /// メタデータの読み込み待ちの項目が 1 件でもあるか（#2573）。あるうちは実行しない。
+    /// Whether there is even one item waiting for its metadata to be read (#2573). While there is,
+    /// nothing is executed.
     pub fn has_pending(&self) -> bool {
         self.entries
             .iter()
             .any(|e| e.status == EntryStatus::Pending)
     }
 
-    /// 値が無くスキップされる項目の数（#2573）。
+    /// The number of items skipped because they have no value (#2573).
     pub fn skipped_count(&self) -> usize {
         self.entries
             .iter()
@@ -879,7 +949,8 @@ impl RenamePlan {
     }
 }
 
-/// ルールとスコープから 1 項目の新名を算出する。トークンを展開できなければ理由を返す。
+/// Computes the new name of one item from the rule and scope. If a token cannot be expanded,
+/// returns the reason.
 fn compute_new_name(
     rule: &dyn RenameRule,
     old_name: &str,
@@ -896,8 +967,9 @@ fn compute_new_name(
     }
 }
 
-/// 旧パスと新名から新パスを算出する。階層パス FS は親配下の新名、親を持たない
-/// （ルート直下等）場合は新名そのもの。
+/// Computes the new path from the old path and the new name. For a hierarchical-path FS it is the
+/// new name under the parent; if there is no parent (directly under the root and so on), it is the
+/// new name itself.
 fn compute_new_path(old_path: &Path, new_name: &str) -> PathBuf {
     match old_path.parent() {
         Some(parent) => parent.join(new_name),
@@ -905,7 +977,8 @@ fn compute_new_path(old_path: &Path, new_name: &str) -> PathBuf {
     }
 }
 
-/// ファイル名として無効か（Windows）。空・`.`/`..`・不正文字・末尾スペース/ドット。
+/// Whether it is invalid as a file name (Windows). Empty, `.`/`..`, illegal characters, trailing
+/// space/dot.
 fn is_invalid_name(name: &str) -> bool {
     name.is_empty()
         || name == "."
@@ -917,33 +990,38 @@ fn is_invalid_name(name: &str) -> bool {
         || name.ends_with('.')
 }
 
-/// 選択項目とルールから [`RenamePlan`] を算出する純粋関数。
+/// A pure function that computes a [`RenamePlan`] from the selected items and the rule.
 ///
-/// `items` は `(旧パス, 旧名)` の列。`exists` は「そのパスが既に FS 上に存在するか」を返す
-/// クロージャで、既存ファイル衝突検出に使う（テストは任意集合、presentation は
-/// ディレクトリ列挙のスナップショットか `fs.exists`）。
+/// `items` is a sequence of `(old path, old name)`. `exists` is a closure returning "whether that
+/// path already exists on the FS", used to detect collisions with existing files (tests use an
+/// arbitrary set; presentation uses a snapshot of a directory enumeration or `fs.exists`).
 ///
-/// `case` は対象 FS の大小区別（[`FileSystem::name_equivalence`]）。バッチ内重複・既存衝突・
-/// 「自分自身への改名か」の判定はすべて [`NameEquivalence::key`] のキーで行うため、
-/// 区別する FS では `readme.txt` → `README.TXT` が別パスとして扱われ、既存衝突の検査対象に
-/// なる（#970）。`exists` を集合引きで組む呼び出し側は、その集合も**同じ `case`** で正規化
-/// すること。ずれると大小違いの既存ファイルを取りこぼす。
+/// `case` is the case sensitivity of the target FS ([`FileSystem::name_equivalence`]). Duplicates
+/// in the batch, collisions with existing items, and the decision of "is it a rename to itself" are
+/// all made with the key of [`NameEquivalence::key`], so on an FS that distinguishes case,
+/// `readme.txt` -> `README.TXT` is treated as a different path and becomes a target of the check
+/// for collisions with existing items (#970). A caller that builds `exists` as a set lookup must
+/// normalize that set with **the same `case`** as well. If they diverge, an existing file differing
+/// only in case is missed.
 ///
-/// 衝突検出は保守的に行う:
-/// - **[`ConflictKind::Invalid`]**: 生成名が無効。
-/// - **[`ConflictKind::DuplicateInBatch`]**: 生成名がバッチ内の他項目の新パス（変化なし項目が
-///   留まる位置も含む）と重複する。
-/// - **[`ConflictKind::ExistsOnDisk`]**: 生成名が自分以外の既存 FS 上パスと衝突する。バッチ内で
-///   移動して空くはずの位置も衝突扱いとする（A↔B のスワップ等を安全側で弾く）。真の入れ替えは
-///   一時名を要し本 P0 の非スコープ。
+/// Collision detection is conservative:
+/// - **[`ConflictKind::Invalid`]**: the generated name is invalid.
+/// - **[`ConflictKind::DuplicateInBatch`]**: the generated name duplicates the new path of another
+///   item in the batch (including the position where an unchanged item stays).
+/// - **[`ConflictKind::ExistsOnDisk`]**: the generated name collides with an existing path on the
+///   FS other than itself. A position that would be freed by moving within the batch is also
+///   treated as a collision (rejecting swaps such as A<->B on the safe side). A true swap needs a
+///   temporary name and is out of scope for this P0.
 ///
-/// `lookup` は項目の添字（`items` の添字）からトークン値の引き当て口を返す（#2573 / #1370）。
-/// 所在の名前（`{parent}`）は背景読み取りを待たずに引けるので、ルールが読み取りを要るか
-/// （[`RenameRule::needs_scan`]）に関わらず全項目で呼ぶ——引き当て自体は安い。項目そのもの
-/// （`{name}` / `{ext}` / `{counter}` の出所, #1386）は返った引き当て口へここで足す。トークンを展開できない
-/// 項目は新名＝旧名のまま [`EntryStatus::Pending`]（読み込み未完了。`Pending` が優先）または
-/// [`EntryStatus::MissingValue`]（値なし。その項目だけスキップ）になり、元の位置に留まるものとして
-/// バッチ内重複の判定に数える。
+/// `lookup` returns the lookup point of token values from the index of an item (an index into
+/// `items`) (#2573 / #1370). Location names (`{parent}`) can be looked up without waiting for a
+/// background read, so it is called for all items regardless of whether the rule needs a read
+/// ([`RenameRule::needs_scan`]) -- the lookup itself is cheap. The item itself (the source of
+/// `{name}` / `{ext}` / `{counter}`, #1386) is added here to the returned lookup point. An item
+/// whose token cannot be expanded stays with new name = old name and becomes
+/// [`EntryStatus::Pending`] (reading not finished; `Pending` takes priority) or
+/// [`EntryStatus::MissingValue`] (no value; only that item is skipped), and is counted in the
+/// duplicate check within the batch as staying at its original position.
 pub fn build_plan<'m, E>(
     items: &[(PathBuf, String)],
     rule: &dyn RenameRule,
@@ -955,8 +1033,8 @@ pub fn build_plan<'m, E>(
 where
     E: Fn(&Path) -> bool,
 {
-    // 1st pass: 新名・新パス・暫定 status（Invalid / Unchanged / Ok / Pending / MissingValue）
-    // を算出する。
+    // 1st pass: computes the new name, new path and
+    // provisional status (Invalid / Unchanged / Ok / Pending / MissingValue).
     let mut entries: Vec<RenamePlanEntry> = items
         .iter()
         .enumerate()
@@ -990,9 +1068,10 @@ where
         })
         .collect();
 
-    // 2nd pass: バッチ内重複。Ok/Unchanged/Pending/MissingValue の新パスを数え、2 件以上共有する
-    // Ok を DuplicateInBatch とする（Unchanged とスキップ項目はその場に留まる既存位置なので、
-    // そこへ改名する Ok は衝突とみなす）。
+    // 2nd pass: duplicates within the batch. Counts the new paths of
+    // Ok/Unchanged/Pending/MissingValue, and makes an Ok that shares with two or more a
+    // DuplicateInBatch (Unchanged and skipped items are existing positions that stay in place, so
+    // an Ok renamed onto them is regarded as a collision).
     let mut counts: HashMap<String, usize> = HashMap::new();
     for e in &entries {
         if matches!(
@@ -1013,9 +1092,10 @@ where
         }
     }
 
-    // 3rd pass: 既存ディスク衝突。自分自身（無変化の位置）を除く既存パスと衝突する Ok を弾く。
-    // 大小を区別する FS では「大小のみ違う新名」は自分自身ではないため、ここで exists の
-    // 検査対象に入る（#970）。
+    // 3rd pass: collisions with existing items on disk. Rejects an Ok that collides with an
+    // existing path other than itself (a position with no change). On an FS that distinguishes
+    // case, "a new name differing only in case" is not itself, so it goes into the check of exists
+    // here (#970).
     for e in entries.iter_mut() {
         if e.status == EntryStatus::Ok
             && case.key(&e.new_path) != case.key(&e.old_path)
@@ -1028,7 +1108,8 @@ where
     RenamePlan { entries }
 }
 
-/// 実行に成功した 1 件の rename（前向き情報を保持し Undo/Redo 双方へ使う）。
+/// One rename that succeeded in execution (holds forward information and is used for both
+/// Undo/Redo).
 #[derive(Clone, Debug)]
 pub struct RenamedEntry {
     pub old_path: PathBuf,
@@ -1037,9 +1118,10 @@ pub struct RenamedEntry {
     pub new_name: String,
 }
 
-/// 一括リネームの逆操作リスト（1 バッチ = 1 Undo 単位）。実行に成功した各 rename を
-/// 前向き順で保持し、まとめて 1 操作として戻せる。#935 が `OperationRecord` 化して Undo
-/// スタックへ積む際にこの情報を流用する。部分失敗時も成功分だけを保持する（#544）。
+/// The inverse-operation list of bulk rename (1 batch = 1 undo unit). Holds each rename that
+/// succeeded in execution in forward order and can undo them together as one operation. #935 reuses
+/// this information when turning it into an `OperationRecord` and pushing it onto the undo stack.
+/// On partial failure it holds only the succeeded part (#544).
 #[derive(Clone, Debug, Default)]
 pub struct BatchRenameUndo {
     pub entries: Vec<RenamedEntry>,
@@ -1054,13 +1136,14 @@ impl BatchRenameUndo {
         self.entries.len()
     }
 
-    /// 逆操作（Undo）を FS へ適用する: `new_path → old_name` を**逆順**に実行する。
-    /// 途中失敗しても残りを試み、最初のエラーを返す（best-effort）。テストが 1 バッチ一括 Undo の
-    /// 検証に使う。
+    /// Applies the inverse operation (undo) to the FS: runs `new_path -> old_name` in **reverse**
+    /// order. Even if one fails midway, it tries the rest and returns the first error
+    /// (best-effort). Tests use it to verify the undo of one whole batch.
     ///
-    /// **本番の Undo の代わりに使わない。** 本番は [`to_undo_plan`] を
-    /// [`RenameIntent::RestoreName`] で [`apply_plan`] へ流す（#2366）。こちらは `rename`（前向きの
-    /// 検証）を呼ぶので、ローカル FS では異常名（`dot.`）を直した改名を戻せない。
+    /// **Do not use it in place of the production undo.** Production passes [`to_undo_plan`] to
+    /// [`apply_plan`] with [`RenameIntent::RestoreName`] (#2366). This one calls `rename` (the
+    /// forward validation), so on the local FS it cannot undo a rename that fixed an abnormal name
+    /// (`dot.`).
     ///
     /// [`to_undo_plan`]: Self::to_undo_plan
     /// [`RenameIntent::RestoreName`]: crate::domain::file_system::RenameIntent::RestoreName
@@ -1078,14 +1161,16 @@ impl BatchRenameUndo {
         }
     }
 
-    /// 逆操作（Undo）を [`RenamePlan`] として表現する（#935）。
+    /// Expresses the inverse operation (undo) as a [`RenamePlan`] (#935).
     ///
-    /// 各項目を「`new_path` を `old_name` へ戻す」1 件の実行対象エントリへ写し、[`apply_undo`]
-    /// と同じ**逆順**で並べる。UI 側（Undo スタック）が専用ジョブを追加せず既存の
-    /// `request_batch_rename` へそのまま投入できるようにするためのアダプタ。
+    /// Maps each item to one execution-target entry of "restore `new_path` to `old_name`" and
+    /// orders them in the **reverse** order, the same as [`apply_undo`]. An adapter so that the UI
+    /// side (the undo stack) can submit it as is to the existing `request_batch_rename` without
+    /// adding a dedicated job.
     ///
-    /// 全エントリを [`EntryStatus::Ok`] とするのは、この逆操作が「衝突検出を通過した前向き
-    /// 操作の実績」から作られるため。前向きが成功した時点で旧名の位置は空いており、再判定は要らない。
+    /// All entries are [`EntryStatus::Ok`] because this inverse operation is built from "the record
+    /// of forward operations that passed collision detection". When the forward succeeded, the old
+    /// name's position was vacated, so re-judging is not needed.
     ///
     /// [`apply_undo`]: Self::apply_undo
     pub fn to_undo_plan(&self) -> RenamePlan {
@@ -1105,8 +1190,8 @@ impl BatchRenameUndo {
         }
     }
 
-    /// 再適用（Redo）を [`RenamePlan`] として表現する（#935）。[`to_undo_plan`] と対称で、
-    /// 「`old_path` を `new_name` へ」を**前向き順**に並べる。
+    /// Expresses re-application (redo) as a [`RenamePlan`] (#935). Symmetric to [`to_undo_plan`],
+    /// it lines up "`old_path` to `new_name`" in **forward** order.
     ///
     /// [`to_undo_plan`]: Self::to_undo_plan
     pub fn to_redo_plan(&self) -> RenamePlan {
@@ -1125,7 +1210,7 @@ impl BatchRenameUndo {
         }
     }
 
-    /// 再適用（Redo）を FS へ適用する: `old_path → new_name` を**前向き順**に実行する。
+    /// Applies re-application (redo) to the FS: runs `old_path -> new_name` in **forward** order.
     pub fn apply_redo(&self, fs: &Arc<dyn FileSystem>) -> Result<(), AppError> {
         let w = fs.as_writable().ok_or_else(unsupported_write_err)?;
         let mut first_err = None;
@@ -1141,49 +1226,57 @@ impl BatchRenameUndo {
     }
 }
 
-/// 一括リネーム実行の結果。
+/// The result of executing a bulk rename.
 pub struct BatchRenameOutcome {
-    /// 成功した rename の逆操作リスト（1 バッチ = 1 Undo 単位。部分失敗でも成功分を保持）。
+    /// The inverse-operation list of the renames that succeeded (1 batch = 1 undo unit; the
+    /// succeeded part is kept even on partial failure).
     pub undo: BatchRenameUndo,
-    /// 最初に発生したエラー（部分失敗）。全件成功なら `None`。
+    /// The first error that occurred (partial failure). `None` if everything succeeded.
     pub error: Option<AppError>,
 }
 
 impl BatchRenameOutcome {
-    /// リネームに成功した件数。
+    /// The number of renames that succeeded.
     pub fn renamed_count(&self) -> usize {
         self.undo.len()
     }
 
-    /// エラーなく完了したか。
+    /// Whether it completed without error.
     pub fn is_full_success(&self) -> bool {
         self.error.is_none()
     }
 }
 
-/// プランの実行対象（`Ok`）項目を [`WritableFileSystem::rename_batch`] へ**まとめて 1 回**渡して
-/// 改名する（#2346）。改名できた項目だけを `undo` に残し、最初のエラーを載せて返す（自動
-/// ロールバックはせず、成功分を手動 Undo できる状態にする。#544 踏襲）。`cancel` が立つと
-/// `OperationCancelled` を載せて止まる。
+/// Renames by passing the plan's target-of-execution (`Ok`) items to
+/// [`WritableFileSystem::rename_batch`] **all at once, one time** (#2346). Only the items that
+/// could be renamed are left in `undo`, and the first error is attached and returned (no automatic
+/// rollback; the succeeded part is left so that it can be undone manually, following #544). When
+/// `cancel` is set, it stops with `OperationCancelled` attached.
 ///
-/// **まとめて渡す理由**: 項目ごとに改名すると、管理者の権限が要る場所ではシェルの確認と UAC が
-/// 項目数だけ出る。ローカル FS は 1 本のシェル操作にまとめるので確認は 1 回で済む。`owner` はその
-/// 確認ダイアログの親窓（無いと確認が親なしで出る）。
+/// **Why they are passed together**: renaming item by item would show the shell confirmation and
+/// UAC as many times as there are items in a place that needs administrator privileges. The local
+/// FS gathers them into one shell operation, so one confirmation is enough. `owner` is the parent
+/// window of that confirmation dialog (without it the confirmation appears without a parent).
 ///
-/// **失敗時の止まり方は FS しだい。** 既定実装は最初の失敗で停止するが、ローカル FS は利用者の
-/// 選択（スキップ / 続行）でシェルが残りを続けるので、失敗のあとに成功した項目も `undo` に載る。
-/// どちらでも `undo` は**実際に改名できた項目だけ**（`rename_batch` が返す添字）から plan 順に組む
-/// ——プランで衝突を除外済みなので、順序に依存する中間状態は無い。
+/// **How it stops on failure depends on the FS.** The default implementation stops at the first
+/// failure, but the local FS lets the shell continue with the rest by the user's choice (skip /
+/// continue), so items that succeeded after a failure are also put in `undo`. Either way `undo` is
+/// built in plan order from **only the items that were actually renamed** (the indices returned by
+/// `rename_batch`) -- collisions have been excluded in the plan, so there is no order-dependent
+/// intermediate state.
 ///
-/// `progress` は進捗通知。UI 側のキャンセルボタンは進捗ダイアログ上にあり、そのダイアログは
-/// 進捗通知を受けて初めて生成されるため、**これを通知しないと `cancel` を立てる手段がユーザーに
-/// 無い**（大量件数の一括リネームが中断不能になる）。開始時に `processed_items == 0` で 1 度
-/// 通知してダイアログを用意させ、以降は FS が完了件数を送る。
+/// `progress` is the progress notification. The UI-side cancel button is on the progress dialog,
+/// and that dialog is created only after receiving a progress notification, so **without notifying
+/// it the user has no way to set `cancel`** (a bulk rename of a large number of items could not be
+/// interrupted). At the start it notifies once with `processed_items == 0` to have the dialog
+/// prepared, and after that the FS sends the completed counts.
 ///
-/// `intent` は新しい名前の検証の厳しさ（#2366）。Undo / Redo の逆プランで改名前の名前へ戻す
-/// ときは `RestoreName`、利用者がこれから作る名前なら `NewName`。
+/// `intent` is the strictness of validating the new name (#2366). When going back to the name
+/// before the rename with the reverse plan of Undo / Redo, it is `RestoreName`; for a name the user
+/// is about to create, it is `NewName`.
 ///
-/// [`WritableFileSystem::rename_batch`]: crate::domain::file_system::WritableFileSystem::rename_batch
+/// [`WritableFileSystem::rename_batch`]:
+/// crate::domain::file_system::WritableFileSystem::rename_batch
 pub fn apply_plan(
     fs: &Arc<dyn FileSystem>,
     plan: &RenamePlan,
@@ -1203,8 +1296,9 @@ pub fn apply_plan(
         }
     };
     let applicable: Vec<&RenamePlanEntry> = plan.applicable().collect();
-    // 実処理前に 1 度通知し、進捗ダイアログを生成させる（`processed_items == 0` の間は
-    // 表示されないため、一瞬で終わるバッチでダイアログがちらつくことはない）。
+    // Notify once before the actual processing to have the progress dialog created (it is not shown
+    // while `processed_items == 0`, so the dialog does not flicker for a batch that finishes
+    // instantly).
     if let Some(p) = progress {
         p(ProgressInfo {
             total_items: applicable.len(),
@@ -1221,7 +1315,8 @@ pub fn apply_plan(
         .map(|e| (e.old_path.clone(), e.new_name.clone()))
         .collect();
     let outcome = writable.rename_batch(&items, intent, owner, cancel, progress);
-    // 添字は昇順の約束だが、FS 実装に依存して順序を崩さないよう plan 順へ揃える。
+    // The indices are promised to be ascending, but they are aligned to plan order so that the
+    // order does not break depending on the FS implementation.
     let mut renamed = outcome.renamed;
     renamed.sort_unstable();
     renamed.dedup();
@@ -1229,8 +1324,9 @@ pub fn apply_plan(
         let Some(e) = applicable.get(index) else {
             continue;
         };
-        // FS が実際の宛先を知っていれば（衝突回避でシェルが付けた名前。#2353）それを記録する。
-        // 計画上のパスで Undo すると、衝突した他人のファイルを改名してしまう。
+        // If the FS knows the actual destination (a name the shell added to avoid a collision;
+        // #2353), record that. Undoing with the planned path would rename someone else's colliding
+        // file.
         let (new_path, new_name) = match outcome.actual_paths.get(&index) {
             Some(actual) => (
                 actual.clone(),
@@ -1274,8 +1370,9 @@ mod tests {
             .collect()
     }
 
-    /// 大小非区別（Windows ローカル FS 相当）でプランを組む。大半のテストはこの前提なので、
-    /// 能力を明示したい #970 系のテストだけが [`build_plan`] を直接呼ぶ。
+    /// Builds the plan case-insensitively (equivalent to the Windows local FS). Most tests assume
+    /// this, so only the #970-family tests that want to state the capability explicitly call
+    /// [`build_plan`] directly.
     fn plan_ci<E>(
         items: &[(PathBuf, String)],
         rule: &dyn RenameRule,
@@ -1315,7 +1412,7 @@ mod tests {
         assert_eq!(rule.apply("IMG_img.jpg", 0), "photo_img.jpg");
     }
 
-    // ---- build_replace_rule: モード切替（#936） ----
+    // ---- build_replace_rule: mode switching (#936) ----
 
     fn spec(mode: SearchMode, search: &str, replace: &str, ci: bool) -> ReplaceSpec {
         ReplaceSpec {
@@ -1327,7 +1424,7 @@ mod tests {
         }
     }
 
-    /// `build_replace_rule` を通して 1 件の名前を変換する（index は 0 固定）。
+    /// Transforms the name of one item through `build_replace_rule` (index fixed at 0).
     fn rename_with(spec: &ReplaceSpec, input: &str) -> String {
         build_replace_rule(spec)
             .expect("valid pattern")
@@ -1344,20 +1441,22 @@ mod tests {
 
     #[test]
     fn fixed_mode_ignores_case_when_requested() {
-        // 区別あり: 大文字の IMG だけ置換。
+        // Case-sensitive: only the uppercase IMG is replaced.
         assert_eq!(
             rename_with(&spec(SearchMode::Fixed, "IMG", "photo", false), "IMG_img"),
             "photo_img"
         );
-        // 区別なし: 両方置換。
+        // Case-insensitive: both are replaced.
         assert_eq!(
             rename_with(&spec(SearchMode::Fixed, "IMG", "photo", true), "IMG_img"),
             "photo_photo"
         );
     }
 
-    /// 固定文字列モードでは検索も置換も literal。正規表現メタ文字やキャプチャ参照記法が
-    /// 混ざっても、その文字自身として扱う（大小無視で内部的に正規表現へ載せても同じ）。
+    /// In fixed-string mode, both the search and the replacement are literal. Even if regular
+    /// expression metacharacters or the notation of a capture reference are mixed in, they are
+    /// treated as those characters themselves (the same even if it is internally put on a regular
+    /// expression for case-insensitivity).
     #[test]
     fn fixed_mode_treats_metacharacters_literally() {
         assert_eq!(
@@ -1370,11 +1469,11 @@ mod tests {
         );
     }
 
-    // ---- ワイルドカード ----
+    // ---- wildcards ----
 
     #[test]
     fn wildcard_maps_stars_positionally() {
-        // DOS の `ren IMG_* photo_*` と同じ感覚。
+        // The same feel as DOS's `ren IMG_* photo_*`.
         assert_eq!(
             rename_with(
                 &spec(SearchMode::Wildcard, "IMG_*", "photo_*", false),
@@ -1390,14 +1489,16 @@ mod tests {
             rename_with(&spec(SearchMode::Wildcard, "*_*", "*-*", false), "a_b"),
             "a-b"
         );
-        // 置換側で順序を入れ替えることはできない（出現順に対応）。`?` は 1 文字。
+        // The order cannot be swapped on the replacement side (they correspond in order of
+        // appearance). `?` is one character.
         assert_eq!(
             rename_with(&spec(SearchMode::Wildcard, "?_*", "*[?]", false), "a_bc"),
             "a[bc]"
         );
     }
 
-    /// 全体一致なので、パターンに合わない名前は無変換（プレビュー上「変更なし」）。
+    /// It is a whole match, so a name that does not fit the pattern is left untransformed ("no
+    /// change" in the preview).
     #[test]
     fn wildcard_is_anchored_to_whole_input() {
         assert_eq!(
@@ -1407,7 +1508,8 @@ mod tests {
             ),
             "xIMG_1"
         );
-        // `*` 単体は全体に 1 度だけ一致する（部分一致だと末尾の空一致で 2 度置換されてしまう）。
+        // A lone `*` matches the whole only once (with a substring match it would be replaced twice
+        // because of the empty match at the end).
         assert_eq!(
             rename_with(&spec(SearchMode::Wildcard, "*", "X", false), "abc"),
             "X"
@@ -1425,7 +1527,7 @@ mod tests {
         assert_eq!(rename_with(&neg, "img3.txt"), "img3.txt");
     }
 
-    /// 閉じ `]` の無い `[` はエラーにせずリテラル `[` として扱う。
+    /// A `[` without a closing `]` is treated as a literal `[` instead of an error.
     #[test]
     fn wildcard_unclosed_class_is_literal() {
         assert_eq!(
@@ -1434,22 +1536,23 @@ mod tests {
         );
     }
 
-    /// 文字集合として成立しない `[...]`（逆順レンジ）も、正規表現のエラーを見せずに
-    /// リテラル `[` へフォールバックする。未閉じ `[` と同じ扱い。
+    /// A `[...]` that does not hold as a character set (a reversed range) also falls back to a
+    /// literal `[` without showing the regular expression's error. The same handling as an unclosed
+    /// `[`.
     #[test]
     fn wildcard_invalid_class_range_falls_back_to_literal() {
         let s = spec(SearchMode::Wildcard, "img[9-0].txt", "ok", false);
         assert!(
             build_replace_rule(&s).is_ok(),
-            "逆順レンジで PatternError になっている"
+            "a reversed range is reported as PatternError"
         );
-        // リテラル扱いなので、その名前そのものだけに一致する。
+        // It is treated as a literal, so it matches only that name itself.
         assert_eq!(rename_with(&s, "img[9-0].txt"), "ok");
         assert_eq!(rename_with(&s, "img5.txt"), "img5.txt");
     }
 
-    /// 置換側の `$` はリテラル。ワイルドカードの位置参照は `*` / `?` で書くため、
-    /// `$1` のような記法をユーザーが書いても展開しない。
+    /// A `$` on the replacement side is a literal. Positional references of a wildcard are written
+    /// with `*` / `?`, so even if the user writes notation such as `$1`, it is not expanded.
     #[test]
     fn wildcard_replacement_dollar_is_literal() {
         assert_eq!(
@@ -1458,7 +1561,8 @@ mod tests {
         );
     }
 
-    /// 検索側より置換側のワイルドカードが多い場合、余った分はその文字自身として残す。
+    /// When there are more wildcards on the replacement side than on the search side, the surplus
+    /// is left as the characters themselves.
     #[test]
     fn wildcard_extra_replacement_wildcards_are_literal() {
         assert_eq!(
@@ -1473,7 +1577,7 @@ mod tests {
         assert_eq!(rename_with(&s, "IMG_1"), "photo_1");
     }
 
-    // ---- 正規表現 ----
+    // ---- regular expressions ----
 
     #[test]
     fn regex_mode_supports_capture_references() {
@@ -1486,13 +1590,14 @@ mod tests {
         );
     }
 
-    /// `$1` 直後に識別子文字が続くと名前付き参照として読まれる（`$2_` は「`2_` という名前の
-    /// グループ」）。`regex` クレートの仕様どおりで、波括弧で区切れば意図どおりになる。
-    /// 利用者がつまずきやすい点なので挙動を固定しておく。
+    /// If an identifier character follows `$1`, it is read as a named reference (`$2_` is "the
+    /// group named `2_`"). This is exactly the specification of the `regex` crate, and delimiting
+    /// with braces gives the intended result. It is a point where users easily stumble, so the
+    /// behavior is pinned down.
     #[test]
     fn regex_capture_reference_needs_braces_before_word_chars() {
         let ambiguous = spec(SearchMode::Regex, r"(\d+)_(\w+)", "$2_$1", false);
-        // `$2_` は存在しない名前 → 空。続く `$1` だけが展開される。
+        // `$2_` is a name that does not exist -> empty. Only the following `$1` is expanded.
         assert_eq!(rename_with(&ambiguous, "001_report"), "001");
 
         let braced = spec(SearchMode::Regex, r"(\d+)_(\w+)", "${2}_${1}", false);
@@ -1526,40 +1631,46 @@ mod tests {
         );
     }
 
-    /// 不正な正規表現は簡潔な 1 行メッセージ付きで `Err`。UI はこれを表示して実行を抑止する。
+    /// An invalid regular expression gives `Err` with a concise one-line message. The UI displays
+    /// it and suppresses execution.
     #[test]
     fn invalid_regex_returns_concise_error() {
         let err = build_replace_rule(&spec(SearchMode::Regex, "a(", "x", false))
             .err()
             .expect("should fail");
         assert!(!err.message.is_empty());
-        assert!(!err.message.contains('\n'), "1 行に畳まれていない: {err:?}");
-        // `regex` の説明そのままではなく、原因の行を取り出せている。
+        assert!(
+            !err.message.contains('\n'),
+            "not collapsed into one line: {err:?}"
+        );
+        // The line of the cause could be extracted, rather than the `regex` description as it is.
         assert!(
             err.message.contains("unclosed group"),
-            "原因が読み取れない: {err:?}"
+            "the cause cannot be read: {err:?}"
         );
     }
 
-    /// 正規表現のメタ文字を含む入力でも、ワイルドカード/固定文字列はパターンエラーに
-    /// ならない（メタ文字はエスケープ済み・成立しない `[...]` はリテラル扱い）。
+    /// Even input containing regular expression metacharacters does not cause a pattern error for
+    /// wildcard/fixed-string modes (metacharacters are escaped, and a `[...]` that does not hold is
+    /// treated as a literal).
     ///
-    /// なお「絶対に失敗しない」ことまでは主張しない。極端に多数の `*` を並べれば変換後の
-    /// 正規表現がコンパイルサイズ上限に触れ得る（ファイル名パターンとしては非現実的）。
+    /// Note that it does not claim "never fails". Lining up an extremely large number of `*` could
+    /// make the converted regular expression hit the compiled-size limit (unrealistic as a file
+    /// name pattern).
     #[test]
     fn wildcard_and_fixed_tolerate_regex_metacharacters() {
         for pat in ["a(", "*[", r"\", "+++", "[a-", "$1", "[9-0]", "x[b-a]y"] {
             for mode in [SearchMode::Fixed, SearchMode::Wildcard] {
                 assert!(
                     build_replace_rule(&spec(mode, pat, "x", true)).is_ok(),
-                    "{mode:?} / {pat} で失敗した"
+                    "{mode:?} / {pat} failed"
                 );
             }
         }
     }
 
-    /// 拡張子スコープとの組み合わせ。`Stem` なら拡張子は保護され、`FullName` なら
-    /// ワイルドカードの全体一致に拡張子まで含まれる。
+    /// Combination with the extension scope. With `Stem` the extension is protected, and with
+    /// `FullName` the whole match of a wildcard includes the extension.
     #[test]
     fn plan_applies_wildcard_within_extension_scope() {
         let stem_rule =
@@ -1572,7 +1683,7 @@ mod tests {
         );
         assert_eq!(plan.entries[0].new_name, "photo_001.jpg");
 
-        // 全体対象では拡張子まで含めて一致させる必要がある。
+        // With the whole name as the target, the match must include the extension.
         let full_rule = build_replace_rule(&spec(
             SearchMode::Wildcard,
             "IMG_*.jpg",
@@ -1589,7 +1700,8 @@ mod tests {
         assert_eq!(plan.entries[0].new_name, "photo_001.png");
     }
 
-    /// 正規表現でも衝突検出は共通経路を通る（生成名が無効ならプレビューで弾かれる）。
+    /// Even with a regular expression, collision detection goes through the common path (an invalid
+    /// generated name is rejected in the preview).
     #[test]
     fn plan_flags_invalid_name_produced_by_regex() {
         let rule = build_replace_rule(&spec(SearchMode::Regex, "_", "\\\\", false)).unwrap();
@@ -1605,10 +1717,10 @@ mod tests {
         );
     }
 
-    // ---- 連番（#937 の連番付与を #1386 で `{counter}` へ移した） ----
+    // ---- counter (the counter assignment of #937 was moved to `{counter}` in #1386) ----
 
-    /// `prefix{counter}suffix` の名前テンプレートだけを持つ合成ルール（#937 の連番操作と同じ結果）。
-    /// `prefix` / `suffix` にはトークンも書ける。
+    /// A composed rule that has only a name template `prefix{counter}suffix` (the same result as
+    /// the counter operation of #937). Tokens can also be written in `prefix` / `suffix`.
     fn seq(prefix: &str, suffix: &str, start: u64, step: u64, width: usize) -> ComposedRule {
         ComposedRule::build(
             &ComposeSpec {
@@ -1626,7 +1738,7 @@ mod tests {
     #[test]
     fn sequence_composes_prefix_number_suffix() {
         let rule = seq("photo_", "", 1, 1, 3);
-        // 元の名前は捨てて合成する。index がそのまま採番に効く。
+        // The original name is discarded and composed. The index directly affects the numbering.
         assert_eq!(rule.apply("whatever", 0), "photo_001");
         assert_eq!(rule.apply("whatever", 1), "photo_002");
         assert_eq!(rule.apply("whatever", 9), "photo_010");
@@ -1648,7 +1760,7 @@ mod tests {
 
     #[test]
     fn sequence_keeps_digits_beyond_width() {
-        // 桁数指定より大きい値は切り詰めない。
+        // A value larger than the specified width is not truncated.
         let rule = seq("", "", 1234, 1, 2);
         assert_eq!(rule.apply("a", 0), "1234");
     }
@@ -1659,7 +1771,8 @@ mod tests {
         assert_eq!(rule.apply("a", 0), "shot01_final");
     }
 
-    /// ゼロ埋め桁数は上限で頭打ちにする。上限が無いと呼び出し側の 1 値でメモリを食い潰す。
+    /// The zero-padding width is capped at the upper limit. Without a limit, a single value from
+    /// the caller could exhaust memory.
     #[test]
     fn zero_pad_width_is_capped() {
         let rule = seq("", "", 1, 1, usize::MAX);
@@ -1671,14 +1784,14 @@ mod tests {
 
     #[test]
     fn sequence_saturates_on_overflow() {
-        // 巨大な start/step でも panic しない（飽和させる）。
+        // Does not panic even with a huge start/step (they saturate).
         let rule = seq("", "", u64::MAX, 10, 0);
         assert_eq!(rule.apply("a", 5), u64::MAX.to_string());
     }
 
     #[test]
     fn plan_sequence_stem_scope_keeps_extension() {
-        // Stem スコープなら build_plan が拡張子を再結合するので photo_001.jpg になる。
+        // With the Stem scope, build_plan re-joins the extension, so it becomes photo_001.jpg.
         let rule = seq("photo_", "", 1, 1, 3);
         let plan = plan_ci(
             &items(&[
@@ -1700,7 +1813,8 @@ mod tests {
 
     #[test]
     fn plan_sequence_fullname_scope_drops_extension() {
-        // 拡張子も対象にすると拡張子ごと置き換わる（suffix で補うのはユーザーの責任）。
+        // If the extension is also targeted, it is replaced together with the extension
+        // (supplementing it with the suffix is the user's responsibility).
         let rule = seq("photo_", ".jpg", 1, 1, 2);
         let plan = plan_ci(
             &items(&[("C:\\d\\a.png", "a.png")]),
@@ -1713,7 +1827,8 @@ mod tests {
 
     #[test]
     fn plan_sequence_step_zero_collides_in_batch() {
-        // 増分 0 は全件同名になるため、バッチ内重複として弾かれる。
+        // A step of 0 makes all items the same name, so they are rejected as duplicates within the
+        // batch.
         let rule = seq("x", "", 1, 0, 2);
         let plan = plan_ci(
             &items(&[("C:\\d\\a.txt", "a.txt"), ("C:\\d\\b.txt", "b.txt")]),
@@ -1740,7 +1855,8 @@ mod tests {
 
     #[test]
     fn digit_runs_skips_multibyte_characters() {
-        // 全角数字や日本語は対象外（ASCII 数字のみ）。範囲は文字境界に一致する。
+        // Full-width digits and Japanese are not targeted (ASCII digits only). The ranges coincide
+        // with character boundaries.
         let s = "写真１２3";
         let runs = digit_runs(s);
         assert_eq!(runs.len(), 1);
@@ -1756,7 +1872,7 @@ mod tests {
         assert_eq!(significant_digits("120"), "120");
     }
 
-    // ---- PadNumbers（#937 既存数値の桁揃え） ----
+    // ---- PadNumbers (#937 padding the digits of existing numbers) ----
 
     fn pad(target: NumberTarget, width: usize) -> PadNumbers {
         PadNumbers { target, width }
@@ -1771,7 +1887,8 @@ mod tests {
 
     #[test]
     fn pad_renormalizes_existing_zero_padding() {
-        // 既存のゼロ埋めも一度剥がしてから揃え直す（桁の「統一」が目的）。
+        // Existing zero padding is also stripped once and re-aligned (the goal is to "unify" the
+        // digits).
         let rule = pad(NumberTarget::All, 2);
         assert_eq!(rule.apply("img007", 0), "img07");
         assert_eq!(rule.apply("img000", 0), "img00");
@@ -1807,21 +1924,23 @@ mod tests {
     #[test]
     fn pad_nth_out_of_range_is_identity() {
         let name = "a1b2";
-        // 1 始まりなので 0 は対象なし。件数を超える指定も対象なし。
+        // It is 1-based, so 0 has no target. A specification beyond the count has no target either.
         assert_eq!(pad(NumberTarget::Nth(0), 3).apply(name, 0), "a1b2");
         assert_eq!(pad(NumberTarget::Nth(3), 3).apply(name, 0), "a1b2");
     }
 
     #[test]
     fn pad_preserves_surrounding_text() {
-        // 区切り文字・空白はそのまま。幅を超える 2026 は切り詰めない。
+        // Separators and whitespace are left as they are. The 2026, which exceeds the width, is not
+        // truncated.
         let rule = pad(NumberTarget::All, 3);
         assert_eq!(rule.apply("2026-7-8 report", 0), "2026-007-008 report");
     }
 
     // ---- auto_pad_width ----
 
-    /// `auto_pad_width` は名前だけを見るので、テストもパスを組み立てず名前の列で渡す。
+    /// `auto_pad_width` looks only at names, so tests also pass a sequence of names without
+    /// building paths.
     fn widths(names: &[&str], scope: ExtensionScope, target: NumberTarget) -> usize {
         auto_pad_width(names.iter().copied(), scope, target)
     }
@@ -1840,7 +1959,8 @@ mod tests {
 
     #[test]
     fn auto_pad_width_ignores_existing_zero_padding() {
-        // 既存の 007 は有効桁 1 桁として数える（見かけの桁数に引きずられない）。
+        // The existing 007 is counted as 1 significant digit (it is not dragged by the apparent
+        // digit count).
         assert_eq!(
             widths(
                 &["img007.jpg", "img10.jpg"],
@@ -1853,7 +1973,8 @@ mod tests {
 
     #[test]
     fn auto_pad_width_respects_scope() {
-        // FullName なら拡張子内の数字（mp3 の 3）も数える。Stem なら数えない。
+        // With FullName, the digit inside the extension (the 3 of mp3) is also counted. With Stem
+        // it is not.
         assert_eq!(
             widths(&["a.mp3"], ExtensionScope::Stem, NumberTarget::All),
             0
@@ -1866,7 +1987,8 @@ mod tests {
 
     #[test]
     fn auto_pad_width_respects_target() {
-        // 先頭だけ見れば 1 桁、末尾だけ見れば 3 桁、2 番目は 2 桁。
+        // Looking only at the first gives 1 digit, only at the last gives 3 digits, and the second
+        // is 2 digits.
         let batch = ["1-22-100.txt"];
         assert_eq!(widths(&batch, ExtensionScope::Stem, NumberTarget::First), 1);
         assert_eq!(widths(&batch, ExtensionScope::Stem, NumberTarget::Last), 3);
@@ -1874,7 +1996,7 @@ mod tests {
             widths(&batch, ExtensionScope::Stem, NumberTarget::Nth(2)),
             2
         );
-        // 範囲外の n はどの数値も選ばないので 0（＝無変換）。
+        // An out-of-range n selects no number, so 0 (= no transformation).
         assert_eq!(
             widths(&batch, ExtensionScope::Stem, NumberTarget::Nth(9)),
             0
@@ -1889,8 +2011,8 @@ mod tests {
         );
     }
 
-    /// 拡張子も対象にすると拡張子内の数字まで書き換わる（`a.mp3` → `a.mp03`）。
-    /// 意図した挙動なのでテストで固定しておく。
+    /// If the extension is also targeted, even the digits inside the extension are rewritten
+    /// (`a.mp3` -> `a.mp03`). This is intended behavior, so it is pinned down by a test.
     #[test]
     fn plan_pad_fullname_scope_touches_extension_digits() {
         let rule = pad(NumberTarget::All, 2);
@@ -1905,7 +2027,7 @@ mod tests {
 
     #[test]
     fn plan_auto_pad_unifies_batch_digits() {
-        // 自動桁揃えの典型: img1/img10 -> img01/img10。
+        // The typical automatic padding: img1/img10 -> img01/img10.
         let batch = items(&[
             ("C:\\d\\img1.jpg", "img1.jpg"),
             ("C:\\d\\img10.jpg", "img10.jpg"),
@@ -1919,12 +2041,12 @@ mod tests {
         let plan = plan_ci(&batch, &rule, ExtensionScope::Stem, |_| false);
         assert_eq!(plan.entries[0].new_name, "img01.jpg");
         assert_eq!(plan.entries[0].status, EntryStatus::Ok);
-        // 既に最大桁の項目は変化なし。
+        // An item that already has the maximum digits is unchanged.
         assert_eq!(plan.entries[1].new_name, "img10.jpg");
         assert_eq!(plan.entries[1].status, EntryStatus::Unchanged);
     }
 
-    // ---- ConvertCase（#938 大文字小文字変換） ----
+    // ---- ConvertCase (#938 case conversion) ----
 
     fn convert(mode: CaseMode, input: &str) -> String {
         ConvertCase { mode }.apply(input, 0)
@@ -1936,9 +2058,9 @@ mod tests {
         assert_eq!(convert(CaseMode::Lower, "My File-01"), "my file-01");
     }
 
-    /// タイトルケースは「英数字の連なりが 1 単語」。`_`・`-`・空白・記号のいずれでも切れる
-    /// （語中アポストロフィだけが例外で、`convert_case_title_keeps_words_together_across_apostrophes`
-    /// が見ている）。
+    /// Title case is "a run of alphanumerics is one word". It splits on `_`, `-`, whitespace and
+    /// any symbol (an apostrophe inside a word is the only exception, which
+    /// `convert_case_title_keeps_words_together_across_apostrophes` looks at).
     #[test]
     fn convert_case_title_capitalizes_word_heads() {
         assert_eq!(
@@ -1947,58 +2069,66 @@ mod tests {
         );
     }
 
-    /// 単語の途中は必ず小文字へ落とす（元が大文字でも揃える）。
+    /// The middle of a word is always dropped to lowercase (aligned even if the original was
+    /// uppercase).
     #[test]
     fn convert_case_title_lowercases_rest_of_word() {
         assert_eq!(convert(CaseMode::Title, "IMG_FILE"), "Img_File");
     }
 
-    /// 数字は英数字なので単語の一部。数字の直後の文字は単語頭にならない。
+    /// A digit is alphanumeric, so it is part of a word. The character right after a digit does not
+    /// become the start of a word.
     #[test]
     fn convert_case_title_treats_digits_as_word_characters() {
         assert_eq!(convert(CaseMode::Title, "file 2nd draft"), "File 2nd Draft");
     }
 
-    /// 先頭が区切り文字でも落ちない。空文字も同様。
+    /// It does not fail even when the start is a separator. The same for an empty string.
     #[test]
     fn convert_case_title_handles_leading_delimiter_and_empty() {
         assert_eq!(convert(CaseMode::Title, "_abc"), "_Abc");
         assert_eq!(convert(CaseMode::Title, ""), "");
     }
 
-    /// 語中のアポストロフィは単語を切らない（`John'S` にならない）。所有格・短縮形は
-    /// ファイル名で普通に出るため、ここを取り違えると目立つ誤変換になる。
+    /// An apostrophe inside a word does not split the word (it does not become `John'S`).
+    /// Possessives and contractions appear normally in file names, so getting this wrong would be a
+    /// conspicuous wrong conversion.
     #[test]
     fn convert_case_title_keeps_words_together_across_apostrophes() {
         assert_eq!(convert(CaseMode::Title, "john's photo"), "John's Photo");
         assert_eq!(convert(CaseMode::Title, "don't stop"), "Don't Stop");
-        // 約物のアポストロフィ（U+2019）も同じ扱い。
+        // The punctuation apostrophe (U+2019) is treated the same.
         assert_eq!(
             convert(CaseMode::Title, "it\u{2019}s fine"),
             "It\u{2019}s Fine"
         );
-        // 単語の外にあるアポストロフィは区切り。次の英数字が単語頭になる。
+        // An apostrophe outside a word is a separator. The next alphanumeric becomes the start of a
+        // word.
         assert_eq!(convert(CaseMode::Title, "'quoted word'"), "'Quoted Word'");
     }
 
-    /// タイトルケースの小文字化も、小文字モードと同じ文脈規則に従う（ギリシャ語の語末シグマ）。
-    /// 文字単位に小文字化すると `Οδοσ` になり、同じダイアログ内で結果が食い違う。
+    /// Lowercasing in title case also follows the same context rule as lowercase mode (the Greek
+    /// final sigma). Lowercasing character by character would give `Οδοσ`, and results would
+    /// disagree within the same dialog.
     #[test]
     fn convert_case_title_matches_lower_for_final_sigma() {
         assert_eq!(convert(CaseMode::Lower, "ΟΔΟΣ"), "οδος");
         assert_eq!(convert(CaseMode::Title, "ΟΔΟΣ ΑΘΗΝΑΣ"), "Οδος Αθηνας");
-        // 2 文字語。先頭を除いた残りだけを小文字化すると、Σ の直前に文字が無くなって
-        // 語末条件が成立せず `Ασ` になる（ギリシャ語では `ως` `ας` `ος` 等が頻出）。
+        // A two-letter word. Lowercasing only the rest excluding the first would leave no character
+        // before the Σ, so the final condition would not hold and it would become `Ασ` (in Greek
+        // `ως` `ας` `ος` and so on are frequent).
         assert_eq!(convert(CaseMode::Lower, "ΩΣ ΑΣ"), "ως ας");
         assert_eq!(convert(CaseMode::Title, "ΩΣ ΑΣ"), "Ως Ας");
     }
 
-    /// タイトルケースは繰り返し掛けても結果が変わらない（冪等）。同じフォルダーを二度処理する、
-    /// プレビューの結果に再度掛ける、といった操作で名前が変質しないことを保証する。
+    /// Title case does not change its result when applied repeatedly (idempotent). This guarantees
+    /// that names do not change in operations such as processing the same folder twice and applying
+    /// it again to the result of the preview.
     ///
-    /// `İ`(U+0130) は小文字化で `i` + 結合文字へ伸びるため、素朴に書くと 2 度目の変換でそこから
-    /// 単語が割れる（語頭なら `İStanbul`、語中なら `Şehi̇R`）。例外は
-    /// `convert_case_title_is_not_idempotent_for_word_initial_sharp_s` を参照。
+    /// `İ`(U+0130) stretches into `i` + a combining character when lowercased, so written naively,
+    /// the second conversion would split a word there (`İStanbul` at the start of a word, `Şehi̇R`
+    /// inside a word). For the exception, see
+    /// `convert_case_title_is_not_idempotent_for_word_initial_sharp_s`.
     #[test]
     fn convert_case_title_is_idempotent() {
         for input in [
@@ -2015,16 +2145,17 @@ mod tests {
             assert_eq!(
                 convert(CaseMode::Title, &once),
                 once,
-                "{input:?} の 2 度目の変換で結果が変わった"
+                "the result changed in the second conversion of {input:?}"
             );
         }
         assert_eq!(convert(CaseMode::Title, "İSTANBUL"), "İstanbul");
     }
 
-    /// 冪等性の既知の例外: 語頭に Uppercase_Mapping と Titlecase_Mapping が異なる文字が来る場合。
-    /// std に Titlecase_Mapping が無いため `ß` は `SS`（Unicode 既定は `Ss`）になり、その `SS` を
-    /// 再変換すると `Ss` に落ちる。ドイツ語で語頭に `ß` は現れないので実害はないが、限界を
-    /// テストで見えるようにしておく（塞いだらこのテストが落ちるので、そのとき更新すればよい）。
+    /// A known exception to idempotence: a character whose Uppercase_Mapping and Titlecase_Mapping
+    /// differ at the start of a word. The std has no Titlecase_Mapping, so `ß` becomes `SS` (the
+    /// Unicode default is `Ss`), and re-converting that `SS` drops it to `Ss`. `ß` does not appear
+    /// at the start of a word in German, so there is no real harm, but the limit is made visible by
+    /// a test (closing it would make this test fail, and it can be updated then).
     #[test]
     fn convert_case_title_is_not_idempotent_for_word_initial_sharp_s() {
         let once = convert(CaseMode::Title, "ßeta");
@@ -2032,8 +2163,9 @@ mod tests {
         assert_eq!(convert(CaseMode::Title, &once), "Sseta");
     }
 
-    /// 非 ASCII は Unicode の規則に従う。1 文字が複数文字へ展開されるケース（`ß` → `SS`）も
-    /// そのまま通し、日本語のように大小の無い文字は素通しする。
+    /// Non-ASCII follows the Unicode rules. A case where one character expands into multiple
+    /// characters (`ß` -> `SS`) is also passed through as is, and characters without case, such as
+    /// Japanese, pass through.
     #[test]
     fn convert_case_handles_non_ascii() {
         assert_eq!(convert(CaseMode::Upper, "straße"), "STRASSE");
@@ -2042,7 +2174,8 @@ mod tests {
         assert_eq!(convert(CaseMode::Title, "写真 photo"), "写真 Photo");
     }
 
-    /// 名前部だけのスコープでは拡張子の大小が変わらない（[`ExtensionScope`] は共通の枠組み）。
+    /// With the scope of only the name part, the case of the extension does not change
+    /// ([`ExtensionScope`] is a common framework).
     #[test]
     fn plan_case_conversion_respects_extension_scope() {
         let batch = items(&[("C:\\d\\Photo.JPG", "Photo.JPG")]);
@@ -2055,11 +2188,12 @@ mod tests {
         assert_eq!(full.entries[0].new_name, "photo.jpg");
     }
 
-    /// 大小を区別しない FS では、大小だけが変わる改名は「自分自身」なので、既存パスが全て
-    /// 存在する状況でも [`ConflictKind::ExistsOnDisk`] にしない
-    /// （[`NameEquivalence::IgnoreCase`] のキーが大小を無視する）。
-    /// 置換ルールでの同じ性質は `plan_case_only_rename_is_ok_despite_exists` が見ている。
-    /// [`ConvertCase`] は**ほぼ全件がこの経路**を通るため、変換ルール側でも固定しておく。
+    /// On an FS that does not distinguish case, a rename that changes only case is "itself", so
+    /// even in a situation where all existing paths exist, it does not become
+    /// [`ConflictKind::ExistsOnDisk`] (the key of [`NameEquivalence::IgnoreCase`] ignores case).
+    /// The same property for the replace rule is looked at by
+    /// `plan_case_only_rename_is_ok_despite_exists`. **Almost all items go through this path** in
+    /// [`ConvertCase`], so it is pinned down on the conversion rule side too.
     #[test]
     fn plan_case_only_change_is_not_existing_conflict() {
         let plan = plan_ci(
@@ -2074,9 +2208,10 @@ mod tests {
         assert_eq!(plan.entries[0].status, EntryStatus::Ok);
     }
 
-    /// #970: 大小を区別する FS（`sftp://` 等）では、大小だけが変わる新名は自分自身ではない。
-    /// 同名（大小違い）の既存ファイルがあるなら [`ConflictKind::ExistsOnDisk`] として弾き、
-    /// 実行時に rename が失敗する（FTP のサーバーによっては黙って上書きする）のを防ぐ。
+    /// #970: On an FS that distinguishes case (`sftp://` and so on), a new name that changes only
+    /// case is not itself. If an existing file with the same name (differing in case) exists, it is
+    /// rejected as [`ConflictKind::ExistsOnDisk`], preventing the rename from failing at execution
+    /// time (or, depending on the FTP server, silently overwriting).
     #[test]
     fn plan_case_only_change_is_existing_conflict_when_case_sensitive() {
         let existing = PathBuf::from("C:\\d\\A.TXT");
@@ -2095,21 +2230,26 @@ mod tests {
             plan.entries[0].status,
             EntryStatus::Conflict(ConflictKind::ExistsOnDisk)
         );
-        assert!(!plan.entries[0].is_applicable(), "実行対象から外れる");
-        assert!(plan.has_conflicts(), "プレビューは衝突ありになる");
+        assert!(
+            !plan.entries[0].is_applicable(),
+            "is excluded from the targets of execution"
+        );
+        assert!(plan.has_conflicts(), "the preview shows a conflict");
     }
 
-    /// #970: リモート FS（`/` 区切り）でも既存衝突を引けること。
+    /// #970: Existing collisions can be looked up even on a remote FS (`/`-separated).
     ///
-    /// `build_plan` の新パスは `Path::join` 由来で `\` を含む（`/d` + `README.TXT` →
-    /// `/d\README.TXT`）ため、ダイアログと同じく [`NameEquivalence::key`] で正規化した集合で
-    /// 引かないと、区切りの違いだけで衝突を取りこぼす。`sftp://` / `webdav://` は
-    /// まさにこの形のパスを扱うので、本 Issue の受け入れ条件そのもの。
+    /// The new path of `build_plan` comes from `Path::join` and contains `\` (`/d` + `README.TXT`
+    /// -> `/d\README.TXT`), so unless it is looked up in a set normalized with
+    /// [`NameEquivalence::key`] as the dialog does, a collision would be missed merely because of
+    /// the difference in separators. `sftp://` / `webdav://` handle paths of exactly this shape, so
+    /// this is the acceptance condition of this Issue itself.
     #[test]
     fn plan_detects_existing_conflict_on_slash_separated_remote_paths() {
         use std::collections::HashSet;
         let case = NameEquivalence::Exact;
-        // ダイアログの `collect_existing` 相当（列挙結果を同じキーで正規化した集合）。
+        // Equivalent to the dialog's `collect_existing` (a set in which the enumeration result is
+        // normalized with the same key).
         let existing: HashSet<String> = ["/d/readme.txt", "/d/README.TXT"]
             .iter()
             .map(|p| case.key(Path::new(p)))
@@ -2131,8 +2271,9 @@ mod tests {
         );
     }
 
-    /// 区切りの正規化は大小非区別の判定にも効く。リモート FS 上の**通常の**改名でも、
-    /// 同名の既存ファイルを既存衝突として引けること（#970 の副産物として塞いだ穴）。
+    /// The normalization of separators also affects the case-insensitive decision. Even in a
+    /// **normal** rename on a remote FS, an existing file of the same name can be looked up as an
+    /// existing collision (a hole closed as a by-product of #970).
     #[test]
     fn plan_detects_existing_conflict_on_remote_paths_when_case_insensitive() {
         use std::collections::HashSet;
@@ -2156,8 +2297,9 @@ mod tests {
         );
     }
 
-    /// #970: 区別する FS でも、大小違いの既存ファイルが**無ければ**従来どおり実行できる。
-    /// 「区別する FS では case-only 改名を一律に禁止する」実装になっていないことを固定する。
+    /// #970: Even on an FS that distinguishes case, if there is **no** existing file differing in
+    /// case, it can run as before. Pins down that it is not an implementation that "uniformly
+    /// prohibits case-only renames on an FS that distinguishes case".
     #[test]
     fn plan_case_only_change_is_ok_when_case_sensitive_and_target_absent() {
         let plan = build_plan(
@@ -2167,14 +2309,15 @@ mod tests {
             },
             ExtensionScope::FullName,
             NameEquivalence::Exact,
-            // 旧パス自身は存在するが、新名（大小違い）は存在しない。
+            // The old path itself exists, but the new name (differing in case) does not.
             |p| p == Path::new("C:\\d\\a.txt"),
             &|_| TokenLookup::EMPTY,
         );
         assert_eq!(plan.entries[0].status, EntryStatus::Ok);
     }
 
-    /// 大小違いで共存していた名前を同じ大小へ寄せると、Windows では同名になるため衝突。
+    /// Aligning names that coexisted differing in case to the same case makes them the same name on
+    /// Windows, so it is a collision.
     #[test]
     fn plan_case_conversion_detects_batch_duplicates() {
         let plan = plan_ci(
@@ -2189,7 +2332,7 @@ mod tests {
             assert_eq!(
                 e.status,
                 EntryStatus::Conflict(ConflictKind::DuplicateInBatch),
-                "{} が衝突扱いになっていない",
+                "{} was not treated as a collision",
                 e.old_name
             );
         }
@@ -2213,7 +2356,7 @@ mod tests {
 
     #[test]
     fn plan_fullname_scope_touches_extension() {
-        // 全体対象なら拡張子内の一致も置換する。
+        // With the whole name as the target, matches inside the extension are replaced too.
         let rule = FixedStringReplace::new("jpg", "jpeg");
         let plan = plan_ci(
             &items(&[("C:\\d\\a.jpg", "a.jpg")]),
@@ -2228,7 +2371,7 @@ mod tests {
 
     #[test]
     fn plan_marks_unchanged_when_name_is_identical() {
-        let rule = FixedStringReplace::new("zzz", "yyy"); // ヒットしない
+        let rule = FixedStringReplace::new("zzz", "yyy"); // does not hit
         let plan = plan_ci(
             &items(&[("C:\\d\\a.txt", "a.txt")]),
             &rule,
@@ -2241,7 +2384,7 @@ mod tests {
 
     #[test]
     fn plan_marks_invalid_name() {
-        // 置換で `/` が混入 → 無効名。
+        // `/` gets mixed in by the replacement -> an invalid name.
         let rule = FixedStringReplace::new("_", "/");
         let plan = plan_ci(
             &items(&[("C:\\d\\a_b.txt", "a_b.txt")]),
@@ -2258,7 +2401,8 @@ mod tests {
 
     #[test]
     fn plan_detects_duplicate_in_batch() {
-        // 改名項目 report_old.txt -> report.txt が、無変化で同位置に留まる report.txt と衝突する。
+        // The renamed item report_old.txt -> report.txt collides with report.txt, which stays
+        // unchanged in the same position.
         let rule = FixedStringReplace::new("_old", "");
         let plan = plan_ci(
             &items(&[
@@ -2269,7 +2413,8 @@ mod tests {
             ExtensionScope::Stem,
             |_| false,
         );
-        // report_old.txt -> report.txt（既存の report.txt は Unchanged で同位置に留まる）
+        // report_old.txt -> report.txt (the existing report.txt stays unchanged in the same
+        // position)
         assert_eq!(
             plan.entries[0].status,
             EntryStatus::Conflict(ConflictKind::DuplicateInBatch)
@@ -2279,7 +2424,7 @@ mod tests {
 
     #[test]
     fn plan_detects_two_ok_entries_colliding() {
-        // 2 件とも改名され、同一の新名になるケース。
+        // A case where two items are both renamed and end up with the same new name.
         let rule = FixedStringReplace::new("_draft", "");
         let plan = plan_ci(
             &items(&[
@@ -2288,7 +2433,7 @@ mod tests {
             ]),
             &rule,
             ExtensionScope::Stem,
-            // a.txt は Unchanged。a_draft.txt -> a.txt。
+            // a.txt is Unchanged. a_draft.txt -> a.txt.
             |_| false,
         );
         assert_eq!(
@@ -2315,29 +2460,32 @@ mod tests {
 
     #[test]
     fn plan_identical_name_is_unchanged_even_if_exists() {
-        // 新名 == 旧名 は Unchanged（Ok ではないため 3rd pass の exists チェックの対象外）。
-        let rule = FixedStringReplace::new("a", "a"); // 実質無変化
+        // New name == old name is Unchanged (not Ok, so it is outside the exists check of the 3rd
+        // pass).
+        let rule = FixedStringReplace::new("a", "a"); // effectively no change
         let plan = plan_ci(
             &items(&[("C:\\d\\a.txt", "a.txt")]),
             &rule,
             ExtensionScope::Stem,
-            |_| true, // すべて存在するとみなす
+            |_| true, // treat everything as existing
         );
         assert_eq!(plan.entries[0].status, EntryStatus::Unchanged);
     }
 
     #[test]
     fn plan_case_only_rename_is_ok_despite_exists() {
-        // case のみ変える改名（FILE.txt -> file.txt）は Ok 分岐を通る（新名 != 旧名）。
-        // 新パスは case 無視では自分の旧パスと一致するため、exists(new)=true でも
-        // 3rd pass の `case.key(new) != case.key(old)` ガードで ExistsOnDisk にならない。
+        // A rename that changes only case (FILE.txt -> file.txt) goes through the Ok branch (new
+        // name != old name). The new path matches its own old path when case is ignored, so even
+        // with exists(new)=true it does not become ExistsOnDisk, thanks to the `case.key(new) !=
+        // case.key(old)` guard of the 3rd pass.
         let rule = FixedStringReplace::new("FILE", "file");
         let new_path = PathBuf::from("C:\\d\\file.txt");
         let plan = plan_ci(
             &items(&[("C:\\d\\FILE.txt", "FILE.txt")]),
             &rule,
             ExtensionScope::Stem,
-            // 改名先（case 違い）が既に存在するとみなしても、自分自身なので衝突扱いしない。
+            // Even if the rename target (differing in case) is assumed to exist, it is itself, so
+            // it is not treated as a collision.
             |p| p == new_path,
         );
         assert_eq!(plan.entries[0].new_name, "file.txt");
@@ -2347,23 +2495,24 @@ mod tests {
 
     #[test]
     fn plan_case_insensitive_duplicate() {
-        // Windows は大文字小文字を区別しないため A.txt と a.txt は重複。
-        let rule = FixedStringReplace::new("X", ""); // 片方だけ変える
+        // Windows does not distinguish case, so A.txt and a.txt are duplicates.
+        let rule = FixedStringReplace::new("X", ""); // change only one of them
         let plan = plan_ci(
             &items(&[("C:\\d\\AX.txt", "AX.txt"), ("C:\\d\\a.txt", "a.txt")]),
             &rule,
             ExtensionScope::Stem,
             |_| false,
         );
-        // AX.txt -> A.txt、a.txt は Unchanged。A.txt と a.txt は case 無視で衝突。
+        // AX.txt -> A.txt, with a.txt Unchanged. A.txt and a.txt collide when case is ignored.
         assert_eq!(
             plan.entries[0].status,
             EntryStatus::Conflict(ConflictKind::DuplicateInBatch)
         );
     }
 
-    /// #970: 大小を区別する FS では `A.txt` と `a.txt` は別物なのでバッチ内重複にしない。
-    /// 3rd pass だけでなく 2nd pass（バッチ内重複）も能力依存であることを固定する。
+    /// #970: On an FS that distinguishes case, `A.txt` and `a.txt` are different, so they are not
+    /// duplicates within the batch. Pins down that not only the 3rd pass but also the 2nd pass
+    /// (duplicates within the batch) depends on capability.
     #[test]
     fn plan_case_differing_names_are_not_batch_duplicates_when_case_sensitive() {
         let rule = FixedStringReplace::new("X", "");
@@ -2382,8 +2531,9 @@ mod tests {
 
     // ---- apply_plan: execution ----
 
-    /// 具象 `Arc<MockFileSystem>` を保持し、`as Arc<dyn FileSystem>` へ渡しつつ呼び出し記録を
-    /// 直接参照できるようにする（`FileSystem` に `as_any` は無いためダウンキャストは使わない）。
+    /// Holds the concrete `Arc<MockFileSystem>` and, while passing it as `as Arc<dyn FileSystem>`,
+    /// lets the call records be referenced directly (`FileSystem` has no `as_any`, so downcasting
+    /// is not used).
     fn arc_mock(paths: Vec<&str>) -> Arc<MockFileSystem> {
         Arc::new(MockFileSystem::new(paths))
     }
@@ -2429,7 +2579,7 @@ mod tests {
     #[test]
     fn apply_plan_stops_on_error_and_keeps_partial_undo() {
         let mock = arc_mock(vec![]);
-        // 2 番目の rename を失敗させる。
+        // Make the second rename fail.
         mock.set_error(PathBuf::from("C:\\d\\b_old.txt"), "boom".to_string());
         let fs: Arc<dyn FileSystem> = mock.clone();
         let rule = FixedStringReplace::new("_old", "");
@@ -2445,13 +2595,14 @@ mod tests {
         );
         let outcome = apply_plan(&fs, &plan, RenameIntent::NewName, None, None, None);
         assert!(!outcome.is_full_success());
-        // a_old のみ成功、b_old で停止、c_old は未実行。成功分だけ Undo に残る。
+        // Only a_old succeeds, it stops at b_old, and c_old is not executed. Only the succeeded
+        // part remains in the undo.
         assert_eq!(outcome.renamed_count(), 1);
         assert_eq!(outcome.undo.entries[0].old_name, "a_old.txt");
         assert_eq!(outcome.undo.entries[0].new_name, "a.txt");
     }
 
-    /// #2346: 昇格確認の親窓（`owner`）が `rename_batch` まで届く。
+    /// #2346: The parent window of the elevation prompt (`owner`) reaches `rename_batch`.
     #[test]
     fn apply_plan_passes_owner_to_rename_batch() {
         let mock = arc_mock(vec![]);
@@ -2474,7 +2625,8 @@ mod tests {
         );
     }
 
-    /// #2346: 既定の `rename_batch`（逐次）は 2 件目の失敗で止まり、3 件目の `rename` を呼ばない。
+    /// #2346: The default `rename_batch` (sequential) stops at the failure of the second one and
+    /// does not call `rename` for the third.
     #[test]
     fn default_rename_batch_stops_at_first_failure() {
         let mock = arc_mock(vec![]);
@@ -2507,7 +2659,8 @@ mod tests {
         );
     }
 
-    /// #2346: FS が返した `renamed`（1 件目をスキップした 0 と 2）だけが Undo に載り、エラーも残る。
+    /// #2346: Only the `renamed` returned by the FS (0 and 2, with the first skipped) goes into the
+    /// undo, and the error remains too.
     #[test]
     fn apply_plan_records_only_renamed_indices() {
         let mock = arc_mock(vec![]);
@@ -2535,8 +2688,8 @@ mod tests {
         assert_eq!(names, vec!["a_old.txt", "c_old.txt"]);
     }
 
-    /// `rename_batch` が実宛先（`actual_paths`）を返す FS（ローカルのシェル経路の模写。#2353）。
-    /// 他のメソッドは使わない。
+    /// An FS whose `rename_batch` returns the actual destinations (`actual_paths`) (a mimic of the
+    /// local shell path; #2353). It uses no other methods.
     struct ActualDestFs {
         actual: HashMap<usize, PathBuf>,
     }
@@ -2661,9 +2814,10 @@ mod tests {
         }
     }
 
-    /// #2353: FS が実宛先（衝突回避で付いた `b (2).txt`）を返したら、Undo 記録はそちらを持つ。
-    /// 計画上の `b.txt` のままだと、Undo が衝突した他人のファイルを改名する。実宛先が無い項目は
-    /// 計画どおり。
+    /// #2353: When the FS returns the actual destination (`b (2).txt`, which was attached to avoid
+    /// a collision), the undo record holds that. With the planned `b.txt` as is, the undo would
+    /// rename someone else's colliding file. An item without an actual destination follows the
+    /// plan.
     #[test]
     fn apply_plan_records_actual_destination() {
         let rule = FixedStringReplace::new("_old", "");
@@ -2688,7 +2842,8 @@ mod tests {
         assert_eq!(e[1].new_name, "b (2).txt");
     }
 
-    /// #2353: 実宛先を返さない FS（既定の逐次実装）では計画どおり。
+    /// #2353: On an FS that returns no actual destination (the default sequential implementation),
+    /// it follows the plan.
     #[test]
     fn apply_plan_keeps_planned_destination_without_actual() {
         let mock = arc_mock(vec![]);
@@ -2708,9 +2863,10 @@ mod tests {
         assert_eq!(outcome.undo.entries[0].new_name, "a.txt");
     }
 
-    /// 進捗通知（#935 レビュー指摘）。開始時に `processed_items == 0` を 1 度送って進捗
-    /// ダイアログを生成させ、以降は完了件数を送る。これが無いとダイアログ＝キャンセル手段が
-    /// 出ないため、大量件数の一括リネームを中断できなくなる。
+    /// Progress notification (a #935 review finding). At the start it sends `processed_items == 0`
+    /// once to have the progress dialog created, and after that it sends the completed counts.
+    /// Without this the dialog = the means of canceling would not appear, and a bulk rename of a
+    /// large number of items could not be interrupted.
     #[test]
     fn apply_plan_reports_progress_for_each_item() {
         use std::sync::Mutex;
@@ -2720,7 +2876,7 @@ mod tests {
         let plan = plan_ci(
             &items(&[
                 ("C:\\d\\old1.txt", "old1.txt"),
-                ("C:\\d\\keep.txt", "keep.txt"), // Unchanged: 進捗の分母に含めない
+                ("C:\\d\\keep.txt", "keep.txt"), // Unchanged: not included in the progress denominator
                 ("C:\\d\\old2.txt", "old2.txt"),
             ]),
             &rule,
@@ -2739,7 +2895,8 @@ mod tests {
         let outcome = apply_plan(&fs, &plan, RenameIntent::NewName, None, None, Some(&sink));
         assert!(outcome.is_full_success());
 
-        // 分母は実行対象（Ok）の 2 件。先頭は 0 件目の通知（ダイアログ生成用）。
+        // The denominator is the 2 execution targets (Ok). The first is the notification for item 0
+        // (for creating the dialog).
         assert_eq!(
             seen.into_inner().unwrap(),
             vec![
@@ -2766,7 +2923,7 @@ mod tests {
         assert_eq!(outcome.renamed_count(), 0);
     }
 
-    // ---- 一括 Undo / Redo ----
+    // ---- Bulk Undo / Redo ----
 
     #[test]
     fn batch_undo_reverses_all_renames() {
@@ -2785,10 +2942,10 @@ mod tests {
         let outcome = apply_plan(&fs, &plan, RenameIntent::NewName, None, None, None);
         assert_eq!(outcome.renamed_count(), 2);
 
-        // 一括 Undo: new_path -> old_name を逆順で戻す。
+        // Bulk undo: restores new_path -> old_name in reverse order.
         outcome.undo.apply_undo(&fs).expect("undo ok");
 
-        // 前向き 2 件 + Undo 2 件（逆順: new2 -> old2, new1 -> old1）。
+        // 2 forward + 2 undo (reverse order: new2 -> old2, new1 -> old1).
         assert_eq!(
             rename_calls(&mock),
             vec![
@@ -2814,7 +2971,7 @@ mod tests {
         let outcome = apply_plan(&fs, &plan, RenameIntent::NewName, None, None, None);
         outcome.undo.apply_redo(&fs).expect("redo ok");
 
-        // 前向き + Redo（old_path -> new_name 再適用）。
+        // Forward + redo (re-applying old_path -> new_name).
         assert_eq!(
             rename_calls(&mock),
             vec![
@@ -2824,9 +2981,10 @@ mod tests {
         );
     }
 
-    // ---- Undo/Redo のプラン表現（#935: 既存 request_batch_rename への投入アダプタ） ----
+    // ---- Plan representation of Undo/Redo (#935: an adapter for submitting to the existing
+    // request_batch_rename) ----
 
-    /// 2 件のリネームを実行し、その逆操作リストを返す共通セットアップ。
+    /// Common setup that runs 2 renames and returns their inverse-operation list.
     fn two_rename_undo() -> (Arc<MockFileSystem>, BatchRenameUndo) {
         let mock = arc_mock(vec![]);
         let fs: Arc<dyn FileSystem> = mock.clone();
@@ -2850,7 +3008,8 @@ mod tests {
         let (_mock, undo) = two_rename_undo();
         let plan = undo.to_undo_plan();
 
-        // 全件が実行対象で、apply_undo と同じ逆順（new2 -> old2, new1 -> old1）。
+        // All items are execution targets, in the same reverse order as apply_undo (new2 -> old2,
+        // new1 -> old1).
         assert!(plan.entries.iter().all(|e| e.status == EntryStatus::Ok));
         let steps: Vec<(PathBuf, String)> = plan
             .entries
@@ -2886,8 +3045,9 @@ mod tests {
         );
     }
 
-    /// プラン経由（`apply_plan`）でも直接 `apply_undo` と同じ rename 列になること。
-    /// Undo スタックが専用ジョブでなく `request_batch_rename` を再利用できる根拠。
+    /// Via the plan (`apply_plan`), it also produces the same rename sequence as calling
+    /// `apply_undo` directly. The basis for the undo stack being able to reuse
+    /// `request_batch_rename` rather than a dedicated job.
     #[test]
     fn undo_plan_execution_matches_apply_undo() {
         let (mock, undo) = two_rename_undo();
@@ -2903,7 +3063,7 @@ mod tests {
         );
         assert!(outcome.is_full_success());
 
-        // 前向き 2 件の後に、逆順の戻し 2 件が続く。
+        // After the 2 forward ones, the 2 reverse restores follow.
         assert_eq!(
             rename_calls(&mock),
             vec![
@@ -2922,7 +3082,7 @@ mod tests {
         assert!(!undo.to_redo_plan().has_applicable());
     }
 
-    // ---- メタデータトークン（#2573） ----
+    // ---- Metadata tokens (#2573) ----
 
     use crate::application::rename_tokens::{ItemFacts, PathNames, Scanned};
     use crate::domain::item_metadata::ItemMetadata;
@@ -2954,7 +3114,7 @@ mod tests {
         item: None,
     };
 
-    /// `build_replace_rule` を通した 1 件の変換を、タイトルだけ持つメタデータで行う。
+    /// One transformation through `build_replace_rule`, with metadata that holds only a title.
     fn apply_titled(spec: &ReplaceSpec, input: &str, title: &str) -> String {
         let f = facts(titled(title));
         build_replace_rule(spec)
@@ -2993,14 +3153,18 @@ mod tests {
         assert_eq!(plan.entries[1].new_name, "p_2.txt");
         assert_eq!(plan.entries[1].new_path, PathBuf::from("C:\\d\\p_2.txt"));
         assert!(!plan.entries[1].is_applicable());
-        assert!(!plan.has_conflicts(), "スキップは衝突に数えない");
+        assert!(
+            !plan.has_conflicts(),
+            "a skip is not counted as a collision"
+        );
         assert!(!plan.has_pending());
         assert!(plan.has_applicable());
         assert_eq!(plan.skipped_count(), 1);
     }
 
-    /// 検索に一致しない項目は置換文字列を使わないので、値が無くても読み込み待ちでも
-    /// 「変更なし」のまま（「値なし（スキップ）」や「読み込み中」と表示しない）。
+    /// An item that does not match the search does not use the replacement string, so whether the
+    /// value is missing or still being read it stays "no change" (it is not displayed as "no value
+    /// (skipped)" or "being read").
     #[test]
     fn unmatched_item_is_unchanged_regardless_of_metadata() {
         for mode in [SearchMode::Fixed, SearchMode::Wildcard, SearchMode::Regex] {
@@ -3070,21 +3234,22 @@ mod tests {
     fn regex_mode_escapes_dollar_in_values() {
         let s = spec(SearchMode::Regex, r"(\d+)", "{title}", false);
         assert_eq!(apply_titled(&s, "p1", "a$1"), "pa$1");
-        // ユーザーが書いた `$1` は従来どおりキャプチャ参照。
+        // A `$1` written by the user is a capture reference as before.
         let s = spec(SearchMode::Regex, r"(\d+)", "[$1]{title}", false);
         assert_eq!(apply_titled(&s, "p1", "a$1"), "p[1]a$1");
     }
 
-    /// キャプチャ参照の直後にトークンを書いても参照が値と連結されて別名にならない
-    /// （`$1` + `Sunset` → `$1Sunset` という名前のグループ → 空、を防ぐ）。
+    /// Even when a token is written right after a capture reference, the reference is not
+    /// concatenated with the value into a different name (this prevents `$1` + `Sunset` -> a group
+    /// named `$1Sunset` -> empty).
     #[test]
     fn regex_capture_ref_followed_by_token_keeps_the_ref() {
         let s = spec(SearchMode::Regex, r"^(\d+)_.*", "$1{title}", false);
         assert_eq!(apply_titled(&s, "001_x", "Sunset"), "001Sunset");
-        // 名前付き参照も同じ。
+        // The same for a named reference.
         let s = spec(SearchMode::Regex, r"^(?P<n>\d+)_.*", "$n-{title}", false);
         assert_eq!(apply_titled(&s, "001_x", "S"), "001-S");
-        // 単独の `$` の直後に値が来ても参照にならない。
+        // Even when a value comes right after a lone `$`, it does not become a reference.
         let s = spec(SearchMode::Regex, r"x", "a$ {title}", false);
         assert_eq!(apply_titled(&s, "x", "T"), "a$ T");
         let s = spec(SearchMode::Regex, r"x", "a$${title}x$", false);
@@ -3093,23 +3258,24 @@ mod tests {
         assert_eq!(apply_titled(&s, "x", "T"), "a$-T");
     }
 
-    /// 正規表現モードの `${title}` は名前付きキャプチャ参照であって、トークンではない
-    /// （既存のプリセットの意味を変えない）。`$${title}` は退避された `$` ＋トークン。
+    /// `${title}` in regular expression mode is a named capture reference, not a token (it does not
+    /// change the meaning of existing presets). `$${title}` is an escaped `$` plus a token.
     #[test]
     fn regex_dollar_brace_is_capture_not_token() {
         let s = spec(SearchMode::Regex, r"^(?P<title>.+)_x$", "${title}!", false);
         let rule = build_replace_rule(&s).unwrap();
-        assert!(!rule.needs_scan(), "`${{title}}` は参照");
+        assert!(!rule.needs_scan(), "`${{title}}` is a reference");
         assert_eq!(rule.apply("abc_x", 0), "abc!");
         let s = spec(SearchMode::Regex, r"x", "$${title}", false);
         assert!(build_replace_rule(&s).unwrap().needs_scan());
         assert_eq!(apply_titled(&s, "x", "T"), "$T");
-        // 固定・ワイルドカードでは `$` は常にリテラルなので、`${title}` は `$` ＋トークン。
+        // In fixed and wildcard modes `$` is always a literal, so `${title}` is a `$` plus a token.
         let s = spec(SearchMode::Fixed, "x", "${title}", true);
         assert_eq!(apply_titled(&s, "x", "T"), "$T");
     }
 
-    /// トークンを含まない正規表現の置換文字列は、正規化しても結果が従来と同じ。
+    /// A regular expression replacement string that contains no tokens gives the same result as
+    /// before even after normalization.
     #[test]
     fn regex_replacement_without_tokens_is_unchanged_by_normalization() {
         for (search, replace, input, want) in [
@@ -3117,7 +3283,7 @@ mod tests {
             (r"(\d+)", "<$1>", "a7", "a<7>"),
             (r"(\d+)", "$$1", "a7", "a$1"),
             (r"(\d+)", "a$", "7", "a$"),
-            (r"(\d+)", "$1_", "7", ""), // `$1_` は従来どおり「`1_` という名前」で空
+            (r"(\d+)", "$1_", "7", ""), // `$1_` is, as before, "the name `1_`", so empty
         ] {
             let s = spec(SearchMode::Regex, search, replace, false);
             assert_eq!(
@@ -3131,12 +3297,13 @@ mod tests {
     #[test]
     fn wildcard_value_with_star_is_literal() {
         let s = spec(SearchMode::Wildcard, "*_x", "[*]{title}", false);
-        // 値の `$` は退避され、`*` / `?` は正規化で `_` になる。リテラル部の `*` は参照になる。
+        // The `$` of a value is escaped, and `*` / `?` become `_` by normalization. The `*` in a
+        // literal part becomes a reference.
         assert_eq!(apply_titled(&s, "foo_x", "c$1d*e"), "[foo]c$1d_e");
-        // リテラル部の `$` はそのまま。
+        // The `$` in a literal part stays as it is.
         let s = spec(SearchMode::Wildcard, "*_x", "$*{title}", false);
         assert_eq!(apply_titled(&s, "foo_x", "t"), "$foot");
-        // カウンタはトークンをまたいで共有される。
+        // The counter is shared across tokens.
         let s = spec(SearchMode::Wildcard, "*_*", "*{title}*", false);
         assert_eq!(apply_titled(&s, "a_b", "T"), "aTb");
     }
@@ -3194,17 +3361,18 @@ mod tests {
             }
             .needs_scan()
         );
-        // 空の検索文字列は置換文字列のトークンがあっても無変換のまま（メタデータも要らない）。
+        // An empty search string stays untransformed even if the replacement string has a token
+        // (and no metadata is needed either).
         assert!(
             !build_replace_rule(&spec(SearchMode::Fixed, "", "{title}", false))
                 .unwrap()
                 .needs_scan()
         );
-        // 不正な書式は PatternError。
+        // An invalid format is a PatternError.
         assert!(build_replace_rule(&spec(SearchMode::Fixed, "a", "{taken:%Q}", false)).is_err());
     }
 
-    // ---- 日時・所在のトークン（#1370） ----
+    // ---- Date and location tokens (#1370) ----
 
     fn in_trip<'a>(scanned: Scanned<'a>) -> TokenLookup<'a> {
         TokenLookup {
@@ -3217,13 +3385,14 @@ mod tests {
         }
     }
 
-    /// 落ちる条件: `{parent}` だけのルールが背景読み取りを要求する／読み込み中に「読み込み中」
-    /// になる／固定文字列の最適化（トークンを解釈しない）へ落ちて `{parent}` が文字のまま残る。
+    /// Failing condition: a rule with only `{parent}` requests a background read / becomes "being
+    /// read" while reading / falls into the fixed-string optimization (which does not interpret
+    /// tokens) and leaves `{parent}` as characters.
     #[test]
     fn parent_only_rule_needs_no_scan_and_expands_while_pending() {
         for (mode, search, replace) in [
             (SearchMode::Fixed, "IMG", "{parent}"),
-            // ワイルドカードは全体一致なので、残りを `*` で受けて書き戻す。
+            // A wildcard is a whole match, so the rest is received with `*` and written back.
             (SearchMode::Wildcard, "IMG*", "{parent}*"),
             (SearchMode::Regex, "IMG", "{parent}"),
         ] {
@@ -3250,8 +3419,9 @@ mod tests {
         );
     }
 
-    /// 落ちる条件: 連番の前置きが値なしのとき、後置きの読み込み中を見ずに「値なし」を返す
-    /// （読み込み中が優先、の契約が前置き/後置きの間で崩れる）。
+    /// Failing condition: when the counter prefix has no value, it returns "no value" without
+    /// looking at the suffix being read (the contract that being read takes priority breaks between
+    /// the prefix and the suffix).
     #[test]
     fn sequence_pending_suffix_wins_over_missing_prefix() {
         let rule = seq("{grandparent}", "{modified:%Y}", 1, 1, 0);
@@ -3277,7 +3447,8 @@ mod tests {
         );
     }
 
-    /// 落ちる条件: 連番の前置きの `{modified:…}` が項目ごとの更新日時で展開されない。
+    /// Failing condition: `{modified:…}` in the counter prefix is not expanded with each item's
+    /// modification date.
     #[test]
     fn sequence_prefix_uses_modified_time() {
         use chrono::TimeZone;
@@ -3294,7 +3465,7 @@ mod tests {
         assert_eq!(rule.apply_with("x", 0, &ready(&f)).unwrap(), "20240102_1");
     }
 
-    // ---- 合成ルール（#1386） ----
+    // ---- Composed rule (#1386) ----
 
     fn compose(
         spec: &ComposeSpec,
@@ -3317,8 +3488,9 @@ mod tests {
             .collect()
     }
 
-    /// 落ちる条件: 名前テンプレート・置換・大文字小文字のどれかが同時に効かない（Issue の例
-    /// 「日付+連番+拡張子小文字化」が 1 回で組めない）。
+    /// Failing condition: any of the name template, replacement and case conversion does not take
+    /// effect at the same time (the Issue's example "date + counter + lowercase extension" cannot
+    /// be built in one go).
     #[test]
     fn composed_applies_all_steps_at_once() {
         use chrono::TimeZone;
@@ -3371,8 +3543,9 @@ mod tests {
         assert_eq!(names, vec!["20240102_1.txt", "20240102_2.txt"]);
     }
 
-    /// 落ちる条件: 置換が名前テンプレートの結果でなく元の名前を見る（段の順が崩れる）、
-    /// または置換文字列の `{name}` が元の名前でなく途中の名前を指す。
+    /// Failing condition: the replacement looks at the original name instead of the result of the
+    /// name template (the order of stages breaks), or `{name}` in the replacement string points at
+    /// an intermediate name instead of the original name.
     #[test]
     fn replace_sees_template_output() {
         let items = items(&[("C:\\d\\a.txt", "a.txt")]);
@@ -3387,11 +3560,12 @@ mod tests {
         );
     }
 
-    /// 拡張子を対象に含めない（`Stem`）とき、`build_plan` は結果に拡張子を付け直すので、
-    /// 名前テンプレートの `{ext}` は二重になる。`{ext}` は拡張子を含める（`FullName`）とき用。
+    /// When the extension is not included in the target (`Stem`), `build_plan` re-attaches the
+    /// extension to the result, so `{ext}` in the name template would be doubled. `{ext}` is for
+    /// when the extension is included (`FullName`).
     ///
-    /// 落ちる条件: `Stem` で `{ext}` が二重にならなくなる（付け直しの挙動が変わる）、または
-    /// `FullName` で `{ext}` が拡張子を落とす／余計に付く。
+    /// Failing condition: with `Stem`, `{ext}` stops being doubled (the behavior of re-attaching
+    /// changes), or with `FullName`, `{ext}` drops the extension / adds one extra.
     #[test]
     fn ext_token_doubles_extension_under_stem_scope() {
         let items = items(&[("C:\\d\\a.txt", "a.txt")]);
@@ -3421,8 +3595,9 @@ mod tests {
         );
     }
 
-    /// 落ちる条件: 自動の桁揃えが、名前テンプレートと置換を通した後の名前でなく元の名前の
-    /// 桁で幅を決める（`{name}{counter}` で増えた桁が揃わない）。
+    /// Failing condition: the automatic padding decides the width by the digits of the original
+    /// name rather than the name after the name template and replacement (the digits added by
+    /// `{name}{counter}` are not aligned).
     #[test]
     fn auto_pad_uses_intermediate_names() {
         let items = items(&[("C:\\d\\a.txt", "a.txt"), ("C:\\d\\b.txt", "b.txt")]);
@@ -3445,8 +3620,9 @@ mod tests {
         );
     }
 
-    /// 落ちる条件: 既定の入力（テンプレート `{name}`・検索欄が空・桁揃えと大小なし）が名前を
-    /// 変える、または名前テンプレートの空欄を「名前を消す」と読む。
+    /// Failing condition: the default input (template `{name}`, empty search field, no padding and
+    /// no case change) changes the name, or an empty name template field is read as "erase the
+    /// name".
     #[test]
     fn identity_spec_changes_nothing() {
         let items = items(&[("C:\\d\\a.txt", "a.txt"), ("C:\\d\\B 1.JPG", "B 1.JPG")]);
@@ -3467,8 +3643,8 @@ mod tests {
         }
     }
 
-    /// 落ちる条件: 置換文字列の `{counter}` に「連番」行の既定が当たらない、または採番が
-    /// 一覧の並びに従わない。
+    /// Failing condition: the default of the "Counter" row is not applied to `{counter}` in the
+    /// replacement string, or the numbering does not follow the order of the list.
     #[test]
     fn counter_usable_in_replacement() {
         let items = items(&[
@@ -3490,8 +3666,9 @@ mod tests {
         );
     }
 
-    /// 落ちる条件: どちらかの段だけが背景読み取りを要るときに、合成ルールが要らないと答える
-    /// （ダイアログが読み取りを始めず、永久に「読み込み中」か値なしになる）。
+    /// Failing condition: when only one of the stages needs a background read, the composed rule
+    /// answers that it does not (the dialog does not start reading, and it stays "being read" or no
+    /// value forever).
     #[test]
     fn composed_needs_scan_is_union() {
         let with = |template: &str, replace: &str| {
@@ -3513,7 +3690,8 @@ mod tests {
         assert!(!with("{taken}", "{title}").needs_fs_times());
     }
 
-    /// 落ちる条件: 名前テンプレートの読み込み中・値なしが後の段で握り潰される。
+    /// Failing condition: "being read" or no value of the name template is swallowed by a later
+    /// stage.
     #[test]
     fn pending_and_missing_propagate_through_pipeline() {
         let items = items(&[("C:\\d\\a.txt", "a.txt")]);
@@ -3538,8 +3716,9 @@ mod tests {
         assert_eq!(plan.entries[0].new_name, "T.txt");
     }
 
-    /// 落ちる条件: 名前テンプレートと置換文字列の書式エラーが種類（トークン / 検索パターン）を
-    /// 取り違えて返る（ダイアログが別の文言を出す）。
+    /// Failing condition: the format errors of the name template and the replacement string are
+    /// returned with the kind (token / search pattern) mixed up (the dialog shows a different
+    /// wording).
     #[test]
     fn compose_errors_keep_their_kind() {
         let build = |template: &str, search: &str, replace: &str, mode: SearchMode| {
@@ -3571,7 +3750,8 @@ mod tests {
             build("{name}", "a(", "", SearchMode::Regex),
             Some(ComposeError::Pattern(_))
         ));
-        // 検索欄が空の間は置換文字列の書式を見ない（置換は何もしない）。
+        // While the search field is empty, the format of the replacement string is not looked at
+        // (the replacement does nothing).
         assert_eq!(build("{name}", "", "{taken:%Q}", SearchMode::Fixed), None);
     }
 }

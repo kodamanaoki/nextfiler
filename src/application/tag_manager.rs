@@ -1,28 +1,34 @@
-//! ファイルタグ（#641 / #1317）のメモリ上の保持と問い合わせ。
+//! In-memory holding and querying of file tags (#641 / #1317).
 //!
-//! [`TagStore`] の実装。タグ定義（表示順＝作成順）と「アイテム（正規 URL）→ タグ ID 集合」の
-//! 付与表を持つ。永続化は infrastructure 側（`tags.toml` =
-//! [`TagRepository`](crate::infrastructure::tag_repository::TagRepository)）が担当し、ここは
-//! [`load_state`](TagManager::load_state) / [`snapshot`](TagManager::snapshot) で受け渡す
-//! （[`PinnedFolderManager`](super::pinned_folder_manager) と同じ分担）。
+//! The implementation of [`TagStore`]. It holds the tag definitions (display order = creation
+//! order) and the assignment table of "item (canonical URL) → set of tag IDs". Persistence is
+//! handled by the infrastructure side (`tags.toml` =
+//! [`TagRepository`](crate::infrastructure::tag_repository::TagRepository)), and this side hands
+//! over and receives via [`load_state`](TagManager::load_state) /
+//! [`snapshot`](TagManager::snapshot) (the same division of labor as
+//! [`PinnedFolderManager`](super::pinned_folder_manager)).
 //!
-//! # ID の採番
+//! # Numbering of IDs
 //!
-//! 新しいタグの ID は `t{カウンター}`。削除した番号は**再利用しない**。再利用すると、付与表に
-//! 残った古い ID が新しいタグの付与として蘇る（削除時に付与も消しているので通常は起きないが、
-//! `tags.toml` を手編集した場合や、削除の反映が途中で落ちた場合に踏む）。
+//! The ID of a new tag is `t{counter}`. A deleted number is **not reused**. If it were reused, an
+//! old ID left in the assignment table would revive as an assignment of the new tag (this does not
+//! normally happen because assignments are also removed on deletion, but it is hit when `tags.toml`
+//! is edited by hand or when the reflection of a deletion is interrupted partway).
 //!
-//! そのためカウンター（[`TagSnapshot::next_id`]）は**状態として持ち、永続化する**。「現存する
-//! タグの最大 + 1」で都度求める形にすると、最大 ID のタグを消した瞬間にその番号が空いて次の
-//! 作成で再利用される。読み込み時は保存値と「現存する最大 + 1」の大きいほうを採り、
-//! カウンターの無い古いファイルや手編集で大きい ID を足された場合にも衝突しないようにする。
+//! For that reason the counter ([`TagSnapshot::next_id`]) is **held as state and persisted**. If it
+//! were worked out each time as "the maximum of the existing tags + 1", the moment the tag with the
+//! largest ID is deleted that number would become free and be reused by the next creation. At load
+//! time the larger of the saved value and "the existing maximum + 1" is taken, so that there is no
+//! collision even with an old file that has no counter or when a large ID was added by hand
+//! editing.
 //!
-//! # 鍵は正規 URL
+//! # The key is the canonical URL
 //!
-//! 付与表のキーは `VirtualPath::to_canonical_url()` の文字列。手編集された `tags.toml` には
-//! 生パス（`C:\Users\foo\a.txt`）も入りうるので、[`load_state`](TagManager::load_state) で
-//! `from_string` → `to_canonical_url` を通して揃える（ピン留めの `load_state` と同型）。
-//! 揃えておかないと、同じファイルが「付いているのに引けない」状態になる。
+//! The key of the assignment table is the string of `VirtualPath::to_canonical_url()`. A
+//! hand-edited `tags.toml` may also contain a raw path (`C:\Users\foo\a.txt`), so
+//! [`load_state`](TagManager::load_state) aligns it by going through `from_string` →
+//! `to_canonical_url` (the same pattern as `load_state` of Pinned). If not aligned, the same file
+//! ends up in the state of "attached but cannot be looked up".
 
 use crate::application::tag_rule::{TagRule, TagRuleSet};
 use crate::domain::file_system::FileItem;
@@ -32,47 +38,53 @@ use crate::domain::virtual_path::VirtualPath;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-/// 保持内容の総体。読み書きは [`TagManager`] の `Mutex` 越し。
+/// The whole of what is held. Reading and writing go through the `Mutex` of [`TagManager`].
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct TagSnapshot {
-    /// タグ定義（表示順＝作成順）。
+    /// The tag definitions (display order = creation order).
     pub tags: Vec<Tag>,
-    /// アイテムの正規 URL → 付与タグ ID（付与順）。空になったキーは持たない。
+    /// The item's canonical URL → assigned tag IDs (in assignment order). A key that became empty
+    /// is not kept.
     pub assignments: HashMap<String, Vec<TagId>>,
-    /// 次に採番する ID の番号。削除した番号を再利用しないために状態として持つ（モジュール
-    /// ドキュメントの「ID の採番」参照）。`0` は「未設定」で、読み込み時に現存する最大 + 1 へ繰り上がる。
+    /// The number of the ID to assign next. Held as state so that deleted numbers are not reused
+    /// (see "Numbering of IDs" in the module documentation). `0` is "unset", and at load time it is
+    /// raised to the existing maximum + 1.
     pub next_id: u32,
-    /// 自動付与ルール（#1455）。定義した順に評価する。
+    /// Automatic assignment rules (#1455). Evaluated in the order they were defined.
     ///
-    /// ルールが配るタグは[派生値](crate::application::tag_rule)で、
-    /// [`assignments`](Self::assignments) には一切現れない。
+    /// The tags a rule hands out are [derived values](crate::application::tag_rule) and
+    /// never appear in [`assignments`](Self::assignments).
     pub rules: Vec<TagRule>,
 }
 
-/// `t12` 形式の ID から番号を取り出す。この形でない ID（手編集で付けられた任意の文字列）は
-/// `None` で、採番の基準には数えない。
+/// Extracts the number from an ID of the form `t12`. An ID not of this form (an arbitrary string
+/// given by hand editing) is `None` and is not counted as a basis for numbering.
 fn id_number(tag: &Tag) -> Option<u32> {
     tag.id.as_str().strip_prefix('t')?.parse::<u32>().ok()
 }
 
-/// タグ定義と付与表を保持する。UI スレッドが `Arc` 越しに 1 つ共有する。
+/// Holds the tag definitions and the assignment table. The UI thread shares one through an `Arc`.
 #[derive(Default)]
 pub struct TagManager {
     state: Mutex<TagSnapshot>,
-    /// 前処理済みのルール（#1455）。[`state`](Self::state) の `rules` から導く従属値で、
-    /// 変えたときは必ず [`rebuild_rules`](Self::rebuild_rules) で組み直す。
+    /// The preprocessed rules (#1455). A dependent value derived from `rules` of
+    /// [`state`](Self::state), and when those change it must always be rebuilt with
+    /// [`rebuild_rules`](Self::rebuild_rules).
     ///
-    /// 正規表現のコンパイルを行の描画ごとに繰り返さないために分けて持つ。読み手は `Arc` を
-    /// 複製してロックを離してから評価できるので、装飾のあいだ付け外しが待たされない。
+    /// Held separately so that the compilation of regular expressions is not repeated at every row
+    /// draw. A reader can duplicate the `Arc`, release the lock and then evaluate, so attaching and
+    /// detaching are not made to wait during decoration.
     compiled: Mutex<Arc<TagRuleSet>>,
-    /// 一時タグ（#1769）の自動採番名に使うセッション内カウンター。1 始まり・永続化しない
-    /// （`TagSnapshot`/`load_state` を通らない）。再起動すれば 1 から数え直す。
+    /// A per-session counter used for the automatically numbered names of temporary tags (#1769).
+    /// Starts at 1 and is not persisted (it does not pass through `TagSnapshot`/`load_state`).
+    /// After a restart it counts again from 1.
     temporary_name_counter: Mutex<u32>,
 }
 
 impl std::fmt::Debug for TagManager {
-    /// [`compiled`](TagManager::compiled) は [`state`](TagManager::state) から導く従属値なので
-    /// 出さない（`TagRuleSet` は正規表現を持ち、印字しても読めるものにならない）。
+    /// [`compiled`](TagManager::compiled) is a dependent value derived from
+    /// [`state`](TagManager::state), so it is not shown (`TagRuleSet` holds regular expressions,
+    /// and printing them would not make anything readable).
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TagManager")
             .field("state", &self.state)
@@ -89,16 +101,16 @@ impl TagManager {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// 前処理済みのルールを組み直す。ルールを変えたすべての経路がここを通ること。
+    /// Rebuilds the preprocessed rules. Every route that changed the rules must pass through here.
     ///
-    /// **`state` のロックを外してから呼ぶ。** 中で `state` を引き直すので、握ったまま呼ぶと
-    /// 自分自身で詰まる。
+    /// **Call this after releasing the lock on `state`.** It re-fetches `state` inside, so calling
+    /// it while still holding the lock would block on itself.
     fn rebuild_rules(&self) {
         let compiled = Arc::new(TagRuleSet::compile(&self.lock().rules));
         *self.compiled.lock().unwrap_or_else(|e| e.into_inner()) = compiled;
     }
 
-    /// 前処理済みのルールを取り出す。
+    /// Takes out the preprocessed rules.
     fn rule_set(&self) -> Arc<TagRuleSet> {
         self.compiled
             .lock()
@@ -106,10 +118,12 @@ impl TagManager {
             .clone()
     }
 
-    /// 永続化された内容で置き換える。キーの正規化と、定義に無いタグ ID の除去を同時に行う。
+    /// Replaces with the persisted contents. Normalization of keys and removal of tag IDs not in
+    /// the definitions are done at the same time.
     ///
-    /// 定義に無い ID を残さないのは、`tags.toml` を手編集して定義だけ消した場合に付与表が
-    /// 際限なく育つのを防ぐため。読み込んだ時点で落としておけば、次の保存で消える。
+    /// The reason for not leaving IDs that are not in the definitions is to prevent the assignment
+    /// table from growing without limit when `tags.toml` is edited by hand and only the definition
+    /// is deleted. If dropped at load time, they disappear at the next save.
     pub fn load_state(&self, snapshot: TagSnapshot) {
         {
             let mut guard = self.lock();
@@ -118,12 +132,13 @@ impl TagManager {
         self.rebuild_rules();
     }
 
-    /// [`load_state`](Self::load_state) の本体。ロックを持っていない側から呼ぶ形にすると
-    /// 前処理の組み直しを忘れうるので、私有のままにしてある。
+    /// The body of [`load_state`](Self::load_state). If it were called from the side that does not
+    /// hold the lock, rebuilding the preprocessing could be forgotten, so it is kept private.
     fn replace(guard: &mut TagSnapshot, snapshot: TagSnapshot) {
         guard.tags = Vec::new();
         for tag in snapshot.tags {
-            // 同じ ID の定義が 2 つあると、どちらが効くかが引き方に依存する。先勝ちで畳む。
+            // If there are two definitions with the same ID, which one takes effect depends on how
+            // it is looked up. Fold them with first-wins.
             if !guard.tags.iter().any(|t| t.id == tag.id) {
                 guard.tags.push(tag);
             }
@@ -140,16 +155,19 @@ impl TagManager {
                 }
             }
         }
-        // 正規化で空になった（＝定義に無い ID しか無かった）キーは持たない。
+        // A key that became empty through normalization (= it had only IDs not in the definitions)
+        // is not kept.
         guard.assignments.retain(|_, ids| !ids.is_empty());
 
-        // 保存されたカウンターと「現存する最大 + 1」の大きいほうを採る。カウンターの無い
-        // 古いファイルは前者が 0 なので後者が効き、手編集で大きい ID を足された場合も衝突しない。
+        // Take the larger of the saved counter and "the existing maximum + 1". An old file with no
+        // counter has 0 for the former so the latter takes effect, and there is no collision even
+        // when a large ID was added by hand editing.
         let highest = guard.tags.iter().filter_map(id_number).max().unwrap_or(0);
         guard.next_id = snapshot.next_id.max(highest + 1);
 
-        // 定義に無いタグを指すルールは落とす（付与表と同じ扱い）。残すと、削除したタグの
-        // ルールが `tags.toml` に溜まり続け、同じ番号が再利用されない以上けっして効かない。
+        // A rule that points to a tag not in the definitions is dropped (the same treatment as the
+        // assignment table). If kept, the rules of deleted tags would keep piling up in
+        // `tags.toml`, and since the same number is not reused they would never take effect.
         guard.rules = snapshot
             .rules
             .into_iter()
@@ -157,16 +175,17 @@ impl TagManager {
             .collect();
     }
 
-    /// 自動付与ルール（#1455）の現在値。
+    /// The current value of the automatic assignment rules (#1455).
     pub fn rules(&self) -> Vec<TagRule> {
         self.lock().rules.clone()
     }
 
-    /// 自動付与ルールを置き換える。定義に無いタグを指すルールは落とす。
+    /// Replaces the automatic assignment rules. A rule that points to a tag not in the definitions
+    /// is dropped.
     ///
-    /// 差分ではなく全体で受けるのは、編集 UI が一覧を丸ごと持って開き、閉じるときに確定
-    /// させる形だから（タグの管理ダイアログと同じ）。並び順そのものが評価順なので、
-    /// 順序を保ったまま渡せる形が要る。
+    /// It receives the whole rather than a diff because the editing UI opens holding the whole list
+    /// and confirms it on close (the same as the tag management dialog). The order itself is the
+    /// evaluation order, so a form that can be passed with the order preserved is needed.
     pub fn set_rules(&self, rules: Vec<TagRule>) {
         {
             let mut guard = self.lock();
@@ -179,18 +198,22 @@ impl TagManager {
         self.rebuild_rules();
     }
 
-    /// この項目へ**自動付与ルールだけ**が配るタグ ID を返す（#1455）。手動付与は含まない。
+    /// Returns the tag IDs that **only automatic assignment rules** hand out to this item (#1455).
+    /// Manual assignments are not included.
     ///
-    /// [`TagStore::tags_for_item`] が返す実効の付与と、[`assigned_ids`](Self::assigned_ids) が
-    /// 返す手動付与だけでは、「手動で付いていて、かつルールも配っている」対象を見分けられない
-    /// （どちらの口でも真になる）。その区別が要るのはメニューの可否
-    /// （`TagController::menu_state`）で、**手動付与を外しても表示が変わらない対象**を
-    /// 押せなくするために引く。
+    /// The effective assignments that [`TagStore::tags_for_item`] returns and the manual
+    /// assignments that [`assigned_ids`](Self::assigned_ids) returns alone cannot tell apart a
+    /// target that is "attached manually and also handed out by a rule" (both ports are true). That
+    /// distinction is needed for whether a menu entry is enabled (`TagController::menu_state`), and
+    /// it is fetched in order to disable **a target whose display would not change even if the
+    /// manual assignment were removed**.
     ///
-    /// 表示順に整えず ID のまま返すのは、問いが「付いているか」の可否だけだから。
+    /// IDs are returned as they are without arranging in display order because the question is only
+    /// whether it is attached.
     ///
-    /// 受け取るのは同一性キーではなく場所の限定を判定する**祖先の証人**（`scope_witness`）。
-    /// 理由は [`TagRuleSet::tags_for`](crate::application::tag_rule::TagRuleSet::tags_for) の doc。
+    /// What it receives is not the identity key but the **ancestor witness** (`scope_witness`) that
+    /// decides the location limit. The reason is in the doc of
+    /// [`TagRuleSet::tags_for`](crate::application::tag_rule::TagRuleSet::tags_for).
     pub fn rule_ids_for_item(
         &self,
         scope: Option<&str>,
@@ -200,39 +223,42 @@ impl TagManager {
         self.rule_set().tags_for(scope, item, metadata)
     }
 
-    /// メタデータ条件（#2578）を読む自動付与ルールを持っているか。真なら一覧は全件走査の
-    /// 需要を持つ（[`TagRuleSet::reads_metadata`]）。
+    /// Whether it holds automatic assignment rules that read metadata conditions (#2578). If true,
+    /// the list has a demand for a full scan ([`TagRuleSet::reads_metadata`]).
     pub fn has_metadata_rules(&self) -> bool {
         self.rule_set().reads_metadata()
     }
 
-    /// メタデータを読むルールのうち、`item`（`scope` は `scope_witness`）へ効きうるものがあるか。
-    /// 走査を値でタグが変わりうるファイルだけに絞るための問い
-    /// （[`TagRuleSet::metadata_rules_apply_to`]）。
+    /// Whether, among the rules that read metadata, there is one that can apply to `item` (`scope`
+    /// is `scope_witness`). A question for narrowing the scan to only files whose tags could change
+    /// by value ([`TagRuleSet::metadata_rules_apply_to`]).
     pub fn metadata_rules_apply_to(&self, scope: Option<&str>, item: &FileItem) -> bool {
         self.rule_set().metadata_rules_apply_to(scope, item)
     }
 
-    /// 評価すべき自動付与ルールを持っているか。
+    /// Whether it holds automatic assignment rules that should be evaluated.
     ///
-    /// 無効なルールと条件の無いルールは数えない（[`TagRuleSet::compile`] が落とす）ので、
-    /// 真なら「実際に行へ影響しうるルールがある」を意味する。
+    /// Disabled rules and rules without a condition are not counted ([`TagRuleSet::compile`] drops
+    /// them), so if true it means "there are rules that can actually affect a row".
     pub fn has_rules(&self) -> bool {
         !self.rule_set().is_empty()
     }
 
-    /// 永続化のために現在値を複製して返す。
+    /// Duplicates and returns the current value for persistence.
     ///
-    /// **一時タグ（#1769）は乗せない。** 定義そのものを落とし、付与表からもそのタグの ID を
-    /// 抜き（結果としてキーが空になった項目はキーごと落とす）、そのタグを指すルールも除く。
-    /// プロセスの寿命だけで使い捨てる作業セットを `tags.toml` に残さないためで、これが
-    /// 一時タグの「保存されない」を実現する唯一の関門になる——保存はここを通る 1 呼び出し
-    /// （`tag_controller.rs` の `repo.save(&store.snapshot())`）だけなので、ここで除けば
-    /// 呼び出し側は一時かどうかを意識しなくてよい。
+    /// **Temporary tags (#1769) are not carried over.** The definition itself is dropped, the tag's
+    /// ID is also removed from the assignment table (an item whose key became empty as a result is
+    /// dropped together with the key), and rules pointing to that tag are also removed. This is so
+    /// that a working set to be thrown away within the life of the process does not remain in
+    /// `tags.toml`, and this is the only gate that realizes the "not saved" of temporary tags —
+    /// saving goes through only the one call here (`repo.save(&store.snapshot())` in
+    /// `tag_controller.rs`), so once they are removed here the caller need not be conscious of
+    /// whether a tag is temporary.
     ///
-    /// `next_id` は一時タグ分もそのまま残す。除いてしまうと、一時タグが使った番号を
-    /// 次回起動後の通常タグが再利用し、タブや履歴に残った `tag://t7` のような古い参照が
-    /// 別の（無関係な）タグを指してしまう事故になる。
+    /// `next_id` is left as it is, including the part for temporary tags. If it were removed, a
+    /// normal tag after the next launch would reuse a number a temporary tag used, and an old
+    /// reference left in a tab or history such as `tag://t7` would point to a different (unrelated)
+    /// tag, which is an accident.
     pub fn snapshot(&self) -> TagSnapshot {
         let guard = self.lock();
         let temporary_ids: Vec<TagId> = guard
@@ -254,18 +280,22 @@ impl TagManager {
         snapshot
     }
 
-    /// タグを新規作成し、その定義を返す。名前は前後の空白を落とす。
+    /// Creates a new tag and returns its definition. Leading and trailing whitespace of the name is
+    /// trimmed.
     ///
-    /// 同名のタグを禁止しない。名前は表示のためだけの属性で、ID が別なら別のタグとして
-    /// 一貫して動く——同名を弾くと、改名の途中経過（入れ替え）が通らなくなるほうが困る。
+    /// A tag of the same name is not prohibited. The name is an attribute only for display, and if
+    /// the ID differs it behaves consistently as a separate tag — rejecting the same name would be
+    /// worse, since the intermediate state of a rename (a swap) would not go through.
     pub fn create(&self, name: &str, color: TagColor) -> Tag {
         self.create_with(name, color, false)
     }
 
-    /// [`create`](Self::create) の本体。`temporary` を明示できる版（#1769）。
+    /// The body of [`create`](Self::create). A version that can specify `temporary` explicitly
+    /// (#1769).
     pub fn create_with(&self, name: &str, color: TagColor, temporary: bool) -> Tag {
         let mut guard = self.lock();
-        // 空の状態（`load_state` を通っていない）でも 1 から始まるように繰り上げる。
+        // Raise it so that it starts from 1 even in the empty state (not having gone through
+        // `load_state`).
         let highest = guard.tags.iter().filter_map(id_number).max().unwrap_or(0);
         let next = guard.next_id.max(highest + 1);
         guard.next_id = next + 1;
@@ -279,11 +309,12 @@ impl TagManager {
         tag
     }
 
-    /// 一時タグ（#1769）を作り、`keys` のすべてへ付与して返す。`keys` が空なら何も作らず
-    /// `None`（採番カウンターも進めない——使われない作業セットのために番号を消費しない）。
+    /// Creates a temporary tag (#1769), assigns it to all of `keys`, and returns it. If `keys` is
+    /// empty nothing is created and `None` (the numbering counter is not advanced either — a number
+    /// is not consumed for a working set that is not used).
     ///
-    /// 自動採番名は `tag-temporary-default-name`（セッション内カウンター、1 始まり・
-    /// 永続化しない）。色は常に Gray。
+    /// The automatic numbered name is `tag-temporary-default-name` (a per-session counter, starting
+    /// at 1 and not persisted). The color is always Gray.
     pub fn create_temporary(&self, keys: &[String]) -> Option<Tag> {
         if keys.is_empty() {
             return None;
@@ -304,11 +335,12 @@ impl TagManager {
         Some(tag)
     }
 
-    /// タグの一時／通常を切り替える。該当 ID が無ければ `false`。
+    /// Switches a tag between temporary and normal. `false` if the ID does not exist.
     ///
-    /// 現在値と同じ値を渡しても `true`（「切り替わったか」ではなく「反映できたか」を返す）。
-    /// `false` へ渡す（＝一時タグを通常へ昇格する）と、次回の保存で定義・付与・自動付与
-    /// ルールが `tags.toml` に載るようになる。
+    /// Passing the same value as the current one is also `true` (it returns "whether it could be
+    /// applied", not "whether it switched"). Passing `false` (= promoting a temporary tag to
+    /// normal) makes the definition, the assignments and the automatic assignment rules go into
+    /// `tags.toml` from the next save.
     pub fn set_temporary(&self, id: &TagId, temporary: bool) -> bool {
         let mut guard = self.lock();
         let Some(tag) = guard.tags.iter_mut().find(|t| &t.id == id) else {
@@ -318,9 +350,10 @@ impl TagManager {
         true
     }
 
-    /// 表示名と色を差し替える。該当 ID が無ければ `false`。
+    /// Replaces the display name and color. `false` if the ID does not exist.
     ///
-    /// ID は変えないので、付与表には一切触らない（改名で付与が迷子にならない）。
+    /// The ID is not changed, so the assignment table is not touched at all (assignments do not get
+    /// lost on a rename).
     pub fn update(&self, id: &TagId, name: &str, color: TagColor) -> bool {
         let mut guard = self.lock();
         let Some(tag) = guard.tags.iter_mut().find(|t| &t.id == id) else {
@@ -331,12 +364,13 @@ impl TagManager {
         true
     }
 
-    /// タグを削除する。**そのタグの付与も自動付与ルールもすべて落とす**。該当 ID が無ければ
-    /// `false`。
+    /// Deletes a tag. **Both the assignments of that tag and the automatic assignment rules are all
+    /// dropped**. `false` if the ID does not exist.
     ///
-    /// 付与を残すと、`tags.toml` に参照先の無い ID が溜まり続ける。表示側は定義の無い ID を
-    /// 読み飛ばすので画面上は消えたように見え、残骸に気づく機会が無い。ルールを残さないのも
-    /// 同じ理由——番号は再利用しないので、残したところで二度と効かない。
+    /// If assignments were left, IDs with no referent would keep piling up in `tags.toml`. The
+    /// display side skips IDs that have no definition, so they look gone on the screen and there is
+    /// no chance to notice the leftovers. Not leaving rules is for the same reason — numbers are
+    /// not reused, so even if left they would never take effect again.
     pub fn delete(&self, id: &TagId) -> bool {
         {
             let mut guard = self.lock();
@@ -355,19 +389,21 @@ impl TagManager {
         true
     }
 
-    /// 付与も自動付与ルールも 1 件も無いか。
+    /// Whether there is not a single assignment or automatic assignment rule.
     ///
-    /// 行の装飾（`TagDecorator`）は可視行ごと・再描画ごとに走る。どちらも無いあいだは
-    /// 正規 URL を組む前にここで落として、タグを使っていない利用者に一切のコストを掛けない
-    /// ための入口。**ルールも数えるのは、付与が 0 件でもルールだけでタグが出るため**（#1455）。
+    /// The row decoration (`TagDecorator`) runs per visible row and per repaint. While neither
+    /// exists, it is an entrance that drops here before building the canonical URL, so as to put no
+    /// cost at all on a user who is not using tags. **Rules are counted as well because with 0
+    /// assignments a tag can still appear from a rule alone** (#1455).
     pub fn is_empty(&self) -> bool {
         let no_assignments = self.lock().assignments.is_empty();
         no_assignments && !self.has_rules()
     }
 
-    /// 付与されているアイテムの正規 URL を返す（順序は不定）。
+    /// Returns the canonical URLs of the items that have assignments (in no fixed order).
     ///
-    /// 横断集約ビュー（#1318）の供給元。P1 では削除の後始末の検査にだけ使う。
+    /// The supplier of the cross-cutting aggregate view (#1318). In P1 it is used only for checking
+    /// the cleanup after deletion.
     pub fn items_with(&self, id: &TagId) -> Vec<String> {
         let guard = self.lock();
         guard
@@ -378,18 +414,20 @@ impl TagManager {
             .collect()
     }
 
-    /// 付与表が持つすべてのキー（順序は不定）。
+    /// All the keys the assignment table has (in no fixed order).
     ///
-    /// 残骸の掃除（#1319）が走査元に使う。実体が消えたキーを探すのはここから始まる。
+    /// Used as the scan source by the cleanup of leftovers (#1319). Searching for keys whose entity
+    /// has disappeared starts from here.
     pub fn assigned_keys(&self) -> Vec<String> {
         self.lock().assignments.keys().cloned().collect()
     }
 
-    /// `key` に付いているタグ ID を**付与順**で返す。付いていなければ空。
+    /// Returns the tag IDs attached to `key` in **assignment order**. Empty if none are attached.
     ///
-    /// [`TagStore::tags_for`] とは別物。あちらは表示のために定義順の [`Tag`] を返し、定義から
-    /// 消えた ID を落とす。追従（#1319）が要るのは「この操作で何を動かしたか」の控えで、
-    /// 落とすと Undo で戻す対象が欠ける。
+    /// This is different from [`TagStore::tags_for`]. That one returns [`Tag`]s in definition order
+    /// for display, and drops IDs that disappeared from the definitions. What following (#1319)
+    /// needs is a record of "what this operation moved", and if those were dropped, the targets to
+    /// be restored by Undo would be missing.
     pub fn assigned_ids(&self, key: &str) -> Vec<TagId> {
         self.lock()
             .assignments
@@ -398,15 +436,18 @@ impl TagManager {
             .unwrap_or_default()
     }
 
-    /// `ids` をまとめて付与する。既に付いている ID と定義の無い ID は飛ばし、1 つでも付いたら
-    /// `true`。付与済みの並びは保ち、新しい ID を末尾へ足す。
+    /// Assigns `ids` together. IDs that are already attached and IDs with no definition are
+    /// skipped, and if even one gets attached it is `true`. The order of the already assigned is
+    /// kept, and new IDs are added to the end.
     ///
-    /// 追従（#1319）は宛先の既存の付与を**消さない**。上書きコピーで宛先に既にタグが付いて
-    /// いたとき、出所のタグで置き換えると利用者が宛先へ付けたタグが黙って消える。
+    /// Following (#1319) does **not remove** the existing assignments of the destination. When tags
+    /// were already attached to the destination by an overwriting copy, replacing them with the
+    /// source's tags would silently erase the tags the user attached to the destination.
     pub fn assign_all(&self, key: &str, ids: &[TagId]) -> bool {
         let mut guard = self.lock();
         let known: Vec<TagId> = guard.tags.iter().map(|t| t.id.clone()).collect();
-        // 付けられる ID が 1 つも無いなら、空のキーを作らずに抜ける（`entry` は挿してしまう）。
+        // If there is not a single ID that can be attached, leave without creating an empty key
+        // (`entry` would insert it).
         if !ids.iter().any(|id| known.contains(id)) {
             return false;
         }
@@ -421,7 +462,7 @@ impl TagManager {
         changed
     }
 
-    /// `ids` をまとめて解除する。空になったキーは持たない。1 つでも外れたら `true`。
+    /// Unassigns `ids` together. A key that became empty is not kept. `true` if even one came off.
     pub fn unassign_all(&self, key: &str, ids: &[TagId]) -> bool {
         let mut guard = self.lock();
         let Some(entry) = guard.assignments.get_mut(key) else {
@@ -430,7 +471,7 @@ impl TagManager {
         let before = entry.len();
         entry.retain(|i| !ids.contains(i));
         let changed = entry.len() != before;
-        // 空のキーは残さない（保存のたびに空エントリが増えるのを防ぐ）。
+        // Do not leave an empty key (this prevents empty entries from increasing at every save).
         if entry.is_empty() {
             guard.assignments.remove(key);
         }
@@ -448,8 +489,9 @@ impl TagStore for TagManager {
         let Some(ids) = guard.assignments.get(key) else {
             return Vec::new();
         };
-        // 並びは**定義順**にする。付与した順にすると、同じタグの組でもアイテムごとに
-        // バッジの並びが変わって、一覧を眺めたときに同じ状態だと読み取れない。
+        // The order is the **definition order**. If it were the order of assignment, the order of
+        // badges would change from item to item even for the same set of tags, and it could not be
+        // read as the same state when looking over the list.
         guard
             .tags
             .iter()
@@ -458,10 +500,11 @@ impl TagStore for TagManager {
             .collect()
     }
 
-    /// 手動付与と自動付与ルール（#1455）を合わせて返す。
+    /// Returns the manual assignments and the automatic assignment rules (#1455) combined.
     ///
-    /// ルールの評価は**ロックを離してから**行う。行の装飾は可視行ごと・再描画ごとに走るので、
-    /// ここで握ったままだと、スクロール中は付け外しも保存も待たされる。
+    /// The evaluation of rules is done **after releasing the lock**. The row decoration runs per
+    /// visible row and per repaint, so if the lock were held here, attaching, detaching and saving
+    /// would be made to wait during scrolling.
     fn tags_for_item(
         &self,
         key: &str,
@@ -471,13 +514,14 @@ impl TagStore for TagManager {
     ) -> Vec<Tag> {
         let rules = self.rule_set();
         if rules.is_empty() {
-            return self.tags_for(key); // ルールが無いなら付与表だけ（既定実装と同じ道）。
+            return self.tags_for(key); // If there are no rules, only the assignment table (the same route as the default implementation).
         }
         let from_rules = rules.tags_for(scope, item, metadata);
         let guard = self.lock();
         let assigned = guard.assignments.get(key);
-        // 並びは**定義順**。手動とルールで別の並びにすると、同じタグの組でも「どちらで
-        // 付いたか」によってバッジと「タグ」列の順序が変わり、一覧として読めなくなる。
+        // The order is the **definition order**. If manual and rules had separate orders, then even
+        // for the same set of tags the order of the badges and the "Tags" column would change
+        // depending on "which one attached it", and it could not be read as a list.
         guard
             .tags
             .iter()
@@ -491,7 +535,7 @@ impl TagStore for TagManager {
     fn assign(&self, key: &str, tag: &TagId) -> bool {
         let mut guard = self.lock();
         if !guard.tags.iter().any(|t| &t.id == tag) {
-            return false; // 定義の無いタグは付けない。
+            return false; // A tag with no definition is not attached.
         }
         let entry = guard.assignments.entry(key.to_string()).or_default();
         if entry.contains(tag) {
@@ -511,7 +555,7 @@ impl TagStore for TagManager {
         if entry.len() == before {
             return false;
         }
-        // 空のキーは残さない（保存のたびに空エントリが増えるのを防ぐ）。
+        // Do not leave an empty key (this prevents empty entries from increasing at every save).
         if entry.is_empty() {
             guard.assignments.remove(key);
         }
@@ -532,7 +576,7 @@ mod tests {
         (mgr, red, blue)
     }
 
-    /// `KEY` が指す `a.txt` の行。
+    /// The row of `a.txt` that `KEY` points to.
     fn item() -> crate::domain::file_system::FileItem {
         crate::domain::file_system::FileItem::new(
             "a.txt".to_string(),
@@ -560,14 +604,15 @@ mod tests {
         mgr.assign(KEY, &red);
         assert!(mgr.update(&red, "完了", TagColor::Green));
 
-        // 改名しても付与は残る（付与表が持つのは ID で、名前ではない）。
+        // Assignments remain even after a rename (what the assignment table holds is the ID, not
+        // the name).
         let tags = mgr.tags_for(KEY);
         assert_eq!(tags.len(), 1);
         assert_eq!(tags[0].name, "完了");
         assert_eq!(tags[0].color, TagColor::Green);
     }
 
-    /// 削除した番号を再利用すると、`tags.toml` に残った古い ID が新しいタグとして蘇る。
+    /// If a deleted number were reused, an old ID left in `tags.toml` would revive as a new tag.
     #[test]
     fn deleted_ids_are_not_reused() {
         let mgr = TagManager::new();
@@ -579,8 +624,9 @@ mod tests {
         assert_ne!(third, first);
     }
 
-    /// 再起動を跨いでも番号は戻らない。カウンターを保存せず「現存する最大 + 1」で都度求める
-    /// 実装だと、最大 ID のタグを消して保存・読み込みした時点で番号が空き、再利用される。
+    /// The number does not go back even across a restart. With an implementation that does not save
+    /// the counter and works it out each time as "the existing maximum + 1", the moment the tag
+    /// with the largest ID is deleted, saved and loaded, the number becomes free and is reused.
     #[test]
     fn the_counter_survives_a_save_and_load_cycle() {
         let mgr = TagManager::new();
@@ -597,12 +643,13 @@ mod tests {
     fn assign_and_unassign_are_idempotent() {
         let (mgr, red, _) = manager_with_two_tags();
         assert!(mgr.assign(KEY, &red));
-        assert!(!mgr.assign(KEY, &red), "2 度目の付与は変化なし");
+        assert!(!mgr.assign(KEY, &red), "a second assignment is no change");
         assert!(mgr.unassign(KEY, &red));
-        assert!(!mgr.unassign(KEY, &red), "付いていない解除は変化なし");
+        assert!(!mgr.unassign(KEY, &red), "unattached unassign: no change");
     }
 
-    /// 空になった付与キーを残すと、付けて外すたびに `tags.toml` が育つ。
+    /// If an empty assignment key were left, `tags.toml` would grow every time something is
+    /// attached and removed.
     #[test]
     fn unassigning_the_last_tag_drops_the_key() {
         let (mgr, red, _) = manager_with_two_tags();
@@ -618,8 +665,8 @@ mod tests {
         assert!(mgr.tags_for(KEY).is_empty());
     }
 
-    /// タグを消したら、そのタグの付与も残らない。残すと参照先の無い ID が溜まり続け、
-    /// 表示側は読み飛ばすので気づけない。
+    /// When a tag is deleted, its assignments do not remain either. If left, IDs with no referent
+    /// would keep piling up, and since the display side skips them it goes unnoticed.
     #[test]
     fn deleting_a_tag_removes_its_assignments() {
         let (mgr, red, blue) = manager_with_two_tags();
@@ -633,11 +680,12 @@ mod tests {
         assert_eq!(remaining[0].id, blue);
     }
 
-    /// バッジの並びは**定義順**。付与順にすると、同じタグの組でもアイテムごとに並びが変わる。
+    /// The order of badges is the **definition order**. If it were the assignment order, the order
+    /// would change from item to item even for the same set of tags.
     #[test]
     fn tags_for_returns_definition_order_not_assignment_order() {
         let (mgr, red, blue) = manager_with_two_tags();
-        // 後から定義した blue を先に付ける。
+        // Attach first the blue that was defined later.
         mgr.assign(KEY, &blue);
         mgr.assign(KEY, &red);
 
@@ -645,34 +693,37 @@ mod tests {
         assert_eq!(ids, vec![red, blue]);
     }
 
-    /// 追従（#1319）の控えは**付与順**で取る。定義順の [`TagStore::tags_for`] と違い、
-    /// 定義から消えた ID も落とさない——落とすと Undo で戻す対象が欠ける。
+    /// The record for following (#1319) is taken in **assignment order**. Unlike
+    /// [`TagStore::tags_for`], which is in definition order, it does not drop IDs that disappeared
+    /// from the definitions either — if dropped, the targets to be restored by Undo would be
+    /// missing.
     #[test]
     fn assigned_ids_keeps_the_assignment_order() {
         let (mgr, red, blue) = manager_with_two_tags();
-        // 後から定義した blue を先に付ける。
+        // Attach first the blue that was defined later.
         mgr.assign(KEY, &blue);
         mgr.assign(KEY, &red);
         assert_eq!(mgr.assigned_ids(KEY), vec![blue.clone(), red.clone()]);
-        // 表示側は定義順（並びが違うことをここで固定する）。
+        // The display side is in definition order (the fact that the orders differ is pinned here).
         let shown: Vec<_> = mgr.tags_for(KEY).into_iter().map(|t| t.id).collect();
         assert_eq!(shown, vec![red, blue]);
     }
 
-    /// 追従は宛先の既存の付与を**消さない**。置き換える形にすると、上書きコピーで宛先へ
-    /// 付けていたタグが黙って消える。
+    /// Following does **not remove** the existing assignments of the destination. If it took the
+    /// replacing form, tags that had been attached to the destination by an overwriting copy would
+    /// silently vanish.
     #[test]
     fn assign_all_merges_into_the_destinations_existing_tags() {
         let (mgr, red, blue) = manager_with_two_tags();
         mgr.assign(KEY, &blue);
         assert!(mgr.assign_all(KEY, std::slice::from_ref(&red)));
         assert_eq!(mgr.assigned_ids(KEY), vec![blue, red.clone()]);
-        // 既に付いている ID だけなら変化なし。
+        // If there are only IDs that are already attached, no change.
         assert!(!mgr.assign_all(KEY, &[red]));
     }
 
-    /// 定義の無い ID しか渡されなかったときに、空のキーを作らない。作ると
-    /// `unassign_all` を通らないまま `tags.toml` に空エントリが残る。
+    /// When only IDs with no definition are passed, it does not create an empty key. If it did,
+    /// an empty entry would remain in `tags.toml` without going through `unassign_all`.
     #[test]
     fn assign_all_of_undefined_tags_leaves_no_key_behind() {
         let (mgr, _, _) = manager_with_two_tags();
@@ -689,12 +740,12 @@ mod tests {
         assert_eq!(mgr.assigned_ids(KEY), vec![blue.clone()]);
         assert!(mgr.unassign_all(KEY, &[blue]));
         assert!(mgr.snapshot().assignments.is_empty());
-        // 付いていない ID の解除は変化なし。
+        // Unassigning an ID that is not attached is no change.
         assert!(!mgr.unassign_all(KEY, &[red]));
     }
 
-    /// 手編集された `tags.toml` の生パスも、読み込み時に正規 URL へ揃える。揃えないと
-    /// 「付いているのに引けない」状態になる。
+    /// A raw path in a hand-edited `tags.toml` is also aligned to the canonical URL at load time.
+    /// If not aligned, it ends up in the state of "attached but cannot be looked up".
     #[test]
     fn load_state_canonicalizes_raw_paths() {
         let mgr = TagManager::new();
@@ -714,11 +765,12 @@ mod tests {
 
         let canonical = VirtualPath::from_string(r"C:\work\a.txt").to_canonical_url();
         assert_eq!(mgr.tags_for(&canonical).len(), 1);
-        // 保存へ書き戻る側も正規化済み。
+        // The side that is written back to save is also already normalized.
         assert!(mgr.snapshot().assignments.contains_key(&canonical));
     }
 
-    /// 定義に無い ID は読み込み時に落とす。残すと、定義だけ手で消したときに付与表が育ち続ける。
+    /// IDs with no definition are dropped at load time. If kept, the assignment table would keep
+    /// growing when only the definition is deleted by hand.
     #[test]
     fn load_state_drops_assignments_of_unknown_tags() {
         let mgr = TagManager::new();
@@ -739,7 +791,7 @@ mod tests {
         assert_eq!(ids, vec![TagId::new("t1")]);
     }
 
-    /// 定義に無い ID **しか**無かったキーは、空のまま残さない。
+    /// A key that had **only** IDs with no definition is not left empty.
     #[test]
     fn load_state_drops_keys_left_empty() {
         let mgr = TagManager::new();
@@ -753,8 +805,9 @@ mod tests {
         assert!(mgr.snapshot().assignments.is_empty());
     }
 
-    /// 同じ ID の定義が 2 つある `tags.toml` は先勝ちで畳む。畳まないと、どちらが効くかが
-    /// 引き方（`tags()` の順 / `tags_for` の filter）に依存して食い違う。
+    /// A `tags.toml` with two definitions of the same ID is folded with first-wins. If not folded,
+    /// which one takes effect depends on how it is looked up (the order of `tags()` / the filter of
+    /// `tags_for`), and they disagree.
     #[test]
     fn load_state_folds_duplicate_definitions() {
         let mgr = TagManager::new();
@@ -781,7 +834,7 @@ mod tests {
         assert_eq!(tags[0].name, "先");
     }
 
-    /// 読み込み後に作るタグの ID が、読み込んだ ID と衝突しない。
+    /// The ID of a tag created after loading does not collide with a loaded ID.
     #[test]
     fn create_after_load_continues_the_numbering() {
         let mgr = TagManager::new();
@@ -798,10 +851,11 @@ mod tests {
         assert_eq!(mgr.create("b", TagColor::Blue).id, TagId::new("t8"));
     }
 
-    // ---- 自動付与ルール（#1455）----
+    // ---- Automatic assignment rules (#1455) ----
 
-    /// ルール由来のタグは実効の一覧に出るが、**付与表には入らない**。入れてしまうと、
-    /// ルールを直しても古い付与が残り、移動の追従や掃除まで巻き込む。
+    /// A tag derived from a rule appears in the effective list but **does not enter the assignment
+    /// table**. If it were put in, old assignments would remain even after the rule is fixed, and
+    /// move following and cleanup would get dragged in.
     #[test]
     fn a_rule_grants_a_tag_without_touching_the_assignment_table() {
         let (mgr, red, _blue) = manager_with_two_tags();
@@ -811,17 +865,18 @@ mod tests {
             names(&mgr.tags_for_item(KEY, Some(KEY), &item(), &|| None)),
             vec!["作業中"]
         );
-        assert!(mgr.tags_for(KEY).is_empty(), "付与表は空のまま");
+        assert!(mgr.tags_for(KEY).is_empty(), "assignment table stays empty");
         assert!(mgr.assigned_keys().is_empty());
-        assert!(mgr.items_with(&red).is_empty(), "集約ビューには出ない");
+        assert!(mgr.items_with(&red).is_empty(), "not in the aggregate view");
     }
 
-    /// 手動付与とルールは合流し、並びは**定義順**。付与の由来で並びが変わると、同じタグの
-    /// 組でも行ごとにバッジの順序が違って見える。
+    /// Manual assignments and rules merge, and the order is the **definition order**. If the order
+    /// changed with the origin of the assignment, then even for the same set of tags the badge
+    /// order would look different from row to row.
     #[test]
     fn manual_and_rule_tags_merge_in_definition_order() {
         let (mgr, red, blue) = manager_with_two_tags();
-        mgr.assign(KEY, &blue); // 定義順では 2 番目のタグを先に手で付ける
+        mgr.assign(KEY, &blue); // First manually attach the tag that is second in definition order
         mgr.set_rules(vec![rule(&red, "*.txt")]);
 
         assert_eq!(
@@ -830,7 +885,8 @@ mod tests {
         );
     }
 
-    /// 手動でもルールでも同じタグが付いたときは 1 つに畳む。畳まないとバッジが二重に描かれる。
+    /// When the same tag is attached both manually and by a rule, it is folded into one. If not
+    /// folded, the badge would be drawn twice.
     #[test]
     fn a_tag_granted_both_ways_appears_once() {
         let (mgr, red, _blue) = manager_with_two_tags();
@@ -843,8 +899,9 @@ mod tests {
         );
     }
 
-    /// 定義に無いタグを指すルールは受け付けない。受け付けると `tags.toml` にけっして効かない
-    /// ルールが溜まる（番号は再利用しないので、後から復活することもない）。
+    /// A rule that points to a tag not in the definitions is not accepted. If accepted, rules that
+    /// never take effect would pile up in `tags.toml` (numbers are not reused, so they would never
+    /// revive later either).
     #[test]
     fn a_rule_pointing_at_an_unknown_tag_is_dropped() {
         let (mgr, _red, _blue) = manager_with_two_tags();
@@ -852,7 +909,7 @@ mod tests {
         assert!(mgr.rules().is_empty());
     }
 
-    /// タグを消したら、そのタグを配るルールも消える。
+    /// When a tag is deleted, the rules that hand out that tag are also deleted.
     #[test]
     fn deleting_a_tag_removes_the_rules_that_grant_it() {
         let (mgr, red, blue) = manager_with_two_tags();
@@ -864,11 +921,12 @@ mod tests {
         assert!(
             mgr.tags_for_item(KEY, Some(KEY), &item(), &|| None)
                 .is_empty(),
-            "消したタグはもう配られない"
+            "a deleted tag is no longer handed out"
         );
     }
 
-    /// 読み込みでも定義に無いタグのルールは落とす（手編集された `tags.toml` の受け口）。
+    /// At load time too, rules for tags not in the definitions are dropped (the entrance for a
+    /// hand-edited `tags.toml`).
     #[test]
     fn loading_drops_rules_for_undefined_tags() {
         let mgr = TagManager::new();
@@ -890,7 +948,8 @@ mod tests {
         assert_eq!(mgr.rules()[0].tag, TagId::new("t1"));
     }
 
-    /// 読み込みでも前処理が組み直される。組み直さないと、起動直後だけルールが効かない。
+    /// At load time the preprocessing is also rebuilt. If not rebuilt, rules would not take effect
+    /// only right after startup.
     #[test]
     fn loading_rebuilds_the_compiled_rules() {
         let (mgr, red, _blue) = manager_with_two_tags();
@@ -905,20 +964,21 @@ mod tests {
         );
     }
 
-    /// 装飾器の早期打ち切り（`is_empty`）はルールも数える。付与が 0 件でもルールだけで
-    /// タグが出るので、付与だけを見て抜けるとルールがまったく効かない。
+    /// The early abort of the decorator (`is_empty`) also counts rules. A tag can appear from a
+    /// rule alone even with 0 assignments, so if it left by looking only at assignments the rules
+    /// would not take effect at all.
     #[test]
     fn is_empty_accounts_for_rules() {
         let (mgr, red, _blue) = manager_with_two_tags();
-        assert!(mgr.is_empty(), "付与もルールも無い");
+        assert!(mgr.is_empty(), "there are neither assignments nor rules");
 
         mgr.set_rules(vec![rule(&red, "*.txt")]);
         assert!(!mgr.is_empty());
         assert!(mgr.has_rules());
     }
 
-    /// 無効なルールと条件の無いルールは「評価すべきルール」に数えない。数えると、効かない
-    /// ルールを 1 つ置いただけで早期打ち切りが外れる。
+    /// Disabled rules and rules without a condition are not counted as "rules to be evaluated". If
+    /// counted, merely placing one rule that has no effect would take off the early abort.
     #[test]
     fn rules_that_cannot_match_are_not_counted() {
         let (mgr, red, _blue) = manager_with_two_tags();
@@ -926,12 +986,12 @@ mod tests {
             TagRule::new(red.clone(), "*.txt", "", false),
             TagRule::new(red, "", "", true),
         ]);
-        assert_eq!(mgr.rules().len(), 2, "保存はされる");
-        assert!(!mgr.has_rules(), "評価はされない");
+        assert_eq!(mgr.rules().len(), 2, "it is saved");
+        assert!(!mgr.has_rules(), "it is not evaluated");
         assert!(mgr.is_empty());
     }
 
-    /// スナップショットはルールも運ぶ（`tags.toml` への往復口）。
+    /// The snapshot also carries the rules (the round-trip port to `tags.toml`).
     #[test]
     fn the_snapshot_carries_the_rules() {
         let (mgr, red, _blue) = manager_with_two_tags();
@@ -939,10 +999,11 @@ mod tests {
         assert_eq!(mgr.snapshot().rules.len(), 1);
     }
 
-    // ---- 一時タグ（#1769）----
+    // ---- Temporary tags (#1769) ----
 
-    /// 一時タグの定義・その付与・そのタグを指すルールは、保存用の `snapshot` から漏れない。
-    /// 同じキーに通常タグと一時タグの両方が付いていれば、通常タグだけが残る。
+    /// The definition of a temporary tag, its assignments, and the rules pointing to that tag do
+    /// not leak from `snapshot` for saving. If both a normal tag and a temporary tag are attached
+    /// to the same key, only the normal tag remains.
     #[test]
     fn snapshot_omits_temporary_tags_assignments_and_rules() {
         let (mgr, red, _blue) = manager_with_two_tags();
@@ -954,18 +1015,18 @@ mod tests {
         let snap = mgr.snapshot();
         assert!(
             snap.tags.iter().all(|t| t.id != temp.id),
-            "一時タグの定義は保存へ乗らない"
+            "the definition of a temporary tag does not go into the save"
         );
         let assigned = snap.assignments.get(KEY).cloned().unwrap_or_default();
-        assert_eq!(assigned, vec![red], "通常タグの付与だけ残る");
+        assert_eq!(assigned, vec![red], "only the normal tag remains assigned");
         assert!(
             snap.rules.iter().all(|r| r.tag != temp.id),
-            "一時タグを指すルールは保存へ乗らない"
+            "a rule pointing to a temporary tag does not go into the save"
         );
     }
 
-    /// 一時タグが使った番号は、保存 → 再読み込みの後も再利用されない。再利用すると、
-    /// タブや履歴に残った `tag://t7` のような古い参照が別のタグを指してしまう。
+    /// A number a temporary tag used is not reused even after save → reload. If reused,
+    /// an old reference left in a tab or history such as `tag://t7` would point to a different tag.
     #[test]
     fn temporary_tag_number_is_not_reused_after_reload() {
         let mgr = TagManager::new();
@@ -977,7 +1038,7 @@ mod tests {
         assert_ne!(created, temp.id);
     }
 
-    /// キーが空なら何も作らない（カウンターも進めない）。
+    /// If the key is empty nothing is created (the counter is not advanced either).
     #[test]
     fn create_temporary_with_no_keys_creates_nothing() {
         let mgr = TagManager::new();
@@ -985,10 +1046,12 @@ mod tests {
         assert!(mgr.tags().is_empty());
     }
 
-    /// 作るたびに別の一時タグになる（自動採番名の番号そのものは `fl!` 越しなので下記の理由で見ない）。
+    /// Each creation yields a different temporary tag (the number of the automatic numbered name
+    /// itself goes through `fl!`, so it is not looked at, for the reason below).
     ///
-    /// `fl!` は `LOADER` 未初期化のテスト環境ではキー名（引数展開前）を返すので、名前の
-    /// 完全一致では固定できない。ID が別で、どちらも一時タグであることを確認する。
+    /// `fl!` returns the key name (before argument expansion) in a test environment where `LOADER`
+    /// is not initialized, so it cannot be pinned by an exact match of the name. Confirm that the
+    /// IDs differ and that both are temporary tags.
     #[test]
     fn each_temporary_set_is_a_distinct_tag() {
         let mgr = TagManager::new();
@@ -996,12 +1059,13 @@ mod tests {
         let second = mgr
             .create_temporary(&["file:///C:/work/b.txt".to_string()])
             .unwrap();
-        assert_ne!(first.id, second.id, "別のタグとして作られる");
+        assert_ne!(first.id, second.id, "they are created as separate tags");
         assert!(first.temporary);
         assert!(second.temporary);
     }
 
-    /// `set_temporary(false)` で通常タグへ昇格すると、以後の `snapshot` に定義と付与が出る。
+    /// Promoting to a normal tag with `set_temporary(false)` makes the definition and the
+    /// assignment appear in later `snapshot`s.
     #[test]
     fn promoting_a_temporary_tag_persists_it() {
         let mgr = TagManager::new();

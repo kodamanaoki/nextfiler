@@ -1,13 +1,15 @@
-//! 左ペイン「ピン留め」セクション（#657）のピン一覧を保持する管理。
+//! Management that holds the list of pins of the left pane's "Pinned" section (#657).
 //!
-//! 登録フォルダー（[`RegisteredFolderManager`](super::registered_folder_manager)）とは
-//! 独立した別機能で、Explorer のクイックアクセスとも非連動。ピンは `VirtualPath` の正規 URL
-//! 文字列で保持するため、ローカルパスもクラウドパス（`gdrive://` 等）も同列に扱える。
-//! 挿入順（＝ツリー/ListView の表示順）を保つ。
+//! A separate feature independent of bookmarks
+//! ([`RegisteredFolderManager`](super::registered_folder_manager)), and not linked to Explorer's
+//! Quick Access either. Pins are held as the canonical URL string of `VirtualPath`, so local paths
+//! and cloud paths (`gdrive://` etc.) can be handled side by side. The insertion order (= the
+//! display order of the tree / ListView) is kept.
 //!
-//! ピンはラベルを持たない（表示名はパスから解決する）ため、保持・保存とも単純な
-//! `Vec<String>`（正規 URL の配列）。config.toml でも `pinned_folders = ["...", "..."]` の
-//! 配列 1 個にまとまる（登録フォルダーの `[[registered_folders]]` テーブル配列とは別形式）。
+//! Pins have no label (the display name is resolved from the path), so both holding and saving use
+//! a simple `Vec<String>` (an array of canonical URLs). In config.toml too, it is gathered into a
+//! single array `pinned_folders = ["...", "..."]` (a different format from the
+//! `[[registered_folders]]` table array of bookmarks).
 
 use crate::domain::virtual_path::VirtualPath;
 use std::sync::Mutex;
@@ -29,7 +31,8 @@ impl PinnedFolderManager {
         }
     }
 
-    /// ピンを末尾へ追加する。同一パスが既にあれば追加しない。追加できたら `true`。
+    /// Appends a pin to the end. If the same path is already there, it is not added. `true` if it
+    /// could be added.
     pub fn add(&self, path: String) -> bool {
         let mut paths = self.paths.lock().unwrap_or_else(|e| e.into_inner());
         if paths.iter().any(|p| p == &path) {
@@ -39,7 +42,7 @@ impl PinnedFolderManager {
         true
     }
 
-    /// 指定パスのピンを解除する。解除できたら `true`。
+    /// Removes the pin of the given path. `true` if it could be removed.
     pub fn remove(&self, path: &str) -> bool {
         let mut paths = self.paths.lock().unwrap_or_else(|e| e.into_inner());
         let before = paths.len();
@@ -47,7 +50,7 @@ impl PinnedFolderManager {
         paths.len() != before
     }
 
-    /// 指定パスがピン留め済みか。
+    /// Whether the given path is already pinned.
     pub fn contains(&self, path: &str) -> bool {
         self.paths
             .lock()
@@ -56,25 +59,27 @@ impl PinnedFolderManager {
             .any(|p| p == path)
     }
 
-    /// ピン一覧（正規 URL）を返す（挿入順）。
+    /// Returns the list of pins (canonical URLs) (in insertion order).
     pub fn get(&self) -> Vec<String> {
         self.paths.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    /// `path` のピンを、現在の並びで `slot` 番目の要素の**手前**へ移す（`slot == len` は末尾）。
-    /// 並びが実際に変わったら `true`。
+    /// Moves the pin of `path` to **just before** the `slot`-th element of the current order (`slot
+    /// == len` is the end). `true` if the order actually changed.
     ///
-    /// `RegisteredFolderManager` の `move_up` / `move_down` に倣わず挿入位置指定の 1 本にしたのは、
-    /// これを駆動するのが D&D（#1899）で、ドロップが生む情報が**行と行の間**＝挿入位置そのもの
-    /// だから。1 段ずつの入れ替えへ翻訳すると、離れた位置への移動が複数回の入れ替えに化けて
-    /// 途中経過が config へ書かれる。
+    /// The reason it is a single insertion-position-specifying method rather than following
+    /// `move_up` / `move_down` of `RegisteredFolderManager` is that what drives it is drag and drop
+    /// (#1899), and the information a drop produces is **between rows** = the insertion position
+    /// itself. If it were translated into swaps one step at a time, a move to a distant position
+    /// would turn into multiple swaps and the intermediate states would be written to config.
     ///
-    /// **`slot` は「取り除く前」の並びで数える。** 呼び出し側（ドロップ位置）が見ているのは
-    /// 移動前の並びなので、取り除いてから `insert(slot)` すると前方への移動だけ 1 つずれる。
-    /// その調整はここに閉じ込めてある。
+    /// **`slot` is counted in the order "before removal".** What the caller (the drop position)
+    /// sees is the order before the move, so if it removes first and then does `insert(slot)`, only
+    /// moves forward are off by one. That adjustment is confined here.
     ///
-    /// 動かない `slot`（自分の位置と、その次＝取り除いて入れ直しても同じ場所）は `false` を返す。
-    /// 未登録のパス・空の一覧も `false`。
+    /// A `slot` that does not move (its own position, and the next one = the same place even after
+    /// removing and re-inserting) returns `false`. An unregistered path and an empty list are also
+    /// `false`.
     pub fn reorder(&self, path: &str, slot: usize) -> bool {
         let mut paths = self.paths.lock().unwrap_or_else(|e| e.into_inner());
         let Some(from) = paths.iter().position(|p| p == path) else {
@@ -90,13 +95,15 @@ impl PinnedFolderManager {
         true
     }
 
-    /// 設定から状態を読み込む。既存の内容を置き換える。
+    /// Loads the state from settings. Replaces the existing contents.
     ///
-    /// config は手編集で生ネイティブパス（`C:\Users\foo`）など正規化の固定点でない
-    /// 文字列も入りうる（`from_string` は生パスも受理する, #663）。ここで各文字列を
-    /// `VirtualPath::from_string(s).to_canonical_url()` で正規 URL へ揃え、以後の解除
-    /// （`to_canonical_url()` 一致比較）が保存文字列と確実に一致するようにする。重複も
-    /// ここで排除（挿入順は保つ）。正規化結果は次回保存時に config へ書き戻される。
+    /// In config, by hand editing, strings that are not fixed points of normalization, such as raw
+    /// native paths (`C:\Users\foo`), can also get in (`from_string` accepts raw paths too, #663).
+    /// Here each string is aligned to a canonical URL with
+    /// `VirtualPath::from_string(s).to_canonical_url()`, so that later removal (a
+    /// `to_canonical_url()` match comparison) reliably matches the saved string. Duplicates are
+    /// also eliminated here (the insertion order is kept). The normalized result is written back to
+    /// config at the next save.
     pub fn load_state(&self, paths: &[String]) {
         let mut guard = self.paths.lock().unwrap_or_else(|e| e.into_inner());
         guard.clear();
@@ -108,12 +115,14 @@ impl PinnedFolderManager {
         }
     }
 
-    /// 設定（`config.pinned_folders`）から初期化する。
+    /// Initializes from settings (`config.pinned_folders`).
     ///
-    /// - `Some(list)` … その一覧をそのまま読み込む（空リストも尊重＝全解除状態を保つ）。
-    /// - `None` … 一度も初期化されていない状態なので、既定セットを seed する。
+    /// - `Some(list)` ... loads that list as it is (an empty list is respected = the state where
+    ///   everything is unpinned is kept).
+    /// - `None` ... a state never initialized, so the default set is seeded.
     ///
-    /// 戻り値は「seed を行ったか」。呼び出し側は seed 時に即保存して次回以降 `Some` にする。
+    /// The return value is "whether a seed was performed". When it seeds, the caller saves
+    /// immediately so that it is `Some` from the next time on.
     pub fn load_state_or_seed(&self, config: Option<&[String]>, defaults: Vec<String>) -> bool {
         match config {
             Some(list) => {
@@ -133,7 +142,7 @@ impl PinnedFolderManager {
         }
     }
 
-    /// 現在の状態を `Vec<String>` として返す（設定保存用）。
+    /// Returns the current state as a `Vec<String>` (for saving settings).
     pub fn to_vec(&self) -> Vec<String> {
         self.get()
     }
@@ -148,7 +157,7 @@ mod tests {
         let m = PinnedFolderManager::new();
         assert!(m.add("C:\\a".to_string()));
         assert!(m.add("gdrive://root".to_string()));
-        // 重複は追加しない。
+        // A duplicate is not added.
         assert!(!m.add("C:\\a".to_string()));
         assert_eq!(
             m.get(),
@@ -163,12 +172,13 @@ mod tests {
         assert!(m.contains("C:\\a"));
         assert!(m.remove("C:\\a"));
         assert!(!m.contains("C:\\a"));
-        // 存在しないパスの解除は false。
+        // Removing a nonexistent path is false.
         assert!(!m.remove("C:\\nope"));
     }
 
-    /// `slot` は「取り除く前」の並びで数えた挿入位置（#1899）。後方へ動かすときだけ index が
-    /// 1 つ詰まるので、素の `remove` → `insert(slot)` では前方への移動が 1 つずれる。
+    /// `slot` is the insertion position counted in the order "before removal" (#1899). Only when
+    /// moving backward does the index close up by one, so a plain `remove` → `insert(slot)` makes
+    /// moves forward off by one.
     #[test]
     fn test_reorder_moves_to_slot_in_both_directions() {
         let seed = || {
@@ -179,23 +189,23 @@ mod tests {
             m
         };
 
-        // 後方へ: a を c の手前（slot=2）へ → b, a, c, d。取り除くと c は index 1 なので、
-        // `slot` をそのまま insert に渡すと b, c, a, d になってしまう。
+        // Backward: a to just before c (slot=2) → b, a, c, d. After removal c is at index 1, so
+        // passing `slot` to insert as it is would give b, c, a, d.
         let m = seed();
         assert!(m.reorder("a", 2));
         assert_eq!(m.get(), vec!["b", "a", "c", "d"]);
 
-        // 前方へ: d を b の手前（slot=1）へ → a, d, b, c。こちらは調整不要。
+        // Forward: d to just before b (slot=1) → a, d, b, c. No adjustment is needed here.
         let m = seed();
         assert!(m.reorder("d", 1));
         assert_eq!(m.get(), vec!["a", "d", "b", "c"]);
 
-        // 末尾へ: a を slot=len（=4）へ → b, c, d, a。
+        // To the end: a to slot=len (=4) → b, c, d, a.
         let m = seed();
         assert!(m.reorder("a", 4));
         assert_eq!(m.get(), vec!["b", "c", "d", "a"]);
 
-        // 先頭へ: c を slot=0 へ → c, a, b, d。
+        // To the front: c to slot=0 → c, a, b, d.
         let m = seed();
         assert!(m.reorder("c", 0));
         assert_eq!(m.get(), vec!["c", "a", "b", "d"]);
@@ -207,8 +217,9 @@ mod tests {
         for p in ["a", "b", "c"] {
             m.add(p.to_string());
         }
-        // 自分の位置と、その次（取り除いて入れ直しても同じ場所）はどちらも動かない。
-        // 呼び出し側はこの `false` で config 保存・ツリー更新を丸ごと省く。
+        // Neither its own position nor the next one (the same place even after removing and
+        // re-inserting) moves. With this `false` the caller skips the config save and the tree
+        // update altogether.
         assert!(!m.reorder("b", 1));
         assert!(!m.reorder("b", 2));
         assert_eq!(m.get(), vec!["a", "b", "c"]);
@@ -220,12 +231,12 @@ mod tests {
         for p in ["a", "b"] {
             m.add(p.to_string());
         }
-        // 未登録のパスは何もしない。
+        // An unregistered path does nothing.
         assert!(!m.reorder("zzz", 0));
-        // 範囲外の slot は末尾へ丸める（`len` と同じ）。
+        // An out-of-range slot is clamped to the end (the same as `len`).
         assert!(m.reorder("a", 99));
         assert_eq!(m.get(), vec!["b", "a"]);
-        // 空の一覧でも落ちない。
+        // It does not fail even with an empty list.
         let empty = PinnedFolderManager::new();
         assert!(!empty.reorder("a", 0));
     }
@@ -234,7 +245,7 @@ mod tests {
     fn test_load_state_replaces() {
         let m = PinnedFolderManager::new();
         m.add("C:\\old".to_string());
-        // load_state は正規 URL へ揃える（生パスは file:/// 化される, #663）。
+        // load_state aligns to canonical URLs (a raw path becomes file:///, #663).
         m.load_state(&["C:\\new1".to_string(), "C:\\new2".to_string()]);
         assert_eq!(
             m.get(),
@@ -244,7 +255,8 @@ mod tests {
 
     #[test]
     fn test_load_state_normalizes_raw_native_path() {
-        // config 手編集で入りうる生ネイティブパスは正規 URL へ正規化される（#663）。
+        // Raw native paths that can get in by hand-editing config are normalized to canonical URLs
+        // (#663).
         let m = PinnedFolderManager::new();
         m.load_state(&["C:\\Users\\foo".to_string()]);
         assert_eq!(m.get(), vec!["file:///C:/Users/foo".to_string()]);
@@ -252,9 +264,9 @@ mod tests {
 
     #[test]
     fn test_load_state_normalizes_legacy_empty_user_sftp() {
-        // 空ユーザー SFTP の旧正規 URL（`sftp://@host:port/path`）も読み込み時に
-        // 現行表記へ揃う。これが成り立つため、config の v1→v2 migration
-        // （`infrastructure::config_migration`）は pinned_folders を対象外にしている（#1232）。
+        // The old canonical URL of an empty-user SFTP (`sftp://@host:port/path`) is also aligned to
+        // the current notation at load time. Because this holds, the v1→v2 migration of config
+        // (`infrastructure::config_migration`) excludes pinned_folders from its targets (#1232).
         let m = PinnedFolderManager::new();
         m.load_state(&["sftp://@example.com:22/home".to_string()]);
         assert_eq!(m.get(), vec!["sftp://example.com:22/home".to_string()]);
@@ -262,9 +274,10 @@ mod tests {
 
     #[test]
     fn test_load_state_dedups_raw_and_canonical() {
-        // 生パスと正規形が両方あっても正規化後に 1 件へ排除。挿入順は保つ（#663）。
-        // クラウドパスも from_string→to_canonical_url で固定点へ揃う（gdrive ルートは
-        // 表示名付き `gdrive://root:Google%20Drive` が正規形）。
+        // Even if both a raw path and the canonical form are present, they are eliminated to one
+        // after normalization. The insertion order is kept (#663). Cloud paths too are aligned to a
+        // fixed point by from_string→to_canonical_url (the gdrive root's canonical form is
+        // `gdrive://root:Google%20Drive`, which carries a display name).
         let m = PinnedFolderManager::new();
         m.load_state(&[
             "C:\\Users\\foo".to_string(),
@@ -282,10 +295,11 @@ mod tests {
 
     #[test]
     fn test_unpin_matches_after_load_normalization() {
-        // 生パスで保存されたピンを、ツリーノード由来の正規 URL で解除できる（#663 再現→解消）。
+        // A pin saved as a raw path can be removed with the canonical URL derived from a tree node
+        // (#663 reproduced → resolved).
         let m = PinnedFolderManager::new();
         m.load_state(&["C:\\Users\\foo".to_string()]);
-        // ツリーノードは VirtualPath を to_canonical_url() した文字列で remove を呼ぶ。
+        // A tree node calls remove with the string of to_canonical_url() on its VirtualPath.
         let node_url = VirtualPath::from_string("C:\\Users\\foo").to_canonical_url();
         assert!(m.contains(&node_url));
         assert!(m.remove(&node_url));
@@ -294,7 +308,7 @@ mod tests {
 
     #[test]
     fn test_seed_only_when_config_none() {
-        // None のときだけ既定を seed し、seeded=true を返す。
+        // Only for None is the default seeded, and seeded=true is returned.
         let m = PinnedFolderManager::new();
         let seeded = m.load_state_or_seed(
             None,
@@ -303,13 +317,13 @@ mod tests {
         assert!(seeded);
         assert_eq!(m.get().len(), 2);
 
-        // Some([]) は全解除状態として尊重し、seed しない。
+        // Some([]) is respected as the all-unpinned state and is not seeded.
         let m2 = PinnedFolderManager::new();
         let seeded2 = m2.load_state_or_seed(Some(&[]), vec!["C:\\Desktop".to_string()]);
         assert!(!seeded2);
         assert!(m2.get().is_empty());
 
-        // Some(list) はそのまま読み込む（load_state 経由で正規 URL へ揃う, #663）。
+        // Some(list) is loaded as it is (aligned to canonical URLs via load_state, #663).
         let m3 = PinnedFolderManager::new();
         let seeded3 = m3.load_state_or_seed(
             Some(&["C:\\x".to_string()]),

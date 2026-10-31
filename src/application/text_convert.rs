@@ -1,61 +1,73 @@
-//! テキストファイルの文字コード・改行コードの判定と一括変換（#1369）。
+//! Detection and bulk conversion of the character encoding and the line ending of text files
+//! (#1369).
 //!
-//! すべて I/O を持たない純関数で、読み書きはジョブ（`AnalyzeTextJob` / `ConvertTextJob`）が、
-//! 対象の選定と確認はコントローラーが担う。語彙は [`TextEncoding`]（プレビューの #1361 と共有）。
+//! All are pure functions with no I/O; reading and writing are done by jobs (`AnalyzeTextJob` /
+//! `ConvertTextJob`), and the selection and confirmation of targets by the controller. The
+//! vocabulary is [`TextEncoding`] (shared with #1361 of the preview).
 //!
-//! 設計上の選択:
+//! Design choices:
 //!
-//! - **変換は無損失のときだけ行う。** プレビューの復号（[`crate::application::preview`]）は
-//!   化けたバイトを U+FFFD に置き換えて表示を続けるが、それをそのまま書き戻すと元の内容が
-//!   失われる。ここでは変換元の復号も変換先への符号化も「置き換えたら失敗」で行い
-//!   （[`decode_strict`] / [`encode_strict`]）、失敗した項目は書かずに飛ばす。encoding_rs の
-//!   既定の符号化は表せない文字を `&#…;` に置き換えるので使わない。
-//! - **判定は「その文字コードとして欠けなく読めるか」で決める。** BOM → ISO-2022-JP の
-//!   エスケープ列 → UTF-8 → システムの ANSI コードページ → （ANSI が Shift_JIS なら）EUC-JP の
-//!   順で、最初に厳密に読めたものを採る。どれでも読めなければ「判定不能」として既定では
-//!   対象から外す（利用者は変換元を手で指定し直せる）。プレビューの判定（BOM と UTF-8 の
-//!   妥当性だけを見て、残りは ANSI と決めつける）と違って、ここで外れを引くと書き戻しで壊す。
-//! - **NUL を含むものは「バイナリ」とみなす。** BOM の無い UTF-16 もここへ落ちる——BOM 無しの
-//!   UTF-16 を推測で読むと、たまたま偶数長のバイナリを「テキスト」として書き換えうる。
-//! - **出力が元と同じなら「変更なし」で書かない。** 変換元と変換先が同じ文字コード（BOM の
-//!   有無まで）で、改行も変えないなら符号化すらせずに変更なしとする——Shift_JIS の NEC / IBM
-//!   拡張の重複符号のように、復号→符号化で別のバイト列へ写る文字があり、往復すると「何も
-//!   変えていないのにファイルが書き換わる」ため。改行だけを変えるとき（Shift_JIS → Shift_JIS で
-//!   CRLF → LF 等）は符号化を通るので、重複符号は WHATWG の選ぶ側（IBM 拡張の `0xFA40` 等）へ
-//!   そろう。文字としては同じ（読み戻した Unicode は一致する）なので、これは受け入れている。
+//! - **Conversion is done only when it is lossless.** The decoding of the preview
+//!   ([`crate::application::preview`]) replaces garbled bytes with U+FFFD and keeps displaying, but
+//!   writing that back as it is would lose the original content. Here both the decoding of the
+//!   source and the encoding to the destination are done as "fail if replaced" ([`decode_strict`] /
+//!   [`encode_strict`]), and an item that failed is skipped without being written. The default
+//!   encoding of encoding_rs replaces unrepresentable characters with `&#…;`, so it is not used.
+//! - **Detection is decided by "can it be read without gaps as that encoding".** In the order BOM →
+//!   the escape sequence of ISO-2022-JP → UTF-8 → the system's ANSI code page → (if ANSI is
+//!   Shift_JIS) EUC-JP, the first one that could be read strictly is adopted. If none can read it,
+//!   it is "undeterminable" and by default it is excluded from the targets (the user can specify
+//!   the source by hand again). Unlike the detection of the preview (which looks only at the BOM
+//!   and UTF-8 validity and assumes the rest to be ANSI), drawing a wrong one here would break the
+//!   file on write-back.
+//! - **Anything containing NUL is regarded as "binary".** UTF-16 without a BOM also falls here — if
+//!   UTF-16 without a BOM were read by guess, binary of even length could happen to be rewritten as
+//!   "text".
+//! - **If the output is the same as the original, it is "unchanged" and not written.** If the
+//!   source and destination have the same character encoding (down to the presence of a BOM) and
+//!   the line ending is not changed either, it is treated as unchanged without even encoding —
+//!   because there are characters that map to a different byte sequence by decoding → encoding,
+//!   such as the duplicate codes of the NEC / IBM extensions of Shift_JIS, and a round trip would
+//!   "rewrite the file although nothing was changed". When only the line ending is changed (CRLF →
+//!   LF with Shift_JIS → Shift_JIS, etc.) it goes through encoding, so duplicate codes align to the
+//!   side WHATWG chooses (`0xFA40` of the IBM extension, etc.). They are the same as characters
+//!   (the Unicode read back matches), so this is accepted.
 
 use crate::application::preview::TextEncoding;
 use std::borrow::Cow;
 
-/// 判定・変換で扱う 1 ファイルの上限（バイト）。これを超えるものは読まずに対象から外す。
+/// The upper limit (bytes) of one file handled by detection and conversion. What exceeds this is
+/// excluded from the targets without being read.
 ///
-/// 全文をメモリへ読み、復号した文字列と符号化した出力を同時に持つので、ピークは数倍になる。
-/// テキストとしての一括変換が現実に要るのは設定ファイル・ソース・CSV の規模で、これを超える
-/// ものは大抵ログやダンプ（変換すべきでないか、専用の道具の領分）。
+/// The whole text is read into memory and holds the decoded string and the encoded output at the
+/// same time, so the peak is several times larger. The bulk conversion as text is really needed at
+/// the scale of configuration files, sources, and CSV, and what exceeds this is mostly logs and
+/// dumps (they should not be converted, or are the domain of a dedicated tool).
 pub const TEXT_CONVERT_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
-/// ダイアログの「冒頭」列のために覚えておく生バイト列の長さ。変換元を手で選び直したとき、
-/// 読み直さずにこれを復号し直して見せる。
+/// The length of the raw byte sequence kept for the "Beginning" column of the dialog. When the user
+/// re-selects the source by hand, this is decoded again and shown without re-reading.
 pub const SAMPLE_BYTES: usize = 4096;
 
-/// 「冒頭」列に出す最大文字数。
+/// The maximum number of characters shown in the "Beginning" column.
 const SAMPLE_CHARS: usize = 80;
 
-/// ファイルの改行コードの判定結果。
+/// The detection result of the line ending of a file.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum LineEnding {
-    /// 改行が 1 つも無い。
+    /// There is no line ending at all.
     None,
     Crlf,
     Lf,
-    /// CR だけ（古い Mac の形式）。
+    /// CR only (the old Mac format).
     Cr,
-    /// 2 種類以上が混在する。
+    /// Two or more kinds are mixed.
     Mixed,
 }
 
 impl LineEnding {
-    /// 表示名。改行コード名は固有名詞として扱い i18n しない（「なし」「混在」は呼び出し側で訳す）。
+    /// Display name. Line ending names are treated as proper nouns and not i18n'd ("None" and
+    /// "Mixed" are translated by the caller).
     pub fn label(self) -> Option<&'static str> {
         match self {
             Self::Crlf => Some("CRLF"),
@@ -66,33 +78,36 @@ impl LineEnding {
     }
 }
 
-/// 対象から外す理由。
+/// The reason for excluding from the targets.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum Exclusion {
-    /// NUL を含む（BOM の無い UTF-16 を含む）。
+    /// Contains NUL (including UTF-16 without a BOM).
     Binary,
-    /// どの候補でも欠けなく読めなかった。変換元を手で指定すれば対象に戻せる。
+    /// None of the candidates could read it without gaps. It can be brought back into the targets
+    /// by specifying the source by hand.
     Undetectable,
-    /// [`TEXT_CONVERT_MAX_BYTES`] を超える。
+    /// Exceeds [`TEXT_CONVERT_MAX_BYTES`].
     TooLarge,
-    /// 読めなかった（開けない・読み取り中の失敗）。理由はジョブが別に運ぶ。
+    /// Could not be read (cannot be opened, or a failure during reading). The reason is carried
+    /// separately by the job.
     Unreadable,
 }
 
-/// 1 ファイルの判定結果。
+/// The detection result of one file.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Detection {
-    /// 判定した文字コード。外したもの（[`exclusion`](Self::exclusion) が `Some`）は `None`。
+    /// The detected character encoding. `None` for one that was excluded
+    /// ([`exclusion`](Self::exclusion) is `Some`).
     pub encoding: Option<TextEncoding>,
-    /// 先頭に判定した文字コードの BOM があったか。
+    /// Whether there was a BOM of the detected character encoding at the start.
     pub bom: bool,
-    /// 改行コード。判定できなかったものは [`LineEnding::None`]。
+    /// The line ending. [`LineEnding::None`] for one that could not be determined.
     pub line_ending: LineEnding,
     pub exclusion: Option<Exclusion>,
 }
 
 impl Detection {
-    /// 外したときの結果。
+    /// The result when excluded.
     pub fn excluded(reason: Exclusion) -> Self {
         Self {
             encoding: None,
@@ -103,10 +118,10 @@ impl Detection {
     }
 }
 
-/// 変換先の文字コード。並び順が UI の表示順。
+/// The destination character encoding. The order is the display order of the UI.
 ///
-/// UTF-16LE は常に BOM を付ける——BOM の無い UTF-16 はこのモジュール自身も含めて
-/// 多くの道具がテキストと認めない（[`detect`] は NUL を含むものをバイナリとみなす）。
+/// UTF-16LE always gets a BOM — UTF-16 without a BOM is not recognized as text by many tools,
+/// including this module itself ([`detect`] regards anything containing NUL as binary).
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum TargetEncoding {
     Utf8,
@@ -118,7 +133,7 @@ pub enum TargetEncoding {
 impl TargetEncoding {
     pub const ALL: [TargetEncoding; 4] = [Self::Utf8, Self::Utf8Bom, Self::ShiftJis, Self::Utf16Le];
 
-    /// 書き出す文字コード。
+    /// The character encoding to write out.
     pub fn encoding(self) -> TextEncoding {
         match self {
             Self::Utf8 | Self::Utf8Bom => TextEncoding::Utf8,
@@ -127,16 +142,16 @@ impl TargetEncoding {
         }
     }
 
-    /// 先頭に BOM を付けるか。
+    /// Whether to put a BOM at the start.
     pub fn with_bom(self) -> bool {
         matches!(self, Self::Utf8Bom | Self::Utf16Le)
     }
 }
 
-/// 変換後の改行コード。
+/// The line ending after conversion.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum EolTarget {
-    /// 変更しない。
+    /// Do not change.
     Keep,
     Crlf,
     Lf,
@@ -145,7 +160,7 @@ pub enum EolTarget {
 impl EolTarget {
     pub const ALL: [EolTarget; 3] = [Self::Keep, Self::Crlf, Self::Lf];
 
-    /// この改行コードのファイルを変えずに済むか（`Keep` は常に真）。
+    /// Whether a file with this line ending can be left unchanged (`Keep` is always true).
     pub fn already(self, current: LineEnding) -> bool {
         match self {
             Self::Keep => true,
@@ -155,17 +170,18 @@ impl EolTarget {
     }
 }
 
-/// 変換できなかった理由。
+/// The reason it could not be converted.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum ConvertError {
-    /// 変換元の文字コードとして欠けなく読めない。
+    /// It cannot be read without gaps as the source character encoding.
     Undecodable(TextEncoding),
-    /// 変換先で表せない文字がある（最初の 1 文字）。
+    /// There is a character that cannot be represented in the destination (the first one
+    /// character).
     Unmappable { ch: char, target: TargetEncoding },
 }
 
 impl TargetEncoding {
-    /// 表示名。文字コード名は固有名詞なので i18n しない。
+    /// Display name. Character encoding names are proper nouns, so they are not i18n'd.
     pub fn label(self) -> &'static str {
         match self {
             Self::Utf8Bom => "UTF-8 (BOM)",
@@ -188,19 +204,19 @@ impl From<ConvertError> for crate::domain::error::AppError {
     }
 }
 
-/// 変換の計画。
+/// The plan of conversion.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum ConvertPlan {
-    /// 出力が元と同じになる。書かない。
+    /// The output becomes the same as the original. Not written.
     Unchanged,
-    /// この内容で書き換える。
+    /// Rewrite with this content.
     Rewrite(Vec<u8>),
 }
 
-/// ファイル全体のバイト列から文字コードと改行コードを判定する。
+/// Detects the character encoding and the line ending from the byte sequence of the whole file.
 ///
-/// `ansi` はシステムの ANSI コードページ（[`TextEncoding::from_ansi_codepage`]）。順と理由は
-/// モジュールドキュメントの「判定は〜」を参照。
+/// `ansi` is the system's ANSI code page ([`TextEncoding::from_ansi_codepage`]). For the order and
+/// reasons, see "Detection is decided by ..." in the module documentation.
 pub fn detect(bytes: &[u8], ansi: TextEncoding) -> Detection {
     let found = detect_encoding(bytes, ansi);
     let Some((encoding, bom)) = found else {
@@ -211,7 +227,7 @@ pub fn detect(bytes: &[u8], ansi: TextEncoding) -> Detection {
         };
         return Detection::excluded(reason);
     };
-    // 判定の過程で厳密に読めることは確かめてある。
+    // That it can be read strictly has been confirmed in the course of detection.
     let line_ending = decode_strict(bytes, encoding)
         .map(|text| line_ending_of(&text))
         .unwrap_or(LineEnding::None);
@@ -223,7 +239,7 @@ pub fn detect(bytes: &[u8], ansi: TextEncoding) -> Detection {
     }
 }
 
-/// 厳密に読めた最初の候補と、BOM があったか。
+/// The first candidate that could be read strictly, and whether there was a BOM.
 fn detect_encoding(bytes: &[u8], ansi: TextEncoding) -> Option<(TextEncoding, bool)> {
     for candidate in [
         TextEncoding::Utf8,
@@ -233,7 +249,8 @@ fn detect_encoding(bytes: &[u8], ansi: TextEncoding) -> Option<(TextEncoding, bo
         if let Some(bom) = candidate.bom()
             && bytes.starts_with(bom)
         {
-            // BOM があっても中身がその文字コードとして壊れていれば判定不能（奇数長の UTF-16 等）。
+            // Even with a BOM, if the content is broken as that character encoding it is
+            // undeterminable (UTF-16 of odd length, etc.).
             return decode_strict(bytes, candidate)
                 .is_ok()
                 .then_some((candidate, true));
@@ -242,7 +259,7 @@ fn detect_encoding(bytes: &[u8], ansi: TextEncoding) -> Option<(TextEncoding, bo
     if has_nul_without_utf16_bom(bytes) {
         return None;
     }
-    // ISO-2022-JP は 7 ビットなので UTF-8 としても妥当になる。エスケープ列を先に見る。
+    // ISO-2022-JP is 7-bit, so it is also valid as UTF-8. Look at the escape sequence first.
     if looks_like_iso2022jp(bytes) && decode_strict(bytes, TextEncoding::Iso2022Jp).is_ok() {
         return Some((TextEncoding::Iso2022Jp, false));
     }
@@ -259,7 +276,7 @@ fn detect_encoding(bytes: &[u8], ansi: TextEncoding) -> Option<(TextEncoding, bo
         .map(|candidate| (candidate, false))
 }
 
-/// UTF-16 の BOM が無いのに NUL を含むか。
+/// Whether it contains NUL although there is no BOM of UTF-16.
 fn has_nul_without_utf16_bom(bytes: &[u8]) -> bool {
     let utf16_bom = [TextEncoding::Utf16Le, TextEncoding::Utf16Be]
         .into_iter()
@@ -268,12 +285,13 @@ fn has_nul_without_utf16_bom(bytes: &[u8]) -> bool {
     !utf16_bom && bytes.contains(&0)
 }
 
-/// 7 ビットだけで、JIS X 0208 へ切り替えるエスケープ列（`ESC $ B` / `ESC $ @`）を含むか。
+/// Whether it is 7-bit only and contains an escape sequence (`ESC $ B` / `ESC $ @`) that switches
+/// to JIS X 0208.
 fn looks_like_iso2022jp(bytes: &[u8]) -> bool {
     bytes.is_ascii() && bytes.windows(3).any(|w| w == b"\x1b$B" || w == b"\x1b$@")
 }
 
-/// 文字列の改行コードを数えて分類する。
+/// Counts the line endings of a string and classifies them.
 pub fn line_ending_of(text: &str) -> LineEnding {
     let bytes = text.as_bytes();
     let (mut crlf, mut lf, mut cr) = (false, false, false);
@@ -299,7 +317,8 @@ pub fn line_ending_of(text: &str) -> LineEnding {
     }
 }
 
-/// `encoding` として欠けなく読む。先頭にその文字コードの BOM があれば取り除く。
+/// Reads as `encoding` without gaps. If there is a BOM of that character encoding at the start, it
+/// is removed.
 pub fn decode_strict(bytes: &[u8], encoding: TextEncoding) -> Result<Cow<'_, str>, ConvertError> {
     let body = match encoding.bom() {
         Some(bom) => bytes.strip_prefix(bom).unwrap_or(bytes),
@@ -311,7 +330,7 @@ pub fn decode_strict(bytes: &[u8], encoding: TextEncoding) -> Result<Cow<'_, str
         .ok_or(ConvertError::Undecodable(encoding))
 }
 
-/// 改行コードをそろえる。`Keep` と、既にそろっているものは借用のまま返す。
+/// Aligns the line endings. `Keep` and ones already aligned are returned as borrowed.
 pub fn normalize_eol(text: &str, target: EolTarget) -> Cow<'_, str> {
     let newline = match target {
         EolTarget::Keep => return Cow::Borrowed(text),
@@ -337,7 +356,8 @@ pub fn normalize_eol(text: &str, target: EolTarget) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-/// `target` へ符号化する。表せない文字があれば置き換えずに失敗する。
+/// Encodes to `target`. If there is a character that cannot be represented, it fails without
+/// replacing.
 pub fn encode_strict(text: &str, target: TargetEncoding) -> Result<Vec<u8>, ConvertError> {
     let mut out = Vec::with_capacity(text.len() + 3);
     if target.with_bom()
@@ -347,7 +367,8 @@ pub fn encode_strict(text: &str, target: TargetEncoding) -> Result<Vec<u8>, Conv
     }
     match target {
         TargetEncoding::Utf8 | TargetEncoding::Utf8Bom => out.extend_from_slice(text.as_bytes()),
-        // encoding_rs は UTF-16 へ符号化しない（`output_encoding` が UTF-8 になる）ので自前で並べる。
+        // encoding_rs does not encode to UTF-16 (`output_encoding` becomes UTF-8), so lay it out
+        // ourselves.
         TargetEncoding::Utf16Le => {
             out.reserve(text.len() * 2);
             for unit in text.encode_utf16() {
@@ -358,17 +379,20 @@ pub fn encode_strict(text: &str, target: TargetEncoding) -> Result<Vec<u8>, Conv
             let codec = target.encoding().codec();
             let (bytes, _, had_unmappable) = codec.encode(text);
             if had_unmappable {
-                // `encode` は表せない文字を `&#…;` に置き換えて続けるので、最初の 1 文字を探し直す。
+                // `encode` keeps going by replacing unrepresentable characters with `&#…;`, so
+                // search for the first one character again.
                 let ch = text
                     .chars()
                     .find(|c| codec.encode(c.encode_utf8(&mut [0; 4])).2)
                     .unwrap_or(char::REPLACEMENT_CHARACTER);
                 return Err(ConvertError::Unmappable { ch, target });
             }
-            // WHATWG の Shift_JIS 符号化器は `had_unmappable` を立てずに別の字へ写す文字を持つ
-            // （U+00A5 ¥ → 0x5C `\`、U+203E ‾ → 0x7E `~`、U+2212 − → U+FF0D の符号）。
-            // 読み戻して元の文字列と一致しなければ、最初に食い違った文字を表せない文字とする。
-            // 重複符号（NEC / IBM 拡張）は往復しても同じ Unicode に戻るので、ここには掛からない。
+            // The Shift_JIS encoder of WHATWG has characters that it maps to a different character
+            // without setting `had_unmappable` (U+00A5 ¥ → 0x5C `\`, U+203E ‾ → 0x7E `~`, U+2212 −
+            // → the code of U+FF0D). If what is read back does not match the original string, the
+            // first character that diverged is taken as the unrepresentable character. Duplicate
+            // codes (NEC / IBM extensions) return to the same Unicode on a round trip, so they are
+            // not caught here.
             let decoded = codec
                 .decode_without_bom_handling_and_without_replacement(&bytes)
                 .unwrap_or_default();
@@ -386,10 +410,12 @@ pub fn encode_strict(text: &str, target: TargetEncoding) -> Result<Vec<u8>, Conv
     Ok(out)
 }
 
-/// 元のバイト列 `raw`（変換元 `source` として読む）を `target` / `eol` へ変換する計画を立てる。
+/// Makes the plan to convert the original byte sequence `raw` (read as the source `source`) to
+/// `target` / `eol`.
 ///
-/// `raw` に `source` の BOM があるかどうかは `raw` 自身から読む（判定結果の `bom` を信じない——
-/// 判定から実行までにファイルが書き換わっていても、いま読んだ中身で決める）。
+/// Whether `raw` has the BOM of `source` is read from `raw` itself (the `bom` of the detection
+/// result is not trusted — even if the file was rewritten between the detection and the execution,
+/// it is decided by the content just read).
 pub fn plan_conversion(
     raw: &[u8],
     source: TextEncoding,
@@ -398,7 +424,8 @@ pub fn plan_conversion(
 ) -> Result<ConvertPlan, ConvertError> {
     let text = decode_strict(raw, source)?;
     let source_bom = source.bom().is_some_and(|bom| raw.starts_with(bom));
-    // 同じ文字コード（BOM の有無まで）で改行も変えないなら、符号化しない（モジュールドキュメント）。
+    // If the character encoding is the same (down to the presence of a BOM) and the line ending is
+    // not changed either, do not encode (module documentation).
     if source == target.encoding()
         && source_bom == target.with_bom()
         && eol.already(line_ending_of(&text))
@@ -412,11 +439,13 @@ pub fn plan_conversion(
     Ok(ConvertPlan::Rewrite(output))
 }
 
-/// 「冒頭」列に出す 1 行。`sample` は先頭 [`SAMPLE_BYTES`] までの生バイト列。
+/// One line shown in the "Beginning" column. `sample` is the raw byte sequence up to the first
+/// [`SAMPLE_BYTES`].
 ///
-/// 文字コードの見分けに効くのは非 ASCII の文字なので、それを含む最初の行を選ぶ（無ければ
-/// 最初の空でない行）。途中で切れたマルチバイト列や化けは U+FFFD のまま見せる——化けて
-/// 見えることこそが「この文字コードではない」の手がかりになる。
+/// What helps tell character encodings apart is non-ASCII characters, so the first line containing
+/// them is chosen (if none, the first non-empty line). A multibyte sequence cut off midway or
+/// garbled text is shown as U+FFFD — looking garbled is exactly the clue for "it is not this
+/// character encoding".
 pub fn sample_line(sample: &[u8], encoding: TextEncoding) -> String {
     let body = match encoding.bom() {
         Some(bom) => sample.strip_prefix(bom).unwrap_or(sample),
@@ -444,7 +473,7 @@ mod tests {
         encoding_rs::EUC_JP.encode(text).0.into_owned()
     }
 
-    /// 日本語 Windows（ANSI = Shift_JIS）での判定。
+    /// Detection on Japanese Windows (ANSI = Shift_JIS).
     fn detect_ja(bytes: &[u8]) -> Detection {
         detect(bytes, TextEncoding::ShiftJis)
     }
@@ -485,24 +514,26 @@ mod tests {
         assert_eq!(d.line_ending, LineEnding::Crlf);
     }
 
-    /// EUC-JP は Shift_JIS として読めないときの次の候補。
+    /// The next candidate when EUC-JP cannot be read as Shift_JIS.
     #[test]
     fn eucjp_is_detected_when_sjis_fails() {
-        // EUC-JP で E0 FD になる文字。Shift_JIS では E0 が先行バイトだが、FD は後続バイトに
-        // なれない（多くの EUC-JP の並びは Shift_JIS の半角カナや 2 バイト文字としても読めてしまう）。
+        // A character that becomes E0 FD in EUC-JP. In Shift_JIS E0 is a lead byte, but FD cannot
+        // be a trail byte (most EUC-JP sequences can also be read as Shift_JIS half-width katakana
+        // or 2-byte characters).
         let bytes = eucjp("\u{74D4}");
         assert!(
             decode_strict(&bytes, TextEncoding::ShiftJis).is_err(),
-            "前提: この並びは Shift_JIS として読めない: {bytes:02X?}"
+            "Premise: this sequence cannot be read as Shift_JIS: {bytes:02X?}"
         );
         assert_eq!(detect_ja(&bytes).encoding, Some(TextEncoding::EucJp));
     }
 
-    /// 落ちる条件: ANSI を緩く（置き換えで）読んで「Shift_JIS」と判定する。
+    /// Condition to fail: reading ANSI loosely (with replacement) and detecting "Shift_JIS".
     #[test]
     fn invalid_in_ansi_and_eucjp_is_undetectable() {
-        // 0xFD は Shift_JIS では先行にも単独にもなれず、EUC-JP では後続が ASCII なので読めない
-        // （0x80 は WHATWG の Shift_JIS が U+0080 として読むので使えない）。
+        // 0xFD cannot be a lead or a single byte in Shift_JIS, and in EUC-JP the trail is ASCII so
+        // it cannot be read (0x80 cannot be used because the Shift_JIS of WHATWG reads it as
+        // U+0080).
         let bytes = [b'a', 0xFD, b'b'];
         assert_eq!(
             detect_ja(&bytes),
@@ -519,7 +550,7 @@ mod tests {
     #[test]
     fn iso2022jp_escape_is_detected() {
         let bytes = encoding_rs::ISO_2022_JP.encode("日本語").0.into_owned();
-        assert!(bytes.is_ascii(), "前提: ISO-2022-JP は 7 ビット");
+        assert!(bytes.is_ascii(), "Premise: ISO-2022-JP is 7-bit");
         assert_eq!(detect_ja(&bytes).encoding, Some(TextEncoding::Iso2022Jp));
     }
 
@@ -561,7 +592,7 @@ mod tests {
         ));
     }
 
-    /// 落ちる条件: encoding_rs の既定どおり `&#…;` に置き換えて書く。
+    /// Condition to fail: writing by replacing with `&#…;` as the default of encoding_rs does.
     #[test]
     fn sjis_unmappable_is_an_error_not_entities() {
         let result = encode_strict("あ😀い", TargetEncoding::ShiftJis);
@@ -574,8 +605,9 @@ mod tests {
         );
     }
 
-    /// 落ちる条件: `had_unmappable` だけを見て、WHATWG の符号化器が黙って別の字へ写す文字
-    /// （¥ → `\`、‾ → `~`、− → －）を成功として書く。
+    /// Condition to fail: looking only at `had_unmappable` and writing as a success the characters
+    /// that the encoder of WHATWG silently maps to a different character (`¥` → `\`, `‾` → `~`, `−`
+    /// → `－` (U+FF0D)).
     #[test]
     fn sjis_silent_substitutions_are_unmappable() {
         for ch in ['\u{00A5}', '\u{203E}', '\u{2212}'] {
@@ -639,11 +671,12 @@ mod tests {
         );
     }
 
-    /// 落ちる条件: 同じ文字コードへの「変換」で、往復の写りが違う文字（NEC 選定 IBM 拡張）を
-    /// 書き換える。
+    /// Condition to fail: in a "conversion" to the same character encoding, a character whose
+    /// round-trip mapping differs (an NEC-selected IBM extension) is rewritten.
     #[test]
     fn same_encoding_does_not_rewrite_duplicate_codes() {
-        // 0xEEEF は NEC 選定 IBM 拡張の「ⅰ」。WHATWG の符号化器は 0xFA40 を返す。
+        // 0xEEEF is `ⅰ` (small Roman numeral one) of the NEC-selected IBM extension. The encoder of
+        // WHATWG returns 0xFA40.
         let raw = vec![0xEE, 0xEF];
         assert_eq!(
             plan_conversion(
@@ -698,7 +731,8 @@ mod tests {
         );
     }
 
-    /// 落ちる条件: 指定された変換元で読めないのに U+FFFD を混ぜて書く。
+    /// Condition to fail: mixing in U+FFFD and writing when it cannot be read with the specified
+    /// source.
     #[test]
     fn forced_wrong_source_fails_strict_decode() {
         let raw = sjis("日本語");

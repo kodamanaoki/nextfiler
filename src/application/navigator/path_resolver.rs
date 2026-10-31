@@ -1,22 +1,23 @@
 use crate::domain::virtual_path::VirtualPath;
 use std::path::{Component, PathBuf};
 
-/// パス正規化ロジックを担当する。ステートレスな純粋関数として実装する。
+/// Handles path normalization. Implemented as stateless pure functions.
 pub struct PathResolver;
 
 impl PathResolver {
-    /// 入力パスを正規化する。
-    /// - `..` / `.` を解決する（`VirtualPath::normalize()` に委譲）
-    /// - ルート相対パス（`\` / `/` 始まり）は `base` のドライブレターを補完して解決する
+    /// Normalizes the input path.
+    /// - Resolves `..` / `.` (delegated to `VirtualPath::normalize()`)
+    /// - A root-relative path (starting with `\` / `/`) is resolved by filling in the drive letter
+    ///   of `base`
     pub fn normalize(base: &VirtualPath, input: VirtualPath) -> VirtualPath {
         let mut path = input.normalize();
 
-        // ルート相対パス（例: `\` → `C:\`）の解決
+        // Resolving a root-relative path (e.g. `\` → `C:\`)
         if let VirtualPath::Physical(p) = &path
             && p.is_relative()
             && (p.starts_with("\\") || p.starts_with("/"))
-            // サーバーだけの UNC（`\\server`）は std では相対扱いだが絶対の場所（#1489）。
-            // 連結すると `\\server\share\server` になる。
+            // A server-only UNC (`\\server`) is treated as relative by std but is an absolute
+            // location (#1489). Joining it would give `\\server\share\server`.
             && crate::domain::virtual_path::unc_server_root(p).is_none()
             && let VirtualPath::Physical(current_p) = base
             && let Some(Component::Prefix(prefix)) = current_p.components().next()
@@ -40,74 +41,74 @@ mod tests {
         VirtualPath::Physical(PathBuf::from(s))
     }
 
-    // #1489: サーバーだけの UNC は現在地の UNC 接頭辞に連結されない
+    // #1489: a server-only UNC is not joined onto the UNC prefix of the current location
     #[test]
     fn normalize_bare_server_is_not_root_relative() {
         let result = PathResolver::normalize(&phys(r"\\server\share"), phys(r"\\server"));
         assert_eq!(result, phys(r"\\server"));
-        // 通常のルート相対パスは従来どおり補完される。
+        // An ordinary root-relative path is still completed as before.
         let result = PathResolver::normalize(&phys(r"\\server\share"), phys(r"\foo"));
         assert_eq!(result, phys(r"\\server\share\foo"));
     }
 
-    // 基本的な `..` 解決
+    // Basic `..` resolution
     #[test]
     fn normalize_removes_parent_dir() {
         let result = PathResolver::normalize(&phys(r"C:\current"), phys(r"C:\foo\bar\.."));
         assert_eq!(result, phys(r"C:\foo"));
     }
 
-    // `..` の連続適用でルートを超えようとしてもルート（C:\）に留まる
+    // Even when repeated `..` tries to go past the root, it stays at the root (C:\)
     #[test]
     fn normalize_dotdot_cannot_exceed_root() {
-        // pop() は C:\ より上に行けないため、余分な .. は無視される
+        // pop() cannot go above C:\, so the extra `..` are ignored
         let result = PathResolver::normalize(&phys(r"C:\current"), phys(r"C:\foo\..\..\..\bar"));
         assert_eq!(result, phys(r"C:\bar"));
     }
 
-    // バックスラッシュ始まりのルート相対パスにドライブレターを補完する
+    // Fills in the drive letter for a root-relative path that starts with a backslash
     #[test]
     fn normalize_root_relative_backslash_prepends_drive() {
         let result = PathResolver::normalize(&phys(r"C:\current"), phys(r"\foo\bar"));
         assert_eq!(result, phys(r"C:\foo\bar"));
     }
 
-    // スラッシュ始まりのルート相対パスにもドライブレターを補完する
+    // Fills in the drive letter for a root-relative path that starts with a slash as well
     #[test]
     fn normalize_root_relative_slash_prepends_drive() {
         let result = PathResolver::normalize(&phys(r"C:\current"), phys(r"/foo/bar"));
         assert_eq!(result, phys(r"C:\foo\bar"));
     }
 
-    // ルート相対パスに `..` が含まれる場合も正規化される
+    // A root-relative path that contains `..` is normalized as well
     #[test]
     fn normalize_root_relative_with_dotdot() {
         let result = PathResolver::normalize(&phys(r"C:\current"), phys(r"\foo\..\bar"));
         assert_eq!(result, phys(r"C:\bar"));
     }
 
-    // 入力が既に別ドライブの絶対パスならドライブ補完しない
+    // If the input is already an absolute path on another drive, the drive is not filled in
     #[test]
     fn normalize_different_drive_unchanged() {
         let result = PathResolver::normalize(&phys(r"C:\current"), phys(r"D:\foo"));
         assert_eq!(result, phys(r"D:\foo"));
     }
 
-    // 空文字列の入力は空のまま
+    // An empty string input stays empty
     #[test]
     fn normalize_empty_input() {
         let result = PathResolver::normalize(&phys(r"C:\current"), phys(""));
         assert_eq!(result, phys(""));
     }
 
-    // ドライブルートのみ（C:\）はそのまま
+    // A bare drive root (C:\) is left as it is
     #[test]
     fn normalize_drive_root_only() {
         let result = PathResolver::normalize(&phys(r"C:\current"), phys(r"C:\"));
         assert_eq!(result, phys(r"C:\"));
     }
 
-    // UNCパスの `..` を正規化する（ドライブ補完は行わない）
+    // Normalizes `..` in a UNC path (the drive is not filled in)
     #[test]
     fn normalize_unc_path_resolves_dotdot() {
         let result =
@@ -115,51 +116,53 @@ mod tests {
         assert_eq!(result, phys(r"\\server\share\bar"));
     }
 
-    // UNCパスの `..` がサーバー共有より上に行こうとしても留まる
+    // Even when `..` in a UNC path tries to go above the server share, it stays there
     #[test]
     fn normalize_unc_dotdot_cannot_exceed_share_root() {
         let result = PathResolver::normalize(&phys(r"C:\current"), phys(r"\\server\share\..\.."));
         assert_eq!(result, phys(r"\\server\share"));
     }
 
-    /// **クエリ付きの OneDrive / SharePoint でも、ナビゲーション境界を越えて子が残る**
-    /// （#1795 / PR #1803 レビュー P2）。
+    /// **Even for OneDrive / SharePoint with a query, the child remains across the navigation
+    /// boundary** (#1795 / PR #1803 review P2).
     ///
-    /// `current.join(child)` は `Navigator::prepare_set_path()` → [`PathResolver::normalize`]
-    /// → `VirtualPath::normalize()` を必ず通る。#1795 以前はここで**子ごと消えていた**——
-    /// `join()` がクエリの後ろへ子を付けていたため、`url::Url` から見ると
-    /// `role=personal/a.txt` がまるごと**クエリの値**になり `path_segments()` に `a.txt` が
-    /// 現れなかった（実測: `…/My%20Work?role=personal` + `a.txt` → `…/My%20Work`＝**元居た
-    /// フォルダー自身**へ移動していた）。`join()` 単体のテストはこの境界を見ていないので、
-    /// ここで対にして縛る。
+    /// `current.join(child)` always goes through `Navigator::prepare_set_path()` →
+    /// [`PathResolver::normalize`] → `VirtualPath::normalize()`. Before #1795 the **child was
+    /// dropped entirely** here—— because `join()` appended the child after the query, so from
+    /// `url::Url`'s point of view the whole `role=personal/a.txt` became the **value of the query**
+    /// and `a.txt` did not appear in `path_segments()` (measurement: `…/My%20Work?role=personal` +
+    /// `a.txt` → `…/My%20Work`, that is, it moved to **the folder it was already in**). The test of
+    /// `join()` alone does not look at this boundary, so it is pinned here as a pair.
     ///
-    /// # クエリの行方が 2 通りに分かれるのは意図した非対称
+    /// # The query going two different ways is an intended asymmetry
     ///
-    /// - **共有リンク自身のトークンは残る。** `normalize()` に共有リンクのガードがあり、
-    ///   `?e=…` を持つ URL は素通しされる。Graph の `GET /shares/{id}` が URL 全体を base64
-    ///   したものを取る以上、ここで落とすとリンクを解決できなくなる（下の
-    ///   `normalize_treats_a_non_token_query_…` が縛る）。**その下へ `join` した値の話ではない**
-    ///   ——そちらは綴りが何であれ解決可能なロケーションにならない（#1808）。
-    /// - **非トークンのクエリ（`?role=` / `?x=`）は落ちる。** `normalize()` は「同じ場所か」の
-    ///   判定キー（#1712）で、`…/My Work?role=personal` と `…/My Work` は**同じ場所**。残すと
-    ///   同じフォルダーが 2 枚のタブに分かれ、履歴の重複排除も外れる。#1788（Dropbox）が
-    ///   「クエリは場所ではない」と結論したのと同じ判断。
+    /// - **The token of the sharing link itself remains.** `normalize()` has a sharing-link guard,
+    ///   and a URL with `?e=…` passes through untouched. Since Graph's `GET /shares/{id}` takes the
+    ///   whole URL base64-encoded, dropping it here would make the link unresolvable (the test
+    ///   `normalize_treats_a_non_token_query_…` below pins this). **This is not about a value
+    ///   `join`ed under it** ——that never becomes a resolvable location whatever its spelling
+    ///   (#1808).
+    /// - **A non-token query (`?role=` / `?x=`) is dropped.** `normalize()` is the judgment key for
+    ///   "is it the same place" (#1712), and `…/My Work?role=personal` and `…/My Work` are **the
+    ///   same place**. If kept, the same folder would be split across two tabs and the
+    ///   de-duplication of history would also fail. It is the same judgment that #1788 (Dropbox)
+    ///   reached: "a query is not a place".
     ///
-    /// つまり #1795 の不変条件——クエリは**最終セグメントの一部ではない**——は `file_name()` /
-    /// `join()` の話であって、`normalize()` がロケーション同一性のために非トークンのクエリを
-    /// 捨てることとは両立する。
+    /// So the invariant of #1795 — a query is **not part of the last segment** — concerns
+    /// `file_name()` / `join()`, and is compatible with `normalize()` discarding a non-token query
+    /// for the sake of location identity.
     ///
-    /// # 共有リンクはここで見ない
+    /// # Sharing links are not examined here
     ///
-    /// 共有リンクの下へ `join` した値は**そもそも解決可能なロケーションではない**（不透明な
-    /// 識別子であってパス URL ではない）ので、ナビゲーション後の綴りを「正しい」として固定
-    /// しない（PR #1803 レビュー P2、#1808）。現状の綴りとその含意は
-    /// `joining_under_a_sharing_link_does_not_produce_a_resolvable_location`
-    /// （`virtual_path/tests.rs`）が持つ。
+    /// A value `join`ed under a sharing link is **not a resolvable location in the first place**
+    /// (it is an opaque identifier, not a path URL), so the spelling after navigation is not fixed
+    /// as "correct" (PR #1803 review P2, #1808). The current spelling and its implications are held
+    /// by `joining_under_a_sharing_link_does_not_produce_a_resolvable_location`
+    /// (`virtual_path/tests.rs`).
     #[test]
     fn navigation_keeps_the_child_of_a_query_bearing_cloud_url() {
         for (base_url, navigated_url) in [
-            // 非トークンのクエリ: 子は残り、クエリは同一性のために落ちる。
+            // A non-token query: the child remains and the query is dropped for identity.
             (
                 "https://contoso-my.sharepoint.com/personal/u/Documents/My%20Work?role=personal",
                 "https://contoso-my.sharepoint.com/personal/u/Documents/My%20Work/a.txt",
@@ -175,26 +178,26 @@ mod tests {
         ] {
             let base = VirtualPath::from_string(base_url);
             let navigated =
-                PathResolver::normalize(&base, base.join("a.txt").expect("配下を持つ場所"));
+                PathResolver::normalize(&base, base.join("a.txt").expect("has children"));
             assert_eq!(
                 navigated.to_canonical_url(),
                 navigated_url,
-                "ナビゲーション後の URL: {base_url}"
+                "the URL after navigation: {base_url}"
             );
-            // 子そのものが残っていること。URL 比較だけだと、末尾が別の綴りへ化けても
-            // 期待値を書き換えれば通ってしまう。
+            // That the child itself remains. With a URL comparison alone, even if the tail turned
+            // into another spelling, rewriting the expectation would make it pass.
             assert_eq!(
                 navigated.file_name().as_deref(),
                 Some("a.txt"),
-                "子の名前: {base_url}"
+                "the child's name: {base_url}"
             );
         }
     }
 
-    /// 上のテストの非対称を**同一性の側から**縛る（#1712 / #1795）。
+    /// Pins the asymmetry of the test above **from the identity side** (#1712 / #1795).
     ///
-    /// `normalize()` が非トークンのクエリを落とすのは意図であって取りこぼしではない。ここを
-    /// 「クエリも保持する」へ変えると、この 2 つの `assert` が同時に壊れる。
+    /// `normalize()` dropping a non-token query is intended, not an oversight. If this is
+    /// changed to "keep the query too", these two `assert`s break at the same time.
     #[test]
     fn normalize_treats_a_non_token_query_as_the_same_location_but_a_sharing_token_as_a_different_one()
      {
@@ -207,10 +210,11 @@ mod tests {
         assert_eq!(
             with_query.normalize(),
             bare.normalize(),
-            "`?role=` は表示切り替えであって場所ではない＝タブは合流する（#1712）"
+            "`?role=` is a view switch, not a place = the tabs merge (#1712)"
         );
 
-        // 共有リンクはトークンが場所の一部。落とすと別のリンクと区別が付かなくなる。
+        // For a sharing link the token is part of the location. If dropped, it can no longer be
+        // told apart from another link.
         let link =
             VirtualPath::from_string("https://contoso.sharepoint.com/:f:/s/Team/Ec12345?e=abcd");
         let link_without_token =
@@ -218,7 +222,7 @@ mod tests {
         assert_ne!(
             link.normalize(),
             link_without_token.normalize(),
-            "共有リンクのトークンは同一性の一部"
+            "the sharing link's token is part of the identity"
         );
     }
 }

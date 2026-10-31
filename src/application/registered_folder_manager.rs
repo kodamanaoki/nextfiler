@@ -4,23 +4,24 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::application::location_alias::is_valid_alias;
 use crate::domain::config::RegisteredFolder;
 
-/// [`RegisteredFolderManager::set_alias`] が受け付けなかった理由。
+/// The reason [`RegisteredFolderManager::set_alias`] did not accept it.
 #[derive(Debug, PartialEq, Eq)]
 pub enum AliasRejection {
-    /// エイリアスとして使えない綴り（[`is_valid_alias`] が偽）。
+    /// A spelling that cannot be used as an alias ([`is_valid_alias`] is false).
     Invalid,
-    /// 別の行が大文字小文字を無視して同じエイリアスを持っている。
+    /// Another row has the same alias, ignoring case.
     Duplicate,
 }
 
-/// 前後の空白を落とし、空なら解除（`None`）にする。
+/// Trims leading and trailing whitespace, and if empty clears it (`None`).
 fn normalized_alias(alias: Option<String>) -> Option<String> {
     alias
         .map(|a| a.trim().to_string())
         .filter(|a| !a.is_empty())
 }
 
-/// `index` 行へ `alias` を付けてよいか。綴りの規則と、大文字小文字を無視した他の行との重複。
+/// Whether `alias` may be given to row `index`. The spelling rules, and duplication with other rows
+/// ignoring case.
 fn check_alias(
     folders: &[RegisteredFolder],
     index: usize,
@@ -48,12 +49,14 @@ fn check_alias(
 pub struct RegisteredFolderManager {
     folders: Mutex<Vec<RegisteredFolder>>,
     registered_cursor: Mutex<usize>,
-    /// 一覧の世代（#1431）。中身が実際に変わった変更でだけ進む。常設バーはこれを控えておき、
-    /// 食い違ったときだけ作り直す。ドロップの宛先も登録の index と一緒にこの値を運び、
-    /// ドラッグ中に一覧が変わったら（index が別のフォルダーを指しうるので）拒否する。
+    /// The generation of the list (#1431). It advances only on a change that actually changed the
+    /// contents. The permanent bar keeps this and rebuilds only when it differs. A drop destination
+    /// also carries this value together with the bookmark's index, and rejects the drop if the list
+    /// changed during the drag (because the index may point to a different folder).
     ///
-    /// 進めるのは `folders` のロックを握ったまま——[`Self::snapshot`] が一覧と世代を同じロックの
-    /// 下で読むので、「新しい一覧に古い世代」の組は作られない。
+    /// It is advanced while still holding the lock on `folders` — [`Self::snapshot`] reads the list
+    /// and the generation under the same lock, so the pair "a new list with an old generation" is
+    /// never made.
     generation: AtomicU64,
 }
 
@@ -72,23 +75,23 @@ impl RegisteredFolderManager {
         }
     }
 
-    /// 一覧の世代（#1431）。中身が変わるたびに進む。
+    /// The generation of the list (#1431). It advances every time the contents change.
     pub fn generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
     }
 
-    /// 一覧と世代を同じロックの下で読む（#1431）。
+    /// Reads the list and the generation under the same lock (#1431).
     pub fn snapshot(&self) -> (u64, Vec<RegisteredFolder>) {
         let folders = self.folders.lock().unwrap_or_else(|e| e.into_inner());
         (self.generation.load(Ordering::Acquire), folders.clone())
     }
 
-    /// 中身が変わったことを記録する。`folders` のロックを握った区間から呼ぶ。
+    /// Records that the contents changed. Called from a section that holds the lock on `folders`.
     fn bump(&self) {
         self.generation.fetch_add(1, Ordering::AcqRel);
     }
 
-    /// 登録フォルダーを追加する。同一パスが既にある場合は追加しない。
+    /// Adds a bookmark. If the same path already exists, it is not added.
     pub fn add(&self, path: String) {
         let mut folders = self.folders.lock().unwrap_or_else(|e| e.into_inner());
         if !folders.iter().any(|f| f.path == path) {
@@ -97,7 +100,7 @@ impl RegisteredFolderManager {
         }
     }
 
-    /// 表示名付きで登録フォルダーを追加する。同一パスが既にある場合は追加しない。
+    /// Adds a bookmark with a display name. If the same path already exists, it is not added.
     pub fn add_with_label(&self, path: String, label: Option<String>) {
         let mut folders = self.folders.lock().unwrap_or_else(|e| e.into_inner());
         if !folders.iter().any(|f| f.path == path) {
@@ -108,7 +111,7 @@ impl RegisteredFolderManager {
         }
     }
 
-    /// 登録フォルダーの一覧を返す。
+    /// Returns the list of bookmarks.
     pub fn get(&self) -> Vec<RegisteredFolder> {
         self.folders
             .lock()
@@ -116,7 +119,7 @@ impl RegisteredFolderManager {
             .clone()
     }
 
-    /// 指定パスの登録フォルダーを削除する。存在しない場合は何もしない。
+    /// Deletes the bookmark of the given path. If it does not exist, nothing happens.
     pub fn remove(&self, path: &str) {
         let mut folders = self.folders.lock().unwrap_or_else(|e| e.into_inner());
         let before = folders.len();
@@ -126,8 +129,8 @@ impl RegisteredFolderManager {
         }
     }
 
-    /// 指定パスの登録フォルダーのラベルを設定する。None を渡すとラベルをクリアする。
-    /// パスが見つからない場合は何もしない。
+    /// Sets the label of the bookmark of the given path. Passing None clears the label.
+    /// If the path is not found, nothing happens.
     pub fn rename(&self, path: &str, label: Option<String>) {
         let mut folders = self.folders.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(folder) = folders.iter_mut().find(|f| f.path == path)
@@ -138,8 +141,8 @@ impl RegisteredFolderManager {
         }
     }
 
-    /// 指定インデックスの登録フォルダーの「階層メニューで展開」フラグ（#1359）を設定する。
-    /// 範囲外なら何もせず false を返す。成功で true。
+    /// Sets the "Expand as cascading menu" flag (#1359) of the bookmark at the given index.
+    /// If out of range, does nothing and returns false. true on success.
     pub fn set_cascade(&self, index: usize, cascade: bool) -> bool {
         let mut folders = self.folders.lock().unwrap_or_else(|e| e.into_inner());
         match folders.get_mut(index) {
@@ -154,12 +157,13 @@ impl RegisteredFolderManager {
         }
     }
 
-    /// 指定インデックスのエイリアス（#1461）を設定する。`None`（または前後の空白を落とすと
-    /// 空になる文字列）で解除。範囲外は何もせず `Ok(())`。
+    /// Sets the alias (#1461) at the given index. `None` (or a string that becomes empty after
+    /// trimming whitespace) clears it. If out of range, does nothing and returns `Ok(())`.
     ///
-    /// 大文字小文字を無視して他の行と重複する名前は拒否する（`/名前` は先頭の一致を
-    /// 取るため、重複を許すと後ろの行が黙って到達不能になる）。内蔵フォルダー名と同じ名前は
-    /// 許可する——ユーザー定義が内蔵より優先されるので、それが上書きの手段になる。
+    /// A name that duplicates another row ignoring case is rejected (`/name` takes the first match,
+    /// so allowing a duplicate would silently make the later row unreachable). The same name as a
+    /// built-in folder name is allowed — a user-defined one takes priority over a built-in one, so
+    /// that becomes the way to override.
     pub fn set_alias(&self, index: usize, alias: Option<String>) -> Result<(), AliasRejection> {
         let mut folders = self.folders.lock().unwrap_or_else(|e| e.into_inner());
         if index >= folders.len() {
@@ -174,8 +178,9 @@ impl RegisteredFolderManager {
         Ok(())
     }
 
-    /// [`Self::set_alias`] が受け付けるかだけを調べる（保存しない）。設定欄の打鍵中の検証に使う
-    /// ——打ちかけの綴り（`my docs` を打つ途中の `my`）を保存しないため。
+    /// Only checks whether [`Self::set_alias`] would accept it (does not save). Used for validation
+    /// while typing in the settings field — so that a half-typed spelling (the `my` partway through
+    /// typing `my docs`) is not saved.
     pub fn check_alias(&self, index: usize, alias: Option<String>) -> Result<(), AliasRejection> {
         let folders = self.folders.lock().unwrap_or_else(|e| e.into_inner());
         if index >= folders.len() {
@@ -184,11 +189,12 @@ impl RegisteredFolderManager {
         check_alias(&folders, index, normalized_alias(alias).as_deref())
     }
 
-    /// 設定から状態を読み込む。既存の内容を置き換える。
+    /// Loads the state from settings. Replaces the existing contents.
     ///
-    /// エイリアス（#1461）は [`Self::set_alias`] と同じ規則で読み直す。手で編集した設定ファイルの
-    /// 前後の空白は落とし、使えない綴り・先の行と重複する名前は捨てる（`None`）——残すと一致しない
-    /// 名前や到達不能な行が黙って残り、一覧に `  /` だけが出る。
+    /// Aliases (#1461) are re-read by the same rules as [`Self::set_alias`]. Leading and trailing
+    /// whitespace in a hand-edited settings file is trimmed, and spellings that cannot be used and
+    /// names that duplicate an earlier row are discarded (`None`) — if kept, a name that never
+    /// matches and an unreachable row would silently remain, and only `  /` would show in the list.
     pub fn load_state(&self, folders: &[RegisteredFolder]) {
         let mut guard = self.folders.lock().unwrap_or_else(|e| e.into_inner());
         guard.clear();
@@ -199,7 +205,7 @@ impl RegisteredFolderManager {
             match check_alias(&guard, index, alias.as_deref()) {
                 Ok(()) => folder.alias = alias,
                 Err(rejection) => log::warn!(
-                    "登録フォルダー {} のエイリアス {:?} を無視します（{:?}）",
+                    "Ignoring the alias of bookmark {}: {:?} ({:?})",
                     folder.path,
                     alias,
                     rejection
@@ -207,12 +213,14 @@ impl RegisteredFolderManager {
             }
             guard.push(folder);
         }
-        // 読み直しは差分を取らずに必ず進める（設定のインポート・クラウド接続の保存が通る。
-        // 頻度が低く、同じ内容でも作り直しが 1 回増えるだけ）。
+        // A re-read always advances the generation without taking a diff (this lets settings import
+        // and saving a cloud connection through. It is infrequent, and even with the same contents
+        // it only adds one rebuild).
         self.bump();
     }
 
-    /// カーソルを1つ進め、対応するフォルダーのパスを返す。末尾で先頭に戻る循環。登録0件は None。
+    /// Advances the cursor by one and returns the path of the corresponding folder. A cycle that
+    /// returns to the start at the end. None if there are 0 registrations.
     pub fn next_registered(&self) -> Option<String> {
         let folders = self.folders.lock().unwrap_or_else(|e| e.into_inner());
         if folders.is_empty() {
@@ -226,7 +234,8 @@ impl RegisteredFolderManager {
         Some(folders[*cursor].path.clone())
     }
 
-    /// カーソルを1つ戻し、対応するフォルダーのパスを返す。先頭で末尾に戻る循環。登録0件は None。
+    /// Moves the cursor back by one and returns the path of the corresponding folder. A cycle that
+    /// returns to the end at the start. None if there are 0 registrations.
     pub fn prev_registered(&self) -> Option<String> {
         let folders = self.folders.lock().unwrap_or_else(|e| e.into_inner());
         if folders.is_empty() {
@@ -240,7 +249,7 @@ impl RegisteredFolderManager {
         Some(folders[*cursor].path.clone())
     }
 
-    /// 指定インデックスの要素を1つ前に移動する。0番目では何もしない。
+    /// Moves the element at the given index one place earlier. Does nothing at position 0.
     pub fn move_up(&self, index: usize) {
         if index == 0 {
             return;
@@ -252,7 +261,7 @@ impl RegisteredFolderManager {
         }
     }
 
-    /// 指定インデックスの要素を1つ後ろに移動する。末尾では何もしない。
+    /// Moves the element at the given index one place later. Does nothing at the end.
     pub fn move_down(&self, index: usize) {
         let mut folders = self.folders.lock().unwrap_or_else(|e| e.into_inner());
         if index + 1 < folders.len() {
@@ -261,7 +270,7 @@ impl RegisteredFolderManager {
         }
     }
 
-    /// 現在の状態を Vec<RegisteredFolder> として返す（設定保存用）。
+    /// Returns the current state as a Vec<RegisteredFolder> (for saving settings).
     pub fn to_vec(&self) -> Vec<RegisteredFolder> {
         self.folders
             .lock()
@@ -274,14 +283,15 @@ impl RegisteredFolderManager {
 mod tests {
     use super::*;
 
-    /// 中身を変える操作はどれも世代を進める（#1431。進めない操作があると常設バーが追随しない）。
+    /// Every operation that changes the contents advances the generation (#1431. If an operation
+    /// did not advance it, the permanent bar would not follow).
     #[test]
     fn every_mutation_bumps_generation() {
         let m = RegisteredFolderManager::new();
         let mut last = m.generation();
         let mut step = |name: &str, m: &RegisteredFolderManager| {
             let now = m.generation();
-            assert!(now > last, "{name} が世代を進めない");
+            assert!(now > last, "{name} does not advance the generation");
             last = now;
         };
         m.add("C:\\A".into());
@@ -304,7 +314,7 @@ mod tests {
         step("load_state", &m);
     }
 
-    /// 何も変えない呼び出しは世代を進めない（無駄な作り直しをしない）。
+    /// A call that changes nothing does not advance the generation (no needless rebuild).
     #[test]
     fn noop_mutation_keeps_generation() {
         let m = RegisteredFolderManager::new();
@@ -343,12 +353,13 @@ mod tests {
             Err(AliasRejection::Duplicate)
         );
         assert_eq!(manager.get()[1].alias, None);
-        // 自分自身への再設定は重複ではない。内蔵名と同じ名前も許可。
+        // Re-setting onto itself is not a duplicate. The same name as a built-in name is also
+        // allowed.
         assert_eq!(manager.set_alias(0, Some("PROJ".into())), Ok(()));
         assert_eq!(manager.set_alias(1, Some("downloads".into())), Ok(()));
     }
 
-    /// 打鍵中の検証は保存しない。
+    /// Validation while typing does not save.
     #[test]
     fn check_alias_does_not_store() {
         let manager = RegisteredFolderManager::new();
@@ -361,7 +372,8 @@ mod tests {
         );
     }
 
-    /// 設定ファイルから読んだエイリアスも同じ規則で整える（空白は落とし、無効と重複は捨てる）。
+    /// An alias read from the settings file is also tidied by the same rules (whitespace is
+    /// trimmed, and invalid ones and duplicates are discarded).
     #[test]
     fn load_state_sanitizes_aliases() {
         let folder = |path: &str, alias: &str| {
@@ -411,7 +423,7 @@ mod tests {
         assert!(manager.set_cascade(1, false));
         assert!(manager.get().iter().all(|f| !f.cascade));
 
-        // 範囲外は false を返し、何も変わらない。
+        // Out of range returns false, and nothing changes.
         assert!(!manager.set_cascade(3, true));
         assert!(manager.get().iter().all(|f| !f.cascade));
     }
@@ -536,7 +548,7 @@ mod tests {
     }
 
     // ─────────────────────────────────────────────────────────────────────
-    // move_up / move_down テスト
+    // move_up / move_down tests
     // ─────────────────────────────────────────────────────────────────────
 
     #[test]
@@ -616,7 +628,7 @@ mod tests {
     }
 
     // ─────────────────────────────────────────────────────────────────────
-    // next_registered / prev_registered テスト
+    // next_registered / prev_registered tests
     // ─────────────────────────────────────────────────────────────────────
 
     #[test]
@@ -659,13 +671,13 @@ mod tests {
 
     #[test]
     fn test_next_then_prev_returns_to_origin() {
-        // next でカーソルを進め、prev で元の位置に戻ることを確認する
+        // Confirm that next advances the cursor and prev returns it to the original position
         let manager = RegisteredFolderManager::new();
         manager.add("C:\\a".to_string());
         manager.add("C:\\b".to_string());
         manager.add("C:\\c".to_string());
 
-        // 初期カーソルは 0 (C:\\a)
+        // The initial cursor is 0 (C:\\a)
         assert_eq!(manager.next_registered(), Some("C:\\b".to_string())); // cursor → 1
         assert_eq!(manager.prev_registered(), Some("C:\\a".to_string())); // cursor → 0
     }
@@ -689,8 +701,8 @@ mod tests {
     }
 
     // ─────────────────────────────────────────────────────────────────────
-    // VirtualPath 往復テスト
-    // load_state → to_vec → VirtualPath::from_string で正しく復元できることを確認する
+    // VirtualPath round-trip test
+    // Confirm that load_state → to_vec → VirtualPath::from_string restores correctly
     // ─────────────────────────────────────────────────────────────────────
 
     #[test]
@@ -729,7 +741,7 @@ mod tests {
 
     #[test]
     fn test_load_state_roundtrip_mixed_paths() {
-        // ローカル・SharePoint・OneDrive が混在しても全て正しく復元される
+        // Even when local, SharePoint and OneDrive are mixed, all are restored correctly
         use crate::domain::virtual_path::VirtualPath;
         let local = "C:\\Users\\foo\\Documents";
         let sp = "https://contoso.sharepoint.com/sites/Team/Shared%20Documents";

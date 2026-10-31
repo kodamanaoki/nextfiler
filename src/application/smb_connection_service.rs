@@ -6,14 +6,15 @@ use crate::infrastructure::smb_filesystem::SmbConnectionManager;
 use std::collections::HashSet;
 use std::sync::{Mutex, OnceLock};
 
-/// SMB のスキーム名。
+/// The scheme name of SMB.
 const SMB_SCHEME: &str = "smb";
 
-/// SMB 接続ダイアログの結果。presentation 層のダイアログが入力を収集して本型を組み立て、
-/// `SmbConnectionService` へ渡す（application 層は presentation に依存しないため定義をこちらに置く）。
+/// The result of the SMB connection dialog. The dialog in the presentation layer collects the input
+/// and builds this type, and passes it to `SmbConnectionService` (the definition is placed here
+/// because the application layer does not depend on presentation).
 ///
-/// `credential` は SMB では常に [`Credential::UsernamePassword`]（資格情報なしなら `None`。匿名ではなく、
-/// ログオンセッションの既定の資格情報で接続する）。
+/// For SMB, `credential` is always [`Credential::UsernamePassword`] (`None` without credentials. It
+/// connects not anonymously but with the default credentials of the logon session).
 pub struct SmbConnectResult {
     pub server: String,
     pub share: String,
@@ -21,11 +22,13 @@ pub struct SmbConnectResult {
     pub save_credentials: bool,
 }
 
-/// SMB 接続の失敗が「資格情報を入れ直せば直りうる」認証系か。
+/// Whether an SMB connection failure is of the authentication kind that "can be fixed by entering
+/// the credentials again".
 ///
-/// `SmbAuthError`（ログオン失敗）と、アクセス拒否（Win32 5）が該当する。
-/// 67（ネットワーク名が見つからない）は含めない——新規接続では「共有名の誤り」だが、
-/// 保存済みの接続の［再接続］では共有の消失を意味し、資格情報の再入力では直らないため。
+/// `SmbAuthError` (logon failure) and access denied (Win32 5) fall under it. 67 (network name not
+/// found) is not included — for a new connection it is "a wrong share name", but for "Reconnect" of
+/// a saved connection it means the share has disappeared, and entering the credentials again does
+/// not fix it.
 pub fn is_smb_auth_failure(e: &AppError) -> bool {
     matches!(
         e,
@@ -37,21 +40,26 @@ pub fn is_smb_auth_failure(e: &AppError) -> bool {
     )
 }
 
-/// UNC の自動接続（アドレスバー / 移動先ダイアログ）が失敗したとき、通知でなく接続ダイアログへ
-/// 回す失敗か。接続ダイアログから送った入力の失敗でダイアログを開き直すかも、これで決める
-/// （`SmbConnectInitial::retry_after`。一覧の［新規］・［再接続］後の再入力を含む, #2503）。
-/// 広げても狭めても、自動接続と開き直しの両方が変わる。
+/// Whether a failure is one that, when the automatic connection of a UNC (address bar / destination
+/// dialog) fails, is routed not to a notification but to the connection dialog. This also decides
+/// whether to reopen the dialog after a failure of the input sent from the connection dialog
+/// (`SmbConnectInitial::retry_after`. Including the re-entry after "New Connection" and "Reconnect"
+/// in the list, #2503). Whether it is widened or narrowed, both the automatic connection and the
+/// reopening change.
 ///
-/// [`is_smb_auth_failure`] に、共有名不明（67）・`ERROR_NOT_AUTHENTICATED`（1244）・
-/// `ERROR_GEN_FAILURE`（31）を足したもの。
-/// 1244 は開発機の NAS が存在しない共有へ資格情報なしで返した値（#2491。他の条件で返るかは未実測）。
-/// 31 は、その 1244 のあと 1 分足らずのあいだ、同じサーバー名への資格情報なしの試行にサーバーへ
-/// 行かずに返った値（共有名が違っても 31。資格情報付きの試行はサーバーまで届いた, #2497）。31 は
-/// 汎用の失敗で他の原因でも返るが、ここは新規の接続先への自動接続とダイアログから送った入力だけなので、ダイアログへ回す。
-/// ただし 31 の期間中に直るのは資格情報を入れたときだけで、資格情報なしの［接続］は再び 31 になる。
-/// いずれも新規の接続先なので、ダイアログで共有名も資格情報も直せる。［再接続］の分岐
-/// （[`is_smb_auth_failure`]）には足さない——保存済みの接続先にとっては、観測した意味（共有の
-/// 消失・直前の失敗の残り）では資格情報の再入力で直らない。
+/// It is [`is_smb_auth_failure`] plus unknown share name (67), `ERROR_NOT_AUTHENTICATED` (1244),
+/// and `ERROR_GEN_FAILURE` (31). 1244 is the value the development machine's NAS returned without
+/// credentials for a share that does not exist (#2491. Whether it is returned under other
+/// conditions is unmeasured). 31 is the value returned, for about a minute after that 1244, to an
+/// attempt without credentials to the same server name, without going to the server (31 even with a
+/// different share name. An attempt with credentials reached the server, #2497). 31 is a generic
+/// failure and can be returned for other causes too, but here only automatic connections to new
+/// destinations and input sent from the dialog are covered, so it is routed to the dialog. However,
+/// during the period of 31, only entering credentials fixes it, and "Connect" without credentials
+/// becomes 31 again. Both are new destinations, so the dialog can fix both the share name and the
+/// credentials. It is not added to the branch of "Reconnect" ([`is_smb_auth_failure`]) — for a
+/// saved destination, in terms of the observed meaning (disappearance of the share / the remains of
+/// the immediately preceding failure), entering the credentials again does not fix it.
 pub fn needs_connect_dialog(e: &AppError) -> bool {
     is_smb_auth_failure(e)
         || matches!(
@@ -63,15 +71,17 @@ pub fn needs_connect_dialog(e: &AppError) -> bool {
         )
 }
 
-/// 保存済み資格情報そのものが弾かれた失敗か（自動接続で資格情報なしへ進み、以後その接続先へ
-/// 保存済みを送らない理由になる）。
+/// Whether the failure is that the saved credentials themselves were rejected (the automatic
+/// connection proceeds to no credentials, and from then on is the reason for not sending the saved
+/// ones to that destination).
 ///
-/// [`is_smb_auth_failure`] に、アカウント側の状態で弾かれる失敗を足したもの: アカウント制限（1327）・
-/// パスワード期限切れ（1330）・アカウント無効（1331）・アカウント期限切れ（1793）・ロックアウト（1909）。
-/// これらは `map_wnet_error` が `SmbAuthError` へ写さず `SmbConnectionError` のまま返す。
-/// [`is_smb_auth_failure`] 自体は広げない——あちらは［再接続］ボタンの分岐で、（[`needs_connect_dialog`]
-/// を通して）自動接続と接続ダイアログの開き直しの分類にも入る。期限切れ・ロックアウトはパスワードの
-/// 再入力では直らない。
+/// It is [`is_smb_auth_failure`] plus failures rejected by the state of the account: account
+/// restriction (1327), password expired (1330), account disabled (1331), account expired (1793),
+/// and lockout (1909). `map_wnet_error` does not map these to `SmbAuthError` and returns them as
+/// `SmbConnectionError`. [`is_smb_auth_failure`] itself is not widened — it is the branch of the
+/// "Reconnect" button and (through [`needs_connect_dialog`]) also enters the classification of the
+/// automatic connection and the reopening of the connection dialog. Expiry and lockout are not
+/// fixed by entering the password again.
 fn is_saved_credential_rejected(e: &AppError) -> bool {
     is_smb_auth_failure(e)
         || matches!(
@@ -83,8 +93,9 @@ fn is_saved_credential_rejected(e: &AppError) -> bool {
         )
 }
 
-/// 同じサーバーへ別の資格情報の接続が既にある（`ERROR_SESSION_CREDENTIAL_CONFLICT`, 1219）か。
-/// 保存済みが誤っている証拠ではないので、[`is_saved_credential_rejected`] とは分ける。
+/// Whether a connection with different credentials to the same server already exists
+/// (`ERROR_SESSION_CREDENTIAL_CONFLICT`, 1219). It is not evidence that the saved ones are wrong,
+/// so it is kept separate from [`is_saved_credential_rejected`].
 fn is_session_credential_conflict(e: &AppError) -> bool {
     matches!(
         e,
@@ -95,17 +106,19 @@ fn is_session_credential_conflict(e: &AppError) -> bool {
     )
 }
 
-/// 自動接続で保存済み資格情報が弾かれた接続先（[`endpoint_key`]）。プロセス内だけの記録。
+/// The destination ([`endpoint_key`]) whose saved credentials were rejected in an automatic
+/// connection. A record within the process only.
 ///
-/// 弾かれた保存済みを UNC を開くたびに送り直すと、誤ったパスワードの試行が積み上がり、ドメインの
-/// ロックアウトを誘発しうる（保存した username がログオンユーザーと同じ構成はありふれている）。
-/// 利用者が接続ダイアログで入れ直す（[`SmbConnectionService::add`]）か、［再接続］が通ったら外す。
+/// If the rejected saved ones were resent every time a UNC is opened, attempts with a wrong
+/// password would pile up and could trigger a domain lockout (a configuration where the saved
+/// username is the same as the logon user is common). It is removed when the user enters them again
+/// in the connection dialog ([`SmbConnectionService::add`]) or "Reconnect" succeeds.
 fn rejected_saved() -> &'static Mutex<HashSet<String>> {
     static REJECTED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
     REJECTED.get_or_init(Default::default)
 }
 
-/// [`rejected_saved`] のキー。サーバー名・共有名は大小文字を区別しない。
+/// The key of [`rejected_saved`]. Server names and share names are case-insensitive.
 fn endpoint_key(server: &str, share: &str) -> String {
     format!(r"{}\{}", server.to_lowercase(), share.to_lowercase())
 }
@@ -116,7 +129,7 @@ fn forget_rejected_saved(server: &str, share: &str) {
     }
 }
 
-/// `server` / `share` から SMB の接続プロファイル（キー導出用）を組み立てる。
+/// Builds an SMB connection profile (for key derivation) from `server` / `share`.
 fn smb_endpoint_profile(server: &str, share: &str) -> ConnectionProfile {
     ConnectionProfile {
         scheme: SMB_SCHEME.to_string(),
@@ -130,12 +143,13 @@ fn smb_endpoint_profile(server: &str, share: &str) -> ConnectionProfile {
     }
 }
 
-/// プロファイルが指定の `server` / `share` を指すか。
+/// Whether the profile points to the specified `server` / `share`.
 fn matches_endpoint(profile: &ConnectionProfile, server: &str, share: &str) -> bool {
     profile.host == server && profile.path.as_deref() == Some(share)
 }
 
-/// [`matches_endpoint`] の大小文字を区別しない版（SMB のサーバー名・共有名は大小文字を区別しない）。
+/// The case-insensitive version of [`matches_endpoint`] (SMB server names and share names are
+/// case-insensitive).
 fn matches_endpoint_ignore_case(profile: &ConnectionProfile, server: &str, share: &str) -> bool {
     profile.host.to_lowercase() == server.to_lowercase()
         && profile
@@ -144,7 +158,7 @@ fn matches_endpoint_ignore_case(profile: &ConnectionProfile, server: &str, share
             .is_some_and(|p| p.to_lowercase() == share.to_lowercase())
 }
 
-/// 接続結果から永続化する接続プロファイルを組み立てる。
+/// Builds the connection profile to persist from a connection result.
 fn build_profile(result: &SmbConnectResult) -> ConnectionProfile {
     let (username, domain) = match &result.credential {
         Some(Credential::UsernamePassword {
@@ -164,7 +178,7 @@ fn build_profile(result: &SmbConnectResult) -> ConnectionProfile {
     }
 }
 
-// ── 依存性注入用 trait ────────────────────────────────────────────────────────
+// -- Traits for dependency injection ------------------------------------------------
 
 pub(crate) trait SmbStore {
     fn load_all(&self) -> Vec<ConnectionProfile>;
@@ -188,7 +202,7 @@ pub(crate) trait SmbDriver {
     fn disconnect(&self, server: &str, share: &str) -> Result<(), AppError>;
 }
 
-// ── 本番実装 ──────────────────────────────────────────────────────────────────
+// -- Production implementation ----------------------------------------------------------
 
 #[derive(Default)]
 struct RealSmbStore {
@@ -233,43 +247,49 @@ impl SmbDriver for RealSmbDriver {
     }
 }
 
-// ── ユースケース ──────────────────────────────────────────────────────────────
+// -- Use cases ------------------------------------------------------------
 
-/// 接続済み SMB 共有の管理ユースケース。
+/// A use case for managing connected SMB shares.
 pub struct SmbConnectionService;
 
 impl SmbConnectionService {
-    /// 接続成功後に設定を永続化する。
-    /// `save_credentials` が true の場合のみ資格情報も DPAPI で保存する。
-    /// 保存しない場合（「保存しない」または資格情報なし）は、同じ接続先の古い保存済み資格情報を削除する。
+    /// Persists the settings after a successful connection. Credentials are also saved with DPAPI
+    /// only when `save_credentials` is true. When they are not saved ("Save credentials" unchecked,
+    /// or no credentials), the old saved credentials of the same destination are deleted.
     pub fn add(result: &SmbConnectResult) -> Result<(), AppError> {
         forget_rejected_saved(&result.server, &result.share);
         Self::add_impl(&RealSmbStore::default(), result)
     }
 
-    /// 資格情報なしの自動接続（UNC を開いたときの `ensure_smb_connected`）の成功を記録する。
+    /// Records the success of an automatic connection without credentials (`ensure_smb_connected`
+    /// when a UNC is opened).
     ///
-    /// [`add`](Self::add) と違い、**同じ接続先のプロファイルが既にあれば何もしない**。利用者は
-    /// UNC を開いただけで資格情報について何も宣言しておらず、既存の username と保存済み資格情報を
-    /// 上書き・削除してはならない（OS 側に残った接続やログオン資格情報で資格情報なしの connect が通ると、
-    /// 保存したパスワードが消えて次の［再接続］が失敗する, #2480）。
+    /// Unlike [`add`](Self::add), **it does nothing if a profile for the same destination already
+    /// exists**. The user only opened a UNC and declared nothing about credentials, so the existing
+    /// username and saved credentials must not be overwritten or deleted (if a connect without
+    /// credentials passes through a connection or logon credentials left on the OS side, the saved
+    /// password disappears and the next "Reconnect" fails, #2480).
     pub fn remember_auto_connected(server: &str, share: &str) -> Result<(), AppError> {
         Self::remember_auto_connected_impl(&RealSmbStore::default(), server, share)
     }
 
-    /// UNC を開いたときの自動接続（アドレスバー / 移動先ダイアログの `ensure_smb_connected`, #2478）。
+    /// Automatic connection when a UNC is opened (`ensure_smb_connected` of the address bar /
+    /// destination dialog, #2478).
     ///
-    /// 保存済み（DPAPI）の資格情報があれば先にそれで接続する。保存済みが弾かれた失敗
-    /// （[`is_saved_credential_rejected`]）と `ERROR_SESSION_CREDENTIAL_CONFLICT (1219)` では資格情報なしの
-    /// 接続へ進む——資格情報なしの `WNetAddConnection2W` はログオン中の資格情報・OS に残った同じサーバーへの
-    /// 接続で通ることがあり、保存済みを先に試したことで従来通っていた共有が開けなくなってはならない。
-    /// それ以外の失敗（共有名の誤り・到達不能など）は資格情報を替えても直らないので、2 回目を試さずに返す
-    /// （UI スレッドの待ちを倍にしない）。
+    /// If there are saved (DPAPI) credentials, it connects with them first. On a failure where the
+    /// saved ones were rejected ([`is_saved_credential_rejected`]) and on
+    /// `ERROR_SESSION_CREDENTIAL_CONFLICT (1219)`, it proceeds to a connection without credentials
+    /// — `WNetAddConnection2W` without credentials can succeed through the logged-on credentials or
+    /// an existing connection to the same server left on the OS, and trying the saved ones first
+    /// must not make a share that used to open unopenable. Other failures (a wrong share name,
+    /// unreachable, etc.) are not fixed by changing credentials, so they are returned without
+    /// trying a second time (so the wait of the UI thread is not doubled).
     ///
-    /// 弾かれた保存済みは、このプロセスではその接続先へ二度と送らない（[`rejected_saved`]）。
+    /// The rejected saved ones are never sent to that destination again in this process
+    /// ([`rejected_saved`]).
     ///
-    /// 成功したら [`remember_auto_connected`](Self::remember_auto_connected) で記録する（既存の
-    /// プロファイルがあれば何もしない）。
+    /// On success it records with [`remember_auto_connected`](Self::remember_auto_connected) (it
+    /// does nothing if a profile already exists).
     pub fn auto_connect(server: &str, share: &str) -> Result<(), AppError> {
         Self::auto_connect_impl(
             &RealSmbStore::default(),
@@ -280,39 +300,42 @@ impl SmbConnectionService {
         )
     }
 
-    /// 接続先に保存済みの資格情報があるか（再入力ダイアログの「保存する」の初期値）。
+    /// Whether the destination has saved credentials (the initial value of "Save credentials" in
+    /// the re-entry dialog).
     pub fn has_saved_credential(server: &str, share: &str) -> bool {
         Self::has_saved_credential_impl(&RealSmbStore::default(), server, share)
     }
 
-    /// 接続を切断し、設定と資格情報を削除する。
+    /// Disconnects and deletes the settings and credentials.
     pub fn remove(server: &str, share: &str) -> Result<(), AppError> {
         Self::remove_impl(&RealSmbStore::default(), &RealSmbDriver, server, share)
     }
 
-    /// 保存済み認証情報を使って再接続を試みる。
-    /// 認証情報が保存されていない場合、プロファイルに username があれば username + 空パスワード
-    /// （パスワードを使わない）で、無ければ資格情報を渡さず（ログオンセッションの既定の資格情報で）接続を試みる。
+    /// Tries to reconnect using the saved credentials. If no credentials are saved, it tries to
+    /// connect with username + an empty password (not using a password) if the profile has a
+    /// username, and otherwise without passing credentials (with the default credentials of the
+    /// logon session).
     pub fn reconnect(server: &str, share: &str) -> Result<(), AppError> {
         let result = Self::reconnect_impl(&RealSmbStore::default(), &RealSmbDriver, server, share);
         if result.is_ok() {
-            // 保存済みで通ったなら、自動接続で弾かれた記録は古い（外で入れ直した後など）。
+            // If it passed with the saved ones, the record of being rejected in an automatic
+            // connection is old (e.g. after re-entering elsewhere).
             forget_rejected_saved(server, share);
         }
         result
     }
 
-    /// 保存済み接続プロファイルの一覧を返す。
+    /// Returns the list of saved connection profiles.
     pub fn list() -> Vec<ConnectionProfile> {
         SmbConnectionRepository::new().load_all()
     }
 
-    /// 指定した共有への接続が確立済みかを返す。
+    /// Returns whether the connection to the specified share is established.
     pub fn is_connected(server: &str, share: &str) -> bool {
         SmbConnectionManager::is_connected(server, share)
     }
 
-    // ── 内部実装（テスト可能） ────────────────────────────────────────────────
+    // -- Internal implementation (testable) ----------------------------------------------
 
     pub(crate) fn add_impl(
         store: &dyn SmbStore,
@@ -321,7 +344,7 @@ impl SmbConnectionService {
         let new_profile = build_profile(result);
 
         let mut profiles = store.load_all();
-        // 同一接続先の重複エントリを上書き
+        // Overwrite a duplicate entry for the same destination
         profiles.retain(|p| !p.same_endpoint(&new_profile));
         profiles.push(new_profile.clone());
         store.save_all(&profiles)?;
@@ -331,9 +354,10 @@ impl SmbConnectionService {
         {
             store.save_credential(&new_profile, cred)?;
         } else {
-            // 「保存しない」は状態の宣言。古い資格情報を残すと、次の［再接続］が保存済みを優先して
-            // 再び失敗する（SFTP / FTP と同じ規約, #2480）。資格情報のキーは接続先のみ
-            // （username を含まない）なので、new_profile で消せる。
+            // "Do not save" is a declaration of state. If the old credentials were left, the next
+            // "Reconnect" would prefer the saved ones and fail again (the same convention as SFTP /
+            // FTP, #2480). The credentials key is the destination only (it does not include the
+            // username), so new_profile can delete it.
             store.delete_credential(&new_profile)?;
         }
 
@@ -345,9 +369,10 @@ impl SmbConnectionService {
         server: &str,
         share: &str,
     ) -> Result<(), AppError> {
-        // サーバー名・共有名は大小文字を区別しない（`\\srv\docs` と `\\SRV\DOCS` は同じ共有で、
-        // 資格情報の .dat も Windows のファイル名比較で同じファイルを指す）。完全一致で比べると
-        // 入力の大小文字違いでガードを素通りする。
+        // Server names and share names are case-insensitive (`\\srv\docs` and `\\SRV\DOCS` are the
+        // same share, and the credentials .dat also points to the same file under Windows file name
+        // comparison). Comparing with an exact match would let an input differing in case slip past
+        // the guard.
         let mut profiles = store.load_all();
         if profiles
             .iter()
@@ -355,8 +380,9 @@ impl SmbConnectionService {
         {
             return Ok(());
         }
-        // `add_impl` は通さない——あれは「保存しない」の宣言として資格情報を消す経路で、
-        // 何も宣言していない自動接続が通ってよい道ではない。プロファイルを足すだけにする。
+        // Do not go through `add_impl` — that is the route that deletes credentials as a
+        // declaration of "do not save", and not a road an automatic connection that declared
+        // nothing may take. Only add the profile.
         profiles.push(build_profile(&SmbConnectResult {
             server: server.to_string(),
             share: share.to_string(),
@@ -380,13 +406,14 @@ impl SmbConnectionService {
         server: &str,
         share: &str,
     ) -> Result<(), AppError> {
-        // 切断（失敗しても設定は削除する）
+        // Disconnect (delete the settings even if it fails)
         if let Err(e) = driver.disconnect(server, share) {
             log::warn!("SMB disconnect failed for \\\\{}\\{}: {}", server, share, e);
         }
 
         let mut profiles = store.load_all();
-        // 削除対象の資格情報キー導出のため、既存プロファイルを控える（無ければ最小プロファイル）。
+        // Keep the existing profile to derive the credentials key to delete (a minimal profile if
+        // none)
         let target = profiles
             .iter()
             .find(|p| matches_endpoint(p, server, share))
@@ -405,9 +432,11 @@ impl SmbConnectionService {
         server: &str,
         share: &str,
     ) -> Result<(), AppError> {
-        // 保存済み資格情報を優先。無ければ username + 空パスワードで接続を試みる
-        // （旧実装踏襲: パスワード未保存でも username 付きで接続する）。後者は［再接続］だけの代替で、
-        // 自動接続（`auto_connect_impl`）は使わない——あちらはログオン中の資格情報での接続を優先する。
+        // Prefer the saved credentials. If none, try to connect with username + an empty password
+        // (following the old implementation: connect with the username even if the password is not
+        // saved). The latter is a substitute for "Reconnect" only, and the automatic connection
+        // (`auto_connect_impl`) does not use it — that one prefers connecting with the logged-on
+        // credentials.
         let credential = Self::saved_credential_impl(store, server, share).or_else(|| {
             store
                 .load_all()
@@ -425,13 +454,17 @@ impl SmbConnectionService {
         driver.connect(server, share, credential.as_ref())
     }
 
-    /// 接続先の保存済み（DPAPI）資格情報。［再接続］と UNC の自動接続が共有する唯一の解決口（#2478）。
+    /// The saved (DPAPI) credentials of the destination. The only resolution port shared by
+    /// "Reconnect" and the automatic connection of UNC (#2478).
     ///
-    /// **プロファイルを引いてから読む。** .dat のファイルはキー（接続先だけ）で決まるが、旧形式の .dat
-    /// （パスワードだけを持つ）は渡されたプロファイルの username / domain で資格情報を組み立て、新形式で
-    /// **書き戻す**（`SmbConnectionRepository::load_credential`）。接続先だけの最小プロファイルで読むと、
-    /// username が空のまま恒久的に移行される。プロファイルはサーバー名・共有名を大小文字を区別せずに
-    /// 引き（アドレスバーの入力は保存時と大小文字が揃うとは限らない）、無いときだけ最小プロファイルで読む。
+    /// **Look up the profile, then read.** The .dat file is decided by the key (the destination
+    /// only), but a legacy .dat (holding only the password) builds the credentials from the
+    /// username / domain of the profile it is given and **writes back** in the new format
+    /// (`SmbConnectionRepository::load_credential`). Reading with a minimal profile of only the
+    /// destination migrates permanently with the username left empty. The profile is looked up
+    /// case-insensitively by server name and share name (the input of the address bar does not
+    /// necessarily match the case at save time), and a minimal profile is used for reading only
+    /// when none exists.
     pub(crate) fn saved_credential_impl(
         store: &dyn SmbStore,
         server: &str,
@@ -499,9 +532,11 @@ impl SmbConnectionService {
         Ok(())
     }
 
-    /// 自動接続の成功を記録する。`add` ではなく記録だけで、既存の username と保存済み資格情報に
-    /// 触らない（#2480）。保存済みで通った場合も呼ぶ——.dat だけが残ってプロファイルが無いと、接続一覧に
-    /// 行が無く［削除］で .dat を消す入口が無くなる。
+    /// Records the success of an automatic connection. It only records rather than `add`, and does
+    /// not touch the existing username and saved credentials (#2480). It is called also when it
+    /// passed with the saved ones — if only the .dat remains and there is no profile, the
+    /// connection list has no row and there is no entrance to delete the .dat with "Disconnect &
+    /// Remove".
     fn remember_after_auto_connect(store: &dyn SmbStore, server: &str, share: &str) {
         if let Err(e) = Self::remember_auto_connected_impl(store, server, share) {
             log::error!("Failed to persist SMB connection: {}", e);
@@ -509,7 +544,7 @@ impl SmbConnectionService {
     }
 }
 
-// ── ユニットテスト ────────────────────────────────────────────────────────────
+// -- Unit tests ------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
@@ -517,19 +552,21 @@ mod tests {
     use std::cell::RefCell;
     use std::collections::HashMap;
 
-    // ── モック実装 ────────────────────────────────────────────────────────────
+    // -- Mock implementations ------------------------------------------------------------
 
     #[derive(Default)]
     struct MockSmbStore {
         profiles: RefCell<Vec<ConnectionProfile>>,
         credentials: RefCell<HashMap<String, Credential>>,
-        /// 旧形式の .dat（パスワードだけ）。本番の `load_credential` と同じく、読み手が渡した
-        /// プロファイルの username / domain で資格情報を組み立てて新形式へ書き戻す。
+        /// A legacy .dat (password only). Like the production `load_credential`, it builds the
+        /// credentials from the username / domain of the profile the reader passed and writes back
+        /// in the new format.
         legacy_passwords: RefCell<HashMap<String, String>>,
     }
 
-    /// 資格情報のキーは小文字へ畳む。本番の .dat は Windows のファイル名比較（大小文字を区別しない）
-    /// で引かれるので、`smb_SRV_DOCS` と `smb_srv_docs` は同じファイルを指す。それを模す（#2480）。
+    /// The credentials key is folded to lowercase. The production .dat is looked up by Windows file
+    /// name comparison (case-insensitive), so `smb_SRV_DOCS` and `smb_srv_docs` point to the same
+    /// file. This imitates that (#2480).
     fn mock_key(profile: &ConnectionProfile) -> String {
         profile.credential_key().to_lowercase()
     }
@@ -580,9 +617,11 @@ mod tests {
         disconnect_result: Option<String>,
         connect_calls: RefCell<Vec<(String, String)>>,
         last_credential: RefCell<Option<(String, String)>>,
-        /// 呼ばれるたびに先頭から返す結果。空なら `connect_result` に従う。
+        /// The results returned from the front each time it is called. If empty, follow
+        /// `connect_result`.
         script: RefCell<std::collections::VecDeque<Result<(), AppError>>>,
-        /// 各呼び出しで渡された資格情報の (username, password)。資格情報なしは `None`。
+        /// The (username, password) of the credentials passed on each call. `None` for no
+        /// credentials.
         credentials: RefCell<Vec<Option<(String, String)>>>,
     }
 
@@ -703,9 +742,9 @@ mod tests {
         }
     }
 
-    // ── テストケース ──────────────────────────────────────────────────────────
+    // -- Test cases ------------------------------------------------------------
 
-    /// add(): 新規接続の追加と永続化が成功するケース
+    /// add(): the case where adding and persisting a new connection succeeds
     #[test]
     fn add_new_connection_is_persisted() {
         let store = MockSmbStore::default();
@@ -720,7 +759,8 @@ mod tests {
         assert!(profiles[0].username.is_none());
     }
 
-    /// add(): 同一ホスト名で重複登録したとき既存エントリが上書きされるケース
+    /// add(): the case where an existing entry is overwritten when registered twice with the same
+    /// host name
     #[test]
     fn add_duplicate_server_share_overwrites_existing() {
         let store = MockSmbStore::default();
@@ -731,7 +771,11 @@ mod tests {
         SmbConnectionService::add_impl(&store, &second).unwrap();
 
         let profiles = store.load_all();
-        assert_eq!(profiles.len(), 1, "重複エントリは1件に上書きされるべき");
+        assert_eq!(
+            profiles.len(),
+            1,
+            "a duplicate entry should be overwritten into one"
+        );
         assert_eq!(profiles[0].username.as_deref(), Some("bob"));
         assert_eq!(
             saved_password(&store, "srv", "data").as_deref(),
@@ -739,23 +783,24 @@ mod tests {
         );
     }
 
-    /// remove(): 存在しない接続を削除しようとしたとき、エラーにならず設定も変化しないケース
+    /// remove(): the case where, when trying to delete a nonexistent connection, no error occurs
+    /// and the settings do not change
     #[test]
     fn remove_nonexistent_connection_is_noop() {
         let store = MockSmbStore::default();
         let driver = MockSmbDriver::disconnect_fails("no connection");
 
-        // 事前に別のエントリを1件追加
+        // Add one different entry beforehand
         SmbConnectionService::add_impl(&store, &make_connect_result("other", "share")).unwrap();
 
-        // 存在しないエントリの削除はエラーにならない
+        // Deleting a nonexistent entry does not cause an error
         SmbConnectionService::remove_impl(&store, &driver, "ghost", "void").unwrap();
 
-        // 既存エントリは保持されている
+        // The existing entry is kept
         assert_eq!(store.load_all().len(), 1);
     }
 
-    /// remove(): 資格情報も削除されるケース
+    /// remove(): the case where credentials are also deleted
     #[test]
     fn remove_deletes_credential() {
         let store = MockSmbStore::default();
@@ -774,7 +819,7 @@ mod tests {
         assert!(saved_password(&store, "srv", "docs").is_none());
     }
 
-    /// reconnect(): 認証情報が正しい場合の再接続成功
+    /// reconnect(): reconnection succeeds when the credentials are correct
     #[test]
     fn reconnect_with_saved_credentials_succeeds() {
         let store = MockSmbStore::default();
@@ -792,20 +837,21 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0], ("fileserver".to_string(), "projects".to_string()));
 
-        // 保存済みの username / password が実際に渡されたことを検証する
+        // Verify that the saved username / password were actually passed
         let cred = driver.last_credential.borrow();
-        let (username, password) = cred.as_ref().expect("credential が渡されていない");
+        let (username, password) = cred.as_ref().expect("credential was not passed");
         assert_eq!(username, "user1");
         assert_eq!(password, "secret");
     }
 
-    /// reconnect(): username 有り・パスワード未保存なら空パスワードで接続する（旧実装踏襲）
+    /// reconnect(): with a username and an unsaved password, it connects with an empty password
+    /// (following the old implementation)
     #[test]
     fn reconnect_username_without_saved_password_uses_empty_password() {
         let store = MockSmbStore::default();
         let driver = MockSmbDriver::succeeds();
 
-        // save_credentials=false（パスワードは保存しない）だが username は持つ
+        // save_credentials=false (the password is not saved) but it has a username
         let mut result = make_connect_result_with_creds("srv", "share", "alice", "unsaved");
         result.save_credentials = false;
         SmbConnectionService::add_impl(&store, &result).unwrap();
@@ -813,12 +859,13 @@ mod tests {
         SmbConnectionService::reconnect_impl(&store, &driver, "srv", "share").unwrap();
 
         let cred = driver.last_credential.borrow();
-        let (username, password) = cred.as_ref().expect("credential が渡されていない");
+        let (username, password) = cred.as_ref().expect("credential was not passed");
         assert_eq!(username, "alice");
         assert_eq!(password, "");
     }
 
-    /// is_smb_auth_failure(): ログオン失敗とアクセス拒否だけが認証系。67 は共有消失なので含めない
+    /// is_smb_auth_failure(): only logon failure and access denied are of the authentication kind.
+    /// 67 is a vanished share, so it is not included
     #[test]
     fn is_smb_auth_failure_classifies_logon_and_access_denied() {
         let conn = |code: Option<u32>| AppError::SmbConnectionError {
@@ -839,8 +886,9 @@ mod tests {
         }));
     }
 
-    /// needs_connect_dialog(): 認証系に加え、共有名の誤り（67 / 1244, #2491）と、その直後の失敗の残り
-    /// （31, #2497）も接続ダイアログへ回す
+    /// needs_connect_dialog(): in addition to the authentication kind, a wrong share name (67 /
+    /// 1244, #2491) and the remains of the immediately following failure (31, #2497) are also
+    /// routed to the connection dialog
     #[test]
     fn needs_connect_dialog_includes_share_not_found_not_authenticated_and_gen_failure() {
         let conn = |code: Option<u32>| AppError::SmbConnectionError {
@@ -862,7 +910,7 @@ mod tests {
         }));
     }
 
-    /// add(): 保存しない再入力は、古い保存済み資格情報を消す
+    /// add(): re-entry without saving deletes the old saved credentials
     #[test]
     fn add_without_save_deletes_stale_credential() {
         let store = MockSmbStore::default();
@@ -883,7 +931,7 @@ mod tests {
         assert_eq!(saved_password(&store, "srv", "share"), None);
     }
 
-    /// add(): 資格情報なしでの再接続成功も、古い保存済み資格情報を消す
+    /// add(): a successful reconnection without credentials also deletes the old saved credentials
     #[test]
     fn add_without_credential_deletes_stale_credential() {
         let store = MockSmbStore::default();
@@ -898,7 +946,8 @@ mod tests {
         assert_eq!(saved_password(&store, "srv", "share"), None);
     }
 
-    /// remember_auto_connected(): 既存プロファイルがあれば username も保存済み資格情報も残す
+    /// remember_auto_connected(): if a profile exists, keep both the username and the saved
+    /// credentials
     #[test]
     fn auto_connect_keeps_existing_profile_and_credential() {
         let store = MockSmbStore::default();
@@ -919,8 +968,9 @@ mod tests {
         );
     }
 
-    /// remember_auto_connected(): 大小文字だけ違う UNC（`\\SRV\SHARE`）でも既存の接続先とみなし、
-    /// 保存済み資格情報を消さず行も増やさない（PR#2484 レビュー P2）
+    /// remember_auto_connected(): even a UNC differing only in case (`\\SRV\SHARE`) is regarded as
+    /// the existing destination, and neither deletes the saved credentials nor adds a row (PR#2484
+    /// review P2)
     #[test]
     fn auto_connect_case_variant_keeps_credential() {
         let store = MockSmbStore::default();
@@ -941,7 +991,7 @@ mod tests {
         );
     }
 
-    /// remember_auto_connected(): 未登録の接続先なら username 無しのプロファイルを追加する
+    /// remember_auto_connected(): for an unregistered destination, add a profile without a username
     #[test]
     fn auto_connect_adds_profile_when_absent() {
         let store = MockSmbStore::default();
@@ -953,7 +1003,8 @@ mod tests {
         assert!(profiles[0].username.is_none());
     }
 
-    /// has_saved_credential(): 保存済みなら true、「保存しない」で入れ直した後は false
+    /// has_saved_credential(): true if saved, false after re-entering with "Save credentials"
+    /// unchecked
     #[test]
     fn has_saved_credential_reflects_store() {
         let store = MockSmbStore::default();
@@ -970,7 +1021,8 @@ mod tests {
         ));
     }
 
-    /// reconnect(): username 無しなら credential 無し（ログオンセッションの既定の資格情報）で接続する
+    /// reconnect(): without a username, connect with no credential (the default credentials of the
+    /// logon session)
     #[test]
     fn reconnect_without_username_passes_no_credential() {
         let store = MockSmbStore::default();
@@ -983,7 +1035,7 @@ mod tests {
         assert!(driver.last_credential.borrow().is_none());
     }
 
-    /// reconnect(): 接続失敗時にエラーが返却される
+    /// reconnect(): an error is returned when the connection fails
     #[test]
     fn reconnect_propagates_connect_error() {
         let store = MockSmbStore::default();
@@ -993,8 +1045,11 @@ mod tests {
 
         let result = SmbConnectionService::reconnect_impl(&store, &driver, "badserver", "data");
 
-        assert!(result.is_err(), "接続失敗時はエラーを返すべき");
-        // 設定は変化しない
+        assert!(
+            result.is_err(),
+            "an error should be returned when the connection fails"
+        );
+        // The settings do not change
         assert_eq!(store.load_all().len(), 1);
     }
 
@@ -1009,7 +1064,7 @@ mod tests {
         Some((username.to_string(), password.to_string()))
     }
 
-    /// auto_connect(): 保存済み資格情報があれば、最初の接続でそれを渡す（#2478）
+    /// auto_connect(): if there are saved credentials, pass them on the first connection (#2478)
     #[test]
     fn auto_connect_uses_saved_credential_first() {
         let store = MockSmbStore::default();
@@ -1026,8 +1081,9 @@ mod tests {
         assert_eq!(*driver.credentials.borrow(), vec![pair("alice", "secret")]);
     }
 
-    /// auto_connect(): 保存済みが認証で弾かれたら、資格情報なしで試し直す
-    /// （ログオン中の資格情報で通る共有を、古い保存済みのせいで開けなくしない）
+    /// auto_connect(): if the saved ones are rejected by authentication, retry without credentials
+    /// (do not make a share that opens with the logged-on credentials unopenable because of stale
+    /// saved ones)
     #[test]
     fn auto_connect_falls_back_to_no_credential_on_auth_failure() {
         for failure in [AppError::SmbAuthError { server: "s".into() }, win32(5)] {
@@ -1046,7 +1102,8 @@ mod tests {
                 *driver.credentials.borrow(),
                 vec![pair("alice", "stale"), None]
             );
-            // 何も宣言していない自動接続は、保存済みの username と資格情報に触らない（#2480）
+            // An automatic connection that declared nothing does not touch the saved username and
+            // credentials (#2480)
             assert_eq!(store.load_all()[0].username.as_deref(), Some("alice"));
             assert_eq!(
                 saved_password(&store, "srv", "docs").as_deref(),
@@ -1055,7 +1112,8 @@ mod tests {
         }
     }
 
-    /// auto_connect(): 同じサーバーへ別の資格情報の接続が既にある（1219）なら資格情報なしへ進む
+    /// auto_connect(): if a connection with different credentials to the same server already exists
+    /// (1219), proceed to no credentials
     #[test]
     fn auto_connect_falls_back_on_1219() {
         let store = MockSmbStore::default();
@@ -1075,7 +1133,8 @@ mod tests {
         );
     }
 
-    /// auto_connect(): 資格情報で直らない失敗は 2 回目を試さずに返す（UI スレッドの待ちを倍にしない）
+    /// auto_connect(): a failure not fixed by credentials is returned without trying a second time
+    /// (the wait of the UI thread is not doubled)
     #[test]
     fn auto_connect_returns_other_errors_without_retry() {
         for code in [31, 53, 67, 1231, 1244] {
@@ -1103,7 +1162,8 @@ mod tests {
         }
     }
 
-    /// auto_connect(): 保存済みが無ければ従来どおり資格情報なしで 1 回だけ試し、成功を記録する
+    /// auto_connect(): if none are saved, try only once without credentials as before, and record
+    /// the success
     #[test]
     fn auto_connect_without_saved_uses_no_credential_and_remembers() {
         let store = MockSmbStore::default();
@@ -1118,8 +1178,8 @@ mod tests {
         assert_eq!(profiles[0].host, "srv");
     }
 
-    /// auto_connect(): username だけ保存されてパスワードが無いときは、［再接続］の
-    /// 「username + 空パスワード」を使わず資格情報なしで試す
+    /// auto_connect(): when only the username is saved and there is no password, try without
+    /// credentials without using the "username + empty password" of "Reconnect"
     #[test]
     fn auto_connect_ignores_username_without_saved_password() {
         let store = MockSmbStore::default();
@@ -1134,7 +1194,8 @@ mod tests {
         assert_eq!(*driver.credentials.borrow(), vec![None]);
     }
 
-    /// auto_connect(): アドレスバーの入力の大小文字が保存時と違っても保存済みを引く
+    /// auto_connect(): look up the saved ones even if the case of the address bar input differs
+    /// from that at save time
     #[test]
     fn auto_connect_matches_endpoint_ignoring_case() {
         let store = MockSmbStore::default();
@@ -1149,10 +1210,11 @@ mod tests {
             .unwrap();
 
         assert_eq!(*driver.credentials.borrow(), vec![pair("alice", "secret")]);
-        assert_eq!(store.load_all().len(), 1, "行を増やさない");
+        assert_eq!(store.load_all().len(), 1, "do not add a row");
     }
 
-    /// auto_connect(): 保存済みで成功したらプロファイルと資格情報はそのまま
+    /// auto_connect(): if it succeeds with the saved ones, the profile and credentials stay as they
+    /// are
     #[test]
     fn auto_connect_saved_success_keeps_profile_and_credential() {
         let store = MockSmbStore::default();
@@ -1178,7 +1240,8 @@ mod tests {
         Mutex::default()
     }
 
-    /// auto_connect(): アカウント側の状態で弾かれた失敗（期限切れ・ロックアウト等）でも資格情報なしへ進む
+    /// auto_connect(): even a failure rejected by the account state (expiry, lockout, etc.)
+    /// proceeds to no credentials
     #[test]
     fn auto_connect_falls_back_on_account_state_failures() {
         for code in [1327, 1330, 1331, 1793, 1909] {
@@ -1201,8 +1264,9 @@ mod tests {
         }
     }
 
-    /// auto_connect(): 弾かれた保存済みは同じプロセスでは二度と送らない（誤ったパスワードの試行を
-    /// 積み上げてドメインのロックアウトを誘発しない）。大小文字違いの入力でも同じ接続先とみなす
+    /// auto_connect(): the rejected saved ones are never sent again in the same process (attempts
+    /// with a wrong password do not pile up and trigger a domain lockout). Input differing in case
+    /// is also regarded as the same destination
     #[test]
     fn auto_connect_does_not_resend_rejected_saved_credential() {
         let store = MockSmbStore::default();
@@ -1224,7 +1288,8 @@ mod tests {
         assert_eq!(*second.credentials.borrow(), vec![None]);
     }
 
-    /// auto_connect(): 1219 は保存済みが誤っている証拠ではないので、次も保存済みを試す
+    /// auto_connect(): 1219 is not evidence that the saved ones are wrong, so the saved ones are
+    /// tried next time too
     #[test]
     fn auto_connect_1219_does_not_mark_saved_as_rejected() {
         let store = MockSmbStore::default();
@@ -1243,8 +1308,9 @@ mod tests {
         assert_eq!(*second.credentials.borrow(), vec![pair("alice", "secret")]);
     }
 
-    /// auto_connect(): 旧形式の .dat はプロファイルの username で読む（接続先だけの最小プロファイルで
-    /// 読むと username が空のまま新形式へ書き戻され、以後［再接続］も通らなくなる）
+    /// auto_connect(): a legacy .dat is read with the username of the profile (reading with a
+    /// minimal profile of only the destination leaves the username empty when written back in the
+    /// new format, and "Reconnect" no longer passes afterwards)
     #[test]
     fn auto_connect_reads_legacy_credential_with_profile_username() {
         let store = MockSmbStore::default();
@@ -1264,8 +1330,9 @@ mod tests {
         assert_eq!(*driver.credentials.borrow(), vec![pair("alice", "legacy")]);
     }
 
-    /// auto_connect(): .dat だけ残ってプロファイルが無い接続先へ保存済みで通ったら、接続一覧に行を足す
-    /// （行が無いと［削除］で .dat を消す入口が無い）
+    /// auto_connect(): to a destination with only a .dat left and no profile, if it passes with the
+    /// saved ones, add a row to the connection list (without a row there is no entrance to delete
+    /// the .dat with "Disconnect & Remove")
     #[test]
     fn auto_connect_saved_success_remembers_missing_profile() {
         let store = MockSmbStore::default();
@@ -1288,7 +1355,8 @@ mod tests {
         assert_eq!(store.load_all().len(), 1);
     }
 
-    /// reconnect(): username の代替（パスワード未保存）も接続先を大小文字を区別せずに引く
+    /// reconnect(): the username substitute (password not saved) also looks up the destination
+    /// case-insensitively
     #[test]
     fn reconnect_username_fallback_ignores_case() {
         let store = MockSmbStore::default();

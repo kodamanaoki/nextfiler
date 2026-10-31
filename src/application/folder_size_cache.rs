@@ -1,61 +1,74 @@
-//! フォルダーサイズの永続キャッシュ（#1415）。
+//! Persistent cache of folder sizes (#1415).
 //!
-//! [`folder_size::measure_tree`](super::folder_size::measure_tree) は配下を毎回列挙し直す。
-//! ネットワーク越しでは数十秒かかりうる計算を、起動のたびに・同じフォルダーを開き直すたびに
-//! 繰り返すのは無駄が大きい。ここでは計算結果を**プロセス内で全窓が共有する**メモリ表として
-//! 持ち、設定の保存（`save_config`。終了時のほか、設定を書き戻す操作の節目でも呼ばれる）の
-//! ついでに `infrastructure::folder_size_cache_repository` 経由で、変更があったときだけ
-//! ディスクへ書き出す（`tags.toml` / `tab_sets.toml` と同じく `config.toml` とは別ファイル）。
+//! [`folder_size::measure_tree`](super::folder_size::measure_tree) enumerates the items below again
+//! every time. Repeating a computation that can take tens of seconds over a network on every
+//! startup and every time the same folder is reopened is very wasteful. Here the computed results
+//! are held as an in-memory table **shared by all windows in the process**, and together with
+//! saving the settings (`save_config`, which is called at exit and also at the turning points of
+//! operations that write the settings back) they are written to disk through
+//! `infrastructure::folder_size_cache_repository` only when there was a change (in a file separate
+//! from `config.toml`, like `tags.toml` / `tab_sets.toml`).
 //!
-//! # キー
+//! # Key
 //!
-//! 場所は [`crate::application::navigator::item_location::canonical_url_of`] が作る正規 URL の
-//! 文字列で持つ（タブの装飾・カーソル記憶と同じ表現）。**照合**は
-//! [`crate::domain::virtual_path::location_match_key`]（#2302）で大小の綴り違いを畳む——
-//! ローカルパスは大小を区別しないので、`C:\Work` で計算した結果を `c:\work` からでも引ける
-//! べきで、逆にキーをそのまま比較すると同じ場所なのに別エントリになってしまう。保存する
-//! `url` フィールドには元の綴りを残す（表示・書き出しのため）。
+//! A location is held as the string of the canonical URL made by
+//! [`crate::application::navigator::item_location::canonical_url_of`] (the same representation as
+//! tab decorations and cursor memory). **Matching** folds differences in letter case with
+//! [`crate::domain::virtual_path::location_match_key`] (#2302) — local paths do not distinguish
+//! case, so a result computed for `C:\Work` should be retrievable from `c:\work` too, and
+//! conversely comparing the keys as they are would make separate entries for the same place. The
+//! stored `url` field keeps the original spelling (for display and export).
 //!
-//! # 陳腐化の3段構え
+//! # Three layers against staleness
 //!
-//! フォルダーサイズは計算した瞬間から古くなりうる数字で、これを正しさの保証無しに使い続ける。
-//! 検知の手段は限られており、**主役は 3 の表示**である:
+//! A folder size is a number that can become stale from the moment it is computed, and it keeps
+//! being used with no guarantee of correctness. The means of detection are limited, and **the main
+//! player is the display of 3**:
 //!
-//! 1. **mtime 照合**（[`FolderSizeCache::lookup`]）。計算時点のフォルダー自身の
-//!    `last_modified` を一緒に保存し、引くときに一覧が持つ現在の値と食い違えばそのエントリを
-//!    捨てて `None` を返す。どちらかが `None`（取得できない FS）なら照合しない。
-//!    **ローカルの NTFS ではほぼ効かない**（#1415 の実機検証で実測）: 子フォルダーの中へ
-//!    書き込んでも、親を列挙したとき（`FindFirstFileW`）に載る子の更新日時は古いままで、
-//!    フォルダーを直接 stat したときだけ新しい値が返る。一覧の値どうしを比べるこの照合は、
-//!    一覧の値そのものが動く FS でしか働かない。害は無いので残している。**保存する mtime は
-//!    ローカル（`Physical`）では一覧の値ではなく、`FolderSizeJob` が計算前に直接 stat した
-//!    値**（#2327。[`crate::application::folder_size::FolderSizeTarget::modified`]）。
-//!    **ローカルで実際に陳腐化を見抜くのは背景の直接 stat**（#2327、呼び出し側
-//!    `FolderSizeController::begin_stale_check`）: 当たった行だけを UI スレッドの外で直接 stat し、
-//!    記録と食い違えば [`FolderSizeCache::invalidate_if_unchanged`] で消して表示の `≈` も外す。
-//!    分かるのはフォルダーの直下の変化まで（孫以下の変化はフォルダー自身の mtime を動かさない）。
-//! 2. **監視による無効化**（[`FolderSizeCache::invalidate_with_ancestors`] /
-//!    [`FolderSizeCache::invalidate_subtree`]）。表示中のフォルダーの監視が変更を見たら、
-//!    そのフォルダーと祖先・変わった子（配下ごと）を無効化する。監視は非再帰なので、
-//!    **表示中のフォルダーの直下の変化しか届かない**（孫以下への書き込みは、子フォルダーの
-//!    変更としても通知されない。実測）。
-//! 3. **表示で「計算時点の値」と示す**（呼び出し側）。1 と 2 をすり抜ける変化は普通に
-//!    起きるので、キャッシュから復元した値は常に「その場で測った値」と見分けが付く形
-//!    （サイズ列の薄い色と `≈`）で出す。
+//! 1. **mtime matching** ([`FolderSizeCache::lookup`]). The folder's own `last_modified` at the
+//!    time of computation is stored with it, and when looking up, if it differs from the current
+//!    value the list holds, the entry is discarded and `None` is returned. If either is `None` (an
+//!    FS that cannot provide it), no matching is done. **It is almost ineffective on a local NTFS**
+//!    (measured in the in-app verification of #1415): even if something is written inside a child
+//!    folder, the modification time of the child that appears when the parent is enumerated
+//!    (`FindFirstFileW`) stays old, and a new value is returned only when the folder is stat-ed
+//!    directly. This matching, which compares values of the list with each other, works only on an
+//!    FS where the list value itself moves. It does no harm, so it is kept. **For local
+//!    (`Physical`) the stored mtime is not the value of the list but the value that `FolderSizeJob`
+//!    stat-ed directly before the computation** (#2327.
+//!    [`crate::application::folder_size::FolderSizeTarget::modified`]). **What actually detects
+//!    staleness locally is the direct stat in the background** (#2327, the caller
+//!    `FolderSizeController::begin_stale_check`): only the rows that hit are stat-ed directly
+//!    outside the UI thread, and if they differ from the record they are removed with
+//!    [`FolderSizeCache::invalidate_if_unchanged`] and the `≈` of the display is removed too. What
+//!    it can tell is changes up to directly under the folder (changes in grandchildren and below do
+//!    not move the folder's own mtime).
+//! 2. **Invalidation by watching** ([`FolderSizeCache::invalidate_with_ancestors`] /
+//!    [`FolderSizeCache::invalidate_subtree`]). When the watch on the displayed folder sees a
+//!    change, it invalidates that folder, its ancestors, and the changed child (with everything
+//!    below it). The watch is non-recursive, so **only changes directly under the displayed folder
+//!    arrive** (a write to a grandchild or below is not notified even as a change of the child
+//!    folder. Measured).
+//! 3. **Showing the value as "the value at computation time" in the display** (the caller). Changes
+//!    that slip through 1 and 2 happen normally, so a value restored from the cache is always shown
+//!    in a form that can be told apart from "a value measured on the spot" (a dimmed color in the
+//!    size column and `≈`).
 //!
-//! # 保存しないもの
+//! # What is not stored
 //!
-//! [`FolderSizeTotals::is_partial`] が真の結果（読めない枝がある・reparse point を飛ばした）は
-//! 記録しない。部分的な合計を「確定した値」として永続化すると、次に同じ場所を開いたときに
-//! 但し書きの情報（どこが読めなかったか）を失ったまま数字だけが復元されてしまう。呼び出し側がマスク付きの
-//! 計算を除外するのに加えて、`record` 自身もここで拒否する
-//! （呼び出し側の絞り込み漏れに対する最後の砦）。
+//! A result for which [`FolderSizeTotals::is_partial`] is true (there is a branch that could not be
+//! read, or a reparse point was skipped) is not recorded. If a partial total were persisted as a
+//! "settled value", the next time the same place is opened the number alone would be restored while
+//! the information of the caveat (what could not be read) is lost. In addition to the caller
+//! excluding computations with a mask, `record` itself rejects it here (the last line of defense
+//! against a caller's leak in narrowing).
 //!
-//! # 上限
+//! # Limit
 //!
-//! [`MAX_ENTRIES`] 件を超えたら `measured_at` が最も古いものから捨てる（LRU 相当。ただし
-//! 参照では若返らせない——「最後に計算した時刻」であって「最後に使った時刻」ではないので、
-//! 頻繁に開くが計算し直していないフォルダーが優先的に残るわけではない）。
+//! When [`MAX_ENTRIES`] is exceeded, entries are discarded from the one whose `measured_at` is
+//! oldest (LRU-like. But a lookup does not rejuvenate an entry — it is "the time of the last
+//! computation" and not "the time of last use", so a folder that is opened often but not recomputed
+//! is not preferentially kept).
 
 use crate::application::folder_size::FolderSizeTotals;
 use crate::domain::virtual_path::{VirtualPath, location_match_key};
@@ -64,29 +77,33 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
-/// 保持するエントリ数の上限。超えたら `measured_at` の古い順に捨てる。
+/// Upper limit of the number of entries held. When exceeded, they are discarded in order of oldest
+/// `measured_at`.
 pub const MAX_ENTRIES: usize = 4096;
 
-/// キャッシュ 1 件分。
+/// One cache entry.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FolderSizeCacheEntry {
-    /// 正規 URL（元の綴り）。表示・書き出しに使う。
+    /// Canonical URL (original spelling). Used for display and export.
     pub url: String,
     pub bytes: u64,
     pub files: usize,
     pub dirs: usize,
-    /// 計算した時刻（UNIX 秒）。
+    /// Time of computation (UNIX seconds).
     pub measured_at: u64,
-    /// 計算時点のフォルダー自身の `last_modified`（UNIX 秒）。取得できない FS では `None`。
+    /// The folder's own `last_modified` at the time of computation (UNIX seconds). `None` on an FS
+    /// that cannot provide it.
     pub modified: Option<u64>,
 }
 
-/// プロセス内で全窓が共有するフォルダーサイズキャッシュ。`&self` で操作できるよう内部で
-/// [`Mutex`] を持つ（複数窓・複数ジョブから同時に触られうる）。
+/// The folder size cache shared by all windows in the process. It holds a [`Mutex`] inside so that
+/// it can be operated with `&self` (it can be touched from several windows and several jobs at the
+/// same time).
 pub struct FolderSizeCache {
-    /// キーは [`location_match_key`]。
+    /// The key is [`location_match_key`].
     inner: Mutex<HashMap<String, FolderSizeCacheEntry>>,
-    /// 前回の保存より後に変更があったか。終了時の保存を「変更があったときだけ」に絞るための印。
+    /// Whether there was a change after the previous save. A mark for limiting the save at exit to
+    /// "only when there was a change".
     dirty: AtomicBool,
 }
 
@@ -104,15 +121,16 @@ impl FolderSizeCache {
         }
     }
 
-    /// ロックの毒抜き。他スレッドがロック保持中に panic しても、キャッシュは消えない方が
-    /// 「作り直せる」性質に合う（読み書き不能で毎回落ちるよりまし）。
+    /// Poison recovery of the lock. Even if another thread panics while holding the lock, it suits
+    /// the "can be rebuilt" nature of the cache for it not to disappear (better than failing every
+    /// time because it can be neither read nor written).
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, FolderSizeCacheEntry>> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// 起動時、リポジトリから読み込んだ内容で丸ごと置き換える。上限を超えていれば
-    /// [`MAX_ENTRIES`] まで（`measured_at` が新しい順に）間引く。読み込み直後なので
-    /// `dirty` は立てない。
+    /// At startup, replaces everything with the content loaded from the repository. If it exceeds
+    /// the limit, it is thinned down to [`MAX_ENTRIES`] (in order of newest `measured_at`). Since
+    /// it is right after loading, `dirty` is not set.
     pub fn load(&self, entries: Vec<FolderSizeCacheEntry>) {
         let mut map: HashMap<String, FolderSizeCacheEntry> = HashMap::new();
         for entry in entries {
@@ -124,8 +142,9 @@ impl FolderSizeCache {
         self.dirty.store(false, Ordering::Relaxed);
     }
 
-    /// 保存用に全件を取り出す。`measured_at` の降順（新しい順）——同順位はキー文字列の昇順で
-    /// 安定させる（保存のたびに順序が揺れて無意味な diff が出ないように）。
+    /// Takes out all entries for saving. In descending order of `measured_at` (newest first) — ties
+    /// are made stable by ascending key string (so that the order does not fluctuate at each save
+    /// and produce a meaningless diff).
     pub fn snapshot(&self) -> Vec<FolderSizeCacheEntry> {
         let map = self.lock();
         let mut entries: Vec<(&String, &FolderSizeCacheEntry)> = map.iter().collect();
@@ -138,20 +157,22 @@ impl FolderSizeCache {
         self.lock().is_empty()
     }
 
-    /// 前回の呼び出し以降に変更があったら `true` を返し、印を下ろす。終了時保存の要否判定用。
+    /// Returns `true` if there was a change since the previous call, and lowers the mark. For
+    /// deciding whether the save at exit is needed.
     pub fn take_dirty(&self) -> bool {
         self.dirty.swap(false, Ordering::Relaxed)
     }
 
-    /// 保存に失敗したときに `dirty` を再度立てる。次の保存機会（次回終了時 or 次の変更）で
-    /// 再試行できるようにするため。
+    /// Sets `dirty` again when a save fails. So that
+    /// it can be retried at the next chance to save (the next exit or the next change).
     pub fn mark_dirty(&self) {
         self.dirty.store(true, Ordering::Relaxed);
     }
 
-    /// 計算結果を記録する。`totals` が部分的（[`FolderSizeTotals::is_partial`]）なら何もせず
-    /// `false` を返す（モジュール doc「保存しないもの」）。大小違いの綴りで既に別エントリが
-    /// あれば、それを消して今回の綴りへ置き換える（同じ場所が 2 件になるのを防ぐ）。
+    /// Records a computation result. If `totals` is partial ([`FolderSizeTotals::is_partial`]) it
+    /// does nothing and returns `false` (the module doc "What is not stored"). If another entry
+    /// already exists with a spelling that differs in case, it is removed and replaced with this
+    /// spelling (to prevent the same place from becoming 2 entries).
     pub fn record(
         &self,
         url: &str,
@@ -172,8 +193,9 @@ impl FolderSizeCache {
             modified: modified.map(to_unix_secs),
         };
         let mut map = self.lock();
-        // 間引いてから入れる。入れてから間引くと、同じ秒に記録したエントリどうし（1 回の計算で
-        // 測った複数の対象は同じ `now` を持つ）の中で、今入れたばかりのものが捨てられうる。
+        // Thin out and then insert. If inserted and then thinned, among entries recorded in the
+        // same second (the multiple targets measured in one computation have the same `now`), the
+        // one just inserted can be discarded.
         map.remove(&key);
         evict_to(&mut map, MAX_ENTRIES - 1);
         map.insert(key, entry);
@@ -182,11 +204,13 @@ impl FolderSizeCache {
         true
     }
 
-    /// 記録を引く。`row_modified` は今の一覧が持つ、そのフォルダー自身の `last_modified`。
+    /// Looks up a record. `row_modified` is the `last_modified` of that folder itself that the
+    /// current list holds.
     ///
-    /// 保存時の `modified` と `row_modified` が**両方** `Some` で食い違うなら、そのエントリを
-    /// 削除して `None` を返す（測り直しが必要）。どちらかが `None`（mtime を取得できない FS。
-    /// クラウドの一部等）なら照合できないので、キャッシュの値をそのまま返す。
+    /// If the stored `modified` and `row_modified` are **both** `Some` and differ, that entry is
+    /// deleted and `None` is returned (it must be measured again). If either is `None` (an FS that
+    /// cannot provide the mtime, some cloud ones, etc.), matching is impossible, so the cached
+    /// value is returned as it is.
     pub fn lookup(
         &self,
         url: &str,
@@ -206,7 +230,8 @@ impl FolderSizeCache {
         Some(entry.clone())
     }
 
-    /// `path` 自身と、その全祖先のエントリを削除する。配下の変更が祖先の合計にも効くため。
+    /// Deletes the entries of `path` itself and all its ancestors. Because a change below also
+    /// affects the totals of the ancestors.
     pub fn invalidate_with_ancestors(&self, path: &VirtualPath) {
         let mut map = self.lock();
         let removed_any = remove_with_ancestors(&mut map, path);
@@ -216,11 +241,12 @@ impl FolderSizeCache {
         }
     }
 
-    /// 背景 stat（#2327）で陳腐化を見つけたときに使う。`url` のエントリが存在し、その
-    /// `modified` と `measured_at` が `checked`（確認のために引いた記録）と**両方**一致する
-    /// ときだけ、そのエントリと祖先を削除して `true` を返す。一致しない（確認中に別のジョブが
-    /// 測り直して新しい記録に置き換わっていた）・存在しないなら何もせず `false`——確認後に
-    /// 測り直された新しい記録を、古い確認結果で消してしまわないための条件付き削除。
+    /// Used when staleness is found by the background stat (#2327). Only when an entry for `url`
+    /// exists and its `modified` and `measured_at` **both** match `checked` (the record looked up
+    /// for the check), it deletes that entry and its ancestors and returns `true`. If they do not
+    /// match (another job measured again during the check and replaced it with a new record) or it
+    /// does not exist, it does nothing and returns `false` — a conditional deletion so that a new
+    /// record measured again after the check is not erased by an old check result.
     pub fn invalidate_if_unchanged(&self, url: &str, checked: &FolderSizeCacheEntry) -> bool {
         let key = location_match_key(url);
         let mut map = self.lock();
@@ -242,15 +268,17 @@ impl FolderSizeCache {
         true
     }
 
-    /// `path` 自身とその配下すべてのエントリを削除する（祖先は触らない。祖先の無効化は
-    /// [`invalidate_with_ancestors`](Self::invalidate_with_ancestors) と組み合わせて呼ぶ）。
+    /// Deletes the entries of `path` itself and everything below it (the ancestors are not touched.
+    /// Invalidating the ancestors is called in combination with
+    /// [`invalidate_with_ancestors`](Self::invalidate_with_ancestors)).
     ///
-    /// 「配下」の判定は正規 URL の区切り単位で行う。単純な文字列前方一致だと `C:/a` が
-    /// `C:/ab` まで配下扱いしてしまうため、`<key>/` で始まるものだけを配下とみなす。
+    /// "Below" is decided by the delimiter unit of the canonical URL. With a plain string prefix
+    /// match, `C:/a` would treat even `C:/ab` as below it, so only entries that start with `<key>/`
+    /// are regarded as below.
     pub fn invalidate_subtree(&self, path: &VirtualPath) {
         let key = location_match_key(&path.to_canonical_url());
-        // ドライブのルートの正規 URL は `file:///C:/` と区切りで終わる。そこへもう 1 つ足すと
-        // `file:///c://` になり、配下が 1 件も前方一致しない。
+        // The canonical URL of a drive root ends with a delimiter, `file:///C:/`. Adding one more
+        // there gives `file:///c://`, and nothing below matches by prefix.
         let prefix = if key.ends_with('/') {
             key.clone()
         } else {
@@ -273,9 +301,9 @@ impl FolderSizeCache {
     }
 }
 
-/// `path` 自身と、その全祖先のエントリを `map` から削除する。1 件でも消したら `true`。
-/// [`FolderSizeCache::invalidate_with_ancestors`] と
-/// [`FolderSizeCache::invalidate_if_unchanged`] が共有する。
+/// Deletes the entries of `path` itself and all its ancestors from `map`. Returns `true` if even
+/// one was removed. Shared by [`FolderSizeCache::invalidate_with_ancestors`] and
+/// [`FolderSizeCache::invalidate_if_unchanged`].
 fn remove_with_ancestors(
     map: &mut HashMap<String, FolderSizeCacheEntry>,
     path: &VirtualPath,
@@ -292,8 +320,9 @@ fn remove_with_ancestors(
     removed_any
 }
 
-/// `measured_at` が最も新しい `limit` 件だけを残す。同じ時刻どうしはキーの順で決める
-/// （`HashMap` の反復順に任せると、どれが残るかが実行ごとに変わる）。
+/// Keeps only the `limit` entries with the newest `measured_at`. Ties in time are decided by key
+/// order (leaving it to the iteration order of `HashMap` would change which ones remain from run to
+/// run).
 fn evict_to(map: &mut HashMap<String, FolderSizeCacheEntry>, limit: usize) {
     if map.len() <= limit {
         return;
@@ -302,7 +331,7 @@ fn evict_to(map: &mut HashMap<String, FolderSizeCacheEntry>, limit: usize) {
         .iter()
         .map(|(k, v)| (k.clone(), v.measured_at))
         .collect();
-    // 古い順（昇順）に並べ、超過分を先頭から削る。
+    // Sort in ascending (oldest first) order and cut the excess from the front.
     keys.sort_by(|(ka, a), (kb, b)| a.cmp(b).then_with(|| ka.cmp(kb)));
     let excess = keys.len() - limit;
     for (key, _) in keys.into_iter().take(excess) {
@@ -310,8 +339,9 @@ fn evict_to(map: &mut HashMap<String, FolderSizeCacheEntry>, limit: usize) {
     }
 }
 
-/// 記録（`measured_at` / `modified`）と同じ秒への丸め。背景確認（#2327）の比較も同じ丸めで行う
-/// （片方だけ変えると `lookup` の照合と食い違う）。
+/// Rounding to the same second as the records (`measured_at` / `modified`). The comparison of the
+/// background check (#2327) uses the same rounding too (changing only one side would disagree with
+/// the matching of `lookup`).
 pub(crate) fn to_unix_secs(t: SystemTime) -> u64 {
     t.duration_since(SystemTime::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -354,7 +384,7 @@ mod tests {
         SystemTime::UNIX_EPOCH + Duration::from_secs(n)
     }
 
-    /// 大小の綴り違いは同じ場所として引ける。
+    /// Differences in letter case can be looked up as the same place.
     #[test]
     fn lookup_is_case_insensitive_for_file_urls() {
         let cache = FolderSizeCache::new();
@@ -364,11 +394,12 @@ mod tests {
         let queried = vpath(r"C:\work").to_canonical_url();
         let found = cache
             .lookup(&queried, None)
-            .expect("大小違いでも引けるはず");
+            .expect("it should be retrievable even with a different case");
         assert_eq!(found.bytes, 100);
     }
 
-    /// 大小違いの綴りで記録し直すと、2 件に増えず今回の綴りへ置き換わる。
+    /// Recording again with a spelling that differs in case does not grow to 2 entries but is
+    /// replaced with this spelling.
     #[test]
     fn record_replaces_a_differently_cased_key() {
         let cache = FolderSizeCache::new();
@@ -379,12 +410,20 @@ mod tests {
         assert!(cache.record(&lower, totals(200), None, secs(2000)));
 
         let snapshot = cache.snapshot();
-        assert_eq!(snapshot.len(), 1, "同じ場所は 1 件のまま: {snapshot:?}");
-        assert_eq!(snapshot[0].url, lower, "綴りは最新の記録へ更新されるはず");
+        assert_eq!(
+            snapshot.len(),
+            1,
+            "the same place stays one entry: {snapshot:?}"
+        );
+        assert_eq!(
+            snapshot[0].url, lower,
+            "the spelling should be updated to the latest record"
+        );
         assert_eq!(snapshot[0].bytes, 200);
     }
 
-    /// 保存時の mtime と一覧が今持つ mtime が食い違えば、そのエントリは捨てて `None`。
+    /// If the mtime at save and the mtime the list currently holds differ, that entry is discarded
+    /// and `None` is returned.
     #[test]
     fn mtime_mismatch_drops_the_entry() {
         let cache = FolderSizeCache::new();
@@ -394,41 +433,45 @@ mod tests {
         assert_eq!(
             cache.lookup(&url, Some(secs(600))),
             None,
-            "mtime が違うので捨てるはず"
+            "it should be discarded because the mtime differs"
         );
         assert_eq!(
             cache.lookup(&url, Some(secs(600))),
             None,
-            "既に消えているので再度引いても None"
+            "it is already gone, so None even if looked up again"
         );
-        assert!(cache.is_empty(), "食い違ったエントリは削除されているはず");
+        assert!(
+            cache.is_empty(),
+            "the mismatching entry should have been deleted"
+        );
     }
 
-    /// どちらかの mtime が取得できない（`None`）ときは照合せず、そのまま返す。
+    /// When either mtime cannot be obtained (`None`), no matching is done and it is returned as it
+    /// is.
     #[test]
     fn missing_mtime_on_either_side_is_not_compared() {
         let cache = FolderSizeCache::new();
         let url = vpath(r"C:\Work").to_canonical_url();
 
-        // 保存時に mtime が無い。
+        // There is no mtime at save.
         cache.record(&url, totals(100), None, secs(1000));
         assert_eq!(
             cache.lookup(&url, Some(secs(9999))).map(|e| e.bytes),
             Some(100),
-            "保存側に mtime が無ければ照合せず返すはず"
+            "if the saved side has no mtime, it should be returned without matching"
         );
 
-        // 保存時は mtime があるが、引く側が渡さない。
+        // There is an mtime at save, but the side that looks up does not pass one.
         let url2 = vpath(r"C:\Other").to_canonical_url();
         cache.record(&url2, totals(200), Some(secs(500)), secs(1000));
         assert_eq!(
             cache.lookup(&url2, None).map(|e| e.bytes),
             Some(200),
-            "引く側に mtime が無ければ照合せず返すはず"
+            "if the looking-up side has no mtime, it should be returned without matching"
         );
     }
 
-    /// partial な結果（読めない枝がある等）は記録されない。
+    /// A partial result (there is a branch that could not be read, etc.) is not recorded.
     #[test]
     fn partial_totals_are_not_recorded() {
         let cache = FolderSizeCache::new();
@@ -436,13 +479,11 @@ mod tests {
 
         assert!(!cache.record(&url, partial_totals(100), None, secs(1000)));
         assert!(cache.is_empty());
-        assert!(
-            !cache.take_dirty(),
-            "何も変わっていないので dirty は立たない"
-        );
+        assert!(!cache.take_dirty(), "nothing changed, so dirty is not set");
     }
 
-    /// 上限を超えたら `measured_at` が最も古いものから捨てる。
+    /// When the limit is exceeded, entries are discarded from the one with the oldest
+    /// `measured_at`.
     #[test]
     fn eviction_drops_the_oldest() {
         let cache = FolderSizeCache::new();
@@ -452,7 +493,8 @@ mod tests {
         }
         assert_eq!(cache.snapshot().len(), MAX_ENTRIES);
 
-        // 最古（dir0, measured_at=1000）より新しい 1 件を追加すると、最古が消えて件数は上限のまま。
+        // Adding one entry newer than the oldest (dir0, measured_at=1000) removes the oldest, and
+        // the count stays at the limit.
         let newest_url = vpath(r"C:\newest").to_canonical_url();
         cache.record(
             &newest_url,
@@ -462,21 +504,26 @@ mod tests {
         );
 
         let snapshot = cache.snapshot();
-        assert_eq!(snapshot.len(), MAX_ENTRIES, "上限を超えないはず");
+        assert_eq!(
+            snapshot.len(),
+            MAX_ENTRIES,
+            "it should not exceed the limit"
+        );
         let oldest_key = vpath(r"C:\dir0").to_canonical_url();
         assert!(
             cache.lookup(&oldest_key, None).is_none(),
-            "最も古いエントリは捨てられているはず"
+            "the oldest entry should have been discarded"
         );
         assert!(
             cache.lookup(&newest_url, None).is_some(),
-            "新しく足したエントリは残るはず"
+            "the newly added entry should remain"
         );
     }
 
-    /// 全件が同じ時刻でも、今記録したエントリは捨てられない（1 回の計算で測った複数の対象は
-    /// 同じ `now` を持つ）。入れてから間引くと、同時刻の中で `HashMap` の順に 1 件が落ち、
-    /// それが今入れたものになりうる。
+    /// Even if all entries have the same time, the entry just recorded is not discarded (the
+    /// multiple targets measured in one computation have the same `now`). If inserted and then
+    /// thinned, one entry among those with the same time drops in `HashMap` order, and it can be
+    /// the one just inserted.
     #[test]
     fn a_just_recorded_entry_survives_eviction_among_equal_times() {
         let cache = FolderSizeCache::new();
@@ -484,20 +531,20 @@ mod tests {
             let url = vpath(&format!(r"C:\dir{i}")).to_canonical_url();
             cache.record(&url, totals(1), None, secs(1000));
         }
-        // 同時刻どうしはキー順の先頭から捨てるので、先頭に来る名前にする（入れてから間引くと
-        // これが真っ先に落ちる）。
+        // Entries of the same time are discarded from the head of key order, so use a name that
+        // comes first (if inserted and then thinned, this would be the first to drop).
         let url = vpath(r"C:\aaa").to_canonical_url();
         cache.record(&url, totals(1), None, secs(1000));
 
         assert_eq!(cache.snapshot().len(), MAX_ENTRIES);
         assert!(
             cache.lookup(&url, None).is_some(),
-            "今記録したエントリが捨てられている"
+            "the entry just recorded was discarded"
         );
     }
 
-    /// ドライブのルートの配下も無効化できる。ルートの正規 URL は区切りで終わるので、素朴に
-    /// `/` を足すと前方一致が 1 件も当たらない。
+    /// The items below a drive root can also be invalidated. The canonical URL of the root ends
+    /// with a delimiter, so simply adding `/` would match nothing by prefix.
     #[test]
     fn invalidate_subtree_of_a_drive_root_removes_its_descendants() {
         let cache = FolderSizeCache::new();
@@ -513,18 +560,18 @@ mod tests {
         assert!(cache.lookup(&root.to_canonical_url(), None).is_none());
         assert!(
             cache.lookup(&child.to_canonical_url(), None).is_none(),
-            "ルートの配下が残っている"
+            "the items below the root remain"
         );
         assert!(
             cache
                 .lookup(&other_drive.to_canonical_url(), None)
                 .is_some(),
-            "別ドライブまで消してはならない"
+            "other drives must not be erased"
         );
     }
 
-    /// `C:\a\b` の無効化で、`C:\a\b` 自身とその全祖先（`C:\a`・`C:\`）が消え、
-    /// 兄弟（`C:\a\c`）は残る。
+    /// Invalidating `C:\a\b` removes `C:\a\b` itself and all its ancestors (`C:\a` and `C:\`), and
+    /// the sibling (`C:\a\c`) remains.
     #[test]
     fn invalidate_with_ancestors_keeps_siblings() {
         let cache = FolderSizeCache::new();
@@ -544,11 +591,12 @@ mod tests {
         assert!(cache.lookup(&root.to_canonical_url(), None).is_none());
         assert!(
             cache.lookup(&sibling.to_canonical_url(), None).is_some(),
-            "兄弟フォルダーは残るはず"
+            "the sibling folder should remain"
         );
     }
 
-    /// `C:\a` の配下無効化で `C:\a\b` は消えるが、`C:\ab`（前方一致するだけの別名）は残る。
+    /// Invalidating below `C:\a` removes `C:\a\b`, but `C:\ab` (a different name that only matches
+    /// by prefix) remains.
     #[test]
     fn invalidate_subtree_removes_descendants_but_not_prefix_siblings() {
         let cache = FolderSizeCache::new();
@@ -566,34 +614,34 @@ mod tests {
         assert!(cache.lookup(&descendant.to_canonical_url(), None).is_none());
         assert!(
             cache.lookup(&lookalike.to_canonical_url(), None).is_some(),
-            "前方一致するだけの別名は配下ではないはず"
+            "a different name that only matches by prefix should not be below"
         );
     }
 
-    /// dirty は変更があったときだけ立ち、`take_dirty` で読むと下りる。
+    /// dirty is set only when there was a change, and goes down when read with `take_dirty`.
     #[test]
     fn dirty_is_set_on_changes_and_cleared_by_take_dirty() {
         let cache = FolderSizeCache::new();
-        assert!(!cache.take_dirty(), "初期状態は dirty ではない");
+        assert!(!cache.take_dirty(), "it is not dirty in the initial state");
 
         let url = vpath(r"C:\Work").to_canonical_url();
         cache.record(&url, totals(100), None, secs(1000));
-        assert!(cache.take_dirty(), "record で dirty が立つはず");
-        assert!(!cache.take_dirty(), "take_dirty で下りているはず");
+        assert!(cache.take_dirty(), "record should set dirty");
+        assert!(!cache.take_dirty(), "take_dirty should have lowered it");
 
         cache.invalidate_with_ancestors(&vpath(r"C:\Work"));
-        assert!(cache.take_dirty(), "invalidate でも dirty が立つはず");
+        assert!(cache.take_dirty(), "invalidate should set dirty too");
 
-        // 無いものを無効化しても dirty は立たない。
+        // Invalidating something that does not exist does not set dirty.
         cache.invalidate_subtree(&vpath(r"C:\Nowhere"));
         assert!(
             !cache.take_dirty(),
-            "何も削除しなければ dirty は立たないはず"
+            "dirty should not be set if nothing is deleted"
         );
     }
 
-    /// `invalidate_if_unchanged` は、確認した記録が今もそのままなら消し、祖先も一緒に消す。
-    /// 無関係な場所は残る。
+    /// `invalidate_if_unchanged` removes the entry if the checked record is still as it was, and
+    /// removes the ancestors together. Unrelated places remain.
     #[test]
     fn invalidate_if_unchanged_removes_the_entry_and_ancestors() {
         let cache = FolderSizeCache::new();
@@ -613,23 +661,27 @@ mod tests {
         let child_url = child.to_canonical_url();
         let checked = cache
             .lookup(&child_url, Some(secs(500)))
-            .expect("記録を引けるはず");
+            .expect("the record should be retrievable");
 
         assert!(cache.invalidate_if_unchanged(&child_url, &checked));
-        assert!(cache.take_dirty(), "無効化で dirty が立つはず");
+        assert!(cache.take_dirty(), "invalidation should set dirty");
 
-        assert!(cache.lookup(&child_url, None).is_none(), "子は消えるはず");
+        assert!(
+            cache.lookup(&child_url, None).is_none(),
+            "the child should be gone"
+        );
         assert!(
             cache.lookup(&parent.to_canonical_url(), None).is_none(),
-            "親（祖先）も消えるはず"
+            "the parent (ancestor) should be gone too"
         );
         assert!(
             cache.lookup(&other.to_canonical_url(), None).is_some(),
-            "無関係な場所は残るはず"
+            "an unrelated place should remain"
         );
     }
 
-    /// 確認した後に測り直されて新しい記録に置き換わっていたら、消さず `false` を返す。
+    /// If it was measured again after the check and replaced with a new record, it is not removed
+    /// and `false` is returned.
     #[test]
     fn invalidate_if_unchanged_keeps_a_rerecorded_entry() {
         let cache = FolderSizeCache::new();
@@ -638,25 +690,26 @@ mod tests {
 
         let checked = cache
             .lookup(&url, Some(secs(500)))
-            .expect("記録を引けるはず");
+            .expect("the record should be retrievable");
 
-        // 確認後に別のジョブが測り直し、新しい measured_at で記録し直した。
+        // After the check, another job measured again and recorded again with a new measured_at.
         cache.record(&url, totals(200), Some(secs(500)), secs(2000));
         cache.take_dirty();
 
         assert!(!cache.invalidate_if_unchanged(&url, &checked));
         assert!(
             !cache.take_dirty(),
-            "何も削除しなければ dirty は立たないはず"
+            "dirty should not be set if nothing is deleted"
         );
         assert_eq!(
             cache.lookup(&url, Some(secs(500))).map(|e| e.bytes),
             Some(200),
-            "測り直された新しい記録が残るはず"
+            "the new record that was measured again should remain"
         );
     }
 
-    /// `load` は既存内容を置き換え、dirty を立てない（起動時の読み込みは「変更」ではない）。
+    /// `load` replaces the existing content and does not set dirty (loading at startup is not a
+    /// "change").
     #[test]
     fn load_replaces_and_does_not_mark_dirty() {
         let cache = FolderSizeCache::new();
@@ -674,10 +727,10 @@ mod tests {
             modified: None,
         }]);
 
-        assert!(!cache.take_dirty(), "load は dirty を立てないはず");
+        assert!(!cache.take_dirty(), "load should not set dirty");
         assert!(
             cache.lookup(&url, None).is_none(),
-            "load は既存内容を置き換えるはず"
+            "load should replace the existing content"
         );
         assert_eq!(cache.lookup(&loaded_url, None).map(|e| e.bytes), Some(42));
     }

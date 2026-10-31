@@ -1,22 +1,27 @@
-//! 一括リネームの置換文字列・連番の接頭辞/接尾辞に差し込むトークン（#2573 / #1370）。
+//! Tokens inserted into the replacement string and the counter prefix/suffix of bulk rename (#2573
+//! / #1370).
 //!
-//! メタデータの `{taken}` / `{taken:<strftime書式>}` / `{width}` / `{height}` / `{title}` /
-//! `{artist}` / `{album}` / `{pages}`（#2573）と、ファイルの日時 `{created}` / `{modified}`
-//! （書式は `{taken}` と同じ）・所在の `{parent}` / `{grandparent}`（#1370）を解釈する。
-//! 未知の `{foo}` や閉じ括弧の無い `{` は文字のまま残し、エスケープ記法は持たない。
+//! Interprets the metadata tokens `{taken}` / `{taken:<strftime format>}` / `{width}` / `{height}`
+//! / `{title}` / `{artist}` / `{album}` / `{pages}` (#2573), the file dates `{created}` /
+//! `{modified}` (the format is the same as `{taken}`), and the location tokens `{parent}` /
+//! `{grandparent}` (#1370). An unknown `{foo}` or a `{` without a closing brace is left as literal
+//! characters, and there is no escape notation.
 //!
-//! 値の出所は 2 つある。メタデータと日時は項目ごとに背景で読む（[`ItemFacts`]。読み終えるまでは
-//! [`Scanned::Pending`]）。親・祖父のフォルダー名はパスから組めるので読み込みを待たない
-//! （[`PathNames`]）。どちらを要るかは [`Token::needs_scan`] が決める。
+//! Values come from two sources. Metadata and dates are read in the background per item
+//! ([`ItemFacts`]; until the read finishes it is [`Scanned::Pending`]). The names of the parent and
+//! grandparent folders can be built from the path, so they do not wait for a read ([`PathNames`]).
+//! [`Token::needs_scan`] decides which one is needed.
 //!
-//! 展開した値は [`sanitize_value`] でファイル名に使えない文字を `_` へ置換し、前後の空白を
-//! 落とす。正規化後に空なら「値なし」として [`TokenUnavailable::Missing`] を返す。
-//! 値の読み込みが済んでいない項目は [`TokenUnavailable::Pending`]（こちらが優先）。
+//! The expanded value goes through [`sanitize_value`], which replaces characters unusable in file
+//! names with `_` and trims surrounding whitespace. If it is empty after normalization it returns
+//! [`TokenUnavailable::Missing`] as "no value". An item whose values have not been read yet is
+//! [`TokenUnavailable::Pending`] (this takes priority).
 //!
-//! 項目そのものから組む `{name}` / `{name:<範囲>}` / `{ext}` / `{counter}` /
-//! `{counter:<開始>+<増分>:<桁数><基数>}`（#1386）は第 3 の出所で、[`ItemContext`] から引く。
-//! 元の名前の一部は名前として正しい文字列なので [`sanitize_value`] を通さず（前後の空白を
-//! 落とすと部分文字列が壊れる）、空になっても値なしにしない（範囲外の切り出しは空が正しい）。
+//! `{name}` / `{name:<range>}` / `{ext}` / `{counter}` / `{counter:<start>+<step>:<width><base>}`
+//! (#1386), built from the item itself, are the third source and are looked up from
+//! [`ItemContext`]. A part of the original name is a string that is valid as a name, so it does not
+//! go through [`sanitize_value`] (trimming whitespace would break the substring), and it does not
+//! become "no value" even if empty (for an out-of-range slice, empty is correct).
 
 use crate::application::batch_rename::MAX_ZERO_PAD_WIDTH;
 use crate::domain::item_metadata::ItemMetadata;
@@ -26,16 +31,17 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::SystemTime;
 
-/// 日時トークン（`{taken}` / `{created}` / `{modified}`）の書式省略時の既定。
+/// The default format when the format of a date token (`{taken}` / `{created}` / `{modified}`) is
+/// omitted.
 pub const DEFAULT_DATE_FORMAT: &str = "%Y%m%d_%H%M%S";
 
-/// テンプレートの解析エラー。メッセージの i18n は呼び出し側（presentation）の仕事。
+/// A template parse error. The i18n of the message is the caller's (presentation) job.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TemplateError {
-    /// 日時トークン（`{taken:<書式>}` 等）の書式が strftime として解釈できない。
+    /// The format of a date token (`{taken:<format>}` and so on) cannot be interpreted as strftime.
     InvalidDateFormat(String),
-    /// `{name:<範囲>}` / `{counter:<指定>}` の指定が読めない（#1386）。保持するのは `{` `}` を
-    /// 含むトークン全体（`{counter:+}`）。
+    /// The specification of `{name:<range>}` / `{counter:<spec>}` cannot be read (#1386). What is
+    /// held is the whole token including `{` `}` (`{counter:+}`).
     InvalidToken(String),
 }
 
@@ -48,16 +54,17 @@ impl std::fmt::Display for TemplateError {
     }
 }
 
-/// トークンを展開できなかった理由。
+/// The reason a token could not be expanded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TokenUnavailable {
-    /// メタデータの読み込みが未完了（実行を止める）。
+    /// Reading the metadata is not finished (stops execution).
     Pending,
-    /// 読み込みは済んだが参照先の値が無い（その項目だけスキップする）。
+    /// Reading is finished but the referenced value does not exist (only that item is skipped).
     Missing,
 }
 
-/// 1 項目について背景で読む値（メタデータと日時）。値の無いフィールドは `None`。
+/// Values read in the background for one item (metadata and dates). A field without a value is
+/// `None`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ItemFacts {
     pub metadata: Option<Arc<ItemMetadata>>,
@@ -65,44 +72,46 @@ pub struct ItemFacts {
     pub modified: Option<SystemTime>,
 }
 
-/// 背景読み取りの引き当て結果。
+/// The result of looking up a background read.
 #[derive(Clone, Copy, Debug)]
 pub enum Scanned<'a> {
-    /// 読み込み未完了。
+    /// Reading is not finished.
     Pending,
-    /// 読み込み済み。何も読めなかった項目は `None`。
+    /// Already read. `None` for an item from which nothing could be read.
     Ready(Option<&'a ItemFacts>),
 }
 
-/// パスから組める所在の名前。組めない（ドライブ直下・仮想パス等）ものは `None`。
+/// Names of the location that can be built from the path. `None` for those that cannot be built
+/// (directly under a drive, virtual paths and so on).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PathNames<'a> {
     pub parent: Option<&'a str>,
     pub grandparent: Option<&'a str>,
 }
 
-/// 項目そのものから組む値の出所（`{name}` / `{ext}` / `{counter}`, #1386）。
+/// The source of values built from the item itself (`{name}` / `{ext}` / `{counter}`, #1386).
 #[derive(Clone, Copy, Debug)]
 pub struct ItemContext<'a> {
-    /// ルールが見る範囲で切り出した元の名前（拡張子を対象に含めないなら拡張子を除いた部分）。
+    /// The original name cut out in the range the rule looks at (the part without the extension if
+    /// the extension is not included in the target).
     pub original: &'a str,
-    /// 元の名前の拡張子（`.` 付き。無ければ空）。
+    /// The extension of the original name (with the `.`; empty if there is none).
     pub ext: &'a str,
-    /// バッチ内の順序（0 始まり）。連番の採番に使う。
+    /// The order within the batch (0-based). Used for numbering the counter.
     pub index: usize,
 }
 
-/// 1 項目のトークン値の引き当て口。
+/// The lookup point for the token values of one item.
 #[derive(Clone, Copy, Debug)]
 pub struct TokenLookup<'a> {
     pub names: PathNames<'a>,
     pub scanned: Scanned<'a>,
-    /// 項目そのもの（#1386）。`None` なら `{name}` / `{ext}` / `{counter}` は値なし。
+    /// The item itself (#1386). If `None`, `{name}` / `{ext}` / `{counter}` have no value.
     pub item: Option<ItemContext<'a>>,
 }
 
 impl TokenLookup<'static> {
-    /// どの値も持たない引き当て口（トークンはすべて値なし）。
+    /// A lookup point that holds no values (all tokens have no value).
     pub const EMPTY: Self = Self {
         names: PathNames {
             parent: None,
@@ -114,7 +123,7 @@ impl TokenLookup<'static> {
 }
 
 impl<'a> TokenLookup<'a> {
-    /// 所在の名前を持たず、背景読み取りの結果だけを持つ引き当て口。
+    /// A lookup point that holds no location names and only the result of the background read.
     pub fn scanned(scanned: Scanned<'a>) -> Self {
         Self {
             names: PathNames::default(),
@@ -123,7 +132,7 @@ impl<'a> TokenLookup<'a> {
         }
     }
 
-    /// 項目そのもの（[`ItemContext`]）を差し替えた写し。
+    /// A copy with the item itself ([`ItemContext`]) replaced.
     pub fn with_item(self, item: ItemContext<'a>) -> Self {
         Self {
             item: Some(item),
@@ -132,8 +141,9 @@ impl<'a> TokenLookup<'a> {
     }
 }
 
-/// `{name:<範囲>}` の範囲（#1386）。位置は **1 始まり・両端を含む**文字（Unicode スカラー値）
-/// 単位で、負の値は末尾から数える（`-1` が最後の文字）。省略した端は先頭／末尾。
+/// The range of `{name:<range>}` (#1386). Positions are counted in units of characters (Unicode
+/// scalar values) that are **1-based and inclusive of both ends**, and a negative value counts from
+/// the end (`-1` is the last character). An omitted end means the start / the end.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NameRange {
     pub start: Option<i64>,
@@ -141,13 +151,14 @@ pub struct NameRange {
 }
 
 impl NameRange {
-    /// 名前全体（`{name}`）。
+    /// The whole name (`{name}`).
     pub const ALL: Self = Self {
         start: None,
         end: None,
     };
 
-    /// `2..5` / `3..` / `..5` / `-3..` / `4`（1 文字）を読む。`0` と数でないものは `None`。
+    /// Reads `2..5` / `3..` / `..5` / `-3..` / `4` (one character). `0` and non-numbers give
+    /// `None`.
     fn parse(spec: &str) -> Option<Self> {
         let pos = |s: &str| -> Option<Option<i64>> {
             if s.is_empty() {
@@ -173,7 +184,8 @@ impl NameRange {
         }
     }
 
-    /// `s` から範囲を切り出す。範囲外は名前の端で切り詰め、始点が終点を越えたら空。
+    /// Cuts the range out of `s`. An out-of-range part is clipped to the edge of the name, and if
+    /// the start passes the end the result is empty.
     pub fn slice(self, s: &str) -> String {
         let chars: Vec<char> = s.chars().collect();
         let len = chars.len() as i64;
@@ -187,19 +199,20 @@ impl NameRange {
     }
 }
 
-/// 連番の基数（#1386）。
+/// The base of the counter (#1386).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Radix {
     #[default]
     Decimal,
-    /// 16 進・小文字（`{counter:x}`）。
+    /// Hexadecimal, lowercase (`{counter:x}`).
     HexLower,
-    /// 16 進・大文字（`{counter:X}`）。
+    /// Hexadecimal, uppercase (`{counter:X}`).
     HexUpper,
 }
 
-/// `{counter:<開始>+<増分>:<桁数><基数>}` の指定（#1386。Total Commander の `[C10+5:3]` 相当）。
-/// どの部分も省略でき、省略した値はダイアログの「連番」行の既定（[`CounterDefaults`]）に従う。
+/// The specification of `{counter:<start>+<step>:<width><base>}` (#1386; equivalent to `[C10+5:3]`
+/// of Total Commander). Any part can be omitted, and an omitted value follows the default of the
+/// "Counter" row of the dialog ([`CounterDefaults`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct CounterSpec {
     pub start: Option<u64>,
@@ -209,7 +222,8 @@ pub struct CounterSpec {
 }
 
 impl CounterSpec {
-    /// `10+5:3x` の形を読む。各部は ASCII 数字だけで、書いたのに空（`+` だけ等）なら `None`。
+    /// Reads the form `10+5:3x`. Each part is only ASCII digits, and if it is written but empty
+    /// (only `+` and so on) the result is `None`.
     fn parse(spec: &str) -> Option<Self> {
         let (spec, radix) = if let Some(s) = spec.strip_suffix('x') {
             (s, Radix::HexLower)
@@ -245,8 +259,8 @@ impl CounterSpec {
         })
     }
 
-    /// バッチ内 `index` 番目の番号を整形する。巨大な開始値・増分は飽和させ、桁数は
-    /// [`MAX_ZERO_PAD_WIDTH`] で頭打ちにする。
+    /// Formats the number at `index` within the batch. A huge start value or step saturates, and
+    /// the width is capped at [`MAX_ZERO_PAD_WIDTH`].
     fn format(self, index: usize) -> String {
         let d = CounterDefaults::default();
         let n = self
@@ -262,12 +276,12 @@ impl CounterSpec {
     }
 }
 
-/// `{counter}` の省略値（ダイアログの「連番」行, #1386）。
+/// The omitted-value defaults of `{counter}` (the "Counter" row of the dialog, #1386).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CounterDefaults {
     pub start: u64,
     pub step: u64,
-    /// ゼロ埋めの最小桁数。`0` ならゼロ埋めしない。
+    /// The minimum width of the zero padding. If `0`, no zero padding.
     pub width: usize,
 }
 
@@ -281,14 +295,14 @@ impl Default for CounterDefaults {
     }
 }
 
-/// 日時トークンが指す日時。
+/// The date that a date token points to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DateField {
-    /// 撮影日時（メタデータ）。
+    /// The shooting date and time (metadata).
     Taken,
-    /// 作成日時（FS）。
+    /// The creation date and time (FS).
     Created,
-    /// 更新日時（FS）。
+    /// The modification date and time (FS).
     Modified,
 }
 
@@ -304,19 +318,19 @@ impl DateField {
     }
 }
 
-/// 値を展開文字列へ入れるときの退避方式。
+/// How to escape a value when putting it into the expansion string.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ValueEscape {
-    /// そのまま挿入する（固定文字列の置換）。
+    /// Insert as is (replacement of a fixed string).
     None,
-    /// `$` を `$$` へ退避する（正規表現の展開文字列に入れる値）。
+    /// Escape `$` as `$$` (a value that goes into the expansion string of a regular expression).
     Dollar,
 }
 
-/// 差し込めるトークン。
+/// A token that can be inserted.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Token {
-    /// 日時。保持するのは strftime 書式（省略時は [`DEFAULT_DATE_FORMAT`]）。
+    /// A date. What is held is the strftime format (when omitted, [`DEFAULT_DATE_FORMAT`]).
     Date(DateField, String),
     Width,
     Height,
@@ -324,20 +338,20 @@ pub enum Token {
     Artist,
     Album,
     Pages,
-    /// 項目を含むフォルダーの名前（#1370）。
+    /// The name of the folder containing the item (#1370).
     Parent,
-    /// その 1 つ上のフォルダーの名前（#1370）。
+    /// The name of the folder one level above it (#1370).
     Grandparent,
-    /// 元の名前（の一部, #1386）。
+    /// The original name (a part of it, #1386).
     Name(NameRange),
-    /// 元の拡張子（`.` 付き, #1386）。
+    /// The original extension (with the `.`, #1386).
     Ext,
-    /// 連番（#1386）。
+    /// The counter (#1386).
     Counter(CounterSpec),
 }
 
 impl Token {
-    /// `{` と `}` の間の文字列を解釈する。未知の名前は `Ok(None)`。
+    /// Interprets the string between `{` and `}`. An unknown name gives `Ok(None)`.
     fn parse(body: &str) -> Result<Option<Token>, TemplateError> {
         let tok = match body {
             "width" => Token::Width,
@@ -359,8 +373,9 @@ impl Token {
         Ok(Some(tok))
     }
 
-    /// `{name}` / `{name:<範囲>}` / `{counter}` / `{counter:<指定>}`（#1386）。`{namex}` のような
-    /// 別の名前は `Ok(None)`。指定が読めなければ [`TemplateError::InvalidToken`]。
+    /// `{name}` / `{name:<range>}` / `{counter}` / `{counter:<spec>}` (#1386). A different name
+    /// such as `{namex}` gives `Ok(None)`. If the specification cannot be read,
+    /// [`TemplateError::InvalidToken`].
     fn parse_item(body: &str) -> Result<Option<Token>, TemplateError> {
         let invalid = || TemplateError::InvalidToken(format!("{{{body}}}"));
         for (name, is_name) in [("name", true), ("counter", false)] {
@@ -386,8 +401,8 @@ impl Token {
         Ok(None)
     }
 
-    /// 項目そのもの（[`ItemContext`]）から組む値。対象外のトークンは `None`、項目が無ければ
-    /// `Some(None)`（値なし）。
+    /// A value built from the item itself ([`ItemContext`]). `None` for a token that is not
+    /// covered, and `Some(None)` (no value) if there is no item.
     fn item_value(&self, lookup: &TokenLookup<'_>) -> Option<Option<String>> {
         let item = lookup.item;
         Some(match self {
@@ -398,21 +413,22 @@ impl Token {
         })
     }
 
-    /// `{taken}` / `{taken:<書式>}` の形の日時トークン（`created` / `modified` も同じ）。
+    /// A date token of the form `{taken}` / `{taken:<format>}` (`created` / `modified` are the
+    /// same).
     fn parse_date(body: &str) -> Result<Option<Token>, TemplateError> {
         for field in DateField::ALL {
             let Some(rest) = body.strip_prefix(field.name()) else {
                 continue;
             };
             let fmt = match rest.strip_prefix(':') {
-                // 空の書式は既定書式と同じ扱いにする。
+                // An empty format is treated the same as the default format.
                 None if rest.is_empty() => DEFAULT_DATE_FORMAT,
                 Some("") => DEFAULT_DATE_FORMAT,
                 Some(fmt) => {
                     validate_date_format(fmt)?;
                     fmt
                 }
-                // `{takenx}` のような別の名前。
+                // A different name such as `{takenx}`.
                 None => continue,
             };
             return Ok(Some(Token::Date(field, fmt.to_string())));
@@ -420,8 +436,9 @@ impl Token {
         Ok(None)
     }
 
-    /// 背景読み取り（[`ItemFacts`]）の値を要るか。所在の名前はパスから、元の名前・連番は
-    /// 項目そのものから組むので要らない。
+    /// Whether it needs the values of the background read ([`ItemFacts`]). The location names are
+    /// built from the path, and the original name and counter from the item itself, so they are not
+    /// needed.
     fn needs_scan(&self) -> bool {
         !matches!(
             self,
@@ -429,7 +446,7 @@ impl Token {
         )
     }
 
-    /// FS の日時（[`ItemFacts::created`] / [`ItemFacts::modified`]）を要るか。
+    /// Whether it needs the FS dates ([`ItemFacts::created`] / [`ItemFacts::modified`]).
     fn needs_fs_times(&self) -> bool {
         matches!(
             self,
@@ -437,7 +454,8 @@ impl Token {
         )
     }
 
-    /// 正規化前の値。参照先が無ければ `Ok(None)`、読み込みが済んでいなければ `Err(Pending)`。
+    /// The value before normalization. `Ok(None)` if the referenced value does not exist, and
+    /// `Err(Pending)` if reading is not finished.
     fn raw_value(&self, lookup: &TokenLookup<'_>) -> Result<Option<String>, TokenUnavailable> {
         match self {
             Token::Parent => return Ok(lookup.names.parent.map(str::to_string)),
@@ -467,17 +485,19 @@ impl Token {
                 .map(|m| m.artists.join("; ")),
             Token::Album => m.and_then(|m| m.album.clone()),
             Token::Pages => m.and_then(|m| m.page_count).map(|v| v.to_string()),
-            // 上で返している（所在の名前は読み取りの状態に関わらず引ける）。
+            // already returned above (location names can be looked up regardless of the read
+            // state).
             Token::Parent => lookup.names.parent.map(str::to_string),
             Token::Grandparent => lookup.names.grandparent.map(str::to_string),
-            // [`Self::item_value`] が引く（[`RenameTemplate::expand`] はここへ来させない）。
+            // [`Self::item_value`] looks it up ([`RenameTemplate::expand`] is not made to come
+            // here).
             Token::Name(_) | Token::Ext | Token::Counter(_) => None,
         })
     }
 }
 
-/// 書式を strftime として解析し、解釈できなければエラーにする。表示時の panic を避けるため
-/// 実際に整形も試す。
+/// Parses the format as strftime and makes it an error if it cannot be interpreted. To avoid a
+/// panic at display time, it also actually tries formatting.
 fn validate_date_format(fmt: &str) -> Result<(), TemplateError> {
     let bad = || TemplateError::InvalidDateFormat(fmt.to_string());
     if StrftimeItems::new(fmt).any(|i| matches!(i, Item::Error)) {
@@ -487,15 +507,15 @@ fn validate_date_format(fmt: &str) -> Result<(), TemplateError> {
     format_date(&sample, fmt).map(|_| ()).ok_or_else(bad)
 }
 
-/// `Display` の失敗（`to_string` なら panic する）を `None` で受ける整形。
+/// A formatter that receives a failure of `Display` (which would make `to_string` panic) as `None`.
 fn format_date(dt: &DateTime<Local>, fmt: &str) -> Option<String> {
     let mut out = String::new();
     write!(out, "{}", dt.format_with_items(StrftimeItems::new(fmt))).ok()?;
     Some(out)
 }
 
-/// ファイル名に使えない文字（`\ / : * ? " < > |` と制御文字）を `_` に置換し、前後の空白を
-/// 落とす。結果が空なら `None`（値なし）。
+/// Replaces characters unusable in file names (`\ / : * ? " < > |` and control characters) with `_`
+/// and trims surrounding whitespace. If the result is empty, `None` (no value).
 pub fn sanitize_value(raw: &str) -> Option<String> {
     let replaced: String = raw
         .chars()
@@ -515,15 +535,17 @@ pub fn sanitize_value(raw: &str) -> Option<String> {
     }
 }
 
-/// 正規表現の置換文字列のリテラル部分を、後ろに何が連結されても意味が変わらない形へ書き換える。
+/// Rewrites the literal parts of a regular-expression replacement string into a form whose meaning
+/// does not change no matter what is concatenated after.
 ///
-/// - `$name` / `$1` → `${name}` / `${1}`（名前の終わりを明示する）
-/// - `$$` と `${...}` はそのまま
-/// - 名前の続かない単独の `$` → `$$`（regex クレートでは元々リテラルの `$`。後ろにトークンの値が
-///   来ると `$値` という参照になってしまうので、退避形で固定する）
+/// - `$name` / `$1` -> `${name}` / `${1}` (makes the end of the name explicit)
+/// - `$$` and `${...}` stay as they are
+/// - A lone `$` not followed by a name -> `$$` (originally a literal `$` in the regex crate. If a
+///   token value came after it, it would become a reference like `$value`, so it is fixed with the
+///   escaped form)
 ///
-/// どれも regex クレートの展開規則の下で意味を変えない書き換えで、トークンを含まない置換文字列の
-/// 結果は従来と同じ。
+/// All of these are rewrites that do not change meaning under the regex crate's expansion rules,
+/// and for a replacement string without tokens the result is the same as before.
 fn normalize_regex_refs(text: &str) -> String {
     let is_name = |c: char| c == '_' || c.is_ascii_alphanumeric();
     let chars: Vec<char> = text.chars().collect();
@@ -541,7 +563,8 @@ fn normalize_regex_refs(text: &str) -> String {
                 i += 2;
             }
             Some('{') => {
-                // `${...}` は閉じ括弧まで写す（閉じなければ regex 側でもリテラル扱いの残り）。
+                // `${...}` is copied up to the closing brace (if not closed, the rest is treated as
+                // a literal on the regex side too).
                 let end = chars[i..]
                     .iter()
                     .position(|&c| c == '}')
@@ -568,11 +591,12 @@ fn normalize_regex_refs(text: &str) -> String {
     out
 }
 
-/// 実パスから親・祖父のフォルダー名を組む（`{parent}` / `{grandparent}` の値, #1370）。
-/// ルート（`C:\`・`\\server\share`）は名前を持たないので `None`。
+/// Builds the parent and grandparent folder names from a real path (the values of `{parent}` /
+/// `{grandparent}`, #1370). A root (`C:\`, `\\server\share`) has no name, so `None`.
 ///
-/// 仮想パス（クラウド・接続型・書庫）には使わない——Google Drive の `gdrive://{id}` のように
-/// パスの親がフォルダーを表さない形があるため、判定は呼び出し側が持つ。
+/// It is not used for virtual paths (cloud, connection-type, archive) -- there are forms such as
+/// `gdrive://{id}` of Google Drive where the parent of the path does not denote a folder, so the
+/// decision is the caller's.
 pub fn folder_names(path: &std::path::Path) -> (Option<String>, Option<String>) {
     let name = |p: Option<&std::path::Path>| {
         p.and_then(std::path::Path::file_name)
@@ -582,21 +606,21 @@ pub fn folder_names(path: &std::path::Path) -> (Option<String>, Option<String>) 
     (name(parent), name(parent.and_then(std::path::Path::parent)))
 }
 
-/// テンプレートの 1 片。
+/// One piece of a template.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Segment {
     Text(String),
     Token(Token),
 }
 
-/// トークンを含みうる文字列。
+/// A string that may contain tokens.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RenameTemplate {
     segments: Vec<Segment>,
 }
 
 impl RenameTemplate {
-    /// トークンを解釈しない、全体がリテラルのテンプレート。
+    /// A template that does not interpret tokens and is entirely literal.
     pub fn literal(text: impl Into<String>) -> Self {
         let text = text.into();
         let segments = if text.is_empty() {
@@ -607,18 +631,22 @@ impl RenameTemplate {
         Self { segments }
     }
 
-    /// 文字列を解析する。未知の `{foo}` と閉じ括弧の無い `{` はそのまま文字として残す。
+    /// Parses a string. An unknown `{foo}` and a `{` without a closing brace are left as plain
+    /// characters.
     pub fn parse(src: &str) -> Result<Self, TemplateError> {
         Self::parse_inner(src, false)
     }
 
-    /// 正規表現の置換文字列として解析する。[`Self::parse`] との違いは 2 つ:
+    /// Parses as a regular-expression replacement string. There are two differences from
+    /// [`Self::parse`]:
     ///
-    /// - 直前が `$` の `{...}`（`${1}` / `${name}`）はキャプチャ参照なのでトークンとして読まない。
-    ///   読むと、`(?P<title>…)` を `${title}` で参照していた既存の置換がメタデータへ化ける。
-    /// - リテラル部分の参照を区切りの明確な形へ正規化する（[`normalize_regex_refs`]）。
-    ///   regex クレートは `$name` の名前を英数字と `_` の最長一致で読むため、`$1{title}` の
-    ///   `$1` がトークンの値（`Sunset`）と連結されて `$1Sunset` という別の名前になり、空へ展開される。
+    /// - A `{...}` immediately preceded by `$` (`${1}` / `${name}`) is a capture reference, so it
+    ///   is not read as a token. If it were, an existing replacement that referenced `(?P<title>…)`
+    ///   with `${title}` would turn into metadata.
+    /// - The references in the literal parts are normalized into a form with clear delimiters
+    ///   ([`normalize_regex_refs`]). The regex crate reads the name of `$name` as the longest run
+    ///   of alphanumerics and `_`, so the `$1` of `$1{title}` would be concatenated with the token
+    ///   value (`Sunset`) into a different name, `$1Sunset`, and expand to empty.
     pub fn parse_regex_replacement(src: &str) -> Result<Self, TemplateError> {
         Ok(Self::parse_inner(src, true)?.map_text(normalize_regex_refs))
     }
@@ -630,7 +658,8 @@ impl RenameTemplate {
         while let Some(open) = rest.find('{') {
             text.push_str(&rest[..open]);
             let after = &rest[open + 1..];
-            // `$$` は `$` の退避なので、`{` の直前の `$` の連なりが奇数個のときだけ参照の `${`。
+            // `$$` is the escape of `$`, so it is a `${` reference only when the run of `$` just
+            // before `{` has an odd length.
             let is_capture = dollar_brace_is_capture
                 && text.chars().rev().take_while(|&c| c == '$').count() % 2 == 1;
             if !is_capture
@@ -644,7 +673,8 @@ impl RenameTemplate {
                 rest = &after[close + 1..];
                 continue;
             }
-            // トークンでなければ `{` だけを文字として消費し、その直後から読み直す。
+            // If it is not a token, consume only the `{` as a character and resume reading right
+            // after it.
             text.push('{');
             rest = after;
         }
@@ -655,36 +685,39 @@ impl RenameTemplate {
         Ok(Self { segments })
     }
 
-    /// 1 つでもトークンを含むか（＝項目ごとに展開が要るか）。
+    /// Whether it contains even one token (= whether per-item expansion is needed).
     pub fn has_tokens(&self) -> bool {
         self.segments.iter().any(|s| matches!(s, Segment::Token(_)))
     }
 
-    /// 元の名前か拡張子（`{name}` / `{name:<範囲>}` / `{ext}`）を 1 つでも含むか。偽なら
-    /// 元の名前を捨てて作り直すテンプレート（`{counter}` だけ等）で、拡張子も残らない。
+    /// Whether it contains even one of the original name or extension (`{name}` / `{name:<range>}`
+    /// / `{ext}`). If false, it is a template that discards the original name and rebuilds it (only
+    /// `{counter}` and so on), and the extension does not remain either.
     pub fn refers_to_original(&self) -> bool {
         self.segments
             .iter()
             .any(|s| matches!(s, Segment::Token(Token::Name(_) | Token::Ext)))
     }
 
-    /// 背景読み取り（メタデータ・日時）を要るトークンを含むか。`{parent}` だけなら偽。
+    /// Whether it contains a token that needs a background read (metadata, dates). False for
+    /// `{parent}` alone.
     pub fn needs_scan(&self) -> bool {
         self.segments
             .iter()
             .any(|s| matches!(s, Segment::Token(t) if t.needs_scan()))
     }
 
-    /// FS の日時を要るトークン（`{created}` / `{modified}`）を含むか。`{taken}` は撮影日時
-    /// （メタデータ）なので含めない。
+    /// Whether it contains a token that needs the FS dates (`{created}` / `{modified}`). `{taken}`
+    /// is the shooting date and time (metadata), so it is not included.
     pub fn needs_fs_times(&self) -> bool {
         self.segments
             .iter()
             .any(|s| matches!(s, Segment::Token(t) if t.needs_fs_times()))
     }
 
-    /// 省略した連番の指定（開始・増分・桁数）を `defaults` で埋めた写し（#1386）。`{counter}`
-    /// の既定はテンプレートを組む側（ダイアログの「連番」行）が持つので、解析の後で当てる。
+    /// A copy with the omitted counter specification (start, step, width) filled in with `defaults`
+    /// (#1386). The default of `{counter}` is held by the side that builds the template (the
+    /// "Counter" row of the dialog), so it is applied after parsing.
     pub fn with_counter_defaults(mut self, defaults: CounterDefaults) -> Self {
         for seg in &mut self.segments {
             if let Segment::Token(Token::Counter(spec)) = seg {
@@ -696,8 +729,8 @@ impl RenameTemplate {
         self
     }
 
-    /// リテラル部分だけを `f` で変換した写しを返す（ワイルドカードの `*` / `?` 変換用）。
-    /// `f` はテンプレート先頭から順に呼ばれる。
+    /// Returns a copy with only the literal parts converted by `f` (for converting the wildcards
+    /// `*` / `?`). `f` is called in order from the start of the template.
     pub fn map_text(&self, mut f: impl FnMut(&str) -> String) -> Self {
         let segments = self
             .segments
@@ -710,11 +743,12 @@ impl RenameTemplate {
         Self { segments }
     }
 
-    /// トークンを `lookup` の値で置き換えた文字列を返す。リテラル部分はそのまま、トークンの値は
-    /// `escape` に従って退避する。
+    /// Returns the string with tokens replaced by the values of `lookup`. Literal parts stay as
+    /// they are, and token values are escaped according to `escape`.
     ///
-    /// 値の無いトークンがあっても最後まで見て、読み込み中のトークンが 1 つでもあれば
-    /// `Pending` を返す（`{parent}` の値が無いことより、まだ読めていないことを優先して示す）。
+    /// Even if some token has no value, it looks through to the end, and if even one token is being
+    /// read it returns `Pending` (it shows "not yet readable" in preference to "the value of
+    /// `{parent}` does not exist").
     pub fn expand(
         &self,
         lookup: &TokenLookup<'_>,
@@ -726,7 +760,8 @@ impl RenameTemplate {
             match seg {
                 Segment::Text(t) => out.push_str(t),
                 Segment::Token(tok) => {
-                    // 項目そのものから組む値は名前として正しい文字列なので正規化しない（#1386）。
+                    // A value built from the item itself is a string that is valid as a name, so it
+                    // is not normalized (#1386).
                     let value = match tok.item_value(lookup) {
                         Some(value) => value,
                         None => tok.raw_value(lookup)?.and_then(|v| sanitize_value(&v)),
@@ -787,7 +822,7 @@ mod tests {
         }
     }
 
-    /// 項目そのものだけを持つ引き当て口（メタデータは読み込み中）。
+    /// A lookup point that holds only the item itself (metadata is being read).
     fn item<'a>(original: &'a str, ext: &'a str, index: usize) -> TokenLookup<'a> {
         TokenLookup::scanned(Scanned::Pending).with_item(ItemContext {
             original,
@@ -802,7 +837,8 @@ mod tests {
             .expand(&item(original, ".txt", index), ValueEscape::None)
     }
 
-    /// 落ちる条件: `{name}` / `{name:<範囲>}` / `{ext}` を含むのに偽になる、または含まないのに真になる。
+    /// Failing condition: it is false though it contains `{name}` / `{name:<range>}` / `{ext}`, or
+    /// true though it does not.
     #[test]
     fn refers_to_original_detects_name_and_ext() {
         for t in ["{name}", "{name:1..2}", "x{ext}", "{counter}_{name}"] {
@@ -819,8 +855,9 @@ mod tests {
         }
     }
 
-    /// 落ちる条件: `{name:<範囲>}` の 1 始まり・両端を含む・負は末尾から・省略は端、の規則が
-    /// 崩れる、または範囲外で panic する／空にならない。
+    /// Failing condition: the rules of `{name:<range>}` (1-based, inclusive of both ends, negative
+    /// from the end, omitted means the edge) break, or it panics on an out-of-range slice / does
+    /// not become empty.
     #[test]
     fn name_range_slices_by_chars() {
         for (t, want) in [
@@ -841,12 +878,14 @@ mod tests {
         ] {
             assert_eq!(expand_item(t, "abcdef", 0).unwrap(), want, "{t}");
         }
-        // 文字（Unicode スカラー値）単位で切る。バイト単位だと日本語の途中で切れて panic する。
+        // Cut in units of characters (Unicode scalar values). In bytes it would cut in the middle
+        // of Japanese and panic.
         assert_eq!(expand_item("{name:2..3}", "写真の旅", 0).unwrap(), "真の");
     }
 
-    /// 落ちる条件: `{name}` の値を [`sanitize_value`] に通して前後の空白を落とす（部分文字列が
-    /// 壊れる）、または空の切り出しを値なしにする（範囲外の項目がスキップになる）。
+    /// Failing condition: the value of `{name}` goes through [`sanitize_value`] and trims
+    /// surrounding whitespace (the substring breaks), or an empty slice becomes "no value" (an
+    /// out-of-range item is skipped).
     #[test]
     fn name_value_is_not_sanitized() {
         assert_eq!(expand_item("[{name:2..3}]", "a b c", 0).unwrap(), "[ b]");
@@ -858,7 +897,7 @@ mod tests {
         );
     }
 
-    /// 落ちる条件: `{ext}` が `.` を落とす、または拡張子の無い名前で値なしになる。
+    /// Failing condition: `{ext}` drops the `.`, or a name without an extension becomes "no value".
     #[test]
     fn ext_includes_dot_or_is_empty() {
         let t = RenameTemplate::parse("{name}{ext}").unwrap();
@@ -872,8 +911,8 @@ mod tests {
         );
     }
 
-    /// 落ちる条件: 項目の無い引き当て口で `{name}` 等を値ありにする（`apply` の素通し経路が
-    /// 空文字列で名前を消す）。
+    /// Failing condition: a lookup point without an item gives `{name}` and the like a value (the
+    /// pass-through path of `apply` erases the name with an empty string).
     #[test]
     fn item_tokens_without_item_are_missing() {
         for t in ["{name}", "{ext}", "{counter}"] {
@@ -887,8 +926,8 @@ mod tests {
         }
     }
 
-    /// 落ちる条件: `{counter:<開始>+<増分>:<桁数>}` の各部の読み方、省略時の既定の当て方、
-    /// 基数の切り替えのどれかが崩れる。
+    /// Failing condition: any of the reading of each part of `{counter:<start>+<step>:<width>}`,
+    /// the way omitted-value defaults are applied, or the base switching breaks.
     #[test]
     fn counter_spec_and_defaults() {
         let d = CounterDefaults {
@@ -912,11 +951,13 @@ mod tests {
         assert_eq!(ex("{counter:x}", 25), "01a");
         assert_eq!(ex("{counter:255:4X}", 0), "00FF");
         assert_eq!(ex("{counter:0+16:2x}", 1), "10");
-        // 既定を当てない（`with_counter_defaults` を通さない）ときは 1 始まり・増分 1・ゼロ埋めなし。
+        // When defaults are not applied (not going through `with_counter_defaults`), it is 1-based,
+        // step 1, no zero padding.
         assert_eq!(expand_item("{counter}", "x", 4).unwrap(), "5");
     }
 
-    /// 落ちる条件: 巨大な開始値・増分・桁数で panic する、または桁数の上限が効かない。
+    /// Failing condition: it panics on a huge start value, step or width, or the cap on the width
+    /// does not take effect.
     #[test]
     fn counter_saturates_and_caps_width() {
         let s = |t: &str, index| expand_item(t, "x", index).unwrap();
@@ -927,8 +968,9 @@ mod tests {
         assert_eq!(s("{counter::999}", 0).len(), MAX_ZERO_PAD_WIDTH);
     }
 
-    /// 落ちる条件: 読めない指定を黙って文字のまま残す（利用者が書き損じに気づけない）、
-    /// または `{namex}` / `{counters}` のような別の名前をトークンとして読む。
+    /// Failing condition: an unreadable specification is silently left as characters (the user
+    /// cannot notice a slip), or a different name such as `{namex}` / `{counters}` is read as a
+    /// token.
     #[test]
     fn invalid_item_token_spec_is_error() {
         for t in [
@@ -954,8 +996,8 @@ mod tests {
         }
     }
 
-    /// 落ちる条件: 正規表現の展開文字列に入る `{name}` の値の `$` を退避しない（名前の `$1` が
-    /// キャプチャ参照として展開される）。
+    /// Failing condition: the `$` of the `{name}` value that goes into the expansion string of a
+    /// regular expression is not escaped (the `$1` of the name is expanded as a capture reference).
     #[test]
     fn name_value_escapes_dollar() {
         let t = RenameTemplate::parse_regex_replacement("{name}").unwrap();
@@ -963,7 +1005,8 @@ mod tests {
             t.expand(&item("a$1", "", 0), ValueEscape::Dollar).unwrap(),
             "a$$1"
         );
-        // 直前が `$` の `{name}` は名前付きキャプチャ参照のまま（トークンにしない）。
+        // A `{name}` immediately preceded by `$` stays a named capture reference (it is not made a
+        // token).
         let t = RenameTemplate::parse_regex_replacement("${name}").unwrap();
         assert!(!t.has_tokens());
     }
@@ -984,7 +1027,7 @@ mod tests {
         let u = RenameTemplate::parse("{unknown} {").unwrap();
         assert!(!u.has_tokens());
         assert_eq!(u, RenameTemplate::literal("{unknown} {"));
-        // `{{title}` は最初の `{` が文字、続きがトークン。
+        // In `{{title}` the first `{` is a character and the rest is the token.
         let d = RenameTemplate::parse("{{title}").unwrap();
         assert_eq!(
             d.segments,
@@ -998,7 +1041,7 @@ mod tests {
             RenameTemplate::parse("{taken:%Q}"),
             Err(TemplateError::InvalidDateFormat("%Q".into()))
         );
-        // 解析は通っても整形が失敗しうる書式でも panic しない。
+        // Does not panic even for a format that passes parsing but may fail formatting.
         let _ = RenameTemplate::parse("{taken:%#z%:::z}");
     }
 
@@ -1078,8 +1121,8 @@ mod tests {
         assert_eq!(t.expand(&l, ValueEscape::None).unwrap(), "$xa$1");
     }
 
-    /// 落ちる条件: `{created}` / `{modified}` が既定書式・指定書式で FS の日時を整形しない、
-    /// または撮影日時と取り違える。
+    /// Failing condition: `{created}` / `{modified}` do not format the FS date with the default or
+    /// the specified format, or are confused with the shooting date and time.
     #[test]
     fn created_and_modified_format_fs_times() {
         let created = Local.with_ymd_and_hms(2020, 1, 2, 3, 4, 5).unwrap();
@@ -1100,7 +1143,7 @@ mod tests {
             "2020-01-02_1314"
         );
         assert_eq!(expand_with("{taken:%Y}", &f).unwrap(), "1999");
-        // FS の日時を読むのは `{created}` / `{modified}` だけ（`{taken}` はメタデータ）。
+        // Only `{created}` / `{modified}` read the FS dates (`{taken}` is metadata).
         for (t, want) in [
             ("{created}", true),
             ("x{modified:%Y}", true),
@@ -1115,8 +1158,9 @@ mod tests {
         }
     }
 
-    /// 落ちる条件: FS が日時を返さなかった項目（`None`）を値なし（スキップ）にしない。
-    /// メタデータが無い項目でも日時は引ける（フォルダー・メタデータの無いファイル）。
+    /// Failing condition: an item for which the FS returned no date (`None`) is not made "no value"
+    /// (skipped). Dates can be looked up even for an item without metadata (a folder, a file
+    /// without metadata).
     #[test]
     fn missing_timestamp_is_missing_value() {
         let only_modified = ItemFacts {
@@ -1137,8 +1181,8 @@ mod tests {
         );
     }
 
-    /// 落ちる条件: 日時トークンの書式エラーを `taken` 以外で検出しない、または前方一致で
-    /// `{createdx}` のような別名をトークンとして読む。
+    /// Failing condition: a format error of a date token is not detected for anything other than
+    /// `taken`, or an alias such as `{createdx}` is read as a token by prefix matching.
     #[test]
     fn date_tokens_validate_format_and_need_exact_name() {
         for t in ["{created:%Q}", "{modified:%Q}"] {
@@ -1153,8 +1197,8 @@ mod tests {
         }
     }
 
-    /// 落ちる条件: `{parent}` / `{grandparent}` が背景読み取りを要求する（読み込み中に
-    /// `Pending` になる）、または値の無い所在を値なしにしない。
+    /// Failing condition: `{parent}` / `{grandparent}` request a background read (they become
+    /// `Pending` while reading), or a location without a value is not made "no value".
     #[test]
     fn folder_tokens_expand_without_scan() {
         let t = RenameTemplate::parse("{grandparent}-{parent}").unwrap();
@@ -1172,8 +1216,9 @@ mod tests {
         );
     }
 
-    /// 落ちる条件: 値なしのトークンが先にあると、後ろの読み込み中トークンを見ずに
-    /// `Missing` を返す（「読み込み中」が優先という契約を破り、実行ボタンが先に有効になる）。
+    /// Failing condition: when a token without a value comes first, it returns `Missing` without
+    /// looking at a later token that is being read (breaking the contract that "being read" takes
+    /// priority, so the run button becomes enabled too early).
     #[test]
     fn pending_wins_over_missing_folder_name() {
         let t = RenameTemplate::parse("{parent}{title}").unwrap();
@@ -1183,7 +1228,8 @@ mod tests {
         );
     }
 
-    /// 落ちる条件: ドライブ直下・UNC の共有直下で、ルートを親フォルダー名として返す。
+    /// Failing condition: directly under a drive or directly under a UNC share, the root is
+    /// returned as the parent folder name.
     #[test]
     fn folder_names_from_real_paths() {
         use std::path::Path;

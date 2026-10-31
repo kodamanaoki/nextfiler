@@ -8,53 +8,55 @@ use crate::domain::google_export::{ExportFormatCell, GoogleExportFormats};
 use crate::domain::search_backend::SearchIndexToggle;
 use std::sync::{Arc, RwLock};
 
-/// アプリ全体で共有するクラウド `FileSystem` インスタンスの保管庫。
+/// The store of cloud `FileSystem` instances shared across the whole app.
 ///
-/// アカウント/サービスごとに 1 スロットを持ち、アプリ起動時に 1 つだけ生成して
-/// `Arc` で `WindowServices` とすべての [`FileSystemRouter`](super::FileSystemRouter)
-/// が共有する。これにより同一アカウントはどのペイン/タブからでも **同じ**
-/// `Arc<dyn FileSystem>` に解決され、`Arc::ptr_eq`（インスタンス同一性）が
-/// 「同一ファイルシステムか」の確実な判定軸になる（UI の同一フォルダー判定・
-/// ネイティブ転送可否の双方で利用）。
+/// It has one slot per account / service, is created exactly once at app startup, and is shared by
+/// `WindowServices` and every [`FileSystemRouter`](super::FileSystemRouter) through an `Arc`.
+/// This way the same account resolves to the **same**
+/// `Arc<dyn FileSystem>` from any pane / tab, and `Arc::ptr_eq` (instance identity) becomes
+/// a reliable criterion for "is it the same file system" (used both by the UI's same-folder check
+/// and by the native transfer eligibility).
 ///
-/// スロットの投入/破棄はログイン/ログアウト（presentation 層）と、ルーターの
-/// 遅延生成（未投入かつ認証済みのとき）が行う。本型は get/set のみを持つ
-/// 共有ストレージで、生成ロジックや認証は持たない。
+/// Slots are filled / cleared by sign-in / sign-out (presentation layer) and by the router's
+/// lazy creation (when not yet filled and authenticated). This type is shared storage
+/// with only get/set, and has no creation logic or authentication.
 #[derive(Default)]
 pub struct CloudFileSystems {
     inner: RwLock<Slots>,
-    /// SharePoint トップ／サイトノードの合成リスティング（#609）で配下のサイト/ライブラリを
-    /// 列挙するための登録フォルダー管理。起動時に 1 度だけ投入され、ルーターが
-    /// `SharePointRootFileSystem` を生成する際に参照する。
+    /// The bookmark manager for enumerating the sites / libraries below, in the synthetic listing
+    /// (#609) of the SharePoint top / site nodes. Filled once at startup, and referenced when the
+    /// router creates `SharePointRootFileSystem`.
     registered_folder_manager: RwLock<Option<Arc<RegisteredFolderManager>>>,
-    /// クラウドセクションの合成リスティング（#656）で有効サービスを判定するための
-    /// 設定ストア。起動時に 1 度だけ投入され、ルーターが `cloud://` セクション疑似 FS を
-    /// 生成する際（`section_spec`）に参照する。
+    /// The settings store for judging the enabled services in the synthetic listing (#656) of the
+    /// cloud section. Filled once at startup, and referenced when the router creates the `cloud://`
+    /// section pseudo FS (`section_spec`).
     config_store: RwLock<Option<Arc<dyn ConfigStore>>>,
-    /// 「ピン留め」セクションの合成リスティング（#657）でピン一覧を列挙するための管理。
-    /// 起動時に 1 度だけ投入され、ルーターが `pinned://` セクション疑似 FS を生成する際
-    /// （`section_spec`）に参照する。
+    /// The manager for enumerating the pin list in the synthetic listing (#657) of the "Pinned"
+    /// section. Filled once at startup, and referenced when the router creates the `pinned://`
+    /// section pseudo FS (`section_spec`).
     pinned_folder_manager: RwLock<Option<Arc<PinnedFolderManager>>>,
-    /// 「タグ」セクション（`tag://`）の合成リスティングと、各タグの横断集約
-    /// （`tag://{id}`）で付与表を引くためのタグ管理（#1318）。起動時に 1 度だけ投入され、
-    /// ルーターが疑似 FS を生成する際に参照する。
+    /// The tag manager (#1318) for looking up the assignment table in the synthetic listing of the
+    /// "Tag" section (`tag://`) and in the cross-cutting aggregation of each tag (`tag://{id}`).
+    /// Filled once at startup, and referenced when the router creates the pseudo FS.
     ///
-    /// **表示側（`TagState`）と同じ実体を共有する。** 別に持つと、付け外しが集約ビューへ
-    /// 反映されないまま行のバッジだけが変わる。
+    /// **It shares the same entity as the display side (`TagState`).** If it held its own, adding
+    /// or removing a tag would not be reflected in the aggregated view while only the badges of the
+    /// rows change.
     tag_manager: RwLock<Option<Arc<TagManager>>>,
-    /// Google ネイティブ形式の書き出し形式（#1885）。
+    /// Export formats of Google native formats (#1885).
     ///
-    /// **スロットと違って「投入」ではなく共有**する。Google Drive の FS はここから複製した
-    /// ハンドルを持ち、設定変更は [`set_google_export_formats`](Self::set_google_export_formats)
-    /// がセルの中身を入れ替えるだけで生きているインスタンスへ届く——スロットを差し替えると
-    /// `Arc::ptr_eq` による同一 FS 判定（この型の説明を参照）が開いているタブの分だけ壊れる。
+    /// Unlike the slots, this is **shared, not "filled"**. The Google Drive FS holds a handle
+    /// cloned from here, and a settings change reaches the live instances just by having
+    /// [`set_google_export_formats`](Self::set_google_export_formats) swap the content of the cell
+    /// — swapping a slot would break the same-FS judgment by `Arc::ptr_eq` (see the description of
+    /// this type) for the tabs that are open.
     export_formats: ExportFormatCell,
-    /// 外部索引（Everything）を使うかどうかの共有スイッチ（#651）。
+    /// The shared switch for whether to use the external index (Everything) (#651).
     ///
-    /// `export_formats` と同じ作り: 起動時と設定変更時に
-    /// [`set_everything_search_enabled`](Self::set_everything_search_enabled) で書く。検索
-    /// バックエンドのレジストリはタブごとに組まれるので、値でなく**このハンドル**を配り、
-    /// 設定変更が組み直しなしで全タブに届くようにする。
+    /// Built the same way as `export_formats`: written at startup and on settings change with
+    /// [`set_everything_search_enabled`](Self::set_everything_search_enabled). Since the search
+    /// backend registry is built per tab, **this handle** is handed out rather than the value, so
+    /// that a settings change reaches all tabs without rebuilding.
     everything_search: SearchIndexToggle,
 }
 
@@ -71,12 +73,12 @@ struct Slots {
 
 macro_rules! cloud_slot_accessors {
     ($field:ident, $getter:ident, $setter:ident) => {
-        /// 現在のインスタンスを返す（未投入なら `None`）。遅延生成は行わない。
+        /// Returns the current instance (`None` if not filled). It does not create lazily.
         pub fn $getter(&self) -> Option<Arc<dyn FileSystem>> {
             self.inner.read().unwrap().$field.clone()
         }
 
-        /// インスタンスを投入/破棄する（`Some` で投入、`None` で破棄）。
+        /// Fills / clears the instance (`Some` fills, `None` clears).
         pub fn $setter(&self, fs: Option<Arc<dyn FileSystem>>) {
             self.inner.write().unwrap().$field = fs;
         }
@@ -88,11 +90,11 @@ impl CloudFileSystems {
         Self::default()
     }
 
-    /// 書き出し形式のセル（#1885）を**共有した状態で**作る。
+    /// Creates the export-format cell (#1885) **in a shared state**.
     ///
-    /// 起動時の Google Drive の FS は、この保管庫が作られるより前（`main`）に組み立てられる
-    /// ——セッション復元は認証サービスを触るので順序を入れ替えられない。そのため
-    /// セルは `main` が作り、FS とこの保管庫の両方が同じものを受け取る。
+    /// At startup the Google Drive FS is assembled before this store is created (in `main`) —
+    /// session restoration touches the authentication service, so the order cannot be swapped.
+    /// Therefore `main` creates the cell, and both the FS and this store receive the same one.
     pub fn with_export_formats(export_formats: ExportFormatCell) -> Self {
         Self {
             export_formats,
@@ -108,12 +110,13 @@ impl CloudFileSystems {
     cloud_slot_accessors!(box_storage, box_storage, set_box_storage);
     cloud_slot_accessors!(pcloud, pcloud, set_pcloud);
 
-    /// 認証サービス種別に対応する FS インスタンスを返す（未投入・非クラウドは `None`）。
+    /// Returns the FS instance for an authentication service type (`None` if not filled or
+    /// non-cloud).
     ///
-    /// スロット別アクセサ（`google_drive()` 等）へのバリアント個別 `match` を、UI 側の
-    /// スキーム分岐集約（`tree_controller` / `keyboard::navigation`）で単一経路に寄せるための
-    /// サービス駆動ルックアップ（#780、親 #743 P4）。`VirtualPath::service_type()` の戻り値を
-    /// そのまま渡せる。
+    /// A service-driven lookup (#780, parent #743 P4) for bringing the per-variant `match` over the
+    /// slot-specific accessors (`google_drive()` etc.) onto a single route in the UI-side
+    /// aggregation of scheme branching (`tree_controller` / `keyboard::navigation`). The return
+    /// value of `VirtualPath::service_type()` can be passed as is.
     pub fn fs_for_service(&self, service: ServiceType) -> Option<Arc<dyn FileSystem>> {
         match service {
             ServiceType::SharePoint => self.sharepoint(),
@@ -126,79 +129,81 @@ impl CloudFileSystems {
         }
     }
 
-    /// SharePoint 合成リスティング用の登録フォルダー管理を返す（未投入なら `None`）。
+    /// Returns the bookmark manager for the SharePoint synthetic listing (`None` if not filled).
     pub fn registered_folder_manager(&self) -> Option<Arc<RegisteredFolderManager>> {
         self.registered_folder_manager.read().unwrap().clone()
     }
 
-    /// SharePoint 合成リスティング用の登録フォルダー管理を投入する。
+    /// Fills the bookmark manager for the SharePoint synthetic listing.
     pub fn set_registered_folder_manager(&self, mgr: Arc<RegisteredFolderManager>) {
         *self.registered_folder_manager.write().unwrap() = Some(mgr);
     }
 
-    /// クラウドセクション合成リスティング用の設定ストアを返す（未投入なら `None`）。
+    /// Returns the settings store for the cloud section synthetic listing (`None` if not filled).
     pub fn config_store(&self) -> Option<Arc<dyn ConfigStore>> {
         self.config_store.read().unwrap().clone()
     }
 
-    /// クラウドセクション合成リスティング用の設定ストアを投入する。
+    /// Fills the settings store for the cloud section synthetic listing.
     pub fn set_config_store(&self, store: Arc<dyn ConfigStore>) {
         *self.config_store.write().unwrap() = Some(store);
     }
 
-    /// ピン留めセクション合成リスティング用のピン管理を返す（未投入なら `None`）。
+    /// Returns the pin manager for the Pinned section synthetic listing (`None` if not filled).
     pub fn pinned_folder_manager(&self) -> Option<Arc<PinnedFolderManager>> {
         self.pinned_folder_manager.read().unwrap().clone()
     }
 
-    /// ピン留めセクション合成リスティング用のピン管理を投入する。
+    /// Fills the pin manager for the Pinned section synthetic listing.
     pub fn set_pinned_folder_manager(&self, mgr: Arc<PinnedFolderManager>) {
         *self.pinned_folder_manager.write().unwrap() = Some(mgr);
     }
 
-    /// タグセクション／横断集約用のタグ管理を返す（未投入なら `None`）。
+    /// Returns the tag manager for the tag section / cross-cutting aggregation (`None` if not
+    /// filled).
     pub fn tag_manager(&self) -> Option<Arc<TagManager>> {
         self.tag_manager.read().unwrap().clone()
     }
 
-    /// タグセクション／横断集約用のタグ管理を投入する。
+    /// Fills the tag manager for the tag section / cross-cutting aggregation.
     pub fn set_tag_manager(&self, mgr: Arc<TagManager>) {
         *self.tag_manager.write().unwrap() = Some(mgr);
     }
 
-    /// Google ネイティブ形式の書き出し形式セル（#1885）。
+    /// The export-format cell of Google native formats (#1885).
     ///
-    /// Google Drive の FS を作る 3 か所は**すべてここから受け取る**。別々に作ると、設定変更が
-    /// 届く FS と届かない FS が混ざり、「コピーでは PDF になるのに外へドラッグすると docx」の
-    /// ような経路依存の食い違いになる。
+    /// The three places that create a Google Drive FS **all receive it from here**. If they were
+    /// created separately, FSs that a settings change reaches and FSs it does not would be mixed,
+    /// producing a route-dependent mismatch such as "a copy becomes PDF but dragging it outside
+    /// gives docx".
     pub fn google_export_formats(&self) -> ExportFormatCell {
         self.export_formats.clone()
     }
 
-    /// 書き出し形式の選択を入れ替える（起動時と設定変更時）。
+    /// Swaps the export-format selection (at startup and on settings change).
     pub fn set_google_export_formats(&self, formats: GoogleExportFormats) {
         self.export_formats.set(formats);
     }
 
-    /// 外部索引（Everything）を使うかどうかの共有スイッチ（#651）。
+    /// The shared switch for whether to use the external index (Everything) (#651).
     ///
-    /// `EverythingSearchBackend` を作る 1 か所は**ここから受け取る**。別に持つと、設定変更が
-    /// 届くタブと届かないタブが混ざる。
+    /// The one place that creates `EverythingSearchBackend` **receives it from here**. If it held
+    /// its own, tabs that a settings change reaches and tabs it does not would be mixed.
     pub fn everything_search(&self) -> SearchIndexToggle {
         self.everything_search.clone()
     }
 
-    /// 外部索引（Everything）を使うかどうかを入れ替える（起動時と設定変更時）。
+    /// Swaps whether to use the external index (Everything) (at startup and on settings change).
     pub fn set_everything_search_enabled(&self, enabled: bool) {
         self.everything_search.set(enabled);
     }
 }
 
-/// 検索の `tag:` 絞り込み（#1319）へ付与表を渡す口。
+/// The port that hands the assignment table to the search `tag:` filter (#1319).
 ///
-/// 検索バックエンドのレジストリは起動時に 1 度だけ組むのに対し、付与表はその後
-/// [`set_tag_manager`](CloudFileSystems::set_tag_manager) で差し込まれる。値ではなく
-/// **この入れ物**を渡すことで、組んだ時点の `None` が焼き付かない。
+/// The search backend registry is built only once at startup, whereas the assignment table is
+/// inserted afterwards by [`set_tag_manager`](CloudFileSystems::set_tag_manager). Passing **this
+/// container** rather than a value keeps the `None` of the moment of building from being baked in.
 impl crate::domain::tag::TagStoreSource for CloudFileSystems {
     fn tag_store(&self) -> Option<Arc<dyn crate::domain::tag::TagStore>> {
         self.tag_manager()
@@ -227,12 +232,13 @@ mod tests {
         }
     }
 
-    /// **配ったハンドルは設定変更に追随する**（#1885）。
+    /// **The handles handed out follow settings changes** (#1885).
     ///
-    /// 設計の全体がここに乗っている——Google Drive の FS は構築時に受け取ったハンドルを
-    /// 持ち続けるので、`google_export_formats()` が**値の複製**を返す実装だと、設定を変えても
-    /// 生きている FS には永久に届かない（しかも起動直後は正しく見えるので気付きにくい）。
-    /// 構築点が 3 つあるため、先に配ったハンドルと後から配るハンドルの両方で見る。
+    /// The whole design rests on this — the Google Drive FS keeps the handle it received at
+    /// construction, so if `google_export_formats()` returned an implementation that **copies the
+    /// value**, a settings change would never reach the live FS (and since it looks correct right
+    /// after startup, it is hard to notice). There are three construction points, so check with
+    /// both a handle handed out earlier and one handed out later.
     #[test]
     fn export_format_handles_follow_later_changes() {
         use crate::domain::google_export::DocumentFormat;
@@ -250,19 +256,19 @@ mod tests {
         assert_eq!(
             handed_out_early.get(),
             next,
-            "先に配ったハンドル（起動時に作った FS）へ届くこと"
+            "it reaches the handle handed out earlier (the FS created at startup)"
         );
         assert_eq!(
             cloud.google_export_formats().get(),
             next,
-            "後から配るハンドル（遅延生成・ログイン後の FS）へも届くこと"
+            "it also reaches the handle handed out later (the FS created lazily / after sign-in)"
         );
     }
 
-    /// `with_export_formats` は**渡したセルをそのまま共有する**（#1885）。
+    /// `with_export_formats` **shares the cell it is given as is** (#1885).
     ///
-    /// `main` が作ったセルは、起動時に復元した Google Drive の FS が既に持っている。ここで
-    /// 別の実体を作ると、設定変更がその FS にだけ届かない形になる。
+    /// The cell `main` created is already held by the Google Drive FS restored at startup. If a
+    /// separate entity were created here, a settings change would reach only that FS.
     #[test]
     fn with_export_formats_shares_the_cell_it_was_given() {
         use crate::domain::google_export::{DrawingFormat, ExportFormatCell};
@@ -275,13 +281,18 @@ mod tests {
             ..GoogleExportFormats::default()
         };
         cloud.set_google_export_formats(next);
-        assert_eq!(cell.get(), next, "保管庫へ渡したセルと同じ実体であること");
+        assert_eq!(
+            cell.get(),
+            next,
+            "it is the same entity as the cell handed to the store"
+        );
     }
 
     #[test]
     fn fs_for_service_maps_each_service_to_its_slot() {
-        // 各スロットへ別インスタンスを投入し、fs_for_service が対応スロットだけを引くことを
-        // Arc::ptr_eq で確認する（service → slot の 1:1 写像の回帰防止, #780）。
+        // Fill each slot with a different instance, and confirm with Arc::ptr_eq that
+        // fs_for_service picks only the corresponding slot (regression prevention of the 1:1
+        // mapping service -> slot, #780).
         let cloud = CloudFileSystems::new();
         let sp: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
         let odp: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
@@ -311,7 +322,7 @@ mod tests {
             let got = cloud.fs_for_service(service).expect("slot is set");
             assert!(
                 Arc::ptr_eq(&got, expected),
-                "{service:?} が対応スロットへ写像されていない"
+                "{service:?} is not mapped to the corresponding slot"
             );
         }
     }

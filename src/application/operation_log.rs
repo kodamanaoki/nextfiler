@@ -1,32 +1,36 @@
-//! 永続操作ログ（#1449）に載せる「操作の対象」の型。
+//! The type of the "target of an operation" recorded in the persistent operation log (#1449).
 //!
-//! ジョブ自身が [`FileJob::log_subjects`](crate::application::job_manager::FileJob::log_subjects)
-//! で宣言し、完了通知で UI へ運ぶ。UI のラベルは要約（「a.txt ほか 3 件」）しか持たず、
-//! Undo/Redo で投入されたジョブはラベルの合流点を通らないため、対象はジョブから取る。
+//! The job itself declares it with
+//! [`FileJob::log_subjects`](crate::application::job_manager::FileJob::log_subjects) and carries it
+//! to the UI in the completion notification. The UI label holds only a summary (`a.txt ほか 3 件`,
+//! meaning "a.txt and 3 others"), and jobs submitted by Undo/Redo do not pass through the merge
+//! point of the label, so the target is taken from the job.
 //!
-//! application 層の純粋な型だけを置く（I/O も `fl!` も使わない）。
+//! Only pure types of the application layer are placed here (no I/O, and no `fl!`).
 
 use std::path::Path;
 
-/// 1 件の操作に載せる項目の上限。超えた分は個別に持たず、件数（total）だけ残す。
+/// The upper bound of the items recorded for one operation. Anything beyond it is not held
+/// individually; only the count (total) remains.
 pub const MAX_SUBJECT_ITEMS: usize = 1000;
 
-/// 操作の対象 1 項目。
+/// One item that is the target of an operation.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SubjectItem {
-    /// 表示名。**パスから導かない**（フラット id 系 FS ではパスが id になる。
-    /// `UnfinishedItem::name` と同じ規約）。ジョブが名前を持っていればそれを使い、
-    /// 持っていなければ `path.file_name()` の lossy で代える。
+    /// The display name. **Not derived from the path** (on flat-id FSs the path is the id.
+    /// The same convention as `UnfinishedItem::name`). If the job has a name, it is used,
+    /// and if not it is substituted with the lossy form of `path.file_name()`.
     pub name: String,
-    /// FS 境界形のパスを `to_string_lossy()` した文字列。
+    /// The path in FS boundary form, as a string from `to_string_lossy()`.
     pub path: String,
-    /// 改名などで「行き先の 1 項目」が決まる操作だけ `Some`（改名後のパス）。
+    /// `Some` (the path after the rename) only for operations like rename where "the one
+    /// destination item" is determined.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to: Option<String>,
 }
 
 impl SubjectItem {
-    /// 名前とパスから作る。
+    /// Built from a name and a path.
     pub fn of(name: impl Into<String>, path: &Path) -> Self {
         Self {
             name: name.into(),
@@ -35,7 +39,8 @@ impl SubjectItem {
         }
     }
 
-    /// 名前を持たない項目。名前は `file_name()` の lossy、無ければパス全体。
+    /// An item without a name. The name is the lossy form of `file_name()`, or the whole path if
+    /// there is none.
     pub fn named_by_path(path: &Path) -> Self {
         let name = path
             .file_name()
@@ -44,7 +49,7 @@ impl SubjectItem {
         Self::of(name, path)
     }
 
-    /// 改名（from から to）。
+    /// Rename (from to to).
     pub fn renamed(name: impl Into<String>, from: &Path, to: &Path) -> Self {
         Self {
             to: Some(to.to_string_lossy().into_owned()),
@@ -53,19 +58,20 @@ impl SubjectItem {
     }
 }
 
-/// 1 件の操作の対象一式。
+/// The full set of targets of one operation.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct OperationSubjects {
-    /// 先頭から最大 [`MAX_SUBJECT_ITEMS`] 件。
+    /// Up to [`MAX_SUBJECT_ITEMS`] items from the head.
     pub items: Vec<SubjectItem>,
-    /// 切り詰める前の項目数。
+    /// The number of items before truncation.
     pub total: usize,
-    /// 宛先フォルダー（コピー・移動・展開の出力先、圧縮の書庫パスなど）。無い操作は `None`。
+    /// The destination folder (the output destination of copy, move and extraction, the archive
+    /// path of compression, etc.). `None` for operations without one.
     pub destination: Option<String>,
 }
 
 impl OperationSubjects {
-    /// 項目数を数えつつ上限で切る。
+    /// Counts the items while cutting at the upper bound.
     pub fn new(items: impl IntoIterator<Item = SubjectItem>, destination: Option<&Path>) -> Self {
         let mut kept = Vec::new();
         let mut total = 0usize;
@@ -82,14 +88,18 @@ impl OperationSubjects {
         }
     }
 
-    /// 実績（`TransferUndoInfo::items` の `(元, 着地)`）で行き先を確かめ直す。
+    /// Re-confirms the destination with the results (the `(source, landing)` of
+    /// `TransferUndoInfo::items`).
     ///
-    /// **計画値のままにしない。** 宣言はジョブを走らせる前の値で、改名の衝突回避（シェルが
-    /// `b (2).txt` へ着地させる、#2353）やコピーの「両方残す」では、実際の着地が計画と違う。
-    /// 計画値を記録すると、「消えたファイルの行方」を引く画面が**別の既存ファイル**を指す。
+    /// **Do not leave it as the planned value.** The declaration is the value before the job runs,
+    /// and with the collision avoidance of a rename (the shell makes it land at `b (2).txt`, #2353)
+    /// or the copy's "keep both", the actual landing differs from the plan. If the planned value
+    /// were recorded, the screen that looks up "where the vanished file went" would point to **a
+    /// different existing file**.
     ///
-    /// 照合は元のパスの完全一致だけで行う（推定しない）。左が項目のどれとも一致しない実績
-    /// （作成系の `(親, 作ったもの)`、降下した配下の項目など）は触らない。
+    /// Matching is done only by exact match of the original path (no inference). Results whose left
+    /// side matches none of the items (the `(parent, created thing)` of create-type operations,
+    /// items under a descended directory, etc.) are not touched.
     pub fn apply_landed(&mut self, landed: &[(std::path::PathBuf, std::path::PathBuf)]) {
         if landed.is_empty() {
             return;
@@ -109,7 +119,7 @@ impl OperationSubjects {
     }
 }
 
-/// 記録された操作の由来。
+/// The origin of a recorded operation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum LogOrigin {
@@ -118,7 +128,7 @@ pub enum LogOrigin {
     Redo,
 }
 
-/// 記録された操作の結末。
+/// The outcome of a recorded operation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum LogOutcome {
@@ -128,34 +138,34 @@ pub enum LogOutcome {
     Cancelled,
 }
 
-/// 永続操作ログの 1 件。`operation_log.jsonl` の 1 行になる。
+/// One entry of the persistent operation log. It becomes one line of `operation_log.jsonl`.
 ///
-/// chrono には serde 機能を入れていないので、時刻は文字列で持つ。
+/// chrono is built without the serde feature, so the time is held as a string.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct OperationLogEntry {
-    /// 完了時刻。RFC 3339（ローカルのオフセット付き。`chrono::Local::now().to_rfc3339()`）。
+    /// The completion time. RFC 3339 (with the local offset. `chrono::Local::now().to_rfc3339()`).
     pub at: String,
-    /// 種別（記録時のロケールで凍った名詞。「コピー」など）。
+    /// The kind (a noun frozen in the locale at recording time. E.g. `コピー`, meaning "Copy").
     pub operation: String,
     pub origin: LogOrigin,
     pub outcome: LogOutcome,
-    /// 対象の要約（ラベル由来）。無ければ空。
+    /// The summary of the target (derived from the label). Empty if none.
     #[serde(default)]
     pub target: String,
     #[serde(default)]
     pub items: Vec<SubjectItem>,
-    /// 切り詰め前の項目数。
+    /// The number of items before truncation.
     #[serde(default)]
     pub total: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub destination: Option<String>,
-    /// エラー本文と運ばれなかった項目（CRLF 区切り）。無ければ空。
+    /// The error text and the items that were not carried (CRLF-separated). Empty if none.
     #[serde(default)]
     pub detail: String,
 }
 
 impl OperationLogEntry {
-    /// `at` を時刻として読む。解釈できなければ `None`。
+    /// Reads `at` as a time. `None` if it cannot be interpreted.
     pub fn at_local(&self) -> Option<chrono::DateTime<chrono::FixedOffset>> {
         chrono::DateTime::parse_from_rfc3339(&self.at).ok()
     }
@@ -198,8 +208,9 @@ mod tests {
         assert_eq!(s.total, MAX_SUBJECT_ITEMS + 1);
     }
 
-    /// 改名の着地が計画と違えば、行き先は実績になる。コピーの項目には着地が足される。
-    /// 一致しない実績（作成系の `(親, 作ったもの)`）は何も変えない。
+    /// If the landing of a rename differs from the plan, the destination becomes the actual result.
+    /// A landing is added to copy items. A result that does not match (the
+    /// `(parent, created thing)` of create-type operations) changes nothing.
     #[test]
     fn landed_paths_replace_the_planned_destination() {
         use std::path::PathBuf;

@@ -261,7 +261,7 @@ and both the layout and the hit test draw from it.
 It is a 2-part structure of `STATUSCLASSNAMEW`. Text goes in the left part, and the connection-status icons of cloud services
 are owner-drawn in the right part.
 
-The always-shown content of the left part is the sequence "number of items (`N / M` during the immediate filter) | number of selected items and selected size | free disk
+The always-shown content of the left part is the sequence "number of items (`N / M` during the instant filter) | number of selected items and selected size | free disk
 space", and while background jobs are processing their count, and during an incremental search the query,
 temporarily replaces the whole part.
 

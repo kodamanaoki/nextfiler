@@ -1,84 +1,91 @@
-//! プレビュー描画基盤の抽象層（#795）。
+//! Abstraction layer of the preview rendering foundation (#795).
 //!
-//! 「選択された 1 ファイル → ホスト HWND 上への描画」を支えるための、windows crate 非依存の
-//! 型と純粋ロジックを提供する。実際のデコード（WIC）・IPreviewHandler ホスティングといった
-//! OS 機能への接続は infrastructure / presentation 層が担い、本モジュールはそれらが受け渡す
-//! 入力（[`PreviewRequest`]）・出力（[`PreviewResult`]）と、生成バックエンドの trait
-//! （[`PreviewResolver`]）を定義する。サムネイル基盤（#534）の
-//! [`crate::application::roles_updater`] と同じ設計方針で、生の GDI/COM ハンドルは trait 越しに
-//! `isize` として運び application 層を windows 非依存に保つ。
+//! Provides the types and pure logic, independent of the windows crate, that support "one selected
+//! file → drawing onto a host HWND". The connection to OS features such as the actual decoding
+//! (WIC) and IPreviewHandler hosting is handled by the infrastructure / presentation layers; this
+//! module defines the input ([`PreviewRequest`]) and output ([`PreviewResult`]) they pass around,
+//! and the trait of the generating backend ([`PreviewResolver`]). Following the same design policy
+//! as [`crate::application::roles_updater`] of the thumbnail foundation (#534), raw GDI/COM handles
+//! are carried across the trait boundary as `isize`, which keeps the application layer independent
+//! of windows.
 //!
-//! 生成は [`crate::application::job_manager`] の Concurrent レーンに `PreviewJob` として乗り、
-//! 選択が高速に移動しても UI をブロックしない。遅れて届いた結果は [`PreviewTarget`] の世代
-//! 比較で破棄する。
+//! Generation rides on the Concurrent lane of [`crate::application::job_manager`] as a
+//! `PreviewJob`, so the UI is not blocked even when the selection moves quickly. A result that
+//! arrives late is discarded by comparing the generation of [`PreviewTarget`].
 
 use crate::domain::error::AppError;
 use crate::domain::file_system::{FileSystem, FileType};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// テキストプレビューで読み取る先頭バイト数の上限（**選択が動くたびに払う既定値**）。
-/// これを超えるファイルは先頭のみ読み、[`PreviewText::truncated`] を立てる。
+/// Upper limit on the number of leading bytes read for a text preview (**the default paid every
+/// time the selection moves**). A file larger than this is read only from the start, and
+/// [`PreviewText::truncated`] is set.
 ///
-/// **この値を上げてはいけない**（#2002）。本文は読み取り専用の EDIT へ `SetWindowTextW` で
-/// 流し込むが（#1362）、その折り返しの前計算は **UI スレッドで約 93 ms/MiB の線形**である
-/// （実測。256KiB で 32 ms、1MiB で 96 ms、4MiB で 382 ms、8MiB で 742 ms。器を RichEdit へ
-/// 替えると超線形になり 16MiB で 204 秒と、桁違いに悪化する）。ここは一覧の選択を 1 つ動かす
-/// たびに払う費用なので、上げたぶんだけ移動そのものが引っかかる。
+/// **Do not raise this value** (#2002). The body is poured into a read-only EDIT with
+/// `SetWindowTextW` (#1362), but the precomputation of its wrapping is **linear on the UI thread,
+/// about 93 ms/MiB** (measured: 32 ms at 256KiB, 96 ms at 1MiB, 382 ms at 4MiB, 742 ms at 8MiB.
+/// Replacing the container with a RichEdit makes it superlinear and orders of magnitude worse, 204
+/// seconds at 16MiB). This is a cost paid each time the selection of the list moves by one, so the
+/// higher it is raised, the more the movement itself stutters.
 ///
-/// 全文を読みたいときは利用者が明示的に頼み、[`TEXT_PREVIEW_FULL_LIMIT_BYTES`] で読み直す。
+/// When the user wants to read the whole text, the user asks explicitly and the file is re-read
+/// with [`TEXT_PREVIEW_FULL_LIMIT_BYTES`].
 pub const TEXT_PREVIEW_LIMIT_BYTES: usize = 256 * 1024;
 
-/// 「本文をすべて読み込む」（#2002）で読み取る先頭バイト数の上限。
+/// Upper limit on the number of leading bytes read by "Load the Whole Text" (#2002).
 ///
-/// [`TEXT_PREVIEW_LIMIT_BYTES`] と違い、こちらは**利用者が明示的に頼んだときだけ 1 回払う**
-/// 費用なので、上の実測でいう 0.74 秒ぶんまで許す。これも超えるファイルは従来どおり打ち切り、
-/// 全文は外部ビューアー（`V`, #1384）へ委ねる——ここをさらに上げても、EDIT の折り返しが
-/// 線形に伸びて「押したら数秒固まる操作」になるだけである。
+/// Unlike [`TEXT_PREVIEW_LIMIT_BYTES`], this is a cost **paid once, only when the user explicitly
+/// asks**, so it is allowed up to the 0.74 seconds of the measurements above. A file larger than
+/// this is still cut off as before, and the whole text is left to the external viewer (`V`, #1384)
+/// — raising this further would only make the wrapping of the EDIT grow linearly and turn the
+/// operation into one that "freezes for several seconds when pressed".
 pub const TEXT_PREVIEW_FULL_LIMIT_BYTES: usize = 8 * 1024 * 1024;
 
-/// ネイティブ画像デコードを許可する最大バイト数。これを超える画像は復号を試みず
-/// [`PreviewResult::Meta`]（[`MetaReason::TooLarge`]）へ落とす。巨大画像で UI ワーカーが
-/// 長時間ブロックするのを防ぐガード。
+/// Maximum number of bytes for which native image decoding is allowed. An image larger than this is
+/// not decoded but is dropped to [`PreviewResult::Meta`] ([`MetaReason::TooLarge`]). A guard that
+/// prevents a UI worker from being blocked for a long time by a huge image.
 pub const MAX_IMAGE_BYTES: u64 = 48 * 1024 * 1024;
 
-/// IPreviewHandler ホスティング（#849）でクラウド/アーカイブの仮想ファイルを一時ファイルへ
-/// 書き出す際のサイズ上限。ローカル実ファイルは元パスを直接渡すため対象外。これを超える仮想
-/// ファイルは spill を諦め [`PreviewResult::Meta`]（[`MetaReason::TooLarge`]）へ落とす（巨大な
-/// クラウドファイルのダウンロードで UI ワーカーが長時間ブロックするのを防ぐ）。
+/// Size limit when IPreviewHandler hosting (#849) writes a cloud/archive virtual file out to a
+/// temporary file. A local real file is out of scope because its original path is passed directly.
+/// A virtual file larger than this gives up the spill and is dropped to [`PreviewResult::Meta`]
+/// ([`MetaReason::TooLarge`]) (this prevents a UI worker from being blocked for a long time by the
+/// download of a huge cloud file).
 pub const MAX_HANDLER_SPILL_BYTES: u64 = 64 * 1024 * 1024;
 
-/// プレビュー要求の世代識別子。UI 側が選択変更のたびに単調増加で発行し、遅延到着した結果を
-/// 破棄するために使う（`Tab.in_flight_listing` の世代比較と同じ考え方）。
+/// Generation identifier of a preview request. The UI side issues it monotonically increasing on
+/// every selection change, and it is used to discard results that arrive late (the same idea as the
+/// generation comparison of `Tab.in_flight_listing`).
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug, Default)]
 pub struct PreviewTarget(pub u64);
 
-/// プレビュー生成の入力。UI 側が選択項目から組み立て、`PreviewJob` を通じて
-/// [`PreviewResolver`] に渡す。
+/// Input of preview generation. The UI side assembles it from the selected item and passes it
+/// through `PreviewJob` to [`PreviewResolver`].
 ///
-/// `path` は解決済み [`FileSystem`] にそのまま渡せる内部パス（`open_read`/`get_item` の引数）。
-/// `fs` は対象項目の所属ファイルシステム（ローカル/クラウド/アーカイブ）で、`open_read` により
-/// バイト列をストリーム取得する。
+/// `path` is an internal path that can be passed as is to the resolved [`FileSystem`] (the argument
+/// of `open_read`/`get_item`). `fs` is the file system the target item belongs to
+/// (local/cloud/archive), and the byte sequence is obtained as a stream through `open_read`.
 #[derive(Clone)]
 pub struct PreviewRequest {
-    /// 対象項目の所属ファイルシステム。
+    /// The file system the target item belongs to.
     pub fs: Arc<dyn FileSystem>,
-    /// `fs` に渡す内部パス（仮想パスを文字列化した `PathBuf`）。
+    /// The internal path passed to `fs` (a `PathBuf` made by stringifying the virtual path).
     pub path: PathBuf,
-    /// 表示名（メタ表示・拡張子判定に使う）。
+    /// Display name (used for the meta display and for the extension check).
     pub display_name: String,
-    /// アイテム種別。
+    /// Item kind.
     pub file_type: FileType,
-    /// バイトサイズ（`get_item` 由来）。上限ガード判定に使う。
+    /// Size in bytes (from `get_item`). Used for the limit-guard decision.
     pub size: u64,
-    /// 仮想パス（クラウド/アーカイブ等）かどうか。
+    /// Whether it is a virtual path (cloud/archive, etc.).
     pub is_virtual: bool,
-    /// テキストとして読むときの先頭バイト数の上限（#2002）。
+    /// Upper limit on the number of leading bytes when reading as text (#2002).
     ///
-    /// 通常の投入は [`TEXT_PREVIEW_LIMIT_BYTES`]、「本文をすべて読み込む」は
-    /// [`TEXT_PREVIEW_FULL_LIMIT_BYTES`]。**定数ではなく要求ごとの値**にしてあるのは、
-    /// 同じファイルを 2 つの上限で読み分けるのがこの機能そのものだからである。
-    /// テキスト以外（画像・`IPreviewHandler`）は自分の上限を持つのでこの値を見ない。
+    /// A normal submission uses [`TEXT_PREVIEW_LIMIT_BYTES`]; "Load the Whole Text" uses
+    /// [`TEXT_PREVIEW_FULL_LIMIT_BYTES`]. It is **a per-request value, not a constant**, because
+    /// reading the same file under two limits is the feature itself.
+    /// Non-text (images, `IPreviewHandler`) has its own limit and does not look at this value.
     pub text_limit: usize,
 }
 
@@ -95,88 +102,96 @@ impl std::fmt::Debug for PreviewRequest {
     }
 }
 
-/// 生成済みプレビュー画像 1 枚を表す所有ハンドル（DIB `HBITMAP`）の抽象。
+/// Abstraction of an owning handle (a DIB `HBITMAP`) that represents one generated preview image.
 ///
-/// [`crate::application::roles_updater::ThumbBitmap`] と同型で、生の `HBITMAP` は
-/// [`hbitmap`](PreviewBitmap::hbitmap) で `isize` として取り出し、presentation 層で `HBITMAP`
-/// へ復元して描画する。この Box が落ちる全経路（キャンセル後破棄・差し替え）で自動解放される。
+/// Of the same kind as [`crate::application::roles_updater::ThumbBitmap`]; the raw `HBITMAP` is
+/// taken out as an `isize` through [`hbitmap`](PreviewBitmap::hbitmap) and restored to an `HBITMAP`
+/// in the presentation layer for drawing. It is released automatically on every path where this Box
+/// is dropped (discarding after cancellation, replacement).
 pub trait PreviewBitmap: Send + std::fmt::Debug {
-    /// 生の `HBITMAP` ハンドル値（`isize`）。
+    /// The raw `HBITMAP` handle value (`isize`).
     fn hbitmap(&self) -> isize;
-    /// 画像の幅（ピクセル）。アスペクト維持描画に使う。
+    /// Width of the image in pixels. Used for aspect-preserving drawing.
     fn width(&self) -> i32;
-    /// 画像の高さ（ピクセル）。
+    /// Height of the image in pixels.
     fn height(&self) -> i32;
 }
 
-/// テキストプレビューのエンコーディング。
+/// Encoding of a text preview.
 ///
-/// 自動判別の結果と手動指定（#1361）の**両方**をこの 1 つの語彙で表す。表示自体は Unicode
-/// 文字列で行うため、この値は復号器の選択と情報表示（詳細ストリップの「文字コード」行）にだけ使う。
+/// Represents **both** the result of automatic detection and the manual specification (#1361) in
+/// this one vocabulary. Since the display itself is done with Unicode strings, this value is used
+/// only for choosing the decoder and for the information display (the "Encoding" row of the details
+/// strip).
 ///
-/// ## 語彙と候補は別物
+/// ## The vocabulary and the candidates are different things
 ///
-/// この列挙は「NextFiler が復号できる文字コード」の**語彙**で、Windows が ANSI コードページ
-/// （`GetACP`）として取りうる値を**すべて**表せるだけの幅を持つ。いっぽう手動指定ポップアップに
-/// 並べるのは [`MENU_CANDIDATES`](Self::MENU_CANDIDATES) だけで、こちらは「化けたときに人が
-/// 選び直す先」に絞った短い一覧である。両者を 1 つにすると、ポップアップが 15 項目を超えて
-/// 常用の Shift_JIS / UTF-8 が探しにくくなるか、逆に ACP を取りこぼして自動判別が壊れるかの
-/// どちらかになる。候補に無い文字コードも「自動判別」の行から選べる（判別結果を併記している）。
+/// This enumeration is the **vocabulary** of "the character encodings NextFiler can decode", wide
+/// enough to represent **all** the values Windows can take as the ANSI code page (`GetACP`). On the
+/// other hand, what the manual-specification popup lists is only
+/// [`MENU_CANDIDATES`](Self::MENU_CANDIDATES), which is a short list narrowed to "where a person
+/// re-selects to when the text is garbled". Merging the two into one would make the popup exceed 15
+/// items so that the commonly used Shift_JIS / UTF-8 become hard to find, or drop the ACPs and
+/// break automatic detection — one or the other. An encoding that is not among the candidates can
+/// also be chosen from the "Auto-detect" row (the detection result is shown alongside).
 ///
-/// かつてあった `Ansi`（「UTF-8/16 のどれでもない」を表す 1 つの値）は #1361 で廃した。
-/// 実体は `from_utf8_lossy` で、日本語環境で最も多い Shift_JIS が**必ず**化けていたうえ、
-/// 表示しても「ANSI」としか言えず利用者が次に何を選べばよいか分からなかった。今は
-/// [`from_ansi_codepage`](Self::from_ansi_codepage) がシステムのコードページを具体的な
-/// 値へ落とすため、判別結果は常に名前のある文字コードになる。
+/// The formerly existing `Ansi` (a single value meaning "neither UTF-8 nor UTF-16") was abolished
+/// in #1361. In reality it was `from_utf8_lossy`, which **always** garbled Shift_JIS, the most
+/// common in a Japanese environment, and even when displayed it could only say "ANSI", so the user
+/// could not tell what to choose next. Now [`from_ansi_codepage`](Self::from_ansi_codepage) lowers
+/// the system code page to a concrete value, so the detection result is always an encoding with a
+/// name.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum TextEncoding {
-    /// UTF-8（BOM 有無いずれも含む）。ACP 65001。
+    /// UTF-8 (both with and without a BOM). ACP 65001.
     Utf8,
-    /// UTF-16 リトルエンディアン。
+    /// UTF-16 little endian.
     Utf16Le,
-    /// UTF-16 ビッグエンディアン。
+    /// UTF-16 big endian.
     Utf16Be,
-    /// Shift_JIS（日本語 Windows の ANSI コードページ 932）。
+    /// Shift_JIS (ANSI code page 932 of Japanese Windows).
     ShiftJis,
-    /// EUC-JP。ACP にはならないが、日本語テキストの実ファイルでは普通に出会う。
+    /// EUC-JP. It never becomes an ACP, but it is met routinely in real Japanese text files.
     EucJp,
-    /// ISO-2022-JP（いわゆる JIS コード）。EUC-JP と同じく ACP にはならない。
+    /// ISO-2022-JP (the so-called JIS code). Like EUC-JP, it never becomes an ACP.
     Iso2022Jp,
-    /// GBK（簡体字中国語 Windows の ACP 936）。
+    /// GBK (ACP 936 of Simplified Chinese Windows).
     Gbk,
-    /// EUC-KR / UHC（韓国語 Windows の ACP 949）。
+    /// EUC-KR / UHC (ACP 949 of Korean Windows).
     EucKr,
-    /// Big5（繁体字中国語 Windows の ACP 950）。
+    /// Big5 (ACP 950 of Traditional Chinese Windows).
     Big5,
-    /// Windows-874（タイ語。ACP 874）。
+    /// Windows-874 (Thai. ACP 874).
     Windows874,
-    /// Windows-1250（中央欧州。ACP 1250）。
+    /// Windows-1250 (Central European. ACP 1250).
     Windows1250,
-    /// Windows-1251（キリル。ACP 1251）。
+    /// Windows-1251 (Cyrillic. ACP 1251).
     Windows1251,
-    /// Windows-1252（西欧。いわゆる Latin-1。ACP 1252）。
+    /// Windows-1252 (Western European. The so-called Latin-1. ACP 1252).
     Windows1252,
-    /// Windows-1253（ギリシャ。ACP 1253）。
+    /// Windows-1253 (Greek. ACP 1253).
     Windows1253,
-    /// Windows-1254（トルコ。ACP 1254）。
+    /// Windows-1254 (Turkish. ACP 1254).
     Windows1254,
-    /// Windows-1255（ヘブライ。ACP 1255）。
+    /// Windows-1255 (Hebrew. ACP 1255).
     Windows1255,
-    /// Windows-1256（アラビア。ACP 1256）。
+    /// Windows-1256 (Arabic. ACP 1256).
     Windows1256,
-    /// Windows-1257（バルト。ACP 1257）。
+    /// Windows-1257 (Baltic. ACP 1257).
     Windows1257,
-    /// Windows-1258（ベトナム。ACP 1258）。
+    /// Windows-1258 (Vietnamese. ACP 1258).
     Windows1258,
 }
 
 impl TextEncoding {
-    /// 手動指定ポップアップ（#1361）に並べる順の正典。
+    /// The canonical order listed in the manual-specification popup (#1361).
     ///
-    /// Unicode 系 → 日本語系 → 他の CJK → キリル → 西欧の順。**この列挙の全要素ではない**
-    /// （型ドキュメントの「語彙と候補は別物」を参照）。載せるのは「文字化けの原因になりやすく、
-    /// 人が選び直す先として現実的なもの」で、各国語版 Windows の ACP を網羅する役目は
-    /// [`from_ansi_codepage`](Self::from_ansi_codepage) が持つ。
+    /// The order is Unicode family → Japanese family → other CJK → Cyrillic → Western European.
+    /// **It is not every element of this enumeration** (see "The vocabulary and the candidates are
+    /// different things" in the type documentation). What it lists is "those that easily cause
+    /// garbled text and are realistic as a place for a person to re-select to"; the job of covering
+    /// the ACPs of the localized Windows editions belongs to
+    /// [`from_ansi_codepage`](Self::from_ansi_codepage).
     pub const MENU_CANDIDATES: &'static [TextEncoding] = &[
         Self::Utf8,
         Self::Utf16Le,
@@ -191,7 +206,8 @@ impl TextEncoding {
         Self::Windows1252,
     ];
 
-    /// メニュー・詳細ストリップに出す表示名。文字コード名は固有名詞なので i18n しない。
+    /// Display name shown in the menu and the details strip. Encoding names are proper nouns, so
+    /// they are not i18n'd.
     pub fn label(self) -> &'static str {
         match self {
             Self::Utf8 => "UTF-8",
@@ -216,22 +232,23 @@ impl TextEncoding {
         }
     }
 
-    /// システムの ANSI コードページ番号（`GetACP`）に対応する値（#1361）。
+    /// The value corresponding to the system's ANSI code page number (`GetACP`) (#1361).
     ///
-    /// BOM が無く UTF-8 としても妥当でないバイト列を、どの文字コードとして読むかの既定になる。
-    /// 「ANSI」の本来の意味どおりの復号であって推測（ヒューリスティック）ではない——日本語
-    /// Windows なら 932 → [`ShiftJis`](Self::ShiftJis) で、実際にそのコードページで保存された
-    /// ファイルがそのまま読める。
+    /// It becomes the default for which encoding to read as a byte sequence that has no BOM and is
+    /// not valid as UTF-8 either. This is decoding in the original sense of "ANSI", not a guess (a
+    /// heuristic) — on Japanese Windows, 932 → [`ShiftJis`](Self::ShiftJis), and a file actually
+    /// saved with that code page can be read as is.
     ///
-    /// **Windows が ACP として取りうる値をすべて網羅する。** `GetACP` が返しうるのは DBCS 4 種
-    /// （932 / 936 / 949 / 950）・タイ 874・Windows-125x の 9 種・UTF-8（65001）に限られ、
-    /// ここはその全部を実際の codec へ写す。取りこぼすと、その言語版 Windows では「システムの
-    /// ANSI コードページで読む」という約束が破れて通常の ANSI テキストが化ける（PR #1557 の
-    /// レビュー指摘。以前は 932 以外の DBCS がすべて Windows-1252 に落ちていた）。
+    /// **It covers all the values Windows can take as the ACP.** What `GetACP` can return is
+    /// limited to the 4 DBCS kinds (932 / 936 / 949 / 950), Thai 874, the 9 kinds of Windows-125x,
+    /// and UTF-8 (65001), and this maps all of them to actual codecs. If one is missed, on that
+    /// language edition of Windows the promise of "reading with the system's ANSI code page" is
+    /// broken and ordinary ANSI text is garbled (a finding of the review of PR #1557. Previously
+    /// every DBCS other than 932 fell back to Windows-1252).
     ///
-    /// `_` に落ちるのは ACP になりえない値だけ（呼び出し側の誤りか、将来の Windows の新値）。
-    /// [`Windows1252`](Self::Windows1252) はどのバイト列でも復号に失敗しないので、
-    /// 少なくとも ASCII 部分は読めるまま残る。
+    /// Only values that can never be an ACP fall to `_` (a caller's mistake, or a new value in a
+    /// future Windows). [`Windows1252`](Self::Windows1252) never fails to decode any byte sequence,
+    /// so at least the ASCII part stays readable.
     pub fn from_ansi_codepage(codepage: u32) -> Self {
         match codepage {
             874 => Self::Windows874,
@@ -253,7 +270,7 @@ impl TextEncoding {
         }
     }
 
-    /// 対応する復号器。
+    /// The corresponding decoder.
     pub(crate) fn codec(self) -> &'static encoding_rs::Encoding {
         match self {
             Self::Utf8 => encoding_rs::UTF_8,
@@ -262,9 +279,10 @@ impl TextEncoding {
             Self::ShiftJis => encoding_rs::SHIFT_JIS,
             Self::EucJp => encoding_rs::EUC_JP,
             Self::Iso2022Jp => encoding_rs::ISO_2022_JP,
-            // WHATWG の GBK 復号器は GB18030 の面まで受けるので、CP936 の実データを取りこぼさない。
+            // WHATWG's GBK decoder accepts even the GB18030 planes, so real CP936 data is not
+            // missed.
             Self::Gbk => encoding_rs::GBK,
-            // WHATWG の EUC-KR 復号器は Windows の UHC（CP949）拡張込み。
+            // WHATWG's EUC-KR decoder includes the Windows UHC (CP949) extension.
             Self::EucKr => encoding_rs::EUC_KR,
             Self::Big5 => encoding_rs::BIG5,
             Self::Windows874 => encoding_rs::WINDOWS_874,
@@ -280,7 +298,7 @@ impl TextEncoding {
         }
     }
 
-    /// このエンコーディングの BOM（持たないものは `None`）。
+    /// The BOM of this encoding (`None` for those that have none).
     pub(crate) fn bom(self) -> Option<&'static [u8]> {
         match self {
             Self::Utf8 => Some(&[0xEF, 0xBB, 0xBF]),
@@ -291,19 +309,19 @@ impl TextEncoding {
     }
 }
 
-/// テキスト復号の指定（#1361）。
+/// Specification of text decoding (#1361).
 #[derive(Copy, Clone, Debug)]
 pub struct DecodeOptions {
-    /// 利用者が手で指定した文字コード。`None` なら自動判別する。
+    /// The encoding the user specified by hand. `None` means automatic detection.
     pub forced: Option<TextEncoding>,
-    /// 自動判別が「BOM 無し・UTF-8 としても妥当でない」と結論したときに使う既定。
-    /// 実行環境の ANSI コードページ（`GetACP`）から
-    /// [`TextEncoding::from_ansi_codepage`] で導く。
+    /// The default used when automatic detection concludes "no BOM, and not valid as UTF-8 either".
+    /// Derived from the ANSI code page of the running environment (`GetACP`) by
+    /// [`TextEncoding::from_ansi_codepage`].
     pub ansi_default: TextEncoding,
 }
 
 impl DecodeOptions {
-    /// 自動判別（手動指定なし）。
+    /// Automatic detection (no manual specification).
     pub fn auto(ansi_default: TextEncoding) -> Self {
         Self {
             forced: None,
@@ -311,8 +329,9 @@ impl DecodeOptions {
         }
     }
 
-    /// 手動指定（#1361）。指定があるかぎり自動判別は走らないので、ANSI 既定は参照されない
-    /// （呼び出し側に「使われない値」を選ばせないためのコンストラクタ）。
+    /// Manual specification (#1361). As long as it is specified, automatic detection does not run,
+    /// so the ANSI default is not consulted (a constructor so that callers are not made to choose a
+    /// "value that is not used").
     pub fn forced(encoding: TextEncoding) -> Self {
         Self {
             forced: Some(encoding),
@@ -322,35 +341,38 @@ impl DecodeOptions {
 }
 
 impl Default for DecodeOptions {
-    /// 既定は「自動判別・ANSI は Windows-1252」。ANSI コードページを引けるのは OS に触れる
-    /// infrastructure 層だけなので、実行時の経路では
-    /// [`auto`](Self::auto) に実測値を渡す（この既定はテストと非 Windows 経路のためのもの）。
+    /// The default is "automatic detection, ANSI is Windows-1252". Only the infrastructure layer,
+    /// which touches the OS, can look up the ANSI code page, so on the runtime path the measured
+    /// value is passed to [`auto`](Self::auto) (this default is for tests and non-Windows paths).
     fn default() -> Self {
         Self::auto(TextEncoding::Windows1252)
     }
 }
 
-/// テキストプレビュー内容。等幅フォントで描画する。
+/// Text preview content. Drawn in a monospaced font.
 #[derive(Clone)]
 pub struct PreviewText {
-    /// デコード済みのテキスト（先頭 [`PreviewRequest::text_limit`] まで）。
+    /// The decoded text (up to the first [`PreviewRequest::text_limit`]).
     pub text: String,
-    /// 上限で切り詰めたか（末尾に省略がある旨を UI が示せる）。
+    /// Whether it was cut at the limit (so the UI can show that there is an omission at the end).
     pub truncated: bool,
-    /// 実際に復号に使ったエンコーディング（自動判別の結果、または手動指定の値）。
+    /// The encoding actually used for decoding (the result of automatic detection, or the manually
+    /// specified value).
     pub encoding: TextEncoding,
-    /// 復号元の生バイト列（先頭プレフィックス）。
+    /// The raw byte sequence of the decoding source (the leading prefix).
     ///
-    /// 手動指定（#1361）で**読み直さずに**復号し直すために持つ。上限は
-    /// [`PreviewRequest::text_limit`] なので、復号済み `text` と同程度の大きさにしかならない
-    /// （通常は 256KiB、全文読み込み後は最大 8MiB）。クラウド / 書庫の仮想ファイルでは
-    /// 再読み取りがネットワーク往復や再展開になるため、「化けている → 別の文字コードを試す」を
-    /// 何度も繰り返す操作で効いてくる。
+    /// Held so that the text can be decoded again by manual specification (#1361) **without
+    /// re-reading**. The limit is [`PreviewRequest::text_limit`], so it is only about as large as
+    /// the decoded `text` (normally 256KiB, at most 8MiB after loading the whole text). For a
+    /// virtual file of the cloud / an archive, a re-read costs a network round trip or a
+    /// re-extraction, so this pays off in the operation of repeating "it is garbled → try another
+    /// encoding" many times.
     pub raw: Arc<[u8]>,
 }
 
 impl std::fmt::Debug for PreviewText {
-    /// 本文と生バイト列は最大 8MiB あり、そのまま出すとログが埋まる。長さだけを見せる。
+    /// The body and the raw byte sequence are up to 8MiB, and printing them as is would flood the
+    /// log. Only the length is shown.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PreviewText")
             .field("text_len", &self.text.len())
@@ -361,47 +383,52 @@ impl std::fmt::Debug for PreviewText {
     }
 }
 
-/// メタ表示（フォールバック）へ落ちた理由。
+/// The reason for falling to the meta display (fallback).
 ///
-/// provider は尋ねない規約（`archive_password.rs`）なので、プレビューは失敗の**理由**だけを
-/// 見せ、鍵を入れる導線（表示メニュー「書庫のパスワードを入力」）を案内する
-/// （[`ArchivePasswordRequired`](Self::ArchivePasswordRequired) /
-/// [`ArchivePasswordIncorrect`](Self::ArchivePasswordIncorrect)、#2177）。
+/// The convention is that a provider does not ask (`archive_password.rs`), so the preview shows
+/// only the **reason** for the failure and guides to the route for entering a key (the View menu
+/// "Enter Archive Password") ([`ArchivePasswordRequired`](Self::ArchivePasswordRequired) /
+/// [`ArchivePasswordIncorrect`](Self::ArchivePasswordIncorrect), #2177).
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum MetaReason {
-    /// ネイティブ描画にも IPreviewHandler にも該当しない形式。
+    /// A format that applies to neither native drawing nor IPreviewHandler.
     Unsupported,
-    /// サイズ上限を超過し内容取得を見送った。
+    /// The size limit was exceeded and fetching the content was skipped.
     TooLarge,
-    /// 読み取り/デコードに失敗した。
+    /// Reading/decoding failed.
     DecodeFailed,
-    /// 書庫が鍵を要求した（`AppError::ArchivePasswordRequired` の書庫名）。
+    /// The archive asked for a key (the archive name of `AppError::ArchivePasswordRequired`).
     ArchivePasswordRequired { archive: String },
-    /// 預かっている鍵が拒否された（`AppError::ArchivePasswordIncorrect` の書庫名）。
+    /// The key held was rejected (the archive name of `AppError::ArchivePasswordIncorrect`).
     ArchivePasswordIncorrect { archive: String },
-    /// IPreviewHandler が締切までに応答しなかった（または前回応答せず隔離中、#1363）。
-    /// 解決（resolver）は返さない。ホストが打ち切ったときに出す表示の理由。
+    /// The IPreviewHandler did not respond by the deadline (or did not respond last time and is in
+    /// quarantine, #1363). The resolver does not return it. The reason for the display shown when
+    /// the host cut it off.
     HandlerUnresponsive,
 }
 
-/// フォールバックのメタデータ表示内容（アイコン＋情報）。
+/// Content of the fallback metadata display (icon + information).
 #[derive(Clone, Debug)]
 pub struct PreviewMeta {
-    /// 対象パス（presentation 側でシステムアイコン取得に使う。実ファイルのみ有効）。
+    /// The target path (used by the presentation side to obtain the system icon. Valid only for
+    /// real files).
     pub path: PathBuf,
     pub display_name: String,
     pub size: u64,
     pub file_type: FileType,
-    /// 仮想パス（クラウド/アーカイブ）か。真ならアイコンはシステム API で引けない。
+    /// Whether it is a virtual path (cloud/archive). If true, the icon cannot be fetched through
+    /// the system API.
     pub is_virtual: bool,
     pub reason: MetaReason,
 }
 
 impl PreviewMeta {
-    /// 生成要求から、読めなかったときのフォールバック表示（メタ表示）を組む。
+    /// Builds the fallback display (meta display) for when reading was not possible, from a
+    /// generation request.
     ///
-    /// `PreviewJob` の失敗時と、ジョブが panic して結果を返せなかったときの UI 側の代替（#2646）が
-    /// 同じ材料から同じ表示を作るための 1 本。
+    /// One function so that the UI-side substitute (#2646) for when a `PreviewJob` fails, and for
+    /// when the job panicked and could not return a result, builds the same display from the same
+    /// material.
     pub fn from_request(request: &PreviewRequest, reason: MetaReason) -> Self {
         Self {
             path: request.path.clone(),
@@ -414,73 +441,81 @@ impl PreviewMeta {
     }
 }
 
-/// プレビュー解決結果。`PreviewJob` が [`crate::application::job_manager::PreviewReadyPayload`]
-/// に載せて UI スレッドへ運ぶ。すべて `Send`（画像は所有ハンドル、他は値）。
+/// The preview resolution result. A `PreviewJob` carries it to the UI thread on
+/// [`crate::application::job_manager::PreviewReadyPayload`]. Everything is `Send` (images are
+/// owning handles, the rest are values).
 ///
-/// 未対応形式は OS の IPreviewHandler ホスティング（PDF 等、#849）で `Handler` を試し、ハンドラー
-/// 未登録なら `Meta` フォールバックへ落ちる。
+/// For an unsupported format, `Handler` is tried through the OS IPreviewHandler hosting (PDF etc.,
+/// #849), and if no handler is registered it falls to the `Meta` fallback.
 #[derive(Debug)]
 pub enum PreviewResult {
-    /// ネイティブデコード済み画像（所有 DIB）。
+    /// A natively decoded image (owning DIB).
     Image(Box<dyn PreviewBitmap>),
-    /// テキスト/コード。
+    /// Text/code.
     Text(PreviewText),
-    /// OS の IPreviewHandler でホストする（PDF 等）。実ホスティング（COM 生成・`DoPreview`）は
-    /// STA 束縛のため UI スレッド（presentation 層）で行う。ここではその材料だけを運ぶ。
+    /// Hosted by the OS IPreviewHandler (PDF etc.). The actual hosting (COM creation and
+    /// `DoPreview`) is done on the UI thread (presentation layer) because it is bound to an STA.
+    /// Only the material for it is carried here.
     Handler(PreviewHandler),
-    /// フォールバック（アイコン＋メタデータ）。
+    /// Fallback (icon + metadata).
     Meta(PreviewMeta),
 }
 
-/// IPreviewHandler ホスティングの材料（#849）。ワーカースレッドで CLSID を解決し実ファイルを
-/// 用意するところまで担い、実際の COM 生成・`DoPreview` は UI スレッドが行う。
+/// Material for IPreviewHandler hosting (#849). It covers resolving the CLSID on a worker thread
+/// and preparing the real file, and the UI thread does the actual COM creation and `DoPreview`.
 ///
-/// windows crate 非依存を保つため CLSID は [`u128`] で運ぶ（presentation 層で
-/// `GUID::from_u128` へ復元）。仮想ファイル（クラウド/アーカイブ）は一時ファイルへ書き出すため、
-/// その一時ディレクトリ guard をホスティングが解放されるまで生かす（`_tempdir`）。
+/// To stay independent of the windows crate, the CLSID is carried as a [`u128`] (restored to
+/// `GUID::from_u128` in the presentation layer). A virtual file (cloud/archive) is written out to a
+/// temporary file, so the guard of that temporary directory is kept alive until the hosting is
+/// released (`_tempdir`).
 #[derive(Debug)]
 pub struct PreviewHandler {
-    /// プレビューハンドラーの CLSID（`GUID` を `u128` で表現）。
+    /// The CLSID of the preview handler (a `GUID` represented as a `u128`).
     pub clsid: u128,
-    /// ハンドラーへ渡す実ファイルパス（ローカルは元パス、仮想は一時ファイル）。
+    /// The real file path passed to the handler (the original path for local, a temporary file for
+    /// virtual).
     pub file_path: PathBuf,
-    /// 仮想ファイルを書き出した一時ディレクトリの guard。ローカル実ファイルでは `None`。
-    /// ホスティング（結果保持）が生きている間 drop されないよう UI 側まで運ぶ。
+    /// The guard of the temporary directory the virtual file was written to. `None` for a local
+    /// real file. Carried up to the UI side so that it is not dropped while the hosting (the result
+    /// holder) is alive.
     pub _tempdir: Option<tempfile::TempDir>,
-    /// UI スレッドでのホスティングに失敗した場合に表示するメタ情報（フォールバック）。
+    /// Meta information (fallback) to display when hosting on the UI thread fails.
     pub fallback_meta: PreviewMeta,
 }
 
-/// プレビュー解決バックエンド。`PreviewJob`（Concurrent レーン）から呼ばれる。
+/// The preview resolution backend. Called from `PreviewJob` (Concurrent lane).
 ///
-/// 既定の Win32 バックエンド実装
-/// [`NativePreviewResolver`](crate::infrastructure::preview_resolver::NativePreviewResolver) は
-/// infrastructure 層に置く（WIC デコード等 OS 機能への接続のため）。UI スレッドへの通知は別経路
-/// （[`crate::application::job_manager::PreviewReadyNotifier`]）が担う。
+/// The default Win32 backend implementation
+/// [`NativePreviewResolver`](crate::infrastructure::preview_resolver::NativePreviewResolver) is
+/// placed in the infrastructure layer (because it connects to OS features such as WIC decoding).
+/// Notification to the UI thread is handled by a separate route
+/// ([`crate::application::job_manager::PreviewReadyNotifier`]).
 pub trait PreviewResolver: Send + Sync {
     fn resolve(&self, request: &PreviewRequest) -> Result<PreviewResult, AppError>;
 }
 
-/// 拡張子から判定したプレビューの大分類。
+/// The broad category of a preview determined from the extension.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum PreviewCategory {
-    /// WIC でネイティブデコードする画像形式。
+    /// An image format decoded natively with WIC.
     Image,
-    /// 等幅で表示するテキスト/コード形式。
+    /// A text/code format displayed in a monospaced font.
     Text,
-    /// 上記いずれでもない。IPreviewHandler かメタ表示へ回す。
+    /// None of the above. Routed to IPreviewHandler or the meta display.
     Other,
 }
 
-/// WIC が標準コーデックで扱える代表的な画像拡張子（小文字・ドットなし）。webp/heic 等は
-/// 導入済みコーデックに依存するため含めるが、失敗時はメタ表示へ落ちる。
+/// Representative image extensions (lowercase, without dot) that WIC handles with its standard
+/// codecs. webp/heic etc. depend on the installed codecs, so they are included, but on failure they
+/// fall to the meta display.
 const IMAGE_EXTENSIONS: &[&str] = &[
     "png", "jpg", "jpeg", "jpe", "jfif", "gif", "bmp", "dib", "tif", "tiff", "ico", "webp", "heic",
     "heif", "jxr", "wdp",
 ];
 
-/// 等幅表示するテキスト/コード拡張子（小文字・ドットなし）。網羅ではなく代表例。拡張子なしや
-/// 未収載でも、内容が UTF-8/16 として妥当なら resolver 側でテキスト扱いにできる余地を残す。
+/// Text/code extensions (lowercase, without dot) displayed in monospace. Representative examples,
+/// not exhaustive. Even for no extension or an unlisted one, room is left for the resolver side to
+/// treat it as text if the content is valid as UTF-8/16.
 const TEXT_EXTENSIONS: &[&str] = &[
     "txt",
     "md",
@@ -526,14 +561,17 @@ const TEXT_EXTENSIONS: &[&str] = &[
     "env",
 ];
 
-/// パスの拡張子から大分類を返す。判定は小文字化した拡張子の集合照合のみ（内容は見ない）。
+/// Returns the broad category from the extension of a path. The decision is only a set lookup of
+/// the lowercased extension (the content is not looked at).
 pub fn classify(path: &Path) -> PreviewCategory {
     classify_ext(path.extension().and_then(|e| e.to_str()))
 }
 
-/// 拡張子（ドット無し、大小どちらでも可）から大分類を返す。クラウド/アーカイブの opaque-ID path
-/// （`gdrive://<id>` 等）では path から拡張子を取れないため、論理ファイル名由来の拡張子を直接渡せる
-/// 経路として [`classify`] と共有する。`None` は拡張子なし扱い（[`PreviewCategory::Other`]）。
+/// Returns the broad category from an extension (without dot, either case is fine). For opaque-ID
+/// paths of cloud/archive (`gdrive://<id>` etc.) the extension cannot be taken from the path, so
+/// this is the route through which an extension derived from the logical file name can be passed
+/// directly, shared with [`classify`]. `None` is treated as no extension
+/// ([`PreviewCategory::Other`]).
 pub fn classify_ext(ext: Option<&str>) -> PreviewCategory {
     match ext.map(|e| e.to_ascii_lowercase()) {
         Some(e) if IMAGE_EXTENSIONS.contains(&e.as_str()) => PreviewCategory::Image,
@@ -542,29 +580,30 @@ pub fn classify_ext(ext: Option<&str>) -> PreviewCategory {
     }
 }
 
-/// 読み取ったバイト列（先頭プレフィックス）をテキストへデコードする。
+/// Decodes the read byte sequence (the leading prefix) into text.
 ///
-/// `truncated` は呼び出し側が「上限で読み切った（末尾が途中かもしれない）」ことを示すフラグで、
-/// そのまま [`PreviewText::truncated`] に反映するほか、復号の終端処理にも効く（[`decode_text_from`]）。
+/// `truncated` is a flag by which the caller indicates "the limit was reached and reading stopped
+/// (the end may be mid-sequence)", and besides being reflected as is in [`PreviewText::truncated`],
+/// it also affects the termination handling of decoding ([`decode_text_from`]).
 pub fn decode_text_prefix(bytes: &[u8], truncated: bool, options: DecodeOptions) -> PreviewText {
     decode_text_from(Arc::from(bytes), truncated, options)
 }
 
-/// 既に保持している生バイト列から復号する（#1361 の再表示経路）。
+/// Decodes from the raw byte sequence already held (the re-display route of #1361).
 ///
-/// 判定の順は次のとおり:
+/// The order of judgment is as follows:
 ///
-/// - [`DecodeOptions::forced`] があれば**それだけ**を使う。BOM の有無で覆さない——利用者が
-///   「この文字コードで読み直せ」と言っているのに BOM 由来の推測が勝つと、指定しても何も
-///   変わらないように見える。
-/// - 自動判別は UTF-8 / UTF-16 LE / UTF-16 BE の BOM を見て、無ければ UTF-8 妥当性で決める。
-///   末尾が切り詰めで途中のマルチバイト列になっているだけ（`error_len()` が `None`）なら
-///   UTF-8 とみなす。
-/// - どれでもなければ [`DecodeOptions::ansi_default`]（システムの ANSI コードページ由来）。
+/// - If there is [`DecodeOptions::forced`], use **only that**. It is not overturned by the presence
+///   of a BOM — when the user says "re-read with this encoding", if a guess derived from a BOM
+///   wins, it looks as though nothing changes even though it was specified.
+/// - Automatic detection looks at the BOM of UTF-8 / UTF-16 LE / UTF-16 BE, and if there is none
+///   decides by UTF-8 validity. If the end is merely a multibyte sequence cut off midway by
+///   truncation (`error_len()` is `None`), it is regarded as UTF-8.
+/// - If none applies, [`DecodeOptions::ansi_default`] (derived from the system's ANSI code page).
 ///
-/// 選んだエンコーディングの BOM が先頭にあれば取り除いてから復号し、末尾は `truncated` のとき
-/// 「まだ続きがある」として閉じない。閉じてしまうと途中で切れたマルチバイト列が U+FFFD になり、
-/// 末尾に化けが 1 文字出る。
+/// If the BOM of the chosen encoding is at the start it is removed before decoding, and the end is
+/// not closed as "there is still more to come" when `truncated`. If it were closed, a multibyte
+/// sequence cut off midway would become U+FFFD, and one garbled character would appear at the end.
 pub fn decode_text_from(raw: Arc<[u8]>, truncated: bool, options: DecodeOptions) -> PreviewText {
     let encoding = options
         .forced
@@ -582,7 +621,7 @@ pub fn decode_text_from(raw: Arc<[u8]>, truncated: bool, options: DecodeOptions)
     }
 }
 
-/// BOM と UTF-8 妥当性からエンコーディングを推定する。どちらでもなければ `ansi_default`。
+/// Infers the encoding from the BOM and UTF-8 validity. If neither applies, `ansi_default`.
 fn detect_encoding(bytes: &[u8], ansi_default: TextEncoding) -> TextEncoding {
     for candidate in [
         TextEncoding::Utf8,
@@ -602,8 +641,8 @@ fn detect_encoding(bytes: &[u8], ansi_default: TextEncoding) -> TextEncoding {
     }
 }
 
-/// 「不正バイト無しで UTF-8 とみなせるか」。末尾の切り詰めによる不完全マルチバイト列
-/// （`error_len()` が `None`）は妥当扱いにする。
+/// "Whether it can be regarded as UTF-8 with no invalid bytes". An incomplete multibyte sequence
+/// caused by truncation at the end (`error_len()` is `None`) is treated as valid.
 fn is_utf8_prefix(bytes: &[u8]) -> bool {
     match std::str::from_utf8(bytes) {
         Ok(_) => true,
@@ -611,14 +650,16 @@ fn is_utf8_prefix(bytes: &[u8]) -> bool {
     }
 }
 
-/// 復号器を回して文字列にする。`truncated` なら入力を閉じない（末尾の不完全な列を U+FFFD に
-/// しない）。BOM 処理は呼び出し側で済ませてあるので、ここでは行わせない。
+/// Runs the decoder to make a string. If `truncated`, the input is not closed (an incomplete
+/// sequence at the end is not turned into U+FFFD). BOM handling has been done by the caller, so it
+/// is not done here.
 fn decode_with(codec: &'static encoding_rs::Encoding, bytes: &[u8], truncated: bool) -> String {
     let mut decoder = codec.new_decoder_without_bom_handling();
     let capacity = decoder
         .max_utf8_buffer_length(bytes.len())
-        // 上限を見積もれない（オーバーフローする）ほど巨大な入力は来ない
-        // （[`TEXT_PREVIEW_FULL_LIMIT_BYTES`] で頭打ち）が、来ても落とさない。
+        // An input so huge that its upper bound cannot be estimated (it would overflow) does not
+        // arrive (it is capped by [`TEXT_PREVIEW_FULL_LIMIT_BYTES`]), but even if it did, do not
+        // crash.
         .unwrap_or(bytes.len().saturating_mul(4));
     let mut out = String::with_capacity(capacity);
     let (_result, _read, _had_errors) = decoder.decode_to_string(bytes, &mut out, !truncated);
@@ -648,17 +689,17 @@ mod tests {
         assert_eq!(classify_ext(None), PreviewCategory::Other);
     }
 
-    /// 自動判別・ANSI は Windows-1252（`DecodeOptions::default`）。
+    /// Automatic detection, ANSI is Windows-1252 (`DecodeOptions::default`).
     fn auto() -> DecodeOptions {
         DecodeOptions::default()
     }
 
-    /// 自動判別・ANSI は Shift_JIS（日本語 Windows 相当）。
+    /// Automatic detection, ANSI is Shift_JIS (equivalent to Japanese Windows).
     fn auto_sjis() -> DecodeOptions {
         DecodeOptions::auto(TextEncoding::ShiftJis)
     }
 
-    /// 手動指定（#1361）。ANSI 既定は指定があるかぎり参照されない。
+    /// Manual specification (#1361). The ANSI default is not consulted as long as it is specified.
     fn forced(encoding: TextEncoding) -> DecodeOptions {
         DecodeOptions::forced(encoding)
     }
@@ -682,7 +723,7 @@ mod tests {
 
     #[test]
     fn decode_utf16le_bom() {
-        // "AB" を UTF-16LE + BOM で。
+        // "AB" as UTF-16LE + BOM.
         let bytes = [0xFF, 0xFE, b'A', 0x00, b'B', 0x00];
         let t = decode_text_prefix(&bytes, false, auto());
         assert_eq!(t.text, "AB");
@@ -699,36 +740,39 @@ mod tests {
 
     #[test]
     fn truncated_multibyte_tail_is_treated_as_utf8() {
-        // "あ" (E3 81 82) の先頭 2 バイトだけ（末尾で切り詰められた状況）。
-        let full = "xあ".as_bytes(); // 'x' + 3 バイト
-        let cut = &full[..full.len() - 1]; // 最後の 1 バイトを落とす → 不完全な末尾
+        // Only the first 2 bytes of `"あ"` (E3 81 82) (a situation truncated at the end).
+        let full = "xあ".as_bytes(); // 'x' + 3 bytes
+        let cut = &full[..full.len() - 1]; // drop the last 1 byte → an incomplete tail
         let t = decode_text_prefix(cut, true, auto());
-        // 妥当な先頭 "x" までが UTF-8 として採用され、不正バイト扱いにならない。
+        // Up to the valid leading "x" is adopted as UTF-8, and it is not treated as invalid bytes.
         assert_eq!(t.encoding, TextEncoding::Utf8);
         assert_eq!(t.text, "x");
         assert!(t.truncated);
     }
 
-    // ===== ANSI コードページ既定（#1361）=====
+    // ===== ANSI code page default (#1361) =====
 
     #[test]
     fn shift_jis_bytes_are_readable_on_a_japanese_ansi_codepage() {
-        // 日本語 Windows（CP932）で保存された「日本語」。UTF-8 としては不正なので、かつては
-        // from_utf8_lossy で必ず化けていた。
+        // `"日本語"` ("Japanese") saved on Japanese Windows (CP932). It is invalid as UTF-8, so it
+        // used to be always garbled by from_utf8_lossy.
         let (bytes, _, had_errors) = encoding_rs::SHIFT_JIS.encode("日本語テキスト");
-        assert!(!had_errors, "テスト入力は Shift_JIS で表現できること");
+        assert!(
+            !had_errors,
+            "The test input must be representable in Shift_JIS"
+        );
         let t = decode_text_prefix(&bytes, false, auto_sjis());
         assert_eq!(t.encoding, TextEncoding::ShiftJis);
         assert_eq!(t.text, "日本語テキスト");
         assert!(
             !t.text.contains('\u{FFFD}'),
-            "ANSI コードページで読めば置換文字は出ない"
+            "No replacement character appears when read with the ANSI code page"
         );
     }
 
     #[test]
     fn ansi_default_only_applies_when_utf8_detection_fails() {
-        // 妥当な UTF-8 は ANSI 既定が Shift_JIS でも UTF-8 のまま読む。
+        // Valid UTF-8 is read as UTF-8 even when the ANSI default is Shift_JIS.
         let t = decode_text_prefix("日本語".as_bytes(), false, auto_sjis());
         assert_eq!(t.encoding, TextEncoding::Utf8);
         assert_eq!(t.text, "日本語");
@@ -736,10 +780,12 @@ mod tests {
 
     #[test]
     fn ansi_codepage_maps_to_a_named_encoding() {
-        // `GetACP` が返しうる値の**全部**が、その言語版 Windows の実際の文字コードへ写ること。
-        // 1 つでも取りこぼすと、その言語版では「システムの ANSI コードページで読む」という約束が
-        // 破れ、通常の ANSI テキストが Windows-1252 で復号されて化ける（PR #1557 のレビュー指摘）。
-        // 表を書き足したら**ここへも 1 行足す**——網羅の根拠がこの表だけになるため。
+        // **All** the values `GetACP` can return must map to the actual encoding of that language
+        // edition of Windows. If even one is missed, on that language edition the promise of
+        // "reading with the system's ANSI code page" is broken, and ordinary ANSI text is decoded
+        // as Windows-1252 and garbled (a finding of the review of PR #1557). When a row is added to
+        // the table, **add one line here too** — because this table is the only basis of the
+        // coverage.
         let table = [
             (874, TextEncoding::Windows874),
             (932, TextEncoding::ShiftJis),
@@ -761,13 +807,14 @@ mod tests {
             assert_eq!(
                 TextEncoding::from_ansi_codepage(codepage),
                 expected,
-                "ACP {codepage} は {} で読むこと",
+                "ACP {codepage} must be read with {}",
                 expected.label()
             );
         }
     }
 
-    /// ACP になりえない値だけが Windows-1252 へ落ちること（どのバイト列でも復号に失敗しない値）。
+    /// Only values that can never be an ACP fall to Windows-1252 (a value that never fails to
+    /// decode any byte sequence).
     #[test]
     fn only_impossible_codepages_fall_back() {
         assert_eq!(
@@ -777,14 +824,16 @@ mod tests {
         assert_eq!(
             TextEncoding::from_ansi_codepage(20932),
             TextEncoding::Windows1252,
-            "EUC-JP は ACP にならない（`GetACP` は返さない）"
+            "EUC-JP never becomes an ACP (`GetACP` does not return it)"
         );
     }
 
-    /// 各国語版 Windows の ACP で、その言語のテキストが化けずに読めること（PR #1557 の指摘）。
+    /// In the ACP of each localized Windows edition, text of that language must be read without
+    /// garbling (a finding of PR #1557).
     ///
-    /// 対応表の写し間違い（例: 936 → Big5）はコードページ番号の突き合わせだけでは落ちない。
-    /// 実バイト列を往復させて初めて「その codec で読めている」と言える。
+    /// A copy mistake in the mapping table (e.g. 936 → Big5) is not caught by checking the code
+    /// page numbers alone. Only by round-tripping real byte sequences can it be said that "it is
+    /// read with that codec".
     #[test]
     fn text_saved_in_a_non_japanese_ansi_codepage_is_readable() {
         let cases = [
@@ -796,26 +845,32 @@ mod tests {
         ];
         for (codepage, codec, sample) in cases {
             let (bytes, _, had_errors) = codec.encode(sample);
-            assert!(!had_errors, "ACP {codepage} のテスト入力が表現できない");
+            assert!(
+                !had_errors,
+                "The test input of ACP {codepage} cannot be represented"
+            );
             let options = DecodeOptions::auto(TextEncoding::from_ansi_codepage(codepage));
             let decoded = decode_text_prefix(&bytes, false, options);
-            assert_eq!(decoded.text, sample, "ACP {codepage} の既定で読めること");
+            assert_eq!(
+                decoded.text, sample,
+                "Must be readable with the default of ACP {codepage}"
+            );
             assert!(
                 !decoded.text.contains('\u{FFFD}'),
-                "ACP {codepage} で置換文字が出ている"
+                "A replacement character appears with ACP {codepage}"
             );
         }
     }
 
-    // ===== 手動指定（#1361）=====
+    // ===== Manual specification (#1361) =====
 
     #[test]
     fn forced_encoding_decodes_bytes_the_detector_would_have_misread() {
         let (bytes, _, _) = encoding_rs::EUC_JP.encode("漢字");
-        // ANSI 既定が Windows-1252 の環境では自動判別が化ける。
+        // In an environment where the ANSI default is Windows-1252, automatic detection garbles it.
         let auto_read = decode_text_prefix(&bytes, false, auto());
         assert_ne!(auto_read.text, "漢字");
-        // 手で EUC-JP を指定すれば読める。
+        // If EUC-JP is specified by hand, it can be read.
         let forced_read = decode_text_prefix(&bytes, false, forced(TextEncoding::EucJp));
         assert_eq!(forced_read.encoding, TextEncoding::EucJp);
         assert_eq!(forced_read.text, "漢字");
@@ -823,8 +878,9 @@ mod tests {
 
     #[test]
     fn forced_encoding_wins_over_a_bom() {
-        // UTF-8 BOM 付き。手で Shift_JIS を指定したら、BOM を理由に UTF-8 へ戻してはいけない
-        // （指定しても何も変わらないように見えてしまう）。
+        // With a UTF-8 BOM. When Shift_JIS is specified by hand, it must not be returned to UTF-8
+        // because of the BOM (it would look as though nothing changes even though it was
+        // specified).
         let mut bytes = vec![0xEF, 0xBB, 0xBF];
         bytes.extend_from_slice("abc".as_bytes());
         let t = decode_text_prefix(&bytes, false, forced(TextEncoding::ShiftJis));
@@ -837,16 +893,20 @@ mod tests {
         let mut bytes = vec![0xFF, 0xFE];
         bytes.extend_from_slice(&[b'A', 0x00]);
         let t = decode_text_prefix(&bytes, false, forced(TextEncoding::Utf16Le));
-        assert_eq!(t.text, "A", "指定した文字コードの BOM は取り除く");
+        assert_eq!(t.text, "A", "The BOM of the specified encoding is removed");
     }
 
     #[test]
     fn truncated_tail_does_not_produce_a_replacement_character() {
-        // Shift_JIS の 2 バイト文字が途中で切れた状態（上限読みで起きる）。
+        // A state where a 2-byte Shift_JIS character is cut off midway (happens with a limited
+        // read).
         let (full, _, _) = encoding_rs::SHIFT_JIS.encode("あい");
         let cut = &full[..full.len() - 1];
         let t = decode_text_prefix(cut, true, forced(TextEncoding::ShiftJis));
-        assert_eq!(t.text, "あ", "切れた末尾は捨てる（U+FFFD にしない）");
+        assert_eq!(
+            t.text, "あ",
+            "The truncated tail is discarded (not turned into U+FFFD)"
+        );
         assert!(!t.text.contains('\u{FFFD}'));
     }
 
@@ -854,8 +914,11 @@ mod tests {
     fn raw_bytes_are_kept_for_redecoding_without_rereading() {
         let (bytes, _, _) = encoding_rs::SHIFT_JIS.encode("表示");
         let first = decode_text_prefix(&bytes, false, auto());
-        assert_ne!(first.text, "表示", "Windows-1252 既定では化ける");
-        // 保持した生バイト列だけで読み直せる（ファイルへは触らない）。
+        assert_ne!(
+            first.text, "表示",
+            "It is garbled with the Windows-1252 default"
+        );
+        // It can be re-read from the held raw byte sequence alone (the file is not touched).
         let again = decode_text_from(first.raw.clone(), false, forced(TextEncoding::ShiftJis));
         assert_eq!(again.text, "表示");
         assert_eq!(&*again.raw, &*first.raw);
@@ -870,6 +933,10 @@ mod tests {
         let count = labels.len();
         labels.sort_unstable();
         labels.dedup();
-        assert_eq!(labels.len(), count, "ポップアップの表示名は重複しないこと");
+        assert_eq!(
+            labels.len(),
+            count,
+            "The display names of the popup must not be duplicated"
+        );
     }
 }

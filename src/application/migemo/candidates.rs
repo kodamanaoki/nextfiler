@@ -1,48 +1,56 @@
-//! ローマ字クエリ → 前方一致の候補集合（#864）。
+//! Romaji query -> candidate set for prefix matching (#864).
 //!
-//! `kessan` から「決算」「けっさん」「ケッサン」を作り、表示名がそのいずれかで始まるかを
-//! 判定できる形にまとめる。C/Migemo は候補を正規表現へ畳んで渡すが、ここが必要とするのは
-//! **前方一致だけ**なので、候補を集合に入れて表示名の接頭辞を引く。数千件の選択肢を持つ
-//! 正規表現を毎キー組み直すより素直で、`regex` の構築コストも要らない。
+//! From `kessan`, builds `決算`, `けっさん` and `ケッサン` (the kanji word, the hiragana reading and the
+//! katakana reading) and packs them into a form that can tell whether a display name starts with
+//! any of them. C/Migemo folds the candidates into a regular expression, but what is needed here is
+//! **only prefix matching**, so the candidates go into a set and the prefixes of the display name
+//! are looked up in it. This is more direct than rebuilding a regular expression with thousands of
+//! alternatives on every key press, and it avoids the construction cost of `regex`.
 //!
-//! 候補が膨らみすぎる入力（`s` の 1 文字は読みが「さ行」全部に広がる）では集合を作らない。
-//! 絞り込めていない候補で飛ぶと、利用者から見て無関係な項目へカーソルが動くため、
-//! 従来どおりの ASCII 前方一致だけに任せる。
+//! For input whose candidates would swell too much (the single character `s` has a reading spread
+//! over the whole `さ` row), no set is built. Jumping on candidates that are not narrowed down would
+//! move the cursor to an item that looks unrelated to the user, so the matching is left to the
+//! conventional ASCII prefix match alone.
 
 use super::{MigemoDictionary, normalize_for_match};
 use crate::domain::romaji;
 use std::collections::{BTreeSet, HashSet};
 
-/// 候補集合に許す最大件数。
+/// The maximum number of candidates a candidate set may have.
 ///
-/// 実測（yet-another-migemo-dict 89,177 エントリ / migemo-dict-latest 160,718 エントリ）では
-/// 読み 1 文字の `し` で 14,000 件を超える一方、`けっ` は 168 件、`しゃ` は 739 件に収まる。
-/// この境目に置くことで、2 文字目以降を打った時点で migemo が効き始める。
+/// Measured (yet-another-migemo-dict with 89,177 entries / migemo-dict-latest with 160,718
+/// entries): the single-character reading `し` exceeds 14,000, while `けっ` stays at 168 and `しゃ` at 739.
+/// Placing the limit at this boundary makes migemo start to take effect once the second character
+/// is typed.
 pub const MAX_CANDIDATES: usize = 5000;
 
-/// 表示名の接頭辞と突き合わせる候補の集合。
+/// A set of candidates to be matched against the prefix of a display name.
 #[derive(Debug)]
 pub struct CandidateSet {
-    /// 小文字化済みの候補。
+    /// The lowercased candidates.
     words: HashSet<String>,
-    /// 候補の最大文字数。表示名から切り出す接頭辞の長さの上限に使う。
+    /// The maximum number of characters of a candidate. Used as the upper bound of the length of
+    /// the prefix cut out of a display name.
     max_chars: usize,
 }
 
 impl CandidateSet {
-    /// 表示名が、いずれかの候補で始まるか。
+    /// Whether the display name starts with any of the candidates.
     ///
-    /// `name_key` は [`normalize_for_match`] を通した形であること（候補側も同じ形で
-    /// 持っているため、片方だけ生のまま渡すと分解済みの濁点が当たらない）。
+    /// `name_key` must be in the form that went through [`normalize_for_match`] (the candidates are
+    /// held in the same form, so passing only one side raw would fail to match a decomposed
+    /// dakuten).
     pub fn matches_prefix(&self, name_key: &str) -> bool {
         self.longest_at(name_key, 0).is_some()
     }
 
-    /// `name_key[start..]` の先頭から、候補に含まれる最長の接頭辞の終端バイト位置を返す
-    /// （#1469）。部分一致モードで途中位置からの一致長を測るのに使う。
+    /// From the start of `name_key[start..]`, returns the end byte position of the longest prefix
+    /// contained in the candidates (#1469). Used in substring mode to measure the match length from
+    /// a position in the middle.
     ///
-    /// `start` は `name_key` の char 境界であること。[`max_chars`](Self::max_chars) 文字を
-    /// 超えては切り出さない（[`matches_prefix`](Self::matches_prefix) と同じ制約）。
+    /// `start` must be a char boundary of `name_key`. Does not cut out more than
+    /// [`max_chars`](Self::max_chars) characters (the same constraint as
+    /// [`matches_prefix`](Self::matches_prefix)).
     pub fn longest_at(&self, name_key: &str, start: usize) -> Option<usize> {
         let mut longest = None;
         for (count, (idx, ch)) in name_key[start..].char_indices().enumerate() {
@@ -57,30 +65,33 @@ impl CandidateSet {
         longest
     }
 
-    /// 候補の件数（テストと診断用）。
+    /// The number of candidates (for tests and diagnostics).
     pub fn len(&self) -> usize {
         self.words.len()
     }
 
-    /// 候補が空か。
+    /// Whether there are no candidates.
     pub fn is_empty(&self) -> bool {
         self.words.is_empty()
     }
 }
 
-/// ローマ字クエリから候補集合を組む。
+/// Builds a candidate set from a romaji query.
 ///
-/// 候補が [`MAX_CANDIDATES`] を超える、あるいは 1 つも作れない場合は `None`。
+/// Returns `None` when the candidates exceed [`MAX_CANDIDATES`] or when not a single one can be
+/// built.
 pub fn build(query: &str, dict: &MigemoDictionary) -> Option<CandidateSet> {
     let mut words: BTreeSet<String> = BTreeSet::new();
 
     for reading in romaji::to_readings(query) {
-        // 未確定の子音が残っているなら、そこに続きうるかなを 1 音ずつ補って引く。
-        // `kes` を `け` のまま引くと「今日(けふ)」まで候補に入り、`s` を打った意味が消える。
+        // If an unsettled consonant remains, supplement it one kana at a time with the kana that
+        // may follow it, and look those up. Looking up `kes` as just `け` would pull in `今日(けふ)`
+        // too, which defeats the point of typing the `s`.
         //
-        // 補うかなには **促音も含める**。`kes` の `s` は `sa`（けさ）へ進む途中であると同時に
-        // `ssa`（けっさ）の 1 つ目でもあり、除くと「決算(けっさん)」が `kessa` まで打つまで
-        // 出てこない——利用者から見れば「途中まで打つと消える」挙動になる。
+        // The supplemented kana **include the sokuon (the small tsu)**. The `s` of `kes` is on the
+        // way to `sa` (`けさ`) and at the same time the first `s` of `ssa` (`けっさ`); without it,
+        // `決算(けっさん)` does not appear until `kessa` is typed -- from the user's point of view, the
+        // behavior "it disappears when typed partway".
         let prefixes: Vec<String> = if reading.pending.is_empty() {
             vec![reading.kana.clone()]
         } else {
@@ -95,8 +106,8 @@ pub fn build(query: &str, dict: &MigemoDictionary) -> Option<CandidateSet> {
             if prefix.is_empty() {
                 continue;
             }
-            // 読みそのもの（ひらがな）とカタカナも候補にする。辞書に載っていない
-            // 「けっさん.txt」のような名前へも当てるため。
+            // Also make the reading itself (hiragana) and the katakana into candidates,
+            // so that names not in the dictionary, such as `けっさん.txt`, are matched too.
             words.insert(prefix.clone());
             words.insert(to_katakana(&prefix));
             if words.len() > MAX_CANDIDATES {
@@ -113,20 +124,21 @@ pub fn build(query: &str, dict: &MigemoDictionary) -> Option<CandidateSet> {
         return None;
     }
 
-    // 候補も表示名と同じ正規形へ揃える（[`normalize_for_match`]）。文字数の上限は
-    // **揃えた後**で数える——分解済みのまま数えると、合成後より長い値になって
-    // 走査が無駄に伸びる（短くなることは無いので取りこぼしはしない）。
+    // Align the candidates to the same normal form as the display name ([`normalize_for_match`]).
+    // The character-count limit is counted **after aligning** -- counting the decomposed form would
+    // give a value longer than after composition and needlessly lengthen the scan (it never gets
+    // shorter, so nothing is missed).
     let words: HashSet<String> = words.iter().map(|w| normalize_for_match(w)).collect();
     let max_chars = words.iter().map(|w| w.chars().count()).max().unwrap_or(0);
     Some(CandidateSet { words, max_chars })
 }
 
-/// ひらがなをカタカナへ写す。ひらがな以外はそのまま通す。
+/// Maps hiragana to katakana. Anything other than hiragana passes through as is.
 fn to_katakana(hiragana: &str) -> String {
     hiragana
         .chars()
         .map(|c| match c {
-            // U+3041..=U+3096 のひらがなは、同じ並びのカタカナが 0x60 上にある。
+            // For hiragana U+3041..=U+3096, the katakana in the same order is 0x60 above.
             'ぁ'..='ゖ' => char::from_u32(c as u32 + 0x60).unwrap_or(c),
             other => other,
         })
@@ -149,8 +161,8 @@ mod tests {
 
     #[test]
     fn romaji_matches_kanji_name() {
-        // 受け入れ基準そのもの: kessan で「決算資料.xlsx」に当たる。
-        let set = build("kessan", &sample_dict()).expect("候補が組める");
+        // The acceptance criterion itself: kessan matches `決算資料.xlsx`.
+        let set = build("kessan", &sample_dict()).expect("the candidate set can be built");
         assert!(set.matches_prefix("決算資料.xlsx"));
         assert!(!set.matches_prefix("報告書.docx"));
     }
@@ -160,50 +172,56 @@ mod tests {
         let set = build("kessan", &sample_dict()).unwrap();
         assert!(
             set.matches_prefix("けっさんしょ.txt"),
-            "ひらがな名にも当たる"
+            "also matches hiragana names"
         );
-        assert!(set.matches_prefix("ケッサン.txt"), "カタカナ名にも当たる");
+        assert!(
+            set.matches_prefix("ケッサン.txt"),
+            "also matches katakana names"
+        );
     }
 
     #[test]
     fn pending_consonant_narrows_the_reading() {
-        // `kes` は「け」+ 未確定 `s`。さ行（と促音）が続く読みだけを引き、
-        // 「今日(けふ)」は外す。
+        // `kes` is `け` + the unsettled `s`. Look up only readings that continue with the `さ` row
+        // (and the sokuon), and exclude `今日(けふ)`.
         let set = build("kes", &sample_dict()).unwrap();
         assert!(
             set.matches_prefix("決算資料.xlsx"),
-            "けっさん は `け` + 促音 で届く"
+            "`けっさん` is reached through `け` + the sokuon"
         );
         assert!(
             !set.matches_prefix("今日の予定.txt"),
-            "けふ は は行なので未確定 s では引かない"
+            "`けふ` is in the `は` row, so it is not looked up with an unsettled s"
         );
     }
 
     #[test]
     fn pending_consonant_covers_the_geminate() {
-        // 促音を補わないと、`kessa` まで打つまで「決算」が出てこない。
-        // 途中の `kes` / `kess` でも当たり続けること。
+        // Without supplementing the sokuon, `決算` does not appear until `kessa` is typed.
+        // It must keep matching at the intermediate `kes` / `kess` as well.
         let dict = sample_dict();
         for query in ["kes", "kess", "kessa", "kessan"] {
-            let set = build(query, &dict).unwrap_or_else(|| panic!("{query} で候補が組める"));
+            let set =
+                build(query, &dict).unwrap_or_else(|| panic!("{query} builds the candidate set"));
             assert!(
                 set.matches_prefix("決算資料.xlsx"),
-                "{query} の時点で「決算資料.xlsx」に当たる"
+                "{query} already matches `決算資料.xlsx`"
             );
         }
     }
 
     #[test]
     fn matches_only_at_the_head() {
-        // インクリメンタルサーチは前方一致。名前の途中に現れても当てない。
+        // Incremental search is a prefix match. It must not match even when the text appears in the
+        // middle of a name.
         let set = build("kessan", &sample_dict()).unwrap();
         assert!(!set.matches_prefix("2026年決算.xlsx"));
     }
 
     #[test]
     fn trailing_n_matches_both_readings() {
-        // 末尾 `n` は「ん」で終わる読みにも、な行へ続く途中にもなる（romaji 側の 2 候補）。
+        // A trailing `n` can be a reading ending in `ん` or on the way to the `な` row (the 2
+        // candidates on the romaji side).
         let dict = MigemoDictionary::parse("しん\t新\nしな\t品\n");
         let set = build("sin", &dict).unwrap();
         assert!(set.matches_prefix("新製品.txt"), "しん → 新");
@@ -212,7 +230,8 @@ mod tests {
 
     #[test]
     fn returns_none_when_candidates_overflow() {
-        // 候補が上限を超えたら集合を作らない（呼び出し側は ASCII 前方一致だけに落ちる）。
+        // When the candidates exceed the limit, no set is built (the caller falls back to the ASCII
+        // prefix match alone).
         let mut text = String::new();
         for i in 0..(MAX_CANDIDATES + 10) {
             text.push_str(&format!("あい\tダミー{i}\n"));
@@ -223,53 +242,59 @@ mod tests {
 
     #[test]
     fn returns_none_for_empty_query() {
-        // 読みが 1 つも作れないなら候補集合を持たない（呼び出し側は ASCII 前方一致だけ）。
+        // When not a single reading can be built, there is no candidate set (the caller uses only
+        // the ASCII prefix match).
         assert!(build("", &sample_dict()).is_none());
     }
 
     #[test]
     fn single_consonant_still_yields_candidates() {
-        // 子音 1 文字でも「続きうるかな」は決まる。`s` なら さ行＋促音。
-        // ここで候補を作らないと、1 文字目から日本語名へ当てられなくなる。
-        let set = build("s", &sample_dict()).expect("子音 1 文字でも候補は組める");
+        // Even a single consonant decides the "kana that may follow". For `s`, that is the `さ` row
+        // plus the sokuon. If no candidates were built here, Japanese names could not be matched
+        // from the first character.
+        let set = build("s", &sample_dict())
+            .expect("candidates can be built even from a single consonant");
         assert!(set.matches_prefix("しゃしん.jpg"));
         assert!(!set.matches_prefix("報告書.docx"));
     }
 
     #[test]
     fn matches_decomposed_names() {
-        // macOS 由来のファイル名は濁点が分解済み（`か` + U+3099）で来る。辞書側は合成済み
-        // （`が` = U+304C）なので、揃えないと日本語名検索が生成元によって欠落する。
+        // File names from macOS have decomposed dakuten (`か` + U+3099). The dictionary side is
+        // composed (`が` = U+304C), so without aligning them, Japanese-name search would drop
+        // entries depending on where the name came from.
         let dict = MigemoDictionary::parse("がっこう\t学校\n");
-        let set = build("gakkou", &dict).expect("候補が組める");
+        let set = build("gakkou", &dict).expect("the candidate set can be built");
 
         let decomposed = "か\u{3099}っこう.txt";
         assert_ne!(
             decomposed, "がっこう.txt",
-            "前提: 分解済みと合成済みはバイト列として別物"
+            "precondition: decomposed and composed are different as byte sequences"
         );
         assert!(
             set.matches_prefix(&normalize_for_match(decomposed)),
-            "分解済みのひらがな名にも当たる"
+            "also matches decomposed hiragana names"
         );
         assert!(
             set.matches_prefix(&normalize_for_match("学校案内.pdf")),
-            "合成済みの漢字名にも当たる"
+            "also matches composed kanji names"
         );
     }
 
     #[test]
     fn candidates_are_stored_in_the_normalized_form() {
-        // 辞書側の**単語**が分解済みでも、候補は正規形で持つ（表示名が合成済みでも当たる）。
+        // Even when a **word** on the dictionary side is decomposed, the candidates are held in the
+        // normal form (so a composed display name still matches).
         //
-        // 単語を読みと別の綴りにしてあるのが肝。同じにすると、読みそのものから作る候補
-        // （ローマ字由来なので必ず合成済み）が先に当たってしまい、辞書単語の正規化が
-        // 抜けていても素通りする。
+        // The key point is that the word is spelled differently from the reading. If they were the
+        // same, the candidate built from the reading itself (always composed because it comes from
+        // romaji) would match first, and the test would pass even if the normalization of
+        // dictionary words were missing.
         let dict = MigemoDictionary::parse("か\u{3099}っこう\tか\u{3099}くえん\n");
-        let set = build("gakkou", &dict).expect("候補が組める");
+        let set = build("gakkou", &dict).expect("the candidate set can be built");
         assert!(
             set.matches_prefix(&normalize_for_match("がくえん.txt")),
-            "辞書の単語が分解済みでも合成済みの名前に当たる"
+            "a composed name matches even when the dictionary word is decomposed"
         );
     }
 
@@ -280,17 +305,21 @@ mod tests {
         assert_eq!(
             to_katakana("けっさん.txt"),
             "ケッサン.txt",
-            "かな以外は通す"
+            "anything other than kana passes through"
         );
     }
 
     #[test]
     fn max_chars_bounds_the_prefix_scan() {
-        // 候補より長い名前でも、候補の最大長までしか切り出さない。
+        // Even for a name longer than a candidate, cut out only up to the maximum candidate length.
         let dict = MigemoDictionary::parse("あ\t亜\n");
         let set = build("a", &dict).unwrap();
         assert!(set.matches_prefix("亜熱帯.txt"));
         assert!(!set.is_empty());
-        assert!(set.len() >= 3, "亜 / あ / ア が入る: {}", set.len());
+        assert!(
+            set.len() >= 3,
+            "`亜` / `あ` / `ア` are included: {}",
+            set.len()
+        );
     }
 }

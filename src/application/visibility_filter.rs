@@ -1,15 +1,17 @@
-//! 列挙時の可視性フィルターの適用口（#835 隠し属性 + #1457 常時非表示パターン）。
+//! The entry for applying the visibility filter at enumeration time (#835 hidden attribute + #1457
+//! always-hidden patterns).
 //!
-//! 規則本体（[`VisibilityFilter`]・[`admits`](VisibilityFilter::admits)）は
-//! [`crate::domain::visibility_filter`] にある（再帰する列挙が `ListingSink` 経由で
-//! 受け取れるよう domain 側に置く、#2338）。ここではどのパスで・どの設定で引くかの
-//! 解決材料（[`VisibilitySource`]）を持つ。
+//! The body of the rules ([`VisibilityFilter`], [`admits`](VisibilityFilter::admits)) is in
+//! [`crate::domain::visibility_filter`] (placed on the domain side so that a recursive enumeration
+//! can receive it via `ListingSink`, #2338). Here we hold the material for resolution (a
+//! [`VisibilitySource`]) of which path and which settings to look up.
 //!
-//! 列挙フィルタの適用口はリストペイン（[`StreamingSink::push_batch`]
-//! (crate::application::navigator)）・ツリー展開ジョブ
-//! （[`TreeExpansionJob::new_for_directory`](crate::application::job_manager::jobs::TreeExpansionJob::new_for_directory)）・
-//! ツリー同期再読込（`refresh_tree_path`）の 3 か所で、判定はこの 1 関数（[`admits`](VisibilityFilter::admits)）に
-//! 集める（#835 で片方だけ直して漏れた教訓）。
+//! The entrances that apply the enumeration filter are the list pane ([`StreamingSink::push_batch`]
+//! (crate::application::navigator)), the tree expansion job
+//! ([`TreeExpansionJob::new_for_directory`](crate::application::job_manager::jobs::TreeExpansionJob::new_for_directory)),
+//! and the tree synchronous reload (`refresh_tree_path`), three places, and the decision is
+//! gathered into this one function ([`admits`](VisibilityFilter::admits)) (the lesson of #835,
+//! where fixing only one side leaked).
 
 use crate::domain::config::AppConfig;
 use crate::domain::name_matcher::NameMatcher;
@@ -17,31 +19,36 @@ use crate::domain::virtual_path::VirtualPath;
 pub use crate::domain::visibility_filter::VisibilityFilter;
 use std::sync::Arc;
 
-/// 列挙フィルタを**どのパスで**引くかを後に残した、解決の材料（#2265）。
+/// The material for resolution, which leaves for later **which path** the enumeration filter is
+/// looked up by (#2265).
 ///
-/// フォルダー別の「隠しファイルを表示」は確定パスの canonical URL で引く（`folder_views` の
-/// 照合は大小の違いこそ畳む（#2302）が、8.3 短縮名などの別表記は畳まない）。ところが
-/// Push / Settle の確定パスは、ワーカー側の `list_for_request` が列挙の直前に実表記へ直すまで
-/// 分からない。UI スレッドで補正する
-/// （`canonicalize_path`）と SMB で数十秒止まりうるので、UI スレッドでは材料だけを集め、
-/// 引き当ては列挙するパスが決まった側で [`resolve`](Self::resolve) する。
+/// The per-folder "show hidden files" is looked up by the canonical URL of the settled path (the
+/// `folder_views` matching does fold case differences (#2302) but does not fold other notations
+/// such as 8.3 short names). However, the settled path of Push / Settle is not known until the
+/// worker-side `list_for_request` rewrites it to the real notation just before enumeration.
+/// Correcting it on the UI thread (`canonicalize_path`) can stall for tens of seconds on SMB, so
+/// the UI thread only gathers the material, and the lookup is done with [`resolve`](Self::resolve)
+/// on the side where the path to enumerate has been decided.
 ///
-/// UI スレッドで入力どおりの表記のまま引いていた頃は、`C:\TMP\NFCS60` と打つと表記は
-/// `C:\tmp\NfCs60` に直って確定するのに、その 1 回の一覧だけフォルダー別の設定が外れていた。
+/// Back when it was looked up on the UI thread in the notation as typed, typing `C:\TMP\NFCS60`
+/// would settle with the notation corrected to `C:\tmp\NfCs60`, yet for that one listing the
+/// per-folder setting was missed.
 #[derive(Clone, Default)]
 pub struct VisibilitySource {
-    /// フォルダー個別 → グローバル既定の順で `show_hidden` を引く設定。`None` は設定が
-    /// 配線されていない（テスト等）＝ `false`。
+    /// The setting that looks up `show_hidden` in the order per-folder -> global default. `None`
+    /// means the setting is not wired in (tests etc.) = `false`.
     pub config: Option<Arc<AppConfig>>,
-    /// タブの一時的な上書き（検索結果の隠しファイル表示トグル）。キーの canonical URL が
-    /// 引くパスと一致するときだけ、`show_hidden` だけに効く。
+    /// A temporary override of the tab (the toggle for showing hidden files in search results). It
+    /// affects only `show_hidden`, and only when the key's canonical URL matches the path being
+    /// looked up.
     pub show_hidden_override: Option<(String, bool)>,
-    /// 常時非表示パターン（#1457）。フォルダー別ではないのでそのまま運ぶ。
+    /// The always-hidden patterns (#1457). Not per folder, so they are carried as they are.
     pub hide: Option<Arc<NameMatcher>>,
 }
 
 impl VisibilitySource {
-    /// `path` を一覧するときのフィルタを確定する。列挙フィルタの解決はここ 1 本。
+    /// Settles the filter for listing `path`. The resolution of the enumeration filter is this one
+    /// place.
     pub fn resolve(&self, path: &VirtualPath) -> VisibilityFilter {
         let url = path.to_canonical_url();
         let show_hidden = match &self.show_hidden_override {
@@ -64,8 +71,9 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
-    /// タブの一時上書きは URL が一致するときだけ設定より優先され、一致しなければ設定
-    /// （無ければ `false`）へ落ちる。落ちる条件: URL を見ずに上書きを当てる／上書きが設定に負ける。
+    /// The temporary override of a tab takes priority over the setting only when the URL matches,
+    /// and when it does not match it falls to the setting (`false` if none). Failure condition: the
+    /// override is applied without looking at the URL / the override loses to the setting.
     #[test]
     fn source_override_applies_only_to_matching_url() {
         let dir = VirtualPath::from_physical(PathBuf::from(r"C:\dir"));
@@ -74,13 +82,16 @@ mod tests {
         config.set_folder_show_hidden(url.clone(), true);
 
         let none = VisibilitySource::default();
-        assert!(!none.resolve(&dir).show_hidden, "設定なしは false");
+        assert!(!none.resolve(&dir).show_hidden, "no setting is false");
 
         let saved = VisibilitySource {
             config: Some(Arc::new(config)),
             ..Default::default()
         };
-        assert!(saved.resolve(&dir).show_hidden, "フォルダー別の設定を引く");
+        assert!(
+            saved.resolve(&dir).show_hidden,
+            "the per-folder setting is looked up"
+        );
 
         let overridden = VisibilitySource {
             show_hidden_override: Some((url, false)),
@@ -88,7 +99,7 @@ mod tests {
         };
         assert!(
             !overridden.resolve(&dir).show_hidden,
-            "URL 一致の上書きは設定より優先する"
+            "an override matching the URL takes priority over the setting"
         );
 
         let stale = VisibilitySource {
@@ -97,7 +108,7 @@ mod tests {
         };
         assert!(
             stale.resolve(&dir).show_hidden,
-            "URL の違う上書きは無視する"
+            "an override with a different URL is ignored"
         );
     }
 }

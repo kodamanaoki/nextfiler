@@ -1,27 +1,30 @@
-//! 取り外し可能ドライブの状態（#1495）。
+//! State of removable drives (#1495).
 //!
-//! 持つのは純粋な状態だけで、I/O はしない。「取り外せるか」の判定はブロックしうる I/O
-//! （ボリュームのオープン・デバイス列挙）なので背景スレッドが調べ、結果をここへ書き込む。
-//! UI スレッドはここを読むだけにする（読みは `Mutex` 越しのメモリ参照のみ）。
+//! What it holds is pure state only, and it does no I/O. The decision "can it be removed" is
+//! blocking-capable I/O (opening a volume, enumerating devices), so a background thread
+//! investigates it and writes the result here. The UI thread only reads here (the read is only a
+//! memory reference through a `Mutex`).
 //!
-//! 2 つの集合を持つ。
+//! It holds two sets.
 //!
-//! - `ejectable`: 取り外し可能と判定されたドライブ文字と、その取り外し対象のデバイスノード
-//!   （コマンドの有効条件が見る）。
-//! - `ejecting`: 取り外しを要求中（または要求済みでドライブが消えるのを待っている）文字。
-//!   ファイル監視が見て、このドライブ配下には監視を張らない（NextFiler 自身が握る
-//!   ディレクトリハンドルが取り外しを拒否させないため）。ネットワークドライブの切断（#1378）も
-//!   同じ理由でこの印を使う（`ERROR_OPEN_FILES` を自分で起こさないため）。
+//! - `ejectable`: the drive letters judged removable, and the device nodes that are the removal
+//!   targets (looked at by the enabling condition of the command).
+//! - `ejecting`: the letters for which removal is being requested (or has been requested and the
+//!   drive is awaited to disappear). File watching looks at this and does not set up watching under
+//!   such a drive (so that the directory handles NextFiler itself holds do not make removal be
+//!   refused). The disconnection of network drives (#1378) also uses this mark for the same reason
+//!   (so as not to cause `ERROR_OPEN_FILES` ourselves).
 //!
-//! 除外は**ドライブ文字**単位なので、フォルダーへのマウント（`C:\mnt\usb`）や `subst` の
-//! 別名で同じボリュームを開いている監視は外れない（その場合は「使用中」で拒否される）。
+//! The exclusion is per **drive letter**, so a watch that opens the same volume through a mount
+//! onto a folder (`C:\mnt\usb`) or an alias of `subst` is not removed (in that case it is refused
+//! as "in use").
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, Prefix};
 use std::sync::{LazyLock, Mutex};
 
-/// `path` が `E:\…` / `e:` / `\\?\E:\…` のいずれかなら、そのドライブ文字（大文字）。
-/// UNC・相対パスは `None`。I/O はしない。
+/// If `path` is any of `E:\…` / `e:` / `\\?\E:\…`, its drive letter (uppercase).
+/// `None` for UNC and relative paths. No I/O.
 pub fn drive_letter_of_path(path: &Path) -> Option<char> {
     match path.components().next()? {
         Component::Prefix(p) => match p.kind() {
@@ -32,20 +35,23 @@ pub fn drive_letter_of_path(path: &Path) -> Option<char> {
     }
 }
 
-/// 取り外し可能なドライブと、取り外し中のドライブの状態。
+/// The state of removable drives and of drives being removed.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct DriveEjectRegistry {
-    /// 取り外し可能なドライブ文字 → 取り外し要求の対象になるデバイスノード（DEVINST）。
+    /// Removable drive letter -> the device node (DEVINST) that becomes the target of the removal
+    /// request.
     ///
-    /// ノードを持つのは、**同じデバイスにぶら下がる別の文字**を引くため。パーティションが 2 つ
-    /// ある USB ディスク（`E:` と `F:`）や複数スロットのカードリーダーは、1 文字の取り外しで
-    /// 全部が外れる。片方の監視を残すと NextFiler 自身が「使用中」で拒否させる。
+    /// The node is held in order to look up **other letters hanging off the same device**. A USB
+    /// disk with two partitions (`E:` and `F:`) or a multi-slot card reader comes off entirely with
+    /// the removal of one letter. If one side's watch is left, NextFiler itself would make the
+    /// removal be refused as "in use".
     ejectable: BTreeMap<char, u32>,
     ejecting: BTreeSet<char>,
 }
 
 impl DriveEjectRegistry {
-    /// 取り外し可能なドライブ文字と、その取り外し対象ノードの組を丸ごと入れ替える。
+    /// Replaces the whole set of removable drive letters and the pairs of their removal-target
+    /// nodes.
     pub fn set_ejectable(&mut self, drives: impl IntoIterator<Item = (char, u32)>) {
         self.ejectable = drives
             .into_iter()
@@ -53,13 +59,13 @@ impl DriveEjectRegistry {
             .collect();
     }
 
-    /// `letter` が取り外し可能と判定済みか。
+    /// Whether `letter` has been judged removable.
     pub fn is_ejectable(&self, letter: char) -> bool {
         self.ejectable.contains_key(&letter.to_ascii_uppercase())
     }
 
-    /// `letter` と同じデバイスノードにぶら下がる文字（自身を含む、昇順）。
-    /// 判定が未了・取り外し不可の文字は自身だけ。
+    /// The letters hanging off the same device node as `letter` (including itself, ascending).
+    /// For a letter whose judgment is not finished or that cannot be removed, only itself.
     pub fn group_of(&self, letter: char) -> Vec<char> {
         let letter = letter.to_ascii_uppercase();
         match self.ejectable.get(&letter) {
@@ -73,8 +79,9 @@ impl DriveEjectRegistry {
         }
     }
 
-    /// `letter` を含むデバイスの全文字を取り外し中にし、その文字を返す。
-    /// どれかが既に取り外し中なら何もせず `None`（二重要求を弾く）。
+    /// Marks all letters of the device containing `letter` as being removed, and returns those
+    /// letters. If any of them is already being removed, does nothing and returns `None` (rejects a
+    /// double request).
     pub fn begin_ejecting(&mut self, letter: char) -> Option<Vec<char>> {
         let group = self.group_of(letter);
         if group.iter().any(|c| self.ejecting.contains(c)) {
@@ -84,19 +91,21 @@ impl DriveEjectRegistry {
         Some(group)
     }
 
-    /// 取り外し中の印を外す（[`begin_ejecting`](Self::begin_ejecting) が返した文字を渡す）。
+    /// Clears the being-removed mark (pass the letters returned by
+    /// [`begin_ejecting`](Self::begin_ejecting)).
     pub fn end_ejecting(&mut self, letters: &[char]) {
         for c in letters {
             self.ejecting.remove(&c.to_ascii_uppercase());
         }
     }
 
-    /// `path` が取り外し中のドライブ配下か。UNC・相対パスは常に偽。
+    /// Whether `path` is under a drive being removed. Always false for UNC and relative paths.
     pub fn is_ejecting_path(&self, path: &Path) -> bool {
         drive_letter_of_path(path).is_some_and(|c| self.ejecting.contains(&c))
     }
 
-    /// 存在しなくなったドライブ文字を取り外し中から外す（取り外し完了、または失敗後の抜去）。
+    /// Removes drive letters that no longer exist from the being-removed set (removal completed, or
+    /// pulled out after a failure).
     pub fn retain_ejecting_present(&mut self, present: impl IntoIterator<Item = char>) {
         let present: BTreeSet<char> = present
             .into_iter()
@@ -106,46 +115,51 @@ impl DriveEjectRegistry {
     }
 }
 
-/// プロセス全体の状態。背景スレッドの判定結果（書き）と UI スレッドの参照（読み）が共有する。
+/// The state of the whole process. Shared by the background thread's judgment results (writes) and
+/// the UI thread's references (reads).
 ///
-/// 窓（`WindowState`）ごとに持たないのは、デバイスが全窓に共通で判定スレッドが窓に属さない
-/// うえ、取り外し中の除外は**全窓の**監視に効かせる必要があるため（別窓の監視が 1 本でも
-/// 残れば拒否される）。
+/// It is not held per window (`WindowState`) because the devices are common to all windows and the
+/// judgment thread does not belong to a window, and the exclusion while being removed must take
+/// effect on the watches of **all windows** (if even one watch of another window remains, it is
+/// refused).
 static REGISTRY: LazyLock<Mutex<DriveEjectRegistry>> =
     LazyLock::new(|| Mutex::new(DriveEjectRegistry::default()));
 
-/// ロック毒（別スレッドの panic）は状態を壊さない単純な集合なので吸収して続行する。
+/// A lock poison (a panic in another thread) does not corrupt the state, which is a simple set, so
+/// it is absorbed and execution continues.
 fn with<R>(f: impl FnOnce(&mut DriveEjectRegistry) -> R) -> R {
     let mut guard = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
     f(&mut guard)
 }
 
-/// 取り外し可能なドライブ文字と対象ノードを丸ごと入れ替える（背景スレッドから）。
+/// Replaces the whole set of removable drive letters and target nodes (from a background thread).
 pub fn set_ejectable(drives: impl IntoIterator<Item = (char, u32)>) {
     with(|r| r.set_ejectable(drives));
 }
 
-/// `letter` が取り外し可能と判定済みか（UI スレッドから読んでよい）。
+/// Whether `letter` has been judged removable (may be read from the UI thread).
 pub fn is_ejectable_drive(letter: char) -> bool {
     with(|r| r.is_ejectable(letter))
 }
 
-/// `letter` を含むデバイスの全文字を取り外し中にする。既に取り外し中なら `None`。
+/// Marks all letters of the device containing `letter` as being removed. `None` if it is already
+/// being removed.
 pub fn begin_ejecting(letter: char) -> Option<Vec<char>> {
     with(|r| r.begin_ejecting(letter))
 }
 
-/// 取り外し中の印を外す。
+/// Clears the being-removed mark.
 pub fn end_ejecting(letters: &[char]) {
     with(|r| r.end_ejecting(letters));
 }
 
-/// `path` が取り外し中のドライブ配下か（ファイル監視の装着判定が見る）。
+/// Whether `path` is under a drive being removed (looked at by the decision to attach file
+/// watching).
 pub fn is_ejecting_path(path: &Path) -> bool {
     with(|r| r.is_ejecting_path(path))
 }
 
-/// 存在しなくなったドライブ文字を取り外し中から外す。
+/// Removes drive letters that no longer exist from the being-removed set.
 pub fn retain_ejecting_present(present: impl IntoIterator<Item = char>) {
     with(|r| r.retain_ejecting_present(present));
 }
@@ -154,16 +168,18 @@ pub fn retain_ejecting_present(present: impl IntoIterator<Item = char>) {
 mod tests {
     use super::*;
 
-    /// 二重要求を弾く。弾けないと同じドライブへ取り外しが二重に走る。
+    /// Rejects a double request. If it could not be rejected, removal would run twice on the same
+    /// drive.
     #[test]
     fn begin_ejecting_twice_is_refused() {
         let mut r = DriveEjectRegistry::default();
         assert_eq!(r.begin_ejecting('E'), Some(vec!['E']));
         assert_eq!(r.begin_ejecting('E'), None);
-        assert_eq!(r.begin_ejecting('e'), None, "大文字小文字は同一視する");
+        assert_eq!(r.begin_ejecting('e'), None, "case is treated as the same");
     }
 
-    /// 取り外し中と見なすのは該当ドライブ配下だけ。別ドライブ・UNC・相対は巻き込まない。
+    /// Only the matching drive's subtree is regarded as being removed. Other drives, UNC and
+    /// relative paths are not swept in.
     #[test]
     fn ejecting_path_matches_only_that_drive() {
         let mut r = DriveEjectRegistry::default();
@@ -182,10 +198,14 @@ mod tests {
         r.begin_ejecting('E');
         r.end_ejecting(&['E']);
         assert!(!r.is_ejecting_path(Path::new(r"E:\x")));
-        assert!(r.begin_ejecting('E').is_some(), "解放後は再び要求できる");
+        assert!(
+            r.begin_ejecting('E').is_some(),
+            "it can be requested again after release"
+        );
     }
 
-    /// 抜かれて存在しなくなった文字だけが外れ、まだ在る文字は残る。
+    /// Only the letters that were pulled out and no longer exist are removed, and letters that
+    /// still exist remain.
     #[test]
     fn retain_present_drops_removed_letters() {
         let mut r = DriveEjectRegistry::default();
@@ -206,8 +226,8 @@ mod tests {
         assert!(r.is_ejectable('G'));
     }
 
-    /// 同じデバイスの別パーティションも一緒に取り外し中になる。片方だけだと、もう片方を
-    /// 開いている NextFiler 自身の監視が取り外しを拒否させる。
+    /// Another partition of the same device also becomes being removed together. If only one side
+    /// did, NextFiler's own watch that has the other open would make the removal be refused.
     #[test]
     fn ejecting_marks_every_letter_of_the_same_device() {
         let mut r = DriveEjectRegistry::default();
@@ -215,18 +235,22 @@ mod tests {
         assert_eq!(r.begin_ejecting('E'), Some(vec!['E', 'F']));
         assert!(
             r.is_ejecting_path(Path::new(r"F:\x")),
-            "同じデバイスの F: も除外"
+            "F: of the same device is also excluded"
         );
         assert!(
             !r.is_ejecting_path(Path::new(r"G:\x")),
-            "別デバイスは巻き込まない"
+            "a different device is not swept in"
         );
-        assert_eq!(r.begin_ejecting('F'), None, "同じデバイスの二重要求も弾く");
+        assert_eq!(
+            r.begin_ejecting('F'),
+            None,
+            "a double request on the same device is also rejected"
+        );
         r.end_ejecting(&['E', 'F']);
         assert!(!r.is_ejecting_path(Path::new(r"F:\x")));
     }
 
-    /// 判定が未了（キャッシュに無い）の文字は自身だけを取り外し中にする。
+    /// A letter whose judgment is not finished (not in the cache) makes only itself being removed.
     #[test]
     fn unknown_letter_groups_alone() {
         let mut r = DriveEjectRegistry::default();

@@ -1,31 +1,36 @@
-//! スマートペースト（#1367）の I/O を持たない部分。
+//! The part of smart paste (#1367) that holds no I/O.
 //!
-//! クリップボードにファイルが無く、テキストか画像があるとき、貼り付けでそれを `.txt` / `.png`
-//! ファイルとして作る。このモジュールはそのうち**純粋なロジック**だけを持つ——作成するファイル名の
-//! 組み立て（[`paste_file_stem`]）、テキストのバイト列化（[`text_bytes`]）、`CF_DIB` の解釈
-//! （[`dib_to_rgba`]）、PNG 化（[`encode_png`]）。クリップボードの読み取りとファイルの作成は
-//! 呼び出し側（プレゼンテーション層）の仕事で、ここは Win32 にもファイルシステムにも触れない。
+//! When the clipboard holds no files but holds text or an image, pasting creates it as a `.txt` /
+//! `.png` file. This module holds only the **pure logic** of that -- building the name of the file
+//! to create ([`paste_file_stem`]), turning the text into bytes ([`text_bytes`]), interpreting
+//! `CF_DIB` ([`dib_to_rgba`]), and encoding PNG ([`encode_png`]). Reading the clipboard and
+//! creating the file are the job of the caller (the presentation layer); this module touches
+//! neither Win32 nor the file system.
 //!
-//! 外から来るバイト列（`CF_DIB`）は信用しない。長さの計算は `checked_*` で行い、足りなければ
-//! [`DibError::Truncated`]、領域外を読まない。
+//! Bytes that come from outside (`CF_DIB`) are not trusted. Length calculations use `checked_*`; if
+//! there are not enough bytes, [`DibError::Truncated`] is returned and nothing outside the region
+//! is read.
 
 use chrono::format::{Item, StrftimeItems};
 use chrono::{DateTime, Local};
 use std::fmt::Write as _;
 use std::io::Write as _;
 
-/// 名前書式が未設定、または使えないときの既定の書式（拡張子は含めない）。
+/// The default format used when the name format is unset or unusable (the extension is not
+/// included).
 pub const DEFAULT_PASTE_NAME_FORMAT: &str = "clip_%Y%m%d_%H%M%S";
 
-/// 画素数の上限（約 6700 万画素＝8K の正方形相当、RGBA で 256MiB）。これを越える `CF_DIB` は
-/// 受け付けない。変換と PNG 化は貼り付けた UI スレッドで行うので、確保と圧縮の大きさをここで
-/// 頭打ちにする（複数の 4K モニター全体のスクリーンショットでも 2500 万画素程度）。
+/// The upper limit of the pixel count (about 67 million pixels = a square of about 8K, 256MiB in
+/// RGBA). A `CF_DIB` beyond this is not accepted. Conversion and PNG encoding run on the UI thread
+/// that pasted, so the size of the allocation and the compression is capped here (even a screenshot
+/// of several 4K monitors in total is only about 25 million pixels).
 const MAX_PIXELS: u64 = 1 << 26;
 
-/// 貼り付けで作るファイルの名前部（拡張子なし）を返す。
+/// Returns the name part (without extension) of the file created by pasting.
 ///
-/// `format` は strftime 書式。`None`、strftime として不正、またはファイル名として使えない結果
-/// （`:` を含む・空など）になる書式は警告を出して [`DEFAULT_PASTE_NAME_FORMAT`] へ倒す。
+/// `format` is a strftime format. `None`, a format invalid as strftime, or one whose result cannot
+/// be used as a file name (containing `:`, empty, and so on) logs a warning and falls back to
+/// [`DEFAULT_PASTE_NAME_FORMAT`].
 pub fn paste_file_stem(format: Option<&str>, now: &DateTime<Local>) -> String {
     if let Some(fmt) = format {
         match format_stem(fmt, now) {
@@ -36,17 +41,17 @@ pub fn paste_file_stem(format: Option<&str>, now: &DateTime<Local>) -> String {
                 return stem;
             }
             Some(stem) => log::warn!(
-                "file_operations.paste_name_format {fmt:?} の結果 {stem:?} はファイル名に使えないため既定を使う"
+                "file_operations.paste_name_format {fmt:?} yields {stem:?}, which cannot be used as a file name, so the default is used"
             ),
             None => log::warn!(
-                "file_operations.paste_name_format {fmt:?} は strftime 書式として不正なため既定を使う"
+                "file_operations.paste_name_format {fmt:?} is invalid as a strftime format, so the default is used"
             ),
         }
     }
     format_stem(DEFAULT_PASTE_NAME_FORMAT, now).unwrap_or_default()
 }
 
-/// `Display` の失敗（`to_string` なら panic する）を `None` で受ける整形。
+/// A formatter that receives a failure of `Display` (which would make `to_string` panic) as `None`.
 fn format_stem(fmt: &str, now: &DateTime<Local>) -> Option<String> {
     if StrftimeItems::new(fmt).any(|i| matches!(i, Item::Error)) {
         return None;
@@ -56,8 +61,8 @@ fn format_stem(fmt: &str, now: &DateTime<Local>) -> Option<String> {
     Some(out)
 }
 
-/// テキストを書き込むバイト列にする。空文字列なら `None`（作るものが無い）。
-/// UTF-8・BOM なしで、改行は変換しない。
+/// Turns the text into the bytes to write. `None` for an empty string (there is nothing to create).
+/// UTF-8 without a BOM, and line breaks are not converted.
 pub fn text_bytes(text: &str) -> Option<Vec<u8>> {
     if text.is_empty() {
         None
@@ -68,16 +73,16 @@ pub fn text_bytes(text: &str) -> Option<Vec<u8>> {
 
 const PNG_SIGNATURE: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
 
-/// `bytes` が PNG のシグネチャで始まるか。
+/// Whether `bytes` starts with the PNG signature.
 pub fn is_png(bytes: &[u8]) -> bool {
     bytes.starts_with(&PNG_SIGNATURE)
 }
 
-/// クリップボードの登録形式 `"PNG"` の中身を、`IEND` チャンクの終わりまでに切り詰める。
-/// PNG として読めない（シグネチャが無い・チャンクが壊れている・`IEND` が無い）なら `None`。
+/// Truncates the contents of the registered clipboard format `"PNG"` to the end of the `IEND`
+/// chunk. `None` if it cannot be read as PNG (no signature, a broken chunk, or no `IEND`).
 ///
-/// クリップボードの `HGLOBAL` は要求より大きく確保されることがあり（`GlobalSize` は確保の
-/// 大きさを返す）、そのまま書くと末尾に余計なバイトの付いたファイルになる。
+/// The clipboard's `HGLOBAL` may be allocated larger than requested (`GlobalSize` returns the size
+/// of the allocation), and writing it as is would produce a file with extra bytes at the end.
 pub fn trim_png(mut bytes: Vec<u8>) -> Option<Vec<u8>> {
     if !is_png(&bytes) {
         return None;
@@ -88,7 +93,7 @@ pub fn trim_png(mut bytes: Vec<u8>) -> Option<Vec<u8>> {
         let len = u32::from_be_bytes(len.try_into().ok()?) as usize;
         let kind = bytes.get(at.checked_add(4)?..at.checked_add(8)?)?;
         let is_end = kind == b"IEND";
-        // 長さ（4）・種別（4）・データ・CRC（4）。
+        // Length (4), type (4), data, CRC (4).
         let end = at.checked_add(12)?.checked_add(len)?;
         if end > bytes.len() {
             return None;
@@ -101,7 +106,7 @@ pub fn trim_png(mut bytes: Vec<u8>) -> Option<Vec<u8>> {
     }
 }
 
-/// トップダウン・RGBA8 の画像。`pixels.len() == width * height * 4`。
+/// A top-down RGBA8 image. `pixels.len() == width * height * 4`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RgbaImage {
     pub width: u32,
@@ -109,12 +114,13 @@ pub struct RgbaImage {
     pub pixels: Vec<u8>,
 }
 
-/// [`dib_to_rgba`] の失敗。
+/// Failure of [`dib_to_rgba`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DibError {
-    /// ヘッダーまたは画素の領域が、必要な長さに足りない。
+    /// The header or pixel region is shorter than the required length.
     Truncated,
-    /// 解釈できない形式（対応外のビット深度・圧縮・マスク、または大きすぎる画像）。
+    /// A format that cannot be interpreted (an unsupported bit depth, compression or mask, or an
+    /// image that is too large).
     Unsupported,
 }
 
@@ -130,12 +136,13 @@ fn le_u32(b: &[u8], at: usize) -> Option<u32> {
     ))
 }
 
-/// `CF_DIB` の中身（`BITMAPINFOHEADER` で始まるパック DIB）を RGBA8 へ変換する。
+/// Converts the contents of `CF_DIB` (a packed DIB starting with `BITMAPINFOHEADER`) to RGBA8.
 ///
-/// 対応は 24bpp / 32bpp の `BI_RGB`、および標準マスク（R=0x00FF0000, G=0x0000FF00,
-/// B=0x000000FF）の 32bpp `BI_BITFIELDS`。32bpp は**全画素のアルファが 0 なら不透明として扱う**
-/// （スクリーンショットの `CF_DIB` はアルファを使わず 0 を入れてくる）。ただしヘッダーがアルファ
-/// マスク（`0xFF000000`）を明示しているときは、0 を透明のまま残す（全透明の画像を不透明にしない）。
+/// Supported are 24bpp / 32bpp `BI_RGB`, and 32bpp `BI_BITFIELDS` with the standard mask
+/// (R=0x00FF0000, G=0x0000FF00, B=0x000000FF). For 32bpp, **if the alpha of every pixel is 0 it is
+/// treated as opaque** (the `CF_DIB` of a screenshot does not use alpha and puts in 0). However,
+/// when the header states the alpha mask (`0xFF000000`) explicitly, 0 is left as transparent (a
+/// fully transparent image is not made opaque).
 pub fn dib_to_rgba(dib: &[u8]) -> Result<RgbaImage, DibError> {
     const BI_RGB: u32 = 0;
     const BI_BITFIELDS: u32 = 3;
@@ -165,8 +172,9 @@ pub fn dib_to_rgba(dib: &[u8]) -> Result<RgbaImage, DibError> {
         return Err(DibError::Unsupported);
     }
     let mut extra_masks = 0usize;
-    // アルファを明示するマスク（V3 以降のヘッダーの `bV5AlphaMask`）があるか。あれば 0 は
-    // 「アルファ未使用」ではなく「透明」なので、全画素 0 でも不透明へ補正しない。
+    // Whether there is a mask that states alpha explicitly (`bV5AlphaMask` of a V3 or later
+    // header). If so, 0 is "transparent" rather than "alpha unused", so it is not corrected to
+    // opaque even when every pixel is 0.
     let mut alpha_declared = false;
     match compression {
         BI_RGB => {}
@@ -190,8 +198,8 @@ pub fn dib_to_rgba(dib: &[u8]) -> Result<RgbaImage, DibError> {
             if (r, g, b) != (0x00FF_0000, 0x0000_FF00, 0x0000_00FF) {
                 return Err(DibError::Unsupported);
             }
-            // アルファマスクは 56 バイト以上のヘッダー（V3 / V4 / V5）の offset 52。0 は「アルファ
-            // なし」、標準の上位バイト以外は解釈できない。
+            // The alpha mask is at offset 52 of a header of 56 bytes or more (V3 / V4 / V5). 0
+            // means "no alpha"; anything other than the standard high byte cannot be interpreted.
             if bi_size >= 56 {
                 match le_u32(dib, 52).ok_or(t)? {
                     0 => {}
@@ -268,14 +276,14 @@ fn push_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
     out.extend_from_slice(&hasher.finalize().to_be_bytes());
 }
 
-/// 画像を PNG（8bit RGBA・フィルタなし）へエンコードする。
+/// Encodes an image to PNG (8bit RGBA, no filter).
 ///
-/// 行ごとに圧縮器へ流し、フィルタ行を付けた画素の複製は作らない（画像が大きいと複製だけで
-/// 画素と同じ大きさの確保になる）。
+/// Feeds the compressor row by row and does not make a copy of the pixels with filter rows attached
+/// (for a large image, the copy alone would be an allocation as large as the pixels).
 pub fn encode_png(image: &RgbaImage) -> Vec<u8> {
     let row_len = image.width as usize * 4;
     let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
-    // Vec への書き込みは失敗しない。
+    // Writing to a Vec does not fail.
     if row_len > 0 {
         for row in image.pixels.chunks(row_len) {
             let _ = encoder.write_all(&[0]);
@@ -303,7 +311,7 @@ mod tests {
     use chrono::TimeZone;
     use std::io::Read as _;
 
-    /// `BITMAPINFOHEADER`（40 バイト）を組む。
+    /// Builds a `BITMAPINFOHEADER` (40 bytes).
     fn header(width: i32, height: i32, bits: u16, compression: u32) -> Vec<u8> {
         let mut h = Vec::new();
         h.extend_from_slice(&40u32.to_le_bytes());
@@ -377,7 +385,7 @@ mod tests {
 
     #[test]
     fn dib_bottom_up_is_flipped() {
-        // 1x2、32bpp。最初に格納された行（下の行）= B,G,R,A = 1,2,3,255
+        // 1x2, 32bpp. The first stored row (the bottom row) = B,G,R,A = 1,2,3,255
         let d = dib(1, 2, 32, &[1, 2, 3, 255, 4, 5, 6, 255]);
         let img = dib_to_rgba(&d).unwrap();
         assert_eq!((img.width, img.height), (1, 2));
@@ -393,7 +401,7 @@ mod tests {
 
     #[test]
     fn dib_24bpp_row_padding_is_skipped() {
-        // 幅 1・24bpp は stride 4（3 バイト + パディング 1）。
+        // Width 1 and 24bpp gives a stride of 4 (3 bytes + 1 byte of padding).
         let d = dib(1, -2, 24, &[1, 2, 3, 0xEE, 4, 5, 6, 0xEE]);
         let img = dib_to_rgba(&d).unwrap();
         assert_eq!(img.pixels, vec![3, 2, 1, 255, 6, 5, 4, 255]);
@@ -450,11 +458,11 @@ mod tests {
             Err(DibError::Truncated)
         );
         assert!(dib_to_rgba(&full).is_ok());
-        // 巨大な寸法は確保せずに Err。
+        // A huge dimension returns Err without allocating.
         for (w, h) in [(i32::MAX, i32::MAX), (100_000, 100_000), (20_000, -20_000)] {
             assert!(dib_to_rgba(&dib(w, h, 32, &[0; 16])).is_err());
         }
-        // BI_BITFIELDS でマスク領域が切れている。
+        // BI_BITFIELDS with the mask region cut off.
         let cut = header(1, -1, 32, 3);
         assert_eq!(dib_to_rgba(&cut), Err(DibError::Truncated));
     }
@@ -468,16 +476,21 @@ mod tests {
         });
         let mut padded = png.clone();
         padded.extend_from_slice(&[0u8; 37]);
-        assert_eq!(trim_png(padded), Some(png.clone()), "IEND より後ろは捨てる");
+        assert_eq!(
+            trim_png(padded),
+            Some(png.clone()),
+            "everything after IEND is discarded"
+        );
         assert_eq!(trim_png(png.clone()), Some(png.clone()));
-        // IEND が無い・チャンクが途中で切れている・シグネチャが無い。
+        // No IEND, a chunk cut in the middle, no signature.
         assert_eq!(trim_png(png[..png.len() - 12].to_vec()), None);
         assert_eq!(trim_png(png[..png.len() - 3].to_vec()), None);
         assert_eq!(trim_png(b"GIF89a..".to_vec()), None);
     }
 
-    /// `BITMAPV5HEADER`（124 バイト）の `BI_BITFIELDS` はマスクをヘッダーの中に持ち、ヘッダーの
-    /// 直後から画素が始まる（`CF_DIBV5` から OS が合成した `CF_DIB` もこの形で来うる）。
+    /// The `BI_BITFIELDS` of a `BITMAPV5HEADER` (124 bytes) holds the masks inside the header, and
+    /// the pixels start right after the header (a `CF_DIB` that the OS composed from `CF_DIBV5` can
+    /// also arrive in this form).
     #[test]
     fn dib_v5_header_bitfields_accepted() {
         let mut d = Vec::new();
@@ -497,8 +510,9 @@ mod tests {
         assert_eq!(img.pixels, vec![30, 20, 10, 128]);
     }
 
-    /// アルファマスクを明示した V5 ヘッダーでは、全画素のアルファが 0 でも透明のまま残す
-    /// （0 は「アルファ未使用」ではない）。マスクの無い V5 では従来どおり不透明へ補正する。
+    /// With a V5 header that states the alpha mask explicitly, alpha 0 stays transparent even if
+    /// every pixel has alpha 0 (0 is not "alpha unused"). With a V5 without the mask, it is
+    /// corrected to opaque as before.
     #[test]
     fn dib_v5_declared_alpha_keeps_zero_alpha() {
         let v5 = |alpha_mask: u32| {
@@ -520,21 +534,22 @@ mod tests {
         assert_eq!(
             dib_to_rgba(&v5(0xFF00_0000)).unwrap().pixels,
             vec![30, 20, 10, 0],
-            "宣言されたアルファの 0 は透明"
+            "a declared alpha of 0 is transparent"
         );
         assert_eq!(
             dib_to_rgba(&v5(0)).unwrap().pixels,
             vec![30, 20, 10, 255],
-            "アルファの無い V5 は不透明へ補正"
+            "a V5 without alpha is corrected to opaque"
         );
         assert_eq!(
             dib_to_rgba(&v5(0x0000_00FF)),
             Err(DibError::Unsupported),
-            "標準でないアルファマスクは解釈しない"
+            "a non-standard alpha mask is not interpreted"
         );
     }
 
-    /// `biClrUsed` が非 0 なら、その数のカラーテーブル（4 バイトずつ）の後ろから画素が始まる。
+    /// If `biClrUsed` is non-zero, the pixels start after a color table of that many entries (4
+    /// bytes each).
     #[test]
     fn dib_color_table_is_skipped() {
         let mut d = header(1, -1, 24, 0);
