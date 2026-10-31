@@ -111,7 +111,7 @@ Registered sites/libraries line up under the SharePoint node of the tree. There 
 the entity is the URL of a `VirtualPath::SharePoint` that goes into the **bookmarks** (`RegisteredFolderManager`)
 (for bookmarks in general, see [registered_folders.md](../operations/registered_folders.md)).
 
-- **Adding a site**: When the SharePoint root node (`sharepoint-root://`) is expanded in an authenticated state, if there are 0 registered SharePoint folders, the "Add SharePoint Site" dialog (`dialogs/sharepoint_site_dialog.rs`) opens (a post of `ModalDialogKind::SharepointSite`; `populate_sharepoint_root_children` in `tree_controller.rs`).
+- **Adding a site**: When the SharePoint root node (`sharepoint-root://`) is expanded in an authenticated state, if there are 0 SharePoint bookmarks, the "Add SharePoint Site" dialog (`dialogs/sharepoint_site_dialog.rs`) opens (a post of `ModalDialogKind::SharepointSite`; `populate_sharepoint_root_children` in `tree_controller.rs`).
   `open_sharepoint_site` registers the URL and the display name (optional) that the user entered with `registered_folder_manager.add_with_label`, persists it with `save_config`, and then rebuilds the children with `populate_sharepoint_root_children`. If the user cancels, the node is collapsed and returned to unloaded.
   When not authenticated, the sign-in confirmation comes first regardless of whether anything is registered.
 - **Automatic registration by navigation**: When navigation to a SharePoint URL succeeds, if that URL is not yet registered it is added to the bookmarks and reflected in the tree as well (`directory_listing_controller.rs`).

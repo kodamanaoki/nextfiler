@@ -215,7 +215,7 @@ GET /files?q={query}&fields=...&pageSize=1000&orderBy=folder,name
 | `name` | `name` | File/folder name |
 | `mimeType` | `file_type` | `application/vnd.google-apps.folder` → `Directory`, anything else → `File`. **For a shortcut, `shortcutDetails.targetMimeType` is looked at instead** (4.4, #1869) |
 | `shortcutDetails` | (material for `file_type`) | The referent of a shortcut (`application/vnd.google-apps.shortcut`) (#1869). It has `targetId` / `targetMimeType`. It is returned **only when the item is a shortcut**, and if the referent is deleted or inaccessible the fields inside are dropped |
-| `size` | `size` | Bytes. **It is returned for native formats too** (measured 2026-08-26: 25403 for a document, 15836 to 33592 for spreadsheets). The statement here that "native formats are `0`" was wrong (#1868). However, **it is not the amount of body bytes** — it is an order of magnitude different from the actual byte count of `export` (exporting the same document to docx gives 3,032,344 bytes = about 119 times). It is `0` for folders (there is no `size` field). **The progress and size hint of export (5.3.1, #1874) do not use this value, and take the `Content-Length` of the `export` response** |
+| `size` | `size` | Bytes. **It is returned for native formats too** (measured 2026-08-26: 25403 for a document, 15836 to 33592 for spreadsheets). The statement here that "native formats are `0`" was wrong (#1868). However, **it is not the amount of body bytes** — it is vastly different from the actual byte count of `export` (exporting the same document to docx gives 3,032,344 bytes = about 119 times). It is `0` for folders (there is no `size` field). **The progress and size hint of export (5.3.1, #1874) do not use this value, and take the `Content-Length` of the `export` response** |
 | `modifiedTime` | `last_modified` | RFC 3339 → `SystemTime` conversion |
 | `createdTime` | `created` | The creation time (#1748). RFC 3339 → `SystemTime` conversion. Returned only when requested by including it in `fields` |
 | `mimeType` | `subkind` | Puts `ItemSubkind::GoogleNative(kind)` on the native formats that can be exported (`…apps.document` / `.spreadsheet` / `.presentation` / `.drawing` / `.script` / `.video`) (#1874). **A shortcut gets the referent's kind**. Native formats that cannot be exported (Forms, Sites, etc.) and ordinary files are `None` |
@@ -436,7 +436,7 @@ means cannot be used.
 
 The cell is created by `main` at startup and shared by `CloudFileSystems` and the GD FS. There are three points where the FS is built
 (session restore at startup / right after sign-in / lazy creation by the router), and all go through
-`google_drive_filesystem(auth, cloud_fs.google_export_formats())`. A settings change
+`google_drive_filesystem(auth, cloud_fs.google_export_formats())`. On a settings change,
 `CloudFileSystems::set_google_export_formats` **only swaps the contents of the cell** and does not
 replace the slot — replacing it would break the same-FS determination by `Arc::ptr_eq` for the open tabs.
 
@@ -548,8 +548,8 @@ So `CloudProvider::copies_folders()` is made `false`, and the shared layer
 - `modifiedTime` is **not put** in the creation of the container. The modification time of a folder is the job of #1486's
   `preserve_dir_timestamps`, and restoring it here without looking at the setting would create a route that restores even when the setting is OFF.
   Instead, **`(the real id of the container created, the source's modification time)` is recorded and returned to the job layer** (#1854). If the setting is
-  enabled, the job layer writes them back with `PATCH /files/{id}` from the deepest after it has finished writing what is underneath. The order is such that the cleanup of an overwrite
-  (the rename from the temporary name) takes effect after the modification time has been advanced.
+  enabled, the job layer writes them back with `PATCH /files/{id}` from the deepest after it has finished writing what is underneath. The order is such that the write-back takes effect after the
+  cleanup of an overwrite (the rename from the temporary name) has advanced the modification time.
 - The timestamps of the files underneath **use the values the listing returned as is**, so round trips do not increase.
 - **`duplicate_item` (duplicate) goes through the same route.** A folder is passed to `copy_one` in
   three cases: "copy", "the temporary name of an overwrite" and "duplicate", which look like two when counted by verb.
@@ -630,7 +630,7 @@ dropped to dedicated variants (the table below).
 | --- | --- |
 | Invalid token (HTTP 401) | `AppError::Unauthorized` |
 | Insufficient scope (HTTP 403 + `ACCESS_TOKEN_SCOPE_INSUFFICIENT`) | `AppError::AuthorizationScopeInsufficient` (leads to signing in again, `check_drive_response`) |
-| No body bytes (HTTP 403 + `fileNotDownloadable`) | `AppError::GoogleDriveNotDownloadable` (#1868, `check_drive_response`). **It is the same 403, so do not let it be read apart from the row above** — as raw JSON it would read as fixable by signing in again |
+| No body bytes (HTTP 403 + `fileNotDownloadable`) | `AppError::GoogleDriveNotDownloadable` (#1868, `check_drive_response`). **It is the same 403 as the row above, so telling the two apart is not left to the reader** — as raw JSON it would read as fixable by signing in again |
 | Other HTTP / network / JSON parse failure | `AppError::GoogleDriveError` |
 | Attribute change | `AppError::Unsupported` |
 | Cancel | `AppError::OperationCancelled` |
