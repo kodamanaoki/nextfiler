@@ -12,7 +12,7 @@
 //!
 //! 既存の検査はどれも届かない——`app_error_payloads_carry_no_japanese_literals`（#1652）は
 //! `AppError::…` / `ErrorDetail::…` の括弧の中しか見ず、`ja_catalog_uses_consistent_terminology`
-//! は ftl の値しか読まず、`markdown_uses_consistent_terminology` は `.md` しか読まない。
+//! は ftl の値しか読まず、`markdown_uses_consistent_terminology` (removed in #2858) は `.md` しか読まない。
 //!
 //! # 縛りの形
 //!

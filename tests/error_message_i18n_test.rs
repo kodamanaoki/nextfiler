@@ -11,7 +11,7 @@
 //!
 //! 既存の検査はどれもここへ届かない——`all_locales_have_identical_message_keys` はキー集合しか
 //! 見ず、`ja_catalog_uses_consistent_terminology` は ftl の値しか読まず、
-//! `markdown_uses_consistent_terminology` は `.md` しか読まない。#1636 で
+//! `markdown_uses_consistent_terminology` (removed in #2858) は `.md` しか読まない。#1636 で
 //! `oauth_token_provider.rs` の `"ブラウザーの起動に失敗しました"` を手で直したのがそれで、
 //! `JA_TERMS` の doc にもこの穴が記録されていた。
 //!
