@@ -904,6 +904,31 @@ mod tests {
         );
     }
 
+    /// 本番の物理書庫は factory を同一性 `None`・一時ディレクトリ無しで通る（scheme_provider の
+    /// Physical 腕）。その腕が根を書庫自身に決めないと、マークの無い書庫の中身まで Internet に
+    /// なる（保護ビューや SmartScreen が毎回出る）。
+    #[test]
+    fn factory_takes_the_zone_of_a_physical_archive_from_the_archive_itself() {
+        use crate::domain::zone_identifier::ZoneId;
+
+        let dir = tempfile::tempdir().unwrap();
+        let zip_path = dir.path().join("a.zip");
+        make_zip(&zip_path);
+        let fs = ArchiveFileSystemFactoryImpl::for_tests().create(
+            zip_path.clone(),
+            Arc::new(MockArchiveProvider),
+            Vec::new(),
+            None,
+        );
+        assert_eq!(fs.fetched_copy_zone(Path::new("a.txt")), None);
+
+        mark(&zip_path, "[ZoneTransfer]\r\nZoneId=3\r\n");
+        assert_eq!(
+            fs.fetched_copy_zone(Path::new("a.txt")),
+            Some(ZoneId::Internet)
+        );
+    }
+
     #[test]
     fn fetched_copy_zone_reads_unparsable_mark_as_internet() {
         use crate::domain::zone_identifier::ZoneId;
@@ -927,7 +952,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("outer.zip");
         make_zip(&root);
-        mark(&root, "[ZoneTransfer]\r\nZoneId=3\r\n");
         // 一時コピー側にはマークが無い。
         let temp_dir = tempfile::tempdir().unwrap();
         let temp_path = temp_dir.path().join("inner.zip");
@@ -938,11 +962,18 @@ mod tests {
             temp_path.clone(),
             Arc::new(MockArchiveProvider),
             vec![temp_dir],
-            Some(ArchiveIdentity::nested(root, vec!["inner.zip".into()])),
+            Some(ArchiveIdentity::nested(
+                root.clone(),
+                vec!["inner.zip".into()],
+            )),
         );
+        // 根を見ている（根が分からないときの Internet とは違う答え）ことを、マーク無しの
+        // `None` と、Internet 以外のゾーンの両方で確かめる。
+        assert_eq!(fs.fetched_copy_zone(Path::new("a.txt")), None);
+        mark(&root, "[ZoneTransfer]\r\nZoneId=2\r\n");
         assert_eq!(
             fs.fetched_copy_zone(Path::new("a.txt")),
-            Some(ZoneId::Internet)
+            Some(ZoneId::Trusted)
         );
 
         // 根が分からない一時コピーは出所を信頼しない。

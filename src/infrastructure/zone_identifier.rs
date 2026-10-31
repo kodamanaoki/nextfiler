@@ -121,6 +121,12 @@ pub fn write(path: &Path, zone: ZoneId) -> Result<(), AppError> {
     // SAFETY: `handle` は直前に開いた有効なハンドル、`body` は呼び出し中は生存するバッファ。
     unsafe { WriteFile(*handle, Some(body.as_bytes()), Some(&mut written), None) }
         .map_err(|e| AppError::Io(e.into()))?;
+    // 途中で切れた本文（`ZoneId=` の数字が欠けたもの）を成功として残さない。
+    if written as usize != body.len() {
+        return Err(AppError::Io(std::io::Error::from(
+            std::io::ErrorKind::WriteZero,
+        )));
+    }
     Ok(())
 }
 

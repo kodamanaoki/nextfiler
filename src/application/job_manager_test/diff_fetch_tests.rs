@@ -322,6 +322,83 @@ fn open_fetch_leaves_no_mark_when_the_source_has_no_zone() {
     assert_eq!(crate::infrastructure::zone_identifier::read(&dest), None);
 }
 
+/// マークを書けないときに、コピーを掴んだまま書けなくする取得元（#2896）。ゾーンを尋ねられた
+/// 時点（コピーは書き終わり、マークはまだ）で宛先のストリームを書き込み共有なしで開いて
+/// 持ち続ける。削除の共有だけは許すので、ジョブの後始末（コピーの削除）は通る。
+struct MarkBlockingFs {
+    inner: LocalFileSystem,
+    dest: PathBuf,
+    holder: Mutex<Option<std::fs::File>>,
+}
+
+impl FileSystem for MarkBlockingFs {
+    fn list_directory(
+        &self,
+        path: &Path,
+        sink: &mut dyn crate::domain::file_system::ListingSink,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(), AppError> {
+        self.inner.list_directory(path, sink, cancel)
+    }
+
+    fn exists(&self, path: &Path) -> bool {
+        self.inner.exists(path)
+    }
+
+    fn list_drives(&self) -> Result<Vec<String>, AppError> {
+        self.inner.list_drives()
+    }
+
+    fn get_item(&self, path: &Path) -> Result<crate::domain::file_system::FileItem, AppError> {
+        self.inner.get_item(path)
+    }
+
+    fn open_read(&self, path: &Path) -> Result<Box<dyn std::io::Read + Send>, AppError> {
+        self.inner.open_read(path)
+    }
+
+    fn fetched_copy_zone(&self, _path: &Path) -> Option<crate::domain::zone_identifier::ZoneId> {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_DELETE: u32 = 0x4;
+        let stream = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .share_mode(FILE_SHARE_DELETE)
+            .open(format!("{}:Zone.Identifier", self.dest.display()))
+            .expect("hold the stream of the copy");
+        *self.holder.lock().unwrap() = Some(stream);
+        Some(crate::domain::zone_identifier::ZoneId::Internet)
+    }
+}
+
+/// マークを書けなければ、開く用の取得は失敗し、コピーを残さない（#2896）。マークの無い
+/// コピーで「警告なしに起動する」状態へ黙って戻らないための契約——書き込みの失敗を握り潰す
+/// （`let _ =`）／失敗しても消さない実装だと落ちる。
+#[test]
+fn open_fetch_fails_and_removes_the_copy_when_the_mark_cannot_be_written() {
+    let temp = tempfile::tempdir().unwrap();
+    let src = write(temp.path(), "setup.bat", b"@echo off");
+    let dest = temp.path().join("session").join("setup.bat");
+    let fs = Arc::new(MarkBlockingFs {
+        inner: LocalFileSystem::new(),
+        dest: dest.clone(),
+        holder: Mutex::new(None),
+    });
+    let mut fetch = target(src, dest.clone(), 9);
+    fetch.fs = fs.clone();
+    let job = DiffFetchJob {
+        targets: vec![fetch],
+        purpose: FetchPurpose::Open,
+    };
+
+    let (result, _) = run(&job, &AtomicBool::new(false), &|_| {});
+    assert!(result.is_err(), "マークを書けないのに取得が成功した");
+    // 削除は掴んでいるハンドルが閉じた時点で確定する。
+    drop(fs.holder.lock().unwrap().take());
+    assert!(!dest.exists(), "マークの無いコピーが残った");
+}
+
 /// 差分用・編集用のコピーには、取得元にマークがあっても付けない（#2896）。ツールは実行せず、
 /// 編集用は Office の保護ビューが編集を止める。用途の判定が漏れると落ちる。
 #[test]
