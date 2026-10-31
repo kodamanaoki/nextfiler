@@ -28,32 +28,37 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::CharLowerBuffW;
 use windows::core::PCWSTR;
 
-/// パスを照合用キー（長形・小文字）へ正規化する。
+/// Normalizes a path into a collation key (long form, lowercase).
 ///
-/// シェルの `SIGDN_FILESYSPATH` は常に長形パスを返すが、`tempfile` 等は 8.3 短縮名
-/// （例 `RUNNER~1`）を含むパスを返すことがある。照合前に `GetLongPathNameW` で長形へ
-/// 揃え、Windows の大文字小文字非依存に合わせて小文字化する。存在しない/失敗時は
-/// 入力の小文字化にフォールバックする（捕捉済みパスは既に長形のため一致する）。
+/// The shell's `SIGDN_FILESYSPATH` always returns a long-form path, but `tempfile` and the like
+/// may return a path containing an 8.3 short name (e.g. `RUNNER~1`). Before checking, the path is
+/// aligned to the long form with `GetLongPathNameW` and lowercased to match Windows's case
+/// insensitivity. When the path does not exist or the call fails, it falls back to the lowercased
+/// input (a captured path is already in long form, so it matches).
 ///
-/// キーが `String` ではなく UTF-16 のままなのは、**キーが同一性の判定そのもの**だから
-/// （#1563）。`String` を挟むと妥当な UTF-16 でない名前がすべて U+FFFD へ潰れ、未対
-/// サロゲートだけが異なる複数項目を一度に copy/move/delete したときに
-/// [`build_outcomes`] / `build_trashed_items` の `find` が 2 件目にも 1 件目の捕捉結果を
-/// 返す——Undo の宛先やごみ箱内パスを取り違える。
+/// The reason the key stays UTF-16 instead of becoming a `String` is that **the key is the
+/// identity judgment itself** (#1563). Going through `String` would crush every name that is not
+/// valid UTF-16 into U+FFFD, and when several items that differ only in an unpaired surrogate are
+/// copied/moved/deleted at once, the `find` of [`build_outcomes`] / `build_trashed_items` returns
+/// the capture result of the first item also for the second — mixing up the destination of Undo
+/// and the path in the Recycle Bin.
 ///
-/// 小文字化は `CharLowerBuffW`（UTF-16 バッファをその場で写像）で行う。サロゲート域は
-/// 触られないので未対サロゲートはそのまま残る。
+/// Lowercasing is done with `CharLowerBuffW` (which maps a UTF-16 buffer in place). The surrogate
+/// range is not touched, so an unpaired surrogate remains as it is.
 ///
-/// `GetLongPathNameW` へは `\\?\` 付きで渡す（`MAX_PATH` 超で失敗させないため。#1327）が、
-/// **キーからは必ず剥がす**。突き合わせる相手はシェルが `SIGDN_FILESYSPATH` で返す通常形式の
-/// パスで、片側だけ接頭辞が付くと 1 件も一致しなくなる——長パスの copy/move/delete で
-/// Undo の宛先とごみ箱内パスを丸ごと取りこぼす。
+/// The path is passed to `GetLongPathNameW` with `\\?\` (so that it does not fail beyond
+/// `MAX_PATH`; #1327), but it is **always stripped from the key**. The counterpart to match is
+/// the ordinary-form path the shell returns with `SIGDN_FILESYSPATH`, and if only one side has the
+/// prefix, not a single one matches — a long-path copy/move/delete would miss the destination of
+/// Undo and the path in the Recycle Bin altogether.
 ///
-/// 失敗時のフォールバックが `wide`（変換後）ではなく **`path` を読み直している**のも同じ理由。
-/// 変換後を使い回すと、`GetLongPathNameW` が失敗した長パスのキーにだけ接頭辞が残る。
+/// The same reason is behind the fact that the fallback on failure **rereads `path`** instead of
+/// using `wide` (after conversion). Reusing the converted one would leave the prefix only in the
+/// key of a long path for which `GetLongPathNameW` failed.
 pub(crate) fn match_key(path: &Path) -> Vec<u16> {
     let wide = win32_path::file_api_wide(path);
-    // SAFETY: wide は null 終端済み。1 回目で必要長を得て確保し、2 回目で書き込む。
+    // SAFETY: wide is already null-terminated. The first call gets the required length and
+    // allocates, and the second call writes.
     let key = unsafe {
         let len = GetLongPathNameW(PCWSTR(wide.as_ptr()), None);
         if len == 0 {
@@ -70,21 +75,24 @@ pub(crate) fn match_key(path: &Path) -> Vec<u16> {
         }
     };
     let mut key = key.unwrap_or_else(|| path.as_os_str().encode_wide().collect());
-    // SAFETY: `key` は借用中の可変スライスで、CharLowerBuffW は長さぶんだけをその場で書き換える。
+    // SAFETY: `key` is a mutable slice under borrow, and CharLowerBuffW rewrites in place only as
+    // much as its length.
     unsafe { CharLowerBuffW(&mut key) };
     key
 }
 
-/// `entries` を `key` でキー化した索引へ組む（#2042）。
+/// Builds `entries` into an index keyed by `key` (#2042).
 ///
-/// もとは呼び出し側が intended n 件それぞれについて captured n 件を `find` しており、
-/// 比較のたびに `match_key`（= `GetLongPathNameW` のシステムコール）を呼んでいたため
-/// n²/2 回の syscall になっていた（実測: 2000 件のコピーで転送後だけに 286 秒）。
-/// ここで各パスを**1 度だけ**キー化して索引を組み、以降は `get` で引く。
+/// Originally the caller did a `find` over n captured items for each of the n intended items, and
+/// called `match_key` (= the `GetLongPathNameW` system call) on every comparison, which made
+/// n²/2 syscalls (measurement: 286 seconds for the after-transfer step alone in a copy of 2000
+/// items). Here each path is keyed **only once**, the index is built, and afterwards it is looked
+/// up with `get`.
 ///
-/// 同じキーが 2 度来たら**先勝ち**（`entry().or_insert()`）——`find` と同じ意味を保つ。
-/// キーが同一なのは未対サロゲートだけが異なる複数項目のときで（#1563）、そこで 2 件目の
-/// 結果が返るように変えると Undo の宛先やごみ箱内パスの取り違えが起きる。
+/// If the same key comes twice, **the first wins** (`entry().or_insert()`) — keeping the same
+/// meaning as `find`. The keys are identical only for several items that differ only in an
+/// unpaired surrogate (#1563), and changing it so that the second item's result is returned would
+/// mix up the destination of Undo and the path in the Recycle Bin.
 pub(crate) fn index_by_key<'a, T>(
     entries: impl IntoIterator<Item = (&'a Path, &'a T)>,
     key: impl Fn(&Path) -> Vec<u16>,
@@ -96,34 +104,41 @@ pub(crate) fn index_by_key<'a, T>(
     index
 }
 
-/// 実行前にスナップショットするトップレベル項目 1 件の情報（#560）。
+/// Information on one top-level item, snapshotted before execution (#560).
 struct IntendedItem {
-    /// 元の src パス（`TransferDest.src` にそのまま使う）。
+    /// The original src path (used as it is for `TransferDest.src`).
     src: PathBuf,
-    /// 捕捉した src と突き合わせる照合キー（実行前に算出＝move で消える前に長形化）。
+    /// The collation key matched against the captured src (computed before execution = made long
+    /// form before it disappears in a move).
     src_key: Vec<u16>,
-    /// 捕捉漏れ時のフォールバック宛先（`dest_dir/src名`）。
+    /// The fallback destination when a capture is missed (`dest_dir/src name`).
     intended_dest: PathBuf,
-    /// この項目を積む宛先フォルダー。ふつうは転送先そのものだが、無人モードの「スキップ」で
-    /// 既存フォルダーへマージするとき（#1448）は、その配下のフォルダーを指す。
+    /// The destination folder into which this item is queued. Usually the transfer destination
+    /// itself, but when merging into an existing folder with the unattended-mode "skip" (#1448),
+    /// it points at the folder beneath it.
     dest_dir: PathBuf,
-    /// 想定宛先の照合キー（上書き判定用）。事前存在ありなら長形が得られる。
+    /// The collation key of the expected destination (for the overwrite judgment). If it existed
+    /// beforehand, the long form can be obtained.
     dest_key: Vec<u16>,
-    /// 想定宛先が実行前に既存だったか（上書き判定の前提）。
+    /// Whether the expected destination already existed before execution (the premise of the
+    /// overwrite judgment).
     pre_existed: bool,
-    /// 宛先で名乗る名前（集中複写 / 集中移動 #1479）。`None` ＝ 出所の名前のまま。
-    /// `CopyItem` / `MoveItem` の `pszCopyName` へそのまま渡す。
+    /// The name it goes by at the destination (flatten copy / flatten move #1479). `None` = the
+    /// source's name as it is. Passed as it is to the `pszCopyName` of `CopyItem` / `MoveItem`.
     ///
-    /// **[`expand_colliding_folders`] が降りた先の子は常に `None`**。改名するのはトップレベル
-    /// 項目だけで、開いたフォルダーの中身の名前は変わらない（[`intended_dest`](Self::intended_dest)
-    /// が既に新しい名前を指しているので、子はその下へそのままの名前で入る）。
+    /// **A child at the place [`expand_colliding_folders`] descended to is always `None`.** Only
+    /// the top-level item is renamed, and the names of the contents of an opened folder do not
+    /// change ([`intended_dest`](Self::intended_dest) already points at the new name, so the
+    /// children go under it with their names unchanged).
     copy_name: Option<String>,
 }
 
-/// 転送する 1 項目と、それが**宛先で名乗る名前**（#1479）。`None` ＝ 出所の名前のまま。
+/// One item to transfer, and the **name it goes by at the destination** (#1479). `None` = the
+/// source's name as it is.
 ///
-/// 対で持つのは、異常名を外す `partition` が列を割るから——index で引く形にすると、外した
-/// 瞬間に名前が 1 つずれて**別の項目の名前で置く**ことになる。
+/// They are held as a pair because the `partition` that removes abnormal names splits the list —
+/// if looked up by index, the moment one is removed the names would shift by one and **an item
+/// would be placed under another item's name**.
 type NamedSrc = (PathBuf, Option<String>);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -132,34 +147,37 @@ enum TransferMode {
     Move,
 }
 
-/// 衝突をシェルへどう任せるかの指示（#940 / #1448）。
+/// The instruction on how to leave collisions to the shell (#940 / #1448).
 ///
-/// ローカル同士の転送は `IFileOperation` に丸ごと預けるので、[`ConflictResolver`] の
-/// `resolve()` を 1 度も呼ばない——**方針をフラグへ翻訳して渡すのが唯一の伝え方**になる。
-/// リゾルバそのものを引き回さずこの値へ落とすのは、フラグ写像を COM 抜きで単体テスト
-/// できる形（[`native_flags`]）に保つため。
+/// A local-to-local transfer is handed over wholesale to `IFileOperation`, so
+/// [`ConflictResolver`]'s `resolve()` is never called — **translating the policy into flags and
+/// passing them is the only way to convey it**. The reason it reduces the resolver to this value
+/// instead of passing the resolver itself around is to keep the flag mapping in a form that can be
+/// unit-tested without COM ([`native_flags`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ConflictHandling {
-    /// 上書きの可否を実行前に利用者へ提示し、承認を得てある（フォルダー同期 #940）。
+    /// Whether to overwrite was presented to the user before execution and approval was obtained
+    /// (folder sync #940).
     pub preapproved: bool,
-    /// 無人モードの既定動作（#1448）。`None` は OS の確認ダイアログに委ねる現行挙動。
+    /// The default action of unattended mode (#1448). `None` is the current behavior that leaves it
+    /// to the OS confirmation dialog.
     pub unattended: Option<UnattendedPolicy>,
 }
 
 impl ConflictHandling {
-    /// 何も抑止しない（OS の確認ダイアログに委ねる）現行挙動。
+    /// The current behavior that suppresses nothing (leaves it to the OS confirmation dialog).
     pub const ASK: Self = Self {
         preapproved: false,
         unattended: None,
     };
 
-    /// 上書きが実行前に承認済み（フォルダー同期 #940）。
+    /// Overwriting is approved before execution (folder sync #940).
     pub const PREAPPROVED: Self = Self {
         preapproved: true,
         unattended: None,
     };
 
-    /// 無人モードの方針だけを持つ（#1448）。
+    /// Holds only the unattended-mode policy (#1448).
     pub const fn unattended(policy: UnattendedPolicy) -> Self {
         Self {
             preapproved: false,
@@ -167,8 +185,8 @@ impl ConflictHandling {
         }
     }
 
-    /// リゾルバから解く。呼び出し側が 2 つの getter を別々に読むと、片方だけ渡し忘れても
-    /// 型が通ってしまう。
+    /// Derives it from the resolver. If the caller read the two getters separately, forgetting to
+    /// pass just one of them would still type-check.
     pub fn of(conflict: &ConflictResolver<'_>) -> Self {
         Self {
             preapproved: conflict.is_preapproved(),
@@ -177,64 +195,74 @@ impl ConflictHandling {
     }
 }
 
-/// [`ConflictHandling`] を `IFileOperation` のフラグへ写す。
+/// Maps [`ConflictHandling`] onto the flags of `IFileOperation`.
 ///
-/// `FOF_SILENT` は常に付ける（#1021。シェル標準の進捗ダイアログを抑止する。確認 UI とは
-/// 独立したフラグなので、これだけでは上書き確認は消えない）。`FOF_ALLOWUNDO` も常に付ける
-/// ——ローカル転送を Undo できるのはシェルのごみ箱経由の記録があるからで、無人かどうかとは
-/// 関係が無い。
+/// `FOF_SILENT` is always set (#1021. It suppresses the shell's standard progress dialog. It is a
+/// flag independent of the confirmation UI, so this alone does not remove the overwrite
+/// confirmation). `FOF_ALLOWUNDO` is also always set — a local transfer can be undone because of
+/// the record via the shell's Recycle Bin, which has nothing to do with whether it is unattended.
 ///
-/// # スキップに対応するフラグは無い
+/// # There is no flag that corresponds to skip
 ///
-/// `FOF_*` / `FOFX_*` に「衝突したら書かない」は存在しない。代わりに
-/// [`expand_colliding_folders`] が**シェルへ渡す前に**衝突した項目を外す。
+/// `FOF_*` / `FOFX_*` has no "do not write on collision". Instead, [`expand_colliding_folders`]
+/// removes the colliding items **before handing them to the shell**.
 ///
-/// # 「両方残す」はフォルダーをマージしない
+/// # "Keep both" does not merge folders
 ///
-/// `FOF_RENAMEONCOLLISION` は衝突したフォルダーを丸ごと別名で作り、既存のフォルダーには 1 件も
-/// 足さない（実 FS で確認済み）。ファイル単位の改名に落とすのも
-/// [`expand_colliding_folders`] の役目。付く別名の綴りは OS とロケールが決めるので、
-/// **こちらから綴りを約束しない**——日本語 Windows の実測は `dup - コピー.txt` で、同じ環境の
-/// OS 確認ダイアログが名乗る `dup (2).txt` とすら違った。
+/// `FOF_RENAMEONCOLLISION` creates a colliding folder wholesale under another name and adds not a
+/// single item to the existing folder (confirmed on a real file system). Dropping down to
+/// file-by-file renaming is also the job of [`expand_colliding_folders`]. The spelling of the
+/// other name given is decided by the OS and the locale, so **we do not promise a spelling** —
+/// the measurement on Japanese Windows was `dup - コピー.txt`, which differed even from the
+/// `dup (2).txt` that the OS confirmation dialog in the same environment uses.
 fn native_flags(handling: ConflictHandling) -> FILEOPERATION_FLAGS {
     let mut flags = FOF_ALLOWUNDO | FOF_SILENT;
-    // 同期（#940）と無人モード（#1448）は**別々に見る**。片方を消しても他方が確認を抑止し
-    // 続ける形にしておくと、どちらのゲートも単独では効いていることを測れない。
+    // Sync (#940) and unattended mode (#1448) are **looked at separately**. If it were arranged
+    // so that removing one still leaves the other suppressing the confirmation, it could not be
+    // measured that either gate works on its own.
     if handling.preapproved {
         flags |= FOF_NOCONFIRMATION | FOF_NOCONFIRMMKDIR;
     }
     if let Some(policy) = handling.unattended {
-        // フォルダー作成の確認はどの方針でも出さない（方針と無関係な問いなので）。
+        // The folder-creation confirmation is never shown under any policy (it is a question
+        // unrelated to the policy).
         flags |= FOF_NOCONFIRMMKDIR;
-        // **エラー UI も出さない**（#1904）。付けないと、項目が 1 件失敗しただけでシェルの
-        // モーダルが出て無人運転がそこで止まる（実測: 宛先を排他で開いたまま copy すると
-        // 「使用中のフォルダー」が出た。`transfer_outcome_probe`）。失敗を黙らせるのでは
-        // なく、**顛末を捕まえて完了時の一覧で見せる**ほうへ寄せる——エラー UI は 1 件ごとに
-        // 止めるので、大量転送では「確認で止まらない」という公開契約と両立しない。
+        // **The error UI is not shown either** (#1904). Without this, a single failed item makes
+        // the shell's modal appear and unattended operation stops there (measurement: copying
+        // while the destination was held open exclusively showed the `使用中のフォルダー` ("Folder
+        // In Use") dialog; `transfer_outcome_probe`). Rather than silencing failures, it leans
+        // toward **capturing the outcomes and showing them in the list at completion** — the error
+        // UI stops on every single item, so it is incompatible with the public contract "does not
+        // stop on confirmations" in a mass transfer.
         //
-        // **無人モードのときだけ**付ける。既定（`unattended` が `None`）は現行どおり OS の
-        // エラー UI が出る——そこは利用者が張り付いている前提の経路で、その場で再試行を
-        // 選べるほうが速い。
+        // It is set **only in unattended mode**. The default (`unattended` is `None`) shows the
+        // OS error UI as now — that route presumes the user is attached to it, and being able to
+        // choose retry on the spot is faster.
         flags |= FOF_NOERRORUI;
-        // **上書き確認の抑止はスキップにだけ付けない。**
+        // **The suppression of the overwrite confirmation is not set only for skip.**
         //
-        // 他の 3 方針は「衝突したらこうする」をシェルへ預けているので、抑止しないと預けた
-        // 判断がダイアログに化ける。スキップは衝突項目を**渡していない**ので、抑止しなくても
-        // 通常は確認が出ない——出るとしたら [`expand_colliding_folders`] の存在確認から
-        // `PerformOperations` までの間に別プロセスが同名を作った本物のレースだけで、そこで
-        // 抑止していると `Skip` が**既存を無確認で上書きする**（公開契約と正反対）。
+        // The other 3 policies leave "do this on collision" to the shell, so without suppressing
+        // it the entrusted decision would turn into a dialog. Skip **does not hand over** the
+        // colliding items, so normally no confirmation appears even without suppression — if one
+        // did, it would be only the real race in which another process created the same name
+        // between the existence check of [`expand_colliding_folders`] and `PerformOperations`,
+        // and if it were suppressed there, `Skip` would **overwrite the existing item without
+        // confirmation** (the exact opposite of the public contract).
         //
-        // レースで確認が出れば無人運転は止まるが、**止まるほうが壊すよりよい**。項目を
-        // 一括で積んでから実行する以上、競合窓は理屈のうえで必ず開く。
+        // If a confirmation appears in the race, unattended operation stops, but **stopping is
+        // better than breaking**. Since the items are queued in one batch and then executed, the
+        // window for a race theoretically always opens.
         if policy != UnattendedPolicy::Skip {
             flags |= FOF_NOCONFIRMATION;
         }
         match policy {
             UnattendedPolicy::Overwrite | UnattendedPolicy::Skip => {}
-            // シェルの自動改名。付く綴りは OS とロケールが決める（実測: 日本語 Windows は
-            // `dup - コピー.txt`）ので、他の FS の `foo~1.txt`（#801）とも、同じ環境の OS 確認
-            // ダイアログが名乗る `dup (2).txt` とも一致しない。**どこにも綴りを書かない。**
-            // フォルダー衝突をマージしないぶんは `expand_colliding_folders` が開く。
+            // The shell's automatic renaming. The spelling given is decided by the OS and the
+            // locale (measurement: Japanese Windows gives `dup - コピー.txt`), so it matches
+            // neither the `foo~1.txt` of other file systems (#801) nor the `dup (2).txt` that the
+            // OS confirmation dialog in the same environment uses. **The spelling is written
+            // nowhere.** What is lacking because folder collisions are not merged is opened by
+            // `expand_colliding_folders`.
             UnattendedPolicy::KeepBoth => flags |= FOF_RENAMEONCOLLISION,
             UnattendedPolicy::KeepNewer => flags |= FOFX_KEEPNEWERFILE,
         }
@@ -242,8 +270,9 @@ fn native_flags(handling: ConflictHandling) -> FILEOPERATION_FLAGS {
     flags
 }
 
-/// 出所として**中へ降りてよいフォルダー**か。reparse point（ジャンクション / シンボリック
-/// リンク）は偽——自分の祖先を指すジャンクションで走査が際限なく深くなる（#1516 と同じ規約）。
+/// Whether it is a **folder that may be descended into** as a source. A reparse point (junction /
+/// symbolic link) is false — a junction pointing at its own ancestor makes the scan endlessly
+/// deep (the same convention as #1516).
 fn is_plain_dir(path: &Path) -> bool {
     use std::os::windows::fs::MetadataExt;
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
@@ -251,62 +280,72 @@ fn is_plain_dir(path: &Path) -> bool {
         .is_ok_and(|m| m.is_dir() && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0)
 }
 
-/// 衝突したフォルダーへ降りて、シェルへ渡す項目を組み直す（#1448）。
+/// Descends into colliding folders and reassembles the items to hand to the shell (#1448).
 ///
-/// `intended` は転送前スナップショットなので、`pre_existed` がそのまま「衝突する」を意味する。
+/// `intended` is a pre-transfer snapshot, so `pre_existed` directly means "collides".
 ///
-/// # なぜ降りるのか
+/// # Why it descends
 ///
-/// 宛先に既にあるフォルダーへは**配下をマージする**のがコピー / 移動の意味で、方針が効くのは
-/// 衝突した**個々のファイル**である。クロス FS のストリーミング経路が `create_dir` でマージして
-/// ファイル単位に解決するのと同じ粒度に揃える——揃えないと、同じ設定・同じ操作が宛先の種類で
-/// 別物になる。
+/// For a folder that already exists at the destination, the meaning of copy / move is to **merge
+/// what is beneath**, and the policy takes effect on the **individual colliding files**. It aligns
+/// to the same granularity as the cross-file-system streaming route, which merges with
+/// `create_dir` and resolves per file — if not aligned, the same setting and the same operation
+/// would be different things depending on the kind of destination.
 ///
-/// # 方針ごとに要るか
+/// # Which policies need it
 ///
-/// シェルの側でマージが成立する方針は触らない:
+/// Policies for which the merge works on the shell's side are left alone:
 ///
-/// - **上書き**（`FOF_NOCONFIRMATION`）と**新しい方を残す**（`FOFX_KEEPNEWERFILE`）はマージの
-///   中でファイル単位に効く（実 FS で確認済み）。
-/// - **スキップ**は対応するフラグが無いので、衝突した葉をここで落とす。降りずにトップレベルの
-///   フォルダーごと落とすと、宛先に同名フォルダーが在るというだけで配下 900 件が 1 件も運ばれ
-///   ないまま**成功で返る**。
-/// - **両方残す**（`FOF_RENAMEONCOLLISION`）は**フォルダーをマージせず丸ごと別名で作る**
-///   （実 FS で確認済み。`box` が在ると `box - コピー` ができ、既存の `box` には 1 件も足さない）。
-///   そこで衝突したフォルダーだけをここで開き、シェルには葉を渡して**ファイルだけを改名させる**。
+/// - **Overwrite** (`FOF_NOCONFIRMATION`) and **"Keep the newer one"** (`FOFX_KEEPNEWERFILE`) take
+///   effect per file inside the merge (confirmed on a real file system).
+/// - **Skip** has no corresponding flag, so the colliding leaves are dropped here. If the
+///   top-level folder were dropped as a whole without descending, merely because a same-named
+///   folder exists at the destination, the 900 items beneath it would not be carried at all and
+///   yet it would **return as a success**.
+/// - **Keep both** (`FOF_RENAMEONCOLLISION`) **does not merge the folder and creates it wholesale
+///   under another name** (confirmed on a real file system. If `box` exists, `box - コピー` is
+///   made, and not a single item is added to the existing `box`). So only the colliding folders
+///   are opened here, and the leaves are handed to the shell to **rename only the files**.
 ///
-/// 降りるのは**両側にフォルダーがあるときだけ**なので、この関数が宛先のフォルダーを作ることは
-/// 無い（降りた先の親は必ず既存）。出所の reparse point には降りない（#1516 と同じ規約。
-/// 自分の祖先を指すジャンクションで際限なく深くなる）。
+/// It descends **only when there are folders on both sides**, so this function never creates a
+/// destination folder (the parent of the place it descended to always exists). It does not
+/// descend into a source reparse point (the same convention as #1516. A junction pointing at its
+/// own ancestor makes it endlessly deep).
 ///
-/// # 戻り値
+/// # Return value
 ///
-/// 1. シェルへ積む項目。
-/// 2. **運ぶつもりだったのに渡せなかった**項目——列挙に失敗したフォルダーと、シェルで指せない
-///    名前の子（[`transfer_items`] の冒頭が top-level に対して行うのと同じ選別）。これは
-///    `ItemsNotTransferred`（#1720）の対象で、**方針どおりスキップした項目とは別に数える**。
-/// 3. **降りた出所のフォルダー**。move では子だけが `MoveItem` に積まれ、開いた出所の
-///    フォルダー自身には何も発行されないので、全部運び終えても空の殻が残る（＝移動したのに
-///    コピー相当に見える）。呼び出し側が転送後に [`remove_emptied_sources`] で始末する。
-/// 4. **方針どおり落とした項目**（#1904）。2 とは別に返す——`ItemsNotTransferred` には
-///    載せないが、完了時の一覧には載せる。ここを `log::info!` だけで済ませていたのが
-///    「スキップした 900 件がどこにも残らない」の出どころだった。
+/// 1. The items to queue to the shell.
+/// 2. Items that **were meant to be carried but could not be handed over** — a folder whose
+///    enumeration failed, and children with names the shell cannot address (the same selection
+///    that the beginning of [`transfer_items`] makes for the top level). These are the target of
+///    `ItemsNotTransferred` (#1720) and are **counted apart from items skipped according to the
+///    policy**.
+/// 3. **The source folders descended into.** In a move only the children are queued as
+///    `MoveItem`, and nothing is issued for the opened source folder itself, so an empty shell
+///    remains even after everything is carried (= although it was moved, it looks like a copy).
+///    The caller disposes of them after the transfer with [`remove_emptied_sources`].
+/// 4. **Items dropped according to the policy** (#1904). Returned apart from 2 — not put into
+///    `ItemsNotTransferred`, but put into the list at completion. Settling this with only a
+///    `log::info!` was the origin of "the 900 skipped items remain nowhere".
 fn expand_colliding_folders(
     handling: ConflictHandling,
     intended: Vec<IntendedItem>,
 ) -> (Vec<IntendedItem>, Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>) {
-    // 降りきった先（フォルダーでない衝突）をシェルへ渡すか、落とすか。
+    // Whether the place reached at the bottom (a collision that is not a folder) is handed to the
+    // shell or dropped.
     let drop_leaves = match handling.unattended {
         Some(UnattendedPolicy::Skip) => true,
         Some(UnattendedPolicy::KeepBoth) => false,
-        // 上書き・新しい方はシェルがマージの中でファイル単位に適用する。既定と事前承認も同じ。
+        // For overwrite and keep-the-newer, the shell applies it per file inside the merge. The
+        // default and pre-approval are the same.
         _ => return (intended, Vec::new(), Vec::new(), Vec::new()),
     };
     let mut kept = Vec::new();
     let mut unresolved = Vec::new();
     let mut opened = Vec::new();
     let mut skipped = Vec::new();
-    // 明示スタックで降りる。再帰にすると呼び出し段数が階層の深さになる。
+    // Descend with an explicit stack. With recursion, the call depth would become the depth of
+    // the hierarchy.
     let mut stack = intended;
     stack.reverse();
     while let Some(item) = stack.pop() {
@@ -315,18 +354,22 @@ fn expand_colliding_folders(
             continue;
         }
         if !(is_plain_dir(&item.src) && item.intended_dest.is_dir()) {
-            // 降りられない衝突。スキップは落とし、両方残すはシェルへ渡して改名させる。
+            // A collision that cannot be descended into. Skip drops it, and keep-both hands it to
+            // the shell to be renamed.
             if drop_leaves {
-                log::info!("無人モード（スキップ）のため転送しない: {:?}", item.src);
-                // 落とした項目は**呼び出し側へ返す**（#1904）。ログにしか残さないと、
-                // 一覧が「スキップ 0 件」で出て「全部運べた」と読める。
+                log::info!(
+                    "not transferred because of unattended mode (skip): {:?}",
+                    item.src
+                );
+                // The dropped item is **returned to the caller** (#1904). If it were left only in
+                // the log, the list would show "0 skipped" and read as "everything was carried".
                 skipped.push(item.src);
             } else {
                 kept.push(item);
             }
             continue;
         }
-        // ここから先は「降りる」ことが確定している。move の後始末のために控える。
+        // From here on it is settled that we "descend". Noted for the cleanup of a move.
         opened.push(item.src.clone());
         let mut children = Vec::new();
         match std::fs::read_dir(&item.src) {
@@ -339,25 +382,29 @@ fn expand_colliding_folders(
                     }
                 }
                 if unreadable > 0 {
-                    log::warn!("マージ中に {unreadable} 件の子を読めない: {:?}", item.src);
+                    log::warn!(
+                        "cannot read {unreadable} children while merging: {:?}",
+                        item.src
+                    );
                     unresolved.push(item.src.clone());
                 }
             }
             Err(e) => {
-                log::warn!("マージのため列挙できない: {:?} ({e})", item.src);
+                log::warn!("cannot enumerate for the merge: {:?} ({e})", item.src);
                 unresolved.push(item.src);
                 continue;
             }
         }
         for child in children {
-            // シェルで指せない名前は top-level と同じく外す（渡すと隣の項目を掴む。#1720）。
+            // Names the shell cannot address are removed, the same as for the top level (handing
+            // them over would grab a neighboring item; #1720).
             if win32_path::has_shell_unaddressable_component(&child) {
                 unresolved.push(child);
                 continue;
             }
             let child_dest = match child.file_name() {
                 Some(name) => item.intended_dest.join(name),
-                // `read_dir` が返すパスは必ず名前を持つ。念のため落とす。
+                // A path `read_dir` returns always has a name. Dropped just in case.
                 None => continue,
             };
             stack.push(IntendedItem {
@@ -367,7 +414,8 @@ fn expand_colliding_folders(
                 pre_existed: child_dest.exists(),
                 src: child,
                 intended_dest: child_dest,
-                // 降りた先の子は改名しない（#1479。`IntendedItem::copy_name` 参照）。
+                // A child at the place we descended to is not renamed (#1479; see
+                // `IntendedItem::copy_name`).
                 copy_name: None,
             });
         }
@@ -375,44 +423,47 @@ fn expand_colliding_folders(
     (kept, unresolved, opened, skipped)
 }
 
-/// [`expand_colliding_folders`] が開いた出所フォルダーのうち、**空になったものだけ**を消す
-/// （move の後始末。PR#1909 の P2）。
+/// Deletes, among the source folders [`expand_colliding_folders`] opened, **only those that became
+/// empty** (the cleanup of a move; P2 of PR#1909).
 ///
-/// 降りた先の子は個別に `MoveItem` へ積まれるので、開いたフォルダー自身は移動されない。
-/// 全部運び終えても空の殻が出所に残り、利用者からは「移動したのにコピーされただけ」に見える。
+/// The children at the place descended to are queued individually as `MoveItem`, so the opened
+/// folder itself is not moved. Even after everything is carried, an empty shell remains at the
+/// source, and to the user it looks like "it was only copied although it was moved".
 ///
-/// **深い順に消す**——親を先に試すと、まだ子フォルダーが残っていて失敗する。空でない
-/// フォルダー（スキップした子・運べなかった子が残っている）は `remove_dir` が失敗するので、
-/// 「空のときだけ」は追加の判定を書かずに成立する。**`remove_dir_all` は使わない**
-/// （残っている子ごと消してしまう）。
+/// **Delete from the deepest first** — trying the parent first fails because child folders still
+/// remain. A non-empty folder (with skipped or uncarried children left) makes `remove_dir` fail,
+/// so "only when empty" holds without writing an additional judgment. **`remove_dir_all` is not
+/// used** (it would delete even the remaining children).
 ///
-/// 削除そのものは crud::remove_empty_dir の規約（#2029）へ寄せる——reparse point を対象外に
-/// する判定もそちら 1 か所にある。
+/// The deletion itself is delegated to the convention of crud::remove_empty_dir (#2029) — the
+/// judgment that excludes reparse points is also in that single place.
 fn remove_emptied_sources(opened: Vec<PathBuf>) {
     let mut opened = opened;
-    // 深い順。`components()` の数で比べる（文字列長では、5 字で 3 段の `a\b\c` より
-    // 8 字で 2 段の `aaaaaa\b` を先に取ってしまう）。
+    // Deepest first. Compared by the number of `components()` (by string length, `aaaaaa\b` with 8
+    // characters and 2 levels would be taken before `a\b\c` with 5 characters and 3 levels).
     opened.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
     for dir in opened {
         match super::crud::remove_empty_dir(&dir) {
-            Ok(()) => log::info!("空になった出所フォルダーを削除: {dir:?}"),
-            // 空でなければ失敗する。それが正しい振る舞いなので警告にしない。
-            Err(e) => log::debug!("出所フォルダーは空でないため残す: {dir:?} ({e})"),
+            Ok(()) => log::info!("deleted the source folder that became empty: {dir:?}"),
+            // It fails if not empty. That is the correct behavior, so it is not a warning.
+            Err(e) => log::debug!("keeping the non-empty source folder: {dir:?} ({e})"),
         }
     }
 }
 
-/// copy しつつトップレベル項目の実宛先と上書き有無を返す（Undo 基盤 #560）。
+/// Copies and returns the actual destinations of the top-level items and whether they were
+/// overwritten (the Undo foundation, #560).
 ///
-/// **転送済みの実績まで要るならこちらではなく [`copy_items_partial`] を呼ぶこと**——`Err` に
-/// なった転送でも一部は転送済みでありうる（#1720）。この関数は失敗すると実績を捨てる。
+/// **If you need the results of what was already transferred, call [`copy_items_partial`] rather
+/// than this** — even a transfer that became `Err` can have had part of it transferred (#1720).
+/// This function discards the results on failure.
 ///
-/// `handling` は衝突をシェルへどう任せるか（#940 / #1448）。詳細は [`transfer_items`] の
-/// ドキュメントを参照。
+/// `handling` is how collisions are left to the shell (#940 / #1448). For details see the
+/// documentation of [`transfer_items`].
 ///
-/// **宛先で改名して置くことはできない**（#1479）。集中複写 / 集中移動が要る呼び出し元は
-/// [`copy_items_partial`] を呼ぶ。渡す口を持たせないのは、`dest_names` を受けて黙って捨てる
-/// 経路を作らないため。
+/// **It cannot rename the item at the destination** (#1479). A caller that needs flatten copy /
+/// flatten move calls [`copy_items_partial`]. It deliberately has no way to pass the names so as
+/// not to create a route that receives `dest_names` and silently discards them.
 pub fn copy_items(
     srcs: &[PathBuf],
     dest: &Path,
@@ -434,10 +485,11 @@ pub fn copy_items(
     result.map(|()| outcome.dests)
 }
 
-/// move しつつトップレベル項目の実宛先と上書き有無を返す（Undo 基盤 #560）。
+/// Moves and returns the actual destinations of the top-level items and whether they were
+/// overwritten (the Undo foundation, #560).
 ///
-/// 実績が要るときの注意は [`copy_items`] と同じ（[`move_items_partial`] を使う）。改名して
-/// 置けないのも同じ（#1479）。
+/// The caution when the results are needed is the same as [`copy_items`] (use
+/// [`move_items_partial`]). It also cannot rename at the destination, the same as there (#1479).
 pub fn move_items(
     srcs: &[PathBuf],
     dest: &Path,
@@ -458,11 +510,12 @@ pub fn move_items(
     result.map(|()| outcome.dests)
 }
 
-/// copy の「**失敗しても転送済みの実績を返す**」版（#1720）。
+/// The "**return the results of what was transferred even on failure**" version of copy (#1720).
 ///
-/// 取りこぼしがあっても他の項目は実際に転送されているので、実績を捨てると履歴に何も載らず、
-/// 直後の Undo が一つ前の無関係な操作を取り消す。詳細は
-/// [`WritableFileSystem::copy_items_partial`](crate::domain::file_system::WritableFileSystem::copy_items_partial)。
+/// Even with a miss, the other items were actually transferred, so discarding the results leaves
+/// nothing in the history and the Undo right after undoes the unrelated operation before it. For
+/// details see
+/// [`WritableFileSystem::copy_items_partial`](crate::domain::file_system::WritableFileSystem::copy_items_partial).
 #[allow(clippy::too_many_arguments)]
 pub fn copy_items_partial(
     srcs: &[PathBuf],
@@ -487,7 +540,8 @@ pub fn copy_items_partial(
     )
 }
 
-/// move の「失敗しても転送済みの実績を返す」版（#1720）。意味は [`copy_items_partial`] と同じ。
+/// The "return the results of what was transferred even on failure" version of move (#1720). The
+/// meaning is the same as [`copy_items_partial`].
 pub fn move_items_partial(
     srcs: &[PathBuf],
     dest_names: Option<&[Option<String>]>,
@@ -510,47 +564,54 @@ pub fn move_items_partial(
     )
 }
 
-/// copy/move の共通実装。ProgressSink でトップレベル項目の実宛先を捕捉し、事前存在
-/// スナップショットと突き合わせて `Vec<TransferDest>` を返す（Undo 基盤 #560）。
+/// The common implementation of copy/move. The ProgressSink captures the actual destinations of the
+/// top-level items, and they are matched against the pre-existence snapshot to return a
+/// `Vec<TransferDest>` (the Undo foundation, #560).
 ///
-/// 競合（同名宛先）は既定では OS のネイティブ確認ダイアログ（置換/スキップ/比較）と
-/// フォルダーマージに委ねる（`FOF_NOCONFIRMATION` は付けない）。これにより Explorer と同一の
-/// 上書き挙動になる（#576）。上書きが起きた項目は逆操作で旧内容を失うため Undo 対象外。
+/// By default a collision (a same-named destination) is left to the OS's native confirmation
+/// dialog (replace/skip/compare) and folder merging (`FOF_NOCONFIRMATION` is not set). This gives
+/// the same overwrite behavior as Explorer (#576). An overwritten item loses its old contents under
+/// the reverse operation, so it is excluded from Undo.
 ///
-/// `handling.preapproved` が `true` のときだけ `FOF_NOCONFIRMATION | FOF_NOCONFIRMMKDIR` を足して
-/// 確認を抑止する。フォルダー同期（#940）は「何を上書きするか」を一覧で見せて承認を得てから
-/// 実行するため、ここでもう一度尋ねると二重確認になるうえ、無応答のまま操作が止まる
-/// （プレビューを承認した先で OS ダイアログが待ち続ける）。呼び出し側の意思表示は
-/// [`ConflictResolver::is_preapproved`](crate::domain::job_ui::ConflictResolver::is_preapproved)
-/// で運ぶ。通常のコピー/移動は従来どおり確認が出る。
+/// Only when `handling.preapproved` is `true` are `FOF_NOCONFIRMATION | FOF_NOCONFIRMMKDIR` added
+/// to suppress the confirmation. Folder sync (#940) executes after showing "what will be
+/// overwritten" in a list and obtaining approval, so asking once more here would be a double
+/// confirmation and the operation would stop with no response (an OS dialog would keep waiting
+/// after the preview was approved). The caller's expression of intent is carried by
+/// [`ConflictResolver::is_preapproved`](crate::domain::job_ui::ConflictResolver::is_preapproved).
+/// An ordinary copy/move shows the confirmation as before.
 ///
-/// `handling.unattended` は無人モードの既定動作（#1448）。翻訳は [`native_flags`]（フラグへ
-/// 写せる 3 方針）と [`expand_colliding_folders`]（写せないスキップと、フォルダーをマージ
-/// しない「両方残す」）が持つ。
+/// `handling.unattended` is the default action of unattended mode (#1448). The translation is held
+/// by [`native_flags`] (the 3 policies that can be mapped to flags) and
+/// [`expand_colliding_folders`] (skip, which cannot be mapped, and "keep both", which does not
+/// merge folders).
 ///
-/// 一方 `FOF_SILENT` は常に指定し、シェル標準の進捗ダイアログは抑止する（#1021）。進捗表示と
-/// キャンセルは上の `ProgressSink` 経由で自前の進捗ダイアログが担っており、シェル側を出すと
-/// 二重表示になるため。`FOF_SILENT` は確認 UI・エラー UI とは独立したフラグなので、これだけでは
-/// 上書き確認は消えない。
+/// Meanwhile `FOF_SILENT` is always specified, and the shell's standard progress dialog is
+/// suppressed (#1021). Progress display and cancel are handled by the app's own progress dialog
+/// via the `ProgressSink` above, and showing the shell's would make a double display. `FOF_SILENT`
+/// is a flag independent of the confirmation UI and the error UI, so this alone does not remove
+/// the overwrite confirmation.
 ///
-/// # 転送できなかった src は黙って落とさない（#1720）
+/// # A src that could not be transferred is not silently dropped (#1720)
 ///
-/// シェルの転送は 1 回の `IFileOperation` に全項目を積むので、**1 件でも積めていれば
-/// `PerformOperations()` は成功する**。積めなかった src を捨てると「コピーしたのに宛先に無い」が
-/// 無言で起きるため、集めて [`AppError::ItemsNotTransferred`] で返す。
+/// The shell's transfer queues all items into one `IFileOperation`, so **if even one item could
+/// be queued, `PerformOperations()` succeeds**. Discarding a src that could not be queued would
+/// silently produce "it was copied but is not at the destination", so they are collected and
+/// returned as [`AppError::ItemsNotTransferred`].
 ///
-/// # シェルで指せない名前は**渡す前に**外す
+/// # Names the shell cannot address are removed **before handing over**
 ///
-/// 異常名（末尾ピリオド / スペース・裸の予約デバイス名）を `SHCreateItemFromParsingName` へ
-/// 渡すと、失敗するとは限らない——通常名前空間が末尾を落として解決するため、同じ親に `dot` が
-/// 在れば `dot.` の要求が**隣の `dot`** を掴む。実測（2026-08-16）では copy が隣を複製し、
-/// move は**利用者が選んでいない隣を移動していた**。名前の形で分かるものは渡す前に外す
-/// （[`crud::run_delete`] と同じ構え。判定は
-/// [`win32_path::has_shell_unaddressable_component`]）。
+/// Passing an abnormal name (trailing period / space, a bare reserved device name) to
+/// `SHCreateItemFromParsingName` does not necessarily fail — the normal namespace drops the tail
+/// and resolves, so if `dot` exists in the same parent, a request for `dot.` grabs **the neighbor
+/// `dot`**. In the measurement (2026-08-16), copy duplicated the neighbor, and move **moved the
+/// neighbor the user had not chosen**. What can be told from the form of the name is removed
+/// before handing over (the same stance as [`crud::run_delete`]. The judgment is
+/// [`win32_path::has_shell_unaddressable_component`]).
 ///
-/// 外した項目を非シェル経路（`CopyFileExW` 等）で救済するのは #1720 のスコープ外——上書き確認
-/// （#576）・進捗・シェル通知・Undo の捕捉を自前で持ち直すことになるため、まず取りこぼしを
-/// 可視化する。
+/// Rescuing the removed items by a non-shell route (`CopyFileExW` etc.) is out of scope for #1720
+/// — it would mean rebuilding the overwrite confirmation (#576), progress, shell notifications and
+/// the Undo capture by ourselves, so misses are first made visible.
 ///
 /// [`crud::run_delete`]: crate::infrastructure::local_filesystem::crud
 #[allow(clippy::too_many_arguments)]
@@ -571,8 +632,9 @@ fn transfer_items(
         .collect();
     let dest = crate::domain::virtual_path::normalize_path_buf(dest);
 
-    // 宛先で名乗る名前（#1479）を**この時点でパスと対にする**。下の `partition` が列を割るので、
-    // あとから index で引く形にすると異常名を外した瞬間に名前が 1 つずれる。
+    // **Pair the name it goes by at the destination (#1479) with the path at this point.** The
+    // `partition` below splits the list, so if looked up by index afterwards, the names would
+    // shift by one the moment abnormal names are removed.
     let named_srcs: Vec<NamedSrc> = srcs
         .iter()
         .enumerate()
@@ -584,33 +646,41 @@ fn transfer_items(
         })
         .collect();
 
-    // **投入時のトップレベル項目**（#1904）。`expand_colliding_folders` が降りたあとの
-    // `intended` は葉に置き換わっているので、一覧の項目をどのトップレベルへ結び付けるかは
-    // ここで控えた元の列から導く（[`attribute_to_top_level`]）。渡せなかった異常名も含める
-    // ——利用者が選んだのはその項目なので、再試行の単位もそれ。
+    // **The top-level items at submission time** (#1904). After `expand_colliding_folders`
+    // descends, `intended` has been replaced by leaves, so which top level an item of the list is
+    // tied to is derived from the original list noted here ([`attribute_to_top_level`]). Abnormal
+    // names that could not be handed over are included too — the user chose that item, so it is
+    // also the unit of retry.
     //
-    // 宛先で名乗る名前も**対のまま**控える（#2246）。配下の行の置き場所は器が宛先で名乗る
-    // 名前から始まるので、別名で運んだフォルダーの配下を実名で積むと再試行が別の場所へ落ちる。
+    // The name it goes by at the destination is also noted **as a pair** (#2246). The placement of
+    // the rows beneath starts from the name the container goes by at the destination, so if the
+    // items beneath a folder carried under another name were queued under its real name, the retry
+    // would land in a different place.
     let top_levels = TopLevels::new(named_srcs.clone());
 
-    // シェルで指せない名前は**渡す前に**外す（渡すと隣の項目を掴む。関数のドキュメント参照）。
+    // Names the shell cannot address are removed **before handing over** (handing them over would
+    // grab a neighboring item; see the documentation of the function).
     let (addressable, unaddressable): (Vec<NamedSrc>, Vec<NamedSrc>) = named_srcs
         .into_iter()
         .partition(|(p, _)| !win32_path::has_shell_unaddressable_component(p));
     let unaddressable: Vec<PathBuf> = unaddressable.into_iter().map(|(p, _)| p).collect();
 
-    // 転送できなかった src。名前の形で分かるものは最初から入っている。
+    // The src that could not be transferred. Those recognizable from the form of the name are in
+    // from the start.
     let mut unresolved: Vec<PathBuf> = unaddressable;
-    // シェルへ 1 件でも積めたか。積めていなければ `PerformOperations()` は呼ばない。
+    // Whether even one item could be queued to the shell. If none could, `PerformOperations()` is
+    // not called.
     let mut queued = 0usize;
 
-    // トップレベル項目の照合キー・想定宛先・事前存在を実行前にスナップショットする。
-    // src_key は move で出所が消える前に長形化しておく（捕捉側の src も長形のため一致する）。
+    // Snapshot the collation keys, expected destinations and pre-existence of the top-level items
+    // before execution. src_key is made long form before the source disappears in a move (the
+    // captured src is also long form, so they match).
     let intended: Vec<IntendedItem> = addressable
         .iter()
         .map(|(src, copy_name)| {
-            // 想定宛先は**改名後の名前**で組む（#1479）。ここを出所の名前のままにすると、
-            // 上書き判定・捕捉漏れのフォールバック・突き合わせのキーが揃って別の項目を指す。
+            // The expected destination is built with the **name after renaming** (#1479). If this
+            // stayed the source's name, the overwrite judgment, the fallback for a missed capture
+            // and the matching key would all point at a different item together.
             let intended_dest = match copy_name {
                 Some(name) => dest.join(name),
                 None => match src.file_name() {
@@ -631,44 +701,51 @@ fn transfer_items(
         })
         .collect();
 
-    // 衝突したフォルダーはここで開く（#1448。シェルがマージしない方針だけ。
-    // [`expand_colliding_folders`] 参照）。
-    // **方針どおり落とした項目は `unresolved` へ入れない**——利用者が選んだとおりに転送しなかった
-    // のであって、「宛先に無い」と報せる `ItemsNotTransferred`（#1720）の対象ではない。運ぶ
-    // つもりで渡せなかったぶんだけが第 2 の戻り値で返る。
+    // Colliding folders are opened here (#1448; only for the policies where the shell does not
+    // merge. See [`expand_colliding_folders`]).
+    // **Items dropped according to the policy do not go into `unresolved`** — they were not
+    // transferred just as the user chose, and are not a target of `ItemsNotTransferred` (#1720),
+    // which reports "it is not at the destination". Only what was meant to be carried but could
+    // not be handed over is returned as the second return value.
     let (intended, undeliverable, opened_sources, policy_skipped) =
         expand_colliding_folders(handling, intended);
     unresolved.extend(undeliverable);
-    // シェルへ渡す src は `intended` から導く。2 つの列を別々に作ると、片方だけ絞ったときに
-    // 突き合わせ（`build_outcomes`）が黙ってずれる。
+    // The src handed to the shell is derived from `intended`. If the two lists were made
+    // separately, narrowing only one of them would silently shift the matching (`build_outcomes`).
     let shell_srcs: Vec<PathBuf> = intended.iter().map(|item| item.src.clone()).collect();
 
     let captured: Rc<RefCell<Vec<(PathBuf, PathBuf)>>> = Rc::new(RefCell::new(Vec::new()));
-    // 届かなかった項目の顛末（#1904）。到着順・重複あり——畳むのは `fold_verdicts`。
+    // The outcomes of items that did not arrive (#1904). In arrival order, with duplicates —
+    // `fold_verdicts` does the folding.
     let verdicts: Rc<RefCell<Vec<(PathBuf, PostItemVerdict, u32)>>> =
         Rc::new(RefCell::new(Vec::new()));
 
-    // 実行**後**に決まる失敗（`PerformOperations` の失敗・キャンセル・中断）。ここで早期 return
-    // すると転送済みの実績を捨ててしまうので、出口を 1 つにして捕捉結果と一緒に返す（#1720）。
-    // 実行前に決まる失敗（COM・宛先の検証・宛先の作成）は何も転送していないので早期 return でよい。
+    // Failures decided **after** execution (a `PerformOperations` failure, a cancel, an abort). An
+    // early return here would discard the results of what was already transferred, so the exit is
+    // made single and returned together with the capture result (#1720). Failures decided before
+    // execution (COM, validation of the destination, creating the destination) have transferred
+    // nothing, so an early return is fine.
     let mut failure: Option<AppError> = None;
-    // `PerformOperations` は成功したのに中断の印だけが立っていたか（#578 / #1904）。
-    // 意味づけは項目の顛末と突き合わせてからでないと決まらないので、ここでは事実だけ持つ。
+    // Whether `PerformOperations` succeeded but only the abort mark was raised (#578 / #1904). The
+    // meaning cannot be decided until it is matched against the outcomes of the items, so only the
+    // fact is held here.
     let mut aborted_without_error = false;
 
-    // シェルへ渡すものが 1 件も無いなら `IFileOperation` は組み立てない。空のまま
-    // `PerformOperations()` を呼ぶと `E_UNEXPECTED`(0x8000FFFF)＝「致命的なエラーです。」に
-    // なり、理由の分からないエラーだけが利用者に出る（実測。`crud::run_delete` と同じ）。
+    // If there is nothing at all to hand to the shell, no `IFileOperation` is assembled. Calling
+    // `PerformOperations()` empty gives `E_UNEXPECTED`(0x8000FFFF) = "Catastrophic failure" (the
+    // Japanese OS message `致命的なエラーです。`), and the user gets only an error whose reason is
+    // unclear (measurement; the same as `crud::run_delete`).
     if !shell_srcs.is_empty() {
         let transfer_capture = Some(TransferCapture {
             captured: captured.clone(),
             verdicts: verdicts.clone(),
         });
-        // 転送速度・残り時間の分母（#904 / #1234）。フォルダーが混ざるときは別スレッドが
-        // 走査し、確定するまでは「計算中」になる。ガードを持っている間だけ走査を続け、
-        // この関数を抜けた時点（成功・失敗・キャンセルのいずれでも）で中止する。
-        // 走査するのは**シェルへ渡すものだけ**——外した分を数えると、転送されないバイトが
-        // 分母に残って進捗が 100% に届かない。
+        // The denominator of the transfer speed and remaining time (#904 / #1234). When folders are
+        // mixed in, another thread scans, and until it is settled it shows "calculating". The scan
+        // continues only while the guard is held, and is stopped at the point this function exits
+        // (whether by success, failure or cancel). What is scanned is **only what is handed to the
+        // shell** — counting the removed items would leave bytes that are never transferred in the
+        // denominator and progress would never reach 100%.
         let total_bytes_scan = total_bytes::ScanGuard::start(&shell_srcs);
 
         let owner_hwnd = owner
@@ -702,32 +779,42 @@ fn transfer_items(
             .into();
             let cookie = file_op.Advise(&sink).unwrap_or(0);
 
-            // 宛先ディレクトリのバリデーション。**この検査が転送の取り違えも止めている**——
-            // 外すと `dotdir.` への転送が隣の `dotdir` へ着地して `Ok` を返す（実測。#1720 の
-            // `transfer_into_an_abnormal_destination_does_not_land_in_the_neighbour`）。
-            // 判定を 2 か所に割ると片方を外しても緑になるので、ここを唯一の門番のままにする。
+            // Validation of the destination directory. **This check also stops a transfer mix-up**
+            // — without it, a transfer into `dotdir.` lands in the neighbor `dotdir` and returns
+            // `Ok` (measurement;
+            // `transfer_into_an_abnormal_destination_does_not_land_in_the_neighbour` of #1720). If
+            // the judgment were split into 2 places, removing one would still be green, so this
+            // stays the sole gatekeeper.
             if let Some(name) = dest.file_name()
                 && let Err(e) = validation::validate_new_file_name(&name.to_string_lossy())
             {
                 return (NativeCopyOutcome::default(), Err(e));
             }
 
-            // **宛先も同じ解決を通る**（#1720）。祖先が異常名だと通常名前空間が末尾を落とし、
-            // `dotdir.\sub` への転送が隣の `dotdir\sub` へ**着地して `Ok` を返す**（実測。#1719 で
-            // 末尾ピリオドのフォルダーへ入れるようになったため UI から到達できる）。
+            // **The destination goes through the same resolution** (#1720). If an ancestor is an
+            // abnormal name, the normal namespace drops the tail, and a transfer into `dotdir.\sub`
+            // **lands in the neighbor `dotdir\sub` and returns `Ok`** (measurement. Since #1719
+            // made it possible to enter a folder with a trailing period, it is reachable from the
+            // UI).
             //
-            // 上の `validate_new_file_name` は宛先の**葉**しか見ないので、この検査と守備範囲が
-            // 重ならない（葉が異常名なら向こうが `InvalidFileName` で止める）。二重の門番ではなく、
-            // それぞれ別の入力で初めて効く。
+            // The `validate_new_file_name` above looks only at the **leaf** of the destination, so
+            // its coverage does not overlap with this check (if the leaf is an abnormal name, that
+            // one stops it with `InvalidFileName`). They are not a double gatekeeper; each works
+            // only for a different input.
             //
-            // 名指しするのは**宛先のフォルダー名**（転送元の名前ではない）。転送元と同じ文言に
-            // すると、何ともないファイル名を見て同じ操作を繰り返すことになる。
+            // What is named is **the destination's folder name** (not the transfer source's name).
+            // If the wording were the same as the source's, the user would look at a perfectly
+            // ordinary file name and repeat the same operation.
             //
-            // **下の `create_dir_all` より前に置くこと**（PR#1729 のレビュー P2）。`dest.exists()` も
-            // `create_dir_all` も通常形式で解決するので、隣がまだ無いときは「宛先が無い」と判定して
-            // **隣の `dotdir\sub` を作ってから**エラーを返すことになる——転送しないのに隣へ触る。
+            // **Place it before the `create_dir_all` below** (review P2 of PR#1729). Both
+            // `dest.exists()` and `create_dir_all` resolve in the normal form, so when the neighbor
+            // does not exist yet, it would judge "no destination" and return the error **after
+            // creating the neighbor `dotdir\sub`** — touching the neighbor although nothing is
+            // transferred.
             if let Some(bad) = win32_path::first_shell_unaddressable_component(&dest) {
-                log::warn!("宛先をシェルで指せないため転送しない: {dest:?}");
+                log::warn!(
+                    "not transferring because the shell cannot address the destination: {dest:?}"
+                );
                 return (
                     NativeCopyOutcome::default(),
                     Err(AppError::UnaddressableDestination(
@@ -743,15 +830,17 @@ fn transfer_items(
                 return (NativeCopyOutcome::default(), Err(AppError::Io(e)));
             }
 
-            // 宛先フォルダーの `IShellItem`。**項目ごとに違いうる**——無人モードの「スキップ」で
-            // 既存フォルダーへマージするとき（#1448）、配下の項目はそのフォルダーへ直接積む。
-            // 解決した結果はパスで引けるようにしておく（同じ宛先を何度も解決しない）。
+            // The `IShellItem` of the destination folder. **It can differ per item** — when merging
+            // into an existing folder with the unattended-mode "skip" (#1448), the items beneath
+            // are queued directly into that folder. The resolved results are made lookable by path
+            // (the same destination is not resolved many times).
             let mut dst_items: std::collections::HashMap<PathBuf, IShellItem> =
                 std::collections::HashMap::new();
 
-            // **飛ばした src は数えて持ち帰る**（#1720）。1 件でも queue できていれば
-            // `PerformOperations()` は成功するので、ここで落とした項目を捨てると
-            // 「コピーしたのに宛先に無い」が無言になる。`CopyItem` / `MoveItem` の失敗も同じ。
+            // **Skipped src are counted and brought back** (#1720). If even one item could be
+            // queued, `PerformOperations()` succeeds, so discarding the items dropped here would
+            // make "it was copied but is not at the destination" silent. The same goes for a
+            // failure of `CopyItem` / `MoveItem`.
             for item in &intended {
                 let src = &item.src;
                 let dst_item = match dst_items.get(&item.dest_dir) {
@@ -768,18 +857,19 @@ fn transfer_items(
                         })
                     }
                 };
-                // 転送先そのものを解決できないなら 1 件も運べない——`create_dir_all` の直後で
-                // あり、これが失敗するのは COM 側の異常。従来どおり即座に返す。
+                // If the transfer destination itself cannot be resolved, not a single item can be
+                // carried — it is right after `create_dir_all`, and a failure here is an anomaly on
+                // the COM side. As before, return immediately.
                 let dst_item = match dst_item {
                     Ok(resolved) => resolved,
                     Err(e) if item.dest_dir == dest => {
                         return (NativeCopyOutcome::default(), Err(AppError::Io(e.into())));
                     }
-                    // マージ先（既存フォルダー）を解決できないのはその枝だけの問題なので、
-                    // 他の項目は運ぶ。
+                    // Being unable to resolve the merge destination (an existing folder) is a
+                    // problem of that branch only, so the other items are carried.
                     Err(e) => {
                         log::warn!(
-                            "マージ先を解決できないため飛ばす: {:?} ({e})",
+                            "skipping because the merge destination cannot be resolved: {:?} ({e})",
                             item.dest_dir
                         );
                         unresolved.push(src.clone());
@@ -793,13 +883,15 @@ fn transfer_items(
                     IShellItem,
                 >(PCWSTR(src_wide.as_ptr()), None)
                 {
-                    // 名前の形で落とせるものは上で分けてあるので、ここへ来るのは転送までの間に
-                    // 実体が消えた等の実行時の理由。
-                    Err(e) => Some(("解決できない", e.code())),
+                    // What can be rejected by the form of the name was separated above, so what
+                    // comes here is a runtime reason such as the entity having disappeared before
+                    // the transfer.
+                    Err(e) => Some(("cannot be resolved", e.code())),
                     Ok(src_item) => {
-                        // 宛先で名乗る名前（#1479）。`None` なら `PCWSTR::null()` ＝ 出所の
-                        // 名前のまま置く（シェルの既定）。**バッファはこの呼び出しより長生き
-                        // させる**——一時値のポインタを渡すと解放済みを読む。
+                        // The name it goes by at the destination (#1479). For `None`,
+                        // `PCWSTR::null()` = placed under the source's name (the shell's default).
+                        // **The buffer must outlive this call** — passing the pointer of a
+                        // temporary would read freed memory.
                         let copy_name_wide = item
                             .copy_name
                             .as_deref()
@@ -821,12 +913,14 @@ fn transfer_items(
                                 queued += 1;
                                 None
                             }
-                            Err(e) => Some(("queue できない", e.code())),
+                            Err(e) => Some(("cannot be queued", e.code())),
                         }
                     }
                 };
                 if let Some((reason, code)) = failure {
-                    log::warn!("転送元を{reason}ため飛ばす: {src:?} ({code:?})");
+                    log::warn!(
+                        "skipping the transfer source because it {reason}: {src:?} ({code:?})"
+                    );
                     unresolved.push(src.clone());
                 }
             }
@@ -845,30 +939,34 @@ fn transfer_items(
                             Some(AppError::Io(e.into()))
                         }
                     }
-                    // PerformOperations はユーザーが OS のネイティブ競合ダイアログでキャンセル/中断
-                    // しても成功コード（S_OK）を返し得る。GetAnyOperationsAborted で中断を検出し、
-                    // 成功扱いで履歴へ Opaque を積んで古い Undo を塞がないよう
-                    // OperationCancelled を返す（#578）。
+                    // PerformOperations can return a success code (S_OK) even when the user
+                    // cancels/aborts in the OS's native conflict dialog. An abort is detected with
+                    // GetAnyOperationsAborted, and OperationCancelled is returned so that the
+                    // history does not get an Opaque record treated as a success that blocks the
+                    // older Undo (#578).
                     //
-                    // **ただし「中断」は「キャンセル」とは限らない**（#1904）。
-                    // `GetAnyOperationsAborted()` は**利用者が何も止めていなくても**真になる。
-                    // 実測（`transfer_outcome_probe`。日本語 Windows 11）:
+                    // **However, an "abort" is not necessarily a "cancel"** (#1904).
+                    // `GetAnyOperationsAborted()` becomes true **even when the user stopped
+                    // nothing**. Measurement (`transfer_outcome_probe`; Japanese Windows 11):
                     //
-                    // | 起きたこと | `PerformOperations` | 中断 | 項目の hr |
+                    // | What happened | `PerformOperations` | Abort | hr of the item |
                     // | --- | --- | --- | --- |
-                    // | 宛先が排他ロック（エラー UI 抑止） | `Ok` | **真** | `COPYENGINE_E_SHARING_VIOLATION_DEST` |
-                    // | エラー UI で利用者が「スキップ」 | `Ok` | **真** | `COPYENGINE_S_USER_IGNORED` |
-                    // | エラー UI で利用者が「キャンセル」 | `Err` | 真 | `COPYENGINE_E_USER_CANCELLED` |
-                    // | 上書き確認で利用者が「キャンセル」 | **`Err`** | 真 | `COPYENGINE_E_USER_CANCELLED` |
+                    // | The destination is exclusively locked (error UI suppressed) | `Ok` | **true** | `COPYENGINE_E_SHARING_VIOLATION_DEST` |
+                    // | The user pressed [Skip] in the error UI | `Ok` | **true** | `COPYENGINE_S_USER_IGNORED` |
+                    // | The user pressed [Cancel] in the error UI | `Err` | true | `COPYENGINE_E_USER_CANCELLED` |
+                    // | The user pressed [Cancel] in the overwrite confirmation | **`Err`** | true | `COPYENGINE_E_USER_CANCELLED` |
                     //
-                    // ここを一律 `OperationCancelled` にしていたため、**利用者が自分で
-                    // 「スキップ」を選んだ転送まで「キャンセルされました」になっていた**
-                    // （他の項目は運ばれているのに）。排他ロック 1 件でも同じ。
+                    // Because this was uniformly made `OperationCancelled`, **even a transfer in
+                    // which the user themselves chose [Skip] became "Operation cancelled."**
+                    // (although the other items were carried). A single exclusively locked item
+                    // gave the same result.
                     //
-                    // 中断の扱いは下の [`abort_verdict`] が決める。**判定を関数へ出してある**
-                    // のは、ここが #578 の保護（説明の付かない中断を成功にしない）と #1904 の
-                    // 修正（説明の付く中断まで殺さない）の境目で、両側を単体で測れる形にして
-                    // おきたいから。
+                    // The handling of an abort is decided by [`abort_verdict`] below. **The
+                    // judgment is put out into a function** because this is the boundary between
+                    // the protection of
+                    // #578 (do not turn an unexplained abort into a success) and the fix of #1904 (do
+                    // not kill even an explainable abort), and we want both sides to be measurable
+                    // in isolation.
                     Ok(()) => {
                         aborted_without_error = file_op
                             .GetAnyOperationsAborted()
@@ -883,31 +981,37 @@ fn transfer_items(
         }
     }
 
-    // 転送できた分は転送したうえで、**取りこぼしを名指しで返す**（#1720）。ここを `Ok` にすると
-    // 呼び出し側は全件転送できたものとして扱い、利用者には「宛先に無い」だけが残る。
+    // After transferring what could be transferred, **return the misses by name** (#1720). If this
+    // were `Ok`, the caller would treat everything as transferred, and the user would be left with
+    // only "it is not at the destination".
     //
-    // 削除（`crud::run_delete`）は「まだ在るか」で報告対象を絞るが、転送では絞らない——削除は
-    // 実体が消えていれば利用者の望んだ状態が既に成立しているのに対し、転送は**転送されていない
-    // 時点で望んだ状態が成立していない**（src が消えていたとしても宛先には無い）。
+    // Deletion (`crud::run_delete`) narrows what it reports by "does it still exist", but a
+    // transfer does not — in a deletion, if the entity is gone the state the user wanted already
+    // holds, whereas in a transfer **the state the user wanted does not hold as long as it was not
+    // transferred** (even if the src is gone, it is not at the destination).
     //
-    // シェル自体の失敗（`PerformOperations`・キャンセル）を優先するのは、そちらのほうが
-    // 起きたことを説明できるから（`crud::run_delete` が `shell_failure` を先に返すのと同じ）。
+    // The shell's own failures (`PerformOperations`, a cancel) take priority because they can
+    // explain what happened (the same as `crud::run_delete` returning `shell_failure` first).
     //
-    // 届かなかった項目（#1904）を 3 つの出どころから 1 本に束ねる。**出どころで意味が違う**:
+    // The items that did not arrive (#1904) are bundled into one from 3 sources. **The meaning
+    // differs by source:**
     //
-    // - `unresolved`: 運ぶつもりで**シェルへ渡せなかった**（異常名・実体が消えた・queue 失敗）
-    // - `policy_skipped`: 無人モードのスキップで**意図して外した**
-    // - sink の顛末: シェルが**転送しようとして**スキップ / 失敗した
+    // - `unresolved`: meant to be carried but **could not be handed to the shell** (abnormal name,
+    //   entity gone, queue failure)
+    // - `policy_skipped`: **intentionally removed** by the unattended-mode skip
+    // - the sink's outcomes: the shell **tried to transfer** and skipped / failed
     //
-    // **畳むのは 1 回だけ**。`match_key` は 1 件ごとに `GetLongPathNameW` を呼ぶので、
-    // 900 件スキップした転送で 2 度組むとそのぶん往復が増える。
+    // **Fold only once.** `match_key` calls `GetLongPathNameW` for every item, so building it twice
+    // in a transfer that skipped 900 items would add that many round trips.
     let (folded, folded_keys) = fold_verdicts_keyed(&verdicts.borrow());
     let sink_unfinished = unfinished_from_verdicts(&folded, &top_levels, &dest);
-    // 置き場所は**シェルが実際に作った宛先**から導く（#2257。[`ShellPlacements`]）。
+    // The placement is derived from **the destination the shell actually created** (#2257;
+    // [`ShellPlacements`]).
     let captured = captured.borrow();
     let placements = ShellPlacements::new(&dest, &captured);
-    // ローカルは実パス系なので、名前も投入時トップレベルとの関係もパスから導ける
-    // （[`attribute_to_top_level`]）。フラット id 系はこの経路を通らない。
+    // The local file system uses real paths, so both the name and the relation to the top level at
+    // submission can be derived from the path ([`attribute_to_top_level`]). The flat-id kinds do
+    // not go through this route.
     let mut unfinished: Vec<UnfinishedItem> = unresolved
         .iter()
         .map(|src| {
@@ -916,8 +1020,9 @@ fn transfer_items(
                 &placements,
                 src.clone(),
                 UnfinishedKind::Failed {
-                    // **理由を空にしない**。ここへ来る項目は「シェルで指せない名前」か
-                    // 「解決 / queue に失敗した」かのどちらかで、どちらも説明できる。
+                    // **Do not leave the reason empty.** An item that comes here is either "a name
+                    // the shell cannot address" or "failed to resolve / queue", and both can be
+                    // explained.
                     detail: FailureDetail::Localized {
                         key: "transfer-report-detail-not-queued",
                         args: Vec::new(),
@@ -936,16 +1041,18 @@ fn transfer_items(
     );
 
     let failure = failure
-        // **説明の付かない中断は従来どおりキャンセル扱い**（#578 の保護。[`abort_verdict`]）。
+        // **An unexplained abort is treated as a cancel as before** (the protection of #578;
+        // [`abort_verdict`]).
         .or_else(|| abort_verdict(aborted_without_error, &folded))
         .or_else(|| {
             (!unresolved.is_empty())
                 .then(|| AppError::ItemsNotTransferred(display_names(&unresolved)))
         })
-        // **シェルの中で失敗した項目も名指しで返す**（#1904）。`PerformOperations` は 1 件
-        // 失敗しても `Ok` を返しうるので（実測）、ここを足さないと「成功」で終わって
-        // 「宛先に無い」だけが残る。スキップは対象外——利用者が選んだとおりの結果なので、
-        // 取りこぼし（`ItemsNotTransferred`）として報せてはいけない。
+        // **Items that failed inside the shell are also returned by name** (#1904).
+        // `PerformOperations` can return `Ok` even when one item failed (measurement), so without
+        // adding this it would end in "success" with only "it is not at the destination" left.
+        // Skips are excluded — they are the result the user chose, so they must not be reported
+        // as a miss (`ItemsNotTransferred`).
         .or_else(|| {
             let failed: Vec<PathBuf> = unfinished
                 .iter()
@@ -955,24 +1062,28 @@ fn transfer_items(
             (!failed.is_empty()).then(|| AppError::ItemsNotTransferred(display_names(&failed)))
         });
 
-    // 捕捉した実宛先と事前存在スナップショットを突き合わせて TransferDest を組み立てる。
-    // **失敗しても実績は返す**（#1720）——転送済みの項目を捨てると履歴に何も載らず、直後の
-    // Undo が一つ前の無関係な操作を取り消す。ただし失敗時の捕捉漏れは
-    // [`Uncaptured::Drop`]＝「転送していない」として扱う（成功時の安全側の推定は、
-    // 全項目が queue できたと分かっているからこそ成り立つ）。
-    // 開いた出所フォルダーの後始末（PR#1909 の P2）。**move だけ**——copy では出所が残るのが
-    // 正しい。**失敗しても通す**（運べた子のぶんだけ空になっていることがあり、そこを残すと
-    // 「移動したのにコピーされただけ」の殻が積み上がる）。空でないフォルダーは残る。
+    // Match the captured actual destinations against the pre-existence snapshot to build the
+    // TransferDest. **Return the results even on failure** (#1720) — discarding the items already
+    // transferred would leave nothing in the history, and the Undo right after would undo the
+    // unrelated operation before it. However, a missed capture on failure is treated as
+    // [`Uncaptured::Drop`] = "not transferred" (the safe-side inference on success holds only
+    // because it is known that all items could be queued).
+    // The cleanup of the opened source folders (P2 of PR#1909). **Only for move** — in a copy it is
+    // right that the source remains. **It runs even on failure** (some may have become empty
+    // thanks to the children that could be carried, and leaving them would pile up shells that
+    // look like "it was only copied although it was moved"). A non-empty folder remains.
     if mode == TransferMode::Move && !opened_sources.is_empty() {
         remove_emptied_sources(opened_sources);
     }
 
-    // コピー後の検証の材料（#1387）。Post イベントで捕捉した、実際に書かれた全対（配下・
-    // フォルダー込み。ファイルへの絞り込みは検証側）。一覧へ載りうるので、再試行の材料は
-    // 未完了の行と同じ [`attribute_to_top_level`] で決める——`from_paths` で組むと配下の
-    // ファイルの再試行が宛先の直下へ置き直す。
-    // 要求されたときだけ組む——捕捉した全件の帰属計算（`owner_of` の線形走査・NAS での
-    // `match_key`）を、検証しない転送（設定オフのコピー・すべての移動）に払わせない。
+    // The material for verification after a copy (#1387). All the pairs actually written, captured
+    // through Post events (beneath and folders included; narrowing down to files is the
+    // verification side's job). They can appear in the list, so the material for retry is decided
+    // by the same [`attribute_to_top_level`] as the unfinished rows — if built with `from_paths`,
+    // the retry of a file beneath would place it again directly under the destination.
+    // Built only when requested — so that the attribution calculation for all the captured items
+    // (the linear scan of `owner_of`, `match_key` on a NAS) is not paid by transfers that do not
+    // verify (a copy with the setting off, every move).
     let verify_pairs: Option<Vec<crate::domain::file_system::VerifyPair>> = collect_verify_pairs
         .then(|| {
             captured
@@ -1008,7 +1119,8 @@ fn transfer_items(
             Err(e),
         ),
         None => {
-            // 成功時の推定から**届かなかったと名乗った項目**を外す（#2502）。キーは畳んだときのもの。
+            // Remove the **items that declared they did not arrive** from the inference on success
+            // (#2502). The keys are those from when they were folded.
             let not_arrived = not_arrived_keys(&folded, &folded_keys);
             let (dests, assumed_srcs) = build_outcomes_keyed(
                 intended,
@@ -1020,9 +1132,10 @@ fn transfer_items(
             (dests, Ok(()))
         }
     };
-    // 捕捉漏れで「運べた」と推定した項目は、書いた対が無いので検証できない。黙って抜けず
-    // 「未検証」の行にする（#1387）。**`failure` を決めた後に足す**——失敗の判定は `Failed` だけを
-    // 見るが、念のため混ぜない順にしている。
+    // An item inferred as "carried" because of a missed capture has no written pair, so it cannot
+    // be verified. It is not silently skipped but made a "not verified" row (#1387). **Add this
+    // after `failure` is decided** — the failure judgment looks only at `Failed`, but the order
+    // keeps them from mixing just in case.
     if collect_verify_pairs {
         unfinished.extend(assumed.into_iter().map(|src| {
             attribute_to_top_level(&top_levels, &placements, src, UnfinishedKind::NotVerified)
@@ -1031,8 +1144,9 @@ fn transfer_items(
     (
         NativeCopyOutcome {
             dests,
-            // シェル転送は階層を再現しない（器を作るのは OS）。日時の書き戻しはジョブ層が
-            // 転送**前**に採った相対セグメント列から行う（#1854 の規約）。
+            // A shell transfer does not reproduce the hierarchy (the OS creates the containers).
+            // Writing the times back is done by the job layer from the list of relative segments
+            // taken **before** the transfer (the convention of #1854).
             reproduced_dir_times: Vec::new(),
             unfinished,
             verify_pairs,
@@ -1042,28 +1156,30 @@ fn transfer_items(
     )
 }
 
-/// Post イベントの列を**項目ごとの最後の 1 件**へ畳む（#1904）。
+/// Folds a sequence of Post events into **the last one per item** (#1904).
 ///
-/// **同じ項目に複数のイベントが来る。** `COPYENGINE_S_PENDING`（エラー UI が出ている最中）の
-/// 後に本当の結末が続く——実測では `COPYENGINE_S_PENDING` → `COPYENGINE_E_USER_CANCELLED`
-/// の順で 2 件届いた。最初のイベントで確定すると、保留のまま「スキップ」として一覧に載る。
+/// **Several events arrive for the same item.** The real result follows
+/// `COPYENGINE_S_PENDING` (while the error UI is shown) — in the measurement, two arrived in the
+/// order `COPYENGINE_S_PENDING` → `COPYENGINE_E_USER_CANCELLED`. If it were settled on the first
+/// event, it would appear in the list as "skipped" while still pending.
 ///
-/// 並びは**初出の順**を保つ。一覧の行順が転送の順と揃っていないと、どこで何が起きたのかを
-/// 追えない。
+/// The order keeps **the order of first appearance**. If the row order of the list does not match
+/// the order of the transfer, one cannot follow what happened where.
 ///
-/// 照合キーは [`match_key`]（長形・小文字）。`build_outcomes` と同じ規約で、短縮名↔長形や
-/// ケース差を吸収する。
+/// The collation key is [`match_key`] (long form, lowercase). It is the same convention as
+/// `build_outcomes`, and absorbs short name ↔ long form and case differences.
 pub(super) fn fold_verdicts(
     raw: &[(PathBuf, PostItemVerdict, u32)],
 ) -> Vec<(PathBuf, PostItemVerdict, u32)> {
     fold_verdicts_keyed(raw).0
 }
 
-/// 畳んだ顛末 1 件 `(出所, 顛末, hr)`。
+/// One folded outcome `(source, outcome, hr)`.
 type FoldedVerdict = (PathBuf, PostItemVerdict, u32);
 
-/// [`fold_verdicts`] の本体。畳んだ列と**同順・同数の照合キー**も返す——キー化は 1 件ごとに
-/// `GetLongPathNameW` を呼ぶので、後段（[`not_arrived_keys`]）が組み直さずに使い回す（#2502）。
+/// The body of [`fold_verdicts`]. It also returns the **collation keys in the same order and
+/// number** as the folded list — keying calls `GetLongPathNameW` for every item, so the later stage
+/// ([`not_arrived_keys`]) reuses them without rebuilding (#2502).
 fn fold_verdicts_keyed(
     raw: &[(PathBuf, PostItemVerdict, u32)],
 ) -> (Vec<FoldedVerdict>, Vec<Vec<u16>>) {
@@ -1073,7 +1189,7 @@ fn fold_verdicts_keyed(
     for (src, verdict, hr) in raw {
         let key = match_key(src);
         match index.get(&key) {
-            // 後から来たイベントで**上書きする**（最後が本当の結末）。
+            // **Overwrite** with the event that arrives later (the last is the real result).
             Some(&at) => order[at] = (src.clone(), *verdict, *hr),
             None => {
                 index.insert(key.clone(), order.len());
@@ -1085,31 +1201,38 @@ fn fold_verdicts_keyed(
     (order, keys)
 }
 
-/// 届かなかった項目に、**投入時トップレベルとの関係**を付ける（#1904）。
+/// Attaches **the relation to the top level at submission** to an item that did not arrive
+/// (#1904).
 ///
-/// ローカルは実パス系なので、包含から導ける——`C:\src\box` を運んで
-/// `C:\src\box\inner\b.txt` が残ったなら `(top_src = C:\src\box, rel_dir = ["box","inner"])`。
-/// 再試行はこの 2 つだけを見て着地点を決める（[`retry_sources`] はパスの算術をしない）。
+/// The local file system uses real paths, so it can be derived from containment — if
+/// `C:\src\box` was carried and `C:\src\box\inner\b.txt` is left, then
+/// `(top_src = C:\src\box, rel_dir = ["box","inner"])`. Retry decides the landing point by looking
+/// at only these two ([`retry_sources`] does no path arithmetic).
 ///
-/// **`rel_dir` の先頭は器が宛先で名乗る名前**（#2246。[`UnfinishedItem::rel_dir`] の規約）。
-/// `box` を別名 `renamed` で運んだなら `["renamed","inner"]`——実名を積むと、再試行が
-/// 別名で作った `宛先\renamed\` ではなく存在しない `宛先\box\` を作ってそこへ落ちる。
+/// **The head of `rel_dir` is the name the container goes by at the destination** (#2246; the
+/// convention of [`UnfinishedItem::rel_dir`]). If `box` was carried under the other name
+/// `renamed`, it is `["renamed","inner"]` — if the real name were queued, the retry would create
+/// and land in a nonexistent `dest\box\` instead of the `dest\renamed\` created under the other
+/// name.
 ///
-/// **ただしシェルが器を別名で作ったなら、その名前が勝つ**（#2257）。無人モードの「両方残す」で
-/// 降りられない衝突（出所フォルダー×宛先ファイル、出所がジャンクション）は
-/// `FOF_RENAMEONCOLLISION` が器ごと `box - コピー` として作る。要求した名前を積むと、再試行が
-/// 宛先のファイルの下を掘ろうとして失敗するか、**利用者の既存の `宛先\box\` へ黙って混ざる**。
-/// 実際の名前は `placements`（捕捉した実宛先）が知っている——[`ShellPlacements::placed_dir`]。
-/// 捕捉が無い器（マージのために降りた・シェルへ渡す前に落ちた）は要求どおりの名前で宛先に
-/// 在るので、従来の [`relative_dir_segments`] で足りる。
+/// **But if the shell created the container under another name, that name wins** (#2257). For a
+/// collision that cannot be descended into under unattended-mode "keep both" (a source folder ×
+/// a destination file, a source that is a junction), `FOF_RENAMEONCOLLISION` creates the whole
+/// container as `box - コピー`. If the requested name were queued, the retry would try to dig
+/// under the destination's file and fail, or **silently mix into the user's existing
+/// `dest\box\`**. The actual name is known by `placements` (the captured actual destinations) —
+/// [`ShellPlacements::placed_dir`]. A container without a capture (descended into for a merge, or
+/// dropped before being handed to the shell) exists at the destination under the requested name,
+/// so the conventional [`relative_dir_segments`] suffices.
 ///
-/// **いちばん深いトップレベル項目に付ける。** 入れ子の選択（`box` と `box\inner` を同時に
-/// 運んだ）では両方が祖先になりうるが、浅いほうに付けると相対階層が深くなり、元の転送とは
-/// 違う場所へ着地する。
+/// **Attach it to the deepest top-level item.** In a nested selection (`box` and `box\inner`
+/// carried together) both can be ancestors, but attaching to the shallower one makes the relative
+/// hierarchy deep, and it would land in a place different from the original transfer.
 ///
-/// どれにも属さない項目は自分自身をトップレベルとして扱う（宛先直下）。実際には起こらない
-/// ——ここへ来る項目はすべて投入した列から降りてきたもの——が、推測で他人の配下へ入れるより
-/// 自分の名前で宛先直下へ置くほうが被害が小さい。
+/// An item that belongs to none is treated as its own top level (directly under the destination).
+/// This does not actually happen — every item that comes here descended from the submitted list —
+/// but placing it directly under the destination under its own name does less harm than putting
+/// it under someone else's items by guesswork.
 ///
 /// [`retry_sources`]:
 ///     crate::presentation::windows::window_state::transfer_report_controller::retry_sources
@@ -1139,17 +1262,19 @@ fn attribute_to_top_level(
     }
 }
 
-/// 投入時のトップレベル項目の列（#1904）と、その照合キー。
+/// The list of top-level items at submission (#1904), and their collation keys.
 ///
-/// **owner は表記でなく同一性で引く**（PR#2259 のレビュー）。シェルから届く行の `src` は
-/// `SIGDN_FILESYSPATH`（長形・実際の大文字小文字）だが、投入時の項目は利用者が渡した表記の
-/// まま（8.3 短縮名や大文字小文字違いがありうる）。文字どおりの包含だけで引くと owner が
-/// 見つからず `from_path` へ落ち、`top_src` が投入した項目と食い違って**再試行が行を捨てる**。
-/// [`build_outcomes`] がこの差を [`match_key`] で吸収しているのと同じ同一性に揃える。
+/// **The owner is looked up by identity, not by spelling** (review of PR#2259). The `src` of a row
+/// that arrives from the shell is `SIGDN_FILESYSPATH` (long form, actual case), but the items at
+/// submission keep the spelling the user passed (8.3 short names and case differences are
+/// possible). Looking up by literal containment alone would fail to find the owner and fall to
+/// `from_path`, `top_src` would disagree with the submitted item, and **the retry would discard
+/// the row**. It is aligned to the same identity as [`build_outcomes`], which absorbs this
+/// difference with [`match_key`].
 struct TopLevels {
     items: Vec<NamedSrc>,
-    /// `items` と同順の照合キー。表記がそろっていれば引かずに済むので、要るときまで作らない
-    /// （1 件ごとに `GetLongPathNameW` を呼ぶ。#2042）。
+    /// The collation keys in the same order as `items`. If the spellings agree they need not be
+    /// looked up, so they are not made until needed (each calls `GetLongPathNameW`; #2042).
     keys: std::cell::OnceCell<Vec<Vec<u16>>>,
 }
 
@@ -1161,19 +1286,21 @@ impl TopLevels {
         }
     }
 
-    /// `src` の owner（**いちばん深い**トップレベル項目）と、`src` が owner の親から数えて
-    /// 何段目か（owner 自身なら 1）。
+    /// The owner of `src` (the **deepest** top-level item), and how many levels `src` is counted
+    /// from the owner's parent (1 for the owner itself).
     ///
-    /// 段数で返すのは、`src` と owner の表記が違っても置き場所を `src` の末尾の名前から
-    /// 組めるようにするため——名前はシェルが報告した長形・実際の綴りのまま残る。
+    /// It returns the number of levels so that even when the spellings of `src` and the owner
+    /// differ, the placement can be built from the trailing names of `src` — the names remain the
+    /// long form and actual spelling the shell reported.
     ///
-    /// **文字どおりに一致した候補があっても、それより深い項目はキーで比べる**（PR#2259 の
-    /// レビュー）。入れ子の選択で `C:\src\box` と `C:\SRC\BOX\inner` を投入し、行が
-    /// `C:\src\box\inner\b.txt` で届くと、文字どおりには浅い `box` しか一致しない。そこで
-    /// 止めると owner が `box` になり、再試行は `dest\inner\` でなく `dest\box\inner\` へ
-    /// 落ちる。より深い項目が 1 つも無ければ（単独の選択はすべてこれ）キーは作らない。
+    /// **Even when there is a candidate that matched literally, deeper items are compared by key**
+    /// (review of PR#2259). If `C:\src\box` and `C:\SRC\BOX\inner` are submitted in a nested
+    /// selection and the row arrives as `C:\src\box\inner\b.txt`, only the shallower `box`
+    /// matches literally. Stopping there would make the owner `box`, and the retry would land in
+    /// `dest\box\inner\` instead of `dest\inner\`. If there is no deeper item at all (every
+    /// single selection), the keys are not made.
     fn owner_of(&self, src: &Path) -> Option<(&NamedSrc, usize)> {
-        // 表記がそろっていれば文字どおりの包含で足りる（システムコール無し）。
+        // If the spellings agree, literal containment suffices (no system call).
         let literal = self
             .items
             .iter()
@@ -1194,8 +1321,9 @@ impl TopLevels {
         self.owner_by_key(src).or(literal)
     }
 
-    /// [`Self::owner_of`] の表記違いを吸収する側。文字どおりに一致する項目もキーで一致する
-    /// （同じ長形へ揃う）ので、ここだけで「いちばん深い」が決まる。
+    /// The side of [`Self::owner_of`] that absorbs spelling differences. An item that matches
+    /// literally also matches by key (they align to the same long form), so "the deepest" is
+    /// decided by this alone.
     fn owner_by_key(&self, src: &Path) -> Option<(&NamedSrc, usize)> {
         const SEP: u16 = b'\\' as u16;
         let keys = self
@@ -1207,7 +1335,8 @@ impl TopLevels {
             .zip(keys)
             .filter_map(|(top, key)| {
                 let rest = src_key.strip_prefix(key.as_slice())?;
-                // `box` が `box2\a.txt` を拾わないよう、区切りの位置でだけ一致とみなす。
+                // Count it as a match only at a separator position, so that `box` does not pick
+                // up `box2\a.txt`.
                 if rest.first().is_some_and(|&c| c != SEP) {
                     return None;
                 }
@@ -1219,7 +1348,7 @@ impl TopLevels {
     }
 }
 
-/// `src` の末尾 `depth` 段の名前（owner の名前から `src` 自身の名前まで）。
+/// The names of the last `depth` levels of `src` (from the owner's name to `src`'s own name).
 fn tail_names(src: &Path, depth: usize) -> Vec<String> {
     let mut names: Vec<String> = src
         .components()
@@ -1231,30 +1360,34 @@ fn tail_names(src: &Path, depth: usize) -> Vec<String> {
     names
 }
 
-/// `src` が転送先で作られるはずのパスを、投入時トップレベル項目から組み立てる（#1348）。
+/// Builds, from the top-level items at submission, the path where `src` should be created at the
+/// transfer destination (#1348).
 ///
-/// # なぜ組む必要があるのか
+/// # Why it needs to be built
 ///
-/// `IFileOperationProgressSink` の Post イベントは常に**転送元**（`src`）しか運ばない
-/// （実測。[`hresult_detail`] の呼び出し元と同じ顛末バッファを見ている）。ところが
-/// `COPYENGINE_E_SHARING_VIOLATION_DEST` / `COPYENGINE_E_ACCESS_DENIED_DEST` が握っている
-/// ロックは**宛先**側にあるため、`src` を Restart Manager へ照会しても何も引っかからない。
-/// 宛先はシェルへ渡す前に決まっている情報（投入時トップレベル項目とその宛先フォルダー）から
-/// 機械的に再構成できるので、ここで組む。
+/// The Post events of `IFileOperationProgressSink` always carry only the **transfer source**
+/// (`src`) (measurement; it looks at the same outcome buffer as the caller of [`hresult_detail`]).
+/// But the lock that `COPYENGINE_E_SHARING_VIOLATION_DEST` / `COPYENGINE_E_ACCESS_DENIED_DEST`
+/// holds is on the **destination** side, so querying the Restart Manager with `src` finds
+/// nothing. The destination can be reconstructed mechanically from information that is decided
+/// before handing over to the shell (the top-level items at submission and their destination
+/// folder), so it is built here.
 ///
-/// [`TopLevels::owner_of`] と同じ同一性判定（表記違いを [`match_key`] で吸収）で owner を
-/// 引き当て、宛先直下での名前（owner が指定名（`copy_name`。[`intended_dest`] と同じ規則）を
-/// 持っていればそれ、無ければ `src` 側（シェルが通知した長形）の**実名**）を `dest_dir` の下へ足し、owner から
-/// `src` までの中間セグメントをそのまま積む。
+/// It finds the owner by the same identity judgment as [`TopLevels::owner_of`] (spelling
+/// differences absorbed by [`match_key`]), adds the name directly under the destination (the
+/// specified name if the owner has one (`copy_name`; the same rule as [`intended_dest`]),
+/// otherwise the **real name** on the `src` side (the long form the shell notified)) under
+/// `dest_dir`, and stacks the intermediate segments from the owner to `src` as they are.
 ///
-/// `src` がどの投入時トップレベル項目にも属さなければ [`None`]（本来起こらないが、起きたときに
-/// 他人の配下を推測で指すよりは何も照会しない側を選ぶ）。
+/// If `src` belongs to no top-level item at submission, [`None`] (this should not happen, but if
+/// it does, not querying anything is chosen over pointing at someone else's items by guesswork).
 fn expected_dest(top_levels: &TopLevels, dest_dir: &Path, src: &Path) -> Option<PathBuf> {
     let (top, depth) = top_levels.owner_of(src)?;
     let mut names = tail_names(src, depth).into_iter();
-    // owner の名前は `src` 側（シェルが通知した長形の実名）から取る。`top.0` は選択時の表記の
-    // ままで、8.3 短縮名（`LONGFI~1.TXT`）や大文字小文字違いがありうる——そこから組むと
-    // シェルが実際に扱う宛先とは別のパスを照会する（PR#2286 のレビュー指摘 P2）。
+    // The owner's name is taken from the `src` side (the real name in the long form the shell
+    // notified). `top.0` keeps the spelling at selection time, which can be an 8.3 short name
+    // (`LONGFI~1.TXT`) or differ in case — building from that would query a path different from
+    // the destination the shell actually handles (review finding P2 of PR#2286).
     let real_top_name = names.next()?;
     let top_name = top.1.clone().unwrap_or(real_top_name);
     let mut dest = dest_dir.join(top_name);
@@ -1264,38 +1397,44 @@ fn expected_dest(top_levels: &TopLevels, dest_dir: &Path, src: &Path) -> Option<
     Some(dest)
 }
 
-/// owner の**親から見た** `src` の置き場所（`src` 自身の名前は含まない）。`depth` は
-/// [`TopLevels::owner_of`] の段数。
+/// The placement of `src` **as seen from the owner's parent** (without `src`'s own name). `depth`
+/// is the number of levels of [`TopLevels::owner_of`].
 ///
-/// owner 自身（`depth == 1`）なら空。`top = C:\src\box`・`src = C:\src\box\inner\b.txt` なら
-/// `["box", "inner"]`——`box` が入るのは、宛先に作られるのが `dest\box\…` だから。
-/// 同じ理由で、`top` を別名（`dest_name`）で運んだなら先頭はその名前になる
-/// （宛先に作られるのは `dest\<別名>\…`。#2246）。
+/// Empty for the owner itself (`depth == 1`). For `top = C:\src\box` and
+/// `src = C:\src\box\inner\b.txt` it is `["box", "inner"]` — `box` is included because what is
+/// created at the destination is `dest\box\…`. For the same reason, if `top` was carried under
+/// another name (`dest_name`), the head is that name (what is created at the destination is
+/// `dest\<alias>\…`; #2246).
 fn relative_dir_segments(src: &Path, depth: usize, dest_name: Option<&str>) -> Vec<String> {
     let mut segments = tail_names(src, depth);
-    // 末尾はその項目自身の名前なので落とす（残すと自分の名前のフォルダーの中へ入る）。
+    // The tail is the item's own name, so drop it (leaving it would put it inside a folder of its
+    // own name).
     segments.pop();
-    // 先頭は `top` 自身の実名。器が宛先で別の名前を名乗っているならそちらへ差し替える。
+    // The head is the real name of `top` itself. If the container goes by a different name at the
+    // destination, replace it with that.
     if let (Some(head), Some(name)) = (segments.first_mut(), dest_name) {
         *head = name.to_string();
     }
     segments
 }
 
-/// シェルが**実際に作った**宛先の索引（#2257）。捕捉（`captured`）の `(出所, 実宛先)` を
-/// 出所で引けるようにしたもの。
+/// An index of the destinations the shell **actually created** (#2257). The `(source, actual
+/// destination)` pairs of the capture (`captured`) made lookable by source.
 ///
-/// 捕捉にはトップレベルだけでなく**配下のイベントも混ざる**（実測）。そのおかげで、トップ
-/// レベルの器に限らず、途中の段でシェルが別名を付けた器（マージした `box` の中の、ジャンクション
-/// の `sub` が `sub - コピー` になった等）も同じ 1 本で拾える。
+/// The capture contains not only the top level but also **the events beneath** (measurement).
+/// Thanks to that, not only the top-level container but also a container to which the shell gave
+/// another name at an intermediate level (a junction `sub` inside a merged `box` becoming
+/// `sub - コピー`, etc.) can be picked up by the same single mechanism.
 struct ShellPlacements<'a> {
-    /// 転送の宛先フォルダー。実宛先をここからの相対セグメントへ直す。
+    /// The transfer's destination folder. The actual destinations are converted into relative
+    /// segments from here.
     dest: &'a Path,
-    /// 出所 → 実宛先。同じ出所が複数あるのは入れ子の選択（`box` と `box\inner` を同時に
-    /// 運ぶと `inner` が `宛先\box\inner` と `宛先\inner` の 2 か所へ写る）。
+    /// Source → actual destination. The same source appears multiple times in a nested selection
+    /// (carrying `box` and `box\inner` together maps `inner` to two places, `dest\box\inner` and
+    /// `dest\inner`).
     by_src: std::collections::HashMap<&'a Path, Vec<&'a Path>>,
-    /// `dest` の照合キー（[`match_key`]）。表記がそろっていれば引かずに済むので、要る
-    /// ときまで作らない（1 回ごとに `GetLongPathNameW` を呼ぶ。#2042）。
+    /// The collation key of `dest` ([`match_key`]). If the spellings agree it need not be looked
+    /// up, so it is not made until needed (each call invokes `GetLongPathNameW`; #2042).
     dest_key: std::cell::OnceCell<Vec<u16>>,
 }
 
@@ -1316,13 +1455,16 @@ impl<'a> ShellPlacements<'a> {
         }
     }
 
-    /// 実宛先 `placed` が宛先フォルダーから `depth` 段下にあるなら、その `depth` 段の名前。
+    /// If the actual destination `placed` is `depth` levels below the destination folder, the names
+    /// of those `depth` levels.
     ///
-    /// **宛先フォルダーとの一致は [`match_key`] で見る。** シェルは長形・実際の大文字小文字で
-    /// 報告するが、`dest` は利用者が渡した表記のまま（8.3 短縮名や大文字小文字違いがありうる。
-    /// `match_key` の doc）。表記どおりの `strip_prefix` では外れて要求名へ倒れ、直したはずの
-    /// 「既存の `宛先\box\` へ混ざる」が黙って戻る（PR のセルフレビュー）。名前そのものは
-    /// `placed` の末尾から採るので、シェルが名乗った綴りのまま残る。
+    /// **A match with the destination folder is checked with [`match_key`].** The shell reports in
+    /// the long form and actual case, but `dest` keeps the spelling the user passed (8.3 short
+    /// names and case differences are possible; the doc of `match_key`). A `strip_prefix` by
+    /// spelling would miss and fall to the requested name, and the "mixes into the existing
+    /// `dest\box\`" that was supposed to be fixed would silently come back (the PR's
+    /// self-review). The name itself is taken from the tail of `placed`, so it remains the
+    /// spelling the shell used.
     fn segments_below_dest(&self, placed: &Path, depth: usize) -> Option<Vec<String>> {
         let mut segments: Vec<String> = placed
             .components()
@@ -1340,30 +1482,37 @@ impl<'a> ShellPlacements<'a> {
         same.then_some(segments)
     }
 
-    /// `top` を器として運んだ `src` の置き場所を、**`src` のいちばん深い捕捉済み祖先**の
-    /// 実宛先から組む（`src` 自身の名前は含まない。[`relative_dir_segments`] と同じ形）。
+    /// Builds the placement of a `src` carried with `top` as its container from the actual
+    /// destination of **the deepest captured ancestor of `src`** (without `src`'s own name; the
+    /// same shape as [`relative_dir_segments`]).
     ///
-    /// `top` の外（`top` より浅い祖先）は見ない——置き場所は `top` を起点に組むのが
-    /// [`UnfinishedItem::rel_dir`] の規約で、浅い祖先の写しは別の器の中の話。
+    /// What lies outside `top` (ancestors shallower than `top`) is not looked at — the convention
+    /// of [`UnfinishedItem::rel_dir`] is that the placement is built starting from `top`, and the
+    /// mapping of a shallower ancestor is a matter inside another container.
     ///
-    /// **深さの合わない写しは採らない。** 改名は名前を変えるだけで段数を変えないので、正しい
-    /// 写しの実宛先は `top` の親から見た出所と同じ段数を持つ。入れ子の選択で `宛先\box\inner`
-    /// と `宛先\inner` が並んだとき、`top = box\inner` の行が採るのは段数 1 の後者だけ。
+    /// **A mapping whose depth does not match is not taken.** A rename changes only the name and
+    /// not the number of levels, so the actual destination of the correct mapping has the same
+    /// number of levels as the source seen from `top`'s parent. When `dest\box\inner` and
+    /// `dest\inner` appear side by side in a nested selection, the row with `top = box\inner`
+    /// takes only the latter, with 1 level.
     ///
-    /// 捕捉した実宛先が宛先フォルダーの下に無いときも採らない（表記の違いは
-    /// [`Self::segments_below_dest`] が吸収する）。どちらも `None` を返し、呼び出し側は
-    /// 要求どおりの名前へ倒す。
+    /// It is also not taken when the captured actual destination is not below the destination
+    /// folder (spelling differences are absorbed by [`Self::segments_below_dest`]). In both cases
+    /// it returns `None`, and the caller falls to the requested name.
     ///
-    /// `depth` は [`TopLevels::owner_of`] の段数。祖先は `src` 側の表記のまま辿る——捕捉の
-    /// 出所もシェルが報告した表記なので、シェルから届いた行とは文字どおりに一致する。
-    /// 表記が揃わないのは実行前に外した行（`unresolved` / 方針どおりのスキップ）だけで、
-    /// その祖先は降りたために**シェルへ渡していない**フォルダーなので、もともと捕捉に無い。
+    /// `depth` is the number of levels of [`TopLevels::owner_of`]. Ancestors are walked in the
+    /// spelling of the `src` side — the source of a capture is also the spelling the shell
+    /// reported, so it matches literally the row that arrived from the shell. The spellings fail
+    /// to agree only for rows removed before execution (`unresolved` / skips according to the
+    /// policy), whose ancestors are folders that were descended into and so **were not handed to
+    /// the shell**, and thus are not in the capture to begin with.
     fn placed_dir(&self, src: &Path, depth: usize) -> Option<Vec<String>> {
         let rel = tail_names(src, depth);
         if rel.len() != depth {
             return None;
         }
-        // 祖先を深いほうから owner まで辿る。`src` 自身は置き場所に関わらないので飛ばす。
+        // Walk the ancestors from the deepest to the owner. `src` itself is skipped because it does
+        // not affect the placement.
         for (depth_from_src, ancestor) in src.ancestors().enumerate().take(depth).skip(1) {
             let depth = depth - depth_from_src;
             let Some(placed) = self.by_src.get(ancestor).and_then(|placed| {
@@ -1375,8 +1524,9 @@ impl<'a> ShellPlacements<'a> {
                 continue;
             };
             let mut segments = placed;
-            // 祖先より下は出所の名前のまま（そこはシェルが改名していない——改名していれば
-            // もっと深い祖先の写しが先に見つかる）。末尾は `src` 自身の名前なので落とす。
+            // Below the ancestor, the source's names are kept (the shell did not rename there — if
+            // it had, the mapping of a deeper ancestor would have been found first). The tail is
+            // `src`'s own name, so drop it.
             segments.extend(rel[depth..rel.len() - 1].iter().cloned());
             return Some(segments);
         }
@@ -1384,40 +1534,47 @@ impl<'a> ShellPlacements<'a> {
     }
 }
 
-/// 使用中コードの失敗で保持者を名指しできたときの i18n キー（#1348）。
+/// The i18n key used when the holders could be named for a failure with an in-use code (#1348).
 ///
-/// テスト側もこの定数越しに比較する——`assert_eq!` の期待値に生のキー文字列を直書きすると
-/// i18n の走査ガード（`i18n_key_expectation_test`）に引っかかる（`fl!` はローダー未初期化の
-/// ときだけキーを返すため、期待値も生成側と同じソースから取る規約）。
+/// The tests also compare through this constant — writing a raw key string directly in the
+/// expected value of `assert_eq!` trips the i18n scanning guard (`i18n_key_expectation_test`)
+/// (`fl!` returns the key only when the loader is uninitialized, so the convention is to take
+/// the expected value from the same source as the producing side).
 pub(crate) const TRANSFER_REPORT_DETAIL_IN_USE_KEY: &str = "transfer-report-detail-in-use";
 
-/// 1 回の転送で Restart Manager へ照会するパスの上限（#1348）。
+/// The upper limit of paths queried to the Restart Manager in one transfer (#1348).
 ///
-/// [`restart_manager::holders_for_failures`] の上限と同じ考え方——一括転送は数百件になり
-/// 得るが、利用者へ見せられるのは一言に収まる数件で、照会自体はプロセス列挙を伴う相応に
-/// 重い呼び出し。ここでは 1 項目につき最大 2 パス（src と想定宛先）照会しうるので、上限は
-/// パスの延べ本数（項目数ではない）で数える。
+/// The same idea as the limit of [`restart_manager::holders_for_failures`] — a bulk transfer can
+/// reach hundreds of items, but what can be shown to the user is a few that fit in a phrase, and
+/// the query itself is a fairly heavy call that involves process enumeration. Here up to 2 paths
+/// (src and the expected destination) can be queried per item, so the limit is counted in the
+/// total number of paths (not the number of items).
 const MAX_LOCK_QUERIES: usize = 10;
 
-/// 畳んだ顛末から、届かなかった項目の列を組む（#1904 / #1348）。
+/// Builds the list of items that did not arrive from the folded outcomes (#1904 / #1348).
 ///
-/// **[`PostItemVerdict::Transferred`] はここで落とす。** sink は運べた項目も顛末バッファへ
-/// 入れる——入れないと `COPYENGINE_S_PENDING`（確認 UI の表示中）が最後のイベントとして
-/// 残り、**運べた項目が理由「不明」で一覧に並ぶ**（PR#1915 の実機検証で発覚）。
-/// 除外は「最後のイベントで確定させた後」でなければ意味を持たない。
+/// **[`PostItemVerdict::Transferred`] is dropped here.** The sink also puts carried items into
+/// the outcome buffer — otherwise `COPYENGINE_S_PENDING` (while the confirmation UI is shown)
+/// would remain as the last event, and **carried items would line up in the list with the reason
+/// "unknown"** (discovered in the in-app verification of PR#1915). The exclusion means something
+/// only "after settling on the last event".
 ///
-/// # 使用中コードは Restart Manager で保持者を名指しする（#1348）
+/// # In-use codes name the holders with the Restart Manager (#1348)
 ///
-/// `hr` が [`restart_manager::is_in_use_code`] に当たる失敗だけ、以下の順で照会先を選ぶ:
+/// Only for failures whose `hr` matches [`restart_manager::is_in_use_code`], the query target is
+/// chosen in the following order:
 ///
-/// - `COPYENGINE_E_*_DEST`（宛先が排他ロック / アクセス拒否）: [`expected_dest`] で組んだ
-///   想定宛先**だけ**。Post イベントは `src` しか運ばないが、握られているのは宛先側。
-/// - `COPYENGINE_E_*_SRC`（転送元が排他ロック / アクセス拒否）: `src` だけ。
-/// - それ以外（Win32 生コード 32/33/5 とその HRESULT 形）: どちらが握っているか分からない
-///   ので `src` → 想定宛先の順に照会し、最初に保持者が取れたほうを採る。
+/// - `COPYENGINE_E_*_DEST` (the destination is exclusively locked / access denied): **only** the
+///   expected destination built with [`expected_dest`]. The Post event carries only `src`, but
+///   what is held is on the destination side.
+/// - `COPYENGINE_E_*_SRC` (the transfer source is exclusively locked / access denied): only `src`.
+/// - Anything else (raw Win32 codes 32/33/5 and their HRESULT forms): it is unknown which side
+///   holds it, so query `src` and then the expected destination in that order, and take the one
+///   for which the holders could be obtained first.
 ///
-/// 保持者が 1 件も取れなければ（照会失敗・対応コードでない・owner を特定できない・誰も
-/// 掴んでいない）従来どおり [`FailureDetail::Raw`]（生の HRESULT 文言）へ落ちる。
+/// If not a single holder could be obtained (the query failed, the code is not applicable, the
+/// owner cannot be identified, nobody holds it), it falls to [`FailureDetail::Raw`] (the raw
+/// HRESULT wording) as before.
 fn unfinished_from_verdicts(
     folded: &[(PathBuf, PostItemVerdict, u32)],
     top_levels: &TopLevels,
@@ -1453,7 +1610,7 @@ fn unfinished_from_verdicts(
                         Vec::new()
                     };
                     let detail = if holders.is_empty() {
-                        // OS が名乗った文言はそのまま出す（訳せない）。
+                        // The wording the OS used is shown as it is (it cannot be translated).
                         FailureDetail::Raw(hresult_detail(*hr))
                     } else {
                         FailureDetail::Localized {
@@ -1470,8 +1627,8 @@ fn unfinished_from_verdicts(
                     };
                     UnfinishedKind::Failed { detail }
                 }
-                // 保留のまま結末が来なかった項目。**「運べた」へ倒さない**——
-                // 在ること≠届くこと（#1659 と同じ規約）。
+                // An item for which no result arrived and that stays pending. **Do not fall to
+                // "carried"** — existing ≠ arriving (the same convention as #1659).
                 PostItemVerdict::Pending => UnfinishedKind::Unknown,
             };
             Some(UnfinishedItem::from_path(src.clone(), kind))
@@ -1479,11 +1636,13 @@ fn unfinished_from_verdicts(
         .collect()
 }
 
-/// `candidates` を順に Restart Manager へ照会し、最初に保持者が取れたものを返す。
+/// Queries `candidates` to the Restart Manager in order, and returns the first for which the
+/// holders could be obtained.
 ///
-/// `queries_left` は呼び出し元が持つ残り照会回数（[`MAX_LOCK_QUERIES`]）で、1 パス照会する
-/// たびに減らす。尽きたら以降は照会せず空を返す——複数の失敗項目にまたがる上限なので、
-/// 呼び出し元が同じカウンタを使い回す。
+/// `queries_left` is the remaining number of queries held by the caller ([`MAX_LOCK_QUERIES`]),
+/// decremented each time one path is queried. When it runs out, nothing is queried from then on
+/// and an empty list is returned — it is a limit that spans several failed items, so the caller
+/// reuses the same counter.
 fn query_lock_holders(
     queries_left: &mut usize,
     candidates: &[PathBuf],
@@ -1501,31 +1660,37 @@ fn query_lock_holders(
     Vec::new()
 }
 
-/// `PerformOperations` が成功したのに中断の印だけが立っていたとき、それをどう報告するか
-/// （#578 / #1904）。
+/// How to report the case where `PerformOperations` succeeded but only the abort mark was raised
+/// (#578 / #1904).
 ///
-/// # 2 つの要求がぶつかる場所
+/// # Where two requirements collide
 ///
-/// - #578: **説明の付かない中断を成功にしてはいけない**。成功扱いで履歴へ積むと、直後の
-///   取り消しが一つ前の無関係な操作を取り消す。
-/// - #1904: **説明の付く中断まで失敗にしてはいけない**。項目が 1 件スキップ / 失敗しただけでも
-///   中断の印は立つので、一律キャンセル扱いにすると**利用者が自分で「スキップ」を選んだ転送
-///   まで「キャンセルされました」になる**（実測）。
+/// - #578: **an unexplained abort must not be made a success**. If it were recorded in the
+///   history as a success, the Undo right after would undo the unrelated operation
+///   before it.
+/// - #1904: **even an explainable abort must not be made a failure**. The abort mark is raised
+///   even when just one item is skipped / failed, so treating it uniformly as a cancel makes
+///   **even a transfer in which the user themselves chose [Skip] become "Operation cancelled."**
+///   (measurement).
 ///
-/// そこで「中断を説明できる顛末が項目側に在るか」で分ける:
+/// So it is divided by "is there, on the item side, an outcome that can explain the abort":
 ///
-/// 1. 項目に `COPYENGINE_E_USER_CANCELLED` が届いている → **利用者のキャンセル**（最も強い証拠）
-/// 2. 顛末が 1 件も無い → **誰も中断を説明していない**。#578 の保護をそのまま残す
-/// 3. スキップ / 失敗が在る → それが中断の理由。ここでは `None` を返し、失敗のぶんは
-///    呼び出し側が `ItemsNotTransferred` で名指しし、スキップのぶんは成功のまま一覧へ載せる
+/// 1. `COPYENGINE_E_USER_CANCELLED` arrived for an item → **the user's cancel** (the strongest
+///    evidence)
+/// 2. There is no outcome at all → **nobody explains the abort**. The protection of #578 is left
+///    as it is
+/// 3. There is a skip / failure → that is the reason for the abort. Here `None` is returned; the
+///    caller names the failures with `ItemsNotTransferred`, and the skips are put into the list
+///    while staying a success
 ///
-/// # 2 を残すのはなぜか
+/// # Why 2 is kept
 ///
-/// 実測できた 2 つのキャンセル経路（エラー UI・上書き確認）は**どちらも
-/// `PerformOperations` が `Err` を返す**ので、本来この関数は通らない。それでも
-/// 「顛末が空なら中断＝キャンセル」を残すのは、#578 が「S_OK でも中断しうる」と書いている
-/// 以上、こちらが測れていない経路が在ると考えるべきだから——**測っていないものを
-/// 「起きない」とは言わない**。安全側は「成功と言い切らない」ほう。
+/// The two cancel routes we could measure (the error UI and the overwrite confirmation) **both
+/// make `PerformOperations` return `Err`**, so this function should not be reached. Even so,
+/// "no outcomes means abort = cancel" is kept because, as long as #578 writes that "it can abort
+/// even with S_OK", we should assume there are routes we have not measured — **do not say
+/// something "does not happen" when it has not been measured**. The safe side is to not declare
+/// success.
 fn abort_verdict(
     aborted_without_error: bool,
     folded: &[(PathBuf, PostItemVerdict, u32)],
@@ -1542,12 +1707,13 @@ fn abort_verdict(
     (cancelled || !explained).then_some(AppError::OperationCancelled)
 }
 
-/// 失敗の HRESULT を利用者に見せられる短い綴りへ落とす（#1904）。
+/// Reduces a failure HRESULT to a short spelling that can be shown to the user (#1904).
 ///
-/// OS が文言を持つコードはそれを使う。`COPYENGINE_E_*` のように文言を持たないものは
-/// **生の HRESULT を隠さず出す**——「原因不明」とだけ書くより、検索できる値が残るほうがよい
-/// （#1673 で生 HRESULT がそのままモーダルに出た件とは向きが違う。あちらは Win32 コードの
-/// 取り出しを誤って**説明できたはずの原因**を捨てていた）。
+/// For codes to which the OS gives wording, that is used. For those without wording, like
+/// `COPYENGINE_E_*`, **the raw HRESULT is shown rather than hidden** — leaving a searchable value
+/// is better than writing only "cause unknown" (this is the opposite direction from the case in
+/// #1673 where the raw HRESULT appeared as is in a modal; there, extracting the Win32 code was
+/// done wrongly and **a cause that could have been explained** was discarded).
 fn hresult_detail(hr: u32) -> String {
     let message = windows::core::Error::from_hresult(windows::core::HRESULT(hr as i32))
         .message()
@@ -1560,17 +1726,18 @@ fn hresult_detail(hr: u32) -> String {
     }
 }
 
-/// `intended`（実行前スナップショット）と `captured`（全 Post イベントの src・実宛先）から
-/// トップレベル項目ごとの `TransferDest` を組む。
+/// Builds the `TransferDest` per top-level item from `intended` (the pre-execution snapshot) and
+/// `captured` (the src and actual destination of all Post events).
 ///
-/// 照合は `match_key`（長形・小文字）で行い、短縮名↔長形やケース差を吸収する。配下項目は
-/// どの intended の `src_key` とも一致しないため自然に除外される。上書き判定 = 事前存在あり
-/// かつ 実宛先が想定宛先と一致（自動リネーム時は別パスのため上書きではない）。`captured` の
-/// キー化以外は純粋ロジック。
+/// The check is done with `match_key` (long form, lowercase), absorbing short name ↔ long form and
+/// case differences. Items beneath are naturally excluded because they match no intended
+/// `src_key`. Overwrite judgment = it pre-existed and the actual destination matches the expected
+/// destination (on an automatic rename it is a different path, so it is not an overwrite). Apart
+/// from keying `captured`, it is pure logic.
 ///
-/// 捕捉漏れの扱いは呼び出し側が決める（[`Uncaptured`]）。
+/// The handling of a missed capture is decided by the caller ([`Uncaptured`]).
 ///
-/// 索引を 1 回組んでから引く（#2042）——[`build_outcomes_keyed`] を見よ。
+/// The index is built once and then looked up (#2042) — see [`build_outcomes_keyed`].
 fn build_outcomes(
     intended: Vec<IntendedItem>,
     captured: &[(PathBuf, PathBuf)],
@@ -1579,8 +1746,8 @@ fn build_outcomes(
     build_outcomes_keyed(intended, captured, uncaptured, match_key).0
 }
 
-/// [`build_outcomes`] の本体。`key` を引数に取るのは、索引化が効いていることを
-/// キー化の呼び出し回数で数えるテストのため（#2042）。
+/// The body of [`build_outcomes`]. `key` is taken as an argument for the test that counts the
+/// number of keying calls to show that the indexing is effective (#2042).
 fn build_outcomes_keyed(
     intended: Vec<IntendedItem>,
     captured: &[(PathBuf, PathBuf)],
@@ -1588,8 +1755,9 @@ fn build_outcomes_keyed(
     key: impl Fn(&Path) -> Vec<u16>,
 ) -> (Vec<TransferDest>, Vec<PathBuf>) {
     let index = index_by_key(captured.iter().map(|(s, d)| (s.as_path(), d)), &key);
-    // 捕捉漏れを「運べた」と推定した項目の出所。推定の規則はこの 1 か所だけ——呼び出し側が
-    // 同じ判定を写さず、ここから受け取る（#1387。検証できない項目を「未検証」で報せる材料）。
+    // The sources of items inferred as "carried" because of a missed capture. The inference rule is
+    // in this one place only — the caller does not copy the same judgment but receives it from
+    // here (#1387; the material for reporting items that cannot be verified as "not verified").
     let mut assumed: Vec<PathBuf> = Vec::new();
     let dests = intended
         .into_iter()
@@ -1620,14 +1788,17 @@ fn build_outcomes_keyed(
     (dests, assumed)
 }
 
-/// 畳んだ顛末のうち、**最後のイベントが「運べた」でない**項目のキー（#2502）。
+/// The keys of the items, among the folded outcomes, whose **last event is not "carried"**
+/// (#2502).
 ///
-/// スキップ（エラー UI の［スキップ］・`FOFX_KEEPNEWERFILE`）は成功で返るので、成功時の推定
-/// （[`Uncaptured::AssumeTransferred`]）の対象になる。そこから外すための材料。保留のまま結末が
-/// 来なかった項目（`Pending`）も外す——在ること≠届くこと（[`unfinished_from_verdicts`] と同じ規約）。
+/// A skip ([Skip] of the error UI, `FOFX_KEEPNEWERFILE`) returns as a success, so it becomes a
+/// target of the inference on success ([`Uncaptured::AssumeTransferred`]). This is the material
+/// for removing them from it. Items that stayed pending with no result (`Pending`) are removed
+/// too — existing ≠ arriving (the same convention as [`unfinished_from_verdicts`]).
 ///
-/// `keys` は `folded` と同順・同数の照合キー（[`fold_verdicts_keyed`]）。ここでキー化し直さない
-/// ——900 件スキップした転送で `GetLongPathNameW` の往復が倍になる。
+/// `keys` are the collation keys in the same order and number as `folded`
+/// ([`fold_verdicts_keyed`]). They are not keyed again here — in a transfer that skipped 900 items
+/// the round trips of `GetLongPathNameW` would double.
 fn not_arrived_keys(
     folded: &[(PathBuf, PostItemVerdict, u32)],
     keys: &[Vec<u16>],
@@ -1640,41 +1811,50 @@ fn not_arrived_keys(
         .collect()
 }
 
-/// 捕捉できなかったトップレベル項目をどう扱うか（#560 / #1720）。
+/// How to treat top-level items that could not be captured (#560 / #1720).
 ///
-/// 転送そのものは成功したのに Post イベントを取り逃がすことがある（`ProgressSink` は
-/// シェルからの通知に依存する）。**成功したと分かっているとき**は取りこぼしを「転送された」側に
-/// 倒し、上書き扱い＝非可逆にして安全側へ寄せる。一方**失敗したとき**は「転送されていない」ほうが
-/// 実態に近い——`queue` できなかった項目がそのまま捕捉漏れとして現れるので、転送された扱いに
-/// すると存在しない宛先を Undo の対象に載せることになる。
+/// A transfer itself may succeed and yet miss a Post event (`ProgressSink` depends on
+/// notifications from the shell). **When it is known to have succeeded**, a miss is made to fall
+/// to the "transferred" side, treated as an overwrite = irreversible, leaning to the safe side.
+/// On the other hand, **on failure**, "not transferred" is closer to the reality — an item that
+/// could not be queued shows up as a missed capture as it is, so treating it as transferred would
+/// put a nonexistent destination into the target of Undo.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Uncaptured<'a> {
-    /// 転送されたものとして扱う（実宛先は想定宛先・上書き扱い）。成功時。
+    /// Treat as transferred (the actual destination is the expected destination, treated as an
+    /// overwrite). On success.
     ///
-    /// **推定するのは何も名乗らなかった項目だけ**（#2502）。持っているキー（[`not_arrived_keys`]）
-    /// の項目はシェルが「届かなかった」と名乗っているので落とす。スキップは成功で返るため、
-    /// ここで推定に巻き込むと、移動の Undo / Redo で［スキップ］した項目が「運べた」として
-    /// 実績に載り、記録ごと向こう側のスタックへ移って次の操作で破棄された。
+    /// **Only items that declared nothing are inferred** (#2502). Items with the keys held
+    /// ([`not_arrived_keys`]) are dropped because the shell declared that they "did not arrive".
+    /// A skip returns as a success, so if it were dragged into the inference here, an item that
+    /// was [Skip]ped in the Undo / Redo of a move would be put into the results as "carried", and
+    /// the record would move to the stack on the other side and be discarded on the next
+    /// operation.
     AssumeTransferred(&'a std::collections::HashSet<Vec<u16>>),
-    /// 実績から落とす。失敗時。
+    /// Drop from the results. On failure.
     ///
-    /// キャンセルはここへ来る**最悪の形**（#2038）——未転送の (n−k) 件は索引に無く、旧実装の
-    /// `find` では 1 件ごとに captured k 件を**全部**走査した。6000 件中 329 件で止めた転送で、
-    /// 転送は即止まったのに完了通知が 552 秒後（`match_key` の syscall 約 190 万回）。
+    /// A cancel is **the worst shape** that comes here (#2038) — the untransferred (n−k) items are
+    /// not in the index, and the old implementation's `find` scanned **all** k captured items for
+    /// each one. In a transfer stopped at 329 of 6000 items, the transfer stopped immediately but
+    /// the completion notification came 552 seconds later (about 1.9 million `match_key`
+    /// syscalls).
     Drop,
 }
 
-/// 複製に渡すシェルのフラグ——**owner ウィンドウを持たない呼び出しだけ `FOF_SILENT`**（#1922）。
+/// The shell flags passed to a duplicate — **`FOF_SILENT` only for calls without an owner
+/// window** (#1922).
 ///
-/// owner がある＝アプリの窓から出た複製では `FOF_SILENT` を付けない（#1021 の設計判断。
-/// [`duplicate_item`] の doc を見よ）。付けないままだと、owner を持たないヘッドレス呼び出し
-/// ——実シェルまで通す複製のテスト——でもシェルの進捗集約（class `OperationStatusWindow`）が
-/// 作られ、**テストプロセス自身が「N 件の実行中のアクション」を表示する**（実測: 複製の
-/// テストを 5 回回すと 5 個）。
+/// For a duplicate that has an owner = comes from the app's window, `FOF_SILENT` is not set (the
+/// design decision of #1021; see the doc of [`duplicate_item`]). If left unset, even a headless
+/// call without an owner — a duplicate test that goes all the way to the real shell — creates the
+/// shell's progress aggregation (class `OperationStatusWindow`), and **the test process itself
+/// displays `N 件の実行中のアクション`** ("N actions in progress") (measurement: running the
+/// duplicate test 5 times gives 5 of them).
 ///
-/// 判定が `owner: Option<isize>` の `is_none()` ではなく **HWND が null か**なのは、
-/// 直下の `SetOwnerWindow` の出し分けと同じ材料を使うため。`Some(0)` で来る呼び出しも
-/// 「owner が無い」であり、2 つの判定が食い違う形にしない。
+/// The judgment is **whether the HWND is null** rather than `is_none()` of `owner: Option<isize>`
+/// because it uses the same material as the branching of `SetOwnerWindow` right below. A call that
+/// arrives as `Some(0)` also means "there is no owner", and the two judgments are not made to
+/// disagree.
 fn duplicate_flags(owner_hwnd: HWND) -> FILEOPERATION_FLAGS {
     if owner_hwnd.0.is_null() {
         FOF_ALLOWUNDO | FOF_SILENT
@@ -1683,54 +1863,65 @@ fn duplicate_flags(owner_hwnd: HWND) -> FILEOPERATION_FLAGS {
     }
 }
 
-/// 単一項目を同じ親フォルダーへ別名でコピーする（複製）。
+/// Copies a single item under another name into the same parent folder (duplicate).
 ///
-/// copy/move と違い、**owner を持つ呼び出しでは `FOF_SILENT` を付けない**（#1021。判定は
-/// [`duplicate_flags`]）。この関数が `Advise` する [`ProgressSink`] は**中止の旗だけを見る**
-/// （進捗コールバック無し）ので、シェルからの通知はここで止まり、上の `DuplicateJob` へ
-/// バイト進捗が届くことはない。自前の進捗ダイアログを出す材料は `DuplicateJob` が項目ごとに
-/// 出す件数の進捗だけで、1 件の複製では表示条件（`processed_items > 0`）に届かず生成されない
-/// （`docs/dev/specs/ui/dialogs/progress.md`）。だからここでシェル進捗まで消すと、大きな
-/// ファイルの複製中に進捗表示が無くなる。owner を持たない呼び出し（テスト）だけは抑止する
-/// ——そちらに見せる相手は居ない（#1922）。
+/// Unlike copy/move, **`FOF_SILENT` is not set for a call that has an owner** (#1021; the
+/// judgment is [`duplicate_flags`]). The [`ProgressSink`] this function `Advise`s **looks only at
+/// the abort flag** (no progress callback), so notifications from the shell stop here and byte
+/// progress never reaches the `DuplicateJob` above. The only material for showing the app's own
+/// progress dialog is the item-count progress that `DuplicateJob` emits per item, and for a
+/// duplicate of one item it does not reach the display condition (`processed_items > 0`) and the
+/// dialog is not created (`docs/dev/specs/ui/dialogs/progress.md`). So if the shell's progress
+/// were also erased here, the progress display would be gone during the duplicate of a large
+/// file. Only a call without an owner (tests) suppresses it — there is nobody to show it to
+/// (#1922).
 ///
-/// # 中止はシェルの窓とアプリの「中止」の 2 口、合流点は `PerformOperations` の中断（#2066）
+/// # Abort has two entrances, the shell's window and the app's "abort", and the merge point is the abort of `PerformOperations` (#2066)
 ///
-/// `cancellation_token` は `DuplicateJob` が `JobContext` の旗をそのまま渡す。旗が立つと sink の
-/// 各コールバック（[`ProgressSink::check_cancel`]）が `ERROR_CANCELLED` を返し、シェルが操作を
-/// 中断する。以前は sink を `Advise` していなかったので、ジョブ一覧の「ジョブを中止」は
-/// **項目の間でしか効かず**、利用者が選ぶのは大抵 1 件なので 2 GB のファイルも 20000 件の
-/// フォルダーも完走した（#2020 の実機検証）。シェルの窓の「キャンセル」はそれ以前から
-/// 効いていて、どちらも `PerformOperations` の結末に集まる。
+/// `cancellation_token` is the flag of `JobContext`, passed as it is by `DuplicateJob`. When the
+/// flag is raised, each callback of the sink ([`ProgressSink::check_cancel`]) returns
+/// `ERROR_CANCELLED`, and the shell aborts the operation. Previously the sink was not
+/// `Advise`d, so "Cancel Job" in the job list **worked only between items**, and since the user
+/// usually chooses a single item, even a 2 GB file and a folder of 20000 items ran to completion
+/// (in-app verification of #2020). The [Cancel] of the shell's window had worked before that, and
+/// both gather at the result of `PerformOperations`.
 ///
-/// 結末の読み方は [`transfer_items`] と同じ 2 段。`Err` はコードで
-/// [`win32_error_codes::is_cancelled`]、`Ok` でも `GetAnyOperationsAborted()` が真なら
-/// **成功とは言わない**（#578）。1 件の操作なので、#1904 が転送で分けた「スキップで説明の付く
-/// 中断」は起きない。
+/// The way of reading the result is the same two stages as [`transfer_items`]. For `Err`, use the
+/// code with [`win32_error_codes::is_cancelled`]; even for `Ok`, if `GetAnyOperationsAborted()`
+/// is true, **it is not called a success** (#578). It is an operation of one item, so the "abort
+/// explainable by a skip" that #1904 separated for transfers does not occur.
 ///
-/// # 戻り値の `.0`——**一時名**で自分の生成物だけを返す（PR#2067 レビュー P1）
+/// # The `.0` of the return value — returns only its own created item by a **temporary name** (review P1 of PR#2067)
 ///
-/// フォルダーの複製を途中で止めると、シェルは運び終えた子を消さない（実測: 20000 件中 89 件が
-/// 残った。ファイル 1 件なら部分ファイルは消される）。残った宛先を実績に載せないと、履歴が
-/// 積まれず次の `Z` が 1 つ前の無関係な操作を取り消す。ただし**他人の項目を返してはならない**
-/// （Undo がそれをごみ箱へ送る）。シェルは中止したトップレベルの `PostCopyItem` を成功として
-/// 通知しないので、捕捉で宛先の実体を引くこともできない。
+/// If the duplicate of a folder is stopped midway, the shell does not delete the children it has
+/// finished carrying (measurement: 89 of 20000 items remained. For a single file, the partial
+/// file is deleted). Unless the remaining destination is put into the results, no history is
+/// recorded and the next `Z` undoes the unrelated operation before it. But **it must not return
+/// someone else's item** (Undo would send it to the Recycle Bin). The shell does not notify the
+/// `PostCopyItem` of an aborted top level as a success, so the entity of the destination cannot be
+/// found by the capture either.
 ///
-/// そこで**この呼び出しに固有の一時名**（[`duplicate_temp_name`]）でコピーさせ、成功したら
-/// 置換なしの `MoveFileExW`（[`rename_no_replace`]）で本来の名前へ改名する。一時名の下に在る
-/// ものは何であれこの操作が作ったものなので、中止・失敗で残った部分生成物は所有権を問わずに
-/// 返せる（[`settle_partial`]。本来の名前が空いていればそこへ寄せ、空いていなければ一時名の
-/// まま返す）。「呼ぶ前後で宛先が在るか」を比べる形は採らない——名前入力ダイアログは既存名を
-/// 弾かないので、利用者が既存名を打ってシェルの上書き確認で「置き換える」を選ぶと前から在った
-/// 項目を生成物として記録し、他プロセスが同じ名前を同時に作る窓でも他人の物を掴む。
+/// So the copy is made under a **temporary name unique to this call** ([`duplicate_temp_name`]),
+/// and on success it is renamed to the real name with a non-replacing `MoveFileExW`
+/// ([`rename_no_replace`]). Whatever exists under the temporary name was created by this
+/// operation, so a partial product left by an abort or a failure can be returned regardless of
+/// ownership ([`settle_partial`]; if the real name is free it is moved there, and if not it is
+/// returned under the temporary name). A form that compares "whether the destination exists
+/// before and after the call" is not adopted — the name input dialog does not reject existing
+/// names, so if the user types an existing name and chooses "Replace" in the shell's overwrite
+/// confirmation, the item that was there before would be recorded as a created item, and in the
+/// window where another process creates the same name at the same time, someone else's item would
+/// be grabbed too.
 ///
-/// **呼ぶ前から宛先が在れば [`AppError::AlreadyExists`] で返し、シェルを呼ばない。** 複製は
-/// 一意名を解決してから呼ぶ操作で、上書きは契約に無い（S3 / WebDAV / Graph の複製も既存名を
-/// 拒む）。この検査と一時名の間に他プロセスが本来の名前を取っても、コピーは一時名へ着地して
-/// 改名だけが `AlreadyExists` で失敗し、完成した複製は一時名のまま `.0` で返る（利用者が名前を
-/// 直せる。上書きは起きない）。
+/// **If the destination already exists before the call, it returns [`AppError::AlreadyExists`]
+/// and does not call the shell.** A duplicate is an operation called after resolving a unique
+/// name, and overwriting is not in the contract (the duplicates of S3 / WebDAV / Graph also
+/// reject existing names). Even if another process takes the real name between this check and the
+/// temporary name, the copy lands under the temporary name, only the rename fails with
+/// `AlreadyExists`, and the completed duplicate is returned in `.0` under the temporary name (the
+/// user can fix the name. No overwrite occurs).
 ///
-/// 費用: シェルの進行状況窓には一時名（`名前.nfdup-…`）が出る。
+/// Cost: the shell's progress window shows the temporary name (`name.nfdup-…`).
 ///
 /// [`ProgressSink::check_cancel`]: crate::infrastructure::local_filesystem::progress_sink::ProgressSink
 pub fn duplicate_item(
@@ -1743,10 +1934,12 @@ pub fn duplicate_item(
         return (None, Err(e));
     }
     let src = crate::domain::virtual_path::normalize_path_buf(src);
-    // 複製も [`transfer_items`] と同じシェル解決を通るので、末尾ピリオド / スペースの名前を
-    // 渡すと**隣の項目を複製する**（実測 2026-08-16: `dot.` の複製が `Ok` を返し、できた
-    // ファイルの中身は隣の `dot` のものだった。エラーにならないぶん転送より気付けない）。
-    // 名前の形で分かるのでシェルへ渡す前に返す（#1720）。
+    // A duplicate also goes through the same shell resolution as [`transfer_items`], so passing a
+    // name with a trailing period / space **duplicates the neighboring item** (measurement
+    // 2026-08-16: the duplicate of `dot.` returned `Ok`, and the contents of the resulting file
+    // were those of the neighbor `dot`. Since it is not an error, it is harder to notice than a
+    // transfer). It can be told from the form of the name, so it is returned before handing over
+    // to the shell (#1720).
     if win32_path::has_shell_unaddressable_component(&src) {
         return (
             None,
@@ -1772,9 +1965,10 @@ pub fn duplicate_item(
             return (None, Err(AppError::Io(e.into())));
         }
 
-        // 中止の旗だけを見る sink（#2066）。進捗コールバックを渡さないので、シェルの通知は
-        // ここで止まり、自前の進捗ダイアログの生成条件（進捗通知）には触れない。
-        // `Advise` の失敗（cookie 0）は無視する——旗が届かないだけで複製そのものは成立する。
+        // A sink that looks only at the abort flag (#2066). No progress callback is passed, so the
+        // shell's notifications stop here and do not touch the creation condition of the app's own
+        // progress dialog (the progress notification). A failure of `Advise` (cookie 0) is ignored
+        // — only the flag fails to reach, and the duplicate itself still works.
         let cancel_ptr = cancellation_token.map(|t| t as *const _);
         let sink: IFileOperationProgressSink = ProgressSink::new(cancel_ptr, None).into();
         let cookie = file_op.Advise(&sink).unwrap_or(0);
@@ -1800,18 +1994,21 @@ pub fn duplicate_item(
                 Ok(item) => item,
                 Err(e) => return (None, Err(AppError::Io(e.into()))),
             };
-        // 複製は上書きしない（doc の節）。在るなら他 FS と同じ `AlreadyExists` で、シェルは呼ばない。
+        // A duplicate does not overwrite (the section of the doc). If one exists, `AlreadyExists`
+        // as with other file systems, and the shell is not called.
         let dest = parent_path.join(new_name);
         if dest.exists() {
             return (None, Err(AppError::AlreadyExists(new_name.to_string())));
         }
-        // シェルには一時名で作らせ、成功後に本来の名前へ改名する（doc の節）。
+        // Let the shell create it under a temporary name, and rename to the real name after
+        // success (the section of the doc).
         let temp_name = duplicate_temp_name(new_name);
         let temp_path = parent_path.join(&temp_name);
         let temp_name_wide: Vec<u16> = temp_name.encode_utf16().chain(std::iter::once(0)).collect();
 
-        // queue の失敗を捨てない（#1720）。捨てると空の `PerformOperations()` が返す
-        // `E_UNEXPECTED`＝「致命的なエラーです。」だけが出て、理由が利用者に伝わらない。
+        // Do not discard a queue failure (#1720). If discarded, only the `E_UNEXPECTED` =
+        // "Catastrophic failure" (the Japanese OS message `致命的なエラーです。`) that an empty
+        // `PerformOperations()` returns appears, and the reason does not reach the user.
         if let Err(e) = file_op.CopyItem(
             &src_item,
             &parent_item,
@@ -1833,7 +2030,8 @@ pub fn duplicate_item(
                     Some(AppError::Io(e.into()))
                 }
             }
-            // `S_OK` でも中断の印が立っていれば成功と言わない（#578。読み方は doc）。
+            // Even with `S_OK`, if the abort mark is raised it is not called a success (#578; the
+            // way of reading is in the doc).
             Ok(()) => file_op
                 .GetAnyOperationsAborted()
                 .map(|b| b.as_bool())
@@ -1844,24 +2042,30 @@ pub fn duplicate_item(
             Some(e) => (settle_partial(&temp_path, &dest), Err(e)),
             None => match finish_duplicate_rename(&temp_path, &dest, owner_hwnd) {
                 Ok(()) => (Some(dest), Ok(())),
-                // 完成した複製は一時名のまま残っている。実績としては返す（Undo で戻せる）。
+                // The completed duplicate remains under the temporary name. It is still returned as
+                // a result (it can be reverted with Undo).
                 Err(e) => (Some(temp_path), Err(e)),
             },
         }
     }
 }
 
-/// 複製がシェルに作らせる**この呼び出しに固有の一時名**（[`duplicate_item`] の doc）。
+/// The **temporary name unique to this call** that a duplicate has the shell create (the doc of
+/// [`duplicate_item`]).
 ///
-/// 本来の名前を先頭に置くのは、進行状況窓や途中で残った項目を見た利用者が何の複製か分かる
-/// ように。プロセス id と時刻で修飾し、同じ名前の複製が並行しても衝突しない。末尾が英数字なので
-/// [`validation::validate_new_file_name`] を通った `new_name` に足しても異常名にはならない。
+/// The real name is placed at the head so that a user who sees the progress window or an item
+/// left midway can tell what it is a duplicate of. It is qualified with the process id and the
+/// time, so duplicates of the same name running in parallel do not collide. The tail is
+/// alphanumeric, so adding it to a `new_name` that passed [`validation::validate_new_file_name`]
+/// does not make an abnormal name.
 ///
-/// **成分の上限（[`MAX_NAME_UTF16_UNITS`] = 255）に収める**（PR#2067 レビュー P2）。
-/// `validate_new_file_name` は長さを見ないので、255 単位ぎりぎりの有効な名前に接尾辞を足すと
-/// 一時名だけが上限を超えて `CopyItem` が拒み、**従来は複製できた名前が複製できなくなる**。
-/// 元名の側を UTF-16 単位で切り詰め、識別用の接尾辞は必ず残す。切る位置がサロゲート対の間なら
-/// 上位サロゲートも落とす——未対のサロゲートを作ると `String` に戻せない。
+/// **It is made to fit within the component limit ([`MAX_NAME_UTF16_UNITS`] = 255)** (review P2
+/// of PR#2067). `validate_new_file_name` does not look at the length, so adding the suffix to a
+/// valid name of exactly 255 units would make only the temporary name exceed the limit and
+/// `CopyItem` would refuse it, so **a name that could be duplicated before would no longer be
+/// duplicable**. The original name side is truncated in UTF-16 units, and the identifying suffix
+/// is always kept. If the cut position falls between a surrogate pair, the high surrogate is also
+/// dropped — creating an unpaired surrogate cannot be turned back into a `String`.
 ///
 /// [`MAX_NAME_UTF16_UNITS`]: crate::domain::file_name::MAX_NAME_UTF16_UNITS
 fn duplicate_temp_name(new_name: &str) -> String {
@@ -1875,37 +2079,43 @@ fn duplicate_temp_name(new_name: &str) -> String {
     if matches!(stem.last(), Some(u) if (0xD800..=0xDBFF).contains(u)) {
         stem.pop();
     }
-    let mut name = String::from_utf16(&stem).expect("UTF-16 境界で切っている");
+    let mut name = String::from_utf16(&stem).expect("cut at a UTF-16 boundary");
     name.push_str(&suffix);
     name
 }
 
-/// 複製の仕上げの改名（一時名 → 本来の名前）。
+/// The finishing rename of a duplicate (temporary name → real name).
 ///
-/// 通常は [`rename_no_replace`]。**アクセス拒否のときだけシェルの `RenameItem` でやり直す**
-/// （#1450）。管理者だけが書ける場所では、シェルのコピーは利用者の同意（UAC）で昇格して
-/// 一時名まで作れるが、続く `MoveFileExW` はこのプロセスの権限で拒まれ、完成した複製が
-/// 一時名のまま残っていた（実測: `elevation_probe`）。シェル経由なら改名も昇格できる。
+/// Normally [`rename_no_replace`]. **Only on access denied, redo with the shell's `RenameItem`**
+/// (#1450). In a place only an administrator can write to, the shell's copy can elevate with the
+/// user's consent (UAC) and create up to the temporary name, but the following `MoveFileExW` is
+/// refused with this process's privileges, and the completed duplicate remained under the
+/// temporary name (measurement: `elevation_probe`). Via the shell, the rename can elevate too.
 ///
-/// 代償として **UAC は 2 回目が出る**——昇格はシェルの操作（`PerformOperations`）ごとで、
-/// 前の操作の昇格は引き継がれない（実測）。
+/// As a cost, **a second UAC appears** — elevation is per shell operation (`PerformOperations`),
+/// and the elevation of the previous operation is not carried over (measurement).
 ///
-/// **昇格が要るかどうかはシェルに判断させる**（`FOFX_REQUIREELEVATION` を付けない。
-/// self-review M2）。`MoveFileExW` のアクセス拒否は権限不足に限らず、配下を他プロセス
-/// （インデクサー・AV）が開いているフォルダーの改名でも返る。そこで直接 UAC にすると、
-/// 保護されていない場所で理由の無い UAC が突然出る。シェルなら権限不足のときだけ
-/// 「管理者の権限が必要です」の確認を出す。
+/// **Let the shell judge whether elevation is needed** (`FOFX_REQUIREELEVATION` is not set;
+/// self-review M2). Access denied from `MoveFileExW` is not limited to insufficient privileges; it
+/// is also returned when renaming a folder that other processes (indexer, AV) have open beneath.
+/// Going directly to UAC there would make a UAC with no reason suddenly appear in an unprotected
+/// place. The shell shows the "Administrator permission is required" confirmation only for
+/// insufficient privileges.
 ///
-/// **シェルでもできなかったら、元のアクセス拒否をそのまま返す**（self-review M3）。
-/// 利用者が確認や UAC を断った結果を `OperationCancelled` にすると、`DuplicateJob` は中止と
-/// 同じく黙って残りの項目を止め、一時名の複製が説明なく残る。元のエラーなら修正前と同じく
-/// 失敗として伝わり、完成した複製は一時名の実績として返る（呼び出し側）。
+/// **If even the shell could not do it, return the original access denied as it is**
+/// (self-review M3). If the result of the user declining the confirmation or UAC were made
+/// `OperationCancelled`, `DuplicateJob` would silently stop the remaining items as with an abort,
+/// and the duplicate under the temporary name would remain unexplained. With the original error
+/// it is conveyed as a failure as before the fix, and the completed duplicate is returned as a
+/// result under the temporary name (by the caller).
 fn finish_duplicate_rename(temp: &Path, dest: &Path, owner_hwnd: HWND) -> Result<(), AppError> {
     match rename_no_replace(temp, dest) {
         Err(e) if is_access_denied(&e) => match rename_via_shell(temp, dest, owner_hwnd) {
             Ok(()) => Ok(()),
             Err(shell) => {
-                log::warn!("複製の改名をシェルでやり直せなかった: {temp:?} ({shell})");
+                log::warn!(
+                    "could not redo the duplicate's rename with the shell: {temp:?} ({shell})"
+                );
                 Err(e)
             }
         },
@@ -1913,29 +2123,33 @@ fn finish_duplicate_rename(temp: &Path, dest: &Path, owner_hwnd: HWND) -> Result
     }
 }
 
-/// シェルでやり直す改名のフラグ（[`finish_duplicate_rename`]）。
+/// The flags of the rename redone with the shell ([`finish_duplicate_rename`]).
 ///
-/// `FOF_RENAMEONCOLLISION` は付けない——付けると衝突時に別名で着地し、複製が利用者の選んだ
-/// 名前にならない。衝突は [`rename_no_replace`] が先に `AlreadyExists` で返しており、ここへ
-/// 来るのはその後に他プロセスが同名を作った競争だけで、そのときはシェルの上書き確認が出る
-/// （`FOF_NOCONFIRMATION` も付けないので黙って置換はしない）。`FOFX_REQUIREELEVATION` も
-/// 付けない（昇格の要否はシェルが決める。[`finish_duplicate_rename`] の doc）。
+/// `FOF_RENAMEONCOLLISION` is not set — with it, a collision would land under another name and the
+/// duplicate would not get the name the user chose. A collision is returned first by
+/// [`rename_no_replace`] as `AlreadyExists`, so what comes here is only the race in which another
+/// process created the same name afterwards, and then the shell's overwrite confirmation appears
+/// (`FOF_NOCONFIRMATION` is also not set, so it does not replace silently).
+/// `FOFX_REQUIREELEVATION` is also not set (the shell decides whether elevation is needed; the doc
+/// of [`finish_duplicate_rename`]).
 fn shell_rename_flags() -> FILEOPERATION_FLAGS {
     FOF_ALLOWUNDO | FOF_SILENT
 }
 
-/// シェルの `RenameItem` で `temp` を `dest` の名前へ改名する（[`finish_duplicate_rename`]）。
+/// Renames `temp` to the name of `dest` with the shell's `RenameItem`
+/// ([`finish_duplicate_rename`]).
 ///
-/// `S_OK` でも中断の印が立っていれば、または改名後に `dest` が無ければ失敗とする（#578 と同じ
-/// 読み方）——その場合、複製は一時名のまま残り、呼び出し側が一時名を実績として返す。
+/// It is a failure if the abort mark is raised even with `S_OK`, or if `dest` does not exist after
+/// the rename (the same way of reading as #578) — in that case the duplicate remains under the
+/// temporary name, and the caller returns the temporary name as a result.
 fn rename_via_shell(temp: &Path, dest: &Path, owner_hwnd: HWND) -> Result<(), AppError> {
     let new_name = dest
         .file_name()
         .ok_or_else(|| AppError::InvalidPath("Destination has no name".to_string().into()))?;
     let temp_wide = to_wide(temp.as_os_str());
     let name_wide = to_wide(new_name);
-    // SAFETY: 渡すワイド文字列は null 終端で、呼び出しの間生きている。COM は呼び出し側
-    // （`duplicate_item` と同じスレッド）で初期化済み。
+    // SAFETY: The wide strings passed are null-terminated and live for the duration of the call.
+    // COM is already initialized by the caller (the same thread as `duplicate_item`).
     unsafe {
         let file_op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)
             .map_err(|e| AppError::Io(e.into()))?;
@@ -1968,15 +2182,19 @@ fn rename_via_shell(temp: &Path, dest: &Path, owner_hwnd: HWND) -> Result<(), Ap
     Ok(())
 }
 
-/// 置換なしの改名（`MoveFileExW`、フラグ 0）。宛先が在れば [`AppError::AlreadyExists`]。
+/// A non-replacing rename (`MoveFileExW`, flags 0). [`AppError::AlreadyExists`] if the destination
+/// exists.
 ///
-/// `std::fs::rename` は Windows で `MOVEFILE_REPLACE_EXISTING` を付けるので使わない——同名の
-/// 既存項目をごみ箱にも残さず消す（`crud::rename_without_shell` と同じ判断）。
+/// `std::fs::rename` is not used because on Windows it sets `MOVEFILE_REPLACE_EXISTING` — it would
+/// erase an existing item of the same name without even leaving it in the Recycle Bin (the same
+/// judgment as `crud::rename_without_shell`).
 ///
-/// パスは [`win32_path`] の入口を通す（PR#2067 レビュー P2）。`to_wide` を直に渡すと
-/// `MAX_PATH` 超で黙って失敗し、**シェルのコピーは成功したのに最後の改名だけが落ちて**、利用者
-/// には複製失敗と一時名の生成物が残る。`from` はアプリが作らせた実在の項目
-/// （[`win32_path::existing_item_wide`]）、`to` はこれから作る名前（[`win32_path::file_api_wide`]）。
+/// The paths go through the entry of [`win32_path`] (review P2 of PR#2067). Passing `to_wide`
+/// directly would silently fail beyond `MAX_PATH`, and **the shell's copy would succeed but only
+/// the final rename would fail**, leaving the user with a failed duplicate and a created item
+/// under the temporary name. `from` is an existing item the app had created
+/// ([`win32_path::existing_item_wide`]), and `to` is the name about to be created
+/// ([`win32_path::file_api_wide`]).
 fn rename_no_replace(from: &Path, to: &Path) -> Result<(), AppError> {
     use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS};
     use windows::Win32::Storage::FileSystem::{MOVE_FILE_FLAGS, MoveFileExW};
@@ -2002,12 +2220,14 @@ fn rename_no_replace(from: &Path, to: &Path) -> Result<(), AppError> {
     })
 }
 
-/// 中止・失敗のあとに一時名の下に残った**部分生成物**の始末（[`duplicate_item`] の doc）。
+/// The settlement of the **partial product** left under the temporary name after an abort or a
+/// failure (the doc of [`duplicate_item`]).
 ///
-/// 一時名の下に在るものはこの操作が作ったものなので、所有権を問わずに返せる。本来の名前が
-/// 空いていればそこへ寄せる（利用者から見て「途中まで複製された `docs~1`」になり、一時名を
-/// 使わなかった頃と同じ見え方）。空いていなければ一時名のまま返す——置換はしない。
-/// 何も残っていなければ `None`（ファイル 1 件の中止はシェルが部分ファイルを消す）。
+/// What exists under the temporary name was created by this operation, so it can be returned
+/// regardless of ownership. If the real name is free, it is moved there (to the user it looks like
+/// "a `docs~1` that was duplicated partway", the same appearance as when the temporary name was
+/// not used). If not free, it is returned under the temporary name — no replacement is made.
+/// `None` if nothing remains (on an abort of a single file the shell deletes the partial file).
 fn settle_partial(temp_path: &Path, dest: &Path) -> Option<PathBuf> {
     if !temp_path.exists() {
         return None;
@@ -2023,8 +2243,9 @@ mod tests {
     use super::*;
     use std::collections::HashSet;
 
-    /// シェルでやり直す改名は、衝突で別名にも黙った置換にもならず、昇格の要否をシェルに任せる
-    /// （#1450。`FOFX_REQUIREELEVATION` は保護されていない場所でも UAC を強いる。self-review M2）。
+    /// The rename redone with the shell neither becomes another name on collision nor replaces
+    /// silently, and leaves the need for elevation to the shell (#1450. `FOFX_REQUIREELEVATION`
+    /// forces UAC even in an unprotected place; self-review M2).
     #[test]
     fn shell_rename_flags_neither_rename_on_collision_nor_overwrite_silently() {
         use windows::Win32::UI::Shell::FOFX_REQUIREELEVATION;
@@ -2034,18 +2255,24 @@ mod tests {
         assert_eq!(f & FOFX_REQUIREELEVATION.0, 0);
     }
 
-    /// 一時名は本来の名前で始まり、呼ぶたびに違い、異常名にならない（#2066 PR#2067 レビュー P1）。
+    /// The temporary name starts with the real name, differs on every call, and does not become an
+    /// abnormal name (#2066, review P1 of PR#2067).
     #[test]
     fn duplicate_temp_name_is_unique_and_keeps_the_intended_name_visible() {
         let a = duplicate_temp_name("docs~1");
         let b = duplicate_temp_name("docs~1");
         assert!(a.starts_with("docs~1.nfdup-"), "{a}");
-        assert_ne!(a, b, "同じ名前の複製が並行しても衝突しない");
-        validation::validate_new_file_name(&a).expect("一時名が異常名にならないこと");
+        assert_ne!(
+            a, b,
+            "duplicates of the same name running in parallel do not collide"
+        );
+        validation::validate_new_file_name(&a)
+            .expect("the temporary name must not be an abnormal name");
     }
 
-    /// 上限ぎりぎりの名前でも一時名は 255 UTF-16 単位に収まり、接尾辞は必ず残る
-    /// （PR#2067 レビュー P2）。元名側を切り詰めない実装では 255 を超えて赤。
+    /// Even for a name right at the limit, the temporary name fits in 255 UTF-16 units and the
+    /// suffix is always kept (review P2 of PR#2067). An implementation that does not truncate the
+    /// original name side exceeds 255 and is red.
     #[test]
     fn duplicate_temp_name_stays_within_the_component_limit() {
         use crate::domain::file_name::MAX_NAME_UTF16_UNITS;
@@ -2055,22 +2282,31 @@ mod tests {
             let units = temp.encode_utf16().count();
             assert!(
                 units <= MAX_NAME_UTF16_UNITS,
-                "{len} 単位の名前 → {units} 単位"
+                "a name of {len} units → {units} units"
             );
-            assert!(temp.contains(".nfdup-"), "識別用の接尾辞が残ること");
-            assert!(temp.starts_with('あ'), "元名の先頭は残ること");
+            assert!(
+                temp.contains(".nfdup-"),
+                "the identifying suffix must remain"
+            );
+            assert!(
+                temp.starts_with('あ'),
+                "the head of the original name must remain"
+            );
         }
     }
 
-    /// 切る位置がサロゲート対の間に当たっても未対のサロゲートを作らない（PR#2067 レビュー P2）。
-    /// 対の上位半分を落とさない実装は `String::from_utf16` で panic して赤。
+    /// Even if the cut position falls between a surrogate pair, an unpaired surrogate is not
+    /// created (review P2 of PR#2067). An implementation that does not drop the high half of the
+    /// pair panics in `String::from_utf16` and is red.
     #[test]
     fn duplicate_temp_name_does_not_split_a_surrogate_pair() {
         use crate::domain::file_name::MAX_NAME_UTF16_UNITS;
-        // 接尾辞の長さを実測して、ちょうど budget の直前に対の上位半分が来る名前を組む。
+        // Measure the length of the suffix, and build a name in which the high half of the pair
+        // comes right before the budget.
         let suffix_units = duplicate_temp_name("").encode_utf16().count();
         let budget = MAX_NAME_UTF16_UNITS - suffix_units;
-        // budget-1 単位の 'a' の後ろに U+1F600（サロゲート対 = 2 単位）。切り位置は対の間。
+        // After budget-1 units of 'a', U+1F600 (a surrogate pair = 2 units). The cut position is
+        // between the pair.
         let mut name: String = std::iter::repeat_n('a', budget - 1).collect();
         name.push('\u{1F600}');
         name.push('z');
@@ -2078,43 +2314,48 @@ mod tests {
         assert!(temp.encode_utf16().count() <= MAX_NAME_UTF16_UNITS);
         assert!(
             !temp.contains('\u{1F600}'),
-            "対が入りきらないなら対ごと落とす: {temp}"
+            "if the pair does not fit entirely, drop the whole pair: {temp}"
         );
         assert!(temp.starts_with(&"a".repeat(budget - 1)));
     }
 
-    /// 中止・失敗後の部分生成物の始末（#2066 PR#2067 レビュー P1）。実シェルで「途中まで作って
-    /// 止める」を決定的に起こす手が無いので、一時名の下に残った器をこちらで作って測る。
+    /// The settlement of a partial product after an abort or a failure (#2066, review P1 of
+    /// PR#2067). There is no way to deterministically cause "create partway and stop" with the real
+    /// shell, so the container left under the temporary name is created here and measured.
     ///
-    /// 本来の名前が空いていればそこへ寄せ、取られていれば**置換せず**一時名のまま返す。
-    /// 「後に在る宛先を返す」形へ変異させると 2 つ目で他人の `docs~1` を返して赤。
+    /// If the real name is free it is moved there, and if it has been taken, it is returned under
+    /// the temporary name **without replacing**. If mutated into the form "return the destination
+    /// that exists afterward", the second case returns someone else's `docs~1` and is red.
     #[test]
     fn settle_partial_moves_to_the_intended_name_only_when_it_is_free() {
         let dir = tempfile::tempdir().expect("tempdir");
         let dest = dir.path().join("docs~1");
 
-        // 何も残っていない。
+        // Nothing remains.
         assert_eq!(settle_partial(&dir.path().join("nothing"), &dest), None);
 
-        // 空いている → 本来の名前へ。
+        // Free → to the real name.
         let temp = dir.path().join(duplicate_temp_name("docs~1"));
         std::fs::create_dir(&temp).expect("partial");
         std::fs::write(temp.join("a.bin"), b"x").expect("child");
         assert_eq!(settle_partial(&temp, &dest), Some(dest.clone()));
         assert!(dest.join("a.bin").exists() && !temp.exists());
 
-        // 取られている → 一時名のまま。他人の `docs~1` には触れない。
+        // Taken → stays under the temporary name. Someone else's `docs~1` is not touched.
         let temp2 = dir.path().join(duplicate_temp_name("docs~1"));
         std::fs::create_dir(&temp2).expect("partial 2");
         std::fs::write(temp2.join("b.bin"), b"y").expect("child 2");
         assert_eq!(settle_partial(&temp2, &dest), Some(temp2.clone()));
-        assert!(dest.join("a.bin").exists(), "他人の宛先は無傷");
-        assert!(!dest.join("b.bin").exists(), "置換もマージもしない");
+        assert!(
+            dest.join("a.bin").exists(),
+            "someone else's destination is intact"
+        );
+        assert!(!dest.join("b.bin").exists(), "neither replaces nor merges");
         assert!(temp2.join("b.bin").exists());
     }
 
-    // 合成パス（非存在）の照合キーは `match_key` のフォールバック（小文字化）になる。
-    // 捕捉側も同じ `match_key` を通すため一致する。
+    // The collation key of a synthetic (nonexistent) path becomes the fallback of `match_key`
+    // (lowercasing). The capture side also goes through the same `match_key`, so they match.
     fn intended(src: &str, dest: &str, pre_existed: bool) -> IntendedItem {
         let src = PathBuf::from(src);
         let intended_dest = PathBuf::from(dest);
@@ -2132,64 +2373,72 @@ mod tests {
         }
     }
 
-    /// フラグに含まれるビットが立っているか（`FILEOPERATION_FLAGS` は Copy な newtype）。
+    /// Whether the bit is set in the flags (`FILEOPERATION_FLAGS` is a Copy newtype).
     fn has(flags: FILEOPERATION_FLAGS, bit: FILEOPERATION_FLAGS) -> bool {
         flags.0 & bit.0 == bit.0
     }
 
-    /// 既定（確認する）では確認 UI を**抑止しない**（#576。Explorer と同じ上書き挙動）。
+    /// By default (ask), the confirmation UI is **not suppressed** (#576; the same overwrite
+    /// behavior as Explorer).
     ///
-    /// ここが抑止側へ倒れると、設定を触っていない利用者のコピーが黙って上書きし始める。
+    /// If this falls to the suppressing side, the copies of users who have not touched the setting
+    /// start silently overwriting.
     #[test]
     fn asking_never_suppresses_the_shell_confirmation() {
         let flags = native_flags(ConflictHandling::ASK);
         assert!(!has(flags, FOF_NOCONFIRMATION));
         assert!(!has(flags, FOF_RENAMEONCOLLISION));
         assert!(!has(flags, FOFX_KEEPNEWERFILE));
-        // 進捗ダイアログの抑止（#1021）と Undo（#560）は方針と無関係に常に付く。
+        // The suppression of the progress dialog (#1021) and Undo (#560) are always set,
+        // regardless of the policy.
         assert!(has(flags, FOF_SILENT));
         assert!(has(flags, FOF_ALLOWUNDO));
-        // **エラー UI は既定では抑止しない**（#1904）。利用者が張り付いている前提の経路で、
-        // 失敗したその場で「再試行 / スキップ」を選べるほうが速い。
+        // **The error UI is not suppressed by default** (#1904). It is a route that presumes the
+        // user is attached to it, and being able to choose [Retry] / [Skip] on the spot when it
+        // fails is faster.
         assert!(!has(flags, FOF_NOERRORUI));
     }
 
-    /// 複製は **owner を持たない呼び出しのときだけ**進捗を抑止する（#1021 / #1922）。
+    /// A duplicate suppresses progress **only for a call without an owner** (#1021 / #1922).
     ///
-    /// **両方向を見る。** owner ありで `FOF_SILENT` が付く変異は #1021 の設計判断を壊し
-    /// （大きなファイルの複製で進捗もキャンセル手段も消える）、owner 無しで付かない変異は
-    /// #1922 を戻す（テストプロセス自身がシェルの進捗窓を出す）。片方だけだと
-    /// 「常に付ける」「常に付けない」のどちらかが緑で通る。
+    /// **Both directions are checked.** A mutation in which `FOF_SILENT` is set with an owner
+    /// breaks the design decision of #1021 (progress and the means of canceling vanish in the
+    /// duplicate of a large file), and a mutation in which it is not set without an owner brings
+    /// back #1922 (the test process itself displays the shell's progress window). With only one of
+    /// them, either "always set" or "never set" passes green.
     ///
-    /// `FOF_ALLOWUNDO` は owner の有無と無関係に常に付く（#560）。
+    /// `FOF_ALLOWUNDO` is always set regardless of whether there is an owner (#560).
     #[test]
     fn duplicate_suppresses_the_shell_progress_only_without_an_owner() {
         let headless = duplicate_flags(HWND(std::ptr::null_mut()));
         assert!(
             has(headless, FOF_SILENT),
-            "owner の無い複製がシェルの進捗窓を出す（#1922）"
+            "a duplicate without an owner shows the shell's progress window (#1922)"
         );
         assert!(has(headless, FOF_ALLOWUNDO));
 
-        // 判定材料は null かどうかだけで、この HWND は**辿られない**（`SetOwnerWindow` へは
-        // 渡らない）。だから指し先の要らない `dangling_mut` でよい。
+        // The only material for the judgment is whether it is null, and this HWND is **not
+        // dereferenced** (it is not passed to `SetOwnerWindow`). So `dangling_mut`, which needs no
+        // pointee, will do.
         let owned = duplicate_flags(HWND(std::ptr::dangling_mut()));
         assert!(
             !has(owned, FOF_SILENT),
-            "アプリからの複製で進捗もキャンセル手段も消える（#1021）"
+            "a duplicate from the app loses both progress and the means of canceling (#1021)"
         );
         assert!(has(owned, FOF_ALLOWUNDO));
     }
 
-    /// **無人モードのときだけエラー UI を抑止する**（#1904）。
+    /// **The error UI is suppressed only in unattended mode** (#1904).
     ///
-    /// 付けないと、項目が 1 件失敗しただけでシェルのモーダルが出て**無人運転がそこで止まる**
-    /// （実測: 宛先を排他で開いたまま copy すると「使用中のフォルダー」が出た。
-    /// `transfer_outcome_probe::probe_error_ui_appears_without_noerrorui`）。
+    /// Without it, a single failed item makes the shell's modal appear and **unattended operation
+    /// stops there** (measurement: copying while the destination was held open exclusively showed
+    /// the `使用中のフォルダー` ("Folder In Use") dialog;
+    /// `transfer_outcome_probe::probe_error_ui_appears_without_noerrorui`).
     ///
-    /// 既定側（`ASK`）と事前承認（`PREAPPROVED`）に**付かない**ことも同じテストで見る——
-    /// 片方だけを見ていると、「常に付ける」へ倒す変異が緑で通る。事前承認（フォルダー同期
-    /// #940）は上書きの可否を承認しただけで、**エラーの扱いまで委ねられてはいない**。
+    /// That it is **not set** for the default side (`ASK`) and pre-approval (`PREAPPROVED`) is
+    /// checked in the same test — looking at only one side would let a mutation that falls to
+    /// "always set" pass green. Pre-approval (folder sync #940) merely approved whether to
+    /// overwrite, and **the handling of errors was not entrusted too**.
     #[test]
     fn only_unattended_suppresses_the_shell_error_ui() {
         for policy in [
@@ -2203,37 +2452,42 @@ mod tests {
                     native_flags(ConflictHandling::unattended(policy)),
                     FOF_NOERRORUI
                 ),
-                "{policy:?} でエラー UI が抑止されていない（1 件の失敗で無人運転が止まる）"
+                "{policy:?} does not suppress the error UI (one failure stops unattended operation)"
             );
         }
         assert!(
             !has(native_flags(ConflictHandling::ASK), FOF_NOERRORUI),
-            "既定でエラー UI を抑止すると、失敗がその場で見えなくなる"
+            "suppressing the error UI by default hides failures on the spot"
         );
         assert!(
             !has(native_flags(ConflictHandling::PREAPPROVED), FOF_NOERRORUI),
-            "承認されたのは上書きの可否だけで、エラーの扱いではない"
+            "what was approved is only whether to overwrite, not the handling of errors"
         );
     }
 
-    /// 事前承認（#940）は無人モードと**独立に**確認を抑止する。片方を消しても他方が抑止し
-    /// 続ける形にすると、どちらのゲートも単独では効いていることを測れない。
+    /// Pre-approval (#940) suppresses the confirmation **independently of** unattended mode. If it
+    /// were arranged so that removing one still leaves the other suppressing, it could not be
+    /// measured that either gate works on its own.
     #[test]
     fn preapproval_suppresses_confirmation_on_its_own() {
         let flags = native_flags(ConflictHandling::PREAPPROVED);
         assert!(has(flags, FOF_NOCONFIRMATION));
         assert!(has(flags, FOF_NOCONFIRMMKDIR));
-        assert!(!has(flags, FOF_RENAMEONCOLLISION), "同期は改名しない");
-        assert!(!has(flags, FOFX_KEEPNEWERFILE), "同期は日時で選ばない");
+        assert!(!has(flags, FOF_RENAMEONCOLLISION), "sync does not rename");
+        assert!(
+            !has(flags, FOFX_KEEPNEWERFILE),
+            "sync does not choose by date"
+        );
     }
 
-    /// 方針ごとの写像（#1448）。**方針を取り違えると起きるのは「確認が出ない」ではなく
-    /// 「違う動作が黙って走る」**なので、方針ごとに立つビットと立たないビットの両方を見る。
+    /// The mapping per policy (#1448). **What happens if the policies are mixed up is not "no
+    /// confirmation appears" but "a different action silently runs"**, so both the bits that are
+    /// set and the bits that are not set are checked per policy.
     #[test]
     fn each_policy_maps_to_its_own_shell_flags() {
         let flags = |p| native_flags(ConflictHandling::unattended(p));
 
-        // 方針と無関係な問い（フォルダー作成）はどの方針でも出さない。
+        // A question unrelated to the policy (folder creation) is never shown under any policy.
         for policy in [
             UnattendedPolicy::Overwrite,
             UnattendedPolicy::Skip,
@@ -2243,7 +2497,8 @@ mod tests {
             assert!(has(flags(policy), FOF_NOCONFIRMMKDIR), "{policy:?}");
         }
 
-        // 上書き確認の抑止は、判断をシェルへ預けた 3 方針だけ。
+        // The suppression of the overwrite confirmation is only for the 3 policies that left the
+        // decision to the shell.
         for policy in [
             UnattendedPolicy::Overwrite,
             UnattendedPolicy::KeepBoth,
@@ -2251,37 +2506,42 @@ mod tests {
         ] {
             assert!(has(flags(policy), FOF_NOCONFIRMATION), "{policy:?}");
         }
-        // **スキップには付けない**（PR#1909 の P1）。衝突項目は渡していないので通常は確認が
-        // 出ず、出るとしたら判定から実行までに別プロセスが同名を作ったレースだけ。そこで
-        // 抑止していると「スキップ＝既存を残し、書かない」が黙って上書きへ化ける。
+        // **It is not set for skip** (P1 of PR#1909). The colliding items are not handed over, so
+        // normally no confirmation appears, and if one did it would be only the race in which
+        // another process created the same name between the judgment and the execution. If
+        // suppressed there, "skip = keep the existing item and do not write" would silently turn
+        // into an overwrite.
         assert!(!has(flags(UnattendedPolicy::Skip), FOF_NOCONFIRMATION));
 
-        // 上書きは「確認しない」だけ（＝シェルの既定動作が置換）。
+        // Overwrite is just "do not confirm" (= the shell's default action is replacement).
         let overwrite = flags(UnattendedPolicy::Overwrite);
         assert!(!has(overwrite, FOF_RENAMEONCOLLISION));
         assert!(!has(overwrite, FOFX_KEEPNEWERFILE));
 
-        // 両方残すはシェルの自動改名。日時では選ばない。
+        // Keep both is the shell's automatic renaming. It does not choose by date.
         let keep_both = flags(UnattendedPolicy::KeepBoth);
         assert!(has(keep_both, FOF_RENAMEONCOLLISION));
         assert!(!has(keep_both, FOFX_KEEPNEWERFILE));
 
-        // 新しい方はシェルの日時比較。改名はしない（改名すると両方残ってしまう）。
+        // "Keep the newer one" is the shell's date comparison. It does not rename (renaming would
+        // keep both).
         let newer = flags(UnattendedPolicy::KeepNewer);
         assert!(has(newer, FOFX_KEEPNEWERFILE));
         assert!(!has(newer, FOF_RENAMEONCOLLISION));
 
-        // スキップに写せるフラグは無い。**改名や日時比較で代用してはいけない**
-        // （代用すると、スキップしたはずの項目が別名や上書きで宛先に現れる）。
+        // There is no flag that maps to skip. **Renaming or date comparison must not be
+        // substituted** (if substituted, an item that should have been skipped would appear at the
+        // destination under another name or overwritten).
         let skip = flags(UnattendedPolicy::Skip);
         assert!(!has(skip, FOF_RENAMEONCOLLISION));
         assert!(!has(skip, FOFX_KEEPNEWERFILE));
     }
 
-    /// スキップは**シェルへ渡す前に**衝突するファイルを外す（#1448）。
+    /// Skip removes the colliding files **before handing them to the shell** (#1448).
     ///
-    /// 実在しないパスなので `is_plain_dir` は偽——「フォルダーでない衝突は落とす」枝を通る。
-    /// フォルダーのマージは実 FS が要るので `tests.rs` 側で測る。
+    /// The paths do not exist, so `is_plain_dir` is false — it goes through the branch "drop a
+    /// collision that is not a folder". Merging folders needs a real file system, so that is
+    /// measured on the `tests.rs` side.
     #[test]
     fn skipping_drops_only_the_colliding_items() {
         let items = vec![
@@ -2294,26 +2554,27 @@ mod tests {
         assert_eq!(kept[0].src, PathBuf::from("C:\\s\\new.txt"));
         assert!(
             undeliverable.is_empty(),
-            "方針どおり落とした項目を取りこぼしとして数えている"
+            "items dropped according to the policy are counted as misses"
         );
         assert!(
             opened.is_empty(),
-            "降りていないのに出所フォルダーを控えている"
+            "the source folder is noted although it was not descended into"
         );
-        // **落とした項目は返る**（#1904）。ここが空だと完了時の一覧が「スキップ 0 件」で
-        // 出て、900 件外したのに「全部運べた」と読める。
+        // **The dropped items are returned** (#1904). If this is empty, the list at completion
+        // shows "0 skipped", and although 900 were removed it reads as "everything was carried".
         assert_eq!(
             skipped,
             vec![PathBuf::from("C:\\s\\hit.txt")],
-            "方針どおり落とした項目を名指しで返すこと"
+            "the items dropped according to the policy must be returned by name"
         );
     }
 
-    /// スキップ以外の方針・既定・事前承認では 1 件も落とさない。
+    /// Policies other than skip, the default and pre-approval drop not a single item.
     ///
-    /// ここが `pre_existed` で無条件に絞ると、**上書きを選んだ利用者の転送が 1 件も起きない**
-    /// （しかも成功として返る）。`pre_existed` は元々「上書き判定の前提」で、意味を二役に
-    /// させないための門番でもある。
+    /// If this narrowed unconditionally by `pre_existed`, **the transfer of a user who chose
+    /// overwrite would not happen for a single item** (and would still return as a success).
+    /// `pre_existed` was originally "the premise of the overwrite judgment", and this is also a
+    /// gatekeeper to keep the meaning from doing double duty.
     #[test]
     fn every_other_policy_keeps_the_colliding_items() {
         let handlings = [
@@ -2331,24 +2592,26 @@ mod tests {
             assert_eq!(
                 expand_colliding_folders(handling, items).0.len(),
                 2,
-                "{handling:?} が項目を落としている"
+                "{handling:?} dropped an item"
             );
         }
     }
 
-    // ─── 投入時トップレベルとの関係づけ（#1904）──────────────────────────
+    // ─── Relating to the top level at submission (#1904) ──────────────────
 
-    /// 別名なしのトップレベル列（宛先で出所の名前のまま名乗る）。
+    /// A list of top levels without another name (they go by the source's name at the destination).
     fn unnamed(paths: &[&str]) -> TopLevels {
         TopLevels::new(paths.iter().map(|p| (PathBuf::from(p), None)).collect())
     }
 
-    /// 何も捕捉していない（シェルが器を作らなかった / 要求どおりの名前で作った）。
+    /// Nothing captured (the shell did not create the container / created it under the requested
+    /// name).
     fn nothing_captured() -> ShellPlacements<'static> {
         ShellPlacements::new(Path::new("C:\\dest"), &[])
     }
 
-    /// トップレベル項目そのものは自分が owner で、宛先直下（相対階層は空）。
+    /// A top-level item itself is its own owner, directly under the destination (the relative
+    /// hierarchy is empty).
     #[test]
     fn a_top_level_item_owns_itself() {
         let tops = unnamed(&["C:\\src\\file.txt"]);
@@ -2363,9 +2626,10 @@ mod tests {
         assert!(item.rel_dir.is_empty(), "{:?}", item.rel_dir);
     }
 
-    // ─── 想定宛先の組み立て（#1348）──────────────────────────────────────
+    // ─── Building the expected destination (#1348) ────────────────────────
 
-    /// トップレベル項目自身なら、想定宛先は宛先フォルダー直下のその名前。
+    /// For the top-level item itself, the expected destination is its name directly under the
+    /// destination folder.
     #[test]
     fn expected_dest_of_a_top_level_item_is_directly_under_dest() {
         let tops = unnamed(&["C:\\src\\file.txt"]);
@@ -2373,7 +2637,8 @@ mod tests {
         assert_eq!(dest, Some(PathBuf::from("C:\\dest\\file.txt")));
     }
 
-    /// トップレベル項目の配下は、宛先の下にトップレベルの名前を挟んだ場所。
+    /// Beneath a top-level item, it is the place with the top level's name inserted under the
+    /// destination.
     #[test]
     fn expected_dest_of_a_descendant_is_under_the_top_level_name() {
         let tops = unnamed(&["C:\\src\\box"]);
@@ -2385,9 +2650,11 @@ mod tests {
         assert_eq!(dest, Some(PathBuf::from("C:\\dest\\box\\inner\\b.txt")));
     }
 
-    /// 指定名が無いとき、宛先直下の名前は**選択時の表記ではなくシェルが通知した `src` 側の
-    /// 実名**から取る（PR#2286 のレビュー指摘 P2）。選択時の表記は 8.3 短縮名や大文字小文字
-    /// 違いでありうる——ここでは大文字小文字違いで、表記どおりに組むと別のパスを照会する。
+    /// When there is no specified name, the name directly under the destination is taken from
+    /// **the real name on the `src` side that the shell notified, not the spelling at selection
+    /// time** (review finding P2 of PR#2286). The spelling at selection time can be an 8.3 short
+    /// name or differ in case — here it differs in case, and building by that spelling would query
+    /// a different path.
     #[test]
     fn expected_dest_takes_the_top_level_name_from_the_notified_src() {
         let tops = unnamed(&["C:\\src\\LONGFI~1.TXT"]);
@@ -2399,8 +2666,8 @@ mod tests {
         assert_eq!(dest, Some(PathBuf::from("C:\\dest\\longfi~1.txt")));
     }
 
-    /// どのトップレベル項目にも属さない `src` は組めない。他人の配下を推測で指すより、
-    /// 何も照会しない側を選ぶ。
+    /// A `src` that belongs to no top-level item cannot be built. Not querying anything is chosen
+    /// over pointing at someone else's items by guesswork.
     #[test]
     fn expected_dest_of_an_unrelated_path_is_none() {
         let tops = unnamed(&["C:\\src\\box"]);
@@ -2408,9 +2675,10 @@ mod tests {
         assert_eq!(dest, None);
     }
 
-    /// 指定名（`copy_name`。#1479）で運んだトップレベル項目は、宛先直下でその指定名を名乗る
-    /// ——出所の実名のままでは、宛先で名前が変わる転送（別名コピー等）で組んだ想定宛先が
-    /// 実際にシェルが使う名前と食い違う（#1348 self-review M1）。
+    /// A top-level item carried with a specified name (`copy_name`; #1479) goes by that specified
+    /// name directly under the destination — with the source's real name as is, the expected
+    /// destination built for a transfer whose name changes at the destination (copy under another
+    /// name, etc.) would disagree with the name the shell actually uses (#1348 self-review M1).
     #[test]
     fn expected_dest_uses_the_copy_name_when_given() {
         let tops = TopLevels::new(vec![(
@@ -2421,7 +2689,8 @@ mod tests {
         assert_eq!(dest, Some(PathBuf::from("C:\\dest\\a_1.txt")));
     }
 
-    /// 指定名を持つトップレベル項目の配下も、指定名を挟んだ場所になる。
+    /// Beneath a top-level item that has a specified name is also the place with the specified name
+    /// inserted.
     #[test]
     fn expected_dest_of_a_descendant_uses_the_copy_name_of_its_top_level() {
         let tops = TopLevels::new(vec![(
@@ -2439,8 +2708,9 @@ mod tests {
         );
     }
 
-    /// 配下の葉は、**トップレベルの親から見た置き場所**を持つ（自分の名前は含まない）。
-    /// ここが空だと、再試行が宛先直下へ落ちて階層が潰れる。
+    /// A leaf beneath has its **placement as seen from the top level's parent** (without its own
+    /// name). If this is empty, the retry falls directly under the destination and the hierarchy
+    /// is flattened.
     #[test]
     fn a_descendant_gets_its_place_under_the_top_level() {
         let tops = unnamed(&["C:\\src\\box"]);
@@ -2454,7 +2724,7 @@ mod tests {
         assert_eq!(item.rel_dir, vec!["box".to_string(), "inner".to_string()]);
     }
 
-    /// トップレベル直下のファイルは、トップレベルの名前だけを階層に持つ。
+    /// A file directly under the top level has only the top level's name in the hierarchy.
     #[test]
     fn a_direct_child_gets_only_the_top_level_name() {
         let tops = unnamed(&["C:\\src\\box"]);
@@ -2467,9 +2737,10 @@ mod tests {
         assert_eq!(item.rel_dir, vec!["box".to_string()]);
     }
 
-    /// **入れ子の選択ではいちばん深いトップレベル項目に付ける。** `box` と `box\inner` を
-    /// 同時に運んだとき葉の祖先は両方だが、`box\inner` もトップレベルとして `dest\inner` へ
-    /// 運ばれている。浅いほうを選ぶと、宛先に無い `dest\box\inner\` を作ってしまう。
+    /// **In a nested selection, it is attached to the deepest top-level item.** When `box` and
+    /// `box\inner` are carried together, both are ancestors of the leaf, but `box\inner` is also
+    /// carried as a top level to `dest\inner`. Choosing the shallower one would create a
+    /// `dest\box\inner\` that does not exist at the destination.
     #[test]
     fn the_deepest_matching_top_level_item_wins() {
         let tops = unnamed(&["C:\\src\\box", "C:\\src\\box\\inner"]);
@@ -2483,9 +2754,10 @@ mod tests {
         assert_eq!(item.rel_dir, vec!["inner".to_string()]);
     }
 
-    /// **接頭辞が一致するだけの隣は配下ではない。** `C:\s\box2` は `C:\s\box` で始まるが
-    /// 別のフォルダーで、文字列の前方一致で拾うと隣の項目を巻き込む（`Path::starts_with` は
-    /// セグメント単位なので拾わない——その性質に乗っていることをここで固定する）。
+    /// **A neighbor that merely shares a prefix is not a descendant.** `C:\s\box2` starts with
+    /// `C:\s\box` but is a different folder, and picking it up by string prefix match would drag
+    /// in the neighboring item (`Path::starts_with` works per segment so it does not pick it up —
+    /// this pins down that we rely on that property).
     #[test]
     fn a_sibling_sharing_a_name_prefix_is_not_a_descendant() {
         let tops = unnamed(&["C:\\src\\box"]);
@@ -2498,18 +2770,19 @@ mod tests {
         assert_ne!(
             item.top_src,
             PathBuf::from("C:\\src\\box"),
-            "隣のフォルダーを配下として拾っている"
+            "the neighboring folder is picked up as a descendant"
         );
         assert_eq!(
             item.top_src,
             PathBuf::from("C:\\src\\box2\\a.txt"),
-            "属さない項目は自分自身を owner にする"
+            "an item that belongs to none becomes its own owner"
         );
     }
 
-    /// **別名で運んだ器の配下は、器が宛先で名乗る名前から始まる**（#2246）。`box` を
-    /// `renamed` として運んだなら宛先に在るのは `dest\renamed\inner\`——実名 `box` を積むと、
-    /// 再試行が存在しない `dest\box\inner\` を作ってそこへ落ちる。
+    /// **The items beneath a container carried under another name start with the name the
+    /// container goes by at the destination** (#2246). If `box` was carried as `renamed`, what
+    /// exists at the destination is `dest\renamed\inner\` — if the real name `box` were queued,
+    /// the retry would create and land in a nonexistent `dest\box\inner\`.
     #[test]
     fn a_renamed_top_level_heads_its_descendants_with_the_dest_name() {
         let tops = TopLevels::new(vec![(
@@ -2523,15 +2796,16 @@ mod tests {
             UnfinishedKind::Skipped,
         );
         assert_eq!(item.top_src, PathBuf::from("C:\\src\\box"));
-        assert_eq!(item.name, "b.txt", "葉は出所の名前のまま");
+        assert_eq!(item.name, "b.txt", "the leaf keeps the source's name");
         assert_eq!(
             item.rel_dir,
             vec!["renamed".to_string(), "inner".to_string()]
         );
     }
 
-    /// 別名で運んだ器**そのもの**の行は宛先直下のまま（空）。別名は再試行が owner の
-    /// `dest_name` から引き継ぐので、ここへ積むと `dest\renamed\renamed` になる。
+    /// The row of a container carried under another name **itself** stays directly under the
+    /// destination (empty). The other name is inherited by the retry from the owner's `dest_name`,
+    /// so queueing it here would make `dest\renamed\renamed`.
     #[test]
     fn a_renamed_top_level_itself_keeps_an_empty_rel_dir() {
         let tops = TopLevels::new(vec![(
@@ -2547,7 +2821,7 @@ mod tests {
         assert!(item.rel_dir.is_empty(), "{:?}", item.rel_dir);
     }
 
-    /// `(出所, 実宛先)` の捕捉列を作る近道。
+    /// A shortcut to build a capture list of `(source, actual destination)`.
     fn caps(pairs: &[(&str, &str)]) -> Vec<(PathBuf, PathBuf)> {
         pairs
             .iter()
@@ -2559,9 +2833,10 @@ mod tests {
         names.iter().map(|n| n.to_string()).collect()
     }
 
-    /// **シェルが器を別名で作ったなら、配下の行はその名前から始まる**（#2257）。
-    /// 「両方残す」の `FOF_RENAMEONCOLLISION` が `box` を `box - コピー` として作ったのに
-    /// `box` を積むと、再試行が利用者の既存 `dest\box\` へ混ざる。要求した別名よりも勝つ。
+    /// **If the shell created the container under another name, the rows beneath start with that
+    /// name** (#2257). If `FOF_RENAMEONCOLLISION` of "keep both" created `box` as `box - コピー`
+    /// and `box` were queued anyway, the retry would mix into the user's existing `dest\box\`. It
+    /// wins over the requested other name.
     #[test]
     fn a_top_level_the_shell_renamed_heads_its_descendants_with_the_real_name() {
         let tops = TopLevels::new(vec![(
@@ -2583,9 +2858,10 @@ mod tests {
         assert_eq!(item.rel_dir, segs(&["renamed - コピー", "inner"]));
     }
 
-    /// **途中の段の改名も拾う。** マージのために降りた `box`（捕捉されない）の中で、
-    /// ジャンクションの `sub` をシェルが `sub - コピー` として作った形。先頭は要求どおりの
-    /// `box` のまま、改名された段だけが実名になる。
+    /// **A rename at an intermediate level is also picked up.** The shape in which, inside a `box`
+    /// that was descended into for a merge (not captured), the shell created the junction `sub` as
+    /// `sub - コピー`. The head stays the requested `box`, and only the renamed level becomes the
+    /// real name.
     #[test]
     fn a_renamed_folder_below_a_merged_top_level_keeps_the_merged_head() {
         let tops = unnamed(&["C:\\src\\box"]);
@@ -2600,14 +2876,16 @@ mod tests {
         assert_eq!(item.rel_dir, segs(&["box", "sub - コピー", "deep"]));
     }
 
-    /// **入れ子の選択では段数の合う写しだけを採る。** `box` と `box\inner` を同時に運ぶと
-    /// `inner` は `dest\box\inner` と `dest\inner` の 2 か所へ写る。owner は深いほうの
-    /// `box\inner` なので置き場所は `["inner"]`——`box` の中の写しを採ると `["box","inner"]`
-    /// になり、owner（宛先直下の `inner`）と食い違う。
+    /// **In a nested selection, only the mapping whose depth matches is taken.** Carrying `box` and
+    /// `box\inner` together maps `inner` to two places, `dest\box\inner` and `dest\inner`. The
+    /// owner is the deeper `box\inner`, so the placement is `["inner"]` — taking the mapping inside
+    /// `box` would give `["box","inner"]`, which disagrees with the owner (`inner` directly under
+    /// the destination).
     #[test]
     fn a_copy_at_the_wrong_depth_is_not_taken() {
         let tops = unnamed(&["C:\\src\\box", "C:\\src\\box\\inner"]);
-        // 深さの合わない写しを後ろに置く（後勝ちで拾う実装を落とすため）。
+        // Put the mapping with the wrong depth last (to fail an implementation that picks the last
+        // one).
         let captured = caps(&[
             ("C:\\src\\box\\inner", "C:\\dest\\inner - コピー"),
             ("C:\\src\\box\\inner", "C:\\dest\\box\\inner"),
@@ -2623,10 +2901,11 @@ mod tests {
         assert_eq!(item.rel_dir, segs(&["inner - コピー"]));
     }
 
-    /// **宛先フォルダーの表記違いでは要求名へ倒れない。** 利用者が渡した宛先（8.3 短縮名や
-    /// 大文字小文字違い）とシェルが報告する長形がずれても、[`match_key`] で同じフォルダーと
-    /// 見る。表記どおりに比べると `["box", …]` へ黙って戻り、既存の `dest\box\` へ混ざる。
-    /// 名前はシェルが名乗った綴りのまま採る。
+    /// **A spelling difference in the destination folder does not fall to the requested name.**
+    /// Even if the destination the user passed (an 8.3 short name or a case difference) and the
+    /// long form the shell reports disagree, they are seen as the same folder by [`match_key`].
+    /// Comparing by spelling would silently go back to `["box", …]` and mix into the existing
+    /// `dest\box\`. The name is taken in the spelling the shell used.
     #[test]
     fn a_differently_spelled_destination_still_matches_the_capture() {
         let tops = unnamed(&["C:\\src\\box"]);
@@ -2641,11 +2920,14 @@ mod tests {
         assert_eq!(item.rel_dir, segs(&["box - コピー"]));
     }
 
-    /// **owner は表記違いでも引く**（PR#2259 のレビュー）。投入した項目の表記（8.3 短縮名・
-    /// 大文字小文字違い）とシェルが報告する行の表記がずれても、[`match_key`] で同じ項目と
-    /// 見る。文字どおりの包含だけだと `from_path` へ落ち、`top_src` が投入した項目と食い違って
-    /// 再試行が行を捨てる。置き場所の名前は行の `src`（シェルの綴り）から採り、捕捉の出所と
-    /// 文字どおりに一致する祖先の改名も拾う。区切りでない位置の一致（`box` と `box2`）は拾わない。
+    /// **The owner is found even with a spelling difference** (review of PR#2259). Even if the
+    /// spelling of the submitted item (8.3 short name, case difference) and the spelling of the
+    /// row the shell reports disagree, they are seen as the same item by [`match_key`]. With
+    /// literal containment alone, it would fall to `from_path`, `top_src` would disagree with the
+    /// submitted item, and the retry would discard the row. The name in the placement is taken
+    /// from the row's `src` (the shell's spelling), and the rename of an ancestor that literally
+    /// matches the capture's source is also picked up. A match at a non-separator position (`box`
+    /// and `box2`) is not picked up.
     #[test]
     fn an_owner_spelled_differently_from_the_row_is_still_found() {
         let tops = unnamed(&["C:\\SRC\\Box", "C:\\SRC\\Box2x"]);
@@ -2660,7 +2942,7 @@ mod tests {
         assert_eq!(
             item.top_src,
             PathBuf::from("C:\\SRC\\Box"),
-            "owner は投入した項目"
+            "the owner is the submitted item"
         );
         assert_eq!(item.rel_dir, segs(&["Box", "sub - コピー", "deep"]));
 
@@ -2671,7 +2953,11 @@ mod tests {
             UnfinishedKind::Skipped,
         );
         assert_eq!(plain.top_src, PathBuf::from("C:\\SRC\\Box"));
-        assert_eq!(plain.rel_dir, segs(&["box"]), "名前は行の綴りから採る");
+        assert_eq!(
+            plain.rel_dir,
+            segs(&["box"]),
+            "the name is taken from the row's spelling"
+        );
 
         let sibling = attribute_to_top_level(
             &tops,
@@ -2682,13 +2968,13 @@ mod tests {
         assert_eq!(
             sibling.top_src,
             PathBuf::from("C:\\src\\box2\\a.txt"),
-            "名前の接頭辞が同じだけの兄弟を配下とみなしている"
+            "a sibling that merely shares a name prefix is regarded as a descendant"
         );
     }
 
-    /// **入れ子の選択で、浅い項目だけが行と同じ表記でも、深い項目を owner にする**
-    /// （PR#2259 のレビュー）。文字どおりに一致した浅い `box` で止めると、再試行は
-    /// `dest\inner\` ではなく `dest\box\inner\` へ落ちる。
+    /// **In a nested selection, even if only the shallow item has the same spelling as the row,
+    /// the deep item becomes the owner** (review of PR#2259). Stopping at the shallow `box` that
+    /// matched literally would make the retry land in `dest\box\inner\` instead of `dest\inner\`.
     #[test]
     fn a_deeper_owner_spelled_differently_wins_over_a_literal_shallow_one() {
         let tops = unnamed(&["C:\\src\\box", "C:\\SRC\\BOX\\inner"]);
@@ -2702,9 +2988,10 @@ mod tests {
         assert_eq!(item.rel_dir, segs(&["inner"]));
     }
 
-    /// **器の外の写しは見ない。** トップレベル項目自身の行（`src == top`）は、捕捉が
-    /// あっても空のまま——別名は再試行が owner から引き継ぐ。宛先フォルダーの外を指す写しも
-    /// 採らず、要求どおりの名前へ倒す。
+    /// **A mapping outside the container is not looked at.** The row of the top-level item itself
+    /// (`src == top`) stays empty even if there is a capture — the other name is inherited by the
+    /// retry from the owner. A mapping that points outside the destination folder is also not
+    /// taken, and it falls to the requested name.
     #[test]
     fn captures_outside_the_top_level_or_the_destination_are_ignored() {
         let tops = unnamed(&["C:\\src\\box"]);
@@ -2729,16 +3016,17 @@ mod tests {
         assert_eq!(child.rel_dir, segs(&["box"]));
     }
 
-    // ─── Post イベントの畳み込みと中断の解釈（#1904）────────────────────────
+    // ─── Folding Post events and interpreting an abort (#1904) ────────────
 
-    /// `(パス, 顛末, hr)` の組を作る近道。
+    /// A shortcut to build a `(path, outcome, hr)` tuple.
     fn ev(path: &str, verdict: PostItemVerdict, hr: u32) -> (PathBuf, PostItemVerdict, u32) {
         (PathBuf::from(path), verdict, hr)
     }
 
-    /// **同じ項目には最後のイベントが効く。** シェルは `COPYENGINE_S_PENDING`（エラー UI
-    /// 表示中）を先に寄越してから本当の結末を送る（実測）。最初を残す変異を入れると、
-    /// 「スキップ」と「キャンセル」が保留のまま同じ顔になる。
+    /// **For the same item, the last event takes effect.** The shell first sends
+    /// `COPYENGINE_S_PENDING` (while the error UI is shown) and then the real result
+    /// (measurement). A mutation that keeps the first one makes [Skip] and [Cancel] look the same
+    /// while pending.
     #[test]
     fn folding_keeps_the_last_event_for_an_item() {
         let raw = vec![
@@ -2746,16 +3034,18 @@ mod tests {
             ev("C:\\s\\a.txt", PostItemVerdict::Failed, 0x8027_0000),
         ];
         let folded = fold_verdicts(&raw);
-        assert_eq!(folded.len(), 1, "同じ項目は 1 行に畳まれること");
+        assert_eq!(folded.len(), 1, "the same item must be folded into one row");
         assert_eq!(folded[0].1, PostItemVerdict::Failed);
-        assert_eq!(folded[0].2, 0x8027_0000, "hr も最後のものであること");
+        assert_eq!(folded[0].2, 0x8027_0000, "hr must also be the last one");
     }
 
-    /// **上書き確認を経て運べた項目は一覧に載らない**（PR#1915 の実機検証で見つかった穴の回帰）。
+    /// **An item that was carried after the overwrite confirmation is not listed** (regression of
+    /// the hole found in the in-app verification of PR#1915).
     ///
-    /// OS の確認 UI が出ている間は `COPYENGINE_S_PENDING` が届き、利用者が「コピーして
-    /// 置き換える」を選ぶと成功イベントが続く。成功を顛末バッファへ入れていなかったときは
-    /// `Pending` が最後のまま残り、**実際には上書きできた項目が理由「不明」で一覧に並んだ**。
+    /// While the OS confirmation UI is shown, `COPYENGINE_S_PENDING` arrives, and when the user
+    /// chooses [Copy and Replace], a success event follows. When successes were not put into the
+    /// outcome buffer, `Pending` remained as the last one, and **an item that had actually been
+    /// overwritten lined up in the list with the reason "unknown"**.
     #[test]
     fn an_item_that_succeeded_after_the_confirmation_is_not_listed() {
         let raw = vec![
@@ -2763,23 +3053,29 @@ mod tests {
             ev("C:\\s\\dup.txt", PostItemVerdict::Transferred, 0),
         ];
         let folded = fold_verdicts(&raw);
-        assert_eq!(folded[0].1, PostItemVerdict::Transferred, "最後が結末");
+        assert_eq!(
+            folded[0].1,
+            PostItemVerdict::Transferred,
+            "the last one is the result"
+        );
         let tops = TopLevels::new(Vec::new());
         let dest = Path::new("C:\\dest");
         assert!(
             unfinished_from_verdicts(&folded, &tops, dest).is_empty(),
-            "運べた項目が一覧に残っている: {:?}",
+            "a carried item remains in the list: {:?}",
             unfinished_from_verdicts(&folded, &tops, dest)
         );
     }
 
-    /// 畳んだ結果の並びは**初出の順**。並べ替えると、転送のどこで何が起きたのかを追えない。
+    /// The order of the folded result is **the order of first appearance**. If reordered, one
+    /// cannot follow what happened where in the transfer.
     #[test]
     fn folding_keeps_first_appearance_order() {
         let raw = vec![
             ev("C:\\s\\z.txt", PostItemVerdict::Skipped, 0x0027_0005),
             ev("C:\\s\\a.txt", PostItemVerdict::Skipped, 0x0027_0005),
-            // z.txt の 2 度目。**順番は動かさず、中身だけ入れ替わる**。
+            // The second event of z.txt. **The order does not move; only the contents are
+            // replaced.**
             ev("C:\\s\\z.txt", PostItemVerdict::Failed, 0x8027_0028),
         ];
         let folded = fold_verdicts(&raw);
@@ -2791,15 +3087,17 @@ mod tests {
         assert_eq!(folded[0].1, PostItemVerdict::Failed);
     }
 
-    /// 畳んだ顛末を一覧の行へ落とす写像。**保留のまま終わった項目は `Unknown`**——
-    /// 運ばれたかどうかが分かっていないので、「運べた」側へも「スキップ」側へも倒さない。
+    /// The mapping that turns folded outcomes into rows of the list. **An item that ended while
+    /// pending is `Unknown`** — it is not known whether it was carried, so it falls neither to the
+    /// "carried" side nor to the "skip" side.
     #[test]
     fn unfinished_items_carry_their_reason() {
         let folded = vec![
             ev("C:\\s\\skip.txt", PostItemVerdict::Skipped, 0x0027_0005),
             ev("C:\\s\\fail.txt", PostItemVerdict::Failed, 0x8027_0028),
             ev("C:\\s\\hang.txt", PostItemVerdict::Pending, 0x0027_000B),
-            // 運べた項目はここには来ない（sink が `captured` へ回す）が、写像としても落とす。
+            // A carried item does not come here (the sink routes it to `captured`), but the mapping
+            // drops it too.
             ev("C:\\s\\ok.txt", PostItemVerdict::Transferred, 0),
         ];
         let tops = TopLevels::new(Vec::new());
@@ -2808,27 +3106,31 @@ mod tests {
             .iter()
             .map(|u| (u.src.clone(), std::mem::discriminant(&u.kind)))
             .collect();
-        assert_eq!(kinds.len(), 3, "運べた項目は一覧に入らない: {out:?}");
+        assert_eq!(
+            kinds.len(),
+            3,
+            "a carried item does not enter the list: {out:?}"
+        );
         assert_eq!(out[0].src, PathBuf::from("C:\\s\\skip.txt"));
         assert!(matches!(out[0].kind, UnfinishedKind::Skipped));
         assert!(matches!(out[1].kind, UnfinishedKind::Failed { .. }));
         assert!(
             matches!(out[2].kind, UnfinishedKind::Unknown),
-            "保留のまま終わった項目はスキップへ畳まないこと: {:?}",
+            "an item that ended while pending must not be folded into a skip: {:?}",
             out[2].kind
         );
     }
 
-    /// 中断の印が立っていないなら、顛末に何が在っても報告は変わらない。
+    /// If the abort mark is not raised, the report does not change whatever the outcomes are.
     #[test]
     fn no_abort_means_no_cancellation() {
         let folded = vec![ev("C:\\s\\a.txt", PostItemVerdict::Failed, 0x8027_0000)];
         assert!(abort_verdict(false, &folded).is_none());
     }
 
-    /// **説明の付かない中断は従来どおりキャンセル**（#578 の保護）。顛末が 1 件も無いのに
-    /// 中断の印だけが立っている状態がそれで、ここを成功へ倒すと、何も運ばなかった転送が
-    /// 「完了」として履歴に載る。
+    /// **An unexplained abort stays a cancel as before** (the protection of #578). That is the
+    /// state where there is no outcome at all and only the abort mark is raised; if this fell to
+    /// success, a transfer that carried nothing would be recorded in the history as "completed".
     #[test]
     fn an_unexplained_abort_stays_a_cancellation() {
         assert!(matches!(
@@ -2837,8 +3139,9 @@ mod tests {
         ));
     }
 
-    /// **利用者のキャンセルが項目に届いていれば、他に何が在ってもキャンセル。**
-    /// スキップが混ざっているだけで成功へ倒れると、止めたはずの転送が完了扱いになる。
+    /// **If the user's cancel has reached an item, it is a cancel whatever else there is.** If it
+    /// fell to success merely because a skip was mixed in, a transfer that was supposed to be
+    /// stopped would be treated as completed.
     #[test]
     fn a_user_cancellation_among_the_items_wins() {
         let folded = vec![
@@ -2851,9 +3154,9 @@ mod tests {
         ));
     }
 
-    /// **スキップが中断を説明しているなら、キャンセルにはしない**（#1904 が直した側）。
-    /// ここが `Some` に戻ると、利用者が自分で「スキップ」を選んだ転送が
-    /// 「キャンセルされました」になる——他の項目は運ばれているのに。
+    /// **If a skip explains the abort, it is not made a cancel** (the side fixed by #1904). If
+    /// this goes back to `Some`, a transfer in which the user themselves chose [Skip] becomes
+    /// "Operation cancelled." — although the other items were carried.
     #[test]
     fn an_abort_explained_by_a_skip_is_not_a_cancellation() {
         let folded = vec![ev(
@@ -2863,24 +3166,25 @@ mod tests {
         )];
         assert!(
             abort_verdict(true, &folded).is_none(),
-            "利用者が選んだスキップをキャンセルとして報告している"
+            "a skip the user chose is reported as a cancel"
         );
     }
 
-    /// 失敗が中断を説明している場合も同じ。**キャンセルではなく取りこぼし**として、
-    /// 呼び出し側が `ItemsNotTransferred` で項目を名指しする。
+    /// The same holds when a failure explains the abort. As **a miss, not a cancel**, the caller
+    /// names the item with `ItemsNotTransferred`.
     #[test]
     fn an_abort_explained_by_a_failure_is_not_a_cancellation() {
         let folded = vec![ev(
             "C:\\s\\locked.txt",
             PostItemVerdict::Failed,
-            0x8027_0028, // COPYENGINE_E_SHARING_VIOLATION_DEST（キャンセルではない）
+            0x8027_0028, // COPYENGINE_E_SHARING_VIOLATION_DEST (not a cancel)
         )];
         assert!(abort_verdict(true, &folded).is_none());
     }
 
-    /// **運べた項目だけでは中断を説明したことにならない。** `Transferred` を「説明」に
-    /// 数える変異を入れると、説明の付かない中断が成功へ倒れて #578 の保護が消える。
+    /// **Carried items alone do not explain an abort.** A mutation that counts `Transferred` as an
+    /// "explanation" makes an unexplained abort fall to success and removes the protection of
+    /// #578.
     #[test]
     fn transferred_items_do_not_explain_an_abort() {
         let folded = vec![ev("C:\\s\\ok.txt", PostItemVerdict::Transferred, 0)];
@@ -2892,7 +3196,7 @@ mod tests {
 
     #[test]
     fn build_outcomes_no_conflict_is_not_overwrite() {
-        // 事前存在なし＆実宛先が想定どおり → overwrote=false。
+        // Did not pre-exist and the actual destination is as expected → overwrote=false.
         let items = vec![intended("C:\\s\\a.txt", "C:\\d\\a.txt", false)];
         let captured = vec![(PathBuf::from("C:\\s\\a.txt"), PathBuf::from("C:\\d\\a.txt"))];
         let out = build_outcomes(
@@ -2907,7 +3211,8 @@ mod tests {
 
     #[test]
     fn build_outcomes_existing_dest_is_overwrite() {
-        // 事前存在あり＆実宛先＝想定宛先 → overwrote=true（OS が置換した）。大文字小文字差は無視。
+        // Pre-existed and the actual destination = the expected destination → overwrote=true (the
+        // OS replaced it). Case differences are ignored.
         let items = vec![intended("C:\\s\\a.txt", "C:\\d\\a.txt", true)];
         let captured = vec![(PathBuf::from("c:\\s\\a.txt"), PathBuf::from("C:\\d\\a.txt"))];
         let out = build_outcomes(
@@ -2920,7 +3225,8 @@ mod tests {
 
     #[test]
     fn build_outcomes_auto_renamed_is_not_overwrite() {
-        // 事前存在ありでも、OS が自動リネーム（別パス）したなら既存は失われていない → overwrote=false。
+        // Even if it pre-existed, if the OS renamed automatically (a different path) the existing
+        // item was not lost → overwrote=false.
         let items = vec![intended("C:\\s\\a.txt", "C:\\d\\a.txt", true)];
         let captured = vec![(
             PathBuf::from("C:\\s\\a.txt"),
@@ -2937,16 +3243,19 @@ mod tests {
 
     #[test]
     fn build_outcomes_missing_capture_is_unclean() {
-        // 捕捉漏れ（成功したが Post コールバック未到達）は安全側で overwrote=true。
+        // A missed capture (succeeded but the Post callback did not arrive) is overwrote=true on
+        // the safe side.
         let items = vec![intended("C:\\s\\a.txt", "C:\\d\\a.txt", false)];
         let out = build_outcomes(items, &[], Uncaptured::AssumeTransferred(&HashSet::new()));
         assert!(out[0].overwrote);
     }
 
-    /// #2502: 成功時の推定は、**届かなかったと名乗った項目**（スキップ・保留）を巻き込まない。
-    /// 何も名乗らなかった項目だけを従来どおり「運べた（上書き扱い）」と推定する。推定の除外を
-    /// 消すと、スキップした `skip.txt` が実績に載って落ちる——移動の Undo / Redo でその項目が
-    /// 記録ごと向こう側へ移り、次の操作の投入前チェックで記録が破棄される。
+    /// #2502: The inference on success does not drag in **items that declared they did not
+    /// arrive** (skip, pending). Only items that declared nothing are inferred as "carried
+    /// (treated as an overwrite)" as before. If the exclusion from the inference is removed, the
+    /// skipped `skip.txt` gets into the results and this fails — in the Undo / Redo of a move that
+    /// item would move to the other side together with the record, and the record would be
+    /// discarded by the pre-submission check of the next operation.
     #[test]
     fn assume_transferred_spares_items_that_reported_a_skip() {
         let items = vec![
@@ -2959,8 +3268,9 @@ mod tests {
             PathBuf::from("C:\\s\\ok.txt"),
             PathBuf::from("C:\\d\\ok.txt"),
         )];
-        // 大文字小文字の違う綴りで名乗っても同じ項目として外す（照合は `match_key`）。
-        // `skip.txt` は保留の後に結末が来る（最後のイベントで判定する）。
+        // Even if declared in a spelling with different case, it is removed as the same item (the
+        // check is `match_key`). `skip.txt` gets its result after pending (judged by the last
+        // event).
         let raw = vec![
             ev("C:\\s\\ok.txt", PostItemVerdict::Transferred, 0),
             ev("C:\\s\\skip.txt", PostItemVerdict::Pending, 0x0027_000B),
@@ -2968,7 +3278,11 @@ mod tests {
             ev("C:\\s\\pending.txt", PostItemVerdict::Pending, 0x0027_000B),
         ];
         let (folded, keys) = fold_verdicts_keyed(&raw);
-        assert_eq!(folded.len(), keys.len(), "キーは畳んだ列と同数であること");
+        assert_eq!(
+            folded.len(),
+            keys.len(),
+            "the keys must be as many as the folded list"
+        );
         let not_arrived = not_arrived_keys(&folded, &keys);
         let out = build_outcomes(
             items,
@@ -2979,18 +3293,19 @@ mod tests {
         assert_eq!(
             srcs,
             vec![Path::new("C:\\s\\ok.txt"), Path::new("C:\\s\\silent.txt")],
-            "スキップ・保留と名乗った項目は実績に載らないこと"
+            "items that declared skip or pending must not be in the results"
         );
         assert!(!out[0].overwrote);
         assert!(
             out[1].overwrote,
-            "何も名乗らなかった項目は従来どおり推定する"
+            "an item that declared nothing is inferred as before"
         );
     }
 
-    /// 捕捉漏れで「運べた」と推定した項目だけが返る（#1387。検証できない項目を「未検証」で報せる材料）。
-    /// 捕捉できた項目は対象外（検証できる）、シェルが届かなかったと名乗った項目も対象外
-    /// （運べたと推定していない）、どちらでもない項目だけが対象。
+    /// Only items inferred as "carried" because of a missed capture are returned (#1387; the
+    /// material for reporting items that cannot be verified as "not verified"). Captured items are
+    /// excluded (they can be verified), items the shell declared as not arrived are also excluded
+    /// (they were not inferred as carried), and only items that are neither are targeted.
     #[test]
     fn build_outcomes_reports_only_the_items_it_assumed() {
         let items = vec![
@@ -3010,11 +3325,12 @@ mod tests {
             Uncaptured::AssumeTransferred(&not_arrived),
             match_key,
         );
-        assert_eq!(dests.len(), 2, "捕捉できた分と推定した分");
+        assert_eq!(dests.len(), 2, "the captured part and the inferred part");
         assert_eq!(assumed, vec![PathBuf::from("C:\\s\\silent.txt")]);
     }
 
-    /// 失敗時（`Uncaptured::Drop`）は推定しないので、推定した項目の列も空。
+    /// On failure (`Uncaptured::Drop`) nothing is inferred, so the list of inferred items is also
+    /// empty.
     #[test]
     fn build_outcomes_assumes_nothing_on_failure() {
         let items = vec![intended("C:\\s\\silent.txt", "C:\\d\\silent.txt", false)];
@@ -3023,11 +3339,12 @@ mod tests {
         assert!(assumed.is_empty());
     }
 
-    /// 失敗時の捕捉漏れは**実績から落とす**（#1720）。
+    /// A missed capture on failure is **dropped from the results** (#1720).
     ///
-    /// 成功時の「安全側で転送された扱い」は全項目を queue できたと分かっているからこそ成り立つ。
-    /// 失敗時は queue できなかった項目がそのまま捕捉漏れとして現れるので、同じ扱いをすると
-    /// **存在しない宛先**を Undo の対象に載せることになる（copy の Undo は dest をごみ箱送りする）。
+    /// The "treated as transferred on the safe side" on success holds only because it is known
+    /// that all items could be queued. On failure, an item that could not be queued shows up as a
+    /// missed capture as it is, so the same treatment would put a **nonexistent destination** into
+    /// the target of Undo (the Undo of a copy sends dest to the Recycle Bin).
     #[test]
     fn build_outcomes_drops_uncaptured_items_on_failure() {
         let items = vec![
@@ -3039,14 +3356,18 @@ mod tests {
             PathBuf::from("C:\\d\\ok.txt"),
         )];
         let out = build_outcomes(items, &captured, Uncaptured::Drop);
-        assert_eq!(out.len(), 1, "転送できた分だけが残ること: {out:?}");
+        assert_eq!(
+            out.len(),
+            1,
+            "only what was transferred must remain: {out:?}"
+        );
         assert_eq!(out[0].src, PathBuf::from("C:\\s\\ok.txt"));
         assert!(!out[0].overwrote);
     }
 
     #[test]
     fn build_outcomes_descendant_events_are_ignored() {
-        // 配下項目の Post イベントはトップレベル src と一致しないため除外される。
+        // The Post events of items beneath do not match the top-level src, so they are excluded.
         let items = vec![intended("C:\\s\\dir", "C:\\d\\dir", false)];
         let captured = vec![
             (PathBuf::from("C:\\s\\dir"), PathBuf::from("C:\\d\\dir")),
@@ -3064,9 +3385,10 @@ mod tests {
         assert_eq!(out[0].dest, PathBuf::from("C:\\d\\dir"));
     }
 
-    /// 同じキーが 2 度来たら**先勝ち**（`find` と同じ意味）。2 件目が返ると落ちる（#2042）。
+    /// If the same key comes twice, **the first wins** (the same meaning as `find`). If the second
+    /// were returned, this would fail (#2042).
     ///
-    /// `match_key` は小文字化するので大文字小文字違いは同キーになる。
+    /// `match_key` lowercases, so a case difference gives the same key.
     #[test]
     fn index_by_key_keeps_the_first_entry_for_a_duplicate_key() {
         let first = PathBuf::from("C:\\s\\a.txt");
@@ -3078,17 +3400,21 @@ mod tests {
             (second.as_path(), &second_value),
         ];
         let index = index_by_key(entries, match_key);
-        assert_eq!(index.len(), 1, "同じキーは 1 件にまとまること");
+        assert_eq!(
+            index.len(),
+            1,
+            "the same key must be gathered into one entry"
+        );
         assert_eq!(
             index.get(&match_key(&first)),
             Some(&&first_value),
-            "先勝ちで 1 件目が残ること"
+            "the first must remain because the first wins"
         );
     }
 
-    /// 索引を 1 回組んでから引くので、captured の各要素は**1 回だけ**キー化される
-    /// （#2042）。旧実装（intended n 件 × captured n 件の `find`）では 64·65/2 = 2080 回
-    /// キー化されるので、そちらのままだと `calls == 64` で落ちる。
+    /// The index is built once and then looked up, so each element of captured is keyed **only
+    /// once** (#2042). The old implementation (a `find` over n intended × n captured) would key
+    /// 64·65/2 = 2080 times, so if it stayed that way this would fail with `calls == 64`.
     #[test]
     fn build_outcomes_keys_each_capture_once() {
         let n = 64usize;
@@ -3125,7 +3451,7 @@ mod tests {
         assert_eq!(
             calls.get(),
             n,
-            "captured の各要素は 1 回だけキー化されること（n² にならない）"
+            "each element of captured must be keyed only once (not n²)"
         );
         assert_eq!(out.len(), n);
         for (i, dest) in out.iter().enumerate() {
@@ -3133,14 +3459,18 @@ mod tests {
         }
     }
 
-    /// **途中で止めた転送（大半が未一致・`Drop`）でも、キー化は captured の件数で済むこと（#2038）。**
+    /// **Even for a transfer stopped midway (most items unmatched, `Drop`), keying must stay within
+    /// the number of captured items (#2038).**
     ///
-    /// 上の `build_outcomes_keys_each_capture_once` は全件一致の形しか固定していない。実際に
-    /// 痛かったのはキャンセル——intended n 件のうち一致が無い (n−k) 件が、旧実装の `find` では
-    /// captured k 件を**毎回最後まで**走査する。6000 件中 329 件で止めた転送で完了通知が
-    /// 552 秒遅れた（転送自体は即止まっていたので、利用者には「止まったのに窓が閉じない」）。
+    /// The `build_outcomes_keys_each_capture_once` above pins only the shape where all items match.
+    /// What actually hurt was a cancel — of the n intended items, the (n−k) with no match made the
+    /// old implementation's `find` scan the k captured items **to the end every time**. In a
+    /// transfer stopped at 329 of 6000 items, the completion notification was delayed by 552
+    /// seconds (the transfer itself stopped immediately, so to the user it was "it stopped but the
+    /// window does not close").
     ///
-    /// 旧実装なら (64−8)×8 + 8·9/2 = 484 回キー化されるので `calls == 8` で落ちる。
+    /// The old implementation would key (64−8)×8 + 8·9/2 = 484 times, so this fails with
+    /// `calls == 8`.
     #[test]
     fn a_cancelled_transfer_keys_each_capture_once_even_when_most_items_are_uncaptured() {
         let n = 64usize;
@@ -3154,7 +3484,7 @@ mod tests {
                 )
             })
             .collect();
-        // 先頭 k 件だけが運ばれたところで止まった形。
+        // The shape where it stopped after only the first k items were carried.
         let captured: Vec<(PathBuf, PathBuf)> = (0..k)
             .map(|i| {
                 (
@@ -3174,12 +3504,12 @@ mod tests {
         assert_eq!(
             calls.get(),
             k,
-            "未一致の intended が captured を走査し直している（キャンセルで n·k になる形）"
+            "an unmatched intended rescans captured (the shape that becomes n·k on a cancel)"
         );
         assert_eq!(
             out.len(),
             k,
-            "運ばれた分だけが実績に残ること（未一致は落とす）"
+            "only what was carried must remain in the results (unmatched ones are dropped)"
         );
         for (i, dest) in out.iter().enumerate() {
             assert_eq!(dest.dest, PathBuf::from(format!("C:\\d\\f{i}.txt")));

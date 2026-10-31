@@ -18,32 +18,35 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use zip::write::SimpleFileOptions;
 
-/// アーカイブへ書き出す 1 件を、形式に依らない形で表す（#866）。
+/// One item to write into the archive, expressed independently of the format (#866).
 struct PlannedEntry {
-    /// 実ファイル／ディレクトリのパス。
+    /// Path of the real file or directory.
     path: PathBuf,
-    /// アーカイブ内の名前。区切りは常に `/`。
+    /// Name inside the archive. The separator is always `/`.
     name: String,
     is_dir: bool,
 }
 
-/// 全形式の書き出しが共有する文脈。
+/// Context shared by the writers of every format.
 struct WriteContext<'a> {
-    /// 進捗表示の分母。ディレクトリエントリは含めない（ZIP 専用だったころと同じ数え方）。
+    /// Denominator of the progress display. Directory entries are not included (counted the same
+    /// way as when only ZIP existed).
     total_files: usize,
     progress_callback: ProgressCallback<'a>,
     cancellation_token: Option<&'a std::sync::atomic::AtomicBool>,
 }
 
-/// `srcs` を走査し、アーカイブへ書き出す順に 1 件ずつ `visit` へ渡す。
+/// Walks `srcs` and hands the items to `visit` one at a time, in the order they are written into
+/// the archive.
 ///
-/// 形式ごとに走査を書き起こすと「ディレクトリは `src.parent()` 起点で名前を作る」規則が
-/// 分岐の数だけ複製され、片方だけ直す事故になるので、走査はここに 1 つだけ置く。
-/// キャンセル判定も同じ理由でここへ集約する（各 writer 側では見ない）。
+/// If the walk were written out per format, the rule "a directory builds its names from the origin
+/// `src.parent()`" would be duplicated once per branch, and a fix could land in only one of them,
+/// so the walk lives in exactly one place, here. The cancellation check is gathered here for the
+/// same reason (the individual writers do not look at it).
 ///
-/// **一覧を作らず逐次渡す**のは、`srcs` に巨大なツリーを指定されたときにエントリ数ぶんの
-/// `PathBuf` + `String` を抱え込まないため。ZIP 専用だったころも「数える走査」と「書く走査」の
-/// 2 周で、どちらも保持はしていなかった。
+/// **The items are passed one by one instead of building a list** so that a huge tree given in
+/// `srcs` does not make us hold one `PathBuf` + `String` per entry. Even when only ZIP existed,
+/// there were two passes, a "counting walk" and a "writing walk", and neither kept the entries.
 fn for_each_entry<F>(
     srcs: &[PathBuf],
     cancellation_token: Option<&std::sync::atomic::AtomicBool>,
@@ -99,7 +102,8 @@ where
     Ok(())
 }
 
-/// 進捗表示の分母（ファイル数）を先に数える。ディレクトリエントリは含めない。
+/// Counts the denominator of the progress display (the number of files) up front. Directory
+/// entries are not included.
 fn count_files(
     srcs: &[PathBuf],
     cancellation_token: Option<&std::sync::atomic::AtomicBool>,
@@ -114,10 +118,11 @@ fn count_files(
     Ok(total)
 }
 
-/// 1 ファイルぶんの書き出しを進捗通知で挟む。
+/// Brackets the writing of one file with progress notifications.
 ///
-/// 「開始時 `processed_bytes = 0`・完了時 `processed_bytes = file_size` の 2 回」という
-/// 通知契約は ZIP 時代から進捗ダイアログ側が前提にしているので、全形式で同じ helper を通す。
+/// The progress dialog has assumed, since the ZIP-only days, a notification contract of two calls:
+/// `processed_bytes = 0` at the start and `processed_bytes = file_size` at completion. So every
+/// format goes through this same helper.
 fn with_file_progress<F>(
     entry: &PlannedEntry,
     ctx: &WriteContext<'_>,
@@ -151,21 +156,23 @@ where
     Ok(())
 }
 
-// 圧縮レベル（#1454）をクレートごとの数値へ読み替える。
+// Translates the compression level (#1454) into the number each crate uses.
 //
-// **どの関数も 6 段階すべてに腕を持つ**。形式が選択肢として出さないレベルも届きうる
-// （名前欄へ打った拡張子が形式コンボより優先される）ので、`compress_items` の入口で
-// [`ArchiveFormat::nearest_level`] を通して寄せてはいるが、ここで `_ => ` や
-// `unreachable!()` を書くと、寄せ方を変えた将来の 1 行が黙って壊れるか panic する。
-// とりわけ **bzip2 は 1..=9 の外で panic する**（`bzip2::Compression::new(0)`）ので、
-// 「起こらないはず」に頼らず値そのものを定義しておく。
+// **Every function has an arm for all 6 levels.** A level that the format does not offer as a
+// choice can still arrive (an extension typed into the name field takes precedence over the format
+// combo box). `compress_items` snaps the level at its entry via [`ArchiveFormat::nearest_level`],
+// but writing `_ => ` or `unreachable!()` here would mean that a future one-line change to how the
+// level is snapped silently breaks things or panics. In particular **bzip2 panics outside 1..=9**
+// (`bzip2::Compression::new(0)`), so the values themselves are defined rather than relying on
+// "this should not happen".
 //
-// 数値は 7-Zip / DOpus が同じ段階に割り当てているあたりに合わせてある。段階の名前
-// （最速・標準・最高圧縮）が形式をまたいで同じ意味に読めることを優先し、クレートの
-// 既定値そのものには合わせていない。
+// The numbers follow roughly what 7-Zip / DOpus assign to the same step. The priority is that the
+// names of the steps ("Fastest", "Normal", "Best") read the same across formats; they are
+// not matched to the crates' own defaults.
 
-/// ZIP の圧縮方法と Deflate のレベル。無圧縮は方法そのものを `Stored` にする
-/// （Deflate のレベル 0 は「圧縮しない Deflate ストリーム」で、格納より少しだけ大きい）。
+/// The ZIP compression method and the Deflate level. No compression makes the method itself
+/// `Stored` (Deflate level 0 is "a Deflate stream that does not compress", and is slightly larger
+/// than storing).
 fn zip_method_and_level(level: CompressionLevel) -> (zip::CompressionMethod, Option<i64>) {
     match level {
         CompressionLevel::Store => (zip::CompressionMethod::Stored, None),
@@ -177,7 +184,7 @@ fn zip_method_and_level(level: CompressionLevel) -> (zip::CompressionMethod, Opt
     }
 }
 
-/// 7z の内容メソッド。無圧縮は `COPY`、それ以外は LZMA2 のプリセット。
+/// The content method of 7z. No compression is `COPY`; anything else is an LZMA2 preset.
 fn sevenz_content_method(level: CompressionLevel) -> sevenz_rust2::EncoderConfiguration {
     use sevenz_rust2::EncoderMethod;
     use sevenz_rust2::encoder_options::Lzma2Options;
@@ -193,7 +200,8 @@ fn sevenz_content_method(level: CompressionLevel) -> sevenz_rust2::EncoderConfig
     Lzma2Options::from_level(preset).into()
 }
 
-/// gzip（Deflate）の 0-9。無圧縮は tar 系では選べないので最速と同じにする。
+/// gzip (Deflate) 0-9. No compression cannot be chosen for the tar family, so it is treated the
+/// same as fastest.
 fn gzip_level(level: CompressionLevel) -> u32 {
     match level {
         CompressionLevel::Store | CompressionLevel::Fastest => 1,
@@ -204,7 +212,7 @@ fn gzip_level(level: CompressionLevel) -> u32 {
     }
 }
 
-/// bzip2 の 1-9（**0 と 10 以上は panic する**）。値はブロックサイズ（100 KiB 単位）でもある。
+/// bzip2 1-9 (**0 and 10 or more panic**). The value is also the block size (in units of 100 KiB).
 fn bzip2_level(level: CompressionLevel) -> u32 {
     match level {
         CompressionLevel::Store | CompressionLevel::Fastest => 1,
@@ -215,7 +223,8 @@ fn bzip2_level(level: CompressionLevel) -> u32 {
     }
 }
 
-/// xz のプリセット 0-9。0 も圧縮する（辞書が小さいだけ）ので、無圧縮は最速と同じにする。
+/// xz presets 0-9. Preset 0 also compresses (it only has a smaller dictionary), so no compression
+/// is treated the same as fastest.
 fn xz_level(level: CompressionLevel) -> u32 {
     match level {
         CompressionLevel::Store | CompressionLevel::Fastest => 0,
@@ -226,8 +235,9 @@ fn xz_level(level: CompressionLevel) -> u32 {
     }
 }
 
-/// zstd の 1-22。最高圧縮を 22 ではなく 19 にしてあるのは、20 以上が「ultra」＝展開側にも
-/// 大きなメモリを要求する領域で、書庫を配る用途の既定として強すぎるため。
+/// zstd 1-22. Best compression is 19 rather than 22 because 20 and above is "ultra", i.e. the
+/// range that also demands a large amount of memory on the extracting side, which is too strong
+/// as a default for distributing archives.
 fn zstd_level(level: CompressionLevel) -> i32 {
     match level {
         CompressionLevel::Store | CompressionLevel::Fastest => 1,
@@ -238,7 +248,8 @@ fn zstd_level(level: CompressionLevel) -> i32 {
     }
 }
 
-/// 書庫の出力ファイルを作る。直接の書き込みなので昇格できない。アクセス拒否は専用の文言へ（#2343）。
+/// Creates the output file of the archive. It is a direct write, so it cannot be elevated. Access
+/// denial gets a dedicated message (#2343).
 fn create_archive_file(dest: &Path) -> Result<File, AppError> {
     File::create(dest).map_err(|e| write_denied::admin_required_or(AppError::Io(e), dest))
 }
@@ -257,13 +268,15 @@ fn write_zip(
         .compression_method(method)
         .compression_level(compression_level)
         .unix_permissions(0o755);
-    // ディレクトリエントリには鍵を掛けない（#1650）。中身が 0 バイトなので秘密は無く、
-    // 一方で「長さ 0 の AES ストリーム」の解釈は実装ごとに揺れる。7-Zip / エクスプローラーで
-    // 開けることを優先し、暗号化はファイルエントリだけに掛ける。
-    // 鍵は ANSI コードページのバイト列にする（#2178。[`zip_utils::password_bytes`]）。ZIP は
-    // 鍵の符号化を定めておらず、同じ機の 7-Zip / Explorer / bsdtar が `秘密` を ACP で読む
-    // （実測）ので、UTF-8 で暗号化すると NextFiler で作った非 ASCII 鍵の書庫が他のツールで
-    // 開けない。
+    // Directory entries are not locked with the key (#1650). Their content is 0 bytes, so there is
+    // no secret in them, while the interpretation of "a zero-length AES stream" varies between
+    // implementations. Being able to open the archive in 7-Zip / Explorer takes priority, so
+    // encryption is applied to file entries only.
+    // The key is turned into a byte string in the ANSI code page (#2178.
+    // [`zip_utils::password_bytes`]). ZIP does not define how the key is encoded, and 7-Zip /
+    // Explorer / bsdtar on the same machine read `秘密` in the ACP (measurement), so encrypting
+    // in UTF-8 would make an archive created by NextFiler with a non-ASCII key impossible to open
+    // in other tools.
     //
     // [`zip_utils::password_bytes`]: crate::infrastructure::zip_utils::password_bytes
     let key = password.map(|pw| {
@@ -287,9 +300,9 @@ fn write_zip(
         with_file_progress(&entry, ctx, &mut processed, || {
             zip.start_file(entry.name.as_str(), file_options)
                 .map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
-            // 7z / tar 系と同じくストリーミングで流し込む（#1276）。`read_to_end` だと
-            // 入力サイズぶんの `Vec` を一度に確保するので、巨大なファイルでそのまま破綻する。
-            // `ZipWriter` は `start_file` の後 `Write` なので `io::copy` がそのまま使える。
+            // Stream the data in, the same as for 7z / the tar family (#1276). `read_to_end` would
+            // allocate a `Vec` of the input size at once and break outright on a huge file.
+            // `ZipWriter` is a `Write` after `start_file`, so `io::copy` can be used as it is.
             let mut f =
                 ArchiveSource::open(&entry.path, ctx.cancellation_token).map_err(AppError::Io)?;
             std::io::copy(&mut f, &mut zip).map_err(AppError::Io)?;
@@ -313,21 +326,23 @@ fn write_7z(
     let mut writer = sevenz_rust2::ArchiveWriter::new(file)
         .map_err(|e| AppError::ArchiveError(e.to_string().into()))?;
 
-    // `set_content_methods` は既定（LZMA2 のプリセット 6）を**置き換える**。#1454 以前は
-    // 暗号化するときだけ呼んでいたが、レベルを選べるようになったので常に組み立てる。
+    // `set_content_methods` **replaces** the default (LZMA2 preset 6). Before #1454 it was called
+    // only when encrypting, but now that the level can be chosen we always build the list.
     //
-    // **並びは「ファイルに近いほうが先頭」**（`ArchiveWriter::create_writer` が先頭から順に
-    // 出力側を包むので、生データを最初に受け取るのは**末尾**の要素）。鍵を先頭・圧縮を末尾に
-    // 置くことで「圧縮してから暗号化」になる。逆順にすると暗号文を圧縮することになり、
-    // 縮まない書庫ができる（#1650 でこの並びのまま 7-Zip との相互運用まで実測済み）。
+    // **The order is "the one closest to the file comes first"** (`ArchiveWriter::create_writer`
+    // wraps the output side starting from the head, so the element that receives the raw data
+    // first is the **last** one). Putting the key first and the compression last gives "compress,
+    // then encrypt". The reverse order would compress ciphertext and produce an archive that does
+    // not shrink (#1650 measured interoperability with 7-Zip with this very order).
     let mut methods = Vec::new();
     if let Some(pw) = password {
         use sevenz_rust2::Password;
         use sevenz_rust2::encoder_options::AesEncoderOptions;
 
-        // **ヘッダーは暗号化しない**（7-Zip GUI の「ファイル名を暗号化」が既定で off なのに
-        // 合わせる）。on にすると鍵なしでは一覧すら出せない書庫になり、既定として強すぎる。
-        // 中身だけを暗号化した 7z は鍵なしでも一覧が出て、中身の取り出しだけが失敗する。
+        // **The header is not encrypted** (matching the 7-Zip GUI, where "Encrypt file names" is
+        // off by default). Turning it on makes an archive that cannot even be listed without the
+        // key, which is too strong as a default. A 7z with only its content encrypted still shows
+        // its listing without the key, and only extracting the content fails.
         writer.set_encrypt_header(false);
         methods.push(AesEncoderOptions::new(Password::new(pw)).into());
     }
@@ -362,48 +377,57 @@ fn write_7z(
     Ok(())
 }
 
-/// tar のエントリを `w` へ流し込み、末尾（trailer）まで書いた `w` を返す。
+/// Streams the tar entries into `w` and returns `w` after writing through the trailer.
 ///
-/// 圧縮を掛ける形式は呼び出し側がエンコーダーで `w` を包んで渡し、戻った値を `finish()` する。
-/// tar 部分の組み立ては全 tar 系で完全に同一なので、ここだけを共有する。
+/// For a format that applies compression, the caller wraps `w` in the encoder before passing it
+/// in, and calls `finish()` on the returned value. The assembly of the tar part is exactly the
+/// same for every tar-family format, so only that part is shared here.
 fn write_tar_into<W: Write>(w: W, srcs: &[PathBuf], ctx: &WriteContext<'_>) -> Result<W, AppError> {
     write_tar_with(w, srcs, ctx, |path| {
         let src = ArchiveSource::open(path, ctx.cancellation_token)?;
-        // ヘッダーは開いたハンドル自身の metadata から。`fs::metadata(path)` を別に取ると、
-        // その間に対象が置き換えられたとき旧ファイルの size と新ファイルの本文が組み合わさる。
+        // The header comes from the metadata of the opened handle itself. Taking
+        // `fs::metadata(path)` separately would, if the target is replaced in between, combine
+        // the size of the old file with the body of the new file.
         let meta = src.metadata()?;
         Ok((meta, src))
     })
 }
 
-/// [`write_tar_into`] の本体。圧縮元を開く手 `open` を外から受け取る。
+/// The body of [`write_tar_into`]. It receives from outside the `open` function that opens the
+/// source to compress.
 ///
-/// `open` は本文の読み口と、**その読み口と同じファイルの** metadata を一組で返す
-/// （ヘッダーの size / mtime / mode はこの metadata から採る）。パスから別に取った metadata を
-/// 返してはならない——読み口を開くまでの間に対象が原子的に置き換えられると（同期ソフト・
-/// temp+rename の保存）、旧ファイルの size を持つヘッダーに新ファイルの本文が続き、
-/// `tar::Builder::append_data` はそれを検査しないので壊れた書庫が `Ok` で出来上がる
-/// （PR#2101 レビュー）。本番は [`ArchiveSource::open`] + [`ArchiveSource::metadata`]
-/// （NAS の一過性エラーを開き直して再開する読み口・#2074）。テストは失敗を差し込む mock を
-/// 返して「tar 書き出し中の os error 59 が再開される」ことを直接測る。#2082 で zip / 7z の
-/// 圧縮元は `ArchiveSource` に乗ったが、tar 系は `tar::Builder::append_path_with_name` に
-/// 任せていて `File::open` がクレートの中にあったので、読み口を差し替えられなかった（#2089）。
+/// `open` returns, as a pair, the reader of the body and the metadata **of the same file as that
+/// reader** (the header's size / mtime / mode are taken from this metadata). It must not return
+/// metadata taken separately from the path — if the target is atomically replaced (sync software,
+/// a temp+rename save) before the reader is opened, the header carrying the old file's size is
+/// followed by the new file's body, and `tar::Builder::append_data` does not check that, so a
+/// broken archive is produced as `Ok` (PR#2101 review). In production it is
+/// [`ArchiveSource::open`] + [`ArchiveSource::metadata`] (a reader that reopens and resumes after
+/// a transient NAS error, #2074). The tests return a mock that injects failures, to measure
+/// directly that "os error 59 during tar writing is resumed". In #2082 the sources of zip / 7z
+/// moved onto `ArchiveSource`, but the tar family left it to
+/// `tar::Builder::append_path_with_name`, whose `File::open` is inside the crate, so the reader
+/// could not be swapped (#2089).
 ///
-/// **ヘッダーの組み立ては `append_path_with_name` のファイルの腕と同じ手順**——
-/// 開いたハンドルの metadata → `Header::new_gnu` → `set_metadata`（`HeaderMode::Complete` 固定。
-/// `Builder::mode` は見ないが、今は `Builder` の既定と同じ）→ `append_data`（名前の書き込み・
-/// 長い名前の GNU LongLink・チェックサム・本文・512 バイト境界のパディング）。クレート側との差は
-/// sparse ファイルの判定だけで、それは Windows では常に「sparse でない」に落ちる
-/// （`find_sparse_entries` が Linux / FreeBSD / Android 以外で `Ok(None)`）ので、出力のバイト列は
-/// 置き換え前と一致する（`tar_headers_match_the_crate_own_append_path_with_name`）。
+/// **The header is assembled by the same steps as the file arm of `append_path_with_name`** —
+/// metadata of the opened handle → `Header::new_gnu` → `set_metadata` (fixed to
+/// `HeaderMode::Complete`. `Builder::mode` is not consulted, but it currently equals the
+/// `Builder` default) → `append_data` (writing the name, the GNU LongLink for long names, the
+/// checksum, the body, and padding to a 512-byte boundary). The only difference from the crate is
+/// the sparse-file check, which always falls to "not sparse" on Windows (`find_sparse_entries`
+/// returns `Ok(None)` on anything other than Linux / FreeBSD / Android), so the output bytes match
+/// those from before the replacement (`tar_headers_match_the_crate_own_append_path_with_name`).
 ///
-/// **本文の長さがヘッダーの size と食い違ったら失敗にする。** tar はヘッダーに size を先に
-/// 書き、`append_data` は読み口を EOF まで写すだけなので、書き出し中にファイルが伸縮すると
-/// 次のエントリ境界がずれた書庫が無言で出来上がる（zip は data descriptor、7z は書いた長さで
-/// 確定するので自己整合する。tar 系だけの弱点）。この関門は**長さしか見ない**ので、読み口の
-/// 再開（`ArchiveSource` の reopen+seek）が**同じ長さの**別ファイルに当たった形は通してしまう。
-/// そちらは `ArchiveSource` 自身が開き直した先の同一性を初回と照合して中断する（#2102）——
-/// 「長さが変わった」はここ、「同じ長さで中身が変わった」は読み口、の分担。
+/// **If the length of the body disagrees with the size in the header, it is a failure.** tar
+/// writes the size in the header first, and `append_data` only copies the reader through to EOF,
+/// so if the file grows or shrinks during writing, an archive whose next entry boundary is shifted
+/// is silently produced (zip is settled by its data descriptor and 7z by the length written, so
+/// they are self-consistent; this is a weakness of the tar family only). This gate **looks only at
+/// the length**, so it lets through the case where the resumption of the reader (`ArchiveSource`
+/// reopen+seek) hits a different file **of the same length**. That case is handled by
+/// `ArchiveSource` itself, which checks the identity of what it reopened against the first open and
+/// aborts (#2102) — the division of labor is: "the length changed" is caught here, "the content
+/// changed at the same length" is caught by the reader.
 fn write_tar_with<W, S, F>(
     w: W,
     srcs: &[PathBuf],
@@ -429,13 +453,15 @@ where
             let expected = meta.len();
             let mut header = tar::Header::new_gnu();
             header.set_metadata(&meta);
-            // `take` でヘッダーの size を超えて写さない（超えると次のヘッダーの位置がずれる）。
+            // Use `take` so that we do not copy beyond the size in the header (going beyond it
+            // shifts the position of the next header).
             let mut body = (&mut src).take(expected);
             builder
                 .append_data(&mut header, &entry.name, &mut body)
                 .map_err(AppError::Io)?;
             let short_by = body.limit();
-            // 縮んだ: ヘッダーぶん読めなかった。伸びた: size ぶん写した後にまだ本文が残っている。
+            // Shrunk: the amount the header declared could not be read. Grown: the body still
+            // has data left after copying `size` bytes.
             let grew = short_by == 0 && src.read(&mut [0u8; 1]).map_err(AppError::Io)? != 0;
             if short_by != 0 || grew {
                 return Err(AppError::ArchiveError(
@@ -454,7 +480,8 @@ where
     builder.into_inner().map_err(AppError::Io)
 }
 
-/// 書庫を作る。取り消した後の失敗は境界でキャンセルへ畳む（[`cancelled_or`]）。
+/// Creates an archive. A failure after cancellation is folded into a cancel at the boundary
+/// ([`cancelled_or`]).
 pub fn compress_items(
     srcs: &[PathBuf],
     dest: &Path,
@@ -485,26 +512,29 @@ fn compress_items_inner(
     let format = options.format();
     let password = options.password();
 
-    // tar 系の腕は `password` を見ない（形式に暗号化が無い）。そこへ鍵が届くと**黙って平文の
-    // 書庫**になるが、`CompressOptions` は鍵に対応しない形式へ鍵を付けられない造りなので
-    // ここは成立しない。実行時に弾かず `debug_assert!` にしてあるのは、これが利用者の入力に
-    // 対する検査ではなく**型の不変条件が破れていないことの確認**だから——将来 `CompressOptions`
-    // に別の作り方が生えたら、テストとデバッグビルドで気付ける。
+    // The tar-family arms do not look at `password` (the format has no encryption). If a key
+    // reached them, it would **silently produce a plaintext archive**, but `CompressOptions` is
+    // built so that a key cannot be attached to a format that does not support one, so this cannot
+    // happen. It is a `debug_assert!` rather than a runtime rejection because this is not a check
+    // on user input but **a confirmation that a type invariant has not been broken** — if another
+    // way of constructing `CompressOptions` sprouts in the future, tests and debug builds will
+    // notice.
     debug_assert!(
         password.is_none() || format.supports_password(),
-        "{format:?} は暗号化を持たないのに鍵が渡された（CompressOptions の不変条件が破れている）"
+        "a key was passed for {format:?}, which has no encryption (the CompressOptions invariant is broken)"
     );
 
-    // **形式が出さないレベルはここで 1 度だけ寄せる**（#1454）。名前欄へ打った拡張子は
-    // 形式コンボより優先されるので、ZIP で「無圧縮」を選んでから `backup.tar.gz` と打つと
-    // tar 系へ無圧縮が届く。寄せ先の決め方（`nearest_level`）はダイアログがコンボの選択を
-    // 保つときと同じものを使う——ここで別の規則を書くと、画面に出ていたレベルと実際に
-    // 掛かるレベルが食い違う。
+    // **A level that the format does not offer is snapped here, exactly once** (#1454). The
+    // extension typed into the name field takes precedence over the format combo box, so choosing
+    // "no compression" for ZIP and then typing `backup.tar.gz` makes no compression reach the tar
+    // family. How the target is chosen (`nearest_level`) uses the same rule the dialog uses to
+    // keep the combo box selection — writing a different rule here would make the level shown on
+    // screen differ from the level actually applied.
     let level = format
         .nearest_level(options.level())
         .unwrap_or(options.level());
 
-    // 分母を先に数えてから書き出す（ZIP 専用だったころと同じ 2 周）。
+    // Count the denominator first, then write (the same two passes as when only ZIP existed).
     let ctx = WriteContext {
         total_files: count_files(srcs, cancellation_token)?,
         progress_callback,
@@ -514,7 +544,8 @@ fn compress_items_inner(
     match format {
         ArchiveFormat::Zip => write_zip(srcs, dest, password, level, &ctx),
         ArchiveFormat::SevenZ => write_7z(srcs, dest, password, level, &ctx),
-        // TAR は器だけで圧縮を持たない（`compression_levels()` が空）。レベルは使わない。
+        // TAR is only a container and has no compression (`compression_levels()` is empty). The
+        // level is not used.
         ArchiveFormat::Tar => {
             let file = create_archive_file(dest)?;
             write_tar_into(file, srcs, &ctx)?;
@@ -558,40 +589,47 @@ fn compress_items_inner(
     }
 }
 
-/// 全形式の展開が共有する文脈。
+/// Context shared by the extraction of every format.
 struct ExtractContext<'a> {
-    /// 展開先ディレクトリ。
+    /// Destination directory for the extraction.
     dest: &'a Path,
-    /// 展開先を実パスへ解決したもの（`canonicalize`）。書き込み先が本当にこの配下かを
-    /// 確かめる基準で、junction / symlink を辿った先の比較に使う。
+    /// The extraction destination resolved to a real path (`canonicalize`). It is the reference
+    /// for confirming that a write target really lies under it, and is used for comparison after
+    /// following a junction / symlink.
     dest_real: PathBuf,
-    /// 進捗表示の分母。**ディレクトリエントリも含む**書庫内の総エントリ数（ZIP 専用
-    /// だったころの `ZipArchive::len()` と同じ数え方）。
+    /// Denominator of the progress display. The total number of entries in the archive,
+    /// **directory entries included** (counted the same way as `ZipArchive::len()` when only ZIP
+    /// existed).
     total_items: usize,
-    /// エラー文言に載せる書庫の表示名（[`archive_name`]）。書き出し量が申告と食い違ったときに
-    /// [`AppError::ArchiveIntegrityFailed`] へ載せる（#1691）。
+    /// Display name of the archive put into error messages ([`archive_name`]). It is put into
+    /// [`AppError::ArchiveIntegrityFailed`] when the amount written disagrees with the declared
+    /// amount (#1691).
     archive_name: String,
-    /// 全エントリから剥がす単一ルートのフォルダー名（#1364）。`None` なら剥がさない。
+    /// Name of the single root folder to strip from every entry (#1364). `None` means nothing is
+    /// stripped.
     ///
-    /// 決めるのは [`SingleRootProbe`]、剥がすのは [`extract_entry`] の 1 か所だけ。
+    /// [`SingleRootProbe`] decides it, and [`extract_entry`] is the only place that strips it.
     strip_root: Option<String>,
-    /// 展開先への書き方（#2081）。NAS 宛てなら [`OutputMode::Unbuffered`] で、書き出しの
-    /// 一過性ネットワークエラーを再開する。展開先はエントリをまたいで同じなので
-    /// [`ExtractRequest::context`] で 1 回だけ決める（`GetDriveTypeW` をエントリごとに引かない）。
+    /// How to write to the destination (#2081). For a NAS destination it is
+    /// [`OutputMode::Unbuffered`], which resumes after a transient network error during writing.
+    /// The destination is the same across entries, so it is decided just once in
+    /// [`ExtractRequest::context`] (`GetDriveTypeW` is not called per entry).
     output_mode: OutputMode,
     progress_callback: ProgressCallback<'a>,
     cancellation_token: Option<&'a std::sync::atomic::AtomicBool>,
 }
 
-/// 展開先側の I/O（存在確認・実パス解決・ディレクトリ作成）のやり直し間隔。書き口
-/// （`ExtractOutput`）・書きかけの削除と同じ 1 秒。
+/// Retry interval for I/O on the destination side (existence check, real-path resolution,
+/// directory creation). One second, the same as the writer (`ExtractOutput`) and the deletion of
+/// half-written files.
 const DEST_IO_PAUSE: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// 展開先側の 1 操作。NAS 宛て（[`OutputMode::Unbuffered`]）なら一過性のネットワークエラーを
-/// [`retry_transient_io`] でやり直し、ローカル宛て（[`OutputMode::Cached`]）は今までどおり
-/// 1 回だけ。**展開先に触る操作はエントリ単位では全部ここを通す**——`create_dir_all` だけに
-/// 掛けて `canonicalize` に掛けないと、同じ瞬断がエントリを「展開先の外」と誤判定して
-/// 無言で飛ばす（セルフレビュー high）。
+/// One operation on the destination side. For a NAS destination ([`OutputMode::Unbuffered`]) a
+/// transient network error is retried with [`retry_transient_io`]; for a local destination
+/// ([`OutputMode::Cached`]) it runs just once, as before. **Every operation that touches the
+/// destination, per entry, goes through here** — applying it only to `create_dir_all` and not to
+/// `canonicalize` would let the same momentary outage misjudge an entry as "outside the
+/// destination" and silently skip it (self-review high).
 fn dest_io<T>(
     mode: OutputMode,
     pause: std::time::Duration,
@@ -605,26 +643,32 @@ fn dest_io<T>(
     }
 }
 
-/// 失敗のあとにキャンセルを**先に**見て、立っていれば `OperationCancelled`、
-/// でなければ `Io(e)`。読み口も書き口も token が立つと再開せずに失敗を返すので、
-/// その失敗を I/O エラーとして出すと止めた利用者に「入出力エラー」のモーダルが出る。
+/// After a failure, checks for cancellation **first**: `OperationCancelled` if it is set,
+/// otherwise `Io(e)`. Both the reader and the writer return a failure without resuming once the
+/// token is set, so reporting that failure as an I/O error would show the user who stopped the
+/// operation an "I/O error" modal.
 fn cancelled_or_io(token: Option<&std::sync::atomic::AtomicBool>, e: std::io::Error) -> AppError {
     cancelled_or(token, AppError::Io(e))
 }
 
-/// [`cancelled_or_io`] の、既に `AppError` になった失敗に対する形（#2126）。
+/// The form of [`cancelled_or_io`] for a failure that is already an `AppError` (#2126).
 ///
-/// ジョブの入口（[`compress_items`] / [`extract_items`]）はこれで結果を畳む。読み口
-/// （`ArchiveSource`）は token が立つと再開せずに元の I/O 失敗を返すが、それを受ける側で
-/// 自分でも token を見ているのは、展開本文の [`write_entry`]（`cancelled_or_io`）・展開先側の
-/// 存在確認・実パス解決・ディレクトリ作成・作成の [`extract_entry`]（同）・検証の
-/// [`drain_for_verification`]（`check_cancellation` を直に見て `VerifyStop::Cancelled`）の 3 つで、
-/// 圧縮元の読み取りや展開の開き口・ヘッダー読み（`ZipArchive::new` / `ArchiveReader::new` /
-/// tar の `entries()`）は `map_err(AppError::Io)` か復号器の失敗として素通しだった。取り消した
-/// 直後の失敗が `Io(59)` のまま完了通知へ乗ると、止めた利用者に「入出力エラー」のモーダルが
-/// 出てジョブ履歴も「失敗」になる。途中の `map_err` へ規則を書き写す（十数か所・形式を足す
-/// たびに漏れる）代わりに、閲覧側の合流点 `ArchiveFileSystem::list_directory`（#2090）と同じく
-/// **境界で 1 度だけ**畳む。内側の 3 つは早期停止・鍵の尋ね直しの抑止のためにそのまま残す。
+/// The job entry points ([`compress_items`] / [`extract_items`]) fold their result with this. The
+/// reader (`ArchiveSource`) returns the original I/O failure without resuming once the token is
+/// set, but the places on the receiving side that look at the token themselves are only three:
+/// [`write_entry`] for the extracted body (`cancelled_or_io`), [`extract_entry`] for the
+/// existence check, real-path resolution, directory creation and file creation on the destination
+/// side (likewise), and [`drain_for_verification`] for verification (it looks at
+/// `check_cancellation` directly and yields `VerifyStop::Cancelled`). The reading of the source to
+/// compress and the opening and header reading of extraction (`ZipArchive::new` /
+/// `ArchiveReader::new` / the tar `entries()`) passed through as `map_err(AppError::Io)` or as a
+/// decoder failure. If a failure right after cancellation rides into the completion notification
+/// as `Io(59)`, the user who stopped the job sees an "I/O error" modal and the job history also
+/// says "failed". Instead of copying the rule into the intermediate `map_err`s (a dozen or so
+/// places, and it would be missed every time a format is added), the failure is folded **just
+/// once at the boundary**, the same as `ArchiveFileSystem::list_directory`, the merge point on the
+/// browsing side (#2090). The three inner checks remain as they are, to stop early and to suppress
+/// asking for the key again.
 fn cancelled_or(token: Option<&std::sync::atomic::AtomicBool>, e: AppError) -> AppError {
     match check_cancellation(token) {
         Err(cancelled) => cancelled,
@@ -633,18 +677,20 @@ fn cancelled_or(token: Option<&std::sync::atomic::AtomicBool>, e: AppError) -> A
 }
 
 impl ExtractContext<'_> {
-    /// 展開先にディレクトリを作る（`create_dir_all` は途中まで作れていてもやり直しで害がない）。
+    /// Creates a directory at the destination (`create_dir_all` does no harm when retried even if
+    /// part of it was already created).
     fn create_dir_all(&self, path: &Path) -> std::io::Result<()> {
         dest_io(
             self.output_mode,
             DEST_IO_PAUSE,
             self.cancellation_token,
-            "展開先のディレクトリ作成",
+            "creating a directory at the extraction destination",
             || std::fs::create_dir_all(path),
         )
     }
 
-    /// `outpath` が展開先の実体の配下に解決されるか（[`resolves_within_dest_with`]）。
+    /// Whether `outpath` resolves to somewhere under the real destination
+    /// ([`resolves_within_dest_with`]).
     fn resolves_within_dest(&self, outpath: &Path) -> std::io::Result<bool> {
         resolves_within_dest_with(
             &self.dest_real,
@@ -658,31 +704,37 @@ impl ExtractContext<'_> {
     }
 }
 
-/// 書庫の中身が「単一のフォルダー 1 つだけ」かを、エントリ名を 1 件ずつ食わせて判定する（#1364）。
+/// Decides whether the content of an archive is "just one single folder" by feeding it the entry
+/// names one at a time (#1364).
 ///
-/// # なぜ名前を溜めないか
+/// # Why the names are not accumulated
 ///
-/// 判定に要るのは「先頭セグメントが全件同じか」「その下にエントリが在るか」の 2 つだけなので、
-/// 見たそばから畳める。全件の名前を持つと、tar の**数える走査**（[`extract_tar`]）が書庫の
-/// エントリ数ぶんの `String` を抱えることになる——作成側の [`for_each_entry`] が一覧を作らず
-/// 逐次渡すのと同じ理由である。
+/// All the decision needs is two facts — "is the first segment the same for every entry" and "is
+/// there an entry under it" — so it can be folded as soon as each name is seen. Holding the names
+/// of all entries would make the tar **counting pass** ([`extract_tar`]) hold one `String` per
+/// entry of the archive — the same reason that the creating side's [`for_each_entry`] passes items
+/// one by one instead of building a list.
 ///
-/// # 剥がす条件（3 つとも要る）
+/// # Conditions for stripping (all three are required)
 ///
-/// - **先頭セグメントが全件同じ**。2 つ以上あれば「単一のフォルダー」ではない。
-/// - **そのセグメントの下にエントリが 1 件以上ある**。ルートのディレクトリエントリしか無い書庫
-///   （空フォルダーを固めたもの）で剥がすと、展開しても何も残らない。トップレベルにファイルが
-///   1 つだけの書庫（`foo.txt`）も、それ自身が先頭セグメントなのでここで落ちる。
-/// - **どのエントリ名も展開先の下へそのまま落とせる形**（[`is_strippable_name`]）。`..` や
-///   絶対パス・ドライブ文字・UNC を含む名前が 1 件でもあれば剥がさない。[`safe_out_path`] が
-///   弾くはずの名前を**剥がした後に検査へ通してしまう**ためで、ガードの手前で名前を短くする
-///   以上ここは自分で塞ぐ。
+/// - **The first segment is the same for every entry.** If there are two or more, it is not "a
+///   single folder".
+/// - **There is at least one entry under that segment.** If the archive has only the root's
+///   directory entry (an archive of an empty folder), stripping leaves nothing after extraction.
+///   An archive with just one file at the top level (`foo.txt`) also drops out here, since the
+///   file itself is the first segment.
+/// - **Every entry name is in a form that can be dropped under the destination as it is**
+///   ([`is_strippable_name`]). If even one name contains `..`, an absolute path, a drive letter or
+///   a UNC prefix, nothing is stripped. This is because it would **let a name that
+///   [`safe_out_path`] should reject through the check after stripping**; since the name is
+///   shortened before the guard, this side has to close the hole itself.
 struct SingleRootProbe {
-    /// 最初に見た先頭セグメント。まだ 1 件も見ていなければ `None`。
+    /// The first segment seen first. `None` if no entry has been seen yet.
     root: Option<String>,
-    /// 先頭セグメントが全件同じか。
+    /// Whether the first segment is the same for every entry.
     single: bool,
-    /// 先頭セグメントの下にエントリが在るか（セグメント 2 つ以上のエントリを見たか）。
+    /// Whether there is an entry under the first segment (whether an entry with two or more
+    /// segments has been seen).
     has_child: bool,
 }
 
@@ -695,13 +747,15 @@ impl SingleRootProbe {
         }
     }
 
-    /// エントリ名を 1 件食わせる。セグメントを持たない名前（空・`.` だけ）は無視する。
+    /// Feeds one entry name. A name with no segments (empty, or just `.`) is ignored.
     fn observe(&mut self, name: &str) {
-        // **展開先の下へ落とせない形を 1 件でも見たら剥がさない**（PR#1812 レビュー P2）。
-        // ここを名前全体で見るのが要点——[`name_segments`] は区切りで割って空を捨てるだけ
-        // なので、`/root/a.txt` は先頭の `RootDir` が消えて `root/a.txt` と**同じ列に見える**。
-        // 剥がすと `a.txt` になり、[`safe_out_path`] が拒否するはずのエントリが展開先に
-        // 作られる（UNC `\\server\share\a.txt` も `Prefix` が消えて `share/a.txt` になる）。
+        // **If even one name that cannot be dropped under the destination is seen, nothing is
+        // stripped** (PR#1812 review P2). The point is to look at the whole name here —
+        // [`name_segments`] only splits at separators and discards empty parts, so for
+        // `/root/a.txt` the leading `RootDir` vanishes and it **looks like the same sequence** as
+        // `root/a.txt`. Stripping would give `a.txt`, and an entry that [`safe_out_path`] should
+        // reject would be created at the destination (the UNC `\\server\share\a.txt` also loses
+        // its `Prefix` and becomes `share/a.txt`).
         if !is_strippable_name(name) {
             self.single = false;
         }
@@ -719,39 +773,45 @@ impl SingleRootProbe {
         }
     }
 
-    /// 剥がしてよいフォルダー名。剥がさないなら `None`。
+    /// The folder name that may be stripped. `None` if nothing is stripped.
     fn finish(self) -> Option<String> {
         let root = self.root?;
-        // 先頭セグメントが平名であることは [`is_strippable_name`] が全件について保証済み
-        // （`Component::Normal` の綴りしかセグメントにならない）ので、ここでは見ない。
+        // That the first segment is a plain name is already guaranteed for every entry by
+        // [`is_strippable_name`] (only the spelling of a `Component::Normal` becomes a segment),
+        // so it is not checked here.
         (self.single && self.has_child).then_some(root)
     }
 }
 
-/// 書庫内のエントリ名をセグメントへ割る。区切りは `/` と `\` の両方で、空と `.` は落とす。
+/// Splits an archive entry name into segments. The separators are both `/` and `\`, and empty
+/// parts and `.` are dropped.
 ///
-/// [`safe_out_path`] が `Path::components()` で行う分解と**同じ結果**になるように書いてある
-/// （Windows の `Path` は両方の区切りで割り、`.` を読み飛ばす）。剥がす側と検査する側で割り方が
-/// ずれると、剥がした結果が検査を素通りする。
+/// It is written to give the **same result** as the decomposition that [`safe_out_path`] performs
+/// with `Path::components()` (a Windows `Path` splits at both separators and skips `.`). If the
+/// stripping side and the checking side split differently, the stripped result slips through the
+/// check.
 fn name_segments(name: &str) -> impl Iterator<Item = &str> {
     name.split(['/', '\\'])
         .filter(|s| !s.is_empty() && *s != ".")
 }
 
-/// この名前が、展開先の下へ**そのまま**落とせる形か（#1364 / PR#1812 レビュー P2）。
+/// Whether this name can be dropped under the destination **as it is** (#1364 / PR#1812 review
+/// P2).
 ///
-/// 真になるのは `Component::Normal` と `CurDir` だけでできている名前。`..`（`ParentDir`）・
-/// 絶対パス（`RootDir`）・ドライブ文字や UNC（`Prefix`）を含めば偽で、[`SingleRootProbe`] は
-/// それを 1 件でも見た時点で剥がすのをやめる。
+/// It is true for a name made only of `Component::Normal` and `CurDir`. It is false if the name
+/// contains `..` (`ParentDir`), an absolute path (`RootDir`), or a drive letter or UNC (`Prefix`),
+/// and [`SingleRootProbe`] stops stripping the moment it sees even one such name.
 ///
-/// **セグメントではなく名前全体で見る。** [`name_segments`] は区切りで割って空を捨てるだけ
-/// なので、先頭の `RootDir` や `Prefix` はセグメント列に現れない——`/root/a.txt` は
-/// `root/a.txt` と、`\\server\share\a.txt` は `server/share/a.txt` と見分けが付かなくなる。
-/// セグメントだけを検査する形にすると、この 2 つを平名の単一ルートとして剥がしてしまい、
-/// [`safe_out_path`] が拒否するはずのエントリが展開先に作られる。
+/// **It looks at the whole name, not the segments.** [`name_segments`] only splits at separators
+/// and discards empty parts, so a leading `RootDir` or `Prefix` does not appear in the segment
+/// sequence — `/root/a.txt` becomes indistinguishable from `root/a.txt`, and `\\server\share\a.txt`
+/// from `server/share/a.txt`. If only the segments were checked, these two would be stripped as a
+/// single plain-named root, and an entry that [`safe_out_path`] should reject would be created at
+/// the destination.
 ///
-/// 判定は [`safe_out_path`] と同じ `Path::components()` へ委ねる。自前で綴りを列挙すると、
-/// あちらが弾く綴りをこちらが通してしまう組み合わせが残る。
+/// The decision is delegated to the same `Path::components()` as [`safe_out_path`]. Enumerating
+/// spellings ourselves would leave combinations where this side lets through a spelling that the
+/// other side rejects.
 fn is_strippable_name(name: &str) -> bool {
     use std::path::Component;
 
@@ -760,13 +820,14 @@ fn is_strippable_name(name: &str) -> bool {
         .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
 }
 
-/// 先頭セグメントが `root` なら、それを剥がした名前を返す（#1364）。
+/// If the first segment is `root`, returns the name with it stripped (#1364).
 ///
-/// `Some("")` は「そのエントリがルート自身」＝実体を作らない。`None` は先頭が `root` でない
-/// （[`SingleRootProbe`] が真を返した書庫では起きないが、セグメントを持たない名前のために形を残す）。
+/// `Some("")` means "that entry is the root itself", i.e. no entity is created. `None` means the
+/// first segment is not `root` (it does not happen in an archive for which [`SingleRootProbe`]
+/// returned true, but the shape is kept for names that have no segments).
 ///
-/// 組み直す区切りは `/`。[`safe_out_path`] は両方の区切りで割り直すので、どちらで繋いでも
-/// 結果は変わらない。
+/// The separator used to reassemble is `/`. [`safe_out_path`] splits again at both separators, so
+/// the result is the same whichever one joins them.
 fn strip_leading_segment(name: &str, root: &str) -> Option<String> {
     let mut segments = name_segments(name);
     if segments.next()? != root {
@@ -775,16 +836,18 @@ fn strip_leading_segment(name: &str, root: &str) -> Option<String> {
     Some(segments.collect::<Vec<_>>().join("/"))
 }
 
-/// 書庫内の名前を展開先の実パスへ落とす。展開先の外を指す名前は `None`。
+/// Maps a name inside the archive to a real path at the destination. A name that points outside
+/// the destination yields `None`.
 ///
-/// `..` や絶対パス・ドライブ文字を含むエントリ名で展開先の外へ書かせる攻撃（zip-slip）を
-/// 防ぐ。ZIP では `zip` クレートの `enclosed_name()` が同じ検査をしていたが、tar と 7z の
-/// クレートは生の名前をそのまま渡してくるので、**書き出しの手前に 1 つだけ**置いて全形式で
-/// 通す（形式ごとに書くと、足した形式で入れ忘れて穴が開く）。
+/// It prevents the attack (zip-slip) of making an entry name containing `..`, an absolute path or
+/// a drive letter write outside the destination. For ZIP, the `zip` crate's `enclosed_name()` did
+/// the same check, but the tar and 7z crates hand over the raw name as it is, so the check is
+/// placed **in exactly one spot before writing** and every format goes through it (writing it per
+/// format would leave a hole when a format is added and the check is forgotten).
 ///
-/// `Component::Normal` 以外（`RootDir` / `Prefix` / `ParentDir`）を 1 つでも含めば拒否する。
-/// Windows の `Path` は `/` と `\` の双方を区切りとして分解するので、`..\..\x` のように
-/// 逆スラッシュで書かれた名前も同じ判定に掛かる。
+/// A name is rejected if it contains even one component other than `Component::Normal`
+/// (`RootDir` / `Prefix` / `ParentDir`). A Windows `Path` decomposes at both `/` and `\`, so a name
+/// written with backslashes such as `..\..\x` goes through the same decision.
 fn safe_out_path(dest: &Path, name: &str) -> Option<PathBuf> {
     use std::path::Component;
 
@@ -796,42 +859,48 @@ fn safe_out_path(dest: &Path, name: &str) -> Option<PathBuf> {
                 out.push(part);
                 pushed = true;
             }
-            // `./foo` の `.` は無害なので読み飛ばす。
+            // The `.` of `./foo` is harmless, so it is skipped.
             Component::CurDir => {}
             _ => return None,
         }
     }
-    // 名前が空、または `.` だけ（展開先そのものを指す）。
+    // The name is empty, or just `.` (it points at the destination itself).
     pushed.then_some(out)
 }
 
-/// `outpath` が本当に `dest_real` の配下へ書かれるかを、**実パスまで解決して**確かめる。
+/// Confirms **by resolving down to the real path** that `outpath` is really written under
+/// `dest_real`.
 ///
-/// [`safe_out_path`] は名前を字句で見るだけなので、これだけでは足りない（PR#1282 レビュー
-/// P2）。展開先に既存の directory junction `link`（実体は `C:\outside`）があると、書庫内の
-/// `link/victim.txt` は `..` も絶対パスも含まないため字句検査を通り、`C:\outside\victim.txt`
-/// を作ってしまう。junction は書庫側では作れないが、展開先に前から在れば成立する。
+/// [`safe_out_path`] looks at the name only lexically, so it alone is not enough (PR#1282 review
+/// P2). If the destination already contains a directory junction `link` (whose target is
+/// `C:\outside`), `link/victim.txt` in the archive contains neither `..` nor an absolute path, so
+/// it passes the lexical check and creates `C:\outside\victim.txt`. A junction cannot be created
+/// from the archive side, but this works if it was already at the destination.
 ///
-/// 検査するのは **`outpath` の祖先のうち既に存在する最も深いもの**。そこから下は自分で作る
-/// ディレクトリなので reparse point にはなり得ない。`canonicalize` は junction / symlink を
-/// 辿るので、辿った先が `dest_real` の外なら弾ける。`outpath` 自身が既存のリンクである
-/// （リンク越しに既存ファイルを上書きさせる）ケースも同じ検査で落ちる。
+/// What is checked is **the deepest ancestor of `outpath` that already exists**. Below that are
+/// directories we create ourselves, so they cannot be reparse points. `canonicalize` follows
+/// junctions / symlinks, so it can reject a target that lies outside `dest_real`. The case where
+/// `outpath` itself is an existing link (overwriting an existing file through the link) also
+/// fails the same check.
 ///
-/// **存在判定は `symlink_metadata`**（`exists()` ではない）。`exists()` はリンクを辿るので、
-/// リンク先がまだ無い dangling symlink を「存在しない」と答える。`dest\victim.txt` が
-/// `C:\outside\victim.txt` への dangling file symlink だと、`exists()` では展開先まで遡って
-/// 「内側」と判定され、続く `File::create` がリンクを辿って**外側に実体を作ってしまう**
-/// （PR#1282 レビュー追記）。`symlink_metadata` はリンク自体を見るので dangling でも
-/// 検出でき、その後の `canonicalize` が解決に失敗して拒否側へ落ちる。
+/// **The existence check is `symlink_metadata`** (not `exists()`). `exists()` follows links, so it
+/// answers "does not exist" for a dangling symlink whose target is not there yet. If
+/// `dest\victim.txt` is a dangling file symlink to `C:\outside\victim.txt`, `exists()` walks back
+/// up to the destination and judges it "inside", and the following `File::create` follows the link
+/// and **creates the entity on the outside** (PR#1282 review follow-up). `symlink_metadata` looks
+/// at the link itself, so it detects even a dangling one, and the subsequent `canonicalize` fails
+/// to resolve and lands on the rejecting side.
 ///
-/// **一過性のネットワークエラーは「外を指す」の証拠ではない**（#2081）。展開先が NAS だと
-/// `symlink_metadata` / `canonicalize` も書き出しと同じ os error 59 を返しうる。それを
-/// 「解決できない＝飛ばす」に落とすと、そのエントリだけ無い出力で展開が**成功**する
-/// （警告ログしか痕跡が無い）。NAS 宛てなら [`dest_io`] でやり直し、それでも一過性エラーの
-/// ままなら `Err` で展開を止める。飛ばす（`Ok(false)`）のは、外を指すと分かったときと、
-/// 一過性でない理由で解決できないとき（dangling link・消えた・アクセス不可）だけ。
+/// **A transient network error is not evidence that the path "points outside"** (#2081). When the
+/// destination is a NAS, `symlink_metadata` / `canonicalize` can also return the same os error 59
+/// as writing. Treating that as "cannot resolve = skip" would make the extraction **succeed** with
+/// an output that lacks only that entry (with nothing but a warning log as a trace). For a NAS
+/// destination, [`dest_io`] retries, and if the error is still transient the extraction is stopped
+/// with `Err`. It is skipped (`Ok(false)`) only when it is known to point outside, or when it
+/// cannot be resolved for a non-transient reason (a dangling link, vanished, access denied).
 ///
-/// 存在確認と解決の手段は差し替えられる（テストは失敗を差し込んだ閉包で回す）。
+/// The means of existence checking and resolution can be swapped (tests run it with closures that
+/// inject failures).
 fn resolves_within_dest_with(
     dest_real: &Path,
     outpath: &Path,
@@ -845,55 +914,61 @@ fn resolves_within_dest_with(
 
     let mut existing = outpath;
     loop {
-        match dest_io(mode, pause, token, "展開先の存在確認", || {
+        match dest_io(mode, pause, token, "destination existence check", || {
             exists(existing)
         }) {
             Ok(()) => break,
             Err(e) if is_transient_network_error(&e) => return Err(e),
-            // 無い（あるいは見られない）。親へ遡る。
+            // Absent (or cannot be inspected). Walk up to the parent.
             Err(_) => {}
         }
         match existing.parent() {
             Some(parent) => existing = parent,
-            // 展開先まで遡っても存在しない（呼び出し側が展開先を作ってから来るので起きない）。
+            // Even walking up to the destination, nothing exists (it does not happen, because
+            // the caller creates the destination before coming here).
             None => return Ok(false),
         }
     }
 
-    match dest_io(mode, pause, token, "展開先の解決", || {
+    match dest_io(mode, pause, token, "destination resolution", || {
         canonicalize(existing)
     }) {
         Ok(real) => Ok(real.starts_with(dest_real)),
         Err(e) if is_transient_network_error(&e) => Err(e),
-        // 解決できないものへは書かない（dangling link・消えた・アクセス不可）。
+        // Do not write to what cannot be resolved (a dangling link, vanished, access denied).
         Err(e) => {
-            log::warn!("展開先の解決に失敗しました（{}）: {e}", existing.display());
+            log::warn!(
+                "failed to resolve the extraction destination ({}): {e}",
+                existing.display()
+            );
             Ok(false)
         }
     }
 }
 
-/// 展開先に何を作るか。「作らない」を `None` で表すとディレクトリと区別できず、tar の
-/// シンボリックリンクがリンク名のディレクトリになる。
+/// What to create at the destination. Representing "create nothing" with `None` could not be told
+/// apart from a directory, and a tar symbolic link would become a directory named after the link.
 enum EntryBody<'a> {
     Directory,
     File(&'a mut dyn Read),
-    /// 実体を作らずに飛ばす。件数だけ進める。
+    /// Skip it without creating an entity. Only the count advances.
     Skip,
 }
 
-/// 読み口から 1 回に読む大きさ。`io::copy` の 8 KiB ではなく 64 KiB（#2074。検証側の
-/// `VERIFY_READ_CHUNK` と同じ理由＝NAS への要求回数を減らす）。書き出しの粒度は
-/// [`ExtractOutput`] が自分の窓（256 KiB）で決める。
+/// How much to read from the reader at a time. 64 KiB rather than the 8 KiB of `io::copy` (#2074.
+/// The same reason as `VERIFY_READ_CHUNK` on the verification side: fewer requests to the NAS).
+/// The granularity of writing is decided by [`ExtractOutput`] with its own window (256 KiB).
 const EXTRACT_READ_CHUNK: usize = 64 * 1024;
 
-/// `reader` を `out` へ書き切り（`finish` まで）、**書けたバイト数**を返す。
+/// Writes `reader` through to `out` (up to `finish`) and returns **the number of bytes written**.
 ///
-/// `io::copy` を使わないのは 2 つ——チャンクの大きさを自分で決めるため、そして**チャンクごとに
-/// キャンセルを見る**ため（エントリの開始時だけだと、巨大な 1 件を書き終えるまでボタンが効かない）。
-/// 読み口（`ArchiveSource`）も書き口（[`ExtractOutput`]）も token が立つと再開せずに失敗を
-/// 返すので、read / write の失敗ではキャンセルを**先に**見て `OperationCancelled` を優先する
-/// （I/O エラーとして出すと、止めた利用者に「入出力エラー」のモーダルが出る）。
+/// `io::copy` is not used for two reasons: to decide the chunk size ourselves, and to **check for
+/// cancellation per chunk** (checking only at the start of an entry would leave the button
+/// ineffective until one huge entry is fully written). Both the reader (`ArchiveSource`) and the
+/// writer ([`ExtractOutput`]) return a failure without resuming once the token is set, so on a
+/// read / write failure the cancellation is checked **first** and `OperationCancelled` takes
+/// priority (reporting it as an I/O error would show the user who stopped the operation an "I/O
+/// error" modal).
 fn write_entry<O: OutputOpener>(
     reader: &mut dyn Read,
     out: &mut ExtractOutput<'_, O>,
@@ -918,86 +993,96 @@ fn write_entry<O: OutputOpener>(
     Ok(copied)
 }
 
-/// 書きかけの削除をやり直す間隔。回数は読み口・書き口の再開と同じ `MAX_RETRIES`（3）。
+/// Interval for retrying the deletion of a half-written file. The number of attempts is
+/// `MAX_RETRIES` (3), the same as the resumption of the reader and the writer.
 const DISCARD_PAUSE: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// 途中で失敗・キャンセルした書き出しの残骸を消す（#2074）。
+/// Deletes the remains of a write that failed or was canceled midway (#2074).
 ///
-/// 切れたファイルは見た目が完全なファイルと区別できない。#868 の分割・結合と同じく
-/// 「途中で終わったら書きかけは残さない」。消せなかったときは失敗を上書きせず警告に留める
-/// （元の失敗のほうが利用者に必要な情報）。
+/// A truncated file cannot be told apart from a complete file by its appearance. As with the
+/// split / join of #868, "if it ends midway, do not leave the half-written file". When deletion
+/// fails, the original failure is not overwritten and it stays a warning (the original failure is
+/// the information the user needs).
 ///
-/// **削除自体も一過性のネットワークエラーでやり直す。** 展開先が NAS なら、書き出しを落とした
-/// 瞬断は削除にも同じように掛かる——実機では読み取りを再開して書き出しで落ちた直後の
-/// `remove_file` が同じ os error 59 で失敗し、途中切れが残った（#2074 の実機検証）。
+/// **The deletion itself is also retried on a transient network error.** When the destination is
+/// a NAS, the momentary outage that broke the write hits the deletion in the same way — on a real
+/// machine, the `remove_file` right after the write failed (after reading had been resumed) failed
+/// with the same os error 59, leaving a truncated file (the in-app verification of #2074).
 fn discard_partial_output(outpath: &Path, name: &str) {
     discard_partial_output_with(name, DISCARD_PAUSE, || std::fs::remove_file(outpath));
 }
 
-/// [`discard_partial_output`] の本体。削除の手段と待ち時間を差し替えられるようにしてある
-/// （テストは失敗を差し込んだ閉包と待ちゼロで回す）。
+/// The body of [`discard_partial_output`]. The means of deletion and the wait time can be swapped
+/// (tests run it with a closure that injects failures and a zero wait).
 fn discard_partial_output_with(
     name: &str,
     pause: std::time::Duration,
     remove: impl FnMut() -> std::io::Result<()>,
 ) {
-    // キャンセルトークンは渡さない——止められた後こそ書きかけを消し切りたい。
+    // The cancellation token is not passed — it is precisely after being stopped that we want to
+    // finish removing the half-written file.
     if let Err(e) = retry_transient_io(
-        &format!("書きかけの出力の削除 ({name})"),
+        &format!("deletion of the half-written output ({name})"),
         pause,
         None,
         remove,
     ) {
-        log::warn!("書きかけの出力を消せませんでした: {name} ({e})");
+        log::warn!("could not delete the half-written output: {name} ({e})");
     }
 }
 
-/// 1 エントリぶんを展開先へ書き出し、進捗を通知する。
+/// Writes one entry's worth to the destination and notifies progress.
 ///
-/// 「1 エントリにつき通知 1 回・書き出した後に `processed_bytes = total_bytes = エントリの
-/// サイズ`」という通知契約は ZIP 専用だったころから進捗ダイアログ側が前提にしているので、
-/// 全形式でここを通す。
+/// The notification contract of "one notification per entry, sent after writing with
+/// `processed_bytes = total_bytes = the size of the entry`" has been assumed by the progress
+/// dialog since the ZIP-only days, so every format goes through here.
 ///
-/// # 書けた量が申告と違えば失敗させる（#1691）
+/// # Fail if the amount written differs from the declared amount (#1691)
 ///
-/// **`io::copy` がエラーを返さなかったことは「全部書けた」ではない。** 復号器は壊れた
-/// ストリームを正常な終端と読み違えて `Ok(0)` を返すことがあり（[`drain_for_verification`]
-/// の doc を参照）、素通しにすると**空ファイルを書いて「展開できました」と言う**。
-/// 内側の CRC 照合は「予定のバイト数を読み切った」ときにしか走らないので、早く終わる EOF は
-/// そこでも捕まらない。数えられるのはここだけである。
+/// **That `io::copy` did not return an error does not mean "everything was written".** A decoder
+/// can misread a broken stream as a normal end and return `Ok(0)` (see the doc of
+/// [`drain_for_verification`]), and letting that through would **write an empty file and say
+/// "extracted successfully"**. The inner CRC check runs only when "the planned number of bytes
+/// was read in full", so an EOF that comes early is not caught there either. This is the only
+/// place that can count.
 ///
-/// 申告サイズは全形式で「実際に読める量」と一致する——ZIP は中央ディレクトリの非圧縮サイズ、
-/// 7z はヘッダーの値、tar は sparse なら展開後サイズへ差し替わる（`tar` 側が食い違いを
-/// 自前で弾く）。**書き出しの合流点はここ 1 つ**なので、形式を足しても穴が開かない
-/// （読み書きの粒度は [`write_entry`] にまとめてある）。
+/// The declared size matches "the amount actually readable" in every format — for ZIP it is the
+/// uncompressed size in the central directory, for 7z the value in the header, and for tar, a
+/// sparse file is replaced by its size after expansion (the `tar` side rejects a mismatch by
+/// itself). **The merge point of writing is this one place**, so adding a format leaves no hole
+/// (the granularity of reading and writing is gathered in [`write_entry`]).
 ///
-/// # 書きかけは残さない（#2074）
+/// # Do not leave a half-written file (#2074)
 ///
-/// 途中で失敗・キャンセルして終わった出力ファイルは、見た目が完全なファイルと区別できない
-/// ので害がある。File 分岐では [`write_entry`] が失敗を返したら、開いたハンドルを閉じた
-/// うえで出力を消してから同じ失敗を返す（#868 の分割・結合と同じ規約）。
+/// An output file that ended by failing or being canceled midway is harmful because it cannot be
+/// told apart from a complete file by its appearance. In the File branch, when [`write_entry`]
+/// returns a failure, the opened handle is closed, the output is deleted, and then the same
+/// failure is returned (the same convention as the split / join of #868).
 ///
-/// # 展開先が NAS なら書き出しの瞬断を再開する（#2081）
+/// # If the destination is a NAS, resume after a momentary outage during writing (#2081)
 ///
-/// 書き口は [`ExtractOutput`]。`ExtractContext::output_mode` が `Unbuffered`（展開先が
-/// ネットワークパス）なら NO_BUFFERING の同期書きになり、`create` / `write` / 末尾の切り詰め
-/// の一過性ネットワークエラーを開き直して続きから書く。ディレクトリ作成も同じ規則
-/// （[`ExtractContext::create_dir_all`]）。再開し切れなかったときだけ上の「書きかけは残さない」
-/// に落ちる。
+/// The writer is [`ExtractOutput`]. When `ExtractContext::output_mode` is `Unbuffered` (the
+/// destination is a network path), writing is synchronous with NO_BUFFERING, and a transient
+/// network error in `create` / `write` / the final truncation is handled by reopening and writing
+/// on from where it stopped. Directory creation follows the same rule
+/// ([`ExtractContext::create_dir_all`]). Only when resuming could not complete does it fall into
+/// "Do not leave a half-written file" above.
 ///
-/// **飛ばしたエントリでも件数は進める**。分母は書庫内の総エントリ数なので、進めないと
-/// `processed_items` が分母に届かず、完了と判定する側（`FileOperationWindowsNotifier`）が
-/// 最後まで完了を検出できない。
+/// **The count advances even for a skipped entry.** The denominator is the total number of
+/// entries in the archive, so if it did not advance, `processed_items` would never reach the
+/// denominator, and the side that judges completion (`FileOperationWindowsNotifier`) could never
+/// detect completion.
 ///
-/// # 単一ルートを剥がすのはここ（#1364）
+/// # Stripping the single root is done here (#1364)
 ///
-/// [`ExtractContext::strip_root`] があれば、書き出す名前から先頭の 1 セグメントを落とす。
-/// **形式ごとの関数では剥がさない。** 剥がした名前で zip-slip ガード・実パス検査・進捗通知の
-/// すべてを通す必要があり、書き出しの合流点はここ 1 つだからである（形式ごとに書くと、足した
-/// 形式で剥がし忘れる／検査前と検査後で名前が食い違う）。
+/// If [`ExtractContext::strip_root`] is set, the first segment is dropped from the name to write.
+/// **The per-format functions do not strip.** The stripped name has to pass through all of the
+/// zip-slip guard, the real-path check and the progress notification, and the merge point of
+/// writing is this one place (writing it per format would forget to strip in a format that is
+/// added, or make the name differ before and after the check).
 ///
-/// 剥がした結果が空になるエントリ（＝ルートのディレクトリエントリ自身）は実体を作らずに
-/// 飛ばす。件数は他の飛ばしと同じく進める。
+/// An entry whose stripped result is empty (i.e. the root's directory entry itself) is skipped
+/// without creating an entity. The count advances as for the other skips.
 fn extract_entry(
     ctx: &ExtractContext<'_>,
     processed: &mut usize,
@@ -1007,8 +1092,9 @@ fn extract_entry(
 ) -> Result<(), AppError> {
     check_cancellation(ctx.cancellation_token)?;
 
-    // 単一ルートを剥がす（#1364）。**検査より前**に済ませること——検査は書き出す名前に対して
-    // 行わなければ意味が無い。剥がして空になったらルート自身なので実体を作らない。
+    // Strip the single root (#1364). Do it **before the checks** — the checks are meaningless
+    // unless performed on the name that is written. If stripping leaves it empty, it is the root
+    // itself, so no entity is created.
     let stripped = ctx
         .strip_root
         .as_deref()
@@ -1019,13 +1105,15 @@ fn extract_entry(
         None => (name, body),
     };
 
-    // 字句の検査（`..` / 絶対パス）と実パスの検査（junction / symlink）は**両方**要る。
-    // どちらか片方だけでは展開先の外へ書ける。実パスの検査は必ず作成・書き込みの手前で行う
-    // （`create_dir_all` 自体が junction を辿って外にディレクトリを作るため）。
+    // **Both** the lexical check (`..` / absolute path) and the real-path check (junction /
+    // symlink) are required. With only one of them, writing outside the destination is possible.
+    // The real-path check must always be done before creating or writing (because
+    // `create_dir_all` itself follows a junction and creates a directory outside).
     //
-    // 展開先側の失敗（存在確認・解決・ディレクトリ作成・作成）は、書き出しと同じく
-    // **キャンセルを先に見る**——NAS 宛ての再試行は token が立つと待たずに最後の失敗を返すので、
-    // それを I/O エラーとして出すと止めた利用者に「入出力エラー」のモーダルが出る。
+    // A failure on the destination side (existence check, resolution, directory creation,
+    // creation) **checks for cancellation first**, the same as writing — a retry for a NAS
+    // destination returns the last failure without waiting once the token is set, so reporting it
+    // as an I/O error would show the user who stopped the operation an "I/O error" modal.
     let io = |e| cancelled_or_io(ctx.cancellation_token, e);
     let target = match safe_out_path(ctx.dest, name) {
         Some(outpath) => ctx
@@ -1038,7 +1126,8 @@ fn extract_entry(
     match (target, body) {
         (_, EntryBody::Skip) => {}
         (Some(outpath), EntryBody::Directory) => {
-            // 直接の書き込みなので昇格できない。アクセス拒否は専用の文言へ（#2343）。
+            // This is a direct write, so it cannot be elevated. Access denial gets a dedicated
+            // message (#2343).
             ctx.create_dir_all(&outpath)
                 .map_err(|e| write_denied::admin_required_or(io(e), &outpath))?;
         }
@@ -1049,24 +1138,26 @@ fn extract_entry(
                 ctx.create_dir_all(parent)
                     .map_err(|e| write_denied::admin_required_or(io(e), parent))?;
             }
-            // 書き口（#2081）。NAS 宛てなら `create` / `write` / 末尾の切り詰めの一過性
-            // ネットワークエラーを開き直して再開する。ローカル宛ては今までどおり。
+            // The writer (#2081). For a NAS destination, a transient network error in `create` /
+            // `write` / the final truncation is handled by reopening and resuming. A local
+            // destination behaves as before.
             let mut out = ExtractOutput::create(&outpath, ctx.output_mode, ctx.cancellation_token)
                 .map_err(|e| write_denied::admin_required_or(io(e), &outpath))?;
             let outcome =
                 write_entry(reader, &mut out, ctx.cancellation_token).and_then(|copied| {
-                    // **書けた量が申告と違うなら成功で返さない**（#1691）。復号器は壊れた
-                    // ストリームを正常な終端と読み違えて 0 バイトで `Ok(0)` を返すことがあり、
-                    // そのまま素通しにすると空ファイルを書いて「展開できました」と言うことになる。
+                    // **If the amount written differs from the declared amount, do not return
+                    // success** (#1691). A decoder can misread a broken stream as a normal end
+                    // and return `Ok(0)` with 0 bytes, and letting that through would write an
+                    // empty file and say "extracted successfully".
                     if copied != size {
                         log::warn!(
-                            "展開したバイト数が書庫の申告と違います: {name} (申告 {size} / 実際 {copied})"
+                            "the number of extracted bytes differs from the archive's declaration: {name} (declared {size} / actual {copied})"
                         );
                         return Err(AppError::ArchiveIntegrityFailed(ctx.archive_name.clone()));
                     }
                     Ok(())
                 });
-            // ハンドルを閉じてから消す（開いたままでは Windows で削除できない）。
+            // Close the handle before deleting (it cannot be deleted on Windows while open).
             drop(out);
             if let Err(e) = outcome {
                 discard_partial_output(&outpath, name);
@@ -1074,7 +1165,7 @@ fn extract_entry(
             }
         }
         (None, _) => {
-            log::warn!("展開先の外を指すエントリを飛ばしました: {name}");
+            log::warn!("skipped an entry that points outside the extraction destination: {name}");
         }
     }
 
@@ -1091,72 +1182,84 @@ fn extract_entry(
     Ok(())
 }
 
-/// 展開の引数一式。形式ごとの関数は総エントリ数を自分で数えてから
-/// [`ExtractContext`] を組み立てるため、開く前の材料をまとめて受け取る。
+/// The full set of arguments for extraction. The per-format functions count the total number of
+/// entries themselves before building an [`ExtractContext`], so they receive the materials needed
+/// before opening all together.
 struct ExtractRequest<'a> {
     src: &'a Path,
     dest: &'a Path,
     dest_real: PathBuf,
-    /// UTF-8 フラグ未設定の ZIP エントリ名を復号するコードページ。ZIP 以外の形式は使わない。
+    /// The code page used to decode ZIP entry names whose UTF-8 flag is not set. Formats other
+    /// than ZIP do not use it.
     zip_code_page: u32,
-    /// 暗号化書庫の鍵の調達先（#1397）。`None` の経路は暗号化書庫を開けない。
+    /// Where the key of an encrypted archive is obtained from (#1397). A route with `None` cannot
+    /// open an encrypted archive.
     password_source: PasswordSource<'a>,
-    /// UI で選ばれた展開の指定（#1364）。
+    /// The extraction specification chosen in the UI (#1364).
     options: ExtractOptions,
     progress_callback: ProgressCallback<'a>,
     cancellation_token: Option<&'a std::sync::atomic::AtomicBool>,
 }
 
-/// エラー文言に載せる書庫の表示名。パスではなくファイル名だけを出す
-/// （[`extract_items`] が形式判定に使うのと同じ名前）。
+/// The display name of the archive put into error messages. It shows only the file name, not the
+/// path (the same name that [`extract_items`] uses to determine the format).
 fn archive_name(src: &Path) -> String {
     src.file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default()
 }
 
-/// 鍵を要しうる形式（ZIP / 7z）の展開を、**鍵の調達と再試行込みで**回す（#1397）。
+/// Runs the extraction of a format that may need a key (ZIP / 7z), **including obtaining the key
+/// and retrying** (#1397).
 ///
-/// `attempt` は「この鍵で展開してみる」。鍵が要る／違うで戻ったときだけ調達先へ尋ね直し、
-/// それ以外の結果（成功・破損・キャンセル）はそのまま返す。
+/// `attempt` means "try extracting with this key". Only when it returns "a key is needed" /
+/// "the key is wrong" is the source asked again; any other result (success, corruption,
+/// cancellation) is returned as it is.
 ///
-/// # 1 周目は必ず鍵なしで試す
+/// # The first round is always tried without a key
 ///
-/// 覚えている鍵を先回りして渡さないのは、**暗号化されていない書庫で調達先に触れない**ため
-/// である。触れば、鍵を 1 つも持たない状態で「尋ねる」実装がプロンプトを出してしまい、
-/// 普通の書庫を展開するたびにパスワードを訊かれることになる。1 周目を捨てる代償は、形式側が
-/// 「鍵が要る」を**何も書き出す前に**返すので実質ゼロ（`extract_zip` は中央ディレクトリを
-/// 見て、`extract_7z` は開いた直後に判定する）。
+/// The remembered key is not handed over ahead of time so that **the source is not touched for an
+/// unencrypted archive**. If it were touched, an implementation that "asks" while holding no key
+/// at all would show a prompt, and the user would be asked for a password every time an ordinary
+/// archive is extracted. The cost of throwing away the first round is practically zero, because
+/// the format side returns "a key is needed" **before writing anything** (`extract_zip` looks at
+/// the central directory, and `extract_7z` decides right after opening).
 ///
-/// # 覚えてよいのは通った鍵だけ
+/// # Only a key that worked may be remembered
 ///
-/// [`ArchivePasswordSource::accept`] を呼ぶのは成功したときだけである。入力された時点で
-/// 覚える実装にすると、打ち間違いがそのまま次の一覧・プレビューへ引き継がれ、その書庫が
-/// 開けないままになる。
+/// [`ArchivePasswordSource::accept`] is called only on success. An implementation that remembers
+/// a key the moment it is typed would carry a typo straight into the next listing or preview, and
+/// that archive would stay unopenable.
 ///
 /// [`ArchivePasswordSource::accept`]:
 ///     crate::domain::file_system::ArchivePasswordSource::accept
-/// # 曖昧な失敗は 1 度しか尋ね直さない（PR#1649 レビュー P2）
+/// # An ambiguous failure is asked again only once (PR#1649 review P2)
 ///
-/// `attempt` は 2 つ目の引数で「いま渡している鍵は**尋ね直して得たもの**か」を受け取る。
-/// これが要るのは、**鍵と破損を区別できない形式がある**ため——ヘッダーが平文の 7z は鍵を
-/// 認証する材料を持たないので、誤鍵でも正しい鍵＋破損でも同じ「復号結果が照合を通らない」に
-/// なる。1 度目は打ち間違いとみて尋ね直し、**尋ね直した鍵でも同じなら鍵の問題ではない**と
-/// 判断して破損として終える。そうしないと、正しい鍵を入れ続ける限りプロンプトが終わらない。
+/// `attempt` receives as its second argument whether "the key now being passed was **obtained by
+/// asking again**". It is needed because **there are formats that cannot tell a key from
+/// corruption** — a 7z with a plaintext header has nothing to authenticate the key with, so both a
+/// wrong key and a correct key plus corruption end in the same "the decrypted result does not
+/// pass the check". The first time, it is taken as a typo and asked again; **if the key obtained
+/// by asking again gives the same result, it is judged not to be a problem with the key**, and the
+/// extraction ends as corruption. Otherwise the prompt would never end as long as the user kept
+/// entering the correct key.
 ///
-/// 鍵そのものを検証できる形式（ZIP のパスワード検証値、7z のヘッダー暗号化）はこの制限を
-/// 受けない——そちらの「違います」は確定なので、打ち間違いは何度でもやり直せる。
+/// Formats that can verify the key itself (the ZIP password verification value, the 7z header
+/// encryption) are not subject to this limit — their "Incorrect password" is definitive, so a typo
+/// can be retried any number of times.
 fn with_archive_password<F>(req: &ExtractRequest<'_>, mut attempt: F) -> Result<(), AppError>
 where
     F: FnMut(Option<&str>, bool) -> Result<(), AppError>,
 {
     let mut password: Option<String> = None;
-    // 「1 度渡した鍵が拒否された」。調達先はこれを見て、覚えている値を返すのをやめて
-    // 利用者へ尋ねる（真のまま覚えている値を返すと同じ鍵で無限に往復する）。
+    // "A key that was handed over once has been rejected." The source looks at this, stops
+    // returning the remembered value and asks the user (returning the remembered value while it
+    // stays true would go back and forth forever with the same key).
     let mut retry = false;
-    // **何度尋ねたか**。`retry` とは 1 つずれる——`retry` は 1 度目に尋ねた直後から真に
-    // なる（調達先へ「覚えている値ではなく訊いて」と伝えるため）ので、そのまま
-    // 「尋ね直した鍵か」として渡すと**1 度目の入力が 2 度目に見える**。
+    // **How many times we have asked.** It is off by one from `retry` — `retry` becomes true right
+    // after the first ask (to tell the source "ask, do not use the remembered value"), so passing
+    // it as is for "is this a key obtained by asking again" would make **the first input look
+    // like the second**.
     let mut asks = 0usize;
 
     loop {
@@ -1173,13 +1276,14 @@ where
             return outcome;
         }
 
-        // 調達先を持たない経路（テスト・ヘッドレス）は、尋ねずにその結果で終わる。
+        // A route without a source (tests, headless) ends with that result without asking.
         let Some(source) = req.password_source else {
             return outcome;
         };
         let Some(next) = source.password(req.src, retry) else {
-            // 尋ねた結果が無い＝利用者が中断した。「鍵が要る」として終える——キャンセルを
-            // `OperationCancelled` にすると、呼び出し側が「何が足りなかったのか」を出せない。
+            // No result from asking = the user aborted. End as "a key is needed" — turning the
+            // cancellation into `OperationCancelled` would leave the caller unable to say "what
+            // was missing".
             return Err(AppError::ArchivePasswordRequired(archive_name(req.src)));
         };
         password = Some(next);
@@ -1189,11 +1293,12 @@ where
 }
 
 impl<'a> ExtractRequest<'a> {
-    /// 展開の文脈を組み立てる。`probe` は形式側が全エントリ名を食わせた判定器（#1364）。
+    /// Builds the extraction context. `probe` is the decider that the format side has fed every
+    /// entry name (#1364).
     ///
-    /// **剥がすかどうかを決めるのはここ 1 か所**。形式側は「見た名前を全部食わせる」だけを
-    /// 守ればよく、設定（[`ExtractOptions::skip_single_root`]）との突き合わせを 3 形式に
-    /// 書き写さずに済む。
+    /// **This is the one place that decides whether to strip.** The format side only has to keep
+    /// the rule "feed every name seen", and the matching against the setting
+    /// ([`ExtractOptions::skip_single_root`]) does not have to be copied into three formats.
     fn context(&self, total_items: usize, probe: SingleRootProbe) -> ExtractContext<'a> {
         ExtractContext {
             dest: self.dest,
@@ -1212,41 +1317,51 @@ impl<'a> ExtractRequest<'a> {
     }
 }
 
-/// 復号を**書き出す前に**最後まで試して、鍵が通るか確かめる（#1397）。
+/// Tries the decryption through to the end **before writing**, to confirm that the key works
+/// (#1397).
 ///
-/// 7z は ZIP と違い、鍵の可否が「開いた時点」では分からない形がある。ヘッダーが平文の書庫は
-/// 誤った鍵でも `ArchiveReader::new` が通り、**中身を読み始めて初めて**壊れたストリームとして
-/// 落ちる。しかもその失敗は展開ループの `io::copy` から出るので、素通しにすると
+/// Unlike ZIP, 7z has a form where whether the key is right cannot be known "at the time of
+/// opening". For an archive with a plaintext header, `ArchiveReader::new` succeeds even with a
+/// wrong key, and it fails as a broken stream **only once the content starts being read**. Since
+/// that failure comes out of the `io::copy` of the extraction loop, letting it through would
+/// mean
 ///
-/// - 半端なファイルを展開先へ残したまま再試行することになり、
-/// - 「鍵が違う」が汎用の I/O エラーに化けて、尋ね直す経路へ乗らない。
+/// - retrying while leaving half-written files at the destination, and
+/// - "the key is wrong" turning into a generic I/O error that does not enter the ask-again route.
 ///
-/// かといって展開ループの失敗をまとめて「鍵が違う」に倒すのも誤り——ディスク不足のような
-/// **本物の I/O エラー**まで鍵のせいにして、プロンプトが出続ける。そこで判定をここへ隔離し、
-/// 通った後の失敗は本物として扱えるようにする。
+/// Folding every failure of the extraction loop into "the key is wrong" would be wrong too — it
+/// would blame the key for a **genuine I/O error** such as a full disk, and the prompt would keep
+/// appearing. So the decision is isolated here, so that a failure after it passes can be treated
+/// as genuine.
 ///
-/// # 冒頭だけでは判定にならない（PR#1649 レビュー P1）
+/// # The beginning alone is not a decision (PR#1649 review P1)
 ///
-/// **全エントリを最後まで sink へ流す。** 先頭の数 KiB で打ち切る形にしていたが、それでは
-/// 誤った鍵を**成功と誤判定する**:
+/// **Every entry is streamed to the sink to the end.** An earlier form cut off after the first few
+/// KiB, but that **misjudges a wrong key as success**:
 ///
-/// - 誤鍵で復号した AES の出力は乱数同然だが、**伸長を伴わない格納（`Copy`）**では読み違える
-///   デコーダーが無いので、何バイト読んでもエラーにならない。壊れているかどうかを言えるのは
-///   末尾まで読んで照合される **CRC** だけで、途中で打ち切るとその照合に届かない。
-/// - ブロックが複数あり**先頭が非暗号化**の書庫では、先頭エントリを読んでも鍵に一切触れない。
+/// - The AES output decrypted with a wrong key is as good as random, but for **storage without
+///   inflation (`Copy`)** there is no decoder to misread it, so no error occurs however many bytes
+///   are read. Only the **CRC**, which is checked after reading to the end, can say whether the
+///   data is broken, and cutting off midway never reaches that check.
+/// - In an archive with several blocks whose **first block is unencrypted**, reading the first
+///   entry does not touch the key at all.
 ///
-/// 代償は暗号化された 7z を**復号し直す 1 周ぶん**（書き出しは 1 回のまま）。払うのは鍵が要る
-/// 書庫だけで、その代わり誤った鍵で 1 バイトも書かずに済む。
+/// The cost is **one extra round of decrypting again** for an encrypted 7z (the writing stays at
+/// once). Only archives that need a key pay it, and in exchange not a single byte is written with
+/// a wrong key.
 ///
-/// なお **CRC を持たない 7z は、この検査でも誤鍵を検出できない**（照合するものが無い）。
-/// ヘッダー暗号化（`-mhe=on`）の書庫はヘッダー自体が鍵を検証するのでそちらは影響しない。
+/// Note that **a 7z without a CRC cannot have a wrong key detected even by this check** (there is
+/// nothing to compare against). An archive with header encryption (`-mhe=on`) is unaffected,
+/// because the header itself verifies the key.
 ///
-/// # 尋ね直した後は鍵のせいにしない（PR#1649 レビュー P2）
+/// # After asking again, do not blame the key (PR#1649 review P2)
 ///
-/// ヘッダーが平文の 7z は鍵を認証する材料を持たないので、「復号結果が照合を通らない」が
-/// 誤鍵なのか正しい鍵＋破損なのか**原理的に決まらない**。`asked_again` が偽（1 度目）なら
-/// 打ち間違いの救済として誤鍵扱いにし、真（尋ね直して得た鍵でも同じ）なら鍵の問題ではないと
-/// 判断して破損として終える。そうしないと、正しい鍵を入れ続ける限りプロンプトが終わらない。
+/// A 7z with a plaintext header has nothing to authenticate the key with, so whether "the
+/// decrypted result does not pass the check" means a wrong key or a correct key plus corruption
+/// **cannot be decided in principle**. If `asked_again` is false (the first time), it is treated
+/// as a wrong key to rescue a typo; if it is true (the key obtained by asking again gives the same
+/// result), it is judged not to be a problem with the key, and the extraction ends as corruption.
+/// Otherwise the prompt would never end as long as the user kept entering the correct key.
 fn verify_7z_password(
     src: &Path,
     password: &str,
@@ -1255,39 +1370,46 @@ fn verify_7z_password(
 ) -> Result<(), AppError> {
     use sevenz_rust2::{ArchiveReader, Password};
 
-    // **鍵がまだ何にも照合されていないか**を先に決める（PR#1649 レビュー P2）。
+    // First decide **whether the key has not yet been checked against anything** (PR#1649 review
+    // P2).
     //
-    // ヘッダー暗号化（`-mhe=on`）の書庫は、鍵付きで開けた時点で**ヘッダー自体が鍵を認証**して
-    // いる。そこから先の失敗は鍵ではなく中身の破損なので、「パスワードが違います」で尋ね直すと
-    // 正しい鍵を入れ続ける限り終わらない。逆にヘッダーが平文なら、この時点で鍵を確かめたものは
-    // 何も無く、失敗は誤鍵と読むのが正しい。空の鍵で開けるかどうかがそのまま境目になる。
+    // For an archive with header encryption (`-mhe=on`), the moment it is opened with a key,
+    // **the header itself authenticates the key**. A failure after that is corruption of the
+    // content, not the key, so asking again with "Incorrect password" would never end as long
+    // as the user kept entering the correct key. Conversely, if the header is plaintext, nothing
+    // has verified the key at this point, and it is right to read a failure as a wrong key. Whether
+    // it opens with an empty key is exactly the boundary.
     let header_source = ArchiveSource::open(src, cancellation_token).map_err(AppError::Io)?;
     let header_failure = header_source.failure();
     let header_authenticated = ArchiveReader::new(header_source, Password::empty()).is_err();
-    // 読み口自身が落ちていたなら「開けなかった」は鍵の照合ではない（#2074 / PR#2080 レビュー P2）。
-    // 環境側の失敗をここで `header_authenticated = true` に読み替えると、続く判定が全部ずれる。
+    // If the reader itself failed, "could not open" is not a key check (#2074 / PR#2080 review
+    // P2). Reading a failure on the environment side as `header_authenticated = true` here would
+    // shift every decision that follows.
     if let Some(io) = header_failure.take() {
         return Err(AppError::Io(io));
     }
 
-    // 開く時点での失敗は**ヘッダーが鍵を照合した結果**なので、誤鍵とみてよい（ヘッダーが
-    // 平文ならそもそもここは失敗しない）。ただし壊れたヘッダーでも同じ `MaybeBadPassword` が
-    // 来るので、打ち切り規則は同じく掛ける。読み口の記録は先に見る（[`sevenz_failure_or_io`]）。
+    // A failure at the time of opening is **the result of the header checking the key**, so it can
+    // be taken as a wrong key (if the header is plaintext, this does not fail in the first place).
+    // However, a broken header yields the same `MaybeBadPassword`, so the same cut-off rule is
+    // applied. The reader's record is looked at first ([`sevenz_failure_or_io`]).
     let source = ArchiveSource::open(src, cancellation_token).map_err(AppError::Io)?;
     let failure = source.failure();
     let mut reader = ArchiveReader::new(source, Password::new(password))
         .map_err(|e| sevenz_failure_or_io(&failure, e, |e| sevenz_failure(src, e, !asked_again)))?;
 
-    // 検査だけで書庫 1 本ぶん復号するので、途中で止められるようにする（展開ループと同じ規約）。
+    // The check alone decrypts a whole archive, so make it stoppable midway (the same convention as
+    // the extraction loop).
     let mut stopped: Option<VerifyStop> = None;
     let walked = reader.for_each_entries(
         &mut |entry: &sevenz_rust2::ArchiveEntry, body: &mut dyn Read| {
             if entry.is_directory() {
                 return Ok(true);
             }
-            // **`take` しない。** 末尾まで読み切って初めて CRC が照合される。
-            // キャンセルは `read` のたびに見る——エントリの開始時だけだと、巨大なエントリ
-            // （ソリッドなら巨大なブロック）1 つを復号し終えるまでボタンが効かない。
+            // **Do not `take`.** The CRC is checked only once the data is read to the end.
+            // Cancellation is checked at every `read` — checking only at the start of an entry
+            // would leave the button ineffective until one huge entry (a huge block if solid) is
+            // fully decrypted.
             match drain_for_verification(body, entry.size(), cancellation_token, &failure) {
                 Ok(()) => Ok(true),
                 Err(stop) => {
@@ -1298,30 +1420,34 @@ fn verify_7z_password(
         },
     );
 
-    // 鍵のせいでありうるのは「まだ何も鍵を認証していない」かつ「まだ尋ね直していない」ときだけ。
+    // A failure can be the key's fault only when "nothing has authenticated the key yet" and "we
+    // have not asked again yet".
     let key_may_be_wrong = !header_authenticated && !asked_again;
 
     if let Some(stop) = stopped {
         return Err(verification_failure(src, stop, key_may_be_wrong));
     }
-    // **callback へ入る前の失敗も同じ規則で落とす**（PR#1649 レビュー P2）。
-    // `for_each_entries` は callback を呼ぶ前にデコーダーの段を組み立てる。AES の後段が LZMA の
-    // 平文ヘッダー 7z では、誤鍵や破損でその**構築**が落ち、`sevenz-rust2` は鍵が非空なら
-    // それを `MaybeBadPassword` に変換する。ここを素通しにすると、上で掛けた打ち切りを
-    // 迂回して「正しい鍵を入れ続ける限り終わらない」が**この一般的な形にだけ**残る
-    // （AES + Copy では構築が落ちないので、そちらのテストでは見えない）。
-    // 読み口の記録は先に見る（[`sevenz_failure_or_io`]）。
+    // **A failure before entering the callback is handled by the same rule** (PR#1649 review P2).
+    // `for_each_entries` builds the decoder stages before calling the callback. For a plaintext
+    // header 7z whose stage after AES is LZMA, a wrong key or corruption makes that
+    // **construction** fail, and `sevenz-rust2` converts it to `MaybeBadPassword` if the key is
+    // non-empty. Letting it through here would bypass the cut-off applied above, and "never ends as
+    // long as the user keeps entering the correct key" would remain **in this common form only**
+    // (with AES + Copy the construction does not fail, so the tests for that form cannot see it).
+    // The reader's record is looked at first ([`sevenz_failure_or_io`]).
     walked.map_err(|e| {
         sevenz_failure_or_io(&failure, e, |e| sevenz_failure(src, e, key_may_be_wrong))
     })?;
     Ok(())
 }
 
-/// `sevenz-rust2` の失敗を、**打ち切り規則込みで**落とす（#1397 / PR#1649 レビュー P2）。
+/// Converts a failure of `sevenz-rust2` **including the cut-off rule** (#1397 / PR#1649 review
+/// P2).
 ///
-/// [`password_error`] が `MaybeBadPassword` を誤鍵として振り分けた後、`key_may_be_wrong` が
-/// 偽なら破損へ倒す。**この関数を通さない経路を作らないこと**——1 か所でも素通しすると、
-/// そこだけ「正しい鍵を入れ続ける限り終わらない」が残る。
+/// After [`password_error`] sorts `MaybeBadPassword` into a wrong key, if `key_may_be_wrong` is
+/// false it is turned into corruption. **Do not create a route that bypasses this function** — if
+/// even one spot lets it through, "never ends as long as the user keeps entering the correct key"
+/// remains there.
 ///
 /// [`password_error`]: crate::infrastructure::sevenz_provider::password_error
 fn sevenz_failure(src: &Path, error: sevenz_rust2::Error, key_may_be_wrong: bool) -> AppError {
@@ -1333,22 +1459,25 @@ fn sevenz_failure(src: &Path, error: sevenz_rust2::Error, key_may_be_wrong: bool
     }
 }
 
-/// [`VerifyStop`] を、利用者に返すエラーへ落とす（#1397 / PR#1649 レビュー P2）。
+/// Converts a [`VerifyStop`] into the error returned to the user (#1397 / PR#1649 review P2).
 ///
-/// 分岐の軸は **「その失敗が鍵のせいでありうるか」** の 1 つだけ。
+/// There is just one axis for branching: **"can that failure be the key's fault"**.
 ///
-/// - `Io` — 復号以前の入出力の失敗。**鍵とは無関係**なので原因をそのまま返す。
-/// - `Content` かつ **鍵が既に認証済み**（ZIP のパスワード検証値、7z のヘッダー暗号化）
-///   → 鍵は通っているので破損。「パスワードが違います」を出すと**同じ正しい鍵を入れ続ける
-///   限り終わらない**。
-/// - `Content` かつ **鍵をまだ何も確かめていない**（ヘッダーが平文の 7z）→ 誤鍵か破損か
-///   決まらない。**1 度だけ**誤鍵として尋ね直し（打ち間違いの救済）、**尋ね直した鍵でも
-///   同じなら**鍵の問題ではないと判断して破損として終える。
+/// - `Io` — an I/O failure that happened before decryption. It is **unrelated to the key**, so
+///   the cause is returned as it is.
+/// - `Content` and **the key is already authenticated** (the ZIP password verification value, the
+///   7z header encryption) → the key passed, so it is corruption. Showing "Incorrect password"
+///   would **never end as long as the user kept entering the same correct key**.
+/// - `Content` and **nothing has verified the key yet** (a 7z with a plaintext header) → it is not
+///   decided whether it is a wrong key or corruption. **Only once** is it treated as a wrong key
+///   and asked again (to rescue a typo), and **if the key obtained by asking again gives the same
+///   result**, it is judged not to be a problem with the key and ends as corruption.
 ///
-/// 鍵が認証済みの側にも、検証値をたまたま通り抜けた誤鍵（AES で 1/65536、ZipCrypto で
-/// 1/256）が混じりうる。それでも破損として終わらせるのは、**尋ね直しても直らない側の失敗を
-/// 終わらせるほうが実害が小さい**ため（どちらの場合も部分出力は残らないし、通らなかった鍵は
-/// 覚えない。操作をやり直せば入力し直せる）。
+/// Even on the side where the key is authenticated, a wrong key that happened to slip past the
+/// verification value (1/65536 for AES, 1/256 for ZipCrypto) can be mixed in. It still ends as
+/// corruption because **ending a failure that asking again would not fix does less real harm**
+/// (in either case no partial output is left, and a key that did not work is not remembered; the
+/// user can enter it again by redoing the operation).
 fn verification_failure(src: &Path, stop: VerifyStop, key_may_be_wrong: bool) -> AppError {
     match stop {
         VerifyStop::Cancelled => AppError::OperationCancelled,
@@ -1360,61 +1489,72 @@ fn verification_failure(src: &Path, stop: VerifyStop, key_may_be_wrong: bool) ->
     }
 }
 
-/// [`drain_for_verification`] が途中で止まった理由（#1397 / PR#1649 レビュー P2）。
+/// The reason [`drain_for_verification`] stopped midway (#1397 / PR#1649 review P2).
 ///
-/// **3 つを混ぜない。** どれも「読めなかった」だが、利用者に返すべき答えが違う:
-/// 止めただけなら黙って終わる、実 I/O の失敗はその原因を出す、中身の照合失敗だけが
-/// 鍵の話になりうる。ひとまとめにすると、止めただけ・ディスクが壊れただけで
-/// 「パスワードが違います」を出して尋ね直すことになる。
+/// **Do not mix the three.** All of them are "could not read", but the answer to return to the user
+/// differs: if it was merely stopped, end silently; for a real I/O failure, show its cause; only a
+/// failed content check can be a matter of the key. Lumping them together would show "the password
+/// is incorrect" and ask again for something that was merely stopped or a disk that was just
+/// broken.
 enum VerifyStop {
     Cancelled,
-    /// 復号した結果が照合を通らなかった（CRC / 認証コード / デコーダーの解釈失敗）。
-    /// **鍵が違うのか中身が壊れているのかは、これだけでは決まらない。**
+    /// The decrypted result did not pass the check (CRC / authentication code / the decoder failed
+    /// to interpret it). **Whether the key is wrong or the content is broken cannot be decided
+    /// from this alone.**
     Content,
-    /// 復号以前の入出力そのものが失敗した。**原因を保ったまま**返す。
+    /// The I/O itself, before decryption, failed. It is returned **with its cause preserved**.
     Io(std::io::Error),
 }
 
-/// 検証の読み捨て 1 回ぶんの大きさ。NAS への要求回数を減らすため 8 KiB ではなく 64 KiB（#2074）。
+/// The size of one read-and-discard of the verification. 64 KiB rather than 8 KiB to reduce the
+/// number of requests to the NAS (#2074).
 const VERIFY_READ_CHUNK: usize = 64 * 1024;
 
-/// 検証のために `reader` を**末尾まで**読み捨て、**読めたバイト数を返す**（#1397 / #1691）。
+/// Reads and discards `reader` **to the end** for verification, and **returns the number of bytes
+/// read** (#1397 / #1691).
 ///
-/// 末尾まで読むこと自体が検証である——ZIP の AES は認証コード、ZipCrypto と 7z は CRC が
-/// **最後まで読んで初めて**照合されるので、途中で打ち切ると誤った鍵を成功と誤判定する。
+/// Reading to the end is itself the verification — the ZIP AES authentication code, and the CRC of
+/// ZipCrypto and 7z, are checked **only after reading to the very end**, so cutting off midway
+/// misjudges a wrong key as success.
 ///
-/// # 「エラーが出なかった」は「末尾まで読めた」ではない（#1691）
+/// # "No error appeared" does not mean "read to the end" (#1691)
 ///
-/// 復号器は、誤った鍵で出てきた乱数同然のバイト列を**正常な終端と読み違えて 0 バイトで
-/// 正常終了する**ことがある。実測ではヘッダーが平文の 7z（AES + LZMA2）で、誤鍵の復号結果の
-/// **先頭 1 バイトが `0x00`** になると LZMA2 がそれをストリーム終端マーカーと解釈し、
-/// 1 バイトも出さずに `Ok(0)` を返した。確率は 1/256 で、20 スレッド × 100 回の実測では
-/// 2000 試行あたり 6〜14 件出た。
+/// A decoder can **misread the byte sequence that comes out of a wrong key, which is as good as
+/// random, as a normal end and finish normally with 0 bytes**. In a measurement, with a 7z whose
+/// header is plaintext (AES + LZMA2), when **the first byte** of the decrypted result with a wrong
+/// key was `0x00`, LZMA2 interpreted it as the stream end marker and returned `Ok(0)` without
+/// producing a single byte. The probability is 1/256, and a measurement with 20 threads × 100
+/// runs gave 6 to 14 cases per 2000 trials.
 ///
-/// このとき CRC は**照合されない**。`sevenz-rust2` の `Crc32VerifyingReader` は「予定の
-/// バイト数を読み切った」ときにしか照合しないので、早く終わる EOF は素通りする。つまり
-/// 内側の門番は当てにできず、**読めた量を数える以外に「本当に末尾まで読んだ」を言う方法が無い**。
-/// 素通しにすると、誤った鍵が 1/256 で「通った鍵」として記憶され、展開結果は空ファイルになる
-/// （[`extract_entry`] 側の照合はその最後の砦）。
+/// In that case the CRC is **not checked**. The `Crc32VerifyingReader` of `sevenz-rust2` checks
+/// only when "the planned number of bytes was read in full", so an EOF that comes early slips
+/// through. In other words, the inner gatekeeper cannot be relied on, and **there is no way to say
+/// "really read to the end" other than counting the amount read**. Letting it through would
+/// remember a wrong key as "a key that worked" with probability 1/256, and the extraction result
+/// would be an empty file (the check on the [`extract_entry`] side is the last line of defense).
 ///
-/// # 照合はここでやる（呼び出し側に配らない）
+/// # The check is done here (not distributed to the callers)
 ///
-/// `expected`（ヘッダーが申告するエントリのサイズ）を**引数で受け取って中で突き合わせる**。
-/// 読めた量を返して呼び出し側に照合させる形にすると、形式ごとの呼び出し（ZIP / 7z）の
-/// どれか 1 つで忘れた瞬間にそこだけ穴が残る——しかも通常の書庫では発火しないので、
-/// テストでも気付けない。**忘れられる余地を引数の形で消す。**
+/// `expected` (the entry size that the header declares) is **received as an argument and compared
+/// inside**. If the amount read were returned and the callers asked to check it, the moment even
+/// one of the per-format calls (ZIP / 7z) forgot, a hole would remain there — and since it does
+/// not fire for an ordinary archive, the tests would not notice either. **The room for forgetting
+/// is removed by the shape of the argument.**
 ///
-/// # 出所で分類する（#2074）
+/// # Classify by source (#2074)
 ///
-/// 以前は `io::ErrorKind` の許可リストで環境側を当てていたが、リストに無い種別（NAS 越しの
-/// 書庫で見た os error 59 は `ErrorKind::Uncategorized`）を取りこぼして「書庫が壊れている」と
-/// 誤診した。読み口（[`ArchiveSource`]）は自分自身の失敗を [`SourceFailure`] に記録するので、
-/// `source` を読み取りの**直前**に [`clear`](SourceFailure::clear) してから読み、失敗したときに
-/// 付いていれば出所は読み口＝環境側、付いていなければ出所は復号器＝中身、と**出所**で決める。
-/// 復号器側の失敗種別（`Other` / `InvalidData` / `UnexpectedEof` 等）はもう列挙しない。
+/// It used to catch the environment side with an allow list of `io::ErrorKind`, but a kind not on
+/// the list (os error 59, seen with an archive over a NAS, is `ErrorKind::Uncategorized`) was
+/// missed and misdiagnosed as "the archive is broken". The reader ([`ArchiveSource`]) records its
+/// own failures in [`SourceFailure`], so `source` is [`clear`](SourceFailure::clear)ed **right
+/// before** a read, and when the read fails, the **source** decides: if the record is set, the
+/// source is the reader = the environment side; if not, the source is the decoder = the content.
+/// The decoder-side failure kinds (`Other` / `InvalidData` / `UnexpectedEof`, etc.) are no longer
+/// enumerated.
 ///
-/// キャンセルは**読み取りのたび**に見る。エントリの開始時だけだと、巨大なエントリ 1 件を
-/// 復号し終えるまでキャンセルボタンが効かない（しかもその後、本展開でもう一度復号する）。
+/// Cancellation is checked **at every read**. Checking only at the start of an entry would leave
+/// the cancel button ineffective until one huge entry is fully decrypted (and after that, it is
+/// decrypted once more for the real extraction).
 fn drain_for_verification(
     reader: &mut dyn Read,
     expected: u64,
@@ -1422,25 +1562,26 @@ fn drain_for_verification(
     source: &SourceFailure,
 ) -> Result<(), VerifyStop> {
     let mut drained = 0u64;
-    // NAS への要求回数を減らすため 64 KiB で回す。
+    // Loop with 64 KiB to reduce the number of requests to the NAS.
     let mut buffer = vec![0u8; VERIFY_READ_CHUNK].into_boxed_slice();
     loop {
         if check_cancellation(cancellation_token).is_err() {
             return Err(VerifyStop::Cancelled);
         }
-        // 読み取りの直前に消す——ここに残っているのは前回の周回の失敗であってはならない。
+        // Clear it right before the read — what remains here must not be a failure from the
+        // previous iteration.
         source.clear();
         match reader.read(&mut buffer) {
-            // 早く終わる EOF は**照合失敗**であって正常終了ではない（doc を参照）。
+            // An EOF that comes early is a **check failure**, not a normal end (see the doc).
             Ok(0) if drained == expected => return Ok(()),
-            // 読み口自身が失敗していれば（復号器がそれを飲み込んで早い EOF に化けた）、
-            // 出所は環境側。
+            // If the reader itself failed (the decoder swallowed it and it turned into an early
+            // EOF), the source is the environment side.
             Ok(0) => return Err(source.take().map_or(VerifyStop::Content, VerifyStop::Io)),
             Ok(n) => drained += n as u64,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(e) => {
-                // 読み口が待たずに返した失敗はキャンセルとして扱う（`ArchiveSource` は
-                // token が立つと再開せずに返す）。
+                // A failure the reader returned without waiting is treated as a cancellation
+                // (`ArchiveSource` returns without resuming once the token is set).
                 if check_cancellation(cancellation_token).is_err() {
                     return Err(VerifyStop::Cancelled);
                 }
@@ -1448,7 +1589,7 @@ fn drain_for_verification(
                     Some(io) => VerifyStop::Io(io),
                     None => {
                         log::warn!(
-                            "書庫の検証で復号器が失敗しました（書庫の中身の問題として扱います）: {e}"
+                            "the decoder failed while verifying the archive (treated as a problem with the archive's content): {e}"
                         );
                         VerifyStop::Content
                     }
@@ -1458,11 +1599,12 @@ fn drain_for_verification(
     }
 }
 
-/// この 7z が中身を AES256 で暗号化しているか（#1397）。
+/// Whether this 7z encrypts its content with AES256 (#1397).
 ///
-/// ヘッダーが平文の書庫は鍵なしでも**開けて一覧も出る**ので、`ArchiveReader::new` の成否では
-/// 鍵の要否が分からない。ブロックのコーダー連鎖に暗号化メソッドが混ざっているかで判定し、
-/// 何も書き出す前に返せるようにする。
+/// An archive with a plaintext header **can be opened and listed** even without a key, so whether
+/// `ArchiveReader::new` succeeds does not tell whether a key is needed. The decision is made by
+/// whether an encryption method is mixed into the block's coder chain, so that it can return
+/// before anything is written.
 fn sevenz_is_encrypted(archive: &sevenz_rust2::Archive) -> bool {
     archive.blocks.iter().any(|block| {
         block.ordered_coder_iter().any(|(_, coder)| {
@@ -1471,72 +1613,93 @@ fn sevenz_is_encrypted(archive: &sevenz_rust2::Archive) -> bool {
     })
 }
 
-/// ZIP を展開する。
+/// Extracts a ZIP.
 ///
-/// エントリ名は**閲覧側と同じ経路で復号する**（#1283）。`ZipFile::name()` は UTF-8 フラグが
-/// 立っていなければ CP437 として復号した名前を返すので、Shift-JIS 等で名前が書かれた書庫では
-/// 一覧（`archive://` で開いたとき）と展開結果でファイル名が食い違う。
+/// Entry names are **decoded by the same route as the browsing side** (#1283). `ZipFile::name()`
+/// returns the name decoded as CP437 when the UTF-8 flag is not set, so for an archive whose names
+/// were written in Shift-JIS and the like, the file names would differ between the listing (when
+/// opened via `archive://`) and the extraction result.
 ///
-/// 単一ルートを剥がす判定（#1364）に食わせる名前も**同じ復号を通したもの**にする。
+/// The names fed to the single-root stripping decision (#1364) are likewise **passed through the
+/// same decoding**.
 ///
-/// 復号は名前を取り出す**この 1 箇所**で済ませる。[`extract_entry`] が受け取った名前を
-/// zip-slip ガード・実パス検査・進捗通知のすべてに使うので、ここで渡す名前を復号後のものに
-/// すれば「復号前の名前で検査して復号後の名前で書く」というずれ自体が生まれない。
+/// Decoding is done in **this one spot** where the name is taken out. [`extract_entry`] uses the
+/// name it receives for all of the zip-slip guard, the real-path check and the progress
+/// notification, so if the name passed from here is the decoded one, the discrepancy of "checking
+/// with the name before decoding and writing with the name after decoding" cannot arise in the
+/// first place.
 ///
-/// `password` は暗号化エントリの鍵（#1397）。`None` で暗号化書庫を渡されたときは、何も
-/// 書き出さずに [`AppError::ArchivePasswordRequired`] を返す。
+/// `password` is the key for encrypted entries (#1397). When an encrypted archive is passed with
+/// `None`, it returns [`AppError::ArchivePasswordRequired`] without writing anything.
 fn extract_zip(req: &ExtractRequest<'_>, password: Option<&str>) -> Result<(), AppError> {
     use crate::infrastructure::zip_utils;
 
     let source = ArchiveSource::open(req.src, req.cancellation_token).map_err(AppError::Io)?;
     let failure = source.failure();
-    // 読み口の記録は先に見る（閲覧側 [`zip_failure_or_io`] と同じ規則。#2082）。エントリごとの
-    // `by_index_*` もローカルヘッダーを読み口から読むので、以下すべて同じ規則を掛ける。
+    // The reader's record is looked at first (the same rule as [`zip_failure_or_io`] on the
+    // browsing side. #2082). The per-entry `by_index_*` also read the local header through the
+    // reader, so the same rule is applied everywhere below.
     let mut archive =
         zip::ZipArchive::new(source).map_err(|e| zip_failure_or_io(&failure, e, archive_error))?;
-    // ZIP は中央ディレクトリを読んだ時点で件数が分かる。
+    // For ZIP, the count is known once the central directory has been read.
     let total_items = archive.len();
-    // 単一ルートの判定（#1364）は、下の事前走査で見た名前をそのまま食わせて済ませる。
-    // 名前は**書き出しと同じ復号**を通す——クレート既定（CP437）のまま判定すると、CP932 で
-    // 名前が書かれた書庫で判定に使う綴りと剥がす綴りが食い違い、1 件も剥がれない。
+    // The single-root decision (#1364) is made by feeding it the names seen in the pre-scan below
+    // as they are. The names go through **the same decoding as writing** — deciding with the crate
+    // default (CP437) would make the spelling used for the decision differ from the spelling that
+    // is stripped, for an archive whose names were written in CP932, and nothing would be stripped.
     let mut probe = SingleRootProbe::new();
 
-    // **鍵の要否も可否も書き出す前に決める**（#1397 / PR#1649 レビュー P1）。
+    // **Decide both whether a key is needed and whether it works before writing** (#1397 / PR#1649
+    // review P1).
     //
-    // 進みながら気付くと、そこまでに展開したファイルを残したまま終わる。特に**平文エントリの
-    // 後ろに暗号化エントリがある混在 ZIP**では、誤った鍵で先行ファイルを展開（既存宛先なら
-    // 上書きも）してから落ち、再入力をキャンセルしても部分出力が残る。**鍵ありのときも走らせる**
-    // のはこのため——`password.is_none()` のときだけの走査では「要るかどうか」しか見ていない。
+    // If we notice while proceeding, we end up leaving the files extracted so far. In particular,
+    // for a **mixed ZIP with an encrypted entry after a plaintext entry**, the preceding files are
+    // extracted with a wrong key (overwriting too, if the destination already exists) and then it
+    // fails, and a partial output remains even if the re-entry is canceled. This is why **it runs
+    // even when there is a key** — a scan only for `password.is_none()` looks at nothing but "is
+    // one needed".
     //
-    // 暗号化フラグは中央ディレクトリに平文で入っているので `by_index_raw`（復号を一切試みない
-    // 入口）で読める。ここまでは伸長を伴わない。
+    // The encryption flag is stored in plaintext in the central directory, so it can be read with
+    // `by_index_raw` (an entry point that attempts no decryption at all). No inflation is involved
+    // up to here.
     //
-    // **可否は「リーダーを組めるか」では足りない**（PR#1649 レビュー P1 再指摘）。`by_index_decrypt`
-    // が構築時に見るのは AES で 2 バイト・ZipCrypto で 1 バイトのパスワード検証値だけなので、
-    // 誤った鍵をそれぞれ 1/65536・1/256 で受理する。**ZipCrypto の 1/256 は現実に起きる**確率で、
-    // 通過すると先行する平文エントリを書いてから本文の CRC 不一致で落ちる＝塞いだはずの部分出力が
-    // そのまま戻る。**末尾まで読み捨てて**（AES は認証コード、ZipCrypto は CRC が照合される）
-    // 初めて可否が決まる。代償は暗号化エントリを伸長し直す 1 周ぶんで、払うのは鍵が要る書庫だけ。
+    // **"Can the reader be built" is not enough to tell whether the key works** (PR#1649 review P1,
+    // raised again). What `by_index_decrypt` looks at at construction is only the password
+    // verification value, 2 bytes for AES and 1 byte for ZipCrypto, so it accepts a wrong key with
+    // probability 1/65536 and 1/256 respectively. **The 1/256 of ZipCrypto is a probability that
+    // really happens**, and passing it writes the preceding plaintext entries and then fails on a
+    // CRC mismatch of the body = the partial output we had closed off comes straight back. Only
+    // **reading and discarding to the end** (the AES authentication code and the ZipCrypto CRC are
+    // checked) decides it. The cost is one extra round of inflating the encrypted entries again,
+    // and only archives that need a key pay it.
     //
-    // **鍵のバイト列は 1 つに決まらない**（#2178）。ZIP は鍵の符号化を定めておらず、作成側の
-    // ツールごとに ANSI コードページか UTF-8 かが違うので、候補（[`zip_utils::password_candidates`]）
-    // を暗号化エントリごとに順に試し（[`resolve_zip_key`]）、**通った候補をエントリ単位で控えて
-    // 本展開はそれを使う**。本展開で候補を選び直さないのは、そこで検証値をすり抜けた別の候補を
-    // 掴むと、事前検査が塞いだ部分出力がそのまま戻るため。
+    // **The byte string of the key is not unique** (#2178). ZIP does not define how the key is
+    // encoded, and whether it is the ANSI code page or UTF-8 differs by the creating tool, so the
+    // candidates ([`zip_utils::password_candidates`]) are tried in turn for each encrypted entry
+    // ([`resolve_zip_key`]), and **the candidate that passed is noted per entry and the real
+    // extraction uses it**. The real extraction does not choose a candidate again because, if it
+    // picked another candidate that slipped past the verification value there, the partial output
+    // that the pre-check closed off would come straight back.
     //
-    // **書庫全体で 1 つに固定しない**（PR#2179 レビュー P2）。ZIP の鍵はエントリ単位で、既存の
-    // 書庫へ別のツール・別の環境で追記すると、同じ綴りの鍵でも既存エントリが CP932・追記分が
-    // UTF-8 という正当な書庫ができる。最初に通った候補で固定すると、後続のエントリはその候補しか
-    // 試されず、正しい鍵を入れ直しても「違います」が決定的に繰り返す。エントリごとに決めれば
-    // 0 バイトのエントリ（ZipCrypto では CRC が 0・検証値が `0x00` で末尾照合が誤候補を弾けない）
-    // も問題にならない——検証値を通った候補で復号した 0 バイトは正しい中身そのもの。
+    // **It is not fixed to one for the whole archive** (PR#2179 review P2). The ZIP key is per
+    // entry, and when something is appended to an existing archive by another tool or in another
+    // environment, a legitimate archive can arise where, with a key of the same spelling, the
+    // existing entries are CP932 and the appended ones are UTF-8. Fixing it to the candidate that
+    // passed first would try only that candidate for the following entries, and "Incorrect
+    // password" would repeat deterministically even if the correct key were entered again. Deciding
+    // per entry also makes a 0-byte entry no problem (in ZipCrypto the CRC is 0 and the
+    // verification value is `0x00`, so the end-of-data check cannot reject a wrong candidate) — 0
+    // bytes decrypted with a candidate that passed the verification value is the correct content
+    // itself.
     let candidates = password.map(|password| {
         zip_utils::password_candidates(password, req.zip_code_page, zip_utils::ansi_code_page())
     });
-    // 暗号化エントリごとに通った候補。平文エントリは `None`（鍵を使わない）。
+    // The candidate that passed for each encrypted entry. A plaintext entry is `None` (no key is
+    // used).
     let mut keys: Vec<Option<&[u8]>> = vec![None; total_items];
-    // 直前のエントリで通った候補を次のエントリでも先に試す（1 つの書庫の中では同じ符号化が続く
-    // のが普通で、誤候補を毎回先に試さないため）。
+    // Try the candidate that passed for the previous entry first for the next entry too (within one
+    // archive the same encoding normally continues, so a wrong candidate is not tried first every
+    // time).
     let mut hint = 0usize;
     for (i, slot) in keys.iter_mut().enumerate() {
         let (name, encrypted) = {
@@ -1568,7 +1731,8 @@ fn extract_zip(req: &ExtractRequest<'_>, password: Option<&str>) -> Result<(), A
 
     let mut processed = 0;
     for (i, key) in keys.iter().enumerate() {
-        // 暗号化エントリは事前検査で通った候補で開く。平文エントリに鍵は要らない。
+        // An encrypted entry is opened with the candidate that passed the pre-check. A plaintext
+        // entry needs no key.
         let mut entry = match *key {
             Some(key) => archive.by_index_decrypt(i, key),
             None => archive.by_index(i),
@@ -1580,9 +1744,10 @@ fn extract_zip(req: &ExtractRequest<'_>, password: Option<&str>) -> Result<(), A
             req.zip_code_page,
         );
         let size = entry.size();
-        // ディレクトリ判定も**復号後の名前**で行う（`ZipFile::is_dir()` を使わない理由は
-        // [`zip_utils::is_dir_entry_name`] の doc を参照）。閲覧側と同じ helper を通すことで、
-        // 同じエントリを一覧はディレクトリ・展開はファイルと扱う食い違いが起きない。
+        // The directory decision is also made with the **decoded name** (see the doc of
+        // [`zip_utils::is_dir_entry_name`] for why `ZipFile::is_dir()` is not used). Going through
+        // the same helper as the browsing side prevents the discrepancy of the listing treating
+        // an entry as a directory and the extraction treating it as a file.
         let body = if zip_utils::is_dir_entry_name(&name) {
             EntryBody::Directory
         } else {
@@ -1593,18 +1758,22 @@ fn extract_zip(req: &ExtractRequest<'_>, password: Option<&str>) -> Result<(), A
     Ok(())
 }
 
-/// 鍵のバイト列の候補を暗号化エントリ `index` で順に試し、**末尾まで通った 1 つ**を返す
-/// （#2178。候補の順序と規則は [`zip_utils::password_candidates`] の doc）。
+/// Tries the candidate key byte strings in turn on encrypted entry `index`, and returns **the one
+/// that passed through to the end** (#2178. The order and rules of the candidates are in the doc
+/// of [`zip_utils::password_candidates`]).
 ///
-/// - 検証値で落ちた（`InvalidPassword`）→ 次の候補。最後の候補でもそうなら、先に検証値を
-///   通った候補が末尾で落ちていればその失敗（鍵は認証済みなので「違います」ではない。
-///   #1397）、無ければ「パスワードが違います」。
-/// - 検証値を通ったが末尾の照合で落ちた（`Content`）→ すり抜けた誤候補かもしれないので、
-///   候補が残っていれば次へ。残っていなければ破損。キャンセルと読み口の失敗は候補を変えても
-///   直らないので、その場で返す。
+/// - Failed at the verification value (`InvalidPassword`) → the next candidate. If it is the last
+///   candidate too, then if a candidate that passed the verification value earlier failed at the
+///   end, that failure (the key is already authenticated, so it is not "Incorrect password".
+///   #1397); if there is none, "Incorrect password".
+/// - Passed the verification value but failed at the end-of-data check (`Content`) → it might be
+///   a wrong candidate that slipped through, so go to the next one if any remain. If none remain,
+///   it is corruption. Cancellation and a reader failure are not fixed by changing the candidate,
+///   so they are returned on the spot.
 ///
-/// 返すのは `candidates` の添字。`first` を最初に試し、残りは並び順——直前のエントリで通った
-/// 候補を次のエントリでも先に試すため（[`extract_zip`] の `hint`）。
+/// What is returned is the index into `candidates`. `first` is tried first and the rest in their
+/// order — so that the candidate that passed for the previous entry is tried first for the next
+/// entry too (the `hint` of [`extract_zip`]).
 ///
 /// [`zip_utils::password_candidates`]: crate::infrastructure::zip_utils::password_candidates
 fn resolve_zip_key<R: Read + std::io::Seek>(
@@ -1648,14 +1817,15 @@ fn resolve_zip_key<R: Read + std::io::Seek>(
             Err(stop) => return Err(verification_failure(req.src, stop, false)),
         }
     }
-    unreachable!("password_candidates は空にならない")
+    unreachable!("password_candidates is never empty")
 }
 
-/// 7z を展開する。
+/// Extracts a 7z.
 ///
-/// ディレクトリはヘッダーの一覧から先に作り、ファイル本体は `for_each_entries` の
-/// **1 パス**で書き出す。エントリごとに開き直す（`read_entry` の形）とソリッドアーカイブでは
-/// 対象へ着くまで先行エントリを毎回展開し直すことになり、エントリ数の 2 乗で効く。
+/// Directories are created first from the header's listing, and the file bodies are written in
+/// **one pass** of `for_each_entries`. Reopening for each entry (the `read_entry` form) would, for
+/// a solid archive, decode the preceding entries again every time until the target is reached,
+/// and the cost grows with the square of the number of entries.
 fn extract_7z(
     req: &ExtractRequest<'_>,
     password: Option<&str>,
@@ -1665,7 +1835,7 @@ fn extract_7z(
 
     let key = password.map_or_else(Password::empty, Password::new);
     let source = ArchiveSource::open(req.src, req.cancellation_token).map_err(AppError::Io)?;
-    // 読み口の記録は先に見る（[`sevenz_failure_or_io`]）。
+    // The reader's record is looked at first ([`sevenz_failure_or_io`]).
     let source_failure = source.failure();
     let mut reader = ArchiveReader::new(source, key).map_err(|e| {
         sevenz_failure_or_io(&source_failure, e, |e| {
@@ -1673,8 +1843,9 @@ fn extract_7z(
         })
     })?;
 
-    // ヘッダーが平文でも中身は暗号化されていることがある。鍵の要否も可否も**書き出す前に**
-    // 決める（進みながら気付くと、そこまでのファイルを残したまま再試行で書き直すことになる）。
+    // Even when the header is plaintext, the content may be encrypted. Decide both whether a key
+    // is needed and whether it works **before writing** (noticing while proceeding would mean
+    // retrying and rewriting while leaving the files written so far).
     if sevenz_is_encrypted(reader.archive()) {
         match password {
             None => return Err(AppError::ArchivePasswordRequired(archive_name(req.src))),
@@ -1684,7 +1855,8 @@ fn extract_7z(
         }
     }
 
-    // ヘッダーだけで全エントリが分かるので、分母も単一ルートの判定（#1364）も展開前に確定する。
+    // The header alone reveals every entry, so both the denominator and the single-root decision
+    // (#1364) are settled before extraction.
     let mut probe = SingleRootProbe::new();
     let mut directories: Vec<String> = Vec::new();
     for entry in &reader.archive().files {
@@ -1701,12 +1873,13 @@ fn extract_7z(
         extract_entry(&ctx, &mut processed, name, 0, EntryBody::Directory)?;
     }
 
-    // `for_each_entries` はブロック単位で回すため、コールバックからエラーで抜けられない
-    // （戻り値は「続けるか」の bool だけ）。中断理由は外へ持ち出して呼び出し後に判定する。
+    // `for_each_entries` runs per block, so the callback cannot exit with an error (the return
+    // value is only a bool for "continue or not"). The reason for stopping is carried outside and
+    // judged after the call.
     let mut failure: Option<AppError> = None;
     let walked = reader.for_each_entries(
         &mut |entry: &sevenz_rust2::ArchiveEntry, body: &mut dyn Read| {
-            // ディレクトリは上で作成済み。二重に数えない。
+            // Directories were already created above. Do not count them twice.
             if entry.is_directory() {
                 return Ok(true);
             }
@@ -1722,15 +1895,17 @@ fn extract_7z(
         },
     );
 
-    // **こちらを先に見る。** 打ち切った後にクレート側が別のエラーで戻ると、`walked` を先に
-    // `?` した場合はキャンセル（`OperationCancelled`）が `ArchiveError` に化け、呼び出し側が
-    // 「ユーザーが止めた」と「書庫が壊れている」を区別できなくなる。
+    // **Look at this one first.** If the crate returns with a different error after we cut it off,
+    // applying `?` to `walked` first would turn the cancellation (`OperationCancelled`) into an
+    // `ArchiveError`, and the caller could no longer tell "the user stopped it" from "the archive
+    // is broken".
     if let Some(e) = failure {
         return Err(e);
     }
-    // 鍵が違えば復号はここで落ちる（ヘッダーが平文の書庫）。開いた時点の失敗と同じ 2 つへ
-    // 振り分けないと、打ち間違いが「書庫が壊れています」になって再入力の機会が消える。
-    // 読み口の記録は先に見る（[`sevenz_failure_or_io`]）。
+    // With a wrong key, decryption fails here (an archive with a plaintext header). Unless it is
+    // sorted into the same two as a failure at the time of opening, a typo would become "the
+    // archive is broken" and the chance to re-enter would vanish. The reader's record is looked at
+    // first ([`sevenz_failure_or_io`]).
     walked.map_err(|e| {
         sevenz_failure_or_io(&source_failure, e, |e| {
             crate::infrastructure::sevenz_provider::password_error(e, req.src)
@@ -1739,29 +1914,33 @@ fn extract_7z(
     Ok(())
 }
 
-/// 7z のエントリ名を、展開が使う綴りへ揃える。
+/// Aligns a 7z entry name to the spelling that extraction uses.
 ///
-/// 名前を導く式を**判定側（[`SingleRootProbe`]）と書き出し側で共有する**ための 1 か所。
-/// 別々に書くと、区切りの読み替えを片方だけ直したときに「判定は剥がすと言ったのに 1 件も
-/// 剥がれない」という食い違いになる（#1645 と同じ型）。
+/// This is the one place for **sharing the expression that derives the name between the decision
+/// side ([`SingleRootProbe`]) and the writing side**. Written separately, fixing the separator
+/// replacement on only one side would cause the discrepancy of "the decision said to strip, but
+/// nothing is stripped" (the same type as #1645).
 fn sevenz_entry_name(entry: &sevenz_rust2::ArchiveEntry) -> String {
     entry.name().replace('\\', "/")
 }
 
-/// tar のエントリ名を、展開が使う綴りへ揃える。
+/// Aligns a tar entry name to the spelling that extraction uses.
 ///
-/// 名前は tar のバイト列そのままで、UTF-8 とは限らない。閲覧側と同じく lossy で読む。
-/// 共有する理由は [`sevenz_entry_name`] と同じ——tar は**数える走査と書き出す走査の 2 周**が
-/// あるので、綴りを 2 か所に書くと片方だけずれる余地がそのまま残る。
+/// The name is the tar byte string as it is, and is not necessarily UTF-8. It is read lossily, the
+/// same as the browsing side. The reason for sharing is the same as [`sevenz_entry_name`] — tar has
+/// **two passes, a counting pass and a writing pass**, so writing the spelling in two places leaves
+/// room for only one of them to drift.
 fn tar_entry_name<R: Read>(entry: &tar::Entry<'_, R>) -> String {
     String::from_utf8_lossy(&entry.path_bytes()).replace('\\', "/")
 }
 
-/// tar 本体を読み出すストリームを開く。圧縮を掛けた形式はデコーダーで包む。
+/// Opens the stream that reads out the tar body. A format with compression is wrapped in a
+/// decoder.
 ///
-/// デコーダーの選択は閲覧側（`tar_provider::open_tar`）と同じにする。特に gzip は
-/// 単一メンバーの `GzDecoder`（連結メンバーを読む `MultiGzDecoder` ではない）で揃えて
-/// おかないと、同じ書庫で「一覧に見える件数」と「展開される件数」が食い違う。
+/// The choice of decoder is the same as the browsing side (`tar_provider::open_tar`). In
+/// particular, unless gzip is aligned to the single-member `GzDecoder` (not the
+/// `MultiGzDecoder`, which reads concatenated members), the "number of entries visible in the
+/// listing" and the "number of entries extracted" would differ for the same archive.
 fn open_tar_stream<'a>(
     src: &Path,
     format: ArchiveFormat,
@@ -1782,16 +1961,19 @@ fn open_tar_stream<'a>(
     })
 }
 
-/// tar 系を展開する。
+/// Extracts the tar family.
 ///
-/// tar は末尾まで読まないと件数が分からないので、**数える走査と書き出す走査の 2 周**を回す
-/// （作成側の `compress_items` と同じ形）。分母を諦めて「これまでに見た件数」を送ると
-/// `processed_items >= total_items` が毎回成立し、完了判定と進捗表示の双方が壊れる。
-/// 圧縮を掛けた形式では数える走査もストリームを最後まで復号するが、書き出しは無い。
+/// The number of entries of a tar is unknown until it is read to the end, so **two passes, a
+/// counting pass and a writing pass,** are run (the same form as `compress_items` on the creating
+/// side). Giving up on the denominator and sending "the number seen so far" would make
+/// `processed_items >= total_items` hold every time, and both the completion decision and the
+/// progress display would break. For a format with compression, the counting pass also decodes the
+/// stream to the end, but nothing is written.
 fn extract_tar(req: &ExtractRequest<'_>, format: ArchiveFormat) -> Result<(), AppError> {
     let mut total_items = 0;
-    // 単一ルートの判定（#1364）も**この走査で**済ませる。名前を溜めないので、数える走査が
-    // 抱えるものは今までと変わらない（[`SingleRootProbe`] の doc を参照）。
+    // The single-root decision (#1364) is also made **in this pass**. The names are not
+    // accumulated, so what the counting pass holds is unchanged from before (see the doc of
+    // [`SingleRootProbe`]).
     let mut probe = SingleRootProbe::new();
     for entry in tar::Archive::new(open_tar_stream(req.src, format, req.cancellation_token)?)
         .entries()
@@ -1812,16 +1994,18 @@ fn extract_tar(req: &ExtractRequest<'_>, format: ArchiveFormat) -> Result<(), Ap
         let name = tar_entry_name(&entry);
         let size = entry.size();
         let entry_type = entry.header().entry_type();
-        // シンボリックリンク・ハードリンク・デバイスなどは本体を持たない。Windows では
-        // 対応する実体を作れないので飛ばすが、`extract_entry` が件数は進めるので分母とは
-        // 食い違わない。**`Directory` で飛ばしてはいけない**——リンク名のディレクトリが
-        // できてしまう。
+        // Symbolic links, hard links, devices and the like have no body. On Windows a matching
+        // entity cannot be created, so they are skipped, but `extract_entry` advances the count,
+        // so it does not disagree with the denominator. **Do not skip them as `Directory`** — a
+        // directory named after the link would be created.
         let body = if entry_type.is_dir() || name.ends_with('/') {
             EntryBody::Directory
         } else if entry_type.is_file() {
             EntryBody::File(&mut entry)
         } else {
-            log::warn!("展開できない種別のエントリを飛ばしました: {name} ({entry_type:?})");
+            log::warn!(
+                "skipped an entry of a type that cannot be extracted: {name} ({entry_type:?})"
+            );
             EntryBody::Skip
         };
         extract_entry(&ctx, &mut processed, &name, size, body)?;
@@ -1829,24 +2013,27 @@ fn extract_tar(req: &ExtractRequest<'_>, format: ArchiveFormat) -> Result<(), Ap
     Ok(())
 }
 
-/// アーカイブを展開する（#1275）。
+/// Extracts an archive (#1275).
 ///
-/// 対象は**作成できる 7 形式**（[`ArchiveFormat`]）。形式は書庫のファイル名から決める
-/// （作成側は UI で選ばれた形式を明示パラメーターで運ぶが、展開側には「この書庫は何か」を
-/// 名前以外に伝えるものが無い）。閲覧だけできる `.rar` / `.iso` / `.lzh` / `.cab` / 単体圧縮は
-/// [`AppError::UnsupportedArchiveFormat`] になり、従来どおり `archive://` として開いて
-/// 中身をコピーする経路で扱う。
+/// The targets are the **7 formats that can be created** ([`ArchiveFormat`]). The format is
+/// decided from the archive's file name (the creating side carries the format chosen in the UI as
+/// an explicit parameter, but on the extracting side nothing other than the name tells "what this
+/// archive is"). `.rar` / `.iso` / `.lzh` / `.cab` / single-file compression, which can only be
+/// browsed, yield [`AppError::UnsupportedArchiveFormat`] and are handled, as before, by opening
+/// them as `archive://` and copying the content out.
 ///
-/// `zip_code_page` は UTF-8 フラグ未設定の ZIP エントリ名を復号するコードページ（設定
-/// `zip_filename_encoding`）。閲覧側の `ZipArchiveProvider` と**同じ値**を渡すことで、
-/// 一覧に出る名前と展開されるファイル名が一致する（#1283）。ZIP 以外の形式は使わない
-/// ——tar はバイト列を lossy に読み、7z はヘッダーが UTF-16 で名前を持つ。
+/// `zip_code_page` is the code page used to decode ZIP entry names whose UTF-8 flag is not set
+/// (the setting `zip_filename_encoding`). Passing **the same value** as the browsing side's
+/// `ZipArchiveProvider` makes the names shown in the listing match the file names that are
+/// extracted (#1283). Formats other than ZIP do not use it — tar reads the byte string lossily,
+/// and 7z holds names in UTF-16 in its header.
 ///
-/// `options` は UI で選ばれた展開の指定（#1364）。
-/// [`ExtractOptions::skip_single_root`] が真でも、**剥がせる書庫かどうかは書庫が決める**
-/// （[`SingleRootProbe`] の条件を満たさない書庫は従来どおり展開する）。
+/// `options` is the extraction specification chosen in the UI (#1364). Even if
+/// [`ExtractOptions::skip_single_root`] is true, **whether an archive can be stripped is decided by
+/// the archive** (an archive that does not satisfy the conditions of [`SingleRootProbe`] is
+/// extracted as before).
 ///
-/// 取り消した後の失敗は境界でキャンセルへ畳む（[`cancelled_or`]）。
+/// A failure after cancellation is folded into a cancel at the boundary ([`cancelled_or`]).
 #[allow(clippy::too_many_arguments)]
 pub fn extract_items(
     src: &Path,
@@ -1889,10 +2076,11 @@ fn extract_items_inner(
     let format = ArchiveFormat::from_file_name(&file_name)
         .ok_or_else(|| AppError::UnsupportedArchiveFormat(file_name.clone()))?;
 
-    // 展開先の実パスを 1 回だけ求め、以降の全エントリでこれと照合する（PR#1282 レビュー P2）。
-    // `canonicalize` は実在するパスにしか使えないので、先に作る。エントリごとに解決し直さない
-    // のは、途中で展開先自身が差し替えられても基準がぶれないようにするため。
-    // 展開先ルートの作成は書き込み。直後の canonicalize は読みなので写さない（#2343）。
+    // Obtain the real path of the destination just once, and check every later entry against it
+    // (PR#1282 review P2). `canonicalize` can only be used on a path that exists, so create it
+    // first. It is not resolved again per entry so that the reference does not waver even if the
+    // destination itself is swapped midway. Creating the destination root is a write. The
+    // canonicalize right after is a read, so it is not carried over (#2343).
     std::fs::create_dir_all(dest)
         .map_err(|e| write_denied::admin_required_or(AppError::Io(e), dest))?;
     let dest_real = std::fs::canonicalize(dest).map_err(AppError::Io)?;
@@ -1908,11 +2096,12 @@ fn extract_items_inner(
         cancellation_token,
     };
 
-    // 鍵を持ちうるのは ZIP と 7z だけ（#1397）。tar 系は暗号化を持たない形式なので、
-    // 調達先を渡されていても尋ねる経路そのものを通さない。
+    // Only ZIP and 7z can hold a key (#1397). The tar family has no encryption, so even if a
+    // source is passed, the route that asks is not taken at all.
     match format {
         ArchiveFormat::Zip => {
-            // ZIP はパスワード検証値で鍵そのものを確かめられるので、尋ね直した回数は要らない。
+            // ZIP can verify the key itself with the password verification value, so the number
+            // of times we asked again is not needed.
             with_archive_password(&req, |password, _| extract_zip(&req, password))
         }
         ArchiveFormat::SevenZ => with_archive_password(&req, |password, asked_again| {
@@ -1939,11 +2128,12 @@ mod tests {
     use std::fs;
     use std::io::Read;
 
-    /// 既定の指定（単一ルートを剥がさない）で展開する（#1364）。
+    /// Extracts with the default specification (the single root is not stripped) (#1364).
     ///
-    /// 従来の挙動を固定しているテストはこの入口を通す。剥がす側を測るテストは
-    /// [`super::extract_items`] を直に呼び、[`ExtractOptions`] を明示する——既定を
-    /// 隠したヘッダーで両方を書くと、どちらの規約を測っているのかが読めなくなる。
+    /// Tests that pin the previous behavior go through this entry point. Tests that measure the
+    /// stripping side call [`super::extract_items`] directly and specify [`ExtractOptions`]
+    /// explicitly — writing both with a helper that hides the default would make it unreadable
+    /// which convention is being measured.
     fn extract_with_defaults(
         src: &Path,
         dest: &Path,
@@ -1965,16 +2155,17 @@ mod tests {
         )
     }
 
-    /// CP932（Shift-JIS）の Windows コードページ番号。
+    /// The Windows code page number of CP932 (Shift-JIS).
     const CP932: u32 = 932;
-    /// CP437（`zip` クレートが UTF-8 フラグ無しのとき使う既定）の番号。
+    /// The number of CP437 (the default the `zip` crate uses when there is no UTF-8 flag).
     const CP437: u32 = 437;
 
-    /// 形式に対応する読み取りプロバイダー。
+    /// The reading provider that corresponds to a format.
     ///
-    /// `match` を網羅で書くことで、`ArchiveFormat` に形式を足したらこのテーブルも埋めるまで
-    /// コンパイルが通らなくなる。呼び出し側は `ArchiveFormat::ALL` を回すので、**形式の追加が
-    /// そのままラウンドトリップテストの追加になる**（形式を足してテストを書き忘れる穴が無い）。
+    /// Writing the `match` exhaustively means that adding a format to `ArchiveFormat` stops
+    /// compiling until this table is filled in too. The callers iterate `ArchiveFormat::ALL`, so
+    /// **adding a format becomes adding a round-trip test as it is** (there is no hole of adding a
+    /// format and forgetting to write the test).
     fn reader_for(format: ArchiveFormat) -> Box<dyn ArchiveProvider> {
         use crate::infrastructure::sevenz_provider::SevenZArchiveProvider;
         use crate::infrastructure::tar_provider::TarArchiveProvider;
@@ -1991,7 +2182,8 @@ mod tests {
         }
     }
 
-    /// `src/file1.txt` と `src/sub/file2.txt` を持つツリーを作り、`src` のパスを返す。
+    /// Creates a tree holding `src/file1.txt` and `src/sub/file2.txt`, and returns the path of
+    /// `src`.
     fn make_source_tree(root: &Path) -> PathBuf {
         let src_dir = root.join("src");
         fs::create_dir_all(&src_dir).unwrap();
@@ -2002,11 +2194,13 @@ mod tests {
         src_dir
     }
 
-    /// 全形式で「書いたものを、アプリ自身の読み取りプロバイダーで読み戻せる」ことを確かめる。
+    /// Confirms that for every format "what was written can be read back with the application's
+    /// own reading provider".
     ///
-    /// 「ファイルが生成された」「エラーにならなかった」だけでは、壊れた書庫を作っても緑になる。
-    /// 閲覧側の実装で中身まで突き合わせることで、形式ごとのヘッダー・trailer・エンコーダーの
-    /// `finish()` 漏れをまとめて検出する。
+    /// With only "the file was produced" and "no error occurred", the test would stay green even
+    /// when a broken archive is created. Checking down to the content with the browsing side's
+    /// implementation detects, all at once, per-format header and trailer problems and a missing
+    /// encoder `finish()`.
     #[test]
     fn compress_round_trips_through_the_matching_provider_for_every_format() {
         for format in ArchiveFormat::ALL {
@@ -2022,18 +2216,21 @@ mod tests {
                 None,
                 None,
             )
-            .unwrap_or_else(|e| panic!("{format:?}: 圧縮に失敗: {e}"));
-            assert!(archive_path.exists(), "{format:?}: 書庫が作られていない");
+            .unwrap_or_else(|e| panic!("{format:?}: compression failed: {e}"));
+            assert!(
+                archive_path.exists(),
+                "{format:?}: the archive was not created"
+            );
 
             let provider = reader_for(*format);
             assert!(
                 provider.supports(&archive_path),
-                "{format:?}: 読み取りプロバイダーが自分で書いた拡張子を引き受けない"
+                "{format:?}: the reading provider does not accept the extension it wrote itself"
             );
 
             let entries = provider
                 .list_entries(&archive_path, None)
-                .unwrap_or_else(|e| panic!("{format:?}: 読み戻しに失敗: {e}"));
+                .unwrap_or_else(|e| panic!("{format:?}: reading back failed: {e}"));
 
             for (path, expected) in [
                 ("src/file1.txt", &b"Content 1"[..]),
@@ -2044,30 +2241,31 @@ mod tests {
                     .find(|e| e.path == path && !e.is_dir)
                     .unwrap_or_else(|| {
                         panic!(
-                            "{format:?}: {path} が無い（実際のエントリ: {:?}）",
+                            "{format:?}: {path} is missing (actual entries: {:?})",
                             entries.iter().map(|e| &e.path).collect::<Vec<_>>()
                         )
                     });
                 assert_eq!(
                     entry.size,
                     expected.len() as u64,
-                    "{format:?}: {path} のサイズが違う"
+                    "{format:?}: the size of {path} is wrong"
                 );
                 assert_eq!(
                     provider
                         .read_entry(&archive_path, Path::new(path), None)
-                        .unwrap_or_else(|e| panic!("{format:?}: {path} を読めない: {e}")),
+                        .unwrap_or_else(|e| panic!("{format:?}: cannot read {path}: {e}")),
                     expected,
-                    "{format:?}: {path} の内容が違う"
+                    "{format:?}: the content of {path} is wrong"
                 );
             }
         }
     }
 
-    /// tar のヘッダー同値性を測るためのツリー。通常ファイル・読み取り専用ファイル・
-    /// サブディレクトリ・100 バイトを超える名前（GNU LongLink が要る）を持つ。
+    /// A tree for measuring the equivalence of tar headers. It has a regular file, a read-only
+    /// file, a subdirectory and a name longer than 100 bytes (which needs the GNU LongLink).
     ///
-    /// 戻り値は `src` のパスと、読み取り専用にしたファイルのパス（後始末で属性を戻す）。
+    /// The return value is the path of `src` and the path of the file made read-only (its
+    /// attribute is restored in cleanup).
     fn make_tar_header_tree(root: &Path) -> (PathBuf, PathBuf) {
         let src_dir = make_source_tree(root);
         let readonly = src_dir.join("readonly.txt");
@@ -2087,7 +2285,7 @@ mod tests {
         fs::set_permissions(path, perms).unwrap();
     }
 
-    /// UNIX 秒に丸めた更新日時（tar の mtime フィールドと同じ単位）。
+    /// The modification time rounded to UNIX seconds (the same unit as the tar mtime field).
     fn mtime_secs(path: &Path) -> u64 {
         fs::metadata(path)
             .unwrap()
@@ -2098,12 +2296,13 @@ mod tests {
             .as_secs()
     }
 
-    /// **tar 系の書き出しは、置き換える前の `append_path_with_name` とバイト単位で同じ書庫を
-    /// 作る**（#2089）。圧縮元の読み口を `ArchiveSource` へ差し替えるためにヘッダーの組み立てを
-    /// 自前（`Header::new_gnu` + `set_metadata` + `append_data`）へ移したので、mode / mtime /
-    /// uid / gid / size / entry_type / 長い名前の LongLink のどれかがクレート自身の手順から
-    /// 逸れたら、ここで差が出る。参照側はクレートの `append_path_with_name` を同じ走査順で
-    /// 直接呼んで作る。
+    /// **The tar-family writing produces an archive that is byte-for-byte the same as the
+    /// `append_path_with_name` it replaced** (#2089). To swap the source reader for
+    /// `ArchiveSource`, the header assembly was moved to our own code (`Header::new_gnu` +
+    /// `set_metadata` + `append_data`), so if any of mode / mtime / uid / gid / size / entry_type /
+    /// the LongLink for long names departs from the crate's own procedure, a difference shows up
+    /// here. The reference side is built by calling the crate's `append_path_with_name` directly in
+    /// the same walk order.
     #[test]
     fn tar_headers_match_the_crate_own_append_path_with_name() {
         let temp_dir = tempfile::tempdir().unwrap();
@@ -2137,20 +2336,21 @@ mod tests {
         assert_eq!(
             ours.len(),
             reference.len(),
-            "書庫の長さがクレート自身の append_path_with_name と違う"
+            "the length of the archive differs from the crate's own append_path_with_name"
         );
         if let Some(offset) = ours.iter().zip(&reference).position(|(a, b)| a != b) {
             panic!(
-                "オフセット {offset}（ブロック {}）でクレート自身の append_path_with_name と食い違う",
+                "differs from the crate's own append_path_with_name at offset {offset} (block {})",
                 offset / 512
             );
         }
     }
 
-    /// **エントリには元ファイルの mtime と mode が乗る**（#2089）。上のバイト一致だけでは
-    /// 「参照と同じに間違う」（例: `set_metadata` を呼ばず両方 0）を通してしまうので、
-    /// 値そのものを元ファイルの属性から直接引いて突き合わせる。Windows の mode は
-    /// tar クレートの写像（通常 0o644・読み取り専用 0o444・ディレクトリ 0o755）。
+    /// **Entries carry the source file's mtime and mode** (#2089). The byte match above alone
+    /// would let through "being wrong in the same way as the reference" (e.g. both are 0 because
+    /// `set_metadata` is not called), so the values themselves are taken directly from the source
+    /// file's attributes and compared. The Windows mode is the tar crate's mapping (regular 0o644,
+    /// read-only 0o444, directory 0o755).
     #[test]
     fn tar_entries_carry_the_source_mtime_and_mode() {
         let temp_dir = tempfile::tempdir().unwrap();
@@ -2213,32 +2413,33 @@ mod tests {
         ];
         for (name, rel, mode, size, kind) in expectations {
             let (got_mode, got_mtime, got_size, got_kind) = seen.get(name).unwrap_or_else(|| {
-                panic!("{name} が無い（{:?}）", seen.keys().collect::<Vec<_>>())
+                panic!("{name} is missing ({:?})", seen.keys().collect::<Vec<_>>())
             });
-            assert_eq!(*got_mode, mode, "{name} の mode");
-            assert_eq!(*got_size, size, "{name} の size");
-            assert_eq!(*got_kind, kind, "{name} の entry_type");
+            assert_eq!(*got_mode, mode, "mode of {name}");
+            assert_eq!(*got_size, size, "size of {name}");
+            assert_eq!(*got_kind, kind, "entry_type of {name}");
             assert_eq!(
                 *got_mtime,
                 mtime_secs(&src_dir.join(rel)),
-                "{name} の mtime"
+                "mtime of {name}"
             );
             assert!(
                 *got_mtime > 0,
-                "{name} の mtime が 0（set_metadata が効いていない）"
+                "mtime of {name} is 0 (set_metadata is not taking effect)"
             );
         }
         let long_entry = format!("src/{long_name}");
         let (mode, _, size, _) = seen
             .get(&long_entry)
-            .unwrap_or_else(|| panic!("長い名前のエントリが LongLink 経由で読めない"));
-        assert_eq!((*mode, *size), (0o644, 9), "{long_entry} の mode / size");
+            .unwrap_or_else(|| panic!("the entry with a long name cannot be read via LongLink"));
+        assert_eq!((*mode, *size), (0o644, 9), "mode / size of {long_entry}");
     }
 
-    /// **tar 書き出し中の一過性のネットワークエラーは、読み口が開き直して同じ位置から再開する**
-    /// （#2089）。`write_tar_with` の読み口に、途中で os error 59 を 1 回返す mock を
-    /// `ArchiveSource` で包んで渡す。本文が欠けも重複もせず書け、開き直しが 1 回だけ起きたことを
-    /// 固定する。読み口が `ArchiveSource` を経由していなければ、59 がそのまま失敗として返る。
+    /// **A transient network error during tar writing is handled by the reader reopening and
+    /// resuming from the same position** (#2089). The reader of `write_tar_with` is given a mock,
+    /// wrapped in `ArchiveSource`, that returns os error 59 once midway. The test pins that the
+    /// body is written without gaps or duplicates, and that the reopen happened exactly once. If
+    /// the reader did not go through `ArchiveSource`, the 59 would come back as a failure as it is.
     #[test]
     fn tar_source_reopens_on_a_transient_network_error_while_compressing() {
         use crate::infrastructure::local_filesystem::archive_source::testing::Script;
@@ -2257,18 +2458,18 @@ mod tests {
         };
         let bytes = write_tar_with(Vec::new(), std::slice::from_ref(&file_path), &ctx, |path| {
             let script = Script::new(fs::read(path)?);
-            // 先頭からではなく途中（10,000 バイト以上読んだところ）で落とす——再開位置の
-            // 復元まで含めて測る。
+            // Fail midway (after 10,000 or more bytes have been read) rather than from the head —
+            // so that restoring the resume position is measured too.
             script.schedule_read_failure(10_000, 59);
             opens.borrow_mut().push(script.opens.clone());
             let source = ArchiveSource::with_opener(script, Duration::ZERO, None)?;
             Ok((fs::metadata(path)?, source))
         })
-        .expect("一過性の失敗は再開して書き切るべき");
+        .expect("a transient failure should be resumed and written through");
 
         let opens = opens.borrow();
-        assert_eq!(opens.len(), 1, "圧縮元は 1 ファイルぶんだけ開く");
-        assert_eq!(opens[0].get(), 2, "初回 + 再開 1 回のはず");
+        assert_eq!(opens.len(), 1, "the source is opened for just one file");
+        assert_eq!(opens[0].get(), 2, "should be the first open + 1 resume");
 
         let mut archive = tar::Archive::new(&bytes[..]);
         let mut entries = archive.entries().unwrap();
@@ -2276,15 +2477,19 @@ mod tests {
         assert_eq!(entry.path().unwrap().to_string_lossy(), "big.bin");
         let mut content = Vec::new();
         entry.read_to_end(&mut content).unwrap();
-        assert_eq!(content, payload, "再開後の本文が欠けるか重複している");
+        assert_eq!(
+            content, payload,
+            "the body after resuming has a gap or a duplicate"
+        );
         assert!(entries.next().is_none());
     }
 
-    /// **tar 書き出し中の再開が同じ長さの別ファイルに当たったら、`Ok` にしない**
-    /// （#2102 / PR#2101 レビュー P2）。途中で 59 が起き、再試行までにパスが同長・別内容の
-    /// B へ置き換わる形。長さの関門（`take` の残量＋先読み）は `short_by == 0` かつ EOF で
-    /// 通してしまい、読み口の同一性照合が無ければ A の prefix + B の suffix を本文に持つ
-    /// 有効そうな tar が `Ok` で出来上がる。
+    /// **If resuming during tar writing hits a different file of the same length, it must not be
+    /// `Ok`** (#2102 / PR#2101 review P2). A 59 occurs midway, and before the retry the path is
+    /// replaced by B, which has the same length and different content. The length gate (the
+    /// remainder of `take` plus the look-ahead) lets it through with `short_by == 0` and EOF, and
+    /// without the reader's identity check, a plausible-looking tar whose body has the prefix of A
+    /// + the suffix of B is produced as `Ok`.
     #[test]
     fn tar_refuses_to_resume_onto_a_same_length_replacement() {
         use crate::infrastructure::local_filesystem::archive_source::testing::Script;
@@ -2307,7 +2512,8 @@ mod tests {
             script.schedule_read_failure(10_000, 59);
             let replacer = script.replacer();
             let source = ArchiveSource::with_opener(script, Duration::ZERO, None)?;
-            // 開いた後・再試行の前に、パスの中身を同じ長さの別ファイルへ置き換える。
+            // After opening and before the retry, replace the content at the path with a different
+            // file of the same length.
             replacer.replace(replacement.clone());
             replacers.borrow_mut().push(replacer);
             Ok((fs::metadata(path)?, source))
@@ -2316,24 +2522,25 @@ mod tests {
         assert_eq!(
             replacers.borrow().len(),
             1,
-            "圧縮元は 1 ファイルぶんだけ開く"
+            "the source is opened for just one file"
         );
         match result {
             Err(AppError::Io(e)) => {
                 assert!(
                     e.to_string().contains("file replaced during retry"),
-                    "読み口の同一性不一致でなく別の失敗: {e}"
+                    "a failure other than the reader's identity mismatch: {e}"
                 );
             }
-            Err(other) => panic!("AppError::Io ではなく {other:?}"),
+            Err(other) => panic!("{other:?} instead of AppError::Io"),
             Ok(bytes) => {
-                // 何が出来上がったかを添える——prefix+suffix が混ざった本文なら照合が抜けている。
+                // Attach what was produced — a body that mixes prefix+suffix means the check is
+                // missing.
                 let mut archive = tar::Archive::new(&bytes[..]);
                 let mut entry = archive.entries().unwrap().next().unwrap().unwrap();
                 let mut content = Vec::new();
                 entry.read_to_end(&mut content).unwrap();
                 panic!(
-                    "同長の別ファイルへの再開が Ok で書けてしまった（本文 {} バイト・A と一致 {}・B と一致 {}）",
+                    "resuming onto a different file of the same length was written as Ok (body {} bytes, matches A: {}, matches B: {})",
                     content.len(),
                     content == payload,
                     content == replacement,
@@ -2342,12 +2549,13 @@ mod tests {
         }
     }
 
-    /// **ヘッダーの size と本文の長さが食い違う圧縮元は、壊れた書庫を `Ok` で返さず失敗にする**
-    /// （PR#2101 レビュー）。metadata を取ってから本文を開くまでの間に対象が原子的に置き換え
-    /// られた状態——「旧ファイルの size を持つ metadata」と「新ファイルの本文」の組——を
-    /// `open` から直接差し込む。`tar::Builder::append_data` は本文を EOF まで写すだけで size との
-    /// 一致を検査しないので、関門が無ければ縮んだ側は短い本文＋パディング、伸びた側は次の
-    /// ヘッダー位置がずれた書庫が `Ok` で出来上がる。
+    /// **A source whose header size and body length disagree is made a failure instead of
+    /// returning a broken archive as `Ok`** (PR#2101 review). The state where the target was
+    /// atomically replaced between taking the metadata and opening the body — the pair of "the
+    /// metadata carrying the old file's size" and "the new file's body" — is injected directly from
+    /// `open`. `tar::Builder::append_data` only copies the body to EOF and does not check that it
+    /// matches the size, so without the gate, the shrunk side would give a short body plus padding,
+    /// and the grown side an archive whose next header position is shifted, as `Ok`.
     #[test]
     fn tar_refuses_a_source_whose_body_length_differs_from_its_header() {
         let temp_dir = tempfile::tempdir().unwrap();
@@ -2356,7 +2564,7 @@ mod tests {
         let stale = fs::metadata(&file_path).unwrap();
         assert_eq!(stale.len(), 9);
 
-        for (label, replaced_body) in [("縮んだ", &b"short"[..]), ("伸びた", &b"a longer body"[..])]
+        for (label, replaced_body) in [("shrunk", &b"short"[..]), ("grown", &b"a longer body"[..])]
         {
             let ctx = WriteContext {
                 total_files: 1,
@@ -2372,21 +2580,24 @@ mod tests {
                     assert!(
                         msg.contains("source changed while archiving")
                             && msg.contains("swapped.txt"),
-                        "{label}: 文言にパスと理由が無い: {msg}"
+                        "{label}: the message lacks the path and the reason: {msg}"
                     );
                 }
-                Err(other) => panic!("{label}: ArchiveError ではなく {other:?}"),
-                Ok(_) => panic!("{label}: 本文の長さがヘッダーと違うのに Ok で書けてしまった"),
+                Err(other) => panic!("{label}: {other:?} instead of ArchiveError"),
+                Ok(_) => panic!(
+                    "{label}: written as Ok although the body length differs from the header"
+                ),
             }
         }
     }
 
-    /// 選んだ形式は宛先名の拡張子と独立に効く（`CompressibleFileSystem` の契約）。
+    /// The chosen format takes effect independently of the extension of the destination name (the
+    /// contract of `CompressibleFileSystem`).
     #[test]
     fn format_parameter_wins_over_the_destination_extension() {
         let temp_dir = tempfile::tempdir().unwrap();
         let src_dir = make_source_tree(temp_dir.path());
-        // 拡張子は `.zip` だが 7z で書く。
+        // The extension is `.zip` but it is written as 7z.
         let archive_path = temp_dir.path().join("misleading.zip");
 
         compress_items(
@@ -2405,7 +2616,7 @@ mod tests {
         assert_eq!(
             signature,
             [b'7', b'z', 0xBC, 0xAF, 0x27, 0x1C],
-            "宛先の拡張子ではなく指定形式（7z）で書かれるべき"
+            "should be written in the specified format (7z), not by the destination's extension"
         );
     }
 
@@ -2442,29 +2653,31 @@ mod tests {
         assert_eq!(fs::read_to_string(extracted_file2).unwrap(), "Content 2");
     }
 
-    /// 展開先へ復元されたツリーが `make_source_tree` と一致することを確かめる。
+    /// Confirms that the tree restored at the destination matches `make_source_tree`.
     fn assert_source_tree_extracted(dest: &Path, format: ArchiveFormat) {
         for (rel, expected) in [
             ("src/file1.txt", "Content 1"),
             ("src/sub/file2.txt", "Content 2"),
         ] {
             let path = dest.join(rel.replace('/', "\\"));
-            assert!(path.exists(), "{format:?}: {rel} が展開されていない");
+            assert!(path.exists(), "{format:?}: {rel} was not extracted");
             assert_eq!(
                 fs::read_to_string(&path).unwrap(),
                 expected,
-                "{format:?}: {rel} の内容が違う"
+                "{format:?}: the content of {rel} is wrong"
             );
         }
         assert!(
             dest.join("src").join("sub").is_dir(),
-            "{format:?}: ディレクトリ構造が復元されていない"
+            "{format:?}: the directory structure was not restored"
         );
     }
 
-    /// 作成できる全形式が展開コマンドで元のツリーへ戻せる（#1275 の受け入れ基準）。
+    /// Every format that can be created can be restored to the original tree by the extract
+    /// command (the acceptance criterion of #1275).
     ///
-    /// `ArchiveFormat::ALL` を回すので、形式を 1 行足せばこの検査も自動で広がる。
+    /// It iterates `ArchiveFormat::ALL`, so adding a format with one line automatically widens
+    /// this check too.
     #[test]
     fn extract_round_trips_for_every_created_format() {
         for format in ArchiveFormat::ALL {
@@ -2482,22 +2695,24 @@ mod tests {
                 None,
                 None,
             )
-            .unwrap_or_else(|e| panic!("{format:?}: 圧縮に失敗: {e}"));
+            .unwrap_or_else(|e| panic!("{format:?}: compression failed: {e}"));
 
             extract_with_defaults(&archive_path, &dest_dir, None, CP_UTF8, None, None, None)
-                .unwrap_or_else(|e| panic!("{format:?}: 展開に失敗: {e}"));
+                .unwrap_or_else(|e| panic!("{format:?}: extraction failed: {e}"));
 
             assert_source_tree_extracted(&dest_dir, *format);
         }
     }
 
-    /// **他実装が書いた書庫**でも展開できる（#1275）。
+    /// An archive **written by another implementation** can be extracted too (#1275).
     ///
-    /// `tests/fixtures/third_party/` の 7 ファイルは libarchive（Windows 同梱の `bsdtar`）で
-    /// 作った、`make_source_tree` と同じ構成の書庫である。自作書庫の往復だけで確かめると
-    /// 「自分が書いたものだけ読める」実装でも緑になる——ヘッダーの選び方（tar の PAX 拡張、
-    /// ZIP のデータディスクリプタ、7z のブロック構成）は実装ごとに違い、そこが読めなければ
-    /// 実際のユーザーの書庫は開けない。静的にコミットしてあるので期待値は固定できる。
+    /// The 7 files in `tests/fixtures/third_party/` are archives with the same layout as
+    /// `make_source_tree`, made with libarchive (the `bsdtar` bundled with Windows). Checking only
+    /// round trips of self-made archives would stay green even for an implementation that "can read
+    /// only what it wrote itself" — the way headers are chosen (tar PAX extensions, ZIP data
+    /// descriptors, the 7z block layout) differs between implementations, and if those cannot be
+    /// read, a real user's archive cannot be opened. They are committed statically, so the
+    /// expected values can be pinned.
     #[test]
     fn extract_handles_archives_written_by_another_implementation() {
         let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -2509,7 +2724,7 @@ mod tests {
             let archive_path = fixtures.join(format!("test.{}", format.extension()));
             assert!(
                 archive_path.exists(),
-                "{format:?}: fixture が無い（{}）。形式を足したら bsdtar で作って追加する",
+                "{format:?}: the fixture is missing ({}). When adding a format, create it with bsdtar and add it",
                 archive_path.display()
             );
 
@@ -2518,17 +2733,17 @@ mod tests {
             fs::create_dir_all(&dest_dir).unwrap();
 
             extract_with_defaults(&archive_path, &dest_dir, None, CP_UTF8, None, None, None)
-                .unwrap_or_else(|e| panic!("{format:?}: 他実装の書庫を展開できない: {e}"));
+                .unwrap_or_else(|e| panic!("{format:?}: cannot extract third-party archives: {e}"));
 
             assert_source_tree_extracted(&dest_dir, *format);
         }
     }
 
-    /// 空ファイルと空ディレクトリも復元される。
+    /// Empty files and empty directories are restored too.
     ///
-    /// 本体を持たないエントリは形式ごとに扱いが分かれる（7z は `for_each_entries` が
-    /// ストリームのあるエントリしか回さない可能性がある）。通常のツリーだけで確かめると、
-    /// 取りこぼしても緑のままになる。進捗が分母へ到達することも同時に見る。
+    /// Entries without a body are handled differently per format (for 7z, `for_each_entries` may
+    /// iterate only the entries that have a stream). Checking only an ordinary tree would stay
+    /// green even if they were dropped. It also checks that the progress reaches the denominator.
     #[test]
     fn extract_restores_empty_files_and_directories_for_every_format() {
         for format in ArchiveFormat::ALL {
@@ -2550,7 +2765,7 @@ mod tests {
                 None,
                 None,
             )
-            .unwrap_or_else(|e| panic!("{format:?}: 圧縮に失敗: {e}"));
+            .unwrap_or_else(|e| panic!("{format:?}: compression failed: {e}"));
 
             let events: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
             extract_with_defaults(
@@ -2567,18 +2782,21 @@ mod tests {
                 }),
                 None,
             )
-            .unwrap_or_else(|e| panic!("{format:?}: 展開に失敗: {e}"));
+            .unwrap_or_else(|e| panic!("{format:?}: extraction failed: {e}"));
 
             let empty = dest_dir.join("src").join("empty.txt");
-            assert!(empty.is_file(), "{format:?}: 空ファイルが復元されていない");
+            assert!(
+                empty.is_file(),
+                "{format:?}: the empty file was not restored"
+            );
             assert_eq!(
                 empty.metadata().unwrap().len(),
                 0,
-                "{format:?}: 空ファイルのサイズが 0 でない"
+                "{format:?}: the size of the empty file is not 0"
             );
             assert!(
                 dest_dir.join("src").join("emptydir").is_dir(),
-                "{format:?}: 空ディレクトリが復元されていない"
+                "{format:?}: the empty directory was not restored"
             );
 
             let events = events.into_inner().unwrap();
@@ -2586,13 +2804,14 @@ mod tests {
             assert_eq!(
                 events.last().copied(),
                 Some((total, total)),
-                "{format:?}: 本体の無いエントリを取りこぼすと分母へ到達しない: {events:?}"
+                "{format:?}: dropping an entry without a body means the denominator is never reached: {events:?}"
             );
         }
     }
 
-    /// 別名拡張子（`.tgz` など）の書庫も展開できる。形式は名前からしか決められないので、
-    /// 閲覧側が開ける綴りを展開側が取りこぼすと「見えるのに展開できない」が生まれる。
+    /// An archive with an alias extension (such as `.tgz`) can be extracted too. The format can
+    /// only be decided from the name, so if the extracting side misses a spelling that the browsing
+    /// side can open, "it is visible but cannot be extracted" arises.
     #[test]
     fn extract_accepts_alias_extensions() {
         let mut checked = 0;
@@ -2612,23 +2831,27 @@ mod tests {
                     None,
                     None,
                 )
-                .unwrap_or_else(|e| panic!("{format:?}/.{alias}: 圧縮に失敗: {e}"));
+                .unwrap_or_else(|e| panic!("{format:?}/.{alias}: compression failed: {e}"));
 
                 extract_with_defaults(&archive_path, &dest_dir, None, CP_UTF8, None, None, None)
-                    .unwrap_or_else(|e| panic!("{format:?}/.{alias}: 展開に失敗: {e}"));
+                    .unwrap_or_else(|e| panic!("{format:?}/.{alias}: extraction failed: {e}"));
 
                 assert_source_tree_extracted(&dest_dir, *format);
                 checked += 1;
             }
         }
-        assert!(checked > 0, "別名を持つ形式が無い（この検査が空回りする）");
+        assert!(
+            checked > 0,
+            "there is no format with an alias (this check would be vacuous)"
+        );
     }
 
-    /// 作成できる形式の拡張子（別名を含む）は、すべて閲覧側プロバイダーも引き受ける。
+    /// Every extension of a format that can be created (aliases included) is also accepted by the
+    /// browsing provider.
     ///
-    /// 展開できる形式の一覧と閲覧できる形式の一覧が食い違うと、「一覧では中が見えるのに
-    /// 展開できない」あるいはその逆になる。`ArchiveFormat` へ綴りを足したときに気付けるよう、
-    /// 両側を突き合わせておく。
+    /// If the list of formats that can be extracted and the list of formats that can be browsed
+    /// disagree, "the inside is visible in the listing but cannot be extracted", or the reverse,
+    /// arises. The two sides are compared so that adding a spelling to `ArchiveFormat` is noticed.
     #[test]
     fn every_format_extension_is_also_accepted_by_the_browsing_provider() {
         for format in ArchiveFormat::ALL {
@@ -2637,40 +2860,42 @@ mod tests {
                 let name = PathBuf::from(format!("archive.{ext}"));
                 assert!(
                     provider.supports(&name),
-                    "{format:?}: 閲覧側プロバイダーが .{ext} を引き受けない"
+                    "{format:?}: the browsing provider does not accept .{ext}"
                 );
             }
         }
     }
 
-    /// 展開できない形式は `UnsupportedArchiveFormat`。破損を表す `ArchiveError` と混ぜると、
-    /// 呼び出し側が「`archive://` で開けば取り出せる」と案内できない。
+    /// A format that cannot be extracted yields `UnsupportedArchiveFormat`. Mixing it with
+    /// `ArchiveError`, which represents corruption, would stop the caller from guiding the user
+    /// with "open it as `archive://` to take it out".
     #[test]
     fn extract_rejects_formats_it_cannot_handle() {
         let temp_dir = tempfile::tempdir().unwrap();
         let dest_dir = temp_dir.path().join("dest");
         fs::create_dir_all(&dest_dir).unwrap();
 
-        // 閲覧はできるが作成できない形式、および拡張子を持たない名前。
+        // Formats that can be browsed but not created, and a name without an extension.
         for name in ["archive.rar", "disc.iso", "old.lzh", "data.cab", "noext"] {
             let path = temp_dir.path().join(name);
             fs::write(&path, b"not really an archive").unwrap();
 
             let err = extract_with_defaults(&path, &dest_dir, None, CP_UTF8, None, None, None)
-                .expect_err("{name}: 未対応形式は Err になるべき");
+                .expect_err("{name}: an unsupported format should be Err");
             assert!(
                 matches!(&err, AppError::UnsupportedArchiveFormat(n) if n == name),
-                "{name}: UnsupportedArchiveFormat 以外で戻った: {err:?}"
+                "{name}: returned something other than UnsupportedArchiveFormat: {err:?}"
             );
         }
     }
 
-    // ---- 単一ルートの階層を作らない（#1364）----
+    // ---- Do not create the single-root hierarchy (#1364) ----
 
-    /// [`SingleRootProbe`] の規則を、名前の集合だけで固定する。
+    /// Pins the rules of [`SingleRootProbe`] with a set of names alone.
     ///
-    /// 剥がすかどうかは**エントリ名の形だけ**で決まるので、書庫を作らずに測れる。書庫越しに
-    /// しか測らないと「どの条件で落ちたのか」が形式ごとの都合に埋もれる。
+    /// Whether to strip is decided by **the shape of the entry names only**, so it can be measured
+    /// without creating an archive. Measuring only through archives would bury "under which
+    /// condition did it drop out" in per-format circumstances.
     #[test]
     fn the_probe_skips_a_root_only_when_one_plain_folder_holds_everything() {
         let probe = |names: &[&str]| {
@@ -2681,53 +2906,58 @@ mod tests {
             probe.finish()
         };
 
-        // 単一のフォルダーが全部を抱えている。ルートのディレクトリエントリは在っても無くてもよい。
+        // A single folder holds everything. The root's directory entry may or may not be present.
         assert_eq!(
             probe(&["src/", "src/a.txt", "src/sub/b.txt"]),
             Some("src".into())
         );
         assert_eq!(probe(&["src/a.txt"]), Some("src".into()));
-        // 区切りが `\` でも同じ（tar / 7z は読み替えて渡すが、規則はここでも同じにしておく）。
+        // The same holds when the separator is `\` (tar / 7z pass the names after replacing them,
+        // but the rule is kept the same here too).
         assert_eq!(
             probe(&["src\\a.txt", "src\\sub\\b.txt"]),
             Some("src".into())
         );
-        // `./` は無視する（`safe_out_path` が `CurDir` を読み飛ばすのと揃える）。
+        // `./` is ignored (aligned with `safe_out_path` skipping `CurDir`).
         assert_eq!(probe(&["./src/a.txt", "src/b.txt"]), Some("src".into()));
 
-        // 先頭が 2 種類 ＝ 単一のフォルダーではない。
+        // Two kinds of first segment = not a single folder.
         assert_eq!(probe(&["src/a.txt", "docs/b.txt"]), None);
-        // トップレベルにファイルが混ざる ＝ 同上（その名前自身が別の先頭セグメントになる）。
+        // A file is mixed in at the top level = likewise (that name itself becomes another first
+        // segment).
         assert_eq!(probe(&["src/a.txt", "readme.md"]), None);
-        // トップレベルのファイル 1 つだけ。剥がすと展開結果が消える。
+        // Only one file at the top level. Stripping would make the extraction result vanish.
         assert_eq!(probe(&["readme.md"]), None);
-        // 空フォルダーを固めただけ。剥がすと何も残らない。
+        // Only an archive of an empty folder. Stripping would leave nothing.
         assert_eq!(probe(&["empty/"]), None);
-        // 名前を持たないエントリしか無い。
+        // There are only entries without a name.
         assert_eq!(probe(&["", "./"]), None);
 
-        // **展開先の下へ落とせない形は剥がさない。** 剥がすと `safe_out_path` が弾くはずの
-        // 名前が短くなって検査を通ってしまう。
+        // **A form that cannot be dropped under the destination is not stripped.** Stripping would
+        // shorten a name that `safe_out_path` should reject, and it would pass the check.
         assert_eq!(probe(&["../a.txt", "../b.txt"]), None);
         assert_eq!(probe(&["C:/a.txt", "C:/b.txt"]), None);
-        // **絶対パスと UNC**（PR#1812 レビュー P2）。区切りで割ると先頭の `RootDir` / `Prefix`
-        // が消えて `root/a.txt` / `server/share/a.txt` と同じ列に見えるので、セグメントだけを
-        // 見る形では平名の単一ルートとして通ってしまう。
+        // **Absolute paths and UNC** (PR#1812 review P2). Splitting at separators removes the
+        // leading `RootDir` / `Prefix`, so they look like the same sequence as `root/a.txt` /
+        // `server/share/a.txt`, and a form that looks only at segments would let them through as a
+        // single plain-named root.
         assert_eq!(probe(&["/root/a.txt", "/root/b.txt"]), None);
         assert_eq!(probe(&["\\root\\a.txt", "\\root\\b.txt"]), None);
         assert_eq!(
             probe(&["\\\\server\\share\\a.txt", "\\\\server\\share\\b.txt"]),
             None
         );
-        // 1 件でも混ざれば剥がさない（残りが揃っていても）。
+        // If even one is mixed in, nothing is stripped (even if the rest are uniform).
         assert_eq!(probe(&["root/a.txt", "/root/b.txt"]), None);
     }
 
-    /// 剥がす指定で展開すると、単一ルートのフォルダーは作られず中身が展開先直下へ並ぶ。
+    /// Extracting with the strip option does not create the single-root folder, and the contents
+    /// line up directly under the destination.
     ///
-    /// `make_source_tree` を丸ごと固めた書庫は `src/` だけを抱えるので、この指定の対象になる。
-    /// **自作書庫と libarchive 製の両方**で回すのは、剥がす判定が「自分が書いた名前の付け方」
-    /// にしか合っていない実装でも自作分だけなら緑になるためである（#1275 と同じ理由）。
+    /// An archive of the whole `make_source_tree` holds only `src/`, so it is a target of this
+    /// option. It is run with **both self-made archives and libarchive-made ones** because an
+    /// implementation whose stripping decision fits only "the way we name things ourselves" would
+    /// stay green with the self-made ones alone (the same reason as #1275).
     #[test]
     fn skipping_the_single_root_flattens_the_archive_for_every_format() {
         let third_party = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -2747,7 +2977,7 @@ mod tests {
                 None,
                 None,
             )
-            .unwrap_or_else(|e| panic!("{format:?}: 圧縮に失敗: {e}"));
+            .unwrap_or_else(|e| panic!("{format:?}: compression failed: {e}"));
 
             for (origin, archive_path) in [
                 ("自作", own),
@@ -2770,7 +3000,7 @@ mod tests {
                     None,
                     None,
                 )
-                .unwrap_or_else(|e| panic!("{format:?}/{origin}: 展開に失敗: {e}"));
+                .unwrap_or_else(|e| panic!("{format:?}/{origin}: extraction failed: {e}"));
 
                 assert_eq!(
                     extracted_relative_paths(&dest),
@@ -2779,18 +3009,19 @@ mod tests {
                         "sub".to_string(),
                         "sub/file2.txt".to_string(),
                     ],
-                    "{format:?}/{origin}: 単一ルートが剥がれていない"
+                    "{format:?}/{origin}: the single root was not stripped"
                 );
                 assert_eq!(
                     fs::read_to_string(dest.join("sub").join("file2.txt")).unwrap(),
                     "Content 2",
-                    "{format:?}/{origin}: 剥がした先の中身が違う"
+                    "{format:?}/{origin}: the content after stripping is wrong"
                 );
             }
         }
     }
 
-    /// **指定しなければ剥がさない。** 既定は従来どおりで、対象になりうる書庫でも階層は残る。
+    /// **Nothing is stripped unless it is specified.** The default is as before, and the hierarchy
+    /// remains even for an archive that could be a target.
     #[test]
     fn the_single_root_stays_when_the_option_is_off() {
         for format in ArchiveFormat::ALL {
@@ -2808,15 +3039,16 @@ mod tests {
                 None,
                 None,
             )
-            .unwrap_or_else(|e| panic!("{format:?}: 圧縮に失敗: {e}"));
+            .unwrap_or_else(|e| panic!("{format:?}: compression failed: {e}"));
             extract_with_defaults(&archive_path, &dest, None, CP_UTF8, None, None, None)
-                .unwrap_or_else(|e| panic!("{format:?}: 展開に失敗: {e}"));
+                .unwrap_or_else(|e| panic!("{format:?}: extraction failed: {e}"));
 
             assert_source_tree_extracted(&dest, *format);
         }
     }
 
-    /// 先頭が 2 種類ある書庫は、剥がす指定でもそのまま展開する。
+    /// An archive with two kinds of first segment is extracted as it is, even with the strip
+    /// option.
     #[test]
     fn an_archive_with_more_than_one_top_level_entry_is_left_alone() {
         let temp_dir = tempfile::tempdir().unwrap();
@@ -2837,7 +3069,7 @@ mod tests {
             None,
             None,
         )
-        .expect("展開に失敗");
+        .expect("extraction failed");
 
         assert_eq!(
             extracted_relative_paths(&dest),
@@ -2850,16 +3082,16 @@ mod tests {
         );
     }
 
-    /// **外へ出ようとするエントリが 1 件でもあれば、その書庫は剥がさない**（PR#1812 レビュー P2）。
+    /// **If even one entry tries to get out, that archive is not stripped** (PR#1812 review P2).
     ///
-    /// `root/../../escaped.txt` は先頭セグメントこそ `root` だが `..` を含むので
-    /// [`is_strippable_name`] が偽を返し、書庫全体が省略の対象から外れる。結果は
-    /// **剥がさずに展開したのと同じ**——`ok.txt` は `root/` の下へ出て、外へ出ようとした
-    /// エントリは [`safe_out_path`] が飛ばす。
+    /// `root/../../escaped.txt` has `root` as its first segment, but it contains `..`, so
+    /// [`is_strippable_name`] returns false and the whole archive is removed from the stripping
+    /// target. The result is **the same as extracting without stripping** — `ok.txt` comes out
+    /// under `root/`, and the entry that tried to get out is skipped by [`safe_out_path`].
     ///
-    /// 剥がす側を「先頭セグメントが平名か」だけで判定していた頃は、ここで剥がして
-    /// `../../escaped.txt` を検査へ渡していた（それでも弾けてはいたが、名前を短くする判断を
-    /// 危険なエントリを含む書庫にも下していた）。
+    /// When the stripping side decided only by "is the first segment a plain name", it stripped
+    /// here and handed `../../escaped.txt` to the check (it was still rejected, but the decision
+    /// to shorten the name was also made for an archive containing a dangerous entry).
     #[test]
     fn an_archive_with_an_escaping_entry_is_not_flattened() {
         let temp_dir = tempfile::tempdir().unwrap();
@@ -2880,29 +3112,30 @@ mod tests {
             None,
             None,
         )
-        .expect("展開に失敗");
+        .expect("extraction failed");
 
         assert_eq!(
             extracted_relative_paths(&dest),
             vec!["root".to_string(), "root/ok.txt".to_string()],
-            "危険なエントリを含む書庫は省略の対象にしない"
+            "an archive containing a dangerous entry is not made a stripping target"
         );
         assert!(
             !temp_dir.path().join("escaped.txt").exists(),
-            "展開先の外へ書かれた"
+            "something was written outside the destination"
         );
     }
 
-    /// **剥がした後の名前で実パス検査が働く**（#1364）。
+    /// **The real-path check works on the name after stripping** (#1364).
     ///
-    /// 展開先に前から在るジャンクション `dest\link`（実体は外）に対し、書庫が
-    /// `root/link/victim.txt` を持つ形。剥がすと `link/victim.txt` になるので
-    /// [`resolves_within_dest`] がジャンクションを辿って外だと判定して飛ばす。
+    /// The destination already has a junction `dest\link` (whose target is outside), and the
+    /// archive holds `root/link/victim.txt`. Stripping gives `link/victim.txt`, so
+    /// [`resolves_within_dest`] follows the junction, judges it to be outside, and skips it.
     ///
-    /// **剥がしを検査の後ろに置くと、この経路がそのまま外へ書く**——検査は
-    /// `dest\root\link\victim.txt` を見るが `dest\root` は存在しないので、既存の最深の祖先は
-    /// `dest` 自身になって「内側」と通り、書き込みだけが剥がした `dest\link\…` へ行く。
-    /// 順序を入れ替えても他のテストは緑のままなので、ここが唯一の門番になる。
+    /// **If stripping were placed after the check, this route would write outside as it is** — the
+    /// check would look at `dest\root\link\victim.txt`, but `dest\root` does not exist, so the
+    /// deepest existing ancestor would be `dest` itself and it would pass as "inside", while only
+    /// the write goes to the stripped `dest\link\…`. Swapping the order leaves the other tests
+    /// green, so this is the only gatekeeper.
     #[test]
     fn the_real_path_check_sees_the_name_after_the_root_is_skipped() {
         let temp_dir = tempfile::tempdir().unwrap();
@@ -2917,12 +3150,12 @@ mod tests {
             .arg(&link)
             .arg(&outside_dir)
             .status()
-            .expect("mklink を起動できない");
-        assert!(status.success(), "junction を作れなかった: {status}");
+            .expect("cannot launch mklink");
+        assert!(status.success(), "could not create the junction: {status}");
         assert_eq!(
             std::fs::canonicalize(&link).unwrap(),
             std::fs::canonicalize(&outside_dir).unwrap(),
-            "junction が展開先の外を指していない"
+            "the junction does not point outside the destination"
         );
 
         let archive_path = temp_dir.path().join("evil.zip");
@@ -2940,25 +3173,27 @@ mod tests {
             None,
             None,
         )
-        .expect("展開自体は成功し、危険なエントリだけが飛ばされる");
+        .expect("the extraction itself succeeds, and only the dangerous entry is skipped");
 
         assert!(
             !outside_dir.join("victim.txt").exists(),
-            "剥がした名前が検査を通らず、junction を辿って外へ書き出された"
+            "the stripped name did not go through the check, and was written outside by following the junction"
         );
         assert_eq!(
             fs::read_to_string(dest_dir.join("safe.txt")).unwrap(),
             "root/safe.txt",
-            "安全なエントリは剥がした形で展開される"
+            "a safe entry is extracted in its stripped form"
         );
     }
 
-    /// **平名でない先頭を剥がして、飛ばすはずのエントリを復活させない。**
+    /// **Do not strip a first segment that is not a plain name, which would revive an entry that
+    /// should be skipped.**
     ///
-    /// 全エントリが `../` で始まる書庫は、剥がす条件のうち「先頭が全件同じ」「その下にエントリが
-    /// ある」の 2 つを満たしてしまう。ここで `..` を剥がすと `a.txt` になり、[`safe_out_path`] が
-    /// 弾くはずのエントリが**展開先の中へ書かれる**——外へ出るわけではないが、剥がさなければ
-    /// 存在しなかったファイルが現れる。判定側で平名を要求しているのはこのためである。
+    /// An archive whose entries all start with `../` satisfies two of the stripping conditions,
+    /// "the first segment is the same for every entry" and "there is an entry under it". Stripping
+    /// `..` here gives `a.txt`, and an entry that [`safe_out_path`] should reject **is written
+    /// inside the destination** — it does not get out, but a file that would not have existed
+    /// without stripping appears. This is why the decision side requires a plain name.
     #[test]
     fn a_root_that_is_not_a_plain_name_is_never_skipped() {
         let temp_dir = tempfile::tempdir().unwrap();
@@ -2988,29 +3223,32 @@ mod tests {
             None,
             None,
         )
-        .expect("展開に失敗");
+        .expect("extraction failed");
 
         assert!(
             extracted_relative_paths(&dest).is_empty(),
-            "`..` を剥がして飛ばすはずのエントリを書き出している: {:?}",
+            "an entry that should be skipped was written after stripping `..`: {:?}",
             extracted_relative_paths(&dest)
         );
         assert!(
             !temp_dir.path().join("nested").join("a.txt").exists(),
-            "展開先の外へ書かれた"
+            "something was written outside the destination"
         );
     }
 
-    /// **絶対パス・UNC のエントリは、剥がす指定でも展開先に現れない**（PR#1812 レビュー P2）。
+    /// **Absolute-path and UNC entries do not appear at the destination even with the strip
+    /// option** (PR#1812 review P2).
     ///
-    /// `/root/ok.txt` を区切りで割ると `root`, `ok.txt` で、先頭の `RootDir` が消える。判定を
-    /// セグメントだけで行うと「平名の単一ルート」に見えるので剥がしてしまい、`ok.txt` として
-    /// 展開先に作られる——**剥がさなければ [`safe_out_path`] が `RootDir` で拒否していた**
-    /// エントリが、剥がしたせいで書けるようになる。判定を名前全体で行っていることの検査。
+    /// Splitting `/root/ok.txt` at separators gives `root`, `ok.txt`, and the leading `RootDir`
+    /// vanishes. If the decision were made on segments alone, it would look like "a single
+    /// plain-named root" and be stripped, and `ok.txt` would be created at the destination —
+    /// an entry that **[`safe_out_path`] would have rejected because of `RootDir` without
+    /// stripping** becomes writable because of the stripping. This checks that the decision is
+    /// made on the whole name.
     #[test]
     fn absolute_and_unc_entries_are_not_turned_into_writable_names_by_skipping() {
         for (label, names) in [
-            ("絶対パス", &["/root/ok.txt", "/root/sub/deep.txt"][..]),
+            ("absolute path", &["/root/ok.txt", "/root/sub/deep.txt"][..]),
             (
                 "UNC",
                 &["//server/share/ok.txt", "//server/share/sub/deep.txt"][..],
@@ -3034,27 +3272,29 @@ mod tests {
                 None,
                 None,
             )
-            .unwrap_or_else(|e| panic!("{label}: 展開に失敗: {e}"));
+            .unwrap_or_else(|e| panic!("{label}: extraction failed: {e}"));
 
             assert!(
                 extracted_relative_paths(&dest).is_empty(),
-                "{label}: 剥がしたせいで書けるようになっている: {:?}",
+                "{label}: became writable because of the stripping: {:?}",
                 extracted_relative_paths(&dest)
             );
         }
     }
 
-    /// 剥がしたときも進捗は分母へ届く（ルート自身のエントリは書かないが件数は進める）。
+    /// The progress reaches the denominator when stripping too (the root's own entry is not
+    /// written, but the count advances).
     ///
-    /// 進めないと `processed_items >= total_items` が成立せず、完了を待つ側が終われない
-    /// （[`extract_entry`] の doc を参照）。
+    /// If it did not advance, `processed_items >= total_items` would never hold, and the side
+    /// waiting for completion could never finish (see the doc of [`extract_entry`]).
     #[test]
     fn progress_reaches_the_total_even_though_the_root_entry_is_not_written() {
         let temp_dir = tempfile::tempdir().unwrap();
         let archive_path = temp_dir.path().join("single-root.zip");
         {
-            // ルートの**ディレクトリエントリ**を明示的に持つ書庫を作る。剥がすと空に
-            // なる唯一のエントリで、件数を進めるかどうかがここでしか測れない。
+            // Create an archive that explicitly has the root's **directory entry**. It is the only
+            // entry that becomes empty when stripped, and whether the count advances can be
+            // measured only here.
             let file = File::create(&archive_path).unwrap();
             let mut writer = zip::ZipWriter::new(file);
             let options = SimpleFileOptions::default();
@@ -3083,12 +3323,12 @@ mod tests {
             }),
             None,
         )
-        .expect("展開に失敗");
+        .expect("extraction failed");
 
         assert_eq!(
             last.lock().unwrap().take(),
             Some((3, 3)),
-            "飛ばしたルートのぶん件数が進んでいない"
+            "the count did not advance for the skipped root"
         );
         assert_eq!(
             extracted_relative_paths(&dest),
@@ -3100,14 +3340,16 @@ mod tests {
         );
     }
 
-    /// 判定に使う名前は**書き出しと同じ復号**を通ったものである（#1283 と同じ規約）。
+    /// The names used for the decision are **passed through the same decoding as writing** (the
+    /// same convention as #1283).
     ///
-    /// CP932 で名前が書かれた書庫でクレート既定（CP437）の綴りを判定に使うと、剥がす綴りと
-    /// 突き合わせる綴りが 食い違いになって 1 件も剥がれない。日本語のフォルダー名でだけ
-    /// 効かない、という形は利用者からは原因が見えない。
+    /// If the crate default (CP437) spelling were used for the decision on an archive whose names
+    /// were written in CP932, the spelling to strip and the spelling to match against would
+    /// disagree, and nothing would be stripped. A form that fails only for Japanese folder names
+    /// is one whose cause the user cannot see.
     #[test]
     fn the_root_is_matched_with_the_decoded_entry_name() {
-        // CP932 の「フォルダ/」「フォルダ/日本語.txt」。
+        // The CP932 `フォルダ/` and `フォルダ/日本語.txt`.
         const SJIS_FOLDER: &[u8] = b"\x83\x74\x83\x48\x83\x8b\x83\x5f/";
         const SJIS_FOLDER_CHILD: &[u8] =
             b"\x83\x74\x83\x48\x83\x8b\x83\x5f/\x93\xfa\x96\x7b\x8c\xea.txt";
@@ -3133,16 +3375,16 @@ mod tests {
             None,
             None,
         )
-        .expect("展開に失敗");
+        .expect("extraction failed");
 
         assert_eq!(
             extracted_relative_paths(&dest),
             vec!["日本語.txt".to_string()],
-            "CP932 の名前で単一ルートを剥がせていない"
+            "the single root could not be stripped with a CP932 name"
         );
     }
 
-    /// 展開先の外を指すエントリ（zip-slip）は書かずに飛ばす。
+    /// An entry that points outside the destination (zip-slip) is skipped without being written.
     #[test]
     fn extract_skips_entries_that_escape_the_destination() {
         let temp_dir = tempfile::tempdir().unwrap();
@@ -3161,15 +3403,15 @@ mod tests {
             writer.finish().unwrap();
         }
 
-        // クレート側が名前を正規化していたら、この検査は zip-slip を何も試していない。
-        // 「書庫に `..` を含む名前が実在する」ことを先に確かめてから展開する。
+        // If the crate had normalized the names, this check would not be testing zip-slip at all.
+        // First confirm that "a name containing `..` really exists in the archive", then extract.
         let mut archive = zip::ZipArchive::new(File::open(&archive_path).unwrap()).unwrap();
         let names: Vec<String> = (0..archive.len())
             .map(|i| archive.by_index(i).unwrap().name().unwrap().to_string())
             .collect();
         assert!(
             names.iter().any(|n| n.contains("..")),
-            "書庫に `..` を含むエントリが無い（zip-slip を試せていない）: {names:?}"
+            "the archive has no entry containing `..` (zip-slip is not being tested): {names:?}"
         );
 
         let events: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
@@ -3187,32 +3429,34 @@ mod tests {
             }),
             None,
         )
-        .expect("展開自体は成功し、危険なエントリだけが飛ばされる");
+        .expect("the extraction itself succeeds, and only the dangerous entry is skipped");
 
         assert!(
             !temp_dir.path().join("escaped.txt").exists(),
-            "展開先の外へ書き出された"
+            "something was written outside the destination"
         );
         assert!(
             !dest_dir.join("escaped.txt").exists(),
-            "危険なエントリを展開先へ読み替えて書いてはいけない"
+            "a dangerous entry must not be remapped into the destination and written"
         );
         assert_eq!(
             fs::read_to_string(dest_dir.join("safe.txt")).unwrap(),
             "ok",
-            "安全なエントリは通常どおり展開される"
+            "a safe entry is extracted as usual"
         );
 
-        // 飛ばしたエントリでも件数は進む。進めないと完了判定が最後まで成立しない。
+        // The count advances even for a skipped entry. If it did not, the completion decision would
+        // never hold.
         let events = events.into_inner().unwrap();
         assert_eq!(
             events.last().copied(),
             Some((2, 2)),
-            "飛ばしたぶんも数えて分母へ到達すべき: {events:?}"
+            "the skipped ones should also be counted and reach the denominator: {events:?}"
         );
     }
 
-    /// エントリ名 `names` を持つ ZIP を作る（内容は名前そのまま）。危険な名前も検査せず書く。
+    /// Creates a ZIP with entry names `names` (the content is the name itself). Dangerous names
+    /// are written too, without being checked.
     fn make_zip_with_entry_names(archive_path: &Path, names: &[&str]) {
         let file = File::create(archive_path).unwrap();
         let mut writer = zip::ZipWriter::new(file);
@@ -3222,7 +3466,7 @@ mod tests {
             writer.write_all(name.as_bytes()).unwrap();
         }
         writer.finish().unwrap();
-        // クレートが名前を正規化していたら、この書庫は狙った形をしていない。
+        // If the crate had normalized the names, this archive would not have the intended shape.
         let mut archive = zip::ZipArchive::new(File::open(archive_path).unwrap()).unwrap();
         let actual: Vec<String> = (0..archive.len())
             .map(|i| archive.by_index(i).unwrap().name().unwrap().to_string())
@@ -3230,16 +3474,18 @@ mod tests {
         for name in names {
             assert!(
                 actual.iter().any(|a| a == name),
-                "書庫に {name} がそのまま入っていない（実際: {actual:?}）"
+                "{name} is not in the archive as it is (actual: {actual:?})"
             );
         }
     }
 
-    /// **展開先に前から在る junction を辿らない**（PR#1282 レビュー P2）。
+    /// **Do not follow a junction that already exists at the destination** (PR#1282 review P2).
     ///
-    /// `link/victim.txt` は `..` も絶対パスも含まないので字句検査（`safe_out_path`）を通る。
-    /// 展開先の `link` が `C:\outside` を指す directory junction だと、そのまま書けば展開先の
-    /// 外へファイルを作ってしまう。junction は書庫側では作れないが、展開先に前から在れば成立する。
+    /// `link/victim.txt` contains neither `..` nor an absolute path, so it passes the lexical check
+    /// (`safe_out_path`). If `link` at the destination is a directory junction pointing at
+    /// `C:\outside`, writing as it is would create a file outside the destination. A junction
+    /// cannot be created from the archive side, but this works if it was already at the
+    /// destination.
     #[test]
     fn extract_does_not_follow_a_junction_out_of_the_destination() {
         let temp_dir = tempfile::tempdir().unwrap();
@@ -3248,20 +3494,21 @@ mod tests {
         fs::create_dir_all(&dest_dir).unwrap();
         fs::create_dir_all(&outside_dir).unwrap();
 
-        // ディレクトリ junction は昇格なしで作れる（ディレクトリ symlink とは違う）。
+        // A directory junction can be created without elevation (unlike a directory symlink).
         let link = dest_dir.join("link");
         let status = std::process::Command::new("cmd")
             .args(["/c", "mklink", "/J"])
             .arg(&link)
             .arg(&outside_dir)
             .status()
-            .expect("mklink を起動できない");
-        assert!(status.success(), "junction を作れなかった: {status}");
-        // 作れていなければこの検査は何も試していない。実体が外を指すことまで確かめる。
+            .expect("cannot launch mklink");
+        assert!(status.success(), "could not create the junction: {status}");
+        // If it was not created, this check tests nothing. Confirm even that the target points
+        // outside.
         assert_eq!(
             std::fs::canonicalize(&link).unwrap(),
             std::fs::canonicalize(&outside_dir).unwrap(),
-            "junction が展開先の外を指していない"
+            "the junction does not point outside the destination"
         );
 
         let archive_path = temp_dir.path().join("evil.zip");
@@ -3282,30 +3529,32 @@ mod tests {
             }),
             None,
         )
-        .expect("展開自体は成功し、危険なエントリだけが飛ばされる");
+        .expect("the extraction itself succeeds, and only the dangerous entry is skipped");
 
         assert!(
             !outside_dir.join("victim.txt").exists(),
-            "junction を辿って展開先の外へ書き出された"
+            "something was written outside the destination by following the junction"
         );
         assert_eq!(
             fs::read_to_string(dest_dir.join("safe.txt")).unwrap(),
             "safe.txt",
-            "安全なエントリは通常どおり展開される"
+            "a safe entry is extracted as usual"
         );
         assert_eq!(
             events.into_inner().unwrap().last().copied(),
             Some((2, 2)),
-            "飛ばしたぶんも数えて分母へ到達すべき"
+            "the skipped ones should also be counted and reach the denominator"
         );
     }
 
-    /// **リンク先がまだ無い symlink も辿らない**（PR#1282 レビュー追記）。
+    /// **Do not follow a symlink whose target does not exist yet either** (PR#1282 review
+    /// follow-up).
     ///
-    /// `dest\victim.txt` が `outside\victim.txt` への dangling file symlink のとき、存在判定に
-    /// `exists()` を使うとリンクを辿って「無い」と答えるため展開先の内側と誤判定し、続く
-    /// `File::create` がリンクを辿って**外側に実体を作る**。junction を使った検査だけでは
-    /// この経路は塞げているか分からない（`exists()` の版でも junction は弾けるため）。
+    /// When `dest\victim.txt` is a dangling file symlink to `outside\victim.txt`, using `exists()`
+    /// for the existence check follows the link and answers "absent", so it is misjudged as inside
+    /// the destination, and the following `File::create` follows the link and **creates the entity
+    /// outside**. A check using only a junction cannot tell whether this route is closed (since
+    /// even the `exists()` version rejects a junction).
     #[test]
     fn extract_does_not_follow_a_dangling_symlink_out_of_the_destination() {
         let temp_dir = tempfile::tempdir().unwrap();
@@ -3314,47 +3563,50 @@ mod tests {
         fs::create_dir_all(&dest_dir).unwrap();
         fs::create_dir_all(&outside_dir).unwrap();
 
-        // リンク先はまだ作らない。`File::create` が辿った先に実体を作るのが穴の本体。
+        // Do not create the target yet. The core of the hole is that `File::create` creates the
+        // entity at the place it follows to.
         let link = dest_dir.join("victim.txt");
         let target = outside_dir.join("victim.txt");
         std::os::windows::fs::symlink_file(&target, &link).unwrap_or_else(|e| {
             panic!(
-                "ファイル symlink を作れない（開発者モードか昇格が要る）: {e}。\
-                 この検査は dangling link を作れないと何も試せないので、黙って通さない"
+                "cannot create a file symlink (Developer Mode or elevation is required): {e}. \
+                 This check can test nothing unless it can create a dangling link, so it does not pass silently"
             )
         });
-        // 狙った形になっているか——リンク自体は在り、辿った先は無い。
+        // Is it the intended shape — the link itself exists and its target does not.
         assert!(
             std::fs::symlink_metadata(&link).is_ok(),
-            "symlink が作られていない"
+            "the symlink was not created"
         );
         assert!(
             !link.exists(),
-            "リンク先が既に在ると dangling を試せていない"
+            "if the target already exists, dangling is not being tested"
         );
-        assert!(!target.exists(), "リンク先が既に在る");
+        assert!(!target.exists(), "the target already exists");
 
         let archive_path = temp_dir.path().join("evil.zip");
         make_zip_with_entry_names(&archive_path, &["victim.txt", "safe.txt"]);
 
         extract_with_defaults(&archive_path, &dest_dir, None, CP_UTF8, None, None, None)
-            .expect("展開自体は成功し、危険なエントリだけが飛ばされる");
+            .expect("the extraction itself succeeds, and only the dangerous entry is skipped");
 
         assert!(
             !target.exists(),
-            "dangling symlink を辿って展開先の外へ実体が作られた"
+            "an entity was created outside the destination by following the dangling symlink"
         );
         assert_eq!(
             fs::read_to_string(dest_dir.join("safe.txt")).unwrap(),
             "safe.txt",
-            "安全なエントリは通常どおり展開される"
+            "a safe entry is extracted as usual"
         );
     }
 
-    /// 展開先自身が junction でも、その配下への展開は通る（過剰に弾かない）。
+    /// Even when the destination itself is a junction, extraction under it goes through (it does
+    /// not over-reject).
     ///
-    /// 基準を「`canonicalize` した展開先」に取っているので成立する。生の `dest` と比べると
-    /// 全エントリが弾かれ、junction 越しに開いたフォルダーで展開できなくなる。
+    /// This holds because the reference is taken as "the `canonicalize`d destination". Comparing
+    /// with the raw `dest` would reject every entry, and a folder opened through a junction could
+    /// not be extracted into.
     #[test]
     fn extract_works_when_the_destination_itself_is_a_junction() {
         let temp_dir = tempfile::tempdir().unwrap();
@@ -3367,8 +3619,8 @@ mod tests {
             .arg(&dest_link)
             .arg(&real_dir)
             .status()
-            .expect("mklink を起動できない");
-        assert!(status.success(), "junction を作れなかった: {status}");
+            .expect("cannot launch mklink");
+        assert!(status.success(), "could not create the junction: {status}");
 
         let src_dir = make_source_tree(temp_dir.path());
         let archive_path = temp_dir.path().join("test.zip");
@@ -3383,20 +3635,22 @@ mod tests {
         .expect("compress failed");
 
         extract_with_defaults(&archive_path, &dest_link, None, CP_UTF8, None, None, None)
-            .expect("junction 越しの展開先でも展開できるべき");
+            .expect("extraction should work even into a destination reached through a junction");
 
         assert_eq!(
             fs::read_to_string(real_dir.join("src").join("file1.txt")).unwrap(),
             "Content 1",
-            "junction の実体側へ展開されているべき"
+            "should be extracted to the real side of the junction"
         );
     }
 
-    /// 展開の進捗は**書庫内の総エントリ数**を分母にし、最後の通知で分母へ到達する。
+    /// The extraction progress uses **the total number of entries in the archive** as the
+    /// denominator and reaches it with the last notification.
     ///
-    /// 到達しないと `processed_items >= total_items` で完了を見る側
-    /// （`FileOperationWindowsNotifier`）がスロットリングを解除できない。逆に毎回
-    /// `total_items == processed_items` を送ると 1 件目で完了扱いになる。
+    /// If it did not reach it, the side that watches completion via `processed_items >=
+    /// total_items` (`FileOperationWindowsNotifier`) could not lift the throttling. Conversely,
+    /// sending `total_items == processed_items` every time would treat it as complete at the first
+    /// entry.
     #[test]
     fn extract_reports_progress_that_reaches_the_total_for_every_format() {
         for format in ArchiveFormat::ALL {
@@ -3414,7 +3668,7 @@ mod tests {
                 None,
                 None,
             )
-            .unwrap_or_else(|e| panic!("{format:?}: 圧縮に失敗: {e}"));
+            .unwrap_or_else(|e| panic!("{format:?}: compression failed: {e}"));
 
             let events: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
             extract_with_defaults(
@@ -3431,37 +3685,40 @@ mod tests {
                 }),
                 None,
             )
-            .unwrap_or_else(|e| panic!("{format:?}: 展開に失敗: {e}"));
+            .unwrap_or_else(|e| panic!("{format:?}: extraction failed: {e}"));
 
             let events = events.into_inner().unwrap();
             let (total, _) = events[0];
             assert!(
                 total >= 2,
-                "{format:?}: 分母が小さすぎる（ファイル 2 件を含む書庫）: {events:?}"
+                "{format:?}: the denominator is too small (an archive containing 2 files): {events:?}"
             );
             assert_eq!(
                 events.len(),
                 total,
-                "{format:?}: 通知はエントリ 1 件につき 1 回: {events:?}"
+                "{format:?}: one notification per entry: {events:?}"
             );
             for (i, (t, p)) in events.iter().enumerate() {
-                assert_eq!(*t, total, "{format:?}: 分母が途中で変わった: {events:?}");
+                assert_eq!(
+                    *t, total,
+                    "{format:?}: the denominator changed midway: {events:?}"
+                );
                 assert_eq!(
                     *p,
                     i + 1,
-                    "{format:?}: 件数は 1 ずつ単調に進むべき: {events:?}"
+                    "{format:?}: the count should advance monotonically by 1: {events:?}"
                 );
             }
             assert_eq!(
                 events.last().copied(),
                 Some((total, total)),
-                "{format:?}: 最後の通知で分母へ到達すべき"
+                "{format:?}: should reach the denominator with the last notification"
             );
         }
     }
 
-    /// キャンセル済みのトークンを渡したら、どの形式でも 1 件も書かずに
-    /// `OperationCancelled` で戻る。
+    /// Passing an already-canceled token returns `OperationCancelled` for any format, without
+    /// writing a single item.
     #[test]
     fn extract_honors_cancellation_for_every_format() {
         for format in ArchiveFormat::ALL {
@@ -3479,7 +3736,7 @@ mod tests {
                 None,
                 None,
             )
-            .unwrap_or_else(|e| panic!("{format:?}: 圧縮に失敗: {e}"));
+            .unwrap_or_else(|e| panic!("{format:?}: compression failed: {e}"));
 
             let token = std::sync::atomic::AtomicBool::new(true);
             let err = extract_with_defaults(
@@ -3491,21 +3748,22 @@ mod tests {
                 None,
                 Some(&token),
             )
-            .expect_err("キャンセル済みなら Err になるべき");
+            .expect_err("an already-canceled operation should be Err");
 
             assert!(
                 matches!(err, AppError::OperationCancelled),
-                "{format:?}: OperationCancelled 以外で戻った: {err}"
+                "{format:?}: returned something other than OperationCancelled: {err}"
             );
             assert_eq!(
                 fs::read_dir(&dest_dir).unwrap().count(),
                 0,
-                "{format:?}: キャンセル済みなら 1 件も書かれない"
+                "{format:?}: nothing is written when already canceled"
             );
         }
     }
 
-    /// 展開先に実際に作られた項目を、相対パス（区切りは `/`）の昇順で並べる。
+    /// Lists the items actually created at the destination, in ascending order of relative path
+    /// (the separator is `/`).
     fn extracted_relative_paths(dest: &Path) -> Vec<String> {
         extracted_entries(dest)
             .into_iter()
@@ -3513,7 +3771,8 @@ mod tests {
             .collect()
     }
 
-    /// 展開先に実際に作られた項目を `(相対パス, ディレクトリか)` の昇順で並べる。
+    /// Lists the items actually created at the destination, in ascending order of `(relative path,
+    /// is a directory)`.
     fn extracted_entries(dest: &Path) -> Vec<(String, bool)> {
         let mut out: Vec<(String, bool)> = walkdir::WalkDir::new(dest)
             .min_depth(1)
@@ -3533,7 +3792,8 @@ mod tests {
         out
     }
 
-    /// UTF-8 フラグ無しの ZIP は**設定のコードページ**でエントリ名を復号して書き出す（#1283）。
+    /// A ZIP without the UTF-8 flag is written with the entry names decoded in **the configured
+    /// code page** (#1283).
     #[test]
     fn extract_decodes_zip_entry_names_with_the_configured_code_page() {
         let temp_dir = tempfile::tempdir().unwrap();
@@ -3543,45 +3803,49 @@ mod tests {
         let dest_932 = temp_dir.path().join("dest932");
         fs::create_dir_all(&dest_932).unwrap();
         extract_with_defaults(&archive_path, &dest_932, None, CP932, None, None, None)
-            .expect("展開に失敗");
+            .expect("extraction failed");
         assert_eq!(
             fs::read_to_string(dest_932.join("日本語.txt")).unwrap_or_else(|e| panic!(
-                "CP932 の名前で書かれていない（{e}）: {:?}",
+                "not written with the CP932 name ({e}): {:?}",
                 extracted_relative_paths(&dest_932)
             )),
             "content"
         );
 
-        // **対照**: 別のコードページを渡すと名前も変わる。これが無いと、名前が固定で
-        // 埋め込まれている実装（例: 常に CP932）でも緑になる。
+        // **Contrast**: passing a different code page changes the name too. Without this, an
+        // implementation with the name hard-coded (e.g. always CP932) would stay green.
         let dest_437 = temp_dir.path().join("dest437");
         fs::create_dir_all(&dest_437).unwrap();
         extract_with_defaults(&archive_path, &dest_437, None, CP437, None, None, None)
-            .expect("展開に失敗");
+            .expect("extraction failed");
         assert_eq!(
             extracted_relative_paths(&dest_437),
             vec![CP437_NIHONGO_TXT.to_string()],
-            "CP437 を渡したのに CP437 の名前で書かれていない"
+            "CP437 was passed but it was not written with the CP437 name"
         );
     }
 
-    /// 展開されるファイル名は**一覧に出る名前と一致する**（#1283 の受け入れ基準）。
+    /// The extracted file names **match the names shown in the listing** (the acceptance
+    /// criterion of #1283).
     ///
-    /// 閲覧側（`ZipArchiveProvider`）と展開側は別々の実装なので、双方に同じコードページを
-    /// 渡したときに同じ名前・同じ種別（ファイル / ディレクトリ）になることを直接突き合わせる。
-    /// 期待値も併記しておく——両側が同じように壊れると、突き合わせだけでは気付けない。
+    /// The browsing side (`ZipArchiveProvider`) and the extracting side are separate
+    /// implementations, so when both are given the same code page, we directly compare that they
+    /// yield the same name and the same kind (file / directory). The expected values are written
+    /// alongside too — if both sides broke in the same way, the comparison alone would not notice.
     ///
-    /// **種別まで見る**のは、名前だけ揃えても分類がずれるとその項目を閲覧側から開けないため
-    /// （PR#1284 レビュー P2）。CP932 の「表」(`0x95 0x5C`) は 2 バイト目が `\` なので、
-    /// CP437 復号の名前で判定するとファイルがディレクトリに化ける。
+    /// **The kind is checked as well** because, even if only the names are aligned, a misaligned
+    /// classification makes that item impossible to open from the browsing side (PR#1284 review
+    /// P2). The CP932 `表` (`0x95 0x5C`) has `\` as its second byte, so deciding by the
+    /// CP437-decoded name turns the file into a directory.
     ///
-    /// 一致を見るのは**名前の復号と種別**についてであって、両側が同じエントリ集合を返すという
-    /// 主張ではない（一覧側は `__MACOSX/` を除外するが展開側は書き出す。#1283 とは別の話）。
+    /// What is compared is **the name decoding and the kind**; it is not a claim that both sides
+    /// return the same set of entries (the listing side excludes `__MACOSX/` but the extracting
+    /// side writes it. That is a separate matter from #1283).
     #[test]
     fn extracted_entries_match_the_entries_listed_by_the_browsing_provider() {
         use crate::infrastructure::zip_provider::ZipArchiveProvider;
 
-        // CP932 の「フォルダ/」「フォルダ/日本語.txt」「日本語.txt」。
+        // The CP932 `フォルダ/`, `フォルダ/日本語.txt` and `日本語.txt`.
         const SJIS_FOLDER: &[u8] = b"\x83\x74\x83\x48\x83\x8b\x83\x5f/";
         const SJIS_FOLDER_CHILD: &[u8] =
             b"\x83\x74\x83\x48\x83\x8b\x83\x5f/\x93\xfa\x96\x7b\x8c\xea.txt";
@@ -3601,7 +3865,7 @@ mod tests {
         let dest = temp_dir.path().join("dest");
         fs::create_dir_all(&dest).unwrap();
         extract_with_defaults(&archive_path, &dest, None, CP932, None, None, None)
-            .expect("展開に失敗");
+            .expect("extraction failed");
         let extracted = extracted_entries(&dest);
 
         assert_eq!(
@@ -3612,31 +3876,32 @@ mod tests {
                 ("日本語.txt".to_string(), false),
                 ("表".to_string(), false),
             ],
-            "CP932 の名前・種別で展開されていない"
+            "not extracted with the CP932 name and kind"
         );
 
-        // 一覧側（ディレクトリエントリは末尾の `/` を持つので落として比べる）。
+        // The listing side (a directory entry has a trailing `/`, so drop it before comparing).
         let mut listed: Vec<(String, bool)> = ZipArchiveProvider::with_code_page(CP932)
             .list_entries(&archive_path, None)
-            .expect("一覧に失敗")
+            .expect("listing failed")
             .into_iter()
             .map(|e| (e.path.trim_end_matches('/').to_string(), e.is_dir))
             .collect();
         listed.sort();
         assert_eq!(
             listed, extracted,
-            "一覧に出る名前・種別と展開結果が食い違っている"
+            "the names and kinds shown in the listing disagree with the extraction result"
         );
     }
 
-    /// UTF-8 フラグ OFF の書庫は、生バイト列が偶発的に妥当な UTF-8 でも設定コードページで展開する。
-    /// zip 9 の `name()` はフラグを見ないので、`name()` を使う移植だと「©.txt」になる。
+    /// An archive with the UTF-8 flag OFF is extracted with the configured code page even if the
+    /// raw byte string happens to be valid UTF-8. The `name()` of zip 9 does not look at the flag,
+    /// so a port that uses `name()` would give `©.txt`.
     #[test]
     fn extract_flag_off_accidental_utf8_name_uses_code_page() {
         let raw: &[u8] = b"\xc2\xa9.txt";
         assert!(
             std::str::from_utf8(raw).is_ok(),
-            "前提: 偶発的に妥当な UTF-8"
+            "premise: happens to be valid UTF-8"
         );
         let temp_dir = tempfile::tempdir().unwrap();
         let archive_path = temp_dir.path().join("accidental.zip");
@@ -3645,15 +3910,16 @@ mod tests {
         let dest = temp_dir.path().join("dest");
         fs::create_dir_all(&dest).unwrap();
         extract_with_defaults(&archive_path, &dest, None, CP437, None, None, None)
-            .expect("展開に失敗");
+            .expect("extraction failed");
         assert_eq!(
             extracted_relative_paths(&dest),
             vec!["┬⌐.txt".to_string()],
-            "設定コードページ (CP437) で復号されていない"
+            "not decoded with the configured code page (CP437)"
         );
     }
 
-    /// UTF-8 フラグ付きの ZIP は、どのコードページ設定でも名前が劣化しない（#1283）。
+    /// A ZIP with the UTF-8 flag does not have its names degraded under any code page setting
+    /// (#1283).
     #[test]
     fn extract_keeps_utf8_flagged_names_regardless_of_the_code_page() {
         let temp_dir = tempfile::tempdir().unwrap();
@@ -3667,14 +3933,15 @@ mod tests {
             writer.write_all(b"utf8").unwrap();
             writer.finish().unwrap();
         }
-        // 前提: UTF-8 フラグが立っている（汎用ビットフラグ 11 が ON）。立っていなければ
-        // この検査はコードページ復号の経路を通ってしまい、狙いと違うものを見ている。
+        // Premise: the UTF-8 flag is set (general purpose bit flag 11 is ON). If it were not set,
+        // this check would go through the code page decoding route and be looking at something
+        // other than what it aims at.
         {
             let mut archive = zip::ZipArchive::new(File::open(&archive_path).unwrap()).unwrap();
             let entry = archive.by_index(0).unwrap();
             assert!(
                 crate::infrastructure::zip_utils::has_utf8_flag(entry.flags().as_u16()),
-                "UTF-8 フラグが立っていない"
+                "the UTF-8 flag is not set"
             );
         }
 
@@ -3682,24 +3949,26 @@ mod tests {
             let dest = temp_dir.path().join(format!("dest{code_page}"));
             fs::create_dir_all(&dest).unwrap();
             extract_with_defaults(&archive_path, &dest, None, code_page, None, None, None)
-                .unwrap_or_else(|e| panic!("cp{code_page}: 展開に失敗: {e}"));
+                .unwrap_or_else(|e| panic!("cp{code_page}: extraction failed: {e}"));
             assert_eq!(
                 extracted_relative_paths(&dest),
                 vec!["日本語.txt".to_string()],
-                "cp{code_page}: UTF-8 フラグ付きの名前が壊れた"
+                "cp{code_page}: the name with the UTF-8 flag was broken"
             );
         }
     }
 
-    /// ディレクトリ判定も展開先の外の検査も**復号後の名前**で行う（#1283）。
+    /// Both the directory decision and the check for going outside the destination are made with
+    /// **the decoded name** (#1283).
     ///
-    /// CP932 の「表」は `0x95 0x5C` で **2 バイト目が `\`**。`ZipFile::is_dir()` はクレートが
-    /// CP437 復号した名前の末尾を見るので、この名前のファイルは「ディレクトリ」に見え、
-    /// そのまま使うと中身が捨てられる。`..` を含む名前は復号しても展開先の外を指すので
-    /// 飛ばされる（検査を復号前の名前で済ませると、書き出す名前とずれる）。
+    /// The CP932 `表` is `0x95 0x5C`, with `\` as its **second byte**. `ZipFile::is_dir()` looks at
+    /// the end of the name that the crate decoded as CP437, so a file with this name looks like a
+    /// "directory", and using it as it is would discard the content. A name containing `..` points
+    /// outside the destination even after decoding, so it is skipped (doing the check on the
+    /// pre-decoding name would disagree with the name that is written).
     #[test]
     fn directory_and_escape_decisions_use_the_decoded_name() {
-        // `..\` + CP932 の `日本語.txt`。
+        // `..\` + the CP932 `日本語.txt`.
         const SJIS_ESCAPING: &[u8] = b"..\\\x93\xfa\x96\x7b\x8c\xea.txt";
 
         let temp_dir = tempfile::tempdir().unwrap();
@@ -3712,33 +3981,33 @@ mod tests {
         let dest = temp_dir.path().join("dest");
         fs::create_dir_all(&dest).unwrap();
         extract_with_defaults(&archive_path, &dest, None, CP932, None, None, None)
-            .expect("展開に失敗");
+            .expect("extraction failed");
 
         assert_eq!(
             extracted_relative_paths(&dest),
             vec!["表".to_string()],
-            "「表」はファイル（CP437 の名前で判定するとディレクトリになる）。\
-             展開先の外を指すエントリは書かない"
+            "`表` is a file (deciding by the CP437 name would make it a directory). \
+             An entry that points outside the destination is not written"
         );
         assert_eq!(
             fs::read_to_string(dest.join("表")).unwrap(),
             "hyou",
-            "ディレクトリと誤判定すると中身が捨てられる"
+            "misjudging it as a directory discards the content"
         );
         assert!(
             !temp_dir.path().join("日本語.txt").exists(),
-            "展開先の外へ書き出された"
+            "something was written outside the destination"
         );
 
-        // **対照**: CP437 として読むと同じエントリがディレクトリになる（判定に復号後の名前が
-        // 効いていることの裏返し）。
+        // **Contrast**: read as CP437, the same entry becomes a directory (the flip side of the
+        // decoded name taking effect in the decision).
         let dest_437 = temp_dir.path().join("dest437");
         fs::create_dir_all(&dest_437).unwrap();
         extract_with_defaults(&archive_path, &dest_437, None, CP437, None, None, None)
-            .expect("展開に失敗");
+            .expect("extraction failed");
         assert!(
             dest_437.join(CP437_HYOU_DIR).is_dir(),
-            "CP437 では `ò\\` 終わりでディレクトリになるはず: {:?}",
+            "under CP437 it should become a directory by ending in `ò\\`: {:?}",
             extracted_relative_paths(&dest_437)
         );
     }
@@ -3759,7 +4028,7 @@ mod tests {
             assert_eq!(
                 safe_out_path(dest, name),
                 None,
-                "{name:?}: 展開先の外を指す／実体を持たない名前は拒否すべき"
+                "{name:?}: a name that points outside the destination / has no entity should be rejected"
             );
         }
 
@@ -3770,31 +4039,32 @@ mod tests {
         assert_eq!(
             safe_out_path(dest, "./sub/file.txt"),
             Some(dest.join("sub").join("file.txt")),
-            "先頭の `./` は無害なので読み飛ばす"
+            "the leading `./` is harmless, so it is skipped"
         );
         assert_eq!(
             safe_out_path(dest, "trailing/"),
             Some(dest.join("trailing")),
-            "ディレクトリエントリの末尾 `/` は落ちる"
+            "the trailing `/` of a directory entry is dropped"
         );
     }
 
-    /// **各コーデックへ渡す数値がクレートの受け付ける範囲に収まっている**（#1454）。
+    /// **The numbers passed to each codec stay inside the range the crate accepts** (#1454).
     ///
-    /// 読み替えの表は形式が出さない段階にも腕を持たせてある。そこは `compress_items` が
-    /// [`ArchiveFormat::nearest_level`] で寄せるので普段は通らず、**壊しても書き出しの
-    /// 検査は緑のまま**になる（変異で確認済み）。範囲そのものを直に固定して、寄せ方を
-    /// 変えた将来の 1 行が黙って panic を呼び戻さないようにする。
+    /// The translation table has arms even for the steps a format does not offer. Those are
+    /// normally not reached, because `compress_items` snaps with [`ArchiveFormat::nearest_level`],
+    /// so **even if they were broken, the writing checks would stay green** (confirmed by a
+    /// mutation). The range itself is pinned directly so that a future one-line change to how the
+    /// level is snapped does not silently bring the panic back.
     ///
-    /// とりわけ **bzip2 は 1..=9 の外で panic する**（`bzip2::Compression::new(0)`）。
-    /// 他のクレートは 0 を受けるが、それぞれ意味が違う（xz は最速のプリセット、
-    /// zstd は「既定にする」）。
+    /// In particular **bzip2 panics outside 1..=9** (`bzip2::Compression::new(0)`). The other
+    /// crates accept 0, but with different meanings (for xz it is the fastest preset; for zstd it
+    /// means "use the default").
     #[test]
     fn codec_levels_stay_inside_each_crates_valid_range() {
         for level in CompressionLevel::ALL {
             let (method, deflate) = zip_method_and_level(*level);
             match deflate {
-                // Deflate は 0-9（zopfli を有効にしていないので上限は 9）。
+                // Deflate is 0-9 (zopfli is not enabled, so the upper limit is 9).
                 Some(value) => {
                     assert!((0..=9).contains(&value), "zip/{level:?}: {value}");
                     assert_eq!(method, zip::CompressionMethod::Deflated);
@@ -3802,26 +4072,26 @@ mod tests {
                 None => assert_eq!(
                     method,
                     zip::CompressionMethod::Stored,
-                    "zip/{level:?}: レベルを渡さないのは格納のときだけ"
+                    "zip/{level:?}: no level is passed only for storing"
                 ),
             }
             assert!((0..=9).contains(&gzip_level(*level)), "gzip/{level:?}");
             assert!(
                 (1..=9).contains(&bzip2_level(*level)),
-                "bzip2/{level:?}: 範囲外は panic する"
+                "bzip2/{level:?}: out of range panics"
             );
             assert!((0..=9).contains(&xz_level(*level)), "xz/{level:?}");
             assert!((1..=22).contains(&zstd_level(*level)), "zstd/{level:?}");
         }
     }
 
-    /// 段階が強くなるほど、渡す数値も**弱くならない**（#1454）。
+    /// The stronger the step, the number passed **does not get weaker** (#1454).
     ///
-    /// 表の打ち間違い（「高圧縮」だけ 3 になっている等）は、出来上がりの大きさで見る検査では
-    /// 端の 2 段階しか比べていないので素通りする。
+    /// A typo in the table (e.g. only "Good" being 3) slips through a check that
+    /// looks at the size of the result, because that compares only the two end steps.
     #[test]
     fn codec_levels_never_decrease_as_the_step_gets_stronger() {
-        /// コーデック 1 つぶんの「段階 → 数値」。表を 1 本のループで回すために揃える。
+        /// "Step → number" for one codec. Aligned so that the table can be run by a single loop.
         type ToNumber = fn(CompressionLevel) -> i64;
 
         let numeric: [(&str, ToNumber); 5] = [
@@ -3836,7 +4106,7 @@ mod tests {
                 let (weaker, stronger) = (pair[0], pair[1]);
                 assert!(
                     to_number(weaker) <= to_number(stronger),
-                    "{name}: {weaker:?} ({}) が {stronger:?} ({}) より強い数値",
+                    "{name}: {weaker:?} ({}) has a stronger number than {stronger:?} ({})",
                     to_number(weaker),
                     to_number(stronger)
                 );
@@ -3844,13 +4114,15 @@ mod tests {
         }
     }
 
-    /// 圧縮できるが単純な繰り返しではないデータを作る（#1454）。
+    /// Creates data that is compressible but not a simple repetition (#1454).
     ///
-    /// レベルの効きを見るには**弱い設定と強い設定で結果が変わる**入力が要る。同じバイトの
-    /// 連続だとどの段階でもほぼ同じ大きさまで縮み、レベルを無視する実装でも差が出ない。
-    /// 語彙から擬似乱数で単語を選び、さらに**離れた位置に同じ段落を再登場させる**ことで、
-    /// 探索の深さ（Deflate/LZMA のレベル）と窓・ブロックの大きさ（xz の辞書・bzip2 の
-    /// ブロック）の両方が結果に出るようにしてある。乱数は固定種の LCG なので毎回同じ。
+    /// To see the effect of the level, an input is needed whose **result changes between a weak
+    /// setting and a strong setting**. A run of the same byte shrinks to almost the same size at
+    /// every step, so even an implementation that ignores the level shows no difference. Words are
+    /// chosen from a vocabulary with pseudo-random numbers, and **the same paragraphs reappear at
+    /// distant positions**, so that both the search depth (the Deflate/LZMA level) and the window /
+    /// block size (the xz dictionary, the bzip2 block) show up in the result. The random numbers
+    /// are an LCG with a fixed seed, so they are the same every time.
     fn compressible_payload(len: usize) -> Vec<u8> {
         let vocabulary: Vec<String> = (0..64).map(|i| format!("token{i:03}word")).collect();
         let mut state: u32 = 0x1234_5678;
@@ -3859,7 +4131,8 @@ mod tests {
             (state >> 8) as usize
         };
 
-        // 段落を作りだめしておき、本文はそこから選んで並べる（＝離れた位置に同じ並びが出る）。
+        // Make paragraphs in advance and build the body by choosing among them (= the same
+        // sequence appears at distant positions).
         let paragraphs: Vec<String> = (0..8)
             .map(|_| {
                 (0..256)
@@ -3878,7 +4151,7 @@ mod tests {
         out
     }
 
-    /// 1 ファイルだけの書庫を作り、その大きさを返す。
+    /// Creates an archive of just one file and returns its size.
     fn compressed_size(dir: &Path, format: ArchiveFormat, level: CompressionLevel) -> u64 {
         let archive_path = dir.join(format!(
             "level-{}.{}",
@@ -3888,27 +4161,31 @@ mod tests {
         compress_items(
             &[dir.join("payload").join("payload.txt")],
             &archive_path,
-            &CompressOptions::new(format, None, level).expect("鍵なしなら作れる"),
+            &CompressOptions::new(format, None, level).expect("can be created without a key"),
             None,
             None,
             None,
         )
-        .unwrap_or_else(|e| panic!("{format:?}/{level:?}: 圧縮に失敗: {e}"));
+        .unwrap_or_else(|e| panic!("{format:?}/{level:?}: compression failed: {e}"));
         fs::metadata(&archive_path)
-            .unwrap_or_else(|e| panic!("{format:?}/{level:?}: 書庫が無い: {e}"))
+            .unwrap_or_else(|e| panic!("{format:?}/{level:?}: the archive is missing: {e}"))
             .len()
     }
 
-    /// **選んだレベルが実際にコーデックへ届いている**ことを、出来上がりの大きさで測る（#1454）。
+    /// Measures by the size of the result that **the chosen level really reaches the codec**
+    /// (#1454).
     ///
-    /// ラウンドトリップだけでは足りない——レベルを捨てて各クレートの既定で書く実装でも、
-    /// 中身は同じように読み戻せて緑になる（#1650 の「鍵なしでは開けない」と同じ対の話）。
-    /// 形式ごとに**その形式が出す最も弱い段階と最も強い段階**で書き、前者が確かに大きいことを
-    /// 確かめる。TAR は圧縮を持たないので対象外（段階が空）。
+    /// Round trips are not enough — an implementation that discards the level and writes with each
+    /// crate's default can also be read back identically and stay green (the paired counterpart of
+    /// #1650's "cannot be opened without a key"). For each format, it writes with **the weakest and
+    /// the strongest step that the format offers**, and confirms that the former is indeed larger.
+    /// TAR has no compression, so it is excluded (its steps are empty).
     ///
-    /// 比べる弱いほうから**無圧縮を除く**のは、そこを含めると「格納にするかどうか」だけで
-    /// 差が付き、段階の数値がコーデックへ渡っていなくても緑になるため（ZIP / 7z で実際に
-    /// そうなる）。無圧縮そのものは [`the_store_level_does_not_compress`] が別に見る。
+    /// **No compression is excluded** from the weaker side being compared because including it
+    /// would make the difference come only from "whether it is stored", and the test would stay
+    /// green even when the numeric step is not passed to the codec (this actually happens with
+    /// ZIP / 7z). No compression itself is checked separately by
+    /// [`the_store_level_does_not_compress`].
     #[test]
     fn a_stronger_level_produces_a_smaller_archive_for_every_compressing_format() {
         let temp_dir = tempfile::tempdir().unwrap();
@@ -3929,17 +4206,18 @@ mod tests {
             let strong_size = compressed_size(temp_dir.path(), *format, *strongest);
             assert!(
                 weak_size > strong_size,
-                "{format:?}: {weakest:?} ({weak_size} バイト) は {strongest:?} \
-                 ({strong_size} バイト) より大きいはず——同じなら選んだレベルが \
-                 コーデックへ届いていない"
+                "{format:?}: {weakest:?} ({weak_size} bytes) should be larger than {strongest:?} \
+                 ({strong_size} bytes) — if they are the same, the chosen level does not \
+                 reach the codec"
             );
         }
     }
 
-    /// 無圧縮を出す形式（ZIP / 7z）では、それが**本当に格納**であること（#1454）。
+    /// For the formats that offer no compression (ZIP / 7z), it is **really storing** (#1454).
     ///
-    /// 「最も弱い段階」が実は弱い圧縮なだけ、という取り違えを防ぐ。中身より小さくならない
-    /// ことで測る（書庫のヘッダーぶんだけ大きくなる）。
+    /// It prevents the mix-up where "the weakest step" is actually just weak compression. It is
+    /// measured by the result not getting smaller than the content (it grows by the archive
+    /// header).
     #[test]
     fn the_store_level_does_not_compress() {
         let temp_dir = tempfile::tempdir().unwrap();
@@ -3955,16 +4233,18 @@ mod tests {
             let size = compressed_size(temp_dir.path(), *format, CompressionLevel::Store);
             assert!(
                 size >= payload.len() as u64,
-                "{format:?}: 無圧縮のはずが {size} バイト（元は {} バイト）まで縮んでいる",
+                "{format:?}: supposed to be uncompressed but shrank to {size} bytes (originally {} bytes)",
                 payload.len()
             );
         }
     }
 
-    /// 全形式 × その形式が出す全レベルで、書いたものが読み戻せる（#1454）。
+    /// For every format × every level that format offers, what was written can be read back
+    /// (#1454).
     ///
-    /// レベルの読み替えは形式ごとに別の `match` なので、1 つの形式で確かめても他は分からない
-    /// （**bzip2 は範囲外の値で panic する**）。段階を足したときにもここで全部通る。
+    /// The level translation is a separate `match` per format, so checking one format says nothing
+    /// about the others (**bzip2 panics on an out-of-range value**). Everything also passes through
+    /// here when a step is added.
     #[test]
     fn compress_round_trips_for_every_format_and_level() {
         for format in ArchiveFormat::ALL {
@@ -3980,12 +4260,13 @@ mod tests {
                 compress_items(
                     std::slice::from_ref(&src_dir),
                     &archive_path,
-                    &CompressOptions::new(*format, None, *level).expect("鍵なしなら作れる"),
+                    &CompressOptions::new(*format, None, *level)
+                        .expect("can be created without a key"),
                     None,
                     None,
                     None,
                 )
-                .unwrap_or_else(|e| panic!("{format:?}/{level:?}: 圧縮に失敗: {e}"));
+                .unwrap_or_else(|e| panic!("{format:?}/{level:?}: compression failed: {e}"));
 
                 let provider = reader_for(*format);
                 for (path, expected) in [
@@ -3997,18 +4278,19 @@ mod tests {
                             .read_entry(&archive_path, Path::new(path), None)
                             .unwrap_or_else(|e| panic!("{format:?}/{level:?}: {path}: {e}")),
                         expected,
-                        "{format:?}/{level:?}: {path} の内容が違う"
+                        "{format:?}/{level:?}: the content of {path} is wrong"
                     );
                 }
             }
         }
     }
 
-    /// 形式が出さないレベルが届いても、**panic せず最も近い段階で書ける**（#1454）。
+    /// Even when a level the format does not offer arrives, **it writes at the nearest step
+    /// without panicking** (#1454).
     ///
-    /// 名前欄へ打った拡張子は形式コンボより優先されるので、ZIP で無圧縮を選んでから
-    /// `backup.tar.bz2` と打つ経路が残る。bzip2 のレベル 0 は panic するので、ここは
-    /// 「起こらないはず」で済ませられない。
+    /// The extension typed into the name field takes precedence over the format combo box, so the
+    /// route of choosing no compression for ZIP and then typing `backup.tar.bz2` remains. Level 0
+    /// of bzip2 panics, so this cannot be dismissed with "this should not happen".
     #[test]
     fn a_level_the_format_does_not_offer_still_writes_a_readable_archive() {
         for format in ArchiveFormat::ALL {
@@ -4023,25 +4305,27 @@ mod tests {
                 compress_items(
                     std::slice::from_ref(&src_dir),
                     &archive_path,
-                    &CompressOptions::new(*format, None, *level).expect("鍵なしなら作れる"),
+                    &CompressOptions::new(*format, None, *level)
+                        .expect("can be created without a key"),
                     None,
                     None,
                     None,
                 )
-                .unwrap_or_else(|e| panic!("{format:?}/{level:?}: 圧縮に失敗: {e}"));
+                .unwrap_or_else(|e| panic!("{format:?}/{level:?}: compression failed: {e}"));
 
                 assert_eq!(
                     reader_for(*format)
                         .read_entry(&archive_path, Path::new("src/file1.txt"), None)
-                        .unwrap_or_else(|e| panic!("{format:?}/{level:?}: 読み戻せない: {e}")),
+                        .unwrap_or_else(|e| panic!("{format:?}/{level:?}: cannot read back: {e}")),
                     b"Content 1",
                 );
             }
         }
     }
 
-    /// 進捗通知の契約（開始 → 完了の 2 回）は形式を問わず同じ。ZIP だけで確かめると、
-    /// 新しい形式の書き出しが通知を飛ばしていても気付けない。
+    /// The progress notification contract (two calls, start → completion) is the same regardless
+    /// of the format. Checking with ZIP alone would not notice if the writing of a new format
+    /// skipped the notification.
     #[test]
     fn compress_reports_the_same_progress_contract_for_every_format() {
         let content = b"Hello, progress!";
@@ -4075,23 +4359,23 @@ mod tests {
             assert_eq!(
                 events.len(),
                 2,
-                "{format:?}: コールバックは開始と完了の2回呼ばれる"
+                "{format:?}: the callback is called twice, at the start and at completion"
             );
             assert_eq!(
                 events[0],
                 (file_size, 0),
-                "{format:?}: 開始時は processed_bytes=0"
+                "{format:?}: at the start, processed_bytes=0"
             );
             assert_eq!(
                 events[1],
                 (file_size, file_size),
-                "{format:?}: 完了時は processed_bytes=file_size"
+                "{format:?}: at completion, processed_bytes=file_size"
             );
         }
     }
 
-    /// キャンセル済みのトークンを渡したら、どの形式でも 1 件も書かずに
-    /// `OperationCancelled` で戻る。
+    /// Passing an already-canceled token returns `OperationCancelled` for any format, without
+    /// writing a single item.
     #[test]
     fn compress_honors_cancellation_for_every_format() {
         for format in ArchiveFormat::ALL {
@@ -4110,15 +4394,15 @@ mod tests {
                 None,
                 Some(&token),
             )
-            .expect_err("キャンセル済みなら Err になるべき");
+            .expect_err("an already-canceled operation should be Err");
 
             assert!(
                 matches!(err, AppError::OperationCancelled),
-                "{format:?}: OperationCancelled 以外で戻った: {err}"
+                "{format:?}: returned something other than OperationCancelled: {err}"
             );
             assert!(
                 !archive_path.exists(),
-                "{format:?}: 走査段階で打ち切られるので書庫ファイルは作られない"
+                "{format:?}: it is cut off at the walking stage, so the archive file is not created"
             );
         }
     }
@@ -4162,11 +4446,15 @@ mod tests {
         .expect("extract failed");
 
         let events = events.into_inner().unwrap();
-        assert_eq!(events.len(), 1, "コールバックは展開後に1回呼ばれる");
+        assert_eq!(
+            events.len(),
+            1,
+            "the callback is called once after extraction"
+        );
         assert_eq!(
             events[0],
             (file_size, file_size),
-            "展開後は total_bytes=processed_bytes=file_size"
+            "after extraction, total_bytes=processed_bytes=file_size"
         );
     }
 
@@ -4203,13 +4491,14 @@ mod tests {
         );
     }
 
-    // ── 暗号化書庫（#1397）────────────────────────────────────────────────
+    // ── Encrypted archives (#1397) ────────────────────────────────────────────
 
-    /// 尋ねられた回数と `retry` を記録し、用意した答えを順に返す調達先。
+    /// A source that records how many times it was asked and the `retry` flag, and returns the
+    /// prepared answers in order.
     ///
-    /// **`accept` の記録まで持つ**のは、「通った鍵しか覚えない」という契約が
-    /// [`with_archive_password`] 側にあるため。呼ばれた／呼ばれなかったを見ないと、
-    /// 打ち間違いを覚えてしまう実装でも緑になる。
+    /// **It also keeps the record of `accept`** because the contract "only a key that worked is
+    /// remembered" lives on the [`with_archive_password`] side. Without looking at whether it was
+    /// called or not, an implementation that remembers a typo would also stay green.
     struct RecordingPasswordSource {
         asked: std::sync::Mutex<Vec<bool>>,
         accepted: std::sync::Mutex<Vec<String>>,
@@ -4221,7 +4510,7 @@ mod tests {
             Self {
                 asked: std::sync::Mutex::new(Vec::new()),
                 accepted: std::sync::Mutex::new(Vec::new()),
-                // 先頭から取り出すので逆順に積む。
+                // They are taken from the front, so they are stacked in reverse order.
                 answers: std::sync::Mutex::new(
                     answers
                         .iter()
@@ -4252,7 +4541,7 @@ mod tests {
         }
     }
 
-    /// `secret.txt` 1 件を AES-256 で暗号化した ZIP を作る。
+    /// Creates a ZIP in which the single entry `secret.txt` is encrypted with AES-256.
     fn make_encrypted_zip(path: &Path, password: &str) {
         let file = File::create(path).unwrap();
         let mut writer = zip::ZipWriter::new(file);
@@ -4262,19 +4551,20 @@ mod tests {
         writer.write_all(b"Top Secret").unwrap();
         writer.finish().unwrap();
 
-        // 前提の確認: 実際に暗号化フラグが立っていること（立っていなければ何も試していない）。
+        // Confirm the premise: the encryption flag is really set (if not, nothing is being tested).
         let mut archive = zip::ZipArchive::new(File::open(path).unwrap()).unwrap();
         assert!(
             archive.by_index_raw(0).unwrap().encrypted(),
-            "暗号化されていない ZIP を材料にしている"
+            "the material is a ZIP that is not encrypted"
         );
     }
 
-    /// `secret.txt` 1 件を AES-256 で暗号化した 7z を作る。
+    /// Creates a 7z in which the single entry `secret.txt` is encrypted with AES-256.
     ///
-    /// `encrypt_header` が真ならヘッダーごと暗号化する（7-Zip の `-mhe=on` 相当。
-    /// `sevenz-rust2` の既定）。偽にすると**一覧は鍵なしで出るが中身は読めない**書庫になり、
-    /// `sevenz_is_encrypted` の判定が要る側の材料になる。
+    /// If `encrypt_header` is true, the header is encrypted along with it (equivalent to 7-Zip's
+    /// `-mhe=on`; the default of `sevenz-rust2`). If false, it becomes an archive whose **listing
+    /// appears without a key but whose content cannot be read**, which is the material for the
+    /// side where the decision of `sevenz_is_encrypted` is needed.
     fn make_encrypted_7z(path: &Path, password: &str, encrypt_header: bool) {
         use sevenz_rust2::encoder_options::AesEncoderOptions;
         use sevenz_rust2::{ArchiveWriter, EncoderMethod, Password};
@@ -4297,24 +4587,29 @@ mod tests {
         writer.finish().unwrap();
         fs::remove_file(&source).unwrap();
 
-        // 前提の確認: 狙った形になっているか（ヘッダー暗号化なら鍵なしでは開けない）。
+        // Confirm the premise: is it the intended shape (with header encryption, it cannot be
+        // opened without a key).
         let opened = sevenz_rust2::ArchiveReader::open(path, Password::empty());
         assert_eq!(
             opened.is_err(),
             encrypt_header,
-            "ヘッダー暗号化の有無が狙いと違う（材料が試したい形になっていない）"
+            "whether the header is encrypted differs from the intent (the material is not in the shape we want to test)"
         );
     }
 
-    /// 材料の作り分け（ZIP / ヘッダー暗号化 7z / 中身だけ暗号化した 7z）。
+    /// The set of material makers (a ZIP / a 7z with header encryption / a 7z with only its content
+    /// encrypted).
     ///
-    /// 3 つ目を入れているのは、**開いた時点では鍵の要否が分からない**唯一の形だから。
-    /// `sevenz_is_encrypted` の判定を外すと、ここだけが赤くなる。
+    /// The third is included because it is **the only form where whether a key is needed cannot
+    /// be known at the time of opening**. Removing the decision of `sevenz_is_encrypted` turns only
+    /// this one red.
     ///
-    /// 返すのは `(表示名, 拡張子, 作る手続き)`。**表示名を拡張子と分けて持つ**のは、
-    /// 7z が 2 件あって拡張子だけでは区別できないため（#1691）。失敗メッセージに
-    /// 拡張子しか載っていないと、落ちた 1 件がどちらの 7z か特定できず、原因の切り分けが
-    /// そこで止まる（実際に #1691 の起票時点では特定できていなかった）。
+    /// What is returned is `(display name, extension, the procedure that creates it)`. **The
+    /// display name is kept separately from the extension** because there are two 7z entries and
+    /// the extension alone cannot tell them apart (#1691). If only the extension were in the
+    /// failure message, it could not be determined which 7z the failing one was, and the isolation
+    /// of the cause would stop there (indeed, at the time #1691 was filed it could not be
+    /// determined).
     #[allow(clippy::type_complexity)]
     fn encrypted_archive_makers() -> Vec<(&'static str, &'static str, Box<dyn Fn(&Path, &str)>)> {
         vec![
@@ -4324,19 +4619,20 @@ mod tests {
                 Box::new(|p: &Path, pw: &str| make_encrypted_zip(p, pw)),
             ),
             (
-                "7z(ヘッダー暗号化)",
+                "7z (encrypted header)",
                 "7z",
                 Box::new(|p: &Path, pw: &str| make_encrypted_7z(p, pw, true)),
             ),
             (
-                "7z(ヘッダー平文)",
+                "7z (plaintext header)",
                 "7z",
                 Box::new(|p: &Path, pw: &str| make_encrypted_7z(p, pw, false)),
             ),
         ]
     }
 
-    /// 暗号化書庫を作って展開する。戻り値は `(結果, 調達先, 展開先)`。
+    /// Creates an encrypted archive and extracts it. The return value is `(result, source,
+    /// destination)`.
     fn extract_encrypted(
         make: impl FnOnce(&Path),
         extension: &str,
@@ -4361,16 +4657,19 @@ mod tests {
         (result, source, dest)
     }
 
-    /// 鍵 `hunter2` で `secret.txt`（`Top Secret`）を収めた、**ヘッダーが平文の 7z**（#1691）。
+    /// A **7z with a plaintext header** holding `secret.txt` (`Top Secret`) under the key `hunter2`
+    /// (#1691).
     ///
-    /// ただの材料ではない。**誤鍵 `wrong` で復号すると先頭 1 バイトが `0x00` になる**という
-    /// 性質を満たすものを総当たりで選んである。LZMA2 はその `0x00` をストリーム終端マーカーと
-    /// 読むので、誤鍵なのに**エラーを出さず 0 バイトで正常終了**する。CRC は「予定のバイト数を
-    /// 読み切った」ときにしか照合されないため、ここも素通りする。
+    /// This is not mere material. It was chosen by brute force to satisfy the property that
+    /// **decrypting with the wrong key `wrong` makes the first byte `0x00`**. LZMA2 reads that
+    /// `0x00` as the stream end marker, so even with a wrong key it **ends normally with 0 bytes
+    /// without raising an error**. The CRC is checked only when "the planned number of bytes was
+    /// read in full", so it is slipped past here too.
     ///
-    /// この性質は salt と IV に依存するので、書庫を作り直すと 1/256 でしか再現しない
-    /// （実測でも 129 回目で当たった）。**作る材料では門番にならない**ので、当たりを引いた
-    /// 1 本をそのまま焼き込んで決定論的に突く。バイト列を差し替えてはいけない。
+    /// This property depends on the salt and the IV, so recreating the archive reproduces it only
+    /// with probability 1/256 (in the measurement it hit on the 129th try). **Material that is
+    /// created on the spot cannot serve as a gatekeeper**, so the one that hit is baked in as it is
+    /// and used to probe deterministically. The byte string must not be replaced.
     const EARLY_EOF_7Z: &[u8] = &[
         0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c, 0x00, 0x04, 0x82, 0xdf, 0x5d, 0x70, 0x10, 0x00, 0x00,
         0x00, 0x00, 0x00, 0x00, 0x00, 0x8f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xfc, 0x05,
@@ -4387,26 +4686,29 @@ mod tests {
         0x00, 0x83, 0xaa, 0x21, 0x34, 0xbb, 0x2c, 0xdd, 0x01, 0x00, 0x00,
     ];
 
-    /// [`EARLY_EOF_7Z`] を展開先つきで置く。戻り値は `(書庫のパス, 展開先)`。
+    /// Places [`EARLY_EOF_7Z`] together with a destination. The return value is `(archive path,
+    /// destination)`.
     fn place_early_eof_7z(temp: &Path) -> (PathBuf, PathBuf) {
         let archive_path = temp.join("secret.7z");
         fs::write(&archive_path, EARLY_EOF_7Z).unwrap();
         let dest = temp.join("dest");
         fs::create_dir_all(&dest).unwrap();
 
-        // 材料の確認: 狙った性質（ヘッダーが平文 ＝ 誤鍵でも開ける）を持っているか。
+        // Confirm the material: does it have the intended property (the header is plaintext = it
+        // can be opened even with a wrong key).
         assert!(
             sevenz_rust2::ArchiveReader::open(&archive_path, sevenz_rust2::Password::empty())
                 .is_ok(),
-            "ヘッダーが平文でない材料になっている（誤鍵は open で弾かれてしまう）"
+            "the material does not have a plaintext header (a wrong key would be rejected at open)"
         );
 
-        // **肝心の性質まで確認する。** 誤鍵 `wrong` で読むと「エラー無しで 0 バイト」に
-        // なることがこの材料の存在意義で、ここが崩れるとテストは緑のまま何も守らなくなる
-        // （復号器の更新でストリーム終端の解釈が変われば起こりうる）。
+        // **Confirm even the essential property.** That reading with the wrong key `wrong` gives
+        // "0 bytes without an error" is the reason this material exists, and if it breaks, the test
+        // stays green while protecting nothing (this can happen if an update of the decoder changes
+        // the interpretation of the stream end).
         let mut reader =
             sevenz_rust2::ArchiveReader::open(&archive_path, sevenz_rust2::Password::new("wrong"))
-                .expect("ヘッダーが平文なので誤鍵でも開けるはず");
+                .expect("the header is plaintext, so it should open even with a wrong key");
         let mut drained = 0u64;
         let mut errored = false;
         let walked = reader.for_each_entries(
@@ -4427,21 +4729,23 @@ mod tests {
         );
         assert!(
             walked.is_ok() && !errored && drained == 0,
-            "誤鍵が「エラー無しで 0 バイト」に化ける材料でなくなっている \
-             (walked_ok={} errored={errored} drained={drained})。\
-             この性質は 1/256 でしか作れないので、バイト列を作り直して差し替えてはいけない",
+            "the material no longer turns a wrong key into \"0 bytes without an error\" \
+             (walked_ok={} errored={errored} drained={drained}). \
+             This property can be produced only with probability 1/256, so the byte string must not be recreated and replaced",
             walked.is_ok()
         );
 
         (archive_path, dest)
     }
 
-    /// **誤った鍵の復号結果が「即 EOF」に化けても、通ったことにしない**（#1691）。
+    /// **Even if the decryption result of a wrong key turns into an "immediate EOF", it is not
+    /// treated as having passed** (#1691).
     ///
-    /// [`EARLY_EOF_7Z`] は誤鍵 `wrong` でエラーを出さずに 0 バイトで読み終わる。検証を
-    /// 「エラーが出なかったか」で判定していると、**誤った鍵がそのまま通り、空ファイルを
-    /// 書き出して成功で返り、しかもその鍵を「通った鍵」として覚える**。読めた量を申告サイズと
-    /// 突き合わせて初めて誤鍵と分かる。
+    /// [`EARLY_EOF_7Z`] finishes reading with 0 bytes and no error under the wrong key `wrong`. If
+    /// the verification decides by "did no error occur", **the wrong key simply passes, an empty
+    /// file is written and success is returned, and that key is even remembered as "a key that
+    /// worked"**. Only by comparing the amount read with the declared size does it turn out to be a
+    /// wrong key.
     #[test]
     fn a_wrong_password_that_decodes_to_an_early_eof_is_asked_again() {
         let temp = tempfile::tempdir().unwrap();
@@ -4457,31 +4761,33 @@ mod tests {
             None,
             None,
         )
-        .unwrap_or_else(|e| panic!("2 回目で通るはず: {e}"));
+        .unwrap_or_else(|e| panic!("should pass on the second attempt: {e}"));
 
         assert_eq!(
             fs::read_to_string(dest.join("secret.txt")).unwrap(),
             "Top Secret",
-            "誤鍵が通ってしまい、空ファイルのまま成功で返っている"
+            "the wrong key passed, and success was returned with an empty file"
         );
         assert_eq!(
             source.asked(),
             vec![false, true],
-            "誤鍵が拒否されず、尋ね直しに来ていない"
+            "the wrong key was not rejected, and we did not come to ask again"
         );
         assert_eq!(
             source.accepted(),
             vec!["hunter2".to_string()],
-            "通らなかった鍵を覚えている"
+            "a key that did not work was remembered"
         );
     }
 
-    /// **誤った鍵しか出せない経路では、空ファイルを残さずに終わる**（#1691）。
+    /// **On a route that can only supply a wrong key, it ends without leaving an empty file**
+    /// (#1691).
     ///
-    /// [`a_wrong_password_that_decodes_to_an_early_eof_is_asked_again`] と対にする。あちらは
-    /// 「尋ね直しに来るか」、こちらは「**展開先に何も残さないか**」を見る。誤鍵が通る実装では
-    /// どちらも破れるが、直し方を片方だけにすると（例えば尋ね直しはするが書き出しは残る）
-    /// もう片方が守れない。
+    /// It is paired with [`a_wrong_password_that_decodes_to_an_early_eof_is_asked_again`]. That one
+    /// checks "do we come to ask again", and this one checks "**is nothing left at the
+    /// destination**". An implementation where the wrong key passes breaks both, but if the fix
+    /// were made for only one of them (e.g. it asks again but the write remains), the other would
+    /// not be protected.
     #[test]
     fn a_wrong_password_that_decodes_to_an_early_eof_writes_nothing() {
         let temp = tempfile::tempdir().unwrap();
@@ -4500,24 +4806,25 @@ mod tests {
 
         assert!(
             matches!(result, Err(AppError::ArchivePasswordRequired(_))),
-            "誤鍵で展開できてしまった: {result:?}"
+            "extraction succeeded with a wrong key: {result:?}"
         );
         assert!(
             extracted_relative_paths(&dest).is_empty(),
-            "誤った鍵なのに展開先へ何か書かれた"
+            "something was written to the destination although the key was wrong"
         );
         assert!(
             source.accepted().is_empty(),
-            "通らなかった鍵を覚えている: {:?}",
+            "a key that did not work was remembered: {:?}",
             source.accepted()
         );
     }
 
-    /// **申告より短い本体は「展開できた」にしない**（#1691）。
+    /// **A body shorter than declared is not counted as "extracted"** (#1691).
     ///
-    /// [`drain_for_verification`] 側の照合をすり抜けた失敗の最後の砦。形式ごとの復号器は
-    /// 壊れたストリームを正常な終端と読み違えることがあるので、**書き出しの合流点**で
-    /// 「申告どおり書けたか」を数える。ここが無いと、短く終わった展開が無言で通る。
+    /// The last line of defense for a failure that slipped past the check on the
+    /// [`drain_for_verification`] side. A per-format decoder can misread a broken stream as a
+    /// normal end, so **the merge point of writing** counts "was it written as declared". Without
+    /// this, an extraction that ended short would pass silently.
     #[test]
     fn an_entry_that_ends_before_its_declared_size_fails() {
         let temp = tempfile::tempdir().unwrap();
@@ -4525,8 +4832,8 @@ mod tests {
         fs::create_dir_all(&dest).unwrap();
         let src = temp.path().join("broken.7z");
 
-        // 足場は production と同じ生成関数を通す（`ExtractContext` を手で組むと、
-        // 書庫名の載せ方がずれても気付けない）。
+        // The scaffolding goes through the same construction function as production (building an
+        // `ExtractContext` by hand would not notice if the way the archive name is carried drifts).
         let req = ExtractRequest {
             src: &src,
             dest: &dest,
@@ -4548,13 +4855,14 @@ mod tests {
             10,
             EntryBody::File(&mut body),
         )
-        .expect_err("申告 10 バイトに対して 5 バイトしか無いのに成功した");
+        .expect_err("succeeded although there are only 5 bytes against a declared 10");
         assert!(
             matches!(&err, AppError::ArchiveIntegrityFailed(name) if name == "broken.7z"),
-            "書庫名つきの整合性エラーで落ちていない: {err:?}"
+            "did not fail with an integrity error carrying the archive name: {err:?}"
         );
 
-        // 申告どおりなら通ることも見る（照合を「常に失敗」にしても緑にならないように）。
+        // Also check that it passes when it is as declared (so that making the check "always fail"
+        // does not stay green).
         let mut body = &b"0123456789"[..];
         extract_entry(
             &ctx,
@@ -4563,11 +4871,11 @@ mod tests {
             10,
             EntryBody::File(&mut body),
         )
-        .expect("申告どおりの本体まで弾いている");
+        .expect("rejects even a body that is as declared");
     }
 
-    /// 読み取りが途中で失敗する `Read`。3 回だけ 1024 バイトずつ返し、4 回目で
-    /// os error 59（NAS 越しの書庫で実測した種別）を返す。
+    /// A `Read` whose reading fails midway. It returns 1024 bytes three times, and returns os error
+    /// 59 (the kind measured with an archive over a NAS) on the fourth.
     struct FailAfterReads {
         reads: usize,
     }
@@ -4585,9 +4893,10 @@ mod tests {
         }
     }
 
-    /// **書きかけの削除も一過性のネットワークエラーでやり直す**（#2074 実機検証）。
-    /// 展開先が NAS だと、書き出しを落とした瞬断が直後の `remove_file` にも掛かる。
-    /// 1 回で諦めると途中切れが残る（実機で `f23.bin` = 458752 バイトが残った）。
+    /// **The deletion of a half-written file is also retried on a transient network error** (the
+    /// in-app verification of #2074). When the destination is a NAS, the momentary outage that
+    /// broke the write hits the `remove_file` right after as well. Giving up after one try leaves a
+    /// truncated file (on a real machine, `f23.bin` = 458752 bytes remained).
     #[test]
     fn discarding_partial_output_retries_a_transient_network_error() {
         use windows::Win32::Foundation::ERROR_UNEXP_NET_ERR;
@@ -4604,11 +4913,12 @@ mod tests {
         });
         assert_eq!(
             calls, 3,
-            "2 回の瞬断のあと 3 回目で消えるまでやり直していない"
+            "did not retry until it was deleted on the third attempt after two momentary outages"
         );
     }
 
-    /// やり直しは 3 回まで。消せなければ警告に留めて戻る（元の失敗を上書きしない）。
+    /// Retries stop at 3. If it cannot be deleted, it stays a warning and returns (the original
+    /// failure is not overwritten).
     #[test]
     fn discarding_partial_output_gives_up_after_three_retries() {
         use windows::Win32::Foundation::ERROR_UNEXP_NET_ERR;
@@ -4619,10 +4929,10 @@ mod tests {
                 ERROR_UNEXP_NET_ERR.0 as i32,
             ))
         });
-        assert_eq!(calls, 4, "初回 + やり直し 3 回で止まっていない");
+        assert_eq!(calls, 4, "did not stop at the first attempt + 3 retries");
     }
 
-    /// ネットワークの瞬断でない失敗（無い・権限が無い）はやり直さない。
+    /// A failure that is not a network outage (absent, no permission) is not retried.
     #[test]
     fn discarding_partial_output_does_not_retry_a_non_network_error() {
         let mut calls = 0u32;
@@ -4633,10 +4943,10 @@ mod tests {
         assert_eq!(calls, 1);
     }
 
-    /// **読み取りが途中で失敗したら、書きかけの出力を消す**（#2074）。
+    /// **If reading fails midway, the half-written output is deleted** (#2074).
     ///
-    /// #868 の分割・結合と同じ規約——途中で終わった出力は見た目が完全なファイルと
-    /// 区別できないので、残さない。
+    /// The same convention as the split / join of #868 — an output that ended midway cannot be told
+    /// apart from a complete file by its appearance, so it is not left.
     #[test]
     fn extract_entry_removes_the_partial_output_when_the_read_fails_midway() {
         let temp = tempfile::tempdir().unwrap();
@@ -4665,19 +4975,20 @@ mod tests {
             4096,
             EntryBody::File(&mut reader),
         )
-        .expect_err("read の失敗なのに成功した");
+        .expect_err("succeeded although the read failed");
         assert!(
             matches!(&err, AppError::Io(e) if e.raw_os_error() == Some(59)),
-            "os error 59 のまま伝わっていない: {err:?}"
+            "was not propagated as os error 59: {err:?}"
         );
         assert!(
             !dest.join("a.bin").exists(),
-            "読み取り失敗なのに書きかけの出力が残っている"
+            "the half-written output remains although the read failed"
         );
-        assert_eq!(processed, 0, "失敗したのに件数が進んでいる");
+        assert_eq!(processed, 0, "the count advanced although it failed");
     }
 
-    /// 指定した長さだけ読める `Read`。申告サイズより短く終わる状況を作る。
+    /// A `Read` that can read only the specified length. It creates the situation of ending
+    /// shorter than the declared size.
     struct ShortRead {
         remaining: usize,
     }
@@ -4694,11 +5005,13 @@ mod tests {
         }
     }
 
-    /// **申告より早く終わる本体（`Ok(0)`）でも、書きかけの出力を消す**（#2074）。
+    /// **Even for a body that ends earlier than declared (`Ok(0)`), the half-written output is
+    /// deleted** (#2074).
     ///
-    /// [`an_entry_that_ends_before_its_declared_size_fails`] は失敗そのものを見ている。
-    /// こちらは失敗のあとに残骸が残らないことを見る。対照として、申告どおりなら
-    /// 出力が残ることも確かめる（照合を「常に失敗」にしても緑にならないように）。
+    /// [`an_entry_that_ends_before_its_declared_size_fails`] looks at the failure itself. This one
+    /// checks that no remains are left after the failure. As a contrast, it also confirms that the
+    /// output remains when it is as declared (so that making the check "always fail" does not stay
+    /// green).
     #[test]
     fn extract_entry_removes_the_partial_output_when_the_entry_ends_short() {
         let temp = tempfile::tempdir().unwrap();
@@ -4727,17 +5040,17 @@ mod tests {
             4096,
             EntryBody::File(&mut reader),
         )
-        .expect_err("申告 4096 バイトに対して 1024 バイトしか無いのに成功した");
+        .expect_err("succeeded although there are only 1024 bytes against a declared 4096");
         assert!(
             matches!(&err, AppError::ArchiveIntegrityFailed(_)),
-            "整合性エラーで落ちていない: {err:?}"
+            "did not fail with an integrity error: {err:?}"
         );
         assert!(
             !dest.join("a.bin").exists(),
-            "早く終わった本体なのに書きかけの出力が残っている"
+            "the half-written output remains although the body ended early"
         );
 
-        // 対照: 申告どおりなら出力が残る。
+        // Contrast: the output remains when it is as declared.
         let mut reader = ShortRead { remaining: 1024 };
         extract_entry(
             &ctx,
@@ -4746,20 +5059,21 @@ mod tests {
             1024,
             EntryBody::File(&mut reader),
         )
-        .expect("申告どおりの本体まで弾いている");
+        .expect("rejects even a body that is as declared");
         assert_eq!(
             fs::metadata(dest.join("b.bin")).unwrap().len(),
             1024,
-            "申告どおりの本体が書き出されていない"
+            "the body as declared was not written"
         );
-        assert_eq!(processed, 1, "成功した件数が進んでいない");
+        assert_eq!(processed, 1, "the count of successes did not advance");
     }
 
-    /// **エントリの途中でキャンセルしたら、書きかけの出力を消す**（#2074）。
+    /// **If canceled midway through an entry, the half-written output is deleted** (#2074).
     ///
-    /// [`CancelAfterFirstRead`] は 1 回目の `read` の直後にキャンセル token を立てる
-    /// 決定的なモック（検証側のテストで使っているものをそのまま流用する）。`write_entry`
-    /// はチャンクごとにキャンセルを見るので、2 回目の `read` の手前で止まるはずである。
+    /// [`CancelAfterFirstRead`] is a deterministic mock that sets the cancellation token right
+    /// after the first `read` (reused as it is from the tests on the verification side).
+    /// `write_entry` checks for cancellation per chunk, so it should stop before the second
+    /// `read`.
     #[test]
     fn extract_entry_returns_cancelled_and_leaves_nothing_when_cancelled_mid_entry() {
         let temp = tempfile::tempdir().unwrap();
@@ -4793,19 +5107,20 @@ mod tests {
             size,
             EntryBody::File(&mut reader),
         )
-        .expect_err("キャンセルしたのに成功した");
+        .expect_err("succeeded although it was canceled");
         assert!(
             matches!(err, AppError::OperationCancelled),
-            "キャンセルとして返っていない: {err:?}"
+            "was not returned as a cancellation: {err:?}"
         );
         assert!(
             !dest.join("a.bin").exists(),
-            "キャンセルしたのに書きかけの出力が残っている"
+            "the half-written output remains although it was canceled"
         );
     }
 
-    /// `read` の直後にキャンセルが立ち、続けて `read` 自体もエラーを返す `Read`。
-    /// 「読み取りの失敗」と「キャンセル」が同時に起きたときの優先順位を見る。
+    /// A `Read` where cancellation is set right after a `read`, and then the `read` itself also
+    /// returns an error. It checks the priority when a "read failure" and a "cancellation" occur at
+    /// the same time.
     struct CancelThenFail<'a> {
         token: &'a std::sync::atomic::AtomicBool,
         reads: usize,
@@ -4825,10 +5140,11 @@ mod tests {
         }
     }
 
-    /// **キャンセルした直後の読み取り失敗は、I/O エラーでなくキャンセルとして返す**（#2074）。
+    /// **A read failure right after cancellation is returned as a cancellation, not an I/O
+    /// error** (#2074).
     ///
-    /// 止めた利用者に「入出力エラー」のモーダルが出ないように、`read` が失敗した後も
-    /// キャンセルを確かめてから `AppError` を選ぶ。
+    /// So that the user who stopped the operation does not see an "I/O error" modal, the
+    /// cancellation is checked even after `read` fails, and only then is the `AppError` chosen.
     #[test]
     fn extract_entry_treats_a_read_failure_after_cancellation_as_cancelled() {
         let temp = tempfile::tempdir().unwrap();
@@ -4861,16 +5177,19 @@ mod tests {
             8192,
             EntryBody::File(&mut reader),
         )
-        .expect_err("失敗したのに成功した");
+        .expect_err("succeeded although it failed");
         assert!(
             matches!(err, AppError::OperationCancelled),
-            "Io ではなくキャンセルとして返るべき: {err:?}"
+            "should be returned as a cancellation, not Io: {err:?}"
         );
-        assert!(!dest.join("a.bin").exists(), "書きかけの出力が残っている");
+        assert!(
+            !dest.join("a.bin").exists(),
+            "the half-written output remains"
+        );
     }
 
-    /// 書き口のモック（#2081）。`write` でキャンセル token を立ててから os error 59 を返す
-    /// ——「書き出しの失敗」と「キャンセル」が同時に起きた形。
+    /// A mock of the writer (#2081). `write` sets the cancellation token and then returns os error
+    /// 59 — the shape where a "write failure" and a "cancellation" occur at the same time.
     struct CancelThenFailOutput<'a> {
         token: &'a std::sync::atomic::AtomicBool,
     }
@@ -4919,15 +5238,17 @@ mod tests {
             Ok(CancelThenFailOutput { token: self.token })
         }
         fn reopen(&mut self) -> std::io::Result<Self::Output> {
-            panic!("キャンセル済みなので開き直してはいけない");
+            panic!("it is already canceled, so it must not be reopened");
         }
     }
 
-    /// **キャンセルした直後の書き出し失敗も、I/O エラーでなくキャンセルとして返す**（#2081）。
+    /// **A write failure right after cancellation is also returned as a cancellation, not an I/O
+    /// error** (#2081).
     ///
-    /// 書き口（`ExtractOutput`）は token が立つと再開せずに失敗を返す。読み取りの失敗
-    /// （[`extract_entry_treats_a_read_failure_after_cancellation_as_cancelled`]）と同じく、
-    /// `write` が失敗した後もキャンセルを確かめてから `AppError` を選ぶ。
+    /// The writer (`ExtractOutput`) returns the failure without resuming once the token is set. As
+    /// with a read failure
+    /// ([`extract_entry_treats_a_read_failure_after_cancellation_as_cancelled`]), the cancellation
+    /// is checked even after `write` fails, and only then is the `AppError` chosen.
     #[test]
     fn write_entry_treats_a_write_failure_after_cancellation_as_cancelled() {
         let token = std::sync::atomic::AtomicBool::new(false);
@@ -4938,21 +5259,23 @@ mod tests {
             Some(&token),
         )
         .unwrap();
-        // 書き口の窓（256 KiB）をちょうど満たし、`finish` ではなく `write` の中で失敗させる。
+        // Fill exactly the writer's window (256 KiB), so that it fails inside `write` rather than
+        // in `finish`.
         let mut reader = ShortRead {
             remaining: 256 * 1024,
         };
 
-        let err =
-            write_entry(&mut reader, &mut out, Some(&token)).expect_err("失敗したのに成功した");
+        let err = write_entry(&mut reader, &mut out, Some(&token))
+            .expect_err("succeeded although it failed");
         assert!(
             matches!(err, AppError::OperationCancelled),
-            "Io ではなくキャンセルとして返るべき: {err:?}"
+            "should be returned as a cancellation, not Io: {err:?}"
         );
     }
 
-    /// 展開先側の失敗も**キャンセルが先**（#2081 セルフレビュー medium）。token が立って
-    /// いれば `OperationCancelled`、でなければ元の I/O エラーがそのまま（種別を保って）返る。
+    /// A failure on the destination side also puts **the cancellation first** (#2081 self-review
+    /// medium). If the token is set, it is `OperationCancelled`; otherwise the original I/O error
+    /// is returned as it is (preserving its kind).
     #[test]
     fn cancelled_or_io_prefers_cancellation_over_the_io_error() {
         let token = std::sync::atomic::AtomicBool::new(true);
@@ -4967,8 +5290,9 @@ mod tests {
         );
     }
 
-    /// 境界の畳み（#2126）は I/O 以外の失敗にも掛かる——復号器が包み直した失敗
-    /// （`ArchiveError`）も、token が立っていればキャンセル。立っていなければそのまま。
+    /// The fold at the boundary (#2126) applies to failures other than I/O too — a failure the
+    /// decoder re-wrapped (`ArchiveError`) is also a cancellation if the token is set. If it is not
+    /// set, it stays as it is.
     #[test]
     fn cancelled_or_prefers_cancellation_over_any_error() {
         let token = std::sync::atomic::AtomicBool::new(true);
@@ -4983,13 +5307,16 @@ mod tests {
         assert!(matches!(err, AppError::ArchiveError(_)), "{err:?}");
     }
 
-    /// **圧縮元を開けなかった失敗も、取り消した後ならキャンセルとして返す**（#2126）。
+    /// **A failure to open the source is also returned as a cancellation if it happens after
+    /// canceling** (#2126).
     ///
-    /// 圧縮元の読み口（`ArchiveSource`）は token が立つと再開せずに失敗を返すが、圧縮側の
-    /// 読み取りは `map_err(AppError::Io)` で素通しだった。瞬断は作れないので、テストが元ファイルを
-    /// 共有なしで握って `open` を `ERROR_SHARING_VIOLATION`(32) で落とし、進捗コールバックの
-    /// 初回（`with_file_progress` が `open` の直前に呼ぶ）で token を立てる。走査の
-    /// `check_cancellation` はその前に済んでいるので、境界の畳みが無ければ `Io(32)` のまま出る。
+    /// The source reader (`ArchiveSource`) returns the failure without resuming once the token is
+    /// set, but the reading on the compression side passed through with `map_err(AppError::Io)`. A
+    /// momentary outage cannot be created, so the test holds the source file with no sharing to
+    /// make `open` fail with `ERROR_SHARING_VIOLATION` (32), and sets the token at the first call
+    /// of the progress callback (which `with_file_progress` calls right before `open`). The walk's
+    /// `check_cancellation` has already finished before that, so without the fold at the boundary
+    /// it would come out as `Io(32)`.
     #[test]
     fn compress_items_reports_a_source_failure_after_cancellation_as_cancelled() {
         use std::os::windows::fs::OpenOptionsExt;
@@ -5014,13 +5341,13 @@ mod tests {
             Some(&set_token),
             Some(&token),
         )
-        .expect_err("握られた元ファイルは開けない");
+        .expect_err("a source file held by someone else cannot be opened");
         assert!(
             matches!(err, AppError::OperationCancelled),
-            "Io ではなくキャンセルとして返るべき: {err:?}"
+            "should be returned as a cancellation, not Io: {err:?}"
         );
 
-        // 対照: 取り消していなければ開けなかった失敗がそのまま出る。
+        // Contrast: if it was not canceled, the failure to open comes out as it is.
         let err = compress_items(
             std::slice::from_ref(&src),
             &archive_path,
@@ -5029,16 +5356,16 @@ mod tests {
             None,
             None,
         )
-        .expect_err("握られた元ファイルは開けない");
+        .expect_err("a source file held by someone else cannot be opened");
         assert!(
             matches!(&err, AppError::Io(e) if e.raw_os_error() == Some(32)),
             "{err:?}"
         );
     }
 
-    /// 読み取り専用の既存ファイルを宛先にした圧縮は、形式を問わず `WriteAccessDenied`（#2343）。
-    /// ZIP は `create_archive_file`、7z は `write_7z` がそれを通すこと（`ArchiveWriter::create` に
-    /// 戻すと生の `Io(5)` になる）。
+    /// Compression whose destination is an existing read-only file yields `WriteAccessDenied`
+    /// regardless of the format (#2343). ZIP goes through it via `create_archive_file` and 7z via
+    /// `write_7z` (reverting to `ArchiveWriter::create` would give a raw `Io(5)`).
     #[test]
     fn compress_to_a_read_only_dest_is_write_access_denied() {
         for (format, name) in [
@@ -5063,7 +5390,7 @@ mod tests {
                 None,
             );
 
-            // 後始末のため、表明の前に属性を戻す。
+            // For cleanup, restore the attribute before the assertion.
             let mut perms = fs::metadata(&dest).unwrap().permissions();
             #[allow(clippy::permissions_set_readonly_false)]
             perms.set_readonly(false);
@@ -5076,11 +5403,14 @@ mod tests {
         }
     }
 
-    /// **書庫を開く時点の失敗も、取り消した後ならキャンセルとして返す**（#2126）。
+    /// **A failure at the time of opening the archive is also returned as a cancellation if it
+    /// happens after canceling** (#2126).
     ///
-    /// 展開は本文の読み書き（`write_entry`）だけがキャンセルを先に見ていて、`ZipArchive::new`
-    /// （中央ディレクトリの読み取り）の失敗は復号器の分類のまま出ていた。`extract_items` から
-    /// そこまでに `check_cancellation` は無いので、立てた token で呼んで境界の畳みだけを測る。
+    /// In extraction, only the reading and writing of the body (`write_entry`) looked at
+    /// cancellation first, and a failure of `ZipArchive::new` (reading the central directory) came
+    /// out with the decoder's classification. There is no `check_cancellation` between
+    /// `extract_items` and that point, so it is called with the token already set to measure only
+    /// the fold at the boundary.
     #[test]
     fn extract_items_reports_an_open_failure_after_cancellation_as_cancelled() {
         let temp_dir = tempfile::tempdir().unwrap();
@@ -5098,20 +5428,21 @@ mod tests {
             None,
             Some(&token),
         )
-        .expect_err("壊れた書庫は開けない");
+        .expect_err("a broken archive cannot be opened");
         assert!(
             matches!(err, AppError::OperationCancelled),
-            "復号器の失敗ではなくキャンセルとして返るべき: {err:?}"
+            "should be returned as a cancellation, not as the decoder's failure: {err:?}"
         );
 
-        // 対照: 取り消していなければ「書庫が壊れている」がそのまま出る。
+        // Contrast: if it was not canceled, "the archive is broken" comes out as it is.
         let err = extract_with_defaults(&zip_path, &dest_dir, None, CP_UTF8, None, None, None)
-            .expect_err("壊れた書庫は開けない");
+            .expect_err("a broken archive cannot be opened");
         assert!(matches!(err, AppError::ArchiveError(_)), "{err:?}");
     }
 
-    /// `resolves_within_dest_with` を、存在確認と解決の失敗を差し込んで回す。
-    /// 戻り値は（結果, 存在確認の呼び出し数, 解決の呼び出し数）。
+    /// Runs `resolves_within_dest_with` with failures injected into the existence check and the
+    /// resolution. The return value is (result, number of existence-check calls, number of
+    /// resolution calls).
     fn resolve_with_failures(
         mode: OutputMode,
         exists_failures: &mut Vec<std::io::Error>,
@@ -5149,8 +5480,9 @@ mod tests {
         std::io::Error::from_raw_os_error(59)
     }
 
-    /// **展開先の存在確認・解決の瞬断は「外を指す」ではない**（#2081 セルフレビュー high）。
-    /// NAS 宛てならやり直して、通れば内側と判定する。
+    /// **A momentary outage in the existence check or resolution of the destination is not
+    /// "points outside"** (#2081 self-review high). For a NAS destination it retries, and if that
+    /// goes through, it is judged inside.
     #[test]
     fn resolves_within_dest_retries_transient_failures_for_network_destinations() {
         let (result, exists_calls, canonicalize_calls) = resolve_with_failures(
@@ -5160,14 +5492,15 @@ mod tests {
         );
         assert!(
             matches!(result, Ok(true)),
-            "やり直せば内側と判定できるはず: {result:?}"
+            "after retrying it should be judged inside: {result:?}"
         );
-        assert_eq!(exists_calls, 2, "存在確認をやり直していない");
-        assert_eq!(canonicalize_calls, 2, "解決をやり直していない");
+        assert_eq!(exists_calls, 2, "the existence check was not retried");
+        assert_eq!(canonicalize_calls, 2, "the resolution was not retried");
     }
 
-    /// やり直しても瞬断のままなら、飛ばす（`Ok(false)`＝そのエントリだけ無い出力で成功）
-    /// ではなく失敗で展開を止める。
+    /// If it is still a momentary outage after retrying, the extraction is stopped with a failure
+    /// instead of being skipped (`Ok(false)` = succeeding with an output that lacks only that
+    /// entry).
     #[test]
     fn resolves_within_dest_fails_instead_of_skipping_when_the_transient_failure_persists() {
         let (result, _, canonicalize_calls) = resolve_with_failures(
@@ -5175,16 +5508,16 @@ mod tests {
             &mut Vec::new(),
             &mut (0..8).map(|_| transient()).collect(),
         );
-        let err = result.expect_err("瞬断が続いたのに飛ばして成功にした");
+        let err = result.expect_err("skipped and succeeded although the outage continued");
         assert_eq!(err.raw_os_error(), Some(59));
         assert_eq!(
             canonicalize_calls, 4,
-            "初回 + やり直し 3 回で止まっていない"
+            "did not stop at the first attempt + 3 retries"
         );
     }
 
-    /// 一過性でない理由（無い・アクセス不可・dangling link）で解決できないものは今までどおり
-    /// 飛ばす。ローカル宛て（Cached）はやり直しもしない。
+    /// What cannot be resolved for a non-transient reason (absent, access denied, a dangling link)
+    /// is skipped as before. A local destination (Cached) does not retry either.
     #[test]
     fn resolves_within_dest_still_skips_an_unresolvable_path() {
         let not_found = || std::io::Error::from(std::io::ErrorKind::NotFound);
@@ -5203,12 +5536,13 @@ mod tests {
         );
         assert!(
             matches!(&result, Err(e) if e.raw_os_error() == Some(59)),
-            "Cached でも瞬断は飛ばす理由にならない: {result:?}"
+            "even with Cached, a momentary outage is not a reason to skip: {result:?}"
         );
-        assert_eq!(canonicalize_calls, 1, "Cached はやり直さない");
+        assert_eq!(canonicalize_calls, 1, "Cached does not retry");
     }
 
-    /// **正しい鍵を渡せば展開できる**（ZIP / 7z）。1 周目は鍵なしなので、尋ねられるのは 1 回。
+    /// **Giving the right key extracts it** (ZIP / 7z). The first round is without a key, so it is
+    /// asked just once.
     #[test]
     fn an_encrypted_archive_extracts_with_the_right_password() {
         for (label, extension, make) in encrypted_archive_makers() {
@@ -5220,28 +5554,30 @@ mod tests {
                 temp.path(),
             );
 
-            result.unwrap_or_else(|e| panic!("{label}: 展開に失敗: {e}"));
+            result.unwrap_or_else(|e| panic!("{label}: extraction failed: {e}"));
             assert_eq!(
                 fs::read_to_string(dest.join("secret.txt")).unwrap(),
                 "Top Secret",
-                "{label}: 中身が復号されていない"
+                "{label}: the content was not decrypted"
             );
             assert_eq!(
                 source.asked(),
                 vec![false],
-                "{label}: 尋ねるのは 1 回、しかも再入力ではない"
+                "{label}: asked once, and not as a re-entry"
             );
             assert_eq!(
                 source.accepted(),
                 vec!["hunter2".to_string()],
-                "{label}: 通った鍵が確定として伝わっていない"
+                "{label}: the key that worked was not conveyed as confirmed"
             );
         }
     }
 
-    /// **鍵を調達できない経路では、何も書き出さずに `ArchivePasswordRequired` で終わる。**
+    /// **On a route that cannot obtain a key, it ends with `ArchivePasswordRequired` without
+    /// writing anything.**
     ///
-    /// 「何も書き出さない」まで見るのは、途中で気付く実装だと再試行のたびに書き直しになるため。
+    /// "Writes nothing" is checked as well because an implementation that notices midway would
+    /// rewrite at every retry.
     #[test]
     fn an_encrypted_archive_without_a_source_writes_nothing() {
         for (label, extension, make) in encrypted_archive_makers() {
@@ -5252,21 +5588,22 @@ mod tests {
             fs::create_dir_all(&dest).unwrap();
 
             let err = extract_with_defaults(&archive_path, &dest, None, CP_UTF8, None, None, None)
-                .expect_err("鍵なしで展開できてしまった");
+                .expect_err("extraction succeeded without a key");
             assert!(
                 matches!(err, AppError::ArchivePasswordRequired(_)),
-                "{label}: ArchivePasswordRequired 以外で戻った: {err:?}"
+                "{label}: returned something other than ArchivePasswordRequired: {err:?}"
             );
             assert!(
                 extracted_relative_paths(&dest).is_empty(),
-                "{label}: 鍵が無いのに展開先へ何か書かれた"
+                "{label}: something was written to the destination although there is no key"
             );
         }
     }
 
-    /// **間違えたら「再入力」として尋ね直し、次で通る。**
+    /// **If it is wrong, it is asked again as a "re-entry", and the next one goes through.**
     ///
-    /// 1 回目の答えが違うと `retry = true` で尋ね直され、覚えるのは通った鍵だけ。
+    /// If the first answer is wrong, it is asked again with `retry = true`, and only the key that
+    /// worked is remembered.
     #[test]
     fn a_wrong_password_is_asked_again_as_a_retry() {
         for (label, extension, make) in encrypted_archive_makers() {
@@ -5278,26 +5615,26 @@ mod tests {
                 temp.path(),
             );
 
-            result.unwrap_or_else(|e| panic!("{label}: 2 回目で通るはず: {e}"));
+            result.unwrap_or_else(|e| panic!("{label}: should pass on the second attempt: {e}"));
             assert_eq!(
                 fs::read_to_string(dest.join("secret.txt")).unwrap(),
                 "Top Secret",
-                "{label}: 中身が復号されていない"
+                "{label}: the content was not decrypted"
             );
             assert_eq!(
                 source.asked(),
                 vec![false, true],
-                "{label}: 2 回目が「再入力」として尋ねられていない"
+                "{label}: the second ask was not made as a \"re-entry\""
             );
             assert_eq!(
                 source.accepted(),
                 vec!["hunter2".to_string()],
-                "{label}: 拒否された鍵まで覚えている"
+                "{label}: even the rejected key was remembered"
             );
         }
     }
 
-    /// **中断したら `ArchivePasswordRequired` で終わり、何も覚えない。**
+    /// **If aborted, it ends with `ArchivePasswordRequired` and remembers nothing.**
     #[test]
     fn cancelling_the_prompt_ends_the_extraction() {
         for (label, extension, make) in encrypted_archive_makers() {
@@ -5307,20 +5644,22 @@ mod tests {
 
             assert!(
                 matches!(result, Err(AppError::ArchivePasswordRequired(_))),
-                "{label}: 中断が ArchivePasswordRequired で戻っていない"
+                "{label}: the abort was not returned as ArchivePasswordRequired"
             );
             assert_eq!(source.asked(), vec![false]);
             assert!(source.accepted().is_empty());
             assert!(
                 extracted_relative_paths(&dest).is_empty(),
-                "{label}: 中断したのに展開先へ何か書かれた"
+                "{label}: something was written to the destination although it was aborted"
             );
         }
     }
 
-    /// 平文エントリ `plain.txt` の**後ろに**暗号化エントリ `secret.txt` を置いた ZIP を作る。
+    /// Creates a ZIP with the encrypted entry `secret.txt` placed **after** the plaintext entry
+    /// `plain.txt`.
     ///
-    /// 誤った鍵で「先行ファイルだけ展開して落ちる」を再現できる唯一の形。
+    /// The only form that can reproduce "with a wrong key, only the preceding file is extracted and
+    /// then it fails".
     fn make_mixed_zip(path: &Path, password: &str) {
         let file = File::create(path).unwrap();
         let mut writer = zip::ZipWriter::new(file);
@@ -5337,17 +5676,19 @@ mod tests {
         writer.write_all(b"Top Secret").unwrap();
         writer.finish().unwrap();
 
-        // 前提: 平文が先・暗号化が後（順序が逆だと「先行ファイルを書いてから落ちる」を試せない）。
+        // Premise: plaintext first, encrypted after (with the reverse order, "fails after writing
+        // the preceding file" cannot be tested).
         let mut archive = zip::ZipArchive::new(File::open(path).unwrap()).unwrap();
         assert!(!archive.by_index_raw(0).unwrap().encrypted());
         assert!(archive.by_index_raw(1).unwrap().encrypted());
     }
 
-    /// **誤った鍵では 1 バイトも書き出さない**（PR#1649 レビュー P1）。
+    /// **With a wrong key, not a single byte is written** (PR#1649 review P1).
     ///
-    /// 平文エントリが先にある ZIP では、鍵の可否を書き出しながら確かめる実装だと
-    /// `plain.txt` を展開（既存宛先なら上書きも）してから落ちる。再入力をキャンセルすると
-    /// **部分出力が残ったまま**になるので、可否は書き出す前に決めきる必要がある。
+    /// For a ZIP with a plaintext entry first, an implementation that checks whether the key works
+    /// while writing would extract `plain.txt` (overwriting too, if the destination already
+    /// exists) and then fail. Canceling the re-entry would leave **a partial output behind**, so
+    /// whether the key works has to be settled completely before writing.
     #[test]
     fn a_wrong_password_writes_nothing_even_when_plain_entries_come_first() {
         let temp = tempfile::tempdir().unwrap();
@@ -5356,7 +5697,8 @@ mod tests {
         let dest = temp.path().join("dest");
         fs::create_dir_all(&dest).unwrap();
 
-        // 誤った鍵しか出さない調達先＝利用者が 1 回間違えて中断した状況。
+        // A source that supplies only a wrong key = the situation where the user got it wrong once
+        // and aborted.
         let source = RecordingPasswordSource::new(&[Some("wrong"), None]);
         let result = extract_with_defaults(
             &archive_path,
@@ -5370,22 +5712,23 @@ mod tests {
 
         assert!(
             matches!(result, Err(AppError::ArchivePasswordRequired(_))),
-            "中断は ArchivePasswordRequired で終わるべき: {result:?}"
+            "an abort should end with ArchivePasswordRequired: {result:?}"
         );
         assert_eq!(
             source.asked(),
             vec![false, true],
-            "誤った鍵の後は「再入力」として尋ね直すべき"
+            "after a wrong key it should be asked again as a \"re-entry\""
         );
         assert!(source.accepted().is_empty());
         assert!(
             extracted_relative_paths(&dest).is_empty(),
-            "誤った鍵で先行する平文エントリが展開されている: {:?}",
+            "the preceding plaintext entry was extracted with a wrong key: {:?}",
             extracted_relative_paths(&dest)
         );
     }
 
-    /// 正しい鍵なら混在 ZIP も両方そろって展開される（上の検査が「常に空」で緑にならないこと）。
+    /// With the right key, the mixed ZIP extracts both entries (so that the check above does not
+    /// stay green by being "always empty").
     #[test]
     fn a_mixed_zip_extracts_both_entries_with_the_right_password() {
         let temp = tempfile::tempdir().unwrap();
@@ -5404,7 +5747,7 @@ mod tests {
             None,
             None,
         )
-        .expect("正しい鍵で展開できるべき");
+        .expect("should extract with the right key");
 
         assert_eq!(fs::read_to_string(dest.join("plain.txt")).unwrap(), "Plain");
         assert_eq!(
@@ -5413,16 +5756,18 @@ mod tests {
         );
     }
 
-    // ── 鍵の符号化（#2178）────────────────────────────────────────────────
+    // ── Key encoding (#2178) ────────────────────────────────────────────────
     //
-    // 材料の鍵は `秘密`（CP932 `94 E9 96 A7` / UTF-8 `E7 A7 98 E5 AF 86`）。展開の書庫コード
-    // ページを 932 で渡すので候補は [CP932, (この機の ACP), UTF-8]——932 が先頭・UTF-8 が末尾
-    // なのはどの CI 機でも同じ（閲覧側 `zip_provider` のテストと同じ前提）。
+    // The key of the material is `秘密` (CP932 `94 E9 96 A7` / UTF-8 `E7 A7 98 E5 AF 86`). The
+    // archive code page for extraction is passed as 932, so the candidates are [CP932, (this
+    // machine's ACP), UTF-8] — 932 being first and UTF-8 last is the same on any CI machine (the
+    // same premise as the tests of the browsing side's `zip_provider`).
 
     const HIMITSU: &str = "秘密";
     const SJIS_HIMITSU: &[u8] = b"\x94\xe9\x96\xa7";
 
-    /// `secret.txt` 1 件を**生のバイト列の鍵**で AES-256 暗号化した ZIP を作る。
+    /// Creates a ZIP in which the single entry `secret.txt` is AES-256 encrypted with a **key given
+    /// as a raw byte string**.
     fn make_encrypted_zip_with_key_bytes(path: &Path, key: &[u8]) {
         let file = File::create(path).unwrap();
         let mut writer = zip::ZipWriter::new(file);
@@ -5433,15 +5778,16 @@ mod tests {
         writer.finish().unwrap();
     }
 
-    /// 書庫コードページ 932・鍵 `秘密` で `archive_path` を `dest` へ展開する。
+    /// Extracts `archive_path` into `dest` with archive code page 932 and the key `秘密`.
     fn extract_with_himitsu_932(archive_path: &Path, dest: &Path) -> Result<(), AppError> {
         let source = RecordingPasswordSource::new(&[Some(HIMITSU)]);
         extract_with_defaults(archive_path, dest, None, CP932, Some(&source), None, None)
     }
 
-    /// **鍵を書庫のコードページで符号化した書庫が展開できる**（日本語 Windows の bsdtar・
-    /// 旧 7-Zip が `秘密` で作る形。実測）。UTF-8 だけで渡す元の実装では正しい鍵で「違います」。
-    /// UTF-8 の鍵の書庫（Unix のツール製）も引き続き展開できる。
+    /// **An archive whose key was encoded in the archive's code page can be extracted** (the form
+    /// that bsdtar and old 7-Zip on Japanese Windows create with `秘密`; measurement). The original
+    /// implementation, which passed only UTF-8, said "Incorrect password" for the correct key. An
+    /// archive with a UTF-8 key (made by Unix tools) can still be extracted.
     #[test]
     fn a_zip_keyed_in_the_archive_code_page_extracts_and_so_does_a_utf8_keyed_one() {
         for (label, key) in [("CP932", SJIS_HIMITSU), ("UTF-8", HIMITSU.as_bytes())] {
@@ -5452,20 +5798,22 @@ mod tests {
             fs::create_dir_all(&dest).unwrap();
 
             extract_with_himitsu_932(&archive_path, &dest)
-                .unwrap_or_else(|e| panic!("{label} の鍵で展開に失敗: {e}"));
+                .unwrap_or_else(|e| panic!("extraction with the {label} key failed: {e}"));
             assert_eq!(
                 fs::read_to_string(dest.join("secret.txt")).unwrap(),
                 "Top Secret",
-                "{label}: 中身が復号されていない"
+                "{label}: the content was not decrypted"
             );
         }
     }
 
-    /// **検証値をすり抜けた誤候補で UTF-8 鍵の書庫を「壊れている」にしない。** ZipCrypto の
-    /// 検証値は 1 バイトで、CP932 の候補が通ってしまう UTF-8 鍵の書庫を決定的に作る（fixture が
-    /// 探索）。事前検査で通った候補が末尾の CRC で落ちたら次の候補（UTF-8）で決め直し、
-    /// 本展開もその鍵で通るべき。「鍵は認証済みなので破損」で終えると、開ける書庫が
-    /// `ArchiveIntegrityFailed` になる。
+    /// **A wrong candidate that slipped past the verification value must not turn an archive with
+    /// a UTF-8 key into "broken".** The ZipCrypto verification value is 1 byte, and an archive with
+    /// a UTF-8 key that the CP932 candidate passes is created deterministically (the fixture
+    /// searches for it). If the candidate that passed the pre-check fails at the end-of-data CRC,
+    /// it should be decided again with the next candidate (UTF-8), and the real extraction should
+    /// go through with that key too. Ending with "the key is already authenticated, so it is
+    /// corruption" would make an archive that can be opened an `ArchiveIntegrityFailed`.
     #[test]
     fn a_slipped_candidate_does_not_turn_a_utf8_keyed_zip_into_an_integrity_failure() {
         use crate::tests::zip_fixtures::{
@@ -5486,26 +5834,29 @@ mod tests {
             }]),
         )
         .unwrap();
-        // 前提の確認: CP932 の候補が検証値を通る（通らなければ何も試していない）。
+        // Confirm the premise: the CP932 candidate passes the verification value (if it does not,
+        // nothing is being tested).
         {
             let mut archive = zip::ZipArchive::new(File::open(&archive_path).unwrap()).unwrap();
             assert!(
                 archive.by_index_decrypt(0, SJIS_HIMITSU).is_ok(),
-                "CP932 の誤候補が検証値で落ちている（すり抜ける材料になっていない）"
+                "the CP932 wrong candidate fails at the verification value (the material does not slip through)"
             );
         }
         let dest = temp.path().join("dest");
         fs::create_dir_all(&dest).unwrap();
 
         extract_with_himitsu_932(&archive_path, &dest)
-            .expect("すり抜けた候補の後に UTF-8 で展開できるべき");
+            .expect("it should extract with UTF-8 after the candidate that slipped through");
         assert_eq!(fs::read(dest.join("secret.txt")).unwrap(), content);
     }
 
-    /// **エントリ単位で符号化が違う書庫が展開できる**（PR#2179 レビュー P2）。ZIP の鍵は
-    /// エントリ単位で、既存の書庫へ別のツールで追記すると、同じ綴りの鍵でも既存エントリが
-    /// CP932・追記分が UTF-8 という正当な書庫になる。最初に通った候補で書庫全体を固定すると
-    /// 2 件目が「違います」になり、正しい鍵を入れ直しても同じ結果を繰り返す。
+    /// **An archive whose encoding differs per entry can be extracted** (PR#2179 review P2). The
+    /// ZIP key is per entry, and when something is appended to an existing archive by another tool,
+    /// a legitimate archive arises where, with a key of the same spelling, the existing entries are
+    /// CP932 and the appended ones are UTF-8. Fixing the whole archive to the candidate that passed
+    /// first would make the second entry "Incorrect password", and the same result would repeat
+    /// even if the correct key were entered again.
     #[test]
     fn entries_keyed_in_different_encodings_extract_with_the_same_password() {
         use crate::tests::zip_fixtures::{
@@ -5540,7 +5891,7 @@ mod tests {
             ]),
         )
         .unwrap();
-        // 前提の確認: どちらの符号化も片方のエントリしか通らない。
+        // Confirm the premise: with either encoding, only one of the entries passes.
         {
             let mut archive = zip::ZipArchive::new(File::open(&archive_path).unwrap()).unwrap();
             assert!(archive.by_index_decrypt(0, HIMITSU.as_bytes()).is_err());
@@ -5550,17 +5901,20 @@ mod tests {
         fs::create_dir_all(&dest).unwrap();
 
         extract_with_himitsu_932(&archive_path, &dest)
-            .expect("エントリごとに通った候補で展開できるべき");
+            .expect("it should extract with the candidate that passed for each entry");
         assert_eq!(fs::read(dest.join("old.txt")).unwrap(), b"Old");
         assert_eq!(fs::read(dest.join("new.txt")).unwrap(), b"New");
     }
 
-    /// **0 バイトのエントリで検証値を通った誤候補が後続を巻き込まない**（セルフレビュー medium）。
-    /// ZipCrypto の空エントリは CRC が 0・検証値が `0x00` で、末尾まで読んでも誤候補を弾けない。
-    /// 先頭が `.gitkeep` のような UTF-8 鍵の書庫で CP932 の誤候補が検証値を通ったとき（1/256 を
-    /// fixture で決定的に作る）、その候補で書庫全体を固定すると次のエントリが「違います」になる。
-    /// エントリごとに決めるので、空エントリは通った候補（復号結果は空＝正しい中身）、本文の
-    /// あるエントリは UTF-8 で、両方展開できるべき。
+    /// **A wrong candidate that passed the verification value on a 0-byte entry must not drag in
+    /// the entries that follow** (self-review medium). An empty ZipCrypto entry has a CRC of 0 and
+    /// a verification value of `0x00`, and a wrong candidate cannot be rejected even by reading to
+    /// the end. When, in an archive with a UTF-8 key whose first entry is like `.gitkeep`, the
+    /// CP932 wrong candidate passes the verification value (1/256, created deterministically by the
+    /// fixture), fixing the whole archive to that candidate would make the next entry "Incorrect
+    /// password". Because it is decided per entry, the empty entry should use the candidate that
+    /// passed (the decrypted result is empty = the correct content), the entry with a body should
+    /// use UTF-8, and both should extract.
     #[test]
     fn a_zero_byte_first_entry_does_not_lock_a_slipped_candidate() {
         use crate::tests::zip_fixtures::{
@@ -5597,7 +5951,8 @@ mod tests {
             ]),
         )
         .unwrap();
-        // 前提の確認: 空エントリは CP932 の誤候補が通り、本文のあるエントリは通らない。
+        // Confirm the premise: for the empty entry the CP932 wrong candidate passes, and for the
+        // entry with a body it does not.
         {
             let mut archive = zip::ZipArchive::new(File::open(&archive_path).unwrap()).unwrap();
             assert!(archive.by_index_decrypt(0, SJIS_HIMITSU).is_ok());
@@ -5607,15 +5962,17 @@ mod tests {
         fs::create_dir_all(&dest).unwrap();
 
         extract_with_himitsu_932(&archive_path, &dest)
-            .expect("空エントリで仮に通った誤候補を本文のあるエントリで決め直すべき");
+            .expect("a wrong pick passed on an empty entry should be redecided on one with a body");
         assert_eq!(fs::read(dest.join(".gitkeep")).unwrap(), b"");
         assert_eq!(fs::read(dest.join("secret.txt")).unwrap(), content);
     }
 
-    /// **認証済みの鍵で末尾が落ちた書庫は候補が増えても破損のまま**（#1397 の規則の回帰）。
-    /// CP932 の鍵で作った ZipCrypto 書庫の本文を 1 バイト壊す: 先頭の候補（CP932）が検証値を
-    /// 通って CRC で落ち、UTF-8 は検証値で落ちる。後の候補の「違います」で上書きすると、
-    /// 正しい鍵を入れ続ける限り尋ね直しが終わらない。何も書き出さないことも従来どおり。
+    /// **An archive that fails at the end with an authenticated key stays corruption even when
+    /// there are more candidates** (a regression test of the rule of #1397). Break one byte of the
+    /// body of a ZipCrypto archive made with a CP932 key: the first candidate (CP932) passes the
+    /// verification value and fails at the CRC, and UTF-8 fails at the verification value. If it
+    /// were overwritten by the later candidate's "Incorrect password", asking again would never end
+    /// as long as the user kept entering the correct key. As before, nothing is written either.
     #[test]
     fn a_corrupt_entry_with_an_authenticated_key_is_still_an_integrity_failure() {
         use crate::tests::zip_fixtures::{ZipCryptoEntry, build_zipcrypto_zip};
@@ -5627,7 +5984,8 @@ mod tests {
             password: SJIS_HIMITSU,
             header_prefix: [0u8; 11],
         }]);
-        // ローカルヘッダー 30 + 名前 10 + 暗号化ヘッダー 12 の後が本文。最後のバイトを壊す。
+        // After the local header 30 + name 10 + encryption header 12 comes the body. Break the last
+        // byte.
         let last = 30 + 10 + 12 + content.len() - 1;
         bytes[last] ^= 0xFF;
         let temp = tempfile::tempdir().unwrap();
@@ -5637,22 +5995,23 @@ mod tests {
         fs::create_dir_all(&dest).unwrap();
 
         let err = extract_with_himitsu_932(&archive_path, &dest)
-            .expect_err("壊した本文が展開できてしまった");
+            .expect_err("the broken body was extracted");
         assert!(
             matches!(err, AppError::ArchiveIntegrityFailed(_)),
-            "ArchiveIntegrityFailed 以外で戻った: {err:?}"
+            "returned something other than ArchiveIntegrityFailed: {err:?}"
         );
         assert!(
             extracted_relative_paths(&dest).is_empty(),
-            "事前検査で落ちたのに展開先へ何か書かれた"
+            "something was written to the destination although it failed in the pre-check"
         );
     }
 
-    /// **伸長を伴わない格納（`Copy`）でも誤鍵を検出する**（PR#1649 レビュー P1）。
+    /// **A wrong key is detected even in storage without inflation (`Copy`)** (PR#1649 review P1).
     ///
-    /// 誤鍵で復号した AES の出力は乱数同然だが、`Copy` には読み違えるデコーダーが無いので
-    /// 何バイト読んでもエラーにならない。壊れているかを言えるのは**末尾まで読んで照合される
-    /// CRC** だけで、検証を冒頭数 KiB で打ち切ると**誤鍵が成功と誤判定される**。
+    /// The AES output decrypted with a wrong key is as good as random, but `Copy` has no decoder
+    /// that could misread it, so no error occurs however many bytes are read. Only the **CRC, which
+    /// is checked after reading to the end,** can say whether it is broken, and cutting off the
+    /// verification after the first few KiB would **misjudge a wrong key as success**.
     #[test]
     fn a_wrong_password_is_detected_in_a_stored_7z_without_a_decoder() {
         use sevenz_rust2::encoder_options::AesEncoderOptions;
@@ -5660,14 +6019,15 @@ mod tests {
 
         let temp = tempfile::tempdir().unwrap();
         let source_file = temp.path().join("secret.txt");
-        // 打ち切り位置（かつての 4 KiB）より確実に長くする。
+        // Make it surely longer than the cut-off position (the former 4 KiB).
         fs::write(&source_file, "x".repeat(64 * 1024)).unwrap();
         let archive_path = temp.path().join("stored.7z");
 
         {
             let mut writer = ArchiveWriter::create(&archive_path).unwrap();
-            // ヘッダーは平文（暗号化すると開いた時点で鍵が検証されてしまい、中身側の
-            // 判定を試せない）。中身は AES のみ＝伸長は挟まない。
+            // The header is plaintext (if it were encrypted, the key would be verified at the time
+            // of opening, and the content-side decision could not be tested). The content is AES
+            // only = no inflation in between.
             writer.set_encrypt_header(false);
             writer.set_content_methods(vec![
                 AesEncoderOptions::new(Password::new("hunter2")).into(),
@@ -5681,10 +6041,11 @@ mod tests {
                 .unwrap();
             writer.finish().unwrap();
         }
-        // 前提: 鍵なしで開けてしまう（＝開いた時点では鍵を検証していない書庫）。
+        // Premise: it can be opened without a key (= an archive that does not verify the key at the
+        // time of opening).
         assert!(
             sevenz_rust2::ArchiveReader::open(&archive_path, Password::empty()).is_ok(),
-            "ヘッダーが暗号化されている。中身側の判定を試せていない"
+            "the header is encrypted. The content-side decision is not being tested"
         );
 
         let dest = temp.path().join("dest");
@@ -5702,33 +6063,37 @@ mod tests {
 
         assert!(
             matches!(result, Err(AppError::ArchivePasswordRequired(_))),
-            "誤った鍵が通ってしまった: {result:?}"
+            "the wrong key passed: {result:?}"
         );
         assert!(
             source.accepted().is_empty(),
-            "誤った鍵を「通った」として覚えている"
+            "the wrong key was remembered as having \"worked\""
         );
         assert!(
             extracted_relative_paths(&dest).is_empty(),
-            "誤った鍵で中身を書き出している: {:?}",
+            "the content was written with a wrong key: {:?}",
             extracted_relative_paths(&dest)
         );
     }
 
-    /// **パスワード検証値を通っても、末尾まで読めなければ書き出さない**（PR#1649 レビュー P1 再指摘）。
+    /// **Even if the password verification value passes, nothing is written unless it can be read
+    /// to the end** (PR#1649 review P1, raised again).
     ///
-    /// `by_index_decrypt` が構築時に見るのは AES で 2 バイト・ZipCrypto で 1 バイトの
-    /// パスワード検証値だけなので、誤った鍵をそれぞれ 1/65536・1/256 で受理する。**受理された
-    /// あとに落ちる**経路が塞がっていないと、先行する平文エントリを書いてから本文の照合で
-    /// 落ちる＝部分出力が戻る。
+    /// What `by_index_decrypt` looks at at construction is only the password verification value,
+    /// 2 bytes for AES and 1 byte for ZipCrypto, so it accepts a wrong key with probability
+    /// 1/65536 and 1/256 respectively. Unless the route that **fails after being accepted** is
+    /// closed, the preceding plaintext entry is written and then it fails at the body check = the
+    /// partial output comes back.
     ///
-    /// 衝突する鍵を狙って作るのは確率的で試験にならないので、**同じ状態を本文の破損で作る**:
-    /// 鍵は正しいまま暗号文を 1 バイト壊すと、構築は通り、末尾の認証コードで落ちる。
-    /// つまり「構築が通った後に落ちる」経路そのものを固定している。
+    /// Deliberately creating a colliding key is probabilistic and makes no test, so **the same
+    /// state is created by corrupting the body**: breaking one byte of the ciphertext while the key
+    /// stays correct passes construction and fails at the end-of-data authentication code. In other
+    /// words, the route "fails after construction passed" itself is pinned.
     ///
-    /// **同時に「尋ね直さない」ことも見る**（PR#1649 レビュー P2）。ここは正しい鍵で中身が
-    /// 壊れている状態なので、「パスワードが違います」を出すと**同じ正しい鍵を入れ続ける限り
-    /// 終わらない**。鍵は 1 度しか尋ねられず、破損として終わるのが正しい。
+    /// **It also checks that it "does not ask again"** (PR#1649 review P2). This is a state where
+    /// the key is correct and the content is broken, so showing "Incorrect password" would
+    /// **never end as long as the user kept entering the same correct key**. The key is asked for
+    /// just once, and ending as corruption is correct.
     #[test]
     fn an_entry_that_fails_after_the_verifier_byte_writes_nothing() {
         let temp = tempfile::tempdir().unwrap();
@@ -5745,8 +6110,9 @@ mod tests {
                 .start_file(
                     "secret.txt",
                     SimpleFileOptions::default()
-                        // 圧縮すると壊した 1 バイトが伸長エラーになり、認証コードまで届かない。
-                        // 見たいのは「末尾の照合で落ちる」経路なので格納にする。
+                        // With compression, the broken byte would become an inflation error and
+                        // never reach the authentication code. What we want to see is the route
+                        // "fails at the end-of-data check", so it is stored.
                         .compression_method(zip::CompressionMethod::Stored)
                         .with_aes_encryption(zip::AesMode::Aes256, "hunter2"),
                 )
@@ -5755,18 +6121,20 @@ mod tests {
             writer.finish().unwrap();
         }
 
-        // 暗号文の途中（ヘッダーでも中央ディレクトリでもない位置）を 1 バイト反転する。
+        // Flip one byte in the middle of the ciphertext (at a position that is neither the header
+        // nor the central directory).
         let mut bytes = fs::read(&archive_path).unwrap();
         let middle = bytes.len() / 2;
         bytes[middle] ^= 0xFF;
         fs::write(&archive_path, &bytes).unwrap();
 
-        // 前提: 鍵は正しいので**リーダーの構築は通る**（＝検証値だけでは弾けない状態）。
+        // Premise: the key is correct, so **building the reader passes** (= a state that the
+        // verification value alone cannot reject).
         {
             let mut archive = zip::ZipArchive::new(File::open(&archive_path).unwrap()).unwrap();
             assert!(
                 archive.by_index_decrypt(1, b"hunter2").is_ok(),
-                "構築の時点で弾かれている（この検査が「構築後に落ちる」経路を試せていない）"
+                "rejected at construction (this check is not testing the route \"fails after construction\")"
             );
         }
 
@@ -5785,30 +6153,31 @@ mod tests {
 
         assert!(
             matches!(result, Err(AppError::ArchiveIntegrityFailed(_))),
-            "正しい鍵で中身が壊れているのに、鍵のせいにしている: {result:?}"
+            "the content is broken with the correct key, yet the key is blamed: {result:?}"
         );
         assert_eq!(
             source.asked(),
             vec![false],
-            "尋ね直している（正しい鍵を入れ続ける限り終わらない）"
+            "it asks again (it would never end as long as the user kept entering the correct key)"
         );
         assert!(
             source.accepted().is_empty(),
-            "末尾まで確かめずに鍵を「通った」として覚えている"
+            "the key was remembered as having \"worked\" without checking to the end"
         );
         assert!(
             extracted_relative_paths(&dest).is_empty(),
-            "先行する平文エントリが書き出されている: {:?}",
+            "the preceding plaintext entry was written: {:?}",
             extracted_relative_paths(&dest)
         );
     }
 
-    /// **7z も同じ規則で分ける**（PR#1649 レビュー P2）。ヘッダー暗号化の書庫は開けた時点で
-    /// 鍵が認証済みなので、そこから先の失敗は破損であって鍵のせいではない。
+    /// **7z is sorted by the same rule** (PR#1649 review P2). In an archive with header
+    /// encryption, the key is already authenticated at the time of opening, so a failure after that
+    /// is corruption and not the key's fault.
     ///
-    /// 対照は `a_wrong_password_is_asked_again_as_a_retry`（ヘッダーが平文なら、まだ何も鍵を
-    /// 確かめていないので誤鍵として尋ね直す）。同じ「復号後の失敗」でも意味が違うことを
-    /// 2 本で押さえる。
+    /// The contrast is `a_wrong_password_is_asked_again_as_a_retry` (if the header is plaintext,
+    /// nothing has verified the key yet, so it is asked again as a wrong key). The two tests pin
+    /// that even the same "failure after decryption" means different things.
     #[test]
     fn a_damaged_header_encrypted_7z_is_not_blamed_on_the_password() {
         use sevenz_rust2::encoder_options::AesEncoderOptions;
@@ -5834,16 +6203,17 @@ mod tests {
             writer.finish().unwrap();
         }
 
-        // **7z はヘッダーを末尾に置く。** 壊すのは署名ヘッダー（32 バイト）の直後から始まる
-        // パック領域で、末尾を壊すと開けなくなり、見たい経路（開けたのに中身が照合を
-        // 通らない）を試せない。
+        // **7z puts the header at the end.** What is broken is the pack area that starts right
+        // after the signature header (32 bytes); breaking the end would make it unopenable and the
+        // route we want to see (it opens but the content fails the check) could not be tested.
         let mut bytes = fs::read(&archive_path).unwrap();
         bytes[1024] ^= 0xFF;
         fs::write(&archive_path, &bytes).unwrap();
-        // 前提: 壊した後も**鍵付きでは開ける**（＝ヘッダーは無事＝鍵は認証済み）。
+        // Premise: even after breaking it, **it opens with a key** (= the header is intact = the
+        // key is authenticated).
         assert!(
             sevenz_rust2::ArchiveReader::open(&archive_path, Password::new("hunter2")).is_ok(),
-            "ヘッダーを壊してしまっている（中身側の経路を試せていない）"
+            "the header was broken (the content-side route is not being tested)"
         );
 
         let dest = temp.path().join("dest");
@@ -5861,22 +6231,25 @@ mod tests {
 
         assert!(
             !matches!(result, Err(AppError::ArchivePasswordIncorrect(_))),
-            "正しい鍵なのに「パスワードが違います」で戻っている: {result:?}"
+            "returned \"Incorrect password\" although the key is correct: {result:?}"
         );
         assert_eq!(
             source.asked(),
             vec![false],
-            "尋ね直している（正しい鍵を入れ続ける限り終わらない）"
+            "it asks again (it would never end as long as the user kept entering the correct key)"
         );
         assert!(source.accepted().is_empty());
     }
 
-    /// **ヘッダーが平文の 7z でも、尋ね直しは 1 度で打ち切る**（PR#1649 レビュー P2）。
+    /// **Even for a 7z with a plaintext header, asking again is cut off after one time** (PR#1649
+    /// review P2).
     ///
-    /// この形式は鍵を認証する材料を持たないので、「復号結果が照合を通らない」が誤鍵なのか
-    /// 正しい鍵＋破損なのか**原理的に決まらない**。1 度目は打ち間違いとみて尋ね直すが、
-    /// **尋ね直した鍵でも同じなら鍵の問題ではない**と判断して破損として終える。無制限に
-    /// 誤鍵扱いを続けると、正しい鍵を入れ続ける限りプロンプトが終わらない。
+    /// This format has nothing to authenticate the key with, so whether "the decrypted result does
+    /// not pass the check" is a wrong key or a correct key plus corruption **cannot be decided in
+    /// principle**. The first time it is taken as a typo and asked again, but **if the key obtained
+    /// by asking again gives the same result, it is judged not to be a problem with the key** and
+    /// ends as corruption. If it kept treating the result as a wrong key without limit, the prompt
+    /// would never end as long as the user kept entering the correct key.
     #[test]
     fn a_damaged_plain_header_7z_stops_asking_after_one_retry() {
         use sevenz_rust2::encoder_options::AesEncoderOptions;
@@ -5888,7 +6261,8 @@ mod tests {
         let archive_path = temp.path().join("secret.7z");
         {
             let mut writer = ArchiveWriter::create(&archive_path).unwrap();
-            // ヘッダーは平文＝鍵を確かめる材料が無い側（レビュー指摘の形）。
+            // The header is plaintext = the side with nothing to verify the key with (the form the
+            // review pointed out).
             writer.set_encrypt_header(false);
             writer.set_content_methods(vec![
                 AesEncoderOptions::new(Password::new("hunter2")).into(),
@@ -5902,19 +6276,22 @@ mod tests {
                 .unwrap();
             writer.finish().unwrap();
         }
-        // 署名ヘッダー（32 バイト）の直後から始まるパック領域を壊す（7z のヘッダーは末尾）。
+        // Break the pack area that starts right after the signature header (32 bytes) (the 7z
+        // header is at the end).
         let mut bytes = fs::read(&archive_path).unwrap();
         bytes[1024] ^= 0xFF;
         fs::write(&archive_path, &bytes).unwrap();
-        // 前提: 鍵なしで開ける＝ヘッダーは平文＝この時点で鍵は何も認証されていない。
+        // Premise: it opens without a key = the header is plaintext = nothing has authenticated the
+        // key at this point.
         assert!(
             sevenz_rust2::ArchiveReader::open(&archive_path, Password::empty()).is_ok(),
-            "ヘッダーが暗号化されている（レビュー指摘の形を試せていない）"
+            "the header is encrypted (the form the review pointed out is not being tested)"
         );
 
         let dest = temp.path().join("dest");
         fs::create_dir_all(&dest).unwrap();
-        // 正しい鍵を何度でも出す調達先＝利用者が正しい鍵を入れ続ける状況。
+        // A source that supplies the correct key any number of times = the situation where the user
+        // keeps entering the correct key.
         let source = RecordingPasswordSource::new(&[Some("hunter2"); 8]);
         let result = extract_with_defaults(
             &archive_path,
@@ -5928,30 +6305,33 @@ mod tests {
 
         assert!(
             matches!(result, Err(AppError::ArchiveIntegrityFailed(_))),
-            "尋ね直しても直らない失敗を破損として終えていない: {result:?}"
+            "a failure that asking again does not fix was not ended as corruption: {result:?}"
         );
         assert_eq!(
             source.asked(),
             vec![false, true],
-            "尋ね直しが 1 度で打ち切られていない（正しい鍵を入れ続ける限り終わらない）"
+            "asking again was not cut off after one time (it would never end as long as the user kept entering the correct key)"
         );
         assert!(source.accepted().is_empty());
         assert!(
             extracted_relative_paths(&dest).is_empty(),
-            "破損した中身を書き出している: {:?}",
+            "the corrupted content was written: {:?}",
             extracted_relative_paths(&dest)
         );
     }
 
-    /// **callback へ入る前に落ちる形でも打ち切りが効く**（PR#1649 レビュー P2）。
+    /// **The cut-off works even in the form that fails before entering the callback** (PR#1649
+    /// review P2).
     ///
-    /// `for_each_entries` は callback を呼ぶ前にデコーダーの段を組み立てる。**AES の後段が
-    /// LZMA**（7-Zip の既定の組み合わせ）で平文ヘッダーだと、誤鍵ではその構築が落ち、
-    /// `sevenz-rust2` はそれを `MaybeBadPassword` に変換する。`walked` を素通しにしていると、
-    /// `drain_for_verification` に掛けた打ち切りを**迂回して**同じループが残る。
+    /// `for_each_entries` builds the decoder stages before calling the callback. With **LZMA after
+    /// AES** (7-Zip's default combination) and a plaintext header, a wrong key makes that
+    /// construction fail, and `sevenz-rust2` converts it to `MaybeBadPassword`. If `walked` were
+    /// let through, the same loop would remain, **bypassing** the cut-off applied to
+    /// `drain_for_verification`.
     ///
-    /// 対になる `a_damaged_plain_header_7z_stops_asking_after_one_retry` は AES + `Copy` で、
-    /// そちらは構築が落ちないので**この経路を通らない**。2 本で両方の落ち方を押さえる。
+    /// The paired `a_damaged_plain_header_7z_stops_asking_after_one_retry` uses AES + `Copy`, where
+    /// the construction does not fail, so it **does not go through this route**. The two tests pin
+    /// both ways of failing.
     #[test]
     fn a_plain_header_7z_stops_asking_even_when_it_fails_before_the_callback() {
         use sevenz_rust2::encoder_options::AesEncoderOptions;
@@ -5964,10 +6344,11 @@ mod tests {
         {
             let mut writer = ArchiveWriter::create(&archive_path).unwrap();
             writer.set_encrypt_header(false);
-            // **LZMA1 を使う。** props が 5 バイトあるので、誤鍵で得た乱数列は
-            // `LzmaReader::new_with_props` の構築時点で弾かれる＝callback へ入る前に落ちる。
-            // LZMA2 の props は 1 バイトでほぼどんな値も通ってしまい、失敗が読み取り中
-            // （callback の中）へずれるので、この経路を試せない（実測で確認）。
+            // **Use LZMA1.** Its props are 5 bytes, so the random sequence obtained with a wrong
+            // key is rejected at the construction of `LzmaReader::new_with_props` = it fails before
+            // entering the callback. The props of LZMA2 are 1 byte and almost any value passes, so
+            // the failure shifts to the middle of reading (inside the callback) and this route
+            // cannot be tested (confirmed by measurement).
             writer.set_content_methods(vec![
                 AesEncoderOptions::new(Password::new("hunter2")).into(),
                 EncoderMethod::LZMA.into(),
@@ -5980,15 +6361,16 @@ mod tests {
                 .unwrap();
             writer.finish().unwrap();
         }
-        // 前提: ヘッダーは平文（鍵を認証する材料が無い側）。
+        // Premise: the header is plaintext (the side with nothing to authenticate the key with).
         assert!(
             sevenz_rust2::ArchiveReader::open(&archive_path, Password::empty()).is_ok(),
-            "ヘッダーが暗号化されている（レビュー指摘の形を試せていない）"
+            "the header is encrypted (the form the review pointed out is not being tested)"
         );
 
         let dest = temp.path().join("dest");
         fs::create_dir_all(&dest).unwrap();
-        // 同じ鍵を何度でも出す調達先＝「入れ続ける限り終わらない」かどうかを見る。
+        // A source that supplies the same key any number of times = to see whether it "never ends
+        // as long as the user keeps entering it".
         let source = RecordingPasswordSource::new(&[Some("wrong"); 8]);
         let result = extract_with_defaults(
             &archive_path,
@@ -6002,22 +6384,23 @@ mod tests {
 
         assert!(
             matches!(result, Err(AppError::ArchiveIntegrityFailed(_))),
-            "打ち切りを迂回している: {result:?}"
+            "the cut-off is bypassed: {result:?}"
         );
         assert_eq!(
             source.asked(),
             vec![false, true],
-            "尋ね直しが 1 度で打ち切られていない（callback 前の失敗が上限を迂回している）"
+            "asking again was not cut off after one time (a failure before the callback bypasses the limit)"
         );
         assert!(source.accepted().is_empty());
         assert!(extracted_relative_paths(&dest).is_empty());
     }
 
-    /// [`drain_for_verification`] の読み口シミュレーター。`Step` を順番に消費する。
+    /// A reader simulator for [`drain_for_verification`]. It consumes the `Step`s in order.
     ///
-    /// `FailRecording` は「`ArchiveSource::read` が自分の失敗を記録してから復号器がそれを
-    /// `Other` へ丸めて返す」形——実際の失敗種別が何であれ、記録の有無だけで出所を判定できる
-    /// ことを固定する。`FailSilently` は復号器自身の失敗（読み口には何も起きていない）を表す。
+    /// `FailRecording` is the form where "`ArchiveSource::read` records its own failure and then
+    /// the decoder rounds it to `Other` and returns it" — it pins that, whatever the actual failure
+    /// kind is, the source can be decided by the presence of the record alone. `FailSilently`
+    /// represents the decoder's own failure (nothing happened to the reader).
     enum Step {
         Ok,
         FailRecording(i32),
@@ -6046,10 +6429,10 @@ mod tests {
         }
     }
 
-    /// **出所で分類する**（#2074）。復号器が `Other` へ丸めた失敗でも、読み口
-    /// （`ArchiveSource`）自身が失敗を記録していれば `Io` になる——種別の許可リストには
-    /// NAS の os error 59（`ErrorKind::Uncategorized`）が乗らず誤診した反省で、種別ではなく
-    /// 記録の有無で判定する。
+    /// **Classify by source** (#2074). Even for a failure the decoder rounded to `Other`, if the
+    /// reader (`ArchiveSource`) recorded its own failure, it becomes `Io` — in reflection of the
+    /// misdiagnosis where the NAS os error 59 (`ErrorKind::Uncategorized`) was not on the allow
+    /// list of kinds, the decision is made by the presence of the record, not by the kind.
     #[test]
     fn a_source_failure_is_reported_as_io_even_when_the_decoder_reports_other() {
         use windows::Win32::Foundation::ERROR_UNEXP_NET_ERR;
@@ -6062,19 +6445,20 @@ mod tests {
         };
         match drain_for_verification(&mut reader, 0, None, &failure) {
             Err(VerifyStop::Io(e)) => assert_eq!(e.raw_os_error(), Some(code)),
-            _ => panic!("読み口が記録した失敗が Io として分類されていない"),
+            _ => panic!("the failure recorded by the reader was not classified as Io"),
         }
 
-        // 分類がそのままエラーの型になる（鍵を尋ね直す型へ落ちない）。
+        // The classification becomes the error type as it is (it does not fall to the type that
+        // asks for the key again).
         let io_error = std::io::Error::from_raw_os_error(code);
         assert!(matches!(
             verification_failure(Path::new("a.7z"), VerifyStop::Io(io_error), true),
             AppError::Io(_)
         ));
 
-        // **`clear` は読み取りの直前に走る。** 呼び出し前に記録済みの値は、成功した
-        // 読み取りを 1 回挟んだ次の周回では既に消えている——次の失敗が記録を伴わなければ
-        // `Content` になる。
+        // **`clear` runs right before a read.** A value recorded before the call is already gone in
+        // the next iteration, after one successful read in between — if the next failure is not
+        // accompanied by a record, it becomes `Content`.
         let failure = SourceFailure::new();
         failure.record(&std::io::Error::from_raw_os_error(code));
         let mut reader = SourcedReader {
@@ -6086,13 +6470,14 @@ mod tests {
                 drain_for_verification(&mut reader, 100, None, &failure),
                 Err(VerifyStop::Content)
             ),
-            "呼び出し前に記録済みの値が読み取り前に消えず Io へ誤分類されている"
+            "a value recorded before the call was not cleared before the read and was misclassified as Io"
         );
     }
 
-    /// **種別だけでは環境側と決めない**（#2074、`is_environmental_io_error` からの意図的な
-    /// 反転）。`SourceFailure` が空なら、`PermissionDenied` / `NotConnected` のような
-    /// 「環境要因に見える」種別でも `Content`——出所（読み口が記録したか）だけで決める。
+    /// **The environment side is not decided by the kind alone** (#2074, a deliberate reversal from
+    /// `is_environmental_io_error`). If `SourceFailure` is empty, even a kind that "looks like an
+    /// environmental cause" such as `PermissionDenied` / `NotConnected` is `Content` — it is
+    /// decided only by the source (whether the reader recorded it).
     #[test]
     fn a_decoder_failure_without_a_source_failure_is_content() {
         struct FailingReader(std::io::ErrorKind);
@@ -6116,14 +6501,15 @@ mod tests {
                     drain_for_verification(&mut reader, 0, None, &failure),
                     Err(VerifyStop::Content)
                 ),
-                "{kind:?} は SourceFailure が空なら Content として扱うべき"
+                "{kind:?} should be treated as Content when SourceFailure is empty"
             );
         }
     }
 
-    /// 申告より早く終わる `Ok(0)`（[`a_stream_that_ends_before_its_declared_size_is_a_content_failure`]
-    /// と同じ状況）でも、読み口が自分の失敗を記録していれば `Io`——復号器が読み口の失敗を
-    /// 飲み込んで正常な終端に読み違えた形として扱う（#2074）。
+    /// Even for an `Ok(0)` that comes earlier than declared (the same situation as
+    /// [`a_stream_that_ends_before_its_declared_size_is_a_content_failure`]), if the reader
+    /// recorded its own failure, it is `Io` — treated as the form where the decoder swallowed the
+    /// reader's failure and misread it as a normal end (#2074).
     #[test]
     fn an_early_eof_with_a_source_failure_is_io() {
         use windows::Win32::Foundation::ERROR_UNEXP_NET_ERR;
@@ -6149,7 +6535,8 @@ mod tests {
             }
         }
 
-        // 記録あり: 早い EOF は読み口の失敗が飲み込まれた形として Io になる。
+        // With a record: an early EOF becomes Io as the form where the reader's failure was
+        // swallowed.
         let failure = SourceFailure::new();
         let mut reader = EarlyEofReader {
             remaining: vec![0u8; 5],
@@ -6158,10 +6545,11 @@ mod tests {
         };
         match drain_for_verification(&mut reader, 10, None, &failure) {
             Err(VerifyStop::Io(e)) => assert_eq!(e.raw_os_error(), Some(code)),
-            _ => panic!("読み口の記録付きの早い EOF が Io として分類されていない"),
+            _ => panic!("an early EOF with the reader's record was not classified as Io"),
         }
 
-        // 記録なし: 既存の「早い EOF は Content」（`_short` テスト）と同じ扱いのまま。
+        // Without a record: the same treatment as the existing "an early EOF is Content" (the
+        // `_short` test).
         let failure = SourceFailure::new();
         let mut reader = EarlyEofReader {
             remaining: vec![0u8; 5],
@@ -6174,17 +6562,18 @@ mod tests {
         ));
     }
 
-    /// 1 回目の `read` の後にキャンセルを立てる、決定的な `Read`。
+    /// A deterministic `Read` that sets cancellation after the first `read`.
     ///
-    /// **末尾を持たせてある**（`MAX_READS` で `Ok(0)`）。持たせないと、打ち切りが効かない実装で
-    /// テストが**止まらずハングする**——赤くはなるが失敗の形が読めない。
+    /// **It is given an end** (`Ok(0)` at `MAX_READS`). Without one, an implementation whose
+    /// cut-off does not work would make the test **hang without stopping** — it would be red, but
+    /// the shape of the failure could not be read.
     struct CancelAfterFirstRead<'a> {
         token: &'a std::sync::atomic::AtomicBool,
         reads: usize,
     }
 
     impl CancelAfterFirstRead<'_> {
-        /// 「巨大なエントリ」の代わり。打ち切りが効けば 1 回で止まる。
+        /// A stand-in for a "huge entry". If the cut-off works, it stops after one read.
         const MAX_READS: usize = 1000;
     }
 
@@ -6194,18 +6583,20 @@ mod tests {
                 return Ok(0);
             }
             self.reads += 1;
-            // 1 回目を返した直後に「止めて」が来た状況。以後も読めてしまう（＝打ち切りが
-            // 効かなければ末尾まで読み続ける）。
+            // The situation where "stop" arrives right after the first read is returned. It can
+            // still be read after that (= if the cut-off does not work, it keeps reading to the
+            // end).
             self.token.store(true, std::sync::atomic::Ordering::Relaxed);
             Ok(buf.len())
         }
     }
 
-    /// **検証の途中でもキャンセルが効く**（PR#1649 レビュー P2）。
+    /// **Cancellation works even in the middle of verification** (PR#1649 review P2).
     ///
-    /// エントリの開始時にだけ確かめる形だと、巨大なエントリ（ソリッドなら巨大なブロック）
-    /// 1 つを復号し終えるまでキャンセルボタンが効かない——しかもその後、本展開でもう一度
-    /// 復号する。`read` のたびに見ることで同じエントリの途中でも抜けられる。
+    /// If it were checked only at the start of an entry, the cancel button would be ineffective
+    /// until one huge entry (a huge block if solid) is fully decrypted — and after that, it is
+    /// decrypted once more for the real extraction. Looking at it at every `read` lets it exit in
+    /// the middle of the same entry.
     #[test]
     fn verification_stops_in_the_middle_of_a_single_entry() {
         let token = std::sync::atomic::AtomicBool::new(false);
@@ -6214,24 +6605,25 @@ mod tests {
             reads: 0,
         };
 
-        // 申告サイズは「読み切れば足りる」値にしておく。ここで見たいのは**打ち切り**であって
-        // サイズの食い違いではないので、止まらなかった側が `Content` に化けないようにする。
+        // The declared size is set to a value that "suffices if read through". What we want to see
+        // here is the **cut-off**, not a size mismatch, so the side that did not stop must not turn
+        // into `Content`.
         let expected = (CancelAfterFirstRead::MAX_READS * 8192) as u64;
         let stopped =
             drain_for_verification(&mut reader, expected, Some(&token), &SourceFailure::new());
 
         assert!(
             matches!(stopped, Err(VerifyStop::Cancelled)),
-            "キャンセルとして抜けていない"
+            "did not exit as a cancellation"
         );
         assert_eq!(
             reader.reads, 1,
-            "1 回目の read の後に立てたキャンセルで止まっていない（エントリ末尾まで読んでいる）"
+            "did not stop at the cancellation set after the first read (it read to the end of the entry)"
         );
     }
 
-    /// キャンセルが立っていなければ末尾（`Ok(0)`）まで読み切る——上の検査が「常に止まる」で
-    /// 緑にならないための対照。
+    /// If cancellation is not set, it reads through to the end (`Ok(0)`) — a contrast so that the
+    /// check above does not stay green by "always stopping".
     #[test]
     fn verification_reads_to_the_end_when_nothing_cancels() {
         let data = vec![0u8; 40 * 1024];
@@ -6240,45 +6632,48 @@ mod tests {
             drain_for_verification(&mut reader, data.len() as u64, None, &SourceFailure::new())
                 .is_ok()
         );
-        assert!(reader.is_empty(), "末尾まで読み切っていない");
+        assert!(reader.is_empty(), "did not read through to the end");
     }
 
-    /// **申告より早く終わる `Ok(0)` は照合失敗**（#1691）。
+    /// **An `Ok(0)` that comes earlier than declared is a check failure** (#1691).
     ///
-    /// エラーを出さずに 0 バイトで終わる復号器がある（誤鍵の LZMA2）。「エラーが出なかった」を
-    /// 通過の条件にしていると、そこが**誤鍵の通り道**になる。読めた量で判定していることを、
-    /// 書庫を介さずここで直接押さえる。
+    /// There are decoders that finish with 0 bytes and no error (LZMA2 with a wrong key). If "no
+    /// error occurred" were the condition for passing, that would be **the passage for a wrong
+    /// key**. That the decision is made by the amount read is pinned directly here, without going
+    /// through an archive.
     #[test]
     fn a_stream_that_ends_before_its_declared_size_is_a_content_failure() {
-        // 1 バイトも出さずに終わる（誤鍵の LZMA2 がこの形になる）。
+        // Finishes without producing a single byte (LZMA2 with a wrong key takes this form).
         let mut empty = &b""[..];
         assert!(
             matches!(
                 drain_for_verification(&mut empty, 10, None, &SourceFailure::new()),
                 Err(VerifyStop::Content)
             ),
-            "0 バイトで終わったのに通っている"
+            "it passed although it finished with 0 bytes"
         );
 
-        // 途中まで出して終わる（切り詰められたストリーム）。
+        // Finishes after producing part of it (a truncated stream).
         let mut short = &b"0123"[..];
         assert!(
             matches!(
                 drain_for_verification(&mut short, 10, None, &SourceFailure::new()),
                 Err(VerifyStop::Content)
             ),
-            "申告より短いのに通っている"
+            "it passed although it is shorter than declared"
         );
 
-        // 申告どおりなら通る（「常に失敗」で緑にならないための対照）。
+        // It passes when it is as declared (a contrast so that "always failing" does not stay
+        // green).
         let mut exact = &b"0123456789"[..];
         assert!(drain_for_verification(&mut exact, 10, None, &SourceFailure::new()).is_ok());
     }
 
-    /// **暗号化されていない書庫では調達先に一切触れない。**
+    /// **For an unencrypted archive, the source is not touched at all.**
     ///
-    /// 触ると、覚えている鍵が無い実装では普通の書庫を展開するたびにプロンプトが出る。
-    /// 「1 周目は必ず鍵なしで試す」という [`with_archive_password`] の契約そのもの。
+    /// If it were touched, an implementation that holds no remembered key would show a prompt every
+    /// time an ordinary archive is extracted. This is the very contract of
+    /// [`with_archive_password`], "the first round is always tried without a key".
     #[test]
     fn a_plain_archive_never_touches_the_password_source() {
         for format in [ArchiveFormat::Zip, ArchiveFormat::SevenZ] {
@@ -6308,20 +6703,21 @@ mod tests {
                 None,
                 None,
             )
-            .unwrap_or_else(|e| panic!("{format:?}: 展開に失敗: {e}"));
+            .unwrap_or_else(|e| panic!("{format:?}: extraction failed: {e}"));
 
             assert!(
                 source.asked().is_empty(),
-                "{format:?}: 暗号化されていない書庫で鍵を尋ねている"
+                "{format:?}: asked for a key on an unencrypted archive"
             );
             assert!(source.accepted().is_empty());
             assert_source_tree_extracted(&dest, format);
         }
     }
 
-    // ── パスワード付き書庫の作成（#1650）──────────────────────────────────
+    // ── Creating a password-protected archive (#1650) ───────────────────────
 
-    /// 鍵を指定して作った書庫を、アプリ自身の展開経路で読み戻す。戻り値は展開先。
+    /// Reads back an archive created with a specified key through the application's own extraction
+    /// route. The return value is the destination.
     fn compress_encrypted_then_extract(
         format: ArchiveFormat,
         password: &str,
@@ -6346,16 +6742,18 @@ mod tests {
             None,
             None,
         )
-        .unwrap_or_else(|e| panic!("{format:?}: 鍵付きの圧縮に失敗: {e}"));
+        .unwrap_or_else(|e| panic!("{format:?}: compression with a key failed: {e}"));
 
         let result = extract_with_defaults(&archive_path, &dest, None, CP_UTF8, source, None, None);
         (dest, result)
     }
 
-    /// **鍵を指定して作った書庫は、その鍵で開けて中身まで一致する**（ZIP / 7z）。
+    /// **An archive created with a specified key opens with that key, down to a matching
+    /// content** (ZIP / 7z).
     ///
-    /// 読み戻しをアプリ自身の展開経路で行うのは、作成側だけを見ても「壊れた暗号化書庫」を
-    /// 作っていないと言えないため（#866 のラウンドトリップと同じ理由）。
+    /// The reading back goes through the application's own extraction route because looking only at
+    /// the creating side cannot establish that it has not created "a broken encrypted archive" (the
+    /// same reason as the round trip of #866).
     #[test]
     fn a_password_protected_archive_opens_with_that_password() {
         for format in ArchiveFormat::ALL.iter().filter(|f| f.supports_password()) {
@@ -6364,22 +6762,23 @@ mod tests {
             let (dest, result) =
                 compress_encrypted_then_extract(*format, "hunter2", temp.path(), Some(&source));
 
-            result.unwrap_or_else(|e| panic!("{format:?}: 正しい鍵で展開できない: {e}"));
+            result.unwrap_or_else(|e| panic!("{format:?}: cannot extract with the right key: {e}"));
             assert_source_tree_extracted(&dest, *format);
             assert_eq!(
                 source.accepted(),
                 vec!["hunter2".to_string()],
-                "{format:?}: 渡した鍵が通ったものとして確定していない"
+                "{format:?}: the key that was passed was not confirmed as having worked"
             );
         }
     }
 
-    /// **鍵なしでは開けない。**
+    /// **It cannot be opened without a key.**
     ///
-    /// ここが本命の検査で、上のラウンドトリップだけでは足りない——`with_aes_encryption` /
-    /// `set_content_methods` を落として**平文の書庫を書いても**、正しい鍵を渡す側の検査は
-    /// 「鍵を使わずに読めた」だけで緑のまま通ってしまう。開けないことを見て初めて
-    /// 「実際に暗号化された」と言える。
+    /// This is the real check, and the round trip above is not enough — even if
+    /// `with_aes_encryption` / `set_content_methods` were dropped and **a plaintext archive were
+    /// written**, the check on the side that passes the right key would stay green with just "it
+    /// could be read without using the key". Only by seeing that it cannot be opened can we say "it
+    /// was really encrypted".
     #[test]
     fn a_password_protected_archive_cannot_be_opened_without_the_password() {
         for format in ArchiveFormat::ALL.iter().filter(|f| f.supports_password()) {
@@ -6387,63 +6786,70 @@ mod tests {
             let (dest, result) =
                 compress_encrypted_then_extract(*format, "hunter2", temp.path(), None);
 
-            let err = result.expect_err("鍵なしで展開できてしまった＝暗号化されていない");
+            let err = result.expect_err("extraction succeeded without a key = it is not encrypted");
             assert!(
                 matches!(err, AppError::ArchivePasswordRequired(_)),
-                "{format:?}: ArchivePasswordRequired 以外で戻った: {err:?}"
+                "{format:?}: returned something other than ArchivePasswordRequired: {err:?}"
             );
             assert!(
                 extracted_relative_paths(&dest).is_empty(),
-                "{format:?}: 鍵が無いのに展開先へ何か書かれた"
+                "{format:?}: something was written to the destination although there is no key"
             );
         }
     }
 
-    /// **間違った鍵では開けない。**「鍵なしなら失敗する」だけだと、書庫の存在自体を鍵に
-    /// している（＝どんな鍵でも通る）実装を見逃す。
+    /// **It cannot be opened with a wrong key.** With only "it fails without a key", an
+    /// implementation that makes the mere existence of the archive the key (= any key passes) would
+    /// be missed.
     ///
-    /// **終わり方は形式で違う**（実測。#1397 の判定規約がそのまま効く）:
+    /// **How it ends differs per format** (measurement; the decision convention of #1397 applies as
+    /// it is):
     ///
-    /// - ZIP はパスワード検証値を持つので誤鍵とはっきり分かり、尋ね直しても違えば
-    ///   [`AppError::ArchivePasswordRequired`] で終わる。
-    /// - 作成した 7z は**ヘッダーが平文**なので、鍵を認証する材料が書庫に無い。誤鍵と破損を
-    ///   原理的に区別できず、尋ね直しを 1 度で打ち切って
-    ///   [`AppError::ArchiveIntegrityFailed`] へ倒れる。ここを「パスワードが違います」に
-    ///   寄せると、正しい鍵で壊れた書庫を開こうとした利用者が同じ鍵を入れ続けることになる。
+    /// - ZIP has a password verification value, so a wrong key is clearly recognized, and if asking
+    ///   again is still wrong it ends with [`AppError::ArchivePasswordRequired`].
+    /// - The 7z we create has a **plaintext header**, so the archive has nothing to authenticate
+    ///   the key with. A wrong key and corruption cannot be distinguished in principle, so asking
+    ///   again is cut off after one time and it falls to [`AppError::ArchiveIntegrityFailed`]. If
+    ///   this were moved to "Incorrect password", a user trying to open a broken archive with the
+    ///   correct key would keep entering the same key.
     ///
-    /// 期待値を形式ごとに書き下すのは、この違いが**ヘッダー暗号化を off にした帰結**として
-    /// 意図したものだから。緩い `matches!` で束ねると、どちらかが別の理由で壊れても気付けない。
+    /// The expected values are written out per format because this difference is intended as **a
+    /// consequence of turning header encryption off**. Bundling them with a loose `matches!` would
+    /// not notice if either one broke for another reason.
     #[test]
     fn a_password_protected_archive_rejects_the_wrong_password() {
         for format in ArchiveFormat::ALL.iter().filter(|f| f.supports_password()) {
             let temp = tempfile::tempdir().unwrap();
-            // 尋ね直しにも同じ誤鍵を返す（正解を混ぜると通ってしまい何も試さない）。
+            // Return the same wrong key for the ask-again too (mixing in the right answer would let
+            // it pass and test nothing).
             let source = RecordingPasswordSource::new(&[Some("wrong"), Some("wrong")]);
             let (dest, result) =
                 compress_encrypted_then_extract(*format, "hunter2", temp.path(), Some(&source));
 
-            let err = result.expect_err("誤った鍵で展開できてしまった");
+            let err = result.expect_err("extraction succeeded with a wrong key");
             let ok = match format {
                 ArchiveFormat::Zip => matches!(err, AppError::ArchivePasswordRequired(_)),
                 ArchiveFormat::SevenZ => matches!(err, AppError::ArchiveIntegrityFailed(_)),
-                _ => unreachable!("鍵に対応するのは ZIP と 7z だけ"),
+                _ => unreachable!("only ZIP and 7z support a key"),
             };
-            assert!(ok, "{format:?}: 想定と違う終わり方をした: {err:?}");
+            assert!(ok, "{format:?}: ended in an unexpected way: {err:?}");
             assert!(
                 source.accepted().is_empty(),
-                "{format:?}: 通らなかった鍵を確定として扱っている"
+                "{format:?}: a key that did not work was treated as confirmed"
             );
             assert!(
                 extracted_relative_paths(&dest).is_empty(),
-                "{format:?}: 誤鍵なのに展開先へ何か書かれた"
+                "{format:?}: something was written to the destination although the key was wrong"
             );
         }
     }
 
-    /// **7z のヘッダーは暗号化しない**（7-Zip GUI の「ファイル名を暗号化」既定 off に揃える）。
+    /// **The 7z header is not encrypted** (aligned with the default-off "Encrypt file names" of the
+    /// 7-Zip GUI).
     ///
-    /// 一覧が鍵なしで出ることを、閲覧側プロバイダーで直接確かめる。ヘッダーごと暗号化すると
-    /// `archive://` で開いた瞬間にプロンプトが出る書庫になり、既定として強すぎる。
+    /// That the listing appears without a key is checked directly with the browsing-side provider.
+    /// Encrypting the header along with it would make an archive that shows a prompt the moment it
+    /// is opened as `archive://`, which is too strong as a default.
     #[test]
     fn a_password_protected_7z_still_lists_its_entries_without_the_password() {
         let temp = tempfile::tempdir().unwrap();
@@ -6469,15 +6875,15 @@ mod tests {
             sevenz_rust2::ArchiveReader::open(&archive_path, sevenz_rust2::Password::empty());
         assert!(
             opened.is_ok(),
-            "鍵なしで開けない＝ヘッダーまで暗号化されている"
+            "cannot be opened without a key = even the header is encrypted"
         );
     }
 
-    /// **ZIP のファイルエントリだけが暗号化される**（ディレクトリエントリには掛けない）。
+    /// **Only the file entries of a ZIP are encrypted** (the directory entries are not locked).
     ///
-    /// 掛けても秘密は増えない（中身が 0 バイト）一方で、長さ 0 の AES ストリームの解釈は
-    /// 実装ごとに揺れる。ここを固定しておかないと、相互運用の失敗が展開の失敗として
-    /// 遠くで表面化する。
+    /// Locking them would not add any secrecy (their content is 0 bytes), while the interpretation
+    /// of a zero-length AES stream varies between implementations. Unless this is pinned, an
+    /// interoperability failure would surface far away as an extraction failure.
     #[test]
     fn a_password_protected_zip_encrypts_files_but_not_directory_entries() {
         let temp = tempfile::tempdir().unwrap();
@@ -6507,16 +6913,20 @@ mod tests {
             let name = entry.name().unwrap().to_string();
             if name.ends_with('/') {
                 dirs += 1;
-                assert!(!entry.encrypted(), "{name}: ディレクトリに鍵が掛かっている");
+                assert!(
+                    !entry.encrypted(),
+                    "{name}: a directory is locked with a key"
+                );
             } else {
                 files += 1;
-                assert!(entry.encrypted(), "{name}: ファイルが暗号化されていない");
+                assert!(entry.encrypted(), "{name}: the file is not encrypted");
             }
         }
-        assert!(files > 0 && dirs > 0, "材料に両方が含まれていない");
+        assert!(files > 0 && dirs > 0, "the material does not contain both");
     }
 
-    /// 鍵 `password` で `secret.txt`（`Top Secret`）1 件の ZIP を作る。エントリは index 0 の 1 つ。
+    /// Creates a ZIP with the single entry `secret.txt` (`Top Secret`) under the key `password`.
+    /// The entry is the single one at index 0.
     fn make_zip_with_password(temp: &Path, password: &str) -> PathBuf {
         let src = temp.join("secret.txt");
         fs::write(&src, b"Top Secret").unwrap();
@@ -6538,8 +6948,9 @@ mod tests {
         archive_path
     }
 
-    /// 鍵のバイト列 `key` で `make_zip_with_password` のエントリが**末尾まで**読めるか（構築だけ
-    /// では AES の 2 バイトの検証値を 1/65536 で通るので、読み切って認証コードまで見る）。
+    /// Whether the entry of `make_zip_with_password` can be read **to the end** with the key byte
+    /// string `key` (construction alone passes the 2-byte AES verification value with probability
+    /// 1/65536, so it reads through and looks even at the authentication code).
     fn opens_with_key_bytes(archive_path: &Path, key: &[u8]) -> bool {
         let mut archive = zip::ZipArchive::new(File::open(archive_path).unwrap()).unwrap();
         let Ok(mut entry) = archive.by_index_decrypt(0, key) else {
@@ -6549,13 +6960,15 @@ mod tests {
         entry.read_to_end(&mut sink).is_ok() && sink == b"Top Secret"
     }
 
-    /// **作った ZIP の鍵は ANSI コードページのバイト列**（#2178）。同じ機の 7-Zip / bsdtar が
-    /// `秘密` で開けるのはこの形（実測）。UTF-8 で暗号化する元の実装では、NextFiler で作った
-    /// 非 ASCII 鍵の書庫が他のツールで「パスワードが違います」になる。
+    /// **The key of a created ZIP is a byte string in the ANSI code page** (#2178). This is the
+    /// form that 7-Zip / bsdtar on the same machine can open with `秘密` (measurement). With the
+    /// original implementation that encrypted in UTF-8, an archive created by NextFiler with a
+    /// non-ASCII key would give "Incorrect password" in other tools.
     ///
-    /// 鍵の `§` は 932 / 1252 / 1250 / 1251 / 936 / 949 / 950 のどれにもあり、UTF-8
-    /// （`C2 A7`）とはバイト列が違うので、CI 機の ACP に依らず「UTF-8 では開けない」まで確かめ
-    /// られる（ACP が 65001 のときだけ両者が一致し、その確認は自明に飛ぶ）。
+    /// The `§` of the key exists in every one of 932 / 1252 / 1250 / 1251 / 936 / 949 / 950, and
+    /// its byte string differs from UTF-8 (`C2 A7`), so regardless of the CI machine's ACP we can
+    /// even confirm that "it cannot be opened with UTF-8" (only when the ACP is 65001 do the two
+    /// coincide, and that check is trivially skipped).
     #[test]
     fn a_created_zip_is_keyed_in_the_ansi_code_page() {
         use crate::infrastructure::zip_utils::{ansi_code_page, password_bytes};
@@ -6567,18 +6980,19 @@ mod tests {
         let acp_key = password_bytes(password, ansi_code_page());
         assert!(
             opens_with_key_bytes(&archive_path, &acp_key),
-            "ACP のバイト列で開けない"
+            "cannot be opened with the ACP byte string"
         );
         if acp_key != password.as_bytes() {
             assert!(
                 !opens_with_key_bytes(&archive_path, password.as_bytes()),
-                "UTF-8 のバイト列でも開ける＝ACP で暗号化していない"
+                "it opens with the UTF-8 byte string too = it was not encrypted in the ACP"
             );
         }
     }
 
-    /// **ACP に表せない文字を含む鍵は UTF-8 で暗号化する**——rar と違って `char*` の入口では
-    /// ないので拒まない。NextFiler 自身（候補の UTF-8）と Unix のツールでは開ける。
+    /// **A key containing a character the ACP cannot represent is encrypted in UTF-8** — unlike
+    /// rar, the entry point is not a `char*`, so it is not rejected. It can be opened by NextFiler
+    /// itself (the UTF-8 candidate) and by Unix tools.
     #[test]
     fn a_key_the_code_page_cannot_carry_is_written_as_utf8() {
         let temp = tempfile::tempdir().unwrap();
@@ -6587,7 +7001,7 @@ mod tests {
 
         assert!(
             opens_with_key_bytes(&archive_path, password.as_bytes()),
-            "UTF-8 のバイト列で開けない"
+            "cannot be opened with the UTF-8 byte string"
         );
     }
 }

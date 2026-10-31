@@ -480,7 +480,7 @@ passes it, and the editor (`zip_edit.rs`) rewrites the whole archive to a tempor
 atomically with `ReplaceFileW` (ACLs, attributes and creation time are preserved). `writable.rs` has no call to `ReplaceFileW`.
 If another program has the archive open, the replacement fails and the archive stays unchanged.
 Access denied (a folder where a temporary file cannot be created, an archive with the read-only attribute) is reported with the same dedicated wording
-as the writes of other direct APIs ([elevation.md §6](../specs/operations/elevation.md) (the section on operations that do not go through the shell); #2710).
+as the writes of other direct APIs ([elevation.md §6](../specs/operations/elevation.md#6-operations-that-do-not-go-through-the-shell); #2710).
 
 The archive FS also has the following capabilities related to writing.
 
@@ -565,7 +565,7 @@ they have no classification that needs the distinction of origin, so the result 
   page** is the per-archive override (#1502) — the value used for decoding is decided by "which archive is open", so it is looked up
   using the archive path received in each call of `list_*` / `exists` / `read_entry`, **once per call** (not per entry).
   The default when there is no override is the setting `zip_filename_encoding` (`GetACP()` is saved at first launch;
-  [configuration.md 1.3](../specs/operations/configuration.md) (the first-launch determination of zip_filename_encoding)),
+  [configuration.md 1.3](../specs/operations/configuration.md#13-initial-determination-of-zip_filename_encoding)),
   which `main.rs` supplies. `ZipArchiveProvider::with_code_page(cp)` is a shortcut for tests that builds one with a fixed value, and
   the `Default` implementation is for tests and backward compatibility that assume `CP_UTF8` (65001).
   The same `ArchiveEncoding` is **also used by the extract command** (`LocalFileSystem::with_zip_encoding`; #1283).

@@ -22,18 +22,18 @@ mod udf;
 #[derive(Default)]
 pub struct IsoArchiveProvider;
 
-/// `Read + Seek` の読み口（[`SharedSource`] が箱に入れる型）。
+/// A `Read + Seek` reader (the type [`SharedSource`] puts in a box).
 trait ReadSeek: Read + Seek {}
 impl<T: Read + Seek> ReadSeek for T {}
 
-/// UDF の試行と ISO 9660 の試行で**共有する** 1 本の読み口（#2088）。
+/// The single reader **shared** by the UDF attempt and the ISO 9660 attempt (#2088).
 ///
-/// `UdfVolume::open` も `IsoImage::open` も読み口を値で受け取って所有するので、素朴に書くと
-/// UDF で開けなかったときに ISO 9660 のためにもう 1 回ファイルを開くことになる（以前は
-/// そうしていた）。`Rc<RefCell<_>>` の複製を両方へ渡せば open は 1 回で済み、読み口の失敗の
-/// 記録（[`SourceFailure`]）も 1 つで両方の試行を覆う。同時に借りる者はいない——
-/// `IsoView` は UDF か ISO 9660 のどちらか 1 つだけを持ち、`read` / `seek` の呼び出しの
-/// 中でしか借りない。
+/// Both `UdfVolume::open` and `IsoImage::open` take the reader by value and own it, so written
+/// naively, when UDF cannot be opened the file would be opened once more for ISO 9660 (that is
+/// what was done before). Passing a clone of `Rc<RefCell<_>>` to both needs only one open, and the
+/// record of reader failures ([`SourceFailure`]) is likewise a single one covering both attempts.
+/// Nobody borrows it at the same time — `IsoView` holds only one of UDF or ISO 9660, and borrows
+/// only inside a `read` / `seek` call.
 #[derive(Clone)]
 struct SharedSource<'a>(Rc<RefCell<dyn ReadSeek + 'a>>);
 
@@ -55,9 +55,9 @@ impl Seek for SharedSource<'_> {
     }
 }
 
-/// ISO 9660 ファイル名のバージョン番号サフィックス（`;1` など）を除去する。
-/// `;` 以降が全て ASCII 数字の場合のみ除去し、Rock Ridge 名に含まれる
-/// セミコロン（`foo;bar.txt` など）は保持する。
+/// Removes the version-number suffix (such as `;1`) of an ISO 9660 file name.
+/// It is removed only when everything after the `;` is ASCII digits, and semicolons contained
+/// in Rock Ridge names (such as `foo;bar.txt`) are kept.
 fn strip_version(name: &str) -> &str {
     if let Some(idx) = name.rfind(';')
         && name[idx + 1..].chars().all(|c| c.is_ascii_digit())
@@ -67,13 +67,13 @@ fn strip_version(name: &str) -> &str {
     name
 }
 
-/// `DirDateTime`（ISO 9660 の 7 バイト日時形式）を `SystemTime` に変換する。
-/// DirDateTime は repr(C) で year/month/day/hour/min/sec/tz_offset の順に格納される。
+/// Converts a `DirDateTime` (the 7-byte date-time format of ISO 9660) to a `SystemTime`.
+/// DirDateTime is `repr(C)` and stores year/month/day/hour/min/sec/tz_offset in that order.
 fn dir_datetime_to_system_time(dt: &DirDateTime) -> Option<SystemTime> {
-    // SAFETY: DirDateTime は #[repr(C)] + bytemuck::Pod で、7バイト固定レイアウト。
+    // SAFETY: DirDateTime is #[repr(C)] + bytemuck::Pod, with a fixed 7-byte layout.
     let bytes = unsafe { std::slice::from_raw_parts(dt as *const DirDateTime as *const u8, 7) };
     let year = 1900i32 + bytes[0] as i32;
-    // bytes[6] は 15 分単位の GMT オフセット（符号付き i8）
+    // bytes[6] is the GMT offset in 15-minute units (signed i8)
     let gmt_offset = bytes[6] as i8;
     naive_to_system_time_with_offset(
         year,
@@ -86,7 +86,8 @@ fn dir_datetime_to_system_time(dt: &DirDateTime) -> Option<SystemTime> {
     )
 }
 
-/// 日時フィールドと GMT オフセット（15 分単位の符号付き i8）から `SystemTime` を構築する。
+/// Builds a `SystemTime` from the date-time fields and a GMT offset (a signed i8 in 15-minute
+/// units).
 fn naive_to_system_time_with_offset(
     year: i32,
     month: u32,
@@ -103,28 +104,31 @@ fn naive_to_system_time_with_offset(
     Some(SystemTime::from(dt.with_timezone(&chrono::Utc)))
 }
 
-/// 一覧・存在確認・読み取りが共通して使う名前空間。
+/// The namespace that listing, existence checks and reading all use.
 ///
-/// ISO は同じ内容を複数の名前空間で持てる（UDF / ISO 9660 の生名 / Rock Ridge / Joliet）。
-/// **どれを見るかを 1 か所で決めて全経路へ配る**——経路ごとに選ぶと、一覧に出た名前で
-/// `exists` が引けない・読めないという食い違いが出る。その 1 か所が [`IsoView::open`]。
+/// An ISO can hold the same contents in several namespaces (UDF / the raw ISO 9660 names / Rock
+/// Ridge / Joliet). **Decide which one to look at in a single place and distribute it to every
+/// route** — if each route chose for itself, a name that appeared in the listing could not be
+/// looked up by `exists` or could not be read. That single place is [`IsoView::open`].
 enum IsoView<'a> {
-    /// UDF 名前空間（#1856）。走査と読み取りは [`udf`] が持つ。
+    /// The UDF namespace (#1856). Scanning and reading are done by [`udf`].
     Udf(udf::UdfView<'a>),
-    /// ISO 9660 系。`namespace` が生名 / Rock Ridge / Joliet のどれを読むかを持つ。
+    /// ISO 9660 family. `namespace` says which of raw names / Rock Ridge / Joliet is read.
     Iso9660 {
         image: IsoImage<SharedSource<'a>>,
         namespace: IsoNamespace,
-        /// 読み口の失敗の記録。走査・読み取りの失敗を「壊れている」「読めない 1 件」と
-        /// 見なす前に見る（#2088）。
+        /// The record of reader failures. It is checked before a scan or read failure is treated
+        /// as "broken" or "one unreadable entry" (#2088).
         failure: SourceFailure,
     },
 }
 
-/// 走査が読めなかった 1 件を**飛ばしてよいか**（#2088。zip の `skip_or_io` と同じ規則）。
+/// Whether **an entry the scan could not read may be skipped** (#2088; the same rule as zip's
+/// `skip_or_io`).
 ///
-/// 壊れたレコードは従来どおり飛ばすが、読み口が自分の失敗を記録していれば出所は環境側で、
-/// 飛ばすと瞬断が「不完全な一覧」「存在しない」に化ける。そのときは `Err(Io)` を返す。
+/// A broken record is skipped as before, but if the reader has recorded a failure of its own, the
+/// source is the environment, and skipping it would turn a momentary drop into an "incomplete
+/// listing" or "does not exist". In that case it returns `Err(Io)`.
 fn skip_or_io(failure: &SourceFailure) -> Result<(), AppError> {
     match failure.take() {
         Some(io) => Err(AppError::Io(io)),
@@ -132,16 +136,16 @@ fn skip_or_io(failure: &SourceFailure) -> Result<(), AppError> {
     }
 }
 
-/// ISO 9660 系のどの名前空間を読むか。
+/// Which ISO 9660-family namespace is read.
 #[derive(Clone, Copy)]
 struct IsoNamespace {
-    /// この名前空間のルートディレクトリ。
+    /// The root directory of this namespace.
     root: DirectoryRef,
-    /// エントリ名が UCS-2BE（Joliet）で書かれている。
+    /// Entry names are written in UCS-2BE (Joliet).
     joliet: bool,
 }
 
-/// 名前空間に依らないディレクトリの指し先。
+/// What a directory points at, independent of the namespace.
 #[derive(Clone, Copy)]
 enum DirRef {
     Udf(udf::IcbRef),
@@ -149,7 +153,8 @@ enum DirRef {
 }
 
 impl DirRef {
-    /// このディレクトリの同一性。走査が同じディレクトリへ戻ったことを見るために使う。
+    /// The identity of this directory. Used to notice that a scan has come back to the same
+    /// directory.
     fn id(&self) -> u64 {
         match self {
             DirRef::Udf(icb) => icb.logical_block_num as u64,
@@ -158,7 +163,7 @@ impl DirRef {
     }
 }
 
-/// 名前空間に依らないエントリ 1 件。
+/// One entry, independent of the namespace.
 struct ViewEntry {
     name: String,
     is_dir: bool,
@@ -167,57 +172,62 @@ struct ViewEntry {
     body: EntryBody,
 }
 
-/// エントリの中身へ辿り着くための、名前空間ごとの手掛かり。
+/// The per-namespace clue for reaching an entry's contents.
 ///
-/// ISO 9660 側を箱に入れているのは、`DirEntry` が RRIP のメタデータと追加 extent の
-/// `Vec` を抱えていて、UDF 側（ICB 16 バイト）との差が大きいため。
+/// The ISO 9660 side is boxed because `DirEntry` holds the RRIP metadata and a `Vec` of
+/// additional extents, which makes it much larger than the UDF side (a 16-byte ICB).
 enum EntryBody {
     Udf(udf::IcbRef),
     Iso9660(Box<DirEntry>),
 }
 
 impl<'a> IsoView<'a> {
-    /// 使う名前空間を決める。**優先順を書き下すのはここだけ**。
+    /// Decides which namespace to use. **This is the only place that spells out the priority
+    /// order.**
     ///
-    /// 順は **UDF → Rock Ridge → Joliet → ISO 9660 の生名**。
+    /// The order is **UDF → Rock Ridge → Joliet → the raw ISO 9660 names**.
     ///
-    /// UDF が頭なのは Windows がそう振る舞うから——UDF を持つ ISO では、ISO 9660 側に
-    /// 何が書かれていても Windows は UDF の名前を出す（IMAPI2FS で `Fs=4/5/7` の 3 種を
-    /// 作り `Mount-DiskImage` の列挙と突き合わせて実測）。UDF 名は Joliet の 64 文字上限も
-    /// 受けない。**UDF だけを持つ ISO は、ここを通らないと開くことすらできない**
-    /// ——`IsoImage::open` は LBA 16 に `CD001` を要求するが、UDF はそこに `BEA01` を置く。
+    /// UDF comes first because that is how Windows behaves — for an ISO that has UDF, Windows
+    /// shows the UDF names whatever is written on the ISO 9660 side (measured by making three
+    /// kinds of `Fs=4/5/7` with IMAPI2FS and matching them against the `Mount-DiskImage`
+    /// listing). UDF names are also free of Joliet's 64-character limit. **An ISO that has only
+    /// UDF cannot even be opened unless it goes through here** — `IsoImage::open` requires
+    /// `CD001` at LBA 16, but UDF puts `BEA01` there.
     ///
-    /// 続く 3 つは `hadris-iso` の `RootDirs::best_choice()` が持つ序列と同じだが、
-    /// **条件をここに書き下す**——あちらの順位は公開されていない係数表
-    /// （`EntryType::usefulness`）で決まるので、`Ord` に委ねると上流が係数を変えたときに
-    /// 黙って別の名前空間へ移る。同じ理由で `hadris-optical` の `OpenPolicy::PreferUdf`
-    /// にも乗らない。
+    /// The following three are the same ranking that `hadris-iso`'s `RootDirs::best_choice()`
+    /// has, but **the conditions are spelled out here** — its ranking is decided by an
+    /// unpublished coefficient table (`EntryType::usefulness`), so leaving it to `Ord` would
+    /// silently move to a different namespace when upstream changes the coefficients. For the
+    /// same reason we do not rely on `hadris-optical`'s `OpenPolicy::PreferUdf` either.
     ///
-    /// Rock Ridge を Joliet より上に置くのは、NM が全エントリに入るのが普通で、
-    /// Joliet の 64 文字上限も受けないため（両方持つ ISO で実測）。
+    /// Rock Ridge is placed above Joliet because NM is normally present on every entry and is
+    /// free of Joliet's 64-character limit (measured on an ISO that has both).
     fn open(archive_path: &Path, cancel: Option<&'a AtomicBool>) -> Result<Self, AppError> {
-        // `archive_path` を [`ArchiveSource`] 経由で開く（#2088）。NAS 上の一過性ネットワーク
-        // エラーは `ArchiveSource` が自動的に開き直して再開する。UDF と ISO 9660 の両方の
-        // 試行がこの 1 回の open に乗る（[`SharedSource`]）。
+        // Open `archive_path` through [`ArchiveSource`] (#2088). A transient network error on a
+        // NAS is reopened and resumed automatically by `ArchiveSource`. Both the UDF attempt and
+        // the ISO 9660 attempt ride on this single open ([`SharedSource`]).
         let source = ArchiveSource::open(archive_path, cancel).map_err(AppError::Io)?;
         let failure = source.failure();
         Self::open_with(source, failure)
     }
 
-    /// 読み口から開く（`open` の実体。読み口を差し替えたテストから呼べるよう分けてある）。
+    /// Opens from a reader (the substance of `open`; split out so tests that swap the reader can
+    /// call it).
     ///
-    /// **読み口の記録は先に見る**（#2088）。`UdfVolume::open` / `IsoImage::open` /
-    /// 名前空間の選択はどれも読み口を読む。そこで再開を使い切った失敗を、UDF 側は
-    /// 「UDF でない」と見なして ISO 9660 へ落ち、ISO 9660 側は文字列に潰して「壊れている」に
-    /// する——どちらも環境側の失敗を別の答えに化けさせる。
+    /// **Check the reader's record first** (#2088). `UdfVolume::open`, `IsoImage::open` and the
+    /// namespace selection all read from the reader. A failure there that used up the resume is
+    /// taken by the UDF side as "not UDF" and falls back to ISO 9660, and the ISO 9660 side
+    /// flattens it into a string and makes it "broken" — either way a failure on the environment
+    /// side is turned into a different answer.
     fn open_with(source: impl ReadSeek + 'a, failure: SourceFailure) -> Result<Self, AppError> {
         let mut source = SharedSource::new(source);
 
-        // UDF として開けなかったら黙って ISO 9660 へ落ちる。UDF を持たない ISO が
-        // 大半で、そこでの失敗は「無い」という答えそのものだから——`parse_vrs` は
-        // LBA 16 から 16 セクターしか走査しないので空振りは安い。ボリューム認識
-        // シーケンスはあるが構造が壊れている ISO も、ISO 9660 側が読めるなら読む。
-        // **読み口の失敗だけは落とさない**——「無い」ではなく「読めなかった」だから。
+        // If it cannot be opened as UDF, silently fall back to ISO 9660. Most ISOs have no UDF,
+        // and a failure there is itself the answer "there is none" — `parse_vrs` scans only 16
+        // sectors from LBA 16, so a miss is cheap. An ISO that has a volume recognition sequence
+        // but a broken structure is also read, if the ISO 9660 side can read it.
+        // **Only a reader failure is not swallowed** — because it is not "there is none" but
+        // "could not be read".
         match udf::UdfView::open_with(source.clone(), failure.clone()) {
             Ok(view) => return Ok(IsoView::Udf(view)),
             Err(AppError::Io(e)) => return Err(AppError::Io(e)),
@@ -231,8 +241,9 @@ impl<'a> IsoView<'a> {
             })
         })?;
         let namespace = IsoNamespace::select(&image);
-        // 名前空間の選択（SVD の走査）は読めなくなったら打ち切って生名へ倒れる。
-        // それが読み口の失敗なら、別の名前空間で黙って開かずに落とす。
+        // The namespace selection (the SVD scan) cuts off when it can no longer read, and falls
+        // back to the raw names. If that was a reader failure, fail instead of silently opening
+        // with a different namespace.
         if let Some(io) = failure.take() {
             return Err(AppError::Io(io));
         }
@@ -243,7 +254,7 @@ impl<'a> IsoView<'a> {
         })
     }
 
-    /// ルートディレクトリ。
+    /// The root directory.
     fn root(&self) -> DirRef {
         match self {
             IsoView::Udf(view) => DirRef::Udf(view.root()),
@@ -251,10 +262,10 @@ impl<'a> IsoView<'a> {
         }
     }
 
-    /// ディレクトリ直下のエントリを、イメージ上の記録順のまま返す。
+    /// Returns the entries directly under a directory, in the order recorded on the image.
     ///
-    /// 読めなかった 1 件は飛ばす（ISO 9660 側は元からそうしている）。ディレクトリ自体を
-    /// 開けなければ `Err`。
+    /// One entry that could not be read is skipped (the ISO 9660 side has always done so). `Err`
+    /// if the directory itself cannot be opened.
     fn read_dir(&self, dir: DirRef) -> Result<Vec<ViewEntry>, AppError> {
         match (self, dir) {
             (IsoView::Udf(view), DirRef::Udf(icb)) => Ok(view
@@ -280,9 +291,9 @@ impl<'a> IsoView<'a> {
                 for item in image.open_dir(dir_ref).entries() {
                     let item = match item {
                         Ok(item) => item,
-                        // 壊れたレコード 1 件で一覧を出せなくしない（従来どおり飛ばす）が、
-                        // **読み口の失敗は飛ばさない**（#2088）——飛ばすと NAS の瞬断が
-                        // 「不完全な一覧」に化ける。
+                        // One broken record does not make the listing impossible (skipped as
+                        // before), but **a reader failure is not skipped** (#2088) — skipping it
+                        // would turn a momentary NAS drop into an "incomplete listing".
                         Err(_) => {
                             skip_or_io(failure)?;
                             continue;
@@ -301,22 +312,25 @@ impl<'a> IsoView<'a> {
                 }
                 Ok(entries)
             }
-            // `DirRef` は必ずそれを返した `IsoView` へ渡される（この型の外へ出さない）。
+            // A `DirRef` is always handed back to the `IsoView` that returned it (it is not let
+            // out of this type).
             _ => Err(AppError::ArchiveError(
                 "iso: namespace and directory reference do not match".into(),
             )),
         }
     }
 
-    /// ディレクトリのエントリを、その中へ降りるための参照にする。
+    /// Turns a directory entry into a reference for descending into it.
     ///
-    /// ファイルには `None` を返す。UDF ではディレクトリもファイルも同じ ICB で指されるので、
-    /// ここで切らないと**ファイルを開ける「ディレクトリ」として答えてしまう**
-    /// （ISO 9660 側は `as_dir_ref` 自身が弾く）。呼び出し側の `is_dir` 判定を当てにしない。
+    /// Returns `None` for a file. In UDF both directories and files are pointed at by the same
+    /// ICB, so unless it is cut off here it would **answer with a "directory" that is really a
+    /// file** (the ISO 9660 side is rejected by `as_dir_ref` itself). Do not rely on the caller's
+    /// `is_dir` decision.
     ///
-    /// `Ok(None)` は「降りられない」（ファイル・壊れたレコード）。ISO 9660 側は Rock Ridge の
-    /// CL（再配置ディレクトリ）があると `DirEntry::as_dir_ref` がイメージを読むので、
-    /// そこで読み口が再開を使い切った失敗だけは `Err(Io)` で伝える（#2088 セルフレビュー）。
+    /// `Ok(None)` means "cannot descend" (a file, a broken record). On the ISO 9660 side,
+    /// `DirEntry::as_dir_ref` reads the image when there is a Rock Ridge CL (relocated
+    /// directory), so only a failure there that used up the reader's resume is reported as
+    /// `Err(Io)` (self-review of #2088).
     fn as_dir_ref(&self, entry: &ViewEntry) -> Result<Option<DirRef>, AppError> {
         if !entry.is_dir {
             return Ok(None);
@@ -333,7 +347,7 @@ impl<'a> IsoView<'a> {
         }
     }
 
-    /// エントリ内容を読む。`limit` が `Some` なら先頭 `limit` バイトまで。
+    /// Reads the entry's contents. If `limit` is `Some`, up to the first `limit` bytes.
     fn read_entry(&self, entry: &ViewEntry, limit: Option<u64>) -> Result<Vec<u8>, AppError> {
         match (self, &entry.body) {
             (IsoView::Udf(view), EntryBody::Udf(icb)) => view.read_file(icb, limit),
@@ -351,12 +365,13 @@ impl<'a> IsoView<'a> {
 }
 
 impl IsoNamespace {
-    /// ISO 9660 系のうちどれを読むかを決める。順序の根拠は [`IsoView::open`] にある。
+    /// Decides which of the ISO 9660 family is read. The grounds for the order are in
+    /// [`IsoView::open`].
     fn select(image: &IsoImage<SharedSource<'_>>) -> Self {
         let best = image.root_dir();
         let entry_type = best.entry_type();
 
-        // クレートが Joliet として検出できていれば、変わるのは名前の読み方だけ。
+        // If the crate detected it as Joliet, only the way names are read changes.
         if matches!(entry_type, EntryType::Joliet { .. }) {
             return Self {
                 root: best.dir_ref(),
@@ -379,14 +394,16 @@ impl IsoNamespace {
         }
     }
 
-    /// エントリの表示名を返す。
+    /// Returns the display name of an entry.
     ///
-    /// RRIP 代替名（NM entry）がある場合はそのまま返す。セミコロンを含む名前も有効なため
-    /// strip_version を適用しない。生名の場合のみバージョン番号サフィックスを除去する。
+    /// If there is a RRIP alternate name (NM entry) it is returned as is. A name containing a
+    /// semicolon is also valid, so `strip_version` is not applied. Only for a raw name is the
+    /// version-number suffix removed.
     ///
-    /// `joliet` のときに RRIP 名が混ざることはない——`hadris-iso` は SUSP を検出したときしか
-    /// `DirEntry::rrip` を組まず、[`Self::select`] が Joliet を選ぶのは RRIP が無いときだけ。
-    /// つまり Joliet レコードの system use 領域が SUSP と誤読されて偽の名前が出る余地は無い。
+    /// A RRIP name never gets mixed in when `joliet` is set — `hadris-iso` builds
+    /// `DirEntry::rrip` only when it detects SUSP, and [`Self::select`] chooses Joliet only when
+    /// there is no RRIP. So there is no room for a Joliet record's system use area to be misread
+    /// as SUSP and produce a false name.
     fn display_name(&self, entry: &DirEntry) -> String {
         if let Some(ref rrip) = entry.rrip
             && let Some(ref nm) = rrip.alternate_name
@@ -394,8 +411,8 @@ impl IsoNamespace {
             return nm.clone();
         }
         let raw = if self.joliet {
-            // Joliet 名は UCS-2BE。`decode_joliet_name` は `;1` を**復号前のバイト列の
-            // 上で**落とすので、ここへ来る時点で残っているのは他の版数だけ。
+            // Joliet names are UCS-2BE. `decode_joliet_name` drops `;1` **on the byte sequence
+            // before decoding**, so by the time we get here only other version numbers remain.
             decode_joliet_name(entry.record.name())
         } else {
             String::from_utf8_lossy(entry.record.name()).into_owned()
@@ -404,27 +421,29 @@ impl IsoNamespace {
     }
 }
 
-/// Joliet の SVD をボリューム記述子から自前で探し、そのルートディレクトリを返す。
+/// Finds the Joliet SVD ourselves from the volume descriptors and returns its root directory.
 ///
-/// `hadris-iso` 2.1 の検出は `JolietLevel::escape_sequence()`——32 バイトを**スペース埋め**で
-/// 返していた——と生の 32 バイトを丸ごと比較した。ところが実際の ISO は同じ欄を **NUL 埋め**で
-/// 書く（Windows の IMAPI2FS 製で実測: `25 2f 45 00 00 …`）。よって一致せず、Joliet は
-/// 常に見落とされた（#1842）。2.5 で書き出しは NUL 埋めに、検出は先頭 3 バイトの比較に
-/// 直ったが、埋め方に依らない判定をクレートの版に預けないよう、ここでは引き続き
-/// 先頭 3 バイトだけを見る `JolietLevel::from_escape_sequence()` で自前に探す。
+/// The detection in `hadris-iso` 2.1 compared the whole raw 32 bytes against
+/// `JolietLevel::escape_sequence()` — which returned 32 bytes **padded with spaces**. But real
+/// ISOs write the same field **padded with NULs** (measured on one made by Windows' IMAPI2FS:
+/// `25 2f 45 00 00 …`). So it never matched, and Joliet was always overlooked (#1842). In 2.5 the
+/// writer was changed to NUL padding and the detection to compare the first 3 bytes, but so as
+/// not to leave a decision that is independent of the padding to the crate's version, we keep
+/// searching ourselves with `JolietLevel::from_escape_sequence()`, which looks only at the first
+/// 3 bytes.
 ///
-/// 複数の SVD があれば水準の高いほうを採る。
+/// If there are several SVDs, the one with the higher level is taken.
 fn find_joliet_root(image: &IsoImage<SharedSource<'_>>) -> Option<DirectoryRef> {
     let mut best: Option<(JolietLevel, DirectoryRef)> = None;
 
     for descriptor in image.read_volume_descriptors() {
-        // 読めなくなったら打ち切る。`VolumeDescriptorIter` は失敗しても終端フラグを
-        // 立てないので、`continue` にするとセクターを進めながら回り続ける。
+        // Cut off when it can no longer be read. `VolumeDescriptorIter` does not set its end flag
+        // even on failure, so with `continue` it would keep looping while advancing sectors.
         let Ok(descriptor) = descriptor else { break };
         let VolumeDescriptor::Supplementary(svd) = descriptor else {
             continue;
         };
-        // version 2 は ISO 9660:1999 の拡張記述子（EVD）で Joliet ではない。
+        // Version 2 is the enhanced volume descriptor (EVD) of ISO 9660:1999 and is not Joliet.
         if svd.header.version != 1 {
             continue;
         }
@@ -449,7 +468,7 @@ fn find_joliet_root(image: &IsoImage<SharedSource<'_>>) -> Option<DirectoryRef> 
     best.map(|(_, root)| root)
 }
 
-/// エントリの最終更新日時を返す。RRIP の TF タイムスタンプがあればそれを優先する。
+/// Returns the entry's last modification time. A RRIP TF timestamp is preferred if there is one.
 fn entry_last_modified(entry: &DirEntry) -> Option<SystemTime> {
     if let Some(ref rrip) = entry.rrip
         && let Some(ref ts) = rrip.timestamps
@@ -469,20 +488,22 @@ fn entry_last_modified(entry: &DirEntry) -> Option<SystemTime> {
     dir_datetime_to_system_time(&entry.header().date_time)
 }
 
-/// ディレクトリを再帰的にたどり、全エントリをフラットに収集する。
+/// Walks directories recursively and collects all entries flat.
 ///
-/// `visited` には既に降りたディレクトリの同一性を入れる。**ディレクトリの指し先は
-/// どちらの名前空間でもイメージ内の位置でしかない**ので、自分の祖先を指すイメージを
-/// 作れば素朴な再帰は戻ってこない（UDF の ICB はとくに作りやすい）。
+/// `visited` holds the identities of the directories already descended into. **In either
+/// namespace, what a directory points at is only a position inside the image**, so a naive
+/// recursion never comes back if an image that points at its own ancestor is built (a UDF ICB is
+/// especially easy to craft).
 ///
-/// 止めるのは祖先に戻ったときだけでなく、**2 度目に見たディレクトリすべて**。UDF の
-/// ディレクトリは親を 1 つしか持てない（`..` の FID は 1 本のポインター）ので、同じ
-/// ディレクトリを 2 度見たらそのイメージは壊れている。祖先だけを見る形にすると、
-/// 同じディレクトリを何度も指す細工で経路数が指数的に増える。
+/// It stops not only when it returns to an ancestor but at **every directory seen a second
+/// time**. A UDF directory can have only one parent (the `..` FID is a single pointer), so if the
+/// same directory is seen twice the image is broken. If only ancestors were checked, a crafted
+/// image pointing at the same directory many times would make the number of routes grow
+/// exponentially.
 ///
-/// 読めないディレクトリは飛ばす（壊れたディレクトリ 1 つで一覧を出せなくしない）が、
-/// **読み口の失敗（`AppError::Io`）は飛ばさず伝える**（#2088）——飛ばすと NAS の瞬断が
-/// 「不完全な一覧」に化ける。
+/// An unreadable directory is skipped (one broken directory does not make the listing
+/// impossible), but **a reader failure (`AppError::Io`) is not skipped and is propagated**
+/// (#2088) — skipping it would turn a momentary NAS drop into an "incomplete listing".
 fn collect_entries_recursive(
     entries: &mut Vec<ArchiveEntry>,
     view: &IsoView<'_>,
@@ -530,8 +551,8 @@ fn collect_entries_recursive(
     Ok(())
 }
 
-/// 開いたイメージの全エントリ（`list_entries` の実体）。読み口を差し替えたテストから呼べるよう、
-/// 開く処理とは分けてある。
+/// All entries of an opened image (the substance of `list_entries`). Split from the opening so
+/// that tests that swap the reader can call it.
 fn entries_of(view: &IsoView<'_>) -> Result<Vec<ArchiveEntry>, AppError> {
     let root = view.root();
     let mut entries = Vec::new();
@@ -540,8 +561,8 @@ fn entries_of(view: &IsoView<'_>) -> Result<Vec<ArchiveEntry>, AppError> {
     Ok(entries)
 }
 
-/// 内部パス文字列（`/` 区切り）を正規化してコンポーネントのスライスを返す。
-/// 空文字列はルートを意味し、空の Vec を返す。
+/// Normalizes an internal path string (`/`-separated) and returns a slice of components.
+/// An empty string means the root and returns an empty Vec.
 fn path_components(internal_path: &str) -> Vec<&str> {
     let trimmed = internal_path.trim_matches('/');
     if trimmed.is_empty() {
@@ -551,12 +572,12 @@ fn path_components(internal_path: &str) -> Vec<&str> {
     }
 }
 
-/// 指定パスのディレクトリを開く。空パスはルートを指す。
-/// 見つからない場合は `Ok(None)` を返す。
+/// Opens the directory at the given path. An empty path points at the root.
+/// Returns `Ok(None)` if it is not found.
 ///
-/// 途中のディレクトリが壊れていて読めないのも「見つからない」だが、**読み口の失敗
-/// （`AppError::Io`）だけは伝える**（#2088 セルフレビュー）——潰すと NAS の瞬断が
-/// 「Directory not found」「Entry not found」に化ける。
+/// A directory along the way that is broken and unreadable is also "not found", but **only a
+/// reader failure (`AppError::Io`) is propagated** (self-review of #2088) — flattening it would
+/// turn a momentary NAS drop into "Directory not found" or "Entry not found".
 fn open_dir_at(view: &IsoView<'_>, internal_path: &str) -> Result<Option<DirRef>, AppError> {
     let mut current = view.root();
     for component in path_components(internal_path) {
@@ -579,7 +600,8 @@ fn open_dir_at(view: &IsoView<'_>, internal_path: &str) -> Result<Option<DirRef>
     Ok(Some(current))
 }
 
-/// 内部パスを「親ディレクトリ」と「末尾の名前」に割る。ルート直下なら親は空。
+/// Splits an internal path into the "parent directory" and the "last name". Directly under the
+/// root, the parent is empty.
 fn split_parent(path_str: &str) -> Option<(&str, &str)> {
     let components = path_components(path_str);
     let target = *components.last()?;
@@ -589,7 +611,8 @@ fn split_parent(path_str: &str) -> Option<(&str, &str)> {
     }
 }
 
-/// 内部パスの表記を揃える（区切りを `/` に、前後の `/` を落とす）。
+/// Normalizes the spelling of an internal path (separators become `/`, leading and trailing `/`
+/// are dropped).
 fn normalize_internal_path(internal_path: &Path) -> String {
     internal_path
         .to_string_lossy()
@@ -691,11 +714,12 @@ impl ArchiveProvider for IsoArchiveProvider {
         read_entry_limited(archive_path, entry_path, None, cancel)
     }
 
-    /// ISO は非圧縮なので展開比による増幅は無いが、申告サイズぶんのバッファを**読む前に
-    /// 確保する**経路がある（ISO 9660 側の `read_file()` は `vec![0u8; total_size()]`）。
-    /// 嘘の `data_len` / `information_length` で巨大な確保を起こせるため、`limit` を
-    /// 超える分は確保も読み取りもしない（#1091）。どちらの名前空間でも extent を辿って
-    /// 必要なぶんだけ範囲読みする。
+    /// An ISO is uncompressed, so there is no amplification by an extraction ratio, but there is
+    /// a route that **allocates a buffer of the declared size before reading** (the ISO 9660
+    /// side's `read_file()` is `vec![0u8; total_size()]`). A false `data_len` /
+    /// `information_length` can trigger a huge allocation, so nothing past `limit` is allocated
+    /// or read (#1091). In either namespace it follows the extents and reads only the needed
+    /// range.
     fn read_entry_bounded(
         &self,
         archive_path: &Path,
@@ -707,7 +731,7 @@ impl ArchiveProvider for IsoArchiveProvider {
     }
 }
 
-/// エントリ内容を読む。`limit` が `Some` なら先頭 `limit` バイトまで。
+/// Reads the entry's contents. If `limit` is `Some`, up to the first `limit` bytes.
 fn read_entry_limited(
     archive_path: &Path,
     entry_path: &Path,
@@ -731,29 +755,32 @@ fn read_entry_limited(
     view.read_entry(entry, limit)
 }
 
-/// ISO 9660 の論理セクタ長（バイト）。`hadris_iso` がファイルデータの位置計算に使う値と同じ。
+/// The logical sector length of ISO 9660 (in bytes). The same value `hadris_iso` uses to compute
+/// file data positions.
 const ISO_SECTOR_SIZE: u64 = 2048;
 
-/// `hadris_iso` の I/O エラーを `std::io::Error` へ戻す。
+/// Converts a `hadris_iso` I/O error back to a `std::io::Error`.
 ///
-/// `read_bytes_at` は `hadris-iso` 1.x では `std::io::Error` をそのまま返していたが、
-/// 2.x は移植可能な `ErrorKind` へ潰した独自のエラー型を返す（`Error::erase`。no_std でも
-/// 使えるようにするため元のエラーは保持しない）。ここで対応する `std::io::ErrorKind` へ
-/// 戻し、文言は `Display` から拾う——**この経路のエラー面を `AppError::Io` のまま保つ**
-/// ため。[`read_entry_limited`] 側の `read_file` が `AppError::ArchiveError` なのは、
-/// そちらが元から書庫の解析エラーも混ざる経路だからで、揃える対象ではない。
+/// `read_bytes_at` returned `std::io::Error` as is in `hadris-iso` 1.x, but 2.x returns its own
+/// error type, flattened into a portable `ErrorKind` (`Error::erase`; the original error is not
+/// kept so that it also works in no_std). Here we turn it back into the corresponding
+/// `std::io::ErrorKind` and take the message from `Display` — to **keep this route's error
+/// surface as `AppError::Io`**. The `read_file` on the [`read_entry_limited`] side returns
+/// `AppError::ArchiveError` because that route has always mixed in archive parse errors, so it
+/// is not something to align.
 fn iso_io_error(error: hadris_iso::Error) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::from(error.kind()), error.to_string())
 }
 
-/// エントリの先頭 `limit` バイトまでを extent を辿って読む（ISO 9660 側）。
+/// Reads up to the first `limit` bytes of an entry by following its extents (the ISO 9660 side).
 ///
-/// 確保するのは `min(申告サイズ, limit)` ぶんだけなので、`data_len` が嘘でも過大な確保に
-/// ならない（多重 extent のファイルにも対応する）。
+/// Only `min(declared size, limit)` is allocated, so even a false `data_len` does not lead to an
+/// oversized allocation (multi-extent files are supported too).
 ///
-/// **読み口の記録は先に見る**（#2088）。`hadris-iso` 2.x は元の `io::Error` を保持しない
-/// （`Error::erase`）ので、[`iso_io_error`] で戻しても raw os error は消えている。読み口が
-/// 記録していれば、そちらの原因（os error 59 など）をそのまま返す。
+/// **Check the reader's record first** (#2088). `hadris-iso` 2.x does not keep the original
+/// `io::Error` (`Error::erase`), so even after converting back with [`iso_io_error`] the raw os
+/// error is gone. If the reader has recorded one, return that cause (os error 59 and so on) as
+/// is.
 fn read_entry_prefix(
     image: &IsoImage<SharedSource<'_>>,
     entry: &DirEntry,
@@ -778,7 +805,7 @@ fn read_entry_prefix(
             .map_err(|e| failure_or_io(failure, e, |e| AppError::Io(iso_io_error(e))))?;
         offset += take;
     }
-    // 申告より実 extent が短ければ読めた分だけ返す。
+    // If the real extents are shorter than declared, return only what could be read.
     buffer.truncate(offset);
     Ok(buffer)
 }
@@ -789,7 +816,7 @@ mod tests {
     use crate::infrastructure::archive_entry_test_support::summarize;
     use std::fs::File;
 
-    /// `tests/fixtures/` に置いた ISO のパス。
+    /// The path of an ISO placed in `tests/fixtures/`.
     fn fixture(name: &str) -> std::path::PathBuf {
         let mut path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         path.push("tests/fixtures");
@@ -801,12 +828,14 @@ mod tests {
         fixture("test.iso")
     }
 
-    // --- `tests/fixtures/test.iso` の中身（静的にコミット済みなので期待値は固定できる） ---
+    // --- The contents of `tests/fixtures/test.iso` (committed statically, so the expected values
+    // can be fixed) ---
     //
-    // Rock Ridge の代替名は持たないため表示名は ISO 9660 生名側を通り、大文字のまま
-    // バージョン番号サフィックス（`HELLO.TXT;1` の `;1`）だけが落ちる。
-    // ISO はディレクトリを明示的なレコードとして持つので `SUBDIR` 自身もエントリになる。
-    // 非圧縮フォーマットなので `compressed_size` は `size` と同値。
+    // It has no Rock Ridge alternate names, so the display name goes through the raw ISO 9660
+    // name side: it stays uppercase and only the version-number suffix (the `;1` of
+    // `HELLO.TXT;1`) is dropped.
+    // An ISO holds directories as explicit records, so `SUBDIR` itself is also an entry.
+    // It is an uncompressed format, so `compressed_size` equals `size`.
 
     const ROOT_FILE: &str = "HELLO.TXT";
     const ROOT_FILE_CONTENT: &[u8] = b"Hello, ISO 9660!\n";
@@ -815,7 +844,7 @@ mod tests {
     const INNER_PATH: &str = "SUBDIR/INNER.TXT";
     const INNER_CONTENT: &[u8] = b"Inner file content.\n";
 
-    /// フィクスチャに存在しない名前。否定側の検証に使う。
+    /// A name that does not exist in the fixture. Used for the negative checks.
     const MISSING: &str = "NONEXISTENT_XYZ.TXT";
 
     fn root_file_size() -> u64 {
@@ -834,16 +863,16 @@ mod tests {
         assert!(!provider.supports(Path::new("file.zip")));
     }
 
-    /// 全エントリをフラットに列挙する。並び替えはせずイメージのレコード順にたどり、
-    /// ディレクトリは自身を push してから中へ再帰する。このフィクスチャではルートの
-    /// レコードが `SUBDIR` → `HELLO.TXT` の順なので、間に `SUBDIR` の中身が挟まる。
+    /// Lists all entries flat. It does not sort but follows the image's record order, and a
+    /// directory pushes itself before recursing into it. In this fixture the root's records are
+    /// in the order `SUBDIR` → `HELLO.TXT`, so the contents of `SUBDIR` come in between.
     #[test]
     fn test_iso_list_entries() {
         let entries = IsoArchiveProvider
             .list_entries(&fixture_path(), None)
             .unwrap();
 
-        // list_entries の name はルートからのフルパス（= path と同値）。
+        // The name of list_entries is the full path from the root (the same value as path).
         assert_eq!(
             summarize(&entries),
             vec![
@@ -872,7 +901,7 @@ mod tests {
             .list_directory(&fixture_path(), Path::new(""), None)
             .unwrap();
 
-        // ルート直下はディレクトリが先、その中で名前順。
+        // Directly under the root, directories come first, and by name within each.
         assert_eq!(
             summarize(&entries),
             vec![
@@ -897,7 +926,8 @@ mod tests {
             .list_directory(&iso_path, Path::new(SUBDIR), None)
             .unwrap();
 
-        // list_directory の name は直下のエントリ名だけ、path はルートからのフルパス。
+        // The name of list_directory is only the entry name directly under it; path is the full
+        // path from the root.
         assert_eq!(
             summarize(&sub),
             vec![(
@@ -909,8 +939,8 @@ mod tests {
             )]
         );
 
-        // ディレクトリの照合は大文字小文字を区別しない（ISO 9660 の生名は大文字だが、
-        // 利用者が入力する内部パスの表記は揃わないため）。
+        // Matching directories ignores case (the raw ISO 9660 names are uppercase, but the
+        // spelling of the internal paths users type is not uniform).
         let lowercase = provider
             .list_directory(&iso_path, Path::new(&SUBDIR.to_lowercase()), None)
             .unwrap();
@@ -926,7 +956,7 @@ mod tests {
             provider
                 .list_directory(&iso_path, Path::new("NO_SUCH_DIR"), None)
                 .is_err(),
-            "存在しないディレクトリの列挙はエラーにすべき"
+            "listing a nonexistent directory should be an error"
         );
     }
 
@@ -942,11 +972,11 @@ mod tests {
         let iso_path = fixture_path();
         let provider = IsoArchiveProvider;
 
-        // ルート直下のファイル・ディレクトリ・その配下のファイルをそれぞれ明示的に見る。
+        // Look explicitly at a file directly under the root, a directory, and a file inside it.
         for path in [ROOT_FILE, SUBDIR, INNER_PATH] {
             assert!(
                 provider.exists(&iso_path, Path::new(path), None).unwrap(),
-                "{path} はフィクスチャに存在する"
+                "{path} exists in the fixture"
             );
         }
 
@@ -959,7 +989,7 @@ mod tests {
             !provider
                 .exists(&iso_path, Path::new(&format!("{SUBDIR}/{MISSING}")), None)
                 .unwrap(),
-            "親ディレクトリが存在しても、その配下に無い名前は存在しない"
+            "a name that is not under an existing parent directory does not exist"
         );
         assert!(
             !provider
@@ -969,14 +999,15 @@ mod tests {
                     None
                 )
                 .unwrap(),
-            "親ディレクトリを解決できない場合も存在しない"
+            "it does not exist either when the parent directory cannot be resolved"
         );
     }
 
-    /// 上限を超えるエントリは先頭 `limit` バイトだけ返す（#1091）。
+    /// An entry over the limit returns only the first `limit` bytes (#1091).
     ///
-    /// `read_file()` は申告サイズぶんのバッファを読む前に確保するため、bounded 経路は
-    /// extent を辿って必要なぶんだけ読む。全量読みの先頭と一致することを確認する。
+    /// `read_file()` allocates a buffer of the declared size before reading, so the bounded route
+    /// follows the extents and reads only what is needed. We check that it matches the head of a
+    /// whole read.
     #[test]
     fn bounded_read_returns_only_the_prefix() {
         let iso_path = fixture_path();
@@ -997,18 +1028,19 @@ mod tests {
         assert_eq!(prefix.len(), 4);
         assert_eq!(prefix, whole[..4]);
 
-        // 上限がエントリ全体より大きければ切り詰めない。
+        // If the limit is larger than the whole entry, nothing is truncated.
         let all = provider
             .read_entry_bounded(&iso_path, Path::new(&file_entry.path), 1 << 20, None)
             .expect("read_entry_bounded");
         assert_eq!(all, whole);
     }
 
-    /// エントリ内容を最後まで読む。
+    /// Reads the entry's contents to the end.
     ///
-    /// このテストは `feature = "file-viewer"` で囲まれていたが、`read_entry` はネストした
-    /// アーカイブの取り出しにも使うため常時コンパイルされる（`ArchiveProvider::read_entry`
-    /// の doc を参照）。CI は既定 feature で走るので、ゲートしたままでは検証されない（#709）。
+    /// This test used to be wrapped in `feature = "file-viewer"`, but `read_entry` is also used
+    /// to take out nested archives, so it is always compiled (see the doc of
+    /// `ArchiveProvider::read_entry`). CI runs with the default features, so it would not be
+    /// verified if it stayed gated (#709).
     #[test]
     fn test_iso_read_entry() {
         let iso_path = fixture_path();
@@ -1031,29 +1063,32 @@ mod tests {
             provider
                 .read_entry(&iso_path, Path::new(MISSING), None)
                 .is_err(),
-            "存在しないエントリの読み取りはエラーにすべき"
+            "reading a nonexistent entry should be an error"
         );
         assert!(
             provider
                 .read_entry(&iso_path, Path::new(SUBDIR), None)
                 .is_err(),
-            "ディレクトリはファイルとして読めない"
+            "a directory cannot be read as a file"
         );
     }
 
-    // --- Joliet 名前空間（#1842） ---
+    // --- The Joliet namespace (#1842) ---
     //
-    // フィクスチャはリポジトリに置かず、`hadris-iso` の書き出し（既定 feature の `write`）で
-    // その場から作る（`docs/dev/development/archive_providers.md` の方針）。壊れ方が 2 つ
-    // あり、**分けるのは埋め方 1 つだけ**なので生成のほうが対照を作りやすい:
+    // The fixtures are not kept in the repository but built on the spot with the writer of
+    // `hadris-iso` (`write` in its default features; the policy of
+    // `docs/dev/development/archive_providers.md`). There are two ways it breaks, and **the only
+    // thing that separates them is the padding**, so generating makes it easier to build the
+    // controls:
     //
-    // 1. エスケープシーケンス欄が **NUL 埋め**（実 ISO の形）だと `hadris-iso` は Joliet を
-    //    検出できず、ISO 9660 の生名＝ 8.3 に化ける。非 ASCII は復元不能に潰れる。
-    // 2. **スペース埋め**（`hadris-iso` 自身の書き出し）だと検出はできるが、名前を
-    //    `from_utf8_lossy` で読むと UCS-2BE が NUL 混じりの別物になる。
+    // 1. If the escape-sequence field is **NUL-padded** (the form of a real ISO), `hadris-iso`
+    //    cannot detect Joliet, and names turn into the raw ISO 9660 names = 8.3. Non-ASCII
+    //    collapses irrecoverably.
+    // 2. If it is **space-padded** (`hadris-iso`'s own output), detection works, but reading the
+    //    names with `from_utf8_lossy` turns UCS-2BE into something else mixed with NULs.
     //
-    // どちらの ISO でも見える姿は同じでなければならないので、期待値は
-    // [`assert_joliet_view`] に 1 つだけ持つ。
+    // Both ISOs must look the same, so the expected values are held in one place,
+    // [`assert_joliet_view`].
 
     use hadris_iso::file::JOLIET_MAX_NAME_CHARS;
     use hadris_iso::read::PathSeparator;
@@ -1063,19 +1098,20 @@ mod tests {
 
     const JOLIET_LONG: &str = "Long File Name With Spaces.txt";
     const JOLIET_LONG_CONTENT: &[u8] = b"long ascii";
-    /// 8.3 に落ちると `______~1.TXT` のように**復元不能**になる名前。
+    /// A name that becomes **irrecoverable** like `______~1.TXT` if it falls to 8.3.
     const JOLIET_JA: &str = "日本語ファイル名.txt";
     const JOLIET_JA_CONTENT: &[u8] = b"japanese";
-    /// 8.3 のままでも壊れない名前。Joliet の復号が短い名前を傷つけないことの対照。
+    /// A name that survives even as 8.3. The control showing that Joliet decoding does not harm
+    /// short names.
     const JOLIET_PLAIN: &str = "SHORT.TXT";
     const JOLIET_PLAIN_CONTENT: &[u8] = b"short";
     const JOLIET_DIR: &str = "Sub Folder With Long Name";
     const JOLIET_INNER: &str = "Inner Long Name.txt";
     const JOLIET_INNER_CONTENT: &[u8] = b"inner";
 
-    /// Joliet の識別子は 64 文字で切られるが、Rock Ridge の NM は切られない。
-    /// **64 文字を超える名前は 2 つの名前空間を区別できる唯一の観測点**で、
-    /// これが無いと「Joliet へ倒れた」変異が同じ名前を返して素通りする。
+    /// A Joliet identifier is cut at 64 characters, but a Rock Ridge NM is not. **A name over 64
+    /// characters is the only observation point that tells the two namespaces apart**; without
+    /// it, a mutation that "fell back to Joliet" would return the same name and slip through.
     const RRIP_LONG: &str =
         "Rock Ridge keeps this whole name while Joliet would truncate it at 64.txt";
     const RRIP_LONG_CONTENT: &[u8] = b"rrip";
@@ -1108,7 +1144,7 @@ mod tests {
         ]
     }
 
-    /// Joliet 付きの ISO を組み立てる。`rock_ridge` を立てると Rock Ridge も同時に載る。
+    /// Builds an ISO with Joliet. Setting `rock_ridge` adds Rock Ridge at the same time.
     fn build_iso(files: Vec<IsoFile>, rock_ridge: bool) -> Vec<u8> {
         let options = IsoFormatOptions {
             volume_name: "TESTVOL".to_string(),
@@ -1138,21 +1174,23 @@ mod tests {
             files,
         };
         IsoImageWriter::create(std::io::Cursor::new(Vec::new()), input, options)
-            .expect("Joliet 付きの ISO を生成できる")
+            .expect("an ISO with Joliet can be generated")
             .into_inner()
     }
 
-    /// ISO 9660 の論理セクターのうち、ボリューム記述子列が始まる位置。
+    /// The position, among ISO 9660 logical sectors, where the volume descriptor sequence starts.
     const FIRST_DESCRIPTOR_SECTOR: usize = 16;
-    /// ボリューム記述子の先頭からエスケープシーケンス欄までのバイト数
-    /// （ヘッダー 7 + flags 1 + system_id 32 + volume_id 32 + unused 8 + volume_space_size 8）。
+    /// The number of bytes from the start of a volume descriptor to the escape-sequence field
+    /// (header 7 + flags 1 + system_id 32 + volume_id 32 + unused 8 + volume_space_size 8).
     const ESCAPE_SEQUENCES_OFFSET: usize = 88;
 
-    /// SVD のエスケープシーケンス欄の埋めを `from` から `to` へ書き換え、書き換えた数を返す。
+    /// Rewrites the padding of the SVD's escape-sequence field from `from` to `to` and returns
+    /// the number rewritten.
     ///
-    /// `hadris-iso` 2.5 の書き出しは実 ISO（Windows の IMAPI2FS 製を生バイトで測ると
-    /// `25 2f 45 00 00 …`）と同じ NUL 埋め（2.1 まではスペース埋めだった、#2767）。
-    /// スペース埋めの対照を作るのはここだけ。`from == to` なら書き換えずに埋めを確かめる。
+    /// The output of `hadris-iso` 2.5 is NUL-padded, like a real ISO (measuring one made by
+    /// Windows' IMAPI2FS in raw bytes gives `25 2f 45 00 00 …`); up to 2.1 it was space-padded
+    /// (#2767). This is the only place that builds the space-padded control. With `from == to`
+    /// it checks the padding without rewriting.
     fn repad_escape_sequences(image: &mut [u8], from: u8, to: u8) -> usize {
         let mut patched = 0usize;
         let mut sector = FIRST_DESCRIPTOR_SECTOR;
@@ -1160,26 +1198,28 @@ mod tests {
             let base = sector * ISO_SECTOR_SIZE as usize;
             assert!(
                 base + ISO_SECTOR_SIZE as usize <= image.len(),
-                "終端記述子に当たる前にイメージが尽きた"
+                "the image ran out before reaching the terminator descriptor"
             );
             assert_eq!(
                 &image[base + 1..base + 6],
                 b"CD001",
-                "セクター {sector} がボリューム記述子ではない"
+                "sector {sector} is not a volume descriptor"
             );
-            // 0xFF = 終端記述子、0x02 = SVD。version は SVD の 7 バイト目。
+            // 0xFF = terminator descriptor, 0x02 = SVD. The version is the 7th byte of an SVD.
             match image[base] {
                 0xFF => break,
                 0x02 if image[base + 6] == 1 => {
                     let field = base + ESCAPE_SEQUENCES_OFFSET;
-                    // 埋めが想定と違えば、この書き換えは対照を作れていない
-                    // ——上流が書き出しを変えたら 2 つの ISO が同じ物になり、
-                    // 片方の埋め方の検査が黙って消える（2.1→2.5 で実際に変わった）。
+                    // If the padding is not what was expected, this rewrite has not built a
+                    // control — if upstream changed its output, the two ISOs would become the
+                    // same thing and the check for one of the paddings would silently vanish
+                    // (it actually changed from 2.1 to 2.5).
                     assert!(
                         image[field + 3..field + 32].iter().all(|b| *b == from),
-                        "エスケープシーケンス欄が {from:#04x} 埋めで書かれていない"
+                        "the escape-sequence field is not written with {from:#04x} padding"
                     );
-                    // 先頭 3 バイト（`%/E` など）はそのまま、残りの埋めだけを替える。
+                    // Keep the first 3 bytes (such as `%/E`) and replace only the remaining
+                    // padding.
                     image[field + 3..field + 32].fill(to);
                     patched += 1;
                 }
@@ -1192,14 +1232,15 @@ mod tests {
 
     fn write_iso(dir: &tempfile::TempDir, name: &str, bytes: &[u8]) -> std::path::PathBuf {
         let path = dir.path().join(name);
-        std::fs::write(&path, bytes).expect("ISO を書き出せる");
+        std::fs::write(&path, bytes).expect("the ISO can be written out");
         path
     }
 
-    /// Joliet の名前空間が使われているときに見えるべき姿。
+    /// What should be seen when the Joliet namespace is in use.
     ///
-    /// 一覧・下位ディレクトリ・存在確認・読み取りの 4 経路すべてを通す——**どれか 1 つが
-    /// 別の名前空間を見ていると、一覧に出た名前で開けないという形で壊れる**ため。
+    /// It goes through all four routes — listing, subdirectory, existence check and reading —
+    /// because **if any one of them looks at a different namespace, it breaks in the form that a
+    /// name shown in the listing cannot be opened**.
     fn assert_joliet_view(iso_path: &Path) {
         let provider = IsoArchiveProvider;
         let inner_path = joliet_inner_path();
@@ -1208,7 +1249,7 @@ mod tests {
         let plain_size = JOLIET_PLAIN_CONTENT.len() as u64;
         let inner_size = JOLIET_INNER_CONTENT.len() as u64;
 
-        // ルート直下はディレクトリが先、その中で名前順。
+        // Directly under the root, directories come first, and by name within each.
         assert_eq!(
             summarize(
                 &provider
@@ -1238,8 +1279,8 @@ mod tests {
             )]
         );
 
-        // フラット列挙はレコード順のままなので、並べ替えてから突き合わせる
-        // （順序は書き出し側の都合で、こちらの契約ではない）。
+        // The flat listing stays in record order, so sort before matching (the order is a matter
+        // of the writer, not a contract on our side).
         let mut flat = provider.list_entries(iso_path, None).unwrap();
         flat.sort_by(|a, b| a.path.cmp(&b.path));
         assert_eq!(
@@ -1289,10 +1330,12 @@ mod tests {
         );
     }
 
-    /// 実 ISO の形——エスケープシーケンス欄が NUL 埋め——でも Joliet を使う（#1842）。
+    /// Joliet is used even in the form of a real ISO — the escape-sequence field NUL-padded
+    /// (#1842).
     ///
-    /// `hadris-iso` 2.1 の検出は 32 バイトを丸ごと比較したので、ここは常に見落とされた。
-    /// 自前で SVD を拾わないと、名前は 8.3 に化けて非 ASCII は復元不能になる。
+    /// The detection in `hadris-iso` 2.1 compared all 32 bytes, so this was always overlooked.
+    /// Unless we pick up the SVD ourselves, names turn into 8.3 and non-ASCII becomes
+    /// irrecoverable.
     #[test]
     fn joliet_is_used_when_the_escape_field_is_nul_padded() {
         let dir = tempfile::tempdir().unwrap();
@@ -1300,17 +1343,18 @@ mod tests {
         assert_eq!(
             repad_escape_sequences(&mut bytes, 0, 0),
             1,
-            "NUL 埋めの SVD がちょうど 1 つ無いと、この検査は実 ISO の形を見ていない"
+            "unless there is exactly one NUL-padded SVD, this check is not looking at the form of a real ISO"
         );
         let iso_path = write_iso(&dir, "nul_padded.iso", &bytes);
 
         assert_joliet_view(&iso_path);
     }
 
-    /// エスケープシーケンス欄がスペース埋めなら `hadris-iso` 2.1 でも Joliet を検出できたが、
-    /// 名前は UCS-2BE なので `from_utf8_lossy` では読めない（#1842 の 2 層目）。
+    /// If the escape-sequence field is space-padded, even `hadris-iso` 2.1 could detect Joliet,
+    /// but the names are UCS-2BE and cannot be read with `from_utf8_lossy` (the 2nd layer of
+    /// #1842).
     ///
-    /// 埋め方が違うだけで見える姿は同じでなければならない。
+    /// The only difference is the padding, so the resulting view must be the same.
     #[test]
     fn joliet_names_are_decoded_when_the_crate_detects_the_namespace() {
         let dir = tempfile::tempdir().unwrap();
@@ -1318,22 +1362,23 @@ mod tests {
         assert_eq!(
             repad_escape_sequences(&mut bytes, 0, b' '),
             1,
-            "書き換える SVD がちょうど 1 つ無いと、この検査は NUL 埋めの ISO を見ている"
+            "unless there is exactly one SVD rewritten, this check is looking at a NUL-padded ISO"
         );
         let iso_path = write_iso(&dir, "space_padded.iso", &bytes);
 
         assert_joliet_view(&iso_path);
     }
 
-    /// Rock Ridge と Joliet の両方を持つ ISO では Rock Ridge を使う。
+    /// An ISO that has both Rock Ridge and Joliet uses Rock Ridge.
     ///
-    /// NM は全エントリに入り 64 文字上限も受けないため、Joliet より情報が多い。
-    /// 名前が 64 文字を超えていれば、Joliet へ倒れた場合は切り詰められた名前が返る。
+    /// NM is present on every entry and is free of the 64-character limit, so it carries more
+    /// information than Joliet. If the name is over 64 characters, a fall back to Joliet returns
+    /// the truncated name.
     #[test]
     fn rock_ridge_wins_over_joliet() {
         assert!(
             RRIP_LONG.chars().count() > JOLIET_MAX_NAME_CHARS,
-            "名前が Joliet の上限以下だと 2 つの名前空間が同じ答えを返し、この検査は空回りする"
+            "if the name is within Joliet's limit, the two namespaces give the same answer and this check spins in vain"
         );
 
         let dir = tempfile::tempdir().unwrap();
@@ -1362,36 +1407,39 @@ mod tests {
             RRIP_LONG_CONTENT
         );
     }
-    // --- UDF 名前空間（#1856） ---
+    // --- The UDF namespace (#1856) ---
     //
-    // フィクスチャは**リポジトリに置いた実物**——Windows の IMAPI2FS が作った
-    // `Fs=4`（UDF のみ）と `Fs=5`（ISO 9660 + UDF）。上の Joliet 側のようにその場で
-    // 書き出さないのは、**読む側と同じ系統のコードで書くと自己整合してしまう**ため
-    // （実際のイメージとの綴りの割れが原理的に出ない）。1 本 1.1 MB あるがほとんどが 0 なので、
-    // git のオブジェクトは 2 本あわせて 8 KB 弱に収まる（実測 5,217 + 2,083 バイト）。
+    // The fixtures are **real ones kept in the repository** — `Fs=4` (UDF only) and `Fs=5`
+    // (ISO 9660 + UDF) made by Windows' IMAPI2FS. They are not written on the spot like the
+    // Joliet ones above because **code of the same lineage as the reader would be
+    // self-consistent** (a mismatch in spelling against a real image could not arise in
+    // principle). Each is 1.1 MB but mostly zeros, so the git objects of the two together fit in
+    // under 8 KB (measured 5,217 + 2,083 bytes).
     //
-    // 生成手順（`FileSystemsToCreate` だけを変えて 2 本作る）:
+    // How to generate them (change only `FileSystemsToCreate` to make the two):
     //
     //   $fsi = New-Object -ComObject IMAPI2FS.MsftFileSystemImage
-    //   $fsi.FileSystemsToCreate = 4          # udf_only.iso / 5 なら udf_iso9660.iso
+    //   $fsi.FileSystemsToCreate = 4          # udf_only.iso / for 5, udf_iso9660.iso
     //   $fsi.VolumeName = "TESTVOL"
     //   $fsi.Root.AddTree($src, $false)
-    //   # $fsi.CreateResultImage().ImageStream を IStream::CopyTo でファイルへ落とす
+    //   # write $fsi.CreateResultImage().ImageStream out to a file with IStream::CopyTo
     //
-    // 元ツリーの更新日時は 2026-08-24T12:34:56Z に揃えてある（UDF は UTC で記録される）。
+    // The modification times of the source tree are set to 2026-08-24T12:34:56Z (UDF records them
+    // in UTC).
 
-    /// 8.3 に落ちると復元できない長さの名前。
+    /// A name too long to be recovered if it falls to 8.3.
     const UDF_LONG: &str = "Long File Name With Spaces.txt";
     const UDF_LONG_CONTENT: &[u8] = b"long ascii";
-    /// 8.3 では `______~1.TXT` に潰れる名前。
+    /// A name that collapses to `______~1.TXT` in 8.3.
     const UDF_JA: &str = "日本語ファイル名.txt";
     const UDF_JA_CONTENT: &[u8] = b"japanese";
-    /// 8.3 のままでも壊れない名前。復号が短い名前を傷つけないことの対照。
+    /// A name that survives even as 8.3. The control showing that decoding does not harm short
+    /// names.
     const UDF_PLAIN: &str = "SHORT.TXT";
     const UDF_PLAIN_CONTENT: &[u8] = b"short";
-    /// **BMP の外**にある文字を含む名前。CS0 の UTF-16 をコードユニット単位で
-    /// `char` へ変換する実装（`hadris_udf::dir::decode_filename`）だと
-    /// `emoji-.txt` に化ける。UDF を読むだけでは足りないことの観測点。
+    /// A name containing a character **outside the BMP**. An implementation that converts CS0
+    /// UTF-16 to `char` one code unit at a time (`hadris_udf::dir::decode_filename`) turns it
+    /// into `emoji-.txt`. The observation point showing that merely reading UDF is not enough.
     const UDF_EMOJI: &str = "emoji-😀.txt";
     const UDF_EMOJI_CONTENT: &[u8] = b"emoji";
     const UDF_DIR: &str = "Sub Folder With Long Name";
@@ -1402,22 +1450,24 @@ mod tests {
         format!("{UDF_DIR}/{UDF_INNER}")
     }
 
-    /// フィクスチャの元ツリーに与えた更新日時。UDF は type = 0（UTC）で記録する。
+    /// The modification time given to the fixture's source tree. UDF records it with type = 0
+    /// (UTC).
     fn udf_fixture_mtime() -> SystemTime {
         use chrono::TimeZone;
         SystemTime::from(
             chrono::Utc
                 .with_ymd_and_hms(2026, 8, 24, 12, 34, 56)
                 .single()
-                .expect("固定した日時は一意"),
+                .expect("the fixed time is unique"),
         )
     }
 
-    /// ISO 9660 の生名をそのまま拾う。**2 つの名前空間が別の答えを返すこと**を
-    /// 確かめるためだけに使う——同じ答えなら優先順を入れ替える変異が素通りする。
+    /// Picks up the raw ISO 9660 names as they are. Used only to confirm that **the two
+    /// namespaces give different answers** — with the same answer, a mutation that swaps the
+    /// priority order would slip through.
     fn iso9660_raw_names(iso_path: &Path) -> Vec<String> {
-        let image = IsoImage::open(File::open(iso_path).expect("フィクスチャを開ける"))
-            .expect("ISO 9660 としても開ける");
+        let image = IsoImage::open(File::open(iso_path).expect("the fixture can be opened"))
+            .expect("it can be opened as ISO 9660 too");
         let root = image.root_dir().dir_ref();
         image
             .open_dir(root)
@@ -1428,10 +1478,11 @@ mod tests {
             .collect()
     }
 
-    /// UDF の名前空間が使われているときに見えるべき姿。
+    /// What should be seen when the UDF namespace is in use.
     ///
-    /// 一覧・下位ディレクトリ・存在確認・読み取りの 4 経路すべてを通す——**どれか 1 つが
-    /// 別の名前空間を見ていると、一覧に出た名前で開けないという形で壊れる**ため。
+    /// It goes through all four routes — listing, subdirectory, existence check and reading —
+    /// because **if any one of them looks at a different namespace, it breaks in the form that a
+    /// name shown in the listing cannot be opened**.
     fn assert_udf_view(iso_path: &Path) {
         let provider = IsoArchiveProvider;
         let inner_path = udf_inner_path();
@@ -1441,7 +1492,7 @@ mod tests {
         let emoji_size = UDF_EMOJI_CONTENT.len() as u64;
         let inner_size = UDF_INNER_CONTENT.len() as u64;
 
-        // ルート直下はディレクトリが先、その中で名前順。
+        // Directly under the root, directories come first, and by name within each.
         assert_eq!(
             summarize(
                 &provider
@@ -1472,8 +1523,8 @@ mod tests {
             )]
         );
 
-        // フラット列挙はレコード順のままなので、並べ替えてから突き合わせる
-        // （順序は書き出し側の都合で、こちらの契約ではない）。
+        // The flat listing stays in record order, so sort before matching (the order is a matter
+        // of the writer, not a contract on our side).
         let mut flat = provider.list_entries(iso_path, None).unwrap();
         flat.sort_by(|a, b| a.path.cmp(&b.path));
         assert_eq!(
@@ -1497,7 +1548,7 @@ mod tests {
         for path in [UDF_LONG, UDF_JA, UDF_EMOJI, UDF_DIR, inner_path.as_str()] {
             assert!(
                 provider.exists(iso_path, Path::new(path), None).unwrap(),
-                "{path} はフィクスチャに存在する"
+                "{path} exists in the fixture"
             );
         }
         assert!(!provider.exists(iso_path, Path::new(MISSING), None).unwrap());
@@ -1512,7 +1563,7 @@ mod tests {
                     .read_entry(iso_path, Path::new(path), None)
                     .unwrap(),
                 content,
-                "{path} の中身"
+                "contents of {path}"
             );
         }
 
@@ -1520,31 +1571,32 @@ mod tests {
             provider
                 .read_entry(iso_path, Path::new(UDF_DIR), None)
                 .is_err(),
-            "ディレクトリはファイルとして読めない"
+            "a directory cannot be read as a file"
         );
     }
 
-    /// UDF だけを持つ ISO を開いて長い名前を出す（#1856 の症状 1）。
+    /// Opens an ISO that has only UDF and shows the long names (symptom 1 of #1856).
     ///
-    /// この ISO は **ISO 9660 としては開けない**——`IsoImage::open` は LBA 16 に `CD001` を
-    /// 要求するが、UDF のボリューム認識シーケンスはそこに `BEA01` を置く。つまり UDF を
-    /// 読めなければ 8.3 に化けるのではなく、一覧そのものが出ない。
+    /// This ISO **cannot be opened as ISO 9660** — `IsoImage::open` requires `CD001` at LBA 16,
+    /// but the UDF volume recognition sequence puts `BEA01` there. So if UDF could not be read,
+    /// it would not turn into 8.3; the listing itself would not appear.
     #[test]
     fn udf_only_iso_is_listed_with_long_names() {
         let iso_path = fixture("udf_only.iso");
 
         assert!(
             IsoImage::open(File::open(&iso_path).unwrap()).is_err(),
-            "ISO 9660 として開けてしまうなら、このフィクスチャは UDF 単独ではない"
+            "if it can be opened as ISO 9660, this fixture is not UDF-only"
         );
 
         assert_udf_view(&iso_path);
     }
 
-    /// ISO 9660 と UDF の両方を持つ ISO では UDF を採る（#1856 の症状 2）。
+    /// An ISO that has both ISO 9660 and UDF takes UDF (symptom 2 of #1856).
     ///
-    /// **先に 2 つの名前空間が別の答えを返すことを確かめる**——同じ答えを返す ISO では、
-    /// 優先順を入れ替える変異が素通りする（#1842 で踏んだ穴と同じ形）。
+    /// **First confirm that the two namespaces give different answers** — with an ISO that gives
+    /// the same answer, a mutation that swaps the priority order slips through (the same shape as
+    /// the hole stepped into in #1842).
     #[test]
     fn udf_wins_over_iso9660() {
         let iso_path = fixture("udf_iso9660.iso");
@@ -1552,21 +1604,21 @@ mod tests {
         let raw = iso9660_raw_names(&iso_path);
         assert!(
             raw.iter().any(|name| name.contains('~')),
-            "ISO 9660 側が 8.3 に潰れていないと、2 つの名前空間を区別できない: {raw:?}"
+            "unless the ISO 9660 side collapses to 8.3, the two namespaces cannot be told apart: {raw:?}"
         );
         assert!(
             !raw.iter().any(|name| name.starts_with(UDF_LONG)),
-            "ISO 9660 側に長い名前があるなら、この検査は UDF を見たことの証明にならない: {raw:?}"
+            "if the ISO 9660 side has the long name, this check does not prove UDF was seen: {raw:?}"
         );
 
         assert_udf_view(&iso_path);
     }
 
-    /// 更新日時を ICB から読む。
+    /// Reads the modification time from the ICB.
     ///
-    /// `hadris_udf` の `UdfDirEntry` は日時を持たないので、そこへ素直に乗ると
-    /// **ISO 9660 + UDF の ISO では今まで出ていた日付が消える**。ディレクトリも含めて
-    /// 全エントリに入ることを見る。
+    /// `UdfDirEntry` of `hadris_udf` has no time, so going straight through it would make **the
+    /// dates that were shown so far disappear for an ISO 9660 + UDF ISO**. We check that it is
+    /// present on all entries, directories included.
     #[test]
     fn udf_entries_carry_the_modification_time() {
         let expected = udf_fixture_mtime();
@@ -1579,17 +1631,17 @@ mod tests {
                 assert_eq!(
                     entry.last_modified,
                     Some(expected),
-                    "{name} の {} に更新日時が乗っていない",
+                    "{name}: {} carries no modification time",
                     entry.path
                 );
             }
         }
     }
 
-    /// 上限を超えるエントリは先頭 `limit` バイトだけ返す（#1091）。
+    /// An entry over the limit returns only the first `limit` bytes (#1091).
     ///
-    /// `hadris_udf` の `read_file` は全量を読むので、UDF 側でも割り当て記述子を辿って
-    /// 必要なぶんだけ読む。
+    /// `read_file` of `hadris_udf` reads everything, so on the UDF side too we follow the
+    /// allocation descriptors and read only what is needed.
     #[test]
     fn udf_bounded_read_returns_only_the_prefix() {
         let iso_path = fixture("udf_only.iso");
@@ -1605,7 +1657,7 @@ mod tests {
         assert_eq!(prefix.len(), 4);
         assert_eq!(prefix, whole[..4]);
 
-        // 上限がエントリ全体より大きければ切り詰めない。
+        // If the limit is larger than the whole entry, nothing is truncated.
         assert_eq!(
             provider
                 .read_entry_bounded(&iso_path, entry, 1 << 20, None)
@@ -1614,18 +1666,21 @@ mod tests {
         );
     }
 
-    /// `UDF_DIR` を指す FID の ICB を `block` へ書き換え、書き換えた数を返す。
+    /// Rewrites the ICB of the FID that points at `UDF_DIR` to `block` and returns the number
+    /// rewritten.
     ///
-    /// FID の可変長部（名前）は `38 + implementation_use_length` の位置から始まる。
-    /// 名前のバイト列を探し、そこから逆に FID の先頭を当てる——タグ識別子・
-    /// implementation use 長・名前の長さの 3 つが揃う位置は 1 つしかない。
+    /// The variable-length part of a FID (the name) starts at `38 + implementation_use_length`.
+    /// Search for the name's bytes and work backwards from there to the start of the FID — only
+    /// one position satisfies the tag identifier, the implementation use length and the name
+    /// length together.
     ///
-    /// 名前は **CS0 圧縮 ID 16（UTF-16BE）**で探す。IMAPI2FS は ASCII だけの名前も 16 で
-    /// 書く（このフィクスチャを生バイトで走査して確認。ID 8 の綴りは 1 件も無い）。
+    /// The name is searched for with **CS0 compression ID 16 (UTF-16BE)**. IMAPI2FS writes even
+    /// ASCII-only names with 16 (confirmed by scanning this fixture in raw bytes; there is not a
+    /// single spelling with ID 8).
     fn repoint_subdir_icb(image: &mut [u8], block: u32) -> usize {
         const FID_BASE_SIZE: usize = 38;
-        /// FID 先頭から ICB の `logical_block_num` までのバイト数
-        /// （タグ 16 + 版数 2 + 特性 1 + 名前長 1 + ICB の `extent_length` 4）。
+        /// The number of bytes from the start of a FID to the ICB's `logical_block_num`
+        /// (tag 16 + version 2 + characteristics 1 + name length 1 + ICB `extent_length` 4).
         const ICB_BLOCK_OFFSET: usize = 24;
 
         let mut needle = vec![16u8];
@@ -1658,35 +1713,36 @@ mod tests {
         patched
     }
 
-    /// ディレクトリが自分の祖先を指していても走査は止まる。
+    /// The scan stops even if a directory points at its own ancestor.
     ///
-    /// **ディレクトリの指し先はイメージ内の位置でしかない**ので、UDF の ICB を書き換えれば
-    /// 循環は簡単に作れる。素朴な再帰は戻ってこない（スタックを使い切ってプロセスごと
-    /// 落ちる）ため、既に降りたディレクトリを覚えて 2 度目で止める。
+    /// **What a directory points at is only a position inside the image**, so a cycle is easy to
+    /// build by rewriting a UDF ICB. A naive recursion never comes back (it uses up the stack and
+    /// takes the whole process down), so directories already descended into are remembered and
+    /// the walk stops at the second time.
     #[test]
     fn a_directory_cycle_does_not_recurse_forever() {
         let dir = tempfile::tempdir().unwrap();
         let mut bytes = std::fs::read(fixture("udf_only.iso")).unwrap();
 
-        // ルートの ICB は「そこへ戻ったら循環」という唯一の相手なので、決め打ちにせず
-        // 実際に開いて引く。
-        let root_block = match IsoView::open(&fixture("udf_only.iso"), None).expect("開ける") {
+        // The root's ICB is the one and only counterpart for "coming back to it means a cycle",
+        // so do not hardcode it but actually open the image and fetch it.
+        let root_block = match IsoView::open(&fixture("udf_only.iso"), None).expect("opens") {
             IsoView::Udf(view) => view.root().logical_block_num,
-            IsoView::Iso9660 { .. } => panic!("UDF として開けるフィクスチャのはず"),
+            IsoView::Iso9660 { .. } => panic!("the fixture should open as UDF"),
         };
         assert_eq!(
             repoint_subdir_icb(&mut bytes, root_block),
             1,
-            "書き換える FID がちょうど 1 つ無いと、この検査は循環していないイメージを見ている"
+            "unless exactly one FID is rewritten, this check is looking at an image with no cycle"
         );
 
         let iso_path = write_iso(&dir, "cycle.iso", &bytes);
         let entries = IsoArchiveProvider
             .list_entries(&iso_path, None)
-            .expect("循環していても列挙は返る");
+            .expect("the listing is returned even with a cycle");
 
-        // `UDF_DIR` はルート自身を指すようになったので、そこへは降りない。
-        // ルート直下の 5 件だけが出て、`UDF_DIR/…` は 1 件も出ない。
+        // `UDF_DIR` now points at the root itself, so it is not descended into.
+        // Only the 5 entries directly under the root appear, and not one `UDF_DIR/…`.
         let mut paths: Vec<&str> = entries.iter().map(|entry| entry.path.as_str()).collect();
         paths.sort_unstable();
         assert_eq!(
@@ -1696,14 +1752,14 @@ mod tests {
                 .collect::<std::collections::BTreeSet<_>>()
                 .into_iter()
                 .collect::<Vec<_>>(),
-            "循環を辿り直している"
+            "follows the cycle again"
         );
     }
 
-    /// UDF を持たない ISO は今までどおり ISO 9660 として読む。
+    /// An ISO without UDF is read as ISO 9660 as before.
     ///
-    /// UDF の判定は「無い」という答えを返すのが常態なので、**空振りが安全側に倒れること**
-    /// をここで固定する（`parse_vrs` は LBA 16 から 16 セクターしか走査しない）。
+    /// The UDF check normally answers "there is none", so this pins **that a miss falls to the
+    /// safe side** (`parse_vrs` scans only 16 sectors from LBA 16).
     #[test]
     fn plain_iso9660_is_unaffected_by_the_udf_probe() {
         let entries = IsoArchiveProvider
@@ -1715,7 +1771,7 @@ mod tests {
         );
     }
 
-    // ── 読み口の記録（#2088）────────────────────────────────────────────────
+    // ── The reader's record (#2088) ─────────────────────────────────────────
 
     use crate::infrastructure::local_filesystem::archive_source::testing::{
         FailureScheduler, Script,
@@ -1725,16 +1781,17 @@ mod tests {
 
     const NET_ERR: i32 = ERROR_UNEXP_NET_ERR.0 as i32;
 
-    /// フィクスチャのバイト列を読み口にする。返す `Script` は `with_opener` へ渡す前に
-    /// `opens` / `scheduler()` を取れる。
+    /// Makes the fixture's bytes the reader. The `Script` it returns lets you take `opens` /
+    /// `scheduler()` before passing it to `with_opener`.
     fn script_for(name: &str) -> Script {
         Script::new(std::fs::read(fixture(name)).unwrap())
     }
 
-    /// `script` から `IsoView` を開く（本番の `IsoView::open` と同じ経路で読み口だけ差し替え）。
+    /// Opens an `IsoView` from `script` (the same route as the production `IsoView::open`, with
+    /// only the reader swapped).
     fn open_view(script: Script) -> Result<IsoView<'static>, AppError> {
         let source =
-            ArchiveSource::with_opener(script, Duration::ZERO, None).expect("open は成功する");
+            ArchiveSource::with_opener(script, Duration::ZERO, None).expect("open succeeds");
         let failure = source.failure();
         IsoView::open_with(source, failure)
     }
@@ -1742,51 +1799,51 @@ mod tests {
     fn assert_io_59(err: &AppError) {
         assert!(
             matches!(err, AppError::Io(e) if e.raw_os_error() == Some(NET_ERR)),
-            "Io(59) ではなく別の分類で戻った: {err:?}"
+            "returned with a class other than Io(59): {err:?}"
         );
     }
 
-    /// 再開 3 回を使い切る回数（1 回の read で 4 回失敗させれば諦める）。
+    /// The number of failures that uses up the 3 resumes (failing 4 times in one read makes it
+    /// give up).
     fn exhaust(scheduler: &FailureScheduler) {
         for _ in 0..10 {
             scheduler.schedule_read_failure(0, NET_ERR);
         }
     }
 
-    /// **開く途中で読み口が再開し切れなければ、「壊れている」ではなく `Io` で返る**（#2088）。
+    /// **If the reader cannot fully resume while opening, `Io` is returned instead of "broken"**
+    /// (#2088).
     #[test]
     fn a_source_failure_while_opening_is_reported_as_io() {
         let script = script_for("test.iso");
         exhaust(&script.scheduler());
-        let err = open_view(script).map(|_| ()).expect_err("開けないはず");
+        let err = open_view(script)
+            .map(|_| ())
+            .expect_err("should not be able to open");
         assert_io_59(&err);
     }
 
-    /// 一過性の失敗は開き直して再開し、普通に開ける。`opens == 2` で `ArchiveSource` を
-    /// 通っていることを固定する。
+    /// A transient failure is reopened and resumed, and opens normally. `opens == 2` pins that it
+    /// went through `ArchiveSource`.
     #[test]
     fn a_transient_source_failure_is_retried_while_opening() {
         let script = script_for("test.iso");
         script.schedule_read_failure(0, NET_ERR);
         let opens = script.opens.clone();
-        let view = open_view(script).expect("再開して開ける");
+        let view = open_view(script).expect("resumes and opens");
         assert!(matches!(view, IsoView::Iso9660 { .. }));
-        assert_eq!(opens.get(), 2, "初回 + 再開 1 回のはず");
+        assert_eq!(opens.get(), 2, "should be the first open + 1 resume");
     }
 
-    /// **UDF と ISO 9660 の試行は 1 回の open に乗る**（#2088）。以前は UDF で開けなかった
-    /// ときにもう 1 回ファイルを開いていた。
+    /// **The UDF attempt and the ISO 9660 attempt ride on a single open** (#2088). Previously
+    /// the file was opened one more time when UDF could not be opened.
     #[test]
     fn an_iso_is_opened_once_for_both_namespace_attempts() {
         let script = script_for("test.iso");
         let opens = script.opens.clone();
-        let view = open_view(script).expect("開ける");
+        let view = open_view(script).expect("opens");
         assert!(matches!(view, IsoView::Iso9660 { .. }));
-        assert_eq!(
-            opens.get(),
-            1,
-            "UDF の空振りのあと ISO 9660 のために開き直している"
-        );
+        assert_eq!(opens.get(), 1, "reopens for ISO 9660 after the UDF miss");
         assert_eq!(
             entries_of(&view)
                 .unwrap()
@@ -1794,94 +1851,98 @@ mod tests {
                 .map(|e| e.path.as_str())
                 .collect::<Vec<_>>(),
             vec![SUBDIR, INNER_PATH, ROOT_FILE],
-            "共有した読み口を巻き戻さずに ISO 9660 を読んでいる"
+            "reads ISO 9660 without rewinding the shared reader"
         );
     }
 
-    /// **UDF の試行で読み口が落ちたら、ISO 9660 へ黙って落ちない**（#2088）。落ちると
-    /// UDF を持つ ISO が瞬断のときだけ別の名前空間（8.3 名）で開く。
+    /// **If the reader fails during the UDF attempt, it does not silently fall to ISO 9660**
+    /// (#2088). If it did, an ISO that has UDF would open with a different namespace (8.3
+    /// names) only during a momentary drop.
     #[test]
     fn a_source_failure_during_the_udf_attempt_is_not_swallowed() {
         let script = script_for("udf_iso9660.iso");
-        // ちょうど 4 回——UDF の試行の最初の read で再開を使い切り、そのあとの
-        // ISO 9660 の試行には失敗が残らない（素通しなら ISO 9660 で開けてしまう）。
+        // Exactly 4 times — the resume is used up on the first read of the UDF attempt, and no
+        // failure is left for the ISO 9660 attempt after it (if passed through, it would open as
+        // ISO 9660).
         for _ in 0..4 {
             script.schedule_read_failure(0, NET_ERR);
         }
         let err = match open_view(script) {
             Ok(IsoView::Iso9660 { .. }) => {
-                panic!("読み口の失敗を「UDF でない」と見なして ISO 9660 で開いた")
+                panic!("treated the reader failure as \"not UDF\" and opened as ISO 9660")
             }
-            Ok(IsoView::Udf(_)) => panic!("読み口が失敗しているのに UDF で開けた"),
+            Ok(IsoView::Udf(_)) => panic!("opened as UDF though the reader is failing"),
             Err(e) => e,
         };
         assert_io_59(&err);
     }
 
-    /// **走査の途中で読み口が再開し切れなければ、「読めない 1 件」として飛ばさず `Io` で返る**
-    /// （#2088）。飛ばすと `Ok(空)`——瞬断が「空のディレクトリ」に化ける。
+    /// **If the reader cannot fully resume during a scan, it is not skipped as "one unreadable
+    /// entry" and `Io` is returned** (#2088). Skipping it gives `Ok(empty)` — a momentary drop
+    /// turns into an "empty directory".
     #[test]
     fn a_source_failure_while_listing_a_directory_is_not_skipped() {
         let script = script_for("test.iso");
         let scheduler = script.scheduler();
-        let view = open_view(script).expect("開ける");
+        let view = open_view(script).expect("opens");
         exhaust(&scheduler);
 
         let err = view
             .read_dir(view.root())
             .map(|items| items.len())
-            .expect_err("読み口が失敗し続けているのに一覧が返った");
+            .expect_err("listing returned though the reader keeps failing");
         assert_io_59(&err);
     }
 
-    /// 同じことを `list_entries` の再帰でも——`collect_entries_recursive` は読めない
-    /// ディレクトリを飛ばすが、読み口の失敗は伝える（#2088）。
+    /// The same for the recursion of `list_entries` — `collect_entries_recursive` skips an
+    /// unreadable directory, but propagates a reader failure (#2088).
     #[test]
     fn a_source_failure_while_collecting_entries_is_reported() {
         let script = script_for("test.iso");
         let scheduler = script.scheduler();
-        let view = open_view(script).expect("開ける");
+        let view = open_view(script).expect("opens");
         exhaust(&scheduler);
 
-        let err = entries_of(&view).expect_err("読み口が失敗し続けているのに一覧が返った");
+        let err = entries_of(&view).expect_err("listing returned though the reader keeps failing");
         assert_io_59(&err);
     }
 
-    /// **パスを降りる途中で読み口が再開し切れなければ、「見つからない」ではなく `Io` で返る**
-    /// （#2088 セルフレビュー）。`list_directory` / `read_entry` が親まで降りる `open_dir_at` は
-    /// 読めないディレクトリを `None` に潰していた。
+    /// **If the reader cannot fully resume while descending a path, `Io` is returned instead of
+    /// "not found"** (self-review of #2088). `open_dir_at`, which `list_directory` /
+    /// `read_entry` use to descend to the parent, flattened an unreadable directory into `None`.
     #[test]
     fn a_source_failure_while_descending_to_a_directory_is_reported() {
         let script = script_for("test.iso");
         let scheduler = script.scheduler();
-        let view = open_view(script).expect("開ける");
+        let view = open_view(script).expect("opens");
         exhaust(&scheduler);
 
         let err = open_dir_at(&view, SUBDIR)
             .map(|dir| dir.is_some())
-            .expect_err("読み口が失敗し続けているのに「見つからない」で返った");
+            .expect_err("returned \"not found\" though the reader keeps failing");
         assert_io_59(&err);
     }
 
-    /// **取り出しの途中で読み口が再開し切れなければ、raw os error を保ったまま `Io` で返る**
-    /// （#2088）。全量（`read_file`）は `ArchiveError` に、先頭だけ（`read_bytes_at`）は
-    /// `hadris-iso` が元の `io::Error` を保持しないので kind だけの `Io` に化けていた。
+    /// **If the reader cannot fully resume while extracting, `Io` is returned with the raw os
+    /// error kept** (#2088). The whole read (`read_file`) turned into `ArchiveError`, and the
+    /// head-only read (`read_bytes_at`) turned into an `Io` with only the kind, because
+    /// `hadris-iso` does not keep the original `io::Error`.
     #[test]
     fn a_source_failure_while_reading_an_entry_keeps_the_os_error() {
         for limit in [None, Some(4u64)] {
             let script = script_for("test.iso");
             let scheduler = script.scheduler();
-            let view = open_view(script).expect("開ける");
-            let items = view.read_dir(view.root()).expect("ルートは読める");
+            let view = open_view(script).expect("opens");
+            let items = view.read_dir(view.root()).expect("the root can be read");
             let entry = items
                 .iter()
                 .find(|item| item.name == ROOT_FILE)
-                .expect("フィクスチャのルートファイル");
+                .expect("the fixture's root file");
             exhaust(&scheduler);
 
             let err = view
                 .read_entry(entry, limit)
-                .expect_err("読み口が失敗し続けているのに読めた");
+                .expect_err("read succeeded though the reader keeps failing");
             assert_io_59(&err);
         }
     }

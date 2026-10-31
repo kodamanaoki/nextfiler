@@ -1,13 +1,15 @@
-//! ローカル転送の総バイト量算出（#1234）。
+//! Computing the total byte count of a local transfer (#1234).
 //!
-//! `IFileOperation` はバイト数を教えてくれないため、進捗の**比率**へ掛け戻す分母を
-//! こちらで用意する（比率側の話は [`ProgressSink::bytes_for`] を参照）。
+//! `IFileOperation` does not tell us the byte count, so we prepare the denominator that the
+//! progress **ratio** is multiplied back by (for the ratio side, see
+//! [`ProgressSink::bytes_for`]).
 //!
-//! **算出はファイルシステムに一切触れずに始まる。** [`ScanGuard::start`] は専用スレッドを
-//! 起こして即座に返り、トップレベルの `metadata` も含めて全ての I/O をそちらで行う。
-//! 呼び出し側（`transfer_items`）が `PerformOperations()` へ進むのを 1 回の stat でも
-//! 待たせないためで、選択元が SMB/UNC だとその 1 回が数十秒返らないことがある（#1198）。
-//! 総量が確定するまでは [`ScanStatus::Scanning`] を返し、UI 側は「計算中」を出す。
+//! **The computation starts without touching the file system at all.** [`ScanGuard::start`]
+//! spawns a dedicated thread and returns immediately, and all I/O, including the top-level
+//! `metadata`, is done on that thread. This is so that the caller (`transfer_items`) is not made
+//! to wait even for one stat before proceeding to `PerformOperations()`; when the selection source
+//! is SMB/UNC, that one call can take tens of seconds to return (#1198). Until the total is
+//! settled, [`ScanStatus::Scanning`] is returned and the UI shows "Calculating".
 //!
 //! [`ProgressSink::bytes_for`]: crate::infrastructure::local_filesystem::progress_sink::ProgressSink
 
@@ -18,31 +20,33 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-/// 走査に許す時間。これを超えたら諦めて [`ScanStatus::Unavailable`] にする。
+/// The time allowed for the scan. Beyond it, the scan gives up and becomes
+/// [`ScanStatus::Unavailable`].
 ///
-/// 走査は転送本体と同じディスク/回線を使うため、いつまでも続けると転送そのものを
-/// 遅くする。ここまでかけても終わらないツリーは、その後に分母が判明しても残り時間の
-/// 役に立ちにくい。
+/// The scan uses the same disk/line as the transfer itself, so continuing indefinitely would slow
+/// the transfer itself. For a tree that does not finish even after this long, the denominator is
+/// of little use for the remaining time even if it turns out later.
 const SCAN_BUDGET: Duration = Duration::from_secs(30);
 
 const STATE_SCANNING: u8 = 0;
 const STATE_READY: u8 = 1;
 const STATE_UNAVAILABLE: u8 = 2;
 
-/// 総バイト量の算出状況。
+/// The state of the total byte count computation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScanStatus {
-    /// 走査中。まだ分母が無い（UI は「計算中」）。
+    /// Scanning. There is no denominator yet (the UI shows "Calculating").
     Scanning,
-    /// 総バイト量が確定した（必ず 1 以上）。
+    /// The total byte count is settled (always 1 or more).
     Ready(u64),
-    /// 総バイト量を出せない。時間予算切れ・中止・走査スレッドを起こせなかった場合の
-    /// ほか、**合計が 0 バイト**（空ファイルだけの転送）もここに落とす。バイト進捗を
-    /// 出す意味が無い点は同じで、表示は #904 以前と同じ「速度・残り時間なし」になる。
+    /// The total byte count cannot be produced. Besides a time budget overrun, an abort, and the
+    /// failure to spawn the scan thread, **a total of 0 bytes** (a transfer of empty files only)
+    /// also falls here. It is the same in that showing byte progress is meaningless, and the
+    /// display is the same "no speed or remaining time" as before #904.
     Unavailable,
 }
 
-/// 転送 1 本ぶんの総バイト量算出。[`ProgressSink`] と共有する。
+/// The total byte count computation for one transfer. Shared with [`ProgressSink`].
 ///
 /// [`ProgressSink`]: crate::infrastructure::local_filesystem::progress_sink::ProgressSink
 #[derive(Debug)]
@@ -50,18 +54,20 @@ pub struct TotalBytesScan {
     total: AtomicU64,
     state: AtomicU8,
     abort: AtomicBool,
-    /// 走査を諦める時刻。走査スレッドと**読み取り側の両方**が見る（[`status`](Self::status)）。
+    /// The time at which the scan gives up. Seen by the scan thread **and the reader side**
+    /// (see [`status`](Self::status)).
     deadline: Instant,
 }
 
 impl TotalBytesScan {
-    /// 現在の算出状況を読む。走査スレッドから見えるのは `state` の Release ストア経由
-    /// なので、`Ready` を観測した時点で `total` の値も確定して見える。
+    /// Reads the current computation state. What the scan thread publishes goes through the
+    /// Release store of `state`, so when `Ready` is observed the value of `total` is also seen as
+    /// settled.
     ///
-    /// **期限は読み取り側でも見る。** 走査スレッドが単一の I/O 呼び出しでブロックしていると
-    /// 予算の確認点そのものへ到達しない（#1198: `read_dir` / `metadata` がネットワーク越しに
-    /// 数十秒返らないことがある）。スレッド側の確認だけに頼ると、表示が「計算中」のまま
-    /// 転送が終わるまで固まる。
+    /// **The deadline is checked on the reader side too.** If the scan thread is blocked in a
+    /// single I/O call, it never reaches the budget check point itself (#1198: `read_dir` /
+    /// `metadata` can take tens of seconds to return over a network). Relying only on the thread
+    /// side's check would leave the display stuck on "Calculating" until the transfer ends.
     pub fn status(&self) -> ScanStatus {
         match self.state.load(Ordering::Acquire) {
             STATE_READY => ScanStatus::Ready(self.total.load(Ordering::Relaxed)),
@@ -71,7 +77,7 @@ impl TotalBytesScan {
         }
     }
 
-    /// 走査中なら止めるよう伝える。走査スレッドは次の確認点で抜ける。
+    /// Tells a running scan to stop. The scan thread exits at the next check point.
     pub fn abort(&self) {
         self.abort.store(true, Ordering::Relaxed);
     }
@@ -85,12 +91,14 @@ impl TotalBytesScan {
         }
     }
 
-    /// 走査結果を確定させる。0 バイトは `Unavailable` 扱い（[`ScanStatus::Unavailable`]）。
+    /// Settles the scan result. 0 bytes is treated as `Unavailable`
+    /// ([`ScanStatus::Unavailable`]).
     ///
-    /// **期限を過ぎてから出てきた総量は使わない。** 走査の途中確認は「潜在的にブロックする
-    /// 呼び出しの直後」までしか刻めず、その 1 回が長引けば予算を超えて走り切ってしまう。
-    /// ここで一律に落とすことで、「30 秒で諦める」を出どころ（トップレベルの stat / 再帰走査）
-    /// によらず 1 箇所で守る。
+    /// **A total that appears after the deadline is not used.** The mid-scan checks can only be
+    /// placed "right after a call that can potentially block", and if that one call drags on, the
+    /// scan runs to the end beyond the budget. By dropping it uniformly here, "give up after 30
+    /// seconds" is kept in one place regardless of where it came from (the top-level stat / the
+    /// recursive scan).
     fn settle(&self, total: Option<u64>) {
         match total {
             Some(total) if total > 0 && Instant::now() < self.deadline => {
@@ -102,18 +110,19 @@ impl TotalBytesScan {
     }
 }
 
-/// 走査を保持し、転送が終わったら（成功・失敗・キャンセルのいずれでも）中止するガード。
+/// A guard that holds the scan and aborts it when the transfer ends (whether by success, failure
+/// or cancel).
 ///
-/// `Drop` で止めるのが要点。転送本体は途中の `return Err(..)` で抜ける経路が複数あり、
-/// 明示的な停止呼び出しでは取りこぼす。
+/// Stopping on `Drop` is the point. The transfer body has several routes that exit through a
+/// `return Err(..)` midway, and an explicit stop call would miss them.
 pub struct ScanGuard {
     scan: Arc<TotalBytesScan>,
 }
 
 impl ScanGuard {
-    /// 総バイト量の算出を始める。**この関数はファイルシステムに触れない**（`srcs` を複製して
-    /// スレッドを起こすだけ）。呼び出し側が `PerformOperations()` へ進むのを 1 回の stat でも
-    /// 待たせないため。
+    /// Starts the total byte count computation. **This function does not touch the file system**
+    /// (it only clones `srcs` and spawns a thread). This is so that the caller is not made to wait
+    /// even for one stat before proceeding to `PerformOperations()`.
     pub fn start(srcs: &[PathBuf]) -> Self {
         let guard = Self::start_with_budget(srcs, SCAN_BUDGET, || {});
         #[cfg(test)]
@@ -124,8 +133,9 @@ impl ScanGuard {
         guard
     }
 
-    /// 走査が `Scanning` を抜けるまで待つ（[`settle_scans_before_transfer`] 用）。
-    /// 上限は走査の時間予算で、過ぎれば [`TotalBytesScan::status`] が `Unavailable` を返す。
+    /// Waits until the scan leaves `Scanning` (for [`settle_scans_before_transfer`]). The upper
+    /// limit is the time budget of the scan; once it passes, [`TotalBytesScan::status`] returns
+    /// `Unavailable`.
     #[cfg(test)]
     fn wait_until_settled(&self) {
         while self.scan.status() == ScanStatus::Scanning {
@@ -133,9 +143,10 @@ impl ScanGuard {
         }
     }
 
-    /// `before_scan` は走査スレッドが**最初のファイルシステム呼び出しへ入る直前**に走る。
-    /// 本番は空クロージャ（ゼロコスト）で、テストがここへ関門を挟んで「呼び出し側が
-    /// 返った時点でまだ 1 度も stat していない」を競合なしに観測するための縫い目。
+    /// `before_scan` runs **right before the scan thread enters its first file system call**. In
+    /// production it is an empty closure (zero cost), and it is the seam where a test puts a gate
+    /// to observe, without a race, that "no stat has been done yet at the moment the caller
+    /// returned".
     fn start_with_budget(
         srcs: &[PathBuf],
         budget: Duration,
@@ -157,7 +168,7 @@ impl ScanGuard {
         Self { scan }
     }
 
-    /// [`ProgressSink`] へ渡す共有ハンドル。
+    /// The shared handle passed to [`ProgressSink`].
     ///
     /// [`ProgressSink`]: crate::infrastructure::local_filesystem::progress_sink::ProgressSink
     pub fn handle(&self) -> Arc<TotalBytesScan> {
@@ -171,8 +182,8 @@ impl Drop for ScanGuard {
     }
 }
 
-/// 予算から期限を作る。飽和した場合は「期限切れ」に倒す（[`Instant`] の上限に触れるほど
-/// 長い予算は指定されないが、`unwrap` は置かない）。
+/// Builds a deadline from a budget. On saturation it falls to "expired" (a budget long enough to
+/// reach the upper limit of [`Instant`] is never specified, but no `unwrap` is placed).
 fn deadline_from(budget: Duration) -> Instant {
     let now = Instant::now();
     now.checked_add(budget).unwrap_or(now)
@@ -180,13 +191,15 @@ fn deadline_from(budget: Duration) -> Instant {
 
 #[cfg(test)]
 thread_local! {
-    /// このスレッドが起こす走査を、転送へ進む前に確定させるか（[`settle_scans_before_transfer`]）。
-    /// `Some(n)` は「待つ」で、`n` はこれまでに待った走査の数。
+    /// Whether the scans that this thread spawns are settled before proceeding to the transfer
+    /// ([`settle_scans_before_transfer`]). `Some(n)` means "wait", and `n` is the number of scans
+    /// waited for so far.
     static SETTLE_BEFORE_TRANSFER: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
-/// [`settle_scans_before_transfer`] が返すガード。落とすと取る前の値へ戻す（入れ子でも
-/// 内側が落ちた時点で外側の指定を消さない）。
+/// The guard returned by [`settle_scans_before_transfer`]. Dropping it restores the value from
+/// before it was taken (even when nested, the outer setting is not erased when the inner one is
+/// dropped).
 #[cfg(test)]
 pub(crate) struct SettleScansBeforeTransfer {
     prev: Option<usize>,
@@ -194,11 +207,12 @@ pub(crate) struct SettleScansBeforeTransfer {
 
 #[cfg(test)]
 impl SettleScansBeforeTransfer {
-    /// ガードを取ってから、このスレッドで確定を待った走査の数。
+    /// The number of scans on this thread whose settling was waited for since the guard was taken.
     ///
-    /// テストはこれを表明して**縫い目が実際に効いたこと**を確かめる。`ScanGuard::start` が
-    /// 別スレッドへ移るとスレッドローカルが届かず、待たないまま競争へ戻るが、無負荷では
-    /// 走査が勝つので結果の表明だけでは緑のまま気付けない。
+    /// A test asserts on this to confirm that **the seam actually took effect**. If
+    /// `ScanGuard::start` moves to another thread, the thread-local does not reach it and the wait
+    /// is skipped, returning to the race; but with no load the scan wins, so asserting on the
+    /// result alone stays green and the problem goes unnoticed.
     pub(crate) fn waited(&self) -> usize {
         SETTLE_BEFORE_TRANSFER.with(Cell::get).unwrap_or(0)
     }
@@ -211,15 +225,17 @@ impl Drop for SettleScansBeforeTransfer {
     }
 }
 
-/// ガードを持っている間、**このスレッド**の [`ScanGuard::start`] は走査の確定を待ってから返る
-/// （#2312）。
+/// While the guard is held, [`ScanGuard::start`] on **this thread** waits for the scan to settle
+/// before returning (#2312).
 ///
-/// 本番の走査は転送を待たせない別スレッドなので、実転送の結合テストで「最後には総量に
-/// 達する」を見ると、走査スレッドの起動と転送の競争になる。負荷下では起動だけで 180ms を
-/// 超え、約 100ms で終わる転送に負けて全通知が `Calculating` になった。比率→実バイトの写像を
-/// 見るテストはこれで競争を外す（`Calculating` からの切り替わりは `progress_sink` の
-/// ユニットテストが `scanning_handle` / `settled_handle` で固定している）。
-/// スレッドローカルなので、並行して走る他のテストには効かない。
+/// The production scan runs on a separate thread that does not make the transfer wait, so an
+/// integration test of a real transfer that checks "it eventually reaches the total" becomes a
+/// race between the scan thread's startup and the transfer. Under load, startup alone exceeded
+/// 180ms, the scan lost to a transfer that finishes in about 100ms, and every notification stayed
+/// `Calculating`. A test that looks at the ratio → real bytes mapping removes the race with this
+/// (the switch away from `Calculating` is pinned by the unit tests of `progress_sink` with
+/// `scanning_handle` / `settled_handle`). It is thread-local, so it does not affect other tests
+/// running concurrently.
 #[cfg(test)]
 pub(crate) fn settle_scans_before_transfer() -> SettleScansBeforeTransfer {
     SettleScansBeforeTransfer {
@@ -227,14 +243,15 @@ pub(crate) fn settle_scans_before_transfer() -> SettleScansBeforeTransfer {
     }
 }
 
-/// 走査中のハンドルをその場で作る（`bytes_for` の契約テスト用）。走査スレッドを
-/// 起こさずに状態を並べられるので、通知側の分岐をスケジューリングに依らず固定できる。
+/// Builds a scanning handle on the spot (for the contract test of `bytes_for`). The states can be
+/// arranged without spawning a scan thread, so the branches on the notification side can be
+/// pinned regardless of scheduling.
 #[cfg(test)]
 pub(crate) fn scanning_handle() -> Arc<TotalBytesScan> {
     Arc::new(TotalBytesScan::scanning(deadline_from(SCAN_BUDGET)))
 }
 
-/// 確定済みのハンドルをその場で作る（`None` と 0 は [`ScanStatus::Unavailable`]）。
+/// Builds a settled handle on the spot (`None` and 0 are [`ScanStatus::Unavailable`]).
 #[cfg(test)]
 pub(crate) fn settled_handle(total: Option<u64>) -> Arc<TotalBytesScan> {
     let scan = Arc::new(TotalBytesScan::scanning(deadline_from(SCAN_BUDGET)));
@@ -242,20 +259,24 @@ pub(crate) fn settled_handle(total: Option<u64>) -> Arc<TotalBytesScan> {
     scan
 }
 
-/// 転送対象の実バイト総量を求める。中止・時間予算切れ・トップレベルの取りこぼしは `None`。
+/// Computes the real total byte count of the transfer targets. An abort, a time budget overrun
+/// and a miss at the top level give `None`.
 ///
-/// **走査スレッドの上でだけ呼ぶ。** トップレベルの `metadata` からここに含めているのは、
-/// リモートだとその 1 回が数十秒返りうるため（#1198）。呼び出し側を待たせない。
+/// **Call it only on the scan thread.** The top-level `metadata` is included here because that
+/// one call can take tens of seconds to return on a remote (#1198). The caller is not made to
+/// wait.
 ///
-/// トップレベルはリンクを**辿る**（ユーザーが選んだ項目そのものの評価であり、
-/// ジャンクションを選べば `IFileOperation` もその中身を運ぶ）。一方、**配下の
-/// リパースポイントは辿らない**——辿るとループで走査が終わらず、実体を二重に数える。
-/// そのぶん、リンク先の中身まで運ばれる転送では総量を少なめに見積もる（残り時間が短めに出る）。
+/// At the top level, links are **followed** (it is the evaluation of the item the user selected
+/// itself, and if a junction is selected, `IFileOperation` carries its contents too). On the other
+/// hand, **reparse points underneath are not followed** — following them would make the scan loop
+/// forever and count the real entity twice. As a result, for a transfer that carries the contents
+/// of the link target as well, the total is underestimated (the remaining time comes out shorter).
 ///
-/// **期限と中止はブロックしうる呼び出しの直後に必ず確認する。** `read_dir` /
-/// `file_type` / `metadata` は 1 回ずつがネットワーク越しに長く返らないことがあり、
-/// エントリ数で間引くと「1 ディレクトリぶん全部が無確認」になる。`Instant::now()` は
-/// 数十ナノ秒で、ここで守っている syscall より 2 桁以上安い。
+/// **The deadline and the abort are always checked right after a call that can block.**
+/// `read_dir` / `file_type` / `metadata` can each take long to return over a network, and
+/// thinning the checks by entry count would leave "a whole directory unchecked". `Instant::now()`
+/// takes tens of nanoseconds, more than 2 orders of magnitude cheaper than the syscalls guarded
+/// here.
 fn scan_total(srcs: &[PathBuf], deadline: Instant, abort: &AtomicBool) -> Option<u64> {
     let mut total = 0u64;
     let mut dirs: Vec<PathBuf> = Vec::new();
@@ -281,8 +302,9 @@ fn scan_total(srcs: &[PathBuf], deadline: Instant, abort: &AtomicBool) -> Option
             return None;
         }
         let Ok(entries) = entries else {
-            // 読めないフォルダー（権限など）は 0 として先へ進む。転送側も同じ場所で
-            // 失敗するので、ここで総量ごと捨てるより見積もりを続けるほうが良い。
+            // A folder that cannot be read (permissions, etc.) is counted as 0 and the scan moves
+            // on. The transfer side fails at the same place, so continuing the estimate is better
+            // than discarding the whole total here.
             continue;
         };
         for entry in entries.flatten() {
@@ -322,21 +344,22 @@ mod tests {
     use std::fs;
     use tempfile::TempDir;
 
-    /// `dir/` 直下に `size` バイトのファイルを作る。
+    /// Creates a file of `size` bytes directly under `dir/`.
     fn write_file(dir: &std::path::Path, name: &str, size: usize) -> PathBuf {
         let path = dir.join(name);
         fs::write(&path, vec![7u8; size]).expect("write");
         path
     }
 
-    /// 走査に十分な期限。
+    /// A deadline ample for a scan.
     fn ample() -> Instant {
         deadline_from(Duration::from_secs(30))
     }
 
     #[test]
     fn plain_files_are_summed_without_descending() {
-        // #904 の `total_bytes_of_files` 相当。トップレベルが全てファイルの経路。
+        // The equivalent of `total_bytes_of_files` of #904. The route where the top level is all
+        // files.
         let temp = TempDir::new().expect("temp");
         let a = write_file(temp.path(), "a.bin", 300);
         let b = write_file(temp.path(), "b.bin", 700);
@@ -346,7 +369,8 @@ mod tests {
 
     #[test]
     fn a_missing_top_level_item_yields_no_total() {
-        // 出せない総量を「0 バイト」と混同しないよう、取りこぼしは None にする。
+        // So that a total that cannot be produced is not confused with "0 bytes", a miss gives
+        // None.
         let temp = TempDir::new().expect("temp");
         let missing = temp.path().join("gone.bin");
         let present = write_file(temp.path(), "a.bin", 300);
@@ -356,7 +380,7 @@ mod tests {
 
     #[test]
     fn sums_every_file_in_the_tree() {
-        // ネストを 2 段作り、深さで打ち切っていないことを見る。
+        // Build two levels of nesting to check that the scan is not cut off by depth.
         let temp = TempDir::new().expect("temp");
         let root = temp.path().join("tree");
         let child = root.join("child");
@@ -365,7 +389,8 @@ mod tests {
         write_file(&root, "a.bin", 100);
         write_file(&child, "b.bin", 20);
         write_file(&grandchild, "c.bin", 3);
-        // トップレベルに素のファイルが混ざる並びも同時に確かめる。
+        // Also check at the same time an arrangement where plain files are mixed into the top
+        // level.
         let plain = write_file(temp.path(), "plain.bin", 1000);
 
         let abort = AtomicBool::new(false);
@@ -374,8 +399,8 @@ mod tests {
 
     #[test]
     fn gives_up_when_the_budget_is_exhausted() {
-        // 予算 0 は「1 エントリも見ないうちに期限切れ」。件数上限ではなく時間で諦める
-        // 規則そのものを固定する。
+        // A budget of 0 means "expired before even one entry is seen". This pins the rule itself
+        // of giving up by time, not by a count limit.
         let temp = TempDir::new().expect("temp");
         let root = temp.path().join("tree");
         fs::create_dir(&root).expect("dir");
@@ -401,7 +426,7 @@ mod tests {
 
     #[test]
     fn settling_zero_bytes_is_unavailable() {
-        // 空ファイルだけの転送。合計 0 でバイト進捗を出しても意味が無い。
+        // A transfer of empty files only. Showing byte progress with a total of 0 is meaningless.
         let scan = TotalBytesScan::scanning(deadline_from(SCAN_BUDGET));
         assert_eq!(scan.status(), ScanStatus::Scanning);
         scan.settle(Some(0));
@@ -417,9 +442,10 @@ mod tests {
 
     #[test]
     fn a_scan_stuck_past_its_deadline_stops_claiming_to_be_calculating() {
-        // 走査スレッドが単一の I/O 呼び出しでブロックすると、予算の確認点へ到達しないまま
-        // 状態は Scanning のまま固まる（#1198: ネットワーク越しの 1 呼び出しが数十秒返らない）。
-        // 読み取り側でも期限を見ていないと、進捗ダイアログが「計算中」のまま転送を終える。
+        // If the scan thread blocks in a single I/O call, it never reaches the budget check point
+        // and the state stays stuck at Scanning (#1198: one call over a network does not return
+        // for tens of seconds). Unless the reader side checks the deadline too, the progress
+        // dialog finishes the transfer still showing "Calculating".
         let scan = TotalBytesScan::scanning(deadline_from(Duration::ZERO));
         assert_eq!(scan.state.load(Ordering::Acquire), STATE_SCANNING);
         assert_eq!(scan.status(), ScanStatus::Unavailable);
@@ -427,8 +453,9 @@ mod tests {
 
     #[test]
     fn a_total_that_arrives_after_the_deadline_is_not_used() {
-        // ブロックしうる 1 呼び出しが長引けば、途中確認をどれだけ細かく刻んでも予算を
-        // 超えて走り切りうる。「30 秒で諦める」は確定時に一律で守る。
+        // If one call that can block drags on, the scan can run to the end beyond the budget no
+        // matter how finely the mid-scan checks are placed. "Give up after 30 seconds" is kept
+        // uniformly at settle time.
         let scan = TotalBytesScan::scanning(deadline_from(Duration::ZERO));
         scan.settle(Some(4096));
         assert_eq!(scan.status(), ScanStatus::Unavailable);
@@ -436,13 +463,14 @@ mod tests {
 
     #[test]
     fn starting_a_scan_touches_no_filesystem() {
-        // `start()` はスレッドを起こして即座に返り、トップレベルの stat すら呼び出し側の
-        // スレッドでは実行しない。ここが同期に戻ると、SMB の 1 回の stat で
-        // `PerformOperations()` が数十秒待たされる（#1198）。
+        // `start()` spawns a thread and returns immediately, and does not run even the top-level
+        // stat on the caller's thread. If this goes back to synchronous, one SMB stat makes
+        // `PerformOperations()` wait tens of seconds (#1198).
         //
-        // **worker を関門で止めてから観測する。** 「`start()` 直後は Scanning のはず」を
-        // そのまま見ると、worker が先に `metadata` を終えて `Unavailable` になっていても
-        // おかしくなく、実装が正しくてもスケジューラ次第で落ちる。
+        // **Observe after stopping the worker at a gate.** Looking directly at "it should be
+        // Scanning right after `start()`" could fail depending on the scheduler even with a
+        // correct implementation, since it would be no surprise for the worker to finish
+        // `metadata` first and become `Unavailable`.
         let temp = TempDir::new().expect("temp");
         let missing = temp.path().join("gone.bin");
         let (reached_tx, reached_rx) = std::sync::mpsc::channel();
@@ -454,16 +482,16 @@ mod tests {
         });
         let handle = guard.handle();
 
-        // worker がファイルシステムへ触る手前で止まっていることを確かめてから状態を見る。
-        // タイムアウトは同期化の手段ではなく、worker が居ない実装（＝退行）で
-        // ハングさせず落とすための保険。
+        // Look at the state after confirming that the worker is stopped just before touching the
+        // file system. The timeout is not a means of synchronization; it is insurance so that an
+        // implementation without a worker (= a regression) fails instead of hanging.
         reached_rx
             .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
-            .expect("走査スレッドが関門に到達しない");
+            .expect("the scan thread did not reach the gate");
         assert_eq!(
             handle.status(),
             ScanStatus::Scanning,
-            "start() が呼び出し側のスレッドでファイルシステムに触れている"
+            "start() touched the file system on the caller's thread"
         );
 
         let _ = release_tx.send(());
@@ -475,7 +503,8 @@ mod tests {
 
     #[test]
     fn plain_files_settle_to_the_summed_total() {
-        // 走査スレッドの完了を待つ観測点は状態そのもの（sleep で決め打ちしない）。
+        // The observation point for waiting for the scan thread to finish is the state itself (not
+        // a fixed sleep).
         let temp = TempDir::new().expect("temp");
         let a = write_file(temp.path(), "a.bin", 512);
         let guard = ScanGuard::start(&[a]);
@@ -488,8 +517,9 @@ mod tests {
 
     #[test]
     fn a_tree_that_cannot_be_scanned_in_time_falls_back_to_unavailable() {
-        // 予算 0 で走査スレッドを起こす。**走査スレッド自身**が諦めて確定させることを見る
-        // （読み取り側の期限判定でも Unavailable になるので、`status()` を待つと素通りする）。
+        // Spawn the scan thread with a budget of 0. This checks that **the scan thread itself**
+        // gives up and settles (the reader side's deadline check also yields Unavailable, so
+        // waiting on `status()` would pass vacuously).
         let temp = TempDir::new().expect("temp");
         let root = temp.path().join("tree");
         fs::create_dir(&root).expect("dir");
@@ -515,7 +545,7 @@ mod tests {
         drop(guard);
         assert!(
             handle.abort.load(Ordering::Relaxed),
-            "ガードを落としても走査に中止が伝わっていない"
+            "dropping the guard did not tell the scan to abort"
         );
     }
 }

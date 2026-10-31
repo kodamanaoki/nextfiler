@@ -18,19 +18,21 @@ const CP932: u32 = 932;
 static REPLACE_COUNTS: LazyLock<Mutex<HashMap<String, usize>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// `apply` が置き換えに成功したときに数える（パスごと）。
+/// Counts (per path) when `apply` succeeded in replacing.
 pub(super) fn record_replace(archive: &Path) {
     let mut map = REPLACE_COUNTS.lock().unwrap_or_else(|p| p.into_inner());
     *map.entry(lock_key(archive)).or_default() += 1;
 }
 
-/// その書庫で置き換えが成功した回数（テスト専用の観測口。パスごとに数える）。
+/// The number of times replacing succeeded for that archive (a test-only observation port;
+/// counted per path).
 pub(crate) fn replace_count(archive: &Path) -> usize {
     let map = REPLACE_COUNTS.lock().unwrap_or_else(|p| p.into_inner());
     map.get(&lock_key(archive)).copied().unwrap_or(0)
 }
 
-/// `(名前, Some(中身))` はファイル、`(名前, None)` はディレクトリ。zip クレートで UTF-8 の書庫を作る。
+/// `(name, Some(content))` is a file and `(name, None)` is a directory. Builds a UTF-8 archive
+/// with the zip crate.
 fn make_zip(path: &Path, entries: &[(&str, Option<&[u8]>)]) {
     let mut writer = zip::ZipWriter::new(File::create(path).unwrap());
     for (name, content) in entries {
@@ -47,7 +49,7 @@ fn make_zip(path: &Path, entries: &[(&str, Option<&[u8]>)]) {
     writer.finish().unwrap();
 }
 
-/// zip クレートで全エントリの (名前, 中身) を読む（UTF-8 の書庫用）。
+/// Reads the (name, content) of every entry with the zip crate (for UTF-8 archives).
 fn read_all(path: &Path) -> Vec<(String, Vec<u8>)> {
     let mut archive = ZipArchive::new(File::open(path).unwrap()).unwrap();
     (0..archive.len())
@@ -66,7 +68,7 @@ fn names_sorted(path: &Path) -> Vec<String> {
     v
 }
 
-/// 生バイトの中央レコード。
+/// A central record as raw bytes.
 struct Rec {
     flags: u16,
     method: u16,
@@ -108,7 +110,7 @@ fn central_records(bytes: &[u8]) -> Vec<Rec> {
     out
 }
 
-/// ローカルヘッダー側の (extra, 圧縮データ)。
+/// The (extra, compressed data) on the local header side.
 fn local_parts<'a>(bytes: &'a [u8], rec: &Rec) -> (Vec<u8>, &'a [u8]) {
     let o = rec.offset as usize;
     assert_eq!(u32_at(bytes, o), SIG_LOCAL);
@@ -133,11 +135,12 @@ fn extra_ids(extra: &[u8]) -> Vec<u16> {
 fn rec_named<'a>(recs: &'a [Rec], name: &str) -> &'a Rec {
     recs.iter()
         .find(|r| r.name == name.as_bytes())
-        .unwrap_or_else(|| panic!("{name} が無い"))
+        .unwrap_or_else(|| panic!("{name} is missing"))
 }
 
-/// 名前に対する正しい Info-ZIP Unicode Path の中身（版 1 + 生の名前の CRC-32 + UTF-8 名）。
-/// `zip` クレートは CRC が合わないフィールドを持つ書庫を開かない。
+/// The correct contents of an Info-ZIP Unicode Path for a name (version 1 + CRC-32 of the raw
+/// name + UTF-8 name). The `zip` crate does not open an archive that has a field whose CRC does
+/// not match.
 fn unicode_path_field(name: &str) -> Vec<u8> {
     let mut crc = 0xFFFF_FFFFu32;
     for &b in name.as_bytes() {
@@ -189,13 +192,14 @@ fn local_time(y: i32, mo: u32, d: u32, h: u32, mi: u32, s: u32) -> SystemTime {
     .unwrap()
 }
 
-/// 削除しても、触っていないエントリの生の名前・UTF-8 フラグ・中身が元のまま。
-/// `raw_copy_file` で書き直すと CP932 名が CP437 経由で化けるので、それを縛る。
+/// Even after a deletion, the raw name, UTF-8 flag and contents of the entries that were not
+/// touched stay as they were. Rewriting with `raw_copy_file` would garble CP932 names by way of
+/// CP437, so this pins that down.
 #[test]
 fn deleting_keeps_cp932_names_byte_identical() {
     let dir = tmp();
     let path = dir.path().join("a.zip");
-    let hyou_sjis: &[u8] = b"\x95\\\x8e\xa6.txt"; // 表示.txt（2 バイト目が 0x5C）
+    let hyou_sjis: &[u8] = b"\x95\\\x8e\xa6.txt"; // `表示.txt` (second byte is 0x5C)
     make_zip_with_raw_entry_names(
         &path,
         &[
@@ -219,18 +223,18 @@ fn deleting_keeps_cp932_names_byte_identical() {
         .iter()
         .enumerate()
     {
-        assert_eq!(recs[i].name, *expected, "エントリ {i} の生の名前");
+        assert_eq!(recs[i].name, *expected, "raw name of entry {i}");
         assert_eq!(
             recs[i].flags & FLAG_UTF8,
             0,
-            "エントリ {i} に UTF-8 フラグが立った"
+            "the UTF-8 flag was set on entry {i}"
         );
         let (_, data) = local_parts(&bytes, &recs[i]);
         let (_, before_data) = local_parts(&before, &before_recs[i]);
         assert_eq!(data, before_data);
         assert_eq!(recs[i].crc, before_recs[i].crc);
     }
-    // 復号後の名前でも読める（「表」はファイル）。
+    // It can also be read by the decoded names (`表` is a file).
     let index = read_index(&path, CP932).unwrap();
     let got: Vec<(&str, bool)> = index.iter().map(|e| (e.path.as_str(), e.is_dir)).collect();
     assert_eq!(
@@ -291,7 +295,8 @@ fn added_entry_carries_the_given_local_dos_time() {
     let mut archive = ZipArchive::new(File::open(&path).unwrap()).unwrap();
     let f = archive.by_name("sub/new.txt").unwrap();
     let dt = f.last_modified().unwrap();
-    // 入力の壁時計 == 書庫に入った壁時計（UTC 何時かは書かない。#1154）
+    // The wall clock of the input == the wall clock stored in the archive (what time it is in UTC
+    // is not written; #1154)
     assert_eq!(
         (
             dt.year(),
@@ -321,7 +326,7 @@ fn added_entry_carries_the_given_local_dos_time() {
 fn rename_rewrites_only_the_header_and_keeps_the_data() {
     let dir = tmp();
     let path = dir.path().join("a.zip");
-    // Info-ZIP Unicode Path 付きのエントリを作る。
+    // Create an entry with an Info-ZIP Unicode Path.
     {
         let mut writer = zip::ZipWriter::new(File::create(&path).unwrap());
         let mut options = FileOptions::<ExtendedFileOptions>::default()
@@ -342,8 +347,9 @@ fn rename_rewrites_only_the_header_and_keeps_the_data() {
         }
         writer.finish().unwrap();
     }
-    // 追加時点では名前が決まらず `zip` クレートが 0x7075 の CRC を検証できないので、仮の ID で
-    // 入れておいて、書き上がった書庫の ID だけを 0x7075 へ置き換える。
+    // At the time of adding, the name is not yet fixed and the `zip` crate cannot verify the CRC
+    // of 0x7075, so put it in with a provisional ID and replace only that ID in the finished
+    // archive with 0x7075.
     {
         let field = unicode_path_field("file.txt");
         let mut from = PLACEHOLDER_ID.to_le_bytes().to_vec();
@@ -361,7 +367,7 @@ fn rename_rewrites_only_the_header_and_keeps_the_data() {
     let (before_local_extra, _) = local_parts(&before, rec_named(&before_recs, "file.txt"));
     assert!(
         extra_ids(&before_local_extra).contains(&EXTRA_UNICODE_PATH),
-        "前提: 元に 0x7075 がある"
+        "precondition: the original has 0x7075"
     );
 
     let mut p = plan();
@@ -380,12 +386,16 @@ fn rename_rewrites_only_the_header_and_keeps_the_data() {
         let r = rec_named(&recs, new);
         let (_, b_data) = local_parts(&before, b);
         let (r_extra, r_data) = local_parts(&bytes, r);
-        assert_eq!(r_data, b_data, "{new}: 圧縮データ");
-        assert_eq!((r.crc, r.method), (b.crc, b.method), "{new}: CRC・圧縮方式");
+        assert_eq!(r_data, b_data, "{new}: compressed data");
+        assert_eq!(
+            (r.crc, r.method),
+            (b.crc, b.method),
+            "{new}: CRC and compression method"
+        );
         assert!(!extra_ids(&r.extra).contains(&EXTRA_UNICODE_PATH));
         assert!(!extra_ids(&r_extra).contains(&EXTRA_UNICODE_PATH));
     }
-    // 非 ASCII の新名は UTF-8 フラグ、ASCII の新名は立たない。
+    // A non-ASCII new name gets the UTF-8 flag; an ASCII new name does not.
     assert_ne!(rec_named(&recs, "日本語.txt").flags & FLAG_UTF8, 0);
     assert_eq!(rec_named(&recs, "new/a").flags & FLAG_UTF8, 0);
     let all = read_all(&path);
@@ -452,7 +462,7 @@ fn retime_changes_only_the_dos_time() {
     let t = local_time(2021, 8, 9, 10, 11, 12);
     let mut p = plan();
     p.retimes.push(("t.txt".into(), t));
-    p.retimes.push(("imp".into(), t)); // 暗黙のディレクトリ
+    p.retimes.push(("imp".into(), t)); // an implicit directory
     apply(&path, CP_UTF8, &p, None).unwrap();
 
     let bytes = std::fs::read(&path).unwrap();
@@ -468,10 +478,10 @@ fn retime_changes_only_the_dos_time() {
     assert_eq!((r.date, r.time), expected);
     assert!(!extra_ids(&r.extra).contains(&EXTRA_EXTENDED_TIMESTAMP));
     assert!(!extra_ids(&r_extra).contains(&EXTRA_EXTENDED_TIMESTAMP));
-    // ローカルヘッダーの時刻も同じ。
+    // The time in the local header is the same.
     let o = r.offset as usize;
     assert_eq!((u16_at(&bytes, o + 12), u16_at(&bytes, o + 10)), expected);
-    // 暗黙のディレクトリには明示エントリが足される。
+    // An explicit entry is added for the implicit directory.
     let dir_rec = rec_named(&recs, "imp/");
     assert_eq!((dir_rec.date, dir_rec.time), expected);
     assert_eq!(read_all(&path).len(), 3);
@@ -542,14 +552,14 @@ fn encrypted_zip64_and_prefixed_archives_are_refused_before_writing() {
     fn key_of(err: AppError) -> &'static str {
         match err {
             AppError::ArchiveError(ErrorDetail::Localized { key, .. }) => key,
-            other => panic!("想定外のエラー: {other:?}"),
+            other => panic!("unexpected error: {other:?}"),
         }
     }
     let dir = tmp();
     let mut p = plan();
     p.deletions.push("x.txt".into());
 
-    // 暗号化
+    // Encrypted
     let encrypted = dir.path().join("enc.zip");
     {
         let mut writer = zip::ZipWriter::new(File::create(&encrypted).unwrap());
@@ -568,7 +578,7 @@ fn encrypted_zip64_and_prefixed_archives_are_refused_before_writing() {
         writer.write_all(b"big?").unwrap();
         writer.finish().unwrap();
     }
-    // 先頭にデータ付き（自己解凍相当）
+    // With data at the front (equivalent to self-extracting)
     let prefixed = dir.path().join("sfx.zip");
     {
         let plain = dir.path().join("plain.zip");
@@ -588,9 +598,9 @@ fn encrypted_zip64_and_prefixed_archives_are_refused_before_writing() {
         assert_eq!(key_of(read_index(path, CP_UTF8).unwrap_err()), key);
         assert_eq!(std::fs::read(path).unwrap(), before);
     }
-    // 一時ファイルも残さない。
+    // No temporary file is left either.
     let leftovers = std::fs::read_dir(dir.path()).unwrap().count();
-    assert_eq!(leftovers, 4, "enc / z64 / sfx / plain だけ");
+    assert_eq!(leftovers, 4, "only enc / z64 / sfx / plain");
 }
 
 #[test]
@@ -615,8 +625,9 @@ fn a_cancelled_apply_leaves_the_original_untouched() {
     assert_eq!(names, vec![std::ffi::OsString::from("a.zip")]);
 }
 
-/// 編集経路の索引も、フラグ OFF で生バイト列が偶発的に妥当な UTF-8 の名前を
-/// 設定コードページで復号する（zip 9 の `name()` はフラグを見ない）。
+/// The index of the editing route also decodes, with the configured code page, a name whose flag
+/// is OFF and whose raw bytes happen to be valid UTF-8 (`name()` of zip 9 does not look at the
+/// flag).
 #[test]
 fn read_index_decodes_flag_off_accidental_utf8_name_with_the_code_page() {
     let dir = tmp();
@@ -624,7 +635,7 @@ fn read_index_decodes_flag_off_accidental_utf8_name_with_the_code_page() {
     let raw: &[u8] = b"\xc2\xa9.txt";
     assert!(
         std::str::from_utf8(raw).is_ok(),
-        "前提: 偶発的に妥当な UTF-8"
+        "precondition: happens to be valid UTF-8"
     );
     make_zip_with_raw_entry_names(&path, &[(raw, b"body")]);
 
@@ -697,7 +708,7 @@ fn the_result_reads_back_with_the_app_provider() {
         );
     }
 
-    // zip クレートでも全部読める（CRC 検証つき）。
+    // Everything can also be read with the zip crate (with CRC verification).
     let mut archive = ZipArchive::new(File::open(&path).unwrap()).unwrap();
     assert_eq!(archive.len(), 5);
     for i in 0..archive.len() {
@@ -755,7 +766,8 @@ fn replace_count_counts_only_successful_replacements() {
     ok.deletions.push("a.txt".into());
     apply(&path, CP_UTF8, &ok, None).unwrap();
     assert_eq!(replace_count(&path), 1);
-    // 一時ファイルの TEMPORARY 属性が置き換え後の書庫に残らない。
+    // The TEMPORARY attribute of the temporary file does not remain on the archive after
+    // replacement.
     {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_TEMPORARY: u32 = 0x100;
@@ -766,9 +778,9 @@ fn replace_count_counts_only_successful_replacements() {
     let mut bad = plan();
     bad.deletions.push("nope".into());
     apply(&path, CP_UTF8, &bad, None).unwrap_err();
-    assert_eq!(replace_count(&path), 1, "失敗は数えない");
+    assert_eq!(replace_count(&path), 1, "failures are not counted");
 
-    // 1 回の apply に複数の編集を詰めても置き換えは 1 回。
+    // Even when several edits are packed into one apply, the replacement happens once.
     let mut many = plan();
     many.renames.push(("b.txt".into(), "c.txt".into()));
     many.additions.push(ArchiveAddition {
@@ -778,19 +790,21 @@ fn replace_count_counts_only_successful_replacements() {
     });
     apply(&path, CP_UTF8, &many, None).unwrap();
     assert_eq!(replace_count(&path), 2);
-    assert_eq!(replace_count(&other), 0, "パスごとに数える");
+    assert_eq!(replace_count(&other), 0, "counted per path");
 }
 
-// ─── 置き換え失敗の後始末（#1477 セルフレビュー H1） ─────────────────────────
+// ─── Cleanup after a failed replacement (#1477 self-review H1) ──────────────
 
-/// `ReplaceFileW` / `MoveFileExW` の代役。実ファイルを動かして、Win32 の失敗後の姿を再現する。
+/// A stand-in for `ReplaceFileW` / `MoveFileExW`. It moves real files to reproduce the state
+/// after a Win32 failure.
 struct FakeOps {
-    /// `replace` の振る舞い: 書庫をバックアップ名へ改名してから返すか。
+    /// The behavior of `replace`: whether it renames the archive to the backup name before
+    /// returning.
     renames_archive_to_backup: bool,
     replace_error: u32,
-    /// 一時 → 書庫の移動を失敗させるか。
+    /// Whether to fail the move from temporary to archive.
     fail_move_new: bool,
-    /// バックアップ → 書庫の戻しを失敗させるか。
+    /// Whether to fail the restore from backup to archive.
     fail_restore: bool,
 }
 
@@ -815,7 +829,7 @@ impl ReplaceOps for FakeOps {
     }
 }
 
-/// 元の書庫（`OLD`）と、新しい中身（`NEW`）を持つ一時ファイルを作る。
+/// Creates the original archive (`OLD`) and a temporary file holding the new contents (`NEW`).
 fn replace_fixture(dir: &Path) -> (std::path::PathBuf, tempfile::TempPath) {
     let archive = dir.join("a.zip");
     std::fs::write(&archive, b"OLD").unwrap();
@@ -848,7 +862,7 @@ fn replace_unable_to_move_replacement_2_puts_the_new_archive_in_place() {
     assert_eq!(
         dir_names(dir.path()),
         ["a.zip"],
-        "バックアップも一時も残さない"
+        "neither the backup nor the temporary file is left"
     );
 }
 
@@ -865,12 +879,16 @@ fn replace_unable_to_move_replacement_keeps_the_original() {
     let err = replace_file_with(&archive, temp, &ops).unwrap_err();
     assert!(matches!(err, AppError::ArchiveError(_)), "{err:?}");
     assert_eq!(std::fs::read(&archive).unwrap(), b"OLD");
-    assert_eq!(dir_names(dir.path()), ["a.zip"], "一時ファイルは消える");
+    assert_eq!(
+        dir_names(dir.path()),
+        ["a.zip"],
+        "the temporary file is deleted"
+    );
 }
 
 #[test]
 fn a_failed_restore_keeps_the_backup() {
-    // 一時 → 書庫が失敗しても、バックアップから元へ戻る。
+    // Even if temporary → archive fails, the original is restored from the backup.
     let dir = tmp();
     let (archive, temp) = replace_fixture(dir.path());
     let ops = FakeOps {
@@ -884,7 +902,7 @@ fn a_failed_restore_keeps_the_backup() {
     assert_eq!(std::fs::read(&archive).unwrap(), b"OLD");
     assert_eq!(dir_names(dir.path()), ["a.zip"]);
 
-    // 戻しも失敗したら、元の中身はバックアップに残す（消さない）。
+    // If the restore also fails, the original contents stay in the backup (not deleted).
     let dir = tmp();
     let (archive, temp) = replace_fixture(dir.path());
     let ops = FakeOps {
@@ -901,10 +919,10 @@ fn a_failed_restore_keeps_the_backup() {
     assert_eq!(std::fs::read(dir.path().join(&left[0])).unwrap(), b"OLD");
 }
 
-// ─── アクセス拒否の写し方（#2710） ───────────────────────────────────────────
+// ─── How access denial is mapped (#2710) ────────────────────────────────────
 
-/// `ReplaceFileW` の 5 はローカルの書庫なら `WriteAccessDenied`（書庫を名指す）。書庫は無傷で、
-/// バックアップも一時も残さない。
+/// A 5 from `ReplaceFileW` is `WriteAccessDenied` (naming the archive) for a local archive. The
+/// archive is intact, and neither the backup nor the temporary file is left.
 #[test]
 fn replace_access_denied_is_write_access_denied_for_a_local_archive() {
     let dir = tmp();
@@ -924,7 +942,7 @@ fn replace_access_denied_is_write_access_denied_for_a_local_archive() {
     assert_eq!(dir_names(dir.path()), ["a.zip"]);
 }
 
-/// 使用中（32）は従来どおり「他のプログラムが使用している可能性」のまま。5 と取り違えない。
+/// In use (32) stays, as before, "possibly in use by another program". It is not confused with 5.
 #[test]
 fn replace_sharing_violation_stays_replace_failed() {
     let dir = tmp();
@@ -943,8 +961,9 @@ fn replace_sharing_violation_stays_replace_failed() {
     assert_eq!(std::fs::read(&archive).unwrap(), b"OLD");
 }
 
-/// 読み取り専用属性の書庫は、本物の `ReplaceFileW` が 5 を返す（#2710 で実測）。
-/// 書き込みの拒否として断り、書庫のバイトも属性も変えず、作業用のファイルを残さない。
+/// For an archive with the read-only attribute, the real `ReplaceFileW` returns 5 (measured in
+/// #2710). It is refused as a write denial, changing neither the archive's bytes nor its
+/// attributes, and leaving no working file.
 #[test]
 fn a_read_only_archive_is_refused_as_write_access_denied() {
     let dir = tmp();
@@ -970,12 +989,13 @@ fn a_read_only_archive_is_refused_as_write_access_denied() {
         matches!(&err, AppError::WriteAccessDenied(p) if *p == path.display().to_string()),
         "{err:?}"
     );
-    assert!(was_read_only, "属性を外さない");
+    assert!(was_read_only, "the attribute is not removed");
     assert_eq!(std::fs::read(&path).unwrap(), before);
     assert_eq!(dir_names(dir.path()), ["a.zip"]);
 }
 
-/// 拒否 ACE を外してから tempdir を消させる。付けたままだと器を消せず後始末が残る。
+/// Removes the deny ACE before letting the tempdir be deleted. If it were left on, the container
+/// could not be deleted and cleanup would remain.
 struct DenyAceGuard {
     dir: std::path::PathBuf,
     sid: &'static str,
@@ -993,11 +1013,12 @@ impl Drop for DenyAceGuard {
     }
 }
 
-/// ファイルの作成を拒むフォルダー（保護された場所の再現）では、一時ファイルを作る時点で 5 になる。
-/// 書庫は読めるので読み取りの拒否と取り違えず、書き込みの拒否として書庫を名指す。
+/// In a folder that refuses file creation (a reproduction of a protected location), it becomes 5
+/// when the temporary file is created. The archive can be read, so this is not confused with a
+/// read denial, and it names the archive as a write denial.
 #[test]
 fn a_folder_refusing_file_creation_is_refused_as_write_access_denied() {
-    let sid = crate::infrastructure::user_sid::current_user_sid().expect("ユーザー SID");
+    let sid = crate::infrastructure::user_sid::current_user_sid().expect("user SID");
     let dir = tmp();
     let path = dir.path().join("a.zip");
     make_zip(&path, &[("a.txt", Some(b"a"))]);
@@ -1007,7 +1028,7 @@ fn a_folder_refusing_file_creation_is_refused_as_write_access_denied() {
         dir: dir.path().to_path_buf(),
         sid,
     };
-    // WD = ファイルの作成（フォルダーに対しては FILE_ADD_FILE）。継承させない。
+    // WD = file creation (FILE_ADD_FILE for a folder). Not inherited.
     let out = std::process::Command::new("icacls")
         .args([
             &*dir.path().to_string_lossy(),
@@ -1015,8 +1036,8 @@ fn a_folder_refusing_file_creation_is_refused_as_write_access_denied() {
             &format!("*{sid}:(WD)"),
         ])
         .output()
-        .expect("icacls の起動に失敗");
-    assert!(out.status.success(), "icacls /deny が失敗した: {out:?}");
+        .expect("failed to launch icacls");
+    assert!(out.status.success(), "icacls /deny failed: {out:?}");
 
     let mut p = plan();
     p.deletions.push("a.txt".into());
@@ -1029,13 +1050,15 @@ fn a_folder_refusing_file_creation_is_refused_as_write_access_denied() {
     assert_eq!(dir_names(dir.path()), ["a.zip"]);
 }
 
-// ─── 読み口の瞬断（#2710） ───────────────────────────────────────────────────
+// ─── Momentary drops of the reader (#2710) ──────────────────────────────────
 
-/// `ERROR_UNEXP_NET_ERR`。NAS の一過性エラー（`ArchiveSource` が開き直して再開する種別）。
+/// `ERROR_UNEXP_NET_ERR`. A transient NAS error (a kind that `ArchiveSource` reopens and
+/// resumes).
 const UNEXP_NET_ERR: i32 = 59;
 
-/// `bytes` を中身とする読み口を開く手。`n` 本目（0 始まり。0 が EOCD の検査とバイト範囲の写し、
-/// 1 が `ZipArchive`）に開く `Script` へ `prepare` を掛ける。
+/// The means of opening a reader whose contents are `bytes`. Applies `prepare` to the `Script`
+/// opened as the `n`-th one (0-based; 0 is for the EOCD check and the copying of byte ranges,
+/// 1 is `ZipArchive`).
 fn scripted_open<'a>(
     bytes: Vec<u8>,
     cancel: Option<&'a AtomicBool>,
@@ -1062,8 +1085,9 @@ fn two_entry_zip(dir: &Path) -> (std::path::PathBuf, Vec<u8>) {
     (path, bytes)
 }
 
-/// 2 本の読み口がどちらも 1 回ずつ瞬断しても、開き直して編集を終える。素の `File` では
-/// 操作ごと失敗していた（書庫は変わらないが、大きな書庫を NAS 上で編集すると目立つ）。
+/// Even if both of the two readers drop momentarily once each, they reopen and the edit
+/// finishes. With a plain `File` the whole operation failed (the archive does not change, but it
+/// is noticeable when editing a large archive on a NAS).
 #[test]
 fn a_transient_read_failure_while_editing_is_resumed() {
     let dir = tmp();
@@ -1080,8 +1104,8 @@ fn a_transient_read_failure_while_editing_is_resumed() {
     );
 }
 
-/// 再開を使い切った `ZipArchive` 側の失敗は、書庫の破損（`ArchiveError`）でなく原因の `Io` で返る。
-/// 書庫は 1 バイトも変えない。
+/// A failure on the `ZipArchive` side after the resumptions are used up comes back as the causing
+/// `Io`, not as archive corruption (`ArchiveError`). The archive is not changed by a single byte.
 #[test]
 fn an_exhausted_resume_is_an_io_error_not_a_damaged_archive() {
     let dir = tmp();
@@ -1104,8 +1128,8 @@ fn an_exhausted_resume_is_an_io_error_not_a_damaged_archive() {
     assert_eq!(dir_names(dir.path()), ["a.zip"]);
 }
 
-/// 取り消した後の瞬断は、読み口が再開せずに元の I/O 失敗を返す。それを「入出力エラー」でなく
-/// 取り消しとして返す（#2710 セルフレビュー M1）。
+/// A momentary drop after cancellation makes the reader return the original I/O failure without
+/// resuming. It is returned as a cancellation, not as "I/O error" (#2710 self-review M1).
 #[test]
 fn a_transient_failure_after_cancellation_is_reported_as_cancelled() {
     let dir = tmp();
@@ -1121,7 +1145,7 @@ fn a_transient_failure_after_cancellation_is_reported_as_cancelled() {
     assert_eq!(std::fs::read(&path).unwrap(), bytes);
 }
 
-// ─── ファイルとフォルダーの同名衝突（#1477 セルフレビュー H3） ───────────────
+// ─── Name clashes between files and folders (#1477 self-review H3) ──────────
 
 fn empty_file(path: &str) -> ArchiveAddition {
     ArchiveAddition {
@@ -1143,10 +1167,11 @@ fn a_file_cannot_replace_a_folder_and_a_folder_cannot_land_on_a_file() {
     let refused = |p: ArchiveEditPlan| {
         let err = apply(&path, CP_UTF8, &p, None).unwrap_err();
         assert!(matches!(err, AppError::AlreadyExists(_)), "{err:?}");
-        assert_eq!(std::fs::read(&path).unwrap(), before, "何も書かない");
+        assert_eq!(std::fs::read(&path).unwrap(), before, "nothing is written");
     };
 
-    // (1) ファイルが、中身のあるフォルダー / 明示フォルダー / 同じ計画の子と取り合う。
+    // (1) A file contends with a folder that has contents / an explicit folder / a child in the
+    // same plan.
     let mut p = plan();
     p.additions.push(empty_file("a"));
     refused(p);
@@ -1158,7 +1183,7 @@ fn a_file_cannot_replace_a_folder_and_a_folder_cannot_land_on_a_file() {
     p.additions.push(empty_file("n/y"));
     refused(p);
 
-    // (2) フォルダーが既存のファイルの上へ来る。
+    // (2) A folder lands on an existing file.
     let mut p = plan();
     p.additions.push(ArchiveAddition {
         path: "f".into(),
@@ -1167,7 +1192,7 @@ fn a_file_cannot_replace_a_folder_and_a_folder_cannot_land_on_a_file() {
     });
     refused(p);
 
-    // (3) 祖先がファイル。追加・改名・複製のどれでも。
+    // (3) An ancestor is a file. Whether by addition, rename or duplication.
     let mut p = plan();
     p.additions.push(empty_file("f/z"));
     refused(p);
@@ -1181,7 +1206,7 @@ fn a_file_cannot_replace_a_folder_and_a_folder_cannot_land_on_a_file() {
     p.copies.push(("a/x".into(), "f/q".into()));
     refused(p);
 
-    // 正当な置き換え（ファイル → ファイル）は通る。
+    // A legitimate replacement (file → file) goes through.
     let mut p = plan();
     p.additions.push(empty_file("f"));
     apply(&path, CP_UTF8, &p, None).unwrap();

@@ -719,7 +719,7 @@ and it appears in neither the tree nor the list unless the user edits `config.to
 > - **`src/presentation/dialogs/settings_dialog/category.rs`** — declare the panel above with `pub mod panel_my_service;`
 >   and add one entry with `parent: Some("cloud")` to `CATEGORIES`. **If you neglect this, the panel
 >   is compiled but does not appear in the tree, and credentials cannot be entered from the settings screen** (for details, see
->   [`specs/operations/configuration.md` 3.1](../specs/operations/configuration.md) (the section on the overall structure)).
+>   [`specs/operations/configuration.md` 3.1](../specs/operations/configuration.md#31-overall-structure)).
 > - Saving the entered secret (`save` to `DpapiSecretStore`, or `clear` if empty) is done by this dedicated panel's
 >   `write_to_config` (`panel_box.rs` / `panel_google_drive.rs` are real examples). `settings_dialog.rs` has no
 >   `DpapiSecretStore` processing.

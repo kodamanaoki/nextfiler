@@ -5,60 +5,6 @@
 # unit removes its section in the same PR. Never add a file, except one split out of a listed
 # file, which goes under the same unit. See docs/dev/development/english_policy.md sections 5 and 6.3.
 
-## D4-4 #2862 src/infrastructure: local, shell, search and archive file systems
-src/infrastructure/archive_entry_test_support.rs
-src/infrastructure/archive_filesystem.rs
-src/infrastructure/archive_filesystem/writable.rs
-src/infrastructure/archive_filesystem/writable/tests.rs
-src/infrastructure/archive_wiring.rs
-src/infrastructure/cab_provider.rs
-src/infrastructure/code_page.rs
-src/infrastructure/dos_time.rs
-src/infrastructure/gz_provider.rs
-src/infrastructure/iso_provider.rs
-src/infrastructure/iso_provider/udf.rs
-src/infrastructure/local_filesystem.rs
-src/infrastructure/local_filesystem/abnormal_name_tests.rs
-src/infrastructure/local_filesystem/acl.rs
-src/infrastructure/local_filesystem/acl_tests.rs
-src/infrastructure/local_filesystem/archive.rs
-src/infrastructure/local_filesystem/archive_source.rs
-src/infrastructure/local_filesystem/crud.rs
-src/infrastructure/local_filesystem/elevation_probe.rs
-src/infrastructure/local_filesystem/extract_nas_probe.rs
-src/infrastructure/local_filesystem/extract_output.rs
-src/infrastructure/local_filesystem/link.rs
-src/infrastructure/local_filesystem/long_path_tests.rs
-src/infrastructure/local_filesystem/ntfs_attributes.rs
-src/infrastructure/local_filesystem/progress_sink.rs
-src/infrastructure/local_filesystem/query.rs
-src/infrastructure/local_filesystem/reparse_point_tests.rs
-src/infrastructure/local_filesystem/resource_key.rs
-src/infrastructure/local_filesystem/shell_action.rs
-src/infrastructure/local_filesystem/shell_action_delete_probe.rs
-src/infrastructure/local_filesystem/tests.rs
-src/infrastructure/local_filesystem/total_bytes.rs
-src/infrastructure/local_filesystem/transfer.rs
-src/infrastructure/local_filesystem/transfer_outcome_probe.rs
-src/infrastructure/local_filesystem/unbuffered_read.rs
-src/infrastructure/local_filesystem/validation.rs
-src/infrastructure/local_filesystem/win32_error_codes.rs
-src/infrastructure/local_filesystem/write_denied.rs
-src/infrastructure/lz4_provider.rs
-src/infrastructure/lzh_provider.rs
-src/infrastructure/rar_provider.rs
-src/infrastructure/search_filesystem.rs
-src/infrastructure/settings_archive.rs
-src/infrastructure/sevenz_provider.rs
-src/infrastructure/shell_filesystem.rs
-src/infrastructure/single_file_archive_test_support.rs
-src/infrastructure/tar_provider.rs
-src/infrastructure/xz_provider.rs
-src/infrastructure/zip_edit.rs
-src/infrastructure/zip_edit/tests.rs
-src/infrastructure/zip_provider.rs
-src/infrastructure/zip_utils.rs
-src/infrastructure/zst_provider.rs
 
 ## D4-6 #2864 the rest of src/infrastructure
 src/infrastructure.rs

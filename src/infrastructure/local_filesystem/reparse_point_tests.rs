@@ -1,12 +1,15 @@
-//! リパースポイント（ジャンクション / シンボリックリンク）に対する破壊的操作の安全性検証（#1402）。
+//! Safety tests for destructive operations on reparse points (junctions / symbolic links)
+//! (#1402).
 //!
-//! リンクを辿ってしまう実装は **リンク先の実データを壊す**（削除なら中身が消え、タイムスタンプ
-//! 変更ならリンク先の日時が書き換わる）。ここでは削除・タイムスタンプ変更・コピー/移動を実際の
-//! リンクに対して実行し、毎回「リンク先の実体が無傷であること」を確かめる。
+//! An implementation that follows the link **destroys the real data of the link target** (a
+//! deletion removes its contents, and a timestamp change rewrites the target's timestamps).
+//! Here deletion, timestamp change and copy/move are run against real links, and each time we
+//! check that "the real item at the link target is untouched".
 //!
-//! リンクの作り方（ジャンクションは必ず作れる / シンボリックリンクは特権が要るのでスキップ）は
-//! [`crate::tests::links`] に集約してある。クロス FS コピーの走査ガード（#1516）が同じリンクを
-//! 材料にするため、両方から使えるところへ置いた。
+//! How the links are made (a junction can always be made / a symbolic link needs a privilege, so
+//! it is skipped) is gathered in [`crate::tests::links`]. The traversal guard of the cross-FS
+//! copy (#1516) uses the same links as its material, so they were placed where both can use
+//! them.
 
 use super::*;
 use crate::domain::file_system::FileType;
@@ -19,8 +22,8 @@ use crate::tests::recycle_bin::{Recycled, SweptTempDir, temp_dir};
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
-/// リンク先の実体一式。`target_dir/payload.txt` と `target_file` が無傷かどうかで
-/// 「リンクを辿って壊したか」を判定する。
+/// The set of real items at the link targets. Whether `target_dir/payload.txt` and
+/// `target_file` are untouched decides "did it follow the link and destroy them".
 struct Fixture {
     _temp: SweptTempDir,
     root: PathBuf,
@@ -30,7 +33,8 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        // ごみ箱へ送る材料を作るので、名前に目印と PID の入る一時ディレクトリを使う（#1786）。
+        // The material is sent to the Recycle Bin, so use a temporary directory whose name
+        // carries a mark and the PID (#1786).
         let temp = temp_dir();
         let root = temp.path().to_path_buf();
         let target_dir = root.join("target");
@@ -46,38 +50,38 @@ impl Fixture {
         }
     }
 
-    /// リンク先のディレクトリとその中身がそのまま残っていること。
+    /// The link-target directory and its contents are left as they were.
     fn assert_target_dir_intact(&self, what: &str) {
         assert!(
             self.target_dir.is_dir(),
-            "{what}: リンク先ディレクトリごと消えている: {}",
+            "{what}: the link-target directory itself is gone: {}",
             self.target_dir.display()
         );
         let payload = self.target_dir.join("payload.txt");
         assert!(
             payload.exists(),
-            "{what}: リンクを辿ってリンク先の中身を消している: {}",
+            "{what}: followed the link and deleted the contents of the target: {}",
             payload.display()
         );
         assert_eq!(
-            std::fs::read(&payload).expect("payload 読み取り"),
+            std::fs::read(&payload).expect("read payload"),
             b"important data",
-            "{what}: リンク先の中身が書き換わっている"
+            "{what}: the contents of the link target were rewritten"
         );
     }
 
-    /// リンク先のファイルがそのまま残っていること。
+    /// The link-target file is left as it was.
     fn assert_target_file_intact(&self, what: &str) {
         assert_eq!(
             std::fs::read(&self.target_file).unwrap_or_default(),
             b"important file",
-            "{what}: リンクを辿ってリンク先のファイルを壊している: {}",
+            "{what}: followed the link and destroyed the target file: {}",
             self.target_file.display()
         );
     }
 }
 
-/// リンク自体の更新日時（辿らない）。
+/// The modification time of the link itself (not followed).
 fn own_modified(path: &Path) -> SystemTime {
     std::fs::symlink_metadata(path)
         .expect("symlink_metadata")
@@ -91,13 +95,14 @@ fn assert_close(actual: SystemTime, expected: SystemTime, what: &str) {
         .unwrap_or_else(|e| e.duration());
     assert!(
         diff < Duration::from_secs(2),
-        "{what}: 期待した日時と離れすぎている (差 {diff:?})"
+        "{what}: too far from the expected timestamp (difference {diff:?})"
     );
 }
 
-// ---------------------------------------------------------------- 一覧
+// ---------------------------------------------------------------- listing
 
-/// `list_directory` はジャンクションの reparse tag（0xA0000003）を載せ、通常ファイルは 0（#1481）。
+/// `list_directory` carries the junction's reparse tag (0xA0000003), and 0 for an ordinary file
+/// (#1481).
 #[test]
 fn list_directory_carries_reparse_tag_for_junction() {
     let _com = ComScope::new();
@@ -113,7 +118,7 @@ fn list_directory_carries_reparse_tag_for_junction() {
         sink.items
             .iter()
             .find(|i| i.name == name)
-            .unwrap_or_else(|| panic!("{name} が一覧に無い"))
+            .unwrap_or_else(|| panic!("{name} is not in the listing"))
     };
     let j = find("J");
     assert_eq!(j.reparse_tag, 0xA000_0003);
@@ -123,11 +128,13 @@ fn list_directory_carries_reparse_tag_for_junction() {
     assert!(!f.is_link_reparse_point());
 }
 
-/// 重複除去（0x8000_0013）tag のファイルは `File` 型、リンク系の tag（AF_UNIX 0x8000_0023）は
-/// `Symlink` 型で返る。一覧（`list_directory`）と単項目取得（`get_item`）の**両方**で（#2402）。
+/// A file with a deduplication (0x8000_0013) tag is returned as type `File`, and one with a
+/// link-type tag (AF_UNIX 0x8000_0023) as type `Symlink`. This holds in **both** the listing
+/// (`list_directory`) and the single-item fetch (`get_item`) (#2402).
 ///
-/// 落ちる条件: `query.rs` の分類を reparse 属性だけの判定へ戻す、または一覧／単項目の
-/// どちらかの分類だけ書き漏らす。合成 tag のファイルは読むと 1920 になるので内容は読まない。
+/// Fails when: the classification in `query.rs` goes back to judging by the reparse attribute
+/// alone, or only one of the listing / single-item classifications is written. Reading a file
+/// with a synthetic tag gives 1920, so the contents are not read.
 #[test]
 fn list_directory_types_a_dedup_tagged_file_as_file() {
     let _com = ComScope::new();
@@ -146,16 +153,16 @@ fn list_directory_types_a_dedup_tagged_file_as_file() {
         sink.items
             .iter()
             .find(|i| i.name == name)
-            .unwrap_or_else(|| panic!("{name} が一覧に無い"))
+            .unwrap_or_else(|| panic!("{name} is not in the listing"))
             .clone()
     };
 
     let check = |d: &FileItem, u: &FileItem, via: &str| {
-        assert_eq!(d.file_type, FileType::File, "{via}: dedup は File");
+        assert_eq!(d.file_type, FileType::File, "{via}: dedup is File");
         assert_eq!(d.reparse_tag, 0x8000_0013, "{via}");
         assert!(d.is_reparse_point(), "{via}");
         assert!(!d.is_opaque_reparse_point(), "{via}");
-        assert_eq!(u.file_type, FileType::Symlink, "{via}: AF_UNIX は Symlink");
+        assert_eq!(u.file_type, FileType::Symlink, "{via}: AF_UNIX is Symlink");
         assert!(u.is_opaque_reparse_point(), "{via}");
     };
     check(&find("dedup.bin"), &find("afunix.bin"), "list_directory");
@@ -164,9 +171,10 @@ fn list_directory_types_a_dedup_tagged_file_as_file() {
     check(&d, &u, "get_item");
 }
 
-// ---------------------------------------------------------------- 削除
+// ---------------------------------------------------------------- deletion
 
-/// ごみ箱削除（D）はジャンクション自体だけを消し、リンク先の中身を巻き込まない。
+/// Recycle Bin deletion (D) removes only the junction itself and does not drag in the contents
+/// of the link target.
 #[test]
 fn trash_delete_of_a_junction_keeps_the_link_target() {
     let _com = ComScope::new();
@@ -176,13 +184,13 @@ fn trash_delete_of_a_junction_keeps_the_link_target() {
 
     let fs = LocalFileSystem::new();
     let (_trash, result) = Recycled::send(&fs, std::slice::from_ref(&link));
-    result.expect("ジャンクションのごみ箱削除");
+    result.expect("Recycle Bin deletion of a junction");
 
-    assert!(link_is_gone(&link), "ジャンクション自体が消えていない");
-    fx.assert_target_dir_intact("ジャンクションのごみ箱削除");
+    assert!(link_is_gone(&link), "the junction itself was not removed");
+    fx.assert_target_dir_intact("Recycle Bin deletion of a junction");
 }
 
-/// 完全削除（Shift+D）も同じくジャンクション自体だけを消す。
+/// Permanent deletion (Shift+D) likewise removes only the junction itself.
 #[test]
 fn permanent_delete_of_a_junction_keeps_the_link_target() {
     let _com = ComScope::new();
@@ -192,16 +200,18 @@ fn permanent_delete_of_a_junction_keeps_the_link_target() {
 
     let fs = LocalFileSystem::new();
     fs.delete_items_permanently(std::slice::from_ref(&link), None, None, None, None)
-        .expect("ジャンクションの完全削除");
+        .expect("permanent deletion of a junction");
 
-    assert!(link_is_gone(&link), "ジャンクション自体が消えていない");
-    fx.assert_target_dir_intact("ジャンクションの完全削除");
+    assert!(link_is_gone(&link), "the junction itself was not removed");
+    fx.assert_target_dir_intact("permanent deletion of a junction");
 }
 
-/// `remove_empty_dir`（#2029）はジャンクション自体を拒み、リンク先の中身を巻き込まない。
+/// `remove_empty_dir` (#2029) refuses the junction itself and does not drag in the contents of
+/// the link target.
 ///
-/// ターゲット（`target_dir`）は空でない（`payload.txt` を持つ）——reparse point はリンク先が
-/// 空でなくても消えてしまうので、`FILE_ATTRIBUTE_REPARSE_POINT` を先に見て拒む契約を確かめる。
+/// The target (`target_dir`) is not empty (it holds `payload.txt`) — a reparse point can be
+/// removed even when its link target is not empty, so this checks the contract of looking at
+/// `FILE_ATTRIBUTE_REPARSE_POINT` first and refusing.
 #[test]
 fn remove_empty_dir_refuses_a_junction_and_keeps_the_target() {
     let _com = ComScope::new();
@@ -212,15 +222,17 @@ fn remove_empty_dir_refuses_a_junction_and_keeps_the_target() {
     let fs = LocalFileSystem::new();
     let result = fs.remove_empty_dir(&link);
 
-    assert!(result.is_err(), "ジャンクションは消せてはならない");
-    assert!(!link_is_gone(&link), "ジャンクション自体が消えてしまった");
-    fx.assert_target_dir_intact("remove_empty_dir のジャンクション拒否");
+    assert!(result.is_err(), "a junction must not be removable");
+    assert!(!link_is_gone(&link), "the junction itself was removed");
+    fx.assert_target_dir_intact("remove_empty_dir refusing a junction");
 }
 
-/// **配下にジャンクションを含むフォルダー**を削除しても、リンク先の実体は巻き込まれない。
+/// Even when a **folder that contains a junction** is deleted, the real item at the link target
+/// is not dragged in.
 ///
-/// 本命の事故シナリオ。トップレベルのリンクを消すときと違い、こちらは再帰削除の途中で
-/// リンクに出くわす。ごみ箱削除・完全削除の両方で確かめる。
+/// This is the main accident scenario. Unlike removing a top-level link, here the link is met
+/// in the middle of a recursive deletion. Check it with both Recycle Bin deletion and permanent
+/// deletion.
 #[test]
 fn deleting_a_folder_that_contains_a_junction_keeps_the_link_target() {
     for permanent in [false, true] {
@@ -232,25 +244,30 @@ fn deleting_a_folder_that_contains_a_junction_keeps_the_link_target() {
         make_junction(&outer.join("J"), &fx.target_dir);
 
         let fs = LocalFileSystem::new();
-        // ごみ箱送りの側だけガードが要る（完全削除はごみ箱を経由しないので残骸を作らない）。
+        // Only the side that sends to the Recycle Bin needs the guard (permanent deletion does
+        // not go through the Recycle Bin, so it leaves no remnants).
         let mut _trash = None;
         let what = if permanent {
             fs.delete_items_permanently(std::slice::from_ref(&outer), None, None, None, None)
-                .expect("配下にジャンクションを含むフォルダーの完全削除");
-            "配下にジャンクションを含むフォルダーの完全削除"
+                .expect("permanent deletion of a folder containing a junction");
+            "permanent deletion of a folder containing a junction"
         } else {
             let (guard, result) = Recycled::send(&fs, std::slice::from_ref(&outer));
-            result.expect("配下にジャンクションを含むフォルダーのごみ箱削除");
+            result.expect("Recycle Bin deletion of a folder containing a junction");
             _trash = Some(guard);
-            "配下にジャンクションを含むフォルダーのごみ箱削除"
+            "Recycle Bin deletion of a folder containing a junction"
         };
 
-        assert!(link_is_gone(&outer), "{what}: フォルダー自体が消えていない");
+        assert!(
+            link_is_gone(&outer),
+            "{what}: the folder itself was not removed"
+        );
         fx.assert_target_dir_intact(what);
     }
 }
 
-/// ディレクトリシンボリックリンクでも、ごみ箱削除・完全削除ともリンク自体だけを消す。
+/// Even for a directory symbolic link, both Recycle Bin deletion and permanent deletion remove
+/// only the link itself.
 #[test]
 fn delete_of_a_directory_symlink_keeps_the_link_target() {
     let _com = ComScope::new();
@@ -265,16 +282,22 @@ fn delete_of_a_directory_symlink_keeps_the_link_target() {
 
     let fs = LocalFileSystem::new();
     let (_trash, result) = Recycled::send(&fs, std::slice::from_ref(&trashed));
-    result.expect("ディレクトリシンボリックリンクのごみ箱削除");
+    result.expect("Recycle Bin deletion of a directory symbolic link");
     fs.delete_items_permanently(std::slice::from_ref(&permanent), None, None, None, None)
-        .expect("ディレクトリシンボリックリンクの完全削除");
+        .expect("permanent deletion of a directory symbolic link");
 
-    assert!(link_is_gone(&trashed), "リンク自体が消えていない（ごみ箱）");
-    assert!(link_is_gone(&permanent), "リンク自体が消えていない（完全）");
-    fx.assert_target_dir_intact("ディレクトリシンボリックリンクの削除");
+    assert!(
+        link_is_gone(&trashed),
+        "the link itself was not removed (Recycle Bin)"
+    );
+    assert!(
+        link_is_gone(&permanent),
+        "the link itself was not removed (permanent)"
+    );
+    fx.assert_target_dir_intact("deletion of a directory symbolic link");
 }
 
-/// ファイルシンボリックリンクの削除でも、リンク先ファイルは残る。
+/// Even when a file symbolic link is deleted, the link-target file remains.
 #[test]
 fn delete_of_a_file_symlink_keeps_the_link_target() {
     let _com = ComScope::new();
@@ -289,17 +312,25 @@ fn delete_of_a_file_symlink_keeps_the_link_target() {
 
     let fs = LocalFileSystem::new();
     let (_trash, result) = Recycled::send(&fs, std::slice::from_ref(&trashed));
-    result.expect("ファイルシンボリックリンクのごみ箱削除");
+    result.expect("Recycle Bin deletion of a file symbolic link");
     fs.delete_items_permanently(std::slice::from_ref(&permanent), None, None, None, None)
-        .expect("ファイルシンボリックリンクの完全削除");
+        .expect("permanent deletion of a file symbolic link");
 
-    assert!(link_is_gone(&trashed), "リンク自体が消えていない（ごみ箱）");
-    assert!(link_is_gone(&permanent), "リンク自体が消えていない（完全）");
-    fx.assert_target_file_intact("ファイルシンボリックリンクの削除");
+    assert!(
+        link_is_gone(&trashed),
+        "the link itself was not removed (Recycle Bin)"
+    );
+    assert!(
+        link_is_gone(&permanent),
+        "the link itself was not removed (permanent)"
+    );
+    fx.assert_target_file_intact("deletion of a file symbolic link");
 }
 
-/// 昇格しない恒久削除（#2368。リンク置き換えの退避の削除と巻き戻しのリンク撤去）も 1 パス目は
-/// 通常の恒久削除と同じなので、リンク自体だけを消し、通常のファイルは消せる。
+/// Permanent deletion without elevation (#2368; deleting the set-aside item of a link
+/// replacement and removing the link on rollback) is also the same as ordinary permanent
+/// deletion in the first pass, so it removes only the link itself and can remove an ordinary
+/// file.
 #[test]
 fn permanent_delete_without_elevation_removes_only_the_link() {
     let _com = ComScope::new();
@@ -311,31 +342,36 @@ fn permanent_delete_without_elevation_removes_only_the_link() {
 
     let fs = LocalFileSystem::new();
     fs.delete_permanently_without_elevation(&[plain.clone(), junction.clone()])
-        .expect("昇格しない恒久削除");
+        .expect("permanent deletion without elevation");
 
     assert!(
         std::fs::symlink_metadata(&plain).is_err(),
-        "通常のファイルが消えていない"
+        "the ordinary file was not removed"
     );
-    assert!(link_is_gone(&junction), "ジャンクション自体が消えていない");
-    fx.assert_target_dir_intact("昇格しない恒久削除");
+    assert!(
+        link_is_gone(&junction),
+        "the junction itself was not removed"
+    );
+    fx.assert_target_dir_intact("permanent deletion without elevation");
 
     let file_link = fx.root.join("FS_noelev.txt");
     if !try_file_symlink(&file_link, &fx.target_file) {
         return;
     }
     fs.delete_permanently_without_elevation(std::slice::from_ref(&file_link))
-        .expect("ファイルシンボリックリンクの昇格しない恒久削除");
-    assert!(link_is_gone(&file_link), "リンク自体が消えていない");
-    fx.assert_target_file_intact("ファイルシンボリックリンクの昇格しない恒久削除");
+        .expect("permanent deletion of a file symbolic link without elevation");
+    assert!(link_is_gone(&file_link), "the link itself was not removed");
+    fx.assert_target_file_intact("permanent deletion of a file symbolic link without elevation");
 }
 
-// ------------------------------------------------- タイムスタンプ変更
+// ------------------------------------------------- timestamp change
 
-/// タイムスタンプ変更（T）はジャンクション自体の日時を変え、リンク先の日時は変えない（#1402）。
+/// A timestamp change (T) changes the timestamps of the junction itself and not those of the
+/// link target (#1402).
 ///
-/// `CreateFileW` から `FILE_FLAG_OPEN_REPARSE_POINT` を外すと、この assert のうち
-/// 「リンク先が動いていない」側が落ちる（実測でリンク先の更新日時が新日時に書き換わった）。
+/// Removing `FILE_FLAG_OPEN_REPARSE_POINT` from `CreateFileW` makes the "link target did not
+/// move" side of these asserts fail (measured: the target's modification time was rewritten to
+/// the new timestamp).
 #[test]
 fn update_timestamps_on_a_junction_does_not_touch_the_link_target() {
     let _com = ComScope::new();
@@ -344,30 +380,33 @@ fn update_timestamps_on_a_junction_does_not_touch_the_link_target() {
     make_junction(&link, &fx.target_dir);
 
     let fs = LocalFileSystem::new();
-    // リンク先に既知の基準日時を置く（リンク自体の新日時とは十分離す）。
+    // Put a known base timestamp on the link target (well apart from the link's own new
+    // timestamp).
     let base = SystemTime::now() - Duration::from_secs(30 * 24 * 3600);
     fs.update_timestamps(&fx.target_dir, None, Some(base), None, None)
-        .expect("リンク先の基準日時設定");
+        .expect("set the base timestamp of the link target");
 
     let new_time = SystemTime::now() - Duration::from_secs(3600);
     fs.update_timestamps(&link, None, Some(new_time), None, None)
-        .expect("ジャンクションのタイムスタンプ変更");
+        .expect("timestamp change of a junction");
 
-    // 事故の内容を直接名指しできるよう、リンク先が動いていないことを先に見る。
+    // Check first that the link target did not move, so that the content of the accident can be
+    // named directly.
     assert_close(
         own_modified(&fx.target_dir),
         base,
-        "リンク先の更新日時が書き換わっている（リンクを辿っている）",
+        "the modification time of the link target was rewritten (the link was followed)",
     );
     assert_close(
         own_modified(&link),
         new_time,
-        "ジャンクション自体の更新日時",
+        "the modification time of the junction itself",
     );
-    fx.assert_target_dir_intact("ジャンクションのタイムスタンプ変更");
+    fx.assert_target_dir_intact("timestamp change of a junction");
 }
 
-/// ファイルシンボリックリンクでも、変更対象はリンク自体でリンク先は動かない。
+/// Even for a file symbolic link, the target of the change is the link itself and the link
+/// target does not move.
 #[test]
 fn update_timestamps_on_a_file_symlink_does_not_touch_the_link_target() {
     let _com = ComScope::new();
@@ -380,23 +419,24 @@ fn update_timestamps_on_a_file_symlink_does_not_touch_the_link_target() {
     let fs = LocalFileSystem::new();
     let base = SystemTime::now() - Duration::from_secs(30 * 24 * 3600);
     fs.update_timestamps(&fx.target_file, None, Some(base), None, None)
-        .expect("リンク先の基準日時設定");
+        .expect("set the base timestamp of the link target");
 
     let new_time = SystemTime::now() - Duration::from_secs(3600);
     fs.update_timestamps(&link, None, Some(new_time), None, None)
-        .expect("シンボリックリンクのタイムスタンプ変更");
+        .expect("timestamp change of a symbolic link");
 
     assert_close(
         own_modified(&fx.target_file),
         base,
-        "リンク先の更新日時が書き換わっている（リンクを辿っている）",
+        "the modification time of the link target was rewritten (the link was followed)",
     );
-    assert_close(own_modified(&link), new_time, "リンク自体の更新日時");
-    fx.assert_target_file_intact("シンボリックリンクのタイムスタンプ変更");
+    assert_close(own_modified(&link), new_time, "link's own modified time");
+    fx.assert_target_file_intact("timestamp change of a symbolic link");
 }
 
-/// 読み取り側もリンク自体を見る。ダイアログの初期値と Undo の旧値が、書き込み対象
-/// （リンク自体）と食い違わないために必要（#1402）。
+/// The read side also looks at the link itself. This is needed so that the dialog's initial
+/// value and the old value for Undo do not disagree with the write target (the link itself)
+/// (#1402).
 #[test]
 fn read_timestamps_returns_the_links_own_timestamps() {
     let _com = ComScope::new();
@@ -407,26 +447,27 @@ fn read_timestamps_returns_the_links_own_timestamps() {
     let fs = LocalFileSystem::new();
     let target_time = SystemTime::now() - Duration::from_secs(30 * 24 * 3600);
     fs.update_timestamps(&fx.target_dir, None, Some(target_time), None, None)
-        .expect("リンク先の日時設定");
+        .expect("set the timestamp of the link target");
     let link_time = SystemTime::now() - Duration::from_secs(3600);
     fs.update_timestamps(&link, None, Some(link_time), None, None)
-        .expect("リンクの日時設定");
+        .expect("set the timestamp of the link");
 
     let read = fs.read_timestamps(&link).expect("read_timestamps");
     assert_close(
         read.modified.expect("modified"),
         link_time,
-        "read_timestamps がリンク先の日時を返している",
+        "read_timestamps returns the timestamp of the link target",
     );
 }
 
-// -------------------------------------------------------- コピー / 移動
+// -------------------------------------------------------- copy / move
 
-/// ジャンクションのコピー・移動でリンク先の中身が失われないこと、および現状の挙動
-/// （コピー = 実体の複製 / 移動 = リンクのまま）を仕様として固定する（#1402）。
+/// Pins as the specification that the contents of the link target are not lost by copying or
+/// moving a junction, and the current behavior (copy = duplicate the real item / move = stays a
+/// link) (#1402).
 ///
-/// 移動が「リンクのまま」なのは **同一ボリューム内**（`TempDir` の下で完結する）の話。
-/// ボリュームをまたぐ移動は測っていないので、ここでは何も主張しない。
+/// A move "stays a link" only **within the same volume** (it completes under the `TempDir`).
+/// A move across volumes has not been measured, so nothing is claimed about it here.
 #[test]
 fn copy_and_move_of_a_junction_keep_the_link_target() {
     let _com = ComScope::new();
@@ -444,7 +485,7 @@ fn copy_and_move_of_a_junction_keep_the_link_target() {
         None,
         transfer::ConflictHandling::PREAPPROVED,
     )
-    .expect("ジャンクションのコピー");
+    .expect("copy of a junction");
     let copied = dest.join("J_copy");
 
     let moved_src = fx.root.join("J_move");
@@ -457,32 +498,34 @@ fn copy_and_move_of_a_junction_keep_the_link_target() {
         None,
         transfer::ConflictHandling::PREAPPROVED,
     )
-    .expect("ジャンクションの移動");
+    .expect("move of a junction");
     let moved = dest.join("J_move");
 
-    // コピーはリンクを辿り、リンク先の実体を複製する（コピー先はジャンクションではない）。
+    // A copy follows the link and duplicates the real item of the link target (the copy
+    // destination is not a junction).
     assert!(
         !is_reparse_point(&copied),
-        "コピー先がジャンクションになっている（実測ではリンクは複製されず実体が複製される）"
+        "the copy is a junction (measured: the link is not duplicated, the real item is)"
     );
     assert!(
         copied.join("payload.txt").exists(),
-        "コピー先にリンク先の中身が複製されていない"
+        "the contents of the link target were not duplicated into the copy"
     );
 
-    // 同一ボリューム内の移動はジャンクションのまま運ばれ、出所からは消える。
+    // A move within the same volume carries the junction as it is, and it disappears from the
+    // source.
     assert!(
         is_reparse_point(&moved),
-        "移動先がジャンクションでなくなっている（同一ボリュームの移動はリンクのまま運ばれる）"
+        "the move destination is no longer a junction (a same-volume move carries the link as is)"
     );
     assert!(
         link_is_gone(&moved_src),
-        "移動元のジャンクションが残っている"
+        "the junction at the move source remains"
     );
     assert!(
         moved.join("payload.txt").exists(),
-        "移動後のジャンクションがリンク先を指していない"
+        "the moved junction does not point at the link target"
     );
 
-    fx.assert_target_dir_intact("ジャンクションのコピー/移動");
+    fx.assert_target_dir_intact("copy/move of a junction");
 }

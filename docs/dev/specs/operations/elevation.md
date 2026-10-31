@@ -1,195 +1,239 @@
-# 管理者の権限が要る場所への書き込み（UAC 昇格）
+# Writing to locations that require administrator permission (UAC elevation)
 
-`C:\Program Files` のように**管理者だけが書ける場所**へ、昇格していない NextFiler から書き込む操作を
-したときの振る舞いの仕様（#1450）。NextFiler 自身は昇格しない。昇格できるのは Windows のシェル
-（`IFileOperation`）へ任せている操作だけで、昇格の確認と UAC はシェルが出す。
+The specification of the behavior when a non-elevated NextFiler writes to a location that **only
+administrators can write to**, such as `C:\Program Files` (#1450). NextFiler does not elevate itself.
+The only operations that can be elevated are those handed over to the Windows shell
+(`IFileOperation`), and the shell shows the elevation prompt and UAC.
 
-この文書の振る舞いはすべて実測に基づく（2026-09-30、Windows 11 / 分割トークンの管理者 /
-`ConsentPromptBehaviorAdmin=5`）。測定は `src/infrastructure/local_filesystem/elevation_probe.rs`
-（`#[ignore]`）で再現できる。`C:\Program Files` を直接使わず、一時フォルダーの DACL を
-`Administrators:F / SYSTEM:F / Users:RX` に絞った砂場で測る——分割トークンでは `Administrators` が
-deny-only なので、`Program Files` と同じ「昇格すれば書ける」関係になる。
+Every behavior in this document is based on measurements (2026-09-30, Windows 11 / an administrator with
+a split token / `ConsentPromptBehaviorAdmin=5`). The measurements can be reproduced with
+`src/infrastructure/local_filesystem/elevation_probe.rs` (`#[ignore]`). It does not use
+`C:\Program Files` directly; it measures in a sandbox: a temporary folder whose DACL is narrowed to
+`Administrators:F / SYSTEM:F / Users:RX`. With a split token `Administrators` is deny-only, so this has
+the same "writable once elevated" relation as `Program Files`.
 
 ---
 
-## 1. 経路ごとの振る舞い
+## 1. Behavior by route
 
-| 操作 | 経路 | 非昇格での結果 | 昇格の提案 |
+| Operation | Route | Result when not elevated | Elevation offered |
 |---|---|---|---|
-| コピー / 移動（貼り付け・D&D を含む） | シェル | シェルが「対象のフォルダーへのアクセスは拒否されました — このフォルダーへコピーするには管理者の権限が必要です［続行］［スキップ］［キャンセル］」と「同じ処理を現在の項目すべてに適用」を出す | ○（§2） |
-| リネーム | シェル | 同じ確認（「このファイルの名前を変更するには管理者の権限が必要です」） | ○ |
-| 複製 | シェル＋改名 | 同じ確認 | ○（UAC は 2 回。§3） |
-| 削除（ごみ箱 / 完全削除） | シェル（2 パス） | 1 パス目は黙って残し、残った項目だけ 2 パス目で「このファイルを削除するには管理者の権限が必要です」を出す | ○（§4） |
-| 無人モードのコピー / 移動 | シェル | 確認を出さず、転送できなかった項目として完了時の一覧に載る | ×（§5） |
-| 新規フォルダー / 新規ファイル | 直接の API → アクセス拒否のときだけシェル | シェルが「対象のフォルダーへのアクセスは拒否されました［続行］［スキップ］［キャンセル］」を出す | ○（§7） |
-| 属性 / 日時 / リンク / テンプレートからの新規作成（ファイル一括作成を含む。#2678）/ 文字コード一括変換（#1369）/ チェックサムファイルの作成（#1391）/ 圧縮・展開の出力 / クラウド等からの転送 | 直接の API | 「〈パス〉へのアクセスが拒否されました。管理者の権限が必要な場所では、NextFiler はこの操作を昇格して行えません。管理者の権限で実行できる別の方法で行ってください。」 | ×（§6） |
+| Copy / move (including paste and drag & drop) | Shell | The shell shows "You need permission to perform this action — You'll need to provide administrator permission to copy to this folder [Continue] [Skip] [Cancel]" and "Do this for all current items" | Yes (§2) |
+| Rename | Shell | The same prompt ("You'll need to provide administrator permission to rename this file") | Yes |
+| Duplicate | Shell + rename | The same prompt | Yes (UAC twice; §3) |
+| Delete (Recycle Bin / permanently delete) | Shell (2 passes) | The 1st pass silently leaves the items, and only for the items that remain does the 2nd pass show "You'll need to provide administrator permission to delete this file" | Yes (§4) |
+| Copy / move in unattended mode | Shell | No prompt is shown; the items that could not be transferred appear in the list at completion | No (§5) |
+| New folder / new file | Direct API → shell only on access denied | The shell shows "You need permission to perform this action [Continue] [Skip] [Cancel]" | Yes (§7) |
+| Attributes / timestamps / links / create new from a template (including batch file creation, #2678) / batch encoding conversion (#1369) / creating a checksum file (#1391) / the output of compress and extract / transfers from the cloud and the like | Direct API | "Access to ⟨path⟩ was denied. In locations that require administrator permission, NextFiler cannot perform this operation elevated. Use another way that can run with administrator permission." | No (§6) |
 
-## 2. 1 操作 1 プロンプト
+## 2. One prompt per operation
 
-- **昇格はシェルの操作（`PerformOperations`）1 回につき 1 回**。3 件のコピーで「すべてに適用」を入れて
-  「続行」を押すと、UAC は 1 回だけ出て 3 件とも運ばれる。
-- **次の操作では改めて確認と UAC が出る**。直前の操作の昇格は引き継がれない。
-- コピー / 移動 / 削除 / 単独のリネーム / [一括リネーム](commands.md#一括リネーム)は 1 ジョブ＝1 回の
-  シェル操作なので、「1 ジョブにつき 1 回」になる。
-  - 一括リネームは全項目の改名を **1 回のシェル操作に積む**（#2346）。項目ごとに操作を分けていた
-    ときは、3 件で確認が 3 枚（親ウィンドウ無し）出て、続行するたびに UAC が出た（実測）。まとめると
-    確認は 1 枚（主窓に付く）で「同じ処理を現在の項目すべてに適用 (2 個)」が付き、続行すると UAC 1 回で
-    3 件とも改名される（実測）。元に戻す / やり直しも同じ 1 回の操作になる。
-  - シェルで指せない名前（末尾ピリオド / スペース・予約デバイス名。[パス処理 §4.8](../filesystem/path_handling.md#only-abnormal-names-use-an-entry-point-that-points-to-the-name-itself-issue-1706)）の項目はシェルを通さず
-    改名するので、昇格の確認は出ない（保護された場所ではアクセス拒否で止まる）。元に戻す（異常名へ
-    戻す改名）も同じで、改名の後でその場所が管理者の権限を要するようになると、アクセス拒否で失敗する
-    （#2377。実測: `elevation_probe::probe_restore_abnormal_name_after_acl_change`）。元に戻す操作の
-    記録は履歴に残り、権限が戻れば改めて元に戻せる（失敗した元に戻すの一般則。
-    [Undo/Redo の設計](../../architecture/undo_redo.md)）。
-  - リネーム（単独・一括とも）の確認で「スキップ」を選んだ項目は改名されず、履歴にも載らない。
-    シェルはこのとき操作全体を成功として返すので、改名できたかは項目ごとの結末で判定している
-    （以前の単独リネームは戻り値だけを見ていて、改名されていないのに成功として履歴に載った。実測）。
-- **項目ごとにシェル操作を分けるジョブは項目数に比例する**（コードからの読み取り。件数ぶんは
-  測っていない）: [複製](commands.md#複製)は項目ごとに 1 回のコピー（と §3 の改名）なので、N 件で
-  最大 2N 回。
-- 昇格して運んだ項目もシェルの進捗通知で実宛先が捕捉されるので、履歴に載り元に戻せる
-  （元に戻す操作自体も保護された場所への書き込みなので、改めて確認と UAC が出る）。
-- 事前の確認（「管理者の権限が必要です」）は Explorer と同じく残す。`FOFX_REQUIREELEVATION` を付ければ
-  確認を省いて直接 UAC にできるが、付けない——確認には「スキップ」と「すべてに適用」があり、
-  利用者は保護された場所だと知らずに操作していることがあるので、UAC の前に理由を示すほうがよい。
-  §3 の 2 回目も同じく付けない。
+- **Elevation happens once per shell operation (`PerformOperations`)**. If you copy 3 items, check "apply
+  to all" and press "Continue", UAC appears only once and all 3 items are carried over.
+- **The next operation shows the prompt and UAC again**. The elevation of the previous operation is not
+  carried over.
+- Copy / move / delete / a single rename / [batch rename](commands.md) (the "Batch Rename" section of
+  commands.md) are one shell operation per job, so it is "once per job".
+  - Batch rename **stacks the renames of all items into one shell operation** (#2346). When the
+    operation was split per item, 3 items showed 3 prompts (with no parent window), and UAC appeared each
+    time you continued (measured). Once they are combined, there is one prompt (attached to the main
+    window) with "Do this for all current items (2)", and continuing renames all 3 items with one UAC
+    (measured). Undo / Redo is likewise one operation.
+  - Items whose names the shell cannot address (a trailing period / space, reserved device names;
+    [path handling §4.8](../filesystem/path_handling.md#only-abnormal-names-use-an-entry-point-that-points-to-the-name-itself-issue-1706))
+    are renamed without going through the shell, so no
+    elevation prompt appears (in a protected location it stops at access denied). The same applies to
+    Undo (the rename back to the abnormal name): if the location comes to require administrator
+    permission after the rename, it fails with access denied (#2377. Measured:
+    `elevation_probe::probe_restore_abnormal_name_after_acl_change`). The record of the Undo operation
+    stays in the history, and Undo can be tried again once the permission is back (the general rule for a
+    failed Undo. [Undo/Redo design](../../architecture/undo_redo.md)).
+  - An item for which you chose "Skip" in the prompt of a rename (single or batch) is not renamed and does
+    not enter the history. The shell returns the whole operation as a success in this case, so whether
+    the rename happened is decided by the outcome of each item (the earlier single rename looked only at
+    the return value, and an item that had not been renamed was recorded in the history as a success.
+    Measured).
+- **A job that splits the shell operation per item is proportional to the number of items** (read from the
+  code; the counts were not measured): [duplicate](commands.md) (the "Duplicate" section of commands.md)
+  is one copy per item (plus the rename of §3), so up to 2N times for N items.
+- An item carried over after elevation also has its real destination captured by the shell's progress
+  notification, so it enters the history and can be undone (the Undo operation is itself a write to a
+  protected location, so the prompt and UAC appear again).
+- The up-front prompt ("You'll need to provide administrator permission") is kept, as in Explorer. Adding
+  `FOFX_REQUIREELEVATION` would let us skip the prompt and go straight to UAC, but we do not add it — the
+  prompt has "Skip" and "Apply to all", and the user may be operating without knowing it is a protected
+  location, so it is better to show the reason before UAC. The 2nd one of §3 does not get it either.
 
-## 3. 複製
+## 3. Duplicate
 
-複製はシェルに**一時名**でコピーさせてから本来の名前へ改名する（[コマンド仕様: 複製](commands.md#複製)）。
-保護された場所では、昇格したシェルのコピーで一時名まではできるが、続く改名（`MoveFileExW`）は
-NextFiler の権限で拒まれる。**改名がアクセス拒否のときだけ、シェルの改名でやり直す**ので、
-確認と UAC はコピーと改名で **2 回**出る。
+Duplicate has the shell copy to a **temporary name** and then renames to the real name ([command
+specification: Duplicate](commands.md) (the "Duplicate" section of commands.md)). In a protected
+location, the elevated shell copy succeeds up to the temporary name, but the following rename
+(`MoveFileExW`) is refused with NextFiler's permission. **Only when the rename is access denied, it is
+redone with the shell's rename**, so the prompt and UAC appear **twice**, once for the copy and once for
+the rename.
 
-- 2 回目も昇格が要るかどうかはシェルが決める（`FOFX_REQUIREELEVATION` を付けない）。改名の
-  アクセス拒否は権限不足に限らず、配下を他のプロセス（検索インデクサー・ウイルス対策）が開いている
-  フォルダーの改名でも起きるため、保護されていない場所で理由の無い UAC を出さない。
-- 2 回目を断った場合は、改名のアクセス拒否をそのまま入出力エラーとして伝える。完成した複製は
-  一時名（`名前.nfdup-…`）のまま残り、履歴に載るので元に戻す操作で消せる。
+- Whether the 2nd one also needs elevation is decided by the shell (`FOFX_REQUIREELEVATION` is not added).
+  An access denied on a rename is not limited to a lack of permission; it also happens when renaming a
+  folder whose contents are open by another process (a search indexer, antivirus), so a UAC with no
+  reason is not shown in a location that is not protected.
+- If the 2nd one is declined, the access denied of the rename is passed on as it is as an I/O error. The
+  finished duplicate stays under the temporary name (`name.nfdup-…`) and enters the history, so it can be
+  removed with Undo.
 
-## 4. 削除
+## 4. Delete
 
-- 削除は使用中の項目を自動で飛ばして保持者を名指しするため（#1348）、シェルのエラー UI を出さずに
-  実行する（`FOF_NOERRORUI`）。この設定では**シェルは昇格を提案しない**（`FOFX_REQUIREELEVATION` を
-  足しても UAC は出ない。実測）。
-- そこで、1 パス目で**アクセス拒否（`COPYENGINE_E_ACCESS_DENIED_SRC`）で残ったトップレベル項目だけ**を、
-  エラー UI を許した 2 パス目でもう一度削除する。シェルが「管理者の権限が必要です［続行］」を出し、
-  続行すれば UAC 1 回で消える。使用中（共有違反）の項目は 2 パス目に回さない。
-- 2 パス目で「キャンセル」「スキップ」を選ぶか UAC を拒むと、その項目は残り、完了後に「次の項目は
-  削除されませんでした … アクセスが拒否されました。管理者の権限が必要な場所では、Windows の確認で
-  ［続行］を選ぶと削除できます。」を出す（以前は「使用中の可能性があります」と出て原因を取り違えて
-  いた）。原因は昇格の不足とは限らない（管理者にも拒否を与える ACL もある）ので断定しない。
-  1 パス目で消えた項目はそのまま消えている。
-- 2 パス目の途中でアプリの「中止」を押した場合は、中止として扱う（権限の文言は出さない）。
-- 2 パス目はトップレベル単位で組み直すので、**同じフォルダーの配下に使用中の項目とアクセス拒否の
-  項目が混在すると、使用中の項目についてはシェルの「使用中」の確認が 2 パス目で出る**（1 パス目の
-  自動スキップと保持者の名指しは、アクセス拒否を含まないフォルダーにだけ効く）。
+- Delete automatically skips items in use and names the holder (#1348), so it runs without the shell's
+  error UI (`FOF_NOERRORUI`). With this setting **the shell does not offer elevation** (even adding
+  `FOFX_REQUIREELEVATION` shows no UAC. Measured).
+- So **only the top-level items that remained because of access denied
+  (`COPYENGINE_E_ACCESS_DENIED_SRC`)** in the 1st pass are deleted again in a 2nd pass that allows the
+  error UI. The shell shows "You'll need to provide administrator permission [Continue]", and continuing
+  deletes them with one UAC. Items in use (a sharing violation) are not sent to the 2nd pass.
+- If you choose "Cancel" or "Skip" in the 2nd pass or refuse UAC, the item remains, and after completion
+  the app shows "These items were not deleted … Access was denied. In locations that require
+  administrator permission, choose Continue in the Windows prompt to delete them." (it used to say "They
+  may be in use" and mistook the cause). The cause is not necessarily a lack of elevation (some ACLs deny
+  administrators too), so it does not assert it. Items that were deleted in the 1st pass are simply gone.
+- If you press the app's "Stop" in the middle of the 2nd pass, it is treated as a stop (no wording about
+  permission is shown).
+- The 2nd pass is rebuilt per top-level item, so **when an item in use and an access-denied item are mixed
+  under the same folder, the shell's "in use" prompt appears in the 2nd pass for the item in use** (the
+  automatic skip of the 1st pass and the naming of the holder work only for folders that do not contain
+  an access denied).
 
-## 5. 無人モード
+## 5. Unattended mode
 
-無人モードは「確認で止まらない」契約なので、シェルのエラー UI を出さない（`FOF_NOERRORUI`。#1904）。
-昇格の確認もエラー UI の一種で、**出ない**。保護された場所への項目は転送できなかった項目として完了時の
-一覧に載る。昇格が要るなら、無人モードを外して操作し直す。
+Unattended mode has the contract "do not stop at a prompt", so it does not show the shell's error UI
+(`FOF_NOERRORUI`. #1904). The elevation prompt is a kind of error UI, and **does not appear**. Items
+headed for a protected location appear in the list at completion as items that could not be transferred.
+If elevation is needed, turn off unattended mode and redo the operation.
 
-## 6. シェルを通らない操作
+## 6. Operations that do not go through the shell
 
-属性の変更 / 日時の書き戻し / ACL の調整 / リンクの作成 / テンプレートからの新規作成（ファイル一括作成を
-含む。#2678）/ 文字コード一括変換（#1369）/ チェックサムファイルの作成（#1391）/ 圧縮・展開の
-出力 / クラウドや書庫からローカルへの転送は、NextFiler が直接 API を呼ぶので**昇格できない**。
-新規フォルダー / 新規ファイルも直接 API で作るが、アクセス拒否のときだけシェルで作り直して昇格
-できる（§7）。§7 の条件から外れた作成（転送の途中で宛先フォルダーを作る場合など）は、ここの扱いになる。
+Changing attributes / writing timestamps back / adjusting ACLs / creating links / creating new from a
+template (including batch file creation, #2678) / batch encoding conversion (#1369) / creating a checksum
+file (#1391) / the output of compress and extract / transfers from the cloud or an archive to local call
+the API directly from NextFiler, so **they cannot be elevated**. New folder / new file are also created
+with the direct API, but only on access denied can they be recreated with the shell and elevated (§7). A
+creation outside the conditions of §7 (for example, creating the destination folder in the middle of a
+transfer) is handled as described here.
 
-アクセス拒否（Win32 `5` / `0x80070005`）で止まったときは、入出力エラーではなく専用の文言
-（`error-write-access-denied`：拒否された場所と、管理者の権限が要る場所では NextFiler から昇格
-できないので別の方法で行うこと）で伝える（#2343）。打ち手に特定のアプリを名指さないのは、日時の編集・
-ハードリンクやジャンクションの作成・シェルで指せない名前の操作はエクスプローラーでも行えないため。
+When it stops at access denied (Win32 `5` / `0x80070005`), it is reported not as an I/O error but with a
+dedicated message (`error-write-access-denied`: the location that was denied, and that NextFiler cannot
+elevate in a location that requires administrator permission so another way should be used) (#2343). The
+remedy does not name a specific app because editing timestamps, creating hard links and junctions, and
+operating on a name the shell cannot address cannot be done in Explorer either.
 
-- **原因は断定しない**。管理者にも拒否を与える ACL や読み取り専用属性でも同じコードになるため、
-  確かな事実（アクセスが拒否された）と、管理者の権限が要る場所だった場合の打ち手を分けて言う。
-- **写すのは書き込み箇所だけ**（`local_filesystem::write_denied::admin_required_or`）。一覧・読み取り・
-  ハッシュなどの読み取りの拒否は同じ `Io(5)` になるので、エラーの表示側（`message_key` や完了通知）で
-  一律に写すと読み取りの拒否にも昇格の案内が出る。テンプレートからの新規作成もテンプレートの読み取りは写さない。圧縮・展開は書庫の出力を作る箇所と展開先の
-  作成だけを写し、圧縮元や書庫の読み取りの拒否は入出力エラーのまま。
-- **ネットワークの場所（UNC・割り当てドライブ）は写さない**。昇格しても直らないので、従来の
-  入出力エラーのまま。
-- 対象は上の操作に加え、シェルを通さない異常名のリネーム / 削除（§2）、ショートカットの作成、
-  ブロックの解除、一覧のエクスポート、分割 / 結合の出力。ACL の調整の失敗は転送そのものが済んでいる
-  ので別の文言（アクセス権を調整できなかった）で伝える。
-- 文字コード一括変換（#1369）とチェックサムファイルの作成（#1391）は、ローカルでは `.bak` や出力
-  ファイルを `create_file`（所有ウィンドウなし＝昇格しない）で確保し、`open_write` /
-  `open_overwrite_existing` で書く。この 3 つの入口がいずれも `admin_required_or` を通る
-  （`LocalFileSystem::create_file` / `open_write` / `open_overwrite_existing`）。
-- ファイル一括作成（#2678）は、1 件ごとに `shell_new::create_from_template` で宛先を排他的に
-  新規作成するので、テンプレートからの新規作成と同じ写し方になる。**§7 の昇格の対象外**——
-  シェルの `NewItem` へ作り直さず、アクセス拒否はそのまま上の文言で止まる。
-- ZIP 書庫への書き込み（#1477）は、書庫を同じフォルダーの一時ファイルへ作り直して `ReplaceFileW` で
-  差し替える。一時ファイルを作れない拒否（保護された場所）と、差し替えの拒否（読み取り専用属性の書庫）を
-  上の文言で伝える（#2710）。使用中で差し替えられないとき（共有違反）は従来の「他のプログラムが使用
-  している可能性」のまま。書庫の読み取りの拒否は写さない。昇格はできない。一時ファイルの作成は
-  `tempfile` が os error を包んで返すので、`write_denied::temp_file_denied_or` が種別で判定する。
-- 一覧のエクスポート（#1366）も出力を宛先と同じフォルダーの一時ファイルへ書いてから差し替えるので、
-  一時ファイルの作成は同じく `temp_file_denied_or` で、差し替え（`persist`）は `admin_required_or` で
-  写す（#2725）。ファイルの作成を拒む保護された場所では、作成の時点で上の文言になる。
+- **The cause is not asserted**. An ACL that denies administrators too, or a read-only attribute, gives
+  the same code, so the solid fact (access was denied) and the remedy for the case where it was a
+  location requiring administrator permission are stated separately.
+- **Only write sites are mapped** (`local_filesystem::write_denied::admin_required_or`). A denial of
+  listing, reading, hashing and other reads becomes the same `Io(5)`, so mapping uniformly on the error
+  display side (`message_key` or the completion notification) would show the elevation guidance for a
+  denied read too. Creating new from a template also does not map the read of the template. Compress and
+  extract map only the places that create the archive's output and the creation of the extract
+  destination; a denied read of the compression source or the archive stays an I/O error.
+- **Network locations (UNC, network drives) are not mapped**. Elevation would not fix them, so they stay
+  the conventional I/O error.
+- In addition to the operations above, the targets are renaming / deleting an abnormal name without the
+  shell (§2), creating a shortcut, removing the block, exporting a list, and the output of split / join.
+  A failure to adjust ACLs is reported with a different message (the permissions could not be adjusted)
+  because the transfer itself is already done.
+- Batch encoding conversion (#1369) and creating a checksum file (#1391) allocate the `.bak` or the output
+  file locally with `create_file` (no owner window = no elevation), and write with `open_write` /
+  `open_overwrite_existing`. All three of these entry points go through `admin_required_or`
+  (`LocalFileSystem::create_file` / `open_write` / `open_overwrite_existing`).
+- Batch file creation (#2678) creates the destination exclusively and anew for each item with
+  `shell_new::create_from_template`, so it is mapped the same way as creating new from a template. **It is
+  outside the elevation of §7** — it is not recreated with the shell's `NewItem`, and an access denied
+  stops with the message above as it is.
+- Writing to a ZIP archive (#1477) rebuilds the archive into a temporary file in the same folder and swaps
+  it in with `ReplaceFileW`. The denial of creating the temporary file (a protected location) and the
+  denial of the swap (an archive with the read-only attribute) are reported with the message above
+  (#2710). When it cannot be swapped because it is in use (a sharing violation), it stays the
+  conventional "another program may be using it". A denied read of the archive is not mapped. It cannot be
+  elevated. `tempfile` wraps the os error when creating the temporary file, so
+  `write_denied::temp_file_denied_or` decides by kind.
+- Exporting a list (#1366) also writes its output to a temporary file in the same folder as the
+  destination and then swaps it in, so creating the temporary file is mapped with `temp_file_denied_or`
+  likewise and the swap (`persist`) with `admin_required_or` (#2725). In a protected location that refuses
+  creating files, the message above appears at the moment of creation.
 
-リンクの作成で既存の項目を「上書き」するときは、既存を一時名（`{名前}.replaced`）へ退避してから
-リンクを作る。この退避と、作成に失敗したときの戻しも**昇格させない**（#2347）。シェルの改名で退避
-すると、保護された場所では確認と UAC を退避と戻しで 2 回出したうえでリンクの作成が拒まれ、利用者が
-承認しても何も起きない。昇格しない改名なら退避の時点でアクセス拒否になり、既存は元の名前のまま
-残る（実測: `elevation_probe::probe_link_replace_backup_does_not_prompt`）。
+When creating a link "overwrites" an existing item, the existing one is set aside under a temporary name
+(`{name}.replaced`) before the link is created. This setting aside, and the restoring when the creation
+fails, are also **not elevated** (#2347). If the set-aside were done with the shell's rename, in a
+protected location the prompt and UAC would appear twice, for the set-aside and for the restore, and the
+creation of the link would still be refused, so nothing would happen even though the user approved. With
+a rename that is not elevated, it is access denied at the set-aside, and the existing item stays under its
+original name (measured: `elevation_probe::probe_link_replace_backup_does_not_prompt`).
 
-リンクを作った後に退避を消す削除と、それに失敗したときの巻き戻しで作ったリンクを撤去する削除も
-**昇格させない**（#2368）。通常の恒久削除はアクセス拒否で残った項目を昇格確認つきで再試行する（§4 の
-2 パス目。#1450）が、ここではその再試行を行わず、アクセス拒否のまま失敗させる。1 パス目（シェル経由）は
-同じなので、リンク自体だけを消すことと使用中の保持者の名指し（#1348）は変わらない。
+The delete that removes the set-aside item after the link is created, and the delete that removes the
+created link on the rollback when that fails, are also **not elevated** (#2368). An ordinary permanent
+deletion retries the items left by access denied with an elevation prompt (the 2nd pass of §4. #1450),
+but here that retry is not done and it fails with the access denied as it is. The 1st pass (via the shell)
+is the same, so deleting only the link itself and naming the holder of an item in use (#1348) do not
+change.
 
-- 巻き戻しのリンク撤去は、親が「作成はできるが削除はできない」ACL の場所で実際に昇格確認を出していた
-  （実測: `elevation_probe::probe_link_replace_both_deletes_fail` の B / C / E）。今は窓を出さずに
-  アクセス拒否で失敗する（`probe_link_replace_deletes_do_not_prompt`）。
-- 退避の削除は、退避の改名と同じ権利（DELETE）で消せるので単独では昇格確認へ届かない。読み取り専用で
-  属性を書き換えられない既存は退避できても消せないが、シェルの失敗コードがアクセス拒否でないため
-  再試行に回らず、旧経路でも窓は出なかった（実測: 同プローブの F / H）。それでも同じ手順の削除として
-  揃えてある（退避の後に ACL が変わる競争で届きうる）。
+- The removal of the link on the rollback was actually showing an elevation prompt in a location whose
+  parent has an ACL of "can create but cannot delete" (measured: B / C / E of
+  `elevation_probe::probe_link_replace_both_deletes_fail`). Now it fails with access denied without
+  showing a window (`probe_link_replace_deletes_do_not_prompt`).
+- The delete of the set-aside item can be done with the same right (DELETE) as the rename that set it
+  aside, so on its own it never reaches the elevation prompt. An existing item that is read-only and
+  whose attributes cannot be rewritten can be set aside but not deleted; since the shell's failure code is
+  not access denied, it is not sent to the retry, and even the old route showed no window (measured: F / H
+  of the same probe). Even so it is aligned as a delete of the same procedure (it can be reached by a race
+  in which the ACL changes after the set-aside).
 
-## 7. 新規フォルダー / 新規ファイル
+## 7. New folder / new file
 
-新規フォルダー（`K`）と新規ファイル（`N`）は、まず直接 API（`std::fs`）で作る。長いパスで
-`IFileOperation::NewItem` が壊れるため、作成はシェルから外してある（[パス処理 §4.8](../filesystem/path_handling.md)）。
-そのうえで**アクセス拒否で止まったときだけ**、シェルの `NewItem` で作り直す（#2344）。シェルは
-「対象のフォルダーへのアクセスは拒否されました［続行］［スキップ］［キャンセル］」を主窓に付けて出し、
-続行すれば **UAC 1 回**で作る（実測: `elevation_probe::probe_new_item_elevated`）。元に戻す / やり直しも
-同じ確認と UAC を経る。
+New folder (`K`) and new file (`N`) are first created with the direct API (`std::fs`). Because
+`IFileOperation::NewItem` breaks on long paths, creation has been taken out of the shell ([path handling
+§4.8](../filesystem/path_handling.md)). Then **only when it stops at access denied**, it is recreated
+with the shell's `NewItem` (#2344). The shell shows "You need permission to perform this action
+[Continue] [Skip] [Cancel]" attached to the main window, and continuing creates it with **one UAC**
+(measured: `elevation_probe::probe_new_item_elevated`). Undo / Redo also go through the same prompt and
+UAC.
 
-作り直すのは次がすべて揃ったときだけで、それ以外は §6 の文言で止まる。
+It is recreated only when all of the following hold; otherwise it stops with the message of §6.
 
-- **利用者が起こした作成**（`K` / `N` と、そのやり直し）。転送の途中で宛先フォルダーを作る場合は
-  昇格させない——続くファイルの書き込みは直接 API で昇格できないので、承認しても途中で止まる（§6 の
-  リンクの退避と同じ理屈）。
-- パス全体が `MAX_PATH`（260 文字）未満で、シェルで指せない名前（§2）を含まない。
-- ネットワークの場所でない。
-- 作るのは最後の 1 階層だけ。名前に区切りを含めて途中の階層ごと作る場合（`2024\Q1`）は対象外。
+- **A creation the user triggered** (`K` / `N` and their redo). Creating the destination folder in the
+  middle of a transfer is not elevated — the following file write cannot be elevated because it uses the
+  direct API, so even if approved it would stop midway (the same reasoning as the set-aside of the link in
+  §6).
+- The whole path is shorter than `MAX_PATH` (260 characters) and does not contain a name the shell cannot
+  address (§2).
+- It is not a network location.
+- Only the last single level is created. Creating intermediate levels too by including a separator in
+  the name (`2024\Q1`) is out of scope.
 
-確認とその後の結末:
+The prompt and what follows:
 
-- ［キャンセル］［スキップ］、または UAC で［いいえ］ → 何も作られず、何も知らせない（キャンセル扱い）。
-  シェルは［スキップ］でも操作を成功として返すので、作れたかは項目ごとの結末で判定している（§2 の
-  リネームと同じ）。
-- 既存の名前は、保護された場所でも直接 API の段階で「既に存在する」として返るので、確認は出ない。
-  ただし確認を出している間に他のプロセスが同じ名前を作ると、シェルは黙って `名前 (2)` を作る（実測）。
-  その場合は**実際に作られた名前**を開き・選択し、元に戻すの対象にする（作った覚えの無い既存の
-  フォルダーを消さないため）。
-- 新規ファイルは既存のファイルを開かずに作る（以前は既存を切り詰めて開く作り方で、保護された場所では
-  名前の衝突がアクセス拒否に化けていた）。
+- [Cancel] [Skip], or [No] in UAC → nothing is created and nothing is reported (treated as a cancel).
+  The shell returns the operation as a success even on [Skip], so whether it was created is decided by the
+  outcome of each item (the same as the rename of §2).
+- An existing name is returned as "already exists" at the direct API stage even in a protected location,
+  so no prompt appears. However, if another process creates the same name while the prompt is shown, the
+  shell silently creates `name (2)` (measured). In that case the **name actually created** is opened,
+  selected and made the target of Undo (so that an existing folder the user did not create is not
+  deleted).
+- A new file is created without opening an existing file (it used to be created in a way that opened and
+  truncated an existing one, and in a protected location a name collision turned into an access denied).
 
-## 8. 管理者モードは設けない
+## 8. No administrator mode
 
-Directory Opus にはツールバーから時限式にウィンドウ単位で昇格する「Administrator Mode」があるが、
-NextFiler には設けない。
+Directory Opus has an "Administrator Mode" that elevates per window for a limited time from the toolbar,
+but NextFiler does not provide one.
 
-- 実行中のプロセスは後から昇格できないので、実現するには昇格した別プロセス（常駐ヘルパー）へ操作を
-  委譲する仕組みが要る。操作の種類ごとにプロセス間の口を作ることになり、昇格した口は攻撃面にもなる。
-- 必要な場面（保護された場所へのコピー / 移動 / リネーム / 削除 / 複製 / 新規作成）は §2・§7 のとおり
-  シェルが 1 操作 1 回の昇格で既に満たしている。
+- A running process cannot be elevated afterward, so achieving it requires a mechanism that delegates the
+  operations to a separate elevated process (a resident helper). It would mean building an
+  inter-process interface for each kind of operation, and an elevated interface is also an attack
+  surface.
+- The needed scenarios (copy / move / rename / delete / duplicate / create new into a protected location)
+  are already satisfied by the shell with one elevation per operation, as in §2 and §7.
 
-NextFiler 全体を「管理者として実行」することは妨げない（OS の機能）。その場合はすべての書き込みが
-通るが、昇格していない他のアプリ（Explorer など）からのドラッグ & ドロップは Windows が遮断する
-（UIPI。OS の仕様で、この Issue では測っていない）。昇格しての常用は推奨しない。
+Running the whole of NextFiler "as administrator" is not prevented (an OS feature). In that case every
+write goes through, but drag & drop from other non-elevated apps (Explorer and so on) is blocked by
+Windows (UIPI. An OS specification that this Issue did not measure). Using it elevated all the time is
+not recommended.

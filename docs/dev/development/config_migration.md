@@ -53,7 +53,7 @@ If any stage fails, so as not to prevent startup it continues with default value
 `ConfigLoadFailure`, and it is reported with a toast at startup. The original file that could not be read is
 set aside to `.invalid` by `preserve_if_unreadable` (if it cannot be set aside, `save_blocked` stops subsequent
 `save` calls), and before an overwriting save the previous contents are kept for exactly one generation in `.bak` (#1290 / #1446).
-For details, see [Settings and configuration](../specs/operations/configuration.md) (the section on notifying whole-file fallback and setting aside the original, #1290).
+For details, see [Settings and configuration](../specs/operations/configuration.md#notification-of-the-whole-file-fallback-and-setting-aside-the-original-1290) (#1290).
 
 ### How versions are handled
 

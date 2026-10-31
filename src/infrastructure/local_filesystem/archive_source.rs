@@ -1,35 +1,38 @@
-//! 書庫ファイルの読み口（#2074）。
+//! The reader for archive files (#2074).
 //!
-//! 展開・検証（`archive.rs`）はこれまで `std::fs::File` を直接 `zip::ZipArchive` や
-//! `sevenz_rust2::ArchiveReader` へ渡していた。NAS（SMB）上の書庫を読むと、途中の
-//! `File::read` が **os error 59 (ERROR_UNEXP_NET_ERR)** を返すことがある（開発機の
-//! Buffalo NAS で実測。std はこれを `ErrorKind::Uncategorized` に落とすので、種類だけでは
-//! 「書庫が壊れている」のか「ネットワークが一過性に切れた」のかを区別できない）。
+//! Extraction and verification (`archive.rs`) used to hand a `std::fs::File` directly to
+//! `zip::ZipArchive` or `sevenz_rust2::ArchiveReader`. When an archive on a NAS (SMB) is read,
+//! a `File::read` in the middle can return **os error 59 (ERROR_UNEXP_NET_ERR)** (measured on
+//! the development machine's Buffalo NAS; std maps it to `ErrorKind::Uncategorized`, so the kind
+//! alone cannot tell "the archive is corrupt" from "the network dropped transiently").
 //!
-//! `File` を直接渡すと2つの問題が生まれる。
+//! Handing the `File` over directly causes two problems.
 //!
-//! 1. **出所で分類できない。** 検証側（`drain_for_verification`）は `io::ErrorKind` の
-//!    許可リストで環境要因を判定しているが、`Uncategorized` はそこに乗らず「書庫が壊れて
-//!    いる」と誤診する。
-//! 2. **再開できない。** 同じ NAS で `reopen` + `seek` すると全件読めることを実測済みで、
-//!    一過性のネットワークエラーは切断ではなく瞬断に近い。にもかかわらず `File` は失敗した
-//!    ハンドルをそのまま使い続けるしかない。
+//! 1. **The source cannot be classified.** The verification side (`drain_for_verification`)
+//!    decides on environmental causes with an allow list of `io::ErrorKind`, but
+//!    `Uncategorized` is not on it, so it misdiagnoses the failure as "the archive is corrupt".
+//! 2. **It cannot resume.** It has been measured that `reopen` + `seek` on the same NAS reads
+//!    everything, and a transient network error is closer to a momentary drop than to a
+//!    disconnect. Yet a `File` can only keep using the handle that failed.
 //!
-//! [`ArchiveSource`] はこの2点を1つの読み口へ集約する。失敗の出所は [`SourceFailure`] で
-//! 呼び出し側へ持ち帰り、一過性のネットワークエラーは [`is_transient_network_error`] が
-//! 判定して自動的に開き直して再開する。
+//! [`ArchiveSource`] gathers these two points into one reader. The source of a failure is
+//! carried back to the caller through [`SourceFailure`], and a transient network error is
+//! judged by [`is_transient_network_error`] and automatically reopened and resumed.
 //!
-//! **開き直した先が同じファイルであることは、パスではなく同一性で確かめる**（#2102）。
-//! 開き直しはパスで `open` するので、途中まで A を読んだ後の再試行までに（同期ソフトや
-//! temp+rename の保存で）パスが**同じ長さの** B へ原子的に置き換えられると、A の prefix と
-//! B の suffix が申告どおりの長さで続きとして流れる。長さの関門（tar の書き出し）も検査和
-//! （zip の CRC32・gz の CRC32・xz の CRC64）も無い経路（tar の展開）ではそれが `Ok` のまま
-//! 出ていく。初回ハンドルの [`SourceFileId`]（`FileIdInfo` の 128-bit file ID。返さない FS では
-//! legacy の 64-bit file index）を保持し、開き直したハンドルの同一性が違えば一過性扱いをやめて
-//! 中断する（[`SourceIdentity`]）。同一性が取れない FS（`None`）や採った API の形が違う 2 値は
-//! 照合しない——初回でも開き直し後でも同じ扱いで、「取れなくなった」は別ファイルの証拠ではない
-//! （#2074 の実測環境 Buffalo NAS / SMB では `FileIdInfo` が 87 で取れず、legacy は非ゼロで
-//! open をまたいで安定し、置換後は変わることを実測済み）。
+//! **That the reopened file is the same file is confirmed by identity, not by path** (#2102).
+//! The reopen calls `open` on the path, so if the path is atomically replaced by a B of the
+//! **same length** (by sync software or a temp+rename save) between reading part of A and the
+//! retry, the prefix of A and the suffix of B flow on as the continuation at the declared
+//! length. On a route with neither a length gate (the tar write) nor a checksum (the CRC32 of
+//! zip and gz, the CRC64 of xz) — the tar extraction — that goes out as `Ok`. The reader keeps
+//! the [`SourceFileId`] of the first handle (the 128-bit file ID of `FileIdInfo`; on an FS that
+//! does not return it, the legacy 64-bit file index), and if the identity of the reopened
+//! handle differs it stops treating the failure as transient and aborts ([`SourceIdentity`]).
+//! An FS that yields no identity (`None`) and two values taken with different API shapes are
+//! not checked — treated the same whether on the first open or after a reopen, because "can no
+//! longer be obtained" is not evidence of a different file (on the Buffalo NAS / SMB of #2074's
+//! measurement environment, `FileIdInfo` fails with 87, and the legacy index is nonzero, stable
+//! across opens, and measured to change after a replacement).
 
 use super::win32_error_codes;
 use crate::domain::error::AppError;
@@ -53,11 +56,11 @@ use windows::Win32::Storage::FileSystem::{
     GetFileInformationByHandleEx,
 };
 
-/// 読み口自身（復号器ではなく）が最後に返した失敗。
+/// The last failure returned by the reader itself (not by a decoder).
 ///
-/// 検証側（`drain_for_verification`）は読み取りの前に [`clear`](Self::clear) してから読み、
-/// 失敗したときに [`take`](Self::take) して値が付いていれば「出所は読み口（≒環境要因）」、
-/// 付いていなければ「出所は復号器（≒書庫の破損）」と判定できる。
+/// The verification side (`drain_for_verification`) calls [`clear`](Self::clear) before
+/// reading, and on failure calls [`take`](Self::take): if it holds a value, the source is the
+/// reader (≈ an environmental cause); if not, the source is the decoder (≈ a corrupt archive).
 #[derive(Clone, Default)]
 pub struct SourceFailure(Rc<RefCell<Option<io::Error>>>);
 
@@ -66,8 +69,8 @@ impl SourceFailure {
         Self::default()
     }
 
-    /// `e` の複製を記録する。`io::Error` は `Clone` を実装しないため、
-    /// `raw_os_error()` があれば同じコードで、無ければ種類とメッセージで作り直す。
+    /// Records a copy of `e`. `io::Error` does not implement `Clone`, so it is rebuilt from the
+    /// same code if `raw_os_error()` exists, otherwise from the kind and the message.
     pub fn record(&self, e: &io::Error) {
         let copy = match e.raw_os_error() {
             Some(code) => io::Error::from_raw_os_error(code),
@@ -85,15 +88,19 @@ impl SourceFailure {
     }
 }
 
-/// 復号器・パーサーの失敗を、**読み口の記録を先に見てから** `classify` へ回す（#2082 / #2088）。
+/// Routes a decoder or parser failure to `classify` **after first looking at the reader's
+/// record** (#2082 / #2088).
 ///
-/// 読み口が再開を使い切ると、上に乗る復号器（`zip` / `sevenz-rust2` / `cab` / `hadris-iso` /
-/// 各ストリーム復号器）はその I/O 失敗を自分のエラー型に包んで返す。それを文字列に潰して
-/// `ArchiveError` へ落とすと、環境側の失敗が「書庫が壊れている」「パスワードが違う」に化ける。
-/// 読み口が自分の失敗を記録していれば出所は環境側で、原因（`AppError::Io`）をそのまま返す。
+/// When the reader has used up its resumes, the decoder on top (`zip` / `sevenz-rust2` / `cab` /
+/// `hadris-iso` / each stream decoder) wraps that I/O failure in its own error type and returns
+/// it. If that is flattened into a string and dropped into `ArchiveError`, an environmental
+/// failure turns into "the archive is corrupt" or "the password is wrong". If the reader has
+/// recorded its own failure, the source is the environment, and the cause (`AppError::Io`) is
+/// returned as it is.
 ///
-/// 形式ごとの入口（`zip_failure_or_io` / `sevenz_failure_or_io`）はこれへ委譲する。
-/// 分類の合流点を 1 つにしておかないと、形式を足すたびに片方へ規則が残る。
+/// The per-format entry points (`zip_failure_or_io` / `sevenz_failure_or_io`) delegate to this.
+/// Unless the classification has a single merge point, a rule is left in only one of them each
+/// time a format is added.
 pub fn failure_or_io<E>(
     source: &SourceFailure,
     error: E,
@@ -102,9 +109,10 @@ pub fn failure_or_io<E>(
     failure_or(source, error, AppError::Io, classify)
 }
 
-/// [`failure_or_io`] の本体で、戻りの型を固定しない形。`AppError` を持たない呼び出し元
-/// （設定一式の読み込み `settings_archive`、#2121）が自分のエラー型で同じ規則を使う口。
-/// 読み口が失敗を記録していれば `io` で、無ければ `classify` で組む。
+/// The body of [`failure_or_io`], in a form that does not fix the return type. It is the entry
+/// for a caller without `AppError` (the settings-bundle load `settings_archive`, #2121) to use
+/// the same rule with its own error type. If the reader has recorded a failure it is built with
+/// `io`, otherwise with `classify`.
 pub fn failure_or<E, R>(
     source: &SourceFailure,
     error: E,
@@ -117,9 +125,9 @@ pub fn failure_or<E, R>(
     }
 }
 
-/// 既に `AppError` になっている読み取りの結果（`read_prefix` など）に、
-/// [`failure_or_io`] と同じ規則を掛ける。失敗していて読み口に記録があれば、
-/// 復号器が包み直した失敗ではなく読み口の原因を返す。
+/// Applies the same rule as [`failure_or_io`] to a read result that is already an `AppError`
+/// (`read_prefix` and the like). If it failed and the reader has a record, the reader's cause
+/// is returned instead of the failure the decoder re-wrapped.
 pub fn io_or_recorded<T>(
     source: &SourceFailure,
     result: Result<T, AppError>,
@@ -127,24 +135,27 @@ pub fn io_or_recorded<T>(
     result.map_err(|error| failure_or_io(source, error, |error| error))
 }
 
-/// [`SourceFileId`] をどの API で採ったか。**同じ形どうしでしか比べない**——`FileIdInfo` の
-/// 64-bit volume serial と legacy の 32-bit serial は同じボリュームでも別の値なので、
-/// 形が違う 2 値の不一致は「別ファイル」の証拠にならない。
+/// Which API a [`SourceFileId`] was taken with. **Only values of the same shape are compared**
+/// — the 64-bit volume serial of `FileIdInfo` and the 32-bit serial of legacy are different
+/// values even on the same volume, so a mismatch between two values of different shapes is not
+/// evidence of a "different file".
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SourceFileIdKind {
-    /// `GetFileInformationByHandleEx(FileIdInfo)`: 64-bit volume serial + 128-bit file ID。
-    /// ReFS でも一意（legacy の 64-bit index は ReFS で一意を保証されない・PR#2103 レビュー）。
+    /// `GetFileInformationByHandleEx(FileIdInfo)`: 64-bit volume serial + 128-bit file ID.
+    /// Unique even on ReFS (the legacy 64-bit index is not guaranteed unique on ReFS; PR#2103
+    /// review).
     Extended,
-    /// `GetFileInformationByHandle`: 32-bit volume serial + 64-bit file index。
-    /// `FileIdInfo` を返さない FS（Buffalo NAS / Samba は `ERROR_INVALID_PARAMETER` (87) で
-    /// 実測）のフォールバック。
+    /// `GetFileInformationByHandle`: 32-bit volume serial + 64-bit file index.
+    /// The fallback for an FS that does not return `FileIdInfo` (the Buffalo NAS / Samba was
+    /// measured to return `ERROR_INVALID_PARAMETER` (87)).
     Legacy,
 }
 
-/// 開いたハンドルが指すファイルの同一性（#2102）。
+/// The identity of the file an open handle points to (#2102).
 ///
-/// パスの同一性ではなく**ファイルオブジェクトの同一性**なので、rename で退かして同名で
-/// 書いた別ファイルは別の値になり、退かした先の元ファイルは同じ値のままになる。
+/// It is the identity of the **file object**, not of the path, so a different file written
+/// under the same name after the original was moved away by a rename gets a different value,
+/// and the original file at its new location keeps the same value.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct SourceFileId {
     kind: SourceFileIdKind,
@@ -153,7 +164,7 @@ pub struct SourceFileId {
 }
 
 impl SourceFileId {
-    /// テスト用の値（`index` を file ID の下位 8 バイトに置く）。
+    /// A value for tests (puts `index` in the low 8 bytes of the file ID).
     #[cfg(test)]
     pub(super) fn for_test(kind: SourceFileIdKind, index: u64) -> Self {
         let mut file_id = [0u8; 16];
@@ -165,27 +176,30 @@ impl SourceFileId {
         }
     }
 
-    /// **開いているハンドル自身**から採る。パスから開き直さない。
+    /// Takes it from the **open handle itself**. It does not reopen from the path.
     ///
-    /// `FileIdInfo`（128-bit）を先に試し、FS が返さなければ legacy の 64-bit index へ落ちる。
-    /// 決め方は [`resolve`](Self::resolve)。
+    /// It tries `FileIdInfo` (128-bit) first, and falls to the legacy 64-bit index if the FS
+    /// does not return it. How it decides is in [`resolve`](Self::resolve).
     pub fn of(file: &File) -> io::Result<Option<Self>> {
         Self::resolve(Self::extended_of(file), || Self::legacy_of(file))
     }
 
-    /// 採り方の決定。`extended` が失敗したときだけでなく、**成功して file ID が全ゼロ**の
-    /// ときも legacy へ落ちる——MS-FSCC の `FileIdInformation` は「128-bit file ID を持たない
-    /// FS は失敗させず `FileId` を 0 で返す」契約で（PR#2103 レビュー P2）、volume serial だけ
-    /// 非ゼロの値を有効扱いすると同じボリューム上の全ファイルが同一値になり、置換を見逃す。
-    /// legacy でも file ID がゼロなら「この FS は同一性を出さない」とみて `None`——常に等しい
-    /// 値で照合しても意味が無く、呼び出し側が「照合しない」を選べるようにする。volume serial は
-    /// ファイルの同一性ではないので、単独では `Some` にしない。
+    /// How the value is taken. It falls to legacy not only when `extended` fails but also when
+    /// it **succeeds with an all-zero file ID** — the contract of MS-FSCC's
+    /// `FileIdInformation` is "an FS without a 128-bit file ID does not fail and returns
+    /// `FileId` as 0" (PR#2103 review P2), and treating a value with only a nonzero volume
+    /// serial as valid would make every file on the same volume the same value and miss a
+    /// replacement. If the file ID is zero even in legacy, it is taken as "this FS yields no
+    /// identity" and returns `None` — checking against an always-equal value is meaningless, and
+    /// this lets the caller choose "do not check". The volume serial is not the identity of the
+    /// file, so it never makes a `Some` by itself.
     ///
-    /// **`extended` の失敗で legacy へ落ちるのは「情報クラス非対応」と確定できるコードだけ**
-    /// （[`is_unsupported_query`]）。一過性のネットワークエラー（59 など）まで落とすと、初回は
-    /// `Extended` を持てたのに開き直しでは `Legacy` になり、再開側が「形が違うので比べない」で
-    /// 通して置換を見逃す（PR#2103 レビュー P2）。それ以外の失敗はそのまま返し、`recover` に
-    /// 開き直しをやり直させる。
+    /// **Only a code that is certain to mean "information class not supported" falls to legacy
+    /// on an `extended` failure** ([`is_unsupported_query`]). If even a transient network error
+    /// (59 and the like) fell through, the first open would have an `Extended` but the reopen
+    /// would get a `Legacy`, and the resume side would pass it with "the shapes differ, so do
+    /// not compare" and miss the replacement (PR#2103 review P2). Any other failure is returned
+    /// as it is, and `recover` redoes the reopen.
     fn resolve(
         extended: io::Result<Self>,
         legacy: impl FnOnce() -> io::Result<Self>,
@@ -193,11 +207,11 @@ impl SourceFileId {
         match extended {
             Ok(identity) if identity.has_file_id() => return Ok(Some(identity)),
             Ok(identity) => log::debug!(
-                "FileIdInfo の file ID が全ゼロなので legacy の file index へ落とします: {identity:?}"
+                "The file ID of FileIdInfo is all zero, so falling to the legacy file index: {identity:?}"
             ),
             Err(e) if is_unsupported_query(&e) => {
                 log::debug!(
-                    "FileIdInfo に対応しない FS なので legacy の file index へ落とします: {e}"
+                    "The FS does not support FileIdInfo, so falling to the legacy file index: {e}"
                 )
             }
             Err(e) => return Err(e),
@@ -210,11 +224,11 @@ impl SourceFileId {
         self.file_id != [0; 16]
     }
 
-    /// `GetFileInformationByHandleEx(FileIdInfo)` で採る（[`SourceFileIdKind::Extended`]）。
+    /// Takes it with `GetFileInformationByHandleEx(FileIdInfo)` ([`SourceFileIdKind::Extended`]).
     pub(crate) fn extended_of(file: &File) -> io::Result<Self> {
         let mut info = FILE_ID_INFO::default();
-        // SAFETY: `file` が生きている間、その raw handle は有効な開いたファイルハンドル。
-        // `info` は `FileIdInfo` が書く `FILE_ID_INFO` そのもので、サイズもそれに合わせている。
+        // SAFETY: while `file` is alive, its raw handle is a valid open file handle.
+        // `info` is the very `FILE_ID_INFO` that `FileIdInfo` writes, and the size matches it.
         unsafe {
             GetFileInformationByHandleEx(
                 HANDLE(file.as_raw_handle()),
@@ -231,11 +245,11 @@ impl SourceFileId {
         })
     }
 
-    /// `GetFileInformationByHandle` で採る（[`SourceFileIdKind::Legacy`]）。
+    /// Takes it with `GetFileInformationByHandle` ([`SourceFileIdKind::Legacy`]).
     pub(crate) fn legacy_of(file: &File) -> io::Result<Self> {
         let mut info = BY_HANDLE_FILE_INFORMATION::default();
-        // SAFETY: `file` が生きている間、その raw handle は有効な開いたファイルハンドル。
-        // `info` は書き込み先として十分な大きさの初期化済み構造体。
+        // SAFETY: while `file` is alive, its raw handle is a valid open file handle.
+        // `info` is an initialized structure large enough to be written to.
         unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }
             .map_err(win32_to_io)?;
         let index = ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64;
@@ -249,13 +263,14 @@ impl SourceFileId {
     }
 }
 
-/// `FileIdInfo` の失敗が「この FS / リダイレクタは情報クラスに対応しない」と確定できるか。
+/// Whether a `FileIdInfo` failure is certain to mean "this FS / redirector does not support the
+/// information class".
 ///
-/// 実測は Samba（Buffalo NAS）の `ERROR_INVALID_PARAMETER` (87)——カーネルの
-/// `STATUS_INVALID_INFO_CLASS` はこれに写る。他は同じ意味で返りうる隣接コード
-/// （`ERROR_INVALID_FUNCTION` / `ERROR_NOT_SUPPORTED` / `ERROR_CALL_NOT_IMPLEMENTED` /
-/// `ERROR_INVALID_LEVEL`）。**ここに無いコードは legacy へ落とさない**——一過性の失敗なら
-/// `recover` が開き直しをやり直す。
+/// The measured one is Samba's (Buffalo NAS) `ERROR_INVALID_PARAMETER` (87) — the kernel's
+/// `STATUS_INVALID_INFO_CLASS` maps to it. The others are adjacent codes that can be returned
+/// with the same meaning (`ERROR_INVALID_FUNCTION` / `ERROR_NOT_SUPPORTED` /
+/// `ERROR_CALL_NOT_IMPLEMENTED` / `ERROR_INVALID_LEVEL`). **A code not listed here does not
+/// fall to legacy** — if the failure is transient, `recover` redoes the reopen.
 fn is_unsupported_query(e: &io::Error) -> bool {
     let Some(code) = e.raw_os_error() else {
         return false;
@@ -270,8 +285,9 @@ fn is_unsupported_query(e: &io::Error) -> bool {
     UNSUPPORTED_CODES.contains(&code)
 }
 
-/// Win32 コードが取れるときはそれで `io::Error` を組む（`query.rs::to_io_error` と同じ規則。
-/// HRESULT のまま `into()` すると利用者に `os error -2147024891` の形で出る）。
+/// When a Win32 code can be obtained, builds the `io::Error` from it (the same rule as
+/// `query.rs::to_io_error`; calling `into()` with the HRESULT as it is shows the user the form
+/// `os error -2147024891`).
 fn win32_to_io(e: windows::core::Error) -> io::Error {
     match win32_error_codes::win32_code(&e) {
         Some(code) => io::Error::from_raw_os_error(code as i32),
@@ -279,8 +295,9 @@ fn win32_to_io(e: windows::core::Error) -> io::Error {
     }
 }
 
-/// 読み口が「今どのファイルを指しているか」を答える手。[`ArchiveSource`] が開き直しの後に
-/// 初回と照合する。`Ok(None)` は「同一性が取れない」で、照合は行われない。
+/// The means by which a reader answers "which file am I pointing to now". [`ArchiveSource`]
+/// checks it against the first one after a reopen. `Ok(None)` means "no identity can be
+/// obtained", and no check is made.
 pub trait SourceIdentity {
     fn identity(&self) -> io::Result<Option<SourceFileId>>;
 }
@@ -291,14 +308,14 @@ impl SourceIdentity for File {
     }
 }
 
-/// 読み口を開き直す手段。本番は [`FileOpener`]（`File::open`）。テストは失敗を差し込む
-/// mock を返す。
+/// The means of reopening a reader. In production it is [`FileOpener`] (`File::open`). Tests
+/// return a mock that injects failures.
 pub trait SourceOpener {
     type Source: Read + Seek + SourceIdentity;
     fn open(&mut self) -> io::Result<Self::Source>;
 }
 
-/// 本番の [`SourceOpener`]。`File::open(path)` を開き直しのたびに呼ぶ。
+/// The production [`SourceOpener`]. It calls `File::open(path)` on every reopen.
 pub struct FileOpener(PathBuf);
 
 impl SourceOpener for FileOpener {
@@ -308,38 +325,41 @@ impl SourceOpener for FileOpener {
     }
 }
 
-/// 最大再開回数（1 回の read / seek につき）。成功すれば数え直す。
+/// The maximum number of resumes (per read / seek). The count restarts after a success.
 ///
-/// `extract_output`（#2081・展開先の書き出し）も同じ回数で共有する。
+/// `extract_output` (#2081, writing to the extraction destination) shares the same count.
 pub(super) const MAX_RETRIES: u32 = 3;
 
-/// 再開前の待ちの刻み（#2090）。この間隔でキャンセルトークンを見る。
+/// The slice of the wait before a resume (#2090). The cancellation token is checked at this
+/// interval.
 ///
-/// 待ちを 1 回の `sleep` で取ると、トークンが立ってから最大で `pause`（本番 1 秒）は
-/// 止まらない——閲覧（一覧・プレビュー）は展開より低レイテンシが期待される操作なので、
-/// 別のナビゲーションが来たときに前の一覧が 1 秒ぶん引きずるのが目立つ。
+/// If the wait is taken as a single `sleep`, it does not stop for up to `pause` (1 second in
+/// production) after the token is set — browsing (listing, preview) is an operation expected to
+/// have lower latency than extraction, so when another navigation arrives, the previous listing
+/// dragging on for 1 second is noticeable.
 const PAUSE_SLICE: Duration = Duration::from_millis(50);
 
-/// 書庫ファイルの読み口。`Read` / `Seek` を実装し、一過性のネットワークエラーを
-/// 自動的に開き直して再開する。詳細はモジュール doc を参照。
+/// The reader for archive files. It implements `Read` / `Seek` and automatically reopens and
+/// resumes on a transient network error. See the module doc for details.
 pub struct ArchiveSource<'a, O: SourceOpener = FileOpener> {
     opener: O,
     inner: O::Source,
-    /// 論理位置。read の成功で進み、seek の成功で置き換わる。再開後の
-    /// `seek(SeekFrom::Start(pos))` に使う。
+    /// The logical position. It advances on a successful read and is replaced on a successful
+    /// seek. Used for the `seek(SeekFrom::Start(pos))` after a resume.
     pos: u64,
-    /// 再開前の待ち。本番は 1 秒、テストはゼロ。
+    /// The wait before a resume. 1 second in production, zero in tests.
     pause: Duration,
     cancellation_token: Option<&'a AtomicBool>,
     failure: SourceFailure,
-    /// 初回に開いたハンドルの同一性（#2102）。開き直したハンドルをこれと照合する。
-    /// `None` は「この読み口では同一性が取れない」で、照合しない（現状維持）。
+    /// The identity of the handle opened the first time (#2102). A reopened handle is checked
+    /// against it. `None` means "no identity can be obtained with this reader", and no check is
+    /// made (status quo).
     identity: Option<SourceFileId>,
 }
 
 impl<'a> ArchiveSource<'a, FileOpener> {
-    /// `path` を開く。`File::open` 自体の失敗はそのまま返す
-    /// （開けない書庫は再試行の対象でない）。
+    /// Opens `path`. A failure of `File::open` itself is returned as it is (an archive that
+    /// cannot be opened is not a target of retry).
     pub fn open(path: &Path, cancellation_token: Option<&'a AtomicBool>) -> io::Result<Self> {
         Self::with_opener(
             FileOpener(path.to_path_buf()),
@@ -348,15 +368,16 @@ impl<'a> ArchiveSource<'a, FileOpener> {
         )
     }
 
-    /// **開いているハンドル自身**の metadata。パスから取り直さない。
+    /// The metadata of the **open handle itself**. It is not fetched again from the path.
     ///
-    /// tar の書き出し（#2089）はヘッダー（size / mtime / mode）と本文を**同じファイル**から
-    /// 採らなければならない。`fs::metadata(path)` → `open(path)` と 2 操作に分けると、その間に
-    /// 対象が原子的に置き換えられた（同期ソフトや temp+rename の保存）とき、旧ファイルの size を
-    /// 持つヘッダーと新ファイルの本文が組み合わさり、`tar::Builder::append_data` はそれを検査
-    /// しないので壊れた書庫が `Ok` で出来上がる（PR#2101 レビュー）。置き換え前の
-    /// `append_path_with_name` は `File::open` 後に同じハンドルの `metadata()` を使っていた
-    /// （tar 0.4.46 `builder.rs` `append_file`）ので、それと同じ同一性をここで提供する。
+    /// The tar write (#2089) must take the header (size / mtime / mode) and the body from the
+    /// **same file**. If it is split into two operations, `fs::metadata(path)` → `open(path)`,
+    /// and the target is atomically replaced in between (by sync software or a temp+rename
+    /// save), a header carrying the old file's size is combined with the new file's body, and
+    /// since `tar::Builder::append_data` does not check that, a corrupt archive is produced as
+    /// `Ok` (PR#2101 review). The `append_path_with_name` from before the replacement used the
+    /// `metadata()` of the same handle after `File::open` (tar 0.4.46 `builder.rs`
+    /// `append_file`), so the same identity is provided here.
     pub fn metadata(&self) -> io::Result<std::fs::Metadata> {
         self.inner.metadata()
     }
@@ -369,13 +390,14 @@ impl<'a, O: SourceOpener> ArchiveSource<'a, O> {
         cancellation_token: Option<&'a AtomicBool>,
     ) -> io::Result<Self> {
         let inner = opener.open()?;
-        // 同一性が取れないのは開けないのとは別で、読み口としては使える。照合を諦めるだけ
-        // （開き直しが別ファイルに当たる形は今までどおり捕まらない）にして、その事実は残す。
+        // Failing to obtain an identity is different from failing to open, and the reader is
+        // still usable. It only gives up the check (a reopen that hits a different file is
+        // still not caught, as before), and that fact is left on record.
         let identity = match inner.identity() {
             Ok(identity) => identity,
             Err(e) => {
                 log::warn!(
-                    "書庫の読み口の同一性が取れませんでした。開き直し先の照合は行いません: {e}"
+                    "Could not obtain the identity of the archive reader. Not checking the reopen target: {e}"
                 );
                 None
             }
@@ -391,19 +413,21 @@ impl<'a, O: SourceOpener> ArchiveSource<'a, O> {
         })
     }
 
-    /// 検証側へ渡す複製ハンドル（`Rc` の clone）。
+    /// A duplicate handle to hand to the verification side (a clone of the `Rc`).
     pub fn failure(&self) -> SourceFailure {
         self.failure.clone()
     }
 
-    /// read / seek に共通の再試行ロジック。`op` の成功値を `apply` へ渡し、`self.pos` の
-    /// 更新をそこへ委ねる（read は `pos += n`、seek は `pos = 結果`）。
+    /// The retry logic shared by read / seek. It passes the success value of `op` to `apply`
+    /// and leaves the update of `self.pos` to it (read does `pos += n`, seek does
+    /// `pos = result`).
     ///
-    /// **`op` をやり直すのは、位置を復元できたときだけ。** 開き直しの途中で失敗したら
-    /// （開けたが `seek` が落ちた、あるいは開けなかった）、`op` ではなく開き直しをやり直す。
-    /// 開けたが `seek` が落ちた状態は「先頭を指す新しいハンドル」なので、そこへ `read` を
-    /// 掛けると**エラーも出さずに先頭からのバイト列が続きとして流れる**——長さは申告どおりに
-    /// なるので `extract_entry` の照合でも捕まらない（#2074 セルフレビュー high）。
+    /// **`op` is redone only when the position could be restored.** If the reopen fails midway
+    /// (it opened but the `seek` failed, or it could not open), the reopen is redone rather
+    /// than `op`. The state where it opened but the `seek` failed is "a new handle pointing at
+    /// the start", so applying a `read` to it makes **the bytes from the start flow on as the
+    /// continuation without any error** — the length comes out as declared, so even the check in
+    /// `extract_entry` does not catch it (#2074 self-review high).
     fn with_retry<T>(
         &mut self,
         mut op: impl FnMut(&mut O::Source) -> io::Result<T>,
@@ -423,15 +447,18 @@ impl<'a, O: SourceOpener> ArchiveSource<'a, O> {
         }
     }
 
-    /// 一過性のネットワークエラー `error` から、位置を復元した状態まで戻す。
+    /// Brings the state back, from the transient network error `error`, to one with the
+    /// position restored.
     ///
-    /// 戻れないとき（一過性でない・回数超過・キャンセル済み）は最後の失敗を記録して返す。
-    /// `Ok(())` で返ったときは `inner` が `pos` を指しており、`op` をやり直してよい。
+    /// When it cannot get back (not transient, the count exceeded, or already canceled), it
+    /// records the last failure and returns it. When it returns `Ok(())`, `inner` points at
+    /// `pos` and `op` may be redone.
     ///
-    /// キャンセル済みでも返すのは**元の失敗**で、「取り消し」に相当する `io::Error` は作らない
-    /// （`Interrupted` は上に乗る `with_retry` / `io::copy` が再試行する種別）。それを
-    /// `OperationCancelled` として出すのは境界の仕事——閲覧側 `ArchiveFileSystem`（#2090）と
-    /// ジョブ側 `archive::compress_items` / `extract_items`（#2126）がトークン確認のうえ畳む。
+    /// Even when already canceled, what is returned is the **original failure**, and no
+    /// `io::Error` corresponding to "cancellation" is made (`Interrupted` is a kind that the
+    /// `with_retry` / `io::copy` on top retries). Emitting it as `OperationCancelled` is the
+    /// boundary's job — the browsing side `ArchiveFileSystem` (#2090) and the job side
+    /// `archive::compress_items` / `extract_items` (#2126) fold it after checking the token.
     fn recover(&mut self, retries: &mut u32, mut error: io::Error) -> io::Result<()> {
         loop {
             if !is_transient_network_error(&error) || *retries >= MAX_RETRIES {
@@ -447,35 +474,39 @@ impl<'a, O: SourceOpener> ArchiveSource<'a, O> {
             }
             *retries += 1;
             log::warn!(
-                "書庫の読み取りが一過性のネットワークエラーで失敗しました。開き直して再開します ({retries}/{MAX_RETRIES}): {error}"
+                "Reading the archive failed with a transient network error. Reopening and resuming ({retries}/{MAX_RETRIES}): {error}"
             );
             if !pause_unless_cancelled(self.pause, self.cancellation_token, std::thread::sleep) {
-                // 待っている間に止められた。上の「立っていたら待たない」と同じ扱い——
-                // 開き直さず、最後の失敗を記録して返す。
+                // Stopped while waiting. Handled the same as the "do not wait if it is set"
+                // above — do not reopen; record the last failure and return it.
                 self.failure.record(&error);
                 return Err(error);
             }
             match self.reopen_and_seek() {
                 Ok(()) => return Ok(()),
-                // 開き直し自体の失敗も同じ規則で扱う——回数を消費して**開き直しを**やり直す
-                // （`op` には戻らない）。
+                // A failure of the reopen itself is handled by the same rule — it consumes a
+                // count and redoes **the reopen** (it does not go back to `op`).
                 Err(reopen_err) => error = reopen_err,
             }
         }
     }
 
-    /// 開き直して `pos` へ戻す。**開き直した先が初回と同じファイルでなければ中断する**（#2102）。
+    /// Reopens and returns to `pos`. **Aborts unless the reopened file is the same file as the
+    /// first** (#2102).
     ///
-    /// パスで開き直すので、再試行までにパスが別ファイルへ原子的に置き換えられていると、
-    /// `seek` は成功し、そこからの `read` は**エラーも出さずに別ファイルの続き**を流す。
-    /// 同じ長さなら長さの関門も通る。同一性の不一致は `raw_os_error` を持たない失敗で返す——
-    /// [`recover`](Self::recover) はそれを「一過性でない」と読んで再試行せず、読み口の失敗として
-    /// 記録する（復号器側の「書庫が壊れている」に化けない）。
+    /// Since it reopens by path, if the path was atomically replaced by a different file before
+    /// the retry, the `seek` succeeds and the `read` from there flows **the continuation of a
+    /// different file without any error**. With the same length it passes the length gate too.
+    /// An identity mismatch is returned as a failure without `raw_os_error` —
+    /// [`recover`](Self::recover) reads it as "not transient", does not retry, and records it as
+    /// a failure of the reader (it does not turn into the decoder side's "the archive is
+    /// corrupt").
     fn reopen_and_seek(&mut self) -> io::Result<()> {
         let reopened = self.opener.open()?;
         if let Some(expected) = self.identity {
-            // 取れなかった（`Err`）のは開き直しの失敗と同じ扱い——一過性ならもう一度開き直す。
-            verify_reopened_identity("書庫", expected, reopened.identity()?)?;
+            // Failing to obtain it (`Err`) is handled the same as a reopen failure — if it is
+            // transient, reopen once more.
+            verify_reopened_identity("archive", expected, reopened.identity()?)?;
         }
         self.inner = reopened;
         self.inner.seek(SeekFrom::Start(self.pos))?;
@@ -483,50 +514,56 @@ impl<'a, O: SourceOpener> ArchiveSource<'a, O> {
     }
 }
 
-/// 開き直したハンドルの同一性 `actual` を初回の `expected` と照合する（#2102）。
-/// 読み口（[`ArchiveSource`]）と展開先の書き口（`extract_output`、#2081 PR レビュー P2）で
-/// 同じ規則を使う——書き口でも、瞬断待ちの間に出力が rename で同名の別ファイルに置き換わると、
-/// 長さの関門だけでは残りをそこへ書き `finish` で切り詰めてしまう。
+/// Checks the identity `actual` of a reopened handle against the first one `expected` (#2102).
+/// The reader ([`ArchiveSource`]) and the writer of the extraction destination
+/// (`extract_output`, #2081 PR review P2) use the same rule — in the writer too, if the output
+/// is replaced by a different file of the same name through a rename while waiting out a
+/// momentary drop, the length gate alone would write the rest there and truncate it at
+/// `finish`.
 ///
-/// 不一致は `raw_os_error` を持たない失敗で返す——呼び出し側の再開ループはそれを
-/// 「一過性でない」と読んで再試行しない。`what` はログの主語（「書庫」「展開先の出力」）。
+/// A mismatch is returned as a failure without `raw_os_error` — the caller's resume loop reads
+/// it as "not transient" and does not retry. `what` is the subject of the log ("archive",
+/// "extraction output").
 pub(super) fn verify_reopened_identity(
     what: &str,
     expected: SourceFileId,
     actual: Option<SourceFileId>,
 ) -> io::Result<()> {
     match actual {
-        // 採った API が違う 2 値は同じボリュームでも別の値になる（volume serial の幅が
-        // 違う）ので、不一致を「別ファイル」とは読めない。取れなくなった形と同じく諦める。
+        // Two values taken with different APIs become different values even on the same volume
+        // (the width of the volume serial differs), so a mismatch cannot be read as a
+        // "different file". Give up, the same as the form where it can no longer be obtained.
         Some(actual) if actual.kind != expected.kind => log::warn!(
-            "{what}の開き直し先の同一性が初回と別の形で取れました。照合せずに再開します (expected {expected:?}, got {actual:?})"
+            "The identity of the {what} reopen target was obtained in a different shape from the first. Resuming without checking (expected {expected:?}, got {actual:?})"
         ),
         Some(actual) if actual != expected => {
             log::warn!(
-                "{what}の開き直し先が初回と別のファイルです。再開せずに中断します (expected {expected:?}, got {actual:?})"
+                "The {what} reopen target is a different file from the first. Aborting without resuming (expected {expected:?}, got {actual:?})"
             );
             return Err(io::Error::other(
                 "file replaced during retry: reopened a different file",
             ));
         }
         Some(_) => {}
-        // 初回は取れたのに取れなくなった。同じパス＝同じボリュームなので FS が変わった
-        // わけではなく、リダイレクタ側の都合とみて初回 `None` と同じく照合を諦める——
-        // ここを中断に倒すと、置き換えられていないファイルの再開まで潰す。
+        // It was obtained the first time but can no longer be. The same path = the same volume,
+        // so the FS has not changed; taking it as the redirector's circumstances, give up the
+        // check as with a first-time `None` — falling to an abort here would also kill the
+        // resume of a file that was not replaced.
         None => log::warn!(
-            "{what}の開き直し先の同一性が取れませんでした。照合せずに再開します (expected {expected:?})"
+            "Could not obtain the identity of the {what} reopen target. Resuming without checking (expected {expected:?})"
         ),
     }
     Ok(())
 }
 
-/// 再開前の待ち。[`PAUSE_SLICE`] ごとにキャンセルトークンを見て、立っていれば途中で
-/// 切り上げる。待ち切ったら `true`、止められたら `false`。
+/// The wait before a resume. It looks at the cancellation token every [`PAUSE_SLICE`] and cuts
+/// the wait short if it is set. Returns `true` if it waited out, `false` if it was stopped.
 ///
-/// **トークンは期限より先に見る**（PR#2105 レビュー P2）。期限を先に見ると、最後のスライス
-/// （最大 50 ms）の途中で立ったトークンは「待ち切った」に負けて `true` が返り、止められた
-/// 後に開き直しが 1 回走る。残りは `Instant` でなく眠った量の差し引きで持つ——`sleep` を
-/// 差し替えたテストで時計を進めずに最後のスライスを狙えるようにするため。
+/// **The token is looked at before the deadline** (PR#2105 review P2). If the deadline were
+/// looked at first, a token set in the middle of the last slice (up to 50 ms) would lose to
+/// "waited out" and `true` would be returned, and a reopen would run once after being stopped.
+/// The remainder is kept as a subtraction of the amount slept rather than as an `Instant` — so
+/// that a test that swaps `sleep` can aim at the last slice without advancing a clock.
 pub(super) fn pause_unless_cancelled(
     pause: Duration,
     token: Option<&AtomicBool>,
@@ -558,11 +595,12 @@ impl<'a, O: SourceOpener> Seek for ArchiveSource<'a, O> {
     }
 }
 
-/// この失敗が一過性のネットワークエラーか。
+/// Whether this failure is a transient network error.
 ///
-/// 実測で出たのは `ERROR_UNEXP_NET_ERR`(59) だけ。他は同じ系統の隣接コード
-/// （SMB 接続の瞬断・輻輳・経路断で観測されうるもの）で、network 越しの書庫読み取りで
-/// 起きうると判断して一律再試行の対象にしている。
+/// The only one that appeared in measurement was `ERROR_UNEXP_NET_ERR`(59). The others are
+/// adjacent codes of the same family (ones that can be observed on a momentary drop of an SMB
+/// connection, congestion, or a broken route), judged to be possible when reading an archive
+/// over the network, and uniformly made a target of retry.
 pub fn is_transient_network_error(e: &io::Error) -> bool {
     let Some(code) = e.raw_os_error() else {
         return false;
@@ -582,10 +620,11 @@ pub fn is_transient_network_error(e: &io::Error) -> bool {
     TRANSIENT_CODES.contains(&code)
 }
 
-/// テスト用の [`SourceOpener`]（`Script`）と、それが返す `MockSource`（#2082）。
+/// A [`SourceOpener`] for tests (`Script`) and the `MockSource` it returns (#2082).
 ///
-/// `sevenz_provider` のテストが読み口の失敗を差し込んだ書庫を作るのに使うため、`mod tests` の
-/// 外へ出して `pub(crate)` にしてある。本体の挙動は `mod tests` のケースと共通。
+/// The `sevenz_provider` tests use it to build an archive with reader failures injected, so it
+/// is taken out of `mod tests` and made `pub(crate)`. The behavior of the body is shared with
+/// the cases in `mod tests`.
 #[cfg(test)]
 pub(crate) mod testing {
     use super::*;
@@ -594,7 +633,7 @@ pub(crate) mod testing {
     use std::io::Cursor;
     use std::sync::Arc;
 
-    /// 予定された失敗: この位置**以上**の read/seek で `code` を1回返す。
+    /// A scheduled failure: returns `code` once at a read/seek at or **after** this position.
     #[derive(Clone, Copy)]
     struct ScheduledFailure {
         at_or_after: u64,
@@ -603,23 +642,27 @@ pub(crate) mod testing {
     }
 
     pub(crate) struct Script {
-        /// 「パスの今の中身」。[`SourceReplacer::replace`] で丸ごと差し替わる。開いた
-        /// `MockSource` は開いた時点の `Arc` を持ち続ける（開いたハンドルは置き換えの影響を
-        /// 受けない、という実ファイルと同じ形）。
+        /// "The current contents of the path". Swapped wholesale by
+        /// [`SourceReplacer::replace`]. An opened `MockSource` keeps holding the `Arc` from the
+        /// time it was opened (an open handle is unaffected by a replacement, the same as a
+        /// real file).
         data: Rc<RefCell<Arc<Vec<u8>>>>,
-        /// 「パスの今のファイル」の同一性。差し替えのたびに進む。
+        /// The identity of "the current file of the path". It advances on every swap.
         identity: Rc<Cell<u64>>,
-        /// `true` の間に開いた `MockSource` は同一性を `None`（取れない FS）で答える。
+        /// A `MockSource` opened while this is `true` answers the identity with `None` (an FS
+        /// that yields none).
         pub(crate) identity_hidden: Rc<Cell<bool>>,
-        /// `true` の間に開いた `MockSource` は同一性を `Legacy` の形で答える（既定は `Extended`）。
+        /// A `MockSource` opened while this is `true` answers the identity in the `Legacy` shape
+        /// (the default is `Extended`).
         pub(crate) identity_legacy: Rc<Cell<bool>>,
         failures: Rc<RefCell<VecDeque<ScheduledFailure>>>,
-        /// 呼び出し回数で予定した失敗（[`FailureScheduler::schedule_read_failure_on_call`]）。
+        /// Failures scheduled by call count
+        /// ([`FailureScheduler::schedule_read_failure_on_call`]).
         call_failures: Rc<RefCell<VecDeque<(usize, i32)>>>,
         pub(crate) opens: Rc<Cell<usize>>,
-        /// `read` の呼び出し回数（開き直しをまたいで数える）。
+        /// The call count of `read` (counted across reopens).
         pub(crate) reads: Rc<Cell<usize>>,
-        /// 次の `open` を（この回数だけ）os error 59 で失敗させる。
+        /// Makes the next `open` fail with os error 59 (this many times).
         pub(crate) open_failures: Rc<Cell<u32>>,
     }
 
@@ -646,8 +689,9 @@ pub(crate) mod testing {
             self.scheduler().schedule_seek_failure(at_or_after, code);
         }
 
-        /// `Script` を `ArchiveSource` へ渡した**後**からも失敗を予定できる手（PR#2085）。
-        /// 「開けた後のエントリ読み取りで落ちる」を作るのに使う。
+        /// A handle that can schedule failures even **after** the `Script` has been handed to
+        /// the `ArchiveSource` (PR#2085). Used to make "fails at an entry read after it
+        /// opened".
         pub(crate) fn scheduler(&self) -> FailureScheduler {
             FailureScheduler {
                 failures: self.failures.clone(),
@@ -655,9 +699,10 @@ pub(crate) mod testing {
             }
         }
 
-        /// 「パスの中身を別ファイルへ原子的に置き換える」手（#2102）。`Script` を
-        /// `ArchiveSource` へ渡した**後**から使う——次の `open` から新しい中身と新しい同一性が
-        /// 返り、既に開いている `MockSource` は旧ファイルのまま。
+        /// A handle that "atomically replaces the contents of the path with a different file"
+        /// (#2102). Used **after** the `Script` has been handed to the `ArchiveSource` — from
+        /// the next `open` the new contents and the new identity are returned, and an
+        /// already-open `MockSource` stays the old file.
         pub(crate) fn replacer(&self) -> SourceReplacer {
             SourceReplacer {
                 data: self.data.clone(),
@@ -666,7 +711,7 @@ pub(crate) mod testing {
         }
     }
 
-    /// [`Script::replacer`] が返す、「パスの今のファイル」への複製ハンドル。
+    /// A duplicate handle to "the current file of the path", returned by [`Script::replacer`].
     #[derive(Clone)]
     pub(crate) struct SourceReplacer {
         data: Rc<RefCell<Arc<Vec<u8>>>>,
@@ -674,14 +719,15 @@ pub(crate) mod testing {
     }
 
     impl SourceReplacer {
-        /// 中身を `data` に差し替え、同一性を進める（temp+rename の保存と同じ形）。
+        /// Swaps the contents for `data` and advances the identity (the same shape as a
+        /// temp+rename save).
         pub(crate) fn replace(&self, data: Vec<u8>) {
             *self.data.borrow_mut() = Arc::new(data);
             self.identity.set(self.identity.get() + 1);
         }
     }
 
-    /// [`Script::scheduler`] が返す、失敗の予定表への複製ハンドル。
+    /// A duplicate handle to the failure schedule, returned by [`Script::scheduler`].
     #[derive(Clone)]
     pub(crate) struct FailureScheduler {
         failures: Rc<RefCell<VecDeque<ScheduledFailure>>>,
@@ -705,9 +751,10 @@ pub(crate) mod testing {
             });
         }
 
-        /// 通算 `nth` 回目（1 始まり・[`Script::reads`] と同じ数え方）**以降**の `read` を
-        /// 1 回 `code` で落とす（#2088）。位置では狙えない読み取り——ディレクトリ本体の後に
-        /// 来る子の ICB など、同じ位置へ戻らない飛び飛びの読み取り——を落とすのに使う。
+        /// Fails the `read` at or **after** the `nth` call overall (1-based, counted the same as
+        /// [`Script::reads`]) once with `code` (#2088). Used to fail reads that cannot be aimed
+        /// at by position — scattered reads that do not return to the same position, such as the
+        /// ICB of a child that comes after the directory body.
         pub(crate) fn schedule_read_failure_on_call(&self, nth: usize, code: i32) {
             self.call_failures.borrow_mut().push_back((nth, code));
         }
@@ -715,9 +762,9 @@ pub(crate) mod testing {
 
     pub(crate) struct MockSource {
         data: Arc<Vec<u8>>,
-        /// 開いた時点の [`Script::identity`]（`identity_hidden` なら `None`）。
+        /// The [`Script::identity`] at the time of opening (`None` if `identity_hidden`).
         identity: Option<u64>,
-        /// 開いた時点の [`Script::identity_legacy`]。
+        /// The [`Script::identity_legacy`] at the time of opening.
         identity_kind: SourceFileIdKind,
         pos: u64,
         failures: Rc<RefCell<VecDeque<ScheduledFailure>>>,
@@ -740,7 +787,8 @@ pub(crate) mod testing {
     }
 
     impl MockSource {
-        /// 今回（`reads` を進めた後）の呼び出し回数に予定された失敗があれば取り出す。
+        /// Takes out a failure scheduled for this call count (after `reads` was advanced), if
+        /// there is one.
         fn take_due_call_failure(&mut self) -> Option<i32> {
             let nth = self.reads.get();
             let mut failures = self.call_failures.borrow_mut();
@@ -828,7 +876,7 @@ mod tests {
     use super::testing::*;
     use super::*;
 
-    /// 決定的な擬似乱数列（LCG）。
+    /// A deterministic pseudo-random sequence (LCG).
     fn pseudo_random_bytes(len: usize) -> Vec<u8> {
         let mut state: u64 = 0x1234_5678_9abc_def0;
         (0..len)
@@ -849,12 +897,12 @@ mod tests {
         let opens = script.opens.clone();
 
         let mut source =
-            ArchiveSource::with_opener(script, Duration::ZERO, None).expect("open は成功する");
+            ArchiveSource::with_opener(script, Duration::ZERO, None).expect("open succeeds");
 
         let mut out = Vec::with_capacity(data.len());
         let mut buf = [0u8; 8 * 1024];
         loop {
-            let n = source.read(&mut buf).expect("再開して読み切れる");
+            let n = source.read(&mut buf).expect("resumes and reads to the end");
             if n == 0 {
                 break;
             }
@@ -876,14 +924,16 @@ mod tests {
         let opens = script.opens.clone();
 
         let mut source =
-            ArchiveSource::with_opener(script, Duration::ZERO, None).expect("open は成功する");
+            ArchiveSource::with_opener(script, Duration::ZERO, None).expect("open succeeds");
 
         let mut buf = [0u8; 16];
-        let err = source.read(&mut buf).expect_err("再開し切れず失敗する");
+        let err = source
+            .read(&mut buf)
+            .expect_err("fails after exhausting the resumes");
         assert_eq!(err.raw_os_error(), Some(ERROR_UNEXP_NET_ERR.0 as i32));
         assert_eq!(opens.get(), 4);
 
-        let recorded = source.failure().take().expect("失敗が記録されている");
+        let recorded = source.failure().take().expect("the failure is recorded");
         assert_eq!(recorded.raw_os_error(), Some(ERROR_UNEXP_NET_ERR.0 as i32));
     }
 
@@ -897,12 +947,12 @@ mod tests {
         let opens = script.opens.clone();
 
         let mut source =
-            ArchiveSource::with_opener(script, Duration::ZERO, None).expect("open は成功する");
+            ArchiveSource::with_opener(script, Duration::ZERO, None).expect("open succeeds");
 
         let mut buf = [0u8; 16];
         let err = source
             .read(&mut buf)
-            .expect_err("非ネットワークエラーは即座に失敗する");
+            .expect_err("a non-network error fails immediately");
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(opens.get(), 1);
         assert!(source.failure().take().is_some());
@@ -916,15 +966,17 @@ mod tests {
         let opens = script.opens.clone();
 
         let mut source =
-            ArchiveSource::with_opener(script, Duration::ZERO, None).expect("open は成功する");
+            ArchiveSource::with_opener(script, Duration::ZERO, None).expect("open succeeds");
 
         let pos = source
             .seek(SeekFrom::Start(100))
-            .expect("再開して seek できる");
+            .expect("resumes and can seek");
         assert_eq!(pos, 100);
 
         let mut buf = [0u8; 32];
-        let n = source.read(&mut buf).expect("seek 後の位置から読める");
+        let n = source
+            .read(&mut buf)
+            .expect("reads from the position after the seek");
         assert_eq!(&buf[..n], &data[100..100 + n]);
         assert_eq!(opens.get(), 2);
     }
@@ -940,21 +992,23 @@ mod tests {
         let token = AtomicBool::new(true);
 
         let mut source = ArchiveSource::with_opener(script, Duration::ZERO, Some(&token))
-            .expect("open は成功する");
+            .expect("open succeeds");
 
         let mut buf = [0u8; 16];
         let err = source
             .read(&mut buf)
-            .expect_err("キャンセル済みなら待たずに失敗する");
+            .expect_err("if already canceled, fails without waiting");
         assert_eq!(err.raw_os_error(), Some(ERROR_UNEXP_NET_ERR.0 as i32));
         assert_eq!(opens.get(), 1);
         assert!(source.failure().take().is_some());
     }
 
-    /// **待っている途中で止められたら、待ち切らずに返す**（#2090）。待ちが 1 回の `sleep` だと
-    /// トークンが立ってから `pause` ぶん（本番 1 秒）止まらない。pause を 2 秒にして 50 ms 後に
-    /// 別スレッドからトークンを立て、pause を待ち切る前に元エラーで返ることを固定する（刻み待ちが無ければ
-    /// 2 秒待ってから開き直しに進み、`opens` が 2 になる）。
+    /// **If stopped partway through the wait, it returns without waiting it out** (#2090). If
+    /// the wait is a single `sleep`, it does not stop for `pause` (1 second in production) after
+    /// the token is set. This sets pause to 2 seconds, sets the token from another thread after
+    /// 50 ms, and pins that it returns with the original error before the pause is waited out
+    /// (without the sliced wait, it would wait 2 seconds and then proceed to the reopen, and
+    /// `opens` would be 2).
     #[test]
     fn a_cancel_during_the_pause_ends_the_wait_early() {
         use std::sync::Arc;
@@ -966,7 +1020,7 @@ mod tests {
         let token = Arc::new(AtomicBool::new(false));
 
         let mut source = ArchiveSource::with_opener(script, Duration::from_secs(2), Some(&*token))
-            .expect("open は成功する");
+            .expect("open succeeds");
 
         let setter = {
             let token = Arc::clone(&token);
@@ -979,24 +1033,26 @@ mod tests {
         let mut buf = [0u8; 16];
         let err = source
             .read(&mut buf)
-            .expect_err("待っている途中で止められたら失敗で返る");
+            .expect_err("if stopped partway through the wait, it returns a failure");
         let elapsed = started.elapsed();
         setter.join().unwrap();
 
         assert_eq!(err.raw_os_error(), Some(ERROR_UNEXP_NET_ERR.0 as i32));
         assert!(
             elapsed < Duration::from_secs(2),
-            "待ち切ってから返っている: {elapsed:?}"
+            "it returned only after waiting it out: {elapsed:?}"
         );
-        assert_eq!(opens.get(), 1, "止められた後に開き直している");
+        assert_eq!(opens.get(), 1, "it reopened after being stopped");
         assert!(source.failure().take().is_some());
     }
 
-    /// **最後のスライスの途中で立ったトークンも待ち切りに負けない**（PR#2105 レビュー P2）。
-    /// 期限を先に見る形だと、最後の `sleep` 中に立ったトークンは次の周回で「残り 0」に
-    /// 先を越されて `true`（待ち切った）になり、止められた後に開き直しが 1 回走る。`sleep` を
-    /// 差し替えて最後のスライス（残りが [`PAUSE_SLICE`] 未満の回）でトークンを立て、`false` で
-    /// 返ることを固定する。時計は進めないので実時間に依存しない。
+    /// **A token set partway through the last slice does not lose to "waited out" either**
+    /// (PR#2105 review P2). In the form that looks at the deadline first, a token set during the
+    /// last `sleep` is beaten to it by "0 remaining" on the next round and becomes `true`
+    /// (waited out), and a reopen runs once after being stopped. This swaps `sleep`, sets the
+    /// token on the last slice (the round where the remainder is less than [`PAUSE_SLICE`]), and
+    /// pins that it returns `false`. The clock is not advanced, so it does not depend on real
+    /// time.
     #[test]
     fn a_cancel_during_the_last_slice_still_stops_the_wait() {
         let token = AtomicBool::new(false);
@@ -1010,15 +1066,15 @@ mod tests {
         assert_eq!(
             slept,
             vec![PAUSE_SLICE, PAUSE_SLICE, Duration::from_millis(20)],
-            "刻みが 50 / 50 / 20 になっていない"
+            "the slices are not 50 / 50 / 20"
         );
         assert!(
             stopped,
-            "最後のスライス中のキャンセルが待ち切りに負けている"
+            "a cancel during the last slice loses to waiting it out"
         );
     }
 
-    /// 対照: 立たなければ待ち切って `true`。
+    /// Control: if it is not set, it waits out and returns `true`.
     #[test]
     fn the_pause_completes_when_not_cancelled() {
         let token = AtomicBool::new(false);
@@ -1031,41 +1087,46 @@ mod tests {
         assert_eq!(calls, 3);
     }
 
-    /// **開き直しの `seek` が落ちたら、`op` ではなく開き直しをやり直す**（#2074 セルフレビュー
-    /// high）。開けたが `seek` が落ちた状態は先頭を指す新しいハンドルで、そこへ `read` を
-    /// 掛けると**エラーも出さずに先頭からのバイト列が続きとして流れる**。バイト列の一致で
-    /// 固定する——長さだけでは捕まらない。
+    /// **If the `seek` of a reopen fails, the reopen is redone, not `op`** (#2074 self-review
+    /// high). The state where it opened but the `seek` failed is a new handle pointing at the
+    /// start, and applying a `read` to it makes **the bytes from the start flow on as the
+    /// continuation without any error**. This pins it by byte equality — the length alone does
+    /// not catch it.
     #[test]
     fn a_failed_seek_during_reopen_reopens_again_instead_of_reading_from_the_start() {
         let data = pseudo_random_bytes(100 * 1024);
         let script = Script::new(data.clone());
         script.schedule_read_failure(24 * 1024, ERROR_UNEXP_NET_ERR.0 as i32);
-        // 開き直した直後の `seek(Start(24 KiB))` を落とす（新しいハンドルは位置 0 なので
-        // `at_or_after: 0` がそれに当たる）。
+        // Fail the `seek(Start(24 KiB))` right after the reopen (a new handle is at position 0,
+        // so `at_or_after: 0` hits it).
         script.schedule_seek_failure(0, ERROR_UNEXP_NET_ERR.0 as i32);
         let opens = script.opens.clone();
 
         let mut source =
-            ArchiveSource::with_opener(script, Duration::ZERO, None).expect("open は成功する");
+            ArchiveSource::with_opener(script, Duration::ZERO, None).expect("open succeeds");
 
         let mut out = Vec::with_capacity(data.len());
         let mut buf = [0u8; 8 * 1024];
         loop {
             let n = source
                 .read(&mut buf)
-                .expect("開き直しをやり直して読み切れる");
+                .expect("redoes the reopen and reads to the end");
             if n == 0 {
                 break;
             }
             out.extend_from_slice(&buf[..n]);
         }
 
-        assert_eq!(out, data, "先頭からのバイト列が続きとして流れている");
-        assert_eq!(opens.get(), 3, "seek が落ちた開き直しをやり直していない");
+        assert_eq!(
+            out, data,
+            "the bytes from the start flowed on as the continuation"
+        );
+        assert_eq!(opens.get(), 3, "did not redo the reopen whose seek failed");
         assert!(source.failure().take().is_none());
     }
 
-    /// 開き直しの `open` 自体が一過性に落ちても、回数の範囲で開き直しをやり直す。
+    /// Even if the `open` of a reopen itself fails transiently, the reopen is redone within the
+    /// count.
     #[test]
     fn a_failed_open_during_reopen_is_retried_within_the_limit() {
         let data = pseudo_random_bytes(100 * 1024);
@@ -1075,8 +1136,8 @@ mod tests {
         let open_failures = script.open_failures.clone();
 
         let mut source =
-            ArchiveSource::with_opener(script, Duration::ZERO, None).expect("open は成功する");
-        // 初回の open は通し、**開き直し**だけを 1 回落とす。
+            ArchiveSource::with_opener(script, Duration::ZERO, None).expect("open succeeds");
+        // Let the first open through, and fail only **the reopen**, once.
         open_failures.set(1);
 
         let mut out = Vec::with_capacity(data.len());
@@ -1084,7 +1145,7 @@ mod tests {
         loop {
             let n = source
                 .read(&mut buf)
-                .expect("開き直しをやり直して読み切れる");
+                .expect("redoes the reopen and reads to the end");
             if n == 0 {
                 break;
             }
@@ -1092,12 +1153,13 @@ mod tests {
         }
 
         assert_eq!(out, data);
-        // 初回 + 落ちた開き直し + 通った開き直し。
+        // The first open + the failed reopen + the reopen that went through.
         assert_eq!(opens.get(), 3);
         assert!(source.failure().take().is_none());
     }
 
-    /// 開き直しの失敗も回数を消費する——`open` が落ち続ければ 3 回で諦め、最後の失敗を記録する。
+    /// A reopen failure also consumes a count — if `open` keeps failing it gives up after 3 and
+    /// records the last failure.
     #[test]
     fn repeated_open_failures_during_reopen_count_toward_the_limit() {
         let data = pseudo_random_bytes(1024);
@@ -1107,21 +1169,24 @@ mod tests {
         let open_failures = script.open_failures.clone();
 
         let mut source =
-            ArchiveSource::with_opener(script, Duration::ZERO, None).expect("open は成功する");
+            ArchiveSource::with_opener(script, Duration::ZERO, None).expect("open succeeds");
         open_failures.set(10);
 
         let mut buf = [0u8; 16];
-        let err = source.read(&mut buf).expect_err("開き直せないまま諦める");
+        let err = source
+            .read(&mut buf)
+            .expect_err("gives up without being able to reopen");
         assert_eq!(err.raw_os_error(), Some(ERROR_UNEXP_NET_ERR.0 as i32));
-        // 初回 + 落ちた開き直し 3 回。
+        // The first open + 3 failed reopens.
         assert_eq!(opens.get(), 4);
         assert!(source.failure().take().is_some());
     }
 
-    /// **開き直した先が別ファイルなら、再開せずに中断する**（#2102 / PR#2101 レビュー P2）。
-    /// 途中まで A を読んだ後に 59 が起き、再試行までにパスが**同じ長さの** B へ置き換わる形。
-    /// 照合が無ければ B を開いて同じ位置へ seek し、A の prefix + B の suffix が申告どおりの
-    /// 長さで `Ok` のまま流れる。バイト列でなく**失敗すること**で固定する。
+    /// **If the reopened file is a different file, it aborts without resuming** (#2102 /
+    /// PR#2101 review P2). The shape is: 59 occurs after reading part of A, and the path is
+    /// replaced by a B of the **same length** before the retry. Without the check, it would open
+    /// B and seek to the same position, and the prefix of A + the suffix of B would flow on as
+    /// `Ok` at the declared length. This pins it by **the failure**, not by the bytes.
     #[test]
     fn a_reopen_onto_a_different_file_is_refused_instead_of_resumed() {
         let original = pseudo_random_bytes(100 * 1024);
@@ -1129,7 +1194,7 @@ mod tests {
         assert_eq!(
             original.len(),
             replacement.len(),
-            "同じ長さで差し替える前提"
+            "premise: replaced with the same length"
         );
         let script = Script::new(original.clone());
         script.schedule_read_failure(24 * 1024, ERROR_UNEXP_NET_ERR.0 as i32);
@@ -1137,15 +1202,16 @@ mod tests {
         let replacer = script.replacer();
 
         let mut source =
-            ArchiveSource::with_opener(script, Duration::ZERO, None).expect("open は成功する");
-        // 開いた後・再試行の前に、パスの中身を別ファイルへ置き換える。
+            ArchiveSource::with_opener(script, Duration::ZERO, None).expect("open succeeds");
+        // After opening and before the retry, replace the contents of the path with a different
+        // file.
         replacer.replace(replacement);
 
         let mut out = Vec::with_capacity(original.len());
         let mut buf = [0u8; 8 * 1024];
         let err = loop {
             match source.read(&mut buf) {
-                Ok(0) => panic!("別ファイルへの再開が Ok のまま読み切れてしまった"),
+                Ok(0) => panic!("a resume onto a different file read to the end as Ok"),
                 Ok(n) => out.extend_from_slice(&buf[..n]),
                 Err(e) => break e,
             }
@@ -1154,27 +1220,28 @@ mod tests {
         assert_eq!(
             err.raw_os_error(),
             None,
-            "同一性の不一致は OS エラーではない（再試行の対象に見えてはいけない）: {err}"
+            "an identity mismatch is not an OS error (it must not look like a retry target): {err}"
         );
         assert!(
             err.to_string().contains("file replaced during retry"),
-            "文言に理由が無い: {err}"
+            "the message has no reason: {err}"
         );
-        assert_eq!(opens.get(), 2, "不一致の後にさらに開き直している");
+        assert_eq!(opens.get(), 2, "it reopened again after the mismatch");
         assert_eq!(
             out,
             &original[..24 * 1024],
-            "落ちる前に読めた分は A の prefix のまま"
+            "what was read before the failure stays the prefix of A"
         );
         let recorded = source
             .failure()
             .take()
-            .expect("読み口の失敗として記録されている（復号器側の分類に落ちてはいけない）");
+            .expect("recorded as a reader failure (must not fall to the decoder classification)");
         assert!(recorded.to_string().contains("file replaced during retry"));
     }
 
-    /// 同一性を出さない FS（初回から `None`）では照合せず、今までどおり再開する。
-    /// 「取れない」を「不一致」と読むと、そういう FS 上の書庫は瞬断のたびに失敗する。
+    /// On an FS that yields no identity (`None` from the first), no check is made and it resumes
+    /// as before. If "cannot be obtained" were read as "mismatch", an archive on such an FS would
+    /// fail at every momentary drop.
     #[test]
     fn a_source_without_identity_still_resumes() {
         let data = pseudo_random_bytes(100 * 1024);
@@ -1184,24 +1251,25 @@ mod tests {
         let opens = script.opens.clone();
 
         let mut source =
-            ArchiveSource::with_opener(script, Duration::ZERO, None).expect("open は成功する");
+            ArchiveSource::with_opener(script, Duration::ZERO, None).expect("open succeeds");
         assert!(
             source.identity.is_none(),
-            "前提: 初回の同一性が取れていない"
+            "premise: the first identity was not obtained"
         );
 
         let mut out = Vec::with_capacity(data.len());
         source
             .read_to_end(&mut out)
-            .expect("同一性が無くても再開して読み切れる");
+            .expect("resumes and reads to the end even without an identity");
         assert_eq!(out, data);
         assert_eq!(opens.get(), 2);
         assert!(source.failure().take().is_none());
     }
 
-    /// 初回は取れた同一性が開き直しで取れなくなっても（`Some → None`）、不一致とは読まずに
-    /// 再開する。同じパス＝同じボリュームなので別ファイルの証拠にはならず、ここを中断に倒すと
-    /// 置き換えられていない書庫の再開まで潰す。
+    /// Even if an identity obtained the first time can no longer be obtained on the reopen
+    /// (`Some → None`), it is not read as a mismatch and it resumes. The same path = the same
+    /// volume, so it is not evidence of a different file, and falling to an abort here would
+    /// also kill the resume of an archive that was not replaced.
     #[test]
     fn an_identity_that_becomes_unavailable_on_reopen_does_not_abort() {
         let data = pseudo_random_bytes(100 * 1024);
@@ -1211,26 +1279,31 @@ mod tests {
         let hidden = script.identity_hidden.clone();
 
         let mut source =
-            ArchiveSource::with_opener(script, Duration::ZERO, None).expect("open は成功する");
-        assert!(source.identity.is_some(), "前提: 初回の同一性は取れている");
-        // 開いた後・再試行の前に、同一性が取れなくなる。
+            ArchiveSource::with_opener(script, Duration::ZERO, None).expect("open succeeds");
+        assert!(
+            source.identity.is_some(),
+            "premise: the first identity was obtained"
+        );
+        // After opening and before the retry, the identity can no longer be obtained.
         hidden.set(true);
 
         let mut out = Vec::with_capacity(data.len());
         source
             .read_to_end(&mut out)
-            .expect("取れなくなった同一性は不一致ではない");
+            .expect("an identity that can no longer be obtained is not a mismatch");
         assert_eq!(out, data);
         assert_eq!(opens.get(), 2);
         assert!(source.failure().take().is_none());
     }
 
-    /// [`SourceFileId`] は**パスでなくファイルオブジェクト**の同一性。開いたまま rename で
-    /// 退かして同名・同長で書き直すと、同じパスを開き直した同一性は初回と**違い**、退かした先の
-    /// 元ファイルを開いた同一性は初回と**同じ**。Win32 の配線が間違っていればどちらかが落ちる。
-    /// 本番の `of`（ローカル NTFS では `FileIdInfo` の 128-bit）と、`FileIdInfo` を返さない FS の
-    /// ための legacy（64-bit index）の両方で測る——legacy は NTFS では直接呼ばれないので、
-    /// ここで呼ばないと配線が測れない。
+    /// [`SourceFileId`] is the identity of the **file object, not the path**. If the file is
+    /// moved away by a rename while open and rewritten with the same name and length, the
+    /// identity from reopening the same path **differs** from the first, and the identity from
+    /// opening the original file at its new location is the **same** as the first. If the Win32
+    /// wiring is wrong, one of them fails. It measures both the production `of` (the 128-bit
+    /// `FileIdInfo` on local NTFS) and the legacy (64-bit index) for an FS that does not return
+    /// `FileIdInfo` — legacy is not called directly on NTFS, so the wiring cannot be measured
+    /// unless it is called here.
     #[test]
     fn file_identity_distinguishes_a_replaced_file_from_the_original() {
         type Acquire = fn(&File) -> io::Result<Option<SourceFileId>>;
@@ -1246,12 +1319,12 @@ mod tests {
             let first = File::open(&path).unwrap();
             let first_identity = acquire(&first)
                 .expect("GetFileInformationByHandle(Ex)")
-                .expect("ローカル NTFS は同一性を返す");
+                .expect("local NTFS returns an identity");
             let expected_kind = match label {
                 "of" => SourceFileIdKind::Extended,
                 _ => SourceFileIdKind::Legacy,
             };
-            assert_eq!(first_identity.kind, expected_kind, "{label}: 採った API");
+            assert_eq!(first_identity.kind, expected_kind, "{label}: the API used");
 
             let moved = dir.path().join("moved-away.bin");
             std::fs::rename(&path, &moved).unwrap();
@@ -1259,31 +1332,32 @@ mod tests {
             assert_eq!(
                 std::fs::metadata(&path).unwrap().len(),
                 b"original content".len() as u64,
-                "同じ長さで置き換える前提"
+                "premise: replaced with the same length"
             );
 
             let reopened = File::open(&path).unwrap();
             let reopened_identity = acquire(&reopened).unwrap().unwrap();
             assert_ne!(
                 reopened_identity, first_identity,
-                "{label}: 同名の別ファイルが同じ同一性になっている"
+                "{label}: a different file of the same name got the same identity"
             );
 
             let original_again = File::open(&moved).unwrap();
             let original_identity = acquire(&original_again).unwrap().unwrap();
             assert_eq!(
                 original_identity, first_identity,
-                "{label}: 退かした元ファイルの同一性が変わっている"
+                "{label}: the identity of the original file moved away changed"
             );
-            // 開いたままのハンドル自身も変わらない。
+            // The still-open handle itself does not change either.
             assert_eq!(acquire(&first).unwrap().unwrap(), first_identity);
         }
     }
 
-    /// **`FileIdInfo` が成功して file ID が全ゼロなら legacy へ落ちる**（PR#2103 レビュー P2）。
-    /// MS-FSCC は 128-bit を持たない FS に「失敗させず `FileId` を 0 で返す」ことを許すので、
-    /// volume serial だけ非ゼロの値を有効扱いすると同じボリューム上の全ファイルが同一値になり、
-    /// 置換を見逃す。実 FS ではこの応答を作れないので、決定関数へ構成した値を直接渡す。
+    /// **If `FileIdInfo` succeeds with an all-zero file ID, it falls to legacy** (PR#2103 review
+    /// P2). MS-FSCC allows an FS without a 128-bit ID to "not fail and return `FileId` as 0", so
+    /// treating a value with only a nonzero volume serial as valid would make every file on the
+    /// same volume the same value and miss a replacement. A real FS cannot produce this
+    /// response, so a constructed value is passed directly to the deciding function.
     #[test]
     fn a_zero_extended_file_id_falls_back_to_the_legacy_index() {
         let id = |kind, volume_serial: u64, low: u64| SourceFileId {
@@ -1299,47 +1373,49 @@ mod tests {
         let extended_zero = id(SourceFileIdKind::Extended, 0x1234, 0);
         let legacy_ok = id(SourceFileIdKind::Legacy, 0x1234, 0x42);
         let legacy_zero = id(SourceFileIdKind::Legacy, 0x1234, 0);
-        let unreachable = || panic!("Extended が有効なら legacy を呼ばない");
+        let unreachable = || panic!("legacy is not called when Extended is valid");
 
-        // 有効な 128-bit はそのまま。
+        // A valid 128-bit one is used as it is.
         assert_eq!(
             SourceFileId::resolve(Ok(extended_ok), unreachable).unwrap(),
             Some(extended_ok)
         );
-        // 成功 + ゼロ ID + 非ゼロ volume → legacy。
+        // Success + zero ID + nonzero volume → legacy.
         assert_eq!(
             SourceFileId::resolve(Ok(extended_zero), || Ok(legacy_ok)).unwrap(),
             Some(legacy_ok),
-            "volume serial だけ非ゼロの Extended を有効扱いしている"
+            "an Extended with only a nonzero volume serial is treated as valid"
         );
-        // 情報クラス非対応（Samba の 87）→ legacy。
+        // Information class not supported (Samba's 87) → legacy.
         assert_eq!(
             SourceFileId::resolve(Err(io::Error::from_raw_os_error(87)), || Ok(legacy_ok)).unwrap(),
             Some(legacy_ok)
         );
-        // **一過性のネットワークエラー（59）は legacy へ落とさずそのまま返す**（PR#2103 レビュー
-        // P2）。落とすと初回 Extended / 開き直し Legacy の形違いで照合が素通りする。
+        // **A transient network error (59) is returned as it is, without falling to legacy**
+        // (PR#2103 review P2). If it fell through, the check would be passed by the shape
+        // difference of first Extended / reopen Legacy.
         let err = SourceFileId::resolve(
             Err(io::Error::from_raw_os_error(ERROR_UNEXP_NET_ERR.0 as i32)),
-            || panic!("一過性の失敗で legacy へ落ちている"),
+            || panic!("fell to legacy on a transient failure"),
         )
         .unwrap_err();
         assert_eq!(err.raw_os_error(), Some(ERROR_UNEXP_NET_ERR.0 as i32));
-        // legacy もゼロ index → この FS は同一性を出さない。
+        // legacy's index is also zero → this FS yields no identity.
         assert_eq!(
             SourceFileId::resolve(Ok(extended_zero), || Ok(legacy_zero)).unwrap(),
             None
         );
-        // legacy が失敗 → その失敗。
+        // legacy fails → that failure.
         let err =
             SourceFileId::resolve(Ok(extended_zero), || Err(io::Error::from_raw_os_error(87)))
                 .unwrap_err();
         assert_eq!(err.raw_os_error(), Some(87));
     }
 
-    /// 採った API の形が初回と違う 2 値（`Extended` と `Legacy`）は比べない——volume serial
-    /// の幅が違うので同じボリュームでも別の値になり、不一致は別ファイルの証拠にならない。
-    /// 取れなくなった形（`Some → None`）と同じく warn して再開する。
+    /// Two values whose API shape differs from the first (`Extended` and `Legacy`) are not
+    /// compared — the width of the volume serial differs, so they are different values even on
+    /// the same volume, and a mismatch is not evidence of a different file. As with the form
+    /// that can no longer be obtained (`Some → None`), it warns and resumes.
     #[test]
     fn an_identity_of_a_different_kind_on_reopen_is_not_compared() {
         let data = pseudo_random_bytes(100 * 1024);
@@ -1350,27 +1426,29 @@ mod tests {
         let replacer = script.replacer();
 
         let mut source =
-            ArchiveSource::with_opener(script, Duration::ZERO, None).expect("open は成功する");
+            ArchiveSource::with_opener(script, Duration::ZERO, None).expect("open succeeds");
         assert_eq!(
             source.identity.map(|id| id.kind),
             Some(SourceFileIdKind::Extended),
-            "前提: 初回は Extended"
+            "premise: Extended the first time"
         );
-        // 同一性の値も進めておく——形が同じなら不一致で中断する値。形が違うので比べない。
+        // Advance the identity value too — with the same shape it would be a mismatch and abort.
+        // The shapes differ, so they are not compared.
         replacer.replace(data.clone());
         legacy.set(true);
 
         let mut out = Vec::with_capacity(data.len());
         source
             .read_to_end(&mut out)
-            .expect("形の違う同一性は不一致ではない");
+            .expect("an identity of a different shape is not a mismatch");
         assert_eq!(out, data);
         assert_eq!(opens.get(), 2);
         assert!(source.failure().take().is_none());
     }
 
-    /// `schedule_read_failure_on_call` は通算の呼び出し回数で落とす（#2088 の iso / udf の
-    /// テストが使う手）。位置の予定と違い、同じ位置へ戻らない読み取りでも狙える。
+    /// `schedule_read_failure_on_call` fails by the overall call count (the means used by the
+    /// iso / udf tests of #2088). Unlike a position-based schedule, it can aim at reads that do
+    /// not return to the same position.
     #[test]
     fn a_read_failure_scheduled_by_call_count_hits_that_read_and_is_retried() {
         let data = pseudo_random_bytes(64);
@@ -1382,26 +1460,33 @@ mod tests {
             .schedule_read_failure_on_call(2, ERROR_UNEXP_NET_ERR.0 as i32);
 
         let mut source =
-            ArchiveSource::with_opener(script, Duration::ZERO, None).expect("open は成功する");
+            ArchiveSource::with_opener(script, Duration::ZERO, None).expect("open succeeds");
 
         let mut buf = [0u8; 16];
-        source.read_exact(&mut buf).expect("1 回目は通る");
+        source
+            .read_exact(&mut buf)
+            .expect("the 1st call goes through");
         assert_eq!(&buf, &data[..16]);
         assert_eq!(reads.get(), 1);
         source
             .read_exact(&mut buf)
-            .expect("2 回目は落ちるが再開して読める");
-        assert_eq!(&buf, &data[16..32], "再開後に同じ位置から続いていない");
+            .expect("the 2nd call fails but resumes and reads");
+        assert_eq!(
+            &buf,
+            &data[16..32],
+            "did not continue from the same position after the resume"
+        );
         assert_eq!(opens.get(), 2);
         assert_eq!(
             reads.get(),
             3,
-            "落ちた 2 回目と再開後の 3 回目を数えていない"
+            "did not count the failed 2nd call and the 3rd call after the resume"
         );
     }
 
-    /// `failure_or_io` は記録があれば出所を読み口に倒し、無ければ `classify` に委ねる。
-    /// `io_or_recorded` も同じ規則で、成功はそのまま通す。
+    /// `failure_or_io` falls to the reader as the source if there is a record, and defers to
+    /// `classify` if not. `io_or_recorded` follows the same rule and passes a success through
+    /// as it is.
     #[test]
     fn failure_or_io_prefers_the_recorded_source_failure() {
         let failure = SourceFailure::new();
@@ -1416,13 +1501,16 @@ mod tests {
         });
         assert!(
             matches!(&recorded, AppError::Io(e) if e.raw_os_error() == Some(ERROR_UNEXP_NET_ERR.0 as i32)),
-            "記録があるのに復号器側の分類に落ちた: {recorded:?}"
+            "fell to the decoder's classification despite a record: {recorded:?}"
         );
-        assert!(failure.take().is_none(), "take で消費されていない");
+        assert!(failure.take().is_none(), "not consumed by take");
 
         failure.record(&io::Error::from_raw_os_error(ERROR_UNEXP_NET_ERR.0 as i32));
         assert_eq!(io_or_recorded(&failure, Ok(1)).unwrap(), 1);
-        assert!(failure.take().is_some(), "成功で記録を消費してはいけない");
+        assert!(
+            failure.take().is_some(),
+            "a success must not consume the record"
+        );
 
         failure.record(&io::Error::from_raw_os_error(ERROR_UNEXP_NET_ERR.0 as i32));
         let wrapped = io_or_recorded::<()>(
@@ -1432,14 +1520,15 @@ mod tests {
         .unwrap_err();
         assert!(
             matches!(&wrapped, AppError::Io(e) if e.raw_os_error() == Some(ERROR_UNEXP_NET_ERR.0 as i32)),
-            "包み直された失敗のまま返した: {wrapped:?}"
+            "returned the re-wrapped failure as it is: {wrapped:?}"
         );
     }
 
-    /// **`metadata()` は開いたハンドルのもので、パスの現在の中身ではない**（#2089 / PR#2101）。
-    /// 開いた後にパスを別の長さのファイルへ原子的に置き換えても（rename で退かして新しく
-    /// 書く＝temp+rename の保存と同じ形）、`metadata().len()` と `read` の本文は開いたときの
-    /// ファイルのままで揃っている。`fs::metadata(path)` を使うとここで新しい長さが返る。
+    /// **`metadata()` belongs to the open handle, not to the current contents of the path**
+    /// (#2089 / PR#2101). Even if the path is atomically replaced by a file of a different
+    /// length after opening (moved away by a rename and written anew = the same shape as a
+    /// temp+rename save), `metadata().len()` and the body of `read` stay aligned with the file
+    /// as it was when opened. With `fs::metadata(path)`, the new length would be returned here.
     #[test]
     fn metadata_comes_from_the_open_handle_not_from_the_path() {
         let dir = tempfile::tempdir().unwrap();
@@ -1448,13 +1537,13 @@ mod tests {
 
         let mut source = ArchiveSource::open(&path, None).expect("open");
 
-        // 開いたまま退かして、同じ名前で別の長さのファイルを置く。
+        // Move it away while open, and put a file of a different length under the same name.
         std::fs::rename(&path, dir.path().join("moved-away.bin")).unwrap();
         std::fs::write(&path, b"new").unwrap();
         assert_eq!(
             std::fs::metadata(&path).unwrap().len(),
             3,
-            "パス側は置き換わっている"
+            "the path side has been replaced"
         );
 
         let meta = source.metadata().expect("handle metadata");
@@ -1473,7 +1562,7 @@ mod tests {
         ] {
             assert!(
                 is_transient_network_error(&io::Error::from_raw_os_error(code)),
-                "code {code} は一過性ネットワークエラーとして扱われるべき"
+                "code {code} should be treated as a transient network error"
             );
         }
 
@@ -1481,12 +1570,12 @@ mod tests {
         for code in [ERROR_ACCESS_DENIED.0 as i32, ERROR_FILE_NOT_FOUND.0 as i32] {
             assert!(
                 !is_transient_network_error(&io::Error::from_raw_os_error(code)),
-                "code {code} は一過性ネットワークエラーとして扱われないべき"
+                "code {code} should not be treated as a transient network error"
             );
         }
 
         assert!(!is_transient_network_error(&io::Error::other(
-            "raw os error のない失敗",
+            "a failure without a raw os error",
         )));
     }
 }

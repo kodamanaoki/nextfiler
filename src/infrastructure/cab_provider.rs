@@ -17,9 +17,9 @@ fn normalize_cab_path(path: &str) -> String {
     path.replace('\\', "/").trim_end_matches('/').to_string()
 }
 
-/// CFFILE の date/time フィールドは MS-DOS 形式で、タイムゾーン情報を持たない現地時刻。
-/// `cab` クレートの `datetime_from_bits` はビット列を `PrimitiveDateTime` に組み直すだけなので、
-/// ここで現地時刻として解釈する（#1154）。
+/// The date/time fields of CFFILE are in MS-DOS format, i.e. local time that carries no time zone
+/// information. The `cab` crate's `datetime_from_bits` only reassembles the bit string into a
+/// `PrimitiveDateTime`, so it is interpreted as local time here (#1154).
 fn cab_datetime_to_system_time(dt: Option<time::PrimitiveDateTime>) -> Option<SystemTime> {
     let primitive = dt?;
     dos_time::dos_ymd_hms_to_system_time(
@@ -32,16 +32,17 @@ fn cab_datetime_to_system_time(dt: Option<time::PrimitiveDateTime>) -> Option<Sy
     )
 }
 
-/// CAB バイナリから生のファイル名バイト列と UTF フラグを直接読み取る。
+/// Reads the raw file name byte strings and the UTF flag directly from the CAB binary.
 ///
-/// cab クレートは `_A_NAME_IS_UTF` フラグを無視して常に `from_utf8_lossy` でデコードするため、
-/// OEM コードページ (Shift-JIS) のファイル名が文字化けする。
-/// この関数は raw バイトを保持したまま返し、呼び出し側が正しいデコードを行う。
+/// The cab crate ignores the `_A_NAME_IS_UTF` flag and always decodes with `from_utf8_lossy`, so
+/// file names in the OEM code page (Shift-JIS) become garbled.
+/// This function returns the raw bytes as they are, and the caller does the correct decoding.
 ///
-/// `f` は開いた直後の読み口（位置 0）。読み終えた位置は先頭へ戻さない——呼び出し側
-/// （[`open_cabinet_with`]）が `Cabinet::new` へ渡す前に戻す。
+/// `f` is the reader just after opening (position 0). The position after reading is not rewound
+/// to the start — the caller ([`open_cabinet_with`]) rewinds it before passing it to
+/// `Cabinet::new`.
 fn read_raw_file_names(f: &mut (impl Read + Seek)) -> Result<Vec<(Vec<u8>, bool)>, AppError> {
-    // CFHEADER 署名検証
+    // Verify the CFHEADER signature
     let mut sig = [0u8; 4];
     f.read_exact(&mut sig).map_err(AppError::Io)?;
     if &sig != b"MSCF" {
@@ -50,33 +51,33 @@ fn read_raw_file_names(f: &mut (impl Read + Seek)) -> Result<Vec<(Vec<u8>, bool)
         ));
     }
 
-    // coffFiles (offset 16): 最初の CFFILE エントリへのオフセット
+    // coffFiles (offset 16): the offset of the first CFFILE entry
     f.seek(SeekFrom::Start(16)).map_err(AppError::Io)?;
     let mut buf4 = [0u8; 4];
     f.read_exact(&mut buf4).map_err(AppError::Io)?;
     let coff_files = u32::from_le_bytes(buf4) as u64;
 
-    // cFiles (offset 28): ファイルエントリ総数
+    // cFiles (offset 28): the total number of file entries
     f.seek(SeekFrom::Start(28)).map_err(AppError::Io)?;
     let mut buf2 = [0u8; 2];
     f.read_exact(&mut buf2).map_err(AppError::Io)?;
     let c_files = u16::from_le_bytes(buf2) as usize;
 
-    // CFFILE セクションへシーク
+    // Seek to the CFFILE section
     f.seek(SeekFrom::Start(coff_files)).map_err(AppError::Io)?;
 
     let mut results = Vec::with_capacity(c_files);
     for _ in 0..c_files {
-        // cbFile(4) + uoffFolderStart(4) + iFolder(2) + date(2) + time(2) = 14バイトをスキップ
+        // Skip 14 bytes: cbFile(4) + uoffFolderStart(4) + iFolder(2) + date(2) + time(2)
         let mut skip = [0u8; 14];
         f.read_exact(&mut skip).map_err(AppError::Io)?;
 
-        // attribs (2バイト): ビット 0x80 = ATTR_NAME_IS_UTF
+        // attribs (2 bytes): bit 0x80 = ATTR_NAME_IS_UTF
         f.read_exact(&mut buf2).map_err(AppError::Io)?;
         let attribs = u16::from_le_bytes(buf2);
         let is_utf8 = (attribs & 0x80) != 0;
 
-        // szName: null 終端のファイル名バイト列
+        // szName: the null-terminated file name byte string
         let mut name_bytes = Vec::new();
         let mut b = [0u8; 1];
         loop {
@@ -93,7 +94,7 @@ fn read_raw_file_names(f: &mut (impl Read + Seek)) -> Result<Vec<(Vec<u8>, bool)
     Ok(results)
 }
 
-/// ファイル名バイト列をエンコーディングに応じてデコードする。
+/// Decodes a file name byte string according to its encoding.
 fn decode_cab_name(bytes: &[u8], is_utf8: bool) -> String {
     if is_utf8 {
         String::from_utf8_lossy(bytes).to_string()
@@ -102,8 +103,8 @@ fn decode_cab_name(bytes: &[u8], is_utf8: bool) -> String {
     }
 }
 
-/// OEM コードページ (CP_OEMCP) のバイト列を UTF-8 文字列に変換する。
-/// 日本語 Windows では CP932 (Shift-JIS) が OEM コードページとなる。
+/// Converts a byte string in the OEM code page (CP_OEMCP) to a UTF-8 string.
+/// On Japanese Windows, CP932 (Shift-JIS) is the OEM code page.
 fn oem_bytes_to_string(bytes: &[u8]) -> String {
     use windows::Win32::Globalization::{MULTI_BYTE_TO_WIDE_CHAR_FLAGS, MultiByteToWideChar};
 
@@ -114,13 +115,13 @@ fn oem_bytes_to_string(bytes: &[u8]) -> String {
     const CP_OEMCP: u32 = 1;
 
     unsafe {
-        // 第1呼び出し: 必要なワイド文字バッファサイズを取得
+        // First call: get the required wide-character buffer size
         let wide_len = MultiByteToWideChar(CP_OEMCP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0), bytes, None);
         if wide_len <= 0 {
             return String::from_utf8_lossy(bytes).to_string();
         }
 
-        // 第2呼び出し: 実際に変換
+        // Second call: do the actual conversion
         let mut wide_buf = vec![0u16; wide_len as usize];
         MultiByteToWideChar(
             CP_OEMCP,
@@ -133,17 +134,18 @@ fn oem_bytes_to_string(bytes: &[u8]) -> String {
     }
 }
 
-/// 開いた CAB。生のファイル名（[`read_raw_file_names`]）と `cab` クレートの `Cabinet` を
-/// **同じ読み口から** 1 回の open で用意する。
+/// An opened CAB. Prepares the raw file names ([`read_raw_file_names`]) and the `cab` crate's
+/// `Cabinet` **from the same reader** in a single open.
 struct OpenedCabinet<R: Read + Seek> {
     cabinet: cab::Cabinet<R>,
     raw_names: Vec<(Vec<u8>, bool)>,
-    /// 読み口の失敗の記録。`read_file` / 展開の失敗を [`failure_or_io`] へ通すのに要る。
+    /// The record of reader failures. Needed to pass failures of `read_file` / extraction through
+    /// [`failure_or_io`].
     failure: SourceFailure,
 }
 
-/// `archive_path` を [`ArchiveSource`] 経由で開く（#2088）。NAS 上の一過性ネットワークエラーは
-/// `ArchiveSource` が自動的に開き直して再開する。
+/// Opens `archive_path` via [`ArchiveSource`] (#2088). A transient network error on a NAS is
+/// automatically reopened and resumed by `ArchiveSource`.
 fn open_cabinet<'a>(
     archive_path: &Path,
     cancel: Option<&'a AtomicBool>,
@@ -152,11 +154,12 @@ fn open_cabinet<'a>(
     open_cabinet_with(source)
 }
 
-/// 読み口から生のファイル名を読み、先頭へ戻して `Cabinet` を組み立てる。
+/// Reads the raw file names from the reader, rewinds it to the start, and builds the `Cabinet`.
 ///
-/// **読み口の記録は先に見る**（#2088）。`cab::Cabinet::new` はヘッダーを読む途中で読み口が
-/// 再開を使い切ると、その I/O 失敗を `io::Error` のまま返す。それを文字列に潰して
-/// `ArchiveError` へ落とすと、環境側の失敗が「壊れている」に化ける。
+/// **Look at the reader's record first** (#2088). When the reader runs out of resumes in the
+/// middle of reading the header, `cab::Cabinet::new` returns that I/O failure as an `io::Error`.
+/// If it were flattened into a string and dropped into `ArchiveError`, a failure on the
+/// environment's side would turn into "corrupted".
 fn open_cabinet_with<'a, O: SourceOpener>(
     mut source: ArchiveSource<'a, O>,
 ) -> Result<OpenedCabinet<ArchiveSource<'a, O>>, AppError> {
@@ -175,8 +178,8 @@ fn open_cabinet_with<'a, O: SourceOpener>(
     })
 }
 
-/// 開いた CAB の全エントリ（`list_entries` の実体）。読み口を差し替えたテストから呼べるよう、
-/// 開く処理とは分けてある。
+/// All entries of an opened CAB (the body of `list_entries`). It is separate from the opening
+/// step so that tests that swap the reader can call it.
 fn entries_from<R: Read + Seek>(opened: &OpenedCabinet<R>) -> Vec<ArchiveEntry> {
     let OpenedCabinet {
         cabinet, raw_names, ..
@@ -186,7 +189,7 @@ fn entries_from<R: Read + Seek>(opened: &OpenedCabinet<R>) -> Vec<ArchiveEntry> 
 
     for folder in cabinet.folder_entries() {
         for file_entry in folder.file_entries() {
-            // cab クレートの name() は OEM 名を文字化けさせるため、生バイトからデコードする
+            // The cab crate's name() garbles OEM names, so decode from the raw bytes
             let path = raw_names
                 .get(name_idx)
                 .map(|(raw, is_utf8)| normalize_cab_path(&decode_cab_name(raw, *is_utf8)))
@@ -336,7 +339,8 @@ impl ArchiveProvider for CabArchiveProvider {
         read_entry_limited(archive_path, entry_path, u64::MAX, cancel)
     }
 
-    /// ヘッダーの申告サイズは見ずに、展開するバイト数そのものを `limit` で抑える（#1091）。
+    /// Does not look at the size declared in the header; bounds the number of bytes actually
+    /// extracted by `limit` (#1091).
     fn read_entry_bounded(
         &self,
         archive_path: &Path,
@@ -348,7 +352,8 @@ impl ArchiveProvider for CabArchiveProvider {
     }
 }
 
-/// エントリ内容を先頭 `limit` バイトまで読む。`read_entry` / `read_entry_bounded` の実体。
+/// Reads the entry contents up to the first `limit` bytes. The body of `read_entry` /
+/// `read_entry_bounded`.
 fn read_entry_limited(
     archive_path: &Path,
     entry_path: &Path,
@@ -358,8 +363,9 @@ fn read_entry_limited(
     read_entry_from(&mut open_cabinet(archive_path, cancel)?, entry_path, limit)
 }
 
-/// 開いた CAB からエントリ内容を先頭 `limit` バイトまで読む（[`read_entry_limited`] の実体）。
-/// 名前の対応付けと展開を**同じ 1 回の open で**行う（#2088。以前は 3 回開いていた）。
+/// Reads the entry contents from an opened CAB up to the first `limit` bytes (the body of
+/// [`read_entry_limited`]). The name matching and the extraction are done **in the same single
+/// open** (#2088; it used to open three times).
 fn read_entry_from<R: Read + Seek>(
     opened: &mut OpenedCabinet<R>,
     entry_path: &Path,
@@ -372,7 +378,8 @@ fn read_entry_from<R: Read + Seek>(
     } = opened;
     let target_path = normalize_cab_path(&entry_path.to_string_lossy());
 
-    // 正しくデコードした名前から、cab クレートが内部で保持するロッシー変換名を特定する
+    // From the correctly decoded name, identify the lossily converted name the cab crate keeps
+    // internally
     let cab_internal_name = {
         let mut found: Option<String> = None;
         let mut idx = 0;
@@ -393,8 +400,8 @@ fn read_entry_from<R: Read + Seek>(
             AppError::ArchiveError(format!("File not found in archive: {}", target_path).into())
         })?;
 
-        // OEM エンコーディングの lossy 変換後に同じ内部名になるファイルが複数存在すると
-        // read_file は最初のエントリを返し誤読みが起きるため、重複時はエラーにする
+        // If several files end up with the same internal name after the lossy conversion of the
+        // OEM encoding, read_file returns the first entry and misreads, so a duplicate is an error
         let duplicate_count = cabinet
             .folder_entries()
             .flat_map(|f| f.file_entries())
@@ -413,9 +420,9 @@ fn read_entry_from<R: Read + Seek>(
         name
     };
 
-    // **読み口の記録は先に見る**（#2088）。`read_file`（フォルダーデータの位置決め）も
-    // 展開の `read` も読み口を読むので、再開を使い切った失敗が「壊れている」に化けないよう
-    // `failure_or_io` / `io_or_recorded` を通す。
+    // **Look at the reader's record first** (#2088). Both `read_file` (positioning the folder
+    // data) and the `read` of extraction read the reader, so they go through `failure_or_io` /
+    // `io_or_recorded` so that a failure that ran out of resumes does not turn into "corrupted".
     let reader = cabinet
         .read_file(&cab_internal_name)
         .map_err(|e| failure_or_io(failure, e, |e| AppError::ArchiveError(e.to_string().into())))?;
@@ -447,7 +454,7 @@ mod tests {
         assert_eq!(normalize_cab_path("a/b/"), "a/b");
     }
 
-    /// 上限を超えるエントリは先頭 `limit` バイトだけ展開する（#1091）。
+    /// An entry that exceeds the limit is extracted only up to the first `limit` bytes (#1091).
     #[test]
     fn bounded_read_returns_only_the_prefix() {
         use std::io::Write;
@@ -483,10 +490,11 @@ mod tests {
         );
     }
 
-    /// CAB の MS-DOS 日時は現地時刻として解釈する（#1154）。
+    /// The MS-DOS date-time of a CAB is interpreted as local time (#1154).
     ///
-    /// CI は単一タイムゾーンでしか回らないため「UTC で何時か」ではなく、表示側と同じ
-    /// `DateTime<Local>` へ戻したときに**入力と同じ壁時計**になることを検証する。
+    /// CI runs in a single time zone only, so this verifies not "what hour it is in UTC" but that,
+    /// when turned back into `DateTime<Local>` like the display side does, it gives **the same
+    /// wall clock as the input**.
     #[test]
     fn list_entries_reads_dos_timestamp_as_local_wall_clock() {
         use std::io::Write;
@@ -512,10 +520,10 @@ mod tests {
             .expect("list_entries")
             .into_iter()
             .find(|e| e.name == "stamped.txt")
-            .expect("エントリが見つからない");
+            .expect("entry not found");
 
         let local: chrono::DateTime<chrono::Local> =
-            entry.last_modified.expect("更新日時が無い").into();
+            entry.last_modified.expect("no modification time").into();
         assert_eq!(
             local.format("%Y-%m-%d %H:%M:%S").to_string(),
             "2026-07-30 18:45:00"
@@ -529,13 +537,14 @@ mod tests {
         assert!(result.is_err());
     }
 
-    // ── 読み口の記録（#2088）────────────────────────────────────────────────
+    // ── The reader's record (#2088) ─────────────────────────────────────────
 
     use crate::infrastructure::local_filesystem::archive_source::testing::Script;
     use std::time::Duration;
     use windows::Win32::Foundation::ERROR_UNEXP_NET_ERR;
 
-    /// 決定的な擬似乱数列（LCG）。`archive_source::tests::pseudo_random_bytes` と同じ生成式。
+    /// A deterministic pseudo-random sequence (LCG). The same generator formula as
+    /// `archive_source::tests::pseudo_random_bytes`.
     fn pseudo_random_bytes(len: usize) -> Vec<u8> {
         let mut state: u64 = 0x1234_5678_9abc_def0;
         (0..len)
@@ -548,7 +557,7 @@ mod tests {
             .collect()
     }
 
-    /// `name` 1 本（`content`）を MSZIP で収めた CAB のバイト列。
+    /// The byte string of a CAB that holds a single `name` (`content`) compressed with MSZIP.
     fn build_cab(name: &str, content: &[u8]) -> Vec<u8> {
         use std::io::Write;
 
@@ -568,13 +577,14 @@ mod tests {
     fn assert_io_59(err: &AppError) {
         assert!(
             matches!(err, AppError::Io(e) if e.raw_os_error() == Some(ERROR_UNEXP_NET_ERR.0 as i32)),
-            "Io(59) ではなく別の分類で戻った: {err:?}"
+            "came back with a different classification instead of Io(59): {err:?}"
         );
     }
 
-    /// **ヘッダーを読む途中で読み口が再開し切れなければ、「壊れている」ではなく `Io` で返る**
-    /// （#2088）。`cab::Cabinet::new` は `io::Error` を返すが、それを文字列に潰す従来の分類だと
-    /// 環境側の失敗が `ArchiveError` に化ける。
+    /// **If the reader cannot resume in the middle of reading the header, it comes back as `Io`,
+    /// not as "corrupted"** (#2088). `cab::Cabinet::new` returns an `io::Error`, but with the
+    /// previous classification that flattened it into a string, a failure on the environment's
+    /// side turned into `ArchiveError`.
     #[test]
     fn a_source_failure_while_reading_the_header_is_reported_as_io() {
         let script = Script::new(build_cab("a.txt", b"hello"));
@@ -582,34 +592,35 @@ mod tests {
             script.schedule_read_failure(0, ERROR_UNEXP_NET_ERR.0 as i32);
         }
         let source =
-            ArchiveSource::with_opener(script, Duration::ZERO, None).expect("open は成功する");
+            ArchiveSource::with_opener(script, Duration::ZERO, None).expect("open succeeds");
 
         let err = open_cabinet_with(source)
             .map(|_| ())
-            .expect_err("読み口が失敗し続けているのに開けてしまった");
+            .expect_err("it opened even though the reader keeps failing");
         assert_io_59(&err);
     }
 
-    /// 一過性の失敗は開き直して再開し、一覧は普通に出る。`opens == 2` で `ArchiveSource` を
-    /// 通っていることを固定する。
+    /// A transient failure is reopened and resumed, and the listing comes out normally.
+    /// `opens == 2` pins down that it goes through `ArchiveSource`.
     #[test]
     fn a_transient_source_failure_is_retried_while_listing() {
         let script = Script::new(build_cab("big.bin", &pseudo_random_bytes(64 * 1024)));
-        // 一覧はヘッダーと CFFILE しか読まないので、先頭で 1 回落とす。
+        // Listing reads only the header and CFFILE, so drop once at the start.
         script.schedule_read_failure(0, ERROR_UNEXP_NET_ERR.0 as i32);
         let opens = script.opens.clone();
         let source =
-            ArchiveSource::with_opener(script, Duration::ZERO, None).expect("open は成功する");
+            ArchiveSource::with_opener(script, Duration::ZERO, None).expect("open succeeds");
 
-        let opened = open_cabinet_with(source).expect("再開して開ける");
+        let opened = open_cabinet_with(source).expect("can resume and open");
         let entries = entries_from(&opened);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].name, "big.bin");
-        assert_eq!(opens.get(), 2, "初回 + 再開 1 回のはず");
+        assert_eq!(opens.get(), 2, "should be the first open + 1 resume");
     }
 
-    /// **展開中に読み口が再開し切れなければ `Io` で返る**（#2088）。開けた後の失敗は
-    /// `read_file` / 展開の `read` から `io::Error` で来るので、そこにも同じ規則が要る。
+    /// **If the reader cannot resume during extraction, it comes back as `Io`** (#2088). A failure
+    /// after opening comes as an `io::Error` from `read_file` / the `read` of extraction, so the
+    /// same rule is needed there too.
     #[test]
     fn a_source_failure_while_reading_an_entry_is_reported_as_io() {
         let content = pseudo_random_bytes(64 * 1024);
@@ -617,27 +628,28 @@ mod tests {
         let script = Script::new(bytes.clone());
         let scheduler = script.scheduler();
         let source =
-            ArchiveSource::with_opener(script, Duration::ZERO, None).expect("open は成功する");
+            ArchiveSource::with_opener(script, Duration::ZERO, None).expect("open succeeds");
 
-        let mut opened = open_cabinet_with(source).expect("ヘッダーは読める");
-        // 開けた**後**から失敗を予定する——ヘッダー読みでなく展開中に落とす。
+        let mut opened = open_cabinet_with(source).expect("the header can be read");
+        // Schedule the failure **after** opening — drop it during extraction, not while reading
+        // the header.
         for _ in 0..10 {
             scheduler.schedule_read_failure(0, ERROR_UNEXP_NET_ERR.0 as i32);
         }
 
         let err = read_entry_from(&mut opened, Path::new("big.bin"), u64::MAX)
-            .expect_err("読み口が失敗し続けているのに展開できてしまった");
+            .expect_err("it extracted even though the reader keeps failing");
         assert_io_59(&err);
 
-        // 一過性 1 回なら再開して読み切れる。
+        // A single transient failure can be resumed and read to the end.
         let script = Script::new(bytes.clone());
         script.schedule_read_failure(bytes.len() as u64 / 2, ERROR_UNEXP_NET_ERR.0 as i32);
         let opens = script.opens.clone();
         let source =
-            ArchiveSource::with_opener(script, Duration::ZERO, None).expect("open は成功する");
-        let mut opened = open_cabinet_with(source).expect("ヘッダーは読める");
+            ArchiveSource::with_opener(script, Duration::ZERO, None).expect("open succeeds");
+        let mut opened = open_cabinet_with(source).expect("the header can be read");
         let read = read_entry_from(&mut opened, Path::new("big.bin"), u64::MAX)
-            .expect("一過性の失敗は再開して展開できるべき");
+            .expect("a transient failure should be resumed and extracted");
         assert_eq!(read, content);
         assert_eq!(opens.get(), 2);
     }

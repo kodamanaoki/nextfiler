@@ -17,10 +17,12 @@ pub mod acl;
 pub mod archive;
 pub mod archive_source;
 pub mod crud;
-// 管理者だけが書ける場所への書き込みを経路ごとに実際に測るライブ検証（`#[ignore]`、CI 非対象。#1450）。
+// A live check that actually measures, per route, writing to a place that only an administrator can
+// write to (`#[ignore]`, not run in CI; #1450).
 #[cfg(test)]
 mod elevation_probe;
-// 展開先が NAS のときの書き出しの再開を実機で測るライブ検証（`#[ignore]`、CI 非対象。#2081）。
+// A live check that measures on a real machine the resuming of writes when the extraction
+// destination is a NAS (`#[ignore]`, not run in CI; #2081).
 #[cfg(test)]
 mod extract_nas_probe;
 pub mod extract_output;
@@ -30,25 +32,27 @@ pub mod progress_sink;
 pub mod query;
 pub mod resource_key;
 pub mod shell_action;
-// ごみ箱の `delete` verb を実際に実行して測るライブ検証（`#[ignore]`、CI 非対象。#1765）。
+// A live check that actually runs and measures the `delete` verb of the Recycle Bin (`#[ignore]`,
+// not run in CI; #1765).
 #[cfg(test)]
 mod shell_action_delete_probe;
 pub mod total_bytes;
 pub mod transfer;
 mod unbuffered_read;
-// `IFileOperation` が項目ごとの成否をどこまで名乗るかを実際に測るライブ検証
-// （`#[ignore]`、CI 非対象。#1904）。
+// A live check that actually measures how far `IFileOperation` reports the success or failure of
+// each item (`#[ignore]`, not run in CI; #1904).
 #[cfg(test)]
 mod transfer_outcome_probe;
 pub mod validation;
 pub mod win32_error_codes;
 pub mod write_denied;
 
-/// エラー表示用に、パスの並びを名前の並びへ落とす（#1706 / #1720）。
+/// Reduces a list of paths to a list of names for error display (#1706 / #1720).
 ///
-/// 上限つきの整形は [`crate::domain::error::summarize_names`] が唯一の作り方。この関数自体も
-/// 削除（[`crud`]）と転送（[`transfer`]）の両方から使うので 1 つに寄せる——2 か所に持つと、
-/// 片方だけが上限や名前の取り方を変えたときに同じ選択が別の見え方をする。
+/// The formatting with a limit is made only by [`crate::domain::error::summarize_names`]. This
+/// function itself is also used by both delete ([`crud`]) and transfer ([`transfer`]), so it is
+/// gathered into one — if it were kept in two places, the same selection would look different
+/// when only one of them changed the limit or how names are taken.
 pub(crate) fn display_names(paths: &[PathBuf]) -> String {
     crate::domain::error::summarize_names(paths.iter().map(|p| {
         p.file_name()
@@ -79,11 +83,13 @@ mod long_path_tests;
 mod abnormal_name_tests;
 
 pub struct LocalFileSystem {
-    /// UTF-8 フラグ未設定の ZIP エントリ名を復号するコードページの決定点（設定
-    /// `zip_filename_encoding` ＋ 書庫ごとの上書き）。展開コマンドが使う（#1283 / #1502）。
+    /// The decision point for the code page that decodes ZIP entry names without the UTF-8 flag
+    /// (the setting `zip_filename_encoding` + a per-archive override). Used by the extract command
+    /// (#1283 / #1502).
     ///
-    /// 閲覧側（`ZipArchiveProvider`）へ配るのと**同じ `Arc`** を持つ。片方だけに配ると、
-    /// 同じ書庫で一覧の名前と展開されるファイル名が食い違う。
+    /// It holds **the same `Arc`** as the one handed to the browsing side (`ZipArchiveProvider`).
+    /// If it were handed to only one of them, the names in the listing and the extracted file
+    /// names would disagree for the same archive.
     zip_encoding: Arc<crate::application::archive_encoding::ArchiveEncoding>,
 }
 
@@ -94,17 +100,18 @@ impl Default for LocalFileSystem {
 }
 
 impl LocalFileSystem {
-    /// 設定なしで構築する。ZIP エントリ名は UTF-8 として扱う。
+    /// Constructs without settings. ZIP entry names are treated as UTF-8.
     ///
-    /// 閲覧側の [`ZipArchiveProvider::default`](crate::infrastructure::zip_provider::ZipArchiveProvider)
-    /// と同じ後方互換フォールバックで、ASCII / UTF-8 のファイル名だけで構成された ZIP なら
-    /// これで問題なく展開できる。設定を反映するのはアプリ本体（`main.rs`）だけなので、
-    /// そこは [`Self::with_zip_encoding`] を使う。
+    /// This is the same backward-compatible fallback as the browsing side's
+    /// [`ZipArchiveProvider::default`](crate::infrastructure::zip_provider::ZipArchiveProvider),
+    /// and a ZIP made up only of ASCII / UTF-8 file names can be extracted with it without
+    /// trouble. Only the app itself (`main.rs`) reflects the settings, so it uses
+    /// [`Self::with_zip_encoding`].
     pub fn new() -> Self {
         Self::with_zip_code_page(code_page::CP_UTF8)
     }
 
-    /// ZIP エントリ名の復号にアプリ共通の [`ArchiveEncoding`] を使って構築する（#1502）。
+    /// Constructs using the app-wide [`ArchiveEncoding`] for decoding ZIP entry names (#1502).
     ///
     /// [`ArchiveEncoding`]: crate::application::archive_encoding::ArchiveEncoding
     pub fn with_zip_encoding(
@@ -113,7 +120,7 @@ impl LocalFileSystem {
         LocalFileSystem { zip_encoding }
     }
 
-    /// 固定のコードページで構築する（テスト用の近道）。書庫ごとの上書きは持たない。
+    /// Constructs with a fixed code page (a shortcut for tests). It has no per-archive override.
     pub fn with_zip_code_page(zip_code_page: u32) -> Self {
         Self::with_zip_encoding(Arc::new(
             crate::application::archive_encoding::ArchiveEncoding::new(zip_code_page),
@@ -121,9 +128,10 @@ impl LocalFileSystem {
     }
 }
 
-/// [`LocalFileSystem::get_display_name`] の本体。既知フォルダーの名前の引き方を `known_folder`
-/// として受け取るのは、表が実機の言語で決まる（英語環境では空）ため——偽の表で「既知フォルダー
-/// なら表の名前が勝つ」を環境によらず表明できるようにする（#2320）。
+/// The body of [`LocalFileSystem::get_display_name`]. How to look up the name of a known folder is
+/// received as `known_folder` because the table is decided by the language of the real machine
+/// (empty in an English environment) — so that, with a fake table, "for a known folder, the name
+/// in the table wins" can be asserted regardless of the environment (#2320).
 fn display_name_of(
     path: &Path,
     known_folder: impl FnOnce(&Path) -> Option<String>,
@@ -133,11 +141,12 @@ fn display_name_of(
     } else if let Some(name) = path.file_name() {
         Some(name.to_string_lossy().to_string())
     } else if let Some(distro) = crate::domain::virtual_path::wsl_distro_name(path) {
-        // WSL の共有ルート（`\\wsl.localhost\Ubuntu`）は file_name() が None なので、
-        // 下の分岐だと生の UNC 文字列がタブ名になる。ディストリビューション名を出す（#658）。
+        // The share root of WSL (`\\wsl.localhost\Ubuntu`) has a file_name() of None, so with the
+        // branch below the raw UNC string would become the tab name. Show the distribution name
+        // (#658).
         Some(distro)
     } else if path.is_absolute() {
-        // C:\ のようなパスの場合、末尾の \ を除いた名前（C:）を返すか、そのまま返す
+        // For a path like C:\, return the name without the trailing \ (C:), or return it as is
         let s = path.to_string_lossy().to_string();
         if s.ends_with('\\') && s.len() > 1 {
             Some(s[..s.len() - 1].to_string())
@@ -150,7 +159,7 @@ fn display_name_of(
 }
 
 impl FileSystem for LocalFileSystem {
-    /// ローカルの境界パスはそのまま物理パス（#2714）。
+    /// The local boundary path is the physical path as it is (#2714).
     fn item_location(&self, path: &Path) -> Option<VirtualPath> {
         Some(VirtualPath::Physical(path.to_path_buf()))
     }
@@ -184,12 +193,14 @@ impl FileSystem for LocalFileSystem {
         query::real_case_path(path)
     }
 
-    /// 表示名（タブ名など）。既知フォルダー（ダウンロード等）はそのものに限り Explorer と同じ
-    /// ローカライズ名を返す（#2320。引くのは起動後 1 回だけ作る表で、ここでは I/O しない）。
-    /// **表示専用**——リネーム・比較など名前を同一性に使う経路は `file_name()` を見ること。
-    /// 範囲はこの名前を使うタブ名（と閉じたタブ等の派生）。パンくずのセグメントとフライアウトは
-    /// 同じ表（`known_folder_names::localized_name`）を直接引く（#2429）。ツリー・一覧の行は
-    /// 実フォルダー名のまま。
+    /// The display name (tab name, etc.). A known folder (Downloads, etc.) returns the same
+    /// localized name as Explorer, only for the folder itself (#2320; what is consulted is a table
+    /// built just once after startup, and no I/O happens here). **For display only** — a route
+    /// that uses the name for identity, such as rename or comparison, must look at `file_name()`.
+    /// The scope is the tab name that uses this name (and what derives from it, such as a closed
+    /// tab). The breadcrumb segments and the flyout consult the same table
+    /// (`known_folder_names::localized_name`) directly (#2429). The rows of the tree and the list
+    /// keep the real folder name.
     fn get_display_name(&self, path: &Path) -> Option<String> {
         display_name_of(
             path,
@@ -197,17 +208,20 @@ impl FileSystem for LocalFileSystem {
         )
     }
 
-    /// 相手は一覧から手にしている実在の項目なので、他の項目単位の操作と同じ入口を通す
-    /// （#1727 / #1728）。`std::fs` に通常形式のまま渡すと `dot.` は隣の `dot` を開く——
-    /// **エラーにならず隣の中身が読める**ので、FS 跨ぎコピーは隣のデータを宛先へ書き、
-    /// ファイル検証は隣のハッシュをこの項目の署名と並べて表示する（PR#1738 のレビュー P2）。
+    /// The target is a real item obtained from the listing, so it goes through the same entry
+    /// point as the other per-item operations (#1727 / #1728). If passed to `std::fs` in its
+    /// ordinary form, `dot.` opens the neighbor `dot` — **it is not an error and the contents of
+    /// the neighbor can be read**, so a copy across file systems would write the neighbor's data
+    /// to the destination, and file verification would display the neighbor's hash next to the
+    /// signature of this item (review P2 of PR#1738).
     fn open_read(&self, path: &Path) -> Result<Box<dyn std::io::Read + Send>, AppError> {
         let file = std::fs::File::open(crud::resolved_item_path(path)).map_err(AppError::Io)?;
         Ok(Box::new(file))
     }
 
-    /// キャッシュを迂回して読む（#1387。[`unbuffered_read`] を参照）。パスの解決は
-    /// [`open_read`](Self::open_read) と同じ入口を通す——異常名で隣を読まないため。
+    /// Reads bypassing the cache (#1387; see [`unbuffered_read`]). The path is resolved through the
+    /// same entry point as [`open_read`](Self::open_read) — so that an abnormal name does not read
+    /// the neighbor.
     fn open_read_for_verify(&self, path: &Path) -> Result<Box<dyn std::io::Read + Send>, AppError> {
         unbuffered_read::open(&crud::resolved_item_path(path)).map_err(AppError::Io)
     }
@@ -221,9 +235,11 @@ impl FileSystem for LocalFileSystem {
     }
 
     fn fetched_copy_zone(&self, path: &Path) -> Option<crate::domain::zone_identifier::ZoneId> {
-        // コピーが元の ADS を持つのと同じく、ファイル自身のマークをそのまま引き継ぐ（#2896）。
-        // ローカル FS はシェルで直接開くので開く用の取得には来ないが、取得元として使われた
-        // とき（取得ジョブのテストなど）に既定の Internet で偽のマークを付けないための実装。
+        // Just as a copy carries the original ADS, the file's own mark is carried over as it is
+        // (#2896). The local file system is opened directly by the shell, so it never comes to
+        // the fetch for opening, but this implementation is so that, when it is used as the fetch
+        // source (such as in a test of the fetch job), a false mark is not attached with the
+        // default Internet.
         crate::infrastructure::zone_identifier::read(path)
     }
 
@@ -245,15 +261,15 @@ impl FileSystem for LocalFileSystem {
 }
 
 impl WatchableFileSystem for LocalFileSystem {
-    /// ローカルフォルダーの非再帰監視を `ReadDirectoryChangesW`（[`DirectoryWatcher`]）で開始し、
-    /// 稼働ハンドルを [`DirectoryWatch`] として返す（#693）。
+    /// Starts non-recursive watching of a local folder with `ReadDirectoryChangesW`
+    /// ([`DirectoryWatcher`]) and returns the running handle as a [`DirectoryWatch`] (#693).
     ///
-    /// 監視ハンドルのオープンはワーカースレッド側で行うため、**呼び出しスレッドでは
-    /// ファイルシステムに触らない (#1214)**。ハンドルを開けない（実体のないパス・アクセス不可）
-    /// 場合もここでは `Ok` を返し、失敗は `wait_until_armed()` が `false` を返すこと（と
-    /// イベントが届かないこと）として現れる。その後はワーカーがオープンをリトライし、一時的な
-    /// 失敗からは自力で回復する。`Err`（[`AppError::Io`] へマップ）はスレッド/イベント生成の
-    /// 失敗（資源枯渇）のみ。
+    /// Opening the watch handle is done on the worker thread, so **the calling thread does not
+    /// touch the file system (#1214)**. Even when the handle cannot be opened (a path with no real
+    /// entity, no access), `Ok` is returned here, and the failure appears as `wait_until_armed()`
+    /// returning `false` (and no events arriving). After that, the worker retries the open and
+    /// recovers by itself from a temporary failure. `Err` (mapped to [`AppError::Io`]) is only for
+    /// the failure to create the thread/event (resource exhaustion).
     ///
     /// [`DirectoryWatcher`]: crate::infrastructure::directory_watcher::DirectoryWatcher
     fn watch(
@@ -274,9 +290,10 @@ impl WatchableFileSystem for LocalFileSystem {
         Ok(Box::new(watcher))
     }
 
-    /// ローカルフォルダーの再帰監視を `ReadDirectoryChangesW`（`bWatchSubtree=TRUE`,
-    /// [`DirectoryWatcher`]）で開始する（#2250 M1）。契約・失敗の現れ方は
-    /// [`watch`](Self::watch) と同じで、`subtree=true` で張る点のみが違う。
+    /// Starts recursive watching of a local folder with `ReadDirectoryChangesW`
+    /// (`bWatchSubtree=TRUE`, [`DirectoryWatcher`]) (#2250 M1). The contract and how a failure
+    /// appears are the same as [`watch`](Self::watch); the only difference is that it is set up
+    /// with `subtree=true`.
     ///
     /// [`DirectoryWatcher`]: crate::infrastructure::directory_watcher::DirectoryWatcher
     fn watch_subtree(
@@ -332,25 +349,26 @@ impl ShellActionFileSystem for LocalFileSystem {
         paths: &[PathBuf],
         window: Option<isize>,
     ) -> (DeleteOutcome, Result<(), AppError>) {
-        // 復元と同じく純粋なパスベース処理で、`ShellFileSystem` と共有する（#1600）。
+        // Like restore, it is pure path-based processing, shared with `ShellFileSystem` (#1600).
         shell_action::delete_recycle_bin_items(paths, window)
     }
 }
 
-/// `GetDriveTypeW` が返すリムーバブルドライブの値（`winbase.h` の公開 ABI。windows crate の
-/// 定数は別 feature の下にあるため `network_path` と同じくここに置く）。
+/// The value for a removable drive that `GetDriveTypeW` returns (the public ABI of `winbase.h`;
+/// the constant of the windows crate is under a different feature, so it is placed here, as
+/// `network_path` does).
 const DRIVE_REMOVABLE: u32 = 2;
-/// `GetDriveTypeW` が返すネットワークドライブの値。
+/// The value for a network drive that `GetDriveTypeW` returns.
 const DRIVE_REMOTE: u32 = 4;
 
-/// パスの置き場所の分類（`supports_virtual_trash` の純粋部分）。
+/// Classification of where a path sits (the pure part of `supports_virtual_trash`).
 #[derive(Debug, PartialEq, Eq)]
 enum PathLocation {
-    /// `\\server\share` / `//server/share` / `\\?\UNC\server\share`。
+    /// `\\server\share` / `//server/share` / `\\?\UNC\server\share`.
     Unc,
-    /// ドライブ文字で始まるパス（`C:\` / `\\?\C:\`）。
+    /// A path that starts with a drive letter (`C:\` / `\\?\C:\`).
     Drive(char),
-    /// 相対パス・シェルパーシング名など。判定できない。
+    /// A relative path, a shell parsing name, and so on. It cannot be decided.
     Other,
 }
 
@@ -359,7 +377,7 @@ fn classify_location(text: &str) -> PathLocation {
         .strip_prefix(r"\\?\")
         .or_else(|| text.strip_prefix(r"\\.\"))
     {
-        // `\\?\UNC\server\share` は UNC の拡張表記。`\\?\C:\...` はローカルのドライブ。
+        // `\\?\UNC\server\share` is the extended notation of UNC. `\\?\C:\...` is a local drive.
         if rest
             .get(..4)
             .is_some_and(|p| p.eq_ignore_ascii_case("UNC\\"))
@@ -383,8 +401,9 @@ fn classify_drive(text: &str) -> PathLocation {
     }
 }
 
-/// シェルのごみ箱が使えない場所か。ドライブ種別の取得だけを引数に切り出してあり、CI に
-/// ネットワーク / リムーバブルドライブが無くても規則そのものを測れる。
+/// Whether it is a place where the shell's Recycle Bin cannot be used. Only the retrieval of the
+/// drive type is split out as a parameter, so the rule itself can be measured even though CI has
+/// no network / removable drive.
 fn location_lacks_recycle_bin(text: &str, drive_type: impl Fn(char) -> u32) -> bool {
     match classify_location(text) {
         PathLocation::Unc => true,
@@ -395,7 +414,8 @@ fn location_lacks_recycle_bin(text: &str, drive_type: impl Fn(char) -> u32) -> b
 
 impl WritableFileSystem for LocalFileSystem {
     fn set_attributes(&self, path: &Path, attributes: u32) -> Result<(), AppError> {
-        // 直接の書き込みなので昇格できない。アクセス拒否は専用の文言へ（#2343）。
+        // It is a direct write, so it cannot be elevated. An access denial goes to the dedicated
+        // wording (#2343).
         crud::set_attributes(path, attributes).map_err(|e| write_denied::admin_required_or(e, path))
     }
 
@@ -415,16 +435,17 @@ impl WritableFileSystem for LocalFileSystem {
         name: &str,
         owner: Option<isize>,
     ) -> Result<PathBuf, AppError> {
-        // `crud::create_dir` が実際に作成したパス（正規化済み）をそのまま返す。ドライブ相対
-        // （`X:new`）のまま返すと、クロス FS コピーで子項目の親パスとして伝播し、区切りを
-        // 欠いたパスへ書きに行って壊れる（#958）。
+        // Returns as it is the path that `crud::create_dir` actually created (normalized). If it
+        // were returned as a drive-relative path (`X:new`), it would propagate as the parent path
+        // of child items in a cross-file-system copy, and break by writing to a path that lacks
+        // the separator (#958).
         //
-        // 連結は `join_child` ではなく `Path::join`（#1855）。ここは常に OS のパスなので
-        // OS 区切りが正しく、しかも**ドライブ相対を保てるのはこちらだけ**——`join_child` は
-        // `X:` を `is_absolute()` 偽と見て `/` で足すため、`X:new`（X のカレント基準）が
-        // `X:/new`（X の絶対パス）という別の場所に化ける。
-        // アクセス拒否は owner があればシェルの昇格で作り直す（#2344）。それでも残った
-        // アクセス拒否は専用の文言へ（#2343）。
+        // The join is `Path::join`, not `join_child` (#1855). This is always an OS path, so the OS
+        // separator is correct, and **only this can keep a drive-relative path** — `join_child`
+        // sees `X:` as `is_absolute()` false and adds `/`, so `X:new` (relative to the current
+        // directory of X) turns into a different place, `X:/new` (the absolute path of X).
+        // For an access denial, if there is an owner, it is recreated with the shell's elevation
+        // (#2344). An access denial that still remains goes to the dedicated wording (#2343).
         let child = parent_path.join(name);
         crud::create_dir(&child, owner).map_err(|e| write_denied::admin_required_or(e, &child))
     }
@@ -435,7 +456,7 @@ impl WritableFileSystem for LocalFileSystem {
         base_name: &str,
         owner: Option<isize>,
     ) -> Result<PathBuf, AppError> {
-        // `create_dir_impl` と同じ（#2344 / #2343）。
+        // Same as `create_dir_impl` (#2344 / #2343).
         crud::create_file(parent_path, base_name, owner)
             .map_err(|e| write_denied::admin_required_or(e, parent_path))
     }
@@ -445,8 +466,8 @@ impl WritableFileSystem for LocalFileSystem {
     }
 
     fn rename_without_elevation(&self, target: &Path, new_name: &str) -> Result<(), AppError> {
-        // シェル（`IFileOperation`）を通すと保護された場所で確認と UAC が出るので、
-        // 直接 API（`MoveFileExW`）で改名する（#2347）。
+        // Going through the shell (`IFileOperation`) shows a confirmation and UAC in a protected
+        // location, so it renames with the direct API (`MoveFileExW`) (#2347).
         crud::rename_without_shell(target, new_name).inspect_err(|e| {
             log::error!(
                 "LocalFileSystem::rename_without_elevation: target={target:?}, new_name={new_name}: {e}"
@@ -478,7 +499,8 @@ impl WritableFileSystem for LocalFileSystem {
     fn delete_items(
         &self,
         paths: &[PathBuf],
-        // ローカル FS は paths から file_name() で実名を導けるため names は使わない（#467）
+        // The local file system can derive the real name from paths with file_name(), so names is
+        // not used (#467)
         _names: Option<&[String]>,
         owner: Option<isize>,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
@@ -489,9 +511,10 @@ impl WritableFileSystem for LocalFileSystem {
         result.map(|()| outcome.trashed)
     }
 
-    /// 失敗しても消せた分の実績を返す（#1764）。ジョブ層はこちらを呼ぶ——`delete_items` は
-    /// `Err` で実績を捨てるため、取りこぼしや途中キャンセルのときに**実際に消えた項目**が
-    /// 履歴へ載らない。実体はこの 1 本で、`delete_items` のほうが薄い包み。
+    /// Returns the results for what could be deleted even on failure (#1764). The job layer calls
+    /// this one — `delete_items` discards the results with `Err`, so on a miss or a cancel midway
+    /// **the items that were actually deleted** do not get into the history. The body is this one
+    /// function, and `delete_items` is the thinner wrapper.
     fn delete_items_partial(
         &self,
         paths: &[PathBuf],
@@ -503,35 +526,39 @@ impl WritableFileSystem for LocalFileSystem {
         delete_items_with_logging(paths, owner, progress_callback, cancellation_token)
     }
 
-    /// `FOF_ALLOWUNDO` を外して削除するため恒久削除を保証できる（#862）。
+    /// It deletes with `FOF_ALLOWUNDO` removed, so permanent deletion can be guaranteed (#862).
     fn supports_permanent_delete(&self) -> bool {
         true
     }
 
-    /// ごみ箱が使えない場所（UNC・ネットワークドライブ・リムーバブル）では通常削除が恒久に
-    /// なるので、仮想ごみ箱へ退避する（#1434）。固定ディスクはシェルのごみ箱を使う。
+    /// In a place where the Recycle Bin cannot be used (UNC, a network drive, removable), a normal
+    /// delete would become permanent, so the item is set aside in the Virtual Trash (#1434). A
+    /// fixed disk uses the shell's Recycle Bin.
     fn supports_virtual_trash(&self, path: &Path) -> bool {
         location_lacks_recycle_bin(&path.to_string_lossy(), |letter| {
             let root = windows::core::HSTRING::from(format!("{letter}:\\"));
-            // SAFETY: `root` は null 終端 UTF-16。`GetDriveTypeW` はマウント情報を引くだけで、
-            // 失敗時も種別値を返し、未装着のドライブでもダイアログを出さない。
+            // SAFETY: `root` is null-terminated UTF-16. `GetDriveTypeW` only looks up the mount
+            // information, returns a type value even on failure, and shows no dialog even for a
+            // drive that is not attached.
             unsafe { windows::Win32::Storage::FileSystem::GetDriveTypeW(&root) }
         })
     }
 
-    /// ボリュームをまたぐ移動はシェルがコピーと削除で行う（#2621）。判定は
-    /// [`move_rewrites_data`]（項目ごとに解く。理由は同関数）。
+    /// A move across volumes is done by the shell as a copy plus a delete (#2621). The decision is
+    /// [`move_rewrites_data`] (resolved per item; the reason is in that function).
     fn native_move_rewrites_data(&self, srcs: &[PathBuf], dest: &Path) -> bool {
         move_rewrites_data(srcs, dest, &acl::volume_identity_of)
     }
 
-    /// `crud::create_file` は `create_new` で開くので、既存があれば `AlreadyExists` で止まる（#1391）。
+    /// `crud::create_file` opens with `create_new`, so if one already exists it stops with
+    /// `AlreadyExists` (#1391).
     fn supports_exclusive_create(&self) -> bool {
         true
     }
 
-    /// ごみ箱送りは `IFileOperation`＝シェル経由なので、シェルで指せない名前の項目は送れない
-    /// （#1706）。判定は名前の形だけで決まり、ディスクには触らない。
+    /// Sending to the Recycle Bin goes through `IFileOperation` = the shell, so an item whose name
+    /// the shell cannot address cannot be sent (#1706). The decision depends only on the shape of
+    /// the name and does not touch the disk.
     fn can_move_to_trash(&self, path: &Path) -> bool {
         !crate::infrastructure::win32_path::has_shell_unaddressable_component(path)
     }
@@ -539,7 +566,8 @@ impl WritableFileSystem for LocalFileSystem {
     fn delete_items_permanently(
         &self,
         paths: &[PathBuf],
-        // ローカル FS は paths から file_name() で実名を導けるため names は使わない（#467）
+        // The local file system can derive the real name from paths with file_name(), so names is
+        // not used (#467)
         _names: Option<&[String]>,
         owner: Option<isize>,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
@@ -548,8 +576,9 @@ impl WritableFileSystem for LocalFileSystem {
         delete_items_permanently_with_logging(paths, owner, progress_callback, cancellation_token).1
     }
 
-    /// 恒久削除の「失敗しても実績を返す」版（#1764）。既定は `delete_items_permanently` へ
-    /// 委譲するだけなので、`FOF_ALLOWUNDO` を外すこちらでも**部分実績**を返せるよう override する。
+    /// The "return the results even on failure" version of permanent deletion (#1764). The default
+    /// merely delegates to `delete_items_permanently`, so this is overridden so that this side,
+    /// which removes `FOF_ALLOWUNDO`, can also return **partial results**.
     fn delete_items_permanently_partial(
         &self,
         paths: &[PathBuf],
@@ -562,7 +591,8 @@ impl WritableFileSystem for LocalFileSystem {
     }
 
     fn delete_permanently_without_elevation(&self, paths: &[PathBuf]) -> Result<(), AppError> {
-        // 2 パス目（昇格の再試行。#1450）を行わない恒久削除（#2368）。
+        // Permanent deletion that does not perform the second pass (the retry with elevation;
+        // #1450) (#2368).
         crud::delete_items_permanently_without_elevation(paths).inspect_err(|e| {
             log::error!(
                 "LocalFileSystem::delete_permanently_without_elevation: paths={paths:?}: {e}"
@@ -577,10 +607,12 @@ impl WritableFileSystem for LocalFileSystem {
         dest_names: Option<&[Option<String>]>,
         dest: &Path,
         owner: Option<isize>,
-        // 上書きの選択そのものは Win32 IFileOperation が自前の競合 UI で行うため delegate は
-        // 使わない。代わりに「実行前に承認済みか」（#940）と「無人モードの既定動作」（#1448）を
-        // 読み、`ConflictHandling` へ落としてシェルのフラグへ翻訳する（承認済み・無人のときに
-        // 確認 UI を出すと、応答する者のいないダイアログが待ち続ける）。
+        // The choice of overwrite itself is made by Win32 IFileOperation with its own conflict UI,
+        // so the delegate is not used. Instead it reads "whether pre-approved before execution"
+        // (#940) and "the default behavior of unattended mode" (#1448), reduces them to
+        // `ConflictHandling`, and translates that into the shell's flags (if the confirmation UI
+        // were shown when pre-approved or unattended, a dialog with nobody to respond would wait
+        // forever).
         conflict: &mut crate::domain::job_ui::ConflictResolver,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&std::sync::atomic::AtomicBool>,
@@ -598,13 +630,15 @@ impl WritableFileSystem for LocalFileSystem {
         result.map(|()| outcome.dests)
     }
 
-    /// 失敗しても転送済みの実績を返す（#1720）。ジョブ層はこちらを呼ぶ——`copy_items` は
-    /// `Err` で実績を捨てるため、取りこぼしや途中キャンセルのときに**実際に転送された項目**が
-    /// 履歴へ載らない。実体はこの 1 本で、`copy_items` のほうが薄い包み。
+    /// Returns the results of what was already transferred even on failure (#1720). The job layer
+    /// calls this one — `copy_items` discards the results with `Err`, so on a miss or a cancel
+    /// midway **the items that were actually transferred** do not get into the history. The body
+    /// is this one function, and `copy_items` is the thinner wrapper.
     ///
-    /// 再現したフォルダーの日時（#1854）は載せない。シェル転送は途中経過を覗けず、器を作るのも
-    /// OS なので、ジョブ層が転送**前**に採った相対セグメント列から書き戻す（合成したパスがその
-    /// まま宛先を指せる FS なので成立する）。
+    /// The timestamps of recreated folders (#1854) are not included. A shell transfer cannot be
+    /// peeked at midway, and it is the OS that creates the containers, so the job layer writes
+    /// them back from the relative segment sequence it took **before** the transfer (this works
+    /// because it is a file system where a composed path can point at the destination as it is).
     fn copy_items_partial(
         &self,
         srcs: &[PathBuf],
@@ -652,7 +686,8 @@ impl WritableFileSystem for LocalFileSystem {
         result.map(|()| outcome.dests)
     }
 
-    /// 失敗しても転送済みの実績を返す（#1720）。意図は [`copy_items_partial`] と同じ。
+    /// Returns the results of what was already transferred even on failure (#1720). The intent is
+    /// the same as [`copy_items_partial`].
     ///
     /// [`copy_items_partial`]: crate::domain::file_system::WritableFileSystem::copy_items_partial
     fn move_items_partial(
@@ -677,10 +712,11 @@ impl WritableFileSystem for LocalFileSystem {
         )
     }
 
-    /// 転送後の DACL 調整（#1583）。実体は [`acl`] にある。
+    /// DACL adjustment after a transfer (#1583). The body is in [`acl`].
     ///
-    /// ローカル FS だけがこれを override する——アクセス権を持つのがここだけだから。既定
-    /// 実装（何もしない）に乗ったままなら、クラウド / 接続型で設定が有効でも黙って無視される。
+    /// Only the local file system overrides this — because only here are there access rights. If
+    /// it stayed on the default implementation (which does nothing), the setting would be silently
+    /// ignored even when enabled for cloud / connection file systems.
     fn adjust_transfer_acl(
         &self,
         dests: &[TransferDest],
@@ -699,7 +735,8 @@ impl WritableFileSystem for LocalFileSystem {
     fn duplicate_item(
         &self,
         src: &Path,
-        // 階層パスのため複製先は `src.parent()` から導出する（`dest_dir` は不要）。
+        // The path is hierarchical, so the duplicate destination is derived from `src.parent()`
+        // (`dest_dir` is not needed).
         _dest_dir: &Path,
         new_name: &str,
         owner: Option<isize>,
@@ -716,23 +753,25 @@ impl WritableFileSystem for LocalFileSystem {
         accessed: Option<SystemTime>,
         owner: Option<isize>,
     ) -> Result<(), AppError> {
-        // 直接の書き込みなので昇格できない。アクセス拒否は専用の文言へ（#2343）。
+        // It is a direct write, so it cannot be elevated. An access denial goes to the dedicated
+        // wording (#2343).
         crud::update_timestamps(path, created, modified, accessed, owner)
             .map_err(|e| write_denied::admin_required_or(e, path))
     }
 
     fn timestamp_change_support(&self) -> crate::domain::file_system::TimestampSupport {
-        // ローカル FS は SetFileTime で作成/更新/アクセスの 3 種すべて設定できる（#939）。
+        // The local file system can set all 3 kinds, created/modified/accessed, with SetFileTime
+        // (#939).
         crate::domain::file_system::TimestampSupport::All
     }
 
     fn supports_attribute_change(&self) -> bool {
-        // ローカル FS のみ SetFileAttributes で属性を変更できる（#939）。
+        // Only the local file system can change attributes with SetFileAttributes (#939).
         true
     }
 
     fn supports_zone_identifier_removal(&self) -> bool {
-        // ローカル FS のみ Zone.Identifier（ADS）を持てる（#1373）。
+        // Only the local file system can have a Zone.Identifier (ADS) (#1373).
         true
     }
 
@@ -751,7 +790,8 @@ impl WritableFileSystem for LocalFileSystem {
         target: &Path,
         kind: crate::domain::link::LinkKind,
     ) -> Result<PathBuf, AppError> {
-        // 直接の書き込みなので昇格できない。アクセス拒否は専用の文言へ（#2343）。
+        // It is a direct write, so it cannot be elevated. An access denial goes to the dedicated
+        // wording (#2343).
         link::create_link(dest_dir, name, target, kind)
             .map_err(|e| write_denied::admin_required_or(e, &dest_dir.join(name)))
     }
@@ -771,13 +811,15 @@ impl WritableFileSystem for LocalFileSystem {
         _cancellation_token: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     ) -> Result<Box<dyn std::io::Write + Send>, AppError> {
         // Create a new file or truncate existing
-        // 読み側（`open_read`）と同じ入口を通す（#1727 / #1728）。通常形式のままだと、宛先が
-        // `dot.` のとき**隣の `dot` を truncate して書く**——書いた先が違うので転送は成功に
-        // 見えるのに、利用者のファイルが 1 つ壊れる。
+        // Go through the same entry point as the reading side (`open_read`) (#1727 / #1728). In
+        // the ordinary form, when the destination is `dot.` it **truncates the neighbor `dot` and
+        // writes to it** — the place written to is different, so the transfer looks successful
+        // while one of the user's files is destroyed.
         let resolved = crud::resolved_item_path(path);
         let file = std::fs::File::create(&resolved).map_err(|e| {
-            // 使用中で名指しできれば専用の型（#1348）。残るアクセス拒否は専用の文言へ（#2343）。
-            // 名指すのは `path`——`resolved` は `\\?\` 付きの形で、文言にそのまま出る（実測）。
+            // If it can be named as in use, a dedicated type (#1348). The remaining access denial
+            // goes to the dedicated wording (#2343). What is named is `path` — `resolved` has the
+            // `\\?\` form and would appear in the wording as it is (measurement).
             let code = e.raw_os_error().map(|c| c as u32);
             crud::in_use_error(code, &resolved)
                 .unwrap_or_else(|| write_denied::admin_required_or(AppError::Io(e), path))
@@ -789,9 +831,11 @@ impl WritableFileSystem for LocalFileSystem {
         &self,
         path: &Path,
     ) -> Result<Box<dyn std::io::Write + Send>, AppError> {
-        // `File::create` は CREATE_ALWAYS で、隠し属性のファイルにはアクセス拒否になり、成功しても
-        // 属性を消す。ここは TRUNCATE_EXISTING（create しない）なので、属性・ACL・作成日時・
-        // 代替データストリームを保ち、無いパスは作らずに失敗する（#1369）。入口は `open_write` と同じ。
+        // `File::create` is CREATE_ALWAYS, which gives an access denial for a file with the hidden
+        // attribute and erases the attributes even when it succeeds. This one is TRUNCATE_EXISTING
+        // (no create), so it keeps the attributes, ACL, creation time and alternate data streams,
+        // and a path that does not exist fails without being created (#1369). The entry point is
+        // the same as `open_write`.
         let resolved = crud::resolved_item_path(path);
         let file = std::fs::OpenOptions::new()
             .write(true)
@@ -840,8 +884,9 @@ impl CompressibleFileSystem for LocalFileSystem {
             src,
             dest,
             owner,
-            // 書庫ごとの上書き（#1502）は展開でも効く。閲覧側は同じ `ArchiveEncoding` を
-            // 同じ `src` で引くため、一覧に出ていた名前がそのまま書き出される。
+            // The per-archive override (#1502) takes effect for extraction as well. The browsing
+            // side consults the same `ArchiveEncoding` with the same `src`, so the names that
+            // appeared in the listing are written out as they are.
             self.zip_encoding.code_page_for(src),
             password_source,
             options,
@@ -851,7 +896,7 @@ impl CompressibleFileSystem for LocalFileSystem {
     }
 }
 
-// ロギングを伴うラッパー関数
+// Wrapper functions that involve logging
 fn rename_with_logging(
     target: &Path,
     new_name: &str,
@@ -945,9 +990,10 @@ fn copy_items_with_logging(
     );
     match &result {
         Ok(()) => log::info!("LocalFileSystem::copy_items: Success"),
-        // 失敗しても転送済みの件数を残す（#1720）。「失敗＝何も起きていない」ではない。
+        // Leave the count of what was already transferred even on failure (#1720). "Failure" does
+        // not mean "nothing happened".
         Err(e) => log::error!(
-            "LocalFileSystem::copy_items: Failed - {} ({} 件は転送済み)",
+            "LocalFileSystem::copy_items: Failed - {} ({} items already transferred)",
             e,
             outcome.dests.len()
         ),
@@ -955,13 +1001,16 @@ fn copy_items_with_logging(
     (outcome, result)
 }
 
-/// `srcs` を `dest` へ移すとシェルが中身を書き直す（コピー＋削除になる）か（#2621）。
+/// Whether moving `srcs` to `dest` makes the shell rewrite the contents (it becomes a copy plus a
+/// delete) (#2621).
 ///
-/// **項目ごとに解く。** 同じ親の兄弟でも、マウントしたフォルダー / ジャンクションは別の
-/// ボリュームに解決される（`transfer_keys` の doc と同じ理由）。1 件でも宛先と違えば真。
-/// 解決できなければ真に倒す——誤りが「遅い移動」で済む側。
+/// **Resolved per item.** Even siblings under the same parent can resolve to a different volume
+/// if they are a mounted folder / junction (the same reason as the doc of `transfer_keys`). True
+/// if even one differs from the destination. If it cannot be resolved, it falls to true — the side
+/// where the error amounts to only a "slow move".
 ///
-/// `identity` は [`acl::volume_identity_of`]。テストが差し替えられるよう引数で受ける。
+/// `identity` is [`acl::volume_identity_of`]. It is taken as a parameter so that tests can swap it
+/// out.
 fn move_rewrites_data(
     srcs: &[PathBuf],
     dest: &Path,
@@ -1000,7 +1049,7 @@ fn move_items_with_logging(
     match &result {
         Ok(()) => log::info!("LocalFileSystem::move_items: Success"),
         Err(e) => log::error!(
-            "LocalFileSystem::move_items: Failed - {} ({} 件は転送済み)",
+            "LocalFileSystem::move_items: Failed - {} ({} items already transferred)",
             e,
             outcome.dests.len()
         ),

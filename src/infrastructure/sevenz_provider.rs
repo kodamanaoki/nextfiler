@@ -14,21 +14,24 @@ use std::time::SystemTime;
 
 #[derive(Default)]
 pub struct SevenZArchiveProvider {
-    /// 暗号化書庫の鍵の預かり所（#1397）。展開ジョブへ配るのと**同じ `Arc`**。
+    /// The custodian of the keys of encrypted archives (#1397). The **same `Arc`** that is handed
+    /// to the extraction jobs.
     ///
-    /// **ここは尋ねない**（`ZipArchiveProvider::password` と同じ分担）。7z は ZIP と違い
-    /// **ヘッダー自体を暗号化できる**ので、鍵が無いと一覧すら出せない書庫がある。その場合の
-    /// プロンプトは、利用者が `archive://` を開こうとして失敗した合流点（UI スレッド）が出す。
+    /// **It does not ask here** (the same division of labor as `ZipArchiveProvider::password`).
+    /// Unlike ZIP, 7z **can encrypt the header itself**, so there are archives that cannot even be
+    /// listed without a key. In that case the prompt is shown by the merge point (the UI thread)
+    /// where the user's attempt to open `archive://` failed.
     password: Arc<ArchivePassword>,
 }
 
 impl SevenZArchiveProvider {
-    /// アプリで唯一の [`ArchivePassword`] を配る（#1397）。
+    /// Hands out the application's single [`ArchivePassword`] (#1397).
     pub fn new(password: Arc<ArchivePassword>) -> Self {
         Self { password }
     }
 
-    /// `archive_path` を開くための鍵。預かっていなければ空（＝暗号化されていない書庫用）。
+    /// The key for opening `archive_path`. Empty if none is held (= for an archive that is not
+    /// encrypted).
     fn key(&self, archive_path: &Path) -> Password {
         self.password
             .password_for(archive_path)
@@ -36,17 +39,19 @@ impl SevenZArchiveProvider {
     }
 }
 
-/// `sevenz-rust2` のエラーのうち、**鍵に関するものだけを型へ載せ替える**（#1397）。
+/// Of the errors of `sevenz-rust2`, **moves only the key-related ones onto types** (#1397).
 ///
-/// 汎用の [`AppError::ArchiveError`] に混ぜると、`archive://` を開けなかった合流点が
-/// 「鍵が要る」を見分けられず、プロンプトを出して開き直す経路が成立しない。
+/// If they were mixed into the generic [`AppError::ArchiveError`], the merge point that could not
+/// open `archive://` could not tell "a key is needed", and the route that shows a prompt and
+/// reopens would not hold.
 ///
-/// 7z は**ヘッダー自体を暗号化できる**（7-Zip の `-mhe=on`。`sevenz-rust2` の
-/// `set_encrypt_header` は既定で有効）ため、鍵の要否は開いた時点で判明することも、中身を
-/// 読み始めてから判明することもある。どちらの経路も同じ 2 つへ落とす。
+/// 7z **can encrypt the header itself** (`-mhe=on` of 7-Zip; `set_encrypt_header` of
+/// `sevenz-rust2` is enabled by default), so whether a key is needed may become clear at the time
+/// of opening, or only after the contents start to be read. Both routes drop into the same two.
 ///
-/// **閲覧側（ここ）と展開側（`local_filesystem::archive`）が共有する。** 片方だけに置くと、
-/// 同じ書庫で「一覧は鍵を要求するのに展開は破損と言う」ようにずれる。
+/// **Shared by the browsing side (here) and the extraction side (`local_filesystem::archive`).**
+/// Placing it on only one side makes them drift apart on the same archive: the listing asks for a
+/// key while the extraction says it is corrupt.
 pub(crate) fn password_error(error: sevenz_rust2::Error, archive_path: &Path) -> AppError {
     use sevenz_rust2::Error;
 
@@ -61,29 +66,32 @@ pub(crate) fn password_error(error: sevenz_rust2::Error, archive_path: &Path) ->
     }
 }
 
-/// `sevenz-rust2` の失敗を、**読み口の記録を先に見てから**鍵・破損の分類へ回す（#2074 /
-/// PR#2080 レビュー P2）。
+/// Routes a failure of `sevenz-rust2` into the key / corruption classification **after looking at
+/// the reader's record first** (#2074 / PR#2080 review P2).
 ///
-/// `ArchiveReader::new`（ヘッダーの読み取り）も `for_each_entries`（callback 前のデコーダーの
-/// 構築）も読み口を実際に読む。そこで読み口が再開を使い切ると、`sevenz-rust2` は鍵が非空なら
-/// その I/O 失敗を `MaybeBadPassword` に包んで返すので、[`password_error`] だけを通すと
-/// **環境側の失敗が「パスワードが違います」に化ける**。展開側の `drain_for_verification` と
-/// 同じ規則——読み口が自分の失敗を記録していれば出所は環境側で、原因をそのまま返す。
+/// Both `ArchiveReader::new` (reading the header) and `for_each_entries` (building the decoder
+/// before the callback) actually read the reader. If the reader uses up its resumptions there,
+/// `sevenz-rust2` wraps that I/O failure in `MaybeBadPassword` when the key is non-empty, so
+/// passing only through [`password_error`] **turns a failure on the environment's side into
+/// "Incorrect password"**. The same rule as `drain_for_verification` on the extraction side — if
+/// the reader has recorded its own failure, the source is the environment's side and the cause is
+/// returned as it is.
 ///
-/// **閲覧側（ここ）と展開側（`local_filesystem::archive`）が共有する**（#2082）。
-/// [`password_error`] と同じ理由で、片方だけに置くと同じ書庫で分類がずれる。
+/// **Shared by the browsing side (here) and the extraction side (`local_filesystem::archive`)**
+/// (#2082). For the same reason as [`password_error`], placing it on only one side makes the
+/// classification drift apart on the same archive.
 pub(crate) fn sevenz_failure_or_io(
     source: &SourceFailure,
     error: sevenz_rust2::Error,
     classify: impl FnOnce(sevenz_rust2::Error) -> AppError,
 ) -> AppError {
-    // 本体は形式非依存の [`failure_or_io`]（#2088）。
+    // The body is the format-independent [`failure_or_io`] (#2088).
     failure_or_io(source, error, classify)
 }
 
-/// [`ArchiveSource`] を読み口にして `ArchiveReader` を開く。読み口の失敗の記録
-/// （[`SourceFailure`]）も呼び出し元へ返す——`read_file` / `for_each_entries` の失敗を
-/// [`sevenz_failure_or_io`] へ通すのに要る。
+/// Opens an `ArchiveReader` with an [`ArchiveSource`] as the reader. The record of the reader's
+/// failures ([`SourceFailure`]) is also returned to the caller — it is needed to pass failures of
+/// `read_file` / `for_each_entries` through [`sevenz_failure_or_io`].
 fn open_reader_with<'a, O: SourceOpener>(
     source: ArchiveSource<'a, O>,
     key: Password,
@@ -100,11 +108,11 @@ fn normalize_path(name: &str) -> String {
 }
 
 impl SevenZArchiveProvider {
-    /// `archive_path` を [`ArchiveSource`] 経由で開く。
+    /// Opens `archive_path` through an [`ArchiveSource`].
     ///
-    /// **閲覧側は鍵を尋ねない**（[`Self::key`] の doc を参照）。**読み口の記録は先に見る**
-    /// （#2082）——一過性のネットワークエラーがヘッダー読み取り中に起きると、鍵が非空な限り
-    /// `sevenz-rust2` はそれを `MaybeBadPassword` に包んで返す。
+    /// **The browsing side does not ask for a key** (see the doc of [`Self::key`]). **Look at the
+    /// reader's record first** (#2082) — if a transient network error occurs while the header is
+    /// being read, `sevenz-rust2` wraps it in `MaybeBadPassword` as long as the key is non-empty.
     fn open_reader<'a>(
         &self,
         archive_path: &Path,
@@ -120,7 +128,7 @@ impl ArchiveProvider for SevenZArchiveProvider {
         &["7z"]
     }
 
-    /// `ArchivePassword` から鍵を引いて復号する（#2177）。
+    /// Looks up the key from `ArchivePassword` and decrypts (#2177).
     fn accepts_password(&self) -> bool {
         true
     }
@@ -271,11 +279,13 @@ impl ArchiveProvider for SevenZArchiveProvider {
         let path_str = normalize_path(&entry_path.to_string_lossy());
         let path_str = path_str.trim_end_matches('/').to_string();
 
-        // **ルートは書庫を開かずに「在る」と答える**（gz / xz / zst / lz4 / cab / iso と同じ順序）。
+        // **The root answers "present" without opening the archive** (the same order as gz / xz /
+        // zst / lz4 / cab / iso).
         //
-        // ルートが在るかどうかは書庫ファイルそのものの話で、**読めるかどうかは列挙の仕事**。
-        // 子パスは鍵が要れば `Err(ArchivePasswordRequired)` として上がる（#2127）——ヘッダー
-        // 暗号化 7z を開こうとしたときにプロンプトを出す経路（#1397）はここで成立する。
+        // Whether the root exists is a matter of the archive file itself, and **whether it can be
+        // read is the job of the enumeration**. A child path surfaces as
+        // `Err(ArchivePasswordRequired)` if a key is needed (#2127) — the route that shows a
+        // prompt when trying to open a header-encrypted 7z (#1397) holds here.
         if path_str.is_empty() {
             return Ok(true);
         }
@@ -309,15 +319,17 @@ impl ArchiveProvider for SevenZArchiveProvider {
         })
     }
 
-    /// 要るエントリを含むブロックだけを復号し、対象の先頭 `limit` バイトを取る（#1091 / #2636）。
+    /// Decodes only the block that contains the needed entry and takes the first `limit` bytes of
+    /// the target (#1091 / #2636).
     ///
-    /// `read_file()` は使えない。ヘッダー申告の `size` で `Vec::with_capacity` してから読むため
-    /// 嘘のサイズで巨大な確保を起こせるうえ、ソリッドアーカイブでは**先行エントリを 1 件ずつ
-    /// 丸ごとメモリへ**展開してから捨てる実装になっている。
+    /// `read_file()` cannot be used. It reads after `Vec::with_capacity` with the `size` declared
+    /// in the header, so a false size can cause a huge allocation, and for solid archives it is
+    /// implemented to extract **each preceding entry whole into memory** one by one and then
+    /// discard it.
     ///
-    /// 実体は [`read_wanted_entries`]（1 件の要求）。`for_each_entries` は全ブロックを先頭から
-    /// 復号するが、ここは**要るエントリのブロックだけ**を復号するので、要らない先行ブロックは
-    /// 読まない（#2636）。
+    /// The real work is [`read_wanted_entries`] (a request for one entry). `for_each_entries`
+    /// decodes all blocks from the start, but here **only the block of the needed entry** is
+    /// decoded, so the unneeded preceding blocks are not read (#2636).
     fn read_entry_bounded(
         &self,
         archive_path: &Path,
@@ -341,11 +353,12 @@ impl ArchiveProvider for SevenZArchiveProvider {
         })
     }
 
-    /// 要るエントリを含むブロックだけを、ブロック番号昇順に **1 パス**で復号する（#2636）。
+    /// Decodes only the blocks that contain the needed entries, in ascending block-number order,
+    /// in **one pass** (#2636).
     ///
-    /// ソリッド 7z は 1 件ずつ `read_entry_bounded` で呼ぶと、そのたびに書庫を開き直して
-    /// ブロックの先頭から復号するので N 件で O(N²) になる。ここは書庫を 1 回だけ開き、各ブロックを
-    /// 高々 1 回だけ復号する。
+    /// If a solid 7z is called one entry at a time with `read_entry_bounded`, the archive is
+    /// reopened and decoded from the start of the block each time, so N entries cost O(N²). Here
+    /// the archive is opened only once and each block is decoded at most once.
     fn read_entries_bounded(
         &self,
         archive_path: &Path,
@@ -365,19 +378,23 @@ impl ArchiveProvider for SevenZArchiveProvider {
     }
 }
 
-/// `entry_paths` の各エントリの先頭 `limit` バイトを、書庫を 1 回だけ開いて届ける（#2636）。
+/// Delivers the first `limit` bytes of each entry of `entry_paths`, opening the archive only once
+/// (#2636).
 ///
-/// 各添字へちょうど 1 回 `on_entry` を呼ぶ。要るエントリを含むブロックだけをブロック番号昇順に
-/// 復号し（要らないブロックは復号しない）、ブロック内では最後の要るエントリを処理した時点で
-/// 打ち切る。クレートの `BlockDecoder::for_each_entries` は読み残しを捨てないので、後続に
-/// 要るエントリが残るときは、上限超過分と要らないエントリを `sink` へ読み捨てて位置を合わせる。
-/// 空ファイル（ストリームなし）は復号せず空で届ける。
+/// Calls `on_entry` exactly once for each index. Decodes only the blocks that contain the needed
+/// entries, in ascending block-number order (unneeded blocks are not decoded), and within a block
+/// cuts off at the point where the last needed entry has been processed. The crate's
+/// `BlockDecoder::for_each_entries` does not discard what is left unread, so when needed entries
+/// remain after it, the part beyond the limit and the unneeded entries are read and discarded into
+/// a `sink` to align the position. An empty file (no stream) is delivered empty without decoding.
 ///
-/// 書庫全体の失敗（開けない・ヘッダーが読めない・読み口の失敗・取り消し）は、まだ届けていない
-/// 全添字へ同じ分類で届けて終える。**1 ブロックの復号失敗はそのブロックの要求にだけ届け**、
-/// 次のブロックへ進む——非ソリッドは 1 エントリ 1 ブロックなので、壊れた 1 枚で同じ一括読みの
-/// 他のエントリまでアイコンへ落とさない（ブロックの復号は毎回そのブロックの先頭へシークする）。
-/// どのブロックの列挙でも渡されなかったエントリは「見つからない」で埋める。
+/// A failure of the whole archive (cannot open, header cannot be read, a failure of the reader,
+/// cancellation) is delivered with the same classification to all indices not yet delivered, and
+/// ends. **A decoding failure of one block is delivered only to the requests of that block**, and
+/// it moves on to the next block — a non-solid archive has one block per entry, so one broken
+/// piece does not drop the other entries of the same batch read to icons (decoding a block seeks
+/// to the start of that block every time). Entries that were not passed in the enumeration of any
+/// block are filled with "not found".
 fn read_wanted_entries(
     archive_path: &Path,
     key: Password,
@@ -413,7 +430,7 @@ fn read_wanted_entries(
         }
     };
 
-    // 正規化名 -> file_index（先勝ち。`find_original_name` と同じ規則）。
+    // Normalized name -> file_index (the first one wins; the same rule as `find_original_name`).
     let mut by_name: HashMap<String, usize> = HashMap::new();
     for (file_index, file) in archive.files.iter().enumerate() {
         by_name
@@ -421,7 +438,7 @@ fn read_wanted_entries(
             .or_insert(file_index);
     }
 
-    // block -> (file_index -> 要求添字)。
+    // block -> (file_index -> requested indices).
     let mut blocks: BTreeMap<usize, HashMap<usize, Vec<usize>>> = BTreeMap::new();
     for (i, entry_path) in entry_paths.iter().enumerate() {
         let path_str = normalize_path(&entry_path.to_string_lossy());
@@ -466,15 +483,17 @@ fn read_wanted_entries(
                         if is_cancelled() {
                             return Err(std::io::Error::other("cancelled").into());
                         }
-                        // 渡されたエントリを `archive.files` 内の同一性で引く（クレートの
-                        // `read_file` と同じ規則）。列挙の何番目かで数えると、クレートの
-                        // 列挙範囲の決め方に依存してしまう。
+                        // Look up the passed entry by its identity within `archive.files` (the
+                        // same rule as the crate's `read_file`). Counting by its position in the
+                        // enumeration would depend on how the crate decides the enumeration
+                        // range.
                         let Some(indices) = wanted
                             .iter()
                             .find(|(f, _)| std::ptr::eq(&archive.files[**f], entry))
                             .map(|(_, indices)| indices)
                         else {
-                            // 要らないエントリ。後続の位置を合わせるため読み捨てる。
+                            // An unneeded entry. Read and discard it to align the position of
+                            // what follows.
                             std::io::copy(entry_reader, &mut std::io::sink())?;
                             return Ok(true);
                         };
@@ -491,7 +510,8 @@ fn read_wanted_entries(
                         if remaining == 0 {
                             return Ok(false);
                         }
-                        // 上限超過分を読み捨てて、次のエントリの先頭へ位置を合わせる。
+                        // Read and discard the part beyond the limit, aligning the position to the
+                        // start of the next entry.
                         std::io::copy(entry_reader, &mut std::io::sink())?;
                         Ok(true)
                     },
@@ -502,8 +522,9 @@ fn read_wanted_entries(
                 fail_undelivered(on_entry, &mut delivered, &all, AppError::OperationCancelled);
                 return;
             }
-            // 読み口が失敗を記録していれば出所は環境側（NAS の切断など）で、後続のブロックも
-            // 同じ読み口から読むので全件を止める。記録が無ければこのブロックの破損。
+            // If the reader has recorded a failure, the source is the environment's side (a NAS
+            // disconnection, etc.), and the following blocks are read from the same reader too, so
+            // stop all of them. If there is no record, this block is corrupt.
             if let Some(recorded) = failure.take() {
                 fail_undelivered(on_entry, &mut delivered, &all, AppError::Io(recorded));
                 return;
@@ -513,7 +534,8 @@ fn read_wanted_entries(
         }
     }
 
-    // 契約（各添字に 1 回）を守るため、どのブロックの列挙でも渡されなかった要求を埋める。
+    // To keep the contract (once per index), fill the requests that were not passed in the
+    // enumeration of any block.
     let missing: Vec<usize> = (0..entry_paths.len()).filter(|&i| !delivered[i]).collect();
     for i in missing {
         let path_str = normalize_path(&entry_paths[i].to_string_lossy());
@@ -527,9 +549,10 @@ fn read_wanted_entries(
     }
 }
 
-/// 正規化後の `path_str` に一致するエントリの**元の名前**を返す。
+/// Returns the **original name** of the entry that matches the normalized `path_str`.
 ///
-/// `ArchiveReader` の索引は `entry.name` そのままで引かれるため、正規化形とは別に元の名前が要る。
+/// The index of `ArchiveReader` is looked up by `entry.name` as it is, so the original name is
+/// needed apart from the normalized form.
 fn find_original_name<R: Read + Seek>(
     reader: &ArchiveReader<R>,
     path_str: &str,
@@ -574,13 +597,14 @@ mod tests {
         writer.finish().expect("finish");
     }
 
-    /// **ソリッド**アーカイブ（1 ブロックに複数エントリ）でも 2 番目のエントリを正しく
-    /// 取り出せる（#1091）。
+    /// Even in a **solid** archive (several entries in one block), the second entry can be
+    /// extracted correctly (#1091).
     ///
-    /// ソリッドではブロックの復号ストリームが全エントリで共有されるため、先行エントリを
-    /// 読み飛ばさないと 2 番目の読み取り位置がずれ、**エラーにならず違うバイトが返る**。
-    /// 非ソリッド（`push_archive_entry` = 1 エントリ 1 ブロック）のテストではこの経路を
-    /// 通らないので、`push_archive_entries` で明示的にソリッドを作る。
+    /// In a solid archive the decoding stream of a block is shared by all entries, so unless the
+    /// preceding entries are skipped, the read position of the second one is off, and **different
+    /// bytes are returned without an error**. A test with a non-solid archive
+    /// (`push_archive_entry` = one block per entry) does not go through this route, so a solid
+    /// archive is made explicitly with `push_archive_entries`.
     #[test]
     fn bounded_read_returns_only_the_prefix_in_solid_archive() {
         use sevenz_rust2::SourceReader;
@@ -605,13 +629,14 @@ mod tests {
             .expect("push solid entries");
         writer.finish().expect("finish");
 
-        // 前提の確認: 実際にソリッドとして書けていること（そうでないと読み飛ばし経路を通らない）。
+        // Confirm the premise: that it was actually written as solid (otherwise the skipping
+        // route is not taken).
         assert!(
             ArchiveReader::open(&archive_path, Password::empty())
                 .expect("open")
                 .archive()
                 .is_solid,
-            "テストの前提: ソリッドアーカイブであること"
+            "premise of the test: it is a solid archive"
         );
 
         let provider = SevenZArchiveProvider::default();
@@ -629,9 +654,9 @@ mod tests {
         );
     }
 
-    /// 上限を超えるエントリは先頭 `limit` バイトだけ返す。**2 番目以降のエントリ**でも
-    /// 正しく取り出せること（`for_each_entries` で先行エントリを読み飛ばす経路）を確認する
-    /// （#1091）。
+    /// An entry beyond the limit returns only the first `limit` bytes. Confirms that **the second
+    /// and later entries** can also be extracted correctly (the route that skips preceding entries
+    /// with `for_each_entries`) (#1091).
     #[test]
     fn bounded_read_returns_only_the_prefix() {
         let temp_dir = tempfile::tempdir().unwrap();
@@ -721,9 +746,10 @@ mod tests {
 
         // read_entry
         //
-        // このブロックは `feature = "file-viewer"` で囲まれていたが、`read_entry` はネストした
-        // アーカイブの取り出しにも使うため常時コンパイルされる（`ArchiveProvider::read_entry`
-        // の doc を参照）。CI は既定 feature で走るので、ゲートしたままでは検証されない（#1230）。
+        // This block used to be enclosed in `feature = "file-viewer"`, but `read_entry` is also
+        // used to extract nested archives, so it is always compiled (see the doc of
+        // `ArchiveProvider::read_entry`). CI runs with the default features, so it would not be
+        // verified if it stayed gated (#1230).
         let content = provider
             .read_entry(&archive_path, Path::new("hello.txt"), None)
             .expect("read hello.txt");
@@ -809,7 +835,7 @@ mod tests {
         let mtime = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
         let nt = NtTime::try_from(mtime).unwrap();
 
-        // ファイルを先に追加 → list_directory が暗黙ディレクトリ (last_modified: None) を生成
+        // Add the file first → list_directory generates an implicit directory (last_modified: None)
         let mut file_entry = SzEntry::new_file("subdir/file.txt");
         file_entry.has_last_modified_date = true;
         file_entry.last_modified_date = nt;
@@ -817,7 +843,7 @@ mod tests {
             .push_archive_entry(file_entry, Some(Cursor::new(b"content".to_vec())))
             .expect("push subdir/file.txt");
 
-        // 明示的ディレクトリをファイルの後に追加 (順序依存バグの再現)
+        // Add the explicit directory after the file (reproduction of an order-dependent bug)
         let mut dir_entry = SzEntry::new_directory("subdir");
         dir_entry.has_last_modified_date = true;
         dir_entry.last_modified_date = nt;
@@ -852,12 +878,13 @@ mod tests {
         );
     }
 
-    // ── 暗号化書庫（#1397）────────────────────────────────────────────────
+    // ── Encrypted archives (#1397) ──────────────────────────────────────────
 
-    /// `secret.txt` 1 件を AES-256 で暗号化した 7z を作る。
+    /// Makes a 7z in which the single entry `secret.txt` is encrypted with AES-256.
     ///
-    /// `encrypt_header` が真なら**ヘッダーごと**暗号化する（7-Zip の `-mhe=on` 相当。
-    /// `sevenz-rust2` の既定）。ZIP と違い、この形は鍵が無いと一覧すら出せない。
+    /// If `encrypt_header` is true, **the header too** is encrypted (the equivalent of `-mhe=on`
+    /// of 7-Zip; the default of `sevenz-rust2`). Unlike ZIP, this form cannot even be listed
+    /// without a key.
     fn make_encrypted_7z(path: &Path, password: &str, encrypt_header: bool) {
         use sevenz_rust2::encoder_options::AesEncoderOptions;
         use sevenz_rust2::{ArchiveWriter, EncoderMethod};
@@ -881,10 +908,11 @@ mod tests {
         std::fs::remove_file(&source).unwrap();
     }
 
-    /// **ヘッダー暗号化の 7z は「鍵が要る」として返る。**
+    /// **A header-encrypted 7z comes back as "a key is needed".**
     ///
-    /// ZIP と違って一覧すら出せないのがこの形式の性質で、汎用の `ArchiveError` に混ぜると、
-    /// `archive://` を開けなかった合流点が尋ね直す経路へ乗せられない。
+    /// Not even being able to list it, unlike ZIP, is the nature of this format, and if it were
+    /// mixed into the generic `ArchiveError`, the merge point that could not open `archive://`
+    /// could not put it on the route that asks again.
     #[test]
     fn a_header_encrypted_7z_reports_that_a_password_is_required() {
         let temp_dir = tempfile::tempdir().unwrap();
@@ -894,14 +922,14 @@ mod tests {
         let provider = SevenZArchiveProvider::default();
         let err = provider
             .list_entries(&archive_path, None)
-            .expect_err("鍵なしで一覧できてしまった");
+            .expect_err("it could be listed without a key");
         assert!(
             matches!(err, AppError::ArchivePasswordRequired(_)),
-            "ArchivePasswordRequired 以外で戻った: {err:?}"
+            "returned something other than ArchivePasswordRequired: {err:?}"
         );
     }
 
-    /// **預かっている鍵があれば、一覧も中身も読める。**
+    /// **With a stored key, both the listing and the contents can be read.**
     #[test]
     fn a_stored_password_opens_a_header_encrypted_7z() {
         let temp_dir = tempfile::tempdir().unwrap();
@@ -917,7 +945,7 @@ mod tests {
 
         let entries = provider
             .list_entries(&archive_path, None)
-            .expect("預かっている鍵で一覧できるべき");
+            .expect("it should be listable with the stored key");
         assert_eq!(
             entries.iter().map(|e| e.path.as_str()).collect::<Vec<_>>(),
             vec!["secret.txt"]
@@ -925,13 +953,13 @@ mod tests {
         assert_eq!(
             provider
                 .read_entry(&archive_path, Path::new("secret.txt"), None)
-                .expect("預かっている鍵で読めるべき"),
+                .expect("it should be readable with the stored key"),
             b"Top Secret"
         );
     }
 
-    /// **間違った鍵は「違う」として返る。** 呼び出し側が文言を出し分け、預かりを捨てる判断が
-    /// できるようにするための区別。
+    /// **A wrong key comes back as "incorrect".** A distinction so that the caller can vary the
+    /// wording and decide to discard the stored key.
     #[test]
     fn a_wrong_stored_password_reports_that_it_is_incorrect() {
         let temp_dir = tempfile::tempdir().unwrap();
@@ -947,23 +975,25 @@ mod tests {
 
         let err = provider
             .list_entries(&archive_path, None)
-            .expect_err("違う鍵で一覧できてしまった");
+            .expect_err("it could be listed with a wrong key");
         assert!(
             matches!(err, AppError::ArchivePasswordIncorrect(_)),
-            "ArchivePasswordIncorrect 以外で戻った: {err:?}"
+            "returned something other than ArchivePasswordIncorrect: {err:?}"
         );
     }
 
-    /// **ルートは鍵が無くても「在る」と答える**（#1397。実機検証で見つけた欠陥の回帰）。
+    /// **The root answers "present" even without a key** (#1397; a regression test for a defect
+    /// found during verification on a real machine).
     ///
-    /// `ArchiveSchemeProvider::resolve` は `exists(internal_path)` が偽なら理由を持たない
-    /// [`AppError::PathNotFound`]（「パスが見つかりません」）へ潰す。**ここで偽を返すと列挙まで
-    /// 辿り着けない**——つまり `archive://` を開こうとしてプロンプトを出す経路が成立しなくなる。
-    /// 実際、開いてから答えていたときはヘッダー暗号化 7z を開くと「パスが見つかりません」で
-    /// 終わっていた。子パスは鍵が無ければ `Err(ArchivePasswordRequired)` として上がる（#2127）。
+    /// `ArchiveSchemeProvider::resolve` collapses a false `exists(internal_path)` into
+    /// [`AppError::PathNotFound`], which carries no reason ("Path not found"). **If it returned
+    /// false here, the enumeration would never be reached** — that is, the route that shows a
+    /// prompt when trying to open `archive://` would no longer hold. In fact, back when it
+    /// answered after opening, opening a header-encrypted 7z ended with "Path not found". A child
+    /// path surfaces as `Err(ArchivePasswordRequired)` if there is no key (#2127).
     ///
-    /// 単体で `list_entries` を突く検査では**この穴は見えない**（あちらは正しく
-    /// `ArchivePasswordRequired` を返していた）。境界はルートの `exists` にある。
+    /// A check that pokes `list_entries` on its own **cannot see this hole** (that one correctly
+    /// returned `ArchivePasswordRequired`). The boundary is in the `exists` of the root.
     #[test]
     fn the_root_of_a_header_encrypted_7z_still_exists() {
         let temp_dir = tempfile::tempdir().unwrap();
@@ -971,7 +1001,8 @@ mod tests {
         make_encrypted_7z(&archive_path, "hunter2", true);
 
         let provider = SevenZArchiveProvider::default();
-        // 前提: 鍵が無いので一覧は「鍵が要る」で失敗する（＝材料が狙った形になっている）。
+        // Premise: there is no key, so the listing fails with "a key is needed" (= the material
+        // has the intended shape).
         assert!(matches!(
             provider.list_entries(&archive_path, None),
             Err(AppError::ArchivePasswordRequired(_))
@@ -979,19 +1010,21 @@ mod tests {
 
         assert!(
             provider.exists(&archive_path, Path::new(""), None).unwrap(),
-            "ルートが「無い」と答えると、鍵を尋ねる前に PathNotFound へ潰れる"
+            "if the root answers \"absent\", it collapses into PathNotFound before asking for a key"
         );
-        // 中のエントリは鍵が無ければ判定できないので「分からない」＝`Err(ArchivePasswordRequired)`。
+        // An entry inside cannot be judged without a key, so it is "unknown" =
+        // `Err(ArchivePasswordRequired)`.
         assert!(matches!(
             provider.exists(&archive_path, Path::new("secret.txt"), None),
             Err(AppError::ArchivePasswordRequired(_))
         ));
     }
 
-    /// **ヘッダーが平文なら、鍵が無くても一覧は出る。**
+    /// **If the header is plain text, the listing is shown even without a key.**
     ///
-    /// 「7z は鍵が無いと何も見えない」と一般化しないための境界。中身を読もうとしたときだけ
-    /// 失敗する（この形の鍵の可否は展開側 `verify_7z_password` が書き出す前に確かめる）。
+    /// A boundary so as not to generalize to "a 7z shows nothing without a key". It fails only
+    /// when the contents are about to be read (whether the key for this form is right is checked
+    /// by `verify_7z_password` on the extraction side before writing out).
     #[test]
     fn a_content_only_encrypted_7z_still_lists_its_entries() {
         let temp_dir = tempfile::tempdir().unwrap();
@@ -1001,7 +1034,7 @@ mod tests {
         let provider = SevenZArchiveProvider::default();
         let entries = provider
             .list_entries(&archive_path, None)
-            .expect("ヘッダーが平文なら一覧は出るべき");
+            .expect("the listing should be shown if the header is plain text");
         assert_eq!(
             entries.iter().map(|e| e.path.as_str()).collect::<Vec<_>>(),
             vec!["secret.txt"]
@@ -1010,13 +1043,14 @@ mod tests {
             provider
                 .read_entry(&archive_path, Path::new("secret.txt"), None)
                 .is_err(),
-            "鍵なしで中身が読めてしまった"
+            "the contents could be read without a key"
         );
     }
 
-    /// **7z のヘッダー読み取り・デコーダー構築の失敗も、読み口の記録を先に見る**（#2074 /
-    /// PR#2080 レビュー P2）。`sevenz-rust2` は鍵が非空なら I/O の失敗を `MaybeBadPassword` に
-    /// 包むので、鍵・破損の分類だけを通すと環境側の失敗が「パスワードが違います」に化ける。
+    /// **For 7z too, failures of reading the header and building the decoder look at the reader's
+    /// record first** (#2074 / PR#2080 review P2). `sevenz-rust2` wraps an I/O failure in
+    /// `MaybeBadPassword` when the key is non-empty, so passing only through the key / corruption
+    /// classification turns a failure on the environment's side into "Incorrect password".
     #[test]
     fn a_sevenz_failure_with_a_source_record_is_reported_as_io() {
         use windows::Win32::Foundation::ERROR_UNEXP_NET_ERR;
@@ -1024,16 +1058,16 @@ mod tests {
         let bad_password =
             || sevenz_rust2::Error::MaybeBadPassword(std::io::Error::other("wrapped"));
 
-        // 記録あり: 分類に回さず、原因の I/O エラーをそのまま返す。
+        // With a record: not routed to the classification; the causing I/O error is returned as is.
         let failure = SourceFailure::new();
         failure.record(&std::io::Error::from_raw_os_error(code));
         let err = sevenz_failure_or_io(&failure, bad_password(), |_| {
-            panic!("読み口の記録があるのに鍵・破損の分類へ回している")
+            panic!("routed to the key / corruption classification despite the reader's record")
         });
         assert!(matches!(&err, AppError::Io(e) if e.raw_os_error() == Some(code)));
-        assert!(failure.take().is_none(), "記録が消費されていない");
+        assert!(failure.take().is_none(), "the record was not consumed");
 
-        // 記録なし: 従来どおり分類に回る。
+        // Without a record: routed to the classification as before.
         let failure = SourceFailure::new();
         let err = sevenz_failure_or_io(&failure, bad_password(), |e| {
             password_error(e, Path::new("a.7z"))
@@ -1041,12 +1075,14 @@ mod tests {
         assert!(matches!(err, AppError::ArchivePasswordIncorrect(_)));
     }
 
-    /// **開く最中に読み口が再開し切れなければ、鍵の分類へ回さず I/O として返す**（#2082）。
+    /// **If the reader cannot finish resuming while opening, it is returned as I/O without being
+    /// routed to the key classification** (#2082).
     ///
-    /// ヘッダー暗号化 7z は鍵が非空だと `sevenz-rust2` が I/O 失敗を `MaybeBadPassword` に
-    /// 包むため、[`sevenz_failure_or_io`] を通さず [`password_error`] だけを通す実装だと
-    /// 環境側の失敗が「パスワードが違います」に化ける。`MAX_RETRIES` を超える回数
-    /// 読み口を失敗させ、再開し切れずに終わることを固定する。
+    /// For a header-encrypted 7z, `sevenz-rust2` wraps an I/O failure in `MaybeBadPassword` when
+    /// the key is non-empty, so an implementation that passes only through [`password_error`]
+    /// without [`sevenz_failure_or_io`] turns a failure on the environment's side into "Incorrect
+    /// password". Fails the reader more than `MAX_RETRIES` times to pin that it ends without
+    /// finishing resuming.
     #[test]
     fn a_source_failure_while_opening_is_reported_as_io_not_as_a_bad_password() {
         use crate::infrastructure::local_filesystem::archive_source::testing::Script;
@@ -1058,24 +1094,25 @@ mod tests {
 
         let bytes = std::fs::read(&archive_path).unwrap();
         let script = Script::new(bytes);
-        // MAX_RETRIES (3) を超える回数——再開し続けても最後には諦める。
+        // More than MAX_RETRIES (3) times — even if it keeps resuming, it gives up in the end.
         for _ in 0..4 {
             script.schedule_read_failure(0, 59);
         }
         let source =
-            ArchiveSource::with_opener(script, Duration::ZERO, None).expect("open は成功する");
+            ArchiveSource::with_opener(script, Duration::ZERO, None).expect("open succeeds");
 
         let err = match open_reader_with(source, Password::new("secret"), &archive_path) {
-            Ok(_) => panic!("読み口が失敗し続けているのに開けてしまった"),
+            Ok(_) => panic!("it opened even though the reader keeps failing"),
             Err(e) => e,
         };
         assert!(
             matches!(&err, AppError::Io(e) if e.raw_os_error() == Some(59)),
-            "ArchivePasswordIncorrect 等ではなく Io で戻るべき: {err:?}"
+            "it should come back as Io, not ArchivePasswordIncorrect etc.: {err:?}"
         );
     }
 
-    /// **開く最中の一過性の失敗は、開き直して再開すれば普通に開ける**（#2082）。
+    /// **A transient failure while opening can be opened normally if it is reopened and
+    /// resumed** (#2082).
     #[test]
     fn a_transient_failure_while_opening_is_recovered_by_reopening() {
         use crate::infrastructure::local_filesystem::archive_source::testing::Script;
@@ -1090,22 +1127,23 @@ mod tests {
         script.schedule_read_failure(0, 59);
         let opens = script.opens.clone();
         let source =
-            ArchiveSource::with_opener(script, Duration::ZERO, None).expect("open は成功する");
+            ArchiveSource::with_opener(script, Duration::ZERO, None).expect("open succeeds");
 
         let (reader, _failure) = open_reader_with(source, Password::new("secret"), &archive_path)
-            .expect("一過性の失敗は再開して開けるべき");
+            .expect("a transient failure should be resumed and opened");
         assert!(
             reader
                 .archive()
                 .files
                 .iter()
                 .any(|f| f.name() == "secret.txt"),
-            "再開後もヘッダーが正しく読めているべき"
+            "the header should be read correctly even after resuming"
         );
-        assert_eq!(opens.get(), 2, "初回 + 再開 1 回のはず");
+        assert_eq!(opens.get(), 2, "should be the first open + one resume");
     }
 
-    /// `push_archive_entries` で 1 ブロックに複数エントリを詰めたソリッド書庫を書く。
+    /// Writes a solid archive with several entries packed into one block via
+    /// `push_archive_entries`.
     fn push_solid_block(writer: &mut ArchiveWriter<File>, entries: &[(&str, Vec<u8>)]) {
         use sevenz_rust2::SourceReader;
 
@@ -1120,8 +1158,8 @@ mod tests {
             .expect("push solid entries");
     }
 
-    /// `read_entries_bounded` の結果を添字順の `Vec` に集める。各添字にちょうど 1 回届くことも
-    /// ここで表明する。
+    /// Collects the results of `read_entries_bounded` into a `Vec` in index order. It also asserts
+    /// here that each index is reached exactly once.
     fn collect_entries(
         provider: &SevenZArchiveProvider,
         archive_path: &Path,
@@ -1132,17 +1170,18 @@ mod tests {
         let mut slots: Vec<Option<Result<Vec<u8>, AppError>>> =
             (0..names.len()).map(|_| None).collect();
         provider.read_entries_bounded(archive_path, &paths, limit, None, &mut |i, r| {
-            assert!(slots[i].is_none(), "添字 {i} へ 2 回届いた");
+            assert!(slots[i].is_none(), "index {i} was reached twice");
             slots[i] = Some(r);
         });
         slots
             .into_iter()
             .enumerate()
-            .map(|(i, s)| s.unwrap_or_else(|| panic!("添字 {i} へ届かなかった")))
+            .map(|(i, s)| s.unwrap_or_else(|| panic!("index {i} was not reached")))
             .collect()
     }
 
-    /// ソリッド書庫から順不同に要求した各エントリが、正しいバイト列で 1 回ずつ届く（#2636）。
+    /// Each entry requested in arbitrary order from a solid archive is delivered once, with the
+    /// correct bytes (#2636).
     #[test]
     fn read_entries_bounded_solid_returns_each_wanted_entry() {
         let temp_dir = tempfile::tempdir().unwrap();
@@ -1170,10 +1209,12 @@ mod tests {
         assert_eq!(got[3].as_ref().unwrap(), &entries[1].1);
     }
 
-    /// `limit` を超える要求対象の直後にある要求対象が、位置のずれなく返る（#2636）。
+    /// A requested entry right after a requested entry that exceeds `limit` is returned without a
+    /// position shift (#2636).
     ///
-    /// `BlockDecoder::for_each_entries` は読み残しを捨てないので、上限超過分を読み捨てないと
-    /// 次のエントリの先頭がずれ、エラーにならず違うバイトが返る（または CRC で落ちる）。
+    /// `BlockDecoder::for_each_entries` does not discard what is left unread, so unless the part
+    /// beyond the limit is read and discarded, the start of the next entry is off and different
+    /// bytes are returned without an error (or it fails at the CRC).
     #[test]
     fn read_entries_bounded_drains_over_limit_entry_before_next_wanted() {
         let temp_dir = tempfile::tempdir().unwrap();
@@ -1195,11 +1236,12 @@ mod tests {
         assert_eq!(got[1].as_ref().unwrap(), &big[..5000]);
     }
 
-    /// 要るエントリを含まないブロックは復号しない（#2636）。
+    /// A block that contains no needed entry is not decoded (#2636).
     ///
-    /// 1 つ目のブロックの圧縮データを壊しても、2 つ目のブロックのエントリは読める。1 つ目を
-    /// 復号していれば復号/CRC エラーで落ちる。壊れていること自体は、1 つ目のエントリの要求が
-    /// Err になることで確かめる。
+    /// Even if the compressed data of the first block is broken, the entries of the second block
+    /// can be read. If the first had been decoded, it would fail with a decoding / CRC error. That
+    /// it is broken is itself confirmed by the request for an entry of the first block becoming
+    /// Err.
     #[test]
     fn read_entries_bounded_skips_blocks_without_wanted_entries() {
         let temp_dir = tempfile::tempdir().unwrap();
@@ -1222,7 +1264,7 @@ mod tests {
             &Password::empty(),
         )
         .expect("read archive");
-        assert_eq!(archive.blocks.len(), 2, "テストの前提: ブロックが 2 つ");
+        assert_eq!(archive.blocks.len(), 2, "premise of the test: two blocks");
         let start = 32 + archive.pack_pos() as usize;
         let len = archive.pack_sizes()[0] as usize;
 
@@ -1234,16 +1276,16 @@ mod tests {
 
         let provider = SevenZArchiveProvider::default();
 
-        // 壊れていることの確認: 1 つ目のブロックのエントリは読めない。
+        // Confirm that it is broken: the entry of the first block cannot be read.
         let broken = collect_entries(&provider, &archive_path, &["a1"], 1 << 20);
-        assert!(broken[0].is_err(), "1 つ目のブロックは壊れているはず");
+        assert!(broken[0].is_err(), "the first block should be broken");
         assert!(
             provider
                 .read_entry_bounded(&archive_path, Path::new("a1"), 1 << 20, None)
                 .is_err()
         );
 
-        // 2 つ目のブロックだけを要求すれば、1 つ目を復号せずに読める。
+        // If only the second block is requested, it can be read without decoding the first.
         let got = collect_entries(&provider, &archive_path, &["b1", "b0"], 1 << 20);
         assert_eq!(got[0].as_ref().unwrap(), &second_block[1].1);
         assert_eq!(got[1].as_ref().unwrap(), &second_block[0].1);
@@ -1254,16 +1296,17 @@ mod tests {
             second_block[1].1
         );
 
-        // 壊れたブロックの要求と同じ一括読みに混ざっても、別ブロックの要求は巻き添えにならない。
-        // ブロックの失敗で未着の全件を落とすと、b0 まで失敗して落ちる（非ソリッドなら壊れた
-        // 1 枚で可視範囲の残りが全部アイコンになる）。
+        // Even when mixed into the same batch read as a request for the broken block, a request
+        // for another block is not dragged along. If a block failure dropped every request not yet
+        // delivered, even b0 would fail and the test would fail (for a non-solid archive, one
+        // broken piece would turn the rest of the visible range into icons).
         let mixed = collect_entries(&provider, &archive_path, &["a1", "b0", "a0"], 1 << 20);
         assert!(mixed[0].is_err(), "{:?}", mixed[0].as_ref().map(Vec::len));
         assert_eq!(mixed[1].as_ref().unwrap(), &second_block[0].1);
         assert!(mixed[2].is_err(), "{:?}", mixed[2].as_ref().map(Vec::len));
     }
 
-    /// 取り消し済みなら、どの添字にもちょうど 1 回 `OperationCancelled` が届く（#2636）。
+    /// If already canceled, `OperationCancelled` reaches every index exactly once (#2636).
     #[test]
     fn read_entries_bounded_cancelled_delivers_cancelled_to_every_index() {
         let temp_dir = tempfile::tempdir().unwrap();
@@ -1285,11 +1328,13 @@ mod tests {
             &mut |i, r| got.push((i, matches!(r, Err(AppError::OperationCancelled)))),
         );
         got.sort();
-        // 見つからないパスは列挙の段階で届くので取り消しにはならない。他は取り消し。
+        // A path that is not found is delivered at the enumeration stage, so it is not a
+        // cancellation. The others are canceled.
         assert_eq!(got, vec![(0, true), (1, true), (2, false)]);
     }
 
-    /// 書庫を開けないときは、全添字へちょうど 1 回失敗が届き、元の `io::Error` は 1 件に残る。
+    /// When the archive cannot be opened, a failure reaches every index exactly once, and the
+    /// original `io::Error` remains in one of them.
     #[test]
     fn read_entries_bounded_open_failure_reaches_every_index_once() {
         let temp_dir = tempfile::tempdir().unwrap();
@@ -1305,7 +1350,7 @@ mod tests {
                 calls += 1;
                 match r {
                     Err(AppError::Io(e)) => got[i] = Some(e.kind()),
-                    other => panic!("添字 {i}: {:?}", other.map(|b| b.len())),
+                    other => panic!("index {i}: {:?}", other.map(|b| b.len())),
                 }
             },
         );
@@ -1316,7 +1361,8 @@ mod tests {
         );
     }
 
-    /// 長さ 0 のエントリと、見つからないパスが混ざっても、他の件は正しく届く（#2636）。
+    /// Even when a zero-length entry and a path that is not found are mixed in, the other items are
+    /// delivered correctly (#2636).
     #[test]
     fn read_entries_bounded_empty_entry_returns_empty() {
         let temp_dir = tempfile::tempdir().unwrap();

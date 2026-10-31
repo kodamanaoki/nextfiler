@@ -1,207 +1,216 @@
-# 登録フォルダー（ブックマーク）詳細仕様
+# Bookmarks (Registered Folders) Detailed Specification
 
-頻繁にアクセスするパスを登録し、アドレスバーや専用ダイアログから素早くジャンプできる機能の仕様。
-ローカルパスに加え、SharePoint / OneDrive / Dropbox / Google Drive などの URL 形式パスも登録できる。
+The specification of the feature that registers frequently accessed paths and lets you jump to them quickly from the address bar or a dedicated dialog.
+In addition to local paths, URL-form paths such as SharePoint / OneDrive / Dropbox / Google Drive can be registered.
 
 ---
 
-## 1. データモデル
+## 1. Data model
 
 ### 1.1 RegisteredFolder
 
-`src/domain/config.rs` に定義される登録フォルダーの単位:
+The unit of a bookmark, defined in `src/domain/config.rs`:
 
 ```rust
 pub struct RegisteredFolder {
-    pub path: String,           // ローカルパス または クラウド URL
-    pub label: Option<String>,  // 表示ラベル（None なら path から導出）
-    pub cascade: bool,          // #1359: カスケード宛先メニューで階層サブメニューとして展開する（既定 false）
-    pub alias: Option<String>,  // #1461: アドレス欄・移動先ダイアログで `/名前` と打って開くための別名（None なら無し）
+    pub path: String,           // local path or cloud URL
+    pub label: Option<String>,  // display label (derived from path when None)
+    pub cascade: bool,          // #1359: expand as a hierarchical submenu in the cascading destination menu (default false)
+    pub alias: Option<String>,  // #1461: an alias for opening by typing `/name` in the address bar and the destination dialog (none when None)
 }
 ```
 
-| フィールド | 型 | 既定 | 保存 |
+| Field | Type | Default | Saving |
 | --- | --- | --- | --- |
-| `path` | `String` | （必須） | 常に出力 |
-| `label` | `Option<String>` | `None` | `None` なら省略 |
-| `cascade` | `bool` | `false` | `false` なら省略（`true` のときだけ `cascade = true`） |
-| `alias` | `Option<String>` | `None` | `None` なら省略（キーごと出さない） |
+| `path` | `String` | (required) | Always written |
+| `label` | `Option<String>` | `None` | Omitted when `None` |
+| `cascade` | `bool` | `false` | Omitted when `false` (`cascade = true` only when `true`) |
+| `alias` | `Option<String>` | `None` | Omitted when `None` (the key itself is not written) |
 
-- `alias`（#1461）は `/alias` で開くための別名。綴りの規則・重複の扱い・解決順（内蔵フォルダー名より
-  優先）は [アドレスバー仕様 §12](../ui/address_bar.md#12-folder-aliases-1461) を参照。
+- `alias` (#1461) is an alias for opening with `/alias`. For the spelling rules, the handling of
+  duplicates and the resolution order (takes precedence over built-in folder names), see
+  [address bar specification §12](../ui/address_bar.md#12-folder-aliases-1461).
 
-- `path` を欠く（または空白だけの）エントリは読み込み時に**そのエントリだけ**が捨てられる（#1289）。
-  設定ファイル全体や他のエントリは巻き添えにならない。詳細は
-  [設定ファイル仕様](configuration.md#エラーハンドリング方針)。
-- `display_label()` は `label` があればそれを、無ければ `path` の末尾コンポーネントを返す。`path` が
-  `https://` / `file://` / `archive://` で始まる場合は、末尾コンポーネントを URL デコードして人が
-  読みやすい形にする（ネイティブパスはデコードしない。実在ディレクトリ名の `%` を変えないため）。
+- An entry that lacks `path` (or has only whitespace) causes **only that entry** to be discarded at load
+  time (#1289). The whole config file and the other entries are not dragged along. For the details, see
+  [configuration specification](configuration.md#error-handling-policy).
+- `display_label()` returns `label` if there is one, otherwise the last component of `path`. When `path`
+  starts with `https://` / `file://` / `archive://`, the last component is URL-decoded into a form that
+  is easy for people to read (native paths are not decoded, so that a `%` in the name of an existing
+  directory is not changed).
 
-### 1.2 永続化フィールド
+### 1.2 Persisted field
 
-`AppConfig` に次のフィールドとして保持し、設定ファイル（TOML）にシリアライズされる:
+It is held in `AppConfig` as the following field and serialized into the config file (TOML):
 
 ```rust
 pub registered_folders: Option<Vec<RegisteredFolder>>,
 ```
 
-TOML 表現例:
+TOML example:
 
 ```toml
 registered_folders = [
-    { path = "C:\\Users\\user\\Documents", label = "ドキュメント" },
+    { path = "C:\\Users\\user\\Documents", label = "Documents" },
     { path = "https://contoso.sharepoint.com/sites/Team/Shared%20Documents", label = "Team" },
-    { path = "D:\\Archive" },  # label は None のため省略される
-    { path = "D:\\Work\\docs", alias = "docs" },  # アドレス欄で /docs と打つとここへ移動する
+    { path = "D:\\Archive" },  # label is omitted because it is None
+    { path = "D:\\Work\\docs", alias = "docs" },  # typing /docs in the address bar moves here
 ]
 ```
 
-エントリ数が増えても設定ファイルが冗長にならないよう、各エントリはインラインテーブルの
-配列としてまとめて書き出される。`config_repository` の保存時に `toml_edit` で整形している
-（`toml::to_string` 既定のテーブル配列 `[[registered_folders]]` ではない）。読み込み側は
-serde のデシリアライズで両書式を区別なく扱うため、旧来のテーブル配列形式の設定ファイルも
-そのまま読み込める。
+So that the config file does not become verbose as the number of entries grows, the entries are written
+together as an array of inline tables. `config_repository` formats it with `toml_edit` when saving (it is
+not the default table array `[[registered_folders]]` of `toml::to_string`). The reading side handles both
+formats without distinction through serde deserialization, so a config file in the old table-array form
+can also be loaded as it is.
 
-保存先は実行ファイル（`nextfiler.exe`）と同じディレクトリの `config.toml`。パスを決めるのは
-`infrastructure::app_paths::config_file()`（`data_dir()` が `current_exe()` の親ディレクトリ）で、
-`src/main.rs` はそれを呼んで `ConfigRepository` へ渡すだけ。
-詳細は [設定仕様](configuration.md) を参照。
+The save location is `config.toml` in the same directory as the executable (`nextfiler.exe`). The path is
+decided by `infrastructure::app_paths::config_file()` (`data_dir()` is the parent directory of
+`current_exe()`), and `src/main.rs` only calls it and passes the result to `ConfigRepository`.
+For the details, see [configuration specification](configuration.md).
 
 ---
 
 ## 2. RegisteredFolderManager
 
-`src/application/registered_folder_manager.rs`。登録フォルダーの状態をスレッドセーフに管理する
-アプリケーション層のコンポーネント。
+`src/application/registered_folder_manager.rs`. An application-layer component that manages the state of
+bookmarks in a thread-safe way.
 
 ```rust
 pub struct RegisteredFolderManager {
     folders: Mutex<Vec<RegisteredFolder>>,
-    registered_cursor: Mutex<usize>,  // next_registered / prev_registered のカーソル位置（名残。下表）
-    generation: AtomicU64,            // #1431: 一覧の世代。中身が実際に変わった変更でだけ進む
+    registered_cursor: Mutex<usize>,  // cursor position of next_registered / prev_registered (a remnant; see the table below)
+    generation: AtomicU64,            // #1431: generation of the list. Advances only on a change that actually changed the contents
 }
 ```
 
-| メソッド | 役割 |
+| Method | Role |
 | --- | --- |
-| `add(path)` | 同一パスが未登録なら追加（ラベルは `None`） |
-| `add_with_label(path, label)` | ラベル付きで追加 |
-| `get()` | 全登録フォルダーのリストを取得（複製） |
-| `remove(path)` | 指定パスを削除（無ければ何もしない） |
-| `rename(path, label)` | 指定パスのラベルを変更（`None` で削除） |
-| `set_alias(index, alias)` | 指定インデックスのエイリアス（#1461）を設定。`None`・空白だけで解除。使えない綴り（`AliasRejection::Invalid`）と、大文字小文字を無視した他の行との重複（`Duplicate`）は拒否する。内蔵フォルダー名と同名は許可（ユーザー定義が優先＝上書き）。範囲外は何もしない |
-| `move_up(index)` / `move_down(index)` | 並び順を 1 つ上/下へ入れ替え |
-| `set_cascade(index, cascade) -> bool` | 指定インデックスの「階層メニューで展開」フラグ（#1359）を設定する。範囲外なら何もせず `false`、成功で `true` |
-| `load_state(...)` | 設定から状態をロードし、既存内容を置き換え |
-| `to_vec()` | 現在の状態を `Vec<RegisteredFolder>` で返す（設定保存用） |
-| `generation() -> u64` | 一覧の世代（#1431）。`add` / `add_with_label` / `remove` / `rename` / `set_cascade` / `set_alias` / `move_up` / `move_down` / `load_state` のうち**中身が実際に変わったもの**でだけ進む（同一パスの再追加・存在しないパスの削除・同じ値の設定などは進めない。`load_state` だけは差分を取らず必ず進める） |
-| `snapshot() -> (u64, Vec<RegisteredFolder>)` | 世代と一覧を**同じロックの下で**読む。世代は `folders` のロックを握ったまま進めるので「新しい一覧に古い世代」の組は作られない |
-| `next_registered()` / `prev_registered()` | カーソルを進め/戻し、対応するパスを返す（端で循環）。登録 0 件なら `None`。**名残であり現行ビルドは使わない**（参照はこのファイルのテストだけ。アドレスバーの送り（端で止まり循環しない）は [§ 3.1](#31-アドレスバーからの呼び出し) の `AddressBarMode::RegisteredFolder` が自前の `cursor` で行う） |
+| `add(path)` | Adds if the same path is not registered yet (label is `None`) |
+| `add_with_label(path, label)` | Adds with a label |
+| `get()` | Gets the list of all bookmarks (a copy) |
+| `remove(path)` | Removes the given path (does nothing if absent) |
+| `rename(path, label)` | Changes the label of the given path (`None` removes it) |
+| `set_alias(index, alias)` | Sets the alias (#1461) of the given index. `None` or whitespace only clears it. Rejects a spelling that cannot be used (`AliasRejection::Invalid`) and a duplicate with another row ignoring case (`Duplicate`). The same name as a built-in folder is allowed (the user definition takes precedence = overrides). Does nothing when out of range |
+| `move_up(index)` / `move_down(index)` | Swaps the order up/down by one |
+| `set_cascade(index, cascade) -> bool` | Sets the "expand as a hierarchical menu" flag (#1359) of the given index. Does nothing and returns `false` when out of range, `true` on success |
+| `load_state(...)` | Loads the state from the settings, replacing the existing contents |
+| `to_vec()` | Returns the current state as `Vec<RegisteredFolder>` (for saving the settings) |
+| `generation() -> u64` | The generation of the list (#1431). Advances only for those of `add` / `add_with_label` / `remove` / `rename` / `set_cascade` / `set_alias` / `move_up` / `move_down` / `load_state` **that actually changed the contents** (re-adding the same path, removing a nonexistent path, setting the same value and the like do not advance it. Only `load_state` takes no diff and always advances it) |
+| `snapshot() -> (u64, Vec<RegisteredFolder>)` | Reads the generation and the list **under the same lock**. The generation is advanced while holding the `folders` lock, so a pair of "a new list with an old generation" is never made |
+| `next_registered()` / `prev_registered()` | Advances/moves back the cursor and returns the corresponding path (wraps around at the ends). `None` when there are 0 registrations. **A remnant that the current build does not use** (the only references are the tests in this file. The address bar's stepping (stops at the ends and does not wrap) is done by `AddressBarMode::RegisteredFolder` of [§ 3.1](#31-calling-from-the-address-bar) with its own `cursor`) |
 
 ---
 
-## 3. UI と呼び出し導線
+## 3. UI and call routes
 
-### 3.1 アドレスバーからの呼び出し
+### 3.1 Calling from the address bar
 
-`src/presentation/keyboard/handlers/address_bar.rs`。アドレスバーの入力モードを次の enum で管理する:
+`src/presentation/keyboard/handlers/address_bar.rs`. The input mode of the address bar is managed with this enum:
 
 ```rust
 enum AddressBarMode {
     Normal,
-    History { cursor, saved_text },           // 入力履歴
-    RegisteredFolder { cursor, saved_text },  // 登録フォルダー
+    History { cursor, saved_text },           // input history
+    RegisteredFolder { cursor, saved_text },  // bookmarks
 }
 ```
 
-| 操作 | 動作 |
+| Operation | Behavior |
 | --- | --- |
-| `Normal` 状態で ↓（VK_DOWN） | `RegisteredFolder` モードへ遷移し、先頭の登録フォルダーを表示（登録 0 件なら何もしない） |
-| `RegisteredFolder` 中の ↓ / ↑ | 次 / 前の登録フォルダーへ。末尾では停止（循環しない）。先頭でさらに ↑ を押すと `Normal` に復帰 |
-| Enter（VK_RETURN） | 表示中のパスを確定してナビゲーション |
-| Esc（VK_ESCAPE） | 元のテキストを復元して `Normal` に戻る |
+| ↓ (VK_DOWN) in the `Normal` state | Moves to `RegisteredFolder` mode and shows the first bookmark (does nothing when there are 0 registrations) |
+| ↓ / ↑ in `RegisteredFolder` | To the next / previous bookmark. Stops at the end (does not wrap). Pressing ↑ once more at the first one returns to `Normal` |
+| Enter (VK_RETURN) | Confirms the path being shown and navigates |
+| Esc (VK_ESCAPE) | Restores the original text and returns to `Normal` |
 
 > [!NOTE]
-> アドレスバーの ↑（VK_UP）は入力履歴（`History`）の呼び出しに割り当てられている。登録フォルダーは
-> ↓（VK_DOWN）側に対応する。詳細は [keyboard.md](keyboard.md) を参照。
+> ↑ (VK_UP) in the address bar is assigned to recalling the input history (`History`). The registered
+> folders correspond to the ↓ (VK_DOWN) side. For the details, see [keyboard.md](keyboard.md).
 
-移動先・宛先ダイアログ（`FileOperationDialog`。[layout.md](../ui/layout.md) §4）も、上と同じ
-`DialogMode::RegisteredFolder` による ↓ 循環を持つ。利用者の打鍵（プログラムの書き換えでない
-`EN_CHANGE`）は循環モードを `Normal` へ戻す——戻さないと確定が循環中の控えを指したままになり、
-打った文字列が捨てられてしまうため（#2317）。
+The move-to / destination dialog (`FileOperationDialog`. [layout.md](../ui/layout.md) §4) also has the
+same ↓ cycling through `DialogMode::RegisteredFolder` as above. The user's keystroke (an `EN_CHANGE` that
+is not a program rewrite) returns the cycling mode to `Normal` — otherwise the confirmation would still
+point at the saved text in the middle of the cycle, and the string the user typed would be discarded
+(#2317).
 
-### 3.2 登録フォルダーダイアログ
+### 3.2 Bookmarks dialog
 
-`src/presentation/dialogs/registered_folder_dialog.rs`。登録フォルダーを一覧表示する独立ダイアログ。
+`src/presentation/dialogs/registered_folder_dialog.rs`. An independent dialog that lists the bookmarks.
 
-- リストボックス + 「実行」「閉じる」ボタンで構成。転送先として開いたとき（`Ctrl+K` / `Ctrl+M`、
-  `action_label` が `Some`）だけ［階層から選ぶ…］（#1359）を足す
-- `1`〜`9` キーで直接選択、Enter またはダブルクリックで確定
-- 戻り値は `(Option<RegisteredFolderPick>, bool)` = （選ばれたもの, 変更有無）。
-  `RegisteredFolderPick` は `Path(String)`（一覧の登録フォルダー）か `Cascade`（［階層から選ぶ…］）
-- 絞り込みつきの横断ジャンプ（登録フォルダー・ピン留め・ドライブ・定番フォルダー・訪問履歴）は
-  `go-to-place`（[commands.md](commands.md#場所へ移動)）が担う。このダイアログは登録の管理と転送先の
-  選択のために残す
+- Made of a list box + "Go" and "Close" buttons. Only when it is opened as a transfer destination
+  (`Ctrl+K` / `Ctrl+M`, `action_label` is `Some`) is [Browse Tree…] (#1359) added
+- Direct selection with the `1` to `9` keys; Enter or a double-click confirms
+- The return value is `(Option<RegisteredFolderPick>, bool)` = (what was picked, whether anything changed).
+  `RegisteredFolderPick` is `Path(String)` (a bookmark of the list) or `Cascade` ([Browse Tree…])
+- The cross-jump with filtering (bookmarks, Pinned, drives, standard folders, visit history) is
+  handled by `go-to-place` ([commands.md](commands.md), the "Go to Place" section). This dialog is kept
+  for managing registrations and choosing a transfer destination
 
-### 3.3 登録フォルダーへの転送（`Ctrl+K` / `Ctrl+M`）とカスケード宛先メニュー（#1359）
+### 3.3 Transfer to a bookmark (`Ctrl+K` / `Ctrl+M`) and the cascading destination menu (#1359)
 
-選択項目を登録フォルダーへコピー / 移動する入口は 2 つあり、**宛先の選び方だけが違う**。
+There are 2 entry points that copy / move the selected items to a bookmark, and **only how the
+destination is chosen differs**.
 
-| コマンド | 既定キー | 宛先の選び方 |
+| Command | Default key | How the destination is chosen |
 | --- | --- | --- |
-| `copy-to-registered` / `move-to-registered` | `Ctrl+K` / `Ctrl+M` | 3.2 のダイアログ（一覧） |
-| `copy-to-folder-menu` / `move-to-folder-menu` | なし（パレット・`[keybindings]` の名前指定） | カスケード宛先メニュー（階層ポップアップ） |
+| `copy-to-registered` / `move-to-registered` | `Ctrl+K` / `Ctrl+M` | The dialog of 3.2 (a list) |
+| `copy-to-folder-menu` / `move-to-folder-menu` | None (by name in the palette and `[keybindings]`) | The cascading destination menu (a hierarchical popup) |
 
-ダイアログの［階層から選ぶ…］は、同じ対象のままカスケード宛先メニューへ切り替える（ダイアログを
-閉じてから `ModalDialogKind::TransferCascadeMenu` を投函し直す——モーダルループを入れ子にしない）。
+[Browse Tree…] of the dialog switches to the cascading destination menu with the same targets (it closes
+the dialog and then posts `ModalDialogKind::TransferCascadeMenu` again — so that the modal loop is not
+nested).
 
-対象の確定（選択が空・登録 0 件・対象の FS を引けないときの扱い）は両入口で
-`FileOperationController::registered_transfer_sources` の 1 か所、宛先が決まった後（合成ビューの拒否・
-冗長判定・投入）は `finish_registered_transfer` の 1 か所を通る。
+Fixing the targets (what to do when the selection is empty, there are 0 registrations, or the targets'
+file system cannot be found) goes through the single place `FileOperationController::registered_transfer_sources`
+for both entry points, and what comes after the destination is decided (rejecting a synthetic view,
+the redundancy check, submitting) goes through the single place `finish_registered_transfer`.
 
-カスケード宛先メニュー（`window_state/cascade_dest_menu.rs`）の形:
+The shape of the cascading destination menu (`window_state/cascade_dest_menu.rs`):
 
-- ルートに登録フォルダーを並べる（先頭 9 件に数字キー）。`cascade = true` の登録フォルダーは
-  サブメニュー、それ以外はその場で確定する項目。
-- サブメニューの先頭は常に「このフォルダーへ」。その下に子フォルダーをサブメニューとして並べる
-  （子を持つかは開くまで分からないので、全部を矢印付きにする）。
-- 子フォルダーは**開いたときに**列挙する（[ポップアップの遅延サブメニュー](../ui/popup_menu.md)）。
-  列挙中は「読み込み中…」を出し、「このフォルダーへ」は待たずに選べる。列挙はパンくずのフライアウト
-  （#825）と同じ `TreeExpansionJob` で、隠しフォルダーの扱い・既知フォルダー名・上限 100 件
-  （超えた件数は「他 N 件は表示していません」）も同じ。
-- 列挙できない（未ログインのクラウド・アクセス拒否・通信断）ときは「サブフォルダーを読み込めません
-  でした」と出す。「サブフォルダーはありません」とは区別する（読めなかっただけの場所を空と偽らない）。
-- 子フォルダーの FS は、開いたときのアクティブペインのナビゲーターで解決する（宛先 FS と同じ）。
-- 列挙は 1 フォルダーにつき 1 回だけ投げ、別のサブメニューへ移っても取り消さない（戻ったときに結果を
-  そのまま使う）。取り消すのはメニューを閉じたとき。読み込めなかったフォルダーも、そのメニューを
-  閉じるまでは読み直さない（開き直せば改めて読む）。
+- The bookmarks are listed at the root (number keys on the first 9). A bookmark with
+  `cascade = true` is a submenu; the others are items that confirm on the spot.
+- The first entry of a submenu is always "To this folder". Below it, the child folders are listed as
+  submenus (whether one has children is not known until it is opened, so all of them get an arrow).
+- The child folders are enumerated **when opened** ([lazy submenus of the popup](../ui/popup_menu.md)).
+  While enumerating, "Loading…" is shown, and "To this folder" can be chosen without waiting. The
+  enumeration is the same `TreeExpansionJob` as the breadcrumb flyout (#825), and the handling of hidden
+  folders, the known folder names and the limit of 100 items (the count beyond it is "{count} more not
+  shown") are also the same.
+- When it cannot be enumerated (a cloud that is not signed in, access denied, a lost connection), "Could
+  not read subfolders" is shown. It is distinguished from "No subfolders" (a place that merely could not
+  be read is not falsely presented as empty).
+- The file system of the child folders is resolved with the navigator of the active pane at the time of
+  opening (the same as the destination file system).
+- The enumeration is issued only once per folder and is not canceled when moving to another submenu (the
+  result is used as it is when coming back). It is canceled when the menu is closed. A folder that could
+  not be read is also not read again until that menu is closed (opening it again reads it anew).
 
-As/R の DIRECTORY コマンドにある「ファイルも選べる」「上位階層を参照する」は持たない。
+It does not have the "files can also be chosen" and "refer to the upper hierarchy" of the DIRECTORY command of As/R.
 
-### 3.4 設定ダイアログのブックマークパネル
+### 3.4 Bookmarks panel of the settings dialog
 
-`src/presentation/dialogs/settings_dialog/category/panel_bookmark.rs`。設定ダイアログ内で登録フォルダーを
-CRUD・並べ替えする。
+`src/presentation/dialogs/settings_dialog/category/panel_bookmark.rs`. Does CRUD and reordering of the
+bookmarks inside the settings dialog.
 
-| ボタン | 動作 |
+| Button | Behavior |
 | --- | --- |
-| 追加 | Win32 `IFileOpenDialog`（フォルダー選択）でパスを選び追加 |
-| 削除 | 選択行を削除 |
-| 上へ / 下へ | 選択行の並び順を入れ替え |
-| 階層メニューで展開（チェック） | 選択行の `cascade` を切り替える（#1359）。未選択なら無効。展開する行は一覧の末尾に ` ▸` |
-| エイリアス（テキスト欄） | 選択行の `alias` を編集する（#1461）。未選択なら無効。打鍵中は `check_alias` で検証だけしてバルーンで知らせ、フォーカスを外したとき・OK のときに `set_alias` で保存する。拒否された綴りは保存せず欄を保存値へ戻す。設定した行は一覧に ` /alias` を添える（` ▸` の手前） |
-| フォルダーバーを表示する（チェック） | このパネルには無い。`window.show_folder_bar`（#1431）のチェックボックスは「表示 › レイアウト」パネル（`panel_layout.rs`）にある（#2589 で移設） |
+| Add | Picks a path with the Win32 `IFileOpenDialog` (folder selection) and adds it |
+| Delete | Deletes the selected row |
+| Up / Down | Swaps the order of the selected row |
+| Expand as cascading menu (check box) | Toggles `cascade` of the selected row (#1359). Disabled when nothing is selected. A row that expands gets ` ▸` at the end of the list entry |
+| Alias (text field) | Edits `alias` of the selected row (#1461). Disabled when nothing is selected. While typing, it only validates with `check_alias` and notifies with a balloon, and saves with `set_alias` when focus leaves and at OK. A rejected spelling is not saved and the field is returned to the saved value. A row that has one gets ` /alias` added to the list entry (before the ` ▸`) |
+| Show folder bar (check box) | Not in this panel. The check box of `window.show_folder_bar` (#1431) is in the "View › Layout" panel (`panel_layout.rs`) (moved there in #2589) |
 
-OK 確定時に `config.registered_folders = manager.to_vec()` を設定へ反映し、設定リポジトリ経由で保存する。
+At OK, `config.registered_folders = manager.to_vec()` is reflected in the settings and saved via the settings repository.
 
-### 3.5 フォルダーバー（#1431）
+### 3.5 Folder bar (#1431)
 
-登録フォルダーをヘッダー帯の 3 行目に 1 件 1 ボタンで常時並べる常設バー。クリックでアクティブペインを移動し、ファイルのドロップでそのフォルダーへコピー / 移動する。ボタンの並びと同期（`generation` / `snapshot` を使った世代照合）、`notify_changed` を呼ぶ変更経路、ドロップの宛先 `DropDestination::RegisteredFolder` は [フォルダーバー仕様](../ui/folder_bar.md) を参照。
+A permanent bar that always lines up the bookmarks in the 3rd row of the header band, one button per entry. A click moves the active pane, and dropping files copies / moves them to that folder. For the order of the buttons and the synchronization (generation matching using `generation` / `snapshot`), the change routes that call `notify_changed`, and the drop destination `DropDestination::RegisteredFolder`, see the [folder bar specification](../ui/folder_bar.md).
 
 ---
 
-## 4. 関連ドキュメント
+## 4. Related documents
 
-- [キーボードショートカット](keyboard.md) — アドレスバーのキー操作
-- [フォルダーバー](../ui/folder_bar.md) — 登録フォルダーの常設バー（#1431）
-- [アドレスバー UI 仕様](../ui/address_bar.md) — §12 にフォルダーエイリアス（`/alias`・`/$ラベル`・`~`、#1461）の展開規則
+- [Keyboard shortcuts](keyboard.md) — key operations of the address bar
+- [Folder bar](../ui/folder_bar.md) — the permanent bar of bookmarks (#1431)
+- [Address bar UI specification](../ui/address_bar.md) — the expansion rules of folder aliases (`/alias`, `/$label`, `~`, #1461) in §12

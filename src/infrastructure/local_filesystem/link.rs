@@ -1,8 +1,9 @@
-//! ローカル FS でのリンク作成（シンボリックリンク / ハードリンク / ジャンクション。#1342）。
+//! Link creation on the local file system (symbolic link / hard link / junction; #1342).
 //!
-//! ハードリンクとシンボリックリンクは `std::fs` / `std::os::windows::fs` に素直な API がある。
-//! ジャンクションには標準ライブラリの API が無いため、`REPARSE_DATA_BUFFER`（MountPoint 形）を
-//! 手組みして `FSCTL_SET_REPARSE_POINT` で書き込む。
+//! Hard links and symbolic links have straightforward APIs in `std::fs` /
+//! `std::os::windows::fs`. The standard library has no API for junctions, so a
+//! `REPARSE_DATA_BUFFER` (MountPoint form) is assembled by hand and written with
+//! `FSCTL_SET_REPARSE_POINT`.
 
 use crate::domain::error::AppError;
 use crate::domain::link::LinkKind;
@@ -19,7 +20,8 @@ use windows::Win32::System::Ioctl::FSCTL_SET_REPARSE_POINT;
 use windows::Win32::System::SystemServices::IO_REPARSE_TAG_MOUNT_POINT;
 use windows::core::PCWSTR;
 
-/// `dest_dir` 直下に `name` という名前で `target` を指すリンクを作り、実際に作った場所を返す。
+/// Creates a link named `name` directly under `dest_dir` that points at `target`, and returns
+/// the place where it was actually created.
 pub fn create_link(
     dest_dir: &Path,
     name: &str,
@@ -27,7 +29,7 @@ pub fn create_link(
     kind: LinkKind,
 ) -> Result<PathBuf, AppError> {
     validation::validate_new_file_name(name)?;
-    // 他の crud 操作と同じく入口で正規化する（`crud::create_file` 参照）。
+    // Normalize at the entry point, as the other crud operations do (see `crud::create_file`).
     let dest_dir = crate::domain::virtual_path::normalize_path_buf(dest_dir);
     let link_path = dest_dir.join(name);
 
@@ -37,8 +39,8 @@ pub fn create_link(
             Ok(link_path)
         }
         LinkKind::Symbolic { relative } => {
-            // dangling（実体が無い）ターゲットは `metadata` が失敗する。その場合はエラーに
-            // せず、ファイル用のシンボリックリンクとして作る。
+            // `metadata` fails for a dangling target (one with no real entity). In that case, do
+            // not make it an error; create it as a symbolic link for a file.
             let is_dir = std::fs::metadata(target)
                 .map(|m| m.is_dir())
                 .unwrap_or(false);
@@ -63,20 +65,21 @@ pub fn create_link(
     }
 }
 
-/// `std::io::Error` を、原因が分かるものだけ専用の [`AppError`] へ分類する。それ以外は
-/// [`AppError::Io`] のまま返す。
+/// Classifies a `std::io::Error` into a dedicated [`AppError`] only when the cause is known.
+/// Anything else is returned as [`AppError::Io`].
 pub(crate) fn classify_link_error(e: std::io::Error) -> AppError {
     match e.raw_os_error() {
-        // ERROR_PRIVILEGE_NOT_HELD: シンボリックリンクの作成権限が無い。
+        // ERROR_PRIVILEGE_NOT_HELD: no privilege to create a symbolic link.
         Some(1314) => AppError::LinkPrivilegeRequired,
-        // ERROR_NOT_SAME_DEVICE: ハードリンクの出所と宛先が別ボリューム。
+        // ERROR_NOT_SAME_DEVICE: the source and the destination of a hard link are on different
+        // volumes.
         Some(17) => AppError::HardLinkAcrossVolumes,
         _ => AppError::Io(e),
     }
 }
 
-/// `target` が UNC パス（`\\server\share\...` / `\\?\UNC\server\share\...`）かどうか。
-/// ジャンクションはネットワークパスを指せないため、作成前にここで弾く。
+/// Whether `target` is a UNC path (`\\server\share\...` / `\\?\UNC\server\share\...`).
+/// A junction cannot point at a network path, so it is rejected here before creation.
 fn is_unc(target: &Path) -> bool {
     matches!(
         target.components().next(),
@@ -85,17 +88,20 @@ fn is_unc(target: &Path) -> bool {
     )
 }
 
-/// ディレクトリジャンクションを作る。
+/// Creates a directory junction.
 ///
-/// 手順: (1) 器となる空フォルダーを作る、(2) `FILE_FLAG_OPEN_REPARSE_POINT` で開く、
-/// (3) `REPARSE_DATA_BUFFER`（MountPoint 形）を組み立てる、(4) `FSCTL_SET_REPARSE_POINT` で
-/// 書き込む。(2)〜(4) のどこかで失敗したら (1) で作った器を消してからエラーを返す
-/// （空フォルダーだけが残るのを防ぐ）。
+/// Steps: (1) create an empty folder as the container, (2) open it with
+/// `FILE_FLAG_OPEN_REPARSE_POINT`, (3) assemble the `REPARSE_DATA_BUFFER` (MountPoint form),
+/// (4) write it with `FSCTL_SET_REPARSE_POINT`. If any of (2) to (4) fails, the container created
+/// in (1) is removed before the error is returned (to prevent only an empty folder from being
+/// left behind).
 ///
-/// 器を消すのも失敗しうる（器に DELETE を与えない継承 ACE・他プロセスが器のハンドルを掴んで
-/// いる等）。そのときは空フォルダーが `link_path` に残り、呼び出し側が「上書き」の巻き戻しで
-/// 既存を戻す先を塞ぐ（#2359。呼び出し側は戻せなかったことを `LinkReplaceKeptAside` で
-/// 知らせる）。返すのは元の失敗のままで、残したことはログに出す。
+/// Removing the container can fail too (an inheritable ACE that does not give DELETE on the
+/// container, another process holding a handle to the container, and so on). Then the empty folder
+/// stays at `link_path` and blocks the place where the caller's "overwrite" rollback would put the
+/// existing item back (#2359; the caller reports that it could not restore with
+/// `LinkReplaceKeptAside`). What is returned is the original failure as it was, and the fact that
+/// the folder was left is written to the log.
 fn create_junction(link_path: &Path, target: &Path) -> Result<(), AppError> {
     if is_unc(target) {
         return Err(AppError::Io(std::io::Error::new(
@@ -110,7 +116,7 @@ fn create_junction(link_path: &Path, target: &Path) -> Result<(), AppError> {
     if let Err(e) = result {
         if let Err(cleanup) = std::fs::remove_dir(link_path) {
             log::warn!(
-                "ジャンクションの器を消せず空フォルダーが残った: {}: {cleanup}（作成の失敗: {e}）",
+                "could not remove the junction container and an empty folder was left: {}: {cleanup} (creation failure: {e})",
                 link_path.display()
             );
         }
@@ -119,8 +125,8 @@ fn create_junction(link_path: &Path, target: &Path) -> Result<(), AppError> {
     Ok(())
 }
 
-/// 既に空フォルダーとして存在する `link_path` へ、`target` を指す MountPoint reparse point を
-/// 書き込む。
+/// Writes a MountPoint reparse point that points at `target` into `link_path`, which already
+/// exists as an empty folder.
 fn write_mount_point(link_path: &Path, target: &Path) -> Result<(), AppError> {
     let buf = build_mount_point_reparse_buffer(target);
     let path_wide = win32_path::file_api_wide(link_path);
@@ -150,30 +156,31 @@ fn write_mount_point(link_path: &Path, target: &Path) -> Result<(), AppError> {
             None,
         )
     };
-    // SAFETY: `handle` は直前の `CreateFileW` が返した有効なハンドルで、以後どの経路でも
-    // 使わないためここで必ず閉じる。
+    // SAFETY: `handle` is the valid handle returned by the preceding `CreateFileW`, and it is not
+    // used on any route afterwards, so it is always closed here.
     let _ = unsafe { CloseHandle(handle) };
 
     outcome.map_err(|e| classify_link_error(e.into()))
 }
 
-/// `target` の UTF-16 表現から `\\?\` 接頭辞を剥がした形（NUL 終端なし）を返す。
+/// Returns the UTF-16 representation of `target` with the `\\?\` prefix stripped (without NUL
+/// termination).
 fn target_wide_units(target: &Path) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
     let units: Vec<u16> = target.as_os_str().encode_wide().collect();
     win32_path::strip_verbatim_prefix(&units)
 }
 
-/// `IO_REPARSE_TAG_MOUNT_POINT` 形の `REPARSE_DATA_BUFFER` をバイト列として組み立てる。
+/// Assembles a `REPARSE_DATA_BUFFER` of the `IO_REPARSE_TAG_MOUNT_POINT` form as a byte sequence.
 ///
-/// レイアウト（すべてリトルエンディアン）:
+/// Layout (all little-endian):
 /// `ReparseTag: u32` / `ReparseDataLength: u16` / `Reserved: u16` /
 /// `SubstituteNameOffset: u16` / `SubstituteNameLength: u16` /
-/// `PrintNameOffset: u16` / `PrintNameLength: u16` / `PathBuffer`。
+/// `PrintNameOffset: u16` / `PrintNameLength: u16` / `PathBuffer`.
 ///
-/// `PathBuffer` は `SubstituteName`（`\??\` + 絶対 target + NUL）に続けて
-/// `PrintName`（絶対 target + NUL）を並べたもの。オフセット/長さは NUL を含まない文字列長を
-/// バイト単位で指す（`PrintNameOffset` は `SubstituteName` の NUL の直後）。
+/// `PathBuffer` is `SubstituteName` (`\??\` + absolute target + NUL) followed by `PrintName`
+/// (absolute target + NUL). The offsets / lengths point at the string length in bytes, not
+/// including the NUL (`PrintNameOffset` is right after the NUL of `SubstituteName`).
 fn build_mount_point_reparse_buffer(target: &Path) -> Vec<u8> {
     let target_units = target_wide_units(target);
 
@@ -189,18 +196,18 @@ fn build_mount_point_reparse_buffer(target: &Path) -> Vec<u8> {
     for unit in &substitute {
         path_buffer.extend_from_slice(&unit.to_le_bytes());
     }
-    path_buffer.extend_from_slice(&0u16.to_le_bytes()); // SubstituteName の NUL
+    path_buffer.extend_from_slice(&0u16.to_le_bytes()); // NUL of SubstituteName
     for unit in &print_name {
         path_buffer.extend_from_slice(&unit.to_le_bytes());
     }
-    path_buffer.extend_from_slice(&0u16.to_le_bytes()); // PrintName の NUL
+    path_buffer.extend_from_slice(&0u16.to_le_bytes()); // NUL of PrintName
 
     let substitute_name_offset: u16 = 0;
-    let print_name_offset: u16 = substitute_name_length + 2; // NUL 分を挟む
+    let print_name_offset: u16 = substitute_name_length + 2; // skips over the NUL
 
-    // `ReparseDataLength` はヘッダー（ReparseTag/ReparseDataLength/Reserved の 8 バイト）を
-    // 含まない、MountPointReparseBuffer 自身のサイズ: 4 つの u16 フィールド（8 バイト）+
-    // PathBuffer のバイト数。
+    // `ReparseDataLength` is the size of the MountPointReparseBuffer itself, not including the
+    // header (the 8 bytes of ReparseTag/ReparseDataLength/Reserved): the 4 u16 fields (8 bytes) +
+    // the byte count of PathBuffer.
     let reparse_data_length: u16 = 8 + path_buffer.len() as u16;
 
     let mut buf = Vec::with_capacity(16 + path_buffer.len());
@@ -231,23 +238,26 @@ mod tests {
 
         assert!(
             crate::tests::links::is_reparse_point(&link),
-            "作った項目がリパースポイントになっていない: {}",
+            "the created item is not a reparse point: {}",
             link.display()
         );
         let names: Vec<_> = std::fs::read_dir(&link)
-            .expect("read_dir を通してリンク先を列挙できる")
+            .expect("the link target can be enumerated through read_dir")
             .map(|e| e.expect("dir entry").file_name())
             .collect();
         assert!(
             names.iter().any(|n| n == "inner.txt"),
-            "リンク先の中身が列挙に出てこない: {names:?}"
+            "the contents of the link target do not appear in the enumeration: {names:?}"
         );
 
-        std::fs::remove_dir(&link).expect("ジャンクション自体の削除");
-        assert!(target.is_dir(), "リンクを消したらリンク先ごと消えている");
+        std::fs::remove_dir(&link).expect("deleting the junction itself");
+        assert!(
+            target.is_dir(),
+            "removing the link removed the link target along with it"
+        );
         assert!(
             target.join("inner.txt").exists(),
-            "リンクを消したらリンク先の中身が消えている"
+            "removing the link removed the contents of the link target"
         );
     }
 
@@ -265,7 +275,7 @@ mod tests {
         assert_eq!(
             std::fs::read(&target).expect("read via original"),
             b"world",
-            "ハードリンク経由の書き込みが元ファイルに見えない"
+            "a write through the hard link is not visible in the original file"
         );
     }
 
@@ -290,7 +300,7 @@ mod tests {
                 assert_eq!(spelling, Path::new("..").join("src").join("a.txt"));
             }
             Err(AppError::LinkPrivilegeRequired) => {
-                eprintln!("skip: シンボリックリンクを作成できない環境");
+                eprintln!("skip: an environment where symbolic links cannot be created");
             }
             Err(e) => panic!("unexpected error: {e}"),
         }
@@ -317,7 +327,7 @@ mod tests {
                 assert_eq!(spelling, target);
             }
             Err(AppError::LinkPrivilegeRequired) => {
-                eprintln!("skip: シンボリックリンクを作成できない環境");
+                eprintln!("skip: an environment where symbolic links cannot be created");
             }
             Err(e) => panic!("unexpected error: {e}"),
         }
@@ -342,15 +352,17 @@ mod tests {
                         .expect("symlink_metadata")
                         .file_type()
                         .is_symlink(),
-                    "作った項目がシンボリックリンクになっていない"
+                    "the created item is not a symbolic link"
                 );
                 assert!(
-                    std::fs::metadata(&link).expect("metadata（辿る）").is_dir(),
-                    "ディレクトリシンボリックリンクとして辿れない"
+                    std::fs::metadata(&link)
+                        .expect("metadata (following)")
+                        .is_dir(),
+                    "it cannot be followed as a directory symbolic link"
                 );
             }
             Err(AppError::LinkPrivilegeRequired) => {
-                eprintln!("skip: ディレクトリシンボリックリンクを作成できない環境");
+                eprintln!("skip: an environment where directory symbolic links cannot be created");
             }
             Err(e) => panic!("unexpected error: {e}"),
         }
@@ -379,11 +391,11 @@ mod tests {
         std::fs::write(&target, b"hi").expect("write target");
 
         let result = create_link(dir.path(), "a?b", &target, LinkKind::Hard);
-        assert!(result.is_err(), "無効な名前がエラーにならなかった");
+        assert!(result.is_err(), "an invalid name did not become an error");
         assert_eq!(
             std::fs::read_dir(dir.path()).expect("read_dir").count(),
             1,
-            "無効な名前の検証を通ったのにディスクへ何か作られている"
+            "something was created on disk even though the name validation was passed"
         );
     }
 
@@ -395,11 +407,11 @@ mod tests {
         let result = create_link(dir.path(), "j", target, LinkKind::Junction);
         assert!(
             result.is_err(),
-            "UNC 先へのジャンクションがエラーにならなかった"
+            "a junction to a UNC target did not become an error"
         );
         assert!(
             !dir.path().join("j").exists(),
-            "失敗したのに空フォルダーが残っている"
+            "an empty folder was left although it failed"
         );
     }
 }

@@ -63,7 +63,7 @@ altogether and the old `true` survives). `alternating_row_light` / `alternating_
 override the band color with `"#RRGGBB"`, and `None` means the token `list_alternating_fill`. An unreadable value discards only that key
 and falls back to the derived color. The color actually laid is decided by `Theme::alternating_row_fill` (§2), and
 in high contrast it is never laid (§2.5.1 / §2.5.2). For the details of the keys, see
-[settings 1.24](../operations/configuration.md) (the "1.24 Alternating row colors (alternating_rows)" section).
+[settings 1.24](../operations/configuration.md#124-alternating-row-color-alternating_rows).
 
 When `font_family` / `font_size` are unspecified, the Windows 11 type ramp defaults are used
 (`presentation/theme/typography.rs`). The face depends on the purpose: `Segoe UI Variable Text` (body, list,
@@ -182,7 +182,7 @@ For the same reason, **the dimming of the inactive pane (#1429) does not take ef
 (`[panes] dim_inactive`) is on, `apply_theme_all` sets the dimming amount to 0 and distributes it to each view.
 It is a decoration that overlays the background color translucently, so in this color scheme it only cuts the contrast without adding to the clues for telling things apart.
 In light/dark it is an opt-in that is off by default, and adds a clue to which pane is the operation target to
-the focus border and selection color (for details see [settings 1.11](../operations/configuration.md) (the "1.11 How panes are shown (panes)" section)).
+the focus border and selection color (for details see [settings 1.11](../operations/configuration.md#111-how-panes-are-shown-panes)).
 
 `selection_text` becomes the same value as `text_primary` in light/dark (the text color is not changed by selection,
 as measured in Explorer, #731). Therefore adding this token does not change the look of light/dark.

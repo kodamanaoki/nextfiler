@@ -1,67 +1,73 @@
-/// SEVERITY_ERROR | FACILITY_ITF — シェル操作キャンセル
+/// SEVERITY_ERROR | FACILITY_ITF — shell operation canceled
 pub const HRESULT_SHELL_CANCELLED: u32 = 0x80270000;
-/// ERROR_CANCELLED をHRESULTでラップした値
+/// ERROR_CANCELLED wrapped in an HRESULT
 pub const HRESULT_USER_CANCELLED: u32 = 0x800704C7;
 
-/// `IFileOperationProgressSink` の Post イベントが握る、共有違反・アクセス拒否の
-/// 転送元・転送先を示す `COPYENGINE_E_*`（#1348）。[`crate::infrastructure::restart_manager`]
-/// と [`crate::infrastructure::local_filesystem::transfer`] の両方が同じ意味で使うので、
-/// ここへ 1 か所だけ置く（重複すると片方だけ直しても検査が緑になる）。
+/// The `COPYENGINE_E_*` values carried by the Post event of `IFileOperationProgressSink` that
+/// indicate the source and the destination of a sharing violation or an access denial (#1348).
+/// Both [`crate::infrastructure::restart_manager`] and
+/// [`crate::infrastructure::local_filesystem::transfer`] use them with the same meaning, so they
+/// are placed in exactly one place here (if duplicated, fixing only one copy would leave the check
+/// green).
 pub const COPYENGINE_E_SHARING_VIOLATION_SRC: u32 = 0x8027_0027;
 pub const COPYENGINE_E_SHARING_VIOLATION_DEST: u32 = 0x8027_0028;
 pub const COPYENGINE_E_ACCESS_DENIED_SRC: u32 = 0x8027_0021;
 pub const COPYENGINE_E_ACCESS_DENIED_DEST: u32 = 0x8027_0022;
 
-/// HRESULTがユーザーによるキャンセル操作を示すか判定する
+/// Decides whether the HRESULT indicates a cancel operation by the user
 pub fn is_cancelled(code: u32) -> bool {
     code == HRESULT_SHELL_CANCELLED || code == HRESULT_USER_CANCELLED
 }
 
-/// `IFileOperationProgressSink` の Post イベント 1 件が語る、その項目の顛末（#1904）。
+/// The outcome of an item that one Post event of `IFileOperationProgressSink` tells (#1904).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PostItemVerdict {
-    /// 宛先へ届いた。
+    /// It reached the destination.
     Transferred,
-    /// **届かなかったが、失敗ではない**——シェルが方針どおり飛ばした（`COPYENGINE_S_*`）。
+    /// **It did not arrive, but it is not a failure** — the shell skipped it according to policy
+    /// (`COPYENGINE_S_*`).
     Skipped,
-    /// 失敗した。
+    /// It failed.
     Failed,
-    /// まだ決まっていない。`COPYENGINE_S_PENDING`（エラー UI が出ている最中など）で、
-    /// **同じ項目にもう 1 件イベントが続く**（実測。`transfer_outcome_probe`）。
+    /// Not decided yet. This is `COPYENGINE_S_PENDING` (for example while an error UI is shown),
+    /// and **another event follows for the same item** (measurement; `transfer_outcome_probe`).
     Pending,
 }
 
-/// `COPYENGINE_S_PENDING`。**成功コードなのに何も終わっていない**ので独立して見る。
+/// `COPYENGINE_S_PENDING`. It is a **success code, yet nothing has finished**, so it is looked at
+/// separately.
 const COPYENGINE_S_PENDING: u32 = 0x0027_000B;
 
-/// Post イベントの `(hr, 実宛先が付いてきたか)` から、その項目の顛末を判定する（#1904）。
+/// Decides the outcome of an item from the `(hr, whether an actual destination came with it)` of
+/// a Post event (#1904).
 ///
-/// # なぜ定数表と照合しないのか
+/// # Why it is not checked against a table of constants
 ///
-/// `COPYENGINE_S_*` は 13 個、`COPYENGINE_E_*` は 77 個ある（`windows` 0.62.2 の定義数）。
-/// 列挙して当てにいくと、**表に無いコードが来た日に黙って誤分類する**——スキップの新しい
-/// 綴りが「運べた」側へ落ちれば、運ばれなかった項目が一覧から消える。判定材料は
-/// 2 つで足りる:
+/// There are 13 `COPYENGINE_S_*` and 77 `COPYENGINE_E_*` (the number of definitions in `windows`
+/// 0.62.2). Enumerating them and matching **silently misclassifies the day a code that is not in
+/// the table arrives** — if a new spelling of a skip falls to the "transferred" side, an item
+/// that was not transferred disappears from the list. Two inputs are enough to decide:
 ///
-/// - **重大度**: `hr` が失敗なら失敗。
-/// - **実宛先の有無**: `hr` が成功でも `psinewlycreated` が来ないなら、宛先には何も無い。
+/// - **Severity**: if `hr` is a failure, it is a failure.
+/// - **Whether there is an actual destination**: even if `hr` is a success, if
+///   `psinewlycreated` does not arrive, nothing exists at the destination.
 ///
-/// 実測（`transfer_outcome_probe`。日本語 Windows 11）:
+/// Measurement (`transfer_outcome_probe`; Japanese Windows 11):
 ///
-/// | 事象 | `hr` | 定数名 | 実宛先 |
+/// | Event | `hr` | Constant name | Actual destination |
 /// | --- | --- | --- | --- |
-/// | 成功 | `0x00000000` | `S_OK` | あり |
-/// | `FOFX_KEEPNEWERFILE` で既存が新しい | `0x00270005` | `COPYENGINE_S_USER_IGNORED` | 無し |
-/// | 宛先が排他ロック | `0x80270028` | `COPYENGINE_E_SHARING_VIOLATION_DEST` | 無し |
-/// | エラー UI 表示中 | `0x0027000B` | `COPYENGINE_S_PENDING` | 無し |
+/// | Success | `0x00000000` | `S_OK` | Yes |
+/// | The existing file is newer with `FOFX_KEEPNEWERFILE` | `0x00270005` | `COPYENGINE_S_USER_IGNORED` | None |
+/// | The destination is exclusively locked | `0x80270028` | `COPYENGINE_E_SHARING_VIOLATION_DEST` | None |
+/// | An error UI is shown | `0x0027000B` | `COPYENGINE_S_PENDING` | None |
 ///
-/// **キャンセルは失敗として返す。** 呼び出し側が [`is_cancelled`] で別扱いにできるよう、
-/// ここでは「届かなかった」ことだけを言う。
+/// **A cancel is returned as a failure.** So that the caller can treat it separately with
+/// [`is_cancelled`], this function says only that "it did not arrive".
 pub fn classify_post_item(hr: u32, has_dest: bool) -> PostItemVerdict {
     if hr == COPYENGINE_S_PENDING {
         return PostItemVerdict::Pending;
     }
-    // 重大度ビット。`HRESULT` の最上位が立っていれば失敗。
+    // The severity bit. If the top bit of the `HRESULT` is set, it is a failure.
     if hr & 0x8000_0000 != 0 {
         return PostItemVerdict::Failed;
     }
@@ -72,19 +78,20 @@ pub fn classify_post_item(hr: u32, has_dest: bool) -> PostItemVerdict {
     }
 }
 
-/// [`windows::core::Error`] から Win32 のエラーコード（`GetLastError` 相当）を取り出す。
-/// `HRESULT_FROM_WIN32` の形（`0x8007xxxx`）でなければ [`None`]。
+/// Extracts the Win32 error code (the equivalent of `GetLastError`) from a
+/// [`windows::core::Error`]. Returns [`None`] unless it has the `HRESULT_FROM_WIN32` form
+/// (`0x8007xxxx`).
 ///
-/// **`Error::code()` が返すのは HRESULT であって Win32 のエラーコードではない。** windows-rs の
-/// API 失敗は `Error::from_win32` ＝ `HRESULT_FROM_WIN32(GetLastError())` を通るので、
-/// [`ERROR_PATH_NOT_FOUND`](windows::Win32::Foundation::ERROR_PATH_NOT_FOUND) は `3` ではなく
-/// `0x80070003` として届く。`code().0 as u32` を `3` と比べる書き方は**永久に偽**になり、
-/// 分岐が丸ごと死んだまま検査も通ってしまう（#1673。生 HRESULT が
-/// `os error -2147024893` として利用者のモーダルに出た）。
+/// **What `Error::code()` returns is an HRESULT, not a Win32 error code.** An API failure in
+/// windows-rs goes through `Error::from_win32`, i.e. `HRESULT_FROM_WIN32(GetLastError())`, so
+/// [`ERROR_PATH_NOT_FOUND`](windows::Win32::Foundation::ERROR_PATH_NOT_FOUND) arrives as
+/// `0x80070003`, not `3`. Comparing `code().0 as u32` with `3` is **forever false**, and the
+/// whole branch stays dead while the check still passes (#1673; the raw HRESULT appeared in the
+/// user's modal as `os error -2147024893`).
 ///
-/// 取り出しをこの 1 本に集約しているのは、同じ判定を複数箇所に割ると**片方だけ直しても
-/// 検査が緑になる**ため。[`windows::core::Error`] を受け取る形にしてあるので、呼び出し側が
-/// HRESULT を素のまま比較する余地が残らない。
+/// The extraction is consolidated into this one function because if the same decision were split
+/// across several places, **fixing only one would leave the check green**. It takes a
+/// [`windows::core::Error`], so there is no room left for a caller to compare the HRESULT raw.
 pub fn win32_code(error: &windows::core::Error) -> Option<u32> {
     let hresult = error.code().0 as u32;
     if hresult & 0xFFFF_0000 == 0x8007_0000 {
@@ -102,8 +109,8 @@ mod tests {
     };
     use windows::core::HRESULT;
 
-    /// `u32` の HRESULT からエラーを組む。`HRESULT` は `i32` なのでテスト側の見た目を
-    /// 実際の値（`0x80070003`）に寄せるためのもの。
+    /// Builds an error from a `u32` HRESULT. `HRESULT` is an `i32`, so this is to bring the look
+    /// of the test side close to the actual value (`0x80070003`).
     fn error_from(hresult: u32) -> windows::core::Error {
         windows::core::Error::from_hresult(HRESULT(hresult as i32))
     }
@@ -125,7 +132,7 @@ mod tests {
         assert!(!is_cancelled(0x80070005)); // E_ACCESSDENIED
     }
 
-    /// HRESULT でラップされた Win32 エラーから下位コードが取れること。
+    /// The lower code can be taken from a Win32 error wrapped in an HRESULT.
     #[test]
     fn win32_code_unwraps_hresult_from_win32() {
         assert_eq!(
@@ -142,56 +149,58 @@ mod tests {
         );
     }
 
-    /// **生の Win32 エラーコードを HRESULT として渡しても当たらない。** この非該当こそが
-    /// #1673 の穴で、`err_code == 3` と書いていた側は逆に「`0x80070003` が当たらない」形で
-    /// 死んでいた。両方向を測っておかないと、どちらかの向きに戻す変異が緑で通る。
+    /// **A raw Win32 error code passed as an HRESULT does not match.** This non-match is exactly
+    /// the hole of #1673; the side that wrote `err_code == 3` was dead the other way around,
+    /// "`0x80070003` does not match". Unless both directions are measured, a mutation that
+    /// reverts either direction passes green.
     #[test]
     fn win32_code_rejects_bare_win32_codes() {
         assert_eq!(win32_code(&error_from(ERROR_PATH_NOT_FOUND.0)), None);
         assert_eq!(win32_code(&error_from(ERROR_FILE_NOT_FOUND.0)), None);
     }
 
-    /// FACILITY_WIN32 以外の HRESULT は Win32 コードを持たない。`0x80270000`
-    /// （FACILITY_ITF のシェルキャンセル）を `0x0000` として扱うと、キャンセルが
-    /// `ERROR_SUCCESS` に化ける。
+    /// An HRESULT other than FACILITY_WIN32 has no Win32 code. If `0x80270000` (the shell cancel
+    /// of FACILITY_ITF) were treated as `0x0000`, the cancel would turn into `ERROR_SUCCESS`.
     #[test]
     fn win32_code_is_none_for_other_facilities() {
         assert_eq!(win32_code(&error_from(0x80004005)), None); // E_FAIL
         assert_eq!(win32_code(&error_from(HRESULT_SHELL_CANCELLED)), None);
     }
 
-    // ─── Post イベントの顛末（#1904）──────────────────────────────────────
+    // ─── Outcome of a Post event (#1904) ─────────────────────────────────
 
-    /// 実測した 4 つの組み合わせをそのまま固定する。**値は
-    /// `transfer_outcome_probe` が実機で採ったもの**で、`windows` 0.62.2 の定数表と
-    /// 突き合わせて名前を確定してある。
+    /// Pins the 4 measured combinations as they are. **The values were taken on a real machine
+    /// by `transfer_outcome_probe`**, and the names were fixed by matching them against the
+    /// constant table of `windows` 0.62.2.
     #[test]
     fn classify_post_item_matches_the_measured_codes() {
-        // 成功（S_OK ＋ 実宛先あり）。
+        // Success (S_OK + an actual destination).
         assert_eq!(
             classify_post_item(0x0000_0000, true),
             PostItemVerdict::Transferred
         );
-        // COPYENGINE_S_USER_IGNORED。FOFX_KEEPNEWERFILE で既存が新しかった項目。
+        // COPYENGINE_S_USER_IGNORED. An item whose existing file was newer under
+        // FOFX_KEEPNEWERFILE.
         assert_eq!(
             classify_post_item(0x0027_0005, false),
             PostItemVerdict::Skipped
         );
-        // COPYENGINE_E_SHARING_VIOLATION_DEST。宛先が排他ロックされていた項目。
+        // COPYENGINE_E_SHARING_VIOLATION_DEST. An item whose destination was exclusively locked.
         assert_eq!(
             classify_post_item(0x8027_0028, false),
             PostItemVerdict::Failed
         );
-        // COPYENGINE_S_PENDING。エラー UI が出ている最中で、まだ何も決まっていない。
+        // COPYENGINE_S_PENDING. An error UI is shown and nothing is decided yet.
         assert_eq!(
             classify_post_item(0x0027_000B, false),
             PostItemVerdict::Pending
         );
     }
 
-    /// **成功コードでも実宛先が無ければ「運ばれていない」。** ここが `hr.is_err()` だけで
-    /// 判定していた現行の穴で、`COPYENGINE_S_USER_IGNORED`（成功コード）のスキップが
-    /// 「運べた」側へ落ち、一覧から丸ごと消えていた。
+    /// **Even a success code means "not transferred" if there is no actual destination.** This
+    /// is the existing hole where the decision used only `hr.is_err()`: the skip of
+    /// `COPYENGINE_S_USER_IGNORED` (a success code) fell to the "transferred" side and vanished
+    /// from the list entirely.
     #[test]
     fn a_success_code_without_a_destination_is_not_a_transfer() {
         for hr in [
@@ -204,29 +213,31 @@ mod tests {
             assert_eq!(
                 classify_post_item(hr, false),
                 PostItemVerdict::Skipped,
-                "実宛先が無い成功コード 0x{hr:08X} はスキップであること"
+                "the success code 0x{hr:08X} without an actual destination must be a skip"
             );
         }
     }
 
-    /// **失敗は実宛先の有無で揺れない。** 失敗側を `has_dest` で分岐させる変異を入れると、
-    /// エラーなのに宛先が付いてきた項目（部分的に書けたファイル）が「運べた」に化ける。
+    /// **A failure does not waver on whether there is an actual destination.** If a mutation
+    /// branches the failure side on `has_dest`, an item that is an error yet came with a
+    /// destination (a partially written file) turns into "transferred".
     #[test]
     fn a_failure_stays_a_failure_even_with_a_destination() {
         for hr in [
             0x8027_0000_u32, // COPYENGINE_E_USER_CANCELLED
             0x8027_0021,     // COPYENGINE_E_ACCESS_DENIED_SRC
             0x8027_0028,     // COPYENGINE_E_SHARING_VIOLATION_DEST
-            0x8000_4005,     // E_FAIL（COPYENGINE 以外の失敗も同じ扱い）
+            0x8000_4005,     // E_FAIL (a failure other than COPYENGINE is treated the same)
         ] {
             assert_eq!(classify_post_item(hr, true), PostItemVerdict::Failed);
             assert_eq!(classify_post_item(hr, false), PostItemVerdict::Failed);
         }
     }
 
-    /// `COPYENGINE_S_PENDING` を素の成功コードとして扱うと、**保留のイベントで確定して
-    /// しまう**——同じ項目に続く本当の結末（実測ではこの後に `COPYENGINE_E_USER_CANCELLED`
-    /// が来た）を見ないまま「スキップ」で一覧に載る。実宛先の有無に関わらず保留。
+    /// If `COPYENGINE_S_PENDING` were treated as a plain success code, **the pending event would
+    /// settle the item** — it would be listed as a "skip" without ever seeing the real outcome
+    /// that follows for the same item (in the measurement, `COPYENGINE_E_USER_CANCELLED` came
+    /// after it). It is pending regardless of whether there is an actual destination.
     #[test]
     fn pending_is_not_folded_into_skipped() {
         assert_eq!(
