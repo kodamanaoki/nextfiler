@@ -481,7 +481,7 @@ impl IFileOperationProgressSink_Impl for ProgressSink_Impl {
         psinewitem: Ref<'_, IShellItem>,
     ) -> Result<()> {
         // New creation (#2344): one operation is one item, so the folder of the creation target is
-        // enough for the check key. The new name (`psznewname`) changes to `name (2)` on a
+        // enough for the collation key. The new name (`psznewname`) changes to `name (2)` on a
         // collision (measurement), so it is not used as the key.
         if let Some(cap) = &self.capture {
             let folder = PathBuf::from(ProgressSink::get_item_path(psidestinationfolder.ok()));

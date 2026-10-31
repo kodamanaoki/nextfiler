@@ -3429,7 +3429,7 @@ fn test_query_and_attribute_ops_on_lone_surrogate() {
 }
 
 // The name must not be lost in the round trip of `GetLongPathNameW`. Long-form conversion is the
-// foundation of the check key for copy/delete, and if it collapses here, the capture for Undo
+// foundation of the collation key for copy/delete, and if it collapses here, the capture for Undo
 // (`TransferDest` / `TrashedItem`) fails at matching.
 #[test]
 fn test_get_long_path_name_keeps_lone_surrogate() {
@@ -3615,7 +3615,7 @@ fn test_copy_lone_surrogate_item() {
 }
 
 // When 2 items that differ **only** in the lone surrogate are copied at once, the actual
-// destinations must not be mixed up (PR#1567 review P2). If the check key (`match_key`) goes
+// destinations must not be mixed up (PR#1567 review P2). If the collation key (`match_key`) goes
 // through `String`, both collapse into the same U+FFFD key, and the `find` of `build_outcomes`
 // returns the capture result of the 1st item for the 2nd as well — Undo goes to delete a
 // different file.

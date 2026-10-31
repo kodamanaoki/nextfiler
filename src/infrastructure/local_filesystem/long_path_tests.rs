@@ -254,7 +254,7 @@ fn get_long_path_name_does_not_leak_the_verbatim_prefix() {
     assert!(!short.to_string_lossy().contains(r"\\?\"), "{short:?}");
 }
 
-/// The transfer's check key does not contain `\\?\`.
+/// The transfer's collation key does not contain `\\?\`.
 ///
 /// What it is matched against is the **ordinary-form** path that the shell returns as
 /// `SIGDN_FILESYSPATH`. If only one side gets the prefix, not one item matches, and a long-path

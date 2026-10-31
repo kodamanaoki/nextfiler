@@ -291,7 +291,7 @@ fn probe_delete_outcome(paths: &[PathBuf]) -> DeleteOutcome {
 fn match_recycle_bin_items(
     trash_paths: &[PathBuf],
 ) -> Result<(MatchedRecycleBinItems, usize), AppError> {
-    // The remaining targets (check key, original path). Removed when matched with a namespace
+    // The remaining targets (collation key, original path). Removed when matched with a namespace
     // item. The key is built only once outside the enumeration — this is a synchronous route on
     // the UI thread that loops as many times as there are items (8170 measured), so re-folding per
     // child would be a string conversion of selection count × item count.

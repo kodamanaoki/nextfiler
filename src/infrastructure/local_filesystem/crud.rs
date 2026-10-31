@@ -703,9 +703,9 @@ pub fn rename_batch(
     // An item that could not be queued is recorded as a failure and the rest is queued (the reason
     // reaches the user from `failures`).
     //
-    // **The check key is made at queueing time (before the rename).** `match_key` uses the input
-    // string as it is for a path that does not exist, so if it were made after the rename is done
-    // and the original path is gone, the key of an input containing an 8.3 short name
+    // **The collation key is made at queueing time (before the rename).** `match_key` uses the
+    // input string as it is for a path that does not exist, so if it were made after the rename is
+    // done and the original path is gone, the key of an input containing an 8.3 short name
     // (`C:\PROGRA~1\…`) would not match the long form the shell returns, and an item that was
     // renamed would be reported as "not renamed" (self-review high. The same reason a transfer
     // makes `src_key` before execution).
@@ -833,15 +833,15 @@ fn rename_batch_actual_names(
 /// From the outcomes the sink captured, derives the result of a batch rename (#2346). A pure
 /// function that does not touch COM.
 ///
-/// - `queued_keys`: the check keys of the targets queued to the shell (in queued order). They were
-///   made **before the rename** (see the note on queueing in [`rename_batch`]). They are not
+/// - `queued_keys`: the collation keys of the targets queued to the shell (in queued order). They
+///   were made **before the rename** (see the note on queueing in [`rename_batch`]). They are not
 ///   remade here.
 /// - `verdicts`: `(src, outcome, hr)` in arrival order. **Several events arrive for the same item**
 ///   (the real result follows `COPYENGINE_S_PENDING`), so they are folded into **the last event
 ///   per item** with the same [`fold_verdicts`](super::transfer::fold_verdicts) as a transfer
 ///   before judging (the convention is not copied to two places).
-/// - `key`: the check key of the path on the outcome side (in production `match_key`; long form,
-///   lowercase).
+/// - `key`: the collation key of the path on the outcome side (in production `match_key`; long
+///   form, lowercase).
 ///
 /// The return value is `(the indices in queued of the items that were renamed (ascending), the
 /// (index, hr) of the first item that failed (first in queued order), whether any item was not
@@ -1111,7 +1111,7 @@ enum ElevationRetry {
     Never,
 }
 
-/// The `(original path, check key)` of the top-level items snapshotted before the deletion.
+/// The `(original path, collation key)` of the top-level items snapshotted before the deletion.
 type DeleteSrcKeys = Vec<(PathBuf, Vec<u16>)>;
 
 /// The `(original path, path in the Recycle Bin)` captured by the ProgressSink. For a deletion
@@ -1161,7 +1161,7 @@ impl DeleteReport {
 /// restoration" (#1764).
 ///
 /// **There are two criteria for dropping.** The capture also contains the events of the items
-/// beneath, so it is narrowed by the check key of the top level (`match_key` = long form,
+/// beneath, so it is narrowed by the collation key of the top level (`match_key` = long form,
 /// lowercase), and on top of that **only those that have a path in the Recycle Bin** become
 /// material — permanent deletion gets no `psinewlycreated`, so the second element is empty.
 /// **If the criteria were written in separate functions, fixing only one would leave the other
@@ -1212,7 +1212,7 @@ fn resolve_captured_keyed(
     (deleted, trashed)
 }
 
-/// The body of deletion. Returns the check keys of the top-level items before the deletion (a
+/// The body of deletion. Returns the collation keys of the top-level items before the deletion (a
 /// snapshot) and the `(original path, path in the Recycle Bin)` the ProgressSink captured.
 ///
 /// # Names the shell cannot address take a separate route (#1706)
@@ -1237,11 +1237,11 @@ fn run_delete(
         .map(|p| crate::domain::virtual_path::normalize_path_buf(p))
         .collect();
 
-    // Snapshot the check keys of the top-level items before the deletion (making them long form
+    // Snapshot the collation keys of the top-level items before the deletion (making them long form
     // before the deletion erases the source makes them match the capture side's original paths).
     //
-    // **The `src` returned is the very path the caller passed** (only the check key is made from
-    // the normalized form).
+    // **The `src` returned is the very path the caller passed** (only the collation key is made
+    // from the normalized form).
     //
     // The caller narrows the record by matching this `src` against the submitted path with
     // `PathBuf` equality (`build_delete_record` / tag following). `Path` equality compares
@@ -2089,7 +2089,7 @@ mod tests {
         assert_eq!(std::fs::read(tmp.path().join("a.txt")).unwrap(), b"keep");
     }
 
-    /// The check key for tests: lowercasing only (`match_key` touches the file system).
+    /// The collation key for tests: lowercasing only (`match_key` touches the file system).
     fn lower_key(p: &Path) -> Vec<u16> {
         p.to_string_lossy().to_lowercase().encode_utf16().collect()
     }
@@ -2318,7 +2318,7 @@ mod tests {
     }
 
     /// Even when passed a path containing an 8.3 short name, an item that was renamed is not made
-    /// "not renamed" (self-review high). If the check key is made **after** the rename, the
+    /// "not renamed" (self-review high). If the collation key is made **after** the rename, the
     /// original path is gone, so it is lowercased in its short form and does not match the long
     /// form the shell returns. It cannot be measured on a volume that does not create short names,
     /// so it passes through there.
@@ -2616,9 +2616,9 @@ mod tests {
         ));
     }
 
-    // The check key of a synthetic (nonexistent) path becomes match_key's fallback (lowercasing).
-    // The capture side also goes through the same match_key, so they match (the same policy as the
-    // tests of transfer::build_outcomes).
+    // The collation key of a synthetic (nonexistent) path becomes match_key's fallback
+    // (lowercasing). The capture side also goes through the same match_key, so they match (the same
+    // policy as the tests of transfer::build_outcomes).
     #[test]
     fn resolve_captured_pairs_top_level_with_trash() {
         let src_keys = vec![(

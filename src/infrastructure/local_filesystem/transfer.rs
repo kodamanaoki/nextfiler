@@ -28,7 +28,7 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::CharLowerBuffW;
 use windows::core::PCWSTR;
 
-/// Normalizes a path into a check key (long form, lowercase).
+/// Normalizes a path into a collation key (long form, lowercase).
 ///
 /// The shell's `SIGDN_FILESYSPATH` always returns a long-form path, but `tempfile` and the like
 /// may return a path containing an 8.3 short name (e.g. `RUNNER~1`). Before checking, the path is
@@ -108,8 +108,8 @@ pub(crate) fn index_by_key<'a, T>(
 struct IntendedItem {
     /// The original src path (used as it is for `TransferDest.src`).
     src: PathBuf,
-    /// The check key matched against the captured src (computed before execution = made long form
-    /// before it disappears in a move).
+    /// The collation key matched against the captured src (computed before execution = made long
+    /// form before it disappears in a move).
     src_key: Vec<u16>,
     /// The fallback destination when a capture is missed (`dest_dir/src name`).
     intended_dest: PathBuf,
@@ -117,7 +117,7 @@ struct IntendedItem {
     /// itself, but when merging into an existing folder with the unattended-mode "skip" (#1448),
     /// it points at the folder beneath it.
     dest_dir: PathBuf,
-    /// The check key of the expected destination (for the overwrite judgment). If it existed
+    /// The collation key of the expected destination (for the overwrite judgment). If it existed
     /// beforehand, the long form can be obtained.
     dest_key: Vec<u16>,
     /// Whether the expected destination already existed before execution (the premise of the
@@ -672,7 +672,7 @@ fn transfer_items(
     // not called.
     let mut queued = 0usize;
 
-    // Snapshot the check keys, expected destinations and pre-existence of the top-level items
+    // Snapshot the collation keys, expected destinations and pre-existence of the top-level items
     // before execution. src_key is made long form before the source disappears in a move (the
     // captured src is also long form, so they match).
     let intended: Vec<IntendedItem> = addressable
@@ -1166,7 +1166,7 @@ fn transfer_items(
 /// The order keeps **the order of first appearance**. If the row order of the list does not match
 /// the order of the transfer, one cannot follow what happened where.
 ///
-/// The check key is [`match_key`] (long form, lowercase). It is the same convention as
+/// The collation key is [`match_key`] (long form, lowercase). It is the same convention as
 /// `build_outcomes`, and absorbs short name ↔ long form and case differences.
 pub(super) fn fold_verdicts(
     raw: &[(PathBuf, PostItemVerdict, u32)],
@@ -1177,8 +1177,8 @@ pub(super) fn fold_verdicts(
 /// One folded outcome `(source, outcome, hr)`.
 type FoldedVerdict = (PathBuf, PostItemVerdict, u32);
 
-/// The body of [`fold_verdicts`]. It also returns the **check keys in the same order and number**
-/// as the folded list — keying calls `GetLongPathNameW` for every item, so the later stage
+/// The body of [`fold_verdicts`]. It also returns the **collation keys in the same order and
+/// number** as the folded list — keying calls `GetLongPathNameW` for every item, so the later stage
 /// ([`not_arrived_keys`]) reuses them without rebuilding (#2502).
 fn fold_verdicts_keyed(
     raw: &[(PathBuf, PostItemVerdict, u32)],
@@ -1262,7 +1262,7 @@ fn attribute_to_top_level(
     }
 }
 
-/// The list of top-level items at submission (#1904), and their check keys.
+/// The list of top-level items at submission (#1904), and their collation keys.
 ///
 /// **The owner is looked up by identity, not by spelling** (review of PR#2259). The `src` of a row
 /// that arrives from the shell is `SIGDN_FILESYSPATH` (long form, actual case), but the items at
@@ -1273,7 +1273,7 @@ fn attribute_to_top_level(
 /// difference with [`match_key`].
 struct TopLevels {
     items: Vec<NamedSrc>,
-    /// The check keys in the same order as `items`. If the spellings agree they need not be
+    /// The collation keys in the same order as `items`. If the spellings agree they need not be
     /// looked up, so they are not made until needed (each calls `GetLongPathNameW`; #2042).
     keys: std::cell::OnceCell<Vec<Vec<u16>>>,
 }
@@ -1433,8 +1433,8 @@ struct ShellPlacements<'a> {
     /// (carrying `box` and `box\inner` together maps `inner` to two places, `dest\box\inner` and
     /// `dest\inner`).
     by_src: std::collections::HashMap<&'a Path, Vec<&'a Path>>,
-    /// The check key of `dest` ([`match_key`]). If the spellings agree it need not be looked up,
-    /// so it is not made until needed (each call invokes `GetLongPathNameW`; #2042).
+    /// The collation key of `dest` ([`match_key`]). If the spellings agree it need not be looked
+    /// up, so it is not made until needed (each call invokes `GetLongPathNameW`; #2042).
     dest_key: std::cell::OnceCell<Vec<u16>>,
 }
 
@@ -1796,9 +1796,9 @@ fn build_outcomes_keyed(
 /// for removing them from it. Items that stayed pending with no result (`Pending`) are removed
 /// too — existing ≠ arriving (the same convention as [`unfinished_from_verdicts`]).
 ///
-/// `keys` are the check keys in the same order and number as `folded` ([`fold_verdicts_keyed`]).
-/// They are not keyed again here — in a transfer that skipped 900 items the round trips of
-/// `GetLongPathNameW` would double.
+/// `keys` are the collation keys in the same order and number as `folded`
+/// ([`fold_verdicts_keyed`]). They are not keyed again here — in a transfer that skipped 900 items
+/// the round trips of `GetLongPathNameW` would double.
 fn not_arrived_keys(
     folded: &[(PathBuf, PostItemVerdict, u32)],
     keys: &[Vec<u16>],
@@ -2354,7 +2354,7 @@ mod tests {
         assert!(temp2.join("b.bin").exists());
     }
 
-    // The check key of a synthetic (nonexistent) path becomes the fallback of `match_key`
+    // The collation key of a synthetic (nonexistent) path becomes the fallback of `match_key`
     // (lowercasing). The capture side also goes through the same `match_key`, so they match.
     fn intended(src: &str, dest: &str, pre_existed: bool) -> IntendedItem {
         let src = PathBuf::from(src);
