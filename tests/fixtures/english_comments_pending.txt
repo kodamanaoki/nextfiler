@@ -5,67 +5,6 @@
 # unit removes its section in the same PR. Never add a file, except one split out of a listed
 # file, which goes under the same unit. See docs/dev/development/english_policy.md sections 5 and 6.3.
 
-## D4-2 #2860 src/application/job_manager and job_manager_test
-src/application/job_manager.rs
-src/application/job_manager/checksum_jobs.rs
-src/application/job_manager/diff_fetch.rs
-src/application/job_manager/edit_write_back.rs
-src/application/job_manager/flatten_descend.rs
-src/application/job_manager/image_rotate_jobs.rs
-src/application/job_manager/jobs.rs
-src/application/job_manager/scheduler.rs
-src/application/job_manager/text_convert_jobs.rs
-src/application/job_manager/transfer_timestamps.rs
-src/application/job_manager/virtual_trash_jobs.rs
-src/application/job_manager_test/acl_option_tests.rs
-src/application/job_manager_test/apply_view_props_tests.rs
-src/application/job_manager_test/archive_password_tests.rs
-src/application/job_manager_test/archive_write_tests.rs
-src/application/job_manager_test/basic_ops_tests.rs
-src/application/job_manager_test/checksum_tests.rs
-src/application/job_manager_test/conflict_resolution_tests.rs
-src/application/job_manager_test/content_compare_tests.rs
-src/application/job_manager_test/copy_verify_pairs_tests.rs
-src/application/job_manager_test/create_links_tests.rs
-src/application/job_manager_test/cross_fs_enum_failure_tests.rs
-src/application/job_manager_test/cross_fs_landing_tests.rs
-src/application/job_manager_test/cross_fs_reparse_tests.rs
-src/application/job_manager_test/diff_fetch_tests.rs
-src/application/job_manager_test/duplicate_finder_tests.rs
-src/application/job_manager_test/duplicate_name_resolve_tests.rs
-src/application/job_manager_test/export_list_tests.rs
-src/application/job_manager_test/file_hash_tests.rs
-src/application/job_manager_test/flatten_descend_tests.rs
-src/application/job_manager_test/flatten_tests.rs
-src/application/job_manager_test/folder_size_tests.rs
-src/application/job_manager_test/folder_sync_tests.rs
-src/application/job_manager_test/google_drive_copy_tests.rs
-src/application/job_manager_test/google_native_export_tests.rs
-src/application/job_manager_test/id_based_cross_fs_tests.rs
-src/application/job_manager_test/image_rotate_tests.rs
-src/application/job_manager_test/job_panic_tests.rs
-src/application/job_manager_test/keep_folders_tests.rs
-src/application/job_manager_test/metadata_scan_tests.rs
-src/application/job_manager_test/mock_cross_fs_tests.rs
-src/application/job_manager_test/move_verify_tests.rs
-src/application/job_manager_test/native_transfer_routing_tests.rs
-src/application/job_manager_test/onedrive_cross_fs_tests.rs
-src/application/job_manager_test/operation_log_subject_tests.rs
-src/application/job_manager_test/parallel_lane_tests.rs
-src/application/job_manager_test/per_item_fs_tests.rs
-src/application/job_manager_test/refactor_unit_tests.rs
-src/application/job_manager_test/same_instance_spool_tests.rs
-src/application/job_manager_test/sharepoint_copy_tests.rs
-src/application/job_manager_test/shortcut_resolve_tests.rs
-src/application/job_manager_test/text_convert_tests.rs
-src/application/job_manager_test/transfer_report_tests.rs
-src/application/job_manager_test/transfer_timestamps_tests.rs
-src/application/job_manager_test/tree_expansion_tests.rs
-src/application/job_manager_test/undo_links_tests.rs
-src/application/job_manager_test/virtual_path_cross_fs_tests.rs
-src/application/job_manager_test/virtual_trash_tests.rs
-src/application/job_manager_test/write_batch_tests.rs
-
 ## D4-3 #2861 the rest of src/application
 src/application/archive_encoding.rs
 src/application/archive_password.rs

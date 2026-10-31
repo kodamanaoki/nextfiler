@@ -2,7 +2,7 @@
 //!
 //! Checks three things: `CopyJob` (the streaming arm) builds the key source from
 //! `ctx.archive_password` and passes it to `cross_fs_copy_items`; the route where
-//! `ctx.archive_password` is `None` does not prompt; and `JobManager` puts the custody store it was
+//! `ctx.archive_password` is `None` does not prompt; and `JobManager` puts the custodian it was
 //! given at construction into `JobContext` as is.
 
 use super::super::{CopyJob, FileJob, JobContext, JobManager};
@@ -177,7 +177,7 @@ fn copy_job_hands_password_source_built_from_ctx_to_the_source_fs() {
     assert_eq!(
         store.password_for_identity(&ArchiveIdentity::physical(PathBuf::from("a.zip"))),
         Some("k".to_string()),
-        "the key that passed must remain in the custody store"
+        "the key that passed must remain in the custodian"
     );
 }
 
