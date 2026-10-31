@@ -221,6 +221,17 @@ pub trait ConnectionProvider: Send + Sync + 'static {
         is_disconnect_io_error(error)
     }
 
+    /// Whether this session may be returned to the pool after an operation or a transfer.
+    ///
+    /// Called before the pool takes a session back. When `false`, the pool closes the session
+    /// instead of returning it. Providers use this when the session itself is no longer usable
+    /// even though the error is not a disconnect (for example an FTP session that stopped reading
+    /// a reply halfway, leaving the control connection out of sync). This is the `&Session`
+    /// counterpart of [`SessionLease::poison`]. The default is `true`.
+    fn is_reusable(&self, _session: &Self::Session) -> bool {
+        true
+    }
+
     /// Whether paths on the server side are case-sensitive (#970).
     /// [`ConnectionFileSystem`](crate::infrastructure::connection_filesystem::ConnectionFileSystem)
     /// exposes it as is as

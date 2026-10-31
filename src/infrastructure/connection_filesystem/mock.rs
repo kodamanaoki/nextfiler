@@ -167,11 +167,18 @@ impl MockRemote {
     pub fn kill_session(&self, session: &MockSession) {
         session.alive.store(false, Ordering::SeqCst);
     }
+
+    /// セッションを「再利用不可」にする（切断はしないので操作は通る。プールは返却時に閉じる）。
+    pub fn spoil_session(&self, session: &MockSession) {
+        session.reusable.store(false, Ordering::SeqCst);
+    }
 }
 
 /// 確立済みセッション。`alive` が false になると切断扱い。
 pub struct MockSession {
     alive: Arc<AtomicBool>,
+    /// false のとき `is_reusable` が false を返す（`spoil_session`）。
+    reusable: Arc<AtomicBool>,
 }
 
 /// インメモリ接続 provider。
@@ -271,7 +278,12 @@ impl ConnectionProvider for MockConnectionProvider {
         self.remote.connects.fetch_add(1, Ordering::SeqCst);
         Ok(MockSession {
             alive: Arc::new(AtomicBool::new(true)),
+            reusable: Arc::new(AtomicBool::new(true)),
         })
+    }
+
+    fn is_reusable(&self, session: &Self::Session) -> bool {
+        session.reusable.load(Ordering::SeqCst)
     }
 
     fn list_dir(&self, session: &Self::Session, path: &Path) -> Result<Vec<FileItem>, AppError> {
