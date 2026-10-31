@@ -1,23 +1,23 @@
-//! スキーム（`VirtualPath` バリアント）→ `FileSystem` 解決を登録制にする
-//! `SchemeProvider` レジストリ（#691）。
+//! Makes resolution from a scheme (`VirtualPath` variant) to a `FileSystem` a registration-based
+//! `SchemeProvider` registry (#691).
 //!
-//! 以前は [`FileSystemRouter`](super::FileSystemRouter) の `resolve()` が
-//! `VirtualPath` 全バリアントを 1 つの巨大 match で捌いており、疑似ルートの文字列比較
-//! ガード節・クラウドの遅延生成ブロックが各所へコピーで散在していた。アーカイブの
-//! [`ArchiveProvider`](crate::domain::archive_provider::ArchiveProvider) で実証済みの
-//! 「`Vec<Arc<dyn _>>` + `supports()` で先頭一致ディスパッチ」を横展開し、スキーム追加を
-//! 「provider 1 つ + レジストリ登録」で完結させる。
+//! Formerly `resolve()` of [`FileSystemRouter`](super::FileSystemRouter) handled all the
+//! `VirtualPath` variants with one giant match, and the string-comparison guard clauses of pseudo
+//! roots and the lazy-creation blocks of clouds were scattered as copies in various places. The
+//! "first-match dispatch with `Vec<Arc<dyn _>>` + `supports()`" already proven by the archive
+//! [`ArchiveProvider`](crate::domain::archive_provider::ArchiveProvider) is applied horizontally,
+//! so that adding a scheme is completed with "one provider + registry registration".
 //!
-//! [`build_scheme_providers`] が構築するベクタは **先頭一致**で評価されるため、
-//! 「任意の `Physical` を受ける」[`LocalSchemeProvider`] は `Physical` を受けるものの中で
-//! 必ず末尾に置く。疑似ルート（`onedrive-root://` 等の `://` 入り `Physical`）はそれより前で
-//! 先取りされる。その**直前**に [`UnsupportedSchemeProvider`] を置き、疑似ルートを全部通り
-//! 過ぎた `scheme://` を未対応として止める（#1302）。順序がこの 2 者の役割そのものなので、
-//! 新しい `Physical` プロバイダーは必ずこの 2 つより前へ挿す。
-//! 検索（[`SearchSchemeProvider`]）とタグ集約（[`TagQuerySchemeProvider`]）だけは、対象の
-//! 解決に他のプロバイダーを必要とするため、それらが揃ってから最後に積む（#652 / #1318）。
-//! `VirtualPath::Search` / `VirtualPath::TagQuery` にしか一致しないので、キャッチオールより
-//! 後ろでも取り違えは起きない。
+//! The vector built by [`build_scheme_providers`] is evaluated by **first match**, so
+//! [`LocalSchemeProvider`], which "accepts any `Physical`", must always be placed last among those
+//! that accept `Physical`. Pseudo roots (a `Physical` containing `://`, such as `onedrive-root://`)
+//! are claimed before it. [`UnsupportedSchemeProvider`] is placed **right before** it, and stops a
+//! `scheme://` that has passed through all the pseudo roots as unsupported (#1302). The order is
+//! the very role of these two, so a new `Physical` provider must always be inserted before these
+//! two. Only search ([`SearchSchemeProvider`]) and tag aggregation ([`TagQuerySchemeProvider`])
+//! need other providers to resolve their targets, so they are pushed last, after those are in place
+//! (#652 / #1318). They match only `VirtualPath::Search` / `VirtualPath::TagQuery`, so even behind
+//! the catch-all no mix-up occurs.
 
 use super::{CloudFileSystems, is_section_root, section_spec_for};
 use crate::application::auth_service::AuthService;
@@ -56,45 +56,48 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// FS 解決に必要な、解決対象パス以外の文脈。
+/// The context other than the resolution target path that is needed for FS resolution.
 ///
-/// アーカイブ FS の再利用判定（同一アーカイブ内の移動では FS を作り直さない）に
-/// 現在の FS と現在パスを渡すために使う。
+/// Used to pass the current FS and the current path for the reuse judgment of the archive FS (the
+/// FS is not rebuilt on a move within the same archive).
 ///
-/// **まだどこにも居ない時点（`Navigator` の生成）は `current` が `None`。** ここを
-/// 「解決対象＝現在地」で埋めると、パスだけを見る再利用条件が真になり、そのアーカイブの
-/// FS ではない現在の FS（生成時点では `local_fs`）がそのまま返る（#1199）。
-/// **未解決の埋め草（`UnresolvedFileSystem`）もここへは来ない**（#1802）。まだ解決できて
-/// いない FS を「現在地の FS」として渡すと、下の再利用条件がそれを実 FS の代わりに返す。
-/// 落とすのは [`FileSystemRouter::resolve_in`](super::FileSystemRouter) の 1 か所。
+/// **At a time when it is not anywhere yet (creation of a `Navigator`), `current` is `None`.** If
+/// this is filled with "resolution target = current location", the reuse condition that looks only
+/// at the path becomes true, and the current FS, which is not the FS of that archive (at creation
+/// time `local_fs`), is returned as is (#1199). **An unresolved stand-in (`UnresolvedFileSystem`)
+/// does not come here either** (#1802). If an FS that cannot be resolved yet is passed as "the FS
+/// of the current location", the reuse condition below returns it instead of the real FS. The place
+/// that drops it is the one spot of [`FileSystemRouter::resolve_in`](super::FileSystemRouter).
 pub(super) struct ResolveContext<'a> {
-    /// 現在地（FS と パス）の組。生成時点のように現在地が無い場合は `None`。
+    /// The pair of the current location (FS and path). `None` when there is no current location, as
+    /// at creation time.
     pub current: Option<(&'a Arc<dyn FileSystem>, &'a VirtualPath)>,
 }
 
-/// 特定スキーム（`VirtualPath` バリアント）の FS 解決を担うプロバイダー。
+/// A provider responsible for FS resolution of a specific scheme (`VirtualPath` variant).
 ///
-/// [`ArchiveProvider`] と同型の登録制ディスパッチ。新スキーム追加はこのトレイトの
-/// 実装 1 つと [`build_scheme_providers`] への登録で完結する。
+/// A registration-based dispatch of the same kind as [`ArchiveProvider`]. Adding a new scheme is
+/// completed with one implementation of this trait and registration in [`build_scheme_providers`].
 pub(super) trait SchemeProvider: Send + Sync {
-    /// このパスをこのプロバイダーが解決できるか。
+    /// Whether this provider can resolve this path.
     fn supports(&self, path: &VirtualPath) -> bool;
 
-    /// パスに対応する `FileSystem` を返す。呼び出し元は `supports` が真のときのみ呼ぶ。
+    /// Returns the `FileSystem` for a path. The caller calls it only when `supports` is true.
     fn resolve(
         &self,
         path: &VirtualPath,
         ctx: &ResolveContext,
     ) -> Result<Arc<dyn FileSystem>, AppError>;
 
-    /// `path` の場所の FS を返すが、`path` 自身の実在は確かめない（#2138）。既定は
-    /// [`resolve`](Self::resolve) と同じ——実在の門番を持つ provider（書庫・シェル）だけが
-    /// 上書きする。
+    /// Returns the FS of the place `path` points to, but does not check that `path` itself exists
+    /// (#2138). The default is the same as [`resolve`](Self::resolve) — only providers that have an
+    /// existence gatekeeper (archive, shell) override it.
     ///
-    /// 上書きする側は、`resolve` と `resolve_unverified` の**両方を固有メソッドへ委譲**する
-    /// （`ArchiveSchemeProvider::fs_and_internal_path` の形）。`resolve` からトレイトの
-    /// `resolve_unverified` を呼ぶ合成にすると、上書きを落とした瞬間にこの既定と呼び合って
-    /// 無限再帰し、テストバイナリごとスタックオーバーフローで落ちる。
+    /// The overriding side **delegates both `resolve` and `resolve_unverified` to the inherent
+    /// method** (the form of `ArchiveSchemeProvider::fs_and_internal_path`). If the composition
+    /// calls the trait's `resolve_unverified` from `resolve`, the moment the override is dropped it
+    /// calls back and forth with this default, recurses infinitely, and the whole test binary dies
+    /// with a stack overflow.
     fn resolve_unverified(
         &self,
         path: &VirtualPath,
@@ -103,40 +106,42 @@ pub(super) trait SchemeProvider: Send + Sync {
         self.resolve(path, ctx)
     }
 
-    /// `path` が指す項目が**実体としてアーカイブファイル**か（#1199）。
+    /// Whether the item `path` points to is **actually an archive file** (#1199).
     ///
-    /// argv / IPC のパスを分解するとき、「この成分の先へアーカイブとして入ってよいか」を
-    /// 実体で確かめるために使う。**拡張子だけでは決められない** — 物理側には `foo.zip` という
-    /// 名前のディレクトリがあり得るし、ZIP の中にも `assets.zip/` というディレクトリがあり得る。
-    /// 一覧経路は `entry.is_dir` を拡張子より先に見るので、ここを揃えないと「一覧では開けるのに
-    /// argv からだけ開けない」形になる。
+    /// Used when decomposing an argv / IPC path, to check against the real thing whether "it is
+    /// fine to enter beyond this component as an archive". **It cannot be decided by the extension
+    /// alone** — on the physical side there can be a directory named `foo.zip`, and inside a ZIP
+    /// there can be a directory `assets.zip/`. The list route looks at `entry.is_dir` before the
+    /// extension, so unless this is aligned it takes the form "opens from the list but cannot be
+    /// opened only from argv".
     ///
-    /// 既定は `false`（アーカイブとして入れる項目を持たないスキーム）。
+    /// The default is `false` (a scheme with no items that can be entered as an archive).
     fn is_archive_file(&self, _path: &VirtualPath) -> bool {
         false
     }
 }
 
-/// `item` が「アーカイブとして入れるファイル」か。**ディレクトリを拡張子で追い越さない**のが要点で、
-/// `ArchiveFileSystem::list_directory` / `local_filesystem` の `FileType` 決定と同じ順序
-/// （ディレクトリ判定 → 拡張子）にそろえてある。
+/// Whether `item` is a "file that can be entered as an archive". The point is **not to overtake a
+/// directory with the extension**, and it is aligned with the same order as the `FileType`
+/// determination of `ArchiveFileSystem::list_directory` / `local_filesystem` (directory check ->
+/// extension).
 ///
-/// `get_item` の `FileType` を直接見ないのは、`ArchiveFileSystem::get_item` が
-/// `Directory` / `File` しか返さない（`Archive` を返すのは列挙側）ため。
+/// It does not look directly at the `FileType` of `get_item` because `ArchiveFileSystem::get_item`
+/// returns only `Directory` / `File` (it is the enumeration side that returns `Archive`).
 fn is_enterable_archive_item(item: &crate::domain::FileItem) -> bool {
     item.file_type != crate::domain::FileType::Directory && is_archive_extension(&item.name)
 }
 
-/// OneDrive の URL が個人用（Consumer）か判定する。
-/// 個人: `onedrive.live.com` / `1drv.ms`（個人用短縮共有リンク）。それ以外はビジネス。
+/// Determines whether a OneDrive URL is personal (Consumer). Personal: `onedrive.live.com` /
+/// `1drv.ms` (personal short share links). Everything else is business.
 fn is_personal_onedrive_url(url: &str) -> bool {
     url.contains("onedrive.live.com") || url.contains("1drv.ms")
 }
 
-// ─── 物理・疑似ルート系 ─────────────────────────────────────────────────────
+// --- Physical / pseudo root family -----------------------------------------------
 
-/// 通常のローカル物理パス。任意の `Physical` を受ける **キャッチオール**のため、
-/// レジストリ末尾に置く（疑似ルートは前段で先取りされる）。
+/// An ordinary local physical path. It is a **catch-all** that accepts any `Physical`, so it is
+/// placed at the end of the registry (pseudo roots are claimed at an earlier stage).
 struct LocalSchemeProvider {
     local_fs: Arc<dyn FileSystem>,
 }
@@ -154,7 +159,8 @@ impl SchemeProvider for LocalSchemeProvider {
         Ok(self.local_fs.clone())
     }
 
-    /// 実在するローカルのアーカイブ**ファイル**か。存在しない・ディレクトリなら false。
+    /// Whether it is a local archive **file** that exists. False if it does not exist or is a
+    /// directory.
     fn is_archive_file(&self, path: &VirtualPath) -> bool {
         let VirtualPath::Physical(p) = path else {
             return false;
@@ -165,35 +171,38 @@ impl SchemeProvider for LocalSchemeProvider {
     }
 }
 
-/// スキーム付き URL の形をしているのに、**どの実スキームにも引き受けられなかった**
-/// `Physical`（#1302）。[`LocalSchemeProvider`] の **1 つ手前**に置く。
+/// A `Physical` that has the shape of a URL with a scheme but **was accepted by no real scheme**
+/// (#1302). It is placed **one before** [`LocalSchemeProvider`].
 ///
-/// `VirtualPath::from_string` は既知のどのスキームにも一致しない文字列を
-/// `Physical(入力そのまま)` へ落とす。ここが無いとキャッチオールのローカル FS が受け、
-/// `dropbox://home` は Win32 のファイル名規則（`:` は禁止文字）で弾かれて
-/// 「無効なファイル名です」になる — **入力が URL だったことに一言も触れないメッセージ**で、
-/// 綴りを直しても直らない。
+/// `VirtualPath::from_string` drops a string that matches none of the known schemes into
+/// `Physical(the input as is)`. Without this, the catch-all local FS would accept it, and
+/// `dropbox://home` would be rejected by the Win32 file name rules (`:` is a forbidden character)
+/// and become "Invalid file name" (`無効なファイル名です`) — **a message that says not a word about the input
+/// being a URL**, and that does not go away by fixing the spelling.
 ///
-/// 既知スキームの一覧をここへ持たないのが要点。レジストリは先頭一致なので、疑似ルート
-/// （`onedrive-root://` / `sharepoint-root://` / `sharepoint-site://` / セクション見出し）は
-/// すべて手前で先取り済みであり、**この位置に届いた時点で未対応であることが構造で決まる**。
-/// 一覧を持つと疑似ルートを増やすたびに二重管理が生まれ、追随漏れがそのまま
-/// 「対応しているのに未対応と言う」退行になる。
+/// The point is not to hold a list of known schemes here. The registry is first-match, so pseudo
+/// roots (`onedrive-root://` / `sharepoint-root://` / `sharepoint-site://` / section headings) are
+/// all already claimed earlier, and **the moment it reaches this position, being unsupported is
+/// decided by the structure**. Holding a list would create double management every time a pseudo
+/// root is added, and a failure to follow would become a regression of "saying unsupported although
+/// it is supported".
 ///
-/// 例外は OneDrive の未ログインプレースホルダー（`onedrive-personal://` /
-/// `onedrive-business://`）で、これらは presentation 層がナビゲーションの手前で
-/// ログイン導線へ振り替えるためルーターには届かない。
+/// The exception is the not-signed-in placeholders of OneDrive (`onedrive-personal://` /
+/// `onedrive-business://`), which do not reach the router because the presentation layer
+/// diverts them to the sign-in flow before navigation.
 struct UnsupportedSchemeProvider;
 
-/// 未対応の入力に対する [`AppError`] を選ぶ（#1302）。
+/// Chooses the [`AppError`] for an unsupported input (#1302).
 ///
-/// **判定を文言から切り離してある。** `fl!` は i18n 未初期化のテスト環境ではキー名をそのまま
-/// 返すので、文言だけを返す形にすると分岐を取り違えても「別の文字列だった」以上のことが
-/// 言えない（#652 の `SearchUnsupportedReason` と同じ理由）。
+/// **The judgment is separated from the message.** `fl!` returns the key name as is in a test
+/// environment where i18n is uninitialized, so if only the message were returned, mixing up the
+/// branches could not be told apart beyond "it was a different string" (the same reason as
+/// `SearchUnsupportedReason` of #652).
 ///
-/// `http` / `https` を分けるのは、**https 自体は対応している**から。SharePoint / OneDrive /
-/// Dropbox の URL はこのスキームで届くので、「このスキームには対応していません: https://」は
-/// 事実に反する。対応可否がスキームではなくホストで決まる側は、URL 全体を見せて区別する。
+/// `http` / `https` are separated because **https itself is supported**. The URLs of SharePoint /
+/// OneDrive / Dropbox arrive with this scheme, so "This scheme is not supported: https://"
+/// (`このスキームには対応していません: https://`) is contrary to fact. For the side where support is decided not by
+/// the scheme but by the host, the whole URL is shown to tell them apart.
 fn unsupported_location_error(input: &str) -> AppError {
     match url_scheme(input) {
         Some(scheme)
@@ -202,8 +211,8 @@ fn unsupported_location_error(input: &str) -> AppError {
             AppError::UnsupportedUrl(input.to_string())
         }
         Some(scheme) => AppError::UnsupportedScheme(format!("{scheme}://")),
-        // `supports()` が真のときだけ呼ばれるのでここへは来ない。panic させる価値は無いので、
-        // 汎用の無効パスとして返す。
+        // It is called only when `supports()` is true, so it does not come here. There is no value
+        // in panicking, so it is returned as a generic invalid path.
         None => AppError::InvalidPath(input.to_string().into()),
     }
 }
@@ -218,11 +227,11 @@ impl SchemeProvider for UnsupportedSchemeProvider {
         path: &VirtualPath,
         _ctx: &ResolveContext,
     ) -> Result<Arc<dyn FileSystem>, AppError> {
-        // `supports()` が見たのと**同じ文字列**（`PathBuf` の中身）から判定する。
-        // `VirtualPath::to_string_lossy()` は `to_canonical_url()` で、`Physical` を
-        // `file://…` へ percent-encode して書き出す経路を持つ（生のまま返るのは
-        // `contains("://")` に当たる場合だけ、という別の規則）。そちらを読むと、
-        // 引き受けたのは `dropbox://home` なのに文言は `file://` になりうる。
+        // Judge from **the same string** that `supports()` looked at (the content of the
+        // `PathBuf`). `VirtualPath::to_string_lossy()` is `to_canonical_url()`, which has a route
+        // that writes `Physical` out percent-encoded as `file://...` (returned raw only when it
+        // hits `contains("://")`, a separate rule). Reading that one, although what was accepted is
+        // `dropbox://home`, the message could say `file://`.
         let VirtualPath::Physical(p) = path else {
             return Err(AppError::InvalidPath(path.to_string_lossy().into()));
         };
@@ -230,9 +239,9 @@ impl SchemeProvider for UnsupportedSchemeProvider {
     }
 }
 
-/// OneDrive トップノード（`onedrive-root://`）。Personal / Business を束ねる合成ビュー
-/// を読み取り専用の疑似 FS で列挙する（#608）。認証状態に依存せず常にプレースホルダーを
-/// 含めて列挙するため、毎回構築する。
+/// The OneDrive top node (`onedrive-root://`). Enumerates the synthetic view that bundles Personal
+/// / Business with a read-only pseudo FS (#608). It enumerates always including the placeholders
+/// regardless of the authentication state, so it is built every time.
 struct OneDriveRootSchemeProvider {
     onedrive_personal_auth_service: Option<Arc<AuthService>>,
     onedrive_business_auth_service: Option<Arc<AuthService>>,
@@ -255,9 +264,9 @@ impl SchemeProvider for OneDriveRootSchemeProvider {
     }
 }
 
-/// SharePoint トップノード（`sharepoint-root://`）／サイトノード
-/// （`sharepoint-site://{url}`）。登録サイト/ライブラリを束ねる合成ビューを
-/// 読み取り専用の疑似 FS で列挙する（#609）。登録フォルダーは随時変わり得るため毎回構築する。
+/// The SharePoint top node (`sharepoint-root://`) / site node (`sharepoint-site://{url}`).
+/// Enumerates the synthetic view that bundles bookmarked sites / libraries with a read-only pseudo
+/// FS (#609). Bookmarks can change from time to time, so it is built every time.
 struct SharePointRootSchemeProvider {
     cloud_fs: Arc<CloudFileSystems>,
 }
@@ -281,9 +290,9 @@ impl SchemeProvider for SharePointRootSchemeProvider {
     }
 }
 
-/// 「ドライブ」「クラウドドライブ」「ピン留め」セクション見出しの合成ビュー
-/// （#656 / #657）。構成は随時変わり得るため、`section_spec` レジストリの `make_fs` で
-/// 毎回構築する（配線は section_spec に集約 #664）。
+/// The synthetic views of the "Drives", "Cloud Drives", and "Pinned" section headings (#656 /
+/// #657). The composition can change from time to time, so it is built every time with `make_fs` of
+/// the `section_spec` registry (the wiring is gathered in section_spec, #664).
 struct SectionSchemeProvider {
     local_fs: Arc<dyn FileSystem>,
     cloud_fs: Arc<CloudFileSystems>,
@@ -310,11 +319,12 @@ impl SchemeProvider for SectionSchemeProvider {
     }
 }
 
-/// サーバーだけの UNC（`\\HOST`）の共有一覧（#1489）。
+/// The share list of a server-only UNC (`\\HOST`) (#1489).
 ///
-/// Rust の `std::path` は `\\HOST` を UNC と見なさず、[`LocalSchemeProvider`] へ落とすと
-/// `FindFirstFileW("\\HOST\*")` になって共有を列挙できない。`\\HOST\share` 以下は判定外
-/// （`unc_server_root` が `None`）なのでローカル FS へ流れる。
+/// Rust's `std::path` does not regard `\\HOST` as a UNC, and dropping it into
+/// [`LocalSchemeProvider`] becomes `FindFirstFileW("\\HOST\*")`, which cannot enumerate the shares.
+/// `\\HOST\share` and below are outside the judgment (`unc_server_root` is `None`), so they flow to
+/// the local FS.
 struct ServerSharesSchemeProvider {
     fs: Arc<dyn FileSystem>,
 }
@@ -333,30 +343,33 @@ impl SchemeProvider for ServerSharesSchemeProvider {
     }
 }
 
-/// ロケーションを、そこを読める FS へ解決する [`LocationFileSystemResolver`]（#652 / #1318）。
+/// A [`LocationFileSystemResolver`] that resolves a location to an FS that can read it (#652 /
+/// #1318).
 ///
-/// 使う側は 3 つある——`search://` のバックエンド（起点を 1 回）、`tag://{id}` の集約 FS
-/// （項目ごとに）、タグ掃除（付与キーごと・背景スレッド, #2138）。いずれも「レジストリへ
-/// 戻って解決する」だけなので実装は 1 つで足りる。
+/// There are three users — the backend of `search://` (the origin once), the aggregation FS of
+/// `tag://{id}` (per item), and tag cleanup (per assignment key, on a background thread, #2138).
+/// All of them just "go back to the registry and resolve", so one implementation is enough.
 ///
-/// 保持するのは **合成ビュー自身のプロバイダー（検索・タグ）を除いた**一覧。これらの合成
-/// ビューが解決の相手になることは無い——`search://` の基底が `search://` になることは無く
-/// （Omnibar の再検索は base を引き継ぐ）、タグの付与キーは実体の正規 URL なので `tag://`
-/// にならない。自分自身を含めないことで、**解決が循環しないことが構造で保証される**
-/// （含めると、手打ちの `tag://t1` を付与キーに持つ `tags.toml` で無限再帰する）。
+/// What it holds is the list **excluding the providers of the synthetic views themselves (search,
+/// tag)**. These synthetic views are never a partner of resolution — the base of `search://` never
+/// becomes `search://` (the re-search of the Omnibar inherits the base), and the assignment key of
+/// a tag is the canonical URL of the real entity, so it does not become `tag://`. By not including
+/// itself, **it is structurally guaranteed that resolution does not cycle** (if it were included, a
+/// `tags.toml` with a hand-typed `tag://t1` as an assignment key would recurse infinitely).
 ///
-/// 現在地の文脈（[`ResolveContext::current`]）は渡さない。対象は現在地と無関係に URL から
-/// 復元されるため、アーカイブ FS の再利用のような文脈依存の最適化を効かせる根拠が無い
-/// （#1199 と同じ理由で、解決対象自身を現在地として渡してはいけない）。
+/// The context of the current location ([`ResolveContext::current`]) is not passed. The target is
+/// restored from the URL regardless of the current location, so there is no ground for applying a
+/// context-dependent optimization such as the reuse of the archive FS (for the same reason as
+/// #1199, the resolution target itself must not be passed as the current location).
 struct SchemeLocationResolver {
     providers: Vec<Arc<dyn SchemeProvider>>,
 }
 
 impl SchemeLocationResolver {
     /// [`resolve_location`](LocationFileSystemResolver::resolve_location) /
-    /// [`resolve_location_unverified`](LocationFileSystemResolver::resolve_location_unverified)
-    /// の共通本体。provider を先頭一致で見つけたあと、`verified` で門番付き/無しの解決に
-    /// 分岐する（走査ループは 1 本）。
+    /// [`resolve_location_unverified`](LocationFileSystemResolver::resolve_location_unverified) is
+    /// the common body of. After finding the provider by first match, it branches by `verified` to
+    /// resolution with or without the gatekeeper (the traversal loop is one).
     fn resolve_with(
         &self,
         location: &VirtualPath,
@@ -397,13 +410,15 @@ impl LocationFileSystemResolver for SchemeLocationResolver {
     }
 }
 
-/// 検索結果ロケーション（`search://{base}?q={term}...`, #482）。base とクエリ条件に応じて
-/// [`SearchBackendProvider`] レジストリからバックエンドを選び、その検索結果疑似 FS を返す
-/// （#886）。クエリごとに状態が異なるため毎回構築する。既定は絶対ローカルフォルダーを
-/// 走査する再帰走査バックエンドで、クラウドフォルダー（#652）・接続型のフォルダー（#1388）・
-/// ごみ箱（#1586）は専用のバックエンドが受ける。対応するバックエンドが無い組み合わせは、理由を添えた明示エラーになる。
+/// A search result location (`search://{base}?q={term}...`, #482). Chooses a backend from the
+/// [`SearchBackendProvider`] registry according to the base and the query conditions, and returns
+/// the pseudo FS of its search results (#886). The state differs per query, so it is built every
+/// time. The default is the recursive-traversal backend that traverses an absolute local folder,
+/// and cloud folders (#652), connection-type folders (#1388), and the Recycle Bin (#1586) are taken
+/// by dedicated backends. A combination with no corresponding backend becomes an explicit error
+/// with the reason attached.
 struct SearchSchemeProvider {
-    /// 検索バックエンドの登録済みレジストリ（先頭一致で評価）。
+    /// The registered registry of search backends (evaluated by first match).
     backends: Vec<Arc<dyn SearchBackendProvider>>,
 }
 
@@ -422,46 +437,54 @@ impl SchemeProvider for SearchSchemeProvider {
                 format!("Not a search path: {}", path.to_string_lossy()).into(),
             ));
         };
-        // 基底スキームとクエリ条件の能力宣言（`supports`）で先頭一致のバックエンドを選ぶ。
-        // 旧「絶対ローカル固定」判定は再帰走査バックエンドの `supports` に移設済み（#886）。
+        // Choose the first-match backend by the capability declaration (`supports`) of the base
+        // scheme and query conditions. The old "absolute local only" judgment has been moved to
+        // `supports` of the recursive-traversal backend (#886).
         for backend in &self.backends {
             if backend.supports(base, query) {
                 return backend.create(base, query);
             }
         }
-        // どのバックエンドも基底自体を引き受けなかった（相対パス・アーカイブなど）。
+        // No backend accepted the base itself (a relative path, an archive, etc.).
         //
-        // 「条件が使えない」（クラウド基底の内容検索など）は**ここには来ない**。条件の可否は
-        // 基底 FS の能力宣言に尋ねないと分からず、その解決には認証が要る——`supports` で認証
-        // 状態を見てはならない以上、バックエンドは基底ごと引き受けたうえで `create` の中から
-        // [`AppError::SearchUnsupported`] を返す。判定点を 1 つに保つための分担で、ここで
-        // 理由を推測し直すと、実装の宣言と二重管理になってドリフトする。
+        // "The condition cannot be used" (content search on a cloud base, etc.) **does not come
+        // here**. Whether a condition is usable cannot be known without asking the capability
+        // declaration of the base FS, and resolving it needs authentication — since `supports` must
+        // not look at the authentication state, the backend accepts the whole base and returns
+        // [`AppError::SearchUnsupported`] from inside `create`. This division of labor keeps the
+        // judgment point at one, and re-guessing the reason here would become double management
+        // with the implementation's declaration and drift.
         //
-        // **場所を文面に含めない。** この通知はトースト（`Recoverable`）で出るが、当時のトーストは
-        // 幅 320 論理 px の単一行・末尾省略（`DT_SINGLELINE | DT_END_ELLIPSIS`）で、クラウドの
-        // 共有リンクのような長い URL を差し込むと肝心の理由まで省略で消えた（実機で確認。
-        // #2772 でトーストは折り返すようになったが、長い URL は行数を食うので判断は変えない）。
-        // 利用者は今その場所に立っているので、場所を繰り返す価値も薄い。
+        // **The place is not included in the message.** This notification appears as a toast
+        // (`Recoverable`), but the toast at that time was a single line of 320 logical px wide with
+        // end ellipsis (`DT_SINGLELINE | DT_END_ELLIPSIS`), and inserting a long URL such as a
+        // cloud share link made even the essential reason disappear through the ellipsis (confirmed
+        // in the app. In #2772 the toast came to wrap, but a long URL eats up lines, so the
+        // decision is not changed). The user is standing at that place now, so there is little
+        // value in repeating the place.
         Err(AppError::SearchUnsupported(ErrorDetail::key(
             "search-unsupported-base",
         )))
     }
 }
 
-/// タグの横断集約ロケーション（`tag://{id}`, #1318）。付与表と、項目ごとの FS 解決口を
-/// 束ねた [`TagAggregateFileSystem`] を返す。
+/// The cross-cutting aggregation location of a tag (`tag://{id}`, #1318). Returns a
+/// [`TagAggregateFileSystem`] that bundles the assignment table and the per-item FS resolution
+/// port.
 ///
-/// タグごとに見ている対象が違うので**解決のたび構築する**（`search://` と同じ扱い）。
-/// [`VirtualPath::TagQuery`] にしか一致しないため、キャッチオール（[`LocalSchemeProvider`]）
-/// より後ろに積んでも取り違えは起きない。
+/// What each tag looks at differs, so it is **built at every resolution** (treated the same as
+/// `search://`). It matches only [`VirtualPath::TagQuery`], so even if pushed behind the catch-all
+/// ([`LocalSchemeProvider`]) no mix-up occurs.
 ///
-/// 付与表（`tag_manager`）が未投入なのはタグ機能が配線されていない構成（テスト・
-/// ヘッドレス）だけで、そのときは**そもそもツリーに「タグ」の子が出ない**ため通常は
-/// 到達しない。手打ちの `tag://t1` で到達しうるので、明示エラーで止める。
+/// The assignment table (`tag_manager`) is not injected only in configurations where the tag
+/// feature is not wired (tests, headless), and in that case **the "Tags" children do not appear in
+/// the tree in the first place**, so normally it is not reached. It can be reached by a hand-typed
+/// `tag://t1`, so it is stopped with an explicit error.
 struct TagQuerySchemeProvider {
     cloud_fs: Arc<CloudFileSystems>,
-    /// 集約の項目 1 件ごとに出所 FS を引く口。**このプロバイダー自身を含まない**一覧で
-    /// 作られているので、解決が自分へ戻る循環は構造で起きない。
+    /// The port that looks up the source FS for each item of the aggregation. It is built with a
+    /// list that **does not include this provider itself**, so a cycle where resolution returns to
+    /// itself does not occur structurally.
     resolver: Arc<dyn LocationFileSystemResolver>,
 }
 
@@ -493,7 +516,7 @@ impl SchemeProvider for TagQuerySchemeProvider {
     }
 }
 
-/// シェルネームスペース（`::{GUID}` 形式の仮想フォルダー）。
+/// A shell namespace (a virtual folder in the `::{GUID}` form).
 struct ShellSchemeProvider {
     shell_fs: Arc<dyn FileSystem>,
 }
@@ -519,7 +542,8 @@ impl SchemeProvider for ShellSchemeProvider {
         Ok(fs)
     }
 
-    /// 実在の門番を持たない（#2138）。`shell_fs` を返すだけで、`s` が実在するかは見ない。
+    /// It has no existence gatekeeper (#2138). It only returns `shell_fs` and does not check
+    /// whether `s` exists.
     fn resolve_unverified(
         &self,
         path: &VirtualPath,
@@ -530,8 +554,8 @@ impl SchemeProvider for ShellSchemeProvider {
 }
 
 impl ShellSchemeProvider {
-    /// バリアントの分解と FS の取得。`resolve` / `resolve_unverified` の共通本体で、
-    /// 門番（`exists`）はここには無い。
+    /// Decomposition of the variant and obtaining the FS. The common body of `resolve` /
+    /// `resolve_unverified`; the gatekeeper (`exists`) is not here.
     fn fs_and_shell_path<'p>(
         &self,
         path: &'p VirtualPath,
@@ -545,39 +569,42 @@ impl ShellSchemeProvider {
     }
 }
 
-// ─── アーカイブ系 ───────────────────────────────────────────────────────────
+// --- Archive family ---------------------------------------------------------
 
-/// ネストしたアーカイブとして開けるファイルの上限（バイト、#1094）。
+/// The upper limit of a file that can be opened as a nested archive (bytes, #1094).
 ///
-/// アーカイブ内アーカイブへ進入するとき、内側アーカイブは provider が `Seek` 可能な実体を
-/// 要求するため一時ファイルへ書き出す。上限が無いと、高圧縮率のエントリ 1 つで任意量の
-/// メモリと一時ディスクを消費させられる。到達はナビゲーション操作（Enter / ダブルクリック）
-/// なので、悪意あるアーカイブでなくとも踏める。
+/// When entering an archive inside an archive, the provider requires the inner archive to be a
+/// `Seek`-capable entity, so it is written out to a temporary file. Without an upper limit, a
+/// single high-compression-ratio entry could make it consume an arbitrary amount of memory and
+/// temporary disk. It is reached by navigation operations (Enter / double-click), so it can be
+/// stepped on even without a malicious archive.
 ///
-/// プレビューやリンク解決（#1091）の上限とは性質が違う。あちらは「先頭 N バイトだけ要る」
-/// ので上限を小さく取れるが、こちらは**内側アーカイブの全量が要る**ため、上限がそのまま
-/// 一時的なメモリピークになる。実用上のネストアーカイブを開けるだけの余裕と、一時確保として
-/// 許容できる大きさの折り合いで 256 MiB とする。
+/// It differs in nature from the limit of preview and link resolution (#1091). That one needs "only
+/// the first N bytes", so the limit can be small, but this one **needs the whole inner archive**,
+/// so the limit becomes the temporary memory peak as is. 256 MiB is a compromise between enough
+/// room to open practical nested archives and a size acceptable as a temporary allocation.
 const MAX_NESTED_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
 
-/// 圧縮アーカイブ（物理またはネスト）内のパス。同一アーカイブ内の移動では
-/// `ctx.current_fs` を再利用し、FS を作り直さない。
+/// A path inside a compressed archive (physical or nested). On a move within the same archive,
+/// `ctx.current_fs` is reused and the FS is not rebuilt.
 struct ArchiveSchemeProvider {
     providers: Vec<Arc<dyn ArchiveProvider>>,
     archive_fs_factory: Box<dyn ArchiveFileSystemFactory>,
 }
 
 impl ArchiveSchemeProvider {
-    /// アーカイブファイル（物理またはネスト）を開いて中身を扱う `FileSystem` を生成する。
-    /// `archive_file` が `Archive`（ネスト＝アーカイブ内アーカイブ）の場合は親アーカイブを
-    /// 再帰的に開き、内側アーカイブを一時ファイルへ展開してから provider に渡す。
+    /// Generates a `FileSystem` that opens an archive file (physical or nested) and handles its
+    /// contents. If `archive_file` is an `Archive` (nested = an archive inside an archive), the
+    /// parent archive is opened recursively, the inner archive is extracted to a temporary file,
+    /// and then handed to the provider.
     fn open_archive_fs(&self, archive_file: &VirtualPath) -> Result<Arc<dyn FileSystem>, AppError> {
         self.open_archive_fs_bounded(archive_file, MAX_NESTED_ARCHIVE_BYTES)
     }
 
-    /// [`open_archive_fs`](Self::open_archive_fs) の本体。内側アーカイブ 1 段あたりの上限を
-    /// 引数で受ける（テストから現実的なサイズで駆動するため。本番の入口は常に
-    /// [`MAX_NESTED_ARCHIVE_BYTES`]）。上限はネストの段ごとに独立して効く。
+    /// The body of [`open_archive_fs`](Self::open_archive_fs). Takes the limit per level of inner
+    /// archive as an argument (so that tests can drive it at a realistic size. The production
+    /// entrance is always [`MAX_NESTED_ARCHIVE_BYTES`]). The limit applies independently at each
+    /// level of nesting.
     fn open_archive_fs_bounded(
         &self,
         archive_file: &VirtualPath,
@@ -586,7 +613,8 @@ impl ArchiveSchemeProvider {
         match archive_file {
             VirtualPath::Physical(p) => {
                 let provider = self.find_archive_provider(p)?;
-                // 物理書庫の直開きは物理パスがそのまま同一性（#1972）。
+                // For opening a physical archive directly, the physical path itself is the identity
+                // (#1972).
                 Ok(self
                     .archive_fs_factory
                     .create(p.clone(), provider, Vec::new(), None))
@@ -595,27 +623,30 @@ impl ArchiveSchemeProvider {
                 archive_path,
                 internal_path,
             } => {
-                // 親アーカイブの中身 FS を再帰的に取得し、内側アーカイブのバイトを読み出す。
+                // Recursively obtain the content FS of the parent archive and read out the bytes of
+                // the inner archive.
                 let parent_fs = self.open_archive_fs_bounded(archive_path, limit)?;
-                // 上限 + 1 バイトまでで読む（#1094）。`open_read()` + 読み側の `take()` では
-                // 防御にならない: `ArchiveFileSystem::open_read()` は `read_entry()` で
-                // エントリ全体を `Vec<u8>` へ展開してから `Cursor` を返すため、戻ってきた
-                // 時点で全量がメモリに載っている。`open_read_bounded()` は
-                // `read_entry_bounded()` へ委譲され、展開量そのものを抑える（#1091）。
-                // UI スレッドの `router.resolve` 内でトークンは無い（#2108）。
+                // Read up to the limit + 1 byte (#1094). `open_read()` + `take()` on the reading
+                // side is not a defense: `ArchiveFileSystem::open_read()` expands the whole entry
+                // into a `Vec<u8>` with `read_entry()` and then returns a `Cursor`, so by the time
+                // it returns, the whole amount is already in memory. `open_read_bounded()`
+                // delegates to `read_entry_bounded()` and suppresses the expanded amount itself
+                // (#1091). This is inside `router.resolve` on the UI thread and there is no token
+                // (#2108).
                 let mut reader = match parent_fs.open_read_bounded(internal_path, limit + 1, None) {
                     Ok(reader) => reader,
-                    // 逐次読みできない形式（RAR）は、先頭だけを取り出せないので provider が
-                    // 申告サイズで先に超過を弾く。下の `written > limit` には到達しないため、
-                    // ここで同じ文言へ揃える（揃えないと RAR だけ別のメッセージになる）。
+                    // A format that cannot be read sequentially (RAR) cannot extract only the head,
+                    // so the provider rejects an excess first by the declared size. It does not
+                    // reach the `written > limit` below, so the message is aligned to the same one
+                    // here (without aligning, only RAR would get a different message).
                     Err(AppError::ArchiveEntryTooLarge(_)) => {
                         return Err(nested_too_large_error(internal_path, limit));
                     }
                     Err(error) => return Err(error),
                 };
-                // Seek を要する provider のため、内側アーカイブを実体ファイルへ展開する。
-                // 拡張子で decoder を選ぶ tar/gz 系のため、元のファイル名を保持して
-                // 一時ディレクトリ内へ書き出す。
+                // The provider needs Seek, so the inner archive is extracted to a real file. This
+                // is a tar/gz family that chooses the decoder by extension, so the original file
+                // name is kept and written out inside a temporary directory.
                 let file_name = internal_path.file_name().ok_or_else(|| {
                     AppError::ArchiveError(ErrorDetail::key_with(
                         "error-detail-nested-archive-name",
@@ -624,17 +655,19 @@ impl ArchiveSchemeProvider {
                 })?;
                 let (temp_dir, file_path, written) =
                     spill_to_temp(&mut reader, file_name, limit + 1)?;
-                // 上限 + 1 バイト書けた ＝ まだ続きがある ＝ 上限超過。進入を諦める。
-                // `temp_dir` はこの時点で drop され、書きかけの一時ファイルごと消える。
+                // Able to write limit + 1 byte = there is more = over the limit. Give up entering.
+                // `temp_dir` is dropped at this point and disappears together with the half-written
+                // temporary file.
                 if written > limit {
                     drop(temp_dir);
                     return Err(nested_too_large_error(internal_path, limit));
                 }
-                // provider 選択は内側アーカイブのファイル名（拡張子）で判定する。
+                // The provider choice is decided by the file name (extension) of the inner archive.
                 let provider = self.find_archive_provider(&file_path)?;
-                // **書庫の同一性は一時パスではない**（#1972）。`file_path` は開くたびに変わる
-                // ので、書庫ごとの鍵をそこで引くと入れた鍵が二度と当たらない。同一性を渡せる
-                // のはここ——`archive_file` を持っているのはこの 1 点だけである。
+                // **The identity of an archive is not the temporary path** (#1972). `file_path`
+                // changes every time it is opened, so looking up the per-archive key there would
+                // never hit the key that was entered. The identity can be passed here — this is the
+                // only point that holds `archive_file`.
                 Ok(self.archive_fs_factory.create(
                     file_path,
                     provider,
@@ -648,8 +681,9 @@ impl ArchiveSchemeProvider {
         }
     }
 
-    /// バリアントの分解と、書庫の FS の取得（再利用判定つき）。`resolve` /
-    /// `resolve_unverified` の共通本体で、`internal_path` の実在の門番はここには無い。
+    /// Decomposition of the variant and obtaining the archive's FS (with the reuse judgment). The
+    /// common body of `resolve` / `resolve_unverified`; the existence gatekeeper for
+    /// `internal_path` is not here.
     fn fs_and_internal_path<'p>(
         &self,
         path: &'p VirtualPath,
@@ -665,9 +699,10 @@ impl ArchiveSchemeProvider {
             ));
         };
 
-        // 同じアーカイブ内を移動している場合は FS を再生成しない。**現在地がある**ことが
-        // 前提で、無い（生成時点）なら必ず開き直す。現在地なしを「同じパス」として扱うと、
-        // そのアーカイブの FS ではない FS を使い回してしまう（#1199）。
+        // When moving within the same archive, the FS is not regenerated. The premise is that
+        // **there is a current location**; if there is none (at creation time), it is always
+        // reopened. Treating no current location as "the same path" would reuse an FS that is not
+        // the FS of that archive (#1199).
         let reusable = ctx.current.and_then(|(fs, path)| {
             matches!(path, VirtualPath::Archive { archive_path: cur, .. } if cur == archive_path)
                 .then(|| fs.clone())
@@ -680,7 +715,7 @@ impl ArchiveSchemeProvider {
         Ok((fs, internal_path.as_path()))
     }
 
-    /// 拡張子に対応する `ArchiveProvider` を選択する。
+    /// Chooses the `ArchiveProvider` corresponding to the extension.
     fn find_archive_provider(&self, path: &Path) -> Result<Arc<dyn ArchiveProvider>, AppError> {
         self.providers
             .iter()
@@ -706,10 +741,11 @@ impl SchemeProvider for ArchiveSchemeProvider {
     ) -> Result<Arc<dyn FileSystem>, AppError> {
         let (fs, internal_path) = self.fs_and_internal_path(path, ctx)?;
 
-        // 「確かに無い」だけを `PathNotFound` にする（#2127）。読み口の失敗（NAS の瞬断で
-        // 再開を使い切った `Io`）や「鍵が要る」（`ArchivePasswordRequired`）は理由ごと上げる。
-        // `bool` の `exists` で畳むと、瞬断が「パスが見つかりません」に化け、ヘッダー暗号化
-        // 7z の子パスでは鍵を尋ねる経路（#1397）ごと消えていた。
+        // Only "certainly absent" becomes `PathNotFound` (#2127). A failure of the reader (an `Io`
+        // that used up the resumes on a momentary NAS drop) and "a key is needed"
+        // (`ArchivePasswordRequired`) are raised with their reason. If folded into a `bool`
+        // `exists`, a momentary drop turned into "path not found", and for a child path of a
+        // header-encrypted 7z the route that asks for the key (#1397) disappeared along with it.
         if !fs.try_exists(internal_path)? {
             return Err(AppError::PathNotFound(format!(
                 "Path does not exist in archive: {}",
@@ -719,9 +755,9 @@ impl SchemeProvider for ArchiveSchemeProvider {
         Ok(fs)
     }
 
-    /// 実在の門番を持たない（#2138）。同じアーカイブの再利用判定と `open_archive_fs` だけを
-    /// 行い、`internal_path` の実在は確かめない——タグ掃除のように呼ぶ側が `try_exists` を
-    /// 自分で引くとき、書庫を 2 回開かずに済む。
+    /// It has no existence gatekeeper (#2138). It only does the reuse judgment of the same archive
+    /// and `open_archive_fs`, and does not check that `internal_path` exists — when the caller does
+    /// its own `try_exists`, as in tag cleanup, the archive need not be opened twice.
     fn resolve_unverified(
         &self,
         path: &VirtualPath,
@@ -730,11 +766,11 @@ impl SchemeProvider for ArchiveSchemeProvider {
         self.fs_and_internal_path(path, ctx).map(|(fs, _)| fs)
     }
 
-    /// アーカイブ内エントリが**ネストアーカイブとして入れるファイル**か（#1199）。
+    /// Whether the in-archive entry is a **file that can be entered as a nested archive** (#1199).
     ///
-    /// 判定には親アーカイブを開いてエントリの種別を引く。ZIP の中に `assets.zip/` という
-    /// ディレクトリがあり得るため、拡張子だけでネストへ昇格させると一覧経路
-    /// （`entry.is_dir` を先に見る）と食い違う。
+    /// For the judgment, the parent archive is opened and the kind of the entry is looked up. A
+    /// directory named `assets.zip/` can exist inside a ZIP, so promoting to nesting by the
+    /// extension alone would disagree with the list route (which looks at `entry.is_dir` first).
     fn is_archive_file(&self, path: &VirtualPath) -> bool {
         let VirtualPath::Archive {
             archive_path,
@@ -751,7 +787,7 @@ impl SchemeProvider for ArchiveSchemeProvider {
     }
 }
 
-// ─── クラウド系（汎用） ─────────────────────────────────────────────────────
+// --- Cloud family (generic) ---------------------------------------------------
 
 type Matcher = Box<dyn Fn(&VirtualPath) -> bool + Send + Sync>;
 type SlotGet = Box<dyn Fn(&CloudFileSystems) -> Option<Arc<dyn FileSystem>> + Send + Sync>;
@@ -759,12 +795,13 @@ type SlotSet = Box<dyn Fn(&CloudFileSystems, Option<Arc<dyn FileSystem>>) + Send
 type MakeCloudFs = Box<dyn Fn(Arc<AuthService>) -> Arc<dyn FileSystem> + Send + Sync>;
 type MakeError = Box<dyn Fn() -> AppError + Send + Sync>;
 
-/// クラウド FS 共通の遅延生成プロバイダー。
+/// A lazy-creation provider common to cloud FSs.
 ///
-/// 「slot が未投入かつ認証済みなら生成して set、最後に slot を返す」という同型の解決を、
-/// スロット get/set・FS 生成・エラー生成をクロージャで注入することで 1 実装に集約する。
-/// SharePoint / Google Drive / Dropbox / Box / OneDrive(Personal/Business) の 6 インスタンスを
-/// [`build_scheme_providers`] が構築する。OneDrive は URL で Personal / Business を判別する。
+/// The resolution of the same kind, "if the slot is not filled and authenticated, create it and set
+/// it, and finally return the slot", is gathered into one implementation by injecting slot get/set,
+/// FS creation, and error creation as closures. [`build_scheme_providers`] builds 6 instances of
+/// SharePoint / Google Drive / Dropbox / Box / OneDrive (Personal/Business). OneDrive tells
+/// Personal / Business apart by the URL.
 struct CloudSchemeProvider {
     matches: Matcher,
     cloud_fs: Arc<CloudFileSystems>,
@@ -796,13 +833,14 @@ impl SchemeProvider for CloudSchemeProvider {
     }
 }
 
-// ─── レジストリ構築 ─────────────────────────────────────────────────────────
+// --- Registry construction ---------------------------------------------------
 
-/// SFTP（`sftp://`）を接続ホルダー（[`SftpConnections`]）経由で解決する。
+/// Resolves SFTP (`sftp://`) via the connection holder ([`SftpConnections`]).
 ///
-/// エンドポイント (host, port) の [`FileSystem`] をホルダーから引く。未接続（プロファイル／
-/// 資格情報が未保存）なら [`AppError::ConnectionNotRegistered`] を返し、UI 層（ナビゲーション）が
-/// 接続ダイアログへ誘導する。russh 接続の確立・プール・TOFU はホルダーと provider が担う。
+/// Looks up the [`FileSystem`] of the endpoint (host, port) from the holder. If not connected (the
+/// profile / credentials are not saved), it returns [`AppError::ConnectionNotRegistered`], and the
+/// UI layer (navigation) guides to the connection dialog. Establishing the russh connection,
+/// pooling, and TOFU are handled by the holder and the provider.
 struct SftpSchemeProvider {
     connections: Arc<SftpConnections>,
 }
@@ -826,11 +864,13 @@ impl SchemeProvider for SftpSchemeProvider {
     }
 }
 
-/// FTP / FTPS（`ftp://` / `ftps://`）を接続ホルダー（[`FtpConnections`]）経由で解決する。
+/// Resolves FTP / FTPS (`ftp://` / `ftps://`) via the connection holder ([`FtpConnections`]).
 ///
-/// エンドポイント (secure, host, port) の [`FileSystem`] をホルダーから引く。未接続（プロファイル／
-/// 資格情報が未保存）なら [`AppError::ConnectionNotRegistered`] を返し、UI 層（ナビゲーション）が
-/// 接続ダイアログへ誘導する。suppaftp 接続の確立・プール・証明書 TOFU はホルダーと provider が担う。
+/// Looks up the [`FileSystem`] of the endpoint (secure, host, port) from the holder. If not
+/// connected (the profile / credentials are not saved), it returns
+/// [`AppError::ConnectionNotRegistered`], and the UI layer (navigation) guides to the connection
+/// dialog. Establishing the suppaftp connection, pooling, and certificate TOFU are handled by the
+/// holder and the provider.
 struct FtpSchemeProvider {
     connections: Arc<FtpConnections>,
 }
@@ -856,12 +896,12 @@ impl SchemeProvider for FtpSchemeProvider {
     }
 }
 
-/// WebDAV（`webdav://` / `davs://`）を接続ホルダー（[`WebDavConnections`]）経由で解決する。
+/// Resolves WebDAV (`webdav://` / `davs://`) via the connection holder ([`WebDavConnections`]).
 ///
-/// エンドポイント (secure, host, port) の [`FileSystem`] をホルダーから引く。未接続
-/// （プロファイルが未保存）なら [`AppError::ConnectionNotRegistered`] を返し、UI 層
-/// （ナビゲーション）が接続ダイアログへ誘導する。HTTP 接続の再利用と証明書 TOFU は
-/// ホルダーとクライアントが担う。
+/// Looks up the [`FileSystem`] of the endpoint (secure, host, port) from the holder. If not
+/// connected (the profile is not saved), it returns [`AppError::ConnectionNotRegistered`], and the
+/// UI layer (navigation) guides to the connection dialog. Reuse of the HTTP connection and
+/// certificate TOFU are handled by the holder and the client.
 struct WebDavSchemeProvider {
     connections: Arc<WebDavConnections>,
 }
@@ -887,12 +927,13 @@ impl SchemeProvider for WebDavSchemeProvider {
     }
 }
 
-/// S3 / S3 互換（`s3://` / `s3http://`）を接続ホルダー（[`S3Connections`]）経由で解決する。
+/// Resolves S3 / S3-compatible (`s3://` / `s3http://`) via the connection holder
+/// ([`S3Connections`]).
 ///
-/// エンドポイント (secure, host, port, アクセスキー ID) の [`FileSystem`] をホルダーから引く。
-/// WebDAV と違い**アクセスキー ID も identity に含める**（同じエンドポイントを複数
-/// アカウントで使い分けるのが S3 では普通のため）。未接続なら
-/// [`AppError::ConnectionNotRegistered`] を返し、UI 層が接続ダイアログへ誘導する。
+/// Looks up the [`FileSystem`] of the endpoint (secure, host, port, access key ID) from the holder.
+/// Unlike WebDAV, **the access key ID is also included in the identity** (because using the same
+/// endpoint with several accounts is normal for S3). If not connected, it returns
+/// [`AppError::ConnectionNotRegistered`], and the UI layer guides to the connection dialog.
 struct S3SchemeProvider {
     connections: Arc<S3Connections>,
 }
@@ -922,11 +963,12 @@ impl SchemeProvider for S3SchemeProvider {
     }
 }
 
-/// Seafile（`seafile://` / `seafilehttp://`）を接続ホルダー（[`SeafileConnections`]）経由で解決する。
+/// Resolves Seafile (`seafile://` / `seafilehttp://`) via the connection holder
+/// ([`SeafileConnections`]).
 ///
-/// エンドポイント (secure, host, port, ユーザー) の [`FileSystem`] をホルダーから引く。S3 と同じく
-/// ユーザーも identity に含める。未接続なら [`AppError::ConnectionNotRegistered`] を返し、
-/// UI 層が接続ダイアログへ誘導する。
+/// Looks up the [`FileSystem`] of the endpoint (secure, host, port, user) from the holder. As with
+/// S3, the user is also included in the identity. If not connected, it returns
+/// [`AppError::ConnectionNotRegistered`], and the UI layer guides to the connection dialog.
 struct SeafileSchemeProvider {
     connections: Arc<SeafileConnections>,
 }
@@ -956,11 +998,12 @@ impl SchemeProvider for SeafileSchemeProvider {
     }
 }
 
-/// MEGA（`mega://`）を接続ホルダー（[`MegaConnections`]）経由で解決する（#2536）。
+/// Resolves MEGA (`mega://`) via the connection holder ([`MegaConnections`]) (#2536).
 ///
-/// ホストは固定なので、ログイン名（`user`）の [`FileSystem`] をホルダーから引く。ログイン名が空なら
-/// 登録が 1 つのときはそれ、複数なら曖昧（[`AppError::ConnectionAmbiguous`]）。未接続なら
-/// [`AppError::ConnectionNotRegistered`] を返し、UI 層が接続ダイアログへ誘導する。
+/// The host is fixed, so it looks up the [`FileSystem`] of the login name (`user`) from the holder.
+/// If the login name is empty, it is the one if there is a single registration, and ambiguous
+/// ([`AppError::ConnectionAmbiguous`]) if there are several. If not connected, it returns
+/// [`AppError::ConnectionNotRegistered`], and the UI layer guides to the connection dialog.
 struct MegaSchemeProvider {
     connections: Arc<MegaConnections>,
 }
@@ -984,11 +1027,11 @@ impl SchemeProvider for MegaSchemeProvider {
     }
 }
 
-/// WPD（`wpd://`、MTP/PTP デバイス）をデバイスホルダー（[`WpdDevices`]）経由で解決する（#1401）。
+/// Resolves WPD (`wpd://`, MTP/PTP devices) via the device holder ([`WpdDevices`]) (#1401).
 ///
-/// デバイス名（大文字小文字を区別しない）でつながっているデバイスを引く。デバイスの列挙は
-/// OS の PnP 一覧を読むだけでデバイスとは通信しない。つながっていなければ
-/// [`AppError::DeviceNotConnected`]（接続ダイアログへは誘導しない）。
+/// Looks up a connected device by device name (case-insensitive). Enumerating devices only reads
+/// the OS PnP list and does not communicate with the devices. If it is not connected, it is
+/// [`AppError::DeviceNotConnected`] (it does not guide to the connection dialog).
 struct WpdSchemeProvider {
     devices: Arc<WpdDevices>,
 }
@@ -1012,24 +1055,27 @@ impl SchemeProvider for WpdSchemeProvider {
     }
 }
 
-/// スキーム解決プロバイダーの登録済みベクタを構築する。
+/// Builds the registered vector of scheme resolution providers.
 ///
-/// 評価は **先頭一致**。疑似ルート（`Physical` の特殊文字列）を先に、任意の `Physical` を
-/// 受ける [`LocalSchemeProvider`] を **`Physical` を受けるものの中で末尾**に置く。非 `Physical`
-/// バリアント（Search / Archive / Shell / クラウド）は互いに衝突しないため順序は自由。
+/// Evaluation is by **first match**. Pseudo roots (special strings of `Physical`) come first, and
+/// [`LocalSchemeProvider`], which accepts any `Physical`, is placed **last among those that accept
+/// `Physical`**. Non-`Physical` variants (Search / Archive / Shell / cloud) do not collide with
+/// each other, so their order is free.
 ///
-/// 検索（[`SearchSchemeProvider`]）とタグ集約（[`TagQuerySchemeProvider`]）は**他のプロバイダーが
-/// 揃ってから**組む（#652 / #1318）。検索起点がクラウドフォルダーのとき走査にはそのサービスの
-/// FS が要り、タグ集約は項目 1 件ごとに出所 FS が要る。どちらの解決も他のプロバイダーが
-/// 持っているので、[`SchemeLocationResolver`] として渡す。**その一覧に自分たち 2 つを含めない**
-/// ので、解決は循環しない。
+/// Search ([`SearchSchemeProvider`]) and tag aggregation ([`TagQuerySchemeProvider`]) are assembled
+/// **after the other providers are in place** (#652 / #1318). When the search origin is a cloud
+/// folder, traversal needs that service's FS, and tag aggregation needs the source FS for each
+/// item. The other providers hold both resolutions, so they are passed as a
+/// [`SchemeLocationResolver`]. **Those two themselves are not included in that list**, so
+/// resolution does not cycle.
 ///
-/// 各クラウドの `AuthService` は [`AuthServices`] レジストリから [`ServiceType`] で引く
-/// （旧: 6 個の `Option<Arc<AuthService>>` 引数）。
+/// The `AuthService` of each cloud is looked up from the [`AuthServices`] registry by
+/// [`ServiceType`] (formerly: six `Option<Arc<AuthService>>` arguments).
 ///
-/// 戻り値は provider 一覧に加え、[`LocationFileSystemResolver`] として渡せるロケーション
-/// 解決口（`SchemeLocationResolver` そのもの、#2138）。呼び出し元（`FileSystemRouter`）が
-/// タグ掃除のように背景スレッドから引く用途へ渡せるようにするため。
+/// In addition to the provider list, the return value includes the location resolution port that
+/// can be passed as a [`LocationFileSystemResolver`] (`SchemeLocationResolver` itself, #2138). It
+/// is so that the caller (`FileSystemRouter`) can hand it to uses that look it up from a background
+/// thread, like tag cleanup.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_scheme_providers(
     local_fs: Arc<dyn FileSystem>,
@@ -1050,11 +1096,11 @@ pub(super) fn build_scheme_providers(
     Arc<dyn LocationFileSystemResolver>,
 ) {
     let search_local_fs = local_fs.clone();
-    // タグ集約は付与表を `CloudFileSystems` から引く。下の `CloudSchemeProvider` が
-    // `cloud_fs` を最後に move するため、ここで複製を取っておく。
+    // Tag aggregation looks up the assignment table from `CloudFileSystems`. The
+    // `CloudSchemeProvider` below moves `cloud_fs` last, so a clone is taken here.
     let tag_cloud_fs = cloud_fs.clone();
     let mut providers: Vec<Arc<dyn SchemeProvider>> = vec![
-        // ── 疑似ルート（Physical の特殊文字列）。Local より前で先取りする ──
+        // -- Pseudo roots (special strings of Physical). Claimed before Local --
         Arc::new(OneDriveRootSchemeProvider {
             onedrive_personal_auth_service: auth_services.get(ServiceType::OneDrivePersonal),
             onedrive_business_auth_service: auth_services.get(ServiceType::OneDriveBusiness),
@@ -1066,17 +1112,18 @@ pub(super) fn build_scheme_providers(
             local_fs: local_fs.clone(),
             cloud_fs: cloud_fs.clone(),
         }),
-        // `\\HOST`（サーバーだけの UNC）。Local より前で先取りする（#1489）。
+        // `\\HOST` (a server-only UNC). Claimed before Local (#1489).
         Arc::new(ServerSharesSchemeProvider {
             fs: Arc::new(ServerShareFileSystem::new()),
         }),
-        // ── 非 Physical バリアント ──
+        // -- Non-Physical variants --
         Arc::new(ArchiveSchemeProvider {
             providers: archive_providers,
             archive_fs_factory,
         }),
         Arc::new(ShellSchemeProvider { shell_fs }),
-        // ── SFTP / FTP / WebDAV / S3 / Seafile / MEGA（リモート接続、エンドポイント単位で遅延生成）──
+        // -- SFTP / FTP / WebDAV / S3 / Seafile / MEGA (remote connections, lazily created per
+        // endpoint) --
         Arc::new(SftpSchemeProvider {
             connections: sftp_connections,
         }),
@@ -1095,11 +1142,12 @@ pub(super) fn build_scheme_providers(
         Arc::new(MegaSchemeProvider {
             connections: mega_connections,
         }),
-        // ── WPD（MTP/PTP デバイス。保存する接続を持たず、解決のたびに列挙して名前で引く）──
+        // -- WPD (MTP/PTP devices. Has no saved connection; enumerates at every resolution and
+        // looks up by name) --
         Arc::new(WpdSchemeProvider {
             devices: wpd_devices,
         }),
-        // ── クラウド（遅延生成、汎用実装の 7 インスタンス）──
+        // -- Cloud (lazy creation, 7 instances of the generic implementation) --
         Arc::new(CloudSchemeProvider {
             matches: Box::new(|p| matches!(p, VirtualPath::SharePoint { .. })),
             cloud_fs: cloud_fs.clone(),
@@ -1119,8 +1167,9 @@ pub(super) fn build_scheme_providers(
             auth_service: auth_services.get(ServiceType::GoogleDrive),
             get_slot: Box::new(|c| c.google_drive()),
             set_slot: Box::new(|c, fs| c.set_google_drive(fs)),
-            // 書き出し形式（#1885）は `cloud_fs` が持つ**同じセル**から受け取る。遅延生成の
-            // この経路だけ既定で固めると、ログイン直後に作られた FS とで挙動が割れる。
+            // The export formats (#1885) are received from the **same cell** that `cloud_fs` holds.
+            // If only this route of lazy creation were fixed to the default, behavior would split
+            // from the FS created right after sign-in.
             make_fs: {
                 let export_formats = cloud_fs.google_export_formats();
                 Box::new(move |auth| {
@@ -1166,7 +1215,7 @@ pub(super) fn build_scheme_providers(
                 AppError::PCloudError("pCloud is not configured or not logged in".to_string())
             }),
         }),
-        // OneDrive Personal / Business は同じ `OneDrive` バリアントを URL で判別する。
+        // OneDrive Personal / Business tell the same `OneDrive` variant apart by URL.
         Arc::new(CloudSchemeProvider {
             matches: Box::new(
                 |p| matches!(p, VirtualPath::OneDrive { url } if is_personal_onedrive_url(url)),
@@ -1201,18 +1250,19 @@ pub(super) fn build_scheme_providers(
                 )
             }),
         }),
-        // ── 未対応スキーム（#1302）。疑似ルートを全部通り過ぎた `scheme://` を、ローカル FS
-        //    へ落ちる前にここで止める。**必ず LocalSchemeProvider の直前**（後ろに置くと
-        //    キャッチオールに先取りされて何も起きない）──
+        // -- Unsupported scheme (#1302). A `scheme://` that has passed through all the pseudo roots
+        // is stopped here
+        //    before it falls to the local FS. **Always right before LocalSchemeProvider** (placed
+        //    after it, it would be claimed by the catch-all and nothing would happen) --
         Arc::new(UnsupportedSchemeProvider),
-        // ── キャッチオール（任意の Physical）。Physical を受けるものの中で必ず末尾に置く ──
+        // -- Catch-all (any Physical). Always placed last among those that accept Physical --
         Arc::new(LocalSchemeProvider { local_fs }),
     ];
 
-    // 検索とタグ集約は、上で組んだ一覧を対象の解決に使う。`VirtualPath::Search` /
-    // `VirtualPath::TagQuery` にしか一致しないため、`LocalSchemeProvider` より後ろに
-    // 積んでもキャッチオールの規約とは干渉しない。**この 2 つは解決器の一覧に入らない**
-    // ので、合成ビューが自分自身へ解決を戻すことがない。
+    // Search and tag aggregation use the list built above for resolving their targets. They match
+    // only `VirtualPath::Search` / `VirtualPath::TagQuery`, so even pushed after
+    // `LocalSchemeProvider` they do not interfere with the catch-all convention. **These two do not
+    // enter the resolver's list**, so a synthetic view never returns resolution to itself.
     let location_resolver = Arc::new(SchemeLocationResolver {
         providers: providers.clone(),
     });
@@ -1220,8 +1270,9 @@ pub(super) fn build_scheme_providers(
         backends: build_search_backends(
             search_local_fs,
             location_resolver.clone(),
-            // `tag:` の照合先（#1319）。付与表は起動途中で差し込まれるので、値ではなく
-            // 入れ物を渡す（`CloudFileSystems` が `TagStoreSource` を実装している）。
+            // The `tag:` matching target (#1319). The assignment table is inserted midway through
+            // startup, so the container is passed rather than the value (`CloudFileSystems`
+            // implements `TagStoreSource`).
             tag_cloud_fs.clone(),
             tag_cloud_fs.everything_search(),
         ),
@@ -1235,10 +1286,12 @@ pub(super) fn build_scheme_providers(
     (providers, location_resolver_for_router)
 }
 
-/// 内側アーカイブが上限を超えて進入できないことを伝えるエラー（#1094）。
+/// An error that conveys that an inner archive cannot be entered because it exceeds the limit
+/// (#1094).
 ///
-/// 超過の検出経路は 2 つある（読み切ったら上限 + 1 バイトあった／provider が申告サイズで
-/// 先に弾いた）が、ユーザーから見れば同じ事象なので文言を 1 箇所に集約する。
+/// There are two routes by which an excess is detected (reading to the end found limit + 1 bytes /
+/// the provider rejected it first by the declared size), but from the user's view it is the same
+/// event, so the message is gathered in one place.
 fn nested_too_large_error(internal_path: &Path, limit: u64) -> AppError {
     let limit_mb = (limit / (1024 * 1024)) as usize;
     AppError::ArchiveError(ErrorDetail::key_with(
@@ -1250,17 +1303,18 @@ fn nested_too_large_error(internal_path: &Path, limit: u64) -> AppError {
     ))
 }
 
-/// 読み取りストリームを**最大 `max_bytes` バイトまで**、一時ディレクトリ内に `file_name` の
-/// 名前で書き出し、`(ディレクトリ guard, 書き出したファイルパス, 書き出したバイト数)` を返す。
+/// Writes the read stream **up to `max_bytes` bytes** into a temporary directory under the name
+/// `file_name`, and returns `(directory guard, written file path, number of bytes written)`.
 ///
-/// アーカイブ provider の多くは `Seek` 可能な実体ファイルを要求し、tar/gz 系は
-/// パスの拡張子から decoder を判定するため、元のファイル名（拡張子）を保持する必要がある。
-/// `tempfile::NamedTempFile` は名前にランダム文字列が混ざり拡張子を保持できないため、
-/// 一時ディレクトリを作りその中へ元の名前そのままで書き出す。
+/// Many archive providers require a `Seek`-capable real file, and the tar/gz family decides the
+/// decoder from the path's extension, so the original file name (extension) must be kept.
+/// `tempfile::NamedTempFile` mixes a random string into the name and cannot keep the extension, so
+/// a temporary directory is created and the file is written into it under the original name as is.
 ///
-/// `max_bytes` は**一時ディスクの消費量**に対する上限（#1094）。呼び出し側は上限を渡した
-/// `open_read_bounded()` の戻りを渡すので通常はここで切られないが、契約を守らない FS が
-/// 混じってもディスク側の露出を作らないよう、書き出しでも独立に効かせる。
+/// `max_bytes` is a limit on **temporary disk consumption** (#1094). The caller passes the result
+/// of `open_read_bounded()` with the limit passed, so normally it is not cut off here, but even if
+/// an FS that does not keep the contract is mixed in, the writing too applies it independently so
+/// as not to create exposure on the disk side.
 fn spill_to_temp(
     reader: impl Read,
     file_name: &std::ffi::OsStr,
@@ -1295,31 +1349,36 @@ mod tests {
     use crate::tests::mocks::{CallLog, MockFileSystem};
     use std::sync::Mutex;
 
-    /// テスト内で使う内側アーカイブの上限。本番値（256 MiB）をテストで使うと確保が現実的で
-    /// ないため、`open_archive_fs_bounded` へ小さい値を直接渡す。本番入口が本番値を渡すことは
-    /// [`production_entry_point_passes_the_configured_limit`] が別途固定する。
+    /// The limit of the inner archive used in tests. Using the production value (256 MiB) in tests
+    /// makes the allocation unrealistic, so a small value is passed directly to
+    /// `open_archive_fs_bounded`. That the production entrance passes the production value is
+    /// pinned separately by [`production_entry_point_passes_the_configured_limit`].
     const TEST_LIMIT: u64 = 64;
 
-    /// 上限超過を伝えるエラーか（[`nested_too_large_error`] が作る形）。
+    /// Whether it is an error conveying an excess of the limit (the form made by
+    /// [`nested_too_large_error`]).
     ///
-    /// `ErrorDetail` の `Display` は**キーと引数をそのまま書く**（ローダーを引かない）ので、
-    /// 訳文ではなくキーの同一性で見る。キー文字列を直に書かず [`ErrorDetail::key`] を通すのは、
-    /// 「解決結果とキーを比べている」形と区別を付けるため（#1663）——あちらは i18n の
-    /// 初期化順に依存して稀に落ちる。
+    /// The `Display` of `ErrorDetail` **writes the key and arguments as they are** (it does not
+    /// consult the loader), so it is checked by the identity of the key rather than the translated
+    /// text. Going through [`ErrorDetail::key`] instead of writing the key string directly is to
+    /// tell it apart from the form "comparing the resolved result with the key" (#1663) — that one
+    /// occasionally fails depending on the initialization order of i18n.
     fn is_nested_too_large(err: &AppError) -> bool {
         let key = ErrorDetail::key("archive-nested-too-large").to_string();
         matches!(err, AppError::ArchiveError(m) if m.to_string().starts_with(&key))
     }
 
-    // ─── 未対応スキーム／URL の切り分け（#1302）──────────────────────────
+    // --- Separating unsupported schemes / URLs (#1302) --------------------------
 
-    /// スキーム部だけを見せる側と URL 全体を見せる側の**振り分け**を突く。
+    /// Probes the **dispatch** between the side that shows only the scheme part and the side that
+    /// shows the whole URL.
     ///
-    /// 文言ではなく型で見るのは、`fl!` が i18n 未初期化のテスト環境ではキー名を返すため。
-    /// 文字列比較では「違う文字列だった」までしか言えず、どちらを選んだのかを固定できない。
+    /// It is checked by type rather than by message because `fl!` returns the key name in a test
+    /// environment where i18n is uninitialized. A string comparison can only say "it was a
+    /// different string" and cannot pin which one was chosen.
     #[test]
     fn http_and_https_are_explained_as_urls_not_as_schemes() {
-        // https は SharePoint / OneDrive / Dropbox が使うので、スキームのせいにはできない。
+        // https is used by SharePoint / OneDrive / Dropbox, so the scheme cannot be blamed.
         for input in [
             "https://example.com/docs",
             "http://example.com/",
@@ -1330,7 +1389,8 @@ mod tests {
                 "input={input}"
             );
         }
-        // それ以外はスキームそのものが未対応。差し込むのは `://` まで含めたスキーム部。
+        // Anything else is an unsupported scheme itself. What is inserted is the scheme part
+        // including `://`.
         for (input, scheme) in [
             ("dropbox://home", "dropbox://"),
             ("foo://bar", "foo://"),
@@ -1343,42 +1403,45 @@ mod tests {
         }
     }
 
-    /// 開ける場所でない dropbox.com の URL は、**ここまで届いて**「この URL は開けません」で
-    /// 止まる（#1800 / #1806）。
+    /// A dropbox.com URL that is not a place that can be opened **reaches here** and stops at "This
+    /// URL cannot be opened" (`この URL は開けません`) (#1800 / #1806).
     ///
-    /// 以前は入口（`VirtualPath::from_string`）が `https://www.dropbox.com/` を無条件に
-    /// `VirtualPath::Dropbox` にしていたため、ここへは届かず、FS がアカウントのルートを黙って
-    /// 列挙していた。**入口を絞っただけでは「弾いた先」が決まらない**ので、落ちる先が
-    /// `UnsupportedUrl`（スキームのせいにしない側）であることを解決の実物で確かめる。
+    /// Formerly the entrance (`VirtualPath::from_string`) turned `https://www.dropbox.com/`
+    /// unconditionally into `VirtualPath::Dropbox`, so it did not reach here, and the FS silently
+    /// enumerated the root of the account. **Narrowing the entrance alone does not decide "where
+    /// the rejected ones go"**, so it is checked with the real resolution that the landing place is
+    /// `UnsupportedUrl` (the side that does not blame the scheme).
     ///
-    /// 共有リンクは #1806 で解決経路が付いたので**ここへは来ない**（下の対照が押さえる）。
+    /// A share link got a resolution route in #1806 and **does not come here** (the contrast below
+    /// holds that down).
     #[test]
     fn a_dropbox_page_without_a_location_falls_through_to_the_unsupported_url_error() {
         let ctx = ResolveContext { current: None };
         for input in [
             "https://www.dropbox.com/login",
             "https://www.dropbox.com/h",
-            // `/scl/` の下でも `fi` / `fo` 以外は共有リンクではない（Paper など）。
+            // Even under `/scl/`, anything other than `fi` / `fo` is not a share link (Paper etc.).
             "https://www.dropbox.com/scl/pr/abc123/paper",
-            // `/home` の隣。
+            // Next to `/home`.
             "https://www.dropbox.com/homework/x",
         ] {
             let path = VirtualPath::from_string(input);
             assert!(
                 UnsupportedSchemeProvider.supports(&path),
-                "開ける場所でない URL は Dropbox として先取りされずここへ届くこと: {input}"
+                "a URL that is not a place that can be opened should reach here without being claimed as Dropbox: {input}"
             );
             let err = UnsupportedSchemeProvider
                 .resolve(&path, &ctx)
                 .err()
-                .expect("未対応として弾かれること");
+                .expect("it should be rejected as unsupported");
             assert!(
                 matches!(&err, AppError::UnsupportedUrl(u) if u == input),
                 "input={input}, err={err:?}"
             );
         }
 
-        // 対照。`/home` 配下と共有リンクはここへ来ない（Dropbox として先取りされる）。
+        // Contrast. Anything under `/home` and share links do not come here (they are claimed as
+        // Dropbox).
         for input in [
             "https://www.dropbox.com/home/Work",
             "https://www.dropbox.com/scl/fo/def456/AAA?rlkey=k",
@@ -1386,14 +1449,15 @@ mod tests {
         ] {
             assert!(
                 !UnsupportedSchemeProvider.supports(&VirtualPath::from_string(input)),
-                "対応している場所まで未対応にしないこと: {input}"
+                "a supported place must not be made unsupported: {input}"
             );
         }
     }
 
-    /// `supports()` を満たさない入力（URL の形ですらない）は、未対応スキームを名乗らない。
-    /// 到達しない経路だが、名乗ると「`C:\Users` スキームには対応していません」のような
-    /// 意味不明な文言になりうる。
+    /// An input that does not satisfy `supports()` (not even the shape of a URL) does not claim to
+    /// be an unsupported scheme. It is a route that is never reached, but if it claimed so, it
+    /// could produce a meaningless message such as "Scheme `C:\Users` is not supported" (in
+    /// Japanese, `スキームには対応していません` with `C:\Users` in front).
     #[test]
     fn non_url_input_does_not_claim_an_unsupported_scheme() {
         assert!(matches!(
@@ -1402,8 +1466,8 @@ mod tests {
         ));
     }
 
-    /// 拡張子 `zip` だけを受け持つ最小 provider。`open_archive_fs` は provider を
-    /// 「選ぶ」だけで中身は読まないため、読み取り系は呼ばれない。
+    /// A minimal provider that handles only the extension `zip`. `open_archive_fs` only "chooses"
+    /// the provider and does not read the content, so the reading side is not called.
     struct ZipOnlyProvider;
 
     impl ArchiveProvider for ZipOnlyProvider {
@@ -1415,7 +1479,7 @@ mod tests {
             _: &Path,
             _: Option<&std::sync::atomic::AtomicBool>,
         ) -> Result<Vec<ArchiveEntry>, AppError> {
-            unimplemented!("open_archive_fs は列挙しない")
+            unimplemented!("open_archive_fs does not enumerate")
         }
         fn list_directory(
             &self,
@@ -1423,7 +1487,7 @@ mod tests {
             _: &Path,
             _: Option<&std::sync::atomic::AtomicBool>,
         ) -> Result<Vec<ArchiveEntry>, AppError> {
-            unimplemented!("open_archive_fs は列挙しない")
+            unimplemented!("open_archive_fs does not enumerate")
         }
         fn exists(
             &self,
@@ -1431,7 +1495,7 @@ mod tests {
             _: &Path,
             _: Option<&std::sync::atomic::AtomicBool>,
         ) -> Result<bool, AppError> {
-            unimplemented!("open_archive_fs は存在確認しない")
+            unimplemented!("open_archive_fs does not check existence")
         }
         fn read_entry(
             &self,
@@ -1439,23 +1503,24 @@ mod tests {
             _: &Path,
             _: Option<&std::sync::atomic::AtomicBool>,
         ) -> Result<Vec<u8>, AppError> {
-            unimplemented!("読み取りは FileSystem 側（MockFileSystem）が担う")
+            unimplemented!("reading is handled by the FileSystem side (MockFileSystem)")
         }
     }
 
-    /// 生成される `ArchiveFileSystem` の代わりに `MockFileSystem` を返し、生成の記録を残す
-    /// ファクトリ。
+    /// A factory that returns a `MockFileSystem` in place of the `ArchiveFileSystem` to be created,
+    /// and leaves a record of the creation.
     ///
-    /// 一時ディレクトリ guard を**保持する**のがこの型の要点で、捨てると成功時に書き出された
-    /// 一時ファイルがテストから読む前に消える（本番でも同じ guard が FS の寿命を握っている）。
+    /// The point of this type is that it **holds** the temporary directory guard; if dropped, the
+    /// temporary file written on success disappears before the test reads it (in production too,
+    /// the same guard holds the lifetime of the FS).
     #[derive(Clone)]
     struct RecordingFactory {
         fs: Arc<MockFileSystem>,
         created: Arc<Mutex<Vec<CreatedFs>>>,
     }
 
-    /// `ArchiveFileSystemFactory::create` の 1 回分の記録（アーカイブパス・一時ディレクトリ
-    /// guard・書庫の同一性）。
+    /// A record of one call of `ArchiveFileSystemFactory::create` (the archive path, the temporary
+    /// directory guard, and the archive identity).
     type CreatedFs = (
         PathBuf,
         Vec<tempfile::TempDir>,
@@ -1482,10 +1547,10 @@ mod tests {
         }
     }
 
-    /// アーカイブ内エントリ名 → その中身を持つ構成を組み立てる。
+    /// Builds a configuration with in-archive entry name -> its content.
     ///
-    /// ファクトリはどの段でも同じ `MockFileSystem` を返すため、ネストの段数によらず
-    /// エントリ名で中身を引ける。
+    /// The factory returns the same `MockFileSystem` at every level, so regardless of the number of
+    /// nesting levels, the content can be looked up by entry name.
     fn setup(entries: &[(&str, Vec<u8>)]) -> (ArchiveSchemeProvider, RecordingFactory) {
         let fs = Arc::new(MockFileSystem::new(vec![]));
         for (name, bytes) in entries {
@@ -1502,7 +1567,7 @@ mod tests {
         (provider, factory)
     }
 
-    /// `outer.zip` の中の `inner.zip` を指すだけの構成（1 段ネスト）。
+    /// A configuration that only points to `inner.zip` inside `outer.zip` (one level of nesting).
     fn setup_one_level(inner_bytes: Vec<u8>) -> (ArchiveSchemeProvider, RecordingFactory) {
         setup(&[("inner.zip", inner_bytes)])
     }
@@ -1511,18 +1576,19 @@ mod tests {
         VirtualPath::from_archive(PathBuf::from("outer.zip"), PathBuf::from("inner.zip"))
     }
 
-    /// 内側アーカイブは**上限付きの入口**から読む（#1094）。
+    /// The inner archive is read from the **entrance with a limit** (#1094).
     ///
-    /// 検証は読めたバイト数ではなく**呼び出しの境界**で行う。`ArchiveFileSystem::open_read()` は
-    /// `read_entry()` でエントリ全体を `Vec<u8>` へ展開してから `Cursor` を返す契約なので、
-    /// そこを通ってしまうと後段でいくら切り詰めても全量がメモリに載る。
+    /// The verification is done at **the boundary of the call**, not by the number of bytes read.
+    /// The contract of `ArchiveFileSystem::open_read()` is to expand the whole entry into a
+    /// `Vec<u8>` with `read_entry()` and then return a `Cursor`, so once it goes through there, the
+    /// whole amount is in memory no matter how much is truncated afterwards.
     #[test]
     fn nested_archive_is_read_through_the_bounded_entry_point() {
         let (provider, factory) = setup_one_level(vec![b'a'; 8]);
 
         provider
             .open_archive_fs_bounded(&nested_zip_path(), TEST_LIMIT)
-            .expect("上限以下なので開けるはず");
+            .expect("it is within the limit, so it should open");
 
         let calls = factory.fs.calls.lock().unwrap().clone();
         assert_eq!(
@@ -1531,36 +1597,36 @@ mod tests {
                 PathBuf::from("inner.zip"),
                 TEST_LIMIT + 1
             )],
-            "上限なしの open_read() を通ってはならず、上限は「超過検出のための +1」で渡す"
+            "it must not go through open_read() without a limit, and the limit is passed as \"+1 for excess detection\""
         );
     }
 
-    /// 上限を超える内側アーカイブへは進入せず、エラーを返す（#1094）。
+    /// It does not enter an inner archive that exceeds the limit, and returns an error (#1094).
     #[test]
     fn nested_archive_over_the_limit_is_rejected() {
-        // 上限 + 1 バイト読めた ＝ まだ続きがある、が超過判定の条件。
+        // Able to read limit + 1 byte = there is more is the condition of the excess judgment.
         let (provider, factory) = setup_one_level(vec![b'a'; TEST_LIMIT as usize + 1]);
 
         let Err(err) = provider.open_archive_fs_bounded(&nested_zip_path(), TEST_LIMIT) else {
-            panic!("上限超過は進入させない");
+            panic!("an excess of the limit must not be allowed to enter");
         };
 
         assert!(
             is_nested_too_large(&err),
-            "上限超過だと分かるエラーであるべき: {err:?}"
+            "it should be an error from which an excess of the limit is recognized: {err:?}"
         );
-        // 親（outer.zip）の FS は作られるが、内側アーカイブの FS は作られない。
+        // The FS of the parent (outer.zip) is created, but the FS of the inner archive is not.
         let created = factory.created.lock().unwrap();
         assert_eq!(
             created.len(),
             1,
-            "内側アーカイブの FS を生成してはならない: {created:?}"
+            "the FS of the inner archive must not be created: {created:?}"
         );
         assert_eq!(created[0].0, PathBuf::from("outer.zip"));
     }
 
-    /// ちょうど上限サイズの内側アーカイブは開ける。読み直しはせず、上限付きで読んだバイトを
-    /// そのまま一時ファイルへ書き出す（#1094）。
+    /// An inner archive of exactly the limit size can be opened. It does not re-read, and writes
+    /// the bytes read with the limit as they are into the temporary file (#1094).
     #[test]
     fn nested_archive_at_the_limit_is_accepted_and_read_once() {
         let bytes = vec![b'z'; TEST_LIMIT as usize];
@@ -1568,53 +1634,58 @@ mod tests {
 
         provider
             .open_archive_fs_bounded(&nested_zip_path(), TEST_LIMIT)
-            .expect("ちょうど上限なら開ける");
+            .expect("it should open at exactly the limit");
 
         assert_eq!(
             factory.fs.calls.lock().unwrap().len(),
             1,
-            "上限判定のあとに読み直してはならない"
+            "it must not re-read after the limit judgment"
         );
 
         let created = factory.created.lock().unwrap();
-        assert_eq!(created.len(), 2, "外側と内側の 2 つの FS が作られる");
+        assert_eq!(created.len(), 2, "two FSs, outer and inner, are created");
         let (inner_path, guards, identity) = &created[1];
         assert_eq!(
             inner_path.file_name().unwrap(),
             std::ffi::OsStr::new("inner.zip"),
-            "provider 選択のため元の拡張子を保った名前で書き出す"
+            "it is written out under a name that keeps the original extension for provider selection"
         );
-        assert_eq!(guards.len(), 1, "一時ディレクトリの guard を FS へ渡す");
-        // 内側の書庫には物理パスが無い。書庫ごとの値（鍵 #1972）を引くキーは、開くたびに
-        // 変わる `inner_path` ではなく**書庫チェーンを平坦化した同一性**である。
+        assert_eq!(
+            guards.len(),
+            1,
+            "the guard of the temporary directory is passed to the FS"
+        );
+        // The inner archive has no physical path. The key for looking up a per-archive value (key
+        // #1972) is not the `inner_path` that changes every time it is opened but **the identity
+        // with the archive chain flattened**.
         let identity = identity
             .as_ref()
-            .expect("内側の書庫の同一性が生成器へ渡っていない");
+            .expect("the identity of the inner archive was not passed to the generator");
         assert_eq!(identity.root(), Path::new("outer.zip"));
         assert_eq!(identity.inside(), [std::ffi::OsString::from("inner.zip")]);
         let (outer_path, _, outer_identity) = &created[0];
         assert_eq!(outer_path, Path::new("outer.zip"));
         assert!(
             outer_identity.is_none(),
-            "物理書庫の直開きは物理パスがそのまま同一性で、別名は要らない"
+            "for opening a physical archive directly, the physical path itself is the identity, and no alias is needed"
         );
         assert_eq!(
-            std::fs::read(inner_path).expect("一時ファイルを読めるはず"),
+            std::fs::read(inner_path).expect("the temporary file should be readable"),
             bytes
         );
     }
 
-    /// 本番の入口は [`MAX_NESTED_ARCHIVE_BYTES`] を渡す（#1094）。
+    /// The production entrance passes [`MAX_NESTED_ARCHIVE_BYTES`] (#1094).
     ///
-    /// 上限そのものはテスト用の小さい値で検証しているため、本番値が実際に配線されているかは
-    /// ここで別途固定する。
+    /// The limit itself is verified with a small value for tests, so whether the production value
+    /// is actually wired is pinned separately here.
     #[test]
     fn production_entry_point_passes_the_configured_limit() {
         let (provider, factory) = setup_one_level(vec![b'a'; 4]);
 
         provider
             .open_archive_fs(&nested_zip_path())
-            .expect("4 バイトなら本番上限以下");
+            .expect("4 bytes is within the production limit");
 
         assert_eq!(
             *factory.fs.calls.lock().unwrap(),
@@ -1625,14 +1696,17 @@ mod tests {
         );
     }
 
-    /// 逐次読みできない形式（RAR）の上限超過も、同じ文言になる（#1094）。
+    /// An excess of the limit for a format that cannot be read sequentially (RAR) also gets the
+    /// same message (#1094).
     ///
-    /// RAR の provider は先頭だけを取り出せないので、申告サイズで先に
-    /// [`AppError::ArchiveEntryTooLarge`] を返す。これを素通しすると書き出し後の判定に
-    /// 到達せず、RAR だけ i18n されていない別のメッセージが出る。
+    /// The RAR provider cannot extract only the head, so it returns
+    /// [`AppError::ArchiveEntryTooLarge`] first by the declared size. If this were passed through,
+    /// it would not reach the judgment after writing, and only RAR would get a different message
+    /// that is not i18n'd.
     #[test]
     fn provider_side_limit_rejection_yields_the_same_message() {
-        /// bounded 読み取りが必ず「上限超過」で失敗する FS（RAR provider の再現）。
+        /// An FS whose bounded read always fails with "excess of the limit" (a reproduction of the
+        /// RAR provider).
         struct TooLargeFs;
 
         impl FileSystem for TooLargeFs {
@@ -1651,7 +1725,7 @@ mod tests {
                 Ok(Vec::new())
             }
             fn get_item(&self, _: &Path) -> Result<crate::domain::FileItem, AppError> {
-                unimplemented!("この経路では引かれない")
+                unimplemented!("not looked up on this route")
             }
             fn open_read_bounded(
                 &self,
@@ -1669,24 +1743,24 @@ mod tests {
         };
 
         let Err(err) = provider.open_archive_fs_bounded(&nested_zip_path(), TEST_LIMIT) else {
-            panic!("上限超過は進入させない");
+            panic!("an excess of the limit must not be allowed to enter");
         };
 
         assert!(
             is_nested_too_large(&err),
-            "provider 側で弾かれた場合も同じ文言に揃えるべき: {err:?}"
+            "a rejection on the provider side should also be aligned to the same message: {err:?}"
         );
     }
 
-    /// 上限はネストの**段ごとに**効く（#1094）。
+    /// The limit applies **at each level** of nesting (#1094).
     ///
-    /// `open_archive_fs_bounded` は再帰するので、上限を引き回し損ねると内側の段だけ
-    /// 素通りする。1 段だけのテストではその取りこぼしを検出できない。
+    /// `open_archive_fs_bounded` recurses, so if passing the limit around is botched, only the
+    /// inner level slips through. A test with only one level cannot detect that omission.
     #[test]
     fn the_limit_applies_to_every_nesting_level() {
         let (provider, factory) =
             setup(&[("mid.zip", vec![b'm'; 8]), ("inner.zip", vec![b'i'; 8])]);
-        // outer.zip / mid.zip / inner.zip の 2 段ネスト。
+        // A two-level nesting of outer.zip / mid.zip / inner.zip.
         let path = VirtualPath::Archive {
             archive_path: Box::new(VirtualPath::from_archive(
                 PathBuf::from("outer.zip"),
@@ -1697,7 +1771,7 @@ mod tests {
 
         provider
             .open_archive_fs_bounded(&path, TEST_LIMIT)
-            .expect("どちらの段も上限以下なので開ける");
+            .expect("both levels are within the limit, so it opens");
 
         assert_eq!(
             *factory.fs.calls.lock().unwrap(),
@@ -1705,28 +1779,29 @@ mod tests {
                 CallLog::OpenReadBounded(PathBuf::from("mid.zip"), TEST_LIMIT + 1),
                 CallLog::OpenReadBounded(PathBuf::from("inner.zip"), TEST_LIMIT + 1),
             ],
-            "外側から内側へ、どの段も同じ上限で読む"
+            "from outer to inner, every level is read with the same limit"
         );
     }
 
-    /// `spill_to_temp` は一時ディスクへの書き出しを独立に打ち切る（#1094）。
+    /// `spill_to_temp` cuts off the write to temporary disk independently (#1094).
     ///
-    /// 上限は読み取り側（`open_read_bounded`）でも効いているが、契約を守らない FS が
-    /// 混じったときにディスク側の露出が残らないよう二重に効かせている。
+    /// The limit also applies on the reading side (`open_read_bounded`), but it is made to apply
+    /// twice so that no disk-side exposure remains when an FS that does not keep the contract is
+    /// mixed in.
     #[test]
     fn spill_to_temp_caps_the_bytes_written_to_disk() {
         let source = [b'x'; 100];
 
         let (dir, path, written) =
             spill_to_temp(&source[..], std::ffi::OsStr::new("inner.zip"), 10)
-                .expect("書き出せるはず");
+                .expect("it should be writable");
 
         assert_eq!(written, 10);
         assert_eq!(std::fs::read(&path).unwrap(), vec![b'x'; 10]);
         assert!(path.starts_with(dir.path()));
     }
 
-    /// 存在確認の答えを固定した最小 FS（`resolve` の分岐を突く用）。
+    /// A minimal FS with a fixed existence-check answer (for probing the branches of `resolve`).
     struct ProbeFs(fn() -> Result<bool, AppError>);
 
     impl FileSystem for ProbeFs {
@@ -1736,7 +1811,7 @@ mod tests {
             _: &mut dyn crate::domain::file_system::ListingSink,
             _: Option<&std::sync::atomic::AtomicBool>,
         ) -> Result<(), AppError> {
-            unimplemented!("resolve は列挙しない")
+            unimplemented!("resolve does not enumerate")
         }
         fn exists(&self, path: &Path) -> bool {
             self.try_exists(path).unwrap_or(false)
@@ -1748,11 +1823,12 @@ mod tests {
             Ok(vec![])
         }
         fn get_item(&self, _: &Path) -> Result<crate::domain::FileItem, AppError> {
-            unimplemented!("resolve は項目を引かない")
+            unimplemented!("resolve does not look up items")
         }
     }
 
-    /// どの書庫にも同じ FS を返すだけのファクトリ（`resolve` の分岐と、上限超過の経路が共用）。
+    /// A factory that merely returns the same FS for any archive (shared by the branches of
+    /// `resolve` and the route of exceeding the limit).
     #[derive(Clone)]
     struct FixedFactory(Arc<dyn FileSystem>);
 
@@ -1771,7 +1847,8 @@ mod tests {
         }
     }
 
-    /// `archive.zip/sub` を解決した結果を、FS の中身を持たない形で返す（`Err` だけを見る）。
+    /// Returns the result of resolving `archive.zip/sub` in a form without the FS's content (only
+    /// the `Err` is looked at).
     fn resolve_sub_with(probe: fn() -> Result<bool, AppError>) -> Result<(), AppError> {
         let provider = ArchiveSchemeProvider {
             providers: vec![Arc::new(ZipOnlyProvider)],
@@ -1783,39 +1860,41 @@ mod tests {
             .map(|_| ())
     }
 
-    /// **「読めなかった」は `PathNotFound` にしない**（#2127）。読み口が再開を使い切った `Io`
-    /// も鍵が要る `ArchivePasswordRequired` も、理由を持ったまま呼び出し元へ上がる。`bool` の
-    /// `exists` で畳んでいたときは、NAS の瞬断が「パスが見つかりません」に化け、ヘッダー暗号化
-    /// 7z の子パスでは鍵を尋ねる経路（#1397）が成立しなかった。`try_exists` を `exists` に
-    /// 戻す変異、`Err` を `PathNotFound` に潰す変異で落ちる。
+    /// **"Could not read" is not made `PathNotFound`** (#2127). Both an `Io` where the reader used
+    /// up its resumes and `ArchivePasswordRequired`, which needs a key, rise to the caller with
+    /// their reason. When folded with a `bool` `exists`, a momentary NAS drop turned into "path not
+    /// found", and for a child path of a header-encrypted 7z the route that asks for the key
+    /// (#1397) did not hold. It fails under the mutation that turns `try_exists` back into `exists`
+    /// and the mutation that crushes `Err` into `PathNotFound`.
     #[test]
     fn archive_resolve_reports_a_read_failure_instead_of_path_not_found() {
         let err = resolve_sub_with(|| Err(AppError::Io(std::io::Error::from_raw_os_error(59))))
-            .expect_err("読み口が失敗しているのに解決できてしまった");
+            .expect_err("it was resolved although the reader is failing");
         assert!(
             matches!(&err, AppError::Io(e) if e.raw_os_error() == Some(59)),
-            "Io(59) 以外で戻った: {err:?}"
+            "returned with something other than Io(59): {err:?}"
         );
 
         let err = resolve_sub_with(|| Err(AppError::ArchivePasswordRequired("archive.zip".into())))
-            .expect_err("鍵が要るのに解決できてしまった");
+            .expect_err("it was resolved although a key is needed");
         assert!(
             matches!(err, AppError::ArchivePasswordRequired(_)),
-            "ArchivePasswordRequired 以外で戻った: {err:?}"
+            "returned with something other than ArchivePasswordRequired: {err:?}"
         );
 
-        // 対照: 「確かに無い」だけが `PathNotFound`、在れば FS が返る。
-        let err = resolve_sub_with(|| Ok(false)).expect_err("無いのに解決できてしまった");
+        // Contrast: only "certainly absent" is `PathNotFound`, and if present the FS is returned.
+        let err = resolve_sub_with(|| Ok(false)).expect_err("it was resolved although absent");
         assert!(matches!(err, AppError::PathNotFound(_)), "{err:?}");
-        resolve_sub_with(|| Ok(true)).expect("在るのに解決できない");
+        resolve_sub_with(|| Ok(true)).expect("it cannot be resolved although present");
     }
 
-    /// `resolve_unverified` は書庫内の実在を確かめない（#2138）。存在しないエントリを指す
-    /// パスでも `Ok` が返り、存在確認（`CallLog::Exists`。`MockFileSystem` は `exists` と
-    /// `try_exists` のどちらもこれで積む）は 1 回も無い——タグ掃除が `try_exists` を自分で
-    /// 引く前提。対照の `resolve` は同じ入力で `PathNotFound` になり、門番のために存在確認
-    /// を 1 回行う。`ArchiveSchemeProvider` の `resolve_unverified` 上書きを消す（既定の
-    /// `resolve` に落ちる）変異で `resolve_unverified` 側が赤になる。
+    /// `resolve_unverified` does not check existence inside the archive (#2138). Even for a path
+    /// pointing to a nonexistent entry it returns `Ok`, and there is not a single existence check
+    /// (`CallLog::Exists`. `MockFileSystem` records both `exists` and `try_exists` with this) — on
+    /// the premise that tag cleanup looks up `try_exists` on its own. The contrasting `resolve`
+    /// becomes `PathNotFound` with the same input, and does one existence check for the gatekeeper.
+    /// The mutation that removes the `resolve_unverified` override of `ArchiveSchemeProvider`
+    /// (falling to the default `resolve`) turns the `resolve_unverified` side red.
     #[test]
     fn archive_resolve_unverified_returns_fs_without_probing() {
         let (provider, factory) = setup(&[]);
@@ -1825,7 +1904,7 @@ mod tests {
 
         let fs = provider
             .resolve_unverified(&path, &ctx)
-            .expect("resolve_unverified は実在を確かめないので Ok になるはず");
+            .expect("resolve_unverified does not check existence, so it should be Ok");
         assert!(Arc::ptr_eq(
             &fs,
             &(factory.fs.clone() as Arc<dyn FileSystem>)
@@ -1836,15 +1915,16 @@ mod tests {
                 .get_calls()
                 .iter()
                 .all(|call| !matches!(call, CallLog::Exists(_))),
-            "resolve_unverified が exists を呼んではならない: {:?}",
+            "resolve_unverified must not call exists: {:?}",
             factory.fs.get_calls()
         );
 
-        // 対照: `resolve` は同じ入力で門番に掛かり、`PathNotFound` かつ `exists` を 1 回呼ぶ。
+        // Contrast: `resolve` is caught by the gatekeeper with the same input, and is
+        // `PathNotFound` and calls `exists` once.
         let err = provider
             .resolve(&path, &ctx)
             .err()
-            .expect("gone.txt は無いので resolve は失敗するはず");
+            .expect("gone.txt is absent, so resolve should fail");
         assert!(matches!(err, AppError::PathNotFound(_)), "{err:?}");
         let exists_calls = factory
             .fs
@@ -1852,10 +1932,13 @@ mod tests {
             .into_iter()
             .filter(|call| matches!(call, CallLog::Exists(_)))
             .count();
-        assert_eq!(exists_calls, 1, "resolve の門番は exists を 1 回だけ呼ぶ");
+        assert_eq!(
+            exists_calls, 1,
+            "the gatekeeper of resolve calls exists only once"
+        );
     }
 
-    /// `ShellSchemeProvider::resolve_unverified` は実在の門番を持たない（#2138）。
+    /// `ShellSchemeProvider::resolve_unverified` has no existence gatekeeper (#2138).
     #[test]
     fn shell_resolve_unverified_skips_existence_gate() {
         let provider = ShellSchemeProvider {
@@ -1866,17 +1949,17 @@ mod tests {
 
         provider
             .resolve_unverified(&path, &ctx)
-            .expect("resolve_unverified は実在を確かめないので Ok になるはず");
+            .expect("resolve_unverified does not check existence, so it should be Ok");
         let err = provider
             .resolve(&path, &ctx)
             .err()
-            .expect("実在しないシェルパスは resolve では弾かれるはず");
+            .expect("a nonexistent shell path should be rejected by resolve");
         assert!(matches!(err, AppError::PathNotFound(_)), "{err:?}");
     }
 
-    /// [`SchemeLocationResolver::resolve_location_unverified`] は provider を見つけて
-    /// `resolve_unverified` へ委譲する（#2138）。`resolve_location` へ委譲する変異
-    /// （`resolve_unverified` の呼び分けを `resolve` に差し替える）で赤くなる。
+    /// [`SchemeLocationResolver::resolve_location_unverified`] finds the provider and delegates to
+    /// `resolve_unverified` (#2138). It turns red under the mutation that delegates to
+    /// `resolve_location` (swapping the dispatch of `resolve_unverified` for `resolve`).
     #[test]
     fn location_resolver_unverified_reaches_the_provider() {
         let (provider, factory) = setup(&[]);
@@ -1888,29 +1971,30 @@ mod tests {
 
         resolver
             .resolve_location_unverified(&path)
-            .expect("resolve_location_unverified は実在を確かめないので Ok になるはず");
+            .expect("resolve_location_unverified does not check existence, so it should be Ok");
         assert!(
             factory
                 .fs
                 .get_calls()
                 .iter()
                 .all(|call| !matches!(call, CallLog::Exists(_))),
-            "resolve_location_unverified が exists を呼んではならない: {:?}",
+            "resolve_location_unverified must not call exists: {:?}",
             factory.fs.get_calls()
         );
 
         let err = resolver
             .resolve_location(&path)
             .err()
-            .expect("gone.txt は無いので resolve_location は失敗するはず");
+            .expect("gone.txt is absent, so resolve_location should fail");
         assert!(matches!(err, AppError::PathNotFound(_)), "{err:?}");
     }
 
-    /// 同じ書庫を指す付与キーが N 件あっても書庫 FS は 1 回しか作らない（#2146）。
-    /// 共有前は 4 回だった。
+    /// Even with N assignment keys pointing to the same archive, the archive FS is created only
+    /// once (#2146). Before sharing it was 4 times.
     ///
-    /// `TagAggregateFileSystem` が `ScopedLocationResolver` を通さず `resolver` を直接引く
-    /// 変異に戻すと、`a.zip` だけで 3 回（`x.txt` / `y.txt` / `z.txt` それぞれ）になる。
+    /// If it reverts to the mutation where `TagAggregateFileSystem` looks up `resolver` directly
+    /// without going through `ScopedLocationResolver`, `a.zip` alone becomes 3 times (once each for
+    /// `x.txt` / `y.txt` / `z.txt`).
     #[test]
     fn tag_listing_creates_one_archive_fs_per_archive() {
         use crate::application::tag_manager::TagManager;
@@ -1934,7 +2018,8 @@ mod tests {
         store.assign(&b_key, &tag);
 
         let fs = TagAggregateFileSystem::new(store, tag.clone(), resolver);
-        // 実体の取得（get_item）が失敗して行が 0 件でもよい——ここで測るのは生成回数。
+        // It is fine if fetching the entity (get_item) fails and there are 0 rows — what is
+        // measured here is the number of creations.
         let _ = collect_directory(&fs, Path::new(&format!("tag://{tag}")));
 
         let created = factory.created.lock().unwrap();
@@ -1942,7 +2027,7 @@ mod tests {
         assert_eq!(
             created.len(),
             2,
-            "a.zip と b.zip でそれぞれ 1 回のはず: {created_paths:?}"
+            "it should be once each for a.zip and b.zip: {created_paths:?}"
         );
         assert!(
             created_paths.contains(&&PathBuf::from(r"C:\x\a.zip")),
@@ -1954,14 +2039,16 @@ mod tests {
         );
     }
 
-    /// ネストした書庫を指すキーを 1 つの走査スコープで複数解決しても、書庫 FS（親・内側
-    /// それぞれ）は 1 回しか作らない（#2146）。共有しないと項目ごとに親を開いて内側を一時
-    /// ファイルへ書き出すため 4 回（`x.txt` / `y.txt` それぞれで outer + inner）になっていた。
+    /// Even if keys pointing to a nested archive are resolved several times in one traversal scope,
+    /// the archive FS (parent and inner each) is created only once (#2146). Without sharing, the
+    /// parent was opened for each item and the inner was written to a temporary file, so it was 4
+    /// times (outer + inner each for `x.txt` / `y.txt`).
     ///
-    /// 走査する側（タグ掃除 `collect_missing_keys`）がこのスコープを通ることは presentation 側の
-    /// `sweep_counts_confirmed_missing_archive_entry_and_keeps_the_rest` が固定する。ここは
-    /// 本物の `SchemeLocationResolver` と `ScopedLocationResolver` の組み合わせだけを測る
-    /// （application のテストから presentation の関数を呼ばない）。
+    /// That the traversing side (tag cleanup `collect_missing_keys`) goes through this scope is
+    /// pinned by `sweep_counts_confirmed_missing_archive_entry_and_keeps_the_rest` on the
+    /// presentation side. Here only the combination of the real `SchemeLocationResolver` and
+    /// `ScopedLocationResolver` is measured (a test of application does not call a function of
+    /// presentation).
     #[test]
     fn scoped_resolution_creates_one_archive_fs_per_nested_archive() {
         use crate::domain::fs_resolver::ScopedLocationResolver;
@@ -1978,34 +2065,41 @@ mod tests {
                     archive_path: Box::new(nested_zip_path()),
                     internal_path: PathBuf::from(name),
                 })
-                .expect("上限以下のネスト書庫は開けるはず");
+                .expect("a nested archive within the limit should open");
         }
 
         let created = factory.created.lock().unwrap();
         assert_eq!(
             created.len(),
             2,
-            "outer.zip 1 回・内側 1 回のはず: {:?}",
+            "it should be outer.zip once and inner once: {:?}",
             created.iter().map(|(p, _, _)| p).collect::<Vec<_>>()
         );
-        assert_eq!(created[0].0, PathBuf::from("outer.zip"), "親を先に 1 回");
+        assert_eq!(
+            created[0].0,
+            PathBuf::from("outer.zip"),
+            "the parent first, once"
+        );
     }
 
-    /// ネストした暗号化書庫へ鍵が届くか（#1972）。
+    /// Whether the key reaches a nested encrypted archive (#1972).
     ///
-    /// **本物の材料と本物の provider・本物の生成器で通す。** モックの生成器へ「同一性が渡って
-    /// いるか」だけを問うと、渡した先が実際にその値で鍵を引き当てるかは 1 つも試していない
-    /// ——別名を張る側も引く側も差し替えずに、`resolve` から一覧までを 1 本で通す。
+    /// **It is passed through with real materials, the real provider, and the real generator.**
+    /// Asking a mock generator only "whether the identity was passed" does not test at all whether
+    /// the destination actually finds the key with that value — without swapping either the side
+    /// that sets the alias or the side that looks it up, it is passed in one line from `resolve` to
+    /// the listing.
     mod nested_password {
         use super::*;
         use crate::application::archive_password::ArchivePassword;
         use crate::domain::file_system::collect_directory;
 
-        /// `secret.txt` 1 件を持つ**ヘッダーごと暗号化した** 7z を作る。
+        /// Makes a 7z with `secret.txt` as its single entry, **encrypted including the header**.
         ///
-        /// ヘッダー暗号化（7-Zip の `-mhe=on`）にするのは、**鍵が無いと一覧すら出せない**
-        /// ＝進入した時点で `ArchivePasswordRequired` になる形だから。中身だけの暗号化では
-        /// 一覧が通ってしまい、鍵が届いているかを一覧で測れない。
+        /// It is header-encrypted (7-Zip's `-mhe=on`) because it is the form where **even the
+        /// listing cannot be shown without the key** = it becomes `ArchivePasswordRequired` at the
+        /// moment of entering. With content-only encryption, the listing would pass, and whether
+        /// the key has arrived could not be measured by the listing.
         fn make_header_encrypted_7z(path: &Path, password: &str) {
             use sevenz_rust2::encoder_options::AesEncoderOptions;
             use sevenz_rust2::{ArchiveWriter, EncoderMethod, Password};
@@ -2028,14 +2122,14 @@ mod tests {
             writer.finish().unwrap();
             std::fs::remove_file(&source).unwrap();
 
-            // 前提の確認: 鍵なしでは開けない形になっているか。
+            // Check of the premise: is it in a form that cannot be opened without the key?
             assert!(
                 sevenz_rust2::ArchiveReader::open(path, Password::empty()).is_err(),
-                "ヘッダー暗号化になっていない（材料が試したい形ではない）"
+                "it is not header-encrypted (the material is not the form to be tried)"
             );
         }
 
-        /// `inner` を無圧縮で入れただけの ZIP を作る（外側は鍵なし）。
+        /// Makes a ZIP that merely contains `inner` uncompressed (the outer has no key).
         fn make_zip_containing(path: &Path, inner: &Path) {
             use std::io::Write;
             use zip::write::SimpleFileOptions;
@@ -2052,10 +2146,10 @@ mod tests {
             writer.finish().unwrap();
         }
 
-        /// `outer.zip`（鍵なし）の中に `inner.7z`（ヘッダー暗号化）が 1 件だけ在る材料。
+        /// The material where `outer.zip` (no key) contains only one `inner.7z` (header-encrypted).
         ///
-        /// 物理の `inner.7z` は**消す**。残しておくと、鍵が物理パスで引き当たっているのか
-        /// 同一性で引き当たっているのかが分からなくなる。
+        /// The physical `inner.7z` is **deleted**. If left, it would be unclear whether the key is
+        /// found by the physical path or by the identity.
         fn nested_fixture(dir: &Path) -> PathBuf {
             let inner = dir.join("inner.7z");
             make_header_encrypted_7z(&inner, "hunter2");
@@ -2065,8 +2159,9 @@ mod tests {
             outer
         }
 
-        /// **本番と同じ配線を通る**。ここで provider と生成器を自前に組み直すと、
-        /// `main` 側の配線（同じ `Arc` を両方へ配る）が壊れても 1 件も落ちない。
+        /// **It goes through the same wiring as production.** If the provider and generator were
+        /// reassembled on our own here, not a single test would fail even if the wiring on the
+        /// `main` side (distributing the same `Arc` to both) broke.
         fn provider_with(store: &Arc<ArchivePassword>) -> ArchiveSchemeProvider {
             let (providers, archive_fs_factory) =
                 crate::infrastructure::archive_wiring::archive_wiring(
@@ -2079,12 +2174,12 @@ mod tests {
             }
         }
 
-        /// `outer.zip` の中の `inner.7z` そのもの（＝内側の書庫を指すパス）。
+        /// The `inner.7z` inside `outer.zip` itself (= the path pointing to the inner archive).
         fn inner_archive(outer: &Path) -> VirtualPath {
             VirtualPath::from_archive(outer.to_path_buf(), PathBuf::from("inner.7z"))
         }
 
-        /// `inner.7z` のルート（内側の書庫の中に居る状態）。
+        /// The root of `inner.7z` (the state of being inside the inner archive).
         fn inner_root(outer: &Path) -> VirtualPath {
             VirtualPath::Archive {
                 archive_path: Box::new(inner_archive(outer)),
@@ -2101,7 +2196,8 @@ mod tests {
             collect_directory(fs.as_ref(), Path::new(""))
         }
 
-        /// 前提: 鍵を 1 つも預けていなければ「鍵が要る」で失敗する（材料が効いている）。
+        /// Premise: if no key has been deposited at all, it fails with "a key is needed" (the
+        /// material is effective).
         #[test]
         fn without_a_key_the_inner_archive_reports_that_one_is_required() {
             let dir = tempfile::tempdir().unwrap();
@@ -2113,14 +2209,14 @@ mod tests {
                     list_inner(&provider_with(&store), &outer),
                     Err(AppError::ArchivePasswordRequired(_))
                 ),
-                "鍵が要ることすら伝わっていない（材料が試したい形ではない）"
+                "not even the fact that a key is needed was conveyed (the material is not the form to be tried)"
             );
         }
 
-        /// **同一性へ預けた鍵は provider へ届く**（#1972 の本題）。
+        /// **A key deposited under the identity reaches the provider** (the main point of #1972).
         ///
-        /// 届くまでの経路は「同一性 → 一時パスの別名 → provider の引き当て」で、
-        /// どこか 1 つでも切れれば鍵は無いのと同じになる。
+        /// The route to reach it is "identity -> alias of the temporary path -> lookup by the
+        /// provider", and if any one place is cut, it is the same as having no key.
         #[test]
         fn a_key_stored_under_the_inner_archive_identity_opens_it() {
             let dir = tempfile::tempdir().unwrap();
@@ -2128,20 +2224,22 @@ mod tests {
             let store = Arc::new(ArchivePassword::new());
             let identity =
                 crate::application::archive_password::identity_of(&inner_archive(&outer))
-                    .expect("ネストした書庫の同一性");
+                    .expect("the identity of the nested archive");
             store.set(&identity, Some("hunter2".to_string()));
 
-            let items = list_inner(&provider_with(&store), &outer).expect("預けた鍵で開けるはず");
+            let items = list_inner(&provider_with(&store), &outer)
+                .expect("it should open with the deposited key");
 
             assert!(
                 items.iter().any(|item| item.name == "secret.txt"),
-                "鍵は届いたのに中身が出ていない: {:?}",
+                "the key arrived but the content did not appear: {:?}",
                 items.iter().map(|i| &i.name).collect::<Vec<_>>()
             );
         }
 
-        /// **開き直しても効く。** 一時パスは開くたびに変わるので、1 回目にたまたま当たった
-        /// だけの実装（一時パスへ鍵を写す等）はここで落ちる。
+        /// **It also works when reopened.** The temporary path changes every time it is opened, so
+        /// an implementation that merely happened to hit on the first time (copying the key to the
+        /// temporary path, etc.) fails here.
         #[test]
         fn the_key_still_works_when_the_inner_archive_is_opened_again() {
             let dir = tempfile::tempdir().unwrap();
@@ -2152,12 +2250,14 @@ mod tests {
             store.set(&identity, Some("hunter2".to_string()));
 
             let provider = provider_with(&store);
-            list_inner(&provider, &outer).expect("1 回目");
-            list_inner(&provider, &outer).expect("2 回目（別の一時パスで開き直す）");
+            list_inner(&provider, &outer).expect("first time");
+            list_inner(&provider, &outer)
+                .expect("second time (reopened with a different temporary path)");
         }
 
-        /// **最外殻へ預けた鍵では開かない。** 内側の書庫は外側とは別の鍵を持ちうるので、
-        /// 根の物理書庫をキーにすると外側の鍵と内側の鍵が同じ書庫として畳まれる。
+        /// **It does not open with a key deposited under the outermost shell.** An inner archive
+        /// can have a key different from the outer's, so if the root physical archive were the key,
+        /// the outer key and the inner key would be folded into the same archive.
         #[test]
         fn a_key_stored_under_the_outermost_archive_does_not_open_the_inner_one() {
             let dir = tempfile::tempdir().unwrap();
@@ -2173,15 +2273,16 @@ mod tests {
                     list_inner(&provider_with(&store), &outer),
                     Err(AppError::ArchivePasswordRequired(_))
                 ),
-                "最外殻の鍵で内側の書庫が開いている（キーが書庫を畳んでいる）"
+                "the inner archive was opened with the outermost key (the key folds the archives)"
             );
         }
 
-        /// `inner.7z`（素）を **AES で暗号化したエントリとして**入れた ZIP を作る。
+        /// Makes a ZIP containing `inner.7z` (plain) **as an AES-encrypted entry**.
         ///
-        /// エントリ暗号化 ZIP は**名前とサイズを中央ディレクトリに平文で持つ**ので、一覧は
-        /// 鍵なしで通る。鍵が要るのは中身を読むときだけ——つまり「`outer.zip` の一覧は見えて
-        /// いたのに、`inner.7z` へ入ろうとして初めて訊かれる」という形になる。
+        /// An entry-encrypted ZIP **holds names and sizes in plain text in the central directory**,
+        /// so the listing passes without a key. The key is needed only when reading the content —
+        /// that is, the form "the listing of `outer.zip` was visible, and it is asked only when
+        /// trying to enter `inner.7z`".
         fn make_encrypted_zip_containing(path: &Path, inner: &Path, password: &str) {
             use std::io::Write;
             use zip::write::SimpleFileOptions;
@@ -2198,12 +2299,13 @@ mod tests {
             writer.write_all(&std::fs::read(inner).unwrap()).unwrap();
             writer.finish().unwrap();
 
-            // 前提の確認: 一覧は鍵なしで出る（出なければ、この材料で測りたい形になっていない）。
+            // Check of the premise: the listing appears without the key (if it does not, this
+            // material is not the form to be measured).
             let mut archive = zip::ZipArchive::new(std::fs::File::open(path).unwrap()).unwrap();
             assert!(archive.by_index_raw(0).unwrap().encrypted());
         }
 
-        /// 素の `inner.7z` を、鍵の要る `outer.zip` の中に入れた材料。
+        /// The material where a plain `inner.7z` is put inside `outer.zip`, which needs a key.
         fn outer_encrypted_fixture(dir: &Path) -> PathBuf {
             let inner = dir.join("inner.7z");
             {
@@ -2226,15 +2328,18 @@ mod tests {
             outer
         }
 
-        /// **鍵を要求したのが外側なら、失敗はその外側を名指しする**（#1972 で測った境界）。
+        /// **If the outer one demanded the key, the failure names that outer one** (the boundary
+        /// measured in #1972).
         ///
-        /// 鍵を尋ねる合流点（`begin_password_prompt`）は開こうとした書庫の同一性をキーにする。
-        /// それで足りるのは、**そこへ届く失敗が必ず最内殻の書庫のもの**だから——外側が鍵を
-        /// 要求する形（エントリ暗号化 ZIP の中の書庫）では `resolve` そのものが失敗し、
-        /// ナビゲーションは `show_navigation_error` のメッセージボックスへ落ちて、プロンプトの
-        /// 経路に乗らない（2026-09-03 に実機で確認。main でも同じ挙動＝#1972 が作った差では
-        /// ない）。ここはその境界を材料ごと固定する——外側が鍵を要求する経路がプロンプトへ
-        /// 繋がれるなら、キーの決め方を一緒に見直す必要がある。
+        /// The merge point that asks for the key (`begin_password_prompt`) uses the identity of the
+        /// archive it tried to open as the key. That suffices because **the failure that reaches
+        /// there is always that of the innermost archive** — in the form where the outer one
+        /// demands the key (an archive inside an entry-encrypted ZIP), `resolve` itself fails,
+        /// navigation falls to the message box of `show_navigation_error`, and does not take the
+        /// route of the prompt (confirmed in the app on 2026-09-03. main behaves the same = not a
+        /// difference made by #1972). Here that boundary is pinned together with the material — if
+        /// the route where the outer one demands the key is to be connected to the prompt, the way
+        /// of deciding the key must be reviewed together.
         #[test]
         fn a_password_required_by_the_outer_archive_names_the_outer_archive() {
             let dir = tempfile::tempdir().unwrap();
@@ -2242,18 +2347,19 @@ mod tests {
             let store = Arc::new(ArchivePassword::new());
 
             let Err(error) = list_inner(&provider_with(&store), &outer) else {
-                panic!("外側の鍵が無いのに開けている");
+                panic!("it opened although there is no outer key");
             };
             assert!(
                 matches!(
                     error.root_cause(),
                     AppError::ArchivePasswordRequired(name) if name == "outer.zip"
                 ),
-                "鍵を要求した書庫が外側だと分からない: {error:?}"
+                "it is not recognized that the archive that demanded the key is the outer one: {error:?}"
             );
         }
 
-        /// 外側へ預けた鍵で、その先の内側の書庫まで開ける（#1972 で壊さないこと）。
+        /// With the key deposited under the outer one, it opens even the inner archive beyond (do
+        /// not break it with #1972).
         #[test]
         fn a_key_stored_for_the_outer_archive_opens_the_inner_one() {
             let dir = tempfile::tempdir().unwrap();
@@ -2265,11 +2371,12 @@ mod tests {
             );
 
             let items = list_inner(&provider_with(&store), &outer)
-                .expect("外側の鍵があれば内側まで開けるはず");
+                .expect("with the outer key it should open even the inner one");
             assert!(items.iter().any(|item| item.name == "plain.txt"));
         }
 
-        /// **別名は FS と一緒に消える。** 一時パスは二度と現れないので、残しておく理由が無い。
+        /// **The alias disappears together with the FS.** The temporary path never appears again,
+        /// so there is no reason to leave it.
         #[test]
         fn the_alias_is_gone_once_the_archive_file_system_is_dropped() {
             let dir = tempfile::tempdir().unwrap();
@@ -2279,11 +2386,19 @@ mod tests {
 
             let fs = provider
                 .open_archive_fs(&inner_archive(&outer))
-                .expect("鍵が無くても FS そのものは作れる");
-            assert_eq!(store.alias_count(), 1, "内側の書庫の別名が張られていない");
+                .expect("the FS itself can be created even without a key");
+            assert_eq!(
+                store.alias_count(),
+                1,
+                "the alias of the inner archive has not been set"
+            );
 
             drop(fs);
-            assert_eq!(store.alias_count(), 0, "FS が消えても別名が残っている");
+            assert_eq!(
+                store.alias_count(),
+                0,
+                "the alias remains although the FS is gone"
+            );
         }
     }
 }

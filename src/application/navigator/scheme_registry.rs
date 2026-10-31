@@ -1,21 +1,24 @@
-//! 統合スキームレジストリ（#777, 親 #743 P1）。
+//! Unified scheme registry (#777, parent #743 P1).
 //!
-//! セクション疑似ルート（`home://` / `pinned://` / `tag://` / `drives://` / `cloud://` /
-//! `sync://` / `wsl://` / `devices://`）とクラウドサービス
-//! （SharePoint / OneDrive / Google Drive / Dropbox / Box / pCloud）の記述子を **単一のテーブル**
-//! [`scheme_descriptors`] に集約する。以前は `SectionSpec`（application）と
-//! `CloudServiceSpec`（infrastructure）に二重管理され、「クラウドか」「セクションか」の
-//! 判定や表示名・アイコン・有効判定・ルート VirtualPath がこの 2 定義と各所の手書き
-//! `matches!` に散在していた（定義が食い違い、Dropbox/Box の取りこぼしを生んでいた）。
+//! The descriptors of the section pseudo roots (`home://` / `pinned://` / `tag://` / `drives://` /
+//! `cloud://` / `sync://` / `wsl://` / `devices://`) and the cloud services (SharePoint / OneDrive
+//! / Google Drive / Dropbox / Box / pCloud) are gathered into **a single table**,
+//! [`scheme_descriptors`]. Formerly they were managed twice, as `SectionSpec` (application) and
+//! `CloudServiceSpec` (infrastructure), and the judgments of "is it cloud" / "is it a section", the
+//! display names, icons, enabled judgments, and root VirtualPaths were scattered over these two
+//! definitions and hand-written `matches!` in various places (the definitions disagreed, which
+//! caused Dropbox/Box to be missed).
 //!
-//! 本テーブルを単一ソースとし、既存の [`SectionSpec`] / [`CloudServiceSpec`] は
-//! **このテーブルからの射影ビュー**に降格する（公開シグネチャ・フィールド名は不変で、
-//! 呼び出し側は無変更）。ケイパビリティ列（`is_cloud` / `is_section` / `id_based` /
-//! `requires_login`）は後続 P2〜P4（#743）で消費側を寄せるための枠。
+//! This table is the single source, and the existing [`SectionSpec`] / [`CloudServiceSpec`] are
+//! demoted to **projection views from this table** (public signatures and field names are
+//! unchanged, and callers are untouched). The capability columns (`is_cloud` / `is_section` /
+//! `id_based` / `requires_login`) are a frame for moving the consumers over in the later P2 to P4
+//! (#743).
 //!
-//! 層配置: FS 構築（`make_fs`）と i18n を含むため pure domain には置けず、`section_spec`
-//! と同じ application 層に置く。`VirtualPath` 側は domain の純粋判別子
-//! （`is_cloud` / `service_type` / `is_id_based`, #777）を持つ二層構成。
+//! Layer placement: it includes FS construction (`make_fs`) and i18n, so it cannot be placed in
+//! pure domain, and it is put in the same application layer as `section_spec`. The `VirtualPath`
+//! side has the pure discriminators of domain (`is_cloud` / `service_type` / `is_id_based`, #777),
+//! making a two-layer structure.
 
 use super::CloudFileSystems;
 use crate::domain::FileSystem;
@@ -35,64 +38,73 @@ use crate::infrastructure::wsl_root_filesystem::{WSL_ROOT_PATH, build_wsl_childr
 use std::path::PathBuf;
 use std::sync::Arc;
 
-/// ローカル FS とクラウド FS 保管庫から、セクションの読み取り専用疑似 FS を構築する
-/// ファクトリ。ルート解決（`FileSystemRouter`）とツリー展開（`tree_controller`）が
-/// 同じ依存から呼ぶ。
+/// A factory that builds the read-only pseudo FS of a section from the local FS and the cloud FS
+/// store. Route resolution (`FileSystemRouter`) and tree expansion (`tree_controller`) call it from
+/// the same dependencies.
 pub type MakeSectionFs = fn(&Arc<dyn FileSystem>, &Arc<CloudFileSystems>) -> Arc<dyn FileSystem>;
 
-/// スキーム記述子の種別。セクション見出し（疑似ルート）かクラウドサービスか。
+/// The kind of a scheme descriptor. A section heading (pseudo root) or a cloud service.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SchemeKind {
-    /// セクション見出し（`drives://` / `cloud://` / `pinned://` 等、全 8 種は
-    /// [`scheme_descriptors`]）。実 FS を持たない合成ビュー。
+    /// A section heading (`drives://` / `cloud://` / `pinned://` etc.; all 8 kinds are in
+    /// [`scheme_descriptors`]). A synthetic view with no real FS.
     Section,
-    /// クラウドサービスのルート（SharePoint / OneDrive / Google Drive / Dropbox / Box / pCloud）。
+    /// The root of a cloud service (SharePoint / OneDrive / Google Drive / Dropbox / Box / pCloud).
     Cloud,
 }
 
-/// スキーム（セクション／クラウド）1 件の統合記述子。単一ソース [`scheme_descriptors`] の要素。
+/// The unified descriptor of one scheme (section / cloud). An element of the single source
+/// [`scheme_descriptors`].
 ///
-/// セクション固有列（`make_fs`）とクラウド固有列（`svg_res_id` / `root_vpath` / `enabled`）は
-/// 該当しない種別では `None`。ケイパビリティ列は消費側集約（P2〜P4）のための枠。
+/// The section-specific column (`make_fs`) and the cloud-specific columns (`svg_res_id` /
+/// `root_vpath` / `enabled`) are `None` for kinds they do not apply to. The capability columns are
+/// a frame for consumer aggregation (P2 to P4).
 pub struct SchemeDescriptor {
-    /// 自ルートの照合キー（`"drives://"` / `"gdrive://root"` 等）。判定・生成の単一キー。
+    /// The matching key of its own root (`"drives://"` / `"gdrive://root"` etc.). The single key
+    /// for judgment and creation.
     pub root_path: &'static str,
-    /// 見出し／サービスのローカライズ表示名（ツリー見出し・タブ名・履歴表示の単一ソース）。
+    /// The localized display name of the heading / service (the single source for tree headings,
+    /// tab names, and history display).
     pub display_name: fn() -> String,
-    /// 種別（セクション／クラウド）。
+    /// The kind (section / cloud).
     pub kind: SchemeKind,
-    /// クラウドの認証サービス種別（セクション・種別非依存は `None`）。
-    /// OneDrive ルートは personal/business を含む合成ルートのため `None`（実 personal/business の
-    /// 判別は個々の `VirtualPath::service_type()` が URL で行う, #777）。
+    /// The authentication service type of the cloud (`None` for sections and kind-independent
+    /// entries). The OneDrive root is a synthetic root including personal/business, so it is `None`
+    /// (the discrimination of real personal/business is done by each `VirtualPath::service_type()`
+    /// from the URL, #777).
     pub service_type: Option<ServiceType>,
-    /// ツリー/一覧アイコンの SVG リソース ID（クラウドのみ、resources.rc）。
+    /// The SVG resource ID of the tree / list icon (cloud only, resources.rc).
     pub svg_res_id: Option<u16>,
-    /// ルート VirtualPath（クラウドのみ。表示名付きセグメント等、`from_string` に頼らない正規形）。
+    /// The root VirtualPath (cloud only. A canonical form that does not rely on `from_string`, such
+    /// as a segment with a display name).
     pub root_vpath: Option<fn() -> VirtualPath>,
-    /// 設定上有効か（クラウドのみ。#639、未設定は無効）。
+    /// Whether it is enabled in settings (cloud only. #639; unset is disabled).
     pub enabled: Option<fn(&AppConfig) -> bool>,
-    /// 疑似 FS を構築するファクトリ（セクションのみ）。構成は随時変わるため解決のたび構築する。
+    /// The factory that builds the pseudo FS (sections only). The composition changes from time to
+    /// time, so it is built at every resolution.
     pub make_fs: Option<MakeSectionFs>,
 
-    // ─── ケイパビリティ枠（#777、P2〜P4 で消費側を寄せる）────────────────────
-    /// クラウドストレージか（`VirtualPath::is_cloud()` と対応）。
+    // --- Capability frame (#777; consumers are moved over in P2 to P4) ----------------
+    /// Whether it is cloud storage (corresponds to `VirtualPath::is_cloud()`).
     pub is_cloud: bool,
-    /// セクション見出し（疑似ルート）か。
+    /// Whether it is a section heading (pseudo root).
     pub is_section: bool,
-    /// 不透明 ID ベース（Google Drive / Box / pCloud。`VirtualPath::is_id_based()` と対応）。
+    /// Opaque ID-based (Google Drive / Box / pCloud. Corresponds to `VirtualPath::is_id_based()`).
     pub id_based: bool,
-    /// 表示に対話的ログインを要するか（クラウドは全て要ログイン）。
+    /// Whether display requires an interactive sign-in (all clouds require sign-in).
     pub requires_login: bool,
 }
 
-/// セクション見出し（表示順: ホーム→ピン留め→タグ→ドライブ→クラウドドライブ→同期フォルダー→WSL→
-/// デバイス）＋クラウドサービス（SharePoint→OneDrive→Google Drive→Dropbox→Box→pCloud）の統合定義列。**唯一の記述子ソース**。
+/// The unified definition sequence of section headings (display order: Home -> Pinned -> Tags ->
+/// Drives -> Cloud Drives -> Synced folders -> WSL -> Devices) plus cloud services (SharePoint ->
+/// OneDrive -> Google Drive -> Dropbox -> Box -> pCloud). **The only descriptor source**.
 ///
-/// スキーム／サービスの追加・変更はここ 1 箇所で完結する（ルート解決・ツリー展開・見出し名・
-/// アイコン・有効判定・ルート VirtualPath・ケイパビリティが揃う）。
+/// Adding or changing a scheme / service is completed in this one place (route resolution, tree
+/// expansion, heading names, icons, enabled judgments, root VirtualPaths, and capabilities all line
+/// up).
 pub fn scheme_descriptors() -> Vec<SchemeDescriptor> {
     vec![
-        // ─── セクション見出し（疑似ルート）───────────────────────────────
+        // --- Section headings (pseudo roots) --------------------------------
         SchemeDescriptor {
             root_path: HOME_ROOT_PATH,
             display_name: || crate::fl!("tree-home"),
@@ -101,7 +113,8 @@ pub fn scheme_descriptors() -> Vec<SchemeDescriptor> {
             svg_res_id: None,
             root_vpath: None,
             enabled: None,
-            // ホームの中身はカードビューが描くため、列挙側は常に空（#681）。依存も要らない。
+            // The contents of Home are drawn by the card view, so the enumeration side is always
+            // empty (#681). No dependencies are needed either.
             make_fs: Some(|_local_fs, _cloud_fs| {
                 Arc::new(SectionRootFileSystem::new(
                     HOME_ROOT_PATH,
@@ -135,14 +148,16 @@ pub fn scheme_descriptors() -> Vec<SchemeDescriptor> {
             id_based: false,
             requires_login: false,
         },
-        // タグ（#1318）。ピン留めの直後＝「場所に依らない整理軸」を上に、実在の入れ物
-        // （ドライブ・クラウド・WSL）を下に置く並び。子は登録済みタグで、行き先は
-        // `tag://{id}`（そこから先は `TagAggregateFileSystem` が受ける）。
+        // Tags (#1318). Placed right after Pinned = an arrangement with the "place-independent axes
+        // of organization" above and the real containers (drives, cloud, WSL) below. The children
+        // are the registered tags, and the destination is `tag://{id}` (from there on,
+        // `TagAggregateFileSystem` takes over).
         //
-        // **タグが 0 件でも見出しは出す**（`build_tag_children` が空を返すだけ）。ピン留めと
-        // 同じ扱いで、`cloud://` / `wsl://` が空のとき消えるのとは意味が違う——あちらは
-        // 「使える構成が無い」、こちらは「まだ使っていない」。設定 `[tags] enabled = false`
-        // での非表示は presentation 層（ツリー構築）が判断する。
+        // **The heading is shown even with 0 tags** (`build_tag_children` merely returns empty). It
+        // is treated the same as Pinned, and differs in meaning from `cloud://` / `wsl://`
+        // disappearing when empty — there it means "no usable configuration", here it means "not
+        // used yet". Hiding it by the setting `[tags] enabled = false` is decided by the
+        // presentation layer (tree construction).
         SchemeDescriptor {
             root_path: TAG_ROOT_PATH,
             display_name: || crate::fl!("tree-section-tags"),
@@ -206,9 +221,10 @@ pub fn scheme_descriptors() -> Vec<SchemeDescriptor> {
             id_based: false,
             requires_login: false,
         },
-        // 同期フォルダー（#1508）。cloud（API 直結）とは別節: cloud はサービス有効トグルに
-        // 連動する API 接続、こちらはローカルの実パス（OneDrive 等の同期クライアントが
-        // 作ったフォルダー）。0 件なら見出しごと出さない（WSL と同じ）。
+        // Synced folders (#1508). A section separate from cloud (direct API): cloud is an API
+        // connection tied to the service enable toggle, while this is a local real path (a folder
+        // created by a sync client such as OneDrive). With 0 entries the heading itself is not
+        // shown (same as WSL).
         SchemeDescriptor {
             root_path: SYNCED_ROOT_PATH,
             display_name: || crate::fl!("tree-section-synced"),
@@ -237,7 +253,8 @@ pub fn scheme_descriptors() -> Vec<SchemeDescriptor> {
             svg_res_id: None,
             root_vpath: None,
             enabled: None,
-            // 子はレジストリの登録内容だけで決まり、ローカル FS もクラウド FS も要らない。
+            // The children are decided only by the registry's registered contents, and neither the
+            // local FS nor the cloud FS is needed.
             make_fs: Some(|_local_fs, _cloud_fs| {
                 Arc::new(SectionRootFileSystem::new(
                     WSL_ROOT_PATH,
@@ -250,9 +267,10 @@ pub fn scheme_descriptors() -> Vec<SchemeDescriptor> {
             id_based: false,
             requires_login: false,
         },
-        // デバイス（#1401）。つながっている WPD（MTP/PTP）デバイスの一覧で、行き先は
-        // `wpd://<名前>/`。WSL と違い 0 台でも見出しは出す（デバイスは起動後に抜き差しされ、
-        // 見出しが入口になる）。子の列挙は OS の PnP 一覧を読むだけでデバイスとは通信しない。
+        // Devices (#1401). The list of connected WPD (MTP/PTP) devices, and the destination is
+        // `wpd://<name>/`. Unlike WSL, the heading is shown even with 0 devices (devices are
+        // plugged and unplugged after startup, and the heading is the entrance). Enumerating the
+        // children only reads the OS PnP list and does not communicate with the devices.
         SchemeDescriptor {
             root_path: DEVICES_ROOT_PATH,
             display_name: || crate::fl!("tree-section-devices"),
@@ -273,7 +291,7 @@ pub fn scheme_descriptors() -> Vec<SchemeDescriptor> {
             id_based: false,
             requires_login: false,
         },
-        // ─── クラウドサービス ───────────────────────────────────────────
+        // --- Cloud services -------------------------------------------
         SchemeDescriptor {
             root_path: crate::infrastructure::sharepoint_root_filesystem::SHAREPOINT_ROOT_PATH,
             display_name: || crate::fl!("tree-sharepoint"),
@@ -296,8 +314,9 @@ pub fn scheme_descriptors() -> Vec<SchemeDescriptor> {
             root_path: crate::infrastructure::onedrive_root_filesystem::ONEDRIVE_ROOT_PATH,
             display_name: || crate::fl!("tree-onedrive"),
             kind: SchemeKind::Cloud,
-            // OneDrive ルートは personal/business 双方の入口を含む合成ルートのため単一種別に
-            // 定まらない（実 personal/business は VirtualPath::service_type() が URL で判別）。
+            // The OneDrive root is a synthetic root including the entrances of both
+            // personal/business, so it is not fixed to a single kind (real personal/business is
+            // discriminated by VirtualPath::service_type() from the URL).
             service_type: None,
             svg_res_id: Some(108),
             root_vpath: Some(|| {
@@ -379,27 +398,29 @@ pub fn scheme_descriptors() -> Vec<SchemeDescriptor> {
     ]
 }
 
-/// パス文字列に対応する統合記述子を返す（該当なしは `None`）。
+/// Returns the unified descriptor for a path string (`None` if none applies).
 pub fn descriptor_for(path: &str) -> Option<SchemeDescriptor> {
     scheme_descriptors()
         .into_iter()
         .find(|d| d.root_path == path)
 }
 
-/// `VirtualPath` に対応する統合記述子を返す（該当なしは `None`）。
+/// Returns the unified descriptor for a `VirtualPath` (`None` if none applies).
 ///
-/// **パスを文字列へ落としてから [`descriptor_for`] を引いてはいけない。** ID ベース
-/// （Google Drive / Box）はどちらの文字列化も登録キーと一致しない:
+/// **Do not turn the path into a string and then look up [`descriptor_for`].** For ID-based
+/// (Google Drive / Box), neither stringification matches the registered key:
 ///
-/// - `to_path_buf()` は**末尾 ID だけ**に潰れる（`root` / `0`）。
-/// - `to_canonical_url()` は**表示名を含む**（`gdrive://root:Google%20Drive`）。
+/// - `to_path_buf()` collapses to **only the trailing ID** (`root` / `0`).
+/// - `to_canonical_url()` **includes the display name** (`gdrive://root:Google%20Drive`).
 ///
-/// 登録キーは `gdrive://root` / `box://0` / `pcloud://d0` なので、どちらで照合しても ID ベースの
-/// サービスだけ静かに引けない（PR#1684 レビュー指摘）。ここでは記述子側の正規ルート
-/// （`root_vpath`）と**値で**突き合わせる——ツリーやタブが持つクラウドルートの
-/// `VirtualPath` は同じ `root_vpath` から作られるため、型ごとの文字列表現に依存せず一致する。
+/// The registered keys are `gdrive://root` / `box://0` / `pcloud://d0`, so matching with either
+/// silently fails to find only the ID-based services (PR#1684 review comment). Here it is matched
+/// **by value** against the canonical root on the descriptor side (`root_vpath`) — the
+/// `VirtualPath` of the cloud root held by the tree and tabs is made from the same `root_vpath`, so
+/// it matches without depending on the per-type string representation.
 ///
-/// セクション見出し（`root_vpath` を持たない疑似ルート）は `Physical` のパス文字列で引く。
+/// A section heading (a pseudo root without `root_vpath`) is looked up by the `Physical` path
+/// string.
 pub fn descriptor_for_vpath(vpath: &VirtualPath) -> Option<SchemeDescriptor> {
     scheme_descriptors()
         .into_iter()
@@ -411,36 +432,42 @@ pub fn descriptor_for_vpath(vpath: &VirtualPath) -> Option<SchemeDescriptor> {
         })
 }
 
-/// ルートパス文字列に対応する正規ルート VirtualPath を返す（クラウドのみ、該当なしは `None`）。
+/// Returns the canonical root VirtualPath for a root path string (cloud only; `None` if none
+/// applies).
 ///
-/// ログイン成功後のルートナビゲーション（`app_messages`）が、`GoogleDrive { segments: ... }`
-/// 等を手書き再構築せずここから引くための単一ソース（二重管理の解消, #777）。
+/// The single source for the root navigation after a successful sign-in (`app_messages`) to look up
+/// `GoogleDrive { segments: ... }` and the like from here without rebuilding them by hand
+/// (eliminating double management, #777).
 pub fn root_vpath_for(path: &str) -> Option<VirtualPath> {
     descriptor_for(path).and_then(|d| d.root_vpath).map(|f| f())
 }
 
-/// クラウド認証サービス種別に対応する統合記述子を返す（非クラウド・未登録は `None`）。
+/// Returns the unified descriptor for a cloud authentication service type (`None` for non-cloud and
+/// unregistered).
 ///
-/// OneDrive ルートは personal/business を含む合成ルートで `service_type: None` のため、
-/// `OneDrivePersonal` / `OneDriveBusiness` を渡しても引けない点に注意（表示ラベルが要る場合は
-/// [`service_display_label`] を使う）。ログイン成功後処理（`app_messages`）が `service_type`
-/// からルート VirtualPath や `id_based` を引くための入口（#779）。
+/// The OneDrive root is a synthetic root including personal/business with `service_type: None`, so
+/// note that passing `OneDrivePersonal` / `OneDriveBusiness` does not find it (use
+/// [`service_display_label`] when a display label is needed). The entrance for the post-sign-in
+/// processing (`app_messages`) to look up the root VirtualPath and `id_based` from `service_type`
+/// (#779).
 pub fn descriptor_for_service(service: ServiceType) -> Option<SchemeDescriptor> {
     scheme_descriptors()
         .into_iter()
         .find(|d| d.service_type == Some(service))
 }
 
-/// クラウド認証サービス種別に対応する統合記述子を、OneDrive Personal/Business を
-/// 合成 OneDrive ルート記述子へ**畳み込んで**返す（非クラウド・未登録は `None`）。
+/// Returns the unified descriptor for a cloud authentication service type, **folding** OneDrive
+/// Personal/Business into the synthetic OneDrive root descriptor (`None` for non-cloud and
+/// unregistered).
 ///
-/// [`descriptor_for_service`] は畳み込まない（OneDrivePersonal/Business は `None`）のに対し、
-/// 表示ラベル・ルート VirtualPath・アイコンは合成 OneDrive ルートへ集約したい。これら
-/// 「サービス種別で引く」ヘルパー（[`service_display_label`] / [`root_vpath_for_service`] /
-/// [`svg_res_id_for_service`]）は本畳み込み版を共有する（#780）。
+/// [`descriptor_for_service`] does not fold (OneDrivePersonal/Business are `None`), whereas the
+/// display label, root VirtualPath, and icon should be aggregated into the synthetic OneDrive root.
+/// These "look up by service type" helpers ([`service_display_label`] / [`root_vpath_for_service`]
+/// / [`svg_res_id_for_service`]) share this folding version (#780).
 fn descriptor_for_service_folded(service: ServiceType) -> Option<SchemeDescriptor> {
-    // OneDrive の 2 種別は合成ルート記述子へ正規化する（記述子側は service_type=None のため
-    // service_type 一致では引けない）。ルートパスで対応付ける。
+    // The two OneDrive kinds are normalized to the synthetic root descriptor (the descriptor side
+    // has service_type=None, so it cannot be found by matching service_type). They are matched by
+    // root path.
     let onedrive_root = matches!(
         service,
         ServiceType::OneDrivePersonal | ServiceType::OneDriveBusiness
@@ -452,55 +479,64 @@ fn descriptor_for_service_folded(service: ServiceType) -> Option<SchemeDescripto
     })
 }
 
-/// クラウド認証サービス種別が設定上有効か（#639。未登録の非クラウドは `false`）。
+/// Whether a cloud authentication service type is enabled in settings (#639. An unregistered
+/// non-cloud is `false`).
 ///
-/// OneDrive Personal/Business は合成 OneDrive ルート記述子の `onedrive_enabled` へ畳み込む
-/// （設定項目が OneDrive でひとまとめのため）。`build_cloud_children` が持っていた
-/// 「記述子の `enabled` を引く」判定を、`ServiceType` 起点でも使えるようにした入口（#1055）。
+/// OneDrive Personal/Business are folded into `onedrive_enabled` of the synthetic OneDrive root
+/// descriptor (because the setting is a single one for OneDrive). An entrance that makes the
+/// judgment of "look up the descriptor's `enabled`", which `build_cloud_children` held, usable from
+/// `ServiceType` as well (#1055).
 pub fn service_enabled(service: ServiceType, config: &AppConfig) -> bool {
     descriptor_for_service_folded(service)
         .and_then(|d| d.enabled)
         .is_some_and(|f| f(config))
 }
 
-/// クラウド認証サービス種別に対応する表示ラベル（統合テーブルの `display_name`）を返す。
+/// Returns the display label for a cloud authentication service type (`display_name` of the unified
+/// table).
 ///
-/// OneDrive Personal/Business は合成 OneDrive ルート記述子のラベルへ集約する。非クラウドは `None`。
-/// クラウド接続ダイアログの `service_name`（旧・バリアント個別 match）の単一置換先（#779）。
+/// OneDrive Personal/Business are aggregated into the label of the synthetic OneDrive root
+/// descriptor. `None` for non-cloud. The single replacement destination of `service_name` (formerly
+/// a per-variant match) of the cloud connection dialog (#779).
 pub fn service_display_label(service: ServiceType) -> Option<String> {
     descriptor_for_service_folded(service).map(|d| (d.display_name)())
 }
 
-/// クラウド認証サービス種別に対応する正規ルート VirtualPath を返す（非クラウドは `None`）。
+/// Returns the canonical root VirtualPath for a cloud authentication service type (`None` for
+/// non-cloud).
 ///
-/// OneDrive Personal/Business は合成 OneDrive ルート（`Physical(ONEDRIVE_ROOT_PATH)`）へ
-/// 畳み込む。ツリーの祖先疑似ルート展開（`tree_controller`）が各バリアント個別の手書き
-/// 再構築をやめてここから引くための単一ソース（#780）。
+/// OneDrive Personal/Business are folded into the synthetic OneDrive root
+/// (`Physical(ONEDRIVE_ROOT_PATH)`). The single source so that the ancestor pseudo-root expansion
+/// of the tree (`tree_controller`) stops hand-rebuilding each variant individually and looks it up
+/// from here (#780).
 pub fn root_vpath_for_service(service: ServiceType) -> Option<VirtualPath> {
     descriptor_for_service_folded(service)
         .and_then(|d| d.root_vpath)
         .map(|f| f())
 }
 
-/// クラウド認証サービス種別に対応するツリー/タブアイコンの SVG リソース ID を返す
-/// （非クラウドは `None`）。
+/// Returns the SVG resource ID of the tree / tab icon for a cloud authentication service type
+/// (`None` for non-cloud).
 ///
-/// OneDrive Personal/Business は合成 OneDrive ルートのアイコンへ畳み込む。
-/// `icon_helper::get_tab_icon` のクラウド別ハードコード（107/108/109/111/112）の置換先（#780）。
+/// OneDrive Personal/Business are folded into the icon of the synthetic OneDrive root. The
+/// replacement destination of the per-cloud hardcoding (107/108/109/111/112) of
+/// `icon_helper::get_tab_icon` (#780).
 pub fn svg_res_id_for_service(service: ServiceType) -> Option<u16> {
     descriptor_for_service_folded(service).and_then(|d| d.svg_res_id)
 }
 
-// ─── セクション射影ビュー（旧 `SectionSpec`。呼び出し側無変更）────────────────
+// --- Section projection view (formerly `SectionSpec`. Callers untouched) ----------------
 
-/// セクション疑似ルート 1 件の定義（統合テーブルからの射影ビュー）。
+/// The definition of one section pseudo root (a projection view from the unified table).
 pub struct SectionSpec {
-    /// 自ルートの疑似パス（"drives://" 等）。判定・生成の照合キー。
+    /// The pseudo path of its own root ("drives://" etc.). The matching key for judgment and
+    /// creation.
     pub root_path: &'static str,
-    /// 見出しのローカライズ表示名（ツリー見出し・タブ名・履歴表示の単一ソース）。
+    /// The localized display name of the heading (the single source for tree headings, tab names,
+    /// and history display).
     pub display_name: fn() -> String,
-    /// 疑似 FS を構築する。構成（ドライブ/有効サービス/ピン）は随時変わり得るため、
-    /// 解決のたびに毎回構築する。
+    /// Builds the pseudo FS. The composition (drives / enabled services / pins) can change from
+    /// time to time, so it is built every time at resolution.
     pub make_fs: MakeSectionFs,
 }
 
@@ -517,7 +553,8 @@ impl SectionSpec {
     }
 }
 
-/// セクション見出しの定義列（統合テーブルの Section エントリを表示順のまま射影）。
+/// The definition sequence of section headings (the Section entries of the unified table projected
+/// in display order).
 pub fn section_specs() -> Vec<SectionSpec> {
     scheme_descriptors()
         .iter()
@@ -525,7 +562,7 @@ pub fn section_specs() -> Vec<SectionSpec> {
         .collect()
 }
 
-/// パス文字列に対応するセクション定義を返す（該当なしは `None`）。
+/// Returns the section definition for a path string (`None` if none applies).
 pub fn section_spec_for(path: &str) -> Option<SectionSpec> {
     scheme_descriptors()
         .iter()
@@ -533,26 +570,28 @@ pub fn section_spec_for(path: &str) -> Option<SectionSpec> {
         .find_map(SectionSpec::from_descriptor)
 }
 
-/// パス文字列がいずれかのセクション見出しか。
+/// Whether a path string is one of the section headings.
 pub fn is_section_root(path: &str) -> bool {
     scheme_descriptors()
         .iter()
         .any(|d| d.is_section && d.root_path == path)
 }
 
-/// 見出しやシェル名前空間ではない「実体のある場所」か。
+/// Whether it is a "place with substance" that is neither a heading nor a shell namespace.
 ///
-/// ツリーの**セクション見出し**（`pinned://` / `drives://` / `cloud://` / `wsl://` 等）は、それ自体が
-/// 表示のための合成ノードで、覚えておく価値のある置き場所ではない。シェル名前空間
-/// （ごみ箱等）はパスとして持ち回れない。この 2 種を除いた場所かを判定する。
+/// The tree's **section headings** (`pinned://` / `drives://` / `cloud://` / `wsl://` etc.) are
+/// themselves synthetic nodes for display and not a place worth remembering. A shell namespace
+/// (Recycle Bin etc.) cannot be carried around as a path. This judges whether a place is one other
+/// than these two kinds.
 ///
-/// ピン留めの可否（#657）とジャンプリスト掲載の可否（#799）は**同じ集合**でなければならない。
-/// ピン留めできた場所がジャンプリストに出ない（あるいはその逆）と説明が付かないため、判定を
-/// ここへ 1 本化する。セクションの判定は統合テーブル（[`is_section_root`]）に委ねるので、
-/// セクションが増えてもここは変更不要（#658 では個別列挙のままだった `wsl://` が実際にすり抜けた）。
+/// Whether it can be pinned (#657) and whether it can be listed in the jump list (#799) must be
+/// **the same set**. A place that could be pinned but does not appear in the jump list (or the
+/// reverse) cannot be explained, so the judgment is unified here. The judgment of sections is left
+/// to the unified table ([`is_section_root`]), so nothing needs to change here when sections are
+/// added (in #658, `wsl://`, which was still enumerated individually, actually slipped through).
 ///
-/// 除外対象は**見出しそのもの**だけで、その配下の実体（ドライブ `C:\`・WSL の
-/// `\\wsl.localhost\Ubuntu` 等）は通常どおり対象になる。
+/// The exclusion applies only to **the heading itself**, and the entities under it (drive `C:\`,
+/// WSL `\\wsl.localhost\Ubuntu`, etc.) are targets as usual.
 pub fn is_real_location(vpath: &crate::domain::virtual_path::VirtualPath) -> bool {
     use crate::domain::virtual_path::VirtualPath;
     if vpath.is_shell() {
@@ -561,23 +600,25 @@ pub fn is_real_location(vpath: &crate::domain::virtual_path::VirtualPath) -> boo
     !matches!(vpath, VirtualPath::Physical(p) if is_section_root(&p.to_string_lossy()))
 }
 
-// ─── クラウド射影ビュー（旧 `CloudServiceSpec`。呼び出し側無変更）──────────────
+// --- Cloud projection view (formerly `CloudServiceSpec`. Callers untouched) ----------------
 
-/// クラウドサービス 1 件の定義（統合テーブルからの射影ビュー、#656）。
+/// The definition of one cloud service (a projection view from the unified table, #656).
 ///
-/// ツリーのクラウドセクション子（`build_tree_roots`）・`cloud://` の合成リスティング・
-/// 一覧アイコン適用が、ラベル/ルートパス/SVG/有効判定/ルート VirtualPath を
-/// この単一ソースから引く（サービス追加・変更は統合テーブル 1 箇所で完結する）。
+/// The cloud section children of the tree (`build_tree_roots`), the synthetic listing of
+/// `cloud://`, and the application of list icons look up the label / root path / SVG / enabled
+/// judgment / root VirtualPath from this single source (adding or changing a service is completed
+/// in one place of the unified table).
 pub struct CloudServiceSpec {
-    /// ローカライズ済み表示ラベル。
+    /// The localized display label.
     pub label: fn() -> String,
-    /// ルートロケーション文字列（`FileItem.path` に載せる形）。
+    /// The root location string (the form carried in `FileItem.path`).
     pub root_path: &'static str,
-    /// ツリー/一覧アイコンの SVG リソース ID（resources.rc）。
+    /// The SVG resource ID of the tree / list icon (resources.rc).
     pub svg_res_id: u16,
-    /// ルート VirtualPath（表示名付きセグメント等、`from_string` に頼らない正規形）。
+    /// The root VirtualPath (a canonical form that does not rely on `from_string`, such as a
+    /// segment with a display name).
     pub root_vpath: fn() -> VirtualPath,
-    /// 設定上有効か（#639。未設定は無効）。
+    /// Whether it is enabled in settings (#639. Unset is disabled).
     pub enabled: fn(&AppConfig) -> bool,
 }
 
@@ -600,8 +641,8 @@ impl CloudServiceSpec {
     }
 }
 
-/// 表示順（SharePoint→OneDrive→Google Drive→Dropbox→Box）のクラウド定義列
-/// （統合テーブルの Cloud エントリを射影）。
+/// The cloud definition sequence in display order (SharePoint -> OneDrive -> Google Drive ->
+/// Dropbox -> Box) (the Cloud entries of the unified table projected).
 pub fn cloud_services() -> Vec<CloudServiceSpec> {
     scheme_descriptors()
         .iter()
@@ -609,8 +650,8 @@ pub fn cloud_services() -> Vec<CloudServiceSpec> {
         .collect()
 }
 
-/// `cloud://` 一覧の項目パス → サービス SVG リソース ID（該当なしは `None`）。
-/// これらのルートパスは `cloud://` の合成リスティングにのみ項目として現れる。
+/// The item path of the `cloud://` list -> service SVG resource ID (`None` if none applies).
+/// These root paths appear as items only in the synthetic listing of `cloud://`.
 pub fn service_svg_id(path: &str) -> Option<u16> {
     cloud_services()
         .iter()
@@ -618,12 +659,12 @@ pub fn service_svg_id(path: &str) -> Option<u16> {
         .map(|s| s.svg_res_id)
 }
 
-/// 「クラウドドライブ」セクション（`cloud://`）直下の項目を構築する（#656 / #664）。
+/// Builds the items directly under the "Cloud Drives" section (`cloud://`) (#656 / #664).
 ///
-/// 設定で有効なクラウドサービスのルートを [`cloud_services`] の定義順（#639、
-/// 未設定は無効扱い）で列挙する。統合疑似 FS
-/// [`SectionRootFileSystem`](crate::infrastructure::section_root_filesystem) へ
-/// クロージャで注入される。
+/// Enumerates the roots of the cloud services enabled in settings in the definition order of
+/// [`cloud_services`] (#639; unset is treated as disabled). The unified pseudo FS
+/// [`SectionRootFileSystem`](crate::infrastructure::section_root_filesystem) receives it as an
+/// injected closure.
 pub fn build_cloud_children(config_store: &Option<Arc<dyn ConfigStore>>) -> Vec<FileItem> {
     let config = config_store
         .as_ref()
@@ -651,22 +692,23 @@ mod tests {
     use super::*;
     use crate::domain::config::{BoxConfig, OneDriveConfig, PCloudConfig, SharePointConfig};
 
-    /// `VirtualPath` からの引き当ては**全サービスで**成立すること（#1675 / PR#1684 レビュー）。
+    /// Lookup from a `VirtualPath` must succeed **for all services** (#1675 / PR#1684 review).
     ///
-    /// ID ベース（Google Drive / Box）を**パス文字列へ落として引くと外れる**ことも同時に
-    /// 固定する。外れ方が「その 2 つだけ静かに引けない」なので、URL 形のサービスだけで
-    /// 測っていると通り抜ける——実際 #1675 の初版がその形で、クラウド見出しのうち
-    /// Google Drive と Box だけロケール切替に追随しなかった。
+    /// It also pins down at the same time that ID-based (Google Drive / Box) **fails to be found
+    /// when turned into a path string**. Since the way it fails is "only those two silently fail to
+    /// be found", measuring with only URL-form services lets it pass — in fact the first version of
+    /// #1675 was exactly that, and among the cloud headings only Google Drive and Box did not
+    /// follow the locale switch.
     #[test]
     fn descriptor_for_vpath_matches_every_root_including_id_based_ones() {
         for d in scheme_descriptors() {
             let Some(make) = d.root_vpath else {
-                // セクション見出しは疑似ルートのパスそのもの。
+                // A section heading is the path of the pseudo root itself.
                 let vpath = VirtualPath::Physical(PathBuf::from(d.root_path));
                 assert_eq!(
                     descriptor_for_vpath(&vpath).map(|f| f.root_path),
                     Some(d.root_path),
-                    "セクション見出し {} を引けない",
+                    "cannot look up section heading {}",
                     d.root_path
                 );
                 continue;
@@ -675,27 +717,28 @@ mod tests {
             assert_eq!(
                 descriptor_for_vpath(&vpath).map(|f| f.root_path),
                 Some(d.root_path),
-                "{} を正規ルートから引けない",
+                "cannot look up {} from the canonical root",
                 d.root_path
             );
             if d.id_based {
                 assert_ne!(
                     vpath.to_path_buf().to_string_lossy(),
                     d.root_path,
-                    "{} は to_path_buf() では末尾 ID に潰れるはず（前提が変わったらこの関数の存在意義を見直す）",
+                    "{} should collapse to the trailing ID with to_path_buf() (if the premise changes, reconsider the reason this function exists)",
                     d.root_path
                 );
                 assert_ne!(
                     vpath.to_canonical_url(),
                     d.root_path,
-                    "{} は to_canonical_url() では表示名を含むはず（同上）",
+                    "{} should include the display name with to_canonical_url() (same as above)",
                     d.root_path
                 );
             }
         }
     }
 
-    /// レジストリに載っていないパスは `None`（見出しでないノードを訳し直さないため）。
+    /// A path not on the registry is `None` (so that a node that is not a heading is not
+    /// re-translated).
     #[test]
     fn descriptor_for_vpath_ignores_ordinary_locations() {
         assert!(descriptor_for_vpath(&VirtualPath::from_string(r"C:\Users")).is_none());
@@ -707,7 +750,7 @@ mod tests {
         );
     }
 
-    // ─── セクション射影 ─────────────────────────────────────────────────
+    // --- Section projection -------------------------------------------------
 
     #[test]
     fn test_lookup_matches_known_section_roots() {
@@ -720,7 +763,7 @@ mod tests {
         assert!(is_section_root("sync://"));
         assert!(!is_section_root("C:\\"));
         assert!(!is_section_root("gdrive://root"));
-        // WSL の実体は UNC パスで、セクション見出しではない。
+        // The real WSL is a UNC path and not a section heading.
         assert!(!is_section_root("\\\\wsl.localhost\\Ubuntu"));
     }
 
@@ -732,8 +775,9 @@ mod tests {
         assert!(section_spec_for("C:\\").is_none());
     }
 
-    /// セクション見出しは表示順（ピン留め→タグ→ドライブ→クラウドドライブ→同期フォルダー→WSL→デバイス）で射影される。
-    /// 件数だけを見ていると、追加したセクションが末尾以外へ紛れ込んでも気づけない。
+    /// Section headings are projected in display order (Pinned -> Tags -> Drives -> Cloud Drives ->
+    /// Synced folders -> WSL -> Devices). Looking only at the count would not notice an added
+    /// section slipping in somewhere other than the end.
     #[test]
     fn test_section_specs_are_in_display_order() {
         let roots: Vec<_> = section_specs().iter().map(|s| s.root_path).collect();
@@ -752,7 +796,7 @@ mod tests {
         );
     }
 
-    // ─── クラウド射影 ───────────────────────────────────────────────────
+    // --- Cloud projection -------------------------------------------------
 
     #[test]
     fn test_cloud_services_are_six_in_order() {
@@ -776,7 +820,7 @@ mod tests {
         assert_eq!(service_svg_id("box://0"), Some(112));
         assert_eq!(service_svg_id("pcloud://d0"), Some(118));
         assert_eq!(service_svg_id("C:\\"), None);
-        // セクションルートはクラウドサービスではないため None。
+        // A section root is not a cloud service, so None.
         assert_eq!(service_svg_id("cloud://"), None);
     }
 
@@ -821,7 +865,8 @@ mod tests {
         assert_eq!(paths(&items), vec!["sharepoint-root://", "box://0"]);
     }
 
-    /// `[pcloud] enabled = true` にすると、クラウドセクションの末尾（定義順）に並ぶ。
+    /// Setting `[pcloud] enabled = true` places it at the end of the cloud section (definition
+    /// order).
     #[test]
     fn test_build_cloud_children_lists_pcloud_when_enabled() {
         let config = AppConfig {
@@ -858,7 +903,8 @@ mod tests {
         assert!(build_cloud_children(&store).is_empty());
     }
 
-    /// `ServiceType` 起点の有効判定（#1055）。未設定は無効、非クラウドは常に無効。
+    /// The enabled judgment starting from `ServiceType` (#1055). Unset is disabled, and non-cloud
+    /// is always disabled.
     #[test]
     fn test_service_enabled_reads_descriptor_flag() {
         let config = AppConfig {
@@ -870,15 +916,16 @@ mod tests {
         };
         assert!(service_enabled(ServiceType::SharePoint, &config));
         assert!(!service_enabled(ServiceType::Dropbox, &config));
-        // 未設定（既定）は無効扱い。
+        // Unset (default) is treated as disabled.
         assert!(!service_enabled(
             ServiceType::SharePoint,
             &AppConfig::default()
         ));
     }
 
-    /// OneDrive Personal/Business は合成 OneDrive ルートの `onedrive_enabled` へ畳み込む。
-    /// 記述子側は `service_type: None` なので、畳み込まないと常に無効になってしまう。
+    /// OneDrive Personal/Business are folded into `onedrive_enabled` of the synthetic OneDrive
+    /// root. The descriptor side has `service_type: None`, so without folding it would always be
+    /// disabled.
     #[test]
     fn test_service_enabled_folds_onedrive_variants() {
         let config = AppConfig {
@@ -896,12 +943,12 @@ mod tests {
         ));
     }
 
-    // ─── 統合テーブル・ケイパビリティ ───────────────────────────────────
+    // --- Unified table / capabilities -------------------------------------
 
     #[test]
     fn test_descriptor_capabilities_are_consistent() {
         for d in scheme_descriptors() {
-            // kind とケイパビリティフラグが整合する。
+            // kind and the capability flags are consistent.
             assert_eq!(
                 d.is_section,
                 d.kind == SchemeKind::Section,
@@ -928,7 +975,7 @@ mod tests {
 
     #[test]
     fn test_descriptor_for_service_maps_single_service_clouds() {
-        // service_type を持つ 5 サービスは 1:1 で記述子へ引ける。
+        // The 5 services with a service_type can be looked up 1:1 to descriptors.
         assert_eq!(
             descriptor_for_service(ServiceType::GoogleDrive)
                 .expect("gdrive registered")
@@ -959,18 +1006,21 @@ mod tests {
                 .root_path,
             "sharepoint-root://"
         );
-        // OneDrive ルートは合成（service_type=None）のため service_type からは引けない。
+        // The OneDrive root is synthetic (service_type=None), so it cannot be looked up from
+        // service_type.
         assert!(descriptor_for_service(ServiceType::OneDrivePersonal).is_none());
         assert!(descriptor_for_service(ServiceType::OneDriveBusiness).is_none());
     }
 
-    /// 表示名の単一ソースが `tree-*` ラベルであること。OneDrive personal/business は合成
-    /// OneDrive 記述子のラベルへ集約する。
+    /// The single source of display names is the `tree-*` labels. OneDrive personal/business are
+    /// aggregated into the label of the synthetic OneDrive descriptor.
     ///
-    /// どのキーから来ているかは [`i18n::resolved_like`] で見る（#1663）。`i18n::LOADER` は
-    /// プロセス全体で 1 つなので、キーを直書きしても `fl!` で期待値を作っても、実値と期待値を
-    /// 1 回ずつ引く形は `i18n::init` が完了する瞬間を跨いで稀に落ちる。`resolved_like` は
-    /// 期待値を産出の前後 2 回引くので、切り替えが挟まっても成立する。
+    /// Which key it comes from is checked with [`i18n::resolved_like`] (#1663). `i18n::LOADER` is
+    /// one for the whole process, so whether the key is written directly or the expected value is
+    /// made with `fl!`, a form that looks up the actual value and the expected value once each
+    /// occasionally fails across the moment `i18n::init` completes. `resolved_like` looks up the
+    /// expected value twice, before and after the production, so it holds even if a switch
+    /// intervenes.
     #[test]
     fn test_service_display_label_folds_onedrive() {
         for (service, key) in [
@@ -981,15 +1031,15 @@ mod tests {
             (ServiceType::OneDriveBusiness, "tree-onedrive"),
         ] {
             crate::infrastructure::i18n::resolved_like(key, || {
-                service_display_label(service).expect("表示名が引けること")
+                service_display_label(service).expect("the display name can be looked up")
             })
-            .unwrap_or_else(|e| panic!("{service:?} の表示名: {e}"));
+            .unwrap_or_else(|e| panic!("display name of {service:?}: {e}"));
         }
     }
 
-    /// 認証待機ダイアログのタイトル・説明はこのラベルで組み立てる（#1515）。`None` を返す
-    /// バリアントがあるとロケール非依存の `brand_name` フォールバックへ落ちるので、全
-    /// `ServiceType` が引けることを担保する。
+    /// The title and description of the authentication wait dialog are built from this label
+    /// (#1515). If there is a variant that returns `None`, it falls back to the locale-independent
+    /// `brand_name`, so this guarantees that all `ServiceType` can be looked up.
     #[test]
     fn test_service_display_label_covers_all_service_types() {
         let all = [
@@ -1002,8 +1052,8 @@ mod tests {
             ServiceType::PCloud,
         ];
         for service in all {
-            // バリアントを追加するとこの match が非網羅になりコンパイルが落ちる（`all` の
-            // 更新漏れを緑のまま通さないための番人）。
+            // Adding a variant makes this match non-exhaustive and compilation fails (a gatekeeper
+            // so that a forgotten update of `all` does not pass while staying green).
             match service {
                 ServiceType::SharePoint
                 | ServiceType::OneDriveBusiness
@@ -1016,7 +1066,7 @@ mod tests {
             let label = service_display_label(service);
             assert!(
                 label.as_deref().is_some_and(|l| !l.is_empty()),
-                "{service:?}: 表示ラベルを引けない: {label:?}"
+                "{service:?}: cannot look up the display label: {label:?}"
             );
         }
     }
@@ -1034,7 +1084,7 @@ mod tests {
     #[test]
     fn test_root_vpath_for_service_folds_onedrive() {
         use crate::infrastructure::onedrive_root_filesystem::ONEDRIVE_ROOT_PATH;
-        // service_type を持つクラウドは 1:1 でルート VirtualPath を引ける。
+        // A cloud with a service_type can look up its root VirtualPath 1:1.
         assert_eq!(
             root_vpath_for_service(ServiceType::GoogleDrive),
             Some(VirtualPath::GoogleDrive {
@@ -1053,7 +1103,7 @@ mod tests {
                 segments: vec![("d0".into(), "pCloud".into())],
             })
         );
-        // OneDrive Personal/Business は合成 OneDrive ルート（Physical）へ畳み込む。
+        // OneDrive Personal/Business are folded into the synthetic OneDrive root (Physical).
         let onedrive_root = Some(VirtualPath::Physical(PathBuf::from(ONEDRIVE_ROOT_PATH)));
         assert_eq!(
             root_vpath_for_service(ServiceType::OneDrivePersonal),
@@ -1071,7 +1121,7 @@ mod tests {
         assert_eq!(svg_res_id_for_service(ServiceType::GoogleDrive), Some(109));
         assert_eq!(svg_res_id_for_service(ServiceType::Box), Some(112));
         assert_eq!(svg_res_id_for_service(ServiceType::PCloud), Some(118));
-        // OneDrive Personal/Business は合成 OneDrive ルートのアイコン（108）へ畳み込む。
+        // OneDrive Personal/Business are folded into the icon (108) of the synthetic OneDrive root.
         assert_eq!(
             svg_res_id_for_service(ServiceType::OneDrivePersonal),
             Some(108)
@@ -1082,15 +1132,16 @@ mod tests {
         );
     }
 
-    /// **登録済みの全セクション見出し**が「実体のある場所」から外れること。個別列挙のままだと
-    /// セクション追加時に取りこぼす（#658 で `wsl://` を足したときに実際にすり抜けた）。
+    /// **All registered section headings** drop out of "places with substance". If enumerated
+    /// individually, they would be missed when a section is added (it actually slipped through when
+    /// `wsl://` was added in #658).
     #[test]
     fn section_roots_are_not_real_locations() {
         use crate::domain::virtual_path::VirtualPath;
         use std::path::PathBuf;
 
         let sections = section_specs();
-        assert!(!sections.is_empty(), "セクションが 1 つも登録されていない");
+        assert!(!sections.is_empty(), "no section is registered at all");
         for spec in sections {
             assert!(
                 !is_real_location(&VirtualPath::Physical(PathBuf::from(spec.root_path))),
@@ -1098,17 +1149,19 @@ mod tests {
                 spec.root_path
             );
         }
-        // シェル名前空間（ごみ箱等）も対象外。
+        // Shell namespaces (Recycle Bin etc.) are also excluded.
         assert!(!is_real_location(&VirtualPath::Shell(
             "::{645FF040-5081-101B-9F08-00AA002F954E}".to_string()
         )));
     }
 
-    /// **レジストリが実際に構築する**セクション疑似 FS が、自ルート以外を弾くこと（#660 / #708）。
+    /// The section pseudo FS that **the registry actually builds** rejects anything other than its
+    /// own root (#660 / #708).
     ///
-    /// ガード本体（`SectionRootFileSystem`）側のテストは `root_path` を自前で渡して組み立てる
-    /// ため、ここ（`make_fs`）で別セクションの定数を渡す取り違えが起きても捕まらない。管轄が
-    /// 記述子の `root_path` と一致していることは、配線ごと組み立てて初めて検査できる。
+    /// The tests on the guard itself (`SectionRootFileSystem`) assemble it by passing `root_path`
+    /// themselves, so even if a mix-up occurs here (`make_fs`) by passing another section's
+    /// constant, it would not be caught. That the jurisdiction matches the descriptor's `root_path`
+    /// can be checked only by assembling it with the wiring included.
     #[test]
     fn test_section_make_fs_guards_non_root_paths() {
         use crate::domain::file_system::collect_directory;
@@ -1122,14 +1175,19 @@ mod tests {
             .into_iter()
             .filter(|d| d.kind == SchemeKind::Section)
             .collect();
-        assert_eq!(sections.len(), 8, "セクションの増減時はガード対象も見直す");
+        assert_eq!(
+            sections.len(),
+            8,
+            "when sections increase or decrease, review the guard targets too"
+        );
 
         for d in &sections {
-            let make_fs = d.make_fs.expect("セクションは make_fs を持つ");
+            let make_fs = d.make_fs.expect("a section has make_fs");
             let fs = make_fs(&local_fs, &cloud_fs);
             let root = d.root_path;
 
-            // 自ルートは本 FS の管轄（子の中身は依存の投入状況次第なので件数は問わない）。
+            // Its own root is within the jurisdiction of this FS (the contents of the children
+            // depend on how dependencies were injected, so the count does not matter).
             assert!(
                 collect_directory(fs.as_ref(), Path::new(root)).is_ok(),
                 "root={root}"
@@ -1137,19 +1195,21 @@ mod tests {
             assert!(fs.exists(Path::new(root)), "root={root}");
             assert!(fs.get_item(Path::new(root)).is_ok(), "root={root}");
 
-            // 実体パス・自ルートの接頭辞つき・他セクションの見出しは、列挙／存在判定／
-            // get_item のいずれも弾く（辿らせると無限再帰になる）。
+            // A real path, one with the prefix of its own root, and the heading of another section
+            // are rejected by all of enumeration / existence check / get_item (following them would
+            // recurse infinitely).
             let mut non_roots = vec![
                 "C:\\".to_string(),
                 r"\\wsl.localhost\Ubuntu".to_string(),
                 "gdrive://root".to_string(),
-                // 「デバイス」見出しの配下は `wpd://` という別の接続型 FS（#1401）。
+                // Under the "Devices" heading is `wpd://`, a separate connection FS (#1401).
                 "wpd://dev/".to_string(),
                 format!("{root}sub"),
             ];
-            // 「タグ」見出しの配下は `tag://{id}` という**別の合成ビュー**（#1318）。見出しの
-            // 疑似 FS がこれを引き受けると、集約の中身を見出しの一覧として返してしまう。
-            // 他の見出しにとっても管轄外なので、全セクションで同じ検査を回す。
+            // Under the "Tags" heading is `tag://{id}`, **another synthetic view** (#1318). If the
+            // heading's pseudo FS took it on, it would return the contents of the aggregation as
+            // the heading's list. It is outside the jurisdiction of the other headings too, so the
+            // same check is run for all sections.
             non_roots.push(format!("{TAG_ROOT_PATH}t1"));
             non_roots.extend(
                 sections
@@ -1171,7 +1231,8 @@ mod tests {
         }
     }
 
-    /// 見出し配下の**実体**は対象になる（除外はセクション見出しそのものに限る）。
+    /// The **entities** under a heading are targets (the exclusion is limited to the section
+    /// headings themselves).
     #[test]
     fn real_locations_under_sections_are_real_locations() {
         use crate::domain::virtual_path::VirtualPath;

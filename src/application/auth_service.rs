@@ -5,8 +5,9 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 pub struct AuthService {
     provider: Arc<dyn AuthTokenProvider>,
     storage: Arc<dyn TokenStorage>,
-    /// 認証設定。Bring-your-own credentials（Google Drive）の登録を再起動なしで反映するため、
-    /// 内部可変にして実行中に差し替え可能とする。
+    /// Authentication settings. To reflect the registration of Bring-your-own credentials (Google
+    /// Drive) without a restart, they are made interiorly mutable so they can be swapped while
+    /// running.
     config: RwLock<AuthConfig>,
     current_token: Mutex<Option<AuthToken>>,
 }
@@ -31,7 +32,7 @@ impl AuthService {
             .map_err(|_| AppError::InternalError("Mutex poisoned".into()))
     }
 
-    /// 現在の認証設定のスナップショットを返す（プロバイダー呼び出し用）。
+    /// Returns a snapshot of the current authentication settings (for provider calls).
     fn config_snapshot(&self) -> AuthConfig {
         self.config
             .read()
@@ -39,21 +40,22 @@ impl AuthService {
             .clone()
     }
 
-    /// 認証設定を差し替える（資格情報の再登録を実行中に反映する）。
+    /// Swaps the authentication settings (reflects re-registration of credentials while running).
     pub fn update_config(&self, config: AuthConfig) {
         *self.config.write().unwrap_or_else(|e| e.into_inner()) = config;
     }
 
-    /// 現在の資格情報 `(client_id, client_secret)` を返す。
+    /// Returns the current credentials `(client_id, client_secret)`.
     ///
-    /// 設定ダイアログでの credentials 変更を検知し、変更時に旧トークン/セッションを
-    /// 破棄する判定に用いる（保存トークンは旧 OAuth client に紐づくため）。
+    /// Used for the judgment that detects a credentials change in the settings dialog and, on
+    /// change, discards the old token / session (because the saved token is tied to the old OAuth
+    /// client).
     pub fn current_credentials(&self) -> (String, Option<String>) {
         let config = self.config.read().unwrap_or_else(|e| e.into_inner());
         (config.client_id.clone(), config.client_secret.clone())
     }
 
-    /// 対話的ログインに必要な資格情報が揃っているか。
+    /// Whether the credentials required for interactive sign-in are in place.
     pub fn credentials_ready(&self) -> bool {
         self.config
             .read()
@@ -61,13 +63,14 @@ impl AuthService {
             .is_ready()
     }
 
-    /// 対話的ログイン
+    /// Interactive sign-in
     pub fn start_login(&self, parent: Option<isize>) -> Result<AuthToken, AppError> {
         let config = self.config_snapshot();
         if !config.is_ready() {
             let service = match config.service_type {
                 crate::domain::auth::ServiceType::GoogleDrive => "Google Drive",
-                // 文言の振り分け（`AppError::message_key`）が brand_name と比べるので同じ値から作る。
+                // The message dispatch (`AppError::message_key`) compares with brand_name, so build
+                // it from the same value.
                 crate::domain::auth::ServiceType::Dropbox => {
                     crate::domain::auth::ServiceType::Dropbox.brand_name()
                 }
@@ -86,7 +89,7 @@ impl AuthService {
         Ok(cloned)
     }
 
-    /// ログアウト
+    /// Sign out
     pub fn logout(&self) -> Result<(), AppError> {
         *self.lock_token()? = None;
         self.storage.clear()
@@ -97,14 +100,14 @@ impl AuthService {
         Ok(guard.as_ref().is_some_and(|t| !t.is_expired()))
     }
 
-    /// 有効なアクセストークンを取得（必要に応じて自動リフレッシュ）
+    /// Gets a valid access token (automatically refreshing as needed)
     pub fn get_access_token(&self) -> Result<String, AppError> {
         let mut guard = self.lock_token()?;
         if let Some(ref token) = *guard {
             if !token.needs_refresh() {
                 return Ok(token.access_token.clone());
             }
-            // リフレッシュ試行
+            // Attempt a refresh
             if let Some(ref rt) = token.refresh_token {
                 match self.provider.refresh(&self.config_snapshot(), rt) {
                     Ok(new_token) => {
@@ -127,8 +130,8 @@ impl AuthService {
         )))
     }
 
-    /// サーバー側の 401 応答など、トークンが無効になった際に強制リフレッシュする。
-    /// `needs_refresh()` の結果に関わらず即座にリフレッシュを試みる。
+    /// Forces a refresh when the token has become invalid, such as on a 401 response from the
+    /// server. Attempts a refresh immediately regardless of the result of `needs_refresh()`.
     pub fn force_refresh(&self) -> Result<String, AppError> {
         let rt = {
             let guard = self.lock_token()?;
@@ -166,16 +169,16 @@ impl AuthService {
         }
     }
 
-    /// バックグラウンドでのトークンリフレッシュを試みる
-    /// リフレッシュが実行され成功した場合は Ok(true), 不要だった場合は Ok(false) を返す。
+    /// Attempts a token refresh in the background
+    /// Returns Ok(true) if a refresh ran and succeeded, and Ok(false) if it was not needed.
     pub fn try_background_refresh(&self) -> Result<bool, AppError> {
-        // 現在のトークンの状態確認フェーズ (ロック最小化)
+        // Phase of checking the current token state (minimizing the lock)
         let rt = {
             let guard = self.lock_token()?;
             match &*guard {
                 Some(token) => {
                     if !token.needs_refresh() {
-                        return Ok(false); // リフレッシュ不要
+                        return Ok(false); // No refresh needed
                     }
                     token.refresh_token.clone()
                 }
@@ -187,7 +190,7 @@ impl AuthService {
             }
         };
 
-        // リフレッシュ実行フェーズ (ロック非保持)
+        // Phase of running the refresh (the lock is not held)
         if let Some(refresh_token) = rt {
             match self
                 .provider
@@ -195,12 +198,12 @@ impl AuthService {
             {
                 Ok(new_token) => {
                     let _ = self.storage.save(&new_token);
-                    // 新しいトークンの書き込み
+                    // Write the new token
                     *self.lock_token()? = Some(new_token);
                     Ok(true)
                 }
                 Err(e) => {
-                    *self.lock_token()? = None; // 失敗時はセッション破棄
+                    *self.lock_token()? = None; // Discard the session on failure
                     Err(AppError::AuthenticationError(ErrorDetail::key_with(
                         "error-detail-background-refresh-failed",
                         vec![("message", e.to_string())],
@@ -214,14 +217,14 @@ impl AuthService {
         }
     }
 
-    /// 起動時のセッション復元
+    /// Session restoration at startup
     pub fn try_restore_session(&self) -> Result<bool, AppError> {
         if let Some(token) = self.storage.load()? {
             if !token.is_expired() {
                 *self.lock_token()? = Some(token);
                 return Ok(true);
             }
-            // 期限切れの場合はリフレッシュを試みる
+            // If expired, attempt a refresh
             if let Some(ref rt) = token.refresh_token {
                 match self.provider.refresh(&self.config_snapshot(), rt) {
                     Ok(new_token) => {
@@ -231,17 +234,16 @@ impl AuthService {
                     }
                     Err(e) => {
                         log::warn!(
-                            "セッション復元: リフレッシュ失敗 ({}). ストレージをクリアします。",
+                            "Session restore: refresh failed ({}). Clearing the storage.",
                             e
                         );
                         let _ = self.storage.clear();
                     }
                 }
             } else {
-                // refresh_token がない場合（offline_access スコープ不足など）は再ログイン必須
-                log::warn!(
-                    "セッション復元: refresh_token がありません。ストレージをクリアします。"
-                );
+                // Without a refresh_token (e.g. missing offline_access scope), signing in again is
+                // required
+                log::warn!("Session restore: there is no refresh_token. Clearing the storage.");
                 let _ = self.storage.clear();
             }
         }
@@ -255,8 +257,8 @@ impl AuthService {
             .and_then(|t| t.user_display_name.clone().or_else(|| t.user_email.clone())))
     }
 
-    /// Business ノード表示用の組織名を返す。
-    /// 優先順位: companyName → userPrincipalName のドメイン部分 → "Business"
+    /// Returns the organization name for displaying the Business node.
+    /// Priority: companyName -> the domain part of userPrincipalName -> "Business"
     pub fn get_organization_display(&self) -> Result<String, AppError> {
         let guard = self.lock_token()?;
         if let Some(token) = guard.as_ref() {
@@ -289,10 +291,10 @@ mod tests {
     use std::time::{Duration, SystemTime};
 
     // ──────────────────────────────────────────────────
-    // テスト用モック
+    // Test mocks
     // ──────────────────────────────────────────────────
 
-    /// ログインすると常に固定トークンを返すモックプロバイダー
+    /// A mock provider that always returns a fixed token when signed in
     struct MockProvider {
         token: AuthToken,
     }
@@ -330,7 +332,7 @@ mod tests {
         }
     }
 
-    /// インメモリのモックストレージ（ファイルを使わない）
+    /// An in-memory mock storage (does not use files)
     #[derive(Default)]
     struct MockStorage {
         stored: Mutex<Option<AuthToken>>,
@@ -372,7 +374,7 @@ mod tests {
     }
 
     // ──────────────────────────────────────────────────
-    // 単体テスト
+    // Unit tests
     // ──────────────────────────────────────────────────
 
     #[test]
@@ -389,9 +391,10 @@ mod tests {
         assert!(svc.is_authenticated().unwrap());
     }
 
-    /// app key を書いていない Dropbox は、provider へ渡す前に `CredentialsNotConfigured` で
-    /// 止まり、Dropbox 専用の文言へ振り分けられる（#2821）。ツリー・Omnibar の入口はここで止まる
-    /// （メニューは `handle_dropbox_login` の事前の門番で先に戻る。GD / Box と同じ形）。
+    /// Dropbox with no app key written stops at `CredentialsNotConfigured` before being passed to
+    /// the provider, and is dispatched to the Dropbox-specific message (#2821). The entrances of
+    /// the tree and the Omnibar stop here (the menu returns earlier at the advance gatekeeper of
+    /// `handle_dropbox_login`. Same shape as GD / Box).
     #[test]
     fn test_start_login_unconfigured_dropbox_returns_credentials_not_configured() {
         let svc = AuthService::new(
@@ -404,9 +407,9 @@ mod tests {
             Err(err @ AppError::CredentialsNotConfigured(_)) => assert_eq!(
                 err.message_key(),
                 "error-credentials-not-configured-dropbox",
-                "作る側の service 名が振り分けの基準とずれると共通の文言（client_secret を案内）へ落ちる"
+                "if the service name on the creating side drifts from the dispatch criterion, it falls to the common message (guiding to client_secret)"
             ),
-            other => panic!("未構成の Dropbox は CredentialsNotConfigured のはず: {other:?}"),
+            other => panic!("unconfigured Dropbox should be CredentialsNotConfigured: {other:?}"),
         }
         assert!(!svc.is_authenticated().unwrap());
     }
@@ -420,21 +423,24 @@ mod tests {
         assert!(!svc.is_authenticated().unwrap());
     }
 
-    /// **ログアウト後は、既に作られたクラウド FS からもサービスへ届かない**（#1593）。
+    /// **After sign-out, the service is unreachable even from a cloud FS that was already created**
+    /// (#1593).
     ///
-    /// クラウド FS には [`FileSystem::retire`](crate::domain::FileSystem::retire) を実装して
-    /// いない。実装しない根拠がこれで、資格情報を持つのは FS ではなく共有の `AuthService` の
-    /// 側だから——`logout()` がトークンを消せば、旧 `Arc` を掴んだままのタブや実行中ジョブも
-    /// **トークンを取り出す時点で**止まる。接続型 FS（資格情報がクライアント／プールの中に
-    /// ある）と扱いが違うのはこの一点なので、根拠のほうをテストで固定しておく。
+    /// Cloud FSs do not implement [`FileSystem::retire`](crate::domain::FileSystem::retire). This
+    /// is the reason it is not implemented: what holds the credentials is not the FS but the shared
+    /// `AuthService`, so once `logout()` erases the token, tabs and running jobs still holding the
+    /// old `Arc` also stop **at the moment they take out the token**. This single point is what
+    /// differs from the connection FSs (where the credentials are inside the client / pool), so the
+    /// reason is pinned by the test.
     ///
-    /// ここで見るのは `is_authenticated()` ではなくトークンの取り出し。認証状態の表示と、
-    /// 実際に要求へ載せる値の取得は別の関数で、後者が通ってしまうと通信できてしまう。
+    /// What is checked here is not `is_authenticated()` but taking out the token. Displaying the
+    /// authentication state and obtaining the value actually put on a request are separate
+    /// functions, and if the latter passes, communication is possible.
     #[test]
     fn cloud_logged_out_filesystem_cannot_reach_the_service() {
         let auth = Arc::new(make_service("token-sp", ServiceType::SharePoint));
         auth.start_login(None).unwrap();
-        // FS が握るのはこの `Arc`。ログアウト後もこのハンドル自体は生き続ける。
+        // What the FS holds is this `Arc`. The handle itself stays alive even after sign-out.
         let held_by_a_tab = auth.clone();
         assert!(held_by_a_tab.get_access_token().is_ok());
 
@@ -445,12 +451,12 @@ mod tests {
                 held_by_a_tab.get_access_token(),
                 Err(AppError::AuthenticationError(_))
             ),
-            "ログアウト後は旧ハンドルからトークンを取り出せてはいけない"
+            "after sign-out, the token must not be obtainable from the old handle"
         );
     }
 
     // ──────────────────────────────────────────────────
-    // 複数インスタンス共存テスト（Issue #50）
+    // Multiple coexisting instances test (Issue #50)
     // ──────────────────────────────────────────────────
 
     #[test]
@@ -458,16 +464,16 @@ mod tests {
         let sp_svc = make_service("token-sharepoint", ServiceType::SharePoint);
         let od_svc = make_service("token-onedrive", ServiceType::OneDriveBusiness);
 
-        // SharePoint のみログイン
+        // Sign in to SharePoint only
         sp_svc.start_login(None).unwrap();
 
         assert!(
             sp_svc.is_authenticated().unwrap(),
-            "SharePoint は認証済みであるべき"
+            "SharePoint should be authenticated"
         );
         assert!(
             !od_svc.is_authenticated().unwrap(),
-            "OneDrive は未認証のままであるべき"
+            "OneDrive should remain unauthenticated"
         );
     }
 
@@ -479,16 +485,16 @@ mod tests {
         sp_svc.start_login(None).unwrap();
         od_svc.start_login(None).unwrap();
 
-        // SharePoint のみログアウト
+        // Sign out of SharePoint only
         sp_svc.logout().unwrap();
 
         assert!(
             !sp_svc.is_authenticated().unwrap(),
-            "SharePoint はログアウト済みであるべき"
+            "SharePoint should be signed out"
         );
         assert!(
             od_svc.is_authenticated().unwrap(),
-            "OneDrive は認証済みのままであるべき"
+            "OneDrive should remain authenticated"
         );
     }
 
@@ -507,7 +513,7 @@ mod tests {
         assert_eq!(od_token, "token-onedrive");
         assert_ne!(
             sp_token, od_token,
-            "各インスタンスのトークンは独立しているべき"
+            "the token of each instance should be independent"
         );
     }
 
@@ -525,7 +531,7 @@ mod tests {
         assert_eq!(odb_svc.get_access_token().unwrap(), "token-odb");
         assert_eq!(odp_svc.get_access_token().unwrap(), "token-odp");
 
-        // OneDrive Business をログアウトしても他には影響しない
+        // Signing out of OneDrive Business does not affect the others
         odb_svc.logout().unwrap();
         assert!(sp_svc.is_authenticated().unwrap());
         assert!(!odb_svc.is_authenticated().unwrap());
@@ -533,12 +539,12 @@ mod tests {
     }
 
     // ──────────────────────────────────────────────────
-    // OneDrive Business / Personal 独立性テスト（Issue #73）
+    // OneDrive Business / Personal independence test (Issue #73)
     // ──────────────────────────────────────────────────
 
     #[test]
     fn test_onedrive_business_token_independent() {
-        // Business にログインしても Personal には影響しない
+        // Signing in to Business does not affect Personal
         let business_svc = make_service("odb-token", ServiceType::OneDriveBusiness);
         let personal_svc = make_service("odp-token", ServiceType::OneDrivePersonal);
 
@@ -546,22 +552,22 @@ mod tests {
 
         assert!(
             business_svc.is_authenticated().unwrap(),
-            "Business は認証済みであるべき"
+            "Business should be authenticated"
         );
         assert!(
             !personal_svc.is_authenticated().unwrap(),
-            "Personal は未認証のままであるべき"
+            "Personal should remain unauthenticated"
         );
         assert_eq!(business_svc.get_access_token().unwrap(), "odb-token");
         assert!(
             personal_svc.get_access_token().is_err(),
-            "Personal は未認証のためエラーが返るべき"
+            "Personal is unauthenticated, so an error should be returned"
         );
     }
 
     #[test]
     fn test_onedrive_personal_token_independent() {
-        // Personal にログインしても Business には影響しない
+        // Signing in to Personal does not affect Business
         let business_svc = make_service("odb-token", ServiceType::OneDriveBusiness);
         let personal_svc = make_service("odp-token", ServiceType::OneDrivePersonal);
 
@@ -569,22 +575,22 @@ mod tests {
 
         assert!(
             !business_svc.is_authenticated().unwrap(),
-            "Business は未認証のままであるべき"
+            "Business should remain unauthenticated"
         );
         assert!(
             personal_svc.is_authenticated().unwrap(),
-            "Personal は認証済みであるべき"
+            "Personal should be authenticated"
         );
         assert_eq!(personal_svc.get_access_token().unwrap(), "odp-token");
         assert!(
             business_svc.get_access_token().is_err(),
-            "Business は未認証のためエラーが返るべき"
+            "Business is unauthenticated, so an error should be returned"
         );
     }
 
     #[test]
     fn test_sharepoint_token_not_interfere_onedrive() {
-        // SharePoint にログインしても OneDrive 系には影響しない
+        // Signing in to SharePoint does not affect the OneDrive family
         let sp_svc = make_service("sp-token", ServiceType::SharePoint);
         let odb_svc = make_service("odb-token", ServiceType::OneDriveBusiness);
         let odp_svc = make_service("odp-token", ServiceType::OneDrivePersonal);
@@ -593,36 +599,37 @@ mod tests {
 
         assert!(
             sp_svc.is_authenticated().unwrap(),
-            "SharePoint は認証済みであるべき"
+            "SharePoint should be authenticated"
         );
         assert!(
             !odb_svc.is_authenticated().unwrap(),
-            "OneDrive Business は未認証のままであるべき"
+            "OneDrive Business should remain unauthenticated"
         );
         assert!(
             !odp_svc.is_authenticated().unwrap(),
-            "OneDrive Personal は未認証のままであるべき"
+            "OneDrive Personal should remain unauthenticated"
         );
     }
 
     // ──────────────────────────────────────────────────
-    // トークンリフレッシュテスト（Issue #73）
+    // Token refresh test (Issue #73)
     // ──────────────────────────────────────────────────
 
-    /// ログイン時にリフレッシュが必要な（有効期限が近い）トークンを返し、
-    /// リフレッシュ時には新しいトークンを返すプロバイダー
+    /// A provider that returns a token needing a refresh at sign-in (its expiry is near),
+    /// and returns a new token at refresh
     struct MockRefreshProvider {
         login_token: AuthToken,
         refreshed_token: AuthToken,
     }
 
     impl MockRefreshProvider {
-        /// near_expiry: true の場合は有効期限を 5分後に設定（リフレッシュマージン 10分 > 5分）
+        /// When near_expiry is true, the expiry is set to 5 minutes later (refresh margin 10
+        /// minutes > 5 minutes)
         fn new(login_at: &str, refresh_at: &str, near_expiry: bool) -> Self {
             let login_expiry = if near_expiry {
-                Some(SystemTime::now() + Duration::from_secs(300)) // 5分後（マージン内）
+                Some(SystemTime::now() + Duration::from_secs(300)) // 5 minutes later (within the margin)
             } else {
-                Some(SystemTime::now() + Duration::from_secs(3600)) // 1時間後
+                Some(SystemTime::now() + Duration::from_secs(3600)) // 1 hour later
             };
             Self {
                 login_token: AuthToken {
@@ -684,7 +691,7 @@ mod tests {
 
     #[test]
     fn test_token_refresh_business() {
-        // Business トークンが有効期限間近の場合、get_access_token() がリフレッシュを行う
+        // When the Business token is near expiry, get_access_token() performs the refresh
         let svc = make_service_with_refresh(
             "initial-odb",
             "refreshed-odb",
@@ -692,18 +699,18 @@ mod tests {
         );
         svc.start_login(None).unwrap();
 
-        // ログイン後のトークンはリフレッシュマージン内（5分後に期限切れ）
-        // get_access_token() はリフレッシュを試みて新しいトークンを返す
+        // The token after sign-in is within the refresh margin (expires in 5 minutes)
+        // get_access_token() attempts a refresh and returns the new token
         let token = svc.get_access_token().unwrap();
         assert_eq!(
             token, "refreshed-odb",
-            "Business トークンのリフレッシュ後に新しいトークンが返されるべき"
+            "after refreshing the Business token, the new token should be returned"
         );
     }
 
     #[test]
     fn test_token_refresh_personal() {
-        // Personal トークンが有効期限間近の場合、get_access_token() がリフレッシュを行う
+        // When the Personal token is near expiry, get_access_token() performs the refresh
         let svc = make_service_with_refresh(
             "initial-odp",
             "refreshed-odp",
@@ -714,43 +721,43 @@ mod tests {
         let token = svc.get_access_token().unwrap();
         assert_eq!(
             token, "refreshed-odp",
-            "Personal トークンのリフレッシュ後に新しいトークンが返されるべき"
+            "after refreshing the Personal token, the new token should be returned"
         );
     }
 
     #[test]
     fn test_is_authenticated_after_refresh() {
-        // try_background_refresh() 後に is_authenticated() が true を返す
+        // After try_background_refresh(), is_authenticated() returns true
         let svc = make_service_with_refresh("initial", "refreshed", ServiceType::OneDriveBusiness);
         svc.start_login(None).unwrap();
 
-        // リフレッシュ前も認証済み（ただしトークンはリフレッシュマージン内）
+        // It is authenticated before the refresh too (but the token is within the refresh margin)
         assert!(
             svc.is_authenticated().unwrap(),
-            "ログイン後は認証済みであるべき"
+            "it should be authenticated after sign-in"
         );
 
-        // バックグラウンドリフレッシュを実行
+        // Run the background refresh
         let refreshed = svc.try_background_refresh().unwrap();
-        assert!(refreshed, "リフレッシュが実行されるべき");
+        assert!(refreshed, "a refresh should be performed");
 
-        // リフレッシュ後も認証済みのまま
+        // It remains authenticated after the refresh
         assert!(
             svc.is_authenticated().unwrap(),
-            "リフレッシュ後も is_authenticated() が true を返すべき"
+            "is_authenticated() should return true even after the refresh"
         );
         assert_eq!(
             svc.get_access_token().unwrap(),
             "refreshed",
-            "リフレッシュ後は新しいトークンが返されるべき"
+            "a new token should be returned after the refresh"
         );
     }
 
     // ──────────────────────────────────────────────────
-    // get_access_token() / try_background_refresh() 詳細テスト（Issue #283）
+    // get_access_token() / try_background_refresh() detailed tests (Issue #283)
     // ──────────────────────────────────────────────────
 
-    /// refresh() 呼び出し回数を追跡するプロバイダー
+    /// A provider that tracks the number of refresh() calls
     struct MockCountingProvider {
         login_token: AuthToken,
         refreshed_token: AuthToken,
@@ -814,7 +821,7 @@ mod tests {
         }
     }
 
-    /// refresh_token が None のトークンを返すプロバイダー（5分後期限切れ）
+    /// A provider that returns a token whose refresh_token is None (expires in 5 minutes)
     struct MockNoRefreshTokenProvider;
 
     impl AuthTokenProvider for MockNoRefreshTokenProvider {
@@ -838,11 +845,11 @@ mod tests {
             _config: &AuthConfig,
             _refresh_token: &str,
         ) -> Result<AuthToken, AppError> {
-            unreachable!("refresh_token は None のため呼ばれてはいけない")
+            unreachable!("refresh_token is None, so this must not be called")
         }
     }
 
-    /// 最初の save() は成功し、2回目以降は失敗するストレージ
+    /// A storage whose first save() succeeds and whose second and later calls fail
     struct MockStorageFailsAfterFirst {
         save_count: Mutex<usize>,
         stored: Mutex<Option<AuthToken>>,
@@ -900,7 +907,7 @@ mod tests {
 
     #[test]
     fn test_get_access_token_valid_token_no_refresh_triggered() {
-        // 1時間後に期限切れ → needs_refresh()=false → refresh() は呼ばれない
+        // Expires in 1 hour -> needs_refresh()=false -> refresh() is not called
         let (svc, refresh_count) = make_counting_service("login-token", "refreshed-token", 3600, 0);
         svc.start_login(None).unwrap();
 
@@ -910,7 +917,7 @@ mod tests {
         assert_eq!(
             *refresh_count.lock().unwrap(),
             0,
-            "有効なトークンがある場合は refresh() が呼ばれてはいけない"
+            "refresh() must not be called when there is a valid token"
         );
     }
 
@@ -935,15 +942,15 @@ mod tests {
 
         assert!(
             matches!(result, Err(AppError::AuthenticationError(_))),
-            "refresh_token が None の場合は AuthenticationError が返るべき"
+            "AuthenticationError should be returned when refresh_token is None"
         );
     }
 
     #[test]
     fn test_get_access_token_concurrent_calls_no_double_refresh() {
-        // 5分後期限切れ（needs_refresh()=true）、refresh() に 50ms の遅延
-        // get_access_token() は Mutex を保持したままリフレッシュするため
-        // 後続スレッドはブロックされ、完了後は有効なトークンが返る → refresh() は 1 回のみ
+        // Expires in 5 minutes (needs_refresh()=true), refresh() has a 50ms delay
+        // get_access_token() refreshes while holding the Mutex, so subsequent threads are blocked
+        // and, after completion, get a valid token -> refresh() runs only once
         let (provider, refresh_count) =
             MockCountingProvider::new_with_count("login-token", "refreshed-token", 300, 50);
         let config = AuthConfig {
@@ -972,20 +979,20 @@ mod tests {
             assert_eq!(
                 result.as_ref().unwrap(),
                 "refreshed-token",
-                "全スレッドが新しいトークンを受け取るべき"
+                "all threads should receive the new token"
             );
         }
         assert_eq!(
             *refresh_count.lock().unwrap(),
             1,
-            "リフレッシュは 1 回だけ実行されるべき（二重リフレッシュなし）"
+            "the refresh should run only once (no double refresh)"
         );
     }
 
     #[test]
     fn test_get_access_token_storage_failure_still_updates_memory() {
-        // ストレージへの保存が失敗しても、メモリ上のトークンは更新される
-        // start_login() の 1 回目 save は成功し、get_access_token() 内の save は失敗する
+        // Even if saving to the storage fails, the in-memory token is updated
+        // The 1st save of start_login() succeeds, and the save inside get_access_token() fails
         let (provider, _) =
             MockCountingProvider::new_with_count("login-token", "refreshed-token", 300, 0);
         let config = AuthConfig {
@@ -1002,18 +1009,18 @@ mod tests {
         );
         svc.start_login(None).unwrap();
 
-        // storage.save() は失敗するが get_access_token() は新トークンを返す
+        // storage.save() fails but get_access_token() returns the new token
         let token = svc.get_access_token().unwrap();
         assert_eq!(
             token, "refreshed-token",
-            "ストレージ保存失敗でも新しいトークンが返るべき"
+            "the new token should be returned even if saving to the storage fails"
         );
 
-        // メモリ上のトークンが更新されているため、次の呼び出しも新トークンを返す
+        // The in-memory token is updated, so the next call also returns the new token
         let token2 = svc.get_access_token().unwrap();
         assert_eq!(
             token2, "refreshed-token",
-            "メモリ上のトークンが更新されているべき"
+            "the in-memory token should be updated"
         );
     }
 
@@ -1038,7 +1045,7 @@ mod tests {
 
         assert!(
             matches!(result, Err(AppError::AuthenticationError(_))),
-            "refresh_token が None の場合は AuthenticationError が返るべき"
+            "AuthenticationError should be returned when refresh_token is None"
         );
     }
 
@@ -1075,19 +1082,19 @@ mod tests {
 
         sp_svc.start_login(None).unwrap();
 
-        // SharePoint ストレージにのみ保存されている
+        // Saved only in the SharePoint storage
         assert!(
             sp_storage.load().unwrap().is_some(),
-            "SP ストレージに保存されているべき"
+            "it should be saved in the SP storage"
         );
         assert!(
             od_storage.load().unwrap().is_none(),
-            "OD ストレージは空のままであるべき"
+            "the OD storage should remain empty"
         );
 
         od_svc.start_login(None).unwrap();
 
-        // 両方のストレージに独立して保存されている
+        // Saved independently in both storages
         assert_eq!(sp_storage.load().unwrap().unwrap().access_token, "sp-token");
         assert_eq!(od_storage.load().unwrap().unwrap().access_token, "od-token");
     }

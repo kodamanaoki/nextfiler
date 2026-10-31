@@ -15,17 +15,18 @@ use crate::infrastructure::webdav_filesystem::WebDavConnections;
 use crate::infrastructure::wpd_filesystem::WpdDevices;
 use std::sync::Arc;
 
-/// パスの種別に応じて適切な `FileSystem` 実装を選択する。
-/// スキーム→FS の解決は登録制の [`SchemeProvider`] レジストリ（#691）へ委譲する。
-/// FileSystem の追加は provider 実装 1 つ + `build_scheme_providers` への登録で完結する。
+/// Selects the appropriate `FileSystem` implementation according to the kind of path. Resolution
+/// from scheme to FS is delegated to the registry of [`SchemeProvider`]s (#691). Adding a
+/// FileSystem is completed with one provider implementation + registration in
+/// `build_scheme_providers`.
 pub struct FileSystemRouter {
     local_fs: Arc<dyn FileSystem>,
-    /// テスト用インジェクション（`inject_*`）でスロットへ直接投入するために保持する。
+    /// Held so that test injection (`inject_*`) can fill the slots directly.
     #[cfg(test)]
     cloud_fs: Arc<CloudFileSystems>,
-    /// スキーム解決プロバイダー（先頭一致で評価）。
+    /// Scheme resolution providers (evaluated by first match).
     providers: Vec<Arc<dyn SchemeProvider>>,
-    /// ロケーションごとの解決口（#2138）。`location_resolver()` で取り出せる。
+    /// The per-location resolution port (#2138). It can be taken out with `location_resolver()`.
     location_resolver: Arc<dyn LocationFileSystemResolver>,
 }
 
@@ -76,15 +77,16 @@ impl FileSystemRouter {
         self.local_fs.clone()
     }
 
-    /// ロケーションごとの解決口（#652 / #1318 / #2138）。`Send + Sync` なので背景スレッドへ
-    /// 持ち出せる。現在地の文脈は持たない（[`resolve_initial`](Self::resolve_initial) と同じ）。
+    /// The per-location resolution port (#652 / #1318 / #2138). It is `Send + Sync`, so it can be
+    /// carried out to a background thread. It holds no current-location context (same as
+    /// [`resolve_initial`](Self::resolve_initial)).
     pub fn location_resolver(&self) -> Arc<dyn LocationFileSystemResolver> {
         self.location_resolver.clone()
     }
 
-    /// パスに対応する `FileSystem` 実装を返す。
-    /// 登録された [`SchemeProvider`] を **先頭一致**で評価する。アーカイブ FS の再利用判定の
-    /// ために `current_fs` と `current_path` を [`ResolveContext`] として渡す。
+    /// Returns the `FileSystem` implementation for a path. Evaluates the registered
+    /// [`SchemeProvider`]s by **first match**. For the reuse judgment of the archive FS,
+    /// `current_fs` and `current_path` are passed as a [`ResolveContext`].
     pub fn resolve(
         &self,
         path: &VirtualPath,
@@ -94,23 +96,27 @@ impl FileSystemRouter {
         self.resolve_in(path, Some((current_fs, current_path)))
     }
 
-    /// **現在地がまだ無い時点**（`Navigator` の生成）の解決（#1199）。
+    /// Resolution **at a time when there is no current location yet** (creation of a `Navigator`)
+    /// (#1199).
     ///
-    /// [`resolve`](Self::resolve) へ「解決対象そのもの」を現在地として渡してはいけない。
-    /// アーカイブは「現在地が同じアーカイブなら FS を作り直さない」再利用条件を持つため、
-    /// パスだけが一致して条件が成立し、まだそのアーカイブの FS ではない現在の FS
-    /// （生成時点は `local_fs`）がそのまま返る。結果、アーカイブを開始パスにしたタブは
-    /// ローカル FS でアーカイブ内を見に行き、必ず「アーカイブ内にパスが存在しません」になる。
+    /// Do not pass "the resolution target itself" as the current location to
+    /// [`resolve`](Self::resolve). An archive has the reuse condition "do not rebuild the FS if the
+    /// current location is the same archive", so only the path matches, the condition holds, and
+    /// the current FS, which is not yet the FS of that archive (at creation time, `local_fs`), is
+    /// returned as is. As a result, a tab whose start path is an archive goes to look inside the
+    /// archive with the local FS and always ends with `Path does not exist in the archive`
+    /// (`アーカイブ内にパスが存在しません`).
     pub fn resolve_initial(&self, path: &VirtualPath) -> Result<Arc<dyn FileSystem>, AppError> {
         self.resolve_in(path, None)
     }
 
-    /// `path` が指す項目が**実体としてアーカイブファイル**か（#1199）。
+    /// Whether the item `path` points to is **actually an archive file** (#1199).
     ///
-    /// argv / IPC のパスを [`VirtualPath::from_physical_resolving_archives`] で分解するとき、
-    /// 「この成分の先へアーカイブとして入ってよいか」を実体で確かめるために渡す述語。判定は
-    /// パスのスキームを持つ [`SchemeProvider`] へ委譲する（物理は `local_fs`、アーカイブ内は
-    /// 親アーカイブのエントリ種別）。
+    /// A predicate passed so that, when an argv / IPC path is decomposed with
+    /// [`VirtualPath::from_physical_resolving_archives`], whether "it is fine to enter beyond this
+    /// component as an archive" can be checked against the real thing. The judgment is delegated to
+    /// the [`SchemeProvider`] that owns the path's scheme (physical uses `local_fs`; inside an
+    /// archive uses the entry kind of the parent archive).
     pub fn is_archive_file(&self, path: &VirtualPath) -> bool {
         self.providers
             .iter()
@@ -118,22 +124,23 @@ impl FileSystemRouter {
             .is_some_and(|provider| provider.is_archive_file(path))
     }
 
-    /// [`resolve`](Self::resolve) / [`resolve_initial`](Self::resolve_initial) の共通本体。
+    /// The common body of [`resolve`](Self::resolve) / [`resolve_initial`](Self::resolve_initial).
     fn resolve_in(
         &self,
         path: &VirtualPath,
         current: Option<(&Arc<dyn FileSystem>, &VirtualPath)>,
     ) -> Result<Arc<dyn FileSystem>, AppError> {
-        // **未解決の埋め草は「現在地の FS」として渡さない**（#1802）。再利用条件を持つ
-        // provider（アーカイブ）は、現在地が同じアーカイブなら `ctx.current` の FS をそのまま
-        // 返す。埋め草がそこに座っていると**実 FS の代わりに埋め草が返り**、以後どう操作しても
-        // 開けない——鍵の要る書庫を復元したタブで正しいパスワードを入れても、再試行の
-        // `resolve` が埋め草を返して `exists()` が偽になり `PathNotFound` で終わる
-        // （PR#1807 レビュー P2）。
+        // **An unresolved stand-in is not passed as "the FS of the current location"** (#1802). A
+        // provider with a reuse condition (archive) returns the FS of `ctx.current` as is if the
+        // current location is the same archive. If a stand-in sits there, **the stand-in is
+        // returned instead of the real FS**, and no operation can open it afterwards — in a tab
+        // restored from an archive that needs a key, even after entering the correct password, the
+        // retry's `resolve` returns the stand-in, `exists()` is false, and it ends with
+        // `PathNotFound` (PR#1807 review P2).
         //
-        // 判定はここ 1 か所に置く。`prepare_set_path` / `prepare_go_back` /
-        // `prepare_go_forward` / `set_path` / `resolve_fs` が全てここへ集まるので、入口ごとに
-        // 手当てすると増えたときに漏れる（#1672 と同型）。
+        // The judgment is placed in this one place. `prepare_set_path` / `prepare_go_back` /
+        // `prepare_go_forward` / `set_path` / `resolve_fs` all gather here, so handling each entry
+        // point separately would miss one when entry points increase (same type as #1672).
         let current = current.filter(|(fs, _)| fs.unresolved_cause().is_none());
         let ctx = ResolveContext { current };
         for provider in &self.providers {
@@ -146,7 +153,7 @@ impl FileSystemRouter {
         ))
     }
 
-    // ─── テスト用インジェクション ────────────────────────────────────────────
+    // --- Test injection ------------------------------------------------
     #[cfg(test)]
     pub fn inject_onedrive_personal_fs(&self, fs: Arc<dyn FileSystem>) {
         self.cloud_fs.set_onedrive_personal(Some(fs));
@@ -186,19 +193,21 @@ mod tests {
     use std::sync::Mutex;
     use std::time::{Duration, SystemTime};
 
-    /// コントロールパネル（カテゴリ表示）の解析名。**実在する CLSID を使う**（#1572）。
+    /// The parsing name of the Control Panel (category view). **Use a CLSID that really exists**
+    /// (#1572).
     ///
-    /// ここは `MockFileSystem` なので文字列は何でもテストが通ってしまうが、シェルの解析名を
-    /// 書くなら実在するものにする。以前は `::{26EE0668-A00A-4427-8811-D5CFC39C9E7F}` という
-    /// 存在しない CLSID が置かれていて、#1564 の実機調査がこの値をそのままシェルへ投げた結果
-    /// 「コントロールパネルが列挙できない」という誤った不具合（#1572）が起票された。実際に
-    /// 失敗していたのは `SHCreateItemFromParsingName`（`E_INVALIDARG`）で、本物の CLSID なら
-    /// 9 件を普通に列挙できる。
+    /// This is a `MockFileSystem`, so the test passes with any string, but when writing a shell
+    /// parsing name, use one that exists. Formerly a nonexistent CLSID
+    /// `::{26EE0668-A00A-4427-8811-D5CFC39C9E7F}` was placed here, and as a result of the in-app
+    /// investigation of #1564 throwing this value as is at the shell, a wrong defect, "the Control
+    /// Panel cannot be enumerated" (#1572), was filed. What was actually failing was
+    /// `SHCreateItemFromParsingName` (`E_INVALIDARG`), and with the real CLSID it enumerates 9
+    /// items normally.
     const CONTROL_PANEL: &str = "::{26EE0668-A00A-44D7-9371-BEB064C98683}";
 
-    // ─── テスト用モック ────────────────────────────────────────────────────
+    // --- Test mocks ----------------------------------------------------
 
-    /// factory.create() の呼び出し回数を記録する ArchiveFileSystemFactory
+    /// An ArchiveFileSystemFactory that records the number of calls to factory.create()
     struct TrackingFactory {
         create_count: Arc<Mutex<usize>>,
     }
@@ -222,8 +231,8 @@ mod tests {
         }
     }
 
-    /// 生成されるアーカイブ FS として決め打ちの FS を返すファクトリ。アーカイブ内エントリの
-    /// 種別（`get_item`）を組み立てたいテスト用。
+    /// A factory that returns a fixed FS as the archive FS to be created. For tests that want to
+    /// build the kind of an entry inside an archive (`get_item`).
     struct FixedFsFactory(Arc<MockFileSystem>);
 
     impl crate::domain::archive_provider::ArchiveFileSystemFactory for FixedFsFactory {
@@ -301,7 +310,7 @@ mod tests {
         Arc::new(svc)
     }
 
-    /// shell_fs には "::{GUID}" パスが存在するものとして構築する
+    /// Built on the assumption that a "::{GUID}" path exists in shell_fs
     fn make_router(sharepoint_fs: Option<Arc<dyn FileSystem>>) -> FileSystemRouter {
         let local_fs = Arc::new(MockFileSystem::new(vec!["C:\\"]));
         let shell_fs = Arc::new(MockFileSystem::new(vec![CONTROL_PANEL]));
@@ -339,14 +348,15 @@ mod tests {
         assert!(Arc::ptr_eq(&result, &local));
     }
 
-    // ─── 未対応スキーム（#1302）─────────────────────────────────────────────
+    // --- Unsupported scheme (#1302) -------------------------------------
 
-    /// 既知のどのスキームにも一致しない `scheme://` は、ローカル FS へ落ちる前に止まる。
+    /// A `scheme://` that matches none of the known schemes stops before falling to the local FS.
     ///
-    /// 落ちてしまうと Win32 のファイル名規則（`:` は禁止文字）で弾かれ、**入力が URL
-    /// だったことに触れない**「無効なファイル名です」になる。`Ok(local_fs)` になっていないこと
-    /// ではなく、**この型のエラーであること**を見るのが要点で、前者だけだと後段の別の失敗と
-    /// 区別が付かない。
+    /// If it fell, it would be rejected by the Win32 file name rules (`:` is a forbidden character)
+    /// and become an "Invalid file name" (`無効なファイル名です`) that **does not mention that the input was
+    /// a URL**. The point is to check **that it is an error of this type**, not that it is not
+    /// `Ok(local_fs)`; checking only the latter cannot be told apart from a different failure at a
+    /// later stage.
     #[test]
     fn unknown_scheme_is_rejected_before_reaching_the_local_filesystem() {
         let router = make_router(None);
@@ -360,17 +370,17 @@ mod tests {
             let err = router
                 .resolve(&path, &local, &dummy_physical())
                 .err()
-                .unwrap_or_else(|| panic!("{input} は解決できてはいけない"));
+                .unwrap_or_else(|| panic!("{input} must not be resolvable"));
             assert!(
                 matches!(&err, AppError::UnsupportedScheme(s) if s == scheme),
-                "{input} は未対応スキームとして説明されるべき。got {err:?}"
+                "{input} should be explained as an unsupported scheme. got {err:?}"
             );
         }
     }
 
-    /// 対応クラウドのどれでもない `https://` は、スキームではなく **URL** として説明する。
-    /// https 自体は SharePoint / OneDrive / Dropbox が使うので、「このスキームには対応して
-    /// いません: https://」は事実に反する。
+    /// An `https://` that is none of the supported clouds is explained as a **URL**, not as a
+    /// scheme. https itself is used by SharePoint / OneDrive / Dropbox, so "This scheme is not
+    /// supported: https://" (`このスキームには対応していません: https://`) is contrary to fact.
     #[test]
     fn unrecognized_https_url_is_reported_as_an_unsupported_url() {
         let router = make_router(None);
@@ -379,15 +389,15 @@ mod tests {
         let err = router
             .resolve(&path, &local, &dummy_physical())
             .err()
-            .expect("未対応 URL は解決できない");
+            .expect("an unsupported URL cannot be resolved");
         assert!(
             matches!(&err, AppError::UnsupportedUrl(u) if u == "https://example.com/docs"),
             "got {err:?}"
         );
     }
 
-    /// ローカルの各パス形は巻き込まれない（#1302）。ドライブレター・UNC・ネイティブ表記の
-    /// アーカイブ内パスは、今までどおりローカル FS へ振り分けられる。
+    /// Local path forms are not caught up in it (#1302). Drive letters, UNC, and in-archive paths
+    /// in native notation are still routed to the local FS as before.
     #[test]
     fn local_path_forms_still_resolve_to_the_local_filesystem() {
         let router = make_router(None);
@@ -401,13 +411,13 @@ mod tests {
             let path = VirtualPath::Physical(PathBuf::from(input));
             let result = router
                 .resolve(&path, &local, &dummy_physical())
-                .unwrap_or_else(|e| panic!("{input} はローカル FS へ振り分けられるべき: {e:?}"));
+                .unwrap_or_else(|e| panic!("{input} should be routed to the local FS: {e:?}"));
             assert!(Arc::ptr_eq(&result, &local), "input={input}");
         }
     }
 
-    /// サーバーだけの `\\h`（#1489）はローカル FS でなく共有一覧 FS へ解決され、
-    /// `\\h\s` 以下は今までどおりローカル FS のまま。
+    /// A server-only `\\h` (#1489) is resolved to the share list FS rather than the local FS, and
+    /// `\\h\s` and below remain the local FS as before.
     #[test]
     fn router_routes_bare_server_to_server_fs() {
         use crate::domain::file_system::collect_directory;
@@ -418,32 +428,34 @@ mod tests {
             let path = VirtualPath::Physical(PathBuf::from(input));
             let fs = router
                 .resolve(&path, &local, &dummy_physical())
-                .unwrap_or_else(|e| panic!("{input} は解決できるべき: {e:?}"));
-            assert!(!Arc::ptr_eq(&fs, &local), "{input} がローカル FS に落ちた");
-            // 共有一覧 FS は自ルート外（`\\h\s`）を弾く。ローカルの Mock は通す。
+                .unwrap_or_else(|e| panic!("{input} should be resolvable: {e:?}"));
+            assert!(!Arc::ptr_eq(&fs, &local), "{input} fell to the local FS");
+            // The share list FS rejects anything outside its own root (`\\h\s`). The local Mock
+            // lets it through.
             assert!(
                 collect_directory(fs.as_ref(), Path::new(r"\\h\s")).is_err(),
-                "{input}: 解決先が共有一覧 FS ではない"
+                "{input}: the resolution target is not the share list FS"
             );
         }
 
         for input in [r"\\h\s", r"\\h\s\sub"] {
             let path = VirtualPath::Physical(PathBuf::from(input));
             let fs = router.resolve(&path, &local, &dummy_physical()).unwrap();
-            assert!(Arc::ptr_eq(&fs, &local), "{input} はローカル FS のまま");
+            assert!(Arc::ptr_eq(&fs, &local), "{input} stays the local FS");
         }
     }
 
-    /// **登録済みの全スキームが未対応判定に巻き込まれないこと**（#1302）。
+    /// **No registered scheme is caught up in the unsupported judgment** (#1302).
     ///
-    /// 未対応判定は「疑似ルートを全部通り過ぎた `scheme://`」という**順序**で成立している。
-    /// 既知スキームの一覧を持たない代わりに、順序が崩れたり新しい疑似ルートが
-    /// `UnsupportedSchemeProvider` より後ろへ挿されたりすると、対応しているのに未対応と
-    /// 言い出す。対象を統合レジストリ（[`scheme_descriptors`]）から生成しているので、
-    /// スキームが増えてもこのテストは自動で追随する。
+    /// The unsupported judgment holds by the **order** of "a `scheme://` that has passed through
+    /// all the pseudo roots". Since it has no list of known schemes, if the order breaks or a new
+    /// pseudo root is inserted after `UnsupportedSchemeProvider`, it starts calling a supported
+    /// scheme unsupported. The targets are generated from the unified registry
+    /// ([`scheme_descriptors`]), so this test follows automatically when schemes increase.
     ///
-    /// 未ログインのクラウドはここでは解決に失敗するが、それは別種のエラー（`SharePointError`
-    /// 等）なので、見るのは**未対応スキーム／URL でないこと**に限る。
+    /// A cloud that is not signed in fails to resolve here, but that is an error of a different
+    /// kind (`SharePointError` etc.), so what is checked is limited to **not being an unsupported
+    /// scheme / URL**.
     #[test]
     fn every_registered_scheme_escapes_the_unsupported_guard() {
         use crate::application::navigator::scheme_descriptors;
@@ -462,8 +474,8 @@ mod tests {
                 (d.root_path.to_string(), vpath)
             })
             .collect();
-        assert!(!targets.is_empty(), "スキームが 1 つも登録されていない");
-        // サイトノードはルートではなく接頭辞なので、レジストリからは生成できない。
+        assert!(!targets.is_empty(), "no scheme is registered at all");
+        // A site node is a prefix, not a root, so it cannot be generated from the registry.
         let site = format!("{SHAREPOINT_SITE_PREFIX}https://contoso.sharepoint.com/sites/Team");
         targets.push((site.clone(), VirtualPath::Physical(PathBuf::from(&site))));
 
@@ -474,13 +486,13 @@ mod tests {
                         err,
                         AppError::UnsupportedScheme(_) | AppError::UnsupportedUrl(_)
                     ),
-                    "{label} は対応済みのスキームなのに未対応として弾かれた: {err:?}"
+                    "{label} is a supported scheme but was rejected as unsupported: {err:?}"
                 );
             }
         }
     }
 
-    // ─── セクション疑似ルート（#656） ─────────────────────────────────────
+    // --- Section pseudo roots (#656) -----------------------------------
 
     #[test]
     fn drives_root_returns_pseudo_fs_listing_local_drives() {
@@ -489,10 +501,11 @@ mod tests {
         let local = router.local_fs();
         let path = VirtualPath::Physical(PathBuf::from("drives://"));
         let result = router.resolve(&path, &local, &dummy_physical()).unwrap();
-        // local_fs そのものではなく疑似 FS が返り、ローカルドライブを列挙する。
+        // Not local_fs itself but a pseudo FS is returned, and it enumerates the local drives.
         assert!(!Arc::ptr_eq(&result, &local));
         let items = collect_directory(result.as_ref(), Path::new("drives://")).unwrap();
-        // 名前はボリュームラベル付きシェル表示名（環境依存）のためパスで検証する。
+        // The name is the shell display name with a volume label (environment-dependent), so it is
+        // verified by path.
         let paths: Vec<String> = items
             .iter()
             .map(|i| i.path.to_string_lossy().to_string())
@@ -508,14 +521,15 @@ mod tests {
         let path = VirtualPath::Physical(PathBuf::from("cloud://"));
         let result = router.resolve(&path, &local, &dummy_physical()).unwrap();
         assert!(!Arc::ptr_eq(&result, &local));
-        // ConfigStore 未投入＝既定設定（全サービス無効、#639）は空リスティング。
+        // Without ConfigStore injected = default settings (all services disabled, #639) gives an
+        // empty listing.
         let items = collect_directory(result.as_ref(), Path::new("cloud://")).unwrap();
         assert!(items.is_empty());
     }
 
-    // ─── クラウド疑似ルート（#608 / #609） ────────────────────────────────
-    // これらは `Physical` の特殊文字列で、キャッチオールの Local より前に評価される
-    // （レジストリの先頭一致）。Local へフォールバックせず専用の疑似 FS が返ることを確認する。
+    // --- Cloud pseudo roots (#608 / #609) -------------------------------- These are special
+    // strings of `Physical`, and are evaluated before the catch-all Local (first match of the
+    // registry). Confirm that a dedicated pseudo FS is returned without falling back to Local.
 
     #[test]
     fn onedrive_root_returns_pseudo_fs_not_local() {
@@ -524,7 +538,7 @@ mod tests {
         let local = router.local_fs();
         let path = VirtualPath::Physical(PathBuf::from(ONEDRIVE_ROOT_PATH));
         let result = router.resolve(&path, &local, &dummy_physical()).unwrap();
-        // Local フォールバックではなく OneDrive ルート疑似 FS が返る。
+        // The OneDrive root pseudo FS is returned, not the Local fallback.
         assert!(!Arc::ptr_eq(&result, &local));
     }
 
@@ -535,7 +549,7 @@ mod tests {
         };
         let router = make_router(None);
         let local = router.local_fs();
-        // トップノードとサイトノード（`sharepoint-site://{url}`）の両方を確認する。
+        // Confirm both the top node and a site node (`sharepoint-site://{url}`).
         for p in [
             SHAREPOINT_ROOT_PATH.to_string(),
             format!("{SHAREPOINT_SITE_PREFIX}https://contoso.sharepoint.com/sites/Team"),
@@ -544,7 +558,7 @@ mod tests {
             let result = router.resolve(&path, &local, &dummy_physical()).unwrap();
             assert!(
                 !Arc::ptr_eq(&result, &local),
-                "{p} は疑似 FS に解決されるべき"
+                "{p} should be resolved to a pseudo FS"
             );
         }
     }
@@ -553,7 +567,7 @@ mod tests {
 
     #[test]
     fn shell_existing_returns_shell_fs() {
-        // ローカルにArcを保持してptr_eqで実体同一性を確認する
+        // Hold the Arc locally and confirm entity identity with ptr_eq
         let local_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec!["C:\\"]));
         let shell_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![CONTROL_PANEL]));
         let router = FileSystemRouter::new(
@@ -594,7 +608,7 @@ mod tests {
 
     #[test]
     fn archive_new_creates_fs() {
-        // TrackingFactory で factory.create() が実際に1回呼ばれることを検証する
+        // Verify with TrackingFactory that factory.create() is actually called once
         let create_count = Arc::new(Mutex::new(0usize));
         let local_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec!["C:\\"]));
         let router = FileSystemRouter::new(
@@ -614,7 +628,7 @@ mod tests {
             }),
             vec![Arc::new(MockArchiveProvider)],
         );
-        // internal_path を空にすることで MockFileSystem::exists() が true を返す
+        // Making internal_path empty makes MockFileSystem::exists() return true
         let path = VirtualPath::Archive {
             archive_path: Box::new(VirtualPath::Physical(PathBuf::from("archive.zip"))),
             internal_path: PathBuf::new(),
@@ -623,7 +637,7 @@ mod tests {
         assert_eq!(
             *create_count.lock().unwrap(),
             1,
-            "factory.create() は1回だけ呼ばれるべき"
+            "factory.create() should be called only once"
         );
     }
 
@@ -640,21 +654,23 @@ mod tests {
             archive_path: archive_path.clone(),
             internal_path: PathBuf::new(),
         };
-        // current_fs として archive_fs を渡す → 同じアーカイブなので再利用される
+        // Pass archive_fs as current_fs -> it is the same archive, so it is reused
         let result = router
             .resolve(&target_path, &archive_fs, &current_path)
             .unwrap();
         assert!(Arc::ptr_eq(&result, &archive_fs));
     }
 
-    /// **未解決の埋め草は再利用されない**（#1802 / PR#1807 レビュー P2）。
+    /// **An unresolved stand-in is not reused** (#1802 / PR#1807 review P2).
     ///
-    /// 鍵の要る書庫を開いていたタブは、`resolve` が `ArchivePasswordRequired` を返すため
-    /// [`UnresolvedFileSystem`] を掴んだまま復元される。そのまま現在地の FS として渡すと、
-    /// 同じ書庫を指す再利用条件が成立して**埋め草が実 FS の代わりに返る**。埋め草の
-    /// `exists()` は常に偽なので、その後は `PathNotFound` になり——**正しいパスワードを
-    /// 入れても開き直せない**。鍵を尋ねた後の再試行はこの `resolve` を通るので、ここで
-    /// 塞がないと #1397 のプロンプトが無意味になる。
+    /// A tab that had an archive open that needs a key is restored holding an
+    /// [`UnresolvedFileSystem`] because `resolve` returns `ArchivePasswordRequired`. If it is
+    /// passed as is as the FS of the current location, the reuse condition pointing at the same
+    /// archive holds and **the stand-in is returned instead of the real FS**. The stand-in's
+    /// `exists()` is always false, so afterwards it becomes `PathNotFound` — **it cannot be
+    /// reopened even after entering the correct password**. The retry after asking for the key goes
+    /// through this `resolve`, so unless it is blocked here the prompt of #1397 becomes
+    /// meaningless.
     ///
     /// [`UnresolvedFileSystem`]: crate::infrastructure::unresolved_filesystem::UnresolvedFileSystem
     #[test]
@@ -685,35 +701,38 @@ mod tests {
             archive_path: archive_path.clone(),
             internal_path: PathBuf::new(),
         };
-        // 「鍵が要って開けなかった」まま現在地に座っている埋め草。
+        // A stand-in sitting at the current location while still "needing a key and unable to
+        // open".
         let placeholder: Arc<dyn FileSystem> = Arc::new(UnresolvedFileSystem::new(
             AppError::ArchivePasswordRequired("archive.zip".to_string()),
         ));
 
         let result = router
             .resolve(&inside, &placeholder, &inside)
-            .expect("鍵が預けられた後は開けるべき");
+            .expect("it should open after the key is deposited");
 
         assert_eq!(
             *create_count.lock().unwrap(),
             1,
-            "埋め草を再利用してしまい、書庫を開き直していない"
+            "the stand-in was reused and the archive was not reopened"
         );
         assert!(
             !Arc::ptr_eq(&result, &placeholder),
-            "埋め草がそのまま返っている（以後どう操作しても開けない）"
+            "the stand-in is returned as is (no operation can open it afterwards)"
         );
         assert!(
             result.unresolved_cause().is_none(),
-            "返ってきたのが実 FS ではなく未解決のまま"
+            "what came back is not the real FS but still unresolved"
         );
     }
 
-    /// **現在地が無い解決（生成時点）は、パスが同じでも FS を作る**（#1199）。
+    /// **A resolution with no current location (at creation time) creates an FS even with the same
+    /// path** (#1199).
     ///
-    /// `resolve()` に「解決対象そのもの」を現在地として渡すと、パスだけを見る再利用条件が
-    /// 成立し、まだそのアーカイブの FS ではない現在の FS（生成時点は `local_fs`）が
-    /// 返ってしまう。`resolve_initial()` はその取り違えを構造的に防ぐ。
+    /// If `resolve()` is passed "the resolution target itself" as the current location, the reuse
+    /// condition that looks only at the path holds, and the current FS, which is not yet the FS of
+    /// that archive (at creation time `local_fs`), is returned. `resolve_initial()` structurally
+    /// prevents that mix-up.
     #[test]
     fn archive_initial_resolution_creates_fs_instead_of_reusing_current() {
         let create_count = Arc::new(Mutex::new(0usize));
@@ -740,23 +759,24 @@ mod tests {
             internal_path: PathBuf::new(),
         };
 
-        let result = router.resolve_initial(&path).expect("解決できるべき");
+        let result = router.resolve_initial(&path).expect("should be resolvable");
 
         assert_eq!(
             *create_count.lock().unwrap(),
             1,
-            "現在地が無いのだからアーカイブ FS を作るべき"
+            "there is no current location, so the archive FS should be created"
         );
         assert!(
             !Arc::ptr_eq(&result, &local_fs),
-            "local_fs を使い回してはいけない（アーカイブ内をローカル FS で見に行くことになる）"
+            "local_fs must not be reused (it would look inside the archive with the local FS)"
         );
     }
 
-    /// **アーカイブ内の「アーカイブ拡張子を持つディレクトリ」はアーカイブファイルではない**
-    /// （PR#1205 レビュー指摘）。ZIP の中に `assets.zip/` というディレクトリは作れる。ここを
-    /// 拡張子だけで真にすると、argv の分解が実在しないネストアーカイブを組み立て、
-    /// **一覧では開けるパスが argv からだけ開けなくなる**。
+    /// **A "directory with an archive extension" inside an archive is not an archive file**
+    /// (PR#1205 review comment). A directory named `assets.zip/` can be created inside a ZIP. If
+    /// this is made true by the extension alone, the argv decomposition builds a nested archive
+    /// that does not exist, and **a path that opens from the list can no longer be opened only from
+    /// argv**.
     #[test]
     fn archive_entry_that_is_a_directory_is_not_an_archive_file() {
         let inner_fs = Arc::new(MockFileSystem::new(vec![]));
@@ -784,19 +804,19 @@ mod tests {
                 archive_path: outer.clone(),
                 internal_path: PathBuf::from("assets.zip"),
             }),
-            "外側アーカイブ内のディレクトリをネストアーカイブとみなしてはいけない"
+            "a directory inside the outer archive must not be regarded as a nested archive"
         );
         assert!(
             router.is_archive_file(&VirtualPath::Archive {
                 archive_path: outer,
                 internal_path: PathBuf::from("inner.zip"),
             }),
-            "同名でもディレクトリでなければネストアーカイブとして入れる"
+            "even with the same name, if it is not a directory it can be entered as a nested archive"
         );
     }
 
-    /// 物理側は「実在してアーカイブ拡張子を持つ**ファイル**」だけが真。`foo.zip` という名前の
-    /// ディレクトリも、存在しないパスも false（#1199）。
+    /// On the physical side, only "a **file** that exists and has an archive extension" is true. A
+    /// directory named `foo.zip` and a nonexistent path are false (#1199).
     #[test]
     fn physical_archive_file_requires_a_real_file() {
         let local_fs = Arc::new(MockFileSystem::new(vec![
@@ -822,19 +842,19 @@ mod tests {
         );
 
         let probe = |p: &str| router.is_archive_file(&VirtualPath::Physical(PathBuf::from(p)));
-        assert!(probe("C:\\work\\src.zip"), "実在するアーカイブファイル");
+        assert!(probe("C:\\work\\src.zip"), "an archive file that exists");
         assert!(
             !probe("C:\\work\\bundle.zip"),
-            "アーカイブ拡張子でもディレクトリなら false"
+            "false if it is a directory even with an archive extension"
         );
-        assert!(!probe("C:\\work\\notes.txt"), "アーカイブ拡張子でない");
+        assert!(!probe("C:\\work\\notes.txt"), "not an archive extension");
     }
 
     #[test]
     fn archive_no_provider_returns_error() {
         let router = make_router(None);
         let local = router.local_fs();
-        // .rar は MockArchiveProvider が未対応
+        // .rar is unsupported by MockArchiveProvider
         let path = VirtualPath::Archive {
             archive_path: Box::new(VirtualPath::Physical(PathBuf::from("archive.rar"))),
             internal_path: PathBuf::new(),
@@ -879,7 +899,7 @@ mod tests {
         let local_fs = Arc::new(MockFileSystem::new(vec![]));
         let shell_fs = Arc::new(MockFileSystem::new(vec![]));
         let mut auth_services = AuthServices::new();
-        auth_services.insert(ServiceType::SharePoint, make_auth_service(false)); // 未ログイン
+        auth_services.insert(ServiceType::SharePoint, make_auth_service(false)); // not signed in
         let router = FileSystemRouter::new(
             local_fs.clone(),
             shell_fs,
@@ -990,14 +1010,14 @@ mod tests {
         assert!(matches!(err, AppError::GoogleDriveError(_)));
     }
 
-    // ─── 共有ホルダー（CloudFileSystems）─────────────────────────────────────
+    // --- Shared holder (CloudFileSystems) ---------------------------------
 
     #[test]
     fn shared_cloud_fs_resolves_same_instance_across_routers() {
-        // 2 つのルーター（= 2 ペイン相当）が同じ CloudFileSystems を共有すると、
-        // 同一アカウントはどちらからでも同一 Arc に解決される（Arc::ptr_eq が true）。
-        // これにより別ペインの同一クラウドフォルダーでも UI の同一フォルダー判定や
-        // ネイティブ転送可否が正しく働く（Issue #456 / PR #460 のレビュー指摘対応）。
+        // When two routers (= equivalent to 2 panes) share the same CloudFileSystems, the same
+        // account resolves to the same Arc from either (Arc::ptr_eq is true). This makes the UI's
+        // same-folder judgment and the native transfer eligibility work correctly even for the same
+        // cloud folder in different panes (response to the review comment of Issue #456 / PR #460).
         let cloud_fs = Arc::new(super::CloudFileSystems::new());
         let mock_gd: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
         cloud_fs.set_google_drive(Some(mock_gd.clone()));
@@ -1030,18 +1050,19 @@ mod tests {
         let b = router_b.resolve(&path, &local, &dummy_physical()).unwrap();
         assert!(
             Arc::ptr_eq(&a, &b),
-            "共有ホルダー経由なら同一アカウントは別ルーターでも同一インスタンスに解決されるべき"
+            "via the shared holder, the same account should resolve to the same instance even in different routers"
         );
         assert!(Arc::ptr_eq(&a, &mock_gd));
     }
 
-    // ─── WebDAV（#870）──────────────────────────────────────────────────
+    // --- WebDAV (#870) ----------------------------------------------
 
-    /// `davs://` / `webdav://` が WebDAV プロバイダーへ振り分けられること。
+    /// `davs://` / `webdav://` are routed to the WebDAV provider.
     ///
-    /// 未接続エンドポイントの解決は失敗するが、その失敗の種類で判定できる:
-    /// プロバイダーに届いていれば [`AppError::ConnectionNotRegistered`]（＝接続ダイアログへ
-    /// 誘導すべき状態）、どのプロバイダーにも一致しなければ [`AppError::InvalidPath`] になる。
+    /// Resolving an unconnected endpoint fails, but the kind of failure tells the judgment: if it
+    /// reached the provider, it is [`AppError::ConnectionNotRegistered`] (= a state that should
+    /// guide the user to the connection dialog), and if it matches no provider, it becomes
+    /// [`AppError::InvalidPath`].
     #[test]
     fn webdav_dispatches_to_webdav_provider() {
         let router = make_router(None);
@@ -1057,20 +1078,21 @@ mod tests {
             let err = router
                 .resolve(&path, &local, &dummy_physical())
                 .err()
-                .expect("未接続エンドポイントは解決できない");
+                .expect("an unconnected endpoint cannot be resolved");
             assert!(
                 matches!(err, AppError::ConnectionNotRegistered(_)),
-                "WebDAV プロバイダーへ到達しているべき（secure={secure}）。got {err:?}"
+                "should have reached the WebDAV provider (secure={secure}). got {err:?}"
             );
         }
     }
 
-    // ─── 検索（search://）の基底解決（#652）──────────────────────────────
+    // --- Base resolution of search (search://) (#652) -----------------------
 
-    /// クラウドフォルダーを基底にした `search://` が、そのサービスの FS で走査されること。
+    /// A `search://` based on a cloud folder is traversed with that service's FS.
     ///
-    /// 検索バックエンドは基底 FS を**このレジストリへ戻って**解決する。配線が切れていると
-    /// 「この場所では検索できません」に落ちるので、結果が返ることまで見る。
+    /// The search backend resolves the base FS by **going back to this registry**. If the wiring is
+    /// cut, it falls to "Search is not available in this location", so this also checks that
+    /// results are returned.
     #[test]
     fn search_with_cloud_base_walks_the_cloud_filesystem() {
         use crate::domain::file_system::{FileItem, FileType, collect_directory};
@@ -1110,16 +1132,17 @@ mod tests {
         };
         let search_fs = router
             .resolve(&path, &local, &dummy_physical())
-            .expect("クラウド基底の検索が解決できるべき");
+            .expect("a search based on the cloud should be resolvable");
         let items =
             collect_directory(search_fs.as_ref(), &PathBuf::from(path.to_canonical_url())).unwrap();
         let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
         assert_eq!(names, vec!["report.txt"]);
     }
 
-    /// 未ログインのクラウドを基底にした検索は、**そのフォルダーを直接開いたときと同じエラー**に
-    /// なる（#652）。ここが `SearchUnsupported` に化けると、「ログインしてください」ではなく
-    /// 「この場所では検索できません」と案内してしまい、利用者の次の一手が変わる。
+    /// A search based on a cloud that is not signed in gives **the same error as when that folder
+    /// is opened directly** (#652). If this turns into `SearchUnsupported`, it guides with "Search
+    /// is not available in this location" instead of "Please sign in", and the user's next move
+    /// changes.
     #[test]
     fn search_with_unauthenticated_cloud_base_reports_the_cloud_error() {
         use crate::domain::virtual_path::SearchQuery;
@@ -1129,11 +1152,12 @@ mod tests {
         let base = VirtualPath::SharePoint {
             url: "https://contoso.sharepoint.com/sites/Team".to_string(),
         };
-        // 基底を直接解決したときのエラーと、検索経由のエラーが同種であること。
+        // The error from resolving the base directly and the error via search must be of the same
+        // kind.
         let direct = router
             .resolve(&base, &local, &dummy_physical())
             .err()
-            .expect("未ログインでは解決できない");
+            .expect("it cannot be resolved when not signed in");
         assert!(matches!(direct, AppError::SharePointError(_)));
 
         let path = VirtualPath::Search {
@@ -1143,25 +1167,26 @@ mod tests {
         let via_search = router
             .resolve(&path, &local, &dummy_physical())
             .err()
-            .expect("未ログインでは検索も解決できない");
+            .expect("search cannot be resolved either when not signed in");
         assert!(
             matches!(via_search, AppError::SharePointError(_)),
-            "認証誘導はナビゲーションと同じ見え方にすべき。got {via_search:?}"
+            "the authentication guidance should look the same as in navigation. got {via_search:?}"
         );
     }
 
-    /// **サーバーサイド検索を持たない**クラウド基底での内容検索（`content:`）は、条件を黙って
-    /// 落とさずに非対応として返る（#652 / #1301）。
+    /// Content search (`content:`) on a cloud base **without server-side search** is returned as
+    /// unsupported instead of silently dropping the condition (#652 / #1301).
     ///
-    /// 投入する `MockFileSystem` は `as_searchable()` を公開しないので、解決は再帰走査へ落ちる
-    /// ——走査での内容照合は全ファイルのダウンロードになるため引き受けられない、という経路。
-    /// 実サービス（Graph / Dropbox / Box）は検索 API を持つので `content:` は通る（その分岐は
-    /// `search_filesystem` のバックエンドテストが持つ）。
+    /// The injected `MockFileSystem` does not expose `as_searchable()`, so resolution falls to
+    /// recursive traversal — a route where content matching by traversal cannot be accepted because
+    /// it would download every file. Real services (Graph / Dropbox / Box) have a search API, so
+    /// `content:` passes (that branch is held by the backend test of `search_filesystem`).
     #[test]
     fn search_with_cloud_base_and_content_query_is_reported_unsupported() {
         use crate::domain::virtual_path::SearchQuery;
 
-        // 認証済み相当（FS 投入済み）でも、能力が無ければ条件そのものが非対応。
+        // Even when equivalent to authenticated (FS injected), without the capability the condition
+        // itself is unsupported.
         let router = make_router(Some(Arc::new(MockFileSystem::new(vec![]))));
         let local = router.local_fs();
         let path = VirtualPath::Search {
@@ -1173,15 +1198,16 @@ mod tests {
         let err = router
             .resolve(&path, &local, &dummy_physical())
             .err()
-            .expect("クラウド基底の内容検索は非対応");
+            .expect("content search on a cloud base is unsupported");
         assert!(
             matches!(err, AppError::SearchUnsupported(_)),
-            "非対応は専用エラーで説明すべき。got {err:?}"
+            "unsupported should be explained with a dedicated error. got {err:?}"
         );
     }
 
-    /// 走査できない基底（相対パス等）は非対応として返る。旧実装の生の `InvalidPath` から
-    /// 説明付きの [`AppError::SearchUnsupported`] へ移した経路の回帰。
+    /// A base that cannot be traversed (a relative path etc.) is returned as unsupported. A
+    /// regression of the route moved from the raw `InvalidPath` of the old implementation to
+    /// [`AppError::SearchUnsupported`] with an explanation.
     #[test]
     fn search_with_unsupported_base_is_reported_unsupported() {
         use crate::domain::virtual_path::SearchQuery;
@@ -1195,17 +1221,18 @@ mod tests {
         let err = router
             .resolve(&path, &local, &dummy_physical())
             .err()
-            .expect("相対パス基底は非対応");
+            .expect("a relative path base is unsupported");
         assert!(matches!(err, AppError::SearchUnsupported(_)), "got {err:?}");
     }
 
-    // ─── S3 / S3 互換（#407）────────────────────────────────────────────
+    // --- S3 / S3-compatible (#407) -----------------------------------------
 
-    /// `s3://` / `s3http://` が S3 プロバイダーへ振り分けられること。
+    /// `s3://` / `s3http://` are routed to the S3 provider.
     ///
-    /// 判定の仕方は WebDAV と同じ（実装と配線のテストは別物 — #708）。プロバイダーへ
-    /// 届いていれば [`AppError::ConnectionNotRegistered`]、どこにも一致しなければ
-    /// [`AppError::InvalidPath`] になる。
+    /// The way of judging is the same as WebDAV (a test of the implementation and a test of the
+    /// wiring are different things — #708). If it reached the provider, it is
+    /// [`AppError::ConnectionNotRegistered`], and if it matches nowhere, it is
+    /// [`AppError::InvalidPath`].
     #[test]
     fn s3_dispatches_to_s3_provider() {
         let router = make_router(None);
@@ -1221,15 +1248,16 @@ mod tests {
             let err = router
                 .resolve(&path, &local, &dummy_physical())
                 .err()
-                .expect("未接続エンドポイントは解決できない");
+                .expect("an unconnected endpoint cannot be resolved");
             assert!(
                 matches!(err, AppError::ConnectionNotRegistered(_)),
-                "S3 プロバイダーへ到達しているべき（secure={secure}）。got {err:?}"
+                "should have reached the S3 provider (secure={secure}). got {err:?}"
             );
         }
     }
 
-    /// S3 は他スキームのプロバイダーに横取りされないこと（先頭一致の順序回帰）。
+    /// S3 is not intercepted by a provider of another scheme (a regression of the first-match
+    /// order).
     #[test]
     fn s3_is_not_captured_by_local_provider() {
         let router = make_router(None);
@@ -1244,16 +1272,17 @@ mod tests {
         let result = router.resolve(&path, &local, &dummy_physical());
         assert!(
             result.is_err(),
-            "S3 パスが LocalSchemeProvider に取られている"
+            "the S3 path was taken by LocalSchemeProvider"
         );
     }
 
-    // ─── Seafile（#2537）────────────────────────────────────────────────
+    // --- Seafile (#2537) -------------------------------------------------
 
-    /// `seafile://` / `seafilehttp://` が Seafile プロバイダーへ振り分けられること。
+    /// `seafile://` / `seafilehttp://` are routed to the Seafile provider.
     ///
-    /// 届いていれば [`AppError::ConnectionNotRegistered`]、どこにも一致しなければ
-    /// [`AppError::InvalidPath`] になる。ホストは実データの保存接続と衝突しない `.invalid`。
+    /// If it reached, it is [`AppError::ConnectionNotRegistered`], and if it matches nowhere, it is
+    /// [`AppError::InvalidPath`]. The host is an `.invalid` that does not collide with saved
+    /// connections of real data.
     #[test]
     fn seafile_dispatches_to_seafile_provider() {
         let router = make_router(None);
@@ -1269,20 +1298,21 @@ mod tests {
             let err = router
                 .resolve(&path, &local, &dummy_physical())
                 .err()
-                .expect("未接続エンドポイントは解決できない");
+                .expect("an unconnected endpoint cannot be resolved");
             assert!(
                 matches!(err, AppError::ConnectionNotRegistered(_)),
-                "Seafile プロバイダーへ到達しているべき（secure={secure}）。got {err:?}"
+                "should have reached the Seafile provider (secure={secure}). got {err:?}"
             );
         }
     }
 
-    // ─── MEGA（#2536）───────────────────────────────────────────────────
+    // --- MEGA (#2536) ----------------------------------------------------
 
-    /// `mega://` が MEGA プロバイダーへ振り分けられること。
+    /// `mega://` is routed to the MEGA provider.
     ///
-    /// 届いていれば [`AppError::ConnectionNotRegistered`]、どこにも一致しなければ
-    /// [`AppError::InvalidPath`] になる。ログイン名は実データの保存接続と衝突しない `.invalid`。
+    /// If it reached, it is [`AppError::ConnectionNotRegistered`], and if it matches nowhere, it is
+    /// [`AppError::InvalidPath`]. The login name is an `.invalid` that does not collide with saved
+    /// connections of real data.
     #[test]
     fn mega_dispatches_to_mega_provider() {
         let router = make_router(None);
@@ -1292,14 +1322,14 @@ mod tests {
         let err = router
             .resolve(&path, &local, &dummy_physical())
             .err()
-            .expect("未接続のアカウントは解決できない");
+            .expect("an unconnected account cannot be resolved");
         assert!(
             matches!(err, AppError::ConnectionNotRegistered(_)),
-            "MEGA プロバイダーへ到達しているべき。got {err:?}"
+            "should have reached the MEGA provider. got {err:?}"
         );
     }
 
-    /// MEGA は他スキームのプロバイダー（Local など）に横取りされないこと。
+    /// MEGA is not intercepted by a provider of another scheme (Local etc.).
     #[test]
     fn mega_is_not_captured_by_local_provider() {
         let router = make_router(None);
@@ -1311,11 +1341,11 @@ mod tests {
         let result = router.resolve(&path, &local, &dummy_physical());
         assert!(
             result.is_err(),
-            "MEGA パスが LocalSchemeProvider に取られている"
+            "the MEGA path was taken by LocalSchemeProvider"
         );
     }
 
-    /// Seafile は他スキームのプロバイダー（Local など）に横取りされないこと。
+    /// Seafile is not intercepted by a provider of another scheme (Local etc.).
     #[test]
     fn seafile_is_not_captured_by_local_provider() {
         let router = make_router(None);
@@ -1330,16 +1360,17 @@ mod tests {
         let result = router.resolve(&path, &local, &dummy_physical());
         assert!(
             result.is_err(),
-            "Seafile パスが LocalSchemeProvider に取られている"
+            "the Seafile path was taken by LocalSchemeProvider"
         );
     }
 
-    // ─── WPD（#1401）────────────────────────────────────────────────────
+    // --- WPD (#1401) -----------------------------------------------------
 
-    /// `wpd://` が WPD プロバイダーへ振り分けられ、つながっていないデバイスは
-    /// [`AppError::DeviceNotConnected`] になること。`UnsupportedScheme`（どこにも一致しない）や
-    /// `ConnectionNotRegistered`（接続ダイアログへ誘導される）ではない。名前は実在しない
-    /// `.invalid`。デバイス名の大文字小文字は区別されないので、綴りを変えても同じ。
+    /// `wpd://` is routed to the WPD provider, and a device that is not connected becomes
+    /// [`AppError::DeviceNotConnected`]. It is neither `UnsupportedScheme` (matches nowhere) nor
+    /// `ConnectionNotRegistered` (guides to the connection dialog). The name is a nonexistent
+    /// `.invalid`. Device names are case-insensitive, so changing the spelling gives the same
+    /// result.
     #[test]
     fn wpd_dispatches_to_wpd_provider() {
         let router = make_router(None);
@@ -1352,16 +1383,16 @@ mod tests {
             let err = router
                 .resolve(&path, &local, &dummy_physical())
                 .err()
-                .expect("つながっていないデバイスは解決できない");
+                .expect("a device that is not connected cannot be resolved");
             assert!(
                 matches!(&err, AppError::DeviceNotConnected(name) if name == device),
-                "WPD プロバイダーへ到達しているべき（{device}）。got {err:?}"
+                "should have reached the WPD provider ({device}). got {err:?}"
             );
         }
     }
 
-    /// 「デバイス」見出し（`devices://`）はセクションとして解決され、WPD プロバイダーにも
-    /// ローカルにも取られないこと。
+    /// The "Devices" heading (`devices://`) is resolved as a section and is taken by neither the
+    /// WPD provider nor the local one.
     #[test]
     fn devices_section_resolves_as_a_section_not_a_device() {
         let router = make_router(None);
@@ -1369,14 +1400,15 @@ mod tests {
         let path = VirtualPath::Physical(std::path::PathBuf::from("devices://"));
         let fs = router
             .resolve(&path, &local, &dummy_physical())
-            .expect("セクション見出しは解決できる");
+            .expect("a section heading can be resolved");
         assert!(
             !Arc::ptr_eq(&fs, &local),
-            "devices:// が LocalSchemeProvider に取られている"
+            "devices:// was taken by LocalSchemeProvider"
         );
     }
 
-    /// WebDAV は他スキームのプロバイダーに横取りされないこと（先頭一致の順序回帰）。
+    /// WebDAV is not intercepted by a provider of another scheme (a regression of the first-match
+    /// order).
     #[test]
     fn webdav_is_not_captured_by_local_provider() {
         let router = make_router(None);
@@ -1389,10 +1421,10 @@ mod tests {
             secure: true,
         };
         let result = router.resolve(&path, &local, &dummy_physical());
-        // Local へ落ちていれば Ok(local_fs) になってしまう。
+        // If it fell to Local, it would be Ok(local_fs).
         assert!(
             result.is_err(),
-            "WebDAV パスが LocalSchemeProvider に取られている"
+            "the WebDAV path was taken by LocalSchemeProvider"
         );
     }
 }
