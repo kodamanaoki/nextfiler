@@ -32,23 +32,6 @@ const PENDING_JA: &[&str] = &[
     "docs/dev/specs/operations/incremental_search.md",
     "docs/dev/specs/operations/keyboard.md",
     "docs/dev/specs/operations/registered_folders.md",
-    "docs/dev/specs/ui/address_bar.md",
-    "docs/dev/specs/ui/components.md",
-    "docs/dev/specs/ui/dialogs/progress.md",
-    "docs/dev/specs/ui/dialogs/properties.md",
-    "docs/dev/specs/ui/drive_bar.md",
-    "docs/dev/specs/ui/folder_bar.md",
-    "docs/dev/specs/ui/home_view.md",
-    "docs/dev/specs/ui/layout.md",
-    "docs/dev/specs/ui/listview.md",
-    "docs/dev/specs/ui/popup_menu.md",
-    "docs/dev/specs/ui/status_bar.md",
-    "docs/dev/specs/ui/tab_control.md",
-    "docs/dev/specs/ui/tags.md",
-    "docs/dev/specs/ui/theme.md",
-    "docs/dev/specs/ui/toast_notification.md",
-    "docs/dev/specs/ui/toolbar.md",
-    "docs/dev/specs/ui/treeview.md",
 ];
 
 /// Documents that contain Japanese on purpose, with the reason.

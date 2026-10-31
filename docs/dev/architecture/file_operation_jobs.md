@@ -243,7 +243,7 @@ spans several FSs** in a uniform way.
 
 A multi-FS selection is produced by the cross-cutting aggregated lists (`pinned://` / `tag://{id}`),
 and the UI-side resolution is confined to `FileOperationController::selection_transfer_sources`
-(#1644; for details see the section on internal D&D in [listview.md](../specs/ui/listview.md)).
+(#1644; for details see the [Drag & drop section of listview.md](../specs/ui/listview.md#drag--drop)).
 Callers where all items are on the same FS (a normal list, the tree, `CF_HDROP`) build it with
 `TransferSource::all_from`—**there is one entry point**, and no separate API for a single FS is kept.
 

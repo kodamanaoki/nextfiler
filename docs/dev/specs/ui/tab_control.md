@@ -1,613 +1,613 @@
-# タブコントロール仕様 (TabControl)
+# Tab Control Specification (TabControl)
 
-## 1. 概要
+## 1. Overview
 
-`TabControl` は Win32 カスタムコントロールとして自前実装したタブバーです。
-OS 標準の `SysTabControl32` は使用せず、GDI で全描画します。
+`TabControl` is a tab bar implemented from scratch as a Win32 custom control.
+It does not use the OS standard `SysTabControl32`, and draws everything with GDI.
 
-- **ウィンドウクラス名:** `NextFilerTabBar`
-- **ウィンドウスタイル:** `WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN`
-- **実装ファイル:** `src/presentation/components/tab_control.rs` と同名サブディレクトリ
-  - `tab_control.rs` … ウィンドウ生成・`wnd_proc` のディスパッチ・`TabControlOperation` 実装
-  - `tab_control/state.rs` … `TabItem` / `TabLayout` / `TabDrag` / `TabState`、ホバー対象 `TabHoverTarget`、ペインをまたぐドラッグ `CrossDrag`（#1417）、落とし先 `TabDropTarget`（`Slot` / `NewTab`）
-  - `tab_control/layout.rs` … タブ矩形の計算とタブ幅圧縮（#1255）。幅の決め方は純関数
-  - `tab_control/renderer.rs` … `WM_PAINT` 処理と全描画
-  - `tab_control/event_handler.rs` … マウス系メッセージのハンドラー
-  - `tab_control/drag.rs` … ドラッグ並べ替え（#901）の幾何と index 追随（純関数）
-  - `tab_control/scroll.rs` … 横スクロール（#1257）の幾何と送り量（純関数 + `set_scroll`）
-  - `tab_control/new_tab_button.rs` … 新規タブ(+)ボタン（#679）の配置（純関数）
-  - `tab_control/spinner.rs` … 読み込み中スピナー（#679）の幾何とアニメーション可否
-  - `tab_control/accessible.rs` … 支援技術への項目公開（#1222）
-- **公開インターフェース:** `TabControlOperation` トレイト（`src/presentation/components/specs.rs`）
-- **ファイルドラッグ中の `IDropTarget`（8.8）は帯が持ちません。** 一覧・ツリーと同じ `itemviews/external_drop_target.rs` に「帯という面」を渡して登録します
+- **Window class name:** `NextFilerTabBar`
+- **Window style:** `WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN`
+- **Implementation files:** `src/presentation/components/tab_control.rs` and the subdirectory of the same name
+  - `tab_control.rs` … window creation, the dispatch of `wnd_proc`, and the `TabControlOperation` implementation
+  - `tab_control/state.rs` … `TabItem` / `TabLayout` / `TabDrag` / `TabState`, the hover target `TabHoverTarget`, the cross-pane drag `CrossDrag` (#1417), and the drop target `TabDropTarget` (`Slot` / `NewTab`)
+  - `tab_control/layout.rs` … the calculation of tab rectangles and tab width compression (#1255). How the width is decided is a pure function
+  - `tab_control/renderer.rs` … `WM_PAINT` processing and all drawing
+  - `tab_control/event_handler.rs` … handlers of the mouse messages
+  - `tab_control/drag.rs` … the geometry of drag reordering (#901) and index following (pure functions)
+  - `tab_control/scroll.rs` … the geometry and the scroll amount of horizontal scrolling (#1257) (pure functions + `set_scroll`)
+  - `tab_control/new_tab_button.rs` … the placement of the new tab (+) button (#679) (pure function)
+  - `tab_control/spinner.rs` … the geometry of the loading spinner (#679) and whether it may animate
+  - `tab_control/accessible.rs` … exposing the items to assistive technology (#1222)
+- **Public interface:** the `TabControlOperation` trait (`src/presentation/components/specs.rs`)
+- **The band does not hold the `IDropTarget` for file drags (8.8).** The "band surface" is handed to `itemviews/external_drop_target.rs`, the same one as the list and tree, and registered there
 
 ---
 
-## 2. レイアウト定数
+## 2. Layout constants
 
-すべて 96dpi 基準の論理ピクセル値です。実際の描画時は DPI に応じてスケールされます。
+All are logical pixel values relative to 96dpi. They are scaled according to the DPI when actually drawn.
 
-| 定数名 | 値 (px) | 説明 |
+| Constant name | Value (px) | Description |
 | --- | --- | --- |
-| `TAB_CONTROL_HEIGHT` | 32 | タブバー全体の高さ |
-| `TAB_MIN_WIDTH` | 60 | タブ 1 枚の最小幅 |
-| `TAB_LEFT_PADDING` | 8 | タブ左端〜アイコン左端の余白 |
-| `TAB_RIGHT_PADDING` | 4 | クローズボタン右端〜タブ右端の余白 |
-| `TAB_ICON_SIZE` | 16 | アイコンの幅・高さ |
-| `TAB_ICON_GAP` | 4 | アイコン右端〜テキスト左端の間隔 |
-| `TAB_CLOSE_BUTTON_SIZE` | 16 | クローズボタン（×）の幅・高さ |
-| `TAB_CLOSE_GAP` | 4 | テキスト右端〜クローズボタン左端の間隔 |
-| `TAB_CORNER_RADIUS` | 4 | 選択中・ホバー中タブの角丸半径 |
-| `TAB_NEW_BUTTON_SIZE` | 24 | 新規タブ(+)ボタンの一辺（正方形） |
-| `TAB_NEW_BUTTON_GAP` | 2 | 末尾タブ右端〜+ボタン左端の間隔 |
-| `TAB_NEW_BUTTON_MARGIN` | 4 | +ボタン右端〜帯の右端の余白（クランプ位置） |
-| `TAB_NEW_BUTTON_GLYPH_SIZE` | 16 | +ボタン内のグリフキャンバス寸法 |
-| `TAB_SCROLL_BUTTON_SIZE` | 24 | 横スクロールのシェブロン 1 つの一辺（#1257） |
-| `TAB_SCROLL_BUTTON_GAP` | 2 | シェブロンとタブ列（窓）の間隔 |
-| `TAB_SCROLL_BUTTON_MARGIN` | 4 | 左シェブロン左端〜帯の左端の余白 |
-| `TAB_SCROLL_GLYPH_SIZE` | 12 | シェブロン内のグリフキャンバス寸法 |
-| `TAB_SCROLL_WHEEL_STEP` | 60 | ホイール 1 ノッチで送る幅（最小幅のタブ 1 枚ぶん） |
-| `TAB_DRAG_SCROLL_STEP` | 12 | ドラッグ中に帯の端で送る 1 コマの幅 |
-| `TAB_DRAG_SCROLL_INTERVAL_MS` | 30 | 端で送り続ける間隔（ミリ秒） |
-| `TAB_SPINNER_THICKNESS` | 2 | 読み込み中スピナー（進行リング）の線幅 |
-| `TAB_SPINNER_INSET` | 1 | アイコン矩形からリング外周までのインセット |
-| `TAB_SPINNER_INTERVAL_MS` | 100 | スピナー 1 コマの間隔（ミリ秒） |
+| `TAB_CONTROL_HEIGHT` | 32 | Height of the whole tab bar |
+| `TAB_MIN_WIDTH` | 60 | Minimum width of one tab |
+| `TAB_LEFT_PADDING` | 8 | Margin from the left edge of the tab to the left edge of the icon |
+| `TAB_RIGHT_PADDING` | 4 | Margin from the right edge of the close button to the right edge of the tab |
+| `TAB_ICON_SIZE` | 16 | Width and height of the icon |
+| `TAB_ICON_GAP` | 4 | Gap from the right edge of the icon to the left edge of the text |
+| `TAB_CLOSE_BUTTON_SIZE` | 16 | Width and height of the close button (×) |
+| `TAB_CLOSE_GAP` | 4 | Gap from the right edge of the text to the left edge of the close button |
+| `TAB_CORNER_RADIUS` | 4 | Corner radius of the selected and hovered tab |
+| `TAB_NEW_BUTTON_SIZE` | 24 | One side of the new tab (+) button (a square) |
+| `TAB_NEW_BUTTON_GAP` | 2 | Gap from the right edge of the last tab to the left edge of the + button |
+| `TAB_NEW_BUTTON_MARGIN` | 4 | Margin from the right edge of the + button to the right edge of the band (the clamp position) |
+| `TAB_NEW_BUTTON_GLYPH_SIZE` | 16 | Glyph canvas size inside the + button |
+| `TAB_SCROLL_BUTTON_SIZE` | 24 | One side of one chevron of horizontal scrolling (#1257) |
+| `TAB_SCROLL_BUTTON_GAP` | 2 | Gap between a chevron and the tab row (window) |
+| `TAB_SCROLL_BUTTON_MARGIN` | 4 | Margin from the left edge of the left chevron to the left edge of the band |
+| `TAB_SCROLL_GLYPH_SIZE` | 12 | Glyph canvas size inside a chevron |
+| `TAB_SCROLL_WHEEL_STEP` | 60 | Width scrolled per notch of the wheel (one tab of the minimum width) |
+| `TAB_DRAG_SCROLL_STEP` | 12 | Width of one step scrolled at the edge of the band during a drag |
+| `TAB_DRAG_SCROLL_INTERVAL_MS` | 30 | Interval of continued scrolling at the edge (milliseconds) |
+| `TAB_SPINNER_THICKNESS` | 2 | Line width of the loading spinner (progress ring) |
+| `TAB_SPINNER_INSET` | 1 | Inset from the icon rectangle to the outer circumference of the ring |
+| `TAB_SPINNER_INTERVAL_MS` | 100 | Interval of one frame of the spinner (milliseconds) |
 
-定数の定義場所: `src/presentation/constants.rs` の `layout` モジュール。
+Where the constants are defined: the `layout` module of `src/presentation/constants.rs`.
 
 ---
 
-## 3. タブアイテムの構造
+## 3. Structure of a tab item
 
-各タブは内部の `TabItem` 構造体として管理されます。
+Each tab is managed as the internal `TabItem` struct.
 
-| フィールド | 型 | 説明 |
+| Field | Type | Description |
 | --- | --- | --- |
-| `caption` | `String` | タブに表示するテキスト |
-| `icon` | `Option<HICON>` | タブアイコン（省略可） |
-| `loading` | `bool` | ディレクトリ列挙中か（#679）。立っている間はアイコンの代わりにスピナーを描く |
-| `locked` | `bool` | タブがロック中か（#1395）。× の代わりに錠を描き、× の当たり判定を立てない |
-| `color` | `Option<TagColor>` | タブの色分け（#1437）。下辺に色帯を描く（6.3.1） |
+| `caption` | `String` | The text shown on the tab |
+| `icon` | `Option<HICON>` | The tab icon (optional) |
+| `loading` | `bool` | Whether the directory is being enumerated (#679). While set, a spinner is drawn in place of the icon |
+| `locked` | `bool` | Whether the tab is locked (#1395). A lock is drawn in place of the ×, and the hit test of the × is not set |
+| `color` | `Option<TagColor>` | The color coding of the tab (#1437). A color band is drawn on the lower edge (6.3.1) |
 
-アイコンの所有権は `TabControl` が保持します。タブ削除時・アイコン差し替え時・`Drop` 時に `DestroyIcon` が呼ばれます。
+Ownership of the icon is held by `TabControl`. `DestroyIcon` is called when a tab is deleted, when the icon is swapped, and on `Drop`.
 
-`caption` にはカスタム名（#1437）があればそれが入ります。帯へ名前を書く経路（`Pane::sync_tabs` / `refresh_tab_label` / `relabel_tab_for_locale` / `add_tab_at` / `apply_decoration`）とタブ一覧（#1392）はすべて `Pane::tab_caption` を通ります。色と名前は**パス単位**（`VirtualPath::to_canonical_url()` の完全一致、`folder_views` と同じ流儀）で `TabDecorationManager` が持ち、同じ場所を開いたタブすべてに付きます。移動すればそのタブは移動先の装飾に替わります。書き込み口は `tab_ops::set_tab_color` と `tab_ops::rename_tab` の 2 つで、どちらも即座に `config.toml` の `tab_decorations` へ保存し、キーが一致するタブだけを `Pane::apply_decoration` で作り直します（無関係なタブの表示名を FS へ問い合わせ直さない）。装飾は全ウィンドウで共有しているので、他のウィンドウへは `AppMessage::TabDecorationsChanged { keys, text_changed }` を投函して同じ作り直しをさせます（`tab_ops::propagate_decorations`）。設定のインポートで装飾が変わったときも、変わった場所を同じ経路で全ウィンドウへ届けます。
+`caption` holds the custom name (#1437) if there is one. The routes that write a name to the band (`Pane::sync_tabs` / `refresh_tab_label` / `relabel_tab_for_locale` / `add_tab_at` / `apply_decoration`) and the tab list (#1392) all go through `Pane::tab_caption`. The color and the name are held by `TabDecorationManager` **per path** (an exact match of `VirtualPath::to_canonical_url()`, in the same style as `folder_views`), and attach to every tab that has opened the same place. If a tab navigates, it switches to the decoration of the destination. There are 2 write entries, `tab_ops::set_tab_color` and `tab_ops::rename_tab`, and both immediately save to `tab_decorations` in `config.toml` and rebuild only the tabs whose key matches with `Pane::apply_decoration` (the display names of unrelated tabs are not queried from the FS again). Decorations are shared by all windows, so `AppMessage::TabDecorationsChanged { keys, text_changed }` is posted to the other windows to make them do the same rebuild (`tab_ops::propagate_decorations`). When decorations change through a settings import as well, the changed places are delivered to all windows by the same route.
 
-`loading`・`locked`・`color` は index ではなく**項目**に持たせます。タブの増減・並べ替え（#901）で `items` ごと動くため、追随の規則を別途書かずに済みます。
+`loading`, `locked` and `color` are held by the **item** rather than by the index. Because `items` moves as a whole when tabs are added, removed or reordered (#901), no separate rule for following needs to be written.
 
 ---
 
-## 4. 状態管理
+## 4. State management
 
-`TabState` が `GWLP_USERDATA` に生ポインタとして格納され、`wnd_proc` から参照されます。
+`TabState` is stored as a raw pointer in `GWLP_USERDATA` and referenced from `wnd_proc`.
 
-| フィールド | 型 | 説明 |
+| Field | Type | Description |
 | --- | --- | --- |
-| `items` | `Vec<TabItem>` | タブアイテムの一覧 |
-| `layouts` | `Vec<TabLayout>` | 各タブの矩形（`layout::recompute` で再計算） |
-| `selected_index` | `Option<usize>` | 選択中タブのインデックス |
-| `hover` | `WindowHoverFade<TabHoverTarget>` | ホバー中の対象（タブ本体 / + ボタン / シェブロン）とフェード（#682）。3 者は幾何的に排他なので 1 本 |
-| `close_hover` | `WindowHoverFade<usize>` | ホバー中クローズボタンのタブインデックスとフェード（#682）。× はタブ本体と**同時に**ホバーするので別建て |
-| `pressed_tab_index` | `Option<usize>` | マウス押下中のタブインデックス |
-| `press_origin` | `Option<POINT>` | 左ボタンを押した位置（#901）。ドラッグ開始のしきい値判定にだけ使う |
-| `drag` | `Option<TabDrag>` | 進行中のドラッグ並べ替え（#901） |
-| `client_width` | `i32` | 帯の幅（#679）。`WM_SIZE` で更新し、タブ幅圧縮（#1255）と + ボタンの位置に使う |
-| `scroll_x` | `i32` | タブ列を左へ送った量（#1257）。0 が先頭。`layouts` には焼き込み済み |
-| `geometry` | `StripGeometry` | タブを見せる範囲・溢れているか・送り量の上限（#1257） |
-| `pressed_scroll` | `Option<ScrollDir>` | 押下中のシェブロン（#1257） |
-| `wheel_accum` | `i32` | 高分解能ホイールの `WHEEL_DELTA` 未満の回転を溜める（#1257） |
-| `drag_scroll_timer` | `bool` | ドラッグ中の端送り用 `SetTimer` を張っているか（#1257） |
-| `drag_hover_tab` | `Option<usize>` | ファイルドラッグが滞留しているタブ（#1498）。変わったときだけ切替タイマーを張り直す |
-| `drag_switch_timer` | `bool` | 自動切替用 `SetTimer` を張っているか（#1498） |
-| `drag_hover_pt` | `POINT` | 滞留している位置（#1498）。発火時に引き直して配置のずれを確かめる |
-| `pressed_new_tab` | `bool` | + ボタンを押下中か（#679） |
-| `spinner_phase` | `u32` | スピナーのコマ番号（#679）。`WM_TIMER` ごとに 1 増える |
-| `spinner_timer` | `bool` | スピナー用 `SetTimer` を張っているか（#679） |
-| `font` | `HFONT` | テキスト描画フォント |
-| `dpi` | `u32` | 現在の DPI（デフォルト 96） |
-| `colors` | `TabColors` | 描画カラーセット |
-| `tracking_mouse` | `bool` | `TrackMouseEvent` 登録済みフラグ |
-| `menu_target` | `Option<usize>` | 開いている右クリックメニューが対象にしているタブ（#1734）。表示 index で持ち、立っている間そのタブはポインタが離れていても hover の見た目で描く（8.9） |
-| `cross_drop_hint` | `Option<TabDropTarget>` | 反対ペインから運ばれてきたタブの落とし先の目印（#1417）。`NFTB_TAB_DRAG_OVER` で立ち `NFTB_TAB_DRAG_LEAVE` で倒れる。スロットなら挿入位置の縦線、+ ボタンならその hover |
-| `last_a11y` | `BarSignature` | 最後に支援技術へ WinEvent を送ったときの状態（#1222） |
-| `locale_epoch` | `Cell<u32>` | 言語切替（#1667）の版数（#1437）。タブの支援技術向け名前は色名を今のロケールで訳すが、変化検知の digest は訳す前の材料しか畳まないので、`apply_accessible_name` がこれを進めて digest に混ぜる |
+| `items` | `Vec<TabItem>` | The list of tab items |
+| `layouts` | `Vec<TabLayout>` | The rectangle of each tab (recomputed by `layout::recompute`) |
+| `selected_index` | `Option<usize>` | The index of the selected tab |
+| `hover` | `WindowHoverFade<TabHoverTarget>` | The hovered target (tab body / + button / chevron) and its fade (#682). The 3 are geometrically exclusive, so there is one |
+| `close_hover` | `WindowHoverFade<usize>` | The tab index of the hovered close button and its fade (#682). The × is hovered **at the same time** as the tab body, so it is kept separately |
+| `pressed_tab_index` | `Option<usize>` | The index of the tab the mouse is pressed on |
+| `press_origin` | `Option<POINT>` | The position where the left button was pressed (#901). Used only for the threshold decision of starting a drag |
+| `drag` | `Option<TabDrag>` | The drag reordering in progress (#901) |
+| `client_width` | `i32` | The width of the band (#679). Updated by `WM_SIZE`, and used for tab width compression (#1255) and the position of the + button |
+| `scroll_x` | `i32` | The amount the tab row has been scrolled to the left (#1257). 0 is the head. Already baked into `layouts` |
+| `geometry` | `StripGeometry` | The range in which tabs are shown, whether they overflow, and the upper limit of the scroll amount (#1257) |
+| `pressed_scroll` | `Option<ScrollDir>` | The chevron being pressed (#1257) |
+| `wheel_accum` | `i32` | Accumulates rotation of a high-resolution wheel smaller than `WHEEL_DELTA` (#1257) |
+| `drag_scroll_timer` | `bool` | Whether the `SetTimer` for edge scrolling during a drag is set (#1257) |
+| `drag_hover_tab` | `Option<usize>` | The tab on which a file drag is dwelling (#1498). The switch timer is set again only when it changes |
+| `drag_switch_timer` | `bool` | Whether the `SetTimer` for auto-switching is set (#1498) |
+| `drag_hover_pt` | `POINT` | The position where it is dwelling (#1498). Redrawn at firing to check for a shift in the placement |
+| `pressed_new_tab` | `bool` | Whether the + button is being pressed (#679) |
+| `spinner_phase` | `u32` | The frame number of the spinner (#679). Increases by 1 with each `WM_TIMER` |
+| `spinner_timer` | `bool` | Whether the `SetTimer` for the spinner is set (#679) |
+| `font` | `HFONT` | The font for drawing text |
+| `dpi` | `u32` | The current DPI (default 96) |
+| `colors` | `TabColors` | The drawing color set |
+| `tracking_mouse` | `bool` | Flag for `TrackMouseEvent` having been registered |
+| `menu_target` | `Option<usize>` | The tab that the open right-click menu targets (#1734). Held as a display index, and while set that tab is drawn in the hover look even if the pointer has left (8.9) |
+| `cross_drop_hint` | `Option<TabDropTarget>` | The marker of the drop target for a tab carried from the opposite pane (#1417). Set by `NFTB_TAB_DRAG_OVER` and cleared by `NFTB_TAB_DRAG_LEAVE`. For a slot, a vertical line at the insertion position; for the + button, its hover |
+| `last_a11y` | `BarSignature` | The state when a WinEvent was last sent to assistive technology (#1222) |
+| `locale_epoch` | `Cell<u32>` | The version number of the language switch (#1667) (#1437). The assistive-technology name of a tab translates the color name in the current locale, but the digest for change detection folds only the material before translation, so `apply_accessible_name` advances this and mixes it into the digest |
 
-初期値は `TabState::default()` が与えます（`dpi = 96`、`client_width = TAB_MIN_WIDTH` ＝ 生成時のプレースホルダー幅、他はゼロ値）。
+The initial values are given by `TabState::default()` (`dpi = 96`, `client_width = TAB_MIN_WIDTH` = the placeholder width at creation, everything else zero values).
 
-`pressed_tab_index` / `press_origin` / `drag` は**表示順の index と押下の途中状態**なので、タブの増減・並べ替えの前後で必ず捨てます（`forget_press`）。持ち越すと、離した時点で別のタブを動かしてしまいます（#901）。
+`pressed_tab_index` / `press_origin` / `drag` are **display-order indices and in-progress press states**, so they must always be discarded before and after tabs are added, removed or reordered (`forget_press`). If carried over, a different tab would be moved at the moment of release (#901).
 
 ---
 
-## 5. タブレイアウト計算
+## 5. Tab layout calculation
 
-`layout::recompute(state, hwnd)` が各タブの矩形を左から順に計算します。**枚数・キャプション・DPI・帯の幅が変わったら必ず呼びます**（`WM_SIZE` からも呼ぶため、`TabControl` のメソッドではなく `TabState` を取る自由関数です。`wnd_proc` が `GWLP_USERDATA` から引けるのは状態だけです）。
+`layout::recompute(state, hwnd)` calculates the rectangle of each tab in order from the left. **It must always be called when the count, the captions, the DPI or the width of the band changes** (because it is also called from `WM_SIZE`, it is a free function that takes `TabState`, not a method of `TabControl`. All `wnd_proc` can fetch from `GWLP_USERDATA` is the state).
 
 ```text
 [left_pad][icon(16px)][icon_gap][  text  ][close_gap][×(16px)][right_pad]
  ←————————————————— tab_w (≥ TAB_MIN_WIDTH) —————————————————→
 ```
 
-- 自然幅 `= left_pad + icon_size + icon_gap + text_w + close_gap + close_size + right_pad`
-- 自然幅は `TAB_MIN_WIDTH` を下回らない
-- テキスト幅は `GetTextExtentPoint32W` で実測（フォント未設定時は `文字数 × 8px`）
-- アイコン・クローズボタンは縦中央揃え
+- Natural width `= left_pad + icon_size + icon_gap + text_w + close_gap + close_size + right_pad`
+- The natural width does not fall below `TAB_MIN_WIDTH`
+- The text width is measured with `GetTextExtentPoint32W` (when no font is set, `number of characters × 8px`)
+- The icon and the close button are vertically centered
 
-`TabLayout` が保持する矩形:
+The rectangles that `TabLayout` holds:
 
-| フィールド | 説明 |
+| Field | Description |
 | --- | --- |
-| `tab_rect` | タブ全体の矩形 |
-| `icon_rect` | アイコン描画領域 |
-| `text_rect` | テキスト描画領域 |
-| `close_btn_rect` | クローズボタン（×）の当たり判定・描画領域 |
+| `tab_rect` | The rectangle of the whole tab |
+| `icon_rect` | The icon drawing area |
+| `text_rect` | The text drawing area |
+| `close_btn_rect` | The hit-test and drawing area of the close button (×) |
 
-### 5.1 タブ幅圧縮（#1255）
+### 5.1 Tab width compression (#1255)
 
-タブが増えて自然幅のままでは収まらないとき、**上限幅を下げて**全タブを帯へ収めます（Explorer / Files と同じ振る舞い）。
+When tabs increase and no longer fit at their natural widths, **the upper limit of the width is lowered** to fit all the tabs into the band (the same behavior as Explorer / Files).
 
-- タブに使える幅 ＝ `client_width - new_tab_button::reserved_width(dpi)`（+ ボタンの場所を必ず残す）
-- `Σ min(自然幅ᵢ, cap) ≤ 使える幅` を満たす**最大の `cap`** を二分探索し、各タブを `min(自然幅, cap)` で並べる
-- したがって**短いタブは自然幅のまま、長いタブだけが `cap` まで詰まります**。一律の比例縮小にすると、収まっている短いタブまで無駄に縮んでキャプションが消えます
-- `cap` の下限は `TAB_MIN_WIDTH`。これはキャプション以外が占める幅（`chrome_width`）を上回るよう決めてあり、最小幅まで詰めてもアイコンと×は潰れず、テキスト矩形も反転しません。溢れたキャプションは `DT_END_ELLIPSIS` で省略されます
-- **最小幅でも収まらない枚数**（96dpi・帯 800px でおよそ 13 枚以上、144dpi・帯 749px では 8 枚以上）では `cap` は下限で止まり、タブ列は帯を超えます。ここから先へは横スクロール（5.3）で届きます
+- The width usable by tabs = `client_width - new_tab_button::reserved_width(dpi)` (the place for the + button is always left)
+- Binary-search the **largest `cap`** that satisfies `Σ min(natural widthᵢ, cap) ≤ usable width`, and lay out each tab at `min(natural width, cap)`
+- Therefore **short tabs stay at their natural width, and only long tabs are squeezed down to `cap`**. A uniform proportional shrink would needlessly shrink even short tabs that already fit, and their captions would disappear
+- The lower limit of `cap` is `TAB_MIN_WIDTH`. It is decided so as to exceed the width occupied by everything other than the caption (`chrome_width`), so even when squeezed to the minimum width the icon and × are not crushed and the text rectangle is not inverted. An overflowing caption is abbreviated with `DT_END_ELLIPSIS`
+- At **a count that does not fit even at the minimum width** (about 13 or more tabs at 96dpi with an 800px band, 8 or more at 144dpi with a 749px band), `cap` stops at the lower limit and the tab row exceeds the band. Beyond that point, tabs are reached by horizontal scrolling (5.3)
 
-圧縮量は状態として持たず毎回導出するので、帯を広げれば自然幅へ戻ります。
+The amount of compression is not held as state and is derived every time, so widening the band returns to the natural width.
 
-### 5.2 新規タブ(+)ボタンの配置（#679）
+### 5.2 Placement of the new tab (+) button (#679)
 
-+ ボタンは `layouts` には入らず、`new_tab_button::rect_for(layouts, geometry, client_width, dpi)` が使用時に導出します。
+The + button is not put into `layouts`, and `new_tab_button::rect_for(layouts, geometry, client_width, dpi)` derives it at the time of use.
 
 ```text
-[ タブ1 ][ タブ2 ][ タブ3 ] gap [ + ] … margin … │帯の右端
+[ Tab 1 ][ Tab 2 ][ Tab 3 ] gap [ + ] … margin … │ right edge of the band
 ```
 
-- 既定位置は末尾タブの右端 + `TAB_NEW_BUTTON_GAP`
-- 帯からはみ出す場合は **右端（`client_width - TAB_NEW_BUTTON_MARGIN`）へクランプ**する
-- `reserved_width(dpi) = GAP + SIZE + MARGIN`（DPI スケール後の和）がボタンの占有幅で、タブ幅圧縮（5.1）はこれを差し引いた残りへタブを収めます。クランプが効き始める境界そのものなので、**同じ定数から同じ順序で**導きます（別々に組み立てると DPI スケールの端数でずれ、圧縮したのにクランプが起きます）
+- The default position is the right edge of the last tab + `TAB_NEW_BUTTON_GAP`
+- If it protrudes from the band, it is **clamped to the right edge (`client_width - TAB_NEW_BUTTON_MARGIN`)**
+- `reserved_width(dpi) = GAP + SIZE + MARGIN` (the sum after DPI scaling) is the width the button occupies, and tab width compression (5.1) fits the tabs into the remainder after subtracting it. It is exactly the boundary at which the clamp starts to take effect, so **derive them from the same constants in the same order** (if assembled separately, the fractions of the DPI scaling would make them drift, and the clamp would occur even though compression was done)
 
-横スクロール中（5.3）は末尾タブを見ずに**常に右端へ固定**します。送り量で末尾タブの右端が動くため、追従させると末尾まで送ったときにボタンが右シェブロンの上へ戻ってしまうからです。窓の外側は最初からボタンの場所として予約されているので、タブと重なることはありません（重なった場合に**描画・ヒットテストとも + が優先**される規則は保険として残っています。描画順もタブの後）。
+During horizontal scrolling (5.3), it is **always fixed to the right edge** without looking at the last tab. The scroll amount moves the right edge of the last tab, so if it followed, scrolling to the end would return the button on top of the right chevron. The outside of the window is reserved for the button from the beginning, so it never overlaps the tabs (the rule that, in case of overlap, **the + takes priority in both drawing and hit testing** remains as insurance. The drawing order too is after the tabs).
 
-### 5.3 横スクロール（#1257）
+### 5.3 Horizontal scrolling (#1257)
 
-タブ幅圧縮（5.1）が下限で止まる枚数では、タブ列は見せる範囲（窓）を超えます。そこへ到達する手段が横スクロールで、送り量は `TabState::scroll_x` 1 本に集約します。
+At a count where tab width compression (5.1) stops at the lower limit, the tab row exceeds the range shown (the window). The means of reaching there is horizontal scrolling, and the scroll amount is consolidated into the single `TabState::scroll_x`.
 
 ```text
-溢れていない: │[ タブ1 ][ タブ2 ] gap [ + ] … margin … │
-溢れている  : │[◀]  [ タブ列を覗く窓 ]  [▶] [+] │
+Not overflowing: │[ Tab 1 ][ Tab 2 ] gap [ + ] … margin … │
+Overflowing    : │[◀]  [ window onto the tab row ]  [▶] [+] │
 ```
 
-- **送り量は配置へ焼き込みます。** `layout::place` の原点が「窓の左端 − `scroll_x`」なので、`layouts` は**常にクライアント座標**です。ヒットテスト・ドラッグ並べ替え（#901）・支援技術への公開（#1222）・+ ボタン（#679）はどれも `layouts` を読むだけで、送り量を各経路で足し直す必要がありません（足し忘れは経路の数だけ再発するため、変換は 1 か所に閉じ込めます）
-- `scroll_x` を書き換える入口は `scroll::set_scroll` だけです。配置は作り直さず平行移動で済ませます（送っても幅は変わらないのでキャプションを測り直す必要がない）
-- **窓**は溢れているときだけ狭まります。`scroll::viewport` が `reserved_left = MARGIN + SIZE + GAP` と `reserved_right = GAP + SIZE`、そして + ボタンの `reserved_width` を差し引いて決め、シェブロンの矩形（`scroll::button_rect`）も**同じ値から**組み立てます
-- 送る手段は 3 つ。**シェブロン**は 1 クリックで「切れている次の 1 枚がちょうど収まる位置」まで（固定幅で送ると幅がまちまちなとき端で必ず 1 枚が半端に切れます）。**ホイール**は 1 ノッチ `TAB_SCROLL_WHEEL_STEP`（手前へ回すと右へ送る。高分解能ホイールの端数は `wheel_accum` に溜める）。**ドラッグ中の端送り**は 8.6 を参照
-- 端に着いたシェブロンは押しても動かず、`tab_disabled_text_color` で淡く描き、hover も出しません。支援技術へは `UNAVAILABLE` として公開します（13）
-- 選択が変わる経路（`set_current_sel` / `select_tab`）は `scroll_into_view` でそのタブが窓に入るまで送ります。**配置を作り直す `layout::recompute` では追いかけません** — 背景の列挙がキャプションを書き換えるたびに、手で送った位置が巻き戻るためです。帯が広がって溢れが解消したときは `scroll_x` が 0 へ丸め戻されます
+- **The scroll amount is baked into the placement.** The origin of `layout::place` is "the left edge of the window − `scroll_x`", so `layouts` is **always in client coordinates**. Hit testing, drag reordering (#901), exposure to assistive technology (#1222) and the + button (#679) all just read `layouts`, and there is no need to add the scroll amount again in each route (forgetting to add it would recur as many times as there are routes, so the conversion is confined to one place)
+- The only entry that rewrites `scroll_x` is `scroll::set_scroll`. The placement is not rebuilt but is handled by a parallel translation (scrolling does not change the widths, so the captions need not be measured again)
+- The **window** narrows only while overflowing. `scroll::viewport` decides it by subtracting `reserved_left = MARGIN + SIZE + GAP` and `reserved_right = GAP + SIZE`, and the + button's `reserved_width`, and the chevron rectangles (`scroll::button_rect`) are also assembled **from the same values**
+- There are 3 means of scrolling. A **chevron** scrolls, per click, to "the position where the next cut-off tab just fits" (scrolling by a fixed width would always leave one tab cut off partway at the edge when the widths vary). The **wheel** scrolls `TAB_SCROLL_WHEEL_STEP` per notch (rolling toward you scrolls right. The fractions of a high-resolution wheel accumulate in `wheel_accum`). For **edge scrolling during a drag**, see 8.6
+- A chevron that has reached the end does not move when pressed, is drawn faintly in `tab_disabled_text_color`, and shows no hover either. It is exposed to assistive technology as `UNAVAILABLE` (13)
+- The routes where the selection changes (`set_current_sel` / `select_tab`) scroll with `scroll_into_view` until that tab enters the window. **`layout::recompute`, which rebuilds the placement, does not chase** — otherwise the position scrolled by hand would be rewound every time a background enumeration rewrites a caption. When the band widens and the overflow is resolved, `scroll_x` is rounded back to 0
 
 ---
 
-## 6. 描画仕様
+## 6. Drawing specification
 
-### 6.1 ちらつき防止
+### 6.1 Flicker prevention
 
-- `WM_ERASEBKGND` を抑止（`LRESULT(1)` を返す）
-- `WM_PAINT` でオフスクリーンの互換 DC にすべて描画してから `BitBlt` で転送（ダブルバッファリング）
+- Suppress `WM_ERASEBKGND` (return `LRESULT(1)`)
+- In `WM_PAINT`, draw everything to an off-screen compatible DC and then transfer with `BitBlt` (double buffering)
 
-### 6.2 タブ背景
+### 6.2 Tab background
 
-選択状態・ホバー状態に応じて背景色を切り替えます。
+The background color is switched according to the selected and hover states.
 
-| 状態 | 使用色 |
+| State | Color used |
 | --- | --- |
-| 選択中 | `tab_selected_bg` |
-| ホバー中（非選択） | `tab_hover_bg`（`tab_normal_bg` からの補間で出入りする, #682） |
-| 通常 | `tab_normal_bg` |
+| Selected | `tab_selected_bg` |
+| Hovered (not selected) | `tab_hover_bg` (enters and leaves by interpolation from `tab_normal_bg`, #682) |
+| Normal | `tab_normal_bg` |
 
-選択中またはホバー中のタブは **上辺のみ角丸** で描画します。
-実装: `CreateRoundRectRgn` と `CreateRectRgn` を `RGN_OR` で合成し `FillRgn` で塗りつぶします。
+A selected or hovered tab is drawn with **only the top edge rounded**.
+Implementation: combine `CreateRoundRectRgn` and `CreateRectRgn` with `RGN_OR` and fill with `FillRgn`.
 
-ハイコントラスト（#905）では角丸を落として直角で塗り、ホバーは面ではなく `hover_stroke` の 1px 枠で示します。選択タブだけは面（`COLOR_HIGHLIGHT`）を残します — 地とコンテンツレイヤーが同色になるため、面を作らないとどのタブが選択中か分からなくなるからです。
+In high contrast (#905), the rounded corners are dropped and it is filled with right angles, and hover is shown not by a surface but by a 1px border of `hover_stroke`. Only the selected tab keeps its surface (`COLOR_HIGHLIGHT`) — because the background and the content layer become the same color, without a surface it would be impossible to tell which tab is selected.
 
-### 6.3 下辺区切り線
+### 6.3 Lower-edge separator
 
-非選択タブの下辺に `tab_separator_color` で 1px の区切り線を描画します。
-選択中タブには描画しません。
+A 1px separator is drawn on the lower edge of a non-selected tab with `tab_separator_color`.
+It is not drawn on the selected tab.
 
-### 6.3.1 色帯（#1437）
+### 6.3.1 Color band (#1437)
 
-`TabItem::color` が立っているタブは、区切り線の**後**に下辺へ高さ `3 * dpi / 96`（最低 1px）の色帯を塗ります（区切り線を覆う）。選択中タブにも描きます。色はタグと同じ固定パレット（`TagColor`、実効色は `tag_badges::palette_colorref` がライト/ダークで引き分ける）で、`TabColors::tab_accent` に解決済みの値を持ちます。ハイコントラストでは色帯を描きません（名前は残る。タグの色の丸と同じ扱い）。色が唯一の手掛かりにならないよう、支援技術向けの名前は `"{キャプション}, {色名}"` になります（13 節）。
+A tab with `TabItem::color` set has a color band of height `3 * dpi / 96` (at least 1px) painted on its lower edge **after** the separator (covering the separator). It is drawn on the selected tab too. The color is the same fixed palette as tags (`TagColor`, with the effective color picked for light/dark by `tag_badges::palette_colorref`), and `TabColors::tab_accent` holds the resolved value. In high contrast the color band is not drawn (the name remains. The same handling as the color dot of a tag). So that color is not the only clue, the name for assistive technology is `"{caption}, {color name}"` (section 13).
 
-### 6.4 アイコン
+### 6.4 Icon
 
-`HICON` が設定されている場合のみ `DrawIconEx` で描画します（`DI_NORMAL`）。
+Only when an `HICON` is set is it drawn with `DrawIconEx` (`DI_NORMAL`).
 
-`loading` が立っているタブでは、アイコンの代わりに読み込み中スピナー（6.7）を同じ `icon_rect` へ描きます。`HICON` は保持したままなので、列挙が終われば元の絵に戻ります。
+For a tab with `loading` set, the loading spinner (6.7) is drawn in the same `icon_rect` in place of the icon. The `HICON` is kept, so when the enumeration ends it returns to the original picture.
 
-### 6.5 テキスト
+### 6.5 Text
 
-- フォント: `apply_theme` で設定された `HFONT`
-- 背景モード: `TRANSPARENT`
-- 描画は `presentation::text_draw::draw_text` 経由（`DrawTextW` の直呼びではない）
-- 描画フラグ: `DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX`
-- テキストが長すぎる場合は末尾を `…` で省略
+- Font: the `HFONT` set by `apply_theme`
+- Background mode: `TRANSPARENT`
+- Drawing goes through `presentation::text_draw::draw_text` (not a direct call of `DrawTextW`)
+- Drawing flags: `DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX`
+- If the text is too long, the end is abbreviated with `…`
 
-文字色は選択状態で切り替えます。
+The text color is switched by the selection state.
 
-| 状態 | 使用色 |
+| State | Color used |
 | --- | --- |
-| 選択中 | `tab_selected_text_color` |
-| 通常 | `tab_text_color` |
+| Selected | `tab_selected_text_color` |
+| Normal | `tab_text_color` |
 
-ライト/ダークでは両者が同値のため、実際に差が出るのはハイコントラスト（#905）のときだけです。
+In light/dark the two have the same value, so a difference actually appears only in high contrast (#905).
 
-### 6.6 クローズボタン（×）
+### 6.6 Close button (×)
 
-2 本の斜め線を `BeginPath / StrokePath` で描画します。
+Two diagonal lines are drawn with `BeginPath / StrokePath`.
 
-| 状態 | 使用色 |
+| State | Color used |
 | --- | --- |
-| ホバー中 | `tab_close_hover_color` |
-| 選択中タブ上（ハイコントラストのみ） | `tab_selected_text_color` |
-| 通常 | `tab_close_normal_color` |
+| Hovered | `tab_close_hover_color` |
+| On the selected tab (high contrast only) | `tab_selected_text_color` |
+| Normal | `tab_close_normal_color` |
 
-上から順に評価されます。ハイコントラストで選択タブの ×が選択面へ沈むのを防ぐため、
-選択タブ上ではテキストと同じ色に揃えます（#905）。ライト/ダークでは補助色のままです。
+They are evaluated from the top. To prevent the × of the selected tab from sinking into the selection surface in high contrast,
+it is matched to the same color as the text on the selected tab (#905). In light/dark it stays the auxiliary color.
 
-ペン幅: `(dpi × 2 / 96).max(2)` px（96dpi で 2px）
+Pen width: `(dpi × 2 / 96).max(2)` px (2px at 96dpi)
 
-**ロック中のタブ（`TabItem::locked`, #1395）は × を描かず、同じ矩形に錠のグリフ**
-（Segoe Fluent Icons `U+E72E`、`glyph_icon::icon_font`）を通常色（`tab_close_normal_color`）で描きます。
-hover の面・警告色への寄せは出しません——押しても閉じないので、押せそうに見せないためです。
-当たり判定も同じ規則で、`event_handler::hits_close_button` がロック中のタブでは常に偽を返します
-（hover の追跡と `WM_LBUTTONUP` の両方がここを通る）。錠の上で左クリックするとタブの選択になります。
-値の出どころは `Tab::attrs.locked` で、`Pane::sync_tab_locks` / `TabControlOperation::set_tab_locked` が押し込みます。
+**A locked tab (`TabItem::locked`, #1395) does not draw the ×, and draws a lock glyph in the same rectangle**
+(Segoe Fluent Icons `U+E72E`, `glyph_icon::icon_font`) in the normal color (`tab_close_normal_color`).
+The hover surface and the shift toward the warning color are not shown — pressing it does not close, so it is not made to look pressable.
+The hit test follows the same rule, and `event_handler::hits_close_button` always returns false for a locked tab
+(both the hover tracking and `WM_LBUTTONUP` pass through here). A left click on the lock selects the tab.
+The source of the value is `Tab::attrs.locked`, pushed in by `Pane::sync_tab_locks` / `TabControlOperation::set_tab_locked`.
 
-### 6.6.1 ドラッグ中の描画（#901）
+### 6.6.1 Drawing during a drag (#901)
 
-ドラッグ並べ替えの進行中は `layouts` を作り直さず、描画時に平行移動して見せます。
+While a drag reordering is in progress, `layouts` is not rebuilt, and the tabs are shown translated at drawing time.
 
-- 掴んでいないタブは「落とした後の並び」で詰め直した位置（`drag::slide_offsets`）へ描く
-- 掴んだタブはポインタ追従の移動量（`drag::clamp_offset`）で、**最後に**（他タブの上へ）描く
-- 掴んでいる間は hover 扱いで描いて地から浮かせる。×ボタンの hover は出さない
+- Tabs that are not grabbed are drawn at the positions repacked into "the order after the drop" (`drag::slide_offsets`)
+- The grabbed tab is drawn with the movement amount that follows the pointer (`drag::clamp_offset`), **last** (on top of the other tabs)
+- While grabbed, it is drawn as hover to lift it off the background. The hover of the × button is not shown
 
-ドロップ先のインジケーターは引きません。詰め直しでできた**空き**がその合図になります（線を引いても、追従して浮いているタブがちょうどその上に重なって見えない）。
+No indicator is drawn at the drop destination. The **gap** made by the repacking serves as that signal (even if a line were drawn, the floating tab following the pointer would overlap exactly on it and it would not be seen).
 
-### 6.7 読み込み中スピナー（#679）
+### 6.7 Loading spinner (#679)
 
-ディレクトリ列挙中（`Tab::in_flight_listing`, #533）のタブは、アイコン領域に Win11 の ProgressRing 風の円弧を描きます。
+For a tab whose directory is being enumerated (`Tab::in_flight_listing`, #533), an arc in the style of the Win11 ProgressRing is drawn in the icon area.
 
-| 項目 | 値 |
+| Item | Value |
 | --- | --- |
-| 描画領域 | `icon_rect` を `TAB_SPINNER_INSET` だけ内側へ寄せた矩形 |
-| 線幅 | `TAB_SPINNER_THICKNESS × dpi / 96`（最低 1px） |
-| 円弧の角度 | 90°（`SWEEP_DEGREES`） |
-| 1 コマの回転 | 24°（15 コマで 1 回転 ＝ 1.5 秒） |
-| 色 | `tab_spinner_color` |
+| Drawing area | The rectangle of `icon_rect` pulled inward by `TAB_SPINNER_INSET` |
+| Line width | `TAB_SPINNER_THICKNESS × dpi / 96` (at least 1px) |
+| Angle of the arc | 90° (`SWEEP_DEGREES`) |
+| Rotation per frame | 24° (15 frames per rotation = 1.5 seconds) |
+| Color | `tab_spinner_color` |
 
-- 描画は GDI+（`AaCanvas::draw_arc`）でアンチエイリアス付き。GDI+ が使えない環境では GDI の `AngleArc` へフォールバックします（回転の向きは GDI+ と揃わないことがあります）
-- コマ送りは `SetTimer`（`TAB_SPINNER_INTERVAL_MS` = 100ms）。読み込み中のタブが 1 枚も無くなったら `KillTimer` してコマ番号を 0 へ戻します
-- **アニメーション無効時**（`SPI_GETCLIENTAREAANIMATION` が false）はタイマーを張らず、コマ 0 の静止画として描きます。取得に失敗した場合は有効側（＝既定）に倒します
-- 設定の**変更**にも追随します。子ウィンドウには `WM_SETTINGCHANGE` が届かないため、メインウィンドウが `SPI_SETCLIENTAREAANIMATION` を受けて `LayoutController::refresh_animation_setting` から各タブバーの `refresh_animation_setting()` を呼びます（読み込み状態は変えず、タイマーだけ張り直す）
+- Drawing is anti-aliased with GDI+ (`AaCanvas::draw_arc`). In environments where GDI+ cannot be used, it falls back to GDI's `AngleArc` (the direction of rotation may not match GDI+)
+- Frame advance is by `SetTimer` (`TAB_SPINNER_INTERVAL_MS` = 100ms). When no loading tab remains, `KillTimer` is called and the frame number is returned to 0
+- **When animation is disabled** (`SPI_GETCLIENTAREAANIMATION` is false), the timer is not set, and it is drawn as a still image of frame 0. If the acquisition fails, it falls to the enabled side (= the default)
+- It also follows **changes** of the setting. `WM_SETTINGCHANGE` does not reach child windows, so the main window receives `SPI_SETCLIENTAREAANIMATION` and calls the `refresh_animation_setting()` of each tab bar from `LayoutController::refresh_animation_setting` (the loading state is not changed; only the timer is set again)
 
-### 6.8 新規タブ(+)ボタン（#679）
+### 6.8 New tab (+) button (#679)
 
-コマンドバーの `AppBarButton`（#677）に倣い、通常時は枠も塗りも描かず帯と一体にします。
+Modeled on the command bar's `AppBarButton` (#677), in the normal state it draws neither a border nor a fill, and is integrated with the band.
 
-| 状態 | 表現 |
+| State | Representation |
 | --- | --- |
-| ホバー中 | `tab_hover_bg` の角丸バックプレート（`AaCanvas::fill_round_rect`、半径 `TAB_CORNER_RADIUS`） |
-| ホバー中（ハイコントラスト） | `hover_stroke` の 1px 枠（`FrameRect`） |
-| 通常 | バックプレートなし |
+| Hovered | A rounded back plate of `tab_hover_bg` (`AaCanvas::fill_round_rect`, radius `TAB_CORNER_RADIUS`) |
+| Hovered (high contrast) | A 1px border of `hover_stroke` (`FrameRect`) |
+| Normal | No back plate |
 
-グリフは Fluent の `Add`（`E710`）を `tab_text_color` で描きます。`HICON` は作らず、アイコンフォント（`glyph_icon::icon_font`）のまま `DrawTextW` で中央へ置きます（パンくずのシェブロン #676 と同じ）。
+The glyph is Fluent's `Add` (`E710`), drawn in `tab_text_color`. No `HICON` is made; the icon font (`glyph_icon::icon_font`) is placed in the center with `DrawTextW` as it is (the same as the breadcrumb chevron #676).
 
-### 6.9 横スクロールのシェブロン（#1257）
+### 6.9 Chevrons for horizontal scrolling (#1257)
 
-溢れているときだけ、窓の外側に `ChevronLeft`（`E76B`）/ `ChevronRight`（`E76C`）を描きます。作りは + ボタン（6.8）と共通（`draw_bar_button`）で、hover のバックプレートも同じです。
+Only while overflowing, `ChevronLeft` (`E76B`) / `ChevronRight` (`E76C`) are drawn outside the window. The construction is shared with the + button (6.8) (`draw_bar_button`), and the hover back plate is also the same.
 
-| 状態 | グリフ色 | hover |
+| State | Glyph color | Hover |
 | --- | --- | --- |
-| 送れる | `tab_text_color` | バックプレートあり |
-| 端に着いた | `tab_disabled_text_color` | 出さない |
+| Can scroll | `tab_text_color` | With a back plate |
+| Reached the end | `tab_disabled_text_color` | Not shown |
 
-**タブは窓でクリップしてから描きます**（`SaveDC` → `IntersectClipRect` → 描画 → `RestoreDC`）。窓の外までタブ列が続くので、切らずに描くとシェブロンや + の上へ被さります。GDI+ の描画面（`AaCanvas`）は生成時の HDC のクリップを引き継ぐため、**クリップを張ってから作ります**（後から張ってもスピナーの円弧には効きません）。帯の付属物はクリップを外してから描きます。
+**The tabs are clipped to the window before being drawn** (`SaveDC` → `IntersectClipRect` → drawing → `RestoreDC`). The tab row continues beyond the window, so drawing without clipping would overlap the chevrons and the +. The GDI+ drawing surface (`AaCanvas`) inherits the clip of the HDC at the time of creation, so **set the clip before creating it** (setting it afterwards has no effect on the spinner's arc). The accessories of the band are drawn after removing the clip.
 
 ---
 
-## 7. カラー仕様
+## 7. Color specification
 
-`TabColors` 構造体で管理し、`apply_theme` 経由でテーマから設定されます。実値はハードコードでは
-なく、`TabColors::from_tokens(&ColorTokens)` がカラートークン（#671）から導出します。
+It is managed by the `TabColors` struct and set from the theme via `apply_theme`. The actual values are not hard-coded;
+`TabColors::from_tokens(&ColorTokens)` derives them from the color tokens (#671).
 
-| フィールド | 由来するトークン | 説明 |
+| Field | Originating token | Description |
 | --- | --- | --- |
-| `tab_selected_bg` | `layer_fill_default`（HC: `selection_fill`） | 選択中タブの背景色 |
-| `tab_normal_bg` | `solid_background_base` | 非選択タブの背景色 |
-| `tab_hover_bg` | `subtle_fill_secondary` | ホバー中タブの背景色 |
-| `tab_text_color` | `text_primary` | タブテキスト色 |
-| `tab_selected_text_color` | `text_primary`（HC: `selection_text`） | 選択中タブのテキスト色。HC 以外は `tab_text_color` と同値 |
-| `tab_close_normal_color` | `text_secondary` | クローズボタン通常色 |
-| `tab_close_hover_color` | `system_fill_critical` | クローズボタンホバー色 |
-| `tab_separator_color` | `divider_stroke_default` | 下辺区切り線色 |
-| `hover_stroke` | `hover_stroke` | HC でホバーを示す 1px 枠の色 |
-| `tab_spinner_color` | `accent_fill_default`（HC: `text_primary`） | 読み込み中スピナーの色 |
-| `tab_disabled_text_color` | `text_disabled` | 端に着いた横スクロールのシェブロンの色（#1257） |
-| `high_contrast` | `high_contrast` | HC 配色か（角丸とホバー塗りを落とす） |
-| `tab_accent` | タグのパレット（`tag_badges::palette_colorref`。HC: すべて `None`） | 色帯の色（#1437）。`TagColor::ALL` の順。`accent_for(color)` で引く |
+| `tab_selected_bg` | `layer_fill_default` (HC: `selection_fill`) | Background color of the selected tab |
+| `tab_normal_bg` | `solid_background_base` | Background color of a non-selected tab |
+| `tab_hover_bg` | `subtle_fill_secondary` | Background color of the hovered tab |
+| `tab_text_color` | `text_primary` | Tab text color |
+| `tab_selected_text_color` | `text_primary` (HC: `selection_text`) | Text color of the selected tab. Except in HC, the same value as `tab_text_color` |
+| `tab_close_normal_color` | `text_secondary` | Normal color of the close button |
+| `tab_close_hover_color` | `system_fill_critical` | Hover color of the close button |
+| `tab_separator_color` | `divider_stroke_default` | Color of the lower-edge separator |
+| `hover_stroke` | `hover_stroke` | Color of the 1px border that indicates hover in HC |
+| `tab_spinner_color` | `accent_fill_default` (HC: `text_primary`) | Color of the loading spinner |
+| `tab_disabled_text_color` | `text_disabled` | Color of a horizontal-scroll chevron that has reached the end (#1257) |
+| `high_contrast` | `high_contrast` | Whether it is the HC color scheme (drops the rounded corners and the hover fill) |
+| `tab_accent` | The tag palette (`tag_badges::palette_colorref`. HC: all `None`) | Color of the color band (#1437). In the order of `TagColor::ALL`. Looked up with `accent_for(color)` |
 
-定義場所: `src/presentation/theme.rs`（トークンの実値は [テーマ仕様](theme.md)）
+Where it is defined: `src/presentation/theme.rs` (the actual values of the tokens are in the [Theme specification](theme.md))
 
 ---
 
-## 8. マウス操作とイベント
+## 8. Mouse operations and events
 
-### 8.0 タブの当たり判定は `tab_at` 1 か所（#1257）
+### 8.0 The hit test of a tab is the single `tab_at` (#1257)
 
-ホバー・押下・離し・中クリック・`TabControlOperation::hit_test`（コンテキストメニューの「タブを閉じる」）は、**すべて `event_handler::tab_at` を通ります**。規則は 2 つ:
+Hover, press, release, middle click, and `TabControlOperation::hit_test` (the "Close Tab" of the context menu) **all go through `event_handler::tab_at`**. There are 2 rules:
 
-- 帯の付属物（+ ボタン #679 / シェブロン #1257）の上は「タブではない」
-- **窓の外も「タブではない」** — 配置は窓の外まで続いているので、素の矩形走査だと横スクロールで切れているタブが付属物の隙間から掴めてしまい、見えていないタブが選ばれたり閉じたりします
+- On the accessories of the band (the + button #679 / chevrons #1257) is "not a tab"
+- **Outside the window is also "not a tab"** — the placement continues beyond the window, so with a plain rectangle scan, tabs cut off by horizontal scrolling could be grabbed through the gaps of the accessories, and an invisible tab would be selected or closed
 
-判定を各ハンドラーに書くと、入口の数だけ取りこぼしが再発します。
+If the decision were written in each handler, omissions would recur as many times as there are entry points.
 
-### 8.1 タブ選択（左クリック）
+### 8.1 Tab selection (left click)
 
-`WM_LBUTTONDOWN` で押下タブを記録し、`WM_LBUTTONUP` で同一タブ上でリリースされた場合に選択を確定します。
+`WM_LBUTTONDOWN` records the pressed tab, and `WM_LBUTTONUP` confirms the selection when released on the same tab.
 
-- クローズボタン上でなければ → タブ選択（`AppMessage::TabSelected` を親に送信）
-- クローズボタン上であれば → タブを閉じる（`AppMessage::CloseTab` を親に送信）
+- If not on the close button → tab selection (send `AppMessage::TabSelected` to the parent)
+- If on the close button → close the tab (send `AppMessage::CloseTab` to the parent)
 
-`SetCapture` / `ReleaseCapture` でドラッグアウト時のリリース漏れを防ぎます。
+`SetCapture` / `ReleaseCapture` prevents a missed release when dragging out.
 
-押下・ドラッグの状態は `ReleaseCapture` より**先に**回収します。解放は `WM_CAPTURECHANGED` を同期で呼び、そのハンドラーは（奪われた場合と区別が付かないため）押下ごと中止として捨てるからです。
+The press and drag state are collected **before** `ReleaseCapture`. Releasing calls `WM_CAPTURECHANGED` synchronously, and its handler discards the press altogether as an abort (because it cannot tell it apart from the capture having been taken away).
 
-### 8.2 タブを閉じる（中クリック）
+### 8.2 Closing a tab (middle click)
 
-`WM_MBUTTONUP` でカーソル下のタブに `AppMessage::CloseTab` を送信します。判定は 8.0 の `tab_at` なので、帯の付属物の上や窓の外では何も閉じません。
+`WM_MBUTTONUP` sends `AppMessage::CloseTab` to the tab under the cursor. The decision is the `tab_at` of 8.0, so nothing is closed on the accessories of the band or outside the window.
 
-ロック中のタブ（#1395）でも帯は `CloseTab` を送ります。拒否と警告トーストは受信側（`PaneLifecycleController::close_tab`）の仕事で、
-`Ctrl+F4` と右クリックメニューも同じ規則に揃えるためです（[コマンド仕様](../operations/commands.md#タブをロック)）。
+Even for a locked tab (#1395), the band sends `CloseTab`. The refusal and the warning toast are the job of the receiving side (`PaneLifecycleController::close_tab`),
+so that `Ctrl+F4` and the right-click menu follow the same rule ([command specification](../operations/commands.md) (the "Lock tab" section)).
 
-### 8.3 ホバー
+### 8.3 Hover
 
-`WM_MOUSEMOVE` でホバー中タブ・クローズボタン・+ ボタン・シェブロンを特定し、変化があれば再描画します。
-ウィンドウ外への移動を検知するため `TrackMouseEvent(TME_LEAVE)` を登録し、`WM_MOUSELEAVE` でホバー状態をリセットします。
+`WM_MOUSEMOVE` identifies the hovered tab, close button, + button and chevron, and redraws if there is a change.
+To detect movement out of the window, `TrackMouseEvent(TME_LEAVE)` is registered, and `WM_MOUSELEAVE` resets the hover state.
 
-ホバーの出入りは即時ではなく短いフェードで繋ぎます（#682。入場 167ms / 退場 83ms）。再描画とコマ送りタイマー（ID 3 = 本体・4 = ×）は `WindowHoverFade` が持つので、ここは対象を渡すだけです。並べ替え（`move_tab`）ではフェードごと捨てます — キーが表示順 index なので、残すと別のタブが光りながら消えます。詳細は[テーマ 5.5](theme.md)。
+The entering and leaving of hover are connected with a short fade rather than instantly (#682. Enter 167ms / leave 83ms). The redraw and the frame-advance timers (ID 3 = body, 4 = ×) are held by `WindowHoverFade`, so here the target is merely handed over. On reordering (`move_tab`) the fade is discarded along with it — the key is the display index, so if left, a different tab would vanish while glowing. For details see [Theme 5.5](theme.md).
 
-帯の付属物を**先に**判定し、その上ではタブのホバーを立てません（重なった位置で二重に光るのを防ぐ）。端に着いたシェブロンは押しても動かないので、ホバーも立てません。
+The accessories of the band are decided **first**, and the hover of a tab is not raised on top of them (to prevent glowing twice at an overlapping position). A chevron that has reached the end does not move when pressed, so hover is not raised either.
 
-### 8.4 タブのドラッグ並べ替え（#901）
+### 8.4 Drag reordering of tabs (#901)
 
-タブ上で左ボタンを押したまま `SM_CXDRAG` / `SM_CYDRAG` を超えて動かすとドラッグが始まります（`DragDetect` は使いません。内部で独自のメッセージループを回し、このバーのキャプチャと描画に割り込むため）。
+Holding the left button on a tab and moving beyond `SM_CXDRAG` / `SM_CYDRAG` starts a drag (`DragDetect` is not used. Internally it runs a message loop of its own, which would interrupt this bar's capture and drawing).
 
-- 落とし先は `drag::drop_index`（各スロット中心との距離が最小のもの）。「相手の中心を追い越したら入れ替え」だと、幅が違うときに端のスロットへ届きません
-- 移動量は**タブ列の実寸と窓の交わり**へ丸めます（`drag::clamp_offset`）＝ **落とし先は常に見えている**。窓の外のスロットへは 8.6 の端送りで届きます
-- バーは並べ替えを**自分では行わず**、落とし先を `AppMessage::TabReordered` で親へ渡します。順序の実体は `Pane::tabs` にあり、親がモデルとバーの両方を `move_tab` で一度に入れ替えます
-- `WM_CAPTURECHANGED`（キャプチャを奪われた）では、ドラッグだけでなく**押下ごと**中止します。ドラッグだけ捨てて押下を残すと、ポインタが戻ったときに再開でき、そのまま `WM_LBUTTONUP` が届けば中止したはずのタブを選択／クローズしてしまいます
+- The drop target is `drag::drop_index` (the one with the smallest distance to each slot's center). With "swap when you pass the other's center", the slots at the ends could not be reached when the widths differ
+- The movement amount is rounded to **the intersection of the actual size of the tab row and the window** (`drag::clamp_offset`) = **the drop target is always visible**. Slots outside the window are reached by the edge scrolling of 8.6
+- The bar **does not do the reordering itself**, and hands the drop target to the parent with `AppMessage::TabReordered`. The substance of the order is in `Pane::tabs`, and the parent swaps both the model and the bar at once with `move_tab`
+- On `WM_CAPTURECHANGED` (the capture was taken away), **the press altogether** is aborted, not only the drag. If only the drag were discarded and the press left, it could resume when the pointer returned, and a `WM_LBUTTONUP` arriving as is would select / close the tab that was supposed to have been aborted
 
-### 8.4.1 反対ペインへのドラッグ（#1417）
+### 8.4.1 Drag to the opposite pane (#1417)
 
-掴んだタブを**反対ペインのタブバー**の上まで運んで離すと、ペインをまたいで移動／複製します。落とし先は相手の帯の当たり判定で決まります。
+If the grabbed tab is carried over **the opposite pane's tab bar** and released, it is moved / duplicated across panes. The drop target is decided by the hit test of the other's band.
 
-- 相手の帯の **+ ボタン**の上 → **複製**（元のタブは残る。挿す位置は新規タブと同じ設定 `window.new_tab_position`）
-- それ以外の相手の帯の上 → **移動**。挿入位置は「ポインタより右に中心があるタブの手前」（`drag::cross_drop_slot`）で、幅が違っても両端へ届きます
-- 実体は `tab_ops::transfer_tab`。コマンド・右クリックメニューと同じ合流点で、引き継ぐもの（履歴・カーソル・マーク・スクロール）・ロックの扱い・最後の 1 枚の拒否は [コマンド仕様](../operations/commands.md#タブを反対のペインへ移動--複製) のとおりです
+- On the **+ button** of the other's band → **duplicate** (the original tab remains. The insertion position is the same setting as for a new tab, `window.new_tab_position`)
+- On anywhere else on the other's band → **move**. The insertion position is "in front of the tab whose center is to the right of the pointer" (`drag::cross_drop_slot`), and both ends can be reached even when the widths differ
+- The substance is `tab_ops::transfer_tab`. It is the same merge point as the command and the right-click menu, and what is carried over (history, cursor, marks, scroll), the handling of locks, and the refusal for the last tab are as in the [command specification](../operations/commands.md) (the "Move / duplicate tab to the opposite pane" section)
 
-帯どうしのやり取りは親を通さず、掴んだ側の帯が相手の帯へ private メッセージを直接 `SendMessage` します（ファイルドラッグの `NFTB_DRAG_OVER`（8.8）と同じ分け方で、相手の矩形や並びは相手の帯だけが知っています）。
+The exchange between bands does not go through the parent; the grabbing side's band directly `SendMessage`s a private message to the other's band (the same division as the file drag's `NFTB_DRAG_OVER` (8.8): the other's rectangle and order are known only to the other's band).
 
-- `NFTB_TAB_DRAG_OVER`: `lparam` は**相手の**クライアント座標。戻り値は落とし先（`0` = 落とせない / `1` = + / `i + 2` = スロット `i`）。副作用として相手は目印を出します——スロットなら挿入位置に縦線、+ なら hover の見た目
-- `NFTB_TAB_DRAG_LEAVE`: 目印を畳む
+- `NFTB_TAB_DRAG_OVER`: `lparam` is **the other's** client coordinates. The return value is the drop target (`0` = cannot drop / `1` = + / `i + 2` = slot `i`). As a side effect the other shows a marker — for a slot, a vertical line at the insertion position; for +, the hover look
+- `NFTB_TAB_DRAG_LEAVE`: collapse the marker
 
-相手の帯は `WindowFromPoint` で探し、**同じクラス（`NextFilerTabBar`）かつ同じ親**のものに限ります。クラスだけで判定すると別プロセスの NextFiler（`new-window`）の帯まで拾いますが、そちらのペインへは通知が届きません。
+The other's band is found with `WindowFromPoint` and is limited to one with **the same class (`NextFilerTabBar`) and the same parent**. Deciding by class alone would also pick up the band of another process's NextFiler (`new-window`), but notifications do not reach that pane.
 
-反対ペインの帯の上に居る間の掴んだ側は、**端送り（8.6）を止め、掴んだタブを元の位置へ戻して描きます**。自分の帯の外へ運び出している最中に帯が流れたり、自分の帯に落とし先があるように見えたりしないためです。並べ替えでインジケーターを引かない（8.4）のは掴んだタブが線に重なるためで、ペイン間では掴んだタブは相手の帯に居ないので縦線がそのまま見えます。
+While over the opposite pane's band, the grabbing side **stops the edge scrolling (8.6) and draws the grabbed tab back at its original position**. This is so that the band does not flow while carrying the tab out of its own band, and so that its own band does not appear to have a drop target. The reason no indicator is drawn for reordering (8.4) is that the grabbed tab overlaps the line; between panes the grabbed tab is not on the other's band, so the vertical line is seen as it is.
 
-離したときは**離した点で相手を引き直し**、目印を畳ませてから親へ `AppMessage::TabDroppedOnPane` を送ります。ドラッグが終わるほかの経路（キャプチャを奪われた・ボタンが離れていた・タブの増減で押下を捨てた）でも、必ず相手へ `NFTB_TAB_DRAG_LEAVE` を送ります（`event_handler::abandon_cross_drag`）。1 つでも漏れると相手の帯に縦線が居座ります。
+On release, **the other is queried again at the released point**, its marker is made to collapse, and then `AppMessage::TabDroppedOnPane` is sent to the parent. On the other routes by which a drag ends too (the capture was taken away, the button had been released, the press was discarded by tabs being added or removed), `NFTB_TAB_DRAG_LEAVE` is always sent to the other (`event_handler::abandon_cross_drag`). If even one is missed, the vertical line sits on the other's band for good.
 
-### 8.4.2 一覧の右端へのドラッグで 2 ペイン化（#1497）
+### 8.4.2 Drag to the right edge of the list to make 2 panes (#1497)
 
-単一ペインのとき、掴んだタブを**一覧の右端 1/4**（タブ帯の下、ツリー・プレビューを除いた一覧面）まで運んで離すと、2 ペインになってそのタブが右のペインへ移ります。
+In single-pane mode, if the grabbed tab is carried to **the right 1/4 of the list** (the list surface below the tab band, excluding the tree and preview) and released, it becomes 2 panes and that tab moves to the right pane.
 
-- 左ペインに 2 枚以上あれば**移動**、最後の 1 枚なら**複製**（`tab_ops::split_transfer_mode`）。移動すると左ペインが空になるため、最後の 1 枚は「2 ペイン化して同じ場所を開く」に倒します
-- 実体は `tab_ops::split_tab_to_new_pane`。`LayoutController::set_pane_mode` で 2 ペインにしてから 8.4.1 と同じ `transfer_tab` で運び、`set_dual_mode` が作った仮タブ（左の現在地）を記録せずに閉じます（`close_tabs_unrecorded`。閉じたタブ履歴には積みません）。引き継ぐもの・ロックの扱いは 8.4.1 と同じです
-- 受けるのは右端だけです。ペインの左右は ID（`TAB_CONTROL_1` / `LIST_VIEW_2` …）で固定されていて、新しいペインは必ず右に出ます。幅を半分にしないのは、並べ替えのつもりで帯から下へ滑らせただけのドラッグをペイン化に取らないためです
-- 2 ペインのときは何もしません（ペイン間は 8.4.1 の帯どうし）
-- 仮タブは作ってすぐ閉じるので、その列挙（と `set_dual_mode` が走らせる全ペインの再列挙・監視の張り替え）は捨てられます。NAS やクラウドでは往復のぶん無駄が出ますが、結果は `view_id` で捨てられるので正しさには影響しません。避けるには `set_dual_mode` に初期タブを渡す入口が要ります
+- If the left pane has 2 or more, **move**; if it is the last one, **duplicate** (`tab_ops::split_transfer_mode`). Moving would leave the left pane empty, so the last one falls to "make 2 panes and open the same place"
+- The substance is `tab_ops::split_tab_to_new_pane`. After making 2 panes with `LayoutController::set_pane_mode`, it carries with the same `transfer_tab` as 8.4.1, and closes the provisional tab that `set_dual_mode` made (the left's current location) without recording it (`close_tabs_unrecorded`. It is not pushed onto the closed tab history). What is carried over and the handling of locks are the same as 8.4.1
+- It accepts only the right edge. The left and right of the panes are fixed by ID (`TAB_CONTROL_1` / `LIST_VIEW_2` …), and a new pane always appears on the right. The width is not halved so that a drag that merely slid down from the band with the intent of reordering is not taken as making 2 panes
+- It does nothing in the 2-pane state (between panes it is 8.4.1, band to band)
+- The provisional tab is closed right after it is made, so its enumeration (and the re-enumeration of all panes and the re-attachment of watches that `set_dual_mode` runs) is discarded. On a NAS or the cloud the round trip is wasted, but the result is discarded by `view_id`, so correctness is unaffected. To avoid it, an entry that passes the initial tab to `set_dual_mode` would be needed
 
-一覧面の矩形は帯の外（メインウィンドウの配置）にしか無いので、8.4.1 と違い**判定は親が持ちます**。
+The rectangle of the list surface exists only outside the band (the layout of the main window), so unlike 8.4.1 **the parent holds the decision**.
 
-- 帯はドラッグ中の `WM_MOUSEMOVE` ごと（反対ペインの帯の上に居る間を除く）に親へ `AppMessage::TabSplitHover { screen_pt }` を同期で送ります。帯の上や 2 ペインのときも送りますが、親の判定が単一ペインと一覧面（タブ帯の下）で絞るので落とし先にはなりません。親は落とし先なら新しいペインの一覧が占める範囲（右ペインと同じ式で、ペイン境界＋余白から右端・タブ帯の下）に半透明の目印を出して `LRESULT(1)`、そうでなければ目印を消して `0` を返し、帯は答えを `TabDrag::split` に控えます
-- 離したときは 8.4.1 の判定の次に、**離した点で親に問い直して**から `AppMessage::TabDroppedToSplit` を送ります（並べ替えより先に見ます。帯の外の点は並べ替えでは端のスロットへ丸められるため）。親は同じ判定（`tab_ops::split_drop_preview`）をもう一度通してから実行します。掲載（目印）と実行の判定はこの関数 1 つです
-- 落とし先の上に居る間は、反対ペインの帯の上と同じく端送りを止め、掴んだタブを元の位置へ戻して描きます（`TabDrag::is_carried_out`）
-- 区域と範囲は `MainWindowLayout::split_drop_zone` / `split_preview_rect`。一覧面は配置のたびに `LayoutState::pane_content_rect` へ控えた値で、ペインの配置と同じ数から引きます（別に計算すると目印と実際のペインがずれます）
+- On every `WM_MOUSEMOVE` during a drag (except while over the opposite pane's band), the band synchronously sends `AppMessage::TabSplitHover { screen_pt }` to the parent. It is also sent over the band or in the 2-pane state, but the parent's decision narrows to the single-pane state and the list surface (below the tab band), so there it is not a drop target. If it is a drop target, the parent shows a translucent marker over the range that the new pane's list would occupy (by the same expression as the right pane: from the pane boundary + margin to the right edge, below the tab band) and returns `LRESULT(1)`; otherwise it removes the marker and returns `0`, and the band keeps the answer in `TabDrag::split`
+- On release, after the decision of 8.4.1, **the parent is asked again at the released point** before `AppMessage::TabDroppedToSplit` is sent (looked at before reordering. A point outside the band is rounded to an end slot in reordering). The parent passes through the same decision (`tab_ops::split_drop_preview`) once more before executing. The decision for the display (marker) and for the execution is this single function
+- While over a drop target, as over the opposite pane's band, edge scrolling is stopped and the grabbed tab is drawn back at its original position (`TabDrag::is_carried_out`)
+- The zone and the range are `MainWindowLayout::split_drop_zone` / `split_preview_rect`. The list surface is a value kept in `LayoutState::pane_content_rect` at every layout, and is subtracted from the same numbers as the pane layout (calculating it separately would make the marker and the actual pane drift apart)
 
-目印（`components/split_drop_overlay.rs`）は所有者付きの `WS_POPUP` を `WS_EX_LAYERED` で透かし、`WS_EX_TRANSPARENT` と `HTTRANSPARENT` でマウスを奪いません。一覧の子窓の上へ重ねるので、親の `WM_PAINT` では描けないためです。ハイコントラストでは塗らずに枠だけを描きます（内側はカラーキーで抜く）。
+The marker (`components/split_drop_overlay.rs`) makes an owned `WS_POPUP` translucent with `WS_EX_LAYERED`, and does not take the mouse thanks to `WS_EX_TRANSPARENT` and `HTTRANSPARENT`. It is laid over the list's child window, so it cannot be drawn by the parent's `WM_PAINT`. In high contrast it is not filled and only a border is drawn (the inside is cut out with a color key).
 
-**目印はドラッグが終わる全経路で消します**（`event_handler::abandon_cross_drag`）。ここは親が `&mut WindowState` を借りている最中（`TabControl::forget_press`）にも呼ばれるので、目印の窓はスレッドに 1 つだけ持ち、`WindowState` を見ない自由関数 `split_drop_overlay::hide` で直接消します。親へ送ると排他参照が重なります。
+**The marker is removed on every route by which the drag ends** (`event_handler::abandon_cross_drag`). This is also called while the parent holds `&mut WindowState` (`TabControl::forget_press`), so the marker's window is held only one per thread, and is removed directly with the free function `split_drop_overlay::hide`, which does not look at `WindowState`. Sending to the parent would overlap the exclusive references.
 
-### 8.5 新規タブ（+ ボタン, #679）
+### 8.5 New tab (+ button, #679)
 
-`WM_LBUTTONDOWN` が + ボタン上なら `pressed_new_tab` を立て、**タブは掴みません**（ドラッグの開始点にしない）。`WM_LBUTTONUP` が同じボタンの上なら `AppMessage::NewTab` を親へ送ります。ボタンから外れた位置で離した場合・キャプチャを奪われた場合は、押下を畳んで発火しません。シェブロン（#1257）も同じ扱いで、押したシェブロンの上で離したときだけ送ります（親への通知は無く、帯の中で完結します）。
+If `WM_LBUTTONDOWN` is on the + button, `pressed_new_tab` is set, and **no tab is grabbed** (it is not made the starting point of a drag). If `WM_LBUTTONUP` is on the same button, `AppMessage::NewTab` is sent to the parent. If released at a position off the button, or if the capture was taken away, the press is folded and nothing fires. The chevrons (#1257) are treated the same way, and it is sent only when released on the chevron that was pressed (there is no notification to the parent, and it completes within the band).
 
-### 8.5.1 バックグラウンドの新規タブ（#1418）
+### 8.5.1 New tab in the background (#1418)
 
-一覧・ツリーのフォルダーを**中クリック**すると、そのフォルダーがバックグラウンドの新規タブとして開きます。右クリックメニュー「新しいタブで開く」（一覧・ツリー・パンくずセグメント（#1714））とコマンド `open-in-new-tab` も同じ経路（`tab_ops::open_path_in_background_tab`）です。詳細は [コマンド仕様](../operations/commands.md#新しいタブで開く)。
+**Middle-clicking** a folder in the list or tree opens that folder as a new tab in the background. The right-click menu "Open in New Tab" (list, tree, and breadcrumb segments (#1714)) and the command `open-in-new-tab` take the same route (`tab_ops::open_path_in_background_tab`). For details, see the [command specification](../operations/commands.md) (the "Open in new tab" section).
 
-タブバーから見た違いは 2 点です。
+There are 2 differences from the point of view of the tab bar.
 
-- **選択タブ（`set_current_sel`）を動かしません。** 帯には末尾へ 1 枚増えるだけで、強調は今のタブに残ります
-- **生成した時点では列挙を投入しません。** スピナー（§6.7）はそのタブへ切り替えるまで回りません。切替の 3 経路（`Ctrl+PageUp`/`PageDown`・帯のクリック・タブクローズ）がいずれも切替後に `refresh_pane` を呼ぶため、そこで初めて読み込みが走ります
+- **It does not move the selected tab (`set_current_sel`).** The band merely gains one tab at the end, and the emphasis stays on the current tab
+- **It does not submit an enumeration at the moment of creation.** The spinner (§6.7) does not turn until switching to that tab. Because the 3 switching routes (`Ctrl+PageUp`/`PageDown`, a click on the band, and closing a tab) all call `refresh_pane` after the switch, loading first runs there
 
-設定 `window.new_tab_find_existing = "pane"`（#1712）が有効なときは、**そのペインに同じ場所のタブが既にあれば新規タブを作らず、そのタブへ切り替えます**。帯から見ると 1 枚も増えず、選択（`set_current_sel`）だけが動きます。切替そのものは `Ctrl+PageUp`/`PageDown` と共通の `tab_ops::activate_tab` を通るので、可視の入れ替え・再列挙・監視の張り替え・Panel 通知は本物のタブ切替とまったく同じ手順になります。フォーカスの扱いだけが違い、**切替で隠れる一覧がフォーカスを持っていたときだけ**置き直します（中クリックはツリーやアドレス欄に手を置いたまま押せるため、キー操作の切替と違って一覧へ引き寄せません）。
+When the setting `window.new_tab_find_existing = "pane"` (#1712) is enabled, **if that pane already has a tab at the same place, no new tab is made and it switches to that tab**. From the band, not a single tab is added, and only the selection (`set_current_sel`) moves. The switch itself passes through `tab_ops::activate_tab`, shared with `Ctrl+PageUp`/`PageDown`, so the swapping of visibility, re-enumeration, re-attachment of watches and Panel notification follow exactly the same procedure as a real tab switch. Only the handling of focus differs, and **only when the list hidden by the switch had the focus** is it placed again (a middle click can be pressed with the hand left on the tree or address field, so unlike a switch by keys it does not pull focus to the list).
 
-新規タブが帯のどこへ入るかは設定 `window.new_tab_position`（#1994）に従います。既定は末尾で、
-帯の右端に増えていきます。`"adjacent"` を選んでいるときはアクティブタブの右隣に挿さり、
-**同じタブから連続して開いた分は開いた順に右へ並びます**（毎回その隣へ挿すと逆順になるため、
-直前に挿したタブの隣へ続けて挿す連鎖を持ちます）。連鎖は入口で分けないので、中クリック・
-`Ctrl+Insert`・複製が混ざっても開いた順のままです。帯側の選択（`selected_index`）と
-右クリックメニューの対象（`menu_target`）は、挿し込み位置がその index 以下なら 1 つ後ろへ
-ずれて追随します——`TabControlOperation::insert_tab` が挿し込み位置に応じてずらすので、末尾以外へ
-挿すときも選択やメニュー対象が別のタブへ移ってしまうことはありません。
+Where a new tab enters the band follows the setting `window.new_tab_position` (#1994). The default is the end, and
+they accumulate at the right edge of the band. When `"adjacent"` is chosen, it is inserted to the right of the active tab, and
+**the ones opened in succession from the same tab line up to the right in the order opened** (inserting next to it every time would reverse the order, so
+a chain is kept that inserts successively next to the tab inserted just before). The chain is not divided by entry point, so even if a middle click,
+`Ctrl+Insert` and duplication are mixed, the order opened is preserved. The band's selection (`selected_index`) and
+the right-click menu's target (`menu_target`) shift back by 1 to follow if the insertion position is at or below that index
+— `TabControlOperation::insert_tab` shifts them according to the insertion position, so even when inserting somewhere other than the end,
+the selection and the menu target never move to a different tab.
 
-### 8.6 ドラッグ中の端送り（#1257 × #901）
+### 8.6 Edge scrolling during a drag (#1257 × #901)
 
-掴んだタブを窓の外まで運ぶと、`WM_TIMER`（`TAB_DRAG_SCROLL_INTERVAL_MS`）で帯が送られ続けます。ポインタが止まっていても進むので、`TabDrag::pointer_x` に直近のカーソル位置を持ちます。
+If the grabbed tab is carried outside the window, the band keeps scrolling by `WM_TIMER` (`TAB_DRAG_SCROLL_INTERVAL_MS`). It progresses even while the pointer is still, so `TabDrag::pointer_x` holds the most recent cursor position.
 
-- `TabDrag::origin_x` は**タブ列座標**（クライアント座標 + そのときの `scroll_x`）です。クライアント座標のままだと、送りで配置が左へずれたぶん掴んだタブだけが帯と一緒に流れていきます。タブ列座標なら送りが移動量へそのまま乗り、配置のずれと打ち消し合ってポインタの下に留まります
-- タイマーは `sync_drag_scroll_timer` が状況へ合わせます。**ドラッグの状態やポインタ位置が変わる経路すべてで呼びます**（離し・キャプチャ喪失・`forget_press`）。張りっぱなしにすると掴んでいないのに帯が動き続けます
-- 端に着いたら（これ以上送れない）タイマーを畳みます。反対へ運べば張り直ります
+- `TabDrag::origin_x` is in **tab-row coordinates** (client coordinates + the `scroll_x` at that time). With client coordinates as they are, only the grabbed tab would flow away together with the band, by the amount the placement shifted left due to the scrolling. With tab-row coordinates the scrolling is added directly to the movement amount, cancels out the shift of the placement, and the tab stays under the pointer
+- The timer is matched to the situation by `sync_drag_scroll_timer`. **It is called on every route that changes the drag state or the pointer position** (release, loss of capture, `forget_press`). If left set, the band would keep moving even though nothing is grabbed
+- When the end is reached (it cannot scroll any further), the timer is folded. Carrying toward the opposite side sets it again
 
-### 8.7 ホイール（#1257）
+### 8.7 Wheel (#1257)
 
-`WM_MOUSEWHEEL` はフォーカスを持つ窓へ届く仕様ですが、**タブバーは `set_focus` を呼ばれる経路が無くフォーカスを持ちません**。バー側でハンドラーを書いても永久に届かないため、メッセージループ（`ui_thread.rs` の `run_message_loop`。#798）が `tab_control::retarget_wheel` で宛先を振り替えます。
+`WM_MOUSEWHEEL` is specified to reach the window with the focus, but **the tab bar has no route by which `set_focus` is called and does not hold focus**. A handler written on the bar side would never be reached, so the message loop (`run_message_loop` of `ui_thread.rs`. #798) redirects the destination with `tab_control::retarget_wheel`.
 
-- 振り替えるのは **カーソル下がタブバー（`WindowFromPoint` の結果がクラス `NextFilerTabBar`）のときだけ**。全コントロールをホバー優先にすると、編集欄やコンボまで含めた既存の経路の意味が変わります（それは別の判断）
-- バー側の `handle_mouse_wheel` は `scroll::wheel_delta` で送り量と端数（`wheel_accum`）を出します
+- It redirects **only when under the cursor is the tab bar (the result of `WindowFromPoint` is the class `NextFilerTabBar`)**. Making all controls hover-first would change the meaning of the existing routes, including edit fields and combos (that is a separate decision)
+- The bar side's `handle_mouse_wheel` derives the scroll amount and the fraction (`wheel_accum`) with `scroll::wheel_delta`
 
-### 8.8 ファイルドラッグとタブ（自動切替 #1498 / 直接ドロップ #1730）
+### 8.8 File drag and tabs (auto-switch #1498 / direct drop #1730)
 
-ファイルをドラッグしたままタブの上に **700ms** 留まるとそのタブへ切り替わり（#1498）、タブの上で離せばそのタブが開いているフォルダーへ転送されます（#1730）。尺は一覧のスプリングローディング（#590 / #902）と共有の `constants::drag::SPRING_DELAY_MS` です。**両方あって困りません**——滞留での切替は「切替先で行を選んで落とす」ため、直接ドロップは「フォルダーごと渡す」ためのもので、Explorer / Files も同じく併存しています。
+If you stay **700ms** over a tab while dragging a file, it switches to that tab (#1498), and if you release over a tab, the transfer goes to the folder that tab has open (#1730). The length is `constants::drag::SPRING_DELAY_MS`, shared with the list's spring-loading (#590 / #902). **Having both causes no trouble** — switching by dwelling is for "selecting a row at the destination and dropping", and the direct drop is for "handing over the whole folder", and Explorer / Files likewise have both.
 
-役割は 2 段に分かれています。
+The roles are divided into 2 tiers.
 
-- **COM 側（`itemviews/external_drop_target.rs`）** … 一覧・ツリーと**同じ実装**に「帯という面」（`DropSurface::TabBar`）を渡したもの。「ファイルのドラッグか」（`CF_HDROP` か自インスタンス由来の仮想ドラッグ #597。ブラウザーからのテキストドラッグでタブを飛ばさないため）を見て、通過位置を私的メッセージ `NFTB_DRAG_OVER` / `NFTB_DRAG_LEAVE`（`WM_USER + 0x100 / 0x101`、`lparam` は帯のクライアント座標）で帯へ渡す
-- **帯側（`event_handler.rs`）** … 当たり判定・滞留の計測・親への通知
+- **The COM side (`itemviews/external_drop_target.rs`)** … The **same implementation** as the list and tree, with "the band surface" (`DropSurface::TabBar`) handed to it. It checks "whether it is a file drag" (`CF_HDROP`, or a virtual drag originating from its own instance #597. So that a text drag from a browser does not make the tab jump), and passes the passing position to the band by the private messages `NFTB_DRAG_OVER` / `NFTB_DRAG_LEAVE` (`WM_USER + 0x100 / 0x101`, `lparam` is the band's client coordinates)
+- **The band side (`event_handler.rs`)** … the hit test, the measurement of dwelling, and the notification to the parent
 
-この分け方により、内部ドラッグ（#589 / #597）も Explorer からのドラッグ（#588）も **OLE 経由の同じ 1 経路**に乗り、かつ **OLE ドラッグを合成できない実機検証でも `NFTB_DRAG_OVER` を外から Send して駆動できます**（一覧が外部 D&D を `ILVM_DRAG_OVER` へ合流させているのと同じ作り）。
+By this division, both the internal drag (#589 / #597) and the drag from Explorer (#588) ride **the same single route via OLE**, and also **in in-app verification where an OLE drag cannot be synthesized, `NFTB_DRAG_OVER` can be driven by Sending it from outside** (the same construction as the list merging external D&D into `ILVM_DRAG_OVER`).
 
-**当たり判定は帯の外へ出しません。** `NFTB_DRAG_OVER` は「その点の下のタブ」を戻り値で返し、COM 側はそれを宛先（`DropDestination::Tab`）に翻訳するだけです。符号化は `None`＝`0` / タブ `i`＝`i + 1`——`LRESULT(0)` は「処理しなかった」とも読める値なので、素直に index を返すと**先頭タブへのドロップだけが効かなく**なります。
+**The hit test is not taken out of the band.** `NFTB_DRAG_OVER` returns "the tab under that point" as its return value, and the COM side merely translates it into the destination (`DropDestination::Tab`). The encoding is `None` = `0` / tab `i` = `i + 1` — `LRESULT(0)` is also a value that can be read as "not handled", so if the index were returned plainly, **only a drop onto the first tab would stop working**.
 
-可否判定と投入は一覧・ツリーとまったく同じ門番（`evaluate_drop` → `submit_transfer`）を通ります。右ドラッグメニュー（#590）・仮想ドラッグ（#597）・move でもソースへ `COPY` を返す二重削除の抑止も、面ごとに書き足すのではなく 1 つの実装が持ちます。宛先にできない場所（アーカイブ・疑似ルート・検索結果タブ）の切り分けは [listview.md](listview.md) の「宛先の指し方」を参照してください。
+The decision of whether it is allowed and the submission pass through exactly the same gatekeeper as the list and tree (`evaluate_drop` → `submit_transfer`). The right-drag menu (#590), the virtual drag (#597), and the suppression of double deletion by returning `COPY` to the source even on a move are also held by one implementation rather than written in again for each surface. For how places that cannot be a destination (archives, pseudo roots, search result tabs) are sorted out, see [listview.md](listview.md) ("How the destination is pointed at").
 
-**滞留の対象と直接ドロップの宛先は別物です。** 前者は選択中のタブを除き（下記）、後者は含みます——見えている場所へ落とすのは意味のある操作で、無意味なら門番が `Redundant` で禁止カーソルを出します。
+**The target of dwelling and the destination of a direct drop are different things.** The former excludes the selected tab (see below), and the latter includes it — dropping onto a visible place is a meaningful operation, and if meaningless, the gatekeeper forbids it with `Redundant` and shows the forbidden cursor.
 
-自動切替の規則は 4 つです。
+The rules of auto-switching are 4.
 
-- 対象の判定は帯の唯一の当たり判定 `tab_at`（8.0）。+ ボタン・シェブロンの上と窓の外では切り替わりません
-- **選択中のタブは対象外**。切り替える先が無いのに加えて、これが「1 度切り替えたらそこでは二度と発火しない」歯止めになります（切り替えるとそのタブが選択中になるため）
-- タイマーを張り直すのは**滞留先が変わったときだけ**。`SetTimer` は同じ ID なら数え直しになるので、`DragOver` のたびに張り直すとポインタが震えている限り永久に発火しません。発火側は 1 回きり（周期タイマーなので取り出したら畳む）
-- 滞留中は hover を出します。OLE ドラッグ中はこの帯へ `WM_MOUSEMOVE` も `WM_MOUSELEAVE` も届かないため、hover の出入りは `NFTB_DRAG_OVER` / `NFTB_DRAG_LEAVE` でしか動きません
-- 滞留先は表示順の index なので、**タブの増減・並べ替えの前後で捨てます**（`forget_press`）。持ち越すと 700ms 後にカーソルの下に無い別のタブが表に出ます。押下（8.4）と同じ規則ですが、こちらは離すのを待たずに背景のジョブがタブを 1 枚閉じただけでも起きます
-- **発火時には滞留していた点を引き直して確かめます。** キャプション更新（`set_item_text`）・リサイズ・DPI 変更はタブの増減を伴わないので `forget_press` を通らず配置だけが動き、ポインタが静止していれば次の `DragOver` も来ません。index だけを信じると同じ事故になります。ずれていたらその点の滞留として数え直し、**強調も同じ点へ引き直します**（この分岐へ来る前提はポインタの静止なので、次の `NFTB_DRAG_OVER` による自己修復を当てにできません）。一覧のスプリング（`on_spring_tick` が「対象がまだフォルダー行か」を確かめてから遷移する）と同じ形です
+- The target decision is the band's only hit test `tab_at` (8.0). It does not switch on the + button or the chevrons or outside the window
+- **The selected tab is not a target.** Besides there being nowhere to switch to, this serves as the stop that "once switched, it never fires again there" (because switching makes that tab the selected one)
+- The timer is set again **only when the dwelling target changes**. `SetTimer` with the same ID restarts the count, so setting it again at every `DragOver` would never fire as long as the pointer jitters. The firing side is one-shot (it is a periodic timer, so it is folded once taken out)
+- Hover is shown during dwelling. During an OLE drag neither `WM_MOUSEMOVE` nor `WM_MOUSELEAVE` reaches this band, so the entering and leaving of hover move only by `NFTB_DRAG_OVER` / `NFTB_DRAG_LEAVE`
+- The dwelling target is a display-order index, so **it is discarded before and after tabs are added, removed or reordered** (`forget_press`). If carried over, 700ms later a different tab not under the cursor would come to the front. It is the same rule as the press (8.4), but this one occurs even when a background job merely closes one tab, without waiting for the release
+- **At firing, the point that was being dwelled on is redrawn and checked.** Caption updates (`set_item_text`), resizing and DPI changes do not involve tabs being added or removed, so they do not pass through `forget_press` and only the placement moves, and if the pointer is still the next `DragOver` does not come either. Trusting only the index would lead to the same accident. If it has drifted, it is counted afresh as dwelling at that point, and **the emphasis is also redrawn at the same point** (the premise for reaching this branch is that the pointer is still, so the self-repair by the next `NFTB_DRAG_OVER` cannot be counted on). It is the same form as the list's spring (`on_spring_tick` checks "whether the target is still a folder row" before navigating)
 
-切替の実体は親側（`tab_ops::switch_tab_for_drag_hover`）で、一覧のスプリング遷移（#902）と同じ 2 つを守ります。**アクティブペインを切り替えない**（選択由来ソースのドラッグはドロップ時にアクティブペインの選択を読むため、切り替えると別ペインの選択を転送してしまう）ことと、**切替の前に `FileOperationController::freeze_drag_source` でソースを凍結する**（切替でその一覧が隠れるため、凍結しないと選択由来ソースが失われる）ことです。したがって合流先は帯のクリック（`AppMessage::TabSelected` → `on_tab_selected`。あちらはアクティブペインも切り替える）ではなく `tab_ops::activate_tab` です。フォーカスは「切替で隠れる一覧が持っていたときだけ置き直す」（`TabFocus::KeepUnlessHidden`）——ドラッグ中はポインタが操作の主なので。
+The substance of the switch is on the parent side (`tab_ops::switch_tab_for_drag_hover`), and it keeps the same 2 things as the list's spring navigation (#902). It **does not switch the active pane** (a drag with a selection-derived source reads the active pane's selection at the time of the drop, so switching would transfer another pane's selection), and **it freezes the source with `FileOperationController::freeze_drag_source` before switching** (the switch hides that list, so without freezing the selection-derived source would be lost). Therefore the merge point is not a click on the band (`AppMessage::TabSelected` → `on_tab_selected`. That one also switches the active pane) but `tab_ops::activate_tab`. Focus is "placed again only when the list hidden by the switch had it" (`TabFocus::KeepUnlessHidden`) — because during a drag the pointer is the main thing in the operation.
 
-手動内部 D&D（OLE の `IDataObject` をどちらも作れなかったときのフォールバック）はマウスキャプチャで駆動され OLE を通らないため、自動切替・直接ドロップのどちらにも乗りません。
+The manual internal D&D (the fallback when neither OLE `IDataObject` could be made) is driven by mouse capture and does not go through OLE, so it rides neither on auto-switching nor on the direct drop.
 
-**ドロップ説明（#2745）。** タブを可で指している間は、カーソル脇に「（タブの見出し） へ移動 / へコピー / にショートカットを作成」を出します（`CFSTR_DROPDESCRIPTION`。仕組みと出る条件は [folder_bar.md](folder_bar.md) の同名の項）。背の低い帯はシェルのドラッグ画像に覆われ、hover が見えないためです。宛先名は**帯が今表示している見出し**（`TabControlOperation::caption`。カスタム名 #1437 があればそれ）で、`Tab::get_name` は引きません——あちらはシェルへ表示名を問い合わせるので、`DragOver` のたびに呼ぶと到達不能な NAS を開いたタブで固まります。一覧・ツリーと同じ受け口なので、規則（禁止では出さない・右ドラッグ中は出さない・自分が書いた説明だけを外す）も共通です。
+**Drop description (#2745).** While pointing at a tab that is allowed, "Move to / Copy to / Create shortcut in (tab heading)" is shown beside the cursor (`CFSTR_DROPDESCRIPTION`. For the mechanism and the conditions under which it appears, see the item of the same name in [folder_bar.md](folder_bar.md)). This is because the short band is covered by the shell's drag image and hover cannot be seen. The destination name is **the heading the band is currently displaying** (`TabControlOperation::caption`. The custom name, #1437, if there is one), and `Tab::get_name` is not called — that one queries the shell for the display name, so calling it at every `DragOver` would freeze on a tab that opened an unreachable NAS. It is the same receiving port as the list and tree, so the rules (not shown when forbidden, not shown during a right drag, remove only the description it wrote itself) are also common.
 
-### 8.9 右クリックメニュー（#1734）
+### 8.9 Right-click menu (#1734)
 
-タブを右クリックすると、**押したタブ**を対象にしたメニューが出ます。中身は「新しいタブ / タブを複製 / タブを反対のペインへ移動 / 複製（#1417。単一ペイン・最後の 1 枚の移動では淡色） / タブをロック（#1395。押したタブのロックをチェックで示す）/ タブ名を変更… / タブの色 ▸（#1437。「なし」と 7 色、押したタブの場所の現在色をチェックで示す。どちらも余白では出ない）/ タブを閉じる / 他のタブを閉じる / 左のタブをすべて閉じる / 右のタブをすべて閉じる / 閉じたタブを開き直す（#1343）/ タブセットを保存… / タブセットを開く…（#1396。どちらも押したタブに依らず、余白でも出る）」で、末尾に `context_menus = ["tab"]` を書いたユーザーコマンド（#1440）が並びます。「閉じたタブを開き直す」は閉じたタブの記録（`PaneManager::closed_tabs`）が空なら淡色で、押すと**押したバーのペイン**へ開きます（[コマンド仕様](../operations/commands.md#閉じたタブを開き直す)）。
+Right-clicking a tab shows a menu that targets **the tab that was pressed**. Its contents are "New Tab / Duplicate Tab / Move Tab to Other Pane / Copy Tab to Other Pane (#1417. Dimmed for a single pane and for moving the last tab) / Lock Tab (#1395. The lock of the pressed tab is shown by a check) / Rename Tab… / Tab Color ▸ (#1437. "None" and 7 colors, with the current color of the pressed tab's place shown by a check. Neither appears on the margin) / Close Tab / Close Other Tabs / Close Tabs to the Left / Close Tabs to the Right / Reopen Closed Tab (#1343) / Save Tab Set… / Open Tab Set… (#1396. Neither depends on the pressed tab, and they also appear on the margin)", and at the end are lined up user commands (#1440) with `context_menus = ["tab"]` written. "Reopen Closed Tab" is dimmed if the record of closed tabs (`PaneManager::closed_tabs`) is empty, and when pressed it opens into **the pane of the pressed bar** ([command specification](../operations/commands.md) (the "Reopen closed tab" section)).
 
-**この帯は `WM_RBUTTONDOWN` も `WM_CONTEXTMENU` も自分では扱いません。** 既定処理（`DefWindowProc`）が `WM_RBUTTONUP` から `WM_CONTEXTMENU` を生み、それを親へ転送します。帯はメインウィンドウの直接の子（`main_window_initializer`）なので、一覧・ツリー・列ヘッダーと**同じ入口**（`MainWindowActions::handle_wm_context_menu`）に `hwnd_target` = 帯で届きます。組み立ては `main_window_actions::show_tab_context_menu` です。
+**This band handles neither `WM_RBUTTONDOWN` nor `WM_CONTEXTMENU` itself.** The default processing (`DefWindowProc`) generates `WM_CONTEXTMENU` from `WM_RBUTTONUP` and forwards it to the parent. The band is a direct child of the main window (`main_window_initializer`), so it arrives with `hwnd_target` = the band at **the same entry** as the list, tree and column header (`MainWindowActions::handle_wm_context_menu`). The assembly is `main_window_actions::show_tab_context_menu`.
 
-規約は 4 つ:
+There are 4 conventions:
 
-- **対象は押したタブで、アクティブタブでは代用しません。** 当たり判定は `TabControlOperation::hit_test`（= `tab_at`。8.0 の関門を通るので、スクロールで窓の外へ出ているタブは対象になりません）。決め方そのものは一覧・ツリーと共有の `context_menu_target` です
-- **ペインもタブもアクティブにしません。** メニューが対象（ペイン番号と表示 index）を明示で運ぶので、開くために見えている状態を動かす理由がありません。一覧の右クリックがペインを活性化するのは、あちらの項目が「アクティブペイン」を見て動くためです
-- **落とし先は `WM_COMMAND` へ流しません。** `WM_COMMAND` は id しか運べず、`tab_ops` の既存の入口はどれもアクティブタブを基準に取ります。並びも淡色化も落とし先も `main_window_actions::TAB_MENU_ITEMS` という 1 つの表から引き、押されたら `AppMessage` で押したタブごと親へ渡します
-- **押したタブは同一性（`Tab::view_id`）で持ち回り、閉じた後に表示 index を引き直します**（`tab_index_of`）。メニューを開いている間はモーダルループが `AppMessage` を配送するので、その間に並びが動けば開いたときの index は別のタブを指します——#1991 の自動クローズ（`DirWatcherController::apply_fallback` → `close_gone_tab`）は監視イベントと存在確認の**非同期な結果**が起点で、利用者の入力を待ちません。押したタブが閉じていれば**何もしません**（別のタブを対象にするより取りやめるほうが正しい）
-- **淡色化と「実際に閉じる対象」は同じ関数から引きます**（`tab_ops::close_range_targets`）。このメニューは `WM_INITMENUPOPUP` を通らないので、押した後に有効・無効が直る余地がありません
-- **対象のタブに目印を出します**（`TabControlOperation::set_menu_target`）。メニューを開く直前に立て、閉じた直後に倒す 1 往復で、立っている間そのタブは**ポインタが離れていても hover の見た目**で描かれます（`renderer::tab_hover_alpha`）。目印は選択（`selected_index`）と同じく表示 index で持つので、`insert_tab` / `delete_tab` / `move_tab` が選択と並べて追随させます——#1991 の自動クローズはメニューを開いている間にタブを減らすため、据え置くと目印が別のタブへ移り、破壊的な項目の唯一の対象表示と実際の対象が食い違います。**対象自身が消えたときだけは隣へ寄せずに落とします**（コマンド側は `view_id` で引き直して「消えていたら何もしない」ので、寄せると何も起きない操作の対象として無関係なタブが光ります）。選択もアクティブ化もしない設計なので、これが無いと「他 / 左 / 右を閉じる」を選ぶ瞬間にどのタブを基準にしているかを示すものが画面上に 1 つも無くなります——ポインタの hover は、ポップアップがキャプチャを取った時点で届く `WM_MOUSELEAVE` で消えるためです。倒すのは選ばれずに閉じたときも同じ（`popup_host::with_state` の `act` は選択が無くても呼ばれます）。選択中のタブを押したときは見た目が変わりませんが、そちらは選択の強調そのものが目印になっています
+- **The target is the pressed tab, and the active tab is not substituted.** The hit test is `TabControlOperation::hit_test` (= `tab_at`. It passes the gate of 8.0, so a tab scrolled out of the window does not become a target). How it is decided itself is `context_menu_target`, shared with the list and tree
+- **It activates neither the pane nor the tab.** The menu carries the target (pane number and display index) explicitly, so there is no reason to move the visible state in order to open it. The reason a right click on the list activates the pane is that the items there act by looking at the "active pane"
+- **The drop destination is not routed through `WM_COMMAND`.** `WM_COMMAND` can carry only an id, and every existing entry of `tab_ops` takes the active tab as its basis. The order, the dimming and the destination are all drawn from the single table `main_window_actions::TAB_MENU_ITEMS`, and when pressed they are handed to the parent together with the pressed tab via `AppMessage`
+- **The pressed tab is carried by identity (`Tab::view_id`), and the display index is looked up again after closing** (`tab_index_of`). While the menu is open, the modal loop dispatches `AppMessage`, so if the order moves in the meantime, the index at the time of opening points to a different tab — the auto-close of #1991 (`DirWatcherController::apply_fallback` → `close_gone_tab`) starts from the **asynchronous result** of a watch event and an existence check, and does not wait for user input. If the pressed tab has been closed, **nothing is done** (aborting is more correct than targeting a different tab)
+- **The dimming and the "target actually closed" are drawn from the same function** (`tab_ops::close_range_targets`). This menu does not pass through `WM_INITMENUPOPUP`, so there is no room for the enabled / disabled state to be corrected after pressing
+- **A marker is shown on the target tab** (`TabControlOperation::set_menu_target`). It is a round trip of setting it just before the menu opens and clearing it just after it closes, and while set, that tab is drawn **in the hover look even if the pointer has left** (`renderer::tab_hover_alpha`). The marker is held as a display index, as is the selection (`selected_index`), so `insert_tab` / `delete_tab` / `move_tab` make it follow alongside the selection — the auto-close of #1991 reduces tabs while the menu is open, so if left in place the marker would move to a different tab, and the only target display of a destructive item would differ from the actual target. **Only when the target itself disappears is it dropped without shifting to a neighbor** (the command side looks it up again by `view_id` and "does nothing if gone", so shifting would make an unrelated tab glow as the target of an operation in which nothing happens). The design neither selects nor activates, so without this, at the moment of choosing "Close other / left / right tabs" there would be nothing at all on the screen showing which tab is the basis — because the pointer's hover is erased by the `WM_MOUSELEAVE` that arrives when the popup takes the capture. It is cleared in the same way when closed without a choice (the `act` of `popup_host::with_state` is called even without a selection). When the selected tab is pressed the look does not change, but there the emphasis of the selection itself serves as the marker
 
-タブの無い余白（+ ボタンやスクロールボタンの脇を含む）では「新しいタブ」「閉じたタブを開き直す」「タブセットを保存…」「タブセットを開く…」の 4 つ（`TabMenuEffect::needs_tab` が偽のもの）だけの別メニューになります。押したタブを取る項目は 1 つも出さず、ユーザーコマンドの帯も並べません（対象になるタブが無く、アクティブタブで代用すると押していない場所で外部プロセスが動きます）。掲載の絞り込みは `TabMenuEffect::needs_tab` そのもので行うため、「余白に出すかどうか」を別のフラグに持たせて食い違う余地がありません。ツリー余白（#1752）と同じ線引きです。
+On the margin with no tab (including beside the + button and the scroll buttons), it becomes a separate menu of only the 4 of "New Tab", "Reopen Closed Tab", "Save Tab Set…" and "Open Tab Set…" (those for which `TabMenuEffect::needs_tab` is false). Not a single item that takes the pressed tab appears, and the user-command band is not lined up either (there is no tab to be the target, and substituting the active tab would run an external process at a place that was not pressed). The narrowing of what is listed is done by `TabMenuEffect::needs_tab` itself, so there is no room for "whether to show it on the margin" to be held in a separate flag and drift. It is the same line as the tree margin (#1752).
 
-キーボード（`Shift+F10`）からは**今のところ届きません**。帯は `TabControlOperation::set_focus` の実装を持ちますが呼び出し元が 1 か所も無く（ホイールを `retarget_wheel` で振り替えているのも同じ理由, 8.7）、フォーカスを持てない窓はキーボード由来 `WM_CONTEXTMENU` の宛先になりません。将来フォーカスを持たせたときに黙って壊れないよう、共有の `context_menu_target` へアクティブタブを渡す形だけ揃えてあります。
+From the keyboard (`Shift+F10`) it is **not reachable for now**. The band has an implementation of `TabControlOperation::set_focus`, but it has not a single caller (the redirecting of the wheel by `retarget_wheel` is for the same reason, 8.7), and a window that cannot hold focus is not the destination of a keyboard-originated `WM_CONTEXTMENU`. So that it does not break silently when focus is given in the future, only the form of passing the active tab to the shared `context_menu_target` has been aligned.
 
 ---
 
-## 9. 親ウィンドウへの通知メッセージ
+## 9. Notification messages to the parent window
 
-`send_app_message`（`SendMessageW`）で親ウィンドウ（メインウィンドウ）へ**同期**通知します。
-搬送は `WM_APP_DISPATCH` 1 本で、値は `AppMessage` のバリアントに内包されます（`WPARAM` は未使用）。
+The parent window (the main window) is notified **synchronously** by `send_app_message` (`SendMessageW`).
+The transport is the single `WM_APP_DISPATCH`, and the value is contained in a variant of `AppMessage` (`WPARAM` is unused).
 
-| メッセージ | ペイロード | タイミング |
+| Message | Payload | Timing |
 | --- | --- | --- |
-| `AppMessage::TabSelected` | `{ pane_index, tab_index }` | タブがクリックで選択された |
-| `AppMessage::CloseTab` | `{ pane_index, tab_index }` | ×クリックまたは中クリックで閉じた |
-| `AppMessage::TabReordered` | `{ pane_index, from_index, to_index }` | タブがドラッグで並べ替えられた（#901） |
-| `AppMessage::TabDroppedOnPane` | `{ from_pane, tab_index, to_pane, target }` | タブが反対ペインの帯の上で離された（#1417。`target` は + なら複製、スロットならそこへの移動） |
-| `AppMessage::NewTab` | `{ pane_index }` | + ボタンが押された（#679） |
-| `AppMessage::TabDragHoverSwitch` | `{ pane_index, tab_index }` | ファイルドラッグがタブの上に 700ms 留まった（#1498） |
-| `AppMessage::TabSplitHover` | `{ screen_pt }` | タブのドラッグ中、帯の外（一覧の上）を運ばれている（#1497）。**同期送信**で、2 ペイン化の落とし先なら親が目印を出して `1`、そうでなければ目印を消して `0` を返す（8.4.2） |
-| `AppMessage::TabDroppedToSplit` | `{ from_pane, tab_index, screen_pt }` | タブが一覧の右端（2 ペイン化の落とし先）で離された（#1497。8.4.2） |
-| `AppMessage::TabMenuCommand` | `{ pane_index, tab_index, action }` | 右クリックメニューで複製 / 範囲クローズ / ロック / 反対ペインへの移動・複製（#1417）/ タブ名の変更・色（#1437）が選ばれた（#1734） |
-| `AppMessage::ReopenClosedTab` | `{ pane_index }` | 右クリックメニューで「閉じたタブを開き直す」が選ばれた（#1343） |
+| `AppMessage::TabSelected` | `{ pane_index, tab_index }` | A tab was selected by a click |
+| `AppMessage::CloseTab` | `{ pane_index, tab_index }` | Closed by a × click or a middle click |
+| `AppMessage::TabReordered` | `{ pane_index, from_index, to_index }` | A tab was reordered by a drag (#901) |
+| `AppMessage::TabDroppedOnPane` | `{ from_pane, tab_index, to_pane, target }` | A tab was released on the opposite pane's band (#1417. `target` is a duplicate for +, and a move there for a slot) |
+| `AppMessage::NewTab` | `{ pane_index }` | The + button was pressed (#679) |
+| `AppMessage::TabDragHoverSwitch` | `{ pane_index, tab_index }` | A file drag stayed over a tab for 700ms (#1498) |
+| `AppMessage::TabSplitHover` | `{ screen_pt }` | During a tab drag, being carried outside the band (over the list) (#1497). **Sent synchronously**; if it is a drop target for making 2 panes the parent shows a marker and returns `1`, otherwise it removes the marker and returns `0` (8.4.2) |
+| `AppMessage::TabDroppedToSplit` | `{ from_pane, tab_index, screen_pt }` | A tab was released at the right edge of the list (the drop target for making 2 panes) (#1497. 8.4.2) |
+| `AppMessage::TabMenuCommand` | `{ pane_index, tab_index, action }` | In the right-click menu, duplicate / range close / lock / move or duplicate to the opposite pane (#1417) / tab rename or color (#1437) was chosen (#1734) |
+| `AppMessage::ReopenClosedTab` | `{ pane_index }` | "Reopen Closed Tab" was chosen in the right-click menu (#1343) |
 
-- `pane_index`: ペインのインデックス（0 = 左/単独, 1 = 右）
-- `tab_index`: タブのインデックス
-- `to_index`: **`from_index` を取り除いたあとの列**に対する挿入位置（`Vec::remove` → `Vec::insert` と同じ規約）
+- `pane_index`: the index of the pane (0 = left/single, 1 = right)
+- `tab_index`: the index of the tab
+- `to_index`: the insertion position relative to **the row after removing `from_index`** (the same convention as `Vec::remove` → `Vec::insert`)
 
-`TabMenuCommand` と `ReopenClosedTab` の送出元だけは帯ではなく `main_window_actions::show_tab_context_menu`（メニューを閉じた後）です。`ReopenClosedTab` は `NewTab` と同じく押したタブに依らずペインだけを運び、受信側は `tab_ops::reopen_closed_tab` へ流します。`tab_index` は**押したタブ**で、アクティブタブではありません。メニューの「新しいタブ」「タブを閉じる」は `NewTab` / `CloseTab` が既に同じ対象を運ぶのでそちらへ合流します（8.9）。
+The sender of `TabMenuCommand` and `ReopenClosedTab` alone is not the band but `main_window_actions::show_tab_context_menu` (after the menu is closed). `ReopenClosedTab`, like `NewTab`, carries only the pane without depending on the pressed tab, and the receiving side flows it into `tab_ops::reopen_closed_tab`. `tab_index` is **the pressed tab**, not the active tab. The menu's "New Tab" and "Close Tab" merge into `NewTab` / `CloseTab`, which already carry the same target (8.9).
 
-`NewTab` は押されたバーのペインを指定します（アクティブペインではありません）。受信側は `tab_ops::open_new_tab_in_pane` へ流し、新しいタブを開きます — `Ctrl+Insert` と同じ経路です。開く場所は設定 `window.new_tab_location`（#1261。設定ダイアログ「移動 › タブ」）に従い、既定はそのペインのカレントパス、「ホーム」設定なら `home://` です。
+`NewTab` specifies the pane of the bar that was pressed (not the active pane). The receiving side flows it into `tab_ops::open_new_tab_in_pane` and opens a new tab — the same route as `Ctrl+Insert`. The place to open follows the setting `window.new_tab_location` (#1261. Settings dialog "Navigation › Tabs"), and by default is the pane's current path, or `home://` if the setting is "Home".
 
-通知の送出は状態の借用を落としてから行います。親はこの同期通知の中でバーを読み書きする（タブ内容の差し替え・並べ替え）ためです。
+The notification is sent after dropping the borrow of the state. This is because the parent reads and writes the bar inside this synchronous notification (swapping the tab contents, reordering).
 
-`pane_index` はコントロール ID から `ctrl_id_to_pane_idx` で算出します（`TAB_CONTROL_1` → 0、`TAB_CONTROL_2` → 1）。
-
----
-
-## 10. DPI スケーリング
-
-すべての寸法定数は 96dpi 基準の論理ピクセルで定義されています。
-描画・レイアウト計算時は `scale(px) = px * dpi / 96` で変換します。
-
-DPI の更新は `set_dpi(dpi)` を呼び出すと `layout::recompute` + 再描画が行われます。帯の幅が変わったとき（`WM_SIZE`）も同じ関数で配置を作り直します — 幅はタブの圧縮量（5.1）に効くためです。
-
-+ ボタン（#679）は `layouts` に含まれないため、`set_dpi` の再計算とは別に、使用時の導出（`new_tab_button::rect_for`）が `dpi` を受け取って追従します。
+`pane_index` is calculated from the control ID with `ctrl_id_to_pane_idx` (`TAB_CONTROL_1` → 0, `TAB_CONTROL_2` → 1).
 
 ---
 
-## 11. `TabControlOperation` トレイト（公開 API）
+## 10. DPI scaling
 
-| メソッド | 説明 |
+All dimension constants are defined in logical pixels relative to 96dpi.
+At drawing and layout calculation time they are converted with `scale(px) = px * dpi / 96`.
+
+For updating the DPI, calling `set_dpi(dpi)` performs `layout::recompute` + a redraw. The placement is rebuilt by the same function when the band's width changes (`WM_SIZE`) — because the width affects the amount of tab compression (5.1).
+
+The + button (#679) is not included in `layouts`, so apart from the recalculation of `set_dpi`, the derivation at the time of use (`new_tab_button::rect_for`) receives `dpi` and follows.
+
+---
+
+## 11. The `TabControlOperation` trait (public API)
+
+| Method | Description |
 | --- | --- |
-| `get_handle()` | ウィンドウハンドル (`HWND`) を返す。位置・サイズは `windows/pane_layout/{dual,single}.rs` がこのハンドルを `DeferWindowPos` へ渡して与える（1 バッチ配置。#1194 でコントロール側の `resize()` は廃止） |
-| `set_focus()` | フォーカスを移す |
-| `invalidate()` | 再描画をスケジュールする |
-| `insert_tab(index, text, icon)` | 指定位置にタブを挿入する。アイコン所有権を移す |
-| `delete_tab(index)` | 指定タブを削除する。アイコンを `DestroyIcon` で解放 |
-| `move_tab(from, to)` | タブを移す（#901）。`to` は `from` を除いた列に対する挿入位置。選択中タブは index ではなく同一性で追随する |
-| `set_item_text(index, text)` | タブのキャプションを変更する |
-| `set_tab_icon(tab_index, icon)` | タブのアイコンを差し替える。旧アイコンを解放 |
-| `set_tab_loading(tab_index, loading)` | タブの「読み込み中」を設定する（#679）。値が変わったときだけ再描画し、タイマーを張り直す |
-| `set_tab_locked(tab_index, locked)` | タブロック（#1395）の表示状態を設定する。立っているタブは × の代わりに錠を描き、× の当たり判定を立てない |
-| `set_tab_color(tab_index, color)` | タブの色帯を設定する（#1437）。値が変わったときだけ再描画する |
-| `refresh_animation_setting()` | アニメーション設定を読み直してスピナーの回転を合わせ直す（#679）。読み込み状態は変えない |
-| `get_current_sel()` | 選択中タブのインデックスを返す（なければ `None`） |
-| `set_current_sel(index)` | 選択タブをプログラムから変更する |
-| `apply_theme(theme, font)` | テーマとフォントを適用してレイアウトを再計算する |
-| `set_dpi(dpi)` | DPI を更新してレイアウトを再計算する |
-| `hit_test(pt)` | クライアント座標からタブインデックスを返す。判定はバー内部と同じ `tab_at`（8.0）を通すので、帯の付属物の上と窓の外は `None` |
-| `set_menu_target(index)` | 右クリックメニューが対象にしているタブを立てる / 倒す（#1734、8.9）。呼ぶのは `show_tab_context_menu` だけで、開く直前に `Some`、閉じた直後に `None` を渡す 1 往復。選ばれずに閉じても倒す |
-| `apply_accessible_name()` | 支援技術向けの名前を現在のロケールで載せ直す（#1667）。既定は no-op |
+| `get_handle()` | Returns the window handle (`HWND`). The position and size are given by `windows/pane_layout/{dual,single}.rs` passing this handle to `DeferWindowPos` (one-batch placement. The control-side `resize()` was abolished in #1194) |
+| `set_focus()` | Moves the focus |
+| `invalidate()` | Schedules a redraw |
+| `insert_tab(index, text, icon)` | Inserts a tab at the specified position. Transfers ownership of the icon |
+| `delete_tab(index)` | Deletes the specified tab. Releases the icon with `DestroyIcon` |
+| `move_tab(from, to)` | Moves a tab (#901). `to` is the insertion position relative to the row excluding `from`. The selected tab follows by identity, not by index |
+| `set_item_text(index, text)` | Changes the caption of a tab |
+| `set_tab_icon(tab_index, icon)` | Swaps the icon of a tab. Releases the old icon |
+| `set_tab_loading(tab_index, loading)` | Sets the tab's "loading" (#679). Redraws and sets the timer again only when the value changes |
+| `set_tab_locked(tab_index, locked)` | Sets the display state of the tab lock (#1395). A tab with it set draws a lock in place of the × and does not set the × hit test |
+| `set_tab_color(tab_index, color)` | Sets the color band of a tab (#1437). Redraws only when the value changes |
+| `refresh_animation_setting()` | Rereads the animation setting and re-adjusts the spinner's rotation (#679). Does not change the loading state |
+| `get_current_sel()` | Returns the index of the selected tab (`None` if none) |
+| `set_current_sel(index)` | Changes the selected tab programmatically |
+| `apply_theme(theme, font)` | Applies the theme and font and recalculates the layout |
+| `set_dpi(dpi)` | Updates the DPI and recalculates the layout |
+| `hit_test(pt)` | Returns the tab index from client coordinates. The decision goes through the same `tab_at` (8.0) as inside the bar, so on the accessories of the band and outside the window it is `None` |
+| `set_menu_target(index)` | Sets / clears the tab that the right-click menu targets (#1734, 8.9). Only `show_tab_context_menu` calls it, a round trip passing `Some` just before opening and `None` just after closing. It is cleared even when closed without a choice |
+| `apply_accessible_name()` | Reapplies the name for assistive technology in the current locale (#1667). The default is a no-op |
 
 ---
 
-## 12. リソース管理
+## 12. Resource management
 
-- タブの `HICON` は `TabControl` が所有し、不要になった時点で `DestroyIcon` を呼びます
-- `Drop` 実装で `GWLP_USERDATA` をゼロクリアし、スピナー（#679）・hover フェード（#682。タブ本体と × の 2 本、タイマー ID 3 / 4）・ドラッグ端送り（#1257）・自動切替（#1498）のタイマーを止め、`RevokeDragDrop` で `IDropTarget` を外し、全アイコンを解放してから `DestroyWindow` します
-- GDI オブジェクト（ブラシ・ペン・リージョン・ビットマップ）は描画関数内で生成し、使用後に `DeleteObject` / `DeleteDC` で解放します
-- スピナーのタイマーは「読み込み中のタブが 1 枚も無くなった時点」で落とします。タブを閉じて最後の 1 枚が消えた場合も含みます
+- The tab's `HICON` is owned by `TabControl`, and `DestroyIcon` is called when it is no longer needed
+- The `Drop` implementation zero-clears `GWLP_USERDATA`, stops the timers of the spinner (#679), the hover fade (#682. 2 of them, the tab body and the ×, timer IDs 3 / 4), the drag edge scrolling (#1257) and the auto-switching (#1498), removes the `IDropTarget` with `RevokeDragDrop`, releases all icons, and then calls `DestroyWindow`
+- GDI objects (brushes, pens, regions, bitmaps) are created inside the drawing function and released after use with `DeleteObject` / `DeleteDC`
+- The spinner's timer is dropped "when no loading tab remains at all". This includes the case where closing a tab makes the last one disappear
 
 ---
 
-## 13. 支援技術への公開（#1222）
+## 13. Exposure to assistive technology (#1222)
 
-`WM_GETOBJECT`（`OBJID_CLIENT`）に応答し、`accessibility::bar` の共通プロバイダー経由で項目を公開します。バー自身のロールは `ROLE_SYSTEM_PAGETABLIST`。
+It responds to `WM_GETOBJECT` (`OBJID_CLIENT`) and exposes items via the common provider of `accessibility::bar`. The bar's own role is `ROLE_SYSTEM_PAGETABLIST`.
 
-| child id | 項目 | ロール | 既定アクション |
+| child id | Item | Role | Default action |
 | --- | --- | --- | --- |
-| 1..=N | 表示順のタブ | `ROLE_SYSTEM_PAGETAB` | `acc-action-switch`（切り替える） |
-| N+1 | 新規タブ(+)ボタン（#679） | `ROLE_SYSTEM_PUSHBUTTON` | `acc-action-press`（押す） |
-| N+2 / N+3 | 横スクロールの ◀ / ▶（#1257、溢れている間だけ） | `ROLE_SYSTEM_PUSHBUTTON` | `acc-action-press`（押す） |
+| 1..=N | The tabs in display order | `ROLE_SYSTEM_PAGETAB` | `acc-action-switch` (Switch) |
+| N+1 | The new tab (+) button (#679) | `ROLE_SYSTEM_PUSHBUTTON` | `acc-action-press` (Press) |
+| N+2 / N+3 | The horizontal scroll ◀ / ▶ (#1257, only while overflowing) | `ROLE_SYSTEM_PUSHBUTTON` | `acc-action-press` (Press) |
 
-- **並びは `accessible::item_actions` 1 か所から作ります。** 数え上げ（`snapshot`）・既定アクション・件数（`BarSignature::item_count`）を別々に書くと、「最後のタブを選んだつもりが + が押される」形のずれが出ます
-- 窓からはみ出したタブは `STATE_SYSTEM_OFFSCREEN` として報告します。**タブの可視はクライアント矩形ではなく「クライアント矩形 ∩ 窓」で判定します**（`visible_band`）— 左へ送ってシェブロンの裏側へ回ったタブはクライアント矩形には掛かっていますが、描画は窓でクリップされるので見えていません。タブ幅圧縮（5.1）が効いている間ははみ出しが起きないため、実際に報告されるのは横スクロール（5.3）へ切り替わったときだけで、**送るたびに出入りします**。+ ボタンとシェブロンは窓の外に居るので、そちらの可視はクライアント矩形で見ます
-- 端に着いたシェブロンは `STATE_SYSTEM_UNAVAILABLE`。押しても動かないことを、見た目（淡色）と同じだけ支援技術にも伝えます
-- 色分け（#1437）されたタブの名前は `"{キャプション}, {色名}"`（`accessible::tab_display_name`）。変化検知の digest はキャプションと色を畳む（`tab_digest_key`）ので、色だけを変えても `EVENT_OBJECT_REORDER` が出て支援技術が名前を読み直します
-- タブは項目単位のキーボードフォーカスを持たないため、**選択中のタブ＝フォーカス位置**として扱います（Explorer のタブと同じ）
-- 変化の通知は毎メッセージ後に現在値を導出し、前回値と比べて `NotifyWinEvent` を送ります。`BarSignature::states` は**報告する値そのもの**（各タブの可視とシェブロンの可否, `item_states`）を畳んだものなので、ただのリサイズや幅圧縮では流れず、見え方が実際に変わったときだけ通知が出ます
+- **The order is built in one place, `accessible::item_actions`.** If the enumeration (`snapshot`), the default action and the count (`BarSignature::item_count`) were written separately, a drift of the form "meant to select the last tab but the + is pressed" would occur
+- A tab protruding from the window is reported as `STATE_SYSTEM_OFFSCREEN`. **The visibility of a tab is decided not by the client rectangle but by "client rectangle ∩ window"** (`visible_band`) — a tab scrolled left and gone behind a chevron is within the client rectangle, but drawing is clipped by the window so it is not visible. While tab width compression (5.1) is in effect there is no protrusion, so what is actually reported is only when it has switched to horizontal scrolling (5.3), and it **comes and goes with each scroll**. The + button and the chevrons are outside the window, so their visibility is judged by the client rectangle
+- A chevron that has reached the end is `STATE_SYSTEM_UNAVAILABLE`. It conveys to assistive technology, to the same extent as the look (dimmed), that it does not move when pressed
+- The name of a color-coded tab (#1437) is `"{caption}, {color name}"` (`accessible::tab_display_name`). The change-detection digest folds the caption and the color (`tab_digest_key`), so even a change of only the color emits `EVENT_OBJECT_REORDER` and assistive technology rereads the name
+- A tab does not hold per-item keyboard focus, so **the selected tab = the focus position** is assumed (the same as Explorer's tabs)
+- Change notification derives the current value after every message, compares it with the previous value, and sends `NotifyWinEvent`. `BarSignature::states` folds **the reported values themselves** (the visibility of each tab and whether the chevrons can scroll, `item_states`), so a plain resize or width compression does not stream out, and a notification is emitted only when the look has actually changed

@@ -1,1154 +1,1152 @@
-# ListView 仕様
+# ListView Specification
 
-## 1. 概要
+## 1. Overview
 
-ファイル一覧（リスト表示）は、Win32 ネイティブの `WC_LISTVIEW` ではなく、**オーナードローで統一実装したビュー** [`ItemListView`](../../../../src/presentation/itemviews/item_list_view.rs) が担います。同一のビュー実装が **詳細（List）／ツリー（Tree）／グリッド（Grid）の 3 モード**をカバーし、駆動側（`window_state` の各コントローラー / `command_handler` / `keyboard` 等）は `ListViewOperation`（ツリーモードは `TreeViewOperation`）トレイト越しに操作します。
+The file list (list display) is handled not by the Win32-native `WC_LISTVIEW` but by [`ItemListView`](../../../../src/presentation/itemviews/item_list_view.rs), **a view implemented uniformly with owner-draw**. The same view implementation covers **3 modes: Details (List) / Tree / Grid**, and the driving side (the controllers of `window_state`, `command_handler`, `keyboard`, and so on) operates it through the `ListViewOperation` trait (`TreeViewOperation` for the tree mode).
 
-- **実装ファイル:** [`src/presentation/itemviews/item_list_view.rs`](../../../../src/presentation/itemviews/item_list_view.rs) 本体と、その `item_list_view/` サブモジュール群。幾何・選択・入力変換は `itemviews/` 直下の `layouter.rs` / `selection_manager.rs` / `controller.rs` へ切り出してあります（いずれも Win32 非依存で単体テスト可能）。
-- **公開インターフェース:** `ListViewOperation` トレイト（[`src/presentation/components/specs.rs`](../../../../src/presentation/components/specs.rs)）。本番実装は `item_list_view/ports.rs` のアダプタで、境界で `i32` ↔ `usize` を変換します。
-- ウィンドウクラスは `NextFilerItemListView`（`CS_DBLCLKS`）。スタイルは `WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_CLIPSIBLINGS | WS_CLIPCHILDREN | WS_BORDER` で、`WS_CLIPCHILDREN` はインラインリネーム（#899）の `EDIT` を自前 `BitBlt` から守るために必須です。
-- 生成は `ItemListView::new`（詳細）／`new_tree`（ツリー）／`new_with_mode`。生成時は外部 D&D（#588）用に `RegisterDragDrop` で `IDropTarget` を登録します。
+- **Implementation file:** [`src/presentation/itemviews/item_list_view.rs`](../../../../src/presentation/itemviews/item_list_view.rs) the main body, and its `item_list_view/` submodules. The geometry, selection and input conversion are cut out into `layouter.rs` / `selection_manager.rs` / `controller.rs` directly under `itemviews/` (all independent of Win32 and unit-testable).
+- **Public interface:** the `ListViewOperation` trait ([`src/presentation/components/specs.rs`](../../../../src/presentation/components/specs.rs)). The production implementation is the adapter in `item_list_view/ports.rs`, which converts `i32` ↔ `usize` at the boundary.
+- The window class is `NextFilerItemListView` (`CS_DBLCLKS`). The style is `WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_CLIPSIBLINGS | WS_CLIPCHILDREN | WS_BORDER`, and `WS_CLIPCHILDREN` is required to protect the `EDIT` of the inline rename (#899) from our own `BitBlt`.
+- It is created by `ItemListView::new` (details) / `new_tree` (tree) / `new_with_mode`. On creation, an `IDropTarget` is registered with `RegisterDragDrop` for external D&D (#588).
 
-描画は「モデルの参照のみ保持し、`WM_PAINT` で可視行だけ `ItemModel::data()` を引く」仮想スクロールで、オフスクリーン DC へ描いてから `BitBlt` する（ダブルバッファリング）方式です。DPI は `GetDpiForWindow` で取得してレイアウト・フォントをスケールします。
-
----
-
-## 2. モジュール構成
-
-### ビュー本体（`itemviews/item_list_view.rs` と `item_list_view/`）
-
-| ファイル | 役割 |
-| --- | --- |
-| `item_list_view.rs` | `ItemListView` 本体。`ViewState`・配色 `Palette`・レイアウト定数・`ILVN_*` 通知コード・ウィンドウプロシージャ・列定義の組み立て（`build_metrics_for`） |
-| `item_list_view/renderer.rs` | 描画一式（ヘッダー・行・グリッドセル・チェックボックス・展開トグル・ソートインジケータ・ドロップ先ハイライト） |
-| `item_list_view/input.rs` | 入力ステートマシン（クリック／ダブルクリック／キー → 選択・展開状態） |
-| `item_list_view/selection_ops.rs` | 選択・フォーカス・チェックの公開 API と選択サマリ（#680） |
-| `item_list_view/view_ops.rs` | 列定義・可視カラム（#836）・列幅永続化（#834）・ソート（#540）・即時フィルター（#642）・行データ問い合わせ |
-| `item_list_view/autofit.rs` | 列幅のオートフィット（#1499）。幅の見積もりと候補の絞り込み・実測・適用と、常時オートフィット（#1829）の印・デバウンス |
-| `item_list_view/node_ops.rs` | ツリーノードの公開 API と、非同期解決アイコン／サムネイル／セルテキストの反映・リスト差分適用 |
-| `item_list_view/dnd.rs` | 内部 D&D（#587）と、ドラッグ中の自動スクロール・スプリングローディング（#590 ツリー展開 / #902 リスト遷移） |
-| `item_list_view/rubber_band.rs` | 余白ドラッグによる矩形（ラバーバンド）選択（#838）。開始判定・キャプチャ・追従・端の自動スクロール・確定/中断 |
-| `item_list_view/inline_edit.rs` | インラインリネーム（#899 リスト/グリッド・#1050 ツリー）。名前セルへ `EDIT` を重ねる |
-| `item_list_view/placeholder.rs` | 0 件時のビュー内プレースホルダー（#897）。`ViewPlaceholder` と判定の純関数 `resolve` |
-| `item_list_view/label_layout.rs` | フォント 1 世代ぶんのラベルのレイアウト値。実測した行高（#1624）と中間省略の結果キャッシュ（#1625）を `LabelLayout` に閉じ、`for_font` を唯一の作り方にして世代の混在を防ぐ |
-| `item_list_view/ports.rs` | `ListViewOperation` / `TreeViewOperation` の本番実装（inherent API への委譲アダプタ） |
-| `item_list_view/accessible.rs` | MSAA（`IAccessible`）プロバイダー（#802）。`WM_GETOBJECT` の `OBJID_CLIENT` に応答して行を要素として公開する |
-| `item_list_view/uia.rs`（＋ `uia/`） | UI Automation ネイティブプロバイダー（#1223）。MSAA と併存し、`UiaRootObjectId` を受け持つ。`uia/` は root / row / cell / header / group / model（要求された要素だけをその場で作る遅延生成）。詳細は [アクセシビリティ](../../development/accessibility.md) |
-| `item_list_view/auto_hide.rs` | ペイン幅に応じた列の自動非表示（#1422）。入力（列構成とクライアント幅）だけで決まる純関数 |
-| `item_list_view/gesture.rs` | 右ボタンのマウスジェスチャ（#1436）。キャプチャ・軌跡チップ・実行の投函だけを担い、方向列の認識とコマンドの解決は Win32 に依らない側が持つ |
-| `item_list_view/group_focus.rs` | グループ見出しへのキーボードフォーカスと ←/→ による折りたたみ/展開（#1292） |
-| `item_list_view/search_highlight.rs` | インクリメンタルサーチの一致範囲（実名上のバイト範囲）を、実際に描く文字列上の範囲へ写す純関数（#1469） |
-| `item_list_view/scroll_markers.rs` | 検索中の一致位置マーカー（#2294）の純ロジック。一致 index の集合のキャッシュと帯への写像 |
-
-### 共有部品（`itemviews/` 直下）
-
-| ファイル | 役割 |
-| --- | --- |
-| `layouter.rs`（＋ `layouter/`） | インデックス ↔ ピクセル幾何（`Layouter` / `LayoutMetrics` / `ColumnSpec` / `LayoutMode` / `GridMetrics`）。ヒットテストと矩形交差（#838）も含む。Win32 非依存。`layouter/grid_groups.rs` はグリッドにグループ見出しを挟むときの縦方向の幾何（#1291） |
-| `selection_manager.rs` | ハイライト選択・フォーカス・チェック集合の純粋な集合演算（`epoch` 付き）と、状態一式の写し `SelectionSnapshot`（#838） |
-| `controller.rs` | 入力（ヒットテスト済み index ＋ 修飾キー）を選択操作へ変換する `ItemListController`。`NavKey` / `InputOutcome` |
-| `columns.rs` | 列レジストリ（#887）。`ColumnId` / `ColumnDef` / 組み込み列テーブル |
-| `file_colors.rs` | 拡張子別の色分けと隠しファイルの淡色表示（#865）ほか、行の装飾の色表（`RowDecorator`）。テーマ再適用に相乗りして組み直す |
-| `overlay_badges.rs` | アイテム状態オーバーレイ（#479）の色解決と行への反映（`OverlayDecorator`） |
-| `tag_badges.rs` | ファイルタグ（#1317）の色解決と行への反映（`TagDecorator`）。アイコン枠の隅バッジと「タグ」列のテキスト |
-| `thumbnail_cache.rs` | ビュー側サムネイル LRU キャッシュ（#534。既定容量 256 枚） |
-| `shell_binding.rs` | 選択ローカルパス群からシェル製 COM オブジェクトを得る共有ヘルパー |
-| `shell_context_menu.rs` | シェルコンテキストメニュー統合（#797） |
-| `drag_source.rs` | NextFiler → 外部／別ペインへのドラッグ（#589・#590） |
-| `external_drop_target.rs` | OLE 経由で届くドロップの `IDropTarget`（#588）。**受ける面（`DropSurface`）が違うだけで中身は 1 つ**で、各ビューとタブバー（#1730）の両方に登録される |
-| `virtual_data_object.rs` | クラウド／アーカイブ FS → 外部への遅延レンダリングドラッグ（#597。`virtual_data_object/collect.rs` にエントリ列の背景収集, #1521） |
-| `clipboard.rs`（＋ `clipboard/`） | クリップボード連携（コピー/カット #872・貼り付け #873・仮想ファイル受け入れ #874・パス名テキスト #863・ファイルの無いクリップボードのテキスト/画像の取り出しとスマートペースト #1367） |
+Drawing is virtual scrolling that "holds only a reference to the model and, in `WM_PAINT`, pulls `ItemModel::data()` for the visible rows only"; it draws into an off-screen DC and then `BitBlt`s (double buffering). The DPI is obtained with `GetDpiForWindow`, and the layout and fonts are scaled by it.
 
 ---
 
-## 3. 表示モード（`ViewMode`）
+## 2. Module structure
 
-| モード | 用途 | 幾何 |
+### The view body (`itemviews/item_list_view.rs` and `item_list_view/`)
+
+| File | Role |
+| --- | --- |
+| `item_list_view.rs` | The `ItemListView` body. `ViewState`, the color scheme `Palette`, the layout constants, the `ILVN_*` notification codes, the window procedure, and the assembly of the column definitions (`build_metrics_for`) |
+| `item_list_view/renderer.rs` | All of the drawing (header, rows, grid cells, checkboxes, expand toggles, sort indicators, drop-target highlight) |
+| `item_list_view/input.rs` | The input state machine (click / double-click / key → selection and expansion state) |
+| `item_list_view/selection_ops.rs` | The public API for selection, focus and check, and the selection summary (#680) |
+| `item_list_view/view_ops.rs` | Column definitions, visible columns (#836), column width persistence (#834), sort (#540), quick filter (#642), and row data queries |
+| `item_list_view/autofit.rs` | Autofit of column widths (#1499). Width estimation and narrowing down candidates, measurement and application, plus the mark and debounce of always-autofit (#1829) |
+| `item_list_view/node_ops.rs` | The public API for tree nodes, and the reflection of asynchronously resolved icons / thumbnails / cell text, and the application of list diffs |
+| `item_list_view/dnd.rs` | Internal D&D (#587), and the auto-scroll and spring-loading during a drag (#590 tree expansion / #902 list navigation) |
+| `item_list_view/rubber_band.rs` | Rectangle (rubber-band) selection by dragging in the margin (#838). Start decision, capture, tracking, auto-scroll at the edges, commit / abort |
+| `item_list_view/inline_edit.rs` | Inline rename (#899 list/grid, #1050 tree). Overlays an `EDIT` on the name cell |
+| `item_list_view/placeholder.rs` | The in-view placeholder for 0 items (#897). `ViewPlaceholder` and the pure decision function `resolve` |
+| `item_list_view/label_layout.rs` | The label layout values for one generation of the font. It closes the measured row height (#1624) and the result cache of the middle ellipsis (#1625) into `LabelLayout`, and makes `for_font` the only way to build it, so as to prevent generations from mixing |
+| `item_list_view/ports.rs` | The production implementation of `ListViewOperation` / `TreeViewOperation` (an adapter delegating to the inherent API) |
+| `item_list_view/accessible.rs` | The MSAA (`IAccessible`) provider (#802). Responds to `OBJID_CLIENT` of `WM_GETOBJECT` and exposes the rows as elements |
+| `item_list_view/uia.rs` (+ `uia/`) | The UI Automation native provider (#1223). Coexists with MSAA and handles `UiaRootObjectId`. `uia/` holds root / row / cell / header / group / model (lazy creation that builds only the requested element on the spot). For details, see [Accessibility](../../development/accessibility.md) |
+| `item_list_view/auto_hide.rs` | Automatic hiding of columns according to the pane width (#1422). A pure function decided only by its inputs (the column configuration and the client width) |
+| `item_list_view/gesture.rs` | The right-button mouse gesture (#1436). It takes care only of capture, the trail chip and posting the execution; the recognition of the direction sequence and the resolution of the command are held by the side that does not depend on Win32 |
+| `item_list_view/group_focus.rs` | Keyboard focus on group headings and collapse / expand with ←/→ (#1292) |
+| `item_list_view/search_highlight.rs` | A pure function that maps the match range of an incremental search (a byte range on the real name) onto the range on the string actually drawn (#1469) |
+| `item_list_view/scroll_markers.rs` | The pure logic of the match position markers during a search (#2294). The cache of the set of match indices and its mapping onto the band |
+
+### Shared parts (directly under `itemviews/`)
+
+| File | Role |
+| --- | --- |
+| `layouter.rs` (+ `layouter/`) | Index ↔ pixel geometry (`Layouter` / `LayoutMetrics` / `ColumnSpec` / `LayoutMode` / `GridMetrics`). Also includes hit testing and rectangle intersection (#838). Independent of Win32. `layouter/grid_groups.rs` is the vertical geometry for when group headings are inserted into the grid (#1291) |
+| `selection_manager.rs` | The pure set operations on the highlight selection, focus and check set (with an `epoch`), and `SelectionSnapshot`, a copy of the whole state (#838) |
+| `controller.rs` | `ItemListController`, which converts input (a hit-tested index + modifier keys) into selection operations. `NavKey` / `InputOutcome` |
+| `columns.rs` | The column registry (#887). `ColumnId` / `ColumnDef` / the built-in column table |
+| `file_colors.rs` | Coloring by extension and the dimmed display of hidden files (#865), and other color tables for row decoration (`RowDecorator`). It piggybacks on theme re-application to be rebuilt |
+| `overlay_badges.rs` | Color resolution of the item state overlay (#479) and its reflection onto rows (`OverlayDecorator`) |
+| `tag_badges.rs` | Color resolution of file tags (#1317) and its reflection onto rows (`TagDecorator`). The corner badge of the icon frame and the text of the "Tags" column |
+| `thumbnail_cache.rs` | The view-side thumbnail LRU cache (#534. Default capacity 256 images) |
+| `shell_binding.rs` | A shared helper that obtains shell COM objects from the selected local paths |
+| `shell_context_menu.rs` | Shell context menu integration (#797) |
+| `drag_source.rs` | Drag from NextFiler to the outside / another pane (#589, #590) |
+| `external_drop_target.rs` | The `IDropTarget` for drops arriving via OLE (#588). **Only the surface that receives (`DropSurface`) differs, and the content is one**, and it is registered with both each view and the tab bar (#1730) |
+| `virtual_data_object.rs` | Lazy-rendering drag from cloud / archive file systems to the outside (#597. `virtual_data_object/collect.rs` collects the entry list in the background, #1521) |
+| `clipboard.rs` (+ `clipboard/`) | Clipboard integration (copy / cut #872, paste #873, accepting virtual files #874, path-name text #863, taking out text / images from a clipboard without files and smart paste #1367) |
+
+---
+
+## 3. Display modes (`ViewMode`)
+
+| Mode | Use | Geometry |
 | --- | --- | --- |
-| `List` | コンテンツペインの詳細一覧 | ヘッダー（24px）＋複数列＋チェックボックス。行高 20px・アイコン 16px |
-| `Tree` | 左ペインのツリー | ヘッダー無し・名前 1 列。1 階層 16px のインデント＋展開トグル。名前列幅はクライアント幅へ追従 |
-| `Grid` | コンテンツペインの大アイコン／サムネイル表示（#535） | ヘッダー無し・列定義なし。セル寸法はアイコンサイズ段（下記）から導出・ラベルは 1 行で中間省略して拡張子を残す（#1554 / #1624） |
+| `List` | The details list of the content pane | Header (24px) + multiple columns + checkboxes. Row height 20px, icon 16px |
+| `Tree` | The tree of the left pane | No header, one name column. 16px of indentation per level + the expand toggle. The name column width follows the client width |
+| `Grid` | Large-icon / thumbnail display of the content pane (#535) | No header, no column definitions. The cell dimensions are derived from the icon size step (below), and the label is a single line with a middle ellipsis that keeps the extension (#1554 / #1624) |
 
-（数値はいずれも 96 DPI 基準の論理ピクセル。実値は DPI でスケールされます。）
+(All the numbers are logical pixels at a 96 DPI basis. The actual values are scaled by the DPI.)
 
-- 幾何の切り替えは `Layouter` の `LayoutMode`（`Detail` / `Grid`）が担い、グリッドの 1 行あたり列数は `viewport_width / cell_width`（最低 1）で決まります。
-- `set_view_mode()` が扱うのは **List ⇄ Grid だけ**です。`Tree` は左ペイン専用のため、引数が `Tree` の場合も現在モードが `Tree` の場合も何もしません。切替時は件数・選択・チェック・解決済みアイコン／サムネイルを保持し、スクロールは先頭へ戻します（幾何単位がモード間で異なり px 位置の保存が無意味なため）。
-- サムネイル生成ゲート（`thumbnails_enabled`）と列の解決ゲートの ON/OFF、および再投入は**呼び出し側**（`ViewSettingsController::toggle_content_view_mode` / `set_display_ladder`）が行います。ビューは幾何と描画だけを切り替えます。
-- 確定した表示モードは `ViewProperties.view_mode` へフォルダー単位で永続化されます（#478 経路）。config 上の安定文字列は `ViewMode::as_config_str` の `"details"` / `"grid"` で、`Tree` は対象外（`None`）です。
+- The switching of geometry is handled by `LayoutMode` of `Layouter` (`Detail` / `Grid`), and the number of columns per row of the grid is determined by `viewport_width / cell_width` (at least 1).
+- What `set_view_mode()` handles is **only List ⇄ Grid**. `Tree` is dedicated to the left pane, so when the argument is `Tree`, or when the current mode is `Tree`, it does nothing. On switching, it keeps the item count, selection, checks and resolved icons / thumbnails, and returns the scroll to the top (because the geometric unit differs between modes, and saving the px position is meaningless).
+- Turning the thumbnail generation gate (`thumbnails_enabled`) and the column resolution gate ON/OFF, and re-submission, are done by **the caller** (`ViewSettingsController::toggle_content_view_mode` / `set_display_ladder`). The view only switches the geometry and the drawing.
+- The confirmed display mode is persisted per folder to `ViewProperties.view_mode` (the #478 route). The stable strings in the config are `"details"` / `"grid"` of `ViewMode::as_config_str`, and `Tree` is out of scope (`None`).
 
-### アイコンサイズ段（#883）
+### Icon size steps (#883)
 
-グリッドの大きさは `IconSize` の 3 段で、セル寸法はサムネイル枠の一辺から導出します（枠のまわりの余白だけが定数）。
+The size of the grid is the 3 steps of `IconSize`, and the cell dimensions are derived from one side of the thumbnail frame (only the margins around the frame are constants).
 
-| 段 | config 文字列 | サムネイル枠 | セル幅 | セル高（既定フォント時） |
+| Step | config string | Thumbnail frame | Cell width | Cell height (with the default font) |
 | --- | --- | --- | --- | --- |
 | `Medium` | `"medium"` | 96px | 120px | 133px |
 | `Large` | `"large"` | 144px | 168px | 181px |
 | `ExtraLarge` | `"extra-large"` | 192px | 216px | 229px |
 
-セル幅は #535 当時のハードコード値（`Medium` で 120px）と一致します。**セル高だけは 96 DPI 基準の定数を持ちません**（#1624）。内訳は「上余白 8 ＋ サムネイル枠 ＋ 間隔 4 ＋ ラベル 1 行 ＋ 下余白 6」で、ラベル 1 行は `GetTextMetrics` で実測した行高（`ViewState::label` が持つ `LabelLayout::line_height`）です。表の値はタイプランプの Body（`Segoe UI Variable Text` 14px・行高 19px）を 96 DPI で使った場合で、ユーザーがフォント（`Theme::font_family` / `font_size`）を変えれば行高ぶん伸縮します。
+The cell width matches the hard-coded value of the #535 days (120px for `Medium`). **Only the cell height has no 96 DPI basis constant** (#1624). The breakdown is "top margin 8 + thumbnail frame + gap 4 + label 1 line + bottom margin 6", and the 1 label line is the row height measured with `GetTextMetrics` (`LabelLayout::line_height`, held by `ViewState::label`). The values in the table are for the case where the type ramp's Body (`Segoe UI Variable Text` 14px, row height 19px) is used at 96 DPI; if the user changes the font (`Theme::font_family` / `font_size`), it stretches or shrinks by the row height.
 
-ラベル領域は段によらず 1 行で、枠だけが大きくなります。1 行なのは、折り返しても得が無いためです——`DT_WORDBREAK` が折るのは**空白と日本語だけ**で、`_`/`-`/`.`/キャメルで区切られた長い名前は折れずに横へはみ出します（実測）。名前列（#1470）と同じ「1 行＋拡張子を残す中間省略（#1554）」へ揃えることで、どの名前でも同じ規則になります。
+The label area is 1 line regardless of the step, and only the frame becomes larger. It is 1 line because wrapping has no benefit — what `DT_WORDBREAK` wraps is **only spaces and Japanese**, and a long name delimited by `_`/`-`/`.`/camelCase does not wrap and overflows sideways (measured). By aligning to the same "1 line + middle ellipsis that keeps the extension (#1554)" as the name column (#1470), the same rule applies to any name.
 
-> かつてはラベル領域を「2 行相当」として 34px 固定にしていました。これは #535 当時のフォント（`Segoe UI` 12px・行高 15px）の 2 行分で、タイプランプが Body 14px（行高 19px）になった時点で 2 行（38px）が入らなくなり、折り返す名前は 2 行目が枠の下端で縦に切り取られたまま描かれていました（#1624 で解消）。
+> The label area used to be fixed at 34px as "the equivalent of 2 lines". That was 2 lines of the #535-era font (`Segoe UI` 12px, row height 15px); when the type ramp became Body 14px (row height 19px), 2 lines (38px) no longer fit, and for a name that wraps, the 2nd line was drawn cut off vertically at the bottom edge of the frame (resolved in #1624).
 
-「小アイコン」に当たる段はありません——詳細表示（`List`）が 16px アイコン＋1 行で Explorer の小アイコン相当を担っています。
+There is no step corresponding to "small icons" — the details display (`List`) takes the role of Explorer's small icons with a 16px icon + 1 line.
 
-- `set_icon_size(size)` は幾何を作り直し、**枠の一辺が変わるときサムネイル LRU を破棄して、破棄した安定 ID を返します**。旧サイズのビットマップを残すと、新サイズの生成が届くまで拡大表示されて滲みます。呼び出し側はその ID を解決層で未解決へ戻して再投入します（実際には `seed_role_items_for_pane` が `set_items` で解決状態ごと作り直すため、戻り値を使わない経路もあります）。
-- スクロールは、**モードが変わるときだけ**先頭へ戻します。アイコンサイズだけ変わるときは上端に見えていた項目を上端に保ちます（Ctrl+ホイールは 1 段ごとにここを通るため、先頭へ戻すと拡大のたびに見ていた場所を失う）。
-- 段は `ViewProperties.icon_size` へフォルダー単位で永続化されます（#478 経路）。未知の文字列は `IconSize::from_config_str` が `None` を返し、既定＝中サイズへ落ちます。
-- `Ladder`（`Details` → `Grid(Medium)` → `Grid(Large)` → `Grid(ExtraLarge)`）は Ctrl+ホイールが辿る一直線の段で、表示モードとアイコンサイズを 1 本の順序へ畳んだものです。両端ではクランプします（巡回しません）。詳細段まで下げてもアイコンサイズは保持され、上げ直すと元の段へ戻ります。
-- 表示メニューの「中/大/特大アイコン」は**ラジオ**（常にちょうど 1 つがチェック）で、#1266 の `Command::checked` 経路に乗ります。`CommandContext.icon_size` は 3 つの bool ではなく 1 つの値なので、同時に 2 つチェックが付く状態を型で作れません。表示モードとは独立なので、詳細表示中でも現在の段にチェックが付きます（＝次にグリッドにしたときのサイズ）。
-- 入力は `WM_MOUSEWHEEL` の `MK_CONTROL` で分岐します。Ctrl 付きは**スクロールせず**段を 1 つ動かし、段が実際に動いたときだけ親へ `ILVN_ICON_SIZE_CHANGED` を送ります（両端では送りません）。Ctrl 無しは従来どおりスクロールします。ツリーモードは `Ladder::of` が `None` を返すため対象外です。
+- `set_icon_size(size)` rebuilds the geometry, and **when one side of the frame changes, it discards the thumbnail LRU and returns the stable IDs it discarded**. If the bitmaps of the old size were left, they would be displayed enlarged and blurred until the generation of the new size arrives. The caller returns those IDs to unresolved in the resolution layer and re-submits them (in practice `seed_role_items_for_pane` rebuilds everything including the resolution state with `set_items`, so there are routes that do not use the return value).
+- The scroll is returned to the top **only when the mode changes**. When only the icon size changes, the item that was visible at the top is kept at the top (Ctrl+wheel passes through here at every step, so returning to the top would lose the place being viewed at every enlargement).
+- The step is persisted per folder to `ViewProperties.icon_size` (the #478 route). An unknown string makes `IconSize::from_config_str` return `None`, and it falls to the default = medium size.
+- `Ladder` (`Details` → `Grid(Medium)` → `Grid(Large)` → `Grid(ExtraLarge)`) is the straight line of steps that Ctrl+wheel follows, folding the display mode and the icon size into one order. It clamps at both ends (it does not cycle). Even when lowered to the details step the icon size is kept, and raising it again returns to the original step.
+- "Medium / Large / Extra Large Icons" in the View menu is a **radio** (exactly one is always checked), and rides on the `Command::checked` route of #1266. `CommandContext.icon_size` is one value rather than 3 bools, so the type cannot create a state in which two are checked at once. It is independent of the display mode, so the current step is checked even during the details display (= the size when it is next made a grid).
+- The input branches on `MK_CONTROL` of `WM_MOUSEWHEEL`. With Ctrl, it moves the step by one **without scrolling**, and sends `ILVN_ICON_SIZE_CHANGED` to the parent only when the step actually moved (it does not send at the ends). Without Ctrl, it scrolls as before. The tree mode is out of scope because `Ladder::of` returns `None`.
 
 ---
 
-## 4. データモデル（`ItemModel`）
+## 4. Data model (`ItemModel`)
 
-行データは行単位の `add_item` ではなく、[`ItemModel`](../../../../src/application/item_model.rs) を `set_model()` で渡してビューに所有させます（#480）。ビューはモデルから表示行を生成し、各行は **安定 ID（`source_id`）** を持ちます。差分更新や非同期解決で表示インデックスがずれても、安定 ID で正しい行へ反映できます（#548）。
+Row data is not added row by row with `add_item`, but handed to the view to own by passing an [`ItemModel`](../../../../src/application/item_model.rs) with `set_model()` (#480). The view generates the display rows from the model, and each row has a **stable ID (`source_id`)**. Even if the display indices shift due to diff updates or asynchronous resolution, the stable ID lets the change be reflected onto the correct row (#548).
 
-`set_model()` は新規一覧の表示として、スクロールを先頭へ戻し、解決済みアイコン・セルテキスト・サムネイル・ソートのトグル基準・フィルターの選択バックアップ・hover / インフォチップをすべて破棄します。選択・フォーカス・チェック集合も落ち、List / Grid モードでは先頭行へ選択とフォーカスを作ります（Tree モードでは既定選択を作りません。無関係なルートが選択されて見えるのを避けるため）。**同じフォルダーの再列挙で維持したいものは、この破棄を前提に呼び出し側が往復させます**（下の「更新でカーソル・マーク・スクロールを維持する」）。
+`set_model()`, as the display of a new list, returns the scroll to the top and discards all of the resolved icons, cell texts, thumbnails, the toggle basis of the sort, the selection backup of the filter, and the hover / info tip. The selection, focus and check set are also dropped, and in List / Grid modes it creates a selection and focus on the first row (in Tree mode it does not create a default selection, to avoid an unrelated root appearing selected). **What you want to keep across a re-enumeration of the same folder is round-tripped by the caller, on the premise of this discard** (see "Keeping the cursor, marks and scroll position across updates" below).
 
-### ストリーミング列挙（#533）
+### Streaming enumeration (#533)
 
-巨大ディレクトリのスキャン途中で到着したバッチを `append_streaming_batch()` で到着順のまま末尾へ追記し、スクロール・選択を保持したまま件数だけ増やします（フラットモデル以外では no-op）。
+The batches that arrive during the scan of a huge directory are appended to the end in arrival order with `append_streaming_batch()`, increasing only the count while keeping the scroll and selection (a no-op for anything other than a flat model).
 
-初回バッチは `set_model()` でモデルを遷移先フォルダーへ差し替えるため、**同じタイミングで `roles_updater` も新しいモデルで seed し直します**（#1121）。`set_items` が遷移元フォルダーの in-flight ジョブをキャンセルし `resolved` をクリアするので、これを欠くと列挙完了まで解決層が遷移元を指したままになります（下の「解決を投入するタイミング」参照）。後続バッチは追記分だけを `insert_role_item` で足します。
+The first batch replaces the model with the destination folder via `set_model()`, so **at the same timing `roles_updater` is also re-seeded with the new model** (#1121). `set_items` cancels the in-flight jobs of the source folder and clears `resolved`, so without this the resolution layer keeps pointing at the source until the enumeration completes (see "When to submit resolution" below). The subsequent batches add only the appended portion with `insert_role_item`.
 
-### 差分更新（#548）
+### Diff updates (#548)
 
-ファイル監視イベントを正規化した [`FileItem`] 単位の変更を `apply_diff(ListDiff)` で反映します。`ListDiff` の操作種別:
+The changes in units of [`FileItem`], obtained by normalizing file watcher events, are reflected with `apply_diff(ListDiff)`. The operation kinds of `ListDiff`:
 
-| 種別 | 内容 |
+| Kind | Content |
 | --- | --- |
-| `Insert(FileItem)` | ソート順を保って挿入 |
-| `Remove(String)` | 名前で特定して削除 |
-| `Update { name, item }` | 名前は不変、サイズ/更新日時のみ更新 |
-| `Rename { old_name, item }` | `old_name` を新名/パスへ |
+| `Insert(FileItem)` | Insert while keeping the sort order |
+| `Remove(String)` | Identify by name and delete |
+| `Update { name, item }` | The name is unchanged; only the size / modified time are updated |
+| `Rename { old_name, item }` | Moves `old_name` to the new name / path |
 
-戻り値 `ListDiffApplied`（`old_pos` / `new_pos` / `source_id`）は、受信側が `roles_updater` を増分更新するために使います。
+The return value `ListDiffApplied` (`old_pos` / `new_pos` / `source_id`) is used by the receiving side to update `roles_updater` incrementally.
 
-### 更新でカーソル・マーク・スクロールを維持する（#1407）
+### Keeping the cursor, marks and scroll position across updates (#1407)
 
-**同じフォルダーを表示し続けている限り、一覧の更新でカーソル・マーク・スクロール位置は動きません。** 外部プロセスがファイルを作ったり消したりしても、F5 を押しても、操作の続きがそのまま行えることを保証します。
+**As long as the same folder continues to be displayed, an update of the list does not move the cursor, marks or scroll position.** Even if an external process creates or deletes files, and even if F5 is pressed, it is guaranteed that the operation can continue as it was.
 
-更新の経路は 2 つあり、維持のしかたが違います。
+There are two routes of update, and the way of keeping differs.
 
-| 経路 | 起きること | 維持のしかた |
+| Route | What happens | How it is kept |
 | --- | --- | --- |
-| 差分更新（#548） | ファイル監視のイベントを `apply_diff` で 1 件ずつ当てる | モデルは同じものが残るので**安定 ID**で追従する |
-| フル再列挙 | `set_model()` でモデルごと差し替える（F5・監視バッファ溢れ・ファイル操作後の再列挙・タブ切替・自動更新の再開 #1375） | `set_model()` が全部落とすので、**再列挙の前に採ったヒント**で戻す |
+| Diff update (#548) | The file watcher events are applied one by one with `apply_diff` | The same model remains, so it follows by the **stable ID** |
+| Full re-enumeration | The whole model is replaced with `set_model()` (F5, watch buffer overflow, re-enumeration after a file operation, tab switch, resuming auto update #1375) | `set_model()` drops everything, so it is restored by **the hint taken before the re-enumeration** |
 
-維持する対象と規約は経路によらず共通です。
+The targets kept and the conventions are common regardless of the route.
 
-- **カーソル**（ハイライト選択とフォーカス）は、同じ**ファイル**へ追従します。並べ替えやリネームで行が動いても付いていきます。
-- **カーソル位置の項目が消えたときは、同じ表示行位置に留まります。** 削除位置へ繰り上がった次の行を選び、末尾が消えていれば直前の行へ寄せます（Explorer 準拠）。先頭（`..`）へは戻しません。したがって「選ぶ → `Delete` → 次を選ぶ」を繰り返す選別作業が、カーソルを置き直さずに続けられます。
-- **マーク**（チェック集合）は残存項目について保たれます。消えた項目のマークは落ちます。
-- **スクロール位置**は変わりません。
+- The **cursor** (highlight selection and focus) follows the same **file**. It goes along even when the row moves due to sorting or renaming.
+- **When the item at the cursor position has disappeared, it stays at the same display row position.** It selects the next row that moved up into the deleted position, and if the end has disappeared, it moves to the previous row (following Explorer). It does not return to the top (`..`). Therefore the weeding-out work of repeating "select → `Delete` → select the next" can continue without placing the cursor again.
+- The **marks** (check set) are kept for the remaining items. The marks of items that have disappeared are dropped.
+- The **scroll position** does not change.
 
-フル再列挙側のヒントは [`SelectionRestore`](../../../../src/presentation/windows/window_state/tab.rs) で、採るのは `NavigationController::capture_selection_restore`、戻すのは `DirectoryListingController::apply_items_to_pane` です。**採るのは同一フォルダーの再列挙（`NavKind::Replace`）だけ**なので、別のフォルダーへ移動したときはヒント自体が無く、マークが持ち越されることが構造的に起きません。
+The hint on the full re-enumeration side is [`SelectionRestore`](../../../../src/presentation/windows/window_state/tab.rs); it is taken by `NavigationController::capture_selection_restore` and restored by `DirectoryListingController::apply_items_to_pane`. **It is taken only for a re-enumeration of the same folder (`NavKind::Replace`)**, so when moving to a different folder there is no hint itself, and it structurally cannot happen that marks are carried over.
 
-| 項目 | 照合キー |
+| Item | Matching key |
 | --- | --- |
-| カーソル | 実体パス → 名前 → 位置（`index`）の順。パスを先に見るのは、検索結果（`search://`）に別フォルダー由来の同名ファイルが並ぶため（#1049） |
-| マーク | 実体パスのみ。再列挙で作るモデルは安定 ID を振り直すので使えない。**名前へのフォールバックは持たない**——検索結果（`search://`）は複数フォルダーを平坦化するので、名前で戻すと別の場所の同名ファイルまでマークされ、削除・移動の対象が意図より広がる。リネームされた項目のマークは落ちる（狭い側へ倒す） |
-| スクロール | 位置（px）そのまま。件数が減って行き過ぎになる値は `Layouter` がクランプする |
+| Cursor | Real path → name → position (`index`), in this order. The path is looked at first because a search result (`search://`) can have files of the same name from different folders lined up (#1049) |
+| Marks | Real path only. The model built by a re-enumeration reassigns stable IDs, so they cannot be used. **There is no fallback to the name** — a search result (`search://`) flattens multiple folders, so restoring by name would also mark same-named files in other places, widening the target of delete / move beyond what was intended. The mark of a renamed item is dropped (erring toward the narrow side) |
+| Scroll | The position (px) as is. A value that overshoots because the count has decreased is clamped by `Layouter` |
 
-マークとスクロールの復元は、**カーソルをどこへ戻すかとは独立**に効きます。呼び出し側が行き先を名指しする再列挙（監視バッファ溢れのリネーム追従 #546・ファイル操作の完了）も同じフォルダーを開き直しているので、カーソルの決め方でマークの生き死にが変わってはいけません。
+The restoration of marks and scroll takes effect **independently of where the cursor is returned**. A re-enumeration where the caller names the destination (the rename follow-up on a watch buffer overflow #546, the completion of a file operation) is also reopening the same folder, so the life and death of the marks must not change depending on how the cursor is decided.
 
-順序に 2 つ約束があります。どちらも即時フィルター（#642）との噛み合わせです。
+There are 2 promises on the order. Both concern how it meshes with the quick filter (#642).
 
-1. **マークとスクロールの復元はフィルター再適用より前**。`set_filter()` は「フィルターが無いものとした全選択」を安定 ID で控えるので、先に戻しておけば絞り込みで隠れる行のマークも控えに乗り、解除したときに戻ってきます。
-2. **カーソルの復帰はフィルター再適用より後**。ヒントの `index` はフィルター後の表示から採っているため、未フィルターのモデルへ当てるとカーソル項目が消えたときに別の行を指し、直後の再適用でその行が隠れればカーソルごと落ちます。
+1. **The restoration of marks and scroll comes before the re-application of the filter.** `set_filter()` saves the "full selection as if there were no filter" by stable ID, so if it is restored first, the marks of rows hidden by narrowing also ride on the backup and come back when the filter is cleared.
+2. **The return of the cursor comes after the re-application of the filter.** The `index` of the hint was taken from the display after filtering, so applying it to the unfiltered model would point to a different row when the cursor item has disappeared, and if that row is then hidden by the immediate re-application, the cursor is dropped altogether.
 
-維持しきれないものが 2 つあります。
+There are 2 things that cannot be fully kept.
 
-- 採取の時点で**すでにフィルターに隠れているマーク**は持ち越せません（ビューの控えは安定 ID で持っており、パスを引く手段が無いため）。
-- **ストリーミング列挙（#533）の途中は確定しません。** 初回バッチの `set_model` もモデルを差し替えるため、その時点ではカーソルだけを best-effort で戻し（復帰先の行がそのバッチに居れば）、マークとスクロールは列挙完了時にまとめて確定します。巨大フォルダーの再列挙では、確定するまでの間だけ途中の見え方になります。
+- **Marks already hidden by the filter** at the time of capture cannot be carried over (the view's backup is held by stable ID, and there is no means to look up the path).
+- **It is not finalized in the middle of a streaming enumeration (#533).** The `set_model` of the first batch also replaces the model, so at that point only the cursor is restored on a best-effort basis (if the destination row is in that batch), and the marks and scroll are finalized together when the enumeration completes. In the re-enumeration of a huge folder, the view is the intermediate one only until it is finalized.
 
-### 非同期アイコン解決
+### Asynchronous icon resolution
 
-実アイコンは可視範囲に対する **ロール解決ジョブ**（`roles_updater`）で非同期に解決され、`AppMessage::RoleResolved` 受信時に `apply_resolved_icon(source_id, icon)` で 1 行へ反映されます。可視範囲は `viewport_range()` で取得します。
+The real icons are resolved asynchronously by a **role resolution job** (`roles_updater`) for the visible range, and on receiving `AppMessage::RoleResolved` are reflected onto one row with `apply_resolved_icon(source_id, icon)`. The visible range is obtained with `viewport_range()`.
 
-解決値は `IconRef { index, overlay }`（#898）で、`index` はイメージリストのアイコン索引、`overlay` はシェルのオーバーレイ索引（ショートカットの矢印・ジャンクション等。0 はオーバーレイ無し）です。renderer は `index` のアイコンを描いた上へ、`IImageList::GetOverlayImage` で引いたオーバーレイ画像を重ねます（詳細表示はアイコンと同じ枠、グリッドはサムネイル/大アイコンの左下）。
+The resolved value is `IconRef { index, overlay }` (#898), where `index` is the icon index of the image list and `overlay` is the shell's overlay index (the shortcut arrow, junctions, and so on. 0 means no overlay). The renderer draws the icon of `index` and then overlays the overlay image fetched with `IImageList::GetOverlayImage` (in the details display, in the same frame as the icon; in the grid, at the lower left of the thumbnail / large icon).
 
-シェル API の制約として、**`SHGFI_OVERLAYINDEX` は `SHGFI_ICON` と併用しないとオーバーレイ索引を返しません**（`infrastructure/system_icon.rs` の `ICON_QUERY_FLAGS`）。副産物の `HICON` は取得直後に破棄します。
+As a constraint of the shell API, **`SHGFI_OVERLAYINDEX` does not return the overlay index unless it is used together with `SHGFI_ICON`** (`ICON_QUERY_FLAGS` in `infrastructure/system_icon.rs`). The by-product `HICON` is destroyed immediately after acquisition.
 
-クラウドルート等の SVG リソースは `custom_icon_from_svg(res_id, tint)` で専用イメージリストへ登録し、返る iIcon を `apply_resolved_icon` で行へ設定します。iIcon が `CUSTOM_ICON_BASE`（`1 << 24`）以上ならシステムイメージリストではなくこの専用リストを引きます。同一リソースはビュー内でキャッシュされ、再表示のたびにリストが成長することはありません（#656）。`tint: Option<u32>` は `0xRRGGBB` で SVG に色を載せる指定で（#1771。タグのアイコン色など）、`None` は SVG の元色のままです。
+SVG resources such as cloud roots are registered into a dedicated image list with `custom_icon_from_svg(res_id, tint)`, and the returned iIcon is set on the row with `apply_resolved_icon`. When the iIcon is `CUSTOM_ICON_BASE` (`1 << 24`) or above, this dedicated list is looked up instead of the system image list. The same resource is cached within the view, and the list does not grow with each redisplay (#656). `tint: Option<u32>` specifies applying a color to the SVG as `0xRRGGBB` (#1771. The icon color of a tag, and so on), and `None` leaves the SVG's original color.
 
-なお、シェル由来のこのオーバーレイと、`RowDecorator` が `ItemRoles::overlays` へ積むアプリ独自の隅バッジ（#887 の拡張基盤、状態オーバーレイ #479 が載る予定）は**別の表示口**で、同時に描かれます。
+Note that this shell-derived overlay and the app's own corner badges that `RowDecorator` stacks into `ItemRoles::overlays` (the extension base of #887, on which the state overlay #479 is planned to ride) are **separate display ports** and are drawn at the same time.
 
-### サムネイル解決（#534 / #535）
+### Thumbnail resolution (#534 / #535)
 
-グリッド表示ではアイコンの代わりにサムネイルを解決し、`apply_resolved_thumbnail(source_id, thumb)` でビュー側の LRU キャッシュ（`ThumbnailCache`・既定 256 枚）へ格納します。`HBITMAP` の所有権はキャッシュが持ち、容量超過・`set_model`・ビュー破棄で退避され、`Box<dyn ThumbBitmap>` の drop が `DeleteObject` します。
+In the grid display, thumbnails are resolved instead of icons, and stored into the view-side LRU cache (`ThumbnailCache`, default 256 images) with `apply_resolved_thumbnail(source_id, thumb)`. The cache holds the ownership of the `HBITMAP`, which is evicted on capacity overflow, `set_model` and view destruction, and the drop of `Box<dyn ThumbBitmap>` does the `DeleteObject`.
 
-**セッションを跨ぐ永続化は OS のサムネイルキャッシュ（`%LOCALAPPDATA%\Microsoft\Windows\Explorer\thumbcache_*.db`）に委譲しており、独自のディスクキャッシュは持ちません**（#1399）。生成に使う `IShellItemImageFactory::GetImage(SIIGBF_BIGGERSIZEOK)` 自体がこのキャッシュを引き、無ければ生成して書き込むためです。ビュー側 LRU が `set_model` やアプリ終了で消えても、OS がキャッシュに書いた項目なら、開き直したときに起きるのは再生成ではなくディスクキャッシュからの読み直しです（キャッシュしないサムネイルハンドラーや、キャッシュを無効にするポリシーの下では成り立ちませんが、未測定です）。#1399 で JPEG（1600×1200）を対象に、別プロセスから `SIIGBF_INCACHEONLY` を付けて測った結果は次のとおりです。
+**The persistence across sessions is delegated to the OS thumbnail cache (`%LOCALAPPDATA%\Microsoft\Windows\Explorer\thumbcache_*.db`), and there is no disk cache of our own** (#1399). This is because `IShellItemImageFactory::GetImage(SIIGBF_BIGGERSIZEOK)`, used for generation, itself looks up this cache and, if absent, generates and writes. Even if the view-side LRU is lost by `set_model` or by quitting the app, for an item the OS has written to the cache, what happens on reopening is not regeneration but re-reading from the disk cache (this does not hold under a thumbnail handler that does not cache or under a policy that disables the cache, but that is unmeasured). The result measured in #1399 for JPEG (1600×1200) from a separate process with `SIIGBF_INCACHEONLY` is as follows.
 
-- 一度 96px で生成した 150 枚は、別プロセスから 150/150 がキャッシュ済みとして返りました（生成前は 0/150）。150 枚を 1 スレッドで取り直す時間は、未キャッシュの生成が 1.5〜1.7 秒、キャッシュ済みが 0.7 秒前後でした（キャッシュ済みの内訳は測っていませんが、`INCACHEONLY` で引くだけでも同じ 0.7 秒かかったため、シェル項目の生成など呼び出しの固定費と見られます）。
-- キャッシュはサイズの段ごとに持たれます。**段を下げる方向**は再生成になりません——256px で生成したあと 144px を要求すると、`BIGGERSIZEOK` により 256px の段が返りました。**段を上げる方向は再生成です**——96px の段しか無い 150 枚に 256px を要求すると、未キャッシュ時と同じ 1.7 秒かかって 256px の段が作られました。
-- UNC パス（ネットワーク扱い）のファイルもキャッシュされました。ただし UNC とローカルパスでは別キーで、UNC で生成した同じファイルをローカルパスで引くと未キャッシュでした。
-- ファイルの更新日時が変わると、そのファイルだけがキャッシュから外れました（10 枚の mtime を更新すると 140/150）。永続キャッシュ側の失効照合をアプリで持つ必要はありません（セッション内の LRU から内容更新・削除・改名の項目を外す処理は別で、引き続き要ります）。
+- For the 150 images generated once at 96px, 150/150 were returned as cached from a separate process (0/150 before generation). The time to re-fetch the 150 images on 1 thread was 1.5 to 1.7 seconds for uncached generation and about 0.7 seconds for cached (the breakdown of the cached case was not measured, but since fetching with `INCACHEONLY` alone also took the same 0.7 seconds, it appears to be a fixed cost of the call such as creating the shell items).
+- The cache is held per size step. **The direction of lowering the step** does not cause regeneration — after generating at 256px, requesting 144px returned the 256px step thanks to `BIGGERSIZEOK`. **The direction of raising the step is regeneration** — requesting 256px for 150 images that had only the 96px step took the same 1.7 seconds as when uncached, and the 256px step was created.
+- Files on a UNC path (treated as network) were also cached. However, the UNC and the local path are separate keys, and fetching the same file generated via UNC by its local path was uncached.
+- When the file's modified time changed, only that file dropped out of the cache (updating the mtime of 10 images gave 140/150). The app does not need to hold an invalidation check on the persistent cache side (the processing that removes items with updated content, deleted or renamed from the in-session LRU is separate and is still needed).
 
-キャッシュの削除は OS の手段（ディスク クリーンアップの「縮小表示」等）に任せます。アプリに「キャッシュをクリア」を設けないのは、このキャッシュがエクスプローラーと共有されていて、消すと他のアプリにも影響するためです。**`GetImage` に `SIIGBF_BIGGERSIZEOK` 以外のフラグを足すとき**（`SIIGBF_ICONONLY` はサムネイルの経路を通らず、`SIIGBF_MEMORYONLY` / `SIIGBF_INCACHEONLY` はキャッシュの引き方を変えます）は、この前提を測り直してください。
+Deleting the cache is left to the OS's means (the "Thumbnails" of Disk Cleanup, and so on). The app does not provide "Clear the cache" because this cache is shared with Explorer, and deleting it would also affect other apps. **When adding a flag other than `SIIGBF_BIGGERSIZEOK` to `GetImage`** (`SIIGBF_ICONONLY` does not pass through the thumbnail route, and `SIIGBF_MEMORYONLY` / `SIIGBF_INCACHEONLY` change how the cache is looked up), re-measure this premise.
 
-**格納したら、可視ならそのセルを部分再描画します**（#1661）。解決した値をビューへ入れる 3 経路（アイコン・サムネイル・セルテキスト）は同じ走査を `invalidate_resolved` の 1 か所で共有します。サムネイルだけはこれが長く抜けていました——#534 Phase 3 の時点では実描画（#535）が無く「格納のみ」で足りていて、#535 の後も**スクロールが毎ノッチ全面を無効化していたため次のスクロールが必ず塗り直していた**からです。#1661 で露出した帯だけに絞ったところ、可視セルに低解像度のプレースホルダーが残る形で表に出ました。
+**Once stored, if it is visible, that cell is partially redrawn** (#1661). The 3 routes that put a resolved value into the view (icon, thumbnail, cell text) share the same scan in one place, `invalidate_resolved`. Only for thumbnails was this missing for a long time — at the time of #534 Phase 3 there was no actual drawing (#535) and "store only" was enough, and even after #535, **scrolling invalidated the whole surface at every notch, so the next scroll always repainted it**. When #1661 narrowed it to only the exposed band, it surfaced as low-resolution placeholders remaining in visible cells.
 
-このメソッドは**容量超過で退避された安定 ID の一覧を返す**のが要点です。呼び出し側はそれを解決層の `resolved` から外し、再び可視になったときに再投入できるようにします。返り値を捨てると、退避された行はサムネイル無しのまま二度と再解決されません。`ThumbnailCache::clear()` も同じ理由で破棄したキーを返します（アイコンサイズ変更の経路で使う、#883）。
+The point of this method is that it **returns the list of stable IDs evicted by capacity overflow**. The caller removes them from `resolved` of the resolution layer so that they can be re-submitted when they become visible again. If the return value is discarded, the evicted rows stay without thumbnails and are never re-resolved. `ThumbnailCache::clear()` also returns the keys it discarded for the same reason (used in the route of the icon size change, #883).
 
-**要求サイズはキャッシュのキーではありません。** キャッシュは常に「今の段のサイズで生成したもの」だけを保持し、段が変わったら全件破棄します（`set_icon_size`）。サイズ別に持つと、旧サイズのビットマップが LRU を占め続けます。**DPI が変わったときも同じ理由で破棄します**（`apply_theme`）——実ピクセルが変わるので、旧 DPI のビットマップは新しい枠に対して小さすぎます。再投入は呼び出し側（`LayoutController::apply_theme_all`）が DPI の変化を見て再 seed します。
+**The requested size is not the key of the cache.** The cache always holds only "what was generated at the size of the current step", and discards everything when the step changes (`set_icon_size`). If held per size, the bitmaps of the old size would keep occupying the LRU. **It is discarded also when the DPI changes, for the same reason** (`apply_theme`) — the real pixels change, so the bitmaps of the old DPI are too small for the new frame. The re-submission is done by the caller (`LayoutController::apply_theme_all`) watching the change in DPI and re-seeding.
 
-**インフォチップのサムネイル（#1435）は可視範囲の解決とは別口です。** グリッド以外ではサムネイルのゲートが閉じていて `ThumbnailCache` は空のため、チップは自分で要求します。`RolesController::request_tip_thumbnail` が一覧の行と同じ `build_role_item` で要求を組み（サイズはチップの枠の実 px）、ウィンドウあたり 1 本だけジョブを投入します（`UIState::tip_thumb_job`。頼むたびに前のジョブを取り消します。ナビゲーションではタブの `view_id` が変わらず安定 ID も振り直されるので、「同じ項目なら投入し直さない」は移動先の別の項目のジョブを落とします）。`roles_updater` には登録しないので、スクロールで取り消されることも、グリッドの同じ安定 ID の解決済みの印を食い合うこともありません。完了通知は `handle_role_resolved` の先頭で**ジョブ ID だけ**で振り分け、ビューの `apply_tip_thumbnail` へ渡します。ジョブ ID の照合だけでは、頼んだ後に一覧が差し替わった・その項目が変わった場合の古い結果を弾けないので、ビュー側も最後に頼んだ安定 ID（`TipThumbRequest`）を持ち、`set_model`・DPI 変更・その項目の差分で捨て、合う結果だけを受け取ります。キャッシュはグリッドと要求サイズが違うので別に持ち（`TipThumbCache`）、破棄の契機（`set_model`・DPI 変更・差分の削除/更新/改名）は `ThumbnailCache` と揃えています。表示中のチップは画像を `Rc` で握るため、キャッシュから外れても描き直しは壊れません。
+**The info tip's thumbnail (#1435) is a separate port from the resolution of the visible range.** Outside the grid, the thumbnail gate is closed and `ThumbnailCache` is empty, so the tip requests it itself. `RolesController::request_tip_thumbnail` builds the request with the same `build_role_item` as the list's rows (the size is the actual px of the tip's frame) and submits only one job per window (`UIState::tip_thumb_job`. Each request cancels the previous job. On navigation the tab's `view_id` does not change and the stable IDs are also reassigned, so "do not re-submit if it is the same item" would drop the job of a different item at the destination). Because it is not registered with `roles_updater`, it is neither canceled by scrolling nor does it fight over the resolved mark of the same stable ID in the grid. The completion notification is sorted at the head of `handle_role_resolved` by **the job ID only**, and passed to the view's `apply_tip_thumbnail`. Matching the job ID alone cannot reject a stale result when the list was replaced after the request or that item changed, so the view side also holds the stable ID last requested (`TipThumbRequest`), discards it on `set_model`, DPI change, and a diff of that item, and accepts only a matching result. The cache is held separately (`TipThumbCache`) because the requested size differs from the grid's, and the triggers of discard (`set_model`, DPI change, deletion / update / rename in a diff) are aligned with `ThumbnailCache`. The tip being displayed holds the image by `Rc`, so redrawing is not broken even if it is removed from the cache.
 
-チップ用のリゾルバ（`ThumbnailResolver::thumbnail_only`）は `SIIGBF_BIGGERSIZEOK | SIIGBF_THUMBNAILONLY` で生成します。`BIGGERSIZEOK` だけだと、サムネイルを作れない項目（テキスト等）にもシェルはアイコンを描いた画像を成功で返し、チップに同じアイコンの拡大が出るためです（`THUMBNAILONLY` では 0x8004B200 で失敗し、アイコンへのフォールバックを「絵なし」と読みます）。上の永続キャッシュの前提は #1435 で測り直しました。1600×1200 の未キャッシュの JPEG を `THUMBNAILONLY | BIGGERSIZEOK` の 384px で生成したあと、別プロセスから `INCACHEONLY | BIGGERSIZEOK` で引くと S_OK でした（生成前は 0x80004005）。`THUMBNAILONLY` でも thumbcache に書かれます。
+The resolver for the tip (`ThumbnailResolver::thumbnail_only`) generates with `SIIGBF_BIGGERSIZEOK | SIIGBF_THUMBNAILONLY`. With `BIGGERSIZEOK` alone, the shell returns an image of the icon drawn as a success even for items that cannot make a thumbnail (text and so on), and an enlargement of the same icon would appear in the tip (with `THUMBNAILONLY` it fails with 0x8004B200, and the fallback to the icon is read as "no picture"). The premise of the persistent cache above was re-measured in #1435. After generating an uncached 1600×1200 JPEG at 384px with `THUMBNAILONLY | BIGGERSIZEOK`, fetching it from a separate process with `INCACHEONLY | BIGGERSIZEOK` gave S_OK (0x80004005 before generation). `THUMBNAILONLY` also writes to thumbcache.
 
-**完了通知はジョブ ID で照合します。** `RoleResolvedPayload.job_id` が in-flight のジョブと一致した結果だけを `mark_resolved` が受け入れます。`(view_id, index, kind)` だけで判定すると、取り消したジョブが「取り消し確認の通過後・通知の送信前」で止まっていた場合に、同じキーで投入し直した新ジョブのエントリを食い潰します（古い値が適用され、後から届く本物の結果は in-flight が消えているため stale として捨てられる）。サイズ変更は同じキーを cancel 直後に再投入するため、この窓に最も入りやすい経路です。
-要求サイズ自体は `RoleItem.thumb_size`（DPI 換算後の実ピクセル）として **1 件ごとに**解決層へ渡します。リゾルバ（`Arc<dyn RoleResolver>`）はビュー間で共有されているため、そちらにサイズを持たせると 2 ペインが別サイズのときワーカースレッド側で取り違えます。`0` 以下は未指定で、`ThumbnailResolver` の既定サイズ（96px）へ落ちます（ツリーのアイコン解決など段を持たない呼び出し元）。
+**The completion notification is matched by job ID.** `mark_resolved` accepts only a result whose `RoleResolvedPayload.job_id` matches the in-flight job. If it were decided by `(view_id, index, kind)` alone, then when a canceled job had stopped "after passing the cancel check and before sending the notification", it would eat the entry of the new job re-submitted with the same key (the old value would be applied, and the genuine result arriving later would be discarded as stale because the in-flight entry is gone). A resize re-submits the same key right after the cancel, so it is the route most likely to fall into this window.
+The requested size itself is passed to the resolution layer **per item** as `RoleItem.thumb_size` (real pixels after DPI conversion). The resolver (`Arc<dyn RoleResolver>`) is shared between views, so if the size were held there, two panes with different sizes would be mixed up on the worker thread side. `0` or less means unspecified and falls to the default size of `ThumbnailResolver` (96px) (callers that have no step, such as the tree's icon resolution).
 
-#### 書庫内の画像（#1445）
+#### Images inside archives (#1445)
 
-書庫の中（`VirtualPath::Archive`。入れ子も同じ）のエントリはパスが書庫内の相対パスなので、シェルへは渡せません（`resolves_as_virtual` が真）。代わりに、`build_role_item` が**書庫内のファイル行にだけ**現在地の FS を `RoleItem.entry_fs` として載せます（`thumb_size` と同じく 1 件ごとの入力。`Some` にするのはこの関数だけ）。`ThumbnailResolver` は次のように扱います。
+The path of an entry inside an archive (`VirtualPath::Archive`. Nested ones are the same) is a relative path inside the archive, so it cannot be handed to the shell (`resolves_as_virtual` is true). Instead, `build_role_item` puts the current location's FS as `RoleItem.entry_fs` **only on file rows inside an archive** (an input per item like `thumb_size`. This function is the only one that makes it `Some`). `ThumbnailResolver` handles it as follows.
 
-- 拡張子が画像（`preview::classify_ext` が `Image`）のエントリだけを読みます。それ以外は**読まずに**アイコンです。
-- 読みは `FileSystem::read_many_bounded`（上限 `MAX_IMAGE_BYTES` = 48 MiB。1 件あたりの意味はプレビューの `open_read_bounded` と同じ）です。上限を超えたらアイコンにします。展開後のピクセル数上限（`MAX_IMAGE_PIXELS`）は元画像の寸法で判定します。
-- デコードは `wic_image::decode_image_to_dib(bytes, Some(thumb_size))` です。縦横比を保ったまま長辺を要求サイズへ縮小し、拡大はしません。出力は 32bpp PBGRA で、グリッドはこれを `AlphaBlend` で描きます。
-- **鍵は尋ねません。** `read_many_bounded` は尋ねない入口なので、鍵の無い暗号化書庫はアイコンのままです。ナビゲーションなどで鍵を預けた後なら、その鍵で黙って読みます。
-- **書庫の読み出しはプロセス全体で 1 本に直列化し、待っている要求を相乗りさせます（#2636）。** 可視範囲の全件は 1 ジョブ 1 スレッドでほぼ同時に来ます。窓口（`thumbnail.rs` の `ArchiveReadCoordinator`）に要求を登録し、誰も読んでいなければ自分が読み手になって、**その時点で待っている同じ FS（`Arc` の同一性）の要求をまとめて** `read_many_bounded` で 1 回読みます。結果は 1 件届くたびに渡すので、待ち手はそれぞれのスレッドで（窓口の外で）デコードし、届いた順にサムネイルが出ます。
-  - ジョブの取り消し（スクロールで範囲外・移動）は `RoleResolver::resolve_cancellable` で読み手の読み出しへ渡します。待ち手は 100ms ごとに自分の取り消しを見て、読まずに抜けます。
-  - 読み手が取り消されたときは、他の要求の**失敗**は渡しません（取り消しで止まった読みの失敗で待ち手をアイコンへ落とさない）。待ち手は次の読み手で読み直します。
-  - 一括読みはその時点の待ち行列の写しなので、写した後に取り消された要求も読み手は読みます（結果は捨てる）。写す時点では、要求に載せた待ち手の取り消しフラグを見て取り消し済みの要求を除くので、条件変数で寝ている間に取り消された待ち手が、起きて自分を外す前に次の一括読みに入ることはありません（#2679）。上限（`limit`）の違う要求は同じ一括読みに混ぜません。
-  - 結果を受け取る・取り消しで抜けるときは、同じロックの中で登録も外します。外すのが遅れると、次の読み手が受け取り済みの要求を読み直します（テストで実際に起きた）。読み手が「読み中」を下ろすのも、自分の登録を外すのと同じロックの中です。別のロックだと、その隙に次の読み手が、取り消された読み手の要求を一括読みに含めます（#2670）。
-- **EXIF の Orientation は適用しません**（プレビューと同じ）。書庫外の JPEG（シェルのサムネイル）は向きを補正するので、縦撮りの写真は書庫内だけ横向きに出ることがあります。
-- **ディスクキャッシュはありません。** OS の thumbcache は書庫内のエントリを扱わないので、ビュー側の LRU だけです。書庫に入り直すと作り直します。
+- It reads only the entries whose extension is an image (`preview::classify_ext` gives `Image`). All others are the icon **without being read**.
+- The read is `FileSystem::read_many_bounded` (upper limit `MAX_IMAGE_BYTES` = 48 MiB. The per-item meaning is the same as the preview's `open_read_bounded`). If the limit is exceeded, it becomes the icon. The upper limit on the number of pixels after decoding (`MAX_IMAGE_PIXELS`) is judged by the dimensions of the source image.
+- Decoding is `wic_image::decode_image_to_dib(bytes, Some(thumb_size))`. It shrinks the long side to the requested size while keeping the aspect ratio, and does not enlarge. The output is 32bpp PBGRA, and the grid draws it with `AlphaBlend`.
+- **It does not ask for a key.** `read_many_bounded` is an entry point that does not ask, so an encrypted archive without a key stays an icon. If a key has been deposited, for example by navigation, it silently reads with that key.
+- **Reading from an archive is serialized to 1 across the whole process, and waiting requests ride along (#2636).** All the items of the visible range arrive almost simultaneously, 1 job per thread. Each registers its request with the window (`ArchiveReadCoordinator` in `thumbnail.rs`), and if no one is reading, it becomes the reader and reads **together the requests of the same FS (identity of the `Arc`) that are waiting at that moment** with one `read_many_bounded`. The result is handed over each time one item arrives, so each waiter decodes on its own thread (outside the window), and thumbnails appear in the order they arrive.
+  - The cancellation of a job (out of range by scrolling, or moving) is passed to the reader's read by `RoleResolver::resolve_cancellable`. A waiter looks at its own cancellation every 100ms and leaves without reading.
+  - When the reader was canceled, it does not pass on the **failure** of other requests (so as not to drop a waiter to the icon because of the failure of a read that stopped due to the cancellation). The waiter re-reads with the next reader.
+  - The bulk read is a copy of the queue at that moment, so the reader also reads requests that were canceled after the copy (the result is discarded). At the time of the copy, it looks at the cancellation flag of the waiter carried on the request and excludes canceled requests, so a waiter canceled while sleeping on the condition variable does not enter the next bulk read before it wakes and removes itself (#2679). Requests with different upper limits (`limit`) are not mixed into the same bulk read.
+  - When receiving the result or leaving by cancellation, the registration is also removed within the same lock. If the removal were late, the next reader would re-read a request that has already been received (this actually happened in a test). The reader's lowering of "reading" is also within the same lock as removing its own registration. With a separate lock, the next reader would include the request of the canceled reader in the bulk read in the gap (#2670).
+- **The EXIF Orientation is not applied** (same as the preview). A JPEG outside an archive (the shell's thumbnail) corrects the orientation, so a portrait photo may appear sideways only inside an archive.
+- **There is no disk cache.** The OS thumbcache does not handle entries inside archives, so there is only the view-side LRU. It is rebuilt when entering the archive again.
 
-読み出しのコストは形式によって違います。
+The cost of reading differs by format.
 
-- ZIP・tar: 1 件ずつ独立に読めます（provider の `read_entries_bounded` は既定実装＝1 件ずつの繰り返し）。
-- 非ソリッドの 7z: 1 エントリ 1 ブロックなので、下のソリッドと同じ実装で要るブロックだけを読みます。1 ブロックの破損はそのエントリだけをアイコンにします。
-- ソリッドの 7z: 1 回の一括読みで書庫を 1 回だけ開き、**要るエントリを含むブロックだけ**を先頭から 1 回ずつ復号します（`SevenZArchiveProvider::read_entries_bounded`）。要らないブロックは復号しません。単発の `read_entry_bounded`（プレビュー）も同じ実装で、対象より前のブロックを復号しなくなりました。#1445 では 1 件ずつ先頭から復号し直していたため、可視範囲の件数に対して展開量が O(N²) になり、可視 34 セルに 93 秒かかっていました（800×600 のノイズ PNG 100 枚・約 74 MB）。#2636 の実測（release ビルド、同じ寸法のノイズ PNG 100 枚・約 152 MB・1 ブロックのソリッド 7z）では、起動して書庫を開いてから可視 27 セルがすべてサムネイルになるまで 1.5 秒以内（最初の撮影の時点で揃っていた）、最下端へスクロールしてから可視 24 セルが揃うまで 0.6 秒でした。書庫を出たあとの 4.5 秒間の CPU 時間は約 0.03 秒です。
-- RAR: unrar がプロセス全体のロック 1 本で直列化されるため、サムネイルの読み出し中は同じプロセスの他の RAR 操作も待たされます。
+- ZIP and tar: each entry can be read independently (the provider's `read_entries_bounded` is the default implementation = repeating one at a time).
+- Non-solid 7z: 1 entry is 1 block, so only the needed blocks are read with the same implementation as the solid case below. The corruption of 1 block turns only that entry into an icon.
+- Solid 7z: in one bulk read the archive is opened only once, and **only the blocks containing the needed entries** are decoded once each from the beginning (`SevenZArchiveProvider::read_entries_bounded`). Unneeded blocks are not decoded. The single `read_entry_bounded` (preview) has the same implementation and no longer decodes the blocks before the target. In #1445, each item was decoded again from the beginning, so the amount of extraction became O(N²) in the number of items in the visible range, and 34 visible cells took 93 seconds (100 noise PNGs of 800×600, about 74 MB). In the measurement of #2636 (release build, 100 noise PNGs of the same dimensions, about 152 MB, a solid 7z of 1 block), it took within 1.5 seconds from starting up and opening the archive until all 27 visible cells became thumbnails (they were complete at the time of the first capture), and 0.6 seconds from scrolling to the bottom end until the 24 visible cells were complete. The CPU time in the 4.5 seconds after leaving the archive is about 0.03 seconds.
+- RAR: unrar is serialized by one process-wide lock, so while thumbnails are being read, other RAR operations of the same process are also made to wait.
 
-### アイコン以外のロール解決（#1105）
+### Role resolution other than icons (#1105)
 
-ロール解決に載るのはアイコンだけではありません。1 アイテム単位の I/O が要る**列の値**も同じ経路で解決し、結果は `apply_resolved_cell_text(source_id, column, text)` でビュー側の `cell_overrides`（安定 ID × 列）へ格納されます。renderer は `effective_cell_text()` でこのサイドテーブルを**どの列でも先に見ます**。値が無いときだけ、`ColumnDef.resolved_role` が `Some` の列は空セル、`None` の列は `ItemRoles` から引きます。実例は「状態」列（クラウド同期状態、#1105）と、サイズ列に載るフォルダーサイズ計算の結果（#39）です。後者は行データが常に ` <dir>` なので、行データ優先のままでは出す先がありません。
+It is not only icons that ride on role resolution. **Column values** that need per-item I/O are resolved by the same route, and the result is stored by `apply_resolved_cell_text(source_id, column, text)` into the view-side `cell_overrides` (stable ID × column). The renderer looks at this side table **first for any column** with `effective_cell_text()`. Only when there is no value, a column whose `ColumnDef.resolved_role` is `Some` gets an empty cell, and a column with `None` is looked up from `ItemRoles`. Real examples are the "Status" column (the cloud sync state, #1105) and the result of the folder size calculation shown in the Size column (#39). In the latter, the row data is always ` <dir>`, so with the row data kept as the priority there would be nowhere to put it.
 
-`Icon` は常時、`Thumbnail` はグリッド表示のビューだけ投入する専用ゲート（`thumbnails_enabled`, #534）を持ちます。列の解決ロール（`ColumnDef.resolved_role`）は、詳細表示でその列が可視のビューだけ（#1105 / #1373）——どの列かは可視集合から自動で決まり、`roles_controller::column_roles_wanted` が導いた集合を `roles_updater::set_column_roles` へ置きます。ゲートはナビ完了・**ストリーミング列挙の初回バッチ**・列トグル・表示モード切替・表示段の適用の 5 経路で追随させます。初回バッチを忘れると、旧フォルダーのゲートが列挙完了まで残ります。
+`Icon` always has, and `Thumbnail` has only for views in the grid display, a dedicated gate for submission (`thumbnails_enabled`, #534). The resolution role of a column (`ColumnDef.resolved_role`) applies only to views where that column is visible in the details display (#1105 / #1373) — which columns is decided automatically from the visible set, and the set derived by `roles_controller::column_roles_wanted` is placed into `roles_updater::set_column_roles`. The gate is made to follow on 5 routes: navigation completion, **the first batch of a streaming enumeration**, column toggle, display mode switch, and applying the display step. If the first batch is forgotten, the gate of the old folder remains until the enumeration completes.
 
-### 解決を投入するタイミング（#1116 / #1121）
+### When to submit resolution (#1116 / #1121)
 
-投入範囲は `viewport_range()`（＋前後 `DEFAULT_VIEWPORT_BUFFER` = 10 件）です。この範囲は次の経路でしか更新されません。
+The submission range is `viewport_range()` (+ `DEFAULT_VIEWPORT_BUFFER` = 10 items before and after). This range is updated only through the following routes.
 
-| 可視範囲が変わる操作 | 投入する場所 |
+| Operation that changes the visible range | Where it is submitted |
 | --- | --- |
-| ユーザーのスクロール（ホイール／スクロールバー／D&D 自動スクロール）・リサイズ・ビュー内のキー移動（矢印・PageUp/Down・End）・クリック | ビューが親へ送る `ILVN_VIEWPORT_CHANGED` → `RolesController::update_roles_viewport_for_active_tab` |
-| 列挙完了・フィルター・ソート・表示設定の変更 | `RolesController::seed_roles_updater_for_pane`（再 seed。スクロール後の `viewport_range()` を読む） |
-| ストリーミング列挙の**初回**バッチ（`handle_list_dir_partial`） | `RolesController::seed_role_items_for_pane`（再 seed。表示設定は partial 側が適用済みなので、そこを含まない seed だけを呼ぶ） |
-| ストリーミング列挙の**後続**バッチ | `RolesController::append_role_items_for_pane`（追記分を登録して投入。全件 seed し直すと解決済みの行まで取り消して再投入することになる） |
-| コントローラーからの `ensure_visible`（プログラム的スクロール） | **駆動側が明示的に** `update_roles_viewport_for_active_tab` を呼ぶ |
+| The user's scroll (wheel / scroll bar / D&D auto-scroll), resize, key movement within the view (arrows, PageUp/Down, End), click | `ILVN_VIEWPORT_CHANGED` that the view sends to the parent → `RolesController::update_roles_viewport_for_active_tab` |
+| Enumeration completion, filter, sort, change of display settings | `RolesController::seed_roles_updater_for_pane` (re-seed. Reads `viewport_range()` after the scroll) |
+| The **first** batch of a streaming enumeration (`handle_list_dir_partial`) | `RolesController::seed_role_items_for_pane` (re-seed. The display settings have already been applied on the partial side, so only the seed that does not include them is called) |
+| The **subsequent** batches of a streaming enumeration | `RolesController::append_role_items_for_pane` (registers the appended portion and submits. Re-seeding everything would cancel and re-submit even the already resolved rows) |
+| `ensure_visible` from a controller (programmatic scroll) | **The driving side explicitly** calls `update_roles_viewport_for_active_tab` |
 
-`ensure_visible` は親へ `ILVN_VIEWPORT_CHANGED` を**送りません**。コントローラーが `&mut WindowState` を保持したまま呼ぶ経路があり、`SendMessage` で親ハンドラーへ入ると `WindowState` の再借用になるためです。したがってインクリメンタルサーチのジャンプ・新規作成物へのカーソル移動・`Space` の送りなど、プログラム的にスクロールする経路は**駆動側で投入する責務を負います**。呼ばないと、現れた行はユーザーが手でスクロールするまで仮アイコン（グリッドでは空白のサムネイル枠）のまま残ります。
+`ensure_visible` does **not send** `ILVN_VIEWPORT_CHANGED` to the parent. There is a route where a controller calls it while holding `&mut WindowState`, and entering the parent handler by `SendMessage` would re-borrow `WindowState`. Therefore the routes that scroll programmatically, such as the jump of an incremental search, the cursor movement to a newly created item, and the advance of `Space`, **make the driving side responsible for submitting**. If it is not called, the rows that appeared stay as provisional icons (blank thumbnail frames in the grid) until the user scrolls by hand.
 
-ストリーミング初回バッチの選択復帰（#1049）は例外的に明示呼び出しが不要です。その `ensure_visible` より**後で**上表の再 seed が走り、スクロール後の `viewport_range()` を読むためです。
+The selection restoration of the first streaming batch (#1049) exceptionally does not need an explicit call. This is because the re-seed in the table above runs **after** that `ensure_visible` and reads `viewport_range()` after the scroll.
 
-解決層をモデルと同時に揃えることが要点です。`roles_updater` の items / in-flight / resolved を差し替えるのは `set_items`（＝再 seed）だけなので、モデルだけ差し替えて解決層を放置すると、`view_id` はタブ固有で不変なため旧フォルダーの解決結果が `mark_resolved` を通り、**安定 ID の一致する新しいモデルの無関係な行へ旧フォルダーのアイコンが載ります**。同時に、旧フォルダーで解決済みだった安定 ID は「解決済み」と見なされて投入が抑止され、遷移先では仮アイコンのまま固定されます（#1121）。
+The key point is to align the resolution layer with the model at the same time. What replaces the items / in-flight / resolved of `roles_updater` is only `set_items` (= re-seed), so if only the model is replaced and the resolution layer is left alone, then because `view_id` is tab-specific and does not change, the resolution results of the old folder pass through `mark_resolved`, and **the icons of the old folder are put on unrelated rows of the new model whose stable IDs match**. At the same time, the stable IDs that were resolved in the old folder are regarded as "resolved" and submission is suppressed, so they stay fixed as provisional icons at the destination (#1121).
 
 ---
 
-## 5. 列定義
+## 5. Column definitions
 
-列は固定スキーマではなく、レジストリ `columns.rs`（#887）を単一の真実源として構成されます（ヘッダーは `update_column_headers()` で更新）。組み込み列:
+The columns are not a fixed schema but are configured with the registry `columns.rs` (#887) as the single source of truth (the header is updated by `update_column_headers()`). The built-in columns:
 
-| 列 | 既定表示 | ソート | 説明 |
+| Column | Shown by default | Sort | Description |
 | --- | --- | --- | --- |
-| 名前 | ✅（必須） | ✅ | ファイル・フォルダー名（アイコン付き）。外せません |
-| サイズ | ✅ | ✅ | ファイルサイズ（右寄せ） |
-| 種類 | ✅ | ✅ | ファイルの種類 |
-| 更新日時 | ✅ | ✅ | 最終更新日時 |
-| 作成日時 | — | ✅ | 作成日時（#1500）。既定非表示。値を供給するのはローカル FS・シェル名前空間・SMB と、**OneDrive / SharePoint / Google Drive / Box / WebDAV**（#1748）。**概念を持たない S3・SFTP/FTP・書庫・Dropbox では `----`** になります |
-| 状態 | — | — | クラウド同期状態（#1105）。既定非表示で、ヘッダー右クリックから出します。値はシェルの `System.StorageProviderState` で、これが空の Cloud Files 項目（iCloud for Windows）はプレースホルダーの属性ビットから「オンライン時に使用可能 / このデバイスで使用可能 / このデバイスで常に使用可能」を出します（#2092。同期保留・除外はこの経路では出ません） |
-| ゾーン | — | — | `Zone.Identifier`（Mark of the Web）の `ZoneId`（#1373）。既定非表示で、ヘッダー右クリックから出します。値はストリームを直接読み、無い項目（非 NTFS・仮想パス・`..`）は空セル。ブロックの解除（同 Issue のコマンド）で消えると、完了時の再列挙で空になります |
-| タグ | — | — | ファイルタグ（#1317）。既定非表示。値は装飾器が同期で埋めます |
-| 撮影日時 / 画像サイズ / タイトル / アーティスト / アルバム / ページ数 | — | ✅ | ファイル内容由来のメタデータ（#1385）。既定非表示。値は Windows のプロパティシステム（`System.Photo.DateTaken` / `System.Image.HorizontalSize`・`VerticalSize` / `System.Title` / `System.Music.Artist` / `System.Music.AlbumTitle` / `System.Document.PageCount`）から読み、1 項目につきプロパティストアを 1 回だけ開いて 6 列すべてへ配ります（`RoleKind::Metadata`）。プロパティハンドラーの無い形式（標準環境の PDF など）・フォルダー・仮想パスは空セル。下記「メタデータ列の並べ替え」参照 |
-| 場所 | — | — | 実体を持たない合成ビュー（検索結果 `search://` #653 / タグ集約 `tag://{id}` #1318）でのみ自動で現れる別軸。可視カラム設定の対象外。値は検索では**起点からの相対**、タグ集約では**親の絶対ロケーション**（起点が無いため。URL 形式のように区切りで割り戻せない表記は空欄） |
+| Name | ✅ (required) | ✅ | The file / folder name (with an icon). It cannot be removed |
+| Size | ✅ | ✅ | The file size (right-aligned) |
+| Type | ✅ | ✅ | The file type |
+| Modified | ✅ | ✅ | The last modified date and time |
+| Created | — | ✅ | The creation date and time (#1500). Hidden by default. The values are supplied by the local FS, the shell namespace, SMB, and **OneDrive / SharePoint / Google Drive / Box / WebDAV** (#1748). **In S3, SFTP/FTP, archives and Dropbox, which have no such concept, it is `----`** |
+| Status | — | — | The cloud sync state (#1105). Hidden by default, and shown from the header right-click. The value is the shell's `System.StorageProviderState`; for a Cloud Files item for which it is empty (iCloud for Windows), "Available when online / Available on this device / Always available on this device" is derived from the attribute bits of the placeholder (#2092. Sync pending and exclusion do not appear on this route) |
+| Zone | — | — | The `ZoneId` of `Zone.Identifier` (Mark of the Web) (#1373). Hidden by default, and shown from the header right-click. The value reads the stream directly, and items without one (non-NTFS, virtual paths, `..`) get an empty cell. When it disappears through unblocking (the command of the same Issue), it becomes empty on the re-enumeration at completion |
+| Tags | — | — | File tags (#1317). Hidden by default. The value is filled in synchronously by the decorator |
+| Date taken / Dimensions / Title / Artist / Album / Pages | — | ✅ | Metadata derived from the file content (#1385). Hidden by default. The values are read from the Windows property system (`System.Photo.DateTaken` / `System.Image.HorizontalSize`, `VerticalSize` / `System.Title` / `System.Music.Artist` / `System.Music.AlbumTitle` / `System.Document.PageCount`), opening the property store only once per item and distributing to all 6 columns (`RoleKind::Metadata`). Formats without a property handler (such as PDF in a standard environment), folders and virtual paths get an empty cell. See "Sorting the metadata columns" below |
+| Location | — | — | A separate axis that appears automatically only in synthetic views with no real entity (search results `search://` #653 / tag aggregation `tag://{id}` #1318). It is outside the scope of the visible column setting. The value is **relative to the starting point** in a search, and **the parent's absolute location** in tag aggregation (because there is no starting point; a notation that cannot be split back by delimiters, like a URL form, is left blank) |
 
-表示する列はヘッダー右クリックのメニューで切り替え、フォルダー単位で `ViewProperties.visible_columns` へ永続化されます（#836）。列順は常に上表の正準順です。
-**トグル可否と既定表示は別軸**で、「状態」「ゾーン」「タグ」「作成日時」とメタデータの 6 列はメニューに並ぶが既定では出ません（「状態」「ゾーン」とメタデータ列は値の解決に 1 アイテムごとの I/O を伴うため、「タグ」はタグを使っていなければ空列にしかならないため、「作成日時」は値を供給できない FS があるため）。列の追加手順は [columns_and_roles.md](../../development/columns_and_roles.md) を参照。
+The columns to show are switched from the header right-click menu and persisted per folder to `ViewProperties.visible_columns` (#836). The column order is always the canonical order of the table above.
+**Whether it can be toggled and whether it is shown by default are separate axes**: "Status", "Zone", "Tags", "Created" and the 6 metadata columns line up in the menu but do not appear by default ("Status", "Zone" and the metadata columns because resolving their values involves per-item I/O, "Tags" because it would be only an empty column if tags are not used, and "Created" because some FSs cannot supply the value). For the procedure to add a column, see [columns_and_roles.md](../../development/columns_and_roles.md).
 
-「名前」列を外せないのは 2 段で担保されています。ビュー側の `normalize_visible_columns()` が集合に含まれなくても必ず Name を先頭へ入れ直し、`ViewSettingsController::toggle_column()` も Name なら即 return します。ヘッダーメニューでは「チェック済みかつ無効」で提示されます。
+That the "Name" column cannot be removed is ensured in 2 stages. `normalize_visible_columns()` on the view side always puts Name back at the head even if it is not in the set, and `ViewSettingsController::toggle_column()` also returns immediately if it is Name. In the header menu it is presented as "checked and disabled".
 
-### 列幅（#834）
+### Column width (#834)
 
-列右端から 5px 以内をドラッグすると列幅を変更でき（下限は `col_min_width()`——**名前列だけ広い**。下記）、確定時に親へ `ILVN_COLUMN_RESIZED` を送ります。親は `take_pending_column_widths()` で列幅マップ（列 config キー → **96 DPI 論理 px**）を引き取り、`ViewProperties.column_widths` へ保存します。
+Dragging within 5px of the right edge of a column changes the column width (the lower limit is `col_min_width()` — **only the name column is wider**, see below), and on commit `ILVN_COLUMN_RESIZED` is sent to the parent. The parent takes the column width map (column config key → **96 DPI logical px**) with `take_pending_column_widths()` and saves it to `ViewProperties.column_widths`.
 
-ビュー側は上書き値を `ColumnState.widths` に保持し、列を作り直す全経路（可視カラム切替・表示モード切替・DPI 変更・テーマ再適用）で `apply_width_overrides()` が現在の DPI へ換算して再適用します。したがって幅はモード切替や DPI 変更をまたいで維持されます。「場所」列は合成ビュー専用の別軸のため、保存も復元もしません。
+The view holds the override values in `ColumnState.widths`, and on every route that rebuilds the columns (visible column switch, display mode switch, DPI change, theme re-application), `apply_width_overrides()` converts them to the current DPI and re-applies them. The widths are therefore kept across mode switches and DPI changes. The "Location" column is a separate axis dedicated to synthetic views, so it is neither saved nor restored.
 
-#### 列ごとの下限幅（#1911）
+#### Lower limit of width per column (#1911)
 
-下限は列で変わります（`col_min_width()`）。一般の列は `COL_MIN_WIDTH`（96 DPI 基準 40px）ですが、**名前列だけは `CELL_PADDING + fixed + NAME_MIN_TEXT_WIDTH`**（96 DPI で 4+41+40 = 85px / 144 DPI で 4+55+60 = 119px）です。名前セルの左端はチェックボックスとアイコンのぶんだけ内側から始まる（[行の座標](../../development/view_row_coordinates.md)の `fixed`）ため、テキストが左端から始まる列と同じ下限を当てるとテキスト矩形が潰れます——96 DPI・列幅 40px の実測では `text = [41, 36)` ＝**幅 −5** で、名前ラベルは 1px も描かれず、インラインリネームの `EDIT` は幅 0 で作られました。
+The lower limit varies by column (`col_min_width()`). General columns use `COL_MIN_WIDTH` (40px at a 96 DPI basis), but **only the name column uses `CELL_PADDING + fixed + NAME_MIN_TEXT_WIDTH`** (4+41+40 = 85px at 96 DPI / 4+55+60 = 119px at 144 DPI). The left edge of a name cell starts inward by the checkbox and icon (`fixed` in [Row coordinates](../../development/view_row_coordinates.md)), so applying the same lower limit as a column whose text starts at the left edge crushes the text rectangle — in the measurement at 96 DPI with a column width of 40px, `text = [41, 36)` = **width −5**, the name label was not drawn by even 1px, and the inline rename `EDIT` was created with width 0.
 
-下限を引くのは **`col_min_width()` の 1 か所**で、幅が入る 3 経路（ドラッグ `update_column_resize` / 保存値の適用 `apply_width_overrides` / オートフィット）がそこから引きます。クランプは **device px** で行います（名前列の固定分は DPI に比例しない `CELL_PADDING` を含むため、論理 px で挟むと DPI ごとに 1px ずれる）。
+The lower limit is obtained from **one place, `col_min_width()`**, and the 3 routes through which a width comes in (the drag `update_column_resize` / the application of the saved value `apply_width_overrides` / autofit) take it from there. The clamp is done in **device px** (the fixed part of the name column includes `CELL_PADDING`, which is not proportional to DPI, so clamping in logical px would be off by 1px depending on the DPI).
 
-列幅の側で押さえられない経路が 1 つ残ります。**ツリーは `col_width = client_width`** なので、ペインを狭めれば名前セルは下限（85px）を割ります（最小窓幅 640 × `TREE_SPLITTER_MIN` 0.1 で 60px 台）。そこからさらに反転（テキスト幅 < 0）まで届くかは窓幅とプレビュー幅の組み合わせ次第で**測っていません**。幾何の側（`name_text_right()`）が `right = max(right, left)` で受けるのは、到達性ではなく「どう呼ばれても反転した矩形は返さない」という不変条件のためです。潰れた側は幅 0 の矩形になり、名前は描かれず `EDIT` は `2 * EDIT_PAD_X`（96 DPI で 4px）まで縮みます——読めませんが、`CreateWindowExW` へ負の幅は渡りません。
+One route remains that cannot be held down on the column width side. **The tree has `col_width = client_width`**, so if the pane is narrowed, the name cell goes below the lower limit (85px) (about 60px with the minimum window width 640 × `TREE_SPLITTER_MIN` 0.1). Whether it reaches inversion (text width < 0) from there depends on the combination of the window width and the preview width and is **not measured**. The reason the geometry side (`name_text_right()`) accepts it with `right = max(right, left)` is not reachability but the invariant that "an inverted rectangle is never returned however it is called". The crushed side becomes a rectangle of width 0, the name is not drawn, and the `EDIT` shrinks to `2 * EDIT_PAD_X` (4px at 96 DPI) — it cannot be read, but a negative width is not passed to `CreateWindowExW`.
 
-#### オートフィット（#1499）
+#### Autofit (#1499)
 
-列幅を内容に合わせる操作が 2 つあります。どちらも確定した幅はドラッグと同じ経路（`pending_widths` → `ILVN_COLUMN_RESIZED` → `ViewProperties.column_widths`）で保存されるので、**明示的に合わせた幅がそのフォルダーに残ります**。
+There are 2 operations that fit the column width to the content. In both, the confirmed width is saved through the same route as a drag (`pending_widths` → `ILVN_COLUMN_RESIZED` → `ViewProperties.column_widths`), so **the explicitly fitted width remains for that folder**.
 
-- **列境界のダブルクリック**——その 1 列を合わせます。判定はドラッグと同じ 5px のグリップで、**ソート判定より先**に見ます。境界もヘッダー帯の内側なので、後ろに置くと境界を叩いたつもりが並べ替えになります（#1499 以前の実挙動）。
-- **ヘッダー右クリックの「この列の幅を内容に合わせる」/「すべての列の幅を内容に合わせる」**——押した列は**安定 ID（`ColumnId`）としてポップアップの payload に載せ**、メニューを閉じた直後に実行します。並び順 index をコマンド id へ流すと、開いている間に可視カラムが変わったとき別の列を掴みます（#1440）。この 2 つの id が `dispatch_commands!` の分岐を持たないのはそのためで、`UNDISPATCHED_ON_PURPOSE` に理由付きで載せてあります。
+- **Double-click on a column boundary** — fits that one column. The decision uses the same 5px grip as the drag, and is looked at **before the sort decision**. The boundary is also inside the header band, so if it is placed after, hitting the boundary would end up as a sort (the actual behavior before #1499).
+- **"Size This Column to Fit" / "Size All Columns to Fit" in the header right-click** — the column that was clicked is **carried in the popup's payload as a stable ID (`ColumnId`)** and executed right after the menu closes. If a sort-order index were passed through the command id, then when the visible columns change while it is open, a different column would be grabbed (#1440). That is why these 2 ids have no branch in `dispatch_commands!`, and they are listed in `UNDISPATCHED_ON_PURPOSE` with the reason.
 
-幅は `ヘッダーラベル + ソートインジケータと副キー番号の予約幅` を下限にし、そこへ全行のセル幅を重ねて決めます。インジケータと番号の幅は**現在ソート中か・副キーかに関わらず常に見込みます**（見込まないと、合わせた直後は入っていた列が並べ替えた途端に省略される。下限は `autofit::header_label_floor`）。番号の幅はソートできる列だけで、場所・状態などの列には足しません。上限はクライアント幅で、1 件の極端に長い名前で列が画面外まで伸びるのを防ぎます。
+The width is determined by taking `header label + the reserved width for the sort indicator and secondary-key number` as the lower limit and overlaying the cell widths of all rows on it. The widths of the indicator and the number are **always reckoned in regardless of whether the column is currently being sorted or is a secondary key** (if not reckoned in, a column that fitted just after fitting would be truncated as soon as it is sorted. The lower limit is `autofit::header_label_floor`). The width of the number applies only to sortable columns, and is not added to columns such as Location and Status. The upper limit is the client width, which prevents a column from stretching beyond the screen because of one extremely long name.
 
-**全行を実測はしません。** 1 セルの計測は描画と同じ `DrawTextW`（`DT_CALCRECT`）で 1 件 ≈24µs（debug 実測・日本語はフォントリンクを通る）なので、10 万件のフォルダーでは 2 秒級 UI が止まります。GDI 支配の処理は release でも縮みません（#1688 の実測）。そこで GDI を使わない見積もり（ASCII は `GetCharWidth32W` の実文字送り、それ以外は 1em）で候補を **上位 2,000 件**（`autofit::SHORTLIST_LIMIT`）へ絞ってから実測します。件数がこの上限以下のフォルダーでは全行が候補に入るので**結果は全件実測と同じ**で、上限を超える一覧でだけ「見積もりが上位を取り違えたら数 px 足りない」という誤差が入りえます（そのとき起きるのは、その行が従来どおり省略されること）。候補の絞り込みは**一覧を 1 周する間に対象列ぶんまとめて**行います（列ごとに周回すると全列オートフィットで `ItemModel::data` を列数倍呼ぶことになり、絞ったぶんが戻ってきます）。
+**It does not measure all rows.** Measuring 1 cell with the same `DrawTextW` (`DT_CALCRECT`) as drawing takes ≈24µs per item (measured in debug; Japanese goes through font linking), so for a folder of 100,000 items the UI stops for about 2 seconds. GDI-dominated processing does not shrink even in release (the measurement of #1688). So the candidates are narrowed down to the **top 2,000** (`autofit::SHORTLIST_LIMIT`) with an estimate that does not use GDI (for ASCII the real advance of `GetCharWidth32W`, for others 1em) before measuring. In a folder whose count is at or below this limit, all rows are candidates, so **the result is the same as measuring everything**, and an error of "a few px short if the estimate mistook the top" can enter only in lists exceeding the limit (what happens then is that that row is truncated as before). The narrowing of candidates is done **for all the target columns together in one pass over the list** (if it looped per column, all-column autofit would call `ItemModel::data` as many times as the number of columns, and what was saved by narrowing would come back).
 
-#### 常時オートフィット（#1829）
+#### Always-autofit (#1829)
 
-設定 `[columns] auto_fit`（設定ダイアログの「表示 › 一覧」）を on にすると、上の 2 つの明示操作に加えて
-**内容や列構成が変わるたびに全列を合わせ直します**。フォルダー個別ではなく**アプリ全体**の設定です
-——この機能の価値は「開いた先で毎回合っている」ことなので、フォルダーごとに入れて回るなら明示操作で
-足りてしまいます。既定はオフ（オプトイン）。
+When the setting `[columns] auto_fit` ("View › File list" in the settings dialog) is turned on, in addition to the 2 explicit operations above,
+**all columns are re-fitted every time the content or the column configuration changes**. It is a setting for **the whole app**, not per folder
+— the value of this feature is that "it fits every time you open somewhere", so if it were turned on folder by folder,
+the explicit operations would be enough. The default is off (opt-in).
 
-追随すべき点は多く（列挙完了・ストリーミングの各バッチ・即時フィルター #642・可視カラム切替 #836・
-表示モード・DPI / テーマ再適用・ロケール切替・非同期ロール解決の着地 #1105）、**入口を数えると必ず
-どれかが漏れます**（#1105 のゲート追随と同じ形の穴）。そこで入口ではなく**合流点で印を立てます**。
+There are many points to follow (enumeration completion, each batch of streaming, quick filter #642, visible column switch #836,
+display mode, DPI / theme re-application, locale switch, the landing of asynchronous role resolution #1105), and **if the entry points are counted,
+some are always missed** (a hole of the same form as the gate-following of #1105). So **the mark is set not at the entry points but at the merge points**.
 
-| 変化 | 合流点 | 通る経路 |
+| Change | Merge point | Routes passing through |
 | --- | --- | --- |
-| 内容 | `sync_model_layout()` | モデルを触る 16 経路すべて（差し替え・追記・フィルター・ノード操作・ウォッチャー差分） |
-| 列構成・ヘッダーラベル | `relabel_headers()`（`install_metrics()` 経由と、ロケール切替の `update_column_headers()`） | 列を作り直す 6 経路 |
-| セルの非同期解決 | `apply_resolved_cell_text()` | 「状態」列（#1105）の着地。`sync_model_layout` を通らない唯一の内容変化 |
-| クライアント幅 | `WM_SIZE`（幅が変わったときだけ） | 窓のリサイズ・スプリッターの移動 |
+| Content | `sync_model_layout()` | All 16 routes that touch the model (replace, append, filter, node operations, watcher diffs) |
+| Column configuration / header labels | `relabel_headers()` (via `install_metrics()`, and `update_column_headers()` of the locale switch) | The 6 routes that rebuild the columns |
+| Asynchronous resolution of cells | `apply_resolved_cell_text()` | The landing of the "Status" column (#1105). The only content change that does not pass through `sync_model_layout` |
+| Client width | `WM_SIZE` (only when the width changed) | Window resize, moving the splitter |
 
-**クライアント幅が追随点なのは、それが列幅の上限だから**です（`fitted_width` → `clamp_width`）。
-狭いペインで上限に張り付いた列は、広げても内容も列構成も変わらないので、ここで印を立てないと
-省略されたまま二度と合いません。逆に広いペインで決めた列は、狭めると画面外へはみ出したまま
-残ります。
+**The client width is a point to follow because it is the upper limit of the column width** (`fitted_width` → `clamp_width`).
+A column stuck to the upper limit in a narrow pane has neither its content nor its column configuration changed when widened, so unless the mark is set here
+it stays truncated and never fits again. Conversely, a column decided in a wide pane
+stays sticking out of the screen when narrowed.
 
-印を立てる `sync_model_layout` / `relabel_headers` は `HWND` を持たないので、**タイマーを張るのは
-`WM_PAINT` 1 か所**です（`autofit::arm_if_dirty`）。内容や列が変わった経路は必ず無効化するため、
-描画は後続します。非表示のあいだは来ませんが、印は残るので現れたときに合います。
+`sync_model_layout` / `relabel_headers`, which set the mark, have no `HWND`, so **the timer is armed in exactly one place,
+`WM_PAINT`** (`autofit::arm_if_dirty`). A route that changed the content or columns always invalidates,
+so drawing follows. It does not come while hidden, but the mark remains, so it fits when it appears.
 
-**実行はデバウンスします**（`autofit::DEBOUNCE_MS` = 150ms）。同じ ID で `SetTimer` を張り直すと
-先頭から数え直されるので、256 件ごとに届くストリーミングのバッチ（`LISTING_BATCH_SIZE`）の間は
-1 度も走らず、列挙が落ち着いてから 1 回だけ合わせます。ただし**張り直すのは新しい印が来たとき
-だけ**（`autofit_armed`）——毎 `WM_PAINT` で無条件に張り直すと、測っているのが「内容の静穏」では
-なく「描画の静穏」になり、一覧の上でマウスを動かしているあいだ（hover の再描画が 1 コマごとに
-`WM_PAINT` を呼ぶ）はいつまでも明けません。
+**The execution is debounced** (`autofit::DEBOUNCE_MS` = 150ms). Re-arming `SetTimer` with the same ID
+counts again from the start, so it does not run even once between the streaming batches that arrive every 256 items (`LISTING_BATCH_SIZE`),
+and fits just once after the enumeration settles. However, **it is re-armed only when a new mark arrives**
+(`autofit_armed`) — if it were re-armed unconditionally at every `WM_PAINT`, what is being measured would be not "quiet of the content" but
+"quiet of drawing", and while the mouse is moved over the list (the hover redraw calls
+`WM_PAINT` every frame) it would never clear.
 
-即時に実行すると、初回バッチの 256 件へ合わせてから完了時に合わせ直す二段跳ねになるうえ、
-**モデル 1 周**のコストがバッチ数ぶん積み上がります。1 周の実測（この開発機・`FileItemModel` に
-日本語のファイル名を入れて `data()` と見積もりを回した値）は次のとおりです。
+If executed immediately, it would be a two-step jump of fitting to the 256 items of the first batch and re-fitting at completion, and
+the cost of **one pass over the model** would pile up by the number of batches. The measurement of one pass (on this development machine, values from running `data()` and the estimate with
+Japanese file names put into `FileItemModel`) is as follows.
 
-| 件数 | debug | release |
+| Count | debug | release |
 | --- | --- | --- |
 | 1,000 | 5.7ms | 1.1ms |
 | 10,000 | 60ms | 10.6ms |
 | 100,000 | 617ms | 108ms |
 
-**on のあいだ、列幅は保存しません。** オートフィットの結果もヘッダードラッグで変えた幅も
-`ViewProperties.column_widths` へは書きません（`stage_pending_widths` が止める）。書いてしまうと、
-開いたフォルダーの数だけ「最後に見たときの内容幅」が config へ溜まり、off へ戻した利用者に身に
-覚えのない幅が残ります。ドラッグ自体は効きますが、そのフォルダーを見ているあいだだけで、次に
-内容や列が変わったところで内容幅へ戻ります。off の間に保存した幅は無傷で、設定を off にすると
-その場で全タブへ引き直されます（`ViewSettingsController::apply_auto_fit_columns`）。
+**While it is on, column widths are not saved.** Neither the result of autofit nor a width changed by dragging the header
+is written to `ViewProperties.column_widths` (`stage_pending_widths` stops it). If written,
+"the content width as last seen" would accumulate in the config for as many folders as were opened, and a user who turned it back off would be left with widths
+they do not remember. The drag itself works, but only while looking at that folder, and
+at the next change of content or columns it returns to the content width. The widths saved while it was off are intact, and turning the setting off
+pulls them back into all tabs on the spot (`ViewSettingsController::apply_auto_fit_columns`).
 
-合わせ直しを**見送る**条件が 3 つあります。いずれも印は残すので、条件が解けた次の描画で合います。
+There are 3 conditions under which the re-fitting is **put off**. In all of them the mark remains, so it fits at the next drawing after the condition clears.
 
-- **詳細表示でないあいだ**（ヘッダーが無い）。詳細へ戻ったときに合わせます。
-- **列をドラッグしているあいだ**（`ColumnState::resize`）。掴んでいる境界は次の `WM_MOUSEMOVE` が
-  `resize.orig_width` 基準で書き戻すので、途中で全列を入れ替えると見た目だけ跳ねます。判定は
-  **タイマーを張るときと起きたときの両方**で行います——張るのを抑えるだけでは、張ってから 150ms
-  以内に境界を掴んだときに予約済みのタイマーがドラッグの最中に起きます。手を離した
-  `finish_column_resize` が見送ったぶんを張り直します（次の描画を待つと、カーソルが動かない
-  かぎり合わないままになります）。
-- **クライアント幅が未確定のあいだ**（`WM_SIZE` 前・最小化中で 0）。`clamp_width` は幅 0 を
-  「上限を掛けない」と読むので、そのまま合わせると画面に入らない幅で確定します。
+- **While not in the details display** (there is no header). It fits when returning to details.
+- **While a column is being dragged** (`ColumnState::resize`). The boundary being grabbed is written back by the next `WM_MOUSEMOVE`
+  based on `resize.orig_width`, so replacing all the columns midway makes only the appearance jump. The decision is made
+  **both when arming the timer and when it fires** — only suppressing the arming would let an already reserved timer fire
+  in the middle of a drag if the boundary is grabbed within 150ms after arming. `finish_column_resize`, on release,
+  re-arms what was put off (waiting for the next drawing would leave it unfitted as long as the cursor does not move).
+- **While the client width is undetermined** (before `WM_SIZE`, or 0 while minimized). `clamp_width` reads width 0 as
+  "no upper limit", so fitting as it is would settle on a width that does not fit on the screen.
 
-合わせ直した後は、開いているインラインリネーム（#899）の `EDIT` を新しい名前セルへ追従させます
-（`WM_SIZE` と同じ扱い）。「状態」列の解決もストリーミングのバッチも編集を畳まないので、**編集中に
-着地する経路が実在します**。
+After re-fitting, the `EDIT` of the open inline rename (#899) is made to follow the new name cell
+(the same handling as `WM_SIZE`). Neither the resolution of the "Status" column nor the streaming batches fold up the edit, so **a route
+that lands during editing really exists**.
 
-既知の遅れが 1 つあります。**画面外の行で「状態」列（#1105）の非同期解決が着地しても、その場では
-合わせ直しません**——`apply_resolved_cell_text` は可視でない行を無効化しないので、`WM_PAINT` が来る
-までタイマーが張られません。印は残っているので、次にその一覧を描いた時点で合います。
+There is one known delay. **Even if the asynchronous resolution of the "Status" column (#1105) lands on an off-screen row, it does not
+re-fit on the spot** — `apply_resolved_cell_text` does not invalidate a row that is not visible, so the timer is not armed until
+a `WM_PAINT` comes. The mark remains, so it fits when that list is next drawn.
 
-### 列の自動非表示（#1422）
+### Automatic hiding of columns (#1422)
 
-詳細表示には**横スクロールがなく**、名前列も固定幅です。そのため、ペインが狭いと右側の列は
-ペインの外で切れて見えなくなります。設定 `[columns] auto_hide`（設定ダイアログの「表示 › 一覧」、
-**既定オン**）が有効なあいだは、**列幅の合計がクライアント幅を超えているかぎり、優先度の
-低い列から 1 列ずつ外します**。どの列を残すかを利用者の重要度で決めるための機能です。
+The details display has **no horizontal scroll**, and the name column also has a fixed width. Therefore, when the pane is narrow, the columns on the right
+are cut off outside the pane and become invisible. While the setting `[columns] auto_hide` ("View › File list" in the settings dialog,
+**default on**) is enabled, **as long as the total of the column widths exceeds the client width, columns are removed one at a time
+from the lowest priority**. It is a feature for deciding which columns to keep by the user's importance.
 
-残す優先度（高→低）: **名前（外さない） ＞ 場所 ＞ 更新日時 ＞ サイズ ＞ 種類 ＞ 作成日時 ＞ タグ ＞
-状態 ＞ ゾーン ＞ 撮影日時 ＞ 画像サイズ ＞ タイトル ＞ アーティスト ＞ アルバム ＞ ページ数**
+Priority of keeping (high → low): **Name (never removed) > Location > Modified > Size > Type > Created > Tags >
+Status > Zone > Date taken > Dimensions > Title > Artist > Album > Pages**
 
-優先度は列レジストリの `ColumnDef.hide_priority` が持ちます。場所列は検索結果・タグ集約での
-主情報なので、名前の次に残します。例: 幅 450px（96 DPI）で既定の 4 列（名前 240 / サイズ 100 /
-種類 120 / 更新日時 152 ＝ 612）のとき、種類 → サイズの順に外れ、名前と更新日時が残ります。
+The priority is held by `ColumnDef.hide_priority` in the column registry. The Location column is the
+main information in search results and tag aggregation, so it is kept next after the name. Example: at a width of 450px (96 DPI), with the default 4 columns (Name 240 / Size 100 /
+Type 120 / Modified 152 = 612), Type and then Size are removed in this order, and Name and Modified remain.
 
-- **外すのは描画だけです。** 手動の可視集合 `visible_columns`（#836）は書き換えないので、ヘッダー
-  右クリックの列メニューのチェックも、フォルダーごとの保存値もそのまま残ります。ペインを広げれば
-  外れた列は戻ります。メニューで新しく列を足しても、その列が入りきらなければすぐに外れます
-  （メニューに「隠れている」ことの注記は出しません）。
-- 判定（`auto_hide::effective_columns`）は**列構成・列幅・クライアント幅だけで決まる純関数**です。
-  前回の結果を持ち越さないので、狭める → 広げるを繰り返しても行き来はしません。クライアント幅が
-  0（`WM_SIZE` 前・最小化中）のあいだは未確定として何も外しません。
-- 外れた「状態」「ゾーン」列（#1105 / #1373）とメタデータ列（#1385）のロール解決は止めません。解決の要否は手動の可視集合で
-  決まるので、幅が戻ったときには値が入っています。
+- **Only the drawing is removed.** The manual visible set `visible_columns` (#836) is not rewritten, so the check marks in the header
+  right-click column menu and the per-folder saved values remain as they are. If the pane is widened, the removed columns come back.
+  Even if a column is newly added from the menu, it is removed immediately if it does not fit
+  (the menu shows no note that it is "hidden").
+- The decision (`auto_hide::effective_columns`) is a **pure function decided only by the column configuration, column widths and client width**.
+  It carries over no previous result, so repeating narrowing → widening does not go back and forth. While the client width is
+  0 (before `WM_SIZE`, or while minimized), it is regarded as undetermined and nothing is removed.
+- The role resolution of the removed "Status" and "Zone" columns (#1105 / #1373) and the metadata columns (#1385) is not stopped. Whether resolution is needed is
+  decided by the manual visible set, so the values are already in when the width comes back.
 
-**掛ける場所は 2 種類あります。**
+**There are 2 kinds of places where it is applied.**
 
-| 変化 | 合流点 | 通る経路 |
+| Change | Merge point | Routes passing through |
 | --- | --- | --- |
-| 列構成を作り直す | `install_metrics()` | 列を作り直す 6 経路（`set_columns`・可視カラム切替・保存幅の適用・場所列の増減・表示モード切替・DPI / テーマ再適用） |
-| 列構成はそのままで幅だけ変わる | `refresh_auto_hide()` | `WM_SIZE`（幅が変わったとき）・**全列**オートフィットの直後・設定の切替（`refresh_column_layout`） |
+| The column configuration is rebuilt | `install_metrics()` | The 6 routes that rebuild the columns (`set_columns`, visible column switch, applying saved widths, adding or removing the Location column, display mode switch, DPI / theme re-application) |
+| Only the widths change with the column configuration unchanged | `refresh_auto_hide()` | `WM_SIZE` (when the width changed), right after **all-column** autofit, switching the setting (`refresh_column_layout`) |
 
-`refresh_auto_hide` は、外した列の幅が手元に残っていないため、可視集合と保存幅
-（`ColumnState.widths`。ドラッグ・オートフィットの結果を場所列も含めて全列ぶん持つ）から列を
-作り直して比べます。そして見える列が変わるときだけ据え直します。
+`refresh_auto_hide` does not have the widths of removed columns at hand, so it rebuilds the columns from the visible set and the saved widths
+(`ColumnState.widths`. It holds the results of drags and autofit for all columns, the Location column included) and
+compares. It re-seats only when the visible columns change.
 
-**判定しない場面が 3 つあります**（次のリサイズで判定されます）。
+**There are 3 situations where it does not decide** (it is decided at the next resize).
 
-- **列をドラッグしているあいだ。** `ColumnState::resize` は掴んだ列を並び順 index で持つので、
-  途中で列が増減すると別の列の幅を書き換えます。
-- **ドラッグの確定。** 優先度の低い列（たとえば種類）を広げると、手を離した瞬間にその列自身が
-  消えてしまいます。
-- **1 列だけのオートフィット。** 理由はドラッグの確定と同じです。
+- **While a column is being dragged.** `ColumnState::resize` holds the grabbed column by its sort-order index, so
+  if the columns increase or decrease midway, it rewrites the width of a different column.
+- **The commit of a drag.** If a low-priority column (for example Type) is widened, that column itself
+  disappears the moment the hand is released.
+- **Autofit of a single column.** The reason is the same as the commit of a drag.
 
-全列のオートフィットでは逆向きもあります。内容へ縮めた列のぶん空いた幅へ、隠れていた列が戻る
-ことがあります。戻った列は既定幅のまま一度も測られていないので、**測っていない列が無くなるまで
-「測る → 判定し直す」を繰り返します**（測った列は二度と測らないので、回数は列数で頭打ちです）。
-保存へ渡す幅は全回ぶんをまとめて 1 度だけ渡します。
+With all-column autofit there is also the opposite direction. The hidden columns may come back
+into the width freed by columns shrunk to their content. A column that came back has remained at its default width and has never been measured, so **"measure → decide again"
+is repeated until there are no unmeasured columns** (a measured column is never measured again, so the number of rounds is capped by the number of columns).
+The widths handed to the saving are passed together, once, for all rounds.
 
-常時オートフィット（#1829）と併用したときは、合わせ直しで合計があふれる → 列を外す、と進み、
-そこで落ち着きます。外したときに `install_metrics` が合わせ直しの印を立てますが、各列の幅は
-他の列に依存せず、残った列はもう合っています。そのため `run_pending` が直後に印を落とし、
-2 回目の合わせ直しは起きません。
+When used together with always-autofit (#1829), it proceeds as: re-fitting makes the total overflow → a column is removed,
+and settles there. When a column is removed `install_metrics` sets the re-fit mark, but the width of each column
+does not depend on the other columns, and the remaining columns already fit. Therefore `run_pending` clears the mark right after, and
+a second re-fit does not occur.
 
-### グループ表示（#880）
+### Group display (#880)
 
-詳細（`List`）表示とグリッド（`Grid`）表示（#1291）で、名前（頭文字）/ 種類 / 更新日時 / 作成日時（#1500）/ サイズ帯 / メタデータ 6 種（#2570、下記）でグループ見出しを挟めます。基準は表示メニューの「グループ化」（`group-menu`）が開くポップアップ（`group_menu`。「グループ化しない」を含む 12 項目のラジオ。並べ替えポップアップと同じ作りで、選んだ項目は `group-by-*` として既存のディスパッチへ合流する）で切り替え、フォルダー単位で `ViewProperties.group_role` へ永続化されます（#478 経路）。日時の 2 ロールは「今日 / 昨日 / 今週 / 先週 / 今月 / 今年 / それ以前 / 不明」という同じバケットと見出しラベルを共有します。
+In the details (`List`) display and the grid (`Grid`) display (#1291), group headings can be inserted by name (initial letter) / type / modified date / created date (#1500) / size band / the 6 kinds of metadata (#2570, below). The criterion is switched with the popup that "Group By" (`group-menu`) of the View menu opens (`group_menu`. A radio of 12 items including "No Grouping", built the same way as the sort popup, and the selected item merges into the existing dispatch as `group-by-*`), and is persisted per folder to `ViewProperties.group_role` (the #478 route). The 2 date roles share the same buckets and heading labels, "Today / Yesterday / This week / Last week / This month / This year / Older / Unknown date".
 
-設計は 2 段に分かれます。
+The design is divided into 2 stages.
 
-- **折りたたみはモデル側で可視 index から項目を落とす。** `FileItemModel` は `order` → 即時フィルター → グループのバケット安定分配 という射影で `view` を作り、畳んだグループの項目をそこから外します。可視 index 空間に「隠れた index」が現れないので、選択・チェック・キーボード移動・矩形選択・インクリメンタルサーチ・ステータスバーの件数といった index を扱う消費側は**一切変更が要りません**。
-- **見出しはビュー（`Layouter`）だけが知る追加行。** `GroupLayout` が可視 index ↔ 行番号の写像を持ち、`row_rect` / `hit_test` / `visible_range` / `indices_in_rect` / `offset_to_reveal` / `content_height` は今までどおり**モデルの可視 index 空間**で話します。見出し行を指すヒットテストは `hit_test` では `None`、`hit_test_group_header` で拾えます。
+- **Collapsing is done on the model side by dropping items from the visible index.** `FileItemModel` builds `view` with the projection `order` → quick filter → stable distribution into group buckets, and removes the items of collapsed groups from it. No "hidden index" appears in the visible index space, so the consumers that handle indices — selection, check, keyboard movement, rectangle selection, incremental search, the status bar's count — need **no change at all**.
+- **Headings are extra rows known only to the view (`Layouter`).** `GroupLayout` holds the mapping between visible index ↔ row number, and `row_rect` / `hit_test` / `visible_range` / `indices_in_rect` / `offset_to_reveal` / `content_height` speak, as before, in **the model's visible index space**. A hit test that points at a heading row is `None` in `hit_test` and can be picked up with `hit_test_group_header`.
 
-グリッドの幾何だけは別立てです（`layouter/grid_groups.rs`）。詳細表示は「1 行 = 1 アイテム、見出しも 1 行」の等高モデルなので行番号 → y が一次式で済みますが、グリッドは 1 セル行に `列数` 件が載り、見出し帯の高さもセル高と違うため一次式が成立しません。そこで「先頭の非グループブロック（`..`）→ グループごとに『見出し帯 + `ceil(件数 / 列数)` セル行』」を積んだ**ブロック列**を前計算し、上端 y を持たせます。列数・セル寸法・グループ構成が変わる `Layouter` の setter は必ずこの前計算を組み直します（組み直しを落とすと、リサイズ直後だけ古い列数のブロックが残って当たり判定がずれます）。
+Only the grid geometry is separate (`layouter/grid_groups.rs`). The details display is an equal-height model of "1 row = 1 item, a heading is also 1 row", so row number → y is a linear expression, but in the grid, 1 cell row carries `number of columns` items and the height of the heading band also differs from the cell height, so a linear expression does not hold. So it precomputes a **block sequence** stacking "the leading non-group block (`..`) → for each group, 'heading band + `ceil(count / columns)` cell rows'", and gives it the top y. The `Layouter` setters that change the number of columns, the cell dimensions or the group composition always rebuild this precomputation (if the rebuild is dropped, a block with the old number of columns remains only right after a resize and the hit testing is off).
 
-`GroupLayout` はグリッドでも保持され、そこでの役割は**読み上げ順**（見出しとアイテムを 1 列に並べた順）です。支援技術へ公開する木の形は両モードで同じで、違うのは画面上の配置だけです。
+`GroupLayout` is also held in the grid, and its role there is the **reading order** (the order with headings and items lined up in one column). The shape of the tree exposed to assistive technology is the same in both modes, and what differs is only the placement on the screen.
 
-並び順の規約:
+Conventions for the order:
 
-- **ソート本体（`key_cmp` / `order`）には触りません。** グループ化は整列済みの表示順を安定に再分配する後段の射影なので、グループ内の並びは現在のソートのまま残ります。`order` の「現在のソートロールで整列済み」という不変条件には差分挿入の二分探索（#538）と背景ソート（#540）が依存しています。
-- **`..`（`ParentDir`）はどのグループにも属さず**、可視 index 0 の単独行として先頭に残ります。`..` をチェック対象から外す規約（`controller::is_protected`）が「表示 index 0 かつ名前が `..`」で判定しているためです。
-- バケット順は**昇順で定義し、降順ソートではグループの並びごと反転**します。しないと「見出しは A→Z なのに中身は Z→A」という非単調な並びになります。
-- 日時バケットの基準時刻は射影を作るたびに **1 回だけ**捕まえて全件へ渡します。1 件ずつ現在時刻を取ると、真夜中をまたいだ瞬間に同じ再構築の中で「今日」と「昨日」へ分かれます。
-- グループキーは**ロケール非依存**（並び順の番号＋小文字テキスト）で、表示ラベルだけがロケール依存です。折りたたみはキーで同定するので、言語を切り替えても畳んだままになります。
+- **The sort body (`key_cmp` / `order`) is not touched.** Grouping is a later-stage projection that stably redistributes the already sorted display order, so the order within a group stays as the current sort. The invariant of `order`, "sorted by the current sort role", is depended on by the binary search of diff insertion (#538) and the background sort (#540).
+- **`..` (`ParentDir`) belongs to no group** and remains at the head as a single row of visible index 0. This is because the convention of excluding `..` from the check targets (`controller::is_protected`) judges by "display index 0 and the name is `..`".
+- The bucket order is **defined as ascending, and in a descending sort the order of the groups is reversed as a whole**. Otherwise a non-monotonic order would result, "the headings are A→Z but the contents are Z→A".
+- The reference time of the date buckets is captured **only once** each time the projection is built and passed to all items. If the current time were taken for each item, the same rebuild would split into "Today" and "Yesterday" at the moment of crossing midnight.
+- The group key is **locale-independent** (the number of the sort order + lowercase text), and only the display label is locale-dependent. Collapsing is identified by the key, so it stays collapsed even if the language is switched.
 
-実装上の注意:
+Implementation notes:
 
-- 件数とグループ行構成は `sync_model_layout()` で**必ず同時に**同期します。件数だけ更新して行構成を入れ忘れると、見出し行のぶんだけ行がずれ「クリックした行と選択される行が 1 つずれる」形で表面化します。
-- `sync_model_layout()` が読むのは引数ではなく `state.model` です。**モデルを差し替える経路は、据え直してから呼びます**（#1978）。逆順にすると `Layouter` へ入るのは 1 世代前の件数とグループ構成で、あとから直す経路はありません——`WM_SIZE`・`update_scrollbar`・`ensure_visible`・`set_visible_columns` のどれも件数を触らないため、次に誰かがモデルを触るまで描く行・スクロール範囲・当たり判定が旧件数基準のまま残ります。
-- 見出しのクリック処理はラバーバンド（#838）の開始判定より**前**に置きます。見出し行は「行の無い余白」ではないため、後ろに置くと見出しからのドラッグで矩形選択が始まります。
-- 見出しの当たり判定は **x を見ません**。見出しはクライアント幅いっぱいに描くので、列の合計幅より右の余白をクリックしても折りたたみが効きます。
-- 0 件プレースホルダー（#897）の件数は**畳んだぶんを含む総件数**で数えます。可視件数だと、全グループを畳んだ瞬間に「このフォルダーは空です」が出ます。
-- 折りたたみ状態は保存しません。ウォッチャーの差分更新をまたいでは保たれますが、`F5` 更新やフォルダーの開き直しで全展開に戻ります。
+- The count and the group row configuration are synchronized with `sync_model_layout()` **always at the same time**. If only the count is updated and the row configuration is forgotten, the rows shift by the number of heading rows, and it surfaces as "the row clicked and the row selected are off by one".
+- What `sync_model_layout()` reads is not its arguments but `state.model`. **A route that replaces the model calls it after re-seating** (#1978). In the reverse order, what goes into `Layouter` is the count and group configuration of one generation ago, and there is no route that fixes it afterwards — none of `WM_SIZE`, `update_scrollbar`, `ensure_visible` and `set_visible_columns` touches the count, so until someone next touches the model, the rows drawn, the scroll range and the hit testing remain based on the old count.
+- The click handling of headings is placed **before** the start decision of the rubber band (#838). A heading row is not "a margin without a row", so if placed after, dragging from a heading starts a rectangle selection.
+- The hit test of a heading **does not look at x**. A heading is drawn across the full client width, so clicking in the margin to the right of the total column width also makes the collapse work.
+- The count of the 0-item placeholder (#897) is counted as **the total count including the collapsed items**. With the visible count, "This folder is empty" would appear the moment all groups are collapsed.
+- The collapse state is not saved. It is kept across the watcher's diff updates, but returns to all expanded on an `F5` refresh or when the folder is reopened.
 
-#### キーボードと支援技術（#1292）
+#### Keyboard and assistive technology (#1292)
 
-詳細表示のグループ表示中は **←** で「フォーカス行が属するグループ」を畳み、**→** で畳んだグループを展開できます。畳むとフォーカスは**見出しへ移り**（1px の枠で示します）、そこから **→** / **Enter** / **Space** で展開、**↑** / **↓** で隣のアイテム行へ抜けます。
+While the details display is in group display, **←** collapses "the group the focused row belongs to" and **→** expands a collapsed group. When collapsed, the focus **moves to the heading** (shown with a 1px frame), and from there **→** / **Enter** / **Space** expands, and **↑** / **↓** moves out to the adjacent item row.
 
-グループ表示中の ← / → は**この折りたたみ / 展開が使う**ので、`[navigation] side_arrow_go_up`（#1482。左ペインの ← / 右ペインの → で親フォルダーへ）は効きません。グループ表示していない詳細表示では ← / → はビュー内で消費されず、ビューは `ILVN_LEFT_ARROW` / `ILVN_RIGHT_ARROW` を親へ送るだけです（設定とペインの左右の判定は親側）。
+← / → during group display are **used by this collapse / expand**, so `[navigation] side_arrow_go_up` (#1482. ← in the left pane / → in the right pane go to the parent folder) does not take effect. In the details display without group display, ← / → are not consumed within the view, and the view only sends `ILVN_LEFT_ARROW` / `ILVN_RIGHT_ARROW` to the parent (the setting and the decision of the pane's left or right are on the parent side).
 
-`[navigation] wrap_cursor`（#1482。端ループ）を有効にすると、↑ / ↓ の行き先が無いところで反対の端の**項目**へ回ります。見出しへは着地しません。Shift 中は回りません。経路は表示モードで分かれます。
+When `[navigation] wrap_cursor` (#1482. Edge looping) is enabled, where ↑ / ↓ have nowhere to go, it wraps around to the **item** at the opposite end. It does not land on a heading. It does not wrap during Shift. The route differs by display mode.
 
-- **詳細表示**: 見出しは ↓ の停留点ではありません（アイテムから ↑ / ↓ で見出しへは乗らない）。アイテム上の先頭 ↑ / 末尾 ↓ は `input::wrap_target` が、見出しにフォーカスがあるときの ↑ / ↓ の行き先無し（先頭の見出しで ↑、末尾が畳んだグループの見出しで ↓）は `group_focus::wrap_keep` が回します。
-- **グリッド**: 見出しも停留点なので、先頭アイテムの ↑ はまず自分の見出しへ乗り、そこからの ↑ で末尾へ回ります。最後の停留点（末尾アイテム、または末尾が畳んだグループならその見出し）での ↓ で先頭アイテムへ回ります。アイテム上の行き先無しは `grid_group_nav`、見出し上は `group_focus::wrap_keep` です。
+- **Details display**: a heading is not a stopping point for ↓ (one does not get onto a heading from an item with ↑ / ↓). `input::wrap_target` wraps the first ↑ / last ↓ on an item, and `group_focus::wrap_keep` wraps the case with no destination for ↑ / ↓ while a heading has the focus (↑ on the first heading, ↓ on the heading of a collapsed last group).
+- **Grid**: a heading is also a stopping point, so ↑ on the first item first gets onto its own heading, and ↑ from there wraps to the end. ↓ at the last stopping point (the last item, or, if the last group is collapsed, its heading) wraps to the first item. The case with no destination on an item is `grid_group_nav`, and on a heading it is `group_focus::wrap_keep`.
 
-**グリッドでは ← が水平移動なので奪えません**（#1291）。代わりに**見出しが上下移動の停留点**になります。↑ でブロックの先頭セル行から自分の見出しへ乗り、↓ でブロックの末尾セル行から次のグループの見出しへ乗ります。見出しに乗った後の ← / → / Enter / Space は詳細表示と共通です。
+**In the grid ← is horizontal movement, so it cannot be taken** (#1291). Instead, **headings become stopping points of vertical movement**. ↑ gets onto its own heading from the first cell row of the block, and ↓ gets onto the heading of the next group from the last cell row of the block. ←, →, Enter and Space after getting onto a heading are common with the details display.
 
-**見出しの上でも上下はグリッドの幾何で解きます。** 可視 index 空間の算術（詳細表示の規則）へ落とすと、畳んだグループの見出しから ↓ を押したときに**次の見出しを飛ばして**その先のセルへ移り、さらに**全グループを畳むと可視アイテムが尽きて 1 つ目の見出しから先へ進めなくなります**。畳んだグループの ↓ は次のグループの見出しへ、展開中のグループの ↓ は自分の先頭セルへ、↑ は直前のブロックの末尾アイテム（そのブロックも畳んでいればその見出し）へ向かいます。
+**Even on a heading, up and down are solved by the grid geometry.** If it were reduced to the arithmetic of the visible index space (the rule of the details display), pressing ↓ from the heading of a collapsed group would move to the cell beyond it **skipping the next heading**, and furthermore **collapsing all groups would exhaust the visible items and make it impossible to go beyond the first heading**. ↓ on a collapsed group goes to the heading of the next group, ↓ on an expanded group goes to its own first cell, and ↑ goes to the last item of the preceding block (its heading, if that block is also collapsed).
 
-**Shift での範囲拡張中は見出しを踏みません**——選択できない要素で止まると「Shift+↓ を押し続けても選択が伸びない」になるためです。見出しにフォーカスがある状態で Shift+↑ / Shift+↓ を押した場合も、単独選択へ落とさず**アンカーを保ったまま**跨いだ先のアイテムまで範囲を伸ばします（この扱いは詳細表示でも同じです）。PageUp / PageDown も同じ理由で見出しを跨ぎます（1 画面ぶん飛ぶ操作の途中でグループの切れ目に引っかかると、押した回数と進んだ量が対応しなくなります）。
+**During range extension with Shift, headings are not stepped on** — stopping at an element that cannot be selected would give "the selection does not grow however much Shift+↓ is held". Even when Shift+↑ / Shift+↓ is pressed with a heading focused, it does not drop to a single selection but extends the range, **keeping the anchor**, to the item beyond the crossing (this handling is the same in the details display). PageUp / PageDown also cross headings for the same reason (if one is caught at a group break midway through an operation that jumps a screenful, the number of presses and the distance advanced no longer correspond).
 
-- **見出しにフォーカスがある状態が要る**のは往復させるためです。畳んだ瞬間にその行は可視 index から消えて `SelectionManager::current()` が `None` になるので、これが無いと「← で畳めても → で戻せない」片道になります。
-- 見出しのフォーカスは `ViewState::focus_group` がビュー内だけで持ちます。`SelectionManager` は無改修で、可視 index 空間の規約（上記 2 段の設計）も変わりません。読み出しは `group_focus::focused` を通し、現在のグループ数と幾何で検証して範囲外を落とします（並べ替えやグループ基準の変更のたびに入口ごとのクリアを撒かずに済ませるため）。
-- **見出しフォーカスへ入れるのはキーボードだけ**です。マウスを押した時点で必ず外れ、#880 のマウス挙動は変わりません。
-- 支援技術（MSAA / UIA）へは見出しを**行の兄弟**として公開し、名前（ラベルと件数）・展開状態・折りたたみ/展開の実行を出します。詳細は `docs/dev/development/accessibility.md`。
+- **The state of a heading having the focus is needed** so as to make a round trip possible. The moment it is collapsed, that row disappears from the visible index and `SelectionManager::current()` becomes `None`, so without it this would be one-way: "can be collapsed with ← but cannot be brought back with →".
+- The focus on a heading is held by `ViewState::focus_group` only within the view. `SelectionManager` is unmodified, and the convention of the visible index space (the 2-stage design above) does not change either. Reading goes through `group_focus::focused`, which validates against the current number of groups and the geometry and drops out-of-range values (so as to avoid scattering clears at each entry point whenever the sort or the group criterion changes).
+- **Only the keyboard can enter the heading focus.** It is always released the moment the mouse is pressed, and the mouse behavior of #880 does not change.
+- To assistive technology (MSAA / UIA), headings are exposed as **siblings of the rows**, with the name (label and count), the expansion state, and the execution of collapse / expand. For details, see `docs/dev/development/accessibility.md`.
 
 ---
 
-## 6. 選択の二系統
+## 6. The two systems of selection
 
-`ListViewOperation` は 2 種類の「選択」を区別します。
+`ListViewOperation` distinguishes 2 kinds of "selection".
 
-| 系統 | 意味 | 主なメソッド |
+| System | Meaning | Main methods |
 | --- | --- | --- |
-| ハイライト選択／フォーカス | カーソル位置・反転表示 | `set_selected_item` / `get_selected_item_index(es)` / `get_focused_item_index` / `remove_selection_and_focus` / `clear_all_selection_and_focus` |
-| チェック集合 | ファイル操作の対象 | `is_selected`（チェック判定）/ `toggle_selection` / `select_all` / `has_any_checked` |
+| Highlight selection / focus | The cursor position, inverted display | `set_selected_item` / `get_selected_item_index(es)` / `get_focused_item_index` / `remove_selection_and_focus` / `clear_all_selection_and_focus` |
+| Check set | The target of file operations | `is_selected` (check test) / `toggle_selection` / `select_all` / `has_any_checked` |
 
-`..`（親フォルダー・表示順 0）は **チェック対象から除外**されます（`controller.rs` の `is_protected`）。
+`..` (the parent folder, display order 0) is **excluded from the check targets** (`is_protected` in `controller.rs`).
 
-### 一括マーク
+### Bulk marking
 
-チェック集合はパターンや比較結果でまとめて操作できます。
+The check set can be operated in bulk with patterns and comparison results.
 
-| メソッド | 機能 |
+| Method | Function |
 | --- | --- |
-| `mark_by_pattern(spec)` | パターン該当行のチェックを `spec` の動作どおりに動かす（既定は既存のチェックを保持した付与, #860 / #1487） |
-| `toggle_mark_by_pattern(spec)` | 該当行が全てチェック済みなら解除、そうでなければ付与（#860。`spec` の動作スイッチは見ず、対象の絞り込みだけを使う） |
-| `invert_checks()` | `..` を除く全行のチェックを反転（#860） |
-| `mark_by_compare(other, criteria)` | 逆ペインの索引と突き合わせて該当行をチェック（#861） |
+| `mark_by_pattern(spec)` | Moves the checks of the rows matching the pattern as `spec` says (the default is adding while keeping the existing checks, #860 / #1487) |
+| `toggle_mark_by_pattern(spec)` | Clears if the matching rows are all checked, otherwise adds (#860. It does not look at the action switch of `spec`, and uses only the narrowing of the target) |
+| `invert_checks()` | Inverts the checks of all rows except `..` (#860) |
+| `mark_by_compare(other, criteria)` | Checks the matching rows by comparing against the index of the opposite pane (#861) |
 
-照合規則は即時フィルター（#642）と共通の `NameMatcher` です。判別順は `m/…/` の正規表現
-（#1444）→ `*` / `?` を含むワイルドカードマスク（#859）→ 部分一致（#642）の 3 段です。
+The matching rule is `NameMatcher`, common with the quick filter (#642). The order of discrimination is 3 stages: a `m/…/` regular expression
+(#1444) → a wildcard mask containing `*` / `?` (#859) → substring match (#642).
 
-パターン一括マークもメタデータ条件（`width:` / `taken:` など、#2572）を評価します。値は走査済みのものしか使えないので、表示中の行に未走査のファイルがあるとき（`mark_awaits_metadata()`）は、その場ではマークを当てず、タブに待ちを置いて全件走査を起こし、完了で 1 回だけ当てます（#2578。`OmnibarController::mark_or_defer`）。後から確定したパターンマークは前の待ちを消します。
+Bulk pattern marking also evaluates metadata conditions (`width:`, `taken:` and so on, #2572). Only values that have been scanned can be used, so when the displayed rows include unscanned files (`mark_awaits_metadata()`), the mark is not applied on the spot; instead a wait is placed on the tab, a full scan is started, and it is applied once on completion (#2578. `OmnibarController::mark_or_defer`). A pattern mark confirmed later cancels the earlier wait.
 
-付けたマークは、同じフォルダーを見ている限り一覧の更新で消えません（[更新でカーソル・マーク・スクロールを維持する](#更新でカーソルマークスクロールを維持する1407)）。
+The marks put on are not cleared by a list update as long as the same folder is being viewed ([Keeping the cursor, marks and scroll position across updates](#keeping-the-cursor-marks-and-scroll-position-across-updates-1407)).
 
-**直前のファイル操作前のマークは復元できます**（#1394、`mark-restore`）。ファイル操作とドラッグの入口で、`checked_paths()` を実行時の場所と組にして 1 世代だけ控えます（`window_state/mark_memory.rs`）。復元は同じ場所を表示しているときだけ `set_checks_by_path` を通して行うので、照合の規則（実体パス・置き換え・`..` 除外・名前へのフォールバック無し）は上の持ち越しと同じ 1 本です。仕様の詳細は[コマンド一覧](../operations/commands.md#マークを復元)を参照してください。
+**The marks from before the last file operation can be restored** (#1394, `mark-restore`). At the entry points of file operations and drags, `checked_paths()` is saved, paired with the location at execution time, for just one generation (`window_state/mark_memory.rs`). Restoration is done only when the same location is being displayed, through `set_checks_by_path`, so the matching rule (real path, replacement, `..` exclusion, no fallback to the name) is the same single one as the carry-over above. For the details of the specification, see the [command list](../operations/commands.md) (the "Restore marks" section).
 
-**カーソル以降 / 以前を加算でマークするコマンド、および直前のマーク位置からの範囲マーク**もある（#1346）。仕様の詳細は[コマンド一覧](../operations/commands.md#カーソル以降をマーク)を参照してください。
+There are also **commands that additively mark from the cursor onward / backward, and a range mark from the position of the last mark** (#1346). For the details of the specification, see the [command list](../operations/commands.md) (the "Mark from the cursor onward" section).
 
-**カーソル行と同じ拡張子 / 同じベース名の表示中の行をまとめて加算でマークするコマンド**もある（#1459）。仕様の詳細は[コマンド一覧](../operations/commands.md#同じ拡張子をマーク)を参照してください。
+There is also a **command that additively marks, in bulk, the displayed rows with the same extension / the same base name as the cursor row** (#1459). For the details of the specification, see the [command list](../operations/commands.md) (the "Mark the same extension" section).
 
-**アクティブペインのマークを名前で逆ペインへ写す（またはその逆）コマンド**もある（#1459 M3）。仕様の詳細は[コマンド一覧](../operations/commands.md#マークを逆ペインへ写す)を参照してください。
+There is also a **command that copies the marks of the active pane to the opposite pane by name (or the reverse)** (#1459 M3). For the details of the specification, see the [command list](../operations/commands.md) (the "Mirror marks to the opposite pane" section).
 
-### キーボードでの範囲選択（#1423）
+### Range selection with the keyboard (#1423)
 
-`Shift+↑` / `Shift+↓` / `Shift+End` / `Shift+PageUp` / `Shift+PageDown`（グリッドでは `Shift+←` / `Shift+→` も）と、`Ctrl+Shift+Home` / `Ctrl+Shift+End`（先頭 / 末尾まで範囲選択、#1390）は、アンカーからフォーカスまでのハイライト範囲を伸ばすと同時に、**チェック（ファイル操作の対象）も連動**させます。連動させないと、反転表示は複数行なのに削除やコピーの対象がフォーカス行 1 件だけになります（#1423 以前はそうでした）。Shift / Ctrl クリック（#600）とラバーバンド（#838）の規約と揃えるための連動です。
+`Shift+↑` / `Shift+↓` / `Shift+End` / `Shift+PageUp` / `Shift+PageDown` (also `Shift+←` / `Shift+→` in the grid), and `Ctrl+Shift+Home` / `Ctrl+Shift+End` (range selection to the beginning / the end, #1390) extend the highlight range from the anchor to the focus and at the same time make the **check (the target of file operations) follow**. Without it, the inverted display would cover multiple rows while the target of delete and copy would be just the one focus row (that was the case before #1423). This linkage is to align with the conventions of Shift / Ctrl click (#600) and the rubber band (#838).
 
-- **土台は範囲を始めた時点のチェック集合です**（`SelectionManager::range_base`）。結果は「土台 ∪ 範囲内の行」で、`Space` や `G` で先に付けたマークは範囲の外でも残ります。引き返して範囲から外れた行は、土台での状態に戻ります。範囲の外のマークを消して置き換える Shift クリックとは、ここが違います。キーボードでは `Space` と組み合わせて使うのが前提なので、置き換えにすると `Shift+↓` を 1 回押しただけで積み上げたマークが消えてしまいます。
-- **土台を捨てる条件**は、範囲操作以外の経路でチェックを書いたとき（`Space`・パターンマーク・全選択など）と、アンカーを動かしたとき（修飾なしの移動・クリック・一覧の差し替え・並べ替え・フィルター）です。書き込み口は `checked_mut` / `set_anchor` の 1 本にまとめてあります。範囲を伸ばす操作（`select_range_to` / `extend_range_to`）だけはアンカーを保つので、土台を捨てません。
-- Shift クリックも、チェックを範囲チェックで付けます（全消しの直後なので土台は空です）。そのため、Shift クリックで作った範囲を `Shift+↑` で縮めると、外れた行のチェックも外れます。ラバーバンドと Ctrl クリックで付けたマークは、`Space` のマークと同じく範囲の外から来たマークとして土台に入ります。
-- 1 打鍵で動かすのは、前回の範囲との差分に当たる行だけです。10 万件の一覧で押し続けても、全件は作り直しません。
-- `..` は連動でもチェックしません。
-- 端ループ（`[navigation] wrap_cursor`, #1482）は**修飾なしの ↑ / ↓ だけ**です。`Shift+↑` / `Shift+↓` は端で止まり、範囲が反対の端へ飛ぶことはありません。
-- 修飾なしの矢印は、マークを変えずにカーソルだけを動かします。Explorer の「選択を変えずにファイルカーソルだけを動かす」操作（`Ctrl+矢印`）は、これが既に担っています。そのため `Ctrl+矢印` にカーソルだけを動かす操作は割り当てていません（`Ctrl+←` / `Ctrl+→` はドライブ巡回 #1491、`Ctrl+↓` はタブ一覧 #1392 に割り当て済み。`Ctrl+Space` は修飾フォールバックで `Space` のトグルに落ちます）。
-- 入口は controller の `on_nav` / `on_move_to` の 2 つに合流します。グループ見出しから `Shift` で跨ぐ経路（`group_focus::extend_to_item`）も `on_move_to` を通ります。`Ctrl+Home` / `Ctrl+End` 系（#1390）はコマンドからビューへの私的メッセージ `ILVM_NAV_EDGE` で届き、`input::apply_nav` で実キー押下と同じ経路へ入ります（範囲拡張の有無は `Shift` のキー状態でなくメッセージの引数で決まります）。
+- **The base is the check set at the time the range was started** (`SelectionManager::range_base`). The result is "base ∪ rows within the range", and marks put on earlier with `Space` or `G` remain even outside the range. A row that left the range by turning back returns to its state in the base. This differs from Shift click, which clears and replaces the marks outside the range. On the keyboard it is assumed to be used in combination with `Space`, so making it a replacement would erase the marks accumulated by a single press of `Shift+↓`.
+- **The conditions for discarding the base** are when the checks are written by a route other than a range operation (`Space`, pattern marks, select all, and so on), and when the anchor is moved (movement or click without modifiers, replacement of the list, sorting, filter). The write entry is consolidated into the single `checked_mut` / `set_anchor`. Only the range-extending operations (`select_range_to` / `extend_range_to`) keep the anchor, so they do not discard the base.
+- Shift click also puts the checks with a range check (it comes right after clearing everything, so the base is empty). Therefore, when a range made by Shift click is shrunk with `Shift+↑`, the checks of the rows that left are also removed. The marks put by the rubber band and Ctrl click enter the base as marks that came from outside the range, like the marks of `Space`.
+- With one keystroke, only the rows corresponding to the difference from the previous range are moved. Even when held down in a list of 100,000 items, it does not rebuild everything.
+- `..` is not checked even by the linkage.
+- Edge looping (`[navigation] wrap_cursor`, #1482) applies to **↑ / ↓ without modifiers only**. `Shift+↑` / `Shift+↓` stop at the edge, and the range never jumps to the opposite end.
+- Arrows without modifiers move only the cursor without changing the marks. Explorer's operation of "moving only the file cursor without changing the selection" (`Ctrl+arrow`) is already covered by this. Therefore no cursor-only operation is assigned to `Ctrl+arrow` (`Ctrl+←` / `Ctrl+→` are already assigned to drive cycling #1491, and `Ctrl+↓` to the tab list #1392. `Ctrl+Space` falls to the toggle of `Space` through the modifier fallback).
+- The entry points merge into the 2 of the controller, `on_nav` / `on_move_to`. The route that crosses from a group heading with `Shift` (`group_focus::extend_to_item`) also passes through `on_move_to`. The `Ctrl+Home` / `Ctrl+End` family (#1390) arrives via the private message `ILVM_NAV_EDGE` from the command to the view and enters, through `input::apply_nav`, the same route as an actual key press (whether to extend the range is decided by the message's argument, not by the key state of `Shift`).
 
-### 支援技術からの選択（#2231）
+### Selection from assistive technology (#2231)
 
-スクリーンリーダーなどの支援技術からの選択要求（MSAA の `accSelect`、UIA の `SelectionItem`）も、クリックと同じ規約で**チェック（ファイル操作の対象）を連動**させます。連動させないと、支援技術で複数の行を選んだときだけ、反転表示されているのに削除やコピーの対象にならないためです。MSAA には項目のチェックを操作する手段がないので、連動させなければ MSAA クライアントは複数の項目を操作対象にできません。
+Selection requests from assistive technology such as screen readers (`accSelect` of MSAA, `SelectionItem` of UIA) also make the **check (the target of file operations) follow**, with the same convention as a click. Without it, only when multiple rows are selected with assistive technology would they be shown inverted yet not be the target of delete or copy. MSAA has no means of operating the check of an item, so without the linkage an MSAA client could not make multiple items the operation target.
 
-| 要求 | 相当する利用者操作 | チェック |
+| Request | Equivalent user operation | Check |
 |---|---|---|
-| 置き換え（`SELFLAG_TAKESELECTION` / UIA `Select`） | 無修飾クリック | 変えない |
-| 範囲（`SELFLAG_EXTENDSELECTION`） | Shift クリック | 範囲で置き換える |
-| 加える（`SELFLAG_ADDSELECTION` / UIA `AddToSelection`） | Ctrl クリック（追加） | ハイライト中の行をすべてチェックする（既に選ばれている行なら何も変えない） |
-| 外す（`SELFLAG_REMOVESELECTION` / UIA `RemoveFromSelection`） | Ctrl クリック（解除） | その行のチェックを外す |
-| 範囲を加える／外す（`EXTENDSELECTION` と `ADDSELECTION` / `REMOVESELECTION` の組） | （対応なし） | 加えるときは「加える」と同じくハイライト中の行をすべてチェック、外すときはアンカーからの区間のチェックを外す |
+| Replace (`SELFLAG_TAKESELECTION` / UIA `Select`) | Click without modifiers | Unchanged |
+| Range (`SELFLAG_EXTENDSELECTION`) | Shift click | Replaced by the range |
+| Add (`SELFLAG_ADDSELECTION` / UIA `AddToSelection`) | Ctrl click (add) | Checks all the highlighted rows (changes nothing if the rows are already selected) |
+| Remove (`SELFLAG_REMOVESELECTION` / UIA `RemoveFromSelection`) | Ctrl click (remove) | Unchecks that row |
+| Add / remove a range (a combination of `EXTENDSELECTION` with `ADDSELECTION` / `REMOVESELECTION`) | (no counterpart) | When adding, checks all the highlighted rows as with "Add"; when removing, unchecks the span from the anchor |
 
-- 範囲を加える／外すは、ハイライトが積み上げ型（範囲を縮めても先に加えた行は残る）なので、チェックも範囲の土台を持たずに直接付け外しします。キーボードの範囲選択（#1423）の土台方式を使うと、縮めたときにハイライトは残るのにチェックだけが外れます。
-- `..` は連動でもチェックしません。ツリーはチェックを持たないので連動させません。
-- UIA の `Toggle` は従来どおり、ハイライトを伴わずにその行のチェックだけを反転します（`Space` 相当）。
-- 入口は controller の `on_accessible_select` の 1 つに合流します。
+- For adding / removing a range, the highlight is of the accumulating type (the rows added earlier remain even if the range is shrunk), so the checks too are added and removed directly without holding a range base. If the base method of the keyboard range selection (#1423) were used, shrinking would leave the highlight but remove only the checks.
+- `..` is not checked even by the linkage. The tree has no checks, so it does not make them follow.
+- The UIA `Toggle` inverts, as before, only the check of that row without accompanying the highlight (equivalent to `Space`).
+- The entry points merge into the single `on_accessible_select` of the controller.
 
-### 矩形（ラバーバンド）選択（#838）
+### Rectangle (rubber-band) selection (#838)
 
-List / Grid の**行が無い余白**で左ボタンを押してドラッグすると選択矩形が伸び、交差した項目が選択されます（詳細表示では列幅より右の余白も開始点になります）。ツリーは単独選択のビューなので対象外です。
+Pressing the left button in a **margin without rows** of List / Grid and dragging stretches a selection rectangle, and the items that intersect are selected (in the details display, the margin to the right of the column width also becomes a starting point). The tree is a single-selection view, so it is out of scope.
 
-- 内部 D&D との切り分けは**押下位置**です。行の上なら D&D、余白ならラバーバンド。どちらも `DragDetect` で閾値超えを待つため、閾値未満で離した場合は従来どおり余白クリック（選択とチェックの全解除）になります。
-- 無修飾は矩形の内容で**置き換え**、`Ctrl` 併用はドラッグ開始時点の選択への**加算**です。矩形は移動のたびに「開始時点 + 現在の矩形」で作り直すため、矩形を縮めて外れた行は開始時点の状態へ戻ります。
-- **チェック（ファイル操作の対象）も連動**します。Shift / Ctrl クリック（#600）と同じ規約で、連動させないと矩形で囲んだ行が選択表示されているのにコピー・削除の対象にならないためです。`..` は連動でもチェックしません。
-- 交差判定は `Layouter::indices_in_rect`。**詳細表示は y 方向だけ**で判定し（行は横一杯を占める見た目のため）、グリッドはセル矩形との交差です。
-- ドラッグの起点は**コンテンツ座標**で保持するため、端ホバーの自動スクロール（D&D と同じ `AUTOSCROLL_TIMER_ID` を共有。同時には起きません）で内容が動いても掴んだ位置は項目に対して固定されます。ビュー外へ引っ張ったままでもスクロールは続きます。
-- `Esc` とキャプチャ喪失で中断し、開始時点の選択・チェック・フォーカス・アンカーへ戻します（`SelectionManager::snapshot` / `restore`）。`Esc` を実際に解決するのは**キーフィルター側**（`keyboard::navigation`）で、進行中はプロセスグローバルの `is_rubber_band_in_progress()` を見て**終了確認を出さずに**キャプチャを解放します（内部 D&D の `is_drag_in_progress()` と同じ仕組み）。フィルターはビューの `WM_KEYDOWN` より前に走るため、ビュー内の `Esc` 分岐だけでは終了確認を止められません。
-- **ドラッグ中に一覧の並びが変わったら矩形を打ち切ります**（現在の選択はそのまま残す）。写しが持つのは表示 index なので、行の挿入・削除・並べ替え（監視の差分適用・一覧の差し替え・ソート）が起きると別の項目を指すためです。live selection のほうは安定 ID で再マップされるので触りません。検出は `SelectionManager::structure_epoch`（#802）で、構造を変える側に「ラバーバンドを覚える」責務を持たせずに済みます。
-- 初回の矩形は押下点ではなく **`DragDetect` から戻った時点のカーソル位置**で作り、確定時にも離した座標を反映します。`DragDetect` は閾値を越えるまで待ってから戻るため、押下点のままだと閾値超え直後に離されたケース（追従の `WM_MOUSEMOVE` が 1 度も来ない）で横切った行を取りこぼします。
+- The separation from internal D&D is the **press position**. On a row it is D&D, in a margin it is the rubber band. Both wait for the threshold to be exceeded with `DragDetect`, so if released below the threshold, it becomes a margin click as before (clearing all selection and checks).
+- Without modifiers it **replaces** with the content of the rectangle, and with `Ctrl` it is an **addition** to the selection at the time the drag started. The rectangle is rebuilt as "the start state + the current rectangle" at every movement, so a row that left by shrinking the rectangle returns to its state at the start.
+- **The check (the target of file operations) also follows.** It is the same convention as Shift / Ctrl click (#600); without the linkage, the rows enclosed by the rectangle would be shown selected yet not be the target of copy / delete. `..` is not checked even by the linkage.
+- The intersection test is `Layouter::indices_in_rect`. **The details display decides by the y direction only** (because the rows look like they occupy the full width), and the grid uses intersection with the cell rectangles.
+- The starting point of the drag is held in **content coordinates**, so even if the content moves by the auto-scroll of edge hover (sharing the same `AUTOSCROLL_TIMER_ID` as D&D; they do not occur at the same time), the grabbed position stays fixed relative to the items. The scroll continues even when it is dragged outside the view.
+- It is aborted by `Esc` and by loss of capture, and returns to the selection, checks, focus and anchor at the start (`SelectionManager::snapshot` / `restore`). What actually resolves `Esc` is **the key filter side** (`keyboard::navigation`), which, while in progress, looks at the process-global `is_rubber_band_in_progress()` and releases the capture **without showing the exit confirmation** (the same mechanism as `is_drag_in_progress()` of internal D&D). The filter runs before the view's `WM_KEYDOWN`, so the `Esc` branch within the view alone cannot stop the exit confirmation.
+- **If the order of the list changes during the drag, the rectangle is cut off** (the current selection is left as it is). What the copy holds is display indices, so inserting, deleting or reordering rows (applying watcher diffs, replacing the list, sorting) would make them point at different items. The live selection is remapped by stable ID, so it is not touched. Detection is by `SelectionManager::structure_epoch` (#802), which avoids making the side that changes the structure responsible for "remembering the rubber band".
+- The first rectangle is built not at the press point but at **the cursor position at the time of returning from `DragDetect`**, and the released coordinates are also reflected on commit. `DragDetect` waits until the threshold is exceeded before returning, so at the press point, a case released right after exceeding the threshold (the following `WM_MOUSEMOVE` never comes even once) would miss the rows it crossed.
 
-### 選択サマリ（#680）
+### Selection summary (#680)
 
-`selection_summary()` はステータスバー向けに「件数 / ファイルのみのサイズ合計 / ファイルを含むか」を返します。数えるのは**操作の対象と同じ集合**（`Pane::get_selected_file_items` と同じ規則）で、チェック（マーク）が 1 件でもあればチェック集合、無ければフォーカス行の 1 件です（`..` は数えない）。ハイライトは実質カーソル行の 1 件なので、ハイライトを数えると何行マークしても「1 個選択」と出て、操作される件数と食い違います（#2424）。選択変更のたびに呼ばれるため、マークがあるときは `SelectionManager::check_epoch`（チェック集合への書き込みで進むカウンタ）をキーにキャッシュし、フォーカスが動いただけの通知では再集計しません。フォーカス行へのフォールバックは O(1) なのでキャッシュしません。集計は `FileItem` を複製せずモデル上で行い、走査量はマーク件数に留めます（一覧の総件数に依存させない）。
-
----
-
-## 7. 親への通知（`ILVN_*`）
-
-ネイティブ ListView / TreeView の `LVN_*` / `TVN_*` / `NM_*` に代わり、ビューは `WM_NOTIFY` へ独自コードを載せて親へ送ります。システムの `NM_*` / `LVN_*` は `0xFFFFFE00` 以上のため、低位の独自値（`0x1B00` 台）と衝突しません。親は `NMHDR.code` で分岐し、`NMHDR.idFrom` で送信元ペインを識別します。
-
-下表の「処理するハンドラー」は**受け側がどちらで分岐を持つか**であり、送出側の表示モードとは一致しません（後述）。
-
-| コード | 意味 | 処理するハンドラー |
-| --- | --- | --- |
-| `ILVN_SCROLL_BEGIN` | スクロール開始。新規ロール解決の投入を止める | list |
-| `ILVN_SCROLL_END` | スクロール停止（最終操作から 120ms）。現在の可視範囲で再投入 | list |
-| `ILVN_VIEWPORT_CHANGED` | 可視範囲の変化（スクロール中・リサイズ）。`update_viewport` する | list / tree |
-| `ILVN_EXPAND_NEEDED` | ツリーで展開されたが子が未ロード。`take_pending_expand` で引き取る | tree |
-| `ILVN_GOT_FOCUS` | このビューがフォーカスを得た。アクティブペインを切り替える | list / tree |
-| `ILVN_ITEM_ACTIVATED` | フォーカス行の活性化（行の上のダブルクリック / Enter）。進入・実行へ | list |
-| `ILVN_BLANK_DBLCLK` | 余白（行のない領域）のダブルクリック。設定が on なら親フォルダーへ（#1506） | list |
-| `ILVN_BACKSPACE` | Backspace。検索中はクエリ末尾を削り、それ以外は親フォルダーへ（親の無い場所では設定が on なら `drives://` へ, #1482） | list / tree |
-| `ILVN_LEFT_ARROW` / `ILVN_RIGHT_ARROW` | 詳細表示・グループ表示なし・修飾なしの ← / →。設定が on で、左ペインの ← / 右ペインの → なら親フォルダーへ（#1482） | list |
-| `ILVN_TREE_SELECTION_CHANGED` | ツリーの選択ノードがユーザー操作で変わった（プログラム的 `select_node` では送らない） | tree |
-| `ILVN_TREE_EXPANSION_CHANGED` | ツリーの展開/折りたたみがユーザー操作で変わった。監視の追従に使う（#537） | tree |
-| `ILVN_DROP` | 内部 D&D のドロップ確定。`take_pending_drop` で引き取る（#587） | list / tree |
-| `ILVN_HEADER_CLICK` | 列ヘッダークリックのソート要求。`take_pending_sort` で引き取る（#540） | list |
-| `ILVN_COMMAND_TARGET_CHANGED` | コマンドの操作対象が変わった（#677）。可否・ステータス・プレビューを追随 | list |
-| `ILVN_COLUMN_RESIZED` | 列幅の変更確定（ドラッグ #834 / 境界のダブルクリックによるオートフィット #1499）。`take_pending_column_widths` で引き取る | list |
-| `ILVN_ICON_SIZE_CHANGED` | Ctrl+ホイールでの表示段の変更確定。`take_pending_icon_size` で引き取る（#883） | list |
-| `ILVN_RENAME_COMMIT` | インラインリネームの確定。`take_pending_rename(_node)` で引き取る（#899 / #1050） | list / tree |
-| `ILVN_SPRING_NAVIGATE` | ドラッグ滞留によるフォルダー進入。`take_pending_spring` で引き取る（#902） | list |
-| `ILVN_GROUP_CHANGED` | グループ見出しの折りたたみ/展開でビュー内の表示順が変わった（#880） | list |
-| `ILVN_MIDDLE_CLICK` | 行の上で中ボタンが離された。`take_pending_middle_click(_node)` で引き取る（#1418） | list / tree |
-| `ILVN_TREE_MODIFIER_CLICK` | ツリーのノードが修飾キー付きで左クリックされた。`take_pending_modifier_click_node` で `(ノード, 行き先)` を引き取る（#1468） | tree |
-
-受け側は `listview_notify_handler.rs`（18 コード）と `treeview_notify_handler.rs`（10 コード）に分かれ、`ILVN_VIEWPORT_CHANGED` など両方が分岐を持つコードは送信元 ID で振り分けられます。
-
-**送出は表示モードで分かれていません。** ビューは 3 モード共通の `wnd_proc` を持ち、送出側にモードガードがあるのは一部だけです。結果として、ツリーモードのビューが送るが `treeview_notify_handler.rs` に分岐が無く素通りするコードが 3 つあります。
-
-| コード | ツリーからも送る理由 | 素通りしてよい理由 |
-| --- | --- | --- |
-| `ILVN_SCROLL_BEGIN` / `ILVN_SCROLL_END` | `WM_VSCROLL` / `WM_MOUSEWHEEL` の `on_scroll_activity` にモードガードが無い | ツリーのロール解決は pause/resume せず `ILVN_VIEWPORT_CHANGED` だけで追随する |
-| `ILVN_COMMAND_TARGET_CHANGED` | `wnd_proc` が `dispatch` の後に**毎メッセージ** `notify_command_target_if_changed` を呼ぶ。ツリーのクリック・矢印キーでも `SelectionManager` の要約が変わる | コマンド可否・ステータス・プレビューはコンテンツペインの選択で決まる |
-| `ILVN_ITEM_ACTIVATED` | `WM_KEYDOWN` の `VK_RETURN` 経路にモードガードが無い（`WM_LBUTTONDBLCLK` 側だけが `List` / `Grid` に絞っている） | ツリーの進入はノード選択（`ILVN_TREE_SELECTION_CHANGED`）が担う |
-
-`ILVN_HEADER_CLICK` / `ILVN_COLUMN_RESIZED` はツリーではヘッダー高が 0 で当たり判定が成立しないため、実際には送られません。
-
-`ILVN_COMMAND_TARGET_CHANGED` は「選択が変わるたび」ではなく「操作対象の要約が変わったとき」だけ送ります。要約（`CommandTargetSummary`）はチェックの有無・フォーカスの有無・一覧の空否・フォーカス行・ハイライト選択件数・チェック集合の版数（`check_epoch`, #2424。マーク反転のように `has_checked` もフォーカスも変わらずマークだけが変わる操作でもステータスバーの件数を追随させる。マーク 0 件のときは固定値にして、件数更新のたびにチェック集合へ書き込む列挙・差分適用で通知を増やさない）の 6 値で、毎メッセージ後に `ViewState` から導出して前回と比べます。送出側が状態を覚えないため、**同じ一覧の中で**選択を変える経路が増えても通知漏れは起きません。10 万件を選択しても比較は O(1) です。
-
-**要約は「どの一覧か」を持ちません（#1569）。** フォーカス行は表示 index なので、`IDM_NAV_UP` のように移動前後でカーソルの index が一致するフォルダー移動では要約が変わらず、通知が 1 度も飛びません。比較は `wnd_proc` の出口 1 箇所で行われ、`set_model`（カーソルを 0 へ）→ 選択の復帰はどちらもビュー外からの直接呼び出しなので、その間にウィンドウメッセージは走らない＝**中間状態は観測されず、最終状態が一致すれば通知は起きない**、という形です。したがって**一覧の差し替えに追随したい相手は、この通知に頼らず移動の確定点から更新する**必要があります（プレビューは `DirectoryListingController` の `apply_items_to_pane` とストリーミング初回バッチから `PreviewController::update_for_selection` を呼び、出すものが変わったときだけ描き直します）。
-
-ビュー間の私的メッセージ（`WM_USER` 域）もあります。`ILVM_DRAG_OVER` / `ILVM_DRAG_LEAVE` は内部・外部 D&D 共通のドロップ先ハイライト駆動に、`ILVM_INLINE_FINISH` はインラインリネームの `EDIT` を自身のメッセージハンドラー内で破棄しないための緩衝に使います。
+`selection_summary()` returns, for the status bar, "count / total size of files only / whether files are included". What it counts is **the same set as the target of operations** (the same rule as `Pane::get_selected_file_items`): the check set if even one check (mark) exists, otherwise the one focus row (`..` is not counted). The highlight is effectively the single cursor row, so counting the highlight would show "1 selected" however many rows are marked, which disagrees with the number operated on (#2424). It is called at every selection change, so when there are marks it is cached keyed on `SelectionManager::check_epoch` (a counter advanced by writes to the check set), and a notification where only the focus moved does not re-aggregate. The fallback to the focus row is O(1), so it is not cached. Aggregation is done on the model without cloning `FileItem`, and the scan amount is kept to the number of marks (it does not depend on the total count of the list).
 
 ---
 
-## 8. 操作と対話
+## 7. Notifications to the parent (`ILVN_*`)
 
-### ソート（#540）
+In place of the native ListView / TreeView `LVN_*` / `TVN_*` / `NM_*`, the view sends its own codes to the parent carried on `WM_NOTIFY`. The system's `NM_*` / `LVN_*` are `0xFFFFFE00` and above, so they do not collide with the low own values (in the `0x1B00` range). The parent branches on `NMHDR.code` and identifies the source pane by `NMHDR.idFrom`.
 
-ソートの指定は `SortSpec`（主キー＋副キー、最大 `MAX_SORT_KEYS` = 3、#1462）で、各キーが `(SortRole, descending)` を持ちます。比較（`key_cmp`）は `..` 先頭・ディレクトリ優先のあと、各キーを順に**そのキーの向きで**比べ、全キーが同値なら名前で安定化します。最後の名前タイブレークは**主キーの向き**に従うので、副キーの無い指定の並びは #1462 以前と完全に一致します。
+The "Handler that processes it" in the table below is **which receiving side has the branch**, and does not match the display mode of the sending side (described later).
 
-入口は 2 つです。列ヘッダーのクリックはビューで `SortSpec` を確定して `ILVN_HEADER_CLICK` を送り、並べ替えコマンド（#1480、パレット・表示メニューのポップアップ・`[keybindings]`）はアクティブペインの現在値を元に新しい指定を組みます。どちらも `ViewSettingsController::request_sort` に合流し、そこで件数によって経路を選びます。
-
-指定の組み方は「**主キーの基準を替える操作は副キーを消し、向きだけを替える操作は副キーを保つ**」で揃えています。
-
-| 操作 | 結果（`SortSpec` のメソッド） |
-| --- | --- |
-| クリック（主キーの列） / `Ctrl`+クリック（主キーの列） | 主キーの向きを反転、副キーは保つ（`with_primary_descending`） |
-| クリック（それ以外の列） | その列の単一昇順（`single`） |
-| `Ctrl`+クリック（副キーの列） | 昇順 → 降順 → 解除の巡回（`toggled_secondary`） |
-| `Ctrl`+クリック（未使用の列） | 昇順の副キーとして末尾へ追加。満杯なら最後の副キーを置き換える（`toggled_secondary`） |
-| `sort-by-*` / `sort-next-role` / `sort-prev-role` | 主キーの基準を替え（向きは保つ）、副キーを消す（`with_primary_role`。同じ基準なら何もしない） |
-| `sort-ascending` / `sort-descending` | 主キーの向きだけ替える（`with_primary_descending`） |
-| `sort-then-by-*` | `Ctrl`+クリックと同じ（`toggled_secondary`） |
-| `sort-clear-secondary` | 副キーを全部消す（`cleared_secondary`） |
-
-`ItemModel::sort_role()` / `descending()` は主キーを返します。グループ表示（#880）のバケット順を反転するのも主キーの向きです。計算済みフォルダーサイズ（#1426）の反映は、サイズが**副キーにだけ**含まれるときも並べ直します（`SortSpec::contains`）。
-
-- **50,000 件未満**: `set_sort()` で同期ソート。
-- **50,000 件以上**: `sort_snapshot()` でキーと表示順のスナップショットを取り `SortJob`（Concurrent レーン）へ投入し、完了通知で `apply_sorted_order()` を適用します。スナップショットを取れない（非フラットモデル）／`JobManager` 不在なら同期へフォールバックします。再要求（ヘッダーの再クリック・コマンド）で進行中のジョブはキャンセルされます。
-
-副キーの数は 50,000 件の境界にも背景ソートの仕組みにも影響しません。`SortKey` は全ロールの値を最初から持っているのでスナップショットは同じもので足り、`SortJob` と完了通知は `SortSpec` を値で運ぶだけです。世代不一致の同期フォールバックも、要求された指定を副キーごと掛け直します。
-
-背景ソートは完了までモデルの sort 状態を更新しないため、昇順/降順のトグル判定は**モデルではなくビューが保持する最後の要求値**（`SortRequest.requested`）を基準にします。これを怠ると、完了前の再クリックで向きが正しく切り替わりません。要求値はヘッダーでは押した時点でビュー自身が、コマンドでは `request_sort` が `note_requested_sort()` で記録します。メニュー / パレットのチェックも同じ要求値（`current_sort()`）を読みます。基準は `set_model()`（新規一覧）でリセットされます。背景ソートの結果がタブの非アクティブ化で捨てられたときも `forget_requested_sort()` でリセットされ、チェックとトグル基準はモデルの実際の並びへ戻ります。
-
-いずれの経路も選択・チェック・フォーカス・アンカーを**安定 ID で再マップ**し、スクロール offset を保ちます（`reorder_with_selection`）。ソート対象外の列（場所・状態・ゾーン・タグ）はヘッダーをクリックしても要求を出しません。
-
-`reorder_with_selection` の後始末は**表示順が実際に変わったときだけ**走ります。編集中のインラインリネーム（#899）を畳むのもそこに含まれるので、並びを 1 つも変えなかった呼び出し（設定が同値だった自然順の切替、位置の変わらない計算済みフォルダーサイズの反映）で入力中の改名が捨てられることはありません。
-
-### 計算済みフォルダーサイズの反映（#1426）
-
-フォルダーサイズの計算（#39）が終わると、結果は表示（サイズ列のセルテキスト）と**比較キー**の両方へ載ります（`apply_measured_sizes()`）。サイズ列で並べ替え中ならその場で並べ替え直し、測ったフォルダーが実サイズの位置へ移ります。測っていないフォルダーは 0 バイト扱いのままです。
-
-- 並べ替えは `FileItemModel` の中で行い、`order` がソート済みという不変条件を反映と同時に回復します（キーだけ書き換えると、次の監視差分の二分探索が誤った位置へ挿入します）。
-- 反映のたびにタブの `sort_generation` を進め、飛行中の背景ソート（計算前のキーで並べている）を世代不一致にします。要求そのものは捨てず、`handle_sort_done` が同期で掛け直します。
-- 表示順が**実際に**変わったときだけ解決層を再 seed します（`apply_sort_sync` と同じ後始末）。サイズ列で並べ替え中でも、測った行が同じ位置に留まることは普通にある（昇順で末尾のフォルダーを測る、対象が 1 件だけ）ので、並べ替えた事実ではなく結果の差で判断します。
-
-### メタデータ列の並べ替え（#1385）
-
-メタデータ列の表示は可視範囲だけを解決するので、画面外の行には値がありません。そのため並べ替えには
-別の経路を持ちます。**ソート指定（主キーか副キー）にメタデータのロール（`SortRole::Metadata`）が
-含まれるときだけ**、表示中フォルダーの未走査ファイルを `MetadataScanJob`（Concurrent レーン）で
-全件読み、**完了時に 1 回だけ**比較キー（`SortKey.metadata`）とセル表示の両方へ配ります
-（`MetadataSortController`）。途中で小分けに配らないのは、走査中に一覧が並び替わり続けるのを避けるためです。
-
-- **値の無い項目は昇順・降順どちらでも末尾**に置きます（作成日時列の「値なしは先頭」とは意図して
-  違えています。メタデータ列はほとんどの行が空になるので、空を先頭にすると目的の行が画面外へ
-  押し出されます）。向きの反転は、両方に値がある行どうしの比較にだけ掛かります。値の無い行どうしは
-  名前のタイブレーク（主キーの向き）で並びます。**値の有無は並べているフィールドごとに判定します**
-  ——タイトルだけを持つ MP3 は、撮影日時で並べれば値なしです（`MetadataSortValues::has`）。
-- 値どうしの比較: 撮影日時・ページ数は数値、画像サイズは画素数（同数なら幅）、タイトル・アルバム・
-  アーティスト（複数値は `"; "` で連ねる）は**大文字小文字を区別しない符号順**です（名前列の自然順・
-  照合規則は通しません）。小文字化した比較用の文字列は値を載せる時点で 1 回だけ作ります
-  （`MetadataSortValues`）。
-- 比較キーは「未走査」と「走査済みで値なし」を区別します。ファイル以外（フォルダー・`..`）は
-  最初から走査済みです。監視差分で作り直された行は未走査へ戻り、古い値では並びません。
-- 走査を起こす入口は 4 つです: `request_sort`（ヘッダーのクリック・`Ctrl`+クリックを含む全経路）、
-  グループ化の設定（`set_group_role`。メニュー・コマンド）、列挙の完了（保存済みのソート指定かグループ基準が
-  メタデータのフォルダー。ストリーミングの途中バッチでは起こさない）、監視差分のバッチ後。飛行中の走査が
-  あるタブには 2 本目を投げず、完了時に残りの未走査分を拾い直します。同じ入口で、ソートもグループ化も
-  メタデータを含まなくなっていれば、飛行中の走査を取り消します（誤って押した撮影日時から名前へ戻したとき、
-  NAS の大きなフォルダーを読み続けないため。グループ化がメタデータの間は、ソートを戻しても取り消しません）。
-- 自然順の切り替え（#1357）は名前由来の比較キーだけを作り直し、走査済みのメタデータと計算済みの
-  フォルダーサイズは引き継ぎます。
-- 走査対象は即時フィルターに依らず全項目です（並び順はフィルターと無関係にモデル全体で決まるため）。
-- 一覧のモデルを差し替える経路（列挙完了・ストリーミング初回バッチ）とタブを閉じる経路では、
-  飛行中の走査を取り消します。結果の安定 ID は投入時のモデルのもので、新しいモデルでは別の項目を
-  指すためです。走査中に更新日時またはパスが変わった項目（更新・リネーム）の結果も捨て、未走査のまま
-  読み直します。リネームは安定 ID も更新日時も保つので、パスでしか見分けられません。
-- 反映の後始末は計算済みフォルダーサイズ（#1426）と同じです（モデル自身が並べ直し、タブの
-  `sort_generation` を進める）。
-- メタデータもグループ化の基準にできます（#2570。`group-by-date-taken` / `-dimensions` / `-title` /
-  `-artist` / `-album` / `-pages`）。バケットは次のとおりです。
-  - 撮影日時: 更新日時と同じ日付バケット。
-  - アーティスト・アルバム: 値ごとに 1 グループ。大文字小文字を区別せず、見出しはメンバーの元表記の
-    うち最小のもの（並び順に依らない）。複数アーティストは `"; "` で連ねた 1 つの値として扱うので、
-    「A; B」は「A」とは別のグループです。
-  - タイトル: 頭文字（名前のグループ化と同じ）。
-  - 画像サイズ: 画素数の帯（VGA / フル HD / 4K 以下 / 4K 超。上限の画素数を含む）。
-  - ページ数: 1 / 2〜10 / 11〜100 / 101 以上（0 ページは値なし）。
-  - フォルダー: 専用のグループで、昇順・降順どちらでも**先頭**（ソートのディレクトリ優先と揃える）。
-  - 値なし: 昇順・降順どちらでも**末尾**のグループ。値の有無はフィールド単位で判定します。
-  走査はソートまたはグループ化の指定にメタデータがあるときに起き、完了時にグループを組み直します。
-  走査中はファイルが全件「値なし」に集まります。
-
-**Cloud Files のプレースホルダーを取得させない。** プロパティハンドラーはファイル本文を読むため、
-属性に `RECALL_ON_DATA_ACCESS` か `OFFLINE` が立っている項目は `GPS_FASTPROPERTIESONLY` で開きます
-（`infrastructure::item_metadata::store_flags_for`）。可視範囲の解決と全件走査の両方がこの 1 関数を
-通ります。
-
-### 永続キャッシュからの復元（#1415）
-
-フォルダーサイズの計算結果は `FolderSizeCache`（`application/folder_size_cache.rs`、全窓で共有）へ記録され、設定の保存（`save_config`）のついでに変更があれば `folder_sizes.toml` へ書き出されます。一覧の確定（アクティブタブの `apply_items_to_pane_with_memory` と、隠れたタブの `handle_list_dir_complete`。どちらも `set_model` の直後）で `FolderSizeController::apply_cached_sizes` がフォルダー行ごとにキャッシュを引き、ヒットした行へ `apply_cached_cell_text()` と `apply_measured_sizes()` を当てます。ストリーミングの初回バッチには当てません（確定時に作り直されるため）。
-
-- `cell_overrides` の値は `CellOverride { text, stale }` で、キャッシュ由来（`stale`）のセルは文字色を背景へ寄せて薄く描きます。文字列にも `≈` を付けます——ハイコントラストでは色の差が消えるため、形でも区別します。その場で測った値（`apply_resolved_cell_text()`）は `stale: false` で上書きします。
-- キーは `canonical_url_of` の正規 URL、照合は `location_match_key`（#2302）です。保存時のフォルダー自身の `last_modified` と行の値が両方あって食い違えば、そのエントリを捨てて表示しません。ただしローカルの NTFS では、子フォルダーへ書き込んでも親の列挙（`FindFirstFileW`）に載る子の更新日時は動かない（直接 stat したときだけ新しい値が返る。実測）ので、この照合はほぼ効きません。
-- ローカルの監視（`apply_fs_events`）はイベントを取り出した時点で、**監視先**とその祖先・イベントが指す子の配下を無効化します（イベントの名前は監視先からの相対なので、表示中のフォルダーと食い違ってフル再列挙へ倒す経路でも監視先を基点にします）。監視は非再帰なので、孫以下への書き込みは子フォルダーの変更としても届きません（実測）。検知できない変化があることを前提に、表示は常に「計算時点の値」として区別します。
-
-### 自然順ソート（#1357）
-
-名前の比較は**連番を数値として**行い、`img1 / img2 / img10` の順に並べます（既定 ON。Explorer が `StrCmpLogicalW` による自然順を既定にしているのに合わせています）。設定は `[sort] natural`（[configuration.md](../operations/configuration.md) 参照）で、設定ダイアログの「表示 › 一覧」から切り替えます。off にすると `img1 / img10 / img2` の素の辞書順へ戻ります。
-
-規則は [`application::name_sort`](../../../../src/application/name_sort.rs) が持ちます。
-
-| 場面 | 並び |
-| --- | --- |
-| 数字ラン同士 | 数値として比較（`2 < 10`） |
-| 数値が等しい | 先行ゼロが多い方が先（`001 < 01 < 1`） |
-| 数字ランと非数字 | 数字が `'0'..='9'` の序数帯を占めるものとして比較（`a! < a1 < ab`） |
-| 大文字小文字 | 従来どおり区別しない |
-| 全角数字・漢数字 | 数字として扱わない（普通の文字） |
-
-`StrCmpLogicalW` を比較のたびに呼ぶことはしません。100 万件のソートは 2000 万回規模の比較になり、#540 が事前計算済みキーで削ったコストを丸ごと失うためです。代わりに**バイト列の辞書順が自然順に一致する照合キー**を 1 アイテムにつき 1 回だけ作り（`SortKey.name_natural`）、比較そのものは `memcmp` 相当に保ちます。数字ランだけが違う名前同士では実 API と一致することを、`StrCmpLogicalW` を参照実装にしたテストで担保しています。
-
-**非数字部分の順序は Explorer と一致しません。** `StrCmpLogicalW` は数字以外を Windows の言語的照合で比べる（`file1 < file-1`、全角 `１０ < a`）のに対し、NextFiler の名前比較は #1357 の前後を通じてコードポイント順です。#1357 が変えるのは数字ランの扱いだけで、ここを合わせるのは全ロケール照合の導入という別の話になります。
-
-有効/無効は**プロセス全体で 1 つ**のフラグに持ちます。列挙ワーカーの `sort_in_display_order` と UI スレッドのモデル構築が別々にフラグを受け取ると、食い違ったときに差分挿入の二分探索の前提（`order` が現在の比較関数で整列済み）が静かに壊れるためです。個々のモデルは**構築時のモード**を保持し続けるので、設定変更の反映は `set_natural_sort()`（一覧・ツリーの両方に効く）で明示的に行います。反映するかどうかはフラグではなく**窓ごとの反映済みの値**との差分で決めます（設定 OK は全窓へ配られるので、フラグと比べると 1 窓目が立て替えた後の 2 窓目以降が反映しません。#2384）。off のときは照合キーを作らないため、並びもキーのメモリ量も #1357 以前と完全に一致します。
-
-### 即時フィルター（#642）
-
-`set_filter(query)` で非該当行を隠します。並べ替えと違い項目が「隠れる」ため、選択は表示 index の再マップだけでは保てません。フィルター中は「フィルターが無いものとした全選択」を安定 ID で `filter_sel_backup` に保ち、解除時に全件へ復元します。バックアップは「前回バックアップのうち現在不可視のもの」＋「現在の可視選択」の和で更新するため、隠れた選択の保持・フィルター中の新規選択・可視項目の選択解除がすべて両立します。
-
-**保持フィルター（#1347）はフォルダーを照合から外して常に表示します**（#2229、`set_held_filter`）。保持はフォルダー移動をまたぐため、フォルダーが見えないと配下へ辿れず、選ぶ導線も失われるからです。入力中の即時フィルター（`set_filter`）は従来どおりフォルダーも絞ります。
-
-`filter_active()` と `total_item_count()`（`..` を除くフィルター無視の全件数）はステータスバーの「N / M」表示に使います。`filter_active()` は「上へ」を 2 段階にするか（#1442、設定 `[filter] clear_on_go_up`）の判定でも読みます——**行が隠れているか**で決めるので、`/` を押しただけで照合語が空の状態は対象外です。フィルター 0 件のプレースホルダーは、コントローラーからの通知ではなくモデルの `is_filtered()` からビュー側で導出します。
-
-`set_filter` は検索と同じトークン文法（`*.jpg size:>1MB type:file after:… before:… attr:hidden`）を `application::item_condition::ItemCondition` で解釈します（#1356）。名前部（トークンに残った語）は `NameMatcher` が担い（`m/…/` の正規表現・`*` / `?` のマスク・部分一致の 3 段判別、#1444）、`type:` / `after:` / `before:` / `size:` / `attr:` は `SearchMatcher` を通して評価します。`content:` / `empty:` / `tag:` は一覧の再描画では読めない（中身の読み取り・再帰走査・付与表参照が要る）ため落とします。`in:` / `exclude:`（#1400）も落とします（`ItemCondition::parse_for_listing` と `parse` が共有する `parse_inner` が `query.roots` と `query.exclude` を空にする）。落とした結果条件が 1 つも残らなければ未フィルター扱いにします。メタデータ条件（`width:` / `taken:` / `artist:` など、#2572）は落とさず（`ItemCondition::parse_for_listing`）、比較キーに載った走査済みの値（`SortKey.metadata`）で評価します。値は可視範囲の解決では画面外が埋まらないので、フィルターがメタデータを読む間は `MetadataSortController::ensure_metadata_scan` が全件走査を起こし（ソート・グループ化と同じ走査。入口は `OmnibarController` のフィルター変更 4 か所）、未走査と値なしの項目は隠します。走査完了の `set_item_metadata` が可視ビューを組み直して一致項目を出し、待ちの間の 0 件はプレースホルダー「メタデータを読み込み中…」（`FilterAwaitingMetadata`）で「該当なし」と区別します。照合器は再構築（`set_filter` / `append_items` のバッチ）ごとに**1 回だけ**組み、項目ごとには組み直しません。
-
-### ダブルクリックの行き先（#1506）
-
-List / Grid のダブルクリックは、**ヒットテストの結果で 2 つに分かれます**。振り分けは `input::dblclick_action` 1 か所で、送出側は `ViewState` の他の状態を見ません。
-
-| 押した場所 | 修飾キー | 動作 |
+| Code | Meaning | Handler that processes it |
 | --- | --- | --- |
-| 行の上 | なし、または割り当ての無い組 | `ILVN_ITEM_ACTIVATED` を送る（フォーカス行の進入・実行） |
-| 行の上 | `[navigation.double_click]` に割り当てのある組（#1737） | 当該行を `select_single` してから割り当てコマンドを実行（通知は送らない） |
-| 一覧の余白 | 見ない | `ILVN_BLANK_DBLCLK` を送る（設定 `[navigation] blank_double_click_go_up` が on なら「上へ」。既定オフ＝何もしない） |
-| 列ヘッダー帯 | 見ない | 送らない。ソートできる列は `header_click_to_pending_sort` が先に捌く（`ILVN_HEADER_CLICK`） |
-| グループ見出し帯 | 見ない | 送らない。折りたたみ/展開が先に捌く（`ILVN_GROUP_CHANGED`） |
+| `ILVN_SCROLL_BEGIN` | Scroll started. Stops the submission of new role resolution | list |
+| `ILVN_SCROLL_END` | Scroll stopped (120ms after the last operation). Re-submits with the current visible range | list |
+| `ILVN_VIEWPORT_CHANGED` | The visible range changed (during scroll, resize). Calls `update_viewport` | list / tree |
+| `ILVN_EXPAND_NEEDED` | Expanded in the tree but the children are not yet loaded. Taken with `take_pending_expand` | tree |
+| `ILVN_GOT_FOCUS` | This view gained the focus. Switches the active pane | list / tree |
+| `ILVN_ITEM_ACTIVATED` | Activation of the focus row (double-click on a row / Enter). To enter / execute | list |
+| `ILVN_BLANK_DBLCLK` | Double-click in the margin (an area without rows). If the setting is on, go to the parent folder (#1506) | list |
+| `ILVN_BACKSPACE` | Backspace. During a search it trims the end of the query; otherwise it goes to the parent folder (in a place without a parent, to `drives://` if the setting is on, #1482) | list / tree |
+| `ILVN_LEFT_ARROW` / `ILVN_RIGHT_ARROW` | ← / → in the details display, without group display, without modifiers. If the setting is on, ← in the left pane / → in the right pane goes to the parent folder (#1482) | list |
+| `ILVN_TREE_SELECTION_CHANGED` | The selected node of the tree changed by a user operation (not sent for the programmatic `select_node`) | tree |
+| `ILVN_TREE_EXPANSION_CHANGED` | The expansion / collapse of the tree changed by a user operation. Used for the watch to follow (#537) | tree |
+| `ILVN_DROP` | The drop of internal D&D was confirmed. Taken with `take_pending_drop` (#587) | list / tree |
+| `ILVN_HEADER_CLICK` | A sort request by a column header click. Taken with `take_pending_sort` (#540) | list |
+| `ILVN_COMMAND_TARGET_CHANGED` | The target of commands changed (#677). Makes availability, status and preview follow | list |
+| `ILVN_COLUMN_RESIZED` | A column width change was confirmed (drag #834 / autofit by double-clicking a boundary #1499). Taken with `take_pending_column_widths` | list |
+| `ILVN_ICON_SIZE_CHANGED` | The change of the display step by Ctrl+wheel was confirmed. Taken with `take_pending_icon_size` (#883) | list |
+| `ILVN_RENAME_COMMIT` | The inline rename was confirmed. Taken with `take_pending_rename(_node)` (#899 / #1050) | list / tree |
+| `ILVN_SPRING_NAVIGATE` | Entering a folder by lingering during a drag. Taken with `take_pending_spring` (#902) | list |
+| `ILVN_GROUP_CHANGED` | The display order within the view changed by collapsing / expanding a group heading (#880) | list |
+| `ILVN_MIDDLE_CLICK` | The middle button was released on a row. Taken with `take_pending_middle_click(_node)` (#1418) | list / tree |
+| `ILVN_TREE_MODIFIER_CLICK` | A tree node was left-clicked with a modifier key. `(node, destination)` is taken with `take_pending_modifier_click_node` (#1468) | tree |
 
-- 「余白」の判定は `Layouter::hit_test` に委ねるので、[矩形選択](#矩形ラバーバンド選択838)の開始点や余白クリックの選択解除と**同じ範囲**になります。詳細表示の列幅より右の余りもここに含まれます。
-- **列ヘッダー帯だけは明示的に除きます。** `hit_test` はヘッダー帯でも `None` を返し、`header_click_to_pending_sort` はソート非対応の列（場所列 #653・状態列 #1105）と最終列より右で `false` を返して素通しするため、除かないとヘッダーの空き部分をダブルクリックしただけで親フォルダーへ飛びます。
-- 親が呼ぶのは `..` 行の活性化と違い**フィルターを見る `navigate_go_up`** です（[commands.md](../operations/commands.md#親ディレクトリへ移動)）。余白は目で見て選んだ対象ではないためで、`[filter] clear_on_go_up` が on なら絞り込み中の 1 回目は解除に充てられます。
-- #1506 以前は List / Grid のダブルクリックがヒットテストに関係なく `ILVN_ITEM_ACTIVATED` を送っていました。余白で害が出なかったのは先行する `WM_LBUTTONDOWN` が `on_empty_click` でフォーカス行を消しているからで、親側で空振りしていただけです。
-- **行の上の修飾キー別コマンド（#1737）は、Ctrl/Shift/Alt が 1 つ以上押されていて `binding::double_click_command` に完全一致の割り当てがあるときだけ発動します。** 修飾なしのときは表を引きません。対象は、1 打目の `WM_LBUTTONDOWN` で Ctrl/Shift が書き換えた選択とチェック（#600）を、押下の直前に控えた状態（`pre_modifier_click`）へ戻したうえでダブルクリックした行を単独ハイライトした状態です。その行がクリック前にチェック済みならチェック集合、チェックの外ならチェックを外してその行 1 件が対象です（対象は必ず指した行を含む）。実行は `gesture::run_command`（root へ `WM_COMMAND` を Post）と共用します。詳細は[設定仕様 1.17](../operations/configuration.md#117-移動の既定動作navigation)。
+The receiving side is split into `listview_notify_handler.rs` (18 codes) and `treeview_notify_handler.rs` (10 codes), and codes such as `ILVN_VIEWPORT_CHANGED` that both branch on are sorted by the sender ID.
 
-### インラインリネーム（#899 / #1050）
+**Sending is not split by display mode.** The view has a `wnd_proc` common to the 3 modes, and only some of the sending side has a mode guard. As a result, there are 3 codes that a tree-mode view sends but that have no branch in `treeview_notify_handler.rs` and pass straight through.
 
-`begin_inline_rename(index)`（ツリーは `begin_inline_rename_node(node)`）で名前セルの矩形へ `EDIT` を重ね、拡張子を除く basename を選択した状態でフォーカスを移します。開始できなければ `false` を返し、呼び出し側は従来のリネームダイアログへフォールバックします。確定時に `ILVN_RENAME_COMMIT` を送り、親は `take_pending_rename()` で `(表示 index, 新しい名前)` を引き取って既存の改名ジョブ経路（Undo 登録込み）へ流します。無変更・空入力・`Esc` では送りません。
-
-ツリーは表示 index ではなく**安定なノードハンドル**で返します（`take_pending_rename_node()`）。編集中の差分適用・遅延ロードで表示順が動くためです。**改名してよいノードかの判断は呼び出し側の責務**で、ビューは FS もセクション構成も知りません。
-
-編集中の表示 index が別項目を指す恐れのある操作——`set_model` / `apply_diff` / ソート / フィルター / 表示モード切替 / `apply_theme`——は、いずれも先に編集を畳みます。
-
-### ドラッグ＆ドロップ
-
-| 方向 | 実装 | 備考 |
+| Code | Why the tree also sends it | Why it may pass through |
 | --- | --- | --- |
-| ビュー間（リスト ⇄ ツリー・ペイン間） | `item_list_view/dnd.rs`（#587） | 修飾キーで `DropEffectKind` を決め、`take_pending_drop()` で `PendingDrop`（宛先・操作種別）を引き渡す |
-| NextFiler → 外部（ローカル） | `drag_source.rs`（#589 / #590） | シェル製 `IDataObject` を `SHDoDragDrop` へ。OS 標準のドラッグ画像が出る |
-| NextFiler → 外部（クラウド／アーカイブ） | `virtual_data_object.rs`（#597 / #1521） | 遅延レンダリング。ドロップ先が要求した瞬間に `open_read` で供給。**渡す項目の一覧（フォルダーなら配下の再帰列挙）も背景スレッドで用意**し、記述子を要求したドロップ先のスレッドが待ち合わせる（ドラッグ開始で UI スレッドを止めない） |
-| 外部 → NextFiler | `external_drop_target.rs`（#588 / #1730） | `RegisterDragDrop` で各ビューと**タブバー**へ登録。内部 D&D と同じ `evaluate_drop` → `submit_transfer` に合流 |
+| `ILVN_SCROLL_BEGIN` / `ILVN_SCROLL_END` | `on_scroll_activity` of `WM_VSCROLL` / `WM_MOUSEWHEEL` has no mode guard | The tree's role resolution does not pause/resume and follows with `ILVN_VIEWPORT_CHANGED` alone |
+| `ILVN_COMMAND_TARGET_CHANGED` | `wnd_proc` calls `notify_command_target_if_changed` **on every message** after `dispatch`. Even a click or arrow key in the tree changes the summary of `SelectionManager` | The availability of commands, the status and the preview are decided by the selection in the content pane |
+| `ILVN_ITEM_ACTIVATED` | The `VK_RETURN` route of `WM_KEYDOWN` has no mode guard (only the `WM_LBUTTONDBLCLK` side narrows to `List` / `Grid`) | Entering in the tree is handled by node selection (`ILVN_TREE_SELECTION_CHANGED`) |
 
-`DropEffectKind::Default`（修飾なし）は宛先解決後に親が「同一ボリュームなら move・別ボリュームなら copy」へ確定します。`Ctrl+Shift`（`Link`）はローカル宛先限定です。ドラッグ中はビュー端ホバーでの自動スクロール（80ms 間隔）が働きます（#590）。
+`ILVN_HEADER_CLICK` / `ILVN_COLUMN_RESIZED` are not actually sent in the tree, because the header height is 0 and the hit test cannot hold.
 
-OLE で届くドロップ（`external_drop_target.rs`）は、上で決めた効果を**ドラッグ元が許す効果**（`DragEnter`/`DragOver`/`Drop` の入力 `*pdweffect`＝`dwOKEffects`）で絞ります（#2447、`constrain_effect`）。修飾キーで明示した効果が許されなければ不可、修飾なしの既定が許されなければコピー → 移動 → ショートカットの順に許された最初の効果へ倒します（既定そのものが不可なら倒さない）。右ドラッグのメニューも許されない項目を淡色にします。「許される」には、効果自身のビットに加えて**受理を伝えるビット**も要ります——移動でも出所を消させないよう `COPY` で受理を伝える（#588）ので、`COPY` を許さないドラッグ元（`MOVE` だけ、`MOVE|LINK`）からは移動しません。こうして投入したドロップの返却は必ず許可の内側に収まり、「投入したのに `NONE`（受理しなかった）を返す」ことはありません。自インスタンス発のドラッグも OLE を通る限り同じで、動かせない出所（同期フォルダーのルート）はコピーとリンクだけを許して始めます（`FileOperationController::drag_start_plan`）。
+`ILVN_COMMAND_TARGET_CHANGED` is sent not "every time the selection changes" but only "when the summary of the operation target changes". The summary (`CommandTargetSummary`) is 6 values: whether there are checks, whether there is a focus, whether the list is empty, the focus row, the highlight selection count, and the version of the check set (`check_epoch`, #2424. It makes the status bar's count follow even for an operation such as mark inversion where neither `has_checked` nor the focus changes and only the marks change. When there are 0 marks it is a fixed value, so that enumerations and diff applications, which write to the check set at every count update, do not increase notifications), derived from `ViewState` after every message and compared with the previous one. The sending side does not remember state, so **even if the routes that change the selection within the same list increase**, no notification is missed. Even with 100,000 items selected, the comparison is O(1).
 
-ローカルの選択でもシェル製 `IDataObject` を作れない（親フォルダーの違う項目が混ざる。`pinned://` で別々の親のピンを複数選ぶ・`sync://` で親の違う同期ルートを選ぶ等）ときは、OLE を始めず**手動の内部 D&D へ回します**（#2447 以前は何も起きずにドラッグが終わっていました）。左ドラッグに限ります——右ドラッグ（#590）には手動の経路が無いので、従来どおり何も始まりません。手動の経路はドロップ時の選択を出所にし、門番（`drop_effect_at` / `handle_internal_drop`：ルート・同期ルートの移動不可など）は OLE の経路と同じものが掛かります。
+**The summary does not hold "which list" (#1569).** The focus row is a display index, so in a folder move where the cursor index is the same before and after, such as `IDM_NAV_UP`, the summary does not change and not a single notification is sent. The comparison is made in one place, at the exit of `wnd_proc`, and `set_model` (cursor to 0) → the return of the selection are both direct calls from outside the view, so no window message runs in between = **the intermediate state is not observed, and if the final states match, no notification occurs**. Therefore **a party that wants to follow the replacement of the list must update from the confirmation point of the move instead of relying on this notification** (the preview calls `PreviewController::update_for_selection` from `apply_items_to_pane` of `DirectoryListingController` and from the first streaming batch, and redraws only when what it shows changes).
 
-**右ボタンドラッグ（#590）とマウスジェスチャ（#1436）は排他**です。押下位置がドラッグ候補の行なら、既定（`[mouse_gestures] on_items = "drag"`）は従来どおり `dnd::DndState::rdrag` へ入り右ドラッグを優先します。`on_items = "gesture"` にすると行の上の押下も `item_list_view/gesture.rs` の追跡へ回り、その代わり行の上からの右ドラッグはできなくなります。余白の押下は元々ドラッグ候補が無いため、ジェスチャが有効な限り常にこちらです。分岐点は `WM_RBUTTONDOWN` の 1 か所（`gesture::enabled()` / `gesture::on_items()`）で、閾値未満のまま離されたときの通常の右クリックへの合流（`open_context_menu_at_press`）は両者で共有します。詳細は[設定仕様 1.34](../operations/configuration.md#134-マウスジェスチャmouse_gestures)。
+There are also private messages between views (the `WM_USER` range). `ILVM_DRAG_OVER` / `ILVM_DRAG_LEAVE` are used to drive the drop-target highlight common to internal and external D&D, and `ILVM_INLINE_FINISH` is used as a buffer so as not to destroy the inline rename `EDIT` within its own message handler.
 
-#### 宛先の指し方（`DropDestination`, #1730）
+---
 
-宛先は「ビュー上の点」「ペインのタブ」「フォルダーバーの登録フォルダー」のいずれかで、`FileOperationController::resolve_drop_target` がそれを `ResolvedDrop`（転送 `Transfer(target_dir, dest_fs)` ／ ピン留めセクション内の並べ替え `PinnedReorder`、#1899 ／ ツリーのタグノードへの付与 `TagAssign`、#1770）へ解決します。これを引くのは `drop_effect_at` / `handle_internal_drop` / `external_drop_effect_at` / `handle_external_drop` の 4 か所で、**可否カーソルも投入も必ずここを通ります**（別々に宛先を導くと、禁止カーソルのまま転送が走る／許可を出した後に無反応、のどちらかになります）。ドラッグ中のカーソル脇の説明（「dstA へ移動」・「タグ「X」を付ける」・「ここへ並べ替え」、#2745）も、文言の種類を `drop_label_at` がここから引きます（宛先名の引き方と出る条件は [folder_bar.md](folder_bar.md#7-ドロップ1431) のドロップ説明の項）。
+## 8. Operations and interaction
 
-- **ビュー上の点** … `folder_index_at(x, y)`（リスト）／`node_at(x, y)`（ツリー）。ファイル行と余白はどちらも「現在ディレクトリへのドロップ」＝ `None` です
-- **タブ** … そのタブが開いている場所。タブは HWND も座標も持たない（帯の中の矩形にすぎない）ので、宛先の指し方そのものを広げてあります。FS も**そのタブの** `navigator` から引きます——背面タブは別の FS を開いていることがあり、アクティブタブの FS（`Pane::get_current_fs`）で代用すると別の場所へ書きます
-- **登録フォルダー**（#1431） … フォルダーバーのボタン。`DropDestination::RegisteredFolder { index, generation }` は登録の index と、それを数えた登録フォルダーの世代の組で、`resolve_registered_folder_drop_target` が `FolderBarController::resolve` で世代を確かめます。**世代の不一致（ドラッグ中に一覧が変わった）・範囲外・合成ビュー（`is_synthetic_view`）は宛先にしません**（削除で詰まった同じ index が別のフォルダーを指したまま投入されるのを防ぐ）。FS はアクティブペインのナビゲーターで解決します。受け口は `DropSurface::FolderBar`。詳細は [folder_bar.md](folder_bar.md#7-ドロップ1431)
+### Sort (#540)
 
-タブ側で明示的に弾くのは**実体を持たない合成ビュー（`search://` / `tag://{id}`）だけ**です（`VirtualPath::is_synthetic_view`）。読み取り専用の宛先（ネストした書庫・ZIP 以外の書庫。物理書庫の ZIP は書き込み可）と疑似ルートの合成リスティング（`drives://` / `cloud://` / `pinned://` / `tag://` / `onedrive-root://` / `home://` …）はいずれも FS が `as_writable()` を持たず、`evaluate_drop` が `DestReadOnly` で弾きます。検索結果だけは `SearchFileSystem` が `as_writable()` を**基底 FS へ委譲する**ため「書き込み可」と答えてしまい、宛先パスは実体を持たない `search://…` になります（リストの余白ドロップを拒否しているのと同じ理由）。タグ集約はケイパビリティを持たないので `DestReadOnly` でも止まりますが、判定を 2 系統に分けないため同じ述語で先に弾きます。ツリーの**タグノード**（`tag://{id}`）だけは実体を持たないにもかかわらず宛先になります——転送ではなく、そのタグの付与（`ResolvedDrop::TagAssign`, #1770）としてです。詳細は [treeview.md](treeview.md#タグノードへのドロップはタグの付与1770) と [tags.md](tags.md#サイドバーのタグノードへ-dd1770) を参照してください。
+The sort specification is a `SortSpec` (a primary key + secondary keys, at most `MAX_SORT_KEYS` = 3, #1462), and each key has `(SortRole, descending)`. The comparison (`key_cmp`), after `..` first and directories first, compares each key in order **in that key's direction**, and if all keys are equal, stabilizes by name. The last name tie-break follows **the direction of the primary key**, so the order of a specification without secondary keys matches exactly that before #1462.
 
-可否判定（カーソル表示・`drop_effect_at`）と実際の投入（`handle_internal_drop`）は**同じソース解決**を見ます（#1252）。導出は `selection_transfer_sources` に一本化されていて、選択を**項目ごとの `(FS 境界パス, 表示名, 出所 FS)`**（`TransferSource`）へ落とします。片方だけが別の FS を見ると、禁止カーソルのまま移動が走る／許可カーソルを出した後に無反応、のどちらかになります。
+There are 2 entry points. A click on a column header has the view confirm the `SortSpec` and send `ILVN_HEADER_CLICK`, and the sort commands (#1480, the palette, the popup of the View menu, `[keybindings]`) build a new specification from the active pane's current value. Both merge into `ViewSettingsController::request_sort`, where the route is chosen by the item count.
 
-- **通常の一覧・ツリー** … 全項目に 1 つの FS（ツリーはノードのパスから引く #1545）。従来と同じです。
-- **横断集約一覧**（`pinned://` / `tag://{id}`）… 項目ごとに `VirtualPath::from_string` → `Navigator::resolve_fs` → `fs_boundary_path()` で解決します（#1644 / #1318）。ピンもタグもそれぞれ別の場所の実体を指すので、1 回の選択がローカルとクラウドにまたがりえます。**1 件でも FS を解決できなければ選択全体を拒否**します（解決できた分だけ運ぶと、選んだうちの一部だけが黙って転送されます）。判定は `is_cross_fs_listing` の 1 か所。拒否の案内も 1 か所（`notify_source_resolve_failure`, #2115）で、解決できなかった行数と先頭の行の名前をモーダルで返します——転送・リンク作成・登録フォルダーへの転送・削除・圧縮が同じ出し口を通り、D&D だけは可否カーソルが示すので投入時に何も出しません。なお**階層再現コピー / 移動（#1645）と集中複写 / 集中移動（#1479）はここでは素のコピー / 移動へ倒します**——タグ集約の所在は絶対で、宛先の下へ再現しても、名前の頭へ畳んでも意味がないためです。判定は `RelativeLocation::root` を持つ所在を `placement_segments` / `flatten_name` が落とすという宣言で、**「`C:` がフォルダー名にできないから落ちる」に頼りません**（#1772。割り戻せない頭を root へ移した時点で、残りは実名として通ってしまいます）。
-- **検索結果**（`search://`）… 合成一覧ですが、per-item 解決は**しません**。検索は「1 つの基底 FS を再帰走査した結果」なので、項目の FS は必ずその基底 1 つ——ペインの `SearchFileSystem` が基底へ委譲する形が正しい。項目パスから引き直すと、**基点を見なければ分からない FS を取り違えます**（ごみ箱基点の検索 #1586 の行は `C:\$Recycle.Bin\…\$R…` というローカル物理パスですが基底は `ShellFileSystem`、アーカイブ基点の `書庫.zip\内部` を `from_string` はアーカイブとして解釈しません）。
-- **Shell 一覧**（`shell:Desktop` など `VirtualPath::Shell`。ごみ箱は除く）… ペインの FS は読み書きの能力を持たない `ShellFileSystem` ですが、行の `FileItem.path` は `SIGDN_DESKTOPABSOLUTEPARSING`＝実ファイルシステムの絶対パスです。そこで行ごとに**ローカル FS を出所**にします（`shell_listing_sources`, #2408）。ペインの FS のまま運ぶと `open_read` が無いため読み出しで失敗し、宛先に空のフォルダーだけが残ります。解析名が実パスでない行（`::{GUID}`）が 1 件でもあれば、横断集約一覧と同じく選択全体を拒否します。拒否の案内も同じ出し口で、行数と先頭の名前を伝えます。結果として、`shell:Desktop` からの削除とリンク作成も実体に対して成立します。コマンドの有効判定もこれに合わせ、移動・削除はカレントの FS が書き込み不可でも有効にします。材料は `CommandContext::rows_resolve_own_fs` で、横断集約一覧と同じ扱いです。リネーム等は淡色のままにします。外部 D&D と OS クリップボードの出所（`drag_source_local_paths`）も実パスの `CF_HDROP` で載せ、`ShellFileSystem` から仮想ストリームは作りません。
-- **ごみ箱**（ごみ箱そのものと、ごみ箱を基点にした検索）… 行の `C:\$Recycle.Bin\{SID}\$R…` は削除済み項目の内部表現です。コピー・移動・リンク作成・D&D の出所には**しません**（`SourceResolveFailure::RecycleBinItems`, #2408）。ローカル FS で引き直すと難読名のまま複製されるうえ、移動では `$I` の記録が取り残されます。取り出すには「元に戻す」を使います。削除は専用経路（#1600）なのでここを通りません。アドレス欄へ `shell:RecycleBinFolder` と打って開いた場合も、遷移時にカレントがごみ箱の解析名へ揃うので（#2416、[path_handling.md](../filesystem/path_handling.md) §3.1）、ごみ箱として扱われます。正規化を通らない経路（列挙に失敗したタブの再読込など）で別名のカレントが残っても、行が内部表現であることから同じ理由で断ります。外部 D&D・OS クリップボードの `CF_HDROP` にも載せません。
+The way of building the specification is aligned to "**an operation that changes the primary key's criterion deletes the secondary keys, and an operation that changes only the direction keeps the secondary keys**".
 
-FS が混在する選択では、門番（`evaluate_drop`）も項目ごとに評価します。`SrcReadOnly` は**いずれか 1 つでも**書き込み不可なら返し（move は出所の削除を伴うので、消せない項目が混ざれば選択全体として成立しません）、自己/子孫（`IntoSelfOrChild`）と冗長（`Redundant`）は**宛先と同一 FS の項目についてだけ**見ます。別 FS のパスと宛先パスの包含関係には意味が無く、見ると偶然の前方一致で正当な転送を弾きます。
+| Operation | Result (method of `SortSpec`) |
+| --- | --- |
+| Click (primary key's column) / `Ctrl`+click (primary key's column) | Reverses the primary key's direction, keeps the secondary keys (`with_primary_descending`) |
+| Click (any other column) | A single ascending sort of that column (`single`) |
+| `Ctrl`+click (a secondary key's column) | Cycles ascending → descending → removed (`toggled_secondary`) |
+| `Ctrl`+click (an unused column) | Appended at the end as an ascending secondary key. If full, replaces the last secondary key (`toggled_secondary`) |
+| `sort-by-*` / `sort-next-role` / `sort-prev-role` | Changes the primary key's criterion (keeping the direction) and deletes the secondary keys (`with_primary_role`. Does nothing for the same criterion) |
+| `sort-ascending` / `sort-descending` | Changes only the primary key's direction (`with_primary_descending`) |
+| `sort-then-by-*` | Same as `Ctrl`+click (`toggled_secondary`) |
+| `sort-clear-secondary` | Deletes all the secondary keys (`cleared_secondary`) |
 
-合成一覧（`pinned://` / `search://`）からの move は Undo の**戻し先を持ちません**（`selection_src_parent` が `None`）。項目ごとに親が違うので戻し先のディレクトリが 1 つに定まらず、カレント（`pinned://`）を返すとどこも指さない文字列が戻し転送の宛先になります。出所が複数 FS にまたがる転送も同様に非可逆（`Opaque`）として記録します——逆操作の出所 FS が定まらないためで、`PendingTransfer::src_fs` を `None` にして材料そのものを持たせません。記録自体は残すので、直後の `Z` が一つ前の無関係な操作を取り消すことはありません。Shell 一覧からの move の戻し先は、カレントの解析名ではなく**行の物理的な親**です（#2408）。`shell:Desktop` はユーザーのデスクトップとパブリックデスクトップの行が混在するため、親が全件で一致するときだけ戻し先を持ちます。
+`ItemModel::sort_role()` / `descending()` return the primary key. It is also the primary key's direction that reverses the bucket order of the group display (#880). The reflection of the calculated folder size (#1426) re-sorts also when the size is included **only in a secondary key** (`SortSpec::contains`).
 
-メニューの「移動」と「削除 / 完全削除」は横断集約一覧でも有効です（`needs_movable_target` / `needs_deletable_target`）。カレントの FS が読み取り専用でも対象は動かせる・消せるためで、ツリーにフォーカスがあるときと同じ扱いです。リネーム・一括リネーム・複製・タイムスタンプは per-item に解く経路が実行側に無いので淡色のままにします。
+- **Under 50,000 items**: synchronous sort with `set_sort()`.
+- **50,000 items or more**: takes a snapshot of the keys and the display order with `sort_snapshot()`, submits it to `SortJob` (Concurrent lane), and applies `apply_sorted_order()` on the completion notification. If a snapshot cannot be taken (a non-flat model) or `JobManager` is absent, it falls back to synchronous. A job in progress is canceled by a re-request (re-clicking the header, a command).
 
-**削除も項目ごとの FS で解きます**（#1757）。対象の収集はコピー / 移動と同じ `selection_transfer_sources` の 1 か所で、`DeleteJob` が出所 FS ごとに束ね直して `delete_items` / `delete_items_permanently` を呼びます。入口の規則は次のとおりです。
+The number of secondary keys affects neither the 50,000-item boundary nor the mechanism of the background sort. `SortKey` has the values of all roles from the start, so the same snapshot suffices, and `SortJob` and the completion notification just carry the `SortSpec` by value. The synchronous fallback upon a generation mismatch also re-applies the requested specification, secondary keys included.
 
-- **`tag://{id}` は実体の削除、`pinned://` はピン留めの解除**（#1755）。分岐は削除の合流点（`handle_delete_selection`）が持ち、タグ一覧の行はファイル実体（Explorer の検索結果と同じ）なので実体を消すのが正しい扱いです。
-- **ルートが 1 件でも混ざれば拒否**します（#1759）。転送に入れた `selection_contains_root` を削除にも置いたもので、順序は「空選択なら黙って戻る → ルート判定 → 対象と FS の解決」。一覧側でこれまで露見しなかったのは疑似ルート一覧のカレント FS が読み取り専用だったから＝**偶然**で、横断集約一覧の行は項目ごとに実 FS を引くのでその偶然が効きません。
-- **1 つでも書き込み不可なら選択全体を拒否**します（移動の `SrcReadOnly` と同じ規則）。「消せる項目だけ消す」にすると、選んだ集合と実際に消えるものがずれます。
-- **恒久削除の可否も選択全体で 1 つに倒します**。恒久削除を保証できない FS（クラウド。サーバー側ごみ箱行き）が 1 件でも混ざれば、選択全体を通常削除にします——利用者が答える確認は 1 つなので、判定も 1 つにします。
-- 出所 FS が複数にまたがる削除は**非可逆**（`Opaque`）として記録します。`PendingDelete::fs` を `None` にして材料そのものを持たせません——`Delete` レコードは Undo（`restore_items`）も Redo（再削除）も単一 FS へ投げる形なので、代表 1 つを載せると別 FS のパスをその FS へ投げることになります。記録自体は残すので、直後の `Z` が一つ前の無関係な操作を取り消すことはありません。
+The background sort does not update the model's sort state until it completes, so the ascending / descending toggle decision is based on **the last requested value held by the view, not the model** (`SortRequest.requested`). Neglecting this, a re-click before completion does not switch the direction correctly. The requested value is recorded by the view itself at the time of the press in the header, and by `request_sort` with `note_requested_sort()` in a command. The checks of the menu / palette also read the same requested value (`current_sort()`). The basis is reset by `set_model()` (a new list). When the result of a background sort is discarded because the tab was deactivated, it is also reset by `forget_requested_sort()`, and the checks and the toggle basis return to the model's actual order.
 
-**「開く」（実行・外部オープン・リンク解決）は横断集約一覧でも項目ごとに解きます**（#1318）。`FileExecuteController::open_target` が同じ `is_cross_fs_listing` を見て、行のロケーションから FS と FS 境界パスを対で引きます。ここを解かないと、タグの一覧に並んだクラウドのファイルがダブルクリックで開けません——ペインの現在 FS（読み取り専用の疑似 FS）にはシェル実行も Web オープンの能力も無いためです。
+Every route **remaps the selection, checks, focus and anchor by stable ID** and keeps the scroll offset (`reorder_with_selection`). Columns that are not sort targets (Location, Status, Zone, Tags) issue no request even if their header is clicked.
 
-#### スプリングローディング（#590 / #902）
+The cleanup of `reorder_with_selection` runs **only when the display order actually changed**. Folding up an inline rename (#899) being edited is included there, so a call that changed not a single position (a natural-order switch where the setting had the same value, the reflection of a calculated folder size whose position does not change) never discards a rename in progress.
 
-ドラッグしたままフォルダー上に 700ms 留まると、ドロップせずにその中へ入れます。対象はモードで排他に決まり、ツリー（#590）は**折り畳み中のノードを展開**、List / Grid（#902）は**そのフォルダーへ画面遷移**します。判定は `dnd.rs` の純関数 `spring_target_for(mode, armed, index, roles)` に一本化されていて、ヒットテストの結果を渡すだけの薄いラッパがビュー側にあります。
+### Reflection of calculated folder sizes (#1426)
 
-- 候補が変わるたびタイマーを張り直し、フォルダーから外れたら `KillTimer` します。自動スクロール中もカーソル直下へ候補を追従させます。
-- リストは `..` も遷移対象です。含めないとスプリングで潜る一方になり、ドラッグを中止せずに戻る手段がなくなります（ツリーは親ノードが見えているのでこの穴がありません）。
-- 展開したノードの自動クローズは行いません。
-- **遷移の発火後は、遷移先の一覧が届く（`set_model`）まで再武装しません。** 遷移は列挙ジョブなので非同期で、このガードが無いと遷移前の古い一覧の上で連続発火します。ビューから離脱（`ILVM_DRAG_LEAVE`）したときも再武装を戻します。
-- 疑似ルートの合成リスティング（`cloud://` / `pinned://` / `onedrive-root://` / `sharepoint-*`）と検索結果では遷移しません。前者は未ログインサービスのログイン確認（モーダル）へ落ちる経路があり、ドラッグ中にモーダルを出すと操作が詰まります。判定は活性化（ダブルクリック / Enter）と共有の `synthetic_listing()` です。
-- 滞留の尺（700ms）は `constants::drag::SPRING_DELAY_MS` 1 か所に置き、タブバーの自動切替（#1498, [tab_control.md](tab_control.md) 8.8）と共有します。どちらも「ドラッグしたまま滞留したら移動先を差し替える」同じ操作なので、尺が場所ごとに違うと同じ手つきで結果が変わります。
-- 遷移では**アクティブペインを切り替えません**。選択由来ソースのドラッグ（#597 の仮想ドラッグ・手動内部 D&D）はドロップ時にアクティブペインの選択をソースとして読むためです。同じ理由で、遷移の直前に `FileOperationController::freeze_drag_source` がソース一式（対象・ソース FS・ルート含有・Undo 戻し先）を凍結し、`drop_effect_at` / `handle_internal_drop` はそちらを優先して読みます。凍結はドラッグ開始時に必ず捨てるのでドラッグ境界を跨ぎません。`CF_HDROP` 由来のドラッグ（ローカル・外部）はドラッグ開始時点でソースが確定しているため凍結を読みません。
+When the folder size calculation (#39) finishes, the result goes to both the display (the cell text of the Size column) and the **comparison key** (`apply_measured_sizes()`). If sorting by the Size column, it re-sorts on the spot, and the measured folder moves to the position of its real size. Folders not measured are still treated as 0 bytes.
 
-### シェルコンテキストメニュー（#797）
+- The re-sort is done inside `FileItemModel`, and the invariant that `order` is sorted is recovered at the same time as the reflection (if only the keys were rewritten, the binary search of the next watcher diff would insert at a wrong position).
+- At every reflection, the tab's `sort_generation` is advanced, making a background sort in flight (sorting with the keys from before the calculation) a generation mismatch. The request itself is not discarded, and `handle_sort_done` re-applies it synchronously.
+- The resolution layer is re-seeded only when the display order **actually** changed (the same cleanup as `apply_sort_sync`). Even while sorting by the Size column, it is quite normal for the measured row to stay at the same position (measuring the folder at the end in ascending order, or when there is only 1 target), so the decision is made not by the fact of re-sorting but by the difference in the result.
 
-ローカル（SMB/UNC 含む）選択項目に対し、シェルの `IContextMenu`（「プログラムから開く」「送る」・7-Zip / Git 等のシェル拡張）を取得して独自ポップアップへ合成します。シェル項目のコマンド ID は `0x8000..=0xFFFF` に割り当て、独自 `IDM_*`（すべて `< 0x8000`）と衝突させません（`menu_ids_stay_below_shell_band` テストが全 ID を検査, #1015）。「送る」等のサブメニュー遅延生成には `WM_INITMENUPOPUP` / `WM_DRAWITEM` / `WM_MEASUREITEM` / `WM_MENUCHAR` の `IContextMenu2/3` への転送が要るため、アクティブなメニューを `WindowState` に保持してメインウィンドウの WndProc から転送します。クラウド／アーカイブ／疑似 FS は非ローカルのため対象外です。
+### Sorting the metadata columns (#1385)
 
-**この「その他」サブメニューだけは標準メニュー（`TrackPopupMenu`）で開きます**（#853）。上記の転送が要るメッセージはメニューモーダルループが配るもので、自前ポップアップ（[popup_menu.md](popup_menu.md)）では供給できないためです。Windows 11 自身も「その他のオプションを表示」で従来メニューへ落とします。
+The display of the metadata columns resolves only the visible range, so off-screen rows have no values. Therefore sorting
+has a separate route. **Only when the sort specification (primary or secondary key) includes a metadata role (`SortRole::Metadata`)**,
+it reads all the unscanned files of the displayed folder with `MetadataScanJob` (Concurrent lane) and distributes them
+to both the comparison key (`SortKey.metadata`) and the cell display **once, at completion**
+(`MetadataSortController`). The reason for not distributing in small portions along the way is to avoid the list continuing to be reordered during the scan.
 
-### 右クリックの分岐
+- **Items without a value are placed at the end in both ascending and descending order** (this is intentionally different from "no value goes first" of the Created column.
+  Most rows of a metadata column are empty, so putting empties first would push the target rows off the screen). The reversal of direction applies only to the comparison between rows that both have values. Rows without values are ordered
+  among themselves by the name tie-break (the primary key's direction). **The presence of a value is judged per field being sorted**
+  — an MP3 that has only a title is without a value when sorting by date taken (`MetadataSortValues::has`).
+- Comparison of values: date taken and page count are numeric, image size is the pixel count (width if equal), and title, album and
+  artist (multiple values joined with `"; "`) are **in case-insensitive code order** (the natural order and
+  matching rules of the name column are not applied). The lowercased comparison string is made only once, at the time the value is put in
+  (`MetadataSortValues`).
+- The comparison key distinguishes "unscanned" from "scanned with no value". Non-files (folders, `..`) are
+  scanned from the start. A row rebuilt by a watcher diff returns to unscanned and is not ordered by the old value.
+- There are 4 entry points that start a scan: `request_sort` (all routes, including header clicks and `Ctrl`+click),
+  the group setting (`set_group_role`. Menu, command), the completion of an enumeration (a folder whose saved sort specification or group criterion
+  is metadata. Not started on the intermediate batches of streaming), and after a batch of watcher diffs. A second one is not thrown to a tab
+  that has a scan in flight, and the remaining unscanned portion is picked up again at completion. At the same entry points, if neither sort nor grouping
+  includes metadata any more, the scan in flight is canceled (so as not to keep reading a large folder on a NAS
+  when going back from a mistakenly pressed date taken to name. While grouping is metadata, it is not canceled even if the sort is returned).
+- The switching of natural order (#1357) rebuilds only the name-derived comparison keys and carries over the scanned metadata and the calculated
+  folder sizes.
+- The scan target is all items regardless of the quick filter (because the sort order is decided over the whole model independent of the filter).
+- On the routes that replace the list's model (enumeration completion, the first streaming batch) and the route that closes a tab,
+  the scan in flight is canceled. The stable IDs in the result belong to the model at the time of submission, and in the new model they
+  point at different items. The results of items whose modified time or path changed during the scan (update, rename) are also discarded, and they are
+  re-read, still unscanned. A rename keeps both the stable ID and the modified time, so it can be told apart only by the path.
+- The cleanup of the reflection is the same as for the calculated folder size (#1426) (the model re-sorts itself and
+  advances the tab's `sort_generation`).
+- Metadata can also be a grouping criterion (#2570. `group-by-date-taken` / `-dimensions` / `-title` /
+  `-artist` / `-album` / `-pages`). The buckets are as follows.
+  - Date taken: the same date buckets as the modified date.
+  - Artist, album: one group per value. Case-insensitive, and the heading is the smallest of the members' original spellings
+    (independent of the order). Multiple artists are treated as a single value joined with `"; "`, so
+    "A; B" is a separate group from "A".
+  - Title: the initial letter (same as the name grouping).
+  - Image size: bands of pixel count (up to VGA / up to Full HD / up to 4K / over 4K. The upper-limit pixel count is included).
+  - Page count: 1 / 2–10 / 11–100 / 101 or more (0 pages is no value).
+  - Folders: a dedicated group, at the **front** in both ascending and descending order (aligned with the directories-first of the sort).
+  - No value: the group at the **end** in both ascending and descending order. The presence of a value is judged per field.
+  The scan occurs when the sort or grouping specification has metadata, and the groups are rebuilt at completion.
+  During the scan, all files are gathered in "no value".
 
-`WM_CONTEXTMENU` は親へ上がり、`MainWindowActions::prepare_context_menu` が場所を決めます。分岐は 2 段で、**どちらも `WM_CONTEXTMENU` が運んだ点で決めます**（実カーソルではありません, #1753）。まず `point_in_header()` が真なら「表示する列」メニューを出して終わり（#836）。そうでなければ `index_at_point()` で行の有無を見て、項目向けとフォルダー向け（新規作成・貼り付け）を切り替えます（#884）。
+**Do not make Cloud Files placeholders get fetched.** Property handlers read the file body,
+so items whose attributes have `RECALL_ON_DATA_ACCESS` or `OFFLINE` set are opened with `GPS_FASTPROPERTIESONLY`
+(`infrastructure::item_metadata::store_flags_for`). Both the resolution of the visible range and the full scan pass through this one
+function.
 
-| 出どころ | `lparam` | 列ヘッダー判定 | 対象の行 | 位置 |
+### Restoration from the persistent cache (#1415)
+
+The result of the folder size calculation is recorded in `FolderSizeCache` (`application/folder_size_cache.rs`, shared by all windows), and, if there is a change, written to `folder_sizes.toml` along with saving the settings (`save_config`). At the confirmation of the list (`apply_items_to_pane_with_memory` of the active tab, and `handle_list_dir_complete` of a hidden tab; both right after `set_model`), `FolderSizeController::apply_cached_sizes` looks up the cache for each folder row and applies `apply_cached_cell_text()` and `apply_measured_sizes()` to the rows that hit. It is not applied to the first streaming batch (because it is rebuilt at confirmation).
+
+- The value of `cell_overrides` is `CellOverride { text, stale }`, and a cell derived from the cache (`stale`) is drawn faintly, with its text color brought close to the background. `≈` is also added to the string — in high contrast the color difference disappears, so it is distinguished by shape too. A value measured on the spot (`apply_resolved_cell_text()`) overwrites it with `stale: false`.
+- The key is the canonical URL of `canonical_url_of`, and the matching is `location_match_key` (#2302). If both the folder's own `last_modified` at save time and the row's value exist and disagree, that entry is discarded and not displayed. However, on a local NTFS, even if something is written into a child folder, the child's modified time that appears in the parent's enumeration (`FindFirstFileW`) does not move (a new value is returned only when it is stat'ed directly. Measured), so this matching is almost ineffective.
+- The local watch (`apply_fs_events`), at the time the events are taken out, invalidates **the watch target**, its ancestors, and what lies under the child the event points at (the event's name is relative to the watch target, so even on the route that falls back to a full re-enumeration because it disagrees with the displayed folder, the watch target is used as the base). The watch is non-recursive, so a write to a grandchild or below does not arrive even as a change of the child folder (measured). On the premise that there are changes that cannot be detected, the display is always distinguished as "the value at the time of calculation".
+
+### Natural-order sort (#1357)
+
+Name comparison is done **with serial numbers as numbers**, ordering as `img1 / img2 / img10` (default ON. It matches the fact that Explorer defaults to natural order by `StrCmpLogicalW`). The setting is `[sort] natural` (see [configuration.md](../operations/configuration.md)), switched from "View › File list" in the settings dialog. Turning it off returns to the plain lexicographic order `img1 / img10 / img2`.
+
+The rules are held by [`application::name_sort`](../../../../src/application/name_sort.rs).
+
+| Case | Order |
+| --- | --- |
+| Digit runs against each other | Compared as numbers (`2 < 10`) |
+| Equal numeric values | The one with more leading zeros first (`001 < 01 < 1`) |
+| A digit run against a non-digit | Compared as if digits occupy the ordinal band `'0'..='9'` (`a! < a1 < ab`) |
+| Upper / lower case | Not distinguished, as before |
+| Full-width digits, kanji numerals | Not treated as digits (ordinary characters) |
+
+`StrCmpLogicalW` is not called at every comparison. Sorting 1 million items is a comparison on the order of 20 million, and it would lose the entire cost that #540 cut with precomputed keys. Instead, a **collation key whose byte-sequence lexicographic order matches the natural order** is built only once per item (`SortKey.name_natural`), and the comparison itself is kept equivalent to `memcmp`. That it matches the real API for names that differ only in digit runs is guaranteed by a test that uses `StrCmpLogicalW` as the reference implementation.
+
+**The order of the non-digit parts does not match Explorer.** `StrCmpLogicalW` compares non-digits with Windows linguistic collation (`file1 < file-1`, full-width `U+FF11 U+FF10 < a`), whereas NextFiler's name comparison is in code point order both before and after #1357. What #1357 changes is only the treatment of digit runs, and matching this would be a separate matter, introducing all-locale collation.
+
+The enabled / disabled state is held in **one flag per process**. If the enumeration worker's `sort_in_display_order` and the UI thread's model construction received the flag separately, then when they disagreed, the premise of the binary search of diff insertion (`order` being sorted by the current comparison function) would be silently broken. Each model keeps **the mode at the time of construction**, so the reflection of a setting change is done explicitly with `set_natural_sort()` (which affects both the list and the tree). Whether to reflect is decided not by the flag but by the difference from **the already-reflected value per window** (the settings OK is distributed to all windows, so comparing with the flag would make the 2nd and later windows not reflect after the 1st window has set it. #2384). When off, no collation key is built, so both the order and the memory amount of keys match exactly those before #1357.
+
+### Quick filter (#642)
+
+`set_filter(query)` hides non-matching rows. Unlike sorting, items are "hidden", so the selection cannot be kept by remapping the display index alone. During filtering, "the full selection as if there were no filter" is kept in `filter_sel_backup` by stable ID, and restored to all items on clearing. The backup is updated with the union of "the part of the previous backup that is currently invisible" + "the current visible selection", so keeping the hidden selection, a new selection during filtering, and deselecting visible items are all compatible.
+
+**The held filter (#1347) takes folders out of the matching and always shows them** (#2229, `set_held_filter`). The hold spans folder moves, so if folders were invisible one could not descend into them, and the path for choosing them would also be lost. The quick filter being typed (`set_filter`) narrows folders too, as before.
+
+`filter_active()` and `total_item_count()` (the total count ignoring the filter, excluding `..`) are used for the "N / M" display of the status bar. `filter_active()` is also read for deciding whether to make "Up" two-stage (#1442, the setting `[filter] clear_on_go_up`) — it is decided by **whether rows are hidden**, so the state where only `/` was pressed and the matching word is empty is out of scope. The placeholder for 0 filter results is derived on the view side from the model's `is_filtered()`, not from a notification from a controller.
+
+`set_filter` interprets the same token grammar as search (`*.jpg size:>1MB type:file after:… before:… attr:hidden`) with `application::item_condition::ItemCondition` (#1356). The name part (the words left in the tokens) is handled by `NameMatcher` (the 3-stage discrimination of `m/…/` regular expressions, `*` / `?` masks and substring match, #1444), and `type:` / `after:` / `before:` / `size:` / `attr:` are evaluated through `SearchMatcher`. `content:` / `empty:` / `tag:` are dropped because they cannot be read in the redraw of the list (they need reading the content, recursive scanning, or reference to the assignment table). `in:` / `exclude:` (#1400) are also dropped (`parse_inner`, shared by `ItemCondition::parse_for_listing` and `parse`, empties `query.roots` and `query.exclude`). If no condition remains as a result of dropping, it is treated as unfiltered. Metadata conditions (`width:` / `taken:` / `artist:` and so on, #2572) are not dropped (`ItemCondition::parse_for_listing`) and are evaluated with the scanned values (`SortKey.metadata`) carried on the comparison key. The values are not filled outside the screen by the resolution of the visible range, so while a filter reads metadata, `MetadataSortController::ensure_metadata_scan` starts a full scan (the same scan as sort and grouping. The entry points are the 4 places of filter change in `OmnibarController`) and hides unscanned and no-value items. `set_item_metadata` at scan completion rebuilds the visible view and shows the matching items, and the 0 items during the wait is distinguished from "no match" by the placeholder "Reading metadata…" (`FilterAwaitingMetadata`). The matcher is built **only once** per rebuild (`set_filter` / a batch of `append_items`) and is not rebuilt per item.
+
+### Where a double-click goes (#1506)
+
+A double-click in List / Grid **splits into 2 by the result of the hit test**. The branching is in one place, `input::dblclick_action`, and the sending side does not look at other states of `ViewState`.
+
+| Where pressed | Modifier keys | Action |
+| --- | --- | --- |
+| On a row | None, or a combination with no assignment | Sends `ILVN_ITEM_ACTIVATED` (enter / execute the focus row) |
+| On a row | A combination assigned in `[navigation.double_click]` (#1737) | `select_single` that row, then executes the assigned command (no notification is sent) |
+| The margin of the list | Not looked at | Sends `ILVN_BLANK_DBLCLK` (if the setting `[navigation] blank_double_click_go_up` is on, "Up". Default off = does nothing) |
+| The column header band | Not looked at | Not sent. For a sortable column, `header_click_to_pending_sort` handles it first (`ILVN_HEADER_CLICK`) |
+| The group heading band | Not looked at | Not sent. Collapse / expand handles it first (`ILVN_GROUP_CHANGED`) |
+
+- The decision of "margin" is delegated to `Layouter::hit_test`, so it is **the same extent** as the starting point of [rectangle selection](#rectangle-rubber-band-selection-838) and the selection clear by a margin click. The remainder to the right of the column width in the details display is included here too.
+- **Only the column header band is explicitly excluded.** `hit_test` returns `None` for the header band as well, and `header_click_to_pending_sort` returns `false` and lets through for columns that do not support sorting (the Location column #653, the Status column #1105) and to the right of the last column, so unless excluded, merely double-clicking the empty part of the header would jump to the parent folder.
+- What the parent calls is, unlike the activation of the `..` row, **`navigate_go_up`, which looks at the filter** ([commands.md](../operations/commands.md) (the "Go to the parent directory" section)). This is because a margin is not a target chosen by looking at it, and if `[filter] clear_on_go_up` is on, the 1st press during narrowing is spent on clearing.
+- Before #1506, a double-click in List / Grid sent `ILVN_ITEM_ACTIVATED` regardless of the hit test. That no harm came from the margin is because the preceding `WM_LBUTTONDOWN` had cleared the focus row with `on_empty_click`, and it was just a miss on the parent side.
+- **The command by modifier key on a row (#1737) is triggered only when one or more of Ctrl/Shift/Alt are held and there is an exact-match assignment in `binding::double_click_command`.** With no modifiers, the table is not consulted. The target is the state in which the selection and checks that Ctrl/Shift rewrote on the 1st press's `WM_LBUTTONDOWN` (#600) have been returned to the state saved just before the press (`pre_modifier_click`), and the double-clicked row is solely highlighted. If that row was checked before the click, the target is the check set; if it was outside the checks, the checks are cleared and that one row is the target (the target always includes the row pointed at). Execution is shared with `gesture::run_command` (Posts `WM_COMMAND` to the root). For details, see [configuration spec 1.17](../operations/configuration.md) (the "1.17 Default navigation behavior (navigation)" section).
+
+### Inline rename (#899 / #1050)
+
+`begin_inline_rename(index)` (for the tree, `begin_inline_rename_node(node)`) overlays an `EDIT` on the rectangle of the name cell and moves the focus with the basename excluding the extension selected. If it cannot start, it returns `false`, and the caller falls back to the conventional rename dialog. On commit it sends `ILVN_RENAME_COMMIT`, and the parent takes `(display index, new name)` with `take_pending_rename()` and passes it to the existing rename job route (including Undo registration). It does not send for no change, empty input, or `Esc`.
+
+The tree returns not a display index but a **stable node handle** (`take_pending_rename_node()`), because the display order moves by diff application and lazy loading during editing. **Deciding whether a node may be renamed is the caller's responsibility**; the view knows neither the FS nor the section configuration.
+
+Operations in which the display index being edited may point at a different item — `set_model` / `apply_diff` / sort / filter / display mode switch / `apply_theme` — all fold up the edit first.
+
+### Drag & drop
+
+| Direction | Implementation | Notes |
+| --- | --- | --- |
+| Between views (list ⇄ tree, between panes) | `item_list_view/dnd.rs` (#587) | Decides `DropEffectKind` by modifier keys and hands over `PendingDrop` (destination, kind of operation) with `take_pending_drop()` |
+| NextFiler → outside (local) | `drag_source.rs` (#589 / #590) | Passes a shell `IDataObject` to `SHDoDragDrop`. The OS standard drag image appears |
+| NextFiler → outside (cloud / archive) | `virtual_data_object.rs` (#597 / #1521) | Lazy rendering. Supplies via `open_read` at the moment the drop target requests it. **The list of items to hand over (the recursive enumeration underneath, for a folder) is also prepared on a background thread**, and the drop target's thread that requested the descriptor waits for it (the UI thread is not stopped by the start of the drag) |
+| Outside → NextFiler | `external_drop_target.rs` (#588 / #1730) | Registered with `RegisterDragDrop` to each view and the **tab bar**. Merges into the same `evaluate_drop` → `submit_transfer` as internal D&D |
+
+`DropEffectKind::Default` (no modifiers) is finalized by the parent after resolving the destination as "move if the same volume, copy if a different volume". `Ctrl+Shift` (`Link`) is limited to local destinations. During a drag, auto-scroll by hovering at the view edge (80ms interval) works (#590).
+
+For a drop arriving by OLE (`external_drop_target.rs`), the effect decided above is narrowed by **the effects the drag source allows** (the input `*pdweffect` of `DragEnter`/`DragOver`/`Drop` = `dwOKEffects`) (#2447, `constrain_effect`). If the effect explicitly specified with a modifier key is not allowed, it is rejected; if the default with no modifiers is not allowed, it falls to the first allowed effect in the order copy → move → shortcut (not if the default itself is rejected). The right-drag menu also grays out the items that are not allowed. For "allowed", in addition to the effect's own bit, **the bit that conveys acceptance** is also needed — to avoid having the source deleted even for a move, acceptance is conveyed with `COPY` (#588), so a move is not made from a drag source that does not allow `COPY` (`MOVE` only, `MOVE|LINK`). In this way the return of a submitted drop always falls within the permission, and it never happens that "it was submitted yet `NONE` (not accepted) is returned". The same applies to a drag originating from our own instance as long as it goes through OLE, and a source that cannot be moved (the root of a synced folder) is started allowing only copy and link (`FileOperationController::drag_start_plan`).
+
+Even for a local selection, when a shell `IDataObject` cannot be made (items with different parent folders are mixed — selecting multiple pins with separate parents in `pinned://`, selecting synced folders with different parents in `sync://`, and so on), OLE is not started and **it is routed to manual internal D&D** (before #2447, the drag simply ended with nothing happening). It is limited to left drag — right drag (#590) has no manual route, so nothing starts as before. The manual route uses the selection at drop time as the source, and the same gatekeepers as the OLE route (`drop_effect_at` / `handle_internal_drop`: the root, a synced folder being unmovable, and so on) apply.
+
+**Right-button drag (#590) and the mouse gesture (#1436) are mutually exclusive.** If the press position is a row that is a drag candidate, the default (`[mouse_gestures] on_items = "drag"`) enters `dnd::DndState::rdrag` as before and prioritizes right drag. With `on_items = "gesture"`, a press on a row is also routed to the tracking of `item_list_view/gesture.rs`, and in exchange a right drag from on a row can no longer be done. A press in a margin has never had a drag candidate, so as long as the gesture is enabled it is always this one. The branching point is the single place `WM_RBUTTONDOWN` (`gesture::enabled()` / `gesture::on_items()`), and the merge into the normal right click when released below the threshold (`open_context_menu_at_press`) is shared by both. For details, see [configuration spec 1.34](../operations/configuration.md) (the "1.34 Mouse gestures (mouse_gestures)" section).
+
+#### How the destination is pointed at (`DropDestination`, #1730)
+
+The destination is one of "a point on a view", "a pane's tab", or "a bookmark of the folder bar", and `FileOperationController::resolve_drop_target` resolves it into `ResolvedDrop` (a transfer `Transfer(target_dir, dest_fs)` / a reorder within the Pinned section `PinnedReorder`, #1899 / an assignment to a tag node of the tree `TagAssign`, #1770). It is looked up from 4 places, `drop_effect_at` / `handle_internal_drop` / `external_drop_effect_at` / `handle_external_drop`, and **both the permission cursor and the submission always pass through here** (if the destination were derived separately, either the transfer would run with a prohibited cursor, or nothing would respond after permission was given). The description beside the cursor during a drag ("Move to dstA", "Add tag "X"", "Reorder here", #2745) also has the kind of wording drawn from here by `drop_label_at` (for how the destination name is drawn and the conditions under which it appears, see the drop description section of [folder_bar.md](folder_bar.md#7-drop-1431)).
+
+- **A point on a view** … `folder_index_at(x, y)` (list) / `node_at(x, y)` (tree). Both a file row and a margin are "a drop to the current directory" = `None`
+- **A tab** … the location that tab has open. A tab has neither an HWND nor coordinates (it is merely a rectangle inside the band), so the way of pointing at a destination itself has been widened. The FS is also taken from **that tab's** `navigator` — a background tab may have a different FS open, and substituting the active tab's FS (`Pane::get_current_fs`) would write to a different place
+- **A bookmark** (#1431) … a button of the folder bar. `DropDestination::RegisteredFolder { index, generation }` is a pair of the bookmark's index and the generation of the bookmarks that counted it, and `resolve_registered_folder_drop_target` verifies the generation with `FolderBarController::resolve`. **A generation mismatch (the list changed during the drag), out of range, and a synthetic view (`is_synthetic_view`) are not made a destination** (to prevent the same index, shifted by a deletion, from being submitted while still pointing at a different folder). The FS is resolved with the active pane's navigator. The receiver is `DropSurface::FolderBar`. For details, see [folder_bar.md](folder_bar.md#7-drop-1431)
+
+What the tab side explicitly rejects is **only synthetic views with no real entity (`search://` / `tag://{id}`)** (`VirtualPath::is_synthetic_view`). Read-only destinations (nested archives, and archives other than ZIP; a ZIP of a physical archive is writable) and the synthetic listings of pseudo roots (`drives://` / `cloud://` / `pinned://` / `tag://` / `onedrive-root://` / `home://` …) all have an FS without `as_writable()`, and `evaluate_drop` rejects them with `DestReadOnly`. Only for search results, `SearchFileSystem` **delegates `as_writable()` to the base FS**, so it answers "writable", and the destination path becomes a `search://…` that has no real entity (the same reason as rejecting a drop in the margin of a list). Tag aggregation has no capability, so it would also be stopped by `DestReadOnly`, but to avoid splitting the decision into 2 systems it is rejected first by the same predicate. Only the **tag node** of the tree (`tag://{id}`) becomes a destination despite having no real entity — not as a transfer, but as the assignment of that tag (`ResolvedDrop::TagAssign`, #1770). For details, see [treeview.md](treeview.md#dropping-onto-a-tag-node-assigns-the-tag-1770) and [tags.md](tags.md#drag-and-drop-onto-a-tag-node-in-the-tree-1770).
+
+The permission decision (cursor display, `drop_effect_at`) and the actual submission (`handle_internal_drop`) look at **the same source resolution** (#1252). The derivation is unified into `selection_transfer_sources`, which lowers the selection to **`(FS boundary path, display name, source FS)` per item** (`TransferSource`). If only one of them looked at a different FS, either the move would run with a prohibited cursor, or nothing would respond after a permission cursor was shown.
+
+- **Ordinary list and tree** … one FS for all items (for the tree, drawn from the node's path #1545). Same as before.
+- **Cross-aggregating lists** (`pinned://` / `tag://{id}`) … resolved per item with `VirtualPath::from_string` → `Navigator::resolve_fs` → `fs_boundary_path()` (#1644 / #1318). Both pins and tags point at entities in different places, so one selection can span local and cloud. **If even one item's FS cannot be resolved, the whole selection is rejected** (if only the resolvable portion were carried, only part of what was chosen would be silently transferred). The decision is in the single place `is_cross_fs_listing`. The notice of rejection is also in a single place (`notify_source_resolve_failure`, #2115), and returns the number of rows that could not be resolved and the name of the first row in a modal — transfer, link creation, transfer to a bookmark, delete and compress pass through the same outlet, and for D&D alone the permission cursor shows it, so nothing is shown on submission. Note that **hierarchy-preserving copy / move (#1645) and flatten copy / flatten move (#1479) fall back to plain copy / move here** — the location in tag aggregation is absolute, and neither recreating it under the destination nor folding it into the head of the name has any meaning. The decision is the declaration that `placement_segments` / `flatten_name` drop a location that has `RelativeLocation::root`, and **it does not rely on "it drops because `C:` cannot be a folder name"** (#1772. Once a head that cannot be split back is moved into the root, the rest passes as a real name).
+- **Search results** (`search://`) … a synthetic list, but it does **not** resolve per item. A search is "the result of recursively scanning one base FS", so the items' FS is always that one base — the form in which the pane's `SearchFileSystem` delegates to the base is correct. If re-derived from the item path, it **mistakes an FS that cannot be known without looking at the base point** (the row of a search based at the Recycle Bin #1586 is a local physical path `C:\$Recycle.Bin\…\$R…`, but the base is `ShellFileSystem`, and `from_string` does not interpret an archive-based `archive.zip\inner` as an archive).
+- **Shell lists** (`VirtualPath::Shell` such as `shell:Desktop`. The Recycle Bin is excluded) … the pane's FS is `ShellFileSystem`, which has no read/write capability, but the row's `FileItem.path` is `SIGDN_DESKTOPABSOLUTEPARSING` = the absolute path in the real file system. So for each row the **local FS is made the source** (`shell_listing_sources`, #2408). If carried with the pane's FS as is, there is no `open_read`, so reading fails and only an empty folder is left at the destination. If even one row has a parsing name that is not a real path (`::{GUID}`), the whole selection is rejected, as with cross-aggregating lists. The notice of rejection is also from the same outlet, giving the number of rows and the first name. As a result, deletion and link creation from `shell:Desktop` also hold against the real entity. The enabled-ness decision of commands is aligned with this, making move and delete enabled even if the current FS is not writable. The material is `CommandContext::rows_resolve_own_fs`, handled the same as cross-aggregating lists. Rename and the like are left grayed out. The sources of external D&D and the OS clipboard (`drag_source_local_paths`) are also carried as `CF_HDROP` of real paths, and no virtual stream is made from `ShellFileSystem`.
+- **Recycle Bin** (the Recycle Bin itself, and a search based at the Recycle Bin) … a row's `C:\$Recycle.Bin\{SID}\$R…` is the internal representation of a deleted item. It is **not** made the source of copy, move, link creation or D&D (`SourceResolveFailure::RecycleBinItems`, #2408). Re-deriving it with the local FS would copy it with an obfuscated name, and a move would leave the `$I` record behind. To take it out, use "Restore". Deletion has a dedicated route (#1600), so it does not pass here. Also when it is opened by typing `shell:RecycleBinFolder` in the address bar, the current is aligned to the Recycle Bin's parsing name on navigation (#2416, [path_handling.md](../filesystem/path_handling.md) §3.1), so it is handled as the Recycle Bin. Even if a current with another name remains on a route that does not pass through normalization (such as reloading a tab whose enumeration failed), it is refused for the same reason because the rows are the internal representation. It is also not carried to external D&D or `CF_HDROP` of the OS clipboard.
+
+For a selection where FSs are mixed, the gatekeeper (`evaluate_drop`) also evaluates per item. `SrcReadOnly` is returned if **any one** is not writable (a move involves deleting the source, so if an item that cannot be deleted is mixed in, the selection as a whole does not hold), and self/descendant (`IntoSelfOrChild`) and redundant (`Redundant`) are looked at **only for items of the same FS as the destination**. The containment relation between a path of a different FS and the destination path is meaningless, and looking at it would reject a legitimate transfer by an accidental prefix match.
+
+A move from a synthetic list (`pinned://` / `search://`) **has no Undo restore destination** (`selection_src_parent` is `None`). The parent differs per item, so the restore directory cannot be fixed to one, and returning the current (`pinned://`) would make a string pointing nowhere the destination of the restoring transfer. A transfer whose sources span multiple FSs is likewise recorded as irreversible (`Opaque`) — because the source FS of the reverse operation cannot be fixed — by making `PendingTransfer::src_fs` `None` so as not to carry the material itself. The record itself remains, so the `Z` right after never cancels the unrelated operation before it. The restore destination of a move from a Shell list is **the row's physical parent**, not the current's parsing name (#2408). `shell:Desktop` mixes rows of the user's desktop and the public desktop, so it has a restore destination only when the parents all match.
+
+"Move" and "Delete / Delete Permanently" of the menu are enabled for cross-aggregating lists too (`needs_movable_target` / `needs_deletable_target`). This is because the targets can be moved and deleted even if the current FS is read-only, and it is handled the same as when the tree has the focus. Rename, batch rename, duplicate and timestamp are left grayed out, because the execution side has no route that resolves them per item.
+
+**Deletion is also resolved by per-item FS** (#1757). The collection of targets is in the single place `selection_transfer_sources`, the same as copy / move, and `DeleteJob` regroups them by source FS and calls `delete_items` / `delete_items_permanently`. The rules at the entry are as follows.
+
+- **`tag://{id}` deletes the entity, and `pinned://` removes the pin** (#1755). The branch is held by the merge point of deletion (`handle_delete_selection`), and since the rows of a tag list are file entities (the same as Explorer's search results), deleting the entity is the correct handling.
+- **If even one root is mixed in, it is rejected** (#1759). This puts `selection_contains_root`, which was put into transfer, into deletion as well, and the order is "return silently for an empty selection → root decision → resolution of targets and FS". That it had not surfaced on the list side until now was because the current FS of a pseudo-root list was read-only = **by accident**, and the rows of cross-aggregating lists draw the real FS per item, so that accident does not work.
+- **If even one is not writable, the whole selection is rejected** (the same rule as `SrcReadOnly` of a move). If it were "delete only what can be deleted", the set chosen and what actually disappears would diverge.
+- **Whether permanent deletion is allowed is also folded into one for the whole selection.** If even one FS that cannot guarantee permanent deletion (cloud. It goes to the server-side bin) is mixed in, the whole selection becomes a normal deletion — the confirmation the user answers is one, so the decision is also one.
+- A deletion whose source FS spans multiple FSs is recorded as **irreversible** (`Opaque`). By making `PendingDelete::fs` `None` so as not to carry the material itself — a `Delete` record is of a form that throws both Undo (`restore_items`) and Redo (re-delete) at a single FS, so putting one representative on it would throw a path of a different FS at that FS. The record itself remains, so the `Z` right after never cancels the unrelated operation before it.
+
+**"Open" (execute, external open, link resolution) is also resolved per item for cross-aggregating lists** (#1318). `FileExecuteController::open_target` looks at the same `is_cross_fs_listing` and draws the FS and the FS boundary path as a pair from the row's location. If this were not resolved, a cloud file lined up in a tag list could not be opened by double-click — because the pane's current FS (a read-only pseudo FS) has neither the shell-execute nor the Web-open capability.
+
+#### Spring loading (#590 / #902)
+
+If the drag stays on a folder for 700ms, it goes into it without dropping. The target is decided exclusively by mode: the tree (#590) **expands a collapsed node**, and List / Grid (#902) **navigates to that folder**. The decision is unified into the pure function `spring_target_for(mode, armed, index, roles)` in `dnd.rs`, and there is a thin wrapper on the view side that just passes the hit-test result.
+
+- The timer is re-armed each time the candidate changes, and `KillTimer` is called when it leaves the folder. During auto-scroll too, the candidate follows to directly under the cursor.
+- In the list, `..` is also a navigation target. If it were not included, spring loading would only go deeper, and there would be no means to go back without aborting the drag (the tree has no such hole because the parent node is visible).
+- Expanded nodes are not closed automatically.
+- **After a navigation fires, it is not re-armed until the destination's list arrives (`set_model`).** Navigation is an enumeration job and so asynchronous, and without this guard it would fire repeatedly on the old list from before the navigation. The re-arming is also reset when leaving the view (`ILVM_DRAG_LEAVE`).
+- It does not navigate for the synthetic listings of pseudo roots (`cloud://` / `pinned://` / `onedrive-root://` / `sharepoint-*`) or for search results. The former has a route that falls to a sign-in confirmation (modal) for services not signed in, and showing a modal during a drag jams the operation. The decision is `synthetic_listing()`, shared with activation (double-click / Enter).
+- The length of the dwell (700ms) is placed in the single place `constants::drag::SPRING_DELAY_MS` and shared with the tab bar's auto-switch (#1498, [tab_control.md](tab_control.md) 8.8). Both are the same operation of "if you dwell while dragging, swap the destination", so if the length differed by place, the same hand movement would give different results.
+- Navigation **does not switch the active pane**. This is because a drag with a selection-derived source (the virtual drag of #597, manual internal D&D) reads the active pane's selection as the source at drop time. For the same reason, right before the navigation `FileOperationController::freeze_drag_source` freezes the whole source (targets, source FS, root containment, Undo restore destination), and `drop_effect_at` / `handle_internal_drop` read that preferentially. The freeze is always discarded at the start of a drag, so it does not cross a drag boundary. A `CF_HDROP`-derived drag (local, external) has its source fixed at the start of the drag, so it does not read the freeze.
+
+### Shell context menu (#797)
+
+For the selected local (SMB/UNC included) items, the shell's `IContextMenu` ("Open with", "Send to", and shell extensions such as 7-Zip / Git) is obtained and composed into our own popup. The shell items' command IDs are assigned to `0x8000..=0xFFFF` so as not to collide with our own `IDM_*` (all `< 0x8000`) (the `menu_ids_stay_below_shell_band` test checks all IDs, #1015). Lazy creation of submenus such as "Send to" requires forwarding `WM_INITMENUPOPUP` / `WM_DRAWITEM` / `WM_MEASUREITEM` / `WM_MENUCHAR` to `IContextMenu2/3`, so the active menu is held in `WindowState` and forwarded from the main window's WndProc. Cloud / archive / pseudo FSs are non-local and so out of scope.
+
+**Only this "More" submenu is opened with a standard menu (`TrackPopupMenu`)** (#853). The messages that need the forwarding above are distributed by the menu modal loop and cannot be supplied by our own popup ([popup_menu.md](popup_menu.md)). Windows 11 itself also falls to the conventional menu with "Show more options".
+
+### Right-click branching
+
+`WM_CONTEXTMENU` goes up to the parent, and `MainWindowActions::prepare_context_menu` decides the place. The branching has 2 stages, and **both are decided by the point that `WM_CONTEXTMENU` carried** (not the real cursor, #1753). First, if `point_in_header()` is true, the "columns to show" menu is shown and that is the end (#836). Otherwise, the presence of a row is looked at with `index_at_point()`, switching between the item menu and the folder menu (New, Paste) (#884).
+
+| Origin | `lparam` | Column header test | Target row | Position |
 | --- | --- | --- | --- | --- |
-| マウス | 押した点（スクリーン座標） | `point_in_header` | `index_at_point` のヒットテスト。**行の無い余白なら `None` ＝ フォルダー向けメニュー** | 押した点 |
-| キーボード（`Shift+F10`） | `(-1, -1)` | **行わない**（常に一覧のメニュー） | フォーカス行（無ければフォルダー向けメニュー） | 現在のカーソル位置 |
+| Mouse | The pressed point (screen coordinates) | `point_in_header` | The hit test of `index_at_point`. **A margin with no row gives `None` = the folder menu** | The pressed point |
+| Keyboard (`Shift+F10`) | `(-1, -1)` | **Not done** (always the list's menu) | The focus row (the folder menu if none) | The current cursor position |
 
-**マウス由来をフォーカス行で代用できません**——一覧には列挙直後から必ずフォーカス行があり、余白を右クリックしてもそれは動かないため、常に項目向けメニューになって「新規作成」へ辿り着けません。
+**The mouse origin cannot be substituted by the focus row** — the list always has a focus row from right after enumeration, and it does not move even if a margin is right-clicked, so it would always be the item menu and "New" could not be reached.
 
-**キーボード由来を実カーソルで代用できません**（#1753）。押した場所が無いので、カーソルを引くと**打鍵したときにマウスがどこにあったか**でメニューの種類が決まります——ヘッダー帯の上なら列メニュー、一覧の外なら余白メニュー、たまたま行の上ならフォーカス行とは限らないその行のメニュー、という具合です。フォーカス行を対象にするのは実行側とも揃います（選択が空なら `Pane::get_selected_file_items` がフォーカス行 1 件へフォールバックする, #1274）。
+**The keyboard origin cannot be substituted by the real cursor** (#1753). There is no pressed place, so reading the cursor position would make the kind of menu depend on **where the mouse happened to be when the key was struck** — a column menu if over the header band, a margin menu if outside the list, the menu of whatever row is under it (not necessarily the focus row) if it happens to be on a row. Taking the focus row as the target also aligns with the execution side (if the selection is empty, `Pane::get_selected_file_items` falls back to the 1 focus row, #1274).
 
-対象を決めるのはツリーと共有の `context_menu_target`、ヘッダー帯の判定は `context_menu_on_header` の各 1 か所です。規則が同型なので割っていません（[treeview 仕様](treeview.md#右クリックメニュー)）。
+What decides the target is `context_menu_target`, shared with the tree, and the header band decision is `context_menu_on_header`, one place each. The rules are of the same type so they are not split ([treeview spec](treeview.md#right-click-menu)).
 
-**マウスジェスチャ（#1436）が有効なら、`WM_CONTEXTMENU` へ落ちる前に `WM_RBUTTONUP` の側で分かれます。** 1 画も成立せずに離されたときだけ、右ドラッグ保留（#590）が閾値未満で終わったときと同じ `open_context_menu_at_press` を経てここへ合流します（押下点が `lparam` に載るのはそのため）。1 画以上動いて割り当てられたコマンドがあれば `WM_COMMAND` の投函だけで終わり、この節の分岐は通りません。1 画以上動いたのに割り当てが無ければ何も起きず、メニューも出ません。詳細は[設定仕様 1.34](../operations/configuration.md#134-マウスジェスチャmouse_gestures)。
+**If a mouse gesture (#1436) is enabled, it branches on the `WM_RBUTTONUP` side before falling to `WM_CONTEXTMENU`.** Only when released with not a single stroke formed does it merge here through `open_context_menu_at_press`, the same as when a right-drag hold (#590) ends below the threshold (that is why the press point is carried in `lparam`). If it moved by 1 or more strokes and there is an assigned command, it ends with only the posting of `WM_COMMAND`, and the branching of this section is not passed. If it moved by 1 or more strokes but there is no assignment, nothing happens and no menu appears either. For details, see [configuration spec 1.34](../operations/configuration.md) (the "1.34 Mouse gestures (mouse_gestures)" section).
 
-### ドライブ文字としてマウント（#1414）
+### Mounting as a drive letter (#1414)
 
-項目向けメニュー（対象の行がフォルダーで、ローカルの実体を持つとき＝`local_physical_source_ok`。検索結果も含み、ごみ箱・クラウド・アーカイブ・疑似 FS は出ません）と、フォルダー向けメニュー（「ターミナルをここで開く」と同じ `local_ok` の帯。対象はカレントフォルダー）に、サブメニュー「ドライブ文字としてマウント」を出します。中身は**メニューを組んだ時点の空き文字**（`dos_device::free_drive_letters`）を `M:` のように並べたもので、空きが無ければ無効な 1 行だけです。
+In the item menu (when the target row is a folder and has a local entity = `local_physical_source_ok`. Search results are included; the Recycle Bin, cloud, archives and pseudo FSs do not show it) and the folder menu (the band of the same `local_ok` as "Open Terminal Here". The target is the current folder), the submenu "Mount as Drive Letter" is shown. Its content is the **free letters at the time the menu was built** (`dos_device::free_drive_letters`) lined up like `M:`, and if there are no free ones, it is only a single disabled row.
 
-項目 id は動的帯 `MOUNT_LETTER_CMD_FIRST`（0x7440〜、26 枠）ですが、**並び順ではなく文字そのもの**を写します（`A` = 先頭）。対象フォルダーと並べた文字は `PopupRequest` の `data`（`ListMenuData`）で選択の確定まで運び、選ばれたら `AppMessage::MountFolderRequested` を投函して `DriveMountController::mount` に合流します。帯の id は `WM_COMMAND` へ流しません（受信側はフォルダーを知らないため。引き当てられなくても流さない）。空きは実行直前に `dos_device::mount` がもう一度確かめます（メニューを開いている間に他で同じ文字が張られても、上に積み重ねません）。
+The item ids are the dynamic band `MOUNT_LETTER_CMD_FIRST` (0x7440 and up, 26 slots), but it maps **the letter itself, not the order** (`A` = the first). The target folder and the lined-up letters are carried until the selection is confirmed in `PopupRequest`'s `data` (`ListMenuData`), and when selected, `AppMessage::MountFolderRequested` is posted and merges into `DriveMountController::mount`. The band's ids are not passed to `WM_COMMAND` (because the receiving side does not know the folder; not passed even if it cannot be resolved). The free letter is checked once more right before execution by `dos_device::mount` (even if the same letter was assigned elsewhere while the menu was open, it is not stacked on top).
 
-### ユーザーコマンドの掲載（#1440）
+### Listing user commands (#1440)
 
-`[[user_commands]]` の登録に `context_menus = ["item"]` / `["background"]` を書くと、その右クリックメニューの末尾へフラットに並びます（[設定仕様 1.7](../operations/configuration.md#17-ユーザー定義外部コマンドuser_commands)）。書いていない登録は従来どおり `Ctrl+U` のランチャー専用で、既存の設定ファイルの見た目は変わりません。
+If `context_menus = ["item"]` / `["background"]` is written in a `[[user_commands]]` registration, it is lined up flat at the end of that right-click menu ([configuration spec 1.7](../operations/configuration.md) (the "1.7 User-defined external commands (user_commands)" section)). A registration that does not write it is, as before, dedicated to the `Ctrl+U` launcher, and the appearance of an existing settings file does not change.
 
-掲載は**項目向け / フォルダー向けの分岐を抜けた合流点 1 か所**で行います。載せるかどうかを決めるのは「どちらのメニューか」だけなので、2 つの枝へ書くと同じ判断が割れます（#1718 と同型）。項目 id はランチャーと同じ動的帯（`USER_CMD_FIRST`）で、**基準は絞り込んだ後の表示順（slot）**です。絞り込みの前に帯の上限（64 枠）を当てると、条件に合う登録が上限より後ろにあるときに到達できなくなります（#1358 / PR #1923 レビュー P3）。
+The listing is done at **the one merge point after leaving the item / folder branching**. What decides whether to list is only "which menu it is", so writing it into the 2 branches would split the same decision (the same type as #1718). The item ids are the same dynamic band (`USER_CMD_FIRST`) as the launcher's, and **the basis is the display order after narrowing (slot)**. If the band's upper limit (64 slots) is applied before narrowing, a registration that matches the condition becomes unreachable when it is beyond the limit (#1358 / PR #1923 review P3).
 
-**メニューへ並べた登録そのものを、選択が確定するまで持ち回ります。** 帯 id は並びの位置を写しただけなので、選択後に設定を読み直すと、メニューを開いている隙に外部エディターで `config.toml` が並べ替えられた場合に別の登録が起動します。したがってこの帯だけは `WM_COMMAND` へ流さず、`PopupRequest::with_data` で `MenuEntries`（並べた登録そのもの）を閉じた後まで運び、`popup_host::with_state` の選択側で `MenuEntries::entry_for_command_id` へ通して起動します（`WM_COMMAND` は id しか運べないため、受信側では設定を読み直すしかありません）。**「メニューを組んだのと同じ設定を渡す」という呼び出し側の約束事が型で守られる**形です。詳細は[コマンド仕様の「ユーザーコマンド」](../operations/commands.md#ユーザーコマンド)。
+**The registrations themselves that were lined up in the menu are carried until the selection is confirmed.** The band id merely maps the position in the order, so if the settings are re-read after the selection, a different registration would launch when `config.toml` was reordered with an external editor while the menu was open. Therefore only this band is not passed to `WM_COMMAND`; `MenuEntries` (the lined-up registrations themselves) is carried past closing with `PopupRequest::with_data`, and on the selection side of `popup_host::with_state` it is passed to `MenuEntries::entry_for_command_id` to launch (because `WM_COMMAND` can carry only an id, the receiving side would have no choice but to re-read the settings). It is a form in which **the caller's convention of "pass the same settings as when the menu was built" is protected by the type**. For details, see ["User commands" in the command spec](../operations/commands.md) (the "User commands" section).
 
-起動できるか（非ローカル・マクロの値欠け）は掲載時には見ません。ターミナル・ショートカット作成を非掲載で揃えているのは「その場所では構造的に成り立たない」項目だからで、こちらは利用者が明示的にこのメニューへ出すと書いた登録です。出したうえで、実行時に既存のトーストが理由を言います。
+Whether it can be launched (non-local, missing value of a macro) is not looked at at listing time. Terminal and shortcut creation are aligned as not listed because they are items that "structurally do not hold in that place", whereas this is a registration that the user explicitly wrote to show in this menu. After showing it, the existing toast states the reason at execution time.
 
-フォルダーツリーにも同じ規約で `"tree"` スコープがあります（#1735）。掲載・id・スナップショットの扱いはここと同じで、違うのは**マクロの対象がアクティブペインの一覧ではなく押したノードになる**ことだけです（[treeview 仕様](treeview.md#右クリックメニュー)）。
+The folder tree also has a `"tree"` scope by the same convention (#1735). The listing, ids and handling of the snapshot are the same as here, and the only difference is that **the target of macros becomes the node that was pressed, not the active pane's list** ([treeview spec](treeview.md#right-click-menu)).
 
-### プレースホルダーとインフォチップ
+### Placeholders and info tips
 
-- **プレースホルダー（#897）**: 行が 1 件も無いときだけ、Fluent グリフ＋一行メッセージを中央へ描きます。コントローラーが列挙のライフサイクルに応じて `set_placeholder()` で `Loading` / `EmptyFolder` / `NoSearchResults` / `NoNetworkHosts`（シェルの「ネットワーク」が 0 件、#1489）/ `NoDeviceStorage`（`wpd://` のデバイスのルートが 0 件、#2766）/ `Error(要因)` を伝え、フィルター 0 件だけはビューがモデルから導出します。優先順位は「1 件でもあれば描かない → `Loading` → `Error` → フィルター 0 件 → 確定した空」。列挙中に「該当なし」と言い切らず、フィルターで隠しているだけのフォルダーを「空です」と説明しないための順序です。
-- **インフォチップ（#896）**: List / Grid モードで行に 500ms 滞留すると名前・種類・サイズ・更新日時を出し、8 秒で自動的に畳みます。チップは最前面のポップアップで、マウスが動かない限り `WM_MOUSELEAVE` は来ないため、ネイティブツールチップと同じく時間でも閉じます。ツリーモードは対象外です。
-  - **画像・動画のファイルには、名前の上にサムネイルを添えます**（#1435）。対象は拡張子で決め（画像はプレビューと同じ `IMAGE_EXTENSIONS`、動画は `info_tip::VIDEO_EXTENSIONS`）、枠は一辺 256 論理 px（`TIP_THUMB_PX`）で、比率を保って縮小だけします（小さい画像は拡大しません）。サムネイルはビュー側の `TipThumbCache`（安定 ID キー・16 件の LRU）から引き、無ければテキストだけで出して `ILVN_TIP_THUMBNAIL_WANTED` で親へ生成を頼みます。届いたとき同じ項目のチップが出ていれば、同じアンカーで出し直します。生成と振り分けは下の「サムネイル解決」の「インフォチップ」を参照してください。
+- **Placeholder (#897)**: only when there is not a single row, a Fluent glyph + a one-line message is drawn in the center. The controller conveys `Loading` / `EmptyFolder` / `NoSearchResults` / `NoNetworkHosts` (the shell's "Network" has 0 items, #1489) / `NoDeviceStorage` (the root of a `wpd://` device has 0 items, #2766) / `Error(cause)` with `set_placeholder()` according to the lifecycle of the enumeration, and only the filter-0-items is derived by the view from the model. The priority is "if there is even one item, do not draw → `Loading` → `Error` → filter 0 items → confirmed empty". This is the order so as not to declare "no match" during enumeration, and not to explain a folder that is merely hidden by a filter as "empty".
+- **Info tip (#896)**: in List / Grid mode, dwelling on a row for 500ms shows the name, type, size and modified date, and it folds automatically after 8 seconds. The tip is a topmost popup, and `WM_MOUSELEAVE` does not come unless the mouse moves, so like a native tooltip it also closes by time. The tree mode is out of scope.
+  - **For image and video files, a thumbnail is added above the name** (#1435). The target is decided by extension (for images the same `IMAGE_EXTENSIONS` as the preview, for videos `info_tip::VIDEO_EXTENSIONS`), the frame is 256 logical px per side (`TIP_THUMB_PX`), and it only shrinks while keeping the ratio (small images are not enlarged). The thumbnail is drawn from the view-side `TipThumbCache` (keyed by stable ID, 16-item LRU), and if absent, the tip is shown with text only and `ILVN_TIP_THUMBNAIL_WANTED` asks the parent to generate it. If the tip for the same item is showing when it arrives, it is re-shown with the same anchor. For generation and dispatch, see "info tip" in "Thumbnail resolution" above.
 
 ---
 
-## 9. 描画
+## 9. Drawing
 
-- **行の背景**（#675 / #731）: 選択・hover は角丸（半径 2px）のバックプレートを行の左右から 2px 内側へ詰めて描きます。Fluent の `ControlCornerRadius`（4）は行高 40px の WinUI ListView 向けで行高 20px には強すぎ、Explorer 実測の 1px では丸みが消えるため、中間を採っています。配色は選択（フォーカスあり／なし）・選択 hover・非選択 hover をそれぞれ独立のトークンで持ち、リストとツリーでも別系統です。**選択してもテキスト色は変えません**（ハイコントラストのみ `COLOR_HIGHLIGHTTEXT` へ分岐）。
-- **交互行色**（#1430、オプトイン）: `[theme] alternating_rows` を立てると、**奇数行**（2 行目・4 行目…）へ薄い帯を敷きます。**適用は詳細（List）表示だけ**——グリッドはセルが格子に並ぶので「1 行おき」に対応する単位が無く、ツリーは階層をインデントで読ませる場所なので、帯は親子関係と無関係な縞を重ねるだけになります（File Pilot も list / column view に限り grid view を外しています）。先頭行を地のままにするのは、設定を切ったときと一覧の上端を一致させるためです。
-  - **重なりの優先順位**は下から順に「地 → 交互行色の帯 → hover → 選択 → 選択 hover」で、その上にカーソル行のフォーカス枠・選択枠・ラバーバンド（#838）・ドロップ先ハイライト（#587）が載ります。帯は**行の位置を追う地**であって状態表示ではないので、状態のバックプレートは常に帯の上に来ます。帯は角丸もインセットも付けず（バックプレートは 2px 内側の角丸なので、選択行でも左右と角から帯が覗きます）。
-  - **hover のフェード（#682）の始点はその行の地**です。帯を敷いた行では帯の色から hover 色へ補間します。ビュー共通の `Palette.bg` を始点に決め打つと、hover が乗り始めた瞬間にその行の帯が消えて地色へ飛びます。始点は `BackplateColors::fill` の**引数**で受けており、フィールドに残すと行ごとの差し替え忘れを型が教えてくれません。
-  - **帯はクライアント幅いっぱい**に敷きます。列の合計幅で止めると、列が幅に届かないときに縞が画面の途中で切れて縦の継ぎ目が出ます（グループ見出しを全幅で描くのと同じ理由）。**塗る幅・判定する幅・無効化する幅の 3 つとも同じ口から採ります**（`item_extent_rect`。#1933 で 1 本化）——`Layouter::row_rect` の幅は列の合計幅でしかないので、どれか 1 つでもそのままにすると、判定なら列より右だけが更新矩形になったコマで行が飛ばされ、無効化なら塗る幅より狭い矩形しか汚れず、いずれも帯の右側が地のまま残ります。`InvalidateRect` は狭い矩形も空矩形も黙って受けるので、症状はエラーにもパニックにもならず「静かに更新されない」だけになります。行かセルかを決めるのも `item_rect` の 1 か所で、門番 `item_touches`・`item_invalid_rect`・ドロップ先の枠 `draw_drop_highlight`・読み上げ（`accessible` / `uia` の `Element::Row`）はいずれもここを通します（`draw_rows` は詳細・ツリーからしか呼ばれないので `row_rect` を直に読みます）。同じ分岐を書き直すと、一覧の見た目は合っているのに枠や bounding rect だけ別の場所を指す形で食い違い、CI は緑のまま通ります。**広げるのは帯を敷くときだけ**で、オプトインの既定＝オフでは幾何も判定も無効化も #1430 以前のまま——列より右だけが更新矩形になるコマ（他ウィンドウがその部分だけを覆っていて退いた場合など）で、描くものが無いのに全可視行のパス 1・パス 2 を通させないためです。**横方向のウィンドウ拡大はもうこの例ではありません**——#1967 以降、`WM_SIZE` はクライアント全面を無効化します（下の [サイズ変更](#サイズ変更1967)）。グリッドのセルは広げません（セルは隙間なく並ぶので、広げると 1 セルの無効化がその行のセル全部を巻き込みます）。代償は、**帯 ON のときだけ** hover のフェード・選択変更の部分無効化が 1 行ぶん全幅になることです（描き直す行数は `item_touches` が既に全幅で判定しているので増えず、増えるのは塗りの面積だけ）。
-  - 色はテーマの背景から導出し（コンテンツレイヤーへ `SubtleFillColorSecondary` を 1 枚重ねた `ColorTokens::list_alternating_fill`。ライトはわずかに暗く・ダークはわずかに明るく）、`[theme] alternating_row_light` / `_dark` で上書きできます。**hover より弱く**——逆転すると、行を追う補助であるはずの帯が状態表示を覆います（実測の地からの距離は、既定アクセントで hover 31 / 帯 27、ダークは 111 / 39）。`the_stripe_stays_weaker_than_the_hover_fill` がこの大小と実測値を固定しています。**無彩色のアクセントではライトの hover が 30 で、差は 3 しかありません**（帯 `#F0F0F0` と hover `#EFEFEF` が 1 チャンネルあたり 1/255 差＝大小は正しくても実質は同値）。#1430 の時点ではここが 18 で逆転しており、`accent_wash` が無彩色を V=100%＝白へ正規化していた #1430 以前からの穴でした（#1937 で正規化に色味の下限を入れて解消）。**この下限は無彩色に限って効くものではありません**——HSV 彩度（`1 - min / max`）が 60% を割ると、白へ潰れるぶんの色味が明度へ振り替わるので、色味を持つアクセントでも選択・hover の実値は動きます（彩度 17% の `#69797E` は hover が `#FBFEFF` → `#EFF3F4`、彩度 50% の `#8080FF` でも `#F2F2FF` → `#EFEFFC`）。#731 の Explorer 実測との一致が保証されるのは彩度 60% 以上のアクセントです。帯の上の hover まで読ませたいなら、帯を一段弱めるか下限を下げることになります（下げると今度は選択が非アクティブ塗りへ近づきます）。**ハイコントラストでは設定に関わらず敷きません**（[テーマ 2.5.1](theme.md)）。判定は `Theme::alternating_row_fill` の 1 か所で、詳細は[設定 1.24](../operations/configuration.md#124-交互行色alternating_rows)。
-- **インクリメンタルサーチの一致範囲ハイライト**（#1469）: 検索中は、見えている行のうちクエリに該当する行すべての名前の一致箇所の背面を `search_match_fill` で塗ります（ハイコントラストは塗らず下線）。照合器は `set_search_highlight` で渡され、実名上の範囲は `search_highlight.rs` が Bidi 制御文字の可視化と中間省略（上の「名前の切り詰め」）の後の文字列へ写します。詳細は [incremental_search.md](../operations/incremental_search.md#一致箇所のハイライト1469)。
-- **スクロール位置の一致マーカー**（#2294）: 検索中、一覧の右端の幅 4 DIP の帯に、一覧全体での一致行の位置を `search_marker_fill` の目印で描きます。標準スクロールバー自体には描かず、一覧の幅も縮めません。一致 index の集合はキャッシュし（`scroll_markers.rs`）、`WM_PAINT` の描画前に更新します。詳細は [incremental_search.md](../operations/incremental_search.md#スクロール位置の一致マーカー2294)。
-- **ハイコントラスト**（#905）: `Palette.high_contrast` が真のとき、バックプレートの角丸を落とし、未選択行の hover は塗らずに 1px 枠（`hover_stroke`）で示します。ラバーバンド（#838）の矩形も同じ理由で塗りを出さず、アクセント色の 1px 枠だけになります。
-- **hover のフェード**（#682）: hover の出入りは即時ではなく、地と hover 色（選択行なら選択面と選択 hover 面）の間を補間して繋ぎます（入場 167ms / 退場 83ms）。動くのは常に**入場中と退場中の 2 項目だけ**で、その 2 つを部分再描画します（`invalidate_item`）。大量の行を抱えるので、他コントロールのような窓全体の**無効化**は使いません。ハイコントラストとシステムのアニメーション無効設定では 1 コマも回さず即時切替へ戻ります。詳細は[テーマ 5.5](theme.md)。
-  - **描画も同じ範囲へ絞ります**（#1660）。`paint` は `ps.rcPaint` から作った 1 つの矩形へ描画とブリットを揃えるので、2 項目ぶんの `InvalidateRect` で描くのはその周りだけです。スクロールのコマも同じ経路に乗せ、既存画素をずらして露出した帯だけを無効化します（#1661）。下の [再描画のコスト](#再描画のコスト1651) を参照してください。
-- **ラバーバンドの矩形**（#838）: 行の上（ヘッダーと同じクリップの内側）へ、アクセント色を `RUBBER_BAND_FILL_ALPHA`（48/255）で乗せた塗りと不透明の 1px 枠で描きます。GDI の `FillRect` は半透明を扱えないため、単色で埋めたメモリ DC を `AlphaBlend` します。
-- **ソートインジケータ**（#540）: アクティブ列のヘッダー右端へ ▲/▼ を描き、その分（12px）だけテキスト右端を内側へ詰めます。副キーの列（#1462）は ▲/▼ の左に優先順の番号（2・3）をヘッダー文字色で添え、テキスト右端をさらに番号の幅（`SORT_ORDINAL_WIDTH` = 10px）だけ詰めます。主キーも副キーもモデルの実際の指定（`sort_spec()`）から引くので、背景ソートの完了前は見出しが前の並びのままです（並びと見出しを食い違わせないため）。
-- **名前の色の上書き**（#887 / #865）: `ItemRoles.text_color` が `Some` ならその色で名前を描き、`None` なら既定パレット（選択行は `sel_text`）を使います。**`text_color` が効くのは名前だけ**で、サイズ・種類・作成日時の各列とチェックボックス／展開トグルは既定色のままです（行全体を染めると一覧が読みにくく、操作部品の状態も誤って伝わるため）。グリッド表示はラベルが名前そのものなので、そのまま色が乗ります。**更新日時列と作成日時列だけは別のロール**（`ItemRoles.modified_color`, #1416 / `ItemRoles.created_color`, #1438）を持ち、経過時間の帯ごとの色で描きます——名前列と同じ `text_color` に相乗りさせると、拡張子色と経過時間色のどちらかが静かに消えるか、名前と日時が同じ色に染まって「どちらの軸の色か」が読めなくなります。2 つの日時列は**帯の色表を共用しますがロールは別**で、同じ行で更新と作成の帯が違うのは普通（作ってから何度も直したファイル）ですし、設定でも片方だけ有効にできます。どの列がどのロールを使うかは `renderer::cell_text_color` が 1 か所で決めます（描画側に `match` を増やすと、隣の列にも同じ色が出るような漏れが CI を緑のまま通り抜けます）。値を入れるのは `RowDecorator` で、拡張子別の色分け（#865）と偽装ファイル名の警告（#1372）と属性による色分け（#1438）がここへ色を、隠しファイルと切り取り中（#872）が `dimmed` を立てます。**名前列の色の優先順位は 警告 > 属性 > 拡張子グループ**で、3 者は同じ `text_color` を奪い合うため 1 つの装飾器の中で解決します（装飾器を分けて並び順で優先度を表すと、並べ替えた瞬間に警告が静かに消えるため）。属性の色分けだけは**ディレクトリにも付きます**（拡張子は中身の種別を表すのでフォルダーに付けませんが、システムフォルダー・隠しフォルダーは属性そのものに意味があります）。ただし **`readonly` はフォルダーに当てません**——フォルダーのこのビットは「読み取り専用」ではなく「カスタム表示あり（`desktop.ini`）」の印で、実測でユーザープロファイル直下の 62 フォルダー中 13（Desktop / Documents / Downloads ほか）に立っています（[設定 1.8](../operations/configuration.md#18-一覧の色分けfile_colors)）。**属性ごとに色相を分けていない**のは、名前列に既に 6 グループ + 警告の 7 色相が乗っており、実測するとどの既存色からも 40°（`MIN_WARNING_HUE_DISTANCE`）離せる隙間が 1 本しか残っていないためです（最大の隙間は `Video` 32.6° と `Image` 137.6° の間の 105°）。分けたい利用者は規則ごとに色を書けます。`dimmed` は行の状態なので**全列とグリフに一律で効き**、文字を背景へ 50% 寄せてアイコン／サムネイルを半透明のゴーストで描きます。装飾器は**1 つではなく複数並べられる**（`FileItemModel::set_decorators`）ので、色と薄表示は同時に効きます。ハイコントラストでは色分けを行わないため、上書きは常に `None` になります。
-- **双方向制御文字の可視化**（#1987）: 名前に Unicode の Bidi_Control が入っていると `DrawTextW` が並びを反転させ、実体 `photo\u{202E}gnp.exe` が `photoexe.png` と表示されます。警告色（#1372）は「怪しい」と伝えるだけで欺瞞は画面に残るので、**描く直前に** `domain::suspicious_name::display_safe` が制御文字を `<U+202E>` の綴りへ開きます。一覧・ツリー・グリッドの口は `item_list_view::display_name` の 1 つで、詳細表示の名前列（`draw_name_text`）・グリッドのラベル・`cell_text(NAME)` がそこを通ります。**無害化は詰める前**——`fit_name_cached` のキャッシュキーが名前文字列なので、先に開けばキャッシュも省略の判定も 1 か所で済みます。**列幅のオートフィット（#1829）も同じ綴りを測ります**（`effective_cell_text` 経由）。片方だけ開くと、広がったぶん列幅が足りず**末尾の本当の拡張子が `DT_END_ELLIPSIS` に食われます**。グループ見出しも `group_header_text` で開きます（頭文字グループは記号バケットへ落ちるので出ませんが、**種別グループのラベルは拡張子そのもの**で、`a.tx\u{202E}t` のような名前が届きます）。`ItemRoles.name` は書き換えません——インラインリネームの原本・即時フィルターの照合対象・D&D の判定材料を兼ねており、開いた綴りを載せると **F2 で確定した瞬間にファイルが別名になります**。ビューの外の適用範囲と、`text_draw::draw_text` へ一律に仕込まない理由は[設定 1.8](../operations/configuration.md#18-一覧の色分けfile_colors)。
-- **名前の切り詰め**（#1470 / #1554）: **名前列とグリッド表示のラベル**は、幅に収まらないファイル名を**語幹側で中間省略して拡張子を残します**（`長いファイル名….txt`）。幅が狭まった途端に何のファイルか分からなくなるのを避けるためで、他の列・列ヘッダー・グループ見出しは従来どおり `DT_END_ELLIPSIS` の末尾省略です。詰めるのは文字列だけで矩形は動かしません（名前セルもグリッドのラベル枠もインラインリネームの `EDIT` と共有しているため）。規則は `presentation/text_ellipsis` の `fit_with_extension`（幅の実測を注入する Win32 非依存の純関数）にあり、次の場合は末尾省略へ倒れます: **フォルダー**（`v1.2` のようなフォルダー名を拡張子扱いしない）／拡張子が無い（`README` / `.gitignore` / `trailing.`）／`…拡張子` だけで使える幅の**半分を超える**（`monthly-report.2026summary` のような長い拡張子もどきで語幹が消えるのを防ぐ）／語幹を 1 文字も残せない。拡張子の境界は `domain::file_name::split_stem_ext` で、一括リネーム（#43）の「拡張子を残す」と同じ規則です。幅の実測は描画と同じ `DrawTextW` の `DT_CALCRECT`（`text_draw::measure_width`）です——別の API で測ると丸めがずれ、幅ぴったりに組み立てた文字列の末尾＝残したはずの拡張子を `DT_END_ELLIPSIS` が食います。その `DT_END_ELLIPSIS` は付けたままで、万一はみ出しても切れるのではなく省略へ倒れます。省略なしの全文はインフォチップ（#896）で読めます。グリッドのラベルも**名前列と同じ単一行**で描き（#1624）、判定も同じ「単一行の幅」です。折り返し（`DT_WORDBREAK`）を使わないのは、折るのが空白と日本語だけで `_`/`-`/`.`/キャメル区切りの長い名前には効かず、規則が名前によって変わるだけだからです。フラグは `renderer::grid_label_format` の 1 か所にあり、テストが**同じ関数で**実フォントの必要高さを測って「枠 1 行に収まる」ことを固定します（自前で `DT_*` を並べると、実装から `DT_SINGLELINE` が消えても検査は緑のままになります）。行数を測る案（折り返し込みの `DT_CALCRECT`）は、日本語 1 回で 0.8ms 級（フォントリンク）になり二分探索を掛けると 1 セルで数 ms に達するため採っていません。
-- **詰めた結果のキャッシュ**（#1625）: 二分探索の 1 回 1 回が `DrawTextW` で、日本語は GDI のフォントリンク（`Segoe UI Variable Text` は日本語グリフを持たないため `Yu Gothic UI` へ落ちる）を通ります。幅の実測 1 回が ASCII の 6.1µs に対し**日本語で 85.7µs**、名前 1 つで 7 回前後呼ぶため、枠に収まらない日本語名 1 件が **324µs（96 DPI）/ 390µs（144 DPI）** です（実測）。グリッドの可視セルは 96 DPI・中サイズなら数百に達し、これがラベルのコストの 6 割を占めていました。同じフォント・同じ幅・同じ名前なら結果は変わらないので、`(幅, 名前) → 詰めた結果` を覚えます（ヒットは 0.07µs）。**キャッシュは表示を変えません**——変わったらキャッシュのバグです。
-  - キャッシュは行高と一緒に `LabelLayout` へ閉じ、`LabelLayout::for_font` を**唯一の作り方**にしています。行高を得る道が構築しかないので、フォントを差し替える経路（生成・テーマ適用・DPI 変更）は必ず新しい世代を作り、旧フォントで詰めた文字列が残りません。残ると「収まる形へ詰めたはずの文字列が新フォントでは幅を超える」状態になり、`DT_END_ELLIPSIS` が**残すと決めた拡張子を食います**。
-  - **フォルダーはキャッシュへ触れる前に弾きます**。フォルダーは常に末尾省略（`None`）なので、`report.v1.2` のようにフォルダーとファイルで同じ名前があると、フォルダーの `None` を引いたファイル側が詰まらなくなります。門番は `LabelLayout::fitted` の 1 か所だけに置いています（呼び出し側にも置くと、片方を外してもテストが緑のまま通ります）。
-  - 容量（2048 件）を超えたら丸ごと捨てます。LRU を持たないのは、可視セル数（96 DPI・中サイズ・4K 全画面で 32 列 × 16 行 = 512）を十分に上回る容量なら、捨てた直後に詰め直すのが高々 1 フレームぶんで済むためです。
-  - 残るコストは**実描画そのもの**です。詰めた 1 行を `DrawTextW` で描くのに、96 DPI（幅 112）で日本語の長い名前 161µs・**短い名前でも 68µs**・混在 71µs、ASCII は 22〜28µs。144 DPI（幅 168）ではそれぞれ 194〜204µs / 106〜112µs / 108〜113µs / 25µs です（#1651 で取り直した実測。「長い名前だけの話」ではありません）。フォントリンク経由のラスタライズで、`Yu Gothic UI` を直接指定すれば計測は 8 倍速くなりますが、混在名（`報告書_2026.txt`）のラテン部分の字形が変わる＝表示が変わるため、最適化としては採れません。
-  - **このコストの掛け算の相手は「可視セル数」ではなく「可視セル数 × 再描画の回数」です**（#1651 の実測で判明）。部分再描画では前者が可視セル全部ではなく更新矩形に掛かるぶんまで落ちます（#1660）。詳細は下の [再描画のコスト](#再描画のコスト1651) を参照してください。
-- **非アクティブペインの減光**（#1429、オプトイン）: `set_inactive_dim(alpha)` で減光量を受けたビューは、中身を描き終えたバックバッファへ地色（`Palette.bg`）のベールを 1 枚乗せてから `BitBlt` します。文字・アイコン・サムネイル・選択面へ個別に不透明度を織り込まないのは、**描画の種類ごとに減光を実装しなくて済む**ためです（アイコンは色を焼き込み済みの `HICON`、サムネイルは `HBITMAP` で、前景色を差し替える口がありません）。**列ヘッダーは対象外**——ラベルは「どの列か」を読む部品で、暗くしても操作対象がどちらのペインかは伝わりません。既定（`alpha == 0`）では `fill_translucent` が即座に返るため、減光しない構成に描画コストは足されません。ハイコントラストでは減光しません（[テーマ 2.5.1](theme.md)）。縦スクロールバーは非クライアント領域（`WS_VSCROLL`）で OS が描くため、ここでも対象外です。
-- 「自分がアクティブか」は**ビューには分かりません**。フォーカスの有無（`GetFocus`）では代用できず——アプリが非アクティブ化されると両ペインが失い、ツリーも同じビュー実装を使っています——値は `PaneManager` が代入口 1 か所から配ります（[設定 1.11](../operations/configuration.md#111-ペインの見せ方panes)）。選択色の淡色化（`sel_bg_inactive`）だけは従来どおりフォーカスで切り替えます（ネイティブ ListView と同じ挙動）。
-- 配色はすべて `presentation/theme` の `ColorTokens` から `Palette::from_tokens()` で導出し、`apply_theme()` で作り直します。フォントもビューが `theme` から自前生成・破棄します。
+- **Row background** (#675 / #731): selection and hover are drawn as a rounded backplate (radius 2px) inset 2px from the left and right of the row. Fluent's `ControlCornerRadius` (4) is for the WinUI ListView with a row height of 40px and is too strong for a row height of 20px, and the 1px measured in Explorer loses the roundness, so a middle value is taken. The color scheme has independent tokens for selection (with / without focus), selection hover and non-selection hover, and the list and the tree are also separate systems. **The text color does not change on selection** (only high contrast branches to `COLOR_HIGHLIGHTTEXT`).
+- **Alternating row colors** (#1430, opt-in): when `[theme] alternating_rows` is set, a faint band is laid on the **odd rows** (the 2nd, 4th row …). **It applies only to the details (List) display** — the grid has cells lined up in a lattice and so has no unit corresponding to "every other row", and the tree is a place where the hierarchy is read by indentation, so a band would only overlay stripes unrelated to the parent-child relationship (File Pilot also excludes the grid view and limits it to the list / column view). The first row is left as the base so that the top of the list matches the case when the setting is turned off.
+  - **The overlap priority** is, from the bottom, "base → alternating band → hover → selection → selection hover", and on top of it ride the focus frame of the cursor row, the selection frame, the rubber band (#838) and the drop-target highlight (#587). The band is **a base that follows the row position** and not a state display, so the state backplates always come above the band. The band has neither rounded corners nor an inset (the backplate is a rounded rectangle 2px inside, so even on a selected row the band peeks out at the left, right and corners).
+  - **The start point of the hover fade (#682) is that row's base.** For a row with a band laid, it interpolates from the band's color to the hover color. If the view-common `Palette.bg` were hard-coded as the start, the moment the hover begins to ride the band of that row would vanish and jump to the base color. The start point is received as an **argument** of `BackplateColors::fill`, because if left as a field, the type would not tell us about forgetting to swap it per row.
+  - **The band is laid across the full client width.** If it stopped at the total column width, then when the columns do not reach the width, the stripes would be cut off midway on the screen and a vertical seam would appear (the same reason as drawing group headings at full width). **The painted width, the tested width and the invalidated width are all taken from the same outlet** (`item_extent_rect`. Unified to one in #1933) — the width of `Layouter::row_rect` is merely the total column width, so if any one of them were left as is, for the test, a row would be skipped on a frame where only the part to the right of the columns becomes the update rectangle, and for the invalidation, only a rectangle narrower than the painted width would be dirtied, and in either case the right side of the band would remain as the base. `InvalidateRect` silently accepts both a narrow rectangle and an empty rectangle, so the symptom is neither an error nor a panic but just "quietly not updated". Deciding between a row or a cell is also in the single place `item_rect`, and the gatekeeper `item_touches`, `item_invalid_rect`, the drop-target frame `draw_drop_highlight` and the reading aloud (`Element::Row` of `accessible` / `uia`) all pass through it (`draw_rows` is called only from details and tree, so it reads `row_rect` directly). If the same branch were rewritten, the appearance of the list would be right while only the frame and the bounding rect point at a different place, diverging, and CI would pass green. **It is widened only when laying the band**: with the opt-in default = off, the geometry, the test and the invalidation are as before #1430 — so that on a frame where only the part to the right of the columns becomes the update rectangle (such as when another window covering only that part has moved away), pass 1 and pass 2 of all visible rows are not run when there is nothing to draw. **Horizontal window enlargement is no longer this example** — since #1967, `WM_SIZE` invalidates the whole client area (see [Resizing](#resizing-1967) below). Grid cells are not widened (cells line up without gaps, so widening would drag all the cells of that row into the invalidation of one cell). The cost is that **only while the band is ON** the hover fade and the partial invalidation on a selection change become full-width for 1 row (the number of rows redrawn does not increase because `item_touches` already tests at full width; only the painted area increases).
+  - The color is derived from the theme's background (`ColorTokens::list_alternating_fill`, which overlays one layer of `SubtleFillColorSecondary` on the content layer. Slightly darker for light, slightly lighter for dark), and can be overridden with `[theme] alternating_row_light` / `_dark`. **Weaker than hover** — if reversed, the band, which should be an aid that follows the row, would cover the state display (the measured distance from the base is, with the default accent, hover 31 / band 27, and dark 111 / 39). `the_stripe_stays_weaker_than_the_hover_fill` pins this magnitude relation and the measured values. **With an achromatic accent, the light hover is 30 and the difference is only 3** (the band `#F0F0F0` and hover `#EFEFEF` differ by 1/255 per channel = the relation is right but substantively the same value). At the time of #1430 this was 18 and reversed, a hole dating from before #1430 where `accent_wash` normalized an achromatic color to V=100% = white (resolved in #1937 by putting a lower bound of tint into the normalization). **This lower bound does not apply only to achromatic colors** — when the HSV saturation (`1 - min / max`) falls below 60%, the tint that would be crushed to white is shifted to lightness, so the actual values of selection and hover move even for an accent with tint (for `#69797E` with saturation 17%, hover goes from `#FBFEFF` to `#EFF3F4`, and even for `#8080FF` with saturation 50%, from `#F2F2FF` to `#EFEFFC`). The match with the Explorer measurement of #731 is guaranteed only for accents with saturation 60% or more. If you want the hover on top of the band to be readable too, you would weaken the band one step or lower the lower bound (lowering it would bring the selection closer to the inactive fill instead). **In high contrast it is not laid regardless of the setting** ([Theme 2.5.1](theme.md)). The decision is in the single place `Theme::alternating_row_fill`, and for details see [configuration 1.24](../operations/configuration.md) (the "1.24 Alternating row colors (alternating_rows)" section).
+- **Match-range highlight of the incremental search** (#1469): during a search, among the visible rows, behind the matched part of the name of all rows that match the query is painted with `search_match_fill` (high contrast does not paint but underlines). The matcher is passed with `set_search_highlight`, and `search_highlight.rs` maps the range on the real name onto the string after the visualization of Bidi control characters and the middle ellipsis ("Truncating names" above). For details, see [incremental_search.md](../operations/incremental_search.md) (the "Highlighting matches (#1469)" section).
+- **Match markers at the scroll position** (#2294): during a search, in a band 4 DIP wide at the right edge of the list, the positions of the matching rows in the whole list are drawn as marks of `search_marker_fill`. It is not drawn on the standard scroll bar itself, and does not narrow the width of the list. The set of match indices is cached (`scroll_markers.rs`) and updated before the drawing of `WM_PAINT`. For details, see [incremental_search.md](../operations/incremental_search.md) (the "Match markers at the scroll position (#2294)" section).
+- **High contrast** (#905): when `Palette.high_contrast` is true, the backplate's rounded corners are dropped, and the hover of an unselected row is shown not by fill but by a 1px frame (`hover_stroke`). The rectangle of the rubber band (#838) also shows no fill for the same reason and becomes only a 1px frame in the accent color.
+- **Hover fade** (#682): the entering and leaving of hover is connected not instantly but by interpolating between the base and the hover color (for a selected row, between the selection surface and the selection hover surface) (enter 167ms / leave 83ms). What moves is always **only the 2 items, the entering one and the leaving one**, and those 2 are partially redrawn (`invalidate_item`). It holds a large number of rows, so the whole-window **invalidation** of other controls is not used. In high contrast and under the system's animation-disabled setting, not a single frame is run and it returns to instant switching. For details, see [Theme 5.5](theme.md).
+  - **The drawing is also narrowed to the same range** (#1660). `paint` aligns the drawing and the blit to the single rectangle built from `ps.rcPaint`, so what is drawn by the `InvalidateRect` for the 2 items is only around them. Scrolling frames are also put on the same route, shifting the existing pixels and invalidating only the exposed band (#1661). See [Redraw cost](#redraw-cost-1651) below.
+- **Rectangle of the rubber band** (#838): drawn on top of the rows (inside the same clip as the header) with a fill of the accent color laid at `RUBBER_BAND_FILL_ALPHA` (48/255) and an opaque 1px frame. GDI's `FillRect` cannot handle translucency, so it does `AlphaBlend` of a memory DC filled with a solid color.
+- **Sort indicator** (#540): draws ▲/▼ at the right end of the active column's header, and pulls the text's right end inward by that amount (12px). The column of a secondary key (#1462) adds the priority number (2, 3) in the header text color to the left of ▲/▼, and pulls the text's right end in further by the width of the number (`SORT_ORDINAL_WIDTH` = 10px). Both the primary and secondary keys are drawn from the model's actual specification (`sort_spec()`), so before the completion of a background sort the headings stay as the previous order (so that the order and the headings do not diverge).
+- **Override of the name color** (#887 / #865): if `ItemRoles.text_color` is `Some`, the name is drawn in that color, and if `None`, the default palette (`sel_text` for a selected row) is used. **`text_color` takes effect only on the name**; the Size, Type and Created columns and the checkbox / expand toggle stay in the default color (coloring the whole row would make the list hard to read and would wrongly convey the state of the operation parts). In the grid display, the label is the name itself, so the color rides on it as is. **Only the Modified column and the Created column have separate roles** (`ItemRoles.modified_color`, #1416 / `ItemRoles.created_color`, #1438) and are drawn in the color for each band of elapsed time — if they were made to piggyback on the same `text_color` as the name column, either the extension color or the elapsed-time color would quietly vanish, or the name and the date would be dyed the same color, making it unreadable "which axis the color is of". The 2 date columns **share the color table of bands but have separate roles**; it is normal for the update and creation bands of the same row to differ (a file that was fixed many times after being created), and the settings can also enable only one. Which column uses which role is decided in one place by `renderer::cell_text_color` (if a `match` were added on the drawing side, a leak such as the same color appearing in the neighboring column would pass through CI still green). What puts values in is `RowDecorator`: the coloring by extension (#865), the warning for a disguised file name (#1372) and the coloring by attribute (#1438) put a color here, and hidden files and being cut (#872) set `dimmed`. **The priority for the name column's color is warning > attribute > extension group**, and since the three fight over the same `text_color`, they are resolved within one decorator (if the decorators were split and priority expressed by their order, the warning would quietly vanish the moment they were reordered). Only the coloring by attribute **is also applied to directories** (an extension represents the kind of the content so it is not applied to folders, but for system folders and hidden folders the attribute itself has meaning). However, **`readonly` is not applied to folders** — for a folder this bit is not "read-only" but the mark of "has custom display (`desktop.ini`)", and in measurement it is set on 13 of 62 folders directly under the user profile (Desktop / Documents / Downloads and others) ([configuration 1.8](../operations/configuration.md) (the "1.8 Coloring of the list (file_colors)" section)). **Hues are not split per attribute** because the name column already carries 7 hues, 6 groups + warning, and, measured, only 1 gap remains that can be taken 40° (`MIN_WARNING_HUE_DISTANCE`) away from every existing color (the largest gap is 105° between `Video` 32.6° and `Image` 137.6°). A user who wants to split can write a color per rule. `dimmed` is a state of the row, so it **applies uniformly to all columns and the glyph**, pulling the text 50% toward the background and drawing the icon / thumbnail as a translucent ghost. Decorators can be **lined up in plural, not just one** (`FileItemModel::set_decorators`), so color and dimming take effect at the same time. In high contrast no coloring is done, so the override is always `None`.
+- **Visualization of bidirectional control characters** (#1987): if a name contains a Unicode Bidi_Control, `DrawTextW` reverses the order and the actual `photo\u{202E}gnp.exe` is displayed as `photoexe.png`. The warning color (#1372) only conveys "suspicious" and the deception remains on screen, so **right before drawing** `domain::suspicious_name::display_safe` opens the control characters into the spelling `<U+202E>`. The outlet for list, tree and grid is the single `item_list_view::display_name`, and the name column of the details display (`draw_name_text`), the grid label and `cell_text(NAME)` pass through it. **The sanitization is before fitting** — the cache key of `fit_name_cached` is the name string, so opening first keeps both the cache and the decision of ellipsis in one place. **The autofit of the column width (#1829) also measures the same spelling** (via `effective_cell_text`). If only one side opened it, the column width would fall short by the widened amount and **the real extension at the end would be eaten by `DT_END_ELLIPSIS`**. Group headings are also opened by `group_header_text` (the initial-letter group falls into the symbol bucket so it does not appear, but **the label of a kind group is the extension itself**, and a name like `a.tx\u{202E}t` arrives). `ItemRoles.name` is not rewritten — it doubles as the original of the inline rename, the matching target of the quick filter and the judgment material of D&D, and putting the opened spelling there would make **the file get a different name the moment it is confirmed with F2**. For the scope of application outside the view and the reason it is not uniformly built into `text_draw::draw_text`, see [configuration 1.8](../operations/configuration.md) (the "1.8 Coloring of the list (file_colors)" section).
+- **Truncating names** (#1470 / #1554): for **the name column and the label of the grid display**, a file name that does not fit the width is **ellipsized in the middle on the stem side, keeping the extension** (`long-file-name….txt`). This avoids not being able to tell what file it is as soon as the width narrows, and other columns, column headers and group headings use the end ellipsis of `DT_END_ELLIPSIS` as before. Only the string is fitted and the rectangle is not moved (because the name cell and the grid's label frame are shared with the inline rename `EDIT`). The rule is in `fit_with_extension` of `presentation/text_ellipsis` (a Win32-independent pure function into which the measurement of width is injected), and it falls back to the end ellipsis in these cases: **folders** (a folder name like `v1.2` is not treated as having an extension) / there is no extension (`README` / `.gitignore` / `trailing.`) / `…extension` alone **exceeds half** of the usable width (to prevent the stem from vanishing with a long pseudo-extension such as `monthly-report.2026summary`) / not even 1 character of the stem can be left. The boundary of the extension is `domain::file_name::split_stem_ext`, the same rule as "keep the extension" of batch rename (#43). The measurement of width is the `DT_CALCRECT` of the same `DrawTextW` as drawing (`text_draw::measure_width`) — if measured with a different API, the rounding would be off, and `DT_END_ELLIPSIS` would eat the end of a string assembled to exactly fit the width = the extension that was supposed to be kept. That `DT_END_ELLIPSIS` is kept attached, so that even if it overflows in an emergency, it falls to ellipsis rather than being cut. The full text without ellipsis can be read in the info tip (#896). The grid label is also drawn as **the same single line as the name column** (#1624), and the decision is likewise "the width of a single line". The reason `DT_WORDBREAK` is not used is that it wraps only at spaces and Japanese, has no effect on long names delimited by `_`/`-`/`.`/camelCase, and the rule would just change depending on the name. The flags are in the single place `renderer::grid_label_format`, and a test measures the required height of the real font **with the same function** and pins that it "fits in the frame's 1 line" (if `DT_*` were lined up on its own, the check would stay green even if `DT_SINGLELINE` vanished from the implementation). The idea of measuring the number of lines (`DT_CALCRECT` including wrapping) is not adopted because with Japanese it comes to the 0.8ms class (font linking) once, and applying a binary search would reach several ms per cell.
+- **Cache of the fitted result** (#1625): each step of the binary search is a `DrawTextW`, and Japanese goes through GDI's font linking (`Segoe UI Variable Text` has no Japanese glyphs, so it falls to `Yu Gothic UI`). One measurement of width is 6.1µs for ASCII but **85.7µs for Japanese**, and it is called around 7 times per name, so 1 Japanese name that does not fit the frame costs **324µs (96 DPI) / 390µs (144 DPI)** (measured). The visible cells of the grid reach several hundred at 96 DPI and medium size, and this accounted for 60% of the label cost. With the same font, same width and same name the result does not change, so `(width, name) → fitted result` is remembered (a hit is 0.07µs). **The cache does not change the display** — if it does, it is a bug of the cache.
+  - The cache is closed into `LabelLayout` together with the row height, and `LabelLayout::for_font` is the **only way to build it**. The only road to the row height is construction, so the routes that swap the font (creation, theme application, DPI change) always make a new generation, and no string fitted with the old font remains. If it remained, it would be in the state "a string that was supposed to be fitted to fit exceeds the width with the new font", and `DT_END_ELLIPSIS` would **eat the extension that was decided to be kept**.
+  - **Folders are rejected before touching the cache.** A folder is always end-ellipsized (`None`), so when a folder and a file have the same name like `report.v1.2`, the file side that drew the folder's `None` would stop being fitted. The gatekeeper is placed only in the single place `LabelLayout::fitted` (if also placed on the caller side, the test stays green even if one is removed).
+  - If the capacity (2048 entries) is exceeded, everything is discarded. There is no LRU because, with a capacity well above the number of visible cells (at 96 DPI, medium size, 4K full screen, 32 columns × 16 rows = 512), re-fitting right after discarding costs at most 1 frame.
+  - What remains is the cost of **the actual drawing itself**. Drawing one fitted line with `DrawTextW` takes, at 96 DPI (width 112), 161µs for a long Japanese name, **68µs even for a short name** and 71µs for mixed, and 22 to 28µs for ASCII. At 144 DPI (width 168), they are 194 to 204µs / 106 to 112µs / 108 to 113µs / 25µs respectively (measurements re-taken in #1651. It is not "a matter of long names only"). It is rasterization via font linking, and specifying `Yu Gothic UI` directly would make the measurement 8 times faster, but the glyph shapes of the Latin part of a mixed name (for example, a stem of Japanese characters followed by `_2026.txt`) would change = the display would change, so it cannot be adopted as an optimization.
+  - **What this cost is multiplied by is not "the number of visible cells" but "the number of visible cells × the number of redraws"** (found in the measurement of #1651). With partial redraw, the former drops to the portion hit by the update rectangle rather than all the visible cells (#1660). For details, see [Redraw cost](#redraw-cost-1651) below.
+- **Dimming of the inactive pane** (#1429, opt-in): a view that received a dimming amount with `set_inactive_dim(alpha)` lays one veil of the base color (`Palette.bg`) over the back buffer on which the content has been drawn, and then does `BitBlt`. The reason for not weaving opacity individually into text, icons, thumbnails and the selection fill is that **dimming need not be implemented per kind of drawing** (an icon is an `HICON` with the color baked in, a thumbnail is an `HBITMAP`, and neither has a port to swap the foreground color). **Column headers are out of scope** — a label is a part for reading "which column", and darkening it does not convey which pane is the operation target. By default (`alpha == 0`) `fill_translucent` returns immediately, so no drawing cost is added to a configuration that does not dim. In high contrast it does not dim ([Theme 2.5.1](theme.md)). The vertical scroll bar is drawn by the OS as a non-client area (`WS_VSCROLL`), so it is out of scope here too.
+- "Whether I am active" is **not known to the view**. It cannot be substituted by the presence of focus (`GetFocus`) — when the app is deactivated both panes lose it, and the tree uses the same view implementation too — and the value is distributed by `PaneManager` from a single assignment point ([configuration 1.11](../operations/configuration.md) (the "1.11 How panes are shown (panes)" section)). Only the dimming of the selection color (`sel_bg_inactive`) is switched by focus as before (the same behavior as the native ListView).
+- All colors are derived from `ColorTokens` of `presentation/theme` by `Palette::from_tokens()` and rebuilt by `apply_theme()`. The fonts too are created and destroyed by the view itself from `theme`.
 
-### 再描画のコスト（#1651）
+### Redraw cost (#1651)
 
-`paint` は `ps.rcPaint` をクライアント矩形と交差させた 1 つの矩形（`dirty`）を作り、**描画とブリットをそこへ揃えます**（#1660）。揃える先は 5 か所です:
+`paint` builds a single rectangle (`dirty`) by intersecting `ps.rcPaint` with the client rectangle, and **aligns the drawing and the blit to it** (#1660). There are 5 places to align to:
 
-1. 背景の `FillRect`
-2. `mem_dc` のクリップ（バックバッファのビットマップを選んだ直後に 1 回）
-3. 行のクリップ（`IntersectClipRect(mem_dc, 0, header_h, width, height)`）を `SelectClipRgn(None)` で解いた**後**の掛け直し——解くと更新矩形のクリップまで外れます
-4. 非アクティブペインの減光（#1429）
-5. 最後の `BitBlt`
+1. The background `FillRect`
+2. The clip of `mem_dc` (once, right after selecting the back-buffer bitmap)
+3. Re-applying the row clip (`IntersectClipRect(mem_dc, 0, header_h, width, height)`) **after** it is released with `SelectClipRgn(None)` — releasing also removes the clip of the update rectangle
+4. The dimming of the inactive pane (#1429)
+5. The final `BitBlt`
 
-**守るべき不変条件は「描く範囲が更新領域を覆っていること」**で、`rcPaint` はその外接矩形なので覆えます。1〜4 を `rcPaint` より狭めると、そのぶんが描かれないまま画面へ出ます。
+**The invariant to keep is "the drawn range covers the update region"**, and `rcPaint` is its bounding rectangle so it can cover it. If 1 to 4 are narrowed below `rcPaint`, that portion goes to the screen without being drawn.
 
-一方 **5（`BitBlt`）を絞るのは速さのためだけで、正しさには要りません。** `BeginPaint` が返す DC は更新領域でクリップされているので、バックバッファの未初期化部分を全面転送しても画面には出ません（#1651 の「全面を `BitBlt` するとゴミが出る」は誤り。全面 `BitBlt` に戻したビルドで下の撮り比べ 13 通りが 1 画素も違いませんでした）。それでも絞るのは、1 コマあたり数 MB の転送を丸ごと省けるためです。
+On the other hand, **narrowing 5 (`BitBlt`) is only for speed and is not needed for correctness.** The DC returned by `BeginPaint` is clipped by the update region, so even if the uninitialized part of the back buffer is transferred in full, it does not appear on the screen ("a full `BitBlt` produces garbage" in #1651 is wrong. In a build reverted to the full `BitBlt`, the 13 comparisons in the shot-by-shot table below did not differ by even 1 pixel). It is still narrowed because it saves transferring several MB per frame.
 
-行・セルを飛ばす門番は `item_touches` の**1 か所だけ**です。描画はバックプレート（GDI+ のパス 1）と中身（GDI のパス 2）で同じ範囲を 2 周するので、判定を 2 か所に書くと片方だけ外れたときに「面は出ているのに文字が消える」形で壊れ、しかもどちらの検査も緑のまま通ります。
+The gatekeeper that skips rows and cells is in **only one place**, `item_touches`. Drawing goes around the same range twice, with the backplate (pass 1 with GDI+) and the content (pass 2 with GDI), so if the decision were written in 2 places and only one went off, it would break as "the surface appears but the text vanishes", and moreover both checks would still pass green.
 
-**判定には項目の矩形からのはみ出し（`overlay_bleed`）を足します。** 隅バッジ（#887）はアイコン枠の**角そのもの**を中心に置くので、半径ぶん枠の外へ出ます——詳細表示は行高 20 に対しアイコン 16（上下の余白 2）で、実際に行の外へ出ます。足さずに飛ばすと、隣の項目だけを無効化したコマでバッジが消えます。径・重ねの間隔・枠に収める個数と余裕は同じ関数群（`overlay_diameter` / `overlay_step` / `overlay_badge_rect` / `overlay_bleed`）から出ていて、径だけ変えて余裕を変え忘れるとテストが落ちます。**セルは隙間なく並ぶので、余裕を足すと 1 セルの無効化でも周囲のセルまで対象に入ります**（実測 7.4 セル）。それでも全可視セルの 1/18 です。
+**The decision adds the overhang from the item's rectangle (`overlay_bleed`).** A corner badge (#887) is centered on **the very corner** of the icon frame, so it extends outside the frame by the radius — the details display has an icon of 16 against a row height of 20 (a margin of 2 above and below), and it really does go outside the row. If skipped without adding it, the badge vanishes on a frame where only the neighboring item was invalidated. The diameter, the overlap spacing, and the number that fit in the frame and the margin come from the same group of functions (`overlay_diameter` / `overlay_step` / `overlay_badge_rect` / `overlay_bleed`), and a test fails if only the diameter is changed and the margin is forgotten. **Cells line up without gaps, so adding the margin brings the surrounding cells into the target even for the invalidation of 1 cell** (7.4 cells in measurement). Even so, that is 1/18 of all visible cells.
 
-実測（144 DPI・最大化・クライアント 2849x1824・グリッド中サイズ・全部日本語名。`paint` に一時計測を入れた実機、debug ビルド。所要は中央値）:
+Measurement (144 DPI, maximized, client 2849x1824, grid medium size, all Japanese names. A real machine with temporary instrumentation put into `paint`, debug build. Times are medians):
 
-| モード | 1 コマの更新矩形 | 描いた項目 | `paint` 全体 |
+| Mode | Update rectangle of 1 frame | Items drawn | `paint` total |
 | --- | --- | ---: | ---: |
-| グリッド | `180x201`（1 セル） | 7.4 | **1.9ms** |
-| グリッド | `1440x834` | 38 | 10.5ms |
-| グリッド | `2849x1824`（全面） | 131 | 30.3ms |
-| 詳細 | `918x30`（1 行） | 3 | **2.0ms** |
-| 詳細 | `918x480` | 18 | 7.6ms |
-| 詳細 | `2849x1824`（全面） | 60 | 33.0ms |
+| Grid | `180x201` (1 cell) | 7.4 | **1.9ms** |
+| Grid | `1440x834` | 38 | 10.5ms |
+| Grid | `2849x1824` (full) | 131 | 30.3ms |
+| Details | `918x30` (1 row) | 3 | **2.0ms** |
+| Details | `918x480` | 18 | 7.6ms |
+| Details | `2849x1824` (full) | 60 | 33.0ms |
 
-**全面の行が修正前の全コマの値です**——修正前は `rcPaint` に関わらず全可視セル/全可視行を描いたので、1 セルだけ無効化したコマも 30ms 級でした。部分再描画で**約 16 倍**です。
+**The full rows are the values of every frame before the fix** — before the fix, all visible cells / all visible rows were drawn regardless of `rcPaint`, so even a frame that invalidated only 1 cell was in the 30ms class. Partial redraw gives **about 16 times**.
 
-#### スクロール（#1661）
+#### Scrolling (#1661)
 
-スクロールのコマは `InvalidateRect(hwnd, None)` で**クライアント全面**を無効化していました。更新矩形へ絞る仕組み（#1660）を入れても「全面が更新矩形」なので、スクロールだけは全可視セル／全可視行を描き直したまま残ります。
+Scrolling frames were invalidating **the whole client area** with `InvalidateRect(hwnd, None)`. Even with the mechanism of narrowing to the update rectangle (#1660) in, "the whole is the update rectangle", so only scrolling was left redrawing all visible cells / all visible rows.
 
-そこで **既存の画素を移動量ぶんずらし、露出した帯だけを無効化します**（`ScrollWindowEx`）。ずらすのはヘッダーより下だけで、露出した帯は `ps.rcPaint` に乗って上の経路をそのまま通ります。
+So **the existing pixels are shifted by the amount of movement, and only the exposed band is invalidated** (`ScrollWindowEx`). Only below the header is shifted, and the exposed band rides on `ps.rcPaint` and goes through the route above as it is.
 
-- **ずらすのは hover の追従（`apply_hot`）より前です。** hover（#731）は変化した項目だけを無効化しますが、その矩形は既にスクロール後の座標で採られています。後から `ScrollWindowEx` を呼ぶと更新領域まで**もう一度**ずらされ、hover の描き直しが 1 スクロールぶん外れた位置に出ます。
-- **使えるのは「ほかに映すものが無い」経路だけです**（ホイール／スクロールバー／端ホバーの自動スクロール）。`sync_scroll_pos` は選択・フォーカスを変えた経路からも呼ばれ、その再描画を**全面無効化に委ねています**（`input::apply_outcome` は `sync_scroll_pos` を呼んだら `return` します）。全経路をずらす側へ倒すと、キーボード移動で選択が映らなくなります。呼び分けは `sync_scroll_pos`（全面）と `sync_scroll_pos_scrolled`（画素ずらし）の 2 つの口です。
-- **クライアント座標に固定された描画があるコマは全面へ倒します**: ラバーバンド（#838。起点がコンテンツ座標・現在位置がクライアント座標なので、スクロールすると**矩形の形そのものが変わります**）／内部 D&D（#587。`DropHighlight::View` はビュー外周の枠）／インラインリネーム（#899。`EDIT` は子ウィンドウで画素と一緒には動かず、`inline_edit::reposition` が別途動かします）。どれも自動スクロール（80ms に 1 行）か稀な状態なので、速さの要件には掛かりません。
-- 判定は `renderer::scroll_shift` の**1 か所だけ**です（門番を呼び出し側にも書くと、片方を外しても検査が緑のまま通ります）。`SW_ERASE` は付けません——`WM_ERASEBKGND` は `1` を返して何もせず、背景は `paint` が塗ります。`SW_SCROLLCHILDREN` も要りません（子ウィンドウは `EDIT` だけで、その間は全面へ倒しているため）。
-- **未描画の更新領域も `ScrollWindowEx` が一緒にずらします。** 非同期アイコンの反映待ちが残っているコマでスクロールしても、無効化した項目と画素が同じだけ動くので位置が合います。
+- **The shift comes before the following of hover (`apply_hot`).** Hover (#731) invalidates only the changed item, but its rectangle has already been taken in the post-scroll coordinates. If `ScrollWindowEx` were called afterward, the update region would be shifted **once more**, and the redraw of the hover would appear at a position off by one scroll.
+- **What can be used is only the route where "there is nothing else to reflect"** (wheel / scroll bar / auto-scroll of edge hover). `sync_scroll_pos` is also called from routes that changed the selection or focus, and leaves their redraw **to a whole-area invalidation** (`input::apply_outcome` `return`s once it has called `sync_scroll_pos`). If all routes were tilted toward the shifting side, the selection would not be reflected with keyboard movement. The two ports used to tell them apart are `sync_scroll_pos` (whole area) and `sync_scroll_pos_scrolled` (pixel shift).
+- **Frames that have drawing fixed to client coordinates fall back to the whole area**: the rubber band (#838. The start point is in content coordinates and the current position is in client coordinates, so on scrolling **the shape of the rectangle itself changes**) / internal D&D (#587. `DropHighlight::View` is the frame around the view's perimeter) / inline rename (#899. The `EDIT` is a child window and does not move together with the pixels; `inline_edit::reposition` moves it separately). All of them are auto-scroll (1 row per 80ms) or rare states, so they do not bear on the speed requirement.
+- The decision is in **only one place**, `renderer::scroll_shift` (if the gatekeeper were also written on the caller side, the check would stay green even if one were removed). `SW_ERASE` is not attached — `WM_ERASEBKGND` returns `1` and does nothing, and the background is painted by `paint`. `SW_SCROLLCHILDREN` is not needed either (the only child window is the `EDIT`, and during that time it falls back to the whole area).
+- **`ScrollWindowEx` also shifts the not-yet-drawn update region together.** Even if you scroll on a frame where a wait for the reflection of asynchronous icons remains, the invalidated item and the pixels move by the same amount, so the positions match.
 
-**1 ノッチは 1 行ではありません。** ホイールの 1 ノッチは `SPI_GETWHEELSCROLLLINES`（既定 3）行ぶんで、144 DPI では `30px × 3 = 90px` です。詳細表示なら 3 行、グリッド（セル高 200px 級）なら**セル 1〜2 行**が露出した帯に掛かります。
+**1 notch is not 1 row.** 1 wheel notch is `SPI_GETWHEELSCROLLLINES` (default 3) rows, and at 144 DPI it is `30px × 3 = 90px`. In the details display it is 3 rows, and in the grid (cell height in the 200px class) **1 to 2 cell rows** fall into the exposed band.
 
-実測（144 DPI・最大化・クライアント 2849x1824・グリッドは中サイズ・日本語名 600 件。同じビルドで「1 ノッチのコマ」と「`RedrawWindow` で全面を描き直したコマ」を交互に採った中央値。debug ビルド）:
+Measurement (144 DPI, maximized, client 2849x1824, the grid is medium size, 600 Japanese names. Medians taken by alternating "a frame of 1 notch" and "a frame redrawn in full with `RedrawWindow`" in the same build. Debug build):
 
-| モード | 1 ノッチ（`2849x90`） | 全面（`2849x1824`） | 比 |
+| Mode | 1 notch (`2849x90`) | Full (`2849x1824`) | Ratio |
 | --- | ---: | ---: | ---: |
-| グリッド | **4.1ms** | 30.9ms | 7.5x |
-| 詳細 | **3.9ms** | 33.4ms | 8.6x |
+| Grid | **4.1ms** | 30.9ms | 7.5x |
+| Details | **3.9ms** | 33.4ms | 8.6x |
 
-#### サイズ変更（#1967）
+#### Resizing (#1967)
 
-`WM_SIZE` は**クライアント全面**を無効化します。スクロール（#1661）と違って画素をずらす形は取れません——このコマは**見えるべき内容そのものが変わる**からです。`Layouter::set_viewport_height` は `clamp_scroll()` を呼ぶので拡大で `max_scroll_offset` が縮んだぶんスクロール位置が丸められ、ツリーは `sync_tree_column_width` で名前列の幅＝ラベルの中間省略が変わり、グリッドは `sync_grid_layout` で列数が変わります。
+`WM_SIZE` invalidates **the whole client area**. Unlike scrolling (#1661), a form that shifts pixels cannot be taken — because in this frame **the content that should be visible itself changes**. `Layouter::set_viewport_height` calls `clamp_scroll()`, so the scroll position is rounded by the amount `max_scroll_offset` shrinks on enlargement, the tree's name column width = the middle ellipsis of the label changes via `sync_tree_column_width`, and the grid's number of columns changes via `sync_grid_layout`.
 
-**保持された画素を放っておくと残ります。** クラススタイルは `CS_DBLCLKS` のみで `CS_HREDRAW` / `CS_VREDRAW` を持たず、親のレイアウト（`main_window_layout` の `DeferWindowPos`）も新たに露出した帯しか無効化しないため、拡大前のクライアント矩形ぶんの画素はそのまま残ります。#1967 はこれが**「丸められる前のスクロール位置・狭かった頃の名前列」のまま画面に残る**という形で表に出ました（残存領域の bbox が拡大前のクライアント矩形の内側にぴったり収まるのが指紋。実測はツリーを 900→2400 へ横に広げて 8305px / bbox (8,8)-(84,475)、拡大前が 85x482）。
+**If the retained pixels are left alone, they remain.** The class style is only `CS_DBLCLKS` without `CS_HREDRAW` / `CS_VREDRAW`, and the parent's layout (`DeferWindowPos` of `main_window_layout`) also invalidates only the newly exposed band, so the pixels of the pre-enlargement client rectangle remain as they are. #1967 surfaced as these **remaining on screen with "the scroll position before rounding, and the name column from when it was narrow"** (the fingerprint is that the bbox of the remaining region fits exactly inside the pre-enlargement client rectangle. The measurement was 8305px / bbox (8,8)-(84,475) when widening the tree horizontally from 900→2400, with the pre-enlargement size 85x482).
 
-- **`CS_HREDRAW | CS_VREDRAW` をクラスに足す形は取りません。** スプリッタードラッグ中の 1 コマごとに OS 側の消去が挟まるうえ、「無効化する条件」がクラス登録とハンドラーの 2 か所に散ります。
-- **保持された領域だけを無効化する最適化も入れません。** ビュー内の他のミューテーターは全て `invalidate()`（全面）で締めており、`paint` 側が `ps.rcPaint` で絞るので無効化は粗くて構いません。代償はライブリサイズ／スプリッタードラッグ中の 1 コマが全面再描画になることです（上の表の「全面」列＝144 DPI・debug で 30ms 級）。
-- **入口はウィンドウの拡大だけではありません。** 同じ `WM_SIZE` は スプリッタードラッグ・ツリー/プレビュー/ツールバー/ステータスバーの表示切替・ペイン構成の変更・DPI 変更 でも来ます。腕は `NextFilerItemListView` の単一 `wnd_proc` にあるので、詳細・グリッド・ツリーの全モードが通ります。
-- 検査は `resizing_invalidates_the_whole_client_area`（画面外に `WS_POPUP` のホストを立てて `WM_SIZE` を送り、`GetUpdateRect` がクライアント全面を返すことを固定）。**非表示のウィンドウでは測れません**——更新領域を溜めないので `InvalidateRect` を直に呼んでも空が返ります（実測）。
+- **The form of adding `CS_HREDRAW | CS_VREDRAW` to the class is not taken.** It would interpose the OS-side erasure on every frame of a splitter drag, and the "conditions for invalidating" would be scattered over 2 places, the class registration and the handler.
+- **The optimization of invalidating only the retained region is not put in either.** All other mutators in the view end with `invalidate()` (whole area), and `paint` narrows by `ps.rcPaint`, so the invalidation may be coarse. The cost is that 1 frame during live resize / splitter drag becomes a full redraw (the "Full" column of the table above = the 30ms class at 144 DPI, debug).
+- **The entry point is not only window enlargement.** The same `WM_SIZE` also comes from splitter drag, toggling the tree / preview / toolbar / status bar, a change of pane configuration, and a DPI change. The arm is in the single `wnd_proc` of `NextFilerItemListView`, so all modes of details, grid and tree pass through it.
+- The check is `resizing_invalidates_the_whole_client_area` (it stands up a `WS_POPUP` host off-screen, sends `WM_SIZE`, and pins that `GetUpdateRect` returns the whole client area). **It cannot be measured with a hidden window** — it does not accumulate an update region, so even calling `InvalidateRect` directly returns empty (measured).
 
-#### 直す前（#1651 の実測）
+#### Before the fix (measurements of #1651)
 
-`paint` は `ps.rcPaint` を描画に使わず、`mem_dc` に掛かるクリップは「ヘッダーより下」の 1 本だけ、背景の `FillRect` はクライアント全面、`draw_grid` / `draw_rows` は `Layouter::visible_range()` の全可視セル/全可視行、最後の `BitBlt` も全面でした。更新矩形を読んでいたのは非アクティブペインの減光（#1429）だけです。
+`paint` did not use `ps.rcPaint` for drawing; the only clip applied to `mem_dc` was the single one "below the header", the background `FillRect` was the whole client area, `draw_grid` / `draw_rows` drew all the visible cells / all the visible rows of `Layouter::visible_range()`, and the final `BitBlt` was also the whole area. The only thing that read the update rectangle was the dimming of the inactive pane (#1429).
 
-一方で invalidate 側には**1 項目分だけ**を渡す経路があります（`invalidate_item`）——hover のフェード（#682）・非同期アイコン解決の反映・「状態」列の解決（#1105）。つまり**画面の 0.7% を無効化しただけで全可視セルを描き直していました**:
+On the other hand, the invalidate side has routes that pass **only 1 item** (`invalidate_item`) — the hover fade (#682), the reflection of asynchronous icon resolution, and the resolution of the "Status" column (#1105). That is, **it redrew all the visible cells after invalidating only 0.7% of the screen**:
 
-| 1 コマの `rcPaint` | 描いたラベル数 | ラベル計 | `paint` 全体 |
+| `rcPaint` of 1 frame | Labels drawn | Label total | `paint` total |
 | --- | ---: | ---: | ---: |
-| `180x201`（1 セル＝クライアントの 0.7%） | 150 | 17.0ms | 32ms |
-| `2849x1824`（全面。スクロール 1 ノッチ） | 150 | 12–17ms | 29–35ms |
+| `180x201` (1 cell = 0.7% of the client) | 150 | 17.0ms | 32ms |
+| `2849x1824` (full. 1 scroll notch) | 150 | 12–17ms | 29–35ms |
 
-hover で 5 セルを 2 秒なぞる間に 32 コマ発生し、**約 1.0 秒ぶんの UI スレッド時間**を使っていました（`HOVER_IN_MS`=167ms を `TICK_MS`=16ms で刻むため、1 セルの hover だけで約 10 コマ）。
+While tracing 5 cells with hover for 2 seconds, 32 frames occurred, using **about 1.0 second of UI thread time** (because `HOVER_IN_MS`=167ms is divided into `TICK_MS`=16ms steps, hovering over just 1 cell is about 10 frames).
 
-可視セル数（`visible_range()` の実測。#1624 のセル高で取り直したもの）:
+The number of visible cells (measurement of `visible_range()`. Re-taken with the cell height of #1624):
 
 | | Medium | Large | ExtraLarge |
 | --- | ---: | ---: | ---: |
-| 96 DPI 1200x800（ペイン相当） | 70 | 35 | 20 |
-| 96 DPI 1900x1000（最大化） | 120 | 66 | 40 |
-| 96 DPI 4K 全画面 | 496 | 264 | 153 |
-| 144 DPI 最大化 | 91 | 45 | 28 |
+| 96 DPI 1200x800 (equivalent to a pane) | 70 | 35 | 20 |
+| 96 DPI 1900x1000 (maximized) | 120 | 66 | 40 |
+| 96 DPI 4K full screen | 496 | 264 | 153 |
+| 144 DPI maximized | 91 | 45 | 28 |
 
-スクロールは `InvalidateRect(None)` なので、更新矩形へ絞っても全面のままでした。そこは画素をずらして露出した帯だけを描き直す形で別に手当てしています（#1661。上の [スクロール](#スクロール1661)）。
+Scrolling is `InvalidateRect(None)`, so even narrowing to the update rectangle left it as the whole area. That is handled separately, by shifting pixels and redrawing only the exposed band (#1661. [Scrolling](#scrolling-1661) above).
 
-#### 表示が変わらないことの確かめ方
+#### How to confirm that the display does not change
 
-全面再描画（`dirty` == クライアント全面）は**修正前とまったく同じ経路**なので、同じ状態を部分再描画で作った画面と、`RedrawWindow` で全面再描画し直した画面を撮り比べると、部分再描画だけの欠陥（描き落とし・背景残り・ゴミ）が直接出ます。詳細 / グリッド / グリッド+グループ / ツリー × hover 入場・hover 移動・スクロール直後、＋インライン編集中の 13 通りで**差 0 画素**でした（門番を壊した対照ビルドは 13 通りすべてで赤）。#1661 のスクロールも同じ形で、詳細（スクロールなし・下・上・グループ）／グリッド（下・上・グループ・hover 載せたまま）／ツリーの 9 通りで**差 0 画素**です（露出した帯を無効化しない対照ビルドは 8 通り中 6 通りで赤）。撮り比べの注意:
+A full redraw (`dirty` == the whole client area) is **exactly the same route as before the fix**, so comparing a screen where the same state was made by partial redraw with a screen redrawn in full with `RedrawWindow` directly reveals defects peculiar to partial redraw (drawing omissions, leftover background, garbage). With details / grid / grid + groups / tree × hover enter, hover move, right after scrolling, + during inline editing, in 13 cases the difference was **0 pixels** (a control build with the gatekeeper broken was red in all 13 cases). The scrolling of #1661 is of the same form, and in 9 cases of details (no scroll, down, up, groups) / grid (down, up, groups, with hover kept on) / tree the difference was **0 pixels** (a control build that does not invalidate the exposed band was red in 6 of 8 cases). Notes on the comparison:
 
-- **`PrintWindow` で撮ってはいけません**（#1661 で判明）。呼ぶたびに窓全体を無効化して**全面 `WM_PAINT` を起こす**ので（計測を仕込むと撮影 1 回につき `rcPaint` がクライアント全面のコマが 1 つ出ます）、取り残された画素は撮る前に塗り直されます。**P も F も「撮った瞬間に全面再描画したもの」になり、部分再描画の欠陥は原理的に写りません**——露出した帯を一切無効化しない対照ビルドでも 6/6 が緑になりました。画面から直接コピーする（`Graphics.CopyFromScreen`）と対照は赤くなり、赤い箱が露出した帯（下スクロールなら下端・上スクロールなら上端）と一致します。そのぶんアプリを前面にしておく必要があります（単一インスタンス IPC で自分に前面化させるのが確実）。
-- **静止するまで待つ**（#1661 では 6 コマ連続で同一＋**P を撮ってから 1.2 秒後にもう 1 枚撮り、変わっていないことを門番にする**）。アイコンの非同期解決は**塊で届き、塊の切れ目が待ちより長いことがある**ので、緩いと途中の状態を「静止」と読んで P と F で中身そのものが変わります（実際に 2 度取りこぼし、どちらも「部分側だけ低解像度のプレースホルダーのまま」でした）。
-- **表示モードは決め打ちにしない。** ビュー設定はフォルダー単位で永続化される（#478）ので、起動時にどちらで開くかは前回の実行に依存します。「詳細のつもりでグリッドを撮る」と、片方のレイアウトを 1 度も見ずに全緑になります。`IDM_VIEW_GRID` はトグルなので、実際のモードを機械可読な観測点（計測ログ・列ヘッダーの有無など）で確かめてから合わせること。
-- **インラインリネームの `EDIT` は比較から外す**。子ウィンドウで一覧は描かず（`WS_CLIPCHILDREN`）、キャレットが点滅し続けて静止しません。
-- 画面キャプチャなので**他アプリの通知トーストが重なる**ことがあります（実際に重なりました。#1661 でも Claude の通知が一覧の右下に写り込み、585x140 の偽の赤になりました）。差分が出たらまず外接矩形と切り出しを見ること。**差が出たケースは撮り直す**（トーストは数秒で消えるので、実装の話なら撮り直しても残ります）。
-- スクロールの検証は**戻り方向も入れる**（#1661）。下方向だけだと、露出した帯の項目はアイコン解決がこれから走るぶん**非同期の反映が取り残しを塗り直してしまい**、欠陥が隠れます。解決済みの行へ戻る上方向のスクロールにはその救済がありません。
+- **Do not shoot with `PrintWindow`** (found in #1661). Each call invalidates the whole window and **causes a full `WM_PAINT`** (with instrumentation put in, one frame whose `rcPaint` is the whole client area appears per shot), so the left-over pixels are repainted before shooting. **Both P and F become "what was fully redrawn at the moment of shooting", and defects of partial redraw cannot in principle show** — even a control build that invalidates no exposed band at all came out green in 6/6. Copying directly from the screen (`Graphics.CopyFromScreen`) turns the control red, and the red boxes match the exposed band (the bottom edge for a downward scroll, the top edge for an upward scroll). For that the app must be in the foreground (having it bring itself to the front through the single-instance IPC is reliable).
+- **Wait until it is still** (in #1661, 6 consecutive identical frames + **shoot P, then take one more 1.2 seconds later and use that nothing has changed as the gate**). The asynchronous resolution of icons **arrives in chunks, and the gap between chunks can be longer than the wait**, so if lax, an intermediate state is read as "still" and the content itself changes between P and F (this actually slipped through twice, both times as "only the partial side stayed as the low-resolution placeholder").
+- **Do not hard-code the display mode.** View settings are persisted per folder (#478), so which mode it opens in at startup depends on the previous run. If you "shoot the grid thinking it is details", you get all green without ever seeing one of the layouts. `IDM_VIEW_GRID` is a toggle, so confirm the actual mode with a machine-readable observation point (the measurement log, the presence of column headers, and so on) before aligning it.
+- **Exclude the inline rename `EDIT` from the comparison.** It is a child window, the list does not draw it (`WS_CLIPCHILDREN`), and the caret keeps blinking and does not come to rest.
+- Because it is a screen capture, **another app's notification toast may overlap** (it actually did. In #1661 too, a Claude notification was captured at the lower right of the list and became a false red of 585x140). When a difference appears, first look at the bounding rectangle and the cut-out. **Re-shoot the cases with a difference** (a toast disappears in a few seconds, so if it is about the implementation, it remains after re-shooting).
+- Verification of scrolling **also includes the return direction** (#1661). With the downward direction alone, the items in the exposed band have icon resolution still to run, so **the reflection of the asynchrony repaints the left-over**, and the defect is hidden. Scrolling upward back to resolved rows has no such rescue.
 
-**採らない手（#1651 で実測して却下）:** DirectWrite / Direct2D への置き換えは速さでは十分でした（150 ラベル / 96 DPI で、現行 GDI 12.78ms に対し毎コマ `IDWriteTextLayout` 生成 3.13ms＝4.1 倍、レイアウト保持 0.61ms＝21 倍。`ID2D1DCRenderTarget::BindDC` で既存のバックバッファ DC へ直接描けるので GDI 混在も障害になりません）。**しかし表示が変わります**——同じ文字列・同じフェイス・同じ px で描いて、既定で 30.7%、`DWRITE_RENDERING_MODE_GDI_CLASSIC` / `GDI_NATURAL` でも 29.5% の画素が一致しません。インク画素数は 485 で一致するので、量ではなく**グリフの位置**が動いています。速度のために字形を変えないという方針（#670・#1625）に該当するため採りません。
-
----
-
-## 10. `ListViewOperation` トレイト（公開 API）
-
-既定実装を持つメソッドは、対応する機能を持たないビュー（テストモック等）で no-op / 空値へ縮退します。以下の表は主なもの（網羅は `ListViewOperation`〔`components/specs.rs`〕を正典とする）です。
-
-### ウィンドウ・表示
-
-| メソッド | 説明 |
-| --- | --- |
-| `get_handle()` | `HWND` を返す。位置・サイズは駆動側がこのハンドルを `DeferWindowPos` へ渡して与える（`windows/pane_layout/{dual,single}.rs` の 1 バッチ配置。#1194 でビュー側の `resize()` は廃止） |
-| `set_focus()` | フォーカスを移す |
-| `invalidate()` | 再描画をスケジュールする |
-| `set_visible(visible)` | 表示・非表示を切り替える |
-| `apply_theme(theme, font)` | テーマを適用する。**`font` は使われません**（ビューが `theme` から自前生成・破棄する） |
-| `set_search_highlight(matcher, marked_only)` | インクリメンタルサーチの一致範囲ハイライト（#1469）の照合器を設定する。`None` で消す。`marked_only` はマークサーチ中（#2293）で、真のときは未チェック行を塗らない。§9 |
-| `set_inactive_dim(alpha)` | 非アクティブペインの減光量（地色ベールの不透明度、0 は減光なし）を設定する。値が変わったときだけ再描画する（#1429） |
-| `view_mode()` / `set_view_mode(mode)` | 表示モードの取得／List ⇄ Grid の切替（#535） |
-| `icon_size()` / `set_icon_size(size)` | グリッドのアイコンサイズ段の取得／設定。設定は破棄したサムネイルの安定 ID を返す（#883） |
-| `take_pending_icon_size()` | Ctrl+ホイールで確定した `(ViewMode, IconSize)` を引き取る（#883） |
-| `group_role()` / `set_group_role(role)` | グループ表示の基準の取得／設定。`None` で解除（#880） |
-| `dpi()` | レイアウトに使っている DPI。論理 px の設定値を実ピクセルへ換算する呼び出し側が使う（#883） |
-| `set_placeholder(placeholder)` | 0 件時に描く理由を設定する（#897） |
-
-### モデルとデータ
-
-| メソッド | 説明 |
-| --- | --- |
-| `set_model(model)` | 表示するモデルを差し替える（ビューが所有） |
-| `append_streaming_batch(items)` | ストリーミングバッチを末尾追記（#533） |
-| `apply_diff(diff)` | 1 件の差分を反映し `Option<ListDiffApplied>` を返す（#548） |
-| `item_at(index)` | 表示順 `index` のアイテムを複製して返す（#625） |
-| `for_each_item(f)` | 全アイテムを `(表示 index, 安定 ID, &FileItem)` で走査（#625） |
-| `for_each_unfiltered_item(f)` | 即時フィルターを無視して走査（#861 の比較相手用） |
-| `stable_id(index)` | 表示順 `index` の安定 ID（#540） |
-| `get_item_count()` | 表示中のアイテム総数 |
-| `total_item_count()` | フィルター無視・`..` 除外の全件数（#642） |
-
-### ロール解決
-
-| メソッド | 説明 |
-| --- | --- |
-| `viewport_range()` | 現在の可視範囲を返す |
-| `apply_resolved_icon(source_id, icon)` | 解決済み実アイコン（`IconRef` = 索引＋シェルのオーバーレイ索引, #898）を 1 行へ反映 |
-| `apply_resolved_thumbnail(source_id, thumb)` | サムネイルを LRU へ格納し、**退避された安定 ID の一覧を返す**（#534） |
-| `apply_resolved_cell_text(source_id, column, text)` | 後から求めたセルテキストを 1 行 1 列へ反映（#1105 / #39）。どの列でも行データより優先される |
-| `custom_icon_from_svg(res_id, tint)` | SVG リソースをカスタムアイコンとして登録し iIcon を返す（#656）。`tint: Option<u32>` は `0xRRGGBB`、`None` は元色のまま（#1771） |
-
-### 列
-
-| メソッド | 説明 |
-| --- | --- |
-| `set_columns(theme)` / `update_column_headers(theme)` | 列の作り直し／ヘッダーラベルの更新。**`theme` は使われません**（DPI とロケールから作る） |
-| `set_visible_columns(columns)` / `visible_columns()` | 可視カラムの適用／取得（正準順・Name 必須, #836） |
-| `point_in_header(screen_x, screen_y)` | 座標が List モードのヘッダー帯の内側か（#836） |
-| `apply_saved_column_widths(widths)` | 保存済み列幅（96dpi 論理 px）を適用（#834） |
-| `take_pending_column_widths()` | 確定した列幅マップを取り出す（#834） |
-| `autofit_columns(column)` | 列幅を内容へ合わせる（#1499）。`column` が `Some` ならその列、`None` なら表示中の全列。合わせられたら `true`。結果は `take_pending_column_widths` で引き取って保存する。実ビューの inherent API は `autofit_column(column)` / `autofit_all_columns()` に分かれ、トレイトの `autofit_columns` がそれへ委譲する（`view_ops.rs`） |
-| `request_auto_fit()` | 常時オートフィット（#1829）の合わせ直しを要求する。設定を on にした直後に呼ぶ |
-| `column_at_point(screen_x, screen_y)` | 座標の下にある列の安定 ID（#1499）。ヘッダー帯の外は `None` |
-
-### 選択・フォーカス・チェック
-
-| メソッド | 説明 |
-| --- | --- |
-| `get_selected_item_index()` / `get_selected_item_indices()` | ハイライト選択のインデックス（単一／複数） |
-| `get_focused_item_index()` | フォーカス中アイテムのインデックス |
-| `set_selected_item(index)` | アイテムをハイライト選択 |
-| `remove_selection_and_focus(index)` / `clear_all_selection_and_focus()` | ハイライト/フォーカスの解除（個別／全体） |
-| `ensure_visible(index)` | アイテムをビュー内へスクロール（**可視範囲変化通知は送らない**。#1116） |
-| `scroll_offset()` / `set_scroll_offset(offset)` | スクロール位置（px）の取得／復元（#1407。`ensure_visible` と同じく可視範囲変化通知は送らない） |
-| `is_selected(index)` | チェック状態を返す |
-| `toggle_selection(index)` / `select_all(select)` / `has_any_checked()` | チェックの切替／全チェック・全解除／有無 |
-| `checked_paths()` / `set_checks_by_path(paths)` | チェック中の行の実体パスの採取／パスで指定した行だけをチェックした状態にする（#1407。再列挙をまたぐマークの持ち越し。後者は加算ではなく置き換え） |
-| `mark_by_pattern` / `toggle_mark_by_pattern` / `invert_checks` | パターン一括マークとチェック反転（#860 / #1487）。入力の解析（スイッチ・正規表現）は呼び出し側（Omnibar）が済ませ、ここへは `MarkPatternSpec` が渡る——書式の誤りは利用者へ知らせる必要があり、それができるのは解析した場所だけである |
-| `mark_by_compare(other, criteria)` | フォルダー比較マーク（#861） |
-| `mark_to_end()` / `mark_to_start()` / `mark_range_from_anchor()` / `mark_similar(kind, case)` | カーソル以降／以前のマーク（#1346）、直前のマーク位置からの範囲マーク（#1346）、同じ拡張子／ベース名のマーク（#1459）。いずれも加算で、`..` を除く |
-| `file_type_summaries()` | 表示中の一覧とチェック集合の 2 本のファイルタイプサマリー（#1467）を 1 呼び出しで返す |
-| `export_targets()` | 一覧エクスポート（#1366）の対象。チェック集合（`..` を除く）が空でなければそれ、空なら表示中の全行。2 つ目はチェックから取ったか |
-| `selection_summary()` | 選択の件数・サイズ合計・ファイル有無（#680） |
-
-### ソート・フィルター・対話
-
-| メソッド | 説明 |
-| --- | --- |
-| `take_pending_sort()` | ヘッダークリックで確定したソート要求を取り出す（#540） |
-| `set_sort(spec)` | 同期ソートを適用（#540。`spec` は副キー込みの `SortSpec`、#1462） |
-| `sort_snapshot()` / `apply_sorted_order(spec, order)` | 背景ソートのスナップショット取得／結果適用（#540） |
-| `set_filter(query)` / `filter_active()` | 即時フィルターの適用／有効判定（#642） |
-| `set_held_filter(query)` | `set_filter` と同じ照合で、フォルダーを照合から免除して常に表示する（保持フィルター #1347、#2229）。§8 |
-| `filter_reads_metadata()` / `mark_awaits_metadata()` | 即時フィルターがメタデータ条件を含むか（#2572）／表示中の行にメタデータ未走査のファイルがあるか（#2578）。既定は `false`。§6・§8 |
-| `index_at_point(screen_x, screen_y)` | 座標の下にある行の表示 index（#884。余白は `None`） |
-| `folder_index_at(x, y)` | ドロップ可能なフォルダー行の表示 index（#587） |
-| `take_pending_drop()` | 確定したドロップ情報を取り出す（#587） |
-| `begin_inline_rename(index)` / `take_pending_rename()` | インラインリネームの開始／確定値の取り出し（#899） |
-
-ツリーモードのノード操作（`set_children` / `expand_node` / `take_pending_expand` 等）は別トレイト `TreeViewOperation` にあります。詳細は [treeview.md](treeview.md) を参照。
+**Option not taken (measured in #1651 and rejected):** replacing it with DirectWrite / Direct2D was sufficient in speed (for 150 labels at 96 DPI, against 12.78ms of the current GDI, creating an `IDWriteTextLayout` every frame is 3.13ms = 4.1 times, and holding the layout is 0.61ms = 21 times. `ID2D1DCRenderTarget::BindDC` can draw directly onto the existing back-buffer DC, so mixing with GDI is not an obstacle either). **But the display changes** — drawing the same string, same face and same px, 30.7% of the pixels by default, and 29.5% even with `DWRITE_RENDERING_MODE_GDI_CLASSIC` / `GDI_NATURAL`, do not match. The number of ink pixels matches at 485, so it is not the amount but **the position of the glyphs** that moved. It is not adopted because it falls under the policy of not changing the glyph shapes for the sake of speed (#670, #1625).
 
 ---
 
-## 11. 依存関係
+## 10. The `ListViewOperation` trait (public API)
 
-### ビューが依存するもの
+Methods that have a default implementation degrade to no-op / an empty value in views that lack the corresponding feature (test mocks and so on). The tables below are the main ones (for the full list, `ListViewOperation` (`components/specs.rs`) is canonical).
 
-| 依存先 | 用途 |
+### Window and display
+
+| Method | Description |
 | --- | --- |
-| `application/item_model.rs` | 表示データモデル（`ItemModel` / `ItemRoles` / `IconRef` / `SortRole`） |
-| `application/roles_updater.rs` | 可視範囲の非同期ロール解決（`ViewportRange` / `ThumbBitmap`） |
-| `application/folder_compare.rs` | フォルダー比較マーク（`FolderIndex` / `CompareCriteria`, #861 / #1349） |
-| `domain/name_matcher.rs` | 即時フィルター・パターンマークの照合（#642 / #860） |
-| `application/item_condition.rs` | 即時フィルターのトークン文法の解釈と照合（名前部＋`type:` / `after:` / `before:` / `size:` / `attr:`、#1356） |
-| `components/specs.rs` | ポート定義（`ListViewOperation` / `TreeViewOperation` / `ListDiff` / `PendingDrop`） |
-| `components/info_tip.rs` | hover 滞留のインフォチップ（#896）とそのサムネイル（#1435） |
-| `presentation/theme` | カラートークン（`ColorTokens`）・タイポグラフィ・DPI スケーリング |
-| `presentation/gdiplus` | アンチエイリアス描画（角丸バックプレート等） |
-| `presentation/glyph_icon` | プレースホルダーの Fluent グリフ（#897） |
-| `presentation/icon_helper` | システムイメージリスト・シェルアイコン取得 |
-| `presentation/text_ellipsis.rs` | 名前列とグリッドのラベルの中間省略（`fit_with_extension`, #1470 / #1554）。結果のキャッシュは `item_list_view/label_layout.rs`（#1625） |
-| `presentation/utils.rs` | 選択サマリの集計（`SelectionSummary` / `summarize_selection`, #680） |
+| `get_handle()` | Returns the `HWND`. The driving side gives the position and size by passing this handle to `DeferWindowPos` (the 1-batch placement of `windows/pane_layout/{dual,single}.rs`. The view-side `resize()` was removed in #1194) |
+| `set_focus()` | Moves the focus |
+| `invalidate()` | Schedules a redraw |
+| `set_visible(visible)` | Switches show / hide |
+| `apply_theme(theme, font)` | Applies the theme. **`font` is not used** (the view creates and destroys it itself from `theme`) |
+| `set_search_highlight(matcher, marked_only)` | Sets the matcher for the match-range highlight of the incremental search (#1469). `None` clears it. `marked_only` is during a mark search (#2293), and when true, unchecked rows are not painted. §9 |
+| `set_inactive_dim(alpha)` | Sets the dimming amount of the inactive pane (the opacity of the base-color veil, 0 is no dimming). Redraws only when the value changes (#1429) |
+| `view_mode()` / `set_view_mode(mode)` | Get the display mode / switch List ⇄ Grid (#535) |
+| `icon_size()` / `set_icon_size(size)` | Get / set the grid's icon size step. Setting returns the stable IDs of the discarded thumbnails (#883) |
+| `take_pending_icon_size()` | Takes the `(ViewMode, IconSize)` confirmed by Ctrl+wheel (#883) |
+| `group_role()` / `set_group_role(role)` | Get / set the criterion of the group display. `None` clears it (#880) |
+| `dpi()` | The DPI used for the layout. Used by callers that convert a setting value in logical px to real pixels (#883) |
+| `set_placeholder(placeholder)` | Sets the reason to draw when there are 0 items (#897) |
 
-### ビューを保持・駆動するもの
+### Model and data
 
-| 呼び出し側 | 関係 |
+| Method | Description |
 | --- | --- |
-| `window_state/tab.rs` | `Tab` 内で `Option<Box<dyn ListViewOperation>>` として保持 |
-| `components/pane.rs` | `Pane` 経由で active tab にアクセス |
-| `windows/listview_notify_handler.rs` | `ILVN_*` 通知の受け側（詳細/グリッド） |
-| `window_state/roles_controller.rs` | ロール解決の seed / 投入 / pause / resume |
-| `window_state/view_settings_controller.rs` | 表示モード・可視カラム・隠しファイル表示のトグル |
+| `set_model(model)` | Replaces the model to display (owned by the view) |
+| `append_streaming_batch(items)` | Appends a streaming batch to the end (#533) |
+| `apply_diff(diff)` | Reflects one diff and returns `Option<ListDiffApplied>` (#548) |
+| `item_at(index)` | Returns a clone of the item at display order `index` (#625) |
+| `for_each_item(f)` | Scans all items as `(display index, stable ID, &FileItem)` (#625) |
+| `for_each_unfiltered_item(f)` | Scans ignoring the quick filter (for the comparison partner of #861) |
+| `stable_id(index)` | The stable ID of display order `index` (#540) |
+| `get_item_count()` | The total number of items being displayed |
+| `total_item_count()` | The total count ignoring the filter and excluding `..` (#642) |
+
+### Role resolution
+
+| Method | Description |
+| --- | --- |
+| `viewport_range()` | Returns the current visible range |
+| `apply_resolved_icon(source_id, icon)` | Reflects a resolved real icon (`IconRef` = index + the shell's overlay index, #898) onto 1 row |
+| `apply_resolved_thumbnail(source_id, thumb)` | Stores a thumbnail in the LRU and **returns the list of evicted stable IDs** (#534) |
+| `apply_resolved_cell_text(source_id, column, text)` | Reflects a cell text obtained later onto 1 row, 1 column (#1105 / #39). It takes priority over the row data in any column |
+| `custom_icon_from_svg(res_id, tint)` | Registers an SVG resource as a custom icon and returns the iIcon (#656). `tint: Option<u32>` is `0xRRGGBB`, and `None` leaves the original color (#1771) |
+
+### Columns
+
+| Method | Description |
+| --- | --- |
+| `set_columns(theme)` / `update_column_headers(theme)` | Rebuild the columns / update the header labels. **`theme` is not used** (they are built from the DPI and the locale) |
+| `set_visible_columns(columns)` / `visible_columns()` | Apply / get the visible columns (canonical order, Name required, #836) |
+| `point_in_header(screen_x, screen_y)` | Whether the coordinates are inside the List-mode header band (#836) |
+| `apply_saved_column_widths(widths)` | Applies the saved column widths (96dpi logical px) (#834) |
+| `take_pending_column_widths()` | Takes out the confirmed column width map (#834) |
+| `autofit_columns(column)` | Fits column widths to the content (#1499). If `column` is `Some`, that column; if `None`, all displayed columns. Returns `true` if fitted. The result is taken with `take_pending_column_widths` and saved. The real view's inherent API is split into `autofit_column(column)` / `autofit_all_columns()`, and the trait's `autofit_columns` delegates to them (`view_ops.rs`) |
+| `request_auto_fit()` | Requests the re-fit of always-autofit (#1829). Called right after turning the setting on |
+| `column_at_point(screen_x, screen_y)` | The stable ID of the column under the coordinates (#1499). `None` outside the header band |
+
+### Selection, focus and check
+
+| Method | Description |
+| --- | --- |
+| `get_selected_item_index()` / `get_selected_item_indices()` | The index of the highlight selection (single / multiple) |
+| `get_focused_item_index()` | The index of the focused item |
+| `set_selected_item(index)` | Highlight-selects an item |
+| `remove_selection_and_focus(index)` / `clear_all_selection_and_focus()` | Clear highlight/focus (individual / all) |
+| `ensure_visible(index)` | Scrolls an item into the view (**does not send the visible-range change notification**. #1116) |
+| `scroll_offset()` / `set_scroll_offset(offset)` | Get / restore the scroll position (px) (#1407. Like `ensure_visible`, it does not send the visible-range change notification) |
+| `is_selected(index)` | Returns the check state |
+| `toggle_selection(index)` / `select_all(select)` / `has_any_checked()` | Toggle a check / check all or clear all / whether any exist |
+| `checked_paths()` / `set_checks_by_path(paths)` | Capture the real paths of the checked rows / put only the rows specified by path into the checked state (#1407. Carrying marks across re-enumerations. The latter is replacement, not addition) |
+| `mark_by_pattern` / `toggle_mark_by_pattern` / `invert_checks` | Bulk pattern marking and check inversion (#860 / #1487). The parsing of the input (switches, regular expressions) is done by the caller (the address bar), and a `MarkPatternSpec` is passed here — a format error must be conveyed to the user, and only the place that parsed it can do that |
+| `mark_by_compare(other, criteria)` | Folder comparison mark (#861) |
+| `mark_to_end()` / `mark_to_start()` / `mark_range_from_anchor()` / `mark_similar(kind, case)` | Mark from the cursor onward / backward (#1346), range mark from the position of the last mark (#1346), mark of the same extension / base name (#1459). All are additive and exclude `..` |
+| `file_type_summaries()` | Returns the 2 file type summaries (#1467), of the displayed list and of the check set, in 1 call |
+| `export_targets()` | The target of the list export (#1366). If the check set (excluding `..`) is not empty, that; if empty, all displayed rows. The 2nd value is whether it was taken from the checks |
+| `selection_summary()` | The selection's count, total size and presence of files (#680) |
+
+### Sort, filter and interaction
+
+| Method | Description |
+| --- | --- |
+| `take_pending_sort()` | Takes out the sort request confirmed by a header click (#540) |
+| `set_sort(spec)` | Applies a synchronous sort (#540. `spec` is a `SortSpec` including secondary keys, #1462) |
+| `sort_snapshot()` / `apply_sorted_order(spec, order)` | Take the snapshot of a background sort / apply the result (#540) |
+| `set_filter(query)` / `filter_active()` | Apply the quick filter / whether it is active (#642) |
+| `set_held_filter(query)` | With the same matching as `set_filter`, exempts folders from matching and always shows them (held filter #1347, #2229). §8 |
+| `filter_reads_metadata()` / `mark_awaits_metadata()` | Whether the quick filter includes a metadata condition (#2572) / whether the displayed rows include files with metadata not yet scanned (#2578). Default `false`. §6, §8 |
+| `index_at_point(screen_x, screen_y)` | The display index of the row under the coordinates (#884. `None` for a margin) |
+| `folder_index_at(x, y)` | The display index of a folder row that can be dropped on (#587) |
+| `take_pending_drop()` | Takes out the confirmed drop information (#587) |
+| `begin_inline_rename(index)` / `take_pending_rename()` | Start the inline rename / take out the confirmed value (#899) |
+
+The node operations of the tree mode (`set_children` / `expand_node` / `take_pending_expand` and so on) are in the separate trait `TreeViewOperation`. For details, see [treeview.md](treeview.md).
 
 ---
 
-## 12. リソース管理
+## 11. Dependencies
 
-- ビューの `HWND` は親ウィンドウ（`MainWindow`）の破棄に伴い自動破棄されます。`DestroyWindow` の明示的呼び出しは不要です。
-- `ViewState` は `GWLP_USERDATA` に `Box` で格納され、`WM_DESTROY` で解放されます。同時に 7 本のタイマー（スクロール停止〔ID 1〕・自動スクロール〔2〕・スプリングローディング〔3〕・インフォチップの表示待ち〔4〕と自動消去〔5〕・hover フェード〔`HOVER_FADE_TIMER_ID` = 6〕・常時オートフィットのデバウンス〔`AUTOFIT_TIMER_ID` = 7〕）を `KillTimer` し、`RevokeDragDrop` で `IDropTarget` を、`DeleteObject` で描画フォント（`HFONT`）とカスタムイメージリストを解放します。
-- 編集中に破棄された場合の `EDIT` 背景ブラシ（#899）も明示解放が要ります。子ウィンドウ自体は親の破棄で消えますが、GDI ブラシはそれでは解放されません。
-- システムイメージリストは**共有ハンドルなので破棄しません**。カスタムアイコン用のリストだけがビューの所有物です（システムリストの複製にすると、複製後にシェルへ登録されたアイコン index が範囲外になり空白描画になるため独立させています）。
-- サムネイルの `HBITMAP` は `ThumbnailCache` が所有し、容量超過・`set_model`・ビュー破棄で `Box<dyn ThumbBitmap>` の drop を通じて `DeleteObject` されます。
+### What the view depends on
+
+| Depends on | Purpose |
+| --- | --- |
+| `application/item_model.rs` | The display data model (`ItemModel` / `ItemRoles` / `IconRef` / `SortRole`) |
+| `application/roles_updater.rs` | Asynchronous role resolution of the visible range (`ViewportRange` / `ThumbBitmap`) |
+| `application/folder_compare.rs` | Folder comparison mark (`FolderIndex` / `CompareCriteria`, #861 / #1349) |
+| `domain/name_matcher.rs` | Matching for the quick filter and pattern marks (#642 / #860) |
+| `application/item_condition.rs` | Interpretation and matching of the quick filter's token grammar (the name part + `type:` / `after:` / `before:` / `size:` / `attr:`, #1356) |
+| `components/specs.rs` | Port definitions (`ListViewOperation` / `TreeViewOperation` / `ListDiff` / `PendingDrop`) |
+| `components/info_tip.rs` | The info tip of hover dwell (#896) and its thumbnail (#1435) |
+| `presentation/theme` | Color tokens (`ColorTokens`), typography, DPI scaling |
+| `presentation/gdiplus` | Anti-aliased drawing (rounded backplates and so on) |
+| `presentation/glyph_icon` | The Fluent glyph of the placeholder (#897) |
+| `presentation/icon_helper` | System image list and shell icon retrieval |
+| `presentation/text_ellipsis.rs` | The middle ellipsis of the name column and the grid label (`fit_with_extension`, #1470 / #1554). The cache of the result is `item_list_view/label_layout.rs` (#1625) |
+| `presentation/utils.rs` | Aggregation of the selection summary (`SelectionSummary` / `summarize_selection`, #680) |
+
+### What holds and drives the view
+
+| Caller | Relationship |
+| --- | --- |
+| `window_state/tab.rs` | Held inside `Tab` as `Option<Box<dyn ListViewOperation>>` |
+| `components/pane.rs` | Accesses the active tab through `Pane` |
+| `windows/listview_notify_handler.rs` | The receiving side of `ILVN_*` notifications (details / grid) |
+| `window_state/roles_controller.rs` | Seed / submission / pause / resume of role resolution |
+| `window_state/view_settings_controller.rs` | Toggles for display mode, visible columns and showing hidden files |
+
+---
+
+## 12. Resource management
+
+- The view's `HWND` is destroyed automatically along with the destruction of the parent window (`MainWindow`). An explicit call of `DestroyWindow` is not needed.
+- `ViewState` is stored in `GWLP_USERDATA` as a `Box` and released in `WM_DESTROY`. At the same time it calls `KillTimer` for 7 timers (scroll stop (ID 1), auto-scroll (2), spring loading (3), the info tip's display wait (4) and auto-dismiss (5), the hover fade (`HOVER_FADE_TIMER_ID` = 6), and the debounce of always-autofit (`AUTOFIT_TIMER_ID` = 7)), releases the `IDropTarget` with `RevokeDragDrop`, and the drawing font (`HFONT`) and the custom image list with `DeleteObject`.
+- The `EDIT` background brush (#899) when destroyed during editing also needs explicit release. The child window itself disappears with the destruction of the parent, but a GDI brush is not released by that.
+- The system image list is **a shared handle, so it is not destroyed**. Only the list for custom icons is owned by the view (it is kept independent because, if made a copy of the system list, icon indices registered with the shell after the copy would be out of range and be drawn blank).
+- The thumbnail `HBITMAP`s are owned by `ThumbnailCache` and `DeleteObject`ed through the drop of `Box<dyn ThumbBitmap>` on capacity overflow, `set_model` and view destruction.

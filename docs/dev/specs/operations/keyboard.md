@@ -253,7 +253,7 @@ OneDrive 個人用・OneDrive for Business / SharePoint・Box・Dropbox のフ�
 属するグループを畳み、フォーカスをその見出しへ移します。見出しにフォーカスがある間は `→` /
 `Enter` / `Space` で展開、`↑` / `↓` で隣のアイテム行へ抜けます。グループ表示していない一覧では
 どちらも従来どおり何もしません（グリッド表示の `←` / `→` は水平移動）。詳細は
-[listview.md § グループ表示](../ui/listview.md#グループ表示880) 参照。
+[listview.md § グループ表示](../ui/listview.md#group-display-880) 参照。
 
 **注記**: `Ctrl+マウスホイール` は束縛テーブル（`BINDINGS`）ではなく、ファイル一覧ビューの
 `WM_MOUSEWHEEL` が直接扱います（キーではなくマウス操作のため）。`config.toml` の `[keybindings]`
@@ -596,7 +596,7 @@ Explorer 等との競合を減らすため「修飾+A〜Z の予約」（#1379�
 | 編集キー | `Insert` / `End` | `End` は末尾へ移動（コントロール既定）。`Insert` は素通ししますが、既定が無いので何も起きません（#1576 まで飲み込まれていました） |
 | `Shift`+編集キー | `Shift+Insert` / `Shift+End` | 同上 |
 | 矢印 | `Left` / `Right` / `Up` / `Down` | コントロール既定（カーソル移動・グリッドの水平移動・ツリーの展開/折りたたみ・グループ見出しの折りたたみ）。**詳細表示では `←` / `→` は元々無反応** |
-| `Shift`+矢印 | `Shift+Left` / `Shift+Right` / `Shift+Up` / `Shift+Down` | 範囲選択（`Shift+↑` / `Shift+↓`。グリッドでは `Shift+←` / `Shift+→` も）。ハイライトと同時にチェック（操作対象）も通過区間へ連動する（#1423。規約は [一覧仕様 6 章](../ui/listview.md#キーボードでの範囲選択1423)） |
+| `Shift`+矢印 | `Shift+Left` / `Shift+Right` / `Shift+Up` / `Shift+Down` | 範囲選択（`Shift+↑` / `Shift+↓`。グリッドでは `Shift+←` / `Shift+→` も）。ハイライトと同時にチェック（操作対象）も通過区間へ連動する（#1423。規約は [一覧仕様 6 章](../ui/listview.md#range-selection-with-the-keyboard-1423)） |
 | ページ | `PageUp` / `PageDown` / `Shift+PageUp` / `Shift+PageDown` | 1 ページ分のフォーカス移動（コントロール既定。#878） |
 
 <!-- /free-keys:free -->
@@ -771,9 +771,9 @@ JIS でも US でもない配列（独・仏など）は JIS の既定のまま�
 ---
 **補足**: アドレスバーにフォーカスがある状態で **Enter** を押すと、入力されたパスへ移動します。
 **Ctrl+Backspace** は直前のパスセグメントを削除します（選択中はその選択部分のみ）。詳細は
-[address_bar.md § 単語削除](../ui/address_bar.md#4-単語削除ctrlbackspace) 参照。
+[address_bar.md § 単語削除](../ui/address_bar.md#4-word-deletion-ctrlbackspace) 参照。
 
 **補足**: パス編集中にサブフォルダーの入力補完候補が開いている間は、キーの意味が変わります。
 **↑** / **↓** は候補の選択（選んだだけではその場所へ移動しません。**Enter** で移動）、**Tab** は選択中の候補（無ければ先頭）の
 確定、**Escape** は候補だけを閉じてパス編集を続けます（もう一度押すと従来どおりパス編集自体を
-終えます）。詳細は [address_bar.md § 11 サブフォルダーの入力補完](../ui/address_bar.md#11-サブフォルダーの入力補完1377) 参照。
+終えます）。詳細は [address_bar.md § 11 サブフォルダーの入力補完](../ui/address_bar.md#11-subfolder-input-completion-1377) 参照。

@@ -93,7 +93,7 @@ TOML へ直接シリアライズ／デシリアライズされる。
 
 | フィールド | 型 | 既定 | 意味 |
 | --- | --- | --- | --- |
-| `x` / `y` | `i32` | `100` / `100` | ウィンドウ左上座標。`GetWindowPlacement` の `rcNormalPosition` 由来の**ワークスペース座標**（実ピクセル）で、復元も `SetWindowPlacement` で行う。**起動時に画面外でないか検証**し、どのモニターにも載っていなければ主モニター中央へ復帰する（設定は書き換えない。[UI 仕様](../ui/layout.md#ウィンドウ位置の復元と画面外復帰1419)） |
+| `x` / `y` | `i32` | `100` / `100` | ウィンドウ左上座標。`GetWindowPlacement` の `rcNormalPosition` 由来の**ワークスペース座標**（実ピクセル）で、復元も `SetWindowPlacement` で行う。**起動時に画面外でないか検証**し、どのモニターにも載っていなければ主モニター中央へ復帰する（設定は書き換えない。[UI 仕様](../ui/layout.md#restoring-the-window-position-and-returning-from-off-screen-1419)） |
 | `width` / `height` | `i32` | `1024` / `768` | ウィンドウサイズ |
 | `is_maximized` | `bool` | `false` | 最大化状態 |
 | `is_dual_pane` | `bool` | `false` | 2 画面分割の有無 |
@@ -1088,7 +1088,7 @@ natural = true
 
 - 有効なら `img1 / img2 / img10`、無効なら素の辞書順で `img1 / img10 / img2`。
   規則の詳細（先行ゼロの扱い・Explorer と一致しない範囲）は
-  [listview.md の「自然順ソート」](../ui/listview.md#自然順ソート1357)。
+  [listview.md の「自然順ソート」](../ui/listview.md#natural-order-sort-1357)。
 - 設定ダイアログの「表示 › 一覧」から切り替えます。OK した時点で、開いている全ペイン・
   全タブの一覧とツリーが**即座に**並べ替え直されます（再起動も再列挙も不要）。
 - 無効にすると名前の照合キーを作らなくなるため、大量件数でのソートのコストも #1357 以前へ
@@ -1572,7 +1572,7 @@ clipboard_history_size = 15
   効くのはコピーと、ボリューム / FS を跨ぐ移動です。
 - **クラウド / 接続先はベストエフォート。** 宛先 FS の
   `WritableFileSystem::timestamp_change_support()` が `None` 以外を返す場合だけ書き戻します
-  （宣言は[§4.3 の表](../ui/dialogs/properties.md#43-filesystem-側の対応能力照会)）。
+  （宣言は[§4.3 の表](../ui/dialogs/properties.md#43-filesystem-support-capability-query)）。
   書き戻しに失敗しても**転送そのものは失敗させません**
   （バイトはもう運び終わっており、日時が揃わないことを「コピーに失敗しました」と呼ぶのは事実に
   反する）。失敗は warn ログに残ります。
@@ -2339,7 +2339,7 @@ alternating_row_dark  = "#353535"
   （#1430 の時点では hover が白へ潰れて逆転していた。#1937 で `accent_wash` に色味の下限を
   入れて解消。下限は HSV 彩度が 60% を割るアクセント全般に効くので、色味があっても淡色の
   実値は動く）。
-  詳細と実測値は [ListView 仕様の「描画」](../ui/listview.md#9-描画)。
+  詳細と実測値は [ListView 仕様の「描画」](../ui/listview.md#9-drawing)。
 - 色は文字列で持ち、**読めない綴りはそのキーだけを捨てて**導出色へ落ちる（`file_colors` と
   同じ理由——型で持つと値 1 つの誤りで `AppConfig` 全体のデシリアライズが失敗し、
   `ConfigRepository::load` が設定をまるごと既定へ戻す）。
@@ -2358,7 +2358,7 @@ alternating_row_dark  = "#353535"
   再適用・設定変更（`Theme` ごと作り直される）・ハイコントラスト切替がすべて自動で覆われる。
   値を別経路で配ると、新しく作ったタブだけ設定が効かないまま残る。
 - 重なりの優先順位（選択・hover・カーソル行との関係）は
-  [ListView 仕様の「描画」](../ui/listview.md#9-描画)。
+  [ListView 仕様の「描画」](../ui/listview.md#9-drawing)。
 
 実装: `src/domain/config.rs`（`ThemeConfig` の 3 キー）・
 `src/presentation/theme/color_tokens.rs`（`list_alternating_fill` の導出）・
@@ -2419,7 +2419,7 @@ auto_hide = false
   即時フィルター `filter` と同じオプトインにしてあります。設定ダイアログの「表示 › 一覧」に ON/OFF の
   チェックボックスがあります。
 - **フォルダー個別（`folder_views`）ではなくアプリ全体**です。この設定の価値は「開いた先で毎回
-  合っている」ことなので、フォルダーごとに入れて回るなら[明示操作のオートフィット](../ui/listview.md#オートフィット1499)
+  合っている」ことなので、フォルダーごとに入れて回るなら[明示操作のオートフィット](../ui/listview.md#autofit-1499)
   （列境界のダブルクリック / ヘッダー右クリック、#1499）で足りてしまい、設定として分けた意味が
   消えます。並べ替えの `sort` がアプリ全体である理由と同じ形の判断です。
 - **on のあいだ、列幅は config へ書かれません。** オートフィットの結果もヘッダードラッグで変えた
@@ -2427,11 +2427,11 @@ auto_hide = false
   しまうと、開いたフォルダーの数だけ「最後に見たときの内容幅」が溜まり、off へ戻した利用者に
   身に覚えのない幅が残ります。off の間に保存した幅は無傷で、off に戻すとそのまま復活します
   （設定ダイアログで off にした瞬間に、開いている全タブへ解決済みの保存幅を引き直します）。
-- 合わせ直す契機と負荷の測定値は[一覧ビュー仕様](../ui/listview.md#常時オートフィット1829)に
+- 合わせ直す契機と負荷の測定値は[一覧ビュー仕様](../ui/listview.md#always-autofit-1829)に
   あります。
 - **`auto_hide` は既定オン**です。隠すのは描画だけで、手動の列の表示/非表示
   （`folder_views` の `visible_columns`）は書き換えません。オフにすると、従来どおり右端の列が
-  ペインの外で切れます。判定規則と優先度は[一覧ビュー仕様](../ui/listview.md#列の自動非表示1422)に
+  ペインの外で切れます。判定規則と優先度は[一覧ビュー仕様](../ui/listview.md#automatic-hiding-of-columns-1422)に
   あります。
 
 実装: `src/presentation/itemviews/item_list_view/autofit.rs`（フラグ・印・デバウンス・実行）・

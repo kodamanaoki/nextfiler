@@ -89,7 +89,7 @@ If the latter were the default set, a column that is hidden by default would nev
 
 1. Add one `ColumnDef` line to [`BUILTIN_COLUMNS`] in `columns.rs` (the order is the canonical order of toggleable columns).
    Add a public constant too if needed (`pub const FOO: ColumnId = ColumnId("foo");`). For `hide_priority`, choose
-   a value that does not overlap the existing columns, and also update [the priority table of the list view specification](../specs/ui/listview.md) (the automatic column hiding section, #1422).
+   a value that does not overlap the existing columns, and also update [the priority table of the list view specification](../specs/ui/listview.md#automatic-hiding-of-columns-1422) (#1422).
 2. If the value referenced by the `value` closure is not in `ItemRoles`, add one field to `ItemRoles` and fill it in
    `file_item_roles` (`item_model.rs`). **For a value that cannot be obtained by enumeration (= outside the FS),
    use the asynchronous resolution route in the next section instead of this procedure.** See also "Policy for extending FileItem metadata" below.
@@ -200,7 +200,7 @@ whereas metadata **reads all unscanned files when a metadata role enters the sor
 (resolution of only the visible range leaves rows off screen without values, so they cannot be ordered). The comparison key `SortKey.metadata`
 distinguishes "not scanned" from "scanned and no value" (`MetadataKey`), and rebuilding on a diff returns it to not scanned. The scan result is distributed from the same single result with
 `set_item_metadata` to the comparison key and `apply_metadata_cells` to the cell display.
-The entry points, cancellation and the rule of placing items with no value at the end are in the [list view specification](../specs/ui/listview.md) (the section on sorting by metadata columns, #1385).
+The entry points, cancellation and the rule of placing items with no value at the end are in the [list view specification](../specs/ui/listview.md#sorting-the-metadata-columns-1385) (#1385).
 
 ## Row drawing attributes (the extension axis for colors and overlays)
 
@@ -449,7 +449,7 @@ for flat-id clouds (Google Drive / Box) it becomes "assigned but doesn't appear"
 ## Related
 
 - Visible column switching and persistence (#836): `ViewProperties.visible_columns` is saved as a sequence of strings of `ColumnId::as_str()`.
-  For details, see [ListView column definitions](../specs/ui/listview.md) (the column definitions section) and the `ViewProperties` item of
+  For details, see [ListView column definitions](../specs/ui/listview.md#5-column-definitions) and the `ViewProperties` item of
   [Settings and configuration](../specs/operations/configuration.md).
 - Column width dragging / persistence (#834) and auto-fit (#1499): `ColumnState.widths` is keyed by `ColumnId`.
   The target columns of auto-fit are also carried by `ColumnId` rather than by order index (#1440).
@@ -459,7 +459,7 @@ for flat-id clouds (Google Drive / Box) it becomes "assigned but doesn't appear"
   use it as a secondary key as is (the `sort-then-by-*` command is added in step 5 above).
 - Visible-range-based role resolution (#534 / #1104 / #1116 / #1121): the unit of submission of asynchronously resolved columns and the
   re-seed rule during streaming are in `src/application/roles_updater.rs` and
-  the "When resolution is submitted" section of [../specs/ui/listview.md](../specs/ui/listview.md).
+  the [When to submit resolution](../specs/ui/listview.md#when-to-submit-resolution-1116--1121) section of the list view specification.
 - The cloud sync state "Status" column (#1105): the first example of an asynchronously resolved column (`resolved_role`) and default-hidden
   (`default_visible`). The value is `System.StorageProviderState`
   (`src/infrastructure/sync_status.rs`). For Cloud Files items whose property is empty

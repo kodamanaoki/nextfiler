@@ -1,20 +1,20 @@
-# ToastNotification 仕様
+# ToastNotification Specification
 
-## 1. 概要
+## 1. Overview
 
-`ToastManager` は操作結果（コピー完了・エラー等）をウィンドウ左下にポップアップ通知します。複数のトーストはスタック表示され、一定時間後に自動消去されます。クリックで即座に閉じることもできます。クリック時に URI を開くこともできます（#803 の更新通知でリリースページへ誘導するのに使用）。
+`ToastManager` shows the result of an operation (copy complete, an error, and so on) as a popup notification at the lower left of the window. Multiple toasts are displayed stacked and are removed automatically after a certain time. They can also be closed immediately by a click. A URI can also be opened on a click (used to guide the user to the release page in the update notification of #803).
 
-- **ウィンドウクラス:** カスタム `NextFilerToast`（クラススタイル `CS_DROPSHADOW`、クラスカーソル `IDC_ARROW`〔#1746、§9〕）
-- **ウィンドウスタイル:** `WS_POPUP` / 拡張スタイル `WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`
-- **実装ファイル:** `src/presentation/components/toast_notification.rs`
+- **Window class:** the custom `NextFilerToast` (class style `CS_DROPSHADOW`, class cursor `IDC_ARROW` [#1746, §9])
+- **Window style:** `WS_POPUP` / extended style `WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`
+- **Implementation file:** `src/presentation/components/toast_notification.rs`
 
-`WS_EX_NOACTIVATE` と表示時の `SW_SHOWNA` により、トーストが出てもアクティブウィンドウとフォーカスは移りません（入力中に通知が挟まっても打鍵は奪われない）。`WS_EX_TOOLWINDOW` はタスクバー / Alt+Tab に現れないようにするためのもので、`WS_EX_TOPMOST` は最前面へ置いて背後に隠れないようにするためのものです。
+Thanks to `WS_EX_NOACTIVATE` and `SW_SHOWNA` at display time, the active window and the focus do not move even when a toast appears (a notification that gets in the middle of typing does not steal keystrokes). `WS_EX_TOOLWINDOW` is to keep it from appearing on the taskbar / in Alt+Tab, and `WS_EX_TOPMOST` is to put it frontmost so that it is not hidden behind other windows.
 
-配色はカラートークン（#671）から導出し、テーマ（ライト / ダーク / ハイコントラスト）に追随します（§4）。`CS_DROPSHADOW` を付けているのは、テーマ由来の地と枠が背面の面と数階調しか離れないため、浮いている感じを配色ではなく OS のドロップシャドウで出すためです（#1108）。同型の自前ポップアップである InfoTip（#896）と同じ扱いです。
+The colors are derived from the color tokens (#671) and follow the theme (light / dark / high contrast) (§4). `CS_DROPSHADOW` is attached because the theme-derived background and border are only a few levels away from the surface behind them, so the sense of floating is produced not by the colors but by the OS drop shadow (#1108). It is handled the same as the InfoTip (#896), an own popup of the same type.
 
 ---
 
-## 2. 構造体
+## 2. Structure
 
 ```rust
 pub struct ToastManager {
@@ -48,228 +48,227 @@ pub struct ToastColors {
 }
 ```
 
-| フィールド | 型 | 説明 |
+| Field | Type | Description |
 | --- | --- | --- |
-| `parent` | `HWND` | 親ウィンドウハンドル（位置計算に使用） |
-| `bottom_offset` | `i32` | ステータスバー等の高さ（96dpi 基準 px） |
-| `dpi` | `u32` | 現在の DPI。生成時に `GetDpiForWindow(parent)` から採り、以後は `WM_DPICHANGED` が `update_dpi` で差し替える |
-| `colors` | `ToastColors` | 現在のテーマから導出した配色。`apply_theme` で差し替える |
-| `active_toasts` | `Vec<HWND>` | 表示中のトーストウィンドウハンドル一覧 |
-| `pending` | `Vec<ToastOptions>` | 主窓が画面に無い間に来た通知。非表示（#2200）と最小化（#2206）の両方。画面へ戻ったときに来た順に出す。§11 |
-| `history` | `NotificationHistory` | 出した通知の控え（#1411）。§10 |
+| `parent` | `HWND` | The parent window handle (used for position calculation) |
+| `bottom_offset` | `i32` | The height of the status bar and the like (px at 96dpi) |
+| `dpi` | `u32` | The current DPI. It is taken from `GetDpiForWindow(parent)` at creation, and afterwards `WM_DPICHANGED` replaces it with `update_dpi` |
+| `colors` | `ToastColors` | The colors derived from the current theme. Replaced with `apply_theme` |
+| `active_toasts` | `Vec<HWND>` | The list of window handles of the toasts being displayed |
+| `pending` | `Vec<ToastOptions>` | Notifications that arrived while the main window was not on the screen. Both hidden (#2200) and minimized (#2206). They are shown in order of arrival when it returns to the screen. §11 |
+| `history` | `NotificationHistory` | The record of the notifications shown (#1411). §10 |
 
 ---
 
-## 3. レイアウト定数（96dpi 基準）
+## 3. Layout constants (at 96dpi)
 
-| 定数 | 値 | 説明 |
+| Constant | Value | Description |
 | --- | --- | --- |
-| `TOAST_WIDTH` | 320px | トースト幅 |
-| `TOAST_HEIGHT` | 56px | トーストの最小の高さ（文言が 2 行までならこの高さ。3 行目から伸びる） |
-| `TOAST_MARGIN` | 16px | 左端からの余白 |
-| `TOAST_SPACING` | 8px | トースト間の間隔 |
-| `TOAST_ACCENT_WIDTH` | 6px | 左端アクセントバー幅 |
-| `TOAST_TEXT_VERTICAL_PADDING` | 12px | 折り返した文言の上下の余白（2 行 32px + 上下 12px = 最小の高さ 56px） |
-| `TOAST_MAX_TEXT_LINES` | 8 行 | 窓が伸びる上限の行数 |
-| `TOAST_TEXT_LEFT_PADDING` | 16px | 左端〜テキスト左端（= `TOAST_ACCENT_WIDTH` 6px + 余白 10px）。ハイコントラストでは 34px（グリフ左余白 10px + グリフ 16px + 間隔 8px） |
-| `TOAST_TEXT_RIGHT_PADDING` | 10px | テキスト右端の余白 |
-| `TOAST_GLYPH_SIZE` | 16px | ハイコントラストの種別グリフの一辺 |
-| `TOAST_GLYPH_LEFT_PADDING` | 10px | ハイコントラストのグリフ左余白 |
-| `TOAST_GLYPH_TEXT_GAP` | 8px | ハイコントラストのグリフとテキストの間隔 |
-| `TOAST_DEFAULT_DURATION_MS` | 3000ms | デフォルト表示時間 |
+| `TOAST_WIDTH` | 320px | Toast width |
+| `TOAST_HEIGHT` | 56px | The minimum height of a toast (if the text is up to 2 lines it is this height. It grows from the 3rd line) |
+| `TOAST_MARGIN` | 16px | Margin from the left edge |
+| `TOAST_SPACING` | 8px | Gap between toasts |
+| `TOAST_ACCENT_WIDTH` | 6px | Width of the accent bar at the left edge |
+| `TOAST_TEXT_VERTICAL_PADDING` | 12px | Top and bottom margin of the wrapped text (2 lines 32px + top and bottom 12px = minimum height 56px) |
+| `TOAST_MAX_TEXT_LINES` | 8 lines | The upper limit of lines to which the window grows |
+| `TOAST_TEXT_LEFT_PADDING` | 16px | From the left edge to the left edge of the text (= `TOAST_ACCENT_WIDTH` 6px + margin 10px). In high contrast it is 34px (glyph left margin 10px + glyph 16px + gap 8px) |
+| `TOAST_TEXT_RIGHT_PADDING` | 10px | Margin at the right edge of the text |
+| `TOAST_GLYPH_SIZE` | 16px | One side of the kind glyph in high contrast |
+| `TOAST_GLYPH_LEFT_PADDING` | 10px | The left margin of the glyph in high contrast |
+| `TOAST_GLYPH_TEXT_GAP` | 8px | The gap between the glyph and the text in high contrast |
+| `TOAST_DEFAULT_DURATION_MS` | 3000ms | Default display time |
 
-テキスト左余白は `text_left_padding(high_contrast)` が返します（ハイコントラストではアクセントバーを描かず、その位置にグリフを置くため右へ寄ります）。
+The left margin of the text is returned by `text_left_padding(high_contrast)` (in high contrast no accent bar is drawn and the glyph is placed at that position, so it shifts to the right).
 
-メッセージはタイプランプの Caption（Segoe UI Variable Small 12px, #673）で、左右の余白を引いた幅の中に折り返して描きます（#2772）。書式は `TOAST_TEXT_FORMAT` で、測る側（`measure_message`）と描く側（`paint_toast`）が同じものを使います。
+The message is in the Caption of the type ramp (Segoe UI Variable Small 12px, #673), and is drawn wrapped within the width after subtracting the left and right margins (#2772). The format is `TOAST_TEXT_FORMAT`, and the measuring side (`measure_message`) and the drawing side (`paint_toast`) use the same one.
 
-- `DT_WORDBREAK`: 幅で折り返す。日本語は空白が無くても文字単位で折れる。
-- `DT_EDITCONTROL`: 空白の無い長い語（パス・URL）を幅の中で折る。`DT_WORDBREAK` だけだと語は折れず矩形の右へはみ出す。
-- `DT_NOPREFIX`: 名前の `&` を下線の指示として食わない。
+- `DT_WORDBREAK`: wraps by width. Japanese breaks per character even without spaces.
+- `DT_EDITCONTROL`: breaks a long word without spaces (a path or URL) within the width. With `DT_WORDBREAK` alone the word does not break and sticks out to the right of the rectangle.
+- `DT_NOPREFIX`: does not eat the `&` of a name as an instruction for an underline.
 
-`DT_END_ELLIPSIS` は描く側だけで足します。測る側に付けると、`DT_CALCRECT` が折り返す代わりに省略した形の矩形を返しうるためです。
+`DT_END_ELLIPSIS` is added only on the drawing side. If it were attached on the measuring side, `DT_CALCRECT` could return a rectangle of the elided form instead of wrapping.
 
-窓の高さは折り返した文言から決めます。2 行までは最小の高さ（`TOAST_HEIGHT` 56px）、3 行目から 1 行ずつ伸び、`TOAST_MAX_TEXT_LINES`（8 行）で頭打ちです。上下に `TOAST_TEXT_VERTICAL_PADDING` を取り、文字の帯は窓の縦中央に置きます。8 行を超えた分は最終行の末尾が `…` になります。全文は通知履歴（#1411、§10）で読めます。
+The height of the window is decided from the wrapped text. Up to 2 lines it is the minimum height (`TOAST_HEIGHT` 56px), from the 3rd line it grows one line at a time, and it tops out at `TOAST_MAX_TEXT_LINES` (8 lines). `TOAST_TEXT_VERTICAL_PADDING` is taken at the top and bottom, and the band of characters is placed at the vertical center of the window. What goes beyond 8 lines has `…` at the end of the last line. The full text can be read in the notification history (#1411, §10).
 
 ---
 
-## 4. 色仕様
+## 4. Color specification
 
-配色は `ToastColors::from_tokens(&ColorTokens)` がカラートークン（#671）から導出します。ハードコードした色値は持ちません（#1108）。
+The colors are derived from the color tokens (#671) by `ToastColors::from_tokens(&ColorTokens)`. No hard-coded color values are held (#1108).
 
-| `ToastColors` | 由来トークン | 用途 |
+| `ToastColors` | Source token | Purpose |
 | --- | --- | --- |
-| `bg` | `solid_background_base` | 本体背景。一覧の上に浮くのでコンテンツレイヤーではなく最下層の地を使う（InfoTip と同じ扱い） |
-| `text` | `text_primary` | メッセージ、およびハイコントラストの種別グリフ |
-| `border` | `control_stroke_default` | 外周 1px の枠線 |
-| `info` | `system_fill_attention` | `ToastKind::Info` のアクセント |
-| `success` | `system_fill_success` | `ToastKind::Success` のアクセント |
-| `warning` | `system_fill_caution` | `ToastKind::Warning` のアクセント |
-| `error` | `system_fill_critical` | `ToastKind::Error` のアクセント |
-| `high_contrast` | `high_contrast` | 真ならアクセントバーを描かず種別グリフへ切り替える |
+| `bg` | `solid_background_base` | Body background. It floats above the list, so the lowest-layer background is used rather than the content layer (handled the same as the InfoTip) |
+| `text` | `text_primary` | The message, and the kind glyph in high contrast |
+| `border` | `control_stroke_default` | The 1px border line around the outside |
+| `info` | `system_fill_attention` | The accent of `ToastKind::Info` |
+| `success` | `system_fill_success` | The accent of `ToastKind::Success` |
+| `warning` | `system_fill_caution` | The accent of `ToastKind::Warning` |
+| `error` | `system_fill_critical` | The accent of `ToastKind::Error` |
+| `high_contrast` | `high_contrast` | If true, no accent bar is drawn and it switches to the kind glyph |
 
-### `ToastKind` の区別
+### Distinguishing `ToastKind`
 
-| テーマ | 区別の手段 | 実効値（既定アクセント時） |
+| Theme | Means of distinction | Effective value (with the default accent) |
 | --- | --- | --- |
-| ライト | 左端アクセントバーの色 | Info `#005FB8` / Success `#0F7B0F` / Warning `#9D5D00` / Error `#C42B1C` |
-| ダーク | 同上 | Info `#60CDFF` / Success `#6CCB5F` / Warning `#FCE100` / Error `#FF99A4` |
-| ハイコントラスト | 左端の**グリフの形** | Info `InfoSolid` / Success `CompletedSolid` / Warning `Warning` / Error `StatusErrorFull` |
+| Light | The color of the accent bar at the left edge | Info `#005FB8` / Success `#0F7B0F` / Warning `#9D5D00` / Error `#C42B1C` |
+| Dark | Same as above | Info `#60CDFF` / Success `#6CCB5F` / Warning `#FCE100` / Error `#FF99A4` |
+| High contrast | The **shape of the glyph** at the left edge | Info `InfoSolid` / Success `CompletedSolid` / Warning `Warning` / Error `StatusErrorFull` |
 
-ハイコントラストで色をやめるのは、その配色が「見える／見えない」の 2 値で組まれていて 4 色に塗り分けられないためです。`ColorTokens::high_contrast` は `SystemFillColor*` の 4 本を `COLOR_HOTLIGHT` へ潰しており（色で分けようとしても分かれない側へ倒してある）、区別はグリフが担います。グリフは `text`（= `COLOR_WINDOWTEXT`）で描きます。
+The reason for giving up color in high contrast is that the color scheme is built on the two values "visible / invisible" and cannot be painted in 4 colors. `ColorTokens::high_contrast` collapses the 4 `SystemFillColor*` to `COLOR_HOTLIGHT` (it is tilted to the side where trying to separate by color does not separate), and the glyph takes charge of the distinction. The glyph is drawn with `text` (= `COLOR_WINDOWTEXT`).
 
-### テーマ変更の反映
+### Reflecting a theme change
 
-`LayoutController::apply_theme_all` が `ToastManager::apply_theme` へ新しい配色を配ります。**表示中のトーストは作成時の配色を凍結**したまま寿命（既定 3 秒）を終え、次に出るトーストから新しい配色になります。ダイアログ群（#903）の「開いている窓は作成時のモードを凍結する」方針と同じです。
+`LayoutController::apply_theme_all` distributes the new colors to `ToastManager::apply_theme`. **A toast being displayed keeps the colors frozen at its creation** and finishes its lifetime (3 seconds by default), and from the next toast shown the new colors apply. This is the same as the policy of the dialogs (#903) that "an open window freezes the mode at its creation".
 
 ---
 
-## 5. 公開 API
+## 5. Public API
 
-| メソッド | 説明 |
+| Method | Description |
 | --- | --- |
-| `ToastManager::new(parent, bottom_offset, colors)` | `ToastManager` を生成する |
-| `set_bottom_offset(bottom_offset)` | ウィンドウ下端から除外する高さ（96 DPI 論理px）を差し替える。ステータスバーの表示切替（#1505）で `LayoutController::apply_bar_visibility` から呼ぶ。表示中のトーストは動かさず、次に出すものから新しい位置になる |
-| `update_dpi(dpi)` | DPI 変更時に呼び出す |
-| `apply_theme(colors)` | テーマ変更時に配色を差し替える（`LayoutController::apply_theme_all` から） |
-| `ToastColors::from_tokens(&ColorTokens)` | カラートークンからトースト配色を導出する |
-| `show(options)` | トーストを表示する。主窓が非表示か最小化中なら表示を保留する（§11） |
-| `flush_pending()` | 保留した通知を来た順に出す。主窓の `WM_SHOWWINDOW`（非表示からの復帰）と `WM_SIZE(SIZE_RESTORED\|SIZE_MAXIMIZED)`（最小化からの復帰）から `AppMessage::ToastsFlushRequested` 経由で呼ばれる（§11） |
-| `has_pending()` | 保留中の通知があるか。主窓の `WM_SIZE` の腕が投函する前に見る（§11） |
-| `history()` | 出した通知の履歴を返す（#1411）。§10 |
-| `ToastOptions::info(msg)` | Info トーストのオプションを生成する |
-| `ToastOptions::success(msg)` | Success トーストのオプションを生成する |
-| `ToastOptions::warning(msg)` | Warning トーストのオプションを生成する |
-| `ToastOptions::error(msg)` | Error トーストのオプションを生成する |
-| `options.with_duration(ms)` | 表示時間を上書きする |
-| `options.with_click_uri(uri)` | クリック時に既定のハンドラーで開く URI を設定する（未設定ならクリックは閉じるだけ） |
+| `ToastManager::new(parent, bottom_offset, colors)` | Creates a `ToastManager` |
+| `set_bottom_offset(bottom_offset)` | Replaces the height to exclude from the bottom edge of the window (96 DPI logical px). Called from `LayoutController::apply_bar_visibility` on a status bar visibility switch (#1505). It does not move toasts being displayed, and the new position applies from the next one shown |
+| `update_dpi(dpi)` | Call it on a DPI change |
+| `apply_theme(colors)` | Replaces the colors on a theme change (from `LayoutController::apply_theme_all`) |
+| `ToastColors::from_tokens(&ColorTokens)` | Derives the toast colors from the color tokens |
+| `show(options)` | Shows a toast. If the main window is hidden or minimized, it holds the display (§11) |
+| `flush_pending()` | Shows the held notifications in order of arrival. Called via `AppMessage::ToastsFlushRequested` from the main window's `WM_SHOWWINDOW` (return from hidden) and `WM_SIZE(SIZE_RESTORED\|SIZE_MAXIMIZED)` (return from minimized) (§11) |
+| `has_pending()` | Whether there are held notifications. The `WM_SIZE` arm of the main window looks at it before posting (§11) |
+| `history()` | Returns the history of the notifications shown (#1411). §10 |
+| `ToastOptions::info(msg)` | Creates the options of an Info toast |
+| `ToastOptions::success(msg)` | Creates the options of a Success toast |
+| `ToastOptions::warning(msg)` | Creates the options of a Warning toast |
+| `ToastOptions::error(msg)` | Creates the options of an Error toast |
+| `options.with_duration(ms)` | Overrides the display time |
+| `options.with_click_uri(uri)` | Sets the URI to open with the default handler on a click (if unset, a click only closes) |
 
 ---
 
-## 6. Win32 メッセージ（WndProc: `NextFilerToast`）
+## 6. Win32 messages (WndProc: `NextFilerToast`)
 
-| メッセージ | 処理 |
+| Message | Processing |
 | --- | --- |
-| `WM_NCCREATE` | `lpCreateParams`（`Box<ToastState>` ポインタ）を `GWLP_USERDATA` に保存 |
-| `WM_PAINT` | 背景・アクセントバー（ハイコントラストでは種別グリフ）・枠線・テキストを描画 |
-| `WM_TIMER` | タイマー満了時に `KillTimer` + `DestroyWindow` |
-| `WM_LBUTTONUP` | `click_uri` があれば `external_open::open_uri` で開いてから `KillTimer` + `DestroyWindow`（閉じる前に開く。閉じた後では親ウィンドウが無効になるため）。URI は開く**前に** `ToastState` から取り出す（`ShellExecuteW` は内部でメッセージを処理しうるため、その間に `WM_TIMER` や 2 度目のクリックが再入して `ToastState` が解放されうる） |
-| `WM_DESTROY` | `GWLP_USERDATA` を 0 に戻してから `Box::from_raw` で `ToastState` を再構築して `drop` |
+| `WM_NCCREATE` | Saves `lpCreateParams` (the `Box<ToastState>` pointer) to `GWLP_USERDATA` |
+| `WM_PAINT` | Draws the background, the accent bar (the kind glyph in high contrast), the border line and the text |
+| `WM_TIMER` | `KillTimer` + `DestroyWindow` when the timer expires |
+| `WM_LBUTTONUP` | If there is a `click_uri`, opens it with `external_open::open_uri` and then `KillTimer` + `DestroyWindow` (open before closing. After closing, the parent window becomes invalid). The URI is taken out of `ToastState` **before** opening (`ShellExecuteW` may process messages internally, so during that time a `WM_TIMER` or a second click may re-enter and `ToastState` may be freed) |
+| `WM_DESTROY` | Resets `GWLP_USERDATA` to 0, then rebuilds the `ToastState` with `Box::from_raw` and `drop`s it |
 
 ---
 
-## 7. スタック表示の仕様
+## 7. Specification of the stacked display
 
-複数のトーストは左下から上へ積み上がります。`show()` 呼び出し時に `active_toasts` 内の破棄済みウィンドウを `IsWindow` で検出して除去し、残存トーストそれぞれの実際の高さ（`GetWindowRect`）+ 間隔の合計で新しいトーストの Y 座標を計算します（トーストの高さは文言で変わるため、件数 × 固定高では求まりません）。
+Multiple toasts pile up from the lower left upward. At the call of `show()`, it detects destroyed windows in `active_toasts` with `IsWindow` and removes them, and calculates the Y coordinate of the new toast as the sum of the actual height (`GetWindowRect`) of each remaining toast + the spacing (the height of a toast changes with the text, so it cannot be obtained as the count × a fixed height).
 
 ```text
-┌────────────────┐  ← 3枚目（最新）
+┌────────────────┐  ← 3rd (newest)
 └────────────────┘
-┌────────────────┐  ← 2枚目
+┌────────────────┐  ← 2nd
 └────────────────┘
-┌────────────────┐  ← 1枚目（最初）
+┌────────────────┐  ← 1st (first)
 └────────────────┘
 [StatusBar]
 ```
 
 ---
 
-## 8. 依存関係
+## 8. Dependencies
 
-| 依存先 | 用途 |
+| Depends on | Purpose |
 | --- | --- |
-| `window_state/state.rs` | `UIState` が `Option<ToastManager>` として保持（親 `HWND` の確定後に初期化するため。未設定の間は `ErrorPresenter` がダイアログへフォールバックする） |
-| `presentation/theme` | `ColorTokens`（配色の単一ソース）と `typography`（メッセージの Caption フォント） |
-| `window_state/layout_controller.rs` | `apply_theme_all` が `apply_theme` へ配色を配る |
-| `presentation/text_draw.rs` | メッセージ描画（`draw_text_wide`）。空文字列を `DrawTextW` へ渡すとプロセスごと落ちるため、直接呼ばずここを通す（#1073） |
-| `presentation/glyph_icon.rs` | ハイコントラストの種別グリフ（`icon_font` + `DrawTextW`。1 文字の配列リテラルなので空になり得ず、`text_draw` は経由しない） |
-| `infrastructure/external_open.rs` | `click_uri` を既定のハンドラーで開く（`ShellExecuteW`） |
-| `components/notification_history.rs` | 出した通知の控え（#1411）。`show()` が積み、`NotificationHistory` が直近 50 件を保持する |
-| `dialogs/notification_history_dialog.rs` | 控えを一覧に出す読むだけのダイアログ（#1411） |
+| `window_state/state.rs` | `UIState` holds it as `Option<ToastManager>` (because it is initialized after the parent `HWND` is fixed. While unset, `ErrorPresenter` falls back to a dialog) |
+| `presentation/theme` | `ColorTokens` (the single source of colors) and `typography` (the Caption font of the message) |
+| `window_state/layout_controller.rs` | `apply_theme_all` distributes the colors to `apply_theme` |
+| `presentation/text_draw.rs` | Message drawing (`draw_text_wide`). Passing an empty string to `DrawTextW` takes the whole process down, so it goes through here instead of calling it directly (#1073) |
+| `presentation/glyph_icon.rs` | The kind glyph in high contrast (`icon_font` + `DrawTextW`. It is a one-character array literal so it cannot be empty, and does not go through `text_draw`) |
+| `infrastructure/external_open.rs` | Opens `click_uri` with the default handler (`ShellExecuteW`) |
+| `components/notification_history.rs` | The record of the notifications shown (#1411). `show()` pushes onto it, and `NotificationHistory` keeps the latest 50 |
+| `dialogs/notification_history_dialog.rs` | A read-only dialog that shows the record in a list (#1411) |
 
 ---
 
-## 9. リソース管理
+## 9. Resource management
 
-- 各トーストの `HWND` は `WM_TIMER` またはクリックで `DestroyWindow` が呼ばれ破棄されます。
-- `ToastManager` の `Drop`（メインウィンドウ終了時）では、`active_toasts` に残るハンドルを `IsWindow` で確認して `DestroyWindow` します（`ToastManager` 側からまとめて閉じるのはこの経路だけです）。
-- `GWLP_USERDATA` に格納した `Box<ToastState>` ポインタは `WM_DESTROY` 内で `Box::from_raw` により再構築・解放します。
-- カスタムウィンドウクラス `"NextFilerToast"` は `std::sync::Once` で一度だけ登録します。
-- クラスカーソルは `IDC_ARROW` です（#1746）。`hCursor` が NULL の窓は `DefWindowProc` が `WM_SETCURSOR` で `SetCursor` を呼ばず、カーソルは直前の形のままです。トーストは窓の左下に出るので、窓幅によってはツリー境界帯（`IDC_SIZEWE`）と x 範囲が重なり、境界帯から降りると左右リサイズカーソルがトースト内へ持ち込まれます。クリックで URI を開く実マウス対象のため、InfoTip（#896）のように `HTTRANSPARENT` で透過させることはできません。
+- The `HWND` of each toast is destroyed when `DestroyWindow` is called by `WM_TIMER` or a click.
+- In the `Drop` of `ToastManager` (at the end of the main window), the handles remaining in `active_toasts` are confirmed with `IsWindow` and `DestroyWindow`ed (this is the only route by which the `ToastManager` side closes them all together).
+- The `Box<ToastState>` pointer stored in `GWLP_USERDATA` is rebuilt and freed by `Box::from_raw` inside `WM_DESTROY`.
+- The custom window class `"NextFilerToast"` is registered only once with `std::sync::Once`.
+- The class cursor is `IDC_ARROW` (#1746). A window whose `hCursor` is NULL does not get `SetCursor` called by `DefWindowProc` on `WM_SETCURSOR`, and the cursor stays in its previous shape. A toast appears at the lower left of the window, so depending on the window width its x range overlaps the tree splitter band (`IDC_SIZEWE`), and when you step down from the splitter band the left-right resize cursor is carried into the toast. Because it is a target of the real mouse that opens a URI on a click, it cannot be made transparent with `HTTRANSPARENT` as the InfoTip (#896) is.
 
 ---
 
-## 10. 通知履歴（#1411）
+## 10. Notification history (#1411)
 
-トーストは既定 3 秒で自動消去されるため、見逃した通知を後から確かめる手段がありませんでした。`ToastManager` は表示と同時に **種別・本文・発生時刻** の組を [`NotificationHistory`](../../../../src/presentation/components/notification_history.rs) へ控え、[通知履歴ダイアログ](../../../../src/presentation/dialogs/notification_history_dialog.rs)（メニューバー「ツール > 通知履歴」／コマンドパレット `notifications`）が新しい順に一覧へ出します。
+A toast is removed automatically after 3 seconds by default, so there was no means of checking a notification that had been missed afterwards. At the same time as showing, `ToastManager` records the set of **kind, body and time of occurrence** in [`NotificationHistory`](../../../../src/presentation/components/notification_history.rs), and the [notification history dialog](../../../../src/presentation/dialogs/notification_history_dialog.rs) (the menu bar "Tools > Notification History" / the command palette `notifications`) shows it in a list in newest-first order.
 
-| 事項 | 決め |
+| Matter | Decision |
 | --- | --- |
-| 保持件数 | 固定 50 件（`NOTIFICATION_HISTORY_CAPACITY`）。溢れたら最古から落とす |
-| 永続化 | しない（セッション内のみ）。プロセスを終えれば消える |
-| 記録点 | `ToastManager::show()` の先頭 1 か所 |
-| 既定キー | 持たない。`[keybindings]` で任意に割り当てられる |
-| 一覧からの操作 | 無い（読むだけ。履歴の消去も持たない） |
+| Number kept | Fixed at 50 (`NOTIFICATION_HISTORY_CAPACITY`). When it overflows, the oldest is dropped first |
+| Persistence | None (within the session only). It disappears when the process ends |
+| Recording point | One place, the head of `ToastManager::show()` |
+| Default key | None. It can be assigned freely in `[keybindings]` |
+| Operations from the list | None (read-only. It also has no clearing of the history) |
 
-### 記録点が 1 つで足りる理由
+### Why one recording point is enough
 
-トーストのウィンドウを作るのは private の `present()` の `CreateWindowExW` だけで、ウィンドウクラス `NextFilerToast` もこのモジュールに閉じています。`present()` を呼ぶのは `show()`（主窓が表示中）と `flush_pending()`（§11 の保留分。すべて `show()` が履歴へ積んだうえで `pending` に置いたもの）の 2 か所だけ、呼び出し元はすべて `show()` を通るため、記録は `show()` 1 か所で足ります。入口の数だけ記録を散らすと、次に足された呼び出し元が黙って履歴から漏れます。テスト `a_toast_window_is_created_only_inside_present` がこの形を固定しています。
+The only thing that creates a toast's window is the `CreateWindowExW` of the private `present()`, and the window class `NextFilerToast` is also closed inside this module. `present()` is called from only two places, `show()` (the main window is displayed) and `flush_pending()` (the held ones of §11; all were pushed to the history by `show()` and then put into `pending`), and all callers go through `show()`, so recording in the one place `show()` is enough. If records were scattered by the number of entry points, the next caller to be added would silently leak from the history. The test `a_toast_window_is_created_only_inside_present` pins this shape.
 
-記録は **ウィンドウの生成可否より前** に行います。`CreateWindowExW` が失敗した通知こそ利用者は一度も見ていないので、成功したものだけ残すのは逆向きです。
+The recording is done **before whether the window can be created**. A notification whose `CreateWindowExW` failed is exactly one the user has never seen, so keeping only the ones that succeeded would be the wrong way around.
 
-### 履歴に載らないもの
+### What does not appear in the history
 
-**トーストとして出なかったものは履歴にも載りません。** 履歴は「消えたトーストの控え」であって、通知の全記録ではありません（Undo 対象外の操作まで含む永続的な操作ログは #1449 の担当）。載らないものは 2 種類あります。
+**What was not shown as a toast does not appear in the history either.** The history is "a record of the toasts that disappeared" and not a full record of notifications (a permanent operation log that includes operations outside the Undo target is the job of #1449). There are two kinds that do not appear.
 
-**(a) そもそもトーストを使わない経路。** `toast_manager` の状態に関わらず、常にモーダルです。
+**(a) Routes that do not use a toast at all.** Regardless of the state of `toast_manager`, they are always modal.
 
-| 経路 | 見せ方 | 履歴 |
+| Route | How it is shown | History |
 | --- | --- | --- |
-| `ErrorPresenter::notify_parts`（`ErrorSeverity::Blocking`） | 常にモーダルダイアログ（§5 の severity 分岐） | 載らない |
-| `ErrorPresenter::show_error` / `show_error_with_default_title` | 常にモーダルダイアログ | 載らない |
+| `ErrorPresenter::notify_parts` (`ErrorSeverity::Blocking`) | Always a modal dialog (the severity branch of §5) | Does not appear |
+| `ErrorPresenter::show_error` / `show_error_with_default_title` | Always a modal dialog | Does not appear |
 
-**(b) `toast_manager` の初期化前。** 親 `HWND` の確定後に初期化されるため、それより前の通知は `show()` を通りません。
+**(b) Before `toast_manager` is initialized.** It is initialized after the parent `HWND` is fixed, so notifications before that do not pass through `show()`.
 
-| 経路 | `toast_manager` 未設定時の振る舞い | 履歴 |
+| Route | Behavior when `toast_manager` is unset | History |
 | --- | --- | --- |
-| `ErrorPresenter::notify_parts`（`Notice` / `Recoverable`） | モーダルダイアログへフォールバック | 載らない |
-| 更新通知（#803） | `log::info!` だけ残して返る | 載らない |
-| 設定フォールバック通知（#1290） | `log::warn!` だけ残して返る | 載らない |
+| `ErrorPresenter::notify_parts` (`Notice` / `Recoverable`) | Falls back to a modal dialog | Does not appear |
+| Update notification (#803) | Leaves only `log::info!` and returns | Does not appear |
+| Settings fallback notification (#1290) | Leaves only `log::warn!` and returns | Does not appear |
 
-(b) は起動直後のごく短い窓で、実際の 2 件（#803 / #1290）はどちらも `AppMessage` として `ToastManager` の初期化後に届くため、通常はトースト＝履歴へ載ります。
+(b) is a very short window right after startup, and the actual 2 (#803 / #1290) both arrive as an `AppMessage` after the initialization of `ToastManager`, so normally toast = appears in the history.
 
-### 本文は記録時のロケールで凍る
+### The body is frozen in the locale at recording time
 
-控えるのは解決済みの文字列で、メッセージキーと引数は持ちません（`ToastOptions` が受け取るのが `String` のため）。表示中のトーストが作成時の配色を凍結する（§4）のと同じ扱いで、ロケールを切り替えても既に積んだ行の言語は変わりません。次に出る通知から新しいロケールになります。
+What is recorded is the resolved string, and it does not hold the message key and arguments (because what `ToastOptions` receives is a `String`). It is handled the same as a toast being displayed freezing its colors at creation (§4), and even if the locale is switched, the language of rows already pushed does not change. From the next notification shown, the new locale applies.
 
-### クリック先は控えない
+### The click destination is not recorded
 
-`ToastOptions::click_uri`（§5）は記録しません。更新通知（#803）はリリースページ、設定フォールバック通知（#1290）は退避先フォルダーをクリックで開きますが、**履歴からはそこへ行けません**——読めるのは本文だけです。
+`ToastOptions::click_uri` (§5) is not recorded. The update notification (#803) opens the release page and the settings fallback notification (#1290) opens the set-aside folder on a click, but **you cannot go there from the history** — all that can be read is the body.
 
-### 時刻の書式
+### Time format
 
-`%Y/%m/%d %H:%M:%S`。アプリ全体の日時表示（更新日時の列・プロパティ・プレビュー）は `%Y/%m/%d %H:%M` で揃えてありますが、ここだけ **秒まで** 出します。同じ 1 分の中に複数のトーストが出るのは普通で、分までだと同時刻の行が並んで前後関係が読めなくなるためです。
+`%Y/%m/%d %H:%M:%S`. The date-time display of the whole application (the modified-date column, properties, preview) is aligned to `%Y/%m/%d %H:%M`, but only here **it is shown down to the seconds**. It is common for several toasts to appear within the same minute, and with minutes only, rows of the same time would line up and their order could not be read.
 
 ---
 
-## 11. 主窓が画面に無いときの保留（#2200 / #2206）
+## 11. Holding while the main window is not on the screen (#2200 / #2206)
 
-トレイ格納中（#1441 の `hide_to_tray`）と `--tray` の隠し起動（#2191）では主窓が画面にありません。その間に `show()` を呼ぶと、オーナーが隠れていても owned popup は画面に出る（実測: `IsWindowVisible=1`、画面 DC の `GetPixel` で見える。`start_hidden` で `WS_VISIBLE` を外して建てた場合も、表示後に `SW_HIDE` した場合も同じ）ため、隠れた主窓の `GetWindowRect` を基準にした位置——利用者から見れば何も無い場所——にトーストだけが浮いていました。起動時に積まれる `ResidentApplyFailed` / `ConfigLoadFailed` / `UpdateAvailable` がその典型ですが、格納中に完了した背景ジョブの通知も同じです。
+While it is stored in the tray (`hide_to_tray` of #1441) and in the hidden start of `--tray` (#2191), the main window is not on the screen. If `show()` was called during that time, an owned popup appears on the screen even if the owner is hidden (measured: `IsWindowVisible=1`, and visible by `GetPixel` on the screen DC. The same whether it was built with `WS_VISIBLE` removed by `start_hidden`, or `SW_HIDE` was applied after display), so only the toast floated at a position based on the `GetWindowRect` of the hidden main window — to the user, a place where there is nothing. The `ResidentApplyFailed` / `ConfigLoadFailed` / `UpdateAvailable` that are queued at startup are the typical case, but the notifications of background jobs that completed while stored are the same.
 
-| 事項 | 決め |
+| Matter | Decision |
 | --- | --- |
-| 判定 | `show()` が `IsWindowVisible(parent) && !IsIconic(parent)` を見る。偽なら窓を建てず `pending` へ積んで返す（履歴 §10 には積む——格納中でも履歴ダイアログは開ける）。`IsIconic` を足すのは最小化（#2206）——トレイ格納が無効（既定）なら `SC_MINIMIZE` は `DefWindowProc` へ落ちて普通に最小化し、最小化中の窓は `WS_VISIBLE` を保ったまま `GetWindowRect` が `(-32000,-32000)` 基準になる。その間に建てた owned popup は可視のまま画面外（実測: `(-31984,-32061)`）に出て、復元後もそこに残る |
-| 復帰 | 主窓の `WM_SHOWWINDOW(wParam != 0)`（非表示からの復帰）と `WM_SIZE(SIZE_RESTORED \| SIZE_MAXIMIZED)`（最小化からの復帰。`has_pending()` が真のときだけ——ドラッグリサイズ中にも毎フレーム届く）が `AppMessage::ToastsFlushRequested` を**投函**し、その腕が `flush_pending()` を呼ぶ。`flush_pending()` は画面にあることを再確認してから `pending` を来た順に `present()` する（投函から処理までの間に再び隠れていたら持ち続ける）。最小化中に `WM_CLOSE` で格納した窓（非表示かつ最小化）は `SW_SHOW` の `WM_SHOWWINDOW` では最小化のままなので持ち続け、続く `SW_RESTORE` の `WM_SIZE` で流れる |
-| 合流点 | 主窓を戻す側は `resident::bring_to_front` / `show_hidden_windows` の 2 か所だが、`ShowWindow` / `SetWindowPlacement` / `SWP_SHOWWINDOW` のどれで戻しても `WM_SHOWWINDOW` へ同期に合流するので受け口は 1 つ（`placement::center_window_on_primary` の `SW_RESTORE` は最大化／最小化中だけで、隠れた窓——`showCmd == SW_HIDE`——では通らない）。最小化からの復元は `WS_VISIBLE` が変わらないので `WM_SHOWWINDOW` は届かない。復元する側はタスクバー／システムメニュー（`SC_RESTORE`）・`ShowWindow(SW_RESTORE)`（`bring_to_front` / `center_window_on_primary`）・`SetWindowPlacement` の 3 系統だが、どれでも `WM_SIZE(SIZE_RESTORED)` へ同期に合流する（下表。`WM_SYSCOMMAND(SC_RESTORE)` はタスクバー経路にしか届かないので、そちらで受けると IPC 経由の復帰を取りこぼす）。`WM_SIZE` が届いた時点で `IsIconic` は偽・矩形は復元済み |
-| 投函にする理由 | (1) `WM_SHOWWINDOW` は `ShowWindow` の中で同期に届き、その `ShowWindow` を呼ぶ `bring_to_front` の呼び手（IPC の腕）は `&mut WindowState` を握っている。腕の中で `state_ptr` から借り直すと借用が重なる（#1940 の族）。(2) このメッセージは表示される**直前**に届くので、その場で `IsWindowVisible` を見ても偽のまま——投函して 1 段外へ出すことで `flush_pending()` の可視再確認が真になる |
-| 上限 | 設けない。表示中の積み上げは 3 秒で自然消滅するが、保留は復帰まで 1 件も減らないので性質は同じでない——N 件溜まれば復帰時に N 枚が同時に縦積みで出て同時に消える（`next_position` は窓の上端を越えても止まらない）。現状のトースト発生源は利用者起点（ジョブ完了・起動時の 3 種）で件数が小さく、履歴（50 件）で後から辿れるため、上限は足していない。格納中に多数の通知が積まれる使い方が出てきたら、そのときに上限か要約を決める |
-| 対象外 | 表示中に出したトーストは主窓を `SW_HIDE` しても連鎖で隠れない（実測）が、数秒で自然消滅するので手当てしない。表示中に最小化した場合は逆に、システムが owned popup を隠し、復元で再表示する（実測: 最小化で `IsWindowVisible=0`、復元で 1 に戻る）。3 秒タイマーは隠れている間も進むので、復元が遅ければ隠れたまま消え、早ければ残り時間だけ再び見える。どちらも手当てしない |
+| Judgment | `show()` looks at `IsWindowVisible(parent) && !IsIconic(parent)`. If false, it builds no window, pushes onto `pending` and returns (it does push onto the history §10 — the history dialog can be opened even while stored). `IsIconic` is added for minimization (#2206) — if tray storage is disabled (the default), `SC_MINIMIZE` falls to `DefWindowProc` and minimizes normally, and a minimized window keeps `WS_VISIBLE` while `GetWindowRect` is based on `(-32000,-32000)`. An owned popup built during that time stays visible but appears off-screen (measured: `(-31984,-32061)`) and remains there after restoring |
+| Return | The main window's `WM_SHOWWINDOW(wParam != 0)` (return from hidden) and `WM_SIZE(SIZE_RESTORED \| SIZE_MAXIMIZED)` (return from minimized. Only when `has_pending()` is true — it also arrives every frame during a drag resize) **post** `AppMessage::ToastsFlushRequested`, and that arm calls `flush_pending()`. `flush_pending()` reconfirms that it is on the screen and then `present()`s `pending` in order of arrival (if it was hidden again between the post and the processing, it keeps holding). A window stored with `WM_CLOSE` while minimized (hidden and minimized) stays minimized on the `WM_SHOWWINDOW` of `SW_SHOW`, so it keeps holding, and it flows on the `WM_SIZE` of the following `SW_RESTORE` |
+| Merge point | The side that brings the main window back is the 2 places `resident::bring_to_front` / `show_hidden_windows`, but whether it is brought back with `ShowWindow` / `SetWindowPlacement` / `SWP_SHOWWINDOW`, it merges synchronously into `WM_SHOWWINDOW`, so the receiving point is one (the `SW_RESTORE` of `placement::center_window_on_primary` is only for maximized / minimized, and does not pass for a hidden window — `showCmd == SW_HIDE`). Restoring from minimized does not change `WS_VISIBLE`, so `WM_SHOWWINDOW` does not arrive. The restoring side has three systems: the taskbar / system menu (`SC_RESTORE`), `ShowWindow(SW_RESTORE)` (`bring_to_front` / `center_window_on_primary`) and `SetWindowPlacement`, but all of them merge synchronously into `WM_SIZE(SIZE_RESTORED)` (the table below. `WM_SYSCOMMAND(SC_RESTORE)` reaches only the taskbar route, so receiving it there would miss a return via IPC). When `WM_SIZE` arrives, `IsIconic` is false and the rectangle has been restored |
+| Why it is a post | (1) `WM_SHOWWINDOW` arrives synchronously inside `ShowWindow`, and the caller of that `ShowWindow`, `bring_to_front` (the IPC arm), holds `&mut WindowState`. Re-borrowing from `state_ptr` inside the arm makes the borrows overlap (the family of #1940). (2) This message arrives **just before** being displayed, so even if `IsWindowVisible` is looked at on the spot it is still false — posting and stepping one level out makes the visibility reconfirmation of `flush_pending()` true |
+| Upper limit | Not set. The pile shown on screen disappears naturally in 3 seconds, but the held ones do not decrease by even one until the return, so the nature is not the same — if N accumulate, N toasts appear at once stacked vertically on return and disappear at once (`next_position` does not stop even when it goes past the top of the window). The present sources of toasts are user-initiated (job completion, the 3 at startup) and the number is small, and they can be traced later in the history (50), so no upper limit has been added. If a way of using it appears in which many notifications accumulate while stored, the upper limit or a summary will be decided then |
+| Out of scope | A toast shown while displayed is not hidden in a chain even if the main window is `SW_HIDE`d (measured), but it disappears naturally in a few seconds, so no handling is done. Conversely, when minimized while displayed, the system hides the owned popup and shows it again on restore (measured: `IsWindowVisible=0` on minimize, back to 1 on restore). The 3-second timer advances even while hidden, so if the restore is late it disappears while hidden, and if early it is visible again for the remaining time. Neither is handled |
 
-最小化→復元で主窓に届くメッセージ（Python+ctypes で実測、2026-09-21）:
+The messages that reach the main window on minimize → restore (measured with Python+ctypes, 2026-09-21):
 
-| 復元経路 | `WM_SHOWWINDOW` | `WM_SYSCOMMAND(SC_RESTORE)` | `WM_SIZE(SIZE_RESTORED)` |
+| Restore route | `WM_SHOWWINDOW` | `WM_SYSCOMMAND(SC_RESTORE)` | `WM_SIZE(SIZE_RESTORED)` |
 | --- | --- | --- | --- |
-| タスクバー／システムメニュー（`SC_RESTORE`） | 届かない | 届く | 届く |
-| `ShowWindow(SW_RESTORE)` | 届かない | 届かない | 届く |
-| `SetWindowPlacement(SW_SHOWNORMAL)` | 届かない | 届かない | 届く |
-| `ShowWindow(SW_SHOW)` | 届かない | 届かない | 届かない（最小化のまま） |
-
+| Taskbar / system menu (`SC_RESTORE`) | Does not arrive | Arrives | Arrives |
+| `ShowWindow(SW_RESTORE)` | Does not arrive | Does not arrive | Arrives |
+| `SetWindowPlacement(SW_SHOWNORMAL)` | Does not arrive | Does not arrive | Arrives |
+| `ShowWindow(SW_SHOW)` | Does not arrive | Does not arrive | Does not arrive (stays minimized) |
