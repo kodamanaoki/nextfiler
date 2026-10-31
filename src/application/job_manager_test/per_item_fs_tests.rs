@@ -1,8 +1,9 @@
-//! per-item FS 化（Issue #457）の検証。
+//! Verification of the per-item FS conversion (Issue #457).
 //!
-//! `CopyJob` / `MoveJob` は `items: Vec<(PathBuf, Arc<dyn FileSystem>)>` を受け取り、出所 FS の
-//! インスタンス同一性でグループ化して「ネイティブ一括」/「ストリーミング逐次」へ振り分ける。
-//! ジョブ単位で 1 つの `ConflictResolver` を共有し、項目単位の結果（`ItemOutcome`）を記録する。
+//! `CopyJob` / `MoveJob` receive `items: Vec<(PathBuf, Arc<dyn FileSystem>)>`, group them by the
+//! instance identity of the source FS, and route them to "native batch" / "streaming one by one".
+//! A single `ConflictResolver` is shared per job, and the per-item outcomes (`ItemOutcome`) are
+//! recorded.
 
 use super::super::{
     CopyJob, DeleteJob, FileJob, ItemOutcome, ItemOutcomeKind, JobContext, MoveJob,
@@ -19,7 +20,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-/// 呼び出し回数を数え、固定の choice を返すテスト用 delegate。
+/// A test delegate that counts the number of calls and returns a fixed choice.
 struct CountingDelegate {
     choice: OverwriteChoice,
     calls: AtomicUsize,
@@ -48,7 +49,8 @@ impl JobUiDelegate for CountingDelegate {
     }
 }
 
-/// `(パス, 表示名, 出所 FS)` のタプル列を転送項目列へ直す（テストの読みやすさ用）。
+/// Converts a sequence of `(path, display name, source FS)` tuples into a sequence of transfer
+/// items (for readability of the tests).
 fn srcs(items: Vec<(PathBuf, String, Arc<dyn FileSystem>)>) -> Vec<TransferSource> {
     items
         .into_iter()
@@ -64,7 +66,7 @@ fn srcs(items: Vec<(PathBuf, String, Arc<dyn FileSystem>)>) -> Vec<TransferSourc
         .collect()
 }
 
-/// ジョブを 1 件実行する（進捗 no-op・キャンセル無し）。
+/// Runs one job (progress is a no-op, no cancellation).
 fn run_job(job: impl FileJob, ui: &dyn JobUiDelegate) -> Result<(), AppError> {
     let progress = |_: ProgressInfo| {};
     let cancel = AtomicBool::new(false);
@@ -80,7 +82,8 @@ fn run_job(job: impl FileJob, ui: &dyn JobUiDelegate) -> Result<(), AppError> {
     job.execute(&ctx)
 }
 
-/// ジョブを実行し、結果と捕捉した `transfer_undo` の両方を返す（#544 の部分失敗検証用）。
+/// Runs a job and returns both the result and the captured `transfer_undo` (for verifying the
+/// partial failure of #544).
 fn run_job_capture(
     job: impl FileJob,
     ui: &dyn JobUiDelegate,
@@ -101,14 +104,16 @@ fn run_job_capture(
     (res, undo)
 }
 
-/// ネイティブ転送が**部分成功したうえで失敗する** FS（#1720 / PR#1729 のレビュー P1）。
+/// An FS whose native transfer **partially succeeds and then fails** (#1720 / review P1 of
+/// PR#1729).
 ///
-/// 実物（`LocalFileSystem`）は取りこぼしがあると `Err` を返しつつ転送済みの `TransferDest` を
-/// 持ち帰る。ここではその形だけを模す——`copy_items` / `move_items`（実績を捨てる側）は
-/// 呼ばれないこと自体が検証対象なので、**呼ばれたら panic させて経路を固定する**。
+/// The real one (`LocalFileSystem`) returns `Err` when something is missed, while bringing back
+/// the `TransferDest` that was already transferred. Only that shape is imitated here —
+/// `copy_items` / `move_items` (the side that discards the results) not being called is itself
+/// what is verified, so **they panic if called, to pin the route**.
 struct PartialFailureFs {
     inner: MockFileSystem,
-    /// 転送できた 1 件（`copy_items_partial` が実績として返す）。
+    /// The one item that could be transferred (`copy_items_partial` returns it as the results).
     transferred: TransferDest,
 }
 
@@ -185,7 +190,9 @@ impl WritableFileSystem for PartialFailureFs {
         _progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         _cancel: Option<&AtomicBool>,
     ) -> Result<Vec<TransferDest>, AppError> {
-        panic!("ジョブ層は実績を捨てる copy_items ではなく copy_items_partial を呼ぶこと（#1720）");
+        panic!(
+            "the job layer must call copy_items_partial, not copy_items which discards the results (#1720)"
+        );
     }
     fn move_items(
         &self,
@@ -198,7 +205,9 @@ impl WritableFileSystem for PartialFailureFs {
         _progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         _cancel: Option<&AtomicBool>,
     ) -> Result<Vec<TransferDest>, AppError> {
-        panic!("ジョブ層は実績を捨てる move_items ではなく move_items_partial を呼ぶこと（#1720）");
+        panic!(
+            "the job layer must call move_items_partial, not move_items which discards the results (#1720)"
+        );
     }
     fn copy_items_partial(
         &self,
@@ -270,11 +279,12 @@ impl WritableFileSystem for PartialFailureFs {
     }
 }
 
-/// 部分成功した転送は、**ジョブが失敗しても**実績が `TransferUndoInfo` に載ること
-/// （#1720 / PR#1729 のレビュー P1）。
+/// For a transfer that partially succeeded, the results are carried in `TransferUndoInfo`
+/// **even if the job fails** (#1720 / review P1 of PR#1729).
 ///
-/// ここを落とすと `undo_info.items` が空になり、`UndoState::apply_completion` の失敗経路は
-/// 「実変更なし」と判定して何も記録しない——直後の `Z` が**一つ前の無関係な操作**を取り消す。
+/// If this is dropped, `undo_info.items` becomes empty, and the failure route of
+/// `UndoState::apply_completion` judges "no actual change" and records nothing — the immediately
+/// following `Z` cancels **the unrelated previous operation**.
 #[test]
 fn a_partially_failed_native_transfer_still_records_what_moved() {
     let src = PathBuf::from("C:\\src\\normal.txt");
@@ -326,17 +336,17 @@ fn a_partially_failed_native_transfer_still_records_what_moved() {
 
         assert!(
             matches!(res, Err(AppError::ItemsNotTransferred(_))),
-            "取りこぼしはジョブの失敗として伝わること (is_move={is_move}): {res:?}"
+            "missed items must propagate as a job failure (is_move={is_move}): {res:?}"
         );
-        let undo = undo.expect("失敗でも TransferUndoInfo は書き出されること");
+        let undo = undo.expect("TransferUndoInfo must be written out even on failure");
         assert_eq!(
             undo.items,
             vec![(transferred.src.clone(), transferred.dest.clone())],
-            "転送できた分が履歴へ載ること (is_move={is_move})"
+            "the part that could be transferred must go onto the history (is_move={is_move})"
         );
         assert!(
             !undo.overwrote,
-            "上書きしていない実績は可逆なまま (is_move={is_move})"
+            "results without an overwrite stay reversible (is_move={is_move})"
         );
     }
 }
@@ -352,12 +362,13 @@ fn delete_call_paths(calls: &[CallLog]) -> Vec<Vec<PathBuf>> {
 }
 
 // -------------------------------------------------------------------------
-// グルーピングと振り分け: 同一ジョブ内で「ネイティブ」と「ストリーミング」を併用
+// Grouping and routing: "native" and "streaming" are used together within the same job
 // -------------------------------------------------------------------------
 #[test]
 fn copy_job_groups_by_src_fs_and_dispatches() {
-    // fs_a は宛先と同一インスタンス（→ ネイティブ copy_items）。
-    // fs_b は別インスタンス（→ ストリーミング: fs_b で open_read、宛先 fs_a で open_write）。
+    // fs_a is the same instance as the destination (→ native copy_items).
+    // fs_b is a different instance (→ streaming: open_read on fs_b, open_write on the destination
+    // fs_a).
     let fs_a_inner = MockFileSystem::new(vec![]);
     let fs_a_calls = fs_a_inner.calls.clone();
     let fs_a: Arc<dyn FileSystem> = Arc::new(fs_a_inner);
@@ -393,12 +404,12 @@ fn copy_job_groups_by_src_fs_and_dispatches() {
     assert!(
         a.iter()
             .any(|c| matches!(c, CallLog::CopyItems(srcs, _) if srcs == &vec![p_native.clone()])),
-        "ネイティブグループは copy_items([native]) を呼ぶべき: {:?}",
+        "the native group should call copy_items([native]): {:?}",
         *a
     );
     assert!(
         a.iter().any(|c| matches!(c, CallLog::OpenWrite(..))),
-        "ストリーミンググループは宛先 FS で open_write するべき: {:?}",
+        "the streaming group should open_write on the destination FS: {:?}",
         *a
     );
 
@@ -406,27 +417,27 @@ fn copy_job_groups_by_src_fs_and_dispatches() {
     assert!(
         b.iter()
             .any(|c| matches!(c, CallLog::OpenRead(p) if p == &p_stream)),
-        "ストリーミンググループは出所 FS で open_read するべき: {:?}",
+        "the streaming group should open_read on the source FS: {:?}",
         *b
     );
     assert!(
         !b.iter().any(|c| matches!(c, CallLog::CopyItems(_, _))),
-        "別インスタンスの fs_b でネイティブ copy_items は呼ばれないべき: {:?}",
+        "native copy_items should not be called on the different instance fs_b: {:?}",
         *b
     );
 }
 
 // -------------------------------------------------------------------------
-// 共有 ConflictResolver: 「すべて上書き」が複数グループ・複数 FS を跨いで一貫する
+// Shared ConflictResolver: "overwrite all" is consistent across multiple groups and multiple FSs
 // -------------------------------------------------------------------------
 #[test]
 fn overwrite_all_is_shared_across_streaming_groups() {
-    // 宛先には両ファイルが既存 → どちらも競合する。
+    // Both files already exist at the destination → both conflict.
     let dest_inner = MockFileSystem::new(vec!["C:\\dest\\one.txt", "C:\\dest\\two.txt"]);
     let dest_calls = dest_inner.calls.clone();
     let dest_fs: Arc<dyn FileSystem> = Arc::new(dest_inner);
 
-    // p1 と p2 は別々の出所 FS インスタンス → 2 つのストリーミンググループになる。
+    // p1 and p2 are on separate source FS instances → they become two streaming groups.
     let src_b = MockFileSystem::new(vec![]);
     let p1 = PathBuf::from("C:\\b\\one.txt");
     src_b.set_read_data(p1.clone(), b"one".to_vec());
@@ -457,7 +468,7 @@ fn overwrite_all_is_shared_across_streaming_groups() {
     assert_eq!(
         ui.count(),
         1,
-        "OverwriteAll は最初の 1 回だけ尋ね、グループを跨いで共有されるべき"
+        "OverwriteAll should ask only the first time and be shared across groups"
     );
 
     let d = dest_calls.lock().unwrap();
@@ -467,13 +478,13 @@ fn overwrite_all_is_shared_across_streaming_groups() {
         .count();
     assert_eq!(
         writes, 2,
-        "両ファイルが上書き（書き込み）されるべき: {:?}",
+        "both files should be overwritten (written): {:?}",
         *d
     );
 }
 
 // -------------------------------------------------------------------------
-// Move 部分失敗: コピー成功項目のみ削除する
+// Move partial failure: only the items whose copy succeeded are deleted
 // -------------------------------------------------------------------------
 #[test]
 fn move_deletes_only_copied_items_on_partial_failure() {
@@ -483,7 +494,7 @@ fn move_deletes_only_copied_items_on_partial_failure() {
     let src_inner = MockFileSystem::new(vec![]);
     let ok_item = PathBuf::from("C:\\src\\ok.txt");
     let bad_item = PathBuf::from("C:\\src\\bad.txt");
-    // ok_item は read_data あり → コピー成功。bad_item は read_data 無し → open_read 失敗。
+    // ok_item has read_data → the copy succeeds. bad_item has no read_data → open_read fails.
     src_inner.set_read_data(ok_item.clone(), b"ok".to_vec());
     let src_calls = src_inner.calls.clone();
     let src_fs: Arc<dyn FileSystem> = Arc::new(src_inner);
@@ -508,30 +519,30 @@ fn move_deletes_only_copied_items_on_partial_failure() {
     let res = run_job(job, &ui);
     assert!(
         res.is_err(),
-        "bad item のコピー失敗で move は Err になるべき"
+        "move should be Err because the copy of the bad item failed"
     );
 
     let deletes = delete_call_paths(&src_calls.lock().unwrap());
     assert_eq!(
         deletes,
         vec![vec![ok_item.clone()]],
-        "コピー成功した ok_item のみ削除されるべき: {:?}",
+        "only the ok_item whose copy succeeded should be deleted: {:?}",
         deletes
     );
     assert!(
         !deletes.iter().any(|d| d.contains(&bad_item)),
-        "コピー失敗した bad_item は削除されてはならない: {:?}",
+        "the bad_item whose copy failed must not be deleted: {:?}",
         deletes
     );
 }
 
 // -------------------------------------------------------------------------
-// Move データ消失防止: 配下ファイルがスキップされた出所ディレクトリは削除しない
-// （クロスFS move で未コピー項目を失わないこと。レビュー P1 の回帰テスト）
+// Move data-loss prevention: a source directory whose contained file was skipped is not deleted
+// (items that were not copied must not be lost in a cross-FS move. Regression test for review P1)
 // -------------------------------------------------------------------------
 #[test]
 fn move_does_not_delete_directory_when_child_is_skipped() {
-    // 宛先に C:\dest\dir\same.txt が既存 → 配下 same.txt が競合する。
+    // C:\dest\dir\same.txt already exists at the destination → the contained same.txt conflicts.
     let dest_inner = MockFileSystem::new(vec!["C:\\dest\\dir\\same.txt"]);
     let dest_fs: Arc<dyn FileSystem> = Arc::new(dest_inner);
 
@@ -567,36 +578,44 @@ fn move_does_not_delete_directory_when_child_is_skipped() {
         hwnd: None,
     };
 
-    // 配下の競合で Skip を選択。
+    // Choose Skip for the conflict of the contained file.
     let ui = FixedChoiceDelegate(OverwriteChoice::Skip);
     let res = run_job(job, &ui);
-    assert!(res.is_ok(), "skip は成功扱いになるべき: {:?}", res);
+    assert!(
+        res.is_ok(),
+        "skip should be treated as a success: {:?}",
+        res
+    );
 
     let deletes = delete_call_paths(&src_calls.lock().unwrap());
     assert!(
         deletes.is_empty(),
-        "配下がスキップされた出所ディレクトリは削除されてはならない: {:?}",
+        "a source directory whose contained file was skipped must not be deleted: {:?}",
         deletes
     );
 }
 
 // -------------------------------------------------------------------------
-// Move データ消失防止: 走査が飛ばした reparse point も「未コピー項目」として扱う（#1516）
+// Move data-loss prevention: a reparse point that the scan skipped is also treated as an "item
+// not copied" (#1516)
 // -------------------------------------------------------------------------
 
-/// リンクを飛ばした出所ディレクトリも削除しない（#1516）。
+/// A source directory whose link was skipped is not deleted either (#1516).
 ///
-/// 直前の `move_does_not_delete_directory_when_child_is_skipped` と同じ「運べなかったものが
-/// 配下に残るなら出所を消さない」規則を、競合スキップではなく **走査が reparse point を
-/// 飛ばした** 場合で固定する。飛ばしたリンクを無視して出所を消すと、リンク先の実体は無傷でも
-/// ジャンクションそのものが黙って消える。
+/// The same rule as the immediately preceding
+/// `move_does_not_delete_directory_when_child_is_skipped` — "if something that could not be
+/// carried remains under it, the source is not deleted" — is pinned here for the case where **the
+/// scan skipped a reparse point** rather than a conflict skip. If the skipped link were ignored
+/// and the source deleted, the junction itself would silently vanish even though the entity it
+/// points to is intact.
 ///
-/// ここで見るのは削除判断の配線だけである。ローカル FS がジャンクションを本当に
-/// `FileType::Directory` + 属性ビットで列挙することは、実ジャンクションを作る
-/// `cross_fs_reparse_tests` が確かめている。
+/// What is checked here is only the wiring of the deletion decision. That the local FS really
+/// enumerates a junction as `FileType::Directory` + attribute bits is confirmed by
+/// `cross_fs_reparse_tests`, which creates a real junction.
 #[test]
 fn move_does_not_delete_directory_when_a_link_is_skipped() {
-    /// `FILE_ATTRIBUTE_REPARSE_POINT`。`FileItem::is_reparse_point` と同じく定数値で照合する。
+    /// `FILE_ATTRIBUTE_REPARSE_POINT`. As with `FileItem::is_reparse_point`, it is matched by the
+    /// constant value.
     const REPARSE: u32 = 0x0000_0400;
 
     let dest_inner = MockFileSystem::new(vec![]);
@@ -606,11 +625,12 @@ fn move_does_not_delete_directory_when_a_link_is_skipped() {
     let dir = PathBuf::from("C:\\src\\dir");
     let link = PathBuf::from("C:\\src\\dir\\link");
     src_inner.mark_as_dir(dir.clone());
-    // リンク自身もディレクトリとして振る舞わせる。こうしないと、ガードが外れたときの失敗が
-    // 「リンクをファイルとして読もうとして `open_read` が落ちた」になり、**本当に困ること**
-    // ——出所ディレクトリが削除されること——を突けないまま赤くなる。
+    // The link itself is also made to behave as a directory. Otherwise, the failure when the guard
+    // is removed would be "`open_read` failed trying to read the link as a file", and the test
+    // would turn red without hitting **what really matters** — the source directory being deleted.
     src_inner.mark_as_dir(link.clone());
-    // ジャンクションは「ディレクトリ + reparse 属性」として列挙される（ローカル FS と同じ形）。
+    // A junction is enumerated as "directory + reparse attribute" (the same form as on the local
+    // FS).
     src_inner.set_directory_listing(
         dir.clone(),
         vec![FileItem::new(
@@ -638,25 +658,27 @@ fn move_does_not_delete_directory_when_a_link_is_skipped() {
         hwnd: None,
     };
 
-    // 競合は起きない（宛先は空）。リンクを飛ばすのは規則であって失敗ではないので Ok になる。
+    // No conflict occurs (the destination is empty). Skipping the link is a rule, not a failure,
+    // so the result is Ok.
     let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
     let res = run_job(job, &ui);
-    assert!(res.is_ok(), "リンクを飛ばすのは失敗ではない: {:?}", res);
+    assert!(res.is_ok(), "skipping a link is not a failure: {:?}", res);
 
     let deletes = delete_call_paths(&src_calls.lock().unwrap());
     assert!(
         deletes.is_empty(),
-        "リンクを飛ばした出所ディレクトリは削除されてはならない: {:?}",
+        "a source directory whose link was skipped must not be deleted: {:?}",
         deletes
     );
 }
 
 // -------------------------------------------------------------------------
-// 項目単位の結果記録: cross_fs_copy_items が Copied / Skipped を返す
+// Per-item outcome recording: cross_fs_copy_items returns Copied / Skipped
 // -------------------------------------------------------------------------
 #[test]
 fn cross_fs_records_per_item_outcomes() {
-    // 宛先に dup.txt が既存 → 競合（Skip 選択）。fresh.txt は競合なし → コピー。
+    // dup.txt already exists at the destination → conflict (Skip chosen). fresh.txt has no conflict
+    // → copied.
     let dest_inner = MockFileSystem::new(vec!["C:\\dest\\dup.txt"]);
     let dest_fs: Arc<dyn FileSystem> = Arc::new(dest_inner);
 
@@ -701,17 +723,17 @@ fn cross_fs_records_per_item_outcomes() {
                 descendants: Vec::new(),
             },
         ],
-        "項目単位の結果（Skipped / Copied）が順に記録されるべき"
+        "the per-item outcomes (Skipped / Copied) should be recorded in order"
     );
 }
 
 // -------------------------------------------------------------------------
-// #542 FS 跨ぎ move の Undo 基盤: 完全成功時に transfer_undo へ clean=true と
-// 実宛先 (src, dest) が出力され、Undo レコード（Move）を構築できること。
+// #542 Undo foundation for a cross-FS move: on complete success, clean=true and the actual
+// destination (src, dest) are output to transfer_undo, and an Undo record (Move) can be built.
 // -------------------------------------------------------------------------
 #[test]
 fn cross_fs_move_emits_clean_transfer_undo() {
-    // dest を別インスタンスにして cross_fs（ストリーミング）経路を通す。
+    // Make dest a different instance so the cross_fs (streaming) route is taken.
     let dest_inner = MockFileSystem::new(vec![]);
     let dest_fs: Arc<dyn FileSystem> = Arc::new(dest_inner);
 
@@ -751,38 +773,42 @@ fn cross_fs_move_emits_clean_transfer_undo() {
         .transfer_undo
         .borrow()
         .clone()
-        .expect("move ジョブは transfer_undo を出力すべき");
-    assert!(undo.clean, "完全成功した cross-fs move は clean=true");
+        .expect("the move job should output transfer_undo");
+    assert!(undo.clean, "a fully successful cross-fs move is clean=true");
     assert_eq!(
         undo.items,
         vec![(file.clone(), PathBuf::from("C:\\dest\\doc.txt"))],
-        "実宛先 (src, dest) が記録されるべき"
+        "the actual destination (src, dest) should be recorded"
     );
 }
 
 // -------------------------------------------------------------------------
-// #542 Phase 2: FS 跨ぎ move の Undo（逆転送）の安全性
+// #542 Phase 2: Safety of the Undo (reverse transfer) of a cross-FS move
 //
-// Undo は逆 move（移動先 → 元の場所への戻し転送）として既存の cross_fs MoveJob を
-// 再利用する。順序は「全件戻し転送 → 戻せた（Copied）項目のみ移動先を削除」かつ fail-fast。
-// ここでは reverse-source =「移動先」（クラウド相当）、reverse-dest =「元の場所」（ローカル
-// 相当）としてモデル化し、戻し転送の成否で移動先が安全に扱われることを検証する。
+// Undo reuses the existing cross_fs MoveJob as a reverse move (a restoring transfer from the
+// move destination back to the original place). The order is "restoring transfer of all items →
+// delete the move destination only for the items that could be restored (Copied)", and it is
+// fail-fast. Here reverse-source = the "move destination" (cloud equivalent) and reverse-dest =
+// the "original place" (local equivalent) are modeled, and it is verified that the move
+// destination is handled safely depending on whether the restoring transfer succeeds.
 // -------------------------------------------------------------------------
 
-/// 戻し転送が全件成功すれば、移動先（reverse-source）から削除され元の場所へ復帰する。
+/// If the restoring transfer succeeds for every item, the items are deleted from the move
+/// destination (reverse-source) and return to the original place.
 #[test]
 fn undo_of_cross_fs_move_restores_and_removes_destination() {
-    // reverse-dest = 元の場所（ローカル相当）。
+    // reverse-dest = the original place (local equivalent).
     let local_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
 
-    // reverse-source = 移動先（クラウド相当）。戻すデータを保持する。
+    // reverse-source = the move destination (cloud equivalent). It holds the data to be restored.
     let cloud_inner = MockFileSystem::new(vec![]);
     let moved = PathBuf::from("gdrive://file_a");
     cloud_inner.set_read_data(moved.clone(), b"restore me".to_vec());
     let cloud_calls = cloud_inner.calls.clone();
     let cloud_fs: Arc<dyn FileSystem> = Arc::new(cloud_inner);
 
-    // 逆 move: items は移動先(cloud)、戻し先 dest は元の親(local)。
+    // Reverse move: items are the move destination (cloud), and the restore destination dest is
+    // the original parent (local).
     let job = MoveJob {
         verify: false,
         acl: Default::default(),
@@ -797,24 +823,30 @@ fn undo_of_cross_fs_move_restores_and_removes_destination() {
 
     let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
     let res = run_job(job, &ui);
-    assert!(res.is_ok(), "戻し転送成功で Undo は ok: {:?}", res);
+    assert!(
+        res.is_ok(),
+        "Undo is ok when the restoring transfer succeeds: {:?}",
+        res
+    );
 
-    // 戻せたので移動先(cloud)から削除されている（順序: 戻し転送成功 → 移動先削除）。
+    // It could be restored, so it has been deleted from the move destination (cloud) (order:
+    // restoring transfer succeeds → move destination deleted).
     let deletes = delete_call_paths(&cloud_calls.lock().unwrap());
     assert_eq!(
         deletes,
         vec![vec![moved.clone()]],
-        "戻せた項目のみ移動先から削除されるべき: {:?}",
+        "only the items that could be restored should be deleted from the move destination: {:?}",
         deletes
     );
 }
 
-/// 戻し転送が失敗したら、移動先（reverse-source）は削除されない（データ保全）。
+/// If the restoring transfer fails, the move destination (reverse-source) is not deleted (data
+/// preservation).
 #[test]
 fn undo_of_cross_fs_move_failure_preserves_destination() {
     let local_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
 
-    // 移動先(cloud)に read_data 無し → 戻し転送（open_read）が失敗する。
+    // The move destination (cloud) has no read_data → the restoring transfer (open_read) fails.
     let cloud_inner = MockFileSystem::new(vec![]);
     let moved = PathBuf::from("gdrive://file_a");
     let cloud_calls = cloud_inner.calls.clone();
@@ -834,18 +866,23 @@ fn undo_of_cross_fs_move_failure_preserves_destination() {
 
     let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
     let res = run_job(job, &ui);
-    assert!(res.is_err(), "戻し転送失敗で Undo は Err になるべき");
+    assert!(
+        res.is_err(),
+        "Undo should be Err when the restoring transfer fails"
+    );
 
-    // 戻せていないので移動先は削除されず保持される（移動先を消す前に戻し成功を確認）。
+    // It could not be restored, so the move destination is not deleted and is kept (the success
+    // of the restore is confirmed before deleting the move destination).
     let deletes = delete_call_paths(&cloud_calls.lock().unwrap());
     assert!(
         deletes.is_empty(),
-        "戻せなかった移動先は削除されてはならない（データ保全）: {:?}",
+        "a move destination that could not be restored must not be deleted (data preservation): {:?}",
         deletes
     );
 }
 
-/// 部分成功: 戻せた項目のみ移動先から削除し、戻せなかった項目は移動先に保持する。
+/// Partial success: only the items that could be restored are deleted from the move destination,
+/// and the items that could not be restored are kept at the move destination.
 #[test]
 fn undo_of_cross_fs_move_partial_restore_is_safe() {
     let local_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
@@ -853,7 +890,7 @@ fn undo_of_cross_fs_move_partial_restore_is_safe() {
     let cloud_inner = MockFileSystem::new(vec![]);
     let ok = PathBuf::from("gdrive://file_ok");
     let bad = PathBuf::from("gdrive://file_bad");
-    // ok は read_data あり → 戻し成功。bad は無し → 戻し失敗。
+    // ok has read_data → the restore succeeds. bad has none → the restore fails.
     cloud_inner.set_read_data(ok.clone(), b"ok".to_vec());
     let cloud_calls = cloud_inner.calls.clone();
     let cloud_fs: Arc<dyn FileSystem> = Arc::new(cloud_inner);
@@ -875,36 +912,38 @@ fn undo_of_cross_fs_move_partial_restore_is_safe() {
 
     let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
     let res = run_job(job, &ui);
-    assert!(res.is_err(), "一部失敗で Undo 全体は Err");
+    assert!(res.is_err(), "the whole Undo is Err on a partial failure");
 
     let deletes = delete_call_paths(&cloud_calls.lock().unwrap());
     assert_eq!(
         deletes,
         vec![vec![ok.clone()]],
-        "戻せた ok のみ移動先から削除されるべき: {:?}",
+        "only the ok that could be restored should be deleted from the move destination: {:?}",
         deletes
     );
     assert!(
         !deletes.iter().any(|d| d.contains(&bad)),
-        "戻せなかった bad は移動先に保持されるべき: {:?}",
+        "the bad that could not be restored should be kept at the move destination: {:?}",
         deletes
     );
 }
 
 // -------------------------------------------------------------------------
-// #544: バッチ途中失敗でも完了済み項目を transfer_undo へ運ぶ（部分失敗の手動 Undo 基盤）
+// #544: Even if a batch fails midway, the items already completed are carried to transfer_undo
+// (the foundation for a manual Undo of a partial failure)
 // -------------------------------------------------------------------------
 
 #[test]
 fn copy_partial_failure_carries_completed_items() {
-    // 2 件のストリーミング copy で 2 件目を失敗させる（read_data 未設定 → open_read NotFound）。
-    // 1 件目は完了済みとして transfer_undo に載り、失敗しても部分成果が Undo 基盤へ運ばれる。
+    // With two streaming copies, the 2nd is made to fail (read_data not set → open_read NotFound).
+    // The 1st is carried in transfer_undo as completed, so even on failure the partial outcome is
+    // carried to the Undo foundation.
     let src_inner = MockFileSystem::new(vec![]);
     let good = PathBuf::from("C:\\src\\good.txt");
     let bad = PathBuf::from("C:\\src\\bad.txt");
     src_inner.set_read_data(good.clone(), b"ok".to_vec());
     let src_fs: Arc<dyn FileSystem> = Arc::new(src_inner);
-    // dest は別インスタンス → ストリーミング経路に振り分けられる。
+    // dest is a different instance → it is routed to the streaming route.
     let dest_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
 
     let job = CopyJob {
@@ -925,22 +964,23 @@ fn copy_partial_failure_carries_completed_items() {
     let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
     let (res, undo) = run_job_capture(job, &ui);
 
-    assert!(res.is_err(), "2 件目失敗でジョブ全体は Err");
-    let undo = undo.expect("失敗でも transfer_undo が載るべき (#544)");
+    assert!(res.is_err(), "the whole job is Err when the 2nd item fails");
+    let undo = undo.expect("transfer_undo should be carried even on failure (#544)");
     assert_eq!(
         undo.items.len(),
         1,
-        "完了済みは good の 1 件のみ: {:?}",
+        "only the 1 item good is completed: {:?}",
         undo.items
     );
-    assert_eq!(undo.items[0].0, good, "完了済み src は good");
-    assert!(!undo.overwrote, "上書きは発生していない");
-    assert!(!undo.clean, "部分失敗のため clean ではない");
+    assert_eq!(undo.items[0].0, good, "the completed src is good");
+    assert!(!undo.overwrote, "no overwrite occurred");
+    assert!(!undo.clean, "partial failure, so not clean");
 }
 
 #[test]
 fn move_partial_failure_carries_completed_items() {
-    // move も同様に、完了済み（コピー成功＋出所削除）項目を transfer_undo へ運ぶ。
+    // A move likewise carries the completed items (copy succeeded + source deleted) to
+    // transfer_undo.
     let src_inner = MockFileSystem::new(vec![]);
     let good = PathBuf::from("C:\\src\\good.txt");
     let bad = PathBuf::from("C:\\src\\bad.txt");
@@ -966,28 +1006,29 @@ fn move_partial_failure_carries_completed_items() {
     let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
     let (res, undo) = run_job_capture(job, &ui);
 
-    assert!(res.is_err(), "2 件目失敗でジョブ全体は Err");
-    let undo = undo.expect("失敗でも transfer_undo が載るべき (#544)");
+    assert!(res.is_err(), "the whole job is Err when the 2nd item fails");
+    let undo = undo.expect("transfer_undo should be carried even on failure (#544)");
     assert_eq!(
         undo.items.len(),
         1,
-        "完了済みは good の 1 件のみ: {:?}",
+        "only the 1 item good is completed: {:?}",
         undo.items
     );
-    assert_eq!(undo.items[0].0, good, "完了済み src は good");
-    assert!(!undo.overwrote, "上書きは発生していない");
+    assert_eq!(undo.items[0].0, good, "the completed src is good");
+    assert!(!undo.overwrote, "no overwrite occurred");
 }
 
 #[test]
 fn move_partial_failure_source_delete_fails_marks_retained() {
-    // copy は全成功だが出所削除が失敗 → 「コピー済みだが出所も残る」中間状態（#544 Phase 2）。
-    // move_source_retained が立ち、後段で可逆 Move 記録が抑止される（中間状態を放置しない）。
+    // The copy fully succeeds but the source deletion fails → the intermediate state "copied but
+    // the source also remains" (#544 Phase 2). move_source_retained is set, and a reversible Move
+    // record is suppressed downstream (the intermediate state is not left unattended).
     let src_inner = MockFileSystem::new(vec![]);
     let a = PathBuf::from("C:\\src\\a.txt");
     let b = PathBuf::from("C:\\src\\b.txt");
     src_inner.set_read_data(a.clone(), b"a".to_vec());
     src_inner.set_read_data(b.clone(), b"b".to_vec());
-    // 出所削除を失敗させる（a にエラーを仕込むと delete_items が Err を返す）。
+    // Makes the source deletion fail (if an error is planted on a, delete_items returns Err).
     src_inner.set_error(a.clone(), "delete denied".to_string());
     let src_fs: Arc<dyn FileSystem> = Arc::new(src_inner);
     let dest_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
@@ -1010,19 +1051,24 @@ fn move_partial_failure_source_delete_fails_marks_retained() {
     let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
     let (res, undo) = run_job_capture(job, &ui);
 
-    assert!(res.is_err(), "出所削除失敗でジョブは Err");
-    let undo = undo.expect("失敗でも transfer_undo は載る");
+    assert!(
+        res.is_err(),
+        "the job is Err when the source deletion fails"
+    );
+    let undo = undo.expect("transfer_undo is carried even on failure");
     assert!(
         undo.move_source_retained,
-        "出所削除失敗で move_source_retained が立つべき (#544 Phase 2)"
+        "move_source_retained should be set when the source deletion fails (#544 Phase 2)"
     );
 }
 
-/// 出所の一括削除が途中で落ちたとき、**消えなかった項目だけ**を出所が残ったものとして記録する
-/// （#2543）。`a` は消え、`b` で止まる——`retained_sources` は `[(出所 FS, b)]` で、ジョブ全体の印も立つ。
+/// When the bulk deletion of the sources fails midway, **only the items that were not deleted** are
+/// recorded as having their source remain (#2543). `a` is deleted and it stops at `b` —
+/// `retained_sources` is `[(source FS, b)]`, and the mark for the whole job is also set.
 ///
-/// 落ちる条件: 削除を試みた全件を残存にする（`a` まで入る。消えた項目の配下のタグが残骸になる）／
-/// 旧 `delete_items` のまま実績を捨てる（`a` と `b` が区別できず、全件か 0 件になる）。
+/// Fails when: every item for which deletion was attempted is counted as remaining (even `a` is
+/// included, and the tags under a deleted item become leftovers) / the results are discarded with
+/// the old `delete_items` (`a` and `b` cannot be told apart, and it becomes all or none).
 #[test]
 fn move_marks_only_the_sources_the_partial_delete_left_behind() {
     let src_inner = MockFileSystem::new(vec![]);
@@ -1030,7 +1076,7 @@ fn move_marks_only_the_sources_the_partial_delete_left_behind() {
     let b = PathBuf::from("C:\\src\\b.txt");
     src_inner.set_read_data(a.clone(), b"a".to_vec());
     src_inner.set_read_data(b.clone(), b"b".to_vec());
-    // モックの `delete_items_partial` は `a` を消して `b` で止まる。
+    // The mock's `delete_items_partial` deletes `a` and stops at `b`.
     src_inner.set_error(b.clone(), "delete denied".to_string());
     let src_fs: Arc<dyn FileSystem> = Arc::new(src_inner);
     let dest_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
@@ -1053,31 +1099,34 @@ fn move_marks_only_the_sources_the_partial_delete_left_behind() {
     let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
     let (res, undo) = run_job_capture(job, &ui);
 
-    assert!(res.is_err(), "出所削除失敗でジョブは Err");
-    let undo = undo.expect("失敗でも transfer_undo は載る");
+    assert!(
+        res.is_err(),
+        "the job is Err when the source deletion fails"
+    );
+    let undo = undo.expect("transfer_undo is carried even on failure");
     assert_eq!(
         undo.retained_sources.len(),
         1,
-        "消えなかった b だけが出所の残った項目（消えた a は入らない）: {:?}",
+        "only b, which was not deleted, is an item whose source remains (the deleted a is not included): {:?}",
         undo.retained_sources
     );
     let retained = &undo.retained_sources[0];
-    assert_eq!(retained.1, b, "残ったのは b");
+    assert_eq!(retained.1, b, "what remained is b");
     assert!(
         crate::domain::file_system::is_same_filesystem(retained.0.0.as_ref(), src_fs.as_ref()),
-        "鍵には出所 FS が付く"
+        "the key carries the source FS"
     );
     assert!(
         undo.move_source_retained,
-        "項目が 1 件でも残ればジョブ全体の印も立つ"
+        "if even one item remains, the mark for the whole job is also set"
     );
 }
 
 // -------------------------------------------------------------------------
-// 削除の per-item FS 化（#1757）
+// Per-item FS conversion of deletion (#1757)
 // -------------------------------------------------------------------------
 
-/// 恒久削除の呼び出しを取り出す（[`delete_call_paths`] の恒久版）。
+/// Extracts the permanent-deletion calls (the permanent version of [`delete_call_paths`]).
 fn permanent_delete_call_paths(calls: &[CallLog]) -> Vec<Vec<PathBuf>> {
     calls
         .iter()
@@ -1088,10 +1137,12 @@ fn permanent_delete_call_paths(calls: &[CallLog]) -> Vec<Vec<PathBuf>> {
         .collect()
 }
 
-/// 複数 FS にまたがる削除は、**FS ごとに束ね直して**それぞれの `delete_items` へ届くこと（#1757）。
+/// A deletion spanning multiple FSs **is regrouped per FS** and reaches each one's `delete_items`
+/// (#1757).
 ///
-/// 横断集約一覧（`tag://{id}`, #1318）の 1 回の選択はローカルとクラウドにまたがりうる。代表 1 つの
-/// FS へ全パスを投げると、別 FS のパスをその FS が消しにいく（#1545 の事故形）。
+/// A single selection in the cross-aggregation list (`tag://{id}`, #1318) can span local and cloud.
+/// If all paths were thrown at one representative FS, that FS would go and delete paths of a
+/// different FS (the accident shape of #1545).
 #[test]
 fn delete_job_groups_by_src_fs() {
     let fs_a_inner = MockFileSystem::new(vec![]);
@@ -1105,7 +1156,7 @@ fn delete_job_groups_by_src_fs() {
     let b1 = PathBuf::from("gdrive://b1");
     let a2 = PathBuf::from("C:\\a\\2.txt");
 
-    // 交互に並べても、届く単位は FS ごとにまとまる（1 FS あたり 1 回）。
+    // Even when arranged alternately, what arrives is grouped per FS (once per FS).
     let job = DeleteJob {
         virtual_trash: None,
         items: srcs(vec![
@@ -1117,21 +1168,21 @@ fn delete_job_groups_by_src_fs() {
         permanent: false,
     };
     let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
-    run_job(job, &ui).expect("どちらの FS も成功する");
+    run_job(job, &ui).expect("both FSs succeed");
 
     assert_eq!(
         delete_call_paths(&fs_a_calls.lock().unwrap()),
         vec![vec![a1, a2]],
-        "fs_a には自分の分だけが 1 回で届く"
+        "fs_a receives only its own share, in one call"
     );
     assert_eq!(
         delete_call_paths(&fs_b_calls.lock().unwrap()),
         vec![vec![b1]],
-        "fs_b には自分の分だけが 1 回で届く"
+        "fs_b receives only its own share, in one call"
     );
 }
 
-/// 恒久削除も同じくグループ単位で `delete_items_permanently` へ届くこと（#862 / #1757）。
+/// A permanent deletion likewise reaches `delete_items_permanently` per group (#862 / #1757).
 #[test]
 fn permanent_delete_job_groups_by_src_fs() {
     let fs_a_inner = MockFileSystem::new(vec![]);
@@ -1153,7 +1204,7 @@ fn permanent_delete_job_groups_by_src_fs() {
         permanent: true,
     };
     let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
-    run_job(job, &ui).expect("どちらの FS も成功する");
+    run_job(job, &ui).expect("both FSs succeed");
 
     assert_eq!(
         permanent_delete_call_paths(&fs_a_calls.lock().unwrap()),
@@ -1165,16 +1216,17 @@ fn permanent_delete_job_groups_by_src_fs() {
     );
 }
 
-/// **グループの途中で失敗しても、そこまでに消えた分は `transfer_undo` に載ること**（#1720 の型）。
+/// **Even if it fails midway through a group, the part deleted up to that point is carried in
+/// `transfer_undo`** (the pattern of #1720).
 ///
-/// ここを落とすと `undo_info.items` が空になり、実際に消えた項目を伝える手段が無くなる。
-/// **失敗経路でこれを読む消費者はまだ居ない**（`apply_completion` の `ForwardDelete` 腕は
-/// `success` のときだけ積む）——それを直すのは #1764 で、本テストが固定するのは
-/// 「材料がジョブ層で失われないこと」だけである。
+/// If this is dropped, `undo_info.items` becomes empty and there is no way to convey the items
+/// that were actually deleted. **No consumer yet reads this on the failure route** (the
+/// `ForwardDelete` arm of `apply_completion` pushes only on `success`) — fixing that is #1764, and
+/// what this test pins is only "that the material is not lost in the job layer".
 #[test]
 fn a_partially_failed_delete_still_records_what_was_trashed() {
     let fs_a_inner = MockFileSystem::new(vec![]);
-    fs_a_inner.set_trash_capture(true); // ローカル相当（捕捉対応）
+    fs_a_inner.set_trash_capture(true); // local equivalent (supports capture)
     let fs_a: Arc<dyn FileSystem> = Arc::new(fs_a_inner);
     let b1 = PathBuf::from("gdrive://b1");
     let fs_b_inner = MockFileSystem::new(vec![]);
@@ -1194,27 +1246,31 @@ fn a_partially_failed_delete_still_records_what_was_trashed() {
     let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
     let (res, undo) = run_job_capture(job, &ui);
 
-    assert!(res.is_err(), "2 つめのグループが失敗すればジョブは Err");
-    let undo = undo.expect("失敗でも transfer_undo は載る（#1720）");
+    assert!(res.is_err(), "the job is Err if the second group fails");
+    let undo = undo.expect("transfer_undo is carried even on failure (#1720)");
     assert_eq!(
         undo.items.iter().map(|(src, _)| src).collect::<Vec<_>>(),
         vec![&a1],
-        "消えた分だけが実績として載ること"
+        "only the part that was deleted must be carried as the results"
     );
-    assert!(undo.changed_any, "消えたので実変更の印が立つ");
-    assert!(!undo.clean, "失敗した削除は可逆にしない");
+    assert!(
+        undo.changed_any,
+        "items were deleted, so the actual-change mark is set"
+    );
+    assert!(!undo.clean, "a failed deletion is not made reversible");
 }
 
-/// **捕捉非対応の FS が先に成功した削除でも「消えた」と伝わること**
-/// （PR#1773 レビュー P1 の再指摘）。
+/// **Even for a deletion that succeeded first on an FS that does not support capture, it is
+/// conveyed that the items "were deleted"** (re-flagged in review P1 of PR#1773).
 ///
-/// クラウド FS の `delete_items` は成功しても `Ok(Vec::new())` を返すので、捕捉件数で
-/// 「消えたか」を測ると 0 件＝何も起きなかった、と読める。実際にはサーバー側ごみ箱へ
-/// 移動済みで、その後のグループが失敗すると履歴に何も載らず直後の `Z` が一つ前の操作を
-/// 取り消す。順序（捕捉非対応が先）ごと固定する。
+/// A cloud FS's `delete_items` returns `Ok(Vec::new())` even on success, so measuring "was it
+/// deleted" by the captured count reads 0 items = nothing happened. In fact the items have already
+/// been moved to the server-side trash, and if a later group fails, nothing is carried in the
+/// history and the immediately following `Z` cancels the previous operation. The order (the
+/// non-capturing one first) is pinned as well.
 #[test]
 fn a_failed_delete_reports_the_change_even_when_the_first_group_captured_nothing() {
-    // 捕捉非対応（既定のモック）＝ `Ok(Vec::new())` を返す。
+    // Does not support capture (the default mock) = returns `Ok(Vec::new())`.
     let fs_cloud: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
     let local_path = PathBuf::from("C:\\a\\1.txt");
     let local_inner = MockFileSystem::new(vec![]);
@@ -1234,23 +1290,26 @@ fn a_failed_delete_reports_the_change_even_when_the_first_group_captured_nothing
     let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
     let (res, undo) = run_job_capture(job, &ui);
 
-    assert!(res.is_err(), "2 つめのグループが失敗すればジョブは Err");
-    let undo = undo.expect("失敗でも transfer_undo は載る");
+    assert!(res.is_err(), "the job is Err if the second group fails");
+    let undo = undo.expect("transfer_undo is carried even on failure");
     assert!(
         undo.items.is_empty(),
-        "前提: 捕捉非対応なので復元の材料は 1 件も無い"
+        "precondition: capture is not supported, so there is no restoration material at all"
     );
     assert!(
         undo.changed_any,
-        "捕捉できていなくても消えたのだから実変更の印は立つ"
+        "even if nothing was captured, items were deleted, so the actual-change mark is set"
     );
 }
 
-/// 恒久削除が**途中で失敗しても「失った」ことは伝わる**こと（#1757 / PR#1773 レビュー P1）。
+/// A permanent deletion **conveys that something was "lost" even if it fails midway** (#1757 /
+/// review P1 of PR#1773).
 ///
-/// 恒久削除にごみ箱内パスは生まれないので、`items` の空・非空では「消えた」を表せない。
-/// [`TransferUndoInfo::changed_any`] が立たないと、完了通知は `success == false` だけを見て
-/// 履歴に何も積まず、**戻せない形で消えているのに**直後の `Z` が一つ前の操作を取り消す。
+/// A permanent deletion produces no path inside the Recycle Bin, so whether `items` is empty or
+/// not cannot express "was deleted". If [`TransferUndoInfo::changed_any`] is not set, the
+/// completion notification looks only at `success == false` and pushes nothing to the history, and
+/// the immediately following `Z` cancels the previous operation **even though the items are gone
+/// in a way that cannot be restored**.
 #[test]
 fn a_partially_failed_permanent_delete_reports_that_something_was_destroyed() {
     let fs_a: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
@@ -1271,19 +1330,20 @@ fn a_partially_failed_permanent_delete_reports_that_something_was_destroyed() {
     let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
     let (res, undo) = run_job_capture(job, &ui);
 
-    assert!(res.is_err(), "2 つめのグループが失敗すればジョブは Err");
-    let undo = undo.expect("失った実績は失敗でも載る");
+    assert!(res.is_err(), "the job is Err if the second group fails");
+    let undo = undo.expect("the results of what was lost are carried even on failure");
     assert!(
         undo.changed_any,
-        "1 グループでも消えたら changed_any が立つ"
+        "if even one group was deleted, changed_any is set"
     );
     assert!(
         undo.items.is_empty() && !undo.clean,
-        "恒久削除に復元の材料は無い"
+        "a permanent deletion has no restoration material"
     );
 }
 
-/// 1 グループめで失敗した恒久削除は「失った」と言わないこと（実変更が無い）。
+/// A permanent deletion that failed in the first group does not say "lost" (there is no actual
+/// change).
 #[test]
 fn a_permanent_delete_that_destroyed_nothing_reports_nothing() {
     let a1 = PathBuf::from("C:\\a\\1.txt");
@@ -1303,17 +1363,20 @@ fn a_permanent_delete_that_destroyed_nothing_reports_nothing() {
     assert!(res.is_err());
     assert!(
         undo.is_none_or(|u| !u.changed_any),
-        "1 件も消えていないなら changed_any は立たない"
+        "if nothing was deleted, changed_any is not set"
     );
 }
 
-/// **1 つの FS の中で部分的に失敗した削除も、消えた分を実績として運ぶこと**（#1764）。
+/// **A deletion that partially fails within a single FS also carries the part that was deleted as
+/// the results** (#1764).
 ///
-/// FS 境界の `delete_items` は「`Ok` なら全件」の契約なので、グループ内の部分失敗を
-/// `Result` では表せない——`Err` にすると消えた項目の [`TrashedItem`] がジョブ層へ届かず、
-/// 履歴に何も載らないまま直後の `Z` が一つ前の無関係な操作を取り消す。実績同梱の
-/// `delete_items_partial` を呼ぶのはそのため。**グループ間の失敗（#1757）とは別の穴**で、
-/// 単一 FS しか使わない通常の削除ではこちらしか通らない。
+/// The FS boundary's `delete_items` has the contract "if `Ok`, all items", so a partial failure
+/// within a group cannot be expressed as a `Result` — returning `Err` would keep the
+/// [`TrashedItem`] of the deleted items from reaching the job layer, nothing would be carried in
+/// the history, and the immediately following `Z` would cancel the unrelated previous operation.
+/// That is why `delete_items_partial`, which bundles the results, is called. **This is a different
+/// hole from a failure between groups (#1757)**, and a normal deletion that uses only a single FS
+/// passes only through this one.
 #[test]
 fn a_delete_that_fails_midway_through_one_fs_still_reports_what_it_removed() {
     let gone = PathBuf::from("C:\\a\\gone.txt");
@@ -1335,26 +1398,31 @@ fn a_delete_that_fails_midway_through_one_fs_still_reports_what_it_removed() {
     let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
     let (res, undo) = run_job_capture(job, &ui);
 
-    assert!(res.is_err(), "取りこぼしがあればジョブは Err");
-    let undo = undo.expect("失敗でも実績は載る");
+    assert!(res.is_err(), "the job is Err if anything was missed");
+    let undo = undo.expect("the results are carried even on failure");
     assert_eq!(
         undo.items.iter().map(|(src, _)| src).collect::<Vec<_>>(),
         vec![&gone],
-        "消えた側のごみ箱内パスが復元の材料として届く"
+        "the path inside the Recycle Bin of the deleted side arrives as the restoration material"
     );
     assert_eq!(
         undo.deleted_paths,
         vec![gone],
-        "どれが消えたかも運ぶ（履歴の絞り込みとタグ追従がこれを読む）"
+        "which ones were deleted is also carried (the history filtering and the tag follow-up read this)"
     );
-    assert!(undo.changed_any, "実変更の印も立つ");
-    assert!(undo.clean, "出所 FS は 1 つ（取りこぼしとは別の軸）");
+    assert!(undo.changed_any, "the actual-change mark is also set");
+    assert!(
+        undo.clean,
+        "there is one source FS (a different axis from missed items)"
+    );
 }
 
-/// 恒久削除も同じ——1 つの FS の中で途中まで消えたなら、それを伝えること（#1764）。
+/// The same for a permanent deletion — if items were deleted partway within a single FS, that is
+/// conveyed (#1764).
 ///
-/// 復元の材料は生まれないので、伝わるのは [`TransferUndoInfo::changed_any`] だけ。それが
-/// 立たないと、**戻せない形で消えているのに**履歴へ何も積まれない（#1758 / #541 の柱）。
+/// No restoration material is produced, so all that is conveyed is
+/// [`TransferUndoInfo::changed_any`]. If it is not set, nothing is pushed to the history **even
+/// though the items are gone in a way that cannot be restored** (a pillar of #1758 / #541).
 #[test]
 fn a_permanent_delete_that_fails_midway_through_one_fs_reports_the_destruction() {
     let gone = PathBuf::from("sftp://host/gone");
@@ -1376,23 +1444,28 @@ fn a_permanent_delete_that_fails_midway_through_one_fs_reports_the_destruction()
     let (res, undo) = run_job_capture(job, &ui);
 
     assert!(res.is_err());
-    let undo = undo.expect("失った実績は失敗でも載る");
+    let undo = undo.expect("the results of what was lost are carried even on failure");
     assert!(
         undo.changed_any,
-        "1 件でも恒久削除できたなら「失った」と伝える"
+        "if even one item was permanently deleted, it conveys \"lost\""
     );
-    assert!(undo.items.is_empty(), "恒久削除に復元の材料は無い");
+    assert!(
+        undo.items.is_empty(),
+        "a permanent deletion has no restoration material"
+    );
     assert_eq!(
         undo.deleted_paths,
         vec![gone],
-        "材料が無くても**どれが**消えたかは運ぶ（タグ追従がこれで絞る）"
+        "even without material, **which ones** were deleted is carried (the tag follow-up narrows by this)"
     );
 }
 
-/// 出所 FS が複数なら、**全件捕捉できても**可逆にしないこと（#1757）。
+/// If there are multiple source FSs, it is not made reversible **even if every item was
+/// captured** (#1757).
 ///
-/// 逆操作（`restore_items`）も再削除も 1 つの FS へ投げる形なので、複数 FS の削除は
-/// 可逆レコードに載せられない。投入側（`PendingDelete::from_sources`）と二重に倒しておく。
+/// Both the reverse operation (`restore_items`) and a re-deletion are thrown at a single FS, so a
+/// deletion across multiple FSs cannot be put into a reversible record. It is also tipped over on
+/// the submission side (`PendingDelete::from_sources`), making it doubly safe.
 #[test]
 fn a_multi_fs_delete_is_never_clean() {
     let fs_a_inner = MockFileSystem::new(vec![]);
@@ -1414,13 +1487,17 @@ fn a_multi_fs_delete_is_never_clean() {
     let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
     let (res, undo) = run_job_capture(job, &ui);
 
-    assert!(res.is_ok(), "どちらも成功する");
-    let undo = undo.expect("transfer_undo は載る");
-    assert_eq!(undo.items.len(), 2, "実績は両 FS 分そろう");
-    assert!(!undo.clean, "出所 FS が複数の削除は可逆にしない");
+    assert!(res.is_ok(), "both succeed");
+    let undo = undo.expect("transfer_undo is carried");
+    assert_eq!(undo.items.len(), 2, "the results cover both FSs");
+    assert!(
+        !undo.clean,
+        "a deletion with multiple source FSs is not made reversible"
+    );
 }
 
-/// 単一 FS の削除は従来どおり——1 回の呼び出しで、全件捕捉できれば可逆（#563）。
+/// A deletion on a single FS is as before — in one call, it is reversible if every item was
+/// captured (#563).
 #[test]
 fn a_single_fs_delete_stays_reversible() {
     let inner = MockFileSystem::new(vec![]);
@@ -1446,25 +1523,30 @@ fn a_single_fs_delete_stays_reversible() {
     assert_eq!(
         delete_call_paths(&calls.lock().unwrap()),
         vec![vec![a1, a2]],
-        "単一 FS なら呼び出しは 1 回のまま"
+        "with a single FS, the call stays at one"
     );
-    let undo = undo.expect("transfer_undo は載る");
-    assert!(undo.clean, "単一 FS で全件捕捉できたなら可逆");
+    let undo = undo.expect("transfer_undo is carried");
+    assert!(
+        undo.clean,
+        "reversible if every item was captured on a single FS"
+    );
 }
 
 // -------------------------------------------------------------------------
-// #2073: 実績の出所 FS（`item_src_fs` / `deleted_src_fs`）
+// #2073: The source FS of the results (`item_src_fs` / `deleted_src_fs`)
 // -------------------------------------------------------------------------
 
-/// **同じ境界パスを持つ別インスタンスの出所 FS**から転送した 2 件が、`TransferUndoInfo` の
-/// `item_src_fs` にどちらの FS から来たかを `items` と同順・同数で運ぶこと（#2073）。
+/// Two items transferred from **source FSs that are different instances with the same boundary
+/// path** carry, in `TransferUndoInfo`'s `item_src_fs`, which FS each came from, in the same order
+/// and count as `items` (#2073).
 ///
-/// 横断集約一覧（`tag://{id}`）では `sftp://host-a/home/a.txt` と `sftp://host-b/home/a.txt`
-/// の境界パスがどちらも `/home/a.txt` になり、パスだけでは項目を区別できない——ここでは同じ
-/// 状況を 2 つの別インスタンスの `MockFileSystem` で再現する。1 件目はネイティブ転送
-/// （`add_native`）、2 件目はストリーミング転送（`add_streaming`）を通すことで、
-/// `TransferUndoAccumulator` の 2 つの合流点のどちらかで FS の列を push し忘れる、または
-/// `items` との対応順を取り違える変異を検出する。
+/// In the cross-aggregation list (`tag://{id}`), the boundary paths of
+/// `sftp://host-a/home/a.txt` and `sftp://host-b/home/a.txt` are both `/home/a.txt`, so the items
+/// cannot be told apart by path alone — here the same situation is reproduced with two separate
+/// instances of `MockFileSystem`. By passing the first through the native transfer (`add_native`)
+/// and the second through the streaming transfer (`add_streaming`), it detects a mutation that
+/// forgets to push the FS column at either of the two merge points of `TransferUndoAccumulator`,
+/// or that mixes up the order of correspondence with `items`.
 #[test]
 fn transfer_outcome_carries_the_source_fs_of_each_item() {
     use crate::application::job_manager::SourceFs;
@@ -1472,11 +1554,11 @@ fn transfer_outcome_carries_the_source_fs_of_each_item() {
 
     let p = PathBuf::from("/home/a.txt");
 
-    // fs_a は宛先と同一インスタンス（→ ネイティブ copy_items_partial）。
+    // fs_a is the same instance as the destination (→ native copy_items_partial).
     let fs_a_inner = MockFileSystem::new(vec![]).capture_transfer_dests();
     let fs_a: Arc<dyn FileSystem> = Arc::new(fs_a_inner);
 
-    // fs_b は別インスタンス（→ ストリーミング）。境界パスは fs_a と全く同じ。
+    // fs_b is a different instance (→ streaming). Its boundary path is exactly the same as fs_a's.
     let fs_b_inner = MockFileSystem::new(vec![]);
     fs_b_inner.set_read_data(p.clone(), b"from fs_b".to_vec());
     let fs_b: Arc<dyn FileSystem> = Arc::new(fs_b_inner);
@@ -1500,44 +1582,45 @@ fn transfer_outcome_carries_the_source_fs_of_each_item() {
     let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
     let (res, undo) = run_job_capture(job, &ui);
     assert!(res.is_ok(), "copy job failed: {:?}", res);
-    let undo = undo.expect("transfer_undo は載る");
+    let undo = undo.expect("transfer_undo is carried");
 
     assert_eq!(
         undo.items.len(),
         2,
-        "同じ境界パスの 2 件がどちらも実績に載ること"
+        "both items with the same boundary path must be carried in the results"
     );
     assert_eq!(
         undo.item_src_fs.len(),
         undo.items.len(),
-        "item_src_fs は items と同順・同数であること"
+        "item_src_fs must be in the same order and count as items"
     );
     let SourceFs(first) = &undo.item_src_fs[0];
     let SourceFs(second) = &undo.item_src_fs[1];
     assert!(
         is_same_filesystem(first.as_ref(), fs_a.as_ref()),
-        "1 件目（ネイティブ転送グループ）は fs_a から来たこと"
+        "the 1st item (native transfer group) must have come from fs_a"
     );
     assert!(
         !is_same_filesystem(first.as_ref(), fs_b.as_ref()),
-        "1 件目を fs_b と取り違えていないこと"
+        "the 1st item must not be mistaken for fs_b"
     );
     assert!(
         is_same_filesystem(second.as_ref(), fs_b.as_ref()),
-        "2 件目（ストリーミング転送グループ）は fs_b から来たこと"
+        "the 2nd item (streaming transfer group) must have come from fs_b"
     );
     assert!(
         !is_same_filesystem(second.as_ref(), fs_a.as_ref()),
-        "2 件目を fs_a と取り違えていないこと"
+        "the 2nd item must not be mistaken for fs_a"
     );
 }
 
-/// **同じ境界パスを持つ別インスタンスの出所 FS**から恒久削除した 2 件が、
-/// `TransferUndoInfo::deleted_src_fs` にどちらの FS から来たかを `deleted_paths` と
-/// 同順・同数で運ぶこと（#2073）。
+/// Two items permanently deleted from **source FSs that are different instances with the same
+/// boundary path** carry, in `TransferUndoInfo::deleted_src_fs`, which FS each came from, in the
+/// same order and count as `deleted_paths` (#2073).
 ///
-/// `DeleteJob::execute` はグループ単位で `deleted_paths.extend(outcome.deleted)` する直前に
-/// `deleted_src_fs` を伸ばす——ここを忘れる、またはグループの順序を取り違えると本テストが落ちる。
+/// `DeleteJob::execute` extends `deleted_src_fs` just before it does
+/// `deleted_paths.extend(outcome.deleted)` per group — this test fails if that is forgotten or if
+/// the order of the groups is mixed up.
 #[test]
 fn delete_outcome_carries_the_source_fs_of_each_deleted_path() {
     use crate::application::job_manager::SourceFs;
@@ -1560,40 +1643,40 @@ fn delete_outcome_carries_the_source_fs_of_each_deleted_path() {
     let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
     let (res, undo) = run_job_capture(job, &ui);
     assert!(res.is_ok(), "delete job failed: {:?}", res);
-    let undo = undo.expect("transfer_undo は載る");
+    let undo = undo.expect("transfer_undo is carried");
 
     assert_eq!(
         undo.deleted_paths.len(),
         2,
-        "同じ境界パスの 2 件がどちらも消えた実績に載ること"
+        "both items with the same boundary path must be carried in the results of what was deleted"
     );
     assert_eq!(
         undo.deleted_src_fs.len(),
         undo.deleted_paths.len(),
-        "deleted_src_fs は deleted_paths と同順・同数であること"
+        "deleted_src_fs must be in the same order and count as deleted_paths"
     );
     let SourceFs(first) = &undo.deleted_src_fs[0];
     let SourceFs(second) = &undo.deleted_src_fs[1];
     assert!(
         is_same_filesystem(first.as_ref(), fs_a.as_ref()),
-        "1 件目は fs_a から消えたこと"
+        "the 1st item must have been deleted from fs_a"
     );
     assert!(
         !is_same_filesystem(first.as_ref(), fs_b.as_ref()),
-        "1 件目を fs_b と取り違えていないこと"
+        "the 1st item must not be mistaken for fs_b"
     );
     assert!(
         is_same_filesystem(second.as_ref(), fs_b.as_ref()),
-        "2 件目は fs_b から消えたこと"
+        "the 2nd item must have been deleted from fs_b"
     );
     assert!(
         !is_same_filesystem(second.as_ref(), fs_a.as_ref()),
-        "2 件目を fs_a と取り違えていないこと"
+        "the 2nd item must not be mistaken for fs_a"
     );
 }
 
-/// サーバー内コピーを模す FS（#1387）。`copy_items_partial` は成功で返り、実際に送った項目の
-/// 控え（`server_copied`）だけを `sent` のとおりに申告する。
+/// An FS imitating a server-side copy (#1387). `copy_items_partial` returns success and reports,
+/// as per `sent`, only the note of the items actually sent (`server_copied`).
 struct ServerCopyFs {
     inner: MockFileSystem,
     sent: Option<Vec<PathBuf>>,
@@ -1672,7 +1755,7 @@ impl WritableFileSystem for ServerCopyFs {
         _progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         _cancel: Option<&AtomicBool>,
     ) -> Result<Vec<TransferDest>, AppError> {
-        panic!("ジョブ層は copy_items_partial を呼ぶこと（#1720）");
+        panic!("the job layer must call copy_items_partial (#1720)");
     }
     fn move_items(
         &self,
@@ -1685,7 +1768,7 @@ impl WritableFileSystem for ServerCopyFs {
         _progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         _cancel: Option<&AtomicBool>,
     ) -> Result<Vec<TransferDest>, AppError> {
-        panic!("このテストは移動しない");
+        panic!("this test does not move");
     }
     fn duplicate_item(
         &self,
@@ -1744,7 +1827,8 @@ impl WritableFileSystem for ServerCopyFs {
     }
 }
 
-/// 検証 ON のコピーをサーバー内コピー FS で 1 本流し、一覧の `NotVerified` の出所を返す。
+/// Runs one copy with verification ON on the server-side copy FS, and returns the sources of the
+/// `NotVerified` list.
 fn not_verified_srcs(sent: Option<Vec<PathBuf>>, srcs_in: &[&str]) -> Vec<PathBuf> {
     let fs: Arc<dyn FileSystem> = Arc::new(ServerCopyFs {
         inner: MockFileSystem::new(vec![]),
@@ -1793,11 +1877,13 @@ fn not_verified_srcs(sent: Option<Vec<PathBuf>>, srcs_in: &[&str]) -> Vec<PathBu
         .unwrap_or_default()
 }
 
-/// 送った項目を控えない FS（`server_copied: None`）のサーバー内コピーは、検証 ON なら
-/// **全件を「未検証」と報せる**（#1387）。黙って成功させると、照合も「未検証」の行も無いまま
-/// 検証したように見える。`Some(空)`（控えたうえで全件スキップ）は何も報せない。
+/// A server-side copy on an FS that does not note the items it sent (`server_copied: None`)
+/// **reports every item as "unverified"** when verification is ON (#1387). If it silently
+/// succeeded, it would look as if verification had been done, with neither a comparison nor an
+/// "unverified" row. `Some(empty)` (noted, and every item skipped) reports nothing.
 ///
-/// `None` を「何も報せない」に倒す変異で落ち、`Some(空)` を全件扱いにする変異でも落ちる。
+/// It fails with a mutation that tips `None` over to "report nothing", and also with a mutation
+/// that treats `Some(empty)` as every item.
 #[test]
 fn server_copy_without_records_reports_every_item_as_not_verified() {
     let a = "C:\\src\\a.txt";
@@ -1805,24 +1891,27 @@ fn server_copy_without_records_reports_every_item_as_not_verified() {
     assert_eq!(
         not_verified_srcs(None, &[a, b]),
         vec![PathBuf::from(a), PathBuf::from(b)],
-        "控えの無い FS は全件を未検証にする"
+        "an FS without a note marks every item as unverified"
     );
     assert!(
         not_verified_srcs(Some(vec![]), &[a, b]).is_empty(),
-        "控えたうえで 0 件なら何も報せない"
+        "if noted and 0 items, nothing is reported"
     );
     assert_eq!(
         not_verified_srcs(Some(vec![PathBuf::from(b)]), &[a, b]),
         vec![PathBuf::from(b)],
-        "控えがあれば送った項目だけ"
+        "if there is a note, only the items sent"
     );
 }
 
-/// 検証 ON のコピーで、「未検証」(`NotVerifiable`) の行と照合の行が**それぞれの出所 FS** と対で
-/// 報告へ載る（#2648）。同じ境界パス `/home/a.txt` を、サーバー内コピーの FS（宛先と同一＝ネイティブ
-/// 経路、控え無し＝`NotVerifiable`）と別インスタンスの FS（ストリーミング）から出す。
+/// In a copy with verification ON, the "unverified" (`NotVerifiable`) rows and the comparison rows
+/// are carried in the report paired with **their respective source FSs** (#2648). The same
+/// boundary path `/home/a.txt` is produced from a server-side copy FS (the same as the destination
+/// = the native route, no note = `NotVerifiable`) and from an FS of a different instance
+/// (streaming).
 ///
-/// 落ちる条件: `NotVerifiable` が出所 FS を持たない／照合の行に別グループの FS を付ける。
+/// Fails when: `NotVerifiable` has no source FS / the FS of a different group is attached to a
+/// comparison row.
 #[test]
 fn verify_rows_carry_the_fs_of_their_group() {
     let p = PathBuf::from("/home/a.txt");
@@ -1862,7 +1951,7 @@ fn verify_rows_carry_the_fs_of_their_group() {
     }
     .execute(&ctx);
     assert!(res.is_ok(), "{res:?}");
-    let report = ctx.transfer_report.borrow_mut().take().expect("報告");
+    let report = ctx.transfer_report.borrow_mut().take().expect("report");
 
     assert_eq!(report.unfinished_src_fs.len(), report.unfinished.len());
     let not_verified: Vec<usize> = report
@@ -1880,7 +1969,7 @@ fn verify_rows_carry_the_fs_of_their_group() {
                 report.unfinished_src_fs[i].0.as_ref(),
                 want.as_ref()
             ),
-            "行 {row:?} に別グループの FS が付いている"
+            "the FS of a different group is attached to row {row:?}"
         );
     }
 }

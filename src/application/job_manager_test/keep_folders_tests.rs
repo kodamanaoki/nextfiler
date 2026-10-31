@@ -1,11 +1,13 @@
-//! 階層再現コピー / 移動（#1645）の検証。
+//! Verification of hierarchy-preserving copy / move (#1645).
 //!
-//! 転送は宛先を 1 つしか持たないので、階層再現は**項目ごとの相対階層**
-//! （[`TransferSource::rel_dir`]）をジョブ層のグループ分けに足す形で実現している。ここで見るのは
-//! 「どこへ運んだか」と「中間フォルダーをいくつ作ったか」の 2 つで、どちらもモック FS の
-//! [`CallLog`] から機械判定できる。
+//! A transfer has only one destination, so the hierarchy-preserving copy is realized by adding
+//! the **relative hierarchy of each item** ([`TransferSource::rel_dir`]) to the job layer's
+//! grouping. What is checked here is two things — "where the items were carried" and "how many
+//! intermediate folders were created" — and both can be judged mechanically from the mock FS's
+//! [`CallLog`].
 //!
-//! 相対階層の**中身**（一覧が載せた所在を写す）は presentation 側の責務なので、ここでは扱わない。
+//! The **content** of the relative hierarchy (copying the location the list carried) is the
+//! responsibility of the presentation side, so it is not covered here.
 
 use super::super::jobs::{distinct_src_fs_count, ensure_dest_subdir, group_transfer_items};
 use super::super::{CopyJob, FileJob, JobContext, MoveJob, TransferUndoInfo};
@@ -22,12 +24,14 @@ fn mock_fs() -> Arc<dyn FileSystem> {
     Arc::new(MockFileSystem::new(vec![]))
 }
 
-/// 一覧が載せた所在。ローカル検索の区切り（`\`）で書く。空文字は「所在なし」。
+/// The location the list carried. Written with the local search separator (`\`). An empty string
+/// means "no location".
 fn rel(joined: &str) -> Option<RelativeLocation> {
     RelativeLocation::from_joined(joined, '\\')
 }
 
-/// `(パス, 相対階層)` から、全項目が同一 FS の転送項目列を作る。
+/// Builds, from `(path, relative hierarchy)` pairs, a list of transfer items that are all on the
+/// same FS.
 fn srcs(items: &[(&str, &str)], fs: &Arc<dyn FileSystem>) -> Vec<TransferSource> {
     items
         .iter()
@@ -50,12 +54,13 @@ fn srcs(items: &[(&str, &str)], fs: &Arc<dyn FileSystem>) -> Vec<TransferSource>
         .collect()
 }
 
-/// ジョブを 1 件実行する（進捗 no-op・キャンセル無し・上書きは常に「上書き」）。
+/// Runs one job (progress is a no-op, no cancellation, and overwrite always answers
+/// "Overwrite").
 fn run_job(job: impl FileJob) -> Result<(), AppError> {
     run_job_capture(job).0
 }
 
-/// ジョブを実行し、結果と捕捉した `transfer_undo`（#560）の両方を返す。
+/// Runs the job and returns both the result and the captured `transfer_undo` (#560).
 fn run_job_capture(job: impl FileJob) -> (Result<(), AppError>, Option<TransferUndoInfo>) {
     let progress = |_: ProgressInfo| {};
     let cancel = AtomicBool::new(false);
@@ -74,7 +79,7 @@ fn run_job_capture(job: impl FileJob) -> (Result<(), AppError>, Option<TransferU
     (res, undo)
 }
 
-/// `fs` に記録された `CreateDir` のパス列（作成順）。
+/// The paths of the `CreateDir` calls recorded on `fs` (in creation order).
 fn created_dirs(fs: &MockFileSystem) -> Vec<PathBuf> {
     fs.calls
         .lock()
@@ -87,7 +92,7 @@ fn created_dirs(fs: &MockFileSystem) -> Vec<PathBuf> {
         .collect()
 }
 
-/// `fs` に記録された `CopyItems` の `(元パス列, 宛先)` 列。
+/// The `(source path list, destination)` pairs of the `CopyItems` calls recorded on `fs`.
 fn copied(fs: &MockFileSystem) -> Vec<(Vec<PathBuf>, PathBuf)> {
     fs.calls
         .lock()
@@ -100,7 +105,7 @@ fn copied(fs: &MockFileSystem) -> Vec<(Vec<PathBuf>, PathBuf)> {
         .collect()
 }
 
-/// `fs` に記録された `MoveItems` の `(元パス列, 宛先)` 列。
+/// The `(source path list, destination)` pairs of the `MoveItems` calls recorded on `fs`.
 fn moved(fs: &MockFileSystem) -> Vec<(Vec<PathBuf>, PathBuf)> {
     fs.calls
         .lock()
@@ -113,9 +118,9 @@ fn moved(fs: &MockFileSystem) -> Vec<(Vec<PathBuf>, PathBuf)> {
         .collect()
 }
 
-// ---- 相対階層の組み立て（TransferSource::with_rel_dir） ----
+// ---- Building the relative hierarchy (TransferSource::with_rel_dir) ----
 
-/// 所在のセグメントがそのまま宛先のサブフォルダーになる。
+/// The segments of the location become the subfolders of the destination as they are.
 #[test]
 fn rel_dir_comes_from_the_location_segments() {
     let fs = mock_fs();
@@ -125,49 +130,54 @@ fn rel_dir_comes_from_the_location_segments() {
     );
 }
 
-/// 所在が無い項目（通常のフォルダー・`pinned://`・ツリー）は宛先直下。
+/// An item without a location (a regular folder, `pinned://`, the tree) goes directly under the
+/// destination.
 #[test]
 fn rel_dir_is_empty_without_a_location() {
     let fs = mock_fs();
     assert!(srcs(&[("C:\\proj\\x.rs", "")], &fs)[0].rel_dir.is_empty());
 }
 
-/// 宛先で実名にできないセグメントが 1 つでもあれば**所在ごと捨てる**（宛先直下へ倒す）。
+/// If even one segment cannot be a real name at the destination, **the whole location is
+/// dropped** (falling back to directly under the destination).
 ///
-/// **区切りを含む名前もここで落ちる**（#1645 レビュー）。Google Drive はフォルダー名に `/` を
-/// 置けるので、`2024/Q1` という 1 つのフォルダーが所在に現れうる——それを割って 2 段にすると
-/// **元の階層とは別の場所へ書く**。半端に整形するより、従来どおりの配置へ倒して同名衝突を
-/// 上書き確認へ委ねるほうが安全側になる。
+/// **A name that contains the separator is dropped here too** (#1645 review). Google Drive
+/// allows `/` in a folder name, so a single folder `2024/Q1` can appear in a location — splitting
+/// it into two levels would **write to a place different from the original hierarchy**. Rather
+/// than shaping it halfway, falling back to the conventional placement and leaving the same-name
+/// collision to the overwrite confirmation is the safer side.
 ///
-/// **セグメントは 1 つずつ渡す**（`RelativeLocation::new` の経路）。ここを `from_joined` で
-/// 組むと、テスト側が検証対象と同じ取り違えをしてしまい、区切り入りの名前を作れない。
+/// **Pass the segments one at a time** (the `RelativeLocation::new` route). Building them with
+/// `from_joined` here would make the test make the same mix-up as the code under test, and it
+/// could not create a name that contains the separator.
 #[test]
 fn rel_dir_is_dropped_when_a_segment_is_not_a_plain_name() {
     let fs = mock_fs();
     let cases: Vec<(&str, Vec<&str>)> = vec![
-        ("親フォルダーそのものを指す", vec![".."]),
-        ("途中で遡る", vec!["src", "..", ".."]),
-        ("代替データストリーム", vec!["a:b"]),
-        ("名前に / を含む（Google Drive）", vec!["2024/Q1"]),
-        ("名前に \\ を含む", vec!["a\\b"]),
+        ("points at the parent folder itself", vec![".."]),
+        ("climbs back up midway", vec!["src", "..", ".."]),
+        ("alternate data stream", vec!["a:b"]),
+        ("name contains / (Google Drive)", vec!["2024/Q1"]),
+        ("name contains \\", vec!["a\\b"]),
     ];
     for (why, segments) in cases {
         let location = RelativeLocation::new(segments.iter().map(|s| Arc::from(*s)).collect(), '/')
-            .expect("空でない所在");
+            .expect("non-empty location");
         let source =
             TransferSource::all_from(vec![PathBuf::from("C:\\proj\\x.rs")], Vec::new(), &fs)
                 .remove(0)
                 .with_rel_dir(Some(&location));
         assert!(
             source.rel_dir.is_empty(),
-            "{why}: 所在 {segments:?} は宛先でフォルダー名にできないので直下へ倒すべき"
+            "{why}: location {segments:?} cannot be a folder name at the destination, so it should fall back to directly under it"
         );
     }
 }
 
-// ---- グループ分け ----
+// ---- Grouping ----
 
-/// グループは `(出所 FS, 相対階層)` で切る。同じ所在の項目は 1 グループに束ね、出現順を保つ。
+/// Groups are cut by `(source FS, relative hierarchy)`. Items with the same location are bundled
+/// into one group, and the order of appearance is preserved.
 #[test]
 fn groups_split_by_rel_dir_and_keep_first_appearance_order() {
     let fs = mock_fs();
@@ -195,10 +205,12 @@ fn groups_split_by_rel_dir_and_keep_first_appearance_order() {
     );
 }
 
-/// 可逆判定が数えるのは**グループ数ではなく出所 FS の異なり数**（#1645）。
+/// The reversibility decision counts **the number of distinct source FSs, not the number of
+/// groups** (#1645).
 ///
-/// グループ数で数えると、同一 FS で完結した転送が相対階層を持つだけで「複数 FS にまたがった」
-/// 扱いになり、Undo 対象から黙って落ちる。
+/// If it counted groups, a transfer that completes within a single FS would be treated as
+/// "spanning multiple FSs" merely because it has a relative hierarchy, and would silently drop
+/// out of the Undo targets.
 #[test]
 fn distinct_src_fs_count_ignores_the_rel_dir_split() {
     let one = mock_fs();
@@ -218,10 +230,11 @@ fn distinct_src_fs_count_ignores_the_rel_dir_split() {
     assert_eq!(distinct_src_fs_count(&group_transfer_items(&mixed)), 2);
 }
 
-// ---- 中間フォルダーの作成 ----
+// ---- Creating intermediate folders ----
 
-/// 作成は**所在の実数**だけ。共通プレフィックス（`src`）は 1 回しか作らず、同じ所在が何度
-/// 現れてもキャッシュが効く。中間フォルダーの作成はクラウドでも遅い（#445）。
+/// Only **the actual number of locations** is created. The common prefix (`src`) is created
+/// just once, and the cache works however many times the same location appears. Creating an
+/// intermediate folder is slow on the cloud as well (#445).
 #[test]
 fn ensure_dest_subdir_creates_each_prefix_once() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -230,9 +243,9 @@ fn ensure_dest_subdir_creates_each_prefix_once() {
     let a = vec!["src".to_string(), "a".to_string()];
     let b = vec!["src".to_string(), "b".to_string()];
 
-    let first = ensure_dest_subdir(fs.as_ref(), base, &a, &mut cache).expect("作れるべき");
-    let again = ensure_dest_subdir(fs.as_ref(), base, &a, &mut cache).expect("作れるべき");
-    let second = ensure_dest_subdir(fs.as_ref(), base, &b, &mut cache).expect("作れるべき");
+    let first = ensure_dest_subdir(fs.as_ref(), base, &a, &mut cache).expect("should be created");
+    let again = ensure_dest_subdir(fs.as_ref(), base, &a, &mut cache).expect("should be created");
+    let second = ensure_dest_subdir(fs.as_ref(), base, &b, &mut cache).expect("should be created");
 
     assert_eq!(first, PathBuf::from("D:\\out\\src\\a"));
     assert_eq!(again, first);
@@ -244,26 +257,28 @@ fn ensure_dest_subdir_creates_each_prefix_once() {
             PathBuf::from("D:\\out\\src\\a"),
             PathBuf::from("D:\\out\\src\\b"),
         ],
-        "共通プレフィックスは 1 回だけ・同じ所在の 2 回目は API を叩かない"
+        "the common prefix only once; the second time for the same location does not hit the API"
     );
 }
 
-/// 相対階層が空なら宛先そのもの。API を 1 回も呼ばない（従来経路のコストを変えない）。
+/// An empty relative hierarchy gives the destination itself. The API is never called (the cost
+/// of the conventional route does not change).
 #[test]
 fn ensure_dest_subdir_is_a_no_op_without_a_rel_dir() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
     let mut cache = HashMap::new();
     let dest = ensure_dest_subdir(fs.as_ref(), Path::new("D:\\out"), &[], &mut cache)
-        .expect("宛先をそのまま返すべき");
+        .expect("should return the destination as is");
     assert_eq!(dest, PathBuf::from("D:\\out"));
     assert!(created_dirs(&fs).is_empty());
     assert!(cache.is_empty());
 }
 
-// ---- ジョブ全体 ----
+// ---- The whole job ----
 
-/// コピーは所在ごとのサブフォルダーへ運ぶ。**別フォルダーの同名ファイルが同じ宛先に並ばない**
-/// ことが本 Issue の目的なので、宛先が所在ごとに割れていることを見る。
+/// A copy carries items to a subfolder per location. The purpose of this Issue is that **two
+/// same-named files from different folders do not end up side by side in the same destination**,
+/// so this checks that the destination is split per location.
 #[test]
 fn copy_places_items_under_their_own_location() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -285,7 +300,7 @@ fn copy_places_items_under_their_own_location() {
         hwnd: None,
         verify: false,
     };
-    run_job(job).expect("コピーは成功するべき");
+    run_job(job).expect("the copy should succeed");
 
     assert_eq!(
         copied(&fs),
@@ -302,7 +317,8 @@ fn copy_places_items_under_their_own_location() {
     );
 }
 
-/// 所在を持つ項目と持たない項目が混ざる選択では、持たない側が宛先直下へ行く。
+/// In a selection that mixes items with and without a location, the ones without go directly
+/// under the destination.
 #[test]
 fn copy_places_items_without_a_location_directly_under_the_destination() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -324,7 +340,7 @@ fn copy_places_items_without_a_location_directly_under_the_destination() {
         hwnd: None,
         verify: false,
     };
-    run_job(job).expect("コピーは成功するべき");
+    run_job(job).expect("the copy should succeed");
 
     assert_eq!(
         copied(&fs),
@@ -345,11 +361,11 @@ fn copy_places_items_without_a_location_directly_under_the_destination() {
             PathBuf::from("D:\\out\\src"),
             PathBuf::from("D:\\out\\src\\a")
         ],
-        "所在を持たない側のために余分なフォルダーを作らない"
+        "no extra folder is created for the side without a location"
     );
 }
 
-/// 移動も同じ規則で運ぶ（Copy と Move で置き場所の決め方が割れていない）。
+/// A move carries items by the same rule (Copy and Move do not decide the placement differently).
 #[test]
 fn move_places_items_under_their_own_location() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -371,7 +387,7 @@ fn move_places_items_under_their_own_location() {
         dest_fs: fs_dyn.clone(),
         hwnd: None,
     };
-    run_job(job).expect("移動は成功するべき");
+    run_job(job).expect("the move should succeed");
 
     assert_eq!(
         moved(&fs),
@@ -388,11 +404,12 @@ fn move_places_items_under_their_own_location() {
     );
 }
 
-/// 移動は宛先の下に確かめた／作った中間フォルダーを、各接頭辞のキーで実績へ載せる（#2784）。
-/// 読み手は移動の Undo のタグ付け替え（ID 型 FS で作り直したフォルダーの新しい ID を引く）。
+/// A move puts the intermediate folders it verified / created under the destination into the
+/// results, keyed by each prefix (#2784). The reader is the tag re-attachment of the move's Undo
+/// (it looks up the new ID of a folder re-created on an ID-based FS).
 ///
-/// 落ちる条件: 実績に載せない／葉だけで中間の接頭辞（`["src"]`）を載せない／値が実際に作った
-/// フォルダーのパスでない。
+/// Fails when: nothing is put into the results / only the leaf is put and the intermediate
+/// prefix (`["src"]`) is not / the value is not the path of the folder actually created.
 #[test]
 fn move_reports_ensured_dirs() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -415,9 +432,9 @@ fn move_reports_ensured_dirs() {
         hwnd: None,
     };
     let (res, undo) = run_job_capture(job);
-    res.expect("移動は成功するべき");
+    res.expect("the move should succeed");
 
-    let undo = undo.expect("転送は Undo 情報を残すべき");
+    let undo = undo.expect("the transfer should leave Undo information");
     let seg = |parts: &[&str]| parts.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     let expected: HashMap<Vec<String>, PathBuf> = [
         (seg(&["src"]), PathBuf::from("D:\\out\\src")),
@@ -427,15 +444,17 @@ fn move_reports_ensured_dirs() {
     .into();
     assert_eq!(
         undo.ensured_dirs, expected,
-        "接頭辞ごとに、作ったフォルダーのパスが載ること"
+        "for each prefix, the path of the folder created is recorded"
     );
 }
 
-/// 相対階層で割ってもグループは同一 FS で完結しているので、**転送は可逆のまま**（#1645）。
+/// Even when split by relative hierarchy, the groups complete within a single FS, so **the
+/// transfer stays reversible** (#1645).
 ///
-/// グループ数で「複数 FS にまたがったか」を数える実装だと、階層再現のコピーが常に非可逆に
-/// なり、直後の `Z`（Undo）が一つ前の無関係な操作を取り消す。捕捉した宛先は所在ごとの
-/// サブフォルダーを指しており、逆操作はそこを消せばよい。
+/// With an implementation that counts "did it span multiple FSs" by the number of groups, a
+/// hierarchy-preserving copy would always be irreversible, and the `Z` (Undo) right after it
+/// would cancel the previous, unrelated operation. The captured destinations point at the
+/// per-location subfolders, and the reverse operation only has to delete those.
 #[test]
 fn a_rel_dir_split_stays_reversible_within_one_filesystem() {
     let fs = Arc::new(MockFileSystem::new(vec![]).capture_transfer_dests());
@@ -458,12 +477,12 @@ fn a_rel_dir_split_stays_reversible_within_one_filesystem() {
         verify: false,
     };
     let (res, undo) = run_job_capture(job);
-    res.expect("コピーは成功するべき");
+    res.expect("the copy should succeed");
 
-    let undo = undo.expect("転送は Undo 情報を残すべき");
+    let undo = undo.expect("the transfer should leave Undo information");
     assert!(
         undo.clean,
-        "同一 FS で完結した転送は、所在ごとに割れていても可逆"
+        "a transfer that completes within one FS is reversible even when split per location"
     );
     assert_eq!(
         undo.items,
@@ -477,15 +496,17 @@ fn a_rel_dir_split_stays_reversible_within_one_filesystem() {
                 PathBuf::from("D:\\out\\src\\b\\x.rs")
             ),
         ],
-        "逆操作の対象は所在ごとのサブフォルダーの中"
+        "the reverse operation targets inside the per-location subfolders"
     );
 }
 
-/// 出所 FS が本当に 2 つに分かれていれば従来どおり非可逆（#560 の規則は変わっていない）。
+/// If the source FSs really are two, it is irreversible as before (the rule of #560 has not
+/// changed).
 #[test]
 fn a_transfer_across_two_filesystems_stays_irreversible() {
     let one = Arc::new(MockFileSystem::new(vec![]).capture_transfer_dests());
-    // 別 FS 側はストリーミング経路（`cross_fs_copy_items`）を通るので中身を読ませる。
+    // The other FS goes through the streaming route (`cross_fs_copy_items`), so make it read the
+    // content.
     let other = Arc::new(MockFileSystem::new(vec!["C:\\other\\y.rs"]).capture_transfer_dests());
     other
         .read_data
@@ -508,14 +529,17 @@ fn a_transfer_across_two_filesystems_stays_irreversible() {
         verify: false,
     };
     let (res, undo) = run_job_capture(job);
-    res.expect("コピーは成功するべき");
+    res.expect("the copy should succeed");
     assert!(
-        !undo.expect("転送は Undo 情報を残すべき").clean,
-        "出所が 2 つの FS にまたがる転送は同一 FS で完結していない"
+        !undo
+            .expect("the transfer should leave Undo information")
+            .clean,
+        "a transfer whose sources span two FSs does not complete within one FS"
     );
 }
 
-/// 従来の呼び出し（相対階層なし）は 1 グループ 1 回の転送のまま。中間フォルダーも作らない。
+/// A conventional call (no relative hierarchy) stays one transfer per group. No intermediate
+/// folder is created either.
 #[test]
 fn transfer_without_rel_dirs_is_unchanged() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -531,7 +555,7 @@ fn transfer_without_rel_dirs_is_unchanged() {
         hwnd: None,
         verify: false,
     };
-    run_job(job).expect("コピーは成功するべき");
+    run_job(job).expect("the copy should succeed");
 
     assert_eq!(
         copied(&fs),

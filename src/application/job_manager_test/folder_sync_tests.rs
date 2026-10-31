@@ -1,5 +1,6 @@
-//! フォルダー同期（#940）のジョブ。走査（`SyncScanJob`）と実行（`SyncApplyJob`）を、
-//! 判定ロジック単体ではなく **列挙と FS 呼び出しを通した経路**で押さえる。
+//! Jobs for folder sync (#940). The scan (`SyncScanJob`) and the apply step (`SyncApplyJob`) are
+//! pinned down not through the decision logic alone but through **the route that goes through
+//! enumeration and FS calls**.
 
 use super::super::*;
 use crate::application::folder_sync::{
@@ -16,7 +17,8 @@ use std::time::{Duration, UNIX_EPOCH};
 
 fn noop_progress(_: ProgressInfo) {}
 
-/// ジョブを単体で（ワーカースレッドを介さず）実行し、書き出された Undo 情報も返す。
+/// Runs the job on its own (without going through a worker thread) and also returns the Undo
+/// information that was written out.
 fn run_job(job: &dyn FileJob) -> (Result<(), AppError>, Option<TransferUndoInfo>) {
     run_job_with_cancel(job, &AtomicBool::new(false))
 }
@@ -66,13 +68,13 @@ fn vpath(path: &str) -> VirtualPath {
     VirtualPath::from_physical(PathBuf::from(path))
 }
 
-/// 左右を 1 つの FS 上（`C:\src` と `C:\dst`）に置いた走査ジョブ。同一インスタンスなので
-/// 実行側はネイティブ転送経路（`copy_items`）を通る。
+/// A scan job with left and right placed on a single FS (`C:\src` and `C:\dst`). Being the same
+/// instance, the apply side goes through the native transfer route (`copy_items`).
 fn scan_job(fs: &Arc<MockFileSystem>, collected: &Arc<Mutex<SyncScan>>) -> SyncScanJob {
     scan_job_tolerating(fs, collected, Default::default())
 }
 
-/// 許容差まで指定した走査ジョブ（#1485）。
+/// A scan job with even the tolerance specified (#1485).
 fn scan_job_tolerating(
     fs: &Arc<MockFileSystem>,
     collected: &Arc<Mutex<SyncScan>>,
@@ -108,7 +110,8 @@ fn relatives(scan: &SyncScan, mode: SyncMode) -> (Vec<String>, Vec<String>) {
 #[test]
 fn sync_scan_job_walks_both_sides_recursively() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
-    // 左右にある `sub` は中へ降り、片側だけの `only-left` / `only-right` は 1 件で扱う。
+    // `sub`, present on both sides, is descended into, while `only-left` / `only-right`, present on
+    // one side only, are each handled as one item.
     fs.set_directory_listing(
         PathBuf::from(r"C:\src"),
         vec![
@@ -135,7 +138,8 @@ fn sync_scan_job_walks_both_sides_recursively() {
     );
 
     let scan = scan(&fs);
-    // 同一の `same.txt` は差分に出ない。深い階層の差分は相対パスで積み上がる。
+    // An identical `same.txt` does not show up as a difference. Differences in deep levels pile up
+    // as relative paths.
     assert_eq!(
         relatives(&scan, SyncMode::Mirror),
         (
@@ -143,24 +147,26 @@ fn sync_scan_job_walks_both_sides_recursively() {
             vec!["only-right".to_string()]
         )
     );
-    // 片側だけのディレクトリの中は列挙しない（丸ごと運ぶ / 丸ごと消すため）。
+    // The inside of a directory present on one side only is not enumerated (because it is carried
+    // or deleted as a whole).
     assert!(
         !fs.get_calls()
             .contains(&CallLog::ListDirectory(PathBuf::from(r"C:\src\only-left"))),
     );
 }
 
-/// ジョブが持つ許容差が**差分そのもの**を決める（#1485）。
+/// The tolerance held by the job determines **the difference itself** (#1485).
 ///
-/// `SyncScanJob` は値を受け取って `classify_level` へ渡すだけの中間層で、渡し先を
-/// `Default::default()` に書き換えても他のテストは 1 件も落ちない——ここは「表示が変わる」
-/// ではなく**同期の対象件数が変わる**経路なので、実際に運ばれる項目で押さえる。
+/// `SyncScanJob` is an intermediate layer that merely receives the value and passes it to
+/// `classify_level`; even if the destination of that hand-off is rewritten to `Default::default()`,
+/// not a single other test fails — this is a route where not "the display changes" but **the number
+/// of items to sync changes**, so it is pinned down with the items that are actually carried.
 #[test]
 fn the_scan_jobs_tolerance_decides_what_counts_as_a_difference() {
     use crate::domain::timestamp_tolerance::TimestampTolerance;
 
     let fs = Arc::new(MockFileSystem::new(vec![]));
-    // 1 秒だけ左が新しい同名・同サイズのファイル。
+    // Files of the same name and size where the left is newer by just 1 second.
     fs.set_directory_listing(
         PathBuf::from(r"C:\src"),
         vec![file("a.txt", r"C:\src", 10, 101)],
@@ -177,12 +183,12 @@ fn the_scan_jobs_tolerance_decides_what_counts_as_a_difference() {
         collected.lock().unwrap().clone()
     };
 
-    // 既定（2 秒）では差分にならない。
+    // With the default (2 seconds) it is not a difference.
     assert!(
         run(TimestampTolerance::default()).entries.is_empty(),
-        "既定の許容差で 1 秒差が差分になった"
+        "a 1-second difference became a difference under the default tolerance"
     );
-    // 厳密にすると同じ 1 秒差が「新しい」＝コピー対象になる。
+    // With strict, the same 1-second difference becomes "newer" = a copy target.
     let strict = run(TimestampTolerance::STRICT);
     assert_eq!(
         relatives(&strict, SyncMode::Update),
@@ -193,8 +199,9 @@ fn the_scan_jobs_tolerance_decides_what_counts_as_a_difference() {
 
 #[test]
 fn sync_scan_job_skips_branches_that_cannot_be_listed() {
-    // 右の枝が読めないとき、その中身を「左にしか無い」とみなすと、逆にミラーが
-    // 右の実体を消しにかかる。両側が読めた枝だけを差分にする。
+    // When the right branch is unreadable, treating its contents as "only on the left" would make
+    // the mirror conversely go and delete the right's real items. Only branches readable on both
+    // sides are turned into differences.
     let fs = Arc::new(MockFileSystem::new(vec![]));
     fs.set_directory_listing(PathBuf::from(r"C:\src"), vec![dir("sub", r"C:\src")]);
     fs.set_directory_listing(PathBuf::from(r"C:\dst"), vec![dir("sub", r"C:\dst")]);
@@ -202,7 +209,7 @@ fn sync_scan_job_skips_branches_that_cannot_be_listed() {
         PathBuf::from(r"C:\src\sub"),
         vec![file("a.txt", r"C:\src\sub", 10, 100)],
     );
-    // `C:\dst\sub` は listing 未登録＝列挙エラー。
+    // `C:\dst\sub` has no registered listing = an enumeration error.
 
     let scan = scan(&fs);
     assert!(scan.entries.is_empty());
@@ -210,8 +217,8 @@ fn sync_scan_job_skips_branches_that_cannot_be_listed() {
 
 #[test]
 fn sync_scan_job_fails_when_a_root_cannot_be_listed() {
-    // 起点が読めないのは「差分ゼロ」ではなくジョブの失敗。成功扱いにすると、ミラーが
-    // 空のプレビューを出して「同期済み」に見えてしまう。
+    // An unreadable origin is not "zero differences" but a job failure. If it were treated as a
+    // success, the mirror would show an empty preview and look "already synced".
     let fs = Arc::new(MockFileSystem::new(vec![]));
     fs.set_directory_listing(PathBuf::from(r"C:\src"), vec![]);
     let collected = Arc::new(Mutex::new(SyncScan::default()));
@@ -231,7 +238,7 @@ fn sync_scan_job_stops_on_cancellation() {
     ));
 }
 
-/// 走査 → プレビュー承認 → 実行、を通しで組む。
+/// Assembles scan → preview approval → apply end to end.
 fn apply_job(fs: &Arc<MockFileSystem>, mode: SyncMode) -> SyncApplyJob {
     SyncApplyJob {
         plan: SyncPlan::from_scan(&scan(fs), mode),
@@ -242,7 +249,7 @@ fn apply_job(fs: &Arc<MockFileSystem>, mode: SyncMode) -> SyncApplyJob {
     }
 }
 
-/// 左に `new.txt` と `sub/deep.txt`、右に `gone.txt` がある構成。
+/// A layout with `new.txt` and `sub/deep.txt` on the left and `gone.txt` on the right.
 fn mixed_tree() -> Arc<MockFileSystem> {
     let fs = Arc::new(MockFileSystem::new(vec![]));
     fs.set_directory_listing(
@@ -268,8 +275,9 @@ fn sync_apply_job_deletes_before_copying() {
     assert_eq!(job.op_type(), file_op::SYNC_APPLY);
     assert!(run_job(&job).0.is_ok());
 
-    // 削除が先。種別違い（右のディレクトリを左の同名ファイルで置き換える）で順序が逆だと、
-    // 置いたばかりのファイルを削除が持っていく。
+    // Deletion comes first. With a type mismatch (replacing the right's directory with the left's
+    // same-named file), if the order were reversed, the deletion would take away the file that was
+    // just placed.
     let ops: Vec<CallLog> = fs
         .get_calls()
         .into_iter()
@@ -279,7 +287,8 @@ fn sync_apply_job_deletes_before_copying() {
         ops,
         vec![
             CallLog::DeleteItems(vec![PathBuf::from(r"C:\dst\gone.txt")]),
-            // 宛先ごとに 1 回ずつ。`copy_items` は宛先 1 つに複数の元を渡す形のため。
+            // Once per destination, because `copy_items` takes the form of passing multiple sources
+            // to one destination.
             CallLog::CopyItems(
                 vec![PathBuf::from(r"C:\src\new.txt")],
                 PathBuf::from(r"C:\dst")
@@ -300,7 +309,7 @@ fn sync_apply_job_in_update_mode_never_deletes() {
         !fs.get_calls()
             .iter()
             .any(|c| matches!(c, CallLog::DeleteItems(_))),
-        "更新モードは右の余剰に触らない"
+        "update mode must not touch the right's extras"
     );
 }
 
@@ -317,7 +326,8 @@ fn sync_apply_job_groups_copies_that_share_a_destination() {
     fs.set_directory_listing(PathBuf::from(r"C:\dst"), vec![]);
     assert!(run_job(&apply_job(&fs, SyncMode::Update)).0.is_ok());
 
-    // 同じ宛先の 2 件は 1 回の転送にまとまる（1 件ずつ呼ぶと FS 往復が件数分になる）。
+    // Two items for the same destination are consolidated into one transfer (calling one at a time
+    // would make FS round trips equal to the item count).
     let copies: Vec<CallLog> = fs
         .get_calls()
         .into_iter()
@@ -337,9 +347,10 @@ fn sync_apply_job_groups_copies_that_share_a_destination() {
 
 #[test]
 fn sync_apply_job_transfers_overwrites_as_preapproved() {
-    // 上書きはプレビューで承認済みなので「事前承認済み」として転送する。ここが通常の
-    // 解決に戻ると、ローカル FS では OS の上書き確認が出て応答が無いまま同期が止まり、
-    // 後続の宛先への転送も実行されない（実機で発生した回帰）。
+    // Overwrites were approved in the preview, so they are transferred as "pre-approved". If this
+    // reverted to normal resolution, on the local FS the OS overwrite confirmation would appear, the
+    // sync would stall with no response, and the transfers to the following destinations would not
+    // run either (a regression that occurred on a real machine).
     let fs = Arc::new(MockFileSystem::new(vec![]));
     fs.set_directory_listing(
         PathBuf::from(r"C:\src"),
@@ -355,9 +366,10 @@ fn sync_apply_job_transfers_overwrites_as_preapproved() {
 
 #[test]
 fn sync_apply_job_does_not_preapprove_new_copies() {
-    // 走査時に宛先が無かった項目はプレビューに「コピー」と出ており、ユーザーはそれを
-    // 上書きの承認として見ていない。承認から実行までに別プロセスが同名を作った場合に
-    // 無確認で消さないよう、新規コピーは通常の確認経路へ回す。
+    // An item whose destination did not exist at scan time appears in the preview as "Copy", and the
+    // user does not view it as an approval of overwriting. So that nothing is overwritten without
+    // confirmation if another process creates the same name between approval and apply, new copies
+    // are sent to the normal confirmation route.
     let fs = Arc::new(MockFileSystem::new(vec![]));
     fs.set_directory_listing(
         PathBuf::from(r"C:\src"),
@@ -370,8 +382,9 @@ fn sync_apply_job_does_not_preapprove_new_copies() {
 
 #[test]
 fn sync_apply_job_separates_overwrites_from_new_copies_in_one_destination() {
-    // 同じ宛先に上書きと新規が混ざるときは転送を分ける。まとめてしまうと、事前承認が
-    // 新規コピー側の予期せぬ競合にも及ぶ。
+    // When overwrites and new copies are mixed for the same destination, the transfers are split.
+    // If they were combined, the pre-approval would extend to unexpected conflicts on the new-copy
+    // side too.
     let fs = Arc::new(MockFileSystem::new(vec![]));
     fs.set_directory_listing(
         PathBuf::from(r"C:\src"),
@@ -390,14 +403,15 @@ fn sync_apply_job_separates_overwrites_from_new_copies_in_one_destination() {
     assert_eq!(
         flags,
         vec![false, true],
-        "上書きと新規は別々の転送になるべき"
+        "overwrites and new copies should be separate transfers"
     );
 }
 
 #[test]
 fn sync_scan_job_counts_branches_it_could_not_read() {
-    // 読めなかった枝を握りつぶすと、差分が他に無いとき「差分はありません」と出て、
-    // 走査できなかった部分まで同期済みだと誤解させる。件数として残す。
+    // If unreadable branches were swallowed, "No differences" would appear when there are no other
+    // differences, misleading the user into thinking even the parts that could not be scanned are
+    // synced. They are kept as a count.
     let fs = Arc::new(MockFileSystem::new(vec![]));
     fs.set_directory_listing(PathBuf::from(r"C:\src"), vec![dir("sub", r"C:\src")]);
     fs.set_directory_listing(PathBuf::from(r"C:\dst"), vec![dir("sub", r"C:\dst")]);
@@ -405,7 +419,7 @@ fn sync_scan_job_counts_branches_it_could_not_read() {
         PathBuf::from(r"C:\src\sub"),
         vec![file("a.txt", r"C:\src\sub", 10, 100)],
     );
-    // `C:\dst\sub` は listing 未登録＝列挙エラー。
+    // `C:\dst\sub` has no registered listing = an enumeration error.
 
     let scan = scan(&fs);
     assert!(scan.entries.is_empty());
@@ -414,8 +428,10 @@ fn sync_scan_job_counts_branches_it_could_not_read() {
 
 #[test]
 fn sync_apply_job_reports_no_undo_info() {
-    // コピーと削除が混在するため 1 つの逆操作で表せない。Undo 基盤へ載せず、ミラーの削除は
-    // ごみ箱からの復元で戻す。中途半端な Undo 情報を載せると履歴の厳密逆順が壊れる。
+    // Copies and deletions are mixed, so it cannot be expressed as a single inverse operation. It is
+    // not put on the Undo infrastructure, and the mirror's deletions are reverted by restoring from
+    // the Recycle Bin. Putting half-baked Undo information there would break the strict reverse
+    // order of the history.
     let fs = mixed_tree();
     let (result, undo) = run_job(&apply_job(&fs, SyncMode::Mirror));
     assert!(result.is_ok());
@@ -424,7 +440,8 @@ fn sync_apply_job_reports_no_undo_info() {
 
 #[test]
 fn sync_apply_job_sends_deletions_to_the_trash() {
-    // ミラーの削除は復元できる必要がある（受け入れ基準）。恒久削除経路へ落ちていないこと。
+    // The mirror's deletions must be restorable (acceptance criterion). It must not have fallen
+    // through to the permanent-deletion route.
     let fs = mixed_tree();
     assert!(run_job(&apply_job(&fs, SyncMode::Mirror)).0.is_ok());
     assert!(
@@ -447,8 +464,9 @@ fn sync_apply_job_propagates_cancellation() {
 
 #[test]
 fn sync_apply_job_reports_progress_as_a_running_total() {
-    // 各 `copy_items` は自分の分を 0 から数える。そのまま流すと宛先が変わるたびに件数バーが
-    // 巻き戻るため、ジョブ全体の通し番号へ直していることを押さえる。
+    // Each `copy_items` counts its own share from 0. Passing that through as is would roll the count
+    // bar back every time the destination changes, so this pins down that it is converted to a
+    // running number across the whole job.
     let fs = mixed_tree();
     let job = apply_job(&fs, SyncMode::Mirror);
     let seen: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
@@ -473,16 +491,17 @@ fn sync_apply_job_reports_progress_as_a_running_total() {
     let seen = seen.lock().unwrap();
     assert!(
         !seen.is_empty(),
-        "進捗が 1 度も流れないとキャンセルできない"
+        "cancellation is impossible unless progress flows at least once"
     );
-    // 分母はプラン全体（削除 1 + コピー 2）で固定。通し番号は単調増加。
+    // The denominator is fixed at the whole plan (1 deletion + 2 copies). The running number
+    // increases monotonically.
     assert!(seen.iter().all(|(total, _)| *total == 3));
     assert!(seen.windows(2).all(|w| w[0].1 <= w[1].1));
 }
 
 #[test]
 fn sync_apply_job_is_not_submitted_when_nothing_differs() {
-    // 差分ゼロでジョブを起こすと、何も起きない進捗ダイアログだけが出る。
+    // If a job is started with zero differences, only a progress dialog where nothing happens appears.
     let manager = JobManager::new(Arc::new(
         crate::tests::mocks::CapturingFileOperationNotifier::new(),
     ));
@@ -500,7 +519,7 @@ fn sync_apply_job_is_not_submitted_when_nothing_differs() {
     );
 }
 
-/// 走査ジョブは他のファイル操作をブロックしない（読み取りのみ）。
+/// The scan job does not block other file operations (read-only).
 #[test]
 fn sync_scan_runs_on_the_concurrent_lane_and_apply_on_the_exclusive_one() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -519,9 +538,10 @@ fn sync_scan_runs_on_the_concurrent_lane_and_apply_on_the_exclusive_one() {
     );
 }
 
-// ---- #1383: 内容比較・右→左コピー ----
+// ---- #1383: content comparison / right-to-left copy ----
 
-/// 実ファイル（tempdir）で左右を組み、内容比較の有無を選べる走査。
+/// A scan that builds left and right from real files (tempdir) and lets you choose whether to
+/// compare contents.
 fn local_scan(left: &std::path::Path, right: &std::path::Path, compare_content: bool) -> SyncScan {
     let fs: Arc<dyn FileSystem> =
         Arc::new(crate::infrastructure::local_filesystem::LocalFileSystem::new());
@@ -539,7 +559,7 @@ fn local_scan(left: &std::path::Path, right: &std::path::Path, compare_content: 
     collected.lock().unwrap().clone()
 }
 
-/// `dir` に `name` を書き、更新日時を UNIX_EPOCH + `mtime_secs` へ揃える。
+/// Writes `name` into `dir` and sets the modification time to UNIX_EPOCH + `mtime_secs`.
 fn write_with_mtime(dir: &std::path::Path, name: &str, data: &[u8], mtime_secs: u64) {
     let path = dir.join(name);
     std::fs::write(&path, data).unwrap();
@@ -568,7 +588,8 @@ fn scan_with_content_finds_same_size_same_date_different_content() {
     assert_eq!(with.entries[0].content, ContentVerdict::Differs);
     assert!(with.compared_content);
 
-    // 対照: 内容を比べなければ日付もサイズも同じなので差分に出ない。
+    // Control: without comparing contents, the dates and sizes are the same, so it does not show up
+    // as a difference.
     assert!(local_scan(&left, &right, false).entries.is_empty());
 }
 
@@ -584,12 +605,15 @@ fn scan_with_content_drops_equal_content_with_different_dates() {
     assert!(without.entries[0].diff.newer);
 }
 
-/// 左の `sub` と組になった右の `sub` がジャンクションなら、走査はリンク先へ降りない（#2732）。
+/// If the right `sub` paired with the left `sub` is a junction, the scan does not descend into the
+/// link target (#2732).
 ///
-/// 降りると、リンク先（同期先の外）にしか無い `b.txt` がミラーの削除に、左の `a.txt` が
-/// リンク先へのコピーに並ぶ。ローカル FS がジャンクションを `Directory` + reparse 属性で
-/// 返すことは本物のリンクでしか確かめられないので、モックでなく実 FS で押さえる。
-/// 落ちる条件: `classify_level` の両側ディレクトリの分岐で右の reparse を見ない。
+/// If it descended, `b.txt`, which exists only in the link target (outside the sync destination),
+/// would line up for the mirror's deletion, and the left `a.txt` would line up for a copy into the
+/// link target. That the local FS returns a junction as `Directory` + the reparse attribute can
+/// only be verified with a real link, so this is pinned down with the real FS rather than a mock.
+/// Fails when: the both-sides-directory branch of `classify_level` does not look at the right's
+/// reparse.
 #[test]
 fn sync_scan_does_not_walk_into_a_target_junction() {
     use crate::tests::links::make_junction;
@@ -638,7 +662,7 @@ fn apply_reverse_copy_writes_into_the_source_side() {
         .into_iter()
         .filter(|c| matches!(c, CallLog::DeleteItems(_) | CallLog::CopyItems(_, _)))
         .collect();
-    // 右の項目が左の親へ届き、右は削除されない。
+    // The right's item reaches the left's parent, and the right is not deleted.
     assert_eq!(
         ops,
         vec![CallLog::CopyItems(
@@ -648,12 +672,13 @@ fn apply_reverse_copy_writes_into_the_source_side() {
     );
 }
 
-/// 右→左のグループは**右の FS から読み、左の FS へ書く**（#1383）。
+/// A right-to-left group **reads from the right FS and writes to the left FS** (#1383).
 ///
-/// 上のテストは左右に同じモックを渡すので、FS の組を入れ替えなくても緑のまま。左右を別
-/// インスタンスにすると `use_native_transfer` が偽になり、ストリーミング経路（ローカル×
-/// クラウド等と同じ）を通る。落ちる条件: ToSource のグループで `(from_fs, to_fs)` を
-/// 入れ替えない（右のパスを左の FS で開く）。
+/// The tests above pass the same mock to left and right, so they stay green even without swapping
+/// the FS pair. Making left and right separate instances turns `use_native_transfer` false, and it
+/// goes through the streaming route (the same as local × cloud and the like). Fails when: for a
+/// ToSource group, `(from_fs, to_fs)` is not swapped (the right's path is opened with the left's
+/// FS).
 #[test]
 fn apply_reverse_copy_reads_the_target_fs_and_writes_the_source_fs() {
     let left = Arc::new(MockFileSystem::new(vec![]));
@@ -694,15 +719,21 @@ fn apply_reverse_copy_reads_the_target_fs_and_writes_the_source_fs() {
             .iter()
             .any(|c| matches!(c, CallLog::OpenRead(p) if p == &right_file))
     };
-    assert!(read_from(&right), "右の版は右の FS から読むべき");
-    assert!(!read_from(&left), "右のパスを左の FS で開いてはならない");
+    assert!(
+        read_from(&right),
+        "the right's version should be read from the right FS"
+    );
+    assert!(
+        !read_from(&left),
+        "must not open the right's path with the left FS"
+    );
     let writes = |fs: &MockFileSystem| {
         fs.get_calls()
             .iter()
             .any(|c| matches!(c, CallLog::CreateFile(..) | CallLog::OpenWrite(..)))
     };
-    assert!(writes(&left), "左の FS へ書くべき");
-    assert!(!writes(&right), "右の FS へは書かない");
+    assert!(writes(&left), "should write to the left FS");
+    assert!(!writes(&right), "must not write to the right FS");
 }
 
 #[test]

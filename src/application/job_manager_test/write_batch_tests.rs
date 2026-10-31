@@ -1,8 +1,10 @@
-//! 書き込みバッチ（#1477）——宛先 FS へ「一連の書き込みの前後」を知らせる口の呼び出し側。
+//! Write batch (#1477) — the caller side of the hook that tells the destination FS about "before and
+//! after a series of writes".
 //!
-//! 全体を書き直す形式（書庫）は、begin から commit の間の書き込みを仮置きして commit で 1 回に
-//! 確定する。ここで守るのは、ジョブ側が「1 ジョブにつき begin 1 回・commit 1 回（どの終わり方でも）」
-//! を守ることと、commit の失敗を「宛先には 1 件も着地していない」として扱うこと。
+//! A format that rewrites the whole (an archive) holds the writes between begin and commit
+//! provisionally and commits them in one go at commit. What is guarded here is that the job side
+//! keeps "begin once and commit once per job (however it ends)", and that a commit failure is treated
+//! as "not a single item has landed at the destination".
 
 use super::super::{FileJob, JobContext, MoveJob, TransferSource, UpdateTimestampsJob};
 use super::super::{ItemOutcomeKind, cross_fs_copy_items};
@@ -80,7 +82,7 @@ fn copy(
     )
 }
 
-/// 3 項目のコピーで begin=1, commit=1。項目ごとに確定していたら落ちる。
+/// A copy of 3 items gives begin=1, commit=1. Fails if it were committed per item.
 #[test]
 fn cross_fs_copy_calls_begin_once_and_commit_once() {
     let (src, dest) = (source(), dest());
@@ -92,7 +94,7 @@ fn cross_fs_copy_calls_begin_once_and_commit_once() {
     assert_eq!(open_writes(&dest), 3);
 }
 
-/// キャンセルで止めても commit する（書き終えた分を確定する）。
+/// Even when stopped by cancellation, it commits (what was finished writing is committed).
 #[test]
 fn commit_is_called_even_when_the_copy_is_cancelled() {
     let (src, dest) = (source(), dest());
@@ -103,7 +105,7 @@ fn commit_is_called_even_when_the_copy_is_cancelled() {
     assert_eq!(commits(&dest), 1);
 }
 
-/// begin が失敗したら何も書かず、commit も呼ばない。
+/// If begin fails, nothing is written and commit is not called either.
 #[test]
 fn a_failed_begin_writes_nothing_and_skips_commit() {
     let (src, dest) = (source(), dest());
@@ -116,8 +118,9 @@ fn a_failed_begin_writes_nothing_and_skips_commit() {
     assert_eq!(commits(&dest), 0);
 }
 
-/// commit が失敗したら、成功扱いだった項目は全部 `Failed { wrote: false }` へ戻り、一覧に
-/// 失敗が項目数ぶん載り、戻り値は commit のエラー。検証の控えも空になる。
+/// If commit fails, all the items that had been treated as successful revert to
+/// `Failed { wrote: false }`, the listing carries as many failures as there are items, and the
+/// return value is commit's error. The note for verification becomes empty too.
 #[test]
 fn a_failed_commit_demotes_copied_items_to_failed() {
     let (src, dest) = (source(), dest());
@@ -126,7 +129,7 @@ fn a_failed_commit_demotes_copied_items_to_failed() {
     let (outcomes, unfinished, result) = copy(&src, &dest, None, Some(&verify));
     match &result {
         Err(AppError::Unknown(m)) => assert_eq!(*m, "Mock commit_write_batch failure".into()),
-        other => panic!("commit のエラーを期待: {other:?}"),
+        other => panic!("expected commit's error: {other:?}"),
     }
     assert_eq!(outcomes.len(), 3);
     for o in &outcomes {
@@ -142,7 +145,7 @@ fn a_failed_commit_demotes_copied_items_to_failed() {
     assert!(verify.borrow().is_empty());
 }
 
-/// Move で commit が失敗したら、出所は 1 件も消さない。
+/// If commit fails on a Move, not a single source is deleted.
 #[test]
 fn move_keeps_sources_when_the_commit_fails() {
     let (src, dest) = (source(), dest());
@@ -192,7 +195,7 @@ fn move_keeps_sources_when_the_commit_fails() {
             CallLog::DeleteItems(_) | CallLog::DeleteItemsPermanently(_)
         )
     });
-    assert!(!deleted, "commit が失敗したのに出所を消した");
+    assert!(!deleted, "the source was deleted although commit failed");
 }
 
 fn run_timestamps(fs: &Arc<MockFileSystem>) -> (Result<(), AppError>, usize, bool) {
@@ -229,7 +232,7 @@ fn run_timestamps(fs: &Arc<MockFileSystem>) -> (Result<(), AppError>, usize, boo
     (result, applied, clean)
 }
 
-/// 2 項目で begin=1, commit=1。commit が失敗したら成功扱いの項目は 1 件も残らない。
+/// 2 items give begin=1, commit=1. If commit fails, not a single item treated as successful remains.
 #[test]
 fn update_timestamps_job_commits_once_and_reports_all_as_failed_on_commit_error() {
     let ok = Arc::new(MockFileSystem::new(vec![]));
@@ -248,9 +251,12 @@ fn update_timestamps_job_commits_once_and_reports_all_as_failed_on_commit_error(
                 "{names}"
             );
         }
-        other => panic!("TimestampsNotChanged を期待: {other:?}"),
+        other => panic!("expected TimestampsNotChanged: {other:?}"),
     }
-    assert_eq!(applied, 0, "確定していないのに適用済みとして残った");
+    assert_eq!(
+        applied, 0,
+        "remained as applied although it was not committed"
+    );
     assert!(!clean);
     assert_eq!((begins(&bad), commits(&bad)), (1, 1));
 }

@@ -1,8 +1,9 @@
-//! メタデータ全件走査ジョブ（`MetadataScanJob`、#1385）。
+//! The metadata full-scan job (`MetadataScanJob`, #1385).
 //!
-//! 見るのは**ジョブとしての振る舞い**——結果を完了時に 1 回だけ通知すること、解決に失敗した項目も
-//! 「値なし」として結果に載せること（載せないと未走査のまま残り、完了のたびに再走査が投入され
-//! 続ける）、そして**キャンセルされたら何も通知しない**こと。
+//! What is checked is **behavior as a job** — notifying the results exactly once on completion,
+//! putting items that failed to resolve into the results as "no value" too (otherwise they remain
+//! unscanned and a rescan keeps being submitted at every completion), and **notifying nothing if
+//! canceled**.
 
 use super::super::*;
 use crate::application::roles_updater::{RoleItem, RoleKind, RoleResolver, RoleValue, ViewId};
@@ -13,7 +14,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// 通知を記録するテスト用 `MetadataScanNotifier`。
+/// A test `MetadataScanNotifier` that records notifications.
 #[derive(Default)]
 struct RecordingNotifier {
     seen: Mutex<Vec<MetadataScanCompletion>>,
@@ -25,8 +26,9 @@ impl MetadataScanNotifier for RecordingNotifier {
     }
 }
 
-/// 名前から結果を決めるリゾルバ。`boom` は解決に失敗する。`cancel_after` を指定すると、その名前を
-/// 解決した時点でキャンセルトークンを立てる（走査の途中での取り消しを作る）。
+/// A resolver that decides the result from the name. `boom` fails to resolve. If `cancel_after` is
+/// specified, the cancellation token is raised at the moment that name is resolved (creating a
+/// cancellation midway through the scan).
 struct ScriptedResolver {
     cancel_after: Option<&'static str>,
     token: Arc<AtomicBool>,
@@ -110,8 +112,9 @@ fn scan_job(
     (job, notifier, resolver)
 }
 
-/// 全対象を `RoleKind::Metadata` で解決し、結果を**完了時に 1 回だけ**・投入順で通知する。失敗した
-/// 項目も「値なし」で結果に載る。読み取り専用なので Concurrent レーン・汎用経路には載せない。
+/// Resolves every target with `RoleKind::Metadata` and notifies the results **exactly once on
+/// completion**, in submission order. Failed items are included in the results as "no value" too.
+/// It is read-only, so it is not put on the Concurrent lane or the generic route.
 #[test]
 fn scan_job_notifies_once_with_every_target_in_order() {
     let token = Arc::new(AtomicBool::new(false));
@@ -122,17 +125,21 @@ fn scan_job_notifies_once_with_every_target_in_order() {
     assert_eq!(
         file_op::completion_route(file_op::METADATA_SCAN),
         file_op::CompletionRoute::Dedicated,
-        "汎用経路に載せると完了で全ペイン再列挙が走り、走査が再投入される"
+        "on the generic route, completion would re-enumerate every pane and the scan would be resubmitted"
     );
     assert!(run(&job, &token).is_ok());
 
     let seen = notifier.seen.lock().unwrap();
-    assert_eq!(seen.len(), 1, "途中で小分けに配らない");
+    assert_eq!(
+        seen.len(),
+        1,
+        "results are not distributed in pieces midway"
+    );
     let done = &seen[0];
     assert_eq!(done.job_id, JobId::from_raw(41));
     assert_eq!(done.view_id, ViewId(9));
     let ids: Vec<usize> = done.results.iter().map(|r| r.stable_id).collect();
-    assert_eq!(ids, vec![10, 11, 12], "安定 ID は投入順のまま");
+    assert_eq!(ids, vec![10, 11, 12], "stable IDs stay in submission order");
     let titles: Vec<Option<&str>> = done
         .results
         .iter()
@@ -141,7 +148,7 @@ fn scan_job_notifies_once_with_every_target_in_order() {
     assert_eq!(
         titles,
         vec![Some("a"), None, Some("c")],
-        "失敗した項目は値なし（結果に載せないと未走査のまま残る）"
+        "a failed item has no value (if not included in the results it remains unscanned)"
     );
     assert!(
         resolver
@@ -153,8 +160,8 @@ fn scan_job_notifies_once_with_every_target_in_order() {
     );
 }
 
-/// 走査の途中で取り消されたら何も通知しない。**項目ごと**に確認するので、取り消し後の項目は
-/// 解決もされない。
+/// If canceled midway through the scan, nothing is notified. Cancellation is checked **per item**,
+/// so items after the cancellation are not even resolved.
 #[test]
 fn a_cancelled_scan_notifies_nothing_and_stops_resolving() {
     let token = Arc::new(AtomicBool::new(false));
@@ -164,7 +171,7 @@ fn a_cancelled_scan_notifies_nothing_and_stops_resolving() {
 
     assert!(
         notifier.seen.lock().unwrap().is_empty(),
-        "キャンセルされた走査の結果を配ると、移動後の一覧へ値が載る"
+        "distributing the results of a canceled scan would put values onto the listing after navigation"
     );
     let asked: Vec<String> = resolver
         .asked
@@ -173,11 +180,15 @@ fn a_cancelled_scan_notifies_nothing_and_stops_resolving() {
         .iter()
         .map(|(n, _)| n.clone())
         .collect();
-    assert_eq!(asked, vec!["a", "b"], "取り消し後の項目は読まない");
+    assert_eq!(
+        asked,
+        vec!["a", "b"],
+        "items after the cancellation are not read"
+    );
 }
 
-/// 最後の項目の解決中に取り消されても通知しない（ループを抜けた後の確認）。実行前に取り消された
-/// 走査は 1 件も解決しない。
+/// Nothing is notified even if canceled during the resolution of the last item (the check after
+/// leaving the loop). A scan canceled before execution resolves not a single item.
 #[test]
 fn a_scan_cancelled_during_the_last_item_or_before_start_notifies_nothing() {
     let token = Arc::new(AtomicBool::new(false));
@@ -192,7 +203,7 @@ fn a_scan_cancelled_during_the_last_item_or_before_start_notifies_nothing() {
     assert!(resolver.asked.lock().unwrap().is_empty());
 }
 
-// ─── InfoMetadataJob（詳細タブ, #1507）────────────────────────────────────
+// ─── InfoMetadataJob (Details tab, #1507) ────────────────────────────────────
 
 #[derive(Default)]
 struct InfoRecorder {
@@ -224,8 +235,8 @@ fn info_job(
     (job, notifier)
 }
 
-/// 詳細タブのジョブは `INFO_METADATA`（Concurrent・専用経路）で、結果を世代つきで 1 回通知する。
-/// 失敗しても「値なし」で通知する。
+/// The Details tab job is `INFO_METADATA` (Concurrent, dedicated route) and notifies the result
+/// once together with a generation. Even on failure it notifies with "no value".
 #[test]
 fn info_metadata_job_notifies_with_generation() {
     let token = Arc::new(AtomicBool::new(false));
@@ -253,13 +264,13 @@ fn info_metadata_job_notifies_with_generation() {
     assert_eq!(
         seen.len(),
         1,
-        "失敗しても通知する（詳細が読み込み前のまま残らない）"
+        "notifies even on failure (the details do not remain in the pre-load state)"
     );
     assert!(seen[0].metadata.is_none());
 }
 
-/// 詳細タブのジョブの完了は専用経路。汎用経路に載せると完了で一覧の再取得 → 選択リセット → 再投入の
-/// ループになる（#795 と同じ）。
+/// Completion of the Details tab job uses the dedicated route. On the generic route, completion
+/// would loop through listing refetch → selection reset → resubmission (the same as #795).
 #[test]
 fn info_metadata_completion_route_is_dedicated() {
     assert_eq!(
@@ -268,7 +279,7 @@ fn info_metadata_completion_route_is_dedicated() {
     );
 }
 
-/// 実行前・解決中に取り消されたら通知しない。
+/// Nothing is notified if canceled before execution or during resolution.
 #[test]
 fn a_cancelled_info_metadata_job_notifies_nothing() {
     let token = Arc::new(AtomicBool::new(true));
@@ -281,6 +292,6 @@ fn a_cancelled_info_metadata_job_notifies_nothing() {
     assert!(run(&job, &token).is_ok());
     assert!(
         notifier.seen.lock().unwrap().is_empty(),
-        "解決中に取り消された結果は捨てる"
+        "a result canceled during resolution is discarded"
     );
 }

@@ -1,18 +1,22 @@
-//! 集中複写 / 集中移動でマークしたフォルダーの配下全階層を集める（#1984）の検証。
+//! Verification of gathering every level under a marked folder in a flatten copy / flatten move
+//! (#1984).
 //!
-//! 配置だけを見る [`flatten_tests`](super::flatten_tests) の続きで、こちらは**収集**を見る。
-//! 主題は 3 つ:
+//! This continues [`flatten_tests`](super::flatten_tests), which looks only at the placement; this
+//! file looks at the **collection**. There are three subjects:
 //!
-//! - フォルダー 1 件の投入が、配下のファイル n 件の項目になること（＝ジョブ層で降りたこと）。
-//! - 降りて組んだ名前が **FS 境界まで届く**こと。名前を組む側だけ正しくて誰も使っていない、
-//!   という壊れ方はここを見ないと捕まらない。
-//! - 降りないもの（reparse point・列挙に失敗した枝・実体がフォルダーでない項目）と、
-//!   降りきれないもの（畳めない綴り・中断）の扱い。**降りなかったものは一覧に載る**（#1904）
-//!   ——ここで載せないと誰も載せないので、黙って取りこぼした形になる。
+//! - Submitting one folder becomes n items for the files under it (= the job layer descended).
+//! - The names built by descending **reach the FS boundary**. A failure in which only the side
+//!   that builds the names is correct and nobody uses them cannot be caught without checking here.
+//! - How things that are not descended into (a reparse point, a branch whose enumeration failed,
+//!   an item whose entity is not a folder) and things that cannot be fully descended (a spelling
+//!   that cannot be folded, an abort) are handled. **What was not descended into goes onto the
+//!   list** (#1904) — if it is not put there here, nobody puts it there, so it becomes a silent
+//!   miss.
 //!
-//! 展開は `group_transfer_items` の**前**で起きるので、ネイティブ転送（同一 Arc）でも
-//! ストリーミング（別 Arc）でも同じ項目列が流れる。既定はネイティブ経路で見て、分母
-//! （#904 / #1234）だけはストリーミング側で見る——`total_items` を持つのはあちらだけ。
+//! The expansion happens **before** `group_transfer_items`, so the same sequence of items flows
+//! for both a native transfer (the same Arc) and streaming (a different Arc). The default is to
+//! look at the native route, and only the denominator (#904 / #1234) is looked at on the streaming
+//! side — only that side has `total_items`.
 
 use super::super::{
     CopyJob, FileJob, FilteredDeleteScan, FilteredDeleteScanJob, JobContext, MoveJob,
@@ -28,14 +32,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-/// 既定の区切り（`_`）。設定を通した解釈は `domain::config` 側で見る。
+/// The default separator (`_`). The interpretation through the settings is checked on the
+/// `domain::config` side.
 const SEP: char = crate::domain::file_name::DEFAULT_FLATTEN_SEPARATOR;
 
-/// Windows のディレクトリジャンクション（`FILE_ATTRIBUTE_REPARSE_POINT`）。
+/// A Windows directory junction (`FILE_ATTRIBUTE_REPARSE_POINT`).
 const REPARSE: u32 = 0x0000_0400;
 
-/// 一覧が載せた所在。ローカル検索の区切り（`\`）で書く。空文字は「所在なし」
-/// （＝通常のフォルダー一覧。本 Issue の主な使い方）。
+/// The location the list carried. Written with the local search separator (`\`). An empty string
+/// means "no location" (= a normal folder list; the main use in this Issue).
 fn rel(joined: &str) -> Option<RelativeLocation> {
     RelativeLocation::from_joined(joined, '\\')
 }
@@ -47,8 +52,8 @@ fn leaf(path: &str) -> String {
         .unwrap_or_default()
 }
 
-/// マークした**フォルダー** 1 件。`apply_placement` が `Flatten` で組む形と同じ
-/// （所在を名前へ畳み、そのうえで降下の指示を載せる）。
+/// One marked **folder**. The same form that `apply_placement` builds with `Flatten` (the location
+/// is folded into the name, and the descent instruction is attached on top of that).
 fn marked_dir(path: &str, joined: &str, fs: &Arc<dyn FileSystem>) -> TransferSource {
     let name = leaf(path);
     TransferSource::all_from(vec![PathBuf::from(path)], vec![name.clone()], fs)
@@ -57,8 +62,8 @@ fn marked_dir(path: &str, joined: &str, fs: &Arc<dyn FileSystem>) -> TransferSou
         .with_descend(Some(Descend::Flatten { separator: SEP }))
 }
 
-/// マークした**ファイル** 1 件。降下の指示は付かない（`apply_placement` はディレクトリに
-/// しか載せない）。
+/// One marked **file**. No descent instruction is attached (`apply_placement` attaches it only to
+/// directories).
 fn marked_file(path: &str, joined: &str, fs: &Arc<dyn FileSystem>) -> TransferSource {
     let name = leaf(path);
     TransferSource::all_from(vec![PathBuf::from(path)], vec![name.clone()], fs)
@@ -66,8 +71,9 @@ fn marked_file(path: &str, joined: &str, fs: &Arc<dyn FileSystem>) -> TransferSo
         .with_flattened_name(rel(joined).as_ref(), &name, SEP)
 }
 
-/// 保持フィルター（#2229）のマスク付きフォルダー 1 件。`descend` は付けない
-/// （普通のコピー / 移動でフォルダーを選び、配下だけ照合語で絞る形）。
+/// One folder with the mask of a held filter (#2229). No `descend` is attached (the form in which
+/// a folder is selected in a normal copy / move and only what is under it is narrowed by the
+/// matching words).
 fn masked_dir(path: &str, mask: &str, fs: &Arc<dyn FileSystem>) -> TransferSource {
     let name = leaf(path);
     TransferSource::all_from(vec![PathBuf::from(path)], vec![name], fs)
@@ -75,7 +81,7 @@ fn masked_dir(path: &str, mask: &str, fs: &Arc<dyn FileSystem>) -> TransferSourc
         .with_subtree(Some(SubtreeFilter::Include(mask.to_string())))
 }
 
-/// マスク付き集中複写 / 集中移動のフォルダー 1 件（`descend` と `mask` を両方付ける）。
+/// One folder of a flatten copy / flatten move with a mask (both `descend` and `mask` attached).
 fn masked_flatten_dir(path: &str, mask: &str, fs: &Arc<dyn FileSystem>) -> TransferSource {
     let name = leaf(path);
     TransferSource::all_from(vec![PathBuf::from(path)], vec![name], fs)
@@ -84,7 +90,7 @@ fn masked_flatten_dir(path: &str, mask: &str, fs: &Arc<dyn FileSystem>) -> Trans
         .with_subtree(Some(SubtreeFilter::Include(mask.to_string())))
 }
 
-/// 引き上げ（#1439）を指示したフォルダー 1 件。名前は畳まない。
+/// One folder for which a lift (#1439) was instructed. The name is not folded.
 fn lifted_dir(path: &str, fs: &Arc<dyn FileSystem>) -> TransferSource {
     let name = leaf(path);
     TransferSource::all_from(vec![PathBuf::from(path)], vec![name], fs)
@@ -92,7 +98,7 @@ fn lifted_dir(path: &str, fs: &Arc<dyn FileSystem>) -> TransferSource {
         .with_descend(Some(Descend::Lift))
 }
 
-/// `dir` を `children`（`(名前, ディレクトリか)`）を持つフォルダーとして仕込む。
+/// Sets up `dir` as a folder that has `children` (`(name, whether it is a directory)`).
 fn put_dir(mock: &MockFileSystem, dir: &str, children: &[(&str, bool)]) {
     put_dir_with(
         mock,
@@ -104,7 +110,8 @@ fn put_dir(mock: &MockFileSystem, dir: &str, children: &[(&str, bool)]) {
     );
 }
 
-/// [`put_dir`] に子の属性まで指定できる形（reparse point の再現用）。
+/// The form of [`put_dir`] that can also specify the attributes of the children (for reproducing a
+/// reparse point).
 fn put_dir_with(mock: &MockFileSystem, dir: &str, children: &[(&str, bool, u32)]) {
     let dir = PathBuf::from(dir);
     mock.mark_as_dir(dir.clone());
@@ -160,12 +167,14 @@ fn move_job(items: Vec<TransferSource>, dest_fs: &Arc<dyn FileSystem>) -> MoveJo
     }
 }
 
-/// ジョブを 1 件実行する（進捗は捨てる・キャンセル無し・上書きは常に「上書き」）。
+/// Runs one job (progress is discarded, no cancellation, and the overwrite choice is always
+/// "overwrite").
 fn run_job(job: impl FileJob) -> Result<(), AppError> {
     run_job_watching(job, &|_| {}, false).0
 }
 
-/// ジョブを実行し、結果と**運ばれなかった項目の一覧**（#1904）を `(出所, 種別)` で返す。
+/// Runs a job and returns the result and **the list of items that were not carried** (#1904) as
+/// `(source, kind)`.
 fn run_job_report(job: impl FileJob) -> (Result<(), AppError>, Vec<(PathBuf, UnfinishedKind)>) {
     let (res, unfinished) = run_job_unfinished(job);
     (
@@ -177,12 +186,12 @@ fn run_job_report(job: impl FileJob) -> (Result<(), AppError>, Vec<(PathBuf, Unf
     )
 }
 
-/// 一覧の行を**まるごと**返す（置き場所まで見たいとき）。
+/// Returns the rows of the list **whole** (for when the placement is also wanted).
 fn run_job_unfinished(job: impl FileJob) -> (Result<(), AppError>, Vec<UnfinishedItem>) {
     run_job_watching(job, &|_| {}, false)
 }
 
-/// 進捗の観測とキャンセルの事前指定ができる実行。
+/// A run in which progress can be observed and cancellation can be specified in advance.
 fn run_job_watching(
     job: impl FileJob,
     progress: &(dyn Fn(ProgressInfo) + Send + Sync),
@@ -209,7 +218,7 @@ fn run_job_watching(
     (res, report)
 }
 
-/// `fs` に記録された `CopyItems` の `(元パス列, 宛先)` 列。
+/// The sequence of `(source path list, destination)` of the `CopyItems` recorded on `fs`.
 fn copied(fs: &MockFileSystem) -> Vec<(Vec<PathBuf>, PathBuf)> {
     fs.calls
         .lock()
@@ -222,7 +231,7 @@ fn copied(fs: &MockFileSystem) -> Vec<(Vec<PathBuf>, PathBuf)> {
         .collect()
 }
 
-/// `fs` に記録された `MoveItems` の `(元パス列, 宛先)` 列。
+/// The sequence of `(source path list, destination)` of the `MoveItems` recorded on `fs`.
 fn moved(fs: &MockFileSystem) -> Vec<(Vec<PathBuf>, PathBuf)> {
     fs.calls
         .lock()
@@ -235,12 +244,12 @@ fn moved(fs: &MockFileSystem) -> Vec<(Vec<PathBuf>, PathBuf)> {
         .collect()
 }
 
-/// `fs` が転送で受け取った宛先名の列（呼び出しごとに 1 本）。
+/// The sequence of destination names that `fs` received in transfers (one per call).
 fn dest_names(fs: &MockFileSystem) -> Vec<Vec<Option<String>>> {
     fs.transfer_dest_names.lock().unwrap().clone()
 }
 
-/// `fs` が列挙したディレクトリ（＝降りた先）。
+/// The directories that `fs` enumerated (= where it descended).
 fn listed(fs: &MockFileSystem) -> Vec<PathBuf> {
     fs.calls
         .lock()
@@ -253,12 +262,14 @@ fn listed(fs: &MockFileSystem) -> Vec<PathBuf> {
         .collect()
 }
 
-// ---- 降りること ----
+// ---- Descending ----
 
-/// **本 Issue の中核。** 普通のフォルダー一覧でフォルダーをマークすると、配下全階層の
-/// ファイルが 1 件 1 項目になって宛先の直下へ並ぶ。器は作られない。
+/// **The core of this Issue.** When a folder is marked in a normal folder list, the files at every
+/// level under it each become one item and line up directly under the destination. No container is
+/// created.
 ///
-/// 落ちる条件: 降りない（フォルダー 1 件のまま FS へ渡り、`D:\out\img` が作られる）。
+/// Fails when: it does not descend (the folder is passed to the FS as a single item, and
+/// `D:\out\img` is created).
 #[test]
 fn a_marked_folder_becomes_one_item_per_descendant_file() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -270,7 +281,7 @@ fn a_marked_folder_becomes_one_item_per_descendant_file() {
         vec![marked_dir("C:\\proj\\img", "", &fs_dyn)],
         &fs_dyn,
     ))
-    .expect("コピーは成功するべき");
+    .expect("the copy should succeed");
 
     assert_eq!(
         copied(&fs),
@@ -281,7 +292,7 @@ fn a_marked_folder_becomes_one_item_per_descendant_file() {
             ],
             PathBuf::from("D:\\out"),
         )],
-        "フォルダーではなく配下のファイルが、宛先の直下へ 1 件ずつ渡る"
+        "not the folder but the files under it are passed one by one directly under the destination"
     );
     assert_eq!(
         dest_names(&fs),
@@ -289,16 +300,19 @@ fn a_marked_folder_becomes_one_item_per_descendant_file() {
             Some("img_y.png".to_string()),
             Some("img_a_x.png".to_string()),
         ]],
-        "器の名前を頭に残したまま、配下の所在を区切りで畳んだ名前が FS 境界まで届く"
+        "the name, with the container's name kept at the head and the location under it folded with the separator, reaches the FS boundary"
     );
 }
 
-/// 一覧が所在を載せている（検索結果）なら、その所在が畳んだ名前の**さらに頭**に付く。
+/// If the list carries a location (search results), that location is attached **even further at
+/// the head** of the folded name.
 ///
-/// 起点は一覧の起点のままで、マークしたフォルダーはその途中の 1 段として名前に残る。
+/// The origin stays the origin of the list, and the marked folder remains in the name as one level
+/// along the way.
 ///
-/// 落ちる条件: 器の名前に `dest_name`（#1479 が畳んだ名前）ではなく出所の名前を使う
-/// ——`img_a_x.png` になり、別フォルダーの同名ファイルと衝突する道が戻る。
+/// Fails when: the source's name is used for the container's name instead of `dest_name` (the name
+/// folded by #1479) — it becomes `img_a_x.png`, and the path to a collision with a same-named file
+/// in another folder returns.
 #[test]
 fn the_listing_location_stays_at_the_head_of_the_folded_name() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -310,19 +324,20 @@ fn the_listing_location_stays_at_the_head_of_the_folded_name() {
         vec![marked_dir("C:\\proj\\src\\img", "src", &fs_dyn)],
         &fs_dyn,
     ))
-    .expect("コピーは成功するべき");
+    .expect("the copy should succeed");
 
     assert_eq!(
         dest_names(&fs),
         vec![vec![Some("src_img_a_x.png".to_string())]],
-        "一覧の所在 → 器の名前 → 配下の所在 → ファイル名 の順に畳む"
+        "fold in the order list location → container name → location under it → file name"
     );
 }
 
-/// 移動も同じ。**コピーだけ直して移動を忘れる**のが、対の動詞を持つ機能で最もありがちな
-/// 落とし方（#1479 の `move_one` に `new_name` を足した理由でもある）。
+/// The same for a move. **Fixing only the copy and forgetting the move** is the most common way
+/// to slip in a feature that has paired verbs (and is also the reason `new_name` was added to
+/// `move_one` in #1479).
 ///
-/// 落ちる条件: `MoveJob::execute` に展開を入れ忘れる。
+/// Fails when: the expansion is forgotten in `MoveJob::execute`.
 #[test]
 fn move_carries_the_descended_names_too() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -334,7 +349,7 @@ fn move_carries_the_descended_names_too() {
         vec![marked_dir("C:\\proj\\img", "", &fs_dyn)],
         &fs_dyn,
     ))
-    .expect("移動は成功するべき");
+    .expect("the move should succeed");
 
     assert_eq!(
         moved(&fs),
@@ -342,17 +357,18 @@ fn move_carries_the_descended_names_too() {
             vec![PathBuf::from("C:\\proj\\img\\a\\x.png")],
             PathBuf::from("D:\\out"),
         )],
-        "移動でも配下のファイルが 1 件ずつ渡る"
+        "in a move too, the files under it are passed one by one"
     );
     assert_eq!(dest_names(&fs), vec![vec![Some("img_a_x.png".to_string())]]);
 }
 
-/// フォルダーと並んでマークされたファイルは、自分の配置のまま**同じ列に居続ける**。
+/// A file marked alongside a folder **stays in the same column**, with its own placement.
 ///
-/// **列がずれないこと**がここの主題。フォルダーが n 件へ膨らむとき、その前後のファイルの
-/// 位置がずれると、利用者が選んでいない名前でファイルが置かれる。
+/// The subject here is that **the columns do not shift**. When a folder swells to n items, if the
+/// positions of the files before and after it shift, files are placed under names the user did not
+/// choose.
 ///
-/// 落ちる条件: 展開結果を末尾へ寄せる／並び順を作り直す。
+/// Fails when: the expansion result is moved to the end / the order is rebuilt.
 #[test]
 fn a_file_beside_a_marked_folder_keeps_its_own_slot() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -369,7 +385,7 @@ fn a_file_beside_a_marked_folder_keeps_its_own_slot() {
         ],
         &fs_dyn,
     ))
-    .expect("コピーは成功するべき");
+    .expect("the copy should succeed");
 
     assert_eq!(
         copied(&fs),
@@ -381,27 +397,29 @@ fn a_file_beside_a_marked_folder_keeps_its_own_slot() {
             ],
             PathBuf::from("D:\\out"),
         )],
-        "展開はその項目の居た位置で起きる"
+        "the expansion happens at the position where that item was"
     );
     assert_eq!(
         dest_names(&fs),
         vec![vec![None, Some("img_y.png".to_string()), None]],
-        "所在を持たないファイルは出所の名前のまま（`None`）で枠を保つ"
+        "a file with no location keeps its slot with the source's name as is (`None`)"
     );
 }
 
-// ---- 降りないもの ----
+// ---- Not descending ----
 
-/// 起点より下の reparse point（ジャンクション）には降りず、**運ばれなかった項目として
-/// 一覧に載せる**（#1516 / #1904）。
+/// A reparse point (junction) below the origin is not descended into, and is **put on the list as
+/// an item that was not carried** (#1516 / #1904).
 ///
-/// 自分の祖先を指すジャンクションを辿ると列挙が終わらない。ただし黙って落とすと、
-/// 「配下全階層を集める」と言った機能が一部を取りこぼしたことに利用者が気付けない
-/// ——`log::warn!` は誰も読まない。`copy_one_item` が降りなかったリンクに対して
-/// `note_skipped` するのと同じ扱いで、**ここで載せないと誰も載せない**（展開後の項目は
-/// ファイルばかりなので、転送側はリンクの存在を知らない）。
+/// Following a junction that points to its own ancestor makes the enumeration never end. But if it
+/// were dropped silently, the user could not notice that a feature that said it "gathers every
+/// level under it" had missed part of it — `log::warn!` is read by nobody. This is the same
+/// treatment as `copy_one_item` applying `note_skipped` to a link it did not descend into, and
+/// **if it is not put on the list here, nobody puts it there** (the items after the expansion are
+/// all files, so the transfer side does not know the link exists).
 ///
-/// 落ちる条件: `is_reparse_point()` を見ない（無限降下が戻る）／見るが一覧へ載せない。
+/// Fails when: `is_reparse_point()` is not looked at (the infinite descent returns) / it is looked
+/// at but not put on the list.
 #[test]
 fn a_skipped_reparse_point_is_reported_as_not_transferred() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -411,14 +429,14 @@ fn a_skipped_reparse_point_is_reported_as_not_transferred() {
         "C:\\proj\\img",
         &[("y.png", false, 0), ("link", true, REPARSE)],
     );
-    // 降りてしまったときに「降りた」と分かるよう、リンク先にも中身を置いておく。
+    // Content is also placed at the link target so that it is evident if it was descended into.
     put_dir(&fs, "C:\\proj\\img\\link", &[("trapped.png", false)]);
 
     let (res, report) = run_job_report(copy_job(
         vec![marked_dir("C:\\proj\\img", "", &fs_dyn)],
         &fs_dyn,
     ));
-    res.expect("コピーは成功するべき");
+    res.expect("the copy should succeed");
 
     assert_eq!(
         copied(&fs),
@@ -426,7 +444,7 @@ fn a_skipped_reparse_point_is_reported_as_not_transferred() {
             vec![PathBuf::from("C:\\proj\\img\\y.png")],
             PathBuf::from("D:\\out"),
         )],
-        "リンクの中の `trapped.png` は項目にならない"
+        "`trapped.png` inside the link does not become an item"
     );
     assert_eq!(
         report,
@@ -434,29 +452,32 @@ fn a_skipped_reparse_point_is_reported_as_not_transferred() {
             PathBuf::from("C:\\proj\\img\\link"),
             UnfinishedKind::Skipped
         )],
-        "降りなかったリンクは一覧に残る"
+        "the link that was not descended into remains on the list"
     );
 }
 
-/// 列挙に失敗したサブフォルダーは**そこだけ諦めて一覧に載せ**、兄弟のファイルは運ぶ。
+/// A subfolder whose enumeration failed is **given up on only there and put on the list**, and the
+/// sibling files are carried.
 ///
-/// 1 つの失敗で選択全体を落とすと、運べるはずだった残りまで運べなくなる。かといって
-/// 黙って飛ばすと、そのサブツリーが丸ごと消えたことに気付けない。
+/// If one failure dropped the whole selection, even the rest that could have been carried would
+/// no longer be carried. Yet if it were skipped silently, one could not notice that the whole
+/// subtree had vanished.
 ///
-/// 落ちる条件: 列挙失敗でジョブごと落とす／一覧へ載せずに飛ばす／兄弟まで落とす。
+/// Fails when: the whole job is dropped on an enumeration failure / it is skipped without being
+/// put on the list / the siblings are dropped too.
 #[test]
 fn a_subtree_that_cannot_be_listed_is_reported_and_its_siblings_still_move() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
     let fs_dyn: Arc<dyn FileSystem> = fs.clone();
-    // `broken` はディレクトリとして列挙結果に現れるが、その中身は登録しない
-    // （＝`list_directory` が `PathNotFound` で失敗する）。
+    // `broken` appears in the enumeration result as a directory, but its content is not
+    // registered (= `list_directory` fails with `PathNotFound`).
     put_dir(&fs, "C:\\proj\\img", &[("broken", true), ("y.png", false)]);
 
     let (res, report) = run_job_report(copy_job(
         vec![marked_dir("C:\\proj\\img", "", &fs_dyn)],
         &fs_dyn,
     ));
-    res.expect("列挙できない枝があってもジョブは成功するべき");
+    res.expect("the job should succeed even with a branch that cannot be enumerated");
 
     assert_eq!(
         copied(&fs),
@@ -464,64 +485,69 @@ fn a_subtree_that_cannot_be_listed_is_reported_and_its_siblings_still_move() {
             vec![PathBuf::from("C:\\proj\\img\\y.png")],
             PathBuf::from("D:\\out"),
         )],
-        "兄弟のファイルはそのまま運ぶ"
+        "the sibling file is carried as is"
     );
     let (src, kind) = report
         .first()
-        .expect("一覧が空（列挙失敗が消えている）")
+        .expect("the list is empty (the enumeration failure has vanished)")
         .clone();
     assert_eq!(src, PathBuf::from("C:\\proj\\img\\broken"));
     assert!(
         matches!(kind, UnfinishedKind::Failed { .. }),
-        "列挙できなかった枝は「運ぶつもりで運べなかった」: {kind:?}"
+        "a branch that could not be enumerated is \"meant to be carried but could not be\": {kind:?}"
     );
 }
 
-/// 実体を引けなかった項目は**運ばず、一覧に載せる**（PR#2027 レビュー P2）。
+/// An item whose entity could not be fetched is **not carried and is put on the list** (PR#2027
+/// review P2).
 ///
-/// そのまま通すと、`get_item` が一時的に失敗しただけの場合に**フォルダー全体が階層付きで
-/// 運ばれる**——後段の `copy_items_partial` / `move_items_partial` は別の呼び出しなので成功
-/// しうる。利用者が頼んだのは平坦化なのに、逆のことをすることになる。move ではさらに悪く、
-/// 残すはずの器まで動いたうえ、投入側が降下を理由に戻し先を落としているので取り消せない。
+/// If it were passed through as is, when `get_item` failed only temporarily, **the whole folder
+/// would be carried with its hierarchy** — the later `copy_items_partial` /
+/// `move_items_partial` are separate calls and can succeed. What the user asked for was flattening,
+/// but the opposite would be done. For a move it is worse still: even the container that was meant
+/// to remain would be moved, and since the submission side drops the restore destination because
+/// of the descent, it cannot be undone.
 ///
-/// 落ちる条件: 引けなかった項目をそのまま `expanded` へ積む。
+/// Fails when: an item that could not be fetched is pushed as is onto `expanded`.
 #[test]
 fn a_source_that_cannot_be_read_is_reported_instead_of_carried_through() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
     let fs_dyn: Arc<dyn FileSystem> = fs.clone();
     put_dir(&fs, "C:\\proj\\img", &[("y.png", false)]);
-    // 実体はフォルダーとして在るが、`get_item` だけが失敗する（一時的な失敗の再現）。
+    // The entity exists as a folder, but only `get_item` fails (reproducing a temporary failure).
     fs.set_get_item_error(PathBuf::from("C:\\proj\\img"), "boom".to_string());
 
     let (res, report) = run_job_report(move_job(
         vec![marked_dir("C:\\proj\\img", "", &fs_dyn)],
         &fs_dyn,
     ));
-    res.expect("他に運ぶものが無くてもジョブは成功するべき");
+    res.expect("the job should succeed even when there is nothing else to carry");
 
     assert!(
         moved(&fs).is_empty(),
-        "フォルダーを階層付きで運んでしまっている: {:?}",
+        "the folder is being carried with its hierarchy: {:?}",
         moved(&fs)
     );
     let (src, kind) = report
         .first()
-        .expect("一覧が空（失敗が消えている）")
+        .expect("the list is empty (the failure has vanished)")
         .clone();
     assert_eq!(src, PathBuf::from("C:\\proj\\img"));
     assert!(
         matches!(kind, UnfinishedKind::Failed { .. }),
-        "引けなかった項目は「運ぶつもりで運べなかった」: {kind:?}"
+        "an item that could not be fetched is \"meant to be carried but could not be\": {kind:?}"
     );
 }
 
-/// 降りなかった行は、**その地点までの畳み済み接頭辞**を置き場所として持ち帰る（#1984）。
+/// A row that was not descended into brings back, as its placement, **the already-folded prefix
+/// up to that point** (#1984).
 ///
-/// 一覧から再試行したとき、`transfer_report_controller::retry_sources` がこの列を名前の頭へ
-/// 畳んで宛先名にする。空にすると再試行だけが接頭辞を失い（`img_a_link` ではなく `link`）、
-/// 別フォルダーの同名ファイルとの衝突をこの機能が防げなくなる。
+/// When retrying from the list, `transfer_report_controller::retry_sources` folds this sequence
+/// onto the head of the name to make the destination name. If it were left empty, only the retry
+/// would lose the prefix (`link` instead of `img_a_link`), and this feature could no longer
+/// prevent a collision with a same-named file in another folder.
 ///
-/// 落ちる条件: `rel_dir` を空のままにする／自分の名前まで接頭辞に含める（二重に付く）。
+/// Fails when: `rel_dir` is left empty / its own name is included in the prefix (attached twice).
 #[test]
 fn a_skipped_row_carries_the_folded_prefix_of_its_branch() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -532,13 +558,14 @@ fn a_skipped_row_carries_the_folded_prefix_of_its_branch() {
         "C:\\proj\\img\\a",
         &[("link", true, REPARSE), ("broken", true, 0)],
     );
-    // `broken` は列挙結果に現れるが中身を登録しない＝`list_directory` が失敗する。
+    // `broken` appears in the enumeration result but its content is not registered =
+    // `list_directory` fails.
 
     let (res, unfinished) = run_job_unfinished(copy_job(
         vec![marked_dir("C:\\proj\\img", "", &fs_dyn)],
         &fs_dyn,
     ));
-    res.expect("コピーは成功するべき");
+    res.expect("the copy should succeed");
 
     let placed: Vec<(String, Vec<String>)> = unfinished
         .iter()
@@ -547,71 +574,83 @@ fn a_skipped_row_carries_the_folded_prefix_of_its_branch() {
     assert_eq!(
         placed,
         vec![
-            // 降りなかったリンク: 接頭辞は「器の名前 → そこまでの所在」。自分の名前は含まない。
+            // A link that was not descended into: the prefix is "the container's name → the
+            // location up to there". It does not include its own name.
             ("link".to_string(), vec!["img".to_string(), "a".to_string()]),
-            // 列挙に失敗した枝: 自分の名前（`broken`）を落とした列が接頭辞。
+            // A branch whose enumeration failed: the prefix is the sequence with its own name
+            // (`broken`) dropped.
             (
                 "broken".to_string(),
                 vec!["img".to_string(), "a".to_string()]
             ),
         ],
-        "畳み済み接頭辞を持ち帰ること"
+        "the already-folded prefix must be brought back"
     );
 }
 
-/// マークしたフォルダー**自身**の列挙が失敗したら、一覧の行は接頭辞を持たない（#2233）。
+/// If the enumeration of the marked folder **itself** fails, the row in the list has no prefix
+/// (#2233).
 ///
-/// 再試行（`transfer_report_controller::descended_retry`）は `rel_dir` が空の行を「起点
-/// そのもの」として読み、器の宛先名を投入時のもの（`owner.dest_name`）から採る。ここで
-/// `[img]` を持たせると `img` + 自分の名前 `img` を畳んだ `img_img` が器の宛先名になり、
-/// 再展開したファイルが `img_img_x.png` で置かれる。一覧が所在を載せていた起点
-/// （`proj_img`）でも同じく `proj_img_img` になる。`get_item` 失敗の行と同じ形にそろえる。
-/// 読み手側の対は `transfer_report_controller_tests::a_descending_origin_retries_with_the_descent_intact`
-/// / `a_descending_origin_keeps_the_folded_container_name`（空の `rel_dir` を前提に組む）。
+/// A retry (`transfer_report_controller::descended_retry`) reads a row with an empty `rel_dir` as
+/// "the origin itself", and takes the container's destination name from the one at submission time
+/// (`owner.dest_name`). If `[img]` were given here, `img_img`, which folds `img` + its own name
+/// `img`, would become the container's destination name, and the re-expanded file would be placed
+/// as `img_img_x.png`. Likewise for an origin whose list carried a location (`proj_img`), it would
+/// become `proj_img_img`. It is aligned to the same form as the row of a `get_item` failure.
+/// The counterpart on the reader side is
+/// `transfer_report_controller_tests::a_descending_origin_retries_with_the_descent_intact` /
+/// `a_descending_origin_keeps_the_folded_container_name` (built on the premise of an empty
+/// `rel_dir`).
 ///
-/// 落ちる条件: 起点自身の列挙失敗でも `rel_dir` に `[base]` を積んでしまう／起点の失敗を
-/// 2 行以上積む。
+/// Fails when: `[base]` is pushed onto `rel_dir` even for an enumeration failure of the origin
+/// itself / the failure of the origin is pushed as 2 or more rows.
 #[test]
 fn flatten_root_listing_failure_is_recorded_without_a_prefix() {
     for joined in ["", "proj"] {
         let fs = Arc::new(MockFileSystem::new(vec![]));
         let fs_dyn: Arc<dyn FileSystem> = fs.clone();
         fs.mark_as_dir(PathBuf::from("C:\\proj\\img"));
-        // 列挙だけを失敗させる（`get_item` は `mark_as_dir` で成功する）。
+        // Make only the enumeration fail (`get_item` succeeds via `mark_as_dir`).
         fs.set_error(PathBuf::from("C:\\proj\\img"), "boom".to_string());
 
         let (res, unfinished) = run_job_unfinished(copy_job(
             vec![marked_dir("C:\\proj\\img", joined, &fs_dyn)],
             &fs_dyn,
         ));
-        res.expect("他に運ぶものが無くてもジョブは成功するべき");
+        res.expect("the job should succeed even when there is nothing else to carry");
 
-        assert_eq!(unfinished.len(), 1, "起点の失敗は 1 行: {unfinished:?}");
+        assert_eq!(
+            unfinished.len(),
+            1,
+            "the failure of the origin is one row: {unfinished:?}"
+        );
         let item = &unfinished[0];
         assert_eq!(item.src, PathBuf::from("C:\\proj\\img"));
         assert!(
             matches!(item.kind, UnfinishedKind::Failed { .. }),
-            "列挙できなかった起点は「運ぶつもりで運べなかった」: {:?}",
+            "an origin that could not be enumerated is \"meant to be carried but could not be\": {:?}",
             item.kind
         );
         assert_eq!(
             item.rel_dir,
             Vec::<String>::new(),
-            "起点自身の列挙失敗は接頭辞を持たない（所在 {joined:?}）"
+            "an enumeration failure of the origin itself has no prefix (location {joined:?})"
         );
     }
 }
 
-/// 列挙には**中断トークンを FS まで渡す**（PR#2027 レビュー P2）。
+/// For enumeration, **the abort token is passed all the way to the FS** (PR#2027 review P2).
 ///
-/// `collect_directory` は `list_directory(.., None)` を呼ぶので、トークンは 1 ディレクトリの
-/// 列挙が**終わってから**しか見られない。巨大な単一ディレクトリやクラウドの列挙の最中に
-/// 止まらないと、Issue が問題にしている列挙コストへの中断にならない。
+/// `collect_directory` calls `list_directory(.., None)`, so the token can be looked at only
+/// **after** the enumeration of one directory has finished. If it does not stop in the middle of
+/// enumerating a huge single directory or a cloud, it is no abort of the enumeration cost that the
+/// Issue is concerned with.
 ///
-/// ここで見るのは「渡しているか」まで。**届いた後にどう効かせるかは各 FS の契約**で、
-/// `local_filesystem::query` は列挙ループの中で見ている。
+/// What is checked here is only "whether it is passed". **How it takes effect after arriving is
+/// the contract of each FS**, and `local_filesystem::query` looks at it inside the enumeration
+/// loop.
 ///
-/// 落ちる条件: `collect_directory`（トークンを渡さない）へ戻す。
+/// Fails when: reverted to `collect_directory` (which does not pass the token).
 #[test]
 fn the_enumeration_hands_the_cancellation_token_to_the_filesystem() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -623,36 +662,37 @@ fn the_enumeration_hands_the_cancellation_token_to_the_filesystem() {
         vec![marked_dir("C:\\proj\\img", "", &fs_dyn)],
         &fs_dyn,
     ))
-    .expect("コピーは成功するべき");
+    .expect("the copy should succeed");
 
     let supplied = fs.list_cancel_supplied.lock().unwrap().clone();
     assert_eq!(
         supplied,
         vec![true, true],
-        "降りた 2 段ともトークン付きで列挙する"
+        "both levels descended are enumerated with the token"
     );
 }
 
-/// 一覧が「フォルダー」と言っていても、**実体がフォルダーでなければ降りない**。
+/// Even if the list says "folder", **it does not descend if the entity is not a folder**.
 ///
-/// 一覧のスナップショットは投入までの間に古くなる（同名のファイルへ置き換わっている等）。
-/// そのときは降下の指示を無視してその項目をそのまま運び、後段に任せる——ここで選択から
-/// 落とすと、利用者が選んだものが黙って減る。
+/// The snapshot of the list becomes stale by the time of submission (it has been replaced by a
+/// file of the same name, etc.). In that case the descent instruction is ignored, the item is
+/// carried as is, and it is left to the later stage — if it were dropped from the selection here,
+/// what the user chose would silently shrink.
 ///
-/// 落ちる条件: 指示を鵜呑みにして `list_directory` を呼ぶ（ファイルの列挙で失敗し、
-/// 運べたはずの 1 件が運ばれない）。
+/// Fails when: the instruction is swallowed whole and `list_directory` is called (enumerating a
+/// file fails, and the one item that could have been carried is not carried).
 #[test]
 fn a_stale_entry_that_is_not_a_folder_is_carried_through() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
     let fs_dyn: Arc<dyn FileSystem> = fs.clone();
-    // `mark_as_dir` を呼ばない＝`get_item` はファイルとして返す。
+    // `mark_as_dir` is not called = `get_item` returns it as a file.
     fs.set_read_data(PathBuf::from("C:\\proj\\img"), b"x".to_vec());
 
     run_job(copy_job(
         vec![marked_dir("C:\\proj\\img", "", &fs_dyn)],
         &fs_dyn,
     ))
-    .expect("コピーは成功するべき");
+    .expect("the copy should succeed");
 
     assert_eq!(
         copied(&fs),
@@ -660,18 +700,19 @@ fn a_stale_entry_that_is_not_a_folder_is_carried_through() {
             vec![PathBuf::from("C:\\proj\\img")],
             PathBuf::from("D:\\out"),
         )],
-        "その項目自身をそのまま運ぶ"
+        "the item itself is carried as is"
     );
     assert!(
         listed(&fs).is_empty(),
-        "ファイルを列挙しようとしない: {:?}",
+        "it must not try to enumerate a file: {:?}",
         listed(&fs)
     );
 }
 
-/// 配下にファイルが 1 つも無いフォルダーは、項目を 1 件も生まない（＝宛先に空の器は残らない）。
+/// A folder with no file under it at all produces no item (= no empty container remains at the
+/// destination).
 ///
-/// 落ちる条件: サブフォルダー自身を項目にする（空フォルダーが宛先に現れる）。
+/// Fails when: the subfolder itself is made an item (an empty folder appears at the destination).
 #[test]
 fn an_empty_marked_folder_contributes_no_items() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -683,27 +724,31 @@ fn an_empty_marked_folder_contributes_no_items() {
         vec![marked_dir("C:\\proj\\img", "", &fs_dyn)],
         &fs_dyn,
     ))
-    .expect("運ぶものが無くても成功するべき");
+    .expect("it should succeed even with nothing to carry");
 
     assert!(
         copied(&fs).is_empty(),
-        "1 件も転送しない（空の器も作らない）: {:?}",
+        "nothing is transferred (and no empty container is created either): {:?}",
         copied(&fs)
     );
 }
 
-/// 畳むと宛先で名前にできない綴りになる子は、**出所の名前のまま**宛先直下へ置く。
+/// A child whose folded form would be a spelling that cannot be a name at the destination is
+/// placed directly under the destination **under the source's name as is**.
 ///
-/// 半端に整形して別の名前で書くより、従来どおりの配置へ倒して同名衝突を上書き確認へ
-/// 委ねるほうが安全側（`with_rel_dir` / `with_flattened_name` と同じ構え）。
+/// Rather than half-formatting it and writing it under a different name, it is safer to fall back
+/// to the placement as before and leave a same-name collision to the overwrite confirmation (the
+/// same stance as `with_rel_dir` / `with_flattened_name`).
 ///
-/// 落ちる条件: `is_generatable_name` を通さずに組み、Windows が許さない名前を作る。
+/// Fails when: it is built without going through `is_generatable_name`, producing a name Windows
+/// does not allow.
 #[test]
 fn an_unfoldable_descendant_falls_back_to_its_own_name() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
     let fs_dyn: Arc<dyn FileSystem> = fs.clone();
-    // `?` は Windows がファイル名に許さない。名前に `?` を置ける FS（クラウド）から来た
-    // 所在は、畳むと宛先で名前にできない綴りになる。
+    // Windows does not allow `?` in a file name. A location that came from an FS that can put `?`
+    // in a name (a cloud) becomes, when folded, a spelling that cannot be a name at the
+    // destination.
     put_dir(&fs, "C:\\proj\\img", &[("a?b", true)]);
     put_dir(&fs, "C:\\proj\\img\\a?b", &[("x.png", false)]);
 
@@ -711,35 +756,37 @@ fn an_unfoldable_descendant_falls_back_to_its_own_name() {
         vec![marked_dir("C:\\proj\\img", "", &fs_dyn)],
         &fs_dyn,
     ))
-    .expect("コピーは成功するべき");
+    .expect("the copy should succeed");
 
-    // **運んだのが子であることを先に見る。** 宛先名だけを見ると、降下そのものを素通り
-    // させても（フォルダー 1 件が `dest_name: None` で渡るので）同じ `vec![vec![None]]` に
-    // なり、緑のまま抜ける。
+    // **First check that what was carried is the child.** If only the destination name were looked
+    // at, even letting the descent itself pass through (the one folder is passed with
+    // `dest_name: None`) would give the same `vec![vec![None]]`, and the test would slip through
+    // green.
     assert_eq!(
         copied(&fs),
         vec![(
             vec![PathBuf::from("C:\\proj\\img\\a?b\\x.png")],
             PathBuf::from("D:\\out"),
         )],
-        "降りた先のファイルを運んでいる"
+        "the file in the place descended to is being carried"
     );
     assert_eq!(
         dest_names(&fs),
         vec![vec![None]],
-        "畳めない子は `None`＝出所の名前のまま"
+        "a child that cannot be folded is `None` = the source's name as is"
     );
 }
 
-// ---- 中断と分母 ----
+// ---- Abort and denominator ----
 
-/// 列挙は中断できる。クラウドの巨大な木で「止められない」形にしない（#445）。
+/// Enumeration can be aborted. It must not become "unstoppable" on a huge cloud tree (#445).
 ///
-/// **見るのは「列挙を 1 回もしていない」こと。** 「中断で返った」だけでは足りない——
-/// 展開を素通りさせても、その先の転送が同じ中断を返すので緑のままになる（実際に
-/// `expand_descended` を no-op に変異させても、戻り値の検査だけでは落ちなかった）。
+/// **What is checked is that "enumeration was not done even once".** "It returned as aborted" is
+/// not enough — even if the expansion is let through, the transfer after it returns the same abort,
+/// so the test stays green (in fact, even mutating `expand_descended` to a no-op did not fail the
+/// test with only a check of the return value).
 ///
-/// 落ちる条件: 列挙のループで中断トークンを見ない。
+/// Fails when: the abort token is not looked at in the enumeration loop.
 #[test]
 fn the_expansion_is_cancellable() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -754,29 +801,32 @@ fn the_expansion_is_cancellable() {
 
     assert!(
         matches!(res, Err(AppError::OperationCancelled)),
-        "中断として返る: {res:?}"
+        "it returns as aborted: {res:?}"
     );
     assert_eq!(
         listed(&fs),
         Vec::<PathBuf>::new(),
-        "中断済みなら 1 段も降りない"
+        "if already aborted, it does not descend even one level"
     );
     assert!(
         copied(&fs).is_empty(),
-        "1 件も転送していない: {:?}",
+        "nothing has been transferred: {:?}",
         copied(&fs)
     );
 }
 
-/// 転送の進捗の**分母は展開後のファイル数**（#904 / #1234）。
+/// **The denominator of the transfer progress is the number of files after expansion** (#904 /
+/// #1234).
 ///
-/// 投入したのはフォルダー 1 件だが、運ぶのはファイル 3 件。分母が 1 のままだと、
-/// 進捗は最初の 1 件で 100% に達してそこから動かない。
+/// One folder was submitted, but 3 files are carried. If the denominator stayed at 1, the progress
+/// would reach 100% at the first item and not move from there.
 ///
-/// **別 Arc**（＝ストリーミング経路）で見るのは、`total_items` を組むのが
-/// `cross_fs_copy_items` だけだから——ネイティブ経路の分母はシェルが持つ。
+/// It is checked with a **different Arc** (= the streaming route) because only
+/// `cross_fs_copy_items` builds `total_items` — on the native route the shell holds the
+/// denominator.
 ///
-/// 落ちる条件: 展開をグループ分けの後ろへ動かす／`srcs` ではなく投入時の件数を分母にする。
+/// Fails when: the expansion is moved after the grouping / the count at submission time rather
+/// than `srcs` is used as the denominator.
 #[test]
 fn the_progress_denominator_counts_the_descended_files() {
     let src = Arc::new(MockFileSystem::new(vec![]));
@@ -802,23 +852,27 @@ fn the_progress_denominator_counts_the_descended_files() {
         false,
     )
     .0
-    .expect("コピーは成功するべき");
+    .expect("the copy should succeed");
 
     let totals = totals.lock().unwrap().clone();
-    assert!(!totals.is_empty(), "転送の進捗が 1 通も来ていない");
+    assert!(
+        !totals.is_empty(),
+        "no transfer progress has arrived at all"
+    );
     assert!(
         totals.iter().all(|t| *t == 3),
-        "分母は展開後のファイル数 3: {totals:?}"
+        "the denominator is 3, the number of files after expansion: {totals:?}"
     );
 }
 
-// ---- 出所での居場所を実名で運ぶ（#2033） ----
+// ---- Carrying the position at the source under the real name (#2033) ----
 
-/// 実名と実パスを別々に指定してフォルダーを仕込む（#2033）。
+/// Sets up a folder with the real name and the real path specified separately (#2033).
 ///
-/// [`put_dir`] は `Path::join` でパスを組むので、**綴りと実名が一致する FS しか作れない**。
-/// URL 型クラウド（SharePoint / OneDrive / Dropbox）の境界パスはパーセントエンコード済みで、
-/// `FileItem::name` だけが復号済みの実名——その食い違いを作れないと本 Issue の主題は測れない。
+/// [`put_dir`] builds the path with `Path::join`, so **it can only create an FS in which the
+/// spelling and the real name match**. The boundary path of a URL-type cloud (SharePoint /
+/// OneDrive / Dropbox) is percent-encoded, and only `FileItem::name` is the decoded real name —
+/// without being able to create that mismatch, the subject of this Issue cannot be measured.
 fn put_dir_named(mock: &MockFileSystem, dir: &str, children: &[(&str, &str, bool)]) {
     let dir = PathBuf::from(dir);
     mock.mark_as_dir(dir.clone());
@@ -846,7 +900,7 @@ fn put_dir_named(mock: &MockFileSystem, dir: &str, children: &[(&str, &str, bool
     mock.set_directory_listing(dir, items);
 }
 
-/// ジョブを実行し、Undo 基盤へ渡る実績（#560 / #2033）を返す。
+/// Runs a job and returns the results (#560 / #2033) that are handed to the Undo foundation.
 fn run_job_undo(job: impl FileJob) -> crate::application::job_manager::TransferUndoInfo {
     let cancel = AtomicBool::new(false);
     let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
@@ -859,14 +913,15 @@ fn run_job_undo(job: impl FileJob) -> crate::application::job_manager::TransferU
         transfer_undo: std::cell::RefCell::new(None),
         transfer_report: std::cell::RefCell::new(None),
     };
-    job.execute(&ctx).expect("ジョブは成功するべき");
+    job.execute(&ctx).expect("the job should succeed");
     ctx.transfer_undo
         .borrow_mut()
         .take()
-        .expect("転送ジョブは実績を書き出す")
+        .expect("the transfer job writes out the results")
 }
 
-/// 出所での居場所 `(相対階層, 名前)` を引く。`None` は「導けない」。
+/// Looks up the position at the source `(relative hierarchy, name)`. `None` means "cannot be
+/// derived".
 fn origin_of_src(
     info: &crate::application::job_manager::TransferUndoInfo,
     src: &str,
@@ -874,22 +929,25 @@ fn origin_of_src(
     let placed = info
         .descended_placements
         .get(Path::new(src))
-        .unwrap_or_else(|| panic!("運んだ項目 {src} の配置が積まれていない"));
+        .unwrap_or_else(|| panic!("the placement of the carried item {src} was not pushed"));
     placed
         .origin
         .as_ref()
         .map(|o| (o.rel_dir.clone(), o.name.clone()))
 }
 
-/// **本 Issue の主題。** 出所での居場所は**綴りではなく実名**で積む（#2033）。
+/// **The subject of this Issue.** The position at the source is pushed **under the real name, not
+/// the spelling** (#2033).
 ///
-/// 境界パスがパーセントエンコード済み（`Photo Album` は `Photo%20Album`、`資料.txt` は
-/// `%E8%B3%87%E6%96%99.txt`）でも、列挙が返す `FileItem::name` は復号済みの実名なので、
-/// 展開時に拾えば綴りを一度も読まずに戻し先を組める。
+/// Even when the boundary path is percent-encoded (`Photo Album` is `Photo%20Album`, `資料.txt` is
+/// `%E8%B3%87%E6%96%99.txt`), the `FileItem::name` returned by the enumeration is the decoded real
+/// name, so by picking it up at expansion time the restore destination can be built without ever
+/// reading the spelling.
 ///
-/// 落ちる条件: パスの綴りを割って積む形へ戻す——`Photo%20Album` が実名として
-/// `ensure_dest_subdir` へ渡り、Graph が `%` 入りのフォルダーを作って成功を返す。
-/// **「戻せない」より悪い「別の場所へ戻して成功を名乗る」**になる。
+/// Fails when: reverted to a form that splits the path's spelling and pushes it — `Photo%20Album`
+/// is passed to `ensure_dest_subdir` as a real name, and Graph creates a folder containing `%` and
+/// returns success. It becomes **"restored to a different place while claiming success", which is
+/// worse than "cannot be restored"**.
 #[test]
 fn the_origin_is_recorded_with_decoded_real_names() {
     const BASE: &str = "https://tenant.sharepoint.com/sites/Team/Shared%20Documents";
@@ -899,8 +957,9 @@ fn the_origin_is_recorded_with_decoded_real_names() {
     let file = format!("{album}/%E8%B3%87%E6%96%99.txt");
     put_dir_named(&fs, BASE, &[("Photo Album", &album, true)]);
     put_dir_named(&fs, &album, &[("資料.txt", &file, false)]);
-    // マークしたフォルダー自身の実名は `get_item` から採る（列挙ではなく引き直し）。Graph は
-    // API の応答に復号済みの名前を載せるので、綴りからは導けないこの値がそこで取れる。
+    // The real name of the marked folder itself is taken from `get_item` (a re-fetch, not the
+    // enumeration). Graph puts the decoded name in the API response, so this value, which cannot
+    // be derived from the spelling, is obtained there.
     fs.set_item_name(PathBuf::from(BASE), "Shared Documents");
 
     let marked = TransferSource::all_from(
@@ -918,14 +977,16 @@ fn the_origin_is_recorded_with_decoded_real_names() {
             vec!["Shared Documents".to_string(), "Photo Album".to_string()],
             "資料.txt".to_string()
         )),
-        "階層も名前もデコード済みの実名（`%20` / `%E8%B3%87%E6%96%99` が混ざってはいけない）"
+        "both the hierarchy and the name are decoded real names (`%20` / `%E8%B3%87%E6%96%99` must not be mixed in)"
     );
 }
 
-/// 出所での居場所の頭は**マークしたフォルダーの実名**で、畳んだ名前ではない（#2033）。
+/// The head of the position at the source is **the real name of the marked folder**, not the
+/// folded name (#2033).
 ///
-/// 落ちる条件: `folded_prefix` を流用する——あちらは `dest_name`（一覧が所在を載せていると
-/// `src_img` のような合成名）から組むので、戻し先が実在しないフォルダー名になる。
+/// Fails when: `folded_prefix` is reused — it is built from `dest_name` (a synthesized name such
+/// as `src_img` when the list carries a location), so the restore destination becomes a folder
+/// name that does not exist.
 #[test]
 fn the_origin_starts_at_the_marked_folders_real_name() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -944,34 +1005,35 @@ fn the_origin_starts_at_the_marked_folders_real_name() {
             vec!["img".to_string(), "a".to_string()],
             "x.png".to_string()
         )),
-        "起点はマークしたフォルダーの親。フォルダー自身の実名がその 1 段目に残る"
+        "the origin is the parent of the marked folder. The real name of the folder itself remains as its first level"
     );
     assert_eq!(
         info.descended_placements
             .get(Path::new("C:\\proj\\img\\a\\x.png"))
             .and_then(|p| p.dest_name.clone()),
         Some("img_a_x.png".to_string()),
-        "前向き（Redo 用）は畳んだ名前——同じ枠に両向きが載る"
+        "the forward direction (for Redo) is the folded name — both directions are carried in the same slot"
     );
     assert_eq!(
         info.descended_placements
             .get(Path::new("C:\\proj\\img\\a\\x.png"))
             .map(|p| p.top_src.clone()),
         Some(PathBuf::from("C:\\proj\\img")),
-        "タグ追従（#1319）が投入時の表と結び付けるための、投入したトップレベル項目の境界パス"
+        "the boundary path of the top-level item that was submitted, for the tag follow-up (#1319) to tie to the table at submission time"
     );
 }
 
-/// **一覧が所在を載せている項目の出所は導けない**（#2033）。
+/// **The source of an item whose list carries a location cannot be derived** (#2033).
 ///
-/// 戻し先（`PendingTransfer::src_dir`）は「選択項目が並んでいた場所」なので、マークした
-/// フォルダーがその直下に居ないと `[実名] + sub_dirs` は戻し先からの相対にならない。所在を
-/// 載せる一覧（検索 / タグ集約）から降りた項目はそれに当たり、`dest_name` が埋まっていることで
-/// 判別できる。
+/// The restore destination (`PendingTransfer::src_dir`) is "the place where the selected items
+/// were lined up", so unless the marked folder is directly under it, `[real name] + sub_dirs` is
+/// not relative to the restore destination. An item descended from a list that carries a location
+/// (search / tag aggregation) falls under this, and can be recognized by `dest_name` being
+/// filled in.
 ///
-/// 落ちる条件: 一覧の起点を無視して積む——`C:\proj\src\img\a\x.png` を `C:\proj\img\a\` へ
-/// 戻すことになり、**別の階層へ戻したうえで成功を名乗る**。「導けなかった」を既定の場所へ
-/// 化けさせない（#1947）。
+/// Fails when: the origin of the list is ignored and pushed — `C:\proj\src\img\a\x.png` would be
+/// restored to `C:\proj\img\a\`, **restoring into a different hierarchy while claiming success**.
+/// "Could not be derived" must not be turned into a default place (#1947).
 #[test]
 fn an_item_from_a_listing_with_a_location_has_no_derivable_origin() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -987,22 +1049,24 @@ fn an_item_from_a_listing_with_a_location_has_no_derivable_origin() {
     assert_eq!(
         origin_of_src(&info, "C:\\proj\\src\\img\\a\\x.png"),
         None,
-        "所在を載せた一覧から降りた項目に戻し先は導けない"
+        "the restore destination cannot be derived for an item descended from a list that carries a location"
     );
     assert_eq!(
         info.descended_placements
             .get(Path::new("C:\\proj\\src\\img\\a\\x.png"))
             .and_then(|p| p.dest_name.clone()),
         Some("src_img_a_x.png".to_string()),
-        "前向きは導ける——導けないのは出所側だけ"
+        "the forward direction can be derived — only the source side cannot"
     );
 }
 
-/// フォルダーと並んでマークされた**素のファイル**も、自分の実名で出所を名乗る（#2033）。
+/// A **plain file** marked alongside a folder also claims its source under its own real name
+/// (#2033).
 ///
-/// `apply_placement` の `Flatten` 腕はディレクトリにしか降下の指示を載せないので、これが
-/// 実運用の普通の構成。落ちる条件: 展開した子だけに配置を積む——素のファイルが実績に現れず、
-/// 記録側が「1 件でも引けなければ非可逆」で**バッチ全体の Undo を落とす**。
+/// The `Flatten` arm of `apply_placement` attaches the descent instruction only to directories, so
+/// this is the ordinary configuration in actual use. Fails when: the placement is pushed only for
+/// the expanded children — the plain file does not appear in the results, and the recording side,
+/// with "irreversible if even one cannot be fetched", **drops the Undo of the whole batch**.
 #[test]
 fn a_loose_file_beside_a_marked_folder_records_its_own_name() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -1021,21 +1085,22 @@ fn a_loose_file_beside_a_marked_folder_records_its_own_name() {
     assert_eq!(
         origin_of_src(&info, "C:\\proj\\top.txt"),
         Some((Vec::new(), "top.txt".to_string())),
-        "降りなかった項目は戻し先の直下に居たまま"
+        "an item that was not descended into stays directly under the restore destination"
     );
     assert_eq!(
         info.descended_placements
             .get(Path::new("C:\\proj\\top.txt"))
             .and_then(|p| p.dest_name.clone()),
         None,
-        "畳んでいないので前向きの改名も無い"
+        "it was not folded, so there is no forward rename either"
     );
 }
 
-/// 降下の指示が 1 つも無い転送は配置を積まない（#2033）。
+/// A transfer with no descent instruction at all does not push placements (#2033).
 ///
-/// 記録側は `PendingTransfer::descended` が立っているときしか読まないので、そこへ費用を
-/// 払わない。落ちる条件: 常に積む——巨大な普通の転送で、誰も読まない map が項目数ぶん膨らむ。
+/// The recording side reads it only when `PendingTransfer::descended` is set, so no cost is paid
+/// there. Fails when: it always pushes — in a huge ordinary transfer, a map that nobody reads
+/// swells to the number of items.
 #[test]
 fn a_transfer_without_any_descent_records_no_placements() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -1049,15 +1114,17 @@ fn a_transfer_without_any_descent_records_no_placements() {
 
     assert!(
         info.descended_placements.is_empty(),
-        "従来の転送は 1 バイトも違わない道を通る"
+        "a conventional transfer goes through a route that differs by not even one byte"
     );
 }
 
-/// コピーも同じ配置を積む（#2033）。
+/// A copy also pushes the same placement (#2033).
 ///
-/// copy の Undo は宛先をごみ箱送りするので戻し先は要らないが、**Redo は前向きの配置を要る**
-/// ——投入時の配置は展開前のフォルダーを指していて展開後のファイルでは引けない。
-/// 落ちる条件: 移動だけ直してコピーを忘れる（この機能で最もありがちな落とし方）。
+/// The Undo of a copy sends the destination to the Recycle Bin, so no restore destination is
+/// needed, but **Redo needs the forward placement** — the placement at submission time points to
+/// the folder before expansion and cannot be looked up from the files after expansion.
+/// Fails when: only the move is fixed and the copy is forgotten (the most common way to slip in
+/// this feature).
 #[test]
 fn copy_records_the_same_placements_as_move() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -1085,9 +1152,9 @@ fn copy_records_the_same_placements_as_move() {
     );
 }
 
-// ---- 空になった出所フォルダーの始末（#2029） ----
+// ---- Cleanup of source folders that became empty (#2029) ----
 
-/// `fs` に記録された `RemoveEmptyDir` の呼び出し順（＝試した順）。
+/// The call order of `RemoveEmptyDir` recorded on `fs` (= the order tried).
 fn removed(fs: &MockFileSystem) -> Vec<PathBuf> {
     fs.calls
         .lock()
@@ -1100,12 +1167,14 @@ fn removed(fs: &MockFileSystem) -> Vec<PathBuf> {
         .collect()
 }
 
-/// **本 Issue の中核。** 移動が運び終えたあと、降下で開いた出所フォルダーを深い順に消す。
+/// **The core of this Issue.** After a move has finished carrying, the source folders opened by
+/// the descent are deleted in order from the deepest.
 ///
-/// 親を先に試すと、まだ子フォルダーが残っている（`remove_empty_dir` の原語は空でなければ
-/// 必ず失敗する）ので必ず失敗する。
+/// If the parent were tried first, child folders would still remain (the primitive of
+/// `remove_empty_dir` always fails unless the folder is empty), so it would always fail.
 ///
-/// 落ちる条件: 始末をまったく呼ばない／浅い順（列挙順）のまま試す。
+/// Fails when: the cleanup is not called at all / it is tried in shallow order (enumeration order)
+/// as is.
 #[test]
 fn move_removes_the_opened_source_folders_deepest_first() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -1118,7 +1187,7 @@ fn move_removes_the_opened_source_folders_deepest_first() {
         vec![marked_dir("C:\\proj\\img", "", &fs_dyn)],
         &fs_dyn,
     ))
-    .expect("移動は成功するべき");
+    .expect("the move should succeed");
 
     assert_eq!(
         removed(&fs),
@@ -1127,13 +1196,14 @@ fn move_removes_the_opened_source_folders_deepest_first() {
             PathBuf::from("C:\\proj\\img\\a"),
             PathBuf::from("C:\\proj\\img"),
         ],
-        "深い順に後始末を試すこと"
+        "the cleanup must be tried in order from the deepest"
     );
 }
 
-/// copy では出所が残るのが正しいので、開いた出所フォルダーの始末を一切呼ばない。
+/// In a copy the source correctly remains, so the cleanup of the opened source folders is never
+/// called.
 ///
-/// 落ちる条件: `CopyJob::execute` からも `remove_emptied_sources` を呼んでしまう。
+/// Fails when: `remove_emptied_sources` is also called from `CopyJob::execute`.
 #[test]
 fn copy_leaves_the_opened_source_folders() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -1146,20 +1216,21 @@ fn copy_leaves_the_opened_source_folders() {
         vec![marked_dir("C:\\proj\\img", "", &fs_dyn)],
         &fs_dyn,
     ))
-    .expect("コピーは成功するべき");
+    .expect("the copy should succeed");
 
     assert!(
         removed(&fs).is_empty(),
-        "copy は出所フォルダーを消しに行かない: {:?}",
+        "a copy does not go and delete the source folders: {:?}",
         removed(&fs)
     );
 }
 
-/// 空でないフォルダーで `remove_empty_dir` が `Err` を返しても、他のフォルダーの後始末は
-/// 続ける（ジョブ自体も失敗にしない）。
+/// Even if `remove_empty_dir` returns `Err` for a folder that is not empty, the cleanup of the
+/// other folders continues (the job itself is not made to fail either).
 ///
-/// 落ちる条件: 最初の `Err` で打ち切る（残りのフォルダーが試されない）／ジョブの結果が
-/// `Err` になる（空でないための失敗は正しい振る舞いで、警告にもしない）。
+/// Fails when: it aborts at the first `Err` (the remaining folders are not tried) / the job's
+/// result becomes `Err` (a failure because the folder is not empty is correct behavior, and does
+/// not even warrant a warning).
 #[test]
 fn a_folder_that_refuses_removal_does_not_stop_the_rest() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -1173,7 +1244,7 @@ fn a_folder_that_refuses_removal_does_not_stop_the_rest() {
         vec![marked_dir("C:\\proj\\img", "", &fs_dyn)],
         &fs_dyn,
     ));
-    res.expect("空でないフォルダーが混ざっていても移動自体は成功するべき");
+    res.expect("the move itself should succeed even when a folder that is not empty is mixed in");
 
     assert_eq!(
         removed(&fs),
@@ -1182,24 +1253,25 @@ fn a_folder_that_refuses_removal_does_not_stop_the_rest() {
             PathBuf::from("C:\\proj\\img\\a"),
             PathBuf::from("C:\\proj\\img"),
         ],
-        "拒まれたフォルダーの前後とも試すこと"
+        "both before and after the refused folder must be tried"
     );
 }
 
-/// 列挙に失敗したフォルダーは、開いたフォルダーの一覧に載らない＝後始末の対象にしない。
+/// A folder whose enumeration failed is not put on the list of opened folders = it is not made a
+/// cleanup target.
 ///
-/// 列挙が返さなかった子が残っている可能性があるので、削除を試みると失うものが増える側に
-/// 倒れる。
+/// There may be children that the enumeration did not return, so attempting a deletion would tip
+/// toward losing more.
 ///
-/// 落ちる条件: 列挙に失敗したフォルダーも後始末の対象にする。
+/// Fails when: a folder whose enumeration failed is also made a cleanup target.
 #[test]
 fn a_subtree_that_could_not_be_listed_is_not_removed() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
     let fs_dyn: Arc<dyn FileSystem> = fs.clone();
     put_dir(&fs, "C:\\proj\\img", &[("a", true), ("ok", true)]);
-    // `img\a` は列挙に失敗させる（`put_dir` しない＝`list_directory` が `PathNotFound` を返す。
-    // 既存テスト `a_subtree_that_cannot_be_listed_is_reported_and_its_siblings_still_move` と
-    // 同じ仕込み方）。
+    // `img\a` is made to fail enumeration (no `put_dir` = `list_directory` returns
+    // `PathNotFound`. The same setup as the existing test
+    // `a_subtree_that_cannot_be_listed_is_reported_and_its_siblings_still_move`).
     fs.set_error(PathBuf::from("C:\\proj\\img\\a"), "boom".to_string());
     put_dir(&fs, "C:\\proj\\img\\ok", &[("z.png", false)]);
 
@@ -1207,21 +1279,21 @@ fn a_subtree_that_could_not_be_listed_is_not_removed() {
         vec![marked_dir("C:\\proj\\img", "", &fs_dyn)],
         &fs_dyn,
     ))
-    .expect("列挙できない枝があっても移動は成功するべき");
+    .expect("the move should succeed even with a branch that cannot be enumerated");
 
     let removed = removed(&fs);
     assert!(
         !removed.contains(&PathBuf::from("C:\\proj\\img\\a")),
-        "列挙に失敗したフォルダーは後始末の対象にしない: {removed:?}"
+        "a folder whose enumeration failed is not made a cleanup target: {removed:?}"
     );
     assert!(removed.contains(&PathBuf::from("C:\\proj\\img\\ok")));
     assert!(removed.contains(&PathBuf::from("C:\\proj\\img")));
 }
 
-/// マークしたフォルダー自身（起点）が reparse point なら、配下のファイルは運ぶが後始末は
-/// しない——`remove_dir` はジャンクションをリンク先が空でなくても消してしまう。
+/// If the marked folder itself (the origin) is a reparse point, the files under it are carried but
+/// no cleanup is done — `remove_dir` deletes a junction even when its target is not empty.
 ///
-/// 落ちる条件: 起点の reparse point 判定を見ずに後始末の対象へ入れる。
+/// Fails when: the origin is made a cleanup target without looking at the reparse point judgment.
 #[test]
 fn a_reparse_point_marked_folder_is_not_removed() {
     let fs = Arc::new(MockFileSystem::new(vec![]).item_attributes(REPARSE));
@@ -1232,7 +1304,7 @@ fn a_reparse_point_marked_folder_is_not_removed() {
         vec![marked_dir("C:\\proj\\link", "", &fs_dyn)],
         &fs_dyn,
     ))
-    .expect("移動は成功するべき");
+    .expect("the move should succeed");
 
     assert_eq!(
         moved(&fs),
@@ -1240,19 +1312,19 @@ fn a_reparse_point_marked_folder_is_not_removed() {
             vec![PathBuf::from("C:\\proj\\link\\x.png")],
             PathBuf::from("D:\\out"),
         )],
-        "配下のファイルは運ぶ"
+        "the files under it are carried"
     );
     assert!(
         removed(&fs).is_empty(),
-        "起点が reparse point なら後始末しない: {:?}",
+        "if the origin is a reparse point, no cleanup is done: {:?}",
         removed(&fs)
     );
 }
 
-/// 利用者が中断した move は、開いた出所フォルダーの後始末をしない——クラウドへ余計な
-/// 往復を足さない。
+/// A move that the user aborted does not clean up the opened source folders — it does not add
+/// needless round trips to the cloud.
 ///
-/// 落ちる条件: 中断結果でも後始末を呼んでしまう。
+/// Fails when: the cleanup is called even for an aborted result.
 #[test]
 fn a_cancelled_move_leaves_the_folders() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -1269,22 +1341,24 @@ fn a_cancelled_move_leaves_the_folders() {
 
     assert!(
         matches!(res, Err(AppError::OperationCancelled)),
-        "中断として返る: {res:?}"
+        "it returns as aborted: {res:?}"
     );
     assert!(
         removed(&fs).is_empty(),
-        "中断した move は後始末をしない: {:?}",
+        "an aborted move does no cleanup: {:?}",
         removed(&fs)
     );
 }
 
-// ---- 引き上げ（#1439）: 直下の子をそのまま 1 段上へ ----
+// ---- Lift (#1439): the direct children go up one level as they are ----
 
-/// **本 Issue の中核。** 引き上げは直下の子（ファイルもフォルダーも）をそのまま 1 件 1 項目
-/// にして親へ運ぶ。配下全階層を降りる集中複写と違い、サブフォルダー `inner` はそれ自身が
-/// 1 項目で、中の `c.txt` は展開されない。名前も畳まない（`dest_name` は全て `None`）。
+/// **The core of this Issue.** A lift makes each direct child (both files and folders) one item
+/// as it is, and carries it to the parent. Unlike a flatten copy, which descends every level
+/// under it, the subfolder `inner` is itself one item, and the `c.txt` inside is not expanded.
+/// Names are not folded either (`dest_name` is all `None`).
 ///
-/// 落ちる条件: `inner` の配下まで降りて `c.txt` を単独の項目にする／名前を畳む。
+/// Fails when: it descends under `inner` and makes `c.txt` a standalone item / the names are
+/// folded.
 #[test]
 fn lift_moves_the_direct_children_as_whole_items() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -1293,7 +1367,7 @@ fn lift_moves_the_direct_children_as_whole_items() {
     put_dir(&fs, "C:\\p\\sub\\inner", &[("c.txt", false)]);
 
     run_job(move_job(vec![lifted_dir("C:\\p\\sub", &fs_dyn)], &fs_dyn))
-        .expect("移動は成功するべき");
+        .expect("the move should succeed");
 
     assert_eq!(
         moved(&fs),
@@ -1304,19 +1378,19 @@ fn lift_moves_the_direct_children_as_whole_items() {
             ],
             PathBuf::from("D:\\out"),
         )],
-        "直下の子がそのまま 1 件ずつ渡ること（inner の配下へは降りない）"
+        "the direct children must be passed one by one as they are (without descending under inner)"
     );
     assert_eq!(
         dest_names(&fs),
         vec![vec![None, None]],
-        "引き上げは名前を畳まない"
+        "a lift does not fold names"
     );
 }
 
-/// 引き上げた項目の出所での居場所は**器の実名**（#2030 / #2033 と同じ導出）。move の Undo が
-/// これを戻し先として使う。
+/// The position at the source of a lifted item is **the real name of the container** (the same
+/// derivation as #2030 / #2033). The Undo of a move uses it as the restore destination.
 ///
-/// 落ちる条件: 配置を積まない／`dest_name` を付けてしまう。
+/// Fails when: the placement is not pushed / `dest_name` is attached.
 #[test]
 fn lift_records_the_container_as_the_origin() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -1334,20 +1408,22 @@ fn lift_records_the_container_as_the_origin() {
             .get(Path::new("C:\\p\\sub\\a.txt"))
             .and_then(|p| p.dest_name.clone()),
         None,
-        "引き上げは名前を畳まない"
+        "a lift does not fold names"
     );
     assert_eq!(
         info.descended_placements
             .get(Path::new("C:\\p\\sub\\a.txt"))
             .map(|p| p.top_src.clone()),
         Some(PathBuf::from("C:\\p\\sub")),
-        "タグ追従（#1319）が投入時の表と結び付けるための、投入したトップレベル項目の境界パス"
+        "the boundary path of the top-level item that was submitted, for the tag follow-up (#1319) to tie to the table at submission time"
     );
 }
 
-/// move が運び終えたあと、引き上げで開いた器（深さ 0 の [`OpenedSource`]）を消す（#2029）。
+/// After a move has finished carrying, the container opened by the lift (the [`OpenedSource`] at
+/// depth 0) is deleted (#2029).
 ///
-/// 落ちる条件: 器を後始末の対象にしない／子（フォルダーも含む）まで消しに行く。
+/// Fails when: the container is not made a cleanup target / it goes on to delete the children
+/// (including folders) too.
 #[test]
 fn lift_removes_the_emptied_container_after_the_move() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -1355,16 +1431,16 @@ fn lift_removes_the_emptied_container_after_the_move() {
     put_dir(&fs, "C:\\p\\sub", &[("a.txt", false)]);
 
     run_job(move_job(vec![lifted_dir("C:\\p\\sub", &fs_dyn)], &fs_dyn))
-        .expect("移動は成功するべき");
+        .expect("the move should succeed");
 
     assert_eq!(
         removed(&fs),
         vec![PathBuf::from("C:\\p\\sub")],
-        "器だけを 1 回消しに行くこと"
+        "only the container must be deleted, once"
     );
 }
 
-/// 実績の `removed_sources` を `(path, top_src, sub_dirs)` の列で引く（#2784）。
+/// Looks up the results' `removed_sources` as a sequence of `(path, top_src, sub_dirs)` (#2784).
 fn removed_sources_of(
     info: &crate::application::job_manager::TransferUndoInfo,
 ) -> Vec<(PathBuf, PathBuf, Vec<String>)> {
@@ -1374,7 +1450,7 @@ fn removed_sources_of(
         .collect()
 }
 
-/// 実績の `removed_sources` の `top_name` の列（#2784）。
+/// The sequence of `top_name` of the results' `removed_sources` (#2784).
 fn removed_top_names_of(info: &crate::application::job_manager::TransferUndoInfo) -> Vec<String> {
     info.removed_sources
         .iter()
@@ -1382,10 +1458,12 @@ fn removed_top_names_of(info: &crate::application::job_manager::TransferUndoInfo
         .collect()
 }
 
-/// 階層を畳む move が実際に消した出所フォルダーを、トップレベル項目と起点からの実名列つきで
-/// 実績へ載せる（読み手はタグ追従, #2784）。
+/// A move that folds the hierarchy puts the source folders it actually deleted into the results,
+/// together with the top-level item and the sequence of real names from the origin (the reader is
+/// the tag follow-up, #2784).
 ///
-/// 落ちる条件: 消したフォルダーが実績に載らない／`top_src`・`sub_dirs` が違う。
+/// Fails when: the deleted folders are not carried in the results / `top_src` or `sub_dirs` are
+/// wrong.
 #[test]
 fn flatten_move_reports_removed_source_folders() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -1412,18 +1490,18 @@ fn flatten_move_reports_removed_source_folders() {
                 Vec::new(),
             ),
         ],
-        "深い順に、消したフォルダーだけが載ること"
+        "only the deleted folders must be carried, in order from the deepest"
     );
     assert_eq!(
         removed_top_names_of(&info),
         vec!["sub".to_string(), "sub".to_string()],
-        "どの深さのフォルダーにも起点の実名が載ること（Undo の戻し先の階層を組む材料）"
+        "the real name of the origin must be carried for folders of every depth (the material for building the hierarchy of Undo's restore destination)"
     );
 }
 
-/// 消せなかった（空でない）フォルダーは実績に載らない。
+/// A folder that could not be deleted (not empty) is not carried in the results.
 ///
-/// 落ちる条件: 試しただけで消えていないフォルダーまで載せる。
+/// Fails when: even a folder that was merely tried and not deleted is carried.
 #[test]
 fn removed_sources_omits_folders_that_were_not_removed() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -1440,7 +1518,7 @@ fn removed_sources_omits_folders_that_were_not_removed() {
     assert_eq!(
         removed(&fs),
         vec![PathBuf::from("C:\\p\\sub\\S"), PathBuf::from("C:\\p\\sub")],
-        "両方とも試すこと（前提）"
+        "both must be tried (precondition)"
     );
     assert_eq!(
         removed_sources_of(&info),
@@ -1449,13 +1527,13 @@ fn removed_sources_omits_folders_that_were_not_removed() {
             PathBuf::from("C:\\p\\sub"),
             Vec::new(),
         )],
-        "拒まれた `S` は載らない"
+        "the refused `S` is not carried"
     );
 }
 
-/// copy では出所を消さないので、消したフォルダーの実績は空。
+/// A copy does not delete the source, so the results for deleted folders are empty.
 ///
-/// 落ちる条件: copy でも `removed_sources` を埋める。
+/// Fails when: `removed_sources` is filled in even for a copy.
 #[test]
 fn flatten_copy_reports_no_removed_sources() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -1470,15 +1548,15 @@ fn flatten_copy_reports_no_removed_sources() {
 
     assert!(
         info.removed_sources.is_empty(),
-        "copy は出所を消さない: {:?}",
+        "a copy does not delete the source: {:?}",
         info.removed_sources
     );
 }
 
-/// 引き上げの move が消した器（起点）が実績に載る。`sub_dirs` は空。
+/// The container (origin) deleted by a lift's move is carried in the results. `sub_dirs` is empty.
 ///
-/// 落ちる条件: 引き上げの経路で `OpenedSource` の `top_src` / `sub_dirs` を組み損ねる／
-/// 器を実績に載せない。
+/// Fails when: `top_src` / `sub_dirs` of `OpenedSource` are built wrongly on the lift route / the
+/// container is not carried in the results.
 #[test]
 fn lift_reports_the_removed_container() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -1494,18 +1572,19 @@ fn lift_reports_the_removed_container() {
             PathBuf::from("C:\\p\\sub"),
             Vec::new(),
         )],
-        "器が載ること"
+        "the container must be carried"
     );
     assert_eq!(
         removed_top_names_of(&info),
         vec!["sub".to_string()],
-        "引き上げの経路でも起点の実名が載ること"
+        "the real name of the origin must be carried on the lift route too"
     );
 }
 
-/// copy では出所が残るのが正しいので、引き上げで開いた器の始末を一切呼ばない。
+/// In a copy the source correctly remains, so the cleanup of the container opened by the lift is
+/// never called.
 ///
-/// 落ちる条件: `CopyJob::execute` からも `remove_emptied_sources` を呼んでしまう。
+/// Fails when: `remove_emptied_sources` is also called from `CopyJob::execute`.
 #[test]
 fn lift_copy_leaves_the_container() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -1513,19 +1592,21 @@ fn lift_copy_leaves_the_container() {
     put_dir(&fs, "C:\\p\\sub", &[("a.txt", false)]);
 
     run_job(copy_job(vec![lifted_dir("C:\\p\\sub", &fs_dyn)], &fs_dyn))
-        .expect("コピーは成功するべき");
+        .expect("the copy should succeed");
 
     assert!(
         removed(&fs).is_empty(),
-        "copy は器を消しに行かない: {:?}",
+        "a copy does not go and delete the container: {:?}",
         removed(&fs)
     );
 }
 
-/// 器と同名（大小違いも含む、既定の [`NameEquivalence::IgnoreCase`]）の子は、引き上げた先
-/// （親）で器自身と衝突するので運ばない——一覧に「スキップ」として残す。
+/// A child with the same name as the container (including differences in case, by the default
+/// [`NameEquivalence::IgnoreCase`]) would collide with the container itself at the place lifted to
+/// (the parent), so it is not carried — it is left on the list as "skipped".
 ///
-/// 落ちる条件: 同名の子をそのまま運んでしまう（親で器自身と衝突する）／一覧に載せない。
+/// Fails when: the same-named child is carried as is (it collides with the container itself at
+/// the parent) / it is not put on the list.
 #[test]
 fn lift_skips_a_child_that_shares_the_containers_name() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -1534,7 +1615,7 @@ fn lift_skips_a_child_that_shares_the_containers_name() {
 
     let (res, unfinished) =
         run_job_unfinished(move_job(vec![lifted_dir("C:\\p\\sub", &fs_dyn)], &fs_dyn));
-    res.expect("移動は成功するべき");
+    res.expect("the move should succeed");
 
     assert_eq!(
         moved(&fs),
@@ -1542,41 +1623,42 @@ fn lift_skips_a_child_that_shares_the_containers_name() {
             vec![PathBuf::from("C:\\p\\sub\\x.txt")],
             PathBuf::from("D:\\out"),
         )],
-        "器と同名の子は運ばれない"
+        "a child with the same name as the container is not carried"
     );
     let skipped = unfinished
         .iter()
         .find(|u| u.src == Path::new("C:\\p\\sub\\SUB"))
-        .expect("同名の子が一覧に残っているべき");
+        .expect("the same-named child should remain on the list");
     assert_eq!(skipped.kind, UnfinishedKind::Skipped);
     assert_eq!(
         skipped.top_src,
         PathBuf::from("C:\\p\\sub"),
-        "投入時トップレベル（器）を指すこと"
+        "it must point to the top level at submission time (the container)"
     );
 }
 
-/// 一覧のスナップショットは古くなりうる。実体を引き直した結果**フォルダーでなければ**、
-/// 自分自身を親（＝自分の所在）へ move しようとする自己転送にせず、運ばずに一覧へ残す。
+/// The snapshot of the list can become stale. If, as a result of re-fetching the entity, **it is
+/// not a folder**, it is not turned into a self-transfer that tries to move itself to the parent
+/// (= its own location); it is not carried and is left on the list.
 ///
-/// 落ちる条件: そのまま通して自己転送を試みる（[`Descend::Flatten`] の「非ディレクトリは
-/// 素通し」を流用してしまう）。
+/// Fails when: it is passed through as is and a self-transfer is attempted (the "non-directory
+/// passes through" of [`Descend::Flatten`] is reused).
 #[test]
 fn lift_reports_a_stale_non_folder_instead_of_moving_it_onto_itself() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
     let fs_dyn: Arc<dyn FileSystem> = fs.clone();
-    // ディレクトリとしてマークしない = get_item はファイルを返す。
+    // Not marked as a directory = get_item returns a file.
     fs.set_read_data(PathBuf::from("C:\\p\\notdir"), b"x".to_vec());
 
     let (res, report) = run_job_report(move_job(
         vec![lifted_dir("C:\\p\\notdir", &fs_dyn)],
         &fs_dyn,
     ));
-    res.expect("他に運ぶものが無くてもジョブは成功するべき");
+    res.expect("the job should succeed even when there is nothing else to carry");
 
     assert!(
         moved(&fs).is_empty(),
-        "フォルダーでない項目を運んでしまっている: {:?}",
+        "an item that is not a folder is being carried: {:?}",
         moved(&fs)
     );
     assert_eq!(
@@ -1585,45 +1667,46 @@ fn lift_reports_a_stale_non_folder_instead_of_moving_it_onto_itself() {
     );
 }
 
-/// 器そのものの列挙に失敗したら、何も運ばず、後始末（器の削除）も試さない。
+/// If the enumeration of the container itself fails, nothing is carried and no cleanup (deleting
+/// the container) is attempted either.
 ///
-/// 落ちる条件: 列挙失敗をジョブごと落とす／後始末を試みてしまう。
+/// Fails when: the whole job is dropped on an enumeration failure / the cleanup is attempted.
 #[test]
 fn lift_leaves_a_container_whose_listing_failed() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
     let fs_dyn: Arc<dyn FileSystem> = fs.clone();
-    // ディレクトリとして在ることは `get_item` から分かるが、列挙先を登録しないので
-    // `list_directory` は `PathNotFound` で失敗する。
+    // That it exists as a directory is known from `get_item`, but the enumeration target is not
+    // registered, so `list_directory` fails with `PathNotFound`.
     fs.mark_as_dir(PathBuf::from("C:\\p\\sub"));
 
     let (res, report) = run_job_report(move_job(vec![lifted_dir("C:\\p\\sub", &fs_dyn)], &fs_dyn));
-    res.expect("列挙に失敗しても他に運ぶものが無ければジョブは成功するべき");
+    res.expect("the job should succeed if there is nothing else to carry even though the enumeration failed");
 
     assert!(moved(&fs).is_empty());
     assert!(
         removed(&fs).is_empty(),
-        "列挙に失敗した器は後始末の対象にしない: {:?}",
+        "a container whose enumeration failed is not made a cleanup target: {:?}",
         removed(&fs)
     );
     let (src, kind) = report
         .first()
-        .expect("一覧が空（列挙失敗が消えている）")
+        .expect("the list is empty (the enumeration failure has vanished)")
         .clone();
     assert_eq!(src, PathBuf::from("C:\\p\\sub"));
     assert!(
         matches!(kind, UnfinishedKind::Failed { .. }),
-        "列挙できなかった器は「運ぶつもりで運べなかった」: {kind:?}"
+        "a container that could not be enumerated is \"meant to be carried but could not be\": {kind:?}"
     );
 }
 
-// ---- 保持フィルターによる範囲指定（#2229） ----
+// ---- Range specification by a held filter (#2229) ----
 
-/// **本 Issue の中核。** `descend` の指示は無い普通のコピーでも、マスクが付いていれば
-/// フォルダーは必ず辿り、ファイルは一致したものだけへ絞って運ぶ。階層は維持する
-/// （集中複写と違って名前は畳まない）。
+/// **The core of this Issue.** Even in an ordinary copy with no `descend` instruction, if a mask
+/// is attached, folders are always followed and only the matching files are carried. The
+/// hierarchy is kept (unlike a flatten copy, names are not folded).
 ///
-/// 落ちる条件: マスクを無視して全部運ぶ／照合を外して一致しないファイルも運ぶ／階層を
-/// 畳んでしまう（名前へ折り込む）。
+/// Fails when: the mask is ignored and everything is carried / the matching is removed and
+/// non-matching files are carried too / the hierarchy is folded (worked into the name).
 #[test]
 fn masked_folder_keeps_hierarchy_with_matching_files_only() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -1639,7 +1722,7 @@ fn masked_folder_keeps_hierarchy_with_matching_files_only() {
         vec![masked_dir("C:\\proj\\a", "*.jpg", &fs_dyn)],
         &fs_dyn,
     ))
-    .expect("コピーは成功するべき");
+    .expect("the copy should succeed");
 
     let mut groups = copied(&fs);
     groups.sort_by(|a, b| a.1.cmp(&b.1));
@@ -1655,14 +1738,16 @@ fn masked_folder_keeps_hierarchy_with_matching_files_only() {
                 PathBuf::from("D:\\out\\a\\sub"),
             ),
         ],
-        "y.txt は運ばれず、階層はそのまま宛先へ再現される"
+        "y.txt is not carried, and the hierarchy is reproduced at the destination as is"
     );
 }
 
-/// 一致するファイルが 1 件も無いフォルダー（元から空、または一致ゼロの枝）は、宛先に
-/// 空の器を作らせない（項目ゼロ）。エラーにもしない。
+/// A folder with no matching file at all (originally empty, or a branch with zero matches) does
+/// not get an empty container created at the destination (zero items). It is not made an error
+/// either.
 ///
-/// 落ちる条件: 一致ゼロの枝でも器を作る／展開が `Err` を返す。
+/// Fails when: a container is created even for a branch with zero matches / the expansion returns
+/// `Err`.
 #[test]
 fn masked_folder_does_not_create_folders_without_matches() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -1675,20 +1760,22 @@ fn masked_folder_does_not_create_folders_without_matches() {
         vec![masked_dir("C:\\proj\\a", "*.jpg", &fs_dyn)],
         &fs_dyn,
     ));
-    res.expect("一致ゼロでもジョブは成功するべき");
+    res.expect("the job should succeed even with zero matches");
 
     assert!(
         copied(&fs).is_empty(),
-        "1 件も一致しないので何も転送しない: {:?}",
+        "nothing matches, so nothing is transferred: {:?}",
         copied(&fs)
     );
 }
 
-/// move の後始末（#2029）は、**実際にファイルを運び出したフォルダーだけ**を消す。元から
-/// 空だった枝や、一致ゼロで空のまま残った枝は消さない——利用者がマスクで意図的に除いた
-/// 場所を、たまたま空だったからと後始末で消してはいけない。
+/// The cleanup of a move (#2029) deletes **only the folders from which files were actually
+/// carried out**. A branch that was empty from the start, or one that remained empty with zero
+/// matches, is not deleted — a place the user deliberately excluded with the mask must not be
+/// deleted by the cleanup just because it happened to be empty.
 ///
-/// 落ちる条件: マスクなしの降下集約と同じく無条件に消す（`empty` / `other` まで消える）。
+/// Fails when: it deletes unconditionally, as a descent aggregation without a mask does (even
+/// `empty` / `other` are deleted).
 #[test]
 fn masked_move_removes_only_folders_it_emptied() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -1705,20 +1792,20 @@ fn masked_move_removes_only_folders_it_emptied() {
         vec![masked_dir("C:\\proj\\a", "*.jpg", &fs_dyn)],
         &fs_dyn,
     ))
-    .expect("移動は成功するべき");
+    .expect("the move should succeed");
 
     assert_eq!(
         removed(&fs),
         vec![PathBuf::from("C:\\proj\\a")],
-        "一致ファイルを運び出したフォルダーだけを消す（empty / other は残す）"
+        "only the folders from which matching files were carried out are deleted (empty / other are kept)"
     );
 }
 
-/// マスクで絞った子の配置は、通常の降下と同じ規約で出所の実位置を積む（#2033）。Undo が
-/// 戻す先はこの `origin`。
+/// The placement of children narrowed by the mask pushes the real position at the source, under
+/// the same convention as a normal descent (#2033). The place Undo restores to is this `origin`.
 ///
-/// 落ちる条件: 配置を積まない／`origin` を導けないことにする（別名コピーでない通常の
-/// マスク付き転送で Undo が丸ごと非可逆へ落ちる）。
+/// Fails when: the placement is not pushed / `origin` is made underivable (an ordinary masked
+/// transfer that is not an alias copy would have its whole Undo fall to irreversible).
 #[test]
 fn masked_placements_carry_origin_for_undo() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -1737,14 +1824,14 @@ fn masked_placements_carry_origin_for_undo() {
             vec!["a".to_string(), "sub".to_string()],
             "z.jpg".to_string()
         )),
-        "出所での居場所は実名の階層列"
+        "the position at the source is a sequence of real-name hierarchy levels"
     );
 }
 
-/// [`Descend::Flatten`]（集中複写 / 集中移動）にマスクを付けると、名前は畳んだままファイルを
-/// 絞る。
+/// When a mask is attached to [`Descend::Flatten`] (flatten copy / flatten move), the files are
+/// narrowed while the names stay folded.
 ///
-/// 落ちる条件: マスクを無視して `y.txt` も畳んで運ぶ。
+/// Fails when: the mask is ignored and `y.txt` is also folded and carried.
 #[test]
 fn flatten_with_mask_skips_non_matching() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -1755,7 +1842,7 @@ fn flatten_with_mask_skips_non_matching() {
         vec![masked_flatten_dir("C:\\proj\\a", "*.jpg", &fs_dyn)],
         &fs_dyn,
     ))
-    .expect("コピーは成功するべき");
+    .expect("the copy should succeed");
 
     assert_eq!(
         copied(&fs),
@@ -1763,15 +1850,15 @@ fn flatten_with_mask_skips_non_matching() {
             vec![PathBuf::from("C:\\proj\\a\\x.jpg")],
             PathBuf::from("D:\\out"),
         )],
-        "y.txt は畳まれず運ばれもしない"
+        "y.txt is neither folded nor carried"
     );
     assert_eq!(dest_names(&fs), vec![vec![Some("a_x.jpg".to_string())]]);
 }
 
-/// マスクがファイルそのものに付いていても絞らない——利用者が明示的に選んだ項目は、名前が
-/// マスクに一致しなくてもそのまま運ぶ。
+/// Even if the mask is attached to the file itself, it does not narrow — an item the user
+/// explicitly chose is carried as is even if its name does not match the mask.
 ///
-/// 落ちる条件: トップレベルのファイルにも照合をかけて落としてしまう。
+/// Fails when: the matching is applied to a top-level file too and it is dropped.
 #[test]
 fn mask_on_a_top_level_file_passes_it_through() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -1786,7 +1873,7 @@ fn mask_on_a_top_level_file_passes_it_through() {
     .remove(0)
     .with_subtree(Some(SubtreeFilter::Include("*.jpg".to_string())));
 
-    run_job(copy_job(vec![item], &fs_dyn)).expect("コピーは成功するべき");
+    run_job(copy_job(vec![item], &fs_dyn)).expect("the copy should succeed");
 
     assert_eq!(
         copied(&fs),
@@ -1794,14 +1881,14 @@ fn mask_on_a_top_level_file_passes_it_through() {
             vec![PathBuf::from("C:\\proj\\note.txt")],
             PathBuf::from("D:\\out"),
         )],
-        "マスクに一致しない名前でも、選んだファイルそのものは運ぶ"
+        "even a name that does not match the mask, the chosen file itself is carried"
     );
 }
 
-/// [`Descend::Lift`]（引き上げ）はマスクを無視する（#2229 M1）。直下の子は一致に関わらず
-/// 全部運ぶ。
+/// [`Descend::Lift`] (lift) ignores the mask (#2229 M1). The direct children are all carried
+/// regardless of matching.
 ///
-/// 落ちる条件: 引き上げでも一致しない子を落としてしまう。
+/// Fails when: non-matching children are dropped in a lift too.
 #[test]
 fn lift_ignores_mask() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -1817,7 +1904,7 @@ fn lift_ignores_mask() {
     .with_descend(Some(Descend::Lift))
     .with_subtree(Some(SubtreeFilter::Include("*.jpg".to_string())));
 
-    run_job(move_job(vec![item], &fs_dyn)).expect("移動は成功するべき");
+    run_job(move_job(vec![item], &fs_dyn)).expect("the move should succeed");
 
     assert_eq!(
         moved(&fs),
@@ -1828,14 +1915,16 @@ fn lift_ignores_mask() {
             ],
             PathBuf::from("D:\\out"),
         )],
-        "マスクに関わらず直下の子を全部運ぶ"
+        "all direct children are carried regardless of the mask"
     );
 }
 
-/// 別名コピー / 移動（トップの `dest_name` が別名）でも、マスクで絞った配下の宛先階層は
-/// **その別名**を土台にする——出所の実名 `a` ではなく、利用者が名指しした `b` の下に置く。
+/// Even in an alias copy / move (the top `dest_name` is an alias), the destination hierarchy of
+/// what is narrowed by the mask under it is based on **that alias** — it is placed under `b`,
+/// which the user named, not under the source's real name `a`.
 ///
-/// 落ちる条件: 宛先階層の頭に出所の実名を使ってしまう（利用者が指定した別名が反映されない）。
+/// Fails when: the source's real name is used at the head of the destination hierarchy (the alias
+/// the user specified is not reflected).
 #[test]
 fn masked_rel_dir_follows_the_renamed_top() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -1849,10 +1938,10 @@ fn masked_rel_dir_follows_the_renamed_top() {
     )
     .remove(0)
     .with_new_name("b")
-    .expect("`b` は生成可能な名前")
+    .expect("`b` is a name that can be generated")
     .with_subtree(Some(SubtreeFilter::Include("*.jpg".to_string())));
 
-    run_job(copy_job(vec![item], &fs_dyn)).expect("コピーは成功するべき");
+    run_job(copy_job(vec![item], &fs_dyn)).expect("the copy should succeed");
 
     assert_eq!(
         copied(&fs),
@@ -1860,86 +1949,88 @@ fn masked_rel_dir_follows_the_renamed_top() {
             vec![PathBuf::from("C:\\proj\\a\\x.jpg")],
             PathBuf::from("D:\\out\\b"),
         )],
-        "宛先の階層は別名 `b` の下に切られる"
+        "the destination hierarchy is cut under the alias `b`"
     );
 }
 
-/// マスク付き最上位フォルダー**自身**の列挙が失敗したら、一覧の行は接頭辞を持たない
-/// （起点そのものが降りられなかったので、まだ何のサブフォルダーも切っていない）。
+/// If the enumeration of the masked top-level folder **itself** fails, the row in the list has no
+/// prefix (the origin itself could not be descended, so no subfolder has been cut yet).
 ///
-/// 再試行（`retry_sources`）はこの行を `owner.rel_dir + item.rel_dir` にマスクを付けて
-/// 再投入し、`expand_masked` が改めて `[base]` を積む。ここで `[base]` を持たせると、
-/// 再試行のたびに宛先階層へ器の名前が二重に積まれる。
+/// A retry (`retry_sources`) resubmits this row as `owner.rel_dir + item.rel_dir` with the mask
+/// attached, and `expand_masked` pushes `[base]` again. If `[base]` were given here, the
+/// container's name would be pushed twice onto the destination hierarchy at every retry.
 ///
-/// 落ちる条件: 起点自身の列挙失敗でも `rel_dir` に `[base]` を積んでしまう。
+/// Fails when: `[base]` is pushed onto `rel_dir` even for an enumeration failure of the origin
+/// itself.
 #[test]
 fn masked_root_listing_failure_is_recorded_without_a_prefix() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
     let fs_dyn: Arc<dyn FileSystem> = fs.clone();
     fs.mark_as_dir(PathBuf::from("C:\\proj\\a"));
-    // 列挙だけを失敗させる（`get_item` は `mark_as_dir` で成功する）。
+    // Make only the enumeration fail (`get_item` succeeds via `mark_as_dir`).
     fs.set_error(PathBuf::from("C:\\proj\\a"), "boom".to_string());
 
     let (res, unfinished) = run_job_unfinished(copy_job(
         vec![masked_dir("C:\\proj\\a", "*.jpg", &fs_dyn)],
         &fs_dyn,
     ));
-    res.expect("他に運ぶものが無くてもジョブは成功するべき");
+    res.expect("the job should succeed even when there is nothing else to carry");
 
     let item = unfinished
         .first()
-        .expect("一覧が空（列挙失敗が消えている）");
+        .expect("the list is empty (the enumeration failure has vanished)");
     assert_eq!(item.src, PathBuf::from("C:\\proj\\a"));
     assert!(
         matches!(item.kind, UnfinishedKind::Failed { .. }),
-        "列挙できなかった起点は「運ぶつもりで運べなかった」: {:?}",
+        "an origin that could not be enumerated is \"meant to be carried but could not be\": {:?}",
         item.kind
     );
     assert_eq!(
         item.rel_dir,
         Vec::<String>::new(),
-        "起点自身の列挙失敗は接頭辞を持たない（再試行が二重に積むのを防ぐ）"
+        "an enumeration failure of the origin itself has no prefix (to prevent a retry from pushing twice)"
     );
 }
 
-/// マスク付き最上位フォルダーの配下の**サブフォルダー**の列挙が失敗したら、一覧の行は
-/// 「器の名前まで」を接頭辞に持つ（[`a_skipped_row_carries_the_folded_prefix_of_its_branch`]
-/// と同じ規約）。
+/// If the enumeration of a **subfolder** under the masked top-level folder fails, the row in the
+/// list has "up to the container's name" as its prefix (the same convention as
+/// [`a_skipped_row_carries_the_folded_prefix_of_its_branch`]).
 ///
-/// 落ちる条件: サブフォルダーの列挙失敗でも接頭辞を持たない（起点自身と同じ扱いにしてしまう）。
+/// Fails when: there is no prefix even for the enumeration failure of a subfolder (it is treated
+/// the same as the origin itself).
 #[test]
 fn masked_sub_listing_failure_is_recorded_under_the_top() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
     let fs_dyn: Arc<dyn FileSystem> = fs.clone();
     put_dir(&fs, "C:\\proj\\a", &[("sub", true)]);
-    // `sub` はディレクトリとして列挙結果に現れるが、その中身は登録しない
-    // （＝`list_directory` が `PathNotFound` で失敗する）。
+    // `sub` appears in the enumeration result as a directory, but its content is not registered
+    // (= `list_directory` fails with `PathNotFound`).
 
     let (res, unfinished) = run_job_unfinished(copy_job(
         vec![masked_dir("C:\\proj\\a", "*.jpg", &fs_dyn)],
         &fs_dyn,
     ));
-    res.expect("他に運ぶものが無くてもジョブは成功するべき");
+    res.expect("the job should succeed even when there is nothing else to carry");
 
     let item = unfinished
         .first()
-        .expect("一覧が空（列挙失敗が消えている）");
+        .expect("the list is empty (the enumeration failure has vanished)");
     assert_eq!(item.src, PathBuf::from("C:\\proj\\a\\sub"));
     assert!(
         matches!(item.kind, UnfinishedKind::Failed { .. }),
-        "列挙できなかったサブフォルダーは「運ぶつもりで運べなかった」: {:?}",
+        "a subfolder that could not be enumerated is \"meant to be carried but could not be\": {:?}",
         item.kind
     );
     assert_eq!(
         item.rel_dir,
         vec!["a".to_string()],
-        "サブフォルダーの列挙失敗は器の名前を接頭辞に持つ"
+        "an enumeration failure of a subfolder has the container's name as its prefix"
     );
 }
 
-// ---- 条件付き削除の走査（#2240） ----
+// ---- Scan for conditional deletion (#2240) ----
 
-/// `collect_masked_files` を直接呼ぶ（進捗は捨て、キャンセル無し）。
+/// Calls `collect_masked_files` directly (progress is discarded, no cancellation).
 fn collect_masked(
     items: Vec<TransferSource>,
 ) -> (Result<Vec<TransferSource>, AppError>, Vec<UnfinishedItem>) {
@@ -1955,10 +2046,11 @@ fn collect_masked(
     (res, unfinished)
 }
 
-/// マスク付きフォルダーは一致ファイルへ展開され、フォルダー自身と不一致ファイルは結果に
-/// 残らない。マスクの無い直接選択のファイルはそのまま通る。
+/// A masked folder is expanded into the matching files, and the folder itself and the non-matching
+/// files do not remain in the result. A directly selected file without a mask passes through as
+/// is.
 ///
-/// 落ちる条件: 不一致ファイルかフォルダー自身が結果へ混ざる。
+/// Fails when: a non-matching file or the folder itself gets mixed into the result.
 #[test]
 fn collect_masked_files_returns_only_matching_files_and_no_folders() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -1990,10 +2082,10 @@ fn collect_masked_files_returns_only_matching_files_and_no_folders() {
 
     let (res, unfinished) =
         collect_masked(vec![masked_dir("C:\\proj\\top", "*.log", &fs_dyn), direct]);
-    let files = res.expect("走査は成功するべき");
+    let files = res.expect("the scan should succeed");
     assert!(
         unfinished.is_empty(),
-        "列挙は全て成功するはず: {unfinished:?}"
+        "all enumerations should succeed: {unfinished:?}"
     );
 
     let mut names: Vec<String> = files.iter().map(|f| f.name.clone()).collect();
@@ -2005,52 +2097,55 @@ fn collect_masked_files_returns_only_matching_files_and_no_folders() {
             "c.log".to_string(),
             "direct.log".to_string()
         ],
-        "一致したファイルと直接選択のファイルだけが残ること（フォルダー・不一致は含まない）"
+        "only the matching files and the directly selected files must remain (folders and non-matching ones are not included)"
     );
 
     let c_log = files
         .iter()
         .find(|f| f.name == "c.log")
-        .expect("sub 配下の一致ファイルが結果に無い");
+        .expect("the matching file under sub is not in the result");
     assert_eq!(
         c_log.rel_dir,
         vec!["top".to_string(), "sub".to_string()],
-        "rel_dir は item.rel_dir + [base] + sub_dirs"
+        "rel_dir is item.rel_dir + [base] + sub_dirs"
     );
 }
 
-/// 配下の列挙に失敗したフォルダーは `unfinished` に載り、他の一致ファイルは返る。
+/// A folder under it whose enumeration failed is put in `unfinished`, and the other matching files
+/// are returned.
 ///
-/// 落ちる条件: 列挙失敗を握り潰す／失敗で走査全体を諦める。
+/// Fails when: the enumeration failure is swallowed / the whole scan is given up on a failure.
 #[test]
 fn collect_masked_files_counts_unreadable_folders() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
     let fs_dyn: Arc<dyn FileSystem> = fs.clone();
     put_dir(&fs, "C:\\proj\\top", &[("a.log", false), ("broken", true)]);
-    // `broken` はディレクトリとして列挙結果に現れるが、その中身は登録しない
-    // （＝`list_directory` が `PathNotFound` で失敗する）。
+    // `broken` appears in the enumeration result as a directory, but its content is not
+    // registered (= `list_directory` fails with `PathNotFound`).
 
     let (res, unfinished) = collect_masked(vec![masked_dir("C:\\proj\\top", "*.log", &fs_dyn)]);
-    let files = res.expect("走査は成功するべき（列挙失敗は握り潰さず記録する）");
+    let files =
+        res.expect("the scan should succeed (an enumeration failure is recorded, not swallowed)");
 
     assert_eq!(
         files.iter().map(|f| f.name.clone()).collect::<Vec<_>>(),
         vec!["a.log".to_string()],
-        "読めた一致ファイルは返る"
+        "the matching file that could be read is returned"
     );
     assert_eq!(
         unfinished.len(),
         1,
-        "列挙できなかったフォルダーが記録される: {unfinished:?}"
+        "the folder that could not be enumerated is recorded: {unfinished:?}"
     );
     assert_eq!(unfinished[0].src, PathBuf::from("C:\\proj\\top\\broken"));
 }
 
-/// 起点（選んだフォルダー）がジャンクション / シンボリックリンクなら、削除の走査は降りずに
-/// `unfinished` へ Skipped で載せる——転送は起点のリンクへ 1 回だけ降りるが、削除でそれを
-/// するとリンク先の実ファイルがごみ箱へ行く（通常の削除はリンク自体しか消さない）。
+/// If the origin (the chosen folder) is a junction / symbolic link, the deletion scan does not
+/// descend and puts it in `unfinished` as Skipped — a transfer descends into the origin's link
+/// only once, but doing that for a deletion would send the real files at the link target to the
+/// Recycle Bin (a normal deletion deletes only the link itself).
 ///
-/// 落ちる条件: 起点の reparse point 判定を見ずに展開する。
+/// Fails when: the expansion is done without looking at the origin's reparse point judgment.
 #[test]
 fn collect_masked_files_does_not_descend_into_a_reparse_origin() {
     let fs = Arc::new(MockFileSystem::new(vec![]).item_attributes(REPARSE));
@@ -2058,18 +2153,18 @@ fn collect_masked_files_does_not_descend_into_a_reparse_origin() {
     put_dir(&fs, "C:\\proj\\link", &[("x.log", false)]);
 
     let (res, unfinished) = collect_masked(vec![masked_dir("C:\\proj\\link", "*.log", &fs_dyn)]);
-    let files = res.expect("走査は成功するべき");
+    let files = res.expect("the scan should succeed");
 
     assert!(
         files.is_empty(),
-        "リンク先のファイルを対象にしない: {files:?}"
+        "the files at the link target are not made targets: {files:?}"
     );
     assert_eq!(unfinished.len(), 1, "{unfinished:?}");
     assert_eq!(unfinished[0].src, PathBuf::from("C:\\proj\\link"));
     assert!(matches!(unfinished[0].kind, UnfinishedKind::Skipped));
 }
 
-/// `FilteredDeleteScanJob::execute` を最小の `JobContext` で回す。
+/// Runs `FilteredDeleteScanJob::execute` with a minimal `JobContext`.
 fn run_filtered_delete_scan(job: &FilteredDeleteScanJob, cancelled: bool) -> Result<(), AppError> {
     let cancel = AtomicBool::new(cancelled);
     let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
@@ -2085,11 +2180,11 @@ fn run_filtered_delete_scan(job: &FilteredDeleteScanJob, cancelled: bool) -> Res
     job.execute(&ctx)
 }
 
-/// キャンセル済みトークンで走らせると `Err(OperationCancelled)` を返し、`collected` は
-/// 既定値のまま書かれない。
+/// Run with an already-canceled token, it returns `Err(OperationCancelled)`, and `collected` is
+/// not written and stays at the default.
 ///
-/// 落ちる条件: キャンセルでも `collected` へ部分結果を書いてしまう
-/// （確認ダイアログが未走査の枝を見落としたまま件数を見せることになる）。
+/// Fails when: a partial result is written to `collected` even on cancellation (the confirmation
+/// dialog would show a count while overlooking the branches not yet scanned).
 #[test]
 fn filtered_delete_scan_job_writes_nothing_when_cancelled() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -2105,20 +2200,20 @@ fn filtered_delete_scan_job_writes_nothing_when_cancelled() {
     let res = run_filtered_delete_scan(&job, true);
     assert!(
         matches!(res, Err(AppError::OperationCancelled)),
-        "中断として返る: {res:?}"
+        "it returns as aborted: {res:?}"
     );
     let scan = collected.lock().unwrap();
     assert!(
         scan.files.is_empty(),
-        "キャンセル時は結果を書かない: {:?}",
+        "no result is written on cancellation: {:?}",
         scan.files
     );
     assert_eq!(scan.unfinished_count, 0);
 }
 
-/// 成功時は `collected` にファイル列と `unfinished_count` が書かれる。
+/// On success, the file list and `unfinished_count` are written to `collected`.
 ///
-/// 落ちる条件: 成功しても `collected` を更新しない／件数が食い違う。
+/// Fails when: `collected` is not updated even on success / the counts disagree.
 #[test]
 fn filtered_delete_scan_job_records_files_and_unfinished_count() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -2131,7 +2226,7 @@ fn filtered_delete_scan_job_records_files_and_unfinished_count() {
         collected: collected.clone(),
     };
 
-    run_filtered_delete_scan(&job, false).expect("走査は成功するべき");
+    run_filtered_delete_scan(&job, false).expect("the scan should succeed");
 
     let scan = collected.lock().unwrap();
     assert_eq!(
@@ -2140,28 +2235,29 @@ fn filtered_delete_scan_job_records_files_and_unfinished_count() {
             .map(|f| f.name.clone())
             .collect::<Vec<_>>(),
         vec!["a.log".to_string()],
-        "一致ファイルが書き込まれる"
+        "the matching files are written"
     );
     assert_eq!(
         scan.unfinished_count, 1,
-        "列挙できなかったフォルダーの件数が書き込まれる"
+        "the number of folders that could not be enumerated is written"
     );
 }
 
-// ---- 除外パターン（#1406） ----
+// ---- Exclusion patterns (#1406) ----
 
-/// 除外パターン付きのフォルダー 1 件（`descend` は付けない。普通のコピー / 移動の形）。
+/// One folder with an exclusion pattern (no `descend` attached. The form of an ordinary copy /
+/// move).
 fn excluded_dir(path: &str, patterns: &str, fs: &Arc<dyn FileSystem>) -> TransferSource {
     let name = leaf(path);
     let patterns = crate::domain::exclude_patterns::ExcludePatterns::parse(patterns)
-        .expect("読めるパターン")
-        .expect("空でないパターン");
+        .expect("a readable pattern")
+        .expect("a non-empty pattern");
     TransferSource::all_from(vec![PathBuf::from(path)], vec![name], fs)
         .remove(0)
         .with_subtree(Some(SubtreeFilter::Exclude(patterns)))
 }
 
-/// 宛先に作ったフォルダー（`(親, 名前)`）。
+/// The folders created at the destination (`(parent, name)`).
 fn created_dirs(fs: &MockFileSystem) -> Vec<(PathBuf, String)> {
     fs.calls
         .lock()
@@ -2174,14 +2270,15 @@ fn created_dirs(fs: &MockFileSystem) -> Vec<(PathBuf, String)> {
         .collect()
 }
 
-/// 運んだ出所パスを平らに並べる（呼び出しの区切りは見ない）。
+/// Lines up the source paths that were carried flat (the boundaries between calls are not looked
+/// at).
 fn copied_srcs(fs: &MockFileSystem) -> Vec<PathBuf> {
     let mut srcs: Vec<PathBuf> = copied(fs).into_iter().flat_map(|(s, _)| s).collect();
     srcs.sort();
     srcs
 }
 
-/// 典型形: `src/{a.txt, b.tmp, empty/, node_modules/x.js, sub/c.tmp, keep/d.txt}`。
+/// Typical form: `src/{a.txt, b.tmp, empty/, node_modules/x.js, sub/c.tmp, keep/d.txt}`.
 fn put_typical_tree(fs: &MockFileSystem) {
     put_dir(
         fs,
@@ -2201,10 +2298,10 @@ fn put_typical_tree(fs: &MockFileSystem) {
     put_dir(fs, "C:\\p\\src\\keep", &[("d.txt", false)]);
 }
 
-/// 除外に当たるフォルダーへは降りない（列挙すらしない）。
+/// It does not descend into a folder that matches an exclusion (it does not even enumerate it).
 ///
-/// 落ちる条件: 除外フォルダーも辿ってから中身を捨てる形（`node_modules` の巨大な木を
-/// 丸ごと列挙する）。
+/// Fails when: excluded folders are also followed and their content is discarded afterwards
+/// (enumerating the whole huge tree of `node_modules`).
 #[test]
 fn excluded_dir_is_not_descended() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -2215,11 +2312,11 @@ fn excluded_dir_is_not_descended() {
         vec![excluded_dir("C:\\p\\src", "*.tmp;node_modules/", &fs_dyn)],
         &fs_dyn,
     ))
-    .expect("ジョブは成功するべき");
+    .expect("the job should succeed");
 
     assert!(
         !listed(&fs).contains(&PathBuf::from("C:\\p\\src\\node_modules")),
-        "除外フォルダーを列挙した: {:?}",
+        "an excluded folder was enumerated: {:?}",
         listed(&fs)
     );
     let srcs = copied_srcs(&fs);
@@ -2230,14 +2327,16 @@ fn excluded_dir_is_not_descended() {
     ] {
         assert!(
             !srcs.contains(&PathBuf::from(gone)),
-            "{gone} は除外されるべき: {srcs:?}"
+            "{gone} should be excluded: {srcs:?}"
         );
     }
 }
 
-/// 除外に当たるものを含まない枝はフォルダーのまま 1 項目で運ぶ（空のフォルダーも残る）。
+/// A branch that contains nothing matching an exclusion is carried as one item, still as a folder
+/// (an empty folder remains too).
 ///
-/// 落ちる条件: 全部ファイルへ分解する（`keep` が `keep\d.txt` に、空の `empty` が消える）。
+/// Fails when: everything is broken down into files (`keep` becomes `keep\d.txt`, and the empty
+/// `empty` vanishes).
 #[test]
 fn untainted_subtree_stays_one_item() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -2248,7 +2347,7 @@ fn untainted_subtree_stays_one_item() {
         vec![excluded_dir("C:\\p\\src", "*.tmp;node_modules/", &fs_dyn)],
         &fs_dyn,
     ))
-    .expect("ジョブは成功するべき");
+    .expect("the job should succeed");
 
     assert_eq!(
         copied_srcs(&fs),
@@ -2257,17 +2356,20 @@ fn untainted_subtree_stays_one_item() {
             PathBuf::from("C:\\p\\src\\empty"),
             PathBuf::from("C:\\p\\src\\keep"),
         ],
-        "汚れていない枝はフォルダー 1 項目、汚れた `sub` は除外物しか持たない"
+        "a branch that is not tainted is one folder item, and the tainted `sub` has only excluded things"
     );
-    // 起点の直下の項目は宛先 `D:\out\src` へ（階層を保つ）。
+    // The items directly under the origin go to the destination `D:\out\src` (the hierarchy is
+    // kept).
     for (_, dest) in copied(&fs) {
         assert_eq!(dest, PathBuf::from("D:\\out\\src"));
     }
 }
 
-/// 中身が全部除外されたフォルダーも、宛先には空で作る（「除外分だけ欠けた複製」）。
+/// A folder whose content was entirely excluded is also created empty at the destination ("a
+/// copy lacking only the excluded part").
 ///
-/// 落ちる条件: 運ぶ項目の無いフォルダーは器ごと消える（`ensure_dirs` を作らない）。
+/// Fails when: a folder with no items to carry vanishes together with its container (no
+/// `ensure_dirs` is made).
 #[test]
 fn emptied_dir_is_ensured() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -2278,22 +2380,24 @@ fn emptied_dir_is_ensured() {
         vec![excluded_dir("C:\\p\\src", "*.tmp;node_modules/", &fs_dyn)],
         &fs_dyn,
     ))
-    .expect("ジョブは成功するべき");
+    .expect("the job should succeed");
 
     let created = created_dirs(&fs);
     assert!(
         created.contains(&(PathBuf::from("D:\\out\\src"), "sub".to_string())),
-        "中身が全部除外された `sub` を宛先に作るべき: {created:?}"
+        "`sub`, whose content was entirely excluded, should be created at the destination: {created:?}"
     );
     assert!(
         !created.iter().any(|(_, name)| name == "node_modules"),
-        "除外したフォルダーは作らない: {created:?}"
+        "an excluded folder is not created: {created:?}"
     );
 }
 
-/// 除外が 1 件も当たらなければ、起点は絞り込みなしのフォルダー 1 項目のまま（従来の転送と同じ形）。
+/// If no exclusion matches at all, the origin stays as one folder item without narrowing (the
+/// same form as a conventional transfer).
 ///
-/// 落ちる条件: 当たらなくても分解する／絞り込みを付けたまま流して二度展開する。
+/// Fails when: it is broken down even if nothing matches / it is passed along with the narrowing
+/// still attached and expanded twice.
 #[test]
 fn nothing_excluded_keeps_the_folder_whole() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -2305,18 +2409,23 @@ fn nothing_excluded_keeps_the_folder_whole() {
         vec![excluded_dir("C:\\p\\src", "*.tmp", &fs_dyn)],
         &fs_dyn,
     ))
-    .expect("ジョブは成功するべき");
+    .expect("the job should succeed");
 
     assert_eq!(
         copied(&fs),
         vec![(vec![PathBuf::from("C:\\p\\src")], PathBuf::from("D:\\out"))]
     );
-    assert!(created_dirs(&fs).is_empty(), "器を別に作らない");
+    assert!(
+        created_dirs(&fs).is_empty(),
+        "no container is created separately"
+    );
 }
 
-/// 移動は除外物を出所に残し、後始末（#2029）で出所フォルダーを消しに行かない。
+/// A move leaves the excluded things at the source, and the cleanup (#2029) does not go and
+/// delete the source folders.
 ///
-/// 落ちる条件: 降りたフォルダーを `opened` へ積む（除外物ごと消す試みが走る）。
+/// Fails when: the folders descended into are pushed onto `opened` (an attempt to delete them
+/// together with the excluded things runs).
 #[test]
 fn excluded_move_pushes_no_opened() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -2327,7 +2436,7 @@ fn excluded_move_pushes_no_opened() {
         vec![excluded_dir("C:\\p\\src", "*.tmp;node_modules/", &fs_dyn)],
         &fs_dyn,
     ))
-    .expect("ジョブは成功するべき");
+    .expect("the job should succeed");
 
     let mut srcs: Vec<PathBuf> = moved(&fs).into_iter().flat_map(|(s, _)| s).collect();
     srcs.sort();
@@ -2341,14 +2450,16 @@ fn excluded_move_pushes_no_opened() {
     );
     assert!(
         removed(&fs).is_empty(),
-        "後始末を呼ばない: {:?}",
+        "the cleanup is not called: {:?}",
         removed(&fs)
     );
 }
 
-/// 運んだ項目（ファイルもフォルダーのままの枝も）には出所での居場所が積まれる（Undo 用）。
+/// For the items carried (both files and branches carried still as folders), the position at the
+/// source is pushed (for Undo).
 ///
-/// 落ちる条件: フォルダーのまま運んだ枝の配置が欠ける（移動の Undo が非可逆へ倒れる）。
+/// Fails when: the placement of a branch carried still as a folder is missing (the Undo of a move
+/// tips over to irreversible).
 #[test]
 fn excluded_placements_cover_dir_items() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -2375,34 +2486,38 @@ fn excluded_placements_cover_dir_items() {
     );
 }
 
-/// 列挙に失敗した枝は運ばず一覧へ載せる（中を読めないので除外を保証できない）。
+/// A branch whose enumeration failed is not carried and is put on the list (its inside cannot be
+/// read, so the exclusion cannot be guaranteed).
 ///
-/// 落ちる条件: 読めなかった枝をフォルダーのまま運ぶ（除外物を素通しで運びうる）。
+/// Fails when: a branch that could not be read is carried still as a folder (excluded things
+/// could be carried through).
 #[test]
 fn excluded_listing_failure_is_reported_not_carried() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
     let fs_dyn: Arc<dyn FileSystem> = fs.clone();
-    // `locked` は一覧に現れるが中身を登録しない（＝`list_directory` が失敗する）。
+    // `locked` appears in the listing but its content is not registered (= `list_directory`
+    // fails).
     put_dir(&fs, "C:\\p\\src", &[("a.txt", false), ("locked", true)]);
 
     let (res, unfinished) = run_job_unfinished(copy_job(
         vec![excluded_dir("C:\\p\\src", "*.tmp", &fs_dyn)],
         &fs_dyn,
     ));
-    res.expect("ジョブは成功するべき");
+    res.expect("the job should succeed");
 
     assert_eq!(copied_srcs(&fs), vec![PathBuf::from("C:\\p\\src\\a.txt")]);
     let row = unfinished
         .iter()
         .find(|u| u.src == Path::new("C:\\p\\src\\locked"))
-        .expect("読めなかった枝は一覧に載る");
+        .expect("a branch that could not be read is put on the list");
     assert_eq!(row.rel_dir, vec!["src".to_string()]);
 }
 
-// ---- 中身を透過的に読める reparse tag（重複除去など。#2402） ----
+// ---- Reparse tags whose content can be read transparently (deduplication, etc.; #2402) ----
 
-/// `dir` の直下にファイルだけを `(名前, reparse tag)` で仕込む。属性は `REPARSE | ARCHIVE`
-/// （tag は合成なので、運ばれることはモックで確かめる——実 FS で読むと 1920 で失敗する）。
+/// Sets up only files directly under `dir` as `(name, reparse tag)`. The attributes are
+/// `REPARSE | ARCHIVE` (the tag is synthesized, so that it is carried is confirmed with the mock
+/// — reading it on a real FS fails with 1920).
 fn put_dir_tagged_files(mock: &MockFileSystem, dir: &str, files: &[(&str, u32)]) {
     let dir = PathBuf::from(dir);
     mock.mark_as_dir(dir.clone());
@@ -2428,10 +2543,12 @@ fn put_dir_tagged_files(mock: &MockFileSystem, dir: &str, files: &[(&str, u32)])
 const DEDUP_TAG: u32 = 0x8000_0013;
 const AF_UNIX_TAG: u32 = 0x8000_0023;
 
-/// 降下集約（集中複写）の展開は、重複除去の子を運ぶ項目に入れ、未完了に載せない。読めない
-/// tag（AF_UNIX）の子は今までどおり Skipped として載せる。
+/// The expansion of a descent aggregation (flatten copy) puts deduplicated children among the
+/// items to carry and does not put them in unfinished. A child with an unreadable tag (AF_UNIX) is
+/// put on as Skipped, as before.
 ///
-/// 落ちる条件: 降下集約の子の判定を `is_reparse_point()` に戻す。
+/// Fails when: the judgment of the children of the descent aggregation is reverted to
+/// `is_reparse_point()`.
 #[test]
 fn the_flatten_descent_carries_a_dedup_child() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -2446,7 +2563,7 @@ fn the_flatten_descent_carries_a_dedup_child() {
         vec![marked_dir("C:\\proj\\img", "", &fs_dyn)],
         &fs_dyn,
     ));
-    res.expect("コピーは成功するべき");
+    res.expect("the copy should succeed");
 
     let mut srcs: Vec<PathBuf> = copied(&fs).into_iter().flat_map(|(s, _)| s).collect();
     srcs.sort();
@@ -2457,13 +2574,15 @@ fn the_flatten_descent_carries_a_dedup_child() {
             PathBuf::from("C:\\proj\\img\\sock"),
             UnfinishedKind::Skipped
         )],
-        "未完了に載るのは読めない tag の子だけ"
+        "only the child with an unreadable tag goes into unfinished"
     );
 }
 
-/// 保持フィルターの展開も、重複除去の子を運ぶ項目に入れ、未完了に載せない。
+/// The expansion of a held filter also puts deduplicated children among the items to carry and
+/// does not put them in unfinished.
 ///
-/// 落ちる条件: 保持フィルター展開の子の判定を `is_reparse_point()` に戻す。
+/// Fails when: the judgment of the children of the held filter expansion is reverted to
+/// `is_reparse_point()`.
 #[test]
 fn the_masked_expansion_carries_a_dedup_child() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -2478,7 +2597,7 @@ fn the_masked_expansion_carries_a_dedup_child() {
         vec![masked_dir("C:\\proj\\a", "*.bin", &fs_dyn)],
         &fs_dyn,
     ));
-    res.expect("コピーは成功するべき");
+    res.expect("the copy should succeed");
 
     let mut srcs: Vec<PathBuf> = copied(&fs).into_iter().flat_map(|(s, _)| s).collect();
     srcs.sort();
@@ -2489,13 +2608,13 @@ fn the_masked_expansion_carries_a_dedup_child() {
             PathBuf::from("C:\\proj\\a\\sock.bin"),
             UnfinishedKind::Skipped
         )],
-        "未完了に載るのは読めない tag の子だけ"
+        "only the child with an unreadable tag goes into unfinished"
     );
 }
 
-// ---- マスクのメタデータ条件（#2577） ----
+// ---- Metadata conditions of a mask (#2577) ----
 
-/// パス → 幅の表を引くリゾルバ（表に無いパスは値なし）。
+/// A resolver that looks up a path → width table (a path not in the table has no value).
 struct WidthResolver(Vec<(PathBuf, u32)>);
 
 impl crate::application::roles_updater::RoleResolver for WidthResolver {
@@ -2518,8 +2637,9 @@ fn widths(table: &[(&str, u32)]) -> WidthResolver {
     WidthResolver(table.iter().map(|(p, w)| (PathBuf::from(p), *w)).collect())
 }
 
-/// `expand_descended` を偽のリゾルバで直接呼ぶ（進捗は捨て、キャンセル無し）。展開後の項目の出所パス
-/// （ソート済み）と `unfinished` を返す。
+/// Calls `expand_descended` directly with a fake resolver (progress is discarded, no
+/// cancellation). Returns the source paths of the items after expansion (sorted) and
+/// `unfinished`.
 fn expand_with(
     items: Vec<TransferSource>,
     resolver: &dyn crate::application::roles_updater::RoleResolver,
@@ -2533,15 +2653,17 @@ fn expand_with(
         &mut unfinished,
         resolver,
     )
-    .expect("展開は成功するべき");
+    .expect("the expansion should succeed");
     let mut paths: Vec<PathBuf> = expansion.items.iter().map(|i| i.path.clone()).collect();
     paths.sort();
     (paths, unfinished.into_parts().0)
 }
 
-/// メタデータ条件のマスク付きフォルダーは、値を読んで一致したファイルだけに展開される。
+/// A folder with a mask that has a metadata condition is expanded into only the files that match
+/// after reading the values.
 ///
-/// 落ちる条件: メタデータ条件を落とす（全 jpg を運ぶ）、または値なしを一致扱いにする。
+/// Fails when: the metadata condition is dropped (every jpg is carried), or a missing value is
+/// treated as a match.
 #[test]
 fn masked_expansion_evaluates_metadata() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -2570,13 +2692,14 @@ fn masked_expansion_evaluates_metadata() {
     assert_eq!(paths, vec![PathBuf::from("C:\\proj\\pics\\big.jpg")]);
     assert!(
         unfinished.is_empty(),
-        "不一致は黙って飛ばす: {unfinished:?}"
+        "a non-match is skipped silently: {unfinished:?}"
     );
 }
 
-/// 集中複写 / 集中移動（`Descend::Flatten`）＋マスクの経路でも同じ判定をする。
+/// The same judgment is made on the route of flatten copy / flatten move (`Descend::Flatten`) +
+/// mask.
 ///
-/// 落ちる条件: Flatten 腕のマスクだけメタデータ条件を落とす。
+/// Fails when: only the mask of the Flatten arm drops the metadata condition.
 #[test]
 fn masked_flatten_evaluates_metadata() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -2612,10 +2735,11 @@ fn masked_flatten_evaluates_metadata() {
     assert!(unfinished.is_empty(), "{unfinished:?}");
 }
 
-/// マスク付きの**ファイル**項目（条件付き操作がジョブへ委ねた形）は、メタデータ条件を
-/// 評価する。不一致なら展開結果から消え、`unfinished` にも載らない。一致なら残る。
+/// A masked **file** item (the form that a conditional operation delegated to the job) has its
+/// metadata condition evaluated. If it does not match, it disappears from the expansion result and
+/// is not put in `unfinished` either. If it matches, it remains.
 ///
-/// 落ちる条件: ファイル項目を無条件に通す（不一致が残る）、または一致を落とす。
+/// Fails when: file items are passed unconditionally (non-matches remain), or matches are dropped.
 #[test]
 fn a_top_level_file_with_a_metadata_mask_is_evaluated() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -2640,10 +2764,13 @@ fn a_top_level_file_with_a_metadata_mask_is_evaluated() {
     );
 
     assert_eq!(paths, vec![PathBuf::from("C:\\proj\\big.jpg")]);
-    assert!(unfinished.is_empty(), "黙って運ばない: {unfinished:?}");
+    assert!(
+        unfinished.is_empty(),
+        "nothing is carried silently: {unfinished:?}"
+    );
 }
 
-/// 読むたびに呼び出しを数え、最初の 1 回で中断を立てるリゾルバ。
+/// A resolver that counts calls each time it reads, and raises the abort at the first one.
 struct CancellingResolver<'a> {
     cancel: &'a AtomicBool,
     calls: std::sync::atomic::AtomicUsize,
@@ -2663,10 +2790,12 @@ impl crate::application::roles_updater::RoleResolver for CancellingResolver<'_> 
     }
 }
 
-/// 直接選んだファイルのメタデータ読み取り（#2577）の合間にも中断を見る。1 件目の読み取り中に
-/// 中断されたら、2 件目を読まずに `OperationCancelled` で抜ける。
+/// The abort is also looked at between the metadata reads (#2577) of directly selected files. If
+/// it is aborted during the read of the first, it exits with `OperationCancelled` without reading
+/// the second.
 ///
-/// 落ちる条件: 項目ループで中断を見ない（選んだ全ファイルを読み終えるまで止まらない）。
+/// Fails when: the abort is not looked at in the item loop (it does not stop until all the chosen
+/// files have been read).
 #[test]
 fn reading_top_level_files_stops_at_cancellation() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -2702,11 +2831,12 @@ fn reading_top_level_files_stops_at_cancellation() {
     assert_eq!(
         resolver.calls.load(std::sync::atomic::Ordering::Relaxed),
         1,
-        "中断後に 2 件目を読まない"
+        "the second is not read after the abort"
     );
 }
 
-/// ジョブを実行し、ジョブが書いた報告をそのまま返す（`run_job_watching` は `unfinished` しか返さない）。
+/// Runs a job and returns the report the job wrote as is (`run_job_watching` returns only
+/// `unfinished`).
 fn run_job_full(
     job: &dyn FileJob,
 ) -> (
@@ -2729,10 +2859,11 @@ fn run_job_full(
     (res, report)
 }
 
-/// 包含マスク付きの転送が 1 件も運ばずに終わったら、報告に `nothing_matched` が立つ（#2577）。
-/// 一致があれば立たない。copy と move の両方で見る。
+/// If a transfer with an inclusion mask ends without carrying anything, `nothing_matched` is set
+/// in the report (#2577). If there is a match, it is not set. Both copy and move are checked.
 ///
-/// 落ちる条件: 0 件を報告しない（承認した転送が黙って何もせず終わる）、または一致があるのに立てる。
+/// Fails when: 0 items are not reported (an approved transfer ends silently doing nothing), or it
+/// is set although there is a match.
 #[test]
 fn a_masked_transfer_that_matches_nothing_reports_it() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -2750,10 +2881,10 @@ fn a_masked_transfer_that_matches_nothing_reports_it() {
         };
         let (res, report) =
             run_job_full(job(vec![masked_dir("C:\\proj\\a", "*.jpg", &fs_dyn)]).as_ref());
-        res.expect("一致ゼロでもジョブは成功するべき");
-        let report = report.expect("報告は常に書かれる");
+        res.expect("the job should succeed even with zero matches");
+        let report = report.expect("a report is always written");
         assert!(report.nothing_matched, "is_move={is_move}");
-        assert!(report.has_anything(), "UI まで届く");
+        assert!(report.has_anything(), "it reaches the UI");
 
         let (_, report) =
             run_job_full(job(vec![masked_dir("C:\\proj\\b", "*.jpg", &fs_dyn)]).as_ref());
@@ -2761,11 +2892,12 @@ fn a_masked_transfer_that_matches_nothing_reports_it() {
     }
 }
 
-/// 展開が長引いたときだけ「収集中」（`ByteProgressScope::Collecting`）の進捗が届く（#2577）。
-/// 一瞬で終わる展開では送らない（上書き確認より前に進捗ダイアログを割り込ませない）。
+/// The "collecting" progress (`ByteProgressScope::Collecting`) arrives only when the expansion
+/// drags on (#2577). It is not sent for an expansion that finishes instantly (so the progress
+/// dialog does not cut in before the overwrite confirmation).
 ///
-/// 落ちる条件: 長引いても送らない（処理件数 0 のままダイアログが出ず、キャンセルできない）、
-/// または速い展開でも送る。
+/// Fails when: it is not sent even when it drags on (the dialog does not appear with the
+/// processed count at 0, and it cannot be canceled), or it is sent even for a fast expansion.
 #[test]
 fn a_slow_expansion_reports_collecting_progress() {
     struct SlowResolver;
@@ -2797,7 +2929,7 @@ fn a_slow_expansion_reports_collecting_progress() {
             &mut unfinished,
             resolver,
         )
-        .expect("展開は成功するべき");
+        .expect("the expansion should succeed");
         seen.into_inner()
             .unwrap()
             .into_iter()
@@ -2805,20 +2937,24 @@ fn a_slow_expansion_reports_collecting_progress() {
             .count()
     };
 
-    // 3 件 × 300ms：2 件目を調べる時点で 0.5 秒を過ぎている。一致は 0 件のまま（値なし）なので、
-    // 一致件数ではなく時間で知らせていることも同時に見ている。速い展開で送らないことは
-    // 壁時計に頼らない `the_collect_ticker_waits_and_throttles` が見る。
+    // 3 items × 300ms: by the time the 2nd is examined, 0.5 seconds have passed. The matches stay
+    // at 0 (no value), so this also checks at the same time that the notification is by time and
+    // not by the number of matches. That nothing is sent for a fast expansion is checked by
+    // `the_collect_ticker_waits_and_throttles`, which does not rely on the wall clock.
     assert!(
         collect(&SlowResolver) >= 1,
-        "長引いた展開は収集中を知らせる"
+        "an expansion that dragged on reports collecting"
     );
 }
 
-/// 「収集中」の間引き（#2577）。開始から 0.5 秒未満は送らず、送った後は 250ms 空くまで送らない。
-/// 知らせ始めた後は既存の収集中の通知も Collecting で載せる（速度の行がちらつかない）。
+/// Throttling of "collecting" (#2577). Nothing is sent until 0.5 seconds after the start, and
+/// after one is sent, nothing is sent until 250ms has elapsed. After it starts notifying, the
+/// existing collecting notifications are also carried as Collecting (so the speed row does not
+/// flicker).
 ///
-/// 落ちる条件: 速い展開でも送る（上書き確認より先にダイアログが割り込む）、間引かずに毎件送る、
-/// または知らせ始めた後も既存の通知を Item のまま送る。
+/// Fails when: it is sent even for a fast expansion (the dialog cuts in before the overwrite
+/// confirmation), it is sent for every item without throttling, or the existing notifications are
+/// still sent as Item after it starts notifying.
 #[test]
 fn the_collect_ticker_waits_and_throttles() {
     use crate::domain::file_system::ByteProgressScope;
@@ -2827,7 +2963,10 @@ fn the_collect_ticker_waits_and_throttles() {
 
     let mut fresh = super::super::flatten_descend::CollectTicker::new();
     fresh.tick(0, "a.jpg", &progress);
-    assert!(seen.lock().unwrap().is_empty(), "始まったばかりは送らない");
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "nothing is sent right after starting"
+    );
     assert_eq!(fresh.scope(), ByteProgressScope::Item);
 
     let mut slow = super::super::flatten_descend::CollectTicker::started_at(
@@ -2838,15 +2977,15 @@ fn the_collect_ticker_waits_and_throttles() {
     assert_eq!(
         *seen.lock().unwrap(),
         vec![ByteProgressScope::Collecting],
-        "長引いたら送り、直後の 2 件目は間引く"
+        "when it drags on it is sent, and the 2nd item right after is throttled"
     );
     assert_eq!(slow.scope(), ByteProgressScope::Collecting);
 }
 
-/// メタデータを読まないマスク（`*.png`）が付いたファイルは、名前が合わなくても素通し
-/// （直接選んだファイルは常に対象、という従来の規約）。
+/// A file with a mask that does not read metadata (`*.png`) passes through even if the name does
+/// not match (the conventional rule that a directly selected file is always a target).
 ///
-/// 落ちる条件: メタデータ条件が無いマスクまでファイル項目に効かせる。
+/// Fails when: even a mask without a metadata condition is applied to file items.
 #[test]
 fn a_top_level_file_without_metadata_mask_passes_through() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -2866,10 +3005,11 @@ fn a_top_level_file_without_metadata_mask_passes_through() {
     assert!(unfinished.is_empty());
 }
 
-/// 実ファイルの JPEG を条件付き削除の走査ジョブで読み、幅 > 1000 だけを返す。
+/// Reads a real JPEG file with the conditional-deletion scan job and returns only width > 1000.
 ///
-/// 落ちる条件: 本番リゾルバがつながっていない（メタデータ条件が常に不一致になり 0 件）。
-/// プロパティハンドラーが無い環境では 0 件が正しい（検索 FS のテストと同じ扱い）。
+/// Fails when: the production resolver is not connected (the metadata condition always fails to
+/// match, giving 0 items). In an environment without a property handler, 0 items is correct (the
+/// same treatment as the tests of the search FS).
 #[cfg(windows)]
 #[test]
 fn filtered_delete_scan_reads_real_jpeg_metadata() {
@@ -2889,8 +3029,9 @@ fn filtered_delete_scan_reads_real_jpeg_metadata() {
     let fs_dyn: Arc<dyn FileSystem> =
         Arc::new(crate::infrastructure::local_filesystem::LocalFileSystem::new());
 
-    // ジョブ（`FilteredDeleteScanJob`）を実際に走らせる——`jobs.rs` が本番のリゾルバを
-    // 渡していることまでをここで見る（展開関数を直接呼ぶと配線の抜けを捕まえられない）。
+    // The job (`FilteredDeleteScanJob`) is actually run — this checks even that `jobs.rs` passes
+    // the production resolver (calling the expansion function directly cannot catch a missing
+    // wire).
     let collected = Arc::new(std::sync::Mutex::new(FilteredDeleteScan::default()));
     run_job(FilteredDeleteScanJob {
         items: vec![masked_dir(
@@ -2908,19 +3049,25 @@ fn filtered_delete_scan_reads_real_jpeg_metadata() {
     if handler_registered(".jpg") {
         assert_eq!(names, vec!["big.jpg".to_string()]);
     } else {
-        assert!(names.is_empty(), "ハンドラー無しでは 0 件のはず: {names:?}");
+        assert!(
+            names.is_empty(),
+            "without a handler it should be 0 items: {names:?}"
+        );
     }
 }
 
-/// 降下の入口で取りこぼした行（起点が引けない・起点の列挙失敗）は、**その項目自身の FS** と対で
-/// 報告へ載る（#2648）。横断集約一覧では別 FS の同じ境界パスが 1 転送に混ざるので、
-/// FS が行ごとに付かないと再試行が別接続の FS で走る。
+/// Rows missed at the entry of the descent (the origin cannot be fetched, or the origin's
+/// enumeration failed) are carried in the report paired with **the FS of that item itself**
+/// (#2648). In a cross-aggregation list, the same boundary path from different FSs is mixed into
+/// one transfer, so unless the FS is attached per row, a retry runs on the FS of a different
+/// connection.
 ///
-/// 同じパス `C:\proj\img` を 2 つの別 FS から出し、1 つ目は `get_item` の失敗（起点が引けない）、
-/// 2 つ目は列挙の失敗にする。
+/// The same path `C:\proj\img` is produced from two different FSs; the first is made a `get_item`
+/// failure (the origin cannot be fetched), and the second an enumeration failure.
 ///
-/// 落ちる条件: 降下の行に FS を付けない（長さが合わない）、先頭の項目の FS を全行に付ける、
-/// `continue` する経路（起点が引けない行）の行を次の項目の FS へ付ける。
+/// Fails when: no FS is attached to the descent rows (the lengths do not match) / the FS of the
+/// first item is attached to every row / the row on the `continue` route (the row whose origin
+/// cannot be fetched) is attached to the FS of the next item.
 #[test]
 fn descent_rows_carry_the_fs_of_the_item_they_came_from() {
     use crate::application::job_manager::UnfinishedRows;
@@ -2946,17 +3093,17 @@ fn descent_rows_carry_the_fs_of_the_item_they_came_from() {
         &mut rows,
         &crate::infrastructure::item_metadata::MetadataResolver,
     )
-    .expect("展開は成功するべき");
+    .expect("the expansion should succeed");
     let (unfinished, fs) = rows.into_parts();
 
     assert_eq!(unfinished.len(), 2, "{unfinished:?}");
     assert_eq!(fs.len(), unfinished.len());
     assert!(
         crate::domain::file_system::is_same_filesystem(fs[0].0.as_ref(), fs1_dyn.as_ref()),
-        "1 件目（起点が引けない）は 1 つ目の FS"
+        "the 1st item (origin cannot be fetched) has the first FS"
     );
     assert!(
         crate::domain::file_system::is_same_filesystem(fs[1].0.as_ref(), fs2_dyn.as_ref()),
-        "2 件目（起点の列挙失敗）は 2 つ目の FS"
+        "the 2nd item (origin's enumeration failed) has the second FS"
     );
 }

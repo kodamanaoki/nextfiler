@@ -1,8 +1,9 @@
-//! リンク作成ジョブ（`CreateLinksJob`, #1342）。
+//! The link creation job (`CreateLinksJob`, #1342).
 //!
-//! `LinkMode` → `LinkKind` の落とし方・衝突解決（`ConflictResolver`）・キャンセル・実績
-//! （`TransferUndoInfo`）が、投入口（`request_create_links`）からジョブを通って FS の
-//! `create_link` まで正しく届くかを確かめる。
+//! Checks that the way `LinkMode` is lowered to `LinkKind`, the conflict resolution
+//! (`ConflictResolver`), cancellation and the results (`TransferUndoInfo`) reach the FS's
+//! `create_link` correctly, from the submission entry point (`request_create_links`) through the
+//! job.
 
 use super::super::*;
 use crate::domain::job_ui::OverwriteChoice;
@@ -14,7 +15,7 @@ use crate::tests::mocks::{
 use std::path::PathBuf;
 use std::sync::Arc;
 
-/// `(path, name)` の列から `TransferSource` を組む。全項目が同一 FS。
+/// Builds a `TransferSource` from a sequence of `(path, name)`. All items are on the same FS.
 fn sources(fs: &Arc<MockFileSystem>, paths: &[(&str, &str)]) -> Vec<TransferSource> {
     let fs_dyn: Arc<dyn FileSystem> = fs.clone();
     let (ps, names): (Vec<PathBuf>, Vec<String>) = paths
@@ -24,8 +25,8 @@ fn sources(fs: &Arc<MockFileSystem>, paths: &[(&str, &str)]) -> Vec<TransferSour
     TransferSource::all_from(ps, names, &fs_dyn)
 }
 
-/// `JobManager` を固定の上書き選択の UI 委譲で組み立てる。衝突が起きないテストでは
-/// `choice` は一度も読まれない。
+/// Builds a `JobManager` with a UI delegate that returns a fixed overwrite choice. In tests where
+/// no conflict occurs, `choice` is never read.
 fn manager(choice: OverwriteChoice) -> (JobManager, Arc<CapturingFileOperationNotifier>) {
     let notifier = Arc::new(CapturingFileOperationNotifier::new());
     let ui: Arc<dyn crate::domain::job_ui::JobUiDelegate> = Arc::new(FixedChoiceDelegate(choice));
@@ -45,7 +46,7 @@ fn manager(choice: OverwriteChoice) -> (JobManager, Arc<CapturingFileOperationNo
     (mgr, notifier)
 }
 
-/// `CallLog::CreateLink` だけを、記録された順のまま抜き出す。
+/// Extracts only `CallLog::CreateLink`, in the order recorded.
 fn create_link_calls(calls: &[CallLog]) -> Vec<&CallLog> {
     calls
         .iter()
@@ -92,7 +93,7 @@ fn hard_or_junction_mode_dispatches_by_kind() {
                 LinkKind::Junction,
             ),
         ],
-        "ファイルは Hard・フォルダーは Junction へ、この順で届くこと"
+        "a file must arrive as Hard and a folder as Junction, in this order"
     );
 
     let completions = notifier.completions.lock().unwrap();
@@ -106,7 +107,7 @@ fn hard_or_junction_mode_dispatches_by_kind() {
         .last()
         .unwrap()
         .as_ref()
-        .expect("実績が書かれていること");
+        .expect("the results must have been written");
     assert_eq!(
         info.items,
         vec![
@@ -156,7 +157,7 @@ fn a_dest_name_overrides_the_source_name() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
     let items: Vec<TransferSource> = sources(&fs, &[("C:\\src\\a.txt", "a.txt")])
         .into_iter()
-        .map(|s| s.with_new_name("renamed.txt").expect("生成可能な名前"))
+        .map(|s| s.with_new_name("renamed.txt").expect("creatable name"))
         .collect();
 
     let (mgr, notifier) = manager(OverwriteChoice::Cancel);
@@ -218,7 +219,7 @@ fn a_conflict_asks_the_resolver_and_keep_both_renames() {
         .last()
         .unwrap()
         .as_ref()
-        .expect("実績が書かれていること");
+        .expect("the results must have been written");
     assert!(info.clean);
 }
 
@@ -252,7 +253,7 @@ fn skip_leaves_the_item_out_of_the_undo_info() {
             PathBuf::from("C:\\src\\b.txt"),
             LinkKind::Hard,
         )],
-        "衝突した a.txt はスキップされ、b.txt だけ作られること"
+        "the conflicting a.txt must be skipped and only b.txt created"
     );
 
     let completions = notifier.completions.lock().unwrap();
@@ -266,7 +267,7 @@ fn skip_leaves_the_item_out_of_the_undo_info() {
         .last()
         .unwrap()
         .as_ref()
-        .expect("実績が書かれていること");
+        .expect("the results must have been written");
     assert_eq!(info.items.len(), 1);
     assert!(info.clean);
 }
@@ -274,7 +275,7 @@ fn skip_leaves_the_item_out_of_the_undo_info() {
 #[test]
 fn cancel_stops_and_still_reports_created_items() {
     let fs = Arc::new(MockFileSystem::new(vec!["C:\\dst\\a.txt"]));
-    // b.txt（非衝突）が先、a.txt（衝突 → Cancel）が後。
+    // b.txt (no conflict) comes first, then a.txt (conflict → Cancel).
     let items = sources(
         &fs,
         &[("C:\\src\\b.txt", "b.txt"), ("C:\\src\\a.txt", "a.txt")],
@@ -318,16 +319,17 @@ fn cancel_stops_and_still_reports_created_items() {
         .last()
         .unwrap()
         .as_ref()
-        .expect("実績が書かれていること");
+        .expect("the results must have been written");
     assert_eq!(info.items.len(), 1);
     assert!(!info.clean);
 }
 
-/// 上書きの置き換えは **退避 → 作成 → 退避の削除** の順（PR#2095 レビュー P1）。
+/// An overwrite replacement goes in the order **set aside → create → delete the set-aside** (PR#2095
+/// review P1).
 ///
-/// 先に既存を消す順序だと、`create_link` の失敗（特権不足・別ボリューム・I/O）で
-/// 「上書きを選んだだけで既存が消え、宛先に何も残らない」。ここでは呼び出し順そのものを
-/// 固定する。
+/// With an order that deletes the existing item first, a failure of `create_link` (insufficient
+/// privilege, a different volume, I/O) would mean "just by choosing overwrite, the existing item
+/// is gone and nothing remains at the destination". Here the call order itself is pinned.
 #[test]
 fn an_overwrite_replaces_the_file_and_marks_the_undo_info_unclean() {
     let fs = Arc::new(MockFileSystem::new(vec!["C:\\dst\\a.txt"]));
@@ -349,18 +351,18 @@ fn an_overwrite_replaces_the_file_and_marks_the_undo_info_unclean() {
     let rename_index = calls
         .iter()
         .position(|c| matches!(c, CallLog::RenameWithoutElevation(..)))
-        .expect("既存を一時名へ退避する改名が呼ばれること");
+        .expect("the rename that sets the existing item aside under a temp name must be called");
     let link_index = calls
         .iter()
         .position(|c| matches!(c, CallLog::CreateLink(..)))
-        .expect("CreateLink が呼ばれること");
+        .expect("CreateLink must be called");
     let delete_index = calls
         .iter()
         .position(|c| matches!(c, CallLog::DeletePermanentlyWithoutElevation(_)))
-        .expect("退避を消す DeletePermanentlyWithoutElevation が呼ばれること");
+        .expect("DeletePermanentlyWithoutElevation, which deletes the set-aside, must be called");
     assert!(
         rename_index < link_index && link_index < delete_index,
-        "退避 → 作成 → 退避の削除 の順であること: {calls:?}"
+        "the order must be set aside → create → delete the set-aside: {calls:?}"
     );
     assert_eq!(
         calls[rename_index],
@@ -372,7 +374,7 @@ fn an_overwrite_replaces_the_file_and_marks_the_undo_info_unclean() {
     assert_eq!(
         calls[delete_index],
         CallLog::DeletePermanentlyWithoutElevation(vec![PathBuf::from("C:\\dst\\a.txt.replaced")]),
-        "消すのは退避した側で、作ったリンクではない"
+        "what is deleted is the item that was set aside, not the link that was created"
     );
 
     let undos = notifier.transfer_undos.lock().unwrap();
@@ -380,12 +382,13 @@ fn an_overwrite_replaces_the_file_and_marks_the_undo_info_unclean() {
         .last()
         .unwrap()
         .as_ref()
-        .expect("実績が書かれていること");
+        .expect("the results must have been written");
     assert!(info.overwrote);
     assert!(!info.clean);
 }
 
-/// リンクの作成に失敗したら、退避した既存を元の名前へ戻す（PR#2095 レビュー P1）。
+/// If creating the link fails, the existing item that was set aside is restored to its original
+/// name (PR#2095 review P1).
 #[test]
 fn a_failed_replacement_restores_the_existing_item() {
     let fs = Arc::new(MockFileSystem::new(vec!["C:\\dst\\a.txt"]));
@@ -424,7 +427,7 @@ fn a_failed_replacement_restores_the_existing_item() {
                 "a.txt".to_string()
             ),
         ],
-        "退避してから元の名前へ戻すこと: {calls:?}"
+        "the existing item must be set aside and then restored to its original name: {calls:?}"
     );
     assert!(
         !calls.iter().any(|c| matches!(
@@ -433,31 +436,36 @@ fn a_failed_replacement_restores_the_existing_item() {
                 | CallLog::DeletePermanentlyWithoutElevation(_)
                 | CallLog::RemoveEmptyDir(_)
         )),
-        "作成に失敗したのに何かを消している: {calls:?}"
+        "something was deleted even though the creation failed: {calls:?}"
     );
     let completions = notifier.completions.lock().unwrap();
     match completions.last() {
         Some((_, Err(message))) => assert!(
             message.contains("privilege not held") && !message.starts_with("Could not put"),
-            "戻せたなら元の失敗をそのまま返す（包まない）: {message}"
+            "if the restore succeeded, the original failure is returned as is (not wrapped): {message}"
         ),
-        other => panic!("失敗で終わること: {other:?}"),
+        other => panic!("it must end in failure: {other:?}"),
     }
     let undos = notifier.transfer_undos.lock().unwrap();
     let info = undos
         .last()
         .cloned()
         .flatten()
-        .expect("実績は成否に関わらず載る");
+        .expect("the results are recorded whether it succeeds or not");
     assert!(info.items.is_empty());
-    assert!(!info.overwrote, "置き換えていないので上書きにも数えない");
+    assert!(
+        !info.overwrote,
+        "nothing was replaced, so it is not counted as an overwrite either"
+    );
 }
 
-/// 戻しが失敗したら、既存が**どの名前で残っているか**を元の失敗に添えて返す（#2359）。
+/// If the restore fails, the failure is returned with **the name under which the existing item
+/// remains** attached to the original failure (#2359).
 ///
-/// 以前は戻しの失敗をログにしか出さず、利用者に届くのは元の失敗（作成の失敗・既存を消せない）
-/// だけだった——自分のファイルが `a.txt.replaced` に変わったことを知る手段が無い。巻き戻しの
-/// 入口 2 つ（作成の失敗・既存を消せない）の両方で測る。
+/// Previously a restore failure was only logged, and all that reached the user was the original
+/// failure (the creation failure / the existing item could not be deleted) — there was no way to
+/// learn that their own file had turned into `a.txt.replaced`. Both of the two entry points of
+/// the rollback (the creation failure and the existing item not being deletable) are measured.
 #[test]
 fn a_failed_restore_reports_where_the_existing_was_kept() {
     for remove_fails in [false, true] {
@@ -473,7 +481,8 @@ fn a_failed_restore_reports_where_the_existing_was_kept() {
                 .lock()
                 .unwrap()
                 .push(PathBuf::from("C:\\src\\dir"));
-            // 作成は通り、退避を消す段で失敗させる（空でないフォルダー）。
+            // Creation goes through, and it is made to fail at the step that deletes the set-aside
+            // (a non-empty folder).
             fs.set_nonempty_dir(PathBuf::from(backup));
             sources(&fs, &[("C:\\src\\dir", "dir")])
         } else {
@@ -483,7 +492,7 @@ fn a_failed_restore_reports_where_the_existing_was_kept() {
             );
             sources(&fs, &[("C:\\src\\a.txt", "a.txt")])
         };
-        // 戻しの改名（退避名 → 元の名前）を失敗させる。
+        // Makes the restoring rename (set-aside name → original name) fail.
         fs.errors
             .lock()
             .unwrap()
@@ -504,7 +513,7 @@ fn a_failed_restore_reports_where_the_existing_was_kept() {
         let completions = notifier.completions.lock().unwrap();
         let message = match completions.last() {
             Some((_, Err(message))) => message.clone(),
-            other => panic!("失敗で終わること（remove_fails={remove_fails}）: {other:?}"),
+            other => panic!("it must end in failure (remove_fails={remove_fails}): {other:?}"),
         };
         let expected = if remove_fails {
             "Could not put dir back; it was kept as dir.replaced"
@@ -513,7 +522,7 @@ fn a_failed_restore_reports_where_the_existing_was_kept() {
         };
         assert!(
             message.starts_with(expected),
-            "既存が残った名前を知らせること（remove_fails={remove_fails}）: {message}"
+            "the name under which the existing item remained must be reported (remove_fails={remove_fails}): {message}"
         );
         let cause = if remove_fails {
             "not empty"
@@ -522,22 +531,26 @@ fn a_failed_restore_reports_where_the_existing_was_kept() {
         };
         assert!(
             message.contains(cause),
-            "元の失敗も落とさない（remove_fails={remove_fails}）: {message}"
+            "the original failure must not be dropped either (remove_fails={remove_fails}): {message}"
         );
     }
 }
 
-/// 巻き戻しで作ったリンクを消せなかったら、そのリンクを**失敗でも実績に載せる**（#2362）。
+/// If the link created is not deletable during the rollback, that link is **recorded in the
+/// results even on failure** (#2362).
 ///
-/// 既存を消せず（使用中）、作ったリンクも消せない（作成はできるが削除できない ACL。実測は
-/// `elevation_probe::probe_link_replace_both_deletes_fail`）と、リンクは元の名前に残る。以前は
-/// 戻り値が 1 つでこのリンクを呼び出し側へ返せず、Undo できないリンクが手元に残った。
-/// 逆向き（載せてはいけないものを載せる）も同じテストで測る:
+/// When the existing item cannot be deleted (in use) and the link created cannot be deleted either
+/// (an ACL under which creating is possible but deleting is not; measured in
+/// `elevation_probe::probe_link_replace_both_deletes_fail`), the link remains under the original
+/// name. Previously there was a single return value, so this link could not be handed back to the
+/// caller, and a link that cannot be undone was left behind. The opposite direction (recording
+/// what must not be recorded) is measured in the same test:
 ///
-/// - リンクは消せたが戻せなかった: 元の名前にリンクは無い。
-/// - リンクの削除は `Err` だったが戻せた: 削除の `Err` は消えていないことを意味しない
-///   （シェルの失敗は残存の確認より先に返る）。戻せたならその名前にあるのは**利用者の既存**で、
-///   載せると Undo が既存をごみ箱へ送る（セルフレビュー M1）。
+/// - The link could be deleted but the restore failed: there is no link under the original name.
+/// - The deletion of the link returned `Err` but the restore succeeded: an `Err` from deletion
+///   does not mean it is not gone (a shell failure is returned before the check of what remains).
+///   If the restore succeeded, what is under that name is **the user's existing item**, and
+///   recording it would make Undo send the existing item to the Recycle Bin (self-review M1).
 #[test]
 fn a_link_left_by_a_failed_rollback_is_recorded_for_undo() {
     for (link_removal_fails, restore_fails) in [(true, true), (false, true), (true, false)] {
@@ -546,11 +559,12 @@ fn a_link_left_by_a_failed_rollback_is_recorded_for_undo() {
         let fs = Arc::new(MockFileSystem::new(vec!["C:\\dst\\a.txt"]));
         let backup = PathBuf::from("C:\\dst\\a.txt.replaced");
         if restore_fails {
-            // 退避の削除と戻しの改名を両方失敗させる。モックは名前の占有を模さないので、
-            // リンクが元の名前を塞いで戻しが失敗するのもこの仕込みで表す。
+            // Makes both the deletion of the set-aside and the restoring rename fail. The mock does
+            // not simulate a name being occupied, so the case where the link blocks the original
+            // name and the restore fails is also expressed by this setup.
             fs.set_error(backup, "in use".to_string());
         } else {
-            // 退避の削除だけを失敗させ、戻しは通す。
+            // Makes only the deletion of the set-aside fail, and lets the restore through.
             fs.set_permanent_delete_error(backup, "in use".to_string());
         }
         if link_removal_fails {
@@ -559,8 +573,9 @@ fn a_link_left_by_a_failed_rollback_is_recorded_for_undo() {
                 "access denied".to_string(),
             );
         }
-        // 残ったリンクは作成直後の控えと照合してから載せる（照合は
-        // `a_surviving_link_is_matched_against_what_was_created`）。ここでは同じリンクが残った形。
+        // A link that remains is recorded only after being matched against the note taken right
+        // after creation (the matching is in `a_surviving_link_is_matched_against_what_was_created`).
+        // Here it is the form in which the same link remained.
         {
             use crate::tests::mocks::GetItemStep::Created;
             let at = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(2);
@@ -589,30 +604,31 @@ fn a_link_left_by_a_failed_rollback_is_recorded_for_undo() {
                 assert_eq!(
                     message.starts_with("Could not put a.txt back; it was kept as a.txt.replaced"),
                     restore_fails,
-                    "戻せなかったときだけ既存が残った名前を知らせること（{label}）: {message}"
+                    "the name under which the existing item remained must be reported only when the restore failed ({label}): {message}"
                 );
-                // 実績に載せたときだけ、元の名前にリンクが残っていることと消せなかった理由を
-                // 文言にも添える（#2365）。載せないのに「元に戻すで消せる」と書かない。
+                // Only when it is recorded in the results, the message also states that the link
+                // remains under the original name and why it could not be deleted (#2365). It does
+                // not say "can be removed with Undo" when it is not recorded.
                 let left = link_removal_fails && restore_fails;
                 assert_eq!(
                     message.contains("the created link is left under the original name"),
                     left,
-                    "リンクの残存は実績に載せたときだけ知らせること（{label}）: {message}"
+                    "the remaining link must be reported only when it is recorded in the results ({label}): {message}"
                 );
                 assert_eq!(
                     message.contains("access denied"),
                     left,
-                    "リンクを消せなかった理由も添えること（{label}）: {message}"
+                    "the reason the link could not be deleted must also be included ({label}): {message}"
                 );
             }
-            other => panic!("失敗で終わること（{label}）: {other:?}"),
+            other => panic!("it must end in failure ({label}): {other:?}"),
         }
         let undos = notifier.transfer_undos.lock().unwrap();
         let info = undos
             .last()
             .cloned()
             .flatten()
-            .expect("実績は成否に関わらず載る");
+            .expect("the results are recorded whether it succeeds or not");
         let expected: Vec<(PathBuf, PathBuf)> = if link_removal_fails && restore_fails {
             vec![(
                 PathBuf::from("C:\\src\\a.txt"),
@@ -623,29 +639,31 @@ fn a_link_left_by_a_failed_rollback_is_recorded_for_undo() {
         };
         assert_eq!(
             info.items, expected,
-            "残ったリンクだけを実績に載せること（{label}）"
+            "only the link that remained must be recorded in the results ({label})"
         );
         assert!(
             !info.overwrote,
-            "既存は一時名で残っているので上書きに数えない"
+            "the existing item remains under a temporary name, so it is not counted as an overwrite"
         );
         assert!(!info.clean);
     }
 }
 
-/// 先の項目で置き換えが成功したジョブでも、後の項目で残ったリンクは**「元に戻すで消せる」と
-/// 書く**（#2380。#2365 では Undo の記録ごと `Opaque` になるため約束しなかった）。
+/// Even in a job where the replacement succeeded for an earlier item, a link that remained for a
+/// later item **says "can be removed with Undo"** (#2380. In #2365 it was not promised because the
+/// whole Undo record became `Opaque`).
 ///
-/// 履歴は置き換えたリンク（`links.overwritten` の a.txt）だけを記録から外し
-/// （`undo_controller::build_link_record`）、残ったリンク（b.txt）は Undo で消せる。
-/// 置き換えたリンクの一覧に残ったリンクは入らない。
+/// The history removes only the replaced link (a.txt in `links.overwritten`) from the record
+/// (`undo_controller::build_link_record`), and the remaining link (b.txt) can be removed with
+/// Undo. The remaining link does not enter the list of replaced links.
 #[test]
 fn a_left_link_is_promised_to_undo_even_after_an_earlier_replacement() {
     let fs = Arc::new(MockFileSystem::new(vec![
         "C:\\dst\\a.txt",
         "C:\\dst\\b.txt",
     ]));
-    // a.txt は置き換えが通る。b.txt は退避の削除・戻し・リンクの撤去がすべて失敗する。
+    // For a.txt the replacement goes through. For b.txt the deletion of the set-aside, the restore
+    // and the removal of the link all fail.
     fs.set_error(
         PathBuf::from("C:\\dst\\b.txt.replaced"),
         "in use".to_string(),
@@ -679,34 +697,41 @@ fn a_left_link_is_promised_to_undo_even_after_an_earlier_replacement() {
     let completions = notifier.completions.lock().unwrap();
     let message = match completions.last() {
         Some((_, Err(message))) => message.clone(),
-        other => panic!("失敗で終わること: {other:?}"),
+        other => panic!("it must end in failure: {other:?}"),
     };
     assert!(
         message.starts_with("Could not put b.txt back; it was kept as b.txt.replaced")
             && message.contains("the created link is left under the original name")
             && message.contains("access denied"),
-        "リンクの残存と理由は知らせること: {message}"
+        "the remaining link and the reason must be reported: {message}"
     );
     assert!(
         message.contains("undo removes it"),
-        "残ったリンクは履歴に載るので元に戻すで消せると約束すること: {message}"
+        "the remaining link enters the history, so it must be promised that Undo can remove it: {message}"
     );
     let undos = notifier.transfer_undos.lock().unwrap();
     let info = undos
         .last()
         .cloned()
         .flatten()
-        .expect("実績は成否に関わらず載る");
-    assert!(info.overwrote, "前提: 先の項目で上書きが起きている");
-    assert_eq!(info.items.len(), 2, "前提: 残ったリンクも実績には載る");
+        .expect("the results are recorded whether it succeeds or not");
+    assert!(
+        info.overwrote,
+        "precondition: an overwrite occurred for the earlier item"
+    );
+    assert_eq!(
+        info.items.len(),
+        2,
+        "precondition: the remaining link is also recorded in the results"
+    );
     assert_eq!(
         info.links.overwritten,
         vec![PathBuf::from("C:\\dst\\a.txt")],
-        "置き換えたリンクだけが overwritten（残ったリンクは含まない）"
+        "only the replaced link is in overwritten (the remaining link is not included)"
     );
 }
 
-/// 置き換えたリンクだけが `links.overwritten` に載り、新規に作ったリンクは載らない（#2380）。
+/// Only the replaced link goes into `links.overwritten`, and a newly created link does not (#2380).
 #[test]
 fn a_mixed_job_reports_only_the_replaced_links_as_overwritten() {
     let fs = Arc::new(MockFileSystem::new(vec!["C:\\dst\\a.txt"]));
@@ -732,23 +757,26 @@ fn a_mixed_job_reports_only_the_replaced_links_as_overwritten() {
         .last()
         .unwrap()
         .as_ref()
-        .expect("実績が書かれていること");
+        .expect("the results must have been written");
     assert_eq!(info.items.len(), 2);
     assert!(info.overwrote);
     assert_eq!(
         info.links.overwritten,
         vec![PathBuf::from("C:\\dst\\a.txt")],
-        "置き換えた a.txt だけ。新規の b.txt は含まない"
+        "only the replaced a.txt. The newly created b.txt is not included"
     );
 }
 
-/// 同名の出所を 2 つ選び、2 つ目がこのジョブ自身の作ったリンクを置き換えても、戻せない上書きには
-/// 数えない（#2380）。失ったのは自分の作ったリンクだけで、今あるリンクを消せば元に戻る。
+/// Even if two sources with the same name are selected and the second replaces a link that this job
+/// itself created, it is not counted as an overwrite that cannot be undone (#2380). All that was
+/// lost is a link it created itself, and deleting the link that exists now restores the original
+/// state.
 #[test]
 fn replacing_a_link_made_by_the_same_job_is_not_reported_as_overwritten() {
     use crate::infrastructure::local_filesystem::LocalFileSystem;
 
-    // モックの `create_link` は項目を足さず 2 つ目が衝突しないので、実 FS で測る。
+    // The mock's `create_link` does not add an item and the second does not conflict, so this is
+    // measured on a real FS.
     let dir = tempfile::tempdir().expect("temp dir");
     let (src1, src2, dst_dir) = (
         dir.path().join("src1"),
@@ -780,7 +808,7 @@ fn replacing_a_link_made_by_the_same_job_is_not_reported_as_overwritten() {
     assert_eq!(
         std::fs::read(dst_dir.join("a.txt")).unwrap(),
         b"two",
-        "前提: 2 つ目のリンクが 1 つ目を置き換えている"
+        "precondition: the second link replaces the first"
     );
 
     let undos = notifier.transfer_undos.lock().unwrap();
@@ -788,24 +816,26 @@ fn replacing_a_link_made_by_the_same_job_is_not_reported_as_overwritten() {
         .last()
         .unwrap()
         .as_ref()
-        .expect("実績が書かれていること");
+        .expect("the results must have been written");
     assert!(
         info.overwrote,
-        "前提: 2 つ目は 1 つ目のリンクを置き換えている"
+        "precondition: the second replaces the first's link"
     );
     assert_eq!(info.items.len(), 2);
     assert!(
         info.links.overwritten.is_empty(),
-        "自分のリンクの置き換えは上書きに数えない: {:?}",
+        "replacing its own link is not counted as an overwrite: {:?}",
         info.links.overwritten
     );
 }
 
-/// Redo で残ったリンクも**「元に戻すで消せる」とは書かない**（#2365、PR#2378 レビュー P2）。
+/// A link that remained during a Redo also **does not say "can be removed with Undo"** (#2365,
+/// PR#2378 review P2).
 ///
-/// 失敗した Redo は記録を redo 側へ戻すだけで（`undo_controller::split_history_outcome`）、
-/// 残ったリンクは Undo 履歴に載らない。上書きが起きていない 1 件目でも同じ。
-/// 同じ仕込みの通常の作成では約束すること（対照）も測る。
+/// A failed Redo only puts the record back on the redo side
+/// (`undo_controller::split_history_outcome`), so the remaining link does not enter the Undo
+/// history. The same holds for the first item, where no overwrite occurred. It also measures that
+/// the promise is made for a normal creation with the same setup (the control).
 #[test]
 fn a_left_link_from_a_failed_redo_is_not_promised_to_undo() {
     for redo in [false, true] {
@@ -845,63 +875,68 @@ fn a_left_link_from_a_failed_redo_is_not_promised_to_undo() {
         let completions = notifier.completions.lock().unwrap();
         let message = match completions.last() {
             Some((_, Err(message))) => message.clone(),
-            other => panic!("失敗で終わること（redo={redo}）: {other:?}"),
+            other => panic!("it must end in failure (redo={redo}): {other:?}"),
         };
         assert!(
             message.contains("the created link is left under the original name"),
-            "リンクの残存は知らせること（redo={redo}）: {message}"
+            "the remaining link must be reported (redo={redo}): {message}"
         );
         assert_eq!(
             message.contains("undo removes it"),
             !redo,
-            "Undo を約束するのは履歴に載る通常の作成だけ（redo={redo}）: {message}"
+            "Undo is promised only for a normal creation that enters the history (redo={redo}): {message}"
         );
     }
 }
 
-/// 撤去も戻しも失敗したとき、元の名前にあるものが**作ったリンク自身か**を作成直後の控えと
-/// 照合してから実績に載せる（#2362、PR#2364 レビュー P2×2）。
+/// When both the removal and the restore fail, whether what is under the original name is **the
+/// link that was created itself** is matched against the note taken right after creation before
+/// it is recorded in the results (#2362, PR#2364 review P2×2).
 ///
-/// - 別の項目に入れ替わっていた（削除の `Err` でも実は消えていて、他のプロセスが同じ名前で
-///   作った）→ 載せない。載せると Undo が他人の項目をごみ箱へ送る。
-/// - 確かに無い → 載せない。
-/// - 照会が失敗した（SMB の途絶など）→ 作成直後の控えがあれば**載せる**（#2369）。控えを
-///   `links.identities` に運び、Undo 時に再照合する。文言は「残っている可能性」。
-/// - 控えが取れなかった × 照会失敗 → 同一性を示せないので**載せない**（PR#2364 再レビュー）。
-///   Undo は記録したパスを再照合しないので、控えなしを載せると同名の別項目への入れ替わりで
-///   他人の項目を消す。
-/// - 控えなし × 別項目への入れ替わり（再レビューの名指し）も載せない。
+/// - It had been replaced by a different item (even with an `Err` from deletion it was in fact
+///   gone, and another process created something under the same name) → not recorded. Recording
+///   it would make Undo send someone else's item to the Recycle Bin.
+/// - Definitely absent → not recorded.
+/// - The lookup failed (an SMB outage, etc.) → **recorded** if there is a note taken right after
+///   creation (#2369). The note is carried in `links.identities` and matched again at Undo time.
+///   The wording is "may remain".
+/// - No note could be taken × the lookup failed → identity cannot be shown, so **not recorded**
+///   (PR#2364 re-review). Undo does not re-match the recorded path, so recording it without a
+///   note would delete someone else's item if it had been replaced by a different item of the
+///   same name.
+/// - No note × replaced by a different item (named in the re-review) is not recorded either.
 #[test]
 fn a_surviving_link_is_matched_against_what_was_created() {
     use crate::tests::mocks::GetItemStep::{Created, Fail, NotFound};
     use std::time::{Duration, SystemTime};
     let at = |s: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(s);
-    // `C:\dst\a.txt` への `get_item` は 3 回: 衝突確認の既存・作成直後の控え・撤去失敗後の照合。
-    // 記録の形: `None` は載せない、`Some(true)` は照合できて載せる、`Some(false)` は判定不能だが
-    // 控えがあるので載せる（#2369）。
+    // `get_item` on `C:\dst\a.txt` is called 3 times: the existing item for the conflict check, the
+    // note taken right after creation, and the matching after the removal failed. The shape of
+    // the record: `None` is not recorded, `Some(true)` is recorded because it could be matched,
+    // and `Some(false)` is recorded because there is a note although it cannot be judged (#2369).
     let cases = [
         (
-            "同じリンク",
+            "the same link",
             vec![Created(at(1)), Created(at(2)), Created(at(2))],
             Some(true),
         ),
         (
-            "入れ替わった",
+            "replaced",
             vec![Created(at(1)), Created(at(2)), Created(at(3))],
             None,
         ),
         (
-            "確かに無い",
+            "definitely absent",
             vec![Created(at(1)), Created(at(2)), NotFound],
             None,
         ),
         (
-            "照会が失敗",
+            "the lookup failed",
             vec![Created(at(1)), Created(at(2)), Fail("network".into())],
             Some(false),
         ),
         (
-            "控えが無い × 照会が失敗",
+            "no note × the lookup failed",
             vec![
                 Created(at(1)),
                 Fail("network".into()),
@@ -910,14 +945,15 @@ fn a_surviving_link_is_matched_against_what_was_created() {
             None,
         ),
         (
-            "控えが無い × 別項目に入れ替わった",
+            "no note × replaced by a different item",
             vec![Created(at(1)), Fail("network".into()), Created(at(3))],
             None,
         ),
         (
-            // 2 回目以降は仕込みが尽きて既定の項目（作成・更新日時とも無し）になる。日時の
-            // 無い項目どうしは一致して見えても同一性の根拠にならない。
-            "控えにも今の項目にも日時が無い",
+            // From the 2nd call on, the setup runs out and a default item (with neither creation
+            // nor modification time) is returned. Items without a timestamp are no basis for
+            // identity even if they look identical.
+            "neither the note nor the current item has a timestamp",
             vec![Created(at(1))],
             None,
         ),
@@ -929,7 +965,7 @@ fn a_surviving_link_is_matched_against_what_was_created() {
             crate::domain::link::LinkIdentity::of(
                 &probe.get_item(&PathBuf::from("C:\\dst\\a.txt")).unwrap(),
             )
-            .expect("日時のある項目から控えが取れる")
+            .expect("a note can be taken from an item that has a timestamp")
         };
         let fs = Arc::new(MockFileSystem::new(vec!["C:\\dst\\a.txt"]));
         fs.set_error(
@@ -958,9 +994,13 @@ fn a_surviving_link_is_matched_against_what_was_created() {
             .unwrap()
             .get(&PathBuf::from("C:\\dst\\a.txt"))
             .map_or(0, |q| q.len());
-        assert_eq!(remaining, 0, "仕込んだ照会がすべて使われること（{label}）");
-        // 文言のリンク残存は実績と同じ条件で出す（#2365）。照合できず載せなかったリンクを
-        // 「元に戻すで消せる」と書くと、利用者は消せない Undo を探すことになる。
+        assert_eq!(
+            remaining, 0,
+            "all the lookups that were set up must be used ({label})"
+        );
+        // The remaining-link wording in the message is shown under the same condition as the results
+        // (#2365). If a link that could not be matched and was not recorded were described as
+        // "can be removed with Undo", the user would look for an Undo that cannot remove it.
         match notifier.completions.lock().unwrap().last() {
             Some((_, Err(message))) => {
                 assert_eq!(
@@ -974,14 +1014,14 @@ fn a_surviving_link_is_matched_against_what_was_created() {
                     "{label}: {message}"
                 );
             }
-            other => panic!("失敗で終わること（{label}）: {other:?}"),
+            other => panic!("it must end in failure ({label}): {other:?}"),
         }
         let undos = notifier.transfer_undos.lock().unwrap();
         let info = undos
             .last()
             .cloned()
             .flatten()
-            .expect("実績は成否に関わらず載る");
+            .expect("the results are recorded whether it succeeds or not");
         let expected: Vec<(PathBuf, PathBuf)> = if recorded.is_some() {
             vec![(
                 PathBuf::from("C:\\src\\a.txt"),
@@ -1000,18 +1040,22 @@ fn a_surviving_link_is_matched_against_what_was_created() {
     }
 }
 
-/// 同名の出所で同じパスのリンクを作り直し、後のリンクの控えが取れなかったときは、先のリンクの
-/// 控えを残さない（#2380、PR#2400 P2）。残すと Undo の照合が今あるリンクを「入れ替わった」と
-/// 判定し、消さずに履歴から外す。
+/// When a link at the same path is recreated from a source with the same name and the note for the
+/// later link could not be taken, the note for the earlier link is not kept (#2380, PR#2400 P2).
+/// If it were kept, Undo's matching would judge the link that exists now as "replaced" and drop
+/// it from the history without deleting it.
 #[test]
 fn a_later_link_without_identity_drops_the_earlier_identity_of_the_same_path() {
     use crate::tests::mocks::GetItemStep::{Created, Fail};
     use std::time::{Duration, SystemTime};
     let at = |s: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(s);
 
-    // モックの `create_link` は項目を足さないので、2 つ目も衝突させるために a.txt を既存に置く。
+    // The mock's `create_link` does not add an item, so a.txt is placed as existing in order to
+    // make the second one conflict as well.
     let fs = Arc::new(MockFileSystem::new(vec!["C:\\dst\\a.txt"]));
-    // 1 つ目: 衝突確認の既存・作成直後の控え。2 つ目: 衝突確認の既存（1 つ目のリンク）・控えの失敗。
+    // First: the existing item for the conflict check and the note taken right after creation.
+    // Second: the existing item for the conflict check (the first link) and the failure of the
+    // note.
     fs.script_get_item(
         PathBuf::from("C:\\dst\\a.txt"),
         vec![
@@ -1039,20 +1083,25 @@ fn a_later_link_without_identity_drops_the_earlier_identity_of_the_same_path() {
     notifier.wait_for_completion(file_op::CREATE_LINKS);
 
     let undos = notifier.transfer_undos.lock().unwrap();
-    let info = undos.last().cloned().flatten().expect("実績が載る");
-    assert_eq!(info.items.len(), 2, "前提: 2 つとも作れている");
+    let info = undos
+        .last()
+        .cloned()
+        .flatten()
+        .expect("the results are recorded");
+    assert_eq!(info.items.len(), 2, "precondition: both could be created");
     assert!(
         !info
             .links
             .identities
             .contains_key(&PathBuf::from("C:\\dst\\a.txt")),
-        "後のリンクの控えが取れなければ、先のリンクの控えも残さない: {:?}",
+        "if the note for the later link cannot be taken, the note for the earlier link is not kept either: {:?}",
         info.links.identities
     );
 }
 
-/// 作ったリンクは、Fresh でも Replace の成功でも、作成直後の控えを実績（`links.identities`）で
-/// 運ぶ（#2369）。控えが取れなかったリンクはキーが無い（Undo 時に同一性を確かめられない）。
+/// A link that was created carries the note taken right after creation in the results
+/// (`links.identities`), whether it was Fresh or a successful Replace (#2369). A link whose note
+/// could not be taken has no key (its identity cannot be verified at Undo time).
 #[test]
 fn created_links_carry_their_identity() {
     use crate::tests::mocks::GetItemStep::{Created, Fail};
@@ -1062,12 +1111,13 @@ fn created_links_carry_their_identity() {
         let probe = MockFileSystem::new(vec![]);
         probe.script_get_item(PathBuf::from(path), vec![Created(t)]);
         crate::domain::link::LinkIdentity::of(&probe.get_item(&PathBuf::from(path)).unwrap())
-            .expect("日時のある項目から控えが取れる")
+            .expect("a note can be taken from an item that has a timestamp")
     };
 
-    // a.txt は既存あり（Replace・成功）、b.txt は無い（Fresh）、c.txt は無い（Fresh・控えが取れない）。
+    // a.txt exists (Replace, success), b.txt does not (Fresh), and c.txt does not (Fresh, no note
+    // can be taken).
     let fs = Arc::new(MockFileSystem::new(vec!["C:\\dst\\a.txt"]));
-    // a.txt: 衝突確認の既存・作成直後の控え。
+    // a.txt: the existing item for the conflict check and the note taken right after creation.
     fs.script_get_item(
         PathBuf::from("C:\\dst\\a.txt"),
         vec![Created(at(1)), Created(at(2))],
@@ -1099,7 +1149,11 @@ fn created_links_carry_their_identity() {
     notifier.wait_for_completion(file_op::CREATE_LINKS);
 
     let undos = notifier.transfer_undos.lock().unwrap();
-    let info = undos.last().cloned().flatten().expect("実績が載る");
+    let info = undos
+        .last()
+        .cloned()
+        .flatten()
+        .expect("the results are recorded");
     assert_eq!(info.items.len(), 3);
     let expected: std::collections::HashMap<_, _> = [
         (
@@ -1116,11 +1170,14 @@ fn created_links_carry_their_identity() {
     assert!(info.links.settled.is_empty());
 }
 
-/// 置き換えの退避と戻しは**昇格の UI を出しうる改名（`rename`）を使わない**（#2347）。
+/// The set-aside and the restore of a replacement **do not use a rename (`rename`) that can show
+/// an elevation UI** (#2347).
 ///
-/// リンクの作成は昇格できないので、ローカル FS の `rename`（シェル経由）で退避すると、管理者の
-/// 権限が要る場所では確認と UAC を退避と戻しで 2 回出したうえで作成が失敗する。成功する回
-/// （退避 → 作成 → 削除）と作成が失敗する回（退避 → 作成 → 戻し）の両方で測る。
+/// Creating a link cannot be elevated, so if the existing item is set aside with the local FS's
+/// `rename` (through the shell), in a place that needs administrator rights the confirmation and
+/// UAC are shown twice, for the set-aside and the restore, and then the creation fails. Both the
+/// run in which it succeeds (set aside → create → delete) and the run in which the creation fails
+/// (set aside → create → restore) are measured.
 #[test]
 fn a_replacement_never_goes_through_the_elevating_rename() {
     for fail_create in [false, true] {
@@ -1153,22 +1210,23 @@ fn a_replacement_never_goes_through_the_elevating_rename() {
         assert_eq!(
             unelevated,
             if fail_create { 2 } else { 1 },
-            "退避（と失敗時の戻し）は昇格しない改名で行う（fail_create={fail_create}）: {calls:?}"
+            "the set-aside (and the restore on failure) must use a rename that does not elevate (fail_create={fail_create}): {calls:?}"
         );
         assert!(
             !calls.iter().any(|c| matches!(c, CallLog::Rename(..))),
-            "昇格の UI を出しうる改名を使っている（fail_create={fail_create}）: {calls:?}"
+            "a rename that can show an elevation UI is being used (fail_create={fail_create}): {calls:?}"
         );
     }
 }
 
-/// 置き換えの退避の削除と巻き戻しのリンク撤去は**昇格しうる恒久削除（`delete_items_permanently`）
-/// を使わない**（#2368）。
+/// The deletion of the set-aside in a replacement and the link removal in a rollback **do not use
+/// a permanent deletion that can elevate (`delete_items_permanently`)** (#2368).
 ///
-/// ローカル FS の `delete_items_permanently` は、アクセス拒否で残った項目を昇格確認（UAC）つきで
-/// 再試行する（#1450）。リンクの作成は昇格できないので、ここで承認させても意味が無い。成功する回
-/// （退避の削除が 1 回）と退避の削除が失敗する回（退避の削除 → 作ったリンクの撤去の 2 回）の
-/// 両方で測る。
+/// The local FS's `delete_items_permanently` retries an item left behind by an access denial with
+/// an elevation confirmation (UAC) (#1450). Creating a link cannot be elevated, so having the user
+/// approve it here is meaningless. Both the run in which it succeeds (one deletion of the
+/// set-aside) and the run in which the deletion of the set-aside fails (two: the deletion of the
+/// set-aside → the removal of the link that was created) are measured.
 #[test]
 fn a_replacement_never_goes_through_the_elevating_delete() {
     for fail_backup_delete in [false, true] {
@@ -1201,21 +1259,22 @@ fn a_replacement_never_goes_through_the_elevating_delete() {
         assert_eq!(
             unelevated,
             if fail_backup_delete { 2 } else { 1 },
-            "退避の削除（と失敗時のリンクの撤去）は昇格しない削除で行う（fail_backup_delete={fail_backup_delete}）: {calls:?}"
+            "the deletion of the set-aside (and the link removal on failure) must use a deletion that does not elevate (fail_backup_delete={fail_backup_delete}): {calls:?}"
         );
         assert!(
             !calls
                 .iter()
                 .any(|c| matches!(c, CallLog::DeleteItemsPermanently(_))),
-            "昇格の UI を出しうる恒久削除を使っている（fail_backup_delete={fail_backup_delete}）: {calls:?}"
+            "a permanent deletion that can show an elevation UI is being used (fail_backup_delete={fail_backup_delete}): {calls:?}"
         );
     }
 }
 
-/// 既存がリンク先そのものなら「上書き」を断る（PR#2095 レビュー P1）。
+/// If the existing item is the link target itself, "overwrite" is refused (PR#2095 review P1).
 ///
-/// 1 ペインの宛先初期値は出所のフォルダー自身。既定のまま上書きを選ぶと、ハードリンクは元を
-/// 消して作成に失敗し、シンボリックリンクは元を自己参照へ置き換える。どちらも元データを失う。
+/// With a single pane, the initial destination is the source folder itself. If overwrite is chosen
+/// with that default, a hard link deletes the original and fails to be created, and a symbolic
+/// link replaces the original with a self-reference. Either way the original data is lost.
 #[test]
 fn an_overwrite_onto_the_link_target_itself_is_refused() {
     let fs = Arc::new(MockFileSystem::new(vec!["C:\\dst\\a.txt"]));
@@ -1244,14 +1303,14 @@ fn an_overwrite_onto_the_link_target_itself_is_refused() {
                 | CallLog::DeletePermanentlyWithoutElevation(_)
                 | CallLog::RemoveEmptyDir(_)
         )),
-        "自分自身への上書きで何かに触れている: {calls:?}"
+        "something was touched by an overwrite onto itself: {calls:?}"
     );
     let completions = notifier.completions.lock().unwrap();
-    let (_, result) = completions.last().expect("完了通知");
-    let msg = result.as_ref().expect_err("Err で終わること");
+    let (_, result) = completions.last().expect("completion notification");
+    let msg = result.as_ref().expect_err("it must end in Err");
     assert!(
         msg.contains("replace the link target"),
-        "LinkReplacesSource の理由で断ること: {msg}"
+        "it must be refused with the LinkReplacesSource reason: {msg}"
     );
 }
 
@@ -1284,18 +1343,18 @@ fn an_overwrite_of_a_directory_uses_remove_empty_dir() {
     let rename_index = calls
         .iter()
         .position(|c| matches!(c, CallLog::RenameWithoutElevation(..)))
-        .expect("既存を退避する改名が呼ばれること");
+        .expect("the rename that sets the existing item aside must be called");
     let link_index = calls
         .iter()
         .position(|c| matches!(c, CallLog::CreateLink(..)))
-        .expect("CreateLink が呼ばれること");
+        .expect("CreateLink must be called");
     let remove_index = calls
         .iter()
         .position(|c| matches!(c, CallLog::RemoveEmptyDir(_)))
-        .expect("退避を消す RemoveEmptyDir が呼ばれること（恒久削除ではない）");
+        .expect("RemoveEmptyDir, which deletes the set-aside, must be called (not a permanent deletion)");
     assert!(
         rename_index < link_index && link_index < remove_index,
-        "退避 → 作成 → 退避の削除 の順であること: {calls:?}"
+        "the order must be set aside → create → delete the set-aside: {calls:?}"
     );
     assert_eq!(
         calls[remove_index],
@@ -1306,16 +1365,17 @@ fn an_overwrite_of_a_directory_uses_remove_empty_dir() {
             c,
             CallLog::DeleteItemsPermanently(_) | CallLog::DeletePermanentlyWithoutElevation(_)
         )),
-        "フォルダーの上書きは DeleteItemsPermanently / DeletePermanentlyWithoutElevation を経由しないこと"
+        "overwriting a folder must not go through DeleteItemsPermanently / DeletePermanentlyWithoutElevation"
     );
 }
 
-/// **中身のあるフォルダーは「上書き」でも消さない**（PR レビュー指摘）。
+/// **A folder with contents is not deleted even by "overwrite"** (PR review finding).
 ///
-/// 上書きの置き換えは実フォルダーを `remove_empty_dir` に任せるので、空でなければそこで
-/// 失敗する。失敗したら**作ったリンクを消し、退避を元の名前へ戻す**——宛先は操作前の姿に
-/// 戻り、フォルダーの木は残る。ここを「失敗を握りつぶして続行」や「恒久削除へ倒す」に
-/// 変えると、リンク 1 本のために木が丸ごと消える。
+/// The replacement for an overwrite leaves a real folder to `remove_empty_dir`, so if it is not
+/// empty it fails there. When it fails, **the link that was created is deleted and the set-aside
+/// is restored to its original name** — the destination returns to its pre-operation state and
+/// the folder tree remains. If this were changed to "swallow the failure and continue" or "fall
+/// back to a permanent deletion", the whole tree would vanish for the sake of one link.
 #[test]
 fn an_overwrite_of_a_nonempty_directory_fails_without_deleting_it() {
     let fs = Arc::new(MockFileSystem::new(vec!["C:\\dst\\dir"]));
@@ -1327,7 +1387,8 @@ fn an_overwrite_of_a_nonempty_directory_fails_without_deleting_it() {
         .lock()
         .unwrap()
         .push(PathBuf::from("C:\\src\\dir"));
-    // 退避後の名前で「空でない」と答えさせる（`remove_empty_dir` は退避先を消しに行く）。
+    // Makes it answer "not empty" for the name after the set-aside (`remove_empty_dir` goes to
+    // delete the set-aside destination).
     fs.set_nonempty_dir(PathBuf::from("C:\\dst\\dir.replaced"));
     let items = sources(&fs, &[("C:\\src\\dir", "dir")]);
 
@@ -1348,9 +1409,10 @@ fn an_overwrite_of_a_nonempty_directory_fails_without_deleting_it() {
         calls.iter().any(
             |c| matches!(c, CallLog::RemoveEmptyDir(p) if p == &PathBuf::from("C:\\dst\\dir.replaced"))
         ),
-        "退避したフォルダーは remove_empty_dir で消そうとする（そこで失敗する）: {calls:?}"
+        "the folder that was set aside is attempted to be deleted with remove_empty_dir (and fails there): {calls:?}"
     );
-    // 巻き戻し: 作ったリンクだけを消し、退避を元の名前へ戻す。
+    // Rollback: deletes only the link that was created, and restores the set-aside to its
+    // original name.
     let deletes: Vec<&CallLog> = calls
         .iter()
         .filter(|c| matches!(c, CallLog::DeletePermanentlyWithoutElevation(_)))
@@ -1360,7 +1422,7 @@ fn an_overwrite_of_a_nonempty_directory_fails_without_deleting_it() {
         vec![&CallLog::DeletePermanentlyWithoutElevation(vec![
             PathBuf::from("C:\\dst\\dir")
         ])],
-        "恒久削除の対象は作ったリンク（元の名前に座っている）だけで、退避したフォルダーではない: {calls:?}"
+        "the only target of permanent deletion is the link that was created (sitting under the original name), not the folder that was set aside: {calls:?}"
     );
     let renames: Vec<&CallLog> = calls
         .iter()
@@ -1378,22 +1440,25 @@ fn an_overwrite_of_a_nonempty_directory_fails_without_deleting_it() {
                 "dir".to_string()
             ),
         ],
-        "退避してから元の名前へ戻すこと: {calls:?}"
+        "the existing item must be set aside and then restored to its original name: {calls:?}"
     );
     let completions = notifier.completions.lock().unwrap();
     assert!(
         matches!(completions.last(), Some((op, Err(_))) if *op == file_op::CREATE_LINKS),
-        "完了通知は Err であるべき: {completions:?}"
+        "the completion notification should be Err: {completions:?}"
     );
     let undos = notifier.transfer_undos.lock().unwrap();
     let info = undos
         .last()
         .cloned()
         .flatten()
-        .expect("実績は成否に関わらず載る");
-    assert!(info.items.is_empty(), "作れたリンクは 0 件");
+        .expect("the results are recorded whether it succeeds or not");
+    assert!(info.items.is_empty(), "no link could be created");
     assert!(!info.clean);
-    assert!(!info.overwrote, "置き換えていないので上書きにも数えない");
+    assert!(
+        !info.overwrote,
+        "nothing was replaced, so it is not counted as an overwrite either"
+    );
 }
 
 #[test]
@@ -1459,14 +1524,15 @@ fn a_failing_create_link_stops_and_keeps_the_created_ones() {
         .last()
         .unwrap()
         .as_ref()
-        .expect("実績が書かれていること");
+        .expect("the results must have been written");
     assert_eq!(info.items.len(), 1);
     assert!(!info.clean);
 }
 
-/// 本物のローカル FS で「上書き」の置き換えが通ること（退避の改名は直接 API の
-/// `MoveFileExW` なので（#2347）、モックでは測れない）。既存の `dst\a.txt` がハードリンクに置き換わり、退避名
-/// `a.txt.replaced` は残らず、出所は無傷。
+/// The "overwrite" replacement goes through on a real local FS (the rename that sets the item
+/// aside is the direct API `MoveFileExW` (#2347), so it cannot be measured with the mock). The
+/// existing `dst\a.txt` is replaced by a hard link, the set-aside name `a.txt.replaced` does not
+/// remain, and the source is intact.
 #[test]
 fn an_overwrite_on_the_real_local_fs_replaces_the_file_with_a_hard_link() {
     use crate::infrastructure::local_filesystem::LocalFileSystem;
@@ -1496,16 +1562,16 @@ fn an_overwrite_on_the_real_local_fs_replaces_the_file_with_a_hard_link() {
     let completions = notifier.completions.lock().unwrap();
     assert!(
         matches!(completions.last(), Some((_, Ok(())))),
-        "置き換えが成功すること: {completions:?}"
+        "the replacement must succeed: {completions:?}"
     );
     assert_eq!(
         std::fs::read(dst_dir.join("a.txt")).unwrap(),
         b"source",
-        "宛先はハードリンク（出所と同じ内容）に置き換わる"
+        "the destination is replaced by a hard link (with the same content as the source)"
     );
     assert!(
         !dst_dir.join("a.txt.replaced").exists(),
-        "退避した既存は消えていること"
+        "the existing item that was set aside must be gone"
     );
     assert_eq!(std::fs::read(src_dir.join("a.txt")).unwrap(), b"source");
     let names: Vec<String> = std::fs::read_dir(&dst_dir)
@@ -1515,14 +1581,16 @@ fn an_overwrite_on_the_real_local_fs_replaces_the_file_with_a_hard_link() {
     assert_eq!(
         names,
         vec!["a.txt".to_string()],
-        "宛先には置き換えた 1 件だけ"
+        "only the one replaced item at the destination"
     );
 }
 
-/// 宛先に `..` を含む打鍵（`dst\..\dst`）でも置き換えが通ること（#2347 セルフレビュー M1）。
+/// The replacement goes through even when the typed destination contains `..` (`dst\..\dst`)
+/// (#2347 self-review M1).
 ///
-/// 宛先ダイアログの文字列は正規化されずに `dest_dir` になる。退避の改名（`MoveFileExW`）へ
-/// verbatim 形のまま渡すと `..` が解決されず、シェル経由だった以前は通った置き換えが失敗する。
+/// The string from the destination dialog becomes `dest_dir` without being normalized. If it is
+/// passed in verbatim form to the set-aside rename (`MoveFileExW`), `..` is not resolved, and a
+/// replacement that went through before, when it went via the shell, fails.
 #[test]
 fn an_overwrite_into_a_dest_dir_with_dot_dot_replaces_the_file() {
     use crate::infrastructure::local_filesystem::LocalFileSystem;
@@ -1552,17 +1620,18 @@ fn an_overwrite_into_a_dest_dir_with_dot_dot_replaces_the_file() {
     let completions = notifier.completions.lock().unwrap();
     assert!(
         matches!(completions.last(), Some((_, Ok(())))),
-        "置き換えが成功すること: {completions:?}"
+        "the replacement must succeed: {completions:?}"
     );
     assert_eq!(std::fs::read(dst_dir.join("a.txt")).unwrap(), b"source");
     assert!(!dst_dir.join("a.txt.replaced").exists());
 }
 
-/// 本物のローカル FS で**戻し**が通ること（#2347 セルフレビュー low）。
+/// The **restore** goes through on a real local FS (#2347 self-review low).
 ///
-/// 中身のあるフォルダーをジャンクションで置き換えようとすると、退避（`MoveFileExW`）→
-/// ジャンクション作成 → 退避の `remove_empty_dir` が空でないので失敗 → 作ったジャンクションを
-/// 消して退避を元の名前へ戻す（`MoveFileExW`）。フォルダーは元の名前・元の中身で残る。
+/// When it tries to replace a folder with contents by a junction: set aside (`MoveFileExW`) →
+/// create the junction → `remove_empty_dir` on the set-aside fails because it is not empty →
+/// delete the junction that was created and restore the set-aside to its original name
+/// (`MoveFileExW`). The folder remains under its original name with its original contents.
 #[test]
 fn a_failed_replacement_on_the_real_local_fs_restores_the_folder() {
     use crate::infrastructure::local_filesystem::LocalFileSystem;
@@ -1590,12 +1659,13 @@ fn a_failed_replacement_on_the_real_local_fs_restores_the_folder() {
     let completions = notifier.completions.lock().unwrap();
     assert!(
         matches!(completions.last(), Some((_, Err(_)))),
-        "中身のあるフォルダーは置き換えずに失敗すること: {completions:?}"
+        "a folder with contents must fail without being replaced: {completions:?}"
     );
-    let meta = std::fs::symlink_metadata(dst_dir.join("d")).expect("元の名前で残ること");
+    let meta = std::fs::symlink_metadata(dst_dir.join("d"))
+        .expect("it must remain under the original name");
     assert!(
         meta.is_dir() && !meta.file_type().is_symlink(),
-        "残っているのは実フォルダー（ジャンクションではない）"
+        "what remains is a real folder (not a junction)"
     );
     assert_eq!(
         std::fs::read(dst_dir.join("d").join("child.txt")).unwrap(),
@@ -1605,10 +1675,15 @@ fn a_failed_replacement_on_the_real_local_fs_restores_the_folder() {
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
-    assert_eq!(names, vec!["d".to_string()], "退避名は残らない");
+    assert_eq!(
+        names,
+        vec!["d".to_string()],
+        "the set-aside name does not remain"
+    );
 }
 
-/// 拒否 ACE を外してから tempdir を消させる。付けたままだと器を消せず後始末が残る。
+/// Removes the deny ACE before letting the tempdir be deleted. If it were left on, the container
+/// could not be deleted and cleanup would be left over.
 struct DenyAceGuard {
     dir: PathBuf,
     sid: &'static str,
@@ -1634,20 +1709,23 @@ impl Drop for DenyAceGuard {
     }
 }
 
-/// 巻き戻しの戻し先が埋まっていたら、既存が一時名で残ったことを知らせる（#2359）。
+/// If the destination of the rollback's restore is occupied, it is reported that the existing item
+/// remained under a temporary name (#2359).
 ///
-/// 実測した経路をそのまま組む: ジャンクションで既存ファイル `j` を「上書き」→ 退避
-/// （`j.replaced`）→ 器 `j` を作るが reparse point を書けない（子フォルダーへの書き込みを
-/// 拒否）→ 器も消せない（子の DELETE と親の FILE_DELETE_CHILD を拒否）→ 巻き戻しの改名先
-/// `j` が器で埋まっている。戻しは上書きしない改名（#2347）なので `AlreadyExists` で失敗し、
-/// 既存は `j.replaced` のまま残る。以前は完了通知が「アクセスが拒否されました」だけで、
-/// 既存の名前が変わったことはどこにも出なかった（シェル経由の改名だった #2347 以前は、
-/// `FOF_RENAMEONCOLLISION` で黙って `j (2)` になっていた）。
+/// The measured route is assembled as is: "overwrite" the existing file `j` with a junction →
+/// set aside (`j.replaced`) → create the container `j` but be unable to write the reparse point
+/// (writes to the child folder are denied) → the container cannot be deleted either (the child's
+/// DELETE and the parent's FILE_DELETE_CHILD are denied) → the rollback's rename destination `j`
+/// is occupied by the container. The restore is a rename that does not overwrite (#2347), so it
+/// fails with `AlreadyExists`, and the existing item remains as `j.replaced`. Previously the
+/// completion notification said only `アクセスが拒否されました`, and nowhere did it show that the
+/// name of the existing item had changed (before #2347, when the rename went via the shell, it
+/// silently became `j (2)` through `FOF_RENAMEONCOLLISION`).
 #[test]
 fn a_junction_residue_does_not_silently_leave_the_existing_renamed() {
     use crate::infrastructure::local_filesystem::LocalFileSystem;
 
-    let sid = crate::infrastructure::user_sid::current_user_sid().expect("ユーザー SID");
+    let sid = crate::infrastructure::user_sid::current_user_sid().expect("user SID");
     let dir = tempfile::tempdir().expect("temp dir");
     let src_dir = dir.path().join("src");
     let dst_dir = dir.path().join("dst");
@@ -1663,10 +1741,11 @@ fn a_junction_residue_does_not_silently_leave_the_existing_renamed() {
         let out = std::process::Command::new("icacls")
             .args([&*dst_dir.to_string_lossy(), "/deny", &spec])
             .output()
-            .expect("icacls の起動に失敗");
-        assert!(out.status.success(), "icacls {spec} が失敗した");
+            .expect("failed to launch icacls");
+        assert!(out.status.success(), "icacls {spec} failed");
     };
-    // 以後に作る子フォルダー（＝器）へだけ効く拒否。既存 `j` はファイルなので (CI) の外。
+    // A deny that takes effect only on child folders (= the container) created from now on. The
+    // existing `j` is a file, so it is outside (CI).
     icacls(format!("*{sid}:(CI)(IO)(WA,WEA,WD,DE)"));
     icacls(format!("*{sid}:(DC)"));
 
@@ -1686,15 +1765,15 @@ fn a_junction_residue_does_not_silently_leave_the_existing_renamed() {
     let completions = notifier.completions.lock().unwrap();
     let message = match completions.last() {
         Some((op, Err(message))) if *op == file_op::CREATE_LINKS => message.clone(),
-        other => panic!("置き換えは失敗で終わること: {other:?}"),
+        other => panic!("the replacement must end in failure: {other:?}"),
     };
     assert!(
         message.starts_with("Could not put j back; it was kept as j.replaced"),
-        "既存が一時名で残ったことを知らせること: {message}"
+        "it must be reported that the existing item remained under a temporary name: {message}"
     );
     assert_eq!(
         std::fs::read(dst_dir.join("j.replaced")).unwrap(),
         b"existing",
-        "既存の中身は失われていないこと"
+        "the content of the existing item must not be lost"
     );
 }

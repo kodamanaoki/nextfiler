@@ -1,9 +1,10 @@
-//! ID ベース宛先 FS（Google Drive 相当）へのクロス FS コピー検証。
+//! Verification of cross-FS copy to an ID-based destination FS (equivalent to Google Drive).
 //!
-//! 階層パスを持たず不透明な file_id でアイテムを識別する FS では、合成パス
-//! (`{parent}/{name}`) が無効 id になる。`requires_create_before_write` /
-//! `resolve_existing` / `create_dir` の実 id 戻り値という能力で、
-//! `create_file`→`open_write(実 id)` と入れ子の親伝播が正しく機能することを確認する。
+//! On an FS that has no hierarchical paths and identifies items by an opaque file_id, a
+//! synthesized path (`{parent}/{name}`) becomes an invalid id. Through the capabilities
+//! `requires_create_before_write` / `resolve_existing` / the real-id return value of
+//! `create_dir`, this confirms that `create_file` -> `open_write(real id)` and the propagation of
+//! the parent through nesting work correctly.
 
 use super::super::cross_fs_copy_items;
 use crate::domain::error::AppError;
@@ -18,15 +19,16 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-/// Google Drive 相当の ID ベース宛先 FS を模倣するモック。
+/// A mock imitating an ID-based destination FS equivalent to Google Drive.
 ///
-/// - `requires_create_before_write()` = true（書き込み前に実体を作る）。
-/// - `create_dir` / `create_file` は入力パスではなく **新しい実 id**（`ID::{name}`）を返す。
-/// - `resolve_existing` は名前→実 id のマップで既存を解決する。
-/// - ログ・書き込みは内部 `MockFileSystem` へ委譲する。
+/// - `requires_create_before_write()` = true (the entity is created before writing).
+/// - `create_dir` / `create_file` return a **new real id** (`ID::{name}`) rather than the input
+///   path.
+/// - `resolve_existing` resolves an existing item with a name -> real id map.
+/// - Logging and writing are delegated to the inner `MockFileSystem`.
 pub(super) struct GdMockFs {
     inner: Arc<MockFileSystem>,
-    /// 名前 → 既存アイテムの実 id。`resolve_existing` がこれを引く。
+    /// Name -> real id of an existing item. `resolve_existing` looks this up.
     existing: Mutex<HashMap<String, PathBuf>>,
 }
 
@@ -80,9 +82,10 @@ impl WritableFileSystem for GdMockFs {
         name: &str,
         owner: Option<isize>,
     ) -> Result<PathBuf, AppError> {
-        let _ = self.inner.create_dir(path, name, owner); // ログ記録のため委譲
-        // 実 id は**渡された名前**から作る（#1855）。`path.file_name()` で割り戻す形だと、
-        // 名前に `/` を含むフラット id 系（Google Drive）の振る舞いをモックが再現できない。
+        let _ = self.inner.create_dir(path, name, owner); // delegated for logging
+        // The real id is built from the **name that was passed** (#1855). If it were split back
+        // with `path.file_name()`, the mock could not reproduce the behavior of a flat-id kind
+        // (Google Drive) whose names contain `/`.
         Ok(PathBuf::from(format!("ID::{name}")))
     }
     fn create_file(
@@ -91,7 +94,7 @@ impl WritableFileSystem for GdMockFs {
         name: &str,
         owner: Option<isize>,
     ) -> Result<PathBuf, AppError> {
-        let _ = self.inner.create_file(dir, name, owner); // ログ記録のため委譲
+        let _ = self.inner.create_file(dir, name, owner); // delegated for logging
         Ok(PathBuf::from(format!("ID::{name}")))
     }
     fn requires_create_before_write(&self) -> bool {
@@ -111,7 +114,7 @@ impl WritableFileSystem for GdMockFs {
             .open_write(path, size_hint, progress_callback, cancellation_token)
     }
 
-    // ─── 以降はテストで未使用。内部モックへ委譲する ───
+    // ─── The rest is unused by the tests. Delegate to the inner mock ───
     fn set_attributes(&self, path: &Path, attributes: u32) -> Result<(), AppError> {
         self.inner.set_attributes(path, attributes)
     }
@@ -181,9 +184,10 @@ impl WritableFileSystem for GdMockFs {
         self.inner
             .update_timestamps(path, created, modified, accessed, owner)
     }
-    /// 能力宣言も内部モックのものをそのまま出す（Google Drive は `ModifiedOnly`, #939）。
-    /// これを既定の `None` のままにすると、フォルダーの更新日時の復元（#1486）が
-    /// 「宛先が受け付けない」として静かに素通りし、検証にならない。
+    /// The capability declaration also passes through the inner mock's as is (Google Drive is
+    /// `ModifiedOnly`, #939). If this were left at the default `None`, the restoration of folder
+    /// modification times (#1486) would silently slip through as "the destination does not
+    /// accept it", and nothing would be verified.
     fn timestamp_change_support(&self) -> crate::domain::file_system::TimestampSupport {
         self.inner.timestamp_change_support()
     }
@@ -191,7 +195,8 @@ impl WritableFileSystem for GdMockFs {
 
 fn no_op_progress(_: ProgressInfo) {}
 
-/// テスト用: 常に Overwrite で `cross_fs_copy_items` を呼び、outcomes を破棄して Result を返す。
+/// For tests: always calls `cross_fs_copy_items` with Overwrite, discards the outcomes, and
+/// returns the Result.
 fn run_gd_copy(
     srcs: Vec<PathBuf>,
     src_fs: Arc<dyn FileSystem>,
@@ -201,7 +206,7 @@ fn run_gd_copy(
     run_gd_copy_with(srcs, src_fs, dest_dir, dest_fs, false)
 }
 
-/// [`run_gd_copy`] のフォルダー更新日時保持あり版（#1486）。
+/// A version of [`run_gd_copy`] with folder modification time preservation (#1486).
 fn run_gd_copy_preserving_dir_times(
     srcs: Vec<PathBuf>,
     src_fs: Arc<dyn FileSystem>,
@@ -211,7 +216,7 @@ fn run_gd_copy_preserving_dir_times(
     run_gd_copy_with(srcs, src_fs, dest_dir, dest_fs, true)
 }
 
-/// [`run_gd_copy`] の衝突時の選択を差し替えられる版（#1878）。
+/// A version of [`run_gd_copy`] whose choice on a conflict can be swapped (#1878).
 fn run_gd_copy_choosing(
     srcs: Vec<PathBuf>,
     src_fs: Arc<dyn FileSystem>,
@@ -274,7 +279,7 @@ fn open_write_paths(calls: &[CallLog]) -> Vec<PathBuf> {
         .collect()
 }
 
-/// `create_dir` が作りに行った場所（`(親, 名前)` を連結した綴り）。
+/// Where `create_dir` went to create (the spelling with `(parent, name)` joined).
 fn create_dir_paths(calls: &[CallLog]) -> Vec<PathBuf> {
     calls
         .iter()
@@ -285,8 +290,8 @@ fn create_dir_paths(calls: &[CallLog]) -> Vec<PathBuf> {
         .collect()
 }
 
-/// `create_dir` へ渡った `(親, 名前)` の対そのもの（#1855）。連結した綴りでは、名前に区切りが
-/// 含まれるときにどう割れたかが見えない。
+/// The `(parent, name)` pairs themselves that were passed to `create_dir` (#1855). With the
+/// joined spelling, how a name containing a separator got split cannot be seen.
 fn create_dir_calls(calls: &[CallLog]) -> Vec<(PathBuf, String)> {
     calls
         .iter()
@@ -308,9 +313,9 @@ fn create_file_calls(calls: &[CallLog]) -> Vec<(PathBuf, String)> {
 }
 
 // -------------------------------------------------------------------------
-// Test 1: Local → ID ベース宛先（ファイル単体）
-// create_file で実 id を得てから open_write(実 id) されることを検証する。
-// 合成パスへ open_write してはならない（#447 の 404 の原因）。
+// Test 1: Local → ID-based destination (a single file)
+// Verifies that open_write(real id) happens after obtaining the real id with create_file.
+// open_write must not be done to a synthesized path (the cause of the 404 in #447).
 // -------------------------------------------------------------------------
 #[test]
 fn test_local_to_id_based_file_copy() {
@@ -323,7 +328,7 @@ fn test_local_to_id_based_file_copy() {
     let src_fs: Arc<dyn FileSystem> = Arc::new(src);
     let dest_fs: Arc<dyn FileSystem> = Arc::new(GdMockFs::new(dest_inner.clone()));
 
-    // 宛先フォルダーは不透明な file_id
+    // The destination folder is an opaque file_id
     let dest_dir = PathBuf::from("FOLDER_ROOT");
 
     let result = run_gd_copy(vec![file_path], src_fs, dest_dir, dest_fs);
@@ -331,35 +336,35 @@ fn test_local_to_id_based_file_copy() {
 
     let calls = dest_inner.get_calls();
 
-    // create_file が宛先フォルダー id 直下に対して呼ばれる
+    // create_file is called directly under the destination folder id
     assert_eq!(
         create_file_calls(&calls),
         vec![(PathBuf::from("FOLDER_ROOT"), "doc.txt".to_string())],
-        "create_file が宛先フォルダー id へ呼ばれるべき"
+        "create_file should be called with the destination folder id"
     );
 
-    // open_write は create_file が返した実 id に対して行われる（合成パスではない）
+    // open_write is done to the real id that create_file returned (not a synthesized path)
     let writes = open_write_paths(&calls);
     assert!(
         writes.contains(&PathBuf::from("ID::doc.txt")),
-        "open_write は実 id に対して行われるべき; got: {:?}",
+        "open_write should be done to the real id; got: {:?}",
         writes
     );
     assert!(
         !writes.contains(&PathBuf::from("FOLDER_ROOT\\doc.txt")),
-        "合成パスへ open_write してはならない; got: {:?}",
+        "open_write must not be done to a synthesized path; got: {:?}",
         writes
     );
 
     let written = dest_inner
         .get_write_data(&PathBuf::from("ID::doc.txt"))
-        .expect("実 id 宛にデータが書き込まれるべき");
+        .expect("data should be written to the real id");
     assert_eq!(written, content);
 }
 
 // -------------------------------------------------------------------------
-// Test 2: Local 入れ子ディレクトリ → ID ベース宛先
-// create_dir が返す実 id が子の親として伝播することを検証する。
+// Test 2: Local nested directories → ID-based destination
+// Verifies that the real id returned by create_dir is propagated as the parent of the child.
 // -------------------------------------------------------------------------
 #[test]
 fn test_local_to_id_based_nested_dir_copy() {
@@ -408,62 +413,65 @@ fn test_local_to_id_based_nested_dir_copy() {
     let calls = dest_inner.get_calls();
     let dirs = create_dir_paths(&calls);
 
-    // parent は宛先フォルダー id 直下に作成される
+    // parent is created directly under the destination folder id
     assert!(
         dirs.iter().any(|p| p.parent() == Some(Path::new("ROOT"))),
-        "parent は ROOT 直下に作成されるべき; got: {:?}",
+        "parent should be created directly under ROOT; got: {:?}",
         dirs
     );
-    // child は parent の「実 id」(ID::parent) 直下に作成される（親伝播）
+    // child is created directly under parent's "real id" (ID::parent) (parent propagation)
     assert!(
         dirs.iter()
             .any(|p| p.parent() == Some(Path::new("ID::parent"))),
-        "child は parent の実 id 直下に作成されるべき; got: {:?}",
+        "child should be created directly under parent's real id; got: {:?}",
         dirs
     );
 
-    // file は child の「実 id」(ID::child) 直下へ create_file される（親伝播）
+    // file is create_file'd directly under child's "real id" (ID::child) (parent propagation)
     assert_eq!(
         create_file_calls(&calls),
         vec![(PathBuf::from("ID::child"), "file.txt".to_string())],
-        "file は child の実 id 直下へ create_file されるべき"
+        "file should be create_file'd directly under child's real id"
     );
 
-    // open_write は file の実 id に対して行われる
+    // open_write is done to file's real id
     let writes = open_write_paths(&calls);
     assert!(
         writes.contains(&PathBuf::from("ID::file.txt")),
-        "open_write は file の実 id に対して行われるべき; got: {:?}",
+        "open_write should be done to file's real id; got: {:?}",
         writes
     );
 
     let written = dest_inner
         .get_write_data(&PathBuf::from("ID::file.txt"))
-        .expect("実 id 宛にデータが書き込まれるべき");
+        .expect("data should be written to the real id");
     assert_eq!(written, content);
 }
 
 // -------------------------------------------------------------------------
-// Test 2b: 名前に区切りを含むフォルダー → ID ベース宛先（#1855）
-// `(親, 名前)` の対がそのまま届き、配下は器の実 id を親にすること。
+// Test 2b: A folder whose name contains a separator → ID-based destination (#1855)
+// The `(parent, name)` pair arrives as is, and what is below takes the container's real id as
+// its parent.
 // -------------------------------------------------------------------------
 
-/// クロス FS コピーは **`create_dir` へ `(親, 名前)` を分けて渡す**（#1855）。
+/// A cross-FS copy **passes `(parent, name)` to `create_dir` separately** (#1855).
 ///
-/// 連結してから割り戻す形だったころは、名前に `/` を含むフォルダーが「名前 `b`・親
-/// `FOLDER_ROOT/a`」へ割れて、フラット id 系の宛先では実在しない親 id を指していた。ここで
-/// `create_dir_calls`（連結前の対）を見るのが要点——`create_dir_paths` のように連結して比べると、
-/// **割れていても連結し直せば同じ綴りに戻る**ので変異が素通りする。
+/// When it was joined and then split back, a folder whose name contains `/` got split into
+/// "name `b`, parent `FOLDER_ROOT/a`", which on a flat-id destination pointed at a parent id that
+/// does not exist. The point is to look at `create_dir_calls` (the pairs before joining) here —
+/// comparing joined ones, as `create_dir_paths` does, lets a mutation slip through, because
+/// **even if it was split, joining it again gives back the same spelling**.
 ///
-/// 配下の `create_file` が器の実 id（`ID::a/b`）を親に取るところまで見るのは、親 id が壊れれば
-/// 配下も道連れになるため。
+/// It also checks that the `create_file` below takes the container's real id (`ID::a/b`) as its
+/// parent, because if the parent id breaks, what is below goes down with it.
 #[test]
 fn cross_fs_copy_passes_a_name_with_a_separator_unjoined() {
     let src = MockFileSystem::new(vec![]);
 
     let top = PathBuf::from("C:\\src");
-    // 出所のパスは区切りを持てない（Windows の `Path`）ので、**一覧が返す名前**のほうに
-    // 区切りを持たせる。Drive の Web UI で作られた `a/b` を列挙したときと同じ形。
+    // A source path cannot hold a separator (Windows `Path`), so the separator is put in the
+    // **name the listing returns**. The same shape as when an `a/b` created in Drive's Web UI is
+    // enumerated.
     let dir = PathBuf::from("C:\\src\\a_b");
     let file = PathBuf::from("C:\\src\\a_b\\file.txt");
     let content = b"separator".to_vec();
@@ -509,18 +517,18 @@ fn cross_fs_copy_passes_a_name_with_a_separator_unjoined() {
             (PathBuf::from("FOLDER_ROOT"), "src".to_string()),
             (PathBuf::from("ID::src"), "a/b".to_string()),
         ],
-        "`(親 id, 名前)` の対がそのまま届くべき（連結して割り戻さない）"
+        "the `(parent id, name)` pair should arrive as is (not joined and split back)"
     );
     assert_eq!(
         create_file_calls(&calls),
         vec![(PathBuf::from("ID::a/b"), "file.txt".to_string())],
-        "配下は器の実 id を親に取るべき"
+        "what is below should take the container's real id as its parent"
     );
 }
 
 // -------------------------------------------------------------------------
-// Test 3: 同名既存への上書き — resolve_existing で重複を生成しない
-// 既存 id へ直接 open_write し、create_file（新規 id）は呼ばれない。
+// Test 3: Overwriting a same-named existing item — resolve_existing does not create a duplicate
+// open_write goes directly to the existing id, and create_file (a new id) is not called.
 // -------------------------------------------------------------------------
 #[test]
 fn test_local_to_id_based_overwrite_no_duplicate() {
@@ -531,7 +539,7 @@ fn test_local_to_id_based_overwrite_no_duplicate() {
 
     let dest_inner = Arc::new(MockFileSystem::new(vec![]));
     let src_fs: Arc<dyn FileSystem> = Arc::new(src);
-    // 既存ファイル dup.txt → 実 id "EXISTING_ID"
+    // Existing file dup.txt → real id "EXISTING_ID"
     let dest_fs: Arc<dyn FileSystem> =
         Arc::new(GdMockFs::new(dest_inner.clone()).with_existing("dup.txt", "EXISTING_ID"));
 
@@ -542,33 +550,35 @@ fn test_local_to_id_based_overwrite_no_duplicate() {
 
     let calls = dest_inner.get_calls();
 
-    // 新規 id を作らない（重複防止）
+    // No new id is created (duplicate prevention)
     assert!(
         create_file_calls(&calls).is_empty(),
-        "上書き時は create_file を呼んではならない; got: {:?}",
+        "create_file must not be called on overwrite; got: {:?}",
         create_file_calls(&calls)
     );
 
-    // 既存 id へ直接書き込む
+    // Write directly to the existing id
     let writes = open_write_paths(&calls);
     assert_eq!(
         writes,
         vec![PathBuf::from("EXISTING_ID")],
-        "open_write は既存 id に対して 1 回だけ行われるべき"
+        "open_write should be done exactly once to the existing id"
     );
 
     let written = dest_inner
         .get_write_data(&PathBuf::from("EXISTING_ID"))
-        .expect("既存 id 宛に上書きされるべき");
+        .expect("it should be overwritten at the existing id");
     assert_eq!(written, content);
 }
 
-/// ID ベース宛先でも、作ったフォルダーの更新日時は戻せる（#1486）。
+/// Even on an ID-based destination, the modification times of the folders created can be
+/// restored (#1486).
 ///
-/// 書き戻し先は **`create_dir` が返した実 id**（`ID::parent` / `ID::child`）でなければならない。
-/// 転送前に採った相対セグメント列を宛先へ連結する形（ネイティブ経路の採り方）だと、ここでは
-/// `ROOT/parent` のような**無効な id** になり、実体には届かない——だからストリーミング経路は
-/// 収集をループの中で行う。
+/// The write-back target must be the **real id that `create_dir` returned** (`ID::parent` /
+/// `ID::child`). With the form that joins the relative segment list collected before the
+/// transfer onto the destination (how the native route collects), it would become an **invalid
+/// id** such as `ROOT/parent` here and would not reach the entity — which is why the streaming
+/// route does the collection inside the loop.
 #[test]
 fn test_id_based_dest_restores_dir_times_on_real_ids() {
     let stamp = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
@@ -611,23 +621,26 @@ fn test_id_based_dest_restores_dir_times_on_real_ids() {
             _ => None,
         })
         .collect();
-    // 深いほうが先。合成パス（`ROOT/parent` 等）は 1 つも出てはならない。
+    // The deeper one comes first. Not a single synthesized path (`ROOT/parent`, etc.) may
+    // appear.
     assert_eq!(
         touched,
         vec![PathBuf::from("ID::child"), PathBuf::from("ID::parent")],
-        "実 id へ、深いほうから書き戻すべき; got: {:?}",
+        "should write back to the real ids, deeper one first; got: {:?}",
         touched
     );
 }
 
-/// ID ベース宛先では、**ファイル**の更新日時も `create_file` が返した実 id へ書く（#1827）。
+/// On an ID-based destination, the **file's** modification time is also written to the real id
+/// that `create_file` returned (#1827).
 ///
-/// 合成パス（`ROOT/a.txt`）は Google Drive では無効な id で、そこへ書いても実体には届かない
-/// ——`open_write` の宛先と同じ値を使わなければならない。ここが割れると、バイトは正しい
-/// 実体へ載るのに日時だけ届かない（しかもベストエフォートなのでエラーは出ない）という、
-/// 最も気付きにくい形になる。
+/// A synthesized path (`ROOT/a.txt`) is an invalid id on Google Drive, and writing to it does not
+/// reach the entity — the same value as `open_write`'s destination must be used. If this splits,
+/// the bytes land on the correct entity but only the time fails to arrive (and since it is best
+/// effort, no error appears), which is the hardest form to notice.
 ///
-/// 設定はオフ（フォルダーの保持を頼んでいない）。ファイル側は設定に依らないことも同時に見る。
+/// The setting is off (preserving folders was not requested). This also checks at the same time
+/// that the file side does not depend on the setting.
 #[test]
 fn test_id_based_dest_stamps_files_on_the_real_id() {
     let stamp = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
@@ -657,10 +670,11 @@ fn test_id_based_dest_stamps_files_on_the_real_id() {
     assert_eq!(
         touched,
         vec![PathBuf::from("ID::a.txt")],
-        "実 id へ書き戻すべき; got: {:?}",
+        "should write back to the real id; got: {:?}",
         touched
     );
-    // 書き込みと同じ宛先であること。別々の値になっていたら上の等値だけでは気付けない。
+    // It must be the same destination as the write. If they were separate values, the equality
+    // above alone would not notice.
     let written_to: Vec<PathBuf> = calls
         .iter()
         .filter_map(|c| match c {
@@ -670,27 +684,29 @@ fn test_id_based_dest_stamps_files_on_the_real_id() {
         .collect();
     assert_eq!(
         written_to, touched,
-        "書き込み先と日時の宛先が食い違っている"
+        "the write target and the time's destination disagree"
     );
 }
 
-/// 出所を開けなかったら、宛先に**器を作らない**（#1878）。
+/// If the source cannot be opened, **no container is created** at the destination (#1878).
 ///
-/// フラット id 系（Box / Google Drive）は `open_write` に実 id が要るので書き込み先の実体を
-/// 先に作る。それを `open_read` より前に置くと、Google Drive のネイティブ形式（#1868）や
-/// Box の `web_link`（#1864）のように**本体バイトを持たない項目**をコピーしたとき、名前まで
-/// 正しい 0 バイトのファイルだけが宛先に残る——利用者からは「コピーできたが中身が空」に見え、
-/// 失敗したことすら伝わらない。#1864 は `open_read` の遅延をやめて `open_write` より前に失敗を
-/// 出したが、`create_file` はさらにその手前にあるので届いていなかった（宛先がローカルだと
-/// `open_write` が `File::create` で `open_read` の後にあるため、そこだけ見ると直って見える）。
+/// A flat-id kind (Box / Google Drive) needs a real id for `open_write`, so it creates the
+/// write-target entity first. If that is placed before `open_read`, then when copying an **item
+/// that has no body bytes**, such as Google Drive's native formats (#1868) or Box's `web_link`
+/// (#1864), only a 0-byte file with the correct name remains at the destination — to the user it
+/// looks like "the copy succeeded but the contents are empty", and the failure is not even
+/// conveyed. #1864 stopped deferring `open_read` and made the failure come out before
+/// `open_write`, but `create_file` is even earlier than that, so it was not reached (when the
+/// destination is local, `open_write` is `File::create`, which comes after `open_read`, so
+/// looking at that alone makes it appear fixed).
 ///
-/// 見るのは `create_file` が **1 回も呼ばれないこと**。「書き込みが無い」（`open_write` が 0 回）
-/// では足りない——器は `create_file` だけで出来上がる。
+/// What is checked is that `create_file` is **never called**. "No write" (`open_write` called 0
+/// times) is not enough — the container is completed by `create_file` alone.
 #[test]
 fn test_id_based_dest_creates_nothing_when_source_cannot_be_read() {
     let src = MockFileSystem::new(vec![]);
     let file_path = PathBuf::from("C:\\local\\native.gdoc");
-    // 本体バイトを持たない項目。`read_data` は仕込まない。
+    // An item with no body bytes. `read_data` is not set up.
     src.set_open_read_unsupported(file_path.clone());
 
     let dest_inner = Arc::new(MockFileSystem::new(vec![]));
@@ -701,29 +717,32 @@ fn test_id_based_dest_creates_nothing_when_source_cannot_be_read() {
 
     assert!(
         matches!(result, Err(AppError::Unsupported)),
-        "出所の失敗がそのまま伝播すべき; got: {:?}",
+        "the source's failure should propagate as is; got: {:?}",
         result
     );
 
     let calls = dest_inner.get_calls();
     assert!(
         create_file_calls(&calls).is_empty(),
-        "読めない項目に対して器を作ってはならない; got: {:?}",
+        "a container must not be created for an unreadable item; got: {:?}",
         create_file_calls(&calls)
     );
     assert!(
         open_write_paths(&calls).is_empty(),
-        "書き込みも行われないはず; got: {:?}",
+        "no write should happen either; got: {:?}",
         open_write_paths(&calls)
     );
 }
 
-/// 「両方残す」で別名を採る経路でも器を作らない（#1878）。
+/// No container is created on the route that takes another name with "Keep both" either
+/// (#1878).
 ///
-/// `create_file` の呼び出しは 2 か所ある——衝突しなかった経路と、衝突を「両方残す」（#801）で
-/// 解いて別名を採番した経路。**対で入った分岐が対でテストされているとは限らない**ので、
-/// 採番したほうも独立に見る。上書き（`Overwrite`）は既存の実 id をそのまま使うため新しい器は
-/// 増えず、その契約は `test_local_to_id_based_overwrite_no_duplicate` が既に固定している。
+/// There are 2 call sites of `create_file` — the route with no conflict, and the route that
+/// resolved a conflict with "Keep both" (#801) and numbered another name. **Branches that were
+/// introduced as a pair are not necessarily tested as a pair**, so the numbered one is also
+/// checked independently. Overwrite (`Overwrite`) uses the existing real id as is, so no new
+/// container is added, and that contract is already pinned by
+/// `test_local_to_id_based_overwrite_no_duplicate`.
 #[test]
 fn test_id_based_dest_creates_nothing_for_keep_both_when_source_cannot_be_read() {
     let src = MockFileSystem::new(vec![]);
@@ -732,7 +751,8 @@ fn test_id_based_dest_creates_nothing_for_keep_both_when_source_cannot_be_read()
 
     let dest_inner = Arc::new(MockFileSystem::new(vec![]));
     let src_fs: Arc<dyn FileSystem> = Arc::new(src);
-    // 宛先に同名が居る＝衝突する。選択は「両方残す」なので、採番した別名で新規に作る腕を通る。
+    // A same-named item exists at the destination = a conflict. The choice is "Keep both", so it
+    // goes through the arm that creates a new one under the numbered other name.
     let dest_fs: Arc<dyn FileSystem> =
         Arc::new(GdMockFs::new(dest_inner.clone()).with_existing("link.txt", "EXISTING_ID"));
 
@@ -746,24 +766,24 @@ fn test_id_based_dest_creates_nothing_for_keep_both_when_source_cannot_be_read()
 
     assert!(
         matches!(result, Err(AppError::Unsupported)),
-        "出所の失敗がそのまま伝播すべき; got: {:?}",
+        "the source's failure should propagate as is; got: {:?}",
         result
     );
 
     let calls = dest_inner.get_calls();
     assert!(
         create_file_calls(&calls).is_empty(),
-        "別名でも器を作ってはならない; got: {:?}",
+        "a container must not be created under another name either; got: {:?}",
         create_file_calls(&calls)
     );
     assert!(
         open_write_paths(&calls).is_empty(),
-        "書き込みも行われないはず; got: {:?}",
+        "no write should happen either; got: {:?}",
         open_write_paths(&calls)
     );
 }
 
-/// `Top/a.txt` と `Top/S/b.txt` を持つ出所の木（#2531）。
+/// A source tree holding `Top/a.txt` and `Top/S/b.txt` (#2531).
 fn descendants_source_tree() -> MockFileSystem {
     let src = MockFileSystem::new(vec![]);
     let top = PathBuf::from("C:\\src\\Top");
@@ -841,9 +861,11 @@ fn sorted_by_src(
     v
 }
 
-/// ID ベースの宛先へ運ぶと、配下の各項目の出所・実際の着地（実 id）・`rel_dir` が実績に載る
-/// （#2531）。フラット ID では子の境界パスが親の配下にならず、パスから導けないため。
-/// 落ちる条件: 配下を記録しない／着地に合成パスを入れる／`rel_dir` がずれる。
+/// When carried to an ID-based destination, the source, the actual landing (real id) and the
+/// `rel_dir` of each item below are recorded in the results (#2531). With flat IDs a child's
+/// boundary path does not fall under its parent's and cannot be derived from the path.
+/// Fails when: the items below are not recorded, a synthesized path is put in the landing, or
+/// `rel_dir` is off.
 #[test]
 fn cross_fs_copy_records_descendants_when_an_end_is_id_based() {
     let dest_inner = Arc::new(MockFileSystem::new(vec![]));
@@ -859,11 +881,12 @@ fn cross_fs_copy_records_descendants_when_an_end_is_id_based() {
             landing("C:\\src\\Top\\a.txt", "ID::a.txt", &["Top"]),
             landing("C:\\src\\Top\\S\\b.txt", "ID::b.txt", &["Top", "S"]),
         ]),
-        "S / a.txt / b.txt が実 id の着地と rel_dir 付きで載るべき"
+        "S / a.txt / b.txt should be recorded with their real-id landing and rel_dir"
     );
 }
 
-/// 出所が ID ベースで宛先がパス型でも記録する（#2531）。判定は両端のどちらかで足りる。
+/// It records even when the source is ID-based and the destination is path-based (#2531). Either
+/// end is enough for the decision.
 #[test]
 fn cross_fs_copy_records_descendants_when_only_the_source_is_id_based() {
     let src_fs: Arc<dyn FileSystem> = Arc::new(GdMockFs::new(Arc::new(descendants_source_tree())));
@@ -873,13 +896,15 @@ fn cross_fs_copy_records_descendants_when_only_the_source_is_id_based() {
     assert_eq!(
         outcomes[0].descendants.len(),
         3,
-        "出所だけが ID ベースでも配下 3 件を記録するべき: {:?}",
+        "should record the 3 items below even when only the source is ID-based: {:?}",
         outcomes[0].descendants
     );
 }
 
-/// 両端がパス型なら配下を記録しない（#2531）。子のキーは親のキーの配下になり接頭辞で拾えるので、
-/// 数万件の転送で使わない対をためない。落ちる条件: 判定なしに常に記録する。
+/// If both ends are path-based, the items below are not recorded (#2531). A child's key falls
+/// under its parent's key and can be picked up by prefix, so unused pairs are not accumulated in
+/// a transfer of tens of thousands of items. Fails when: it always records without the
+/// decision.
 #[test]
 fn cross_fs_copy_does_not_record_descendants_between_path_based_fs() {
     let src_fs: Arc<dyn FileSystem> = Arc::new(descendants_source_tree());
@@ -897,13 +922,14 @@ fn cross_fs_copy_does_not_record_descendants_between_path_based_fs() {
     );
     assert!(
         outcomes[0].descendants.is_empty(),
-        "パス型どうしでは空のはず: {:?}",
+        "should be empty between path-based ends: {:?}",
         outcomes[0].descendants
     );
 }
 
-/// `add_streaming` は `Copied` / `Converted` の配下だけを `descendant_items` へ写す（#2531）。
-/// `CopiedPartial` は Move で出所が残るのでタグも動かさない。落ちる条件: 種別を見ずに写す／写さない。
+/// `add_streaming` copies only the items below a `Copied` / `Converted` into `descendant_items`
+/// (#2531). `CopiedPartial` leaves the source in place on Move, so it does not move the tags
+/// either. Fails when: it copies without looking at the kind, or does not copy.
 #[test]
 fn add_streaming_carries_descendants_only_for_complete_transfers() {
     use super::super::{ItemOutcome, ItemOutcomeKind};
@@ -959,9 +985,10 @@ fn add_streaming_carries_descendants_only_for_complete_transfers() {
     );
 }
 
-/// `mark_sources_retained` は、渡した出所だけを集合に入れ、ジョブ全体の印を立てる（#2543）。
-/// 落ちる条件: 渡していない項目まで入れる／`descendant_items` に無い出所を落とす（頂点に配下が
-/// 無い項目の出所も残りうる）／印を立てない／空を渡したのに印を立てる。
+/// `mark_sources_retained` puts only the sources passed into the set and sets the whole-job mark
+/// (#2543). Fails when: it also includes items that were not passed, it drops a source that is
+/// not in `descendant_items` (the source of an item whose top has nothing below can also remain),
+/// it does not set the mark, or it sets the mark although an empty list was passed.
 #[test]
 fn mark_sources_retained_flags_only_the_given_tops() {
     use super::super::{ItemOutcome, ItemOutcomeKind};
@@ -992,21 +1019,22 @@ fn mark_sources_retained_flags_only_the_given_tops() {
         set.iter().all(|(fs, _)| {
             crate::domain::file_system::is_same_filesystem(fs.0.as_ref(), src_fs.as_ref())
         }),
-        "鍵には出所 FS が付く"
+        "the key carries the source FS"
     );
     assert!(flag);
 
-    // 何も渡さなければ、集合は空でジョブ全体の印も立たない。
+    // If nothing is passed, the set is empty and the whole-job mark is not set either.
     let (set, flag) = super::super::jobs::retained_after_marking_for_test(&src_fs, &outcomes, &[]);
     assert!(set.is_empty());
     assert!(!flag);
 }
 
-// ─── 境界パスの区間が同一性の宛先（MEGA 相当、#2763）──────────────────
+// ─── A destination whose boundary-path segment is the identity (MEGA equivalent, #2763) ───
 
-/// MEGA 相当の宛先: 書き込み前に実体を作らず（`requires_create_before_write = false`）、
-/// `create_dir` はハンドル（`H::{name}`）を返し、書いたファイルの着地は `landed_identity` で
-/// `{書き込み先}#landed` へ引き直す。`fail_dir` の名前のフォルダーは作れない。
+/// A destination equivalent to MEGA: it does not create the entity before writing
+/// (`requires_create_before_write = false`), `create_dir` returns a handle (`H::{name}`), and
+/// the landing of a written file is re-resolved with `landed_identity` to
+/// `{write target}#landed`. A folder with the name `fail_dir` cannot be created.
 struct HandleMockFs {
     inner: Arc<MockFileSystem>,
     fail_dir: Option<&'static str>,
@@ -1068,7 +1096,7 @@ impl WritableFileSystem for HandleMockFs {
             .open_write(path, size_hint, progress_callback, cancellation_token)
     }
 
-    // ─── 以降はテストで未使用。内部モックへ委譲する ───
+    // ─── The rest is unused by the tests. Delegate to the inner mock ───
     fn create_file(
         &self,
         dir: &Path,
@@ -1155,15 +1183,17 @@ fn handle_dest(fail_dir: Option<&'static str>) -> Arc<dyn FileSystem> {
     })
 }
 
-/// 書いたファイルの着地を `landed_identity` で引き直す。
+/// Re-resolves the landing of a written file with `landed_identity`.
 fn landed(dir: &str, name: &str) -> String {
     let written = crate::domain::fs_boundary_path::join_child(Path::new(dir), name);
     format!("{}#landed", written.display())
 }
 
-/// 同一性の宛先へフォルダーを運ぶと、頂点は `create_dir` の戻り値、配下はフォルダーなら
-/// `create_dir` の戻り値・ファイルなら `landed_identity` で引き直した着地で実績に載る（#2763）。
-/// 落ちる条件: 配下を記録しない（パス型と同じ扱い）／ファイルの着地に合成パスを入れる。
+/// When a folder is carried to an identity-based destination, the top is recorded in the results
+/// with the return value of `create_dir`, and what is below is recorded with the return value of
+/// `create_dir` for a folder, or the landing re-resolved with `landed_identity` for a file
+/// (#2763). Fails when: the items below are not recorded (treated like path-based), or a
+/// synthesized path is put in a file's landing.
 #[test]
 fn cross_fs_copy_into_a_handle_fs_records_landed_identities() {
     let src_fs: Arc<dyn FileSystem> = Arc::new(descendants_source_tree());
@@ -1192,7 +1222,8 @@ fn cross_fs_copy_into_a_handle_fs_records_landed_identities() {
     );
 }
 
-/// トップレベルのファイルも着地を引き直す（#2763）。落ちる条件: 実績が合成パスのまま。
+/// A top-level file also has its landing re-resolved (#2763). Fails when: the results stay a
+/// synthesized path.
 #[test]
 fn cross_fs_copy_of_a_file_into_a_handle_fs_reports_the_landed_identity() {
     let src_fs: Arc<dyn FileSystem> = Arc::new(descendants_source_tree());
@@ -1224,9 +1255,11 @@ fn cross_fs_copy_of_a_file_into_a_handle_fs_reports_the_landed_identity() {
     );
 }
 
-/// 同一性の宛先では `create_dir` の失敗を伝播する（#2763）。合成パスの親は子の書き込みで解けず、
-/// 中身の無いフォルダーなら作れていないのに `Copied` になる。
-/// 落ちる条件: パス型と同じく失敗を無視して合成パスで続ける。
+/// On an identity-based destination, the failure of `create_dir` is propagated (#2763). A
+/// synthesized-path parent cannot be resolved when writing a child, and for a folder with no
+/// contents it becomes `Copied` although nothing was created.
+/// Fails when: the failure is ignored and it continues with a synthesized path, as with
+/// path-based.
 #[test]
 fn cross_fs_copy_into_a_handle_fs_propagates_a_create_dir_failure() {
     let src_fs: Arc<dyn FileSystem> = Arc::new(descendants_source_tree());
@@ -1257,9 +1290,11 @@ fn cross_fs_copy_into_a_handle_fs_propagates_a_create_dir_failure() {
     );
 }
 
-/// 出所が同一性の FS（MEGA 相当）でも配下を記録する（#2764）。出所の子のキーの区間はハンドルで、
-/// 宛先の名前の区間へ接頭辞では差し替えられない——タグ追従は控えた着地から子ごとに組む。
-/// 落ちる条件: 出所側は `requires_create_before_write` だけを見て配下を記録しない。
+/// The items below are recorded even when the source is an identity-based FS (MEGA equivalent)
+/// (#2764). The segment of a source child's key is a handle, and cannot be swapped by prefix for
+/// the destination's name segment — tag following is built per child from the noted landing.
+/// Fails when: the source side looks only at `requires_create_before_write` and does not record
+/// the items below.
 #[test]
 fn cross_fs_copy_from_a_handle_fs_records_descendants() {
     let src_fs: Arc<dyn FileSystem> = Arc::new(HandleMockFs {

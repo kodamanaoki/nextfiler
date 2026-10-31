@@ -1,20 +1,23 @@
-//! リモートファイルの編集（#1458）の書き戻し: 一時コピーの写しを、**編集した項目そのもの**へ
-//! 上書きするジョブ。
+//! The write-back of editing a remote file (#1458): the job that overwrites **the edited item
+//! itself** with the copy of the temporary copy.
 //!
-//! # なぜ転送（コピー）を通さないか
+//! # Why it does not go through a transfer (copy)
 //!
-//! コピーは宛先を「フォルダー＋名前」で受け取り、衝突は名前で既存を引き直して上書きする
-//! （ID 方式の FS では `resolve_existing`）。Google Drive は同じフォルダーに**完全に同名の
-//! ファイルを複数**置けるので、名前で引き直すと同名の別ファイルへ書きうる——編集した B は
-//! 変わらず、別のファイル A を壊したうえでセッションは「書き戻し済み」になる（PR#2568 レビュー
-//! P1）。取得に使った項目のパス（ID 方式なら `gdrive://{id}` / `box://{id}`）をそのまま
-//! [`open_write`] へ渡せば、パス方式の FS では同じパスへの上書き、ID 方式の FS ではその ID の
-//! 実体への上書きになる——コピーが上書きのときに既存の実体へ `open_write` するのと同じ書き方で、
-//! 名前による引き直しだけを抜いた形。
+//! A copy receives its destination as "folder + name", and on a collision it looks up the
+//! existing item again by name and overwrites it (`resolve_existing` on an ID-based FS). Google
+//! Drive can hold **several files with exactly the same name** in one folder, so looking up by
+//! name can write to a different file of the same name — the edited B stays unchanged, the
+//! different file A is destroyed, and the session still becomes "written back" (PR#2568 review
+//! P1). If the path of the item used for the fetch (`gdrive://{id}` / `box://{id}` for an
+//! ID-based FS) is passed as is to [`open_write`], it becomes an overwrite of the same path on a
+//! path-based FS, and an overwrite of the entity with that ID on an ID-based FS — the same way of
+//! writing as when a copy that overwrites calls `open_write` on the existing entity, with only the
+//! re-lookup by name removed.
 //!
-//! 書き戻しは利用者が確認に答えた操作で、Undo の記録も完了一覧も要らない（取り消しは元の
-//! 内容が手元に無く成立しない）。完了経路は `Generic` で、表示中の一覧を読み直す（サイズと
-//! 更新日時が変わる）。
+//! The write-back is an operation for which the user answered a confirmation, and it needs
+//! neither an Undo record nor a completion list (undoing it does not hold, because the original
+//! content is not at hand). The completion route is `Generic`, and the displayed list is re-read
+//! (the size and the modification time change).
 //!
 //! [`open_write`]: crate::domain::file_system::WritableFileSystem::open_write
 
@@ -28,18 +31,18 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-/// 読み書きの 1 回分。キャンセルと進捗はこの単位で見る。
+/// One round of reading and writing. Cancellation and progress are checked in this unit.
 const CHUNK: usize = 256 * 1024;
 
-/// 書き戻し 1 件。
+/// One write-back.
 pub struct EditWriteBackJob {
-    /// 送る内容（一時コピーの写し。ローカルの実体パス）。
+    /// The content to send (the copy of the temporary copy; a local entity path).
     pub source: PathBuf,
-    /// 書き戻し先の FS（取得に使った FS）。
+    /// The FS to write back to (the FS used for the fetch).
     pub dest_fs: Arc<dyn FileSystem>,
-    /// 書き戻し先（取得に使った項目のパスそのもの）。
+    /// The write-back destination (the path of the item used for the fetch, as is).
     pub dest_path: PathBuf,
-    /// 進捗に出す表示名。
+    /// The display name shown in the progress.
     pub name: String,
 }
 
@@ -48,7 +51,8 @@ impl FileJob for EditWriteBackJob {
         file_op::EDIT_WRITE_BACK
     }
 
-    /// 1 ファイルの上書きで、他のファイル操作を待たせる理由が無い（取得と同じ）。
+    /// It overwrites a single file, so there is no reason to make other file operations wait (the
+    /// same as the fetch).
     fn lane(&self) -> JobLane {
         JobLane::Concurrent
     }
@@ -84,8 +88,8 @@ impl FileJob for EditWriteBackJob {
             report(written);
         }
         writer.flush().map_err(AppError::from_io)?;
-        // 書き込みハンドルを先に落とす。実体が確定するのが `flush` だとは限らない（Dropbox は
-        // `Drop` でアップロードセッションを確定する。コピーの `copy_one_item` と同じ, #1827）。
+        // Drop the write handle first. It is not always `flush` that finalizes the entity (Dropbox
+        // finalizes the upload session in `Drop`; the same as `copy_one_item` of the copy, #1827).
         drop(writer);
         (ctx.progress)(ProgressInfo {
             total_items: 1,

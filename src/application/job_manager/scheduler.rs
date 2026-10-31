@@ -1,37 +1,44 @@
-//! Exclusive レーンのキー予約（#1475）。
+//! Key reservation for the Exclusive lane (#1475).
 //!
-//! ファイル操作のジョブは、自分が触る資源のキー（[`ResourceKey`]。送信元・宛先のボリューム /
-//! 共有 / FS インスタンス）を宣言する。**キーが交わらないジョブどうしは並走できる**が、
-//! 交わるジョブは投入順に直列でなければならない（同じデバイスへの同時書き込みを避ける・
-//! 先に投入した転送の生成物を後の転送が読む）。
+//! A file-operation job declares the keys of the resources it touches ([`ResourceKey`]: the
+//! volume / share / file system instance of its source and destination). **Jobs whose keys do not
+//! intersect can run side by side**, but jobs whose keys intersect must run serially in submission
+//! order (to avoid simultaneous writes to the same device, and so that a later transfer can read
+//! what an earlier submitted transfer produced).
 //!
-//! # 「同じキューへ入れる」では表せない
+//! # "Put them in the same queue" cannot express this
 //!
-//! 競合関係は推移的でない。A（`C:`→`D:`）と B（`D:`→`E:`）は競合し、B と C（`E:`→`F:`）も
-//! 競合するが、A と C は同時に走れる。ジョブを 1 つのキューへ割り当てる形では、B をどちらへ
-//! 置いても片方の直列性が壊れるか、A と C まで不要に直列化される。よって**キーの予約**で解く:
-//! 待ち行列は 1 本だけ持ち、先頭から見て「保持中のキーとも、自分より前で待っているジョブの
-//! キーとも交わらない」ジョブを起こす。
+//! The conflict relation is not transitive. A (`C:`→`D:`) and B (`D:`→`E:`) conflict, and B and
+//! C (`E:`→`F:`) conflict too, but A and C can run at the same time. If each job is assigned to
+//! one queue, wherever B is placed either the serialization of one side breaks or A and C are
+//! needlessly serialized as well. So it is solved by **key reservation**: there is only one
+//! waiting queue, and scanning from the head it wakes every job that "intersects neither the
+//! held keys nor the keys of the jobs waiting ahead of it".
 //!
-//! # 追い越し禁止（飢餓の防止）
+//! # No overtaking (preventing starvation)
 //!
-//! 走り出せないジョブのキーは**予約済み**として後続にも見せる。こうしないと、混雑したキーを
-//! 待つ大きな転送の脇を、同じキーへの小さなジョブが延々と追い越し続けられる。予約と交わらない
-//! ジョブは通れるので、目的の並列化は失われない。結果として**キーごとの順序は投入順**に保たれ、
-//! 完了順が投入順と入れ替わる 2 本は必ずキーが交わらない（＝互いに独立）。Undo の履歴が完了順に
-//! 積む（#541）ままで済むのはこの性質による。
+//! The keys of a job that cannot start yet are shown to the jobs behind it as **reserved**.
+//! Without this, a small job on the same key could keep overtaking a large transfer that waits for
+//! a congested key, indefinitely. A job that does not intersect a reservation can pass, so the
+//! intended parallelism is not lost. As a result **the order per key is the submission order**,
+//! and two jobs whose completion order differs from their submission order never have
+//! intersecting keys (i.e. they are independent of each other). This property is why the Undo
+//! history can keep stacking in completion order (#541).
 //!
-//! # 比較は大小無視・`HashMap` の鍵にしない
+//! # Comparison ignores case and is not a `HashMap` key
 //!
-//! `\\SERVER\Share` と `\\server\share` は同じ共有で、`WNetGetUniversalNameW` は綴りの大小まで
-//! 正規化する契約を持たない。比較は [`same_wide`]（`CompareStringOrdinal(.., TRUE)`）に委ね、
-//! 大小を畳んだ正規形を別に定義しない——その正規形が `CompareStringOrdinal` と一致するかという
-//! 検証対象が増えるだけである。保持中のキーは同時実行ジョブの数だけしか無いので、線形に比べる。
+//! `\\SERVER\Share` and `\\server\share` are the same share, and `WNetGetUniversalNameW` has no
+//! contract to normalize even the case of the spelling. The comparison is delegated to
+//! [`same_wide`] (`CompareStringOrdinal(.., TRUE)`), and no separate case-folded canonical form is
+//! defined — that would only add the thing to verify, namely whether that canonical form agrees
+//! with `CompareStringOrdinal`. The held keys number only as many as the concurrently running
+//! jobs, so they are compared linearly.
 
 use crate::domain::file_system::ResourceKey;
 use crate::infrastructure::path_identity::same_wide;
 
-/// 2 つのキーが競合するか（同じ資源を指すか）。[`ResourceKey::All`] は何とでも競合する。
+/// Whether two keys conflict (point at the same resource). [`ResourceKey::All`] conflicts with
+/// everything.
 pub(super) fn conflicts(a: &ResourceKey, b: &ResourceKey) -> bool {
     match (a, b) {
         (ResourceKey::All, _) | (_, ResourceKey::All) => true,
@@ -42,10 +49,12 @@ pub(super) fn conflicts(a: &ResourceKey, b: &ResourceKey) -> bool {
     }
 }
 
-/// 待ち行列（投入順）のうち、いま走り出せるジョブの添字を昇順で返す。
+/// Returns, in ascending order, the indices of the jobs in the waiting queue (in submission order)
+/// that can start now.
 ///
-/// `held` は実行中ジョブが保持しているキー。待ち行列を先頭から見て、保持中のキーとも
-/// **自分より前のジョブのキー**とも交わらないものだけを選ぶ（追い越し禁止）。
+/// `held` is the keys held by running jobs. Scanning the queue from the head, it selects only the
+/// jobs that intersect neither the held keys nor **the keys of the jobs ahead of them** (no
+/// overtaking).
 pub(super) fn runnable(queue: &[&[ResourceKey]], held: &[&[ResourceKey]]) -> Vec<usize> {
     let mut reserved: Vec<&ResourceKey> = held.iter().flat_map(|keys| keys.iter()).collect();
     let mut out = Vec::new();
@@ -56,7 +65,7 @@ pub(super) fn runnable(queue: &[&[ResourceKey]], held: &[&[ResourceKey]]) -> Vec
         if !blocked {
             out.push(index);
         }
-        // 走り出しても待っても、後続から見れば同じ「取られたキー」。
+        // Whether it starts or waits, to the jobs behind it these are the same "taken keys".
         reserved.extend(keys.iter());
     }
     out
@@ -96,7 +105,7 @@ mod tests {
         assert_eq!(run(&queue, &held), vec![1]);
     }
 
-    /// `All` は保持中でも待ち行列でも、どちら向きにも全部を止める。
+    /// `All` blocks everything, whether it is held or in the waiting queue, in both directions.
     #[test]
     fn all_conflicts_with_everything_both_ways() {
         let held = vec![vec![ResourceKey::All]];
@@ -105,13 +114,13 @@ mod tests {
         let held = vec![vec![volume("C")]];
         assert_eq!(run(&[vec![ResourceKey::All]], &held), Vec::<usize>::new());
 
-        // 何も走っていなければ `All` も走れるが、その後ろは全部止まる。
+        // If nothing is running, `All` can run too, but everything behind it is blocked.
         let queue = vec![vec![ResourceKey::All], vec![volume("Z")]];
         assert_eq!(run(&queue, &[]), vec![0]);
     }
 
-    /// 設計文書の A / B / C。A（C→D）が走っている間、B（D→E）は待ち、C（E→F）は B の
-    /// 予約した E を追い越せない。B と交わらない X→Y は通る。
+    /// A / B / C of the design document. While A (C→D) is running, B (D→E) waits, and C (E→F)
+    /// cannot overtake the E that B reserved. X→Y, which does not intersect B, passes.
     #[test]
     fn a_blocked_job_reserves_its_keys_against_overtaking() {
         let held = vec![vec![volume("C"), volume("D")]];
@@ -123,7 +132,8 @@ mod tests {
         assert_eq!(run(&queue, &held), vec![2]);
     }
 
-    /// 綴りの大小だけが違う別名は同じキー（#1475 の比較規則）。
+    /// Aliases that differ only in the case of the spelling are the same key (the comparison rule
+    /// of #1475).
     #[test]
     fn case_only_alias_keys_conflict() {
         assert!(conflicts(
@@ -137,7 +147,7 @@ mod tests {
         assert!(!conflicts(&share(r"\\server\a"), &share(r"\\server\b")));
     }
 
-    /// 種類が違えば綴りが同じでも別の資源。
+    /// Different kinds are different resources even when the spelling is the same.
     #[test]
     fn different_kinds_never_conflict() {
         assert!(!conflicts(&volume("x"), &share("x")));

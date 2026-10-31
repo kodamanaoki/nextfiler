@@ -34,7 +34,8 @@ fn register_drive_mocks(server: &mut mockito::Server) -> (mockito::Mock, mockito
 
 fn no_op_progress(_: ProgressInfo) {}
 
-/// テスト用: 進捗 no-op・キャンセル無し・常に Overwrite で `cross_fs_copy_items` を呼ぶ。
+/// For tests: calls `cross_fs_copy_items` with no-op progress, no cancellation, and always
+/// Overwrite.
 fn run_sp_copy(
     srcs: Vec<PathBuf>,
     src_fs: Arc<dyn FileSystem>,

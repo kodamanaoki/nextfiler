@@ -1,10 +1,10 @@
-//! ネイティブ転送 / ストリーミングの振り分けテスト（Issue #456）。
+//! Routing tests for native transfer / streaming (Issue #456).
 //!
-//! `CopyJob` は「同一インスタンス かつ `supports_native_transfer()`」のときだけ
-//! ネイティブ `copy_items` を使い、それ以外は `cross_fs_copy_items`（ストリーミング）
-//! にフォールバックする。ここでは同一インスタンスでも `supports_native_transfer()`
-//! が false ならストリーミングへ流れること（および既定 true ならネイティブ維持＝回帰なし）
-//! を、`MockFileSystem` の呼び出しログで検証する。
+//! `CopyJob` uses the native `copy_items` only when "the same instance and
+//! `supports_native_transfer()`", and otherwise falls back to `cross_fs_copy_items` (streaming).
+//! Here we verify, with the `MockFileSystem` call log, that even for the same instance, when
+//! `supports_native_transfer()` is false it flows to streaming (and that with the default true the
+//! native route is kept = no regression).
 
 use super::super::{CopyJob, FileJob, JobContext};
 use crate::domain::error::AppError;
@@ -19,7 +19,8 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::SystemTime;
 
-/// `MockFileSystem` に全て委譲しつつ `supports_native_transfer()` だけ false に上書きする FS。
+/// An FS that delegates everything to `MockFileSystem` while overriding only
+/// `supports_native_transfer()` to false.
 struct NoNativeFs(MockFileSystem);
 
 impl FileSystem for NoNativeFs {
@@ -148,7 +149,7 @@ impl WritableFileSystem for NoNativeFs {
     }
 }
 
-/// `CopyJob` を 1 件ぶん組み立てて実行する。
+/// Assembles and runs one `CopyJob`.
 fn run_copy(
     src_fs: Arc<dyn FileSystem>,
     dest_fs: Arc<dyn FileSystem>,
@@ -190,30 +191,32 @@ fn same_instance_without_native_transfer_uses_streaming() {
     let calls = inner.calls.clone();
     let fs: Arc<dyn FileSystem> = Arc::new(NoNativeFs(inner));
 
-    // src も dest も同一インスタンスだが supports_native_transfer() == false。
+    // src and dest are the same instance, but supports_native_transfer() == false.
     let res = run_copy(fs.clone(), fs.clone(), src, PathBuf::from("C:\\dest"));
     assert!(res.is_ok(), "streaming copy failed: {:?}", res);
 
     let log = calls.lock().unwrap();
     assert!(
         log.iter().any(|c| matches!(c, CallLog::OpenWrite(..))),
-        "ストリーミング経路なら open_write が呼ばれるはず: {:?}",
+        "on the streaming route open_write should be called: {:?}",
         *log
     );
     assert!(
         !log.iter().any(|c| matches!(c, CallLog::CopyItems(_, _))),
-        "ネイティブ copy_items は呼ばれないはず: {:?}",
+        "native copy_items should not be called: {:?}",
         *log
     );
 }
 
-/// 検索結果（`search://`）を出所とする転送も、基底が宛先と同じならネイティブ転送へ流す（#1763）。
+/// A transfer whose source is search results (`search://`) is also routed to the native transfer if
+/// the base is the same as the destination (#1763).
 ///
-/// ペインが持つ `SearchFileSystem` は基底 FS へ能力を委譲するラッパーで、実際に `copy_items` を
-/// 実行するのは基底そのもの。にもかかわらずラッパーの番地で同一性を答えていたため、
-/// **ローカル→ローカルでもストリーミング経路**を通っていた。その結果、
-/// `docs/dev/specs/operations/commands.md` が規定する「OS のシェル転送で完結する場合は
-/// Windows 標準の競合ダイアログ」ではなくアプリ自前の上書き確認が出る、という食い違いになる。
+/// The `SearchFileSystem` held by a pane is a wrapper that delegates capabilities to the base FS,
+/// and what actually runs `copy_items` is the base itself. Nevertheless, identity was answered by
+/// the wrapper's address, so **even local → local went through the streaming route**. As a result,
+/// the app's own overwrite confirmation appeared instead of "the standard Windows conflict dialog
+/// when the OS shell transfer completes the work" that `docs/dev/specs/operations/commands.md`
+/// prescribes — a discrepancy.
 #[test]
 fn a_search_sourced_transfer_onto_its_own_base_uses_native() {
     let inner = MockFileSystem::new(vec![]);
@@ -228,20 +231,22 @@ fn a_search_sourced_transfer_onto_its_own_base_uses_native() {
     let log = calls.lock().unwrap();
     assert!(
         log.iter().any(|c| matches!(c, CallLog::CopyItems(_, _))),
-        "検索の基底が宛先と同一なら copy_items が呼ばれるはず: {:?}",
+        "if the search base is the same as the destination copy_items should be called: {:?}",
         *log
     );
     assert!(
         !log.iter().any(|c| matches!(c, CallLog::OpenWrite(..))),
-        "ネイティブ経路では open_write は呼ばれないはず: {:?}",
+        "on the native route open_write should not be called: {:?}",
         *log
     );
 }
 
-/// 剥がすのは委譲の層だけ——**基底が違えば従来どおりストリーミング**（#1763）。
+/// Only the delegation layer is peeled off — **if the base differs, it is streaming as before**
+/// (#1763).
 ///
-/// ごみ箱基点・クラウド基点の検索から別 FS へ運ぶ場合がこれに当たる。ここが緩むと、
-/// 別アカウント間でサーバーサイド copy を試みる（`is_same_filesystem` が防いでいる事故）。
+/// Carrying from a search rooted at the Recycle Bin or at the cloud to another FS falls under this.
+/// If this loosens, a server-side copy would be attempted between different accounts (an accident
+/// that `is_same_filesystem` prevents).
 #[test]
 fn a_search_over_another_base_still_streams() {
     let src_inner = MockFileSystem::new(vec![]);
@@ -264,7 +269,7 @@ fn a_search_over_another_base_still_streams() {
             .unwrap()
             .iter()
             .any(|c| matches!(c, CallLog::OpenWrite(..))),
-        "基底が違えばストリーミング経路のはず: {:?}",
+        "if the base differs it should be the streaming route: {:?}",
         *dest_calls.lock().unwrap()
     );
     assert!(
@@ -273,30 +278,31 @@ fn a_search_over_another_base_still_streams() {
             .unwrap()
             .iter()
             .any(|c| matches!(c, CallLog::CopyItems(_, _))),
-        "ネイティブ copy_items は呼ばれないはず: {:?}",
+        "native copy_items should not be called: {:?}",
         *src_calls.lock().unwrap()
     );
 }
 
-/// `WritableFileSystem::remove_empty_dir` の既定実装（#2029）は override しない限り
-/// 「持たない」＝`Ok(Unsupported)` を返す。`NoNativeFs` はこのメソッドを override しない
-/// FS の一例として使う。
+/// The default implementation of `WritableFileSystem::remove_empty_dir` (#2029) returns "not
+/// supported" = `Ok(Unsupported)` unless overridden. `NoNativeFs` is used as an example of an FS
+/// that does not override this method.
 ///
-/// 落ちる条件: 既定が `Err` を返す（対応していないだけなのに失敗として扱われる）／
-/// `Ok(Removed)` を返す（何もしていないのに「消した」と名乗る）。
+/// Fails when: the default returns `Err` (merely being unsupported is treated as a failure) /
+/// returns `Ok(Removed)` (claims to have "deleted" although it did nothing).
 #[test]
 fn the_default_remove_empty_dir_does_nothing() {
     let fs = NoNativeFs(MockFileSystem::new(vec![]));
     let result = fs.remove_empty_dir(Path::new("C:\\proj\\img"));
     assert_eq!(
-        result.expect("既定実装は Err を返さない"),
+        result.expect("the default implementation does not return Err"),
         crate::domain::file_system::EmptyDirRemoval::Unsupported
     );
 }
 
 #[test]
 fn same_instance_with_native_transfer_uses_native() {
-    // 既定（supports_native_transfer() == true）の同一インスタンスはネイティブ転送を維持する（回帰防止）。
+    // The same instance with the default (supports_native_transfer() == true) keeps native transfer
+    // (regression guard).
     let inner = MockFileSystem::new(vec![]);
     let calls = inner.calls.clone();
     let fs: Arc<dyn FileSystem> = Arc::new(inner);
@@ -308,12 +314,12 @@ fn same_instance_with_native_transfer_uses_native() {
     let log = calls.lock().unwrap();
     assert!(
         log.iter().any(|c| matches!(c, CallLog::CopyItems(_, _))),
-        "同一インスタンス＋ネイティブ対応なら copy_items が呼ばれるはず: {:?}",
+        "for the same instance with native support copy_items should be called: {:?}",
         *log
     );
     assert!(
         !log.iter().any(|c| matches!(c, CallLog::OpenWrite(..))),
-        "ネイティブ経路では open_write は呼ばれないはず: {:?}",
+        "on the native route open_write should not be called: {:?}",
         *log
     );
 }

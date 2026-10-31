@@ -1,9 +1,11 @@
-//! Exclusive レーンの並列化（#1475）——資源キーの交わらないジョブだけが並走する。
+//! Parallelization of the Exclusive lane (#1475) — only jobs whose resource keys do not intersect
+//! run concurrently.
 //!
-//! 純粋な選択規則は `scheduler.rs` のテストが持つ。ここでは `JobManager` を実際に回し、
-//! **ディスパッチャがその規則どおりにスレッドを起こす**ことと、既定（オフ）では #445 以来の
-//! FIFO 直列のままであることを固定する。ジョブは関門（`gate`）が開くまで実行中に留まる
-//! 形で、「同時に `Running` になった」「ならなかった」を観測する（#1689 の型）。
+//! The pure selection rule is covered by the tests in `scheduler.rs`. Here `JobManager` is actually
+//! run to pin down that **the dispatcher starts threads exactly according to that rule**, and that
+//! by default (off) it remains the FIFO serial order it has been since #445. Jobs stay running
+//! until the gate (`gate`) opens, and we observe whether they "became `Running` at the same time" or
+//! "did not" (the pattern of #1689).
 
 use super::super::*;
 use crate::domain::file_system::ResourceKey;
@@ -12,7 +14,8 @@ use crate::tests::wait;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// 関門が開くまで実行中に留まり、走り出した順を記録するジョブ。キーは注入する。
+/// A job that stays running until the gate opens and records the order in which jobs started. The
+/// keys are injected.
 struct KeyedGateJob {
     label: &'static str,
     keys: Vec<ResourceKey>,
@@ -31,7 +34,7 @@ impl FileJob for KeyedGateJob {
         self.started.lock().unwrap().push(self.label);
         let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
         self.max_active.fetch_max(now, Ordering::SeqCst);
-        wait::until(|| self.gate.load(Ordering::SeqCst), "関門が開くこと");
+        wait::until(|| self.gate.load(Ordering::SeqCst), "the gate opens");
         self.active.fetch_sub(1, Ordering::SeqCst);
         Ok(())
     }
@@ -45,7 +48,7 @@ impl FileJob for KeyedGateJob {
     }
 }
 
-/// `resource_keys` を宣言しない（既定＝`All`）ジョブ。
+/// A job that does not declare `resource_keys` (default = `All`).
 struct UndeclaredGateJob(KeyedGateJob);
 
 impl FileJob for UndeclaredGateJob {
@@ -112,18 +115,18 @@ impl Harness {
     fn wait_started(&self, count: usize) {
         wait::until(
             || self.started.lock().unwrap().len() >= count,
-            &format!("{count} 本のジョブの開始"),
+            &format!("start of {count} jobs"),
         );
     }
 
-    /// 関門を開けて全部終わらせる。
+    /// Opens the gate and lets everything finish.
     fn finish(&self, count: usize) {
         self.gate.store(true, Ordering::SeqCst);
         self.notifier.wait_for_completion_count(count);
     }
 }
 
-/// 並列オン: キーの交わらない 2 本は同時に `Running` になる。
+/// Parallel on: two jobs whose keys do not intersect become `Running` at the same time.
 #[test]
 fn parallel_on_runs_disjoint_jobs_concurrently() {
     let h = Harness::new(true);
@@ -138,7 +141,8 @@ fn parallel_on_runs_disjoint_jobs_concurrently() {
     h.finish(2);
 }
 
-/// 並列オン: キーが交わる 2 本は投入順に直列（2 本目は 1 本目が終わるまで `Queued`）。
+/// Parallel on: two jobs whose keys intersect run serially in submission order (the second stays
+/// `Queued` until the first finishes).
 #[test]
 fn parallel_on_keeps_overlapping_jobs_fifo() {
     let h = Harness::new(true);
@@ -146,9 +150,13 @@ fn parallel_on_keeps_overlapping_jobs_fifo() {
     h.wait_started(1);
     let b = h.submit("b", vec![volume("D"), volume("E")]);
 
-    // 来ないことの確認なので短い上限のまま（#1689）。
+    // This confirms that something does not happen, so the limit stays short (#1689).
     std::thread::sleep(std::time::Duration::from_millis(200));
-    assert_eq!(h.started(), vec!["a"], "D を共有する b が a と並走した");
+    assert_eq!(
+        h.started(),
+        vec!["a"],
+        "b, which shares D, ran concurrently with a"
+    );
     assert_eq!(h.manager.job_status(b), Some(JobStatus::Queued));
 
     h.gate.store(true, Ordering::SeqCst);
@@ -158,7 +166,8 @@ fn parallel_on_keeps_overlapping_jobs_fifo() {
     assert_eq!(h.manager.job_status(a), None);
 }
 
-/// 並列オン: 綴りの大小だけが違うキーは同じ資源（`\\SERVER\Share` と `\\server\share`）。
+/// Parallel on: keys that differ only in letter case are the same resource (`\\SERVER\Share` and
+/// `\\server\share`).
 #[test]
 fn parallel_on_treats_case_only_aliases_as_the_same_key() {
     let h = Harness::new(true);
@@ -168,14 +177,19 @@ fn parallel_on_treats_case_only_aliases_as_the_same_key() {
     let b = h.submit("b", vec![share(r"\\server\share")]);
 
     std::thread::sleep(std::time::Duration::from_millis(200));
-    assert_eq!(h.started(), vec!["a"], "大小だけが違う共有へ同時に走った");
+    assert_eq!(
+        h.started(),
+        vec!["a"],
+        "ran concurrently on shares that differ only in case"
+    );
     assert_eq!(h.manager.job_status(b), Some(JobStatus::Queued));
 
     h.finish(2);
 }
 
-/// 並列オン: 待たされたジョブのキーは後続に追い越されない（設計文書の A / B / C）。
-/// B（D→E）が A（C→D）を待つ間、C（E→F）は E を追い越せず、無関係な X→Y は通る。
+/// Parallel on: the keys of a job that was made to wait are not overtaken by later jobs (A / B / C
+/// of the design document). While B (D→E) waits for A (C→D), C (E→F) cannot overtake E, and the
+/// unrelated X→Y goes through.
 #[test]
 fn parallel_on_forbids_overtaking_a_waiting_job() {
     let h = Harness::new(true);
@@ -187,13 +201,14 @@ fn parallel_on_forbids_overtaking_a_waiting_job() {
 
     h.wait_started(2);
     std::thread::sleep(std::time::Duration::from_millis(200));
-    assert_eq!(h.started(), vec!["a", "x"], "c が待機中の b を追い越した");
+    assert_eq!(h.started(), vec!["a", "x"], "c overtook the waiting b");
 
     h.finish(4);
     assert_eq!(h.started(), vec!["a", "x", "b", "c"]);
 }
 
-/// 並列オン: `resource_keys` を宣言しないジョブは既定の `All` で、何とも並走しない。
+/// Parallel on: a job that does not declare `resource_keys` gets the default `All` and runs
+/// concurrently with nothing.
 #[test]
 fn undeclared_jobs_stay_serial_when_parallel_is_on() {
     let h = Harness::new(true);
@@ -206,7 +221,7 @@ fn undeclared_jobs_stay_serial_when_parallel_is_on() {
     assert_eq!(
         h.started(),
         vec!["u"],
-        "宣言しないジョブの脇を別キーが通った"
+        "a different key slipped past the job that declares nothing"
     );
     assert_eq!(h.manager.job_status(b), Some(JobStatus::Queued));
 
@@ -214,7 +229,8 @@ fn undeclared_jobs_stay_serial_when_parallel_is_on() {
     assert_eq!(h.max_active.load(Ordering::SeqCst), 1);
 }
 
-/// 既定（オフ）: キーが交わらなくても投入順に 1 本ずつ（#445 の直列と同じ）。
+/// Default (off): even if the keys do not intersect, jobs run one at a time in submission order
+/// (the same as the serial order of #445).
 #[test]
 fn parallel_off_keeps_disjoint_jobs_serial() {
     let h = Harness::new(false);
@@ -224,7 +240,11 @@ fn parallel_off_keeps_disjoint_jobs_serial() {
     let b = h.submit("b", vec![volume("E"), volume("F")]);
 
     std::thread::sleep(std::time::Duration::from_millis(200));
-    assert_eq!(h.started(), vec!["a"], "オフなのに並走した");
+    assert_eq!(
+        h.started(),
+        vec!["a"],
+        "ran concurrently although it is off"
+    );
     assert_eq!(h.manager.job_status(b), Some(JobStatus::Queued));
 
     h.finish(2);
@@ -232,8 +252,9 @@ fn parallel_off_keeps_disjoint_jobs_serial() {
     assert_eq!(h.max_active.load(Ordering::SeqCst), 1);
 }
 
-/// 切り替えは以後の投入から効く。オンで投入した 2 本が並走している最中にオフへ戻しても
-/// 走っている 2 本は続き、その後に投入した 1 本は両方の完了を待つ。
+/// Switching takes effect from subsequent submissions. Even if it is switched back to off while the
+/// two jobs submitted with it on are running concurrently, the two running jobs continue, and the
+/// one submitted afterwards waits for both to complete.
 #[test]
 fn turning_parallel_off_applies_to_later_submissions_only() {
     let h = Harness::new(true);
@@ -244,23 +265,27 @@ fn turning_parallel_off_applies_to_later_submissions_only() {
     h.manager.set_parallel_transfers(false);
     let c = h.submit("c", vec![volume("E")]);
     std::thread::sleep(std::time::Duration::from_millis(200));
-    // a と b は並走するので、走り出した順は決まらない（集合で見る）。
+    // a and b run concurrently, so the order in which they started is not fixed (look at it as a set).
     let mut first_two = h.started();
     first_two.sort();
-    assert_eq!(first_two, vec!["a", "b"], "オフに戻した後の投入が並走した");
+    assert_eq!(
+        first_two,
+        vec!["a", "b"],
+        "a job submitted after switching back to off ran concurrently"
+    );
     assert_eq!(h.manager.job_status(c), Some(JobStatus::Queued));
     assert_eq!(
         h.active.load(Ordering::SeqCst),
         2,
-        "実行中の 2 本は続くべき"
+        "the two running jobs should continue"
     );
 
     h.finish(3);
     assert_eq!(h.started().last(), Some(&"c"));
 }
 
-/// 待機中に中止されたジョブは、キーが空いた時点で実行せず `Cancelled` として完了する
-/// （#445 のキュー待機中キャンセルと同じ挙動が、ディスパッチャ経由でも保たれる）。
+/// A job aborted while waiting is not run when its keys become free but completes as `Cancelled`
+/// (the same behavior as #445's cancellation while queued is kept via the dispatcher too).
 #[test]
 fn a_queued_job_cancelled_while_waiting_completes_as_cancelled() {
     let h = Harness::new(true);
@@ -270,17 +295,21 @@ fn a_queued_job_cancelled_while_waiting_completes_as_cancelled() {
     h.manager.request_cancel(b);
 
     h.finish(2);
-    assert_eq!(h.started(), vec!["a"], "中止済みの b の本体が走った");
+    assert_eq!(
+        h.started(),
+        vec!["a"],
+        "the body of the already-aborted b ran"
+    );
     let completions = h.notifier.completions.lock().unwrap();
     assert!(
         completions
             .iter()
             .any(|(_, result)| *result == Err(AppError::OperationCancelled.to_string())),
-        "b は Cancelled として完了するべき: {completions:?}"
+        "b should complete as Cancelled: {completions:?}"
     );
 }
 
-/// `resource_key` の呼び出し回数を数え、パスから決めたキーを返す FS。
+/// An FS that counts the calls to `resource_key` and returns a key decided from the path.
 struct CountingFs {
     calls: AtomicUsize,
     key_of: fn(&std::path::Path) -> ResourceKey,
@@ -326,9 +355,10 @@ fn copy_job_of(fs: &Arc<dyn crate::domain::FileSystem>, items: &[&str], dest: &s
     }
 }
 
-/// ローカルボリュームのキーは**項目ごとに解く**。同じ親の兄弟でも、マウントされた
-/// フォルダー / ジャンクションは別のボリュームに解決される（PR#2072 レビュー P2）。
-/// 親単位で使い回すと `mount` 側の `D:` が予約集合から抜け、`D:` を使う別の転送が並走する。
+/// The key of a local volume is **resolved per item**. Even among siblings of the same parent, a
+/// mounted folder / junction resolves to a different volume (PR#2072 review P2). If reused per
+/// parent, the `D:` on the `mount` side drops out of the reserved set and another transfer that
+/// uses `D:` runs concurrently.
 #[test]
 fn transfer_keys_resolve_every_item_so_a_mounted_folder_keeps_its_own_volume() {
     let counting = Arc::new(CountingFs {
@@ -350,7 +380,8 @@ fn transfer_keys_resolve_every_item_so_a_mounted_folder_keeps_its_own_volume() {
 
     let keys = job.resource_keys();
 
-    // 3 項目＋宛先の 4 回。親で畳むと 2 回になり、`mount` の D: が消える。
+    // 4 calls: 3 items + the destination. Folding by parent would make it 2, and `mount`'s D: would
+    // vanish.
     assert_eq!(counting.calls.load(Ordering::SeqCst), 4);
     assert_eq!(keys.len(), 2, "{keys:?}");
     let texts: Vec<String> = keys.iter().map(|k| format!("{k:?}")).collect();
@@ -364,8 +395,9 @@ fn transfer_keys_resolve_every_item_so_a_mounted_folder_keeps_its_own_volume() {
     );
 }
 
-/// 共有（`Share`）だけは同じドライブレターで使い回す——1 レター ＝ 1 共有なので推定ではない。
-/// 数千件の選択を項目ごとに `WNetGetUniversalNameW` へ回すとディスパッチャが塞がる。
+/// Only a share (`Share`) is reused for the same drive letter — 1 letter = 1 share, so it is not a
+/// guess. Sending a selection of thousands of items to `WNetGetUniversalNameW` per item would block
+/// the dispatcher.
 #[test]
 fn transfer_keys_reuse_a_share_per_drive_letter() {
     let counting = Arc::new(CountingFs {
@@ -388,19 +420,22 @@ fn transfer_keys_reuse_a_share_per_drive_letter() {
 
     let keys = job.resource_keys();
 
-    // L: は最初の 1 回だけ解き（大小の違う `l:` も同じレター）、C: と宛先 L: は… 宛先も L: なので
-    // 使い回す。解決は L: 1 回 ＋ C: 1 回 ＝ 2 回。
+    // L: is resolved only the first time (`l:`, which differs in case, is the same letter), and for
+    // C: and the destination L: … the destination is also L:, so it is reused. Resolutions are L:
+    // once + C: once = 2.
     assert_eq!(counting.calls.load(Ordering::SeqCst), 2);
     assert_eq!(keys.len(), 2, "{keys:?}");
 }
 
-/// 並列化の旗は**投入の瞬間**に固定される（PR#2072 レビュー P2）。ディスパッチャが前の
-/// ジョブのキー解決で止まっている間に投入し、その後で旗を倒しても、投入済みのジョブは
-/// 投入時のモード（オン＝キーを解く）で扱われる。ディスパッチャ側で旗を読む形だと、
-/// 止まっている間の投入が切り替え後のモードで解かれる。
+/// The parallelization flag is fixed **at the moment of submission** (PR#2072 review P2). Even if a
+/// job is submitted while the dispatcher is stalled on the key resolution of the previous job and
+/// the flag is turned off afterwards, the already-submitted job is handled in the mode at the time
+/// of submission (on = resolve the keys). If the flag were read on the dispatcher side, a
+/// submission made during the stall would be resolved in the mode after the switch.
 #[test]
 fn the_parallel_flag_is_snapshotted_at_submit_time() {
-    /// `resource_keys` の中で関門が開くのを待つジョブ（＝ディスパッチャの `enqueue` を止める）。
+    /// A job that waits inside `resource_keys` for the gate to open (= stalls the dispatcher's
+    /// `enqueue`).
     struct SlowKeysJob {
         gate: Arc<AtomicBool>,
         entered: Arc<AtomicBool>,
@@ -414,7 +449,7 @@ fn the_parallel_flag_is_snapshotted_at_submit_time() {
         }
         fn resource_keys(&self) -> Vec<ResourceKey> {
             self.entered.store(true, Ordering::SeqCst);
-            wait::until(|| self.gate.load(Ordering::SeqCst), "キー解決の関門");
+            wait::until(|| self.gate.load(Ordering::SeqCst), "key resolution gate");
             vec![volume("A")]
         }
 
@@ -422,7 +457,7 @@ fn the_parallel_flag_is_snapshotted_at_submit_time() {
             None
         }
     }
-    /// `resource_keys` が呼ばれたかどうかを記録するジョブ。
+    /// A job that records whether `resource_keys` was called.
     struct ProbeJob {
         keys_asked: Arc<AtomicBool>,
     }
@@ -455,10 +490,10 @@ fn the_parallel_flag_is_snapshotted_at_submit_time() {
     }));
     wait::until(
         || entered.load(Ordering::SeqCst),
-        "ディスパッチャがキー解決に入ること",
+        "the dispatcher enters key resolution",
     );
 
-    // ディスパッチャが止まっている間に投入し、そのあとで旗を倒す。
+    // Submit while the dispatcher is stalled, then turn the flag off.
     let keys_asked = Arc::new(AtomicBool::new(false));
     manager.submit(Box::new(ProbeJob {
         keys_asked: keys_asked.clone(),
@@ -469,19 +504,21 @@ fn the_parallel_flag_is_snapshotted_at_submit_time() {
     notifier.wait_for_completion_count(2);
     assert!(
         keys_asked.load(Ordering::SeqCst),
-        "オンのときに投入したジョブは、旗を倒した後に取り出されてもキーを解くべき"
+        "a job submitted while on resolves its keys even if taken out after the flag is off"
     );
 }
 
-/// 1 か所でも解決できなければジョブ全体が `All`（他の全てと競合）になる。
-/// 畳み込みを `conflicts` で書くと `All` は「既にある」に見えて捨てられ、解決できた側の
-/// キーだけを持つジョブとして並走する（2026-09-13 の実機検証で `subst` 宛先が実際にそうなった）。
+/// If even one place cannot be resolved, the whole job becomes `All` (conflicts with everything
+/// else). If the folding is written with `conflicts`, `All` looks like "already present" and gets
+/// discarded, and the job runs concurrently as a job holding only the keys of the side that could be
+/// resolved (this actually happened with a `subst` destination in the real-machine verification of
+/// 2026-09-13).
 #[test]
 fn an_unresolved_location_makes_the_whole_transfer_conflict_with_everything() {
     use crate::domain::file_system::TransferSource;
     use std::path::PathBuf;
 
-    /// `resource_key` が `All` を返す FS（解決に失敗したローカル相当）。
+    /// An FS whose `resource_key` returns `All` (equivalent to a local FS whose resolution failed).
     struct UnresolvedFs;
     impl crate::domain::FileSystem for UnresolvedFs {
         fn list_directory(
@@ -526,13 +563,15 @@ fn an_unresolved_location_makes_the_whole_transfer_conflict_with_everything() {
     let keys = job.resource_keys();
     assert!(
         matches!(keys.as_slice(), [ResourceKey::All]),
-        "解決できない宛先を持つジョブは All だけを持つべき: {keys:?}"
+        "a job with an unresolvable destination should hold only All: {keys:?}"
     );
 }
 
-/// `JobManager` が落ちたらディスパッチャスレッドも終わる（投入口の切断で知る）。
-/// 完了通知を投入と同じチャネルに載せていた形では、受信側が自分で送信端を握るため切断が
-/// 成立せず、`JobManager` を作るたびにスレッドが 1 本ずつ眠ったまま残った。
+/// When `JobManager` is dropped, the dispatcher thread ends too (it learns of this through the
+/// disconnection of the submission entry). In the form where the completion notification was carried
+/// on the same channel as submissions, the receiving side held the sending end itself, so the
+/// disconnection never happened and one thread was left sleeping every time a `JobManager` was
+/// created.
 #[test]
 fn the_dispatcher_thread_exits_after_the_manager_is_dropped() {
     let mut h = Harness::new(true);
@@ -543,7 +582,7 @@ fn the_dispatcher_thread_exits_after_the_manager_is_dropped() {
         .manager
         ._dispatcher_thread
         .take()
-        .expect("ディスパッチャのハンドル");
+        .expect("the dispatcher's handle");
     drop(h);
 
     let (tx, rx) = std::sync::mpsc::channel();
@@ -552,10 +591,11 @@ fn the_dispatcher_thread_exits_after_the_manager_is_dropped() {
         let _ = tx.send(());
     });
     rx.recv_timeout(wait::ASYNC_RESULT_TIMEOUT)
-        .expect("ディスパッチャスレッドが JobManager の drop 後に終了すること");
+        .expect("the dispatcher thread must end after JobManager is dropped");
 }
 
-/// 落ちた後も待ち行列に残っていたジョブは走らせ切る（#445 の単一ワーカーと同じ）。
+/// Jobs that remained in the queue even after the drop are run to the end (the same as #445's
+/// single worker).
 #[test]
 fn jobs_still_queued_when_the_manager_drops_are_run_to_completion() {
     let h = Harness::new(false);

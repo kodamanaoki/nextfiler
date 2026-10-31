@@ -1,12 +1,15 @@
-//! 集中複写 / 集中移動（#1479）の検証。
+//! Verification of flatten copy / flatten move (#1479).
 //!
-//! 階層再現（#1645, [`keep_folders_tests`]）と**対の向き**——収集は同じで、所在をサブフォルダー
-//! へ切る代わりに**名前の頭へ畳む**。したがって見るところも対になる:
+//! This is the **opposite direction** of the hierarchy-preserving copy (#1645,
+//! [`keep_folders_tests`]) — the collection is the same, but instead of cutting the location into
+//! subfolders it **folds the location into the head of the name**. What is checked is therefore
+//! paired as well:
 //!
-//! - 名前の組み立て（[`TransferSource::with_flattened_name`]）——畳む / 畳まないの境目。
-//! - グループ分けは**割れない**（`rel_dir` を使わないので宛先は 1 つ）。
-//! - FS 境界へ**宛先名が届く**こと。ここを見ないと、名前を組む側だけが正しくて誰も使って
-//!   いない、という壊れ方に気付けない。
+//! - Building the name ([`TransferSource::with_flattened_name`]) — the boundary between folding
+//!   and not folding.
+//! - Grouping **does not split** (`rel_dir` is not used, so there is exactly one destination).
+//! - The **destination name reaches** the FS boundary. Without checking this, a breakage where
+//!   only the side that builds the name is correct and nobody uses it goes unnoticed.
 //!
 //! [`keep_folders_tests`]: super::keep_folders_tests
 
@@ -20,19 +23,22 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-/// 既定の区切り（`_`）。設定を通した解釈は `domain::config` 側で見る。
+/// The default separator (`_`). How a setting is interpreted is checked on the `domain::config`
+/// side.
 const SEP: char = crate::domain::file_name::DEFAULT_FLATTEN_SEPARATOR;
 
 fn mock_fs() -> Arc<dyn FileSystem> {
     Arc::new(MockFileSystem::new(vec![]))
 }
 
-/// 一覧が載せた所在。ローカル検索の区切り（`\`）で書く。空文字は「所在なし」。
+/// The location the list carried. Written with the local search separator (`\`). An empty string
+/// means "no location".
 fn rel(joined: &str) -> Option<RelativeLocation> {
     RelativeLocation::from_joined(joined, '\\')
 }
 
-/// `(パス, 所在)` から、全項目が同一 FS の**集中複写用**の項目列を作る。
+/// Builds, from `(path, location)` pairs, the item list for a **flatten copy** in which every
+/// item is on the same FS.
 fn srcs(items: &[(&str, &str)], fs: &Arc<dyn FileSystem>) -> Vec<TransferSource> {
     items
         .iter()
@@ -48,18 +54,20 @@ fn srcs(items: &[(&str, &str)], fs: &Arc<dyn FileSystem>) -> Vec<TransferSource>
         .collect()
 }
 
-/// ジョブを 1 件実行する（進捗 no-op・キャンセル無し・上書きは常に「上書き」）。
+/// Runs one job (progress is a no-op, no cancellation, and overwrite always answers
+/// "Overwrite").
 fn run_job(job: impl FileJob) -> Result<(), AppError> {
     run_job_capture(job).0
 }
 
-/// ジョブを実行し、結果と捕捉した `transfer_undo`（#560）の両方を返す。
+/// Runs the job and returns both the result and the captured `transfer_undo` (#560).
 fn run_job_capture(job: impl FileJob) -> (Result<(), AppError>, Option<TransferUndoInfo>) {
     let (res, undo, _) = run_job_with(job, OverwriteChoice::Overwrite);
     (res, undo)
 }
 
-/// 上書きの選択を指定してジョブを実行し、実績と一覧（#1904）まで返す。
+/// Runs the job with the given overwrite choice and returns the results and the list (#1904)
+/// as well.
 fn run_job_with(
     job: impl FileJob,
     choice: OverwriteChoice,
@@ -86,12 +94,12 @@ fn run_job_with(
     (res, undo, report)
 }
 
-/// `fs` が転送で受け取った宛先名の列（呼び出しごとに 1 本）。
+/// The destination names `fs` received in transfers (one list per call).
 fn dest_names(fs: &MockFileSystem) -> Vec<Vec<Option<String>>> {
     fs.transfer_dest_names.lock().unwrap().clone()
 }
 
-/// `fs` に記録された `CopyItems` の `(元パス列, 宛先)` 列。
+/// The `(source path list, destination)` pairs of the `CopyItems` calls recorded on `fs`.
 fn copied(fs: &MockFileSystem) -> Vec<(Vec<PathBuf>, PathBuf)> {
     fs.calls
         .lock()
@@ -104,9 +112,9 @@ fn copied(fs: &MockFileSystem) -> Vec<(Vec<PathBuf>, PathBuf)> {
         .collect()
 }
 
-// ---- 名前の組み立て（TransferSource::with_flattened_name）----
+// ---- Building the name (TransferSource::with_flattened_name) ----
 
-/// 所在のセグメントが区切りで連結され、名前の頭に付く。
+/// The segments of the location are joined with the separator and put at the head of the name.
 #[test]
 fn the_location_segments_are_folded_into_the_name() {
     let fs = mock_fs();
@@ -116,17 +124,18 @@ fn the_location_segments_are_folded_into_the_name() {
     );
 }
 
-/// 所在が無い項目（通常のフォルダー・`pinned://`・ツリー）は**出所の名前のまま**。
+/// An item without a location (a regular folder, `pinned://`, the tree) keeps **the name it has
+/// at the source**.
 ///
-/// 通常のフォルダー一覧で集中複写を実行しても素のコピーと同じ結果になる、という仕様が
-/// ここで決まる。
+/// This fixes the specification that running a flatten copy on a regular folder listing gives
+/// the same result as a plain copy.
 #[test]
 fn the_name_is_untouched_without_a_location() {
     let fs = mock_fs();
     assert_eq!(srcs(&[("C:\\proj\\x.rs", "")], &fs)[0].dest_name, None);
 }
 
-/// 区切り文字は差し替えられる（設定 `file_operations.flatten_separator`, #1479）。
+/// The separator can be replaced (setting `file_operations.flatten_separator`, #1479).
 #[test]
 fn the_separator_is_configurable() {
     let fs = mock_fs();
@@ -140,23 +149,25 @@ fn the_separator_is_configurable() {
     assert_eq!(source.dest_name, Some("src-a-x.rs".to_string()));
 }
 
-/// **絶対所在は畳まない**（#1772）。タグ集約（`tag://{id}`）の所在は起点を持たないので、
-/// ドライブレターやサーバー URL が名前の頭に付いてしまう。
+/// **An absolute location is never folded** (#1772). The location of the tag aggregation
+/// (`tag://{id}`) has no origin, so a drive letter or a server URL would end up at the head of
+/// the name.
 ///
-/// 判定は [`RelativeLocation::root`] の有無で、**「`C:` が実名にならないこと」に頼らない**
-/// ——`root` をセグメントの外へ移した時点で、残りは `work` / `docs` という実名として通る
-/// （#1757 の「ガードとして効いていたのが偶然なら、形を変えた時点でその偶然は消える」）。
+/// The decision rests on whether [`RelativeLocation::root`] is present, and **does not rely on
+/// "`C:` not being a real name"** — once `root` is moved out of the segments, what remains
+/// passes as the real names `work` / `docs` (#1757: "if a guard worked by accident, that
+/// accident disappears the moment its shape changes").
 #[test]
 fn an_absolute_location_is_never_folded() {
     let fs = mock_fs();
     let cases: Vec<(&str, &str, Vec<&str>)> = vec![
-        ("ドライブルート", "C:\\", vec!["work", "docs"]),
+        ("drive root", "C:\\", vec!["work", "docs"]),
         (
-            "サーバールート",
+            "root of a server (a connection file system, SFTP)",
             "sftp://alice@example.com:22/",
             vec!["home"],
         ),
-        ("ルート直下（セグメントなし）", "C:\\", Vec::new()),
+        ("directly under the root (no segments)", "C:\\", Vec::new()),
     ];
     for (why, root, segments) in cases {
         let location = RelativeLocation::absolute(
@@ -164,103 +175,108 @@ fn an_absolute_location_is_never_folded() {
             segments.iter().map(|s| Arc::from(*s)).collect(),
             '\\',
         )
-        .expect("空でない所在");
+        .expect("non-empty location");
         let source =
             TransferSource::all_from(vec![PathBuf::from("C:\\work\\docs\\x.rs")], Vec::new(), &fs)
                 .remove(0)
                 .with_flattened_name(Some(&location), "x.rs", SEP);
         assert_eq!(
             source.dest_name, None,
-            "{why}: 絶対所在は宛先の名前へ畳んでも意味が無い"
+            "{why}: folding an absolute location into the destination name is meaningless"
         );
     }
 }
 
-/// 畳んだ名前が**宛先で実名にならない**なら出所の名前のまま置く。
+/// If the folded name **would not be a real name at the destination**, the source name is kept.
 ///
-/// **セグメントは 1 つずつ渡す**（`RelativeLocation::new` の経路）。ここを `from_joined` で
-/// 組むと、テスト側が検証対象と同じ取り違えをしてしまい、区切り入りの名前を作れない
-/// ——Google Drive はフォルダー名に `/` を置けるので、`2024/Q1` という 1 つのフォルダーが
-/// 所在に現れうる。
+/// **Pass the segments one at a time** (the `RelativeLocation::new` route). Building them with
+/// `from_joined` here would make the test make the same mix-up as the code under test, and it
+/// could not create a name that contains the separator — Google Drive allows `/` in a folder
+/// name, so a single folder `2024/Q1` can appear in a location.
 #[test]
 fn a_name_that_would_not_be_a_plain_name_is_left_alone() {
     let fs = mock_fs();
     let cases: Vec<(&str, Vec<&str>, char)> = vec![
-        ("名前に / を含む（Google Drive）", vec!["2024/Q1"], SEP),
-        ("名前に \\ を含む", vec!["a\\b"], SEP),
-        ("代替データストリーム", vec!["a:b"], SEP),
-        ("区切り文字そのものが使えない綴り", vec!["src"], '/'),
+        ("name contains / (Google Drive)", vec!["2024/Q1"], SEP),
+        ("name contains \\", vec!["a\\b"], SEP),
+        ("alternate data stream", vec!["a:b"], SEP),
+        ("separator character itself unusable", vec!["src"], '/'),
     ];
     for (why, segments, separator) in cases {
         let location = RelativeLocation::new(segments.iter().map(|s| Arc::from(*s)).collect(), '|')
-            .expect("空でない所在");
+            .expect("non-empty location");
         let source =
             TransferSource::all_from(vec![PathBuf::from("C:\\proj\\x.rs")], Vec::new(), &fs)
                 .remove(0)
                 .with_flattened_name(Some(&location), "x.rs", separator);
         assert_eq!(
             source.dest_name, None,
-            "{why}: 畳むと宛先で名前にできないので出所の名前へ倒すべき"
+            "{why}: folding would give a name unusable at the destination, so it should fall back to the source name"
         );
     }
 }
 
-/// **`is_plain_child_name` を通るだけでは足りない**（レビュー P2）。
+/// **Passing `is_plain_child_name` is not enough** (review P2).
 ///
-/// 所在のセグメントは列挙した FS の実名で、Google Drive はフォルダー名に `*` や `?` を置ける。
-/// あちらが弾くのは空・`.`・`..`・`/` `\` `:` だけなので、`a*b_x.txt` を「検証済みの宛先名」
-/// として渡してしまい、ローカルへの集中複写が新名の時点で転送失敗する——「実名にならないなら
-/// 出所の名前のまま」という規約が、弾く条件にこの綴りが入って初めて成り立つ。
+/// The segments of a location are real names on the enumerated FS, and Google Drive allows `*`
+/// and `?` in a folder name. That function rejects only empty, `.`, `..`, `/` `\` and `:`, so
+/// `a*b_x.txt` would be handed over as a "validated destination name" and a flatten copy to
+/// local would fail the transfer at the new name — the rule "if it would not be a real name,
+/// keep the source name" holds only once this spelling is among the rejected conditions.
 ///
-/// 長さも同じ枠で見る。255 UTF-16 単位を超える名前はどの宛先でも拒否されるので、作らない。
+/// The length is checked in the same frame. A name over 255 UTF-16 units is rejected by every
+/// destination, so it is not created.
 #[test]
 fn a_name_windows_would_reject_is_left_alone_too() {
     let fs = mock_fs();
     let long = "x".repeat(300);
     let cases: Vec<(&str, String, &str)> = vec![
-        ("ワイルドカード *", "a*b".to_string(), "x.rs"),
-        ("ワイルドカード ?", "a?b".to_string(), "x.rs"),
-        ("引用符", "a\"b".to_string(), "x.rs"),
+        ("wildcard *", "a*b".to_string(), "x.rs"),
+        ("wildcard ?", "a?b".to_string(), "x.rs"),
+        ("quote", "a\"b".to_string(), "x.rs"),
         ("< >", "a<b>c".to_string(), "x.rs"),
-        ("パイプ", "a|b".to_string(), "x.rs"),
-        ("制御文字", "a\u{1}b".to_string(), "x.rs"),
+        ("pipe", "a|b".to_string(), "x.rs"),
+        ("control character", "a\u{1}b".to_string(), "x.rs"),
         (
-            "末尾がドット（通常名前空間が落とす）",
+            "trailing dot (the normal namespace drops it)",
             "src".to_string(),
             "x.",
         ),
-        ("末尾がスペース", "src".to_string(), "x "),
-        ("255 UTF-16 単位を超える", long.clone(), "x.rs"),
+        ("trailing space", "src".to_string(), "x "),
+        ("over 255 UTF-16 units", long.clone(), "x.rs"),
     ];
     for (why, segment, name) in cases {
-        let location =
-            RelativeLocation::new(vec![Arc::from(segment.as_str())], '\\').expect("空でない所在");
+        let location = RelativeLocation::new(vec![Arc::from(segment.as_str())], '\\')
+            .expect("non-empty location");
         let source =
             TransferSource::all_from(vec![PathBuf::from("C:\\proj\\x.rs")], Vec::new(), &fs)
                 .remove(0)
                 .with_flattened_name(Some(&location), name, SEP);
         assert_eq!(
             source.dest_name, None,
-            "{why}: 宛先で拒否される名前は作らず、出所の名前へ倒すべき"
+            "{why}: a name the destination rejects must not be created; fall back to the source name"
         );
     }
 
-    // **対照**: 同じ形で綴りだけ正常なら畳む。上が「常に `None`」で通っていないことを見る。
-    let ok = RelativeLocation::new(vec![Arc::from("a b")], '\\').expect("空でない所在");
+    // **Control**: with the same shape but a valid spelling, the name is folded. This checks that
+    // the above does not pass merely because the result is "always `None`".
+    let ok = RelativeLocation::new(vec![Arc::from("a b")], '\\').expect("non-empty location");
     let source = TransferSource::all_from(vec![PathBuf::from("C:\\proj\\x.rs")], Vec::new(), &fs)
         .remove(0)
         .with_flattened_name(Some(&ok), "x.rs", SEP);
     assert_eq!(source.dest_name.as_deref(), Some("a b_x.rs"));
 }
 
-/// **区切りを `.` にすると予約デバイス名が生まれる**（レビュー P2 の再指摘）。
+/// **A `.` separator can produce a reserved device name** (raised again in review P2).
 ///
-/// 「畳んだ名前は必ず『セグメント + 区切り + 名前』だから `CON.txt` は生まれない」は成立しない
-/// ——区切り文字は設定で変えられ、`.` はファイル名に使える 1 文字なので有効値である。所在 `CON`
-/// と名前 `txt` を `.` で畳むと `CON.txt` がそのまま出て、ローカルでは
-/// `validate_new_file_name` が拒否する＝元名へのフォールバックではなく**転送失敗**になる。
+/// The claim "a folded name is always 'segment + separator + name', so `CON.txt` cannot arise"
+/// does not hold — the separator can be changed in the settings, and `.` is a single character
+/// usable in a file name, so it is a valid value. Folding the location `CON` and the name `txt`
+/// with `.` yields `CON.txt` as is, and on local `validate_new_file_name` rejects it, i.e. the
+/// result is a **transfer failure** instead of a fallback to the original name.
 ///
-/// 判定は `file_name::is_reserved_device_name` の 1 か所で、ローカル FS の入力検査と共有する。
+/// The decision lives in one place, `file_name::is_reserved_device_name`, shared with the input
+/// check of the local FS.
 #[test]
 fn a_reserved_device_name_is_never_generated() {
     let fs = mock_fs();
@@ -270,39 +286,43 @@ fn a_reserved_device_name_is_never_generated() {
         ("com1", "dat"),
         ("NUL", "x"),
     ] {
-        let location = RelativeLocation::new(vec![Arc::from(segment)], '\\').expect("空でない所在");
+        let location =
+            RelativeLocation::new(vec![Arc::from(segment)], '\\').expect("non-empty location");
         let source =
             TransferSource::all_from(vec![PathBuf::from("C:\\proj\\x.rs")], Vec::new(), &fs)
                 .remove(0)
                 .with_flattened_name(Some(&location), name, '.');
         assert_eq!(
             source.dest_name, None,
-            "{segment}.{name} は予約デバイス名なので作らず、出所の名前へ倒すべき"
+            "{segment}.{name} is a reserved device name, so it must not be created; fall back to the source name"
         );
     }
 
-    // **対照 1**: 同じ所在でも既定の区切り（`_`）なら予約名にならない。`CON_x.txt` の
-    // 最初のドットより前は `CON_x` で、予約名ではない。
-    let location = RelativeLocation::new(vec![Arc::from("CON")], '\\').expect("空でない所在");
+    // **Control 1**: with the default separator (`_`), the same location does not become a
+    // reserved name. Before the first dot, `CON_x.txt` is `CON_x`, which is not a reserved name.
+    let location = RelativeLocation::new(vec![Arc::from("CON")], '\\').expect("non-empty location");
     let folded = TransferSource::all_from(vec![PathBuf::from("C:\\proj\\x.rs")], Vec::new(), &fs)
         .remove(0)
         .with_flattened_name(Some(&location), "x.txt", SEP);
     assert_eq!(folded.dest_name.as_deref(), Some("CON_x.txt"));
 
-    // **対照 2**: 区切りが `.` でも、綴りが予約名でなければ畳む。
-    let plain = RelativeLocation::new(vec![Arc::from("2024")], '\\').expect("空でない所在");
+    // **Control 2**: even with a `.` separator, the name is folded if the spelling is not a
+    // reserved name.
+    let plain = RelativeLocation::new(vec![Arc::from("2024")], '\\').expect("non-empty location");
     let dotted = TransferSource::all_from(vec![PathBuf::from("C:\\proj\\x.rs")], Vec::new(), &fs)
         .remove(0)
         .with_flattened_name(Some(&plain), "x.txt", '.');
     assert_eq!(dotted.dest_name.as_deref(), Some("2024.x.txt"));
 }
 
-// ---- グループ分け ----
+// ---- Grouping ----
 
-/// 集中複写は**グループを割らない**。所在が違っても宛先は 1 つなので、1 回の転送に束ねる。
+/// A flatten copy **does not split the group**. Even when the locations differ there is only
+/// one destination, so everything is bundled into a single transfer.
 ///
-/// 階層再現（#1645）はここが所在ごとに割れる。同じ収集から始まって配置だけが違う 2 つの
-/// コマンドの、ジョブ層での差はこれだけ。
+/// The hierarchy-preserving copy (#1645) splits here per location. This is the only difference
+/// at the job layer between the two commands, which start from the same collection and differ
+/// only in placement.
 #[test]
 fn flattening_keeps_every_item_in_one_group() {
     let fs = mock_fs();
@@ -315,17 +335,19 @@ fn flattening_keeps_every_item_in_one_group() {
         &fs,
     );
     let groups = group_transfer_items(&items);
-    assert_eq!(groups.len(), 1, "宛先は 1 つなので束ねる");
-    assert!(groups[0].rel_dir.is_empty(), "サブフォルダーは切らない");
+    assert_eq!(groups.len(), 1, "one destination, so bundle");
+    assert!(groups[0].rel_dir.is_empty(), "no subfolder is cut");
     assert_eq!(groups[0].items.len(), 3);
 }
 
-// ---- ジョブ全体（FS 境界へ届くか）----
+// ---- The whole job (does it reach the FS boundary?) ----
 
-/// コピーは**宛先の直下**へ運び、畳んだ名前を FS 境界まで届ける。
+/// A copy carries items **directly under the destination** and delivers the folded name all the
+/// way to the FS boundary.
 ///
-/// 別フォルダーの同名ファイル 2 件（`src\a\x.rs` と `src\b\x.rs`）が 1 つの宛先へ並んでも
-/// 衝突しないことが本 Issue の目的なので、届いた名前が割れていることを見る。
+/// The purpose of this Issue is that two same-named files in different folders (`src\a\x.rs`
+/// and `src\b\x.rs`) do not collide when placed side by side in one destination, so this checks
+/// that the names that arrived are distinct.
 #[test]
 fn copy_places_every_item_flat_under_the_destination() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -347,7 +369,7 @@ fn copy_places_every_item_flat_under_the_destination() {
         hwnd: None,
         verify: false,
     };
-    run_job(job).expect("コピーは成功するべき");
+    run_job(job).expect("the copy should succeed");
 
     assert_eq!(
         copied(&fs),
@@ -358,7 +380,7 @@ fn copy_places_every_item_flat_under_the_destination() {
             ],
             PathBuf::from("D:\\out"),
         )],
-        "宛先はサブフォルダーを切らない 1 つ"
+        "one destination, with no subfolder cut"
     );
     assert_eq!(
         dest_names(&fs),
@@ -366,12 +388,13 @@ fn copy_places_every_item_flat_under_the_destination() {
             Some("src_a_x.rs".to_string()),
             Some("src_b_x.rs".to_string()),
         ]],
-        "畳んだ名前が FS 境界まで届く"
+        "the folded name reaches the FS boundary"
     );
 }
 
-/// 移動も同じ。**コピーだけ直して移動を忘れる**のが、対の動詞を持つ機能で最もありがちな
-/// 落とし方（#1479 の `move_one` に `new_name` を足した理由でもある）。
+/// The same goes for a move. **Fixing only the copy and forgetting the move** is the most common
+/// omission in a feature that has paired verbs (and the reason `new_name` was added to
+/// `move_one` in #1479).
 #[test]
 fn move_carries_the_folded_name_too() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -387,14 +410,16 @@ fn move_carries_the_folded_name_too() {
         dest_fs: fs_dyn.clone(),
         hwnd: None,
     };
-    run_job(job).expect("移動は成功するべき");
+    run_job(job).expect("the move should succeed");
 
     assert_eq!(dest_names(&fs), vec![vec![Some("src_a_x.rs".to_string())]]);
 }
 
-/// 所在を持たない項目が混ざっても、その項目だけ `None`（出所の名前のまま）で並びは保つ。
+/// Even when items without a location are mixed in, only those items get `None` (the source
+/// name is kept) and the order is preserved.
 ///
-/// **列がずれないこと**がここの主題。1 つずれると、利用者が選んでいない名前で置くことになる。
+/// The subject here is that **the columns do not shift**. If one shifts, an item is placed
+/// under a name the user did not choose.
 #[test]
 fn items_without_a_location_keep_their_slot_in_the_name_list() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -417,7 +442,7 @@ fn items_without_a_location_keep_their_slot_in_the_name_list() {
         hwnd: None,
         verify: false,
     };
-    run_job(job).expect("コピーは成功するべき");
+    run_job(job).expect("the copy should succeed");
 
     assert_eq!(
         dest_names(&fs),
@@ -425,18 +450,19 @@ fn items_without_a_location_keep_their_slot_in_the_name_list() {
     );
 }
 
-// ---- FS 跨ぎ（ストリーミング経路）----
+// ---- Across FSs (streaming route) ----
 
-/// FS 跨ぎ（`cross_fs_copy_items`）でも畳んだ名前で置く。**トップレベルだけが改名され、
-/// 降りた先の子は出所の名前のまま**（#1479）。
+/// A cross-FS transfer (`cross_fs_copy_items`) also places items under the folded name. **Only
+/// the top level is renamed, and the children reached by descent keep the source name** (#1479).
 ///
-/// ネイティブ転送（同一インスタンス）とは別の経路で、宛先を組んでいるのは `copy_one_item` の
-/// `placed_name`。上のジョブのテストは `MockFileSystem` の同一 Arc を src / dest に渡すので
-/// 必ずネイティブ枝へ入る——**この経路はそちらでは 1 行も踏まれない**。
+/// This is a different route from a native transfer (the same instance); what builds the
+/// destination is `placed_name` in `copy_one_item`. The job tests above pass the same Arc of
+/// `MockFileSystem` as src / dest, so they always enter the native branch — **this route is not
+/// exercised by even one line there**.
 ///
-/// フォルダー `img`（所在 `src\a`）は `src_a_img` として作られ、その配下の `photo.jpg` は
-/// `src_a_img` の下へそのままの名前で入る。ファイル `x.txt`（所在 `src\b`）は
-/// `src_b_x.txt` として宛先の直下へ書かれる。
+/// The folder `img` (location `src\a`) is created as `src_a_img`, and the `photo.jpg` under it
+/// goes under `src_a_img` with its name unchanged. The file `x.txt` (location `src\b`) is
+/// written directly under the destination as `src_b_x.txt`.
 #[test]
 fn a_cross_fs_copy_renames_only_the_top_level_item() {
     use crate::domain::file_system::{FileItem, FileType};
@@ -460,7 +486,8 @@ fn a_cross_fs_copy_renames_only_the_top_level_item() {
     let leaf = PathBuf::from("C:\\proj\\src\\b\\x.txt");
     src.set_read_data(leaf.clone(), b"x".to_vec());
 
-    // **別インスタンス**にすることで `use_native_transfer` が偽になり、ストリーミング経路へ入る。
+    // Using a **separate instance** makes `use_native_transfer` false, so the streaming route is
+    // entered.
     let dest = Arc::new(MockFileSystem::new(vec![]));
     let src_fs: Arc<dyn FileSystem> = src.clone();
     let dest_fs: Arc<dyn FileSystem> = dest.clone();
@@ -484,7 +511,7 @@ fn a_cross_fs_copy_renames_only_the_top_level_item() {
         hwnd: None,
         verify: false,
     };
-    run_job(job).expect("コピーは成功するべき");
+    run_job(job).expect("the copy should succeed");
 
     let calls = dest.calls.lock().unwrap().clone();
     let created: Vec<PathBuf> = calls
@@ -499,7 +526,7 @@ fn a_cross_fs_copy_renames_only_the_top_level_item() {
     assert_eq!(
         created,
         vec![PathBuf::from("D:\\out\\src_a_img")],
-        "器は畳んだ名前で作る"
+        "the container is created under the folded name"
     );
 
     let written: Vec<PathBuf> = calls
@@ -515,15 +542,17 @@ fn a_cross_fs_copy_renames_only_the_top_level_item() {
             PathBuf::from("D:\\out\\src_a_img\\photo.jpg"),
             PathBuf::from("D:\\out\\src_b_x.txt"),
         ],
-        "配下の名前は変えず、トップレベルのファイルだけ畳んだ名前で書く"
+        "names below are unchanged; only the top-level file is written under the folded name"
     );
 }
 
-/// 一覧（#1904）に載る配下項目の**再試行先は畳んだ器の名前**（#1479）。
+/// The **retry destination of a descendant item listed in the list (#1904) is the name of the
+/// folded container** (#1479).
 ///
-/// `copy_one_item` が子へ積むのは「器が宛先で名乗っている名前」で、ここを出所の名前
-/// （`img`）に戻しても上のテストは緑のまま——再試行が存在しないフォルダーへ着地する形は、
-/// 一覧を見ないと捕まえられない。
+/// What `copy_one_item` stacks onto a child is "the name the container goes by at the
+/// destination"; even if this is changed back to the source name (`img`), the test above stays
+/// green — a retry that lands in a nonexistent folder can only be caught by looking at the
+/// list.
 #[test]
 fn a_skipped_child_records_the_folded_container_as_its_place() {
     use crate::domain::file_system::{FileItem, FileType};
@@ -545,7 +574,8 @@ fn a_skipped_child_records_the_folded_container_as_its_place() {
     );
     src.set_read_data(photo, b"p".to_vec());
 
-    // 宛先に**畳んだ器の下の**同名がある＝子が衝突する。
+    // The destination has a same-named item **under the folded container**, i.e. the child
+    // collides.
     let dest = Arc::new(MockFileSystem::new(vec!["D:\\out\\src_a_img\\photo.jpg"]));
     let src_fs: Arc<dyn FileSystem> = src.clone();
     let dest_fs: Arc<dyn FileSystem> = dest.clone();
@@ -566,23 +596,28 @@ fn a_skipped_child_records_the_folded_container_as_its_place() {
         verify: false,
     };
     let (result, _, report) = run_job_with(job, OverwriteChoice::Skip);
-    result.expect("スキップは失敗ではない");
+    result.expect("a skip is not a failure");
 
-    let unfinished = report.expect("一覧を書き出すべき").unfinished;
+    let unfinished = report.expect("the list should be written out").unfinished;
     assert_eq!(unfinished.len(), 1);
-    assert_eq!(unfinished[0].name, "photo.jpg", "名前は変えない");
-    assert_eq!(unfinished[0].top_src, img, "投入したトップレベルへ結び付く");
+    assert_eq!(unfinished[0].name, "photo.jpg", "the name is unchanged");
+    assert_eq!(
+        unfinished[0].top_src, img,
+        "tied to the top level that was submitted"
+    );
     assert_eq!(
         unfinished[0].rel_dir,
         vec!["src_a_img".to_string()],
-        "再試行の着地点は畳んだ器の名前"
+        "the retry landing is the name of the folded container"
     );
 }
 
-/// Undo の材料（[`TransferUndoInfo`]）が指すのは**畳んだあとの宛先**（#560 / #1479）。
+/// What the Undo material ([`TransferUndoInfo`]) points at is the **destination after folding**
+/// (#560 / #1479).
 ///
-/// 出所の名前で記録すると、取り消しが宛先に無いファイルを消そうとする——あるいは、たまたま
-/// 同名で在った**無関係なファイル**を消す。
+/// If it were recorded under the source name, the cancellation would try to delete a file that
+/// is not at the destination — or delete an **unrelated file** that happened to exist under the
+/// same name.
 #[test]
 fn the_undo_material_points_at_the_folded_destination() {
     let fs = Arc::new(MockFileSystem {
@@ -602,10 +637,10 @@ fn the_undo_material_points_at_the_folded_destination() {
         verify: false,
     };
     let (result, undo) = run_job_capture(job);
-    result.expect("コピーは成功するべき");
+    result.expect("the copy should succeed");
 
     assert_eq!(
-        undo.expect("実績を返すべき").items,
+        undo.expect("results should be returned").items,
         vec![(
             PathBuf::from("C:\\proj\\src\\a\\x.rs"),
             PathBuf::from("D:\\out\\src_a_x.rs"),

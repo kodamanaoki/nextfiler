@@ -134,3 +134,9 @@ When a concept is missing, add it here in the same PR that first needs it.
 | 所在 | location | `RelativeLocation` | Where an item of a list sits: relative to the place the list was taken from (a search result's folder), or an absolute location with its own root (#1772). 場所 is also *location*; 所在 is specifically `RelativeLocation`. |
 | 境界パス | boundary path | `VirtualPath::fs_boundary_path` | The string a `VirtualPath` hands to its file system: a local path, an archive's internal path, a `/`-separated server path for the connection file systems, or the canonical URL for the cloud kinds (`gdrive://{id}`, a SharePoint URL, …). |
 | 門番 | gatekeeper | | A check inside one function that refuses what must not pass, as opposed to a *gate*, which every route must pass. |
+| 退避先 / 退避単位 | set-aside destination / set-aside unit | `virtual_trash_jobs.rs` | Where an item that was set aside now lives, and the folder that holds one deletion's worth of set-aside items (`<root>\<timestamp>\`) in the Virtual Trash. |
+| 降下集約 | descent aggregation | `Descend::Flatten` | Expanding the folders marked for a flatten copy / flatten move into the files under them before the transfer is grouped. |
+| 畳む | fold | `folded_prefix` | In a flatten copy / flatten move: turning the folders an item came from into a prefix of its name (`2024\a.txt` → `2024_a.txt`). The result is the *folded name*. Elsewhere 畳む is translated by what it does: *deduplicate*, *merge into*, *case-fold*. |
+| 後始末 | cleanup | | The step after a job's main work that removes what it left behind, such as the source folders a move emptied. The Virtual Trash's purge of expired set-aside units (掃除) is also *cleanup*. |
+| 控え / 控える | note | | Information a job keeps aside to use later, such as the identity of a link right after creation or the landing of an item. |
+| 預かり所 | custodian | `ArchivePassword` | The single object that holds the keys of encrypted archives for the whole application. |

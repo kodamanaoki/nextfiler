@@ -1,17 +1,19 @@
-//! ジョブの panic を受け止める（#2626）。
+//! Catching a job's panic (#2626).
 //!
-//! panic したジョブも通常の失敗と同じく `Err` の完了通知で終わり、Exclusive レーンを
-//! 塞がないことを、`JobManager` とディスパッチャを実際に回して固定する。
+//! Actually running `JobManager` and the dispatcher pins down that a job that panicked also ends
+//! with an `Err` completion notification just like an ordinary failure, and does not block the
+//! Exclusive lane.
 //!
-//! panic の内容は既定の panic hook が標準エラーへ出す。テストの並走中に hook を差し替えると
-//! 他のテストの panic 表示まで消えるので、出るままにしている。
+//! The content of the panic is written to standard error by the default panic hook. Swapping the
+//! hook while tests run in parallel would also suppress the panic output of other tests, so it is
+//! left to come out as is.
 
 use super::super::*;
 use crate::tests::mocks::CapturingFileOperationNotifier;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// 実行すると panic するジョブ。レーンと panic の仕方を選べる。
+/// A job that panics when run. The lane and the way it panics can be chosen.
 struct PanickingJob {
     lane: JobLane,
     op_type: usize,
@@ -19,9 +21,9 @@ struct PanickingJob {
 }
 
 enum Payload {
-    /// 書式引数つき。ペイロードは `String` になる。
+    /// With format arguments. The payload becomes a `String`.
     Text(&'static str),
-    /// 書式引数なしのリテラル。ペイロードは `&'static str` になる。
+    /// A literal without format arguments. The payload becomes a `&'static str`.
     Literal,
     NonString,
 }
@@ -48,7 +50,7 @@ impl FileJob for PanickingJob {
     }
 }
 
-/// 何もせず成功するジョブ。
+/// A job that succeeds without doing anything.
 struct OkJob {
     lane: JobLane,
     op_type: usize,
@@ -80,11 +82,12 @@ fn completion_of(notifier: &CapturingFileOperationNotifier, op_type: usize) -> R
         .iter()
         .find(|(completed, _)| *completed == op_type)
         .map(|(_, result)| result.clone())
-        .expect("完了通知が届いていること")
+        .expect("the completion notification must have arrived")
 }
 
-/// Concurrent レーン: panic したジョブも `Err(InternalError)` の完了通知で終わり、
-/// registry から消える。受け止めないとスレッドごと死んで完了通知が来ない。
+/// Concurrent lane: a job that panicked also ends with an `Err(InternalError)` completion
+/// notification and disappears from the registry. If it were not caught, the whole thread would die
+/// and no completion notification would arrive.
 #[test]
 fn concurrent_job_panic_completes_with_internal_error() {
     let notifier = Arc::new(CapturingFileOperationNotifier::accept_job_panics());
@@ -97,20 +100,22 @@ fn concurrent_job_panic_completes_with_internal_error() {
     }));
     notifier.wait_for_completion(file_op::HASH_FILES);
 
-    let error = completion_of(&notifier, file_op::HASH_FILES).expect_err("panic は失敗で終わる");
+    let error =
+        completion_of(&notifier, file_op::HASH_FILES).expect_err("a panic ends as a failure");
     assert!(
         error.starts_with("Internal error:") && error.contains("boom in concurrent"),
-        "panic の内容を含む InternalError であること: {error}"
+        "must be an InternalError containing the panic content: {error}"
     );
     assert_eq!(
         manager.job_status(id),
         None,
-        "完了したジョブは registry に残らない"
+        "a completed job does not remain in the registry"
     );
 }
 
-/// Exclusive レーン（既定の直列）: panic したジョブの後に投入したジョブが走る。
-/// ディスパッチャへの完了が飛ぶと、後続は始まらずに待ちがタイムアウトする。
+/// Exclusive lane (the default, serial): a job submitted after the job that panicked runs. If the
+/// completion to the dispatcher were skipped, the following job would not start and the wait would
+/// time out.
 #[test]
 fn exclusive_job_panic_completes_and_does_not_stall_the_lane() {
     let notifier = Arc::new(CapturingFileOperationNotifier::accept_job_panics());
@@ -127,19 +132,21 @@ fn exclusive_job_panic_completes_and_does_not_stall_the_lane() {
     }));
     notifier.wait_for_completion_count(2);
 
-    let error = completion_of(&notifier, file_op::COPY_ITEMS).expect_err("panic は失敗で終わる");
+    let error =
+        completion_of(&notifier, file_op::COPY_ITEMS).expect_err("a panic ends as a failure");
     assert!(
         error.contains("boom in exclusive"),
-        "panic の内容を含むこと: {error}"
+        "must contain the panic content: {error}"
     );
     assert_eq!(
         completion_of(&notifier, file_op::MOVE_ITEMS),
         Ok(()),
-        "後続の Exclusive ジョブが走り切ること"
+        "the following Exclusive job must run to completion"
     );
 }
 
-/// `panic_any` で文字列でないものを載せても、固定の文言で失敗として終わる。
+/// Even if something that is not a string is carried via `panic_any`, it ends as a failure with a
+/// fixed message.
 #[test]
 fn panic_with_non_string_payload_still_completes() {
     let notifier = Arc::new(CapturingFileOperationNotifier::accept_job_panics());
@@ -152,15 +159,16 @@ fn panic_with_non_string_payload_still_completes() {
     }));
     notifier.wait_for_completion(file_op::COPY_ITEMS);
 
-    let error = completion_of(&notifier, file_op::COPY_ITEMS).expect_err("panic は失敗で終わる");
+    let error =
+        completion_of(&notifier, file_op::COPY_ITEMS).expect_err("a panic ends as a failure");
     assert!(
         error.contains("<non-string panic payload>"),
-        "型の読めない panic でも完了すること: {error}"
+        "must complete even for a panic whose type cannot be read: {error}"
     );
 }
 
-/// 最初の完了通知だけ panic する通知器。`run_job` の**外側**（ジョブ本体ではない所）の
-/// panic を作るためにある。
+/// A notifier that panics on the first completion notification only. It exists to produce a panic
+/// **outside** `run_job` (a place that is not the job body).
 struct PanicOnceNotifier {
     inner: Arc<CapturingFileOperationNotifier>,
     panicked: AtomicBool,
@@ -194,8 +202,9 @@ impl FileOperationNotifier for PanicOnceNotifier {
     }
 }
 
-/// `run_job` 自身が panic しても（ここでは完了通知の送り手）、ディスパッチャへの完了は
-/// 届き、後続の Exclusive ジョブが走る。`run_job` の後に `send` を書くだけだと届かない。
+/// Even if `run_job` itself panics (here, the sender of the completion notification), the
+/// completion to the dispatcher still arrives and the following Exclusive job runs. Merely writing
+/// `send` after `run_job` would not get it delivered.
 #[test]
 fn dispatcher_releases_lane_even_if_run_job_itself_panics() {
     let inner = Arc::new(CapturingFileOperationNotifier::new());
@@ -217,8 +226,9 @@ fn dispatcher_releases_lane_even_if_run_job_itself_panics() {
     assert_eq!(completion_of(&inner, file_op::MOVE_ITEMS), Ok(()));
 }
 
-/// 書式引数の無い `panic!("…")` はペイロードが `&'static str` になる。その文言も拾う。
-/// 拾えないと利用者のダイアログもログも `<non-string panic payload>` になる。
+/// For `panic!("…")` without format arguments, the payload becomes a `&'static str`. That message
+/// is picked up too. If it could not be, the user's dialog and the log would both say
+/// `<non-string panic payload>`.
 #[test]
 fn literal_panic_message_is_carried() {
     let notifier = Arc::new(CapturingFileOperationNotifier::accept_job_panics());
@@ -231,15 +241,17 @@ fn literal_panic_message_is_carried() {
     }));
     notifier.wait_for_completion(file_op::COPY_ITEMS);
 
-    let error = completion_of(&notifier, file_op::COPY_ITEMS).expect_err("panic は失敗で終わる");
+    let error =
+        completion_of(&notifier, file_op::COPY_ITEMS).expect_err("a panic ends as a failure");
     assert!(
         error.contains("boom literal"),
-        "リテラルの panic の文言を含むこと: {error}"
+        "must contain the message of the literal panic: {error}"
     );
 }
 
-/// 許可していないテストでジョブが panic したら、`is_err()` で緑にならず待ちで落ちる。
-/// ジョブ内の `assert!` や mock のガード `panic!` を「期待どおりの失敗」と取り違えないための関門。
+/// If a job panics in a test that does not allow it, the test does not go green via `is_err()` but
+/// fails in the wait. A gate so that an `assert!` inside a job or a mock's guard `panic!` is not
+/// mistaken for an "expected failure".
 #[test]
 #[should_panic(expected = "ジョブが panic した")]
 fn unexpected_job_panic_fails_the_wait() {

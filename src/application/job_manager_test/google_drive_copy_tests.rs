@@ -1,8 +1,8 @@
-//! ローカル → Google Drive のクロス FS コピーを `cross_fs_copy_items` 経由で検証する。
+//! Verifies a local → Google Drive cross-FS copy via `cross_fs_copy_items`.
 //!
-//! 小ファイルは `uploadType=media`（simple upload）、大ファイルは resumable upload に
-//! 切り替わること、resumable のチャンク応答 `308 Resume Incomplete` が正しく受理される
-//! こと（#448）、事前キャンセルでアップロードが発火しないことを確認する。
+//! Checks that small files use `uploadType=media` (simple upload) and large files switch to
+//! resumable upload, that the resumable chunk response `308 Resume Incomplete` is accepted
+//! correctly (#448), and that no upload fires when canceled beforehand.
 
 use super::super::cross_fs_copy_items;
 use crate::domain::auth::ServiceType;
@@ -24,7 +24,7 @@ fn create_gd_fs(base_url: &str) -> GoogleDriveFileSystem {
 
 fn no_op_progress(_: ProgressInfo) {}
 
-/// 進捗 no-op・キャンセル無し・常に Overwrite で `cross_fs_copy_items` を呼ぶ。
+/// Calls `cross_fs_copy_items` with no-op progress, no cancellation, and always Overwrite.
 fn run_gd_copy(
     srcs: Vec<PathBuf>,
     src_fs: Arc<dyn FileSystem>,
@@ -50,26 +50,26 @@ fn run_gd_copy(
     result
 }
 
-// ---- Test 1: 小ファイル（simple media PATCH 経路） ----
+// ---- Test 1: small file (simple media PATCH route) ----
 
 #[test]
 fn test_cross_fs_copy_small_file_simple_media() {
     let mut server = mockito::Server::new();
     let base_url = server.url();
 
-    // 競合判定: 既存なし
+    // Conflict check: nothing existing
     let _resolve_mock = server
         .mock("GET", mockito::Matcher::Regex(r"^/files".to_string()))
         .with_status(200)
         .with_body(r#"{"files":[]}"#)
         .create();
-    // create_file: 実 id を払い出す
+    // create_file: issues a real id
     let create_mock = server
         .mock("POST", "/files")
         .with_status(200)
         .with_body(r#"{"id":"NEW_FILE_ID","name":"hello.txt","mimeType":"text/plain"}"#)
         .create();
-    // 小ファイルは uploadType=media の一括 PATCH
+    // A small file is a single-shot PATCH with uploadType=media
     let media_mock = server
         .mock(
             "PATCH",
@@ -98,7 +98,7 @@ fn test_cross_fs_copy_small_file_simple_media() {
     media_mock.assert();
 }
 
-// ---- Test 2: 大ファイル（resumable upload 経路 / 308 受理） ----
+// ---- Test 2: large file (resumable upload route / 308 accepted) ----
 
 #[test]
 fn test_cross_fs_copy_large_file_resumable() {
@@ -118,7 +118,7 @@ fn test_cross_fs_copy_large_file_resumable() {
             r#"{"id":"BIG_FILE_ID","name":"large.bin","mimeType":"application/octet-stream"}"#,
         )
         .create();
-    // resumable セッション開始: Location ヘッダでセッション URI を返す
+    // Start of the resumable session: returns the session URI in the Location header
     let session_mock = server
         .mock(
             "PATCH",
@@ -132,9 +132,10 @@ fn test_cross_fs_copy_large_file_resumable() {
         .with_header("Location", &session_url)
         .create();
 
-    // 5 MiB ちょうど = SESSION_CHUNK_SIZE(1.25 MiB) × 4。total = 5242880。
-    // 中間チャンクは 308 Resume Incomplete、最終チャンクは 200。Content-Range で出し分ける。
-    // Graph 用ストラテジーを誤用すると 308 で失敗するため、308 受理の回帰防止になる。
+    // Exactly 5 MiB = SESSION_CHUNK_SIZE(1.25 MiB) × 4. total = 5242880.
+    // Intermediate chunks get 308 Resume Incomplete, the final chunk gets 200. They are told apart
+    // by Content-Range. Misusing the Graph strategy would fail on 308, so this guards against a
+    // regression in accepting 308.
     let chunk0 = server
         .mock("PUT", "/resumable-session")
         .match_header("content-range", "bytes 0-1310719/5242880")
@@ -197,7 +198,7 @@ fn test_cross_fs_copy_large_file_resumable() {
     chunk2.assert();
     chunk3.assert();
 
-    // 進捗が実アップロード進行に追従し、最終的に全バイト到達する。
+    // Progress follows the actual upload progress and finally reaches every byte.
     let logs = progress_log.lock().unwrap();
     assert!(logs.len() > 1, "expected multiple progress callbacks");
     let last = logs.last().unwrap();
@@ -208,7 +209,7 @@ fn test_cross_fs_copy_large_file_resumable() {
     );
 }
 
-// ---- Test 3: 事前キャンセルでアップロードが発火しない ----
+// ---- Test 3: no upload fires when canceled beforehand ----
 
 #[test]
 fn test_cross_fs_copy_cancellation_before_upload() {
@@ -217,7 +218,7 @@ fn test_cross_fs_copy_cancellation_before_upload() {
     let mut server = mockito::Server::new();
     let base_url = server.url();
 
-    // create も upload も呼ばれてはならない
+    // Neither create nor upload may be called
     let create_mock = server
         .mock("POST", "/files")
         .with_status(200)
@@ -236,7 +237,7 @@ fn test_cross_fs_copy_cancellation_before_upload() {
     let src_file = dir.path().join("cancel.txt");
     std::fs::write(&src_file, b"should not upload").unwrap();
 
-    let token = AtomicBool::new(true); // 既にキャンセル済み
+    let token = AtomicBool::new(true); // already canceled
 
     let src_fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::new());
     let dest_fs: Arc<dyn FileSystem> = Arc::new(create_gd_fs(&base_url));
@@ -270,10 +271,10 @@ fn test_cross_fs_copy_cancellation_before_upload() {
     token.store(false, Ordering::Relaxed);
 }
 
-// ---- 異常系の共通ヘルパー ----
+// ---- Shared helpers for the error cases ----
 
-/// `cross_fs_copy_items` を別スレッドで実行し、`secs` 以内に返らなければ panic する。
-/// チャンクアップロード失敗時のデッドロック（#448 P1-1）を検出するためのガード。
+/// Runs `cross_fs_copy_items` on a separate thread and panics if it does not return within `secs`.
+/// A guard for detecting a deadlock when a chunk upload fails (#448 P1-1).
 fn run_gd_copy_with_timeout(
     srcs: Vec<PathBuf>,
     src_fs: Arc<dyn FileSystem>,
@@ -308,8 +309,8 @@ fn run_gd_copy_with_timeout(
     result
 }
 
-/// resumable コピーに必要な前段モック（競合判定なし→create→セッション開始）を登録する。
-/// セッション URI は `{base_url}/resumable-session` を返す。
+/// Registers the preliminary mocks needed for a resumable copy (no conflict → create → session
+/// start). The session URI returned is `{base_url}/resumable-session`.
 fn register_resumable_prelude(server: &mut mockito::Server, base_url: &str) {
     server
         .mock("GET", mockito::Matcher::Regex(r"^/files".to_string()))
@@ -337,14 +338,14 @@ fn register_resumable_prelude(server: &mut mockito::Server, base_url: &str) {
         .create();
 }
 
-// ---- Test 4: チャンク HTTP エラーでハングせず失敗が返る（#448 P1-1） ----
+// ---- Test 4: a chunk HTTP error returns a failure instead of hanging (#448 P1-1) ----
 
 #[test]
 fn test_cross_fs_copy_chunk_http_error_does_not_hang() {
     let mut server = mockito::Server::new();
     let base_url = server.url();
     register_resumable_prelude(&mut server, &base_url);
-    // チャンク PUT が 4xx。修正前は write() が ACK 待ちのまま永久にハングしていた。
+    // The chunk PUT returns 4xx. Before the fix, write() hung forever waiting for an ACK.
     let _chunk_mock = server
         .mock("PUT", "/resumable-session")
         .with_status(400)
@@ -368,20 +369,20 @@ fn test_cross_fs_copy_chunk_http_error_does_not_hang() {
 
     assert!(
         result.is_err(),
-        "4xx チャンクアップロードはコピーを失敗させるべき: {:?}",
+        "a 4xx chunk upload should fail the copy: {:?}",
         result
     );
 }
 
-// ---- Test 5: 最終チャンクの 308 を未完了として失敗扱いする（#448 P1-2） ----
+// ---- Test 5: a 308 on the final chunk is treated as incomplete and fails (#448 P1-2) ----
 
 #[test]
 fn test_cross_fs_copy_final_chunk_308_fails() {
     let mut server = mockito::Server::new();
     let base_url = server.url();
     register_resumable_prelude(&mut server, &base_url);
-    // 全チャンクが 308 を返す。中間（offset+len < total）は継続成功だが、最終チャンク
-    // （offset+len == total）の 308 は未完了を意味するため失敗にならねばならない。
+    // Every chunk returns 308. For intermediate chunks (offset+len < total) it means continued
+    // success, but a 308 on the final chunk (offset+len == total) means incomplete, so it must fail.
     let _chunk_mock = server
         .mock("PUT", "/resumable-session")
         .with_status(308)
@@ -404,7 +405,7 @@ fn test_cross_fs_copy_final_chunk_308_fails() {
 
     assert!(
         result.is_err(),
-        "最終チャンクの 308 は未完了アップロードとして失敗にすべき: {:?}",
+        "a 308 on the final chunk should fail as an incomplete upload: {:?}",
         result
     );
 }

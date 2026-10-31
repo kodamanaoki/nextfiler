@@ -1,30 +1,36 @@
-//! 仮想ごみ箱（#1434）の退避と復元。
+//! Setting aside and restoring for the Virtual Trash (#1434).
 //!
-//! ごみ箱の無い保存先（[`WritableFileSystem::supports_virtual_trash`] が真の項目）の通常削除を、
-//! ローカルの退避フォルダーへの**移動**に置き換える。移動そのものは [`MoveJob`] に任せる——
-//! FS 跨ぎは「コピー → 運べた分だけ出所を削除」、ローカルどうしはシェルの移動で、部分失敗・
-//! 照合（#2621）・出所が残った項目の扱いは移動と同じ規約に乗る。ここが持つのは
-//! **退避単位の器**（名前・マニフェスト・期限切れの掃除）と、移動の実績を削除の実績へ
-//! 読み替えることだけ。
+//! An ordinary delete of a storage location that has no Recycle Bin (an item for which
+//! [`WritableFileSystem::supports_virtual_trash`] is true) is replaced by a **move** into a local
+//! set-aside folder. The move itself is left to [`MoveJob`] — across file systems it is "copy →
+//! delete the source for only what could be carried", and between locals it is the shell's move,
+//! so partial failure, verification (#2621) and the handling of items whose source remained follow
+//! the same conventions as a move. What this file holds is only **the container of a set-aside
+//! unit** (the name, the manifest, the cleanup of expired ones) and reading the results of the
+//! move as the results of a delete.
 //!
-//! # 退避単位の形
+//! # The shape of a set-aside unit
 //!
 //! ```text
 //! <root>\<YYYYMMDD-HHMMSS-xxxxxxxx>\manifest.toml
-//!                                  \0\<名前>     ← 元の親フォルダーごとに 1 つの番号
-//!                                  \1\<名前>
+//!                                  \0\<name>     ← one number per original parent folder
+//!                                  \1\<name>
 //! ```
 //!
-//! 親ごとに番号を切るのは、検索結果のように**別の親の同じ名前**を 1 回で消せるから。番号は
-//! 移動の `rel_dir`（宛先の下に切るサブフォルダー）として渡すので、移動側は 1 行も変えない。
+//! A number is allotted per parent because **the same name under different parents**, as in
+//! search results, can then be deleted in one go. The number is passed as the move's `rel_dir` (the
+//! subfolder made under the destination), so the move side does not change by even one line.
 //!
-//! # 何もしない側へ倒す規則
+//! # Rules that lean toward doing nothing
 //!
-//! - **上限を超えたら 1 件も動かさない**（[`AppError::VirtualTrashTooLarge`]）。測れなかった
-//!   ときも同じ——測れない木は、運ぶ途中でも同じ所で止まる。
-//! - **掃除で消すのは名前が退避単位の形のものだけ**（[`is_expired`]）。退避フォルダーに利用者が
-//!   置いた物は読めない名前なので残る。
-//! - 掃除の失敗は削除を止めない（ログだけ）。掃除は利用者が頼んだ操作ではない。
+//! - **If the limit is exceeded, not a single item is moved** ([`AppError::VirtualTrashTooLarge`]).
+//!   The same when it could not be measured — a tree that cannot be measured would also stop at
+//!   the same place midway while being carried.
+//! - **Cleanup deletes only things whose name has the shape of a set-aside unit**
+//!   ([`is_expired`]). Things the user put in the set-aside folder have names that do not parse as
+//!   a set-aside unit, so they remain.
+//! - A failure of the cleanup does not stop the delete (log only). The cleanup is not an operation
+//!   the user asked for.
 //!
 //! [`WritableFileSystem::supports_virtual_trash`]: crate::domain::file_system::WritableFileSystem::supports_virtual_trash
 //! [`is_expired`]: crate::domain::virtual_trash::is_expired
@@ -41,23 +47,26 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-/// `FILE_ATTRIBUTE_REPARSE_POINT`。リンクの先は運ばない（移動はリンク自体を動かす）ので
-/// サイズにも数えない。
+/// `FILE_ATTRIBUTE_REPARSE_POINT`. What a link points to is not carried (a move moves the link
+/// itself), so it is not counted in the size either.
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 
-/// 退避の実績（[`trash_into_virtual`] が返す）。
+/// The results of setting aside (returned by [`trash_into_virtual`]).
 #[derive(Debug, Default)]
 pub(super) struct VirtualTrashOutcome {
-    /// 退避できた項目の `(元パス, 退避先のローカルパス)`。出所が消えたものだけ。
+    /// `(original path, local path of the set-aside destination)` of the items that could be set
+    /// aside. Only those whose source disappeared.
     pub trashed: Vec<(PathBuf, PathBuf)>,
-    /// 出所の削除が途中で止まった**フォルダー**があったか。配下の一部は消えている（退避先の
-    /// 複製だけが唯一のコピー）ので、複製は消さずに残し、実変更として扱う。
+    /// Whether there was a **folder** whose source deletion stopped midway. Part of what is under
+    /// it is gone (the duplicate at the set-aside destination is the only copy), so the duplicate
+    /// is not deleted but kept, and it is treated as an actual change.
     pub partial: bool,
 }
 
-/// `paths`（すべて `fs` の項目で、仮想ごみ箱の対象）を退避単位へ移す。
+/// Moves `paths` (all items of `fs`, targets of the Virtual Trash) into a set-aside unit.
 ///
-/// 実績は成否に関わらず返す（削除ジョブの規約。途中で失敗しても運べた分は出所から消えている）。
+/// The results are returned regardless of success or failure (the convention of delete jobs. Even
+/// if it fails midway, what could be carried is already gone from the source).
 pub(super) fn trash_into_virtual(
     ctx: &JobContext,
     policy: &VirtualTrashPolicy,
@@ -67,7 +76,7 @@ pub(super) fn trash_into_virtual(
     hwnd: Option<isize>,
 ) -> (VirtualTrashOutcome, Result<(), AppError>) {
     let none = VirtualTrashOutcome::default();
-    // 1. 上限。**何かを動かす前に**測る。
+    // 1. The limit. Measure it **before moving anything**.
     match measure_within(fs.as_ref(), paths, policy.max_bytes, ctx) {
         Ok(true) => {}
         Ok(false) => {
@@ -82,17 +91,18 @@ pub(super) fn trash_into_virtual(
         Err(e) => return (none, Err(e)),
     }
 
-    // 2. 期限切れの掃除。器を作る前に済ませる（今回の退避単位を巻き込まない）。
+    // 2. Cleanup of expired ones. Finish it before creating the container (so as not to involve
+    // this time's set-aside unit).
     purge_expired(policy, std::time::SystemTime::now());
 
-    // 3. 退避単位の器とマニフェスト。
+    // 3. The container of the set-aside unit and the manifest.
     let (entry, mut manifest) = match prepare_entry(policy, fs.as_ref(), paths, names) {
         Ok(v) => v,
         Err(e) => return (none, Err(e)),
     };
     let items = manifest.items.clone();
 
-    // 4. 移動。出所 FS の項目を、親ごとの番号フォルダーへ。
+    // 4. The move. Items of the source FS go into the per-parent numbered folders.
     let sources: Vec<TransferSource> = paths
         .iter()
         .zip(names)
@@ -108,19 +118,22 @@ pub(super) fn trash_into_virtual(
         dest: entry.clone(),
         dest_fs: policy.local_fs.clone(),
         hwnd,
-        // 退避先はローカルの私物フォルダーなので、権限は OS の既定のまま。
+        // The set-aside destination is a private local folder, so the permissions stay at the OS
+        // default.
         acl: Default::default(),
-        // 戻したときに元の日時で戻るよう、作り直したフォルダーの日時も揃える。
+        // So that items come back with their original times when restored, the times of the
+        // recreated folders are matched too.
         preserve_dir_timestamps: true,
-        // 新しい器へ運ぶので衝突は起きない。起きたら確認する側へ倒す。
+        // It carries into a new container, so no collision occurs. If one does, lean toward
+        // asking.
         unattended: None,
         timestamp_tolerance: Default::default(),
         verify: policy.verify,
     };
     let result = job.execute(ctx);
     let info = ctx.transfer_undo.borrow_mut().take();
-    // 運ばれなかった項目の一覧は移動の画面の語彙なので、削除の完了通知へは載せない。
-    // 失敗は `result` が運ぶ。
+    // The list of items that were not carried is the vocabulary of the move screen, so it is not
+    // put into the completion notification of the delete. A failure is carried by `result`.
     ctx.transfer_report.borrow_mut().take();
 
     let mut outcome = VirtualTrashOutcome::default();
@@ -128,12 +141,15 @@ pub(super) fn trash_into_virtual(
     if let Some(info) = info {
         for (src, dest) in &info.items {
             if info.is_source_retained(fs.as_ref(), src) {
-                // 出所の削除に失敗した。**ファイル**なら 1 回の削除が成否のどちらかなので出所は
-                // 無傷で、退避先の複製は要らない。**フォルダー**は違う——接続型の再帰削除
-                // （`delete_recursive`）は子を順に消し、途中で止まるとトップレベルが残る。
-                // 残ったフォルダーは配下の無変更を保証しないので、消えた子の唯一のコピーで
-                // ある退避先を残す（取り消しの記録には載せない。元の場所にフォルダーが残って
-                // いて、戻すと結合になる）。種別が分からなければ残す側へ倒す。
+                // The deletion of the source failed. For a **file**, a single deletion either
+                // succeeds or fails, so the source is intact and the duplicate at the set-aside
+                // destination is not needed. A **folder** is different — the recursive delete of a
+                // connection file system (`delete_recursive`) removes the children one by one, and
+                // if it stops midway the top level remains. The remaining folder does not guarantee
+                // that what is under it is unchanged, so the set-aside destination, which is the
+                // only copy of the children that disappeared, is kept (it is not put into the undo
+                // record: the folder remains at the original location, and restoring would become
+                // a merge). If the kind is unknown, lean toward keeping.
                 let is_dir = policy
                     .local_fs
                     .get_item(dest)
@@ -141,7 +157,7 @@ pub(super) fn trash_into_virtual(
                     .unwrap_or(true);
                 if is_dir {
                     log::warn!(
-                        "仮想ごみ箱: 出所の削除が途中で止まったフォルダーの退避先を残す: {} -> {}",
+                        "Virtual Trash: keeping the set-aside destination of a folder whose source deletion stopped midway: {} -> {}",
                         src.display(),
                         dest.display()
                     );
@@ -155,44 +171,49 @@ pub(super) fn trash_into_virtual(
                 }
                 continue;
             }
-            // 実績の出所は**投入した綴り**へ戻して載せる。ローカルのシェル転送は正規化した
-            // 綴りで返すので、そのままだと記録（`build_delete_record`）が投入項目と突き合わない。
+            // Put the source of the results back to the **spelling that was submitted**. A local
+            // shell transfer returns a normalized spelling, so left as is the record
+            // (`build_delete_record`) would not match the submitted items.
             match submitted_spelling(paths, src) {
                 Some(path) => outcome.trashed.push((path.clone(), dest.clone())),
                 None => log::warn!(
-                    "仮想ごみ箱: 投入していない出所の実績を無視: {}",
+                    "Virtual Trash: ignoring results for a source that was not submitted: {}",
                     src.display()
                 ),
             }
         }
     }
     if partial_marked {
-        // 出所の削除が途中で止まったフォルダーを manifest に残す（#2714）。復元画面が
-        // 「配下の一部は消えている」と示せるように。失敗は削除を止めない。
+        // Record in the manifest the folder whose source deletion stopped midway (#2714), so that
+        // the restore screen can show "part of what is under it is gone". A failure does not stop
+        // the delete.
         if let Err(e) = write_manifest(policy, &entry, &manifest) {
-            log::warn!("仮想ごみ箱: manifest の書き直しに失敗: {e}");
+            log::warn!("Virtual Trash: failed to rewrite the manifest: {e}");
         }
     }
     if outcome.trashed.is_empty() && !outcome.partial {
-        // 1 件も退避できなかった器（途中まで書いた残骸ごと）は残さない。部分削除の
-        // フォルダーの複製を残すときは器ごと残す（マニフェストが元の場所の手がかり）。
+        // A container for which not a single item could be set aside (together with the leftovers
+        // written partway) is not kept. When the duplicate of a partially deleted folder is kept,
+        // the container is kept with it (the manifest is the clue to the original location).
         discard_local(policy, std::slice::from_ref(&entry));
     }
     (outcome, result)
 }
 
-/// 実績の出所 `src` に当たる投入時の綴り。
+/// The spelling at submission time that corresponds to the source `src` of the results.
 fn submitted_spelling<'a>(paths: &'a [PathBuf], src: &Path) -> Option<&'a PathBuf> {
     paths.iter().find(|p| same_path(p, src))
 }
 
-/// 綴りの正規化を通して同じパスか（転送の実績どうしの比較と同じ規則）。
+/// Whether two paths are the same after normalizing the spelling (the same rule as comparing
+/// transfer results with each other).
 fn same_path(a: &Path, b: &Path) -> bool {
     let normalize = crate::domain::virtual_path::normalize_path_buf;
     normalize(a) == normalize(b)
 }
 
-/// `paths` の合計サイズが `limit` 以下か。超えた時点で走査をやめて `false`。
+/// Whether the total size of `paths` is at most `limit`. Stops the scan as soon as it is exceeded
+/// and returns `false`.
 fn measure_within(
     fs: &dyn FileSystem,
     paths: &[PathBuf],
@@ -232,13 +253,15 @@ fn measure_within(
     Ok(true)
 }
 
-/// 降りて中身を数えるフォルダーか（リンクは降りない）。
+/// Whether it is a folder to descend into and count the contents of (a link is not descended
+/// into).
 fn is_descendable(file_type: FileType, attributes: u32) -> bool {
     file_type == FileType::Directory && attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0
 }
 
-/// 退避単位の器を作り、マニフェストを書く。戻り値は器のパスと書いたマニフェスト
-/// （`items` は `paths` と同順）。
+/// Creates the container of the set-aside unit and writes the manifest. The return value is the
+/// path of the container and the manifest that was written (`items` is in the same order as
+/// `paths`).
 fn prepare_entry(
     policy: &VirtualTrashPolicy,
     fs: &dyn FileSystem,
@@ -257,7 +280,7 @@ fn prepare_entry(
         None,
     )?;
 
-    // 親ごとの番号。出現順に振る。
+    // The number per parent. Assigned in order of appearance.
     let mut parents: Vec<PathBuf> = Vec::new();
     let items: Vec<ManifestItem> = paths
         .iter()
@@ -275,7 +298,8 @@ fn prepare_entry(
                 group: group as u32,
                 original: path.to_string_lossy().into_owned(),
                 name: name.clone(),
-                // 再起動後に元の FS を引き当てる正規ロケーション（#2714）。
+                // The canonical location used to find the original FS again after a restart
+                // (#2714).
                 location: fs.item_location(path).map(|v| v.to_canonical_url()),
                 partial: false,
             }
@@ -283,8 +307,8 @@ fn prepare_entry(
         .collect();
     let manifest = Manifest {
         deleted_at: chrono::Utc::now().to_rfc3339(),
-        // 元の場所の表示用（接続先の URL 等）。持たない FS では空——項目ごとの元パスは
-        // `items` が持つ。
+        // For displaying the original location (the URL of the connection target, etc.). Empty
+        // for an FS that has none — the original path of each item is held by `items`.
         source: paths
             .first()
             .and_then(|p| fs.filesystem_location(p))
@@ -296,7 +320,7 @@ fn prepare_entry(
     Ok((entry, manifest))
 }
 
-/// `entry` の `manifest.toml` を（上書きで）書く。
+/// Writes the `manifest.toml` of `entry` (overwriting).
 fn write_manifest(
     policy: &VirtualTrashPolicy,
     entry: &Path,
@@ -309,7 +333,8 @@ fn write_manifest(
     Ok(())
 }
 
-/// 保持期限を過ぎた退避単位を恒久削除する。失敗はログだけ。
+/// Permanently deletes the set-aside units whose retention period has passed. A failure is only
+/// logged.
 pub(super) fn purge_expired(policy: &VirtualTrashPolicy, now: std::time::SystemTime) {
     if policy.retention_days == 0 || !policy.local_fs.exists(&policy.root) {
         return;
@@ -319,7 +344,7 @@ pub(super) fn purge_expired(policy: &VirtualTrashPolicy, now: std::time::SystemT
         .local_fs
         .list_directory(&policy.root, &mut sink, None)
     {
-        log::warn!("仮想ごみ箱: 一覧に失敗したので掃除しない: {e}");
+        log::warn!("Virtual Trash: skipping the cleanup because the listing failed: {e}");
         return;
     }
     let expired: Vec<PathBuf> = sink
@@ -332,12 +357,12 @@ pub(super) fn purge_expired(policy: &VirtualTrashPolicy, now: std::time::SystemT
     discard_local(policy, &expired);
 }
 
-/// 退避フォルダーの中の物を恒久削除する。失敗はログだけ。
+/// Permanently deletes things inside the set-aside folder. A failure is only logged.
 fn discard_local(policy: &VirtualTrashPolicy, paths: &[PathBuf]) {
     discard(&policy.local_fs, paths);
 }
 
-/// [`discard_local`] の本体（方針を持たない復元ジョブからも呼ぶ）。
+/// The body of [`discard_local`] (also called from the restore job, which holds no policy).
 fn discard(local_fs: &Arc<dyn FileSystem>, paths: &[PathBuf]) {
     if paths.is_empty() {
         return;
@@ -346,31 +371,37 @@ fn discard(local_fs: &Arc<dyn FileSystem>, paths: &[PathBuf]) {
         return;
     };
     if let Err(e) = local.delete_items_permanently(paths, None, None, None, None) {
-        log::warn!("仮想ごみ箱: 片付けに失敗: {e}");
+        log::warn!("Virtual Trash: cleanup failed: {e}");
     }
 }
 
-/// 仮想ごみ箱へ退避した項目を元の場所へ戻すジョブ（削除の Undo。#1434）。
+/// The job that restores items set aside in the Virtual Trash to their original location (the Undo
+/// of a delete; #1434).
 ///
-/// 同じ削除にシェルのごみ箱へ送った項目が混ざっていれば（1 つのローカル FS の中で固定ディスクと
-/// 共有フォルダーを同時に消したとき）、そちらは `shell_paths` で受けて `restore_items` へ回す
-/// ——取り消しは 1 回の操作で 1 本のジョブにする（`Z` 1 回で両方が戻る）。
+/// If the same delete also included items sent to the shell's Recycle Bin (when a fixed disk and a
+/// shared folder were deleted together within one local FS), those are received as `shell_paths`
+/// and handed to `restore_items` — the undo is one job for one operation (a single `Z` restores
+/// both).
 ///
-/// 戻しは元の親ごとに [`CopyJob`] でコピーし、着いた分の退避先を**自分で恒久削除**する。
-/// 移動にしないのは、FS 跨ぎの移動が出所（退避フォルダー）を `delete_items_partial`＝シェルの
-/// ごみ箱送りで消すから——戻した物の複製が OS のごみ箱に溜まり、「削除した覚えのない物」に見える。
-/// **無人モードは効かせない**（取り消しが 2 度目の破壊にならないように。移動の Undo と同じ）。
-/// 衝突でスキップした項目は退避先に残る。戻せた分は `TransferUndoInfo::items` に
-/// `(着地したパス, 退避先)` で載る（別名に着地したら元パスとは違う。記録の分割は退避先で
-/// 引き当て、やり直しの対象を着地したパスへ付け替える）。
+/// The restore copies per original parent with [`CopyJob`], and **permanently deletes by itself**
+/// the set-aside destinations of what arrived. It is not a move because a move across file systems
+/// deletes the source (the set-aside folder) with `delete_items_partial` = sending to the shell's
+/// Recycle Bin — duplicates of the restored items would pile up in the OS Recycle Bin and look
+/// like "things I do not remember deleting". **Unattended mode is not applied** (so that an undo
+/// does not become a second destruction; the same as the Undo of a move). An item skipped because
+/// of a collision remains at the set-aside destination. What could be restored is put into
+/// `TransferUndoInfo::items` as `(landed path, set-aside destination)` (when it landed under a
+/// different name it differs from the original path. The splitting of the record is looked up by
+/// the set-aside destination, and the target of redo is re-pointed to the landed path).
 pub struct RestoreVirtualTrashJob {
-    /// `(元パス, 退避先のローカルパス)`。
+    /// `(original path, local path of the set-aside destination)`.
     pub items: Vec<(PathBuf, PathBuf)>,
-    /// 元の場所の FS。
+    /// The FS of the original location.
     pub fs: Arc<dyn FileSystem>,
-    /// 退避先の FS（ローカル）。
+    /// The FS of the set-aside destination (local).
     pub local_fs: Arc<dyn FileSystem>,
-    /// 同じ削除でシェルのごみ箱へ送った項目のごみ箱内パス。
+    /// The paths inside the Recycle Bin of the items sent to the shell's Recycle Bin by the same
+    /// delete.
     pub shell_paths: Vec<PathBuf>,
     pub hwnd: Option<isize>,
 }
@@ -383,9 +414,10 @@ impl FileJob for RestoreVirtualTrashJob {
     fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
         let mut changed_any = false;
         let mut first_err: Option<AppError> = None;
-        // シェルのごみ箱から戻せたか。`undelete` は項目別の結末を返さないので、この呼び出しの
-        // 成否でまとめて決める（戻し転送の失敗と混ぜない——混ぜると、戻ったシェル側の項目が
-        // 「残り」として取り消し側に居残る）。
+        // Whether the restore from the shell's Recycle Bin worked. `undelete` does not return a
+        // per-item outcome, so it is decided all together by the success or failure of this call
+        // (do not mix it with the failure of the restoring transfer — if mixed, the shell-side
+        // items that did come back would linger on the undo side as "remaining").
         let mut shell_restored = false;
         if !self.shell_paths.is_empty() {
             match self.fs.as_shell_actionable() {
@@ -405,7 +437,7 @@ impl FileJob for RestoreVirtualTrashJob {
             }
         }
 
-        // 元の親ごとに束ねる（出現順）。
+        // Bundle per original parent (in order of appearance).
         let mut groups: Vec<(PathBuf, Vec<&(PathBuf, PathBuf)>)> = Vec::new();
         for pair in &self.items {
             let (parent, _) = split_child(&pair.0);
@@ -424,8 +456,9 @@ impl FileJob for RestoreVirtualTrashJob {
             let sources: Vec<TransferSource> = pairs
                 .iter()
                 .flat_map(|(orig, trash)| {
-                    // 退避は改名しない（退避先の名前は元の名前のまま）ので宛先名は載せない。
-                    // 表示名だけ元パスから取る。
+                    // Setting aside does not rename (the name at the set-aside destination stays the
+                    // original name), so no destination name is given. Only the display name is
+                    // taken from the original path.
                     let (_, name) = split_child(orig);
                     TransferSource::all_from(vec![trash.clone()], vec![name], &self.local_fs)
                 })
@@ -445,19 +478,24 @@ impl FileJob for RestoreVirtualTrashJob {
             ctx.transfer_report.borrow_mut().take();
             let mut landed: Vec<PathBuf> = Vec::new();
             if let Some(info) = ctx.transfer_undo.borrow_mut().take() {
-                // 宛先を変えた証拠はコピーの実績から取る。転送の実績では着地が `items`（上書き・
-                // 結合の着地は `overwritten` にも載る）、途中失敗で書いた分が `changed_any` に
-                // 分かれている（#2633）ので、3 つの和で見る。下の `restored` は「退避側を消して
-                // よいか」の判定で、実変更の有無とは別——上書き・結合だけの回を実変更なしと
-                // すると、履歴文脈なしの戻し（復元画面, #2714）で `Opaque` が積まれず、直後の
-                // `Z` が一つ前の操作へ進む。
+                // Take the evidence that the destination changed from the results of the copy. In
+                // the transfer results, the landing is in `items` (the landing of an overwrite or
+                // merge is also listed in `overwritten`), and what was written before a midway
+                // failure is split off into `changed_any` (#2633), so look at the union of the
+                // three. The `restored` below is the decision of "whether the set-aside side may be
+                // deleted", which is separate from whether there was an actual change — if a round
+                // that only overwrote or merged were treated as no actual change, then in a restore
+                // without history context (the restore screen, #2714) no `Opaque` would be pushed,
+                // and the next `Z` would proceed to the previous operation.
                 changed_any |= !info.items.is_empty() || info.changed_any;
-                // 既存物へ着地した項目（上書き・結合）は「戻した」と言えない——利用者の物と
-                // 混ざっている。退避先も消さずに残す。
+                // An item that landed on an existing thing (overwrite or merge) cannot be called
+                // "restored" — it is mixed with the user's things. The set-aside destination is
+                // not deleted either but kept.
                 //
-                // 実績は**実際に着地したパス**で載せる。衝突で［両方残す］を選ぶと `a~1.txt` の
-                // ような別名に着地する——元パス（`a.txt`、利用者が残した既存物）を「戻した」と
-                // 載せると、やり直し（`Y`）がその既存物を消しにいく。
+                // Put the results by the **path where it actually landed**. If [Keep both] is
+                // chosen on a collision, it lands under a different name such as `a~1.txt` — if
+                // the original path (`a.txt`, the existing thing the user kept) were listed as
+                // "restored", redo (`Y`) would go and delete that existing thing.
                 for (trash, dest) in &info.items {
                     if info.overwritten.iter().any(|o| o == trash) {
                         continue;
@@ -480,9 +518,12 @@ impl FileJob for RestoreVirtualTrashJob {
 
         remove_emptied_entries(&self.local_fs, &restored);
 
-        // 実績: 退避先から戻した `(元パス, 退避先)` に続けて、シェルのごみ箱から戻せたなら
-        // そのごみ箱内パスを `(ごみ箱内パス, ごみ箱内パス)` で載せる（記録の分割が項目の済みを
-        // 引く材料。シェル側の項目は元パスを知らないのでごみ箱内パスで引く）。
+        // Results: after the `(original path, set-aside destination)` restored from the set-aside
+        // destination, if the restore from the shell's Recycle Bin worked, list its path inside the
+        // Recycle Bin as `(path inside the Recycle Bin, path inside the Recycle Bin)` (the material
+        // from which the splitting of the record looks up which items are done. The shell-side
+        // items do not know the original path, so they are looked up by the path inside the
+        // Recycle Bin).
         if shell_restored {
             restored.extend(self.shell_paths.iter().map(|p| (p.clone(), p.clone())));
         }
@@ -508,8 +549,9 @@ impl FileJob for RestoreVirtualTrashJob {
     }
 }
 
-/// 戻し終えて空になった退避単位を片付ける。番号フォルダーが全部空なら器ごと消す
-/// （残るのはマニフェストだけ）。1 件でも残っていれば触らない。
+/// Cleans up set-aside units that became empty after the restore. If all the numbered folders are
+/// empty, it deletes the container together with them (only the manifest remains). If even one item
+/// remains, it does not touch it.
 fn remove_emptied_entries(local_fs: &Arc<dyn FileSystem>, restored: &[(PathBuf, PathBuf)]) {
     let mut entries: Vec<PathBuf> = Vec::new();
     for (_, trash) in restored {
@@ -522,7 +564,7 @@ fn remove_emptied_entries(local_fs: &Arc<dyn FileSystem>, restored: &[(PathBuf, 
     remove_empty_entry_dirs(local_fs, &entries);
 }
 
-/// `entries`（退避単位のフォルダー）のうち、実体が残っていないものを消す。
+/// Deletes those of `entries` (folders of set-aside units) that have no entity left.
 fn remove_empty_entry_dirs(local_fs: &Arc<dyn FileSystem>, entries: &[PathBuf]) {
     let Some(local) = local_fs.as_writable() else {
         return;
@@ -533,19 +575,22 @@ fn remove_empty_entry_dirs(local_fs: &Arc<dyn FileSystem>, entries: &[PathBuf]) 
                 local.delete_items_permanently(std::slice::from_ref(entry), None, None, None, None)
         {
             log::warn!(
-                "仮想ごみ箱: 空の退避単位を消せない: {}: {e}",
+                "Virtual Trash: cannot delete the empty set-aside unit: {}: {e}",
                 entry.display()
             );
         }
     }
 }
 
-/// 仮想ごみ箱の退避を完全に削除するジョブ（#2714 の復元画面。「完全に削除」「すべて空にする」）。
+/// The job that permanently deletes what was set aside in the Virtual Trash (the restore screen of
+/// #2714; "Delete" and "Empty all").
 ///
-/// `targets` は退避単位の中の項目（`<entry>\<group>\<name>`）か退避単位のフォルダー。
-/// **何かを消す前に全件を検査し**（[`is_discardable`]）、1 件でも外れれば何も消さずに失敗する
-/// ——画面の選択や manifest が壊れていても、退避フォルダーの外と、退避フォルダーに利用者が
-/// 置いた物を消さないため。消したあとで空になった退避単位（マニフェストだけが残る器）も片付ける。
+/// `targets` are items inside a set-aside unit (`<entry>\<group>\<name>`) or the folder of a
+/// set-aside unit. **Before deleting anything it inspects all of them** ([`is_discardable`]), and
+/// if even one fails the inspection it fails without deleting anything — so that, even if the
+/// screen's selection or the manifest is broken, it does not delete anything outside the set-aside
+/// folder, nor things the user put in the set-aside folder. It also cleans up the set-aside units
+/// that became empty after the delete (containers where only the manifest remains).
 pub struct DiscardVirtualTrashJob {
     pub root: PathBuf,
     pub local_fs: Arc<dyn FileSystem>,
@@ -560,7 +605,7 @@ impl FileJob for DiscardVirtualTrashJob {
 
     fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
         use crate::domain::virtual_trash::parse_entry_time;
-        // 1. 全件の検査。
+        // 1. Inspect all of them.
         if let Some(bad) = self.targets.iter().find(|t| !is_discardable(&self.root, t)) {
             return Err(AppError::InvalidPath(
                 bad.to_string_lossy().into_owned().into(),
@@ -568,7 +613,7 @@ impl FileJob for DiscardVirtualTrashJob {
         }
         let local = self.local_fs.as_writable().ok_or(AppError::Unsupported)?;
 
-        // 2. 恒久削除。
+        // 2. Permanent deletion.
         let result = local.delete_items_permanently(
             &self.targets,
             None,
@@ -578,7 +623,8 @@ impl FileJob for DiscardVirtualTrashJob {
         );
         let changed_any = self.targets.iter().any(|t| !self.local_fs.exists(t));
 
-        // 3. 空になった退避単位。退避単位の直下より深い target の、退避単位だけを見る。
+        // 3. Set-aside units that became empty. Look only at the set-aside unit of a target that is
+        // deeper than directly under a set-aside unit.
         let mut entries: Vec<PathBuf> = Vec::new();
         for t in &self.targets {
             if let Some(entry) = entry_of(&self.root, t)
@@ -607,13 +653,15 @@ impl FileJob for DiscardVirtualTrashJob {
     }
 }
 
-/// `target` を [`DiscardVirtualTrashJob`] が消してよいか。`root` の真の配下で、`root` から先の
-/// 要素がすべて実名（`.` `..` `:` 区切りを含まない。[`is_plain_child_name`]）で、`root` 直下の
-/// 要素が退避単位の形の名前のときだけ真。
+/// Whether [`DiscardVirtualTrashJob`] may delete `target`. True only when it is a proper
+/// descendant of `root`, every element after `root` is a real name (containing no `.`, `..` or `:`
+/// separators; [`is_plain_child_name`]), and the element directly under `root` is a name in the
+/// shape of a set-aside unit.
 ///
-/// `is_under_root` は文字列の前方一致なので、`<root>\<entry>\0\..\..\X` を通してしまう——
-/// 恒久削除は `..` を解決して `root` の外を消す。退避単位の形でない直下の物は利用者が置いた物で、
-/// 一覧にも片付けにも出さない約束（`virtual_trash_catalog`）。
+/// `is_under_root` is a string prefix match, so it lets `<root>\<entry>\0\..\..\X` through — the
+/// permanent deletion resolves `..` and deletes outside `root`. A thing directly under `root` that
+/// is not in the shape of a set-aside unit is something the user put there, and the promise is that
+/// it appears neither in the list nor in the cleanup (`virtual_trash_catalog`).
 ///
 /// [`is_plain_child_name`]: crate::domain::fs_boundary_path::is_plain_child_name
 fn is_discardable(root: &Path, target: &Path) -> bool {
@@ -641,7 +689,8 @@ fn is_discardable(root: &Path, target: &Path) -> bool {
         && segments.iter().all(|s| is_plain_child_name(s))
 }
 
-/// `target`（`root` の配下）が属する退避単位のフォルダー。`root` 直下の最初の要素。
+/// The folder of the set-aside unit that `target` (under `root`) belongs to. The first element
+/// directly under `root`.
 fn entry_of(root: &Path, target: &Path) -> Option<PathBuf> {
     const BACKSLASH: char = '\\';
     let norm = |p: &Path| p.to_string_lossy().replace('/', "\\");
@@ -653,7 +702,8 @@ fn entry_of(root: &Path, target: &Path) -> Option<PathBuf> {
     Some(root.join(first))
 }
 
-/// 退避単位にマニフェスト以外の実体が残っていないか（番号フォルダーはすべて空）。
+/// Whether the set-aside unit has no entity left other than the manifest (all the numbered folders
+/// are empty).
 fn entry_is_empty(fs: &dyn FileSystem, entry: &Path) -> bool {
     let mut sink = VecSink::default();
     if fs.list_directory(entry, &mut sink, None).is_err() {

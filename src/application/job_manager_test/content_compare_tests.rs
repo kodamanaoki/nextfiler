@@ -1,10 +1,10 @@
-//! フォルダー比較マークの内容比較ジョブ（#1349）。
+//! Content-comparison job for folder-compare marks (#1349).
 //!
-//! `application::folder_compare` のユニットテストは「記録済みの結果をどう使うか」を押さえて
-//! いるので、ここは**ジョブとしての振る舞い**——段階比較（先頭一致→全体一致）の分岐、
-//! 読めない組の扱い、キャンセル、進捗——を実ファイル（tempdir）で見る。
-//! `DuplicateScanJob` と違い組はサイズ群へまとめず 1 組ずつ完結するため、モックの呼び出し
-//! ログではなく実際の判定結果で確かめる。
+//! The unit tests of `application::folder_compare` pin down "how recorded results are used", so
+//! this file looks at **behavior as a job** — the branching of staged comparison (head match →
+//! whole-file match), the handling of unreadable pairs, cancellation, and progress — with real
+//! files (tempdir). Unlike `DuplicateScanJob`, pairs are not gathered into size groups but each is
+//! completed one at a time, so the checks use actual verdicts rather than the mock's call log.
 
 use super::super::*;
 use crate::application::folder_compare::{ContentComparePair, ContentCompareResult};
@@ -13,17 +13,17 @@ use crate::infrastructure::local_filesystem::LocalFileSystem;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
-/// 第 1 段（先頭ハッシュ）で読む先頭バイト数。`DuplicateScanJob` と同じ定数。
+/// Number of leading bytes read in stage 1 (head hash). The same constant as `DuplicateScanJob`.
 const PARTIAL_HASH_BYTES: u64 = crate::application::duplicate_finder::PARTIAL_HASH_BYTES;
 
-/// `dir` の下に `name` で `data` を書き、パスを返す。
+/// Writes `data` under `dir` as `name` and returns the path.
 fn write_file(dir: &std::path::Path, name: &str, data: &[u8]) -> std::path::PathBuf {
     let path = dir.join(name);
-    std::fs::write(&path, data).expect("テストファイルを書けること");
+    std::fs::write(&path, data).expect("the test file must be writable");
     path
 }
 
-/// 自ペイン側・逆ペイン側それぞれの作業フォルダーを用意する。
+/// Prepares a working folder for each of the own-pane side and the opposite-pane side.
 fn setup() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
     let root = tempfile::tempdir().expect("temp dir");
     let own = root.path().join("own");
@@ -60,7 +60,8 @@ fn compare_job(
     }
 }
 
-/// ジョブを単体で（ワーカースレッドを介さず）実行する。集めた進捗も返す。
+/// Runs the job on its own (without going through a worker thread). Also returns the collected
+/// progress.
 fn run(job: &dyn FileJob, token: &AtomicBool) -> (Result<(), AppError>, Vec<ProgressInfo>) {
     let seen: Mutex<Vec<ProgressInfo>> = Mutex::new(Vec::new());
     let result = {
@@ -83,7 +84,7 @@ fn run(job: &dyn FileJob, token: &AtomicBool) -> (Result<(), AppError>, Vec<Prog
     (result, seen.into_inner().unwrap())
 }
 
-/// 内容が一致する組は `equal` に入る（受け入れ基準 1）。
+/// A pair whose contents match goes into `equal` (acceptance criterion 1).
 #[test]
 fn equal_contents_are_reported() {
     let (_root, own, other) = setup();
@@ -107,15 +108,16 @@ fn equal_contents_are_reported() {
     assert!(result.unreadable.is_empty());
 }
 
-/// 先頭（[`PARTIAL_HASH_BYTES`]）より大きく、先頭は同一・末尾だけ違う組は `equal` に入らない
-/// ——「先頭一致＝全体一致」と早合点する実装を落とす。
+/// A pair larger than the head ([`PARTIAL_HASH_BYTES`]) whose head is identical and only whose tail
+/// differs does not go into `equal` — this fails an implementation that jumps to the conclusion
+/// "head match = whole-file match".
 #[test]
 fn same_head_different_tail_is_not_equal() {
     let (_root, own, other) = setup();
     let size = (PARTIAL_HASH_BYTES + 1024) as usize;
     let mut own_data = vec![0xABu8; size];
     let mut other_data = own_data.clone();
-    // 末尾 1 バイトだけ違える（先頭は完全に同一）。
+    // Differ in the last byte only (the head is completely identical).
     *own_data.last_mut().unwrap() = 1;
     *other_data.last_mut().unwrap() = 2;
 
@@ -132,13 +134,14 @@ fn same_head_different_tail_is_not_equal() {
     let result = collected.lock().unwrap().clone();
     assert!(
         result.equal.is_empty(),
-        "先頭が同じだけの組を一致と報告している: {result:?}"
+        "a pair that merely shares its head was reported as matching: {result:?}"
     );
     assert!(result.unreadable.is_empty());
 }
 
-/// 64 KiB 未満（先頭ハッシュがそのまま全体ハッシュになる）の組は、全体を読み直さずに
-/// 読み切り判定だけで確定する——同一なら一致、内容が違えば不一致。
+/// A pair under 64 KiB (where the head hash is the whole-file hash as is) is settled by the
+/// read-to-the-end verdict alone, without rereading the whole file — identical means a match,
+/// differing contents mean a mismatch.
 #[test]
 fn small_files_decided_without_whole_pass() {
     let (_root, own, other) = setup();
@@ -163,8 +166,9 @@ fn small_files_decided_without_whole_pass() {
     assert!(result.unreadable.is_empty());
 }
 
-/// 片側が存在しないパス（読めない組）は `unreadable` へ数えられ、`equal` には入らない。
-/// 他の組の判定は続く（1 件の失敗でバッチを捨てない）。
+/// A path that does not exist on one side (an unreadable pair) is counted into `unreadable` and
+/// does not go into `equal`. The verdicts for other pairs continue (one failure does not discard
+/// the batch).
 #[test]
 fn unreadable_pair_is_counted_and_not_equal() {
     let (_root, own, other) = setup();
@@ -189,8 +193,8 @@ fn unreadable_pair_is_counted_and_not_equal() {
     assert_eq!(result.equal, vec![own.join("ok.txt")]);
 }
 
-/// 事前にキャンセルトークンを立てると `Err(OperationCancelled)` を返し、`collected` は
-/// 既定のまま——途中結果をマークに使わせない。
+/// Raising the cancellation token beforehand returns `Err(OperationCancelled)` and leaves
+/// `collected` at its default — partial results are not allowed to be used for the marks.
 #[test]
 fn cancelled_job_writes_nothing() {
     let (_root, own, other) = setup();
@@ -212,7 +216,7 @@ fn cancelled_job_writes_nothing() {
     assert_eq!(*collected.lock().unwrap(), ContentCompareResult::default());
 }
 
-/// `op_type` / `lane` と、完了経路が `FIND_DUPLICATES` と同じ分類であること。
+/// `op_type` / `lane`, and the completion route being classified the same as `FIND_DUPLICATES`.
 #[test]
 fn op_type_and_lane() {
     let collected = Arc::new(Mutex::new(ContentCompareResult::default()));
@@ -225,8 +229,8 @@ fn op_type_and_lane() {
     );
 }
 
-/// 進捗の `processed_bytes` は `total_bytes` を超えず、完了時には総量へ届く
-/// （読めない組があっても最後に帳尻を合わせる）。
+/// The progress `processed_bytes` never exceeds `total_bytes` and reaches the total on completion
+/// (even if there are unreadable pairs, it is reconciled at the end).
 #[test]
 fn progress_never_exceeds_total_and_reaches_it_at_the_end() {
     let (_root, own, other) = setup();
@@ -251,12 +255,12 @@ fn progress_never_exceeds_total_and_reaches_it_at_the_end() {
     assert!(result.is_ok());
     assert!(
         seen.iter().all(|i| i.processed_bytes <= i.total_bytes),
-        "進捗が総量を超えている: {seen:?}"
+        "progress exceeds the total: {seen:?}"
     );
-    let last = seen.last().expect("少なくとも 1 回は報告される");
+    let last = seen.last().expect("must be reported at least once");
     assert_eq!(
         last.processed_bytes, last.total_bytes,
-        "完了時に総量へ届いていない"
+        "did not reach the total on completion"
     );
     assert_eq!(last.processed_items, last.total_items);
 }

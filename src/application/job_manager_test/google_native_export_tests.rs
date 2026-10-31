@@ -1,15 +1,17 @@
-//! 本体バイトを持たない項目を**変換して書き出す**コピー（#1874）。
+//! A copy that **converts and exports** an item that has no body bytes (#1874).
 //!
-//! Google Drive のネイティブ形式は `?alt=media` が 403 を返し（#1868）、`export` で別の形式へ
-//! 変換して初めて外へ運べる。変換すると**宛先の名前・分母・出所の扱い**が同時に変わるので、
-//! ここでは `cross_fs_copy_items` がその 3 つを取り違えないことを固定する。
+//! A Google Drive native format returns 403 for `?alt=media` (#1868), and can be carried out only
+//! after being converted to another format with `export`. Converting changes **the destination
+//! name, the denominator and the handling of the source** all at once, so this file pins that
+//! `cross_fs_copy_items` does not mix up those three.
 //!
-//! # 出所のモックが `open_read` を拒む形にしてある理由
+//! # Why the source mock is made to refuse `open_read`
 //!
-//! `open_read` へ落ちる実装（＝変換の判定を落とした変異）は、**そこで初めて失敗する**。
-//! モックが素直に読めてしまうと、変換されないまま拡張子の無い名前でコピーが成功し、
-//! 「名前だけ違う」形の緑になる。実際の Drive と同じく**読めない**ことにしておくと、
-//! 判定を落とした変異はエラーで落ちる。
+//! An implementation that falls through to `open_read` (= a mutation that dropped the conversion
+//! judgment) **fails only there**. If the mock were simply readable, the copy would succeed
+//! without conversion under a name that has no extension, and the test would go green in the
+//! "only the name differs" form. If it is made **unreadable**, as the real Drive is, the mutation
+//! that dropped the judgment fails with an error.
 
 use super::super::{FileJob, ItemOutcomeKind, JobContext, MoveJob, cross_fs_copy_items};
 use crate::domain::error::AppError;
@@ -27,23 +29,27 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-/// 一覧が返す `size`。**本体バイトの量ではない**（実測 2026-08-26 の document の値）。
-/// 書き出した実バイト数（[`EXPORTED`] の長さ）とは桁が違う。
+/// The `size` the listing returns. **It is not the amount of body bytes** (the value of a document
+/// measured on 2026-08-26). It differs in order of magnitude from the actual number of bytes
+/// exported (the length of [`EXPORTED`]).
 const LISTING_SIZE: u64 = 25_403;
 
-/// `export` が返す本体。
+/// The body that `export` returns.
 const EXPORTED: &[u8] = b"PK\x03\x04 exported docx bytes";
 
-/// ネイティブ形式 1 件の仕込み: `(種別, 書き出した本体, `Content-Length` を名乗るか)`。
+/// The setup of one native-format item: `(kind, exported body, whether it claims
+/// `Content-Length`)`.
 type NativeItem = (GoogleNativeKind, Vec<u8>, bool);
 
-/// Google Drive 相当の**出所** FS。ネイティブ形式は `open_read` で読めず、`export` でだけ運べる。
+/// A **source** FS equivalent to Google Drive. A native format cannot be read with `open_read` and
+/// can be carried only with `export`.
 struct DriveMockFs {
     inner: Arc<MockFileSystem>,
     natives: Mutex<HashMap<PathBuf, NativeItem>>,
-    /// `open_export` が受け取った `(パス, 要求した形式)`。
+    /// The `(path, requested format)` that `open_export` received.
     exports: Mutex<Vec<(PathBuf, String)>>,
-    /// 書き出し形式の選択（#1885）。実装では `ExportFormatCell` から読む値に当たる。
+    /// The selection of export formats (#1885). In the implementation it corresponds to the value
+    /// read from `ExportFormatCell`.
     formats: GoogleExportFormats,
 }
 
@@ -57,19 +63,19 @@ impl DriveMockFs {
         }
     }
 
-    /// 書き出し形式の選択を差し替える（#1885）。
+    /// Replaces the selection of export formats (#1885).
     fn with_formats(mut self, formats: GoogleExportFormats) -> Self {
         self.formats = formats;
         self
     }
 
-    /// `path` をネイティブ形式にする。`open_read` は拒み、`export` は `body` を返す。
+    /// Makes `path` a native format. `open_read` refuses and `export` returns `body`.
     fn with_native(self, path: &str, kind: GoogleNativeKind, body: &[u8]) -> Self {
         self.add_native(path, kind, body, true);
         self
     }
 
-    /// `Content-Length` を名乗らない（チャンク転送）版。
+    /// The version that does not claim `Content-Length` (chunked transfer).
     fn with_native_of_unknown_length(
         self,
         path: &str,
@@ -82,7 +88,7 @@ impl DriveMockFs {
 
     fn add_native(&self, path: &str, kind: GoogleNativeKind, body: &[u8], known_length: bool) {
         let path = PathBuf::from(path);
-        // 実 Drive と同じく本体バイトは読めない（#1868）。
+        // As with the real Drive, the body bytes cannot be read (#1868).
         self.inner.set_open_read_unsupported(path.clone());
         self.natives
             .lock()
@@ -115,7 +121,8 @@ impl FileSystem for DriveMockFs {
         self.inner.list_drives()
     }
 
-    /// 一覧が運ぶのは**細分種別と、当てにならない `size`**（#1874）。実 Drive がそうなっている。
+    /// What the listing carries is **the subdivided kind and an unreliable `size`** (#1874). The
+    /// real Drive behaves that way.
     fn get_item(&self, path: &Path) -> Result<FileItem, AppError> {
         let mut item = self.inner.get_item(path)?;
         if let Some((kind, _, _)) = self.native(path) {
@@ -133,21 +140,24 @@ impl FileSystem for DriveMockFs {
         Some(self)
     }
 
-    /// 書き込み（Move の出所削除）は内側のモックに委ねる。`MoveJob` を 1 本回すテストが、出所
-    /// 削除まで本物の経路を通るために要る。
+    /// Writes (the source deletion of a Move) are delegated to the inner mock. It is needed so
+    /// that a test that runs a single `MoveJob` goes through the real route all the way to the
+    /// source deletion.
     fn as_writable(&self) -> Option<&dyn WritableFileSystem> {
         self.inner.as_writable()
     }
 
-    /// 能力を基底へ委譲する FS は同一性判定でも基底を名乗る（#1763 のガードテスト）。
+    /// An FS that delegates its capabilities to the base also identifies itself as the base in the
+    /// identity judgment (the guard test of #1763).
     fn delegation_base(&self) -> Option<&dyn FileSystem> {
         Some(self.inner.as_ref())
     }
 }
 
 impl ExportableFileSystem for DriveMockFs {
-    /// 名前の作り方は実装と同じ単一ソース（`GoogleNativeKind::plan`）を通す。ここで別の綴りを
-    /// 組むと、拡張子の規則を壊す変異がテストの側でも一緒に変わって素通りする。
+    /// The name is built through the same single source as the implementation
+    /// (`GoogleNativeKind::plan`). If a separate spelling were assembled here, a mutation that
+    /// breaks the extension rule would change in the test as well and slip through.
     fn export_plan(&self, name: &str, subkind: Option<ItemSubkind>) -> Option<ExportPlan> {
         match subkind {
             Some(ItemSubkind::GoogleNative(kind)) => Some(kind.plan(name, self.formats)),
@@ -166,7 +176,7 @@ impl ExportableFileSystem for DriveMockFs {
             .push((path.to_path_buf(), plan.mime_type.to_string()));
         let (_, body, known_length) = self
             .native(path)
-            .expect("計画が立った項目は必ず書き出せること（宣言と実装は対）");
+            .expect("an item for which a plan was made must always be exportable (the declaration and the implementation are a pair)");
         let len = known_length.then_some(body.len() as u64);
         Ok((Box::new(std::io::Cursor::new(body)), len))
     }
@@ -174,7 +184,7 @@ impl ExportableFileSystem for DriveMockFs {
 
 fn no_op_progress(_: ProgressInfo) {}
 
-/// 進捗の分母だけを集める。
+/// Collects only the progress denominators.
 fn totals(log: &Arc<Mutex<Vec<u64>>>) -> Vec<u64> {
     log.lock().unwrap().clone()
 }
@@ -187,7 +197,7 @@ struct CopyRun {
     src: Arc<DriveMockFs>,
 }
 
-/// 出所（Drive 相当）から宛先（パスベース）へ 1 回コピーする。
+/// Copies once from the source (Drive equivalent) to the destination (path-based).
 fn run_copy(src: DriveMockFs, dest: Arc<MockFileSystem>, choice: OverwriteChoice) -> CopyRun {
     run_copy_watching_progress(src, dest, choice, &no_op_progress)
 }
@@ -226,27 +236,27 @@ fn run_copy_watching_progress(
     }
 }
 
-/// 出所を「メモ」という名の Google ドキュメントにした FS。
+/// An FS whose source is a Google document named `メモ`.
 fn drive_with_a_document() -> DriveMockFs {
     let inner = Arc::new(MockFileSystem::new(vec!["gdrive://DOC"]));
     inner.set_item_name(PathBuf::from("gdrive://DOC"), "メモ");
     DriveMockFs::new(inner).with_native("gdrive://DOC", GoogleNativeKind::Document, EXPORTED)
 }
 
-/// **宛先には拡張子の付いた名前で、書き出した本体が置かれる**（#1874）。
+/// **The exported body is placed at the destination under a name with an extension** (#1874).
 ///
-/// 変換の判定を落とすと `open_read` の 403 で落ちる。名前だけ落とすと、ここの等値が
-/// `C:\dest\メモ` を見つけて落ちる。
+/// If the conversion judgment is dropped, it fails with the 403 of `open_read`. If only the name
+/// is dropped, the equality here finds `C:\dest\メモ` and fails.
 #[test]
 fn a_native_item_lands_under_a_name_with_the_extension() {
     let dest = Arc::new(MockFileSystem::new(vec!["C:\\dest"]));
     let run = run_copy(drive_with_a_document(), dest, OverwriteChoice::Overwrite);
 
-    assert!(run.result.is_ok(), "書き出せるはず: {:?}", run.result);
+    assert!(run.result.is_ok(), "should be exportable: {:?}", run.result);
     assert_eq!(
         run.dest.get_write_data(Path::new("C:\\dest\\メモ.docx")),
         Some(EXPORTED.to_vec()),
-        "書き出した本体が拡張子付きの名前で置かれること"
+        "the exported body must be placed under a name with an extension"
     );
     assert_eq!(
         run.src.exported(),
@@ -254,15 +264,16 @@ fn a_native_item_lands_under_a_name_with_the_extension() {
             PathBuf::from("gdrive://DOC"),
             "application/vnd.openxmlformats-officedocument.wordprocessingml.document".to_string()
         )],
-        "要求した形式が宛先の拡張子と対であること"
+        "the requested format must pair with the destination's extension"
     );
 }
 
-/// **宛先の実バイト数は `export` の応答から採る。一覧の `size` は分母にしない**（#1874）。
+/// **The actual byte count at the destination is taken from the `export` response. The listing's
+/// `size` is not used as the denominator** (#1874).
 ///
-/// 一覧の値（25,403）を使うと、14 バイトの書き出しでバーが最初の 1 チャンクで振り切れる。
-/// サイズヒントも同じ値で、こちらは宛先がクラウドのとき `Content-Range` の総量になる
-/// ——嘘の総量はアップロードそのものを失敗させる。
+/// Using the listing's value (25,403) would make the bar peg out on the first chunk for a 14-byte
+/// export. The size hint is the same value, and when the destination is a cloud it becomes the
+/// total in `Content-Range` — a false total makes the upload itself fail.
 #[test]
 fn the_denominator_and_the_size_hint_come_from_the_export_not_the_listing() {
     let totals_log: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(Vec::new()));
@@ -279,11 +290,11 @@ fn the_denominator_and_the_size_hint_come_from_the_export_not_the_listing() {
     let seen = totals(&totals_log);
     assert!(
         !seen.contains(&LISTING_SIZE),
-        "一覧の size を分母にしてはならない; got: {seen:?}"
+        "the listing's size must not be the denominator; got: {seen:?}"
     );
     assert!(
         seen.contains(&(EXPORTED.len() as u64)),
-        "書き出した実バイト数が分母になること; got: {seen:?}"
+        "the actual exported byte count must be the denominator; got: {seen:?}"
     );
 
     let hints: Vec<Option<u64>> = run
@@ -297,14 +308,15 @@ fn the_denominator_and_the_size_hint_come_from_the_export_not_the_listing() {
     assert_eq!(
         hints,
         vec![Some(EXPORTED.len() as u64)],
-        "サイズヒントも書き出した実バイト数であること"
+        "the size hint must also be the actual exported byte count"
     );
 }
 
-/// **長さを名乗らない応答では「不明」を渡す。推測した値で埋めない**（#1874）。
+/// **For a response that does not claim a length, "unknown" is passed. It is not filled in with a
+/// guessed value** (#1874).
 ///
-/// `Content-Length` の無いチャンク転送でも運べること自体と、そこへ一覧の `size` を
-/// 埋め戻す実装になっていないことを同時に見る。
+/// This checks at once that a chunked transfer without `Content-Length` can still be carried, and
+/// that the implementation does not fill the listing's `size` back in there.
 #[test]
 fn an_export_without_a_length_is_carried_with_an_unknown_size() {
     let inner = Arc::new(MockFileSystem::new(vec!["gdrive://DOC"]));
@@ -319,7 +331,7 @@ fn an_export_without_a_length_is_carried_with_an_unknown_size() {
 
     assert!(
         run.result.is_ok(),
-        "長さ不明でも運べること: {:?}",
+        "it must be carried even with an unknown length: {:?}",
         run.result
     );
     assert_eq!(
@@ -334,14 +346,19 @@ fn an_export_without_a_length_is_carried_with_an_unknown_size() {
             _ => None,
         })
         .collect();
-    assert_eq!(hints, vec![None], "名乗っていない長さを埋めないこと");
+    assert_eq!(
+        hints,
+        vec![None],
+        "a length that was not claimed must not be filled in"
+    );
 }
 
-/// **衝突は書き出し後の名前で見る**（#1874）。
+/// **A conflict is checked by the name after export** (#1874).
 ///
-/// 宛先に既に `メモ.docx` が在るのに元の名前（`メモ`）で照会すると、衝突として拾えないまま
-/// **確認を出さずに上書き**する。ここは「スキップ」を選ばせて、既存の中身が残ることで見る
-/// ——`Skipped` という結果だけを見ると、そもそも書き込みに失敗しただけの実装と区別できない。
+/// If the destination already has `メモ.docx` but the lookup uses the original name (`メモ`), the
+/// conflict is not picked up and the file is **overwritten without a confirmation**. Here the
+/// "skip" choice is made, and it is checked by the existing content remaining — looking only at
+/// the `Skipped` result cannot distinguish an implementation that merely failed to write at all.
 #[test]
 fn the_conflict_is_detected_against_the_exported_name() {
     let dest = Arc::new(MockFileSystem::new(vec!["C:\\dest", "C:\\dest\\メモ.docx"]));
@@ -350,22 +367,25 @@ fn the_conflict_is_detected_against_the_exported_name() {
     assert!(run.result.is_ok());
     assert!(
         matches!(run.outcomes[0].kind, ItemOutcomeKind::Skipped),
-        "既存の `メモ.docx` と衝突してスキップされること; got: {:?}",
+        "it must conflict with the existing `メモ.docx` and be skipped; got: {:?}",
         run.outcomes[0].kind
     );
     assert_eq!(
         run.dest.get_write_data(Path::new("C:\\dest\\メモ.docx")),
         None,
-        "スキップしたのに書き込んではならない"
+        "nothing must be written even though it was skipped"
     );
 }
 
-/// **フラット id の宛先でも、照会するのは書き出し後の名前**（#1874 / #774）。
+/// **Even with a flat-id destination, the name looked up is the one after export** (#1874 /
+/// #774).
 ///
-/// 上のテストはパスベースの宛先で、衝突は合成パスの `exists` で拾われる。**フラット id 系
-/// （Box / Google Drive）はそこを通らない**——合成パスが有効な id にならないので、
-/// `resolve_existing(dir, 名前)` で名前照合する。守っている窓が別なので、対で見ないと
-/// 「宛先がクラウドのときだけ確認を出さずに上書きする」が残る（#1871 で学んだ形）。
+/// The test above has a path-based destination, where the conflict is picked up by `exists` on
+/// the synthesized path. **Flat-id kinds (Box / Google Drive) do not go through that** — the
+/// synthesized path does not become a valid id, so the name is matched with
+/// `resolve_existing(dir, name)`. The windows being guarded are separate, so unless they are
+/// checked as a pair, "overwrites without a confirmation only when the destination is a cloud"
+/// remains (the form learned in #1871).
 #[test]
 fn a_flat_id_destination_also_resolves_the_exported_name() {
     let dest = Arc::new(
@@ -394,44 +414,50 @@ fn a_flat_id_destination_also_resolves_the_exported_name() {
     assert!(result.is_ok(), "{result:?}");
     assert!(
         matches!(outcomes[0].kind, ItemOutcomeKind::Skipped),
-        "既存の `メモ.docx` を名前照合で見つけてスキップすること; got: {:?}",
+        "it must find the existing `メモ.docx` by name matching and skip; got: {:?}",
         outcomes[0].kind
     );
     assert!(
         dest.get_calls()
             .iter()
             .all(|c| !matches!(c, CallLog::CreateFile(..))),
-        "スキップしたのに器を作ってはならない; got: {:?}",
+        "no container must be created even though it was skipped; got: {:?}",
         dest.get_calls()
     );
 }
 
-/// **「両方残す」の採番も書き出し後の名前に効く**（#1874 / #801）。
+/// **The numbering for "keep both" also applies to the name after export** (#1874 / #801).
 ///
-/// 元の名前で採番すると `メモ~1`（拡張子なし）になり、書き出した docx が開けない名前で
-/// 残る。`resolve_duplicate_name` は拡張子の手前に採番するので、対で正しければ
-/// `メモ~1.docx` になる。
+/// Numbering with the original name gives `メモ~1` (no extension), and the exported docx is left
+/// under a name that cannot be opened. `resolve_duplicate_name` numbers before the extension, so
+/// when the pair is correct the result is `メモ~1.docx`.
 #[test]
 fn keep_both_numbers_the_exported_name_before_its_extension() {
     let dest = Arc::new(MockFileSystem::new(vec!["C:\\dest", "C:\\dest\\メモ.docx"]));
     let run = run_copy(drive_with_a_document(), dest, OverwriteChoice::KeepBoth);
 
-    assert!(run.result.is_ok(), "採番して書けるはず: {:?}", run.result);
+    assert!(
+        run.result.is_ok(),
+        "it should be written with numbering: {:?}",
+        run.result
+    );
     assert_eq!(
         run.dest.get_write_data(Path::new("C:\\dest\\メモ~1.docx")),
         Some(EXPORTED.to_vec()),
-        "採番は拡張子の手前に入ること"
+        "the number must go before the extension"
     );
 }
 
-/// **変換した項目は `Converted`＝ Move が出所を消さない**（#1874）。
+/// **A converted item is `Converted` = a Move does not delete the source** (#1874).
 ///
-/// 書き出した `.docx` は Drive のネイティブ文書と同一物ではない（コメント・変更履歴・
-/// 共同編集の状態が落ちる）。`Copied` を返すと `MoveJob` が出所を削除し、それらは復元できない。
+/// The exported `.docx` is not identical to the native Drive document (comments, revision history
+/// and the state of co-editing are lost). If `Copied` were returned, `MoveJob` would delete the
+/// source, and those could not be restored.
 ///
-/// **`CopiedPartial` に畳まない**（PR#1884 レビュー P2）。あちらは Move の出所削除を抑えると
-/// 同時に **Undo の記録からも宛先を落とす**ので、安全に取り消せる Copy まで取り消せなくなる。
-/// 抑止したいのは前者だけなので、結果の種別を分ける。
+/// **It is not folded into `CopiedPartial`** (PR#1884 review P2). While that suppresses the
+/// source deletion of a Move, it also **drops the destination from the Undo record**, so even a
+/// Copy that could safely be undone could no longer be undone. Only the former is meant to be
+/// suppressed, so the kinds of result are separated.
 #[test]
 fn a_converted_item_is_reported_as_converted_so_move_keeps_the_source() {
     let dest = Arc::new(MockFileSystem::new(vec!["C:\\dest"]));
@@ -441,18 +467,20 @@ fn a_converted_item_is_reported_as_converted_so_move_keeps_the_source() {
         ItemOutcomeKind::Converted { dest } => assert_eq!(
             dest,
             &PathBuf::from("C:\\dest\\メモ.docx"),
-            "宛先は書き出したファイル（Undo がこれを消せる）"
+            "the destination is the exported file (Undo can delete it)"
         ),
-        other => panic!("変換した項目は Converted であること; got: {other:?}"),
+        other => panic!("a converted item must be Converted; got: {other:?}"),
     }
 }
 
-/// **変換した項目の宛先は Undo の記録に残る**（PR#1884 レビュー P2）。
+/// **The destination of a converted item remains in the Undo record** (PR#1884 review P2).
 ///
-/// 上の `Converted` を `CopiedPartial` に畳んでいた頃、`TransferUndoAccumulator::add_streaming`
-/// は `CopiedPartial` の `dest` を捨てて `clean = false` にしていた。結果、**正常に作られた
-/// `.docx` が Copy の Undo から落ちて**、Issue が考慮対象に挙げた「コピーの取り消し＝変換結果の
-/// 削除」ができなくなっていた。抑止したいのは Move の出所削除だけで、Copy の取り消しではない。
+/// While `Converted` above was folded into `CopiedPartial`, `TransferUndoAccumulator::add_streaming`
+/// discarded the `dest` of `CopiedPartial` and set `clean = false`. As a result, **a `.docx` that
+/// had been created correctly dropped out of the Copy's Undo**, and "undoing the copy = deleting
+/// the conversion result", which the Issue listed as something to consider, could not be done.
+/// What is meant to be suppressed is only the source deletion of a Move, not the undoing of a
+/// Copy.
 #[test]
 fn a_converted_copy_is_still_recorded_for_undo() {
     use crate::application::job_manager::ItemOutcome;
@@ -472,21 +500,23 @@ fn a_converted_copy_is_still_recorded_for_undo() {
             PathBuf::from("gdrive://DOC"),
             PathBuf::from("C:\\dest\\メモ.docx")
         )],
-        "作った `.docx` を Undo が消せるよう宛先を記録すること"
+        "the destination must be recorded so that Undo can delete the `.docx` that was created"
     );
     assert!(
         clean,
-        "変換したコピーは運び残しが無い＝可逆。ここで clean を落とすと Undo 対象外になる"
+        "a converted copy has nothing left uncarried = reversible. Dropping clean here would take it out of Undo's scope"
     );
 }
 
-/// **Move は変換した項目の出所を削除しない**（#1874 / PR#1884 レビュー P1）。
+/// **A Move does not delete the source of a converted item** (#1874 / PR#1884 review P1).
 ///
-/// 結果の種別を分けただけでは足りない——`MoveJob` が `Converted` を「消してよい」側へ
-/// 数えたらデータ損失になる。Drive の削除はごみ箱を経由しないので復元できない。
+/// Separating the kinds of result is not enough — if `MoveJob` counted `Converted` on the "may be
+/// deleted" side, data would be lost. A deletion on Drive does not go through the Recycle Bin, so
+/// it cannot be restored.
 ///
-/// **そのまま運んだ項目は従来どおり消す**ことも同じテストで見る。片側だけだと
-/// 「全部消さない」実装（＝移動が移動でなくなる）が緑になる。
+/// The same test also checks that **an item carried as is is deleted as before**. With only one
+/// side, an implementation that "deletes nothing" (= a move that is no longer a move) would go
+/// green.
 #[test]
 fn move_deletes_only_the_sources_it_carried_as_is() {
     use crate::application::job_manager::ItemOutcome;
@@ -523,15 +553,17 @@ fn move_deletes_only_the_sources_it_carried_as_is() {
     assert_eq!(
         super::super::jobs::sources_safe_to_delete_for_test(outcomes),
         vec![PathBuf::from("gdrive://BIN")],
-        "変換した出所は消さない／そのまま運んだ出所は消す"
+        "the source of a converted item is not deleted / the source of an item carried as is is deleted"
     );
 }
 
-/// Move で出所が残る項目のうち、削除を試みる前から分かっているのは `Converted` だけ（#2543）。
+/// Among the items whose source remains after a Move, the only one known before attempting the
+/// deletion is `Converted` (#2543).
 ///
-/// [`move_deletes_only_the_sources_it_carried_as_is`] と同じ 4 件で、答えが対になる。
-/// 落ちる条件: `Copied` や `CopiedPartial` を残存に数える（消した項目の配下のタグが写しになる／
-/// 未コピーの項目を残存扱いにする）／`Converted` を数えない（出所が残るのに頂点のタグが剥がれる）。
+/// The same 4 items as [`move_deletes_only_the_sources_it_carried_as_is`], and the answers pair
+/// up. Fails when: `Copied` or `CopiedPartial` is counted as remaining (the tags under a deleted
+/// item become a copy / an item that was not copied is treated as remaining) / `Converted` is not
+/// counted (the tag on the top item is stripped although the source remains).
 #[test]
 fn converted_sources_are_marked_retained_and_copied_ones_are_not() {
     use crate::application::job_manager::ItemOutcome;
@@ -568,18 +600,21 @@ fn converted_sources_are_marked_retained_and_copied_ones_are_not() {
     assert_eq!(
         super::super::jobs::sources_kept_by_conversion_for_test(&outcomes),
         vec![PathBuf::from("gdrive://DOC")],
-        "変換した出所だけが残存／そのまま運んだ・運び残した・スキップは数えない"
+        "only the source of a converted item remains / carried as is, left uncarried and skipped are not counted"
     );
 }
 
-/// **`MoveJob` は変換した項目の出所だけを「残った」と記録し、そのまま運んだ項目は消す**（#2543）。
+/// **`MoveJob` records only the source of a converted item as "remaining", and deletes the items
+/// carried as is** (#2543).
 ///
-/// `sources_kept_by_conversion` の写像をジョブの中で実際に呼んでいることを固定する。純関数のテスト
-/// （上）だけだと、呼び出しが消えても緑のまま——そのとき Google ドキュメントを含む移動は成功経路で
-/// 可逆 Move として積まれ（Undo が `.docx` をまだ在る出所の隣へ戻す）、変換した頂点のタグは剥がれる。
+/// This pins that the mapping of `sources_kept_by_conversion` is actually called inside the job.
+/// With only the pure-function test (above), it stays green even if the call disappears — in that
+/// case a move that includes a Google document is pushed on the success route as a reversible
+/// Move (Undo puts the `.docx` back next to the source that still exists), and the tag on the
+/// converted top item is stripped.
 ///
-/// 落ちる条件: `Converted` を残存に印付けない／そのまま運んだ `BIN` まで残存に入れる／`BIN` を
-/// 消さない。
+/// Fails when: `Converted` is not marked as remaining / even the `BIN` carried as is is put into
+/// the remaining ones / `BIN` is not deleted.
 #[test]
 fn a_move_with_a_converted_item_marks_only_that_source_retained() {
     let doc = PathBuf::from("gdrive://DOC");
@@ -637,38 +672,39 @@ fn a_move_with_a_converted_item_marks_only_that_source_retained() {
         .transfer_undo
         .borrow_mut()
         .take()
-        .expect("transfer_undo は載る");
+        .expect("transfer_undo is set");
 
-    assert!(res.is_ok(), "変換は失敗ではない: {res:?}");
+    assert!(res.is_ok(), "the conversion is not a failure: {res:?}");
     assert_eq!(
         undo.retained_sources
             .iter()
             .map(|(_, p)| p.clone())
             .collect::<Vec<_>>(),
         vec![doc],
-        "変換した出所だけが残存（そのまま運んだ BIN は入らない）"
+        "only the source of the converted item remains (the BIN carried as is is not included)"
     );
     assert!(
         undo.retained_sources.iter().all(|(fs, _)| {
             crate::domain::file_system::is_same_filesystem(fs.0.as_ref(), src_fs.as_ref())
         }),
-        "鍵には出所 FS が付く"
+        "the key carries the source FS"
     );
     assert!(
         undo.move_source_retained,
-        "出所が 1 件でも残れば、可逆 Move を抑える印が立つ"
+        "if even one source remains, the mark that suppresses a reversible Move is set"
     );
     assert!(
         inner.get_calls().contains(&CallLog::DeleteItems(vec![bin])),
-        "そのまま運んだ BIN だけが出所から消える: {:?}",
+        "only the BIN carried as is disappears from the source: {:?}",
         inner.get_calls()
     );
 }
 
-/// **運び残しと変換が混ざったら `CopiedPartial`**（PR#1884 レビュー P2）。
+/// **When items left uncarried and conversion are mixed, it is `CopiedPartial`** (PR#1884 review
+/// P2).
 ///
-/// 変換だけを理由に `Converted` へ倒すと、競合スキップが残る木まで「全部運んだ」と記録される。
-/// 制約の強いほうが勝つ。
+/// If it were tipped to `Converted` for the conversion alone, even a tree where a conflict skip
+/// remains would be recorded as "everything was carried". The stricter constraint wins.
 #[test]
 fn a_skipped_descendant_outranks_a_conversion() {
     let inner = Arc::new(MockFileSystem::new(vec!["gdrive://DIR"]));
@@ -704,7 +740,8 @@ fn a_skipped_descendant_outranks_a_conversion() {
         EXPORTED,
     ));
     let src_fs: Arc<dyn FileSystem> = src.clone();
-    // 宛先に `写真.jpg` が居る＝スキップを選ばせて運び残しを作る。
+    // `写真.jpg` is already at the destination = the skip choice is made to create an item left
+    // uncarried.
     let dest = Arc::new(MockFileSystem::new(vec![
         "C:\\dest",
         "C:\\dest\\フォルダー",
@@ -731,15 +768,16 @@ fn a_skipped_descendant_outranks_a_conversion() {
     assert!(result.is_ok(), "{result:?}");
     assert!(
         matches!(outcomes[0].kind, ItemOutcomeKind::CopiedPartial { .. }),
-        "運び残しがあるなら変換より優先して CopiedPartial であること; got: {:?}",
+        "if something is left uncarried, it must be CopiedPartial, taking priority over conversion; got: {:?}",
         outcomes[0].kind
     );
 }
 
-/// **そのまま運べた項目は従来どおり `Copied`**（#1874）。
+/// **An item that could be carried as is remains `Copied` as before** (#1874).
 ///
-/// 上の規則を「常に `CopiedPartial`」で満たす変異を落とす。これが緑のままだと、Drive 以外の
-/// ふつうのコピーでも Move が出所を消さなくなる——移動が移動でなくなる。
+/// This fails the mutation that satisfies the rule above with "always `CopiedPartial`". If this
+/// stayed green, a Move would stop deleting the source even for an ordinary non-Drive copy — a
+/// move that is no longer a move.
 #[test]
 fn an_item_carried_as_is_stays_a_full_copy() {
     let inner = Arc::new(MockFileSystem::new(vec!["gdrive://BIN"]));
@@ -767,31 +805,34 @@ fn an_item_carried_as_is_stays_a_full_copy() {
         None,
     );
 
-    assert!(result.is_ok(), "通常のファイルは運べるはず: {result:?}");
+    assert!(
+        result.is_ok(),
+        "an ordinary file should be carried: {result:?}"
+    );
     assert!(
         matches!(outcomes[0].kind, ItemOutcomeKind::Copied { .. }),
-        "変換していない項目は Copied のままであること; got: {:?}",
+        "an item that was not converted must remain Copied; got: {:?}",
         outcomes[0].kind
     );
     assert!(
         src.exported().is_empty(),
-        "通常のファイルへ export を撃ってはならない"
+        "export must not be fired at an ordinary file"
     );
     assert_eq!(
         dest.get_write_data(Path::new("C:\\dest\\写真.jpg")),
         Some(b"jpeg bytes".to_vec()),
-        "名前も中身もそのまま"
+        "both the name and the content are unchanged"
     );
 }
 
-// ─── 形式の選択（#1885）──────────────────────────────────────────────────
+// ─── Selecting the format (#1885) ────────────────────────────────────────
 
-/// 出所を「メモ」という名の Google ドキュメントにし、**形式の選択を差し替えた** FS。
+/// An FS whose source is a Google document named `メモ`, with **the format selection replaced**.
 fn drive_with_a_document_using(formats: GoogleExportFormats) -> DriveMockFs {
     drive_with_a_document().with_formats(formats)
 }
 
-/// ドキュメントだけ PDF へ、他は既定のままにした選択。
+/// A selection that sends only documents to PDF and leaves the others at the default.
 fn documents_as_pdf() -> GoogleExportFormats {
     GoogleExportFormats {
         document: DocumentFormat::Pdf,
@@ -799,11 +840,13 @@ fn documents_as_pdf() -> GoogleExportFormats {
     }
 }
 
-/// **設定した形式が、宛先の名前と撃つ `mimeType` の両方へ同時に効く**（#1885）。
+/// **The configured format takes effect on both the destination name and the `mimeType` that is
+/// fired, at the same time** (#1885).
 ///
-/// 片方にしか効かない実装は、中身が PDF なのに `.docx` を名乗るファイル（あるいはその逆）を
-/// 宛先に残したうえで、コピーを成功として報告する——利用者から見て「開けないファイル」に
-/// しかならない。#1874 が固定値で守っていた対を、選択が入っても保つことを見る。
+/// An implementation that affects only one of them leaves a file at the destination whose content
+/// is PDF but which calls itself `.docx` (or the reverse), and reports the copy as a success —
+/// from the user's point of view it is nothing but a "file that cannot be opened". This checks
+/// that the pair #1874 guarded with a fixed value is kept even when a selection comes in.
 #[test]
 fn the_configured_format_changes_both_the_destination_name_and_the_requested_mime() {
     let dest = Arc::new(MockFileSystem::new(vec!["C:\\dest"]));
@@ -813,36 +856,36 @@ fn the_configured_format_changes_both_the_destination_name_and_the_requested_mim
         OverwriteChoice::Overwrite,
     );
 
-    assert!(run.result.is_ok(), "書き出せるはず: {:?}", run.result);
+    assert!(run.result.is_ok(), "should be exportable: {:?}", run.result);
     assert_eq!(
         run.dest.get_write_data(Path::new("C:\\dest\\メモ.pdf")),
         Some(EXPORTED.to_vec()),
-        "選んだ形式の拡張子で置かれること"
+        "it must be placed with the extension of the chosen format"
     );
     assert_eq!(
         run.dest.get_write_data(Path::new("C:\\dest\\メモ.docx")),
         None,
-        "既定の拡張子で置いてはならない"
+        "it must not be placed with the default extension"
     );
     assert_eq!(
         run.src.exported(),
         vec![(PathBuf::from("gdrive://DOC"), "application/pdf".to_string())],
-        "撃つ形式も選択に従うこと"
+        "the format that is fired must also follow the selection"
     );
 }
 
-/// **種別ごとに別の選択が効く**（#1885）。
+/// **A separate selection takes effect per kind** (#1885).
 ///
-/// 4 つの種別が 1 つの設定を共有していると、スプレッドシートを CSV にしたときドキュメントまで
-/// 巻き添えになる（あるいは種別を取り違えて `.csv` の docx が出る）。選択は種別ごとに独立で、
-/// **その種別の enum からしか引かない**ことをここで押さえる。
+/// If the four kinds shared a single setting, making spreadsheets CSV would also drag documents
+/// along (or the kinds would be mixed up and a docx with `.csv` would come out). The selection is
+/// independent per kind, and this pins that it **is looked up only from that kind's enum**.
 #[test]
 fn each_kind_reads_its_own_selection() {
     let inner = Arc::new(MockFileSystem::new(vec!["gdrive://DOC"]));
     inner.set_item_name(PathBuf::from("gdrive://DOC"), "集計");
     let src = DriveMockFs::new(inner)
         .with_native("gdrive://DOC", GoogleNativeKind::Spreadsheet, EXPORTED)
-        // ドキュメントは PDF、スプレッドシートは CSV。引くべきは後者だけ。
+        // Documents are PDF and spreadsheets are CSV. Only the latter should be looked up.
         .with_formats(GoogleExportFormats {
             document: DocumentFormat::Pdf,
             spreadsheet: SpreadsheetFormat::Csv,
@@ -855,20 +898,22 @@ fn each_kind_reads_its_own_selection() {
     assert_eq!(
         run.dest.get_write_data(Path::new("C:\\dest\\集計.csv")),
         Some(EXPORTED.to_vec()),
-        "スプレッドシートは spreadsheet の選択に従うこと"
+        "a spreadsheet must follow the spreadsheet selection"
     );
     assert_eq!(
         run.src.exported(),
         vec![(PathBuf::from("gdrive://DOC"), "text/csv".to_string())],
-        "ドキュメントの選択（PDF）を持ち込まないこと"
+        "the document selection (PDF) must not be carried over"
     );
 }
 
-/// **衝突は「選んだ形式で書き出した名前」で見る（パスベースの宛先）**（#1885 / #1874）。
+/// **A conflict is checked by "the name exported in the chosen format" (path-based destination)**
+/// (#1885 / #1874).
 ///
-/// 選択を反映しないまま既定の `メモ.docx` で照会すると、宛先に既に `メモ.pdf` が在っても
-/// 衝突として拾えず、**確認を出さないまま上書き**する。#1874 が既定の名前について守っていた
-/// 不変条件は、名前が設定で動くようになった今も同じ場所で成り立たなければならない。
+/// If the lookup uses the default `メモ.docx` without reflecting the selection, then even when
+/// the destination already has `メモ.pdf` the conflict is not picked up and the file is
+/// **overwritten without a confirmation**. The invariant that #1874 guarded for the default name
+/// must still hold in the same place now that the name moves with the setting.
 #[test]
 fn the_conflict_is_detected_against_the_configured_name_on_a_path_destination() {
     let dest = Arc::new(MockFileSystem::new(vec!["C:\\dest", "C:\\dest\\メモ.pdf"]));
@@ -881,22 +926,25 @@ fn the_conflict_is_detected_against_the_configured_name_on_a_path_destination() 
     assert!(run.result.is_ok());
     assert!(
         matches!(run.outcomes[0].kind, ItemOutcomeKind::Skipped),
-        "既存の `メモ.pdf` と衝突してスキップされること; got: {:?}",
+        "it must conflict with the existing `メモ.pdf` and be skipped; got: {:?}",
         run.outcomes[0].kind
     );
     assert_eq!(
         run.dest.get_write_data(Path::new("C:\\dest\\メモ.pdf")),
         None,
-        "スキップしたのに書き込んではならない"
+        "nothing must be written even though it was skipped"
     );
 }
 
-/// **フラット id の宛先でも、照会するのは「選んだ形式で書き出した名前」**（#1885 / #1874）。
+/// **Even with a flat-id destination, the name looked up is "the name exported in the chosen
+/// format"** (#1885 / #1874).
 ///
-/// 上のテストはパスベースの宛先で、衝突は合成パスの `exists` が拾う。フラット id 系
-/// （Box / Google Drive）はそこを通らず `resolve_existing(dir, 名前)` で名前照合する
-/// ——**守っている窓が別**なので、対で見ないと「宛先がクラウドのときだけ、設定した形式で
-/// 確認を出さずに上書きする」が残る。#1874 では実際に片方だけの検査が変異を素通りさせた。
+/// The test above has a path-based destination, where the conflict is picked up by `exists` on
+/// the synthesized path. Flat-id kinds (Box / Google Drive) do not go through that and match the
+/// name with `resolve_existing(dir, name)` — **the windows being guarded are separate**, so
+/// unless they are checked as a pair, "overwrites without a confirmation, in the configured
+/// format, only when the destination is a cloud" remains. In #1874 a check on only one of them
+/// actually let a mutation slip through.
 #[test]
 fn the_conflict_is_detected_against_the_configured_name_on_a_flat_id_destination() {
     let dest =
@@ -924,22 +972,24 @@ fn the_conflict_is_detected_against_the_configured_name_on_a_flat_id_destination
     assert!(result.is_ok(), "{result:?}");
     assert!(
         matches!(outcomes[0].kind, ItemOutcomeKind::Skipped),
-        "既存の `メモ.pdf` を名前照合で見つけてスキップすること; got: {:?}",
+        "it must find the existing `メモ.pdf` by name matching and skip; got: {:?}",
         outcomes[0].kind
     );
     assert!(
         dest.get_calls()
             .iter()
             .all(|c| !matches!(c, CallLog::CreateFile(..))),
-        "スキップしたのに器を作ってはならない; got: {:?}",
+        "no container must be created even though it was skipped; got: {:?}",
         dest.get_calls()
     );
 }
 
-/// **「両方残す」の採番も、選んだ形式の拡張子の手前に入る**（#1885 / #801）。
+/// **The numbering for "keep both" also goes before the extension of the chosen format** (#1885 /
+/// #801).
 ///
-/// 採番だけが既定の拡張子を見ていると `メモ~1.docx` が出て、中身は PDF なのに Word の名前を
-/// 持つファイルが残る。書き出し後の名前を 1 か所から出していれば起こり得ない。
+/// If only the numbering looked at the default extension, `メモ~1.docx` would come out, leaving a
+/// file whose content is PDF but which carries a Word name. It cannot happen if the name after
+/// export is produced from a single place.
 #[test]
 fn keep_both_numbers_the_configured_name_before_its_extension() {
     let dest = Arc::new(MockFileSystem::new(vec!["C:\\dest", "C:\\dest\\メモ.pdf"]));
@@ -949,18 +999,25 @@ fn keep_both_numbers_the_configured_name_before_its_extension() {
         OverwriteChoice::KeepBoth,
     );
 
-    assert!(run.result.is_ok(), "採番して書けるはず: {:?}", run.result);
+    assert!(
+        run.result.is_ok(),
+        "it should be written with numbering: {:?}",
+        run.result
+    );
     assert_eq!(
         run.dest.get_write_data(Path::new("C:\\dest\\メモ~1.pdf")),
         Some(EXPORTED.to_vec()),
-        "採番は選んだ形式の拡張子の手前に入ること"
+        "the number must go before the extension of the chosen format"
     );
 }
 
-/// **変換して書き出した項目は、コピー後の検証の対象に積まれない**（#1387）。
+/// **An item that was converted and exported is not queued for the post-copy verification**
+/// (#1387).
 ///
-/// 書き出した `.docx` は出所のバイト列と比べられない。積むと、検証が必ず「不一致」を
-/// 報せる。変換の項目も積む変異で落ちる。そのまま運んだ項目は積まれる（空にする変異との区別）。
+/// The exported `.docx` cannot be compared with the source's byte sequence. If it were queued,
+/// the verification would always report a "mismatch". It fails with a mutation that also queues
+/// the converted item. An item carried as is is queued (to tell this apart from a mutation that
+/// empties the queue).
 #[test]
 fn streaming_copy_does_not_collect_converted_items() {
     let inner = Arc::new(MockFileSystem::new(vec!["gdrive://DOC", "gdrive://BIN"]));
@@ -996,7 +1053,11 @@ fn streaming_copy_does_not_collect_converted_items() {
     assert!(result.is_ok(), "{result:?}");
 
     let pairs = cell.into_inner();
-    assert_eq!(pairs.len(), 1, "運んだ BIN だけが積まれる: {pairs:?}");
+    assert_eq!(
+        pairs.len(),
+        1,
+        "only the BIN that was carried is queued: {pairs:?}"
+    );
     assert_eq!(pairs[0].src, PathBuf::from("gdrive://BIN"));
     assert_eq!(pairs[0].dest, PathBuf::from("C:\\dest\\写真.jpg"));
 }

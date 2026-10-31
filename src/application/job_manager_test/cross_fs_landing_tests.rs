@@ -1,10 +1,12 @@
-//! FS 跨ぎのストリーミングコピーが、宛先の既存物へ着地した項目を `Landed` で返すこと（#2532）。
+//! A cross-FS streaming copy returns an item that landed on a pre-existing item at the destination
+//! as `Landed` (#2532).
 //!
-//! 結合したフォルダーと［上書き］したファイルは、移動とその Undo / Redo が「取り消せる項目」
-//! として記録へ載せると、次の取り消しが利用者の既存の中身ごと運んでしまう。フォルダーの結合は
-//! 書き込み先 FS の `create_dir` の戻り値から見分けられない（`MockFileSystem::create_dir` は
-//! 既存でも `Ok` を返す——S3 のマーカー PUT が冪等なのと同じ形）ので、`copy_one_item` が作る前に
-//! `try_exists` で確かめている。ここでは `cross_fs_copy_items` を直接呼んで、その判定を固定する。
+//! If a merged folder or a file replaced with [Overwrite] were recorded as an "undoable item" by a move and its
+//! Undo / Redo, the next undo would carry away the user's pre-existing contents along with it. A
+//! folder merge cannot be told apart from the return value of the target FS's `create_dir`
+//! (`MockFileSystem::create_dir` returns `Ok` even for an existing one — the same shape as the S3
+//! marker PUT being idempotent), so `copy_one_item` checks with `try_exists` before creating. Here
+//! `cross_fs_copy_items` is called directly to pin that decision down.
 
 use super::super::{ItemOutcome, ItemOutcomeKind, cross_fs_copy_items};
 use super::id_based_cross_fs_tests::GdMockFs;
@@ -17,11 +19,13 @@ use crate::tests::mocks::{FixedChoiceDelegate, MockFileSystem};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// 宛先を出所と別インスタンスにするラッパー（`is_same_filesystem` はインスタンス同一性）。
+/// A wrapper that makes the destination a separate instance from the source (`is_same_filesystem`
+/// is instance identity).
 ///
-/// **`try_exists` を内側へ転送する。** `FileSystem` トレイトの既定 `try_exists` は `exists` を
-/// 呼ぶだけなので、転送しないと `presence_unknown` が返す `Err` が届かず、「存在が分からない」
-/// を試すテストが偽の前提（ただの「無い」）で動く。
+/// **It forwards `try_exists` to the inner FS.** The default `try_exists` of the `FileSystem` trait
+/// only calls `exists`, so without forwarding, the `Err` returned by `presence_unknown` would not
+/// arrive and the test that tries "existence unknown" would run on a false premise (a plain
+/// "absent").
 struct DestFs(Arc<MockFileSystem>);
 
 impl FileSystem for DestFs {
@@ -53,11 +57,12 @@ impl FileSystem for DestFs {
     }
 }
 
-/// パス型 FS の宛先ルート。
+/// Destination root of a path-based FS.
 const DEST_ROOT: &str = "C:\\dest";
 
-/// `src` を出所、`dest_fs` を宛先ルート `dest_root` にして `cross_fs_copy_items` を走らせ、
-/// 項目ごとの結果を返す。コピー自体は成功していること（`Err` ならここで落ちる）。
+/// Runs `cross_fs_copy_items` with `src` as the source and `dest_fs` as the destination root
+/// `dest_root`, and returns the per-item results. The copy itself must have succeeded (an `Err`
+/// fails right here).
 fn copy_outcomes(
     srcs: Vec<PathBuf>,
     src: MockFileSystem,
@@ -82,11 +87,12 @@ fn copy_outcomes(
         None,
         None,
     );
-    assert!(result.is_ok(), "コピーが失敗した: {result:?}");
+    assert!(result.is_ok(), "the copy failed: {result:?}");
     outcomes
 }
 
-/// 中身の無いフォルダー `path` を持つ出所 FS。`get_item` が `Directory` を返し、列挙は 0 件。
+/// A source FS holding an empty folder `path`. `get_item` returns `Directory` and enumeration
+/// yields 0 items.
 fn source_with_empty_folder(path: &str) -> MockFileSystem {
     let src = MockFileSystem::new(vec![]);
     src.mark_as_dir(PathBuf::from(path));
@@ -94,18 +100,20 @@ fn source_with_empty_folder(path: &str) -> MockFileSystem {
     src
 }
 
-/// 中身 `body` のファイル `path` を持つ出所 FS。
+/// A source FS holding a file `path` with contents `body`.
 fn source_with_file(path: &str, body: &[u8]) -> MockFileSystem {
     let src = MockFileSystem::new(vec![]);
     src.set_read_data(PathBuf::from(path), body.to_vec());
     src
 }
 
-/// 宛先に同名のフォルダーが既にあるとき、トップレベルのフォルダーは `Landed`（結合）で返る。
+/// When a folder of the same name already exists at the destination, the top-level folder is
+/// returned as `Landed` (merge).
 ///
-/// モックの `create_dir` は既存でも `Ok` を返す——戻り値からは結合を見分けられないので、作る前の
-/// `try_exists` が唯一の手がかりになる。落ちる条件: その確認を外す（結合が `Copied` に畳まれ、
-/// 移動の記録が利用者の既存フォルダーを「取り消せる項目」として載せる）。
+/// The mock's `create_dir` returns `Ok` even for an existing one — a merge cannot be told apart from
+/// the return value, so the `try_exists` before creating is the only clue. Fails when: that check is
+/// removed (the merge is folded into `Copied`, and the move's record carries the user's pre-existing
+/// folder as an "undoable item").
 #[test]
 fn streaming_copy_into_existing_folder_reports_landed() {
     let dest = Arc::new(MockFileSystem::new(vec!["C:\\dest\\a"]));
@@ -128,10 +136,11 @@ fn streaming_copy_into_existing_folder_reports_landed() {
     );
 }
 
-/// 宛先に無いフォルダーを新しく作ったときは `Copied`。
+/// When a folder absent from the destination is newly created, the result is `Copied`.
 ///
-/// 落ちる条件: 判定を締めすぎて新規作成まで着地扱いにする、または作った直後の自分自身を
-/// 「既存」と見てしまう（取り消せる記録が常に空になり、Undo が効かなくなる）。
+/// Fails when: the decision is over-tightened so that even a new creation counts as a landing, or
+/// the just-created folder itself is seen as "existing" (the undoable record would always be empty
+/// and Undo would stop working).
 #[test]
 fn streaming_copy_into_fresh_folder_reports_copied() {
     let dest = Arc::new(MockFileSystem::new(vec![]));
@@ -154,19 +163,22 @@ fn streaming_copy_into_fresh_folder_reports_copied() {
     );
 }
 
-/// 宛先に同名のフォルダーがあるか**分からない**（`try_exists` が `Err`）ときも `Landed`。
+/// Also `Landed` when it is **unknown** whether a folder of the same name exists at the destination
+/// (`try_exists` is `Err`).
 ///
-/// 確かめられないのを「無い」に畳むと、取り消せる記録に利用者のフォルダーが載りうる。`Landed` に
-/// 倒しても記録から外れるだけで、利用者の物を運ぶ向きには倒れない。落ちる条件: `Err` を
-/// 「無い」として扱う（`!matches!(.., Ok(false))` を `.unwrap_or(false)` 系に変える）。
+/// Folding "cannot be verified" into "absent" could put the user's folder into the undoable record.
+/// Leaning toward `Landed` only drops it from the record and never leans in the direction of
+/// carrying the user's items. Fails when: `Err` is treated as "absent" (changing
+/// `!matches!(.., Ok(false))` to an `.unwrap_or(false)` style).
 #[test]
 fn unknown_presence_of_the_destination_folder_counts_as_landed() {
     let dest = Arc::new(MockFileSystem::new(vec![]).presence_unknown(vec!["C:\\dest\\a"]));
-    // 前提の確認: ラッパー越しでも `Err` が届く（転送し忘れると、ただの「無い」で緑になる）。
+    // Check the premise: the `Err` arrives even through the wrapper (if forwarding is forgotten, the
+    // test goes green on a plain "absent").
     let dest_fs: Arc<dyn FileSystem> = Arc::new(DestFs(dest));
     assert!(
         dest_fs.try_exists(Path::new("C:\\dest\\a")).is_err(),
-        "ラッパーが try_exists を転送していない"
+        "the wrapper does not forward try_exists"
     );
 
     let outcomes = copy_outcomes(
@@ -186,11 +198,13 @@ fn unknown_presence_of_the_destination_folder_counts_as_landed() {
     );
 }
 
-/// ID ベース宛先（Google Drive 相当）には存在確認を送らず、結果は `Copied`。
+/// No existence check is sent to an ID-based destination (equivalent to Google Drive), and the
+/// result is `Copied`.
 ///
-/// 合成パス（`{ルート}/a`）は有効な id でなく、Google Drive は同名を新しく作るので結合は起きない。
-/// 同名の既存（`ID::old`）があっても `Landed` にならない。落ちる条件: ID ベース FS にも
-/// 存在確認を送る（内側の呼び出しログに合成パスへの `Exists` が現れる）。
+/// A synthetic path (`{root}/a`) is not a valid id, and Google Drive creates a new item of the same
+/// name, so no merge happens. Even if an existing one of the same name (`ID::old`) is present, the
+/// result is not `Landed`. Fails when: the existence check is sent to an ID-based FS as well (an
+/// `Exists` for the synthetic path appears in the inner call log).
 #[test]
 fn id_based_destination_is_not_probed_and_reports_copied() {
     const ROOT: &str = "ROOT";
@@ -227,14 +241,15 @@ fn id_based_destination_is_not_probed_and_reports_copied() {
         .collect();
     assert!(
         !probed.contains(&synthetic),
-        "ID ベース FS の合成パス {synthetic:?} へ存在確認を送ってはならない; got: {probed:?}"
+        "must not send an existence check to the synthetic path {synthetic:?} of an ID-based FS; got: {probed:?}"
     );
 }
 
-/// 既存ファイルをトップレベルで［上書き］したら `Landed`。
+/// [Overwrite]ing an existing file at the top level gives `Landed`.
 ///
-/// ジョブ全体の「上書きした」印だけでは、どの項目が既存物へ着地したかが分からない。落ちる条件:
-/// 上書きの腕で項目単位の印（`landed |= is_root`）を立てない（`Copied` に畳まれる）。
+/// The job-wide "overwrote" flag alone does not tell which item landed on a pre-existing one. Fails
+/// when: the overwrite arm does not set the per-item flag (`landed |= is_root`) (it is folded into
+/// `Copied`).
 #[test]
 fn overwriting_a_top_level_file_reports_landed() {
     let dest = Arc::new(MockFileSystem::new(vec!["C:\\dest\\f.txt"]));
@@ -257,10 +272,11 @@ fn overwriting_a_top_level_file_reports_landed() {
     );
 }
 
-/// ［両方残す］は既存を残して別名で書くので `Copied`（着地ではない）。
+/// [Keep both] leaves the existing one and writes under an alternative name, so the result is
+/// `Copied` (not a landing).
 ///
-/// 取り消しても失うものが無い。落ちる条件: KeepBoth まで着地扱いにする（記録から外れ、
-/// 新しく作った別名のファイルが Undo できなくなる）。
+/// Nothing is lost by undoing. Fails when: even KeepBoth is treated as a landing (it drops out of
+/// the record, and the newly created alternative-name file can no longer be undone).
 #[test]
 fn keeping_both_for_a_top_level_file_reports_copied() {
     let dest = Arc::new(MockFileSystem::new(vec!["C:\\dest\\f.txt"]));
@@ -277,20 +293,21 @@ fn keeping_both_for_a_top_level_file_reports_copied() {
     assert_eq!(outcomes.len(), 1);
     let ItemOutcomeKind::Copied { dest } = &outcomes[0].kind else {
         panic!(
-            "KeepBoth は Copied のはず（Landed ではない）: {:?}",
+            "KeepBoth should be Copied (not Landed): {:?}",
             outcomes[0].kind
         );
     };
     assert_ne!(
         dest,
         &PathBuf::from("C:\\dest\\f.txt"),
-        "既存を残して別名で書くはず"
+        "should leave the existing one and write under an alternative name"
     );
 }
 
-/// ［スキップ］したトップレベルのファイルは `Skipped`。
+/// A top-level file that was [Skip]ped is `Skipped`.
 ///
-/// 落ちる条件: スキップを着地・コピー済みとして返す（Move が出所を消して中身を失う）。
+/// Fails when: a skip is returned as a landing or as copied (Move deletes the source and loses the
+/// contents).
 #[test]
 fn skipping_a_top_level_file_reports_skipped() {
     let dest = Arc::new(MockFileSystem::new(vec!["C:\\dest\\f.txt"]));
