@@ -3,30 +3,33 @@ use serde::{Deserialize, Deserializer};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-/// pCloud のルートフォルダー ID（種別の接頭辞込み。`folderid=0`）。
+/// The pCloud root folder ID (including the kind prefix; `folderid=0`).
 pub const ROOT_ID: &str = "d0";
-/// アプリ側で出すルートの表示名。pCloud が返すルートの名前は `"/"` なので揃える。
+/// The display name of the root that the app shows. The root name pCloud returns is `"/"`, so this
+/// aligns them.
 pub const ROOT_DISPLAY_NAME: &str = "pCloud";
-/// `FileItem.path` のスキーム接頭辞。
+/// The scheme prefix of `FileItem.path`.
 pub const SCHEME: &str = "pcloud://";
 
-/// id の種別。接頭辞（`d` / `f`）から決まる。
+/// The kind of an id. Determined by the prefix (`d` / `f`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IdKind {
     Folder,
     File,
 }
 
-/// 受け取ったパスから pCloud の id（`d123` / `f456`）を取り出す。
+/// Extracts the pCloud id (`d123` / `f456`) from the received path.
 ///
-/// 一覧アイテムの `FileItem.path` は `pcloud://{id}` 形式なので、スキームを剥がす。
-/// ナビゲーション経由（`VirtualPath::to_fs_path()`）の裸 id はそのまま返す（no-op）。
+/// The `FileItem.path` of a listed item has the form `pcloud://{id}`, so the scheme is stripped.
+/// A bare id that arrives through navigation (`VirtualPath::to_fs_path()`) is returned as is
+/// (no-op).
 pub fn extract_id(path: &Path) -> String {
     let s = path.to_string_lossy();
     s.strip_prefix(SCHEME).unwrap_or(&s).to_string()
 }
 
-/// `d123` / `f456` を種別と数値 id へ分解する。接頭辞が無い・数値でない id は `None`。
+/// Splits `d123` / `f456` into the kind and the numeric id. An id with no prefix or a non-numeric
+/// id gives `None`.
 pub fn parse_id(id: &str) -> Option<(IdKind, u64)> {
     let kind = match id.as_bytes().first()? {
         b'd' => IdKind::Folder,
@@ -37,7 +40,7 @@ pub fn parse_id(id: &str) -> Option<(IdKind, u64)> {
     Some((kind, number))
 }
 
-/// 種別と数値 id から `d123` / `f456` を組む。
+/// Builds `d123` / `f456` from the kind and the numeric id.
 pub fn format_id(kind: IdKind, number: u64) -> String {
     match kind {
         IdKind::Folder => format!("d{number}"),
@@ -45,22 +48,23 @@ pub fn format_id(kind: IdKind, number: u64) -> String {
     }
 }
 
-/// id から `pcloud://{id}` を組む。
+/// Builds `pcloud://{id}` from an id.
 pub fn item_path(id: &str) -> PathBuf {
     PathBuf::from(format!("{SCHEME}{id}"))
 }
 
-/// 数値でなければ読み捨てて `None` にする。`timeformat=timestamp` を要求しているので通常は
-/// 整数だが、想定外の綴りで一覧全体の解析を落とさない。
+/// Discards the value and gives `None` if it is not a number. Since `timeformat=timestamp` is
+/// requested it is normally an integer, but an unexpected spelling must not fail the parsing of the
+/// whole listing.
 fn lenient_i64<'de, D: Deserializer<'de>>(d: D) -> Result<Option<i64>, D::Error> {
     let v = Option::<serde_json::Value>::deserialize(d)?;
     Ok(v.and_then(|v| v.as_i64()))
 }
 
-/// `listfolder` / `stat` が返す 1 件分のメタデータ。
+/// The metadata of one entry that `listfolder` / `stat` returns.
 #[derive(Deserialize, Debug, Clone)]
 pub struct PCloudEntry {
-    /// `"d123"` / `"f456"`。
+    /// `"d123"` / `"f456"`.
     #[serde(default)]
     pub id: String,
     #[serde(default)]
@@ -71,37 +75,38 @@ pub struct PCloudEntry {
     pub folderid: Option<u64>,
     #[serde(default)]
     pub fileid: Option<u64>,
-    /// ルートは持たない。
+    /// The root does not have one.
     #[serde(default)]
     pub parentfolderid: Option<u64>,
-    /// バイト数。フォルダーは持たない。
+    /// Size in bytes. Folders do not have one.
     #[serde(default)]
     pub size: Option<u64>,
-    /// 更新日時（Unix 秒。`timeformat=timestamp`）。
+    /// Modification time (Unix seconds; `timeformat=timestamp`).
     #[serde(default, deserialize_with = "lenient_i64")]
     pub modified: Option<i64>,
-    /// 作成日時（Unix 秒）。
+    /// Creation time (Unix seconds).
     #[serde(default, deserialize_with = "lenient_i64")]
     pub created: Option<i64>,
-    /// `listfolder` のときだけ入る子の一覧（**ページング無し・全件一括**）。
+    /// The list of children, present only for `listfolder` (**no paging, all entries at once**).
     #[serde(default)]
     pub contents: Option<Vec<PCloudEntry>>,
 }
 
-/// `listfolder` / `stat` の応答（`result == 0` のとき）。
+/// The response of `listfolder` / `stat` (when `result == 0`).
 #[derive(Deserialize, Debug)]
 pub struct MetadataResponse {
     pub metadata: PCloudEntry,
 }
 
-/// `uploadfile` の応答（`result == 0` のとき）。`metadata` は**配列**（実測）。
+/// The response of `uploadfile` (when `result == 0`). `metadata` is an **array** (measurement).
 #[derive(Deserialize, Debug)]
 pub struct UploadResponse {
     #[serde(default)]
     pub metadata: Vec<PCloudEntry>,
 }
 
-/// `getfilelink` の応答。`https://{hosts[0]}{path}` を**認証ヘッダー無しで** GET する。
+/// The response of `getfilelink`. `https://{hosts[0]}{path}` is fetched with GET **without an
+/// authentication header**.
 #[derive(Deserialize, Debug)]
 pub struct FileLink {
     #[serde(default)]
@@ -115,7 +120,8 @@ fn to_system_time(secs: Option<i64>) -> Option<SystemTime> {
 }
 
 impl PCloudEntry {
-    /// この項目の id（接頭辞込み）。`folderid` / `fileid` から組み、無ければ `id` フィールド。
+    /// The id of this item (including the prefix). Built from `folderid` / `fileid`; if neither is
+    /// present, the `id` field.
     pub fn item_id(&self) -> String {
         match (self.isfolder, self.folderid, self.fileid) {
             (true, Some(n), _) => format_id(IdKind::Folder, n),
@@ -144,7 +150,8 @@ impl PCloudEntry {
             created: to_system_time(self.created),
             attributes: 0,
             reparse_tag: 0,
-            // 所在（#1303）は再帰列挙する側だけが知る。通常の一覧では常に None。
+            // The location (#1303) is known only to the side that enumerates recursively. Always
+            // None in a normal listing.
             relative_dir: None,
             subkind: None,
         }

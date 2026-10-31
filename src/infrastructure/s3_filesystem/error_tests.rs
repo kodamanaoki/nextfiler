@@ -1,7 +1,8 @@
-//! [`error`](super) の単体テスト。
+//! Unit tests of [`error`](super).
 //!
-//! 要点は「**同じ 403 でも原因が違う**」を種別として保てているか。S3 は権限不足も
-//! 署名不一致も時計ずれも 403 で返すため、ステータスだけで畳むと切り分けができない。
+//! The point is whether "**the same 403 with different causes**" is preserved as a kind. S3
+//! returns a 403 for insufficient permission, a signature mismatch and clock skew alike, so
+//! collapsing by the status alone makes troubleshooting impossible.
 
 use super::*;
 
@@ -9,8 +10,9 @@ fn error_xml(code: &str, message: &str) -> String {
     format!("<Error><Code>{code}</Code><Message>{message}</Message></Error>")
 }
 
-/// 署名不一致は**認証エラー**（権限エラーではない）。
-/// `PermissionDenied` に畳むと、ユーザーはシークレットではなく IAM ポリシーを疑う。
+/// A signature mismatch is an **authentication error** (not a permission error).
+/// If it were collapsed into `PermissionDenied`, the user would suspect the IAM policy instead of
+/// the secret.
 #[test]
 fn test_signature_mismatch_is_authentication_not_permission() {
     let body = error_xml(
@@ -24,7 +26,7 @@ fn test_signature_mismatch_is_authentication_not_permission() {
     );
 }
 
-/// 権限不足は `PermissionDenied`。
+/// Insufficient permission is `PermissionDenied`.
 #[test]
 fn test_access_denied_is_permission() {
     let body = error_xml("AccessDenied", "Access Denied");
@@ -32,7 +34,7 @@ fn test_access_denied_is_permission() {
     assert!(matches!(err, AppError::PermissionDenied(_)), "got {err:?}");
 }
 
-/// 時計ずれは資格情報の問題ではないので、その旨をメッセージに出す。
+/// Clock skew is not a credentials problem, so the message says so.
 #[test]
 fn test_clock_skew_mentions_the_clock() {
     let body = error_xml(
@@ -51,7 +53,7 @@ fn test_clock_skew_mentions_the_clock() {
     );
 }
 
-/// リージョン違いはエンドポイント設定の誤り。原因を文面に載せる。
+/// A wrong region is an error in the endpoint settings. The cause is put into the text.
 #[test]
 fn test_wrong_region_mentions_region() {
     let body = error_xml(
@@ -76,7 +78,7 @@ fn test_no_such_bucket_is_path_not_found() {
     assert!(matches!(err, AppError::PathNotFound(_)), "got {err:?}");
 }
 
-/// バケットが別リージョンにある場合の誘導。
+/// Guidance for when the bucket is in another region.
 #[test]
 fn test_permanent_redirect_points_at_endpoint() {
     let body = error_xml(
@@ -88,7 +90,7 @@ fn test_permanent_redirect_points_at_endpoint() {
     assert!(text.contains("endpoint"), "got {text}");
 }
 
-/// 未知のコードでもステータスへフォールバックし、コードと本文は保持する。
+/// Even an unknown code falls back to the status, while the code and the body are kept.
 #[test]
 fn test_unknown_code_falls_back_to_status_but_keeps_the_code() {
     let body = error_xml("SomeVendorSpecificCode", "vendor said no");
@@ -99,7 +101,8 @@ fn test_unknown_code_falls_back_to_status_but_keeps_the_code() {
     assert!(text.contains("vendor said no"), "got {text}");
 }
 
-/// 本文が XML でない（プロキシの HTML ページ等）ときはステータスだけで判断する。
+/// When the body is not XML (an HTML page from a proxy, etc.), the decision rests on the status
+/// alone.
 #[test]
 fn test_non_xml_body_falls_back_to_status() {
     let err = map_error_response(
@@ -112,14 +115,15 @@ fn test_non_xml_body_falls_back_to_status() {
 
 #[test]
 fn test_empty_body_falls_back_to_status() {
-    // HEAD は本文を返さない。ステータスだけで種別が決まること。
+    // HEAD returns no body. The kind must be decided by the status alone.
     let err = map_error_response(StatusCode::NOT_FOUND, "", "HEAD /b/k");
     assert!(matches!(err, AppError::PathNotFound(_)), "got {err:?}");
     let err = map_error_response(StatusCode::FORBIDDEN, "", "HEAD /b/k");
     assert!(matches!(err, AppError::PermissionDenied(_)), "got {err:?}");
 }
 
-/// `Read`/`Write` 契約では種別を `ErrorKind` へ落とす（上位で潰れても不在・権限は保つ）。
+/// Under the `Read`/`Write` contract the kind is lowered to an `ErrorKind` (so that absence and
+/// permission are kept even if it is crushed at a higher level).
 #[test]
 fn test_to_io_error_preserves_kind() {
     use std::io::ErrorKind;
@@ -133,7 +137,8 @@ fn test_to_io_error_preserves_kind() {
         to_io_error(StatusCode::FORBIDDEN, &body, "GET /b/k").kind(),
         ErrorKind::PermissionDenied
     );
-    // 署名不一致も権限系の kind へ（`Read` の呼び出し側は両者を区別しない）。
+    // A signature mismatch also goes to the permission-type kind (the caller of `Read` does not
+    // distinguish the two).
     let body = error_xml("SignatureDoesNotMatch", "nope");
     assert_eq!(
         to_io_error(StatusCode::FORBIDDEN, &body, "GET /b/k").kind(),
@@ -141,7 +146,7 @@ fn test_to_io_error_preserves_kind() {
     );
 }
 
-/// メッセージには操作の文脈（どのパスへの何か）が残ること。
+/// The message keeps the context of the operation (what was done to which path).
 #[test]
 fn test_context_is_kept_in_message() {
     let body = error_xml("NoSuchKey", "missing");

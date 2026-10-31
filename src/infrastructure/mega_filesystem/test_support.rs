@@ -1,8 +1,9 @@
-//! `filesystem` / `connections` のテストが共有する補助（`#[cfg(test)]`）。
+//! Helpers shared by the tests of `filesystem` / `connections` (`#[cfg(test)]`).
 //!
-//! 固定のマスター鍵とユーザーハンドルで、フォルダー／ファイルのノードを M1 の `crypto`
-//! （SDK の公式ベクトルで検証済み）で暗号化して `f` の応答 JSON にする。ノードのハンドルは
-//! 8 文字（`path::is_handle`）。鍵はハンドルの先頭バイトから決めるので、テスト側でも復号できる。
+//! With a fixed master key and user handle, it encrypts folder / file nodes with M1's `crypto`
+//! (verified against the SDK's official vectors) and turns them into the response JSON of `f`. The
+//! node handles are 8 characters (`path::is_handle`). The key is determined from the handle's first
+//! byte, so the test side can decrypt it too.
 
 use std::sync::{Arc, Mutex};
 
@@ -23,7 +24,7 @@ pub const ROOT: &str = "ROOT0000";
 pub const VAULT: &str = "VAULT000";
 pub const RUBBISH: &str = "RUBBISH0";
 
-/// `cs` のパス（セッションがあれば `&sid=` が付く）。
+/// The path of `cs` (with a session, `&sid=` is attached).
 pub const CS_PATH: &str = r"^/cs\?id=[a-z]{10}(&sid=.*)?$";
 
 pub fn session() -> MegaSession {
@@ -36,7 +37,7 @@ pub fn session() -> MegaSession {
     }
 }
 
-/// セッション済みで、リトライしない（失敗を待たない）クライアント。
+/// A client that already has a session and does not retry (does not wait on a failure).
 pub fn client_for(server: &ServerGuard) -> Arc<MegaClient> {
     let client = MegaClient::new(server.url())
         .unwrap()
@@ -57,12 +58,12 @@ fn wrap(master_key: &[u8; 16], key: &[u8]) -> String {
     b64_encode(&bytes)
 }
 
-/// フォルダー `h` の鍵（ハンドルの先頭バイトを 16 個並べたもの）。
+/// The key of folder `h` (the handle's first byte repeated 16 times).
 pub fn folder_key(h: &str) -> [u8; 16] {
     [h.as_bytes()[0]; 16]
 }
 
-/// ファイル `h` の既定のノード鍵（32 バイト）。
+/// The default node key of file `h` (32 bytes).
 pub fn file_packed(h: &str) -> [u8; 32] {
     let seed = h.as_bytes()[0];
     pack_file_key(&[seed; 16], &[seed ^ 0x5A; 8], &[seed ^ 0xA5; 8])
@@ -72,7 +73,7 @@ fn base(h: &str, p: &str, t: i64) -> Value {
     json!({"h": h, "p": p, "t": t, "u": ME, "ts": 1_700_000_000i64})
 }
 
-/// ルート `ROOT0000`・Vault `VAULT000`・ごみ箱 `RUBBISH0`。
+/// The root `ROOT0000`, the Vault `VAULT000` and the trash `RUBBISH0`.
 pub fn base_nodes() -> Vec<Value> {
     vec![
         json!({"h": ROOT, "p": "", "t": 2, "u": ME, "ts": 1_700_000_000i64}),
@@ -89,7 +90,7 @@ pub fn folder(h: &str, p: &str, name: &str) -> Value {
     node
 }
 
-/// 属性 `c`（フィンガープリント）: crc 16 バイト + バイト数 + mtime（リトルエンディアン）。
+/// The attribute `c` (the fingerprint): crc 16 bytes + byte count + mtime (little-endian).
 pub fn fingerprint(mtime: u64) -> String {
     let mut bytes = vec![0xAB; 16];
     let mut le = Vec::new();
@@ -103,7 +104,8 @@ pub fn fingerprint(mtime: u64) -> String {
     b64_encode(&bytes)
 }
 
-/// ファイル。`extra` はオブジェクトなら属性へ足す（`n` より後に足すので `n` を上書きしない）。
+/// A file. `extra`, if an object, is added to the attributes (it is added after `n`, so it does not
+/// overwrite `n`).
 pub fn file_with(
     h: &str,
     p: &str,
@@ -132,43 +134,45 @@ pub fn file(h: &str, p: &str, name: &str, size: u64) -> Value {
     file_with(h, p, name, size, file_packed(h), None)
 }
 
-/// `f` の応答（`[{"f": [...], "sn": ...}]`）。
+/// The response of `f` (`[{"f": [...], "sn": ...}]`).
 pub fn fetch_body(extra: &[Value]) -> String {
     let mut nodes = base_nodes();
     nodes.extend_from_slice(extra);
     json!([{"f": nodes, "sn": "sn-1"}]).to_string()
 }
 
-/// マスター鍵で包まれた `k`（base64url）を解いた鍵のバイト列。
+/// The key bytes obtained by unwrapping `k` (base64url) wrapped with the master key.
 pub fn unwrap_key(k: &str) -> Vec<u8> {
     let mut bytes = b64_decode(k).unwrap();
     aes_ecb_decrypt(&MASTER, &mut bytes).unwrap();
     bytes
 }
 
-/// 暗号化された属性（base64url）を `key` で復号する。
+/// Decrypts encrypted attributes (base64url) with `key`.
 pub fn decrypt_at(at: &str, key: &[u8; 16]) -> Value {
     decrypt_attributes(key, &b64_decode(at).unwrap()).unwrap()
 }
 
-// ─── cs のモック ─────────────────────────────────────────────────────
+// ─── Mock of cs ──────────────────────────────────────────────────────
 
-/// 送られたコマンド（`cs` の本文の配列の先頭）の記録。
+/// A record of the commands sent (the first element of the array in the body of `cs`).
 pub type Log = Arc<Mutex<Vec<Value>>>;
 
-/// `sc` のパス（#2757）。
+/// The path of `sc` (#2757).
 pub const SC_PATH: &str = r"^/sc\?sn=[^&]*&sid=.*$";
 
-/// 追いついた状態の `sc` の応答（実測の形: `w` だけで `sn` は無い）。
+/// The response of `sc` in the caught-up state (the measured shape: only `w`, with no `sn`).
 pub const SC_CAUGHT_UP: &str = r#"{"w":"https://w.example/wsc/0"}"#;
 
-/// `sc` のモックの台本。`responses` を先頭から返し、尽きたら [`SC_CAUGHT_UP`]。
+/// The script of the `sc` mock. It returns `responses` from the front and, once they run out,
+/// [`SC_CAUGHT_UP`].
 #[derive(Default)]
 pub struct ScScript {
     pub responses: std::collections::VecDeque<String>,
-    /// 受けた要求の `sn`（順に）。
+    /// The `sn` of the requests received (in order).
     pub queries: Vec<String>,
-    /// 応答を返す直前に呼ぶ（応答待ちの間に起きたことを模す）。
+    /// Called right before returning the response (simulates what happens while waiting for the
+    /// response).
     pub before_respond: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
@@ -185,20 +189,21 @@ fn is_command(request: &mockito::Request, name: &str) -> bool {
     command_of(request).is_some_and(|c| c["a"] == name)
 }
 
-/// モックサーバー 1 つと、送られたコマンドの記録。`f` は専用のモックで、それ以外のコマンドは
-/// `respond` が応答を作る（`None` なら `[0]`）。
+/// One mock server and a record of the commands sent. `f` has a dedicated mock, and for the other
+/// commands `respond` builds the response (`[0]` if `None`).
 pub struct Mega {
     pub server: ServerGuard,
     pub log: Log,
-    /// `sc` の台本と記録。
+    /// The script and record of `sc`.
     pub sc: Arc<Mutex<ScScript>>,
-    /// 生かしておくモック（`f` 以外）。
+    /// The mocks to keep alive (other than `f`).
     _keep: Vec<Mock>,
     fetch: Mock,
 }
 
 impl Mega {
-    /// `f` の応答に載せるノード（`base_nodes` は自動で足す）と、それ以外のコマンドの応答。
+    /// The nodes to put in the response of `f` (`base_nodes` is added automatically) and the
+    /// responses of the other commands.
     pub fn new(
         nodes: &[Value],
         respond: impl Fn(&Value, &str) -> Option<String> + Send + Sync + 'static,
@@ -206,7 +211,8 @@ impl Mega {
         Self::with_fetch_count(nodes, None, respond)
     }
 
-    /// `f` を送る回数を `expect` で表明する（超過・不足は `assert_fetches` で落ちる）。
+    /// Asserts with `expect` how many times `f` is sent (an excess or a shortfall fails in
+    /// `assert_fetches`).
     pub fn with_fetch_count(
         nodes: &[Value],
         fetches: Option<usize>,
@@ -279,12 +285,12 @@ impl Mega {
         }
     }
 
-    /// `sc` の応答を台本の末尾に足す。
+    /// Appends a response of `sc` to the end of the script.
     pub fn push_sc(&self, body: impl Into<String>) {
         self.sc.lock().unwrap().responses.push_back(body.into());
     }
 
-    /// これまでに受けた `sc` の要求の `sn`。
+    /// The `sn` of the `sc` requests received so far.
     pub fn sc_queries(&self) -> Vec<String> {
         self.sc.lock().unwrap().queries.clone()
     }
@@ -293,7 +299,7 @@ impl Mega {
         client_for(&self.server)
     }
 
-    /// 送られた `name` コマンド（`a` が一致するもの）すべて。
+    /// All the `name` commands sent (those whose `a` matches).
     pub fn sent(&self, name: &str) -> Vec<Value> {
         self.log
             .lock()

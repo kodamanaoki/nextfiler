@@ -11,11 +11,12 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-/// `open_write` で返す Writer。
+/// The Writer returned by `open_write`.
 ///
-/// サイズに応じて 2 つの方式を使い分ける（OneDrive / SharePoint と同構造）:
-/// - `≤ SIMPLE_UPLOAD_LIMIT`: バッファして `flush` 時に `uploadType=media` で一括 PATCH。
-/// - それ以外（サイズ不明含む）: resumable セッションを開始し、チャンク単位でストリーミング送信。
+/// It uses one of two methods depending on the size (the same structure as OneDrive / SharePoint):
+/// - `≤ SIMPLE_UPLOAD_LIMIT`: buffer the data and PATCH it all at once with `uploadType=media` on
+///   `flush`.
+/// - Otherwise (including an unknown size): start a resumable session and stream the data in chunks.
 pub fn open_write(
     http: &CloudHttp<'_>,
     path: &Path,
@@ -26,8 +27,8 @@ pub fn open_write(
     let file_id = extract_file_id(path);
     let token = http.token.to_string();
     let client = http.client.clone();
-    // base_url=".../drive/v3"。アップロードは "/upload/drive/v3" 配下に出すため接尾辞を除く。
-    // テストではモック URL に "/drive/v3" を含まないため、そのまま使われる。
+    // base_url=".../drive/v3". Uploads go under "/upload/drive/v3", so the suffix is removed.
+    // In tests the mock URL does not contain "/drive/v3", so it is used as it is.
     let upload_base = http.base_url.replace("/drive/v3", "");
 
     let use_session = size_hint.is_none_or(|s| s as usize > SIMPLE_UPLOAD_LIMIT);
@@ -47,7 +48,7 @@ pub fn open_write(
         }));
     }
 
-    // resumable: セッションを開始し、チャンク送信先となる uploadUrl(=Location) を得る。
+    // resumable: start a session and get the uploadUrl (= Location) that the chunks are sent to.
     let session_url = block_on_async(async {
         create_resumable_session(&client, &token, &upload_base, &file_id, size_hint)
             .await
@@ -96,7 +97,7 @@ pub fn open_write(
     }))
 }
 
-/// 小ファイルを `uploadType=media`（simple upload）で一括 PATCH する。
+/// PATCHes a small file all at once with `uploadType=media` (simple upload).
 async fn do_simple_put(
     client: &reqwest::Client,
     token: &str,
@@ -121,9 +122,9 @@ async fn do_simple_put(
     Ok(())
 }
 
-/// resumable アップロードセッションを開始し、`Location`（セッション URI）を返す。
+/// Starts a resumable upload session and returns the `Location` (the session URI).
 ///
-/// 既にファイルは `create_file` で作成済みのため、内容更新の `PATCH` を使う。
+/// The file has already been created by `create_file`, so a `PATCH` that updates the content is used.
 async fn create_resumable_session(
     client: &reqwest::Client,
     token: &str,
@@ -157,8 +158,8 @@ async fn create_resumable_session(
     Ok(location)
 }
 
-/// バックグラウンドで resumable セッションへチャンクを送信するタスク。
-/// 既存の Tokio ランタイム上で動作し、`block_on_async` は使わない。
+/// The task that sends chunks to the resumable session in the background.
+/// It runs on the existing Tokio runtime and does not use `block_on_async`.
 #[allow(clippy::too_many_arguments)]
 async fn background_upload_task(
     rx: tokio::sync::mpsc::Receiver<UploadChunk>,
@@ -185,27 +186,27 @@ async fn background_upload_task(
 }
 
 enum GoogleDriveUploadMode {
-    /// `≤ SIMPLE_UPLOAD_LIMIT`: バッファして flush 時に一度だけ PATCH 送信する。
+    /// `≤ SIMPLE_UPLOAD_LIMIT`: buffer the data and send a single PATCH on flush.
     SimplePut {
         buffer: Vec<u8>,
         url: String,
         token: String,
         client: reqwest::Client,
     },
-    /// `> SIMPLE_UPLOAD_LIMIT`: バックグラウンドタスクへチャンク送信し、チャンクごとの
-    /// ACK で `write()` をブロックすることで実アップロード速度のバックプレッシャーをかける。
-    /// これにより呼び出し元（`copy_one_item`）の進捗コールバックが実アップロード進行に追従する。
+    /// `> SIMPLE_UPLOAD_LIMIT`: send chunks to a background task and block `write()` on the ACK of
+    /// each chunk, which applies backpressure at the actual upload speed. This makes the progress
+    /// callback of the caller (`copy_one_item`) follow the actual upload progress.
     UploadSession {
-        /// `SESSION_CHUNK_SIZE` を **超える** までバイトを溜める。最終チャンクは常にここに
-        /// 残り、`flush()` が `is_last = true` で送る（#1553）。
+        /// Accumulates bytes until they **exceed** `SESSION_CHUNK_SIZE`. The last chunk always
+        /// stays here, and `flush()` sends it with `is_last = true` (#1553).
         chunk_buf: Vec<u8>,
-        /// 送信側。`flush()` で最終チャンクを送ってから `None` にする。
+        /// The sending side. `flush()` sends the last chunk and then sets it to `None`.
         tx: Option<tokio::sync::mpsc::Sender<UploadChunk>>,
-        /// チャンク 1 件アップロード完了ごとに `()` を受信する。`write()` はこれでブロックする。
+        /// Receives `()` each time the upload of one chunk completes. `write()` blocks on it.
         ack_rx: std::sync::mpsc::Receiver<()>,
-        /// バックグラウンドタスクの最終結果を受け取る。
+        /// Receives the final result of the background task.
         result_rx: std::sync::mpsc::Receiver<io::Result<()>>,
-        /// Tokio コンテキストが無かった場合に生成したランタイム（タスク完了まで保持）。
+        /// The runtime created when there was no Tokio context (kept until the task completes).
         _runtime: Option<tokio::runtime::Runtime>,
     },
 }
@@ -229,9 +230,10 @@ impl Write for GoogleDriveWriter {
                 ..
             } => {
                 chunk_buf.extend_from_slice(buf);
-                // SESSION_CHUNK_SIZE 単位でバックグラウンドへ送り、各チャンクの ACK を待つ。
-                // ACK 待ちで write() が実アップロード完了までブロックする。
-                // 厳密大なりで切り出すため、ここから送るチャンクは末尾ではあり得ない（#1553）。
+                // Send to the background in units of SESSION_CHUNK_SIZE and wait for the ACK of each
+                // chunk. Waiting for the ACK makes write() block until the actual upload completes.
+                // Chunks are cut out only on a strictly-greater-than condition, so a chunk sent from
+                // here can never be the last one (#1553).
                 while chunk_buf.len() > SESSION_CHUNK_SIZE {
                     let data: Vec<u8> = chunk_buf.drain(..SESSION_CHUNK_SIZE).collect();
                     if let Some(sender) = tx.as_ref() {
@@ -246,8 +248,9 @@ impl Write for GoogleDriveWriter {
                                     e
                                 ))
                             })?;
-                        // ACK が切れた＝バックグラウンドが先に終了した。切断そのものは症状
-                        // なので、残された本当の失敗理由（HTTP ステータス等）を返す。
+                        // The ACK channel is cut = the background finished first. The disconnection
+                        // itself is only a symptom, so return the real failure reason that was
+                        // left behind (the HTTP status, etc.).
                         if ack_rx.recv().is_err() {
                             return Err(crate::infrastructure::chunk_uploader::upload_failure(
                                 result_rx,
@@ -275,7 +278,7 @@ impl Write for GoogleDriveWriter {
                 let client = client.clone();
                 let token = token.clone();
                 let url = url.clone();
-                // 小ファイルの 1 回 PUT なら block_on_async で十分。
+                // block_on_async is enough for a single PUT of a small file.
                 block_on_async(async move { do_simple_put(&client, &token, &url, bytes).await })
                     .map_err(io::Error::other)
                     .and_then(|r| r)
@@ -286,7 +289,7 @@ impl Write for GoogleDriveWriter {
                 result_rx,
                 ..
             } => {
-                // 取り置いた残りを最終チャンク（`is_last = true`）として送信する。
+                // Send the remainder that was held back as the last chunk (`is_last = true`).
                 let remaining = std::mem::take(chunk_buf);
                 if !remaining.is_empty()
                     && let Some(sender) = tx.as_ref()
@@ -300,7 +303,7 @@ impl Write for GoogleDriveWriter {
                             io::Error::other(format!("Upload task terminated unexpectedly: {}", e))
                         })?;
                 }
-                // sender をドロップしてバックグラウンドタスクを解放する。
+                // Drop the sender to release the background task.
                 *tx = None;
                 result_rx.recv().map_err(|e| {
                     io::Error::other(format!("Upload task did not return a result: {}", e))

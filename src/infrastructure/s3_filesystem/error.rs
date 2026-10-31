@@ -1,45 +1,50 @@
-//! S3 の HTTP ステータス・エラー XML・reqwest エラーを [`AppError`] へ写像する（#407）。
+//! Maps S3's HTTP status, error XML and reqwest errors to [`AppError`] (#407).
 //!
-//! WebDAV（#870）と違い、S3 は**同じステータスコードに複数の意味**を載せる
-//! （403 は「権限が無い」だけでなく「署名が合わない」「時刻がずれている」でも返る）。
-//! そのため本文の `<Error><Code>` を最優先で見て、無いときだけステータスへ落とす。
-//! この区別は実運用の切り分けに効く——`SignatureDoesNotMatch` を単に
-//! 「アクセスが拒否されました」と出すと、ユーザーはシークレットではなく権限設定を疑う。
+//! Unlike WebDAV (#870), S3 puts **several meanings on the same status code** (a 403 is returned
+//! not only for "no permission" but also for "the signature does not match" and "the time is
+//! off"). So the `<Error><Code>` of the body is looked at first, and only when it is absent does
+//! the mapping fall back to the status. This distinction helps in real-world troubleshooting — if
+//! `SignatureDoesNotMatch` were simply shown as "Access denied", the user would suspect the
+//! permission settings instead of the secret.
 
 use crate::domain::error::AppError;
 use crate::infrastructure::s3_filesystem::xml;
 use reqwest::StatusCode;
 
-/// 応答の本文とステータスから [`AppError`] を作る。
+/// Builds an [`AppError`] from the body and the status of a response.
 ///
-/// `context` は「どのパスへの何の操作か」を示す短い文字列（例: `"GET /my-bucket/a.txt"`）。
-/// `body` は応答本文（S3 のエラー XML。空でもよい）。
+/// `context` is a short string that says "what operation on which path" (for example
+/// `"GET /my-bucket/a.txt"`). `body` is the response body (S3's error XML; it may be empty).
 pub fn map_error_response(status: StatusCode, body: &str, context: &str) -> AppError {
     match xml::parse_error(body) {
         Some(error) => map_error_code(status, &error, context),
-        // 本文が空／XML でない（プロキシの HTML エラーページ等）ときはステータスで判断する。
+        // When the body is empty / not XML (an HTML error page from a proxy, etc.), decide by the
+        // status.
         None => map_status(status, context),
     }
 }
 
-/// `<Error><Code>` を [`AppError`] へ写像する。
+/// Maps `<Error><Code>` to an [`AppError`].
 ///
-/// 判定を**コード名**で行うのは、S3 が種別の違う失敗を同じステータスへまとめるため。
-/// 知らないコードはステータスへフォールバックしつつ、メッセージにはコードと本文を残す
-/// （S3 互換実装が独自コードを返しても情報が失われない）。
+/// The decision is made by the **code name** because S3 groups failures of different kinds under
+/// the same status. For an unknown code it falls back to the status while keeping the code and
+/// the body in the message (so no information is lost even if an S3-compatible implementation
+/// returns its own code).
 fn map_error_code(status: StatusCode, error: &xml::S3ErrorBody, context: &str) -> AppError {
     let message = format!("{context}: {} ({})", error.message, error.code);
     match error.code.as_str() {
-        // 資格情報そのものが違う／署名がずれている。権限の問題と混ぜない。
+        // The credentials themselves are wrong / the signature is off. Do not mix this with a
+        // permission problem.
         "InvalidAccessKeyId" | "SignatureDoesNotMatch" | "InvalidSecurity" => {
             AppError::AuthenticationError(message.into())
         }
-        // 端末の時計がずれていると署名は正しくても弾かれる。原因が資格情報でないことを
-        // 伝えないと、ユーザーはキーを再発行して同じ失敗を繰り返す。
+        // If the machine's clock is off, the request is rejected even when the signature is
+        // correct. Unless we tell the user that the cause is not the credentials, they reissue the
+        // key and repeat the same failure.
         "RequestTimeTooSkewed" => AppError::AuthenticationError(
             format!("{message} — check that this computer's clock is correct").into(),
         ),
-        // リージョンが違うと署名の資格情報スコープが合わない。
+        // If the region is wrong, the credential scope of the signature does not match.
         "AuthorizationHeaderMalformed" => AppError::AuthenticationError(
             format!("{message} — check the region of this connection").into(),
         ),
@@ -49,7 +54,7 @@ fn map_error_code(status: StatusCode, error: &xml::S3ErrorBody, context: &str) -
         "InvalidBucketName" | "KeyTooLongError" | "InvalidObjectName" => {
             AppError::InvalidPath(message.into())
         }
-        // バケットが別リージョンにある。エンドポイントの指定ミス。
+        // The bucket is in another region. A mistake in specifying the endpoint.
         "PermanentRedirect" | "TemporaryRedirect" => AppError::Io(std::io::Error::other(format!(
             "{message} — the bucket lives in another region; \
              check the endpoint and region of this connection"
@@ -63,11 +68,12 @@ fn map_error_code(status: StatusCode, error: &xml::S3ErrorBody, context: &str) -
     }
 }
 
-/// エラー本文が無いときにステータスだけで写像する。
+/// Maps by the status alone when there is no error body.
 pub fn map_status(status: StatusCode, context: &str) -> AppError {
     let message = format!("{context}: HTTP {status}");
     match status {
-        // 401 は S3 ではまれ（署名不正は 403）。プロキシが挟まる構成で来る。
+        // A 401 is rare with S3 (an invalid signature is a 403). It comes in setups with a proxy in
+        // between.
         StatusCode::UNAUTHORIZED | StatusCode::PROXY_AUTHENTICATION_REQUIRED => {
             AppError::AuthenticationError(message.into())
         }
@@ -78,11 +84,11 @@ pub fn map_status(status: StatusCode, context: &str) -> AppError {
     }
 }
 
-/// 失敗ステータスを [`std::io::Error`] へ写像する（`Read` / `Write` 契約用）。
+/// Maps a failure status to a [`std::io::Error`] (for the `Read` / `Write` contract).
 ///
-/// 転送ストリームは [`std::io::Read`] / [`std::io::Write`] を実装するため
-/// [`AppError`] をそのまま返せない。WebDAV の `status_to_io_error` と同じ役割で、
-/// 種別だけは近い [`ErrorKind`](std::io::ErrorKind) へ保つ。
+/// The transfer streams implement [`std::io::Read`] / [`std::io::Write`], so they cannot return an
+/// [`AppError`] as it is. It has the same role as WebDAV's `status_to_io_error`, and keeps only
+/// the kind at a close [`ErrorKind`](std::io::ErrorKind).
 pub fn to_io_error(status: StatusCode, body: &str, context: &str) -> std::io::Error {
     use std::io::ErrorKind;
     let app_error = map_error_response(status, body, context);
@@ -97,10 +103,11 @@ pub fn to_io_error(status: StatusCode, body: &str, context: &str) -> std::io::Er
     std::io::Error::new(kind, app_error.to_string())
 }
 
-/// reqwest のエラーを [`AppError`] へ写像する。
+/// Maps a reqwest error to an [`AppError`].
 ///
-/// 接続断・タイムアウトは [`AppError::Io`] の切断系 [`std::io::ErrorKind`] を保って返す
-/// （WebDAV の `map_reqwest_error` と同じ方針）。
+/// A dropped connection or a timeout is returned keeping the disconnection-type
+/// [`std::io::ErrorKind`] of [`AppError::Io`] (the same policy as WebDAV's
+/// `map_reqwest_error`).
 pub fn map_reqwest_error(error: reqwest::Error, context: &str) -> AppError {
     use std::io::ErrorKind;
     if error.is_timeout() {

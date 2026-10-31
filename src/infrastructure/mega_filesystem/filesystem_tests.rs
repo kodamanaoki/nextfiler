@@ -1,13 +1,16 @@
-//! [`filesystem`](super) の単体テスト（mockito のモックサーバーに対して実行）。
+//! Unit tests of [`filesystem`](super) (run against a mockito mock server).
 //!
-//! 重点は 4 つ:
+//! There are four main points:
 //!
-//! 1. **同名が並ぶこと**。サーバーは同名の作成・改名・移動・コピーを拒まないので、事前確認を怠ると
-//!    重複が黙って増える。`p` / `m` / `a` を**送らなかったこと**をコマンドの記録で表明する。
-//! 2. **自分の操作がツリーへ即時に反映される**こと。`f` の回数を `expect` で縛り、取り直しに
-//!    頼って一覧に出る形になっていないことを守る。
-//! 3. **送った暗号の中身**。`p` の `k`（マスター鍵で包んだ鍵）・`a`（属性）を復号して確かめる。
-//! 4. **自己・自己配下への転送を API の前に弾く**こと。
+//! 1. **Same names line up**. The server does not refuse creating, renaming, moving or copying onto
+//!    the same name, so neglecting the prior check silently increases duplicates. They assert from
+//!    the command record that `p` / `m` / `a` were **not sent**.
+//! 2. **One's own operations are reflected into the tree immediately**. The number of `f` is bound
+//!    with `expect`, guarding against a shape in which items appear in the listing by relying on a
+//!    re-fetch.
+//! 3. **The content of the encryption sent**. The `k` of `p` (the key wrapped with the master key)
+//!    and `a` (the attributes) are decrypted and checked.
+//! 4. **A transfer onto oneself or into one's own subtree is rejected before the API**.
 
 use super::*;
 use crate::domain::EmptyDirRemoval;
@@ -26,13 +29,13 @@ const SUB: &str = "SUBC0003";
 const FILE_A: &str = "FILE0001";
 const FILE_B: &str = "FILE0002";
 const FILE_B2: &str = "FILE0003";
-/// アップロード完了トークン（36 文字）。
+/// The upload completion token (36 characters).
 const TOKEN: &str = "TOKEN_TOKEN_TOKEN_TOKEN_TOKEN_TOKEN1";
-/// `respond_p` が最初の新ノードに振るハンドル。
+/// The handle `respond_p` assigns to the first new node.
 const NEW0: &str = "NEW00000";
 
-/// ルート直下に `docs`（同名 2 つ）と `a.txt`、`docs`(A) の中に `sub` と `b.txt`、`docs`(B) の中に
-/// 別の `b.txt`。
+/// Directly under the root, `docs` (two of the same name) and `a.txt`; inside `docs`(A), `sub` and
+/// `b.txt`; inside `docs`(B), another `b.txt`.
 fn tree_nodes() -> Vec<Value> {
     vec![
         folder(DOCS_A, ROOT, "docs"),
@@ -51,8 +54,9 @@ fn tree_nodes() -> Vec<Value> {
     ]
 }
 
-/// `p` の応答。送られたノードを、新しいハンドル（`NEW0000i`）で親に付けて返す。配下の要素の
-/// `p`（元の親のハンドル）は、先に作ったノードの新ハンドルへ読み替える。
+/// The response of `p`. It attaches the nodes sent to the parent with new handles (`NEW0000i`) and
+/// returns them. The `p` of an element beneath (the original parent's handle) is read as the new
+/// handle of the node created earlier.
 fn respond_p(command: &Value) -> Option<String> {
     let nodes = command["n"].as_array()?;
     let mut new_of: HashMap<String, String> = HashMap::new();
@@ -72,7 +76,7 @@ fn respond_p(command: &Value) -> Option<String> {
     Some(json!([{ "f": out }]).to_string())
 }
 
-/// `p`（ノード作成）と `u`（アップロード URL）に答える標準の応答。
+/// The standard response that answers `p` (node creation) and `u` (upload URL).
 fn standard(command: &Value, url: &str) -> Option<String> {
     match command["a"].as_str()? {
         "p" => respond_p(command),
@@ -99,7 +103,7 @@ fn names(items: &[FileItem]) -> Vec<String> {
     items.iter().map(|i| i.name.clone()).collect()
 }
 
-/// 常に指定の選択を返す競合 UI。
+/// A conflict UI that always returns the specified choice.
 struct FixedChoice(OverwriteChoice);
 
 impl JobUiDelegate for FixedChoice {
@@ -155,10 +159,11 @@ fn writable(fs: &MegaFileSystem) -> &dyn WritableFileSystem {
     fs.as_writable().unwrap()
 }
 
-// ─── 一覧・照会 ──────────────────────────────────────────────────────
+// ─── Listing and queries ─────────────────────────────────────────────
 
-/// 名前を復号して並べ、同名の 2 つのフォルダーを別ハンドル（別の境界パス）の別行で出す。更新日時は
-/// 属性 `c` があればそれ、無ければ作成時刻。
+/// Decrypts and lines up the names, and shows two folders with the same name as separate rows with
+/// different handles (different boundary paths). The modification date is the attribute `c` if
+/// present, otherwise the creation time.
 #[test]
 fn list_directory_decrypts_names_and_keeps_duplicates() {
     let m = mega();
@@ -181,15 +186,16 @@ fn list_directory_decrypts_names_and_keeps_duplicates() {
         Some(UNIX_EPOCH + Duration::from_secs(1_700_000_000))
     );
 
-    // 配下の行のパスは、親の境界パスにハンドルを連ねたもの（名前で組まない）。
+    // The path of a row beneath is the parent's boundary path with the handle appended (not built
+    // from the name).
     let sub = list(&fs, "/DIRA0001");
     assert_eq!(names(&sub), ["sub", "b.txt"]);
     assert_eq!(sub[0].path, PathBuf::from("/DIRA0001/SUBC0003"));
     assert_eq!(sub[1].path, PathBuf::from("/DIRA0001/FILE0002"));
-    // Windows の `\` 区切りで渡されても同じ。
+    // The same even if passed with the Windows `\` separator.
     assert_eq!(names(&list(&fs, r"\DIRA0001")), ["sub", "b.txt"]);
 
-    // ファイルは一覧にできない。
+    // A file cannot be listed.
     let mut sink = VecSink::default();
     assert!(matches!(
         fs.list_directory(Path::new("/FILE0001"), &mut sink, None),
@@ -213,10 +219,12 @@ fn get_item_and_try_exists() {
 
     assert!(fs.try_exists(Path::new("/FILE0001")).unwrap());
     assert!(fs.exists(Path::new("/FILE0001")));
-    // 無いハンドル・親子がずれた連鎖は PathNotFound ＝ `Ok(false)`。
+    // A handle that does not exist, or a chain whose parent-child relationships are off, is
+    // PathNotFound = `Ok(false)`.
     assert!(!fs.try_exists(Path::new("/ZZZZZZZZ")).unwrap());
     assert!(!fs.try_exists(Path::new("/DIRB0002/FILE0002")).unwrap());
-    // ジョブ層が新規ファイルの宛先を `親の連鎖/名前` で合成して尋ねても、エラーにせず「無い」。
+    // Even if the job layer composes the destination of a new file as `the parent's chain/name` and
+    // asks, it is "does not exist" rather than an error.
     assert!(!fs.try_exists(Path::new("/DIRA0001/new.txt")).unwrap());
     assert!(matches!(
         fs.get_item(Path::new("/ZZZZZZZZ")),
@@ -224,8 +232,9 @@ fn get_item_and_try_exists() {
     ));
 }
 
-/// 通信に失敗したら `Err` のまま上げる。「確認できなかった」を「存在しない」に潰すと、消滅判定や
-/// 無確認の上書きの根拠になる（#2139）。
+/// If communication fails, it is raised as an `Err` as it is. Collapsing "could not be confirmed"
+/// into "does not exist" becomes the basis of a disappearance judgment or an unconfirmed overwrite
+/// (#2139).
 #[test]
 fn try_exists_surfaces_communication_failure() {
     let mut server = mockito::Server::new();
@@ -237,18 +246,19 @@ fn try_exists_surfaces_communication_failure() {
     assert!(fs.try_exists(Path::new("/FILE0001")).is_err());
     assert!(
         !fs.exists(Path::new("/FILE0001")),
-        "`exists` は互換形で false に畳む"
+        "`exists` folds to false as the compatibility form"
     );
 }
 
-// ─── 差分（sc）での追いつき（#2757） ───────────────────────────────────
+// ─── Catching up by differences (sc; #2757) ──────────────────────────
 
-/// `sc` の応答（パケットと、適用後の `sn`）。
+/// The response of `sc` (the packets and the `sn` after applying).
 fn sc_batch(packets: Value, sn: &str) -> String {
     json!({"a": packets, "sn": sn}).to_string()
 }
 
-/// 間隔内（既定 10 秒）は通信しない: 2 回の一覧と照会で `f` は 1 回だけ、`sc` は 0 回。
+/// Within the interval (default 10 seconds) it does not communicate: for two listings and a query,
+/// `f` is once only and `sc` is zero times.
 #[test]
 fn tree_is_fetched_once_and_not_polled_within_the_interval() {
     let m = Mega::with_fetch_count(&tree_nodes(), Some(1), standard);
@@ -260,8 +270,9 @@ fn tree_is_fetched_once_and_not_polled_within_the_interval() {
     assert!(m.sc_queries().is_empty());
 }
 
-/// 間隔を過ぎたら `f` を取り直さずに `sc` で追いつき、他のクライアントの変更（作成・改名・削除）が
-/// 見える。次の `sc` は進んだ `sn` から引く。
+/// Once the interval has passed, it catches up with `sc` without fetching `f` again, and changes by
+/// other clients (create, rename, delete) become visible. The next `sc` is pulled from the advanced
+/// `sn`.
 #[test]
 fn stale_tree_catches_up_with_sc_without_refetch() {
     let m = Mega::with_fetch_count(&tree_nodes(), Some(1), standard);
@@ -280,7 +291,7 @@ fn stale_tree_catches_up_with_sc_without_refetch() {
     assert_eq!(m.sc_queries(), ["sn-1", "sn-2"]);
 }
 
-/// `sn` が古すぎる（`-6`）なら `f` で取り直す。
+/// If `sn` is too old (`-6`), it is fetched again with `f`.
 #[test]
 fn sc_etoomany_falls_back_to_full_fetch() {
     let m = Mega::with_fetch_count(&tree_nodes(), Some(2), standard);
@@ -291,8 +302,8 @@ fn sc_etoomany_falls_back_to_full_fetch() {
     m.assert_fetches();
 }
 
-/// `sc` の失敗は、最後に追いついてから TTL 以内なら手元のツリーで進み（`f` を送らない）、TTL を
-/// 過ぎていれば `f` で取り直す。
+/// A failure of `sc` goes on with the tree at hand if within the TTL since it last caught up (`f` is
+/// not sent), and fetches again with `f` if the TTL has passed.
 #[test]
 fn sc_failure_keeps_the_tree_within_ttl_then_refetches() {
     let m = Mega::with_fetch_count(&tree_nodes(), Some(1), standard);
@@ -312,8 +323,8 @@ fn sc_failure_keeps_the_tree_within_ttl_then_refetches() {
     m.assert_fetches();
 }
 
-/// `sc` が `-15`（セッション失効）なら `Unauthorized` で、接続ホルダーが再ログインへ案内できるよう
-/// 印を付ける。
+/// If `sc` gives `-15` (session expiry), it is `Unauthorized`, and the marker is set so that the
+/// connection holder can guide the user to sign in again.
 #[test]
 fn sc_esid_marks_the_session_expired() {
     let m = mega();
@@ -328,9 +339,10 @@ fn sc_esid_marks_the_session_expired() {
     assert!(fs.is_session_expired());
 }
 
-/// #2885: 旧セッションで送った `sc` が、再ログインでセッションを切り替えた後に `-15` で返っても、
-/// 切り替え後の FS を失効扱いにしない——印が付くと、接続ホルダーが次の解決で有効な FS を外して
-/// retire し、タブや実行中のジョブが操作できなくなる。
+/// #2885: Even if an `sc` sent with the old session returns `-15` after the session was switched by
+/// signing in again, the FS after the switch is not treated as expired — if the marker were set, the
+/// connection holder would remove and retire the valid FS at the next resolution, and tabs and
+/// running jobs could no longer operate.
 #[test]
 fn sc_esid_for_the_session_replaced_while_waiting_does_not_mark_the_new_one() {
     let m = mega();
@@ -350,9 +362,9 @@ fn sc_esid_for_the_session_replaced_while_waiting_does_not_mark_the_new_one() {
     ));
     assert!(
         !fs.is_session_expired(),
-        "旧セッションの失効が、切り替えた後のセッションへ写った"
+        "the expiry of the old session was carried over to the session after the switch"
     );
-    // 切り替えた後の失効は、これまでどおり印を付ける。
+    // An expiry after the switch sets the marker as before.
     m.sc.lock().unwrap().before_respond = None;
     m.push_sc("-15");
     let mut sink = VecSink::default();
@@ -360,15 +372,18 @@ fn sc_esid_for_the_session_replaced_while_waiting_does_not_mark_the_new_one() {
     assert!(fs.is_session_expired());
 }
 
-/// `sc` の応答を待つ間に自分の操作がツリーへ書き込まれたら、続けてもう 1 回引く。待っていた応答は
-/// 操作より前の状態（ここでは他クライアントの古い移動が `docs`(B) をルートへ戻す）なので、そのまま
-/// 返すと操作が巻き戻って見える。操作のエコーが載る次の応答まで取り込む。
+/// If one's own operation is written to the tree while waiting for the response of `sc`, it pulls
+/// once more. The response that was being waited for reflects the state before the operation (here,
+/// another client's old move returns `docs`(B) to the root), so returning it as is would make the
+/// operation look rolled back. It takes in up to the next response, which carries the echo of the
+/// operation.
 #[test]
 fn own_change_during_poll_is_not_lost() {
     let m = Mega::with_fetch_count(&tree_nodes(), Some(1), standard);
     let fs = fs_of(&m).with_poll_interval(Duration::ZERO);
     list(&fs, "/");
-    // 応答待ちの間に、こちらが `docs`(B) を `docs`(A) の中へ移した（`m` の成功後の反映）。
+    // While waiting for the response, we moved `docs`(B) into `docs`(A) (the reflection after `m`
+    // succeeds).
     let (tree, client, generation) = (fs.tree.clone(), fs.client.clone(), fs.generation.clone());
     m.sc.lock().unwrap().before_respond = Some(Arc::new(move || {
         update_tree(&tree, &client, &generation, |tree, _| {
@@ -394,14 +409,15 @@ fn own_change_during_poll_is_not_lost() {
         items
             .iter()
             .any(|i| i.path == Path::new("/DIRA0001/DIRB0002")),
-        "自分の移動が残る: {:?}",
+        "one's own move remains: {:?}",
         names(&items)
     );
     assert_eq!(m.sc_queries(), ["sn-1", "sn-2"]);
     m.assert_fetches();
 }
 
-/// 応答を待つ間に `f` の取り直しでツリーが差し替わっていたら、古い差分は捨てる。
+/// If the tree was replaced by a re-fetch of `f` while waiting for the response, the old difference
+/// is discarded.
 #[test]
 fn sc_batch_for_a_replaced_tree_is_discarded() {
     let m = Mega::with_fetch_count(&tree_nodes(), None, standard);
@@ -452,9 +468,10 @@ fn declared_capabilities() {
     assert!(w.set_attributes(Path::new("/FILE0001"), 0).is_err());
 }
 
-// ─── 作成 ────────────────────────────────────────────────────────────
+// ─── Creation ────────────────────────────────────────────────────────
 
-/// 同名があれば `p` を送らず `AlreadyExists`（サーバーは拒まないので、送ると重複する）。
+/// If the same name exists, `AlreadyExists` without sending `p` (the server does not refuse, so
+/// sending would duplicate).
 #[test]
 fn create_dir_rejects_existing_name_without_calling_p() {
     let m = mega();
@@ -467,16 +484,17 @@ fn create_dir_rejects_existing_name_without_calling_p() {
         writable(&fs).create_dir(Path::new("/DIRA0001"), "sub", None),
         Err(AppError::AlreadyExists(_))
     ));
-    // ファイルの下には作れない。
+    // It cannot be created under a file.
     assert!(matches!(
         writable(&fs).create_dir(Path::new("/FILE0001"), "x", None),
         Err(AppError::InvalidPath(_))
     ));
-    assert!(m.sent("p").is_empty(), "p は 1 回も送られない");
+    assert!(m.sent("p").is_empty(), "p is never sent");
 }
 
-/// 作ったフォルダーは取り直しを待たずに一覧へ出る。`p` の中身は乱数の鍵で暗号化した属性 `{"n": 名前}`
-/// と、マスター鍵で包んだ鍵。
+/// The folder that was created appears in the listing without waiting for a re-fetch. The content of
+/// `p` is the attributes `{"n": name}` encrypted with a random key, and the key wrapped with the
+/// master key.
 #[test]
 fn create_dir_shows_in_listing_without_refetch() {
     let m = Mega::with_fetch_count(&tree_nodes(), Some(1), standard);
@@ -525,12 +543,12 @@ fn create_file_makes_an_empty_node_and_rejects_existing_name() {
     assert_eq!(puts.len(), 1);
     assert!(
         puts[0]["n"][0].get("ov").is_none(),
-        "新規作成は ov を使わない"
+        "a new creation does not use ov"
     );
     assert_eq!(puts[0]["n"][0]["h"], TOKEN);
 
     assert!(names(&list(&fs, "/DIRA0001")).contains(&"empty.txt".to_string()));
-    // 同名は作らない（u も p も増えない）。
+    // A same name is not created (neither u nor p increases).
     assert!(matches!(
         writable(&fs).create_file(Path::new("/DIRA0001"), "b.txt", None),
         Err(AppError::AlreadyExists(_))
@@ -540,13 +558,13 @@ fn create_file_makes_an_empty_node_and_rejects_existing_name() {
     m.assert_fetches();
 }
 
-// ─── 改名 ────────────────────────────────────────────────────────────
+// ─── Rename ──────────────────────────────────────────────────────────
 
 #[test]
 fn rename_rejects_sibling_name() {
     let m = mega();
     let fs = fs_of(&m);
-    // ルート直下の兄弟 `docs` と同名にはできない。
+    // It cannot take the same name as the sibling `docs` directly under the root.
     assert!(matches!(
         writable(&fs).rename(Path::new("/FILE0001"), "docs", None),
         Err(AppError::AlreadyExists(_))
@@ -555,21 +573,22 @@ fn rename_rejects_sibling_name() {
         writable(&fs).rename(Path::new("/DIRA0001/FILE0002"), "sub", None),
         Err(AppError::AlreadyExists(_))
     ));
-    // 現名と同じ名前は何もしない。
+    // The same name as the current one does nothing.
     writable(&fs)
         .rename(Path::new("/DIRA0001/FILE0002"), "b.txt", None)
         .unwrap();
-    // 別の親（DIRB0002）にある `b.txt` は兄弟ではない。
+    // The `b.txt` in a different parent (DIRB0002) is not a sibling.
     writable(&fs)
         .rename(Path::new("/DIRA0001/FILE0002"), "c.txt", None)
         .unwrap();
-    assert_eq!(m.sent("a").len(), 1, "送ったのは最後の 1 回だけ");
-    // ごみ箱・ルートは改名できない。
+    assert_eq!(m.sent("a").len(), 1, "only the last one was sent");
+    // The trash and the root cannot be renamed.
     assert!(writable(&fs).rename(Path::new("/"), "x", None).is_err());
 }
 
-/// 改名は属性の JSON を保ち、`n` だけを差し替える。ハンドルは変わらず、ツリーにも即時に反映される。
-/// 大小だけの改名は別名として通る。
+/// A rename keeps the attributes' JSON and replaces only `n`. The handle does not change, and it is
+/// reflected into the tree immediately. A rename that differs only in case goes through as a
+/// different name.
 #[test]
 fn rename_keeps_other_attributes() {
     let m = Mega::with_fetch_count(&tree_nodes(), Some(1), standard);
@@ -585,17 +604,18 @@ fn rename_keeps_other_attributes() {
     let key = unpack_file_key(&file_packed(FILE_A)).aes_key;
     let attributes = decrypt_at(sent[0]["at"].as_str().unwrap(), &key);
     assert_eq!(attributes["n"], "A.txt");
-    assert_eq!(attributes["c"], fingerprint(1_700_000_500), "c は残る");
-    assert_eq!(attributes["lbl"], 2, "未知の属性も残る");
+    assert_eq!(attributes["c"], fingerprint(1_700_000_500), "c remains");
+    assert_eq!(attributes["lbl"], 2, "an unknown attribute also remains");
 
-    // 同じパスのまま、新しい名前で引ける。
+    // It can be looked up by the new name with the same path.
     assert_eq!(fs.get_item(Path::new("/FILE0001")).unwrap().name, "A.txt");
     m.assert_fetches();
 }
 
-// ─── 削除 ────────────────────────────────────────────────────────────
+// ─── Deletion ────────────────────────────────────────────────────────
 
-/// 通常の削除はごみ箱ハンドルへの `m`。一覧から消え、復元の鍵（正規の連鎖）を返す。`d` は送らない。
+/// A normal deletion is an `m` to the trash handle. It disappears from the listing and returns the
+/// restore key (the canonical chain). `d` is not sent.
 #[test]
 fn delete_moves_to_rubbish() {
     let m = Mega::with_fetch_count(&tree_nodes(), Some(1), standard);
@@ -616,8 +636,9 @@ fn delete_moves_to_rubbish() {
     m.assert_fetches();
 }
 
-/// `remove_empty_dir`（#2029）は持たない（#2785）。空のフォルダーにも `Unsupported` を返し、`d` も
-/// `m` も送らない——どちらも配下ごと動くので、これを使って実装すると中身のあるフォルダーまで消える。
+/// `remove_empty_dir` (#2029) is not provided (#2785). It returns `Unsupported` even for an empty
+/// folder, and sends neither `d` nor `m` — both move everything beneath, so implementing it with
+/// them would delete even a folder that has contents.
 #[test]
 fn remove_empty_dir_is_unsupported_and_sends_nothing() {
     let m = mega();
@@ -647,12 +668,14 @@ fn delete_partial_reports_what_was_deleted_before_a_failure() {
     );
     assert!(matches!(result, Err(AppError::PathNotFound(_))));
     assert_eq!(outcome.deleted, [PathBuf::from("/FILE0001")]);
-    // 鍵も移せた分だけ（失敗した項目の鍵が混ざると、Undo が在りもしない項目を戻しに行く）。
+    // Keys too only for what could be moved (if the key of a failed item were mixed in, Undo would
+    // go to restore an item that does not exist).
     assert_eq!(outcome.trashed, [trashed_item("/FILE0001")]);
 }
 
-/// 鍵は入力のパスでなく正規の連鎖（#2756）。最後の区間が名前でも、鍵の末尾はハンドルで、手前が元の親。
-/// 入力を写すと、復元時に元の親とノードを取り出せない。
+/// The key is not the input path but the canonical chain (#2756). Even when the last segment is a
+/// name, the end of the key is a handle and what precedes it is the original parent. Copying the
+/// input would make it impossible to extract the original parent and the node at restore time.
 #[test]
 fn delete_returns_canonical_key_for_a_name_path() {
     let m = mega();
@@ -682,12 +705,12 @@ fn delete_permanently_sends_d() {
     let deletes = m.sent("d");
     assert_eq!(deletes.len(), 1);
     assert_eq!(deletes[0]["n"], DOCS_A);
-    assert!(m.sent("m").is_empty(), "ごみ箱へは移さない");
+    assert!(m.sent("m").is_empty(), "it is not moved to the trash");
     assert_eq!(names(&list(&fs, "/")), ["docs", "a.txt"]);
-    // 配下も一緒にツリーから消える。
+    // What is beneath also disappears from the tree together.
     assert!(!fs.exists(Path::new("/DIRA0001/FILE0002")));
 
-    // 部分版も恒久削除（ごみ箱送りに化けない）。
+    // The partial version is also a permanent deletion (it does not turn into a send to the trash).
     let (outcome, result) = writable(&fs).delete_items_permanently_partial(
         &[PathBuf::from("/FILE0001")],
         None,
@@ -697,18 +720,24 @@ fn delete_permanently_sends_d() {
     );
     result.unwrap();
     assert_eq!(outcome.deleted, [PathBuf::from("/FILE0001")]);
-    assert!(outcome.trashed.is_empty(), "恒久削除は鍵を返さない");
+    assert!(
+        outcome.trashed.is_empty(),
+        "a permanent deletion returns no key"
+    );
     assert_eq!(m.sent("d").len(), 2);
     assert!(m.sent("m").is_empty());
     m.assert_fetches();
 }
 
-// ─── ごみ箱からの復元（#2756） ─────────────────────────────────────────
+// ─── Restoring from the trash (#2756) ────────────────────────────────
 //
-// `f` のモックは固定の応答なので、「削除→復元」を 1 本のモックでは書けない（復元はツリーを取り直す
-// ので、削除前の配置に戻ってしまう）。最初からごみ箱に居るツリーを返し、削除が返すはずの鍵を直に渡す。
+// The mock of `f` is a fixed response, so "delete → restore" cannot be written with a single mock
+// (a restore fetches the tree again, so it would go back to the layout before the deletion). It
+// returns a tree that has the items in the trash from the start, and passes directly the keys the
+// deletion would have returned.
 
-/// `docs`(A) の中に `sub`、ごみ箱に `a.txt`（元はルート直下）と `b.txt`（元は `docs`(A)）。
+/// `sub` inside `docs`(A), and in the trash `a.txt` (originally directly under the root) and `b.txt`
+/// (originally in `docs`(A)).
 fn rubbish_nodes() -> Vec<Value> {
     vec![
         folder(DOCS_A, ROOT, "docs"),
@@ -734,7 +763,8 @@ fn restore(
     writable(fs).restore_trashed(&items, None, None, cancel)
 }
 
-/// 鍵の手前（無ければルート）へ `m` で戻し、ツリーにも反映する（取り直さずに一覧に出る）。
+/// It puts the item back with `m` to what precedes the key (the root if none) and reflects it into
+/// the tree as well (it appears in the listing without a re-fetch).
 #[test]
 fn restore_moves_back_to_original_parent() {
     let m = Mega::with_fetch_count(&rubbish_nodes(), Some(1), standard);
@@ -764,8 +794,9 @@ fn restore_moves_back_to_original_parent() {
     m.assert_fetches();
 }
 
-/// 復元は間隔内でも `sc` で追いついてから確かめる。手元の古いツリーでは、他のクライアントが元の
-/// 場所に作った同名を見落とす（サーバーは拒まないので並ぶ）。`f` は取り直さない。
+/// A restore checks after catching up with `sc` even within the interval. With an old tree at hand,
+/// a same name that another client created in the original place would be missed (the server does
+/// not refuse, so they would line up). `f` is not fetched again.
 #[test]
 fn restore_catches_up_before_checking() {
     let m = Mega::with_fetch_count(&rubbish_nodes(), Some(1), standard);
@@ -779,12 +810,13 @@ fn restore_catches_up_before_checking() {
     assert!(matches!(result, Err(AppError::AlreadyExists(n)) if n == "a.txt"));
     assert_eq!(outcome, TrashRestoreOutcome::default());
     assert!(m.sent("m").is_empty());
-    // 厳格な確認は `w`（追いついた印）を受け取るまで引く。
+    // A strict check pulls until it receives `w` (the marker of having caught up).
     assert_eq!(m.sc_queries(), ["sn-1", "sn-2"]);
     m.assert_fetches();
 }
 
-/// 通常のアクセスは `ir: 1` の続きを引き切り、`ir` の無い応答で出し切ったとみなす（`w` を待たない）。
+/// A normal access pulls the whole continuation of `ir: 1` and regards a response without `ir` as
+/// drained (it does not wait for `w`).
 #[test]
 fn sc_continues_while_incomplete() {
     let m = Mega::with_fetch_count(&tree_nodes(), Some(1), standard);
@@ -806,8 +838,9 @@ fn sc_continues_while_incomplete() {
     m.assert_fetches();
 }
 
-/// 上限まで引いても出し切れないとき、通常のアクセスは適用した分で進み（`f` を送らない）、厳格な
-/// 確認（復元の直前）は `f` で取り直す。
+/// When it cannot be drained even after pulling up to the limit, a normal access goes on with what
+/// was applied (`f` is not sent), and a strict check (right before a restore) fetches again with
+/// `f`.
 #[test]
 fn unsettled_sc_falls_back_to_full_fetch_only_when_strict() {
     let endless = |m: &Mega| {
@@ -831,7 +864,8 @@ fn unsettled_sc_falls_back_to_full_fetch_only_when_strict() {
     m.assert_fetches();
 }
 
-/// 復元の前の追いつきで `sc` が失敗したら、TTL 内でも `f` で取り直す（手元のツリーで確かめない）。
+/// If `sc` fails in the catch-up before a restore, it fetches again with `f` even within the TTL
+/// (it does not check against the tree at hand).
 #[test]
 fn restore_refetches_when_sc_fails() {
     let m = Mega::with_fetch_count(&rubbish_nodes(), Some(2), standard);
@@ -842,7 +876,8 @@ fn restore_refetches_when_sc_fails() {
     m.assert_fetches();
 }
 
-/// 元の親に同名の別ノードがあれば `m` を送らず `AlreadyExists`。記録は残す（gone にしない）。
+/// If the original parent has a different node with the same name, `AlreadyExists` without sending
+/// `m`. The record is kept (not made `gone`).
 #[test]
 fn restore_refuses_name_conflict() {
     let mut nodes = rubbish_nodes();
@@ -855,7 +890,8 @@ fn restore_refuses_name_conflict() {
     assert!(m.sent("m").is_empty());
 }
 
-/// 元の親がまだごみ箱に居る間は戻さず、記録も残す（親を戻した後の `Z` で戻せる）。
+/// While the original parent is still in the trash it is not restored, and the record is kept (it can
+/// be restored with `Z` after the parent is restored).
 #[test]
 fn restore_waits_for_trashed_parent() {
     let nodes = vec![
@@ -870,8 +906,9 @@ fn restore_waits_for_trashed_parent() {
     assert!(m.sent("m").is_empty());
 }
 
-/// もう戻せないもの（ノードがごみ箱からも消えた・元の親が消えた・ごみ箱の外の別の場所に在る）は
-/// `gone`。記録から外さないと、同じ記録が Undo の先頭に居座って古い履歴へ届かない。
+/// What can no longer be restored (the node also disappeared from the trash, the original parent is
+/// gone, or it is in a different place outside the trash) is `gone`. Unless it is removed from the
+/// records, the same record squats at the top of Undo and older history cannot be reached.
 #[test]
 fn restore_reports_unrestorable_as_gone() {
     let nodes = vec![
@@ -884,10 +921,10 @@ fn restore_reports_unrestorable_as_gone() {
     let m = Mega::new(&nodes, standard);
     let fs = fs_of(&m);
     let keys = [
-        "/ZZZZZZZZ",          // ノードが無い
-        "/DIRA0001/FILE0001", // 元の親（DIRA0001）が無い
-        "/DIRA0001/FILE0002", // ごみ箱の外の別の場所（sub）に在る
-        "/DIRB0002/FILE0003", // 元の親がごみ箱でなく Vault へ移された（待っても戻らない）
+        "/ZZZZZZZZ",          // the node does not exist
+        "/DIRA0001/FILE0001", // the original parent (DIRA0001) does not exist
+        "/DIRA0001/FILE0002", // it is in a different place outside the trash (sub)
+        "/DIRB0002/FILE0003", // the original parent was moved to the Vault, not the trash (waiting will not bring it back)
     ];
     let (outcome, result) = restore(&fs, &keys, None);
     assert!(matches!(result, Err(AppError::PathNotFound(_))));
@@ -899,7 +936,8 @@ fn restore_reports_unrestorable_as_gone() {
     assert!(m.sent("m").is_empty());
 }
 
-/// ノードがごみ箱の直下でなく、ごみ箱内のフォルダーの配下に在っても（Web 版で動かされた等）元の親へ戻す。
+/// Even if the node is not directly under the trash but under a folder inside the trash (moved by
+/// the web version, etc.), it is put back to the original parent.
 #[test]
 fn restore_from_a_folder_inside_the_rubbish_bin() {
     let nodes = vec![
@@ -919,8 +957,10 @@ fn restore_from_a_folder_inside_the_rubbish_bin() {
     );
 }
 
-/// 親ごとごみ箱に居る子（親の直下に在る）は「既に戻っている」ではなく親待ち。判定の順（ごみ箱の配下かを
-/// 先に見る）が入れ替わると、戻っていないものを成功と報告して記録を Redo へ移してしまう。
+/// A child that is in the trash together with its parent (directly under the parent) is not "already
+/// restored" but waiting for the parent. If the order of the judgment (looking first at whether it
+/// is under the trash) were swapped, something not restored would be reported as a success and the
+/// record moved to Redo.
 #[test]
 fn restore_child_still_under_its_trashed_parent_waits() {
     let nodes = vec![
@@ -935,7 +975,9 @@ fn restore_child_still_under_its_trashed_parent_waits() {
     assert!(m.sent("m").is_empty());
 }
 
-/// 外で元の親へ戻された後、親ごと Vault へ移されていたら成功と報告しない（一覧にも出ず `Y` も解けない）。
+/// If, after being restored to the original parent from outside, it was moved to the Vault together
+/// with its parent, it is not reported as a success (it does not appear in the listing and `Y`
+/// cannot resolve it).
 #[test]
 fn restore_back_under_a_parent_moved_out_of_cloud_drive_is_gone() {
     let nodes = vec![
@@ -953,8 +995,10 @@ fn restore_back_under_a_parent_moved_out_of_cloud_drive_is_gone() {
     assert!(outcome.restored.is_empty());
 }
 
-/// 元の親（の祖先）が Cloud Drive の中で別の階層へ移されていたら戻さず、記録を残す（PR#2770 レビュー P2）。
-/// `m` は親のハンドル宛てなので戻せはするが、履歴は鍵の旧い連鎖しか持たず、続く `Y` が解けない。
+/// If the original parent (or its ancestor) was moved to another level within the Cloud Drive, it is
+/// not restored and the record is kept (PR#2770 review P2). `m` is addressed to the parent's handle
+/// so it could be restored, but the history holds only the key's old chain, and the following `Y`
+/// cannot resolve it.
 #[test]
 fn restore_refuses_when_the_original_parent_has_moved() {
     let nodes = vec![
@@ -970,7 +1014,8 @@ fn restore_refuses_when_the_original_parent_has_moved() {
     assert!(m.sent("m").is_empty());
 }
 
-/// 外で戻された後に親ごと別の階層へ移されていたら、成功と報告しない（`Y` が鍵の元パスを解けない）。
+/// If, after being restored from outside, it was moved to another level together with its parent, it
+/// is not reported as a success (`Y` cannot resolve the key's original path).
 #[test]
 fn restore_back_under_a_moved_parent_is_gone() {
     let nodes = vec![
@@ -989,8 +1034,8 @@ fn restore_back_under_a_moved_parent_is_gone() {
     assert!(m.sent("m").is_empty());
 }
 
-/// 鍵の形が壊れている（ハンドルでない区間・空）なら `InvalidPath` で、`gone` にはしない（「もう
-/// 戻せない」と確定できたわけではない）。
+/// If the shape of the key is broken (a segment that is not a handle, or empty), it is `InvalidPath`
+/// and is not made `gone` (it has not been established that it "can no longer be restored").
 #[test]
 fn restore_rejects_malformed_key_without_gone() {
     let m = Mega::new(&rubbish_nodes(), standard);
@@ -1006,7 +1051,8 @@ fn restore_rejects_malformed_key_without_gone() {
     assert!(m.sent("m").is_empty());
 }
 
-/// 既に元の親の直下に在る（外で戻された）なら成功扱いで、`m` は送らない。
+/// If it is already directly under the original parent (restored from outside), it is treated as a
+/// success and `m` is not sent.
 #[test]
 fn restore_treats_already_back_as_success() {
     let m = Mega::new(&tree_nodes(), standard);
@@ -1017,7 +1063,8 @@ fn restore_treats_already_back_as_success() {
     assert!(m.sent("m").is_empty());
 }
 
-/// 失敗しても残りを続けて最初の失敗を返す。キャンセルなら以降を処理しない。
+/// Even on failure it continues with the rest and returns the first failure. If canceled, it does
+/// not process the rest.
 #[test]
 fn restore_continues_past_failure_and_stops_on_cancel() {
     let mut nodes = rubbish_nodes();
@@ -1037,9 +1084,9 @@ fn restore_continues_past_failure_and_stops_on_cancel() {
     assert!(m.sent("m").is_empty());
 }
 
-// ─── 移動 ────────────────────────────────────────────────────────────
+// ─── Move ────────────────────────────────────────────────────────────
 
-/// 自分自身・自分の配下への移動は、API を送る前に弾く。
+/// A move onto oneself or into one's own subtree is rejected before the API is sent.
 #[test]
 fn move_into_own_descendant_is_rejected_before_api() {
     let m = mega();
@@ -1060,14 +1107,14 @@ fn move_into_own_descendant_is_rejected_before_api() {
         None,
     );
     assert!(matches!(into_itself, Err(AppError::InvalidPath(_))));
-    // 同じ親の中へ同じ名前で動かす（自分自身への上書き）も弾く。
+    // Moving into the same parent under the same name (an overwrite onto oneself) is also rejected.
     let (_, onto_itself) = move_with(&fs, OverwriteChoice::Overwrite, "/FILE0001", "/", None);
     assert!(matches!(onto_itself, Err(AppError::InvalidPath(_))));
     assert!(m.sent("m").is_empty() && m.sent("a").is_empty());
 }
 
-/// 宛先に同名があれば競合 UI に委ね、Cancel なら API を送らない。Skip は何もせず成功（送った項目に
-/// 載らない）。
+/// If the destination has the same name, it is left to the conflict UI, and on Cancel the API is not
+/// sent. Skip does nothing and succeeds (it is not included among the items sent).
 #[test]
 fn move_rejects_existing_name_at_destination() {
     let m = mega();
@@ -1095,7 +1142,8 @@ fn move_rejects_existing_name_at_destination() {
     assert!(outcome.dests.is_empty());
 }
 
-/// 上書きは「先に着地させ、そのあと古い宛先をごみ箱へ移す」順。フォルダーが絡めば未対応。
+/// An overwrite goes in the order "land first, then move the old destination to the trash". If a
+/// folder is involved, it is unsupported.
 #[test]
 fn move_overwrite_lands_first_then_trashes_the_old_destination() {
     let m = mega();
@@ -1123,7 +1171,7 @@ fn move_overwrite_lands_first_then_trashes_the_old_destination() {
     assert_eq!(after[0].path, PathBuf::from("/DIRB0002/FILE0002"));
 }
 
-/// 「両方残す」は空き名を選ぶ。`m` のあとに `a` で名前を付ける。
+/// "Keep both" chooses a free name. The name is set with `a` after `m`.
 #[test]
 fn move_keep_both_picks_a_free_name() {
     let m = mega();
@@ -1158,7 +1206,10 @@ fn move_updates_tree() {
         (moves[0]["n"].as_str(), moves[0]["t"].as_str()),
         (Some(FILE_A), Some(DOCS_A))
     );
-    assert!(m.sent("a").is_empty(), "名前が同じなら属性は送らない");
+    assert!(
+        m.sent("a").is_empty(),
+        "if the name is the same, no attributes are sent"
+    );
     assert_eq!(names(&list(&fs, "/")), ["docs", "docs"]);
     assert!(names(&list(&fs, "/DIRA0001")).contains(&"a.txt".to_string()));
     assert!(fs.exists(Path::new("/DIRA0001/FILE0001")));
@@ -1166,7 +1217,8 @@ fn move_updates_tree() {
     m.assert_fetches();
 }
 
-/// 宛先で名乗る名前（集中移動）が違えば、移動のあとに改名する。同じ親の中なら `m` は送らず改名だけ。
+/// If the name claimed at the destination (a gathering move) differs, it renames after the move.
+/// Within the same parent, `m` is not sent and only the rename is done.
 #[test]
 fn move_with_a_different_destination_name_renames() {
     let m = mega();
@@ -1195,12 +1247,18 @@ fn move_with_a_different_destination_name_renames() {
         Some(&[Some("z.txt".to_string())]),
     );
     same_parent.unwrap();
-    assert_eq!(m.sent("m").len(), 1, "同じ親なら m は増えない");
+    assert_eq!(
+        m.sent("m").len(),
+        1,
+        "within the same parent, m does not increase"
+    );
     assert_eq!(m.sent("a").len(), 2);
 }
 
-/// 移動は実宛先を `/<宛先の連鎖>/<元のハンドル>` で返す（#2755）。`m` はハンドルを変えないので、
-/// タグの追従はこの連鎖で宛先キーを組む。空を返すと宛先キーが決まらず、タグが旧キーに残る。
+/// A move returns the actual destination as `/<destination's chain>/<original handle>` (#2755). `m`
+/// does not change the handle, so the tag following builds the destination key from this chain. If
+/// it returned empty, the destination key could not be decided and the tag would remain at the old
+/// key.
 #[test]
 fn move_reports_the_landing_as_the_destination_chain_with_the_same_handle() {
     let m = mega();
@@ -1221,16 +1279,17 @@ fn move_reports_the_landing_as_the_destination_chain_with_the_same_handle() {
             overwrote: false,
         }]
     );
-    // 報告した実宛先がそのまま引ける（合成した名前のパスではない）。
+    // The actual destination reported can be looked up as is (it is not a path built from a name).
     assert_eq!(
         fs.get_item(Path::new("/DIRB0002/SUBC0003")).unwrap().name,
         "sub"
     );
 }
 
-/// 宛先の最後の区間が**名前で**解けた場合も、実宛先はツリー上のハンドルの連鎖で返す。8 文字の
-/// 名前（`Document`）はハンドルと形が同じなので、呼び出し側の綴りを写すと実在しない連鎖
-/// （`/DIRB0002/Document/FILE0001`）をタグの追従が本物と取り違える。
+/// Even when the last segment of the destination resolved **by name**, the actual destination is
+/// returned as the chain of handles in the tree. An 8-character name (`Document`) has the same shape
+/// as a handle, so copying the caller's spelling would make the tag following mistake a chain that
+/// does not exist (`/DIRB0002/Document/FILE0001`) for a real one.
 #[test]
 fn move_reports_the_tree_chain_even_if_the_destination_was_named() {
     let mut nodes = tree_nodes();
@@ -1252,7 +1311,8 @@ fn move_reports_the_tree_chain_even_if_the_destination_was_named() {
     );
 }
 
-/// 非 partial 版（`move_items`）も同じ実宛先を返す。片方だけ空だと、呼ぶ経路で追従が割れる。
+/// The non-partial version (`move_items`) also returns the same actual destination. If only one were
+/// empty, the following would split depending on the route called.
 #[test]
 fn move_items_returns_the_same_landing_as_the_partial_version() {
     let m = mega();
@@ -1281,7 +1341,8 @@ fn move_items_returns_the_same_landing_as_the_partial_version() {
     );
 }
 
-/// 上書きした移動は `overwrote` を立てる（ジョブ層が上書きとして扱い、記録を可逆にしない）。
+/// A move that overwrote sets `overwrote` (the job layer treats it as an overwrite and does not make
+/// the record reversible).
 #[test]
 fn move_overwrite_reports_overwrote() {
     let m = mega();
@@ -1299,7 +1360,8 @@ fn move_overwrite_reports_overwrote() {
     assert!(outcome.dests[0].overwrote);
 }
 
-/// 同じ親の中の移動（改名だけ）は連鎖が変わらない。実宛先は出所と同じパスになる。
+/// A move within the same parent (a rename only) does not change the chain. The actual destination
+/// is the same path as the source.
 #[test]
 fn move_into_the_same_parent_reports_an_unchanged_chain() {
     let m = mega();
@@ -1316,13 +1378,14 @@ fn move_into_the_same_parent_reports_an_unchanged_chain() {
     assert_eq!(outcome.dests[0].dest, PathBuf::from("/DIRA0001/FILE0002"));
 }
 
-/// 着地のあとの改名が失敗しても、着地した項目は実績に載る。項目はもう宛先に在り、落とすと
-/// タグが移動前のキーに取り残される。
+/// Even if the rename after landing fails, the item that landed is included in the results. The item
+/// is already at the destination, and if it were dropped the tag would be left behind at the
+/// pre-move key.
 #[test]
 fn move_reports_the_landing_even_if_the_rename_after_it_fails() {
     let m = Mega::new(&tree_nodes(), |command, url| {
         match command["a"].as_str()? {
-            // EACCESS。再試行の対象にならない失敗。
+            // EACCESS. A failure that is not a target of retry.
             "a" => Some("[-11]".to_string()),
             _ => standard(command, url),
         }
@@ -1335,7 +1398,7 @@ fn move_reports_the_landing_even_if_the_rename_after_it_fails() {
         "/DIRA0001",
         Some(&[Some("moved.txt".to_string())]),
     );
-    assert!(result.is_err(), "改名の失敗は報せる");
+    assert!(result.is_err(), "a rename failure is reported");
     assert_eq!(m.sent("m").len(), 1);
     assert_eq!(
         outcome.dests,
@@ -1347,9 +1410,10 @@ fn move_reports_the_landing_even_if_the_rename_after_it_fails() {
     );
 }
 
-// ─── コピー ──────────────────────────────────────────────────────────
+// ─── Copy ────────────────────────────────────────────────────────────
 
-/// ファイルのサーバー側コピーは、**同じノード鍵**をマスター鍵で包み直し、属性を同じ鍵で暗号化し直す。
+/// A server-side copy of a file re-wraps **the same node key** with the master key and re-encrypts
+/// the attributes with the same key.
 #[test]
 fn copy_file_server_side_rewraps_key() {
     let m = Mega::with_fetch_count(&tree_nodes(), Some(1), standard);
@@ -1369,19 +1433,19 @@ fn copy_file_server_side_rewraps_key() {
     assert_eq!(nodes.len(), 1);
     assert_eq!(nodes[0]["h"], FILE_A);
     assert_eq!(nodes[0]["t"], 0);
-    assert!(nodes[0].get("p").is_none(), "トップに p は付けない");
+    assert!(nodes[0].get("p").is_none(), "no p is attached to the top");
     let wrapped = unwrap_key(nodes[0]["k"].as_str().unwrap());
     assert_eq!(
         wrapped,
         file_packed(FILE_A).to_vec(),
-        "元のノード鍵 32 バイトのまま"
+        "still the original 32-byte node key"
     );
     let key = unpack_file_key(&file_packed(FILE_A)).aes_key;
     let attributes = decrypt_at(nodes[0]["a"].as_str().unwrap(), &key);
     assert_eq!(attributes["n"], "a.txt");
-    assert_eq!(attributes["lbl"], 2, "属性は引き継ぐ");
+    assert_eq!(attributes["lbl"], 2, "the attributes are inherited");
 
-    // コピーは取り直しなしで宛先に現れ、出所は残る。
+    // The copy appears at the destination without a re-fetch, and the source remains.
     let copied = list(&fs, "/DIRA0001");
     assert!(
         copied
@@ -1392,8 +1456,9 @@ fn copy_file_server_side_rewraps_key() {
     m.assert_fetches();
 }
 
-/// フォルダーは配下も含めて 1 回の `p` に並べる。親が子より先で、配下の要素は元の親のハンドルを `p` に持つ。
-/// フォルダーは新しい乱数の鍵（元の鍵を使い回さない）。
+/// A folder is lined up in a single `p` together with everything beneath it. A parent comes before
+/// its children, and the elements beneath hold the original parent's handle in `p`. A folder gets a
+/// new random key (the original key is not reused).
 #[test]
 fn copy_folder_sends_children_in_one_p() {
     let m = mega();
@@ -1402,22 +1467,25 @@ fn copy_folder_sends_children_in_one_p() {
     result.unwrap();
 
     let puts = m.sent("p");
-    assert_eq!(puts.len(), 1, "p は 1 回だけ");
+    assert_eq!(puts.len(), 1, "p only once");
     assert_eq!(puts[0]["t"], DOCS_B);
     let nodes = puts[0]["n"].as_array().unwrap();
     assert_eq!(nodes.len(), 3);
     assert_eq!(nodes[0]["h"], DOCS_A);
     assert!(nodes[0].get("p").is_none());
     for child in &nodes[1..] {
-        assert_eq!(child["p"], DOCS_A, "配下は元の親のハンドルを持つ");
+        assert_eq!(
+            child["p"], DOCS_A,
+            "the elements beneath hold the original parent's handle"
+        );
     }
     let by_handle = |h: &str| nodes.iter().find(|n| n["h"] == h).unwrap();
 
-    // フォルダーは新しい鍵で、属性もその鍵で暗号化されている。
+    // The folder has a new key, and the attributes are also encrypted with that key.
     let top_key: [u8; 16] = unwrap_key(by_handle(DOCS_A)["k"].as_str().unwrap())
         .try_into()
         .unwrap();
-    assert_ne!(top_key, folder_key(DOCS_A), "鍵は使い回さない");
+    assert_ne!(top_key, folder_key(DOCS_A), "the key is not reused");
     assert_eq!(
         decrypt_at(by_handle(DOCS_A)["a"].as_str().unwrap(), &top_key)["n"],
         "docs"
@@ -1429,14 +1497,14 @@ fn copy_folder_sends_children_in_one_p() {
         decrypt_at(by_handle(SUB)["a"].as_str().unwrap(), &sub_key)["n"],
         "sub"
     );
-    // ファイルは元のノード鍵のまま。
+    // The file keeps the original node key.
     assert_eq!(by_handle(FILE_B)["t"], 0);
     assert_eq!(
         unwrap_key(by_handle(FILE_B)["k"].as_str().unwrap()),
         file_packed(FILE_B).to_vec()
     );
 
-    // 応答の新ノードの階層がツリーに現れる。
+    // The hierarchy of the new nodes in the response appears in the tree.
     let top = list(&fs, "/DIRB0002")
         .into_iter()
         .find(|i| i.name == "docs")
@@ -1471,7 +1539,8 @@ fn copy_into_own_descendant_is_rejected() {
     assert!(m.sent("p").is_empty());
 }
 
-/// コピーの競合: 「両方残す」は空き名で、上書きは先に着地させてから古い宛先をごみ箱へ。
+/// Copy conflicts: "keep both" uses a free name, and an overwrite lands first and then sends the old
+/// destination to the trash.
 #[test]
 fn copy_conflict_resolutions() {
     let m = mega();
@@ -1510,7 +1579,8 @@ fn copy_conflict_resolutions() {
     );
     assert_eq!(names(&list(&fs, "/DIRB0002")), ["b.txt"]);
 
-    // フォルダーが絡む上書きは未対応（既存の中身ごと消すことになる）。
+    // An overwrite involving a folder is unsupported (it would delete the existing contents along
+    // with it).
     let (_, folder) = copy_with(
         &fs,
         OverwriteChoice::Overwrite,
@@ -1541,7 +1611,7 @@ fn duplicate_item_copies_under_a_new_name() {
         "copy.txt"
     );
 
-    // 同名があれば何も作らない。配下へは複製できない。
+    // If the same name exists, nothing is created. It cannot be duplicated into its own subtree.
     let (none, exists) = writable(&fs).duplicate_item(
         Path::new("/FILE0001"),
         Path::new("/DIRA0001"),
@@ -1561,9 +1631,10 @@ fn duplicate_item_copies_under_a_new_name() {
     assert_eq!(m.sent("p").len(), 1);
 }
 
-// ─── 既存の解決・書き込み ─────────────────────────────────────────────
+// ─── Resolving existing items and writing ────────────────────────────
 
-/// 同名が複数あるときは先頭。無ければ `None`（宛先フォルダーが無いときも）。
+/// When several have the same name, the first. `None` if none (also when the destination folder does
+/// not exist).
 #[test]
 fn resolve_existing_returns_first_match_or_none() {
     let m = mega();
@@ -1580,7 +1651,7 @@ fn resolve_existing_returns_first_match_or_none() {
     assert_eq!(
         w.resolve_existing(Path::new("/"), "Docs").unwrap(),
         None,
-        "大小は区別する"
+        "case is distinguished"
     );
     assert_eq!(w.resolve_existing(Path::new("/"), "nope").unwrap(), None);
     assert_eq!(
@@ -1597,7 +1668,8 @@ fn mock_chunk(m: &mut Mega, offset: u64) -> mockito::Mock {
         .create()
 }
 
-/// 親の連鎖 + 新しい名前は新規作成。`flush` で初めて `p` が送られ、`ov` は付かない。
+/// The parent's chain + a new name is a new creation. `p` is sent only at `flush`, and `ov` is not
+/// attached.
 #[test]
 fn open_write_new_name_creates_under_parent() {
     let mut m = Mega::with_fetch_count(&tree_nodes(), Some(1), standard);
@@ -1609,7 +1681,7 @@ fn open_write_new_name_creates_under_parent() {
         .open_write(Path::new("/DIRA0001/new.bin"), Some(5), None, None)
         .unwrap();
     writer.write_all(b"hello").unwrap();
-    assert!(m.sent("p").is_empty(), "flush の前は何も作らない");
+    assert!(m.sent("p").is_empty(), "nothing is created before flush");
     writer.flush().unwrap();
     chunk.assert();
 
@@ -1632,8 +1704,9 @@ fn open_write_new_name_creates_under_parent() {
     m.assert_fetches();
 }
 
-/// 既存ファイルのハンドルを指すと上書き: `ov` に旧ハンドルが載り、親と名前は旧ノードのまま。完了後は
-/// 旧ノードがツリーから消え、新ノードが現れる。フォルダーは書けない。
+/// Pointing at the handle of an existing file is an overwrite: the old handle goes in `ov`, and the
+/// parent and name stay those of the old node. After completion the old node disappears from the
+/// tree and the new node appears. A folder cannot be written.
 #[test]
 fn open_write_existing_handle_overwrites_with_ov() {
     let mut m = Mega::with_fetch_count(&tree_nodes(), Some(1), standard);
@@ -1661,7 +1734,8 @@ fn open_write_existing_handle_overwrites_with_ov() {
         "a.txt"
     );
 
-    // 旧ノードは一覧から消えるが、旧ハンドルのパスは後継（新ノード）を指す。
+    // The old node disappears from the listing, but a path with the old handle points at the
+    // successor (the new node).
     assert_eq!(
         fs.get_item(Path::new("/FILE0001")).unwrap().path,
         PathBuf::from(format!("/{NEW0}"))
@@ -1677,8 +1751,9 @@ fn open_write_existing_handle_overwrites_with_ov() {
     ));
 }
 
-/// ジョブ層は新規ファイルの宛先を `親の連鎖/名前` で合成し、書き込み後も同じパスを検証・Undo に
-/// 使う（PR#2754 レビュー P2）。`flush` の後、そのパスが新ノードを指す。
+/// The job layer composes the destination of a new file as `the parent's chain/name`, and uses the
+/// same path after the write for verification and Undo (PR#2754 review P2). After `flush`, that path
+/// points at the new node.
 #[test]
 fn copy_target_path_resolves_after_upload() {
     let mut m = Mega::with_fetch_count(&tree_nodes(), Some(1), standard);
@@ -1687,7 +1762,7 @@ fn copy_target_path_resolves_after_upload() {
     list(&fs, "/DIRA0001");
 
     let target = Path::new("/DIRA0001/a.txt");
-    assert!(!fs.exists(target), "書き込み前は無い");
+    assert!(!fs.exists(target), "it does not exist before the write");
     let mut writer = writable(&fs)
         .open_write(target, Some(5), None, None)
         .unwrap();
@@ -1702,12 +1777,13 @@ fn copy_target_path_resolves_after_upload() {
     m.assert_fetches();
 }
 
-/// 上書き（`ov`）で旧ハンドルは消えるが、書き込み前のパスは新ノードを指し続ける。同じ旧パスへ
-/// もう一度書くと、別名の新規作成でなく新ノードへの上書き（`ov` が新ハンドル）になる
-/// （リモート編集の 2 回目以降の書き戻し）。
+/// An overwrite (`ov`) makes the old handle disappear, but the path from before the write keeps
+/// pointing at the new node. Writing once more to the same old path becomes an overwrite onto the new
+/// node (`ov` is the new handle), not a new creation under another name (the second and later
+/// write-backs of a remote edit).
 #[test]
 fn overwrite_then_old_path_points_to_the_new_node() {
-    // 実サーバーは上書きのたびに新しいハンドルを振る（2 回目は NEW00001）。
+    // The real server assigns a new handle on every overwrite (NEW00001 the second time).
     let calls = std::sync::atomic::AtomicUsize::new(0);
     let mut m = Mega::with_fetch_count(&tree_nodes(), Some(1), move |command, url| {
         let body = standard(command, url)?;
@@ -1735,20 +1811,26 @@ fn overwrite_then_old_path_points_to_the_new_node() {
 
     let item = fs.get_item(old).unwrap();
     assert_eq!(item.name, "a.txt");
-    assert_eq!(item.path, PathBuf::from("/NEW00001"), "連鎖を辿って最新");
+    assert_eq!(
+        item.path,
+        PathBuf::from("/NEW00001"),
+        "follow the chain to the latest"
+    );
 
     let puts = m.sent("p");
     assert_eq!(puts.len(), 2);
     assert_eq!(puts[0]["n"][0]["ov"], FILE_A);
     assert_eq!(
         puts[1]["n"][0]["ov"], NEW0,
-        "2 回目は新ハンドルへの上書き（新規作成ではない）"
+        "the second time is an overwrite onto the new handle (not a new creation)"
     );
 }
 
-/// 上書きのエコー（実測の形: 旧ノードの `d`（m:1）と、新ノード＋旧ノードを新ノードの子にした版
-/// `f2` の `t`）を `sc` で取り込んでも、書き込み前のパス（旧ハンドル）は新ノードを指し続ける。
-/// 版の旧ノードは親が新ファイルなので、旧ハンドルの直接一致（親の子であること）に当たらない。
+/// Even when the echo of an overwrite (the measured shape: the `d` (m:1) of the old node, and the `t`
+/// of `f2`, the version that made the new node plus the old node a child of the new node) is taken in
+/// through `sc`, the path from before the write (the old handle) keeps pointing at the new node. The
+/// old node of the version has the new file as its parent, so it does not hit the direct match of
+/// the old handle (being a child of the parent).
 #[test]
 fn overwrite_echo_keeps_the_old_path_resolvable() {
     let mut m = Mega::with_fetch_count(&tree_nodes(), Some(1), standard);
@@ -1776,18 +1858,19 @@ fn overwrite_echo_keeps_the_old_path_resolvable() {
     assert_eq!(
         names(&list(&fs, "/")),
         ["docs", "docs", "a.txt"],
-        "版は並ばない"
+        "versions do not line up"
     );
-    // 書き込みの途中のアクセスも間隔 0 で引くので、エコーを取り込んだ後の 2 回だけを見る。
+    // An access in the middle of the write also pulls at interval 0, so look only at the two times
+    // after the echo was taken in.
     let queries = m.sc_queries();
     assert_eq!(queries[queries.len() - 2..], ["sn-1", "sn-2"]);
     m.assert_fetches();
 }
 
-/// 後継の表は退避路（`sc` の `-6`）のツリー取り直しで失われない。
+/// The successor table is not lost on a tree re-fetch via the fallback route (`-6` of `sc`).
 #[test]
 fn successors_survive_tree_refetch() {
-    // サーバーの `f` は上書き後の状態（旧ノードが無く、新ノードがある）を返す。
+    // The server's `f` returns the state after the overwrite (no old node, with the new node).
     let mut after = tree_nodes();
     after.retain(|n| n["h"] != FILE_A);
     after.push(file(NEW0, ROOT, "a.txt", 1));
@@ -1795,7 +1878,7 @@ fn successors_survive_tree_refetch() {
     let chunk = mock_chunk(&mut m, 0);
     let mut fs = fs_of(&m);
     list(&fs, "/");
-    // 上書き前の状態に戻す（旧ノードを手で足す）。
+    // Return to the state before the overwrite (add the old node by hand).
     let before = file(FILE_A, ROOT, "a.txt", 5);
     let session = fs.session().unwrap();
     lock(&fs.tree)
@@ -1810,19 +1893,21 @@ fn successors_survive_tree_refetch() {
     chunk.assert();
     assert_eq!(m.sent("p")[0]["n"][0]["ov"], FILE_A);
 
-    // `sn` が古すぎる: 次のアクセスで `f` を取り直す（新しいツリーは後継を知らない）。
+    // `sn` is too old: the next access fetches `f` again (the new tree does not know the
+    // successors).
     fs.poll_interval = Duration::ZERO;
     m.push_sc("-6");
     let fetches_before = m.sent("f").len();
     let item = fs.get_item(old).unwrap();
-    assert!(m.sent("f").len() > fetches_before, "取り直しが起きた");
+    assert!(m.sent("f").len() > fetches_before, "a re-fetch happened");
     assert_eq!(item.name, "a.txt");
     assert_eq!(item.path, PathBuf::from(format!("/{NEW0}")));
 }
 
-// ─── 読み取り ────────────────────────────────────────────────────────
+// ─── Reading ─────────────────────────────────────────────────────────
 
-/// 暗号化したファイルをダウンロードして平文で読む（全体読みで MAC を照合）。範囲読みは先頭だけ。
+/// Downloads an encrypted file and reads it as plaintext (a whole read checks the MAC). A range read
+/// is only the beginning.
 #[test]
 fn open_read_returns_plaintext() {
     let data = b"hello".to_vec();
@@ -1866,17 +1951,19 @@ fn open_read_returns_plaintext() {
     assert_eq!(head, b"he");
     ranged.assert();
 
-    // フォルダーは読めない。
+    // A folder cannot be read.
     assert!(matches!(
         fs.open_read(Path::new("/DIRA0001")),
         Err(AppError::InvalidPath(_))
     ));
 }
 
-// ─── 着地の同一性（#2763）──────────────────────────────────────────
+// ─── Identity of what landed (#2763) ─────────────────────────────────
 
-/// 新規の書き込みは、渡した合成パス（`親の連鎖/名前`）から新ノードの連鎖を返す。引き取ったら外す。
-/// 落ちる条件: 書き込みが作ったハンドルを返さない（合成パスや `None` を返す）／2 度目も返す。
+/// A new write returns the chain of the new node from the composed path passed (`the parent's
+/// chain/name`). It is removed once picked up.
+/// Fails when: the handle the write created is not returned (a composed path or `None` is returned)
+/// / it is returned a second time too.
 #[test]
 fn landed_identity_of_a_new_write_is_the_new_handle_chain() {
     let mut m = Mega::with_fetch_count(&tree_nodes(), Some(1), standard);
@@ -1902,8 +1989,9 @@ fn landed_identity_of_a_new_write_is_the_new_handle_chain() {
     m.assert_fetches();
 }
 
-/// 上書き（`ov`）は新ハンドルになるので、旧ハンドルのパスから新ノードの連鎖を返す。
-/// 落ちる条件: 上書き前のハンドルのまま返す。
+/// An overwrite (`ov`) gets a new handle, so it returns the chain of the new node from the path with
+/// the old handle.
+/// Fails when: it returns the handle from before the overwrite as is.
 #[test]
 fn landed_identity_of_an_overwrite_is_the_successor() {
     let mut m = Mega::with_fetch_count(&tree_nodes(), Some(1), standard);
@@ -1926,9 +2014,10 @@ fn landed_identity_of_an_overwrite_is_the_successor() {
     );
 }
 
-/// このスレッドで書いていないパスは引かない。名前（既存の `b.txt`・ハンドル形の名前）でも、
-/// 実在するハンドルの連鎖でも `None`。
-/// 落ちる条件: 書き込みの記録が無いのに名前やツリーで既存ノードへ解く。
+/// A path not written on this thread is not looked up. `None` even for a name (an existing `b.txt`,
+/// a handle-shaped name) or a chain of handles that really exists.
+/// Fails when: it resolves to an existing node by name or by the tree though there is no record of a
+/// write.
 #[test]
 fn landed_identity_without_a_write_is_none() {
     let m = Mega::with_fetch_count(&tree_nodes(), Some(1), standard);
@@ -1945,9 +2034,11 @@ fn landed_identity_without_a_write_is_none() {
     m.assert_fetches();
 }
 
-/// 別のスレッドが同じパスへ書き始めても、このスレッドの書き込みの着地は取り違えない
-/// （セルフレビュー medium）。別レーンのジョブ・リモート編集の書き戻しが同じパスへ並ぶ。
-/// 落ちる条件: 受け皿をパスだけで持ち、後から始まった書き込みが先の書き込みの受け皿を差し替える。
+/// Even if another thread starts writing to the same path, the landing of this thread's write is not
+/// mixed up (self-review medium). Jobs in different lanes and a remote edit's write-back line up on
+/// the same path.
+/// Fails when: the catcher is held by the path alone, and a write that starts later replaces the
+/// catcher of the earlier write.
 #[test]
 fn landed_identity_is_not_taken_over_by_a_write_on_another_thread() {
     let mut m = Mega::with_fetch_count(&tree_nodes(), Some(1), standard);
@@ -1964,7 +2055,7 @@ fn landed_identity_is_not_taken_over_by_a_write_on_another_thread() {
     drop(writer);
     chunk.assert();
 
-    // 別のスレッドが同じパスへの書き込みを開く（書き終えない）。
+    // Another thread opens a write to the same path (it does not finish writing).
     let other = std::thread::scope(|s| {
         s.spawn(|| {
             writable(&fs)
@@ -1979,12 +2070,13 @@ fn landed_identity_is_not_taken_over_by_a_write_on_another_thread() {
         writable(&fs).landed_identity(written),
         Some(PathBuf::from(format!("/{DOCS_A}/{NEW0}")))
     );
-    // 書き終えていない書き込みを落とすと送信を試みるので、送らずに捨てる。
+    // Dropping a write that has not finished tries to send, so discard it without sending.
     std::mem::forget(other);
 }
 
-/// このスレッドの直前の書き込みが別のパスなら、前の書き込みの着地は引かない（1 スレッド 1 件）。
-/// 落ちる条件: 古い書き込みの受け皿が残り、パスだけで引ける。
+/// If this thread's previous write was to a different path, the landing of the earlier write is not
+/// looked up (one per thread).
+/// Fails when: the catcher of the old write remains and can be looked up by the path alone.
 #[test]
 fn landed_identity_keeps_only_the_latest_write_of_the_thread() {
     let mut m = Mega::with_fetch_count(&tree_nodes(), Some(1), standard);

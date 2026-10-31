@@ -1,27 +1,30 @@
-//! MEGA の API 負数コード・HTTP ステータス・reqwest エラーを [`AppError`] へ写像する（#2536）。
+//! Maps the negative API codes of MEGA, HTTP statuses and reqwest errors to [`AppError`] (#2536).
 //!
-//! MEGA の `cs` は失敗でも HTTP 200 を返し、本文の負数（`-9` など）が成否を伝える。要求全体の
-//! エラーは本文が負数 1 つ、コマンド単位のエラーは応答配列の要素が負数になる。コードの意味は
-//! SDK の `include/mega/types.h`（`ErrorCodes`）による。
+//! MEGA's `cs` returns HTTP 200 even on failure, and a negative number in the body (such as `-9`)
+//! tells success or failure. For an error of the whole request the body is a single negative
+//! number; for an error of an individual command, an element of the response array is a negative
+//! number. The meaning of the codes follows the SDK's `include/mega/types.h` (`ErrorCodes`).
 //!
-//! 写像の方針（種別は**コードで決める**。文言はサーバーの版で変わりうるため載せない）:
+//! The mapping policy (the kind is **decided by the code**; the wording can change with the server's
+//! version, so it is not carried):
 //!
-//! | コード | 意味 | 写像 |
+//! | Code | Meaning | Mapping |
 //! | --- | --- | --- |
-//! | -6 | ETOOMANY | `sc` では「`sn` が古すぎる」＝`f` から取り直す（`ActionFetch::Resync`。#2757）。それ以外は `MegaError` |
+//! | -6 | ETOOMANY | In `sc`, "`sn` is too old" = fetch again from `f` (`ActionFetch::Resync`; #2757). Otherwise `MegaError` |
 //! | -9 | ENOENT | `PathNotFound` |
 //! | -11 | EACCESS | `PermissionDenied` |
 //! | -12 | EEXIST | `AlreadyExists` |
-//! | -15 | ESID | `Unauthorized`（再ログインが要る） |
-//! | -17 / -24 / -29 | 容量・転送クォータ | `MegaError`（クォータの種別を文言で区別） |
-//! | -14 | EKEY（暗号の不整合） | `MegaError` |
+//! | -15 | ESID | `Unauthorized` (a new sign-in is needed) |
+//! | -17 / -24 / -29 | Capacity and transfer quotas | `MegaError` (the kind of quota is distinguished by the wording) |
+//! | -14 | EKEY (cryptographic inconsistency) | `MegaError` |
 //! | -16 | EBLOCKED | `MegaError` |
-//! | その他 | — | `MegaError("<コード名>")` |
+//! | Others | — | `MegaError("<code name>")` |
 
 use crate::domain::error::AppError;
 use reqwest::StatusCode;
 
-/// MEGA の API が返した負数コード 1 つ。コマンド単位の失敗を呼び出し側が判別するための型。
+/// A single negative code returned by MEGA's API. A type for the caller to tell a failure of an
+/// individual command apart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MegaApiError(pub i64);
 
@@ -46,18 +49,19 @@ impl MegaApiError {
         self.0 == code
     }
 
-    /// SDK の `ErrorCodes` の名前（未知のコードは `API_E?`）。
+    /// The name in the SDK's `ErrorCodes` (an unknown code gives `API_E?`).
     pub fn name(self) -> &'static str {
         code_name(self.0)
     }
 
-    /// [`AppError`] へ写像する。`context` は「どの操作か」を示す短い文字列（例: `"f"`）。
+    /// Maps it to [`AppError`]. `context` is a short string saying "which operation" (for example
+    /// `"f"`).
     pub fn into_app_error(self, context: &str) -> AppError {
         map_api_error(self.0, context)
     }
 }
 
-/// コード名（SDK の `API_E*`）。
+/// The code name (the SDK's `API_E*`).
 pub fn code_name(code: i64) -> &'static str {
     match code {
         0 => "API_OK",
@@ -95,7 +99,7 @@ pub fn code_name(code: i64) -> &'static str {
     }
 }
 
-/// API の負数コードを [`AppError`] へ写像する。
+/// Maps a negative API code to [`AppError`].
 pub fn map_api_error(code: i64, context: &str) -> AppError {
     let message = format!("{context}: {} ({code})", code_name(code));
     match code {
@@ -114,8 +118,9 @@ pub fn map_api_error(code: i64, context: &str) -> AppError {
     }
 }
 
-/// 転送クォータ超過（`g` の `e: -17` + `tl`、データ転送の HTTP 509 + `X-MEGA-Time-Left`）。
-/// `time_left_secs` が分かれば文言に含める（待てば解ける性質のため）。
+/// The transfer quota is exceeded (`e: -17` + `tl` of `g`, HTTP 509 + `X-MEGA-Time-Left` of a data
+/// transfer). If `time_left_secs` is known it goes into the wording (because the condition clears
+/// if one waits).
 pub fn transfer_quota_error(context: &str, time_left_secs: Option<u64>) -> AppError {
     match time_left_secs {
         Some(secs) => AppError::MegaError(format!(
@@ -125,10 +130,10 @@ pub fn transfer_quota_error(context: &str, time_left_secs: Option<u64>) -> AppEr
     }
 }
 
-/// データ転送（ダウンロード／アップロード）の HTTP 失敗ステータスを写像する。
+/// Maps the HTTP failure status of a data transfer (download / upload).
 ///
-/// 509 は転送クォータ超過（`time_left_secs` は `X-MEGA-Time-Left`）。404/410 はリンク失効として
-/// `PathNotFound`、403 は `PermissionDenied`、それ以外は `MegaError`。
+/// 509 is the transfer quota being exceeded (`time_left_secs` is `X-MEGA-Time-Left`). 404/410 are
+/// `PathNotFound` as an expired link, 403 is `PermissionDenied`, and anything else is `MegaError`.
 pub fn map_http_status(status: StatusCode, time_left_secs: Option<u64>, context: &str) -> AppError {
     let message = format!("{context}: HTTP {status}");
     match status.as_u16() {
@@ -139,11 +144,11 @@ pub fn map_http_status(status: StatusCode, time_left_secs: Option<u64>, context:
     }
 }
 
-/// reqwest のエラーを [`AppError`] へ写像する。
+/// Maps a reqwest error to [`AppError`].
 ///
-/// 接続断・タイムアウトは [`AppError::Io`] の切断系 [`std::io::ErrorKind`] を保って返す
-/// （Seafile / S3 / WebDAV と同じ方針）。**URL にセッション ID やアップロードトークンが載るので
-/// `without_url` で落とす**。
+/// A dropped connection or a timeout is returned keeping the disconnection-type
+/// [`std::io::ErrorKind`] of [`AppError::Io`] (the same policy as Seafile / S3 / WebDAV). **The URL
+/// carries the session ID and the upload token, so it is dropped with `without_url`**.
 pub fn map_reqwest_error(error: reqwest::Error, context: &str) -> AppError {
     use std::io::ErrorKind;
     let error = error.without_url();

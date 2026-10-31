@@ -1,28 +1,29 @@
-//! [`sigv4`](super) の単体テスト。
+//! Unit tests of [`sigv4`](super).
 //!
-//! 期待値は **AWS 公式の Signature Version 4 テストスイート**（`aws-sig-v4-test-suite`。
-//! botocore が `tests/unit/auth/aws4_testsuite/` に取り込んでいるもの）から取った実ファイルの
-//! 値をそのまま置いている。自前実装の署名を自分で計算した値と突き合わせても循環参照に
-//! なるため、外部の固定ベクターを唯一の根拠にする。
+//! The expected values are the values of the actual files taken as they are from **AWS's official
+//! Signature Version 4 test suite** (`aws-sig-v4-test-suite`, which botocore has imported into
+//! `tests/unit/auth/aws4_testsuite/`). Checking the in-house implementation's signature against
+//! values computed by ourselves would be circular, so external fixed vectors are the only
+//! grounds.
 //!
-//! スイート共通の入力:
+//! The input common to the suite:
 //!
-//! - アクセスキー `AKIDEXAMPLE`
-//! - シークレット `wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY`
-//! - リージョン `us-east-1` / サービス `service`（S3 ではなく汎用サービス名）
-//! - 時刻 `20150830T123600Z`
+//! - Access key `AKIDEXAMPLE`
+//! - Secret `wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY`
+//! - Region `us-east-1` / service `service` (a generic service name, not S3)
+//! - Time `20150830T123600Z`
 
 use super::*;
 
-/// スイート共通のアクセスキー ID。
+/// The access key ID common to the suite.
 const SUITE_ACCESS_KEY: &str = "AKIDEXAMPLE";
-/// スイート共通のシークレットアクセスキー。
+/// The secret access key common to the suite.
 const SUITE_SECRET_KEY: &str = "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY";
-/// スイート共通のリージョン。
+/// The region common to the suite.
 const SUITE_REGION: &str = "us-east-1";
-/// スイート共通のサービス名（S3 固有ではなく汎用の `service`）。
+/// The service name common to the suite (the generic `service`, not specific to S3).
 const SUITE_SERVICE: &str = "service";
-/// スイート共通のタイムスタンプ。
+/// The timestamp common to the suite.
 const SUITE_DATE: &str = "20150830T123600Z";
 
 fn suite_credentials() -> SigningCredentials {
@@ -40,7 +41,7 @@ fn pairs(items: &[(&str, &str)]) -> Vec<(String, String)> {
         .collect()
 }
 
-/// スイートのケースを 1 件流して `Authorization` を返す。
+/// Runs one case of the suite and returns the `Authorization`.
 fn sign_case(method: &str, path: &str, query: &[(&str, &str)], headers: &[(&str, &str)]) -> String {
     let query = pairs(query);
     let headers = pairs(headers);
@@ -54,9 +55,10 @@ fn sign_case(method: &str, path: &str, query: &[(&str, &str)], headers: &[(&str,
     sign(&req, &suite_credentials(), SUITE_SERVICE, SUITE_DATE).authorization
 }
 
-// ─── 公式テストベクター ──────────────────────────────────────────────────
+// ─── Official test vectors ───────────────────────────────────────────────
 
-/// `get-vanilla`: 最小のリクエスト。正規リクエスト・署名文字列・署名の 3 段すべてを照合する。
+/// `get-vanilla`: the minimal request. All three stages — the canonical request, the string to
+/// sign and the signature — are checked.
 #[test]
 fn test_suite_get_vanilla() {
     let query: Vec<(String, String)> = Vec::new();
@@ -83,7 +85,7 @@ fn test_suite_get_vanilla() {
          \n\
          host;x-amz-date\n\
          e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-        "get-vanilla.creq と一致すること"
+        "must match get-vanilla.creq"
     );
     assert_eq!(signed_headers, "host;x-amz-date");
 
@@ -99,7 +101,7 @@ fn test_suite_get_vanilla() {
          20150830T123600Z\n\
          20150830/us-east-1/service/aws4_request\n\
          bb579772317eb040ac9ed261061d46c1f17a8133879d6129b6e1c25292927e63",
-        "get-vanilla.sts と一致すること"
+        "must match get-vanilla.sts"
     );
 
     assert_eq!(
@@ -107,11 +109,11 @@ fn test_suite_get_vanilla() {
         "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/service/aws4_request, \
          SignedHeaders=host;x-amz-date, \
          Signature=5fa00fa31553b73ebf1942676e86291e8372ff2a2260956d9b8aae1d763fbf31",
-        "get-vanilla.authz と一致すること"
+        "must match get-vanilla.authz"
     );
 }
 
-/// `get-unreserved`: 非予約文字（`-._~` と英数字）はエンコードしない。
+/// `get-unreserved`: unreserved characters (`-._~` and alphanumerics) are not encoded.
 #[test]
 fn test_suite_get_unreserved() {
     let authz = sign_case(
@@ -131,10 +133,10 @@ fn test_suite_get_unreserved() {
     );
 }
 
-/// `get-utf8`: 非 ASCII のパスは UTF-8 バイト列を大文字 16 進でパーセントエンコードする。
+/// `get-utf8`: a non-ASCII path is percent-encoded from its UTF-8 bytes in uppercase hexadecimal.
 #[test]
 fn test_suite_get_utf8() {
-    // U+1234（ETHIOPIC SYLLABLE SEE）。正規 URI は `/%E1%88%B4`。
+    // U+1234 (ETHIOPIC SYLLABLE SEE). The canonical URI is `/%E1%88%B4`.
     let path = "/\u{1234}";
     assert_eq!(canonical_uri(path), "/%E1%88%B4");
 
@@ -155,8 +157,8 @@ fn test_suite_get_utf8() {
     );
 }
 
-/// `get-header-value-trim`: ヘッダー値は前後をトリムし、**連続する空白を 1 個へ畳む**
-/// （引用符の内側も対象）。
+/// `get-header-value-trim`: a header value is trimmed at both ends and **consecutive spaces are
+/// collapsed into one** (including inside quotation marks).
 #[test]
 fn test_suite_get_header_value_trim() {
     let authz = sign_case(
@@ -178,10 +180,11 @@ fn test_suite_get_header_value_trim() {
     );
 }
 
-/// `get-vanilla-query-order-key-case`: クエリは**送信順ではなく名前順**で正規化する。
+/// `get-vanilla-query-order-key-case`: the query is normalized **in name order, not in sending
+/// order**.
 #[test]
 fn test_suite_query_is_sorted_by_name() {
-    // 送信順は Param2 → Param1。正規クエリは Param1 → Param2 でなければならない。
+    // The sending order is Param2 → Param1. The canonical query must be Param1 → Param2.
     let authz = sign_case(
         "GET",
         "/",
@@ -199,30 +202,31 @@ fn test_suite_query_is_sorted_by_name() {
     );
 }
 
-// ─── S3 固有の正規化（テストスイートには無い規則）───────────────────────
+// ─── Normalization specific to S3 (rules absent from the test suite) ─────
 
-/// S3 は URI パスを**正規化しない**。`.` / `..` を含むキーはそのまま署名対象になる
-/// （一般の SigV4 は畳み込むが、S3 のオブジェクトキーは `..` をそのまま含みうる）。
+/// S3 **does not normalize** the URI path. A key containing `.` / `..` is signed as it is (general
+/// SigV4 collapses them, but an S3 object key may contain `..` as it is).
 #[test]
 fn test_canonical_uri_does_not_normalize_dot_segments() {
     assert_eq!(canonical_uri("/bucket/a/../b"), "/bucket/a/../b");
     assert_eq!(canonical_uri("/bucket/./b"), "/bucket/./b");
 }
 
-/// パスのセグメント区切り `/` はエンコードせず、セグメント内の記号はエンコードする。
+/// The segment separator `/` of the path is not encoded, while symbols inside a segment are
+/// encoded.
 #[test]
 fn test_canonical_uri_encodes_segments_but_keeps_separators() {
     assert_eq!(
         canonical_uri("/my bucket/photo (1).jpg"),
         "/my%20bucket/photo%20%281%29.jpg"
     );
-    // `+` は非予約文字ではないためエンコードする（スペースへ化けさせない）。
+    // `+` is not an unreserved character, so it is encoded (so that it does not turn into a space).
     assert_eq!(canonical_uri("/a+b"), "/a%2Bb");
-    // 空パスはルート。
+    // An empty path is the root.
     assert_eq!(canonical_uri(""), "/");
 }
 
-/// クエリの値は `/` を含めてすべてエンコードする（パスと違い区切りではない）。
+/// Query values are encoded entirely, including `/` (unlike in the path, it is not a separator).
 #[test]
 fn test_canonical_query_encodes_slash_in_values() {
     let query = pairs(&[("prefix", "a/b c"), ("list-type", "2")]);
@@ -232,24 +236,26 @@ fn test_canonical_query_encodes_slash_in_values() {
     );
 }
 
-/// 値を持たないクエリ（`?uploads`）は `name=` の形になる。
+/// A query without a value (`?uploads`) takes the form `name=`.
 #[test]
 fn test_canonical_query_valueless_parameter() {
     let query = pairs(&[("uploads", "")]);
     assert_eq!(canonical_query_string(&query), "uploads=");
 }
 
-/// クエリが空なら正規クエリ文字列は空行になる。
+/// If the query is empty, the canonical query string becomes an empty line.
 #[test]
 fn test_canonical_query_empty() {
     assert_eq!(canonical_query_string(&[]), "");
 }
 
-/// 署名鍵は日付 → リージョン → サービス → `aws4_request` の 4 段。
-/// 段を 1 つでも取り違えると署名が変わることを、既知ベクターとの一致で担保する。
+/// The signing key has four stages: date → region → service → `aws4_request`.
+/// That the signature changes if even one stage is mixed up is guaranteed by the match with a
+/// known vector.
 #[test]
 fn test_signing_key_matches_known_vector() {
-    // get-vanilla の署名は、この署名鍵で署名文字列を HMAC した値。
+    // The signature of get-vanilla is the value of the HMAC of the string to sign with this
+    // signing key.
     let key = signing_key(SUITE_SECRET_KEY, "20150830", SUITE_REGION, SUITE_SERVICE);
     let sts = "AWS4-HMAC-SHA256\n\
                20150830T123600Z\n\
@@ -263,14 +269,14 @@ fn test_signing_key_matches_known_vector() {
     );
 }
 
-/// 空ボディのハッシュ定数が実際の SHA-256 と一致すること
-/// （定数を手で書き写しているため、ずれるとすべての GET が 403 になる）。
+/// The hash constant of an empty body matches the actual SHA-256 (the constant was copied by hand,
+/// and if it drifts every GET becomes a 403).
 #[test]
 fn test_empty_payload_hash_constant() {
     assert_eq!(payload_sha256(b""), EMPTY_PAYLOAD_SHA256);
 }
 
-/// ペイロードハッシュは本文を変えれば変わる（署名対象に本文が入っていること）。
+/// The payload hash changes if the body changes (the body is part of what is signed).
 #[test]
 fn test_payload_hash_covers_body() {
     assert_ne!(payload_sha256(b"hello"), payload_sha256(b"world"));
@@ -280,7 +286,7 @@ fn test_payload_hash_covers_body() {
     );
 }
 
-/// `x-amz-content-sha256` を変えると署名も変わる（ヘッダーが署名対象に入っていること）。
+/// Changing `x-amz-content-sha256` changes the signature (the header is part of what is signed).
 #[test]
 fn test_content_sha256_header_is_signed() {
     let signed_with_empty = sign_case(
@@ -306,7 +312,7 @@ fn test_content_sha256_header_is_signed() {
     assert_ne!(signed_with_empty, signed_with_unsigned);
 }
 
-/// ヘッダー名の大小は署名に影響しない（小文字化されるため）。
+/// The case of header names does not affect the signature (because they are lowercased).
 #[test]
 fn test_header_name_case_is_irrelevant() {
     let lower = sign_case(
@@ -330,7 +336,7 @@ fn test_header_name_case_is_irrelevant() {
     assert_eq!(lower, upper);
 }
 
-/// リージョンが違えば署名も違う（資格情報スコープに入っていること）。
+/// A different region gives a different signature (the region is part of the credential scope).
 #[test]
 fn test_region_changes_signature() {
     let query: Vec<(String, String)> = Vec::new();

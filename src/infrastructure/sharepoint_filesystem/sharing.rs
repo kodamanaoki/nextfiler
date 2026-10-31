@@ -1,8 +1,8 @@
-//! SharePoint 固有の site/drive 解決と共有リンク一覧。
+//! The SharePoint-specific site/drive resolution and sharing link listing.
 //!
-//! `GraphFileSystem<SharePointProvider>` の provider フック（`resolve_context` /
-//! `list_sharing_url` / `is_sharing_url`）から呼ばれる。drive_id の解決キャッシュは
-//! provider（`fs.provider.drive_id_cache`）に保持する。
+//! Called from the provider hooks of `GraphFileSystem<SharePointProvider>` (`resolve_context` /
+//! `list_sharing_url` / `is_sharing_url`). The resolution cache of drive_id is kept in the
+//! provider (`fs.provider.drive_id_cache`).
 
 use super::SharePointFileSystem;
 use crate::domain::error::AppError;
@@ -12,13 +12,13 @@ use crate::infrastructure::graph_api_utils;
 use crate::infrastructure::graph_api_utils::{GraphItem, GraphResponse};
 use std::path::{Path, PathBuf};
 
-/// SharePoint 共有リンク（/:f:/s/ 等）かどうかを判定する。
+/// Determines whether it is a SharePoint sharing link (/:f:/s/ etc.).
 pub(crate) fn is_sharing_url(url_str: &str) -> bool {
-    // 共有リンクはパスに /:X:/s/ または /:X:/g/ のセグメントを含む
+    // A sharing link contains a /:X:/s/ or /:X:/g/ segment in its path
     url_str.contains("/:") && (url_str.contains(":/s/") || url_str.contains(":/g/"))
 }
 
-/// 共有リンクを Graph API の shares エンドポイント用に base64url エンコードする。
+/// Encodes a sharing link in base64url for the shares endpoint of the Graph API.
 fn encode_sharing_url(url: &str) -> String {
     use base64::Engine;
     let encoded = base64::engine::general_purpose::STANDARD.encode(url.as_bytes());
@@ -30,7 +30,7 @@ fn encode_sharing_url(url: &str) -> String {
     format!("u!{}", encoded)
 }
 
-/// SharePoint 共有リンクを解決してフォルダー内容を一覧する。
+/// Resolves a SharePoint sharing link and lists the contents of the folder.
 pub(crate) async fn list_sharing_url_async(
     fs: &SharePointFileSystem,
     sharing_url: &str,
@@ -42,7 +42,7 @@ pub(crate) async fn list_sharing_url_async(
     let share_id = encode_sharing_url(sharing_url);
     let token = fs.get_token()?;
 
-    // 共有アイテムのメタデータ（webUrl）を取得する
+    // Fetch the metadata (webUrl) of the shared item
     #[derive(serde::Deserialize)]
     struct SharedItem {
         #[serde(rename = "webUrl")]
@@ -77,12 +77,12 @@ pub(crate) async fn list_sharing_url_async(
         folder_web_url
     );
 
-    // 共有リンク → 解決済み URL をキャッシュに保存する（BackSpace による go_up 時に使用）
+    // Save sharing link → resolved URL in the cache (used by go_up through BackSpace)
     if let Ok(mut cache) = fs.sharing_url_cache.write() {
         cache.insert(sharing_url.to_string(), folder_web_url.clone());
     }
 
-    // 親ディレクトリ URL: SharePoint URL のパスの末尾セグメントを除去する
+    // Parent directory URL: remove the last segment of the path of the SharePoint URL
     let parent_url = {
         let vp = VirtualPath::from_string(&folder_web_url);
         vp.parent()
@@ -100,7 +100,7 @@ pub(crate) async fn list_sharing_url_async(
         0,
     ));
 
-    // 子アイテムを取得する
+    // Fetch the child items
     let children_url = format!("{}/shares/{}/driveItem/children", fs.base_url, share_id);
     let response = fs
         .client
@@ -131,7 +131,7 @@ pub(crate) async fn list_sharing_url_async(
         let last_modified = gi.last_modified_time();
         let created = gi.created_time();
 
-        // webUrl があればそれをパスとして使用し、なければ親パスから構築する
+        // If there is a webUrl, use it as the path; otherwise build it from the parent path
         let child_path = if let Some(web_url) = gi.web_url {
             PathBuf::from(web_url)
         } else {
@@ -147,26 +147,27 @@ pub(crate) async fn list_sharing_url_async(
     Ok(items)
 }
 
-/// パス文字列を (site_url, library_name_or_drive_id, item_path) に分割
+/// Splits a path string into (site_url, library_name_or_drive_id, item_path)
 ///
-/// 新形式: https:// URL → VirtualPath::parse_sharepoint_url_parts() で分割
-/// 旧形式 (後方互換): site_url|drive_id|item_path のパイプ区切り
+/// New form: https:// URL → split by VirtualPath::parse_sharepoint_url_parts()
+/// Old form (backward compatible): site_url|drive_id|item_path separated by pipes
 pub(crate) fn parse_drive_path(path: &Path) -> (String, String, String) {
     let path_str = path.to_string_lossy();
     log::debug!("[SharePoint::parse_drive_path] input path: {:?}", path_str);
 
-    // https:// 形式の SharePoint URL
+    // A SharePoint URL in the https:// form
     if path_str.starts_with("https://")
         && let Some((site_url, library, item_segments)) =
             VirtualPath::parse_sharepoint_url_parts(&path_str)
     {
-        // FS 境界は Graph の API パスに合わせた `/` 連結表記（#1794）。この 1 対
-        // （`join_sharepoint_item_path` / `split_sharepoint_item_path`）が、ドメインの
-        // セグメント列と境界の連結表記の唯一の変換点。
+        // The FS boundary uses the `/`-joined notation that matches the API paths of Graph
+        // (#1794). This pair (`join_sharepoint_item_path` / `split_sharepoint_item_path`) is the
+        // only conversion point between the domain's list of segments and the joined notation of
+        // the boundary.
         //
-        // 連結して情報が落ちないのは、`/` を含む名前を `reject_name_containing_a_separator`
-        // が `resolve_context` の入口で弾いているから。ここへ来る時点で、どのセグメントも
-        // `/` を含まない＝連結は単射。
+        // No information is lost by joining because `reject_name_containing_a_separator` rejects
+        // a name containing `/` at the entry point of `resolve_context`. By the time we get here,
+        // no segment contains `/`, i.e. the joining is injective.
         let item_path = VirtualPath::join_sharepoint_item_path(&item_segments);
         log::debug!(
             "[SharePoint::parse_drive_path] parsed → site_url={:?}, library={:?}, item_path={:?}",
@@ -177,7 +178,7 @@ pub(crate) fn parse_drive_path(path: &Path) -> (String, String, String) {
         return (site_url, library, item_path);
     }
 
-    // 後方互換: パイプ区切り形式 (site_url|drive_id|item_path)
+    // Backward compatibility: the pipe-separated form (site_url|drive_id|item_path)
     let mut parts = path_str.splitn(3, '|');
     let site_url = parts.next().unwrap_or("").to_string();
 
@@ -192,13 +193,14 @@ pub(crate) fn parse_drive_path(path: &Path) -> (String, String, String) {
     }
 }
 
-/// site_url + library_name/drive_id から drive_id を解決する（provider 内キャッシュ付き）。
+/// Resolves the drive_id from site_url + library_name/drive_id (with the cache inside the
+/// provider).
 pub(crate) async fn resolve_drive_id_cached(
     fs: &SharePointFileSystem,
     site_url: &str,
     drive_id_or_name: &str,
 ) -> Result<String, AppError> {
-    // IDっぽい形式（b!xxx のような形式や UUID形式）ならそのまま返す
+    // If it looks like an ID (a form like b!xxx, or a UUID form), return it as is
     if drive_id_or_name.contains('!')
         || drive_id_or_name.len() == 36 && drive_id_or_name.contains('-')
     {
@@ -209,7 +211,7 @@ pub(crate) async fn resolve_drive_id_cached(
         return Ok(drive_id_or_name.to_string());
     }
 
-    // Cache 検索（キャッシュは provider 内に保持）
+    // Cache lookup (the cache is kept inside the provider)
     {
         let cache = fs
             .provider
@@ -225,7 +227,7 @@ pub(crate) async fn resolve_drive_id_cached(
     let site_id = resolve_site_id(fs, site_url).await?;
     let drive_id = resolve_drive_id(fs, &site_id, drive_id_or_name).await?;
 
-    // Cache 保存
+    // Cache store
     {
         let mut cache = fs
             .provider
@@ -239,7 +241,7 @@ pub(crate) async fn resolve_drive_id_cached(
     Ok(drive_id)
 }
 
-/// site_url (host/sites/name) から site_id を解決
+/// Resolves the site_id from site_url (host/sites/name)
 async fn resolve_site_id(fs: &SharePointFileSystem, site_url: &str) -> Result<String, AppError> {
     let token = fs.get_token()?;
     let url = format!("{}/sites/{}", fs.base_url, site_url.replacen('/', ":/", 1));
@@ -269,7 +271,7 @@ async fn resolve_site_id(fs: &SharePointFileSystem, site_url: &str) -> Result<St
         .ok_or_else(|| AppError::SharePointError("Site ID not found in response".to_string()))
 }
 
-/// site_id と library_name から drive_id を解決
+/// Resolves the drive_id from site_id and library_name
 async fn resolve_drive_id(
     fs: &SharePointFileSystem,
     site_id: &str,

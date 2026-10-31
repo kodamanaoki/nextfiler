@@ -1,40 +1,41 @@
-//! FS 境界のパス `/バケット/キー` と S3 の (バケット, キー) の相互変換（#407）。
+//! Mutual conversion between the FS boundary path `/bucket/key` and S3's (bucket, key) (#407).
 //!
-//! HTTP に依存しない純粋な変換だけを持つ（ネットワーク無しで単体テストできる）。
+//! It holds only pure conversions that do not depend on HTTP (they can be unit-tested without a
+//! network).
 //!
-//! # S3 にディレクトリは無い
+//! # S3 has no directories
 //!
-//! S3 のキー空間はフラットで、`photos/2026/a.jpg` は**1 本のキー**であって階層ではない。
-//! NextFiler は `ListObjectsV2` に `delimiter=/` を渡したときの `CommonPrefixes` を
-//! フォルダーとして見せることで、通常の階層に見せている。
+//! The S3 key space is flat, and `photos/2026/a.jpg` is **one key**, not a hierarchy. NextFiler
+//! makes it look like an ordinary hierarchy by showing the `CommonPrefixes` returned when
+//! `delimiter=/` is passed to `ListObjectsV2` as folders.
 //!
-//! そのため「フォルダー」には 2 種類ある:
+//! So there are two kinds of "folder":
 //!
-//! - **明示フォルダー** — `photos/` という 0 バイトのオブジェクト（AWS コンソールや
-//!   多くのクライアントが「フォルダー作成」で置くマーカー）。
-//! - **暗黙フォルダー** — マーカーは無いが `photos/a.jpg` が存在するため
-//!   `CommonPrefixes` に現れるもの。
+//! - **Explicit folder** — a 0-byte object named `photos/` (the marker that the AWS console and
+//!   many clients put for "create folder").
+//! - **Implicit folder** — one that has no marker but appears in `CommonPrefixes` because
+//!   `photos/a.jpg` exists.
 //!
-//! どちらも同じフォルダーとして扱う。マーカーは一覧では**隠す**（自分自身が中身として
-//! 現れてしまうため）。
+//! Both are treated as the same folder. The marker is **hidden** in listings (because it would
+//! otherwise appear as its own content).
 
 use crate::domain::error::AppError;
 use crate::infrastructure::fs_boundary::debug_assert_server_path;
 use std::path::Path;
 
-/// FS 境界のパスを分解した結果。
+/// The result of decomposing an FS boundary path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum S3Location {
-    /// `/` ＝ バケット一覧。
+    /// `/` = the bucket list.
     Root,
-    /// `/バケット` ＝ バケット自身（フォルダーとして見せる）。
+    /// `/bucket` = the bucket itself (shown as a folder).
     Bucket { bucket: String },
-    /// `/バケット/キー` ＝ バケット内の 1 項目。
+    /// `/bucket/key` = one item inside a bucket.
     Object { bucket: String, key: String },
 }
 
 impl S3Location {
-    /// バケット名（ルートなら `None`）。
+    /// The bucket name (`None` for the root).
     pub fn bucket(&self) -> Option<&str> {
         match self {
             Self::Root => None,
@@ -42,7 +43,7 @@ impl S3Location {
         }
     }
 
-    /// キー（ルート・バケットなら空文字列）。
+    /// The key (an empty string for the root or a bucket).
     pub fn key(&self) -> &str {
         match self {
             Self::Root | Self::Bucket { .. } => "",
@@ -50,10 +51,10 @@ impl S3Location {
         }
     }
 
-    /// この場所を**フォルダーとして見た**ときの一覧プレフィックス。
+    /// The listing prefix when this location is **viewed as a folder**.
     ///
-    /// バケット直下なら空、`/b/photos` なら `photos/`。末尾の `/` は `delimiter=/` と
-    /// 組み合わせて「直下だけ」を取るために必須。
+    /// Empty directly under a bucket, `photos/` for `/b/photos`. The trailing `/` is required in
+    /// order to take "only what is directly under" in combination with `delimiter=/`.
     pub fn listing_prefix(&self) -> String {
         match self {
             Self::Root | Self::Bucket { .. } => String::new(),
@@ -61,7 +62,8 @@ impl S3Location {
         }
     }
 
-    /// 表示名（ルートは空、バケットはバケット名、オブジェクトはキーの末尾セグメント）。
+    /// The display name (empty for the root, the bucket name for a bucket, the last segment of the
+    /// key for an object).
     pub fn display_name(&self) -> String {
         match self {
             Self::Root => String::new(),
@@ -71,24 +73,26 @@ impl S3Location {
     }
 }
 
-/// FS 境界のパス（`/バケット/キー`）を [`S3Location`] へ分解する。
+/// Decomposes an FS boundary path (`/bucket/key`) into an [`S3Location`].
 ///
-/// # 呼び出し規約
+/// # Calling convention
 ///
-/// 渡すのは **`VirtualPath::fs_boundary_path()` 由来のパス**（`/my-bucket/reports/a.txt`）で
-/// あって、正規 URL（`s3://AKIA…@host:443/my-bucket/…`）ではない。WebDAV の `to_server_path`
-/// と同じく、規約違反は [`debug_assert_server_path`] で鳴らす（URL を渡されても
-/// 「それらしいパス」に化けて静かに壊れるため）。
+/// What is passed is **a path derived from `VirtualPath::fs_boundary_path()`**
+/// (`/my-bucket/reports/a.txt`), not the canonical URL (`s3://AKIA…@host:443/my-bucket/…`). As
+/// with WebDAV's `to_server_path`, a violation of the convention trips
+/// [`debug_assert_server_path`] (because even if a URL were passed, it would turn into a
+/// "plausible-looking path" and break silently).
 pub fn parse_location(path: &Path) -> S3Location {
     let raw = path.to_string_lossy().replace('\\', "/");
     debug_assert_server_path("S3", &raw);
     parse_location_str(&raw)
 }
 
-/// 文字列版（テストと内部用）。
+/// The string version (for tests and internal use).
 pub fn parse_location_str(raw: &str) -> S3Location {
     let trimmed = raw.trim_start_matches('/');
-    // 末尾の `/` は「フォルダーとして指した」だけなので落とす（キーの一部にしない）。
+    // A trailing `/` only means "pointed at it as a folder", so drop it (it does not become part of
+    // the key).
     let trimmed = trimmed.trim_end_matches('/');
     if trimmed.is_empty() {
         return S3Location::Root;
@@ -98,7 +102,7 @@ pub fn parse_location_str(raw: &str) -> S3Location {
             bucket: bucket.to_string(),
             key: key.to_string(),
         },
-        // `/bucket/` のように区切りだけが残った場合もバケット自身。
+        // A case where only the separator remains, like `/bucket/`, is also the bucket itself.
         Some((bucket, _)) => S3Location::Bucket {
             bucket: bucket.to_string(),
         },
@@ -108,7 +112,7 @@ pub fn parse_location_str(raw: &str) -> S3Location {
     }
 }
 
-/// (バケット, キー) から FS 境界のパスを組み立てる。キーが空ならバケット自身。
+/// Builds the FS boundary path from (bucket, key). If the key is empty, it is the bucket itself.
 pub fn to_fs_path(bucket: &str, key: &str) -> String {
     if key.is_empty() {
         format!("/{bucket}")
@@ -117,7 +121,7 @@ pub fn to_fs_path(bucket: &str, key: &str) -> String {
     }
 }
 
-/// キーの末尾セグメント（表示名）。末尾 `/`（フォルダーマーカー）は無視する。
+/// The last segment of the key (the display name). A trailing `/` (a folder marker) is ignored.
 pub fn key_base_name(key: &str) -> String {
     key.trim_end_matches('/')
         .rsplit('/')
@@ -126,12 +130,13 @@ pub fn key_base_name(key: &str) -> String {
         .to_string()
 }
 
-/// `CommonPrefixes` のプレフィックス（`photos/2026/`）から表示名（`2026`）を取り出す。
+/// Extracts the display name (`2026`) from a `CommonPrefixes` prefix (`photos/2026/`).
 pub fn prefix_display_name(prefix: &str) -> String {
     key_base_name(prefix)
 }
 
-/// 親キーの下に子の名前を連ねる。親が空ならバケット直下。
+/// Appends a child's name under the parent key. If the parent is empty, it is directly under the
+/// bucket.
 pub fn join_key(parent_key: &str, name: &str) -> String {
     let parent = parent_key.trim_end_matches('/');
     if parent.is_empty() {
@@ -141,10 +146,11 @@ pub fn join_key(parent_key: &str, name: &str) -> String {
     }
 }
 
-/// バケット直下でしか許されない操作を弾く（バケットの作成・削除は本 Issue のスコープ外）。
+/// Rejects an operation that is allowed only directly under a bucket (creating or deleting buckets
+/// is out of scope for this Issue).
 ///
-/// ルート直下に対する作成／削除は**バケットの作成／削除**を意味してしまうため、
-/// 生の API エラーではなく理由の分かるエラーで手前から止める。
+/// A creation / deletion directly under the root would mean **creating / deleting a bucket**, so
+/// it is stopped up front with an error whose reason is clear instead of a raw API error.
 pub fn reject_bucket_level(operation: &str) -> AppError {
     AppError::Io(std::io::Error::new(
         std::io::ErrorKind::Unsupported,

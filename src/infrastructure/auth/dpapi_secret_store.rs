@@ -1,23 +1,24 @@
 use crate::domain::error::AppError;
 use std::path::PathBuf;
 
-/// Google Drive の `client_secret` 保存用キー。
+/// Key under which the Google Drive `client_secret` is stored.
 pub const SECRET_KEY_GOOGLE_DRIVE_CLIENT_SECRET: &str = "google_drive_client_secret";
 
-/// Box の `client_secret` 保存用キー。
+/// Key under which the Box `client_secret` is stored.
 pub const SECRET_KEY_BOX_CLIENT_SECRET: &str = "box_client_secret";
 
-/// DPAPI で暗号化した秘密文字列をローカルファイルへ保存する汎用ストア。
+/// A general-purpose store that saves a secret string, encrypted with DPAPI, to a local file.
 ///
-/// Google Drive の `client_secret`（Bring-your-own credentials）のように、config.toml へ
-/// 平文で書きたくない秘密情報を、現在の Windows ユーザーに紐づく DPAPI で暗号化して保存する。
-/// 暗号化処理は [`crate::infrastructure::dpapi_crypto`] を共有する（同一の `CryptProtectData` / `CryptUnprotectData`）。
+/// It keeps secrets that should not be written to config.toml in plain text — such as the Google
+/// Drive `client_secret` (bring-your-own credentials) — encrypted with the DPAPI key bound to the
+/// current Windows user. The encryption is shared with [`crate::infrastructure::dpapi_crypto`]
+/// (the same `CryptProtectData` / `CryptUnprotectData`).
 pub struct DpapiSecretStore {
     file_path: PathBuf,
 }
 
 impl DpapiSecretStore {
-    /// 指定キーに対応する `<data_dir>/nextfiler/<key>.dat` を保存先とするストアを生成する。
+    /// Creates a store whose destination is `<data_dir>/nextfiler/<key>.dat` for the given key.
     pub fn with_key(key: &str) -> Self {
         let mut path = dirs::data_dir().unwrap_or_else(|| PathBuf::from("."));
         path.push("nextfiler");
@@ -25,7 +26,7 @@ impl DpapiSecretStore {
         Self { file_path: path }
     }
 
-    /// 秘密文字列を暗号化して保存する。
+    /// Encrypts the secret string and saves it.
     pub fn save(&self, secret: &str) -> Result<(), AppError> {
         let encrypted = crate::infrastructure::dpapi_crypto::encrypt(secret.as_bytes())?;
         if let Some(parent) = self.file_path.parent() {
@@ -36,7 +37,7 @@ impl DpapiSecretStore {
             .map_err(|e| AppError::AuthenticationError(e.to_string().into()))
     }
 
-    /// 保存済みの秘密文字列を復号して返す。未保存なら `None`。
+    /// Decrypts and returns the saved secret string, or `None` if nothing is saved.
     pub fn load(&self) -> Result<Option<String>, AppError> {
         if !self.file_path.exists() {
             return Ok(None);
@@ -49,7 +50,7 @@ impl DpapiSecretStore {
         Ok(Some(secret))
     }
 
-    /// 保存済みの秘密文字列を削除する。存在しなければ何もしない。
+    /// Deletes the saved secret string. Does nothing if it does not exist.
     pub fn clear(&self) -> Result<(), AppError> {
         if self.file_path.exists() {
             std::fs::remove_file(&self.file_path)
@@ -59,11 +60,12 @@ impl DpapiSecretStore {
     }
 }
 
-/// 起動時に Google Drive の `client_secret` を解決する。
+/// Resolves the Google Drive `client_secret` at startup.
 ///
-/// DPAPI ストアの値を優先し、未保存の場合は旧 config.toml の平文 `client_secret`
-/// （`legacy_secret`）を DPAPI ストアへ移行する。戻り値の `bool` は移行が発生したか
-/// （＝呼び出し側で config を再保存して toml から平文 secret を除去すべきか）を表す。
+/// The value in the DPAPI store takes priority; when nothing is saved there, the plain-text
+/// `client_secret` of the old config.toml (`legacy_secret`) is migrated into the DPAPI store. The
+/// returned `bool` tells whether a migration happened (i.e. whether the caller should save the
+/// config again to remove the plain-text secret from the toml).
 pub fn resolve_or_migrate_google_drive_secret(
     legacy_secret: Option<&str>,
 ) -> (Option<String>, bool) {
@@ -71,12 +73,12 @@ pub fn resolve_or_migrate_google_drive_secret(
     if let Ok(Some(secret)) = store.load() {
         return (Some(secret), false);
     }
-    // DPAPI に未保存。旧 toml の平文 secret があれば DPAPI へ移行する。
+    // Not saved in DPAPI. If the old toml has a plain-text secret, migrate it to DPAPI.
     match legacy_secret.map(str::trim).filter(|s| !s.is_empty()) {
         Some(secret) => {
             if let Err(e) = store.save(secret) {
                 log::warn!("Failed to migrate Google Drive client_secret to DPAPI: {e}");
-                // 移行に失敗しても今回のセッションでは値を使う（再保存はしない）
+                // Even if the migration fails, use the value for this session (do not save again).
                 return (Some(secret.to_string()), false);
             }
             (Some(secret.to_string()), true)
@@ -85,23 +87,24 @@ pub fn resolve_or_migrate_google_drive_secret(
     }
 }
 
-/// 起動時に Box の `client_secret` を解決する。
+/// Resolves the Box `client_secret` at startup.
 ///
-/// [`resolve_or_migrate_google_drive_secret`] と同じ方針で、DPAPI ストアの値を優先し、
-/// 未保存の場合は旧 config.toml の平文 `client_secret`（`legacy_secret`）を DPAPI ストアへ
-/// 移行する。戻り値の `bool` は移行が発生したか（＝呼び出し側で config を再保存して toml から
-/// 平文 secret を除去すべきか）を表す。
+/// It follows the same policy as [`resolve_or_migrate_google_drive_secret`]: the value in the DPAPI
+/// store takes priority, and when nothing is saved there, the plain-text `client_secret`
+/// (`legacy_secret`) of the old config.toml is migrated into the DPAPI store. The returned `bool`
+/// tells whether a migration happened (i.e. whether the caller should save the config again to
+/// remove the plain-text secret from the toml).
 pub fn resolve_or_migrate_box_secret(legacy_secret: Option<&str>) -> (Option<String>, bool) {
     let store = DpapiSecretStore::with_key(SECRET_KEY_BOX_CLIENT_SECRET);
     if let Ok(Some(secret)) = store.load() {
         return (Some(secret), false);
     }
-    // DPAPI に未保存。旧 toml の平文 secret があれば DPAPI へ移行する。
+    // Not saved in DPAPI. If the old toml has a plain-text secret, migrate it to DPAPI.
     match legacy_secret.map(str::trim).filter(|s| !s.is_empty()) {
         Some(secret) => {
             if let Err(e) = store.save(secret) {
                 log::warn!("Failed to migrate Box client_secret to DPAPI: {e}");
-                // 移行に失敗しても今回のセッションでは値を使う（再保存はしない）
+                // Even if the migration fails, use the value for this session (do not save again).
                 return (Some(secret.to_string()), false);
             }
             (Some(secret.to_string()), true)

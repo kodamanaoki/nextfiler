@@ -6,20 +6,22 @@ use crate::infrastructure::credential::DpapiCredentialStore;
 pub const STORAGE_KEY_SHAREPOINT: &str = "tokens";
 pub const STORAGE_KEY_ONEDRIVE_BUSINESS: &str = "onedrive_business_token";
 pub const STORAGE_KEY_ONEDRIVE_PERSONAL: &str = "onedrive_personal_token";
-/// SharePoint + OneDrive for Business 統合トークン用キー
+/// Key for the combined SharePoint + OneDrive for Business token.
 pub const STORAGE_KEY_MICROSOFT_BUSINESS: &str = "microsoft_business_token";
 pub const STORAGE_KEY_GOOGLE_DRIVE: &str = "google_drive_token";
 pub const STORAGE_KEY_DROPBOX: &str = "dropbox_token";
 pub const STORAGE_KEY_BOX: &str = "box_token";
 pub const STORAGE_KEY_PCLOUD: &str = "pcloud_token";
 
-/// OAuth トークンを [`Credential::Oauth`] として汎用 [`DpapiCredentialStore`] へ保存する
-/// 型付きファサード。
+/// A typed facade that saves an OAuth token as [`Credential::Oauth`] into the general-purpose
+/// [`DpapiCredentialStore`].
 ///
-/// [`TokenStorage`] 実装として `AuthToken` を直接扱う既存の呼び出し側（`AuthService` の DI 境界、
-/// 各 FS のテスト mock）との互換を保ちつつ、物理ストレージは汎用資格情報ストアへ統合する。
-/// 読み込み時に旧来の「素の `AuthToken` JSON」形式を検出したら新形式（`Credential::Oauth`）へ
-/// 書き戻す（遅延移行）。ファイル名（`<key>.dat`）は不変のため既存ログインは維持される。
+/// As a [`TokenStorage`] implementation it stays compatible with the existing callers that handle
+/// `AuthToken` directly (the DI boundary of `AuthService`, the test mocks of each FS), while the
+/// physical storage is unified into the general-purpose credentials store. When a read detects the
+/// legacy "bare `AuthToken` JSON" format, it writes the token back in the new format
+/// (`Credential::Oauth`) (lazy migration). The file name (`<key>.dat`) does not change, so existing
+/// sign-ins are preserved.
 pub struct DpapiTokenStorage {
     store: DpapiCredentialStore,
 }
@@ -41,13 +43,14 @@ impl DpapiTokenStorage {
         }
     }
 
-    /// 復号済みバイト列から `AuthToken` を取り出す（新旧両形式に対応）。
+    /// Extracts an `AuthToken` from the decrypted bytes (handles both the new and the legacy format).
     ///
-    /// 返り値の `bool` は「旧形式のため新形式へ書き戻す必要があるか」。OAuth キーに別種の
-    /// 資格情報が入っている異常時は `None`（＝トークン無し → 再ログイン誘導）を返す。DPAPI に
-    /// 依存しない純粋関数のためユニットテスト可能。
+    /// The returned `bool` is "whether the token must be written back in the new format because it
+    /// was in the legacy format". In the abnormal case where the OAuth key holds a different kind of
+    /// credentials, it returns `None` (= no token → prompt the user to sign in again). It is a pure
+    /// function that does not depend on DPAPI, so it can be unit-tested.
     fn parse_token_bytes(bytes: &[u8]) -> Result<Option<(AuthToken, bool)>, AppError> {
-        // 新形式（Credential::Oauth）を優先。
+        // The new format (Credential::Oauth) takes priority.
         if let Ok(credential) = serde_json::from_slice::<Credential>(bytes) {
             return Ok(match credential {
                 Credential::Oauth(token) => Some((token, false)),
@@ -60,7 +63,7 @@ impl DpapiTokenStorage {
                 }
             });
         }
-        // 旧形式（素の AuthToken JSON）→ 移行対象。
+        // Legacy format (bare AuthToken JSON) → subject to migration.
         let token = serde_json::from_slice::<AuthToken>(bytes).map_err(|e| {
             AppError::AuthenticationError(format!("Failed to parse token file: {e}").into())
         })?;
@@ -80,7 +83,7 @@ impl TokenStorage for DpapiTokenStorage {
         let Some((token, needs_migration)) = Self::parse_token_bytes(&bytes)? else {
             return Ok(None);
         };
-        // 旧形式なら新形式（Credential::Oauth）へ書き戻す（遅延移行）。
+        // If it was the legacy format, write it back in the new format (Credential::Oauth) (lazy migration).
         if needs_migration && let Err(e) = self.store.save(&Credential::Oauth(token.clone())) {
             log::warn!("Failed to migrate legacy OAuth token to Credential format: {e}");
         }
@@ -157,11 +160,11 @@ mod tests {
         );
     }
 
-    // ── parse_token_bytes: 新旧フォーマットの判別・移行フラグ ─────────────────
+    // ── parse_token_bytes: telling the new and legacy formats apart, and the migration flag ──────
 
     #[test]
     fn test_parse_new_format_credential_oauth() {
-        // 新形式（Credential::Oauth）は移行不要。
+        // The new format (Credential::Oauth) needs no migration.
         let cred = Credential::Oauth(sample_token());
         let bytes = serde_json::to_vec(&cred).unwrap();
         let (token, needs_migration) = DpapiTokenStorage::parse_token_bytes(&bytes)
@@ -173,18 +176,21 @@ mod tests {
 
     #[test]
     fn test_parse_legacy_bare_auth_token_flags_migration() {
-        // 旧形式（素の AuthToken JSON）は移行対象。
+        // The legacy format (bare AuthToken JSON) is subject to migration.
         let bytes = serde_json::to_vec(&sample_token()).unwrap();
         let (token, needs_migration) = DpapiTokenStorage::parse_token_bytes(&bytes)
             .unwrap()
             .unwrap();
         assert_eq!(token, sample_token());
-        assert!(needs_migration, "旧形式は移行フラグが立つべき");
+        assert!(
+            needs_migration,
+            "the legacy format should raise the migration flag"
+        );
     }
 
     #[test]
     fn test_parse_unexpected_credential_kind_returns_none() {
-        // OAuth キーに UsernamePassword が入っている異常時は None（再ログイン誘導）。
+        // In the abnormal case where the OAuth key holds UsernamePassword, None (prompt a new sign-in).
         let cred = Credential::UsernamePassword {
             username: "u".to_string(),
             domain: None,
@@ -201,7 +207,8 @@ mod tests {
         assert!(result.is_err());
     }
 
-    // 実 DPAPI を用いた旧形式ファイルからの移行往復は対話ユーザーが必要なため ignore。
+    // The migration round trip from a legacy-format file with real DPAPI needs an interactive user,
+    // so it is ignored.
     #[test]
     #[ignore = "Requires Windows DPAPI access for the current interactive user"]
     fn test_load_migrates_legacy_token_with_real_dpapi() {
@@ -209,17 +216,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("tokens.dat");
 
-        // 旧形式（素の AuthToken JSON を DPAPI 暗号化）を書き込む。
+        // Write the legacy format (bare AuthToken JSON encrypted with DPAPI).
         let legacy_json = serde_json::to_vec(&sample_token()).unwrap();
         std::fs::write(&path, dpapi_crypto::encrypt(&legacy_json).unwrap()).unwrap();
 
         let storage = DpapiTokenStorage {
             store: DpapiCredentialStore::with_path(path.clone()),
         };
-        // 読み込めること。
+        // It must be readable.
         assert_eq!(storage.load().unwrap(), Some(sample_token()));
 
-        // 移行後は新形式（Credential::Oauth）で保存されていること。
+        // After the migration it must be stored in the new format (Credential::Oauth).
         let bytes = dpapi_crypto::decrypt(&std::fs::read(&path).unwrap()).unwrap();
         assert!(matches!(
             serde_json::from_slice::<Credential>(&bytes).unwrap(),

@@ -9,28 +9,30 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 
-/// 1 回の送信で読み出す塊の大きさ。
+/// The size of the chunk read out for one send.
 const SEND_CHUNK: usize = 64 * 1024;
 
-/// 上書き先: 既存ファイルの親フォルダーと名前。同名は**同じ fileid のまま**上書きされる。
+/// The overwrite target: the parent folder and name of an existing file. A file of the same name is
+/// overwritten **keeping the same fileid**.
 pub(crate) struct UploadTarget {
     pub client: reqwest::Client,
     pub token: String,
-    /// `stat` で解決済みのリージョンのベース URL（`PCloudProvider::api_call` が決めたもの）。
+    /// The base URL of the region resolved by `stat` (the one `PCloudProvider::api_call` decided).
     pub base: String,
     pub parent_folder_id: u64,
     pub name: String,
-    /// 不在エラーに載せる `pcloud://f…`。
+    /// The `pcloud://f…` to put in the not-found error.
     pub subject: String,
 }
 
-/// 書き込み側（`open_write`）。受け取ったバイトは**一時ファイルへ溜め**、明示的な `flush` で
-/// 長さ付き（`Content-Length`）の 1 回の `PUT uploadfile` として送る。pCloud は長さが必須
-/// （チャンク転送は使えない）で、`size_hint` は当てにならないため、溜めてから長さを確定する。
+/// The write side (`open_write`). The bytes received are **accumulated in a temporary file** and
+/// sent by an explicit `flush` as a single `PUT uploadfile` with a length (`Content-Length`).
+/// pCloud requires the length (chunked transfer is not usable) and `size_hint` cannot be relied
+/// on, so the length is fixed after accumulating.
 ///
-/// **`Drop` では送らない**（捨てるだけ）。生成直後・最初の `write` の前に中断された経路で空の
-/// 本文を送ると、上書き対象の既存ファイルが 0 バイトになる（`project_cloud_create_and_naming`
-/// の Dropbox の教訓）。
+/// **Nothing is sent on `Drop`** (it only discards). Sending an empty body on a route that is
+/// interrupted right after creation, before the first `write`, would make the existing file being
+/// overwritten 0 bytes (the Dropbox lesson in `project_cloud_create_and_naming`).
 pub(crate) fn open_write(
     target: UploadTarget,
     progress_callback: Option<Arc<dyn Fn(u64) + Send + Sync>>,
@@ -49,7 +51,7 @@ pub(crate) fn open_write(
 struct PCloudWriter {
     spool: Option<File>,
     written: u64,
-    /// 送信したら `None`（二重送信の抑止）。
+    /// `None` once sent (prevents a double send).
     target: Option<UploadTarget>,
     progress: Option<Arc<dyn Fn(u64) + Send + Sync>>,
     cancel: Option<Arc<AtomicBool>>,
@@ -64,7 +66,7 @@ fn is_cancelled(cancel: &Option<Arc<AtomicBool>>) -> bool {
 
 impl Write for PCloudWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        // `ErrorKind::Interrupted` は `write_all` が再試行の合図として扱い無限ループになる。
+        // `write_all` treats `ErrorKind::Interrupted` as a signal to retry, which loops forever.
         if is_cancelled(&self.cancel) {
             self.target = None;
             return Err(io::Error::other("upload cancelled"));
@@ -79,7 +81,7 @@ impl Write for PCloudWriter {
 
     fn flush(&mut self) -> io::Result<()> {
         let Some(target) = self.target.take() else {
-            return Ok(()); // 送信済み（または中断済み）
+            return Ok(()); // Already sent (or already interrupted)
         };
         let Some(mut spool) = self.spool.take() else {
             return Ok(());
@@ -98,8 +100,8 @@ impl Write for PCloudWriter {
     }
 }
 
-/// 一時ファイルを塊ごとに読んで本文として流すストリーム。送った累計を進捗へ通知し、塊の境界で
-/// キャンセルを確認する。
+/// A stream that reads the temporary file chunk by chunk and feeds it as the body. It reports the
+/// running total sent to the progress callback and checks for cancellation at chunk boundaries.
 struct SpoolStream {
     file: File,
     remaining: u64,
@@ -139,7 +141,7 @@ impl futures_core::Stream for SpoolStream {
     }
 }
 
-/// `PUT uploadfile` を 1 回送り、応答（`result` と `metadata` 配列）まで検査する。
+/// Sends `PUT uploadfile` once and checks the response too (`result` and the `metadata` array).
 async fn upload(
     target: UploadTarget,
     file: File,
@@ -158,8 +160,9 @@ async fn upload(
         ],
     );
     let request = if len == 0 {
-        // 0 バイトは PUT で送らない（長さ 0 の PUT はサーバーが約 2 分応答しない。
-        // `empty_upload_form` 参照）。空のファイル部を持つ multipart の POST で同じ fileid へ上書きする。
+        // A 0-byte file is not sent with PUT (the server does not respond to a zero-length PUT for
+        // about 2 minutes; see `empty_upload_form`). It is overwritten onto the same fileid with a
+        // multipart POST that has an empty file part.
         let (content_type, form) = empty_upload_form(&target.name);
         target
             .client
@@ -178,7 +181,7 @@ async fn upload(
         target
             .client
             .put(url)
-            // 長さは必須。ストリームには長さが無いので明示する。
+            // The length is required. A stream has no length, so it is set explicitly.
             .header(reqwest::header::CONTENT_LENGTH, len)
             .body(reqwest::Body::wrap_stream(stream))
     };

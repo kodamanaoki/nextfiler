@@ -6,21 +6,23 @@ use rand::RngExt;
 use sha2::{Digest, Sha256};
 use std::time::{Duration, SystemTime};
 
-/// pCloud のトークンフローの待ち受け（#2534）。アプリ登録の Redirect URI
-/// `http://localhost:48486` と完全一致させる。
+/// The listener of the pCloud token flow (#2534). It must match the Redirect URI
+/// `http://localhost:48486` of the app registration exactly.
 const PCLOUD_CALLBACK_PORT: u16 = 48486;
 const PCLOUD_CALLBACK_ADDR: &str = "127.0.0.1:48486";
-/// トークンフローの受け口で、接続 1 本の読み取りを待つ上限（[`OAuthTokenProvider::serve_implicit_connection`]）。
+/// The upper limit for waiting on the read of one connection at the token flow's entry
+/// ([`OAuthTokenProvider::serve_implicit_connection`]).
 const IMPLICIT_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// トークンフローで届いた接続 1 本の分類（[`OAuthTokenProvider::classify_implicit_request`]）。
+/// The classification of one connection that arrived in the token flow
+/// ([`OAuthTokenProvider::classify_implicit_request`]).
 #[derive(Debug, PartialEq, Eq)]
 enum ImplicitRequest {
-    /// リダイレクト直後。中継ページを返して受け付けを続ける。
+    /// Right after the redirect. Return the relay page and keep listening.
     Relay,
-    /// 認可応答ではない（`/favicon.ico` など）。404 を返して受け付けを続ける。
+    /// Not an authorization response (`/favicon.ico` and the like). Return 404 and keep listening.
     Ignore,
-    /// 認可応答。結果が決まった。
+    /// An authorization response. The outcome is decided.
     Done(CallbackOutcome),
 }
 
@@ -32,29 +34,29 @@ impl OAuthTokenProvider {
         Self
     }
 
-    /// PKCE code_verifier (43-128文字のランダム文字列) を生成
+    /// Generates a PKCE code_verifier (a random string of 43-128 characters).
     fn generate_code_verifier() -> String {
         let mut rng = rand::rng();
         let bytes: Vec<u8> = (0..32).map(|_| rng.random::<u8>()).collect();
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
     }
 
-    /// code_verifier から S256 code_challenge を生成
+    /// Generates the S256 code_challenge from the code_verifier.
     fn generate_code_challenge(verifier: &str) -> String {
         let hash = Sha256::digest(verifier.as_bytes());
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(hash)
     }
 
-    /// コールバックの HTTP リクエスト 1 本を解釈する。
+    /// Interprets one HTTP request of the callback.
     ///
-    /// **`Result` を返さない**のが要点（#1659）。起票時これは
-    /// `Result<String, AppError>` で、呼び出し側が `?` で抜けると `write_all` に到達
-    /// しないまま `stream` が drop され、ブラウザーは空応答を受け取って「このページは
-    /// 動作していません」の類を出していた。全域関数にすれば「返す物が無い」状態を
-    /// そもそも表せず、[`CallbackOutcome`] のどれかには必ずページが対応する
-    /// （`oauth_callback_page::response_for` の `match` は網羅）。
+    /// The point is that it **does not return a `Result`** (#1659). When the issue was filed this
+    /// was `Result<String, AppError>`, and when the caller bailed out with `?`, the `stream` was
+    /// dropped without reaching `write_all`, so the browser received an empty response and showed
+    /// something like "This page isn't working". Making it a total function cannot even express the
+    /// state "there is nothing to return", and a page always corresponds to one of the
+    /// [`CallbackOutcome`]s (the `match` of `oauth_callback_page::response_for` is exhaustive).
     fn interpret_callback(request: &str) -> CallbackOutcome {
-        // GET /?code=AUTH_CODE&... の形式からパラメーターを取り出す
+        // Extract the parameters from the form GET /?code=AUTH_CODE&...
         let first_line = request.lines().next().unwrap_or("");
         let path = first_line.split_whitespace().nth(1).unwrap_or("");
         let url = match url::Url::parse(&format!("http://localhost{}", path)) {
@@ -70,14 +72,16 @@ impl OAuthTokenProvider {
         if let Some(code) = param("code") {
             return CallbackOutcome::Success(code);
         }
-        // 同意画面での拒否・キャンセル。`access_denied` は RFC 6749 §4.1.2.1 の認可エラー
-        // 応答で定義された値で、Microsoft / Google / Dropbox / Box いずれもこれを返す。
-        // 利用者自身の意思による正常な操作なので、失敗とは別に扱う。
+        // Declining or canceling on the consent screen. `access_denied` is a value defined in the
+        // authorization error response of RFC 6749 §4.1.2.1, and Microsoft / Google / Dropbox / Box
+        // all return it. It is a normal operation of the user's own will, so it is treated
+        // separately from a failure.
         if param("error").as_deref() == Some("access_denied") {
             return CallbackOutcome::Denied;
         }
-        // `error_description` が無いサービスもあるので `error` を次点に見る。どちらも
-        // 無ければコードが単に入っていない（リクエストが認可応答ですらない場合を含む）。
+        // Some services have no `error_description`, so `error` is looked at next. If neither is
+        // present, the code is simply not there (including the case where the request is not even an
+        // authorization response).
         CallbackOutcome::Failed(
             param("error_description")
                 .or_else(|| param("error"))
@@ -85,11 +89,12 @@ impl OAuthTokenProvider {
         )
     }
 
-    /// 解釈結果をアプリ側のエラー型へ写す。
+    /// Maps the interpretation result to the app-side error type.
     ///
-    /// 拒否だけ `AuthenticationCancelled` にするのは、`severity()` が `Notice`
-    /// （情報トースト）で、`AuthenticationError` の `Blocking`（モーダル）と surface が
-    /// 違うから。利用者が自分で押した「拒否」にモーダルを出すのは筋が悪い。
+    /// Only the decline becomes `AuthenticationCancelled` because its `severity()` is `Notice`
+    /// (an informational toast), and its surface differs from the `Blocking` (modal) of
+    /// `AuthenticationError`. Showing a modal for a "decline" the user pressed themselves is poor
+    /// form.
     fn outcome_into_result(outcome: CallbackOutcome) -> Result<String, AppError> {
         match outcome {
             CallbackOutcome::Success(code) => Ok(code),
@@ -98,12 +103,14 @@ impl OAuthTokenProvider {
         }
     }
 
-    /// コールバックの接続 1 本を処理する。**必ずブラウザーへページを返してから**結果を返す。
+    /// Handles one connection of the callback. It returns the result **only after returning the
+    /// page to the browser**.
     ///
-    /// この関数に**書き込みより前の `?` は 1 つも無い**。読み取りの失敗すら
-    /// [`CallbackOutcome::Failed`] へ畳んでから書きにいく（相手が壊れていれば書き込みも
-    /// 失敗するだけで、害は無い）。#1659 の退行はまさに「書く前に抜ける」形なので、
-    /// ここへ早期 `return` を足さないこと——`tests` のソケット越しのテストが落とす。
+    /// This function has **not a single `?` before the write**. Even a read failure is folded into
+    /// [`CallbackOutcome::Failed`] before going to write (if the peer is broken, the write simply
+    /// fails too, and no harm is done). The regression of #1659 was exactly the "bail out before
+    /// writing" shape, so do not add an early `return` here — the socket-level tests in `tests`
+    /// fail on it.
     async fn serve_callback(stream: &mut tokio::net::TcpStream) -> Result<String, AppError> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -119,17 +126,20 @@ impl OAuthTokenProvider {
         Self::outcome_into_result(outcome)
     }
 
-    /// トークン（implicit）フローで届いた接続 1 本を分類する（pCloud、#2534）。
+    /// Classifies one connection that arrived in the token (implicit) flow (pCloud, #2534).
     ///
-    /// - クエリの無い `/` … リダイレクト直後。トークンはフラグメントにあってまだ届いていない
-    ///   ので、中継ページを返して `/cb` へ読み直させる（[`ImplicitRequest::Relay`]）。
-    /// - `/cb`、またはクエリ付きの `/` … 認可応答。ここで結果が決まる。
-    ///   後者はフラグメントでなくクエリでエラーを返すサービスのための受け口。
-    /// - それ以外（`/favicon.ico` など）… 認可応答ではない。受け付けを続ける。
+    /// - `/` without a query … right after the redirect. The token is in the fragment and has not
+    ///   arrived yet, so the relay page is returned to have `/cb` reloaded
+    ///   ([`ImplicitRequest::Relay`]).
+    /// - `/cb`, or `/` with a query … an authorization response. The outcome is decided here. The
+    ///   latter is an entry for services that return errors in the query rather than the fragment.
+    /// - Anything else (`/favicon.ico` and the like) … not an authorization response. Keep
+    ///   listening.
     ///
-    /// **`state` が一致しないトークンは失敗にする。** 待ち受け中のポートへ別の誰かが
-    /// トークンを送り込めば、他人のアカウントを自分のものとして保存させられる（RFC 6749 §10.12
-    /// の CSRF）。拒否・エラーの応答は何も保存しないので `state` を問わない。
+    /// **A token whose `state` does not match is made a failure.** If someone else sent a token to
+    /// the listening port, they could make the app save another person's account as the user's own
+    /// (the CSRF of RFC 6749 §10.12). A decline or error response saves nothing, so `state` is not
+    /// asked of it.
     fn classify_implicit_request(request: &str, expected_state: &str) -> ImplicitRequest {
         let first_line = request.lines().next().unwrap_or("");
         let path = first_line.split_whitespace().nth(1).unwrap_or("");
@@ -165,10 +175,11 @@ impl OAuthTokenProvider {
         ))
     }
 
-    /// トークンフローの接続 1 本を処理する。結果が決まった接続でだけ `Some` を返す。
+    /// Handles one connection of the token flow. Returns `Some` only for a connection whose outcome
+    /// is decided.
     ///
-    /// [`serve_callback`](Self::serve_callback) と同じく、**どの分類でもブラウザーへ応答を
-    /// 書いてから**抜ける（書き込みより前の `?` は無い）。
+    /// Like [`serve_callback`](Self::serve_callback), it leaves **only after writing a response to
+    /// the browser, whatever the classification** (there is no `?` before the write).
     async fn serve_implicit_connection(
         stream: &mut tokio::net::TcpStream,
         expected_state: &str,
@@ -176,10 +187,10 @@ impl OAuthTokenProvider {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let mut buf = vec![0u8; 4096];
-        // 接続ごとに読み取りの締切を掛ける。ブラウザーは事前接続（preconnect）で空のソケットを
-        // 開いたまま持つことがあり、接続を 1 本ずつ順に処理するこの受け口では、その読み取りで
-        // 止まると後ろの `/cb` が全体の締切まで待たされる。締切切れは「認可応答でない」扱いで
-        // 次の接続へ進む。
+        // Put a read deadline on each connection. A browser may keep an empty socket open with a
+        // preconnect, and in this entry, which handles connections one at a time in order, stalling
+        // on that read would make the `/cb` behind it wait until the overall deadline. A deadline
+        // expiry is treated as "not an authorization response" and moves on to the next connection.
         let request = match tokio::time::timeout(IMPLICIT_READ_TIMEOUT, stream.read(&mut buf)).await
         {
             Ok(Ok(n)) => {
@@ -201,11 +212,12 @@ impl OAuthTokenProvider {
         result
     }
 
-    /// 認可応答が来るまで接続を受け続け、トークンを返す（pCloud、#2534）。
+    /// Keeps accepting connections until the authorization response arrives, and returns the token
+    /// (pCloud, #2534).
     ///
-    /// 認可コードフローは接続 1 本で終わるが、トークンフローは「リダイレクト（`/`）→ 中継
-    /// ページの読み直し（`/cb`）」の 2 本が要り、その合間にブラウザーが `/favicon.ico` を
-    /// 取りに来ることもある。締切は呼び出し側が外から掛ける。
+    /// The authorization code flow ends with one connection, but the token flow needs two — "the
+    /// redirect (`/`) → the reload of the relay page (`/cb`)" — and in between the browser may also
+    /// come to fetch `/favicon.ico`. The deadline is applied from outside by the caller.
     async fn await_implicit_token(
         listener: &tokio::net::TcpListener,
         expected_state: &str,
@@ -222,15 +234,17 @@ impl OAuthTokenProvider {
         }
     }
 
-    /// pCloud のログイン（トークンフロー、#2534）。
+    /// The pCloud sign-in (token flow, #2534).
     ///
-    /// 認可コードの交換（`oauth2_token`）は `client_secret` を要し PKCE も無いので使えない。
-    /// トークンフローなら `client_id` だけで完結する。リダイレクト URI はアプリ登録と完全一致
-    /// させる必要があるのでポートは固定（48484 Dropbox / 48485 Box の次）。
+    /// The exchange of an authorization code (`oauth2_token`) needs a `client_secret` and has no
+    /// PKCE, so it cannot be used. The token flow completes with `client_id` alone. The redirect
+    /// URI must match the app registration exactly, so the port is fixed (next after 48484 Dropbox
+    /// / 48485 Box).
     ///
-    /// 応答の `hostname`（`api` / `eapi`）は**保存しない**。トークンにサービス固有の欄を
-    /// 足さずに済むよう、FS 側が `userinfo` を両ホストへ試してリージョンを決める
-    /// （[`PCLOUD_API_HOSTS`](crate::domain::auth::PCLOUD_API_HOSTS)）。
+    /// The `hostname` in the response (`api` / `eapi`) is **not saved**. So that no
+    /// service-specific field has to be added to the token, the FS side tries `userinfo` against
+    /// both hosts to decide the region
+    /// ([`PCLOUD_API_HOSTS`](crate::domain::auth::PCLOUD_API_HOSTS)).
     async fn login_pcloud(config: &AuthConfig) -> Result<AuthToken, AppError> {
         let listener = tokio::net::TcpListener::bind(PCLOUD_CALLBACK_ADDR)
             .await
@@ -273,11 +287,11 @@ impl OAuthTokenProvider {
         Ok(token)
     }
 
-    /// pCloud `userinfo` からメールアドレスを取得する。
+    /// Fetches the email address from pCloud `userinfo`.
     ///
-    /// アカウントのリージョンが分からないので両ホストへ順に投げる。他方のホストは
-    /// `result: 2094` を返すので、`result: 0` のほうを採る。どちらも駄目なら空で返す
-    /// （ユーザー情報はトークンの有効性と無関係）。
+    /// The account's region is unknown, so both hosts are tried in turn. The other host returns
+    /// `result: 2094`, so the one with `result: 0` is taken. If neither works, an empty result is
+    /// returned (user info is unrelated to the validity of the token).
     async fn fetch_pcloud_user_info(
         access_token: &str,
     ) -> Result<(Option<String>, Option<String>, Option<String>), AppError> {
@@ -300,7 +314,7 @@ impl OAuthTokenProvider {
         Ok((None, None, None))
     }
 
-    /// トークンエンドポイント URL を返す
+    /// Returns the token endpoint URL.
     fn token_endpoint_url(config: &AuthConfig) -> String {
         match config.service_type {
             ServiceType::GoogleDrive => "https://oauth2.googleapis.com/token".to_string(),
@@ -313,7 +327,7 @@ impl OAuthTokenProvider {
         }
     }
 
-    /// 認可エンドポイント URL を返す
+    /// Returns the authorization endpoint URL.
     fn auth_endpoint_url(config: &AuthConfig) -> String {
         match config.service_type {
             ServiceType::GoogleDrive => "https://accounts.google.com/o/oauth2/v2/auth".to_string(),
@@ -327,16 +341,16 @@ impl OAuthTokenProvider {
         }
     }
 
-    /// 認可コードフローで PKCE（code_challenge / code_verifier）を使うか。
+    /// Whether the authorization code flow uses PKCE (code_challenge / code_verifier).
     ///
-    /// Box は PKCE 非対応（authorize に code_challenge パラメーターが定義されておらず、
-    /// confidential client として client_secret で信頼を担保する）ため `false`。
-    /// その他のサービスは PKCE を併用する。
+    /// It is `false` for Box because Box does not support PKCE (authorize defines no
+    /// code_challenge parameter, and trust is secured by the client_secret as a confidential
+    /// client). The other services use PKCE as well.
     fn uses_pkce(config: &AuthConfig) -> bool {
         !matches!(config.service_type, ServiceType::Box)
     }
 
-    /// authorization_code をトークンに交換
+    /// Exchanges the authorization_code for a token.
     async fn exchange_code_for_token(
         config: &AuthConfig,
         code: &str,
@@ -354,8 +368,9 @@ impl OAuthTokenProvider {
             ("redirect_uri", redirect_uri),
             ("grant_type", "authorization_code"),
         ];
-        // Box は PKCE 非対応のため code_verifier を送らない（送信は無害な見込みだが
-        // 公式に検証保証がないため、ドキュメント挙動に合わせて省略する）。
+        // Box does not support PKCE, so code_verifier is not sent (sending it is expected to be
+        // harmless, but there is no official guarantee of verification, so it is omitted to match
+        // the documented behavior).
         if Self::uses_pkce(config) {
             params.push(("code_verifier", code_verifier));
         }
@@ -408,7 +423,7 @@ impl OAuthTokenProvider {
             organization_name: None,
         };
 
-        // ユーザー情報を取得（失敗してもトークン自体は有効なので無視する）
+        // Fetch the user info (a failure is ignored because the token itself is still valid).
         let user_info = Self::fetch_user_info(&config.service_type, &token.access_token).await;
         if let Ok((name, email, org)) = user_info {
             token.user_display_name = name;
@@ -419,7 +434,7 @@ impl OAuthTokenProvider {
         Ok(token)
     }
 
-    /// サービス種別に応じたエンドポイントからユーザー情報を取得
+    /// Fetches the user info from the endpoint that corresponds to the service type.
     async fn fetch_user_info(
         service_type: &ServiceType,
         access_token: &str,
@@ -436,7 +451,7 @@ impl OAuthTokenProvider {
         }
     }
 
-    /// Dropbox users/get_current_account エンドポイントからユーザー情報を取得
+    /// Fetches the user info from the Dropbox users/get_current_account endpoint.
     async fn fetch_dropbox_user_info(
         access_token: &str,
     ) -> Result<(Option<String>, Option<String>, Option<String>), AppError> {
@@ -469,7 +484,7 @@ impl OAuthTokenProvider {
         Ok((name, email, None))
     }
 
-    /// Box `GET /2.0/users/me` エンドポイントからユーザー情報を取得
+    /// Fetches the user info from the Box `GET /2.0/users/me` endpoint.
     async fn fetch_box_user_info(
         access_token: &str,
     ) -> Result<(Option<String>, Option<String>, Option<String>), AppError> {
@@ -491,13 +506,13 @@ impl OAuthTokenProvider {
             .map_err(|e| AppError::AuthenticationError(e.to_string().into()))?;
 
         let name = json.get("name").and_then(|v| v.as_str()).map(String::from);
-        // Box の login がプライマリメールアドレス
+        // The `login` of Box is the primary email address.
         let email = json.get("login").and_then(|v| v.as_str()).map(String::from);
 
         Ok((name, email, None))
     }
 
-    /// Google OAuth2 userinfo エンドポイントからユーザー情報を取得
+    /// Fetches the user info from the Google OAuth2 userinfo endpoint.
     async fn fetch_google_user_info(
         access_token: &str,
     ) -> Result<(Option<String>, Option<String>, Option<String>), AppError> {
@@ -567,7 +582,7 @@ impl OAuthTokenProvider {
         Ok((display_name, email, organization_name))
     }
 
-    /// ShellExecuteW でブラウザーを開く
+    /// Opens the browser with ShellExecuteW.
     fn open_browser(url: &str) -> Result<(), AppError> {
         use windows::Win32::UI::Shell::ShellExecuteW;
         use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -596,7 +611,7 @@ impl OAuthTokenProvider {
         }
     }
 
-    /// refresh_token でトークンを更新
+    /// Renews the token with the refresh_token.
     async fn refresh_token_async(
         config: &AuthConfig,
         refresh_token: &str,
@@ -604,7 +619,7 @@ impl OAuthTokenProvider {
         let token_url = Self::token_endpoint_url(config);
         let mut token = Self::exchange_refresh_token(config, refresh_token, &token_url).await?;
 
-        // ユーザー情報を取得（失敗してもトークン自体は有効なので無視する）
+        // Fetch the user info (a failure is ignored because the token itself is still valid).
         let user_info = Self::fetch_user_info(&config.service_type, &token.access_token).await;
         if let Ok((name, email, org)) = user_info {
             token.user_display_name = name;
@@ -615,9 +630,9 @@ impl OAuthTokenProvider {
         Ok(token)
     }
 
-    /// リフレッシュトークンを `token_url` で交換し、ユーザー情報を含まない AuthToken を返す。
-    /// ユーザー情報の付与は呼び出し側で行う。token_url を引数に取ることで、テスト時に
-    /// モックエンドポイントへ差し替え可能にしている。
+    /// Exchanges the refresh token at `token_url` and returns an AuthToken without user info.
+    /// Attaching the user info is done by the caller. Taking token_url as an argument makes it
+    /// possible to swap in a mock endpoint in tests.
     async fn exchange_refresh_token(
         config: &AuthConfig,
         refresh_token: &str,
@@ -663,9 +678,10 @@ impl OAuthTokenProvider {
             .unwrap_or(3600);
 
         let access_token = json["access_token"].as_str().unwrap_or("").to_string();
-        // Dropbox の refresh token grant はレスポンスに refresh_token を再返却しない。
-        // レスポンスに無い場合は既存の refresh token を引き継ぐ（消すと次回更新・
-        // 次回起動時の復元で再ログインが必須になる）。
+        // The refresh token grant of Dropbox does not return the refresh_token again in the
+        // response. When it is absent from the response, the existing refresh token is carried over
+        // (dropping it would make a new sign-in mandatory at the next renewal and at the restore on
+        // the next startup).
         let new_refresh_token = json
             .get("refresh_token")
             .and_then(|v| v.as_str())
@@ -683,14 +699,15 @@ impl OAuthTokenProvider {
         })
     }
 
-    /// 非同期処理を、呼び出し元のランタイム種別に依存しない形で同期的に駆動する。
+    /// Drives async work synchronously in a way that does not depend on the kind of runtime of the
+    /// caller.
     ///
-    /// `login` / `refresh` は同期 FS 呼び出しの深部（`block_on_async` の fallback で
-    /// 生成される current-thread ランタイム上など、ambient なランタイムが multi-thread
-    /// とは限らない文脈）からも呼ばれる。`tokio::task::block_in_place` は multi-thread
-    /// ランタイム前提のため current-thread 上ではパニックする。これを避けるため、専用の
-    /// OS スレッド上に独立した current-thread ランタイムを生成して `block_on` する。
-    /// （`async_utils::block_on_async` の thread + 専用ランタイムパターンと同型）
+    /// `login` / `refresh` are also called from deep inside a synchronous FS call (a context where
+    /// the ambient runtime is not necessarily multi-thread, such as on the current-thread runtime
+    /// created by the fallback of `block_on_async`). `tokio::task::block_in_place` assumes a
+    /// multi-thread runtime and panics on a current-thread one. To avoid this, an independent
+    /// current-thread runtime is created on a dedicated OS thread and `block_on` is run there.
+    /// (The same shape as the thread + dedicated runtime pattern of `async_utils::block_on_async`)
     fn block_on_dedicated<F, T>(future: F) -> Result<T, AppError>
     where
         F: std::future::Future<Output = Result<T, AppError>> + Send,
@@ -719,17 +736,18 @@ impl OAuthTokenProvider {
 impl AuthTokenProvider for OAuthTokenProvider {
     fn login(&self, config: &AuthConfig, _parent: Option<isize>) -> Result<AuthToken, AppError> {
         Self::block_on_dedicated(async {
-            // pCloud は認可コードフローを使えない（secret 必須・PKCE 無し）ので別経路。
+            // pCloud cannot use the authorization code flow (a secret is required, no PKCE), so it
+            // takes a separate route.
             if config.service_type == ServiceType::PCloud {
                 return Self::login_pcloud(config).await;
             }
             let verifier = Self::generate_code_verifier();
             let challenge = Self::generate_code_challenge(&verifier);
 
-            // 1. ローカルサーバー起動（ポート取得のため先に起動）
-            // Dropbox / Box は redirect_uri をポート含め完全一致で照合する（localhost の
-            // ポート任意特例は無い）ため、固定ポートを使う。利用者は Developer Console に
-            // 同じ redirect URI（http://localhost:<port>）を登録する必要がある。
+            // 1. Start the local server (started first to obtain the port).
+            // Dropbox / Box match the redirect_uri exactly, port included (there is no special
+            // case allowing any port on localhost), so a fixed port is used. The user must register
+            // the same redirect URI (http://localhost:<port>) in the Developer Console.
             let bind_addr = match config.service_type {
                 ServiceType::Dropbox => "127.0.0.1:48484",
                 ServiceType::Box => "127.0.0.1:48485",
@@ -744,13 +762,13 @@ impl AuthTokenProvider for OAuthTokenProvider {
                 .port();
             let redirect_uri = format!("http://localhost:{}", port);
 
-            // 2. 認証URLを構築してブラウザーを開く
+            // 2. Build the authentication URL and open the browser.
             let extra_params = match config.service_type {
                 ServiceType::GoogleDrive => "&access_type=offline&prompt=consent",
                 ServiceType::Dropbox => "&token_access_type=offline",
                 _ => "",
             };
-            // Box は PKCE 非対応のため code_challenge を送らない。
+            // Box does not support PKCE, so code_challenge is not sent.
             let pkce_params = if Self::uses_pkce(config) {
                 format!("&code_challenge={}&code_challenge_method=S256", challenge)
             } else {
@@ -768,13 +786,14 @@ impl AuthTokenProvider for OAuthTokenProvider {
             );
             Self::open_browser(&auth_url)?;
 
-            // 3. コールバック待機（120秒タイムアウト）
+            // 3. Wait for the callback (120-second timeout).
             let accept = async {
                 let (mut stream, _) = listener
                     .accept()
                     .await
                     .map_err(|e| AppError::AuthenticationError(e.to_string().into()))?;
-                // 接続できた後は、成功・拒否・失敗のいずれでも必ずページを返す（#1659）。
+                // Once connected, a page is always returned, whether success, decline or failure
+                // (#1659).
                 Self::serve_callback(&mut stream).await
             };
 
@@ -784,7 +803,7 @@ impl AuthTokenProvider for OAuthTokenProvider {
                     AppError::AuthenticationError(ErrorDetail::key("error-detail-auth-timeout"))
                 })??;
 
-            // 4. トークン交換
+            // 4. Token exchange.
             Self::exchange_code_for_token(config, &code, &verifier, &redirect_uri).await
         })
     }
@@ -830,13 +849,13 @@ mod tests {
 
         assert_eq!(token.access_token, "fresh-access");
         assert_eq!(token.refresh_token.as_deref(), Some("new-refresh"));
-        // ユーザー情報の付与は呼び出し側の責務であり、ここでは行わない
+        // Attaching the user info is the caller's responsibility and is not done here.
         assert!(token.user_display_name.is_none());
     }
 
     #[tokio::test]
     async fn test_exchange_refresh_token_keeps_old_refresh_when_absent() {
-        // レスポンスに refresh_token が無い場合は既存値を引き継ぐ
+        // When the response has no refresh_token, the existing value is carried over.
         let mut server = Server::new_async().await;
         let _m = server
             .mock("POST", "/token")
@@ -881,12 +900,12 @@ mod tests {
 
     #[test]
     fn test_refresh_drive_from_current_thread_runtime_does_not_panic() {
-        // Issue #602 の回帰テスト。
-        // セッション復元したクラウド FS のリフレッシュは、同期 FS 呼び出しの深部で
-        // current-thread ランタイム上から駆動される。旧実装の block_in_place は
-        // multi-thread ランタイム前提のためこの文脈でパニックしていた。
-        // block_on_dedicated 化により、current-thread ランタイム内から駆動しても
-        // パニックせず結果を返すことを保証する。
+        // Regression test for Issue #602.
+        // The refresh of a cloud FS restored from a session is driven from a current-thread
+        // runtime deep inside a synchronous FS call. The old implementation's block_in_place
+        // assumed a multi-thread runtime and panicked in this context. Moving to
+        // block_on_dedicated guarantees that it returns a result without panicking even when driven
+        // from within a current-thread runtime.
         let mut server = Server::new();
         let _m = server
             .mock("POST", "/token")
@@ -897,7 +916,8 @@ mod tests {
         let token_url = format!("{}/token", server.url());
         let config = google_test_config();
 
-        // 失敗していた呼び出し文脈を再現: current-thread ランタイムの block_on 内から駆動する
+        // Reproduce the call context that used to fail: drive it from inside the block_on of a
+        // current-thread runtime.
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -910,7 +930,7 @@ mod tests {
             ))
         });
 
-        let token = result.expect("リフレッシュはパニックせず成功するべき");
+        let token = result.expect("the refresh should succeed without panicking");
         assert_eq!(token.access_token, "fresh-access");
     }
 
@@ -1150,7 +1170,7 @@ mod tests {
 
     #[test]
     fn test_box_does_not_use_pkce() {
-        // Box は PKCE 非対応のため code_challenge / code_verifier を送らない
+        // Box does not support PKCE, so code_challenge / code_verifier are not sent.
         assert!(!OAuthTokenProvider::uses_pkce(&box_test_config()));
     }
 
@@ -1176,10 +1196,10 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // コールバックの解釈と応答（#1659）
+    // Interpreting the callback and responding to it (#1659)
     // -----------------------------------------------------------------------
 
-    /// ブラウザーが送ってくる形のリクエスト。
+    /// A request in the shape a browser sends.
     fn get_request(query: &str) -> String {
         format!("GET /{query} HTTP/1.1\r\nHost: localhost\r\n\r\n")
     }
@@ -1192,7 +1212,8 @@ mod tests {
         );
     }
 
-    /// 同意画面での拒否・キャンセル。**失敗と混ぜない**（surface が違う）。
+    /// Declining or canceling on the consent screen. **Not mixed with a failure** (the surface
+    /// differs).
     #[test]
     fn a_declined_consent_is_told_apart_from_a_failure() {
         let request = get_request("?error=access_denied&error_description=The+user+denied");
@@ -1202,7 +1223,7 @@ mod tests {
         );
     }
 
-    /// サービス側のエラーは失敗。`error_description` を詳細として持つ。
+    /// An error on the service side is a failure. It carries `error_description` as the detail.
     #[test]
     fn a_provider_error_is_a_failure_carrying_its_description() {
         let request = get_request("?error=server_error&error_description=boom");
@@ -1212,10 +1233,11 @@ mod tests {
         );
     }
 
-    /// `error_description` を返さないサービスでも、`error` の値が詳細として残ること。
+    /// Even for a service that does not return `error_description`, the value of `error` remains as
+    /// the detail.
     ///
-    /// 起票時の実装は `error_description` しか見ておらず、この形は
-    /// 「authorization code not found」に化けて原因が消えていた。
+    /// The implementation at the time of filing looked only at `error_description`, so this shape
+    /// turned into "authorization code not found" and the cause vanished.
     #[test]
     fn a_provider_error_without_a_description_still_names_the_error() {
         assert_eq!(
@@ -1224,7 +1246,7 @@ mod tests {
         );
     }
 
-    /// 認可応答ですらないリクエスト（コードも `error` も無い）。
+    /// A request that is not even an authorization response (neither a code nor `error`).
     #[test]
     fn a_callback_without_a_code_is_a_failure() {
         assert_eq!(
@@ -1233,49 +1255,51 @@ mod tests {
         );
     }
 
-    /// 拒否だけが `AuthenticationCancelled`（`Notice`）になること。
+    /// Only a decline maps to `AuthenticationCancelled` (`Notice`).
     ///
-    /// 利用者が自分で押した「拒否」にブロッキングのモーダルを出さないための写像で、
-    /// アプリ側の見え方はここで決まる。
+    /// This mapping exists so that a blocking modal is not shown for a "decline" the user pressed
+    /// themselves, and how it looks on the app side is decided here.
     #[test]
     fn only_a_declined_consent_maps_to_the_cancelled_error() {
         use crate::domain::error::ErrorSeverity;
 
         let cancelled = OAuthTokenProvider::outcome_into_result(CallbackOutcome::Denied)
-            .expect_err("拒否はエラーとして返るはず");
+            .expect_err("a decline should be returned as an error");
         assert!(matches!(cancelled, AppError::AuthenticationCancelled));
         assert_eq!(
             cancelled.severity(),
             ErrorSeverity::Notice,
-            "拒否は情報トーストであるべき（モーダルにしない）"
+            "a decline should be an informational toast (not a modal)"
         );
 
         let failed =
             OAuthTokenProvider::outcome_into_result(CallbackOutcome::Failed("boom".to_string()))
-                .expect_err("失敗はエラーとして返るはず");
+                .expect_err("a failure should be returned as an error");
         assert!(matches!(failed, AppError::AuthenticationError(_)));
 
         assert_eq!(
             OAuthTokenProvider::outcome_into_result(CallbackOutcome::Success("c".to_string()))
-                .expect("成功はコードを返すはず"),
+                .expect("a success should return the code"),
             "c"
         );
     }
 
-    /// **ソケット越しに、失敗経路でもブラウザーがページを受け取ること**（#1659 の本題）。
+    /// **Over the socket, the browser receives a page even on a failure route** (the main point of
+    /// #1659).
     ///
-    /// 起票時の実装は認可コードを取り出せないと `?` で抜け、`write_all` に到達しないまま
-    /// `stream` を drop していた。ブラウザーは空応答を受け取り「このページは動作していません」
-    /// の類を出す。**純粋関数のテストではこの形を捕まえられない**——ページが在ることと、
-    /// それがソケットへ書かれることは別の話なので、実際に読み側を置いて確かめる。
+    /// The implementation at the time of filing bailed out with `?` when it could not extract the
+    /// authorization code, and dropped the `stream` without reaching `write_all`. The browser
+    /// received an empty response and showed something like "This page isn't working". **A test of
+    /// a pure function cannot catch this shape** — that a page exists and that it is written to the
+    /// socket are separate matters, so a reading side is actually put in place to check.
     ///
-    /// `serve_callback` に書き込みより前の早期 `return` を足すと、ここが赤くなる。
+    /// Adding an early `return` before the write in `serve_callback` turns this red.
     #[tokio::test]
     async fn every_outcome_reaches_the_browser_over_the_socket() {
         use crate::tests::wait::ASYNC_RESULT_TIMEOUT;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        // (送るクエリ, 期待する結果) — 成功・拒否・失敗を 1 本ずつ通す。
+        // (query to send, expected result) — pass success, decline and failure through one by one.
         let cases = [
             ("?code=AUTH_CODE", Ok("AUTH_CODE".to_string())),
             ("?error=access_denied", Err("cancelled")),
@@ -1285,74 +1309,75 @@ mod tests {
         for (query, expected) in cases {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
                 .await
-                .expect("ループバックに bind できるはず");
-            let addr = listener.local_addr().expect("アドレスが取れるはず");
+                .expect("should be able to bind to loopback");
+            let addr = listener.local_addr().expect("should get the address");
 
-            // 利用者のブラウザー役。リクエストを送り、返ってきたものを最後まで読む。
+            // The role of the user's browser. Send the request and read what comes back to the end.
             let browser = tokio::spawn(async move {
                 let mut client = tokio::net::TcpStream::connect(addr)
                     .await
-                    .expect("接続できるはず");
+                    .expect("should be able to connect");
                 client
                     .write_all(get_request(query).as_bytes())
                     .await
-                    .expect("リクエストを送れるはず");
+                    .expect("should be able to send the request");
                 let mut received = String::new();
                 client
                     .read_to_string(&mut received)
                     .await
-                    .expect("応答を読めるはず");
+                    .expect("should be able to read the response");
                 received
             });
 
             let (mut stream, _) = tokio::time::timeout(ASYNC_RESULT_TIMEOUT, listener.accept())
                 .await
-                .expect("コールバックの接続が来るはず")
-                .expect("accept できるはず");
+                .expect("the callback connection should arrive")
+                .expect("accept should succeed");
             let result = OAuthTokenProvider::serve_callback(&mut stream).await;
-            // 相手が EOF を読めるように、こちら側を先に閉じる。
+            // Close this side first so that the peer can read EOF.
             drop(stream);
 
             let received = tokio::time::timeout(ASYNC_RESULT_TIMEOUT, browser)
                 .await
-                .expect("ブラウザー役が応答を読み終えるはず")
-                .expect("ブラウザー役が panic した");
+                .expect("the browser role should finish reading the response")
+                .expect("the browser role panicked");
 
             assert!(
                 received.starts_with("HTTP/1.1 200 OK\r\n"),
-                "{query}: ブラウザーが応答を受け取っていない（起票時の現象）: {received:?}"
+                "{query}: the browser did not receive a response (the symptom at filing): {received:?}"
             );
             assert!(
                 received.contains("<!DOCTYPE html>") && received.trim_end().ends_with("</html>"),
-                "{query}: 本文が最後まで届いていない: {received:?}"
+                "{query}: the body did not arrive to the end: {received:?}"
             );
 
             match expected {
-                Ok(code) => assert_eq!(result.expect("成功するはず"), code, "{query}"),
+                Ok(code) => assert_eq!(result.expect("should succeed"), code, "{query}"),
                 Err("cancelled") => assert!(
                     matches!(result, Err(AppError::AuthenticationCancelled)),
-                    "{query}: 拒否が {result:?} になっている"
+                    "{query}: a decline became {result:?}"
                 ),
                 Err(_) => assert!(
                     matches!(result, Err(AppError::AuthenticationError(_))),
-                    "{query}: 失敗が {result:?} になっている"
+                    "{query}: a failure became {result:?}"
                 ),
             }
         }
     }
 
     // -----------------------------------------------------------------------
-    // トークン（implicit）フロー（pCloud、#2534）
+    // Token (implicit) flow (pCloud, #2534)
     // -----------------------------------------------------------------------
 
     fn get_path(path: &str) -> String {
         format!("GET {path} HTTP/1.1\r\nHost: localhost:48486\r\n\r\n")
     }
 
-    /// リダイレクト直後の `/` には中継ページを返し、受け付けを続けること。
+    /// To the `/` right after the redirect, the relay page is returned and listening continues.
     ///
-    /// トークンはフラグメントにあってサーバーへ届かない。ここで結果を決めてしまうと
-    /// （認可コードフローと同じ 1 本で終わる形）、トークンを読む前に「失敗」になる。
+    /// The token is in the fragment and does not reach the server. If the outcome were decided here
+    /// (the shape that ends with one connection, like the authorization code flow), it would become
+    /// a "failure" before the token is read.
     #[test]
     fn the_redirect_without_a_query_is_relayed() {
         assert_eq!(
@@ -1362,11 +1387,11 @@ mod tests {
         let page = oauth_callback_page::relay_response();
         assert!(
             page.contains("location.replace('/cb?' + location.hash.slice(1))"),
-            "中継ページがフラグメントを /cb のクエリへ移していない: {page}"
+            "the relay page does not move the fragment into the query of /cb: {page}"
         );
     }
 
-    /// 中継後の `/cb` でトークンと `state` を読むこと。
+    /// The token and `state` are read from the `/cb` after the relay.
     #[test]
     fn the_relayed_request_carries_the_token() {
         let request = get_path(
@@ -1378,10 +1403,10 @@ mod tests {
         );
     }
 
-    /// `state` が違う（または無い）トークンは受け取らないこと。
+    /// A token whose `state` is different (or absent) is not accepted.
     ///
-    /// 待ち受け中のポートへ第三者のトークンを送り込まれると、他人のアカウントを
-    /// 自分のものとして保存してしまう。
+    /// If a third party's token were sent to the listening port, another person's account would be
+    /// saved as the user's own.
     #[test]
     fn a_token_with_a_foreign_state_is_rejected() {
         for path in [
@@ -1396,10 +1421,11 @@ mod tests {
         }
     }
 
-    /// 拒否は拒否として、トークンの無い中継はトークン無しの失敗として決着すること。
+    /// A decline settles as a decline, and a relay without a token settles as a failure for lack of
+    /// a token.
     ///
-    /// 中継ページは**必ず** `/cb` へ読み直すので、フラグメントが空でも受け付けは終わる
-    /// （締切まで待たせない）。
+    /// The relay page **always** reloads `/cb`, so listening ends even when the fragment is empty
+    /// (the user is not made to wait until the deadline).
     #[test]
     fn the_relayed_request_settles_without_a_token() {
         assert_eq!(
@@ -1418,11 +1444,11 @@ mod tests {
         assert_eq!(
             OAuthTokenProvider::classify_implicit_request(&get_path("/?error=access_denied"), "S"),
             ImplicitRequest::Done(CallbackOutcome::Denied),
-            "クエリでエラーを返すサービスも受ける"
+            "services that return the error in the query are accepted too"
         );
     }
 
-    /// 認可応答でないリクエストは無視して受け付けを続けること。
+    /// A request that is not an authorization response is ignored and listening continues.
     #[test]
     fn unrelated_requests_are_ignored() {
         assert_eq!(
@@ -1431,10 +1457,12 @@ mod tests {
         );
     }
 
-    /// **ソケット越しに**、`/favicon.ico` → `/` → `/cb?…` の 3 本を順に受けてトークンを返すこと。
+    /// **Over the socket**, it receives the 3 connections `/favicon.ico` → `/` → `/cb?…` in order
+    /// and returns the token.
     ///
-    /// 受け付けを 1 本で打ち切る実装（認可コードフローと同じ形）だと最初の `/favicon.ico` か
-    /// `/` で決着してしまい、ここが赤くなる。各接続に応答が書かれることも見る。
+    /// An implementation that cuts listening off after one connection (the same shape as the
+    /// authorization code flow) would settle on the first `/favicon.ico` or `/`, and this turns red.
+    /// It also checks that a response is written to each connection.
     #[tokio::test]
     async fn the_implicit_flow_accepts_until_the_token_arrives() {
         use crate::tests::wait::ASYNC_RESULT_TIMEOUT;
@@ -1442,24 +1470,24 @@ mod tests {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
-            .expect("ループバックに bind できるはず");
-        let addr = listener.local_addr().expect("アドレスが取れるはず");
+            .expect("should be able to bind to loopback");
+        let addr = listener.local_addr().expect("should get the address");
 
         let browser = tokio::spawn(async move {
             let mut responses = Vec::new();
             for path in ["/favicon.ico", "/", "/cb?access_token=TOKEN&state=S"] {
                 let mut client = tokio::net::TcpStream::connect(addr)
                     .await
-                    .expect("接続できるはず");
+                    .expect("should be able to connect");
                 client
                     .write_all(get_path(path).as_bytes())
                     .await
-                    .expect("リクエストを送れるはず");
+                    .expect("should be able to send the request");
                 let mut received = String::new();
                 client
                     .read_to_string(&mut received)
                     .await
-                    .expect("応答を読めるはず");
+                    .expect("should be able to read the response");
                 responses.push(received);
             }
             responses
@@ -1470,13 +1498,13 @@ mod tests {
             OAuthTokenProvider::await_implicit_token(&listener, "S"),
         )
         .await
-        .expect("3 本目で決着するはず");
-        assert_eq!(result.expect("トークンを返すはず"), "TOKEN");
+        .expect("it should settle on the 3rd connection");
+        assert_eq!(result.expect("it should return the token"), "TOKEN");
 
         let responses = tokio::time::timeout(ASYNC_RESULT_TIMEOUT, browser)
             .await
-            .expect("ブラウザー役が読み終えるはず")
-            .expect("ブラウザー役が panic した");
+            .expect("the browser role should finish reading")
+            .expect("the browser role panicked");
         assert!(
             responses[0].starts_with("HTTP/1.1 404"),
             "{:?}",

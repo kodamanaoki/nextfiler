@@ -1,10 +1,12 @@
-//! Dropbox ファイルシステム（`RestCloudFileSystem<DropboxProvider>`）のテスト。
+//! Tests of the Dropbox file system (`RestCloudFileSystem<DropboxProvider>`).
 //!
-//! - 純粋関数（`models.rs` のパス変換・JSON パース・`FileItem` 変換）はサーバー不要。
-//! - api/reader/writer レイヤは `mockito` でモックサーバーを立て、`with_base_url` /
-//!   `provider_mut().content_base_url` で api / content 両ホストをそこへ向けて検証する。
-//!   （api の `/files/list_folder` 等と content の `/files/upload` 等はパスが衝突しない
-//!   ため、単一のモックサーバー URL で両方を賄える。）
+//! - Pure functions (the path conversion, JSON parsing and `FileItem` conversion of `models.rs`)
+//!   need no server.
+//! - The api/reader/writer layers stand up a mock server with `mockito` and verify by pointing
+//!   both the api and content hosts at it with `with_base_url` /
+//!   `provider_mut().content_base_url`. (The api's `/files/list_folder` and the like do not
+//!   collide in path with the content's `/files/upload` and the like, so a single mock server URL
+//!   can serve both.)
 
 use super::models::{DropboxEntry, ListFolderResponse, path_display_to_url, url_to_api_path};
 use super::{DropboxFileSystem, DropboxProvider, header_safe_json};
@@ -22,18 +24,18 @@ use mockito::{Matcher, Server};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-// ─── テスト用スキャフォールド ─────────────────────────────────────────────────
+// ─── Test scaffolding ─────────────────────────────────────────────────
 
-/// api / content 両方を `url`（モックサーバー）へ向けた Dropbox FS を作る。
+/// Creates a Dropbox FS with both api and content pointed at `url` (the mock server).
 fn create_test_fs(url: &str) -> DropboxFileSystem {
     let auth_service = auth_service_with_token("dummy_token", ServiceType::Dropbox);
     let mut fs = DropboxFileSystem::new(auth_service).with_base_url(url);
-    // content API（アップロード/ダウンロード）も同じモックサーバーへ向ける。
+    // Point the content API (upload/download) at the same mock server too.
     fs.provider_mut().content_base_url = url.to_string();
     fs
 }
 
-/// Dropbox の Web URL 形式パスを組み立てる（`https://www.dropbox.com/home/...`）。
+/// Builds a path in the Dropbox Web URL form (`https://www.dropbox.com/home/...`).
 fn home_url(rel: &str) -> PathBuf {
     if rel.is_empty() {
         PathBuf::from("https://www.dropbox.com/home")
@@ -42,14 +44,14 @@ fn home_url(rel: &str) -> PathBuf {
     }
 }
 
-// ─── header_safe_json（Dropbox-API-Arg 用 ASCII エスケープ）───────────────────
+// ─── header_safe_json (ASCII escape for Dropbox-API-Arg) ───────────────────
 
 #[test]
 fn header_safe_json_keeps_ascii_unchanged() {
     let v = serde_json::json!({ "path": "/Work/Reports/Q1.txt", "mode": "add" });
     let s = header_safe_json(&v);
     assert!(s.is_ascii());
-    // ASCII のみなので serde_json の出力と一致する
+    // It is ASCII only, so it matches the output of serde_json
     assert_eq!(s, v.to_string());
 }
 
@@ -57,26 +59,26 @@ fn header_safe_json_keeps_ascii_unchanged() {
 fn header_safe_json_escapes_non_ascii() {
     let v = serde_json::json!({ "path": "/日本語.txt" });
     let s = header_safe_json(&v);
-    // すべて ASCII に変換され、reqwest の HeaderValue に載せられる
+    // Everything is converted to ASCII and can be put into reqwest's HeaderValue
     assert!(s.is_ascii(), "output must be ASCII-only, got: {}", s);
-    // 「日」= U+65E5 が 日 にエスケープされる
+    // `日` = U+65E5 is escaped to `\u65e5`
     assert!(s.contains("\\u65e5"), "got: {}", s);
     assert!(!s.contains('日'));
-    // 構造とパスの ASCII 部分は保持される
+    // The structure and the ASCII part of the path are preserved
     assert!(s.contains("\"path\""));
     assert!(s.contains(".txt"));
 }
 
 #[test]
 fn header_safe_json_escapes_non_bmp_as_surrogate_pair() {
-    // 絵文字 😀 = U+1F600 はサロゲートペア 😀 になる
+    // The emoji 😀 = U+1F600 becomes the surrogate pair 😀
     let v = serde_json::json!({ "path": "/😀.txt" });
     let s = header_safe_json(&v);
     assert!(s.is_ascii());
     assert!(s.contains("\\ud83d\\ude00"), "got: {}", s);
 }
 
-// ─── パス変換（models.rs, サーバー不要）─────────────────────────────────────
+// ─── Path conversion (models.rs, no server needed) ─────────────────────────────────────
 
 #[test]
 fn url_to_api_path_strips_home_prefix() {
@@ -88,56 +90,61 @@ fn url_to_api_path_strips_home_prefix() {
 
 #[test]
 fn url_to_api_path_root_is_empty() {
-    // ルート（home そのもの）は空文字＝Dropbox API のルート指定。
+    // The root (home itself) is the empty string = the Dropbox API's way of specifying the root.
     assert_eq!(url_to_api_path("https://www.dropbox.com/home").unwrap(), "");
 }
 
-/// `/home` を剥がせない URL は**空文字列（＝ルート指定）へ畳まず**エラーにする（#1800）。
+/// A URL from which `/home` cannot be stripped is made an error **instead of being folded into
+/// the empty string (= the root specification)** (#1800).
 ///
-/// 畳んでいた頃は、共有リンクを貼るとエラーも警告も出さずに `files/list_folder` が
-/// **アカウントのルート**を列挙し、実機ではルートを開いたのと区別が付かなかった。
+/// While it was folded, pasting a sharing link made `files/list_folder` enumerate **the account
+/// root** with neither an error nor a warning, and in-app it was indistinguishable from having
+/// opened the root.
 ///
-/// #1806 で入口は共有リンクも `VirtualPath::Dropbox` として受けるようになったが、それは
-/// 列挙の入口（`resolve_sharing_url`）が**正規パスへ差し替えてから**ここへ渡す形なので、
-/// この関数の契約は変わらない——共有リンクをそのまま渡されたらエラーである。**同じ握り潰しを
-/// 二度と作らない**ためにここで型として塞ぐ。
+/// In #1806 the entry point came to accept a sharing link too as `VirtualPath::Dropbox`, but that
+/// is a form in which the entry point of the enumeration (`resolve_sharing_url`) hands it here
+/// **after replacing it with a canonical path**, so the contract of this function does not change
+/// — if a sharing link is passed as is, it is an error. This is closed off here as a type so that
+/// **the same swallowing is never created again**.
 #[test]
 fn url_to_api_path_rejects_urls_outside_home() {
     for url in [
-        // 共有リンク（現行形式・フォルダー共有・旧形式）。
+        // Sharing links (the current form, folder sharing, the old form).
         "https://www.dropbox.com/scl/fi/abc123/report.xlsx",
         "https://www.dropbox.com/scl/fo/def456/AAA",
         "https://www.dropbox.com/s/xyz789/notes.txt",
-        // dropbox.com 上の任意のページ。
+        // Any page on dropbox.com.
         "https://www.dropbox.com/login",
         "https://www.dropbox.com/",
         "https://www.dropbox.com",
-        // `/home` の**隣**。境界を見ないと `work/x` という先頭スラッシュ無しの API パスになる。
+        // **Next to** `/home`. Without looking at the boundary it would become an API path
+        // `work/x` with no leading slash.
         "https://www.dropbox.com/homework/x",
-        // そもそも Dropbox ですらない。
+        // Not even Dropbox in the first place.
         "https://example.com/home/Work",
     ] {
         assert!(
             matches!(url_to_api_path(url), Err(AppError::UnsupportedUrl(u)) if u == url),
-            "`/home` 配下でない URL はルート指定へ畳まずエラーにすること: {url}"
+            "a URL not under `/home` must be an error, not folded into the root specification: {url}"
         );
     }
 }
 
 #[test]
 fn url_to_api_path_normalizes_backslashes() {
-    // Windows の PathBuf::join が挿入し得る "\\" を "/" に正規化する。
+    // Normalizes the "\\" that Windows' PathBuf::join may insert to "/".
     assert_eq!(
         url_to_api_path("https://www.dropbox.com/home\\Work\\a.txt").unwrap(),
         "/Work/a.txt"
     );
 }
 
-/// 末尾スラッシュ付きのルート（`…/home/`）は入口が `…/home` へ潰すので、ここへは届かない。
+/// A root with a trailing slash (`…/home/`) is collapsed to `…/home` by the entry point, so it
+/// does not reach here.
 ///
-/// 届いたとしても API パスは `/` になり、Dropbox はルートを**空文字列でしか**受けないので
-/// `path/malformed_path` で失敗する。潰す場所は 1 つ（`from_string`）だという境界をここに
-/// 書き残す。
+/// Even if it did, the API path would be `/`, and Dropbox accepts the root **only as the empty
+/// string**, so it fails with `path/malformed_path`. The boundary that there is a single place
+/// that collapses it (`from_string`) is written down here.
 #[test]
 fn url_to_api_path_does_not_canonicalize_the_trailing_slash_root() {
     use crate::domain::virtual_path::VirtualPath;
@@ -145,7 +152,7 @@ fn url_to_api_path_does_not_canonicalize_the_trailing_slash_root() {
     assert_eq!(
         VirtualPath::from_string("https://www.dropbox.com/home/").to_canonical_url(),
         "https://www.dropbox.com/home",
-        "ルートの綴りは入口で 1 つへ潰す"
+        "the spelling of the root is collapsed to one at the entry point"
     );
     assert_eq!(
         url_to_api_path("https://www.dropbox.com/home/").unwrap(),
@@ -155,18 +162,20 @@ fn url_to_api_path_does_not_canonicalize_the_trailing_slash_root() {
 
 #[test]
 fn url_to_api_path_decodes_percent_encoding() {
-    // path_display_to_url がエンコードしたセグメントを元に戻す。
+    // Restores the segments that path_display_to_url encoded.
     assert_eq!(
         url_to_api_path("https://www.dropbox.com/home/%E6%97%A5%E6%9C%AC%E8%AA%9E.txt").unwrap(),
         "/日本語.txt"
     );
 }
 
-/// クエリ付きの URL を貼り付けても、FS 境界に届くパスは既にクエリ抜きになっている（#1788）。
+/// Even if a URL with a query is pasted, the path that reaches the FS boundary already has the
+/// query removed (#1788).
 ///
-/// クエリを落とすのは `VirtualPath::from_string` の 1 点で、ここはその不変条件が実際に効いて
-/// いることを FS 側から確かめる。落とす前は API へ `/Work?role=personal` を送り、ブラウザーへ
-/// 渡す URL も `?` が 2 個ある形（`…/home?preview=Work?role=personal`）に壊れていた。
+/// The query is dropped at a single point, `VirtualPath::from_string`, and this confirms from the
+/// FS side that the invariant actually holds. Before it was dropped, `/Work?role=personal` was
+/// sent to the API, and the URL handed to the browser was also broken into a form with two `?`
+/// (`…/home?preview=Work?role=personal`).
 #[test]
 fn query_bearing_url_reaches_the_filesystem_without_its_query() {
     use crate::domain::virtual_path::VirtualPath;
@@ -178,7 +187,11 @@ fn query_bearing_url_reaches_the_filesystem_without_its_query() {
     let fs = create_test_fs("https://api.dropboxapi.com/2");
     let url = fs.browser_url(&PathBuf::from(stored)).unwrap();
     assert_eq!(url, "https://www.dropbox.com/home?preview=Work");
-    assert_eq!(url.matches('?').count(), 1, "生の `?` は 1 個だけ: {url}");
+    assert_eq!(
+        url.matches('?').count(),
+        1,
+        "only one raw `?` allowed: {url}"
+    );
 }
 
 #[test]
@@ -187,7 +200,7 @@ fn path_display_to_url_encodes_segments() {
         path_display_to_url("/Work/Reports/Q1.txt"),
         "https://www.dropbox.com/home/Work/Reports/Q1.txt"
     );
-    // 非 ASCII セグメントは URL エンコードされる
+    // A non-ASCII segment is URL-encoded
     assert_eq!(
         path_display_to_url("/日本語.txt"),
         "https://www.dropbox.com/home/%E6%97%A5%E6%9C%AC%E8%AA%9E.txt"
@@ -196,7 +209,7 @@ fn path_display_to_url_encodes_segments() {
 
 #[test]
 fn path_display_to_url_root_returns_home() {
-    // 空 / ルートは home URL に戻る。
+    // Empty / the root goes back to the home URL.
     assert_eq!(path_display_to_url("/"), "https://www.dropbox.com/home");
 }
 
@@ -207,11 +220,12 @@ fn url_api_path_round_trips() {
     assert_eq!(url_to_api_path(&url).unwrap(), original);
 }
 
-// ─── item_name（実名＝進捗ダイアログ表示名かつ衝突検出のキー, #765 / #1153）──
+// ─── item_name (the actual name = the progress dialog display name and the conflict-detection key, #765 / #1153) ──
 
 #[test]
 fn item_name_prefers_supplied_names() {
-    // presentation 層が引き回す人間可読名（`FileItem.name`, #467）を優先する。
+    // Prefers the human-readable name (`FileItem.name`, #467) carried along by the presentation
+    // layer.
     let p = DropboxProvider::create();
     let path = home_url("Work/My%20File.txt");
     let names = vec!["My File.txt".to_string()];
@@ -220,8 +234,8 @@ fn item_name_prefers_supplied_names() {
 
 #[test]
 fn item_name_decodes_url_encoded_fallback() {
-    // names 無し経路: `file_name()` は URL エンコード済み ("My%20File.txt") を返すため、
-    // デコードして実名（"My File.txt"）へ戻す（#765）。
+    // Route without names: `file_name()` returns the URL-encoded form ("My%20File.txt"), so decode
+    // it back to the actual name ("My File.txt") (#765).
     let p = DropboxProvider::create();
     let path = home_url("Work/My%20File.txt");
     assert_eq!(p.item_name(&path, None, 0), "My File.txt");
@@ -229,13 +243,13 @@ fn item_name_decodes_url_encoded_fallback() {
 
 #[test]
 fn item_name_decodes_non_ascii_fallback() {
-    // 非 ASCII セグメントも `path_display_to_url` でエンコードされるためデコードする。
+    // A non-ASCII segment is also encoded by `path_display_to_url`, so decode it.
     let p = DropboxProvider::create();
     let path = home_url("%E6%97%A5%E6%9C%AC%E8%AA%9E.txt");
     assert_eq!(p.item_name(&path, None, 0), "日本語.txt");
 }
 
-// ─── DropboxEntry → FileItem / JSON パース（models.rs）───────────────────────
+// ─── DropboxEntry → FileItem / JSON parsing (models.rs) ───────────────────────
 
 #[test]
 fn dropbox_entry_maps_file_fields() {
@@ -261,7 +275,7 @@ fn dropbox_entry_maps_folder_type() {
             .expect("folder entry should parse");
     let item = entry.to_file_item();
     assert_eq!(item.file_type, FileType::Directory);
-    // size 省略時は default(0)
+    // When size is omitted it is default(0)
     assert_eq!(item.size, 0);
     assert!(item.last_modified.is_none());
 }
@@ -285,22 +299,25 @@ fn list_folder_response_parses_pagination_fields() {
     assert!(resp.has_more);
 }
 
-// ─── 共有リンクの解決（#1806, mockito）─────────────────────────────────────
+// ─── Resolving sharing links (#1806, mockito) ─────────────────────────────────────
 
-/// フォルダーの共有リンク（現行形式）。`rlkey` はリンクの一部なので綴りに含める。
+/// A folder's sharing link (the current form). `rlkey` is part of the link, so it is included in
+/// the spelling.
 const FOLDER_SHARING_URL: &str = "https://www.dropbox.com/scl/fo/def456/AAA?rlkey=k1&dl=0";
-/// ファイルの共有リンク（旧形式）。
+/// A file's sharing link (the old form).
 const FILE_SHARING_URL: &str = "https://www.dropbox.com/s/xyz789/report.xlsx?dl=0";
 
-/// フォルダーの共有リンクは**正規パスの列挙へ差し替わる**（#1806）。
+/// A folder's sharing link **is swapped for an enumeration of the canonical path** (#1806).
 ///
-/// 差し替えてしまえば以降は普通の項目とまったく同じ経路——子のパスも `join` / `parent` も
-/// ダウンロードも、共有リンク専用の第 2 のパス空間を持たずに成立する。
+/// Once swapped, it goes through exactly the same route as an ordinary item from then on — the
+/// paths of children, `join` / `parent` and download all hold without a second path space
+/// dedicated to sharing links.
 ///
-/// **大小は `path_display` 側が正。** 1 往復目が返す `path_lower` をそのまま項目 URL にすると
-/// `…/home/work/aaa` になり、通常ナビゲーションが作る `…/home/Work/AAA` と**別の値**になる。
-/// タブ合流（#1712）・履歴の重複排除・現在パスとの一致判定はいずれも値の等価で見ているので、
-/// 揃って外れる。2 往復目（`files/get_metadata`）はそのために払っている。
+/// **The case on the `path_display` side is the correct one.** Using the `path_lower` returned by
+/// the first round trip as is as the item URL gives `…/home/work/aaa`, a **different value** from
+/// the `…/home/Work/AAA` that ordinary navigation produces. Tab merging (#1712), history
+/// de-duplication and the match against the current path all look at value equality, so they all
+/// miss. The second round trip (`files/get_metadata`) is paid for that reason.
 #[test]
 fn sharing_link_listing_resolves_to_the_canonical_path() {
     let mut server = Server::new();
@@ -310,7 +327,7 @@ fn sharing_link_listing_resolves_to_the_canonical_path() {
             serde_json::json!({ "url": FOLDER_SHARING_URL }),
         ))
         .with_status(200)
-        // `path_lower` は小文字化されている（Dropbox の仕様）。
+        // `path_lower` is lowercased (Dropbox's specification).
         .with_body(r#"{".tag":"folder","id":"id:abc","name":"AAA","path_lower":"/work/aaa"}"#)
         .expect(1)
         .create();
@@ -325,8 +342,9 @@ fn sharing_link_listing_resolves_to_the_canonical_path() {
         .create();
     let _list = server
         .mock("POST", "/files/list_folder")
-        // 列挙は**解決後の API パス**へ行く。共有リンクのまま送ると `url_to_api_path` が
-        // 剥がせずエラーになる（#1800 でルート指定へ畳むのをやめた）。
+        // The enumeration goes to the **API path after resolution**. If sent as the sharing link,
+        // `url_to_api_path` cannot strip it and it becomes an error (#1800 stopped folding it into
+        // the root specification).
         .match_body(Matcher::PartialJson(
             serde_json::json!({ "path": "/Work/AAA" }),
         ))
@@ -339,7 +357,8 @@ fn sharing_link_listing_resolves_to_the_canonical_path() {
         .create();
 
     let fs = create_test_fs(&server.url());
-    // 解決前はキャッシュが空なので差し替え材料も無い（`SharingUrlResolver` は no-op）。
+    // Before resolution the cache is empty, so there is no material to substitute
+    // (`SharingUrlResolver` is a no-op).
     assert_eq!(
         fs.resolve_canonical_path(Path::new(FOLDER_SHARING_URL)),
         None
@@ -350,23 +369,25 @@ fn sharing_link_listing_resolves_to_the_canonical_path() {
     assert_eq!(
         items[0].path,
         PathBuf::from("https://www.dropbox.com/home/Work/AAA/a.txt"),
-        "子は正規のパス空間に乗ること"
+        "children must be in the canonical path space"
     );
 
-    // 列挙が埋めたキャッシュを `SharingUrlResolver` が読み、タブのパスが正規 URL へ変わる。
+    // `SharingUrlResolver` reads the cache that the enumeration filled, and the tab's path changes
+    // to the canonical URL.
     assert_eq!(
         fs.resolve_canonical_path(Path::new(FOLDER_SHARING_URL)),
         Some(PathBuf::from("https://www.dropbox.com/home/Work/AAA")),
-        "`path_lower` の小文字ではなく `path_display` の綴りであること"
+        "must be the spelling of `path_display`, not the lowercase of `path_lower`"
     );
 }
 
-/// ファイルの共有リンクは**親フォルダー**へ解決する（#1806）。
+/// A file's sharing link resolves to the **parent folder** (#1806).
 ///
-/// ファイル自身のパスを返しても `files/list_folder` が `not_folder` で落ちるだけで、利用者は
-/// 何も見られない——それでは「この URL は開けません」で止まる #1800 の状態と変わらない。
-/// 親フォルダーを開けば目的のファイルはその一覧の中にあり、アドレスバーとパンくずも解決先を
-/// 表示するので、どこが開いたのかは隠れない。
+/// Even if the path of the file itself were returned, `files/list_folder` would just fail with
+/// `not_folder` and the user could see nothing — that is no different from the state of #1800,
+/// which stopped at "this URL cannot be opened". If the parent folder is opened, the target file
+/// is in its listing, and the address bar and breadcrumbs also show the resolved destination, so
+/// where it opened is not hidden.
 #[test]
 fn sharing_link_to_a_file_resolves_to_its_parent_folder() {
     let mut server = Server::new();
@@ -403,10 +424,11 @@ fn sharing_link_to_a_file_resolves_to_its_parent_folder() {
     );
 }
 
-/// ルート直下のファイルの共有リンクはルートへ落ちる（#1806）。
+/// A sharing link to a file directly under the root falls to the root (#1806).
 ///
-/// 親を素で `rsplit('/')` すると空文字列になり、`path_display_to_url("")` が `…/home` を返す
-/// ——Dropbox API のルート指定は空文字列なので、そこまで揃って初めて列挙が成立する。
+/// Taking the parent with a bare `rsplit('/')` gives the empty string, and
+/// `path_display_to_url("")` returns `…/home` — the Dropbox API's root specification is the empty
+/// string, so the enumeration holds only when everything lines up that far.
 #[test]
 fn sharing_link_to_a_file_at_the_root_resolves_to_the_root() {
     let mut server = Server::new();
@@ -435,22 +457,24 @@ fn sharing_link_to_a_file_at_the_root_resolves_to_the_root() {
     );
 }
 
-/// 他人が作った共有リンクは**そうと分かるエラー**で止める（#1806）。
+/// A sharing link made by someone else is stopped with **an error that says so** (#1806).
 ///
-/// `path_lower` は「リンク先が自分の Dropbox にあり、かつリンクの作成者も自分」のときだけ
-/// 返る。欠けていれば自分のパス空間に居場所が無いので、翻訳先がそもそも存在しない。
-/// [`AppError::UnsupportedUrl`]（「この URL は開けません」）と分けるのは、**URL の綴りは
-/// 正しい**から——打ち直しても直らないので、案内すべきことが違う。
+/// `path_lower` is returned only when "the link target is in one's own Dropbox and the creator of
+/// the link is also oneself". If it is missing, it has no place in one's own path space, so there
+/// is no destination to translate to in the first place. It is separated from
+/// [`AppError::UnsupportedUrl`] ("this URL cannot be opened") because **the spelling of the URL is
+/// correct** — retyping would not fix it, so what should be told differs.
 ///
-/// **2 往復目は起きない。** `id` があっても `files/get_metadata` は自分の項目しか引けず、
-/// 投げれば 409 が返るだけで往復が 1 つ無駄になる。
+/// **The second round trip does not happen.** Even with an `id`, `files/get_metadata` can look up
+/// only one's own items, and sending it would just return a 409 and waste a round trip.
 #[test]
 fn sharing_link_outside_the_account_is_reported_as_such() {
     let mut server = Server::new();
     let _meta = server
         .mock("POST", "/sharing/get_shared_link_metadata")
         .with_status(200)
-        // 他人のリンクでも `id` と `name` は返る。分岐の材料は `path_lower` の有無だけ。
+        // Even for someone else's link, `id` and `name` are returned. The only material for the
+        // branch is whether `path_lower` is present.
         .with_body(r#"{".tag":"folder","id":"id:zzz","name":"Shared"}"#)
         .expect(1)
         .create();
@@ -471,51 +495,55 @@ fn sharing_link_outside_the_account_is_reported_as_such() {
     let err = collect_directory(&fs, Path::new(FOLDER_SHARING_URL)).expect_err("should fail");
     assert!(
         matches!(&err, AppError::SharingLinkNotInAccount(u) if u == FOLDER_SHARING_URL),
-        "共有リンクの URL つきで「自分のアカウントに無い」と言うこと: {err:?}"
+        "must say \"not in your own account\" together with the URL of the sharing link: {err:?}"
     );
     no_get.assert();
     no_list.assert();
-    // 失敗した以上キャッシュは埋まらない。共有リンクのままの値が残るが、`parent()` /
-    // `join()` がそれを不透明な locator として扱うので壊れない（#1796 / #1808）。
+    // Since it failed, the cache is not filled. The value stays as the sharing link, but
+    // `parent()` / `join()` treat it as an opaque locator, so nothing breaks (#1796 / #1808).
     assert_eq!(
         fs.resolve_canonical_path(Path::new(FOLDER_SHARING_URL)),
         None
     );
 }
 
-/// **共有リンクの基点ではサーバー検索を引き受けない**（#1806）。
+/// **Server search is not taken on for a sharing-link base** (#1806).
 ///
-/// `search_v2` の `options.path` は `url_to_api_path` を通した API パスを要求するが、共有リンクは
-/// それで剥がせない。走査へ譲れば、走査が呼ぶ列挙の側で解決が効いて正規パスの配下が普通に
-/// 検索される（Graph 双子の `search_capability_declines_sharing_link_bases` と同じ整理）。
+/// The `options.path` of `search_v2` requires an API path that went through `url_to_api_path`,
+/// but a sharing link cannot be stripped that way. If it is yielded to the scan, resolution takes
+/// effect on the enumeration side the scan calls, and what is under the canonical path is searched
+/// normally (the same arrangement as the Graph twin's
+/// `search_capability_declines_sharing_link_bases`).
 ///
-/// **対照が要る**——「常に偽」にする変異は共有リンクだけ見ていても通ってしまう。
+/// **A control is needed** — a mutation that makes it "always false" would pass if only sharing
+/// links were looked at.
 #[test]
 fn search_capability_declines_sharing_link_bases() {
-    // 往復は起きない（能力宣言は純粋な判定）。ベース URL は使われない。
+    // No round trip happens (the capability declaration is a pure determination). The base URL is
+    // not used.
     let fs = create_test_fs("http://127.0.0.1:1");
     let query = SearchQuery::new("report");
     for url in [FOLDER_SHARING_URL, FILE_SHARING_URL] {
         assert!(
             !fs.supports_search(Path::new(url), &query),
-            "共有リンクの基点は引き受けない: {url}"
+            "a sharing-link base is not taken on: {url}"
         );
     }
     assert!(
         fs.supports_search(&home_url("Work"), &query),
-        "通常の場所は従来どおり引き受ける"
+        "an ordinary location is taken on as before"
     );
 }
 
-// ─── 一覧（list_folder / continue, mockito）─────────────────────────────────
+// ─── Listing (list_folder / continue, mockito) ─────────────────────────────────
 
 #[test]
 fn list_directory_maps_entries_and_sorts_folders_first() {
     let mut server = Server::new();
-    // ファイルが先、フォルダーが後の順で返しても finalize_listing でフォルダー優先になる。
+    // Even if files are returned first and folders after, finalize_listing puts folders first.
     let _m = server
         .mock("POST", "/files/list_folder")
-        // ルート列挙は API パス "" ＋ 非再帰を送る契約。
+        // The contract for enumerating the root is to send the API path "" plus non-recursive.
         .match_body(Matcher::PartialJson(
             serde_json::json!({ "path": "", "recursive": false }),
         ))
@@ -532,7 +560,7 @@ fn list_directory_maps_entries_and_sorts_folders_first() {
     let items = collect_directory(&fs, &home_url("")).expect("list should succeed");
 
     assert_eq!(items.len(), 2);
-    // フォルダー優先
+    // Folders first
     assert_eq!(items[0].name, "docs");
     assert_eq!(items[0].file_type, FileType::Directory);
     assert_eq!(items[1].name, "memo.txt");
@@ -543,7 +571,7 @@ fn list_directory_maps_entries_and_sorts_folders_first() {
 #[test]
 fn list_directory_paginates_with_continue_cursor() {
     let mut server = Server::new();
-    // 1 ページ目: has_more=true でカーソルを返す。
+    // Page 1: returns a cursor with has_more=true.
     let _p0 = server
         .mock("POST", "/files/list_folder")
         .match_body(Matcher::PartialJson(serde_json::json!({ "path": "" })))
@@ -552,7 +580,7 @@ fn list_directory_paginates_with_continue_cursor() {
             r#"{"entries":[{".tag":"file","name":"a.txt","path_display":"/a.txt"}],"cursor":"CUR","has_more":true}"#,
         )
         .create();
-    // 2 ページ目: continue は 1 ページ目のカーソル "CUR" を転送する契約。
+    // Page 2: the contract is that continue forwards the cursor "CUR" of page 1.
     let _p1 = server
         .mock("POST", "/files/list_folder/continue")
         .match_body(Matcher::Json(serde_json::json!({ "cursor": "CUR" })))
@@ -570,7 +598,7 @@ fn list_directory_paginates_with_continue_cursor() {
     assert_eq!(items[1].name, "b.txt");
 }
 
-// ─── exists / get_item / エラーマッピング（get_metadata, mockito）────────────
+// ─── exists / get_item / error mapping (get_metadata, mockito) ────────────
 
 #[test]
 fn get_item_returns_file_item() {
@@ -675,8 +703,9 @@ fn try_exists_is_false_on_409_not_found() {
     assert!(!fs.try_exists(&home_url("missing.txt")).unwrap());
 }
 
-/// 409 でも `path/not_found` 以外（閲覧制限のある実在ファイル等）は「無い」ではない（#2139）。
-/// ステータスだけで畳むと `Ok(false)` になり、タグ掃除がそのキーを恒久削除する。
+/// Even a 409 other than `path/not_found` (an existing file with a viewing restriction, etc.) is
+/// not "does not exist" (#2139). If folded by the status alone it becomes `Ok(false)`, and tag
+/// cleanup permanently deletes that key.
 #[test]
 fn try_exists_keeps_a_409_that_is_not_path_not_found_as_an_error() {
     let mut server = Server::new();
@@ -714,7 +743,7 @@ fn try_exists_propagates_a_500_and_exists_folds_it() {
     assert!(!fs.exists(&home_url("a.txt")));
 }
 
-// ─── 書き込み系メタ操作（create_dir/create_file/rename/delete/copy/move）─────
+// ─── Write-type meta operations (create_dir/create_file/rename/delete/copy/move) ─────
 
 #[test]
 fn create_dir_joins_the_parent_and_the_name() {
@@ -734,7 +763,8 @@ fn create_dir_joins_the_parent_and_the_name() {
     let created = fs
         .create_dir(&home_url(""), "NewFolder", None)
         .expect("create_dir should succeed");
-    // 階層パスベースなので、作成パスは親と名前を連結したもの（#1855）。
+    // It is hierarchical path-based, so the created path is the parent and the name joined
+    // (#1855).
     assert_eq!(created, home_url("NewFolder"));
 }
 
@@ -743,7 +773,8 @@ fn create_file_returns_path_from_response() {
     let mut server = Server::new();
     let _m = server
         .mock("POST", "/files/upload")
-        // 空ファイル作成は親 "/Work" ＋ base_name から "/Work/a.txt" を組み、mode=add で送る。
+        // Creating an empty file builds "/Work/a.txt" from the parent "/Work" plus base_name, and
+        // sends it with mode=add.
         .match_header(
             "Dropbox-API-Arg",
             Matcher::AllOf(vec![
@@ -751,14 +782,15 @@ fn create_file_returns_path_from_response() {
                 Matcher::Regex(r#""mode":"add""#.to_string()),
             ]),
         )
-        // #1080: 長さ 0 のボディにも `Content-Length: 0` を明示する。reqwest は長さ 0 の
-        // ボディに長さヘッダーも chunked も付けず、長さを要求するサーバーは 411 で拒否する
-        // （Graph の前段 IIS が実際にそうだった＝#1077）。ヘッダーが欠けるとこの mock に
-        // 一致せず create_file が Err になる＝回帰を検出できる。
+        // #1080: state `Content-Length: 0` explicitly even for a zero-length body. reqwest attaches
+        // neither a length header nor chunked to a zero-length body, and a server that requires a
+        // length rejects it with 411 (the IIS in front of Graph actually did so, i.e. #1077). If
+        // the header is missing, this mock does not match and create_file gets an Err = a
+        // regression can be detected.
         .match_header("content-length", "0")
         .with_status(200)
-        // 実機の POST /2/files/upload 応答（FileMetadata 単体）には ".tag" が付かない。
-        // #764 回帰: ".tag" 欠如でも create_file がデシリアライズに成功すること。
+        // The response of a real POST /2/files/upload (a bare FileMetadata) has no ".tag".
+        // #764 regression: create_file must succeed in deserializing even when ".tag" is absent.
         .with_body(r#"{"name":"a.txt","path_display":"/Work/a.txt","size":0}"#)
         .create();
 
@@ -774,7 +806,8 @@ fn rename_calls_move_v2() {
     let mut server = Server::new();
     let m = server
         .mock("POST", "/files/move_v2")
-        // from_path/to_path の取り違えを検知する（同一親配下で名前だけ差し替える契約）。
+        // Detects a mix-up of from_path/to_path (the contract is to replace only the name under
+        // the same parent).
         .match_body(Matcher::PartialJson(serde_json::json!({
             "from_path": "/Work/old.txt",
             "to_path": "/Work/new.txt",
@@ -805,7 +838,7 @@ fn delete_items_calls_delete_v2() {
     let trashed = fs
         .delete_items(&[home_url("a.txt")], None, None, None, None)
         .expect("delete should succeed");
-    // クラウドはごみ箱パスを捕捉できないため空 Vec（Undo 対象外）。
+    // The cloud cannot capture a trash path, so an empty Vec (not subject to Undo).
     assert!(trashed.is_empty());
     m.assert();
 }
@@ -816,7 +849,8 @@ fn copy_items_calls_copy_v2() {
     let probe = no_conflict_probe(&mut server, "/Dest/a.txt");
     let m = server
         .mock("POST", "/files/copy_v2")
-        // src はそのまま、宛先は dest_parent 配下に元ファイル名を付ける契約。
+        // The contract is that src stays as is, and the destination is the original file name
+        // under dest_parent.
         .match_body(Matcher::PartialJson(serde_json::json!({
             "from_path": "/Src/a.txt",
             "to_path": "/Dest/a.txt",
@@ -845,12 +879,15 @@ fn copy_items_calls_copy_v2() {
     probe.assert();
 }
 
-/// 集中複写 / 集中移動（#1479）の宛先名は、**衝突検出にも `to_path` にも同じ綴りで載る**。
+/// The destination name of a bulk copy / bulk move (#1479) is **carried with the same spelling in
+/// both the conflict detection and `to_path`**.
 ///
-/// 探す先を出所の名前のままにすると、置く名前とは別の項目の有無を尋ねることになり、宛先に
-/// 既にある同名を見落とす。逆に `to_path` へ載せ忘れると、確認だけ畳んだ名前で行って実際は
-/// 出所の名前で置くことになり、別フォルダーの同名ファイルが 1 つの宛先で衝突する——この機能が
-/// 防ぐはずのものが起きる。**2 つの綴りが揃っていること**がここの主題。
+/// If the lookup target is left as the source's name, it asks about the existence of an item
+/// different from the name to be placed, and overlooks a same-named item already at the
+/// destination. Conversely, if it is forgotten in `to_path`, the check is done with the folded
+/// name while the item is actually placed with the source's name, so same-named files from
+/// different folders collide at a single destination — exactly what this feature is supposed to
+/// prevent. **That the two spellings line up** is the subject here.
 #[test]
 fn copy_items_probes_and_places_under_the_given_dest_name() {
     let mut server = Server::new();
@@ -887,7 +924,8 @@ fn copy_items_probes_and_places_under_the_given_dest_name() {
     probe.assert();
 }
 
-/// 移動も同じ（#1479）。**コピーだけ直して移動を忘れる**のが対の動詞で最もありがちな落とし方。
+/// Move is the same (#1479). **Fixing only copy and forgetting move** is the most common way for
+/// paired verbs to drop.
 #[test]
 fn move_items_probes_and_places_under_the_given_dest_name() {
     let mut server = Server::new();
@@ -958,13 +996,15 @@ fn move_items_calls_move_v2() {
     probe.assert();
 }
 
-// ─── 同一アカウント内 copy/move の衝突解決（#1153）──────────────────────────
+// ─── Conflict resolution for copy/move within the same account (#1153) ──────────────────────────
 //
-// `supports_native_transfer()` が既定 `true` のため、この経路は共通層の
-// `cross_fs_copy_items`（＝競合を尋ねる場所）を通らない。宛先の同名検出から
-// `ConflictResolver` の結論の反映まで FS の責務になる。
+// `supports_native_transfer()` defaults to `true`, so this route does not go through the common
+// layer's `cross_fs_copy_items` (= the place that asks about conflicts). Everything from detecting
+// a same-named item at the destination to applying the conclusion of the `ConflictResolver` is
+// the FS's responsibility.
 
-/// 宛先に同名が無いことを表す衝突検出の 1 往復（`get_metadata` が 409 = path/not_found）。
+/// One round trip of conflict detection that represents "no same-named item at the destination"
+/// (`get_metadata` gives 409 = path/not_found).
 fn no_conflict_probe(server: &mut Server, api_path: &str) -> mockito::Mock {
     server
         .mock("POST", "/files/get_metadata")
@@ -975,7 +1015,8 @@ fn no_conflict_probe(server: &mut Server, api_path: &str) -> mockito::Mock {
         .create()
 }
 
-/// 宛先フォルダーの列挙（一意名・一時名の空き判定に使う）。
+/// The enumeration of the destination folder (used to decide whether a unique name or a
+/// temporary name is free).
 fn dest_listing(server: &mut Server, names: &[&str]) -> mockito::Mock {
     let entries = names
         .iter()
@@ -998,7 +1039,8 @@ fn dest_listing(server: &mut Server, names: &[&str]) -> mockito::Mock {
         .create()
 }
 
-/// 宛先に同名（ファイル）があることを表す衝突検出の 1 往復。
+/// One round trip of conflict detection that represents "a same-named (file) item exists at the
+/// destination".
 fn conflict_probe(server: &mut Server, api_path: &str, size: u64) -> mockito::Mock {
     let name = api_path.rsplit('/').next().unwrap_or_default().to_string();
     server
@@ -1012,19 +1054,21 @@ fn conflict_probe(server: &mut Server, api_path: &str, size: u64) -> mockito::Mo
         .create()
 }
 
-/// 上書きは「一時名で転送 → 既存を削除 → 目的の名前へ改名」の順で行う。
+/// An overwrite is done in the order "transfer under a temporary name → delete the existing one →
+/// rename to the target name".
 ///
-/// Dropbox の copy_v2 / move_v2 に replace 相当が無いための 3 手だが、**削除は転送が成功して
-/// から**であることが要点（レビュー指摘 P1）。
+/// These are three steps because Dropbox's copy_v2 / move_v2 have no replace equivalent, but the
+/// point is that **the deletion comes only after the transfer succeeds** (review finding P1).
 #[test]
 fn copy_items_overwrite_replaces_only_after_transfer_succeeds() {
     let mut server = Server::new();
     let dest_probe = conflict_probe(&mut server, "/Dest/a.txt", 2);
-    // 比較材料（#801）のためコピー元も 1 度だけ取りに行く。
+    // Fetch the copy source exactly once as well, for the comparison material (#801).
     let src_probe = conflict_probe(&mut server, "/Src/a.txt", 9).expect(1);
-    // 一時名の空きを見るための宛先の列挙。
+    // The enumeration of the destination, to see whether the temporary name is free.
     let _listing = dest_listing(&mut server, &["a.txt"]);
-    // ① 一時名で転送する（この時点では既存にまだ手を触れていない）。
+    // (1) Transfer under the temporary name (at this point the existing item has not been touched
+    // yet).
     let copy = server
         .mock("POST", "/files/copy_v2")
         .match_body(Matcher::PartialJson(serde_json::json!({
@@ -1034,9 +1078,9 @@ fn copy_items_overwrite_replaces_only_after_transfer_succeeds() {
         .with_body(r#"{"metadata":{".tag":"file","name":"a.txt.nextfiler-replacing"}}"#)
         .expect(1)
         .create();
-    // ② 置けたことを一時名で引き直す。
+    // (2) Look it up again under the temporary name to confirm it was placed.
     let placed = conflict_probe(&mut server, "/Dest/a.txt.nextfiler-replacing", 9).expect(1);
-    // ③ ここで初めて既存を消す。
+    // (3) Only here is the existing item deleted.
     let delete = server
         .mock("POST", "/files/delete_v2")
         .match_body(Matcher::Json(serde_json::json!({ "path": "/Dest/a.txt" })))
@@ -1044,7 +1088,7 @@ fn copy_items_overwrite_replaces_only_after_transfer_succeeds() {
         .with_body(r#"{"metadata":{".tag":"file","name":"a.txt","path_display":"/Dest/a.txt"}}"#)
         .expect(1)
         .create();
-    // ④ 一時名を目的の名前へ直す。
+    // (4) Rename the temporary name to the target name.
     let rename = server
         .mock("POST", "/files/move_v2")
         .match_body(Matcher::PartialJson(serde_json::json!({
@@ -1079,21 +1123,22 @@ fn copy_items_overwrite_replaces_only_after_transfer_succeeds() {
     rename.assert();
     assert!(
         conflict.overwrote(),
-        "上書きしたので Undo 対象から外す記録が立つ（#560）"
+        "since it overwrote, the record that removes it from Undo must be set (#560)"
     );
 }
 
-/// **転送に失敗したら既存を消さない**（レビュー指摘 P1）。
+/// **If the transfer fails, the existing item is not deleted** (review finding P1).
 ///
-/// 先に消す実装だと、認証切れ・通信障害・quota で転送が落ちたときに既存だけが失われる。
-/// 上書きの承認は「転送に失敗したら消えてよい」の承認ではない。
+/// With an implementation that deletes first, when the transfer fails because of an expired
+/// authentication, a network failure or quota, only the existing item is lost. Approving an
+/// overwrite is not approving "it may vanish if the transfer fails".
 #[test]
 fn copy_items_overwrite_keeps_existing_when_transfer_fails() {
     let mut server = Server::new();
     let _dest_probe = conflict_probe(&mut server, "/Dest/a.txt", 2);
     let _src_probe = conflict_probe(&mut server, "/Src/a.txt", 9);
     let _listing = dest_listing(&mut server, &["a.txt"]);
-    // 一時名への転送が失敗する（quota 超過などの想定）。
+    // The transfer to the temporary name fails (assuming quota exceeded and the like).
     let copy = server
         .mock("POST", "/files/copy_v2")
         .with_status(507)
@@ -1120,12 +1165,15 @@ fn copy_items_overwrite_keeps_existing_when_transfer_fails() {
         None,
     );
 
-    assert!(res.is_err(), "転送の失敗はそのままエラーとして返る");
+    assert!(
+        res.is_err(),
+        "a failed transfer is returned as an error as is"
+    );
     copy.assert();
     delete.assert();
 }
 
-/// 「スキップ」を選んだら 1 リクエストも投げない。
+/// If "Skip" is chosen, not a single request is sent.
 #[test]
 fn copy_items_skip_leaves_destination_untouched() {
     let mut server = Server::new();
@@ -1162,14 +1210,16 @@ fn copy_items_skip_leaves_destination_untouched() {
     assert!(!conflict.overwrote());
 }
 
-/// コピー後の検証（#1387）の「未検証」の材料は、**実際に送った項目だけ**。衝突でスキップした
-/// 項目まで入れると、運んでいないものが問題の行になる。
+/// The material for "unverified" in the post-copy verification (#1387) is **only the items that
+/// were actually sent**. If items skipped because of a conflict were included too, something that
+/// was not carried would become a problem row.
 ///
-/// 全件を入れる変異で落ちる（`a.txt` がスキップされても `server_copied` に載る）。
+/// It fails under a mutation that includes all items (`a.txt` would be in `server_copied` even
+/// though it was skipped).
 #[test]
 fn copied_items_exclude_skipped_conflicts() {
     let mut server = Server::new();
-    // a.txt は宛先に居る＝スキップ。b.txt は居ない＝送る。
+    // a.txt is at the destination = skipped. b.txt is not = sent.
     let _a_dest = conflict_probe(&mut server, "/Dest/a.txt", 2);
     let _a_src = conflict_probe(&mut server, "/Src/a.txt", 9);
     let _b_dest = no_conflict_probe(&mut server, "/Dest/b.txt");
@@ -1204,7 +1254,7 @@ fn copied_items_exclude_skipped_conflicts() {
     assert_eq!(outcome.server_copied, Some(vec![home_url("Src/b.txt")]));
 }
 
-/// 「キャンセル」は操作全体を `OperationCancelled` で止める。
+/// "Cancel" stops the whole operation with `OperationCancelled`.
 #[test]
 fn copy_items_cancel_aborts_operation() {
     let mut server = Server::new();
@@ -1238,8 +1288,9 @@ fn copy_items_cancel_aborts_operation() {
     copy.assert();
 }
 
-/// 「両方残す」は `resolve_duplicate_name` で決めた別名（`a.txt` → `a~1.txt`）へコピーする。
-/// 空き名の判定は宛先フォルダーを 1 度だけ列挙して行う。
+/// "Keep both" copies to the alternate name decided by `resolve_duplicate_name` (`a.txt` →
+/// `a~1.txt`). Whether a name is free is decided by enumerating the destination folder exactly
+/// once.
 #[test]
 fn copy_items_keep_both_sends_the_resolved_name() {
     let mut server = Server::new();
@@ -1288,11 +1339,12 @@ fn copy_items_keep_both_sends_the_resolved_name() {
     copy.assert();
     assert!(
         !conflict.overwrote(),
-        "既存を残したので上書き記録は立たない（Undo 対象から外さない）"
+        "the existing item was kept, so no overwrite record is set (not removed from Undo)"
     );
 }
 
-/// 移動の「両方残す」も 1 往復。`move_v2` の `to_path` に別名を載せる（移動＋改名を分けない）。
+/// "Keep both" for a move is also one round trip. The alternate name goes into the `to_path` of
+/// `move_v2` (move and rename are not split).
 #[test]
 fn move_items_keep_both_sends_the_resolved_name() {
     let mut server = Server::new();
@@ -1336,8 +1388,9 @@ fn move_items_keep_both_sends_the_resolved_name() {
     mv.assert();
 }
 
-/// フォルダー同士の上書きは投げる前に止める（既存フォルダーの中身ごと消してしまうため、
-/// Explorer / クロス FS コピーの「マージ」とは結果が別物になる・#1102 / #1124 と同じ判断）。
+/// An overwrite of a folder by a folder is stopped before sending (it would delete the existing
+/// folder along with its contents, so the result differs from the "merge" of Explorer / cross-FS
+/// copy; the same judgment as #1102 / #1124).
 #[test]
 fn copy_items_overwrite_folder_is_rejected_before_sending() {
     let mut server = Server::new();
@@ -1386,10 +1439,12 @@ fn copy_items_overwrite_folder_is_rejected_before_sending() {
     copy.assert();
 }
 
-/// 衝突検出のパス組み立ては、FS 境界のパス規約どおり**セグメントをエンコードしてから**繋ぐ。
+/// The path construction for conflict detection joins **after encoding the segments**, following
+/// the path convention at the FS boundary.
 ///
-/// 実名に `%` 由来の並びを含むと差が出る（`50%20off.txt` を素で繋ぐと `get_metadata` 側の
-/// デコードで `50 off.txt` に化け、宛先の同名を取り違える・#765 と同じ罠）。
+/// It makes a difference when the actual name contains a sequence that looks like a `%` escape
+/// (joining `50%20off.txt` as is turns it into `50 off.txt` in the decoding on the `get_metadata`
+/// side, and a same-named item at the destination is mistaken; the same trap as #765).
 #[test]
 fn copy_items_encodes_the_name_when_probing_for_conflicts() {
     let mut server = Server::new();
@@ -1431,8 +1486,10 @@ fn copy_items_encodes_the_name_when_probing_for_conflicts() {
     copy.assert();
 }
 
-/// 「すべて上書き」が確定した後（`needs_conflict_info()` が偽）は、比較材料のためのコピー元取得を省く。
-/// 省かないと多数選択の一括コピーで件数ぶんの往復をそのまま無駄に払う。
+/// After "Overwrite" has been confirmed with "Apply to all remaining files"
+/// (`needs_conflict_info()` is false), fetching the copy source for the comparison material is
+/// skipped. If it were not skipped, a bulk copy of many selected items would waste one round trip
+/// per item as is.
 #[test]
 fn copy_items_skips_comparison_metadata_when_not_asking() {
     let mut server = Server::new();
@@ -1463,7 +1520,8 @@ fn copy_items_skips_comparison_metadata_when_not_asking() {
         .create();
 
     let fs = create_test_fs(&server.url());
-    // `preapproved` は「上書きを事前承認済み」＝以後尋ねない状態（#940）。
+    // `preapproved` is "overwrite approved in advance" = the state in which nothing is asked from
+    // then on (#940).
     let noop = NoopJobUiDelegate;
     let mut conflict = ConflictResolver::preapproved(&noop);
     fs.copy_items(
@@ -1482,13 +1540,13 @@ fn copy_items_skips_comparison_metadata_when_not_asking() {
     copy.assert();
 }
 
-// ─── 宛先名の URL デコード（#1161）──────────────────────────────────────────
+// ─── URL decoding of the destination name (#1161) ──────────────────────────────────────────
 //
-// FS 境界の Dropbox パスは各セグメントが `path_display_to_url` でエンコード済み
-// （`My File.txt` → `My%20File.txt`）だが、`copy_v2` / `move_v2` の `from_path` / `to_path` は
-// デコード済みの API パスで送る契約。`src.file_name()` をそのまま繋ぐと `to_path` だけが
-// エンコードされたままになり、宛先に `My%20File.txt` という名前のファイルが作られる。
-// 進捗表示名で同じ罠を踏んだ #765 と同型。
+// Each segment of a Dropbox path at the FS boundary is already encoded by `path_display_to_url`
+// (`My File.txt` → `My%20File.txt`), but the contract is that the `from_path` / `to_path` of
+// `copy_v2` / `move_v2` are sent as decoded API paths. Joining `src.file_name()` as is would leave
+// only `to_path` encoded, and a file named `My%20File.txt` would be created at the destination.
+// The same type as #765, which fell into the same trap with the progress display name.
 
 #[test]
 fn copy_items_decodes_destination_name() {
@@ -1496,7 +1554,8 @@ fn copy_items_decodes_destination_name() {
     let probe = no_conflict_probe(&mut server, "/Dest/My File.txt");
     let m = server
         .mock("POST", "/files/copy_v2")
-        // 空白は境界のパスでは "%20"。宛先も実名（"My File.txt"）でなければならない。
+        // A space is "%20" in a boundary path. The destination must also be the actual name
+        // ("My File.txt").
         .match_body(Matcher::PartialJson(serde_json::json!({
             "from_path": "/Src/My File.txt",
             "to_path": "/Dest/My File.txt",
@@ -1627,21 +1686,24 @@ fn move_items_decodes_non_ascii_destination_name() {
     probe.assert();
 }
 
-/// 別名（`new_name`）が渡る経路は**デコードを挟まずそのまま使う**（#1161）。
+/// The route where an alternate name (`new_name`) is passed **uses it as is, without inserting a
+/// decode** (#1161).
 ///
-/// `duplicate_item` / 「両方残す」で渡る別名は既に実名なので、ここで一緒にデコードすると
-/// `%` を含む正当なファイル名が壊れる。別名側には**デコードすると別物になる** `%20` を、
-/// 元パス側には `%25`（＝実名の `%`）を置き、「宛先は素通し・元パスはデコード」の
-/// 両方が同時に成り立つことを見る。
+/// The alternate name passed by `duplicate_item` / "Keep both" is already an actual name, so
+/// decoding it together here would break a legitimate file name that contains `%`. The alternate
+/// name side gets `%20`, **which would become something else if decoded**, and the source path
+/// side gets `%25` (= the `%` of an actual name), to check that "the destination passes through
+/// and the source path is decoded" both hold at the same time.
 #[test]
 fn duplicate_item_uses_supplied_name_verbatim() {
     let mut server = Server::new();
     let m = server
         .mock("POST", "/files/copy_v2")
         .match_body(Matcher::PartialJson(serde_json::json!({
-            // 元パスの "%25" は実名の "%" へ戻る。
+            // The "%25" of the source path goes back to the "%" of the actual name.
             "from_path": "/Work/100%.txt",
-            // 別名の "%20" は空白へ戻さない（"Q1%20FY24.txt" という名前のファイルは作れる）。
+            // The "%20" of the alternate name is not turned back into a space (a file named
+            // "Q1%20FY24.txt" can be created).
             "to_path": "/Work/Q1%20FY24.txt",
         })))
         .with_status(200)
@@ -1666,10 +1728,11 @@ fn duplicate_item_uses_supplied_name_verbatim() {
 #[test]
 fn duplicate_item_copies_into_src_parent() {
     let mut server = Server::new();
-    // duplicate_parent は src.parent() を使うため copy 先は /Work。
+    // duplicate_parent uses src.parent(), so the copy destination is /Work.
     let m = server
         .mock("POST", "/files/copy_v2")
-        // 複製先は src.parent()="/Work" 配下 ＋ new_name。dest_dir="/Ignored" は使われない。
+        // The duplicate destination is under src.parent()="/Work" plus new_name. dest_dir="/Ignored"
+        // is not used.
         .match_body(Matcher::PartialJson(serde_json::json!({
             "from_path": "/Work/a.txt",
             "to_path": "/Work/a copy.txt",
@@ -1681,7 +1744,7 @@ fn duplicate_item_copies_into_src_parent() {
         .create();
 
     let fs = create_test_fs(&server.url());
-    // dest_dir は階層パス provider では無視され src.parent() が採用される。
+    // dest_dir is ignored by a hierarchical-path provider, and src.parent() is adopted.
     fs.duplicate_item(
         &home_url("Work/a.txt"),
         &home_url("Ignored"),
@@ -1694,14 +1757,14 @@ fn duplicate_item_copies_into_src_parent() {
     m.assert();
 }
 
-// ─── ダウンロード（reader, content API）─────────────────────────────────────
+// ─── Download (reader, content API) ─────────────────────────────────────
 
 #[test]
 fn open_read_streams_download_body() {
     let mut server = Server::new();
     let m = server
         .mock("POST", "/files/download")
-        // ダウンロード対象パスは Dropbox-API-Arg ヘッダーで渡す契約。
+        // The contract is that the path to download is passed in the Dropbox-API-Arg header.
         .match_header(
             "Dropbox-API-Arg",
             Matcher::Regex(r#""path":"/Work/a\.txt""#.to_string()),
@@ -1723,18 +1786,18 @@ fn open_read_streams_download_body() {
     m.assert();
 }
 
-// ─── アップロード（writer, content API）──────────────────────────────────────
+// ─── Upload (writer, content API) ──────────────────────────────────────
 
-/// 小さいファイル（< 4MB）はセッションを開かず simple upload で送る。
+/// A small file (< 4MB) is sent by a simple upload without opening a session.
 ///
-/// `DropboxWriter` の flush は自前の current-thread ランタイムを `block_on` するため、
-/// 既存ランタイムのない通常の `#[test]`（＋ 同期版 `Server`）で実行する。
+/// The flush of `DropboxWriter` does `block_on` on its own current-thread runtime, so run it in an
+/// ordinary `#[test]` with no existing runtime (plus the synchronous `Server`).
 #[test]
 fn open_write_small_uses_simple_upload() {
     let mut server = Server::new();
     let m = server
         .mock("POST", "/files/upload")
-        // simple upload は宛先 path ＋ mode=overwrite を Dropbox-API-Arg で渡す。
+        // A simple upload passes the destination path plus mode=overwrite in Dropbox-API-Arg.
         .match_header(
             "Dropbox-API-Arg",
             Matcher::AllOf(vec![
@@ -1757,12 +1820,13 @@ fn open_write_small_uses_simple_upload() {
     m.assert();
 }
 
-/// 0 バイトのファイルでも simple upload を 1 回だけ送る（#1080）。
+/// Even for a 0-byte file, a simple upload is sent exactly once (#1080).
 ///
-/// Dropbox は書き込み前の実体作成を要求しない（`requires_create_before_write` が false）ため、
-/// ここで送らないと 0 バイトのファイルをコピーしても Dropbox 側にファイルが作られないまま
-/// 成功扱いになる。`flush` は `Drop` からも呼ばれるので、`expect(1)` で 2 度目の空ボディ
-/// 上書きが起きないことも併せて確認する。
+/// Dropbox does not require creating the actual item before writing
+/// (`requires_create_before_write` is false), so without sending here, copying a 0-byte file would
+/// be treated as a success while no file is created on the Dropbox side. `flush` is also called
+/// from `Drop`, so `expect(1)` also confirms that a second overwrite with an empty body does not
+/// happen.
 #[test]
 fn open_write_empty_file_uploads_once() {
     let mut server = Server::new();
@@ -1775,7 +1839,7 @@ fn open_write_empty_file_uploads_once() {
                 Matcher::Regex(r#""mode":"overwrite""#.to_string()),
             ]),
         )
-        // 長さ 0 のボディでも長さを明示する（reqwest は付けない）。
+        // State the length explicitly even for a zero-length body (reqwest does not attach it).
         .match_header("content-length", "0")
         .expect(1)
         .with_status(200)
@@ -1786,19 +1850,21 @@ fn open_write_empty_file_uploads_once() {
     let mut writer = fs
         .open_write(&home_url("empty.txt"), Some(0), None, None)
         .expect("open_write should succeed");
-    // 1 バイトも書かずに flush する（0 バイトのファイルをコピーしたときの経路）。
+    // Flush without writing a single byte (the route when a 0-byte file is copied).
     writer.flush().expect("flush should upload an empty file");
     drop(writer);
 
     m.assert();
 }
 
-/// 1 バイトも書かれず明示的な `flush()` も経ていない writer は、`Drop` で何も送らない（#1080）。
+/// A writer to which not a single byte was written and which never went through an explicit
+/// `flush()` sends nothing on `Drop` (#1080).
 ///
-/// `cross_fs_copy_items` は writer を作った直後・最初の `write` の前にキャンセル判定と
-/// `reader.read()` を行うため、そこで中断すると未使用の writer が `Drop` される。ここで空ボディを
-/// 送ると `mode: overwrite` なので、**既存ファイルへの上書きコピーを中断しただけで宛先が
-/// 0 バイトになる**。空ファイルの確定を許すのは明示的な `flush()` だけ。
+/// `cross_fs_copy_items` performs the cancellation check and `reader.read()` right after creating
+/// the writer and before the first `write`, so if it is interrupted there, the unused writer is
+/// `Drop`ped. Sending an empty body here would, because of `mode: overwrite`, **make the
+/// destination 0 bytes just by interrupting an overwrite copy onto an existing file**. Only an
+/// explicit `flush()` is allowed to finalize an empty file.
 #[test]
 fn open_write_unused_writer_sends_nothing_on_drop() {
     let mut server = Server::new();
@@ -1812,18 +1878,20 @@ fn open_write_unused_writer_sends_nothing_on_drop() {
     let writer = fs
         .open_write(&home_url("victim.txt"), Some(5), None, None)
         .expect("open_write should succeed");
-    // 書き込みも flush もせずに捨てる（キャンセル／読み取り失敗で中断した経路）。
+    // Discard it without writing or flushing (the route interrupted by cancellation or a read
+    // failure).
     drop(writer);
 
     m.assert();
 }
 
-/// アップロードが失敗しても `Drop` が空ボディを送り直さない（#1080）。
+/// Even if the upload fails, `Drop` does not resend an empty body (#1080).
 ///
-/// `flush` は `Drop` からも呼ばれる。「1 度でも送ったか」を**成功時だけ**立てると、
-/// 転送が失敗したあとに `Drop` の 2 度目の `flush` が空ボディを送り、失敗したはずの
-/// 宛先に 0 バイトのファイルができてしまう。送信は 1 回だけであることを `expect(1)` で
-/// 検証する（2 度目が飛ぶと受信 2 件で `assert` が落ちる）。
+/// `flush` is also called from `Drop`. If "has it been sent even once" were set **only on
+/// success**, the second `flush` from `Drop` after a failed transfer would send an empty body, and
+/// a 0-byte file would appear at the destination that should have failed. That the send happens
+/// exactly once is verified with `expect(1)` (if a second one went out, the `assert` would fail
+/// with 2 received).
 #[test]
 fn open_write_failure_does_not_resend_empty_body_on_drop() {
     let mut server = Server::new();
@@ -1845,15 +1913,15 @@ fn open_write_failure_does_not_resend_empty_body_on_drop() {
     m.assert();
 }
 
-/// 4MB を超えるデータは Upload Session（start → append_v2 → finish）へ切り替える。
+/// Data over 4MB switches to an Upload Session (start → append_v2 → finish).
 ///
-/// 5MB を 2 回書くと、1 回目で start、2 回目で append_v2、flush で finish が呼ばれる。
+/// Writing 5MB twice calls start on the first, append_v2 on the second, and finish on flush.
 #[test]
 fn open_write_large_uses_upload_session() {
     let mut server = Server::new();
     let start = server
         .mock("POST", "/files/upload_session/start")
-        // セッション開始は close=false（追記継続）を送る。
+        // Starting the session sends close=false (appending continues).
         .match_header(
             "Dropbox-API-Arg",
             Matcher::Regex(r#""close":false"#.to_string()),
@@ -1861,8 +1929,9 @@ fn open_write_large_uses_upload_session() {
         .with_status(200)
         .with_body(r#"{"session_id":"SID"}"#)
         .create();
-    // 2 チャンク目の追記は start で得た session_id と、直前までにアップロード済みの
-    // オフセット（1 チャンク分 = 4194304）を cursor に載せる契約。
+    // The contract is that the append of the second chunk puts into the cursor the session_id
+    // obtained at start and the offset already uploaded up to just before (one chunk =
+    // 4194304).
     let append = server
         .mock("POST", "/files/upload_session/append_v2")
         .match_header(
@@ -1875,7 +1944,7 @@ fn open_write_large_uses_upload_session() {
         .with_status(200)
         .with_body("")
         .create();
-    // finish は累積オフセット（2 チャンク = 8388608）と commit 先 path を送る。
+    // finish sends the cumulative offset (two chunks = 8388608) and the commit destination path.
     let finish = server
         .mock("POST", "/files/upload_session/finish")
         .match_header(
@@ -1909,20 +1978,21 @@ fn open_write_large_uses_upload_session() {
     finish.assert();
 }
 
-/// Dropbox の `files/delete_v2` は trash 行きのため、恒久削除は宣言しない（#862）。
+/// Dropbox's `files/delete_v2` sends to the trash, so permanent deletion is not declared (#862).
 #[test]
 fn test_does_not_declare_permanent_delete() {
     assert!(!DropboxProvider::create().deletes_permanently());
 }
 
-/// Dropbox の `delete_v2` はごみ箱行きで、ファイルは ID、フォルダーは削除前に控えた配下を鍵に戻せる
-/// （#2751）ので、復元可能なごみ箱送りを宣言する（#2713）。
+/// Dropbox's `delete_v2` sends to the trash, and a file can be restored by ID and a folder by the
+/// contents noted down before the deletion as the key (#2751), so "sent to the trash restorably"
+/// is declared (#2713).
 #[test]
 fn test_declares_restorable_trash() {
     assert!(DropboxProvider::create().trashes_restorably());
 }
 
-// ─── ごみ箱からの復元（#2713）────────────────────────────────────────────────
+// ─── Restoring from the trash (#2713) ────────────────────────────────────────────────
 
 fn mock_delete(server: &mut Server, path: &str, body: &str) -> mockito::Mock {
     server
@@ -1933,7 +2003,8 @@ fn mock_delete(server: &mut Server, path: &str, body: &str) -> mockito::Mock {
         .create()
 }
 
-/// ファイルの削除は応答の `id` を鍵（`trash`）にし、元の URL を `src` に残す。
+/// Deleting a file uses the `id` of the response as the key (`trash`) and leaves the original URL
+/// in `src`.
 #[test]
 fn trash_one_file_returns_id_key() {
     let mut server = Server::new();
@@ -1955,9 +2026,9 @@ fn trash_one_file_returns_id_key() {
     );
 }
 
-// ─── フォルダーのごみ箱送りと復元（#2751）──────────────────────────────────
+// ─── Sending a folder to the trash and restoring it (#2751) ──────────────────────────────────
 
-/// `list_folder {recursive}` の起点 `path` へ返す 1 ページ。
+/// One page returned for the origin `path` of `list_folder {recursive}`.
 fn mock_tree(server: &mut Server, path: &str, entries: serde_json::Value) -> mockito::Mock {
     server
         .mock("POST", "/files/list_folder")
@@ -1975,7 +2046,7 @@ fn tree_entry(tag: &str, lower: &str, name: &str, id: &str, rev: &str) -> serde_
     serde_json::json!({ ".tag": tag, "path_lower": lower, "name": name, "id": id, "rev": rev })
 }
 
-/// `/d` = { a.txt（id:A / rev 1）, E/（空）}
+/// `/d` = { a.txt (id:A / rev 1), E/ (empty) }
 fn d_tree() -> serde_json::Value {
     serde_json::json!([
         tree_entry("folder", "/d", "d", "id:D", ""),
@@ -2000,8 +2071,10 @@ fn d_key() -> PathBuf {
 const FOLDER_DELETED: &str = r#"{"metadata":{".tag":"folder","id":"id:D","name":"d"}}"#;
 const NOT_FOLDER_409: &str = r#"{"error_summary":"path/not_folder/..","error":{".tag":"path"}}"#;
 
-/// フォルダーは削除の**前に**配下を控え、その控えを鍵にする。
-/// 落ちる条件: 控えない（取り消せない記録のまま）／空のフォルダーが控えに載らない。
+/// For a folder, the items under it are noted down **before** the deletion, and that note becomes
+/// the key.
+/// Fails when: nothing is noted down (it stays a record that cannot be undone) / an empty folder
+/// does not appear in the note.
 #[test]
 fn trash_one_folder_records_manifest_key() {
     let mut server = Server::new();
@@ -2020,8 +2093,10 @@ fn trash_one_folder_records_manifest_key() {
     );
 }
 
-/// ファイルの削除は列挙が `not_folder` を返すだけで、鍵は今までどおり id。
-/// 落ちる条件: `not_folder` を列挙の失敗として扱い削除まで止める／鍵が変わる。
+/// Deleting a file only gets `not_folder` back from the enumeration, and the key stays the id as
+/// before.
+/// Fails when: `not_folder` is treated as an enumeration failure and the deletion is stopped too /
+/// the key changes.
 #[test]
 fn trash_one_file_probes_not_folder_and_returns_id_key() {
     let mut server = Server::new();
@@ -2039,8 +2114,9 @@ fn trash_one_file_probes_not_folder_and_returns_id_key() {
     assert_eq!(trashed[0].trash, PathBuf::from("id:AXa"));
 }
 
-/// 往復の数が上限を超えるフォルダーは控えない（材料なしの削除のまま）。削除そのものは行う。
-/// 落ちる条件: 上限を超えても控える／削除を止める。
+/// A folder whose number of round trips exceeds the limit is not noted down (the deletion stays
+/// without material). The deletion itself is performed.
+/// Fails when: it is noted down even over the limit / the deletion is stopped.
 #[test]
 fn trash_one_folder_over_limit_returns_none() {
     let mut server = Server::new();
@@ -2064,8 +2140,9 @@ fn trash_one_folder_over_limit_returns_none() {
     assert_eq!(outcome.deleted, vec![home_url("d")]);
 }
 
-/// 列挙に失敗しても削除は行い、そのフォルダーは鍵なし（取り消せない記録）にする。
-/// 落ちる条件: 列挙の失敗で削除まで止める。
+/// Even if the enumeration fails, the deletion is performed, and that folder gets no key (a record
+/// that cannot be undone).
+/// Fails when: an enumeration failure stops the deletion too.
 #[test]
 fn trash_one_listing_failure_still_deletes() {
     let mut server = Server::new();
@@ -2079,8 +2156,9 @@ fn trash_one_listing_failure_still_deletes() {
     assert_eq!(outcome.deleted, vec![home_url("d")]);
 }
 
-/// ファイル 1 件＋控えの取れたフォルダー 1 件の削除は、両方が材料に載る（取り消せる）。
-/// 落ちる条件: フォルダーを含む削除が今までどおり取り消せない。
+/// Deleting one file plus one folder for which a note could be taken puts both into the material
+/// (it can be undone).
+/// Fails when: a deletion that includes a folder still cannot be undone, as before.
 #[test]
 fn delete_items_with_folder_has_material() {
     let mut server = Server::new();
@@ -2158,8 +2236,10 @@ fn mock_mkdir(server: &mut Server, path: &str, expect: usize) -> mockito::Mock {
         .create()
 }
 
-/// 元の場所が空いていれば、控えた rev でファイルを戻し、空のフォルダーを作り直す。
-/// 落ちる条件: rev を取り違える／空のフォルダーが戻らない／実績が鍵で返らない。
+/// If the original location is free, the files are restored with the noted rev and the empty
+/// folders are recreated.
+/// Fails when: the rev is mixed up / an empty folder does not come back / the results are not
+/// returned by key.
 #[test]
 fn untrash_folder_restores_files_by_recorded_rev_and_recreates_empty_dirs() {
     let mut server = Server::new();
@@ -2174,9 +2254,10 @@ fn untrash_folder_restores_files_by_recorded_rev_and_recreates_empty_dirs() {
     assert_eq!(outcome.restored, vec![d_key()]);
 }
 
-/// 元の場所に利用者のファイルを含む同名フォルダーがあれば何も呼ばない
-/// （`files/restore` はその中へ合流し、同名なら黙って上書きする。実測）。
-/// 落ちる条件: 利用者のフォルダーへ合流・上書きする。
+/// If a same-named folder containing the user's files exists at the original location, nothing is
+/// called (`files/restore` merges into it, and silently overwrites a same-named file;
+/// measurement).
+/// Fails when: it merges into or overwrites the user's folder.
 #[test]
 fn untrash_folder_with_foreign_file_is_conflict_without_restore() {
     let mut server = Server::new();
@@ -2198,8 +2279,10 @@ fn untrash_folder_with_foreign_file_is_conflict_without_restore() {
     assert!(outcome.restored.is_empty() && outcome.gone.is_empty());
 }
 
-/// 途中まで戻した続き（生きているのは控えの id だけ）なら、足りない分だけ戻す。
-/// 落ちる条件: 戻し済みのファイルを再び restore する（実測で複製や上書きの元になる）。
+/// For the continuation of a partial restore (only ids from the note are live), only the missing
+/// ones are restored.
+/// Fails when: an already restored file is restored again (by measurement a source of duplicates
+/// and overwrites).
 #[test]
 fn untrash_folder_resumes_restoring_only_missing() {
     let mut server = Server::new();
@@ -2221,8 +2304,9 @@ fn untrash_folder_resumes_restoring_only_missing() {
     assert_eq!(outcome.restored, vec![d_key()]);
 }
 
-/// `in_progress`（受け付けたが未完了）は失敗にせず、同じ id で生きるまで待つ。restore は呼び直さない。
-/// 落ちる条件: `in_progress` を失敗扱いにする／呼び直して複製を作る。
+/// `in_progress` (accepted but not finished) is not made a failure; wait until it is live with the
+/// same id. restore is not called again.
+/// Fails when: `in_progress` is treated as a failure / it is called again and makes a duplicate.
 #[test]
 fn untrash_folder_in_progress_waits_until_live() {
     let mut server = Server::new();
@@ -2249,8 +2333,9 @@ fn untrash_folder_in_progress_waits_until_live() {
     assert_eq!(outcome.restored, vec![d_key()]);
 }
 
-/// 待ちきれなければエラーで止め、記録は残す（gone にしない）。restore は呼び直さない。
-/// 落ちる条件: 打ち切りで gone にして記録を捨てる／呼び直す。
+/// If the wait runs out, stop with an error and keep the record (do not make it gone). restore is
+/// not called again.
+/// Fails when: the cut-off makes it gone and discards the record / it is called again.
 #[test]
 fn untrash_folder_in_progress_times_out_and_stops() {
     let mut server = Server::new();
@@ -2276,8 +2361,8 @@ fn untrash_folder_in_progress_times_out_and_stops() {
     assert!(outcome.restored.is_empty() && outcome.gone.is_empty());
 }
 
-/// 全ファイルがもう戻せなければ gone。空の器だけ作り直さない。
-/// 落ちる条件: 記録が Undo の先頭に居座る／空のフォルダーだけ作る。
+/// If no file can be restored any more, gone. Do not recreate only an empty container.
+/// Fails when: the record squats at the top of Undo / only the empty folders are created.
 #[test]
 fn untrash_folder_all_gone_is_path_not_found() {
     let mut server = Server::new();
@@ -2315,7 +2400,8 @@ fn restore_key(
     )
 }
 
-/// 元の場所にファイルが居座っていれば何も呼ばない。落ちる条件: ファイルの下へ戻そうとする。
+/// If a file squats at the original location, nothing is called. Fails when: it tries to restore
+/// under the file.
 #[test]
 fn untrash_folder_over_a_file_is_conflict() {
     let mut server = Server::new();
@@ -2327,8 +2413,9 @@ fn untrash_folder_over_a_file_is_conflict() {
     assert!(matches!(result, Err(AppError::AlreadyExists(n)) if n == "d"));
 }
 
-/// 中身の無いフォルダーの控えは空で、戻すときは起点自身を作り直す。
-/// 落ちる条件: 何も作らずに成功を返す（空のフォルダーが戻らない）。
+/// The note of a folder with no contents is empty, and on restoring, the origin itself is
+/// recreated.
+/// Fails when: it creates nothing and returns success (the empty folder does not come back).
 #[test]
 fn untrash_empty_folder_recreates_the_folder_itself() {
     let mut server = Server::new();
@@ -2347,8 +2434,8 @@ fn untrash_empty_folder_recreates_the_folder_itself() {
     assert_eq!(outcome.restored, vec![key]);
 }
 
-/// 空のフォルダーの位置にファイルが居座っていれば `AlreadyExists`。
-/// 落ちる条件: `path/conflict/file` をフォルダーの既存と同じく成功扱いにする。
+/// If a file squats at the position of an empty folder, `AlreadyExists`.
+/// Fails when: `path/conflict/file` is treated as a success just like an existing folder.
 #[test]
 fn untrash_folder_empty_dir_blocked_by_a_file_is_conflict() {
     let mut server = Server::new();
@@ -2367,8 +2454,10 @@ fn untrash_folder_empty_dir_blocked_by_a_file_is_conflict() {
     assert!(outcome.restored.is_empty());
 }
 
-/// 一部のファイルだけもう戻せないときは、残りを戻して成功（失った分は Dropbox のごみ箱にも無い）。
-/// 落ちる条件: 1 件の欠けで全体を gone にして、戻せた分の記録まで捨てる／途中で止める。
+/// When only some files can no longer be restored, the rest are restored and it succeeds (the lost
+/// ones are no longer in the Dropbox trash either).
+/// Fails when: one missing item makes the whole gone and discards the record even for those that
+/// could be restored / it stops midway.
 #[test]
 fn untrash_folder_partly_gone_restores_the_rest() {
     let mut server = Server::new();
@@ -2407,7 +2496,8 @@ fn untrash_folder_partly_gone_restores_the_rest() {
     assert_eq!(outcome.restored, vec![key]);
 }
 
-/// 控えを取る列挙は `has_more` なら続きを読む。落ちる条件: 1 ページ目だけで控える（配下が欠ける）。
+/// The enumeration that takes the note reads on when `has_more`. Fails when: it notes down from
+/// page 1 only (the items under it go missing).
 #[test]
 fn trash_one_folder_reads_every_page() {
     let mut server = Server::new();
@@ -2449,9 +2539,10 @@ fn trash_one_folder_reads_every_page() {
     assert_eq!(trashed[0].trash, d_key());
 }
 
-/// 控えの id でも、控えと別の場所に居れば（利用者が改名した）戻さない。
-/// 落ちる条件: id だけで「戻し済み」と読み、改名された利用者の `b.txt` を id:B の restore で上書きする
-/// （PR#2786 P2）。
+/// Even an id from the note is not restored if it sits somewhere other than where the note says
+/// (the user renamed it).
+/// Fails when: "already restored" is read from the id alone, and the user's renamed `b.txt` is
+/// overwritten by the restore of id:B (PR#2786 P2).
 #[test]
 fn untrash_folder_with_manifest_id_at_another_place_is_conflict() {
     let mut server = Server::new();
@@ -2488,9 +2579,10 @@ fn untrash_folder_with_manifest_id_at_another_place_is_conflict() {
     assert!(outcome.restored.is_empty());
 }
 
-/// 空のフォルダー 2 件をまとめて戻し、片方だけ衝突したとき、実績は戻せた方の鍵だけ。
-/// 落ちる条件: 両者が同じ鍵になり、衝突した方まで「戻した」と報告される
-/// （履歴が丸ごと Redo 側へ移り、`Y` が利用者の項目を消す。PR#2786 P1）。
+/// When two empty folders are restored together and only one conflicts, the results hold only the
+/// key of the one that could be restored.
+/// Fails when: both get the same key, and even the one that conflicted is reported as "restored"
+/// (the whole history moves to the Redo side, and `Y` deletes the user's item. PR#2786 P1).
 #[test]
 fn restoring_two_empty_folders_reports_only_the_one_restored() {
     let mut server = Server::new();
@@ -2540,8 +2632,9 @@ fn restoring_two_empty_folders_reports_only_the_one_restored() {
     assert_eq!(outcome.restored, vec![kd]);
 }
 
-/// フォルダーの中の往復の合間で取消を見る（1 項目に何分もかかりうるため）。
-/// 落ちる条件: 取消を見ずに restore を呼び続ける。
+/// Cancellation is checked between the round trips inside a folder (because a single item can
+/// take minutes).
+/// Fails when: restore keeps being called without checking cancellation.
 #[tokio::test]
 async fn untrash_folder_stops_on_cancel() {
     use crate::infrastructure::rest_cloud_filesystem::CloudHttp;
@@ -2642,8 +2735,9 @@ fn untrash_restores_deleted_file() {
     assert_eq!(outcome.restored, vec![PathBuf::from("id:AXa")]);
 }
 
-/// 元のパスに別の項目が生きているなら `files/restore` を呼ばない（呼ぶと黙って上書きする）。
-/// 落ちる条件: 上書きしてしまう実装。
+/// If a different item is live at the original path, `files/restore` is not called (calling it
+/// would silently overwrite).
+/// Fails when: an implementation that overwrites.
 #[test]
 fn untrash_live_other_item_is_conflict_without_restore() {
     let mut server = Server::new();
@@ -2717,10 +2811,10 @@ fn untrash_restore_invalid_revision_is_path_not_found() {
     assert_eq!(outcome.gone, vec![PathBuf::from("id:AXa")]);
 }
 
-// ─── 外部オープン（#858）─────────────────────────────────────────────────────
+// ─── External open (#858) ─────────────────────────────────────────────────────
 
-/// Dropbox Web はフォルダーを開いて 1 件をプレビューする作りなので、項目 URL を
-/// `…/home/{親}?preview={名前}` へ整える。API 往復は不要。
+/// Dropbox Web is built to open a folder and preview one item in it, so the item URL is shaped
+/// into `…/home/{parent}?preview={name}`. No API round trip is needed.
 #[test]
 fn browser_url_points_at_the_file_preview() {
     let fs = create_test_fs("https://api.dropboxapi.com/2");
@@ -2735,7 +2829,8 @@ fn browser_url_points_at_the_file_preview() {
     );
 }
 
-/// ルート直下のファイルでも親は `…/home` になり、形が崩れない。
+/// Even for a file directly under the root, the parent becomes `…/home` and the shape does not
+/// break.
 #[test]
 fn browser_url_handles_root_level_file() {
     let fs = create_test_fs("https://api.dropboxapi.com/2");
@@ -2745,7 +2840,7 @@ fn browser_url_handles_root_level_file() {
     assert_eq!(url, "https://www.dropbox.com/home?preview=q4.xlsx");
 }
 
-/// Dropbox は Office 直リンクを持たないため、実行は必ずブラウザー経路へ落ちる（#858）。
+/// Dropbox has no direct Office link, so execution always falls to the browser route (#858).
 #[test]
 fn document_url_is_unavailable() {
     let fs = create_test_fs("https://api.dropboxapi.com/2");
@@ -2755,14 +2850,15 @@ fn document_url_is_unavailable() {
     );
 }
 
-// ─── サーバーサイド検索（#1301）──────────────────────────────────────────
+// ─── Server-side search (#1301) ──────────────────────────────────────────
 
-/// 名前検索は `files/search_v2` へ、**基底を `options.path` に載せ**、`filename_only` を
-/// 立てて送る。
+/// A name search is sent to `files/search_v2` with **the base put in `options.path`** and
+/// `filename_only` set.
 ///
-/// `options.path` が抜けるとドライブ全体が対象になり、フォルダーを起点に絞ったつもりが
-/// 無関係な場所のファイルまで並ぶ。結果を見ても「たまたま無かった」と区別できないため、
-/// 要求ボディで固定する。
+/// If `options.path` is missing, the whole drive becomes the target, and files from unrelated
+/// places line up even though the search was meant to be narrowed to a folder as the origin.
+/// Looking at the results alone, this cannot be told apart from "there happened to be none", so it
+/// is pinned by the request body.
 #[test]
 fn search_sends_the_base_folder_and_filename_only() {
     let mut server = Server::new();
@@ -2797,17 +2893,19 @@ fn search_sends_the_base_folder_and_filename_only() {
         &mut sink,
         None,
     )
-    .expect("検索は成功するべき");
+    .expect("search should succeed");
 
     m.assert();
     assert_eq!(sink.items.len(), 1);
     assert_eq!(sink.items[0].name, "report.txt");
-    // 結果のパスは Web URL 形式。ここが API パスのままだと、開くことも列挙することもできない。
+    // The path of the result is in the Web URL form. If this stayed an API path, it could be
+    // neither opened nor enumerated.
     assert_eq!(sink.items[0].path, home_url("Work/Sub/report.txt"));
     assert_eq!(sink.items[0].size, 12);
 }
 
-/// `content:` を指定したときだけ `filename_only` を落とす（＝本文も索引対象にする）。
+/// `filename_only` is dropped only when `content:` is specified (= the body text is also made a
+/// target of the index).
 #[test]
 fn search_enables_full_text_for_content_queries() {
     let mut server = Server::new();
@@ -2835,8 +2933,8 @@ fn search_enables_full_text_for_content_queries() {
     m.assert();
 }
 
-/// `has_more` の間は `search/continue_v2` でカーソルを進める。カーソルを無視すると
-/// 1 ページ目だけで打ち切られ、「見つからない」と誤読される。
+/// While `has_more`, the cursor is advanced with `search/continue_v2`. If the cursor were ignored,
+/// it would be cut off at page 1 and misread as "not found".
 #[test]
 fn search_follows_the_continuation_cursor() {
     let mut server = Server::new();
@@ -2872,7 +2970,7 @@ fn search_follows_the_continuation_cursor() {
     assert_eq!(names, vec!["a.txt", "b.txt"]);
 }
 
-/// 実体を持たない一致（`.tag` が `metadata` 以外）は捨てる。
+/// A match with no actual item (`.tag` other than `metadata`) is discarded.
 #[test]
 fn search_skips_matches_without_metadata() {
     let mut server = Server::new();
@@ -2897,10 +2995,12 @@ fn search_skips_matches_without_metadata() {
     assert_eq!(names, vec!["ok.txt"]);
 }
 
-/// **サーバーサイド検索の結果にも「場所」列が出る**（#1301 × #1303）。
+/// **The "Location" column also appears for server-side search results** (#1301 × #1303).
 ///
-/// 所在は `path_display` の親部分から起点ぶんを落として組む。起点直下（`None`）・1 段下・
-/// 起点の外、の 3 通りを並べる。1 つだけだと「常に親の名前を出す」実装でも緑になる。
+/// The location is built from the parent part of `path_display` with the origin's portion dropped.
+/// Three cases are lined up: directly under the origin (`None`), one level below, and outside the
+/// origin. With only one, even an implementation that "always emits the parent's name" would be
+/// green.
 #[test]
 fn search_results_carry_their_location_relative_to_the_base() {
     let mut server = Server::new();
@@ -2942,17 +3042,20 @@ fn search_results_carry_their_location_relative_to_the_base() {
         vec![
             ("direct.txt".to_string(), None),
             ("nested.txt".to_string(), Some("2024/Q1".to_string())),
-            // `/Work` は `/Workshop` の接頭辞。境界を見ずに切ると `shop` になる。
+            // `/Work` is a prefix of `/Workshop`. Cutting without looking at the boundary gives
+            // `shop`.
             ("outside.txt".to_string(), Some("Workshop".to_string())),
         ]
     );
 }
 
-/// **起点と `path_display` の大小がずれても所在は相対化される**（#1301 のレビュー指摘）。
+/// **Even when the case of the origin and `path_display` differs, the location is made relative**
+/// (review finding of #1301).
 ///
-/// 起点はアドレス入力や保存済みパス由来、`path_display` はサーバーの表示表記由来なので、
-/// 同じフォルダーでも大小が食い違う。Dropbox は `name_equivalence()` が `IgnoreCase`。
-/// 大小区別で比べていると所在が `Sub` ではなく `Work/Sub` になる。
+/// The origin comes from address input or a saved path and `path_display` from the server's
+/// display spelling, so even for the same folder the case disagrees. For Dropbox,
+/// `name_equivalence()` is `IgnoreCase`. If the comparison were case-sensitive, the location would
+/// be `Work/Sub` instead of `Sub`.
 #[test]
 fn search_locations_ignore_case_differences_between_base_and_response() {
     let mut server = Server::new();
@@ -2973,7 +3076,7 @@ fn search_locations_ignore_case_differences_between_base_and_response() {
 
     let fs = create_test_fs(&server.url());
     let mut sink = VecSink::default();
-    // 起点は小文字。応答は `Work`。
+    // The origin is lowercase. The response is `Work`.
     fs.search(&home_url("work"), &SearchQuery::new("txt"), &mut sink, None)
         .unwrap();
 
@@ -2996,12 +3099,12 @@ fn search_locations_ignore_case_differences_between_base_and_response() {
     );
 }
 
-/// 表示名は出せないと表明する（#1791）。
+/// It declares that it cannot produce a display name (#1791).
 ///
-/// Dropbox の境界パスは各セグメントがパーセントエンコードされた URL なので、そこから取った
-/// 名前は表示に使えない（トレイト既定の `Path::file_name()` は
-/// `%E6%97%A5%E6%9C%AC%E8%AA%9E` をそのまま返し、タブがその綴りになっていた）。実名を持つ
-/// ドメイン側（`VirtualPath::file_name()`）へ呼び出し元を落とすため、ここは `None`。
+/// A Dropbox boundary path is a URL whose segments are percent-encoded, so a name taken from it
+/// cannot be used for display (the trait default `Path::file_name()` returned
+/// `%E6%97%A5%E6%9C%AC%E8%AA%9E` as is, and the tab showed that spelling). To drop the caller down
+/// to the domain side that holds the actual name (`VirtualPath::file_name()`), this is `None`.
 #[test]
 fn display_name_is_not_taken_from_the_encoded_boundary_path() {
     let fs = create_test_fs("https://api.dropboxapi.com/2");
@@ -3013,7 +3116,8 @@ fn display_name_is_not_taken_from_the_encoded_boundary_path() {
     assert_eq!(fs.get_display_name(&home_url("")), None);
 }
 
-/// 能力宣言の境界。送る語が無い条件と空フォルダー条件は引き受けず、再帰走査へ譲る。
+/// The boundary of the capability declaration. A condition with no word to send and an
+/// empty-folder condition are not taken on and are yielded to the recursive scan.
 #[test]
 fn search_capability_requires_a_needle() {
     let fs = create_test_fs("https://api.dropboxapi.com/2");
@@ -3024,11 +3128,12 @@ fn search_capability_requires_a_needle() {
     assert!(!fs.supports_search(&base, &SearchQuery::parse_omnibar_text("x empty:folders")));
 }
 
-/// タイムスタンプ変更の宣言と実装が対であること（#1846）。
+/// The declaration of timestamp change and the implementation are paired (#1846).
 ///
-/// Dropbox は id ベースの契約ハーネスには乗らないが、この 1 本だけはケース記述を要さないので
-/// Box / Google Drive と同じものを通す。Dropbox API v2 に更新日時を設定する手段は無いので、
-/// 宣言は `None`・実装は既定の `Err(Unsupported)` の側で対になる。
+/// Dropbox does not fit the ID-based contract harness, but this single test needs no case
+/// description, so the same one as Box / Google Drive is run. The Dropbox API v2 has no means to
+/// set the modified time, so the declaration is `None` and the implementation is on the side of the
+/// default `Err(Unsupported)`, and the two are paired.
 #[tokio::test]
 async fn timestamp_declaration_matches_implementation() {
     crate::infrastructure::rest_cloud_test_support::assert_timestamp_declaration_matches_implementation::<
@@ -3037,10 +3142,11 @@ async fn timestamp_declaration_matches_implementation() {
     .await;
 }
 
-// ─── create_file: 排他的作成（#2627）────────────────────────────────────────
+// ─── create_file: exclusive creation (#2627) ────────────────────────────────────────
 
-/// `strict_conflict: true` が載ること。無いと、同一内容（空）の既存に 200 で既存のメタデータが
-/// 返り、他者の空ファイルを自分が作った物として扱ってしまう（実測 2026-10-13）。
+/// `strict_conflict: true` is carried. Without it, an existing item with identical (empty) content
+/// gets a 200 with the existing metadata, and someone else's empty file is treated as if we had
+/// created it (measurement 2026-10-13).
 #[test]
 fn create_file_sends_strict_conflict() {
     let mut server = Server::new();
@@ -3077,7 +3183,7 @@ fn create_file_maps_path_conflict_to_already_exists() {
     assert!(matches!(err, AppError::AlreadyExists(_)), "{err:?}");
 }
 
-/// `path/not_found` など別の 409 は `AlreadyExists` にしない。
+/// Another 409 such as `path/not_found` is not made `AlreadyExists`.
 #[test]
 fn create_file_does_not_map_other_409_to_already_exists() {
     let mut server = Server::new();

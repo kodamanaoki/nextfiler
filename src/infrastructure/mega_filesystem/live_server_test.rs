@@ -1,30 +1,34 @@
-//! 実 MEGA アカウントに対するライブ検証（#2536、`#[ignore]`・CI 非対象）。
+//! Live verification against a real MEGA account (#2536, `#[ignore]`, not run in CI).
 //!
-//! モック（mockito）は**こちらが決めた応答**しか返さないため、ここは本物の MEGA に対して
-//! end-to-end で確かめる。特に「同名のノードを拒まない」「`p` に `v:4` / `f` に `ca:1` を付けると
-//! 新ノードが返らない・古いツリーが返る」「上書きで新ノードができる」「CTR 復号と condensed MAC の
-//! 一致」など、**実測で見つけた癖**を FS が正しく扱えているかはここでしか分からない。
+//! A mock (mockito) returns only **responses that we decided**, so this is checked end to end
+//! against the real MEGA. Whether the FS handles the **quirks found by measurement** correctly can
+//! be known only here, in particular "it does not refuse a node with the same name", "attaching
+//! `v:4` to `p` / `ca:1` to `f` returns no new node and returns the old tree", "an overwrite
+//! produces a new node", and "the CTR decryption matches the condensed MAC".
 //!
-//! # 資格情報は保存済みセッションを再開する（パスワードを使わない）
+//! # The credentials resume a saved session (the password is not used)
 //!
-//! アプリで一度「MEGA に接続」して保存したセッション（DPAPI）を `MegaConnections::resolve` で
-//! 再開する。**パスワードも 2 段階認証コードも環境変数に載せない**:
+//! It resumes, with `MegaConnections::resolve`, the session (DPAPI) saved by "Connect to MEGA" once
+//! in the app. **Neither the password nor the two-factor code is put in an environment variable**:
 //!
 //! ```text
-//! set NEXTFILER_MEGA_LOGIN=<アプリで接続したときのメールアドレス>
+//! set NEXTFILER_MEGA_LOGIN=<the email address used when connecting in the app>
 //! cargo test --lib mega_filesystem::live_server_test -- --ignored --nocapture --test-threads=1
 //! ```
 //!
-//! `*` を渡すと**登録済みの MEGA 接続がちょうど 1 つならそれ**を使う（`resolve("")` と同じ規則。
-//! 複数あれば曖昧として失敗する）。ログイン名をコマンド行に書かずに済む。
+//! Passing `*` uses **the registered MEGA connection if there is exactly one** (the same rule as
+//! `resolve("")`; if there are several it fails as ambiguous). This saves writing the sign-in name on
+//! the command line.
 //!
-//! 環境変数が未設定なら**テストは何も検証せずに成功で抜ける**。
+//! If the environment variable is not set, **the test exits successfully without verifying
+//! anything**.
 //!
-//! # 触るのは自分で作ったフォルダーの中だけ
+//! # Only the folder one created oneself is touched
 //!
-//! Cloud Drive のルート直下に `nf-live-<時刻>-<pid>-<tag>` を作り、その中だけで操作する。
-//! 終わったら（panic でも）**恒久削除**で消すので、ごみ箱にも残らない。既存の項目には触れない。
-//! 書き込みは実データ領域（保存済みセッション）を**読むだけ**で、接続プロファイルは変えない。
+//! It creates `nf-live-<time>-<pid>-<tag>` directly under the Cloud Drive root and operates only
+//! inside it. When finished (even on a panic) it is removed by **permanent deletion**, so nothing
+//! remains in the trash either. Existing items are not touched. As for writes, it **only reads** the
+//! real data area (the saved session) and does not change the connection profile.
 
 use crate::domain::error::AppError;
 use crate::domain::file_system::{FileItem, FileSystem, WritableFileSystem, collect_directory};
@@ -36,12 +40,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// 複数チャンクにまたがる大きさ（チャンクは先頭 128 KiB から 1 MiB まで伸びる。約 5 MiB なら
-/// 境界を何本も越える）。端数を付けて最後のチャンクが半端になるようにする。
+/// A size that spans several chunks (chunks grow from 128 KiB at the start up to 1 MiB; at about
+/// 5 MiB it crosses several boundaries). A fraction is added so that the last chunk is partial.
 const MULTI_CHUNK_LEN: usize = 5 * 1024 * 1024 + 123;
 
-/// 環境変数からログイン名を読む。無ければ `None`（テストはスキップ）。`*` は空のログイン名
-/// （登録済みの唯一の接続）に読み替える。
+/// Reads the sign-in name from the environment variable. `None` if absent (the test is skipped). `*`
+/// is read as an empty sign-in name (the only registered connection).
 fn login_from_env() -> Option<String> {
     std::env::var("NEXTFILER_MEGA_LOGIN")
         .ok()
@@ -49,27 +53,27 @@ fn login_from_env() -> Option<String> {
         .map(|s| if s.trim() == "*" { String::new() } else { s })
 }
 
-/// 環境変数が無ければ呼び出し側がスキップする。
+/// The caller skips if the environment variable is absent.
 macro_rules! live_or_skip {
     () => {
         match login_from_env() {
             Some(login) => open_fs(&login),
             None => {
-                eprintln!("NEXTFILER_MEGA_LOGIN が未設定のためスキップします");
+                eprintln!("skipping because NEXTFILER_MEGA_LOGIN is not set");
                 return;
             }
         }
     };
 }
 
-/// 保存済みの接続を解決して FS を得る（セッションの再開は最初の操作で行われる）。
+/// Resolves the saved connection to get the FS (the session is resumed on the first operation).
 fn open_fs(login: &str) -> Arc<MegaFileSystem> {
     MegaConnections::new()
         .resolve(login)
-        .unwrap_or_else(|e| panic!("保存済みの接続を解決できない（アプリで接続してから）: {e}"))
+        .unwrap_or_else(|e| panic!("saved connection not resolved (connect in the app first): {e}"))
 }
 
-/// 常に指定の選択を返す競合 UI。
+/// A conflict UI that always returns the specified choice.
 struct FixedChoice(OverwriteChoice);
 
 impl JobUiDelegate for FixedChoice {
@@ -78,14 +82,16 @@ impl JobUiDelegate for FixedChoice {
     }
 }
 
-/// このテスト実行専用の作業フォルダー。**破棄時（panic でも）に恒久削除で消す**。
+/// A working folder dedicated to this test run. **It is removed by permanent deletion when dropped
+/// (even on a panic)**.
 struct WorkDir {
     fs: Arc<MegaFileSystem>,
     path: PathBuf,
 }
 
 impl WorkDir {
-    /// Cloud Drive のルート直下に `nf-live-<時刻>-<pid>-<tag>` を作る（テストごとに別名にして独立させる）。
+    /// Creates `nf-live-<time>-<pid>-<tag>` directly under the Cloud Drive root (a different name
+    /// per test so that they are independent).
     fn create(fs: &Arc<MegaFileSystem>, tag: &str) -> Self {
         let secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -93,7 +99,7 @@ impl WorkDir {
         let name = format!("nf-live-{secs}-{}-{tag}", std::process::id());
         let path = writable(fs)
             .create_dir(Path::new("/"), &name, None)
-            .expect("作業フォルダーの作成");
+            .expect("create the working folder");
         Self {
             fs: fs.clone(),
             path,
@@ -104,7 +110,8 @@ impl WorkDir {
         mkdir(&self.fs, &self.path, name)
     }
 
-    /// 直下の `name` の項目（境界パスは**一覧の行**から取る。名前で組まない）。
+    /// The item `name` directly beneath (the boundary path is taken from the **listing row**, not
+    /// built from the name).
     fn item(&self, name: &str) -> FileItem {
         find(&self.fs, &self.path, name)
     }
@@ -134,19 +141,21 @@ fn mkdir(fs: &MegaFileSystem, parent: &Path, name: &str) -> PathBuf {
         .unwrap_or_else(|e| panic!("create_dir {name}: {e}"))
 }
 
-/// `path`（新規は `親の連鎖/名前`、既存は一覧の行の境界パス）へ書く。
+/// Writes to `path` (for a new file `the parent's chain/name`, for an existing one the boundary path
+/// of the listing row).
 fn write_file(fs: &MegaFileSystem, path: &Path, body: &[u8], hint: bool) {
     let mut writer = writable(fs)
         .open_write(path, hint.then_some(body.len() as u64), None, None)
         .expect("open_write");
-    // 小さく刻んで書く（チャンネル経由のストリームを実際に通す）。
+    // Write in small pieces (so that the stream through the channel is actually exercised).
     for chunk in body.chunks(64 * 1024) {
         writer.write_all(chunk).expect("write_all");
     }
     writer.flush().expect("flush");
 }
 
-/// 最後まで読む。**読み切るので condensed MAC の照合まで通る**（不一致なら `read_to_end` が失敗する）。
+/// Reads to the end. **Because it reads everything, it goes through to the condensed MAC check**
+/// (on a mismatch `read_to_end` fails).
 fn read_file(fs: &MegaFileSystem, path: &Path) -> Vec<u8> {
     let mut reader = fs.open_read(path).expect("open_read");
     let mut body = Vec::new();
@@ -168,7 +177,7 @@ fn find(fs: &MegaFileSystem, dir: &Path, name: &str) -> FileItem {
     list(fs, dir)
         .into_iter()
         .find(|i| i.name == name)
-        .unwrap_or_else(|| panic!("{name} が {} の一覧に無い", dir.display()))
+        .unwrap_or_else(|| panic!("{name} is not in the listing of {}", dir.display()))
 }
 
 fn copy(
@@ -197,7 +206,7 @@ fn mv(
         .map(|_| ())
 }
 
-/// 再現性のある疑似乱数バイト列（圧縮されにくい本文）。
+/// A reproducible pseudo-random byte sequence (a body that compresses poorly).
 fn pattern(len: usize, seed: u64) -> Vec<u8> {
     let mut state = 0x2545_f491_4f6c_dd1du64 ^ seed;
     (0..len)
@@ -210,10 +219,11 @@ fn pattern(len: usize, seed: u64) -> Vec<u8> {
         .collect()
 }
 
-// ─── 一覧・作成 ──────────────────────────────────────────────────────
+// ─── Listing and creation ────────────────────────────────────────────
 
-/// ルートが一覧でき、作ったフォルダーが一覧に出る。同名のフォルダー・ファイルの作成は
-/// **サーバーが拒まない**ので、FS が事前確認で `AlreadyExists` にすること。
+/// The root can be listed, and the folder that was created appears in the listing. Creating a
+/// folder or file with the same name is **not refused by the server**, so the FS must turn it into
+/// `AlreadyExists` with a prior check.
 #[test]
 #[ignore]
 fn live_list_create_and_reject_duplicates() {
@@ -226,21 +236,24 @@ fn live_list_create_and_reject_duplicates() {
             .expect("get_item")
             .name
             .starts_with("nf-live-"),
-        "作ったフォルダーを引ける"
+        "the folder that was created can be looked up"
     );
     assert!(
         names(&fs, Path::new("/"))
             .iter()
             .any(|n| n.starts_with("nf-live-")),
-        "ルートの一覧に作業フォルダーが出る"
+        "the working folder appears in the root listing"
     );
-    assert!(list(&fs, &work.path).is_empty(), "作りたての中は空");
+    assert!(
+        list(&fs, &work.path).is_empty(),
+        "a freshly created folder is empty"
+    );
 
     let sub = work.mkdir("sub");
     assert!(fs.try_exists(&sub).expect("try_exists"));
     let err = writable(&fs)
         .create_dir(&work.path, "sub", None)
-        .expect_err("同名のフォルダーは作れない");
+        .expect_err("a folder with the same name cannot be created");
     assert!(matches!(err, AppError::AlreadyExists(_)), "got {err:?}");
 
     let file = writable(&fs)
@@ -249,16 +262,17 @@ fn live_list_create_and_reject_duplicates() {
     assert_eq!(fs.get_item(&file).expect("get_item").size, 0);
     let err = writable(&fs)
         .create_file(&work.path, "empty.txt", None)
-        .expect_err("同名のファイルは作れない");
+        .expect_err("a file with the same name cannot be created");
     assert!(matches!(err, AppError::AlreadyExists(_)), "got {err:?}");
 
     assert_eq!(names(&fs, &work.path), vec!["empty.txt", "sub"]);
 }
 
-// ─── 転送 ────────────────────────────────────────────────────────────
+// ─── Transfer ────────────────────────────────────────────────────────
 
-/// 0 バイト・小・複数チャンク（約 5 MiB）の書き込みと読み戻しが一致する（読み戻しは MAC 照合込み）。
-/// サイズを知らせる書き方と知らせない書き方（一時ファイルへ溜める）の両方。
+/// Writing and reading back 0 bytes, a small file and several chunks (about 5 MiB) match (the read
+/// back includes the MAC check). Both a write that announces the size and one that does not (it
+/// accumulates into a temporary file).
 #[test]
 #[ignore]
 fn live_upload_download_roundtrip() {
@@ -278,14 +292,15 @@ fn live_upload_download_roundtrip() {
 
     for (name, body, _) in &cases {
         let item = work.item(name);
-        assert_eq!(item.size, body.len() as u64, "{name} のサイズ");
-        assert_eq!(&read_file(&fs, &item.path), body, "{name} の中身");
+        assert_eq!(item.size, body.len() as u64, "size of {name}");
+        assert_eq!(&read_file(&fs, &item.path), body, "contents of {name}");
     }
 }
 
-// ─── 改名・移動・コピー ──────────────────────────────────────────────
+// ─── Rename, move and copy ───────────────────────────────────────────
 
-/// 改名・移動・サーバー側コピー（`copy_items`）。同名の衝突は競合ダイアログの選択に従う。
+/// Rename, move and server-side copy (`copy_items`). A conflict with the same name follows the
+/// choice in the conflict dialog.
 #[test]
 #[ignore]
 fn live_rename_move_and_copy() {
@@ -296,28 +311,28 @@ fn live_rename_move_and_copy() {
     let src = work.mkdir("src");
     let dst = work.mkdir("dst");
 
-    // 改名: 衝突は拒む。
+    // Rename: a conflict is refused.
     let a = work.item("a.bin").path;
     writable(&fs).rename(&a, "b.bin", None).expect("rename");
     assert_eq!(
         names(&fs, &work.path),
         vec!["b.bin", "dst", "src"],
-        "改名後の一覧"
+        "the listing after the rename"
     );
     write_file(&fs, &work.path.join("other.bin"), b"x", true);
     let b = work.item("b.bin").path;
     let err = writable(&fs)
         .rename(&b, "other.bin", None)
-        .expect_err("同名への改名は拒む");
+        .expect_err("a rename onto the same name is refused");
     assert!(matches!(err, AppError::AlreadyExists(_)), "got {err:?}");
 
-    // 移動: src へ。元から消える。
+    // Move: to src. It disappears from the origin.
     mv(&fs, &[b], &src, OverwriteChoice::Cancel).expect("move");
     assert!(!names(&fs, &work.path).contains(&"b.bin".to_string()));
     let moved = find(&fs, &src, "b.bin");
-    assert_eq!(read_file(&fs, &moved.path), body, "移動後の中身");
+    assert_eq!(read_file(&fs, &moved.path), body, "contents after the move");
 
-    // コピー: dst へ。元は残り、両方とも同じ中身で読める。
+    // Copy: to dst. The original remains, and both can be read with the same contents.
     copy(
         &fs,
         std::slice::from_ref(&moved.path),
@@ -327,10 +342,11 @@ fn live_rename_move_and_copy() {
     .expect("copy");
     assert_eq!(names(&fs, &src), vec!["b.bin"]);
     let copied = find(&fs, &dst, "b.bin");
-    assert_ne!(copied.path, moved.path, "コピーは別ノード");
-    assert_eq!(read_file(&fs, &copied.path), body, "コピーの中身");
+    assert_ne!(copied.path, moved.path, "a copy is a different node");
+    assert_eq!(read_file(&fs, &copied.path), body, "contents of the copy");
 
-    // 同名へコピー → 上書き（競合ダイアログの選択）。1 件のまま・中身は新しい方。
+    // Copy onto the same name → overwrite (the choice in the conflict dialog). It stays one entry,
+    // and the contents are the newer one.
     let newer = pattern(1234, 6);
     write_file(&fs, &work.path.join("newer.bin"), &newer, true);
     let newer_item = work.item("newer.bin");
@@ -339,16 +355,21 @@ fn live_rename_move_and_copy() {
         .expect("rename to b.bin");
     let newer_item = work.item("b.bin");
     copy(&fs, &[newer_item.path], &dst, OverwriteChoice::Overwrite).expect("copy overwrite");
-    assert_eq!(names(&fs, &dst), vec!["b.bin"], "上書きは 1 件のまま");
+    assert_eq!(
+        names(&fs, &dst),
+        vec!["b.bin"],
+        "an overwrite stays one entry"
+    );
     assert_eq!(
         read_file(&fs, &find(&fs, &dst, "b.bin").path),
         newer,
-        "上書き後の中身"
+        "contents after the overwrite"
     );
 }
 
-/// 既存ファイルへ `open_write` すると中身が置き換わり、一覧には 1 件だけ残る
-/// （`ov` で新ノードができ、旧ノードは一覧から消える。ハンドルは変わる）。
+/// `open_write` to an existing file replaces the contents, and only one entry remains in the
+/// listing (`ov` produces a new node, and the old node disappears from the listing. The handle
+/// changes).
 #[test]
 #[ignore]
 fn live_overwrite_with_open_write() {
@@ -360,16 +381,17 @@ fn live_overwrite_with_open_write() {
     let newer = pattern(MULTI_CHUNK_LEN, 8);
     write_file(&fs, &before.path, &newer, true);
 
-    assert_eq!(names(&fs, &work.path), vec!["f.bin"], "1 件のまま");
+    assert_eq!(names(&fs, &work.path), vec!["f.bin"], "stays one entry");
     let after = work.item("f.bin");
     assert_eq!(after.size, newer.len() as u64);
-    assert_ne!(after.path, before.path, "上書きでハンドルが変わる");
+    assert_ne!(after.path, before.path, "an overwrite changes the handle");
     assert_eq!(read_file(&fs, &after.path), newer);
 }
 
-// ─── 削除 ────────────────────────────────────────────────────────────
+// ─── Deletion ────────────────────────────────────────────────────────
 
-/// ごみ箱の中のノードの属性（`rr` の有無を見る。#2756）。ツリーを直に取って引く。
+/// The attributes of a node in the trash (looks at whether `rr` is present; #2756). It fetches the
+/// tree directly and looks it up.
 fn raw_attributes(fs: &MegaFileSystem, handle: &str) -> Option<serde_json::Value> {
     let raw = crate::infrastructure::async_utils::block_on_async(fs.client().fetch_nodes(None))
         .expect("block_on_async")
@@ -384,9 +406,10 @@ fn last_segment(path: &Path) -> String {
     path.file_name().unwrap().to_string_lossy().into_owned()
 }
 
-/// 通常の削除（ごみ箱へ）は復元の鍵（正規の連鎖）を返し、`restore_trashed` で元の場所へ戻る
-/// （#2756）。親子を別々に消したときは、親がごみ箱に居る間は子を戻さず、親→子の順なら戻る。
-/// 恒久削除は一覧から消える。
+/// A normal deletion (to the trash) returns the restore key (the canonical chain), and
+/// `restore_trashed` puts it back in its original place (#2756). When parent and child are deleted
+/// separately, the child is not restored while the parent is in the trash, and is restored in the
+/// order parent → child. A permanent deletion disappears from the listing.
 #[test]
 #[ignore]
 fn live_delete_to_trash_restore_and_permanently() {
@@ -404,21 +427,30 @@ fn live_delete_to_trash_restore_and_permanently() {
         .delete_items(std::slice::from_ref(&t), None, None, None, None)
         .expect("delete_items");
     assert_eq!(trashed.len(), 1);
-    assert_eq!(trashed[0].trash, t, "鍵は削除時の正規の連鎖");
+    assert_eq!(
+        trashed[0].trash, t,
+        "the key is the canonical chain at the time of deletion"
+    );
     assert_eq!(names(&fs, &work.path), vec!["folder", "p.bin"]);
-    // 実測（docs の根拠）: 素の `m` では属性 `rr`（元の親）は付かない。付くようになったら、実装が
-    // 鍵から元の親を取る設計を見直す価値がある。
-    let attributes = raw_attributes(&fs, &last_segment(&t)).expect("ごみ箱のノードの属性");
+    // Measurement (the basis of the docs): a bare `m` does not attach the attribute `rr` (the
+    // original parent). If it starts to be attached, it would be worth revisiting the design in
+    // which the implementation takes the original parent from the key.
+    let attributes =
+        raw_attributes(&fs, &last_segment(&t)).expect("attributes of the node in the trash");
     assert!(attributes.get("rr").is_none(), "{attributes:?}");
 
     let (outcome, result) = writable(&fs).restore_trashed(&trashed, None, None, None);
     result.expect("restore_trashed");
     assert_eq!(outcome.restored, std::slice::from_ref(&t));
     assert_eq!(names(&fs, &work.path), vec!["folder", "p.bin", "t.bin"]);
-    assert_eq!(work.item("t.bin").path, t, "同じハンドルで戻る");
+    assert_eq!(
+        work.item("t.bin").path,
+        t,
+        "it comes back with the same handle"
+    );
     assert_eq!(read_file(&fs, &t), b"trash");
 
-    // 子→親の順に別々に消す。
+    // Delete separately in the order child → parent.
     let inner = find(&fs, &folder, "inner.bin").path;
     let inner_key = writable(&fs)
         .delete_items(std::slice::from_ref(&inner), None, None, None, None)
@@ -429,12 +461,12 @@ fn live_delete_to_trash_restore_and_permanently() {
     let (outcome, result) = writable(&fs).restore_trashed(&inner_key, None, None, None);
     assert!(
         matches!(result, Err(AppError::MegaError(_))),
-        "親がごみ箱に居る間は戻さない: {result:?}"
+        "it is not restored while the parent is in the trash: {result:?}"
     );
     assert!(outcome.restored.is_empty() && outcome.gone.is_empty());
     let both: Vec<_> = folder_key.iter().chain(&inner_key).cloned().collect();
     let (outcome, result) = writable(&fs).restore_trashed(&both, None, None, None);
-    result.expect("親→子の順で戻る");
+    result.expect("it is restored in the order parent → child");
     assert_eq!(outcome.restored.len(), 2);
     assert_eq!(names(&fs, &folder), vec!["inner.bin"]);
 
@@ -443,16 +475,17 @@ fn live_delete_to_trash_restore_and_permanently() {
         .expect("delete_items_permanently");
     writable(&fs)
         .delete_items_permanently(&[work.item("folder").path], None, None, None, None)
-        .expect("フォルダーの恒久削除（配下ごと）");
+        .expect("permanent deletion of the folder (with everything beneath)");
     assert_eq!(
         names(&fs, &work.path),
         vec!["t.bin"],
-        "戻した t.bin だけが残る"
+        "only the restored t.bin remains"
     );
 }
 
-/// 元の場所に同名があれば戻さず `AlreadyExists`（サーバーは同名を拒まないので、送ると並ぶ）。
-/// 同名を退けた後なら戻る。
+/// If the original place has the same name, it is not restored and gives `AlreadyExists` (the server
+/// does not refuse the same name, so sending it would put them side by side). After the same name
+/// is moved out of the way, it is restored.
 #[test]
 #[ignore]
 fn live_restore_refuses_name_conflict() {
@@ -470,10 +503,15 @@ fn live_restore_refuses_name_conflict() {
         "{result:?}"
     );
     assert!(outcome.restored.is_empty() && outcome.gone.is_empty());
-    assert_eq!(names(&fs, &work.path), vec!["c.bin"], "並ばない");
+    assert_eq!(
+        names(&fs, &work.path),
+        vec!["c.bin"],
+        "they do not line up side by side"
+    );
     assert_eq!(read_file(&fs, &work.item("c.bin").path), b"new");
 
-    // 同名を退けると戻る（ごみ箱に残さない後始末も兼ねる）。
+    // Moving the same name out of the way lets it be restored (this also serves as the cleanup that
+    // leaves nothing in the trash).
     writable(&fs)
         .rename(&work.item("c.bin").path, "c-new.bin", None)
         .expect("rename");
@@ -485,21 +523,23 @@ fn live_restore_refuses_name_conflict() {
     assert_eq!(read_file(&fs, &work.item("c.bin").path), b"old");
 }
 
-// ─── 他のクライアントの変更の反映（sc。#2757） ───────────────────────
+// ─── Reflecting changes by other clients (sc; #2757) ─────────────────
 
-/// 別の FS（別のツリー）での作成・改名・移動・アップロード・上書き・ごみ箱送り・恒久削除が、
-/// 間隔を過ぎた `sc` の差分で見える。観測側は `f` を最初の 1 回しか送らない。
+/// Creation, rename, move, upload, overwrite, sending to the trash and permanent deletion in another
+/// FS (another tree) become visible through the `sc` difference once the interval has passed. The
+/// observing side sends `f` only the first time.
 #[test]
 #[ignore]
 fn live_sc_reflects_other_changes() {
     let Some(login) = login_from_env() else {
-        eprintln!("NEXTFILER_MEGA_LOGIN が未設定のためスキップします");
+        eprintln!("skipping because NEXTFILER_MEGA_LOGIN is not set");
         return;
     };
     let base = open_fs(&login);
     let work = WorkDir::create(&base, "sc");
 
-    // 同じセッションで、間隔を縮めた観測側と、変更を入れる側の 2 つのツリーを持つ。
+    // With the same session, have two trees: the observing side with a shortened interval, and the
+    // side that makes the changes.
     let observer = MegaFileSystem::new(base.client().clone(), login.clone())
         .with_poll_interval(Duration::from_secs(1));
     let settle = || std::thread::sleep(Duration::from_millis(1200));
@@ -508,9 +548,10 @@ fn live_sc_reflects_other_changes() {
     let x = mkdir(&base, &work.path, "x");
     let y = mkdir(&base, &work.path, "y");
     mkdir(&base, &y, "inner");
-    // 間隔内に手元のツリーを使うことは単体テストが見る（ここでは作成の往復だけで間隔を越える）。
+    // Using the local tree within the interval is covered by the unit tests (here the interval is
+    // exceeded by the round trips of creation alone).
     settle();
-    assert_eq!(names(&observer, &work.path), vec!["x", "y"], "作成");
+    assert_eq!(names(&observer, &work.path), vec!["x", "y"], "creation");
 
     writable(&base).rename(&x, "x2", None).expect("rename");
     mv(
@@ -528,21 +569,21 @@ fn live_sc_reflects_other_changes() {
     assert_eq!(
         names(&observer, &work.path),
         vec!["f.bin", "x2"],
-        "改名・移動・上書き"
+        "rename, move and overwrite"
     );
     let x2 = find(&observer, &work.path, "x2").path;
-    assert_eq!(names(&observer, &x2), vec!["y"], "移動先");
+    assert_eq!(names(&observer, &x2), vec!["y"], "move destination");
     let moved_y = find(&observer, &x2, "y").path;
     assert_eq!(
         names(&observer, &moved_y),
         vec!["inner"],
-        "移動した配下も残る"
+        "what is beneath the moved item also remains"
     );
     let observed_file = find(&observer, &work.path, "f.bin").path;
     assert_eq!(
         read_file(&observer, &observed_file),
         b"v2",
-        "上書き後の内容"
+        "contents after the overwrite"
     );
 
     let current = work.item("f.bin").path;
@@ -556,19 +597,19 @@ fn live_sc_reflects_other_changes() {
     settle();
     assert!(
         names(&observer, &work.path).is_empty(),
-        "ごみ箱送り・恒久削除"
+        "sent to the trash and permanent deletion"
     );
 
     assert_eq!(
         observer.full_fetch_count(),
         1,
-        "差分で追いつき、取り直さない"
+        "it catches up by differences and does not fetch again"
     );
 }
 
-// ─── sc（アクションパケット。#2757）の実測プローブ ──────────────────
+// ─── Measurement probe of sc (action packets; #2757) ─────────────────
 
-/// パケットの要約（暗号文・鍵は出さない）。
+/// A summary of a packet (ciphertext and keys are not output).
 fn summarize_packet(packet: &serde_json::Value) -> String {
     let kind = packet["a"].as_str().unwrap_or("?");
     let mut keys: Vec<&str> = packet
@@ -602,7 +643,8 @@ fn summarize_packet(packet: &serde_json::Value) -> String {
     out
 }
 
-/// `sn` から追いつくまで sc を引き、各応答の所要時間と中身の要約を出す。最後の `sn` を返す。
+/// Pulls sc from `sn` until it catches up, and outputs the time taken by each response and a
+/// summary of its contents. Returns the last `sn`.
 fn drain_sc(fs: &MegaFileSystem, mut sn: String, label: &str) -> String {
     use crate::infrastructure::async_utils::block_on_async;
     use crate::infrastructure::mega_filesystem::client::ActionFetch;
@@ -635,7 +677,8 @@ fn drain_sc(fs: &MegaFileSystem, mut sn: String, label: &str) -> String {
     sn
 }
 
-/// sc の応答の形と時間を実測する（自分の操作のエコーを含む）。値は `--nocapture` で読む。
+/// Measures the shape and timing of sc responses (including the echo of one's own operations). Read
+/// the values with `--nocapture`.
 #[test]
 #[ignore]
 fn live_sc_probe_packet_shapes() {
@@ -687,9 +730,10 @@ fn live_sc_probe_packet_shapes() {
     drain_sc(&fs, sn, "permanently delete b2");
 }
 
-// ─── 大規模アカウントの実測（#2757） ────────────────────────────────
+// ─── Measurement on a large account (#2757) ──────────────────────────
 
-/// `f` で全体を取って復号し、所要時間（通信＋JSON 解釈 / 復号）を出す。
+/// Fetches the whole with `f`, decrypts it, and outputs the time taken (communication + JSON
+/// parsing / decryption).
 fn measure_full_fetch(fs: &MegaFileSystem, label: &str) -> MegaTree {
     use crate::infrastructure::async_utils::block_on_async;
     let session = fs.client().session().expect("session");
@@ -708,7 +752,8 @@ fn measure_full_fetch(fs: &MegaFileSystem, label: &str) -> MegaTree {
     tree
 }
 
-/// `tree.sn` から追いつくまで sc を引いて `tree` へ適用し、所要時間（通信 / 適用）を出す。
+/// Pulls sc from `tree.sn` until it catches up, applies it to `tree`, and outputs the time taken
+/// (communication / application).
 fn measure_catch_up(fs: &MegaFileSystem, tree: &mut MegaTree, label: &str) {
     use crate::infrastructure::async_utils::block_on_async;
     use crate::infrastructure::mega_filesystem::client::ActionFetch;
@@ -744,8 +789,9 @@ fn measure_catch_up(fs: &MegaFileSystem, tree: &mut MegaTree, label: &str) {
     );
 }
 
-/// 作業フォルダーに `NEXTFILER_MEGA_BULK`（既定 10000）個のフォルダーを作り、`f`（全量）と `sc`
-/// （差分）の所要時間を比べる。値は `--release --nocapture` で読む。作ったものは恒久削除で消す。
+/// Creates `NEXTFILER_MEGA_BULK` (default 10000) folders in the working folder and compares the time
+/// taken by `f` (the full set) and `sc` (the difference). Read the values with
+/// `--release --nocapture`. What was created is removed by permanent deletion.
 #[test]
 #[ignore]
 fn live_measure_large_tree() {
@@ -768,7 +814,8 @@ fn live_measure_large_tree() {
         let nodes: Vec<serde_json::Value> = (start..(start + BATCH).min(count))
             .map(|i| {
                 let mut node = new_folder_node(&master, &format!("bulk-{i:05}")).expect("node");
-                // 1 回の `p` の中でノードを区別する仮ハンドル（サーバーが振り直す）。
+                // A temporary handle that distinguishes the nodes within a single `p` (the server
+                // reassigns it).
                 node["h"] = json!(format!("{i:08}"));
                 node
             })
@@ -784,7 +831,7 @@ fn live_measure_large_tree() {
     assert_eq!(
         tree.len(),
         full.len(),
-        "差分で追いついたツリーと全量が同じ大きさ"
+        "the tree caught up by differences and the full set are the same size"
     );
     assert_eq!(tree.children(&parent).len(), count);
 

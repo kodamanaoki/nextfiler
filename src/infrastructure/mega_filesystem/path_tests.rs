@@ -1,5 +1,6 @@
-//! `path` のテスト。ツリーは `RawNode` の平文属性ではなく、暗号化なしの `MegaNode` が要らないよう
-//! 「名前なし・鍵なし」の素のノードで組む（境界パスはハンドルしか見ない）。
+//! Tests of `path`. The tree is built not from the plain-text attributes of `RawNode` but from bare
+//! nodes with "no name, no key", so that no unencrypted `MegaNode` is needed (the boundary path
+//! looks only at handles).
 
 use super::*;
 use crate::infrastructure::mega_filesystem::client::{MegaSession, RawFetch, RawNode};
@@ -47,12 +48,12 @@ fn parse_boundary_accepts_handle_chains() {
         parse_boundary(&p("/DIR00001/DIR00002")).unwrap(),
         vec!["DIR00001".to_string(), "DIR00002".to_string()]
     );
-    // 先頭・末尾・連続の区切りは無視する。
+    // Leading, trailing and repeated separators are ignored.
     assert_eq!(
         parse_boundary(&p("DIR00001//DIR-_002/")).unwrap(),
         vec!["DIR00001".to_string(), "DIR-_002".to_string()]
     );
-    // Windows の区切り。
+    // The Windows separator.
     assert_eq!(
         parse_boundary(&p(r"\DIR00001\DIR00002")).unwrap(),
         vec!["DIR00001".to_string(), "DIR00002".to_string()]
@@ -62,11 +63,11 @@ fn parse_boundary_accepts_handle_chains() {
 #[test]
 fn parse_boundary_rejects_bad_segments() {
     for bad in [
-        "/short",              // 長さ不足
-        "/DIR000012",          // 長さ超過
-        "/DIR0000+",           // 文字種（標準 base64 の `+`）
-        "/DIR0000 ",           // 空白
-        "/日本語日本語日本語", // 非 ASCII
+        "/short",              // too short
+        "/DIR000012",          // too long
+        "/DIR0000+",           // character kind (the `+` of standard base64)
+        "/DIR0000 ",           // whitespace
+        "/日本語日本語日本語", // non-ASCII
         "/DIR00001/..",
         "/DIR00001/.",
         "/../DIR00001",
@@ -118,20 +119,20 @@ fn resolve_rejects_chains_whose_parentage_is_off() {
     let tree = tree();
     for bad in [
         "/NOSUCH00",
-        "/DIR00002",          // ルート直下ではない
-        "/OTHERDIR/DIR00002", // 親が違う
-        "/DIR00001/FILE0001", // 段を飛ばした
-        "/DIR00002/DIR00001", // 逆順
-        "/RUBBISH0",          // ごみ箱は Cloud Drive の配下ではない
+        "/DIR00002",          // not directly under the root
+        "/OTHERDIR/DIR00002", // a different parent
+        "/DIR00001/FILE0001", // skipped a level
+        "/DIR00002/DIR00001", // reverse order
+        "/RUBBISH0",          // the trash is not under the Cloud Drive
         "/RUBBISH0/TRASHDIR",
-        "/ROOT0000", // ルート自身はルート直下にいない
+        "/ROOT0000", // the root itself is not directly under the root
     ] {
         assert!(
             matches!(resolve(&tree, &p(bad)), Err(AppError::PathNotFound(_))),
             "{bad:?}"
         );
     }
-    // 形が不正なら InvalidPath。
+    // A malformed shape is InvalidPath.
     assert!(matches!(
         resolve(&tree, &p("/..")),
         Err(AppError::InvalidPath(_))
@@ -143,9 +144,9 @@ fn resolve_for_write_existing_handle() {
     let tree = tree();
     match resolve_for_write(&tree, &p("/DIR00001/DIR00002/FILE0001")).unwrap() {
         WriteTarget::Existing(node) => assert_eq!(node.handle, "FILE0001"),
-        other => panic!("Existing を期待: {other:?}"),
+        other => panic!("expected Existing: {other:?}"),
     }
-    // フォルダー自身・ルート自身も既存。
+    // A folder itself and the root itself are also existing.
     assert!(matches!(
         resolve_for_write(&tree, &p("/DIR00001")).unwrap(),
         WriteTarget::Existing(n) if n.handle == "DIR00001"
@@ -161,7 +162,7 @@ fn resolve_for_write_new_name() {
     let tree = tree();
     let new_name = |path: &str| match resolve_for_write(&tree, &p(path)).unwrap() {
         WriteTarget::New { parent, name } => (parent.handle.clone(), name),
-        other => panic!("New を期待: {other:?}"),
+        other => panic!("expected New: {other:?}"),
     };
     assert_eq!(
         new_name("/DIR00001/DIR00002/新しい ファイル.txt"),
@@ -171,17 +172,17 @@ fn resolve_for_write_new_name() {
         new_name("/new file (1).txt"),
         ("ROOT0000".to_string(), "new file (1).txt".to_string())
     );
-    // 8 文字の英数字でも、親の子にそのハンドルが無ければ名前扱い。
+    // Even 8 alphanumeric characters count as a name if the parent has no child with that handle.
     assert_eq!(
         new_name("/DIR00001/abcd1234"),
         ("DIR00001".to_string(), "abcd1234".to_string())
     );
-    // 別の親の子のハンドルも、この親の子でなければ名前。
+    // The handle of a child of another parent is also a name if it is not a child of this parent.
     assert_eq!(
         new_name("/DIR00001/OTHERDIR"),
         ("DIR00001".to_string(), "OTHERDIR".to_string())
     );
-    // `\` 区切り。
+    // The `\` separator.
     assert_eq!(
         new_name(r"\DIR00001\memo.txt"),
         ("DIR00001".to_string(), "memo.txt".to_string())
@@ -191,7 +192,7 @@ fn resolve_for_write_new_name() {
 #[test]
 fn resolve_for_write_rejects_bad_parent_chain() {
     let tree = tree();
-    // 親の連鎖がずれている（厳密に検証する）。
+    // The parent's chain is off (verified strictly).
     for bad in [
         "/NOSUCH00/a.txt",
         "/DIR00002/a.txt",
@@ -205,12 +206,12 @@ fn resolve_for_write_rejects_bad_parent_chain() {
             "{bad:?}"
         );
     }
-    // 親の区間がハンドルの形でない。
+    // The parent's segment does not have the shape of a handle.
     assert!(matches!(
         resolve_for_write(&tree, &p("/名前/a.txt")),
         Err(AppError::InvalidPath(_))
     ));
-    // 親がファイル。
+    // The parent is a file.
     assert!(matches!(
         resolve_for_write(&tree, &p("/DIR00001/DIR00002/FILE0001/a.txt")),
         Err(AppError::InvalidPath(_))
@@ -231,10 +232,10 @@ fn resolve_for_write_rejects_dot_names() {
     }
 }
 
-// ─── 最後の区間: 名前・旧ハンドル（PR#2754 レビュー P2） ─────────────────
+// ─── The last segment: names and old handles (PR#2754 review P2) ─────────────────
 
-/// 名前つきのツリー。`docs`(DIR00001) に `a.txt` が 2 つ（FILE0001・FILE0002）と `IMG_0001`
-/// （ハンドルの形をした名前）、`other`(DIR00002) に `moved.txt`。
+/// A tree with names. `docs`(DIR00001) has two `a.txt` (FILE0001, FILE0002) and `IMG_0001` (a name
+/// shaped like a handle), and `other`(DIR00002) has `moved.txt`.
 fn named_tree() -> MegaTree {
     use crate::infrastructure::mega_filesystem::test_support as ts;
     let mut nodes = ts::base_nodes();
@@ -259,24 +260,24 @@ fn named_tree() -> MegaTree {
 #[test]
 fn resolve_last_segment_by_name() {
     let tree = named_tree();
-    // 名前の完全一致。同名が複数なら先頭（取得順）。
+    // An exact match of the name. If several have the same name, the first (in fetch order).
     assert_eq!(
         resolve(&tree, &p("/DIR00001/a.txt")).unwrap().handle,
         "FILE0001"
     );
-    // ハンドルの形をした名前も、ハンドルとして無ければ名前で引く。
+    // A name shaped like a handle is also looked up by name if it does not exist as a handle.
     assert_eq!(
         resolve(&tree, &p("/DIR00001/IMG_0001")).unwrap().handle,
         "FILE0003"
     );
-    // 無い名前・大小違いは PathNotFound。
+    // A name that does not exist, or one that differs in case, is PathNotFound.
     for bad in ["/DIR00001/none.txt", "/DIR00001/A.TXT", "/DIR00002/a.txt"] {
         assert!(
             matches!(resolve(&tree, &p(bad)), Err(AppError::PathNotFound(_))),
             "{bad:?}"
         );
     }
-    // 前の区間が名前なら従来どおり InvalidPath。
+    // If an earlier segment is a name, it is InvalidPath as before.
     assert!(matches!(
         resolve(&tree, &p("/docs/a.txt")),
         Err(AppError::InvalidPath(_))
@@ -286,12 +287,12 @@ fn resolve_last_segment_by_name() {
 #[test]
 fn resolve_follows_successor_of_overwritten_handle() {
     let mut tree = named_tree();
-    // FILE0001 → NEWHERE1（同じ親）。
+    // FILE0001 → NEWHERE1 (the same parent).
     tree.record_successor("FILE0001", "NEWHERE1");
     assert_eq!(
         resolve(&tree, &p("/DIR00001/FILE0001")).unwrap().handle,
         "FILE0001",
-        "自身が親の子に居るなら後継より優先"
+        "if it is itself a child of the parent, it takes precedence over the successor"
     );
     tree.remove_subtree("FILE0001");
     assert_eq!(
@@ -299,7 +300,7 @@ fn resolve_follows_successor_of_overwritten_handle() {
         "NEWHERE1"
     );
 
-    // 連鎖 2 段: FILE0002 → MIDDLE00（もう無い）→ NEWHERE1。
+    // A two-step chain: FILE0002 → MIDDLE00 (no longer exists) → NEWHERE1.
     tree.record_successor("FILE0002", "MIDDLE00");
     tree.record_successor("MIDDLE00", "NEWHERE1");
     tree.remove_subtree("FILE0002");
@@ -309,7 +310,8 @@ fn resolve_follows_successor_of_overwritten_handle() {
         "NEWHERE1"
     );
 
-    // 後継が別の親の子なら解かない（名前としても無いので PathNotFound）。
+    // If the successor is a child of another parent it does not resolve (it does not exist as a name
+    // either, so PathNotFound).
     tree.record_successor("GONE0001", "NEWOTHER");
     assert!(matches!(
         resolve(&tree, &p("/DIR00001/GONE0001")),
@@ -320,7 +322,7 @@ fn resolve_follows_successor_of_overwritten_handle() {
         "NEWOTHER"
     );
 
-    // 循環しても止まる。
+    // It stops even with a cycle.
     tree.record_successor("LOOP0001", "LOOP0002");
     tree.record_successor("LOOP0002", "LOOP0001");
     assert!(tree.successor_of("LOOP0001").is_some());
@@ -334,7 +336,7 @@ fn resolve_for_write_existing_name_is_existing() {
         resolve_for_write(&tree, &p("/DIR00001/a.txt")).unwrap(),
         WriteTarget::Existing(n) if n.handle == "FILE0001"
     ));
-    // 旧ハンドルも後継の既存に解ける。
+    // An old handle also resolves to the successor's existing node.
     tree.record_successor("OLDHANDL", "NEWHERE1");
     assert!(matches!(
         resolve_for_write(&tree, &p("/DIR00001/OLDHANDL")).unwrap(),
@@ -345,12 +347,12 @@ fn resolve_for_write_existing_name_is_existing() {
 #[test]
 fn resolve_for_write_unknown_handle_shaped_name_is_new() {
     let tree = named_tree();
-    // 8 文字の英数字でも、後継の表に無ければ名前として新規。
+    // Even 8 alphanumeric characters are new as a name if they are not in the successor table.
     assert!(matches!(
         resolve_for_write(&tree, &p("/DIR00001/IMG_0002")).unwrap(),
         WriteTarget::New { name, .. } if name == "IMG_0002"
     ));
-    // 既存の名前（ハンドルの形）は既存。
+    // An existing name (shaped like a handle) is existing.
     assert!(matches!(
         resolve_for_write(&tree, &p("/DIR00001/IMG_0001")).unwrap(),
         WriteTarget::Existing(n) if n.handle == "FILE0003"

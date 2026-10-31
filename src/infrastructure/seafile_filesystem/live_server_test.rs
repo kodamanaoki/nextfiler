@@ -1,38 +1,40 @@
-//! 実 Seafile サーバーに対するライブ検証（#2537、`#[ignore]`・CI 非対象）。
+//! Live verification against a real Seafile server (#2537, `#[ignore]`, not covered by CI).
 //!
-//! モックサーバー（mockito）は**こちらが決めた応答**しか返さないため、ここは本物の Seafile
-//! に対して end-to-end で確かめる。特に「衝突で黙って `x (1)` に改名される」「暗号化ライブラリの
-//! 列挙が 200 の空配列」「`fileops` の `:` 分割」など、**実測で見つけた癖**を FS が正しく
-//! 扱えているかはここでしか分からない。
+//! A mock server (mockito) returns only **the responses we decided on**, so this verifies
+//! end-to-end against a real Seafile. In particular, whether the FS correctly handles **the quirks
+//! found by measurement** — "a conflict is silently renamed to `x (1)`", "listing an encrypted
+//! library is a 200 with an empty array", "`fileops` splitting on `:`" — can be known only here.
 //!
-//! # 接続先は環境変数で与える
+//! # The connection target is given by environment variables
 //!
-//! S3（#407）と同じ方針。ライブラリはテストから作れないので、**あらかじめ用意したライブラリの
-//! repo_id** を渡す（書き込みは `/<repo_id>/nextfiler-live-<pid>-<tag>/` 配下だけ。最後に消す）:
+//! The same policy as S3 (#407). A library cannot be created from a test, so **the repo_id of a
+//! library prepared in advance** is passed (writes go only under
+//! `/<repo_id>/nextfiler-live-<pid>-<tag>/`, which is deleted at the end):
 //!
 //! ```text
 //! set NEXTFILER_SEAFILE_HOST=127.0.0.1
 //! set NEXTFILER_SEAFILE_PORT=8000
-//! set NEXTFILER_SEAFILE_PLAIN=1                  # 指定時は seafilehttp://（平文 HTTP）
+//! set NEXTFILER_SEAFILE_PLAIN=1                  # when given, seafilehttp:// (plain HTTP)
 //! set NEXTFILER_SEAFILE_USER=tester@example.com
 //! set NEXTFILER_SEAFILE_PASSWORD=...
-//! set NEXTFILER_SEAFILE_REPO=<repo_id>           # 書き込み先ライブラリ（通常）
-//! set NEXTFILER_SEAFILE_REPO2=<repo_id>          # ライブラリ跨ぎ用の 2 つ目（REPO と同名でもよい）
-//! set NEXTFILER_SEAFILE_ENC_REPO=<repo_id>       # 暗号化ライブラリ（未解錠）
-//! set NEXTFILER_SEAFILE_OTP_USER=...             # 任意: 2FA 有りの利用者
+//! set NEXTFILER_SEAFILE_REPO=<repo_id>           # the library to write to (normal)
+//! set NEXTFILER_SEAFILE_REPO2=<repo_id>          # a second one for crossing libraries (may have the same name as REPO)
+//! set NEXTFILER_SEAFILE_ENC_REPO=<repo_id>       # an encrypted library (locked)
+//! set NEXTFILER_SEAFILE_OTP_USER=...             # optional: a user with 2FA
 //! set NEXTFILER_SEAFILE_OTP_PASSWORD=...
-//! set NEXTFILER_SEAFILE_OTP_KEY_HEX=...          # TOTP の鍵（hex。SHA1・30 秒・6 桁）
+//! set NEXTFILER_SEAFILE_OTP_KEY_HEX=...          # the TOTP key (hex; SHA1, 30 seconds, 6 digits)
 //! cargo test --lib seafile_filesystem::live_server_test -- --ignored --nocapture \
 //!     --test-threads=1 --skip live_register_connection_for_gui
 //! ```
 //!
-//! 環境変数が未設定なら**テストは何も検証せずに成功で抜ける**。2FA のテストは `_OTP_*` が
-//! 揃っているときだけ動く。削除物はサーバー側のライブラリのごみ箱に残る（単一項目の恒久削除
-//! API が無いため。Web から空にできる）。
+//! If the environment variables are not set, **a test exits successfully without verifying
+//! anything**. The 2FA tests run only when `_OTP_*` are all present. Deleted items remain in the
+//! library's trash on the server side (because there is no API that permanently deletes a single
+//! item; they can be emptied from the web).
 //!
-//! 通常のテストはトークンをログインで得るだけで、**実データ領域には何も書かない**。
-//! [`live_register_connection_for_gui`] だけは実データ領域（接続プロファイルと DPAPI トークン）へ
-//! 書くので、他のテストと混ぜず `--exact` で単独に流す。
+//! The normal tests only obtain a token by signing in and **write nothing to the real data area**.
+//! Only [`live_register_connection_for_gui`] writes to the real data area (the connection profile
+//! and the DPAPI token), so run it alone with `--exact` without mixing it with the other tests.
 
 use crate::domain::credential::Credential;
 use crate::domain::error::AppError;
@@ -50,7 +52,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_ENCRYPTED;
 
-/// 環境変数から読んだ接続設定。
+/// The connection settings read from environment variables.
 struct LiveConfig {
     host: String,
     port: u16,
@@ -63,7 +65,8 @@ struct LiveConfig {
 }
 
 impl LiveConfig {
-    /// 環境変数から読む。必須項目が欠けていれば `None`（テストはスキップ）。
+    /// Reads from environment variables. `None` if a required item is missing (the test is
+    /// skipped).
     fn from_env() -> Option<Self> {
         let host = std::env::var("NEXTFILER_SEAFILE_HOST").ok()?;
         let secure = std::env::var("NEXTFILER_SEAFILE_PLAIN").is_err();
@@ -87,7 +90,7 @@ impl LiveConfig {
         SeafileConnections::new()
     }
 
-    /// ログインして API トークンを得る。
+    /// Signs in and obtains an API token.
     fn token(&self) -> String {
         match self
             .connections()
@@ -102,7 +105,7 @@ impl LiveConfig {
             .expect("login")
         {
             LoginOutcome::Token(token) => token,
-            LoginOutcome::OtpRequired => panic!("テスト用利用者は 2FA 無しのはず"),
+            LoginOutcome::OtpRequired => panic!("the test user should be without 2FA"),
         }
     }
 
@@ -123,20 +126,20 @@ impl LiveConfig {
     }
 }
 
-/// 環境変数が無ければ呼び出し側がスキップする。
+/// The caller skips if the environment variables are absent.
 macro_rules! live_or_skip {
     () => {
         match LiveConfig::from_env() {
             Some(config) => config,
             None => {
-                eprintln!("NEXTFILER_SEAFILE_* が未設定のためスキップします");
+                eprintln!("skipping because NEXTFILER_SEAFILE_* is not set");
                 return;
             }
         }
     };
 }
 
-/// 常に指定の選択を返す競合 UI。
+/// A conflict UI that always returns the specified choice.
 struct FixedChoice(OverwriteChoice);
 
 impl JobUiDelegate for FixedChoice {
@@ -145,20 +148,21 @@ impl JobUiDelegate for FixedChoice {
     }
 }
 
-/// このテスト実行専用の作業フォルダー。**破棄時（panic でも）に消す**。
+/// A work folder dedicated to this test run. **It is deleted when dropped (even on a panic).**
 struct WorkDir {
     fs: Arc<SeafileFileSystem>,
     path: PathBuf,
 }
 
 impl WorkDir {
-    /// `/<repo_id>/nextfiler-live-<pid>-<tag>` を作る（テストごとに別名にして独立させる）。
+    /// Creates `/<repo_id>/nextfiler-live-<pid>-<tag>` (a different name per test so that they are
+    /// independent).
     fn create(fs: &Arc<SeafileFileSystem>, repo_id: &str, tag: &str) -> Self {
         let name = format!("nextfiler-live-{}-{tag}", std::process::id());
         let parent = PathBuf::from(format!("/{repo_id}"));
         let path = writable(fs)
             .create_dir(&parent, &name, None)
-            .expect("作業フォルダーの作成");
+            .expect("creating the work folder");
         Self {
             fs: fs.clone(),
             path,
@@ -196,7 +200,7 @@ fn write_file(fs: &SeafileFileSystem, path: &Path, body: &[u8], hint: bool) {
     let mut writer = writable(fs)
         .open_write(path, hint.then_some(body.len() as u64), None, None)
         .expect("open_write");
-    // 小さく刻んで書く（チャンネル経由のストリームを実際に通す）。
+    // Write in small pieces (so that the stream through the channel is actually exercised).
     for chunk in body.chunks(64 * 1024) {
         writer.write_all(chunk).expect("write_all");
     }
@@ -266,7 +270,7 @@ fn mv(
         .map(|_| ())
 }
 
-/// RFC 6238 の TOTP（SHA1・30 秒・6 桁）。鍵は hex。
+/// The TOTP of RFC 6238 (SHA1, 30 seconds, 6 digits). The key is hex.
 fn totp_now(key_hex: &str) -> String {
     let key = hex::decode(key_hex).expect("hex key");
     let secs = std::time::SystemTime::now()
@@ -287,7 +291,7 @@ fn totp_now(key_hex: &str) -> String {
     format!("{code:06}")
 }
 
-/// 再現性のある疑似乱数バイト列（圧縮されにくい本文）。
+/// A reproducible pseudo-random byte sequence (a body that compresses poorly).
 fn pattern(len: usize) -> Vec<u8> {
     let mut state = 0x2545_f491_4f6c_dd1du64;
     (0..len)
@@ -300,16 +304,17 @@ fn pattern(len: usize) -> Vec<u8> {
         .collect()
 }
 
-// ─── 認証 ────────────────────────────────────────────────────────────
+// ─── Authentication ───────────────────────────────────────────────────
 
-/// ログインでトークンが得られ、`ping` が通ること。誤パスワードは認証エラー。
+/// A token is obtained by signing in and `ping` succeeds. A wrong password is an authentication
+/// error.
 #[test]
 #[ignore]
 fn live_login_returns_token_and_ping_succeeds() {
     let config = live_or_skip!();
     let connections = config.connections();
     let token = config.token();
-    assert_eq!(token.len(), 40, "トークンは 40 桁 hex: {token}");
+    assert_eq!(token.len(), 40, "the token is 40 hex digits: {token}");
     connections
         .probe_auth(&config.host, config.port, config.secure, &token)
         .expect("probe_auth");
@@ -323,7 +328,7 @@ fn live_login_returns_token_and_ping_succeeds() {
             "definitely-wrong-password",
             None,
         )
-        .expect_err("誤パスワードは拒否される");
+        .expect_err("a wrong password is rejected");
     assert!(
         matches!(err, AppError::AuthenticationError(_)),
         "got {err:?}"
@@ -331,14 +336,15 @@ fn live_login_returns_token_and_ping_succeeds() {
 
     let err = connections
         .probe_auth(&config.host, config.port, config.secure, &"0".repeat(40))
-        .expect_err("無効トークンは拒否される");
+        .expect_err("an invalid token is rejected");
     assert!(
         matches!(err, AppError::AuthenticationError(_)),
         "got {err:?}"
     );
 }
 
-/// 2FA: OTP 無しは `OtpRequired`、誤 OTP は認証エラー、正しい OTP でトークン。
+/// 2FA: without an OTP it is `OtpRequired`, a wrong OTP is an authentication error, and a correct
+/// OTP gives the token.
 #[test]
 #[ignore]
 fn live_login_two_factor() {
@@ -348,7 +354,7 @@ fn live_login_two_factor() {
         std::env::var("NEXTFILER_SEAFILE_OTP_PASSWORD"),
         std::env::var("NEXTFILER_SEAFILE_OTP_KEY_HEX"),
     ) else {
-        eprintln!("NEXTFILER_SEAFILE_OTP_* が未設定のためスキップします");
+        eprintln!("skipping because NEXTFILER_SEAFILE_OTP_* is not set");
         return;
     };
     let connections = config.connections();
@@ -364,99 +370,112 @@ fn live_login_two_factor() {
     };
 
     assert_eq!(
-        login(None).expect("OTP 無しはエラーでなく OtpRequired"),
+        login(None).expect("without an OTP it is OtpRequired, not an error"),
         LoginOutcome::OtpRequired
     );
-    // 現在値と被らない値を誤 OTP にする。
+    // Use a value that does not coincide with the current one as the wrong OTP.
     let current = totp_now(&key);
     let wrong = if current == "000000" {
         "111111"
     } else {
         "000000"
     };
-    let err = login(Some(wrong)).expect_err("誤 OTP は拒否される");
+    let err = login(Some(wrong)).expect_err("a wrong OTP is rejected");
     assert!(
         matches!(err, AppError::AuthenticationError(_)),
         "got {err:?}"
     );
 
-    match login(Some(&totp_now(&key))).expect("正しい OTP") {
+    match login(Some(&totp_now(&key))).expect("a correct OTP") {
         LoginOutcome::Token(token) => assert_eq!(token.len(), 40),
-        other => panic!("トークンが返ること: {other:?}"),
+        other => panic!("a token should be returned: {other:?}"),
     }
 }
 
-// ─── ライブラリ一覧 ──────────────────────────────────────────────────
+// ─── Library list ─────────────────────────────────────────────────────
 
-/// **同名のライブラリが path 違いの別行で出る**こと。暗号化ライブラリには ENCRYPTED 属性。
+/// **Libraries with the same name appear on separate rows with different paths.** An encrypted
+/// library gets the ENCRYPTED attribute.
 #[test]
 #[ignore]
 fn live_root_lists_same_name_libraries_as_distinct_rows() {
     let config = live_or_skip!();
     let fs = config.filesystem();
     let rows = list(&fs, Path::new("/"));
-    assert!(rows.iter().all(|r| r.is_dir()), "ライブラリはフォルダー行");
+    assert!(rows.iter().all(|r| r.is_dir()), "a library is a folder row");
 
     let repo = rows
         .iter()
         .find(|r| r.path == Path::new(&format!("/{}", config.repo)))
-        .expect("REPO が一覧に出る");
+        .expect("REPO appears in the list");
     let repo2 = rows
         .iter()
         .find(|r| r.path == Path::new(&format!("/{}", config.repo2)))
-        .expect("REPO2 が一覧に出る");
+        .expect("REPO2 appears in the list");
     if config.repo != config.repo2 {
-        assert_eq!(repo.name, repo2.name, "検証用の 2 ライブラリは同名のはず");
-        assert_ne!(repo.path, repo2.path, "同名でも path で区別される");
+        assert_eq!(
+            repo.name, repo2.name,
+            "the 2 libraries for verification should have the same name"
+        );
+        assert_ne!(
+            repo.path, repo2.path,
+            "even with the same name they are distinguished by path"
+        );
     }
     let same_name = rows.iter().filter(|r| r.name == repo.name).count();
-    assert!(same_name >= 2, "同名行が潰れずに並ぶこと: {same_name}");
+    assert!(
+        same_name >= 2,
+        "rows with the same name are listed without collapsing: {same_name}"
+    );
 
     let enc = rows
         .iter()
         .find(|r| r.path == Path::new(&format!("/{}", config.enc_repo)))
-        .expect("暗号化ライブラリが一覧に出る");
+        .expect("the encrypted library appears in the list");
     assert_ne!(
         enc.attributes & FILE_ATTRIBUTE_ENCRYPTED.0,
         0,
-        "暗号化ライブラリに ENCRYPTED 属性"
+        "the encrypted library has the ENCRYPTED attribute"
     );
     assert_eq!(repo.attributes & FILE_ATTRIBUTE_ENCRYPTED.0, 0);
 }
 
-/// **暗号化ライブラリは 200 の空配列を「空フォルダー」として返さずエラーにする**こと。
+/// **An encrypted library gives an error instead of returning the 200 with an empty array as an
+/// "empty folder".**
 #[test]
 #[ignore]
 fn live_encrypted_library_is_refused() {
     let config = live_or_skip!();
     let fs = config.filesystem();
-    // メタをキャッシュする前と後の両方で拒否する。
+    // It is rejected both before and after the metadata is cached.
     let enc_path = PathBuf::from(format!("/{}", config.enc_repo));
-    let err = collect_directory(fs.as_ref(), &enc_path).expect_err("空一覧を返さずエラー");
-    eprintln!("暗号化ライブラリ(キャッシュ無し): {err}");
+    let err = collect_directory(fs.as_ref(), &enc_path).expect_err("an error, not an empty list");
+    eprintln!("encrypted library (no cache): {err}");
     let _ = list(&fs, Path::new("/"));
-    let err = collect_directory(fs.as_ref(), &enc_path).expect_err("空一覧を返さずエラー");
-    eprintln!("暗号化ライブラリ(一覧後): {err}");
-    let err = collect_directory(fs.as_ref(), &enc_path.join("sub")).expect_err("配下もエラー");
-    eprintln!("暗号化ライブラリ配下: {err}");
+    let err = collect_directory(fs.as_ref(), &enc_path).expect_err("an error, not an empty list");
+    eprintln!("encrypted library (after listing): {err}");
+    let err =
+        collect_directory(fs.as_ref(), &enc_path.join("sub")).expect_err("an error below it too");
+    eprintln!("below the encrypted library: {err}");
 
     assert!(
         writable(&fs)
             .create_dir(&enc_path, "nextfiler-live-must-not-exist", None)
             .is_err(),
-        "暗号化ライブラリへの書き込みは拒否"
+        "writing to an encrypted library is rejected"
     );
     assert!(
         writable(&fs)
             .open_write(&enc_path.join("x.txt"), Some(1), None, None)
             .is_err(),
-        "暗号化ライブラリへの open_write は拒否"
+        "open_write to an encrypted library is rejected"
     );
 }
 
-// ─── 書き込み・往復 ──────────────────────────────────────────────────
+// ─── Writes and round trips ───────────────────────────────────────────
 
-/// 往復。日本語・空白・`&+#%`・`(1)` を含む名前、数 MB、size_hint の有り／無し。
+/// Round trip. Names containing Japanese, whitespace, `&+#%` and `(1)`, several MB, with and
+/// without size_hint.
 #[test]
 #[ignore]
 fn live_round_trip_upload_and_download() {
@@ -480,21 +499,32 @@ fn live_round_trip_upload_and_download() {
         let path = work.join(name);
         write_file(&fs, &path, &body, hint);
         let item = fs.get_item(&path).expect("get_item");
-        assert_eq!(item.size, len as u64, "{name}: サイズ");
+        assert_eq!(item.size, len as u64, "{name}: size");
         let downloaded = read_file(&fs, &path);
-        assert!(downloaded == body, "{name}: 内容がバイト単位で一致すること");
+        assert!(
+            downloaded == body,
+            "{name}: the content matches byte for byte"
+        );
     }
     let mut expected: Vec<String> = cases.iter().map(|c| c.0.to_string()).collect();
     expected.sort();
-    assert_eq!(names(&fs, &work.path), expected, "一覧で名前が復元される");
+    assert_eq!(
+        names(&fs, &work.path),
+        expected,
+        "the names are restored in the listing"
+    );
 
-    // 同じ名前への再書き込みは上書き（`x (1)` が増えない）。
+    // Rewriting to the same name overwrites (no `x (1)` is added).
     write_file(&fs, &work.join("a b&c+d#e%f.txt"), b"second", true);
     assert_eq!(read_file(&fs, &work.join("a b&c+d#e%f.txt")), b"second");
-    assert_eq!(names(&fs, &work.path), expected, "上書きで別名が増えない");
+    assert_eq!(
+        names(&fs, &work.path),
+        expected,
+        "no alias is added by the overwrite"
+    );
 }
 
-/// **0 バイトのファイルでも実体が作られること**。
+/// **The actual item is created even for a 0-byte file.**
 #[test]
 #[ignore]
 fn live_zero_byte_file_is_created() {
@@ -509,13 +539,16 @@ fn live_zero_byte_file_is_created() {
         };
         let path = work.join(name);
         write_file(&fs, &path, b"", hint);
-        assert!(fs.exists(&path), "{name}: 0 バイトでも実体が作られること");
+        assert!(
+            fs.exists(&path),
+            "{name}: the actual item is created even for 0 bytes"
+        );
         assert_eq!(fs.get_item(&path).expect("get_item").size, 0);
         assert_eq!(read_file(&fs, &path), b"");
     }
 }
 
-/// **flush せずに drop したアップロードは既存ファイルの中身を壊さない**こと。
+/// **An upload dropped without flush does not break the content of the existing file.**
 #[test]
 #[ignore]
 fn live_aborted_upload_keeps_existing_content() {
@@ -530,17 +563,21 @@ fn live_aborted_upload_keeps_existing_content() {
             .open_write(&path, hint, None, None)
             .expect("open_write");
         writer.write_all(&pattern(256 * 1024)).expect("write_all");
-        drop(writer); // flush しない＝確定しない
+        drop(writer); // no flush, i.e. nothing is committed
         std::thread::sleep(std::time::Duration::from_millis(500));
         assert_eq!(
             read_file(&fs, &path),
             b"original content",
-            "中断した書き込みで既存の中身が変わらない (hint={hint:?})"
+            "the existing content does not change with an aborted write (hint={hint:?})"
         );
-        assert_eq!(names(&fs, &work.path), vec!["keep.txt"], "別名も増えない");
+        assert_eq!(
+            names(&fs, &work.path),
+            vec!["keep.txt"],
+            "no alias is added either"
+        );
     }
 
-    // 新規ファイルへの中断書き込みは何も作らない。
+    // An aborted write to a new file creates nothing.
     let ghost = work.join("ghost.txt");
     let mut writer = writable(&fs)
         .open_write(&ghost, None, None, None)
@@ -550,14 +587,14 @@ fn live_aborted_upload_keeps_existing_content() {
     std::thread::sleep(std::time::Duration::from_millis(500));
     assert!(
         !fs.exists(&ghost),
-        "確定されなかった新規ファイルは作られない"
+        "a new file that was not committed is not created"
     );
 }
 
-// ─── 作成・改名 ──────────────────────────────────────────────────────
+// ─── Create and rename ────────────────────────────────────────────────
 
-/// **既存名への作成・改名は `AlreadyExists`** で、サーバーに `x (1)` が増えないこと。
-/// 大小だけ違う改名は通る（サーバーは大小を区別する）。
+/// **Creating or renaming to an existing name gives `AlreadyExists`**, and no `x (1)` is added on
+/// the server. A rename that differs only in case goes through (the server distinguishes case).
 #[test]
 #[ignore]
 fn live_create_and_rename_reject_existing_names() {
@@ -569,39 +606,39 @@ fn live_create_and_rename_reject_existing_names() {
     let dir = work.mkdir("x");
     let err = w
         .create_dir(&work.path, "x", None)
-        .expect_err("既存フォルダー名");
+        .expect_err("an existing folder name");
     assert!(matches!(err, AppError::AlreadyExists(_)), "got {err:?}");
     write_file(&fs, &work.join("f.txt"), b"f", true);
     let err = w
         .create_file(&work.path, "f.txt", None)
-        .expect_err("既存ファイル名");
+        .expect_err("an existing file name");
     assert!(matches!(err, AppError::AlreadyExists(_)), "got {err:?}");
     let err = w
         .create_file(&work.path, "x", None)
-        .expect_err("フォルダーと同名");
+        .expect_err("the same name as a folder");
     assert!(matches!(err, AppError::AlreadyExists(_)), "got {err:?}");
 
     write_file(&fs, &work.join("g.txt"), b"g", true);
     let err = w
         .rename(&work.join("g.txt"), "f.txt", None)
-        .expect_err("既存名へ改名");
+        .expect_err("rename to an existing name");
     assert!(matches!(err, AppError::AlreadyExists(_)), "got {err:?}");
     let err = w
         .rename(&dir, "f.txt", None)
-        .expect_err("フォルダーを既存ファイル名へ");
+        .expect_err("a folder to an existing file name");
     assert!(matches!(err, AppError::AlreadyExists(_)), "got {err:?}");
     assert_eq!(
         names(&fs, &work.path),
         vec!["f.txt", "g.txt", "x"],
-        "サーバーに `x (1)` 等が増えていない"
+        "no `x (1)` or the like was added on the server"
     );
     assert_eq!(
         read_file(&fs, &work.join("g.txt")),
         b"g",
-        "改名失敗で中身は無傷"
+        "the content is unharmed by the failed rename"
     );
 
-    // 新規作成と改名の正常系。
+    // The normal cases of new creation and rename.
     let created = w
         .create_file(&work.path, "new.txt", None)
         .expect("create_file");
@@ -609,18 +646,19 @@ fn live_create_and_rename_reject_existing_names() {
     w.rename(&created, "renamed.txt", None).expect("rename");
     assert!(!fs.exists(&created) && fs.exists(&work.join("renamed.txt")));
 
-    // 大小だけの改名（ファイル・フォルダー）。
+    // A rename that changes only the case (a file and a folder).
     w.rename(&work.join("g.txt"), "G.txt", None)
-        .expect("大小だけの改名(file)");
-    w.rename(&dir, "X", None).expect("大小だけの改名(dir)");
+        .expect("case-only rename (file)");
+    w.rename(&dir, "X", None).expect("case-only rename (dir)");
     assert_eq!(
         names(&fs, &work.path),
         vec!["G.txt", "X", "f.txt", "renamed.txt"]
     );
 }
 
-/// **排他的作成（#2627）**: 既存 "original" への `create_file` は `AlreadyExists` で、中身が変わらず、
-/// サーバーが自動改名した `(1)` も残らない。新規名は成功する。
+/// **Exclusive creation (#2627)**: `create_file` onto the existing "original" gives
+/// `AlreadyExists`, the content does not change, and the `(1)` that the server automatically
+/// renamed does not remain either. A new name succeeds.
 #[test]
 #[ignore]
 fn live_exclusive_create_keeps_existing_content() {
@@ -634,25 +672,29 @@ fn live_exclusive_create_keeps_existing_content() {
     write_file(&fs, &path, b"original", true);
     let err = w
         .create_file(&work.path, "e.txt", None)
-        .expect_err("既存名");
+        .expect_err("an existing name");
     assert!(matches!(err, AppError::AlreadyExists(_)), "got {err:?}");
-    assert_eq!(read_file(&fs, &path), b"original", "既存の中身は不変");
+    assert_eq!(
+        read_file(&fs, &path),
+        b"original",
+        "the existing content is unchanged"
+    );
     assert_eq!(
         names(&fs, &work.path),
         vec!["e.txt"],
-        "自動改名された `(1)` が残っていない"
+        "the automatically renamed `(1)` does not remain"
     );
 
     let created = w
         .create_file(&work.path, "fresh.txt", None)
-        .expect("新規名は成功");
+        .expect("a new name succeeds");
     assert!(fs.exists(&created));
     assert_eq!(names(&fs, &work.path), vec!["e.txt", "fresh.txt"]);
 }
 
-// ─── コピー・移動 ────────────────────────────────────────────────────
+// ─── Copy and move ────────────────────────────────────────────────────
 
-/// 衝突の解決: 衝突なし／Skip／KeepBoth／上書き（ファイル）／上書き（フォルダー）。
+/// Conflict resolution: no conflict / Skip / KeepBoth / overwrite (file) / overwrite (folder).
 #[test]
 #[ignore]
 fn live_copy_resolves_conflicts() {
@@ -663,7 +705,7 @@ fn live_copy_resolves_conflicts() {
     let dst = work.mkdir("dst");
     write_file(&fs, &src.join("x.txt"), b"new content", true);
 
-    // 衝突なし。
+    // No conflict.
     copy(
         &fs,
         &[src.join("x.txt")],
@@ -675,13 +717,13 @@ fn live_copy_resolves_conflicts() {
     assert_eq!(read_file(&fs, &dst.join("x.txt")), b"new content");
     assert_eq!(names(&fs, &dst), vec!["x.txt"]);
 
-    // Skip: 既存が保たれ、別名も増えない。
+    // Skip: the existing item is kept and no alias is added.
     write_file(&fs, &dst.join("x.txt"), b"existing", true);
     copy(&fs, &[src.join("x.txt")], None, &dst, OverwriteChoice::Skip).expect("skip");
     assert_eq!(read_file(&fs, &dst.join("x.txt")), b"existing");
     assert_eq!(names(&fs, &dst), vec!["x.txt"]);
 
-    // KeepBoth: 両方残る。
+    // KeepBoth: both remain.
     copy(
         &fs,
         &[src.join("x.txt")],
@@ -692,11 +734,11 @@ fn live_copy_resolves_conflicts() {
     .expect("keep both");
     assert_eq!(read_file(&fs, &dst.join("x.txt")), b"existing");
     let after_keep = names(&fs, &dst);
-    assert_eq!(after_keep.len(), 2, "両方残る: {after_keep:?}");
+    assert_eq!(after_keep.len(), 2, "both remain: {after_keep:?}");
     let kept = after_keep.iter().find(|n| *n != "x.txt").unwrap();
     assert_eq!(read_file(&fs, &dst.join(kept)), b"new content");
 
-    // 上書き（ファイル）: 内容が新しい方になり、`x (1)` が残らない。
+    // Overwrite (file): the content becomes the newer one and no `x (1)` remains.
     copy(
         &fs,
         &[src.join("x.txt")],
@@ -709,10 +751,10 @@ fn live_copy_resolves_conflicts() {
     assert_eq!(
         names(&fs, &dst),
         after_keep,
-        "上書きで `x (1)` 等の着地物が残らない"
+        "no landed item such as `x (1)` remains after the overwrite"
     );
 
-    // 上書き（フォルダー）: 未対応。何も壊れない。
+    // Overwrite (folder): unsupported. Nothing is broken.
     let sub_src = work.mkdir("sub_src");
     write_file(&fs, &sub_src.join("in.txt"), b"in", true);
     let sub_dst = mkdir(&fs, &dst, "sub_src");
@@ -724,7 +766,7 @@ fn live_copy_resolves_conflicts() {
         &dst,
         OverwriteChoice::Overwrite,
     )
-    .expect_err("フォルダー上書きは未対応");
+    .expect_err("overwriting a folder is unsupported");
     assert!(
         matches!(err, AppError::OverwriteUnsupported(_)),
         "got {err:?}"
@@ -732,7 +774,8 @@ fn live_copy_resolves_conflicts() {
     assert_eq!(read_file(&fs, &sub_dst.join("keep.txt")), b"keep");
     assert_eq!(names(&fs, &sub_dst), vec!["keep.txt"]);
 
-    // 出所の存在確認: 無い出所は成功を装わずエラー。
+    // Existence check of the source: a nonexistent source gives an error instead of pretending to
+    // succeed.
     let err = copy(
         &fs,
         &[src.join("nope.txt")],
@@ -740,11 +783,11 @@ fn live_copy_resolves_conflicts() {
         &dst,
         OverwriteChoice::Overwrite,
     )
-    .expect_err("無い出所");
+    .expect_err("a nonexistent source");
     assert!(matches!(err, AppError::PathNotFound(_)), "got {err:?}");
 }
 
-/// ライブラリ跨ぎの移動（フォルダーごと）。出所から消える。
+/// A move across libraries (together with the folder). It disappears from the source.
 #[test]
 #[ignore]
 fn live_move_across_libraries() {
@@ -768,14 +811,14 @@ fn live_move_across_libraries() {
     )
     .expect("move_items");
 
-    assert!(!fs.exists(&tree), "出所から消えること");
+    assert!(!fs.exists(&tree), "it disappears from the source");
     assert!(!fs.exists(&work1.join("single.txt")));
     assert_eq!(read_file(&fs, &work2.join("tree/top.txt")), b"top");
     assert_eq!(read_file(&fs, &work2.join("tree/nested/deep.txt")), b"deep");
     assert_eq!(read_file(&fs, &work2.join("single.txt")), b"single");
     assert_eq!(names(&fs, &work2.path), vec!["single.txt", "tree"]);
 
-    // コピーもライブラリ跨ぎで出所が残る。
+    // A copy across libraries also leaves the source.
     copy(
         &fs,
         &[work2.join("tree")],
@@ -784,12 +827,16 @@ fn live_move_across_libraries() {
         OverwriteChoice::Cancel,
     )
     .expect("copy");
-    assert!(fs.exists(&work2.join("tree/top.txt")), "コピーは出所を残す");
+    assert!(
+        fs.exists(&work2.join("tree/top.txt")),
+        "a copy leaves the source"
+    );
     assert_eq!(read_file(&fs, &work1.join("tree/nested/deep.txt")), b"deep");
 }
 
-/// 同じ親フォルダー内の上書き移動（`dest_names` による別名への移動）。出所は宛先の中身に
-/// 置き換わり、余計な `(1)` 名の物は残らない。
+/// An overwriting move within the same parent folder (a move to another name through
+/// `dest_names`). The source is replaced by the destination's content and no needless item with a
+/// `(1)` name remains.
 #[test]
 #[ignore]
 fn live_same_parent_overwrite_move() {
@@ -806,13 +853,14 @@ fn live_same_parent_overwrite_move() {
         &work.path,
         OverwriteChoice::Overwrite,
     )
-    .expect("同じ親での上書き移動");
+    .expect("overwriting move within the same parent");
 
     assert_eq!(names(&fs, &work.path), vec!["b.txt"]);
     assert_eq!(read_file(&fs, &work.join("b.txt")), b"new");
 }
 
-/// 自分自身・自分の配下へのコピー／移動は API を呼ぶ前に弾かれ、何も増えない。
+/// A copy / move onto itself or into its own subtree is rejected before any API is called, and
+/// nothing is added.
 #[test]
 #[ignore]
 fn live_copy_into_self_is_rejected() {
@@ -823,7 +871,7 @@ fn live_copy_into_self_is_rejected() {
     let inner = mkdir(&fs, &tree, "inner");
     write_file(&fs, &tree.join("a.txt"), b"a", true);
 
-    for (label, dest) in [("自分自身", tree.clone()), ("配下", inner.clone())] {
+    for (label, dest) in [("itself", tree.clone()), ("subtree", inner.clone())] {
         let err = copy(
             &fs,
             std::slice::from_ref(&tree),
@@ -851,10 +899,14 @@ fn live_copy_into_self_is_rejected() {
     }
     assert_eq!(names(&fs, &work.path), vec!["tree"]);
     assert_eq!(names(&fs, &tree), vec!["a.txt", "inner"]);
-    assert!(names(&fs, &inner).is_empty(), "配下に増殖していない");
+    assert!(
+        names(&fs, &inner).is_empty(),
+        "nothing multiplied in the subtree"
+    );
 }
 
-/// `dest_names`（集中複写相当）。別フォルダーへ別名でコピー、**同じ親での別名コピー／移動**。
+/// `dest_names` (the equivalent of a centralized copy). A copy to another folder under another
+/// name, and **a copy / move under another name within the same parent**.
 #[test]
 #[ignore]
 fn live_copy_with_dest_name() {
@@ -868,7 +920,7 @@ fn live_copy_with_dest_name() {
     let folder = mkdir(&fs, &src, "dir");
     write_file(&fs, &folder.join("in.txt"), b"in", true);
 
-    // 別フォルダーへ別名でコピー（ファイル・フォルダー）。
+    // A copy to another folder under another name (a file and a folder).
     let dn = |s: &str| Some(s.to_string());
     copy(
         &fs,
@@ -877,13 +929,14 @@ fn live_copy_with_dest_name() {
         &dst,
         OverwriteChoice::Cancel,
     )
-    .expect("dest_names でコピー");
+    .expect("copy with dest_names");
     assert_eq!(read_file(&fs, &dst.join("a-copy.txt")), b"a-content");
     assert_eq!(read_file(&fs, &dst.join("dir-copy/in.txt")), b"in");
     assert_eq!(names(&fs, &dst), vec!["a-copy.txt", "dir-copy"]);
-    assert!(fs.exists(&src.join("a.txt")), "コピーは出所を残す");
+    assert!(fs.exists(&src.join("a.txt")), "a copy leaves the source");
 
-    // 同じ親フォルダーの中で別名コピー（サーバーは `a (1).txt` で着地 → 改名される）。
+    // A copy under another name within the same parent folder (the server lands it as `a (1).txt`
+    // → it is renamed).
     copy(
         &fs,
         &[src.join("a.txt")],
@@ -891,15 +944,16 @@ fn live_copy_with_dest_name() {
         &src,
         OverwriteChoice::Cancel,
     )
-    .expect("同じ親での別名コピー");
+    .expect("copy under another name within the same parent");
     assert_eq!(read_file(&fs, &src.join("a-twin.txt")), b"a-content");
     assert_eq!(
         names(&fs, &src),
         vec!["a-twin.txt", "a.txt", "b.txt", "dir"],
-        "着地用の `a (1).txt` が残らない"
+        "the `a (1).txt` used for the landing does not remain"
     );
 
-    // 同じ親フォルダーの中で dest_names により別名へ移動（＝改名相当）。
+    // A move to another name through dest_names within the same parent folder (the equivalent of a
+    // rename).
     let result = mv(
         &fs,
         &[src.join("b.txt")],
@@ -907,10 +961,13 @@ fn live_copy_with_dest_name() {
         &src,
         OverwriteChoice::Cancel,
     );
-    eprintln!("同一親での dest_names 移動: {result:?}");
-    eprintln!("  移動後の src: {:?}", names(&fs, &src));
-    result.expect("同じ親での dest_names 移動");
-    assert!(!fs.exists(&src.join("b.txt")), "元の名前は消える");
+    eprintln!("dest_names move within the same parent: {result:?}");
+    eprintln!("  src after the move: {:?}", names(&fs, &src));
+    result.expect("dest_names move within the same parent");
+    assert!(
+        !fs.exists(&src.join("b.txt")),
+        "the original name disappears"
+    );
     assert_eq!(read_file(&fs, &src.join("b-moved.txt")), b"b-content");
     assert_eq!(
         names(&fs, &src),
@@ -918,9 +975,10 @@ fn live_copy_with_dest_name() {
     );
 }
 
-// ─── 削除・ライブラリ単位の操作 ──────────────────────────────────────
+// ─── Delete and library-level operations ──────────────────────────────
 
-/// ファイル・フォルダー（中身つき）の削除。無い物は成功を装わずエラー。
+/// Deleting a file and a folder (with contents). Something that does not exist gives an error
+/// instead of pretending to succeed.
 #[test]
 #[ignore]
 fn live_deletes_files_and_folders() {
@@ -944,25 +1002,27 @@ fn live_deletes_files_and_folders() {
     )
     .expect("delete_items");
     assert!(!fs.exists(&work.join("single.txt")));
-    assert!(!fs.exists(&tree), "フォルダーごと消える");
-    assert!(!fs.exists(&sub.join("b.txt")), "配下も消える");
+    assert!(!fs.exists(&tree), "it disappears together with the folder");
+    assert!(!fs.exists(&sub.join("b.txt")), "the subtree disappears too");
     assert!(names(&fs, &work.path).is_empty());
 
-    // 同名で作り直せる（ごみ箱に残っていても名前は空く）。
+    // It can be created again under the same name (the name is free even if it remains in the
+    // trash).
     mkdir(&fs, &work.path, "tree");
     assert_eq!(
         names(&fs, &work.path),
         vec!["tree"],
-        "`tree (1)` にならない"
+        "it does not become `tree (1)`"
     );
 
     let err = w
         .delete_items(&[work.join("missing.txt")], None, None, None, None)
-        .expect_err("無い物の削除");
+        .expect_err("deleting something that does not exist");
     assert!(matches!(err, AppError::PathNotFound(_)), "got {err:?}");
 }
 
-/// ライブラリ単位の作成・削除・改名・ルートへの転送は理由の分かるエラーで止まり、何も変わらない。
+/// Library-level creation, deletion, renaming and a transfer to the root stop with an error whose
+/// reason is clear, and nothing changes.
 #[test]
 #[ignore]
 fn live_library_level_operations_are_rejected() {
@@ -977,28 +1037,28 @@ fn live_library_level_operations_are_rejected() {
         eprintln!("{label}: {text}");
         assert!(
             text.to_lowercase().contains("librar"),
-            "{label}: 理由が分かること: {text}"
+            "{label}: the reason is clear: {text}"
         );
     };
     check(
         "create_dir at root",
         w.create_dir(Path::new("/"), "nextfiler-live-lib", None)
-            .expect_err("ルートでの作成"),
+            .expect_err("creation at the root"),
     );
     check(
         "create_file at root",
         w.create_file(Path::new("/"), "x.txt", None)
-            .expect_err("ルートでのファイル作成"),
+            .expect_err("file creation at the root"),
     );
     check(
         "delete library",
         w.delete_items(std::slice::from_ref(&repo_path), None, None, None, None)
-            .expect_err("ライブラリの削除"),
+            .expect_err("deleting a library"),
     );
     check(
         "rename library",
         w.rename(&repo_path, "renamed-lib", None)
-            .expect_err("ライブラリの改名"),
+            .expect_err("renaming a library"),
     );
     let work = WorkDir::create(&fs, &config.repo, "libops");
     write_file(&fs, &work.join("f.txt"), b"f", true);
@@ -1011,7 +1071,7 @@ fn live_library_level_operations_are_rejected() {
             Path::new("/"),
             OverwriteChoice::Cancel,
         )
-        .expect_err("ルートへのコピー"),
+        .expect_err("copy to the root"),
     );
     check(
         "move into root",
@@ -1022,7 +1082,7 @@ fn live_library_level_operations_are_rejected() {
             Path::new("/"),
             OverwriteChoice::Cancel,
         )
-        .expect_err("ルートへの移動"),
+        .expect_err("move to the root"),
     );
     check(
         "copy a library",
@@ -1033,23 +1093,28 @@ fn live_library_level_operations_are_rejected() {
             &work.path,
             OverwriteChoice::Cancel,
         )
-        .expect_err("ライブラリ自身のコピー"),
+        .expect_err("copying the library itself"),
     );
     assert!(fs.exists(&work.join("f.txt")));
-    assert_eq!(names(&fs, Path::new("/")), before, "ライブラリ一覧は不変");
+    assert_eq!(
+        names(&fs, Path::new("/")),
+        before,
+        "the library list is unchanged"
+    );
 }
 
-// ─── GUI 検証の下ごしらえ ────────────────────────────────────────────
+// ─── Preparation for GUI verification ─────────────────────────────────
 
-/// 接続プロファイルと API トークンを**実際の保存先へ**登録する（GUI 検証用）。
+/// Registers a connection profile and an API token **to the real storage locations** (for GUI
+/// verification).
 ///
-/// 接続ダイアログは自己描画のコントロールを含み合成キー入力が届かないため、GUI から
-/// `seafilehttp://` を開く検証にはあらかじめ登録済みの接続が要る。このテストを走らせてから
-/// アプリを `seafilehttp://USER@host:port/` で起動する。
+/// The connection dialog contains self-drawn controls and synthetic key input does not reach it, so
+/// verification that opens `seafilehttp://` from the GUI needs an already registered connection.
+/// Run this test and then start the app with `seafilehttp://USER@host:port/`.
 ///
-/// **他のテストと違い実データ領域へ書く**（プロファイル JSON と DPAPI のトークン）ので、
-/// 通常の一括実行からは `--skip live_register_connection_for_gui` で外し、`--exact` で単独に
-/// 流す。環境変数が揃っているときだけ動く。
+/// **Unlike the other tests, it writes to the real data area** (the profile JSON and the DPAPI
+/// token), so exclude it from a normal bulk run with `--skip live_register_connection_for_gui` and
+/// run it alone with `--exact`. It runs only when the environment variables are all present.
 #[test]
 #[ignore]
 fn live_register_connection_for_gui() {
@@ -1058,7 +1123,7 @@ fn live_register_connection_for_gui() {
     let token = config.token();
     connections
         .probe_auth(&config.host, config.port, config.secure, &token)
-        .expect("probe_auth（トークンの事前検証）");
+        .expect("probe_auth (advance verification of the token)");
     let profile = endpoint_profile(&config.host, config.port, &config.user, config.secure);
     connections
         .register(
@@ -1071,22 +1136,22 @@ fn live_register_connection_for_gui() {
         )
         .expect("register");
 
-    // 登録直後に、キャッシュを介さない経路（別インスタンス）で解決できること
-    // ＝ プロファイル JSON と DPAPI トークンが実際に永続化されている。
+    // Right after registration it can be resolved through a route that bypasses the cache (another
+    // instance), i.e. the profile JSON and the DPAPI token have actually been persisted.
     let fresh = SeafileConnections::new();
     let fs = fresh
         .resolve(&config.host, config.port, &config.user, config.secure)
-        .expect("保存済みプロファイル／トークンから解決できること");
+        .expect("it can be resolved from the saved profile / token");
     let libraries = collect_directory(fs.as_ref(), Path::new("/")).expect("list_directory");
     assert!(
         libraries
             .iter()
             .any(|l| l.path == Path::new(&format!("/{}", config.repo))),
-        "復元した接続でライブラリ一覧が取れること: {:?}",
+        "the library list can be obtained with the restored connection: {:?}",
         libraries.iter().map(|l| &l.name).collect::<Vec<_>>()
     );
     eprintln!(
-        "登録しました: seafile{}://{}@{}:{}/",
+        "registered: seafile{}://{}@{}:{}/",
         if config.secure { "" } else { "http" },
         config.user,
         config.host,

@@ -8,16 +8,16 @@ use std::sync::atomic::AtomicBool;
 #[path = "upload/tests.rs"]
 mod tests;
 
-/// 4 MB 以下のファイルを一括 PUT でアップロードする。
+/// Uploads a file of 4 MB or less with a single PUT.
 pub(crate) async fn do_simple_put(
     client: &reqwest::Client,
     token: &str,
     url: &str,
     bytes: Vec<u8>,
 ) -> std::io::Result<()> {
-    // `Content-Length` は明示する（#1077）。reqwest 0.13 / hyper 1.9 は**長さ 0 の**ボディに
-    // `Content-Length` も `Transfer-Encoding: chunked` も付けないため、0 バイトのファイルを
-    // アップロードすると Graph の前段（IIS）が 411 Length Required で拒否する。
+    // `Content-Length` is set explicitly (#1077). reqwest 0.13 / hyper 1.9 attach neither
+    // `Content-Length` nor `Transfer-Encoding: chunked` to a body of **length 0**, so uploading a
+    // 0-byte file gets rejected with 411 Length Required by the front end of Graph (IIS).
     let len = bytes.len();
     let response = client
         .put(url)
@@ -41,7 +41,7 @@ pub(crate) async fn do_simple_put(
     Ok(())
 }
 
-/// Graph API のレジュームアップロードセッションを作成して uploadUrl を返す。
+/// Creates a resumable upload session of the Graph API and returns the uploadUrl.
 pub(crate) async fn create_upload_session(
     client: &reqwest::Client,
     auth_service: &AuthService,
@@ -91,8 +91,9 @@ pub(crate) async fn create_upload_session(
     Ok(session.upload_url)
 }
 
-/// バックグラウンドで 4 MB 以下のファイルを一括 PUT するタスク。
-/// `rx` から受信したバイト列を `do_simple_put` で送信し、結果を `result_tx` で返す。
+/// A task that PUTs a file of 4 MB or less in one go in the background.
+/// It sends the bytes received from `rx` with `do_simple_put` and returns the result through
+/// `result_tx`.
 pub(crate) async fn background_simple_put_task(
     rx: tokio::sync::oneshot::Receiver<Vec<u8>>,
     result_tx: std::sync::mpsc::Sender<std::io::Result<()>>,
@@ -107,7 +108,7 @@ pub(crate) async fn background_simple_put_task(
     let _ = result_tx.send(result);
 }
 
-/// バックグラウンドで Graph API のアップロードセッションへチャンクを送信するタスク。
+/// A task that sends chunks to an upload session of the Graph API in the background.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn background_upload_task(
     rx: tokio::sync::mpsc::Receiver<UploadChunk>,

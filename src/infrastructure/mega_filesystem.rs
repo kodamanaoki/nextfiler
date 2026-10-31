@@ -1,36 +1,44 @@
-//! MEGA（mega.nz）の接続型ファイルシステム（#2536）。
+//! Connection file system for MEGA (mega.nz) (#2536).
 //!
-//! # 基盤を使わず直接実装する理由
+//! # Why it is implemented directly without a foundation
 //!
-//! MEGA はエンドツーエンド暗号で、サーバーはファイル名・属性・内容のどれも平文では持たない。
-//! 一覧・転送のたびにクライアントが鍵を解いて属性や内容を復号する必要があり、#689 の
-//! `CloudProvider`（OAuth + REST-JSON + cursor ページング）の形には乗らない。Seafile（#2537）・
-//! S3（#407）と同じく `FileSystem` / `WritableFileSystem` を直接実装する（後続で追加）。
+//! MEGA is end-to-end encrypted, and the server holds none of the file names, attributes or contents
+//! in plain text. On every listing and transfer the client has to unlock the keys and decrypt the
+//! attributes and contents, so it does not fit the shape of #689's `CloudProvider` (OAuth +
+//! REST-JSON + cursor paging). Like Seafile (#2537) and S3 (#407), it implements `FileSystem` /
+//! `WritableFileSystem` directly (added in a follow-up).
 //!
-//! # モジュール構成
+//! # Module layout
 //!
-//! - [`crypto`] — HTTP を含まない純粋な暗号部品（AES の各モード・鍵導出・RSA の生復号・
-//!   ファイル鍵・属性・MAC・チャンク境界・base64url）。**仕様の一次資料は MEGA SDK の
-//!   C++ ソース**で、期待値は SDK の公式単体テストから取る。
-//! - [`hashcash`] — ログイン時の PoW（`X-Hashcash`）の解決。
-//! - [`client`] — reqwest 上の API クライアント（`cs` の送受信とリトライ・ログイン・セッションの
-//!   保存と再開・ノード操作・転送用の生 HTTP）。
-//! - [`error`] — API の負数コード・HTTP ステータス・reqwest エラーの `AppError` への写像。
-//! - [`tree`] — `f` の応答を復号したノードツリー（HTTP を持たない純粋なデータ構造）。
-//! - [`path`] — 境界パス（`/` と `/<ハンドル>/<ハンドル>/…`）とノードツリーの対応。
-//! - [`transfer`] — 同期 `Read` / `Write` と暗号化した内容の HTTP 転送の橋渡し（復号と MAC 照合・
-//!   チャンク送信と `flush` でのノード化）。
-//! - [`filesystem`] — `FileSystem` / `WritableFileSystem` の実装（ツリーの取得と TTL・自分の操作の
-//!   ツリーへの反映・衝突の事前確認）。
-//! - `repository` — 接続プロファイル（JSON）とセッション（DPAPI）の永続化。
-//! - `connections` — 接続の共有ホルダー（ログイン・登録・セッション再開・`ConnectionRegistry`）。
+//! - [`crypto`] — Pure cryptographic parts that involve no HTTP (the AES modes, key derivation, raw
+//!   RSA decryption, the file key, attributes, the MAC, chunk boundaries, base64url). **The primary
+//!   source of the specification is the C++ source of the MEGA SDK**, and the expected values are
+//!   taken from the SDK's official unit tests.
+//! - [`hashcash`] — Solving the PoW (`X-Hashcash`) at sign-in.
+//! - [`client`] — The API client on top of reqwest (sending and receiving `cs` and its retries, sign-in,
+//!   saving and resuming the session, node operations, raw HTTP for transfers).
+//! - [`error`] — The mapping of the API's negative codes, HTTP statuses and reqwest errors to
+//!   `AppError`.
+//! - [`tree`] — The node tree decrypted from the response of `f` (a pure data structure with no
+//!   HTTP).
+//! - [`path`] — The correspondence between the boundary path (`/` and `/<handle>/<handle>/…`) and
+//!   the node tree.
+//! - [`transfer`] — The bridge between synchronous `Read` / `Write` and the HTTP transfer of the
+//!   encrypted contents (decryption and MAC verification, chunk sending, and turning the upload into
+//!   a node at `flush`).
+//! - [`filesystem`] — The implementation of `FileSystem` / `WritableFileSystem` (fetching the tree
+//!   and its TTL, reflecting one's own operations into the tree, checking for conflicts beforehand).
+//! - `repository` — Persistence of the connection profiles (JSON) and the sessions (DPAPI).
+//! - `connections` — The shared holder of connections (sign-in, registration, session resume,
+//!   `ConnectionRegistry`).
 //!
-//! # 資格情報はセッションだけ
+//! # The credentials are the session only
 //!
-//! 保存するのは [`Credential::MegaSession`](crate::domain::credential::Credential::MegaSession) だけで、
-//! **パスワードは保存しない**。2FA が有効なアカウントではパスワードを再利用できず、セッションなら
-//! 再ログインなしで再開できる。セッションはログインごとに別物（Seafile のトークンと違い、
-//! 他クライアントと共有されない）なので、接続の削除ではサーバー側のセッションも `sml` で閉じる。
+//! Only [`Credential::MegaSession`](crate::domain::credential::Credential::MegaSession) is stored,
+//! and **the password is not stored**. An account with 2FA enabled cannot reuse the password, while
+//! a session can be resumed without signing in again. A session is separate for every sign-in (unlike
+//! Seafile's token, it is not shared with other clients), so deleting a connection also closes the
+//! session on the server side with `sml`.
 
 pub mod client;
 pub mod crypto;

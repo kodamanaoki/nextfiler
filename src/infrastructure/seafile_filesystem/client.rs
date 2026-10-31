@@ -1,32 +1,35 @@
-//! reqwest 上の薄い Seafile Web API クライアント（#2537）。
+//! A thin Seafile Web API client on top of reqwest (#2537).
 //!
-//! エンドポイント（ホスト・ポート・TLS）と API トークンを保持し、各 API を送る。
-//! API の挙動は Seafile CE 13.0.28 で実測したもの（以下「実測」）に基づく。
+//! It holds the endpoint (host, port, TLS) and the API token and sends each API. The behavior of
+//! the APIs is based on what was measured with Seafile CE 13.0.28 (hereafter "measurement").
 //!
-//! # 認証
+//! # Authentication
 //!
-//! - `POST /api2/auth-token/`（form: `username`, `password`）→ `{"token": "<40hex>"}`。
-//!   誤パスワードは 400 `{"non_field_errors": [...]}`。**2FA が有効で OTP が無いと 400 +
-//!   レスポンスヘッダー `X-Seafile-OTP: required`**（本文は `Two factor auth token is missing.`）、
-//!   誤 OTP も 400 で**同じヘッダーが付く**（本文は `Two factor auth token is invalid.`）ので、
-//!   「OTP を送ったか」で要求と拒否を分ける。OTP は要求ヘッダー `X-SEAFILE-OTP`。
-//! - 以後の API は `Authorization: Token <token>`。**これを付けるのは origin 配下の API
-//!   （`/api2/`・`/api/v2.1/`）だけ**で、upload / download リンク（`/seafhttp/…`）には付けない
-//!   （トークンは URL に入っており、実測で Authorization 無しで通る。余計なヘッダーでアクセス
-//!   トークンを別ホストへ漏らさないためでもある）。
+//! - `POST /api2/auth-token/` (form: `username`, `password`) → `{"token": "<40hex>"}`. A wrong
+//!   password is 400 `{"non_field_errors": [...]}`. **With 2FA enabled and no OTP, it is 400 + the
+//!   response header `X-Seafile-OTP: required`** (the body is `Two factor auth token is
+//!   missing.`), and a wrong OTP is also 400 with **the same header attached** (the body is `Two
+//!   factor auth token is invalid.`), so a request and a rejection are told apart by "whether an
+//!   OTP was sent". The OTP goes in the request header `X-SEAFILE-OTP`.
+//! - From then on the APIs use `Authorization: Token <token>`. **This is attached only to the APIs
+//!   under the origin (`/api2/`, `/api/v2.1/`)** and not to the upload / download links
+//!   (`/seafhttp/…`) (the token is in the URL, and it works without Authorization in measurement.
+//!   It is also so as not to leak the access token to another host through a needless header).
 //!
-//! # 衝突でサーバーが黙って改名する
+//! # On a conflict the server silently renames
 //!
-//! 作成・改名・コピー・移動は同名が在っても失敗せず `x (1)` に改名して成功する（実測）。
-//! 本クライアントは**応答の `obj_name`（実際の名前）をそのまま返す**。要求した名前との食い違いを
-//! どう扱うか（事前確認・競争の検知）は呼び出し側の責務。
+//! Creating, renaming, copying and moving do not fail even when the same name exists but succeed
+//! by renaming to `x (1)` (measurement). This client **returns the `obj_name` of the response (the
+//! actual name) as is**. How to handle a mismatch with the requested name (checking beforehand,
+//! detecting a race) is the responsibility of the caller.
 //!
-//! # 使わない API
+//! # APIs that are not used
 //!
-//! `sync-batch-copy-item` / `sync-batch-move-item` は使わない（実測: 出所が無くても
-//! `success:true` を返す、着地名を返さない、自分の配下へのコピーが成功し配下への移動は 500。
-//! `fileops` で配下へ転送すると 520）。
-//! コピー／移動は着地名を返す `POST /api2/repos/{id}/fileops/{copy|move}/` を使う。
+//! `sync-batch-copy-item` / `sync-batch-move-item` are not used (measurement: they return
+//! `success:true` even if the source does not exist, they do not return the landing name, a copy
+//! into one's own subtree succeeds while a move into the subtree gives 500, and transferring into
+//! the subtree with `fileops` gives 520). Copy / move use `POST /api2/repos/{id}/fileops/{copy|move}/`,
+//! which returns the landing name.
 
 use crate::domain::error::AppError;
 use crate::infrastructure::http_client;
@@ -37,27 +40,28 @@ use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// `seafile://`（HTTPS）の既定ポート。
+/// The default port of `seafile://` (HTTPS).
 pub const SEAFILE_DEFAULT_PORT_HTTPS: u16 = 443;
-/// `seafilehttp://`（平文 HTTP）の既定ポート。
+/// The default port of `seafilehttp://` (plain HTTP).
 pub const SEAFILE_DEFAULT_PORT_HTTP: u16 = 80;
 
-/// 接続確立のタイムアウト。
+/// The timeout for establishing a connection.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
-/// 無通信（応答待ち）のタイムアウト。転送全体の上限ではない（大きなファイルを打ち切らない）。
+/// The timeout for no communication (waiting for a response). It is not an upper limit on the whole
+/// transfer (a large file is not cut off).
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Seafile エンドポイント（接続の identity のうち非秘匿部）。
+/// A Seafile endpoint (the non-secret part of the connection identity).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SeafileEndpoint {
     pub host: String,
     pub port: u16,
-    /// 真なら HTTPS（`seafile://`）、偽なら平文 HTTP（`seafilehttp://`）。
+    /// True for HTTPS (`seafile://`), false for plain HTTP (`seafilehttp://`).
     pub secure: bool,
 }
 
 impl SeafileEndpoint {
-    /// このエンドポイントの既定ポート。
+    /// The default port of this endpoint.
     pub fn default_port(secure: bool) -> u16 {
         if secure {
             SEAFILE_DEFAULT_PORT_HTTPS
@@ -70,11 +74,12 @@ impl SeafileEndpoint {
         if self.secure { "https" } else { "http" }
     }
 
-    /// API の起点（`https://host` / `http://host:8000`）。**既定ポートは書かない**
-    /// （サーバーが `Host` ヘッダーから自身の URL を組み立てる場合に食い違わせないため）。
+    /// The origin of the API (`https://host` / `http://host:8000`). **The default port is not
+    /// written** (so as not to disagree when the server builds its own URL from the `Host`
+    /// header).
     pub fn origin(&self) -> String {
         let host = if self.host.contains(':') && !self.host.starts_with('[') {
-            // IPv6 リテラルは URL では角括弧で囲む。
+            // An IPv6 literal is enclosed in square brackets in a URL.
             format!("[{}]", self.host)
         } else {
             self.host.clone()
@@ -86,7 +91,8 @@ impl SeafileEndpoint {
         }
     }
 
-    /// 無効化エラー（#1593）に載せる `seafile://host:port` 形式の表記（資格情報を含めない）。
+    /// The `seafile://host:port` notation to put in the retirement error (#1593) (it does not
+    /// contain credentials).
     pub(crate) fn endpoint_url(&self) -> String {
         let scheme = if self.secure {
             "seafile"
@@ -97,69 +103,71 @@ impl SeafileEndpoint {
     }
 }
 
-/// `auth_token` の結果。
+/// The result of `auth_token`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuthTokenOutcome {
-    /// ログイン成功。API トークン。
+    /// Sign-in succeeded. The API token.
     Token(String),
-    /// 2FA が有効で OTP が必要（OTP 無しで要求した）。
+    /// 2FA is enabled and an OTP is required (the request was made without an OTP).
     OtpRequired,
-    /// 資格情報（または OTP）が拒否された。サーバーの文言。
+    /// The credentials (or the OTP) were rejected. The server's message.
     Rejected(String),
 }
 
-/// ライブラリ 1 件（`GET /api2/repos/` の要素）。
+/// One library (an element of `GET /api2/repos/`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SeafileRepo {
     pub id: String,
     pub name: String,
-    /// `type`（自分=`repo`、共有=`srepo`、グループ=`grepo` 等）。
+    /// `type` (own = `repo`, shared = `srepo`, group = `grepo`, and so on).
     pub kind: String,
     pub encrypted: bool,
-    /// `rw` / `r`。
+    /// `rw` / `r`.
     pub permission: String,
     pub size: u64,
     pub mtime: Option<SystemTime>,
 }
 
-/// ディレクトリ項目の種別。
+/// The kind of a directory item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SeafileItemKind {
     File,
     Dir,
 }
 
-/// ライブラリ内の項目 1 件。
+/// One item inside a library.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SeafileDirent {
     pub kind: SeafileItemKind,
     pub name: String,
-    /// ファイルのサイズ。フォルダーは `None`（実測: dir 要素に size は無い）。
+    /// The size of a file. `None` for a folder (measurement: a dir element has no size).
     pub size: Option<u64>,
     pub mtime: Option<SystemTime>,
-    /// `rw` / `r`（応答に無ければ空）。
+    /// `rw` / `r` (empty if absent from the response).
     pub permission: String,
 }
 
-/// Seafile Web API のクライアント。
+/// The client of the Seafile Web API.
 pub struct SeafileClient {
     http: reqwest::Client,
     endpoint: SeafileEndpoint,
-    /// API トークン。ログイン前（`auth_token` を呼ぶ段階）は `None`。
+    /// The API token. `None` before sign-in (the stage where `auth_token` is called).
     token: RwLock<Option<String>>,
-    /// この接続は無効化済みか（切断・削除。#1593）。一度立てたら戻らない。
+    /// Whether this connection has been retired (disconnect, delete; #1593). Once set it does not
+    /// return.
     retired: AtomicBool,
 }
 
 impl SeafileClient {
-    /// エンドポイントとトークン（あれば）からクライアントを作る。
+    /// Creates a client from the endpoint and the token (if any).
     pub fn new(endpoint: SeafileEndpoint, token: Option<String>) -> Result<Self, AppError> {
         let http = http_client::builder()
             .connect_timeout(CONNECT_TIMEOUT)
             .read_timeout(READ_TIMEOUT)
-            // リダイレクトは追わない。POST を 301/302 で辿ると GET に化けて操作が黙って
-            // 失われる。http→https の転送などは「接続先が違う」という設定ミスなので、
-            // エラーとして見せる。
+            // Redirects are not followed. Following a POST through a 301/302 turns it into a GET
+            // and the operation is silently lost. A forward from http to https and the like is a
+            // configuration mistake of "the connection target is different", so it is shown as an
+            // error.
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| {
@@ -179,16 +187,16 @@ impl SeafileClient {
         &self.endpoint
     }
 
-    /// API トークンを後から設定する（ログイン直後など）。
+    /// Sets the API token afterwards (right after sign-in, for example).
     pub fn set_token(&self, token: String) {
         *self.token.write().unwrap_or_else(|e| e.into_inner()) = Some(token);
     }
 
-    /// **この接続を恒久的に無効化する**（切断・削除。#1593）。
+    /// **Permanently invalidates this connection** (disconnect, delete; #1593).
     ///
-    /// 以後この `Arc` 経由の要求はすべて [`AppError::FileSystemRetired`] になる。トークンを
-    /// クライアントが保持しているので、ホルダーのキャッシュから外すだけではタブや実行中
-    /// ジョブが掴んだ `Arc` で操作を続けられてしまう。
+    /// From then on every request through this `Arc` becomes [`AppError::FileSystemRetired`]. The
+    /// client holds the token, so merely removing it from the holder's cache would let a tab or a
+    /// running job continue operating through the `Arc` it grabbed.
     pub fn retire(&self) {
         self.retired.store(true, Ordering::Release);
     }
@@ -200,7 +208,7 @@ impl SeafileClient {
         Ok(())
     }
 
-    /// origin 配下の API 向けリクエストを組み立てる。**`Authorization: Token` を付ける。**
+    /// Builds a request for the APIs under the origin. **Attaches `Authorization: Token`.**
     fn api(&self, method: Method, path_and_query: &str) -> Result<RequestBuilder, AppError> {
         self.check_not_retired()?;
         let url = format!("{}{path_and_query}", self.endpoint.origin());
@@ -212,14 +220,14 @@ impl SeafileClient {
         })
     }
 
-    /// upload / download リンク向けのリクエストを組み立てる。**Authorization を付けない**
-    /// （トークンはリンクの URL に入っている。API のトークンを渡す理由が無い）。
+    /// Builds a request for the upload / download links. **Authorization is not attached** (the
+    /// token is in the URL of the link; there is no reason to hand over the API token).
     pub fn link_request(&self, method: Method, url: &str) -> Result<RequestBuilder, AppError> {
         self.check_not_retired()?;
         Ok(self.http.request(method, url))
     }
 
-    /// 送信して、成功なら本文を返す。失敗は [`map_error_response`] で写像する。
+    /// Sends, and returns the body on success. A failure is mapped with [`map_error_response`].
     async fn send(&self, request: RequestBuilder, context: &str) -> Result<String, AppError> {
         let response = request
             .send()
@@ -234,23 +242,26 @@ impl SeafileClient {
         }
     }
 
-    /// 送信して JSON として解釈する。
+    /// Sends and interprets the response as JSON.
     async fn send_json(&self, request: RequestBuilder, context: &str) -> Result<Value, AppError> {
         let body = self.send(request, context).await?;
         parse_json(&body, context)
     }
 
-    // ─── 認証 ────────────────────────────────────────────────────────
+    // ─── Authentication ───────────────────────────────────────────────
 
-    /// `POST /api2/auth-token/` でパスワード（と任意の OTP）から API トークンを得る。
+    /// Obtains an API token from the password (and an optional OTP) with `POST /api2/auth-token/`.
     ///
-    /// 実測: 2FA 有効で OTP 無し → 400 + `X-Seafile-OTP: required`（[`AuthTokenOutcome::OtpRequired`]）。
-    /// 誤パスワード → 400（ヘッダー無し。[`AuthTokenOutcome::Rejected`]）。
-    /// **誤 OTP も 400 だが `X-Seafile-OTP: required` が付く**（`Two factor auth token is invalid.`。
-    /// ライブ実測 13.0.28）ので、**OTP を送ったのにヘッダーが付いた**応答は「要求」でなく拒否と読む。
-    /// 取り違えると誤コードで入力欄が再び開くだけで、拒否の文言が利用者に届かない。
-    /// 2FA 無効の利用者に OTP ヘッダーを付けても 200。トークンは何度ログインしても同じ値。
-    /// このリクエストには（既にトークンがあっても）Authorization を付けない。
+    /// Measurement: 2FA enabled and no OTP → 400 + `X-Seafile-OTP: required`
+    /// ([`AuthTokenOutcome::OtpRequired`]). A wrong password → 400 (no header;
+    /// [`AuthTokenOutcome::Rejected`]).
+    /// **A wrong OTP is also 400 but `X-Seafile-OTP: required` is attached** (`Two factor auth
+    /// token is invalid.`; live measurement 13.0.28), so a response where **the header is attached
+    /// although an OTP was sent** is read as a rejection, not as a "request". If the two were
+    /// confused, a wrong code would merely reopen the input field and the rejection message would
+    /// never reach the user. Attaching the OTP header for a user without 2FA still gives 200. The
+    /// token has the same value no matter how many times one signs in.
+    /// No Authorization is attached to this request (even if a token already exists).
     pub async fn auth_token(
         &self,
         username: &str,
@@ -297,19 +308,20 @@ impl SeafileClient {
         Err(map_error_response(status, &body, context))
     }
 
-    /// `GET /api2/auth/ping/`（認証確認。実測: 200 `"pong"`）。
+    /// `GET /api2/auth/ping/` (authentication check; measurement: 200 `"pong"`).
     pub async fn ping(&self) -> Result<(), AppError> {
         let path = "/api2/auth/ping/";
         let request = self.api(Method::GET, path)?;
         self.send(request, &format!("GET {path}")).await.map(|_| ())
     }
 
-    // ─── ライブラリ ──────────────────────────────────────────────────
+    // ─── Libraries ────────────────────────────────────────────────────
 
-    /// `GET /api2/repos/`（ライブラリ一覧）。
+    /// `GET /api2/repos/` (the library list).
     ///
-    /// 実測: **同名ライブラリが複数並ぶ**。**同じ id が種別違いで重複しうる**ので id で重複排除し、
-    /// 最初に出たものを残す。
+    /// Measurement: **several libraries with the same name can be listed side by side**, and **the
+    /// same id can be duplicated under different kinds**, so duplicates are removed by id and the
+    /// one that appeared first is kept.
     pub async fn list_repos(&self) -> Result<Vec<SeafileRepo>, AppError> {
         let path = "/api2/repos/";
         let request = self.api(Method::GET, path)?;
@@ -329,9 +341,9 @@ impl SeafileClient {
         Ok(repos)
     }
 
-    /// `GET /api2/repos/{id}/`（ライブラリ 1 件）。暗号化の判定に使う。
+    /// `GET /api2/repos/{id}/` (one library). Used to decide on encryption.
     ///
-    /// 実測: 存在しない repo は 404 `{"error_msg":"Library <id> not found."}`。
+    /// Measurement: a nonexistent repo is 404 `{"error_msg":"Library <id> not found."}`.
     pub async fn repo_info(&self, repo_id: &str) -> Result<SeafileRepo, AppError> {
         let path = format!("/api2/repos/{}/", enc(repo_id));
         let request = self.api(Method::GET, &path)?;
@@ -339,12 +351,13 @@ impl SeafileClient {
         parse_repo(&value, Some(repo_id)).ok_or_else(|| unexpected(&path, "not a library object"))
     }
 
-    // ─── 参照 ────────────────────────────────────────────────────────
+    // ─── Lookup ───────────────────────────────────────────────────────
 
-    /// `GET /api2/repos/{id}/dir/?p=<dir>`（直下の一覧）。
+    /// `GET /api2/repos/{id}/dir/?p=<dir>` (the listing directly under it).
     ///
-    /// 実測: 存在しない／ファイルを指した場合は 404。**暗号化ライブラリ（未解錠）は 200 で空配列**
-    /// を返すので、呼び出し側が [`repo_info`](Self::repo_info) の `encrypted` で先に弾くこと。
+    /// Measurement: 404 when it does not exist or points at a file. **An encrypted library
+    /// (locked) returns 200 with an empty array**, so the caller must first reject it with the
+    /// `encrypted` of [`repo_info`](Self::repo_info).
     pub async fn list_dir(
         &self,
         repo_id: &str,
@@ -359,9 +372,9 @@ impl SeafileClient {
         Ok(array.iter().filter_map(parse_dirent).collect())
     }
 
-    /// `GET /api2/repos/{id}/file/detail/?p=<file>`（ファイル 1 件）。
+    /// `GET /api2/repos/{id}/file/detail/?p=<file>` (one file).
     ///
-    /// 実測: 無い／フォルダーを指した場合は 404 `File /x not found.`。
+    /// Measurement: 404 `File /x not found.` when it does not exist or points at a folder.
     pub async fn file_detail(&self, repo_id: &str, inner: &str) -> Result<SeafileDirent, AppError> {
         let path = format!("/api2/repos/{}/file/detail/?p={}", enc(repo_id), enc(inner));
         let request = self.api(Method::GET, &path)?;
@@ -372,10 +385,11 @@ impl SeafileClient {
         Ok(dirent)
     }
 
-    /// `GET /api/v2.1/repos/{id}/dir/detail/?path=<dir>`（フォルダー 1 件。`mtime` は ISO8601）。
+    /// `GET /api/v2.1/repos/{id}/dir/detail/?path=<dir>` (one folder; `mtime` is ISO8601).
     ///
-    /// 実測: 無い／ファイルを指した場合は 404。**ルート `/` は 400 `path invalid.` になる**ので、
-    /// ルート（ライブラリ自身）には呼ばず [`repo_info`](Self::repo_info) を使うこと。
+    /// Measurement: 404 when it does not exist or points at a file. **The root `/` gives 400 `path
+    /// invalid.`**, so do not call it for the root (the library itself) and use
+    /// [`repo_info`](Self::repo_info).
     pub async fn dir_detail(&self, repo_id: &str, inner: &str) -> Result<SeafileDirent, AppError> {
         let path = format!(
             "/api/v2.1/repos/{}/dir/detail/?path={}",
@@ -391,11 +405,13 @@ impl SeafileClient {
         Ok(dirent)
     }
 
-    // ─── 作成・改名 ──────────────────────────────────────────────────
+    // ─── Create and rename ────────────────────────────────────────────
 
-    /// `POST /api/v2.1/repos/{id}/dir/?p=<path>`（form `operation=mkdir`）。実際の名前（`obj_name`）を返す。
+    /// `POST /api/v2.1/repos/{id}/dir/?p=<path>` (form `operation=mkdir`). Returns the actual name
+    /// (`obj_name`).
     ///
-    /// 実測: **同名が在っても失敗せず `new (1)` になる**。親が無いと 404。
+    /// Measurement: **it does not fail even if the same name exists but becomes `new (1)`**. 404 if
+    /// the parent does not exist.
     pub async fn mkdir(&self, repo_id: &str, inner: &str) -> Result<String, AppError> {
         let path = format!("/api/v2.1/repos/{}/dir/?p={}", enc(repo_id), enc(inner));
         let request = self
@@ -404,9 +420,10 @@ impl SeafileClient {
         self.send_obj_name(request, &format!("POST {path}")).await
     }
 
-    /// `POST /api/v2.1/repos/{id}/file/?p=<path>`（form `operation=create`）。実際の名前を返す。
+    /// `POST /api/v2.1/repos/{id}/file/?p=<path>` (form `operation=create`). Returns the actual
+    /// name.
     ///
-    /// 実測: **同名が在ると `f (1).txt` になる**。
+    /// Measurement: **if the same name exists it becomes `f (1).txt`**.
     pub async fn create_file(&self, repo_id: &str, inner: &str) -> Result<String, AppError> {
         let path = format!("/api/v2.1/repos/{}/file/?p={}", enc(repo_id), enc(inner));
         let request = self
@@ -415,10 +432,12 @@ impl SeafileClient {
         self.send_obj_name(request, &format!("POST {path}")).await
     }
 
-    /// `POST /api/v2.1/repos/{id}/file/?p=<path>`（form `operation=rename`, `newname`）。実際の名前を返す。
+    /// `POST /api/v2.1/repos/{id}/file/?p=<path>` (form `operation=rename`, `newname`). Returns the
+    /// actual name.
     ///
-    /// 実測: 既存名への改名は失敗せず `u (2).bin` のように自動改名で成功する。`/` を含む新名は
-    /// 400 `name invalid.`。大小だけの改名は通る。
+    /// Measurement: renaming to an existing name does not fail but succeeds by an automatic rename
+    /// such as `u (2).bin`. A new name containing `/` is 400 `name invalid.`. A rename that changes
+    /// only the case goes through.
     pub async fn rename_file(
         &self,
         repo_id: &str,
@@ -432,8 +451,9 @@ impl SeafileClient {
         self.send_obj_name(request, &format!("POST {path}")).await
     }
 
-    /// `POST /api/v2.1/repos/{id}/dir/?p=<path>`（form `operation=rename`, `newname`）。実際の名前を返す。
-    /// 衝突時の振る舞いは [`rename_file`](Self::rename_file) と同じ（実測: `a\b (1)`）。
+    /// `POST /api/v2.1/repos/{id}/dir/?p=<path>` (form `operation=rename`, `newname`). Returns the
+    /// actual name. The behavior on a conflict is the same as [`rename_file`](Self::rename_file)
+    /// (measurement: `a\b (1)`).
     pub async fn rename_dir(
         &self,
         repo_id: &str,
@@ -447,12 +467,13 @@ impl SeafileClient {
         self.send_obj_name(request, &format!("POST {path}")).await
     }
 
-    // ─── 削除 ────────────────────────────────────────────────────────
+    // ─── Delete ───────────────────────────────────────────────────────
 
-    /// `DELETE /api/v2.1/repos/{id}/file/?p=<path>`。
+    /// `DELETE /api/v2.1/repos/{id}/file/?p=<path>`.
     ///
-    /// 実測: **無いものでも 200 を返す**。フォルダーもこれで消える。削除物はライブラリの
-    /// ごみ箱へ入る（Web から復元可）。単一項目を恒久削除する API は無い。
+    /// Measurement: **it returns 200 even for something that does not exist**. A folder is also
+    /// deleted by this. The deleted item goes into the library's trash (restorable from the web).
+    /// There is no API that permanently deletes a single item.
     pub async fn delete_file(&self, repo_id: &str, inner: &str) -> Result<(), AppError> {
         let path = format!("/api/v2.1/repos/{}/file/?p={}", enc(repo_id), enc(inner));
         let request = self.api(Method::DELETE, &path)?;
@@ -461,9 +482,9 @@ impl SeafileClient {
             .map(|_| ())
     }
 
-    /// `DELETE /api/v2.1/repos/{id}/dir/?p=<path>`（再帰削除）。
+    /// `DELETE /api/v2.1/repos/{id}/dir/?p=<path>` (recursive deletion).
     ///
-    /// 実測: 再帰削除で 200、無いと 404。ごみ箱へ入る。
+    /// Measurement: 200 for a recursive deletion, 404 if it does not exist. It goes into the trash.
     pub async fn delete_dir(&self, repo_id: &str, inner: &str) -> Result<(), AppError> {
         let path = format!("/api/v2.1/repos/{}/dir/?p={}", enc(repo_id), enc(inner));
         let request = self.api(Method::DELETE, &path)?;
@@ -472,15 +493,17 @@ impl SeafileClient {
             .map(|_| ())
     }
 
-    // ─── コピー・移動 ────────────────────────────────────────────────
+    // ─── Copy and move ────────────────────────────────────────────────
 
-    /// `POST /api2/repos/{src_repo}/fileops/copy/?p=<src_parent>`（form `file_names`, `dst_repo`, `dst_dir`）。
-    /// 着地した名前（応答配列の先頭の `obj_name`）を返す。
+    /// `POST /api2/repos/{src_repo}/fileops/copy/?p=<src_parent>` (form `file_names`, `dst_repo`,
+    /// `dst_dir`). Returns the name that landed (the `obj_name` at the head of the response array).
     ///
-    /// 実測: ファイル・フォルダー両対応、ライブラリ跨ぎ可。衝突時は `sub (1)` 等で着地しその名前を
-    /// 返す。暗号化ライブラリへのコピーは 500。**出所が無くても成功が返りうる**ので、呼び出し側が
-    /// 事前に出所の存在を確かめること。サーバーは `file_names` を `:` で区切るため、`:` を含む名前は
-    /// 扱えない（[`AppError::Io`] の Unsupported で拒否する）。
+    /// Measurement: it supports both files and folders and can cross libraries. On a conflict it
+    /// lands as `sub (1)` and the like and returns that name. Copying into an encrypted library is
+    /// 500. **A success can come back even if the source does not exist**, so the caller must
+    /// check beforehand that the source exists. The server separates `file_names` with `:`, so a
+    /// name containing `:` cannot be handled (it is rejected with the Unsupported of
+    /// [`AppError::Io`]).
     pub async fn fileops_copy(
         &self,
         src_repo: &str,
@@ -493,9 +516,11 @@ impl SeafileClient {
             .await
     }
 
-    /// `POST /api2/repos/{src_repo}/fileops/move/?p=<src_parent>`。形は [`fileops_copy`](Self::fileops_copy) と同じ。
+    /// `POST /api2/repos/{src_repo}/fileops/move/?p=<src_parent>`. The shape is the same as
+    /// [`fileops_copy`](Self::fileops_copy).
     ///
-    /// 実測: 自分の配下への移動は呼び出し側で弾くこと（`sync-batch-move-item` では 500 だった）。
+    /// Measurement: a move into one's own subtree must be rejected by the caller (it was 500 with
+    /// `sync-batch-move-item`).
     pub async fn fileops_move(
         &self,
         src_repo: &str,
@@ -546,21 +571,22 @@ impl SeafileClient {
             .ok_or_else(|| unexpected(&context, "no obj_name in the response"))
     }
 
-    // ─── 転送リンク ──────────────────────────────────────────────────
+    // ─── Transfer links ───────────────────────────────────────────────
 
-    /// `GET /api2/repos/{id}/file/?p=<file>`（ダウンロードリンク。JSON 文字列）。
+    /// `GET /api2/repos/{id}/file/?p=<file>` (the download link; a JSON string).
     ///
-    /// 実測: **リンクは 1 回使うと失効する**（2 回目は 403 `Access token not found`）。無い／
-    /// フォルダーは 404。リンクへの GET に Authorization は不要。
+    /// Measurement: **a link expires after being used once** (the second time is 403 `Access token
+    /// not found`). 404 if it does not exist / is a folder. No Authorization is needed for the GET
+    /// to the link.
     pub async fn download_link(&self, repo_id: &str, inner: &str) -> Result<String, AppError> {
         let path = format!("/api2/repos/{}/file/?p={}", enc(repo_id), enc(inner));
         self.fetch_link(&path).await
     }
 
-    /// `GET /api2/repos/{id}/upload-link/?p=<dir>`（アップロードリンク。JSON 文字列）。
+    /// `GET /api2/repos/{id}/upload-link/?p=<dir>` (the upload link; a JSON string).
     ///
-    /// 実測: 親が無いと 404。アップロードの `parent_dir` はここで渡した `p` と一致させること
-    /// （違うと 403 `Parent dir doesn't match.`）。
+    /// Measurement: 404 if the parent does not exist. The `parent_dir` of the upload must match the
+    /// `p` passed here (a different one gives 403 `Parent dir doesn't match.`).
     pub async fn upload_link(&self, repo_id: &str, dir_inner: &str) -> Result<String, AppError> {
         let path = format!(
             "/api2/repos/{}/upload-link/?p={}",
@@ -595,8 +621,9 @@ impl SeafileClient {
     }
 }
 
-/// クエリ値のパーセントエンコード。**予約文字（`& + # % /` と空白・括弧・非 ASCII）をすべて**
-/// エンコードする（`p=/a&b#c` のような名前でクエリが切れる・別の引数に化けるのを防ぐ）。
+/// Percent-encodes a query value. **Encodes all reserved characters (`& + # % /`, whitespace,
+/// brackets and non-ASCII)** (to prevent the query from breaking, or turning into a different
+/// argument, with a name like `p=/a&b#c`).
 fn enc(value: &str) -> String {
     urlencoding::encode(value).into_owned()
 }
@@ -611,7 +638,8 @@ fn parse_json(body: &str, context: &str) -> Result<Value, AppError> {
     serde_json::from_str(body).map_err(|e| unexpected(context, &format!("invalid JSON: {e}")))
 }
 
-/// `mtime` を解釈する。API により秒（整数）か ISO8601 文字列（`/api/v2.1/`）で来る。
+/// Interprets `mtime`. Depending on the API it arrives as seconds (an integer) or as an ISO8601
+/// string (`/api/v2.1/`).
 fn parse_mtime(value: Option<&Value>) -> Option<SystemTime> {
     match value? {
         Value::Number(n) => {
@@ -624,7 +652,7 @@ fn parse_mtime(value: Option<&Value>) -> Option<SystemTime> {
             let utc = chrono::DateTime::parse_from_rfc3339(text)
                 .map(|d| d.with_timezone(&chrono::Utc))
                 .or_else(|_| {
-                    // タイムゾーン無しの ISO8601 は UTC とみなす。
+                    // An ISO8601 without a time zone is regarded as UTC.
                     chrono::NaiveDateTime::parse_from_str(text, "%Y-%m-%dT%H:%M:%S%.f")
                         .map(|n| n.and_utc())
                 })
@@ -636,7 +664,8 @@ fn parse_mtime(value: Option<&Value>) -> Option<SystemTime> {
     }
 }
 
-/// ライブラリ 1 件を解釈する。`fallback_id` は `repo_info` で応答に id が無い場合の補完。
+/// Interprets one library. `fallback_id` supplies the id for `repo_info` when the response has
+/// none.
 fn parse_repo(value: &Value, fallback_id: Option<&str>) -> Option<SeafileRepo> {
     let object = value.as_object()?;
     let text = |keys: &[&str]| {

@@ -1,9 +1,10 @@
-//! [`client`](super) の単体テスト。
+//! Unit tests of [`client`](super).
 //!
-//! HTTP を伴うものは `mockito` のモックサーバーに対して実行する（平文 HTTP なので
-//! `s3http://` 相当・path-style）。署名そのものの正しさは [`sigv4`](super::super::sigv4) の
-//! 公式ベクターで担保済みなので、ここでは **URL とヘッダーの組み立て**（＝署名対象と
-//! 実際に送るものが一致しているか）と**応答の解釈**を見る。
+//! Those that involve HTTP run against a `mockito` mock server (plain HTTP, so equivalent to
+//! `s3http://`, path-style). The correctness of the signature itself is already covered by the
+//! official vectors of [`sigv4`](super::super::sigv4), so here we look at **how the URL and the
+//! headers are assembled** (i.e. whether what is signed matches what is actually sent) and **how
+//! the responses are interpreted**.
 
 use super::*;
 
@@ -15,7 +16,7 @@ fn creds() -> SigningCredentials {
     }
 }
 
-/// モックサーバー（`http://127.0.0.1:{port}`）に向く path-style クライアント。
+/// A path-style client that points at the mock server (`http://127.0.0.1:{port}`).
 fn mock_client(server: &mockito::Server) -> S3Client {
     let url = url::Url::parse(&server.url()).unwrap();
     let endpoint = S3Endpoint {
@@ -36,11 +37,11 @@ fn endpoint(host: &str, port: u16, secure: bool, path_style: bool) -> S3Endpoint
     }
 }
 
-// ─── アドレス指定形式 ────────────────────────────────────────────────
+// ─── Addressing style ────────────────────────────────────────────────
 
 #[test]
 fn test_default_path_style_by_host() {
-    // AWS は virtual-hosted、それ以外は path-style。
+    // AWS is virtual-hosted, everything else is path-style.
     assert!(!S3Endpoint::default_path_style(
         "s3.ap-northeast-1.amazonaws.com"
     ));
@@ -50,10 +51,10 @@ fn test_default_path_style_by_host() {
     assert!(S3Endpoint::default_path_style(
         "account.r2.cloudflarestorage.com"
     ));
-    // IP 直指定は名前解決できないので必ず path-style。
+    // A bare IP cannot be resolved by name, so it is always path-style.
     assert!(S3Endpoint::default_path_style("192.0.2.10"));
     assert!(S3Endpoint::default_path_style("::1"));
-    // `notamazonaws.com` のような紛らわしいホストを AWS 扱いしない。
+    // A confusable host such as `notamazonaws.com` is not treated as AWS.
     assert!(S3Endpoint::default_path_style("notamazonaws.com"));
 }
 
@@ -64,7 +65,7 @@ fn test_authority_virtual_hosted_prefixes_the_bucket() {
         ep.authority(Some("my-bucket"), ""),
         "my-bucket.s3.amazonaws.com"
     );
-    // バケット無し（ListBuckets）はホストのまま。
+    // Without a bucket (ListBuckets) the host stays as it is.
     assert_eq!(ep.authority(None, ""), "s3.amazonaws.com");
 }
 
@@ -74,8 +75,9 @@ fn test_authority_path_style_keeps_the_host() {
     assert_eq!(ep.authority(Some("my-bucket"), ""), "localhost:9000");
 }
 
-/// **既定ポートは `host` に書かない。** 書くと署名した `host` と reqwest が送る `Host` が
-/// 食い違い、`SignatureDoesNotMatch` になる（url クレートが既定ポートを落とすため）。
+/// **The default port is not written into `host`.** If it were, the signed `host` and the `Host`
+/// that reqwest sends would disagree, giving `SignatureDoesNotMatch` (because the url crate drops
+/// the default port).
 #[test]
 fn test_authority_omits_default_port() {
     assert_eq!(
@@ -86,29 +88,31 @@ fn test_authority_omits_default_port() {
         endpoint("example.com", 80, false, true).authority(None, ""),
         "example.com"
     );
-    // 非既定ポートは書く。
+    // A non-default port is written.
     assert_eq!(
         endpoint("example.com", 8443, true, true).authority(None, ""),
         "example.com:8443"
     );
 }
 
-/// **ドットを含むバケットは virtual-hosted にしない。**
+/// **A bucket that contains a dot is not made virtual-hosted.**
 ///
-/// `logs.example.com.s3.amazonaws.com` は wildcard 証明書 `*.s3.amazonaws.com` に一致せず
-/// HTTPS で繋げない。落とさないと「一覧には出るのに開けないバケット」ができる。
+/// `logs.example.com.s3.amazonaws.com` does not match the wildcard certificate
+/// `*.s3.amazonaws.com` and cannot connect over HTTPS. Without the fallback there would be
+/// "buckets that appear in the listing but cannot be opened".
 #[test]
 fn test_dotted_bucket_falls_back_to_path_style() {
     let aws = endpoint("s3.ap-northeast-1.amazonaws.com", 443, true, false);
 
-    // 通常のバケットは virtual-hosted のまま。
+    // A normal bucket stays virtual-hosted.
     assert_eq!(
         aws.authority(Some("my-bucket"), ""),
         "my-bucket.s3.ap-northeast-1.amazonaws.com"
     );
     assert_eq!(aws.request_path(Some("my-bucket"), "k.txt"), "/k.txt");
 
-    // ドット入りは path-style へ落ちる（ホストは素のまま、パスにバケットが入る）。
+    // A dotted one falls back to path-style (the host stays plain and the bucket goes into the
+    // path).
     assert_eq!(
         aws.authority(Some("logs.example.com"), ""),
         "s3.ap-northeast-1.amazonaws.com"
@@ -119,7 +123,8 @@ fn test_dotted_bucket_falls_back_to_path_style() {
     );
 }
 
-/// DNS 名にできないレガシーバケット（大文字・アンダースコア・短すぎる）も path-style。
+/// A legacy bucket that cannot be a DNS name (uppercase, underscore, too short) is also
+/// path-style.
 #[test]
 fn test_non_dns_compatible_bucket_falls_back_to_path_style() {
     let aws = endpoint("s3.amazonaws.com", 443, true, false);
@@ -127,25 +132,25 @@ fn test_non_dns_compatible_bucket_falls_back_to_path_style() {
         assert_eq!(
             aws.authority(Some(bucket), ""),
             "s3.amazonaws.com",
-            "{bucket} は virtual-hosted にできない"
+            "{bucket} cannot be virtual-hosted"
         );
         assert_eq!(
             aws.request_path(Some(bucket), "k"),
             format!("/{bucket}/k"),
-            "{bucket} は path-style で組み立てる"
+            "{bucket} is assembled as path-style"
         );
     }
 }
 
-/// **キーがちょうど `soap` のときは path-style へ落とす。**
+/// **When the key is exactly `soap`, it falls back to path-style.**
 ///
-/// AWS の [Naming Amazon S3 objects] に「Object key names with the value `"soap"` aren't
-/// supported for virtual-hosted-style requests. For object key name values where `"soap"` is
-/// used, a path-style URL must be used instead.」と明記されている。SOAP API の EOL とは
-/// 別で、REST リクエストのキー値に対するサービス側の制約。
+/// AWS's [Naming Amazon S3 objects] states explicitly: "Object key names with the value `"soap"`
+/// aren't supported for virtual-hosted-style requests. For object key name values where `"soap"` is
+/// used, a path-style URL must be used instead." This is separate from the EOL of the SOAP API; it
+/// is a service-side constraint on the key value of a REST request.
 ///
-/// **`host` とパスは同じ判定から導くこと。** 片方だけ落とすと署名した `host` と実際の URL が
-/// 食い違い `SignatureDoesNotMatch` になる。
+/// **The `host` and the path must be derived from the same decision.** If only one of them falls
+/// back, the signed `host` and the actual URL disagree, giving `SignatureDoesNotMatch`.
 ///
 /// [Naming Amazon S3 objects]: https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-keys.html
 #[test]
@@ -155,17 +160,17 @@ fn test_soap_key_falls_back_to_path_style() {
     assert_eq!(
         aws.authority(Some("my-bucket"), "soap"),
         "s3.ap-northeast-1.amazonaws.com",
-        "host からバケット接頭辞を外すこと"
+        "the bucket prefix must be removed from the host"
     );
     assert_eq!(
         aws.request_path(Some("my-bucket"), "soap"),
         "/my-bucket/soap",
-        "パスにバケットを入れること"
+        "the bucket must be put into the path"
     );
 }
 
-/// 判定は**キー全体の一致**。`soap` を含むだけ・前後に何か付くキーは通常どおり
-/// virtual-hosted のまま（不必要に path-style へ倒さない）。
+/// The check is a **match of the whole key**. A key that merely contains `soap`, or has something
+/// before or after it, stays virtual-hosted as usual (it is not needlessly pushed to path-style).
 #[test]
 fn test_only_the_exact_soap_key_falls_back() {
     let aws = endpoint("s3.amazonaws.com", 443, true, false);
@@ -173,12 +178,12 @@ fn test_only_the_exact_soap_key_falls_back() {
         assert_eq!(
             aws.authority(Some("my-bucket"), key),
             "my-bucket.s3.amazonaws.com",
-            "{key} は予約キーではない"
+            "{key} is not a reserved key"
         );
         assert_eq!(
             aws.request_path(Some("my-bucket"), key),
             format!("/{key}"),
-            "{key} は virtual-hosted のまま"
+            "{key} stays virtual-hosted"
         );
     }
 }
@@ -188,9 +193,9 @@ fn test_virtual_hosted_compatibility_rules() {
     assert!(is_virtual_hosted_compatible("my-bucket"));
     assert!(is_virtual_hosted_compatible("abc"));
     assert!(is_virtual_hosted_compatible("a1b2c3"));
-    // ドットは不可（wildcard 証明書を跨ぐ）。
+    // A dot is not allowed (it spans the wildcard certificate).
     assert!(!is_virtual_hosted_compatible("logs.example.com"));
-    // DNS 規則違反。
+    // A DNS rule violation.
     assert!(!is_virtual_hosted_compatible("ab"));
     assert!(!is_virtual_hosted_compatible(&"a".repeat(64)));
     assert!(!is_virtual_hosted_compatible("MyBucket"));
@@ -206,8 +211,8 @@ fn test_request_path_by_addressing_style() {
     assert_eq!(path_style.request_path(Some("b"), ""), "/b");
     assert_eq!(path_style.request_path(None, ""), "/");
 
-    // virtual-hosted を選ぶには**バケット名が DNS 準拠であること**が要る
-    // （1 文字の `b` は 3 文字未満なので path-style へ落ちる）。
+    // To choose virtual-hosted, **the bucket name must be DNS-compliant** (a one-character `b` is
+    // shorter than 3 characters, so it falls back to path-style).
     let virtual_hosted = endpoint("s3.amazonaws.com", 443, true, false);
     assert_eq!(
         virtual_hosted.request_path(Some("buck"), "a/k.txt"),
@@ -216,25 +221,27 @@ fn test_request_path_by_addressing_style() {
     assert_eq!(virtual_hosted.request_path(Some("buck"), ""), "/");
 }
 
-/// `x-amz-copy-source` はキーをパーセントエンコードする（空白・`+` を含むキー対策）。
+/// `x-amz-copy-source` percent-encodes the key (a measure for keys containing a space or `+`).
 #[test]
 fn test_copy_source_encodes_the_key() {
     assert_eq!(copy_source("b", "a/My Doc.txt"), "/b/a/My%20Doc.txt");
     assert_eq!(copy_source("b", "a+b.txt"), "/b/a%2Bb.txt");
-    // バケット名は S3 の命名規則上エンコード不要な文字しか使えない。
+    // By S3's naming rules, a bucket name can only use characters that need no encoding.
     assert_eq!(copy_source("my-bucket", "k"), "/my-bucket/k");
 }
 
-// ─── retire（#1593）────────────────────────────────────────────────
+// ─── retire (#1593) ────────────────────────────────────────────────
 
-/// 無効化したクライアントは**どの操作もワイヤに乗せない**。
+/// A retired client **puts no operation on the wire**.
 ///
-/// 見るのはエラーの型だけではなく「モックサーバーへ 1 本も届いていないこと」まで。
-/// アクセスキーで署名した要求を送ってからサーバーに断られるのでは、切断・削除の目的
-/// （消したはずの資格情報で通信させない）を果たしていない。
+/// What is checked is not only the type of the error but also that "not a single request reached
+/// the mock server". Sending a request signed with the access key and having the server refuse it
+/// does not fulfill the purpose of disconnecting or deleting (not letting the credentials that
+/// were supposed to be erased be used for communication).
 ///
-/// 全操作を並べるのは、無効化の検査が `build()` という 1 か所に収束していることを**外から**
-/// 確かめるため。どれか 1 つが別経路で署名するようになれば、ここで落ちる。
+/// All operations are listed in order to confirm **from the outside** that the retirement check
+/// converges on the single place `build()`. If any one of them comes to sign through another
+/// route, this test fails.
 #[tokio::test]
 async fn test_retired_client_sends_nothing_for_any_operation() {
     let mut server = mockito::Server::new_async().await;
@@ -272,7 +279,7 @@ async fn test_retired_client_sends_nothing_for_any_operation() {
     for result in results {
         assert!(
             matches!(result, Err(AppError::FileSystemRetired(_))),
-            "無効化済みとして失敗すべき"
+            "should fail as retired"
         );
     }
 
@@ -281,8 +288,9 @@ async fn test_retired_client_sends_nothing_for_any_operation() {
     }
 }
 
-/// エラーは**どのエンドポイントを手放したのか**まで伝える（`s3://` / `s3http://` の区別を
-/// 含む）。アクセスキー ID は載せない（資格情報の断片をメッセージやログへ出さない）。
+/// The error conveys **which endpoint was released** (including the distinction between `s3://` /
+/// `s3http://`). The access key ID is not included (no fragment of the credentials goes into a
+/// message or a log).
 #[tokio::test]
 async fn test_retired_client_names_the_endpoint_without_the_access_key() {
     let client = S3Client::new(endpoint("minio.internal", 9000, false, true), creds()).unwrap();
@@ -292,13 +300,14 @@ async fn test_retired_client_names_the_endpoint_without_the_access_key() {
             assert_eq!(endpoint, "s3http://minio.internal:9000");
             assert!(!endpoint.contains("AKIAEXAMPLE"));
         }
-        _ => panic!("無効化済みとして失敗すべき"),
+        _ => panic!("should fail as retired"),
     }
 }
 
-// ─── HTTP（mockito）────────────────────────────────────────────────
+// ─── HTTP (mockito) ────────────────────────────────────────────────
 
-/// 署名に必要なヘッダーが実際に送られること。1 つでも欠けると全要求が 403 になる。
+/// The headers needed for the signature are actually sent. If even one is missing, every request
+/// becomes a 403.
 #[tokio::test]
 async fn test_request_carries_signing_headers() {
     let mut server = mockito::Server::new_async().await;
@@ -345,16 +354,17 @@ async fn test_list_buckets_parses_names() {
     );
 }
 
-/// **`ListBuckets` はページングして送ること。**
+/// **`ListBuckets` must be sent with paging.**
 ///
-/// AWS は「paginated `ListBuckets` だけを使うことを強く推奨」し、バケット quota が
-/// 10,000 を超えるアカウントでは **unpaginated 要求をすべて拒否する**（公式ドキュメント）。
-/// `max-buckets` を付けないと、そうしたアカウントではルート一覧が必ず失敗する。
+/// AWS "strongly recommends using only the paginated `ListBuckets`" and, for an account whose
+/// bucket quota exceeds 10,000, **rejects every unpaginated request** (the official
+/// documentation). Without `max-buckets`, the root listing always fails for such an account.
 #[tokio::test]
 async fn test_list_buckets_sends_pagination_and_follows_the_token() {
     let mut server = mockito::Server::new_async().await;
-    // **2 ページ目のモックを先に作る。** mockito は作成順に照合するので、トークン付きの
-    // 要求を先に受けさせないと 1 ページ目のモックが両方を飲み込んで無限に回る。
+    // **Create the mock for the second page first.** mockito matches in creation order, so unless
+    // the request with the token is received first, the mock for the first page swallows both and
+    // loops forever.
     let second = server
         .mock("GET", "/")
         .match_query(mockito::Matcher::UrlEncoded(
@@ -369,7 +379,7 @@ async fn test_list_buckets_sends_pagination_and_follows_the_token() {
         .expect(1)
         .create_async()
         .await;
-    // 1 ページ目: `max-buckets` 付き。
+    // The first page: with `max-buckets`.
     let first = server
         .mock("GET", "/")
         .match_query(mockito::Matcher::UrlEncoded(
@@ -390,14 +400,14 @@ async fn test_list_buckets_sends_pagination_and_follows_the_token() {
     assert_eq!(
         buckets.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(),
         vec!["alpha", "beta"],
-        "2 ページ目まで取ること"
+        "must fetch up to the second page"
     );
     first.assert_async().await;
     second.assert_async().await;
 }
 
-/// 一覧のクエリが**名前順に正規化**されて送られること（署名対象と一致させるため、
-/// 送信順に依存してはいけない）。
+/// The listing query is sent **normalized in name order** (to match what is signed, it must not
+/// depend on the order of sending).
 #[tokio::test]
 async fn test_list_objects_query_is_canonical() {
     let mut server = mockito::Server::new_async().await;
@@ -423,7 +433,7 @@ async fn test_list_objects_query_is_canonical() {
     mock.assert_async().await;
 }
 
-/// 空のプレフィックスでは `prefix=` を送らない（バケット直下の一覧）。
+/// With an empty prefix, `prefix=` is not sent (the listing directly under the bucket).
 #[tokio::test]
 async fn test_list_objects_omits_empty_prefix() {
     let mut server = mockito::Server::new_async().await;
@@ -435,7 +445,8 @@ async fn test_list_objects_omits_empty_prefix() {
         .expect(0)
         .create_async()
         .await;
-    // 上のモックは「クエリ無し」用で当たらないことを確認する。実際のリクエストは下で受ける。
+    // The mock above is for "no query" and we confirm it is not hit. The actual request is
+    // received below.
     let _real = server
         .mock("GET", "/my-bucket")
         .match_query(mockito::Matcher::AllOf(vec![mockito::Matcher::UrlEncoded(
@@ -479,7 +490,7 @@ async fn test_head_object_reads_size_and_time() {
     );
 }
 
-/// HEAD は本文を返さないので、種別はステータスだけで決まること。
+/// HEAD returns no body, so the kind is decided by the status alone.
 #[tokio::test]
 async fn test_head_object_404_is_path_not_found() {
     let mut server = mockito::Server::new_async().await;
@@ -493,11 +504,11 @@ async fn test_head_object_404_is_path_not_found() {
     let err = client
         .head_object("my-bucket", "missing.txt")
         .await
-        .expect_err("404 は失敗");
+        .expect_err("404 is a failure");
     assert!(matches!(err, AppError::PathNotFound(_)), "got {err:?}");
 }
 
-/// キーの空白・マルチバイトが URL でエンコードされて届くこと。
+/// Spaces and multibyte characters in the key arrive encoded in the URL.
 #[tokio::test]
 async fn test_object_key_is_percent_encoded_in_the_url() {
     let mut server = mockito::Server::new_async().await;
@@ -517,7 +528,7 @@ async fn test_object_key_is_percent_encoded_in_the_url() {
     mock.assert_async().await;
 }
 
-/// 0 バイトの `PUT` でも `Content-Length: 0` が付くこと（#1077 の同型を踏まない）。
+/// Even a 0-byte `PUT` carries `Content-Length: 0` (so as not to repeat the same type as #1077).
 #[tokio::test]
 async fn test_put_object_empty_body_sets_content_length() {
     let mut server = mockito::Server::new_async().await;
@@ -538,7 +549,7 @@ async fn test_put_object_empty_body_sets_content_length() {
     mock.assert_async().await;
 }
 
-/// 本文があるときは**実ハッシュ**を送る（`UNSIGNED-PAYLOAD` にしない）。
+/// When there is a body, the **real hash** is sent (not `UNSIGNED-PAYLOAD`).
 #[tokio::test]
 async fn test_put_object_signs_the_real_payload_hash() {
     let mut server = mockito::Server::new_async().await;
@@ -582,8 +593,9 @@ async fn test_copy_object_sends_copy_source_and_succeeds_on_etag() {
     mock.assert_async().await;
 }
 
-/// **`200 OK` で本文にエラー**を書かれる経路。ステータスだけを見ると成功と誤読し、
-/// 上書き（一時名で転送 → 既存を削除 → 改名）で実体を失う。
+/// The route where **an error is written into the body of a `200 OK`**. Looking only at the status
+/// misreads it as a success, and the overwrite (transfer under a temporary name → delete the
+/// existing one → rename) loses the object.
 #[tokio::test]
 async fn test_copy_object_200_with_error_body_is_a_failure() {
     let mut server = mockito::Server::new_async().await;
@@ -598,7 +610,7 @@ async fn test_copy_object_200_with_error_body_is_a_failure() {
     let err = client
         .copy_object("src", "a.txt", "dst", "b.txt")
         .await
-        .expect_err("200 でも本文がエラーなら失敗");
+        .expect_err("a 200 with an error body is still a failure");
     assert!(err.to_string().contains("InternalError"), "got {err}");
 }
 
@@ -617,7 +629,7 @@ async fn test_complete_multipart_200_with_error_body_is_a_failure() {
     let err = client
         .complete_multipart_upload("b", "k", "u1", &[(1, "\"e\"".to_string())])
         .await
-        .expect_err("200 でも本文がエラーなら失敗");
+        .expect_err("a 200 with an error body is still a failure");
     assert!(err.to_string().contains("InternalError"), "got {err}");
 }
 
@@ -652,8 +664,8 @@ async fn test_create_and_upload_part_roundtrip() {
     assert_eq!(etag, "\"part-etag\"");
 }
 
-/// パートの `ETag` が無いと `CompleteMultipartUpload` を組み立てられない。
-/// 黙って進めると完了時に `InvalidPart` になるので、その場で失敗させる。
+/// Without the part's `ETag`, `CompleteMultipartUpload` cannot be assembled. Proceeding silently
+/// would give `InvalidPart` at completion, so it fails on the spot.
 #[tokio::test]
 async fn test_upload_part_without_etag_is_an_error() {
     let mut server = mockito::Server::new_async().await;
@@ -668,20 +680,20 @@ async fn test_upload_part_without_etag_is_an_error() {
     let err = client
         .upload_part("b", "k", "UP1", 1, b"data".to_vec())
         .await
-        .expect_err("ETag 無しは失敗");
+        .expect_err("no ETag is a failure");
     assert!(err.to_string().contains("ETag"), "got {err}");
 }
 
-// ─── 大容量のサーバーサイドコピー ────────────────────────────────────
+// ─── Server-side copy of large objects ───────────────────────────────
 
-/// パートサイズは既定 1 GiB で、**10,000 パートの上限に当たらない**こと。
+/// The part size is 1 GiB by default and **does not hit the limit of 10,000 parts**.
 #[test]
 fn test_copy_part_size_fits_the_part_limit() {
     assert_eq!(copy_part_size(1), COPY_PART_SIZE);
     for size in [
-        6 * 1024 * 1024 * 1024_u64,    // 6 GiB（単一コピーの上限直上）
-        1024 * 1024 * 1024 * 1024,     // 1 TiB
-        5 * 1024 * 1024 * 1024 * 1024, // 5 TiB（S3 の最大オブジェクトサイズ）
+        6 * 1024 * 1024 * 1024_u64, // 6 GiB (just above the limit of a single copy)
+        1024 * 1024 * 1024 * 1024,  // 1 TiB
+        5 * 1024 * 1024 * 1024 * 1024, // 5 TiB (S3's maximum object size)
     ] {
         let part = copy_part_size(size);
         assert!(part >= COPY_PART_SIZE);
@@ -693,7 +705,7 @@ fn test_copy_part_size_fits_the_part_limit() {
     }
 }
 
-/// 5 GiB 以下は単一 `CopyObject`（マルチパートを起こさない）。
+/// Up to 5 GiB is a single `CopyObject` (it does not start a multipart upload).
 #[tokio::test]
 async fn test_copy_object_sized_uses_single_copy_under_the_limit() {
     let mut server = mockito::Server::new_async().await;
@@ -722,8 +734,8 @@ async fn test_copy_object_sized_uses_single_copy_under_the_limit() {
     create.assert_async().await;
 }
 
-/// **5 GiB 超は `UploadPartCopy` へ切り替える。** 単一 `CopyObject` のままだと
-/// S3 が `InvalidRequest` を返してコピーが必ず失敗する。
+/// **Over 5 GiB it switches to `UploadPartCopy`.** If it stayed a single `CopyObject`, S3 would
+/// return `InvalidRequest` and the copy would always fail.
 #[tokio::test]
 async fn test_copy_object_sized_switches_to_multipart_over_the_limit() {
     let mut server = mockito::Server::new_async().await;
@@ -734,7 +746,7 @@ async fn test_copy_object_sized_switches_to_multipart_over_the_limit() {
         .with_body("<InitiateMultipartUploadResult><UploadId>UP1</UploadId></InitiateMultipartUploadResult>")
         .create_async()
         .await;
-    // 6 GiB を 1 GiB パートで → 6 パート。範囲の両端が隙間なく連なること。
+    // 6 GiB in 1 GiB parts → 6 parts. The ends of the ranges must line up without gaps.
     let part1 = server
         .mock("PUT", "/dst/b.bin")
         .match_query(mockito::Matcher::AllOf(vec![mockito::Matcher::UrlEncoded(
@@ -789,7 +801,7 @@ async fn test_copy_object_sized_switches_to_multipart_over_the_limit() {
     complete.assert_async().await;
 }
 
-/// マルチパートコピーが途中で失敗したら**中断要求を出して破片を残さない**。
+/// If a multipart copy fails midway, it **issues an abort request and leaves no fragment**.
 #[tokio::test]
 async fn test_failed_multipart_copy_aborts() {
     let mut server = mockito::Server::new_async().await;
@@ -822,12 +834,13 @@ async fn test_failed_multipart_copy_aborts() {
     let err = client
         .copy_object_sized("src", "a.bin", "dst", "b.bin", 6 * 1024 * 1024 * 1024)
         .await
-        .expect_err("パートの失敗はコピーの失敗");
+        .expect_err("a failed part is a failed copy");
     assert!(err.to_string().contains("InternalError"), "got {err}");
     abort.assert_async().await;
 }
 
-/// エラー本文の `<Code>` が種別に反映されること（配線の確認。写像自体は error_tests で担保）。
+/// The `<Code>` of the error body is reflected in the kind (a check of the wiring; the mapping
+/// itself is covered by error_tests).
 #[tokio::test]
 async fn test_error_body_drives_the_error_kind() {
     let mut server = mockito::Server::new_async().await;
@@ -840,15 +853,15 @@ async fn test_error_body_drives_the_error_kind() {
         .await;
 
     let client = mock_client(&server);
-    let err = client.list_buckets().await.expect_err("403 は失敗");
+    let err = client.list_buckets().await.expect_err("403 is a failure");
     assert!(
         matches!(err, AppError::AuthenticationError(_)),
-        "署名不一致は認証エラーとして出す: {err:?}"
+        "a signature mismatch is reported as an authentication error: {err:?}"
     );
 }
 
-/// #2627: 条件付き PUT は `If-None-Match: *` と空ボディの実ハッシュ・`Content-Length: 0` を送る。
-/// ヘッダーが無いと既存キーを空で上書きする。
+/// #2627: A conditional PUT sends `If-None-Match: *`, the real hash of the empty body and
+/// `Content-Length: 0`. Without the header, an existing key would be overwritten with an empty one.
 #[tokio::test]
 async fn put_object_if_absent_sends_if_none_match_star() {
     let mut server = mockito::Server::new_async().await;
@@ -870,7 +883,7 @@ async fn put_object_if_absent_sends_if_none_match_star() {
     mock.assert_async().await;
 }
 
-/// #2627: 412（`PreconditionFailed`＝同名キーが既にある）は `AlreadyExists`。
+/// #2627: 412 (`PreconditionFailed` = a key of the same name already exists) is `AlreadyExists`.
 #[tokio::test]
 async fn put_object_if_absent_maps_412_to_already_exists() {
     let mut server = mockito::Server::new_async().await;
@@ -890,8 +903,8 @@ async fn put_object_if_absent_maps_412_to_already_exists() {
     assert!(matches!(err, AppError::AlreadyExists(_)), "got {err:?}");
 }
 
-/// #2627: 409（`ConditionalRequestConflict`＝同時の条件付き書き込みに先を越された）も
-/// `AlreadyExists`。
+/// #2627: 409 (`ConditionalRequestConflict` = beaten to it by a simultaneous conditional write) is
+/// also `AlreadyExists`.
 #[tokio::test]
 async fn put_object_if_absent_maps_409_to_already_exists() {
     let mut server = mockito::Server::new_async().await;
@@ -911,8 +924,9 @@ async fn put_object_if_absent_maps_409_to_already_exists() {
     assert!(matches!(err, AppError::AlreadyExists(_)), "got {err:?}");
 }
 
-/// #2627: `ConditionalRequestConflict` 以外の 409 は「既存」ではなく通常のエラー。
-/// 409 を一律 `AlreadyExists` にすると、本当の失敗が「同名がある」に化ける。
+/// #2627: A 409 other than `ConditionalRequestConflict` is a normal error, not "already exists".
+/// If every 409 were made `AlreadyExists`, a real failure would be disguised as "a key of the same
+/// name exists".
 #[tokio::test]
 async fn put_object_if_absent_does_not_map_other_409_to_already_exists() {
     let mut server = mockito::Server::new_async().await;

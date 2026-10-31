@@ -1,21 +1,21 @@
-//! SharePoint トップノード（`sharepoint-root://`）／サイトノード（`sharepoint-site://`）の
-//! 中身を供給する読み取り専用の疑似 FS。
+//! A read-only pseudo file system that supplies the contents of the SharePoint top node
+//! (`sharepoint-root://`) and the site node (`sharepoint-site://`).
 //!
-//! ツリーの SharePoint トップ／サイトノードを ListView で開いたとき、配下の登録サイト／
-//! ライブラリを項目として列挙する（#609）。これらは単一の実 FS を持たず、登録フォルダー
-//! （`RegisteredFolderManager`）を束ねる合成ビューであるため、ツリーの子構築
-//! （`populate_sharepoint_root_children` / `populate_sharepoint_site_children`）と
-//! 同一ソースから列挙する。
+//! When the SharePoint top / site node of the tree is opened in the ListView, the registered
+//! sites / libraries under it are enumerated as items (#609). These have no single actual FS of
+//! their own; they are a synthetic view that bundles the bookmarks (`RegisteredFolderManager`),
+//! so they are enumerated from the same source as the child construction of the tree
+//! (`populate_sharepoint_root_children` / `populate_sharepoint_site_children`).
 //!
-//! - `sharepoint-root://` … 登録済みの通常サイト（`sharepoint-site://{site_url}` ノード）と
-//!   デフォルトサイトのライブラリルートを列挙する。
-//! - `sharepoint-site://{site_url}` … そのサイト配下のライブラリルートを列挙する。
+//! - `sharepoint-root://` … enumerates the registered ordinary sites
+//!   (`sharepoint-site://{site_url}` nodes) and the library roots of the default site.
+//! - `sharepoint-site://{site_url}` … enumerates the library roots under that site.
 //!
-//! 実体の SharePoint コンテンツ（ライブラリ内）への遷移は、列挙したライブラリルート URL を
-//! `SharePointFileSystem` が処理する。本 FS は登録フォルダーの読み出しのみで、ネットワーク
-//! アクセスや認証は行わない。
+//! Navigation into the actual SharePoint content (inside a library) is handled by
+//! `SharePointFileSystem` with the enumerated library root URL. This FS only reads the
+//! bookmarks and performs no network access or authentication.
 //!
-//! 読み取り専用（`as_writable` / `as_compressible` は `None`）。
+//! Read-only (`as_writable` / `as_compressible` are `None`).
 
 use crate::application::registered_folder_manager::RegisteredFolderManager;
 use crate::domain::error::AppError;
@@ -25,12 +25,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-/// `sharepoint-root://` 疑似パス本体。
+/// The `sharepoint-root://` pseudo path itself.
 pub const SHAREPOINT_ROOT_PATH: &str = "sharepoint-root://";
-/// `sharepoint-site://` サイトノードのパス接頭辞。
+/// The path prefix of the `sharepoint-site://` site node.
 pub const SHAREPOINT_SITE_PREFIX: &str = "sharepoint-site://";
 
-/// サイト URL から表示名（末尾セグメント）を取り出す。`tree_controller::site_display_name` と同一。
+/// Extracts the display name (the last segment) from a site URL. Identical to
+/// `tree_controller::site_display_name`.
 fn site_display_name(site_url: &str) -> &str {
     site_url.rsplit('/').next().unwrap_or(site_url)
 }
@@ -46,7 +47,7 @@ impl SharePointRootFileSystem {
         }
     }
 
-    /// 登録済み SharePoint フォルダーを収集する（`VirtualPath::SharePoint` のみ）。
+    /// Collects the registered SharePoint folders (only `VirtualPath::SharePoint`).
     fn sharepoint_folders(&self) -> Vec<crate::domain::config::RegisteredFolder> {
         let Some(mgr) = &self.registered_folder_manager else {
             return Vec::new();
@@ -62,9 +63,10 @@ impl SharePointRootFileSystem {
             .collect()
     }
 
-    /// `sharepoint-root://` 直下の子（通常サイトノード＋デフォルトサイトのライブラリ）を構築する。
+    /// Builds the children directly under `sharepoint-root://` (the ordinary site nodes + the
+    /// libraries of the default site).
     ///
-    /// ロジックは `TreeController::populate_sharepoint_root_children` と同一に保つ。
+    /// The logic is kept identical to `TreeController::populate_sharepoint_root_children`.
     fn build_root_children(&self) -> Vec<FileItem> {
         let mut items: Vec<(String, VirtualPath)> = Vec::new();
 
@@ -75,7 +77,7 @@ impl SharePointRootFileSystem {
                 continue;
             };
             if site_url.contains('/') {
-                // 通常サイト: 1サイト1ノード（sharepoint-site://）
+                // Ordinary site: one node per site (sharepoint-site://)
                 let site_vpath = VirtualPath::Physical(PathBuf::from(format!(
                     "{}{}",
                     SHAREPOINT_SITE_PREFIX, site_url
@@ -89,7 +91,7 @@ impl SharePointRootFileSystem {
                     .unwrap_or_else(|| site_display_name(&site_url).to_string());
                 items.push((display_name, site_vpath));
             } else {
-                // デフォルトサイト: ライブラリルート URL で重複排除して SP 直下に配置
+                // Default site: deduplicate by the library root URL and place directly under SP
                 let library_root_url = VirtualPath::build_sharepoint_url(&site_url, &library, &[]);
                 let library_root_vpath = VirtualPath::from_string(&library_root_url);
                 if items.iter().any(|(_, p)| p == &library_root_vpath) {
@@ -103,9 +105,10 @@ impl SharePointRootFileSystem {
         Self::into_file_items(items)
     }
 
-    /// `sharepoint-site://{site_url}` 直下の子（そのサイトのライブラリルート）を構築する。
+    /// Builds the children directly under `sharepoint-site://{site_url}` (the library roots of
+    /// that site).
     ///
-    /// ロジックは `TreeController::populate_sharepoint_site_children` と同一に保つ。
+    /// The logic is kept identical to `TreeController::populate_sharepoint_site_children`.
     fn build_site_children(&self, site_url: &str) -> Vec<FileItem> {
         let mut items: Vec<(String, VirtualPath)> = Vec::new();
 
@@ -138,8 +141,9 @@ impl SharePointRootFileSystem {
             .collect()
     }
 
-    /// パス文字列から列挙対象の子を選ぶ。`sharepoint-site://` 接頭辞ならサイト配下、
-    /// それ以外（`sharepoint-root://`）はルート直下を列挙する。
+    /// Chooses the children to enumerate from the path string. With the `sharepoint-site://`
+    /// prefix it enumerates under the site; otherwise (`sharepoint-root://`) directly under the
+    /// root.
     fn children_for(&self, path: &Path) -> Vec<FileItem> {
         let s = path.to_string_lossy();
         if let Some(site_url) = s.strip_prefix(SHAREPOINT_SITE_PREFIX) {
@@ -149,10 +153,12 @@ impl SharePointRootFileSystem {
         }
     }
 
-    /// 本 FS が管轄する疑似ノードパスか。`sharepoint-root://`（トップ）と
-    /// `sharepoint-site://{url}`（サイトノード）のみが正当で、列挙した子（実ライブラリの
-    /// SharePoint URL 等）は管轄外。再帰列挙する消費側が子を辿って無限再帰しないよう
-    /// list_directory / exists / get_item のガードに使う（#660）。
+    /// Whether it is a pseudo node path under the jurisdiction of this FS. Only
+    /// `sharepoint-root://` (the top) and `sharepoint-site://{url}` (a site node) are valid; the
+    /// enumerated children (the SharePoint URL of an actual library, etc.) are outside its
+    /// jurisdiction. It is used as the guard of list_directory / exists / get_item so that a
+    /// consumer that enumerates recursively does not follow the children into infinite
+    /// recursion (#660).
     fn is_managed_path(path: &Path) -> bool {
         let s = path.to_string_lossy();
         s == SHAREPOINT_ROOT_PATH || s.starts_with(SHAREPOINT_SITE_PREFIX)
@@ -166,9 +172,10 @@ impl FileSystem for SharePointRootFileSystem {
         sink: &mut dyn ListingSink,
         _cancel: Option<&AtomicBool>,
     ) -> Result<(), AppError> {
-        // 疑似ノード（root / site）以外は列挙不可。列挙した子（実ライブラリ URL）を消費側が
-        // 辿った場合、children_for のルートフォールバックが同じ一覧を返し続けて無限再帰する
-        // ため、エラーで確実に止める（drives:// 等と同じ #660）。
+        // Anything other than a pseudo node (root / site) cannot be enumerated. If a consumer
+        // follows an enumerated child (the URL of an actual library), the root fallback of
+        // children_for would keep returning the same listing and recurse infinitely, so it is
+        // reliably stopped with an error (the same #660 as drives:// and the like).
         if !Self::is_managed_path(path) {
             return Err(AppError::PathNotFound(path.to_string_lossy().to_string()));
         }
@@ -184,8 +191,9 @@ impl FileSystem for SharePointRootFileSystem {
         Ok(vec![])
     }
 
-    /// タブ名・各種表示で使う名前。アドレスバー表示（`address_bar_path`）と揃える。
-    /// `sharepoint-root://` は "SharePoint"、`sharepoint-site://{url}` はサイト名を返す。
+    /// The name used for tab names and various displays. It is in line with the address bar
+    /// display (`address_bar_path`). `sharepoint-root://` gives "SharePoint" and
+    /// `sharepoint-site://{url}` gives the site name.
     fn get_display_name(&self, path: &Path) -> Option<String> {
         let s = path.to_string_lossy();
         if let Some(site_url) = s.strip_prefix(SHAREPOINT_SITE_PREFIX) {
@@ -196,7 +204,8 @@ impl FileSystem for SharePointRootFileSystem {
     }
 
     fn get_item(&self, path: &Path) -> Result<FileItem, AppError> {
-        // 疑似ノード以外は本 FS の管轄外（list_directory と同じガード #660）。
+        // Anything other than a pseudo node is outside the jurisdiction of this FS (the same guard
+        // as list_directory, #660).
         if !Self::is_managed_path(path) {
             return Err(AppError::PathNotFound(path.to_string_lossy().to_string()));
         }
@@ -245,7 +254,8 @@ mod tests {
 
     #[test]
     fn test_root_lists_normal_site_node() {
-        // 通常サイト（/sites/ あり）は 1 サイト 1 ノード（sharepoint-site://）として列挙する。
+        // An ordinary site (with /sites/) is enumerated as one node per site
+        // (sharepoint-site://).
         let fs = fs_with(&[(
             "https://contoso.sharepoint.com/sites/Team/Shared%20Documents",
             None,
@@ -260,7 +270,8 @@ mod tests {
 
     #[test]
     fn test_root_dedups_multiple_libraries_of_same_site() {
-        // 同一サイトに複数ライブラリを登録してもサイトノードは 1 つに重複排除する。
+        // Even if multiple libraries of the same site are registered, the site node is
+        // deduplicated into one.
         let fs = fs_with(&[
             (
                 "https://contoso.sharepoint.com/sites/Team/Shared%20Documents",
@@ -281,14 +292,14 @@ mod tests {
 
     #[test]
     fn test_root_lists_default_site_library_directly() {
-        // デフォルトサイト（/sites/ なし）はライブラリルートを SP 直下に配置する。
+        // The default site (without /sites/) places the library root directly under SP.
         let fs = fs_with(&[(
             "https://contoso.sharepoint.com/Shared%20Documents",
             Some("My Docs"),
         )]);
         let items = fs.build_root_children();
         assert_eq!(names(&items), vec!["My Docs"]);
-        // 実体は SharePoint vpath（疑似ノードではない）。
+        // The actual item is a SharePoint vpath (not a pseudo node).
         assert!(matches!(
             VirtualPath::from_string(&items[0].path.to_string_lossy()),
             VirtualPath::SharePoint { .. }
@@ -314,7 +325,8 @@ mod tests {
 
     #[test]
     fn test_non_managed_path_is_error() {
-        // 列挙した子（実ライブラリの SharePoint URL）は管轄外として弾き、再帰を止める。
+        // An enumerated child (the SharePoint URL of an actual library) is rejected as outside
+        // the jurisdiction, which stops the recursion.
         let fs = fs_with(&[(
             "https://contoso.sharepoint.com/sites/Team/Shared%20Documents",
             None,
@@ -322,7 +334,7 @@ mod tests {
         let library_url = Path::new("https://contoso.sharepoint.com/sites/Team/Shared Documents");
         assert!(!fs.exists(library_url));
         assert!(fs.get_item(library_url).is_err());
-        // 疑似ノード（root / site）は従来どおり Directory として通す。
+        // Pseudo nodes (root / site) are let through as a Directory as before.
         assert!(fs.exists(Path::new(SHAREPOINT_ROOT_PATH)));
         assert!(fs.exists(Path::new(
             "sharepoint-site://contoso.sharepoint.com/sites/Team"
@@ -336,13 +348,13 @@ mod tests {
             "https://contoso.sharepoint.com/sites/Team/Shared%20Documents",
             None,
         )]);
-        // root パスはサイトノードを返す。
+        // The root path returns the site nodes.
         let root = fs.children_for(Path::new(SHAREPOINT_ROOT_PATH));
         assert_eq!(
             paths(&root),
             vec!["sharepoint-site://contoso.sharepoint.com/sites/Team"]
         );
-        // site パスはライブラリを返す。
+        // A site path returns the libraries.
         let site = fs.children_for(Path::new(
             "sharepoint-site://contoso.sharepoint.com/sites/Team",
         ));

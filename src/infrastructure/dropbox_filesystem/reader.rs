@@ -7,7 +7,7 @@ use crate::infrastructure::rest_cloud_filesystem::CloudHttp;
 use std::io::Read;
 use std::path::Path;
 
-/// バックグラウンドスレッドでダウンロードしながらパイプで読み取るリーダーを返す。
+/// Returns a reader that downloads on a background thread and reads through a pipe.
 pub fn open_read(
     provider: &DropboxProvider,
     http: &CloudHttp<'_>,

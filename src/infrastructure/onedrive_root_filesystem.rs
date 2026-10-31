@@ -1,16 +1,19 @@
-//! OneDrive トップノード（`onedrive-root://`）の中身を供給する読み取り専用の疑似 FS。
+//! A read-only pseudo file system that supplies the contents of the OneDrive top node
+//! (`onedrive-root://`).
 //!
-//! ツリーの OneDrive トップノードを ListView で開いたとき、配下の Personal / Business
-//! 各ドライブのルートを項目として列挙する（#608）。`onedrive-root://` は単一の実 FS を
-//! 持たず、2 つの OneDrive アカウント（Personal / Business）を束ねる合成ビューであるため、
-//! ツリーの子構築（`populate_onedrive_root_children`）と同一ソースから列挙する。
+//! When the OneDrive top node of the tree is opened in the ListView, the roots of the Personal /
+//! Business drives under it are enumerated as items (#608). `onedrive-root://` has no single
+//! actual FS of its own; it is a synthetic view that bundles two OneDrive accounts (Personal /
+//! Business), so it enumerates from the same source as the child construction of the tree
+//! (`populate_onedrive_root_children`).
 //!
-//! - ログイン済みドライブ … 実 URL のルートを列挙対象とする（実ユーザー名ラベル）。
-//! - 未ログインドライブ … プレースホルダー項目（`onedrive-personal://` /
-//!   `onedrive-business://`）として表示し、ダブルクリック時に presentation 層が
-//!   ログイン確認ダイアログを出す。
+//! - Signed-in drive … the root of the actual URL is enumerated (labeled with the actual user
+//!   name).
+//! - Drive not signed in … shown as a placeholder item (`onedrive-personal://` /
+//!   `onedrive-business://`), and on a double click the presentation layer shows a sign-in
+//!   confirmation dialog.
 //!
-//! 読み取り専用（`as_writable` / `as_compressible` は `None`）。
+//! Read-only (`as_writable` / `as_compressible` are `None`).
 
 use crate::application::auth_service::AuthService;
 use crate::domain::error::AppError;
@@ -21,11 +24,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-/// `onedrive-root://` 疑似パス本体。
+/// The `onedrive-root://` pseudo path itself.
 pub const ONEDRIVE_ROOT_PATH: &str = "onedrive-root://";
-/// 未ログイン Personal のプレースホルダーパス。presentation 層の判定値と一致させる。
+/// The placeholder path of Personal when not signed in. It must match the value that the
+/// presentation layer checks for.
 pub const ONEDRIVE_PERSONAL_PATH: &str = "onedrive-personal://";
-/// 未ログイン Business のプレースホルダーパス。presentation 層の判定値と一致させる。
+/// The placeholder path of Business when not signed in. It must match the value that the
+/// presentation layer checks for.
 pub const ONEDRIVE_BUSINESS_PATH: &str = "onedrive-business://";
 
 pub struct OneDriveRootFileSystem {
@@ -44,13 +49,14 @@ impl OneDriveRootFileSystem {
         }
     }
 
-    /// Personal / Business 各ドライブのルート項目を構築する。
+    /// Builds the root items of the Personal / Business drives.
     ///
-    /// ロジックは `TreeController::populate_onedrive_root_children` と同一に保つ。
+    /// The logic is kept identical to `TreeController::populate_onedrive_root_children`.
     fn build_children(&self) -> Vec<FileItem> {
         let mut items: Vec<FileItem> = Vec::new();
 
-        // Personal: 認証済みなら実ユーザー名ラベル + 実 URL、未ログインならプレースホルダー
+        // Personal: if authenticated, the actual user-name label + the actual URL; if not signed
+        // in, the placeholder
         let (personal_label, personal_path) = if let Some(auth) = &self.personal_auth
             && auth.is_authenticated().unwrap_or(false)
         {
@@ -78,7 +84,8 @@ impl OneDriveRootFileSystem {
             0,
         ));
 
-        // Business: 認証済みなら実 URL を API 取得、未ログインならプレースホルダー
+        // Business: if authenticated, the actual URL is fetched through the API; if not signed
+        // in, the placeholder
         let (business_label, business_path) = if let Some(auth) = &self.business_auth
             && auth.is_authenticated().unwrap_or(false)
         {
@@ -125,9 +132,11 @@ impl FileSystem for OneDriveRootFileSystem {
         sink: &mut dyn ListingSink,
         _cancel: Option<&AtomicBool>,
     ) -> Result<(), AppError> {
-        // 自ルート以外は列挙不可。再帰列挙する消費側（転送・外部ドラッグ）が誤って
-        // 本 FS で子（実 URL やプレースホルダー）を辿った場合、同じ一覧を返し続けると
-        // 無限再帰でスタックオーバーフローするため、エラーで確実に止める（drives:// 等と同じ #660）。
+        // Anything other than its own root cannot be enumerated. If a consumer that enumerates
+        // recursively (transfer, external drag) mistakenly follows a child (an actual URL or a
+        // placeholder) through this FS, continuing to return the same listing would overflow the
+        // stack by infinite recursion, so it is reliably stopped with an error (the same #660 as
+        // drives:// and the like).
         if path.to_string_lossy() != ONEDRIVE_ROOT_PATH {
             return Err(AppError::PathNotFound(path.to_string_lossy().to_string()));
         }
@@ -143,15 +152,17 @@ impl FileSystem for OneDriveRootFileSystem {
         Ok(vec![])
     }
 
-    /// タブ名・各種表示で使う名前。アドレスバー表示（`address_bar_path`）と揃えて
-    /// 疑似ルートを常に "OneDrive" と表示する。デフォルト実装だと `onedrive-root://` の
-    /// `file_name()`（"onedrive-root:"）が返ってしまうため上書きする（#608）。
+    /// The name used for tab names and various displays. In line with the address bar display
+    /// (`address_bar_path`), the pseudo root is always shown as "OneDrive". The default
+    /// implementation would return the `file_name()` of `onedrive-root://` ("onedrive-root:"),
+    /// so it is overridden (#608).
     fn get_display_name(&self, _path: &Path) -> Option<String> {
         Some("OneDrive".to_string())
     }
 
     fn get_item(&self, path: &Path) -> Result<FileItem, AppError> {
-        // 自ルート以外は本 FS の管轄外（list_directory と同じガード #660）。
+        // Anything other than its own root is outside the jurisdiction of this FS (the same guard
+        // as list_directory, #660).
         if path.to_string_lossy() != ONEDRIVE_ROOT_PATH {
             return Err(AppError::PathNotFound(path.to_string_lossy().to_string()));
         }
@@ -173,7 +184,8 @@ mod tests {
 
     #[test]
     fn test_root_lists_personal_and_business_placeholders() {
-        // 認証サービス未投入なら Personal / Business ともプレースホルダーを列挙する。
+        // If no authentication service has been supplied, placeholders are enumerated for both
+        // Personal and Business.
         let fs = OneDriveRootFileSystem::new(None, None);
         let items = collect_directory(&fs, Path::new(ONEDRIVE_ROOT_PATH)).unwrap();
         let paths: Vec<String> = items
@@ -185,7 +197,8 @@ mod tests {
 
     #[test]
     fn test_non_root_path_is_error() {
-        // 配下パス（実 URL・プレースホルダー）は列挙・存在・get_item すべて弾いて再帰を止める。
+        // Paths under it (an actual URL, a placeholder) are rejected by enumeration, existence and
+        // get_item alike, which stops the recursion.
         let fs = OneDriveRootFileSystem::new(None, None);
         assert!(!fs.exists(Path::new(ONEDRIVE_PERSONAL_PATH)));
         assert!(fs.get_item(Path::new(ONEDRIVE_PERSONAL_PATH)).is_err());

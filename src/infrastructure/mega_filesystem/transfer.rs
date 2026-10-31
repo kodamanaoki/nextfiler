@@ -1,29 +1,33 @@
-//! MEGA の転送ストリーム（#2536）。同期の [`Read`] / [`Write`] と、暗号化した内容の HTTP 転送を
-//! 橋渡しする。
+//! The transfer streams of MEGA (#2536). They bridge synchronous [`Read`] / [`Write`] and the HTTP
+//! transfer of the encrypted contents.
 //!
-//! # ダウンロード
+//! # Download
 //!
-//! `g` で得た一時 URL の範囲（`<url>/<start>-<end>`）を、クラウド FS と共通の
-//! [`spawn_streaming_download`] で GET し、受け取った暗号文を AES-128-CTR で順に復号する。
-//! **全体を読み切ったときだけ**チャンク MAC を畳んだメタ MAC をノード鍵の値と照合し、
-//! 食い違えば読み出しをエラーで終える（SDK も不一致を `EKEY` で失敗させる）。先頭だけを読む
-//! 範囲読み（プレビュー等）は照合できないので照合しない。本文が名乗った長さに届かずに
-//! 終わったら `UnexpectedEof`（途中で切れた内容を完結した内容として渡さない）。
+//! It GETs the range of the temporary URL obtained with `g` (`<url>/<start>-<end>`) with
+//! [`spawn_streaming_download`], shared with the cloud FSs, and decrypts the ciphertext it receives
+//! in order with AES-128-CTR. **Only when everything has been read** is the meta MAC, folded from the
+//! chunk MACs, checked against the value of the node key, and if they disagree the read ends with an
+//! error (the SDK too fails a mismatch with `EKEY`). A range read that reads only the beginning
+//! (a preview, etc.) cannot be checked, so it is not checked. If the body ends without reaching the
+//! length it claimed, it is `UnexpectedEof` (content cut off midway is not handed over as complete
+//! content).
 //!
-//! # アップロード
+//! # Upload
 //!
-//! `u` は**総サイズを先に要求する**ので、サイズが分かっていればそのまま流し、分からなければ
-//! 一時ファイルへ溜めてから `flush` で流す。内容はチャンク境界（[`chunk_boundaries`]）ごとに
-//! MAC を取って CTR で暗号化し、`POST <url>/<offset>` で送る。最後のチャンクの応答が完了
-//! トークンで、`flush` がそれを `p` でノード化する（鍵 = 乱数の AES 鍵・ノンス・メタ MAC を
-//! 詰めてマスター鍵で包んだもの、属性 = 名前）。
+//! `u` **asks for the total size first**, so if the size is known the data is streamed as it is, and
+//! if not it is accumulated in a temporary file and then streamed at `flush`. The content takes a
+//! MAC at each chunk boundary ([`chunk_boundaries`]), is encrypted with CTR, and is sent with
+//! `POST <url>/<offset>`. The response to the last chunk is the completion token, and `flush` turns
+//! it into a node with `p` (key = a random AES key, nonce and meta MAC packed and wrapped with the
+//! master key; attributes = the name).
 //!
-//! # `Drop` では確定しない（中断する）
+//! # `Drop` does not commit (it aborts)
 //!
-//! 共通層（`cross_fs_copy_items`）はキャンセルや読み取り失敗で **`flush()` を呼ばずに writer を
-//! drop する**。MEGA では完了トークンを `p` でノード化しない限り何も現れないので、`flush` だけが
-//! `p` を送り、drop は送信スレッドを止めるだけにする。途中まで送った内容は宛先に何も残さない
-//! （既存ファイルの上書きも `p` の `ov` で起きるので、drop では既存は変わらない）。
+//! On cancellation or a read failure the common layer (`cross_fs_copy_items`) **drops the writer
+//! without calling `flush()`**. With MEGA nothing appears unless the completion token is turned
+//! into a node with `p`, so only `flush` sends `p`, and drop merely stops the sending thread. What
+//! was sent partway leaves nothing at the destination (overwriting an existing file also happens
+//! through `ov` of `p`, so drop leaves the existing file unchanged).
 
 use crate::domain::error::AppError;
 use crate::infrastructure::async_utils::block_on_async;
@@ -40,21 +44,24 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 
-/// アップロードで in-flight に留めるチャンク数（チャンクは最大 1 MiB なので数 MiB に収まる）。
+/// The number of chunks kept in flight in an upload (a chunk is at most 1 MiB, so it fits within a
+/// few MiB).
 const UPLOAD_CHANNEL_CAPACITY: usize = 4;
-/// 1 チャンクの送信を再試行する回数（同じオフセットへの再送は MEGA が受け付ける）。
+/// The number of times to retry sending one chunk (MEGA accepts a resend to the same offset).
 const CHUNK_ATTEMPTS: u32 = 3;
-/// ダウンロードが 429（ストレージサーバーの絞り込み）だったときの待ち（SDK と同じ 0.5 秒）。
+/// The wait when a download gets 429 (throttling by the storage server) (0.5 seconds, the same as
+/// the SDK).
 const THROTTLE_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
-/// 429 で取り直す回数の上限（最初の 1 回を含む）。
+/// The upper limit on the number of re-fetches on 429 (including the first attempt).
 const THROTTLE_ATTEMPTS: u32 = 4;
 
-// ─── ダウンロード ────────────────────────────────────────────────────
+// ─── Download ────────────────────────────────────────────────────────
 
-/// ファイルの内容を同期 [`Read`] として返す。
+/// Returns the content of a file as a synchronous [`Read`].
 ///
-/// - `size`: ノードのサイズ。0 なら通信せず空を返す。
-/// - `limit`: 先頭から読むバイト数の上限。`Some` なら範囲だけを取り、MAC は照合しない。
+/// - `size`: the size of the node. If 0 it returns empty without communicating.
+/// - `limit`: the upper limit of bytes to read from the start. If `Some` it fetches only the range
+///   and does not check the MAC.
 pub fn open_reader(
     client: &MegaClient,
     handle: &str,
@@ -71,7 +78,8 @@ pub fn open_reader(
     let inner = loop {
         attempt += 1;
         let request = client.download_request(&ticket.url, 0, end - 1);
-        // 429 だったかを検査の外へ運ぶ印（エラーの文言で判別しない）。
+        // A marker that carries out of the check whether it was a 429 (not distinguished by the
+        // wording of the error).
         let throttled = Arc::new(AtomicBool::new(false));
         let mark = throttled.clone();
         let opened = spawn_streaming_download(request, move |response| async move {
@@ -91,7 +99,8 @@ pub fn open_reader(
         });
         match opened {
             Ok(reader) => break reader,
-            // ストレージサーバーの一時的な絞り込み。SDK と同じく 0.5 秒待って同じ範囲を取り直す。
+            // Temporary throttling by the storage server. As in the SDK, wait 0.5 seconds and fetch
+            // the same range again.
             Err(_) if throttled.load(Ordering::Relaxed) && attempt < THROTTLE_ATTEMPTS => {
                 std::thread::sleep(THROTTLE_WAIT);
             }
@@ -106,20 +115,21 @@ pub fn open_reader(
     )))
 }
 
-/// 暗号文を CTR で復号しながら渡し、全体を読み切ったらメタ MAC を照合するリーダー。
+/// A reader that hands over the ciphertext while decrypting it with CTR, and checks the meta MAC
+/// once everything has been read.
 pub struct DecryptingReader<R> {
     inner: R,
     key: FileKey,
-    /// 読み出すべき総バイト数。
+    /// The total number of bytes to read.
     total: u64,
-    /// ここまでに渡したバイト数（＝次に復号する位置）。
+    /// The number of bytes handed over so far (= the position to decrypt next).
     pos: u64,
-    /// 全体を読む読み出しか（偽なら MAC を照合しない）。
+    /// Whether this is a read of the whole (if false the MAC is not checked).
     verify: bool,
-    /// まだ閉じていないチャンクの `(開始, 長さ)` の列（照合するときだけ使う）。
+    /// The sequence of `(start, length)` of the chunks not yet closed (used only when checking).
     chunks: std::vec::IntoIter<(u64, u64)>,
     current: Option<(u64, u64)>,
-    /// 現在のチャンクの平文。
+    /// The plaintext of the current chunk.
     chunk_plain: Vec<u8>,
     macs: Vec<[u8; 16]>,
     finished: bool,
@@ -147,7 +157,7 @@ impl<R: Read> DecryptingReader<R> {
         }
     }
 
-    /// 平文をチャンクへ振り分け、閉じたチャンクの MAC を取る。
+    /// Distributes the plaintext into chunks and takes the MAC of the chunks that closed.
     fn feed_mac(&mut self, mut plain: &[u8]) {
         while !plain.is_empty() {
             let Some((start, len)) = self.current else {
@@ -169,7 +179,7 @@ impl<R: Read> DecryptingReader<R> {
         }
     }
 
-    /// 現在のチャンクのどこまで埋まったか（絶対位置）。
+    /// How far the current chunk has been filled (absolute position).
     fn pos_of_chunk_fill(&self) -> u64 {
         self.current.map_or(0, |(start, _)| start) + self.chunk_plain.len() as u64
     }
@@ -200,7 +210,7 @@ impl<R: Read> Read for DecryptingReader<R> {
         if self.finished || buf.is_empty() {
             return Ok(0);
         }
-        // 名乗った長さを越えては渡さない（サーバーが余分に返しても切る）。
+        // Do not hand over more than the claimed length (cut it even if the server returns extra).
         let want = buf.len().min((self.total - self.pos) as usize);
         if want == 0 {
             self.finish()?;
@@ -220,30 +230,31 @@ impl<R: Read> Read for DecryptingReader<R> {
     }
 }
 
-// ─── アップロード ────────────────────────────────────────────────────
+// ─── Upload ──────────────────────────────────────────────────────────
 
-/// アップロードの宛先と、ノード化に要るもの。
+/// The destination of an upload, and what is needed to turn it into a node.
 pub struct UploadTarget {
-    /// 親フォルダーのハンドル。
+    /// The handle of the parent folder.
     pub parent: String,
-    /// 作るファイルの名前。
+    /// The name of the file to create.
     pub name: String,
-    /// 上書きする既存ノード（`p` の `ov`）。新規なら `None`。
+    /// The existing node to overwrite (`ov` of `p`). `None` for a new file.
     pub overwrite: Option<String>,
-    /// マスター鍵（ノード鍵を包む）。
+    /// The master key (wraps the node key).
     pub master_key: [u8; 16],
 }
 
-/// ノード化が成功したときに呼ばれる（FS がツリーへ反映する）。
+/// Called when turning it into a node succeeds (the FS reflects it into the tree).
 pub type OnCreated = Box<dyn FnOnce(&[RawNode]) + Send>;
 
-/// 送信スレッドへ渡すもの。
+/// What is handed to the sending thread.
 struct Chunk {
     offset: u64,
     body: Vec<u8>,
 }
 
-/// 内容をチャンクに切って MAC を取り、暗号化して送信スレッドへ渡す部分。
+/// The part that cuts the content into chunks, takes the MAC, encrypts, and hands it to the sending
+/// thread.
 struct ChunkPipeline {
     key: [u8; 16],
     nonce: [u8; 8],
@@ -258,7 +269,7 @@ struct ChunkPipeline {
 }
 
 impl ChunkPipeline {
-    /// `u` で URL を取り、送信スレッドを起こす。
+    /// Obtains the URL with `u` and starts the sending thread.
     fn start(
         client: Arc<MegaClient>,
         size: u64,
@@ -296,8 +307,10 @@ impl ChunkPipeline {
                             .await
                         {
                             Ok(r) => break r,
-                            // 通信の失敗だけ同じオフセットへ再送する。応答が負数のエラーや、解釈
-                            // できない応答（`InvalidData`）は再送しても変わらないので送り直さない。
+                            // Only a communication failure is resent to the same offset. An error
+                            // with a negative-number response, or a response that cannot be
+                            // interpreted (`InvalidData`), does not change on a resend, so it is
+                            // not sent again.
                             Err(AppError::Io(e))
                                 if attempt < CHUNK_ATTEMPTS
                                     && e.kind() != io::ErrorKind::InvalidData =>
@@ -312,8 +325,8 @@ impl ChunkPipeline {
                         token = Some(t);
                     }
                 }
-                // 送信端が落ちた。確定の印（全チャンクを送り終えた）は呼び出し側が持つので、
-                // ここではトークンの有無だけを返す。
+                // The sender end went down. The marker of commitment (all chunks have been sent) is
+                // held by the caller, so only the presence or absence of the token is returned here.
                 token
                     .ok_or_else(|| io::Error::other("MEGA upload ended without a completion token"))
             });
@@ -335,7 +348,7 @@ impl ChunkPipeline {
         })
     }
 
-    /// 送信スレッドが先に終わっていたら、その理由を取り出す。
+    /// If the sending thread has already finished, takes out the reason.
     fn sender_failure(&mut self) -> io::Error {
         self.tx.take();
         match self.done.recv() {
@@ -348,7 +361,7 @@ impl ChunkPipeline {
         let Some(tx) = self.tx.as_ref() else {
             return Err(io::Error::other("MEGA upload already finished"));
         };
-        // 満杯ならブロックして背圧をかける（呼び出し元はジョブのワーカースレッド）。
+        // If full, block to apply backpressure (the caller is the job's worker thread).
         if tx.blocking_send(Chunk { offset, body }).is_err() {
             return Err(self.sender_failure());
         }
@@ -379,7 +392,7 @@ impl ChunkPipeline {
         Ok(())
     }
 
-    /// 全チャンクを送り終えたことを確かめ、完了トークンとメタ MAC を返す。
+    /// Confirms that all chunks have been sent, and returns the completion token and the meta MAC.
     fn finish(mut self) -> io::Result<(String, [u8; 8])> {
         if self.sent != self.size || self.current.is_some() {
             return Err(io::Error::other(format!(
@@ -389,7 +402,7 @@ impl ChunkPipeline {
             )));
         }
         if self.size == 0 {
-            // 0 バイトでも空の POST を 1 回送ると完了トークンが返る（実測）。
+            // Even for 0 bytes, sending an empty POST once returns a completion token (measurement).
             self.send(0, Vec::new())?;
         }
         self.tx.take();
@@ -405,18 +418,19 @@ impl ChunkPipeline {
     }
 }
 
-/// 書き込みの段階。
+/// The stage of a write.
 enum Mode {
-    /// サイズが分かっている: そのまま流す。
+    /// The size is known: stream as is.
     Streaming(ChunkPipeline),
-    /// サイズが分からない: 一時ファイルへ溜め、`flush` で流す。名前を持たない一時ファイル
-    /// （閉じると OS が消す）なので、異常終了しても `%TEMP%` に残骸を残さない。
+    /// The size is unknown: accumulate in a temporary file and stream at `flush`. It is a temporary
+    /// file with no name (the OS deletes it when closed), so even on an abnormal exit it leaves no
+    /// debris in `%TEMP%`.
     Spooling(std::fs::File),
-    /// 確定または中断済み。
+    /// Committed or already aborted.
     Done,
 }
 
-/// MEGA へのアップロード用ライター。**サーバー側のエラーは `flush` で確定する。**
+/// The writer for uploading to MEGA. **Server-side errors are settled at `flush`.**
 pub struct MegaWriter {
     client: Arc<MegaClient>,
     target: UploadTarget,
@@ -430,7 +444,7 @@ pub struct MegaWriter {
 }
 
 impl MegaWriter {
-    /// ライターを作る。`size_hint` があれば `u` を今送って流し始める。
+    /// Creates the writer. If there is a `size_hint`, it sends `u` now and starts streaming.
     pub fn start(
         client: Arc<MegaClient>,
         target: UploadTarget,
@@ -451,7 +465,7 @@ impl MegaWriter {
         )
     }
 
-    /// 鍵とノンスを指定して作る（テストで暗号文を決めるため）。
+    /// Creates it with the key and nonce specified (to fix the ciphertext in tests).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn start_with_key(
         client: Arc<MegaClient>,
@@ -492,12 +506,12 @@ impl MegaWriter {
             .is_some_and(|c| c.load(Ordering::Relaxed))
     }
 
-    /// 中断する。送信スレッドは送信端が落ちて終わり、`p` は送らない。
+    /// Aborts. The sending thread ends because the sender end goes down, and `p` is not sent.
     fn abort(&mut self) {
         self.mode = Mode::Done;
     }
 
-    /// 全内容を送り、完了トークンを `p` でノード化する。
+    /// Sends all the content and turns the completion token into a node with `p`.
     fn finalize(&mut self) -> io::Result<()> {
         let mode = std::mem::replace(&mut self.mode, Mode::Done);
         let pipeline = match mode {
@@ -565,8 +579,8 @@ impl Write for MegaWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         if self.is_cancelled() {
             self.abort();
-            // `ErrorKind::Interrupted` は `write_all` が再試行の合図として扱い無限ループに
-            // なるため使わない（Seafile / S3 のライターと同じ判断）。
+            // `ErrorKind::Interrupted` is not used, because `write_all` treats it as a signal to
+            // retry and it would loop forever (the same judgment as the Seafile / S3 writers).
             return Err(io::Error::other("upload cancelled"));
         }
         if buf.is_empty() {
@@ -589,7 +603,8 @@ impl Write for MegaWriter {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        // 共通層は転送後にここを呼ぶ。確定してサーバー側エラーを伝播する。
+        // The common layer calls this after the transfer. It commits and propagates server-side
+        // errors.
         let result = self.finalize();
         if result.is_err() {
             self.abort();
@@ -599,7 +614,7 @@ impl Write for MegaWriter {
 }
 
 impl Drop for MegaWriter {
-    /// **Drop では確定しない。中断する**（モジュール doc 参照）。
+    /// **Drop does not commit. It aborts** (see the module doc).
     fn drop(&mut self) {
         if !matches!(self.mode, Mode::Done) {
             log::debug!("MEGA upload dropped without flush: aborting instead of finalizing");

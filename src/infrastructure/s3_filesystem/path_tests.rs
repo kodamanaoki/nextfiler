@@ -1,8 +1,8 @@
-//! [`path`](super) の単体テスト。
+//! Unit tests of [`path`](super).
 //!
-//! `/バケット/キー` の分解は、**バケットとキーの境界を取り違えると別のバケットを
-//! 操作してしまう**（`/a/b` を `bucket=a, key=b` でなく `bucket=a/b` と読む等）ため、
-//! 境界ケースを固定しておく。
+//! In decomposing `/bucket/key`, **mixing up the boundary between the bucket and the key would
+//! operate on a different bucket** (for example reading `/a/b` as `bucket=a/b` instead of
+//! `bucket=a, key=b`), so the boundary cases are pinned.
 
 use super::*;
 
@@ -23,14 +23,15 @@ fn bucket(name: &str) -> S3Location {
 fn test_parse_root() {
     assert_eq!(parse_location_str("/"), S3Location::Root);
     assert_eq!(parse_location_str(""), S3Location::Root);
-    // 先頭 `/` が無くてもルート扱い（呼び出し規約違反だが黙って別物にはしない）。
+    // Even without a leading `/` it is treated as the root (a violation of the calling convention,
+    // but it is not silently turned into something else).
     assert_eq!(parse_location_str("//"), S3Location::Root);
 }
 
 #[test]
 fn test_parse_bucket() {
     assert_eq!(parse_location_str("/my-bucket"), bucket("my-bucket"));
-    // 末尾 `/`（フォルダーとして指した形）でもバケット自身。
+    // Even with a trailing `/` (the form pointing at it as a folder) it is the bucket itself.
     assert_eq!(parse_location_str("/my-bucket/"), bucket("my-bucket"));
 }
 
@@ -41,11 +42,11 @@ fn test_parse_object() {
         parse_location_str("/b/photos/2026/a.jpg"),
         obj("b", "photos/2026/a.jpg")
     );
-    // 末尾 `/` はキーに含めない（フォルダーとして指した形）。
+    // A trailing `/` is not included in the key (the form pointing at it as a folder).
     assert_eq!(parse_location_str("/b/photos/"), obj("b", "photos"));
 }
 
-/// キーに `/` がいくつ含まれても、バケットは**最初のセグメントだけ**。
+/// No matter how many `/` the key contains, the bucket is **only the first segment**.
 #[test]
 fn test_bucket_is_only_the_first_segment() {
     let location = parse_location_str("/b/x/y/z");
@@ -56,15 +57,16 @@ fn test_bucket_is_only_the_first_segment() {
 #[test]
 fn test_listing_prefix() {
     assert_eq!(parse_location_str("/").listing_prefix(), "");
-    // バケット直下はプレフィックス無し。
+    // Directly under a bucket there is no prefix.
     assert_eq!(parse_location_str("/b").listing_prefix(), "");
-    // フォルダーは末尾 `/` 付き（`delimiter=/` と組で「直下だけ」になる）。
+    // A folder has a trailing `/` (paired with `delimiter=/` it becomes "only what is directly
+    // under").
     assert_eq!(parse_location_str("/b/photos").listing_prefix(), "photos/");
     assert_eq!(
         parse_location_str("/b/photos/2026").listing_prefix(),
         "photos/2026/"
     );
-    // 末尾 `/` が二重にならないこと（`photos//` は別のキー空間を指してしまう）。
+    // The trailing `/` must not be doubled (`photos//` would point at a different key space).
     assert_eq!(parse_location_str("/b/photos/").listing_prefix(), "photos/");
 }
 
@@ -88,14 +90,14 @@ fn test_to_fs_path_roundtrip() {
 fn test_key_base_name() {
     assert_eq!(key_base_name("a.txt"), "a.txt");
     assert_eq!(key_base_name("x/y/a.txt"), "a.txt");
-    // フォルダーマーカー（末尾 `/`）でも名前が取れる。
+    // The name can be taken even from a folder marker (trailing `/`).
     assert_eq!(key_base_name("x/y/"), "y");
     assert_eq!(key_base_name(""), "");
 }
 
 #[test]
 fn test_prefix_display_name() {
-    // `CommonPrefixes` は末尾 `/` 付きで返る。
+    // `CommonPrefixes` are returned with a trailing `/`.
     assert_eq!(prefix_display_name("photos/"), "photos");
     assert_eq!(prefix_display_name("photos/2026/"), "2026");
 }
@@ -104,11 +106,12 @@ fn test_prefix_display_name() {
 fn test_join_key() {
     assert_eq!(join_key("", "a.txt"), "a.txt");
     assert_eq!(join_key("photos", "a.txt"), "photos/a.txt");
-    // 親の末尾 `/` があっても二重にしない。
+    // Even if the parent has a trailing `/`, it is not doubled.
     assert_eq!(join_key("photos/", "a.txt"), "photos/a.txt");
 }
 
-/// バケットの作成・削除は理由の分かるエラーで止める（生の API エラーにしない）。
+/// Creating or deleting a bucket is stopped with an error whose reason is clear (not a raw API
+/// error).
 #[test]
 fn test_reject_bucket_level_mentions_buckets() {
     let err = reject_bucket_level("create folder");
@@ -117,8 +120,8 @@ fn test_reject_bucket_level_mentions_buckets() {
     assert!(text.contains("create folder"), "got {text}");
 }
 
-/// キーに含まれる `%` や空白がそのまま保たれること（エンコードは署名・URL 側の責務で、
-/// ここで触ると二重エンコードになる）。
+/// A `%` or a space contained in the key is kept as it is (encoding is the responsibility of the
+/// signature / URL side, and touching it here would cause double encoding).
 #[test]
 fn test_keys_are_not_encoded_here() {
     let location = parse_location_str("/b/100% done/My Doc.txt");

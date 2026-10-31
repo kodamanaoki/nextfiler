@@ -1,29 +1,31 @@
-//! `FileSystem` / [`WritableFileSystem`] の S3 実装（#407）。
+//! The S3 implementation of `FileSystem` / [`WritableFileSystem`] (#407).
 //!
-//! 非同期 reqwest（[`S3Client`]）を [`block_on_async`] で同期契約へ橋渡しする
-//! （WebDAV / クラウド基盤と同じ async→sync 方式）。
+//! It bridges async reqwest ([`S3Client`]) to the synchronous contract with [`block_on_async`]
+//! (the same async→sync approach as WebDAV / the cloud foundation).
 //!
-//! # 階層の見せ方
+//! # How the hierarchy is shown
 //!
-//! S3 のキー空間はフラットなので、`ListObjectsV2` の `delimiter=/` が返す
-//! `CommonPrefixes` をフォルダーとして見せる（詳細は [`path`](super::path) のモジュール
-//! ドキュメント）。ルート（`/`）は**バケット一覧**で、バケットがフォルダーに見える。
+//! The S3 key space is flat, so the `CommonPrefixes` returned by `delimiter=/` of `ListObjectsV2`
+//! are shown as folders (see the module documentation of [`path`](super::path) for details). The
+//! root (`/`) is the **bucket list**, and the buckets look like folders.
 //!
-//! # サーバーサイド copy と、その代償
+//! # Server-side copy and its price
 //!
-//! `CopyObject` があるため同一エンドポイント内のコピーはダウンロード＋アップロードなしに
-//! 完結する。[`supports_native_transfer`](WritableFileSystem::supports_native_transfer) を
-//! `true` にするので、**衝突解決は本 FS の責務**になる（#1153 と同じ責務分担）。
+//! Thanks to `CopyObject`, a copy within the same endpoint completes without a download + upload.
+//! [`supports_native_transfer`](WritableFileSystem::supports_native_transfer) is set to `true`, so
+//! **conflict resolution is the responsibility of this FS** (the same division of responsibility
+//! as #1153).
 //!
-//! ただし WebDAV の `Overwrite: F` に当たる仕組みが S3 には無い——`PutObject` も
-//! `CopyObject` も**無条件に上書きする**。したがって「投げて 412 で気付く」形は取れず、
-//! **転送の前に宛先の存在を確かめる**（1 往復増える）。ここを省くと既存を無確認で壊す。
+//! However, S3 has nothing that corresponds to WebDAV's `Overwrite: F` — both `PutObject` and
+//! `CopyObject` **overwrite unconditionally**. So the form "send it and notice from a 412" is not
+//! available, and **the existence of the destination is checked before the transfer** (one more
+//! round trip). Omitting this would corrupt an existing item without confirmation.
 //!
-//! # 再帰操作
+//! # Recursive operations
 //!
-//! S3 にはフォルダーの再帰コピー・再帰削除が無い。フォルダーが対象のときは
-//! `delimiter` 無しの `ListObjectsV2` で配下のキーを全部集め、1 件ずつ処理する。
-//! 途中でキャンセルを見るのはこのループの中。
+//! S3 has no recursive copy or recursive deletion of folders. When the target is a folder, all the
+//! keys below it are gathered with a `ListObjectsV2` without `delimiter` and processed one by one.
+//! The cancellation is checked inside this loop.
 //!
 //! [`block_on_async`]: crate::infrastructure::async_utils::block_on_async
 
@@ -49,13 +51,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
-/// 「両方残す」で試す候補名の上限（暴走止め。WebDAV と同じ）。
+/// The upper limit of candidate names tried for "keep both" (a runaway stop; the same as WebDAV).
 const KEEP_BOTH_MAX_ATTEMPTS: usize = 100;
 
-/// S3 エンドポイント 1 つ（＋アクセスキー 1 組）を表すファイルシステム。
+/// The file system that represents one S3 endpoint (plus one set of access keys).
 pub struct S3FileSystem {
     client: Arc<S3Client>,
-    /// 表示・エラーメッセージ用のエンドポイント名。
+    /// The endpoint name for display and error messages.
     endpoint_label: String,
 }
 
@@ -71,14 +73,14 @@ impl S3FileSystem {
         &self.client
     }
 
-    /// 単一項目のメタデータ。
+    /// The metadata of a single item.
     ///
-    /// オブジェクトかフォルダーかを **最大 2 往復**で判定する:
+    /// Whether it is an object or a folder is decided in **at most 2 round trips**:
     ///
-    /// 1. `HeadObject` が通ればファイル。
-    /// 2. 通らなければ `prefix={key}/` で 1 件だけ列挙し、何か返ればフォルダー
-    ///    （明示フォルダーのマーカー `key/` もここに現れるので、マーカー用の
-    ///    `HeadObject` を別に投げる必要は無い）。
+    /// 1. If `HeadObject` succeeds, it is a file.
+    /// 2. If not, list just one entry with `prefix={key}/`, and if anything is returned, it is a
+    ///    folder (the marker `key/` of an explicit folder also appears here, so there is no need
+    ///    to send a separate `HeadObject` for the marker).
     fn stat(&self, path: &Path) -> Result<FileItem, AppError> {
         let location = parse_location(path);
         match &location {
@@ -106,10 +108,11 @@ impl S3FileSystem {
                             0,
                         ));
                     }
-                    // オブジェクトとしては無い＝フォルダーかもしれないので続ける。
+                    // It does not exist as an object, but it may be a folder, so continue.
                     Err(AppError::PathNotFound(_)) => {}
-                    // **権限・通信・署名の失敗は潰さない。** ここで握り潰すと呼び出し側の
-                    // `dest_exists` が「無い」と読み、無確認の上書きへ進む。
+                    // **Do not crush a permission, communication or signature failure.** If it
+                    // were swallowed here, the caller's `dest_exists` would read it as "does not
+                    // exist" and go on to an unconfirmed overwrite.
                     Err(e) => return Err(e),
                 }
                 let page = block_on_async(self.client.list_objects_v2(
@@ -130,11 +133,12 @@ impl S3FileSystem {
         }
     }
 
-    /// `prefix` 配下のキーを**再帰的に**すべて集める（フォルダーのコピー・削除用）。
+    /// Gathers all the keys under `prefix` **recursively** (for copying and deleting folders).
     ///
-    /// 明示フォルダーのマーカー（キーがちょうど `prefix` のオブジェクト）も**自然に含まれる**
-    /// ——`prefix` 自身が `prefix` で始まるため。したがって呼び出し側がマーカーを別途
-    /// 消したり作ったりする必要は無い（実測: 別途消すと同じキーへ DELETE が 2 回飛ぶ）。
+    /// The marker of an explicit folder (the object whose key is exactly `prefix`) is **naturally
+    /// included** — because `prefix` itself starts with `prefix`. So the caller does not need to
+    /// delete or create the marker separately (measurement: deleting it separately sends a DELETE
+    /// to the same key twice).
     fn collect_keys(
         &self,
         bucket: &str,
@@ -162,25 +166,28 @@ impl S3FileSystem {
         Ok(keys)
     }
 
-    /// 対象がフォルダーなら配下の全キー、ファイルならそのキー 1 件を `(キー, サイズ)` で返す。
+    /// If the target is a folder, returns all the keys under it; if it is a file, returns that one
+    /// key, as `(key, size)`.
     ///
-    /// 第 2 要素はフォルダーかどうか（宛先キーの組み立て方が変わる）。
+    /// The second element is whether it is a folder (the way the destination key is built
+    /// changes).
     ///
-    /// サイズを一緒に返すのは、コピーで **5 GiB 超は単一 `CopyObject` を使えない**ため
-    /// （[`S3Client::copy_object_sized`] が分岐に使う）。一覧の応答に元から入っている値なので
-    /// 追加の往復は要らない。
+    /// The size is returned together because, for a copy, **a single `CopyObject` cannot be used
+    /// beyond 5 GiB** ([`S3Client::copy_object_sized`] uses it for branching). It is a value that
+    /// is already in the listing response, so no extra round trip is needed.
     ///
-    /// # オブジェクトとプレフィックスは同名で共存できる
+    /// # An object and a prefix can coexist under the same name
     ///
-    /// S3 は `foo` というオブジェクトと `foo/bar.txt` を**同時に持てる**。親を一覧すると
-    /// ファイル `foo` とフォルダー `foo` の両方が出るが、FS 境界のパスはどちらも
-    /// `/バケット/foo` になり区別が付かない。「オブジェクトを優先」で畳むと、**フォルダーを
-    /// 削除・移動したつもりでファイルの方が消える**。
+    /// S3 can hold an object `foo` and `foo/bar.txt` **at the same time**. Listing the parent shows
+    /// both the file `foo` and the folder `foo`, but the FS boundary path is `/bucket/foo` for
+    /// both and they cannot be told apart. If they were collapsed by "prefer the object", **the
+    /// file would be deleted when the user thought they were deleting or moving the folder**.
     ///
-    /// そこで破壊的操作の入口であるここで両方の存在を確かめ、**衝突していたら投げる前に
-    /// 止める**。誤った実体を壊すより、扱えないと言うほうがよい。
-    /// （表示だけの [`Self::stat`] はオブジェクトを優先したままにしてある——読み取りは
-    /// どちらを選んでも実体を壊さないうえ、`get_item` は列挙のたびに走るホットパスなので。）
+    /// So the existence of both is checked here, at the entry point of the destructive operation,
+    /// and **if they collide it stops before sending anything**. It is better to say it cannot be
+    /// handled than to destroy the wrong item. (The display-only [`Self::stat`] is left preferring
+    /// the object — reading does not destroy anything whichever is chosen, and `get_item` is a hot
+    /// path that runs on every enumeration.)
     fn expand_source(
         &self,
         bucket: &str,
@@ -190,24 +197,25 @@ impl S3FileSystem {
         let object = match block_on_async(self.client.head_object(bucket, key))? {
             Ok(meta) => Some(meta),
             Err(AppError::PathNotFound(_)) => None,
-            // 権限・通信・署名の失敗を「無い」に潰さない（`dest_exists` と同じ判断）。
+            // Do not crush a permission, communication or signature failure into "does not exist"
+            // (the same decision as `dest_exists`).
             Err(e) => return Err(e),
         };
         let prefix = format!("{}/", key.trim_end_matches('/'));
         let children = self.collect_keys(bucket, &prefix, cancel)?;
 
         match (object, children.is_empty()) {
-            // オブジェクトだけ ＝ ファイル。
+            // Only the object = a file.
             (Some(meta), true) => Ok((vec![(key.to_string(), meta.size)], false)),
-            // プレフィックスだけ ＝ フォルダー。
+            // Only the prefix = a folder.
             (None, false) => Ok((children, true)),
-            // どちらも無い。
+            // Neither exists.
             (None, true) => Err(AppError::PathNotFound(format!(
                 "{}{}",
                 self.endpoint_label,
                 to_fs_path(bucket, key)
             ))),
-            // **両方ある。** どちらを操作すべきか決められないので手前で止める。
+            // **Both exist.** It cannot decide which one to operate on, so it stops up front.
             (Some(_), false) => Err(AppError::InvalidPath(
                 format!(
                     "{}{} is both an object and a folder prefix in S3; \
@@ -220,19 +228,23 @@ impl S3FileSystem {
         }
     }
 
-    /// 宛先に同名の項目があるか（ファイル・フォルダーのどちらでも真）。
+    /// Whether an item of the same name exists at the destination (true for either a file or a
+    /// folder).
     ///
-    /// **「確認できなかった」を「存在しない」に潰さない。** `is_ok()` で畳むと
-    /// `AccessDenied`・タイムアウト・TLS/署名エラー・XML 解析失敗まで「無い」になり、
-    /// その直後の `CopyObject`（S3 は無条件に上書きする）が**既存の宛先を無確認で壊す**。
-    /// 判定できたときだけ真偽を返し、それ以外は転送を止めるためエラーを伝播する。
+    /// **Do not crush "could not be confirmed" into "does not exist".** If it were collapsed with
+    /// `is_ok()`, even `AccessDenied`, a timeout, a TLS / signature error and an XML parse failure
+    /// would become "does not exist", and the `CopyObject` right after (S3 overwrites
+    /// unconditionally) would **corrupt the existing destination without confirmation**. It
+    /// returns a boolean only when it could decide, and otherwise propagates the error to stop the
+    /// transfer.
     ///
-    /// 判定そのものは `try_exists` と同じ（#2139）。
+    /// The decision itself is the same as `try_exists` (#2139).
     fn dest_exists(&self, bucket: &str, key: &str) -> Result<bool, AppError> {
         self.try_exists(Path::new(&to_fs_path(bucket, key)))
     }
 
-    /// 競合ダイアログへ渡す比較材料（#801 / #1186）。取れなかった側は空のまま渡す。
+    /// The comparison material handed to the conflict dialog (#801 / #1186). A side that could not
+    /// be obtained is handed over empty.
     fn conflict_info(&self, src: &Path, dest: &Path, name: &str) -> ConflictInfo {
         let stat = |p: &Path| self.stat(p).ok();
         let side = |item: Option<&FileItem>| item.map(ConflictSide::of).unwrap_or_default();
@@ -244,10 +256,12 @@ impl S3FileSystem {
         }
     }
 
-    /// 1 項目を転送する（コピー or 移動）。戻り値は「実際に転送したか」（`false` は Skip）。
+    /// Transfers one item (copy or move). The return value is "whether it was actually
+    /// transferred" (`false` is Skip).
     ///
-    /// **S3 には「既存なら失敗する」書き込みが無い**ので、宛先の存在を先に確かめてから
-    /// [`ConflictResolver`] に従う。確認を省くと既存を無確認で上書きしてしまう（#1153）。
+    /// **S3 has no write that "fails if it already exists"**, so it checks the existence of the
+    /// destination first and then follows the [`ConflictResolver`]. Omitting the check would
+    /// overwrite an existing item without confirmation (#1153).
     #[allow(clippy::too_many_arguments)]
     fn transfer_one(
         &self,
@@ -264,19 +278,22 @@ impl S3FileSystem {
         let mut dest_name = name.to_string();
         let src_prefix = format!("{}/", src_key.trim_end_matches('/'));
 
-        // **自分自身・自分の配下への転送を弾く。衝突確認より前で。**
+        // **Reject a transfer onto itself or into its own subtree. Before the conflict check.**
         //
-        // move は「コピーしてから消す」ので、宛先が転送元と同じキーになると
-        // *自分自身をコピーしてから消す* ことになり、実体が消える（#1153 で
-        // フラット ID 系に同型のデータ損失があった）。フォルダーを自分の配下へ移すと、
-        // 先に集めた `keys` の外へ複製が生まれたうえで元が消え、木が壊れる。
+        // A move is "copy, then delete", so if the destination is the same key as the source it
+        // would *copy itself and then delete*, and the object would vanish (#1153 had the same
+        // type of data loss in the flat-id kinds). Moving a folder into its own subtree would
+        // create a copy outside the `keys` gathered earlier and then delete the original, breaking
+        // the tree.
         //
-        // 衝突確認の**前**に置くのが要点。後ろに置くと、宛先がたまたま存在するときに
-        // 「どうせ断る転送」の上書き確認を先にユーザーへ見せてしまう（実測して判明）。
+        // The point is to put it **before** the conflict check. Placed after it, when the
+        // destination happens to exist, the user would first be shown an overwrite confirmation
+        // for "a transfer that will be refused anyway" (found by measurement).
         //
-        // UI 側にも no-op ガード（`domain::drop_target::is_redundant_transfer`）と
-        // 自己/子孫ガードがあるが、それらは入口ごとの防御で、入口が増えるたびに
-        // 取りこぼしが再発する（#1274 の教訓）。実体を壊す側の操作は FS でも止める。
+        // The UI side also has a no-op guard (`domain::drop_target::is_redundant_transfer`) and a
+        // self / descendant guard, but those are per-entry-point defenses, and misses recur every
+        // time an entry point is added (the lesson of #1274). An operation that destroys the actual
+        // item is stopped in the FS as well.
         if src_bucket == dest_bucket {
             if join_key(dest_parent_key, name) == src_key {
                 return Err(AppError::InvalidPath(
@@ -304,7 +321,8 @@ impl S3FileSystem {
                 dest_bucket,
                 &join_key(dest_parent_key, &dest_name),
             ));
-            // 比較材料は尋ねると決まったときだけ集める（「すべて〜」確定後の往復を省く）。
+            // Gather the comparison material only when it is decided that the user will be asked
+            // (skipping the round trips after an "all ..." choice is settled).
             let info = if conflict.needs_conflict_info() {
                 self.conflict_info(&src_path, &dest_path, name)
             } else {
@@ -314,13 +332,13 @@ impl S3FileSystem {
                 ConflictResolution::Skip => return Ok(false),
                 ConflictResolution::Cancel => return Err(AppError::OperationCancelled),
                 ConflictResolution::Overwrite => {
-                    // フォルダー同士の上書きは、既存の中身ごと消すことになり Explorer の
-                    // 「マージして 1 件ずつ尋ねる」と結果が別物になる（#1102 / #1124 と
-                    // 同じ判断）。投げる前に止める。
+                    // Overwriting a folder with a folder would delete the existing contents along
+                    // with it, and the result would differ from Explorer's "merge and ask one by
+                    // one" (the same decision as #1102 / #1124). Stop before sending anything.
                     if is_dir {
                         return Err(AppError::OverwriteUnsupported(dest_name));
                     }
-                    // `CopyObject` は無条件に上書きするので、このまま進めればよい。
+                    // `CopyObject` overwrites unconditionally, so it can simply proceed.
                 }
                 ConflictResolution::KeepBoth => {
                     dest_name = self.pick_free_name(dest_bucket, dest_parent_key, name)?;
@@ -334,7 +352,7 @@ impl S3FileSystem {
                 return Err(AppError::OperationCancelled);
             }
             let dest_key = if is_dir {
-                // 配下の相対キーを宛先フォルダーの下へ移し替える。
+                // Move the relative key below it under the destination folder.
                 let relative = key.strip_prefix(&src_prefix).unwrap_or(key);
                 format!("{dest_key_base}/{relative}")
             } else {
@@ -350,8 +368,9 @@ impl S3FileSystem {
         }
 
         if delete_source {
-            // 移動は「コピーしてから消す」。**先に消すと失敗時に実体を失う**ため順序は固定
-            // （#1153 と同じ判断）。フォルダーマーカーは `keys` に含まれている。
+            // A move is "copy, then delete". **Deleting first would lose the actual item on
+            // failure**, so the order is fixed (the same decision as #1153). The folder marker is
+            // included in `keys`.
             for (key, _) in &keys {
                 block_on_async(self.client.delete_object(src_bucket, key))??;
             }
@@ -359,7 +378,7 @@ impl S3FileSystem {
         Ok(true)
     }
 
-    /// 「両方残す」で使う空き名を探す（`foo.txt` → `foo~1.txt`）。
+    /// Looks for a free name to use for "keep both" (`foo.txt` → `foo~1.txt`).
     fn pick_free_name(
         &self,
         bucket: &str,
@@ -377,7 +396,7 @@ impl S3FileSystem {
         Err(AppError::AlreadyExists(join_key(parent_key, name)))
     }
 
-    /// copy / move の共通ボディ。
+    /// The common body of copy / move.
     #[allow(clippy::too_many_arguments)]
     fn transfer_items(
         &self,
@@ -392,7 +411,7 @@ impl S3FileSystem {
     ) -> Result<Vec<TransferDest>, AppError> {
         let dest_location = parse_location(dest);
         let Some(dest_bucket) = dest_location.bucket() else {
-            // ルート（バケット一覧）へは置けない＝バケット作成になる。
+            // It cannot be placed at the root (the bucket list), as that would be creating a bucket.
             return Err(reject_bucket_level("copy or move into the bucket list"));
         };
         let dest_parent_key = dest_location.key().trim_end_matches('/').to_string();
@@ -407,12 +426,14 @@ impl S3FileSystem {
                 return Err(reject_bucket_level("copy or move the bucket list"));
             };
             if src_key.is_empty() {
-                // バケット丸ごとの転送は宛先にバケット作成が要る（スコープ外）。
+                // Transferring a whole bucket needs a bucket to be created at the destination (out
+                // of scope).
                 return Err(reject_bucket_level("copy or move a whole bucket"));
             }
-            // 宛先で名乗る名前（#1479）。[`Self::transfer_one`] は `name` を**宛先側の名前**
-            // として使う——衝突検出のキー・「両方残す」の別名・自己転送のガードがすべてこれで
-            // 決まる——ので、畳んだ名前はここで差し替えるだけで全部に効く。
+            // The name to be used at the destination (#1479). [`Self::transfer_one`] uses `name` as
+            // **the name on the destination side** — the conflict detection key, the alias for
+            // "keep both" and the self-transfer guard are all decided by it — so swapping in the
+            // folded name here is enough to affect all of them.
             let name =
                 crate::domain::file_system::dest_name_at(dest_names, i, &key_base_name(src_key));
             let transferred = self.transfer_one(
@@ -426,17 +447,18 @@ impl S3FileSystem {
                 cancellation_token,
             )?;
             if transferred {
-                // 実際に送った項目の出所（スキップは入らない。#1387）。
+                // The source of an item that was actually sent (a skip is not included; #1387).
                 sent.push(src.clone());
                 emit_progress(progress_callback, &name, i, total);
             }
         }
-        // 実宛先（「両方残す」の別名）を捕捉して返さない → 非可逆（Undo 対象外）。
+        // The actual destination (the alias for "keep both") is not captured and returned →
+        // irreversible (not an Undo target).
         Ok(Vec::new())
     }
 }
 
-/// フォルダーの [`FileItem`]。
+/// The [`FileItem`] of a folder.
 fn dir_item(name: &str, fs_path: &str) -> FileItem {
     FileItem::new(
         name.to_string(),
@@ -452,7 +474,8 @@ fn is_cancelled(token: Option<&AtomicBool>) -> bool {
     token.map(|t| t.load(Ordering::Relaxed)).unwrap_or(false)
 }
 
-/// 件数ベースの進捗を通知する（S3 の単位操作はバイト進捗を返さないため 0 を入れる）。
+/// Notifies count-based progress (S3's unit operations do not report byte progress, so 0 is put
+/// in).
 fn emit_progress(
     callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
     name: &str,
@@ -471,8 +494,9 @@ fn emit_progress(
     }
 }
 
-/// フォルダー優先＋名前順（大小無視）に整える。S3 の返却順はキーのバイト順で、
-/// フォルダーとファイルが混ざるため、他 FS と揃えてクライアント側で並べ直す。
+/// Arranges folders first, then by name (case-insensitive). S3 returns in the byte order of the
+/// keys, where folders and files are mixed, so it is reordered on the client side to match the
+/// other FSs.
 fn sort_items(items: &mut [FileItem]) {
     items.sort_by(|a, b| {
         b.is_dir()
@@ -481,11 +505,11 @@ fn sort_items(items: &mut [FileItem]) {
     });
 }
 
-// ─── FileSystem トレイト実装 ───────────────────────────────────────────────
+// ─── FileSystem trait implementation ──────────────────────────────────────
 
 impl FileSystem for S3FileSystem {
-    /// エンドポイント identity とアクセスキー ID に `/バケット/キー` を載せる（#2714）。
-    /// `S3SchemeProvider::resolve` が `(host, port, user, secure)` で同じ FS を引く。
+    /// Puts `/bucket/key` on the endpoint identity and the access key ID (#2714).
+    /// `S3SchemeProvider::resolve` looks up the same FS with `(host, port, user, secure)`.
     fn item_location(&self, path: &Path) -> Option<VirtualPath> {
         let endpoint = self.client.endpoint();
         Some(VirtualPath::S3 {
@@ -508,7 +532,7 @@ impl FileSystem for S3FileSystem {
         }
         let location = parse_location(path);
 
-        // ルートはバケット一覧。
+        // The root is the bucket list.
         let Some(bucket) = location.bucket() else {
             let buckets = block_on_async(self.client.list_buckets())??;
             let mut items: Vec<FileItem> = buckets
@@ -551,8 +575,8 @@ impl FileSystem for S3FileSystem {
                 ));
             }
             for object in page.objects {
-                // 明示フォルダーのマーカー（このフォルダー自身）は中身ではないので隠す。
-                // 出すと、フォルダーを開くたびに自分自身が子として並ぶ。
+                // The marker of an explicit folder (this folder itself) is not content, so hide it.
+                // If shown, the folder itself would line up as a child every time it is opened.
                 if object.key == prefix {
                     continue;
                 }
@@ -580,15 +604,16 @@ impl FileSystem for S3FileSystem {
         self.try_exists(path).unwrap_or(false)
     }
 
-    /// `stat` の失敗を「無い」に畳まない（#2139）。404 相当は `PathNotFound` に写っている
-    /// ので、それだけ `Ok(false)`。`AccessDenied`・タイムアウト・署名エラーは `Err` のまま
-    /// 上げる。
+    /// A failure of `stat` is not collapsed into "does not exist" (#2139). A 404-equivalent is
+    /// mapped to `PathNotFound`, so only that becomes `Ok(false)`. `AccessDenied`, a timeout and a
+    /// signature error are raised as `Err` as they are.
     fn try_exists(&self, path: &Path) -> Result<bool, AppError> {
         exists_from_lookup(self.stat(path))
     }
 
-    /// S3 のキーはバイト列として比較され、**大小を区別する**（`A.txt` と `a.txt` は共存できる）。
-    /// 粗く畳むと別物どうしが衝突と読まれ、上書きの後始末が無関係なオブジェクトを消す（#1162）。
+    /// S3 keys are compared as byte sequences and are **case-sensitive** (`A.txt` and `a.txt` can
+    /// coexist). Folding them coarsely would read different items as colliding, and the cleanup
+    /// after an overwrite would delete an unrelated object (#1162).
     fn name_equivalence(&self) -> NameEquivalence {
         NameEquivalence::Exact
     }
@@ -621,37 +646,40 @@ impl FileSystem for S3FileSystem {
         Some(self)
     }
 
-    /// クライアントごと無効化する（#1593）。S3 は接続プールを持たない代わりに
-    /// **アクセスキーをクライアントが保持している**ため、ここを塞がないと、キャッシュから
-    /// 外したあともタブや実行中ジョブが掴んだ `Arc` で操作を続けられてしまう。詳細は
-    /// [`S3Client::retire`]。
+    /// Retires the client as a whole (#1593). S3 has no connection pool, but in exchange **the
+    /// client holds the access key**, so unless this is closed, a tab or a running job could keep
+    /// operating through the `Arc` it holds even after removal from the cache. See
+    /// [`S3Client::retire`] for details.
     fn retire(&self) {
         self.client.retire();
     }
 
-    // `as_web_openable` は実装しない。S3 のオブジェクト URL は既定で非公開のため、
-    // ブラウザーに渡しても 403 になる。署名付き URL（有効期限つき）を出す選択肢はあるが、
-    // 「NextFiler の資格情報で作った一時 URL を外部アプリへ渡す」判断が要るので別 Issue とする。
+    // `as_web_openable` is not implemented. An S3 object URL is private by default, so handing
+    // it to a browser would give a 403. There is the option of issuing a presigned URL (with an
+    // expiry), but it needs the decision "hand a temporary URL made with NextFiler's credentials
+    // to an external app", so it is left to a separate Issue.
 }
 
-// ─── WritableFileSystem トレイト実装 ──────────────────────────────────────
+// ─── WritableFileSystem trait implementation ──────────────────────────────
 
 impl WritableFileSystem for S3FileSystem {
-    /// `parent_path` の直下に `name` のフォルダーを作る。
+    /// Creates a folder `name` directly under `parent_path`.
     ///
-    /// S3 にフォルダーは無いので、`key/` という 0 バイトのマーカーを置く
-    /// （AWS コンソールと同じ慣習）。
+    /// S3 has no folders, so a 0-byte marker named `key/` is put (the same convention as the AWS
+    /// console).
     ///
-    /// **空の名前はここへ来ない**（#1871）。来ると `join_key` が空を吸収してマーカーのキーが
-    /// バケット直下では `/` だけ・キー配下では**親自身のキー**になり、前者は `/` という名前の
-    /// 実体を残し、後者は何も増えないのに成功として報告される。関門は
-    /// [`WritableFileSystem::create_dir`] 側の 1 本。
+    /// **An empty name does not come here** (#1871). If it did, `join_key` would absorb the empty
+    /// name and the marker's key would be just `/` directly under a bucket and **the parent's own
+    /// key** under a key; the former leaves an object named `/`, and the latter reports success
+    /// although nothing is added. The gate is the single one on the
+    /// [`WritableFileSystem::create_dir`] side.
     ///
-    /// ここで弾くのは**親がルート**のときだけ（#1855）。バケットの作成はスコープ外（#407）だが、
-    /// バケット直下へのフォルダー作成は通す——判定を [`create_file`](Self::create_file) と同じ
-    /// `location.bucket()` で行うのはそのため。親自身を見るようになったので、フルパスを受けて
-    /// いたころの `S3Location::Object` 決め打ちのままだと、バケット直下（親が
-    /// [`S3Location::Bucket`]）を誤って弾く。
+    /// What is rejected here is only the case where **the parent is the root** (#1855). Creating a
+    /// bucket is out of scope (#407), but creating a folder directly under a bucket is allowed —
+    /// that is why the check is done with the same `location.bucket()` as
+    /// [`create_file`](Self::create_file). Now that the parent itself is looked at, keeping the
+    /// hard-coded `S3Location::Object` from when the full path was received would wrongly reject a
+    /// location directly under a bucket (where the parent is [`S3Location::Bucket`]).
     fn create_dir_impl(
         &self,
         parent_path: &Path,
@@ -660,7 +688,7 @@ impl WritableFileSystem for S3FileSystem {
     ) -> Result<PathBuf, AppError> {
         let location = parse_location(parent_path);
         let Some(bucket) = location.bucket() else {
-            // ルート直下＝バケット作成。
+            // Directly under the root = creating a bucket.
             return Err(reject_bucket_level("create a folder here"));
         };
         let key = join_key(location.key(), name);
@@ -670,11 +698,12 @@ impl WritableFileSystem for S3FileSystem {
     }
 
     fn supports_native_transfer(&self) -> bool {
-        // CopyObject でサーバーサイドコピーができる（move は copy + delete）。
+        // A server-side copy is possible with CopyObject (a move is copy + delete).
         true
     }
 
-    /// `create_file` は `If-None-Match: *` 付きの PUT なので既存を変えない（#2627）。
+    /// `create_file` is a PUT with `If-None-Match: *`, so it does not change an existing item
+    /// (#2627).
     fn supports_exclusive_create(&self) -> bool {
         true
     }
@@ -694,7 +723,8 @@ impl WritableFileSystem for S3FileSystem {
         Ok(PathBuf::from(to_fs_path(bucket, &key)))
     }
 
-    /// 改名は「同じ親の中への移動」。S3 に改名 API は無いのでコピー＋削除になる。
+    /// A rename is "a move within the same parent". S3 has no rename API, so it becomes copy +
+    /// delete.
     fn rename(&self, target: &Path, new_name: &str, _owner: Option<isize>) -> Result<(), AppError> {
         let location = parse_location(target);
         let (Some(bucket), key) = (location.bucket(), location.key()) else {
@@ -729,22 +759,23 @@ impl WritableFileSystem for S3FileSystem {
                 *size,
             ))??;
         }
-        // フォルダーマーカーは `keys` に含まれている（[`Self::collect_keys`] 参照）。
+        // The folder marker is included in `keys` (see [`Self::collect_keys`]).
         for (source, _) in &keys {
             block_on_async(self.client.delete_object(bucket, source))??;
         }
         Ok(())
     }
 
-    /// S3 にごみ箱の概念は無く、`DeleteObject` は恒久削除（#862）。
+    /// S3 has no concept of a trash, and `DeleteObject` is a permanent deletion (#862).
     ///
-    /// バージョニングを有効にしたバケットでは以前のバージョンが残るが、UI から
-    /// 復元する手段を持たない以上「復元できる」と宣言すべきではない。
+    /// In a bucket with versioning enabled, earlier versions remain, but as long as there is no
+    /// way to restore them from the UI, it should not be declared "restorable".
     fn supports_permanent_delete(&self) -> bool {
         true
     }
 
-    /// プロトコルにごみ箱が無く削除は恒久なので、仮想ごみ箱へ退避できる（#1434）。
+    /// The protocol has no trash and deletion is permanent, so items can be set aside in the
+    /// Virtual Trash (#1434).
     fn supports_virtual_trash(&self, _path: &Path) -> bool {
         true
     }
@@ -757,16 +788,19 @@ impl WritableFileSystem for S3FileSystem {
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&AtomicBool>,
     ) -> Result<Vec<TrashedItem>, AppError> {
-        // ごみ箱が無い → 空 Vec を返し非可逆（Undo 対象外）とする。
+        // There is no trash → return an empty Vec and treat it as irreversible (not an Undo
+        // target).
         self.delete_items_partial(paths, names, owner, progress_callback, cancellation_token)
             .1
             .map(|()| Vec::new())
     }
 
-    /// 失敗しても消せた分の実績を返す（#1764）。1 件ずつ消していくので**途中で落ちても
-    /// そこまでは消えている**——`Err` にすると戻せない削除が履歴から落ち、直後の Undo が
-    /// 一つ前の無関係な操作を取り消す。復元の材料（ごみ箱内パス）は持てないので、
-    /// 返るのは「消えたか」の印だけ。
+    /// Even on failure, returns the results of what could be deleted (#1764). Items are deleted one
+    /// by one, so **even if it fails midway, everything up to that point is already gone** — if
+    /// it were an `Err`, an irreversible deletion would drop out of the history, and the Undo right
+    /// after would cancel an unrelated earlier operation. It cannot hold material for restoration
+    /// (a path inside the trash), so what is returned is only the mark of "whether it was
+    /// deleted".
     fn delete_items_partial(
         &self,
         paths: &[PathBuf],
@@ -775,9 +809,11 @@ impl WritableFileSystem for S3FileSystem {
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&AtomicBool>,
     ) -> (DeleteOutcome, Result<(), AppError>) {
-        // **トップレベルが消え切ったか**と**配下キーだけ消えたか**は別物（#1764）。前者は
-        // 履歴とタグ追従が「この項目に触ってよい」と読む同一性、後者は「何かは失われた」の印。
-        // 兼ねると、フォルダーの配下だけ消えた状態でそのフォルダーのタグまで落ちる。
+        // **Whether the top level was deleted completely** and **whether only the keys below were
+        // deleted** are different things (#1764). The former is the identity that the history and
+        // tag following read as "this item may be touched", and the latter is the mark that
+        // "something was lost". Combining them would drop even the folder's tag in a state where
+        // only what is under the folder was deleted.
         let mut deleted: Vec<PathBuf> = Vec::new();
         let mut destroyed = false;
         let result = (|| -> Result<(), AppError> {
@@ -794,18 +830,19 @@ impl WritableFileSystem for S3FileSystem {
                     return Err(reject_bucket_level("delete a bucket"));
                 }
 
-                // フォルダーなら配下の全キー（マーカーを含む）、ファイルならそのキー 1 件。
+                // For a folder, all the keys below it (marker included); for a file, that one key.
                 let (keys, _is_dir) = self.expand_source(bucket, key, cancellation_token)?;
                 for (target, _) in &keys {
                     if is_cancelled(cancellation_token) {
                         return Err(AppError::OperationCancelled);
                     }
                     block_on_async(self.client.delete_object(bucket, target))??;
-                    // 配下を 1 つでも消したら実体は変わっている（トップレベルが残っていても）。
+                    // Once even one thing below is deleted, the actual item has changed (even if the
+                    // top level remains).
                     destroyed = true;
                 }
                 emit_progress(progress_callback, &key_base_name(key), i, total);
-                // 配下を消し切ったのでこのトップレベル項目は消えた。
+                // Everything below was deleted, so this top-level item is gone.
                 deleted.push(path.clone());
             }
             Ok(())
@@ -815,11 +852,13 @@ impl WritableFileSystem for S3FileSystem {
             result,
         )
     }
-    /// 通常の削除が元から恒久削除なので、[`Self::delete_items_partial`] と同じ（#1764）。
+    /// A normal deletion is a permanent deletion from the start, so this is the same as
+    /// [`Self::delete_items_partial`] (#1764).
     ///
-    /// 既定実装は非 partial 版へ委譲するため**部分実績を落とす**——`Shift+Delete` で途中まで
-    /// 消えたことが履歴に載らず、直後の `Z` が一つ前の無関係な操作を取り消す。恒久削除を
-    /// 宣言できているかの門は既定と同じくここで通す。
+    /// The default implementation delegates to the non-partial version and so **drops the partial
+    /// results** — that part of the items were deleted by `Shift+Delete` would not be put in the
+    /// history, and the `Z` right after would cancel an unrelated earlier operation. The gate on
+    /// whether permanent deletion is declared is passed here, the same as in the default.
     fn delete_items_permanently_partial(
         &self,
         paths: &[PathBuf],
@@ -837,12 +876,12 @@ impl WritableFileSystem for S3FileSystem {
         self.delete_items_partial(paths, names, owner, progress_callback, cancellation_token)
     }
 
-    /// 空のディレクトリを 1 つ消す（#2029）。
+    /// Removes one empty directory (#2029).
     ///
-    /// S3 にディレクトリは無く、フォルダーはマーカーキー（`key/` の 0 バイト）+
-    /// `CommonPrefixes` で表現される。マーカーの `DeleteObject` は子に一切触れないので、
-    /// 確認と削除の間に競争が入っても失うものは無い——契約の「空でなければ失敗する」は
-    /// 確認の 1 往復（配下の列挙）で満たす。
+    /// S3 has no directories, and a folder is expressed by the marker key (the 0 bytes of
+    /// `key/`) + `CommonPrefixes`. The `DeleteObject` of the marker touches no children at all, so nothing
+    /// is lost even if a race gets in between the check and the deletion — the contract's "fails
+    /// if not empty" is satisfied by the one round trip of checking (listing what is below).
     fn remove_empty_dir(
         &self,
         path: &Path,
@@ -899,7 +938,8 @@ impl WritableFileSystem for S3FileSystem {
         cancellation_token: Option<&AtomicBool>,
         _collect_verify_pairs: bool,
     ) -> (NativeCopyOutcome, Result<(), AppError>) {
-        // 既定実装と同じ組み立てに、実際に送った項目の控えを足す（#1387）。
+        // The same assembly as the default implementation, plus a note of the items that were
+        // actually sent (#1387).
         let mut sent = Vec::new();
         let (dests, result) = split_transfer_result(self.transfer_items(
             srcs,
@@ -977,8 +1017,9 @@ impl WritableFileSystem for S3FileSystem {
             Err(e) => return (None, Err(e)),
         };
         let src_prefix = format!("{}/", src_key.trim_end_matches('/'));
-        // 1 件でも運べていれば、その後の中止・失敗でも宛先キーを部分生成物として返す
-        // （#2066 PR#2067 レビュー P1。合成キーでなく実際に運んだ宛先）。
+        // If even one item was carried over, the destination key is returned as a partial product
+        // even on a later cancel or failure (#2066 PR#2067 review P1; the destination that was
+        // actually carried to, not a synthesized key).
         let mut any_copied = false;
         for (key, size) in &keys {
             if is_cancelled(cancellation_token) {
@@ -1021,7 +1062,7 @@ impl WritableFileSystem for S3FileSystem {
         )
     }
 
-    /// S3 は `Last-Modified` を書き込めない（オブジェクトを置いた時刻がそのまま入る）。
+    /// S3 cannot write `Last-Modified` (the time the object was put goes in as it is).
     fn timestamp_change_support(&self) -> TimestampSupport {
         TimestampSupport::None
     }
@@ -1045,7 +1086,7 @@ impl WritableFileSystem for S3FileSystem {
     }
 
     fn set_attributes(&self, _path: &Path, _attributes: u32) -> Result<(), AppError> {
-        // S3 は Windows の属性ビットを持たない → 無視（WebDAV と同じ）。
+        // S3 has no Windows attribute bits → ignore (the same as WebDAV).
         Ok(())
     }
 

@@ -18,15 +18,15 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-// ─── 共通ヘルパー ─────────────────────────────────────────────────────────────
+// ─── Common helpers ─────────────────────────────────────────────────────────────
 
-/// provider レベルテスト用の HTTP クライアント。
+/// The HTTP client for provider-level tests.
 fn client() -> reqwest::Client {
     crate::infrastructure::http_client::new_client()
 }
 
-/// provider レベルテスト用の `CloudHttp` を借用で組み立てるためのマクロ。
-/// `token` はダミー（`AuthService` を要さず、モックサーバーはトークンを検証しない）。
+/// A macro for assembling, by borrow, the `CloudHttp` for provider-level tests.
+/// `token` is a dummy (it needs no `AuthService`, and the mock server does not verify the token).
 macro_rules! http {
     ($client:expr, $url:expr) => {
         CloudHttp {
@@ -37,20 +37,21 @@ macro_rules! http {
     };
 }
 
-/// FS レベルテスト（`resolve_existing` / `resolve_virtual_path` / 衝突解決）用に、
-/// モックサーバー URL を注入した [`BoxFileSystem`] を作る。
+/// For FS-level tests (`resolve_existing` / `resolve_virtual_path` / conflict resolution), creates
+/// a [`BoxFileSystem`] with the mock server URL injected.
 fn create_test_fs(url: &str) -> BoxFileSystem {
     let auth_service = auth_service_with_token("dummy_token", ServiceType::Box);
     BoxFileSystem::new(auth_service).with_base_url(url)
 }
 
-// ─── 共通契約（Google Drive と同型）────────────────────────────────────────────
+// ─── Common contract (the same type as Google Drive) ────────────────────────────────────────────
 
-/// Box を [`rest_cloud_test_support`] の契約ハーネスに掛けるためのケース記述。
+/// The case description for hooking Box into the contract harness of
+/// [`rest_cloud_test_support`].
 ///
-/// `extract_file_id` の正規化・一覧のマッピング・ページング・`create_file` の id 払い出し・
-/// `copy_one` は Google Drive と同型なので、検証はハーネス側にあり、ここには Box の
-/// URL と JSON の綴りだけを置く。
+/// The normalization of `extract_file_id`, the listing mapping, paging, the id issuance of
+/// `create_file` and `copy_one` are the same type as Google Drive, so the verification lives on
+/// the harness side, and only Box's URL and JSON spellings are placed here.
 fn contract_case() -> RestCloudProviderCase {
     RestCloudProviderCase {
         label: "Box",
@@ -60,14 +61,15 @@ fn contract_case() -> RestCloudProviderCase {
         root_id: "0",
         write_parent_id: "0",
         list: ListPageFixture {
-            // `created_at`（#1748）と `content_modified_at`（#1847）を要求していることまで
-            // URL で縛る。`content_modified_at` は `modified_at` を部分文字列に含むので、
-            // 綴りの長いほうを名指しする。
+            // Pin by the URL even that `created_at` (#1748) and `content_modified_at` (#1847) are
+            // requested. `content_modified_at` contains `modified_at` as a substring, so name the
+            // longer spelling.
             url_pattern: r"^/folders/0/items\?fields=[^&]*content_modified_at[^&]*created_at",
-            // **`modified_at` と `content_modified_at` に別の時刻を入れること**（#1847）。
-            // 同値だと読み側が `modified_at` を採ったままでも値が一致して緑になり、
-            // フィールドの取り違えを検出できない（#1835 で同じ穴を踏んでいる）。
-            // `modified_at` 側は「実装が読んではいけない値」＝囮。
+            // **Put different times in `modified_at` and `content_modified_at`** (#1847).
+            // With the same value, even if the reading side kept adopting `modified_at` the values
+            // would match and it would be green, and a mix-up of the fields could not be detected
+            // (the same hole was stepped into in #1835). The `modified_at` side is "a value the
+            // implementation must not read" = a decoy.
             body: r#"{
                 "total_count": 2,
                 "offset": 0,
@@ -77,13 +79,14 @@ fn contract_case() -> RestCloudProviderCase {
                     {"type":"file","id":"22","name":"memo.txt","size":42,"modified_at":"2025-05-06T07:08:09-08:00","content_modified_at":"2024-01-02T03:04:05-08:00","created_at":"2023-11-05T01:02:03-08:00"}
                 ]
             }"#,
-            // 2024-01-02T03:04:05-08:00 = 2024-01-02T11:04:05Z（`content_modified_at` 側）
+            // 2024-01-02T03:04:05-08:00 = 2024-01-02T11:04:05Z (the `content_modified_at` side)
             file_modified_epoch: 1_704_193_445,
-            // 2023-11-05T01:02:03-08:00 = 2023-11-05T09:02:03Z（更新日時とは別の時刻）
+            // 2023-11-05T01:02:03-08:00 = 2023-11-05T09:02:03Z (a time distinct from the modified
+            // time)
             file_created_epoch: 1_699_174_923,
         },
         pagination: PaginationFixture {
-            // total_count がページ件数を超える間、offset を進めて取りに行く。
+            // While total_count exceeds the page count, advance the offset and go fetch.
             page1_pattern: r"^/folders/0/items.*offset=0",
             page1_body: r#"{"total_count":2,"offset":0,"limit":1,"entries":[{"type":"file","id":"1","name":"a"}]}"#,
             page2_pattern: r"^/folders/0/items.*offset=1",
@@ -112,9 +115,10 @@ async fn box_satisfies_the_rest_cloud_provider_api_contract() {
     rest_cloud_test_support::assert_api_contract::<BoxProvider>(&contract_case()).await;
 }
 
-// ─── 読み取り（provider レベル）─────────────────────────────────────────────────
+// ─── Reading (provider level) ─────────────────────────────────────────────────
 
-/// まだ全件取得していない場合、`list_page` は次の offset を継続カーソルとして返す。
+/// If not all items have been fetched yet, `list_page` returns the next offset as the continuation
+/// cursor.
 #[tokio::test]
 async fn test_list_page_returns_next_offset() {
     let mut server = Server::new_async().await;
@@ -137,11 +141,11 @@ async fn test_list_page_returns_next_offset() {
 
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].name, "a");
-    // まだ 1/2 件のため、次ページの offset=1 を返す
+    // Only 1 of 2 items so far, so it returns offset=1 of the next page
     assert_eq!(next, Some("1".to_string()));
 }
 
-/// `get_metadata` はまず `/folders/{id}` を引く（フォルダーの場合）。
+/// `get_metadata` first looks up `/folders/{id}` (in the case of a folder).
 #[tokio::test]
 async fn test_get_metadata_folder() {
     let mut server = Server::new_async().await;
@@ -163,7 +167,7 @@ async fn test_get_metadata_folder() {
     assert_eq!(item.file_type, FileType::Directory);
 }
 
-/// `/folders/{id}` が 404 のときは `/files/{id}` にフォールバックして取得する。
+/// When `/folders/{id}` is 404, it falls back to `/files/{id}` and fetches.
 #[tokio::test]
 async fn test_get_metadata_file_fallback() {
     let mut server = Server::new_async().await;
@@ -191,11 +195,11 @@ async fn test_get_metadata_file_fallback() {
     assert_eq!(item.file_type, FileType::File);
 }
 
-/// `open_read` は `box://{id}` を裸 id に正規化して `/files/{id}/content` をダウンロードする。
+/// `open_read` normalizes `box://{id}` to a bare id and downloads `/files/{id}/content`.
 ///
-/// **成功経路では種別を確かめに行かない**（#1864）。`/web_links/*` に `expect(0)` を張って
-/// 往復ゼロを契約として固定する——ここを緩めると、普通のファイルのコピー・D&D・ハッシュが
-/// 全部 1 往復重くなる。
+/// **The success route does not go check the kind** (#1864). `expect(0)` is set on `/web_links/*`
+/// to pin zero round trips as a contract — if this is loosened, copy, D&D and hashing of an
+/// ordinary file all become one round trip heavier.
 #[test]
 fn test_open_read_strips_box_scheme() {
     use std::io::Read;
@@ -228,11 +232,11 @@ fn test_open_read_strips_box_scheme() {
     no_kind_probe.assert();
 }
 
-/// `web_link`（Box のブックマーク）の `open_read` は `Unsupported` になる（#1864）。
+/// `open_read` of a `web_link` (a Box bookmark) is `Unsupported` (#1864).
 ///
-/// ブックマークに本体バイトは無く `/files/{id}/content` は 404 になる。以前はその 404 が
-/// **最初の `read()` まで表面化しなかった**ため、`cross_fs_copy_items` は先に `open_write` を
-/// 済ませ、宛先に 0 バイトの器を残したうえで Box の生 JSON をモーダルに出していた。
+/// A bookmark has no body bytes, and `/files/{id}/content` gives a 404. That 404 used to **not
+/// surface until the first `read()`**, so `cross_fs_copy_items` finished `open_write` first, left a
+/// 0-byte container at the destination, and then showed Box's raw JSON in a modal.
 #[test]
 fn test_open_read_web_link_is_unsupported() {
     let mut server = Server::new();
@@ -254,21 +258,21 @@ fn test_open_read_web_link_is_unsupported() {
     let err = provider
         .open_read(&http!(client, url), Path::new("box://77"))
         .err()
-        .expect("web_link は読めないので Err になるはず");
+        .expect("a web_link cannot be read, so it should be an Err");
 
     assert!(
         matches!(err, AppError::Unsupported),
-        "web_link は Unsupported へ落ちるはずが {err:?}"
+        "a web_link should fall to Unsupported, but got {err:?}"
     );
     content.assert();
     kind_probe.assert();
 }
 
-/// 存在しない id は **`Unsupported` にしない**（#1864）。
+/// An id that does not exist is **not made `Unsupported`** (#1864).
 ///
-/// 種別の確認は「在るが files ではない id」を見分けるためのもので、`/web_links/{id}` も
-/// 404 なら元のエラーをそのまま返す。ここを畳むと、消えた項目や壊れたパスまで
-/// 「非対応」と言い切ってしまう。
+/// The kind check exists to tell apart "an id that exists but is not a file", and if
+/// `/web_links/{id}` is also 404 the original error is returned as is. If this were folded, even a
+/// vanished item or a broken path would be flatly declared "not supported".
 #[test]
 fn test_open_read_missing_id_keeps_original_error() {
     let mut server = Server::new();
@@ -290,17 +294,17 @@ fn test_open_read_missing_id_keeps_original_error() {
     let err = provider
         .open_read(&http!(client, url), Path::new("box://99"))
         .err()
-        .expect("存在しない id も Err になるはず");
+        .expect("an id that does not exist should also be an Err");
 
     assert!(
         matches!(err, AppError::BoxError(_)),
-        "元のエラーが残るはずが {err:?}"
+        "the original error should remain, but got {err:?}"
     );
     kind_probe.assert();
 }
 
-/// 単一セグメントの Box パスに対し、`path_collection` から**ルートまでの祖先チェーン**を
-/// 補完する（#1778）。深さに依らず往復は 1 回。
+/// For a single-segment Box path, completes the **ancestor chain up to the root** from
+/// `path_collection` (#1778). One round trip regardless of depth.
 #[test]
 fn test_resolve_virtual_path_fills_parent_chain() {
     let mut server = Server::new();
@@ -324,7 +328,8 @@ fn test_resolve_virtual_path_fills_parent_chain() {
             assert_eq!(
                 segments,
                 vec![
-                    // ルート(0) の綴りは Box の `All Files` ではなくアプリ側の `Box` へ揃える。
+                    // The spelling of the root (0) is matched to the app-side `Box`, not Box's
+                    // `All Files`.
                     ("0".to_string(), "Box".to_string()),
                     ("7".to_string(), "work".to_string()),
                     ("11".to_string(), "docs".to_string()),
@@ -333,16 +338,16 @@ fn test_resolve_virtual_path_fills_parent_chain() {
         }
         other => panic!("expected Box variant, got {other:?}"),
     }
-    // 段の数だけ引き直さない——`path_collection` が 1 応答で全段返す。
+    // Do not look up again once per level — `path_collection` returns all levels in one response.
     m.assert();
 }
 
-/// **ファイル**でも祖先チェーンが埋まる（#1778）。
+/// The ancestor chain is filled in for a **file** too (#1778).
 ///
-/// 以前は `/folders/{id}` を決め打ちで叩いていたため、ファイルでは 404 になって素通ししていた。
-/// タグの付与キー（`box://{id}`）が指すのは主にファイルなので、そこが埋まらないと「場所」列は
-/// 空欄のままだった。`/folders` → 404 → `/files` のフォールバックへ寄せたことを、
-/// **404 を返すフォルダー用モックと対で**確かめる。
+/// It used to hit `/folders/{id}` hard-coded, so a file got a 404 and was passed through
+/// untouched. What the tag attachment key (`box://{id}`) points at is mainly files, so unless that
+/// is filled in the "Location" column stayed blank. That it was moved to the `/folders` → 404 →
+/// `/files` fallback is confirmed **paired with a mock for folders that returns 404**.
 #[test]
 fn test_resolve_virtual_path_fills_chain_for_a_file() {
     let mut server = Server::new();
@@ -384,10 +389,12 @@ fn test_resolve_virtual_path_fills_chain_for_a_file() {
     file.assert();
 }
 
-/// `path_collection` が返らない応答では**入力のまま**返す（#1778）。
+/// For a response in which `path_collection` is not returned, the input is returned **as is**
+/// (#1778).
 ///
-/// 部分的な絶対所在は「途中から始まるパス」になり、しかも自己整合するので受け取り側の照合
-/// （`item_location_of`）では気付けない。揃わないなら空欄へ倒すのが正しい。
+/// A partial absolute location becomes a "path that starts midway", and since it is
+/// self-consistent the matching on the receiving side (`item_location_of`) cannot notice. If it
+/// is not complete, falling back to blank is correct.
 #[test]
 fn test_resolve_virtual_path_keeps_input_without_path_collection() {
     let mut server = Server::new();
@@ -410,13 +417,16 @@ fn test_resolve_virtual_path_keeps_input_without_path_collection() {
     }
 }
 
-/// `path_collection` が**在っても**、頭がアカウントのルートでなければ入力のまま返す（#1821）。
+/// **Even if** `path_collection` **exists**, the input is returned as is unless the head is the
+/// account root (#1821).
 ///
-/// Box の構造上の擬似ルートは `0` だけではない——**ごみ箱は id `1`** で、その頭の名前は
-/// アカウントのロケール依存（実測 `ごみ箱` / 英語アカウントでは `Trash`）。`path_collection`
-/// が在ることを「ルートまで揃っている」と読むと、`ごみ箱\…` から始まる所在がそのまま
-/// `VirtualPath` になる。しかも `ごみ箱` は `is_plain_child_name` を満たす普通の名前なので、
-/// 下流の検査でも受け取り側の照合（`item_location_of`。同じ材料から表示を導く）でも気付けない。
+/// Box's structural pseudo roots are not only `0` — **the trash is id `1`**, and the name at its
+/// head depends on the account's locale (in a measurement `ごみ箱`; for an English account
+/// `Trash`). If the existence of `path_collection` is read as "complete up to the root", a
+/// location that starts with `ごみ箱\…` becomes a `VirtualPath` as is. Moreover `ごみ箱` is an
+/// ordinary name that satisfies `is_plain_child_name`, so neither the downstream checks nor the
+/// matching on the receiving side (`item_location_of`, which derives the display from the same
+/// material) can notice.
 #[test]
 fn test_resolve_virtual_path_keeps_input_when_chain_starts_in_the_trash() {
     let mut server = Server::new();
@@ -439,16 +449,16 @@ fn test_resolve_virtual_path_keeps_input_when_chain_starts_in_the_trash() {
             assert_eq!(
                 segments,
                 vec![("33".to_string(), String::new())],
-                "ごみ箱を頭に持つチェーンからは所在を組まない"
+                "no location is built from a chain that has the trash at its head"
             );
         }
         other => panic!("expected Box variant, got {other:?}"),
     }
 }
 
-// ─── 書き込み（provider レベル）─────────────────────────────────────────────────
+// ─── Writing (provider level) ─────────────────────────────────────────────────
 
-/// `create_dir` は `POST /folders` で作成し、新しい実 id を返す。
+/// `create_dir` creates with `POST /folders` and returns the new actual id.
 #[tokio::test]
 async fn test_create_dir_returns_id() {
     let mut server = Server::new_async().await;
@@ -469,12 +479,13 @@ async fn test_create_dir_returns_id() {
     assert_eq!(id, PathBuf::from("99"));
 }
 
-/// **名前はそのまま送り、弾くのはサーバーに任せる**（#1855）。
+/// **The name is sent as is, and rejecting is left to the server** (#1855).
 ///
-/// Box は項目名に `/` `\` を許さないので Google Drive のような実害は無いが、以前の
-/// 「連結した綴りを `Path::file_name()` / `Path::parent()` で割り戻す」形だと、その名前は
-/// 400 で拒まれる代わりに**黙って別の親（`0/a` という実在しない id）を指していた**。
-/// 名前と親 id が要求のとおりであることをここで固定する。
+/// Box does not allow `/` `\` in an item name, so there is no actual harm like Google Drive's, but
+/// with the earlier form that "splits the joined spelling back with `Path::file_name()` /
+/// `Path::parent()`", instead of that name being rejected with a 400 it **silently pointed at a
+/// different parent (a nonexistent id `0/a`)**. That the name and the parent id are as requested
+/// is pinned here.
 #[tokio::test]
 async fn create_dir_sends_the_name_verbatim_and_keeps_the_parent_id() {
     let mut server = Server::new_async().await;
@@ -496,15 +507,17 @@ async fn create_dir_sends_the_name_verbatim_and_keeps_the_parent_id() {
     let id = provider
         .create_dir(&http!(client, url), Path::new("box://PARENT_ID"), "a/b")
         .await
-        .expect("要求はサーバーへ届くこと（拒むかはサーバーが決める）");
+        .expect("the request should reach the server (the server decides whether to reject)");
     assert_eq!(id, PathBuf::from("99"));
     m.assert_async().await;
 }
 
-/// 名前が空なら往復せずに弾く（作る先の無い要求を Box へ投げない、#1855）。
+/// An empty name is rejected without a round trip (a request with nothing to create is not thrown
+/// at Box, #1855).
 ///
-/// FS 層にも関門があるが（#1871）、**`copy_tree` は器を作るのにこの `create_dir` を直に
-/// 呼ぶ**のでそこには届かない。守っている窓が違うので、ガードもテストも別に要る。
+/// The FS layer also has a gate (#1871), but **`copy_tree` calls this `create_dir` directly to
+/// create a container**, so the gate does not reach there. They guard different windows, so both
+/// the guard and the test are needed separately.
 #[tokio::test]
 async fn create_dir_rejects_an_empty_name_without_a_round_trip() {
     let mut server = Server::new_async().await;
@@ -520,16 +533,16 @@ async fn create_dir_rejects_an_empty_name_without_a_round_trip() {
     let err = provider
         .create_dir(&http!(client, url), Path::new("box://PARENT_ID"), "")
         .await
-        .expect_err("名前が無ければ失敗すること");
+        .expect_err("it should fail without a name");
     assert!(
         matches!(err, AppError::InvalidPath(_)),
-        "InvalidPath で返ること: {err:?}"
+        "should be returned as InvalidPath: {err:?}"
     );
     never.assert_async().await;
 }
 
-/// `resolve_existing`（WritableFileSystem 経由）は親フォルダーを列挙し、名前一致した
-/// アイテムの実 id を返す。
+/// `resolve_existing` (via WritableFileSystem) enumerates the parent folder and returns the actual
+/// id of the item whose name matches.
 #[test]
 fn test_resolve_existing_matches_name() {
     let mut server = Server::new();
@@ -557,7 +570,7 @@ fn test_resolve_existing_matches_name() {
     assert_eq!(missing, None);
 }
 
-/// `rename` はファイルとして `PUT /files/{id}` を実行する。
+/// `rename` executes `PUT /files/{id}` as a file.
 #[tokio::test]
 async fn test_rename_file() {
     let mut server = Server::new_async().await;
@@ -582,7 +595,7 @@ async fn test_rename_file() {
         .expect("rename should succeed for file");
 }
 
-/// ファイルとして 404 のときは `PUT /folders/{id}` にフォールバックしてリネームする。
+/// When it is 404 as a file, it falls back to `PUT /folders/{id}` and renames.
 #[tokio::test]
 async fn test_rename_folder_fallback() {
     let mut server = Server::new_async().await;
@@ -608,7 +621,7 @@ async fn test_rename_folder_fallback() {
         .expect("rename should fall back to /folders");
 }
 
-/// `delete_one` はファイルを `DELETE /files/{id}` で削除する。
+/// `delete_one` deletes a file with `DELETE /files/{id}`.
 #[tokio::test]
 async fn test_delete_one_file() {
     let mut server = Server::new_async().await;
@@ -627,7 +640,7 @@ async fn test_delete_one_file() {
         .expect("delete_one should succeed for file");
 }
 
-/// ファイルとして 404 のときはフォルダーとして `DELETE /folders/{id}?recursive=true` する。
+/// When it is 404 as a file, it does `DELETE /folders/{id}?recursive=true` as a folder.
 #[tokio::test]
 async fn test_delete_one_folder_recursive() {
     let mut server = Server::new_async().await;
@@ -654,8 +667,8 @@ async fn test_delete_one_folder_recursive() {
         .expect("delete_one should fall back to recursive folder delete");
 }
 
-/// `remove_empty_dir`（#2029）は `recursive=true` を付けない `DELETE /folders/{id}` を送る。
-/// 配下ごと消してしまう `?recursive=true` の DELETE は一度も送らないこと。
+/// `remove_empty_dir` (#2029) sends a `DELETE /folders/{id}` without `recursive=true`.
+/// It must never send the `?recursive=true` DELETE, which would delete everything under it.
 #[tokio::test]
 async fn remove_empty_dir_sends_a_non_recursive_folder_delete() {
     let mut server = Server::new_async().await;
@@ -676,12 +689,12 @@ async fn remove_empty_dir_sends_a_non_recursive_folder_delete() {
     let outcome = provider
         .remove_empty_dir(&http!(client, url), Path::new("box://55"))
         .await
-        .expect("空のフォルダーは消せること");
+        .expect("an empty folder should be removable");
     assert_eq!(outcome, EmptyDirRemoval::Removed);
     never_recursive.assert_async().await;
 }
 
-/// Box が 409 `folder_not_empty` を返したら `Err`（空でないフォルダーを消せてはならない）。
+/// When Box returns a 409 `folder_not_empty`, `Err` (a non-empty folder must not be removable).
 #[tokio::test]
 async fn remove_empty_dir_fails_when_box_reports_folder_not_empty() {
     let mut server = Server::new_async().await;
@@ -698,10 +711,10 @@ async fn remove_empty_dir_fails_when_box_reports_folder_not_empty() {
     let result = provider
         .remove_empty_dir(&http!(client, url), Path::new("box://56"))
         .await;
-    assert!(result.is_err(), "空でないフォルダーを消せてはならない");
+    assert!(result.is_err(), "a non-empty folder must not be removable");
 }
 
-/// `move_one` は親 id を付け替える（`PUT /files/{id}` に `parent.id`）。
+/// `move_one` swaps the parent id (`parent.id` on `PUT /files/{id}`).
 #[tokio::test]
 async fn test_move_one_file() {
     let mut server = Server::new_async().await;
@@ -727,17 +740,18 @@ async fn test_move_one_file() {
         .expect("move_one should succeed");
 }
 
-/// `open_write`（simple モード）は flush 時に新バージョンを `POST /files/{id}/content` する。
+/// `open_write` (simple mode) does `POST /files/{id}/content` of the new version on flush.
 ///
-/// flush は `block_on_async` でブロッキング実行するため、current-thread ランタイム上で
-/// 直接呼ぶとドライバを塞いでデッドロックする。本番同様に `spawn_blocking`（＝ランタイム
-/// スレッド外）から実行する。
+/// flush runs blockingly with `block_on_async`, so calling it directly on a current-thread runtime
+/// would block the driver and deadlock. As in production, run it from `spawn_blocking` (= outside
+/// the runtime thread).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_open_write_simple_new_version() {
     let mut server = Server::new_async().await;
     let m = server
         .mock("POST", "/files/F2/content")
-        // Box は upload version でも `attributes` パートを必須とする。欠落の回帰を捕捉する。
+        // Box requires the `attributes` part for an upload version too. This catches a regression
+        // where it goes missing.
         .match_body(Matcher::Regex(r#"name="attributes""#.to_string()))
         .with_status(200)
         .with_body(
@@ -768,14 +782,14 @@ async fn test_open_write_simple_new_version() {
     m.assert_async().await;
 }
 
-/// `open_write`（chunked モード）はセッション開始 → パート PUT → commit の順に送る。
+/// `open_write` (chunked mode) sends in the order session start → part PUT → commit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_open_write_chunked_session_commit() {
     let mut server = Server::new_async().await;
     let base = server.url();
-    // セッション作成（part_size を小さくしてパート分割を発生させる）。
-    // パート PUT / commit の URL はレスポンスの session_endpoints を使うため、
-    // モックサーバーの実 URL を返す（自前 URL 構築には依存しない）。
+    // Session creation (make part_size small so that the part splitting occurs).
+    // The part PUT / commit URLs use the session_endpoints of the response, so return the actual
+    // URL of the mock server (it does not depend on building the URL ourselves).
     let _sess = server
         .mock(
             "POST",
@@ -787,7 +801,7 @@ async fn test_open_write_chunked_session_commit() {
         ))
         .create_async()
         .await;
-    // 各パート PUT（複数回呼ばれる）
+    // Each part PUT (called multiple times)
     let _part = server
         .mock(
             "PUT",
@@ -813,7 +827,8 @@ async fn test_open_write_chunked_session_commit() {
     tokio::task::spawn_blocking(move || {
         let client = client();
         let provider = BoxProvider::create();
-        // size_hint を閾値超に設定して chunked 経路を選ばせる（実バイトは少なくてよい）。
+        // Set size_hint above the threshold to make it choose the chunked route (the actual bytes
+        // can be few).
         let mut writer = provider
             .open_write(
                 &http!(client, url),
@@ -832,22 +847,23 @@ async fn test_open_write_chunked_session_commit() {
     commit.assert_async().await;
 }
 
-/// Box の `DELETE /files|folders/{id}` は trash 行きのため、恒久削除は宣言しない（#862）。
+/// Box's `DELETE /files|folders/{id}` sends to the trash, so permanent deletion is not declared
+/// (#862).
 #[test]
 fn test_does_not_declare_permanent_delete() {
     assert!(!BoxProvider::create().deletes_permanently());
 }
 
-/// Box の `DELETE` はごみ箱行きで、`POST /{kind}/{id}` が id 不変で戻す（実測 2026-10-21）ので、
-/// 復元可能なごみ箱送りを宣言する（#2713）。
+/// Box's `DELETE` sends to the trash, and `POST /{kind}/{id}` restores it with the id unchanged
+/// (measurement 2026-10-21), so "sent to the trash restorably" is declared (#2713).
 #[test]
 fn test_declares_restorable_trash() {
     assert!(BoxProvider::create().trashes_restorably());
 }
 
-// ─── ごみ箱からの復元（#2713）────────────────────────────────────────────────
+// ─── Restoring from the trash (#2713) ────────────────────────────────────────────────
 
-/// `untrash_one` を `box://{id}` に対して呼ぶ。
+/// Calls `untrash_one` on `box://{id}`.
 async fn untrash(url: &str, id: &str) -> Result<(), AppError> {
     let client = client();
     let provider = BoxProvider::create();
@@ -871,7 +887,7 @@ async fn untrash_restores_file() {
     m.assert_async().await;
 }
 
-/// 落ちる条件: 404 で即 gone にする実装。
+/// Fails when: an implementation that makes it gone immediately on a 404.
 #[tokio::test]
 async fn untrash_falls_through_to_folder_kind() {
     let mut server = Server::new_async().await;
@@ -905,8 +921,9 @@ async fn untrash_all_kinds_404_is_path_not_found() {
     assert!(matches!(err, AppError::PathNotFound(_)), "{err:?}");
 }
 
-/// 落ちる条件: `BoxError` のまま返す実装、`PathNotFound` にする実装（Undo 記録から捨てられ、
-/// 戻せる項目を失う）。
+/// Fails when: an implementation that returns `BoxError` as is, or one that makes it
+/// `PathNotFound` (it would be discarded from the Undo record, and an item that could be restored
+/// is lost).
 #[tokio::test]
 async fn untrash_name_in_use_is_already_exists_with_name() {
     let mut server = Server::new_async().await;
@@ -969,7 +986,8 @@ async fn untrash_forbidden_and_not_active_is_error() {
     assert!(matches!(err, AppError::BoxError(_)), "{err:?}");
 }
 
-/// FS 経由の通常削除は DELETE（ごみ箱行き）で、`trash == src` の材料を返す。
+/// An ordinary deletion via the FS is a DELETE (sent to the trash), and returns material with
+/// `trash == src`.
 #[test]
 fn delete_items_returns_trash_keys_for_box() {
     let mut server = Server::new();
@@ -992,7 +1010,8 @@ fn delete_items_returns_trash_keys_for_box() {
     );
 }
 
-/// 409 の 1 件は `restored` にも `gone` にも入らず（Undo 記録に残る）、もう 1 件は戻る。
+/// The one item with a 409 goes into neither `restored` nor `gone` (it stays in the Undo record),
+/// and the other item is restored.
 #[test]
 fn restore_trashed_keeps_name_conflict_out_of_restored_and_gone() {
     let mut server = Server::new();
@@ -1023,17 +1042,19 @@ fn restore_trashed_keeps_name_conflict_out_of_restored_and_gone() {
     assert!(matches!(result, Err(AppError::AlreadyExists(n)) if n == "a.txt"));
 }
 
-// ─── 同一アカウント内 copy/move の衝突解決（#1153）──────────────────────────
+// ─── Conflict resolution for copy/move within the same account (#1153) ──────────────────────────
 //
-// `supports_native_transfer()` が既定 `true` のため、この経路は共通層の
-// `cross_fs_copy_items`（＝競合を尋ねる場所）を通らない。フラット id 系なので宛先の同名は
-// 合成パスの `exists` では引けず、子の列挙（`find_existing`）で検出する。
+// `supports_native_transfer()` defaults to `true`, so this route does not go through the common
+// layer's `cross_fs_copy_items` (= the place that asks about conflicts). It is a flat-id kind, so a
+// same-named item at the destination cannot be looked up with `exists` on a composed path, and is
+// detected by enumerating the children (`find_existing`).
 
-/// 宛先フォルダー `0` の一覧。`a.txt` が id `9` で既に居る。
+/// The listing of the destination folder `0`. `a.txt` is already there with id `9`.
 ///
-/// `hits` は「このモックが応答する回数」。**`expect` は `create` より前に呼ばないと効かない**
-/// （後から呼んでも登録済みのモックには伝わらない）ので、回数を引数で受け取る。応答を途中で
-/// 差し替えるテストは、この回数を使い切らせて次のモックへ渡す。
+/// `hits` is "the number of times this mock responds". **`expect` has no effect unless it is
+/// called before `create`** (calling it afterwards does not reach a mock that is already
+/// registered), so the count is received as an argument. A test that swaps the response midway
+/// uses up this count and hands over to the next mock.
 fn dest_listing_with_conflict(server: &mut Server, hits: usize) -> mockito::Mock {
     server
         .mock("GET", Matcher::Regex(r"^/folders/0/items".to_string()))
@@ -1047,7 +1068,8 @@ fn dest_listing_with_conflict(server: &mut Server, hits: usize) -> mockito::Mock
         .create()
 }
 
-/// 比較材料（#801）のためのコピー元取得。Box は folder → file の順に引く。
+/// Fetching the copy source for the comparison material (#801). Box looks up in the order folder
+/// → file.
 fn source_metadata_mocks(server: &mut Server) -> (mockito::Mock, mockito::Mock) {
     let folder = server
         .mock("GET", Matcher::Regex(r"^/folders/10".to_string()))
@@ -1062,16 +1084,19 @@ fn source_metadata_mocks(server: &mut Server) -> (mockito::Mock, mockito::Mock) 
     (folder, file)
 }
 
-/// 上書きを選んだら、Box の copy に replace 相当が無いので**既存 id を削除してから**コピーする。
+/// When overwrite is chosen, Box's copy has no replace equivalent, so it copies **after deleting
+/// the existing id**.
 #[test]
 fn copy_items_overwrite_replaces_only_after_transfer_succeeds() {
     let mut server = Server::new();
-    // 1・2 回目の列挙（衝突検出＋一時名の空き判定）にはまだ一時名が居ない。
-    // 衝突検出＋一時名の空き判定で 2 回引かれる。
+    // The temporary name is not yet there for the 1st and 2nd enumerations (conflict detection
+    // plus checking whether the temporary name is free).
+    // It is looked up twice, for conflict detection plus checking whether the temporary name is
+    // free.
     let listing = dest_listing_with_conflict(&mut server, 2);
     let (_src_folder, _src_file) = source_metadata_mocks(&mut server);
-    // 3 回目は転送後なので一時名の実体が居る（mockito は生成順に、expect を使い切った
-    // モックから次のモックへ移る）。
+    // The 3rd is after the transfer, so the actual item of the temporary name is there (mockito
+    // moves, in creation order, from a mock whose expect has been used up to the next mock).
     let listing_after = server
         .mock("GET", Matcher::Regex(r"^/folders/0/items".to_string()))
         .with_status(200)
@@ -1084,11 +1109,12 @@ fn copy_items_overwrite_replaces_only_after_transfer_succeeds() {
         )
         .expect(1)
         .create();
-    // 後始末の改名に日時を載せるのは、サーバー側が保たない provider だけ（#1835 / #1847）。
-    // Box は `server_side_ops_preserve_modified_time()` が `true`——`content_modified_at` は
-    // copy で継承され `PUT {name}` でも保たれるので、載せ直す理由が無い。**一時名の実体は
-    // 日時を申告している**ので、宣言を見ずに戻す実装だとここで無駄な `PUT` が 1 本増える
-    // （利用者には見えないが往復は実際に増える）。
+    // Only a provider whose server side does not keep it puts a date-time on the cleanup rename
+    // (#1835 / #1847). For Box `server_side_ops_preserve_modified_time()` is `true` —
+    // `content_modified_at` is inherited by a copy and kept by `PUT {name}` too, so there is no
+    // reason to put it on again. **The actual item of the temporary name declares a date-time**,
+    // so an implementation that restores without looking at the declaration would add one useless
+    // `PUT` here (invisible to the user, but the round trips actually increase).
     let restore = server
         .mock("PUT", "/files/100")
         .match_body(Matcher::Regex("content_modified_at".to_string()))
@@ -1120,7 +1146,8 @@ fn copy_items_overwrite_replaces_only_after_transfer_succeeds() {
     let ui =
         crate::tests::mocks::FixedChoiceDelegate(crate::domain::job_ui::OverwriteChoice::Overwrite);
     let mut conflict = crate::domain::job_ui::ConflictResolver::new(&ui, false);
-    // フラット id なので実名は呼び出し元が引き回す `names` から取る（#467）。
+    // It is a flat id, so the actual name is taken from the `names` the caller carries along
+    // (#467).
     let names = vec!["a.txt".to_string()];
     fs.copy_items(
         &[PathBuf::from("box://10")],
@@ -1143,11 +1170,13 @@ fn copy_items_overwrite_replaces_only_after_transfer_succeeds() {
     assert!(conflict.overwrote());
 }
 
-/// 大小違いの同名も衝突として検出する（レビュー指摘 P2）。
+/// A same-named item that differs only in case is also detected as a conflict (review finding
+/// P2).
 ///
-/// Box は同一フォルダー内の名前を大小非区別で一意にするので、既存 `Report.txt` へ
-/// `report.txt` を送るのは**普通の衝突**。完全一致で照合していると「衝突なし」と読んで確認を
-/// 出さないまま Box 側の 409（`item_name_in_use`）で失敗する。
+/// Box makes names within the same folder unique case-insensitively, so sending `report.txt` for
+/// an existing `Report.txt` is an **ordinary conflict**. With an exact-match comparison it would
+/// be read as "no conflict" and fail with Box's 409 (`item_name_in_use`) without showing the
+/// confirmation.
 #[test]
 fn copy_items_detects_conflict_ignoring_case() {
     let mut server = Server::new();
@@ -1165,7 +1194,7 @@ fn copy_items_detects_conflict_ignoring_case() {
     let copy = server.mock("POST", "/files/10/copy").expect(0).create();
 
     let fs = create_test_fs(&server.url());
-    // スキップを選ぶ delegate。衝突として検出できていれば 1 リクエストも投げない。
+    // A delegate that chooses Skip. If it was detected as a conflict, not a single request is sent.
     let ui = crate::tests::mocks::FixedChoiceDelegate(crate::domain::job_ui::OverwriteChoice::Skip);
     let mut conflict = crate::domain::job_ui::ConflictResolver::new(&ui, false);
     let names = vec!["report.txt".to_string()];
@@ -1184,12 +1213,13 @@ fn copy_items_detects_conflict_ignoring_case() {
     copy.assert();
 }
 
-/// 分音記号だけ違う同名も衝突として検出する（#1162）。
+/// A same-named item that differs only in diacritics is also detected as a conflict (#1162).
 ///
-/// Box は名前を大小非区別に**加えてアクセント非区別**で一意にする（Box スタッフ談:
-/// 「File/folder names are case-insensitive ... and accent-insensitive」）。既存 `Test.txt` へ
-/// `tèst.txt` を送るのは Box にとって普通の衝突で、大小しか畳まない照合では「衝突なし」と読み、
-/// 確認を出さないまま 409（`item_name_in_use`）で失敗していた。
+/// Box makes names unique case-insensitively **and in addition accent-insensitively** (as told by
+/// Box staff: "File/folder names are case-insensitive ... and accent-insensitive"). Sending
+/// `tèst.txt` for an existing `Test.txt` is an ordinary conflict for Box, and a comparison that
+/// folds only case read it as "no conflict" and failed with a 409 (`item_name_in_use`) without
+/// showing the confirmation.
 #[test]
 fn copy_items_detects_conflict_ignoring_accents() {
     let mut server = Server::new();
@@ -1207,7 +1237,7 @@ fn copy_items_detects_conflict_ignoring_accents() {
     let copy = server.mock("POST", "/files/10/copy").expect(0).create();
 
     let fs = create_test_fs(&server.url());
-    // スキップを選ぶ delegate。衝突として検出できていれば 1 リクエストも投げない。
+    // A delegate that chooses Skip. If it was detected as a conflict, not a single request is sent.
     let ui = crate::tests::mocks::FixedChoiceDelegate(crate::domain::job_ui::OverwriteChoice::Skip);
     let mut conflict = crate::domain::job_ui::ConflictResolver::new(&ui, false);
     let names = vec!["tèst.txt".to_string()];
@@ -1226,12 +1256,13 @@ fn copy_items_detects_conflict_ignoring_accents() {
     copy.assert();
 }
 
-/// 「両方残す」の空き名判定も同じ同値規則を共有する（#1162）。
+/// The free-name determination of "Keep both" also shares the same equivalence rule (#1162).
 ///
-/// 宛先に `Test.txt` と `Test~1.txt` があるところへ `tèst.txt` を「両方残す」で送ると、
-/// `tèst~1.txt` は Box から見て `Test~1.txt` と同じ名前なので空いていない。規則が共有されて
-/// いれば `tèst~2.txt` まで進む。検出だけ直して空き名判定が取り残されると、確認は出るのに
-/// 選んだ結果が 409 で失敗する。
+/// If `tèst.txt` is sent with "Keep both" to a destination that has `Test.txt` and `Test~1.txt`,
+/// `tèst~1.txt` is the same name as `Test~1.txt` from Box's point of view and so is not free. If
+/// the rule is shared, it advances to `tèst~2.txt`. If only the detection were fixed and the
+/// free-name determination left behind, the confirmation would appear but the chosen result would
+/// fail with a 409.
 #[test]
 fn copy_items_keep_both_skips_names_taken_ignoring_accents() {
     let mut server = Server::new();
@@ -1277,7 +1308,8 @@ fn copy_items_keep_both_skips_names_taken_ignoring_accents() {
     copy.assert();
 }
 
-/// 「両方残す」は `resolve_duplicate_name` で決めた別名を copy の `name` に載せる。
+/// "Keep both" puts the alternate name decided by `resolve_duplicate_name` into the `name` of the
+/// copy.
 #[test]
 fn copy_items_keep_both_sends_the_resolved_name() {
     let mut server = Server::new();
@@ -1316,23 +1348,28 @@ fn copy_items_keep_both_sends_the_resolved_name() {
     assert!(!conflict.overwrote());
 }
 
-/// **サーバー側が保つ日時のために往復を払わない**（#1835 / #1847）。
+/// **No round trip is paid for a date-time that the server side keeps** (#1835 / #1847).
 ///
-/// Box は `timestamp_change_support()` が `ModifiedOnly` なので、宣言だけを見る関門では往復が
-/// 走ってしまう。走らせない根拠は `server_side_ops_preserve_modified_time()` のほう——
-/// `content_modified_at` はコピー先へ**自動継承される**（実測 2026-08-24: `POST /copy` の body に
-/// 別の日時を載せても無視され、コピー元の値が勝つ）ので、渡す値そのものが要らない。
+/// For Box `timestamp_change_support()` is `ModifiedOnly`, so a gate that looks only at that
+/// declaration would run the round trip. The ground for not running it is the other one,
+/// `server_side_ops_preserve_modified_time()` — `content_modified_at` is **inherited
+/// automatically** by the copy destination (measurement 2026-08-24: even a different date-time put
+/// in the body of `POST /copy` is ignored and the copy source's value wins), so the value to pass
+/// is not needed at all.
 ///
-/// **この 2 つの宣言は別の軸で、片方だけでは往復の有無が決まらない。** ここは後者を落とした
-/// ときに落ちる唯一の FS レベルの腕である（provider レベルの契約は「本文に載せないこと」しか
-/// 見られず、引いてから捨てる実装を素通しする）。
+/// **These two declarations are on different axes, and either alone does not decide whether there
+/// is a round trip.** This is the only FS-level arm that fails when the latter is dropped (the
+/// provider-level contract can only see "do not put it in the body", and lets an implementation
+/// that fetches and then discards it slip through).
 ///
-/// 見張るのは**取得しないこと**（`expect(0)`）。「送らないこと」だけを見ると、引いてから
-/// 捨てる実装が緑のまま通る——利用者には見えないが、件数ぶんの往復は実際に増える。
+/// What is watched is **not fetching** (`expect(0)`). Watching only "not sending" would let an
+/// implementation that fetches and then discards pass green — invisible to the user, but the
+/// round trips actually increase by the item count.
 #[test]
 fn copy_items_spend_no_round_trip_on_a_timestamp_the_server_preserves() {
     let mut server = Server::new();
-    // 衝突なし＝比較材料（#801）の取得も走らないので、コピー元を引く理由は日時しか無い。
+    // No conflict = the fetch of the comparison material (#801) does not run either, so the only
+    // reason to look up the copy source would be the date-time.
     let _listing = server
         .mock("GET", Matcher::Regex(r"^/folders/0/items".to_string()))
         .with_status(200)
@@ -1377,17 +1414,21 @@ fn copy_items_spend_no_round_trip_on_a_timestamp_the_server_preserves() {
     copy.assert();
 }
 
-/// **サーバー側が保つ日時のためにリネームの往復を払わない**（#1845 / #1847）。
+/// **No round trip for a rename is paid for a date-time that the server side keeps** (#1845 /
+/// #1847).
 ///
-/// 共通層は改名の前に現在の更新日時を引くが、それは日時を載せ直す必要があるときだけ。Box の
-/// `PUT {name}` は読み側が採る `content_modified_at` を保つ（進むのは読まない `modified_at`
-/// だけ。実測 2026-08-24）ので、F2 のリネームは `PUT` 1 本のままでなければならない。
+/// The common layer fetches the current modified time before a rename, but only when the date-time
+/// needs to be put on again. Box's `PUT {name}` keeps the `content_modified_at` that the reading
+/// side adopts (only the unread `modified_at` advances; measurement 2026-08-24), so an F2 rename
+/// must remain a single `PUT`.
 ///
-/// Google Drive はここが逆で、`name` を載せた PATCH が `modifiedTime` を現在時刻へ進めるため
-/// 引いて載せ直す（#1845）。**同じ「日時を保つ」でも、往復が要る側と要らない側がある。**
+/// Google Drive is the opposite here: a PATCH carrying `name` advances `modifiedTime` to the
+/// current time, so it fetches and puts it on again (#1845). **Even among those that "keep the
+/// date-time", there is a side that needs a round trip and a side that does not.**
 ///
-/// 見張るのは**取得しないこと**（`expect(0)`）。送信内容だけを見ると、引いてから捨てる実装が
-/// 緑のまま通る——利用者には見えないが、リネームのたびに往復は実際に増える。
+/// What is watched is **not fetching** (`expect(0)`). Watching only what is sent would let an
+/// implementation that fetches and then discards pass green — invisible to the user, but the round
+/// trips actually increase on every rename.
 #[test]
 fn rename_spends_no_round_trip_on_a_timestamp_the_server_preserves() {
     let mut server = Server::new();
@@ -1416,13 +1457,15 @@ fn rename_spends_no_round_trip_on_a_timestamp_the_server_preserves() {
     put.assert();
 }
 
-// ─── 更新日時（#1847）───────────────────────────────────────────────────────
+// ─── Modified time (#1847) ───────────────────────────────────────────────────────
 
-/// 一覧の更新日時は `content_modified_at` から採る（#1847）。
+/// The modified time in a listing is taken from `content_modified_at` (#1847).
 ///
-/// **`modified_at` と別の時刻を返す応答でしか差が出ない。** 実アカウントでもこの 2 つは普段
-/// 同値で、ずれるのはアップロード後に内容が触られた項目だけ（実測 2026-08-24: `Book.xlsx` で
-/// 2 週間の差）。同値のフィクスチャで固めると、読み側がどちらを見ていても緑になる。
+/// **A difference appears only with a response that returns a time different from `modified_at`.**
+/// Even on a real account these two are normally the same value, and they diverge only for an item
+/// whose content was touched after upload (measurement 2026-08-24: a 2-week difference on
+/// `Book.xlsx`). If it is pinned with a fixture of the same value, it is green whichever one the
+/// reading side looks at.
 #[tokio::test]
 async fn the_modified_time_comes_from_content_modified_at() {
     let mut server = Server::new_async().await;
@@ -1451,16 +1494,17 @@ async fn the_modified_time_comes_from_content_modified_at() {
     assert_eq!(
         items[0].last_modified,
         Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_785_026_609)),
-        "content_modified_at を採るべき（modified_at は読まない）"
+        "content_modified_at should be adopted (modified_at is not read)"
     );
 }
 
-/// `web_link` は `content_modified_at` を持たないので `modified_at` へ落ちる（#1847）。
+/// A `web_link` does not have `content_modified_at`, so it falls to `modified_at` (#1847).
 ///
-/// **これは防御的な腕ではなく到達する腕。** 実測 2026-08-24: `POST /web_links` の応答にも
-/// `/folders/{id}/items` の一覧行にもこのフィールドは現れない。`to_file_item` は folder 以外を
-/// `File` として通すので、フォールバックを落とすと Box のブックマークだけ更新日時が空欄になる
-/// ——今出ている値が消える退行で、この 1 本だけがそれを捕まえる。
+/// **This is not a defensive arm but an arm that is reached.** Measurement 2026-08-24: this field
+/// appears neither in the response of `POST /web_links` nor in a listing row of
+/// `/folders/{id}/items`. `to_file_item` passes everything but a folder as a `File`, so dropping
+/// the fallback leaves the modified time blank only for Box bookmarks — a regression in which a
+/// value that is shown now disappears, and this single test is the only one that catches it.
 #[tokio::test]
 async fn a_web_link_falls_back_to_modified_at() {
     let mut server = Server::new_async().await;
@@ -1488,15 +1532,16 @@ async fn a_web_link_falls_back_to_modified_at() {
     assert_eq!(
         items[0].last_modified,
         Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_787_563_801)),
-        "content_modified_at が無いので modified_at へ落ちるべき"
+        "content_modified_at is absent, so it should fall to modified_at"
     );
 }
 
-/// 一覧が `web_link` に細分種別（[`ItemSubkind::Bookmark`]）を載せて返すこと（#1873）。
+/// The listing returns a `web_link` carrying the subkind ([`ItemSubkind::Bookmark`]) (#1873).
 ///
-/// **`file_type` は 3 種別とも従来どおり**（folder 以外は `File`）で、追加した軸だけが増える。
-/// この値が presentation まで届かないと、パスコピーが `/file/{web_link の id}`（Box 内の 404）
-/// を出す——#1859 が実行経路だけ直せた理由がここ。
+/// **`file_type` stays as before for all 3 kinds** (everything but a folder is a `File`), and only
+/// the added axis is new. If this value does not reach the presentation layer, path copy emits
+/// `/file/{id of the web_link}` (a 404 inside Box) — this is why #1859 could fix only the
+/// execution route.
 #[tokio::test]
 async fn list_page_carries_the_web_link_subkind() {
     use crate::domain::file_system::{FileType, ItemSubkind};
@@ -1534,11 +1579,11 @@ async fn list_page_carries_the_web_link_subkind() {
             (FileType::Directory, None),
             (FileType::File, Some(ItemSubkind::Bookmark)),
         ],
-        "web_link だけが細分種別を持ち、file_type は従来どおりであるべき"
+        "only a web_link should have a subkind, and file_type should be as before"
     );
 }
 
-/// `update_modified_time` は `content_modified_at` を `PUT` し、`box://` を裸 id に正規化する。
+/// `update_modified_time` `PUT`s `content_modified_at` and normalizes `box://` to a bare id.
 #[tokio::test]
 async fn update_modified_time_puts_content_modified_at() {
     let mut server = Server::new_async().await;
@@ -1568,19 +1613,22 @@ async fn update_modified_time_puts_content_modified_at() {
     m.assert_async().await;
 }
 
-/// **秒未満は落として送る**（#1847）。
+/// **Sub-seconds are dropped when sending** (#1847).
 ///
-/// Box は秒未満を含む綴りを RFC 3339 と認めず、400 `not a valid rfc 3339 formatted date` を
-/// 返す（実測 2026-08-24）。読み取り側が受ける値は常に秒精度なので、読んで書き戻す経路では
-/// 差が出ない——効くのは、利用者が指定した値やローカルから運んだ日時（#1827）が秒未満を
-/// 持っていたときで、そこだけが実機で 400 になる。
+/// Box does not accept a spelling that includes sub-seconds as RFC 3339, and returns a 400 `not a
+/// valid rfc 3339 formatted date` (measurement 2026-08-24). The values received by the reading
+/// side are always second-precision, so there is no difference on a route that reads and writes
+/// back — what matters is when a value the user specified or a date-time carried from local
+/// (#1827) had sub-seconds, and only that gives a 400 in-app.
 ///
-/// Google Drive はここが逆で、秒未満まで渡さないと契約が壊れる（#1845）。**同じ 1 つの
-/// `SystemTime` を、provider ごとに丸める側と丸めない側がある。**
+/// Google Drive is the opposite here: the contract breaks unless even the sub-seconds are passed
+/// (#1845). **For the same single `SystemTime`, there is a provider that rounds and a provider
+/// that does not.**
 #[tokio::test]
 async fn update_modified_time_drops_the_sub_second_part() {
     let mut server = Server::new_async().await;
-    // 小数部が出ていれば完全一致に外れ、mockito が 501 を返してテストが落ちる。
+    // If a fractional part appears, the exact match is missed, mockito returns 501 and the test
+    // fails.
     let m = server
         .mock("PUT", "/files/55")
         .match_body(Matcher::Json(serde_json::json!({
@@ -1607,11 +1655,12 @@ async fn update_modified_time_drops_the_sub_second_part() {
     m.assert_async().await;
 }
 
-/// フォルダーの更新日時も変えられる。id だけでは種別が分からないので、`PUT /files/{id}` の
-/// 404 を見てから `PUT /folders/{id}` へ落ちる（rename / move と同じ `update_item` 経由）。
+/// The modified time of a folder can also be changed. The kind cannot be told from the id alone,
+/// so after seeing the 404 of `PUT /files/{id}` it falls to `PUT /folders/{id}` (via the same
+/// `update_item` as rename / move).
 ///
-/// 一括タイムスタンプ変更の選択にはフォルダーが混ざりうるので、ここが落ちると
-/// `ModifiedOnly` の宣言がフォルダーに対してだけ嘘になる。
+/// A selection for a bulk timestamp change can include folders, so if this fails the declaration
+/// of `ModifiedOnly` becomes a lie for folders only.
 #[tokio::test]
 async fn update_modified_time_falls_back_to_the_folder_endpoint() {
     let mut server = Server::new_async().await;
@@ -1649,16 +1698,17 @@ async fn update_modified_time_falls_back_to_the_folder_endpoint() {
     folder.assert_async().await;
 }
 
-/// `web_link`（Box のブックマーク）のタイムスタンプ変更は `Unsupported`（#1847 レビュー P2）。
+/// A timestamp change of a `web_link` (a Box bookmark) is `Unsupported` (#1847 review P2).
 ///
-/// `timestamp_change_support()` は FS 単位でしか宣言できないので、一覧に混ざる web_link を
-/// 選んでもダイアログは更新日時を有効にする。実測 2026-08-24: `PUT /files|folders/{id}` は
-/// **両方 404**（`f_{id}` / `d_{id}` が見つからない）なので、そのままだと実体は在るのに
-/// 「見つからない」という嘘のエラーになる。
+/// `timestamp_change_support()` can be declared only per FS, so even when a web_link mixed into a
+/// listing is selected, the dialog enables the modified time. Measurement 2026-08-24:
+/// `PUT /files|folders/{id}` is **404 for both** (`f_{id}` / `d_{id}` not found), so as it is, the
+/// actual item exists but a false error saying "not found" results.
 ///
-/// **`/web_links/{id}` へ振り分けるのは誤り**——`content_modified_at` を載せても 200 で
-/// 黙って無視され、`modified_at` はその PUT で「今」へ進む（#1828 が捨てた
-/// 「成功と出るのに変わらない」の、指定と逆向きに進む版）。
+/// **Routing to `/web_links/{id}` is wrong** — even with `content_modified_at` it returns 200 and
+/// is silently ignored, and `modified_at` advances to "now" with that PUT (the version of "it says
+/// success but nothing changes" that #1828 discarded, advancing in the direction opposite to what
+/// was specified).
 #[tokio::test]
 async fn update_modified_time_reports_unsupported_for_a_web_link() {
     let mut server = Server::new_async().await;
@@ -1670,8 +1720,8 @@ async fn update_modified_time_reports_unsupported_for_a_web_link() {
             .create_async()
             .await;
     }
-    // 種別の確認。**`update_item` が尽きた後にだけ引く**ので、ここが 1 回であること自体が
-    // 「成功経路に往復を足していない」ことの裏返しになる。
+    // The kind check. It is **looked up only after `update_item` is exhausted**, so this being
+    // exactly once is itself the flip side of "no round trip was added to the success route".
     let probe = server
         .mock("GET", "/web_links/77")
         .with_status(200)
@@ -1679,10 +1729,11 @@ async fn update_modified_time_reports_unsupported_for_a_web_link() {
         .expect(1)
         .create_async()
         .await;
-    // 振り分け先として使ってはならない。当たれば「黙って無視される PUT」を送っている。
-    // **#1858 で改名・移動・削除・コピーは `web_links` を 3 族目に足したので、
-    // この expect(0) が「更新日時だけは 2 族のまま」（`KINDS_TIMESTAMP`）を縛る唯一の検査**。
-    // ここを外すと、タイムスタンプ変更が「成功と出るのに変わらない」へ退行しても緑のままになる。
+    // It must not be used as a routing destination. If it is hit, a "silently ignored PUT" is
+    // being sent. **In #1858 rename, move, delete and copy added `web_links` as a third family, so
+    // this expect(0) is the only check that pins "only the modified time stays at 2 families"
+    // (`KINDS_TIMESTAMP`)**. If it is removed, the timestamp change stays green even if it
+    // regresses to "it says success but nothing changes".
     let wrong = server
         .mock("PUT", "/web_links/77")
         .expect(0)
@@ -1702,21 +1753,23 @@ async fn update_modified_time_reports_unsupported_for_a_web_link() {
 
     assert!(
         matches!(result, Err(crate::domain::error::AppError::Unsupported)),
-        "web_link には Unsupported を返すべき: {result:?}"
+        "Unsupported should be returned for a web_link: {result:?}"
     );
     probe.assert_async().await;
     wrong.assert_async().await;
 }
 
-/// **本当に存在しない id は元のエラーのまま**（#1847 レビュー P2）。
+/// **An id that truly does not exist keeps the original error** (#1847 review P2).
 ///
-/// 「files でも folders でも無い」を一律 `Unsupported` へ畳むと、消えた項目・打ち間違えた id が
-/// 「この操作に非対応」と報告される。`Unsupported` と言い切れるのは web_link だと**確かめられた**
-/// ときだけなので、種別の確認が 404 なら元のエラーを保つ。
+/// If "neither a file nor a folder" were uniformly folded into `Unsupported`, a vanished item or a
+/// mistyped id would be reported as "this operation is not supported". `Unsupported` can be stated
+/// flatly only when it was **confirmed** to be a web_link, so if the kind check gives 404 the
+/// original error is kept.
 ///
-/// 元のエラーの型は断言しない——最後の族まで 404 なら `PathNotFound` になるが、それは
-/// 族の並び（#1858 の `try_item_kinds`）が決めることで、この契約が頼ってよいものではない。
-/// ここで見たい契約は「**非対応と言い切らないこと**」なので、そこだけを見る。
+/// The type of the original error is not asserted — a 404 up to the last family gives
+/// `PathNotFound`, but that is decided by the order of the families (`try_item_kinds` of #1858)
+/// and is not something this contract may rely on. The contract wanted here is "**do not flatly
+/// state it is unsupported**", so only that is looked at.
 #[tokio::test]
 async fn update_modified_time_keeps_the_original_error_for_a_missing_id() {
     let mut server = Server::new_async().await;
@@ -1749,22 +1802,25 @@ async fn update_modified_time_keeps_the_original_error_for_a_missing_id() {
 
     assert!(
         matches!(result, Err(ref e) if !matches!(e, crate::domain::error::AppError::Unsupported)),
-        "存在しない id を Unsupported へ畳んではならない: {result:?}"
+        "an id that does not exist must not be folded into Unsupported: {result:?}"
     );
     probe.assert_async().await;
 }
 
-/// **種別を確かめられないときは非対応と言い切らない**（#1847 レビュー P2）。
+/// **When the kind cannot be confirmed, do not flatly state it is unsupported** (#1847 review P2).
 ///
-/// `is_web_link` は通信そのものに失敗したら `false` を返す。そこを `true` にすると、
-/// 圏外・トークン切れ・Box の障害といった**一時的な失敗が「この項目は非対応」**として
-/// 報告される——利用者は再試行すれば直るものを、対応していないと受け取る。
+/// `is_web_link` returns `false` when the communication itself fails. If that were `true`, a
+/// **transient failure such as being out of range, an expired token or a Box outage would be
+/// reported as "this item is not supported"** — the user would take something that a retry fixes
+/// as unsupported.
 ///
-/// この腕はモックサーバーでは踏めない（応答が返る限り必ずステータスが付く）ので、
-/// **誰も待ち受けていないポート**へ向けて接続そのものを失敗させる。
+/// This arm cannot be stepped on with a mock server (as long as a response comes back it always
+/// has a status), so the connection itself is made to fail by pointing at a **port nobody is
+/// listening on**.
 #[tokio::test]
 async fn update_modified_time_keeps_the_original_error_when_the_probe_cannot_connect() {
-    // 127.0.0.1:1 は待ち受けが無く、ループバックなので即座に接続拒否になる。
+    // Nothing listens on 127.0.0.1:1, and it is loopback, so the connection is refused
+    // immediately.
     let url = "http://127.0.0.1:1".to_string();
     let client = client();
     let provider = BoxProvider::create();
@@ -1778,14 +1834,14 @@ async fn update_modified_time_keeps_the_original_error_when_the_probe_cannot_con
 
     assert!(
         matches!(result, Err(ref e) if !matches!(e, crate::domain::error::AppError::Unsupported)),
-        "種別を確かめられないなら Unsupported へ畳んではならない: {result:?}"
+        "if the kind cannot be confirmed it must not be folded into Unsupported: {result:?}"
     );
 }
 
-/// **成功経路には種別の確認を足さない**（#1847 レビュー P2）。
+/// **No kind check is added to the success route** (#1847 review P2).
 ///
-/// 判定は `update_item` が `PathNotFound` で終わった**後**にだけ走る。ファイルへの通常の
-/// タイムスタンプ変更は `PUT /files/{id}` 1 本のままでなければならない。
+/// The determination runs only **after** `update_item` ended in `PathNotFound`. An ordinary
+/// timestamp change on a file must remain a single `PUT /files/{id}`.
 #[tokio::test]
 async fn update_modified_time_spends_no_probe_on_the_success_path() {
     let mut server = Server::new_async().await;
@@ -1818,7 +1874,8 @@ async fn update_modified_time_spends_no_probe_on_the_success_path() {
     probe.assert_async().await;
 }
 
-/// 移動の「両方残す」は親付け替えと同じ `PUT /files/{id}` に `name` を載せて 1 往復で済ませる。
+/// "Keep both" for a move puts `name` on the same `PUT /files/{id}` as the parent swap and
+/// finishes in one round trip.
 #[test]
 fn move_items_keep_both_sends_the_resolved_name() {
     let mut server = Server::new();
@@ -1855,16 +1912,18 @@ fn move_items_keep_both_sends_the_resolved_name() {
     mv.assert();
 }
 
-/// **同じフォルダーへの転送でコピー元を消さない**（#1153）。
+/// **A transfer to the same folder does not delete the copy source** (#1153).
 ///
-/// フラット id 系は `src.parent()` を導けないため UI 側の no-op ガード
-/// （`domain::drop_target::is_redundant_transfer`）が素通りする。宛先に見つかる同名項目は
-/// コピー元自身なので、上書きを選ばれても既存削除に進んではいけない（進むとコピー元が消え、
-/// 続く copy も消えた id を相手に失敗する）。
+/// A flat-id kind cannot derive `src.parent()`, so the UI-side no-op guard
+/// (`domain::drop_target::is_redundant_transfer`) is slipped through. The same-named item found at
+/// the destination is the copy source itself, so even if overwrite is chosen it must not proceed to
+/// deleting the existing item (if it did, the copy source would vanish and the following copy
+/// would also fail against the vanished id).
 #[test]
 fn copy_items_into_same_folder_never_deletes_the_source() {
     let mut server = Server::new();
-    // 宛先フォルダー `0` の一覧に、コピー元自身（id 10）が居る＝同じフォルダーへの転送。
+    // The copy source itself (id 10) is in the listing of the destination folder `0` = a transfer
+    // to the same folder.
     let _listing = server
         .mock("GET", Matcher::Regex(r"^/folders/0/items".to_string()))
         .with_status(200)
@@ -1878,7 +1937,7 @@ fn copy_items_into_same_folder_never_deletes_the_source() {
     let copy = server.mock("POST", "/files/10/copy").expect(0).create();
 
     let fs = create_test_fs(&server.url());
-    // 「上書き」を選ぶ delegate でも消してはいけない。
+    // It must not delete even with a delegate that chooses "Overwrite".
     let ui =
         crate::tests::mocks::FixedChoiceDelegate(crate::domain::job_ui::OverwriteChoice::Overwrite);
     let mut conflict = crate::domain::job_ui::ConflictResolver::new(&ui, false);
@@ -1900,7 +1959,8 @@ fn copy_items_into_same_folder_never_deletes_the_source() {
     assert!(!conflict.overwrote());
 }
 
-/// 衝突が無ければ従来どおり 1 リクエストで、削除も別名も挟まない。
+/// With no conflict it is a single request as before, with neither a deletion nor an alternate
+/// name in between.
 #[test]
 fn copy_items_without_conflict_sends_plain_copy() {
     let mut server = Server::new();
@@ -1943,19 +2003,21 @@ fn copy_items_without_conflict_sends_plain_copy() {
     assert!(!conflict.overwrote());
 }
 
-/// **フォルダーもサーバーサイドの copy に投げる**（#1844）。
+/// **Folders are also thrown at the server-side copy** (#1844).
 ///
-/// `copies_folders()` の既定は `true` で、Box はそれを覆さない——`/folders/{id}/copy` が
-/// フォルダーを受けるため。共通層に階層再現をさせるのは Google Drive だけ（`files.copy` が
-/// 403 `cannotCopyFile` で拒む）で、**その置き換えがここまで及んでいないこと**を対で見張る。
+/// The default of `copies_folders()` is `true`, and Box does not override it — because
+/// `/folders/{id}/copy` accepts folders. Only Google Drive has the common layer reproduce the
+/// hierarchy (`files.copy` rejects with 403 `cannotCopyFile`), and this watches, as a pair, that
+/// **that replacement has not extended this far**.
 ///
-/// 併せて**出所のメタデータを引きに行かないこと**（`expect(0)`）も見る。Box は
-/// `timestamp_change_support()` が `None` なので載せる日時が無く、フォルダーかどうかの判別も
-/// 要らない——宣言が両方とも既定なら往復は 1 本のままであるべきで、引いてから捨てる実装は
-/// 送信内容だけを見ていても緑のまま通る。
+/// It also checks **that the source's metadata is not fetched** (`expect(0)`). For Box
+/// `timestamp_change_support()` is `None`, so there is no date-time to put on and no need to tell
+/// whether it is a folder — if both declarations are at their defaults the round trips should stay
+/// at one, and an implementation that fetches and then discards would pass green if only what is
+/// sent were looked at.
 ///
-/// `POST /files/{id}/copy` が 404 を返すのは file/folder 判別のフォールバック（`copy_one` が
-/// files → folders の順に試す）で、ここは Box 固有の綴り。
+/// The `POST /files/{id}/copy` returning 404 is the file/folder discrimination fallback
+/// (`copy_one` tries files → folders in that order), and this is Box-specific spelling.
 #[test]
 fn copy_items_sends_a_folder_to_the_server_side_copy() {
     let mut server = Server::new();
@@ -2008,12 +2070,13 @@ fn copy_items_sends_a_folder_to_the_server_side_copy() {
     as_folder.assert();
 }
 
-// ─── 外部オープン（#858）─────────────────────────────────────────────────────
+// ─── External open (#858) ─────────────────────────────────────────────────────
 
-/// 普通のファイルは **1 往復**で `/file/{id}` になる（#1859）。
+/// An ordinary file becomes `/file/{id}` in **one round trip** (#1859).
 ///
-/// 族の順がファイル先行であることを `/folders/*` と `/web_links/*` の `expect(0)` で
-/// 固定する。ここを緩めると、実行のたびに当たらない族へ 1〜2 往復を先に撃つことになる。
+/// That the order of the families is files first is pinned with `expect(0)` on `/folders/*` and
+/// `/web_links/*`. If this is loosened, every execution would first fire 1 to 2 round trips at
+/// families that do not hit.
 #[test]
 fn browser_url_resolves_a_file_in_one_round_trip() {
     let mut server = Server::new();
@@ -2044,11 +2107,12 @@ fn browser_url_resolves_a_file_in_one_round_trip() {
     as_web_link.assert();
 }
 
-/// **ブックマークは `/web_link/{id}`**（#1859）。
+/// **A bookmark is `/web_link/{id}`** (#1859).
 ///
-/// 実測 2026-08-26: `app.box.com/web_link/48284096920` は Box 側が参照先へリダイレクトし、
-/// `app.box.com/folder/394572347602` に着いた。`/file/{id}` のままだと Box 内の 404 ページ
-/// （「お探しのページが見つかりません。」）になる。
+/// Measurement 2026-08-26: Box redirected `app.box.com/web_link/48284096920` to the referenced
+/// target, and it landed on `app.box.com/folder/394572347602`. Left as `/file/{id}`, it gives a 404
+/// page inside Box (`お探しのページが見つかりません。` ("The page you are looking for cannot be
+/// found.")).
 #[test]
 fn browser_url_uses_the_web_link_route_for_a_bookmark() {
     let mut server = Server::new();
@@ -2077,11 +2141,12 @@ fn browser_url_uses_the_web_link_route_for_a_bookmark() {
     as_web_link.assert();
 }
 
-/// フォルダーが渡っても `/folder/{id}` になる（#1859）。
+/// Even when a folder is passed, it becomes `/folder/{id}` (#1859).
 ///
-/// 今日の呼び出し口（`open_directly`）はディレクトリを弾くので到達しないが、**その性質は
-/// 呼び出し側のもの**で、`.url` 解決（#1063）のような別経路が Box を扱い始めれば届く。
-/// 以前の `is_dir: false` 決め打ちはそこで黙って `/file/{id}` を作っていた。
+/// Today's call site (`open_directly`) rejects directories, so it is not reached, but **that
+/// property belongs to the caller**, and it would be reached once another route such as `.url`
+/// resolution (#1063) starts handling Box. The earlier hard-coded `is_dir: false` silently made
+/// `/file/{id}` there.
 #[test]
 fn browser_url_maps_a_folder_to_the_folder_route() {
     let mut server = Server::new();
@@ -2105,11 +2170,11 @@ fn browser_url_maps_a_folder_to_the_folder_route() {
     as_folder.assert();
 }
 
-/// どの族にも無い id は URL を作らず `PathNotFound`（#1859）。
+/// An id that is in no family produces no URL and gives `PathNotFound` (#1859).
 ///
-/// 以前は種別を訊かずに合成していたので、**消えた項目でも URL を返し**、ブラウザーが
-/// Box の 404 を出すまで分からなかった。`web_open_uri` はこの Err を
-/// `ExternalOpenUnavailable` へ正規化するので、利用者にはトーストで届く。
+/// It used to compose without asking the kind, so **it returned a URL even for a vanished item**,
+/// and this was not known until the browser showed Box's 404. `web_open_uri` normalizes this Err
+/// into `ExternalOpenUnavailable`, so it reaches the user as a toast.
 #[test]
 fn browser_url_reports_not_found_for_an_unknown_id() {
     let mut server = Server::new();
@@ -2124,27 +2189,29 @@ fn browser_url_reports_not_found_for_an_unknown_id() {
     let fs = create_test_fs(&server.url());
     let err = fs
         .browser_url(&PathBuf::from("box://404404"))
-        .expect_err("全族 404 なら Err になるはず");
+        .expect_err("it should be an Err when every family is 404");
     assert!(
         matches!(err, AppError::PathNotFound(ref p) if p == "box://404404"),
-        "PathNotFound(box://404404) のはずが {err:?}"
+        "should be PathNotFound(box://404404), but got {err:?}"
     );
 }
 
-/// Box は Office 直リンクを持たないため、実行は必ずブラウザー経路へ落ちる（#858）。
+/// Box has no direct Office link, so execution always falls to the browser route (#858).
 #[test]
 fn document_url_is_unavailable() {
     let fs = create_test_fs("https://api.box.com/2.0");
     assert!(fs.document_url(&PathBuf::from("box://123456")).is_err());
 }
 
-// ─── サーバーサイド検索（#1301）──────────────────────────────────────────
+// ─── Server-side search (#1301) ──────────────────────────────────────────
 
-/// 名前検索は `ancestor_folder_ids` に**基底の id** を、`content_types` に `name` だけを載せる。
+/// A name search puts **the id of the base** in `ancestor_folder_ids` and only `name` in
+/// `content_types`.
 ///
-/// `ancestor_folder_ids` が抜けるとアカウント全体が対象になり、フォルダーを起点に絞った
-/// つもりが無関係な場所のファイルまで並ぶ。結果を見ても「たまたま無かった」と区別できない
-/// ので、要求 URL 側で固定する。
+/// If `ancestor_folder_ids` is missing, the whole account becomes the target, and files from
+/// unrelated places line up even though the search was meant to be narrowed to a folder as the
+/// origin. Looking at the results alone, this cannot be told apart from "there happened to be
+/// none", so it is pinned on the request URL side.
 #[test]
 fn search_scopes_to_the_base_folder_by_name_only() {
     let mut server = Server::new();
@@ -2152,10 +2219,12 @@ fn search_scopes_to_the_base_folder_by_name_only() {
         .mock(
             "GET",
             Matcher::Regex(
-                // `content_modified_at`（#1847）と `created_at`（#1748）を要求していることまで
-                // 縛る。mockito は `fields=` を解釈せず本文をそのまま返すので、URL 側で見ないと
-                // 要求を落としても緑になる。**一覧（`ITEM_FIELDS`）とは別の定数**なので、
-                // ここを縛らないと検索側だけフィールドが抜けたまま気付けない。
+                // Pin even that `content_modified_at` (#1847) and `created_at` (#1748) are
+                // requested. mockito does not interpret `fields=` and returns the body as is, so
+                // unless it is checked on the URL side it stays green even if the request is
+                // dropped. It is **a constant separate from the listing's (`ITEM_FIELDS`)**, so
+                // unless it is pinned here, fields could go missing from the search side alone
+                // without being noticed.
                 r"^/search\?query=report&ancestor_folder_ids=99&content_types=name&fields=[^&]*content_modified_at[^&]*created_at"
                     .to_string(),
             ),
@@ -2180,32 +2249,34 @@ fn search_scopes_to_the_base_folder_by_name_only() {
         &mut sink,
         None,
     )
-    .expect("検索は成功するべき");
+    .expect("search should succeed");
 
     m.assert();
     assert_eq!(sink.items.len(), 1);
     assert_eq!(sink.items[0].name, "report.txt");
-    // 結果のパスは `box://{id}`。裸 id のままだと再帰列挙や外部オープンが繋がらない。
+    // The path of the result is `box://{id}`. With a bare id, recursive enumeration and external
+    // open would not connect.
     assert_eq!(sink.items[0].path, PathBuf::from("box://22"));
-    // 検索結果にも作成日時が載る（#1748）。「場所」列と同じく `search://` で見える。
+    // The creation time is also carried in search results (#1748). Like the "Location" column, it
+    // is visible through `search://`.
     assert_eq!(
         sink.items[0].created,
         Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_762_333_323))
     );
     assert_ne!(
         sink.items[0].created, sink.items[0].last_modified,
-        "作成日時と更新日時は別々に解決すべき"
+        "the creation time and the modified time should be resolved separately"
     );
-    // 検索結果の更新日時も `content_modified_at` から採る（#1847）。応答は `modified_at` に
-    // 別の時刻を持たせてあるので、読み側が取り違えるとここで落ちる。
+    // The modified time of a search result is also taken from `content_modified_at` (#1847). The
+    // response has a different time in `modified_at`, so a mix-up on the reading side fails here.
     assert_eq!(
         sink.items[0].last_modified,
         Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_767_323_045)),
-        "content_modified_at を採るべき（modified_at は読まない）"
+        "content_modified_at should be adopted (modified_at is not read)"
     );
 }
 
-/// `content:` を指定したときだけ `file_content` を対象に加える。
+/// `file_content` is added to the targets only when `content:` is specified.
 #[test]
 fn search_adds_file_content_for_content_queries() {
     let mut server = Server::new();
@@ -2232,7 +2303,8 @@ fn search_adds_file_content_for_content_queries() {
     m.assert();
 }
 
-/// `total_count` に届くまで offset を進める。1 ページで打ち切ると「見つからない」と誤読される。
+/// The offset is advanced until `total_count` is reached. If cut off at page 1, it is misread as
+/// "not found".
 #[test]
 fn search_advances_the_offset_until_total_count() {
     let mut server = Server::new();
@@ -2263,11 +2335,14 @@ fn search_advances_the_offset_until_total_count() {
     assert_eq!(names, vec!["a.txt", "b.txt"]);
 }
 
-/// offset が 10000 を超える要求は Box が 400 で拒否するため、そこで継続カーソルを止める。
-/// 止めないと、件数の多い検索が最後に必ずエラーで終わる。
+/// Box rejects a request whose offset exceeds 10000 with a 400, so the continuation cursor is
+/// stopped there. If it were not stopped, a search with many hits would always end in an error at
+/// the end.
 ///
-/// **`total_count` がまだ残っていると申告している応答**で確かめる。残件が無い応答では、
-/// 通常の打ち切り（`fetched >= total_count`）と区別できず上限の判定を素通りしても緑になる。
+/// This is checked with a **response that declares `total_count` still has items remaining**. With
+/// a response that has no remaining items, it cannot be told apart from the ordinary cut-off
+/// (`fetched >= total_count`), and it would be green even if the limit determination were slipped
+/// through.
 #[tokio::test]
 async fn search_stops_the_cursor_before_the_offset_limit() {
     let mut server = Server::new_async().await;
@@ -2299,20 +2374,22 @@ async fn search_stops_the_cursor_before_the_offset_limit() {
     assert_eq!(items.len(), 1);
     assert_eq!(
         next, None,
-        "offset 上限に達したら継続カーソルを返さないべき（残件があっても）"
+        "the continuation cursor should not be returned once the offset limit is reached (even if items remain)"
     );
 }
 
-/// **サーバーサイド検索の結果にも「場所」列が出る**（#1301 × #1303）。
+/// **The "Location" column also appears for server-side search results** (#1301 × #1303).
 ///
-/// Box の検索結果は id しか返さないので `fields=path_collection` を要求し、**起点 id より
-/// 後ろの名前だけ**を繋ぐ。起点自身とその上まで含めると、利用者が見ている場所より上の階層が
-/// 列に出る。起点直下（`None`）・1 段下・起点が見つからない場合、の 3 通りを並べる。
+/// Box's search results return only an id, so `fields=path_collection` is requested and **only the
+/// names after the origin id** are joined. Including the origin itself and what is above it would
+/// make the column show levels above the place the user is looking at. Three cases are lined up:
+/// directly under the origin (`None`), one level below, and when the origin is not found.
 ///
-/// 3 つ目は**絶対所在**（#1819）。ルートの綴りは Box が返すロケール依存の名前
-/// （`すべてのファイル` / `All Files`）ではなくアプリ側の `Box` へ揃え、頭は
-/// [`RelativeLocation::root`] としてセグメントの外へ置く。表示だけの話ではないことは
-/// [`fallback_location_is_absolute_so_keepdir_transfer_does_not_reproduce_it`] が縛る。
+/// The third is an **absolute location** (#1819). The spelling of the root is matched to the
+/// app-side `Box` rather than the locale-dependent name Box returns (`すべてのファイル` /
+/// `All Files`), and the head is placed outside the segments as [`RelativeLocation::root`]. That
+/// it is not only a matter of display is pinned by
+/// [`fallback_location_is_absolute_so_keepdir_transfer_does_not_reproduce_it`].
 #[test]
 fn search_results_carry_their_location_relative_to_the_base() {
     let mut server = Server::new();
@@ -2363,51 +2440,63 @@ fn search_results_carry_their_location_relative_to_the_base() {
     assert_eq!(
         rows,
         vec![
-            // 起点自身が末尾＝起点直下。起点を含めてしまうと "Work" と出る。
+            // The origin itself is last = directly under the origin. If the origin were included,
+            // "Work" would appear.
             ("direct.txt".to_string(), None),
             ("nested.txt".to_string(), Some("2024/Q1".to_string())),
-            // 起点 id がチェーンに無い。相対にできないので絶対所在にし、ルートの綴りは
-            // Box が返す `すべてのファイル` ではなくアプリ側の `Box` へ揃える（#1819）。
+            // The origin id is not in the chain. It cannot be made relative, so it becomes an
+            // absolute location, and the spelling of the root is matched to the app-side `Box`
+            // rather than the `すべてのファイル` that Box returns (#1819).
             ("elsewhere.txt".to_string(), Some("Box/Other".to_string())),
         ]
     );
 
-    // 相対と絶対の区別まで見る。表示が合っていても `root` が `None` のままだと、
-    // 階層再現コピーが宛先に `Box\Other\` を作ってしまう（#1645 / #1772）。
+    // Look even at the distinction between relative and absolute. If `root` stays `None` even
+    // when the display is right, hierarchy-reproducing copy would create `Box\Other\` at the
+    // destination (#1645 / #1772).
     let by_name = |name: &str| {
         sink.items
             .iter()
             .find(|i| i.name == name)
-            .unwrap_or_else(|| panic!("{name} が結果に無い"))
+            .unwrap_or_else(|| panic!("{name} is not in the results"))
     };
-    let relative = by_name("nested.txt").relative_dir.as_ref().expect("所在");
-    assert_eq!(relative.root(), None, "起点が見つかった側は相対所在のまま");
+    let relative = by_name("nested.txt")
+        .relative_dir
+        .as_ref()
+        .expect("location");
+    assert_eq!(
+        relative.root(),
+        None,
+        "the side where the origin was found stays relative"
+    );
     let absolute = by_name("elsewhere.txt")
         .relative_dir
         .as_ref()
-        .expect("所在");
+        .expect("location");
     assert_eq!(
         absolute.root(),
         Some("Box"),
-        "割り戻せない頭はセグメントの外"
+        "the head that cannot be split back is outside the segments"
     );
     let segments: Vec<&str> = absolute.segments().iter().map(|s| s.as_ref()).collect();
     assert_eq!(
         segments,
         vec!["Other"],
-        "ルートはセグメントに残さない（残すと宛先に作られる）"
+        "the root is not left in the segments (if left, it would be created at the destination)"
     );
 }
 
-/// **サーバーサイド検索の結果が所在の正規ロケーションを運ぶ**（#1947）。
+/// **Server-side search results carry the canonical location of the location folder** (#1947).
 ///
-/// Box はフラット id なので、行（`box://{id}`）からは祖先を辿れない。自動付与ルールの場所の
-/// 限定（#1455）はこの値で判定するため、名前の列とは別に `id:name` の対を運ぶ必要がある。
-/// `path_collection` はルートから直接の親までなので、チェーンがそのまま所在フォルダーを指す。
+/// Box is a flat id, so the ancestors cannot be traced from a row (`box://{id}`). The limiting by
+/// location of auto-attach rules (#1455) is determined by this value, so an `id:name` pair needs
+/// to be carried separately from the list of names. `path_collection` runs from the root to the
+/// direct parent, so the chain points as is at the location folder.
 ///
-/// **頭の綴りは `Box` へ揃える。** 場所の限定とは接頭辞一致で突き合わせるので、ロケール依存の
-/// `すべてのファイル` が混ざると 1 件も一致しない。起点がチェーンに無い側（#1819）でも
-/// ロケーションは組める——「場所」列が相対か絶対かとは別の軸である。
+/// **The spelling of the head is matched to `Box`.** It is matched by prefix against the limiting
+/// by location, so a mix of the locale-dependent `すべてのファイル` would match not a single item.
+/// Even on the side where the origin is not in the chain (#1819), the location can be built — an
+/// axis separate from whether the "Location" column is relative or absolute.
 #[test]
 fn search_results_carry_the_canonical_location_of_their_folder() {
     let mut server = Server::new();
@@ -2447,7 +2536,7 @@ fn search_results_carry_the_canonical_location_of_their_folder() {
         sink.items
             .iter()
             .find(|i| i.name == name)
-            .unwrap_or_else(|| panic!("{name} が結果に無い"))
+            .unwrap_or_else(|| panic!("{name} is not in the results"))
             .relative_dir
             .as_ref()
             .and_then(|r| r.location())
@@ -2468,31 +2557,34 @@ fn search_results_carry_the_canonical_location_of_their_folder() {
     assert_eq!(
         location_of("nested.txt"),
         expected(&[("0", "Box"), ("99", "Work"), ("100", "2024"), ("101", "Q1")]),
-        "所在フォルダーそのものを指す（項目自身の id は含まない）"
+        "points at the location folder itself (the id of the item itself is not included)"
     );
     assert_eq!(
         location_of("elsewhere.txt"),
         expected(&[("0", "Box"), ("500", "Other")]),
-        "起点がチェーンに無くてもロケーションは組める"
+        "the location can be built even when the origin is not in the chain"
     );
     assert_eq!(
         location_of("direct.txt"),
         None,
-        "起点直下は所在そのものが `None`（証人は基点から組まれる）"
+        "directly under the origin the location itself is `None` (the witness is built from the base)"
     );
 }
 
-/// **サーバーサイド検索でも、基点より深い「場所」の限定が効く**（#1947）。
+/// **Server-side search also honors a limiting by "location" deeper than the base** (#1947).
 ///
-/// 走査（`SearchFileSystem::walk`）側は
-/// `search_filesystem.rs` の `a_location_scoped_rule_matches_below_a_shallower_search_base` が
-/// 同じことを縛っているが、**所在を載せる口が別**——あちらは `RelativeLocation::child`、
-/// こちらは [`search_relative_dir`] の `with_location`。値だけを assert する形にすると、
-/// 片方の口だけを壊す変更（消費側が `child` 由来しか信じなくなる等）が素通りする。
-/// だから producer（Box の検索応答）から `TagCondition`（`tag:` の絞り込み）まで通す。
+/// The scan (`SearchFileSystem::walk`) side is pinned to the same thing by
+/// `a_location_scoped_rule_matches_below_a_shallower_search_base` in `search_filesystem.rs`, but
+/// **the entry that carries the location is different** — that one is
+/// `RelativeLocation::child`, and this one is the `with_location` of [`search_relative_dir`]. If
+/// only the value were asserted, a change that breaks only one of the entries (for example the
+/// consumer coming to trust only what derives from `child`) would slip through. That is why it is
+/// passed from the producer (Box's search response) all the way to `TagCondition` (the `tag:`
+/// filter).
 ///
-/// 基点は `Work`、限定はその 1 段下の `2024`。`nested.txt` は `2024/Q1` にあるので一致し、
-/// 基点直下の `direct.txt` は限定の外なので落ちる——基点で代表していた頃は前者も落ちていた。
+/// The base is `Work` and the limiting is `2024`, one level below it. `nested.txt` is in
+/// `2024/Q1` and so matches, and `direct.txt` directly under the base is outside the limiting and
+/// drops — when it was represented by the base, the former dropped as well.
 #[test]
 fn a_location_scoped_rule_matches_below_a_shallower_server_search_base() {
     use crate::application::tag_manager::TagManager;
@@ -2528,9 +2620,10 @@ fn a_location_scoped_rule_matches_below_a_shallower_server_search_base() {
             .map(|(id, name)| (id.to_string(), name.to_string()))
             .collect(),
     };
-    // 検索の基点。`to_fs_path()` は裸の id（`99`）になる。
+    // The base of the search. `to_fs_path()` becomes a bare id (`99`).
     let base = segments(&[("0", "Box"), ("99", "Work")]);
-    // 限定は基点より 1 段深い。利用者が「場所」欄へ貼るのと同じ正規 URL の形。
+    // The limiting is one level deeper than the base. The canonical URL form, the same as what the
+    // user pastes into the "Location" field.
     let under = segments(&[("0", "Box"), ("99", "Work"), ("100", "2024")]).to_canonical_url();
 
     let store = TagManager::new();
@@ -2546,22 +2639,24 @@ fn a_location_scoped_rule_matches_below_a_shallower_server_search_base() {
 
     let names: Vec<String> =
         collect_directory(&search_fs, Path::new("search://box%3A%2F%2F99?q=x"))
-            .expect("検索が成功する")
+            .expect("the search should succeed")
             .iter()
             .map(|i| i.name.clone())
             .collect();
     assert_eq!(
         names,
         vec!["nested.txt"],
-        "基点で代表していると 0 件（基点 `Work` は限定 `2024` の配下ではない）"
+        "represented by the base it gives 0 items (the base `Work` is not under the limiting `2024`)"
     );
 }
 
-/// アカウントのルートまで揃わないチェーンからは**ロケーションを組まない**（#1947 × #1821）。
+/// **No location is built** from a chain that is not complete up to the account root
+/// (#1947 × #1821).
 ///
-/// ごみ箱（id `1`）を頭に持つチェーンから `box://0:Box/…` を組むと、**自己整合するのに
-/// 実在しない場所**を指す値になり、受け取り側の照合では気付けない（#1778）。場所の限定は
-/// そこで基点で代表する側へ倒れる——確かめられないものを除外する、いつもの倒し方。
+/// Building `box://0:Box/…` from a chain with the trash (id `1`) at its head would give a value
+/// that **points at a nonexistent place although it is self-consistent**, and the matching on the
+/// receiving side cannot notice (#1778). The limiting by location then falls to the side that
+/// represents it by the base — the usual way of falling: exclude what cannot be confirmed.
 #[test]
 fn search_location_is_not_built_from_a_chain_that_misses_the_account_root() {
     let mut server = Server::new();
@@ -2593,22 +2688,24 @@ fn search_location_is_not_built_from_a_chain_that_misses_the_account_root() {
     let rel = sink
         .items
         .first()
-        .expect("1 件返る")
+        .expect("one item returned")
         .relative_dir
         .as_ref()
-        .expect("所在は載る（#1819）");
+        .expect("the location is carried (#1819)");
     assert!(
         rel.location().is_none(),
-        "ルートまで揃わないチェーンからロケーションを組んではならない"
+        "no location may be built from a chain that is not complete up to the root"
     );
 }
 
-/// **フォールバックの所在は表示専用**で、階層再現コピー（#1645）の配置には使わない（#1819）。
+/// **The fallback location is display-only**, and is not used for the placement of
+/// hierarchy-reproducing copy (#1645) (#1819).
 ///
-/// 起点がチェーンに無いときに組む所在は「ルートから始まる絶対パス」なので、これを宛先の下へ
-/// 再現すると `dest\Box\Other\` という無意味なフォルダーが実際に作られる。腕の誤りが表示だけ
-/// でないことを、`TransferSource` を通した実際の配置で縛る——`RelativeLocation::new` へ戻すと
-/// ここが落ちる。
+/// The location built when the origin is not in the chain is an "absolute path starting from the
+/// root", so reproducing it under the destination would actually create a meaningless folder
+/// `dest\Box\Other\`. That the error of the arm is not only a matter of display is pinned by the
+/// actual placement through `TransferSource` — going back to `RelativeLocation::new` makes this
+/// fail.
 #[test]
 fn fallback_location_is_absolute_so_keepdir_transfer_does_not_reproduce_it() {
     use crate::domain::file_system::TransferSource;
@@ -2640,33 +2737,34 @@ fn fallback_location_is_absolute_so_keepdir_transfer_does_not_reproduce_it() {
     )
     .unwrap();
 
-    let item = sink.items.first().expect("1 件返る");
-    let rel = item.relative_dir.as_ref().expect("所在が載る");
+    let item = sink.items.first().expect("one item returned");
+    let rel = item.relative_dir.as_ref().expect("the location is carried");
     assert_eq!(rel.display(), "Box/Other");
 
     let fs: Arc<dyn crate::domain::file_system::FileSystem> =
         Arc::new(create_test_fs(&server.url()));
     let source = TransferSource::all_from(vec![item.path.clone()], vec![item.name.clone()], &fs)
         .pop()
-        .expect("1 件")
+        .expect("one item")
         .with_rel_dir(Some(rel));
     assert!(
         source.rel_dir.is_empty(),
-        "絶対所在は宛先の下に再現しない（{:?} が切られようとしている）",
+        "an absolute location is not reproduced under the destination ({:?} is about to be cut)",
         source.rel_dir
     );
 }
 
-/// **擬似ルートの名前を `Box` へ書き換えない**（#1821）。
+/// **The name of a pseudo root is not rewritten to `Box`** (#1821).
 ///
-/// 検索の絶対所在の頭は表示専用（[`RelativeLocation::root`]・`placement_segments` が落とす）
-/// なので、ここでは Box が返した名前をそのまま置く。ごみ箱（id `1`）はアカウントのルート
-/// （id `0`）ではないので `Box` へ揃える相手が無く、揃えるとごみ箱の項目が「Box 直下にある」
-/// と読める嘘になる。`None`（＝所在は起点そのもの）へ倒せないのは #1819 と同じ理由。
+/// The head of a search's absolute location is display-only ([`RelativeLocation::root`]; dropped
+/// by `placement_segments`), so the name Box returned is placed as is here. The trash (id `1`) is
+/// not the account root (id `0`), so there is nothing to match to `Box`, and matching would be a
+/// lie that lets an item in the trash read as "directly under Box". The reason it cannot fall back
+/// to `None` (= the location is the origin itself) is the same as #1819.
 ///
-/// この腕はごみ箱を列挙する経路がまだ無いため実行時には到達しない（`search_page` は
-/// `trash_content` を送らない）。将来ごみ箱の閲覧を足したときに綴りが割れないよう、
-/// 契約としてここで縛る。
+/// This arm is not reached at run time because there is not yet a route that enumerates the trash
+/// (`search_page` does not send `trash_content`). It is pinned here as a contract so that the
+/// spelling does not split when viewing the trash is added in the future.
 #[test]
 fn search_location_keeps_box_own_name_for_pseudo_roots_other_than_the_account_root() {
     let mut server = Server::new();
@@ -2695,34 +2793,35 @@ fn search_location_keeps_box_own_name_for_pseudo_roots_other_than_the_account_ro
     )
     .unwrap();
 
-    let item = sink.items.first().expect("1 件返る");
+    let item = sink.items.first().expect("one item returned");
     let rel = item
         .relative_dir
         .as_ref()
-        .expect("所在が載る（空欄へは倒さない）");
+        .expect("the location is carried (it does not fall back to blank)");
     assert_eq!(
         rel.display(),
         "ごみ箱",
-        "アカウントのルート以外の擬似ルートは Box の綴りのまま出す"
+        "a pseudo root other than the account root is shown with Box's own spelling"
     );
     assert_eq!(
         rel.root(),
         Some("ごみ箱"),
-        "割り戻せない頭はセグメントの外（＝階層再現コピーが宛先に作らない）"
+        "the head that cannot be split back is outside the segments (= hierarchy-reproducing copy does not create it at the destination)"
     );
     assert!(
         rel.segments().is_empty(),
-        "頭より下が無いので列は空（{:?}）",
+        "nothing is below the head, so the column is empty ({:?})",
         rel.segments()
     );
 }
 
-/// 名前を持たない頭でも**絶対所在のまま**保つ（#1821）。
+/// A head that has no name is also kept **as an absolute location** (#1821).
 ///
-/// `BoxParent::name` は `#[serde(default)]` なので、応答が欠ければ空文字になる。空文字を
-/// [`RelativeLocation::absolute`] へ渡すと `root` が `None` になり——つまり**相対所在へ落ち**、
-/// 頭より下が無ければ所在ごと `None`（＝「所在は検索起点そのもの」）に化ける。起点の配下に
-/// ない項目にそれを返すのは、綴りが違うより悪い（#1819）。
+/// `BoxParent::name` is `#[serde(default)]`, so it becomes an empty string if the response lacks
+/// it. Passing an empty string to [`RelativeLocation::absolute`] makes `root` `None` — that is, it
+/// **drops to a relative location** — and if nothing is below the head, the whole location turns
+/// into `None` (= "the location is the search origin itself"). Returning that for an item that is
+/// not under the origin is worse than a different spelling (#1819).
 #[test]
 fn search_location_falls_back_to_the_id_when_the_head_has_no_name() {
     let mut server = Server::new();
@@ -2750,19 +2849,20 @@ fn search_location_falls_back_to_the_id_when_the_head_has_no_name() {
     )
     .unwrap();
 
-    let item = sink.items.first().expect("1 件返る");
+    let item = sink.items.first().expect("one item returned");
     let rel = item
         .relative_dir
         .as_ref()
-        .expect("所在は `None`（＝起点そのもの）へ倒さない");
+        .expect("the location does not fall back to `None` (= the origin itself)");
     assert_eq!(
         rel.root(),
         Some("1"),
-        "名乗れない頭は id で代替してでも絶対所在のまま保つ"
+        "a head that cannot name itself is kept as an absolute location even by substituting the id"
     );
 }
 
-/// 能力宣言の境界。送る語が無い条件と空フォルダー条件は引き受けず、再帰走査へ譲る。
+/// The boundary of the capability declaration. A condition with no word to send and an
+/// empty-folder condition are not taken on and are yielded to the recursive scan.
 #[test]
 fn search_capability_requires_a_needle() {
     let fs = create_test_fs("https://api.box.com/2.0");
@@ -2773,22 +2873,25 @@ fn search_capability_requires_a_needle() {
     assert!(!fs.supports_search(base, &SearchQuery::parse_omnibar_text("x empty:folders")));
 }
 
-// ─── #1858 `web_link`（ブックマーク）へ操作を届かせる ──────────────────────────
+// ─── #1858 Making operations reach a `web_link` (bookmark) ──────────────────────────
 //
-// Box の id は種別を持たず、エンドポイントは `files` / `folders` / `web_links` の 3 族に
-// 分かれる。アプリが受け取るのは `box://{id}` だけなので当たるまで順に試すしかない。
-// 以下は **web_link に届くこと**と、**その 3 族目を足してもファイル・フォルダーの往復が
-// 増えないこと**を対で縛る。片方だけだと、族の並びを入れ替える変異が素通りする。
+// A Box id carries no kind, and the endpoints are divided into 3 families: `files` / `folders` /
+// `web_links`. The app receives only `box://{id}`, so there is no choice but to try in turn until
+// one hits. The following pins, as a pair, **that the operations reach a web_link** and **that
+// adding that third family does not increase the round trips for files and folders**. With only
+// one of them, a mutation that swaps the order of the families would slip through.
 
-/// 「その族には無い」応答。本体は読まれない（404 は種別の振り分けにしか使わない）。
+/// The "not in that family" response. The body is not read (the 404 is used only to route by
+/// kind).
 const ITEM_NOT_FOUND: &str = r#"{"type":"error","status":404,"code":"not_found"}"#;
 
-/// 404 を返す腕のモック。1 回だけ当たることまで縛る。
+/// A mock of an arm that returns 404. It is pinned to being hit exactly once.
 async fn missing_item_mock(server: &mut Server, method: &str, path: &str) -> mockito::Mock {
     server
         .mock(method, path)
-        // 取得は `?fields=`、フォルダーの削除は `?recursive=true` を伴う。既定の照合は
-        // クエリ無しにしか当たらないので、族の振り分けだけを見るここでは問わない。
+        // A get comes with `?fields=`, and the deletion of a folder with `?recursive=true`. The
+        // default matching hits only when there is no query, so it is not asked here, where only
+        // the routing by family is looked at.
         .match_query(Matcher::Any)
         .with_status(404)
         .with_body(ITEM_NOT_FOUND)
@@ -2797,12 +2900,13 @@ async fn missing_item_mock(server: &mut Server, method: &str, path: &str) -> moc
         .await
 }
 
-/// 取得は `folders` → `files` → `web_links`（#1858）。
+/// A get goes `folders` → `files` → `web_links` (#1858).
 ///
-/// 実測 2026-08-24: `GET /web_links/{id}` は `fields=` に `size` と `content_modified_at` を
-/// 含めても**返さない**。`BoxEntry` の既定（0 / `None`）で吸収でき、更新日時は `modified_at`
-/// へ落ちる（#1847）——**応答の綴りをそのまま使うことがこの経路の前提**なので、ここでは
-/// 実測どおり両フィールドを欠いた本体を返させる。
+/// Measurement 2026-08-24: `GET /web_links/{id}` does **not return** `size` and
+/// `content_modified_at` even if they are included in `fields=`. This can be absorbed by the
+/// defaults of `BoxEntry` (0 / `None`), and the modified time falls to `modified_at` (#1847) —
+/// **using the spelling of the response as is is the premise of this route**, so here a body that
+/// lacks both fields, as measured, is returned.
 #[tokio::test]
 async fn get_metadata_reaches_the_web_link_endpoint() {
     let mut server = Server::new_async().await;
@@ -2827,28 +2931,28 @@ async fn get_metadata_reaches_the_web_link_endpoint() {
     let item = provider
         .get_metadata(&http!(client, url), Path::new("box://77"))
         .await
-        .expect("web_link のメタデータは引けるべき");
+        .expect("the metadata of a web_link should be retrievable");
 
     assert_eq!(item.name, "bookmark");
     assert_eq!(
         item.file_type,
         FileType::File,
-        "folder 以外は File として通す（一覧と同じ扱い）"
+        "everything but a folder passes as a File (the same treatment as the listing)"
     );
-    assert_eq!(item.size, 0, "web_link は size を返さないので既定 0");
+    assert_eq!(item.size, 0, "a web_link returns no size, so the default 0");
     // 2026-08-24T02:30:01-07:00 = 2026-08-24T09:30:01Z
     assert_eq!(
         item.last_modified,
         Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_787_563_801)),
-        "content_modified_at が無いので modified_at へ落ちるべき（#1847）"
+        "content_modified_at is absent, so it should fall to modified_at (#1847)"
     );
     folder.assert_async().await;
     file.assert_async().await;
     link.assert_async().await;
 }
 
-/// 改名は `files` → `folders` → `web_links`（#1858）。実測 2026-08-24: `PUT /web_links/{id}` に
-/// `name` を載せると 200。
+/// A rename goes `files` → `folders` → `web_links` (#1858). Measurement 2026-08-24: putting `name`
+/// on `PUT /web_links/{id}` gives 200.
 #[tokio::test]
 async fn rename_reaches_the_web_link_endpoint() {
     let mut server = Server::new_async().await;
@@ -2869,15 +2973,16 @@ async fn rename_reaches_the_web_link_endpoint() {
     provider
         .rename(&http!(client, url), Path::new("box://77"), "renamed", None)
         .await
-        .expect("web_link は改名できるべき");
+        .expect("a web_link should be renamable");
 
     file.assert_async().await;
     folder.assert_async().await;
     link.assert_async().await;
 }
 
-/// 移動も同じチェーン。**別名での移動**（#801 の「両方残す」）が送る `{parent, name}` の
-/// 1 往復まで含めて web_link に届く（実測 2026-08-24: `parent` 単独でもこの形でも 200）。
+/// A move goes through the same chain. It reaches a web_link even including the one round trip of
+/// `{parent, name}` that a **move under an alternate name** ("Keep both" of #801) sends
+/// (measurement 2026-08-24: 200 for `parent` alone and for this form).
 #[tokio::test]
 async fn move_reaches_the_web_link_endpoint() {
     let mut server = Server::new_async().await;
@@ -2907,17 +3012,18 @@ async fn move_reaches_the_web_link_endpoint() {
             None,
         )
         .await
-        .expect("web_link は移動できるべき");
+        .expect("a web_link should be movable");
 
     file.assert_async().await;
     folder.assert_async().await;
     link.assert_async().await;
 }
 
-/// 削除も同じチェーン。**`?recursive=true` はフォルダーの腕にだけ付く**——配下を持たない
-/// 種別へ引きずらない。実測 2026-08-24: `DELETE /web_links/{id}` は 204 で、その後
-/// `GET /web_links/{id}/trash` が `item_status:"trashed"` と 30 日後の `purged_at` を返す
-/// ＝ files / folders と同じくごみ箱経由なので `deletes_permanently()` は false のままでよい。
+/// A delete goes through the same chain. **`?recursive=true` is attached only to the folder's
+/// arm** — it is not dragged onto a kind that has no contents. Measurement 2026-08-24:
+/// `DELETE /web_links/{id}` is 204, and afterwards `GET /web_links/{id}/trash` returns
+/// `item_status:"trashed"` and a `purged_at` 30 days later = it goes via the trash just like files
+/// / folders, so `deletes_permanently()` can stay false.
 #[tokio::test]
 async fn delete_reaches_the_web_link_endpoint() {
     let mut server = Server::new_async().await;
@@ -2930,8 +3036,8 @@ async fn delete_reaches_the_web_link_endpoint() {
         .expect(1)
         .create_async()
         .await;
-    // クエリが無いことまで見る。`?recursive=true` を引きずるとここは当たらず、
-    // 「最後の族まで 404」で `PathNotFound` になって落ちる。
+    // Look even at there being no query. If `?recursive=true` were dragged along, this would not
+    // be hit and it would fail with `PathNotFound` from "404 up to the last family".
     let link = server
         .mock("DELETE", "/web_links/77")
         .match_query(Matcher::Missing)
@@ -2946,17 +3052,18 @@ async fn delete_reaches_the_web_link_endpoint() {
     provider
         .delete_one(&http!(client, url), Path::new("box://77"))
         .await
-        .expect("web_link は削除できるべき");
+        .expect("a web_link should be deletable");
 
     file.assert_async().await;
     folder.assert_async().await;
     link.assert_async().await;
 }
 
-/// コピーも同じチェーン。実測 2026-08-24: `POST /web_links/{id}/copy` に `{parent, name}` で 201。
+/// A copy goes through the same chain. Measurement 2026-08-24: `POST /web_links/{id}/copy` with
+/// `{parent, name}` gives 201.
 ///
-/// この 1 本で**コピー・上書きの一時名・複製**の 3 経路が塞がる（#1844 が数えた口はすべて
-/// `copy_one` へ合流する）。
+/// This single test closes the 3 routes of **copy, the temporary name of an overwrite, and
+/// duplicate** (every entry point that #1844 counted merges into `copy_one`).
 #[tokio::test]
 async fn copy_reaches_the_web_link_endpoint() {
     let mut server = Server::new_async().await;
@@ -2986,21 +3093,22 @@ async fn copy_reaches_the_web_link_endpoint() {
             None,
         )
         .await
-        .expect("web_link はコピーできるべき");
+        .expect("a web_link should be copyable");
 
     file.assert_async().await;
     folder.assert_async().await;
     link.assert_async().await;
 }
 
-/// **3 族目を足してもファイル・フォルダーの往復は増えない**（#1858）。
+/// **Adding the third family does not increase the round trips for files and folders** (#1858).
 ///
-/// `web_links` は必ず最後に試す。族の並びを入れ替える変異はここでしか捕まらない——上の
-/// 「届く」テスト群は web_link を先に試しても緑のままになる。
+/// `web_links` is always tried last. A mutation that swaps the order of the families is caught
+/// only here — the "reaches" tests above stay green even if the web_link is tried first.
 #[tokio::test]
 async fn ordinary_items_never_reach_the_web_link_endpoints() {
     let mut server = Server::new_async().await;
-    // 取得はフォルダー先行、更新・削除・コピーはファイル先行。いずれも 1 往復で終わる。
+    // A get is folders first, and update, delete and copy are files first. Each finishes in one
+    // round trip.
     let get = server
         .mock("GET", "/folders/12")
         .match_query(Matcher::Any)
@@ -3029,7 +3137,7 @@ async fn ordinary_items_never_reach_the_web_link_endpoints() {
         .expect(1)
         .create_async()
         .await;
-    // 1 度でも当たれば、稀な種別のために普通の項目が往復を払っている。
+    // If it is hit even once, an ordinary item is paying a round trip for the sake of a rare kind.
     let probes = vec![
         server
             .mock("GET", "/web_links/12")
@@ -3061,15 +3169,15 @@ async fn ordinary_items_never_reach_the_web_link_endpoints() {
     provider
         .get_metadata(&http, Path::new("box://12"))
         .await
-        .expect("フォルダーのメタデータ");
+        .expect("folder metadata");
     provider
         .rename(&http, Path::new("box://10"), "renamed", None)
         .await
-        .expect("ファイルの改名");
+        .expect("file rename");
     provider
         .delete_one(&http, Path::new("box://10"))
         .await
-        .expect("ファイルの削除");
+        .expect("file deletion");
     provider
         .copy_one(
             &http,
@@ -3079,7 +3187,7 @@ async fn ordinary_items_never_reach_the_web_link_endpoints() {
             None,
         )
         .await
-        .expect("ファイルのコピー");
+        .expect("file copy");
 
     get.assert_async().await;
     put.assert_async().await;
@@ -3090,12 +3198,14 @@ async fn ordinary_items_never_reach_the_web_link_endpoints() {
     }
 }
 
-/// **最後の族まで 404 なら `PathNotFound`**（#1858）。
+/// **A 404 up to the last family gives `PathNotFound`** (#1858).
 ///
-/// 以前は最終腕が `check_box_response` を通り、Box の生 JSON を載せた `BoxError` になっていた
-/// ——「消えた項目」と「Box 側の異常」が同じ顔をする。継続の判定を**残りがあるかどうか**で
-/// 行うようにしたので、末尾の `PathNotFound` が実体を持つ。族の先頭名を決め打ちする形
-/// （3 族に増える前の綴り）へ戻すと、`folders` の 404 が握り潰されずに `BoxError` へ化ける。
+/// The last arm used to pass through `check_box_response` and become a `BoxError` carrying Box's
+/// raw JSON — a "vanished item" and a "Box-side anomaly" looked the same. Since the continuation
+/// is now judged by **whether anything remains**, the `PathNotFound` at the end has substance. If
+/// it went back to the form that hard-codes the name of the first family (the spelling from before
+/// it grew to 3 families), the 404 of `folders` would not be swallowed and would turn into a
+/// `BoxError`.
 #[tokio::test]
 async fn a_missing_id_reports_path_not_found_after_every_kind() {
     let mut server = Server::new_async().await;
@@ -3110,20 +3220,20 @@ async fn a_missing_id_reports_path_not_found_after_every_kind() {
     let err = provider
         .delete_one(&http!(client, url), Path::new("box://404404"))
         .await
-        .expect_err("どの族にも無い id は失敗するべき");
+        .expect_err("an id that is in no family should fail");
 
     assert!(
         matches!(err, crate::domain::error::AppError::PathNotFound(ref p) if p == "box://404404"),
-        "3 族すべて 404 なら `box://{{id}}` を載せた PathNotFound: {err:?}"
+        "PathNotFound carrying `box://{{id}}` if all 3 families are 404: {err:?}"
     );
     for m in mocks {
         m.assert_async().await;
     }
 }
 
-// ─── create_file: 排他的作成（#2627）────────────────────────────────────────
+// ─── create_file: exclusive creation (#2627) ────────────────────────────────────────
 
-/// 409 `item_name_in_use`（同名が既にある）は `AlreadyExists`。
+/// A 409 `item_name_in_use` (a same-named item already exists) is `AlreadyExists`.
 #[tokio::test]
 async fn create_file_maps_item_name_in_use_to_already_exists() {
     let mut server = Server::new_async().await;
@@ -3146,7 +3256,8 @@ async fn create_file_maps_item_name_in_use_to_already_exists() {
     );
 }
 
-/// 別の 409 コードは `AlreadyExists` にしない（本文に文字列が含まれるだけでは写さない）。
+/// Another 409 code is not made `AlreadyExists` (it is not mapped merely because the string is
+/// contained in the body).
 #[tokio::test]
 async fn create_file_does_not_map_other_409_to_already_exists() {
     let mut server = Server::new_async().await;

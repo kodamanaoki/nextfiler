@@ -1,12 +1,14 @@
-//! MEGA のノードツリー（#2536）。HTTP を持たない純粋なデータ構造。
+//! The MEGA node tree (#2536). A pure data structure with no HTTP.
 //!
-//! `f`（ノード一覧）の素の応答（[`RawFetch`]）を、セッションのマスター鍵で復号して
-//! ハンドル索引つきのツリーにする。**サーバー応答は信頼しない**: 属性の復号失敗・名前 `n` の欠如・
-//! 鍵の欠如は、そのノードを「名前なし」「鍵なし」のまま保持するだけで panic しない
-//! （mega crate が名前の無いノードで panic した事故の再発防止）。
+//! Decrypts the raw response of `f` (the node list) ([`RawFetch`]) with the session's master key
+//! and turns it into a tree with a handle index. **The server response is not trusted**: a failure
+//! to decrypt the attributes, a missing name `n` and a missing key only leave that node kept as "no
+//! name" or "no key", without panicking (to prevent a recurrence of the incident in which the mega
+//! crate panicked on a node with no name).
 //!
-//! 同じ親に**同名のノードが並びうる**（MEGA は名前の一意性を課さない）ので、子の照会はすべて
-//! 同名を潰さずに返す。
+//! **Nodes with the same name can sit side by side** under the same parent (MEGA does not impose
+//! unique names), so every query for children returns nodes of the same name without collapsing
+//! them.
 
 use std::collections::HashMap;
 use std::time::Instant;
@@ -18,7 +20,8 @@ use super::crypto::{
     FileKey, aes_ecb_decrypt, b64_decode, decrypt_attributes, rsa_raw_decrypt_csid, unpack_file_key,
 };
 
-/// ノードの種別（`t`: 0 ファイル / 1 フォルダー / 2 ルート / 3 Vault / 4 ごみ箱。SDK `nodetype_t`）。
+/// The kind of a node (`t`: 0 file / 1 folder / 2 root / 3 Vault / 4 trash; the SDK's
+/// `nodetype_t`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NodeKind {
     File,
@@ -40,24 +43,24 @@ impl NodeKind {
         }
     }
 
-    /// フォルダーとして子を持てるか（ルート・Vault・ごみ箱を含む）。
+    /// Whether it can have children as a folder (including the root, Vault and trash).
     pub fn is_container(self) -> bool {
         !matches!(self, NodeKind::File)
     }
 }
 
-/// 復号済みのノード鍵。
+/// A decrypted node key.
 #[derive(Clone, PartialEq, Eq)]
 pub enum NodeKey {
-    /// ファイル: 32 バイトの鍵と、それを分解したもの。
+    /// File: the 32-byte key and what it is broken down into.
     File { packed: [u8; 32], key: FileKey },
-    /// フォルダー: 16 バイトの AES 鍵。
+    /// Folder: a 16-byte AES key.
     Folder([u8; 16]),
 }
 
 impl std::fmt::Debug for NodeKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // 鍵の値はログに出さない。
+        // Do not put the key values in the log.
         match self {
             NodeKey::File { .. } => f.write_str("NodeKey::File(..)"),
             NodeKey::Folder(_) => f.write_str("NodeKey::Folder(..)"),
@@ -66,7 +69,7 @@ impl std::fmt::Debug for NodeKey {
 }
 
 impl NodeKey {
-    /// 属性の暗号化に使う AES 鍵。
+    /// The AES key used to encrypt the attributes.
     pub fn attribute_key(&self) -> [u8; 16] {
         match self {
             NodeKey::File { key, .. } => key.aes_key,
@@ -75,33 +78,37 @@ impl NodeKey {
     }
 }
 
-/// ツリーのノード 1 つ。
+/// A single node of the tree.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MegaNode {
     pub handle: String,
     pub parent: Option<String>,
     pub kind: NodeKind,
-    /// 復号できた名前。属性が復号できない・`n` が無いときは `None`（表示は [`display_name`]）。
+    /// The name that could be decrypted. `None` when the attributes cannot be decrypted or `n` is
+    /// missing (the display uses [`display_name`]).
     pub name: Option<String>,
     pub size: u64,
-    /// 更新時刻（UNIX 秒）。属性 `c`（フィンガープリント）から取る。無ければ `None`。
+    /// The modification time (UNIX seconds). Taken from the attribute `c` (the fingerprint).
+    /// `None` if absent.
     pub mtime: Option<i64>,
-    /// 作成時刻（`ts`）。
+    /// The creation time (`ts`).
     pub created: i64,
     pub key: Option<NodeKey>,
-    /// 復号した属性の全体。改名で `n` だけ差し替えて書き戻すため丸ごと保持する。
+    /// The whole of the decrypted attributes. Kept whole because a rename replaces only `n` and
+    /// writes it back.
     pub attributes: Option<Value>,
 }
 
-/// 表示用の名前。名前が復号できなかったノードはハンドルで代用する。
+/// The name for display. A node whose name could not be decrypted is substituted with its handle.
 pub fn display_name(node: &MegaNode) -> String {
     node.name.clone().unwrap_or_else(|| node.handle.clone())
 }
 
-/// 属性 `c`（フィンガープリント）から更新時刻を取る（SDK `FileFingerprint::unserializefingerprint`）。
+/// Takes the modification time from the attribute `c` (the fingerprint) (the SDK's
+/// `FileFingerprint::unserializefingerprint`).
 ///
-/// base64url の中身は `crc(16 バイト) || バイト数(1) || mtime(リトルエンディアン)`
-/// （`Serialize64`）。形が不正なら `None`。
+/// The content of the base64url is `crc(16 bytes) || byte count(1) || mtime(little-endian)`
+/// (`Serialize64`). `None` if the shape is malformed.
 fn mtime_from_fingerprint(text: &str) -> Option<i64> {
     let bytes = b64_decode(text).ok()?;
     let rest = bytes.get(16..)?;
@@ -117,8 +124,9 @@ fn mtime_from_fingerprint(text: &str) -> Option<i64> {
     i64::try_from(mtime).ok()
 }
 
-/// 複合鍵 `<ハンドル>:<鍵>/<ハンドル>:<鍵>…` から、自分のユーザーハンドルの鍵を選ぶ
-/// （SDK `Node::applykey`）。コロンが無ければ全体が鍵。共有ハンドルの鍵は対象外。
+/// From a composite key `<handle>:<key>/<handle>:<key>…`, picks the key of one's own user handle
+/// (the SDK's `Node::applykey`). Without a colon the whole is the key. Keys of shared handles are
+/// out of scope.
 fn select_key_text<'a>(k: &'a str, me: &str) -> Option<&'a str> {
     if k.is_empty() {
         return None;
@@ -132,8 +140,8 @@ fn select_key_text<'a>(k: &'a str, me: &str) -> Option<&'a str> {
         .map(|(_, key)| key)
 }
 
-/// 鍵のテキストを復号する（SDK `MegaClient::decryptkey`）。43 文字（32 バイトの base64url）を
-/// 超えるものは RSA 暗号化（MPI）、以下はマスター鍵の AES-ECB。
+/// Decrypts the text of a key (the SDK's `MegaClient::decryptkey`). One longer than 43 characters
+/// (a 32-byte base64url) is RSA-encrypted (MPI); anything up to that is AES-ECB with the master key.
 fn decrypt_node_key(text: &str, kind: NodeKind, session: &MegaSession) -> Option<NodeKey> {
     let want = if kind == NodeKind::File { 32 } else { 16 };
     let raw: Vec<u8> = if text.len() > 43 {
@@ -159,7 +167,7 @@ fn decrypt_node_key(text: &str, kind: NodeKind, session: &MegaSession) -> Option
     }
 }
 
-/// 素のノードから [`MegaNode`] を作る。未知の種別は `None`。
+/// Builds a [`MegaNode`] from a raw node. An unknown kind gives `None`.
 fn build_node(raw: &RawNode, session: &MegaSession) -> Option<MegaNode> {
     let kind = NodeKind::from_type(raw.t)?;
     let mut node = MegaNode {
@@ -189,7 +197,7 @@ fn build_node(raw: &RawNode, session: &MegaSession) -> Option<MegaNode> {
     Some(node)
 }
 
-/// 属性から名前と更新時刻を反映する。
+/// Reflects the name and the modification time from the attributes.
 fn apply_attribute_fields(node: &mut MegaNode, attributes: &Value) {
     node.name = attributes
         .get("n")
@@ -203,31 +211,36 @@ fn apply_attribute_fields(node: &mut MegaNode, attributes: &Value) {
     }
 }
 
-/// ノードの集まり。
+/// A collection of nodes.
 #[derive(Debug, Clone)]
 pub struct MegaTree {
     nodes: HashMap<String, MegaNode>,
-    /// 親ハンドル → 子ハンドル（取得順）。
+    /// Parent handle → child handles (in fetch order).
     children: HashMap<String, Vec<String>>,
     root: Option<String>,
     vault: Option<String>,
     rubbish: Option<String>,
-    /// 上書きで置き換わったノードの後継（旧ハンドル → 新ハンドル）。MEGA は上書きでハンドルが変わり、
-    /// 旧ノードは一覧から消えるが、書き込み前に組んだ境界パスは旧ハンドルのまま使われ続ける
-    /// （PR#2754 レビュー P2）。ツリーを取り直しても失われないよう FS 側が引き継ぐ。
+    /// The successor of a node replaced by an overwrite (old handle → new handle). With MEGA the
+    /// handle changes on an overwrite and the old node disappears from the listing, but a boundary
+    /// path built before the write keeps being used with the old handle (PR#2754 review P2). The FS
+    /// side carries it over so that it is not lost when the tree is fetched again.
     successors: HashMap<String, String>,
-    /// ツリーが反映しているサーバー状態の通し番号（`f` の応答で始まり、`sc` の適用で進む。#2757）。
+    /// The sequence number of the server state the tree reflects (it starts with the response of `f`
+    /// and advances as `sc` is applied; #2757).
     pub sn: String,
-    /// サーバーに最後に追いついた時刻（`f` の取得、または `sc` で出し切った時刻）。退避路の TTL の起点。
+    /// The time it last caught up with the server (the fetch of `f`, or the time `sc` was drained).
+    /// The origin of the TTL of the fallback route.
     pub synced_at: Instant,
-    /// 最後に追いつこうとした時刻（成否を問わない）。`sc` を引く間隔の起点で、失敗が続いても
-    /// アクセスのたびに再送の待ちを重ねないためにある。
+    /// The time it last tried to catch up (regardless of success). The origin of the interval at
+    /// which `sc` is pulled; it exists so that, even when failures continue, the wait for a retry is
+    /// not stacked on every access.
     pub checked_at: Instant,
 }
 
 impl MegaTree {
-    /// `f` の応答からツリーを作る。自分のユーザーハンドルの鍵だけを使い、共有ノードの鍵は対象外
-    /// （`key` が `None` になる）。44 文字超の鍵は `session.rsa` があれば RSA で復号する。
+    /// Builds the tree from the response of `f`. It uses only the key of one's own user handle, and
+    /// the keys of shared nodes are out of scope (`key` becomes `None`). A key longer than 44
+    /// characters is decrypted with RSA if `session.rsa` is present.
     pub fn from_fetch(raw: RawFetch, session: &MegaSession) -> MegaTree {
         let now = Instant::now();
         let mut tree = MegaTree {
@@ -245,7 +258,8 @@ impl MegaTree {
         tree
     }
 
-    /// 素のノードを加える（`p` の応答の新ノードなど）。同じハンドルが既にあれば置き換える。
+    /// Adds a raw node (such as a new node from the response of `p`). If the same handle already
+    /// exists it is replaced.
     pub fn insert_raw_nodes(&mut self, raw: &[RawNode], session: &MegaSession) {
         for raw_node in raw {
             if let Some(node) = build_node(raw_node, session) {
@@ -273,7 +287,7 @@ impl MegaTree {
         self.nodes.insert(node.handle.clone(), node);
     }
 
-    /// 親の子リストからだけ外す。
+    /// Removes it only from the parent's child list.
     fn detach(&mut self, handle: &str) {
         let Some(parent) = self.nodes.get(handle).and_then(|n| n.parent.clone()) else {
             return;
@@ -283,13 +297,13 @@ impl MegaTree {
         }
     }
 
-    // ─── 照会 ────────────────────────────────────────────────────────
+    // ─── Queries ─────────────────────────────────────────────────────
 
     pub fn get(&self, handle: &str) -> Option<&MegaNode> {
         self.nodes.get(handle)
     }
 
-    /// ノード数。
+    /// The number of nodes.
     pub fn len(&self) -> usize {
         self.nodes.len()
     }
@@ -298,7 +312,7 @@ impl MegaTree {
         self.nodes.is_empty()
     }
 
-    /// 直下の子（取得順）。**同名も潰さずすべて**返す。
+    /// The direct children (in fetch order). Returns **all of them, without collapsing same names**.
     pub fn children(&self, handle: &str) -> Vec<&MegaNode> {
         self.children
             .get(handle)
@@ -306,7 +320,8 @@ impl MegaTree {
             .unwrap_or_default()
     }
 
-    /// 直下の子のうち、名前が `eq(子の名前, name)` を満たすものすべて。名前の復号できない子は含めない。
+    /// All the direct children whose name satisfies `eq(the child's name, name)`. Children whose name
+    /// cannot be decrypted are not included.
     pub fn children_named(
         &self,
         parent: &str,
@@ -319,7 +334,7 @@ impl MegaTree {
             .collect()
     }
 
-    /// Cloud Drive のルート。
+    /// The root of the Cloud Drive.
     pub fn root_handle(&self) -> Option<&str> {
         self.root.as_deref()
     }
@@ -332,11 +347,13 @@ impl MegaTree {
         self.vault.as_deref()
     }
 
-    /// `ancestor` が `node` の**真の祖先**か（`ancestor == node` は偽）。移動先が自分の配下かの検査に使う
-    /// （自分自身への移動は呼び出し側で別に弾く）。
+    /// Whether `ancestor` is a **proper ancestor** of `node` (`ancestor == node` is false). Used to
+    /// check whether the move destination is under oneself (a move onto oneself is rejected
+    /// separately by the caller).
     pub fn is_ancestor(&self, ancestor: &str, node: &str) -> bool {
         let mut current = self.nodes.get(node).and_then(|n| n.parent.as_deref());
-        // 壊れた応答の循環で止まらなくならないよう、段数で打ち切る。
+        // Cut off by the number of levels so that a cycle in a broken response does not keep it from
+        // stopping.
         for _ in 0..=self.nodes.len() {
             let Some(handle) = current else {
                 return false;
@@ -349,8 +366,9 @@ impl MegaTree {
         false
     }
 
-    /// Cloud Drive のルート直下から `handle` までのハンドルの連鎖（`handle` 自身を含む）。
-    /// ルート自身は空 `Vec`。Cloud Drive の配下でない（ごみ箱・Vault・共有・不明）なら `None`。
+    /// The chain of handles from directly under the Cloud Drive root to `handle` (including `handle`
+    /// itself). The root itself is an empty `Vec`. `None` if it is not under the Cloud Drive (trash,
+    /// Vault, shared, unknown).
     pub fn handle_chain(&self, handle: &str) -> Option<Vec<String>> {
         let root = self.root.as_deref()?;
         let mut chain = Vec::new();
@@ -367,16 +385,17 @@ impl MegaTree {
         None
     }
 
-    // ─── 後継（上書きでのハンドル変更） ──────────────────────────────
+    // ─── Successors (handle changes on an overwrite) ─────────────────
 
-    /// 上書きで `old` が `new` に置き換わったことを覚える。
+    /// Remembers that `old` was replaced by `new` through an overwrite.
     pub fn record_successor(&mut self, old: &str, new: &str) {
         if old != new {
             self.successors.insert(old.to_string(), new.to_string());
         }
     }
 
-    /// `handle` の最新の後継（連鎖を辿る）。後継が無ければ `None`。循環しても段数で止まる。
+    /// The latest successor of `handle` (follows the chain). `None` if there is no successor. It
+    /// stops by the number of levels even with a cycle.
     pub fn successor_of(&self, handle: &str) -> Option<&str> {
         let mut current = self.successors.get(handle)?.as_str();
         for _ in 0..self.successors.len() {
@@ -388,19 +407,19 @@ impl MegaTree {
         Some(current)
     }
 
-    /// 後継の表全体（取り直しで次のツリーへ引き継ぐ用）。
+    /// The whole successor table (for carrying over to the next tree when fetched again).
     pub fn successors(&self) -> &HashMap<String, String> {
         &self.successors
     }
 
-    /// 後継の表を差し替える。
+    /// Replaces the successor table.
     pub fn set_successors(&mut self, successors: HashMap<String, String>) {
         self.successors = successors;
     }
 
-    // ─── 差分適用 ────────────────────────────────────────────────────
+    // ─── Applying differences ────────────────────────────────────────
 
-    /// ノードを `new_parent` の配下へ移す（`m` の成功後）。ノードが無ければ `false`。
+    /// Moves the node under `new_parent` (after `m` succeeds). `false` if there is no such node.
     pub fn apply_move(&mut self, handle: &str, new_parent: &str) -> bool {
         if !self.nodes.contains_key(handle) {
             return false;
@@ -416,7 +435,7 @@ impl MegaTree {
         true
     }
 
-    /// ノードと配下のすべてを取り除く（`d` の成功後）。取り除いた数を返す。
+    /// Removes the node and everything under it (after `d` succeeds). Returns the number removed.
     pub fn remove_subtree(&mut self, handle: &str) -> usize {
         if !self.nodes.contains_key(handle) {
             return 0;
@@ -435,7 +454,8 @@ impl MegaTree {
         removed
     }
 
-    /// 属性を差し替える（`a` の成功後）。名前・更新時刻も属性から更新する。ノードが無ければ `false`。
+    /// Replaces the attributes (after `a` succeeds). The name and the modification time are also
+    /// updated from the attributes. `false` if there is no such node.
     pub fn apply_attributes(&mut self, handle: &str, attributes: Value) -> bool {
         let Some(node) = self.nodes.get_mut(handle) else {
             return false;
@@ -445,20 +465,25 @@ impl MegaTree {
         true
     }
 
-    // ─── アクションパケット（sc。#2757） ─────────────────────────────
+    // ─── Action packets (sc; #2757) ──────────────────────────────────
 
-    /// `sc` のアクションパケットの一束を配列の順に適用し、`new_sn` があれば通し番号を進める
-    /// （SDK `procsc` → `sc_newnodes` / `sc_updatenode` / `sc_deltree`）。
+    /// Applies one batch of `sc` action packets in array order, and advances the sequence number if
+    /// there is a `new_sn` (the SDK's `procsc` → `sc_newnodes` / `sc_updatenode` / `sc_deltree`).
     ///
-    /// - `t`（`t.f` と版の `t.f2`）: 未知のハンドルは加える。既知のハンドルは**親の付け替えだけ**で、
-    ///   属性は上書きしない（鍵が無いノードに限り作り直す）。自分の操作もエコーとして届くので、
-    ///   作成の直後に改名したノードの `t` が名前を巻き戻さないようにするため。
-    /// - `u`: 属性 `at` を復号して名前・更新時刻を、`ts` を作成時刻へ反映する。手元に無いノードは無視。
-    /// - `d`: 削除の**予定**に入れるだけで、実際に外すのは一束の終わり。移動は `d`（`m: 1`）の直後に
-    ///   移動した部分木全体の `t` が来る形で届く（実測）ので、その `t` で予定から外れれば消えない。
-    /// - それ以外（`ua` / `fa` / `ph` / `s` / `s2` / `k` …）はツリーの形に関わらないので読み飛ばす。
+    /// - `t` (`t.f` and the versions' `t.f2`): an unknown handle is added. For a known handle it
+    ///   **only re-parents**, and does not overwrite the attributes (it is rebuilt only for a node
+    ///   with no key). The caller's own operations also arrive as echoes, so this is so that the `t`
+    ///   of a node renamed right after it was created does not roll the name back.
+    /// - `u`: decrypts the attribute `at` and reflects the name and the modification time, and `ts`
+    ///   into the creation time. A node that is not at hand is ignored.
+    /// - `d`: only puts it on the **schedule** for deletion, and the actual removal is at the end of
+    ///   the batch. A move arrives in the form of a `t` of the whole moved subtree right after `d`
+    ///   (`m: 1`) (measurement), so if that `t` takes it off the schedule it is not removed.
+    /// - Anything else (`ua` / `fa` / `ph` / `s` / `s2` / `k` …) is skipped because it does not
+    ///   concern the shape of the tree.
     ///
-    /// 同じ束を二度適用しても結果は変わらない（取り直しと差分が重なっても壊れない）。
+    /// Applying the same batch twice does not change the result (it does not break even if a
+    /// re-fetch and a difference overlap).
     pub fn apply_actions(
         &mut self,
         packets: &[Value],
@@ -505,7 +530,7 @@ impl MegaTree {
         summary
     }
 
-    /// `t` のノード 1 つ。
+    /// A single node of `t`.
     fn apply_new_node(&mut self, raw: &RawNode, session: &MegaSession, summary: &mut ApplySummary) {
         let Some(existing) = self.nodes.get(&raw.h) else {
             if let Some(node) = build_node(raw, session) {
@@ -518,7 +543,7 @@ impl MegaTree {
             && let Some(node) = build_node(raw, session)
             && node.key.is_some()
         {
-            // 鍵が無かったノードだけは作り直す（SDK: NO_KEY のときだけ `a` / `k` を更新する）。
+            // Only a node that had no key is rebuilt (SDK: `a` / `k` are updated only for NO_KEY).
             self.insert(node);
             summary.updated += 1;
             return;
@@ -529,7 +554,7 @@ impl MegaTree {
         }
     }
 
-    /// `u` 1 つ。反映したら `true`。
+    /// A single `u`. `true` if it was reflected.
     fn apply_update(&mut self, packet: &Value, session: &MegaSession) -> bool {
         let Some(handle) = packet.get("n").and_then(Value::as_str) else {
             return false;
@@ -560,18 +585,18 @@ impl MegaTree {
     }
 }
 
-/// [`MegaTree::apply_actions`] の結果（ログと計測用）。
+/// The result of [`MegaTree::apply_actions`] (for logging and measurement).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct ApplySummary {
-    /// 新しく加えたノード。
+    /// Nodes newly added.
     pub added: usize,
-    /// 親を付け替えたノード。
+    /// Nodes whose parent was changed.
     pub moved: usize,
-    /// 属性（または鍵）を更新したノード。
+    /// Nodes whose attributes (or key) were updated.
     pub updated: usize,
-    /// 取り除いたノード（配下を含む）。
+    /// Nodes removed (including those beneath).
     pub removed: usize,
-    /// ツリーに関わらないので読み飛ばしたパケット。
+    /// Packets skipped because they do not concern the tree.
     pub ignored: usize,
 }
 

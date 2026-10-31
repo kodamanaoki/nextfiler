@@ -1,16 +1,21 @@
-//! FS 境界のパスとノードツリーの対応（#2536）。
+//! The correspondence between the paths at the FS boundary and the node tree (#2536).
 //!
-//! MEGA は同じ親に**同名のノードが並びうる**ので、名前でノードを指せない。境界パスは名前でなく
-//! **ハンドルの連鎖**で表す: `/`（Cloud Drive のルート）と `/<h1>/<h2>/…`（ルート直下から順に、
-//! 各ノードの 8 文字のハンドル）。表示名とパスの区間が一致しない FS なので、名前で子のパスを組む
-//! 経路（`child_for_listing_item` 等）を使わず、行の境界パスから組むこと（Seafile #2537 と同じ罠）。
+//! MEGA can have **nodes with the same name side by side** under the same parent, so a node cannot
+//! be pointed at by name. The boundary path is expressed not by names but by a **chain of handles**:
+//! `/` (the root of the Cloud Drive) and `/<h1>/<h2>/…` (the 8-character handle of each node, in
+//! order from directly under the root). Because this is an FS in which the display name and the
+//! segment of the path do not match, build the path from the boundary path of the row, without using
+//! the routes that build a child's path from its name (`child_for_listing_item` and the like) (the
+//! same trap as Seafile #2537).
 //!
-//! 最後の区間だけは名前や旧ハンドルでもよい（[`resolve`]。ジョブ層が書き込み前に組んだパスを
-//! 書き込み後も使うため）。例外として、新規ファイルの宛先（`requires_create_before_write() == false` の FS では、ジョブ層が
-//! `join_child(親の境界パス, 名前)` で合成する）は最後の 1 区間だけが**これから作る名前**になる。
-//! それを読むのが [`resolve_for_write`]。
+//! Only the last segment may also be a name or an old handle ([`resolve`]; because the job layer
+//! keeps using, after the write, the path it built before the write). As an exception, in the
+//! destination of a new file (in an FS with `requires_create_before_write() == false`, the job layer
+//! composes it as `join_child(the parent's boundary path, name)`) only the last segment is **the
+//! name about to be created**. [`resolve_for_write`] is what reads it.
 //!
-//! HTTP に依存しない純粋な変換だけを持つ。Windows の `\` 区切りも `/` と同じに受ける。
+//! It holds only pure conversions that do not depend on HTTP. A Windows `\` separator is accepted
+//! the same as `/`.
 
 use std::path::{Path, PathBuf};
 
@@ -19,10 +24,10 @@ use crate::domain::error::AppError;
 
 type Result<T> = std::result::Result<T, AppError>;
 
-/// ノードハンドルの長さ（base64url 8 文字）。
+/// The length of a node handle (8 base64url characters).
 const HANDLE_LEN: usize = 8;
 
-/// ハンドルの形（base64url 8 文字）か。
+/// Whether it has the shape of a handle (8 base64url characters).
 pub fn is_handle(text: &str) -> bool {
     text.len() == HANDLE_LEN
         && text
@@ -30,7 +35,7 @@ pub fn is_handle(text: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
-/// 区切り（`/`・`\`）で分けた空でない区間。
+/// The non-empty segments split by the separators (`/`, `\`).
 fn segments(path: &Path) -> Vec<String> {
     path.to_string_lossy()
         .replace('\\', "/")
@@ -44,8 +49,8 @@ fn invalid_path(path: &Path, why: &str) -> AppError {
     AppError::InvalidPath(format!("{}: {why}", path.to_string_lossy()).into())
 }
 
-/// 境界パスをハンドルの連鎖にする。`/` は空の連鎖。区間がハンドルの形でなければ `InvalidPath`
-/// （`.` / `..` / 名前そのものを含む）。
+/// Turns a boundary path into a chain of handles. `/` is the empty chain. If a segment does not have
+/// the shape of a handle it is `InvalidPath` (including `.` / `..` / a name itself).
 pub fn parse_boundary(path: &Path) -> Result<Vec<String>> {
     let chain = segments(path);
     match chain.iter().find(|s| !is_handle(s)) {
@@ -57,19 +62,20 @@ pub fn parse_boundary(path: &Path) -> Result<Vec<String>> {
     }
 }
 
-/// ハンドルの連鎖から境界パスを作る。空の連鎖は `/`。
+/// Builds a boundary path from a chain of handles. The empty chain is `/`.
 pub fn boundary_from_chain(chain: &[String]) -> PathBuf {
     PathBuf::from(format!("/{}", chain.join("/")))
 }
 
-/// 親の境界パスの下に子のハンドルを連ねる。
+/// Appends the child's handle under the parent's boundary path.
 pub fn child_boundary(parent: &Path, handle: &str) -> PathBuf {
     let parent = parent.to_string_lossy().replace('\\', "/");
     let parent = parent.trim_end_matches('/');
     PathBuf::from(format!("{parent}/{handle}"))
 }
 
-/// 連鎖をルートから順にたどる。各段で親子関係を検証し、ずれていれば `PathNotFound`。
+/// Follows the chain in order from the root. At each step it verifies the parent-child relationship
+/// and gives `PathNotFound` if it is off.
 fn walk<'a>(tree: &'a MegaTree, chain: &[String], path: &Path) -> Result<&'a MegaNode> {
     let not_found = || AppError::PathNotFound(path.to_string_lossy().into_owned());
     let root = tree
@@ -87,9 +93,10 @@ fn walk<'a>(tree: &'a MegaTree, chain: &[String], path: &Path) -> Result<&'a Meg
     Ok(current)
 }
 
-/// 最後の区間を、親の子から (1) そのハンドルを持つノード (2) ハンドルの形なら、上書きで置き換わった
-/// 後継（同じ親の子であるもの） (3) 名前の完全一致（大小区別。同名が複数なら先頭＝`resolve_existing` と
-/// 同じ規則）の順で探す。
+/// Looks for the last segment among the parent's children in this order: (1) the node that has that
+/// handle; (2) if it has the shape of a handle, the successor that replaced it by an overwrite (one
+/// that is a child of the same parent); (3) an exact match of the name (case-sensitive; if several
+/// have the same name, the first = the same rule as `resolve_existing`).
 fn find_last<'a>(tree: &'a MegaTree, parent: &MegaNode, last: &str) -> Option<&'a MegaNode> {
     let in_parent = |node: &&MegaNode| node.parent.as_deref() == Some(parent.handle.as_str());
     if is_handle(last) {
@@ -109,12 +116,14 @@ fn find_last<'a>(tree: &'a MegaTree, parent: &MegaNode, last: &str) -> Option<&'
         .next()
 }
 
-/// 境界パスのノードを引く。空の連鎖はルートノード。
+/// Looks up the node of a boundary path. The empty chain is the root node.
 ///
-/// 最後の区間より前はハンドルの連鎖として厳密に検証する。**最後の区間**はハンドル・旧ハンドル
-/// （後継へ読み替え）・名前のいずれでもよい（[`find_last`] の順）。ジョブ層は書き込み先を
-/// `親の連鎖/名前` で合成し、上書き前のハンドルのまま記録して後で引くため（PR#2754 レビュー P2）。
-/// 未知のハンドル形の文字列は名前として引く（`IMG_0001` のような 8 文字の名前が実在する）。
+/// Everything before the last segment is verified strictly as a chain of handles. The **last
+/// segment** may be a handle, an old handle (read as its successor) or a name (in the order of
+/// [`find_last`]). This is because the job layer composes the write destination as
+/// `the parent's chain/name`, records it with the handle from before the overwrite, and looks it up
+/// later (PR#2754 review P2). A string of an unknown handle shape is looked up as a name (a
+/// 8-character name such as `IMG_0001` really exists).
 pub fn resolve<'a>(tree: &'a MegaTree, path: &Path) -> Result<&'a MegaNode> {
     let mut chain = segments(path);
     let Some(last) = chain.pop() else {
@@ -134,25 +143,28 @@ pub fn resolve<'a>(tree: &'a MegaTree, path: &Path) -> Result<&'a MegaNode> {
         .ok_or_else(|| AppError::PathNotFound(path.to_string_lossy().into_owned()))
 }
 
-/// 書き込み先の解決結果。
+/// The result of resolving a write destination.
 #[derive(Debug, Clone, PartialEq)]
 pub enum WriteTarget<'a> {
-    /// 既に在るノード（上書き・既存への書き込み）。
+    /// A node that already exists (an overwrite, a write to an existing one).
     Existing(&'a MegaNode),
-    /// これから作る項目。`name` は最後の区間の文字列そのもの。
+    /// An item about to be created. `name` is the string of the last segment as it is.
     New { parent: &'a MegaNode, name: String },
 }
 
-/// 書き込み先の境界パスを解く。最後の区間より前は [`resolve`] と同じくハンドルの連鎖として
-/// 厳密に検証する（ずれは `PathNotFound`、親がフォルダー／ルート系でなければ `InvalidPath`）。
+/// Resolves the boundary path of a write destination. Everything before the last segment is
+/// verified strictly as a chain of handles, the same as [`resolve`] (a mismatch is `PathNotFound`,
+/// and if the parent is not a folder / root kind it is `InvalidPath`).
 ///
-/// 最後の区間は [`resolve`] と同じ順（ハンドル → 後継 → 名前の完全一致）で既存ノードに解け、
-/// 見つかれば [`WriteTarget::Existing`]（名前一致も既存＝**上書き**。パスベース FS の「既存パスへの
-/// `open_write` は上書き」と同じ意味。リモート編集が同じパスへ繰り返し書き戻すと、1 回目の上書きで
-/// 旧ハンドルが消えても後継で同じ実体に当たる）。どれも無いときだけ、その文字列を名前として
-/// [`WriteTarget::New`]。**ハンドルの形をした未知の文字列は名前として扱う**ので、後継の表に無い消えた
-/// ハンドルは名前として新規作成されうる。空・`.`・`..` の名前は `InvalidPath`。`/` だけならルートノードの
-/// `Existing`。
+/// The last segment resolves to an existing node in the same order as [`resolve`] (handle →
+/// successor → exact match of the name), and if found it is [`WriteTarget::Existing`] (a name match
+/// is also existing = an **overwrite**. The same meaning as "`open_write` to an existing path is an
+/// overwrite" in a path-based FS. When a remote edit writes back to the same path repeatedly, even
+/// if the old handle disappears with the first overwrite, the successor reaches the same actual
+/// item). Only when none exists is the string a [`WriteTarget::New`] as a name. **An unknown string
+/// that has the shape of a handle is treated as a name**, so a vanished handle that is not in the
+/// successor table can be newly created as a name. An empty name, `.` or `..` is `InvalidPath`. A
+/// bare `/` is `Existing` of the root node.
 pub fn resolve_for_write<'a>(tree: &'a MegaTree, path: &Path) -> Result<WriteTarget<'a>> {
     let mut chain = segments(path);
     let Some(last) = chain.pop() else {

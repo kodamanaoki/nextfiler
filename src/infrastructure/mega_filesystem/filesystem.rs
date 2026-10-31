@@ -1,45 +1,55 @@
-//! `FileSystem` / [`WritableFileSystem`] の MEGA 実装（#2536）。
+//! The MEGA implementation of `FileSystem` / [`WritableFileSystem`] (#2536).
 //!
-//! 非同期 reqwest（[`MegaClient`]）を [`block_on_async`] で同期契約へ橋渡しする（Seafile / S3 /
-//! WebDAV と同じ async→sync 方式）。
+//! It bridges the async reqwest ([`MegaClient`]) to the synchronous contract with
+//! [`block_on_async`] (the same async→sync approach as Seafile / S3 / WebDAV).
 //!
-//! # ノードツリーを丸ごと持つ
+//! # It holds the whole node tree
 //!
-//! MEGA には「フォルダーの中身を引く」API が無く、アカウントの全ノードを `f` で一度に取る。
-//! 初回アクセスで取得して [`MegaTree`] にし、以後は**最後に追いつこうとしてから
-//! [`DEFAULT_SC_POLL_INTERVAL`] を過ぎていたら**、`f` の応答の `sn` を起点に `sc`（アクション
-//! パケット）を引いて差分だけ反映する（#2757）。全量の取り直しは退避路: `sc` が `-6`（`sn` が古すぎる）
-//! を返したとき、または通信の失敗が続いて最後に追いついてから [`DEFAULT_TREE_TTL`] を過ぎたとき。
-//! 自分の操作（作成・改名・移動・削除・アップロード）は応答でツリーへ直接反映するので、`sc` を
-//! 待たずに一覧へ出る（同じ操作のエコーも `sc` で届くが、適用は冪等）。ツリーのロックは参照と
-//! 差し替えのときだけ持ち、通信の間は持たない（`f` の取得が競合して二重になるのは許容する）。
+//! MEGA has no API to "look up the contents of a folder", and fetches all the nodes of the account
+//! at once with `f`. It is fetched on the first access and made into a [`MegaTree`], and from then
+//! on, **if [`DEFAULT_SC_POLL_INTERVAL`] has passed since it last tried to catch up**, it pulls `sc`
+//! (action packets) starting from the `sn` of the `f` response and reflects only the difference
+//! (#2757). A full re-fetch is the fallback route: when `sc` returns `-6` (`sn` is too old), or when
+//! communication failures continue and [`DEFAULT_TREE_TTL`] has passed since it last caught up.
+//! One's own operations (create, rename, move, delete, upload) are reflected directly into the tree
+//! from the response, so they appear in the listing without waiting for `sc` (the echo of the same
+//! operation also arrives by `sc`, but applying it is idempotent). The tree lock is held only for
+//! reference and replacement, and not during communication (it is tolerated that fetches of `f` race
+//! and are doubled).
 //!
-//! # 境界パスはハンドルの連鎖
+//! # The boundary path is a chain of handles
 //!
-//! 同じ親に**同名のノードが並びうる**（実測: サーバーは拒まない）ので、名前でノードを指せない。
-//! 境界パスは `/`（Cloud Drive のルート）と `/<h>/<h>/…`（[`path`]）。表示名とパスの区間が一致しない
-//! FS なので、名前でパスを組む経路は使わず、一覧の行の境界パスから組むこと（Seafile #2537 と同じ罠）。
+//! **Nodes with the same name can sit side by side** under the same parent (measurement: the server
+//! does not refuse), so a node cannot be pointed at by name. The boundary path is `/` (the root of
+//! the Cloud Drive) and `/<h>/<h>/…` ([`path`]). Because this is an FS in which the display name and
+//! the segment of the path do not match, do not use the routes that build a path from a name; build
+//! it from the boundary path of the listing row (the same trap as Seafile #2537).
 //!
-//! # 衝突の扱い
+//! # Handling conflicts
 //!
-//! サーバーは同名の作成・改名・移動・コピーを拒まないので、**事前に宛先の同名を確かめる**。
-//! 作成・改名・複製は同名があれば `AlreadyExists`。コピー・移動は競合ダイアログ
-//! （[`ConflictResolver`]）に委ねる: 上書きは「**先に着地させ、そのあと古い宛先をごみ箱へ移す**」の
-//! 順で、どこで失敗しても内容を失わない。フォルダーが絡む上書きは未対応（`OverwriteUnsupported`）。
+//! The server does not refuse creating, renaming, moving or copying onto the same name, so **the
+//! same name at the destination is checked beforehand**. Creating, renaming and duplicating give
+//! `AlreadyExists` if the same name exists. Copy and move are left to the conflict dialog
+//! ([`ConflictResolver`]): an overwrite goes in the order "**land first, then move the old
+//! destination to the trash**", so the content is not lost wherever it fails. An overwrite involving
+//! a folder is unsupported (`OverwriteUnsupported`).
 //!
-//! # 削除
+//! # Deletion
 //!
-//! 通常の削除は**ごみ箱（Rubbish Bin）への移動**（`m`）。`m` はノードのハンドルを変えないので、
-//! 削除時の正規の境界パス `/<連鎖>/<ハンドル>` を復元の鍵（[`TrashedItem::trash`]）にする（#2756）——
-//! 末尾がノード、その手前（無ければルート）が元の親。`Z` は元の親へ `m` で戻す
-//! （[`restore_trashed`](WritableFileSystem::restore_trashed)）。サーバーは同名を拒まないので、戻す前に
-//! サーバーに追いついて（`sc`。追いつけなければ `f`）元の親の同名を確かめる。恒久削除（`d`）は
-//! ごみ箱を経由しない。
+//! A normal deletion is a **move to the trash (Rubbish Bin)** (`m`). `m` does not change the node's
+//! handle, so the canonical boundary path at the time of deletion, `/<chain>/<handle>`, is made the
+//! restore key ([`TrashedItem::trash`]) (#2756) — the end is the node, and what precedes it (the
+//! root if none) is the original parent. `Z` puts it back to the original parent with `m`
+//! ([`restore_trashed`](WritableFileSystem::restore_trashed)). The server does not refuse the same
+//! name, so before restoring it catches up with the server (`sc`; `f` if it cannot catch up) and
+//! checks the same name in the original parent. A permanent deletion (`d`) does not go through the
+//! trash.
 //!
-//! # 上書きは新ノードができる
+//! # An overwrite produces a new node
 //!
-//! 既存ファイルへの書き込みは `p` の `ov` で新しいノードを作る（旧ノードは一覧から消える。実測）。
-//! 上書き後は**ハンドルが変わる**ので、呼び出し側が掴んだ旧ハンドルの境界パスは無効になる。
+//! Writing to an existing file creates a new node with the `ov` of `p` (the old node disappears from
+//! the listing; measurement). After an overwrite the **handle changes**, so a boundary path with the
+//! old handle that the caller holds becomes invalid.
 
 use crate::application::unique_name::resolve_duplicate_name;
 use crate::domain::error::AppError;
@@ -74,33 +84,37 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// 退避路の TTL: `sc` で追いつけない（通信の失敗が続く）とき、最後に追いついてからこれを過ぎたら
-/// `f` で全体を取り直す。それまでは手元のツリーで進む。
+/// The TTL of the fallback route: when `sc` cannot catch up (communication failures continue), once
+/// this has passed since it last caught up, the whole is fetched again with `f`. Until then it goes
+/// on with the tree at hand.
 pub const DEFAULT_TREE_TTL: Duration = Duration::from_secs(30);
 
-/// `sc` を引く間隔（最後に追いつこうとしてからの経過）。他クライアントの変更はこの間隔で見える。
-/// `sc` は追いついていても 1 往復（実測で約 0.9 秒）かかり、その間アクセスした操作が待つので、
-/// 転送が続く間に毎回は引かない。
+/// The interval at which `sc` is pulled (the time elapsed since it last tried to catch up). Changes
+/// by other clients become visible at this interval. `sc` takes one round trip (about 0.9 seconds by
+/// measurement) even when already caught up, and the operation accessing in the meantime waits, so it
+/// is not pulled every time while transfers continue.
 pub const DEFAULT_SC_POLL_INTERVAL: Duration = Duration::from_secs(10);
 
-/// 1 回の追いつきで `sc` を引く上限（`ir: 1` の続きと、競合での引き直しを合わせて）。
+/// The upper limit on pulling `sc` in one catch-up (the continuation of `ir: 1` and re-pulls on
+/// conflicts combined).
 const MAX_SC_ROUNDS: u32 = 8;
 
-/// [`MegaFileSystem::sync_actions`] の結果。
+/// The result of [`MegaFileSystem::sync_actions`].
 enum CatchUp {
-    /// 追いついた（またはツリーが差し替わって差分が要らなくなった）。
+    /// Caught up (or the tree was replaced and the difference is no longer needed).
     Done,
-    /// `sn` が古すぎる。`f` から取り直す。
+    /// `sn` is too old. Fetch again from `f`.
     Resync,
-    /// 上限（[`MAX_SC_ROUNDS`]）まで引いても出し切れなかった（適用した分はツリーに入っている）。
+    /// It could not be drained even after pulling up to the limit ([`MAX_SC_ROUNDS`]) (what was
+    /// applied is in the tree).
     Unsettled,
 }
 
-/// 新しいフォルダーを `p` で作るときのクライアント側の仮ハンドル（SDK の `makeDirectory` と同じ
-/// ゼロハンドル）。サーバーが実ハンドルを振り直す。
+/// The client-side temporary handle when a new folder is created with `p` (the same zero handle as
+/// the SDK's `makeDirectory`). The server reassigns the real handle.
 const NEW_NODE_PLACEHOLDER: &str = "AAAAAAAA";
 
-/// 共有されるツリー。`None` は未取得。
+/// The shared tree. `None` means not fetched.
 type TreeState = Option<MegaTree>;
 type SharedTree = Arc<Mutex<TreeState>>;
 
@@ -108,9 +122,10 @@ fn lock(tree: &SharedTree) -> MutexGuard<'_, TreeState> {
     tree.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// 自分の操作の結果をツリーへ反映し、`generation` を進める（`sc` の応答待ちと競合したことを
-/// [`MegaFileSystem::sync_actions`] が知るため。#2757）。ツリー未取得（次のアクセスで取得し直す）や
-/// セッションが無いときは何もしない。
+/// Reflects the result of one's own operation into the tree and advances `generation` (so that
+/// [`MegaFileSystem::sync_actions`] knows it raced with waiting for the response of `sc`; #2757).
+/// It does nothing when the tree has not been fetched (it will be fetched again on the next access)
+/// or there is no session.
 fn update_tree(
     tree: &SharedTree,
     client: &MegaClient,
@@ -132,53 +147,64 @@ enum Verb {
     Move,
 }
 
-/// スレッドの直前の `open_write`: 渡されたパスと、書き込みが作ったノードのハンドルの受け皿（#2763）。
+/// The thread's previous `open_write`: the path passed, and the catcher for the handle of the node
+/// the write created (#2763).
 type PendingLanding = (PathBuf, Arc<Mutex<Option<String>>>);
 
-/// MEGA アカウント 1 つ（＋ログインセッション 1 つ）を表すファイルシステム。
+/// A file system that represents one MEGA account (+ one sign-in session).
 pub struct MegaFileSystem {
     client: Arc<MegaClient>,
-    /// ログイン名（メールアドレス）。ルートの表示名にする。
+    /// The sign-in name (email address). Made the display name of the root.
     login: String,
     tree: SharedTree,
-    /// 上書きで置き換わったノードの後継（旧ハンドル → 新ハンドル）。ツリーを取り直すと消える
-    /// ので FS 側にも持ち、取り直し後の新しいツリーへ引き継ぐ（リモート編集は取得時のパスへ何度も
-    /// 書き戻す。PR#2754 レビュー P2）。
+    /// The successors of nodes replaced by an overwrite (old handle → new handle). They vanish when
+    /// the tree is fetched again, so the FS side holds them too and carries them over to the new tree
+    /// after the re-fetch (a remote edit writes back repeatedly to the path from the time of
+    /// fetching; PR#2754 review P2).
     successors: Arc<Mutex<HashMap<String, String>>>,
-    /// スレッドごとの**直前の** `open_write`（渡されたパスと、書き込みが作ったノードのハンドルの
-    /// 受け皿。#2763）。ジョブ層は書き込みを終えた同じワーカースレッドで、次の書き込みの前に
-    /// [`landed_identity`](WritableFileSystem::landed_identity) で引き取る。
+    /// Each thread's **previous** `open_write` (the path passed, and the catcher for the handle of
+    /// the node the write created; #2763). The job layer picks it up with
+    /// [`landed_identity`](WritableFileSystem::landed_identity) on the same worker thread that
+    /// finished the write, before the next write.
     ///
-    /// 鍵をパスでなくスレッドにするのは、同じパスへの書き込みが別のスレッド（別レーンのジョブ・
-    /// リモート編集の書き戻し）で並ぶと、パスの鍵では受け皿を取り違えるため。1 スレッドの書き込みは
-    /// 逐次なので、そのスレッドの直前の 1 件だけ持てば足りる——引き取られない書き込み（展開・
-    /// 分割など）もスレッドの数しか溜まらない。
+    /// The key is the thread rather than the path because, if writes to the same path line up on
+    /// different threads (jobs in different lanes, a remote edit's write-back), a path key would mix
+    /// up the catchers. A thread's writes are sequential, so holding only that thread's previous one
+    /// is enough — writes that are not picked up (extraction, splitting, etc.) also accumulate only
+    /// as many as there are threads.
     landings: Mutex<HashMap<std::thread::ThreadId, PendingLanding>>,
-    /// 自分の操作でツリーへ書き込んだ回数（[`update_tree`]）。`sc` の応答待ちとの競合の検出用。
+    /// The number of times the tree was written by one's own operations ([`update_tree`]). For
+    /// detecting a race with waiting for the response of `sc`.
     generation: Arc<AtomicU64>,
-    /// `sc` で追いつく処理を 1 本に絞る（同時に引くと同じ差分を二重に待つだけ）。
+    /// Narrows the catching up with `sc` to one at a time (pulling concurrently would only wait for
+    /// the same difference twice).
     sync_lock: Mutex<()>,
-    /// 退避路の TTL（[`DEFAULT_TREE_TTL`]）。
+    /// The TTL of the fallback route ([`DEFAULT_TREE_TTL`]).
     ttl: Duration,
-    /// `sc` を引く間隔（[`DEFAULT_SC_POLL_INTERVAL`]）。
+    /// The interval at which `sc` is pulled ([`DEFAULT_SC_POLL_INTERVAL`]).
     poll_interval: Duration,
     retired: AtomicBool,
-    /// まだ再開していない保存済みセッション（[`MegaSession::to_blob`] のバイト列）。初回の操作で
-    /// 再開して `None` にする（[`with_pending_session`](Self::with_pending_session)）。
+    /// The saved session not yet resumed (the byte sequence of [`MegaSession::to_blob`]). It is
+    /// resumed on the first operation and set to `None`
+    /// ([`with_pending_session`](Self::with_pending_session)).
     pending_session: Mutex<Option<Vec<u8>>>,
-    /// 保存済みセッションの再開がサーバーに拒否された（失効していた）印。接続ホルダーは次の解決で
-    /// この FS をキャッシュから外し、再ログインへ案内する（[`is_session_expired`](Self::is_session_expired)）。
+    /// A marker that the server rejected the resume of the saved session (it had expired). The
+    /// connection holder removes this FS from the cache at the next resolution and guides the user
+    /// to sign in again ([`is_session_expired`](Self::is_session_expired)).
     session_expired: AtomicBool,
-    /// セッションの世代。[`adopt_session`](Self::adopt_session) のたびに進む。切り替えの前に送った
-    /// 要求の失効を、切り替えた後のセッションへ写さないために使う（#2885）。読み書きは
-    /// `pending_session` のロックの中で行う。
+    /// The generation of the session. It advances on every [`adopt_session`](Self::adopt_session).
+    /// It is used so that the expiry of a request sent before the switch is not carried over to the
+    /// session after the switch (#2885). It is read and written inside the lock of
+    /// `pending_session`.
     session_epoch: AtomicU64,
-    /// `f` で全体を取得した回数（ログと、ライブ検証で「差分で追いついた」ことの確認に使う）。
+    /// The number of times the whole was fetched with `f` (used for the log and, in live
+    /// verification, to confirm that it "caught up by differences").
     full_fetches: AtomicU64,
 }
 
 impl MegaFileSystem {
-    /// セッションを設定済みのクライアントから作る（ログイン直後・再開済み）。
+    /// Creates it from a client that already has a session set (right after sign-in, or already
+    /// resumed).
     pub fn new(client: Arc<MegaClient>, login: String) -> Self {
         Self {
             client,
@@ -198,30 +224,32 @@ impl MegaFileSystem {
         }
     }
 
-    /// 保存済みセッションの再開が失効で拒否されたか。真なら、この FS は以後の操作も
-    /// [`AppError::Unauthorized`] で失敗する（再ログインして作り直すまで）。
+    /// Whether the resume of the saved session was rejected as expired. If true, this FS fails its
+    /// later operations too with [`AppError::Unauthorized`] (until a new sign-in and re-creation).
     pub fn is_session_expired(&self) -> bool {
         self.session_expired.load(Ordering::Acquire)
     }
 
-    /// 保存済みセッションを**まだ再開せずに**持つ FS を作る。
+    /// Creates an FS that holds the saved session **without resuming it yet**.
     ///
-    /// 再開（`us` 1 往復）は FS の解決（スキームの解決＝UI スレッド）では行わず、最初の操作
-    /// （一覧・転送など。ワーカースレッド）で行う。解決の段で通信すると、オフライン時に UI が
-    /// 再送の待ちのぶん固まり、失敗はキャッシュされないので戻る・進むのたびに繰り返す。
-    /// 失効していれば最初の操作が [`AppError::Unauthorized`] で失敗する。
+    /// The resume (one round trip of `us`) is not done at FS resolution (scheme resolution = the UI
+    /// thread) but on the first operation (listing, transfer, etc.; a worker thread). If it
+    /// communicated at the resolution stage, the UI would freeze for the retry waits when offline,
+    /// and since failures are not cached it would repeat on every back / forward. If the session has
+    /// expired, the first operation fails with [`AppError::Unauthorized`].
     pub fn with_pending_session(client: Arc<MegaClient>, login: String, blob: Vec<u8>) -> Self {
         let fs = Self::new(client, login);
         *fs.pending_session.lock().unwrap_or_else(|e| e.into_inner()) = Some(blob);
         fs
     }
 
-    /// 同じアカウントでログインし直したセッションへ、**インスタンスを保ったまま**切り替える
-    /// （#2885。接続ホルダーの再登録から呼ぶ）。
+    /// Switches to a session signed in again on the same account, **keeping the instance** (#2885;
+    /// called from the connection holder's re-registration).
     ///
-    /// 未再開の保存済みセッションは捨てる（再開を待っていた操作は、ロックが空いた後この
-    /// セッションで進む）。旧セッションが失効に気づかれる前に死んでいても、以後の操作は新しい
-    /// セッションで通る。送信済みの要求は旧セッションのまま完了する。
+    /// A saved session that has not been resumed is discarded (an operation that was waiting for the
+    /// resume proceeds with this session after the lock is released). Even if the old session died
+    /// before its expiry was noticed, later operations go through with the new session. Requests
+    /// already sent complete with the old session.
     pub fn adopt_session(&self, session: MegaSession) {
         let mut pending = self
             .pending_session
@@ -233,9 +261,10 @@ impl MegaFileSystem {
         self.session_expired.store(false, Ordering::Release);
     }
 
-    /// `epoch` の世代のセッションで送った要求が失効を返したことを記録する。その間に
-    /// [`adopt_session`](Self::adopt_session) で切り替わっていれば、失効したのは旧セッションなので
-    /// 印を付けない（付けると、有効な新しいセッションの FS を接続ホルダーが外して retire する）。
+    /// Records that a request sent with the session of generation `epoch` returned an expiry. If
+    /// it was switched by [`adopt_session`](Self::adopt_session) in the meantime, it was the old
+    /// session that expired, so no marker is set (if it were set, the connection holder would remove
+    /// and retire the FS of the valid new session).
     fn mark_expired_if_current(&self, epoch: u64) {
         let _pending = self
             .pending_session
@@ -246,19 +275,19 @@ impl MegaFileSystem {
         }
     }
 
-    /// 退避路の TTL を差し替える（テストで縮める・伸ばす）。
+    /// Replaces the TTL of the fallback route (to shorten or lengthen it in tests).
     pub fn with_tree_ttl(mut self, ttl: Duration) -> Self {
         self.ttl = ttl;
         self
     }
 
-    /// `sc` を引く間隔を差し替える（テストで縮める・伸ばす）。
+    /// Replaces the interval at which `sc` is pulled (to shorten or lengthen it in tests).
     pub fn with_poll_interval(mut self, interval: Duration) -> Self {
         self.poll_interval = interval;
         self
     }
 
-    /// `f` で全体を取得した回数。
+    /// The number of times the whole was fetched with `f`.
     pub fn full_fetch_count(&self) -> u64 {
         self.full_fetches.load(Ordering::Acquire)
     }
@@ -271,9 +300,10 @@ impl MegaFileSystem {
         &self.login
     }
 
-    // ─── 基盤 ────────────────────────────────────────────────────────
+    // ─── Foundation ──────────────────────────────────────────────────
 
-    /// 無効化されていないことを確かめ、保存済みセッションが未再開なら再開する。
+    /// Confirms it has not been invalidated, and resumes the saved session if it has not been
+    /// resumed.
     fn ensure_active(&self) -> Result<(), AppError> {
         if self.retired.load(Ordering::Acquire) {
             return Err(AppError::FileSystemRetired(format!(
@@ -284,10 +314,12 @@ impl MegaFileSystem {
         self.ensure_session()
     }
 
-    /// 保存済みセッションを（まだなら）再開する。ロックを持ったまま通信するので、同時に来た
-    /// 操作は 1 回の再開を待つ（二重に再開しない）。この待ちは取り消せない（オフラインなら既定の
-    /// 再送方針のぶん並ぶ）。失敗したら持ったまま返し、次の操作でまた試す。失効（`Unauthorized`）
-    /// なら印を付ける（接続ホルダーが次の解決で再ログインへ案内する）。
+    /// Resumes the saved session (if not yet). It communicates while holding the lock, so operations
+    /// that arrive at the same time wait for the single resume (it is not resumed twice). This wait
+    /// cannot be canceled (when offline they line up for as long as the default retry policy). On
+    /// failure it returns still holding it, and tries again on the next operation. On an expiry
+    /// (`Unauthorized`) it sets the marker (the connection holder guides the user to sign in again at
+    /// the next resolution).
     fn ensure_session(&self) -> Result<(), AppError> {
         let mut pending = self
             .pending_session
@@ -313,7 +345,7 @@ impl MegaFileSystem {
         self.client.session().ok_or(AppError::Unauthorized)
     }
 
-    /// 非同期の呼び出しを同期で待つ。無効化済みなら通信しない。
+    /// Waits synchronously for an async call. If already invalidated, it does not communicate.
     fn run<T: Send>(
         &self,
         future: impl Future<Output = Result<T, AppError>> + Send,
@@ -322,8 +354,9 @@ impl MegaFileSystem {
         block_on_async(future).and_then(|r| r)
     }
 
-    /// ツリーが未取得なら `f` で取り、[`poll_interval`](Self::poll_interval) を過ぎていれば `sc` で
-    /// 追いつく（[`catch_up`](Self::catch_up)）。通信の間ツリーのロックは持たない。
+    /// If the tree has not been fetched, fetches it with `f`, and if
+    /// [`poll_interval`](Self::poll_interval) has passed, catches up with `sc`
+    /// ([`catch_up`](Self::catch_up)). The tree lock is not held during communication.
     fn ensure_fresh(&self) -> Result<(), AppError> {
         self.ensure_active()?;
         let checked = lock(&self.tree)
@@ -333,14 +366,16 @@ impl MegaFileSystem {
             None => self.fetch_tree(),
             Some(age) if age < self.poll_interval => Ok(()),
             Some(_) => {
-                // 別のスレッドが追いついている最中なら、その完了を待たずに手元のツリーで進む
-                // （転送のワーカーが 1 往復ずつ並ばない）。
+                // If another thread is in the middle of catching up, go on with the tree at hand
+                // without waiting for it to finish (so that transfer workers do not line up one
+                // round trip at a time).
                 let _sync = match self.sync_lock.try_lock() {
                     Ok(guard) => guard,
                     Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
                     Err(std::sync::TryLockError::WouldBlock) => return Ok(()),
                 };
-                // ロックを取るまでの間に別のスレッドが追いついていれば、もう 1 往復は要らない。
+                // If another thread caught up before the lock was obtained, one more round trip is
+                // not needed.
                 let still_stale = lock(&self.tree)
                     .as_ref()
                     .is_some_and(|tree| tree.checked_at.elapsed() >= self.poll_interval);
@@ -352,9 +387,10 @@ impl MegaFileSystem {
         }
     }
 
-    /// 間隔を問わずサーバーに追いつく。他クライアントの変更を見落とせない確認（ごみ箱からの復元で
-    /// 元の親の同名を確かめる。#2756）の直前に使う。同期中の別スレッドがあればその完了を待ち、
-    /// `sc` で追いつけなければ `f` で取り直す（手元のツリーのままでは進まない）。
+    /// Catches up with the server regardless of the interval. Used right before a check that must not
+    /// miss changes by other clients (checking the same name in the original parent on a restore from
+    /// the trash; #2756). If another thread is syncing it waits for that to finish, and if it cannot
+    /// catch up with `sc` it fetches again with `f` (it does not go on with the tree at hand).
     fn reload_tree(&self) -> Result<(), AppError> {
         self.ensure_active()?;
         let _sync = self.sync_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -364,10 +400,12 @@ impl MegaFileSystem {
         self.catch_up(true)
     }
 
-    /// `sc` で追いつく（呼び出し側が `sync_lock` を持つ）。退避路: `sn` が古すぎる（`-6`）なら `f` で
-    /// 取り直す。通信の失敗は、最後に追いついてから [`DEFAULT_TREE_TTL`]（`ttl`）以内で `strict` で
-    /// なければ手元のツリーのまま進み、それを過ぎていれば `f` で取り直す。上限まで引いても出し切れ
-    /// なかったときも、`strict` なら `f` で取り直す。`-15`（セッション失効）は印を付けて `Unauthorized`。
+    /// Catches up with `sc` (the caller holds `sync_lock`). Fallback route: if `sn` is too old
+    /// (`-6`), fetch again with `f`. On a communication failure, if it is within
+    /// [`DEFAULT_TREE_TTL`] (`ttl`) since it last caught up and not `strict`, it goes on with the tree
+    /// at hand, and if that has passed it fetches again with `f`. When it could not be drained even
+    /// after pulling up to the limit, it also fetches again with `f` if `strict`. `-15` (session
+    /// expiry) sets the marker and gives `Unauthorized`.
     fn catch_up(&self, strict: bool) -> Result<(), AppError> {
         let epoch = self.session_epoch.load(Ordering::Acquire);
         match self.sync_actions(strict) {
@@ -405,20 +443,24 @@ impl MegaFileSystem {
         }
     }
 
-    /// `sc` を出し切るまで引いてツリーへ適用する（#2757）。
+    /// Pulls `sc` until drained and applies it to the tree (#2757).
     ///
-    /// 応答を待つ間に**自分の操作**がツリーへ書き込まれていたら（`generation` が進んだら）、続けて
-    /// もう 1 回引く。待っている応答はその操作より前の状態なので、適用すると操作を一時的に巻き戻し
-    /// うる（例: 他クライアントの古い移動の `t` が、こちらで移したノードを元の親へ戻す）。操作の
-    /// エコーは次の応答に必ず載るので、それまで取り込んでから返す。
+    /// If **one's own operation** was written to the tree while waiting for the response (if
+    /// `generation` advanced), it pulls once more. The response being waited for reflects the state
+    /// before that operation, so applying it could temporarily roll the operation back (for example,
+    /// the `t` of another client's old move returns a node we moved to its original parent). The
+    /// echo of the operation is sure to be in the next response, so it takes that in before
+    /// returning.
     ///
-    /// 応答を待つ間に `f` の取り直しでツリーが差し替わっていたら（`sn` が違えば）、古い差分なので
-    /// 捨てる。
+    /// If the tree was replaced by a re-fetch of `f` while waiting for the response (if `sn` differs),
+    /// it is an old difference and is discarded.
     ///
-    /// 出し切りの判定は SDK と同じく「`ir: 1` の無い応答を適用し終えた」こと（`sc_procEoo`）。実測では
-    /// パケットのある応答の後、**次の要求**に `w` だけの応答が返る。`strict` のとき（復元の直前の確認）は
-    /// 1 往復（約 0.9 秒）を足してでも、その `w` を受け取るまで引く——`ir` を付けずに分けて返された
-    /// 残りを見落とすと、他のクライアントが作った同名を見落とす（#2756 が防ぎたい事象）。
+    /// As in the SDK, the drained judgment is "a response without `ir: 1` has been applied"
+    /// (`sc_procEoo`). By measurement, after a response with packets, a response of only `w` comes
+    /// back to the **next request**. When `strict` (the check right before a restore), it pulls until
+    /// it receives that `w`, even at the cost of one more round trip (about 0.9 seconds) — if the
+    /// remainder returned in pieces without `ir` were missed, a same name created by another client
+    /// would be missed (the very event #2756 wants to prevent).
     fn sync_actions(&self, strict: bool) -> Result<CatchUp, AppError> {
         let started = Instant::now();
         let mut total = ApplySummary::default();
@@ -446,7 +488,8 @@ impl MegaFileSystem {
             total.updated += summary.updated;
             total.removed += summary.removed;
             total.ignored += summary.ignored;
-            // 競合での引き直しは 1 回まで（転送が続いて書き込みが止まないと、いつまでも返れない）。
+            // A re-pull on a race is limited to once (if transfers continue and writes do not stop,
+            // it could never return).
             let rerun = !reran_for_race && self.generation.load(Ordering::Acquire) != generation;
             reran_for_race |= rerun;
             let settled = !batch.incomplete && (!strict || batch.wait_url.is_some());
@@ -487,7 +530,7 @@ impl MegaFileSystem {
         Ok(())
     }
 
-    /// 最新のツリーに対して読み取りを行う。`f` の中で通信しないこと（ロックを持っている）。
+    /// Reads against the latest tree. Do not communicate inside `f` (the lock is held).
     fn with_tree<R>(
         &self,
         f: impl FnOnce(&MegaTree) -> Result<R, AppError>,
@@ -504,13 +547,14 @@ impl MegaFileSystem {
         update_tree(&self.tree, &self.client, &self.generation, apply);
     }
 
-    // ─── 照会 ────────────────────────────────────────────────────────
+    // ─── Queries ─────────────────────────────────────────────────────
 
     fn stat(&self, path: &Path) -> Result<FileItem, AppError> {
         self.with_tree(|tree| {
             let node = path::resolve(tree, path)?;
-            // 最後の区間は名前・旧ハンドルでもよい（`path::resolve`）ので、項目のパスは入力でなく
-            // 解けたノードの実際のハンドル連鎖から組む。
+            // The last segment may also be a name or an old handle (`path::resolve`), so the item's
+            // path is built not from the input but from the actual handle chain of the node that was
+            // resolved.
             let chain = tree
                 .handle_chain(&node.handle)
                 .ok_or_else(|| AppError::PathNotFound(path.to_string_lossy().into_owned()))?;
@@ -518,7 +562,7 @@ impl MegaFileSystem {
         })
     }
 
-    /// ノードの一覧用の項目。ルートノードだけはログイン名を名前にする。
+    /// The item for listing a node. Only the root node takes the sign-in name as its name.
     fn item_of(&self, node: &MegaNode, path: PathBuf) -> FileItem {
         let mut item = node_item(node, path);
         if node.kind == NodeKind::Root {
@@ -527,7 +571,7 @@ impl MegaFileSystem {
         item
     }
 
-    /// 読み取れるファイルノード（ファイルで、鍵が復号できているもの）。
+    /// A file node that can be read (a file whose key has been decrypted).
     fn file_for_read(&self, path: &Path) -> Result<(MegaNode, FileKey), AppError> {
         let node = self.with_tree(|tree| path::resolve(tree, path).cloned())?;
         if node.kind != NodeKind::File {
@@ -545,10 +589,10 @@ impl MegaFileSystem {
         }
     }
 
-    // ─── 書き込みの共通部 ────────────────────────────────────────────
+    // ─── Common part of writes ───────────────────────────────────────
 
-    /// アップロードを始める。`on_created` で新ノードをツリーへ反映し（上書きなら旧ノードを外し）、
-    /// `captured` があれば新ノードのハンドルを入れる。
+    /// Starts an upload. `on_created` reflects the new node into the tree (removing the old node for
+    /// an overwrite), and if there is a `captured`, the new node's handle is put into it.
     fn start_writer(
         &self,
         target: UploadTarget,
@@ -564,8 +608,9 @@ impl MegaFileSystem {
         let replaced = target.overwrite.clone();
         let successors = self.successors.clone();
         let on_created: OnCreated = Box::new(move |nodes: &[RawNode]| {
-            // 上書きは新ハンドルになり旧ノードは消えるので、旧ハンドルのパスが新ノードを指すよう
-            // 後継を覚える（ツリーと、取り直しでも残る FS 側の両方）。
+            // An overwrite gives a new handle and the old node disappears, so remember the successor
+            // so that a path with the old handle points at the new node (both in the tree and on the
+            // FS side, which survives a re-fetch).
             let successor = replaced
                 .as_ref()
                 .zip(nodes.first())
@@ -602,7 +647,8 @@ impl MegaFileSystem {
         )
     }
 
-    /// 属性の `n` だけを差し替えて書き戻す（`a`）。ほかの属性（`c` など）は保つ。ハンドルは変わらない。
+    /// Replaces only the `n` of the attributes and writes them back (`a`). Other attributes (such as
+    /// `c`) are kept. The handle does not change.
     fn set_name(&self, node: &MegaNode, name: &str) -> Result<(), AppError> {
         let key = node
             .key
@@ -625,7 +671,7 @@ impl MegaFileSystem {
         Ok(())
     }
 
-    /// ノードをごみ箱へ移す（`m`）。
+    /// Moves a node to the trash (`m`).
     fn trash_node(&self, node: &MegaNode, rubbish: &str) -> Result<(), AppError> {
         self.run(self.client.move_node(&node.handle, rubbish, None))?;
         self.apply_to_tree(|tree, _| {
@@ -634,7 +680,8 @@ impl MegaFileSystem {
         Ok(())
     }
 
-    /// サーバー側コピー。`source` の配下ごと 1 回の `p` で `dest` の直下に作り、新しいトップを返す。
+    /// Server-side copy. Creates `source` together with everything beneath it directly under `dest`
+    /// with a single `p`, and returns the new top.
     fn server_copy(&self, source: &str, dest: &str, name: &str) -> Result<RawNode, AppError> {
         let master = self.session()?.master_key;
         let nodes = self.with_tree(|tree| build_copy(tree, source, name, &master))?;
@@ -650,14 +697,17 @@ impl MegaFileSystem {
             })
     }
 
-    /// 1 項目を転送する。`Ok(false)` は Skip。着地のあとの段階が失敗したときは、着地物が残って
-    /// いることを伝える。
+    /// Transfers one item. `Ok(false)` is a Skip. When a stage after landing fails, it reports that
+    /// the landed object remains.
     ///
-    /// 移動は着地した時点で実宛先を `landed` へ積む（#2755）。`m` はノードのハンドルを変えない
-    /// ので、実宛先は `/<宛先の連鎖>/<元のハンドル>` と確定する——タグの追従はこれで宛先キーを
-    /// 組む。**後段（改名・古い宛先のごみ箱送り）より前に積む**: そこで失敗しても項目はもう
-    /// 宛先に在り、実績から落とすとタグが移動前のキーに取り残される。コピーは積まない（配下の
-    /// ノードまで新しいハンドルになり、頂点の連鎖だけでは子を指せない）。
+    /// A move pushes the actual destination onto `landed` at the moment it lands (#2755). `m` does
+    /// not change the node's handle, so the actual destination is fixed as
+    /// `/<destination's chain>/<original handle>` — the tag following builds the destination key
+    /// from this. **It is pushed before the later stages (rename, sending the old destination to
+    /// the trash)**: even if those fail, the item is already at the destination, and if it were
+    /// dropped from the results the tag would be left behind at the pre-move key. A copy does not
+    /// push (even the nodes beneath get new handles, and the chain of the top alone cannot point at
+    /// the children).
     #[allow(clippy::too_many_arguments)]
     fn transfer_one(
         &self,
@@ -670,8 +720,9 @@ impl MegaFileSystem {
         landed: &mut Vec<TransferDest>,
     ) -> Result<bool, AppError> {
         let dest_norm = normalized(dest)?;
-        // **自分自身・自分の配下への転送を弾く。衝突確認より前で、API を送る前に。** 自分自身への
-        // 移動を上書きと読むと出所を消し、配下へのコピーは自分の中へ増殖する。
+        // **Reject a transfer onto oneself or into one's own subtree. Before the conflict check, and
+        // before sending the API.** Reading a move onto oneself as an overwrite would delete the
+        // source, and a copy into one's own subtree would multiply inside itself.
         let analysis = self.with_tree(|tree| {
             let source = path::resolve(tree, src)?.clone();
             ensure_item(&source, src)?;
@@ -721,8 +772,9 @@ impl MegaFileSystem {
                 ConflictResolution::Skip => return Ok(false),
                 ConflictResolution::Cancel => return Err(AppError::OperationCancelled),
                 ConflictResolution::Overwrite => {
-                    // フォルダーが絡む上書きは、既存の中身ごと消すことになり Explorer の
-                    // 「マージして 1 件ずつ尋ねる」と結果が別物になる（Seafile / S3 と同じ判断）。
+                    // An overwrite involving a folder would delete the existing contents along with
+                    // it, and the result would differ from Explorer's "merge and ask one by one"
+                    // (the same judgment as Seafile / S3).
                     if source.kind == NodeKind::Folder || existing.kind == NodeKind::Folder {
                         return Err(AppError::OverwriteUnsupported(name.to_string()));
                     }
@@ -741,24 +793,29 @@ impl MegaFileSystem {
             return Err(AppError::OperationCancelled);
         }
 
-        // 着地。宛先に同名があってもサーバーは拒まない（実測）ので、上書きでも既存はまだ無傷。
+        // Landing. The server does not refuse even if the destination has the same name (measurement),
+        // so even for an overwrite the existing item is still intact.
         match verb {
             Verb::Copy => {
                 self.server_copy(&source.handle, &target.handle, &final_name)?;
             }
             Verb::Move => {
-                // 同じ親の中の移動は改名だけで足りる（`m` を送っても親は変わらない）。
+                // A move within the same parent needs only a rename (sending `m` would not change the
+                // parent).
                 if !same_parent {
                     self.run(self.client.move_node(&source.handle, &target.handle, None))?;
                     self.apply_to_tree(|tree, _| {
                         tree.apply_move(&source.handle, &target.handle);
                     });
                 }
-                // 実宛先は**ツリー上の祖先から**組む。呼び出し側の `dest` を写すと、最後の区間が
-                // 名前や後継（上書きで置き換わった旧ハンドル）で解けた宛先では、実在しない連鎖
-                // （`/<親>/Document/<h>`）を報告してしまう——8 文字の名前はハンドルと形が同じで、
-                // タグの追従が見分けられない。`with_tree` は通さない（追いつき・取り直しの通信に失敗すると、
-                // もう動いた項目の実績を落とす）——手元のツリーは直前の `apply_move` で更新済み。
+                // Build the actual destination **from the ancestors in the tree**. Copying the caller's
+                // `dest` would, for a destination whose last segment resolved through a name or a
+                // successor (an old handle replaced by an overwrite), report a chain that does not
+                // exist (`/<parent>/Document/<h>`) — an 8-character name has the same shape as a
+                // handle, and the tag following cannot tell them apart. It does not go through
+                // `with_tree` (if the catch-up / re-fetch communication failed, it would drop the
+                // results of an item that has already moved) — the tree at hand was already updated
+                // by the `apply_move` just before.
                 let at = lock(&self.tree)
                     .as_ref()
                     .and_then(|tree| tree.handle_chain(&source.handle))
@@ -777,7 +834,7 @@ impl MegaFileSystem {
             }
         }
 
-        // 着地物が無事に在る**今**初めて古い宛先をごみ箱へ移す。
+        // Only **now**, with the landed object safely in place, move the old destination to the trash.
         if let Some(old) = overwriting {
             let rubbish = self.with_tree(rubbish_of)?;
             self.trash_node(&old, &rubbish).map_err(|e| {
@@ -791,8 +848,9 @@ impl MegaFileSystem {
         Ok(true)
     }
 
-    /// copy / move の共通ボディ。移動の実宛先は `landed` へ積む（[`Self::transfer_one`]）。
-    /// コピーの実宛先は捕捉しない（呼び出し側は空の実績を返す）。
+    /// The common body of copy / move. The actual destination of a move is pushed onto `landed`
+    /// ([`Self::transfer_one`]). The actual destination of a copy is not captured (the caller returns
+    /// empty results).
     #[allow(clippy::too_many_arguments)]
     fn transfer_items(
         &self,
@@ -806,14 +864,15 @@ impl MegaFileSystem {
         sent: &mut Vec<PathBuf>,
         landed: &mut Vec<TransferDest>,
     ) -> Result<(), AppError> {
-        // 宛先がフォルダーであることを先に確かめる（1 件目の前に失敗させる）。
+        // Check first that the destination is a folder (fail before the first item).
         self.with_tree(|tree| container(tree, dest).map(|_| ()))?;
         let total = srcs.len();
         for (i, src) in srcs.iter().enumerate() {
             if is_cancelled(cancellation_token) {
                 return Err(AppError::OperationCancelled);
             }
-            // 宛先で名乗る名前（#1479）。衝突検出・「両方残す」・自己転送のガードがすべてこれで決まる。
+            // The name claimed at the destination (#1479). Conflict detection, "keep both" and the
+            // self-transfer guard are all decided by this.
             let source_name = self.with_tree(|tree| {
                 let node = path::resolve(tree, src)?;
                 ensure_item(node, src)?;
@@ -821,7 +880,7 @@ impl MegaFileSystem {
             })?;
             let name = dest_name_at(dest_names, i, &source_name);
             if self.transfer_one(conflict, verb, src, dest, &name, cancellation_token, landed)? {
-                // 実際に送った項目だけ控える（スキップは入らない。#1387）。
+                // Note only the items actually sent (skips do not go in; #1387).
                 sent.push(src.clone());
                 emit_progress(progress_callback, &name, i, total);
             }
@@ -829,12 +888,15 @@ impl MegaFileSystem {
         Ok(())
     }
 
-    /// 1 項目を削除する。`permanent` ならごみ箱を経由せず `d`、そうでなければごみ箱へ `m`。
+    /// Deletes one item. If `permanent`, `d` without going through the trash; otherwise `m` to the
+    /// trash.
     ///
-    /// ごみ箱へ送ったときは復元の鍵を返す（#2756）。鍵は**入力のパスでなく**、解けたノードの正規の
-    /// 連鎖 `/<連鎖>/<ハンドル>`——入力の最後の区間は名前・旧ハンドルでもよい（`path::resolve`）ので、
-    /// 写すと復元時に元の親とノードを取り出せない。連鎖はごみ箱へ移す**前**に組む（移した後は
-    /// Cloud Drive の配下でなくなり組めない）。
+    /// When sent to the trash it returns the restore key (#2756). The key is **not the input path**
+    /// but the canonical chain of the node that was resolved, `/<chain>/<handle>` — the last segment
+    /// of the input may also be a name or an old handle (`path::resolve`), so copying it would make it
+    /// impossible to extract the original parent and the node at restore time. The chain is built
+    /// **before** moving to the trash (after the move it is no longer under the Cloud Drive and
+    /// cannot be built).
     fn delete_one(&self, path: &Path, permanent: bool) -> Result<Option<TrashedItem>, AppError> {
         let (node, rubbish, key) = self.with_tree(|tree| {
             let node = path::resolve(tree, path)?.clone();
@@ -861,17 +923,25 @@ impl MegaFileSystem {
         }))
     }
 
-    /// ごみ箱の項目 1 件を元の親へ戻す（#2756）。`key` は [`delete_one`](Self::delete_one) が返した
-    /// 正規の連鎖。呼び出し側が先にサーバーへ追いついておくこと（[`reload_tree`](Self::reload_tree)）。
+    /// Puts one item in the trash back to its original parent (#2756). `key` is the canonical chain
+    /// returned by [`delete_one`](Self::delete_one). The caller must catch up with the server first
+    /// ([`reload_tree`](Self::reload_tree)).
     ///
-    /// - ノードがツリーに無い（ごみ箱から消えた）・ごみ箱の外の別の場所に在る・元の親が無い・元の親が
-    ///   ごみ箱以外（Vault・共有など）へ移された → `PathNotFound`（もう戻せない。記録から外させる）。
-    /// - 既に元の場所（鍵と同じ連鎖）に在る → 成功（外で戻された）。`m` は送らない。
-    /// - 元の親がごみ箱の配下に居る → 失敗。記録は残り、親を戻した後の `Z` で戻せる。
-    /// - 元の親（またはその祖先）が Cloud Drive の中で別の場所へ移された → 失敗。記録は残り、親を元の
-    ///   場所へ戻せば次の `Z` で戻せる（PR#2770 レビュー P2）。`m` は親のハンドル宛てなので戻せはするが、
-    ///   履歴は鍵（旧い連鎖）しか持たず、続く `Y` が旧パスを解けずに失敗する。
-    /// - 元の親の直下に同名の別ノード → `AlreadyExists`。サーバーは同名を拒まないので、送ると並ぶ。
+    /// - The node is not in the tree (it disappeared from the trash), it is in a different place
+    ///   outside the trash, the original parent does not exist, or the original parent was moved to
+    ///   something other than the trash (the Vault, a share, etc.) → `PathNotFound` (it can no longer
+    ///   be restored; have it removed from the records).
+    /// - It is already in its original place (the same chain as the key) → success (it was restored
+    ///   from outside). `m` is not sent.
+    /// - The original parent is under the trash → failure. The record remains, and it can be restored
+    ///   with `Z` after the parent is restored.
+    /// - The original parent (or its ancestor) was moved elsewhere within the Cloud Drive → failure.
+    ///   The record remains, and if the parent is returned to its original place it can be restored
+    ///   with the next `Z` (PR#2770 review P2). `m` is addressed to the parent's handle so it could be
+    ///   restored, but the history holds only the key (the old chain), and the following `Y` would
+    ///   fail unable to resolve the old path.
+    /// - A different node with the same name directly under the original parent → `AlreadyExists`.
+    ///   The server does not refuse the same name, so sending it would put them side by side.
     fn untrash_one(&self, key: &Path) -> Result<(), AppError> {
         let gone = || AppError::PathNotFound(key.to_string_lossy().into_owned());
         let mut chain = parse_boundary(key)?;
@@ -886,8 +956,10 @@ impl MegaFileSystem {
             let node = tree.get(&handle).ok_or_else(gone)?;
             let rubbish = rubbish_of(tree)?;
             if !tree.is_ancestor(&rubbish, &handle) {
-                // 外で戻されていても、鍵と同じ連鎖（元の場所）に在るときだけ成功と報告する。親ごと
-                // Cloud Drive の外（Vault 等）や別の階層へ移っていれば、`Y` が鍵の元パスを解けない。
+                // Even if it was restored from outside, report success only when it is at the same
+                // chain as the key (the original place). If it has moved together with its parent
+                // outside the Cloud Drive (the Vault, etc.) or to another level, `Y` cannot resolve
+                // the key's original path.
                 return if node.parent.as_deref() == Some(parent)
                     && tree.handle_chain(parent).as_deref() == Some(chain.as_slice())
                 {
@@ -899,9 +971,10 @@ impl MegaFileSystem {
             tree.get(parent).ok_or_else(gone)?;
             let name = display_name(node);
             let Some(parent_chain) = tree.handle_chain(parent) else {
-                // 親がごみ箱に居るなら、親を戻した後の `Z` で戻せる（記録を残す）。Vault・共有など
-                // ごみ箱以外へ移されていたら待っても戻らないので、もう戻せない扱いにする（記録が
-                // Undo の先頭に居座らないように）。
+                // If the parent is in the trash, it can be restored with `Z` after the parent is
+                // restored (the record is kept). If it was moved to something other than the trash,
+                // such as the Vault or a share, waiting will not bring it back, so it is treated as
+                // no longer restorable (so that the record does not squat at the top of Undo).
                 if !tree.is_ancestor(&rubbish, parent) {
                     return Err(gone());
                 }
@@ -929,7 +1002,7 @@ impl MegaFileSystem {
         Ok(())
     }
 
-    /// 失敗しても消せた分の実績を返す削除のループ（#1764）。
+    /// A deletion loop that returns the results of what could be deleted even on failure (#1764).
     fn delete_loop(
         &self,
         paths: &[PathBuf],
@@ -945,7 +1018,8 @@ impl MegaFileSystem {
                 if is_cancelled(cancellation_token) {
                     return Err(AppError::OperationCancelled);
                 }
-                // 名前は消す前に引く（消したあとは境界パスが解けない）。
+                // Look up the name before deleting (after deleting, the boundary path cannot be
+                // resolved).
                 let name = self.get_display_name(path).unwrap_or_default();
                 trashed.extend(self.delete_one(path, permanent)?);
                 deleted.push(path.clone());
@@ -960,7 +1034,7 @@ impl MegaFileSystem {
     }
 }
 
-// ─── 部品 ────────────────────────────────────────────────────────────────
+// ─── Parts ───────────────────────────────────────────────────────────────
 
 fn is_cancelled(token: Option<&AtomicBool>) -> bool {
     token.is_some_and(|t| t.load(Ordering::Relaxed))
@@ -977,7 +1051,7 @@ fn unsupported(message: &str) -> AppError {
     ))
 }
 
-/// 鍵が復号できていないノード（共有ノードなど）。
+/// A node whose key has not been decrypted (a shared node, etc.).
 fn key_unavailable(node: &MegaNode) -> AppError {
     AppError::MegaError(format!(
         "the key of node {} could not be decrypted",
@@ -985,19 +1059,21 @@ fn key_unavailable(node: &MegaNode) -> AppError {
     ))
 }
 
-/// 着地後の段階が失敗したときの報告。着地物がサーバー上に残っていることを伝える。
+/// The report when a stage after landing fails. It tells that the landed object remains on the
+/// server.
 fn landed_remains(handle: &str, step: &str, cause: &AppError) -> AppError {
     AppError::Io(std::io::Error::other(format!(
         "{step} failed: {cause}; the transferred item remains on the server (node {handle})"
     )))
 }
 
-/// 境界パスを正規の形（`/` 区切り・先頭 `/`）にする。ハンドルの形でない区間は `InvalidPath`。
+/// Puts a boundary path in canonical form (`/`-separated, leading `/`). A segment that is not in the
+/// shape of a handle is `InvalidPath`.
 fn normalized(path: &Path) -> Result<PathBuf, AppError> {
     Ok(boundary_from_chain(&parse_boundary(path)?))
 }
 
-/// ファイルかフォルダー（ルート・Vault・ごみ箱ではない）か。
+/// Whether it is a file or a folder (not the root, the Vault or the trash).
 fn ensure_item(node: &MegaNode, path: &Path) -> Result<(), AppError> {
     match node.kind {
         NodeKind::File | NodeKind::Folder => Ok(()),
@@ -1008,7 +1084,7 @@ fn ensure_item(node: &MegaNode, path: &Path) -> Result<(), AppError> {
     }
 }
 
-/// 子を持てるノード（フォルダー・ルート）。
+/// A node that can have children (a folder or the root).
 fn container<'a>(tree: &'a MegaTree, path: &Path) -> Result<&'a MegaNode, AppError> {
     let node = path::resolve(tree, path)?;
     if !node.kind.is_container() {
@@ -1026,7 +1102,8 @@ fn rubbish_of(tree: &MegaTree) -> Result<String, AppError> {
         .ok_or_else(|| AppError::MegaError("the account has no rubbish bin node".to_string()))
 }
 
-/// `parent` の直下に `name`（大小を区別する完全一致）が既にあるか。`except` は数えないノード。
+/// Whether `name` (an exact, case-sensitive match) already exists directly under `parent`. `except`
+/// is a node that is not counted.
 fn name_taken(tree: &MegaTree, parent: &str, name: &str, except: Option<&str>) -> bool {
     tree.children_named(parent, name, |a, b| a == b)
         .iter()
@@ -1041,7 +1118,8 @@ fn node_time(node: &MegaNode) -> Option<SystemTime> {
         .map(|s| UNIX_EPOCH + Duration::from_secs(s))
 }
 
-/// ノードの一覧用の項目。更新日時は `mtime`（属性 `c`）が無ければ作成時刻。
+/// The item for listing a node. The modification date is the creation time if there is no `mtime`
+/// (attribute `c`).
 fn node_item(node: &MegaNode, path: PathBuf) -> FileItem {
     let (file_type, size) = if node.kind == NodeKind::File {
         (FileType::File, node.size)
@@ -1063,7 +1141,8 @@ fn node_item(node: &MegaNode, path: PathBuf) -> FileItem {
     item
 }
 
-/// 新しいフォルダーの `p` のノード（乱数の鍵・属性 `{"n": 名前}`・マスター鍵で包んだ鍵）。
+/// The `p` node of a new folder (a random key, the attributes `{"n": name}`, and the key wrapped with
+/// the master key).
 pub(super) fn new_folder_node(master: &[u8; 16], name: &str) -> Result<Value, AppError> {
     let key: [u8; 16] = rand::random();
     let mut wrapped = key;
@@ -1076,14 +1155,19 @@ pub(super) fn new_folder_node(master: &[u8; 16], name: &str) -> Result<Value, Ap
     }))
 }
 
-/// サーバー側コピーの `p` のノード列を組む（SDK `TreeProcCopy` / `putnodes_prepareCopy`）。
+/// Builds the sequence of `p` nodes for a server-side copy (the SDK's `TreeProcCopy` /
+/// `putnodes_prepareCopy`).
 ///
-/// - 先頭がトップ（`p` 無し）で、親は子より前。配下の要素は `p` に**元の親のハンドル**を付ける
-///   （`h` は元のハンドルで、サーバーが新ノードへ振り直す。階層の対応づけに使われる）。
-/// - ファイルは**同じノード鍵**（32 バイト）をマスター鍵で包み直し、属性を同じ鍵で暗号化し直す。
-/// - フォルダーは**新しい乱数の鍵**。属性は新しい鍵で暗号化し直す。
-/// - トップの名前は `name` に差し替える。属性 `rr`（共有の復元用）は SDK と同じく落とす。
-/// - 鍵が復号できていないノードが 1 つでもあれば全体を失敗にする（SDK も `API_EKEY` で中止する）。
+/// - The top comes first (no `p`), and a parent comes before its children. The elements beneath get
+///   **the original parent's handle** in `p` (`h` is the original handle, which the server
+///   reassigns to the new node; it is used to map the hierarchy).
+/// - A file re-wraps **the same node key** (32 bytes) with the master key and re-encrypts the
+///   attributes with the same key.
+/// - A folder gets **a new random key**. The attributes are re-encrypted with the new key.
+/// - The top's name is replaced with `name`. The attribute `rr` (for restoring a share) is dropped,
+///   as in the SDK.
+/// - If even one node has a key that has not been decrypted, the whole fails (the SDK too aborts
+///   with `API_EKEY`).
 fn build_copy(
     tree: &MegaTree,
     root: &str,
@@ -1129,7 +1213,7 @@ fn build_copy(
         }
         out.push(entry);
         if node.kind == NodeKind::Folder {
-            // スタックなので逆順に積み、取り出しで元の兄弟の並びになるようにする。
+            // It is a stack, so push in reverse order so that popping gives the original sibling order.
             for child in tree.children(&handle).into_iter().rev() {
                 if matches!(child.kind, NodeKind::File | NodeKind::Folder) {
                     stack.push((child.handle.clone(), false));
@@ -1140,7 +1224,8 @@ fn build_copy(
     Ok(out)
 }
 
-/// 件数ベースの進捗を通知する（サーバー内の操作はバイト進捗を持たないため 0 を入れる）。
+/// Notifies count-based progress (an operation inside the server has no byte progress, so 0 is put
+/// in).
 fn emit_progress(
     callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
     name: &str,
@@ -1159,7 +1244,7 @@ fn emit_progress(
     }
 }
 
-// ─── FileSystem トレイト実装 ───────────────────────────────────────────────
+// ─── FileSystem trait implementation ───────────────────────────────────────
 
 impl FileSystem for MegaFileSystem {
     fn list_directory(
@@ -1192,9 +1277,10 @@ impl FileSystem for MegaFileSystem {
         self.try_exists(path).unwrap_or(false)
     }
 
-    /// 「確認できなかった」を「存在しない」に潰さない（#2139）。`PathNotFound` と、ハンドルの形でない
-    /// 区間（`InvalidPath`。ジョブ層が新規ファイルの宛先を `親の連鎖/名前` で合成して尋ねる）だけが
-    /// `Ok(false)`。通信失敗・認証切れは `Err` のまま上げる。
+    /// Does not collapse "could not be confirmed" into "does not exist" (#2139). Only `PathNotFound`
+    /// and a segment that is not in the shape of a handle (`InvalidPath`; the job layer composes the
+    /// destination of a new file as `the parent's chain/name` and asks) give `Ok(false)`. A
+    /// communication failure or an authentication expiry is raised as an `Err` as it is.
     fn try_exists(&self, path: &Path) -> Result<bool, AppError> {
         match self.stat(path) {
             Ok(_) => Ok(true),
@@ -1203,7 +1289,7 @@ impl FileSystem for MegaFileSystem {
         }
     }
 
-    /// MEGA は大小を区別する（`a.txt` と `A.txt` は別名。同名も共存する）。
+    /// MEGA is case-sensitive (`a.txt` and `A.txt` are different names. Same names also coexist).
     fn name_equivalence(&self) -> NameEquivalence {
         NameEquivalence::Exact
     }
@@ -1216,8 +1302,9 @@ impl FileSystem for MegaFileSystem {
         self.stat(path)
     }
 
-    /// ノードの名前（ルートはログイン名）。表示のたびに通信しないよう**取得済みのツリーだけ**を引く
-    /// （未取得なら既定の表示＝ハンドルへ落とす）。
+    /// The name of a node (the root is the sign-in name). It looks at **only the tree already fetched**
+    /// so as not to communicate on every display (if not fetched, it falls back to the default
+    /// display = the handle).
     fn get_display_name(&self, path: &Path) -> Option<String> {
         let guard = lock(&self.tree);
         let tree = guard.as_ref()?;
@@ -1234,7 +1321,8 @@ impl FileSystem for MegaFileSystem {
         open_reader(&self.client, &node.handle, key, node.size, None)
     }
 
-    /// 先頭 `limit` バイトの範囲だけを取る（MAC は照合できないので照合しない）。
+    /// Fetches only the range of the first `limit` bytes (the MAC cannot be checked, so it is not
+    /// checked).
     fn open_read_bounded(
         &self,
         path: &Path,
@@ -1252,21 +1340,23 @@ impl FileSystem for MegaFileSystem {
         Some(self)
     }
 
-    /// 無効化する（#1593）。セッション（マスター鍵）をクライアントが保持しているので、キャッシュから
-    /// 外したあともタブや実行中ジョブが掴んだ `Arc` で操作を続けられてしまうのを塞ぐ。取得済みの
-    /// ツリー（復号済みの名前・鍵）も捨てる。
+    /// Invalidates it (#1593). The client holds the session (the master key), so this closes off the
+    /// possibility that, even after it is removed from the cache, tabs and running jobs keep
+    /// operating through the `Arc` they hold. The tree already fetched (decrypted names and keys) is
+    /// also discarded.
     fn retire(&self) {
         self.retired.store(true, Ordering::Release);
         *lock(&self.tree) = None;
     }
 }
 
-// ─── WritableFileSystem トレイト実装 ──────────────────────────────────────
+// ─── WritableFileSystem trait implementation ──────────────────────────────
 
 impl WritableFileSystem for MegaFileSystem {
-    /// `parent_path` の直下に `name` のフォルダーを作る。
+    /// Creates the folder `name` directly under `parent_path`.
     ///
-    /// サーバーは同名のフォルダーを拒まない（実測）ので、同名があれば `p` を送らず `AlreadyExists`。
+    /// The server does not refuse a folder with the same name (measurement), so if the same name
+    /// exists it gives `AlreadyExists` without sending `p`.
     fn create_dir_impl(
         &self,
         parent_path: &Path,
@@ -1302,24 +1392,27 @@ impl WritableFileSystem for MegaFileSystem {
         Ok(child_boundary(&parent_norm, &folder.h))
     }
 
-    /// 空のノードを作ってから中身を書くことはできない（アップロード完了トークンが要る）。ジョブ層は
-    /// 新規ファイルを `親の連鎖/名前` で合成して [`open_write`](Self::open_write) に渡す。
+    /// An empty node cannot be created and then have its contents written (the upload completion
+    /// token is needed). The job layer composes a new file as `the parent's chain/name` and passes it
+    /// to [`open_write`](Self::open_write).
     fn requires_create_before_write(&self) -> bool {
         false
     }
 
     fn supports_native_transfer(&self) -> bool {
-        // 同じアカウント内ならサーバー側のコピー（`p`）・移動（`m`）で済む。
+        // Within the same account, a server-side copy (`p`) or move (`m`) is enough.
         true
     }
 
-    /// 事前確認で同名を避け、作るのは常に**新しい別ノード**（`ov` を使わない）。競争で同名が
-    /// 現れても既存は変わらない（同名が並ぶ点は検証側が `Ambiguous` で扱う）。
+    /// Avoids the same name with a prior check, and always creates a **new, separate node** (it does
+    /// not use `ov`). Even if a same name appears through a race, the existing one is unchanged (the
+    /// point that same names line up is handled by the verification side as `Ambiguous`).
     fn supports_exclusive_create(&self) -> bool {
         true
     }
 
-    /// `p` の `ov` を使わない 0 バイトのアップロードで作る。戻り値は新ノードの境界パス。
+    /// Creates it with a 0-byte upload that does not use the `ov` of `p`. The return value is the
+    /// boundary path of the new node.
     fn create_file(
         &self,
         parent_path: &Path,
@@ -1357,11 +1450,13 @@ impl WritableFileSystem for MegaFileSystem {
         Ok(child_boundary(&parent_norm, &handle))
     }
 
-    /// 改名。属性の JSON は保ったまま `n` だけを差し替えて `a` で書き戻す。**ハンドルは変わらない**
-    /// ので、戻りのパスも同じ。
+    /// Rename. It keeps the attributes' JSON, replaces only `n`, and writes it back with `a`. **The
+    /// handle does not change**, so the returned path is the same too.
     ///
-    /// サーバーは兄弟との同名を拒まない（実測）ので、自分以外の兄弟に同名があれば `AlreadyExists`。
-    /// 大小だけの改名（`a.txt` → `A.txt`）は完全一致の比較で別名。現名と同じ名前への改名は何もしない。
+    /// The server does not refuse a same name with a sibling (measurement), so if a sibling other
+    /// than itself has the same name it gives `AlreadyExists`. A rename that differs only in case
+    /// (`a.txt` → `A.txt`) is a different name under an exact-match comparison. Renaming to the same
+    /// name as the current one does nothing.
     fn rename(&self, target: &Path, new_name: &str, _owner: Option<isize>) -> Result<(), AppError> {
         let node = self.with_tree(|tree| {
             let node = path::resolve(tree, target)?.clone();
@@ -1383,11 +1478,13 @@ impl WritableFileSystem for MegaFileSystem {
         }
     }
 
-    // `remove_empty_dir`（#2029）は実装しない（#2785）。`d` も、ごみ箱への `m` も配下ごと動くので
-    // 「空でなければ失敗する」を満たせない。階層を畳んで移動の後始末は既定の `Unsupported` で何も
-    // せず、空になった出所フォルダーは残る（Google Drive・Dropbox・Graph と同じ扱い）。
+    // `remove_empty_dir` (#2029) is not implemented (#2785). Both `d` and `m` to the trash move
+    // everything beneath, so they cannot satisfy "fail if not empty". The cleanup after a move that
+    // folds the hierarchy does nothing with the default `Unsupported`, and a source folder that has
+    // become empty remains (the same handling as Google Drive, Dropbox and Graph).
 
-    /// 削除物は**ごみ箱へ移す**。項目ごとに復元の鍵（削除時の正規の連鎖。#2756）を返す。
+    /// Deleted items are **moved to the trash**. For each item it returns the restore key (the
+    /// canonical chain at the time of deletion; #2756).
     fn delete_items(
         &self,
         paths: &[PathBuf],
@@ -1401,7 +1498,8 @@ impl WritableFileSystem for MegaFileSystem {
         result.map(|()| outcome.trashed)
     }
 
-    /// 失敗しても消せた分の実績を返す（#1764）。1 件ずつ移すので途中で落ちてもそこまでは移っている。
+    /// Returns the results of what could be deleted even on failure (#1764). Items are moved one at
+    /// a time, so even if it falls over midway, what came before has been moved.
     fn delete_items_partial(
         &self,
         paths: &[PathBuf],
@@ -1413,22 +1511,25 @@ impl WritableFileSystem for MegaFileSystem {
         self.delete_loop(paths, false, progress_callback, cancellation_token)
     }
 
-    /// `d` はごみ箱を経由せず復元できない。
+    /// `d` does not go through the trash and cannot be restored.
     fn supports_permanent_delete(&self) -> bool {
         true
     }
 
-    /// ごみ箱送り（`m`）はハンドルを変えないので、元の親へ `m` で戻せる（#2756）。
+    /// Sending to the trash (`m`) does not change the handle, so it can be put back to the original
+    /// parent with `m` (#2756).
     fn supports_trash_restore(&self) -> bool {
         true
     }
 
-    /// 各項目を [`untrash_one`](MegaFileSystem::untrash_one) で元の親へ戻す。失敗しても残りを続け、
-    /// 最初の失敗を返す。実績は鍵で積み、`PathNotFound`（もう戻せない）は `gone`（#2756）。
+    /// Puts each item back to its original parent with [`untrash_one`](MegaFileSystem::untrash_one).
+    /// Even on failure it continues with the rest and returns the first failure. The results are
+    /// pushed by key, and `PathNotFound` (can no longer be restored) goes to `gone` (#2756).
     ///
-    /// 確認の前に**間隔を問わずサーバーへ必ず追いつく**（[`reload_tree`](Self::reload_tree)）。間隔内の
-    /// 手元のツリーでは、他のクライアントが元の場所に作った同名を見落とし、同名を並べてしまう
-    /// （サーバーは拒まない）。
+    /// Before the check it **always catches up with the server regardless of the interval**
+    /// ([`reload_tree`](Self::reload_tree)). With the tree at hand within the interval, a same name
+    /// that another client created in the original place would be missed, and the same names would
+    /// be lined up (the server does not refuse).
     fn restore_trashed(
         &self,
         items: &[TrashedItem],
@@ -1490,8 +1591,9 @@ impl WritableFileSystem for MegaFileSystem {
         .1
     }
 
-    /// `delete_items_partial` と対で override する（#1764 の対の規約）。既定の委譲先は
-    /// `delete_items_permanently` で、ごみ箱送りに化けない。
+    /// Overridden as a pair with `delete_items_partial` (the pair convention of #1764). The default
+    /// delegation target is `delete_items_permanently`, and it does not turn into a send to the
+    /// trash.
     fn delete_items_permanently_partial(
         &self,
         paths: &[PathBuf],
@@ -1503,8 +1605,9 @@ impl WritableFileSystem for MegaFileSystem {
         self.delete_loop(paths, true, progress_callback, cancellation_token)
     }
 
-    /// 宛先の直下で `name` に一致する子のうち**先頭**の境界パス（同名が複数あるときは先頭。MEGA は
-    /// 同名を許す）。無ければ `None`。宛先フォルダーが無いときも `None`。
+    /// The boundary path of the **first** child directly under the destination that matches `name`
+    /// (the first when several have the same name; MEGA allows same names). `None` if none. Also
+    /// `None` when the destination folder does not exist.
     fn resolve_existing(&self, dir: &Path, name: &str) -> Result<Option<PathBuf>, AppError> {
         let base = normalized(dir)?;
         let found = self.with_tree(|tree| {
@@ -1596,7 +1699,8 @@ impl WritableFileSystem for MegaFileSystem {
             &mut server_copied,
             &mut Vec::new(),
         );
-        // サーバー内コピーなので着地は名指さない。実際に送った項目だけを報せる（#1387）。
+        // It is a copy inside the server, so the landing is not named. Only the items actually sent
+        // are reported (#1387).
         (
             NativeCopyOutcome {
                 server_copied: Some(server_copied),
@@ -1629,13 +1733,14 @@ impl WritableFileSystem for MegaFileSystem {
             &mut Vec::new(),
             &mut landed,
         );
-        // 実宛先は着地したぶんだけ（失敗しても着地済みの項目は載る。#2755）。同一 FS のクラウドの
-        // 移動なので、実宛先を返しても記録は Undo 対象外のまま（`build_transfer_record`）。
+        // The actual destinations are only those that landed (items that already landed are included
+        // even on failure; #2755). It is a move within the same cloud FS, so even though the actual
+        // destinations are returned, the record stays outside Undo (`build_transfer_record`).
         (NativeCopyOutcome::from_dests(landed), result)
     }
 
-    /// `dest_dir` の直下に `new_name` で複製する（サーバー側コピー）。宛先に同名があれば
-    /// `AlreadyExists`。戻りは新ノードの境界パス。
+    /// Duplicates it directly under `dest_dir` as `new_name` (a server-side copy). If the destination
+    /// has the same name, `AlreadyExists`. The return is the boundary path of the new node.
     fn duplicate_item(
         &self,
         src: &Path,
@@ -1682,7 +1787,8 @@ impl WritableFileSystem for MegaFileSystem {
         }
     }
 
-    /// MEGA は項目の更新日時を API で設定できない（`mtime` は内容のフィンガープリントに入る）。
+    /// MEGA cannot set an item's modification date through the API (`mtime` goes into the content's
+    /// fingerprint).
     fn update_timestamps(
         &self,
         _path: &Path,
@@ -1702,17 +1808,21 @@ impl WritableFileSystem for MegaFileSystem {
         ))
     }
 
-    /// 書き込み先の境界パスを [`path::resolve_for_write`] で解く。
+    /// Resolves the boundary path of the write destination with [`path::resolve_for_write`].
     ///
-    /// - 既存のファイル（ハンドルの区間）なら**上書き**: `p` の `ov` に旧ハンドルを載せ、親と名前は
-    ///   旧ノードのものを引き継ぐ。完了後は旧ノードがツリーから消え、新ノードが現れる。
-    /// - 最後の区間が旧ハンドル（上書き済み）・名前でも、親の子に実体があれば既存として上書き
-    ///   （[`path::resolve_for_write`] の解き方。ジョブ層が書き込み前に組んだパスを書き込み後も使うため）。
-    /// - 親の連鎖 + 実体の無い名前なら新規。ジョブ層は同名の既存があるとき
-    ///   [`resolve_existing`](Self::resolve_existing) で既存のハンドルを引いてから渡す。
-    /// - フォルダーを指していれば `InvalidPath`。
+    /// - An existing file (a handle segment) is an **overwrite**: the old handle goes in the `ov` of
+    ///   `p`, and the parent and name are inherited from the old node. After completion the old node
+    ///   disappears from the tree and the new node appears.
+    /// - Even if the last segment is an old handle (already overwritten) or a name, if the parent's
+    ///   children contain the actual item it is overwritten as an existing one (the way
+    ///   [`path::resolve_for_write`] resolves; because the job layer keeps using, after the write, the
+    ///   path it built before the write).
+    /// - The parent's chain + a name with no actual item is new. When a same-name item exists, the job
+    ///   layer looks up the existing handle with [`resolve_existing`](Self::resolve_existing) and
+    ///   then passes it.
+    /// - Pointing at a folder is `InvalidPath`.
     ///
-    /// `flush` で初めてノードになる（[`MegaWriter`] の doc）。
+    /// It becomes a node only at `flush` (the doc of [`MegaWriter`]).
     fn open_write(
         &self,
         path: &Path,
@@ -1752,8 +1862,8 @@ impl WritableFileSystem for MegaFileSystem {
                 master_key,
             }),
         })?;
-        // 作ったノードのハンドルを `landed_identity` へ渡す受け皿（#2763）。書き込みは `flush` で
-        // ノードになるので、ここではまだ空。
+        // The catcher that passes the handle of the node created to `landed_identity` (#2763). A write
+        // becomes a node at `flush`, so it is still empty here.
         let captured: Arc<Mutex<Option<String>>> = Arc::default();
         let writer = self.start_writer(
             target,
@@ -1773,13 +1883,15 @@ impl WritableFileSystem for MegaFileSystem {
         true
     }
 
-    /// 書き込みで着いたノードの境界パス（#2763）。
+    /// The boundary path of the node a write landed on (#2763).
     ///
-    /// このスレッドの直前の `open_write` が `written` へのものなら、その書き込みが作ったノード
-    /// （上書きでも新ハンドル）。受け皿は引き取ったら外す。それ以外（別のパス・書き込みがまだ
-    /// ノードになっていない）は `None`。**名前では引かない**——同じ親に同名が並びうる。
+    /// If this thread's previous `open_write` was for `written`, it is the node that write created
+    /// (a new handle even for an overwrite). The catcher is removed once picked up. Otherwise
+    /// (another path, or the write has not yet become a node) it is `None`. **It is not looked up by
+    /// name** — same names can sit side by side under the same parent.
     ///
-    /// ツリーは更新しない（間隔を過ぎていても通信しない。着いた直後なら手元に在る）。
+    /// The tree is not updated (it does not communicate even if the interval has passed; right after
+    /// landing it is at hand).
     fn landed_identity(&self, written: &Path) -> Option<PathBuf> {
         let slot = {
             let mut landings = self.landings.lock().unwrap_or_else(|e| e.into_inner());
@@ -1796,8 +1908,8 @@ impl WritableFileSystem for MegaFileSystem {
         {
             return Some(boundary_from_chain(&chain));
         }
-        // ツリーに無い（取り直しの競争）なら、書き込み先の親の連鎖に新ハンドルを連ねる。親の
-        // 連鎖は `open_write` が検証済み。
+        // If it is not in the tree (a race with a re-fetch), append the new handle to the chain of the
+        // write destination's parent. The parent's chain was already verified by `open_write`.
         Some(child_boundary(written.parent()?, &handle))
     }
 }

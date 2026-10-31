@@ -1,12 +1,15 @@
-//! [`filesystem`](super) の単体テスト（mockito のモックサーバーに対して実行）。
+//! Unit tests of [`filesystem`](super) (run against a mockito mock server).
 //!
-//! 重点は 4 つ:
+//! There are four main points:
 //!
-//! 1. **黙って改名される衝突**。Seafile の作成・改名・fileops は同名が在っても成功して
-//!    `x (1)` にするので、事前確認と `obj_name` の突き合わせを怠ると衝突が成功に化ける。
-//! 2. **上書きの順序**。着地が済む前に古い宛先を消すと、転送の失敗が内容の消失になる。
-//! 3. **暗号化ライブラリ**。未解錠の `dir` は 200 の空配列なので、素通しすると空フォルダーに化ける。
-//! 4. **ライブラリ境界のガード**と**自己・自己配下への転送**。
+//! 1. **Conflicts that are silently renamed.** Seafile's create, rename and fileops succeed as
+//!    `x (1)` even when the same name exists, so neglecting the up-front check and the comparison
+//!    against `obj_name` would turn a conflict into a success.
+//! 2. **The order of an overwrite.** If the old destination is deleted before the landing is
+//!    done, a failure of the transfer becomes a loss of content.
+//! 3. **Encrypted libraries.** The `dir` of a locked library is a 200 with an empty array, so
+//!    letting it through would turn it into an empty folder.
+//! 4. **The guards at the library boundary** and **transfers onto itself or into its own subtree**.
 
 use super::*;
 use crate::domain::file_system::VecSink;
@@ -18,7 +21,7 @@ use std::sync::Mutex;
 const R1: &str = "11111111-1111-1111-1111-111111111111";
 const R2: &str = "22222222-2222-2222-2222-222222222222";
 
-/// モックサーバーと、生かしておくモック。
+/// The mock server, and the mocks to keep alive.
 struct Fixture {
     server: ServerGuard,
     keep: Vec<Mock>,
@@ -46,7 +49,7 @@ impl Fixture {
         SeafileFileSystem::new(Arc::new(client), "seafile.local".to_string())
     }
 
-    /// `GET /api2/repos/{id}/`（ライブラリ情報）。
+    /// `GET /api2/repos/{id}/` (the library information).
     fn repo(&mut self, id: &str, name: &str, encrypted: bool, permission: &str) {
         let m = self
             .server
@@ -94,13 +97,13 @@ impl Fixture {
             .create()
     }
 
-    /// 項目が「ファイルとして在る」。
+    /// The item "exists as a file".
     fn has_file(&mut self, repo: &str, path: &str) {
         let m = self.file_detail(repo, path, 200);
         self.keep.push(m);
     }
 
-    /// 項目が「フォルダーとして在る」（file detail は 404）。
+    /// The item "exists as a folder" (file detail is 404).
     fn has_dir(&mut self, repo: &str, path: &str) {
         let a = self.file_detail(repo, path, 404);
         let b = self.dir_detail(repo, path, 200);
@@ -108,7 +111,7 @@ impl Fixture {
         self.keep.push(b);
     }
 
-    /// 項目が無い（どちらも 404）。
+    /// The item does not exist (both are 404).
     fn absent(&mut self, repo: &str, path: &str) {
         let a = self.file_detail(repo, path, 404);
         let b = self.dir_detail(repo, path, 404);
@@ -116,7 +119,8 @@ impl Fixture {
         self.keep.push(b);
     }
 
-    /// `POST fileops/{verb}`。着地名を返す。`expect` はそのとおりの回数でなければ `assert` で落ちる。
+    /// `POST fileops/{verb}`. Returns the landing name. If it is not called exactly the `expect`ed
+    /// number of times, it fails at `assert`.
     fn fileops(
         &mut self,
         verb: &str,
@@ -139,7 +143,7 @@ impl Fixture {
             .create()
     }
 
-    /// 改名 API（`kind` は `file` / `dir`）。実際の名前を返す。
+    /// The rename API (`kind` is `file` / `dir`). Returns the actual name.
     fn rename(
         &mut self,
         kind: &str,
@@ -177,7 +181,7 @@ impl Fixture {
     }
 }
 
-/// 常に指定の選択を返す競合 UI。
+/// A conflict UI that always returns the specified choice.
 struct FixedChoice(OverwriteChoice);
 
 impl JobUiDelegate for FixedChoice {
@@ -234,9 +238,9 @@ fn move_with(
     )
 }
 
-// ─── 一覧 ────────────────────────────────────────────────────────────
+// ─── Listing ──────────────────────────────────────────────────────────
 
-/// 同名ライブラリは別 path（repo_id）の別行で出す。
+/// Libraries with the same name appear on separate rows with different paths (repo_id).
 #[test]
 fn test_root_listing_keeps_same_name_libraries_as_distinct_rows() {
     let mut f = Fixture::new();
@@ -291,15 +295,15 @@ fn test_readonly_permission_sets_readonly_attribute() {
     assert_ne!(by("ro.txt").attributes & FILE_ATTRIBUTE_READONLY.0, 0);
     assert_eq!(by("rw.txt").attributes & FILE_ATTRIBUTE_READONLY.0, 0);
     assert_ne!(by("sub").attributes & FILE_ATTRIBUTE_READONLY.0, 0);
-    // サイズはファイルのみ。
+    // Only files have a size.
     assert_eq!(by("ro.txt").size, 5);
     assert_eq!(by("sub").size, 0);
     assert!(by("sub").is_dir());
     assert_eq!(by("ro.txt").path.to_string_lossy(), format!("/{R1}/ro.txt"));
 }
 
-/// 暗号化ライブラリ配下の列挙を拒否する（200 の空配列を「空フォルダー」にしない）。
-/// ライブラリ自身は一覧に出て、暗号化の属性が付く。
+/// Listing below an encrypted library is rejected (a 200 with an empty array is not made an "empty
+/// folder"). The library itself appears in the list and gets the encrypted attribute.
 #[test]
 fn test_encrypted_library_listing_refused() {
     let mut f = Fixture::new();
@@ -332,12 +336,12 @@ fn test_encrypted_library_listing_refused() {
                 assert_eq!(key, ENCRYPTED_LIBRARY_KEY);
                 assert_eq!(args, vec![("name", ErrorDetail::Raw("Secret".to_string()))]);
             }
-            other => panic!("暗号化ライブラリの拒否になっていない: {other:?}"),
+            other => panic!("not a rejection of an encrypted library: {other:?}"),
         }
     }
     dir.assert();
 
-    // 読み書き・作成も拒否。
+    // Reading, writing and creating are rejected too.
     assert!(fs.open_read(Path::new(&format!("/{R1}/a.txt"))).is_err());
     assert!(
         fs.as_writable()
@@ -352,7 +356,7 @@ fn test_encrypted_library_listing_refused() {
             .is_err()
     );
 
-    // ライブラリ自身は見える（属性は暗号化）。
+    // The library itself is visible (its attribute is encrypted).
     let libs = list(&fs, "/");
     assert_ne!(libs[0].attributes & FILE_ATTRIBUTE_ENCRYPTED.0, 0);
     let item = fs.get_item(Path::new(&format!("/{R1}"))).unwrap();
@@ -418,9 +422,10 @@ fn test_browser_url_shapes() {
     assert!(web.document_url(Path::new("/")).is_err());
 }
 
-// ─── 存在確認 ────────────────────────────────────────────────────────
+// ─── Existence check ──────────────────────────────────────────────────
 
-/// 403 を「無い」に畳まない（畳むと直後の無確認の作成・上書きへ進む）。404 だけが `false`。
+/// A 403 is not folded into "does not exist" (folding it would proceed to the unconfirmed create /
+/// overwrite right after). Only a 404 is `false`.
 #[test]
 fn test_try_exists_does_not_collapse_403_to_false() {
     let mut f = Fixture::new();
@@ -437,18 +442,18 @@ fn test_try_exists_does_not_collapse_403_to_false() {
         !fs.try_exists(Path::new(&format!("/{R1}/none.txt")))
             .unwrap()
     );
-    // `exists` は従来どおり bool（Err は false）。
+    // `exists` is a bool as before (an Err is false).
     assert!(!fs.exists(Path::new(&format!("/{R1}/denied.txt"))));
 }
 
-// ─── 作成・改名 ──────────────────────────────────────────────────────
+// ─── Create and rename ────────────────────────────────────────────────
 
 #[test]
 fn test_create_dir_reports_server_renamed_as_conflict() {
     let mut f = Fixture::new();
     f.repo(R1, "Docs", false, "rw");
     f.absent(R1, "/new");
-    // 競争で同名ができ、サーバーが `new (1)` にした。
+    // The same name came into existence through a race, and the server made it `new (1)`.
     let mkdir = f
         .server
         .mock("POST", format!("/api/v2.1/repos/{R1}/dir/").as_str())
@@ -466,9 +471,12 @@ fn test_create_dir_reports_server_renamed_as_conflict() {
     mkdir.assert();
     match err {
         AppError::AlreadyExists(message) => {
-            assert!(message.contains("new (1)"), "実際の名前を載せる: {message}")
+            assert!(
+                message.contains("new (1)"),
+                "carries the actual name: {message}"
+            )
         }
-        other => panic!("AlreadyExists のはず: {other:?}"),
+        other => panic!("should be AlreadyExists: {other:?}"),
     }
 }
 
@@ -502,8 +510,9 @@ fn test_create_dir_and_file_return_the_created_path() {
     assert_eq!(file.to_string_lossy(), format!("/{R1}/d/f.txt"));
 }
 
-/// 競争で同名ができサーバーが `f (1).txt` に自動改名したら、その実体を削除して `AlreadyExists` にする
-/// （#2627）。削除要求が飛ばなければ（`expect(1)`）`(1)` がサーバーに残る。
+/// If the same name came into existence through a race and the server automatically renamed it to
+/// `f (1).txt`, that actual item is deleted and it becomes `AlreadyExists` (#2627). If the delete
+/// request is not sent (`expect(1)`), the `(1)` remains on the server.
 #[test]
 fn test_create_file_deletes_the_server_renamed_entity() {
     let mut f = Fixture::new();
@@ -530,14 +539,15 @@ fn test_create_file_deletes_the_server_renamed_entity() {
             assert!(message.contains("f.txt"), "{message}");
             assert!(
                 !message.contains("(1)"),
-                "取り消せたので改名後の名前は載せない: {message}"
+                "it could be canceled, so the name after the rename is not carried: {message}"
             );
         }
-        other => panic!("AlreadyExists のはず: {other:?}"),
+        other => panic!("should be AlreadyExists: {other:?}"),
     }
 }
 
-/// 改名された実体を消せなかったときは、残った名前を伝える（従来のエラー）。
+/// When the renamed actual item could not be deleted, the name that remained is conveyed (the
+/// conventional error).
 #[test]
 fn test_create_file_reports_remaining_name_when_cleanup_fails() {
     let mut f = Fixture::new();
@@ -563,10 +573,10 @@ fn test_create_file_reports_remaining_name_when_cleanup_fails() {
         AppError::AlreadyExists(message) => {
             assert!(
                 message.contains("f (1).txt"),
-                "残った名前を載せる: {message}"
+                "carries the name that remained: {message}"
             )
         }
-        other => panic!("AlreadyExists のはず: {other:?}"),
+        other => panic!("should be AlreadyExists: {other:?}"),
     }
 }
 
@@ -577,7 +587,8 @@ fn test_declares_exclusive_create() {
     assert!(fs.as_writable().unwrap().supports_exclusive_create());
 }
 
-/// 既存名への改名は、送る前に弾く（送るとサーバーが `u (2).bin` に自動改名して成功する）。
+/// A rename to an existing name is rejected before sending (if sent, the server would automatically
+/// rename it to `u (2).bin` and succeed).
 #[test]
 fn test_rename_rejects_existing_name_instead_of_auto_suffix() {
     let mut f = Fixture::new();
@@ -595,7 +606,8 @@ fn test_rename_rejects_existing_name_instead_of_auto_suffix() {
     assert!(matches!(err, AppError::AlreadyExists(_)), "{err:?}");
 }
 
-/// 大小だけの改名は存在確認で自分自身にヒットしない（`A.txt` の存在だけを見る）。
+/// A rename that changes only the case does not hit the item itself in the existence check (only
+/// the existence of `A.txt` is looked at).
 #[test]
 fn test_case_only_rename_does_not_collide_with_itself() {
     let mut f = Fixture::new();
@@ -630,7 +642,7 @@ fn test_rename_folder_uses_dir_endpoint() {
 fn test_library_level_create_delete_rejected() {
     let mut f = Fixture::new();
     f.repo(R1, "Docs", false, "rw");
-    // どの更新 API も呼ばれない。
+    // No update API is called.
     let any_post = f
         .server
         .mock("POST", Matcher::Any)
@@ -660,7 +672,7 @@ fn test_library_level_create_delete_rejected() {
         w.delete_items_partial(&[PathBuf::from(format!("/{R1}"))], None, None, None, None);
     assert!(unsupported(result.unwrap_err()));
     assert!(outcome.deleted.is_empty() && !outcome.deleted_any);
-    // ルートを宛先・出所とする転送。
+    // A transfer whose destination or source is the root.
     let (_, result) = copy_with(
         &fs,
         OverwriteChoice::Skip,
@@ -681,7 +693,7 @@ fn test_library_level_create_delete_rejected() {
     any_delete.assert();
 }
 
-// ─── 削除 ────────────────────────────────────────────────────────────
+// ─── Delete ───────────────────────────────────────────────────────────
 
 #[test]
 fn test_delete_items_partial_reports_progress_when_a_later_item_fails() {
@@ -740,9 +752,10 @@ fn test_delete_items_picks_endpoint_by_kind_and_returns_no_trash_material() {
     assert!(trashed.is_empty());
 }
 
-// ─── 転送 ────────────────────────────────────────────────────────────
+// ─── Transfer ─────────────────────────────────────────────────────────
 
-/// 出所が無いのに fileops は成功を返しうる（実測）。事前に確かめて項目の失敗にする。
+/// fileops can return a success even though the source does not exist (measurement). It is checked
+/// beforehand and made a failure of the item.
 #[test]
 fn test_copy_skips_missing_source_not_success() {
     let mut f = Fixture::new();
@@ -765,7 +778,7 @@ fn test_copy_skips_missing_source_not_success() {
     assert!(outcome.dests.is_empty());
 }
 
-/// 自分自身・自分の配下への転送は API を呼ぶ前に拒否する。
+/// A transfer onto itself or into its own subtree is rejected before any API is called.
 #[test]
 fn test_copy_into_self_or_descendant_rejected() {
     let mut f = Fixture::new();
@@ -793,7 +806,7 @@ fn test_copy_into_self_or_descendant_rejected() {
             "move→{dest}: {result:?}"
         );
     }
-    // 同じ親へ同じ名前（自分自身の上）。
+    // The same name into the same parent (onto itself).
     let (_, result) = copy_with(
         &fs,
         OverwriteChoice::Overwrite,
@@ -830,7 +843,7 @@ fn test_copy_without_conflict_returns_landed_dest() {
     assert!(outcome.dests.is_empty());
 }
 
-/// 衝突しない `dest_names` 指定は、着地後に目的名へ改名する。
+/// A `dest_names` specification without a conflict renames to the target name after the landing.
 #[test]
 fn test_copy_with_dest_name_renames_after_landing() {
     let mut f = Fixture::new();
@@ -848,14 +861,15 @@ fn test_copy_with_dest_name_renames_after_landing() {
         &format!("/{R1}/dst"),
         Some(&names),
     );
-    // 実宛先は捕捉しない（Undo 対象外）。着地名はエラー詳細・要求の expect で守る。
+    // The actual destination is not captured (outside Undo). The landing name is guarded by the
+    // error detail and the `expect` of the request.
     assert!(outcome.dests.is_empty());
     result.unwrap();
     fileops.assert();
     rename.assert();
 }
 
-/// 改名が失敗したら、着地名で実績を返しつつエラーを報告する。
+/// If the rename fails, the error is reported while the results are returned with the landing name.
 #[test]
 fn test_copy_rename_failure_reports_landed_name() {
     let mut f = Fixture::new();
@@ -880,11 +894,15 @@ fn test_copy_rename_failure_reports_landed_name() {
         Some(&names),
     );
     let err = result.unwrap_err();
-    assert!(err.to_string().contains("a.txt"), "着地名を詳細に: {err}");
+    assert!(
+        err.to_string().contains("a.txt"),
+        "the landing name in the detail: {err}"
+    );
     assert!(outcome.dests.is_empty());
 }
 
-/// 両方残す: 空き名を選び、fileops で着地 → 着地名が目的名と違えば目的名へ改名する。
+/// Keep both: choose a free name, land with fileops → if the landing name differs from the target
+/// name, rename to the target name.
 #[test]
 fn test_keep_both_lands_then_renames() {
     let mut f = Fixture::new();
@@ -902,7 +920,8 @@ fn test_keep_both_lands_then_renames() {
         &format!("/{R1}/dst"),
         None,
     );
-    // 実宛先は捕捉しない（Undo 対象外）。着地名はエラー詳細・要求の expect で守る。
+    // The actual destination is not captured (outside Undo). The landing name is guarded by the
+    // error detail and the `expect` of the request.
     assert!(outcome.dests.is_empty());
     result.unwrap();
     fileops.assert();
@@ -937,7 +956,8 @@ fn test_skip_and_cancel_do_not_touch_the_server() {
     fileops.assert();
 }
 
-/// 上書き（ファイル）の順序: 着地 → 古い宛先の削除 → 目的名へ改名。削除が着地より前なら落ちる。
+/// The order of an overwrite (a file): landing → delete the old destination → rename to the target
+/// name. It fails if the deletion comes before the landing.
 #[test]
 fn test_overwrite_file_never_deletes_before_landing() {
     let mut f = Fixture::new();
@@ -990,7 +1010,8 @@ fn test_overwrite_file_never_deletes_before_landing() {
         &format!("/{R1}/dst"),
         None,
     );
-    // 実宛先は捕捉しない（Undo 対象外）。着地名はエラー詳細・要求の expect で守る。
+    // The actual destination is not captured (outside Undo). The landing name is guarded by the
+    // error detail and the `expect` of the request.
     assert!(outcome.dests.is_empty());
     result.unwrap();
     fileops.assert();
@@ -999,7 +1020,8 @@ fn test_overwrite_file_never_deletes_before_landing() {
     assert_eq!(*log.lock().unwrap(), vec!["land", "delete", "rename"]);
 }
 
-/// 着地に失敗したら、古い宛先は消さない（上書きの承認は「失敗したら消えてよい」ではない）。
+/// If the landing fails, the old destination is not deleted (approving an overwrite does not mean
+/// "it may disappear if it fails").
 #[test]
 fn test_overwrite_file_landing_failure_never_deletes() {
     let mut f = Fixture::new();
@@ -1027,7 +1049,8 @@ fn test_overwrite_file_landing_failure_never_deletes() {
     assert!(outcome.dests.is_empty());
 }
 
-/// 古い宛先の削除に失敗したら、着地物の実際の名前を実績とエラー詳細に残す。
+/// If deleting the old destination fails, the actual name of the landed item is kept in the results
+/// and in the error detail.
 #[test]
 fn test_overwrite_delete_failure_keeps_landed_item_and_reports_its_name() {
     let mut f = Fixture::new();
@@ -1045,7 +1068,8 @@ fn test_overwrite_delete_failure_keeps_landed_item_and_reports_its_name() {
         &format!("/{R1}/dst"),
         None,
     );
-    // 実宛先は捕捉しない（Undo 対象外）。着地名はエラー詳細・要求の expect で守る。
+    // The actual destination is not captured (outside Undo). The landing name is guarded by the
+    // error detail and the `expect` of the request.
     assert!(outcome.dests.is_empty());
     let err = result.unwrap_err();
     assert!(err.to_string().contains("a (1).txt"), "{err}");
@@ -1072,7 +1096,7 @@ fn test_overwrite_folder_unsupported() {
         matches!(result, Err(AppError::OverwriteUnsupported(_))),
         "{result:?}"
     );
-    // ファイルとフォルダーの種別違いも同じ。
+    // The same goes for a file / folder kind mismatch.
     f.has_file(R1, "/e");
     f.has_dir(R1, "/dst/e");
     let fs = f.fs();
@@ -1088,7 +1112,8 @@ fn test_overwrite_folder_unsupported() {
     delete.assert();
 }
 
-/// `:` を含む名前は fileops に渡さない（サーバーが `:` で分割するため）。API を呼ばず失敗する。
+/// A name containing `:` is not passed to fileops (because the server splits on `:`). It fails
+/// without calling the API.
 #[test]
 fn test_names_with_colon_are_refused_without_calling_fileops() {
     let mut f = Fixture::new();
@@ -1124,15 +1149,17 @@ fn test_move_uses_fileops_move_and_reports_dest() {
         &format!("/{R1}/d"),
         &format!("/{R2}"),
     );
-    // 実宛先は捕捉しない（Undo 対象外）。着地名はエラー詳細・要求の expect で守る。
+    // The actual destination is not captured (outside Undo). The landing name is guarded by the
+    // error detail and the `expect` of the request.
     assert!(outcome.dests.is_empty());
     result.unwrap();
     mv.assert();
 }
 
-/// 同じ親フォルダー内の移動（`dest_names` による別名）は、fileops/move が 400
-/// `The destination directory is the same as the source.`（ライブ実測）になるので使わず、
-/// 改名として行う。fileops を呼ぶ実装に戻ると 0 回の期待が破れて落ちる。
+/// A move within the same parent folder (to another name through `dest_names`) does not use
+/// fileops/move, because that gives 400 `The destination directory is the same as the source.`
+/// (live measurement), and is done as a rename. If it reverted to an implementation that calls
+/// fileops, the expectation of 0 calls would be broken and it would fail.
 #[test]
 fn test_move_within_same_parent_with_dest_name_renames_instead_of_fileops() {
     let mut f = Fixture::new();
@@ -1159,7 +1186,7 @@ fn test_move_within_same_parent_with_dest_name_renames_instead_of_fileops() {
     rename.assert();
 }
 
-/// 同じ親フォルダー内の上書き移動（`b.txt` を `a.txt` で上書き）を実行する。
+/// Executes an overwriting move within the same parent folder (overwriting `b.txt` with `a.txt`).
 fn same_parent_overwrite_move(fs: &SeafileFileSystem) -> Result<(), AppError> {
     let ui = FixedChoice(OverwriteChoice::Overwrite);
     let mut conflict = ConflictResolver::new(&ui, false);
@@ -1176,7 +1203,8 @@ fn same_parent_overwrite_move(fs: &SeafileFileSystem) -> Result<(), AppError> {
     result
 }
 
-/// 同じ親での上書き移動は「出所の改名（自動改名で着地）→ 古い宛先の削除 → 着地物の改名」の順。
+/// An overwriting move within the same parent goes in the order "rename the source (landing through
+/// an automatic rename) → delete the old destination → rename the landed item".
 #[test]
 fn test_same_parent_overwrite_move_renames_before_deleting() {
     let mut f = Fixture::new();
@@ -1233,7 +1261,8 @@ fn test_same_parent_overwrite_move_renames_before_deleting() {
     );
 }
 
-/// 最初の改名が失敗したら、古い宛先は消さない（改名の前に消すと宛先だけが失われる）。
+/// If the first rename fails, the old destination is not deleted (deleting it before the rename
+/// would lose only the destination).
 #[test]
 fn test_same_parent_overwrite_move_rename_failure_never_deletes() {
     let mut f = Fixture::new();
@@ -1259,7 +1288,7 @@ fn test_duplicate_item_places_under_the_requested_name() {
     f.repo(R1, "Docs", false, "rw");
     f.has_file(R1, "/a.txt");
     f.absent(R1, "/a~1.txt");
-    // 同じ親へのコピーなのでサーバーは `a (1).txt` で着地させる。
+    // It is a copy into the same parent, so the server lands it as `a (1).txt`.
     let fileops = f.fileops("copy", R1, "/", "a (1).txt", 1);
     let rename = f.rename("file", R1, "/a (1).txt", "a~1.txt", "a~1.txt", 1);
     let fs = f.fs();

@@ -1,14 +1,16 @@
-//! Microsoft Graph 双子（OneDrive / SharePoint）共通の汎用 `FileSystem`。
+//! The generic `FileSystem` shared by the Microsoft Graph twins (OneDrive / SharePoint).
 //!
-//! OneDrive / SharePoint はいずれも Microsoft Graph API (`graph.microsoft.com`) を
-//! 使う "ほぼ双子" で、`root:/{path}` 形式の URL・202 Accepted → monitor URL
-//! ポーリングによる非同期 copy・百分率代用の進捗など、delete/copy/move の意味論を
-//! 共有する。両者の差分（URL ルート・パス解決・parentReference・共有リンク判定・
-//! 401 再試行・エラー variant）を [`GraphProvider`] の最小フックに切り出し、外側の
-//! ループ本体を [`GraphFileSystem`] に一本化する。
+//! OneDrive and SharePoint are "near twins" that both use the Microsoft Graph API
+//! (`graph.microsoft.com`), and they share the semantics of delete/copy/move: URLs of the form
+//! `root:/{path}`, the asynchronous copy by 202 Accepted → polling of the monitor URL, progress
+//! substituted by a percentage, and so on. The differences between the two (the URL root, path
+//! resolution, parentReference, sharing link determination, the 401 retry, the error variant)
+//! are cut out into the minimal hooks of [`GraphProvider`], and the outer loop body is unified in
+//! [`GraphFileSystem`].
 //!
-//! 簡易REST三種（Dropbox / Box / Google Drive）とは別クラスタ（#689）であり、
-//! 共通なのは #752 の [`crate::infrastructure::cloud_primitives`] プリミティブのみ。
+//! It is a separate cluster (#689) from the three simple REST services (Dropbox / Box / Google
+//! Drive); the only thing in common is the primitives of #752,
+//! [`crate::infrastructure::cloud_primitives`].
 
 use crate::application::auth_service::AuthService;
 use crate::domain::error::AppError;
@@ -38,96 +40,105 @@ use std::time::{Duration, SystemTime};
 
 pub(crate) mod download;
 pub(crate) mod upload;
-// 他の provider（Box / Google Drive / Dropbox）と同じく crate 内限定。
-// クレート外へ出すと `UploadChunk`（pub(crate)）を含む型が公開 API に漏れる。
+// Limited to the crate, like the other providers (Box / Google Drive / Dropbox).
+// If exposed outside the crate, a type containing `UploadChunk` (pub(crate)) would leak into the
+// public API.
 pub(crate) mod writer;
 
 #[cfg(test)]
 mod tests;
 
-/// Graph 双子（OneDrive / SharePoint）の差分を最小フックに切り出す trait。
+/// A trait that cuts the differences between the Graph twins (OneDrive / SharePoint) out into
+/// minimal hooks.
 ///
-/// 各プロバイダーは「パス→具象アドレス解決」「URL ルート」「結果パス構築」
-/// 「parentReference」「共有リンク判定/一覧」「401 再試行」「エラー variant」の
-/// フックのみを実装し、delete/copy/move の外側ループや 202 モニタポーリングは
-/// [`GraphFileSystem`] の汎用 body に委ねる。
+/// Each provider implements only the hooks for "path → concrete address resolution", "URL root",
+/// "result path construction", "parentReference", "sharing link determination / listing", "401
+/// retry" and "error variant", and leaves the outer loops of delete/copy/move and the polling of
+/// the 202 monitor to the generic body of [`GraphFileSystem`].
 pub trait GraphProvider: Send + Sync + Sized + 'static {
-    /// パス解決済みコンテキスト。
-    /// OneDrive=`{url_prefix, item_path}`、SharePoint(P2-b)=site/drive 解決結果。
+    /// The context after path resolution.
+    /// OneDrive=`{url_prefix, item_path}`, SharePoint(P2-b)=the result of site/drive resolution.
     type Ctx: Send + Sync;
 
-    /// 進捗ダイアログ・ログ等で使うサービス名（`"OneDrive"` / `"SharePoint"`）。
+    /// The service name used in progress dialogs, logs and the like (`"OneDrive"` /
+    /// `"SharePoint"`).
     const SERVICE_NAME: &'static str;
 
-    /// エラー variant を組み立てる（`AppError::OneDriveError` / `SharePointError`）。
+    /// Builds the error variant (`AppError::OneDriveError` / `SharePointError`).
     fn make_error(msg: String) -> AppError;
 
-    /// 401 Unauthorized で `force_refresh` してから再試行するか
-    /// （OneDrive=false / SharePoint=true）。
+    /// Whether to `force_refresh` and retry on 401 Unauthorized
+    /// (OneDrive=false / SharePoint=true).
     fn should_refresh_on_unauthorized() -> bool;
 
-    /// 共有リンク（`1drv.ms` / `/:x:/s/` 等）かどうかを判定する。
+    /// Determines whether it is a sharing link (`1drv.ms` / `/:x:/s/` etc.).
     fn is_sharing_url(url: &str) -> bool;
 
-    /// `@microsoft.graph.conflictBehavior` を受け付けるか（コピー #1102 / 移動 #1124）。
+    /// Whether `@microsoft.graph.conflictBehavior` is accepted (copy #1102 / move #1124).
     ///
-    /// Graph のドキュメントに「The `conflictBehavior` parameter isn't supported for
-    /// OneDrive Consumer.」と明記されており、個人用 OneDrive では上書きを頼まれても
-    /// `replace` を渡す意味がない。既定 `true`（SharePoint / OneDrive for Business）。
+    /// The Graph documentation states explicitly "The `conflictBehavior` parameter isn't
+    /// supported for OneDrive Consumer.", so there is no point in passing `replace` on a Personal
+    /// OneDrive even when asked to overwrite. The default is `true` (SharePoint / OneDrive for
+    /// Business).
     ///
-    /// これは copy / move の `conflictBehavior`（`replace`）の話。content PUT（`create_file`）の
-    /// `conflictBehavior=fail` は個人用でも 409 `nameAlreadyExists` になる（#2627 で実測
-    /// 2026-10-13）ので、`create_file` はこの宣言を見ずに常に付ける。
+    /// This is about the `conflictBehavior` (`replace`) of copy / move. The
+    /// `conflictBehavior=fail` of the content PUT (`create_file`) gives 409
+    /// `nameAlreadyExists` even for Personal (measured in #2627, 2026-10-13), so `create_file`
+    /// always attaches it without looking at this declaration.
     fn supports_conflict_behavior(&self) -> bool {
         true
     }
 
-    /// 項目を **デスクトップ Office で開く**ための直リンクを返す（#858）。
+    /// Returns the direct link for **opening the item in desktop Office** (#858).
     ///
-    /// 既定は「`build_result_path` が返す項目パスがそのまま直リンク」。SharePoint と
-    /// OneDrive for Business は `https://{site}/{library}/{path}` という実在の URL を
-    /// 組み立てるため、この既定で足りる。
+    /// The default is "the item path returned by `build_result_path` is the direct link as it
+    /// is". SharePoint and OneDrive for Business build an actual URL of the form
+    /// `https://{site}/{library}/{path}`, so this default is enough.
     ///
-    /// 個人用 OneDrive だけは `https://onedrive.live.com/{path}` という **NextFiler 内部の
-    /// ナビゲーション locator**（実 URL は `?cid=…&id=…` 形式）を返すため、CID を解決して
-    /// `https://d.docs.live.net/{CID}/{path}` を組み立てる override を持つ。
+    /// Only the Personal OneDrive returns `https://onedrive.live.com/{path}`, a
+    /// **NextFiler-internal navigation locator** (the actual URL has the form `?cid=…&id=…`), so
+    /// it has an override that resolves the CID and builds `https://d.docs.live.net/{CID}/{path}`.
     fn document_url(&self, _fs: &GraphFileSystem<Self>, path: &Path) -> Result<String, AppError> {
         item_path_as_url::<Self>(path)
     }
 
-    /// 項目を **既定ブラウザーで表示する**ための URL を返す（#858）。
+    /// Returns the URL for **showing the item in the default browser** (#858).
     ///
-    /// 既定は項目パスそのもの。SharePoint / OneDrive for Business の直リンクはブラウザーで
-    /// 開けば Web ビューアーへリダイレクトされるため、Office 用と同じ URL でよい。
+    /// The default is the item path itself. The direct link of SharePoint / OneDrive for Business
+    /// is redirected to the web viewer when opened in a browser, so the same URL as for Office is
+    /// fine.
     fn browser_url(&self, _fs: &GraphFileSystem<Self>, path: &Path) -> Result<String, AppError> {
         item_path_as_url::<Self>(path)
     }
 
-    /// パスからコンテキストを解決する**プロバイダー側のフック**。
+    /// **The provider-side hook** that resolves the context from a path.
     ///
-    /// OneDrive は同期 parse 相当（`items/{id}` 正規化のみ非同期）、
-    /// SharePoint(P2-b) は site/drive を非同期解決する。`block_on_async` が
-    /// `Send` を要求するため `async fn` ではなく明示 `+ Send` の RPITIT で宣言する。
+    /// OneDrive is equivalent to a synchronous parse (only the `items/{id}` normalization is
+    /// asynchronous), and SharePoint(P2-b) resolves the site/drive asynchronously.
+    /// `block_on_async` requires `Send`, so it is declared as an RPITIT with an explicit
+    /// `+ Send` instead of an `async fn`.
     ///
-    /// プロバイダー設定（OneDrive の種別・SharePoint の drive キャッシュ等）を
-    /// 参照できるよう `&self` を取る。
+    /// It takes `&self` so that it can refer to the provider's settings (the kind of OneDrive,
+    /// the drive cache of SharePoint, etc.).
     ///
-    /// **呼ぶのは [`Self::resolve_context`] だけ。** 直に呼ぶと
-    /// [`reject_name_containing_a_separator`] の関門を飛ばすことになる。
+    /// **Only [`Self::resolve_context`] may call it.** Calling it directly would skip the gate of
+    /// [`reject_name_containing_a_separator`].
     fn resolve_context_impl(
         &self,
         fs: &GraphFileSystem<Self>,
         path: &Path,
     ) -> impl Future<Output = Result<Self::Ctx, AppError>> + Send;
 
-    /// パスからコンテキストを解決する（**全ての動詞が通る唯一の入口**）。
+    /// Resolves the context from a path (**the single entry point that every verb goes
+    /// through**).
     ///
-    /// [`reject_name_containing_a_separator`] の関門を通してから
-    /// [`Self::resolve_context_impl`] へ委ねる。関門をここに置くのは、`Ctx` を得る経路が
-    /// list / get / rename / delete / copy / move / upload / download と 17 か所あり、
-    /// 各所に書き写すと 1 か所直した時点で残りが取り残されるから（#1753 / #1794）。
+    /// It passes through the gate of [`reject_name_containing_a_separator`] and then delegates to
+    /// [`Self::resolve_context_impl`]. The gate is placed here because there are 17 routes that
+    /// obtain a `Ctx` — list / get / rename / delete / copy / move / upload / download — and if
+    /// it were copied to each of them, the rest would be left behind as soon as one was fixed
+    /// (#1753 / #1794).
     ///
-    /// **オーバーライドしないこと。**
+    /// **Do not override it.**
     fn resolve_context(
         &self,
         fs: &GraphFileSystem<Self>,
@@ -139,109 +150,120 @@ pub trait GraphProvider: Send + Sync + Sized + 'static {
         }
     }
 
-    /// コンテキストからデコード済み item_path を取り出す。
+    /// Extracts the decoded item_path from the context.
     ///
-    /// **これは FS 境界の `/` 連結表記**（Graph の API パスが `/` 区切りだから）で、
-    /// ドメイン側の「セグメント列が正」とは別の形（#1794）。SharePoint はこの変換を
+    /// **This is the `/`-joined notation of the FS boundary** (because Graph's API paths are
+    /// separated by `/`), a different form from the domain side's "the list of segments is the
+    /// source of truth" (#1794). SharePoint gathers this conversion into the pair
     /// [`VirtualPath::join_sharepoint_item_path`](crate::domain::virtual_path::VirtualPath::join_sharepoint_item_path)
-    /// / `split_sharepoint_item_path` の 1 対に集約している。
+    /// / `split_sharepoint_item_path`.
     ///
-    /// 連結が情報を落とさないのは、**名前に `/` を含むセグメントを
-    /// [`reject_name_containing_a_separator`] が入口で弾いているから**であって、
-    /// 「サーバーがその名前を返せないから」ではない。後者だけを根拠にすると、利用者が手で
-    /// 打った `…/a%2Fb` が実在する `a/b` 階層の**別名**になってしまう。
+    /// Joining loses no information because **[`reject_name_containing_a_separator`] rejects a
+    /// segment whose name contains `/` at the entry point**, not because "the server cannot
+    /// return such a name". If only the latter were relied on, a `…/a%2Fb` typed by hand by the
+    /// user would become an **alias** of the existing `a/b` hierarchy.
     fn item_path(ctx: &Self::Ctx) -> &str;
 
-    /// 通常削除が recycle bin 行きで、項目単位で戻せるか（#2713 / #2750）。既定は `false`。
-    /// 戻し方は [`Self::restores_via_site_recycle_bin`] で分かれる。個人用 OneDrive は
-    /// `POST items/{id}/restore`（id 不変で削除時のパスへ戻る。元の親が移動された後は 404。
-    /// 実測 2026-10-24、#2775）。
+    /// Whether an ordinary deletion goes to the recycle bin and can be restored item by item
+    /// (#2713 / #2750). The default is `false`. How to restore branches on
+    /// [`Self::restores_via_site_recycle_bin`]. A Personal OneDrive uses
+    /// `POST items/{id}/restore` (the id is unchanged and it goes back to the path at the time of
+    /// deletion. 404 after the original parent has been moved. Measured 2026-10-24, #2775).
     fn trashes_restorably(&self) -> bool {
         false
     }
 
-    /// 復元を `items/{id}/restore` でなく**サイトの recycleBin**（Graph **beta**）で行うか（#2750）。
-    /// 既定は `false`。業務用 OneDrive・SharePoint は `items/{id}/restore` が 400 `notSupported` で、
-    /// v1.0 には `recycleBin` の経路が無い（実測 2026-10-25）。
+    /// Whether to restore through **the site's recycleBin** (Graph **beta**) instead of
+    /// `items/{id}/restore` (#2750). The default is `false`. For Business OneDrive and
+    /// SharePoint, `items/{id}/restore` gives 400 `notSupported`, and v1.0 has no `recycleBin`
+    /// route (measured 2026-10-25).
     ///
-    /// recycleBin の項目は driveItem の id を持たないので、削除の前後に同名の一覧を引いて差を取り、
-    /// 増えた 1 件の id を鍵に残す（[`TRASH_KEY_SEP`]）。beta の失敗・照合の曖昧さはどれも
-    /// 「鍵なし＝その削除は `Z` で戻せない」へ倒し、削除そのもの（v1.0）は失敗させない。
+    /// An item in the recycleBin has no driveItem id, so the listings of the same name before
+    /// and after the deletion are fetched and diffed, and the id of the one item that increased
+    /// is left in the key ([`TRASH_KEY_SEP`]). Any failure of beta or ambiguity of matching falls
+    /// to "no key = that deletion cannot be restored with `Z`", and the deletion itself (v1.0) is
+    /// not made to fail.
     fn restores_via_site_recycle_bin(&self) -> bool {
         false
     }
 
-    /// 復元の鍵（`{item id}|{item_path}`）だけで元の場所と `items/{id}/restore` を組むための
-    /// `content_root`。元パスを解決し直さずに済むので、`items/{id}` 形式の元パス（消えた後は
-    /// 解決できない）でも事前確認ができる。ctx を使わない `content_root` の provider だけが
-    /// `Some` を返す。既定は `None`。
+    /// The `content_root` for building the original location and `items/{id}/restore` from the
+    /// restore key (`{item id}|{item_path}`) alone. The original path need not be resolved again,
+    /// so a pre-check is possible even for an original path of the `items/{id}` form (which
+    /// cannot be resolved once it is gone). Only a provider whose `content_root` does not use
+    /// ctx returns `Some`. The default is `None`.
     fn key_content_root(_fs: &GraphFileSystem<Self>) -> Option<String> {
         None
     }
 
-    /// Graph API URL のルート（`{base}/me/drive` / `{base}/drives/{drive_id}`）。
-    /// 以降の item/children/content/copy URL はすべて `{root}/root:/{path}…` 派生。
+    /// The root of the Graph API URL (`{base}/me/drive` / `{base}/drives/{drive_id}`).
+    /// All the item/children/content/copy URLs after that derive from `{root}/root:/{path}…`.
     fn content_root(fs: &GraphFileSystem<Self>, ctx: &Self::Ctx) -> String;
 
-    /// `FileItem` の結果パス（VirtualPath URL）を組み立てる。
-    /// OneDrive=`build_graph_url`、SharePoint=`build_sharepoint_url`。
+    /// Builds the result path (VirtualPath URL) of a `FileItem`.
+    /// OneDrive=`build_graph_url`, SharePoint=`build_sharepoint_url`.
     fn build_result_path(ctx: &Self::Ctx, item_path: &str) -> PathBuf;
 
-    /// copy/move リクエストボディ（`{"parentReference": {…}}`）を組み立てる。
-    /// OneDrive=`{id}` のみ、SharePoint=`{driveId, id}`＋ドライブ跨ぎ禁止判定。
+    /// Builds the copy/move request body (`{"parentReference": {…}}`).
+    /// OneDrive=`{id}` only, SharePoint=`{driveId, id}` + the cross-drive prohibition check.
     fn dest_parent_reference(
         fs: &GraphFileSystem<Self>,
         src_ctx: &Self::Ctx,
         dest_ctx: &Self::Ctx,
     ) -> impl Future<Output = Result<serde_json::Value, AppError>> + Send;
 
-    /// 共有リンクを解決してフォルダー内容を一覧する（プロバイダー固有経路）。
+    /// Resolves a sharing link and lists the contents of the folder (a provider-specific route).
     fn list_sharing_url(
         fs: &GraphFileSystem<Self>,
         url: &str,
     ) -> impl Future<Output = Result<Vec<FileItem>, AppError>> + Send;
 }
 
-/// Graph 双子共通の汎用 `FileSystem` 本体。
+/// The body of the generic `FileSystem` shared by the Graph twins.
 pub struct GraphFileSystem<P: GraphProvider> {
     pub(crate) auth_service: Arc<AuthService>,
     pub(crate) client: reqwest::Client,
     pub(crate) base_url: String,
-    /// 共有リンク URL → 正規 webUrl のキャッシュ（BackSpace ナビゲーション用）
+    /// Cache of sharing link URL → canonical webUrl (for BackSpace navigation)
     pub(crate) sharing_url_cache: RwLock<HashMap<String, String>>,
     pub(crate) provider: P,
 }
 
-/// 検索の 1 ページあたり取得件数。
+/// The number of items fetched per page of a search.
 const SEARCH_PAGE_SIZE: u32 = 200;
 
-/// 名前の中に `/` を持つセグメントを含む境界パスを、**別階層へ化ける前に拒否する**（#1794）。
+/// Rejects a boundary path that contains a segment with `/` inside its name, **before it turns
+/// into a different hierarchy** (#1794).
 ///
-/// # なぜ「404 になるから安全」では足りないのか
+/// # Why "it is safe because it gives a 404" is not enough
 ///
-/// Graph の API パスは `/` 区切りなので、境界より内側の item_path は
-/// [`GraphProvider::item_path`] の 1 本の文字列に均される。そこでは `["a/b"]`（`/` を含む
-/// 1 つの名前）と `["a", "b"]`（2 段）が同じ `a/b` になり、**`a/b` という階層が実在すると
-/// `…/a%2Fb` はその別階層を指す**。一覧が別の場所を出すだけでなく、同じ `Ctx` を使う
-/// rename / delete / copy / move が**利用者の意図と違う実体を操作する**。
+/// Graph's API paths are separated by `/`, so the item_path on the inner side of the boundary is
+/// flattened into the single string of [`GraphProvider::item_path`]. There `["a/b"]` (one name
+/// containing `/`) and `["a", "b"]` (two levels) both become `a/b`, and **if a hierarchy `a/b`
+/// actually exists, `…/a%2Fb` points at that different hierarchy**. Not only does the listing
+/// show a different place; rename / delete / copy / move that use the same `Ctx` **operate on an
+/// item other than the one the user intended**.
 ///
-/// さらにドメイン側の `parent()` はライブラリルートを返すのに、一覧の `..` は `a` を返す
-/// ——ナビゲーションの契約まで割れる。「SharePoint / OneDrive は名前に `/` を置けない」は
-/// この衝突を排除しない（衝突するのは*入力側の綴り*であって、サーバー上の名前ではない）。
+/// Furthermore, the domain side's `parent()` returns the library root while the `..` of the
+/// listing returns `a` — even the navigation contract is split. "SharePoint / OneDrive cannot
+/// put `/` in a name" does not rule out this collision (what collides is *the spelling on the
+/// input side*, not a name on the server).
 ///
-/// # 直すのでなく拒否する理由
+/// # Why it is rejected rather than fixed
 ///
-/// 正しく扱うには Graph 境界までセグメント列を運ぶ必要があるが、`item_path` は OneDrive と
-/// 共有の trait フックで、`format!("{parent}/{name}")` や `rfind('/')` を含む多数の経路が
-/// 連結表記を前提にしている。一方で**この綴りが指す実体はサーバー上に存在し得ない**
-/// （名前に `/` は置けない）ので、拒否して失われるのは「実在しない場所への操作」だけ。
-/// 黙って別の実体を触るより、明示的に失敗するほうが正しい。
+/// To handle it correctly, the list of segments would have to be carried all the way to the
+/// Graph boundary, but `item_path` is a trait hook shared with OneDrive, and many routes,
+/// including `format!("{parent}/{name}")` and `rfind('/')`, presuppose the joined notation. On
+/// the other hand, **the item that this spelling points at cannot exist on the server** (a name
+/// cannot contain `/`), so what is lost by rejecting is only "an operation on a place that does
+/// not exist". Failing explicitly is more correct than silently touching a different item.
 ///
-/// # 判定
+/// # Determination
 ///
-/// `https://` の境界パスだけを見る（SharePoint の旧パイプ区切り形式 `site|drive|item` は
-/// URL ではないので素通し）。各パスセグメントをデコードし、`/` を含むものがあれば拒否する。
-/// デコード前の生の `/` は URL の構造上そもそもセグメント区切りなので、ここには現れない。
+/// Only boundary paths of `https://` are looked at (SharePoint's old pipe-separated form
+/// `site|drive|item` is not a URL, so it passes through). Each path segment is decoded, and if
+/// any contains `/` it is rejected. A raw `/` before decoding is a segment separator by the
+/// structure of the URL in the first place, so it does not appear here.
 pub(crate) fn reject_name_containing_a_separator<P: GraphProvider>(
     path: &Path,
 ) -> Result<(), AppError> {
@@ -271,12 +293,12 @@ pub(crate) fn reject_name_containing_a_separator<P: GraphProvider>(
     Ok(())
 }
 
-/// `{content_root}/root/search(q='…')` または
-/// `{content_root}/root:/{encoded_item_path}:/search(q='…')` を返す（#1301）。
+/// Returns `{content_root}/root/search(q='…')` or
+/// `{content_root}/root:/{encoded_item_path}:/search(q='…')` (#1301).
 ///
-/// 検索語は OData の文字列リテラルとして埋め込むため、シングルクォートを 2 個続けて
-/// エスケープしてから URL エンコードする。ここを素通しにすると、`'` を含む検索語で
-/// リテラルが閉じてクエリが壊れる。
+/// The search term is embedded as an OData string literal, so single quotes are escaped by
+/// doubling them and then URL-encoded. If this were passed through as is, a search term that
+/// contains `'` would close the literal and break the query.
 pub(crate) fn search_url(content_root: &str, item_path: &str, needle: &str) -> String {
     let q = urlencoding::encode(&needle.replace('\'', "''")).into_owned();
     if item_path.is_empty() {
@@ -291,7 +313,7 @@ pub(crate) fn search_url(content_root: &str, item_path: &str, needle: &str) -> S
     }
 }
 
-/// `{content_root}/root` または `{content_root}/root:/{encoded_item_path}` を返す。
+/// Returns `{content_root}/root` or `{content_root}/root:/{encoded_item_path}`.
 pub(crate) fn item_url(content_root: &str, item_path: &str) -> String {
     if item_path.is_empty() {
         format!("{}/root", content_root)
@@ -304,15 +326,16 @@ pub(crate) fn item_url(content_root: &str, item_path: &str) -> String {
     }
 }
 
-/// `src` がドライブ（SharePoint ならドキュメントライブラリ）のルート自身なら
-/// copy / move を拒否する（#1102）。
+/// Rejects copy / move if `src` is the root of the drive itself (the document library for
+/// SharePoint) (#1102).
 ///
-/// ルートは driveItem として複製・コピー・移動できない。加えて複製は複製先を
-/// `src.parent()` で導くため、ルートの親（`https://{host}` のようにライブラリを失った
-/// URL）は SharePoint URL として解析できず、パイプ形式フォールバックで `https:` が
-/// drive_id になる。その結果 `dest_parent_reference` の「ドライブ跨ぎ」判定に引っかかり、
-/// 実際は同一ドライブなのに `Cross-drive copy/move is not supported` という無関係な
-/// エラーが出ていた。壊れているのは判定ではなく入力なので、手前で正しい理由を返す。
+/// The root cannot be duplicated, copied or moved as a driveItem. In addition, duplication
+/// derives its destination from `src.parent()`, so the parent of the root (a URL that has lost
+/// its library, like `https://{host}`) cannot be parsed as a SharePoint URL, and the pipe-form
+/// fallback makes `https:` the drive_id. As a result it was caught by the "cross-drive" check of
+/// `dest_parent_reference`, and an unrelated error `Cross-drive copy/move is not supported` came
+/// out even though it was actually the same drive. What is broken is not the check but the
+/// input, so the correct reason is returned earlier.
 fn ensure_not_drive_root<P: GraphProvider>(ctx: &P::Ctx) -> Result<(), AppError> {
     if P::item_path(ctx).is_empty() {
         return Err(AppError::Unsupported);
@@ -321,7 +344,7 @@ fn ensure_not_drive_root<P: GraphProvider>(ctx: &P::Ctx) -> Result<(), AppError>
 }
 
 impl<P: GraphProvider> GraphFileSystem<P> {
-    /// プロバイダーを与えて構築する。ベース URL は Graph v1.0 既定。
+    /// Builds it from a given provider. The base URL is the Graph v1.0 default.
     pub fn with_provider(auth_service: Arc<AuthService>, provider: P) -> Self {
         Self {
             auth_service,
@@ -332,14 +355,15 @@ impl<P: GraphProvider> GraphFileSystem<P> {
         }
     }
 
-    /// テスト用にベース URL を差し替える。
+    /// Replaces the base URL for tests.
     pub fn with_base_url(mut self, url: &str) -> Self {
         self.base_url = url.to_string();
         self
     }
 
-    /// Graph **beta** の URL ルート（サイトの recycleBin 用、#2750）。`base_url` 末尾の `/v1.0` を
-    /// `/beta` に替える。テストの mock（末尾が `/v1.0` でない）では `{base_url}/beta`。
+    /// The URL root of Graph **beta** (for the site's recycleBin, #2750). It replaces the `/v1.0`
+    /// at the end of `base_url` with `/beta`. For the test mock (which does not end in `/v1.0`)
+    /// it is `{base_url}/beta`.
     pub(crate) fn beta_root(&self) -> String {
         match self.base_url.strip_suffix("/v1.0") {
             Some(root) => format!("{root}/beta"),
@@ -351,7 +375,7 @@ impl<P: GraphProvider> GraphFileSystem<P> {
         self.auth_service.get_access_token()
     }
 
-    /// パスからアイテムの Graph item id を解決する。
+    /// Resolves the Graph item id of an item from a path.
     pub(crate) async fn resolve_item_id(
         &self,
         content_root: &str,
@@ -413,7 +437,7 @@ impl<P: GraphProvider> GraphFileSystem<P> {
 
         let mut items = Vec::new();
 
-        // ライブラリルート以外は先頭に ".." 親フォルダーエントリを追加する。
+        // Except at the library root, add a ".." parent folder entry at the top.
         if !item_path.is_empty() {
             let parent_item_path = match item_path.rfind('/') {
                 Some(pos) => item_path[..pos].to_string(),
@@ -439,9 +463,9 @@ impl<P: GraphProvider> GraphFileSystem<P> {
                 .await
                 .map_err(|e| P::make_error(e.to_string()))?;
 
-            // SharePoint は 401 を呼び出し元の同期ラッパーで force_refresh するため、
-            // check_graph_response の手前で Unauthorized に落とす。OneDrive は
-            // get_token 段階でリフレッシュ済みのためこの経路を通らない。
+            // SharePoint does a force_refresh on 401 in the caller's synchronous wrapper, so it is
+            // turned into Unauthorized just before check_graph_response. OneDrive has already
+            // been refreshed at the get_token stage and so does not go through this route.
             if P::should_refresh_on_unauthorized()
                 && response.status() == reqwest::StatusCode::UNAUTHORIZED
             {
@@ -492,26 +516,29 @@ impl<P: GraphProvider> GraphFileSystem<P> {
         Ok(items)
     }
 
-    // ─── search（サーバーサイド検索, #1301）──────────────────────────────
+    // ─── search (server-side search, #1301) ──────────────────────────────
 
-    /// `path` 配下を Graph の `search(q=…)` で検索し、ページごとに `sink` へ流す。
+    /// Searches under `path` with the Graph `search(q=…)` and streams each page to `sink`.
     ///
-    /// `q` は「filename・メタデータ・**ファイル本文**」を横断する単一の自由文で、条件ごとに
-    /// 分けて渡すことはできない。そのため
-    /// [`search_needle`](crate::domain::virtual_path::SearchQuery::server_search_needle) が選んだ
-    /// 1 語だけをサーバーへ送り、残りの条件（種類・更新日時・名前）は呼び出し元の
-    /// `SearchMatcher` が結果に対して適用する。
+    /// `q` is a single free-text query that spans "filename, metadata and **file body**", and it
+    /// cannot be passed split by condition. Therefore only the one word chosen by
+    /// [`search_needle`](crate::domain::virtual_path::SearchQuery::server_search_needle) is sent
+    /// to the server, and the remaining conditions (kind, modification time, name) are applied to
+    /// the results by the caller's `SearchMatcher`.
     ///
-    /// **`$select` は付けない。** 検索はドライブ内の任意の深さから項目を返すため結果のパスを
-    /// 組み立てる材料（`parentReference.path` / `webUrl`）が要るが、**どちらが返るかはサービスに
-    /// よって違う**（[`search_result_path`](Self::search_result_path) 参照）。`$select` で絞ると
-    /// 片方しか要求できず、返らなかった側で全件が「置き場所不明」になって静かに 0 件になる。
-    /// 実測では `$select=parentReference` を明示しても SharePoint は `path` を返さなかったので、
-    /// 絞る意味自体が薄い。
+    /// **`$select` is not attached.** Search returns items from any depth in the drive, so the
+    /// material for building the result path (`parentReference.path` / `webUrl`) is needed, but
+    /// **which of them is returned differs by service** (see
+    /// [`search_result_path`](Self::search_result_path)). Narrowing with `$select` can request
+    /// only one of them, and on the side that is not returned every item would become "location
+    /// unknown" and the result would quietly be 0 items. In the measurement SharePoint did not
+    /// return `path` even when `$select=parentReference` was specified explicitly, so there is
+    /// little point in narrowing in the first place.
     ///
-    /// **1 ページ分だけ**返す。ページ送りは同期側（[`SearchableFileSystem::search`]）が回す——
-    /// `ListingSink` は `Send` ではなく、`block_on_async` に渡す future へ持ち込めないため。
-    /// 結果としてページごとに `sink` へ流れ、キャンセルもページ境界で効く。
+    /// It returns **only one page**. Paging is driven by the synchronous side
+    /// ([`SearchableFileSystem::search`]) — because `ListingSink` is not `Send` and cannot be
+    /// brought into the future passed to `block_on_async`. As a result each page is streamed to
+    /// `sink`, and cancellation also takes effect at the page boundary.
     async fn search_page_async(
         &self,
         path: &Path,
@@ -519,8 +546,9 @@ impl<P: GraphProvider> GraphFileSystem<P> {
         next_link: Option<&str>,
         parent_paths: &mut HashMap<String, String>,
     ) -> Result<(Vec<FileItem>, Option<String>), AppError> {
-        // 文脈はページごとに引き直す。OneDrive は同期 parse 相当、SharePoint は drive を
-        // キャッシュ済みなので、ページ数分の再解決は実質ただ。
+        // The context is looked up again for every page. OneDrive is equivalent to a synchronous
+        // parse and SharePoint has the drive cached, so re-resolving once per page is practically
+        // free.
         let ctx = self.provider.resolve_context(self, path).await?;
         let item_path = P::item_path(&ctx).to_string();
         let content_root = P::content_root(self, &ctx);
@@ -545,8 +573,8 @@ impl<P: GraphProvider> GraphFileSystem<P> {
             .map_err(|e| P::make_error(e.to_string()))?;
         log::debug!("[{}::search] status {}", P::SERVICE_NAME, response.status());
 
-        // 一覧と同じく、SharePoint は 401 を同期ラッパー側で force_refresh するため
-        // check_graph_response の手前で Unauthorized に落とす。
+        // As with listing, SharePoint does a force_refresh on 401 on the synchronous wrapper
+        // side, so it is turned into Unauthorized just before check_graph_response.
         if P::should_refresh_on_unauthorized()
             && response.status() == reqwest::StatusCode::UNAUTHORIZED
         {
@@ -563,12 +591,14 @@ impl<P: GraphProvider> GraphFileSystem<P> {
 
         let received = json.value.len();
         let mut items = Vec::with_capacity(received);
-        // 「場所」列（#1303）はフォルダー単位で 1 本作って使い回す。大量ヒットでも確保が
-        // ヒット件数ではなくフォルダー数で済む（走査経路と同じ考え方）。
+        // The "Location" column (#1303) is built once per folder and reused. Even with a large
+        // number of hits, the allocation is proportional to the number of folders rather than the
+        // number of hits (the same idea as the traversal route).
         let mut locations: HashMap<String, Option<RelativeLocation>> = HashMap::new();
         for gi in json.value {
-            // 置き場所を決められない項目は捨てる。推測でパスを組み立てると、開けも消せも
-            // しない項目が結果に並ぶ。
+            // An item whose location cannot be determined is discarded. If a path were built by
+            // guesswork, items that can neither be opened nor deleted would line up in the
+            // results.
             let Some(parent_item_path) = self
                 .resolve_search_parent(&content_root, gi.parent_reference.as_ref(), parent_paths)
                 .await?
@@ -591,15 +621,17 @@ impl<P: GraphProvider> GraphFileSystem<P> {
             let relative_dir = locations
                 .entry(parent_item_path.clone())
                 .or_insert_with(|| {
-                    // 所在の照合は FS の名前規則に従う。起点はユーザー入力由来、親は
-                    // サーバーの canonical 表記由来で、同じフォルダーでも大小がずれる。
+                    // The matching of the location follows the name rules of the FS. The origin
+                    // comes from user input and the parent from the server's canonical
+                    // spelling, so even for the same folder the letter case can differ.
                     let rel = relative_location(
                         &item_path,
                         &parent_item_path,
                         <Self as FileSystem>::name_equivalence(self),
                     );
-                    // サーバーの item path 由来なので `/` で割るのは可逆——Graph は名前に
-                    // `/` も `\` も許さない（#1645 の `RelativeLocation` を参照）。
+                    // It comes from the server's item path, so splitting at `/` is reversible —
+                    // Graph allows neither `/` nor `\` in a name (see `RelativeLocation` in
+                    // #1645).
                     RelativeLocation::from_joined(&rel, CLOUD_LOCATION_SEPARATOR)
                 })
                 .clone();
@@ -619,25 +651,29 @@ impl<P: GraphProvider> GraphFileSystem<P> {
         Ok((items, json.next_link))
     }
 
-    /// 検索ヒットの親フォルダーを、ドライブルート起点の item_path へ解決する（#1301）。
-    /// 決められなければ `None`（呼び出し元はその項目を捨てる）。
+    /// Resolves the parent folder of a search hit to an item_path relative to the drive root
+    /// (#1301). `None` if it cannot be determined (the caller discards that item).
     ///
-    /// **検索応答の `parentReference` は簡略版**（実測 2026-08-08）。個人用 OneDrive は
-    /// `path` を返すが、SharePoint は `driveType` / `driveId` / `id` / `siteId` しか返さない。
-    /// `path` があればそれで決まり、無ければ `id` を手掛かりに `/items/{id}` を 1 回引く
-    /// （通常の driveItem 取得なら `parentReference.path` が入る）。
+    /// **The `parentReference` of a search response is a simplified version** (measured
+    /// 2026-08-08). A Personal OneDrive returns `path`, but SharePoint returns only `driveType` /
+    /// `driveId` / `id` / `siteId`. If there is a `path` it settles the matter; otherwise
+    /// `/items/{id}` is fetched once, using the `id` as the clue (an ordinary driveItem fetch
+    /// includes `parentReference.path`).
     ///
-    /// **`webUrl` は使わない。** SharePoint はそのまま使える実 URL を返すこともあるが、
-    /// 拡張子を持たない項目などでは `…/Forms/AllItems.aspx?ID=137` というフォーム URL を
-    /// 返す。これを結果パスにすると、開けないうえに種類列が `ASPX?ID=137` になる（実機で確認）。
+    /// **`webUrl` is not used.** SharePoint sometimes returns an actual URL that can be used as
+    /// it is, but for an item without an extension and the like it returns a form URL such as
+    /// `…/Forms/AllItems.aspx?ID=137`. If this were made the result path, it could not be opened
+    /// and the kind column would become `ASPX?ID=137` (confirmed in-app).
     ///
-    /// 解決結果は `parent_paths` にキャッシュする。往復は「ヒットを含むフォルダーの数」で
-    /// 頭打ちになり、再帰走査（フォルダー数ぶん）より必ず少ない。
+    /// The resolution results are cached in `parent_paths`. The round trips are capped by "the
+    /// number of folders that contain hits" and are always fewer than a recursive traversal (one
+    /// per folder).
     ///
-    /// **落とすのは「その親が本当に無い」ときだけ**（`Ok(None)`）。SharePoint ではヒットごとに
-    /// この GET が要るので、トークン失効・通信障害・429/5xx まで `None` に畳むと、認証や API の
-    /// 障害が「成功扱いの 0 件 / 部分結果」に化け、401 のリフレッシュ経路にも入らない。
-    /// 404 以外は `Err` で上位へ返す。
+    /// **It is dropped only when "that parent truly does not exist"** (`Ok(None)`). On SharePoint
+    /// this GET is needed for every hit, so if even token expiry, a communication failure and
+    /// 429/5xx were folded into `None`, an authentication or API failure would turn into "0 items
+    /// / partial results treated as success" and would not enter the 401 refresh route either.
+    /// Anything other than 404 is returned to the caller as `Err`.
     async fn resolve_search_parent(
         &self,
         content_root: &str,
@@ -665,14 +701,15 @@ impl<P: GraphProvider> GraphFileSystem<P> {
                 parent_paths.insert(id.to_string(), resolved.clone());
                 Ok(Some(resolved))
             }
-            // 親が消えている（他の端末で削除された等）。この項目だけ落として走査を続ける。
+            // The parent is gone (deleted on another device, etc.). Drop only this item and
+            // continue the traversal.
             Err(AppError::PathNotFound(_)) => Ok(None),
             Err(e) => Err(e),
         }
     }
 
-    /// driveItem id から、ドライブルート起点の item_path（デコード済み）を引く（#1301）。
-    /// ドライブルート自身は空文字。
+    /// Looks up the item_path (decoded) relative to the drive root from a driveItem id (#1301).
+    /// The drive root itself is an empty string.
     async fn item_path_by_id(&self, content_root: &str, id: &str) -> Result<String, AppError> {
         let token = self.get_token()?;
         let url = format!("{}/items/{}", content_root, id);
@@ -684,14 +721,15 @@ impl<P: GraphProvider> GraphFileSystem<P> {
             .await
             .map_err(|e| P::make_error(e.to_string()))?;
 
-        // 検索リクエストと同じ扱いにする。ここで潰すと、SharePoint の 401 が
-        // 「親を置けない項目」に化けて refresh 経路へ届かない。
+        // Treat it the same as the search request. If it were swallowed here, the 401 of
+        // SharePoint would turn into an "item whose parent cannot be placed" and never reach the
+        // refresh route.
         if P::should_refresh_on_unauthorized()
             && response.status() == reqwest::StatusCode::UNAUTHORIZED
         {
             return Err(AppError::Unauthorized);
         }
-        // 「本当に消えた親」だけを呼び出し元が区別できるようにする。
+        // Let the caller distinguish only the "parent that is truly gone".
         if response.status() == reqwest::StatusCode::NOT_FOUND {
             return Err(AppError::PathNotFound(url));
         }
@@ -703,7 +741,7 @@ impl<P: GraphProvider> GraphFileSystem<P> {
             .await
             .map_err(|e| P::make_error(e.to_string()))?;
 
-        // ルート自身には `parentReference.path` が無い（親がいない）。item_path は空。
+        // The root itself has no `parentReference.path` (it has no parent). The item_path is empty.
         let Some(grandparent) = gi
             .parent_reference
             .as_ref()
@@ -868,15 +906,16 @@ impl<P: GraphProvider> GraphFileSystem<P> {
             )
         };
 
-        // `Content-Length: 0` は必須（#1077）。reqwest 0.13 / hyper 1.9 は長さ 0 のボディに
-        // `Content-Length` も `Transfer-Encoding: chunked` も付けないため、明示しないと
-        // Graph の前段（IIS）が 411 Length Required で拒否し、新規ファイル作成が必ず失敗する。
+        // `Content-Length: 0` is mandatory (#1077). reqwest 0.13 / hyper 1.9 attach neither
+        // `Content-Length` nor `Transfer-Encoding: chunked` to a body of length 0, so unless it
+        // is set explicitly the front end of Graph (IIS) rejects it with 411 Length Required and
+        // creating a new file always fails.
         let response = self
             .client
             .put(&url)
             .bearer_auth(token)
             .header(reqwest::header::CONTENT_LENGTH, 0)
-            .body(vec![]) // 空ファイル
+            .body(vec![]) // empty file
             .send()
             .await
             .map_err(|e| P::make_error(e.to_string()))?;
@@ -885,7 +924,8 @@ impl<P: GraphProvider> GraphFileSystem<P> {
         } else {
             format!("{}/{}", item_path, name)
         };
-        // 同名が既にあれば 409 `nameAlreadyExists`（中身は変わらない）。他の失敗と区別して返す。
+        // If the same name already exists, 409 `nameAlreadyExists` (the content is unchanged). It
+        // is returned distinguished from other failures.
         if response.status() == reqwest::StatusCode::CONFLICT {
             let body = response.text().await.unwrap_or_default();
             if is_name_already_exists_body(&body) {
@@ -922,10 +962,10 @@ impl<P: GraphProvider> GraphFileSystem<P> {
         Ok(())
     }
 
-    // ─── copy_item（202 → monitor URL ポーリング）─────────────────────────
+    // ─── copy_item (202 → monitor URL polling) ───────────────────────────
 
-    /// `overwrite` は「宛先に同名があり、ユーザーが上書きを選んだ」ときだけ `true`。
-    /// 詳細は `copy_url` 組み立て箇所のコメント（#1102）を参照。
+    /// `overwrite` is `true` only when "the same name exists at the destination and the user
+    /// chose to overwrite". For details see the comment where `copy_url` is built (#1102).
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn copy_item_async(
         &self,
@@ -944,7 +984,7 @@ impl<P: GraphProvider> GraphFileSystem<P> {
             .to_string_lossy()
             .to_string();
 
-        // 操作開始前に 0% を通知してダイアログを早期生成させる。
+        // Notify 0% before the operation starts so that the dialog is created early.
         if let Some(callback) = progress_callback {
             callback(ProgressInfo {
                 total_items,
@@ -962,15 +1002,16 @@ impl<P: GraphProvider> GraphFileSystem<P> {
         let content_root = P::content_root(self, &src_ctx);
         let token = self.get_token()?;
 
-        // conflictBehavior はボディではなく URL クエリで渡す必要がある（ボディだと
-        // 無視され既定 fail が適用され nameAlreadyExists になる）。
+        // conflictBehavior has to be passed in the URL query, not in the body (in the body it is
+        // ignored, the default fail is applied, and it becomes nameAlreadyExists).
         //
-        // ただし付けるのは**実際に上書きすると決めたときだけ**（#1102）。Graph は
-        // `replace` をフォルダーに対して受け付けず、宛先に同名が無くても
-        // `invalidRequest: overwrite is not supported for folders.` で弾く。無条件に
-        // 付けていたため、SharePoint / OneDrive のフォルダーは複製もコピーも必ず失敗して
-        // いた。衝突が無いと分かっている経路（複製＝一意名解決済み、コピー＝事前の
-        // `exists_async` が false）では省いて Graph 既定の `fail` に委ねる。
+        // However, it is attached **only when it has actually been decided to overwrite**
+        // (#1102). Graph does not accept `replace` for a folder, and rejects it with
+        // `invalidRequest: overwrite is not supported for folders.` even when there is no item of
+        // the same name at the destination. Because it was attached unconditionally, duplicating
+        // and copying folders on SharePoint / OneDrive always failed. On routes known to have no
+        // conflict (duplicate = the unique name is already resolved, copy = the preceding
+        // `exists_async` is false) it is omitted and left to the Graph default `fail`.
         let copy_url = format!(
             "{}/root:/{}:/copy{}",
             content_root,
@@ -999,7 +1040,7 @@ impl<P: GraphProvider> GraphFileSystem<P> {
             graph_api_utils::check_graph_response(response, "Failed to copy item", P::make_error)
                 .await?;
 
-        // 202 Accepted + Location ヘッダなら monitor URL をポーリングする。
+        // For 202 Accepted + a Location header, poll the monitor URL.
         #[allow(clippy::collapsible_if)]
         if response.status() == reqwest::StatusCode::ACCEPTED {
             if let Some(location_url) = response
@@ -1013,8 +1054,8 @@ impl<P: GraphProvider> GraphFileSystem<P> {
                         return Err(AppError::OperationCancelled);
                     }
 
-                    // 初回はすぐポーリング、2回目以降は待機（速く完了するコピーの
-                    // 進捗も捕捉するため）。
+                    // Poll immediately the first time and wait from the second time on (so that
+                    // the progress of a copy that completes quickly is also captured).
                     if first_poll {
                         first_poll = false;
                     } else {
@@ -1055,9 +1096,9 @@ impl<P: GraphProvider> GraphFileSystem<P> {
                     };
 
                     if let Some(callback) = progress_callback {
-                        // Graph の監視レスポンスには実バイト数が含まれないため、
-                        // total_bytes=100 を固定スケールとし processed_bytes に
-                        // percentageComplete (0〜100) をマップする百分率代用方式。
+                        // The monitor response of Graph does not contain the actual byte count, so
+                        // this is the percentage-substitute approach: total_bytes=100 is a fixed
+                        // scale and percentageComplete (0 to 100) is mapped to processed_bytes.
                         let mut progress = ProgressInfo {
                             total_items,
                             processed_items: if is_completed {
@@ -1085,7 +1126,7 @@ impl<P: GraphProvider> GraphFileSystem<P> {
                 }
             }
         } else if let Some(callback) = progress_callback {
-            // 即時完了 (200/201) も同じ固定スケールで 100% を返す。
+            // An immediate completion (200/201) also returns 100% on the same fixed scale.
             callback(ProgressInfo {
                 total_items,
                 processed_items: item_index + 1,
@@ -1099,15 +1140,17 @@ impl<P: GraphProvider> GraphFileSystem<P> {
         Ok(())
     }
 
-    // ─── 競合解決の材料 ───────────────────────────────────────────────────
+    // ─── Material for conflict resolution ────────────────────────────────
 
-    /// 競合ダイアログへ渡す比較材料を組み立てる（#801）。
+    /// Builds the comparison material handed to the conflict dialog (#801).
     ///
-    /// 宛先側は競合検出でもう取れているので追加の往復は無い。コピー元のぶんだけ 1 往復増えるが、
-    /// 走るのは**尋ねるときだけ**——「すべて〜」が確定した後は
-    /// [`ConflictResolver::needs_conflict_info`] が `false` になり、名前だけの
-    /// [`ConflictInfo`] を返して往復を省く（省かないと多数選択で件数ぶん無駄に払う）。
-    /// 取得に失敗しても名前だけで尋ねられるよう、空の側へフォールバックする。
+    /// The destination side has already been obtained by the conflict detection, so there is no
+    /// extra round trip. One round trip is added for the copy source, but it runs **only when
+    /// asking** — once an "all …" choice has been confirmed,
+    /// [`ConflictResolver::needs_conflict_info`] becomes `false` and a name-only
+    /// [`ConflictInfo`] is returned to save the round trip (without that, a large selection
+    /// would pay the cost needlessly for every item). Even if the fetch fails, it falls back to
+    /// an empty side so that the user can still be asked with the name alone.
     ///
     /// [`ConflictResolver::needs_conflict_info`]: crate::domain::job_ui::ConflictResolver::needs_conflict_info
     /// [`ConflictInfo`]: crate::domain::job_ui::ConflictInfo
@@ -1132,22 +1175,25 @@ impl<P: GraphProvider> GraphFileSystem<P> {
                 .unwrap_or_default(),
             ConflictSide::of(existing),
         )
-        // Graph は名前の大小を区別しないので、`name` で引き当てた `existing` の実表記は
-        // `name` と違いうる（#1186）。消えるのは `existing` のほうなので実名を添える。
+        // Graph does not distinguish letter case in names, so the actual spelling of the
+        // `existing` found by `name` can differ from `name` (#1186). It is `existing` that gets
+        // removed, so its actual name is attached.
         .with_dest_name(&existing.name)
     }
 
-    /// 「両方残す」で使う宛先名を解決する（#801）。
+    /// Resolves the destination name used for "Keep both" (#801).
     ///
-    /// 名前の規則（`foo.txt` → `foo~1.txt`）は `application::unique_name` の単一ソースを使い、
-    /// クロス FS コピーと同じ名前が出るようにする。Graph 側の
-    /// `@microsoft.graph.conflictBehavior=rename` に任せない理由もそこで、任せると経路によって
-    /// 付く名前が変わってしまう（しかも OneDrive Consumer は `conflictBehavior` 自体が非対応
-    /// #1102）。
+    /// The naming rule (`foo.txt` → `foo~1.txt`) uses the single source of
+    /// `application::unique_name` so that the same name comes out as in a cross-FS copy. That is
+    /// also the reason for not leaving it to the Graph-side
+    /// `@microsoft.graph.conflictBehavior=rename`: leaving it would make the name that gets
+    /// attached change depending on the route (and OneDrive Consumer does not support
+    /// `conflictBehavior` at all, #1102).
     ///
-    /// 判定に同期の `exists` を使えないため（ここは非同期文脈で、`block_on_async` の入れ子は
-    /// ハングする）、宛先フォルダーを 1 度だけ列挙して名前集合を引く。Graph は名前の大小を
-    /// 区別しないので、照合もそれに合わせる。
+    /// The synchronous `exists` cannot be used for the check (this is an asynchronous context,
+    /// and nesting `block_on_async` hangs), so the destination folder is enumerated once and the
+    /// name set is looked up. Graph does not distinguish letter case in names, so the matching is
+    /// aligned to that.
     async fn keep_both_name_async(&self, dest: &Path, name: &str) -> Result<String, AppError> {
         let taken: std::collections::HashSet<String> = self
             .list_directory_async(dest)
@@ -1163,12 +1209,13 @@ impl<P: GraphProvider> GraphFileSystem<P> {
 
     // ─── move_item ───────────────────────────────────────────────────────
 
-    /// `overwrite` は copy と同じく「宛先に同名があり、ユーザーが上書きを選んだ」ときだけ
-    /// `true`。詳細は `url` 組み立て箇所のコメント（#1124）を参照。
+    /// As with copy, `overwrite` is `true` only when "the same name exists at the destination
+    /// and the user chose to overwrite". For details see the comment where `url` is built
+    /// (#1124).
     ///
-    /// `new_name` は「両方残す」（#801）で別名へ移すときだけ `Some`。Graph の移動は項目の
-    /// PATCH なので、`parentReference` と同じボディに `name` を載せれば移動と改名を 1 往復で
-    /// 済ませられる。
+    /// `new_name` is `Some` only when moving to a different name for "Keep both" (#801). A
+    /// Graph move is a PATCH of the item, so if `name` is put in the same body as
+    /// `parentReference`, the move and the rename can be finished in one round trip.
     pub(crate) async fn move_item_async(
         &self,
         src: &Path,
@@ -1182,8 +1229,9 @@ impl<P: GraphProvider> GraphFileSystem<P> {
         let content_root = P::content_root(self, &src_ctx);
         let token = self.get_token()?;
 
-        // copy（`:/copy` の POST）と同じ規則で conflictBehavior を URL クエリに載せる。
-        // 付けるのは**実際に上書きすると決めたときだけ**（#1102 の判断を移動にも適用）。
+        // conflictBehavior is put in the URL query by the same rule as copy (the POST of
+        // `:/copy`). It is attached **only when it has actually been decided to overwrite** (the
+        // decision of #1102 applied to move as well).
         let url = format!(
             "{}{}",
             item_url(&content_root, P::item_path(&src_ctx)),
@@ -1212,8 +1260,8 @@ impl<P: GraphProvider> GraphFileSystem<P> {
         Ok(())
     }
 
-    /// `copy_items` の本体。実際に送った（スキップでない）項目の出所を `sent` へ控える（#1387）。
-    /// 途中で `Err` になっても、それまでの控えは残る。
+    /// The body of `copy_items`. The source of each item that was actually sent (not skipped) is
+    /// noted in `sent` (#1387). Even if it ends in `Err` midway, the notes made so far remain.
     #[allow(clippy::too_many_arguments)]
     fn copy_items_recording(
         &self,
@@ -1229,7 +1277,8 @@ impl<P: GraphProvider> GraphFileSystem<P> {
 
         let total = srcs.len();
 
-        // クラウドは実宛先を捕捉できないため空 Vec を返す（Undo 対象外）。
+        // The cloud cannot capture the actual destination, so an empty Vec is returned (outside
+        // Undo).
         block_on_async(async {
             for (i, src) in srcs.iter().enumerate() {
                 check_cancellation(cancellation_token)?;
@@ -1239,22 +1288,27 @@ impl<P: GraphProvider> GraphFileSystem<P> {
                     .unwrap_or_default()
                     .to_string_lossy()
                     .to_string();
-                // 宛先で名乗る名前（#1479）。**衝突を見に行くのはこちらの名前**——出所の名前で
-                // 探すと、集中複写で置く名前とは別の項目の有無を尋ねることになる。
+                // The name it takes at the destination (#1479). **This is the name to check for a
+                // conflict** — if the source's name were used for the lookup, we would be asking
+                // about the existence of an item other than the one placed under the name given by
+                // a flatten copy.
                 let item_name = crate::domain::file_system::dest_name_at(dest_names, i, &src_name);
 
                 let target_path = join_child(dest, &item_name);
 
-                // block_on_async のネストを避けるため get_item_async を直接 await する。
-                // 存在確認に `exists_async` ではなく `get_item_async` を使うのは、同じ 1 往復で
-                // **宛先が フォルダーか** まで分かるから（下の上書き可否判定に要る）。取得失敗は
-                // 従来の `exists_async(..).unwrap_or(false)` と同じく「無い」として扱う。
+                // To avoid nesting block_on_async, get_item_async is awaited directly. The reason
+                // for using `get_item_async` rather than `exists_async` for the existence check
+                // is that the same single round trip also tells **whether the destination is a
+                // folder** (needed for the overwrite check below). A failed fetch is treated as
+                // "does not exist", the same as the former `exists_async(..).unwrap_or(false)`.
                 let existing = self.get_item_async(&target_path).await.ok();
 
-                // 上書きは「同名が実在し、ユーザーが上書きを選んだ」ときだけ。この判定を
-                // そのまま Graph の conflictBehavior へ渡す（#1102）。
+                // Overwriting happens only when "an item of the same name exists and the user
+                // chose to overwrite". This determination is passed as it is to the Graph
+                // conflictBehavior (#1102).
                 let mut overwrite = false;
-                // 「両方残す」で付ける別名（#801）。競合していないときは `None` のまま。
+                // The alias given for "Keep both" (#801). It stays `None` when there is no
+                // conflict.
                 let mut new_name: Option<String> = None;
                 if let Some(existing) = &existing {
                     let info = self
@@ -1268,13 +1322,15 @@ impl<P: GraphProvider> GraphFileSystem<P> {
                         ConflictResolution::Skip => continue,
                         ConflictResolution::Cancel => return Err(AppError::OperationCancelled),
                     }
-                    // Graph が上書きコピーを実行できない組み合わせは、投げる前に落とす（#1102）。
-                    // どちらも「頼んでも必ず失敗する」ので、無駄な往復と生の API エラー
-                    // （`overwrite is not supported for folders.` / `nameAlreadyExists`）を
-                    // ユーザーに見せる代わりに、理由の分かるエラーにする。
+                    // Combinations in which Graph cannot perform an overwriting copy are dropped
+                    // before being sent (#1102). In both cases "the request always fails", so
+                    // instead of showing the user a wasted round trip and the raw API error
+                    // (`overwrite is not supported for folders.` / `nameAlreadyExists`), an error
+                    // whose reason is understandable is returned.
                     //
-                    // - `replace` はファイル専用。**フォルダーの衝突は `fail` 扱い**になる。
-                    // - `conflictBehavior` 自体が OneDrive Consumer では非対応。
+                    // - `replace` is for files only. **A conflict on a folder is treated as
+                    //   `fail`**.
+                    // - `conflictBehavior` itself is not supported on OneDrive Consumer.
                     if overwrite
                         && (existing.is_dir() || !self.provider.supports_conflict_behavior())
                     {
@@ -1282,7 +1338,8 @@ impl<P: GraphProvider> GraphFileSystem<P> {
                     }
                 }
 
-                // 「両方残す」の別名が無くても、宛先名が出所と違えば付け直す（#1479）。
+                // Even without an alias for "Keep both", if the destination name differs from the
+                // source it is renamed (#1479).
                 let new_name = new_name.or_else(|| {
                     crate::domain::file_system::dest_rename_at(dest_names, i, &src_name)
                 });
@@ -1306,7 +1363,7 @@ impl<P: GraphProvider> GraphFileSystem<P> {
     }
 }
 
-// ─── FileSystem 実装 ─────────────────────────────────────────────────────
+// ─── FileSystem implementation ───────────────────────────────────────────
 
 impl<P: GraphProvider> FileSystem for GraphFileSystem<P> {
     fn list_directory(
@@ -1316,8 +1373,8 @@ impl<P: GraphProvider> FileSystem for GraphFileSystem<P> {
         _cancel: Option<&AtomicBool>,
     ) -> Result<(), AppError> {
         let result = block_on_async(self.list_directory_async(path))?;
-        // 401 を受けた場合、block_in_place を使わない同期コンテキストで
-        // リフレッシュして再試行する（SharePoint のみ）。
+        // On receiving a 401, refresh and retry in a synchronous context that does not use
+        // block_in_place (SharePoint only).
         let items = if P::should_refresh_on_unauthorized()
             && matches!(result, Err(AppError::Unauthorized))
         {
@@ -1334,9 +1391,10 @@ impl<P: GraphProvider> FileSystem for GraphFileSystem<P> {
         self.try_exists(path).unwrap_or(false)
     }
 
-    /// `exists_async` の失敗を「無い」に畳まない（#2139）。404 は `exists_async` 自身が
-    /// `Ok(false)` に写している（本ファイル [`Self::exists_async`]）ので、それ以外の
-    /// 失敗（通信断・認証切れ・context 解決失敗）は `Err` のまま上げる。
+    /// A failure of `exists_async` is not folded into "does not exist" (#2139). A 404 is mapped
+    /// to `Ok(false)` by `exists_async` itself (this file's [`Self::exists_async`]), so any other
+    /// failure (a lost connection, expired authentication, a failure to resolve the context) is
+    /// raised as an `Err` as it is.
     fn try_exists(&self, path: &Path) -> Result<bool, AppError> {
         block_on_async(self.exists_async(path))?
     }
@@ -1345,13 +1403,15 @@ impl<P: GraphProvider> FileSystem for GraphFileSystem<P> {
         Ok(vec![])
     }
 
-    /// **境界パスの綴りは表示名ではない**ので、名前は出せないと表明する（#1791）。
+    /// **The spelling of a boundary path is not a display name**, so it declares that it cannot
+    /// give a name (#1791).
     ///
-    /// Graph 双子のパスは `https://{site}/{library}/{item_path}` という URL で、各セグメントは
-    /// パーセントエンコードされている（`Shared%20Documents`）。トレイトの既定実装
-    /// （`Path::file_name()`）はそれをそのまま返すため、呼び出し元が個別に復号して回る形に
-    /// なっていた。実名を持っているのはドメイン側（`VirtualPath::file_name()` は復号済みを
-    /// 返す）なので、`None` を返してそちらへ落とす。REST 基盤側と同じ理由・同じ扱い。
+    /// The path of a Graph twin is a URL of the form `https://{site}/{library}/{item_path}`, and
+    /// each segment is percent-encoded (`Shared%20Documents`). The default implementation of the
+    /// trait (`Path::file_name()`) returns that as it is, so callers had ended up decoding it
+    /// individually. It is the domain side that holds the actual name (`VirtualPath::file_name()`
+    /// returns it decoded), so `None` is returned and the lookup falls through to that. The same
+    /// reason and the same treatment as the REST foundation side.
     fn get_display_name(&self, _path: &Path) -> Option<String> {
         None
     }
@@ -1368,17 +1428,18 @@ impl<P: GraphProvider> FileSystem for GraphFileSystem<P> {
         Some(self)
     }
 
-    /// Graph の `search(q=…)` によるサーバーサイド検索に対応する（#1301）。
+    /// Supports the server-side search by the Graph `search(q=…)` (#1301).
     ///
-    /// OneDrive / SharePoint とも同じエンドポイントを持ち、`q` は本文も対象にするため、
-    /// 双子で共通に公開できる。
+    /// Both OneDrive and SharePoint have the same endpoint, and `q` also covers the file body, so
+    /// it can be exposed in common for the twins.
     fn as_searchable(&self) -> Option<&dyn SearchableFileSystem> {
         Some(self)
     }
 
-    /// OS シェルで直接実行できない代わりに、Web URL 経由の外部オープンに対応する
-    /// （#857 / #858）。Graph 双子はすべてブラウザー用 URL を用意できるため無条件に公開し、
-    /// Office 直リンクを持つかどうかは `document_url()` 側で判断する。
+    /// Instead of being executable directly by the OS shell, it supports external opening via a
+    /// web URL (#857 / #858). Every Graph twin can provide a URL for the browser, so it is
+    /// exposed unconditionally, and whether there is an Office direct link is decided on the
+    /// `document_url()` side.
     fn as_web_openable(&self) -> Option<&dyn WebOpenableFileSystem> {
         Some(self)
     }
@@ -1395,21 +1456,23 @@ impl<P: GraphProvider> FileSystem for GraphFileSystem<P> {
     }
 }
 
-// ─── WebOpenableFileSystem 実装（#857 / #858）─────────────────────────────
+// ─── WebOpenableFileSystem implementation (#857 / #858) ───────────────────
 
-/// 項目パスをそのまま Web URL として返す。`https://` / `http://` で始まらないパス
-/// （＝ URL ではない内部表現）は `Err`。
+/// Returns the item path as it is as a web URL. A path that does not start with `https://` /
+/// `http://` (i.e. an internal representation that is not a URL) gives `Err`.
 ///
-/// Graph 双子のパスは `build_result_path` が組み立てた **ドキュメントの直リンク**
-/// （`https://{site}/{library}/{item_path}`）そのものなので、API 往復なしで済む。
+/// The path of a Graph twin is itself the **direct link of the document** built by
+/// `build_result_path` (`https://{site}/{library}/{item_path}`), so no API round trip is needed.
 ///
-/// Graph の `webUrl` フィールドは使わない。テナント／ライブラリの設定次第で
-/// `…/_layouts/15/Doc.aspx?sourcedoc={GUID}&file=Book.xlsx&action=default` という
-/// **Web ビューアーの URL** を返すことがあり、Office URI（`ofe|u|`）は直リンクしか
-/// 受け付けないため「指定されたコマンドを認識できなかった」で失敗する（実機で確認）。
+/// The Graph `webUrl` field is not used. Depending on the tenant / library settings it can
+/// return **the URL of the web viewer**, such as
+/// `…/_layouts/15/Doc.aspx?sourcedoc={GUID}&file=Book.xlsx&action=default`, and the Office URI
+/// (`ofe|u|`) accepts only a direct link, so it fails with `指定されたコマンドを認識できなかった`
+/// ("the specified command was not recognized"; confirmed in-app).
 ///
-/// 共有リンク経由の一覧（`list_sharing_url`）だけは項目パスが Graph の `webUrl` 由来の
-/// ため同じ制約を受けうる。その場合も URL としては有効なので、ブラウザー経路は機能する。
+/// Only the listing through a sharing link (`list_sharing_url`) takes its item paths from the
+/// Graph `webUrl`, so it can be subject to the same constraint. Even then it is valid as a URL,
+/// so the browser route works.
 pub(crate) fn item_path_as_url<P: GraphProvider>(path: &Path) -> Result<String, AppError> {
     let url = path.to_string_lossy();
     if url.starts_with("https://") || url.starts_with("http://") {
@@ -1429,18 +1492,22 @@ impl<P: GraphProvider> WebOpenableFileSystem for GraphFileSystem<P> {
     }
 }
 
-// ─── SearchableFileSystem 実装（#1301）───────────────────────────────────
+// ─── SearchableFileSystem implementation (#1301) ─────────────────────────
 
 impl<P: GraphProvider> SearchableFileSystem for GraphFileSystem<P> {
-    /// 配下限定検索（`/root:/{path}:/search(q=…)`）に対応するので、起点は基本的に問わない。
+    /// It supports search limited to under a folder (`/root:/{path}:/search(q=…)`), so the
+    /// origin is basically not restricted.
     ///
-    /// 引き受けないのは 3 つ:
-    /// - 検索語が 1 語も無いとき（`type:` や `after:` だけ）。`q=''` の扱いはサービス仕様が
-    ///   あいまいで、「全件返る」と「エラー」のどちらにも転ぶ。走査へ譲る。
-    /// - 空フォルダー条件。配下の再帰的な構成を見ないと決まらず、検索 API では表現できない。
-    /// - **共有リンク（`1drv.ms` / `/:f:/s/` 等）の起点。** 列挙は
-    ///   [`GraphProvider::list_sharing_url`] という別経路で解決しており、`resolve_context` は
-    ///   これらの URL を site/drive へ解けない。走査へ譲れば列挙側の解決がそのまま効く。
+    /// There are 3 cases it does not take on:
+    /// - When there is not a single search term (only `type:` or `after:`). The service
+    ///   specification is ambiguous about how `q=''` is handled, and it can go either way,
+    ///   "returns everything" or "error". It is left to the traversal.
+    /// - The empty-folder condition. It cannot be decided without looking at the recursive
+    ///   structure underneath, and the search API cannot express it.
+    /// - **An origin that is a sharing link (`1drv.ms` / `/:f:/s/` etc.).** Enumeration is
+    ///   resolved by the separate route [`GraphProvider::list_sharing_url`], and
+    ///   `resolve_context` cannot resolve these URLs to a site/drive. If it is left to the
+    ///   traversal, the resolution on the enumeration side takes effect as it is.
     fn supports_search(&self, base: &Path, query: &SearchQuery) -> bool {
         !P::is_sharing_url(&base.to_string_lossy())
             && !query.empty_folders
@@ -1458,7 +1525,8 @@ impl<P: GraphProvider> SearchableFileSystem for GraphFileSystem<P> {
             .server_search_needle()
             .ok_or_else(|| P::make_error("search requires a term or content needle".to_string()))?;
 
-        // 親フォルダーの解決結果はページをまたいで使い回す（同じフォルダーを何度も引かない）。
+        // The resolution results of parent folders are reused across pages (the same folder is
+        // not looked up again and again).
         let mut parent_paths: HashMap<String, String> = HashMap::new();
         let mut next_link: Option<String> = None;
         loop {
@@ -1469,15 +1537,18 @@ impl<P: GraphProvider> SearchableFileSystem for GraphFileSystem<P> {
                 next_link.as_deref(),
                 &mut parent_paths,
             ))?;
-            // 一覧と同じく、401 は block_in_place を使わない同期コンテキストでリフレッシュして
-            // 1 度だけ再試行する（SharePoint のみ）。
+            // As with listing, a 401 is refreshed in a synchronous context that does not use
+            // block_in_place and retried only once (SharePoint only).
             //
-            // **再試行は「そのページだけ」をやり直す。** `next_link` は失敗したページを指した
-            // ままなので、既に流したページを取り直すことはなく、何ページ目で 401 を受けても
-            // 重複しない。検索全体を最初から実行し直す形（`list_directory` のように全件を
-            // 溜めてから返す実装）なら重複するが、ここはページ単位で進むためその心配が無い。
-            // 「まだ 1 件も流していないときだけ再試行する」というガードを一度入れたが、長い
-            // 検索の途中でトークンが切れた瞬間に refresh されなくなるだけで、過剰だった。
+            // **The retry redoes "only that page".** `next_link` still points at the page that
+            // failed, so pages that were already streamed are not fetched again, and there are no
+            // duplicates no matter which page the 401 arrives on. A form that reruns the whole
+            // search from the start (an implementation like `list_directory` that accumulates
+            // everything before returning) would produce duplicates, but here it proceeds page by
+            // page, so there is no such concern. A guard "retry only when not a single item has
+            // been streamed yet" was once introduced, but it only meant that refresh stopped
+            // happening at the moment the token expired in the middle of a long search, so it was
+            // excessive.
             let (items, next) = match page {
                 Err(AppError::Unauthorized) if P::should_refresh_on_unauthorized() => {
                     self.auth_service.force_refresh()?;
@@ -1502,13 +1573,15 @@ impl<P: GraphProvider> SearchableFileSystem for GraphFileSystem<P> {
     }
 }
 
-// ─── WritableFileSystem 実装 ─────────────────────────────────────────────
+// ─── WritableFileSystem implementation ───────────────────────────────────
 
-/// `create_file` の空 PUT に付ける、既存を上書きしない指定（#2627）。
-/// `@` は生のままでも `%40` でも同じに解釈される（実測 2026-10-13）。
+/// The specification attached to the empty PUT of `create_file` so that an existing item is not
+/// overwritten (#2627). `@` is interpreted the same whether raw or as `%40` (measured
+/// 2026-10-13).
 const CREATE_FILE_QUERY: &str = "?@microsoft.graph.conflictBehavior=fail";
 
-/// 409 の本文が `error.code == "nameAlreadyExists"` か（文字列の部分一致ではなく JSON で判定）。
+/// Whether the body of a 409 is `error.code == "nameAlreadyExists"` (determined from the JSON,
+/// not by a substring match on the string).
 fn is_name_already_exists_body(body: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(body)
         .ok()
@@ -1520,23 +1593,31 @@ fn is_name_already_exists_body(body: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// 復元の鍵の区切り。鍵は `{item id}|{元の親の item id}|{削除時に解決した item_path}`（#2713）。
+/// The separator of the restore key. The key is `{item id}|{item id of the original parent}|
+/// {item_path resolved at the time of deletion}` (#2713).
 ///
-/// 元パスが `items/{id}` 形式だと、消えた後は元の親と名前を解決できず、衝突の事前確認も
-/// 親の有無の確認もできない。だから解決できている削除の時点で正規の item_path を鍵へ残す。
-/// 元の親の id は、restore の 404 が「親がまだ戻っていない」のか「ごみ箱からも消えた」のかを
-/// 分けるのと、親の旧パスに居るのが元の親かの照合（削除後の移動の検出、#2775）に使う——親のパスに
-/// **同名の別フォルダー**が居ても、元の親が戻ったことにはならない。
-/// `|` は OneDrive / SharePoint の名前にも item id にも現れないので、区切りとして曖昧にならない。
+/// If the original path is of the `items/{id}` form, then once the item is gone the original
+/// parent and the name can no longer be resolved, and neither a pre-check for a conflict nor a
+/// check for the existence of the parent is possible. So the canonical item_path is left in the
+/// key at the time of a deletion that could be resolved. The id of the original parent is used
+/// to tell whether a 404 from restore means "the parent has not been restored yet" or "it is
+/// gone from the trash too", and to check whether the item sitting at the parent's old path is the
+/// original parent (detecting a move after the deletion, #2775) — even if **a different folder
+/// of the same name** is at the parent's path, that does not mean the original parent has been
+/// restored. `|` appears neither in the names of OneDrive / SharePoint nor in item ids, so it
+/// is not ambiguous as a separator.
 ///
-/// サイトの recycleBin で戻す provider（[`GraphProvider::restores_via_site_recycle_bin`]、#2750）は
-/// 後ろへ `|{site}|{recycleBin の項目 id}` を足す（site は `{host},{siteId},{webId}`。`,` は含むが
-/// `|` は含まない）。先頭の id は driveItem の id のまま——restore は id を保つので（実測
-/// 2026-10-25）、元の場所に居る項目が「外で戻された当人」かの照合に使える。3 欄の鍵（個人用、
-/// 永続履歴に残っているもの）はそのまま読める。
+/// A provider that restores through the site's recycleBin
+/// ([`GraphProvider::restores_via_site_recycle_bin`], #2750) appends
+/// `|{site}|{item id of the recycleBin}` at the end (site is `{host},{siteId},{webId}`, which
+/// contains `,` but not `|`). The leading id remains the id of the driveItem — restore keeps the
+/// id (measured 2026-10-25), so it can be used to check whether the item sitting at the original
+/// location is "the very one that was restored from outside". A key with 3 fields (Personal, the
+/// ones remaining in the persistent history) can be read as it is.
 const TRASH_KEY_SEP: char = '|';
 
-/// 復元の鍵を分けたもの（[`TRASH_KEY_SEP`]）。区切りの無い鍵は id だけ。
+/// A restore key split into its parts ([`TRASH_KEY_SEP`]). A key without a separator is just the
+/// id.
 struct TrashKey {
     id: String,
     parent_id: Option<String>,
@@ -1544,12 +1625,12 @@ struct TrashKey {
     bin: Option<SiteBinItem>,
 }
 
-/// サイトの recycleBin の 1 項目（#2750）。
+/// One item of the site's recycleBin (#2750).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SiteBinItem {
-    /// `{host},{siteId},{webId}`（Graph の site id）。
+    /// `{host},{siteId},{webId}` (the site id of Graph).
     site: String,
-    /// recycleBinItem の id。同じ項目でも削除のたびに新しい id になる。
+    /// The id of the recycleBinItem. Even for the same item it is a new id at every deletion.
     id: String,
 }
 
@@ -1574,17 +1655,19 @@ fn split_trash_key(key: &Path) -> TrashKey {
     }
 }
 
-/// 削除の直前に控えた、サイトの recycleBin の同名項目（#2750）。削除後の一覧との差で、
-/// この削除が作った 1 件を特定する。
+/// The items of the same name in the site's recycleBin, noted just before a deletion (#2750).
+/// The one item that this deletion created is identified by the difference from the listing
+/// after the deletion.
 struct SiteBinProbe {
     site: String,
     name: String,
-    /// `deletedFromLocation` の形（サーバー相対・復号済み・先頭 `/` なし）にした元の親のパス。
+    /// The path of the original parent in the form of `deletedFromLocation` (server-relative,
+    /// decoded, no leading `/`).
     location: String,
     before: std::collections::HashSet<String>,
 }
 
-/// driveItem の `sharepointIds` から Graph の site id（`{host},{siteId},{webId}`）を組む。
+/// Builds the Graph site id (`{host},{siteId},{webId}`) from the `sharepointIds` of a driveItem.
 fn site_id_from_item(json: &serde_json::Value) -> Option<String> {
     let ids = &json["sharepointIds"];
     let host = url::Url::parse(ids["siteUrl"].as_str()?)
@@ -1596,11 +1679,13 @@ fn site_id_from_item(json: &serde_json::Value) -> Option<String> {
     Some(format!("{host},{site_id},{web_id}"))
 }
 
-/// drive の `webUrl` と元の item_path から、recycleBin の `deletedFromLocation` と同じ形の元の親の
-/// パスを組む（`https://h/sites/S/Shared%20Documents` と `d/a.txt` → `sites/S/Shared Documents/d`）。
+/// Builds the path of the original parent, in the same form as the `deletedFromLocation` of the
+/// recycleBin, from the `webUrl` of the drive and the original item_path
+/// (`https://h/sites/S/Shared%20Documents` and `d/a.txt` → `sites/S/Shared Documents/d`).
 ///
-/// driveItem 自身の `webUrl` は使えない。Office 文書（.docx / .xlsx 等）では
-/// `https://h/sites/S/_layouts/15/Doc.aspx?sourcedoc=…` になり、パスを表さない（実測 2026-10-25）。
+/// The `webUrl` of the driveItem itself cannot be used. For an Office document (.docx / .xlsx,
+/// etc.) it becomes `https://h/sites/S/_layouts/15/Doc.aspx?sourcedoc=…`, which does not
+/// represent a path (measured 2026-10-25).
 fn deleted_from_location(drive_web_url: &str, item_path: &str) -> Option<String> {
     let url = url::Url::parse(drive_web_url).ok()?;
     let library = urlencoding::decode(url.path()).ok()?;
@@ -1614,7 +1699,8 @@ fn deleted_from_location(drive_web_url: &str, item_path: &str) -> Option<String>
     })
 }
 
-/// 削除後の一覧のうち、削除前に無く、元の親の場所から消えた項目の id（#2750）。
+/// The ids of the items in the post-deletion listing that were not there before the deletion
+/// and that vanished from the original parent's location (#2750).
 fn new_bin_items_at(probe: &SiteBinProbe, after: &[(String, Option<String>)]) -> Vec<String> {
     after
         .iter()
@@ -1626,13 +1712,16 @@ fn new_bin_items_at(probe: &SiteBinProbe, after: &[(String, Option<String>)]) ->
 }
 
 impl<P: GraphProvider> GraphFileSystem<P> {
-    /// 1 件を `DELETE` する。`keyed`（復元を宣言する provider）なら消す前に
-    /// `GET ?$select=id,parentReference` で item id と元の親の id を取り、解決済みの item_path と
-    /// 合わせて鍵として返す（[`TRASH_KEY_SEP`]。消す前の失敗なので実害は無い）。
+    /// `DELETE`s one item. For `keyed` (a provider that declares restore), before deleting it
+    /// fetches the item id and the id of the original parent with
+    /// `GET ?$select=id,parentReference`, and returns them together with the resolved item_path
+    /// as the key ([`TRASH_KEY_SEP`]; this is a failure before the deletion, so no harm is done).
     ///
-    /// サイトの recycleBin で戻す provider（#2750）は、さらに削除の前後で同名の recycleBin 項目を
-    /// 引き、増えた 1 件の id を鍵へ足す。recycleBin（beta）の失敗や照合の曖昧さは鍵なし
-    /// （`Ok(None)`）に倒し、削除の成否には混ぜない。
+    /// A provider that restores through the site's recycleBin (#2750) additionally fetches the
+    /// recycleBin items of the same name before and after the deletion and appends the id of the
+    /// one item that increased to the key. A failure of the recycleBin (beta) or an ambiguity of
+    /// matching falls to no key (`Ok(None)`) and is not mixed into the success or failure of the
+    /// deletion.
     async fn delete_one_item(
         &self,
         token: &str,
@@ -1713,8 +1802,9 @@ impl<P: GraphProvider> GraphFileSystem<P> {
             }))
     }
 
-    /// 削除の直前に、同名の recycleBin 項目を控える（#2750）。site や元の親の場所を組めない・
-    /// 一覧が失敗したときは `None`（その削除は鍵なしになる）。
+    /// Notes the recycleBin items of the same name just before a deletion (#2750). `None` when
+    /// the site or the location of the original parent cannot be built, or when the listing
+    /// fails (that deletion ends up with no key).
     async fn probe_site_bin(
         &self,
         token: &str,
@@ -1751,8 +1841,9 @@ impl<P: GraphProvider> GraphFileSystem<P> {
         }
     }
 
-    /// drive の `webUrl`（`{content_root}?$select=webUrl`）。driveItem の `webUrl` と違い、
-    /// ライブラリのパスそのもの（`https://h/sites/S/Shared%20Documents`）が返る。
+    /// The `webUrl` of the drive (`{content_root}?$select=webUrl`). Unlike the `webUrl` of a
+    /// driveItem, the path of the library itself (`https://h/sites/S/Shared%20Documents`) is
+    /// returned.
     async fn drive_web_url(
         &self,
         token: &str,
@@ -1774,12 +1865,15 @@ impl<P: GraphProvider> GraphFileSystem<P> {
         Ok(json["webUrl"].as_str().map(str::to_string))
     }
 
-    /// 削除の直後に recycleBin を引き直し、この削除が作った項目の id を返す（#2750）。
+    /// Fetches the recycleBin again right after a deletion and returns the id of the item that
+    /// this deletion created (#2750).
     ///
-    /// 採るのは、削除前に無く、かつ元の親の場所から消えた行だけ。新しい行が 1 件でも場所が違えば
-    /// 採らない——共有サイトでは別の人が別のフォルダーで同名を消していることがあり、その行を鍵に
-    /// すると `Z` が他人の項目を戻す。実測では DELETE の約 0.2 秒後には載っていたが、該当する行が
-    /// 無ければ少し待って引き直す。
+    /// Only a row that was not there before the deletion and that vanished from the original
+    /// parent's location is taken. Even if there is one new row, it is not taken if the location
+    /// differs — on a shared site another person may have deleted an item of the same name in a
+    /// different folder, and if that row were made the key, `Z` would restore someone else's
+    /// item. In the measurement it was listed about 0.2 seconds after the DELETE, but if there is
+    /// no matching row, it waits a little and fetches again.
     async fn find_new_site_bin_item(&self, token: &str, probe: &SiteBinProbe) -> Option<String> {
         const ATTEMPTS: u32 = 4;
         for attempt in 0..ATTEMPTS {
@@ -1820,7 +1914,7 @@ impl<P: GraphProvider> GraphFileSystem<P> {
         None
     }
 
-    /// サイトの recycleBin（beta）から名前が `name` の項目を引く（#2750）。
+    /// Fetches the items named `name` from the site's recycleBin (beta) (#2750).
     async fn list_site_bin_named(
         &self,
         token: &str,
@@ -1835,16 +1929,18 @@ impl<P: GraphProvider> GraphFileSystem<P> {
         .await
     }
 
-    /// サイトの recycleBin（beta）を `$filter` 付きで全ページ引き、`(id, deletedFromLocation)` を
-    /// 返す（#2750）。`$filter` 付きでも 1 ページ目が空・`$top` より少ない件数で nextLink が付くことが
-    /// あるので、ページは必ず辿る（1 ページ目だけ見ると、在る項目を「無い」と読む）。
+    /// Fetches all pages of the site's recycleBin (beta) with a `$filter` and returns
+    /// `(id, deletedFromLocation)` (#2750). Even with a `$filter`, the first page can be empty,
+    /// or a nextLink can be attached with fewer items than `$top`, so the pages are always
+    /// followed (looking only at the first page would read an item that exists as "absent").
     async fn list_site_bin(
         &self,
         token: &str,
         site: &str,
         filter: &str,
     ) -> Result<Vec<(String, Option<String>)>, AppError> {
-        // 途中で終わらないページ送りへの歯止め。絞り込んだ一覧がこれを超えることは想定しない。
+        // A brake against paging that never ends. A narrowed listing is not expected to exceed
+        // this.
         const MAX_PAGES: usize = 50;
         let mut next = Some(format!(
             "{}/sites/{site}/recycleBin/items?$filter={}",
@@ -1887,8 +1983,9 @@ impl<P: GraphProvider> GraphFileSystem<P> {
         ))
     }
 
-    /// recycleBin の項目がまだ在るか（#2750）。単体の `GET recycleBin/items/{id}` は在る項目でも
-    /// 404 を返すので使えない（実測 2026-10-25）。`$filter=id eq` なら在れば 1 件、無ければ空。
+    /// Whether the recycleBin item still exists (#2750). A single `GET recycleBin/items/{id}`
+    /// returns 404 even for an item that exists, so it cannot be used (measured 2026-10-25).
+    /// With `$filter=id eq`, it is one item if it exists and empty if it does not.
     async fn site_bin_has(&self, token: &str, bin: &SiteBinItem) -> Result<bool, AppError> {
         Ok(self
             .list_site_bin(token, &bin.site, &format!("id eq '{}'", bin.id))
@@ -1897,9 +1994,10 @@ impl<P: GraphProvider> GraphFileSystem<P> {
             .any(|(id, _)| *id == bin.id))
     }
 
-    /// サイトの recycleBin（beta）から 1 件戻す（#2750）。ids は 1 件ずつ送る——1 件でもごみ箱に
-    /// 無い id が混ざると要求全体が 400 `badArgument` になる。成功は 207 で、項目別の失敗
-    /// （元の親が無い・移動された等）は `value[0].error` に載る（実測 2026-10-25）。
+    /// Restores one item from the site's recycleBin (beta) (#2750). The ids are sent one at a
+    /// time — if even one id that is not in the trash is mixed in, the whole request becomes
+    /// 400 `badArgument`. Success is 207, and a per-item failure (the original parent is missing
+    /// or has been moved, etc.) is carried in `value[0].error` (measured 2026-10-25).
     async fn restore_from_site_bin(
         &self,
         token: &str,
@@ -1937,7 +2035,7 @@ impl<P: GraphProvider> GraphFileSystem<P> {
         }
     }
 
-    /// `GET` の応答を JSON で読む。404 は `PathNotFound`。
+    /// Reads the response of a `GET` as JSON. A 404 is `PathNotFound`.
     async fn json_from_response(
         response: reqwest::Response,
         path: &Path,
@@ -1954,7 +2052,7 @@ impl<P: GraphProvider> GraphFileSystem<P> {
             .map_err(|e| P::make_error(e.to_string()))
     }
 
-    /// `GET ...?$select=id` の応答から id を取る。404 は `PathNotFound`。
+    /// Takes the id from the response of `GET ...?$select=id`. A 404 is `PathNotFound`.
     async fn id_from_response(
         response: reqwest::Response,
         path: &Path,
@@ -1966,14 +2064,17 @@ impl<P: GraphProvider> GraphFileSystem<P> {
             .ok_or_else(|| P::make_error("Item ID not found in response".to_string()))
     }
 
-    /// ごみ箱の項目（鍵 = item id）を元の場所へ戻す（#2713）。
+    /// Restores an item in the trash (key = item id) to its original location (#2713).
     ///
-    /// 個人用 OneDrive は、元の場所に同名の項目があっても restore が 200 で通り、**既存の方を
-    /// `a(1).txt` に改名する**（実測 2026-10-21）。だから先に元のパスを確かめ、別の項目がいれば
-    /// restore を呼ばない。確認から restore までの間に作られる競争は残る。
+    /// On a Personal OneDrive, restore succeeds with 200 even if an item of the same name exists
+    /// at the original location, and it **renames the existing one to `a(1).txt`** (measured
+    /// 2026-10-21). So the original path is checked first, and restore is not called if a
+    /// different item is there. The race in which an item is created between the check and the
+    /// restore remains.
     ///
-    /// 確認には鍵に残した削除時の item_path を使う（[`TRASH_KEY_SEP`]）。元パスが `items/{id}`
-    /// 形式でも元の親と名前が分かり、確認を省かずに済む。
+    /// The check uses the item_path at the time of deletion that was left in the key
+    /// ([`TRASH_KEY_SEP`]). Even if the original path is of the `items/{id}` form, the original
+    /// parent and the name are known, and the check need not be skipped.
     async fn untrash_item(&self, token: &str, src: &Path, key: &Path) -> Result<(), AppError> {
         let TrashKey {
             id,
@@ -1989,9 +2090,10 @@ impl<P: GraphProvider> GraphFileSystem<P> {
             .or_else(|| src.file_name().map(|n| n.to_string_lossy().into_owned()))
             .unwrap_or_else(|| src.to_string_lossy().into_owned());
 
-        // 元の場所を指す (content_root, item_path)。鍵に item_path があればそれを、無ければ
-        // 元パスを解決して使う。どちらも作れなければ確認できないので、復元へ進まず止める
-        // （確認を省くと既存の同名を改名させうる）。
+        // (content_root, item_path) pointing at the original location. If the key has an
+        // item_path it is used; otherwise the original path is resolved and used. If neither can
+        // be built, the check cannot be made, so it stops without proceeding to the restore
+        // (skipping the check could get an existing item of the same name renamed).
         let (content_root, item_path) = match (P::key_content_root(self), deleted_item_path) {
             (Some(root), Some(item_path)) => (root, item_path),
             _ => {
@@ -2000,35 +2102,44 @@ impl<P: GraphProvider> GraphFileSystem<P> {
             }
         };
 
-        // 1. 元の場所に生きている項目があるか。
+        // 1. Whether a live item exists at the original location.
         match self
             .live_item_id(token, &content_root, &item_path, src)
             .await?
         {
-            Some(live) if live == id => return Ok(()), // 既に戻っている
+            Some(live) if live == id => return Ok(()), // already restored
             Some(_) => return Err(AppError::AlreadyExists(name)),
             None => {}
         }
 
-        // 1'. サイトの recycleBin で戻す鍵なら、項目がまだごみ箱に在るか（#2750）。restore は
-        // 無い id に要求全体の 400 を返し「もう無い」と区別できないので、先に確かめて `gone` にする。
+        // 1'. If it is a key restored through the site's recycleBin, whether the item is still in
+        // the trash (#2750). restore returns a 400 for the whole request on an id that does not
+        // exist, which cannot be told apart from "it is gone", so this is checked first and
+        // treated as `gone`.
         if let Some(bin) = &bin
             && !self.site_bin_has(token, bin).await?
         {
             return Err(AppError::PathNotFound(src.to_string_lossy().into_owned()));
         }
 
-        // 2. 元の親（の id）が、元の親のパスに居るか。居なければ restore を呼ばず、記録に残す。
+        // 2. Whether the original parent (its id) is at the original parent's path. If not,
+        // restore is not called and the record is kept.
         //
-        // restore は元の親の id でなく**削除時のパス**へ戻す（実測 2026-10-21 / 2026-10-24）:
-        // - 親のパスに同名の**別フォルダー**が居ると 200 でその中へ戻る（元の親がごみ箱に居る回も、
-        //   元の親が移動されて旧パスに別フォルダーが作られた回も）。
-        // - 親のパスに何も居なければ 404。元の親がごみ箱に居る回だけでなく、元の親（または祖先）が
-        //   **移動・改名された**回も 404 で、親を元の場所へ戻せば 200 で戻る（#2775）。
-        // どちらも呼ぶと壊れる（誤配置か、404 を gone と読んで記録を捨てる）。だから親のパスに居る
-        // 項目の id を見て、元の親でなければ止める。止めた理由は元の親の生死で分ける（文言だけ）:
-        // 元の親がごみ箱からも消えていた場合も「戻っていない」に入り、記録は残り続ける（v1.0 では
-        // 親の側で「ごみ箱に居る」と「消えた」を区別できない）。
+        // restore returns the item to the **path at the time of deletion**, not to the id of the
+        // original parent (measured 2026-10-21 / 2026-10-24):
+        // - If a **different folder** of the same name is at the parent's path, it goes back into
+        //   that with 200 (both when the original parent is in the trash, and when the original
+        //   parent was moved and a different folder was created at the old path).
+        // - If nothing is at the parent's path, it is 404. Not only when the original parent is
+        //   in the trash, but also when the original parent (or an ancestor) was **moved or
+        //   renamed**, it is 404, and if the parent is put back at its original location, it is
+        //   restored with 200 (#2775).
+        // Calling it in either case breaks things (a misplacement, or reading the 404 as gone and
+        // discarding the record). So the id of the item at the parent's path is looked at, and
+        // if it is not the original parent, it stops. The reason it stopped is split by whether
+        // the original parent is alive (the wording only): the case where the original parent is
+        // gone from the trash too also falls under "not restored", and the record keeps
+        // remaining (in v1.0 the parent side cannot tell "in the trash" from "gone").
         if let Some(parent_id) = &parent_id {
             let parent_path = item_path.rsplit_once('/').map_or("", |(p, _)| p);
             let at_parent_path = self
@@ -2047,8 +2158,10 @@ impl<P: GraphProvider> GraphFileSystem<P> {
             }
         }
 
-        // 3. 復元。業務用 OneDrive・SharePoint の restore も削除時のパス宛てで、2 の確認が要るのは
-        // 個人用と同じ（親のパスに同名の別フォルダーが居るとその中へ戻る。実測 2026-10-25）。
+        // 3. Restore. The restore of Business OneDrive and SharePoint is also addressed to the
+        // path at the time of deletion, and the check of 2 is needed just as for Personal (if a
+        // different folder of the same name is at the parent's path, it goes back into that.
+        // Measured 2026-10-25).
         if let Some(bin) = &bin {
             return self.restore_from_site_bin(token, bin, &name).await;
         }
@@ -2062,7 +2175,8 @@ impl<P: GraphProvider> GraphFileSystem<P> {
             .map_err(|e| P::make_error(e.to_string()))?;
         match response.status() {
             s if s.is_success() => Ok(()),
-            // 元の親が元のパスに居ることは 2 で確かめた。それでも 404 なら、ごみ箱からも消えている。
+            // That the original parent is at the original path was confirmed in 2. If it is still
+            // 404, the item is gone from the trash too.
             reqwest::StatusCode::NOT_FOUND => {
                 Err(AppError::PathNotFound(src.to_string_lossy().into_owned()))
             }
@@ -2075,7 +2189,7 @@ impl<P: GraphProvider> GraphFileSystem<P> {
         }
     }
 
-    /// item id の項目が生きている（ごみ箱の外にある）か。
+    /// Whether the item with the item id is alive (outside the trash).
     async fn item_is_live(
         &self,
         token: &str,
@@ -2097,7 +2211,7 @@ impl<P: GraphProvider> GraphFileSystem<P> {
         }
     }
 
-    /// `item_path` に生きている項目の id（無ければ `None`）。
+    /// The id of the live item at `item_path` (`None` if there is none).
     async fn live_item_id(
         &self,
         token: &str,
@@ -2122,15 +2236,18 @@ impl<P: GraphProvider> GraphFileSystem<P> {
 }
 
 impl<P: GraphProvider> WritableFileSystem for GraphFileSystem<P> {
-    /// 親と名前は**分かれたまま届く**ので、割り戻しは要らない（#1855）。以前はここが
-    /// [`join_child`] で組んだ 1 本を受けて [`split_child`] で割り戻していた——連結と分解を対で
-    /// 保守する規約（#1804）はそのために要ったが、対を作らなければ壊れようがない。
+    /// The parent and the name **arrive already separated**, so no splitting back is needed
+    /// (#1855). Previously this took the single string built by [`join_child`] and split it back
+    /// with [`split_child`] — the convention of maintaining the joining and the splitting as a
+    /// pair (#1804) was needed for that, but if no pair is made, there is nothing that can
+    /// break.
     ///
-    /// クエリの扱いも割り戻しに依存しなくなった。OneDrive / SharePoint の境界パスはクエリを
-    /// 持ちうる（`?role=personal`・共有リンクの `?e=…`）ので、`…/My%20Work/New?role=personal`
-    /// を素の `Path` で割ると名前が `New?role=personal` になり親からはクエリが落ちていた
-    /// （落とすと共有リンクの親は解決できない、#1793）。いまは `parent_path` がそのまま
-    /// [`resolve_context`] へ渡り、戻り値だけを [`join_child`] で組む。
+    /// The handling of the query also no longer depends on splitting back. The boundary path of
+    /// OneDrive / SharePoint can carry a query (`?role=personal`, `?e=…` of a sharing link), so
+    /// splitting `…/My%20Work/New?role=personal` with a plain `Path` made the name
+    /// `New?role=personal` and dropped the query from the parent (once dropped, the parent of a
+    /// sharing link cannot be resolved, #1793). Now `parent_path` is passed as it is to
+    /// [`resolve_context`], and only the return value is built with [`join_child`].
     ///
     /// [`join_child`]: crate::domain::fs_boundary_path::join_child
     /// [`split_child`]: crate::domain::fs_boundary_path::split_child
@@ -2145,9 +2262,10 @@ impl<P: GraphProvider> WritableFileSystem for GraphFileSystem<P> {
             .map(|()| crate::domain::fs_boundary_path::join_child(parent_path, name))
     }
 
-    /// `create_file` は `?@microsoft.graph.conflictBehavior=fail` 付きの空 PUT で、同名があれば
-    /// 409 `nameAlreadyExists` を返し既存の中身を変えない（#2627）。OneDrive 個人・ビジネスとも
-    /// 実アカウントの生 API プローブで確認（2026-10-13）。SharePoint もビジネスと同じ Graph。
+    /// `create_file` is an empty PUT with `?@microsoft.graph.conflictBehavior=fail`, and if the
+    /// same name exists it returns 409 `nameAlreadyExists` and leaves the existing content
+    /// unchanged (#2627). Confirmed with raw API probes against real accounts for both OneDrive
+    /// Personal and Business (2026-10-13). SharePoint is the same Graph as Business.
     fn supports_exclusive_create(&self) -> bool {
         true
     }
@@ -2184,12 +2302,13 @@ impl<P: GraphProvider> WritableFileSystem for GraphFileSystem<P> {
             graph_api_utils::encode_item_path_for_api(item_path)
         );
 
-        // 4 MB 以下はシンプル PUT、それ以外（またはサイズ不明）はアップロードセッション。
+        // 4 MB or less uses a simple PUT; anything else (or an unknown size) uses an upload
+        // session.
         let use_session = size_hint.is_none_or(|s| s as usize > SIMPLE_UPLOAD_LIMIT);
 
         if !use_session {
-            // トークンは同期的に取得しバックグラウンドタスクへ渡す（Write 実装内での
-            // block_on_async を避ける）。
+            // The token is obtained synchronously and handed to the background task (to avoid
+            // block_on_async inside the Write implementation).
             let access_token = self
                 .auth_service
                 .get_access_token()
@@ -2257,12 +2376,13 @@ impl<P: GraphProvider> WritableFileSystem for GraphFileSystem<P> {
         block_on_async(self.rename_async(target, new_name))?
     }
 
-    // `supports_permanent_delete` は既定の false のまま。OneDrive / SharePoint の
-    // `DELETE driveItem` は recycle bin 行きで復元可能なため、恒久削除としては使えない
-    // （恒久削除には `POST .../permanentDelete` が別途要る）。UI 側は通常削除へ倒す（#862）。
+    // `supports_permanent_delete` stays at the default false. The `DELETE driveItem` of
+    // OneDrive / SharePoint goes to the recycle bin and is restorable, so it cannot be used as a
+    // permanent deletion (a permanent deletion needs `POST .../permanentDelete` separately). The
+    // UI side falls back to an ordinary deletion (#862).
     //
-    // `remove_empty_dir`（#2029）も実装しない。`DELETE driveItem` は配下ごと消すので
-    // 「空でなければ失敗する」を満たせない。
+    // `remove_empty_dir` (#2029) is not implemented either. `DELETE driveItem` removes
+    // everything underneath, so it cannot satisfy "fails if not empty".
     fn delete_items(
         &self,
         paths: &[PathBuf],
@@ -2271,22 +2391,25 @@ impl<P: GraphProvider> WritableFileSystem for GraphFileSystem<P> {
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&AtomicBool>,
     ) -> Result<Vec<TrashedItem>, AppError> {
-        // 復元の材料（item id）を返せるのは `trashes_restorably` の provider だけ。
-        // それ以外は空 Vec（Undo 対象外）。
+        // Only a provider with `trashes_restorably` can return the restore material (the item
+        // id). Otherwise an empty Vec (outside Undo).
         let (outcome, result) =
             self.delete_items_partial(paths, names, owner, progress_callback, cancellation_token);
         result.map(|()| outcome.trashed)
     }
 
-    /// 1 件ずつ消し、**失敗したらそこで止める**（消せた分の実績は返す。#1764）。以前は DELETE の
-    /// 非成功をログに出すだけで `Ok` を返しており、失敗した削除が履歴に「消えた」と載っていた。
+    /// Deletes one item at a time and **stops there on failure** (the results for what could be
+    /// deleted are returned, #1764). Previously a non-success of the DELETE was only logged and
+    /// `Ok` was returned, so a deletion that had failed was recorded in the history as "deleted".
     ///
-    /// 材料は全項目が鍵を持つときだけ載せる（一部だけ載せると `build_delete_record` が鍵の無い
-    /// 項目を記録から落とし、戻せない項目が履歴から黙って消える）。
+    /// The material is attached only when every item has a key (if attached for only some,
+    /// `build_delete_record` would drop the items without a key from the record, and items that
+    /// cannot be restored would silently disappear from the history).
     fn delete_items_partial(
         &self,
         paths: &[PathBuf],
-        // 進捗の表示名。`items/{id}` 形式のパスは file_name() が id になるので、渡されていれば優先する。
+        // The display name for progress. For a path of the `items/{id}` form, file_name() would
+        // be the id, so if names are passed they take priority.
         names: Option<&[String]>,
         _owner: Option<isize>,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
@@ -2327,7 +2450,7 @@ impl<P: GraphProvider> WritableFileSystem for GraphFileSystem<P> {
             (deleted, keys, result)
         };
         match block_on_async(run) {
-            // ランタイムを起こせなかった＝1 件も消していない。
+            // The runtime could not be started, i.e. not a single item has been deleted.
             Err(e) => (DeleteOutcome::none(), Err(e)),
             Ok((deleted, keys, result)) => {
                 let all_keyed =
@@ -2352,9 +2475,11 @@ impl<P: GraphProvider> WritableFileSystem for GraphFileSystem<P> {
         }
     }
 
-    /// 恒久削除は宣言していない（`DELETE driveItem` は recycle bin 行き。#862）ので、既定と同じく
-    /// 何も消さずに未対応エラーを返す。`delete_items_partial` と対で override しておくのは、
-    /// 将来 `permanentDelete` を足したときに部分実績を落とす既定へ黙って戻らないため（#1764）。
+    /// Permanent deletion is not declared (`DELETE driveItem` goes to the recycle bin, #862), so,
+    /// as with the default, nothing is deleted and an unsupported error is returned. It is
+    /// overridden as a pair with `delete_items_partial` so that, when `permanentDelete` is added
+    /// in the future, it does not silently fall back to the default that drops partial results
+    /// (#1764).
     fn delete_items_permanently_partial(
         &self,
         _paths: &[PathBuf],
@@ -2373,8 +2498,9 @@ impl<P: GraphProvider> WritableFileSystem for GraphFileSystem<P> {
         self.provider.trashes_restorably()
     }
 
-    /// 各項目を [`untrash_item`](GraphFileSystem::untrash_item) で戻す。失敗しても残りを続け、
-    /// 最初の失敗を返す。実績は鍵で積み、`PathNotFound`（ごみ箱にも無い）は `gone`（#2713）。
+    /// Restores each item with [`untrash_item`](GraphFileSystem::untrash_item). Even on a
+    /// failure it continues with the rest and returns the first failure. The results are
+    /// accumulated by key, and `PathNotFound` (not in the trash either) is `gone` (#2713).
     fn restore_trashed(
         &self,
         items: &[TrashedItem],
@@ -2457,7 +2583,8 @@ impl<P: GraphProvider> WritableFileSystem for GraphFileSystem<P> {
         cancellation_token: Option<&AtomicBool>,
         _collect_verify_pairs: bool,
     ) -> (NativeCopyOutcome, Result<(), AppError>) {
-        // 既定実装と同じ組み立てに、実際に送った項目の控えを足す（#1387）。
+        // The same construction as the default implementation, with the note of the items
+        // actually sent added (#1387).
         let mut sent = Vec::new();
         let (dests, result) = split_transfer_result(self.copy_items_recording(
             srcs,
@@ -2492,7 +2619,8 @@ impl<P: GraphProvider> WritableFileSystem for GraphFileSystem<P> {
 
         let total = srcs.len();
 
-        // クラウドは実宛先を捕捉できないため空 Vec を返す（Undo 対象外）。
+        // The cloud cannot capture the actual destination, so an empty Vec is returned (outside
+        // Undo).
         block_on_async(async {
             for (i, src) in srcs.iter().enumerate() {
                 check_cancellation(cancellation_token)?;
@@ -2502,18 +2630,21 @@ impl<P: GraphProvider> WritableFileSystem for GraphFileSystem<P> {
                     .unwrap_or_default()
                     .to_string_lossy()
                     .to_string();
-                // 宛先で名乗る名前（#1479）。理由は `copy_items` と同じ。
+                // The name it takes at the destination (#1479). The reason is the same as in
+                // `copy_items`.
                 let item_name = crate::domain::file_system::dest_name_at(dest_names, i, &src_name);
 
                 let target_path = join_child(dest, &item_name);
 
-                // copy_items と同じく `exists_async` ではなく `get_item_async` を使う。同じ 1 往復で
-                // 「宛先が存在するか」と「それがフォルダーか」の両方が得られる（#1102）。
+                // As with copy_items, `get_item_async` is used rather than `exists_async`. The same
+                // single round trip yields both "whether the destination exists" and "whether it
+                // is a folder" (#1102).
                 let existing = self.get_item_async(&target_path).await.ok();
 
                 let mut overwrite = false;
-                // 「両方残す」で付ける別名（#801）。移動は項目の PATCH なので、同じボディに
-                // `name` を載せれば移動と改名が 1 往復で済む。
+                // The alias given for "Keep both" (#801). A move is a PATCH of the item, so if
+                // `name` is put in the same body, the move and the rename finish in one round
+                // trip.
                 let mut new_name: Option<String> = None;
                 if let Some(existing) = &existing {
                     let info = self
@@ -2527,14 +2658,14 @@ impl<P: GraphProvider> WritableFileSystem for GraphFileSystem<P> {
                         ConflictResolution::Skip => continue,
                         ConflictResolution::Cancel => return Err(AppError::OperationCancelled),
                     }
-                    // 上書きを頼んでも Graph が必ず失敗させる組み合わせは投げる前に落とす
-                    // （copy_items と同一の判定・#1102）。
+                    // Combinations in which Graph always fails even when asked to overwrite are
+                    // dropped before being sent (the same determination as copy_items, #1102).
                     //
-                    // 移動でもこの判定が要ることは実機で確認済み（#1124）。ガードを外して
-                    // フォルダーの衝突に `replace` を付けて PATCH すると、copy の
-                    // `invalidRequest: overwrite is not supported for folders.` とは違い
-                    // `nameAlreadyExists` が返る＝`replace` が黙って無効になるだけで、
-                    // やはり成功しない。
+                    // That this determination is needed for move as well has been confirmed
+                    // in-app (#1124). If the guard is removed and a PATCH is made with `replace`
+                    // on a folder conflict, `nameAlreadyExists` is returned, unlike the
+                    // `invalidRequest: overwrite is not supported for folders.` of copy — i.e.
+                    // `replace` is only silently ignored, and it still does not succeed.
                     if overwrite
                         && (existing.is_dir() || !self.provider.supports_conflict_behavior())
                     {
@@ -2542,14 +2673,16 @@ impl<P: GraphProvider> WritableFileSystem for GraphFileSystem<P> {
                     }
                 }
 
-                // 「両方残す」の別名が無くても、宛先名が出所と違えば付け直す（#1479）。移動は
-                // 項目の PATCH なので、コピーと同じくこの `name` へ載せれば 1 往復で済む。
+                // Even without an alias for "Keep both", if the destination name differs from the
+                // source it is renamed (#1479). A move is a PATCH of the item, so as with copy, if
+                // it is put into this `name`, it finishes in one round trip.
                 let new_name = new_name.or_else(|| {
                     crate::domain::file_system::dest_rename_at(dest_names, i, &src_name)
                 });
 
-                // 各ファイル移動前に 0% を通知してダイアログを早期生成させる。
-                // 0/1 は実バイトでなく「そのファイルが済んだか」の代用スケール（#904）。
+                // Notify 0% before moving each file so that the dialog is created early.
+                // 0/1 is not actual bytes but a substitute scale for "whether that file is done"
+                // (#904).
                 notify_progress(
                     progress_callback,
                     total,
@@ -2581,20 +2714,25 @@ impl<P: GraphProvider> WritableFileSystem for GraphFileSystem<P> {
     fn duplicate_item(
         &self,
         src: &Path,
-        // 階層パスのため複製先は `src.parent()` から導出する（`dest_dir` は不要）。
+        // The paths are hierarchical, so the duplicate's destination is derived from
+        // `src.parent()` (`dest_dir` is not needed).
         _dest_dir: &Path,
         new_name: &str,
         _owner: Option<isize>,
-        // **旗は渡さない**（#2066 PR レビュー）。Graph のコピーはフォルダーごと 1 回の POST で
-        // サーバー側が運び、202 の後にこちらが見られるのは monitor URL の監視だけ。旗で監視を
-        // 打ち切ると `OperationCancelled` を返した後もサーバーではコピーが進み、宛先が遅れて
-        // 現れるのに `DuplicateJob` の実績には載らない（Undo 不能）。止められないものを
-        // 「中止した」と言わない——中止は項目の間（`DuplicateJob` のループ）だけで効く。
+        // **The flag is not passed** (#2066 PR review). A Graph copy is carried out on the server
+        // side by a single POST for the whole folder, and all that can be watched from here after
+        // the 202 is the monitoring of the monitor URL. If the monitoring were cut off by the
+        // flag, the copy would keep progressing on the server even after `OperationCancelled` is
+        // returned, and the destination would show up late without being listed in the results
+        // of `DuplicateJob` (so it could not be undone). Do not say "canceled" about something
+        // that cannot be stopped — cancellation takes effect only between items (the loop of
+        // `DuplicateJob`).
         _cancellation_token: Option<&AtomicBool>,
     ) -> (Option<PathBuf>, Result<(), AppError>) {
         let dest_parent = src.parent().unwrap_or_else(|| Path::new(""));
-        // 複製名は一意名解決済みなので衝突しない＝上書きは要らない（#1102）。1 往復で終わるので
-        // 部分生成物は無い。成功なら宛先、失敗なら何も作っていない。
+        // The duplicate's name has its unique name already resolved, so it does not conflict,
+        // i.e. no overwrite is needed (#1102). It finishes in one round trip, so there is no
+        // partial product. On success there is the destination; on failure nothing was created.
         let res = block_on_async(self.copy_item_async(
             src,
             dest_parent,
@@ -2628,9 +2766,9 @@ impl<P: GraphProvider> WritableFileSystem for GraphFileSystem<P> {
     }
 }
 
-/// アップロード用バックグラウンドタスクを既存 Tokio ランタイムへ spawn する。
-/// ランタイムが無い（同期ユニットテスト等）場合は専用ランタイムを生成して
-/// 返し、ライターが保持する。
+/// Spawns the background task for uploading onto the existing Tokio runtime.
+/// If there is no runtime (a synchronous unit test, etc.), a dedicated runtime is created and
+/// returned, and the writer keeps it.
 fn spawn_upload_task<F>(task_future: F) -> Result<Option<tokio::runtime::Runtime>, AppError>
 where
     F: Future<Output = ()> + Send + 'static,

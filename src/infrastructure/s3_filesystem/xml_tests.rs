@@ -1,11 +1,11 @@
-//! [`xml`](super) の単体テスト。
+//! Unit tests of [`xml`](super).
 //!
-//! 応答サンプルは AWS S3 API リファレンスの形に合わせてある（要素名・入れ子・
-//! 日付書式）。MinIO / Wasabi / R2 も同じ要素名を返す。
+//! The response samples follow the shape of the AWS S3 API reference (element names, nesting, date
+//! format). MinIO / Wasabi / R2 return the same element names too.
 
 use super::*;
 
-/// `SystemTime` を Unix 秒へ（アサーションを読みやすくするため）。
+/// Converts a `SystemTime` to Unix seconds (to make the assertions easier to read).
 fn epoch_secs(t: SystemTime) -> u64 {
     t.duration_since(UNIX_EPOCH).unwrap().as_secs()
 }
@@ -38,14 +38,15 @@ fn test_parse_list_buckets() {
     assert_eq!(buckets[0].name, "my-bucket");
     assert_eq!(buckets[1].name, "backup-2026");
     assert_eq!(epoch_secs(buckets[0].creation_date.unwrap()), 1_576_107_167);
-    // 続きが無ければトークンも無い。
+    // If there is no more, there is no token either.
     assert_eq!(page.continuation_token, None);
 }
 
-/// **ページングされた `ListBuckets` の継続トークンを拾うこと。**
+/// **The continuation token of a paginated `ListBuckets` is picked up.**
 ///
-/// AWS はバケット quota が 10,000 を超えるアカウントで unpaginated 要求を拒否する。
-/// 要素名は `<ContinuationToken>` で、`ListObjectsV2` の `<NextContinuationToken>` とは違う。
+/// AWS rejects unpaginated requests for an account whose bucket quota exceeds 10,000. The element
+/// name is `<ContinuationToken>`, which differs from `<NextContinuationToken>` of
+/// `ListObjectsV2`.
 #[test]
 fn test_parse_list_buckets_continuation_token() {
     let xml = r#"<ListAllMyBucketsResult>
@@ -61,8 +62,8 @@ fn test_parse_list_buckets_continuation_token() {
     assert_eq!(page.buckets.len(), 1);
 }
 
-/// `<Owner><DisplayName>` をバケット名として拾わないこと。
-/// 拾うとバケット一覧の先頭に所有者名の偽フォルダーが出る。
+/// `<Owner><DisplayName>` is not picked up as a bucket name. If it were, a fake folder with the
+/// owner's name would appear at the top of the bucket list.
 #[test]
 fn test_parse_list_buckets_ignores_owner_display_name() {
     let buckets = parse_list_buckets(LIST_BUCKETS_XML).unwrap().buckets;
@@ -127,10 +128,10 @@ fn test_parse_list_objects_v2() {
     assert_eq!(page.common_prefixes, vec!["photos/2006/", "photos/2007/"]);
 }
 
-/// **最上位の `<Prefix>` を CommonPrefixes と取り違えないこと。**
+/// **The top-level `<Prefix>` is not mixed up with CommonPrefixes.**
 ///
-/// 取り違えると、`photos/` を開いたときに `photos/` 自身が子フォルダーとして現れ、
-/// 際限なく潜れてしまう。`<Delimiter>` も最上位にあるので同様。
+/// If it were, opening `photos/` would make `photos/` itself appear as a child folder, and one
+/// could descend endlessly. The same goes for `<Delimiter>`, which is also at the top level.
 #[test]
 fn test_top_level_prefix_is_not_a_subfolder() {
     let page = parse_list_objects_v2(LIST_OBJECTS_XML).unwrap();
@@ -141,7 +142,7 @@ fn test_top_level_prefix_is_not_a_subfolder() {
     );
 }
 
-/// バケット名の `<Name>` を、オブジェクトやフォルダーとして拾わないこと。
+/// The `<Name>` of the bucket name is not picked up as an object or a folder.
 #[test]
 fn test_bucket_name_is_not_an_object() {
     let page = parse_list_objects_v2(LIST_OBJECTS_XML).unwrap();
@@ -162,8 +163,8 @@ fn test_parse_list_objects_v2_truncated_returns_token() {
     );
 }
 
-/// `IsTruncated=false` なのにトークンを返すサーバーがある。**続きを取りに行くと
-/// 同じページを無限に取り続ける**ため、打ち切りは `IsTruncated` に従う。
+/// Some servers return a token even with `IsTruncated=false`. **Going to fetch the continuation
+/// would keep fetching the same page forever**, so the cutoff follows `IsTruncated`.
 #[test]
 fn test_parse_list_objects_v2_ignores_token_when_not_truncated() {
     let xml = r#"<ListBucketResult>
@@ -186,7 +187,7 @@ fn test_parse_list_objects_v2_empty_folder() {
     assert!(page.common_prefixes.is_empty());
 }
 
-/// 空要素（`<LastModified/>`）でレコードが壊れないこと。
+/// An empty element (`<LastModified/>`) does not break the record.
 #[test]
 fn test_parse_list_objects_v2_tolerates_empty_elements() {
     let xml = r#"<ListBucketResult>
@@ -199,7 +200,7 @@ fn test_parse_list_objects_v2_tolerates_empty_elements() {
     assert_eq!(page.objects[0].last_modified, None);
 }
 
-/// キーの `&` `<` は XML エンティティで送られてくる。デコードされること。
+/// `&` and `<` in a key arrive as XML entities. They must be decoded.
 #[test]
 fn test_parse_list_objects_v2_decodes_entities_in_key() {
     let xml = r#"<ListBucketResult>
@@ -210,8 +211,9 @@ fn test_parse_list_objects_v2_decodes_entities_in_key() {
     assert_eq!(page.objects[0].key, "a & b/c<d>.txt");
 }
 
-/// **キーの前後空白を保持すること。** S3 では `" report.txt"` と `"report.txt"` は
-/// 別オブジェクト。畳むと一覧から得たパスで別物を操作し、本物へは辿り着けなくなる。
+/// **Leading and trailing whitespace of a key is preserved.** In S3, `" report.txt"` and
+/// `"report.txt"` are different objects. Trimming would make the path obtained from a listing
+/// operate on a different object, and the real one could no longer be reached.
 #[test]
 fn test_leading_and_trailing_spaces_in_keys_are_preserved() {
     let xml = "<ListBucketResult>\
@@ -228,12 +230,12 @@ fn test_leading_and_trailing_spaces_in_keys_are_preserved() {
             .map(|o| o.key.as_str())
             .collect::<Vec<_>>(),
         vec![" report.txt", "report.txt ", "report.txt"],
-        "3 つは別のキーとして区別されること"
+        "the three must be distinguished as different keys"
     );
     assert_eq!(page.common_prefixes, vec![" spaced/"]);
 }
 
-/// 空白だけのキーも消さないこと（S3 では有効）。
+/// A key consisting only of whitespace is not erased either (valid in S3).
 #[test]
 fn test_whitespace_only_key_is_preserved() {
     let xml = "<ListBucketResult><IsTruncated>false</IsTruncated>\
@@ -243,8 +245,9 @@ fn test_whitespace_only_key_is_preserved() {
     assert_eq!(page.objects[0].key, " ");
 }
 
-/// 一方で、空白に意味が無い値（数値・真偽・トークン・コード）は畳むこと。
-/// 整形して返すサーバーでも解釈が壊れないようにするため。
+/// On the other hand, values where whitespace has no meaning (numbers, booleans, tokens, codes)
+/// are trimmed, so that the interpretation does not break even with servers that return formatted
+/// output.
 #[test]
 fn test_scalars_are_trimmed() {
     let xml = "<ListBucketResult>\n  <IsTruncated>\n  true\n  </IsTruncated>\n  \
@@ -255,7 +258,7 @@ fn test_scalars_are_trimmed() {
     assert_eq!(page.objects[0].size, 42);
 }
 
-/// エラーコードは `match` の分岐キーなので必ず畳むこと。
+/// The error code is the branch key of a `match`, so it is always trimmed.
 #[test]
 fn test_error_code_is_trimmed() {
     let xml =
@@ -265,16 +268,17 @@ fn test_error_code_is_trimmed() {
     assert_eq!(err.message, "gone");
 }
 
-/// 整形された XML で、子要素を持つ要素のインデントが値として拾われないこと。
+/// In formatted XML, the indentation of an element that has child elements is not picked up as a
+/// value.
 #[test]
 fn test_indentation_is_not_mistaken_for_a_value() {
     let page = parse_list_objects_v2(LIST_OBJECTS_XML).unwrap();
-    // `<Contents>` 自身はテキストを持たない扱いになるので、キーは正確に取れる。
+    // `<Contents>` itself is treated as holding no text, so the key is taken accurately.
     assert_eq!(page.objects[0].key, "photos/a.jpg");
     assert_eq!(page.common_prefixes, vec!["photos/2006/", "photos/2007/"]);
 }
 
-/// 接頭辞付きの名前空間でも解析できること（S3 互換実装の保険）。
+/// Parsing also works with a prefixed namespace (insurance for S3-compatible implementations).
 #[test]
 fn test_parse_list_objects_v2_with_namespace_prefix() {
     let xml = r#"<s3:ListBucketResult xmlns:s3="http://s3.amazonaws.com/doc/2006-03-01/">
@@ -303,8 +307,9 @@ fn test_parse_error() {
     assert_eq!(err.message, "The resource you requested does not exist");
 }
 
-/// 本文が XML でない（プロキシの HTML エラーページ等）ときは `None`。
-/// 解析失敗そのものをエラーにすると、本来のステータスコードの情報が失われる。
+/// When the body is not XML (an HTML error page from a proxy, etc.) the result is `None`. If the
+/// parse failure itself were made an error, the information of the original status code would be
+/// lost.
 #[test]
 fn test_parse_error_returns_none_for_non_xml() {
     assert_eq!(
@@ -358,19 +363,20 @@ fn test_parse_copy_result_etag() {
     );
 }
 
-/// **`200 OK` で本文にエラーを書く経路**。ETag が無いので `None` になり、
-/// 呼び出し側がコピー失敗と判定できること。ステータスだけを見ると成功と誤読する。
+/// **The route where an error is written into the body of a `200 OK`.** There is no ETag, so the
+/// result is `None` and the caller can judge it a copy failure. Looking only at the status
+/// misreads it as a success.
 #[test]
 fn test_parse_copy_result_etag_absent_on_error_body() {
     let xml = r#"<Error><Code>InternalError</Code><Message>We encountered an internal error</Message></Error>"#;
     assert_eq!(parse_copy_result_etag(xml), None);
-    // 同じ本文からエラーの理由は取り出せる。
+    // The reason for the error can be extracted from the same body.
     assert_eq!(parse_error(xml).unwrap().code, "InternalError");
 }
 
 #[test]
 fn test_parse_copy_part_result_etag() {
-    // UploadPartCopy は要素名が `CopyPartResult` になる（中身は同じ）。
+    // For UploadPartCopy the element name is `CopyPartResult` (the contents are the same).
     let xml = r#"<CopyPartResult><ETag>&quot;abc&quot;</ETag></CopyPartResult>"#;
     assert_eq!(parse_copy_result_etag(xml).as_deref(), Some("\"abc\""));
 }

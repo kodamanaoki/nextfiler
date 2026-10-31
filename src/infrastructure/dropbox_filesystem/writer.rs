@@ -8,9 +8,9 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-// 4MB 以上のデータをアップロードするときは Upload Session に切り替えてチャンクごとに
-// 進捗を報告する。write_all がチャンク境界でブロックするため、呼び出し側のループ内の
-// processed_bytes カウンタが実際のアップロード済みバイト数を自動的に反映する。
+// When uploading 4MB or more of data, switch to an Upload Session and report progress per chunk.
+// write_all blocks at the chunk boundary, so the processed_bytes counter in the caller's loop
+// automatically reflects the number of bytes actually uploaded.
 const CHUNK_SIZE: usize = 4 * 1024 * 1024; // 4MB
 
 pub fn open_write(
@@ -46,25 +46,27 @@ struct DropboxWriter {
     content_base_url: String,
     buf: Vec<u8>,
     progress_callback: Option<Arc<dyn Fn(u64) + Send + Sync>>,
-    /// Upload Session の ID。None の場合はセッション未開始。
+    /// The ID of the Upload Session. None means the session has not started.
     session_id: Option<String>,
-    /// セッションに既にアップロード済みのバイト数。
+    /// The number of bytes already uploaded to the session.
     session_offset: u64,
-    /// これまでに 1 度でもアップロード要求を**送ったか**（成否は問わない、#1080）。
+    /// Whether an upload request has **been sent** even once so far (success or failure does not
+    /// matter, #1080).
     ///
-    /// 0 バイトのファイルでも実体を作るため未送信なら空ボディでも送るが、確定処理は
-    /// `Drop` からも走るため、このフラグが無いと送信済みのファイルを空ボディで上書きして
-    /// しまう。**失敗も「送った」に含める**のが要点で、成功時だけ立てると転送が失敗した
-    /// あとに `Drop` が空ボディを送り、失敗したはずの宛先に 0 バイトのファイルができる。
+    /// To create the actual item even for a 0-byte file, an empty body is sent if nothing has been
+    /// sent yet, but the finalization also runs from `Drop`, so without this flag a file that was
+    /// already sent would be overwritten with an empty body. The point is that **a failure also
+    /// counts as "sent"**: if it were set only on success, `Drop` would send an empty body after a
+    /// failed transfer, and a 0-byte file would appear at the destination that should have failed.
     ///
-    /// 「そもそも 1 度も書かれずに捨てられた writer」の判別は
-    /// [`finish`](Self::finish) の `explicit` が担う（役割が別なので両方要る）。
+    /// Telling "a writer that was dropped without ever being written to" is the job of the
+    /// `explicit` of [`finish`](Self::finish) (the roles differ, so both are needed).
     uploaded: bool,
 }
 
 impl DropboxWriter {
-    /// バッファから CHUNK_SIZE バイトを取り出して Upload Session にアップロードする。
-    /// 初回呼び出し時はセッションを開始し、以降は追記する。
+    /// Takes CHUNK_SIZE bytes out of the buffer and uploads them to the Upload Session.
+    /// The first call starts the session, and later calls append to it.
     fn upload_chunk_blocking(&mut self) -> io::Result<()> {
         let chunk: Vec<u8> = self.buf.drain(..CHUNK_SIZE).collect();
         let offset = self.session_offset;
@@ -77,12 +79,12 @@ impl DropboxWriter {
             .build()
             .map_err(io::Error::other)?;
 
-        // 送信を試みた時点で立てる（チャンクが失敗しても `Drop` の `flush` が空ボディを
-        // 送らないため）。
+        // Set it at the point a send is attempted (so that the `flush` from `Drop` does not send an
+        // empty body even if the chunk fails).
         self.uploaded = true;
 
         let new_session_id = if let Some(sid) = self.session_id.take() {
-            // 既存セッションにチャンクを追記する
+            // Append the chunk to the existing session
             rt.block_on(async move {
                 let arg = serde_json::json!({
                     "cursor": { "session_id": sid, "offset": offset },
@@ -104,7 +106,7 @@ impl DropboxWriter {
                 Ok::<String, io::Error>(sid)
             })?
         } else {
-            // 新規セッションを開始して最初のチャンクを送信する
+            // Start a new session and send the first chunk
             rt.block_on(async move {
                 let arg = serde_json::json!({ "close": false });
                 let url = format!("{}/files/upload_session/start", content_base_url);
@@ -140,10 +142,9 @@ impl DropboxWriter {
 impl Write for DropboxWriter {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         self.buf.extend_from_slice(data);
-        // バッファが CHUNK_SIZE に達したら中間チャンクをアップロードする。
-        // この呼び出しは HTTP リクエストが完了するまでブロックするため、
-        // 呼び出し元のループで file_processed_bytes += n を更新する時点では
-        // チャンクが Dropbox に確実に届いている。
+        // When the buffer reaches CHUNK_SIZE, upload an intermediate chunk.
+        // This call blocks until the HTTP request completes, so by the time the caller's loop
+        // updates file_processed_bytes += n, the chunk has surely reached Dropbox.
         if self.buf.len() >= CHUNK_SIZE {
             self.upload_chunk_blocking()?;
         }
@@ -151,20 +152,22 @@ impl Write for DropboxWriter {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        // 明示的な `flush()`＝呼び出し元が「これで確定」と言った合図。空ファイルの確定を
-        // 許すのはこの経路だけで、`Drop` からの後始末では許さない（#1080）。
+        // An explicit `flush()` = the signal that the caller said "finalize with this". Only this
+        // route allows finalizing an empty file; cleanup from `Drop` does not (#1080).
         self.finish(true)
     }
 }
 
 impl DropboxWriter {
-    /// `flush()` と `Drop` に共通する確定処理。
+    /// The finalization shared by `flush()` and `Drop`.
     ///
-    /// `explicit` は明示的な `flush()` 由来かどうか。**未使用の writer が `Drop` される経路と
-    /// 区別するために必要**で、`cross_fs_copy_items` は writer を作った直後・最初の `write` の
-    /// 前にキャンセル判定と `reader.read()` を行うため、そこで中断すると 1 バイトも書かれない
-    /// まま `Drop` に来る。ここを送ってしまうと、新規コピーでは空の残骸が残り、既存ファイルへの
-    /// 上書きコピーでは**中断したはずの操作が宛先を 0 バイトにしてしまう**（`mode: overwrite`）。
+    /// `explicit` says whether it comes from an explicit `flush()`. **It is needed to tell this
+    /// from the route where an unused writer is `Drop`ped**: `cross_fs_copy_items` performs the
+    /// cancellation check and `reader.read()` right after creating the writer and before the first
+    /// `write`, so if it is interrupted there, the writer reaches `Drop` without a single byte
+    /// written. Sending here would leave an empty remnant for a new copy, and for an overwrite
+    /// copy onto an existing file **the operation that was supposed to be interrupted would turn
+    /// the destination into 0 bytes** (`mode: overwrite`).
     fn finish(&mut self, explicit: bool) -> io::Result<()> {
         let data = std::mem::take(&mut self.buf);
         let session_offset = self.session_offset;
@@ -176,12 +179,14 @@ impl DropboxWriter {
         let progress_callback = self.progress_callback.clone();
         let session_id = self.session_id.take();
 
-        // 送るものが何も無い場合でも、**明示的な `flush()` で、まだ 1 度も送っていなければ**
-        // 空ボディを送る（#1080）。Dropbox は書き込み前の実体作成を要求しない
-        // （`requires_create_before_write` が false）ため、ここで送らないと 0 バイトのファイルを
-        // コピーしたときに HTTP を 1 度も出さず、Dropbox 側にファイルが作られないまま成功扱いに
-        // なる。逆に送ってはいけないのが次の 2 つで、どちらも既存ファイルの 0 バイト上書きを招く:
-        // 送信済み（`Drop` からの 2 度目）と、明示的な `flush()` を経ていない未使用 writer の後始末。
+        // Even when there is nothing to send, send an empty body **on an explicit `flush()` if
+        // nothing has been sent yet** (#1080). Dropbox does not require creating the actual item
+        // before writing (`requires_create_before_write` is false), so without sending here,
+        // copying a 0-byte file would issue no HTTP at all and be treated as a success while no
+        // file is created on the Dropbox side. Conversely, the following two must not send, and
+        // both would cause a 0-byte overwrite of an existing file: already sent (the second call
+        // from `Drop`), and the cleanup of an unused writer that never went through an explicit
+        // `flush()`.
         if session_id.is_none() && data.is_empty() && (self.uploaded || !explicit) {
             return Ok(());
         }
@@ -191,18 +196,18 @@ impl DropboxWriter {
             .build()
             .map_err(io::Error::other)?;
 
-        // ボディの長さは明示する（#1080）。最後のチャンクは空になりうるが、reqwest は
-        // 長さ 0 のボディに長さヘッダーを付けないため、長さを要求するサーバーでは
-        // 411 Length Required になる（Graph の前段 IIS が実際にそうだった＝#1077）。
+        // State the body length explicitly (#1080). The last chunk can be empty, but reqwest does
+        // not attach a length header to a zero-length body, so a server that requires a length
+        // answers 411 Length Required (the IIS in front of Graph actually did so, i.e. #1077).
         let body_len = data.len();
 
-        // 送信を試みた時点で立てる（失敗しても `Drop` の 2 度目の `flush` で空ボディを
-        // 送らないため）。
+        // Set it at the point a send is attempted (so that the second `flush` from `Drop` does not
+        // send an empty body even on a failure).
         self.uploaded = true;
 
         rt.block_on(async move {
             if let Some(session_id) = session_id {
-                // セッションを終了して残りのデータをアップロードする
+                // Finish the session and upload the remaining data
                 let arg = serde_json::json!({
                     "cursor": { "session_id": session_id, "offset": session_offset },
                     "commit": {
@@ -227,7 +232,7 @@ impl DropboxWriter {
                     .await
                     .map_err(io::Error::other)?;
             } else {
-                // セッション未開始（小さいファイル）はシンプルアップロードを使用する
+                // When no session has started (a small file), use the simple upload
                 let arg = serde_json::json!({
                     "path": api_path,
                     "mode": "overwrite",
@@ -260,8 +265,8 @@ impl DropboxWriter {
 
 impl Drop for DropboxWriter {
     fn drop(&mut self) {
-        // 後始末なので `explicit = false`。書き残したデータやセッションがあれば確定するが、
-        // 1 バイトも書かれていない未使用 writer では何も送らない（#1080）。
+        // This is cleanup, so `explicit = false`. Leftover data or a session is finalized, but an
+        // unused writer to which not a single byte was written sends nothing (#1080).
         let _ = self.finish(false);
     }
 }

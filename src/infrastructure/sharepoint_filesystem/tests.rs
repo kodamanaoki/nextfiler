@@ -423,7 +423,8 @@ fn test_move_items_progress_callback() {
     )
     .unwrap();
 
-    // Fix B により各ファイルの開始時(0%)と完了時の2回ずつ、合計4回呼ばれる
+    // With Fix B it is called twice per file, at the start (0%) and at the completion, 4 times in
+    // total
     assert_eq!(call_count.load(std::sync::atomic::Ordering::Relaxed), 4);
     _mock_move1.assert();
     _mock_move2.assert();
@@ -501,11 +502,11 @@ async fn test_error_handling_500() {
 }
 
 // -----------------------------------------------------------------------
-// 未認証状態で list_directory を呼ぶと AuthenticationError が返る
+// Calling list_directory in an unauthenticated state returns an AuthenticationError
 // -----------------------------------------------------------------------
 #[test]
 fn test_list_directory_unauthenticated() {
-    // start_login を呼ばずに作成した FS はトークンを持たない
+    // An FS created without calling start_login has no token
     let auth_service = auth_service_logged_out(ServiceType::SharePoint);
     let fs = SharePointFileSystem::new(auth_service).with_base_url("http://localhost:1");
 
@@ -518,7 +519,7 @@ fn test_list_directory_unauthenticated() {
 }
 
 // -----------------------------------------------------------------------
-// list_directory: Graph API が 500 を返すとき SharePointError が返る
+// list_directory: when the Graph API returns 500, a SharePointError is returned
 // -----------------------------------------------------------------------
 #[test]
 fn test_list_directory_500() {
@@ -554,8 +555,8 @@ fn test_list_directory_500() {
 }
 
 // -----------------------------------------------------------------------
-// list_directory: Graph API が 401 を返すとき、リフレッシュトークンがなければ
-// force_refresh() が AuthenticationError を返す
+// list_directory: when the Graph API returns 401 and there is no refresh token,
+// force_refresh() returns an AuthenticationError
 // -----------------------------------------------------------------------
 #[test]
 fn test_list_directory_401() {
@@ -581,9 +582,9 @@ fn test_list_directory_401() {
     let fs = create_test_fs(&server.url());
     let res = collect_directory(&fs, path);
 
-    // list_directory_async が Unauthorized を返す
-    // → 同期ラッパーが force_refresh() を試みる
-    // → DummyProvider はリフレッシュトークンなしなので AuthenticationError
+    // list_directory_async returns Unauthorized
+    // → the synchronous wrapper tries force_refresh()
+    // → DummyProvider has no refresh token, so AuthenticationError
     assert!(res.is_err());
     assert!(
         matches!(res.unwrap_err(), AppError::AuthenticationError(_)),
@@ -592,7 +593,7 @@ fn test_list_directory_401() {
 }
 
 // -----------------------------------------------------------------------
-// rename: 正常系 (PATCH 200)
+// rename: normal case (PATCH 200)
 // -----------------------------------------------------------------------
 #[test]
 fn test_rename_async_success() {
@@ -623,7 +624,7 @@ fn test_rename_async_success() {
 }
 
 // -----------------------------------------------------------------------
-// rename: エラー系 (PATCH 500)
+// rename: error case (PATCH 500)
 // -----------------------------------------------------------------------
 #[test]
 fn test_rename_async_error() {
@@ -659,7 +660,7 @@ fn test_rename_async_error() {
 }
 
 // -----------------------------------------------------------------------
-// delete_items: 正常系 (DELETE 204)
+// delete_items: normal case (DELETE 204)
 // -----------------------------------------------------------------------
 #[test]
 fn test_delete_items_async_success() {
@@ -676,7 +677,8 @@ fn test_delete_items_async_success() {
         .with_status(200)
         .with_body(r#"{"value": [{"id": "drive1", "name": "testdrive"}]}"#)
         .create();
-    // 鍵を取りに GET する（#2750）。sharepointIds が無いので recycleBin は引かない。
+    // A GET is made to obtain the key (#2750). There are no sharepointIds, so the recycleBin is
+    // not fetched.
     let _mock_get = server
         .mock("GET", "/drives/drive1/root:/folder/file.txt")
         .match_query(mockito::Matcher::Any)
@@ -699,7 +701,7 @@ fn test_delete_items_async_success() {
 }
 
 // -----------------------------------------------------------------------
-// recycleBin（beta）での Z（#2750）
+// Z through the recycleBin (beta) (#2750)
 // -----------------------------------------------------------------------
 const BIN_LIST_PATH: &str = "/beta/sites/host.sharepoint.com,SID,WID/recycleBin/items";
 const BIN_RESTORE_PATH: &str = "/beta/sites/host.sharepoint.com,SID,WID/recycleBin/items/restore";
@@ -719,9 +721,10 @@ fn mock_sp_site_and_drive(server: &mut Server) -> (mockito::Mock, mockito::Mock)
     (m1, m2)
 }
 
-/// SharePoint の削除も recycleBin の差分から鍵を作る（content_root は `/drives/drive1`）。
-/// 落ちる条件: 業務用 OneDrive だけが鍵を作る実装、鍵の item_path が `site|drive|path` のまま
-/// の実装（復元で元の場所を引けない）。
+/// A SharePoint deletion also builds its key from the difference of the recycleBin (the
+/// content_root is `/drives/drive1`). Fails against: an implementation in which only Business
+/// OneDrive builds a key, or one in which the item_path of the key stays `site|drive|path` (the
+/// original location cannot be looked up on restore).
 #[test]
 fn sharepoint_delete_records_recycle_bin_key() {
     let mut server = Server::new();
@@ -736,7 +739,8 @@ fn sharepoint_delete_records_recycle_bin_key() {
 "webUrl":"https://host.sharepoint.com/sites/S/Shared%20Documents/folder/file.txt"}"#,
         )
         .create();
-    // 元の親の場所は drive の webUrl と item_path（folder/file.txt）から組む。
+    // The original parent's location is built from the drive's webUrl and the item_path
+    // (folder/file.txt).
     let _drive = server
         .mock("GET", "/drives/drive1")
         .match_query(mockito::Matcher::Any)
@@ -780,8 +784,9 @@ fn sharepoint_delete_records_recycle_bin_key() {
     assert_eq!(outcome.trashed[0].trash, PathBuf::from(SP_KEY));
 }
 
-/// SharePoint の復元は beta の restore を bin の id で呼ぶ（`items/{id}/restore` は 400）。
-/// 落ちる条件: 従来の `items/{id}/restore` を呼ぶ実装、親の照合を `/drives/drive1` で引かない実装。
+/// A SharePoint restore calls the beta restore with the id of the bin (`items/{id}/restore` is
+/// 400). Fails against: an implementation that calls the former `items/{id}/restore`, or one that
+/// does not look up the parent check through `/drives/drive1`.
 #[test]
 fn sharepoint_restore_posts_beta_restore() {
     let mut server = Server::new();
@@ -835,7 +840,7 @@ fn sharepoint_restore_posts_beta_restore() {
 }
 
 // -----------------------------------------------------------------------
-// list_directory: @odata.nextLink による2ページ分のページネーション
+// list_directory: pagination over 2 pages through @odata.nextLink
 // -----------------------------------------------------------------------
 #[tokio::test]
 async fn test_list_directory_pagination() {
@@ -879,7 +884,7 @@ async fn test_list_directory_pagination() {
     let fs = create_test_fs(&server.url());
     let items = fs.list_directory_async(path).await.unwrap();
 
-    // ".." (親) + 4ファイル
+    // ".." (parent) + 4 files
     assert_eq!(items.len(), 5);
     let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
     assert!(names.contains(&"file1.txt"));
@@ -891,7 +896,7 @@ async fn test_list_directory_pagination() {
 }
 
 // -----------------------------------------------------------------------
-// list_directory: キャッシュヒット時に drive_id 解決 API を再呼び出しない
+// list_directory: on a cache hit the drive_id resolution API is not called again
 // -----------------------------------------------------------------------
 #[test]
 fn test_list_directory_cache_hit() {
@@ -902,7 +907,7 @@ fn test_list_directory_cache_hit() {
         .mock("GET", "/sites/testsite")
         .with_status(200)
         .with_body(r#"{"id": "site1"}"#)
-        .expect(1) // 2回目はキャッシュを使うので呼ばれない
+        .expect(1) // the second time uses the cache, so it is not called
         .create();
     let _mock_drives = server
         .mock("GET", "/sites/site1/drives")
@@ -914,7 +919,7 @@ fn test_list_directory_cache_hit() {
         .mock("GET", "/drives/drive1/root:/folder:/children")
         .with_status(200)
         .with_body(r#"{"value":[{"name":"file1.txt","size":100,"lastModifiedDateTime":"2026-01-01T00:00:00Z"}]}"#)
-        .expect(2) // 2回の list_directory 呼び出し分
+        .expect(2) // for the 2 calls of list_directory
         .create();
 
     let fs = create_test_fs(&server.url());
@@ -930,12 +935,12 @@ fn test_list_directory_cache_hit() {
 }
 
 // -----------------------------------------------------------------------
-// list_directory: API が空リストを返したとき正常終了する
+// list_directory: when the API returns an empty list it ends normally
 // -----------------------------------------------------------------------
 #[test]
 fn test_list_directory_empty() {
     let mut server = Server::new();
-    // ライブラリルート（item_path = ""）を指定: ".." は追加されない
+    // Specify the library root (item_path = ""): ".." is not added
     let path = Path::new("testsite|testdrive|");
 
     let _mock_site = server
@@ -957,12 +962,12 @@ fn test_list_directory_empty() {
     let fs = create_test_fs(&server.url());
     let items = collect_directory(&fs, path).unwrap();
 
-    assert_eq!(items.len(), 0, "空フォルダーは空 Vec を返すべき");
+    assert_eq!(items.len(), 0, "an empty folder should return an empty Vec");
     _mock_children.assert();
 }
 
 // -----------------------------------------------------------------------
-// list_directory: ページネーション途中でエラーが発生したとき Err が返る
+// list_directory: when an error occurs midway through pagination, Err is returned
 // -----------------------------------------------------------------------
 #[tokio::test]
 async fn test_list_directory_pagination_error() {
@@ -1011,7 +1016,7 @@ async fn test_list_directory_pagination_error() {
 
     assert!(
         result.is_err(),
-        "ページネーション途中エラーは Err を返すべき"
+        "an error midway through pagination should return Err"
     );
     match result {
         Err(AppError::SharePointError(msg)) => {
@@ -1024,11 +1029,12 @@ async fn test_list_directory_pagination_error() {
 }
 
 // -----------------------------------------------------------------------
-// list_directory: 401 Unauthorized 後にトークンをリフレッシュしてリトライ成功
+// list_directory: after a 401 Unauthorized, the token is refreshed and the retry succeeds
 // -----------------------------------------------------------------------
 
-/// 初期トークンは 1 時間有効（＝`needs_refresh()` は false）なので、送信前の自動リフレッシュ
-/// は起きない。401 を受けた後の明示リフレッシュだけが `refreshed_token` に切り替える。
+/// The initial token is valid for 1 hour (i.e. `needs_refresh()` is false), so no automatic
+/// refresh happens before sending. Only the explicit refresh after receiving a 401 switches to
+/// `refreshed_token`.
 fn create_test_fs_refreshable(url: &str) -> SharePointFileSystem {
     let auth_service = auth_service_refreshing(
         "initial_token",
@@ -1055,7 +1061,7 @@ fn test_list_directory_401_with_refresh() {
         .with_body(r#"{"value": [{"id": "drive1", "name": "testdrive"}]}"#)
         .create();
 
-    // initial_token での要求 → 401
+    // The request with initial_token → 401
     let _mock_401 = server
         .mock("GET", "/drives/drive1/root:/folder:/children")
         .match_header("authorization", "Bearer initial_token")
@@ -1063,7 +1069,8 @@ fn test_list_directory_401_with_refresh() {
         .with_body("Unauthorized")
         .expect(1)
         .create();
-    // refreshed_token での要求 → 200（list_directory の同期ラッパーがリフレッシュ後リトライ）
+    // The request with refreshed_token → 200 (the synchronous wrapper of list_directory retries
+    // after the refresh)
     let _mock_200 = server
         .mock("GET", "/drives/drive1/root:/folder:/children")
         .match_header("authorization", "Bearer refreshed_token")
@@ -1083,7 +1090,7 @@ fn test_list_directory_401_with_refresh() {
 }
 
 // -----------------------------------------------------------------------
-// delete_items: 非成功レスポンス (403) は Err で返る（#2713。以前はサイレントに Ok だった）
+// delete_items: a non-success response (403) is returned as Err (#2713; it used to be a silent Ok)
 // -----------------------------------------------------------------------
 #[test]
 fn test_delete_items_async_non_success_is_reported() {
@@ -1107,7 +1114,8 @@ fn test_delete_items_async_non_success_is_reported() {
         .create();
 
     let fs = create_test_fs(&server.url());
-    // delete_items は HTTP 非成功を Err で返す（成功扱いにすると履歴に「消えた」と載る。#2713）
+    // delete_items returns an HTTP non-success as Err (if treated as success, the history would
+    // record it as "deleted". #2713)
     let res = fs
         .as_writable()
         .unwrap()
@@ -1115,8 +1123,9 @@ fn test_delete_items_async_non_success_is_reported() {
     assert!(res.is_err(), "HTTP 403 must not be reported as success");
 }
 
-/// SharePoint / OneDrive の `DELETE driveItem` は recycle bin 行きのため、恒久削除は
-/// 宣言しない（#862）。UI 側はこの宣言を見て通常削除へ倒す。
+/// The `DELETE driveItem` of SharePoint / OneDrive goes to the recycle bin, so permanent deletion
+/// is not declared (#862). The UI side looks at this declaration and falls back to an ordinary
+/// deletion.
 #[test]
 fn test_does_not_declare_permanent_delete() {
     let fs = create_test_fs("http://localhost:1");
@@ -1124,14 +1133,15 @@ fn test_does_not_declare_permanent_delete() {
 }
 
 // -----------------------------------------------------------------------
-// #1102: conflictBehavior は「上書きすると決めたとき」だけ付ける
+// #1102: conflictBehavior is attached only "when it has been decided to overwrite"
 //
-// mockito のパス照合はクエリ文字列まで含めた完全一致なので、`:/copy` のモックは
-// クエリが付いた瞬間に外れて 501 になる。＝クエリの有無をそのまま検証できる。
+// The path matching of mockito is an exact match including the query string, so the mock of
+// `:/copy` stops matching the moment a query is attached and gives 501. That is, the presence of
+// the query can be verified directly.
 // -----------------------------------------------------------------------
 
-/// site / drive 解決のモック（`expect_at_least(1)`）。copy 系は src と dest の 2 回
-/// 解決するが、2 回目は provider 内キャッシュに当たる。
+/// The mock for site / drive resolution (`expect_at_least(1)`). The copy family resolves twice,
+/// for src and dest, but the second time hits the cache inside the provider.
 fn register_drive_mocks(server: &mut Server) -> (mockito::Mock, mockito::Mock) {
     let site = server
         .mock("GET", "/sites/testsite")
@@ -1148,8 +1158,9 @@ fn register_drive_mocks(server: &mut Server) -> (mockito::Mock, mockito::Mock) {
     (site, drives)
 }
 
-/// 複製は一意名解決済み＝衝突しないので `conflictBehavior` を付けない。付けると Graph が
-/// `overwrite is not supported for folders.` でフォルダーの複製を必ず拒否する。
+/// A duplicate has its unique name already resolved, i.e. it does not conflict, so
+/// `conflictBehavior` is not attached. If attached, Graph always rejects the duplication of a
+/// folder with `overwrite is not supported for folders.`.
 #[test]
 fn test_duplicate_item_omits_conflict_behavior() {
     let mut server = Server::new();
@@ -1184,16 +1195,19 @@ fn test_duplicate_item_omits_conflict_behavior() {
     mock_copy.assert();
 }
 
-/// #2066: Graph の複製は中止の旗を**見ない**。旗が立っていても monitor URL を完了まで
-/// 追い、`Ok` で返ること。
+/// #2066: A Graph duplication **does not look at** the cancel flag. Even if the flag is set, it
+/// follows the monitor URL to completion and returns `Ok`.
 ///
-/// Graph のコピーはサーバー側で運ばれ、202 の後にこちらが打ち切れるのは監視だけ。旗で
-/// `OperationCancelled` を返すと、サーバーでは進んでいるコピーが「中止」と記録され、遅れて
-/// 現れる宛先が `DuplicateJob` の実績に載らず Undo できない（PR#2067 のレビュー P2）。
-/// 旗を `copy_item_async` へ渡す実装では monitor の GET が 0 回で `Err` になり赤。
+/// A Graph copy is carried out on the server side, and all that can be cut off from here after
+/// the 202 is the monitoring. If `OperationCancelled` were returned because of the flag, the copy
+/// that is progressing on the server would be recorded as "canceled", and the destination that
+/// shows up late would not be listed in the results of `DuplicateJob` and could not be undone
+/// (review P2 of PR#2067). An implementation that passes the flag to `copy_item_async` makes
+/// the GET of the monitor 0 times and gives `Err`, which turns the test red.
 ///
-/// 同期の `#[test]`。`duplicate_item` は内部で `block_on_async` するので、`#[tokio::test]` の
-/// ランタイム上から呼ぶと入れ子で止まる（実測: 10 分経っても返らなかった）。
+/// A synchronous `#[test]`. `duplicate_item` uses `block_on_async` internally, so calling it from
+/// the runtime of a `#[tokio::test]` stops through nesting (measurement: it did not return even
+/// after 10 minutes).
 #[test]
 fn duplicate_item_ignores_the_cancel_flag_and_waits_for_the_server() {
     use std::sync::atomic::AtomicBool;
@@ -1232,12 +1246,13 @@ fn duplicate_item_ignores_the_cancel_flag_and_waits_for_the_server() {
 
     assert!(
         res.1.is_ok(),
-        "旗が立っていても完走を待って Ok で返ること: {res:?}"
+        "even with the flag set, it should wait for completion and return Ok: {res:?}"
     );
     mock_monitor.assert();
 }
 
-/// コピーは宛先に同名が無ければ `conflictBehavior` を付けない。
+/// A copy does not attach `conflictBehavior` if there is no item of the same name at the
+/// destination.
 #[test]
 fn test_copy_items_without_conflict_omits_conflict_behavior() {
     let mut server = Server::new();
@@ -1245,7 +1260,7 @@ fn test_copy_items_without_conflict_omits_conflict_behavior() {
     let dest = Path::new("testsite|testdrive|folder2");
 
     let (_site, _drives) = register_drive_mocks(&mut server);
-    // 宛先に同名は無い（404）
+    // There is no item of the same name at the destination (404)
     let _mock_target = server
         .mock("GET", "/drives/drive1/root:/folder2/sub")
         .with_status(404)
@@ -1280,7 +1295,8 @@ fn test_copy_items_without_conflict_omits_conflict_behavior() {
     mock_copy.assert();
 }
 
-/// 宛先に同名があり、ユーザーが上書きを選んだときだけ `conflictBehavior=replace` を送る。
+/// `conflictBehavior=replace` is sent only when the same name exists at the destination and the
+/// user chose to overwrite.
 #[test]
 fn test_copy_items_with_overwrite_sends_conflict_behavior() {
     let mut server = Server::new();
@@ -1288,7 +1304,7 @@ fn test_copy_items_with_overwrite_sends_conflict_behavior() {
     let dest = Path::new("testsite|testdrive|folder2");
 
     let (_site, _drives) = register_drive_mocks(&mut server);
-    // 宛先に同名がある → ConflictResolver が Overwrite を返す
+    // The same name exists at the destination → ConflictResolver returns Overwrite
     let _mock_target = server
         .mock("GET", "/drives/drive1/root:/folder2/sub")
         .with_status(200)
@@ -1327,12 +1343,13 @@ fn test_copy_items_with_overwrite_sends_conflict_behavior() {
     mock_copy.assert();
 }
 
-/// 「両方残す」（#801）は `conflictBehavior=rename` を Graph に任せず、アプリ側で解決した
-/// 一意名（`a~1.txt`）をボディの `name` に載せる。
+/// "Keep both" (#801) does not leave `conflictBehavior=rename` to Graph, and puts the unique
+/// name (`a~1.txt`) resolved on the app side into the `name` of the body.
 ///
-/// Graph に任せると付く名前が経路によって変わってしまう（クロス FS コピーは
-/// `application::unique_name` の規則で `a~1.txt` を作る）。加えて `conflictBehavior` 自体が
-/// OneDrive Consumer では非対応（#1102）なので、そもそも当てにできない。
+/// If left to Graph, the name that gets attached would change depending on the route (a cross-FS
+/// copy creates `a~1.txt` by the rule of `application::unique_name`). In addition,
+/// `conflictBehavior` itself is not supported on OneDrive Consumer (#1102), so it cannot be
+/// relied on in the first place.
 #[test]
 fn test_copy_items_keep_both_sends_the_resolved_name() {
     let mut server = Server::new();
@@ -1340,7 +1357,7 @@ fn test_copy_items_keep_both_sends_the_resolved_name() {
     let dest = Path::new("testsite|testdrive|folder2");
 
     let (_site, _drives) = register_drive_mocks(&mut server);
-    // 宛先に同名がある → ConflictResolver が KeepBoth を返す
+    // The same name exists at the destination → ConflictResolver returns KeepBoth
     let _mock_target = server
         .mock("GET", "/drives/drive1/root:/folder2/a.txt")
         .with_status(200)
@@ -1348,7 +1365,7 @@ fn test_copy_items_keep_both_sends_the_resolved_name() {
             r#"{"id": "existing", "name": "a.txt", "size": 2, "file": {}, "lastModifiedDateTime": "2026-01-01T00:00:00Z"}"#,
         )
         .create();
-    // 比較材料のためコピー元も 1 度だけ取りに行く（#801）
+    // For the comparison material, the copy source is also fetched just once (#801)
     let _mock_source = server
         .mock("GET", "/drives/drive1/root:/folder/a.txt")
         .with_status(200)
@@ -1356,7 +1373,7 @@ fn test_copy_items_keep_both_sends_the_resolved_name() {
             r#"{"id": "source", "name": "a.txt", "size": 9, "file": {}, "lastModifiedDateTime": "2026-02-01T00:00:00Z"}"#,
         )
         .create();
-    // 空いている名前を決めるために宛先フォルダーを 1 度だけ列挙する
+    // The destination folder is enumerated just once to decide a free name
     let _mock_children = server
         .mock("GET", "/drives/drive1/root:/folder2:/children")
         .with_status(200)
@@ -1367,7 +1384,8 @@ fn test_copy_items_keep_both_sends_the_resolved_name() {
         .with_status(200)
         .with_body(r#"{"id": "folder2_id"}"#)
         .create();
-    // `conflictBehavior` は付けない（上書きしないので Graph 既定の `fail` でよい）
+    // `conflictBehavior` is not attached (nothing is overwritten, so the Graph default `fail` is
+    // fine)
     let mock_copy = server
         .mock("POST", "/drives/drive1/root:/folder/a.txt:/copy")
         .match_body(mockito::Matcher::PartialJson(serde_json::json!({
@@ -1396,12 +1414,12 @@ fn test_copy_items_keep_both_sends_the_resolved_name() {
     mock_copy.assert();
     assert!(
         !conflict.overwrote(),
-        "既存を残したので上書き記録は立たない（Undo 対象から外さない）"
+        "the existing item was kept, so no overwrite record is raised (it is not excluded from Undo)"
     );
 }
 
-/// 移動の「両方残す」も同じ。Graph の移動は項目の PATCH なので、`parentReference` と同じ
-/// ボディに `name` を載せれば移動と改名が 1 往復で済む。
+/// The same goes for "Keep both" on a move. A Graph move is a PATCH of the item, so if `name` is
+/// put in the same body as `parentReference`, the move and the rename finish in one round trip.
 #[test]
 fn test_move_items_keep_both_sends_the_resolved_name() {
     let mut server = Server::new();
@@ -1462,15 +1480,19 @@ fn test_move_items_keep_both_sends_the_resolved_name() {
     mock_move.assert();
 }
 
-/// 集中複写 / 集中移動（#1479）の宛先名は、**衝突を見に行く先にも `name` にも同じ綴りで載る**。
+/// The destination name of a flatten copy / flatten move (#1479) **goes with the same spelling
+/// both to the place where the conflict is looked up and to `name`**.
 ///
-/// 探す先を出所の名前のままにすると、置く名前とは別の項目の有無を尋ねることになり、宛先に
-/// 既にある同名を見落とす。逆に `name` へ載せ忘れると、確認だけ畳んだ名前で行って実際は出所の
-/// 名前で置くことになり、別フォルダーの同名ファイルが 1 つの宛先で衝突する——この機能が防ぐ
-/// はずのものが起きる。**2 つの綴りが揃っていること**がここの主題。
+/// If the lookup were left at the source's name, we would be asking about the existence of an
+/// item other than the one to be placed, and would overlook a same-named item already at the
+/// destination. Conversely, if it is forgotten to put into `name`, the check goes with the
+/// folded name but the item is actually placed under the source's name, so files of the same
+/// name from different folders collide at a single destination — the very thing this feature is
+/// supposed to prevent happens. **That the two spellings agree** is the subject here.
 ///
-/// `2024_a.txt` は宛先に無い（404）ので衝突解決は 1 度も走らない＝`name` に載る綴りは
-/// 「両方残す」の別名ではなく、渡した宛先名そのものになる。
+/// `2024_a.txt` is not at the destination (404), so conflict resolution never runs, i.e. the
+/// spelling that goes into `name` is not the alias of "Keep both" but the given destination name
+/// itself.
 #[test]
 fn test_copy_items_probes_and_places_under_the_given_dest_name() {
     let mut server = Server::new();
@@ -1478,7 +1500,8 @@ fn test_copy_items_probes_and_places_under_the_given_dest_name() {
     let dest = Path::new("testsite|testdrive|folder2");
 
     let (_site, _drives) = register_drive_mocks(&mut server);
-    // **畳んだ名前で探す**。出所の名前（`a.txt`）で探す実装なら、この mock が 0 回になる。
+    // **Look up by the folded name**. An implementation that looks up by the source's name
+    // (`a.txt`) would make this mock 0 calls.
     let probe = server
         .mock("GET", "/drives/drive1/root:/folder2/2024_a.txt")
         .with_status(404)
@@ -1517,7 +1540,8 @@ fn test_copy_items_probes_and_places_under_the_given_dest_name() {
     mock_copy.assert();
 }
 
-/// 移動も同じ（#1479）。**コピーだけ直して移動を忘れる**のが対の動詞で最もありがちな落とし方。
+/// The same goes for move (#1479). **Fixing only the copy and forgetting the move** is the most
+/// common way of getting a pair of verbs wrong.
 #[test]
 fn test_move_items_probes_and_places_under_the_given_dest_name() {
     let mut server = Server::new();
@@ -1564,9 +1588,10 @@ fn test_move_items_probes_and_places_under_the_given_dest_name() {
     mock_move.assert();
 }
 
-/// 宛先の同名項目が**フォルダー**なら、上書きを選ばれても `replace` は使えない
-/// （Graph の `replace` はファイル専用で、フォルダーの衝突は `fail` 扱いになる）。
-/// 投げれば必ず失敗するので、手前で理由の分かるエラーにする。
+/// If the item of the same name at the destination is a **folder**, `replace` cannot be used even
+/// when overwriting is chosen (the Graph `replace` is for files only, and a conflict on a folder
+/// is treated as `fail`). Sending it would always fail, so it is turned into an error whose
+/// reason is understandable, earlier.
 #[test]
 fn test_copy_items_folder_conflict_is_overwrite_unsupported() {
     let mut server = Server::new();
@@ -1574,7 +1599,7 @@ fn test_copy_items_folder_conflict_is_overwrite_unsupported() {
     let dest = Path::new("testsite|testdrive|folder2");
 
     let (_site, _drives) = register_drive_mocks(&mut server);
-    // 宛先の同名項目はフォルダー
+    // The item of the same name at the destination is a folder
     let _mock_target = server
         .mock("GET", "/drives/drive1/root:/folder2/sub")
         .with_status(200)
@@ -1609,16 +1634,16 @@ fn test_copy_items_folder_conflict_is_overwrite_unsupported() {
 }
 
 // -----------------------------------------------------------------------
-// #1102: ドライブ（ライブラリ）ルート自身の copy / move は手前で止める
+// #1102: copy / move of the drive (library) root itself is stopped earlier
 //
-// 通していた頃は複製先が `src.parent()` ＝ ライブラリを失った URL になり、
-// 「ドライブ跨ぎ」と誤判定されて無関係なエラーが出ていた。
+// When it was let through, the duplicate's destination became `src.parent()`, i.e. a URL that had
+// lost its library, and it was misjudged as "cross-drive" and an unrelated error came out.
 // -----------------------------------------------------------------------
 
 #[test]
 fn test_duplicate_drive_root_is_unsupported() {
     let mut server = Server::new();
-    // item_path が空 ＝ ライブラリルート自身
+    // item_path is empty, i.e. the library root itself
     let src = Path::new("testsite|testdrive|");
 
     let (_site, _drives) = register_drive_mocks(&mut server);
@@ -1671,17 +1696,19 @@ async fn test_move_drive_root_is_unsupported() {
 }
 
 // -----------------------------------------------------------------------
-// #1124: 移動も copy と同じ conflictBehavior 経路を通る
+// #1124: move goes through the same conflictBehavior route as copy
 //
-// 直す前は `move_items` の `ConflictResolution::Overwrite` アームが空で、上書きの選択が
-// Graph へ一切伝わらず既定 `fail` のまま `nameAlreadyExists` になっていた。
+// Before the fix, the `ConflictResolution::Overwrite` arm of `move_items` was empty, so the
+// choice to overwrite never reached Graph at all and it stayed at the default `fail`, giving
+// `nameAlreadyExists`.
 //
-// copy 側と同じく、mockito のパス照合はクエリ文字列まで含めた完全一致なので、
-// `root:/{path}` の PATCH モックはクエリが付いた瞬間に外れて 501 になる。
-// ＝クエリの有無をそのまま検証できる。
+// As on the copy side, the path matching of mockito is an exact match including the query string,
+// so the PATCH mock of `root:/{path}` stops matching the moment a query is attached and gives 501.
+// That is, the presence of the query can be verified directly.
 // -----------------------------------------------------------------------
 
-/// 宛先に同名が無ければ `conflictBehavior` を付けない（Graph 既定の `fail` に委ねる）。
+/// `conflictBehavior` is not attached if there is no item of the same name at the destination
+/// (left to the Graph default `fail`).
 #[test]
 fn test_move_items_without_conflict_omits_conflict_behavior() {
     let mut server = Server::new();
@@ -1689,7 +1716,7 @@ fn test_move_items_without_conflict_omits_conflict_behavior() {
     let dest = Path::new("testsite|testdrive|folder2");
 
     let (_site, _drives) = register_drive_mocks(&mut server);
-    // 宛先に同名は無い（404）
+    // There is no item of the same name at the destination (404)
     let _mock_target = server
         .mock("GET", "/drives/drive1/root:/folder2/sub")
         .with_status(404)
@@ -1724,9 +1751,10 @@ fn test_move_items_without_conflict_omits_conflict_behavior() {
     mock_move.assert();
 }
 
-/// 宛先に同名があり、ユーザーが上書きを選んだときだけ `conflictBehavior=replace` を送る。
-/// SharePoint / OneDrive for Business の実機で、これが付くと移動が成功し、付かないと
-/// `nameAlreadyExists` になることを A/B で確認している（#1124）。
+/// `conflictBehavior=replace` is sent only when the same name exists at the destination and the
+/// user chose to overwrite. On a real SharePoint / OneDrive for Business, it has been confirmed
+/// by an A/B test that the move succeeds when this is attached and gives `nameAlreadyExists`
+/// when it is not (#1124).
 #[test]
 fn test_move_items_with_overwrite_sends_conflict_behavior() {
     let mut server = Server::new();
@@ -1734,7 +1762,7 @@ fn test_move_items_with_overwrite_sends_conflict_behavior() {
     let dest = Path::new("testsite|testdrive|folder2");
 
     let (_site, _drives) = register_drive_mocks(&mut server);
-    // 宛先に同名ファイルがある → ConflictResolver が Overwrite を返す
+    // A file of the same name exists at the destination → ConflictResolver returns Overwrite
     let _mock_target = server
         .mock("GET", "/drives/drive1/root:/folder2/sub")
         .with_status(200)
@@ -1773,8 +1801,9 @@ fn test_move_items_with_overwrite_sends_conflict_behavior() {
     mock_move.assert();
 }
 
-/// 宛先の同名項目が**フォルダー**なら、上書きを選ばれても `replace` は使えないので
-/// PATCH を投げる前に `OverwriteUnsupported` で止める（copy と同一の判定）。
+/// If the item of the same name at the destination is a **folder**, `replace` cannot be used even
+/// when overwriting is chosen, so it is stopped with `OverwriteUnsupported` before the PATCH is
+/// sent (the same determination as copy).
 #[test]
 fn test_move_items_folder_conflict_is_overwrite_unsupported() {
     let mut server = Server::new();
@@ -1782,15 +1811,16 @@ fn test_move_items_folder_conflict_is_overwrite_unsupported() {
     let dest = Path::new("testsite|testdrive|folder2");
 
     let (_site, _drives) = register_drive_mocks(&mut server);
-    // 宛先の同名項目はフォルダー
+    // The item of the same name at the destination is a folder
     let _mock_target = server
         .mock("GET", "/drives/drive1/root:/folder2/sub")
         .with_status(200)
         .with_body(r#"{"id": "existing", "name": "sub", "folder": {}, "size": 0, "lastModifiedDateTime": "2026-01-01T00:00:00Z"}"#)
         .create();
-    // 宛先 id も引けるようにしておく。ガードを外すと PATCH まで到達する状態にして
-    // はじめて `no_patch` が「投げる前に止めた」ことの証拠になる（無いと手前の
-    // dest 解決で落ちるだけで、経路の違いを検出できない）。
+    // The destination id is also made resolvable. Only when the state is such that, with the
+    // guard removed, it would reach the PATCH does `no_patch` become evidence that it "stopped
+    // before sending" (without it, the test would merely fail at the earlier dest resolution and
+    // could not detect the difference in route).
     let _mock_dest_id = server
         .mock("GET", "/drives/drive1/root:/folder2")
         .with_status(200)
@@ -1824,14 +1854,16 @@ fn test_move_items_folder_conflict_is_overwrite_unsupported() {
     no_patch.assert();
 }
 
-// ─── サーバーサイド検索（#1301）──────────────────────────────────────────
+// ─── Server-side search (#1301) ───────────────────────────────────────────
 
-/// **SharePoint の検索応答は `parentReference.path` を返さない**（実測 2026-08-08。`$select` で
-/// 明示要求しても `driveType` / `driveId` / `id` / `siteId` しか入らない）。その場合は
-/// `parentReference.id` から `/items/{id}` を 1 回引いて親の item_path を得る。
+/// **The search response of SharePoint does not return `parentReference.path`** (measured
+/// 2026-08-08. Even when explicitly requested with `$select`, only `driveType` / `driveId` / `id`
+/// / `siteId` are included). In that case `/items/{id}` is fetched once from `parentReference.id`
+/// to obtain the parent's item_path.
 ///
-/// ここが動かないと、SharePoint の検索は**エラーにならず全件 0 件**になる（実際にそうなった）。
-/// 解決を 1 回で済ませていること（同じ親のヒットが 2 件でも `/items/{id}` は 1 回）まで見る。
+/// If this does not work, a SharePoint search **gives 0 items without raising an error** (that is
+/// actually what happened). It also checks that the resolution is finished with a single round
+/// trip (even with 2 hits for the same parent, `/items/{id}` is fetched once).
 #[test]
 fn search_resolves_parent_paths_by_id_and_caches_them() {
     let mut server = Server::new();
@@ -1845,7 +1877,8 @@ fn search_resolves_parent_paths_by_id_and_caches_them() {
         .with_status(200)
         .with_body(r#"{"value": [{"id": "drive1", "name": "testdrive"}]}"#)
         .create();
-    // 検索応答は path を持たず、親 id だけを返す（実サービスと同じ形）。
+    // The search response has no path and returns only the parent id (the same form as the real
+    // service).
     let _search = server
         .mock(
             "GET",
@@ -1863,7 +1896,7 @@ fn search_resolves_parent_paths_by_id_and_caches_them() {
                ]}"#,
         )
         .create();
-    // 親の解決は 1 回だけ（2 件が同じ親なのでキャッシュが効く）。
+    // The parent is resolved only once (the 2 hits have the same parent, so the cache works).
     let parent = server
         .mock("GET", "/drives/drive1/items/PARENT")
         .with_status(200)
@@ -1883,7 +1916,7 @@ fn search_resolves_parent_paths_by_id_and_caches_them() {
         &mut sink,
         None,
     )
-    .expect("検索は成功するべき");
+    .expect("the search should succeed");
 
     parent.assert();
     let paths: Vec<String> = sink
@@ -1897,18 +1930,21 @@ fn search_resolves_parent_paths_by_id_and_caches_them() {
             "https://testsite/testdrive/Work/Sub/a.txt".to_string(),
             "https://testsite/testdrive/Work/Sub/b.txt".to_string(),
         ],
-        "親 id から解決した item_path で結果パスを組むべき"
+        "the result path should be built with the item_path resolved from the parent id"
     );
 }
 
-/// **サーバーサイド検索の結果にも「場所」列が出る**（#1301 × #1303）。
+/// **The "Location" column also appears for the results of a server-side search** (#1301 ×
+/// #1303).
 ///
-/// 所在を決めるのは列挙する側という契約（`FileItem::relative_dir`）に従い、検索の実装が
-/// 起点からの相対を載せる。ここが抜けると、走査では出ていた列がサーバーサイド検索に
-/// 切り替わった瞬間に空欄になる——エラーにならないので気付きにくい。
+/// Following the contract that the enumerating side decides the location
+/// (`FileItem::relative_dir`), the search implementation puts in the path relative to the origin.
+/// If this is missing, the column that appeared with the traversal becomes blank the moment it
+/// switches to the server-side search — and since it raises no error, it is hard to notice.
 ///
-/// 起点直下（`None`）・1 段下・起点の外、の 3 通りを並べる。1 つだけだと「常に親の名前を
-/// 出す」実装でも緑になる。
+/// Three cases are lined up: directly under the origin (`None`), one level down, and outside the
+/// origin. With only one, an implementation that "always shows the parent's name" would also
+/// turn green.
 #[test]
 fn search_results_carry_their_location_relative_to_the_base() {
     let mut server = Server::new();
@@ -1951,7 +1987,7 @@ fn search_results_carry_their_location_relative_to_the_base() {
         &mut sink,
         None,
     )
-    .expect("検索は成功するべき");
+    .expect("the search should succeed");
 
     let rows: Vec<(String, Option<String>)> = sink
         .items
@@ -1966,25 +2002,28 @@ fn search_results_carry_their_location_relative_to_the_base() {
     assert_eq!(
         rows,
         vec![
-            // 起点直下は空欄。
+            // Directly under the origin is blank.
             ("direct.txt".to_string(), None),
-            // 起点から 2 段下。区切りはクラウドの `/`。
+            // Two levels down from the origin. The separator is the cloud's `/`.
             ("nested.txt".to_string(), Some("2024/Q1".to_string())),
-            // `Work` は `Workshop` の接頭辞。境界を見ずに切ると `shop` になる。
+            // `Work` is a prefix of `Workshop`. Cutting without looking at the boundary would give
+            // `shop`.
             ("outside.txt".to_string(), Some("Workshop".to_string())),
         ]
     );
 }
 
-/// **起点と応答の大小がずれても所在は相対化される**（#1301 のレビュー指摘）。
+/// **The location is made relative even if the letter case of the origin and the response
+/// differ** (pointed out in the review of #1301).
 ///
-/// 起点はアドレス入力や保存済みパス由来、所在はサービスの canonical 表記由来なので、同じ
-/// フォルダーでも大小が食い違う。SharePoint は `name_equivalence()` が `IgnoreCase` なので
-/// 同じ場所として扱わなければならない。
+/// The origin comes from address input or a saved path, and the location from the service's
+/// canonical spelling, so even for the same folder the letter case can differ. SharePoint's
+/// `name_equivalence()` is `IgnoreCase`, so it must be treated as the same place.
 ///
-/// 大小区別で比べていると、`work` 起点に対する `/Work/Sub` は「起点の外」と判定され、所在が
-/// `Sub` ではなく `Work/Sub`、直下なら空欄ではなく `Work` になる。**表示は応答側の表記**
-/// （`Sub`）で、比較用に畳んだキーを見せてはいけない。
+/// If compared case-sensitively, `/Work/Sub` against an origin of `work` would be judged to be
+/// "outside the origin", and the location would be `Work/Sub` instead of `Sub`, and for directly
+/// underneath `Work` instead of blank. **The display uses the response side's spelling** (`Sub`),
+/// and the key folded for comparison must not be shown.
 #[test]
 fn search_locations_ignore_case_differences_between_base_and_response() {
     let mut server = Server::new();
@@ -2018,14 +2057,14 @@ fn search_locations_ignore_case_differences_between_base_and_response() {
 
     let fs = create_test_fs(&server.url());
     let mut sink = crate::domain::file_system::VecSink::default();
-    // 起点は小文字。応答は canonical な `Work`。
+    // The origin is lowercase. The response has the canonical `Work`.
     fs.search(
         Path::new("testsite|testdrive|work"),
         &crate::domain::virtual_path::SearchQuery::new("txt"),
         &mut sink,
         None,
     )
-    .expect("検索は成功するべき");
+    .expect("the search should succeed");
 
     let rows: Vec<(String, Option<String>)> = sink
         .items
@@ -2046,16 +2085,19 @@ fn search_locations_ignore_case_differences_between_base_and_response() {
     );
 }
 
-/// **何ページ目で 401 を受けても refresh して継続する**（#1301 のレビュー指摘）。
+/// **No matter which page the 401 arrives on, it refreshes and continues** (pointed out in the
+/// review of #1301).
 ///
-/// 一度は「1 件も流していないときだけ再試行」というガードを入れていたが、過剰だった。
-/// 再試行は `next_link` が指す**そのページだけ**をやり直すので、既に流したページを取り直す
-/// ことはなく重複しない。ガードがあると、長い検索の途中でトークンが切れた瞬間に refresh
-/// されないまま失敗する。
+/// A guard "retry only when not a single item has been streamed yet" was once introduced, but it
+/// was excessive. The retry redoes **only the page that `next_link` points at**, so pages that
+/// were already streamed are not fetched again and there are no duplicates. With the guard, the
+/// search would fail without a refresh at the moment the token expires in the middle of a long
+/// search.
 ///
-/// **トークンでページを区別する**（同じ URL に 401 と 200 を積むと、どちらが使われたか
-/// mockito の内部順序に依存する）。2 ページ目は refresh 後のトークンでしか 200 にならないので、
-/// 結果が 2 件そろっていること自体が「refresh が効いた」証拠になる。
+/// **The pages are told apart by token** (if a 401 and a 200 were stacked on the same URL, which
+/// one is used would depend on the internal order of mockito). The second page returns 200 only
+/// with the token after the refresh, so the fact that both results are present is itself evidence
+/// that "the refresh took effect".
 #[test]
 fn search_refreshes_and_continues_when_a_later_page_is_unauthorized() {
     let mut server = Server::new();
@@ -2070,7 +2112,7 @@ fn search_refreshes_and_continues_when_a_later_page_is_unauthorized() {
         .with_status(200)
         .with_body(r#"{"value": [{"id": "drive1", "name": "testdrive"}]}"#)
         .create();
-    // 1 ページ目は初期トークンで通り、次ページへのリンクを返す。
+    // The first page passes with the initial token and returns a link to the next page.
     let _page1 = server
         .mock(
             "GET",
@@ -2086,14 +2128,14 @@ fn search_refreshes_and_continues_when_a_later_page_is_unauthorized() {
                ], "@odata.nextLink": "{base}/page2"}}"#
         ))
         .create();
-    // 2 ページ目は初期トークンだと 401。ここで打ち切ると a.txt しか出ない。
+    // The second page gives 401 with the initial token. If cut off here, only a.txt comes out.
     let _page2_stale = server
         .mock("GET", "/page2")
         .match_header("authorization", "Bearer initial_token")
         .with_status(401)
         .with_body(r#"{"error": {"code": "InvalidAuthenticationToken"}}"#)
         .create();
-    // refresh 後のトークンなら通る。
+    // It passes with the token after the refresh.
     let page2_fresh = server
         .mock("GET", "/page2")
         .match_header("authorization", "Bearer refreshed_token")
@@ -2122,25 +2164,28 @@ fn search_refreshes_and_continues_when_a_later_page_is_unauthorized() {
         &mut sink,
         None,
     )
-    .expect("2 ページ目の 401 は refresh して続けるべき");
+    .expect("a 401 on the second page should refresh and continue");
 
     page2_fresh.assert();
     let names: Vec<&str> = sink.items.iter().map(|i| i.name.as_str()).collect();
     assert_eq!(
         names,
         vec!["a.txt", "b.txt"],
-        "1 ページ目を重複させず、2 ページ目も取り切るべき"
+        "it should not duplicate the first page and should fetch the second page to the end"
     );
 }
 
-/// **親解決の一時障害を「結果の欠落」に変えない**（#1301 のレビュー指摘）。
+/// **A transient failure of parent resolution is not turned into a "missing result"** (pointed
+/// out in the review of #1301).
 ///
-/// SharePoint はヒットごとにこの GET が要るため、トークン失効・通信障害・429/5xx まで
-/// 「この項目だけ置き場所不明」に畳むと、**認証や API の障害が成功扱いの 0 件 / 部分結果に
-/// 化ける**。404（本当に消えた親）だけを skip し、それ以外は `Err` で上げる。
+/// On SharePoint this GET is needed for every hit, so if even token expiry, a communication
+/// failure and 429/5xx were folded into "only this item has an unknown location", **an
+/// authentication or API failure would turn into 0 items / partial results treated as success**.
+/// Only a 404 (a parent that is truly gone) is skipped, and everything else is raised as `Err`.
 ///
-/// 対照は下の [`search_drops_only_the_items_whose_parent_cannot_be_resolved`]（404 は落として続行）。
-/// 両方を並べないと「全部 Err」「全部 skip」のどちらに倒しても片方が緑になる。
+/// The counterpart is [`search_drops_only_the_items_whose_parent_cannot_be_resolved`] below (a
+/// 404 is dropped and the search continues). Unless both are lined up, one of them turns green
+/// whichever way it leans, "all Err" or "all skip".
 #[test]
 fn search_surfaces_transient_parent_resolution_failures() {
     for status in [401, 429, 503] {
@@ -2186,16 +2231,17 @@ fn search_surfaces_transient_parent_resolution_failures() {
 
         assert!(
             result.is_err(),
-            "HTTP {status} は障害として上げるべき（0 件成功に化けさせない）"
+            "HTTP {status} should be raised as a failure (not turned into a 0-item success)"
         );
         assert!(
             sink.items.is_empty(),
-            "HTTP {status}: 障害時に部分結果を出さない"
+            "HTTP {status}: no partial results should be produced on a failure"
         );
     }
 }
 
-/// 親を解決できない項目だけを落とし、検索全体は続ける。
+/// Only the items whose parent cannot be resolved are dropped, and the search as a whole
+/// continues.
 #[test]
 fn search_drops_only_the_items_whose_parent_cannot_be_resolved() {
     let mut server = Server::new();
@@ -2240,21 +2286,23 @@ fn search_drops_only_the_items_whose_parent_cannot_be_resolved() {
         &mut sink,
         None,
     )
-    .expect("解決できない項目があっても検索自体は成功するべき");
+    .expect("the search itself should succeed even if there are unresolvable items");
 
     let names: Vec<&str> = sink.items.iter().map(|i| i.name.as_str()).collect();
     assert_eq!(names, vec!["ok.txt"]);
 }
 
-/// FS 境界のアイテムパスは **`/` 連結表記**（#1794）。
+/// The item path at the FS boundary is **the `/`-joined notation** (#1794).
 ///
-/// ドメイン側は「セグメント列が正」だが、Graph の API パス
-/// （`/drives/{id}/root:/{item_path}:`）は `/` 区切りでセグメント列を受け取る口が無い。
-/// そのため境界の 1 対（`join_sharepoint_item_path` / `split_sharepoint_item_path`）で
-/// ここだけ均す——**均すのがここだけであること**を、実際の消費側 2 つで固定する。
+/// On the domain side "the list of segments is the source of truth", but Graph's API path
+/// (`/drives/{id}/root:/{item_path}:`) has no slot that accepts a list of segments, only
+/// `/`-separated text. So the pair at the boundary (`join_sharepoint_item_path` /
+/// `split_sharepoint_item_path`) flattens it only here — **that this is the only place it is
+/// flattened** is pinned with the 2 actual consumers.
 ///
-/// `parse_drive_path` が Graph へ渡す値を作り、`build_result_path` が Graph の応答から
-/// 子のパスを組む。両者が同じ URL へ戻らないと、一覧した項目が親と別の場所を指す。
+/// `parse_drive_path` builds the value passed to Graph, and `build_result_path` builds the path
+/// of a child from a Graph response. Unless the two return to the same URL, a listed item points
+/// at a different place from its parent.
 #[test]
 fn the_fs_boundary_joins_item_segments_with_slashes_and_round_trips() {
     let stored = "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Dir/Q1.xlsx";
@@ -2264,10 +2312,11 @@ fn the_fs_boundary_joins_item_segments_with_slashes_and_round_trips() {
     assert_eq!(library, "Shared Documents");
     assert_eq!(
         item_path, "Dir/Q1.xlsx",
-        "Graph へ渡す item_path は `/` 連結でデコード済みであること"
+        "the item_path passed to Graph should be `/`-joined and already decoded"
     );
 
-    // `build_result_path` と同じ組み立て（Ctx を作らずに同じ 2 関数を通す）。
+    // The same construction as `build_result_path` (the same 2 functions are used without
+    // building a Ctx).
     assert_eq!(
         VirtualPath::build_sharepoint_url(
             &site_url,
@@ -2275,6 +2324,6 @@ fn the_fs_boundary_joins_item_segments_with_slashes_and_round_trips() {
             &VirtualPath::split_sharepoint_item_path(&item_path),
         ),
         stored,
-        "境界で均した値を書き戻すと元の URL へ戻ること"
+        "writing back the value flattened at the boundary should return to the original URL"
     );
 }

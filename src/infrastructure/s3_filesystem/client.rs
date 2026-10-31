@@ -1,25 +1,27 @@
-//! reqwest 上の薄い S3 クライアント（#407）。
+//! A thin S3 client on top of reqwest (#407).
 //!
-//! エンドポイント（ホスト・ポート・TLS・アドレス指定形式）と資格情報を保持し、各 API を
-//! [`sigv4`](super::sigv4) で署名して送る。**リクエストごとに署名する**ため、OAuth クラウドの
-//! ように「1 操作 1 トークン」を持ち回る構造にはならない。
+//! It holds the endpoint (host, port, TLS, addressing style) and the credentials, and signs each
+//! API call with [`sigv4`](super::sigv4) before sending it. Because it **signs every request**, it
+//! does not take the shape of the OAuth clouds, which carry "one token per operation".
 //!
-//! # アドレス指定形式（path-style / virtual-hosted-style）
+//! # Addressing style (path-style / virtual-hosted-style)
 //!
-//! S3 はバケットを **URL パスの先頭**（`https://host/bucket/key`＝path-style）にも
-//! **ホスト名の接頭辞**（`https://bucket.host/key`＝virtual-hosted-style）にも置ける。
-//! AWS は virtual-hosted を推奨し、MinIO のような自ホスト実装や `localhost` は
-//! path-style でしか動かないことが多い。**どちらを選んだかは署名にも効く**
-//! （正規 URI と `host` ヘッダーの両方が変わる）ため、接続ごとに固定して扱う。
+//! S3 can put the bucket either at **the start of the URL path** (`https://host/bucket/key` =
+//! path-style) or as **a prefix of the host name** (`https://bucket.host/key` =
+//! virtual-hosted-style). AWS recommends virtual-hosted, while self-hosted implementations such as
+//! MinIO and `localhost` often work only with path-style. **Which one is chosen also affects the
+//! signature** (both the canonical URI and the `host` header change), so it is fixed per
+//! connection.
 //!
-//! 既定は [`S3Endpoint::default_path_style`]（AWS のホストなら virtual-hosted、それ以外は
-//! path-style）で、接続ダイアログから上書きできる。
+//! The default is [`S3Endpoint::default_path_style`] (virtual-hosted for an AWS host, path-style
+//! otherwise), and the connection dialog can override it.
 //!
-//! # ペイロードのハッシュ
+//! # Payload hash
 //!
-//! S3 は `x-amz-content-sha256` を必須とする。本クライアントは**本文を持つ要求では必ず
-//! 実ハッシュを付ける**（ストリーミングでも、パート単位でバッファしてから送るため計算できる）。
-//! [`UNSIGNED_PAYLOAD`](super::sigv4::UNSIGNED_PAYLOAD) は使わない。
+//! S3 requires `x-amz-content-sha256`. This client **always attaches the real hash to a request
+//! that has a body** (even when streaming, the hash can be computed because the data is buffered
+//! part by part before it is sent). [`UNSIGNED_PAYLOAD`](super::sigv4::UNSIGNED_PAYLOAD) is not
+//! used.
 
 use crate::domain::error::AppError;
 use crate::infrastructure::http_client;
@@ -32,61 +34,63 @@ use reqwest::{Method, RequestBuilder, StatusCode};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// S3 の署名サービス名。
+/// The signing service name of S3.
 const SERVICE: &str = "s3";
 
-/// `s3://`（HTTPS）の既定ポート。
+/// The default port of `s3://` (HTTPS).
 pub const S3_DEFAULT_PORT_HTTPS: u16 = 443;
-/// `s3http://`（平文 HTTP）の既定ポート。
+/// The default port of `s3http://` (plain HTTP).
 pub const S3_DEFAULT_PORT_HTTP: u16 = 80;
 
-/// 接続確立のタイムアウト。
+/// The timeout for establishing a connection.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
-/// 無通信（応答待ち）のタイムアウト。転送全体の上限ではない（大きなファイルを打ち切らない）。
+/// The timeout for silence (waiting for a response). It is not an upper bound on the whole
+/// transfer (a large file is not cut off).
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// `ListObjectsV2` の 1 ページあたり最大件数（S3 の上限）。
+/// The maximum number of entries per page of `ListObjectsV2` (S3's limit).
 const MAX_KEYS_PER_PAGE: u32 = 1000;
 
-/// `ListBuckets` の 1 ページあたり最大件数。仕様上の上限は 10,000 だが、AWS のドキュメントの
-/// 例と同じ 1,000 にして 1 応答を小さく保つ（続きは継続トークンで取る）。
+/// The maximum number of entries per page of `ListBuckets`. The limit in the specification is
+/// 10,000, but it is set to 1,000 like the example in the AWS documentation to keep one response
+/// small (the rest is fetched with the continuation token).
 const MAX_BUCKETS_PER_PAGE: u32 = 1000;
 
-/// virtual-hosted-style で扱えない予約キー（AWS の
-/// [Naming Amazon S3 objects](https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-keys.html)）。
+/// The reserved key that virtual-hosted-style cannot handle (AWS's
+/// [Naming Amazon S3 objects](https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-keys.html)).
 const SOAP_RESERVED_KEY: &str = "soap";
 
-/// 単一の `CopyObject` で扱えるオブジェクトサイズの上限（S3 の仕様）。
-/// これを超えると `InvalidRequest`（"The specified copy source is larger than the maximum
-/// allowable size"）になるため、マルチパートコピー（`UploadPartCopy`）へ切り替える。
+/// The upper limit of the object size that a single `CopyObject` can handle (S3's specification).
+/// Beyond it the result is `InvalidRequest` ("The specified copy source is larger than the maximum
+/// allowable size"), so it switches to a multipart copy (`UploadPartCopy`).
 pub const MAX_SINGLE_COPY_SIZE: u64 = 5 * 1024 * 1024 * 1024;
 
-/// マルチパートコピーの既定パートサイズ。データはサーバー内で動くので大きめに取り、
-/// 往復回数を抑える。
+/// The default part size of a multipart copy. The data moves inside the server, so it is taken
+/// large to keep the number of round trips down.
 const COPY_PART_SIZE: u64 = 1024 * 1024 * 1024;
 
-/// S3 のマルチパート最大パート数。
+/// The maximum number of parts of an S3 multipart upload.
 const MAX_PARTS: u64 = 10_000;
 
-/// S3 エンドポイント（接続の identity のうち非秘匿部）。
+/// An S3 endpoint (the non-secret part of a connection's identity).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct S3Endpoint {
     pub host: String,
     pub port: u16,
-    /// 真なら HTTPS（`s3://`）、偽なら平文 HTTP（`s3http://`）。
+    /// True for HTTPS (`s3://`), false for plain HTTP (`s3http://`).
     pub secure: bool,
-    /// 真なら path-style（`https://host/bucket/key`）、偽なら virtual-hosted-style
-    /// （`https://bucket.host/key`）。
+    /// True for path-style (`https://host/bucket/key`), false for virtual-hosted-style
+    /// (`https://bucket.host/key`).
     pub path_style: bool,
 }
 
 impl S3Endpoint {
-    /// ホスト名から既定のアドレス指定形式を決める。
+    /// Decides the default addressing style from the host name.
     ///
-    /// AWS（`*.amazonaws.com`）は virtual-hosted を推奨しており path-style は縮退させて
-    /// いく方針のため既定を virtual-hosted に、それ以外（MinIO・社内ゲートウェイ・
-    /// `localhost`）は path-style にする。**IP アドレス直指定は常に path-style**
-    /// （`192.0.2.1` の前にバケット名を付けたホスト名は名前解決できない）。
+    /// AWS (`*.amazonaws.com`) recommends virtual-hosted and the policy is to phase path-style out,
+    /// so the default is virtual-hosted; everything else (MinIO, in-house gateways, `localhost`)
+    /// gets path-style. **A bare IP address is always path-style** (a host name made by putting a
+    /// bucket name in front of `192.0.2.1` cannot be resolved).
     pub fn default_path_style(host: &str) -> bool {
         if host.parse::<std::net::IpAddr>().is_ok() {
             return true;
@@ -95,7 +99,7 @@ impl S3Endpoint {
             && !host.to_ascii_lowercase().ends_with(".amazonaws.com")
     }
 
-    /// このエンドポイントの既定ポート。
+    /// The default port of this endpoint.
     pub fn default_port(secure: bool) -> u16 {
         if secure {
             S3_DEFAULT_PORT_HTTPS
@@ -108,37 +112,40 @@ impl S3Endpoint {
         if self.secure { "https" } else { "http" }
     }
 
-    /// 無効化エラー（#1593）に載せる `s3://host:port` 形式の表記。アクセスキー ID は
-    /// 含めない（資格情報の断片をメッセージやログへ出さないため）。
+    /// The `s3://host:port` form carried in the retirement error (#1593). It does not include the
+    /// access key ID (so that no fragment of the credentials goes into a message or a log).
     pub(crate) fn endpoint_url(&self) -> String {
         let scheme = if self.secure { "s3" } else { "s3http" };
         format!("{scheme}://{}:{}", self.host, self.port)
     }
 
-    /// **この 1 リクエストで** path-style を使うか。
+    /// Whether to use path-style **for this one request**.
     ///
-    /// エンドポイントの既定（[`Self::path_style`]）が真ならいつも path-style。偽
-    /// （virtual-hosted）でも、**バケット名が virtual-hosted に適さないなら落とす**:
+    /// If the endpoint's default ([`Self::path_style`]) is true, it is always path-style. Even when
+    /// it is false (virtual-hosted), **it falls back to path-style if the bucket name is unsuitable
+    /// for virtual-hosted**:
     ///
-    /// - **ドットを含む**（`logs.example.com`）— AWS の wildcard 証明書
-    ///   `*.s3.amazonaws.com` はドットを跨がないため、`logs.example.com.s3.amazonaws.com`
-    ///   は TLS 検証に通らない。AWS 自身が「ドット入りバケットに virtual-hosted-style を
-    ///   HTTPS で使うことはできない」と案内している。落とさないと、**一覧には出るのに
-    ///   開けないバケット**ができる。
-    /// - **DNS 名にできない**（大文字・アンダースコア・3 文字未満・63 文字超）— 旧 `us-east-1`
-    ///   で作られたレガシーバケットに存在しうる。
+    /// - **It contains a dot** (`logs.example.com`) — AWS's wildcard certificate
+    ///   `*.s3.amazonaws.com` does not span dots, so `logs.example.com.s3.amazonaws.com` fails TLS
+    ///   verification. AWS itself states that "virtual-hosted-style cannot be used over HTTPS with
+    ///   a bucket that contains dots". Without the fallback, there would be **buckets that appear
+    ///   in the listing but cannot be opened**.
+    /// - **It cannot be a DNS name** (uppercase letters, underscores, fewer than 3 characters, more
+    ///   than 63 characters) — such names can exist in legacy buckets created in the old
+    ///   `us-east-1`.
     ///
-    /// さらに **キーが `soap` ちょうどのときも落とす**。AWS の
-    /// [Naming Amazon S3 objects] に次の注記がある:
+    /// In addition, **it also falls back when the key is exactly `soap`**. AWS's
+    /// [Naming Amazon S3 objects] has the following note:
     ///
     /// > Object key names with the value `"soap"` aren't supported for virtual-hosted-style
     /// > requests. For object key name values where `"soap"` is used, a path-style URL must be
     /// > used instead.
     ///
-    /// SOAP API 自体の EOL とは無関係で、**REST リクエストのキー値に対するサービス側の
-    /// アドレス指定制約**（virtual-hosted では `GET /soap` が旧 SOAP エンドポイントと衝突する）。
-    /// 判定はキー全体の一致にする——注記の主文が "with the value" と言っており、
-    /// 部分一致まで広げると不必要に path-style へ倒すため。
+    /// It is unrelated to the EOL of the SOAP API itself; it is **an addressing constraint on the
+    /// service side for the key value of a REST request** (with virtual-hosted, `GET /soap`
+    /// collides with the old SOAP endpoint). The check is a match of the whole key — the main
+    /// sentence of the note says "with the value", and widening it to a partial match would
+    /// needlessly fall back to path-style.
     ///
     /// [Naming Amazon S3 objects]: https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-keys.html
     fn use_path_style(&self, bucket: Option<&str>, key: &str) -> bool {
@@ -149,23 +156,23 @@ impl S3Endpoint {
             return true;
         }
         match bucket {
-            // バケットが絡まない要求（`ListBuckets`）はどちらでも同じ形になる。
+            // A request that involves no bucket (`ListBuckets`) takes the same form either way.
             None => false,
             Some(bucket) => !is_virtual_hosted_compatible(bucket),
         }
     }
 
-    /// `host` ヘッダー（＝署名対象）に載せる authority。
+    /// The authority to put in the `host` header (i.e. the signed one).
     ///
-    /// **既定ポートのときは `:port` を書かない。** reqwest（url クレート）が URL を正規化する
-    /// 際に既定ポートを落とすため、ここで付けると署名した `host` と実際に送られる `Host` が
-    /// 食い違い、`SignatureDoesNotMatch` になる。
-    /// `key` も受けるのは、アドレス指定形式の判定にキーが効く場合があるため
-    /// （[`Self::use_path_style`] の `soap`）。`host` とパスは同じ判定から導かないと
-    /// 食い違って `SignatureDoesNotMatch` になる。
+    /// **It does not write `:port` for the default port.** reqwest (the url crate) drops the
+    /// default port when it normalizes the URL, so adding it here makes the signed `host` differ
+    /// from the `Host` actually sent, giving `SignatureDoesNotMatch`.
+    /// It also takes `key` because the key can affect the choice of addressing style (the `soap` of
+    /// [`Self::use_path_style`]). The `host` and the path must be derived from the same decision,
+    /// or they disagree and give `SignatureDoesNotMatch`.
     pub fn authority(&self, bucket: Option<&str>, key: &str) -> String {
         let host = match bucket {
-            // virtual-hosted-style ではバケット名がホストの接頭辞になる。
+            // With virtual-hosted-style, the bucket name becomes a prefix of the host.
             Some(bucket) if !self.use_path_style(Some(bucket), key) => {
                 format!("{}.{}", bucket, self.host)
             }
@@ -178,9 +185,9 @@ impl S3Endpoint {
         }
     }
 
-    /// 署名対象の正規 URI に使うパス（**未エンコード**）。
+    /// The path used in the canonical URI to be signed (**unencoded**).
     ///
-    /// path-style は `/バケット/キー`、virtual-hosted-style は `/キー`。
+    /// path-style is `/bucket/key`, virtual-hosted-style is `/key`.
     fn request_path(&self, bucket: Option<&str>, key: &str) -> String {
         match bucket {
             Some(bucket) if self.use_path_style(Some(bucket), key) => {
@@ -202,23 +209,25 @@ impl S3Endpoint {
     }
 }
 
-/// 署名して送る 1 リクエストの記述。
+/// The description of one request to sign and send.
 struct S3Request<'a> {
     method: Method,
-    /// 対象バケット。`None` はサービス全体（`ListBuckets`）。
+    /// The target bucket. `None` means the whole service (`ListBuckets`).
     bucket: Option<&'a str>,
-    /// バケット内のキー（**未エンコード**）。バケット自体が対象なら空文字列。
+    /// The key inside the bucket (**unencoded**). An empty string when the bucket itself is the
+    /// target.
     key: &'a str,
-    /// クエリパラメーター（未エンコード）。値の無いフラグは空文字列。
+    /// Query parameters (unencoded). A flag without a value is an empty string.
     query: Vec<(String, String)>,
-    /// 追加ヘッダー（`host` / `x-amz-date` / `x-amz-content-sha256` は自動で付く）。
+    /// Additional headers (`host` / `x-amz-date` / `x-amz-content-sha256` are attached
+    /// automatically).
     headers: Vec<(String, String)>,
-    /// ペイロードのハッシュ（16 進小文字）。
+    /// The hash of the payload (lowercase hexadecimal).
     payload_hash: String,
 }
 
 impl<'a> S3Request<'a> {
-    /// 本文を持たない要求（GET / HEAD / DELETE）。
+    /// A request without a body (GET / HEAD / DELETE).
     fn empty(method: Method, bucket: Option<&'a str>, key: &'a str) -> Self {
         Self {
             method,
@@ -246,30 +255,31 @@ impl<'a> S3Request<'a> {
     }
 }
 
-/// `HeadObject` / 一覧から得たオブジェクトのメタデータ。
+/// The metadata of an object obtained from `HeadObject` / a listing.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ObjectMeta {
     pub size: u64,
     pub last_modified: Option<SystemTime>,
 }
 
-/// S3 / S3 互換エンドポイントのクライアント。
+/// The client of an S3 / S3-compatible endpoint.
 pub struct S3Client {
     http: reqwest::Client,
     endpoint: S3Endpoint,
     credentials: SigningCredentials,
-    /// この接続は無効化済みか（切断・削除。#1593）。一度立てたら戻らない。
+    /// Whether this connection has been retired (disconnected or deleted; #1593). Once set, it
+    /// never goes back.
     retired: AtomicBool,
 }
 
 impl S3Client {
-    /// エンドポイントと資格情報からクライアントを作る。
+    /// Creates a client from the endpoint and the credentials.
     pub fn new(endpoint: S3Endpoint, credentials: SigningCredentials) -> Result<Self, AppError> {
         let http = http_client::builder()
             .connect_timeout(CONNECT_TIMEOUT)
             .read_timeout(READ_TIMEOUT)
-            // S3 のリダイレクト（`PermanentRedirect`）は「エンドポイントが違う」という
-            // 設定ミスの通知なので、黙って追わずエラーとして見せる。
+            // An S3 redirect (`PermanentRedirect`) is a notice of the misconfiguration "the endpoint
+            // is wrong", so it is shown as an error instead of being followed silently.
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| {
@@ -285,12 +295,12 @@ impl S3Client {
         })
     }
 
-    /// **この接続を恒久的に無効化する**（切断・削除。#1593）。
+    /// **Retires this connection permanently** (disconnect or delete; #1593).
     ///
-    /// 以後 [`build`](Self::build) が [`AppError::FileSystemRetired`] を返すため、この
-    /// クライアント経由の要求は署名も送信もされない。S3 は接続プールを持たない代わりに
-    /// **アクセスキーをクライアントが保持している**ので、ホルダーのキャッシュから外すだけでは、
-    /// タブや実行中ジョブが掴んだままの `Arc` で操作を続けられてしまう。
+    /// From then on [`build`](Self::build) returns [`AppError::FileSystemRetired`], so a request
+    /// through this client is neither signed nor sent. S3 has no connection pool, but in exchange
+    /// **the client holds the access key**, so merely removing it from the holder's cache would let
+    /// a tab or a running job keep operating through the `Arc` it still holds.
     pub fn retire(&self) {
         self.retired.store(true, Ordering::Release);
     }
@@ -299,25 +309,28 @@ impl S3Client {
         &self.endpoint
     }
 
-    /// アクセスキー ID（非秘匿の識別子。#2714。`endpoint_profile` の identity に含まれる）。
+    /// The access key ID (a non-secret identifier; #2714. It is included in the identity of
+    /// `endpoint_profile`).
     pub fn access_key_id(&self) -> &str {
         &self.credentials.access_key_id
     }
 
-    /// 現在時刻の `x-amz-date`（`YYYYMMDDTHHMMSSZ`）。
+    /// The `x-amz-date` of the current time (`YYYYMMDDTHHMMSSZ`).
     fn amz_date() -> String {
         chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string()
     }
 
-    /// リクエストを署名して [`RequestBuilder`] を組み立てる（送信はしない）。
-    /// **無効化済みなら組み立てを拒否する**。
+    /// Signs the request and assembles a [`RequestBuilder`] (it does not send it).
+    /// **It refuses to assemble if the connection has been retired.**
     ///
-    /// ストリーミング `GET` は本体を送らずビルダーだけ要るため、送信と分けてある。
+    /// It is separate from sending because a streaming `GET` needs only the builder, not a sent
+    /// body.
     ///
-    /// 戻り値を `Result` にしているのは、無効化の検査を**構造で強制する**ため（#1593）。
-    /// このクライアントの要求は（ストリーミングを含めて）すべてここで署名されるので、
-    /// ここが `Result` である限り、新しい操作を足しても検査を書き忘れるとコンパイルが通らない。
-    /// 操作ごとにガードを置く形だと、入口を足すたびに漏れが再発する（#1274 と同型）。
+    /// The return value is a `Result` in order to **enforce the retirement check by structure**
+    /// (#1593). Every request of this client (streaming included) is signed here, so as long as
+    /// this returns a `Result`, a new operation that forgets to write the check does not compile.
+    /// With a guard placed per operation, a leak would recur every time an entry point is added
+    /// (the same type as #1274).
     fn build(&self, request: &S3Request<'_>) -> Result<RequestBuilder, AppError> {
         if self.retired.load(Ordering::Acquire) {
             return Err(AppError::FileSystemRetired(self.endpoint.endpoint_url()));
@@ -326,7 +339,7 @@ impl S3Client {
         let path = self.endpoint.request_path(request.bucket, request.key);
         let amz_date = Self::amz_date();
 
-        // 署名対象ヘッダー。`host` は URL から reqwest が組み立てるものと一致させる。
+        // The headers to sign. `host` is made to match the one reqwest builds from the URL.
         let mut headers = vec![
             ("host".to_string(), authority.clone()),
             ("x-amz-date".to_string(), amz_date.clone()),
@@ -346,7 +359,8 @@ impl S3Client {
         };
         let signed = sigv4::sign(&signable, &self.credentials, SERVICE, &amz_date);
 
-        // URL は正規 URI と同じエンコード規則で組み立てる（署名と実際の要求を一致させる）。
+        // The URL is built with the same encoding rules as the canonical URI (so that the signature
+        // and the actual request match).
         let mut url = format!(
             "{}://{}{}",
             self.endpoint.scheme(),
@@ -360,7 +374,7 @@ impl S3Client {
 
         let mut builder = self.http.request(request.method.clone(), url);
         for (name, value) in &headers {
-            // `host` は reqwest が URL から設定する（明示すると重複しうる）。
+            // reqwest sets `host` from the URL (setting it explicitly could duplicate it).
             if name != "host" {
                 builder = builder.header(name, value);
             }
@@ -368,7 +382,7 @@ impl S3Client {
         Ok(builder.header(reqwest::header::AUTHORIZATION, signed.authorization))
     }
 
-    /// リクエストを送り、成功なら本文を文字列で返す。
+    /// Sends the request and, on success, returns the body as a string.
     async fn send_for_body(
         &self,
         request: S3Request<'_>,
@@ -388,22 +402,24 @@ impl S3Client {
         }
     }
 
-    /// リクエストを送り、成功／失敗だけを返す（本文は捨てる）。
+    /// Sends the request and returns only success / failure (the body is discarded).
     async fn send_for_status(&self, request: S3Request<'_>, context: &str) -> Result<(), AppError> {
         self.send_for_body(request, context).await.map(|_| ())
     }
 
-    // ─── バケット ────────────────────────────────────────────────────
+    // ─── Buckets ─────────────────────────────────────────────────────
 
-    /// アカウントのバケット一覧（`s3://…/` ＝ ルートの中身）。**全ページを取る。**
+    /// The list of the account's buckets (`s3://…/` = the contents of the root). **Fetches all the
+    /// pages.**
     ///
-    /// AWS のドキュメントは「paginated `ListBuckets` だけを使うことを強く推奨」し、
-    /// **general purpose bucket quota が 10,000 を超えるアカウントでは unpaginated な
-    /// 要求をすべて拒否する**と明記している。ページングを付けないと、そうしたアカウントでは
-    /// ルート一覧も接続時の資格情報検証も必ず失敗する。
+    /// The AWS documentation "strongly recommends using only the paginated `ListBuckets`" and
+    /// states that **an account whose general purpose bucket quota exceeds 10,000 has every
+    /// unpaginated request rejected**. Without paging, both the root listing and the credentials
+    /// verification at connection time always fail for such an account.
     ///
-    /// 応答の継続トークンは **`<ContinuationToken>`**（`ListObjectsV2` の
-    /// `<NextContinuationToken>` とは要素名が違う。取り違えると 1 ページ目で打ち切る）。
+    /// The continuation token of the response is **`<ContinuationToken>`** (the element name
+    /// differs from `<NextContinuationToken>` of `ListObjectsV2`; mixing them up cuts the listing
+    /// off at the first page).
     pub async fn list_buckets(&self) -> Result<Vec<xml::BucketEntry>, AppError> {
         let mut all: Vec<xml::BucketEntry> = Vec::new();
         let mut token: Option<String> = None;
@@ -424,7 +440,7 @@ impl S3Client {
         Ok(all)
     }
 
-    /// バケットの存在確認。
+    /// Checks that the bucket exists.
     pub async fn head_bucket(&self, bucket: &str) -> Result<(), AppError> {
         self.send_for_status(
             S3Request::empty(Method::HEAD, Some(bucket), ""),
@@ -433,12 +449,13 @@ impl S3Client {
         .await
     }
 
-    // ─── 一覧 ────────────────────────────────────────────────────────
+    // ─── Listing ─────────────────────────────────────────────────────
 
-    /// `ListObjectsV2` を 1 ページ取得する。
+    /// Fetches one page of `ListObjectsV2`.
     ///
-    /// `delimiter` に `/` を渡すと、`prefix` 直下だけが返る（`CommonPrefixes` ＝ サブフォルダー）。
-    /// `None` を渡すと**配下を再帰的に**列挙する（フォルダー削除・サイズ集計で使う）。
+    /// When `/` is passed as `delimiter`, only what is directly under `prefix` is returned
+    /// (`CommonPrefixes` = subfolders). When `None` is passed, **everything below is enumerated
+    /// recursively** (used for folder deletion and size aggregation).
     pub async fn list_objects_v2(
         &self,
         bucket: &str,
@@ -465,9 +482,9 @@ impl S3Client {
         xml::parse_list_objects_v2(&body)
     }
 
-    // ─── オブジェクト ────────────────────────────────────────────────
+    // ─── Objects ─────────────────────────────────────────────────────
 
-    /// `HeadObject`。存在しなければ [`AppError::PathNotFound`]。
+    /// `HeadObject`. [`AppError::PathNotFound`] if it does not exist.
     pub async fn head_object(&self, bucket: &str, key: &str) -> Result<ObjectMeta, AppError> {
         let context = format!("HEAD /{bucket}/{key}");
         let request = S3Request::empty(Method::HEAD, Some(bucket), key);
@@ -478,7 +495,7 @@ impl S3Client {
             .map_err(|e| map_reqwest_error(e, &context))?;
         let status = response.status();
         if !status.is_success() {
-            // HEAD は本文を返さないのでステータスだけで判断される。
+            // HEAD returns no body, so the decision rests on the status alone.
             return Err(map_error_response(status, "", &context));
         }
         Ok(ObjectMeta {
@@ -487,15 +504,16 @@ impl S3Client {
         })
     }
 
-    /// `GetObject` のリクエストビルダー（ストリーミング用。送信はしない）。
+    /// The request builder of `GetObject` (for streaming; it does not send).
     pub fn get_object_request(&self, bucket: &str, key: &str) -> Result<RequestBuilder, AppError> {
         self.build(&S3Request::empty(Method::GET, Some(bucket), key))
     }
 
-    /// `PutObject`。本文を丸ごと受け取り、実ハッシュを付けて送る。
+    /// `PutObject`. Takes the whole body and sends it with the real hash attached.
     ///
-    /// 0 バイトでも `Content-Length: 0` が付く（`reqwest` は長さ 0 のボディに長さヘッダーを
-    /// 付けないため #1077 で 411 を踏んだ経緯があり、S3 でも同じ轍を踏まないよう明示する）。
+    /// Even for 0 bytes, `Content-Length: 0` is attached (`reqwest` does not attach a length header
+    /// to a zero-length body, which led to a 411 in #1077; it is made explicit so that S3 does not
+    /// repeat the same mistake).
     pub async fn put_object(&self, bucket: &str, key: &str, body: Vec<u8>) -> Result<(), AppError> {
         let context = format!("PUT /{bucket}/{key}");
         let request = S3Request::empty(Method::PUT, Some(bucket), key).payload(&body);
@@ -515,13 +533,16 @@ impl S3Client {
         }
     }
 
-    /// 空の `PutObject` を**既存なら作らない**条件付きで送る（`If-None-Match: *`、#2627）。
+    /// Sends an empty `PutObject` on the condition that **it is not created if it already exists**
+    /// (`If-None-Match: *`, #2627).
     ///
-    /// 同名のキーがあれば 412（`PreconditionFailed`）で中身は変わらない。同時の条件付き書き込みと
-    /// 衝突したときの 409 は、本文の `Code` が `ConditionalRequestConflict` のときだけ「先に作られた」
-    /// ので `AlreadyExists`（他の 409 は通常のエラー写像へ）。
-    /// `If-None-Match` は署名対象に含めない（`build()` の後に足す。SigV4 は `x-amz-*` 以外の
-    /// 未署名ヘッダーを許す）。転送の `put_object` は上書きが目的なので別メソッドにしてある。
+    /// If a key of the same name exists, the result is 412 (`PreconditionFailed`) and the contents
+    /// do not change. A 409 from a collision with a simultaneous conditional write means "it was
+    /// created first" only when the `Code` of the body is `ConditionalRequestConflict`, so only
+    /// then it is `AlreadyExists` (other 409s go to the normal error mapping).
+    /// `If-None-Match` is not included in what is signed (it is added after `build()`; SigV4 allows
+    /// unsigned headers other than `x-amz-*`). The transfer's `put_object` aims to overwrite, so
+    /// this is a separate method.
     pub async fn put_object_if_absent(&self, bucket: &str, key: &str) -> Result<(), AppError> {
         let context = format!("PUT /{bucket}/{key}");
         let body: Vec<u8> = Vec::new();
@@ -541,8 +562,8 @@ impl S3Client {
             Err(AppError::AlreadyExists(format!("{bucket}/{key}")))
         } else {
             let text = response.text().await.unwrap_or_default();
-            // 409 は `ConditionalRequestConflict` のときだけ「先に作られた」。他の 409
-            // （`OperationAborted` 等）を既存扱いにすると本当の失敗を隠す。
+            // A 409 means "it was created first" only for `ConditionalRequestConflict`. Treating
+            // other 409s (`OperationAborted` etc.) as existing would hide a real failure.
             let is_conflict = status == reqwest::StatusCode::CONFLICT
                 && xml::parse_error(&text).is_some_and(|e| e.code == "ConditionalRequestConflict");
             if is_conflict {
@@ -553,7 +574,7 @@ impl S3Client {
         }
     }
 
-    /// `DeleteObject`。**存在しないキーでも成功する**（S3 の仕様）。
+    /// `DeleteObject`. **It succeeds even for a key that does not exist** (S3's specification).
     pub async fn delete_object(&self, bucket: &str, key: &str) -> Result<(), AppError> {
         self.send_for_status(
             S3Request::empty(Method::DELETE, Some(bucket), key),
@@ -562,11 +583,12 @@ impl S3Client {
         .await
     }
 
-    /// `CopyObject`（サーバーサイドコピー）。単一要求で扱えるのは 5 GiB まで。
+    /// `CopyObject` (a server-side copy). A single request can handle up to 5 GiB.
     ///
-    /// **`200 OK` を受けても本文を検査する。** S3 は長時間のコピーで接続を保つために
-    /// 先にヘッダーを返し、後から本文へエラーを書くことがある。ステータスだけを見ると
-    /// 失敗を成功と読み、上書き経路（既存を消してから改名）で実体を失う。
+    /// **It inspects the body even after receiving `200 OK`.** To keep the connection alive during
+    /// a long copy, S3 may return the headers first and write an error into the body later. Looking
+    /// only at the status reads a failure as a success, and the overwrite route (delete the
+    /// existing one, then rename) loses the object.
     pub async fn copy_object(
         &self,
         src_bucket: &str,
@@ -586,11 +608,12 @@ impl S3Client {
         }
     }
 
-    /// サイズに応じて `CopyObject` とマルチパートコピーを選ぶ。
+    /// Chooses between `CopyObject` and a multipart copy according to the size.
     ///
-    /// 5 GiB を超えるオブジェクトは単一の `CopyObject` では扱えない（S3 の仕様）。
-    /// 上限を超えたら `UploadPartCopy` の連なりへ切り替える——ダウンロード＋アップロードへ
-    /// 落とすのではなく**サーバー内で完結させる**（数十 GiB の往復を避けるため）。
+    /// An object over 5 GiB cannot be handled by a single `CopyObject` (S3's specification). When
+    /// the limit is exceeded, it switches to a series of `UploadPartCopy` — instead of falling back
+    /// to download + upload, it **completes inside the server** (to avoid a round trip of tens of
+    /// GiB).
     pub async fn copy_object_sized(
         &self,
         src_bucket: &str,
@@ -608,9 +631,10 @@ impl S3Client {
         }
     }
 
-    /// `UploadPartCopy` による大容量オブジェクトのサーバーサイドコピー。
+    /// A server-side copy of a large object with `UploadPartCopy`.
     ///
-    /// 失敗したら中断要求を出して破片（未完了のマルチパート）を残さない。
+    /// On failure it issues an abort request so that no fragment (an incomplete multipart upload)
+    /// is left.
     async fn copy_object_multipart(
         &self,
         src_bucket: &str,
@@ -626,7 +650,7 @@ impl S3Client {
         let mut offset = 0u64;
         let mut number = 1u32;
         while offset < size {
-            // 範囲は両端を含むので終端は -1。
+            // The range includes both ends, so the end is -1.
             let end = (offset + part_size).min(size) - 1;
             match self
                 .upload_part_copy(
@@ -666,9 +690,9 @@ impl S3Client {
         }
     }
 
-    // ─── マルチパートアップロード ────────────────────────────────────
+    // ─── Multipart upload ────────────────────────────────────────────
 
-    /// `CreateMultipartUpload`。返り値は `UploadId`。
+    /// `CreateMultipartUpload`. The return value is the `UploadId`.
     pub async fn create_multipart_upload(
         &self,
         bucket: &str,
@@ -683,7 +707,7 @@ impl S3Client {
         xml::parse_upload_id(&body)
     }
 
-    /// `UploadPart`。返り値は `ETag`（`CompleteMultipartUpload` に要る）。
+    /// `UploadPart`. The return value is the `ETag` (needed by `CompleteMultipartUpload`).
     pub async fn upload_part(
         &self,
         bucket: &str,
@@ -716,9 +740,9 @@ impl S3Client {
         })
     }
 
-    /// `CompleteMultipartUpload`。`parts` は `(パート番号, ETag)` の**昇順**。
+    /// `CompleteMultipartUpload`. `parts` is `(part number, ETag)` in **ascending order**.
     ///
-    /// `copy_object` と同じく `200 OK` でも本文を検査する。
+    /// As with `copy_object`, the body is inspected even for `200 OK`.
     pub async fn complete_multipart_upload(
         &self,
         bucket: &str,
@@ -745,7 +769,7 @@ impl S3Client {
         if !status.is_success() {
             return Err(map_error_response(status, &text, &context));
         }
-        // 200 で返るエラー本文を取りこぼさない。
+        // Do not miss an error body returned with 200.
         if let Some(error) = xml::parse_error(&text) {
             return Err(map_error_response(
                 StatusCode::OK,
@@ -759,8 +783,8 @@ impl S3Client {
         Ok(())
     }
 
-    /// `AbortMultipartUpload`。失敗しても呼び出し側の本来のエラーを潰さないよう、
-    /// 結果はログにだけ残す想定（返り値は握り潰してよい）。
+    /// `AbortMultipartUpload`. So that a failure does not crush the caller's original error, the
+    /// result is assumed to be left only in the log (the return value may be swallowed).
     pub async fn abort_multipart_upload(
         &self,
         bucket: &str,
@@ -774,8 +798,8 @@ impl S3Client {
         .await
     }
 
-    /// `UploadPartCopy`。5 GiB を超えるサーバーサイドコピーで使う。
-    /// `range` は元オブジェクトのバイト範囲（両端含む）。
+    /// `UploadPartCopy`. Used for a server-side copy over 5 GiB.
+    /// `range` is the byte range of the source object (both ends included).
     #[allow(clippy::too_many_arguments)]
     pub async fn upload_part_copy(
         &self,
@@ -802,11 +826,12 @@ impl S3Client {
     }
 }
 
-/// バケット名を virtual-hosted-style のホスト接頭辞にできるか（DNS 準拠か）。
+/// Whether the bucket name can be the host prefix of virtual-hosted-style (whether it is
+/// DNS-compliant).
 ///
-/// **ドットを許さない**のが要点。`logs.example.com` は S3 のバケット名としては有効だが、
-/// `logs.example.com.s3.amazonaws.com` は wildcard 証明書 `*.s3.amazonaws.com` に一致せず
-/// HTTPS で繋げない。
+/// The point is that it **does not allow dots**. `logs.example.com` is valid as an S3 bucket name,
+/// but `logs.example.com.s3.amazonaws.com` does not match the wildcard certificate
+/// `*.s3.amazonaws.com` and cannot connect over HTTPS.
 fn is_virtual_hosted_compatible(bucket: &str) -> bool {
     if !(3..=63).contains(&bucket.len()) {
         return false;
@@ -814,7 +839,7 @@ fn is_virtual_hosted_compatible(bucket: &str) -> bool {
     if bucket.contains('.') {
         return false;
     }
-    // 小文字英数字とハイフンのみ。先頭末尾は英数字。
+    // Only lowercase alphanumerics and hyphens. The first and last are alphanumeric.
     if !bucket
         .chars()
         .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
@@ -825,23 +850,24 @@ fn is_virtual_hosted_compatible(bucket: &str) -> bool {
     first_last_ok(bucket.chars().next()) && first_last_ok(bucket.chars().last())
 }
 
-/// マルチパートコピーのパートサイズを決める。
+/// Decides the part size of a multipart copy.
 ///
-/// 既定は 1 GiB。10,000 パートに収まらないサイズ（10 TiB 超。S3 の最大オブジェクトは
-/// 5 TiB なので実際には来ないが、上限に当たらないことを式として保証しておく）では
-/// `ceil(size / 10000)` へ引き上げる。
+/// The default is 1 GiB. For a size that does not fit in 10,000 parts (over 10 TiB; S3's maximum
+/// object is 5 TiB so this never actually happens, but the formula guarantees that the limit is
+/// not hit), it is raised to `ceil(size / 10000)`.
 fn copy_part_size(size: u64) -> u64 {
     COPY_PART_SIZE.max(size.div_ceil(MAX_PARTS))
 }
 
-/// `x-amz-copy-source` の値（`/バケット/キー`。キーはパーセントエンコードする）。
+/// The value of `x-amz-copy-source` (`/bucket/key`; the key is percent-encoded).
 ///
-/// エンコードしないと、空白や `+` を含むキーがサーバー側で別のキーとして解釈される。
+/// Without the encoding, a key containing a space or `+` is interpreted by the server as a
+/// different key.
 fn copy_source(bucket: &str, key: &str) -> String {
     format!("/{}{}", bucket, sigv4::canonical_uri(&format!("/{key}")))
 }
 
-/// `Content-Length` ヘッダー（無ければ 0）。
+/// The `Content-Length` header (0 if absent).
 fn content_length(response: &reqwest::Response) -> u64 {
     response
         .headers()
@@ -851,7 +877,7 @@ fn content_length(response: &reqwest::Response) -> u64 {
         .unwrap_or(0)
 }
 
-/// `Last-Modified` ヘッダー（RFC 1123）を [`SystemTime`] へ。
+/// Converts the `Last-Modified` header (RFC 1123) to a [`SystemTime`].
 fn last_modified(response: &reqwest::Response) -> Option<SystemTime> {
     let raw = response
         .headers()
@@ -864,7 +890,7 @@ fn last_modified(response: &reqwest::Response) -> Option<SystemTime> {
     (timestamp >= 0).then(|| UNIX_EPOCH + Duration::from_secs(timestamp as u64))
 }
 
-/// `ETag` ヘッダー。
+/// The `ETag` header.
 fn etag_header(response: &reqwest::Response) -> Option<String> {
     response
         .headers()

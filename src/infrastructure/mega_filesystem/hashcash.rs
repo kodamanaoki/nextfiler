@@ -1,12 +1,14 @@
-//! MEGA のログイン PoW（`X-Hashcash`、#2536）。
+//! The sign-in PoW of MEGA (`X-Hashcash`, #2536).
 //!
-//! サーバーは `X-Hashcash: 1:<easiness>:<timestamp>:<token>` を返して再試行を求める。クライアントは
-//! 4 バイトの nonce を探し、`X-Hashcash: 1:<token>:<nonce>` を付けて同じリクエストを再送する。
-//! 仕様の一次資料は SDK の `src/hashcash.cpp`（`gencash` / `gencashWorker` /
-//! `thresholdFromEasiness` / `validateHashcash`、ヘッダーの組み立ては `src/posix/net.cpp`）。
+//! The server returns `X-Hashcash: 1:<easiness>:<timestamp>:<token>` and asks for a retry. The
+//! client looks for a 4-byte nonce and resends the same request with
+//! `X-Hashcash: 1:<token>:<nonce>` attached. The primary source of the specification is the SDK's
+//! `src/hashcash.cpp` (`gencash` / `gencashWorker` / `thresholdFromEasiness` /
+//! `validateHashcash`; the header is assembled in `src/posix/net.cpp`).
 //!
-//! 検査する値は `SHA-256(nonce(4) || token(48) × 262144)`（12 MiB）の先頭 4 バイト（ビッグエンディアン）
-//! が閾値以下であること。1 回のハッシュが十数 ms 掛かるので、nonce 空間を CPU コア数で分けて探す。
+//! The value checked is that the first 4 bytes (big-endian) of
+//! `SHA-256(nonce(4) || token(48) × 262144)` (12 MiB) are at or below the threshold. One hash takes
+//! a dozen or so ms, so the nonce space is divided by the number of CPU cores for the search.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -18,28 +20,28 @@ use crate::domain::error::AppError;
 
 type Result<T> = std::result::Result<T, AppError>;
 
-/// トークンのバイト数（base64url で 64 文字）。
+/// The number of bytes of the token (64 characters in base64url).
 const TOKEN_BYTES: usize = 48;
-/// nonce の接頭辞のバイト数。
+/// The number of bytes of the nonce prefix.
 const PREFIX_BYTES: usize = 4;
-/// トークンの繰り返し回数（12 MiB / 48 B）。
+/// The number of times the token is repeated (12 MiB / 48 B).
 const REPEAT: usize = 262_144;
-/// 探索の 1 回分のメッセージ長。
+/// The message length of a single attempt of the search.
 const BUF_SIZE: usize = PREFIX_BYTES + REPEAT * TOKEN_BYTES;
-/// 探索スレッドの上限（各スレッドが [`BUF_SIZE`] のバッファを 1 つ持つ）。
+/// The upper limit of search threads (each thread holds one buffer of [`BUF_SIZE`]).
 const MAX_WORKERS: usize = 8;
 
-/// サーバーから渡された挑戦。
+/// The challenge handed over by the server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Challenge {
     pub easiness: u8,
     pub token: [u8; TOKEN_BYTES],
 }
 
-/// `X-Hashcash` の値（`1:<easiness>:<timestamp>:<base64url トークン>`）を読む。
+/// Reads the value of `X-Hashcash` (`1:<easiness>:<timestamp>:<base64url token>`).
 ///
-/// SDK（`posix/net.cpp`）と同じく、版が 1 でない・easiness が 0〜255 でない・トークンが
-/// 64 文字でない場合は不正として Err。timestamp は使わない。
+/// As in the SDK (`posix/net.cpp`), it is an Err as malformed when the version is not 1, the
+/// easiness is not 0 to 255, or the token is not 64 characters. The timestamp is not used.
 pub fn parse_challenge(header: &str) -> Result<Challenge> {
     let bad = |what: &str| {
         AppError::Io(std::io::Error::new(
@@ -65,16 +67,18 @@ pub fn parse_challenge(header: &str) -> Result<Challenge> {
     Ok(Challenge { easiness, token })
 }
 
-/// easiness から閾値を求める（`thresholdFromEasiness`）。大きいほど易しい。
+/// Derives the threshold from the easiness (`thresholdFromEasiness`). The larger, the easier.
 pub fn threshold_from_easiness(easiness: u8) -> u32 {
     (((u32::from(easiness) & 63) << 1) + 1) << ((u32::from(easiness) >> 6) * 7 + 3)
 }
 
-/// nonce 空間をコア数で分けて、閾値を満たす nonce（4 バイト・ビッグエンディアン）を探す。
+/// Divides the nonce space by the number of cores and looks for a nonce (4 bytes, big-endian) that
+/// meets the threshold.
 ///
-/// `deadline` を過ぎたら `Io(TimedOut)`、`cancel` が立ったら `OperationCancelled`。どちらも
-/// 探索の最中に 1 ハッシュごとに確認するので、止まるまでの遅れは 1 ハッシュ分（十数 ms）。
-/// 12 MiB のバッファはスレッドごとに 1 回だけ作り、nonce の 4 バイトだけ書き換える。
+/// Past `deadline` it gives `Io(TimedOut)`, and when `cancel` is set it gives `OperationCancelled`.
+/// Both are checked on every hash in the middle of the search, so the delay before stopping is one
+/// hash (a dozen or so ms). The 12 MiB buffer is created only once per thread, and only the 4 bytes
+/// of the nonce are overwritten.
 pub fn solve(
     challenge: &Challenge,
     deadline: Duration,
@@ -91,12 +95,13 @@ pub fn solve(
     }
 
     let threshold = threshold_from_easiness(challenge.easiness);
-    // ワーカーごとに 12 MiB のバッファを持つので数を抑える（64 コア機で 768 MiB を載せない）。
+    // Each worker holds a 12 MiB buffer, so the count is limited (so that a 64-core machine does not
+    // load 768 MiB).
     let workers = std::thread::available_parallelism()
         .map_or(1, |n| n.get())
         .min(MAX_WORKERS);
     let stride = workers as u64;
-    // 勝者の nonce。`u64::MAX` は未発見。
+    // The winner's nonce. `u64::MAX` means not found yet.
     let found = AtomicU64::new(u64::MAX);
 
     std::thread::scope(|scope| {
@@ -116,7 +121,7 @@ pub fn solve(
                     let digest = Sha256::digest(&buf);
                     let head = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]);
                     if head <= threshold {
-                        // 最初に見つけた者の値を残す。
+                        // Keep the value of whoever found it first.
                         let _ = found.compare_exchange(
                             u64::MAX,
                             nonce,
@@ -145,11 +150,12 @@ fn timed_out() -> AppError {
     ))
 }
 
-/// 再送するリクエストに付ける `X-Hashcash` の値（`1:<トークンの base64url>:<nonce の base64url>`）。
+/// The value of `X-Hashcash` to attach to the request that is resent
+/// (`1:<base64url of the token>:<base64url of the nonce>`).
 ///
-/// SDK（`posix/net.cpp`）はサーバーから受けたトークン文字列をそのまま、nonce を
-/// `Base64::btoa`（base64url・パディング無し）で付ける。トークン 48 バイトは 64 文字ちょうどで
-/// 端数ビットが無いので、再符号化しても受けた文字列と一致する。
+/// The SDK (`posix/net.cpp`) attaches the token string received from the server as it is, and the
+/// nonce with `Base64::btoa` (base64url, no padding). The 48-byte token is exactly 64 characters
+/// with no fractional bits, so re-encoding it matches the string received.
 pub fn response_header(token: &[u8; TOKEN_BYTES], nonce: &[u8; 4]) -> String {
     format!("1:{}:{}", b64_encode(token), b64_encode(nonce))
 }

@@ -1,25 +1,27 @@
-//! FS 境界のパス `/<repo_id>/<ライブラリ内パス>` と Seafile の (repo_id, パス) の相互変換（#2537）。
+//! Mutual conversion between the FS boundary path `/<repo_id>/<path inside the library>` and
+//! Seafile's (repo_id, path) (#2537).
 //!
-//! HTTP に依存しない純粋な変換だけを持つ。ライブラリを名前でなく **repo_id** で指すのは、
-//! 同名ライブラリが並ぶため（実測）。ライブラリ内のパスは `/a/b` の絶対形（ルートは `/`）。
+//! It holds only pure conversions that do not depend on HTTP. A library is addressed by **repo_id**
+//! rather than by name because libraries with the same name can be listed side by side
+//! (measurement). A path inside a library is in the absolute form `/a/b` (the root is `/`).
 
 use crate::domain::error::AppError;
 use crate::infrastructure::fs_boundary::debug_assert_server_path;
 use std::path::Path;
 
-/// FS 境界のパスを分解した結果。
+/// The result of splitting an FS boundary path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SeafileLocation {
-    /// `/` ＝ ライブラリ一覧。
+    /// `/` = the library list.
     Root,
-    /// `/<repo_id>` ＝ ライブラリ自身（フォルダーとして見せる）。
+    /// `/<repo_id>` = the library itself (shown as a folder).
     Library { repo_id: String },
-    /// `/<repo_id>/<パス>` ＝ ライブラリ内の 1 項目。`path` は `/a/b` の絶対形。
+    /// `/<repo_id>/<path>` = one item inside a library. `path` is in the absolute form `/a/b`.
     Item { repo_id: String, path: String },
 }
 
 impl SeafileLocation {
-    /// repo_id（ルートなら `None`）。
+    /// The repo_id (`None` for the root).
     pub fn repo_id(&self) -> Option<&str> {
         match self {
             Self::Root => None,
@@ -27,7 +29,7 @@ impl SeafileLocation {
         }
     }
 
-    /// ライブラリ内のパス（ルート・ライブラリ自身なら `/`）。
+    /// The path inside the library (`/` for the root and for the library itself).
     pub fn inner_path(&self) -> &str {
         match self {
             Self::Root | Self::Library { .. } => "/",
@@ -36,17 +38,18 @@ impl SeafileLocation {
     }
 }
 
-/// FS 境界のパス（`/<repo_id>/a/b`）を [`SeafileLocation`] へ分解する。
+/// Splits an FS boundary path (`/<repo_id>/a/b`) into a [`SeafileLocation`].
 ///
-/// 渡すのは **`VirtualPath::fs_boundary_path()` 由来のパス**であって正規 URL
-/// （`seafile://user@host/…`）ではない。規約違反は [`debug_assert_server_path`] で鳴らす。
+/// What is passed is a **path derived from `VirtualPath::fs_boundary_path()`**, not a canonical URL
+/// (`seafile://user@host/…`). A violation of the convention is flagged by
+/// [`debug_assert_server_path`].
 pub fn parse_location(path: &Path) -> SeafileLocation {
     let raw = path.to_string_lossy().replace('\\', "/");
     debug_assert_server_path("Seafile", &raw);
     parse_location_str(&raw)
 }
 
-/// 文字列版（テストと内部用）。
+/// The string version (for tests and internal use).
 pub fn parse_location_str(raw: &str) -> SeafileLocation {
     let trimmed = raw.trim_start_matches('/').trim_end_matches('/');
     if trimmed.is_empty() {
@@ -66,7 +69,8 @@ pub fn parse_location_str(raw: &str) -> SeafileLocation {
     }
 }
 
-/// (repo_id, ライブラリ内パス) から FS 境界のパスを組み立てる。パスが `/`・空ならライブラリ自身。
+/// Builds an FS boundary path from (repo_id, path inside the library). If the path is `/` or empty
+/// it is the library itself.
 pub fn to_fs_path(repo_id: &str, inner_path: &str) -> String {
     let inner = inner_path.trim_matches('/');
     if inner.is_empty() {
@@ -76,14 +80,15 @@ pub fn to_fs_path(repo_id: &str, inner_path: &str) -> String {
     }
 }
 
-/// 親のライブラリ内パスの下に子の名前を連ねる。親が `/`・空ならライブラリ直下。
+/// Appends the child's name under the parent's path inside the library. If the parent is `/` or
+/// empty it is directly under the library.
 pub fn join_inner(parent_inner: &str, name: &str) -> String {
     let parent = parent_inner.trim_end_matches('/');
     format!("{parent}/{name}")
 }
 
-/// ライブラリ内パスを (親, 名前) に分ける。`/a/b` → (`/a`, `b`)、`/b` → (`/`, `b`)。
-/// `/`（ライブラリ自身）は (`/`, 空)。
+/// Splits a path inside a library into (parent, name). `/a/b` → (`/a`, `b`), `/b` → (`/`, `b`).
+/// `/` (the library itself) is (`/`, empty).
 pub fn parent_and_name(inner: &str) -> (String, String) {
     let trimmed = inner.trim_end_matches('/');
     match trimmed.rsplit_once('/') {
@@ -93,10 +98,11 @@ pub fn parent_and_name(inner: &str) -> (String, String) {
     }
 }
 
-/// ライブラリ直下（ルート）でしか意味を持たない操作を弾く。
+/// Rejects operations that only make sense directly under the library (the root).
 ///
-/// ルート直下に対する作成・削除・改名・転送は**ライブラリそのもの**への操作になってしまう
-/// （本 Issue のスコープ外）ため、生の API エラーでなく理由の分かるエラーで手前から止める。
+/// Creating, deleting, renaming or transferring directly under the root would become an operation
+/// on the **library itself** (outside the scope of this Issue), so they are stopped up front with
+/// an error whose reason is clear rather than with a raw API error.
 pub fn reject_library_level(operation: &str) -> AppError {
     AppError::Io(std::io::Error::new(
         std::io::ErrorKind::Unsupported,

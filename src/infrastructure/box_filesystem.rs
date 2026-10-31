@@ -1,11 +1,11 @@
-//! Box クラウドファイルシステム。
+//! Box cloud file system.
 //!
-//! 汎用 [`RestCloudFileSystem`](crate::infrastructure::rest_cloud_filesystem::RestCloudFileSystem)
-//! に [`BoxProvider`] を差し込んだ型（[`BoxFileSystem`]）として提供する。
-//! Box はフラット id 系（`box://{id}`、ルート `"0"`）で、id だけでは file/folder を判別
-//! できないため、取得・更新・削除・コピーの各操作で `/folders`↔`/files` の 404
-//! フォールバックを provider 内で吸収する。delete/copy/move は件数ベースの逐次ループで、
-//! 共通ボディ（全ページ収集・件数ループ・trait ブリッジ）は汎用側が担う。
+//! Provided as a type ([`BoxFileSystem`]) that plugs [`BoxProvider`] into the generic
+//! [`RestCloudFileSystem`](crate::infrastructure::rest_cloud_filesystem::RestCloudFileSystem).
+//! Box is a flat-id kind (`box://{id}`, root `"0"`), and an id alone does not tell a file from a
+//! folder, so the provider absorbs the `/folders`↔`/files` 404 fallback in each of the get,
+//! update, delete and copy operations. delete/copy/move are count-based sequential loops, and the
+//! generic side owns the common body (all-page collection, the count loop, the trait bridge).
 
 use crate::infrastructure::rest_cloud_filesystem::RestCloudFileSystem;
 
@@ -20,6 +20,6 @@ mod tests;
 
 pub use provider::BoxProvider;
 
-/// Box 用の汎用ファイルシステム型。既存の呼び出し（`BoxFileSystem::new(auth)`）を
-/// そのまま維持するための型エイリアス。
+/// The generic file system type for Box. A type alias that keeps the existing calls
+/// (`BoxFileSystem::new(auth)`) working unchanged.
 pub type BoxFileSystem = RestCloudFileSystem<BoxProvider>;

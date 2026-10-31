@@ -1,6 +1,7 @@
-//! [`path`](super) の単体テスト。
+//! Unit tests of [`path`](super).
 //!
-//! repo_id とライブラリ内パスの境界を取り違えると別のライブラリを操作してしまうので固定する。
+//! Confusing the boundary between the repo_id and the path inside the library would operate on a
+//! different library, so it is pinned.
 
 use super::*;
 
@@ -34,7 +35,7 @@ fn test_parse_library() {
 fn test_parse_item_keeps_absolute_inner_path() {
     assert_eq!(parse_location_str("/r1/a.txt"), item("r1", "/a.txt"));
     assert_eq!(parse_location_str("/r1/a/b.txt"), item("r1", "/a/b.txt"));
-    // フォルダーとして指した末尾 `/` は落とす。
+    // A trailing `/` that points at it as a folder is dropped.
     assert_eq!(parse_location_str("/r1/a/"), item("r1", "/a"));
     assert_eq!(
         parse_location_str("/r1/日本語 (1)/x&y.txt"),

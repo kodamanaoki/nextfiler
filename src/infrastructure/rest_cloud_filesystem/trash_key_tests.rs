@@ -1,16 +1,18 @@
-//! 復元の鍵（`CloudProvider::trash_one` が返す `Option<PathBuf>`）まわりの契約（#2713）。
+//! The contract around the restore key (the `Option<PathBuf>` returned by
+//! `CloudProvider::trash_one`) (#2713).
 //!
-//! 鍵が元パスと別物になる／鍵が無い provider を、HTTP を一切叩かない最小の stub で表す。
-//! Google Drive は `trash == src` なので、鍵と元パスの取り違えはそちらのテストでは見えない。
+//! Providers whose key differs from the original path, or that have no key, are represented by a
+//! minimal stub that never hits HTTP. Google Drive has `trash == src`, so mixing up the key and
+//! the original path is not visible in its tests.
 
 use super::*;
 use crate::domain::auth::ServiceType;
 use crate::tests::mocks::cloud_auth_mock::auth_service_with_token;
 use std::sync::Mutex;
 
-/// `trashes_restorably` を宣言する stub。`trash_one` は `key://<元パスの末尾>` を鍵として返すが、
-/// 名前に `nokey` を含む項目だけは鍵なし（`None`、Dropbox のフォルダー相当）にする。
-/// `untrash_one` に届いた `(src, trash)` を記録する。
+/// A stub that declares `trashes_restorably`. `trash_one` returns `key://<last component of the
+/// original path>` as the key, but only an item whose name contains `nokey` gets no key (`None`,
+/// the equivalent of a Dropbox folder). It records the `(src, trash)` that reached `untrash_one`.
 #[derive(Default)]
 struct KeyStub {
     untrashed: Mutex<Vec<(PathBuf, PathBuf)>>,
@@ -173,22 +175,24 @@ fn stub_fs() -> RestCloudFileSystem<KeyStub> {
     RestCloudFileSystem::<KeyStub>::new(auth_service_with_token("t", ServiceType::GoogleDrive))
 }
 
-/// 鍵のない項目が 1 件でもあれば、その削除全体を戻せない記録にする（材料なし）。消えたことの印
-/// （`deleted`）は 2 件とも残す。落ちる条件: 鍵のある 1 件だけを材料に載せる実装
-/// （`build_delete_record` が鍵の無い項目を記録から黙って落とす）。
+/// If even one item has no key, the whole deletion becomes a record that cannot be undone (no
+/// material). The marks of having disappeared (`deleted`) are kept for both items. Fails when:
+/// an implementation that puts only the one item with a key into the material
+/// (`build_delete_record` silently drops the item without a key from the record).
 #[test]
 fn delete_partial_without_key_drops_all_material() {
     let fs = stub_fs();
     let paths = vec![PathBuf::from("/r/a.txt"), PathBuf::from("/r/nokey.txt")];
     let (outcome, result) = fs.delete_items_partial(&paths, None, None, None, None);
     result.expect("delete should succeed");
-    assert!(outcome.trashed.is_empty(), "一部だけの材料を載せない");
+    assert!(outcome.trashed.is_empty(), "do not carry partial material");
     assert_eq!(outcome.deleted, paths);
     assert!(outcome.deleted_any);
 }
 
-/// 全項目が鍵を持つときは、元パス（`src`）と鍵（`trash`）を別々に材料へ載せる。
-/// 落ちる条件: `trash` に元パスをそのまま入れる実装。
+/// When every item has a key, the original path (`src`) and the key (`trash`) are put into the
+/// material separately. Fails when: an implementation that puts the original path into `trash`
+/// as is.
 #[test]
 fn delete_partial_with_keys_carries_src_and_key() {
     let fs = stub_fs();
@@ -210,8 +214,9 @@ fn delete_partial_with_keys_carries_src_and_key() {
     );
 }
 
-/// `untrash_one` へは `src` と `trash` の両方が届き、実績（`restored`）は鍵で返る。
-/// 落ちる条件: `src` を落として `trash` を 2 回渡す実装、`restored` に `src` を積む実装。
+/// Both `src` and `trash` reach `untrash_one`, and the results (`restored`) come back as the key.
+/// Fails when: an implementation that drops `src` and passes `trash` twice, or one that
+/// accumulates `src` into `restored`.
 #[test]
 fn restore_trashed_passes_src_and_trash_to_untrash_one() {
     let fs = stub_fs();

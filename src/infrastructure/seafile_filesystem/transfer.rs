@@ -1,23 +1,26 @@
-//! Seafile の転送ストリーム（#2537）。同期の [`Read`] / [`Write`] と非同期 HTTP を橋渡しする。
+//! Seafile's transfer streams (#2537). They bridge synchronous [`Read`] / [`Write`] and async HTTP.
 //!
-//! - **ダウンロード**: `download_link` で得たリンクを、クラウド FS と共通の
-//!   [`spawn_streaming_download`] で GET する（WebDAV / S3 と同じ）。リンクは **1 回使うと失効**
-//!   する（実測）ので再試行しない。リンクには **Authorization を付けない**。
-//! - **アップロード**: `upload-link`（親ディレクトリ）で得たリンクへ
-//!   `multipart/form-data` を POST する（`?ret-json=1`、フォーム `parent_dir`・`replace=1`・
-//!   `file`）。本文は有界チャンネル→ストリームとして流し、全体をメモリに載せない。
-//!   サイズが分かるときは長さ付き、不明なら長さ不明（chunked。実測で 200）で送る。
+//! - **Download**: GETs the link obtained with `download_link` through [`spawn_streaming_download`],
+//!   which is shared with the cloud FSs (the same as WebDAV / S3). A link **expires after being
+//!   used once** (measurement), so it is not retried. **No Authorization is attached** to the link.
+//! - **Upload**: POSTs `multipart/form-data` to the link obtained with `upload-link` (parent
+//!   directory) (`?ret-json=1`, form fields `parent_dir`, `replace=1` and `file`). The body is
+//!   fed as a bounded channel → stream so that the whole is not held in memory. It is sent with a
+//!   length when the size is known, and with an unknown length (chunked; 200 in measurement) when
+//!   not.
 //!
-//! # `Drop` では確定しない（中断する）
+//! # Not committed on `Drop` (it aborts)
 //!
-//! ストリームの本文を**正常に閉じる**と、サーバーはそれまでに届いた分で完結した
-//! アップロードとして扱い既存ファイルを置き換える（`replace=1`）。ところが共通層
-//! （`cross_fs_copy_items`）はキャンセルや読み取り失敗で **`flush()` を呼ばずに writer を
-//! drop する**。そこで確定すると、**途中までの内容や空ファイルで宛先を壊す**（S3 #1080 と
-//! 同じ轍）。そこで本文ストリームは「確定済みの印（`finished`）が立った状態で閉じたときだけ」
-//! 正常終了とし、印が無いまま閉じたら**エラーで終わらせる**。すると HTTP 側は本文を
-//! 完結させず接続を切り、サーバーは何も確定しない（実測: **途中で接続を切った POST は既存
-//! ファイルの中身を壊さない**）。実体の確定は明示的な `flush()` だけに限る。
+//! If the body of the stream is **closed normally**, the server treats what has arrived so far as
+//! a completed upload and replaces the existing file (`replace=1`). However, on cancellation or a
+//! read failure the common layer (`cross_fs_copy_items`) **drops the writer without calling
+//! `flush()`**. Committing at that point would **break the destination with partial content or an
+//! empty file** (the same trap as S3 #1080). So the body stream ends normally "only when it is
+//! closed with the committed mark (`finished`) set", and when it is closed without the mark it
+//! **ends with an error**. The HTTP side then drops the connection without completing the body, and
+//! the server commits nothing (measurement: **a POST whose connection is cut midway does not break
+//! the content of the existing file**). Committing the actual file is limited to an explicit
+//! `flush()`.
 
 use crate::domain::error::AppError;
 use crate::infrastructure::async_utils::block_on_async;
@@ -33,13 +36,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::task::{Context, Poll};
 
-/// アップロード 1 回で in-flight に留めるチャンク数（メモリ使用量はチャンクサイズ × 4 程度）。
+/// The number of chunks kept in flight per upload (the memory usage is about chunk size × 4).
 const UPLOAD_CHANNEL_CAPACITY: usize = 4;
 
-/// ダウンロードのリンクを取り、本文を同期 [`Read`] として返す。
+/// Obtains the download link and returns the body as a synchronous [`Read`].
 ///
-/// 非 2xx はボディを読む前にエラーへ写像する（エラー JSON を中身として掴まされない）。
-/// 検査は [`spawn_streaming_download`] が返る前に済むので、失敗はここで表面化する（#1864）。
+/// A non-2xx is mapped to an error before the body is read (so that an error JSON is not mistaken
+/// for the content). The check is finished before [`spawn_streaming_download`] returns, so a
+/// failure surfaces here (#1864).
 pub fn open_reader(
     client: &SeafileClient,
     repo_id: &str,
@@ -59,10 +63,10 @@ pub fn open_reader(
     })
 }
 
-/// 有界チャンネルのバイト列を本文ストリームへ写す順応子。
+/// An adapter that maps the byte chunks of a bounded channel onto a body stream.
 ///
-/// チャンネルが閉じたとき、`finished` が立っていれば正常終了、立っていなければ**エラー**
-/// （モジュール doc の「`Drop` では確定しない」）。
+/// When the channel closes, it ends normally if `finished` is set and with an **error** if it is
+/// not (see "Not committed on `Drop`" in the module doc).
 struct ChunkStream {
     rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
     finished: Arc<AtomicBool>,
@@ -88,16 +92,17 @@ impl futures_core::Stream for ChunkStream {
     }
 }
 
-/// Seafile へのアップロード用ライター。
+/// The writer for uploading to Seafile.
 ///
-/// `write` は有界チャンネルへチャンクを送り（満杯ならブロックして背圧をかける）、`flush` で
-/// 本文を完結させてサーバーの応答を検査する。**サーバー側のエラーは `flush` で初めて分かる**。
+/// `write` sends chunks to a bounded channel (blocking when it is full to apply back pressure),
+/// and `flush` completes the body and checks the server's response. **A server-side error becomes
+/// known only at `flush`.**
 pub struct SeafileWriter {
-    /// アップロードスレッドへチャンクを送る。`None` は確定または中断済み。
+    /// Sends chunks to the upload thread. `None` means committed or already aborted.
     tx: Option<tokio::sync::mpsc::Sender<Vec<u8>>>,
-    /// 本文を正常に閉じてよいことを示す印（`flush` だけが立てる）。
+    /// The mark that says the body may be closed normally (only `flush` sets it).
     finished: Arc<AtomicBool>,
-    /// アップロード完了（応答検査済み）の結果。
+    /// The result of the upload completing (response already checked).
     done: mpsc::Receiver<io::Result<()>>,
     written: u64,
     progress: Option<Arc<dyn Fn(u64) + Send + Sync>>,
@@ -106,12 +111,15 @@ pub struct SeafileWriter {
 }
 
 impl SeafileWriter {
-    /// 親ディレクトリの upload-link を取り、アップロードスレッドを起こしてライターを返す。
+    /// Obtains the upload-link of the parent directory, starts the upload thread and returns the
+    /// writer.
     ///
-    /// - `dir_inner`: 書き込み先の親（ライブラリ内の絶対パス）。リンク取得時と `parent_dir` で
-    ///   同じ値を使う（違うと 403。実測）。
-    /// - `name`: 書き込み先のファイル名（`replace=1` で同名を上書きする）。
-    /// - `size_hint`: 既知なら長さ付きで送る。
+    /// - `dir_inner`: the parent of the write destination (an absolute path inside the library).
+    ///   The same value is used when obtaining the link and for `parent_dir` (a different one gives
+    ///   403; measurement).
+    /// - `name`: the file name of the write destination (a file of the same name is overwritten
+    ///   with `replace=1`).
+    /// - `size_hint`: if known, it is sent with a length.
     pub fn start(
         client: &SeafileClient,
         repo_id: &str,
@@ -182,13 +190,14 @@ impl SeafileWriter {
             .unwrap_or(false)
     }
 
-    /// 本文を完結させ、サーバーの応答を検査する。
+    /// Completes the body and checks the server's response.
     fn finalize(&mut self) -> io::Result<()> {
         if self.finalized {
             return Ok(());
         }
         self.finalized = true;
-        // 印を立ててから送信端を落とす（順序が逆だとストリームが「中断」と読む）。
+        // Set the mark and then drop the sending end (in the reverse order the stream would read it
+        // as "aborted").
         self.finished.store(true, Ordering::Release);
         self.tx.take();
         match self.done.recv() {
@@ -199,15 +208,16 @@ impl SeafileWriter {
         }
     }
 
-    /// 中途アップロードを破棄する（キャンセル・`flush` されずに drop されたとき）。
-    /// **印を立てずに**送信端を落とすので、本文は完結せず接続が切られる。
+    /// Discards an upload that is midway (on cancellation, or when dropped without `flush`).
+    /// The sending end is dropped **without setting the mark**, so the body is not completed and the
+    /// connection is cut.
     fn abort(&mut self) {
         self.finalized = true;
         self.tx.take();
     }
 }
 
-/// アップロード本体。応答（200 の JSON 配列）まで検査する。
+/// The upload itself. It also checks the response (a 200 with a JSON array).
 async fn upload(
     request: RequestBuilder,
     stream: ChunkStream,
@@ -224,7 +234,8 @@ async fn upload(
     .file_name(file_name)
     .mime_str("application/octet-stream")
     .map_err(io::Error::other)?;
-    // ファイル名を `%XX` に変換させない（既定の変換だと日本語名が文字化けして保存される）。
+    // Do not let the file name be converted to `%XX` (with the default conversion a Japanese name
+    // would be saved garbled).
     let form = reqwest::multipart::Form::new()
         .percent_encode_noop()
         .text("parent_dir", parent_dir)
@@ -253,8 +264,8 @@ impl Write for SeafileWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         if self.is_cancelled() {
             self.abort();
-            // `ErrorKind::Interrupted` は `write_all` が再試行の合図として扱い無限ループに
-            // なるため使わない（WebDAV / S3 のライターと同じ判断）。
+            // `ErrorKind::Interrupted` is not used because `write_all` treats it as a signal to
+            // retry, which loops forever (the same decision as the WebDAV / S3 writers).
             return Err(io::Error::other("upload cancelled"));
         }
         let Some(tx) = self.tx.as_ref() else {
@@ -263,10 +274,11 @@ impl Write for SeafileWriter {
         if buf.is_empty() {
             return Ok(0);
         }
-        // 有界チャンネルが満杯ならここでブロックし、アップロード速度に合わせて背圧をかける。
-        // 呼び出し元はジョブのワーカースレッドのため blocking_send でよい。
+        // If the bounded channel is full, block here and apply back pressure to match the upload
+        // speed. The caller is a job worker thread, so blocking_send is fine.
         if tx.blocking_send(buf.to_vec()).is_err() {
-            // 受信側が消えた＝アップロードが失敗して終了している。真因を取り出す。
+            // The receiving side is gone, i.e. the upload has failed and ended. Take out the root
+            // cause.
             self.finalized = true;
             self.tx.take();
             return Err(match self.done.recv() {
@@ -282,13 +294,13 @@ impl Write for SeafileWriter {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        // 共通層は転送後にここを呼ぶ。確定してサーバー側エラーを伝播する。
+        // The common layer calls this after the transfer. Commit and propagate a server-side error.
         self.finalize()
     }
 }
 
 impl Drop for SeafileWriter {
-    /// **Drop では確定しない。中断する**（モジュール doc 参照）。
+    /// **Does not commit on Drop. It aborts** (see the module doc).
     fn drop(&mut self) {
         if !self.finalized {
             log::debug!("Seafile upload dropped without flush: aborting instead of finalizing");

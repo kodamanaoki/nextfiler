@@ -5,37 +5,40 @@ use crate::infrastructure::rest_cloud_filesystem::CloudHttp;
 use std::io::Read;
 use std::path::Path;
 
-/// バックグラウンドスレッドでダウンロードしながらパイプで読み取るリーダーを返す。
+/// Returns a reader that downloads on a background thread and reads through a pipe.
 ///
-/// `GET /files/{id}/content` は `dl.boxcloud.com` の一時 URL へ 302 リダイレクトするが、
-/// reqwest の既定ポリシーが追従し（クロスホストのため Authorization は自動的に外れる。
-/// リダイレクト先 URL は署名済みで bearer 不要）、最終的にバイト列を取得する。
+/// `GET /files/{id}/content` redirects with a 302 to a temporary URL on `dl.boxcloud.com`, but
+/// reqwest's default policy follows it (the Authorization header is dropped automatically because
+/// the host differs; the redirect URL is already signed and needs no bearer), and the bytes are
+/// finally retrieved.
 ///
-/// **`web_link`（Box のブックマーク）は `Unsupported` へ落とす**（#1864）。ブックマークに
-/// 本体バイトは無く、`/files/{id}/content` はどう投げても 404 になる（実測 2026-08-24）。
-/// 一覧では `to_file_item` が folder 以外を `File` として通すので、利用者から見れば普通の
-/// ファイルと同じように選べる——クロス FS コピー・外部への D&D／貼り付けの遅延レンダリング・
-/// ハッシュ検証・ファイル分割・重複走査が全部ここを通り、直前まで Box の生 JSON がそのまま
-/// モーダルに出ていた。
+/// **A `web_link` (a Box bookmark) falls to `Unsupported`** (#1864). A bookmark has no body
+/// bytes, and `/files/{id}/content` returns 404 however it is sent (measurement 2026-08-24).
+/// In a listing `to_file_item` passes everything but a folder as a `File`, so the user can select
+/// it just like an ordinary file — cross-FS copy, lazy rendering of a drag-and-drop/paste to the
+/// outside, hash verification, file splitting and duplicate scanning all pass through here, and
+/// until then Box's raw JSON was shown as is in a modal.
 ///
-/// **種別を先に確かめる形は採らない。** `/files/{id}/content` を投げる前に族を判定すると、
-/// 普通のファイルのダウンロードに 1 往復増える。判定は #1847 の `update_modified_time` と
-/// 同じく**失敗した後にだけ**走らせる——存在しない id と「在るが files ではない id」を
-/// 分けるためのもので、前者は元のエラーのまま返す。
+/// **The kind is not checked first.** Determining the family before sending
+/// `/files/{id}/content` would add one round trip to the download of an ordinary file. As with
+/// `update_modified_time` in #1847, the determination runs **only after a failure** — it exists
+/// to tell an id that does not exist from an id that exists but is not a file; the former is
+/// returned with the original error.
 pub fn open_read(http: &CloudHttp<'_>, path: &Path) -> Result<Box<dyn Read + Send>, AppError> {
     let file_id = extract_file_id(path);
     let url = format!("{}/files/{}/content", http.base_url, file_id);
     let request = http.client.get(&url).bearer_auth(http.token);
 
-    // 検査はダウンロードスレッド（`'static`）で走るので、`CloudHttp` の借用ではなく
-    // 所有値を渡す。
+    // The check runs on the download thread (`'static`), so pass owned values rather than a
+    // borrow of `CloudHttp`.
     let client = http.client.clone();
     let base_url = http.base_url.to_string();
     let token = http.token.to_string();
 
     spawn_streaming_download(request, move |r| async move {
         match check_box_response(r, "open_read").await {
-            // 成功経路には 1 往復も足さない。種別を見に行くのは**失敗した後**だけ。
+            // Add no round trip to the success route. The kind is looked up only **after a
+            // failure**.
             Err(e) => {
                 if is_web_link(&client, &base_url, &token, &file_id).await {
                     Err(AppError::Unsupported)
