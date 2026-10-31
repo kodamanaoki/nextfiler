@@ -134,7 +134,7 @@ operating on a name the shell cannot address cannot be done in Explorer either.
   denied read too. Creating new from a template also does not map the read of the template. Compress and
   extract map only the places that create the archive's output and the creation of the extract
   destination; a denied read of the compression source or the archive stays an I/O error.
-- **Network locations (UNC, mapped drives) are not mapped**. Elevation would not fix them, so they stay
+- **Network locations (UNC, network drives) are not mapped**. Elevation would not fix them, so they stay
   the conventional I/O error.
 - In addition to the operations above, the targets are renaming / deleting an abnormal name without the
   shell (§2), creating a shortcut, removing the block, exporting a list, and the output of split / join.

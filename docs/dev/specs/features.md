@@ -1,795 +1,991 @@
-# 機能仕様
+# Feature Specification
 
-NextFiler の機能要件・実行モデルに関する仕様です。
+This document specifies NextFiler's functional requirements and execution model.
 
-個々のコマンドの動作は [コマンド仕様](operations/commands.md)、キー割り当ては
-[キーバインド](operations/keyboard.md)、画面構成は [UI仕様](ui/components.md) を参照してください。
+For the behavior of individual commands see the [command specification](operations/commands.md), for
+key bindings see [key bindings](operations/keyboard.md), and for the screen layout see the
+[UI specification](ui/components.md).
 
 ---
 
-## 1. ファイルシステム・ストレージ対応
+## 1. File system and storage support
 
-| 種別                     | 内容                                                      |
+| Kind                     | Description                                               |
 | ------------------------ | --------------------------------------------------------- |
-| **ローカル**             | Windows ファイルシステム（UNC パスを含む）                |
-| **シェルネームスペース** | PC・ごみ箱などのシェルネームスペースのブラウズ            |
-| **圧縮ファイル**         | 圧縮ファイルのブラウズ（ZIP / RAR / 7z / tar 系 / gz / bz2 / xz / zst / lz4 / CAB / ISO / LZH）。**物理書庫の ZIP だけは書き込み可**（追加・削除・名前の変更など、#1477）で、ネストした書庫と ZIP 以外は読み取り専用。アーカイブ内のアーカイブも多段で開ける |
-| **クラウド**             | SharePoint / OneDrive（Business・Personal）/ Google Drive / Dropbox / Box / pCloud。サービスごとに有効／無効を設定でき、既定はすべて無効。iCloud Drive は公開 API が無いため対象外（iCloud for Windows の同期フォルダーをローカルとして扱う）。デスクトップクライアントの同期フォルダー（OneDrive / iCloud Drive / Nutstore / SeaDrive ほか Cloud Files API に乗るもの、Dropbox、Google Drive for desktop のミラーフォルダー、Box Drive、pCloud の同期フォルダー、MEGA Desktop App の同期・バックアップ）は自動検出してツリーの「同期フォルダー」セクションに並べる（#1508 / #2467 / #2468 / #2470 / #2472 / #2473 / #2761） |
-| **ネットワーク**         | SMB（UNC パスとして扱う。ツリーの「ネットワーク」→ サーバー（`\\HOST`）→ 共有と辿れ、サーバーの共有一覧は WNet で列挙する #1489）/ SFTP（`sftp://`）/ FTP・FTPS（`ftp://` / `ftps://`）/ WebDAV（`webdav://` / `davs://`）/ S3・S3 互換（`s3://` / `s3http://`）/ Seafile（`seafile://` / `seafilehttp://`、Web API）/ MEGA（`mega://`、API 直結・エンドツーエンド暗号を端末で復号） |
-| **ポータブルデバイス**   | USB でつないだスマホ・デジタルカメラ（MTP/PTP）を `wpd://<デバイス名>/<ストレージ>/…` としてブラウズ・コピー・フォルダー作成・改名・削除（デバイスにごみ箱は無く、削除は仮想ごみ箱へ退避。日時変更は非対応）。ツリーの「デバイス」セクションに並び、抜き差しはツリーと `devices://` の一覧へ自動で反映される（開いているタブも追従する）。保存する接続も認証も無い（[WPD](filesystem/wpd.md)） |
-| **疑似フォルダー**       | ツリーのセクション見出し（`pinned://` / `tag://` / `drives://` / `cloud://` / `sync://` / `wsl://` / `devices://`）、ホーム画面（`home://`、[ホーム画面](ui/home_view.md)）、クラウドの合成ルート（`onedrive-root://` / `sharepoint-root://`）、検索結果（`search://`）、タグの横断集約（`tag://{id}`） |
+| **Local**                | The Windows file system (including UNC paths)             |
+| **Shell namespace**      | Browsing shell namespaces such as This PC and the Recycle Bin |
+| **Archives**             | Browsing archives (ZIP / RAR / 7z / tar variants / gz / bz2 / xz / zst / lz4 / CAB / ISO / LZH). **Only ZIP files that are physical archives are writable** (adding, deleting, renaming and so on, #1477); nested archives and every format other than ZIP are read-only. An archive inside an archive can be opened through any number of levels |
+| **Cloud**                | SharePoint / OneDrive (Business and Personal) / Google Drive / Dropbox / Box / pCloud. Each service can be enabled or disabled in the settings, and all are disabled by default. iCloud Drive is out of scope because it has no public API (the synced folder of iCloud for Windows is treated as local). The synced folders of desktop clients (OneDrive / iCloud Drive / Nutstore / SeaDrive and the others that ride on the Cloud Files API, Dropbox, the mirror folder of Google Drive for desktop, Box Drive, the synced folder of pCloud, and the sync and backup of the MEGA Desktop App) are detected automatically and listed in the "Synced folders" section of the tree (#1508 / #2467 / #2468 / #2470 / #2472 / #2473 / #2761) |
+| **Network**              | SMB (treated as a UNC path; in the tree you walk "Network" → server (`\\HOST`) → share, and a server's share list is enumerated with WNet, #1489) / SFTP (`sftp://`) / FTP and FTPS (`ftp://` / `ftps://`) / WebDAV (`webdav://` / `davs://`) / S3 and S3-compatible (`s3://` / `s3http://`) / Seafile (`seafile://` / `seafilehttp://`, Web API) / MEGA (`mega://`, talks to the API directly and decrypts the end-to-end encryption on the device) |
+| **Portable devices**     | Browse, copy to, create folders on, rename and delete on phones and digital cameras connected by USB (MTP/PTP) as `wpd://<device name>/<storage>/…` (a device has no Recycle Bin, so a deletion sets the item aside in the Virtual Trash; changing timestamps is not supported). They appear in the "Devices" section of the tree, and plugging and unplugging is reflected automatically in the tree and in the `devices://` list (open tabs follow as well). There is no saved connection and no authentication ([WPD](filesystem/wpd.md)) |
+| **Pseudo folders**       | The section headings of the tree (`pinned://` / `tag://` / `drives://` / `cloud://` / `sync://` / `wsl://` / `devices://`), the Home view (`home://`, [Home view](ui/home_view.md)), the synthetic roots of the cloud (`onedrive-root://` / `sharepoint-root://`), search results (`search://`), and the tag view that gathers across locations (`tag://{id}`) |
 
-- ローカル・リモート・仮想を問わず、パスは [`VirtualPath`](../architecture/virtual_path.md) で統一して表現します。
-- パスからファイルシステム実装への解決は `SchemeProvider` レジストリが担い、スキームの追加は
-  「プロバイダー 1 つ + レジストリ登録 1 行」で完結します（[アーキテクチャ](../architecture.md)）。
-- FTPS / `davs://` のサーバー証明書は指紋 TOFU で検証するため、自己署名証明書のサーバーにも接続できます。
+- Whether local, remote or virtual, paths are represented uniformly by [`VirtualPath`](../architecture/virtual_path.md).
+- Resolving a path to a file system implementation is the job of the `SchemeProvider` registry, and
+  adding a scheme takes "one provider + one registry line" ([architecture](../architecture.md)).
+- The server certificates of FTPS and `davs://` are verified by fingerprint TOFU, so servers with a
+  self-signed certificate can be connected to as well.
 
-各ストレージの詳細仕様: [WPD](filesystem/wpd.md) / [SharePoint](filesystem/sharepoint.md) / [OneDrive](filesystem/onedrive.md) / [Google Drive](filesystem/google_drive.md) / [Dropbox](filesystem/dropbox.md) / [Box](filesystem/box.md) / [pCloud](filesystem/pcloud.md) / [SMB](filesystem/smb.md) / [パスの扱い](filesystem/path_handling.md) / [圧縮形式プロバイダー](../development/archive_providers.md) / [認証](auth/overview.md)
+Detailed specifications per storage: [WPD](filesystem/wpd.md) / [SharePoint](filesystem/sharepoint.md) / [OneDrive](filesystem/onedrive.md) / [Google Drive](filesystem/google_drive.md) / [Dropbox](filesystem/dropbox.md) / [Box](filesystem/box.md) / [pCloud](filesystem/pcloud.md) / [SMB](filesystem/smb.md) / [path handling](filesystem/path_handling.md) / [archive format providers](../development/archive_providers.md) / [authentication](auth/overview.md)
 
-なお、アーカイブの**ブラウズ**は上記の全形式に対応しますが、作成・展開はその一部だけです。
-[圧縮](operations/commands.md#圧縮) コマンドが作れるのも [展開](operations/commands.md#展開)
-コマンドが読めるのも、ZIP / 7z / TAR / TAR+gzip / TAR+bzip2 / TAR+xz / TAR+zstd の同じ 7 形式です
-（圧縮時はドロップダウンで選択し、前回選択を記憶します）。どちらも対象はローカルファイル
-システムに限られます。
+Note that **browsing** an archive works for all the formats above, but creating and extracting work
+for only some of them. The [Compress](operations/commands.md) command (the "Compress" section of
+commands.md) can create, and the [Extract](operations/commands.md) command (the "Extract" section
+of commands.md) can read, the same 7 formats: ZIP / 7z / TAR / TAR+gzip / TAR+bzip2 / TAR+xz /
+TAR+zstd (when compressing you choose one from a drop-down, and the last choice is remembered).
+Both are limited to the local file system.
 
-圧縮・展開まわりの機能:
+Features around compression and extraction:
 
-- パスワード付きの ZIP / 7z を圧縮ダイアログで作成でき（#1650）、パスワード付きの書庫の展開にも対応します
-  （ZIP / 7z。#1397）。一覧が通る中身だけ暗号化の書庫には、コマンド `archive-password`（書庫のパスワードを入力）で
-  閲覧側の鍵を預けられます（#2177）。
-- 圧縮ダイアログで圧縮レベル（#1454）と個別圧縮（選択した項目ごとに別々の書庫を作る。#1478）を選べます。
-- 書庫の中の項目だけを取り出す部分展開と、中身が単一のフォルダーならその階層を作らない展開があります（#1364）。
-- 書庫のエントリ名の文字エンコーディングを、書庫ごとに指定し直せます（コマンド `archive-encoding`。#1502。
-  LZH のファイル名も同じ。#1633）。
-- ISO は UDF の名前空間も読めます（#1856）。
+- A password-protected ZIP / 7z can be created in the Compress dialog (#1650), and extracting a
+  password-protected archive is supported (ZIP / 7z, #1397). For an archive whose contents alone are
+  encrypted but whose listing can be read, the command `archive-password` (enter the archive's
+  password) stores the key for browsing (#2177).
+- The Compress dialog lets you choose the compression level (#1454) and individual compression
+  (one separate archive for each selected item, #1478).
+- There is partial extraction, which takes out only the items inside an archive, and extraction that
+  does not create a folder level when the contents are a single folder (#1364).
+- The character encoding of an archive's entry names can be specified again for each archive (the
+  command `archive-encoding`, #1502; LZH file names are handled the same way, #1633).
+- An ISO can be read through its UDF namespace too (#1856).
 
-[分割](operations/commands.md#ファイルの分割) / [結合](operations/commands.md#ファイルの結合)
-はアーカイブとは別の機能で、ファイルを指定サイズごとの連番（`report.pdf.001`,
-`report.pdf.002`, …）に分け、また 1 本へ戻します。圧縮も形式も伴わないバイト操作なので、
-**書き込める場所であればクラウドや接続型ストレージでも使えます**。
+[Split](operations/commands.md) (the "Split a file" section of commands.md) and
+[Join](operations/commands.md) (the "Join files" section of commands.md) are separate from archives:
+they cut a file into numbered pieces of a given size (`report.pdf.001`, `report.pdf.002`, …) and put
+them back into one file. They are plain byte operations with no compression and no format, so
+**they also work on cloud and connection-based storage wherever it is writable**.
 
 ---
 
-## 2. 非同期ファイル操作の実行モデル
+## 2. Execution model of asynchronous file operations
 
-### 基本方針
+### Basic policy
 
-ファイル操作（コピー、移動、削除等）は UI スレッドとは別のバックグラウンドスレッドで実行します。
+File operations (copy, move, delete and so on) run on a background thread separate from the UI
+thread.
 
-### 実行レーン
+### Execution lanes
 
-ジョブは `FileJob::lane()` が返す `JobLane` に応じて 2 つのレーンへ振り分けられます。
+Jobs are sorted into 2 lanes according to the `JobLane` that `FileJob::lane()` returns.
 
-| レーン | 実行方式 | 用途 |
+| Lane | Execution | Use |
 | --- | --- | --- |
-| `Exclusive`（既定） | 投入順の待ち行列を捌く。**既定は直列**。設定「並列実行」を選ぶと、別のドライブ / 共有 / アカウントだけに触れる操作どうしが同時に走る（#1475） | ファイル操作全般（コピー / 移動 / 削除 / 作成 / リネーム / 属性 / 圧縮 / 展開など） |
-| `Concurrent` | ジョブごとにスレッドを生成して**並列**実行 | 読み取り系（一覧取得・ツリー展開・ロール解決・並べ替え計算・プレビュー生成・ショートカット解決）と、他のファイル操作をブロックすべきでない走査（ビュー設定のサブツリー適用・フォルダー同期の走査） |
+| `Exclusive` (default) | Works through a queue in submission order. **The default is serial.** If you choose "Parallel execution" in the settings, operations that touch only different drives / shares / accounts run at the same time (#1475) | File operations in general (copy / move / delete / create / rename / attributes / compress / extract and so on) |
+| `Concurrent` | Spawns a thread for each job and runs them **in parallel** | Read-type work (listing, tree expansion, role resolution, sort computation, preview generation, shortcut resolution) and scans that must not block other file operations (applying view settings to a subtree, the scan of folder sync) |
 
-`Exclusive` レーンでは、実行中の操作の完了を待たずに次の操作を登録でき、登録された順序で
-順次実行されます（FIFO）。同名衝突は上書き / スキップ / 中止をユーザーへ問い合わせて解決し
-（`ConflictResolution`）、キャンセルトークンで実行中のジョブを中断できます。並列実行をオンにしても、
-同じドライブ / 共有 / アカウントに触れる操作どうしの順序は登録順のままです。
+In the `Exclusive` lane the next operation can be registered without waiting for the running one to
+finish, and operations run one after another in the order registered (FIFO). A name conflict is
+resolved by asking the user to overwrite / skip / abort (`ConflictResolution`), and a running job
+can be interrupted with the cancel token. Even with parallel execution turned on, operations that
+touch the same drive / share / account stay in registration order.
 
-**失敗したジョブをレーンが再実行することはありません。** `JobManager` は `FileJob::execute()` を
-1 回だけ呼び、その結果をそのまま完了通知へ渡します。再試行があるのはバックエンド内部の限定的な
-ケース（チャンクアップロードのチャンク単位再送 `MAX_CHUNK_ATTEMPTS`、接続プールが冪等な
-**読み取り**操作に限って行う 1 回だけの再接続、WebDAV が末尾 `/` 補完のために行う 1 回だけの
-再送など）だけで、コピー等の操作全体が自動でやり直されることはありません。
+**The lane never reruns a failed job.** `JobManager` calls `FileJob::execute()` only once and passes
+the result as it is to the completion notification. Retries exist only in limited cases inside a
+backend (resending a chunk of a chunked upload, `MAX_CHUNK_ATTEMPTS`; the single reconnect that the
+connection pool performs only for idempotent **read** operations; the single resend that WebDAV
+performs to add a trailing `/`, and so on); an operation such as a copy is never redone as a whole
+automatically.
 
-### 実行フロー
+### Execution flow
 
 ```text
-1. Request  : ユーザー操作 → CommandHandler → JobManager へジョブ送信
-2. Dispatch : JobManager が FileJob::lane() でレーンを選び、Exclusive はディスパッチャの待ち行列へ
-              （走れるジョブごとにスレッドを起こす）、Concurrent は専用スレッドへ流す
-              （どちらのスレッドも STA で COM 初期化済み）
-3. Execution: FileJob::execute() が対象の FileSystem 実装へ委譲。ローカルは IFileOperation
-              (Win32 API。ただし作成系 create_dir / create_file だけは std::fs。#1705。
-              アクセス拒否のときだけシェル（NewItem）で作り直して昇格する。#2344)、
-              クラウド / SFTP / FTP / WebDAV 等は各実装の転送処理を使う
-4. Progress : 進捗を AppMessage::FileOpProgress に載せ、WM_APP_DISPATCH でメインウィンドウへ
-              PostMessageW する
-5. Update UI: メインウィンドウがメッセージを受け取り、UI を更新（リスト再読み込み等）
+1. Request  : user action → CommandHandler → submit the job to JobManager
+2. Dispatch : JobManager picks the lane with FileJob::lane(); Exclusive goes to the dispatcher's queue
+              (a thread is started for each job that can run), Concurrent goes to a dedicated thread
+              (both kinds of thread are STA with COM initialized)
+3. Execution: FileJob::execute() delegates to the target FileSystem implementation. Local uses
+              IFileOperation (Win32 API; only the creating operations create_dir / create_file use
+              std::fs, #1705. Only on access denied does it recreate the item through the shell
+              (NewItem) and elevate, #2344);
+              cloud / SFTP / FTP / WebDAV and the like use the transfer code of each implementation
+4. Progress : put the progress in AppMessage::FileOpProgress and PostMessageW it to the main window
+              with WM_APP_DISPATCH
+5. Update UI: the main window receives the message and updates the UI (reloads the list and so on)
 ```
 
-### 進捗表示
+### Progress display
 
-- ファイル操作の進捗はプログレスダイアログで表示
-- キャンセルボタンで操作を中断可能
-- 進捗ダイアログを出すかはレーンではなく `op_type` で決まります（読み取り系は出さない）
-- 詳細仕様: [progress.md](ui/dialogs/progress.md) / [ファイル操作ジョブと JobManager](../architecture/file_operation_jobs.md)
-- 完了時アクション（#1460）: 進捗ダイアログの「完了時」コンボでスリープ / 休止状態 / シャットダウンを予約でき、全窓のジョブが終わると 60 秒の取り消せるカウントダウンのあとに 1 回だけ実行します（予約は保存しません）。詳細は [progress.md §12](ui/dialogs/progress.md)
-- 注意喚起（#2669）: ジョブの完了時と、操作の途中で応答待ちになったとき（上書きの確認・書庫のパスワードなど）に、窓が前面に無ければタスクバーのボタンを点滅させ、最小化されていれば元のサイズへ戻します。設定 `[file_operations]` の `attention_flash_taskbar` / `attention_restore_minimized` で個別に有効化します（どちらも既定はオフ）。詳細は [設定・構成 1.18](operations/configuration.md#118-コピー--移動の振る舞いfile_operations)
-- ジョブ一覧と完了履歴（#2019 / #2020）: コマンド `jobs`（ツールメニュー）で、実行中・待機中のジョブを並べて個別に中止でき、完了したジョブの結果とエラー本文をそのセッションのあいだ見返せます。詳細は [progress.md](ui/dialogs/progress.md)
-- 進捗ダイアログはジョブごとに 1 枚出し、2 枚目以降はカスケードで並べます（#2021）。
-- 転送で失敗・スキップした項目は完了時にまとめて一覧表示され、そこから再試行できます（#1904。再試行は無人モードを外して投入します）。詳細は [コマンド仕様](operations/commands.md)
-
----
-
-## 3. 検索・絞り込み
-
-| 機能 | 起動 | 内容 |
-| --- | --- | --- |
-| インクリメンタルサーチ | `Shift+[A-Z]` | 表示中のリストで、入力した文字で始まる項目へカーソルをジャンプする。修飾キーは `[incremental_search]` で変えられる（#1380）。migemo 辞書を設定すればローマ字のまま日本語ファイル名にも当たる（辞書は同梱しない）。一致した箇所は一覧でハイライトされ（#1469）、スクロールバーの横に一致位置のマーカーが出る（#2294）。検索中は `↑` / `↓` で前後の一致へ、`Ctrl+Space` で一致を全マークでき、前方一致と部分一致の切り替え・マークした項目だけを対象にする切り替えもできる（#2293） |
-| 即時フィルター | `/` | 表示中の一覧を入力語でリアルタイムに絞り込む（列挙し直さない） |
-| ツリーの絞り込み | `/`（ツリーにフォーカス中。コマンド `tree-filter`） | ツリーのノードを入力語でリアルタイムに絞り込む。一致したフォルダーとその祖先だけを出し、探すのは読み込み済みのノードだけ（#1447。[ツリービュー仕様](ui/treeview.md#ツリーの絞り込み1447)） |
-| 保持フィルター | `Shift+Enter`（フィルター入力中） | 今の照合語を保持へ移す。保持中はフォルダーを移っても同じ照合語が再構築のたびに再適用される（タブ単位。新規タブ・複製・復元・再起動へは引き継がない、#1347）。**保持中はフォルダーを照合から免除して常に表示する**（入力中の一時的な即時フィルターは従来どおりフォルダーも絞る、#2229）。保持はフォルダー移動をまたいで効くので、フォルダーが見えないと配下へ辿れない。操作への適用設定とは独立 |
-| 検索モード | `S` | 検索語を入力し、結果を `search://` のロケーションとして開く |
-| 空フォルダーの検索 | メニュー | 配下の「実質空のフォルダー」だけを検索結果として開く |
-| サブフォルダーを含めて表示 | メニュー（表示） | 検索語なしで配下の全ファイル・全フォルダーを 1 枚の一覧へ合流させる（`search://{現在フォルダー}?q=&flatten=1`、#1424）。即時フィルター・ソート・「場所」列はそのまま効き、もう一度押すと元のフォルダーへ戻る。表示から落ちるフォルダー（隠し属性・常時非表示パターン）の配下は出さない（#2338） |
-| コマンドパレット | `:` | コマンド名をファジー絞り込みして実行する |
-
-- **保持フィルターは、設定 `[filter] held_scopes_operations`（既定オフ）をオンにすると
-  操作にも効きます**（#2229。トグルは `toggle-held-filter-scope`）。対象はフォルダーを選んだ
-  コピー/移動（メニュー・キー・内部ドラッグ&ドロップ・登録フォルダーへの転送）と
-  フォルダーサイズ計算です。対象外は削除・クリップボード貼り付け・外部からのドラッグ&ドロップ・
-  選択を新規フォルダーへ移動・引き上げ・複製・フォルダー同期・ツリー起点の操作です。
-  照合語にメタデータ条件（`width:` 等、#2572）を含んでも評価されます（#2577）。
-  - フォルダーは配下を辿って照合語に一致するファイルだけを運びます。トップレベルで直接選んだ
-    ファイルは、マスクに関わらず常に対象になります。一致するファイルが 1 件も無いフォルダーは
-    宛先に作りません。
-  - 移動は、運び出したフォルダー自身が空になった場合だけ削除します（一致しないファイルが
-    残っていれば消しません）。
-  - この転送は**必ず確認します**（設定 `[confirmations]` のオン/オフに関わらず、引き上げ
-    #1439 と同じ扱い）。確認の本文にはマスクの注記が付きます。
-  - フォルダーサイズはこのマスクで測った結果を**サイズ列には書かず**、ステータスバーにだけ
-    表示します（マスクという前提込みの数字を、列に残る「そのフォルダーの合計」と混ぜないため）。
-  - コピーの Undo は、宛先に作ったフォルダー（一致したファイルの入れ物）をそのまま残します。
-  - 名前以外の条件（`size:` / `after:` / `type:` など）もファイルに対して評価します。
-    `type:dir` のようにファイルに一致しない条件だけの保持語では、フォルダーを選んでも配下の
-    ファイルは運ばれません。
-- **全フォルダー共通の常時非表示パターン**（設定 `[filter] hide_patterns`、設定ダイアログにも項目があります）に
-  当たる項目は、列挙の時点で一覧から落とします。一時解除のトグルもあります（#1457。
-  [設定・構成 1.13](operations/configuration.md#113-即時フィルターと常時非表示filter)）。
-- **条件付き削除**（コマンド `delete-filtered`、#2240）: 保存したフィルター（`[[saved_filters]]`）の条件に一致する
-  ファイルだけを、選択の中からごみ箱へ送ります。確認で対象のファイル数と一覧を示します。
-  [コマンド仕様](operations/commands.md#条件付き削除)
-- `/` `:` `S` はいずれも Omnibar（アドレス欄兼入力欄）の各モードとして動作します。
-- 検索結果は `search://{基底の正規 URL}?q={検索語}` という 1 つのロケーションになるため、
-  タブ・履歴・戻る / 進むといった通常のナビゲーションにそのまま乗ります。
-- **Everything が起動していれば、ローカルフォルダーの検索はその索引から答えます**（#651）。
-  結果は走査と同じで、Everything が索引しない場所や表せない条件は自動的に走査へ切り替わります。
-  `*.docx` のようなマスクも索引から答えます（`;` や `[` を含むマスクだけは走査になります）。
-  設定 > 検索 > 索引 でオフにできます。
-- ローカルフォルダーのほか、**クラウドフォルダーも検索起点にできます**（Google Drive / OneDrive /
-  SharePoint / Dropbox / Box）。各サービスの検索機能をそのまま使うため速く、`content:`
-  （内容検索）も利用できます。ただし次の 3 つは例外です。
-  - **Google Drive だけは配下をアプリ側で 1 つずつ辿ります**（Google Drive の検索には
-    フォルダー配下を限定する手段がなく、マイドライブ全体の検索も共有アイテムまで拾って
-    しまうため）。件数と階層に応じて時間がかかり、`content:` も使えません。
-  - **Dropbox の内容検索**は Professional / Business 以上のプランでのみ機能します
-    （Basic ではファイル名しか検索対象になりません）。
-  - **検索語が `*` / `?` を含むマスクのときは、サービスの検索は使わずアプリ側で配下を辿ります**
-    （Google Drive と同じ経路。`content:` を併用した場合は内容語でサービス検索し、名前は
-    アプリ側で絞ります）。
-- **SFTP / FTP / WebDAV / S3 のフォルダーも検索起点にできます**（#1388）。サーバー側に検索の
-  仕組みが無いため、配下のフォルダーをアプリ側で 1 つずつ辿ります（件数と階層に応じて時間が
-  かかります。結果は見つかった順に表示され、別の場所へ移動すれば打ち切られます）。
-  `content:`（内容検索）も使えますが、**候補のファイルを 1 件ずつダウンロードして読む**ため、
-  名前や種類で絞ってから使うのが向いています（8 MiB を超えるファイルは読みません。S3 では
-  読んだ分のリクエストと転送量が課金されます）。
-  `in:` は使えません。
-- **ごみ箱も検索起点にできます**。結果一覧からはごみ箱の一覧と同じように復元でき、削除された
-  フォルダーの中までは降りません（元の場所へ戻せるのはごみ箱直下の項目だけのため）。項目の
-  中身と更新日時を取得できないので、`content:` `after:` `empty:folders` は使えません。
-- 検索結果ビューには **場所列**が自動で現れ、各項目の所在フォルダーを検索起点からの相対パスで表示します
-  （ローカル起点に限らず、クラウド起点でも出ます。#1303）。所在は項目のパスを相対化するのではなく、
-  走査が降りてきた道（`FileItem::relative_dir`）から決めるので、パスから親を辿れない id 系の
-  Google Drive / Box でも出ます。
-- 詳細フィルターは Omnibar のトークン文法（`report type:image after:2026-01-01`）で指定します。
-
-| トークン | URL パラメーター | 内容 |
-| --- | --- | --- |
-| `type:` | `&type=` | 種類。拡張子グループ（`executable` / `image` / `audio` / `video` / `document` / `archive` / `folder` / `file`）または生の拡張子（`pdf`） |
-| `after:`（`modified_since:`） | `&modified_since=` | この日付（`YYYY-MM-DD`）以降に更新された項目のみ |
-| `before:` | `&modified_before=` | この日付（`YYYY-MM-DD`）**より前**に更新された項目のみ（`after:` と組み合わせると範囲になる） |
-| `size:` | `&size=` | ファイルサイズ。`>10MB` / `>=10MB` / `<1KB` / `<=1KB` / `1MB..100MB`（両端含む）/ `0`（その値ちょうど）。単位は `B` / `KB` / `MB` / `GB` / `TB`（1024 進、小数可、単位なしはバイト）。フォルダーには一致しない |
-| `attr:` | `&attr=` | Win32 属性。`hidden` / `readonly` / `system`（カンマ区切りで OR、`attr:` を重ねて AND）。**ローカルとシェル名前空間（ごみ箱）でのみ効く**——属性を持たないクラウド・書庫・SFTP/FTP の起点では常に 0 件になる。`attr:hidden` は「隠しファイルを表示」が ON のときだけ意味を持つ（OFF では隠し項目が列挙の時点で落ちている） |
-| `width:` `height:` `pages:` | `&width=` `&height=` `&pages=` | 画像の幅・高さ（画素）と文書のページ数（#2572）。`1920` / `>1920` / `>=` / `<` / `<=` / `800..1920`（両端含む）。整数のみ |
-| `taken:` | `&taken=` | 撮影日時（#2572）。期間 `2024` / `2024-05` / `2024-05-06`（ローカル時刻）、その前に `>` `>=` `<` `<=`、または `2023..2024-06`（両端の期間を含む）。年は 1900〜9999 |
-| `title:` `artist:` `album:` | `&title=` `&artist=` `&album=` | タイトル・アーティスト・アルバム名の部分一致（大文字小文字を区別しない、#2572）。アーティストは複数値のどれかに含まれれば一致。値は空白を含まない 1 トークン（`content:` と同じ制約） |
-| `content:` | `&content=` | ファイルの内容に指定語を含む項目のみ |
-| `empty:folders` | `&empty=folders` | 実質空のフォルダーのみ |
-| `in:` | `&in=`（起点ごとに繰り返す） | 検索する起点フォルダー（#1400）。`;` 区切りで複数指定でき、`in:` を重ねても足される。相対パス（`in:src;docs`）は現在フォルダーから、絶対パス（`in:D:\data`）はそのまま、`D:` はそのドライブのルートとして解決する。指定すると現在フォルダー自身は起点でなくなる。起点が他の起点の配下なら 1 つにまとめる（重複しない）。**ローカルの起点でのみ使える**（クラウド・ごみ箱の起点や URL の指定は「この場所では検索フォルダー（in:）を指定できません」等で断る）。「場所」列は、現在フォルダーの配下にある起点なら現在フォルダーからの相対、外の起点なら `D\data\…`（ドライブ文字は `:` を外す。階層を再現するコピーの宛先フォルダー名にもなるため） |
-| `exclude:` | `&exclude=` | 除外パターン（#1400）。文法は「除外してコピー / 移動」（#1406）と同じ——`;` 区切り、名前 1 段にワイルドカードで一致、末尾 `/` でフォルダーだけに一致（`exclude:node_modules/;*.tmp`）。一致したファイルは結果に出ず、一致したフォルダーはその配下ごと出ない（走査は降りない）。重ねると足される。`a/b` のように途中に区切りを含む値は検索の確定時にトーストで断る。除外した中身を含むフォルダーは `empty:folders` の結果に出ない。クラウドの起点では除外を確かめるためにサービスの検索を使わず配下を辿る（`content:` との併用は不可） |
-
-トークン文法の共通規則: 空白区切りの `key:value` で、未知キーのトークンはそのまま検索語（term）
-に残ります。既知キーでも値が読めなければその条件は無いものとして扱われ（トークン自体は消費されま
-す）、同じキーを 2 回書くと後に書いたほうが勝ちます（`size:` / `before:` 等）。`tag:` / `attr:` だ
-けは例外で、カンマ区切りが **OR**、トークンを重ねると **AND** になります。名前部分（`report` のよ
-うな裸の語）の読み方は検索・即時フィルター（`/`）・タグの自動付与ルールで共通です: `m/…/` と書け
-ば正規表現（#1444。部分一致が既定・大小文字は無視・`(?-i)` で区別可）、それ以外で `*` / `?` を含
-めばワイルドカードマスクの全体一致（`*.docx`。`;` で区切ると「いずれか」、`[0-9]` のような文字集合
-も使える）、どちらでもなければ部分一致です。入力は空白区切りのトークン文法を通るため、正規表現の
-中に素の空白を書くと連続空白が 1 個に畳まれたり、空白で割れた後続の語が `key:value` に見えると
-既知トークンとして食われたりします（`m/^a size:1/` と書くと `size:1/` が `size:` のトークンとして
-食われ、残った `m/^a` が閉じ忘れの正規表現になる）——空白は `\s` で書きます。読めない正規表現の
-扱いは入口で違い、検索（`S`）の確定は理由をトーストで示してモードを畳まず打ち直させ、即時フィル
-ター（`/`）は確定点が無いので黙って「書いたとおりの文字列の部分一致」へ倒れます。`in:` /
-`exclude:` は検索の**範囲**を決めるだけで「何を探すか」ではないため、これだけを打っても検索は始ま
-りません（全件一致の走査を避ける）。また検索でしか意味を持たないので、即時フィルター・タグの自動
-付与ルール・条件付きのコピー / 移動 / 削除では使えません。ルールでは取り除く旨を確認し、条件付きの
-操作では断ります。**即時フィルター（`/`）では黙って無視されます**——`content:` / `tag:` と同じく
-一覧の絞り込みには効かず、保持フィルターを操作にも効かせる設定（`held_scopes_operations`）で
-フォルダーをコピー / 移動しても、除外したつもりの配下はそのまま運ばれます。除外して運ぶには
-「除外してコピー / 移動」を使います。メタデータ条件（`width:` / `height:` / `pages:` / `taken:` /
-`title:` / `artist:` / `album:`、#2572）は OS のプロパティシステムから 1 件ずつ読むので、使える
-入口は検索・即時フィルター・条件付きのコピー / 移動 / 削除（#2577）・パターン一括マーク・タグの自動付与ルール・
-ユーザーコマンドの `when`（#2578）です。検索は名前・種類などの安い条件を通ったファイルだけを読み
-（索引・サービスの検索へは送らず後段で絞る）、絶対パスを持たない起点（クラウド・SFTP/FTP 等）では
-`attr:` と同じく 0 件になります。即時フィルターは表示中フォルダーの全件走査（メタデータ列の並べ替えと
-同じ走査）を起こし、走査が済むまで未走査の項目を隠して「メタデータを読み込み中…」と表示します。
-値の無いファイルとフォルダーは常に不一致です（保持フィルターではフォルダーを従来どおり表示）。
-条件付きのコピー / 移動 / 削除と、保持フィルターを操作にも効かせる設定
-（`held_scopes_operations`）の範囲（フォルダーを選んだコピー / 移動・フォルダーサイズ）では、
-ジョブが配下のファイルを 1 件ずつ読んで評価します（#2577）。名前・サイズ・日付・種類の安い条件を
-先に当て、通ったファイルだけを読みます。読めないもの（フォルダー・絶対パスを持たない起点の項目・
-シェルで指せない異常名）は不一致で、クラウド・SFTP/FTP・書庫などローカル実体の無い起点では
-メタデータ条件は 0 件です（検索・即時フィルターと同じ）。条件付き操作で直接選んだファイルも、
-メタデータ条件を含む条件なら名前などで落としたあとに値を読んで判定し、不一致なら運ばず消しません
-（保持スコープでは従来どおり直接選んだファイルは常に対象）。メタデータ条件だけの保持語でも状態バーの
-「操作にも適用」は出ます。パターン一括マークは、表示中の行に未走査のファイルがあれば同じ全件走査を起こし、走査が済んでから
-1 回だけマークします（その時点でまだ読めていない行は不一致）。タグの自動付与ルールは、メタデータ
-条件のルールがある間、その「場所」に入るフォルダーを開くと同じ走査を起こし、走査済みの値でバッジ・
-「タグ」列を出します（未走査の間は付きません）。検索の `tag:` はバッジと食い違わないよう、その場で
-ファイルから読んで評価します。ユーザーコマンドの `when` は走査を起こさず、一覧が既に走査済みの値
-（メタデータでの並べ替え・グループ化・絞り込み中、またはメタデータ条件のタグルールで走査された
-フォルダー）だけで評価し、未走査の項目ではその登録を出しません。
-値は空白で割れるため、空白を含むパス（`C:\Program Files`）は `in:` に書けませ
-ん。否定（`-` 接頭辞）・引用符によるフレーズ指定は現時点では未対応です。名前付きで条件を保存し呼び出す機能（#1451）はトークンを増やさず、
-`[[saved_filters]]` への保存と[プリセットで絞り込み](operations/commands.md#プリセットで絞り込み) /
-[保存したフィルターで検索](operations/commands.md#保存したフィルターで検索)からの呼び出しで実現
-しました。転送そのものの除外パターン（`;` 区切り・名前 1 段・末尾 `/` でフォルダー限定）は、
-検索トークンとは別の入口 `copy-excluding` / `move-excluding`（#1406）で扱います。
-
-詳細仕様: [インクリメンタルサーチ](operations/incremental_search.md) / [検索バックエンド](../development/search_backends.md)
+- The progress of a file operation is shown in the progress dialog
+- The Cancel button interrupts the operation
+- Whether a progress dialog appears is decided by `op_type`, not by the lane (read-type work shows none)
+- Detailed specification: [progress.md](ui/dialogs/progress.md) / [file operation jobs and JobManager](../architecture/file_operation_jobs.md)
+- Finish action (#1460): the "When done" combo of the progress dialog can schedule sleep / hibernate / shutdown, which runs only once after a 60-second countdown that can be canceled, when the jobs of all windows have finished (the schedule is not saved). For details see [progress.md §12](ui/dialogs/progress.md)
+- Attention (#2669): when a job completes, and when an operation stops midway waiting for an answer (an overwrite confirmation, an archive password and so on), the taskbar button flashes if the window is not in front, and the window is restored to its previous size if it is minimized. Each is enabled separately with `attention_flash_taskbar` / `attention_restore_minimized` in the `[file_operations]` settings (both are off by default). For details see [Configuration 1.18](operations/configuration.md#118-コピー--移動の振る舞いfile_operations)
+- Job list and completion history (#2019 / #2020): the command `jobs` (Tools menu) lists the running and waiting jobs and cancels each one individually, and lets you look back at the results and error text of finished jobs for the length of the session. For details see [progress.md](ui/dialogs/progress.md)
+- The progress dialog appears once per job, and the second and later ones are cascaded (#2021).
+- Items that failed or were skipped in a transfer are listed together on completion, and you can retry from that list (#1904; a retry is submitted with unattended mode removed). For details see the [command specification](operations/commands.md)
 
 ---
 
-## 4. 表示・ビュー
+## 3. Search and filtering
 
-- **表示モード**: 詳細表示とグリッド（大アイコン）表示を切り替えられます。グリッドではサムネイルを
-  背景ジョブで生成し、可視範囲のぶんだけ解決してキャッシュします。
-  圧縮ファイルの中の画像（ZIP / 7z / RAR など）もサムネイルになります（鍵の要る書庫は尋ねずにアイコンのまま）。
-- **プレビューペイン**（`F3`）: 選択ファイルの中身を横のペインに表示します。画像は WIC でデコードし、
-  テキストはエンコーディングを判定して表示、それ以外は OS の `IPreviewHandler`（PDF 等）へ委ねます。
-  テキストの判定は BOM → UTF-8 妥当性の順で、どちらでもないバイト列は**システムの ANSI コード
-  ページ**（`GetACP`）として読みます。日本語環境なら Shift_JIS、簡体字中国語なら GBK、韓国語なら
-  EUC-KR/UHC、繁体字中国語なら Big5、その他は Windows-874 / Windows-1250〜1258 と、Windows が
-  ANSI コードページとして取りうる値をすべてその文字コードで復号します。判定した文字コードは
-  詳細情報の「文字コード」行に出ます。それでも化ける場合は、プレビューの右クリック →
-  「文字コードを指定して再表示」（またはメニュー「表示」→ 同項目・コマンド
-  `preview-encoding`）から UTF-8 / UTF-16LE /
-  UTF-16BE / Shift_JIS / EUC-JP / ISO-2022-JP / GBK / EUC-KR / Big5 / Windows-1251 /
-  Windows-1252 を手で選べます。指定はそのファイルを表示しているあいだだけ有効で、選択が動けば
-  自動判別へ戻ります（読み直しは発生しません）。
-- **詳細タブ（Info Pane, #1507）**: プレビューペインの上端の［詳細｜プレビュー］タブで切り替えます
-  （表示メニュー「詳細ペイン」・コマンド `toggle-info-pane`。既定キーはありません）。カーソル行の
-  名前・種類・場所・サイズ・作成日時・更新日時・属性に加え、ローカルのファイルなら撮影日時・画像サイズ・
-  タイトル・アーティスト・アルバム・ページ数を**値のあるものだけ**非同期に読んで並べます。マーク 2 件
-  以上では件数・合計サイズ・**全部に共通するタグ**を出します。タグはチップで並び、チップのクリックで
-  そのタグの横断ビュー（`tag://{id}`）へ移動、「×」で手動付与を外し（ルールだけが配るタグには出ない）、
-  「＋」でタグのクイック付与ポップアップを開きます。詳細タブのあいだはプレビューを生成しません。
-- **フローティングプレビュー（#1443）**: サイドペインをフローティングの別窓で表示できます（表示メニュー
-  「プレビューを別窓で表示」・コマンド `toggle-preview-window`。既定キーはありません）。同じ中身
-  （プレビュー/詳細タブ・送り・スライドショー・検索・画像操作）を別窓へ付け替えます。別窓は既定で
-  常に最前面（`toggle-preview-window-topmost` で切替）で、表示は非アクティブのままフォーカスは一覧に
-  残ります。位置・大きさ・別窓かどうかは `[window]` に保存されます。
-- **プレビューハンドラーの隔離**（#1363）: `IPreviewHandler` は表示ごとに専用のスレッドで生成・操作し、
-  本体の UI スレッドはその完了を待ちません。生成を待つ間は「読み込み中…」を出し、15 秒以内に
-  応答が無ければ表示を打ち切って「この形式のプレビューを担うプログラムが応答しないため、表示を打ち切りました」の
-  メタ表示へ切り替えます。応答しなかったハンドラーは、止まった処理のどれかが戻ってくるまで同じ
-  形式のファイルでも呼ばずに同じ表示を出します（止まった相手へ呼び出しを積み上げないため）。
-  締切は選択を移して表示しなくなった読み込みにも掛かるので、選択を素早く送っている間に 15 秒を
-  超えた読み込みがあれば、そのハンドラーはやはり戻ってくるまで呼ばれません。
-  同じハンドラーの読み込みは 1 本ずつ行います（#2482）。読み込み中に同じ形式のファイルへ選択を
-  移すと「読み込み中…」のまま待ち、前の読み込みが終わった時点で**最後に選んだファイル**を
-  読み込みます（途中で通り過ぎたファイルは読み込みません）。前の読み込みが 15 秒を超えた場合は
-  待たずに上の「応答しない」表示へ切り替わります。止まったハンドラーへ選択を送り続けても
-  読み込みが積み上がらないので、戻ってきた後の表示も待たされません。
-  ハンドラーのプロセスは強制終了しません（Office 系は利用者が開いている文書と同じプロセスの
-  ことがあるため）。ほとんどのハンドラーは prevhost.exe や各アプリのプロセスで動くのでクラッシュも
-  本体へ及びませんが、サロゲートを持たない in-proc ハンドラーのクラッシュは本体ごと落ちます。
-  in-proc ハンドラーが描画中に止まった場合も、表示中は切り離せますが、その窓は本体の窓の子なので
-  ウィンドウを閉じるときに本体が待たされることがあります。
-- **自動読み込みの除外**（#1471）: 設定 `[preview] excludes`（設定ダイアログの「プレビュー」）に
-  書いたパターンに当たるファイルは、選んでも本文を読み込まず、詳細と案内文だけを出します。
-  `\\*` でネットワーク上のすべて、`L:\*` でドライブ丸ごと、`*.pdf` で拡張子ごと外せます
-  （区切りか `:` を含めば場所、含まなければ名前）。読みたいときはプレビューの右クリック
-  「このファイルを読み込む」（コマンド `preview-load-excluded`）で読み込みます。
-- **プレビューのファイル送りとスライドショー**（#1408 / #2015）: コマンド `preview-next` / `preview-prev`
-  （既定キーなし）で、プレビューが映す対象を同じフォルダーの前後のファイルへ送れます。設定 `[preview] advance_across_folders`（既定オフ）で、フォルダーの端に
-  達したとき隣のフォルダーへ続けて閲覧できます。スライドショーは同じ送りを一定間隔（設定
-  `slideshow_interval_secs`、既定 5 秒）で自動に行います（コマンド `preview-slideshow`）。詳細は
-  [コマンド仕様](operations/commands.md#プレビューのファイル送り) /
-  [スライドショー](operations/commands.md#プレビューのスライドショー)。
-- **プレビューの操作**（#1362）: プレビューペインは `Tab` 巡回の立ち寄り先（並びの末尾）で、
-  クリックでもフォーカスが入ります。
-  - *テキスト*: マウスでの範囲選択と `Ctrl+C` でのコピー、縦スクロール、`PageUp` / `PageDown` /
-    `Home` / `End` / `Ctrl+A` に対応します（本文は読み取り専用の EDIT で、編集はできません）。
-    本文は既定で**先頭 256KiB** まで読み、続きがあるときは末尾に「…（以下省略）」を出します。
-    続きが要るときは右クリックの「本文をすべて読み込む」（メニュー「表示」・コマンド
-    `preview-load-full` も同じ）で **8MiB まで**読み直します。既定を上げていないのは、本文を
-    EDIT へ載せる費用が UI スレッドで約 93 ms/MiB あり、**選択を 1 つ動かすたびに払う**ため
-    です（#2002）。8MiB も超えるファイルは読み直しても同じ位置で切れるので、注記が
-    「ビューアー（`V`）で開いてください」に変わります。文字コードの手動指定は読み直しを
-    跨いで保たれます。
-    `/` でペイン下端に検索バーが開き、打鍵のたびに次の候補へ飛びます。`Enter` で次、`Shift+Enter`
-    で前、`Esc` または `Tab` で閉じて本文へ戻ります。帯の右端に `3 / 17` のように現在位置と件数が
-    出て、一致が無ければ「見つかりません」を警告色で表示します。照合は大文字小文字を区別せず、
-    重なりは取りません。**強調されるのは現在の候補だけ**で、全候補の同時強調は行いません。
-    `Alt`+ドラッグ（`Alt+Shift` で伸長）か `Alt+Shift+↑/↓/←/→/Home/End` で矩形（ブロック）選択ができ、
-    `Ctrl+C` と右クリックでコピーします（#2003 / #2050）。
-  - *画像*: `Ctrl+ホイール`でカーソル位置を基準に 25%〜800% までズームし、ダブルクリックで
-    フィット⇄等倍を切り替えます。拡大して枠に収まらなくなったらドラッグでパンでき、ホイール単体は
-    縦方向のパンになります。表示するファイルが変わるとフィット表示へ戻ります。
-    右クリック（メニューは画像用に切り替わる）から**左右 90 度の回転・左右反転・上下反転・
-    等倍表示・全体表示・画像のコピー**ができます。コマンドパレット（`:`）と `[keybindings]`
-    からも同じ操作を呼べます（コマンド名は `preview-rotate-left` / `preview-rotate-right` /
+| Feature | Start | Description |
+| --- | --- | --- |
+| Incremental search | `Shift+[A-Z]` | In the list on display, jumps the cursor to the item that starts with the typed characters. The modifier key can be changed with `[incremental_search]` (#1380). If you set a migemo dictionary, romaji also matches Japanese file names (the dictionary is not bundled). The matched part is highlighted in the list (#1469), and a marker for the match positions appears beside the scroll bar (#2294). While searching, `↑` / `↓` go to the previous / next match, `Ctrl+Space` marks all the matches, and you can also switch between prefix match and partial match and restrict the target to marked items only (#2293) |
+| Quick filter | `/` | Narrows the list on display in real time by the typed words (does not enumerate again) |
+| Tree filter | `/` (while the tree has focus; the command `tree-filter`) | Narrows the nodes of the tree in real time by the typed words. Only the matching folders and their ancestors are shown, and only nodes that are already loaded are searched (#1447; [tree view specification](ui/treeview.md) (the "Tree filter (#1447)" section)) |
+| Held filter | `Shift+Enter` (while typing a filter) | Moves the current matching words into the held state. While held, the same matching words are applied again at every rebuild even when you move to another folder (per tab; not carried over to a new tab, a duplicate, a restore or a restart, #1347). **While held, folders are exempt from matching and are always shown** (the temporary quick filter being typed narrows folders as before, #2229). A held filter works across folder moves, so if folders were not visible you could not walk down into them. It is independent of the setting that applies it to operations |
+| Search mode | `S` | Enter search words and open the result as a `search://` location |
+| Empty folder search | Menu | Opens only the "effectively empty folders" below as the search result |
+| Include subfolders | Menu (View) | With no search words, merges every file and folder below into a single list (`search://{current folder}?q=&flatten=1`, #1424). The quick filter, sorting and the Location column work as they are, and pressing it again returns to the original folder. Folders that drop out of the view (hidden attribute, always-hidden patterns) are not expanded below (#2338) |
+| Command palette | `:` | Fuzzy-filters command names and runs one |
+
+- **A held filter also works on operations when the setting `[filter] held_scopes_operations`
+  (off by default) is turned on** (#2229; the toggle is `toggle-held-filter-scope`). The targets are
+  copy / move with a folder selected (menu, key, internal drag and drop, transfer to a bookmark) and
+  folder size calculation. The non-targets are delete, clipboard paste, drag and drop from outside,
+  moving the selection to a new folder, lift, duplicate, folder sync, and operations that start from
+  the tree. Metadata conditions in the matching words (`width:` and so on, #2572) are evaluated too
+  (#2577).
+  - A folder is walked below and carries only the files that match the matching words. A file
+    selected directly at the top level is always a target regardless of the mask. A folder with no
+    matching file at all is not created at the destination.
+  - A move deletes the folder it carried out only when that folder itself became empty (it is not
+    removed if a non-matching file remains).
+  - This transfer is **always confirmed** (regardless of the on/off of the `[confirmations]`
+    settings, the same treatment as lift, #1439). The text of the confirmation carries a note about
+    the mask.
+  - The folder size measured with this mask is **not written to the Size column** and is shown only
+    in the status bar (so that a number that comes with the premise of a mask is not mixed with the
+    "total of that folder" that stays in the column).
+  - Undo of a copy leaves the folders created at the destination (the containers of the matched
+    files) as they are.
+  - Conditions other than the name (`size:` / `after:` / `type:` and so on) are also evaluated
+    against files. With a held word made only of a condition that does not match files, such as
+    `type:dir`, the files below are not carried even if you select a folder.
+- **Items that match the always-hidden patterns common to all folders** (the setting
+  `[filter] hide_patterns`, which also has an entry in the settings dialog) are dropped from the list
+  at the time of enumeration. There is also a toggle to lift them temporarily (#1457;
+  [Configuration 1.13](operations/configuration.md#113-即時フィルターと常時非表示filter)).
+- **Filtered delete** (the command `delete-filtered`, #2240): sends to the Recycle Bin only the files,
+  within the selection, that match the conditions of a saved filter (`[[saved_filters]]`). The
+  confirmation shows the number of target files and a list.
+  [Command specification](operations/commands.md) (the "Filtered delete" section of commands.md)
+- `/` `:` `S` each work as a mode of the address bar (the address bar that doubles as the input field).
+- A search result becomes a single location of the form
+  `search://{canonical URL of the base}?q={search words}`, so it rides on ordinary navigation such as
+  tabs, history and back / forward as it is.
+- **If Everything is running, a search of a local folder is answered from its index** (#651). The
+  result is the same as a scan, and places that Everything does not index and conditions it cannot
+  express switch to a scan automatically. A mask such as `*.docx` is also answered from the index
+  (only a mask that contains `;` or `[` becomes a scan). It can be turned off in Settings > Search >
+  Index.
+- Besides local folders, **a cloud folder can also be the start of a search** (Google Drive /
+  OneDrive / SharePoint / Dropbox / Box). Each service's own search is used as it is, so it is fast,
+  and `content:` (content search) is available. The following 3 are exceptions, however.
+  - **Only Google Drive walks the items below one at a time on the application side** (Google Drive's
+    search has no way to limit the search to below a folder, and a search of the whole My Drive picks
+    up shared items too). It takes time depending on the count and depth, and `content:` cannot be
+    used either.
+  - **Dropbox content search** works only on Professional / Business and higher plans (on Basic only
+    file names are searched).
+  - **When the search word is a mask containing `*` / `?`, the service's search is not used and the
+    application walks the items below** (the same route as Google Drive. When `content:` is combined,
+    the service search is done with the content word and the name is narrowed on the application
+    side).
+- **SFTP / FTP / WebDAV / S3 folders can also be the start of a search** (#1388). The server has no
+  search mechanism, so the application walks the folders below one at a time (it takes time depending
+  on the count and depth. Results are shown in the order found, and the search is cut off if you move
+  to another location). `content:` (content search) is also available, but because it **downloads
+  and reads the candidate files one at a time**, it is best used after narrowing by name or type
+  (files over 8 MiB are not read. On S3 the requests and the transfer for the part read are billed).
+  `in:` cannot be used.
+- **The Recycle Bin can also be the start of a search.** From the result list you can restore as in
+  the Recycle Bin list, and the search does not descend into deleted folders (because only the items
+  directly in the Recycle Bin can be returned to their original location). The contents and the
+  modified time of an item cannot be obtained, so `content:` `after:` `empty:folders` cannot be used.
+- A search result view automatically shows a **Location column** that displays the folder where each
+  item sits as a path relative to the start of the search (it appears for cloud starts too, not only
+  local ones, #1303). The location is not derived by making the item's path relative; it is decided
+  from the way down that the scan took (`FileItem::relative_dir`), so it also appears for the
+  id-based Google Drive / Box, where the parent cannot be followed from the path.
+- Detailed filters are specified with the address bar's token grammar
+  (`report type:image after:2026-01-01`).
+
+| Token | URL parameter | Description |
+| --- | --- | --- |
+| `type:` | `&type=` | Kind. An extension group (`executable` / `image` / `audio` / `video` / `document` / `archive` / `folder` / `file`) or a raw extension (`pdf`) |
+| `after:` (`modified_since:`) | `&modified_since=` | Only items modified on or after this date (`YYYY-MM-DD`) |
+| `before:` | `&modified_before=` | Only items modified **before** this date (`YYYY-MM-DD`) (combined with `after:` it becomes a range) |
+| `size:` | `&size=` | File size. `>10MB` / `>=10MB` / `<1KB` / `<=1KB` / `1MB..100MB` (both ends included) / `0` (exactly that value). The units are `B` / `KB` / `MB` / `GB` / `TB` (powers of 1024, decimals allowed, no unit means bytes). Does not match folders |
+| `attr:` | `&attr=` | Win32 attributes. `hidden` / `readonly` / `system` (comma-separated is OR, repeating `attr:` is AND). **Effective only in local and the shell namespace (Recycle Bin)**; at a cloud, archive or SFTP/FTP start, which have no attributes, it always gives 0 results. `attr:hidden` has meaning only while "Show hidden files" is ON (when OFF, hidden items have already dropped out at enumeration) |
+| `width:` `height:` `pages:` | `&width=` `&height=` `&pages=` | The width and height of an image (in pixels) and the page count of a document (#2572). `1920` / `>1920` / `>=` / `<` / `<=` / `800..1920` (both ends included). Integers only |
+| `taken:` | `&taken=` | Date taken (#2572). A period `2024` / `2024-05` / `2024-05-06` (local time), optionally preceded by `>` `>=` `<` `<=`, or `2023..2024-06` (the periods at both ends are included). Years 1900 to 9999 |
+| `title:` `artist:` `album:` | `&title=` `&artist=` `&album=` | Partial match on the title, artist and album name (case-insensitive, #2572). The artist matches if it is contained in any of several values. The value is a single token with no spaces (the same restriction as `content:`) |
+| `content:` | `&content=` | Only items whose file contents include the given word |
+| `empty:folders` | `&empty=folders` | Only effectively empty folders |
+| `in:` | `&in=` (repeated for each start) | The start folders to search (#1400). Several can be given separated by `;`, and repeating `in:` adds to them. A relative path (`in:src;docs`) is resolved from the current folder, an absolute path (`in:D:\data`) is used as it is, and `D:` is resolved as the root of that drive. When specified, the current folder itself is no longer a start. If a start is below another start, they are merged into one (no duplicates). **Usable only for local starts** (a cloud or Recycle Bin start, or a specification in a URL, is refused with "Search folders (in:) cannot be specified for this location" and the like). The Location column is relative to the current folder for a start below the current folder, and `D\data\…` for a start outside it (the drive letter loses its `:`, because it also becomes the name of the destination folder of a hierarchy-preserving copy) |
+| `exclude:` | `&exclude=` | Exclusion patterns (#1400). The grammar is the same as "Copy / Move excluding patterns" (#1406): separated by `;`, matched with wildcards against one level of name, and a trailing `/` matches folders only (`exclude:node_modules/;*.tmp`). A matching file does not appear in the result, and a matching folder does not appear together with everything below it (the scan does not descend). Repeating adds to it. A value with a separator in the middle such as `a/b` is refused with a toast when the search is confirmed. A folder that contains excluded contents does not appear in the result of `empty:folders`. At a cloud start, to check the exclusion the application walks the items below instead of using the service's search (it cannot be combined with `content:`) |
+
+Common rules of the token grammar: it is `key:value` separated by spaces, and a token with an unknown
+key is left as it is in the search term. Even for a known key, if the value cannot be read the
+condition is treated as absent (the token itself is still consumed), and writing the same key twice
+makes the later one win (`size:` / `before:` and so on). Only `tag:` / `attr:` are exceptions: a
+comma-separated list is **OR**, and repeating the token is **AND**. How the name part (a bare word
+such as `report`) is read is common to search, the quick filter (`/`) and the automatic tagging rules
+of tags: if you write `m/…/` it is a regular expression (#1444; partial match by default, case is
+ignored, and `(?-i)` makes it case-sensitive); otherwise, if it contains `*` / `?` it is a
+whole-name match of a wildcard mask (`*.docx`; separating with `;` means "any of", and a character
+set such as `[0-9]` can be used too); if it is neither, it is a partial match. The input goes through
+the space-separated token grammar, so a bare space inside a regular expression is folded (consecutive
+spaces become 1), and a following word split off by the space can look like `key:value` and be eaten
+as a known token (writing `m/^a size:1/` makes `size:1/` eaten as a `size:` token, and the remaining
+`m/^a` becomes a regular expression whose closing was forgotten); write a space as `\s`. How an
+unreadable regular expression is handled differs by entry point: confirming a search (`S`) shows the
+reason in a toast and does not close the mode, so that you can retype, while the quick filter (`/`)
+has no confirmation point and silently falls back to "a partial match of the string exactly as
+written". `in:` / `exclude:` only decide the **scope** of the search, not "what to look for", so
+typing only these does not start a search (to avoid a scan that matches everything). Also, since they
+have meaning only in search, they cannot be used in the quick filter, the automatic tagging rules of
+tags, or conditional copy / move / delete. A rule confirms that they will be removed, and a
+conditional operation refuses them. **The quick filter (`/`) silently ignores them**: like `content:`
+/ `tag:` they have no effect on narrowing the list, and even if you copy / move a folder with the
+setting that makes a held filter work on operations too (`held_scopes_operations`), the contents
+below that you thought you had excluded are carried as they are. To exclude and carry, use "Copy /
+Move excluding patterns". Metadata conditions (`width:` / `height:` / `pages:` / `taken:` / `title:`
+/ `artist:` / `album:`, #2572) are read one file at a time from the OS property system, so the usable
+entry points are search, the quick filter, conditional copy / move / delete (#2577), pattern mass
+marking, the automatic tagging rules of tags, and the `when` of user commands (#2578). Search reads
+only the files that passed the cheap conditions such as name and kind (it does not send them to the
+index or to the service's search, and narrows afterwards), and at a start that has no absolute path
+(cloud, SFTP/FTP and so on) it gives 0 results, as `attr:` does. The quick filter causes a scan of
+all the items of the folder on display (the same scan as sorting by a metadata column), hides the
+not-yet-scanned items until the scan is done, and shows "Reading metadata…". A file or folder with no
+value never matches (a held filter still shows folders as before). In the range of conditional copy /
+move / delete and of the setting that makes a held filter work on operations too
+(`held_scopes_operations`) (copy / move with a folder selected, and folder size), the job reads and
+evaluates the files below one at a time (#2577). It applies the cheap conditions of name, size, date
+and kind first and reads only the files that passed. What cannot be read (folders, items at a start
+with no absolute path, and abnormal names that the shell cannot point at) is a mismatch, and at a
+start with no local entity such as a cloud, SFTP/FTP or an archive the metadata conditions give 0
+results (the same as search and the quick filter). A file selected directly in a conditional
+operation is also judged, if the condition contains a metadata condition, by reading its value after
+dropping it by name and the like, and if it does not match it is not carried and not deleted (with
+the held scope, a directly selected file is always a target as before). Even for a held word of
+metadata conditions only, "also applied to operations" appears in the status bar. Pattern mass
+marking causes the same full scan if the rows on display include an unscanned file, and marks only
+once after the scan is done (a row that still cannot be read at that point is a mismatch). While a
+tag's automatic tagging rule with a metadata condition exists, opening a folder that falls under its
+"Location" causes the same scan, and the badge and the "Tags" column are shown with the scanned
+values (nothing is attached while unscanned). `tag:` in a search is evaluated by reading from the
+file on the spot, so that it does not disagree with the badge. The `when` of a user command causes no
+scan: it is evaluated only with values the list has already scanned (while sorting, grouping or
+narrowing by metadata, or in a folder scanned for a tag rule with a metadata condition), and the
+entry is not listed for an unscanned item. Because the value is split at spaces, a path containing a
+space (`C:\Program Files`) cannot be written in `in:`. Negation (the `-` prefix) and phrase
+specification by quotation marks are unsupported at present. The feature of saving conditions under
+a name and calling them up (#1451) is realized without adding tokens, by saving to
+`[[saved_filters]]` and calling from [Filter by Preset](operations/commands.md) (the "Filter by
+preset" section of commands.md) / [Search with a saved filter](operations/commands.md) (the "Search
+with a saved filter" section of commands.md). The exclusion patterns of the transfer itself
+(separated by `;`, one level of name, a trailing `/` limits to folders) are handled by a different
+entry point from the search tokens, `copy-excluding` / `move-excluding` (#1406).
+
+Detailed specification: [Incremental search](operations/incremental_search.md) / [search backends](../development/search_backends.md)
+
+---
+
+## 4. Display and views
+
+- **View modes**: you can switch between the details view and the grid (large icon) view. In the
+  grid, thumbnails are generated by background jobs, resolved only for the visible range, and cached.
+  Images inside archives (ZIP / 7z / RAR and so on) also become thumbnails (an archive that needs a
+  key stays as an icon without asking).
+- **Preview pane** (`F3`): shows the contents of the selected file in a side pane. Images are decoded
+  with WIC, text is displayed after its encoding is detected, and everything else is handed to the
+  OS's `IPreviewHandler` (PDF and so on). Text detection goes in the order BOM → UTF-8 validity, and
+  a byte sequence that is neither is read as the **system's ANSI code page** (`GetACP`). Every value
+  Windows can take as an ANSI code page is decoded with that character encoding: Shift_JIS in a
+  Japanese environment, GBK for Simplified Chinese, EUC-KR/UHC for Korean, Big5 for Traditional
+  Chinese, and otherwise Windows-874 / Windows-1250 to 1258. The detected encoding appears in the
+  "Encoding" row of the details. If the text is still garbled, you can choose by hand from UTF-8 /
+  UTF-16LE / UTF-16BE / Shift_JIS / EUC-JP / ISO-2022-JP / GBK / EUC-KR / Big5 / Windows-1251 /
+  Windows-1252 through the right-click on the preview → "Reopen with Encoding" (or the same entry of
+  the View menu, or the command `preview-encoding`). The choice is effective only while that file is
+  displayed, and when the selection moves it returns to automatic detection (no re-reading occurs).
+- **Details tab (Info Pane, #1507)**: switched with the [Details | Preview] tabs at the top of the
+  preview pane (the View menu's "Details Pane" and the command `toggle-info-pane`; there is no
+  default key). Besides the name, kind, location, size, created time, modified time and attributes of
+  the cursor row, for a local file it reads asynchronously and lists the date taken, image size,
+  title, artist, album and page count, **only those that have a value**. With 2 or more marks it
+  shows the count, the total size and the **tags common to all of them**. Tags are lined up as chips;
+  clicking a chip moves to the cross-location view of that tag (`tag://{id}`), "×" removes a manual
+  assignment (it does not appear on a tag that only a rule hands out), and "+" opens the quick
+  tagging popup for tags. No preview is generated while the Details tab is showing.
+- **Floating preview (#1443)**: the side pane can be shown in a separate floating window (the View
+  menu's "Show Preview in Separate Window" and the command `toggle-preview-window`; there is no
+  default key). The same contents (the Preview / Details tabs, stepping, slideshow, search, image
+  operations) are moved to the separate window. The separate window is always on top by default
+  (switch with `toggle-preview-window-topmost`), and it is displayed without being activated, so the
+  focus stays in the list. The position, the size and whether it is a separate window are saved in
+  `[window]`.
+- **Isolation of preview handlers** (#1363): an `IPreviewHandler` is created and operated on a
+  dedicated thread for each display, and the main UI thread does not wait for it to finish. While
+  waiting for creation it shows "Loading…", and if there is no response within 15 seconds it cuts off
+  the display and switches to the metadata display "The program that previews this file type stopped
+  responding, so the preview was abandoned". A handler that did not respond is not called even for
+  files of the same format until one of the stalled calls comes back, and the same display is shown
+  (so that calls are not piled up on a stalled counterpart). The deadline also applies to a load
+  whose selection has moved on and is no longer displayed, so if a load exceeded 15 seconds while you
+  were stepping quickly through the selection, that handler is still not called until it comes back.
+  Loads by the same handler are done one at a time (#2482). If you move the selection to a file of
+  the same format during a load, it keeps waiting at "Loading…", and when the previous load finishes
+  it loads **the file you chose last** (files passed on the way are not loaded). If the previous load
+  has exceeded 15 seconds, the display switches to the "not responding" display above without waiting.
+  Even if you keep sending selections to a stalled handler, loads do not pile up, so the display after
+  it comes back is not kept waiting either. The handler's process is not forcibly terminated (an
+  Office-type handler may be in the same process as a document the user has open). Most handlers run
+  in prevhost.exe or the process of each application, so a crash does not reach the main program
+  either, but the crash of an in-proc handler that has no surrogate takes down the main program with
+  it. If an in-proc handler stalls while drawing, it can be detached while on display, but since that
+  window is a child of the main program's window, closing the window can sometimes make the main
+  program wait.
+- **Exclusion from automatic loading** (#1471): a file that matches a pattern written in the setting
+  `[preview] excludes` ("Preview" in the settings dialog) does not have its body loaded when selected,
+  and only the details and a guidance message are shown. `\\*` excludes everything on the network,
+  `L:\*` a whole drive, and `*.pdf` a whole extension (if it contains a separator or `:` it is a
+  location, otherwise a name). When you want to read it, load it with the preview's right-click "Load
+  This File" (the command `preview-load-excluded`).
+- **Stepping through files in the preview and the slideshow** (#1408 / #2015): the commands
+  `preview-next` / `preview-prev` (no default key) step what the preview shows to the previous / next
+  file in the same folder. With the setting `[preview] advance_across_folders` (off by default) you can
+  keep browsing into the neighboring folder when you reach the end of a folder. The slideshow performs
+  the same stepping automatically at a fixed interval (the setting `slideshow_interval_secs`, 5
+  seconds by default; the command `preview-slideshow`). For details see the
+  [command specification](operations/commands.md) (the "Stepping through files in the preview" section
+  of commands.md) / [slideshow](operations/commands.md) (the "Slideshow in the preview" section of
+  commands.md).
+- **Operating the preview** (#1362): the preview pane is a stop (at the end of the order) in the `Tab`
+  cycle, and clicking also gives it focus.
+  - *Text*: supports range selection with the mouse and copying with `Ctrl+C`, vertical scrolling,
+    `PageUp` / `PageDown` / `Home` / `End` / `Ctrl+A` (the body is a read-only EDIT and cannot be
+    edited). By default the body is read up to the **first 256KiB**, and when there is more, "…
+    (truncated — right-click and choose “Load the Whole Text” to see the rest)" is shown at the end.
+    When you need the rest, the right-click "Load the Whole Text" (the same as the View menu entry and
+    the command `preview-load-full`) rereads **up to 8MiB**. The default is not raised because the
+    cost of putting the body into an EDIT is about 93 ms/MiB on the UI thread and is **paid every time
+    the selection moves** (#2002). A file over 8MiB is cut at the same position even when reread, so
+    the note changes to "open it in the viewer (`V`) for the whole text". A manual choice of encoding is
+    kept across rereads.
+    `/` opens a search bar at the bottom edge of the pane and jumps to the next candidate at every
+    keystroke. `Enter` goes to the next, `Shift+Enter` to the previous, and `Esc` or `Tab` closes it and
+    returns to the body. The current position and count such as `3 / 17` appear at the right end of the
+    band, and when there is no match "No matches" is shown in the warning color. Matching ignores case
+    and does not take overlaps. **Only the current candidate is highlighted**; all candidates are not
+    highlighted at the same time. Rectangular (block) selection is available with `Alt`+drag (`Alt+Shift`
+    to extend) or `Alt+Shift+↑/↓/←/→/Home/End`, and copying is done with `Ctrl+C` and the right-click
+    (#2003 / #2050).
+  - *Images*: `Ctrl+wheel` zooms from 25% to 800% around the cursor position, and a double-click
+    toggles between fit and actual size. Once zoomed in so that it no longer fits the frame, you can
+    pan by dragging, and the wheel alone pans vertically. When the file shown changes, it returns to
+    the fit display. The right-click (the menu switches to one for images) offers **90-degree rotation
+    left and right, flip horizontally, flip vertically, actual size, fit to window, and copying the
+    image**. The same operations can be called from the command palette (`:`) and `[keybindings]`
+    (the command names are `preview-rotate-left` / `preview-rotate-right` /
     `preview-flip-horizontal` / `preview-flip-vertical` / `preview-actual-size` / `preview-fit` /
-    `preview-copy-image`）。**メニューバーの「表示」には載せていません**。回転・反転で変わるのは
-    **表示だけ**でファイルの中身は書き換えず、選択が動けば元の向きへ戻ります。**向きを変えると
-    フィット表示へ戻ります**（縦横が入れ替わるので前の倍率とパン位置が指す先を失うため）。
-    画像を映しているあいだ、プレビューにフォーカスがあれば `[` / `]` で左右へ 90 度回せます。
-    コピーは **`CF_DIB` で、見えている向きのまま**載せます。**透過は白へ合成して不透明にします**
-    ——プレビューが持っているのは乗算済みアルファで、そのまま 32bpp で載せると受け側の大半が
-    BGR の 3 バイトしか読まないため半透明部が黒へ沈みます。アルファを持てる `CF_DIBV5` だけに
-    すると、V5 を読まない受け側で何も貼れません。
-  - ホイールは**カーソルの下のペイン**へ届きます（一覧にフォーカスがあるままプレビューの上で
-    回しても一覧はスクロールしません）。
-- **隠しファイルの表示切り替え**・**可視カラムの選択**に対応します。選べる列は名前 / サイズ / 種類 /
-  更新日時 / 作成日時 / 状態 / ゾーン / タグ / メタデータ 6 列（撮影日時・画像サイズ・タイトル・
-  アーティスト・アルバム・ページ数。ファイル内容由来で、表示と並べ替えに対応。#1385）の 14 列で、これに検索結果・タグ集約でだけ自動で現れる「場所」列が
-  加わります（既定で出るのは名前・サイズ・種類・更新日時。詳細は [ListView](ui/listview.md)）。
-- **拡張子別の色分け**: 実行 / 書庫 / 画像 / 動画 / 音声 / 文書の 6 グループごとに**名前の文字色**を変え
-  （サイズ・種類の列は既定色のまま。日時の列だけは下の経過時間の色分けが別に効きます）、
-  隠し属性の項目は淡色で表示します（Explorer 準拠）。
-  色はライト / ダークで別々に持ち、`config.toml` の
-  `[file_colors]` でグループ単位に上書きできます。ハイコントラスト表示中は、システムの配色を保つため
-  色分け・淡色表示とも行いません。
-- **偽装ファイル名の警告色**: 拡張子を偽って見せかけた名前——文字の並びを反転させる Unicode の
-  双方向制御文字を含むもの、拡張子の直前に空白が 4 つ以上詰められたもの（`document.txt          .exe`）、
-  無害な拡張子の後ろに実行される拡張子が続く二重拡張子（`invoice.pdf.exe` / `invoice.pdf.lnk` /
-  `請求書.pdf.js`。拡張子のあいだの空白は無視して判定します）——を検出し、拡張子グループの
-  色より**優先して**警告色で表示します。ダウンロードフォルダーでの誤実行を防ぐための表示なので、
-  拡張子別の色分けを切っても残ります（`[file_colors]` の `warn_suspicious_names` で個別に切れます）。
-- **更新日時の経過時間による色分け**（既定オフ）: 最終更新からの経過時間を 24 時間以内 / 7 日以内 /
-  30 日以内 / それ以前の 4 つの帯に分け、**更新日時列の文字色**を新しいものほど暖色・古いものほど
-  寒色に変えます。名前の色（拡張子・偽装名）とは別の列なので同じ行に両方出ます。`config.toml` の
-  `[file_colors]` の `age_colors` で有効にし、色は帯単位で上書きできます。帯の区切りは固定です。
-  列を持たないグリッド表示では出ません。ハイコントラスト表示中は行いません。
-- **作成日時の経過時間による色分け**（既定オフ）: 同じ 4 つの帯と同じ色表を**作成日時列**にも
-  適用します（`[file_colors]` の `created_age_colors`）。更新日時列とは別々に切り替えられます。
-  作成日時列そのものが既定非表示なので、列を出すまでは有効にしても見た目は変わりません。
-- **属性による色分け**（既定オフ）: 読み取り専用・システムといった属性を持つ項目の**名前**を
-  専用の色で表示します。拡張子グループの色より**優先**し（優先順位は 偽装名の警告 > 属性 >
-  拡張子）、拡張子の色分けと違って**フォルダーにも付きます**（ただし「読み取り専用」だけは
-  フォルダーに付けません——Windows はフォルダーのこのビットを「表示をカスタマイズしている」の
-  印に使っており、デスクトップやドキュメントにも立っているためです）。`[file_colors]` の
-  `attribute_colors` で有効にすると、既定では「読み取り専用」と「システム」の 2 つが同じ色に
-  なります。`[[file_colors.attribute_rules]]` を書くと、対象の属性（読み取り専用 / 隠し /
-  システム / アーカイブ / 圧縮 / 暗号化）と色を上から順の規則として指定できます（最初に当たった
-  規則の色を使います）。属性を持たない場所（クラウド・書庫・SFTP / FTP）では色は付きません。
-  ハイコントラスト表示中は行いません。
-- **双方向制御文字の可視化**: 上のうち**双方向制御文字**については、色を付けるだけでなく
-  表示そのものを無害化します。名前に含まれる制御文字を `<U+202E>` のような見える綴りへ開いて
-  描くため、`photo<RLO>gnp.exe` は一覧に `photo<U+202E>gnp.exe` と並び、**本当の拡張子が
-  末尾に見えます**（開かないと `photoexe.png` と読めてしまい、警告色だけでは欺瞞が画面に
-  残ります）。効くのは一覧（詳細 / グリッド）・ツリー・グループ見出し・タブ・パンくず・
-  ホーム画面のカード・インフォチップ・プレビューの見出し・上書き確認 / 削除確認 / 転送確認
-  ——つまり**開く・消す・上書きするの判断をする面**で、**編集する場所には効きません**
-  ——F2 のリネーム欄・アドレスバーには実名がそのまま入るので、確定してもファイル名は変わりません。
-  プレビューの本文（ファイルの中身）も対象外です。
-- **列幅の自動調整**: 詳細表示で列境界をダブルクリックすると、その列が内容の幅に合います。
-  ヘッダーの右クリックからは押した 1 列だけ／表示中の全列をまとめて合わせられます。合わせた幅は
-  ドラッグで変えたときと同じようにフォルダーごとに保存されます。
-- **列の自動非表示と常時オートフィット**: ペインの幅が足りないときは優先度の低い列から自動で隠します
-  （既定で有効。#1422）。設定 `[columns] auto_fit` で、表示中の全列を常に内容の幅へ合わせ続けることもできます
-  （既定はオフ。#1829）。詳細は [設定・構成 1.26](operations/configuration.md#126-詳細表示の列columns)。
-- **並べ替え**: 列見出しの `Ctrl`+クリックとコマンド（`sort-then-by-*`）で第 2・第 3 の基準を足す多段ソート
-  （#1462）、並べ替えの基準と昇降をキー・コマンドパレットから変えるコマンド（`sort-by-*` /
-  `sort-ascending` / `sort-descending` / `sort-next-role` ほか。#1480）、ファイル名中の連番を数値として
-  比べる自然順ソート（設定 `[sort]`、既定はオン。#1357）。
-- **グループ表示**: 詳細表示（#880）とグリッド表示（#1291）で、名前 / 種類 / 更新日時 / サイズの見出し帯と
-  折りたたみで一覧をグループに分けます。メタデータ列（撮影日時・アーティスト・アルバム等）も基準に
-  できます（#2570）。コマンドは `group-*`（`group-none` ほか）と `group-menu`。
-  詳細は [ListView のグループ表示](ui/listview.md#グループ表示880)。
-- **見た目の補助**: 詳細表示の交互行色（オプトイン、設定 `theme.alternating_rows`。#1430）、非アクティブ
-  ペインの減光（オプトイン、設定 `[panes]`。#1429）、アイコンサイズの段階変更（表示メニューと
-  `Ctrl`+ホイール。フォルダーごとに保存。#883）、マウスドラッグによる矩形（ラバーバンド）選択
-  （リスト / グリッド。#838）。
-- **描画効果の手動 OFF**: Mica・Acrylic（バックドロップ）とアニメーションを、設定
-  `theme.backdrop` / `theme.animations` で手動で切れます（#1421。
-  [設定・構成 1.15](operations/configuration.md#115-描画効果の手動制御themebackdrop--themeanimations)）。
-- **ツールバー / ステータスバーの表示切替**: 表示メニューの「ツールバー」「ステータスバー」（コマンド
-  `toggle-toolbar` / `toggle-status-bar`）で出し入れでき、状態は保存されます（#1505）。
-- **フォルダーバー**: 登録フォルダーをヘッダー帯の 3 行目に 1 件 1 ボタンで常時並べ、クリックで移動、中クリックで新しいタブ、右クリックで新しいタブ / もう一方のペインで開き、ファイルのドロップでそのフォルダーへコピー / 移動できます。入りきらない末尾は「»」の一覧へ回ります。既定は非表示で、表示メニューの「フォルダーバー」（コマンド `toggle-folder-bar`）または設定ダイアログの「表示 › レイアウト」で出し入れでき、状態は保存されます（#1431。[仕様](ui/folder_bar.md)）。
-- **ツリーの展開状態の永続化**: 展開中のフォルダーノードを再起動後に開き直します（ローカルのパスだけ。#1456）。
-- **ビュー設定の永続化**: 表示モード・ソート・隠しファイル・可視カラム・列幅はフォルダーごとに保存され、
-  「フォルダー個別 → グローバル既定 → ハードコード既定」の階層フォールバックで解決されます。
-  現在フォルダーの設定を配下すべてへ再帰適用することもできます。
-- **カーソル位置の記憶**: フォルダーごとに最後にカーソルがあった行を覚え、戻る / 進む / 直接の移動 /
-  起動時のタブ復元などで**別の場所からそのフォルダーへ入ったとき**にその行へ戻します（#1405）。
-  項目が消えていれば同じ位置の行（末尾なら直前の行）へ落ちます。「上へ」で戻ったときの元フォルダー
-  の行と、隣のフォルダーへの送り（越境）の着地は記憶より優先します。検索結果・タグの一覧・ホームは
-  対象外です。次回起動へは終了時に開いていたタブの場所のぶんだけ持ち越します。
-- **ファイルタグ**: ファイル/フォルダーに色付きのタグを付けられます。アイコンの右上に色の丸、
-  「タグ」列とインフォチップにタグ名が出ます。ツリーの「タグ」セクションからタグを選ぶと、
-  そのタグが付いた項目がフォルダー・ドライブ・クラウドを横断して 1 つの一覧に並び、「場所」列に
-  それぞれの置き場所が出ます。名前パターンや条件（`*.bak` / `type:image` / `after:` / 特定
-  フォルダー配下）で**自動的にタグを付けるルール**も定義できます。
-- **ウィンドウ構成**: 1 画面 / 2 画面分割、タブ、フォルダーツリーを切り替えられます。ツリーは
-  「ピン留め」「タグ」「ドライブ」「クラウドドライブ」「同期フォルダー」「WSL」「デバイス」のセクションを持ちます（同期フォルダーと WSL は該当が無ければ出ません。「デバイス」は USB 接続のスマホ・カメラ（WPD）の入口で、0 台でも見出しを出します。クラウドドライブも全サービスが無効なら見出しごと出ません。既定は全サービス無効で、タグも設定 `[tags] enabled = false` で出なくなります）。`Ctrl+↓` で
-  開いているタブ（と最近閉じたタブ）の一覧を開き、絞り込んで切り替えられます。
-- **タブセット**: 両ペインのタブ構成（ロックを含む）に名前を付けて保存し、後から置き換え / 追記で
-  開けます（`tab-set-save` / `tab-set-open` / `tab-set-append` / `tab-set-delete`、#1396）。
-  保存先は exe の隣の `tab_sets.toml` です。
-- **タブの操作**: タブのロック（誤変更・誤クローズの防止、`toggle-tab-lock`。#1395）、タブの色分けとカスタム名
-  （パス単位で永続。#1437）、閉じたタブを開き直す（`reopen-closed-tab`。場所・戻る / 進む履歴・表示状態を
-  最大 20 件記録。#1343）、タブを反対のペインへ移動 / 複製（コマンド・右クリックメニュー・ドラッグ。
-  `move-tab-to-other-pane` ほか。#1417）、タブを一覧の右端へドラッグして 2 ペイン化（#1497）、新規タブの
-  挿入位置の設定（末尾 / アクティブタブの隣。`new_tab_position`。#1994）。詳細は [タブ](ui/tab_control.md)。
+    `preview-copy-image`). **They are not placed in the menu bar's "View"**. What rotation and
+    flipping change is **the display only**; the contents of the file are not rewritten, and when the
+    selection moves it returns to the original orientation. **Changing the orientation returns to the
+    fit display** (because width and height swap, the previous zoom and pan position lose what they
+    pointed at). While an image is shown, if the preview has focus, `[` / `]` rotate 90 degrees left
+    and right. The copy is put on the clipboard as **`CF_DIB`, in the orientation as seen**.
+    **Transparency is composited onto white and made opaque**: what the preview holds is
+    premultiplied alpha, and if it were put on as it is in 32bpp, most receivers read only the 3 bytes
+    of BGR, so the translucent parts would sink into black. If only `CF_DIBV5`, which can carry alpha,
+    were used, nothing could be pasted in a receiver that does not read V5.
+  - The wheel reaches **the pane under the cursor** (even if you turn it over the preview while the
+    list has focus, the list does not scroll).
+- It supports **toggling the display of hidden files** and **choosing visible columns**. The columns
+  you can choose are 14: Name / Size / Type / Modified / Created / Status / Zone / Tags / 6 metadata
+  columns (date taken, image size, title, artist, album, page count; derived from file contents and
+  supported in display and sorting, #1385). In addition, a "Location" column that appears
+  automatically only in search results and the tag view is added (the ones shown by default are Name,
+  Size, Type and Modified; for details see [ListView](ui/listview.md)).
+- **Coloring by extension**: the **text color of the name** changes for each of the 6 groups
+  executable / archive / image / video / audio / document (the Size and Type columns stay in the
+  default color; only the date columns are colored separately by the elapsed-time coloring below),
+  and items with the hidden attribute are shown in a muted color (following Explorer). Colors are held
+  separately for light and dark, and can be overridden per group in `[file_colors]` of `config.toml`.
+  During high contrast, neither the coloring nor the muting is done, to keep the system's colors.
+- **Warning color for disguised file names**: names that make an extension look false are detected and
+  shown in a warning color that takes **priority over** the extension group's color. These are names
+  containing a Unicode bidirectional control character that reverses the order of characters, names
+  with 4 or more spaces packed just before the extension (`document.txt          .exe`), and double
+  extensions where an executable extension follows a harmless one (`invoice.pdf.exe` /
+  `invoice.pdf.lnk` / `請求書.pdf.js`; spaces between the extensions are ignored in the decision). It is a
+  display meant to prevent wrong execution in the Downloads folder, so it remains even if the coloring
+  by extension is turned off (it can be turned off separately with `warn_suspicious_names` in
+  `[file_colors]`).
+- **Coloring by elapsed time since modification** (off by default): divides the time since the last
+  modification into 4 bands, within 24 hours / within 7 days / within 30 days / older, and changes
+  the **text color of the Modified column** to warmer for newer and cooler for older. It is a
+  different column from the name color (extension, disguised name), so both can appear on the same
+  row. Enable it with `age_colors` in `[file_colors]` of `config.toml`; colors can be overridden per
+  band. The band boundaries are fixed. It does not appear in the grid view, which has no columns. It is
+  not done during high contrast.
+- **Coloring by elapsed time since creation** (off by default): applies the same 4 bands and the same
+  color table to the **Created column** too (`created_age_colors` in `[file_colors]`). It can be
+  switched separately from the Modified column. The Created column itself is hidden by default, so
+  enabling it changes nothing visible until you show the column.
+- **Coloring by attribute** (off by default): shows the **name** of an item that has an attribute such
+  as read-only or system in a dedicated color. It takes **priority** over the extension group's color
+  (the priority order is disguised-name warning > attribute > extension), and unlike the extension
+  coloring it **also applies to folders** (only "read-only", however, is not applied to folders,
+  because Windows uses this bit on a folder as a mark of "the display is customized", and it is set on
+  the Desktop and Documents too). When enabled with `attribute_colors` in `[file_colors]`, by default
+  "read-only" and "system" get the same color. Writing `[[file_colors.attribute_rules]]` lets you
+  specify the target attribute (read-only / hidden / system / archive / compressed / encrypted) and a
+  color as rules in order from the top (the color of the first matching rule is used). Where there are
+  no attributes (cloud, archive, SFTP / FTP) no color is applied. It is not done during high contrast.
+- **Making bidirectional control characters visible**: for the **bidirectional control characters**
+  among the above, not only is color applied, but the display itself is made harmless. A control
+  character contained in a name is drawn opened up into a visible spelling such as `<U+202E>`, so
+  `photo<RLO>gnp.exe` is lined up in the list as `photo<U+202E>gnp.exe` and **the real extension
+  can be seen at the end** (without opening it up it would read as `photoexe.png`, and the deception
+  would remain on screen with the warning color alone). It takes effect in the list (details / grid),
+  the tree, group headings, tabs, the breadcrumbs, the cards of the Home view, info chips, the
+  preview's heading, and the overwrite confirmation / delete confirmation / transfer confirmation,
+  that is, on **the surfaces where you decide to open, delete or overwrite**, and **it does not apply
+  to places where you edit**: the real name goes into the F2 rename field and the address bar as it
+  is, so confirming does not change the file name. The body of the preview (the contents of the file)
+  is also out of scope.
+- **Automatic column width adjustment**: in the details view, double-clicking a column boundary fits
+  that column to its contents. From the right-click on the header you can fit just the one column you
+  pressed or all the displayed columns at once. The fitted widths are saved per folder just as when
+  you change them by dragging.
+- **Automatic hiding of columns and constant auto-fit**: when the pane is not wide enough, columns are
+  hidden automatically starting from the lowest priority (enabled by default, #1422). With the setting
+  `[columns] auto_fit` you can also keep all the displayed columns fitted to their contents at all
+  times (off by default, #1829). For details see [Configuration 1.26](operations/configuration.md#126-詳細表示の列columns).
+- **Sorting**: multi-level sorting that adds a second and third criterion with `Ctrl`+click on a column
+  heading and the commands (`sort-then-by-*`, #1462); commands that change the sort criterion and the
+  direction from keys and the command palette (`sort-by-*` / `sort-ascending` / `sort-descending` /
+  `sort-next-role` and others, #1480); and natural-order sorting that compares serial numbers in file
+  names as numbers (the setting `[sort]`, on by default, #1357).
+- **Group display**: in the details view (#880) and the grid view (#1291), divides the list into groups
+  with heading bands and folding by Name / Type / Modified / Size. Metadata columns (date taken,
+  artist, album and so on) can also be the criterion (#2570). The commands are `group-*`
+  (`group-none` and others) and `group-menu`. For details see [ListView group display](ui/listview.md) (the "Group display (#880)" section).
+- **Visual aids**: alternating row colors in the details view (opt-in, the setting
+  `theme.alternating_rows`, #1430), dimming of the inactive pane (opt-in, the setting `[panes]`, #1429), stepwise icon size changes (View menu and `Ctrl`+wheel; saved per folder, #883), and
+  rectangular (rubber-band) selection by mouse drag (list / grid, #838).
+- **Manually turning off drawing effects**: Mica / Acrylic (backdrop) and animations can be turned off
+  by hand with the settings `theme.backdrop` / `theme.animations` (#1421;
+  [Configuration 1.15](operations/configuration.md#115-描画効果の手動制御themebackdrop--themeanimations)).
+- **Toggling the toolbar / status bar**: they can be shown and hidden with "Toolbar" and "Status Bar"
+  in the View menu (the commands `toggle-toolbar` / `toggle-status-bar`), and the state is saved
+  (#1505).
+- **Folder bar**: lines up the bookmarks permanently on the third row of the header band, one button
+  per bookmark; click to move, middle-click for a new tab, right-click to open in a new tab / the
+  other pane, and dropping files copies / moves them to that folder. The tail that does not fit goes
+  to the "»" list. It is hidden by default and can be shown or hidden with "Folder Bar" in the View
+  menu (the command `toggle-folder-bar`) or "View › Layout" in the settings dialog, and the state is
+  saved (#1431; [specification](ui/folder_bar.md)).
+- **Persisting the expansion state of the tree**: expanded folder nodes are opened again after a
+  restart (local paths only, #1456).
+- **Persisting view settings**: the view mode, sort, hidden files, visible columns and column widths
+  are saved per folder and resolved by the hierarchical fallback "per-folder → global default →
+  hard-coded default". The settings of the current folder can also be applied recursively to
+  everything below it.
+- **Remembering the cursor position**: remembers the last row the cursor was on for each folder, and
+  returns to that row when you **enter the folder from another place** by back / forward, direct
+  navigation, restoring tabs at startup and so on (#1405). If the item has gone, it falls to the row at
+  the same position (the previous row if it was at the end). The row of the original folder when you
+  come back with "Up", and the landing of stepping to a neighboring folder (crossing over), take
+  priority over the memory. Search results, tag lists and Home are out of scope. For the next
+  startup, only as many as the locations of the tabs open at exit are carried over.
+- **File tags**: you can attach colored tags to files / folders. A colored dot appears at the upper
+  right of the icon, and the tag name appears in the "Tags" column and the info chip. Choosing a tag in
+  the tree's "Tags" section lines up the items carrying that tag, across folders, drives and clouds,
+  in a single list, and the "Location" column shows where each one lives. You can also define **rules
+  that attach tags automatically** by name pattern or condition (`*.bak` / `type:image` / `after:` /
+  below a specific folder).
+- **Window configuration**: you can switch between 1 pane / 2 split panes, tabs and the folder tree.
+  The tree has the sections "Pinned", "Tags", "Drives", "Cloud Drives", "Synced folders", "WSL" and
+  "Devices" (Synced folders and WSL do not appear if there is nothing to show. "Devices" is the entry
+  to phones and cameras connected by USB (WPD), and the heading appears even with 0 devices. Cloud
+  Drives also disappears together with its heading if all services are disabled. All services are
+  disabled by default, and Tags also disappears with the setting `[tags] enabled = false`). `Ctrl+↓`
+  opens a list of the open tabs (and recently closed tabs), which you can narrow and switch.
+- **Tab sets**: save the tab configuration of both panes (including locks) under a name, and open it
+  later by replace / append (`tab-set-save` / `tab-set-open` / `tab-set-append` / `tab-set-delete`, #1396). It is saved in `tab_sets.toml` next to the exe.
+- **Tab operations**: locking a tab (prevents accidental changes and closing, `toggle-tab-lock`, #1395), tab colors and custom names (persisted per path, #1437), reopening a closed tab
+  (`reopen-closed-tab`; records up to 20 entries of location, back / forward history and display
+  state, #1343), moving / duplicating a tab to the opposite pane (command, right-click menu, drag;
+  `move-tab-to-other-pane` and others, #1417), dragging a tab to the right edge of the list to make 2
+  panes (#1497), and the setting for the insertion position of a new tab (at the end / next to the
+  active tab; `new_tab_position`, #1994). For details see [Tabs](ui/tab_control.md).
 
-詳細仕様: [ListView](ui/listview.md) / [TreeView](ui/treeview.md) / [ファイルタグ](ui/tags.md) / [レイアウト](ui/layout.md) / [設定・構成](operations/configuration.md)
-
----
-
-## 5. ナビゲーション・履歴
-
-- 移動したフォルダーの履歴を管理（前へ / 次へ）。`Alt+←` / `Alt+→` とマウスのサイドボタンで移動できます。`Alt+↓` で履歴の一覧を開き、任意の地点へ直接移動できます。
-- **マウスジェスチャ**（`[mouse_gestures]`）で、一覧・ツリーの余白を右ボタンで押したまま動かし、離した方向列（既定は左＝戻る・右＝進む・上＝上のフォルダーへ）にコマンドを実行できます。
-- フォルダー履歴の永続化に対応
-- アドレスバーの履歴ドロップダウンから参照可能
-- **登録フォルダー**（`Q`）と**ピン留め**（`^`）で、よく使う場所をツリーやダイアログから呼び出せます。登録フォルダーは、コピー / 移動の宛先を階層から選ぶカスケード宛先メニューにも出せます（登録ごとの「階層メニューで展開」。#1359）。
-- **2 ペインのパス同期**（`O` / `Ctrl+O`）で、もう一方のペインと表示パスを合わせられます。
-- **ナビゲーション同期**（表示メニュー／コマンドパレットの `toggle-nav-sync`）をオンにすると、以後どちらかのペインで移動するたびにもう一方が対応する場所へ追従し続けます。違う場所でオンにした場合は、その対応（例: 作業フォルダーとバックアップ）を保ったまま相対的に追従します。
-- **ペインの交換**（コマンドパレットの `swap-panes`）で、左右の表示内容をそのまま入れ替えられます。
-- **反対側のペインへフォーカス**（`F6`）で、帯やツリーを経由せずにもう一方のペインへ操作を移せます。左右の絶対指定（`focus-left-pane` / `focus-right-pane`）はコマンドパレットから。
-- **前後のドライブへの巡回**（`Ctrl+←` / `Ctrl+→`）で、ドライブバーを開かずに隣のドライブへ移れます。
-- **ドライブごとの最終訪問ディレクトリ**（#1350）: ドライブバーでの選択・ドライブの巡回・ホームのドライブカードなどでドライブへ入ると、そのドライブで最後に開いていたフォルダーへ移ります（消えていればルートへ退避。設定 `[navigation] remember_drive_dirs`、既定オン）。詳細は [設定・構成 1.17](operations/configuration.md#117-移動の既定動作navigation)。
-- **サブフォルダーの入力補完**: アドレスバーのパス編集中に、サブフォルダーの候補をドロップダウンで出し `Tab` で確定できます（#1377）。移動先（`L`）・宛先（コピー / 移動・展開・リンク作成）のダイアログにも同じ補完があります（#2317。対象は [address_bar.md §11.7](ui/address_bar.md)）。
-- **フォルダーエイリアス**: アドレスバーのパス編集・移動先（`L`）ダイアログ・コピー / 移動 / 展開 / リンクの宛先ダイアログ（#2706）で、`/名前`（登録フォルダーの別名・内蔵フォルダー名）・`/$ボリュームラベル`・`~`（ホーム）を展開してから開きます（#1461。[address_bar.md §12](ui/address_bar.md#12-フォルダーエイリアス1461)）。
-- **先頭 / 末尾へ移動**（`Ctrl+Home` / `Ctrl+End`）: 一覧・ツリーの先頭 / 末尾へカーソルを移します。`Ctrl+Shift` を併用すると範囲選択になります（#1390）。
-- **ダブルクリックの修飾キー別割り当て**（`[navigation.double_click]`）: 行の上のダブルクリックに、`Ctrl` / `Shift` / `Alt` の組ごとのコマンドを割り当てられます（#1737）。
-- **起動時に開く場所**（`[window] startup_location`）: 前回のセッションの復元（既定）・固定フォルダー・ホーム画面から選べます（#1472）。
-- **画面外復帰**（#1419）: 起動時にウィンドウ位置を検証し、どのモニターにも載っていなければ主モニターの中央へ戻します。モニター構成が変わったとき（`WM_DISPLAYCHANGE`）も同様で、手動の復帰手段としてコマンド `center-window` があります。
-- **2 画面ファイラー流のカーソル作法**（`[navigation]`、いずれも既定オフ, #1482）: 一覧の端で `↑` / `↓` を反対の端へ回す・左ペインの `←` / 右ペインの `→` で親フォルダーへ・親の無い場所の `Backspace` でドライブ一覧へ。
-- **ホーム画面**（ツリー最上段の「ホーム」）に、ドライブ（容量バー付き）・ピン留め・最近のファイルが
-  カードで並びます。クリック 1 回でその場所へ移動できます。
-
-詳細仕様: [登録フォルダー](operations/registered_folders.md) / [ホーム画面](ui/home_view.md)
-
----
-
-## 6. ファイル転送・クリップボード
-
-- **ドラッグ & ドロップ**: ペイン間・ツリーへの内部 D&D と、Explorer 等との外部 D&D の双方に対応します。
-  ローカルファイルはシェル製 `IDataObject`（`CF_HDROP`）を使い、実体パスを持たないクラウド / アーカイブの
-  項目は遅延レンダリングの独自 `IDataObject` で受け渡します。ドラッグしたままフォルダー上に留まると
-  ドロップせずにその中へ入れます（spring-loaded folders。ツリーは展開、一覧はそのフォルダーへ遷移）。
-  同じくタブの上に留まるとそのタブへ切り替わり、ドラッグしたまま切替先のフォルダーへ落とせます。
-  ツリーの「ピン留め」セクションの中だけは、ピンを掴んだドラッグが**並べ替え**になります
-  （ピンは登録レコードなので実フォルダーは動きません。行の上半分／下半分が挿入位置）。
-- **クリップボード**: コピー / 切り取り / 貼り付けに対応します。切り取った項目は薄表示になり、
-  貼り付け側（Explorer 等）へは `CFSTR_PREFERREDDROPEFFECT` で移動を指示します。仮想ファイルの
-  送り出し・受け入れにも対応します（切り取りは非対応）。クリップボードにファイル形式が無く
-  テキストか画像だけのときは、貼り付けでそこから新しいファイルを作ります（スマートペースト #1367。
-  テキストは UTF-8 の `.txt`、画像は `.png`。名前は `[file_operations] paste_name_format`、
-  宛先はローカルのフォルダー限定、取り消しはごみ箱送り）。クリップボード履歴から過去の世代を選んで
-  貼り付けることもできます（#1433）。
-- **フォルダー同期**: 2 ペインの左右フォルダーを再帰的に突き合わせ、差分をミラー / 更新のいずれかで
-  転送します。走査結果はモード非依存なので、プレビュー画面でモードを切り替えても再走査は起きません。
-- **リンク（ジャンクション / シンボリックリンク）の扱い**: 削除・完全削除・タイムスタンプ変更は
-  **リンク自体だけ**を対象とし、リンク先の実体には触れません（リンクを含むフォルダーを削除しても
-  同じです）。コピーはリンク先の実体を複製し、同一ボリューム内の移動はリンクのまま運びます。
-  クラウドや SFTP など OS のシェル転送に載らない宛先へ運ぶときは、配下のリンクには降りません
-  （選んだ起点そのものは 1 回だけ降ります）。飛ばしたリンクがある移動は、移動元を消さずに残します。
-- **アクセス権（ACL）の扱い**: ローカル NTFS どうしの転送では Windows の既定に従います。**コピーと
-  複製は、コピー先フォルダーからの継承だけ**を持つ新しい項目を作ります（元の明示的なアクセス権は
-  引き継がれず、継承を切ってあった場合はその設定も外れます）。**同一ボリューム内の移動は、明示的な
-  アクセス権と「継承を切ってある」状態をそのまま運びます**（継承ぶんだけが移動先のものに変わります）。
-  そのため、私的なフォルダーを共有フォルダーへ**コピーすると共有側の権限で読めるようになり、
-  移動しても共有側の権限は付いてきません**。事故はこのように両方向にあるので、**設定でどちらも
-  打ち消せます**——コピー / 複製は「コピー元のアクセス権を保持する」、移動は「移動先フォルダーから
-  継承し直す」を選ぶと、転送のあとで運んだ項目のアクセス許可を書き換えます（同じドライブの
-  ローカルフォルダーどうしのみ。既定はどちらも Windows と同じ扱いのままです）。移動で書き換えた
-  ぶんは元に戻す操作で権限も戻ります。所有者を付け替えることはありません。
-- **管理者の権限が要る場所**: `C:\Program Files` のような場所へのコピー / 移動 / リネーム / 複製 / 削除 /
-  新規フォルダー / 新規ファイルは、Explorer と同じく Windows の「管理者の権限が必要です［続行］」（新規作成では
-  「対象のフォルダーへのアクセスは拒否されました［続行］」）を経て UAC で昇格できます（1 回の操作につき 1 回。
-  複製だけは項目ごとに出て、1 件につき 2 回）。テンプレートからの新規作成・属性変更・リンク作成などは昇格できず、
-  アクセスが拒否されたときは昇格できない旨を伝えます。管理者モードは設けていません。
-  詳細: [UAC 昇格](operations/elevation.md)
-- **一括リネーム**: 名前テンプレート、固定文字列 / ワイルドカード / 正規表現による置換、桁揃え、
-  大文字小文字変換を**1 回で同時に**掛け（#1386）、プレビューで新旧名と名前衝突を確認してから
-  実行します。名前テンプレートでは元の名前の一部 `{name:2..5}`・拡張子 `{ext}`・連番
-  `{counter:10+5:3}`（16 進も可）を組み合わせられます。名前テンプレートと置換文字列には
-  撮影日時・タイトル・アーティスト等のメタデータを `{taken}` `{title}` のようなトークンで差し込めます
-  （#2573）。ファイルの日時 `{created}` / `{modified}` と、所在の親・祖父のフォルダー名 `{parent}` /
-  `{grandparent}` も同じ書式で差し込めます（#1370）。
-- **ファイルの検証**: 選択ファイルの MD5 / SHA-1 / SHA-256 を計算して一覧表示し、配布元が公開している
-  ハッシュを貼り付けて一致を判定します。読み取りストリームを開ける FS はすべて対象なので、
-  ダウンロードせずにクラウド上のファイルを検証したり、展開せずに ZIP の中のファイルのハッシュを
-  取ったりできます。3 種類はストリームを 1 回読むだけで同時に計算します。照合に使うアルゴリズムは
-  貼り付けた値の桁数から決まるため選ぶ必要がなく、`sha256sum` や `certutil` の出力形式もそのまま
-  貼れます。ローカルのファイルではデジタル署名（Authenticode）も同じ画面で検証し、署名者・証明書
-  チェーン・タイムスタンプに加えて**信頼できるかどうかの結論**（失効・改変・ルート未信頼など）を
-  表示します。
-- **チェックサムファイル**: 選択ファイルから `.sha256` / `.sha1` / `.md5` / `.sfv` を作成し（1 つに
-  まとめる / ファイルごと）、受け取ったチェックサムファイルに書かれた全ファイルを一括で照合して
-  一致 / 不一致 / 見つかりません を一覧にします（#1391）。書式は `sha256sum` と互換で、照合する
-  アルゴリズムは行ごとの桁数から決まります。書式として読めない行は不一致と区別して数えます。
-- **差分ツールで比較**: 2 件のファイル（またはフォルダー）を、登録した外部の差分ツールへ左・右の順で
-  渡します（#1382）。対象はアクティブペインのマーク 2 件、なければ両ペインのカーソル項目です。未設定なら
-  WinMerge を自動検出します。既定のキーは持たず、メニューとコマンドパレットから起動します。
-- **フォルダーサイズの計算**: 選択項目の合計サイズを配下まで数えて求めます。結果はステータスバーの
-  合計と、行ごとのサイズ列（通常は ` <dir>`）に出ます。サイズ列で並べ替えていれば、計算した
-  フォルダーはその場で実サイズの位置へ移ります（測っていないフォルダーは 0 バイト扱いのまま）。
-  走査は背景で走り、進捗はステータスバーに出るので操作は止まりません。別の場所へ移動すると走査を止めて表示も消します。ジャンクションや
-  シンボリックリンクには降りず、読めなかった枝があった結果には「一部読み取れず」と添えます。
-  OneDrive などクラウドのプレースホルダーはリンクではないので、中まで数えます（#1481）。
-  - 「ツール > ディスク使用量を計算」は同じ計算に**ディスク上の占有サイズ**を加え、
-    「フォルダーサイズ <論理>（ディスク上 <占有>）」と並べて出します（#1481）。NTFS 圧縮・
-    スパース・WOF 圧縮・オンライン専用ファイルの実消費を反映し、ハードリンクは 1 回だけ数えます。
-    ファイルを 1 件ずつ開くぶん通常の計算より遅く、ローカルのフォルダーでだけ使えます。
-  - 計算した結果は覚えておき（exe の隣の `folder_sizes.toml`、#1415）、同じフォルダーを
-    再び表示したとき（戻る・再読み込み・次回起動後を含む）にサイズ列へ `≈12,345` の形で
-    **薄い色**で出します。「計算した時点の値」であって今の値とは限らない、という区別です。
-    並べ替えの比較キーにも載ります。計算し直すと通常の表示へ戻ります。
-  - 表示中のフォルダーの**直下**が変わったのを監視が見たときは、そのフォルダーと祖先・変わった
-    子の値を捨てます。それより深い階層の変化や、表示していない間の変化は監視では検知しません。
-    ローカルの NTFS では一覧に載るフォルダーの更新日時が中身の変化で動かないため、一覧の値どうしの
-    更新日時の照合はほぼ効きません。代わりに、サイズ列へ薄い色の値を出した行を**背景で直接 stat**
-    して、計算時点に控えた更新日時と食い違えば値を捨てて `≈` も外します（#2327。操作は止まりません）。
-    これで分かるのもフォルダー**直下**の変化までで、孫以下の変化はフォルダー自身の更新日時を動かさない
-    ので見抜けません。薄い色の値は「計算した時点の値」の目安として扱ってください。
-  - 覚えるのは完全に数えられた結果だけです（読めなかった枝・辿らなかったリンクがある結果と、
-    保持フィルターのマスク付きで測った結果は覚えません）。件数は新しい順に 4096 件までです。
-    計算は従来どおり明示的に始めたときだけで、勝手に走査することはありません。
-- **ファイルタイプサマリー**: 今の一覧（選択があれば選択項目）の内訳を、拡張子別の件数・合計サイズ・
-  割合で一覧表示します。表示中の行を数えるだけなので待ち時間はなく、絞り込み中はそのとき見えている
-  ものが対象です。グループ（実行 / 画像 / 音声 / 動画 / 文書 / 書庫）も併記します。フォルダーは
-  1 行にまとまり、**配下のサイズは数えません**（それは「フォルダーサイズの計算」の役目です）。
-- **ファイル一覧のエクスポート**: 今の一覧（チェックした項目があればそれだけ）を CSV / TSV に書き出し
-  ます。列（名前 / パス / 拡張子 / サイズ / 更新日時 / 作成日時 / 属性）と BOM の有無を選べ、
-  サブフォルダーの中身も含められます。検索結果の一覧からも使えます。Excel で開く前提で、既定は
-  BOM 付きの UTF-8 です。
-- **重複ファイルの検索**: 選択フォルダー（無ければ現在フォルダー）配下を再帰走査し、**内容が一致する**
-  ファイルを組にして一覧表示します。判定はサイズ → 先頭ブロックのハッシュ → 全体のハッシュという
-  段階比較で、次の段へ進むのは前の段で一致した組だけなので、候補の大半は 1 バイトも読まずに落ちます。
-  名前や更新日時は判定に使いません。結果から「各組の 1 個目以外を選択」でまとめて選び、通常の削除
-  （確認・ごみ箱・取り消し付き）へ渡せます。シンボリックリンク / ジャンクションは対象外で、
-  読めなかったフォルダー・ファイルの件数は結果に併記されます。同じウィンドウで走査を繰り返すと、
-  サイズと更新日時が変わっていないファイルは前回のハッシュを使い、読み直しません（#2565。基準ファイルは
-  毎回読みます。サイズと日時を保ったまま中身だけ変わったファイルは前回の中身で判定される、という前提に
-  立ちます）。
-- **ブロックの解除**（#1373）: 選択項目の `Zone.Identifier`（Mark of the Web）を一括で取り除きます。
-  詳細表示の「ゾーン」列でどのファイルが対象かを見られます。
-- **運び方のバリエーション**: 1 件を新しい名前で運ぶ別名でコピー / 移動（`copy-as` / `move-as`、宛先入力
-  ダイアログに「名前」の行を足す。#1473）、複数フォルダー横断の選択を相対階層ごと 1 宛先へ運ぶ階層再現
-  コピー / 移動（`copy-keep-folders` / `move-keep-folders`。#1645）、散在するマーク項目を名前へ畳んで
-  フラットに集める集中複写 / 集中移動（`copy-flatten` / `move-flatten`。マークしたフォルダーの配下全階層も
-  集約。#1479 / #1984）、パターンに当たる項目を除く除外してコピー / 移動（`copy-excluding` /
-  `move-excluding`。#1406）。
-- **宛先の確認**: 反対ペインを初期値にした宛先クイック確認ダイアログ（その場で編集でき、オプトイン。
-  設定 `[confirmations] ask_transfer_destination`。#1403）。宛先入力ダイアログの「衝突時」コンボで、その転送
-  1 回だけの同名衝突の方針を選べます（#2017）。
-- **確認と無人運転**: 操作前の確認を種別ごとに切り替え、マークが無いまま操作を起こしたときの既定動作も
-  選べる操作確認ポリシー（`[confirmations]`。#1484）。衝突時の既定動作を事前に指定して、確認なしで
-  一括実行する無人運転モード（`[file_operations] unattended`。#1448）。
-- **転送の検証**: コピー後に出所と宛先を読み直して SHA-256 で照合する検証オプション（#1387）と、FS・
-  ボリュームをまたぐ移動で出所を消す前にハッシュで照合し、一致した項目だけ出所を消す検証（#2621）。
-  どちらも既定はオフで、宛先入力ダイアログのチェックでその転送 1 回だけ有効にできます。詳細は
-  [設定・構成 1.18](operations/configuration.md#118-コピー--移動の振る舞いfile_operations)。
-- **転送で保つもの・許すもの**: コピー / 移動時のフォルダー更新日時の保持（`preserve_dir_timestamps`。#1486）、
-  上書き判定とフォルダー比較で秒未満の誤差を吸収するタイムスタンプ許容誤差（`timestamp_tolerance_secs`。#1485）。
-- **使用中のアプリの表示**: 削除・上書きが失敗したとき、そのファイルを使っているアプリを Restart Manager で
-  引いて示します（#1348）。
-- **リモートファイルの編集**: ローカル実体でない FS（SFTP / FTP / WebDAV / S3 / Seafile / MEGA / クラウド）の 1 件に
-  `E` を押すと、一時コピーで編集し、保存を確認したうえで書き戻します（#1458。
-  [コマンド仕様](operations/commands.md#リモートファイルの編集)）。
-- **属性とタイムスタンプ**: 属性変更に圧縮・暗号化・非インデックスを加え、NTFS の圧縮と EFS に実際に反映します
-  （#1464）。タイムスタンプは時計ズレの補正のために相対シフトで変更できます（#1465）。
-- **文字コード・改行コードの一括変換**: テキストファイルを `.bak` へ退避したうえで変換します
-  （コマンド `convert-text`。#1369）。
-- **画像ファイルの回転**: 選択した JPEG・PNG・BMP の画素を左右へ回して書き戻します。JPEG は無劣化で回し、
-  寸法の都合で無劣化にできないものは確認のうえ再エンコードします。無劣化で回した分は Undo で戻せます
-  （コマンド `rotate-image-left` / `rotate-image-right`。#2016。
-  [コマンド仕様](operations/commands.md#画像ファイルの回転)）。
-- **似た名前のフォルダーへの自動仕分け**: 選択項目を、名前の似たサブフォルダーへコピー / 移動で振り分けます
-  （コマンド `sort-similar`。#1368）。
-  - 正規化: NFKC・小文字・ひらがな→カタカナの後、数字と記号を落として文字だけを残す。ファイルは語幹だけを見る
-    （拡張子は手掛かりにしない）。
-  - 採点: フォルダー名の文字 bigram のうち項目名にも含まれる割合が 0.6 以上を候補とし、同点なら一致数の多いほう、
-    なお同じなら名前順。1 文字のフォルダーは完全一致のみ、数字だけの名前のフォルダーは候補外。
-  - 走査対象: このフォルダー / 反対側ペイン。一覧に表示されている行のフォルダーから採る（FS は列挙し直さない）。
-  - 転送: プレビューで確定した行を 1 回の転送・1 つの Undo 記録として運ぶ。操作前の確認とタグ追従は
-    通常の転送と同じ。
-- **作成系の補助**: 複数項目・階層の一括フォルダー作成とフォルダー構造の相対パスコピー（`copy-dir-tree`。#1365）、
-  複製数を指定して連番で複製（#2677）、単体リネームダイアログの補助（日付挿入・コピー語尾 / 数字の除去・
-  元の名前の部分貼り付け。#2676）。
-- **マークの拡充**: カーソル以降 / 以前・直前のマーク位置からの範囲マーク（`mark-to-end` / `mark-to-start` /
-  `mark-range-from-last`。#1346）、反対ペインへのマーク転写・同じ拡張子 / 同じ基本名のマーク・日付 / サイズ
-  条件でのマーク（#1459）、フォルダー比較マークの「逆ペインにもある」「同名で同サイズ」「内容が一致」の条件
-  （#1349）、直前のファイル操作前のマークを戻す `mark-restore`（#1394）。
-- **重複ファイル検索の拡張**: 複数の起点・絞り込み・基準ファイルとの照合に対応します（#1466）。
-- **タグの補助**: 保存しない使い捨ての作業セットとして使える一時タグ（`new-temporary-tag`。#1769）、サイドバー
-  「タグ」節のタグノードへのドラッグ＆ドロップでタグを付与（#1770）。
+Detailed specifications: [ListView](ui/listview.md) / [TreeView](ui/treeview.md) / [file tags](ui/tags.md) / [layout](ui/layout.md) / [Configuration](operations/configuration.md)
 
 ---
 
-## 7. 取り消し / やり直し
+## 5. Navigation and history
 
-- コピー / 移動 / 削除 / リネーム / 一括リネーム / 作成・複製（新規フォルダー・新規ファイル `Create`、
-  複製 `Duplicate`、一括フォルダー作成 `CreateDirs`、ファイル一括作成 `CreateFiles`）/ ショートカット作成 /
-  リンク作成 / 属性変更 / タイムスタンプ変更を統一履歴に記録し、取り消し / やり直し（編集メニューとコマンドパレット）で**複数段**さかのぼれます。
-- **選択的 Undo**（#1463）: 編集メニュー「取り消し履歴」（コマンド `undo-history`、既定キーなし）で履歴を
-  新しい順に一覧し、選んだ操作だけを、新しい操作を残したまま取り消せます。
-  詳細は [Undo/Redo § 取り消し履歴と任意選択 Undo](../architecture/undo_redo.md#the-undo-history-and-arbitrary-selection-undo-1463)。
-- 取り消しても安全に元へ戻せない操作（完全削除、クラウド上の削除など）も履歴には残りますが、
-  取り消し不可として扱います。
+- Manages the history of folders you moved through (back / forward). You can move with `Alt+←` /
+  `Alt+→` and the mouse side buttons. `Alt+↓` opens the list of the history, and you can move directly
+  to any point in it.
+- **Mouse gestures** (`[mouse_gestures]`): hold the right button on the blank area of the list or tree
+  and move, and the sequence of directions at release (by default left = back, right = forward, up = up
+  to the parent folder) runs a command.
+- Folder history is persisted
+- It can be consulted from the history drop-down of the address bar
+- **Bookmarks** (`Q`) and **Pinned** (`^`) let you call up frequently used places from the tree or a
+  dialog. A bookmark can also be put in the cascading destination menu where you choose the
+  destination of a copy / move from a hierarchy ("Expand in hierarchical menu" per bookmark, #1359).
+- **Path sync of 2 panes** (`O` / `Ctrl+O`) matches the displayed path with that of the other pane.
+- When **navigation sync** (`toggle-nav-sync` in the View menu / command palette) is turned on, every
+  time you move in either pane from then on, the other keeps following to the corresponding place. If
+  it was turned on at different places, it follows relatively, keeping that correspondence (for
+  example, a working folder and its backup).
+- **Swapping panes** (`swap-panes` in the command palette) swaps the left and right contents as they are.
+- **Focusing the opposite pane** (`F6`) moves the operation to the other pane without going through
+  the band or the tree. Absolute left / right specification (`focus-left-pane` / `focus-right-pane`)
+  is from the command palette.
+- **Cycling to the previous / next drive** (`Ctrl+←` / `Ctrl+→`) moves to the neighboring drive
+  without opening the drive bar.
+- **Last visited directory per drive** (#1350): when you enter a drive by selecting in the drive bar,
+  cycling drives, the drive cards of Home and so on, you move to the folder last open on that drive (if
+  it is gone, it falls back to the root; the setting `[navigation] remember_drive_dirs`, on by
+  default). For details see [Configuration 1.17](operations/configuration.md#117-移動の既定動作navigation).
+- **Completion of subfolders**: while editing a path in the address bar, subfolder candidates are shown
+  in a drop-down and confirmed with `Tab` (#1377). The same completion is in the dialogs for the
+  go-to destination (`L`) and for destinations (copy / move, extract, create link) (#2317; the target is
+  [address_bar.md §11.7](ui/address_bar.md)).
+- **Folder aliases**: in path editing in the address bar, the go-to (`L`) dialog, and the destination
+  dialogs of copy / move / extract / link (#2706), `/name` (the alias of a bookmark, or a built-in
+  folder name), `/$volume label` and `~` (home) are expanded before opening (#1461;
+  [address_bar.md §12](ui/address_bar.md) (the "Folder aliases (#1461)" section)).
+- **Move to the start / end** (`Ctrl+Home` / `Ctrl+End`): moves the cursor to the start / end of the
+  list or tree. Together with `Ctrl+Shift` it becomes range selection (#1390).
+- **Per-modifier assignment of double-click** (`[navigation.double_click]`): you can assign a command
+  to a double-click on a row for each combination of `Ctrl` / `Shift` / `Alt` (#1737).
+- **Location opened at startup** (`[window] startup_location`): choose from restoring the previous
+  session (default), a fixed folder, and the Home view (#1472).
+- **Recovery from off-screen** (#1419): at startup the window position is verified, and if it is on no
+  monitor it is returned to the center of the primary monitor. The same applies when the monitor
+  configuration changes (`WM_DISPLAYCHANGE`), and the command `center-window` is a manual way to recover.
+- **Cursor manners of a dual-pane file manager** (`[navigation]`, all off by default, #1482): wrap
+  `↑` / `↓` to the opposite end at the edge of the list; `←` in the left pane / `→` in the right pane
+  goes to the parent folder; `Backspace` at a place with no parent goes to the drive list.
+- The **Home view** ("Home" at the top of the tree) lines up drives (with capacity bars), Pinned and
+  recent files as cards. A single click moves to that place.
 
-詳細仕様: [Undo / Redo](../architecture/undo_redo.md)
-
----
-
-## 8. 自動更新・デバイス追随
-
-- 表示中のローカルフォルダーは `ReadDirectoryChangesW` で監視し、外部からの変更を自動で一覧へ
-  反映します（監視能力を持つのはローカルファイルシステムのみで、クラウド等は対象外です）。
-- ローカルフォルダーを起点にした検索結果（`search://`）も、起点配下の追加・削除・改名・更新を
-  検索条件で照合し直して一覧へ反映します。空フォルダー検索（`empty:folders`）とタグの付け外しは
-  対象外で、`F5` で取り直します。
-- 自動更新は**一時停止**できます（表示メニューの「自動更新を一時停止」／コマンド
-  `toggle-auto-update`）。停止中はステータスバーに表示が出ます。この状態は保存せず、次の起動では
-  自動更新が効いた状態に戻ります。
-- 反映をまとめる時間・自動更新しない項目数・監視しないフォルダーは設定で調整できます
-  （設定ダイアログの「表示 > 自動更新」）。
-- ドライブの接続 / 取り外しは `WM_DEVICECHANGE` を機にツリーの「ドライブ」セクションと
-  ドライブバーへ差分反映します。
-- 取り外し可能なドライブは**安全に取り外せます**（#1495）。入口は 3 つで、コマンド `eject-drive`
-  （アクティブペインのドライブ）・ドライブバーの右クリック（選択中のドライブ）・ツリーの
-  「ドライブ」セクションの右クリック（押したドライブ）。すべて `EjectController::start` に合流し、
-  NextFiler 自身の監視ハンドルを先に放してから、背景スレッドで `CM_Request_Device_Eject` を要求します
-  （使用中の拒否は短い間隔で数回再試行）。結果はトーストで知らせ、失敗理由もそこに出ます。取り外しに
-  成功したドライブは、既存の `WM_DEVICECHANGE` 処理で表示から消えます。
-- フォルダーを**ドライブ文字としてマウント**できます（#1414。`subst` 相当）。Office などパスの長さに
-  制限がある外部アプリへ短いパスを渡すための手段で、260 文字を超えるフォルダーもそのまま張れます。
-  入口はコマンド `mount-as-drive`（カレントフォルダー。空き文字をポップアップで選ぶ）と、一覧の
-  右クリック（フォルダーの行・余白）の「ドライブ文字としてマウント」サブメニュー。解除はコマンド
-  `unmount-drive`（カレントのドライブ）・ドライブバーとツリーの「ドライブ」セクションの右クリック。
-  マウントは `DriveMountController::mount`、解除は `unmount` の 1 点に合流します。
-  - 割り当ては `DefineDosDeviceW` で作るもので、`subst` コマンドで張ったものと同じです（`subst` に
-    表示され、`subst /D` でも外せます）。解除は**誰が張ったものでも** `subst` なら外せます。
-  - 張る対象が別の `subst` ドライブ上（`E:\sub` など）なら、**連鎖を実体のパスまで解いてから**
-    張ります。DOS デバイスは名前空間のリンクなので、解かずに張ると `E:` を外した瞬間に新しい文字も
-    行き先を失います（実体へ張っておけば、どの順で外しても他の文字は影響を受けません）。
-  - **NextFiler を終了しても残ります**（外部アプリへ渡したパスが切れないように）。ログオフで消えます。
-    ログオンをまたいで残す割り当ては扱いません。
-  - 割り当ては作ったログオンセッションに属するため、**昇格した処理（UAC を経たコピー等）からは
-    見えません**（Explorer で `subst` を使ったときと同じ制約です）。
-  - 解除すると、そのドライブを開いていたタブ（全窓・背面タブを含む）は**実体のフォルダー側の同じ
-    場所**へ据え直します（`E:\a` → `C:\real\a`。書庫の中は書庫ファイルの場所を読み替え、検索結果は
-    ホームへ）。`subst` の解除は使用中でも成功し、監視は実体を掴んだままで通知も来ないため、
-    据え直さないと消えたパスの一覧が残ります。掃き出しは接続の切断・ログアウトと同じ
-    `FsInvalidationController` を通ります。
-  - 実行中のジョブは止めません。開いたファイルは続きますが、そのジョブがこれからそのドライブ文字の
-    パスで開く項目は失敗し、ジョブの失敗として報告されます。
-  - 張る直前にフォルダーの存在は確かめません（ネットワーク上の実体だと UI スレッドを止めうるため）。
-    消えたフォルダーへ張った文字は開くと失敗し、解除で外せます。
-  - 張る / 外すと OS が `WM_DEVICECHANGE` を流しますが、続けて操作するとまとめられて届かないことが
-    あるため、操作の後は自前で全窓のドライブ表示を再同期します（`refresh_drive_views`）。
-- **ネットワークドライブの割り当て / 切断**ができます（#1378。`net use` 相当）。共有をドライブ文字へ
-  割り当てると他のアプリからも同じ文字で見えます。入口はコマンド `map-network-drive` /
-  `disconnect-network-drive`（ツールメニュー）と、ドライブバー・ツリーの「ドライブ」セクションの
-  右クリック（切断）。#1329 の接続管理（`smb://`・UNC を開くためのアプリ内の保存接続）とは別物で、
-  互いの保存内容に触れません。
-  - 割り当ては **OS 標準の「ネットワーク ドライブの割り当て」ダイアログ**（`WNetConnectionDialog1W`。
-    エクスプローラーと同じもの）を開きます。ドライブ文字・「サインイン時に再接続する」・「別の資格情報を
-    使用して接続する」は OS が受け持ち、資格情報は Windows の資格情報マネージャーに入ります（NextFiler の
-    DPAPI 保存には入りません）。表示言語と外観は OS のものです。カレントが UNC（`\\srv\share\...`）なら、
-    その共有を入力欄の初期値にします。
-  - 切断は `NetworkDriveController::disconnect` の 1 点に合流します。先に取り外し（#1495）と同じ「取り外し中」の
-    印をその文字に立てて全窓の監視を張り直し、NextFiler 自身の監視ハンドル（ツリー・一覧・他の窓）をその文字から
-    放してから、背景スレッドで `WNetCancelConnection2W` を呼びます。**切断に成功したら、その文字を開いていたタブを全窓で
-    UNC 側の同じ場所へ据え直し**（`Z:\a` → `\\srv\share\a`。subst の解除と同じ
-    `FsInvalidation::UnmountedDrive` を UNC を実体として通す）。切断に失敗したらタブは動かさず、印を外して
-    監視を戻し、外していた間の変更を再列挙で取り込み直します。同じ文字の切断が進行中なら二重には走らせません。
-  - 切断は `CONNECT_UPDATE_PROFILE` 付きなので、**永続割り当て（次回サインインで復元されるもの）も消えます**。
-    サーバーへ繋がっていない永続割り当て（エクスプローラーの赤い×。`WNetGetConnectionW` が 1201 を返す）も
-    切断の対象です。
-  - 開いているファイルがあって拒否されたら（`ERROR_OPEN_FILES` 2401）、強制切断するかを確認します。承諾すると
-    強制で切り、保存されていない変更は失われえます。強制しても拒否されたら確認を繰り返さず失敗として知らせます。
-  - 割り当て / 切断の後は、subst と同じく自前で全窓のドライブ表示を再同期します。
-- 明示的な再列挙は `F5`（最新の情報に更新）で行えます。
-
-詳細仕様: [ディレクトリ監視](../architecture/directory_watcher.md)
+Detailed specifications: [bookmarks](operations/registered_folders.md) / [Home view](ui/home_view.md)
 
 ---
 
-## 9. シェル統合・外部連携
+## 6. File transfer and clipboard
 
-- **シェルコンテキストメニュー**: 選択項目の右クリックで Explorer と同じシェル拡張のメニューを表示します。
-- **ユーザーコマンド**（`Ctrl+U`）: 設定に登録した外部コマンドをランチャーに並べ、選択状態から作った
-  引数マクロで起動します（#867）。登録ごとのエイリアス（#1344）、マーク項目ごとの繰り返し実行（#1345）、
-  内蔵コマンドを順に実行する `steps`（#1536）、引数マクロの拡張（#1537）、`when`（項目条件）による掲載の
-  絞り込み（#1736）があります。詳細は [コマンド仕様](operations/commands.md#ユーザーコマンド)。
-- **開くアプリの振り分け**: 拡張子（ファイル名パターン）別の「開くアプリ」（`open_rules`。同じ名前に複数の
-  アプリを割り当てると実行時に選択メニューが出ます。#1358 / #1919）、ビューアー（`V`）の拡張子別の振り分け
-  （#1384）、`E` で開く外部エディターの明示指定（#1490）。
-- **キーバインド**: 設定ダイアログのキーバインドエディター（確認・編集・競合警告、再起動なしで反映。#1409）、
-  文脈別の割り当て（`[keybindings.list]` / `[keybindings.tree]`）と二段ストローク（#1351）。
-- **通知履歴**（コマンド `notifications`）: 消えたトーストを一覧で見返せます（#1411）。
-- **操作ログ**（コマンド `operation-log`、ツールメニュー）: コピー・移動・削除・リネームなど、実体を変えた操作を、いつ・何を・どこへ・どう終わったかとともにアプリを閉じても残る形で記録し、検索・詳細表示・テキストへのエクスポートができます。保持件数は `[file_operations] operation_log_max_entries`（既定 1000、`0` で記録しない）（#1449）。
-- **Google ネイティブ形式の書き出し**: Google ドキュメント等を export で書き出せ、書き出し形式を設定
-  `[google_drive]` で選べます（#1874 / #1885）。
-- **Dropbox の共有リンク**: ブラウザーの「リンクをコピー」で得た共有リンクを、自分の Dropbox のパスへ解決して
-  開けます（#1806）。
-- **SMB の到達性確認と資格情報**: 共有へ触る前に TCP 445 で到達性を確かめ、応答の無いサーバーで長く止まらないよう
-  にします（`[network] reachability_timeout_ms`。#1376）。UNC の自動接続では保存済み（DPAPI）の資格情報を
-  先に使います（#2478）。
-- **フルパスのコピー**: 通常の書式に加え、引用符付き・フォワードスラッシュ・二重バックスラッシュ・`\\?\` 長パス・
-  8.3 短縮形式の 5 種を、それぞれ独立したコマンドとして「パスのコピー」サブメニューとコマンドパレットから使えます
-  （#1413。クラウドや書庫の項目は引用符付き以外は基底の表記のまま。[コマンド仕様](operations/commands.md#パス形式を指定したコピー)）。
-- **「新規作成」テンプレート**: レジストリの `ShellNew` 登録を読み、Explorer と同じ拡張子別テンプレートから
-  ファイルを作成します。
-- **ファイル一括作成**: テンプレート（または空のファイル）から、連番の名前でファイルをまとめて作成します。
-  プレビューで衝突や使えない名前を確認でき、1 回の操作として取り消せます。
-- **ショートカット**: `.lnk` の作成に対応し、`.lnk` / `.url` を開いたときは参照先へ移動します。
-  参照先がクラウド上のフォルダーであればペイン内でそのまま遷移し、ファイルであれば
-  ペイン内で開いたときと同じ振り分け（デスクトップ Office ／ブラウザー表示）になります。
-  リンクファイルが**どこに置かれていても**（クラウド／WebDAV／FTP／SFTP／アーカイブの中でも）
-  参照先を解決します。参照先が見つからないときは、そのパスを添えて知らせます。
-- **リンクの作成**: 選択項目を指すシンボリックリンク / ハードリンク / ジャンクションを、反対ペイン
-  （宛先は入力で変更可）へ出所と同じ名前で作成します。種類は「シンボリック」と「ハードリンク /
-  ジャンクション（対象の種別で自動）」の 2 択で、シンボリックは相対パスでも保存できます。同名の
-  衝突はコピーと同じ確認、取り消しは作ったリンクだけをごみ箱へ送ります。出所・宛先ともローカル
-  限定です。
-- **ターミナルをここで開く**: 現在フォルダーを作業ディレクトリとして、Windows Terminal →
-  PowerShell 7 → Windows PowerShell の順にフォールバックしながらターミナルを起動します。
-  ローカル（UNC 共有を含む）でのみ実行できます。**管理者として**開くこともできます
-  （UAC の同意ダイアログは Windows が出します。同意しなかった場合は何もしません）。
-- **エクスプローラーで開く**: 現在フォルダーを Windows のエクスプローラーで開きます。
-  ローカル（UNC 共有を含む）でのみ実行できます。
-- **シングルインスタンス + IPC**: 名前付きパイプで起動を 1 プロセスへ集約します。コマンドライン・
-  エクスプローラーの「送る」から渡されたパスは、既存ウィンドウでタブとして開く / 選択する形で処理されます。
-  複数ウィンドウを開いているときは、最後に操作したウィンドウで開きます。`--new-window`（`-n`）を付けると
-  新しいウィンドウで開きます。`--tray`（サインイン時の自動起動が付けるスイッチ）だけで起動すると、トレイ
-  格納が効いていれば最初のウィンドウを隠したまま起動し、既存インスタンスがあれば何もせず終了します
-  （パスを添えた場合はスイッチ無しと同じ。詳細は [設定・構成 1.32](operations/configuration.md#132-常駐運用resident)）。
-- **マルチウィンドウ**: メニューバー「ファイル > 新しいウィンドウ」で、現在地を 1 枚目のタブにした
-  新しいウィンドウを開けます。各ウィンドウはタブ・ナビゲーション・ジョブ進捗を独立に持ち、設定の変更は
-  全ウィンドウへ反映されます。最後に閉じたウィンドウの状態が次回起動の既定になります（Windows の
-  サインアウト／シャットダウンでは、最後にアクティブだったウィンドウ）。
-  詳細仕様: [コマンド仕様 10](operations/commands.md#10-ウィンドウコマンド)
-- **常駐運用**: Windows へのサインイン時に自動起動し、×・最小化でウィンドウを壊さずタスクトレイへ
-  格納し、グローバルホットキーで前面化（格納が有効で前面にあるときは格納）できます。トレイ
-  格納が有効なとき、サインイン時の起動はウィンドウを表示せずトレイへ格納された状態で静かに
-  始まります（無効なら従来どおりウィンドウが開きます）。トレイ右クリックメニューには「開く」「新しい
-  ウィンドウ」「ピン留め」「最近使った場所」「終了」が並び、プロセスを終えるのはメニューバーの
-  「終了」かトレイメニューの「終了」だけです。3 つとも既定はオフで、設定ダイアログ「全般 > 起動」
-  から個別に有効化します。
-  詳細仕様: [設定・構成 1.32](operations/configuration.md#132-常駐運用resident)
-- **タスクバーのジャンプリスト**: タスクバーのボタンを右クリックすると「ピン留め」と
-  「最近使った場所」が並び、選ぶとそのフォルダーが新規タブで開きます（起動していなければ起動します）。
-  クラウドやアーカイブの中の場所も同じように載ります。
-  `[jump_list] recent_enabled = false` で「最近」だけを止められます（既定は有効。ピン留めは残ります）。
-  詳細仕様: [設定・構成 1.5](operations/configuration.md#15-ジャンプリストjump_list)
-- **更新チェック**: 起動時（前回から 24 時間以上経っていれば）GitHub Releases の最新リリースを
-  背景で確認し、新版があればトーストで知らせます。クリックでリリースページを既定ブラウザーで開きます。
-  ダウンロードや自動更新は行いません。オフラインやレート制限では何も表示せず、起動も遅くなりません。
-  `[update_check] enabled = false` で停止できます（既定は有効）。
-  詳細仕様: [設定・構成 1.4](operations/configuration.md#14-更新チェックupdate_check)
-- **設定の書き出し / 読み込み**: `config.toml` とファイルタグ（`tags.toml`）を 1 つの zip に
-  まとめて持ち出し、別のマシンや復旧時に読み込めます。認証情報は DPAPI でこのマシンに紐づく
-  ため含まれません。読み込みは置き換える前に 1 世代を `.preimport` として残し、キーの割り当て
-  以外は再起動なしで反映されます。
-  詳細仕様: [設定・構成 3.4](operations/configuration.md#34-設定の書き出しと読み込み)
+- **Drag & drop**: supports both internal D&D between panes and into the tree, and external D&D with
+  Explorer and the like. Local files use the shell's `IDataObject` (`CF_HDROP`), and items of a cloud /
+  archive that have no physical path are handed over through a custom `IDataObject` with delayed
+  rendering. If you linger over a folder while dragging, you enter it without dropping (spring-loaded
+  folders; the tree expands it, the list navigates into that folder). Likewise, lingering over a tab
+  switches to that tab, and you can drop into the folder of the tab you switched to while still
+  dragging. Only inside the tree's "Pinned" section, a drag that grabs a pin becomes a
+  **reorder** (a pin is a registration record, so no actual folder moves; the upper / lower half of a
+  row is the insertion position).
+- **Clipboard**: supports copy / cut / paste. A cut item is shown dimmed, and a move is indicated to
+  the pasting side (Explorer and the like) with `CFSTR_PREFERREDDROPEFFECT`. Sending out and accepting
+  virtual files are also supported (cut is not). When the clipboard has no file format and only text
+  or an image, paste creates a new file from it (smart paste, #1367; text becomes a UTF-8 `.txt`, an
+  image becomes a `.png`; the name follows `[file_operations] paste_name_format`, the destination is
+  limited to local folders, and Undo sends it to the Recycle Bin). You can also choose and paste an
+  earlier generation from the clipboard history (#1433).
+- **Folder sync**: compares the left and right folders of 2 panes recursively and transfers the
+  differences in either mirror or update mode. The scan result does not depend on the mode, so
+  switching the mode on the preview screen does not cause a rescan.
+- **Handling of links (junctions / symbolic links)**: delete, permanent delete and timestamp change
+  target **only the link itself** and do not touch the entity it points to (the same when you delete a
+  folder that contains a link). A copy duplicates the entity the link points to, and a move within the
+  same volume carries the link as a link. When carrying to a destination that does not ride on the OS
+  shell transfer, such as a cloud or SFTP, it does not descend into links below (the chosen start itself
+  is descended into just once). A move with a skipped link leaves the source in place without deleting
+  it.
+- **Handling of permissions (ACL)**: transfers between local NTFS volumes follow the Windows defaults.
+  **A copy and a duplicate create a new item that has only what it inherits from the destination
+  folder** (the source's explicit permissions are not carried over, and if inheritance had been cut,
+  that setting is dropped too). **A move within the same volume carries the explicit permissions and the
+  "inheritance is cut" state as they are** (only the inherited part changes to that of the
+  destination). As a result, a private folder **copied into a shared folder becomes readable under
+  the shared side's permissions, and moving it does not bring the shared side's permissions along**.
+  Accidents run in both directions like this, so **the settings can cancel both**: choosing "Keep the
+  source's permissions" for copy / duplicate, or "Inherit from the destination folder again" for move,
+  rewrites the access permissions of the carried items after the transfer (only between local folders
+  on the same drive; by default both stay the same as Windows). What a move rewrote is also restored by
+  Undo. The owner is never reassigned.
+- **Places that need administrator permission**: copy / move / rename / duplicate / delete / new folder
+  / new file into a place such as `C:\Program Files` can be elevated through UAC after Windows'
+  "administrator permission is needed [Continue]" prompt, as in Explorer (for a new creation, "Destination
+  Folder Access Denied [Continue]"), once per operation (only duplicate prompts per item, so twice per
+  item). Creating from a template, changing attributes, creating a link and the like cannot be elevated,
+  and when access is denied it tells you that elevation is not possible. There is no administrator mode.
+  Details: [UAC elevation](operations/elevation.md)
+- **Batch rename**: applies a name template, replacement by fixed string / wildcard / regular
+  expression, digit padding and case conversion **all at once** (#1386), and executes after you check
+  the old and new names and name collisions in the preview. In a name template you can combine a part
+  of the original name `{name:2..5}`, the extension `{ext}` and a serial number `{counter:10+5:3}`
+  (hexadecimal also possible). In the name template and the replacement string, metadata such as the
+  date taken, title and artist can be inserted with tokens like `{taken}` and `{title}` (#2573). The
+  file's dates `{created}` / `{modified}` and the names of the location's parent and grandparent folders
+  `{parent}` / `{grandparent}` can be inserted in the same format (#1370).
+- **File verification**: computes the MD5 / SHA-1 / SHA-256 of the selected files and lists them, and
+  you paste the hash published by the distributor to judge whether it matches. Every file system that
+  can open a read stream is a target, so you can verify a file on a cloud without downloading it, or
+  take the hash of a file inside a ZIP without extracting it. The 3 kinds are computed simultaneously
+  by reading the stream just once. The algorithm used for matching is decided by the number of digits
+  of the pasted value, so you do not need to choose it, and the output formats of `sha256sum` and
+  `certutil` can be pasted as they are. For a local file, the digital signature (Authenticode) is also
+  verified on the same screen, and besides the signer, certificate chain and timestamp it shows **the
+  conclusion on whether it can be trusted** (revoked, tampered, untrusted root and so on).
+- **Checksum files**: creates `.sha256` / `.sha1` / `.md5` / `.sfv` from the selected files (combined
+  into one / one per file), and checks all the files written in a received checksum file at once,
+  listing them as match / mismatch / not found (#1391). The format is compatible with `sha256sum`, and
+  the algorithm used for matching is decided by the number of digits of each line. Lines that cannot be
+  read as the format are counted separately from mismatches.
+- **Compare with a diff tool**: hands 2 files (or folders) to a registered external diff tool in the
+  order left, right (#1382). The targets are the 2 marks of the active pane, or if none, the cursor
+  items of both panes. If none is set, WinMerge is detected automatically. It has no default key and is
+  launched from the menu and the command palette.
+- **Folder size calculation**: counts the total size of the selected items down through everything
+  below. The result appears in the total in the status bar and in the Size column of each row
+  (normally ` <dir>`). If the list is sorted by the Size column, a folder that was calculated moves on
+  the spot to the position of its real size (an unmeasured folder is still treated as 0 bytes). The
+  scan runs in the background and the progress appears in the status bar, so operation does not stop.
+  When you move to another location, the scan is stopped and the display is erased. It does not
+  descend into junctions or symbolic links, and a result with an unreadable branch is annotated with
+  "partly unreadable". A cloud placeholder such as OneDrive is not a link, so it is counted down to the
+  inside (#1481).
+  - "Tools > Calculate Usage on Disk" adds the **size occupied on disk** to the same calculation and
+    shows it side by side as "Folder size <logical> (<occupied> on disk)" (#1481). It reflects the real
+    consumption of NTFS compression, sparse files, WOF compression and online-only files, and counts a
+    hard link only once. Because it opens files one at a time, it is slower than the normal calculation,
+    and is usable only for local folders.
+  - The calculated results are remembered (`folder_sizes.toml` next to the exe, #1415), and when the
+    same folder is displayed again (including back, reload and after the next startup) the Size column
+    shows it in the form `≈12,345` in a **dim color**. The distinction is that it is "the value at the
+    time of calculation" and not necessarily the current value. It also goes into the comparison key of
+    sorting. Calculating again returns to the normal display.
+  - When the watcher sees a change **directly under** the folder on display, the values of that folder,
+    its ancestors and the changed child are discarded. Changes at deeper levels, and changes while it
+    was not displayed, are not detected by the watcher. On local NTFS the modified time of a folder in
+    the list does not move with a change of its contents, so comparing modified times between list
+    values almost never works. Instead, **a direct stat is done in the background** on the rows that
+    show a dim value in the Size column, and if it disagrees with the modified time kept at the time of
+    calculation, the value is discarded and the `≈` is removed too (#2327; operation does not stop).
+    What this detects is also only a change **directly under** the folder; a change in a grandchild or
+    below does not move the folder's own modified time and cannot be seen through. Treat a dim value as
+    a guide to "the value at the time of calculation".
+  - Only completely counted results are remembered (a result with an unreadable branch or a link that
+    was not followed, and a result measured with the mask of a held filter, are not remembered). The
+    count is up to 4096 entries, newest first. Calculation, as before, happens only when explicitly
+    started, and no scan is done on its own.
+- **File type summary**: lists the breakdown of the current list (the selected items if there is a
+  selection) by extension, with count, total size and ratio. It merely counts the rows on display, so
+  there is no wait, and while narrowing it covers what is visible at that time. The groups (executable
+  / image / audio / video / document / archive) are shown alongside. Folders are folded into 1 row and
+  **their contents' size is not counted** (that is the job of "Folder size calculation").
+- **Export of the file list**: writes the current list (only the checked items if there are any) to
+  CSV / TSV. You can choose the columns (Name / Path / Extension / Size / Modified / Created /
+  Attributes) and whether to include a BOM, and can include the contents of subfolders. It can be used
+  from a search result list too. It assumes opening in Excel, so the default is UTF-8 with a BOM.
+- **Duplicate file search**: scans the selected folder (the current folder if none) recursively and
+  lists files whose **contents are identical** as sets. The decision is a staged comparison of size →
+  hash of the first block → hash of the whole, and only sets that matched at the previous stage advance
+  to the next, so most candidates drop out without reading a single byte. Names and modified times are
+  not used for the decision. From the result you can select in bulk with "Select All But First in Each
+  Set" and hand them to the ordinary delete (with confirmation, Recycle Bin and undo). Symbolic links
+  / junctions are out of scope, and the counts of folders and files that could not be read are shown
+  alongside the result. When you repeat a scan in the same window, files whose size and modified time
+  have not changed use the previous hash and are not reread (#2565; the reference file is read every
+  time. This rests on the premise that a file whose contents alone changed while keeping its size and
+  time is judged by its previous contents).
+- **Unblocking** (#1373): removes the `Zone.Identifier` (Mark of the Web) of the selected items in
+  bulk. The "Zone" column of the details view shows which files are targets.
+- **Variations of how to carry**: copy / move under another name, which carries one item under a new
+  name (`copy-as` / `move-as`, adding a "Name" row to the destination input dialog, #1473);
+  hierarchy-preserving copy / move, which carries a selection across multiple folders to one
+  destination together with its relative hierarchy (`copy-keep-folders` / `move-keep-folders`, #1645);
+  flatten copy / flatten move, which folds scattered marked items into names and gathers them flat
+  (`copy-flatten` / `move-flatten`; the whole hierarchy below a marked folder is also gathered; #1479 / #1984); and copy / move excluding patterns, which leaves out the items that match patterns
+  (`copy-excluding` / `move-excluding`, #1406).
+- **Confirming the destination**: a quick destination confirmation dialog whose initial value is the
+  opposite pane (editable on the spot, opt-in; the setting `[confirmations] ask_transfer_destination`, #1403). The "On conflict" combo of the destination input dialog lets you choose the same-name
+  conflict policy for that one transfer only (#2017).
+- **Confirmation and unattended running**: a confirmation policy (`[confirmations]`, #1484) that
+  switches the confirmation before an operation per kind and also lets you choose the default behavior
+  when an operation is started with nothing marked; and unattended mode
+  (`[file_operations] unattended`, #1448), which specifies the default behavior on conflict in advance and runs in bulk
+  without confirmation.
+- **Verification of transfers**: a verification option that, after a copy, rereads the source and the
+  destination and compares them with SHA-256 (#1387), and a verification that, in a move across file
+  systems and volumes, compares by hash before deleting the source and deletes the source only for the
+  items that matched (#2621). Both are off by default, and can be enabled for just that one transfer by
+  a check in the destination input dialog. For details see
+  [Configuration 1.18](operations/configuration.md#118-コピー--移動の振る舞いfile_operations).
+- **What a transfer keeps and tolerates**: keeping the modified time of folders on copy / move
+  (`preserve_dir_timestamps`, #1486), and a timestamp tolerance that absorbs sub-second error in the
+  overwrite decision and the folder comparison (`timestamp_tolerance_secs`, #1485).
+- **Showing the application in use**: when a delete or overwrite fails, the application using that file
+  is looked up with Restart Manager and shown (#1348).
+- **Editing remote files**: pressing `E` on one item of a file system that has no local entity (SFTP /
+  FTP / WebDAV / S3 / Seafile / MEGA / cloud) edits it through a temporary copy and, after confirming
+  the save, writes it back (#1458; [command specification](operations/commands.md) (the "Editing a
+  remote file" section of commands.md)).
+- **Attributes and timestamps**: attribute change adds compressed, encrypted and not-indexed, and
+  actually reflects them in NTFS compression and EFS (#1464). Timestamps can be changed by a relative
+  shift in order to correct clock skew (#1465).
+- **Batch conversion of character and line-ending codes**: converts text files after setting them
+  aside as `.bak` (the command `convert-text`, #1369).
+- **Rotating image files**: rotates the pixels of selected JPEG, PNG and BMP files left or right and
+  writes them back. JPEG is rotated losslessly, and one that cannot be made lossless because of its
+  dimensions is re-encoded after confirmation. What was rotated losslessly can be restored with Undo
+  (the commands `rotate-image-left` / `rotate-image-right`, #2016;
+  [command specification](operations/commands.md) (the "Rotating image files" section of commands.md)).
+- **Automatic sorting into folders with similar names**: distributes the selected items by copy / move
+  into subfolders whose names are similar (the command `sort-similar`, #1368).
+  - Normalization: after NFKC, lowercase and hiragana → katakana, digits and symbols are dropped and
+    only letters are kept. For a file, only the stem is looked at (the extension is not used as a clue).
+  - Scoring: a candidate is a folder for which the ratio of the folder name's character bigrams that are
+    also contained in the item name is 0.6 or more; ties go to the one with more matches, and if still
+    equal, to name order. A 1-character folder matches only exactly, and a folder whose name is only
+    digits is not a candidate.
+  - Scan targets: this folder / the opposite pane. Folders are taken from the rows shown in the list
+    (the file system is not enumerated again).
+  - Transfer: the rows confirmed in the preview are carried in one transfer and recorded as one Undo
+    entry. The confirmation before the operation and tag following are the same as in an ordinary
+    transfer.
+- **Aids for creating**: bulk folder creation for multiple items and hierarchies, and relative-path
+  copying of a folder structure (`copy-dir-tree`, #1365); duplicating with serial numbers by specifying
+  the number of copies (#2677); and aids in the single rename dialog (inserting a date, removing a copy
+  suffix / digits, pasting a part of the original name, #2676).
+- **Extended marks**: range marking from the cursor onward / backward and from the previous mark
+  position (`mark-to-end` / `mark-to-start` / `mark-range-from-last`, #1346); copying marks to the
+  opposite pane, marking the same extension / the same base name, and marking by date / size conditions
+  (#1459); the conditions "also in the opposite pane", "same name and same size" and "same contents" of
+  folder-comparison marks (#1349); and `mark-restore`, which restores the marks from before the
+  previous file operation (#1394).
+- **Extensions of duplicate file search**: supports multiple starts, narrowing, and matching against a
+  reference file (#1466).
+- **Tag aids**: temporary tags that can be used as a throwaway working set that is not saved
+  (`new-temporary-tag`, #1769), and attaching a tag by drag and drop onto a tag node in the tree
+  "Tags" section (#1770).
 
 ---
 
-## 10. 国際化（i18n）
+## 7. Undo / Redo
 
-- 日本語・英語の UI 表示に対応
-- Fluent 形式のリソースファイルで翻訳を管理（`assets/i18n/`）
-- 言語は起動時の設定に加え、実行中にも切り替えられます
+- Copy / move / delete / rename / batch rename / create and duplicate (new folder and new file
+  `Create`, duplicate `Duplicate`, bulk folder creation `CreateDirs`, bulk file creation `CreateFiles`)
+  / create shortcut / create link / attribute change / timestamp change are recorded in the unified
+  history, and Undo / Redo (Edit menu and command palette) can go back **multiple steps**.
+- **Selective Undo** (#1463): the Edit menu's "Undo History" (the command `undo-history`, no default
+  key) lists the history from newest to oldest, and lets you undo only the operation you choose while
+  leaving newer operations. For details see
+  [Undo/Redo § The undo history and arbitrary selection undo](../architecture/undo_redo.md#the-undo-history-and-arbitrary-selection-undo-1463).
+- Operations that cannot be safely restored by undoing (permanent delete, deletion on a cloud and so on)
+  are also kept in the history, but are treated as irreversible.
+
+Detailed specification: [Undo / Redo](../architecture/undo_redo.md)
+
+---
+
+## 8. Automatic refresh and following devices
+
+- A local folder on display is watched with `ReadDirectoryChangesW`, and external changes are reflected
+  in the list automatically (only the local file system has the ability to watch; clouds and the like
+  are out of scope).
+- A search result (`search://`) that starts from a local folder also reflects additions, deletions,
+  renames and updates below the start by matching them again against the search conditions. The empty
+  folder search (`empty:folders`) and attaching / detaching tags are out of scope, and you refetch with
+  `F5`.
+- Automatic refresh can be **paused** (the View menu's "Pause Auto Update" / the command
+  `toggle-auto-update`). While paused, an indicator appears in the status bar. This state is not saved,
+  and at the next startup it returns to the state where automatic refresh is in effect.
+- The time over which reflection is batched, the item count above which there is no automatic refresh,
+  and the folders not to watch can be adjusted in the settings (the settings dialog's "View > Auto
+  Update").
+- Connecting / removing a drive is reflected as a difference into the tree's "Drives" section and the
+  drive bar, triggered by `WM_DEVICECHANGE`.
+- A removable drive can be **safely removed** (#1495). There are 3 entry points: the command
+  `eject-drive` (the active pane's drive), the right-click in the drive bar (the selected drive), and
+  the right-click in the tree's "Drives" section (the drive pressed). All of them merge into
+  `EjectController::start`, which first releases NextFiler's own watch handle and then requests
+  `CM_Request_Device_Eject` on a background thread (a refusal due to use is retried a few times at short
+  intervals). The result is announced with a toast, and the reason for failure appears there too. A
+  drive that was removed successfully disappears from the display through the existing
+  `WM_DEVICECHANGE` handling.
+- A folder can be **mounted as a drive letter** (#1414; equivalent to `subst`). It is a means to hand a
+  short path to an external application that has a path-length limit, such as Office, and even a folder
+  that exceeds 260 characters can be attached as it is. The entry points are the command
+  `mount-as-drive` (the current folder; a free letter is chosen in a popup) and the "Mount as Drive
+  Letter" submenu of the right-click on the list (a folder row, or the blank area). To release, use the
+  command `unmount-drive` (the current drive) and the right-click in the drive bar and in the tree's
+  "Drives" section. Mounting merges into the single point `DriveMountController::mount`, and releasing
+  into `unmount`.
+  - The assignment is made with `DefineDosDeviceW` and is the same as one attached with the `subst`
+    command (it is shown by `subst` and can be removed with `subst /D`). Release can remove a `subst`
+    drive **no matter who attached it**.
+  - If the target to attach is on another `subst` drive (`E:\sub` and the like), **the chain is resolved
+    to the real path first** and then attached. A DOS device is a link in a namespace, so if it were
+    attached without resolving, the new letter would also lose its destination the moment `E:` was
+    removed (if it is attached to the real path, the other letters are not affected in whatever order
+    they are removed).
+  - **It remains even after NextFiler exits** (so that a path handed to an external application does
+    not break). It disappears at logoff. Assignments that persist across logons are not handled.
+  - The assignment belongs to the logon session that created it, so it is **not visible from elevated
+    processing (a copy through UAC and the like)** (the same restriction as when you use `subst` in
+    Explorer).
+  - On release, the tabs that had that drive open (across all windows, including background tabs) are
+    re-pointed to **the same place on the real folder side** (`E:\a` → `C:\real\a`; inside an archive
+    the location of the archive file is read in its place, and a search result goes to Home). Releasing
+    `subst` succeeds even while in use, and the watcher keeps holding the real thing and no
+    notification comes, so without re-pointing, the list of a vanished path would remain. The sweep goes
+    through the same `FsInvalidationController` as disconnection and sign-out.
+  - Running jobs are not stopped. Files already open continue, but items that the job is about to open
+    under a path with that drive letter fail and are reported as a failure of the job.
+  - The existence of the folder is not checked just before attaching (because with a network entity it
+    could stall the UI thread). A letter attached to a vanished folder fails when opened, and can be
+    removed by release.
+  - The OS sends `WM_DEVICECHANGE` when attaching / removing, but when operations follow one another it
+    can be coalesced and not arrive, so after the operation the drive displays of all windows are
+    resynchronized on our own (`refresh_drive_views`).
+- **Map / disconnect a network drive** is possible (#1378; equivalent to `net use`). Assigning a share
+  to a drive letter makes it visible under the same letter from other applications too. The entry
+  points are the commands `map-network-drive` / `disconnect-network-drive` (Tools menu) and the
+  right-click (disconnect) in the drive bar and in the tree's "Drives" section. It is separate from the
+  connection management of #1329 (the in-app saved connections for opening `smb://` and UNC), and they
+  do not touch each other's saved contents.
+  - Mapping opens the **OS-standard "Map Network Drive" dialog** (`WNetConnectionDialog1W`; the same as
+    Explorer). The drive letter, "Reconnect at sign-in" and "Connect using different credentials" are
+    handled by the OS, and the credentials go into the Windows Credential Manager (not into
+    NextFiler's DPAPI storage). The display language and appearance are the OS's. If the current
+    location is UNC (`\\srv\share\...`), that share becomes the initial value of the input field.
+  - Disconnecting merges into the single point `NetworkDriveController::disconnect`. First it puts the
+    same "being removed" mark as eject (#1495) on that letter and re-establishes the watches of all
+    windows, releases NextFiler's own watch handles (tree, list, other windows) from that letter, and
+    only then calls `WNetCancelConnection2W` on a background thread. **If the disconnection succeeds,
+    the tabs that had that letter open are re-pointed in all windows to the same place on the UNC side**
+    (`Z:\a` → `\\srv\share\a`; the same `FsInvalidation::UnmountedDrive` as releasing subst, passing the
+    UNC as the real thing). If the disconnection fails, the tabs are not moved, the mark is removed and
+    the watch is restored, and the changes made in the meantime are taken in again by re-enumeration. If
+    a disconnection of the same letter is in progress, it is not run twice.
+  - The disconnection carries `CONNECT_UPDATE_PROFILE`, so **a persistent mapping (one restored at the
+    next sign-in) is also removed**. A persistent mapping that is not connected to the server (the red
+    × in Explorer; `WNetGetConnectionW` returns 1201) is also a target of disconnection.
+  - If it is refused because there are open files (`ERROR_OPEN_FILES` 2401), it asks whether to force
+    the disconnection. If you accept, it disconnects by force, and unsaved changes may be lost. If it
+    is refused even when forced, it reports a failure without repeating the confirmation.
+  - After mapping / disconnecting, the drive displays of all windows are resynchronized on our own, as
+    with subst.
+- An explicit re-enumeration can be done with `F5` (Refresh).
+
+Detailed specification: [directory watching](../architecture/directory_watcher.md)
+
+---
+
+## 9. Shell integration and external connections
+
+- **Shell context menu**: right-clicking the selected items shows the same shell-extension menu as
+  Explorer.
+- **User commands** (`Ctrl+U`): lines up the external commands registered in the settings in a
+  launcher, and launches them with argument macros built from the selection state (#867). There are
+  an alias per registration (#1344), repeated execution per marked item (#1345), `steps`, which run
+  built-in commands in order (#1536), extension of the argument macros (#1537), and narrowing of what
+  is listed by `when` (an item condition) (#1736). For details see the
+  [command specification](operations/commands.md) (the "User commands" section of commands.md).
+- **Routing of the opening application**: the "opening app" per extension (file name pattern)
+  (`open_rules`; when several apps are assigned to the same name, a selection menu appears at run
+  time; #1358 / #1919), routing per extension of the viewer (`V`) (#1384), and explicit specification
+  of the external editor opened with `E` (#1490).
+- **Key bindings**: the key binding editor of the settings dialog (check, edit and conflict warnings,
+  reflected without a restart, #1409), assignments per context (`[keybindings.list]` /
+  `[keybindings.tree]`) and two-stroke sequences (#1351).
+- **Notification history** (the command `notifications`): lets you look back at toasts that have
+  disappeared, as a list (#1411).
+- **Operation log** (the command `operation-log`, Tools menu): records operations that changed
+  entities, such as copy, move, delete and rename, together with when, what, to where and how they
+  ended, in a form that persists even after the application is closed, with search, detail display and
+  export to text. The retained count is `[file_operations] operation_log_max_entries` (1000 by default;
+  `0` means do not record) (#1449).
+- **Exporting Google native formats**: Google Docs and the like can be exported, and the export format
+  can be chosen with the setting `[google_drive]` (#1874 / #1885).
+- **Dropbox shared links**: a shared link obtained by the browser's "Copy link" can be resolved to a
+  path in your own Dropbox and opened (#1806).
+- **SMB reachability check and credentials**: before touching a share, reachability is checked on TCP
+  445 so that it does not stall for long on a server that does not respond
+  (`[network] reachability_timeout_ms`, #1376). For automatic connection of a UNC, the saved (DPAPI) credentials
+  are used first (#2478).
+- **Copying the full path**: besides the normal format, 5 kinds, quoted, forward slashes, doubled
+  backslashes, `\\?\` long path and 8.3 short form, can each be used as an independent command from the
+  "Copy Path" submenu and the command palette (#1413; for a cloud or archive item, everything except
+  quoted stays in the base notation; [command specification](operations/commands.md) (the "Copy with a
+  specified path format" section of commands.md)).
+- **"New" templates**: reads the `ShellNew` registrations in the registry and creates files from the
+  same per-extension templates as Explorer.
+- **Bulk file creation**: creates files in bulk with serial names from a template (or an empty file).
+  You can check collisions and unusable names in the preview, and undo it as one operation.
+- **Shortcuts**: supports creating `.lnk` files, and opening a `.lnk` / `.url` moves to the target. If
+  the target is a folder on a cloud, it navigates within the pane as it is, and if it is a file, it
+  goes through the same routing as when opened within the pane (desktop Office / browser view). The
+  target is resolved **wherever the link file is placed** (even inside a cloud / WebDAV / FTP / SFTP /
+  archive). When the target is not found, it tells you with the path attached.
+- **Creating links**: creates a symbolic link / hard link / junction pointing at the selected items in
+  the opposite pane (the destination can be changed by input) under the same name as the source. There
+  are 2 choices of kind, "Symbolic" and "Hard link / junction (automatic by the kind of target)", and a
+  symbolic link can also be saved with a relative path. A same-name conflict gets the same confirmation
+  as a copy, and Undo sends only the created links to the Recycle Bin. Both source and destination are
+  limited to local.
+- **Open terminal here**: launches a terminal with the current folder as the working directory,
+  falling back in the order Windows Terminal → PowerShell 7 → Windows PowerShell. It can run only on
+  local (including UNC shares). It can also be opened **as administrator** (Windows shows the UAC
+  consent dialog; if you do not consent, nothing happens).
+- **Open in Explorer**: opens the current folder in Windows Explorer. It can run only on local
+  (including UNC shares).
+- **Single instance + IPC**: consolidates startup into one process with a named pipe. Paths handed over
+  from the command line or Explorer's "Send to" are handled by opening them as a tab in the existing
+  window / selecting them. When multiple windows are open, it opens in the window last operated.
+  Adding `--new-window` (`-n`) opens in a new window. Starting with `--tray` alone (the switch that
+  auto-start at sign-in attaches) starts with the first window kept hidden if putting into the tray is
+  in effect, and exits doing nothing if an existing instance exists (when a path is attached, it is the
+  same as without the switch; for details see
+  [Configuration 1.32](operations/configuration.md#132-常駐運用resident)).
+- **Multiple windows**: the menu bar's "File > New Window" opens a new window with the current
+  location as its first tab. Each window has its own tabs, navigation and job progress independently,
+  and a settings change is reflected in all windows. The state of the last closed window becomes the
+  default for the next startup (on a Windows sign-out / shutdown, the window last active).
+  Detailed specification: [command specification 10](operations/commands.md) (section 10, "Window
+  commands")
+- **Resident operation**: starts automatically at sign-in to Windows, stores into the system tray
+  without destroying the window on × and minimize, and brings to the front with a global hotkey (when
+  storing is enabled and it is in front, it stores). While tray storing is enabled, startup at sign-in
+  begins quietly in the state stored in the tray without showing a window (if disabled, the window opens
+  as before). The tray right-click menu lists "Open", "New Window", "Pinned", "Recent" and "Exit", and
+  the only ways to end the process are the menu bar's "Exit" and the tray menu's "Exit". All 3 are off by
+  default, and are enabled individually from the settings dialog's "General > Startup".
+  Detailed specification: [Configuration 1.32](operations/configuration.md#132-常駐運用resident)
+- **Taskbar jump list**: right-clicking the taskbar button lists "Pinned" and "Recent", and choosing
+  one opens that folder in a new tab (starting the application if it is not running). Places inside a
+  cloud or an archive are listed in the same way. `[jump_list] recent_enabled = false` turns off only
+  "Recent" (enabled by default; Pinned remains).
+  Detailed specification: [Configuration 1.5](operations/configuration.md#15-ジャンプリストjump_list)
+- **Update check**: at startup (if 24 hours or more have passed since the last time) it checks the
+  latest release on GitHub Releases in the background, and announces a new version with a toast.
+  Clicking opens the release page in the default browser. It does no downloading or automatic update.
+  Offline or under rate limiting it shows nothing, and startup does not become slower. It can be stopped
+  with `[update_check] enabled = false` (enabled by default).
+  Detailed specification: [Configuration 1.4](operations/configuration.md#14-更新チェックupdate_check)
+- **Exporting / importing settings**: bundles `config.toml` and the file tags (`tags.toml`) into one zip
+  to take out, and import it on another machine or at recovery. Credentials are tied to this machine
+  by DPAPI, so they are not included. Before replacing, the import leaves 1 generation as `.preimport`,
+  and everything except key bindings is reflected without a restart.
+  Detailed specification: [Configuration 3.4](operations/configuration.md#34-設定の書き出しと読み込み)
+
+---
+
+## 10. Internationalization (i18n)
+
+- The UI can be displayed in Japanese and English
+- Translations are managed in Fluent-format resource files (`assets/i18n/`)
+- The language can be switched while running, in addition to the startup setting
