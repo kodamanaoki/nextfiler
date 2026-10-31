@@ -1,7 +1,7 @@
 //! Passwords of encrypted archives (#1397).
 //!
 //! To extract or browse a password-protected ZIP / 7z / rar, a key that differs per archive has to
-//! be carried around. This is the holder for them, and the structure is exactly the same as
+//! be carried around. This is the custodian for them, and the structure is exactly the same as
 //! [`ArchiveEncoding`] — a resolver holds values **per archive**, and it is **handed out as the
 //! same `Arc`** to the browsing side (the provider) and the extraction side (`LocalFileSystem`)
 //! ("hand out one resolver" of #1502). This is the form that lets a key entered once for extraction
@@ -60,7 +60,7 @@
 //!
 //! The contract of the provider ("look up by the physical path it received") is not changed — all 5
 //! methods of [`ArchiveProvider`] receive one physical path, and all 11 production implementations
-//! rely on it. Instead, **the holder learns the temporary path as an alias of the identity**
+//! rely on it. Instead, **the custodian learns the temporary path as an alias of the identity**
 //! ([`ArchivePassword::alias`]). The one that registers the alias is the one that wrote it out
 //! ([`ArchiveFileSystemFactory`]), and its lifetime is the same as the `FileSystem` that reads that
 //! archive. **The key itself is not duplicated**, so the places where plaintext lives do not
@@ -149,7 +149,7 @@ pub fn same_archive_identity(left: &ArchiveIdentity, right: &ArchiveIdentity) ->
     path_identity::same_path(left.root(), right.root()) && left.inside() == right.inside()
 }
 
-/// The holder of per-archive passwords (#1397). Exactly **one** is made for the whole app.
+/// The custodian of per-archive passwords (#1397). Exactly **one** is made for the whole app.
 ///
 /// [`Debug`](std::fmt::Debug) is **intentionally not implemented** (see the description of the
 /// module).
@@ -184,7 +184,7 @@ pub struct ArchivePassword {
 }
 
 impl ArchivePassword {
-    /// Makes an empty holder.
+    /// Makes an empty custodian.
     pub fn new() -> Self {
         Self::default()
     }
@@ -304,13 +304,13 @@ impl ArchivePassword {
     /// mistaken, that archive stays unopenable". **A route that tries a key (extraction,
     /// enumeration, copy / move) must always discard by itself a key it tried and was rejected.**
     /// However, **when to deposit** splits depending on whether the means of trying a key goes
-    /// through the holder or not.
+    /// through the custodian or not.
     ///
     /// - **Deposit after confirming** — extraction (`with_archive_password`). The key can be passed
     ///   directly to the format to try it, so only a key that passed is deposited with
     ///   `ArchivePasswordSource::accept`. A rejected key is discarded by
     ///   `JobArchivePassword::password` just before asking with `retry`.
-    /// - **Try after depositing** — because the provider receives a key only from the holder
+    /// - **Try after depositing** — because the provider receives a key only from the custodian
     ///   ([`password_for`](Self::password_for)), the means of confirming is
     ///   exactly "deposit it and read once more" — these routes:
     ///   - The prompt that comes from an enumeration failure
@@ -382,7 +382,7 @@ impl Drop for ArchiveAliasGuard {
 }
 
 /// The procurement target (#1397) used by extraction jobs and by copy / move out of an archive
-/// (#2187). **The only place that bundles the holder and the one to ask.**
+/// (#2187). **The only place that bundles the custodian and the one to ask.**
 ///
 /// The extraction side (infrastructure) does not know "where the key is obtained from", so the
 /// decision of whether to return a remembered value or ask the user exists only here. The decision
@@ -411,7 +411,7 @@ impl crate::domain::file_system::ArchivePasswordSource for JobArchivePassword<'_
     fn password(&self, archive_path: &Path, retry: bool) -> Option<String> {
         // It is called from both extraction (a physical archive) and copy / move
         // (`ArchiveFileSystem`; a temporary path if nested, #2187), so it re-reads to the identity
-        // with the alias of the holder. For a physical archive the result is the same even if
+        // with the alias of the custodian. For a physical archive the result is the same even if
         // re-read, so the behavior of extraction does not change from before.
         let identity = self.store.identity_for(archive_path);
         if !retry && let Some(stored) = self.store.password_for_identity(&identity) {
@@ -697,7 +697,7 @@ mod tests {
         assert_eq!(ui.asked(), vec![("secret.zip".to_string(), true)]);
         assert!(
             store.is_empty(),
-            "A rejected key remains in the holder (the next browsing also fails with the same key)"
+            "A rejected key remains in the custodian (the next browsing also fails with the same key)"
         );
     }
 
