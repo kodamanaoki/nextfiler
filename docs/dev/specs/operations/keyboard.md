@@ -771,9 +771,9 @@ JIS でも US でもない配列（独・仏など）は JIS の既定のまま�
 ---
 **補足**: アドレスバーにフォーカスがある状態で **Enter** を押すと、入力されたパスへ移動します。
 **Ctrl+Backspace** は直前のパスセグメントを削除します（選択中はその選択部分のみ）。詳細は
-[address_bar.md § 単語削除](../ui/address_bar.md#4-単語削除ctrlbackspace) 参照。
+[address_bar.md § 単語削除](../ui/address_bar.md#4-word-deletion-ctrlbackspace) 参照。
 
 **補足**: パス編集中にサブフォルダーの入力補完候補が開いている間は、キーの意味が変わります。
 **↑** / **↓** は候補の選択（選んだだけではその場所へ移動しません。**Enter** で移動）、**Tab** は選択中の候補（無ければ先頭）の
 確定、**Escape** は候補だけを閉じてパス編集を続けます（もう一度押すと従来どおりパス編集自体を
-終えます）。詳細は [address_bar.md § 11 サブフォルダーの入力補完](../ui/address_bar.md#11-サブフォルダーの入力補完1377) 参照。
+終えます）。詳細は [address_bar.md § 11 サブフォルダーの入力補完](../ui/address_bar.md#11-subfolder-input-completion-1377) 参照。

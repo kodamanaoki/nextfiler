@@ -215,7 +215,7 @@ Fluent グリフで表せないコマンドは**独自アイコン**（#2607）�
 
 「…」を押すと、`AppMessage::ShowCommandOverflow { x, y }`（「…」の左下の画面座標）を親へ送ります。メニューの構築には i18n 文言とコマンド可否が要り、それらは `WindowState` 側の責務のため、バーは座標を渡すだけです。
 
-親側（`StatusUiController::show_command_overflow`）は `popup_host::with_state`（#1725）の中で `overflow_items()` の並びから `MenuBuilder::with_style` の自前ポップアップ（#853）を組み、選択されたコマンドを `popup_host::forward_as_command` で `WM_COMMAND` としてメインウィンドウへ送り直します（区切り線の行は `add_separator`）。ユーザー定義コマンドの行は、開いた時点の実効表でエイリアスへ解決して持ち越し、選択時は `RunUserCommandAlias` で投函します。これでメニューバー・コマンドパレットと同じディスパッチへ合流します。開閉と借用の区間割りは [popup_menu.md §1.1](popup_menu.md#11-開くのは-popup_host-だけ1725) を参照してください。
+親側（`StatusUiController::show_command_overflow`）は `popup_host::with_state`（#1725）の中で `overflow_items()` の並びから `MenuBuilder::with_style` の自前ポップアップ（#853）を組み、選択されたコマンドを `popup_host::forward_as_command` で `WM_COMMAND` としてメインウィンドウへ送り直します（区切り線の行は `add_separator`）。ユーザー定義コマンドの行は、開いた時点の実効表でエイリアスへ解決して持ち越し、選択時は `RunUserCommandAlias` で投函します。これでメニューバー・コマンドパレットと同じディスパッチへ合流します。開閉と借用の区間割りは [popup_menu.md §1.1](popup_menu.md#11-only-popup_host-opens-it-1725) を参照してください。
 
 ---
 

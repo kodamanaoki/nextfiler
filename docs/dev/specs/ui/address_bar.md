@@ -1,779 +1,776 @@
-# AddressBar 仕様
+# AddressBar Specification
 
-## 1. 概要
+## 1. Overview
 
-`AddressBar` は編集可能なコンボボックスです。当初はパス表示・編集専用でしたが、Omnibar 化（#644）により**アドレスバー行の単一 COMBOBOX を複数の入力モードで共有**する形になりました。既定の姿は COMBOBOX ではなくパンくず（#676）で、同じ矩形に重なる `BreadcrumbBar` と入れ替わりで可視になります。
+`AddressBar` is an editable combo box. It was originally dedicated to displaying and editing paths, but with the Omnibar conversion (#644) it became a form in which **the single COMBOBOX of the address bar row is shared by multiple input modes**. The default appearance is not the COMBOBOX but the breadcrumbs (#676), and the `BreadcrumbBar` overlapping the same rectangle is visible in alternation with it.
 
-| モード（[`OmnibarMode`](../../../../src/presentation/components/omnibar.rs)） | COMBOBOX | 起動 | 確定（Enter） |
+| Mode ([`OmnibarMode`](../../../../src/presentation/components/omnibar.rs)) | COMBOBOX | Start | Confirm (Enter) |
 | --- | :---: | --- | --- |
-| `Breadcrumb`（既定, #676） | 隠れる | — | — |
-| `Edit`（パス編集） | 可視 | パンくずの空白部クリック / `Tab` 巡回（#1532） / パレット `focus-address-bar` | パスとしてナビゲート（登録済みエイリアスの完全一致だけはユーザー定義コマンドを起動, §10 / #1538。`/名前` `/$ラベル` `~` で始まる入力はフォルダーエイリアスとして展開してからナビゲート, §12 / #1461）。打ちかけの入力に応じてサブフォルダー補完の候補を出す（§11 / #1377）。空欄・スキーム名の打ちかけには手で打てるリモートスキームを説明付きで出す（§11.9 / #1493） |
-| `Filter`（即時フィルター, #642） | 可視 | `/`（ツリー以外にフォーカスがあるとき） | 打鍵ごとに適用（Enter でリストへ）。`Shift+Enter` で今の照合語を保持へ移す（保持フィルター、#1347）。保持中はフォルダーを照合から免除して常に表示する（入力中は従来どおりフォルダーも絞る、#2229。保持はフォルダー移動をまたぐので、フォルダーが見えないと配下へ辿れない） |
-| `TreeFilter`（ツリー絞り込み, #1447） | 可視 | `/`（ツリーが表示中でツリーにフォーカスがあるとき。振り分けは `OmnibarController::activate_for_focus`）/ コマンド `IDM_TREE_FILTER`（メニュー・パレットからはフォーカスの振り分けを通さず直接入る） | 打鍵ごとにツリーのノードを絞り込む（一致ノードとその祖先だけを表示）。照合規則・器・打鍵の扱いは `Filter` と同じ。`Enter` / `Shift+Enter` は絞り込みを維持したままツリーへフォーカスを移す（保持はしない）。一覧の起点（`omnibar_origin`）を持たない——ツリーは窓に 1 本の共有ビューで、ペインを移っても畳まない |
-| `Command`（コマンドパレット, #42） | 可視 | `:` | 選択候補（未選択なら先頭）の `WM_COMMAND` を送出 |
-| `Search`（検索, #649） | 可視 | `S` | 入力語を `SearchQuery::parse_omnibar_text` で解釈し `VirtualPath::Search` へナビゲート（#482） |
-| `Mark`（パターン一括マーク, #860） | 可視 | `G` | 該当行をまとめてマーク |
-| `Tabs`（タブの一覧, #1392） | 可視 | `Ctrl+↓` / パレット `tab-list` | 選択候補（未選択なら先頭）のタブへ切り替え／閉じたタブを開き直す |
-| `Go`（場所へ移動, #1425） | 可視 | パレット `go-to-place`（既定キーなし） | 選択候補（未選択なら先頭）の場所へアクティブペインを移動（§13） |
+| `Breadcrumb` (default, #676) | Hidden | — | — |
+| `Edit` (path editing) | Visible | Click on a blank part of the breadcrumbs / `Tab` cycling (#1532) / palette `focus-address-bar` | Navigates as a path (only an exact match of a registered alias launches the user command, §10 / #1538. An input that starts with `/name` `/$label` `~` is expanded as a folder alias and then navigated, §12 / #1461). Shows subfolder completion candidates according to the input in progress (§11 / #1377). For an empty field or a partially typed scheme name, shows the remote schemes that can be typed by hand, with descriptions (§11.9 / #1493) |
+| `Filter` (instant filter, #642) | Visible | `/` (when the focus is anywhere other than the tree) | Applied on every keystroke (Enter moves to the list). `Shift+Enter` moves the current matching word to the held state (held filter, #1347). While held, folders are exempted from the matching and always shown (while typing, folders are also narrowed as before, #2229. The hold spans folder navigation, so if folders were not visible one could not descend into them) |
+| `TreeFilter` (tree filtering, #1447) | Visible | `/` (when the tree is shown and has the focus. The dispatch is `OmnibarController::activate_for_focus`) / command `IDM_TREE_FILTER` (from the menu and the palette it enters directly without going through the focus dispatch) | Narrows the nodes of the tree on every keystroke (shows only the matching nodes and their ancestors). The matching rule, the container and the handling of keystrokes are the same as `Filter`. `Enter` / `Shift+Enter` move the focus to the tree while keeping the filtering (no hold). It has no origin of the list (`omnibar_origin`) — the tree is one shared view per window and is not folded even when moving between panes |
+| `Command` (command palette, #42) | Visible | `:` | Sends the `WM_COMMAND` of the selected candidate (the first if none is selected) |
+| `Search` (search, #649) | Visible | `S` | Interprets the input word with `SearchQuery::parse_omnibar_text` and navigates to `VirtualPath::Search` (#482) |
+| `Mark` (pattern batch marking, #860) | Visible | `G` | Marks the matching rows together |
+| `Tabs` (tab list, #1392) | Visible | `Ctrl+↓` / palette `tab-list` | Switches to the tab of the selected candidate (the first if none is selected) / reopens a closed tab |
+| `Go` (go to place, #1425) | Visible | Palette `go-to-place` (no default key) | Moves the active pane to the place of the selected candidate (the first if none is selected) (§13) |
 
-どちらを可視にするかは `OmnibarMode::uses_edit_control()` が単独で決め、モード遷移は `OmnibarController::set_mode` の 1 箇所を通ります。モードごとの調停ロジックは [`omnibar_controller.rs`](../../../../src/presentation/windows/window_state/omnibar_controller.rs) 側の責務で、本コンポーネントは「COMBOBOX を操作する手段」だけを提供します。
+Which one is made visible is decided solely by `OmnibarMode::uses_edit_control()`, and mode transitions go through the one place `OmnibarController::set_mode`. The mediation logic for each mode is the responsibility of [`omnibar_controller.rs`](../../../../src/presentation/windows/window_state/omnibar_controller.rs), and this component provides only "the means of operating the COMBOBOX".
 
-- **ウィンドウクラス:** `COMBOBOX`（`WS_CHILD | WS_VISIBLE | WS_BORDER | WS_VSCROLL | CBS_DROPDOWN`）
-- **実装ファイル:** [`src/presentation/components/address_bar.rs`](../../../../src/presentation/components/address_bar.rs)
-- **公開インターフェース:** `AddressBarOperation` トレイト（[`src/presentation/components/specs.rs`](../../../../src/presentation/components/specs.rs)）
+- **Window class:** `COMBOBOX` (`WS_CHILD | WS_VISIBLE | WS_BORDER | WS_VSCROLL | CBS_DROPDOWN`)
+- **Implementation file:** [`src/presentation/components/address_bar.rs`](../../../../src/presentation/components/address_bar.rs)
+- **Public interface:** the `AddressBarOperation` trait ([`src/presentation/components/specs.rs`](../../../../src/presentation/components/specs.rs))
 
-`CBS_DROPDOWN` により編集フィールドとドロップダウンリストの両方を持ちます（`CBS_DROPDOWNLIST` と異なり直接入力が可能です）。ドロップダウンの中身は普段はパス履歴＋登録フォルダーで、`Command` / `Tabs` モードの間だけ候補へ差し替わり、モードを抜けるときに `rebuild_history_items()` で作り直されます。`Edit` モードでサブフォルダー補完の候補を出している間も同じドロップダウンが候補へ差し替わります（§11 / #1377）。
+`CBS_DROPDOWN` gives it both an edit field and a drop-down list (unlike `CBS_DROPDOWNLIST`, direct input is possible). The contents of the drop-down are normally the path history + bookmarks, and are replaced with candidates only while in the `Command` / `Tabs` modes, and are rebuilt with `rebuild_history_items()` when leaving the mode. The same drop-down is also replaced with candidates while subfolder completion candidates are shown in `Edit` mode (§11 / #1377).
 
-検索モードの確定は `search://{base}?q={語}` の形になりますが、`type:` / `after:` / `before:` / `size:` / `attr:` / `content:` / `empty:` / `tag:` に加え、検索範囲を決める `in:` / `exclude:`（#1400）とメタデータ条件（`width:` / `taken:` / `title:` など、#2572）のトークン（#650 / #1356 ほか。一覧は [features.md §3](../features.md#3-検索絞り込み)）も追加のクエリ引数として載ります。`base` は現在フォルダーで、現在地が既に検索結果なら元の `base` を引き継ぎます（`search://` の入れ子回避）。
+The confirmation of the search mode takes the form `search://{base}?q={word}`, but the tokens `type:` / `after:` / `before:` / `size:` / `attr:` / `content:` / `empty:` / `tag:`, plus `in:` / `exclude:` that decide the search scope (#1400) and the metadata conditions (`width:` / `taken:` / `title:` and the like, #2572) (#650 / #1356 and others. For the list see [features.md §3](../features.md) (the "Search and filter" section)) are also carried as additional query arguments. `base` is the current folder, and if the current location is already a search result it carries over the original `base` (avoiding nesting of `search://`).
 
 ---
 
-## 2. 構造体
+## 2. Structure
 
 ```rust
 pub struct AddressBar {
     handle: HWND,
-    theme: *mut ComboTheme, // ダーク配色データ（サブクラスへ dwRefData で渡す。#833）
-    pending_set_text: RefCell<Option<String>>, // set_path の未照合の控え（#1377）
+    theme: *mut ComboTheme, // dark color data (passed to the subclass as dwRefData. #833)
+    pending_set_text: RefCell<Option<String>>, // the unmatched record of set_path (#1377)
 }
 ```
 
-| フィールド | 型 | 説明 |
+| Field | Type | Description |
 | --- | --- | --- |
-| `handle` | `HWND` | `CBS_DROPDOWN` スタイルの `COMBOBOX` ハンドル |
-| `theme` | `*mut ComboTheme` | ダーク時の背景ブラシ・文字/背景色（#833）。COMBOBOX サブクラスへ `dwRefData` として渡すため生存が安定な生ポインタで保持する。アプリ生存＝コントロール生存のため明示解放せず OS へ委ねる |
-| `pending_set_text` | `RefCell<Option<String>>` | `set_path()` で書き込んだが、まだ `edit_changed_by_user()` に照合されていない文字列（§11.5）。照合 1 回で使い切る |
+| `handle` | `HWND` | The `COMBOBOX` handle with the `CBS_DROPDOWN` style |
+| `theme` | `*mut ComboTheme` | The background brush and text / background colors in dark mode (#833). It is held as a raw pointer whose lifetime is stable, in order to pass it to the COMBOBOX subclass as `dwRefData`. Application lifetime = control lifetime, so it is not freed explicitly and is left to the OS |
+| `pending_set_text` | `RefCell<Option<String>>` | A string that was written by `set_path()` but has not yet been matched by `edit_changed_by_user()` (§11.5). It is used up by one match |
 
 ---
 
-## 3. 公開メソッド
+## 3. Public methods
 
-いずれも `AddressBarOperation`（`components/specs.rs`）のメソッドです。`UIComponents` は本トレイトの trait object として保持するため、UI 層からの呼び出しはすべてここを通ります。
+All of them are methods of `AddressBarOperation` (`components/specs.rs`). `UIComponents` holds this as a trait object of this trait, so every call from the UI layer goes through here.
 
-Omnibar 化で後から追加されたメソッドには**トレイト側に既定実装**があります（多くは no-op、`get_cur_sel` は `None` を返し、`add_history_display` は `add_history` へ委譲）。多くのモードではテスト用の `MockAddressBar` が既定実装のままで足り、モックを増改築せずにモードを追加できます。例外はパス補完（§11）で、モックは `get_cur_sel` / `show_dropdown_keeping_text` / `is_dropdown_open` / `edit_changed_by_user` を本物と同じ控えの扱いで上書きしています（揃えないと控えの照合の退行をテストが見逃すため）。
+The methods that were added later by the Omnibar conversion have a **default implementation on the trait side** (mostly no-ops; `get_cur_sel` returns `None`, and `add_history_display` delegates to `add_history`). For most modes the test `MockAddressBar` can stay with the default implementation, and a mode can be added without extending or rebuilding the mock. The exception is path completion (§11), where the mock overrides `get_cur_sel` / `show_dropdown_keeping_text` / `is_dropdown_open` / `edit_changed_by_user` with the same handling of the record as the real one (because without aligning them, tests would miss a regression of the matching of the record).
 
-### 3.1 パス表示・入力
+### 3.1 Path display and input
 
-| メソッド | 説明 |
+| Method | Description |
 | --- | --- |
-| `get_handle()` | `HWND` を返す。フォーカス判定（`IsChild` で EDIT 子まで含める）や配置に使う |
-| `set_focus()` | フォーカスを移す |
-| `set_path(path)` | 編集フィールドのテキストを設定する（`SetWindowTextW`）。現在パスの同期は `StatusUiController::refresh_address_drive_bar` が行い、入力中の上書きは `force` 引数で抑止する（#531） |
-| `get_path()` | 編集フィールドの現在テキストを返す（`GetWindowTextW`）。`Filter` / `TreeFilter` / `Command` / `Search` / `Mark` / `Tabs` モードでは**パスではなく照合語**が返る |
-| `select_all()` | 編集フィールド内のテキストを全選択する。EDIT 子へ `EM_SETSEL(0, -1)` を送る（§4.3 と同じ送り先。#1547） |
-| `set_caret_to_end()` | 選択を解いてキャレットを末尾へ置く。EDIT 子へ `EM_SETSEL(len, len)` を送る。即時フィルターのプリセット（#1356）がトークンを足した後に呼び、`activate` の全選択のまま次の 1 打で足した分ごと消えないようにする |
-| `delete_word_backwards()` | 直前のパスセグメントを削除する（Ctrl+Backspace、§4） |
+| `get_handle()` | Returns the `HWND`. Used for focus judgment (including the EDIT child by `IsChild`) and placement |
+| `set_focus()` | Moves the focus |
+| `set_path(path)` | Sets the text of the edit field (`SetWindowTextW`). The synchronization of the current path is done by `StatusUiController::refresh_address_drive_bar`, and overwriting during input is suppressed with the `force` argument (#531) |
+| `get_path()` | Returns the current text of the edit field (`GetWindowTextW`). In the `Filter` / `TreeFilter` / `Command` / `Search` / `Mark` / `Tabs` modes, **the matching word, not a path,** is returned |
+| `select_all()` | Selects all the text in the edit field. Sends `EM_SETSEL(0, -1)` to the EDIT child (the same destination as §4.3. #1547) |
+| `set_caret_to_end()` | Releases the selection and puts the caret at the end. Sends `EM_SETSEL(len, len)` to the EDIT child. It is called after the preset of the instant filter (#1356) adds a token, so that the next single keystroke does not erase the added part together with it as the select-all of `activate` would |
+| `delete_word_backwards()` | Deletes the preceding path segment (Ctrl+Backspace, §4) |
 
-**表示した文字と遷移先の対（#2420）。** `refresh_address_drive_bar` が書く文字は `VirtualPath::from_string` で元の場所へ戻るとは限りません（Shell の「デスクトップ」、セクションのローカライズ名、`OneDrive` / `SharePoint` など）。そのため、書いた文字とそれが指す場所を `UIComponents::address_text_origin` に対で控えます。`Edit` の Enter は、生の文字が控えの文字と完全に一致すれば控えた場所へ移動します（`KeyboardHandler::address_input_target`）。1 文字でも違えば手入力として従来どおり `from_string` で解釈します。未変更の Enter はエイリアスの打鍵即実行（§10）の対象からも外します（表示名が同名のエイリアスに当たって、再読込のつもりがコマンド起動にならないように）。履歴項目が表示と遷移先を分けて持つ `add_history_display`（§3.2）と同じ考え方です。表示名を**別の場所から**打って移動する名前解決（Explorer の「デスクトップ」入力）は持ちません。
+**The pair of displayed text and destination (#2420).** The text that `refresh_address_drive_bar` writes does not necessarily return to the original place by `VirtualPath::from_string` (the Shell "Desktop", the localized name of a section, `OneDrive` / `SharePoint`, and so on). So the text written and the place it points to are recorded as a pair in `UIComponents::address_text_origin`. For Enter in `Edit`, if the raw text exactly matches the recorded text, it moves to the recorded place (`KeyboardHandler::address_input_target`). If even one character differs, it is interpreted as manual input by `from_string` as before. An unchanged Enter is also excluded from the target of the immediate execution of an alias on keystroke (§10) (so that it does not hit an alias with the same name as the displayed name and fail to be a reload and instead launch a command). It is the same idea as `add_history_display` (§3.2), in which a history item holds the display and the destination separately. There is no name resolution that moves by typing a display name **from another place** (typing "Desktop" as in Explorer).
 
-### 3.2 ドロップダウン項目
+### 3.2 Drop-down items
 
-| メソッド | 説明 |
+| Method | Description |
 | --- | --- |
-| `add_history(path)` | 履歴を追加する。実装は `add_history_display(path, path)` へ委譲する |
-| `add_history_display(display, nav)` | **表示テキストと遷移先を分けて**先頭へ追加する。`display` はドロップダウンに出す文字列（ホーム/セクションノード #656 はローカライズ名）、`nav` は `VirtualPath::from_string()` でパースできる文字列で、`CB_SETITEMDATA` に `Box<String>` として持たせる。重複排除は `nav` 基準（表示名が同じでも遷移先が違う項目を誤削除しない） |
-| `add_plain_item(text)` | itemdata を持たない素の項目を**末尾へ**追加する（#42 コマンド候補） |
-| `clear_items()` | 項目を全消去する。itemdata の `Box<String>` もここで解放する |
-| `get_selected_history()` | 選択項目の**遷移先**を返す。itemdata に `nav` があればそれを、無ければ項目テキストをフォールバックで返す |
-| `get_cur_sel()` | 現在の選択インデックス（未選択は `None`）。`Command` モードで実行するコマンドの決定に使う |
-| `show_dropdown()` | ドロップダウンを開く（#42 コマンド候補の表示） |
-| `close_dropdown()` | ドロップダウンを閉じる。`Filter` / `TreeFilter` / `Search` / `Mark` 中は履歴表示が照合語入力と意味衝突するため抑止する |
-| `show_dropdown_keeping_text()` | ドロップダウンを開いたまま EDIT の文字列を保つ（サブフォルダー補完、§11 / #1377）。`CB_SHOWDROPDOWN` は開く拍子に EDIT の文字列で前方一致する行を選び、その行の文字列で EDIT を上書きするため、`CB_SETCURSEL(-1)` で自動選択を外してから、開く前の文字列と `EM_GETSEL` で控えた選択を戻す。既定実装は `show_dropdown()` そのもの |
-| `is_dropdown_open()` | ドロップダウンが開いているか（`CB_GETDROPPEDSTATE`）。既定 `false` |
-| `edit_changed_by_user()` | 直前の `CBN_EDITCHANGE` が利用者の打鍵によるものか（`true`）、プログラムの書き換え（履歴・登録フォルダーの循環、`Esc` の復元）によるものか（`false`）。`set_path()` が書いた未照合の控え `pending_set_text` と今の文字列を比べ、控えは照合 1 回で使い切る（通知の有無ではなく文字列で比べるため `SetWindowTextW` が通知を出すかどうかに依らない。使い切らないと、利用者が打鍵でたまたま同じ文字列へ戻ったときまで書き換えと誤認する）。既定 `true` |
+| `add_history(path)` | Adds a history entry. The implementation delegates to `add_history_display(path, path)` |
+| `add_history_display(display, nav)` | Adds to the head, **separating the display text and the destination**. `display` is the string shown in the drop-down (for the Home / section nodes #656, the localized name), `nav` is a string that can be parsed by `VirtualPath::from_string()`, and is held as a `Box<String>` in `CB_SETITEMDATA`. Duplicate removal is based on `nav` (so that items with the same display name but different destinations are not deleted by mistake) |
+| `add_plain_item(text)` | Adds a plain item that has no itemdata **to the end** (#42 command candidates) |
+| `clear_items()` | Clears all items. The `Box<String>` of the itemdata is also freed here |
+| `get_selected_history()` | Returns the **destination** of the selected item. If the itemdata has `nav` it returns that, and otherwise falls back to the item text |
+| `get_cur_sel()` | The current selection index (`None` if unselected). Used to decide the command to execute in `Command` mode |
+| `show_dropdown()` | Opens the drop-down (showing the #42 command candidates) |
+| `close_dropdown()` | Closes the drop-down. During `Filter` / `TreeFilter` / `Search` / `Mark`, it is suppressed because showing the history would semantically collide with typing a matching word |
+| `show_dropdown_keeping_text()` | Opens the drop-down while keeping the EDIT string (subfolder completion, §11 / #1377). At the moment of opening, `CB_SHOWDROPDOWN` selects the row that prefix-matches the EDIT string and overwrites the EDIT with the string of that row, so after removing the automatic selection with `CB_SETCURSEL(-1)`, it restores the string from before opening and the selection saved with `EM_GETSEL`. The default implementation is `show_dropdown()` itself |
+| `is_dropdown_open()` | Whether the drop-down is open (`CB_GETDROPPEDSTATE`). Default `false` |
+| `edit_changed_by_user()` | Whether the immediately preceding `CBN_EDITCHANGE` was caused by the user's keystroke (`true`) or by a programmatic rewrite (cycling through history / bookmarks, restoring by `Esc`) (`false`). It compares the unmatched record `pending_set_text` written by `set_path()` with the current string, and the record is used up by one match (it compares by string and not by the presence of a notification, so it does not depend on whether `SetWindowTextW` emits a notification. If it were not used up, even the case where the user happened to return to the same string by keystrokes would be mistaken for a rewrite). Default `true` |
 
-### 3.3 モード表示・外観・レイアウト
+### 3.3 Mode display, appearance and layout
 
-| メソッド | 説明 |
+| Method | Description |
 | --- | --- |
-| `set_visible(visible)` | 可視/不可視を切り替える（#676）。`OmnibarMode::uses_edit_control()` の値で `BreadcrumbBar` と排他に切り替わる。**パンくず化の核** |
-| `set_cue_banner(text)` | プレースホルダ（cue banner）を設定/解除する（#644 のモード表示）。COMBOBOX 自体は `EM_SETCUEBANNER` を受けないため、実装は `GetComboBoxInfo` で得た EDIT 子（`hwndItem`）へ転送する。文言は Fluent の `omnibar-*-placeholder` |
-| `apply_font(font)` | フォントを適用する |
-| `set_item_height(index, height)` | ドロップダウンアイテムの高さを設定する。`index = -1` で編集フィールドの高さを決める |
-| `apply_field_theme(is_dark, field)` | システム COMBOBOX をテーマへ追随させる（#833）。`is_dark` は非クライアントのダーク化、`field: Option<(文字色, 地の色)>` は EDIT／リストの配色。ライトでも `Some` を渡し、編集時の地をパンくずの島（#2609）と同じ色にそろえる。`None`（ハイコントラスト）はシステム既定の描画に任せる。既定は何もしない。詳細は §8 |
-| `visible_height()` | 選択フィールド（可視部）の実高さ（px, #2609）。`CB_SETITEMHEIGHT` 後の COMBOBOX は指定値どおりの高さにならないため、重ねるパンくずの高さをこれに合わせ、編集モードへの切り替えで跳ばないようにする。取れないときは `None`（既定） |
-| `apply_accessible_name()` | 支援技術向けの名前を現在のロケールで載せ直す（#1667）。既定は no-op。名前は `SetWindowTextW`（ウィンドウテキストは表示中のパスそのもの）ではなく動的アノテーション（`IAccPropServices`）で持つ |
-| `invalidate()` | 再描画をスケジュールする。**現状の呼び出し元なし** |
+| `set_visible(visible)` | Switches visible / invisible (#676). It switches exclusively with the `BreadcrumbBar` by the value of `OmnibarMode::uses_edit_control()`. **The core of turning it into breadcrumbs** |
+| `set_cue_banner(text)` | Sets / clears the placeholder (cue banner) (the mode display of #644). The COMBOBOX itself does not receive `EM_SETCUEBANNER`, so the implementation forwards it to the EDIT child (`hwndItem`) obtained with `GetComboBoxInfo`. The wording is Fluent's `omnibar-*-placeholder` |
+| `apply_font(font)` | Applies the font |
+| `set_item_height(index, height)` | Sets the height of the drop-down items. With `index = -1` it decides the height of the edit field |
+| `apply_field_theme(is_dark, field)` | Makes the system COMBOBOX follow the theme (#833). `is_dark` is the darkening of the non-client area, and `field: Option<(text color, background color)>` is the color scheme of the EDIT / list. Even in light mode `Some` is passed, so that the background when editing matches the color of the breadcrumb island (#2609). `None` (high contrast) is left to the system default drawing. The default does nothing. For details see §8 |
+| `visible_height()` | The actual height (px, #2609) of the selection field (visible part). A COMBOBOX after `CB_SETITEMHEIGHT` does not have the height as specified, so the height of the overlapping breadcrumbs is matched to this, so that it does not jump when switching to edit mode. `None` when it cannot be obtained (default) |
+| `apply_accessible_name()` | Reapplies the name for assistive technology in the current locale (#1667). The default is a no-op. The name is held not by `SetWindowTextW` (the window text is the displayed path itself) but by a dynamic annotation (`IAccPropServices`) |
+| `invalidate()` | Schedules a repaint. **There is currently no caller** |
 
-配置は `main_window_layout` が `get_handle()` を `DeferWindowPos` へ渡して行います（`resize()` は呼び出し元が無く #1194 で廃止）。
-
----
-
-## 4. 単語削除（Ctrl+Backspace）
-
-Windows の EDIT 既定は Ctrl+Backspace を単語削除にしないため、`delete_word_backwards()` が独自に実装します（#1139）。
-
-### 4.1 キー経路
-
-`AddressBarKeyHandler`（`keyboard/handlers/address_bar.rs`）が Ctrl+Backspace を**その場で処理し切ります**。履歴/登録フォルダー循環中ならモードを通常へ戻したうえで `delete_word_backwards()` を呼び、`true` を返してキーを消費します。メインウィンドウへも COMBOBOX の既定処理へも渡しません。
-
-したがってこのキーが届くのは、`KeyEventFilter` が `ActiveControl::AddressBar` と判定するとき＝Omnibar が `Edit` / `Breadcrumb` モードのときだけです（振り分けは [keybindings_guide.md](../../development/keybindings_guide.md) を参照）。`Filter` / `TreeFilter` / `Search` / `Mark` / `Command` / `Tabs` の各モードは別ハンドラーへ渡るため、単語削除は起きません。
-
-### 4.2 削除範囲
-
-範囲の算出は純関数 `word_delete_range(text, sel_start, sel_end) -> Option<(from, to)>`（`components/address_bar.rs`）が持ちます。本番の `AddressBar` と `MockAddressBar` の双方がこれを呼ぶため、規則はここ 1 か所にしかありません。
-
-- **選択があるとき**（`sel_start != sel_end`）は選択部分だけを削除します。手前の語まで巻き込むと、入力中のテキストが飛び飛びに欠けます。
-- **選択が無いとき**はキャレット直前の区切り文字を読み飛ばしてから、その手前のセグメント先頭まで遡ります。区切り文字は `\`・`/`・`:`・空白・タブです。`C:\Users\user\` → `C:\Users\` → `C:\` と 1 段ずつ浅くなります。
-- キャレットが先頭にある、テキストが空、のいずれかなら `None` を返し何もしません。`EM_GETSEL` の返す位置がテキスト長を超えていても長さでクランプします。
-
-### 4.3 送信先（EDIT 子への転送）
-
-`EM_GETSEL` / `EM_SETSEL` は EDIT 向けメッセージで、COMBOBOX 本体は受け取りません。EDIT 子（`hwndItem`）の取得は私有ヘルパー `AddressBar::edit_child()`（`GetComboBoxInfo`）に集約してあり、`set_cue_banner()` / `delete_word_backwards()` / `select_all()` の 3 か所が共用します。取得に失敗した場合は何もしません。
-
-`select_all()` がここに含まれるのは #1547 の修正です。以前は COMBOBOX 本体への `CB_SETEDITSEL` に `LPARAM(-1)` を渡していましたが、このメッセージは LOWORD＝開始位置・HIWORD＝終了位置で、**LOWORD が `-1` だと選択解除**になります。`LPARAM(-1)` は両ワードとも `0xFFFF` のため意図と逆に倒れ、編集モードへ入っても選択されず（`EM_GETSEL` が `10..10` のようにキャレット末尾を返す）、そのまま打つと現在パスへの追記になっていました。`EM_SETSEL` は位置が 32bit で `-1`＝末尾の一義です。
-
-テキストの書き戻しだけは `set_path()` と同じく COMBOBOX 本体への `SetWindowTextW` で行います（EDIT 子へ反映されます）。この書き換えでキャレットは先頭へ戻るため、そのあとに `EM_SETSEL` で削除開始位置へ置き直します。
+Placement is done by `main_window_layout` passing `get_handle()` to `DeferWindowPos` (`resize()` has no caller and was abolished in #1194).
 
 ---
 
-## 5. Win32 メッセージ
+## 4. Word deletion (Ctrl+Backspace)
 
-| メッセージ | 用途 |
+The Windows default of EDIT does not make Ctrl+Backspace a word deletion, so `delete_word_backwards()` implements it on its own (#1139).
+
+### 4.1 Key route
+
+`AddressBarKeyHandler` (`keyboard/handlers/address_bar.rs`) **handles Ctrl+Backspace to the end on the spot**. If history / bookmark cycling is in progress, it returns the mode to normal, then calls `delete_word_backwards()` and returns `true` to consume the key. It is passed neither to the main window nor to the COMBOBOX default processing.
+
+Therefore this key arrives only when `KeyEventFilter` judges `ActiveControl::AddressBar` = only when the Omnibar is in `Edit` / `Breadcrumb` mode (for the dispatch see [keybindings_guide.md](../../development/keybindings_guide.md)). The `Filter` / `TreeFilter` / `Search` / `Mark` / `Command` / `Tabs` modes are passed to other handlers, so no word deletion happens.
+
+### 4.2 Deletion range
+
+The calculation of the range is held by the pure function `word_delete_range(text, sel_start, sel_end) -> Option<(from, to)>` (`components/address_bar.rs`). Both the production `AddressBar` and `MockAddressBar` call it, so the rule exists in only this one place.
+
+- **When there is a selection** (`sel_start != sel_end`), only the selected part is deleted. If it also pulled in the preceding word, the text being typed would be chopped here and there.
+- **When there is no selection**, it skips the delimiters just before the caret and then goes back to the head of the segment before that. The delimiters are `\`, `/`, `:`, space and tab. `C:\Users\user\` → `C:\Users\` → `C:\` becomes shallower one level at a time.
+- If the caret is at the head, or the text is empty, it returns `None` and does nothing. Even if the position returned by `EM_GETSEL` exceeds the text length, it is clamped by the length.
+
+### 4.3 Destination (forwarding to the EDIT child)
+
+`EM_GETSEL` / `EM_SETSEL` are messages for EDIT, and the COMBOBOX itself does not receive them. The acquisition of the EDIT child (`hwndItem`) is concentrated in the private helper `AddressBar::edit_child()` (`GetComboBoxInfo`), shared by the 3 places `set_cue_banner()` / `delete_word_backwards()` / `select_all()`. If the acquisition fails, it does nothing.
+
+`select_all()` is included here because of the fix of #1547. Previously it passed `LPARAM(-1)` to `CB_SETEDITSEL` on the COMBOBOX itself, but this message uses LOWORD = start position and HIWORD = end position, and **when LOWORD is `-1` the selection is released**. `LPARAM(-1)` has both words as `0xFFFF`, so it went the opposite way from the intent: even on entering edit mode nothing was selected (`EM_GETSEL` returned the caret at the end like `10..10`), and typing as it was appended to the current path. `EM_SETSEL` has 32-bit positions and `-1` unambiguously means the end.
+
+Only the write-back of the text is done, the same as `set_path()`, by `SetWindowTextW` to the COMBOBOX itself (it is reflected in the EDIT child). This rewrite returns the caret to the head, so afterwards it is put back at the deletion start position with `EM_SETSEL`.
+
+---
+
+## 5. Win32 messages
+
+| Message | Purpose |
 | --- | --- |
-| `CB_INSERTSTRING` | 履歴/登録フォルダー項目を**先頭へ**挿入（`add_history_display`） |
-| `CB_ADDSTRING` | 素の項目を**末尾へ**追加（`add_plain_item`＝コマンド候補） |
-| `CB_SETITEMDATA` / `CB_GETITEMDATA` | 履歴項目の遷移先文字列（`Box<String>` の生ポインタ）の格納・取得 |
-| `CB_GETCOUNT` | 項目数の取得（重複排除・全消去の走査） |
-| `CB_DELETESTRING` | 項目の削除（重複排除・`clear_items`） |
-| `CB_GETCURSEL` | ドロップダウン選択インデックス取得 |
-| `CB_SETCURSEL` | 補完候補を開いた拍子の自動選択を外す（`-1`。EDIT も空にするので直後に文字列を戻す。§11.5） |
-| `WM_COMMAND`（`CBN_EDITCHANGE` の投函） | 単語削除の後に補完へ入力の変化を知らせる（`PostMessageW` で親へ。§11.5） |
-| `CB_GETLBTEXTLEN` / `CB_GETLBTEXT` | 項目テキスト取得（itemdata が無いときのフォールバック） |
-| `CB_SETITEMHEIGHT` | アイテム高さ設定 |
-| `CB_SHOWDROPDOWN` | ドロップダウンの開閉（`show_dropdown` / `close_dropdown` / `show_dropdown_keeping_text`） |
-| `CB_GETDROPPEDSTATE` | ドロップダウンが開いているか（`is_dropdown_open`。§11 の候補開閉判定に使う） |
-| `EM_SETCUEBANNER` | プレースホルダ設定。COMBOBOX ではなく EDIT 子（`hwndItem`）へ送る |
-| `EM_GETSEL` / `EM_SETSEL` | 単語削除の選択範囲取得・キャレット再配置（§4）、全選択（`select_all`＝`EM_SETSEL(0, -1)`）、補完候補を開いたときの選択の復元（`show_dropdown_keeping_text`、§11）。いずれも EDIT 子（`hwndItem`）へ送る |
-| `WM_SETFONT` | フォント適用 |
-| `WM_CTLCOLOREDIT` / `WM_CTLCOLORLISTBOX` | サブクラスで受け、`apply_field_theme` が渡された配色（ライト／ダーク。ハイコントラストでは持たない）のブラシ・文字色を返す（#833、§8） |
-| `WM_NCDESTROY` | サブクラスを解除する（`RemoveWindowSubclass`） |
+| `CB_INSERTSTRING` | Inserts history / bookmark items **at the head** (`add_history_display`) |
+| `CB_ADDSTRING` | Adds a plain item **to the end** (`add_plain_item` = command candidates) |
+| `CB_SETITEMDATA` / `CB_GETITEMDATA` | Storing and fetching the destination string of a history item (the raw pointer of a `Box<String>`) |
+| `CB_GETCOUNT` | Getting the item count (scanning for duplicate removal and clearing) |
+| `CB_DELETESTRING` | Deleting an item (duplicate removal and `clear_items`) |
+| `CB_GETCURSEL` | Getting the drop-down selection index |
+| `CB_SETCURSEL` | Removes the automatic selection at the moment of opening the completion candidates (`-1`. It also empties the EDIT, so the string is restored right afterwards. §11.5) |
+| `WM_COMMAND` (posting of `CBN_EDITCHANGE`) | Tells the completion about the change of the input after word deletion (to the parent with `PostMessageW`. §11.5) |
+| `CB_GETLBTEXTLEN` / `CB_GETLBTEXT` | Getting the item text (the fallback when there is no itemdata) |
+| `CB_SETITEMHEIGHT` | Setting the item height |
+| `CB_SHOWDROPDOWN` | Opening and closing the drop-down (`show_dropdown` / `close_dropdown` / `show_dropdown_keeping_text`) |
+| `CB_GETDROPPEDSTATE` | Whether the drop-down is open (`is_dropdown_open`. Used for the judgment of opening and closing the candidates in §11) |
+| `EM_SETCUEBANNER` | Setting the placeholder. Sent not to the COMBOBOX but to the EDIT child (`hwndItem`) |
+| `EM_GETSEL` / `EM_SETSEL` | Getting the selection range and repositioning the caret for word deletion (§4), select all (`select_all` = `EM_SETSEL(0, -1)`), and restoring the selection when the completion candidates are opened (`show_dropdown_keeping_text`, §11). All are sent to the EDIT child (`hwndItem`) |
+| `WM_SETFONT` | Applying the font |
+| `WM_CTLCOLOREDIT` / `WM_CTLCOLORLISTBOX` | Received in the subclass, and returns the brush and text color of the colors passed by `apply_field_theme` (light / dark. Not held in high contrast) (#833, §8) |
+| `WM_NCDESTROY` | Removes the subclass (`RemoveWindowSubclass`) |
 
-補足：
+Supplement:
 
-- `CB_RESETCONTENT` は**使いません**。リストと EDIT の両方を消すため、コマンドモードの候補再構築で入力中の照合語まで失われます。`clear_items()` は末尾から `CB_DELETESTRING` を繰り返します。
-- `set_path` / `get_path` はメッセージではなく `SetWindowTextW` / `GetWindowTextLengthW` + `GetWindowTextW` を使います（COMBOBOX に送ると編集フィールドが対象になります）。
-- EDIT 子・ドロップダウンリストの `HWND` は `GetComboBoxInfo`（`hwndItem` / `hwndList`）で取得します。
+- `CB_RESETCONTENT` is **not used**. It clears both the list and the EDIT, so the rebuild of the candidates in command mode would lose even the matching word being typed. `clear_items()` repeats `CB_DELETESTRING` from the end.
+- `set_path` / `get_path` use `SetWindowTextW` / `GetWindowTextLengthW` + `GetWindowTextW`, not messages (sent to the COMBOBOX, the edit field is the target).
+- The `HWND`s of the EDIT child and the drop-down list are obtained with `GetComboBoxInfo` (`hwndItem` / `hwndList`).
 
 ---
 
-## 6. 依存関係
+## 6. Dependencies
 
-| 依存先 | 用途 |
+| Depends on | Purpose |
 | --- | --- |
-| `window_state/ui_components.rs` | `UIComponents` 内で `Option<Box<dyn AddressBarOperation>>` として保持（#983。本物は実 HWND を要求するため、テストでは `MockAddressBar` を差し込む） |
-| `window_state/omnibar_controller.rs` | モード遷移の唯一の入口（#644 / #676）。可視切替・cue banner・候補投入・履歴復元をここから呼ぶ |
-| `window_state/status_ui_controller.rs` | `set_path` による現在パス同期。`force` 引数で入力中の上書きを抑止する（#531） |
-| `command_handler/control.rs` | COMBOBOX の通知（`CBN_EDITCHANGE` / `CBN_DROPDOWN` / `CBN_KILLFOCUS` 等）を受けて `OmnibarController` へ振り分ける |
-| `keyboard/handlers/address_bar.rs` | アドレスバーにフォーカスがある間の ↑/↓（履歴・登録フォルダー循環、サブフォルダー補完の候補が開いている間は COMBOBOX へ素通し。§11 / #1377）と Enter/Esc の前処理。Ctrl+Backspace は転送せずここから `delete_word_backwards()` を呼ぶ（§4） |
-| `window_state/omnibar_path_completion.rs` | サブフォルダー補完（§11 / #1377）とスキームの入力補助（§11.9 / #1493）の状態と非同期列挙。`OmnibarController` への `impl` として実装され、`Edit` モード中だけ動く |
-| `components/path_completion.rs` | 補完の純粋な規則（入力の分割・補完してよい親の判定・候補の順位付け、§11 / #1377）。I/O を持たない |
-| `components/scheme_completion.rs` | スキームの入力補助（§11.9 / #1493）の純粋な規則（出す入力の判定・行の文字列・確定の文字列）。候補は `REMOTE_SCHEMES` から引く |
-| `windows/main_window_layout.rs` | 配置（`get_handle()` + `DeferWindowPos`）とアイテム高さの決定 |
-| `presentation/dark_mode` | `allow_dark_mode_for_window`（#833） |
-| `presentation/theme` | フォント・配色（`text_primary` / パンくずの島と同じ `BreadcrumbColors::field_bg`＝`input_field_fill`）の供給元。`layout_controller` 経由で渡る |
+| `window_state/ui_components.rs` | Held in `UIComponents` as `Option<Box<dyn AddressBarOperation>>` (#983. The real one requires a real HWND, so tests plug in `MockAddressBar`) |
+| `window_state/omnibar_controller.rs` | The only entrance of mode transitions (#644 / #676). Visibility switching, the cue banner, candidate injection and history restoration are called from here |
+| `window_state/status_ui_controller.rs` | Synchronization of the current path by `set_path`. Overwriting during input is suppressed with the `force` argument (#531) |
+| `command_handler/control.rs` | Receives the COMBOBOX notifications (`CBN_EDITCHANGE` / `CBN_DROPDOWN` / `CBN_KILLFOCUS` and so on) and dispatches them to `OmnibarController` |
+| `keyboard/handlers/address_bar.rs` | Preprocessing of ↑/↓ (cycling through history / bookmarks; while the subfolder completion candidates are open they pass through to the COMBOBOX. §11 / #1377) and Enter/Esc while the address bar has the focus. Ctrl+Backspace is not forwarded, and `delete_word_backwards()` is called from here (§4) |
+| `window_state/omnibar_path_completion.rs` | The state and the asynchronous enumeration of subfolder completion (§11 / #1377) and the scheme input assistance (§11.9 / #1493). Implemented as an `impl` for `OmnibarController`, and runs only in `Edit` mode |
+| `components/path_completion.rs` | The pure rules of completion (splitting the input, judging the parents that may be completed, ranking the candidates, §11 / #1377). Has no I/O |
+| `components/scheme_completion.rs` | The pure rules of the scheme input assistance (§11.9 / #1493) (judging the input to show for, the row strings, the confirmation strings). The candidates are drawn from `REMOTE_SCHEMES` |
+| `windows/main_window_layout.rs` | Placement (`get_handle()` + `DeferWindowPos`) and the decision of the item height |
+| `presentation/dark_mode` | `allow_dark_mode_for_window` (#833) |
+| `presentation/theme` | The supplier of fonts and colors (`text_primary` / `BreadcrumbColors::field_bg` = `input_field_fill`, the same as the breadcrumb island). It passes via `layout_controller` |
 
 ---
 
-## 7. リソース管理
+## 7. Resource management
 
-- `handle` は親ウィンドウの破棄に伴い自動破棄されます。
-- `theme`（`ComboTheme`）は生ポインタで保持しつつ明示解放しません（アプリ生存＝コントロール生存で、プロセス終了時に OS が回収）。サブクラスの `WM_NCDESTROY` と Drop の二重解放を避けるための割り切りです。背景ブラシは `apply_field_theme` がテーマ変更のたびに旧ブラシを破棄して作り直します。
-- 履歴項目の itemdata は `Box<String>` を `Box::into_raw` した生ポインタです。解放するのは `add_history_display` の重複排除と `clear_items()` の 2 箇所だけで、ウィンドウ破棄時には回収しません（`theme` と同じくプロセス終了に委ねる割り切り）。項目を削除する経路を増やすときは、`CB_DELETESTRING` の前に `CB_GETITEMDATA` で取り出して `Box::from_raw` する手順を必ず踏んでください。
-
----
-
-## 8. Mica ヘッダー帯上の編集モードとダーク追随（#822 / #833）
-
-`AddressBar`（システム COMBOBOX）は既定のパンくず表示（#676）と同じ矩形に重なり、編集系モード（`Edit` / `Filter` / `TreeFilter` / `Command` / `Search` / `Mark` / `Tabs`）でのみ可視になります。ヘッダー帯へ Mica を広げた（#822）ことで、この編集 COMBOBOX に 2 つの課題が生じ、#833 で対処しました。
-
-### 8.1 退色（案A：編集中はフレーム延長を 0 に畳む）
-
-延長フレームのグラス面では、システム COMBOBOX が GDI で描く箇所がアルファ 0 のまま残り退色します。親（`WS_CLIPCHILDREN`）が子コンボ矩形をクリップするため背後に不透明バックプレートを描けません。そこで**編集系モードの間だけヘッダー帯のフレーム延長を 0 に畳んで帯を不透明化**します（編集中は Mica を諦める）。
-
-- 実効値は `WindowState::header_mica_effective()`＝`header_mica_active && !omnibar_mode.uses_edit_control()`。フレーム延長量・親 WM_PAINT の帯クリア・子（パンくず／コマンドバー／ドライブバー）の glass 描画切替をこの 1 箇所から導きます。
-- 全モード遷移が通る `OmnibarController::set_mode` から `LayoutController::apply_header_backdrop` を呼び、編集の出入りでフレーム延長（0↔帯高さ）・子の glass 切替・帯再描画を一括適用します。ダーク／バックドロップ属性は変えないため軽く、ちらつきも生じません。
-- 非対応 OS（`header_mica_active == false`）では実効値が常に false のため延長 0・不透明のまま変化せず、従来表示を保ちます。
-
-### 8.2 ダーク追随（A'：COMBOBOX をサブクラス化して WM_CTLCOLOR で暗色を返す）
-
-案Aで帯を不透明化しても、システム COMBOBOX 自体はダークモード未適用だとダークテーマで白背景黒文字のまま悪目立ちします。`apply_field_theme(is_dark, field)` で追随させます。
-
-- COMBOBOX 本体・ドロップダウンリストには `AllowDarkModeForWindow` ＋ `SetWindowTheme(DarkMode_CFD)` を当て、非クライアント（ドロップダウンボタン／枠／スクロールバー）を暗くします。
-- **EDIT 子にはテーマを当てません**。`DarkMode_CFD` を当てるとテーマ描画が `WM_CTLCOLOREDIT` の送出を抑止し、暗色ブラシを返せなくなるためです（実測）。EDIT の背景・文字色は `WM_CTLCOLOREDIT` が返す暗色ブラシで与えます。
-- システム COMBOBOX は内部 EDIT／リストが送る `WM_CTLCOLOREDIT` / `WM_CTLCOLORLISTBOX` を自身で処理し親へ転送しないため、**COMBOBOX 自体を `SetWindowSubclass` でサブクラス化**して捕捉します（メインウィンドウでは受け取れません）。
-- 配色はパンくずの島（#2609）と同じ `BreadcrumbColors::field_bg`（＝`input_field_fill`、背景）／`text_color`（文字）です。`LayoutController::apply_theme_all` がパンくずと同じ導出（`Theme::breadcrumb_colors()`）から渡すので、編集モードへの切り替えで面の色が跳びません。DriveBar の島（[drive_bar.md](drive_bar.md) §7）とも同じトークンです。
-- **ライトでも塗ります。** `field` は `Some` で渡り、ブラシはライトでも作ります。`None` になるのはハイコントラスト（`BreadcrumbColors::high_contrast`）だけで、そのときだけブラシを持たずシステム既定の描画に任せます。
+- `handle` is destroyed automatically with the destruction of the parent window.
+- `theme` (`ComboTheme`) is held as a raw pointer and is not explicitly freed (application lifetime = control lifetime, and the OS reclaims it at process exit). It is a compromise to avoid the double free between the subclass's `WM_NCDESTROY` and Drop. The background brush is destroyed and recreated by `apply_field_theme` on every theme change.
+- The itemdata of a history item is a raw pointer from `Box::into_raw` of a `Box<String>`. The only places that free it are the duplicate removal of `add_history_display` and `clear_items()`, and it is not reclaimed at window destruction (a compromise of leaving it to process exit, the same as `theme`). When adding a route that deletes items, you must always follow the procedure of taking it out with `CB_GETITEMDATA` before `CB_DELETESTRING` and doing `Box::from_raw`.
 
 ---
 
-## 9. パンくずの当たり判定とフライアウト（#676 / #825）
+## 8. Edit mode on the Mica header band and dark-mode following (#822 / #833)
 
-`BreadcrumbBar` は子ウィンドウを持たない自前描画なので、クリック位置の意味は `HitZone` の 4 値で
-決まります（`breadcrumb_bar/state.rs`）。
+The `AddressBar` (the system COMBOBOX) overlaps the same rectangle as the default breadcrumb display (#676), and is visible only in the edit-type modes (`Edit` / `Filter` / `TreeFilter` / `Command` / `Search` / `Mark` / `Tabs`). Extending Mica over the header band (#822) created 2 problems for this editing COMBOBOX, which were dealt with in #833.
 
-| ゾーン | 位置 | 動作 |
+### 8.1 Fading (plan A: fold the frame extension to 0 while editing)
+
+On the glass surface of an extended frame, the places the system COMBOBOX draws with GDI remain at alpha 0 and fade. The parent (`WS_CLIPCHILDREN`) clips the child combo rectangle, so an opaque back plate cannot be drawn behind it. So **only while in the edit-type modes, the frame extension of the header band is folded to 0 and the band is made opaque** (Mica is given up while editing).
+
+- The effective value is `WindowState::header_mica_effective()` = `header_mica_active && !omnibar_mode.uses_edit_control()`. The frame extension amount, the band clearing of the parent WM_PAINT and the switching of the glass drawing of the children (breadcrumbs / command bar / drive bar) are derived from this one place.
+- From `OmnibarController::set_mode`, through which all mode transitions pass, it calls `LayoutController::apply_header_backdrop`, which applies in one go the frame extension (0↔band height), the glass switching of the children and the band repaint on entering and leaving editing. It does not change the dark / backdrop attributes, so it is light and no flicker occurs.
+- On an unsupported OS (`header_mica_active == false`) the effective value is always false, so the extension stays 0 and opaque and does not change, keeping the conventional display.
+
+### 8.2 Dark following (A': subclass the COMBOBOX and return a dark color with WM_CTLCOLOR)
+
+Even if the band is made opaque by plan A, if dark mode is not applied to the system COMBOBOX itself, it stands out with a white background and black text on a dark theme. It is made to follow with `apply_field_theme(is_dark, field)`.
+
+- To the COMBOBOX itself and the drop-down list, `AllowDarkModeForWindow` + `SetWindowTheme(DarkMode_CFD)` are applied, darkening the non-client area (the drop-down button / border / scroll bar).
+- **No theme is applied to the EDIT child.** Applying `DarkMode_CFD` makes the theme drawing suppress the sending of `WM_CTLCOLOREDIT`, so a dark brush can no longer be returned (measured). The background and text color of the EDIT are given by the dark brush that `WM_CTLCOLOREDIT` returns.
+- The system COMBOBOX handles the `WM_CTLCOLOREDIT` / `WM_CTLCOLORLISTBOX` sent by the internal EDIT / list itself and does not forward them to the parent, so **the COMBOBOX itself is subclassed with `SetWindowSubclass`** to catch them (they cannot be received in the main window).
+- The colors are the same `BreadcrumbColors::field_bg` (= `input_field_fill`, the background) / `text_color` (the text) as the breadcrumb island (#2609). `LayoutController::apply_theme_all` passes them from the same derivation as the breadcrumbs (`Theme::breadcrumb_colors()`), so the color of the surface does not jump when switching to edit mode. They are also the same tokens as the island of the DriveBar ([drive_bar.md](drive_bar.md) §7).
+- **It is painted even in light mode.** `field` is passed as `Some`, and the brush is made even in light mode. Only high contrast (`BreadcrumbColors::high_contrast`) gives `None`, and only then is no brush held and drawing left to the system default.
+
+---
+
+## 9. Breadcrumb hit-testing and flyouts (#676 / #825)
+
+`BreadcrumbBar` is own-drawn with no child windows, so the meaning of a click position
+is decided by the 4 values of `HitZone` (`breadcrumb_bar/state.rs`).
+
+| Zone | Position | Behavior |
 | --- | --- | --- |
-| `Segment(i)` | セグメントのラベル／バックプレート上 | その階層へ移動（`BreadcrumbSegmentClicked`）。**右クリックはコンテキストメニュー**（#1714、§9.3） |
-| `Chevron(i)` | セグメント `i` の**直後**のシェブロン上 | `i` の子フォルダーをフライアウト（#825） |
-| `Overflow` | 幅不足で畳んだことを示す「…」の上 | 畳まれた祖先をフライアウト（#825） |
-| `Blank` | 上記以外 | 編集モードへ（`BreadcrumbEditRequested`） |
+| `Segment(i)` | On the label / back plate of a segment | Moves to that level (`BreadcrumbSegmentClicked`). **A right-click is a context menu** (#1714, §9.3) |
+| `Chevron(i)` | On the chevron **right after** segment `i` | Flies out the child folders of `i` (#825) |
+| `Overflow` | On the "…" that indicates folding for lack of width | Flies out the folded ancestors (#825) |
+| `Blank` | Anything else | To edit mode (`BreadcrumbEditRequested`) |
 
-- **シェブロンは全セグメントの直後に置きます**（末尾＝カレントも含む）。カレントのシェブロンは
-  現在フォルダーの子、その 1 つ前は現在フォルダーの**兄弟**を出します（Explorer と同じ）。
-- ゾーンを混ぜてはいけません。シェブロンを `Blank` に含めると、押すたびに編集モードへ入ります
-  （#676 のレビュー指摘）。
-- ホバーのバックプレートは短いフェードで出入りします（#682。入場 167ms / 退場 83ms）。Mica 帯（#822）では地を塗らずグラスを透かすため、コマンドバーと同じく `AaCanvas::fill_round_rect_alpha` の ARGB 塗りで重ねます。押下は手応えなのでフェードしません。詳細は[テーマ 5.5](theme.md)
-- ホバー／押下のバックプレートはセグメント・シェブロン・「…」の 3 つとも持ちます（押せるものは
-  押せるように見せる）。角丸・ハイコントラスト時の枠描画は `draw_backplate` の 1 箇所です。
+- **A chevron is placed right after every segment** (including the last = current). The chevron of the
+  current shows the children of the current folder, and the one before it shows the **siblings** of the
+  current folder (the same as Explorer).
+- Zones must not be mixed. If the chevron were included in `Blank`, every press would enter
+  edit mode (a review comment on #676).
+- Hover back plates enter and leave with a short fade (#682. Enter 167ms / leave 83ms). On the Mica band (#822) no background is painted and the glass shows through, so, as with the command bar, they are overlaid with an ARGB fill by `AaCanvas::fill_round_rect_alpha`. A press does not fade, because it is a tactile response. For details see [Theme 5.5](theme.md)
+- Hover / pressed back plates are held by all three of the segment, the chevron and the "…" (what can be
+  pressed is made to look pressable). The corner radius and the border drawing in high contrast are in the one place `draw_backplate`.
 
-### 9.1 子一覧の取得は非同期
+### 9.1 Fetching the child list is asynchronous
 
-子フォルダーの列挙は FS への I/O（クラウドなら HTTP）なので、UI スレッドで回すと押した瞬間に
-固まります。ツリー展開と**同じジョブ・同じ Concurrent レーン・同じ通知経路**へ相乗りし、宛先だけを
-`ExpansionTarget::BreadcrumbFlyout` で区別します（[async_message_flow.md](../../architecture/async_message_flow.md) §2）。
+Enumerating the child folders is I/O to the FS (HTTP for the cloud), so if run on the UI thread, it
+freezes the moment it is pressed. It rides on **the same job, the same Concurrent lane and the same
+notification route** as the tree expansion, and only the destination is distinguished with
+`ExpansionTarget::BreadcrumbFlyout` ([async_message_flow.md](../../architecture/async_message_flow.md) §2).
 
-1. シェブロン押下 → `BreadcrumbFlyoutRequested { segment_index: Some(i), x, y }` を**投函**
-   （他の子ウィンドウ起点の通知と違い同期送信しない。親が待機中のシェブロン表示のためにバーの
-   状態を書き換えるので、同期だと `wnd_proc` の `&mut BreadcrumbState` と二重借用になる）
-2. `OmnibarController` が `Navigator::resolve_fs`（＝`FileSystemRouter`）で FS を解決し、
-   `request_tree_expansion` を投入。**待っている間はそのシェブロンを押下状態で描く**（UI は
-   止めないので、これが唯一の手掛かり）
-3. 完了 → `job_id` 一致・同じセグメントが同じ場所を指す・まだパンくずモード の 3 点を確かめて
-   自前ポップアップ（#853）を開く（`popup_host::with_state` の中で `MenuBuilder` を組む。
-   `omnibar_controller.rs` の `show_flyout_menu`）。閉じるまで戻らないモーダルループで同期という点は
-   変わらず、`WindowState` の借用は開く前 / メニュー中 / 閉じた後の 3 区間に
-   割る（#1725。[popup_menu.md §1.1](popup_menu.md#11-開くのは-popup_host-だけ1725)）
-4. 選択 → `NavigationController::navigate_to_path`
+1. Chevron press → **post** `BreadcrumbFlyoutRequested { segment_index: Some(i), x, y }`
+   (unlike notifications that originate from other child windows, it is not sent synchronously. The parent
+   rewrites the state of the bar to show the waiting chevron, so a synchronous send would double-borrow
+   with the `&mut BreadcrumbState` of `wnd_proc`)
+2. `OmnibarController` resolves the FS with `Navigator::resolve_fs` (= `FileSystemRouter`) and submits
+   `request_tree_expansion`. **While waiting, that chevron is drawn in the pressed state** (the UI does not
+   stop, so this is the only clue)
+3. Completion → after confirming the 3 points that the `job_id` matches, the same segment points to the same place, and it is still in breadcrumb mode,
+   it opens the own popup (#853) (the `MenuBuilder` is assembled inside `popup_host::with_state`.
+   `show_flyout_menu` of `omnibar_controller.rs`). That it is a modal loop that does not return until closed, and therefore synchronous,
+   does not change, and the borrow of `WindowState` is split into the 3 sections before opening / during the menu / after closing
+   (#1725; [popup_menu.md §1.1](popup_menu.md#11-only-popup_host-opens-it-1725))
+4. Selection → `NavigationController::navigate_to_path`
 
-- FS 解決を `Navigator` に委ねるのは、セクション疑似ルート（`drives://` 等）・クラウド・アーカイブ・
-  接続型が 1 経路で揃うためです。ツリー側の `populate_tree_children` はノードハンドル前提の分岐なので
-  使えません。未ログインのクラウドはツリーと同じログイン確認へ誘導します。
-- 「…」のフライアウトは**同期**です。畳まれた祖先はラベルも移動先もセグメント列が持っているため、
-  列挙は要りません。
-- 項目は最大 100 件（`FLYOUT_ITEM_LIMIT`）。超過分は無効項目で残り件数を示します（黙って切ると
-  「全部出ている」と誤読されます）。0 件のときも無効項目で「サブフォルダーはありません」と出します。
-- **列挙が失敗したときは空一覧として開きません**。アクセス拒否や通信断を「サブフォルダーは
-  ありません」と出すと、読めなかっただけのフォルダーを空だと偽って伝えることになるため、
-  `ErrorPresenter` へ回します。
-- 項目のアイコンは Fluent の `Folder` グリフを `MenuBuilder::add_icon_item` で載せます（#678 と同じ
-  経路。ハイコントラストではアイコンなし, #1110）。
-- 既知フォルダー（デスクトップ・ダウンロードなど）の項目名は、パンくずと同じローカライズ名で並べます
-  （#2429。`known_folder_names::localized_name` を `flyout_children` へ渡す）。
+- Leaving the FS resolution to `Navigator` is because section pseudo roots (`drives://` and the like), the cloud, archives and
+  connection file systems are covered by one route. The tree side's `populate_tree_children` is a branch that presupposes a node handle, so it
+  cannot be used. A cloud that is not signed in is guided to the same sign-in confirmation as the tree.
+- The flyout of "…" is **synchronous**. The folded ancestors have both their labels and their destinations in the segment list, so
+  no enumeration is needed.
+- Items are at most 100 (`FLYOUT_ITEM_LIMIT`). The excess is shown as a disabled item indicating the remaining count (silently cutting would be
+  misread as "everything is shown"). When there are 0 items, a disabled item also says "No subfolders".
+- **When the enumeration fails, it is not opened as an empty list.** Showing access denied or a communication break as "No
+  subfolders" would falsely tell the user that a folder that merely could not be read is empty, so it is sent to
+  `ErrorPresenter`.
+- The icon of an item is the Fluent `Folder` glyph put on with `MenuBuilder::add_icon_item` (the same route as #678.
+  No icon in high contrast, #1110).
+- The item names of known folders (Desktop, Downloads and the like) are listed with the same localized names as the breadcrumbs
+  (#2429. `known_folder_names::localized_name` is passed to `flyout_children`).
 
-### 9.2 支援技術への公開（#1222 / #825）
+### 9.2 Exposure to assistive technology (#1222 / #825)
 
-シェブロンもセグメントと交互に項目として公開します（公開順 `2i` がセグメント `i`、`2i+1` がその
-シェブロン。写像の定義元は `accessible.rs` の `item_kind_of`）。公開しないと支援技術からフライアウトへ
-到達する手段が無くなります。
+The chevrons are also exposed as items alternating with the segments (the exposure order `2i` is segment `i`, and `2i+1` is its
+chevron. The definition of the mapping is `item_kind_of` of `accessible.rs`). If they were not exposed, there would be no means
+for assistive technology to reach the flyout.
 
-- シェブロンのロールは `ROLE_SYSTEM_BUTTONMENU` ＋ `STATE_SYSTEM_HASPOPUP`、既定アクションは
-  「展開する」。
-- **矩形を持たないシェブロン（畳まれた祖先・右端で潰れた分）は無効**にし、既定アクションも
-  持たせません。開く位置が決まらず、実行しても何も起きないためです（祖先そのものへはセグメント
-  項目から移動できます）。
-- 可否は帯の幅で変わるので、`BarSignature.states` にシェブロンの可否列を入れて
-  `EVENT_OBJECT_STATECHANGE` を出します。ここを固定値にすると「押せます」と言ったままのシェブロンが
-  支援技術側に残ります。
-- 「…」は項目にしません。その役目（畳まれた祖先へ移動する）は `OFFSCREEN` で並ぶセグメント項目が
-  果たしています。
+- The role of a chevron is `ROLE_SYSTEM_BUTTONMENU` + `STATE_SYSTEM_HASPOPUP`, and the default action is
+  "Expand".
+- **A chevron that has no rectangle (a folded ancestor, or the part squeezed at the right edge) is disabled** and is not given
+  a default action either. This is because the position to open at cannot be decided and nothing would happen even if executed (the ancestor
+  itself can be moved to from the segment item).
+- Availability changes with the width of the band, so the availability list of the chevrons is put into `BarSignature.states` and
+  `EVENT_OBJECT_STATECHANGE` is emitted. If this were a fixed value, a chevron that says "can be pressed" would remain on the
+  assistive technology side.
+- "…" is not made an item. Its role (moving to the folded ancestors) is fulfilled by the segment items lined up as
+  `OFFSCREEN`.
 
-### 9.3 セグメントの右クリックメニュー（#1714）
+### 9.3 Right-click menu of a segment (#1714)
 
-セグメントを右クリックすると、**そのセグメントが指すフォルダー**を対象にしたメニューが出ます。
-Files v4.1.5 のパンくず右クリックに倣ったもので、現在地へ移動しないまま祖先や現在フォルダーを
-別の場所へ送れます。
+Right-clicking a segment shows a menu whose target is **the folder that segment points to**.
+It follows the breadcrumb right-click of Files v4.1.5, and lets you send an ancestor or the current folder to
+another place without moving to the current location.
 
-| 項目 | 動作 |
+| Item | Behavior |
 | :--- | :--- |
-| 新しいタブで開く | アクティブペインのバックグラウンドタブ。#1418 の `tab_ops::open_path_in_background_tab` へ合流（設定 `window.new_tab_find_existing`（#1712）もそのまま効く） |
-| もう一方のペインで開く | `NavigationController::open_path_in_other_pane`。**単一ペイン表示なら 2 ペインにしてから開きます**（#1496。初版は #869 の同期・#1393 の交換に倣って警告トーストで止めていましたが、あちらは逆ペインの中身を材料に取るのに対しこちらは対象を呼び出し側が渡しており、足りないのは器だけなので作れます）。一覧 / ツリーの右クリックとコマンド `open-in-other-pane` も同じ合流点です |
+| Open in New Tab | A background tab of the active pane. It joins `tab_ops::open_path_in_background_tab` of #1418 (the setting `window.new_tab_find_existing` (#1712) also takes effect as it is) |
+| Open in Other Pane | `NavigationController::open_path_in_other_pane`. **In single-pane display, it makes two panes and then opens** (#1496. The first version stopped with a warning toast following the sync of #869 and the swap of #1393, but whereas those take the contents of the opposite pane as material, here the target is passed by the caller and what is missing is only the container, so it can be made). A right-click on the list / tree and the command `open-in-other-pane` are also the same merge point |
 
-- **出すのは `Segment(i)` の上だけです。** シェブロン・「…」・空白にはそれぞれ左クリック固有の
-  意味があり、対象のフォルダーも決まりません。押下と離上が同じセグメントであることまで見るのは
-  左クリックと同じ規律で、判定は `event_handler::context_menu_segment` の 1 か所です。
-- 押下バックプレートは描きません（コンテキストメニューの呼び出しは手応えを出さない）。押下位置の
-  記録先も左とは別の `right_pressed` で、1 つに混ぜると左で押して右で離した組でゾーンが一致し、
-  押していないボタンの動作が走ります。
-- 通知は `BreadcrumbContextMenuRequested` を**投函**します（ポップアップは閉じるまで戻らない
-  モーダルループなので、同期にするとバーの `wnd_proc` の内側・マウスキャプチャを握ったまま回る）。
-  開くのはフライアウトと同じく `popup_host::with_state` の自前ポップアップ（#853）です。
-- 実行は `WM_COMMAND` を親へ回さず、**メニューが閉じた後の戻り値で直接分岐**します（シェブロンの
-  フライアウトと同じ形）。対象は `OmnibarController::on_breadcrumb_context_menu_requested` の
-  スコープに居るので、`IDM_TAB_OPEN_IN_NEW_TAB`（`last_focused_pane` から対象を選ぶ）に乗せると
-  押したセグメントではなくフォーカス行が開いてしまいます。
-- パンくずは `set_focus` を持たないマウス専用のため、キーボード（`Shift+F10` / メニューキー）からの
-  呼び出しはありません。支援技術への公開（§9.2）も既定アクションは移動・展開のままです。
+- **It is shown only over `Segment(i)`.** The chevron, "…" and blank each have a meaning specific to the left click, and
+  the target folder is not decided either. Looking even at whether the press and the release are on the same segment is
+  the same discipline as the left click, and the judgment is in the one place `event_handler::context_menu_segment`.
+- The pressed back plate is not drawn (invoking a context menu gives no tactile response). The record of the press position is
+  also a separate `right_pressed` from the left, and mixing them into one would match zones for a pair pressed with the left and released with the right,
+  and run the action of a button that was not pressed.
+- The notification **posts** `BreadcrumbContextMenuRequested` (the popup is a modal loop that
+  does not return until closed, so making it synchronous would make it run inside the bar's `wnd_proc` while holding the mouse capture).
+  What opens it is, as with the flyout, the own popup (#853) of `popup_host::with_state`.
+- Execution does not route `WM_COMMAND` to the parent, but **branches directly on the return value after the menu closes** (the same form as the
+  chevron's flyout). The target is in the scope of `OmnibarController::on_breadcrumb_context_menu_requested`,
+  so putting it on `IDM_TAB_OPEN_IN_NEW_TAB` (which picks the target from `last_focused_pane`) would
+  open the focused row rather than the segment that was pressed.
+- The breadcrumbs are mouse-only with no `set_focus`, so there is no invocation from the keyboard (`Shift+F10` / the menu key).
+  The exposure to assistive technology (§9.2) also keeps the default action as move / expand.
 
-### 9.4 パンくずの島（#2609）
+### 9.4 The breadcrumb island (#2609)
 
-パンくずは編集モードの COMBOBOX と同じ矩形に重なるため、編集に入る・出るときに見た目が跳ばないよう、
-帯全体を**入力欄と同じ見た目の島**として描きます（`breadcrumb_bar/renderer.rs` の `draw_field`）。
+The breadcrumbs overlap the same rectangle as the COMBOBOX of edit mode, so that the appearance does not jump on entering and leaving editing,
+the whole band is drawn as **an island that looks the same as the input field** (`draw_field` of `breadcrumb_bar/renderer.rs`).
 
-- **島の矩形と形。** クライアント全面（編集モードの COMBOBOX と同じ矩形、`field_layout`）に、面を
-  `BreadcrumbColors::field_bg`（＝`input_field_fill`）、縁を `field_border`（＝`control_stroke_default`）の
-  1px 枠で描きます。角丸は `BREADCRUMB_FIELD_RADIUS`（4px、DPI スケール）で、ハイコントラスト（#905）は 0。
-  セグメントなどの矩形は、枠 1px＋余白 1px ぶん縦に内側へ寄せます（`field_inset`、最低 2px）。
-  Mica 帯（#822）の上でもアルファ 255 で載るよう、GDI+ の角丸塗りを使い、描画後に
-  `opacify_round_rect` で角丸領域を不透明化します。
-- **編集モードの面と揃える。** 編集時の COMBOBOX の地は `LayoutController::apply_theme_all` が同じ導出
-  （`Theme::breadcrumb_colors()` の `field_bg`）から `apply_field_theme` へ渡します（§8.2）。別々に選ぶと
-  片方だけ直したときに切り替えで面の色が跳びます。
-- **帯全体の hover。** カーソルが帯の上にあるあいだ、位置に依らず島の面を hover 色へ寄せます
-  （`BreadcrumbState::field_hover`。出入りは短いフェード、`WM_TIMER` の ID 2＝`FIELD_HOVER_FADE_TIMER_ID`）。
-  セグメント単位の hover（ID 1）とはタイマーを分けています。非ハイコントラストでは面を `field_bg` から
-  `field_hover_bg`（`input_field_fill` と `input_field_hover_fill` の中間）へ補間し、ハイコントラストでは
-  面を変えず、hover 中だけ枠を `hover_stroke` にします（面の中間色を作れないため。DriveBar と同じ規則）。
-  セグメント・シェブロン・「…」のバックプレートは島の面の上に載るので、`hover_bg`（＝`input_field_hover_fill`）・
-  `pressed_bg`（＝`input_field_pressed_fill`）は島の面に合成した値です。
-- **当たり判定は縦を帯全体で見る。** セグメントなどの矩形は縦に内側へ寄っていますが、`hit_test` の縦は
-  矩形でなくクライアント全体（`0..client_height`）で判定します。枠の位置のクリックが `Blank`（＝編集モード
-  へ入る）に落ちないようにするためです。帯の外（`SetCapture` 中に外で離した位置）は従来どおり `Blank` です。
+- **The rectangle and shape of the island.** Over the whole client area (the same rectangle as the COMBOBOX of edit mode, `field_layout`), the face is drawn with
+  `BreadcrumbColors::field_bg` (= `input_field_fill`) and the edge with a 1px border of `field_border` (= `control_stroke_default`).
+  The corner radius is `BREADCRUMB_FIELD_RADIUS` (4px, DPI-scaled), and 0 in high contrast (#905).
+  The rectangles of the segments and so on are moved inward vertically by border 1px + margin 1px (`field_inset`, at least 2px).
+  So that it is placed with alpha 255 even on the Mica band (#822), the rounded fill of GDI+ is used, and after drawing the rounded area is made opaque with
+  `opacify_round_rect`.
+- **Aligning with the face of edit mode.** The background of the COMBOBOX when editing is passed by `LayoutController::apply_theme_all` from the same derivation
+  (`field_bg` of `Theme::breadcrumb_colors()`) to `apply_field_theme` (§8.2). If chosen separately,
+  fixing only one would make the color of the face jump on switching.
+- **Hover of the whole band.** While the cursor is over the band, the face of the island is moved toward the hover color regardless of the position
+  (`BreadcrumbState::field_hover`. Entering and leaving are a short fade, `WM_TIMER` ID 2 = `FIELD_HOVER_FADE_TIMER_ID`).
+  The timer is kept separate from the per-segment hover (ID 1). In non-high contrast the face is interpolated from `field_bg` to
+  `field_hover_bg` (the middle of `input_field_fill` and `input_field_hover_fill`), and in high contrast the face is not
+  changed and only while hovering the border is made `hover_stroke` (because an intermediate color of the face cannot be made. The same rule as the DriveBar).
+  The back plates of the segment, chevron and "…" sit on the face of the island, so `hover_bg` (= `input_field_hover_fill`) and
+  `pressed_bg` (= `input_field_pressed_fill`) are values composited onto the face of the island.
+- **The hit test looks at the vertical direction over the whole band.** The rectangles of the segments and so on are moved inward vertically, but the vertical of `hit_test` is judged not by
+  the rectangle but by the whole client (`0..client_height`). This is so that a click at the position of the border does not fall into `Blank` (= entering edit mode).
+  Outside the band (a position released outside during `SetCapture`) is `Blank` as before.
 
 ---
 
-## 10. ユーザー定義コマンドの打鍵即実行（#1538）
+## 10. Immediate execution of a user command on keystroke (#1538)
 
-`Edit` モードで確定した文字列が `[[user_commands]]` の `alias`（#1344）と一致したとき、その登録を
-起動します。Total Commander の Alias 相当で、`np` と打って `Enter` すればエディターが開きます
-（一覧から選ぶのではなく打鍵で確定する。エイリアスの決めごとは
-[commands.md](../operations/commands.md#ユーザー定義コマンド1344)）。
+When the string confirmed in `Edit` mode matches the `alias` of `[[user_commands]]` (#1344), that registration is
+launched. It is the equivalent of Total Commander's Alias: typing `np` and pressing `Enter` opens the editor
+(it is confirmed by keystroke rather than chosen from a list. The rules of aliases are in
+[commands.md](../operations/commands.md) (the "User commands" section)).
 
-### 10.1 起動する条件（誤爆の抑止）
+### 10.1 Conditions for launching (suppressing misfires)
 
-任意の入力が外部プロセス起動につながらないよう、条件は 3 つとも満たす場合だけです。判定は
-`command_registry::user_entries::address_input_command` の 1 か所にあります。
+So that arbitrary input does not lead to an external process launch, the condition is only when all 3 are satisfied. The judgment is in the one place
+`command_registry::user_entries::address_input_command`.
 
-| 条件 | 内容 |
+| Condition | Content |
 | :--- | :--- |
-| 語形 | `is_well_formed_word`（`^[a-z0-9]+(-[a-z0-9]+)*$`）に一致すること。`\` `/` `:` `.` `%` `~`・空白・大文字を含む入力は構造的に対象外 |
-| 完全一致 | 引き当ては `find_by_alias`＝パレット・`[keybindings]` と同じ規則。パレットの前方一致・部分一致スコアリングは通さない |
-| 登録済み | エイリアスを書くこと自体がこの機能への同意（`alias` は任意欄）。書いていなければ何も起きない |
+| Word form | It matches `is_well_formed_word` (`^[a-z0-9]+(-[a-z0-9]+)*$`). An input that contains `\` `/` `:` `.` `%` `~`, spaces or uppercase letters is structurally excluded |
+| Exact match | The lookup is `find_by_alias` = the same rule as the palette and `[keybindings]`. It does not go through the palette's prefix match / partial-match scoring |
+| Registered | Writing an alias is itself the consent to this feature (`alias` is an optional field). If it is not written, nothing happens |
 
-**「パスとして解決できなかったから起動する」のではなく「パスの形をしていないから起動する」**
-のが要点です。解決の失敗を材料にすると、打ち間違えたパスがそのまま外部プロセス起動へ落ちます。
+The point is that it launches **"because it is not in the shape of a path", not "because it could not be resolved as a path"**.
+If a failure of resolution were taken as the material, a mistyped path would fall straight into an external process launch.
 
-判定は渡された文字列を**整えません**（前後の空白すら落としません）。門の手前で入力を作り変えると、
-「対象外」の集合が呼び出し側の正規化と食い違います（PR #1647 レビュー P2）。`np ` は語ではなく
-パスとして扱われます。
+The judgment **does not tidy up** the passed string (it does not even drop leading and trailing spaces). If the input were reshaped before the gate,
+the set of "excluded" would disagree with the caller's normalization (review P2 of PR #1647). `np ` is treated not as a word but as
+a path.
 
-同名のフォルダーが実在すればそちらを優先する、という判定は**入れていません**。実在確認
-（`Path::exists` 等）は到達不能なネットワークドライブで UI スレッドを数十秒止めるためです
-（#881 / #1192）。パス優先は形で決めます。
+The judgment "if a folder with the same name actually exists, that one takes priority" is **not included**. Confirming existence
+(`Path::exists` and the like) stops the UI thread for tens of seconds on an unreachable network drive
+(#881 / #1192). Path priority is decided by the form.
 
-### 10.2 順序と入口
+### 10.2 Order and entry points
 
-判定は `handle_return_key` が `normalize_address_input` を通した**あと**に置きます。1 文字の入力は
-ドライブレター補完（`n` → `N:\`）を先に受けて語形から外れるため、ドライブレターを打つ従来の操作が
-エイリアスに食われません（`a_single_letter_alias_loses_to_the_drive_letter` が順序を固定）。
+The judgment is placed **after** `handle_return_key` has passed the input through `normalize_address_input`. A one-character input
+first receives drive-letter completion (`n` → `N:\`) and thereby leaves the word form, so the conventional operation of typing a drive letter is not
+eaten by an alias (`a_single_letter_alias_loses_to_the_drive_letter` pins the order).
 
-**前後の空白を落とすのは判定より後**です（#1894）。`handle_return_key` は `address_bar_inputs()` から
-「語形の判定に渡す値（未整形）」と「場所として解決する値（前後の空白を落としたもの）」の 2 つを受け取り、
-門には前者を渡します。落としたものを渡すと `np ` が語形に入り、**外部プロセス起動の分岐が空白の有無で
-広がります**。順序を文の並びに委ねず戻り値で分けてあるのは、`WindowState` を要する `handle_return_key`
-の中に置くとテストから測れないためです（#1538 は対照ビルドを実機で走らせて確かめています）。空白を落とす
-理由そのものは [path_handling.md](../filesystem/path_handling.md#43-drive-letter-completion-issue-102) 側。
+**Dropping leading and trailing spaces comes after the judgment** (#1894). `handle_return_key` receives from `address_bar_inputs()` the two values
+"the value to pass to the word-form judgment (unshaped)" and "the value to resolve as a place (with leading and trailing spaces dropped)", and
+passes the former to the gate. If the dropped one were passed, `np ` would enter the word form and **the branch of external process launch would
+widen depending on the presence of a space**. The order is split by the return value rather than left to the order of statements, because if it were placed inside `handle_return_key`, which needs a `WindowState`,
+it could not be measured from tests (#1538 confirmed this by running a control build on the real machine). The reason for dropping the spaces itself is on the side of
+[path_handling.md](../filesystem/path_handling.md#43-drive-letter-completion-issue-102).
 
-**打鍵即実行を許す入口はここ（Omnibar の `Edit`）だけ**です。移動先（Goto）ダイアログ・argv / IPC・
-履歴ドロップダウンは「場所」を受け取る入口なので通しません。入口を足したときに落ちる方向
-（起動しない）が安全側になります。
+**The only entry that allows immediate execution on keystroke is this one (the Omnibar's `Edit`).** The Goto dialog, argv / IPC and
+the history drop-down are entries that receive a "place", so they are not passed through. When an entry is added, the direction in which it fails
+(not launching) is the safe side.
 
-実行の前にモードを畳んでペインへフォーカスを戻し（パレットの `execute_selected_command` と同じ順）、
-起動そのものは `UserCommandController::run_by_alias` に委ねます。マクロの値が揃わないときの
-トーストも共通です。ナビゲートしないのでパス履歴には残りません。
+Before executing, it folds the mode and returns the focus to the pane (the same order as the palette's `execute_selected_command`), and
+the launch itself is left to `UserCommandController::run_by_alias`. The toast for when the macro values are not all available
+is also shared. It does not navigate, so it does not remain in the path history.
 
-設定の読み込み（`ConfigRepository::load` はキャッシュを持たない）は語形の門を通ったあとに 1 度
-だけ走ります。`address_input_command` が設定をクロージャで受け取るのはこのためで、パスを打つ
-たびに `config.toml` を解析することはありません。
+The loading of the settings (`ConfigRepository::load` has no cache) runs only once after passing the gate of the word form.
+That is why `address_input_command` receives the settings as a closure, and `config.toml` is not parsed
+every time a path is typed.
 
 ---
 
-## 11. サブフォルダーの入力補完（#1377）
+## 11. Subfolder input completion (#1377)
 
-`Edit` モードでパスを打っている間、打ちかけの末尾セグメントに合わせて子フォルダー名の候補を
-ドロップダウンへ出します。純粋な規則は
-[`components/path_completion.rs`](../../../../src/presentation/components/path_completion.rs)、
-状態と非同期列挙は
+While a path is being typed in `Edit` mode, candidates of child folder names according to the last segment being typed are shown in the
+drop-down. The pure rules are in
+[`components/path_completion.rs`](../../../../src/presentation/components/path_completion.rs),
+and the state and asynchronous enumeration are held by
 [`window_state/omnibar_path_completion.rs`](../../../../src/presentation/windows/window_state/omnibar_path_completion.rs)
-（`OmnibarController` への `impl`）が持ちます。移動先ダイアログなど別の入力欄へも、同じ純粋な規則
-（`components/path_completion.rs`）をそのまま使って広げてあります（§11.7、#2317）。
+(an `impl` for `OmnibarController`). The same pure rules
+(`components/path_completion.rs`) have been extended as they are to other input fields such as the move-destination dialog (§11.7, #2317).
 
-### 11.1 入力の分け方と補完する親
+### 11.1 How the input is split and the parent to complete
 
-入力は最後の区切り（`\` / `/`）で「親の綴り」と「打ちかけの部分」に分けます（`split_input`）。
-`scheme://` の内側（ホスト名を打っている途中など）は分けません——分けると存在しない親を
-列挙しようとします。
+The input is split at the last separator (`\` / `/`) into "the spelling of the parent" and "the part being typed" (`split_input`).
+The inside of `scheme://` (such as while typing a host name) is not split — splitting would try to enumerate a
+non-existent parent.
 
-補完するのは**名前を継ぎ足せば辿れる場所**だけです（`parent_location`）。
+What is completed is **only places that can be reached by appending a name** (`parent_location`).
 
-| 対象 | 判定 |
+| Target | Judgment |
 | --- | --- |
-| 絶対の物理パス | ドライブのルート以下（`C:\`）、または共有名まで揃った UNC（`\\nas\share\`）。相対パスと `\\server\` 止まり（共有の列挙）は対象外 |
-| SFTP / FTP / WebDAV / S3 | ホストが埋まっていること（`sftp://host/`）。ホストの入力途中は対象外 |
-| Seafile | ホストが埋まっており、かつ**ライブラリの中**（path が空でない）のときだけ。ルート（ライブラリ一覧）の子は表示名がライブラリ名で、境界パスの区間は repo_id なので、名前を継ぐと repo_id でない区間を組んで 404 になる（#2537）。ライブラリ内は名前と区間が一致する |
-| MEGA | **全階層で対象外**。`mega://<ログイン名>/<ノードハンドル>/…` は authority 全体がログイン名で、区間は常にノードハンドル（表示名ではない。同じフォルダーに同名が並びうるため）。名前を継ぐとハンドルでない区間を組んでしまう（#2536） |
-| WPD（`wpd://`） | 補完の対象外（デバイス名はフレンドリ名で `devices://` の一覧から開く。デバイス内のパスは `wpd://<デバイス名>/<ストレージ>/…`、ルートの親は `devices://` 見出し。#1401） |
-| 対象外 | ID ベースのクラウド（Google Drive / Box。名前を継いでもどこも指さない、#1366 と同じ理由）、URL 型クラウド、シェル、検索結果、書庫（`archive://`） |
+| Absolute physical path | Under a drive root (`C:\`), or a UNC whose share name is complete (`\\nas\share\`). Relative paths and one that stops at `\\server\` (enumeration of shares) are excluded |
+| SFTP / FTP / WebDAV / S3 | The host must be filled in (`sftp://host/`). While the host is being typed it is excluded |
+| Seafile | Only when the host is filled in and it is **inside a library** (the path is not empty). The children of the root (the library list) have the library name as the display name, while the section of the boundary path is the repo_id, so appending a name would build a section that is not a repo_id and give a 404 (#2537). Inside a library the name and the section match |
+| MEGA | **Excluded at every level**. For `mega://<login name>/<node handle>/…` the whole authority is the login name and the section is always a node handle (not a display name. Because the same name can line up in the same folder). Appending a name would build a section that is not a handle (#2536) |
+| WPD (`wpd://`) | Excluded from completion (the device name is a friendly name and is opened from the list of `devices://`. The path inside a device is `wpd://<device name>/<storage>/…`, and the parent of the root is the `devices://` heading. #1401) |
+| Excluded | ID-based clouds (Google Drive / Box. Appending a name points nowhere, for the same reason as #1366), URL-type clouds, the shell, search results, archives (`archive://`) |
 
-書庫を外すのは、書庫の FS は**解決そのもの**が書庫を開く（入れ子なら内側を一時ファイルへ展開する）
-同期処理だからです。解決は UI スレッドで行うので、区切りを打つたびに画面が止まります。
+Archives are excluded because the FS of an archive has **resolution itself** open the archive (for a nested one, extracting the inner one to a temporary file), which is
+synchronous processing. Resolution is done on the UI thread, so the screen would stop every time a separator is typed.
 
-### 11.2 候補の並び
+### 11.2 Order of candidates
 
-打ちかけの部分で子フォルダー名を照合します（`rank`。大文字小文字は無視）。
+The child folder names are matched against the part being typed (`rank`. Case is ignored).
 
-- 打ちかけが空 … 全部。
-- 1 文字 … 前方一致だけ（1 文字の部分一致はほぼ全件に当たって絞れない）。
-- 2 文字以上 … 前方一致を先に、続けて部分一致。
+- The part being typed is empty … everything.
+- 1 character … prefix match only (a partial match of 1 character hits almost everything and does not narrow).
+- 2 or more characters … prefix matches first, followed by partial matches.
 
-群の中は名前の大文字小文字を無視した順で並べ、最大 `CANDIDATE_LIMIT`（500）件で切ります。
-超過分を示す「他 N 件」の行は置きません。COMBOBOX の行は選ぶとそのまま EDIT へ書き写るため、
-そのような行があると選べる偽の候補になってしまいます。打ち足せば絞り込めるので、上限に達した
-まま出すだけで十分です。
+Within a group they are ordered ignoring the case of the name, and cut at `CANDIDATE_LIMIT` (500) at most.
+A row of "N more" indicating the excess is not placed. A row of the COMBOBOX, when selected, is copied as it is into the EDIT,
+so such a row would be a fake candidate that can be selected. Typing more can narrow it down, so just showing it
+as it reaches the upper limit is enough.
 
-候補の文字列は**利用者が打った親の綴り＋フォルダー名**で作ります（`candidate_text`）。
-表示形（`address_bar_path` が組む見た目）へ組み直さないのは、利用者の綴りを書き換えずに済むから
-です。ただし URL 型の親（`sftp://` など）では解析がセグメントをパーセントデコードするため、名前を
-表示形の書き出しと同じ `encode_segment` で符号化してから継ぎます。生で継ぐと、`a%20b` という名前の
-フォルダーが `a b` を指してしまいます。物理パスは生のまま継ぎます。
+The string of a candidate is made from **the spelling of the parent the user typed + the folder name** (`candidate_text`).
+It is not reassembled into the display form (the look that `address_bar_path` builds) because that avoids rewriting the user's spelling.
+However, for a URL-type parent (`sftp://` and the like), the parsing percent-decodes the segments, so the name is
+encoded with `encode_segment`, the same as the display form's writing out, before being appended. If appended raw, a folder
+named `a%20b` would point to `a b`. A physical path is appended raw.
 
-### 11.3 非同期の列挙と照合
+### 11.3 Asynchronous enumeration and matching
 
-子の列挙は FS への I/O（クラウドなら HTTP）なので、パンくずのシェブロンフライアウト（#825）と
-**同じジョブ・同じ Concurrent レーン・同じ通知経路**に相乗りし、宛先だけを
-`ExpansionTarget::PathCompletion` で区別します（[async_message_flow.md](../../architecture/async_message_flow.md) §2）。
+The enumeration of children is I/O to the FS (HTTP for the cloud), so it rides on
+**the same job, the same Concurrent lane and the same notification route** as the breadcrumb chevron flyout (#825), and only the destination is distinguished with
+`ExpansionTarget::PathCompletion` ([async_message_flow.md](../../architecture/async_message_flow.md) §2).
 
-- 同じ親への打鍵は取得済みの一覧を絞り直すだけで、再列挙しません（`PathCompletionState::parent_text`
-  が変わったときだけ列挙を投げ直す）。取得中に打ち進めた分は、到着時点の入力で絞ります。
-- 列挙に失敗した親（アクセス拒否・通信断）も**空の一覧として持ちます**。打っている最中の入力欄へ
-  エラーを割り込ませる必要はなく、`Enter` で移動すればそこで通常のエラーとして出ます。
-- FS の解決はフライアウトと同じくアクティブペインの `Navigator::resolve_fs` に委ねます。未ログイン
-  のクラウド・未接続の接続先など解決に失敗する場合も**黙って補完しません**（打鍵のたびにログイン
-  確認を出すわけにはいかないため）。
-- 到着時（`on_path_completion_ready`）は、投入した要求か（`job_id` 一致）・まだ `Edit` モードか・
-  今の入力の親が同じ綴りかの 3 点を確かめてから候補を出します。合わなければ捨てます。
-- 隠しフォルダーの扱いは一覧・ツリー・フライアウトと同じ解決（`DirectoryListingController::resolve_visibility`、
-  #835 / #1457）です。
+- Keystrokes to the same parent only re-narrow the already fetched list and do not re-enumerate (the enumeration is thrown again only when `PathCompletionState::parent_text`
+  changes). What was typed further while fetching is narrowed with the input at the time of arrival.
+- A parent whose enumeration failed (access denied, a communication break) is also **held as an empty list**. There is no need to interrupt the input field being typed in
+  with an error, and when moving with `Enter` it appears there as a normal error.
+- As with the flyout, the resolution of the FS is left to `Navigator::resolve_fs` of the active pane. Even when resolution fails, such as for a cloud
+  that is not signed in or a connection target that is not connected, it **silently does not complete** (because a sign-in
+  confirmation cannot be shown at every keystroke).
+- On arrival (`on_path_completion_ready`), it confirms the 3 points of whether it is the request it submitted (`job_id` matches), whether it is still in `Edit` mode, and
+  whether the parent of the current input has the same spelling, and then shows the candidates. If they do not match, it discards them.
+- The handling of hidden folders is the same resolution as the list, tree and flyout (`DirectoryListingController::resolve_visibility`,
+  #835 / #1457).
 
-### 11.4 キーと通知
+### 11.4 Keys and notifications
 
-候補が開いている間（`OmnibarController::path_completion_open`）は次のキー・通知の意味が変わります。
+While the candidates are open (`OmnibarController::path_completion_open`), the meaning of the following keys and notifications changes.
 
-| キー / 通知 | 候補が開いている間 | 候補が閉じているとき |
+| Key / notification | While the candidates are open | When the candidates are closed |
 | --- | --- | --- |
-| `↑` / `↓` | COMBOBOX へ素通しして候補選択（移動しない） | 履歴・登録フォルダー循環（従来） |
-| `Tab` | 選んだ候補（無ければ先頭）を確定（`accept_path_completion`）。末尾へ親と同じ区切りを足し、次の階層の補完を続けて始める | フォーカス巡回（従来） |
-| クリック（`CBN_SELENDOK`） | `Tab` と同じ確定 | 何もしない（履歴・登録フォルダーへの移動は下の `CBN_SELCHANGE` 側、従来） |
-| `Esc` | 候補だけを閉じる（パス編集は続ける）。もう一度押すと従来どおりパス編集自体を終える | 従来どおり（モードを畳んでパンくずへ戻る） |
-| `Enter` | 既存経路のまま（EDIT の文字列、＝選んだ候補があればその文字列）へナビゲート | 従来どおり |
-| `CBN_SELCHANGE`（矢印での選択変更） | 飲み込む（履歴ナビゲートへ落とさない） | 履歴ナビゲート（従来） |
+| `↑` / `↓` | Passes through to the COMBOBOX and selects a candidate (does not move) | Cycling through history / bookmarks (as before) |
+| `Tab` | Confirms the selected candidate (the first if none) (`accept_path_completion`). Appends the same separator as the parent to the end and starts the completion of the next level in succession | Focus cycling (as before) |
+| Click (`CBN_SELENDOK`) | The same confirmation as `Tab` | Does nothing (the move to history / bookmarks is on the `CBN_SELCHANGE` side below, as before) |
+| `Esc` | Closes only the candidates (path editing continues). Pressing again ends the path editing itself as before | As before (folds the mode and returns to the breadcrumbs) |
+| `Enter` | Remains the existing route (navigates to the EDIT string, = the string of the selected candidate if there is one) | As before |
+| `CBN_SELCHANGE` (selection change by arrows) | Swallows it (does not fall to history navigation) | History navigation (as before) |
 
-「選んだ候補」は**EDIT の文字列がその行と一致しているときだけ**採ります。COMBOBOX は開いた拍子に
-EDIT の文字列で前方一致する行を自動選択するため、選択行だけを見ると打っていない候補で確定して
-しまいます（`show_dropdown_keeping_text` が開いた直後にこの自動選択を戻すのも同じ理由）。
+"The selected candidate" is taken **only when the EDIT string matches that row**. The COMBOBOX automatically selects a row that prefix-matches the
+EDIT string at the moment of opening, so looking only at the selected row would confirm with a candidate that was not typed
+(`show_dropdown_keeping_text` also undoes this automatic selection right after opening for the same reason).
 
-### 11.5 プログラムの書き換えとの区別
+### 11.5 Distinguishing from programmatic rewrites
 
-`set_path()` による書き換え（履歴・登録フォルダーの循環、`Esc` の復元）は補完を起動しません。
-`edit_changed_by_user()` が `set_path()` の書いた未照合の控えと今の文字列を比べて判定します
-（通知の有無ではなく文字列で比べるため、`SetWindowTextW` が `CBN_EDITCHANGE` を出すかどうかに
-依りません）。控えは**照合 1 回で使い切ります**。残し続けると、`Tab` で確定した直後の文字列へ
-打鍵で戻ったとき（`zz` と打って一致なしで候補が閉じ、Backspace で戻す）まで書き換えと誤認します。
+Rewrites by `set_path()` (cycling through history / bookmarks, restoring by `Esc`) do not start completion.
+`edit_changed_by_user()` judges it by comparing the unmatched record that `set_path()` wrote with the current string
+(it compares by string and not by the presence of a notification, so it does not depend on whether `SetWindowTextW` emits `CBN_EDITCHANGE`). The record is **used up by one match**. If it were left, even the case where the string
+right after confirming with `Tab` is returned to by keystrokes (typing `zz`, the candidates close with no match, and returning with Backspace) would be mistaken for a rewrite.
 
-単語削除（`Ctrl+Backspace`、§4）は `set_path()` を通らない利用者の編集なので、削除の後に
-`CBN_EDITCHANGE` を自分で親へ**投函**します。`SetWindowTextW` が通知を出すかどうかに依らず補完が
-追従し、本物の通知も来た場合は同じ入力を 2 度絞り直すだけで害はありません（送ると、キー処理が
-`&WindowState` を握ったまま親の `wnd_proc` へ入るため投函にしています）。
+Word deletion (`Ctrl+Backspace`, §4) is the user's edit that does not go through `set_path()`, so after the deletion it **posts**
+`CBN_EDITCHANGE` to the parent by itself. The completion follows regardless of whether `SetWindowTextW` emits a notification, and if the real notification also comes,
+it only re-narrows the same input twice and does no harm (it is a post because a send would make the key processing enter the parent's `wnd_proc`
+while holding `&WindowState`).
 
-候補を開くとき（`show_dropdown_keeping_text`）は、開いた拍子の自動選択を `CB_SETCURSEL(-1)` で
-外してから文字列と選択を戻します。選択が残ると、最初の `↓` が 2 行目へ進んで先頭候補を飛ばします。
+When opening the candidates (`show_dropdown_keeping_text`), it removes the automatic selection at the moment of opening with `CB_SETCURSEL(-1)` and
+then restores the string and the selection. If the selection remained, the first `↓` would advance to the 2nd row and skip the first candidate.
 
-`Edit` モードを抜ける全経路（確定・`Esc`・フォーカス喪失・他モードへの遷移）は
-`OmnibarController::set_mode` の 1 箇所を通るため、ここで `cancel_path_completion`
-（取得中の列挙を取り消し・候補を閉じ・`rebuild_history_items()` でドロップダウンを履歴へ戻す）
-を呼べば後始末が漏れません。
+All the routes that leave `Edit` mode (confirmation, `Esc`, loss of focus, transition to another mode) pass through the one place
+`OmnibarController::set_mode`, so calling `cancel_path_completion` here
+(canceling the enumeration in progress, closing the candidates, and returning the drop-down to the history with `rebuild_history_items()`)
+leaves no cleanup undone.
 
-### 11.6 未対応の入口
+### 11.6 Entries not supported
 
-補完を持つのは Omnibar の `Edit` と、移動先・宛先ダイアログ（§11.7）の入力欄だけです。リネーム・
-新規作成・名前入力など、フォルダーの場所を打つのではない入力欄には広げていません。
+What has completion is only the Omnibar's `Edit` and the input fields of the move-destination and destination dialogs (§11.7). It has not been extended to
+input fields that do not type the place of a folder, such as rename, new creation and name input.
 
-### 11.7 移動先・宛先ダイアログへの拡張（#2317）
+### 11.7 Extension to the move-destination and destination dialogs (#2317)
 
-移動先（Goto、`L`）ダイアログ、コピー / 移動の宛先ダイアログ（1 ペイン・#1403 の 2 ペイン確認・
-別名コピー / 移動）、展開先ダイアログ、リンク作成の宛先ダイアログ（いずれも
-[`dialogs/file_operation_dialog.rs`](../../../../src/presentation/dialogs/file_operation_dialog.rs)、
-`FileOperationDialog::with_path_completion` でオプトイン）にも同じ補完を付けています。
-リネーム・名前入力などフォルダーの場所を打たない用途は対象外です。
+The same completion is also attached to the move-destination (Goto, `L`) dialog, the copy / move destination dialogs (single pane, the 2-pane confirmation of #1403, and
+copy / move under another name), the extraction destination dialog, and the link creation destination dialog (all of them in
+[`dialogs/file_operation_dialog.rs`](../../../../src/presentation/dialogs/file_operation_dialog.rs),
+opted in with `FileOperationDialog::with_path_completion`).
+Uses that do not type the place of a folder, such as rename and name input, are out of scope.
 
-Omnibar は COMBOBOX のドロップダウンをそのまま使えますが、これらのダイアログの入力欄は単一の
-`EDIT`（§4）なので構成が分かれます。
+The Omnibar can use the COMBOBOX drop-down as it is, but the input fields of these dialogs are a single
+`EDIT` (§4), so the configuration is split.
 
-- **規則**は §11.1〜11.3 と同じ
+- **The rules** share the same
   [`components/path_completion.rs`](../../../../src/presentation/components/path_completion.rs)
-  を共用します。補完する親の判定（絶対の物理パス・共有名つき UNC・SFTP/FTP/WebDAV/S3、ライブラリ内の Seafile。MEGA は全階層で対象外。
-  Google Drive/Box・書庫・シェル等は対象外）も変わりません。
-- **状態機械**は Win32 を持たない新規
+  as §11.1 to 11.3. The judgment of the parent to complete (an absolute physical path, a UNC with a share name, SFTP/FTP/WebDAV/S3, Seafile inside a library. MEGA is excluded at every level.
+  Google Drive/Box, archives, the shell and so on are excluded) is also unchanged.
+- **The state machine** is the new Win32-free
   [`components/path_completion_session.rs`](../../../../src/presentation/components/path_completion_session.rs)
-  （`PathCompletionSession`）が打鍵・候補・選択を管理し、画面へ反映すべき効果を値で返します。
-- **候補の窓**は新規
+  (`PathCompletionSession`), which manages keystrokes, candidates and selection, and returns the effects to be reflected on the screen as values.
+- **The candidate window** is handled by the `CandidatePopup` of the new
   [`dialogs/path_completion_popup.rs`](../../../../src/presentation/dialogs/path_completion_popup.rs)
-  の `CandidatePopup`（`WS_EX_NOACTIVATE` の `WS_POPUP` + `LISTBOX` 1 枚）が担います。入力欄の
-  直下（入らなければ上）へ最大 10 行を出し、ダイアログの配色に合わせます。**フォーカスを取りません**
-  ——打鍵は入力欄が受け続ける必要があり、候補窓が activate すると入力欄の `WM_KILLFOCUS` で候補を
-  閉じる規則と衝突するためです。クリックでの確定は既定のフォーカス移動を経由せず、指した行を
-  `WM_NF_PATH_COMPLETION_PICK` でダイアログへ知らせます。
-- **列挙の投入・完了の受け取り**は主窓側の新規
+  (a `WS_POPUP` of `WS_EX_NOACTIVATE` + a single `LISTBOX`). It shows at most 10 rows directly below the input field
+  (above if it does not fit) and matches the color scheme of the dialog. **It does not take the focus**
+  — the input field must keep receiving keystrokes, and if the candidate window activated it would collide with the rule of closing the candidates by the input field's `WM_KILLFOCUS`.
+  Confirmation by a click does not go through the default focus movement, and tells the dialog the pointed row with
+  `WM_NF_PATH_COMPLETION_PICK`.
+- **The submission of the enumeration and the receipt of completion** are held by the `DialogPathCompletionController` of the new
   [`windows/window_state/dialog_path_completion.rs`](../../../../src/presentation/windows/window_state/dialog_path_completion.rs)
-  の `DialogPathCompletionController` が持ちます。ダイアログはモーダル中で主窓の状態を持たないため、
-  `AppMessage::DialogPathCompletion`（`Start` / `Cancel`、同期送信）で要求し、アドレスバーの補完
-  （#1377）と同じ `request_completion_listing`（`ExpansionTarget::DialogPathCompletion` の
-  `TreeExpansionJob`）で列挙を投げます。完了は `TreeExpandComplete` で主窓へ届き、控え
-  （`UIComponents::dialog_path_completion`。モーダルは同時に 1 枚なので 1 本）と照合してから、
-  借用を閉じたうえで `WM_NF_PATH_COMPLETION_LISTING`（`SendMessageW` の同期送信、`LPARAM` は
-  `DialogPathListing` へのポインタ）でダイアログへ転送します。詳細は
-  [async_message_flow.md](../../architecture/async_message_flow.md) §2 を参照。
-- **キー**は候補が開いている間だけ ↑↓＝候補選択（選んだ行の文字列を入力欄へ写す）、
-  `Tab`＝確定して次の階層の補完を続けて始める、`Esc`＝候補だけを閉じる（ダイアログは閉じない）、
-  `Enter`＝表示中の文字列のまま OK。`Tab` と `Esc` は、モーダルダイアログのメッセージポンプ
-  （`IsDialogMessageW`）がこの 2 キーを先取りしてしまうため、`WM_GETDLGCODE` へ候補が開いている間
-  だけ `DLGC_WANTMESSAGE` を返して自前で受けます。候補が閉じていれば従来どおり ↑＝履歴・
-  ↓＝登録フォルダーの循環（`DialogMode`）、`Tab`＝フォーカス巡回、`Esc`＝ダイアログの取り消しです。
-- **閉じる契機**は、入力欄のフォーカス喪失（`WM_KILLFOCUS`）・ダイアログの移動（`WM_MOVE`）・
-  非活性化（`WM_ACTIVATE` の `WA_INACTIVE`）、ダイアログの破棄（取得中の列挙も取り消す）です。
-- 利用者の打鍵（プログラムの書き換えでない `EN_CHANGE`）は、履歴・登録フォルダーの循環モード
-  （`DialogMode::History` / `DialogMode::RegisteredFolder`）を `DialogMode::Normal` へ戻します。
-  循環中の確定は入力欄の文字列ではなく循環で選んだ履歴・登録フォルダーの場所を返すので、
-  戻さないと打った（補完で確定した）文字列が捨てられてしまうためです（登録フォルダーの循環は
-  [registered_folders.md](../operations/registered_folders.md) §3.1 も参照）。
+  on the main window side. The dialog is modal and does not hold the state of the main window, so it
+  requests with `AppMessage::DialogPathCompletion` (`Start` / `Cancel`, a synchronous send), and throws the enumeration with the same `request_completion_listing` as the address bar's completion
+  (#1377) (the `TreeExpansionJob` of `ExpansionTarget::DialogPathCompletion`). The completion reaches the main window as `TreeExpandComplete`, and after matching with the record
+  (`UIComponents::dialog_path_completion`. A modal is one at a time, so one), and
+  closing the borrow, it is forwarded to the dialog by `WM_NF_PATH_COMPLETION_LISTING` (a synchronous send with `SendMessageW`, with `LPARAM` a pointer to
+  `DialogPathListing`). For details see
+  [async_message_flow.md](../../architecture/async_message_flow.md) §2.
+- **Keys**, only while the candidates are open: ↑↓ = candidate selection (copies the string of the selected row to the input field),
+  `Tab` = confirm and start the completion of the next level in succession, `Esc` = close only the candidates (the dialog is not closed),
+  `Enter` = OK with the displayed string as it is. For `Tab` and `Esc`, because the modal dialog's message pump
+  (`IsDialogMessageW`) preempts these 2 keys, `WM_GETDLGCODE` returns `DLGC_WANTMESSAGE` only while the candidates are open,
+  and they are received on our own. If the candidates are closed, as before ↑ = cycling through history,
+  ↓ = cycling through bookmarks (`DialogMode`), `Tab` = focus cycling, `Esc` = cancel of the dialog.
+- **The triggers for closing** are the input field's loss of focus (`WM_KILLFOCUS`), the movement of the dialog (`WM_MOVE`),
+  deactivation (`WA_INACTIVE` of `WM_ACTIVATE`), and the destruction of the dialog (an enumeration in progress is also canceled).
+- The user's keystroke (an `EN_CHANGE` that is not a programmatic rewrite) returns the cycling mode of history / bookmarks
+  (`DialogMode::History` / `DialogMode::RegisteredFolder`) to `DialogMode::Normal`.
+  The confirmation during cycling returns the place of the history / bookmark chosen by the cycling and not the string of the input field, so
+  without returning, the string typed (confirmed by completion) would be thrown away (for the bookmark cycling see also
+  [registered_folders.md](../operations/registered_folders.md) §3.1).
 
-### 11.8 フォルダーエイリアスの親（#1461）
+### 11.8 Parent of a folder alias (#1461)
 
-**確定でもエイリアスを展開する入口（`Edit`・移動先ダイアログ・コピー / 移動 / 展開 / リンクの宛先ダイアログ、§12.4）だけ**、
-親が `/名前\`・`/名前/sub/`・`~\` の形（`is_alias_parent_form`）のときは、§12 の規則で展開した先を
-列挙の親にします（`path_completion::resolve_parent`。通常の親の判定 `parent_location` で決まらなかった
-ときだけ展開を試します）。候補の文字列は**展開後ではなく利用者の綴り**（`/proj\src`）のまま作ります。
-展開は列挙する場所を決めるためだけに使い、確定（Enter）でもう一度展開されます。
+**Only the entries that expand an alias at confirmation too (`Edit`, the move-destination dialog, and the destination dialogs of copy / move / extract / link, §12.4)**:
+when the parent is in the form `/name\`, `/name/sub/` or `~\` (`is_alias_parent_form`), the place expanded by the rule of §12 is made
+the parent of the enumeration (`path_completion::resolve_parent`. It tries the expansion only when the ordinary parent judgment `parent_location` did not decide).
+The string of a candidate is made **not after the expansion but in the user's spelling** (`/proj\src`).
+The expansion is used only to decide the place to enumerate, and it is expanded once more at confirmation (Enter).
 
-- `/$ラベル\` は**補完しません**。ラベルの照合はドライブへの問い合わせ（ボリュームの列挙）を伴い、
-  打鍵を引き金にしてドライブを叩くことになるためです。`//srv\`（UNC 風）・`/` 単独・`~user\` も対象外です。
-- 展開できない親（未登録の名前、残りを継げない場所）は、エラーを出さずに候補を出さないだけです。
-  打っている最中の入力欄へエラーを割り込ませない方針は §11.3 と同じです。
-- **補完で展開するのは、確定でも展開する入口に限ります。** 確定でエイリアスを展開しない入口で補完だけ
-  展開すると、候補に出た `C:\p\src` と確定で開く `\proj\src`（ルート相対）が別の場所になるためです。
-  入口ごとの切り替えは `FileOperationDialog::with_location_aliases`（移動先ダイアログと 4 種の宛先
-  ダイアログが付ける。#2706 で宛先へ広げた）→ `PathCompletionSession::with_location_aliases` → 要求の
-  `location_aliases` → `request_completion_listing` の引数、と運びます（Omnibar は常に真）。
-- 移動先・宛先ダイアログの状態機械（`PathCompletionSession`）は登録一覧を持たないため、
-  `is_alias_parent_form` が真なら**形だけで**主窓へ列挙を頼みます。展開できるかは主窓側が決め、
-  できなければ列挙を投げません（要求は応答のないまま残り、候補は出ません）。
+- `/$label\` is **not completed**. Matching a label involves a query to the drives (enumeration of volumes), and
+  it would hit the drives triggered by a keystroke.
+  `//srv\` (UNC-like), `/` alone and `~user\` are also excluded.
+- A parent that cannot be expanded (an unregistered name, a place where the rest cannot be appended) just shows no candidates without showing an error.
+  The policy of not interrupting the input field being typed in with an error is the same as §11.3.
+- **What completion expands is limited to the entries that also expand at confirmation.** If completion alone expanded at an entry that does not expand an alias at confirmation,
+  the candidate `C:\p\src` shown and the `\proj\src` (root-relative) opened at confirmation would be different places.
+  The per-entry switch is carried as `FileOperationDialog::with_location_aliases`
+  (attached by the move-destination dialog and the 4 kinds of destination dialogs. Extended to the destinations in #2706) → `PathCompletionSession::with_location_aliases` → the request's
+  `location_aliases` → the argument of `request_completion_listing` (the Omnibar is always true).
+- The state machine of the move-destination and destination dialogs (`PathCompletionSession`) has no list of registrations, so
+  if `is_alias_parent_form` is true it asks the main window to enumerate **by the form alone**. Whether it can be expanded is decided on the main window side, and
+  if it cannot, no enumeration is thrown (the request is left without a response and no candidates appear).
 
-### 11.9 スキームの入力補助（#1493）
+### 11.9 Scheme input assistance (#1493)
 
-`Edit` モードで空欄やスキーム名の打ちかけを入力すると、手で打てる接続型スキーム
-（`sftp://` / `ftp://` / `ftps://` / `webdav://` / `davs://` / `s3://` / `s3http://` / `seafile://` /
-`seafilehttp://` / `mega://`）を説明付きで同じドロップダウンへ並べます。規則は
-[`components/scheme_completion.rs`](../../../../src/presentation/components/scheme_completion.rs)
-が持ちます。
+When an empty field or a partially typed scheme name is entered in `Edit` mode, the connection file system schemes that can be typed by hand
+(`sftp://` / `ftp://` / `ftps://` / `webdav://` / `davs://` / `s3://` / `s3http://` / `seafile://` /
+`seafilehttp://` / `mega://`) are lined up with descriptions in the same drop-down. The rules are held by
+[`components/scheme_completion.rs`](../../../../src/presentation/components/scheme_completion.rs).
 
-- **候補の出どころ**は `domain::virtual_path::REMOTE_SCHEMES` です。パーサー（`VirtualPath::from_string`）・
-  表示の書き出し・接続一覧のプロトコル表示名も同じ表を引くので、スキームを足せば候補にも並びます。
-  説明の文言だけは `fl!` がリテラルのキーしか取れないため種別ごとに引き（`address-scheme-*`）、
-  網羅 `match` で種別の追加をコンパイルで止めます。
-- **出す入力**は、前後の空白を除いて空か、`英字 英数字* (":" "/"?)?` の形のときだけです。
-  空欄は全件、`s` は名前の前方一致（大文字小文字は区別しない）です。`:` まで打つと名前の完全一致
-  だけになるので、`d:`（ドライブレターの打ちかけ）には出ません。`sftp://` まで打てば対象外になり、
-  ホストのあとの区切りからは §11.1 のサブフォルダー補完に切り替わります。`C:\`・`/名前`・`~` は
-  形が合わないので出ません。`sftp:/` は `split_input` では `/` で分かれてしまうため、スキームの
-  判定をサブフォルダー補完より先に行います。
-- **表から同期で絞る**ので列挙ジョブはありません（`PathListing::Schemes`）。サブフォルダーの列挙中に
-  スキームの入力へ戻れば、取得中の列挙は取り消します。
-- **行の文字列と確定の文字列を分けて持ちます**（`CompletionRow`）。行は `sftp://  —  説明`
-  （区切りはコマンドモードの行、#1355 と同じ）で、矢印で選ぶとこの文字列が EDIT へ写ります。
-  確定（`Tab`・クリック）では `sftp://` を書き、キャレットを末尾へ置いてホスト名の入力へ移ります。
-- **`Enter`** は、EDIT の文字列がスキームの行と一致しているとき（矢印で選んだとき）だけ確定で、
-  ナビゲートしません（`OmnibarController::accept_scheme_on_enter`）。写った行の文字列は開ける場所では
-  ないためです。判定は EDIT の文字列だけで行い（`scheme_completion::accept_for_row`）、候補が今
-  並んでいるかは見ません。矢印で選んでから `Esc` で候補だけを閉じても、COMBOBOX は写った行を
-  EDIT に残すからです。行と一致しない入力（`c` と打っただけ等）は従来どおりナビゲートするので、
-  ドライブレター補完（`c` → `C:\`）は候補に奪われません。フォルダーの行は写った文字列がそのまま
-  開けるパスなので、`Enter` は従来どおり移動します。
-- `↑` / `↓`・`Esc`・`CBN_SELCHANGE` の扱いと、`Edit` を抜けるときの後始末は §11.4 / §11.5 と同じです。
-  候補が開いている間は `↑` / `↓` が履歴の循環でなく候補の選択に、`Tab` がフォーカス巡回でなく
-  確定になる点も同じです。空欄やスキーム名の 1 文字（`s` / `d` など）でも候補が開くので、その間の
-  `Tab` は次の立ち寄り先へ移らず `sftp://` などを書きます（`Esc` で候補を閉じれば従来の巡回）。
-- 対象外: クラウドのルート（`gdrive://root` 等）・セクションの疑似ルート（スキームではなく場所で、
-  ツリーやホームから辿れる）、UNC の `\\`、移動先・宛先ダイアログ（§11.7）の入力欄。
+- **The source of the candidates** is `domain::virtual_path::REMOTE_SCHEMES`. The parser (`VirtualPath::from_string`), the
+  display writing out and the protocol display name of the connection list also draw from the same table, so adding a scheme also lines it up in the candidates.
+  Only the wording of the descriptions is drawn per kind (`address-scheme-*`) because `fl!` can take only literal keys, and
+  an exhaustive `match` stops the addition of a kind at compile time.
+- **The input to show for** is only when, after removing leading and trailing spaces, it is empty or in the form `letter alphanumeric* (":" "/"?)?`.
+  An empty field gives all of them, and `s` is a prefix match on the name (case is not distinguished). Once `:` has been typed it becomes
+  only an exact match of the name, so it does not appear for `d:` (a partially typed drive letter). Once `sftp://` has been typed it is excluded,
+  and from the separator after the host it switches to the subfolder completion of §11.1. `C:\`, `/name` and `~` do not
+  fit the form, so they do not appear. `sftp:/` is split at `/` by `split_input`, so the judgment of the scheme is made
+  before the subfolder completion.
+- **It narrows synchronously from a table**, so there is no enumeration job (`PathListing::Schemes`). If one returns to
+  scheme input during the enumeration of subfolders, the enumeration in progress is canceled.
+- **The row string and the confirmation string are held separately** (`CompletionRow`). A row is `sftp://  —  description`
+  (the separator is the same as the rows of command mode, #1355), and when selected with the arrows this string is copied into the EDIT.
+  On confirmation (`Tab`, click), `sftp://` is written, the caret is put at the end, and the user moves on to typing the host name.
+- **`Enter`** confirms, without navigating, only when the EDIT string matches a scheme row (when selected with the arrows)
+  (`OmnibarController::accept_scheme_on_enter`). This is because the copied row string is not a place that can be opened.
+  The judgment is made by the EDIT string alone (`scheme_completion::accept_for_row`) and does not look at whether the candidates are currently
+  lined up. Even if the candidates alone are closed with `Esc` after selecting with the arrows, the COMBOBOX leaves the copied row in
+  the EDIT. An input that does not match a row (just typing `c`, etc.) navigates as before, so
+  drive-letter completion (`c` → `C:\`) is not robbed by the candidates. For a folder row the copied string is a path that can be opened as it is, so `Enter` moves as before.
+- The handling of `↑` / `↓`, `Esc` and `CBN_SELCHANGE`, and the cleanup when leaving `Edit`, are the same as §11.4 / §11.5.
+  That while the candidates are open `↑` / `↓` select a candidate instead of cycling through history, and `Tab` confirms instead of
+  cycling the focus, is also the same. The candidates open even for an empty field or a single character of a scheme name (`s` / `d` and so on), so `Tab` during that time does not move to the next stop
+  and writes `sftp://` and the like (if the candidates are closed with `Esc`, the conventional cycling).
+- Out of scope: the roots of clouds (`gdrive://root` and the like) and the pseudo roots of sections (places, not schemes, that
+  can be reached from the tree or Home), the `\\` of UNC, and the input fields of the move-destination and destination dialogs (§11.7).
 
 ---
 
-## 12. フォルダーエイリアス（#1461）
+## 12. Folder aliases (#1461)
 
-`Edit` モード・移動先（Goto、`L`）ダイアログ・コピー / 移動 / 展開 / リンクの宛先ダイアログ（#2706）に
-打った場所を、**登録フォルダーの別名・内蔵フォルダー名・ボリュームラベル・ホーム**へ展開してから開きます
-（宛先ダイアログでは宛先として使います）。短い名前で決まった場所へ飛ぶ操作です。規則（文字列の
-変換）は [`application/location_alias.rs`](../../../../src/application/location_alias.rs)
-（`expand` / `is_valid_alias` / `BuiltinFolder`）、実機の情報の差し込みは
+What was typed in `Edit` mode, the move-destination (Goto, `L`) dialog, and the destination dialogs of copy / move / extract / link (#2706)
+is expanded to an **alias of a bookmark, a built-in folder name, a volume label or Home** and then opened
+(in the destination dialogs it is used as the destination). It is an operation of jumping to a fixed place with a short name. The rule (the conversion of the string)
+is in [`application/location_alias.rs`](../../../../src/application/location_alias.rs)
+(`expand` / `is_valid_alias` / `BuiltinFolder`), and the injection of real-machine information is in
 [`presentation/location_alias_sources.rs`](../../../../src/presentation/location_alias_sources.rs)
-（`AppAliasSources`）にあります。規則は登録一覧・既知フォルダー・ボリューム列挙を
-`AliasSources` トレイト越しに受け取る純粋関数で、application 層は infrastructure に依存しません
-（列挙の実体は presentation 側が差し込む）。
+(`AppAliasSources`). The rule is a pure function that receives the registration list, the known folders and the volume enumeration through the
+`AliasSources` trait, and the application layer does not depend on infrastructure
+(the substance of the enumeration is injected by the presentation side).
 
-### 12.1 書式と解決順
+### 12.1 Format and resolution order
 
-| 入力 | 展開先 |
+| Input | Expands to |
 | --- | --- |
-| `/名前[\残り]` | 登録フォルダーの `alias`、無ければ内蔵名 |
-| `/$ボリュームラベル[\残り]` | ラベルが一致するドライブのルート（§12.2） |
-| `~[\残り]` | ホームフォルダー（`FOLDERID_Profile`） |
+| `/name[\rest]` | The `alias` of a bookmark, or a built-in name if there is none |
+| `/$label[\rest]` | The root of the drive whose label matches (§12.2) |
+| `~[\rest]` | The home folder (`FOLDERID_Profile`) |
 
-- 区切りは `\` と `/` の両方、名前・ラベルの照合は大文字小文字を無視します。
-- `/名前` の解決順は、**登録フォルダーの `alias`（登録順の先頭）→ 内蔵名 → エイリアスではない**です。
-  内蔵名は `home` `desktop` `documents` `downloads` `music` `pictures` `videos`（既知フォルダー。
-  `home` は `~` と同じホーム）で、ユーザー定義が内蔵より優先されます（同名の `alias` を付ければ内蔵を
-  上書きできる）。
-- どちらでもなければ**入力のまま**（`AliasOutcome::NotAlias`）です。`/foo` は従来どおりルート相対として
-  解釈されます。ただし宛先ダイアログはここでエラーにします（§12.4。形の判定は `alias_form_name`）。
-- **内蔵名と登録した `alias` は、同じ綴りのルート相対パスより優先します。** 例えば作業ツリーが
-  `C:\home\…` にあっても、`/home/workspace` は `C:\home\workspace` ではなくホームの下へ展開されます。
-  ルート相対で書きたいときは `\home\workspace` と `\` で始めます（展開の対象は `/` 始まりだけ）。
-- 候補にしない形: `//srv/share`（UNC 風）・`/` 単独・`/\x`・`/$` 単独、そして `~user`（`~` の直後が
-  終端か区切りのときだけホーム）。
-- 内蔵フォルダーの実パスは存在確認をしません。NAS へリダイレクトされた既知フォルダーで確定が止まらない
-  ようにするためで、存在の確認は展開後の通常のナビゲーションが行います（§10.1 が `Path::exists` を
-  使わない理由と同じ、#881 / #1192）。
+- Both `\` and `/` are accepted as separators, and the matching of names and labels ignores case.
+- The resolution order of `/name` is **the `alias` of a bookmark (the first in registration order) → a built-in name → not an alias**.
+  The built-in names are `home` `desktop` `documents` `downloads` `music` `pictures` `videos` (known folders.
+  `home` is the same home as `~`), and the user definition takes priority over the built-in (giving a bookmark the same `alias`
+  overrides the built-in).
+- If it is neither, it is **the input as it is** (`AliasOutcome::NotAlias`). `/foo` is interpreted as root-relative as before. However, the destination dialogs make it an error here
+  (§12.4. The judgment of the form is `alias_form_name`).
+- **A built-in name and a registered `alias` take priority over a root-relative path with the same spelling.** For example, even if the working tree is
+  at `C:\home\…`, `/home/workspace` is expanded not to `C:\home\workspace` but to under Home.
+  When you want to write it root-relative, start with `\` as in `\home\workspace` (only those starting with `/` are subject to expansion).
+- Forms that are not made candidates: `//srv/share` (UNC-like), `/` alone, `/\x`, `/$` alone, and `~user` (Home only when `~` is immediately followed by
+  the end or a separator).
+- The real path of a built-in folder is not checked for existence. This is so that confirmation does not stop on a known folder
+  redirected to a NAS, and the check of existence is done by the ordinary navigation after the expansion (the same as the reason §10.1 does not use `Path::exists`, #881 / #1192).
 
-### 12.2 ボリュームラベル（`/$ラベル`）
+### 12.2 Volume label (`/$label`)
 
-`/$` で始まるときだけ、ローカルドライブのラベルを列挙して引きます
-（[`infrastructure/volume_labels.rs`](../../../../src/infrastructure/volume_labels.rs) の `local_volumes`）。
+Only when it starts with `/$` are the labels of local drives enumerated and looked up
+(`local_volumes` of [`infrastructure/volume_labels.rs`](../../../../src/infrastructure/volume_labels.rs)).
 
-| 一致 | 結果 |
+| Match | Result |
 | --- | --- |
-| 1 件 | そのドライブのルート（`E:\`）に残りを継ぐ |
-| 0 件 | `AppError::VolumeLabelNotFound`（`error-volume-label-not-found`） |
-| 2 件以上 | `AppError::VolumeLabelAmbiguous`（`error-volume-label-ambiguous`）。候補のドライブを列挙して知らせ、先頭を黙って選ばない |
+| 1 | The rest is appended to the root of that drive (`E:\`) |
+| 0 | `AppError::VolumeLabelNotFound` (`error-volume-label-not-found`) |
+| 2 or more | `AppError::VolumeLabelAmbiguous` (`error-volume-label-ambiguous`). It lists the candidate drives to tell the user, and does not silently choose the first |
 
-列挙するのは固定・リムーバブル・CD-ROM・RAM ディスクだけで、次は**外します**。
+What is enumerated is only fixed disks, removable drives, CD-ROMs and RAM disks, and the following are **left out**.
 
-- **ネットワークドライブ**: ラベルの取得（`GetVolumeInformationW`）が共有先へ触り、到達不能な NAS では
-  UI スレッドを数十秒止めるためです（開発機の `L:` で最悪 47 秒）。種別の判定（`GetDriveTypeW`）は
-  I/O を伴わないので先に見て、外すドライブにはラベルを問い合わせません。したがって
-  **ネットワークドライブのラベルでは引けません**。
-- **subst のドライブ**: 実体のボリュームのラベルをそのまま返すため、同じラベルの文字が増えて `/$` が
-  いつも「複数あります」になるためです。
-- メディアの無いリムーバブル・CD は `SEM_FAILCRITICALERRORS` の下で問い合わせて即失敗させ、
-  「ディスクを挿入してください」を出さずに列から落とします。即失敗するのは**メディアが無い**ときだけで、
-  ディスクの入った光学ドライブや休止中の USB HDD ではスピンアップを待ちます（UI スレッドで数秒）。
-  確定 1 回ごとの待ちなので受け入れています。
+- **Network drives**: because getting the label (`GetVolumeInformationW`) touches the share destination and stops the
+  UI thread for tens of seconds on an unreachable NAS (47 seconds at worst on the development machine's `L:`). The judgment of the kind (`GetDriveTypeW`) involves no
+  I/O, so it is looked at first, and the label is not queried for drives that are left out. Therefore
+  **they cannot be looked up by the label of a network drive**.
+- **subst drives**: because they return the label of the underlying volume as it is, the characters with the same label increase and `/$` becomes
+  always "there are several".
+- Removable drives and CDs with no media are queried under `SEM_FAILCRITICALERRORS` to fail immediately,
+  and are dropped from the column without showing "Please insert a disk". The immediate failure is **only when there is no media**, and
+  for an optical drive with a disc in it or a sleeping USB HDD it waits for the spin-up (a few seconds on the UI thread).
+  It is a wait per confirmation, so it is accepted.
 
-列挙は `/$ラベル` を**確定したときだけ**で、打鍵ごとには走りません（§11.8 で補完しない理由も同じ）。
-`/$` 以外の入力では `AliasSources::volumes()` は呼ばれません。
+The enumeration is **only when `/$label` is confirmed** and does not run on every keystroke (the reason for not completing in §11.8 is also the same).
+For inputs other than `/$`, `AliasSources::volumes()` is not called.
 
-### 12.3 残りの継ぎ足し
+### 12.3 Appending the rest
 
-展開先に `\残り` が付いているときは、展開先の種類で継ぎ方が違います（`join_rest`）。残りが空
-（`/proj` `/proj\` `/proj/`）なら展開先そのものです。
+When `\rest` follows the expansion target, the way of appending differs by the kind of the expansion target (`join_rest`). If the rest is empty
+(`/proj` `/proj\` `/proj/`), it is the expansion target itself.
 
-| 展開先 | 継ぎ方 |
+| Expansion target | How it is appended |
 | --- | --- |
-| 物理パス・UNC | `\` で連結（残りの `/` は `\` に直す）。ドライブルート `E:\` でも `E:\sub` になる |
-| SFTP / FTP / WebDAV / S3 / Seafile（ライブラリ内のみ） | セグメントを `encode_segment` で符号化して `/` で連結（解析がパーセントデコードするため。§11.2 と同じ）。Seafile のサーバールート（ライブラリ一覧）は直下の区間がライブラリ名でなく repo_id（#2537）なので、§11.1 の補完と同じく「それ以外」に入る |
-| それ以外（MEGA を含む。区間がノードハンドルのため名前を継げない） | `AppError::AliasSubpathUnsupported`（`error-alias-subpath-unsupported`） |
+| Physical path, UNC | Joined with `\` (`/` of the rest is changed to `\`). Even for a drive root `E:\` it becomes `E:\sub` |
+| SFTP / FTP / WebDAV / S3 / Seafile (inside a library only) | Segments are encoded with `encode_segment` and joined with `/` (because the parsing percent-decodes. The same as §11.2). For the server root of Seafile (the library list), the section directly below is not the library name but the repo_id (#2537), so, the same as the completion of §11.1, it falls into "others" |
+| Others (including MEGA. The section is a node handle, so a name cannot be appended) | `AppError::AliasSubpathUnsupported` (`error-alias-subpath-unsupported`) |
 
-「それ以外」は Google Drive / Box / https などの ID ベース・URL 型クラウド（名前から子を指せない、#1366 と
-同じ理由）、疑似ルート（`home://` 等。`\` で継ぐと `home:\sub` という別物になる）、`shell:` の解析名です。
-黙って連結すると別の場所を開いてしまうので、残りが付いたときだけエラーにします（残りが無ければ展開先を
-そのまま開けます）。
+"Others" are ID-based and URL-type clouds such as Google Drive / Box / https (a child cannot be pointed to from a name, for the same reason as #1366),
+pseudo roots (`home://` and the like. Joining with `\` gives a different thing, `home:\sub`), and the parse names of `shell:`.
+Joining silently would open a different place, so it is made an error only when a rest is attached (if there is no rest, the expansion target can be
+opened as it is).
 
-### 12.4 入口と順序
+### 12.4 Entry points and order
 
-展開は次の 3 種の入口だけです。どれも**前後の空白を落とした値**（#1894）を展開に渡します。
+Expansion is done at only the following 3 kinds of entries. All of them pass the **value with leading and trailing spaces dropped** (#1894) to the expansion.
 
-| 入口 | 位置 |
+| Entry point | Position |
 | --- | --- |
-| Omnibar `Edit` の Enter | `handle_return_key` の中で、§10 のユーザー定義コマンド判定の**後**・UNC の事前確認（`preflight_unc`）の**前** |
-| 移動先（Goto、`L`）ダイアログ | `open_goto` の中で `normalize_goto_input` の**直後**。展開結果は絶対の場所なので、相対名を現在地へ `join` する分岐に落ちない（一致しない `/foo` は従来どおり相対扱い） |
-| コピー / 移動・リンク作成・展開（書庫まるごと・書庫の中から）の宛先ダイアログ（#2706） | 4 つの確定経路（`open_transfer_destination` / `open_create_links` / `open_whole_archive_extract` / `open_partial_extract`）が共通の `dest_location_or_warn` を通る。展開 → `VirtualPath` への解析 → 合成ビューの拒否の順 |
+| Enter of the Omnibar `Edit` | Inside `handle_return_key`, **after** the user command judgment of §10 and **before** the UNC pre-check (`preflight_unc`) |
+| Move-destination (Goto, `L`) dialog | Inside `open_goto`, **right after** `normalize_goto_input`. The expansion result is an absolute place, so it does not fall into the branch that `join`s a relative name to the current location (a `/foo` that does not match is treated as relative as before) |
+| Destination dialogs of copy / move, link creation and extraction (a whole archive, and from inside an archive) (#2706) | The 4 confirmation routes (`open_transfer_destination` / `open_create_links` / `open_whole_archive_extract` / `open_partial_extract`) go through the common `dest_location_or_warn`. In the order of expansion → parsing into `VirtualPath` → rejection of synthetic views |
 
-宛先ダイアログは、移動先と次の 2 点で扱いが違います（規則は `expand_dest_input`）。
+The destination dialogs differ from the move-destination in the following 2 points (the rule is `expand_dest_input`).
 
-- **一致しないエイリアスの形はエラーで止めます**（`AppError::LocationAliasNotFound`、
-  `error-location-alias-not-found`）。対象は `/名前…`（§12.1 で候補になる形）と、ホームを解けないときの
-  `~`・`~\…` です。宛先は書き込みを伴い、コピー / 移動・書庫の展開のジョブは無い宛先を親ごと作るため、
-  ルート相対へ落とすと `/nosuch` がプロセスのカレントドライブのルートに、`~` がカレントディレクトリの下に
-  黙って作られます。ルート相対で書きたいときは `\` で始めます。`/$` 単独はラベルの書き忘れとして
-  `VolumeLabelNotFound` で知らせ、`~` には「`\` で始めて」の案内を付けません（`error-location-alias-not-found`。
-  `/名前` は `error-location-alias-not-found-root-hint`）。
-  なお一致した側にも同じ性質があり、§12.1 の「内蔵名はルート相対より優先」は宛先でも同じなので、
-  `/home/work` はホームの下を指し、無ければそこに作られます。
-- **空白を落とすのは展開の判定にだけです。** 宛先の欄は前後の空白を落とさない契約のまま（宛先の名前は
-  空白を持てる）なので、エイリアスでなければ入力をそのまま解析へ渡します。
+- **An alias form that does not match is stopped with an error** (`AppError::LocationAliasNotFound`,
+  `error-location-alias-not-found`). The targets are `/name…` (the form that becomes a candidate in §12.1) and, when Home cannot be resolved,
+  `~` and `~\…`. A destination involves writing, and the jobs of copy / move and archive extraction create a nonexistent destination together with its parents, so if it fell back to
+  root-relative, `/nosuch` would be silently created at the root of the process's current drive, and `~` under the current directory.
+  When you want to write it root-relative, start with `\`. A lone `/$` is reported as a forgotten label with
+  `VolumeLabelNotFound`, and for `~` the guidance "start with `\`" is not attached (`error-location-alias-not-found`.
+  For `/name` it is `error-location-alias-not-found-root-hint`).
+  The side that matched has the same property too: "a built-in name takes priority over root-relative" of §12.1 is the same for destinations,
+  so `/home/work` points under Home, and if it does not exist it is created there.
+- **Dropping spaces is only for the judgment of expansion.** The destination field keeps the contract of not dropping leading and trailing spaces (a destination name
+  can have spaces), so if it is not an alias the input is passed to parsing as it is.
 
-- **§10 のコマンド判定が先**です。コマンドのエイリアスは語形（`^[a-z0-9]+(-[a-z0-9]+)*$`）にしか合わず、
-  `/` `~` `$` を含むフォルダーエイリアスの書式とは重ならないので、取り合いません。コマンド判定には
-  従来どおり空白を落とす**前**の値を渡し続け（#1894。`np ` が語形に入って外部プロセス起動の分岐が広がる
-  のを避ける）、展開には落とした**後**の値を渡します。
-- **展開は UNC・接続先・書庫の分岐より前**です。展開結果（登録フォルダーが `\\nas\share\x` なら UNC）は
-  以降を通常の入力と同じく通るので、SMB の事前確認や書庫の解決もそのまま効きます。
-- **未変更の Enter（#2420）は対象外**です。文字を変えない Enter は控えた場所（`address_text_origin`）で
-  解決する経路で、§10.2 のコマンド判定と同じ条件（`typed`）でだけ展開します。
-- **エラー時はアドレス欄を畳みません。** `show_navigation_error` で知らせ、入力欄に綴りを残して直せる
-  ようにします。
-- **エラー時**、宛先ダイアログは投入せずに知らせて閉じます（ダイアログは確定で既に閉じている）。
-- **対象外の入口**: argv / IPC、履歴ドロップダウン。
+- **The command judgment of §10 comes first.** The aliases of commands fit only the word form (`^[a-z0-9]+(-[a-z0-9]+)*$`) and
+  do not overlap the format of folder aliases that contain `/` `~` `$`, so they do not compete. For the command judgment, as before, the value **before** dropping spaces
+  continues to be passed (#1894. To avoid `np ` entering the word form and widening the branch of external process launch), and the value **after** dropping is passed to the expansion.
+- **The expansion comes before the branches of UNC, connection targets and archives.** The expansion result (a UNC if the bookmark is `\\nas\share\x`) passes
+  the rest the same as ordinary input, so the pre-check of SMB and the resolution of archives also take effect as they are.
+- **An unchanged Enter (#2420) is out of scope.** An Enter that does not change the text is a route that resolves with the recorded place (`address_text_origin`), and expands
+  only under the same condition (`typed`) as the command judgment of §10.2.
+- **On an error the address field is not folded.** It is reported with `show_navigation_error` and the spelling is left in the input field so that it can be
+  corrected.
+- **On an error**, a destination dialog reports without submitting and closes (the dialog has already been closed by the confirmation).
+- **Entries out of scope**: argv / IPC, and the history drop-down.
 
-### 12.5 登録と設定 UI
+### 12.5 Registration and the settings UI
 
-エイリアスは登録フォルダー（[registered_folders.md](../operations/registered_folders.md)）の任意項目
-`RegisteredFolder.alias: Option<String>` です。`None` は保存時にキーごと省略するので、既存の
-`config.toml` の見た目は変わりません。
+An alias is the optional item `RegisteredFolder.alias: Option<String>` of a bookmark ([registered_folders.md](../operations/registered_folders.md)). `None` omits the key itself when saving, so the appearance of an existing
+`config.toml` does not change.
 
-- 設定は `RegisteredFolderManager::set_alias`。**使えない綴り**と、**大文字小文字を無視した他の行との
-  重複**は拒否します（`AliasRejection::Invalid` / `Duplicate`）。`/名前` は登録順の先頭を取るため、重複を
-  許すと後ろの行が黙って到達不能になるためです。内蔵名と同じ名前は**許可**します（ユーザー定義が
-  優先されるので、それが内蔵を上書きする手段）。`None`・空白だけは解除です。
-- 綴りの規則（`is_valid_alias`）: 空でない・64 文字以下・空白/制御文字/`\`/`/`/`:` を含まない・先頭が
-  `$` でも `~` でもない。区切りと `:` は入力側の分割・ドライブ表記と衝突し、`$` `~` 始まりは
-  ボリュームラベル・ホームの記法と衝突します。空白は入口が前後を落とすので名前に持てません。
-  日本語などは使えます。
-- 設定ダイアログの「移動 › 登録フォルダー」パネルに［エイリアス:］欄があります。打鍵中（`EN_CHANGE`）は
-  **検証だけ**して、使えない綴り・重複をバルーンで知らせます。保存は**フォーカスを外したとき**
-  （`EN_KILLFOCUS`）と OK のとき（`Enter` での OK は欄からフォーカスが外れないため）で、打ちかけの
-  綴り（`my docs` を打つ途中の `my`）は残りません。受け付けない綴りは保存せず欄を保存値へ戻すので、
-  画面に残るのは常に保存された値です。一覧の行には ` /alias` を添えます。
-- 設定ファイルを手で編集した値も、読み込み（`RegisteredFolderManager::load_state`）で同じ規則に通します。
-  前後の空白は落とし、使えない綴りと先の行と重複する名前は捨てます（警告をログへ出す）。詳細は
-  [registered_folders.md §3.4](../operations/registered_folders.md#34-設定ダイアログのブックマークパネル)。
+- The setting is `RegisteredFolderManager::set_alias`. **A spelling that cannot be used** and **a duplicate with another row ignoring case**
+  are rejected (`AliasRejection::Invalid` / `Duplicate`). `/name` takes the first in registration order, so allowing duplicates would
+  make the later rows silently unreachable. A name equal to a built-in name is **allowed** (the user definition takes priority, so
+  that is the means of overriding the built-in). `None` and whitespace alone are release.
+- The rule of spelling (`is_valid_alias`): not empty, 64 characters or fewer, no whitespace / control characters / `\` / `/` / `:`, and does not start with
+  `$` or `~`. A separator and `:` collide with the splitting on the input side and the drive notation, and a start with `$` or `~` collides with the notation of
+  a volume label and Home. Whitespace cannot be held in a name because the entry drops the leading and trailing ones.
+  Characters such as Japanese can be used.
+- The "Navigation › Bookmarks" panel of the settings dialog has an [Alias:] field. During typing (`EN_CHANGE`) it
+  **only validates**, and tells an unusable spelling or a duplicate with a balloon. Saving is **when the focus is lost**
+  (`EN_KILLFOCUS`) and at OK (because an OK with `Enter` does not take the focus off the field), and a partially typed
+  spelling (the `my` in the middle of typing `my docs`) does not remain. A spelling that is not accepted is not saved and the field is returned to the saved value, so
+  what remains on the screen is always the saved value. A row of the list gets ` /alias` appended.
+- A value edited by hand in the settings file is also put through the same rules at loading (`RegisteredFolderManager::load_state`).
+  Leading and trailing spaces are dropped, and unusable spellings and names that duplicate an earlier row are discarded (a warning is output to the log). For details see
+  [registered_folders.md §3.4](../operations/registered_folders.md) (the "Bookmark panel of the settings dialog" section).
 
 ---
 
-## 13. 場所へ移動（#1425）
+## 13. Go to place (#1425)
 
-コマンド `go-to-place`（別名 `places` / `jump`、Navigation、パレット掲載）で開く `OmnibarMode::Go`。登録フォルダー・ピン留め・ドライブ・定番フォルダー・訪問履歴を 1 つの候補一覧に合流させ、絞り込んで移動する。器はタブの一覧（`Tabs`, #1392）と同じ Omnibar のドロップダウンで、純粋モデルは [`goto_list.rs`](../../../../src/presentation/windows/window_state/goto_list.rs)、候補源の収集と確定は `omnibar_controller.rs` の `activate_go` / `gather_go_sources` / `on_go_query_changed` / `execute_selected_go` / `deactivate_go` が担う。コマンドの説明は [commands.md](../operations/commands.md#場所へ移動)。
+`OmnibarMode::Go`, opened by the command `go-to-place` (alias `places` / `jump`, Navigation, listed in the palette). It merges bookmarks, Pinned, drives, standard folders and visit history into a single candidate list, and narrows it down to move. The container is the same Omnibar drop-down as the tab list (`Tabs`, #1392), the pure model is [`goto_list.rs`](../../../../src/presentation/windows/window_state/goto_list.rs), and the collection of candidate sources and the confirmation are handled by `activate_go` / `gather_go_sources` / `on_go_query_changed` / `execute_selected_go` / `deactivate_go` of `omnibar_controller.rs`. The description of the command is in [commands.md](../operations/commands.md) (the "Go to place" section).
 
-### 13.1 候補源と並び
+### 13.1 Candidate sources and order
 
-- グループ順は「登録フォルダー → ピン留め → ドライブ → 定番フォルダー → 訪問履歴」。グループ内は各候補源の順（登録・ピンは利用者の並べた順、ドライブは文字順、定番は `BuiltinFolder::ALL`＝home / desktop / documents / downloads / music / pictures / videos の順、履歴は新しい順）。
-- 行は `接頭辞: 名前  —  表示パス`。接頭辞は ja で 登録 / ピン / ドライブ / 定番 / 履歴。
-- 定番フォルダーの表示名は Explorer のローカライズ名。英語名（`/downloads` と同じ綴り）でも引ける。登録フォルダーはエイリアス（§12 / #1461）でも引ける。
+- The group order is "bookmarks → Pinned → drives → standard folders → visit history". Within a group it is the order of each candidate source (bookmarks and pins in the order the user arranged them, drives in letter order, standard folders in the order of `BuiltinFolder::ALL` = home / desktop / documents / downloads / music / pictures / videos, and history newest first).
+- A row is `prefix: name  —  display path`. The prefixes are, in the English catalog, Bookmarks / Pinned / Drive / Folder / History.
+- The display name of a standard folder is the localized name of Explorer. It can also be looked up by the English name (the same spelling as `/downloads`). A bookmark can also be looked up by its alias (§12 / #1461).
 
-### 13.2 重複
+### 13.2 Duplicates
 
-同じ場所（正規 URL）の行は先のグループだけを残す（登録済みのフォルダーが履歴にも載っていれば、名前を持つ登録の行が勝つ）。落とした候補の名前とキーワード（定番のローカライズ名・英語名、登録のラベル・エイリアス）は残る行の検索語へ引き継ぐので、ホームをピン留めしても `home` で引ける。ドライブ行は「そのドライブで最後に居た場所へ入る」（#1350、`navigate_to_drive`）別の動作なので、同じルートを指すパスの行と重ねても落とさない。最終訪問先を表示パスとして併記する。
+Of rows with the same place (canonical URL), only the earlier group is kept (if a bookmarked folder is also in the history, the row of the bookmark that has a name wins). The names and keywords of the dropped candidate (the localized name and English name of a standard folder, the label and alias of a bookmark) are carried over to the search words of the remaining row, so even if Home is pinned it can be looked up by `home`. A drive row is a different action that "enters the place where you were last on that drive" (#1350, `navigate_to_drive`), so it is not dropped even if it overlaps a path row pointing to the same root. The last visited place is shown alongside as the display path.
 
-### 13.3 照合
+### 13.3 Matching
 
-名前・表示パス・キーワード（エイリアス、定番フォルダーの英語名）それぞれへの `fuzzy_score` の最大値の降順で並べる。安定ソートなので同点はグループ順のまま。行は開いたときに 1 度だけ組み、打鍵ごとに再収集しない。UI スレッドで応答待ちを起こす問い合わせ（ボリュームラベル、ピンのシェル表示名）はしない。
+It is ordered in descending order of the maximum of the `fuzzy_score` against each of the name, the display path and the keywords (aliases, the English names of standard folders). It is a stable sort, so ties stay in group order. Rows are built only once when opened and are not recollected on every keystroke. Queries that would cause a wait for a response on the UI thread (volume labels, the shell display name of a pin) are not made.
 
-### 13.4 確定と畳む条件
+### 13.4 Confirmation and the conditions for folding
 
-- `Enter` / クリックで、モードを畳んでからアクティブペインをその場所へ移動する。`Esc` で畳む。
-- 開き方は既存の入口に揃える。ピン留めの行はホームのピン留め一覧と同じ `open_pinned_listing_item`（サービスルートのログイン確認・ドライブのルートの #1350 入場）。それ以外のパスの行は ID ベースのクラウドで未ログインなら `KeyboardHandler::confirm_id_based_login`（アドレス欄の Enter と共有）でログイン確認を挟む。ドライブ行に併記する場所は確定時と同じ `drive_entry_target` で求める（記憶が無効・今そのドライブに居るときはルートなので併記しない）。
-- ペインを移ると畳む（`ModeBinding::Pane`。`Command` / `Tabs` と同じ）。
-- 打鍵の扱いは `CommandInputKeyHandler` を共用する（`Tabs` と同じ）。
-- `Ctrl+B` の登録フォルダー一覧は管理 UI と転送先の選択を兼ねるので、置き換えずに残す。
+- With `Enter` / click, it folds the mode and then moves the active pane to that place. `Esc` folds it.
+- The way of opening is aligned with the existing entries. A Pinned row is the same `open_pinned_listing_item` as the Pinned list of Home (the sign-in confirmation of a service root, and the #1350 entry into a drive root). For a row of any other path, if it is an ID-based cloud and not signed in, a sign-in confirmation is inserted with `KeyboardHandler::confirm_id_based_login` (shared with Enter in the address field). The place shown alongside a drive row is obtained with the same `drive_entry_target` as at confirmation (when the memory is disabled, or when currently on that drive, it is the root and so is not shown alongside).
+- It folds when moving between panes (`ModeBinding::Pane`. The same as `Command` / `Tabs`).
+- The handling of keystrokes shares `CommandInputKeyHandler` (the same as `Tabs`).
+- The bookmark list of `Ctrl+B` doubles as a management UI and the selection of a transfer destination, so it is left in place rather than replaced.
 
-### 13.5 範囲外
+### 13.5 Out of scope
 
-自由入力のパス確定とサブフォルダー補完の統合（パス入力は `L` と `Edit` モードが担う）、タブごとの戻る / 進むスタックを候補源にすること、ボリュームラベルの表示。
+The integration of confirming a free-input path with subfolder completion (path input is handled by `L` and the `Edit` mode), making the back / forward stack of each tab a candidate source, and the display of volume labels.

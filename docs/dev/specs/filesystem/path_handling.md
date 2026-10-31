@@ -353,7 +353,7 @@ Drive-relative paths can also enter from entry points other than the address bar
 | Address bar Enter / Go to Location dialog (`KeyboardHandler::trim_location_input`) | Leading and trailing whitespace, **uniformly** (including tabs and full-width spaces) | An entry point that receives strings people type or paste. A name with leading whitespace can no longer be entered as a relative name, but whitespace in an absolute path (`C:\dir\ foo`) is in the middle of the string and so is not dropped |
 | argv / IPC (`single_instance::trim_non_physical_arg`) | Only what, once dropped, becomes a **form that is not a physical path** (`is_non_physical_arg`) | An entry point that receives arguments the shell passes. So as not to break the contract of `repair_shell_quoted_paths` that leading whitespace is part of the file name (#1641) |
 
-In the address bar, it is also a requirement that the dropping happens **after the decision of the instant execution of a user-defined command on keystroke (#1538)**. See [address bar specification](../ui/address_bar.md) (§10.2, the order and the entry points) for details.
+In the address bar, it is also a requirement that the dropping happens **after the decision of the instant execution of a user-defined command on keystroke (#1538)**. See [address bar specification §10.2](../ui/address_bar.md#102-order-and-entry-points) for details.
 
 ### 4.4 The query boundary of an https:// URL — `split_https_url_query()`
 
