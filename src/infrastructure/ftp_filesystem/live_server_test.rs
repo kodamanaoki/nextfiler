@@ -19,6 +19,9 @@
 //! $env:NEXTFILER_FTP_DIR="/upload"     # 書き込めるディレクトリ（既定 "/"）
 //! cargo test --lib ftp_filesystem::live_server_test -- --ignored --nocapture --test-threads=1
 //! ```
+//!
+//! 同じサーバーが Explicit FTPS なら `$env:NEXTFILER_FTP_SECURE="1"` も足すと、FTPS 専用の
+//! テスト（#2901 の 0 バイト `STOR`）も走る（平文前提のテストは FTPS 必須のサーバーでは落ちる）。
 
 use crate::domain::credential::Credential;
 use crate::domain::file_system::collect_directory;
@@ -324,5 +327,87 @@ fn live_ftps_tofu_probe_trust_and_list() {
         again.status,
         crate::infrastructure::cert_tofu::CertStatus::Match,
         "second probe should match the trusted cert"
+    );
+}
+
+/// 書き込み可能な実 FTPS サーバーで、0 バイトの `STOR` がすぐ確定することを測る（#2901）。
+///
+/// `NEXTFILER_FTP_SECURE=1` を足したときだけ走る（証明書は TOFU のプローブで信頼する）。
+/// 修正前は `create_file` と 0 バイトの `open_write` が、pyftpdlib 2.2.0（`TLS_FTPHandler`・
+/// `tls_data_required=True`）に対して 30 秒止まって `TimedOut` で失敗した（実測 2026-10-31）。
+/// モック（`transfer.rs` の `ftps_server`）は RST を 426 として返すだけなので、実サーバーが
+/// 本当に待たないことはここで確かめる。
+#[test]
+#[ignore = "requires a writable FTPS server (set NEXTFILER_FTP_* env vars and NEXTFILER_FTP_SECURE=1)"]
+fn live_empty_upload_over_ftps() {
+    let Some(env) = LiveFtpEnv::from_env() else {
+        println!("NEXTFILER_FTP_HOST is not set; skipping");
+        return;
+    };
+    if std::env::var("NEXTFILER_FTP_SECURE").as_deref() != Ok("1") {
+        println!("NEXTFILER_FTP_SECURE is not 1; skipping");
+        return;
+    }
+    let budget = std::time::Duration::from_secs(2);
+    let (_d, h) = temp_holder();
+    let captured = h.probe_cert(&env.host, env.port).expect("probe cert");
+    h.trust_cert(&env.host, env.port, &captured.fingerprint)
+        .expect("trust cert");
+    let fs = h
+        .register(
+            &env.host,
+            env.port,
+            &env.user,
+            true,
+            Credential::UsernamePassword {
+                username: env.user.clone(),
+                domain: None,
+                password: env.pass.clone(),
+            },
+            false,
+        )
+        .expect("register live ftps");
+    let writable = fs.as_writable().expect("FTPS must be writable");
+
+    let created = join(&env.dir, "nextfiler-2901-create.txt");
+    let started = std::time::Instant::now();
+    let result = writable.create_file(Path::new(&env.dir), "nextfiler-2901-create.txt", None);
+    let create_elapsed = started.elapsed();
+    println!("create_file -> {result:?} in {create_elapsed:?}");
+    result.expect("create_file over FTPS");
+
+    let written = join(&env.dir, "nextfiler-2901-empty.bin");
+    let started = std::time::Instant::now();
+    let result = (|| -> std::io::Result<()> {
+        let mut w = writable
+            .open_write(Path::new(&written), Some(0), None, None)
+            .map_err(std::io::Error::other)?;
+        std::io::Write::flush(&mut w)
+    })();
+    let write_elapsed = started.elapsed();
+    println!("open_write(0 bytes)+flush -> {result:?} in {write_elapsed:?}");
+    result.expect("0-byte upload over FTPS");
+
+    for path in [&created, &written] {
+        let item = fs.get_item(Path::new(path)).expect("stat uploaded file");
+        assert_eq!(item.size, 0, "{path} should be empty");
+    }
+    let _ = writable.delete_items(
+        &[
+            std::path::PathBuf::from(&created),
+            std::path::PathBuf::from(&written),
+        ],
+        None,
+        None,
+        None,
+        None,
+    );
+    assert!(
+        create_elapsed < budget,
+        "create_file took {create_elapsed:?}"
+    );
+    assert!(
+        write_elapsed < budget,
+        "0-byte upload took {write_elapsed:?}"
     );
 }
