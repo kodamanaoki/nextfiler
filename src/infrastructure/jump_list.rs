@@ -1,22 +1,24 @@
-//! タスクバーのジャンプリスト登録（#799）。`ICustomDestinationList` の実装側。
+//! Registration of the taskbar jump list (#799). The implementation side of
+//! `ICustomDestinationList`.
 //!
-//! 何を載せるかは [`application::jump_list`](crate::application::jump_list) が決め、ここは
-//! それを OS へ渡すだけに徹する。項目は「NextFiler 自身を引数付きで起動する」
-//! `IShellLinkW` として登録し、クリックはシングルインスタンス IPC の起動引数経路（#487）へ
-//! そのまま流れる。
+//! What to put in it is decided by [`application::jump_list`](crate::application::jump_list), and
+//! this module sticks to handing that to the OS. Items are registered as an `IShellLinkW` that
+//! "launches NextFiler itself with arguments", and a click flows as it is into the launch-argument
+//! route of the single-instance IPC (#487).
 //!
-//! # UI スレッドで実行しない
+//! # Not executed on the UI thread
 //!
-//! `CommitList` はシェルへのプロセス間呼び出しとユーザープロファイルへの書き込みを伴う。
-//! ナビゲーションのたびに UI スレッドで待つ理由が無いので、公開は専用スレッド 1 本
-//! （[`NativeJumpListPublisher`]）へ逃がして直列化する。
+//! `CommitList` involves an inter-process call to the shell and a write to the user profile. There
+//! is no reason to wait for it on the UI thread at every navigation, so publishing is moved off to
+//! one dedicated thread ([`NativeJumpListPublisher`]) and serialized.
 //!
-//! # AppUserModelID を明示しない
+//! # AppUserModelID is not set explicitly
 //!
-//! `ICustomDestinationList::SetAppID` は呼ばない。明示 ID を使うと、タスクバーへピン留めする
-//! ショートカット側にも同じ `System.AppUserModel.ID` を書いておく必要があり（インストーラーが
-//! 無い現状では担保できない）、食い違うとジャンプリストが別 ID 側に登録されて表示されない。
-//! 未設定なら実行ファイルのパスから既定 ID が導出され、タスクバーのボタンと確実に一致する。
+//! `ICustomDestinationList::SetAppID` is not called. Using an explicit ID would require writing the
+//! same `System.AppUserModel.ID` on the shortcut side that is pinned to the taskbar as well (which
+//! cannot be guaranteed now that there is no installer), and if they disagree, the jump list is
+//! registered under a different ID and is not shown. If unset, the default ID is derived from the
+//! path of the executable and reliably matches the taskbar button.
 
 use crate::domain::error::{AppError, ErrorDetail};
 use crate::domain::jump_list::{
@@ -37,14 +39,14 @@ use windows::Win32::UI::Shell::{
 };
 use windows::core::{HSTRING, Interface};
 
-/// ツールチップ（`IShellLinkW::SetDescription`）の上限。`INFOTIPSIZE` を超える文字列を
-/// 渡すと関数ごと失敗するため、長いパスは切り詰める。
+/// The upper limit of the tooltip (`IShellLinkW::SetDescription`). Passing a string longer than
+/// `INFOTIPSIZE` makes the whole function fail, so a long path is truncated.
 const MAX_DESCRIPTION_CHARS: usize = 1000;
 
-/// ジャンプリストを専用スレッドで公開する [`JumpListPublisher`] 実装。
+/// A [`JumpListPublisher`] implementation that publishes the jump list on a dedicated thread.
 ///
-/// `publish` はチャネルへ積むだけで即座に戻る。ワーカーは受け取った時点での**最新の 1 件**
-/// だけを反映する（連続した更新はまとめられる）。
+/// `publish` only queues into the channel and returns at once. The worker reflects only **the
+/// latest one** at the time it receives (consecutive updates are coalesced).
 pub struct NativeJumpListPublisher {
     sender: Sender<Vec<JumpListCategory>>,
 }
@@ -56,9 +58,10 @@ impl NativeJumpListPublisher {
             .name("jump-list".to_string())
             .spawn(move || run_worker(receiver))
         {
-            // ジャンプリストは無くても困らない補助機能なので、スレッドを立てられなくても
-            // 起動そのものは続ける（`expect` で落とすと、飾りのためにファイラーが使えなくなる）。
-            // `receiver` はここで drop 済みなので、以後の `publish` は送信に失敗して無視される。
+            // The jump list is an auxiliary feature that is no loss if absent, so startup itself
+            // continues even if the thread cannot be started (dying on an `expect` would make the
+            // file manager unusable over a decoration). `receiver` has already been dropped here,
+            // so later `publish` calls fail to send and are ignored.
             log::warn!("failed to spawn the jump list worker thread; jump list disabled: {error}");
         }
         Self { sender }
@@ -73,32 +76,33 @@ impl Default for NativeJumpListPublisher {
 
 impl JumpListPublisher for NativeJumpListPublisher {
     fn publish(&self, categories: Vec<JumpListCategory>) {
-        // 受け側が落ちている（＝ワーカーが終了した）場合は諦める。ジャンプリストが
-        // 更新されないだけで、ファイラーの操作には影響しない。
+        // If the receiving side is down (= the worker has ended), give up. The jump list merely is
+        // not updated, and the operation of the file manager is not affected.
         let _ = self.sender.send(categories);
     }
 }
 
-/// 公開ワーカー。COM はスレッド開始時に 1 度だけ初期化する。
+/// The publishing worker. COM is initialized only once at the start of the thread.
 ///
-/// 送信側（`NativeJumpListPublisher`）が全て drop されるとチャネルが閉じ、ループを抜けて
-/// COM を解放する。
+/// When all the sending sides (`NativeJumpListPublisher`) are dropped, the channel closes, the
+/// loop is left and COM is released.
 fn run_worker(receiver: Receiver<Vec<JumpListCategory>>) {
     let _com = ComScope::new();
     while let Ok(mut categories) = receiver.recv() {
-        // 溜まっている更新は捨てて最新だけを反映する（ナビゲーション連打で
-        // シェルへの往復を積み上げない）。
+        // Discard the accumulated updates and reflect only the latest (so that rapid navigation
+        // does not pile up round trips to the shell).
         while let Ok(newer) = receiver.try_recv() {
             categories = newer;
         }
         if let Err(error) = commit(categories) {
-            // ジャンプリストは無くても困らない補助機能なので、失敗はログのみ。
+            // The jump list is an auxiliary feature that is no loss if absent, so a failure is
+            // only logged.
             log::debug!("failed to update the taskbar jump list: {error}");
         }
     }
 }
 
-/// ジャンプリストを `categories` の内容で置き換える。
+/// Replaces the jump list with the contents of `categories`.
 fn commit(categories: Vec<JumpListCategory>) -> Result<(), AppError> {
     let exe = std::env::current_exe().map_err(|e| {
         AppError::InternalError(ErrorDetail::key_with(
@@ -106,14 +110,14 @@ fn commit(categories: Vec<JumpListCategory>) -> Result<(), AppError> {
             vec![("message", e.to_string())],
         ))
     })?;
-    // SAFETY: ワーカースレッドは `ComScope` で COM 初期化済み。生成した各インターフェイスは
-    // このスコープ内でのみ使い、`windows` クレートの RAII で解放される。
+    // SAFETY: the worker thread has COM initialized by `ComScope`. Each interface created is used
+    // only within this scope and is released by the RAII of the `windows` crate.
     unsafe {
         let list: ICustomDestinationList =
             CoCreateInstance(&DestinationList, None, CLSCTX_INPROC_SERVER).map_err(to_err)?;
         let mut min_slots = 0u32;
-        // `BeginList` はユーザーが自分で消した項目を返す。これを載せ直すと
-        // `AppendCategory` が失敗するので、必ず除外してから積む。
+        // `BeginList` returns the items the user removed by themselves. Re-adding them makes
+        // `AppendCategory` fail, so always exclude them before queuing.
         let removed: IObjectArray = list.BeginList(&mut min_slots).map_err(to_err)?;
         let removed_arguments = collect_arguments(&removed);
         let categories = retain_not_removed(categories, &removed_arguments);
@@ -123,8 +127,8 @@ fn commit(categories: Vec<JumpListCategory>) -> Result<(), AppError> {
             removed_arguments.len()
         );
 
-        // 途中で失敗したら `AbortList` で中断する。`BeginList` したまま放置すると、
-        // このプロセスの以後の `BeginList` が失敗する。
+        // If it fails midway, abort with `AbortList`. Leaving it after `BeginList` makes the later
+        // `BeginList` calls of this process fail.
         match append_all(&list, &exe, &categories) {
             Ok(()) => list.CommitList().map_err(to_err),
             Err(error) => {
@@ -135,10 +139,10 @@ fn commit(categories: Vec<JumpListCategory>) -> Result<(), AppError> {
     }
 }
 
-/// 全カテゴリを `list` へ積む。
+/// Queues all the categories into `list`.
 ///
 /// # Safety
-/// COM 初期化済みスレッドから、`BeginList` 済みの `list` に対して呼ぶこと。
+/// Call from a COM-initialized thread, on a `list` for which `BeginList` has been called.
 unsafe fn append_all(
     list: &ICustomDestinationList,
     exe: &Path,
@@ -165,17 +169,18 @@ unsafe fn append_all(
     Ok(())
 }
 
-/// 項目 1 件を「NextFiler を引数付きで起動する」ショートカットにする。
+/// Turns one item into a shortcut that "launches NextFiler with arguments".
 ///
-/// 表示名は `PKEY_Title` で与える。設定しないとシェルはリンク先（＝実行ファイル）の名前を
-/// 出すので、全項目が同じ名前に見える。
+/// The display name is given by `PKEY_Title`. If it is not set, the shell shows the name of the
+/// link target (= the executable), so all the items look like they have the same name.
 ///
 /// # Safety
-/// COM 初期化済みスレッドから呼ぶこと。
+/// Call from a COM-initialized thread.
 unsafe fn make_shell_link(exe: &Path, item: &JumpListItem) -> Result<IShellLinkW, AppError> {
     let exe = HSTRING::from(exe);
-    // SAFETY: 渡す文字列は全て NUL 終端の `HSTRING` / `PWSTR`。`PROPVARIANT` は
-    // `SHStrDupW`（CoTaskMemAlloc）で確保した文字列を保持し、`PropVariantClear` で解放する。
+    // SAFETY: the strings passed are all NUL-terminated `HSTRING` / `PWSTR`. The `PROPVARIANT`
+    // holds a string allocated by `SHStrDupW` (CoTaskMemAlloc) and is released by
+    // `PropVariantClear`.
     unsafe {
         let link: IShellLinkW =
             CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).map_err(to_err)?;
@@ -184,15 +189,16 @@ unsafe fn make_shell_link(exe: &Path, item: &JumpListItem) -> Result<IShellLinkW
             .map_err(to_err)?;
         link.SetDescription(&HSTRING::from(truncate_description(&item.description)))
             .map_err(to_err)?;
-        // アイコンは実行ファイルのもの。シェルのフォルダーアイコン（`imageres.dll` の
-        // インデックス）に頼ると OS のバージョンで番号がずれる。
+        // The icon is that of the executable. Relying on the shell's folder icon (an index into
+        // `imageres.dll`) makes the number shift between OS versions.
         link.SetIconLocation(&exe, 0).map_err(to_err)?;
 
         let store: IPropertyStore = link.cast().map_err(to_err)?;
-        // `PROPVARIANT` は共用体の入れ子で、`windows` クレートは型付きコンストラクタを
-        // 提供しない。ゼロ初期化してから `VT_LPWSTR` + 文字列ポインタを直接書き込む。
-        // 明示の `*` はコンパイラの要求（`ManuallyDrop` の自動 `DerefMut` は不可）。
-        // ゼロ初期化直後なので、上書きで失われる前の値は無い。
+        // `PROPVARIANT` is a nest of unions, and the `windows` crate provides no typed
+        // constructor. Zero-initialize it, then write `VT_LPWSTR` + the string pointer directly.
+        // The explicit `*` is a compiler requirement (the automatic `DerefMut` of `ManuallyDrop`
+        // is not allowed). It was just zero-initialized, so there is no previous value to be lost
+        // by the overwrite.
         let mut title = PROPVARIANT::default();
         let variant = &mut *title.Anonymous.Anonymous;
         variant.vt = VT_LPWSTR;
@@ -205,15 +211,16 @@ unsafe fn make_shell_link(exe: &Path, item: &JumpListItem) -> Result<IShellLinkW
     }
 }
 
-/// `GetRemovedDestinations` が返した項目群から起動引数を取り出す。
+/// Extracts the launch arguments from the group of items that `GetRemovedDestinations` returned.
 ///
-/// 読めなかった項目は黙って飛ばす（照合できないだけで、公開そのものは続行できる）。
+/// An item that could not be read is silently skipped (it merely cannot be matched; publishing
+/// itself can continue).
 ///
 /// # Safety
-/// COM 初期化済みスレッドから呼ぶこと。
+/// Call from a COM-initialized thread.
 unsafe fn collect_arguments(array: &IObjectArray) -> Vec<String> {
     let mut arguments = Vec::new();
-    // SAFETY: `array` は `BeginList` が返した有効なコレクション。
+    // SAFETY: `array` is a valid collection that `BeginList` returned.
     unsafe {
         let Ok(count) = array.GetCount() else {
             return arguments;
@@ -225,30 +232,32 @@ unsafe fn collect_arguments(array: &IObjectArray) -> Vec<String> {
             let Some(raw) = link_arguments(&link) else {
                 continue;
             };
-            // 登録時にクォートしているので、照合前に外して元のパスへ戻す。
+            // It was quoted at registration, so strip the quotes before matching to return to the
+            // original path.
             arguments.push(unquote_argument(&raw));
         }
     }
     arguments
 }
 
-/// ショートカットの起動引数を**長さ上限なしで**読む。読めなければ `None`。
+/// Reads the launch arguments of a shortcut **with no length limit**. `None` if it cannot be read.
 ///
-/// **`IShellLinkW::GetArguments` は使わない。** あちらは固定長バッファを取り、収まらなくても
-/// 成功を返したまま黙って切り詰める。切り詰まると、シェルが「削除済み」と見ている当の項目を
-/// [`retain_not_removed`] が認識できず、そのまま `AppendCategory` へ再投入して
-/// **カテゴリ全体の更新が失敗する**（ジャンプリストがそのカテゴリごと更新されなくなる）。
-/// 長さは引数側の都合で決まる（拡張長パス・入れ子アーカイブや検索条件を含む長い URL）ため、
-/// 読み側にバッファ上限を置くこと自体が誤り。
+/// **`IShellLinkW::GetArguments` is not used.** It takes a fixed-length buffer and, when the value
+/// does not fit, silently truncates while still returning success. Once truncated,
+/// [`retain_not_removed`] cannot recognize the very item the shell sees as "removed" and
+/// re-submits it as it is to `AppendCategory`, so **the update of the whole category fails** (the
+/// jump list stops being updated for that whole category). The length is decided by the argument
+/// side (extended-length paths, long URLs containing nested archives or search conditions), so
+/// putting a buffer limit on the reading side is itself wrong.
 ///
-/// `IPropertyStore` の `PKEY_Link_Arguments`（`System.Link.Arguments`）なら
-/// `PROPVARIANT` として可変長で受け取れる。
+/// With `PKEY_Link_Arguments` (`System.Link.Arguments`) of `IPropertyStore`, it can be received
+/// as a `PROPVARIANT` of variable length.
 ///
 /// # Safety
-/// COM 初期化済みスレッドから呼ぶこと。
+/// Call from a COM-initialized thread.
 unsafe fn link_arguments(link: &IShellLinkW) -> Option<String> {
-    // SAFETY: `PROPVARIANT` は `GetValue` が確保したものを `PropVariantClear` で解放する。
-    // 文字列は解放前に `String` へコピーする。
+    // SAFETY: the `PROPVARIANT` that `GetValue` allocated is released by `PropVariantClear`. The
+    // string is copied into a `String` before the release.
     unsafe {
         let store: IPropertyStore = link.cast().ok()?;
         let mut value = store.GetValue(&PKEY_Link_Arguments).ok()?;
@@ -273,7 +282,7 @@ fn to_err(error: windows::core::Error) -> AppError {
     ))
 }
 
-/// ツールチップを `INFOTIPSIZE` に収まる長さへ切り詰める。
+/// Truncates the tooltip to a length that fits `INFOTIPSIZE`.
 fn truncate_description(description: &str) -> String {
     if description.chars().count() <= MAX_DESCRIPTION_CHARS {
         return description.to_string();
@@ -281,15 +290,17 @@ fn truncate_description(description: &str) -> String {
     description.chars().take(MAX_DESCRIPTION_CHARS).collect()
 }
 
-/// パス 1 個をコマンドライン引数 1 個として渡せる形へクォートする。
+/// Quotes one path into a form that can be passed as one command-line argument.
 ///
-/// 空白を含むパスがあるので囲みは必須。加えて **`C:\` のように `\` で終わるパスは、閉じ引用符の
-/// 直前の `\` を 2 倍にする**。`CommandLineToArgvW`（`std::env::args_os` の解釈規則）は
-/// `\"` を「引用符そのもの」と読むため、`"C:\"` は引数 `C:"` になり、ドライブルートを開けない。
-/// 2n 個の `\` は n 個の `\` に畳まれ、続く `"` は区切りとして働く。
+/// Some paths contain whitespace, so enclosing is mandatory. In addition, **for a path that ends
+/// with `\`, like `C:\`, the `\` right before the closing quote is doubled**.
+/// `CommandLineToArgvW` (the interpretation rules of `std::env::args_os`) reads `\"` as "the quote
+/// itself", so `"C:\"` would become the argument `C:"` and the drive root could not be opened. 2n
+/// `\` collapse to n `\`, and the `"` that follows works as a delimiter.
 ///
-/// 引数の途中に現れる `"` は扱わない。Windows のファイル名は `"` を禁止しており、クラウド等の
-/// 名前は正規 URL 側でパーセントエンコードされる（`%22`）ため、ここへは到達しない。
+/// A `"` appearing in the middle of an argument is not handled. Windows file names forbid `"`, and
+/// names on a cloud and the like are percent-encoded on the canonical URL side (`%22`), so it is
+/// never reached here.
 fn quote_argument(argument: &str) -> String {
     let trailing_backslashes = argument.len() - argument.trim_end_matches('\\').len();
     let mut quoted = String::with_capacity(argument.len() + trailing_backslashes + 2);
@@ -302,10 +313,12 @@ fn quote_argument(argument: &str) -> String {
     quoted
 }
 
-/// [`quote_argument`] の逆。前後の `"` を外し、末尾で 2 倍にした `\` を戻す。
+/// The inverse of [`quote_argument`]. Strips the surrounding `"` and restores the `\` doubled at
+/// the end.
 ///
-/// シェルが返して来るのは登録時の文字列そのものなので、消された項目の照合は元のパスへ
-/// 戻してから行う（クォート済みのまま比べると、登録側の表記を変えた瞬間に一致しなくなる）。
+/// What the shell returns is the very string from registration, so the matching of removed items
+/// is done after returning to the original path (comparing them still quoted would stop matching
+/// the moment the registering side changes its notation).
 fn unquote_argument(argument: &str) -> String {
     let Some(inner) = argument.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
         return argument.to_string();
@@ -319,20 +332,22 @@ fn unquote_argument(argument: &str) -> String {
 mod tests {
     use super::*;
 
-    /// 登録した引数を `IShellLinkW` から**そのままの長さで**読み戻せること。
+    /// The registered arguments can be read back from `IShellLinkW` **at their full length**.
     ///
-    /// 削除済み項目の照合（[`retain_not_removed`]）はこの読み戻しに乗る。`GetArguments` の
-    /// 固定長バッファ（2,048）で切り詰めていた頃は、それを超える引数を持つ項目をユーザーが
-    /// ジャンプリストから削除しても照合できず、同じ項目を `AppendCategory` へ再投入して
-    /// カテゴリ全体の更新が失敗していた。
+    /// The matching of removed items ([`retain_not_removed`]) rides on this read-back. In the days
+    /// when it truncated at the fixed-length buffer of `GetArguments` (2,048), even if the user
+    /// removed an item with arguments beyond that from the jump list it could not be matched, the
+    /// same item was re-submitted to `AppendCategory`, and the update of the whole category
+    /// failed.
     ///
-    /// `IShellLinkW::SetArguments` は文書上 `INFOTIPSIZE`（1,024）が上限とされているが、
-    /// **実際には強制されない**（実測: 8,000 文字まで成功し、全長を読み戻せる）。したがって
-    /// 登録側で切る前提には立てず、読み側に上限を置かないことが要件になる。
+    /// `IShellLinkW::SetArguments` is documented to have an upper limit of `INFOTIPSIZE` (1,024),
+    /// but **in practice it is not enforced** (measured: it succeeds up to 8,000 characters and the
+    /// full length can be read back). So we do not stand on the premise that the registering side
+    /// truncates, and putting no limit on the reading side is the requirement.
     #[test]
     fn reads_back_arguments_longer_than_a_fixed_buffer() {
         let _com = ComScope::new();
-        // かつてのバッファ長（2,048）を明確に超える長さ。
+        // A length that clearly exceeds the former buffer length (2,048).
         let argument = format!(r"C:\{}", "a".repeat(3000));
         let item = JumpListItem {
             title: "長いパス".to_string(),
@@ -340,17 +355,18 @@ mod tests {
             argument: argument.clone(),
         };
         let link = unsafe { make_shell_link(Path::new(r"C:\Windows\explorer.exe"), &item) }
-            .expect("ショートカットを作れるべき");
-        let raw = unsafe { link_arguments(&link) }.expect("引数を読み戻せるべき");
+            .expect("the shortcut should be creatable");
+        let raw = unsafe { link_arguments(&link) }.expect("arguments should be readable back");
         assert_eq!(
             unquote_argument(&raw),
             argument,
-            "登録した引数がそのまま戻るべき（切り詰められてはいけない）"
+            "the registered arguments should come back as they are (must not be truncated)"
         );
     }
 
-    /// 通常長の引数も同じ経路で往復する（`PKEY_Link_Arguments` が空を返さないことの確認）。
-    /// ここが空になると削除済み項目を一切除外できず、`AppendCategory` が失敗しうる。
+    /// Ordinary-length arguments also round-trip by the same route (a check that
+    /// `PKEY_Link_Arguments` does not return empty). If this becomes empty, removed items cannot be
+    /// excluded at all, and `AppendCategory` can fail.
     #[test]
     fn reads_back_ordinary_arguments() {
         let _com = ComScope::new();
@@ -361,33 +377,35 @@ mod tests {
                 argument: argument.to_string(),
             };
             let link = unsafe { make_shell_link(Path::new(r"C:\Windows\explorer.exe"), &item) }
-                .expect("ショートカットを作れるべき");
-            let raw = unsafe { link_arguments(&link) }.expect("引数を読み戻せるべき");
+                .expect("the shortcut should be creatable");
+            let raw = unsafe { link_arguments(&link) }.expect("arguments should be readable back");
             assert_eq!(unquote_argument(&raw), argument, "{argument}");
         }
     }
 
-    /// 空白を含むパスが 1 引数として渡る。
+    /// A path containing whitespace is passed as one argument.
     #[test]
     fn quotes_paths_with_spaces() {
         assert_eq!(quote_argument(r"C:\My Documents"), "\"C:\\My Documents\"");
     }
 
-    /// **`\` で終わるパスは末尾の `\` を 2 倍にする**。素直に囲むと `"C:\"` となり、
-    /// `CommandLineToArgvW` が閉じ引用符をエスケープされたものと解釈して引数が壊れる。
+    /// **A path that ends with `\` has its trailing `\` doubled.** Enclosing it plainly gives
+    /// `"C:\"`, and `CommandLineToArgvW` interprets the closing quote as escaped and breaks the
+    /// argument.
     #[test]
     fn doubles_trailing_backslashes_before_the_closing_quote() {
         assert_eq!(quote_argument(r"C:\"), r#""C:\\""#);
         assert_eq!(quote_argument(r"\\server\share\"), r#""\\server\share\\""#);
     }
 
-    /// 途中の `\` は触らない（`C:\a\b` の区切りを 2 倍にしてはいけない）。
+    /// A `\` in the middle is left alone (the separators of `C:\a\b` must not be doubled).
     #[test]
     fn keeps_interior_backslashes_as_is() {
         assert_eq!(quote_argument(r"C:\a\b"), r#""C:\a\b""#);
     }
 
-    /// クォートは往復する。消された項目の照合は元のパスに戻してから行うため。
+    /// Quoting round-trips. This is because the matching of removed items is done after returning
+    /// to the original path.
     #[test]
     fn quoting_round_trips() {
         for path in [
@@ -401,20 +419,21 @@ mod tests {
         }
     }
 
-    /// クォートされていない文字列はそのまま返す（他アプリ由来・旧版が登録した項目に備える）。
+    /// A string that is not quoted is returned as it is (to prepare for items that came from other
+    /// applications or were registered by an older version).
     #[test]
     fn unquoting_passes_through_unquoted_input() {
         assert_eq!(unquote_argument(r"C:\a"), r"C:\a");
         assert_eq!(unquote_argument(""), "");
     }
 
-    /// ツールチップは上限で切り、それ以下はそのまま。
+    /// The tooltip is cut at the limit, and anything at or below it is left as it is.
     #[test]
     fn truncates_only_overlong_descriptions() {
         let short = "C:\\a";
         assert_eq!(truncate_description(short), short);
 
-        // マルチバイト文字でも文字数で切る（バイト境界で割らない）。
+        // Even multibyte characters are cut by character count (not split at a byte boundary).
         let long: String = "あ".repeat(MAX_DESCRIPTION_CHARS + 10);
         assert_eq!(
             truncate_description(&long).chars().count(),

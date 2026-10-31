@@ -1,39 +1,46 @@
-//! ローカルフォルダーの非再帰ファイル監視（Issue #536 / 改善候補テーマ2 T2-1〜T2-3）。
+//! Non-recursive file watching of a local folder (Issue #536 / improvement candidate theme 2,
+//! T2-1 to T2-3).
 //!
-//! 1 フォルダーにつき専用スレッドで overlapped [`ReadDirectoryChangesW`] を回し、外部
-//! （Explorer・他プロセス）での変更を検知したら呼び出し側が渡した `on_change` クロージャを
-//! 呼ぶ。UI へどう通知するか（`AppMessage` の構築と post）は presentation 側の責務で、
-//! ここは `WM_APP` を知らない (#685)。`events = None` の場合は変更内容を解析せず「変化が
-//! あった」ことだけを伝える（バッファ溢れ = `ReadDirectoryChangesW` が 0 バイトで返る場合も
-//! 同じく 1 回の通知に集約される）。その通知を受けて何をするかは呼び出し側次第で、現在の
-//! 唯一の利用先は表示フォルダー自身の削除/リネームを検知するための親ディレクトリ監視
-//! (#552)。受信側はこれを存在確認のきっかけとして使う。
+//! One dedicated thread per folder runs an overlapped [`ReadDirectoryChangesW`], and when it
+//! detects a change made outside (Explorer, other processes) it calls the `on_change` closure the
+//! caller passed. How the UI is notified (building and posting an `AppMessage`) is the
+//! presentation side's responsibility; this module does not know `WM_APP` (#685). With
+//! `events = None` it does not parse the content of the change and conveys only that "something
+//! changed" (a buffer overflow = `ReadDirectoryChangesW` returning 0 bytes is likewise
+//! aggregated into one notification). What to do on receiving that notification is up to the
+//! caller; its only current user is the parent-directory watch that detects the deletion /
+//! rename of the displayed folder itself (#552). The receiving side uses it as a trigger for an
+//! existence check.
 //!
-//! 監視対象は実体のあるローカルディレクトリ（[`VirtualPath::Physical`]）のみ。監視ハンドルの
-//! オープン（`CreateFileW`）はワーカースレッド側で行う (#1214)。ネットワークドライブでは
-//! オープンが数十秒返らないことがあり、呼び出しスレッド（UI）で開くとナビゲーション・
-//! タブ切替・ツリー展開の直後に UI が固まるため。したがって [`DirectoryWatcher::new`] の復帰は
-//! 「監視の立ち上げを開始した」ことしか意味せず、オープン失敗（実体のないパス等）は
-//! [`DirectoryWatch::wait_until_armed`] が `false` を返すこと（とイベントが届かないこと）として
-//! 現れ、ワーカーが停止要求を待ちながらオープンをリトライして一時的な失敗（ネットワーク断等）
-//! から自力で回復する。停止は [`Drop`] で停止イベントを発火し、ワーカースレッド側で `CancelIoEx` →
-//! ハンドル解放 → スレッド終了まで確実に行う（ハンドルリーク無し）。`Drop` 自体はワーカーを
-//! 待たない（ワーカーがオープンでブロック中でも UI を巻き込まない）。
+//! The only target is a local directory that has a real entity ([`VirtualPath::Physical`]). The
+//! opening of the watch handle (`CreateFileW`) is done on the worker thread (#1214). On a network
+//! drive the open can take tens of seconds to return, and opening on the calling thread (UI) would
+//! freeze the UI right after navigation, tab switching or tree expansion. Therefore the return of
+//! [`DirectoryWatcher::new`] only means "the arming of the watch has been started", and an open
+//! failure (a path with no real entity, etc.) shows up as [`DirectoryWatch::wait_until_armed`]
+//! returning `false` (and no events arriving); the worker retries the open while waiting for the
+//! stop request, and recovers by itself from a transient failure (a network outage, etc.). To stop,
+//! [`Drop`] fires the stop event, and the worker thread reliably carries out `CancelIoEx` →
+//! releasing the handle → ending the thread (no handle leak). `Drop` itself does not wait for the
+//! worker (so the UI is not dragged in even if the worker is blocked in the open).
 //!
-//! # 変更内容の収集（Issue #548 / #549）
+//! # Collecting what changed (Issue #548 / #549)
 //!
-//! 「どのエントリがどう変わったか」を知る必要がある呼び出し側（リスト差分更新 #548・ツリー
-//! 差分更新 #549）は、`events`（`Arc<Mutex<Vec<FsEvent>>>`）を渡す。するとワーカースレッドが
-//! `FILE_NOTIFY_INFORMATION` を解析し、監視ルート直下の基底名を運ぶ正規化済み [`FsEvent`]
-//! （rename ペアリング込み）を列へ蓄積する。受信側は通知を受けたら列をドレインし、種別ごとに
-//! 差分適用する。バッファ溢れ時は `Overflow` を入れ、受信側にフル再列挙を促す。`events = None`
-//! （現在は親ディレクトリ監視 #552 のみ）のときは解析せず「変化あり」だけを通知する。既定は
-//! `bWatchSubtree=FALSE` の非再帰監視で、ツリーは展開中ノードごとに浅い監視を張ることで
-//! 再帰監視のコストを避ける。[`DirectoryWatcher::new`] の `subtree` 引数で `bWatchSubtree=TRUE`
-//! の再帰監視も張れる（#2250 M1。検索結果ビューの追従などサブツリー全体の変更を要る呼び出し
-//! 元向け）。再帰監視では受信バッファを 64 KiB へ拡げる（ネットワーク共有越しの
-//! `ReadDirectoryChangesW` はそれを超えるバッファ長だと `ERROR_INVALID_PARAMETER` になるため、
-//! その上限に合わせる）。非再帰は従来どおり 4 KiB のまま。
+//! A caller that needs to know "which entry changed how" (the differential update of the list
+//! #548, the differential update of the tree #549) passes `events`
+//! (`Arc<Mutex<Vec<FsEvent>>>`). The worker thread then parses `FILE_NOTIFY_INFORMATION` and
+//! accumulates normalized [`FsEvent`]s (including rename pairing) carrying the base names directly
+//! under the watch root into the queue. On receiving a notification, the receiving side drains
+//! the queue and applies the differences by kind. On a buffer overflow it puts in `Overflow`,
+//! prompting the receiving side to do a full re-enumeration. With `events = None` (currently only
+//! the parent-directory watch #552) it does not parse and notifies only "changed". The default is
+//! a non-recursive watch with `bWatchSubtree=FALSE`, and the tree avoids the cost of a recursive
+//! watch by placing a shallow watch on each expanded node. The `subtree` argument of
+//! [`DirectoryWatcher::new`] can also place a recursive watch with `bWatchSubtree=TRUE` (#2250 M1;
+//! for callers that need changes of the whole subtree, such as following a search results view).
+//! A recursive watch enlarges the receive buffer to 64 KiB (matching the limit, because
+//! `ReadDirectoryChangesW` over a network share gives `ERROR_INVALID_PARAMETER` for a buffer
+//! longer than that). Non-recursive stays at 4 KiB as before.
 //!
 //! [`VirtualPath::Physical`]: crate::domain::virtual_path::VirtualPath::Physical
 
@@ -57,29 +64,34 @@ use windows::Win32::System::Threading::{
 };
 use windows::core::PCWSTR;
 
-/// 変更検知後、追加の変更をまとめるデバウンス窓。窓内に変更が続けば延長し、落ち着いてから
-/// 1 回だけ通知する。大量変更（一括コピー/削除）や overflow を 1 回のフル再列挙に収束させる。
-/// デバウンスはこのワーカースレッド側のみに集約する。
+/// The debounce window that gathers additional changes after a change is detected. If changes
+/// continue within the window it is extended, and one notification is sent only after things
+/// settle. It converges a large number of changes (bulk copy / delete) and overflow into one full
+/// re-enumeration. Debouncing is concentrated only on this worker thread side.
 ///
-/// 窓の長さは呼び出し側が [`DirectoryWatcher::new`] へ渡す（#1375。既定とクランプは
-/// application 層の `WatchTuning` が持つ）。ワーカーは受け取った値をそのまま使い、設定を知らない。
-/// `WaitForMultipleObjects` のタイムアウトはミリ秒なので、飽和変換で `u32` へ落とす。
+/// The length of the window is passed by the caller to [`DirectoryWatcher::new`] (#1375; the
+/// default and the clamp are held by `WatchTuning` in the application layer). The worker uses the
+/// received value as it is and does not know the settings. The timeout of
+/// `WaitForMultipleObjects` is in milliseconds, so it is lowered to `u32` by a saturating
+/// conversion.
 fn debounce_timeout_ms(debounce: Duration) -> u32 {
     debounce.as_millis().min(u128::from(u32::MAX - 1)) as u32
 }
 
-/// 監視ハンドルのオープンに失敗したときのリトライ間隔（ミリ秒, #1214）。
+/// The retry interval (milliseconds, #1214) when opening the watch handle fails.
 ///
-/// オープンの非同期化で、失敗は呼び出し側からは観測できない（`new()` は `Ok` を返す）うえ、
-/// 呼び出し側の「同一パスなら張り替えない」ガードにより refresh でも再試行されない。同期
-/// オープン時代の `Err` → 監視なしフォールバック → refresh のたび再試行、という回復経路の
-/// 代わりに、ワーカー自身が停止要求を待ちながらリトライして回復を担う（PR#1218 レビュー P2）。
-/// 一時的なネットワーク断・アクセス不可からの復帰がこの間隔で拾われる。恒久的に開けない
-/// パスでもリトライは続くが、監視の寿命は呼び出し側が管理しており、ナビゲーション離脱・
-/// 折りたたみ・ペイン削除で `Drop` されて止まる。
+/// With the open made asynchronous, a failure cannot be observed from the caller (`new()` returns
+/// `Ok`), and because of the caller's "do not re-attach for the same path" guard it is not retried
+/// by a refresh either. In place of the recovery route of the synchronous-open era — `Err` →
+/// fallback to no watch → retry on every refresh — the worker itself takes on recovery by retrying
+/// while waiting for the stop request (PR#1218 review P2). A return from a transient network
+/// outage or inaccessibility is picked up at this interval. For a path that can never be opened
+/// the retry continues too, but the lifetime of the watch is managed by the caller, and it is
+/// stopped by being `Drop`ped on leaving the navigation, collapsing, or deleting the pane.
 const REOPEN_RETRY_MS: u32 = 2000;
 
-/// 監視する通知種別。作成/削除/リネーム（FILE_NAME・DIR_NAME）、サイズ・更新日時・属性。
+/// The notification kinds to watch. Create / delete / rename (FILE_NAME, DIR_NAME), size,
+/// modification time and attributes.
 const NOTIFY_FILTER: windows::Win32::Storage::FileSystem::FILE_NOTIFY_CHANGE =
     windows::Win32::Storage::FileSystem::FILE_NOTIFY_CHANGE(
         FILE_NOTIFY_CHANGE_FILE_NAME.0
@@ -89,13 +101,15 @@ const NOTIFY_FILTER: windows::Win32::Storage::FileSystem::FILE_NOTIFY_CHANGE =
             | FILE_NOTIFY_CHANGE_ATTRIBUTES.0,
     );
 
-/// arming（ワーカーによる `ReadDirectoryChangesW` 初回発行）の結果を待ち合わせる状態 (#1155)。
-/// `None` = 未確定、`Some(true)` = 発行成功（以後の変更は検知対象）、`Some(false)` = 発行できず
-/// 監視が立ち上がらなかった。待ち側がタイムアウト満了まで固まらないよう、失敗も必ず publish する。
+/// The state that rendezvouses on the result of arming (the worker's first issue of
+/// `ReadDirectoryChangesW`) (#1155). `None` = undecided, `Some(true)` = issued successfully
+/// (later changes are subject to detection), `Some(false)` = could not issue, so the watch did not
+/// start. So that the waiting side is not stuck until the timeout expires, a failure is always
+/// published too.
 type ArmState = Arc<(Mutex<Option<bool>>, Condvar)>;
 
-/// arming の結果を一度だけ確定させ、待ち側を起こす。再発行（2 回目以降のループ）では既に確定済み
-/// なので何もしない。
+/// Settles the arming result only once and wakes the waiting side. On a re-issue (the second and
+/// later iterations of the loop) it is already settled, so nothing is done.
 fn publish_arm_result(armed: &ArmState, ok: bool) {
     let (lock, cv) = &**armed;
     if let Ok(mut state) = lock.lock()
@@ -106,36 +120,45 @@ fn publish_arm_result(armed: &ArmState, ok: bool) {
     }
 }
 
-/// 1 フォルダーの監視スレッドを保持するハンドル（既定は非再帰、`subtree=true` で再帰）。`Drop` で確実に停止する。
+/// The handle that holds the watch thread of one folder (non-recursive by default, recursive with
+/// `subtree=true`). It is reliably stopped by `Drop`.
 ///
-/// `Send` / `Sync` は**自動導出**に任せる（#2044）。`stop_event` を `HANDLE` でなく `isize` で
-/// 持つのはそのためで、`SetEvent` はスレッド安全、スレッドはハンドルの所有権を受け取って内部で
-/// 完結して解放する。`unsafe impl` を書かないことで、`Send` でないフィールドを足したときに
-/// `DirectoryWatch: Send` の impl 地点で診断が出る。
+/// `Send` / `Sync` are left to **automatic derivation** (#2044). That is why `stop_event` is held
+/// as an `isize` rather than a `HANDLE`: `SetEvent` is thread-safe, and the thread takes
+/// ownership of the handle and releases it, self-contained inside. By not writing an
+/// `unsafe impl`, adding a field that is not `Send` produces a diagnostic at the impl site of
+/// `DirectoryWatch: Send`.
 pub struct DirectoryWatcher {
-    /// ワーカースレッドへ停止を伝える手動リセットイベント（生ハンドルを `isize` で保持）。
+    /// The manual-reset event that tells the worker thread to stop (the raw handle is held as an
+    /// `isize`).
     stop_event: isize,
     thread: Option<JoinHandle<()>>,
-    /// ワーカーが監視要求を発行し終えたか（[`DirectoryWatch::wait_until_armed`] の観測点, #1155）。
+    /// Whether the worker has finished issuing the watch request (the observation point of
+    /// [`DirectoryWatch::wait_until_armed`], #1155).
     armed: ArmState,
 }
 
-// 稼働ハンドルとしてケイパビリティ抽象へ接続する（#693）。停止処理は `Drop` が担う。
+// Connected to the capability abstraction as a running handle (#693). `Drop` takes care of
+// stopping.
 impl DirectoryWatch for DirectoryWatcher {
-    /// ワーカースレッドが終わっていなければ生きている（#2250）。監視中のフォルダーが消えると
-    /// ワーカーはループを抜けて終わる（#572）。オープンのリトライ中（#1214）は生きている扱い。
+    /// The worker thread is alive unless it has finished (#2250). When the watched folder
+    /// disappears, the worker leaves the loop and ends (#572). While retrying the open (#1214) it
+    /// is treated as alive.
     fn is_alive(&self) -> bool {
         self.thread.as_ref().is_some_and(|t| !t.is_finished())
     }
 
-    /// ワーカースレッドが `ReadDirectoryChangesW` を発行し終える（= arming 完了）まで待つ (#1155)。
+    /// Waits until the worker thread finishes issuing `ReadDirectoryChangesW` (= arming is
+    /// complete) (#1155).
     ///
-    /// `new()` はスレッドを起こした時点で復帰するため、復帰直後に起こした変更は発行前に落ちて
-    /// 取りこぼされる。この窓を閉じたい呼び出し側はここで待ってから変更を起こす。発行に失敗して
-    /// 監視が立ち上がらなかった場合はタイムアウトを待たずに `false` を返す。
+    /// `new()` returns at the point the thread is started, so a change made right after the
+    /// return falls before the issue and is missed. A caller that wants to close this window
+    /// waits here before making the change. If the issue failed and the watch did not start, it
+    /// returns `false` without waiting for the timeout.
     fn wait_until_armed(&self, timeout: Duration) -> bool {
         let (lock, cv) = &*self.armed;
-        // 締切は Instant の加算（オーバーフローで panic する）ではなく経過時間で持つ。
+        // The deadline is held as elapsed time, not as an addition to an Instant (which panics on
+        // overflow).
         let start = Instant::now();
         let Ok(mut state) = lock.lock() else {
             return false;
@@ -157,23 +180,27 @@ impl DirectoryWatch for DirectoryWatcher {
 }
 
 impl DirectoryWatcher {
-    /// `path` フォルダーの監視を開始する（`subtree=true` で `bWatchSubtree` 相当の再帰監視）。変更検知時（デバウンス満了時）に `on_change`
-    /// コールバックを呼ぶ。`on_change` は presentation 側で `AppMessage` を構築して UI スレッドへ
-    /// post するクロージャを渡す想定（infra は WM_APP を知らない）。
+    /// Starts watching the `path` folder (with `subtree=true`, a recursive watch equivalent to
+    /// `bWatchSubtree`). On detecting a change (when the debounce expires) it calls the `on_change`
+    /// callback. `on_change` is expected to be a closure that builds an `AppMessage` on the
+    /// presentation side and posts it to the UI thread (infra does not know WM_APP).
     ///
-    /// - `events`: `Some` のとき、変更を [`FsEvent`] へ正規化（rename ペアリング込み）して列へ
-    ///   蓄積する（リスト差分更新 #548・ツリー差分更新 #549）。`None` では解析せず通知のみで、
-    ///   通知後の処理は呼び出し側次第（現在の唯一の利用先は親ディレクトリ監視 #552 で、受信側は
-    ///   表示フォルダー自身の存在確認のきっかけに使う）。
+    /// - `events`: when `Some`, changes are normalized to [`FsEvent`] (including rename pairing)
+    ///   and accumulated in the queue (list differential update #548, tree differential update
+    ///   #549). With `None` it does not parse and only notifies, and what happens after the
+    ///   notification is up to the caller (the only current user is the parent-directory watch
+    ///   #552, where the receiving side uses it as a trigger to check the existence of the
+    ///   displayed folder itself).
     ///
-    /// **呼び出しスレッドではファイルシステムに触らない (#1214)。** 監視ハンドルのオープン
-    /// （`CreateFileW`）はワーカースレッド側で行う。ネットワークドライブではオープンが数十秒
-    /// 返らないことがあり、UI スレッド（唯一の呼び出し元）で開くとユーザー操作の直後に固まる。
-    /// このため復帰は「立ち上げ開始」しか意味せず、ハンドルを開けない（実体のないパス・
-    /// アクセス不可）場合も `Ok` を返す。オープン失敗は [`DirectoryWatch::wait_until_armed`] が
-    /// `false` を返すこと（とイベントが届かないこと）として現れ、ワーカーが
-    /// [`REOPEN_RETRY_MS`] 間隔のリトライで回復を試み続ける。`Err` はスレッド/イベント生成の
-    /// 失敗（資源枯渇）のみ。
+    /// **The calling thread does not touch the file system (#1214).** The opening of the watch
+    /// handle (`CreateFileW`) is done on the worker thread. On a network drive the open can take
+    /// tens of seconds to return, and opening on the UI thread (the only caller) freezes it right
+    /// after a user operation. For this reason the return only means "arming has been started",
+    /// and it returns `Ok` even when the handle cannot be opened (a path with no real entity,
+    /// inaccessible). An open failure shows up as [`DirectoryWatch::wait_until_armed`] returning
+    /// `false` (and no events arriving), and the worker keeps trying to recover by retrying at the
+    /// [`REOPEN_RETRY_MS`] interval. `Err` is only for a failure to create the thread / event
+    /// (resource exhaustion).
     pub fn new(
         path: &Path,
         on_change: Box<dyn Fn() + Send + 'static>,
@@ -181,14 +208,16 @@ impl DirectoryWatcher {
         debounce: Duration,
         subtree: bool,
     ) -> windows::core::Result<Self> {
-        // 監視ハンドルは `CreateFileW`（kernel32）で開くので `\\?\` を付ける。付けないと
-        // `MAX_PATH` 超のフォルダーだけ**開けず、リトライし続けて永久に監視が立たない**（#1327）。
-        // 相手は表示中の実在フォルダーなので `existing_item_wide` を通す——既定の変換だと
-        // 異常名のフォルダーで**隣のフォルダーを監視する**（#1719）。
+        // The watch handle is opened with `CreateFileW` (kernel32), so `\\?\` is attached. Without
+        // it only a folder beyond `MAX_PATH` **cannot be opened, keeps retrying, and the watch
+        // never starts** (#1327). The target is an existing folder being displayed, so it goes
+        // through `existing_item_wide` — with the default conversion a folder with an abnormal name
+        // would **watch the neighboring folder** (#1719).
         let wide = crate::infrastructure::win32_path::existing_item_wide(path);
         let path_for_log = path.to_path_buf();
 
-        // 停止用の手動リセットイベント。Drop から SetEvent し、スレッドが待機を抜ける。
+        // The manual-reset event for stopping. Drop calls SetEvent on it, and the thread leaves its
+        // wait.
         let stop_event = unsafe { CreateEventW(None, true, false, PCWSTR::null())? };
         let stop_raw = stop_event.0 as isize;
 
@@ -233,7 +262,8 @@ impl DirectoryWatcher {
 
 impl Drop for DirectoryWatcher {
     fn drop(&mut self) {
-        // 停止イベントを発火 → スレッドが CancelIoEx で保留 IO を中断しハンドルを解放して終了。
+        // Fire the stop event → the thread aborts the pending IO with CancelIoEx, releases the
+        // handle and ends.
         unsafe {
             let _ = SetEvent(HANDLE(self.stop_event as *mut _));
         }
@@ -244,12 +274,14 @@ impl Drop for DirectoryWatcher {
             }
             return;
         };
-        // join はここ（呼び出しスレッド = UI）では待たず、回収専用スレッドに任せる (#1214)。
-        // ワーカーが `CreateFileW` でブロック中（ネットワークドライブで数十秒）に張り替えで
-        // Drop されると、同期 join では UI 停止が「装着」から「旧監視の停止」へ移るだけになる。
-        // 停止イベントはワーカー終了を見届けてから閉じる。ワーカー自身に閉じさせると、自然終了
-        // （監視対象の削除等）で閉じた後の Drop が再利用済みハンドル値へ SetEvent する競合があり、
-        // join 済みを確認できるこの回収スレッドが唯一安全に閉じられる。
+        // The join is not awaited here (the calling thread = UI) but left to a dedicated reaper
+        // thread (#1214). If the worker is blocked in `CreateFileW` (tens of seconds on a network
+        // drive) when a re-attach `Drop`s it, a synchronous join merely moves the UI stall from
+        // "attaching" to "stopping the old watch". The stop event is closed after the worker's end
+        // has been seen. If the worker itself closed it, there would be a race in which, after a
+        // natural end (deletion of the watched target, etc.) closed it, a later Drop would call
+        // SetEvent on a reused handle value; only this reaper thread, which can confirm the join
+        // is done, can close it safely.
         let reaper = std::thread::Builder::new()
             .name("nf-dir-watch-reaper".to_string())
             .spawn(move || {
@@ -258,25 +290,30 @@ impl Drop for DirectoryWatcher {
                     let _ = CloseHandle(HANDLE(stop_raw as *mut _));
                 }
             });
-        // 回収スレッドを作れない（資源枯渇）場合、ワーカーは停止イベント発火済みなので自力で
-        // ディレクトリ/IO ハンドルを解放して終わる。停止イベント 1 個のリークだけ許容して進む
-        // （ここで同期 join に倒すと上記の UI 停止が戻ってしまう）。
+        // If the reaper thread cannot be created (resource exhaustion), the worker has already had
+        // the stop event fired, so it releases the directory / IO handles by itself and ends. We
+        // proceed accepting only the leak of one stop event (falling to a synchronous join here
+        // would bring back the UI stall above).
         if let Err(e) = reaper {
             log::warn!("Failed to spawn watcher reaper thread (stop event leaked): {e}");
         }
     }
 }
 
-/// ワーカーへ渡し切る監視の設定（#1375 のデバウンス窓・#2250 の再帰指定）。
+/// The watch settings handed over in full to the worker (the debounce window of #1375, the
+/// recursion setting of #2250).
 #[derive(Clone, Copy)]
 struct LoopSettings {
-    /// デバウンス窓（ミリ秒、[`debounce_timeout_ms`] で飽和変換済み）。
+    /// The debounce window (milliseconds, already converted by saturation in
+    /// [`debounce_timeout_ms`]).
     debounce_ms: u32,
-    /// `bWatchSubtree`（再帰監視）か。受信バッファ長もこれで決まる。
+    /// Whether it is `bWatchSubtree` (a recursive watch). The receive buffer length is also decided
+    /// by this.
     subtree: bool,
 }
 
-/// ワーカースレッド本体。監視ハンドルを自分で開いて所有し、終了時に IO イベントと共に解放する。
+/// The worker thread body. It opens and owns the watch handle itself, and releases it together
+/// with the IO event at the end.
 fn watch_loop(
     wide: Vec<u16>,
     path: std::path::PathBuf,
@@ -292,15 +329,17 @@ fn watch_loop(
     } = settings;
     let stop_event = HANDLE(stop_raw as *mut _);
 
-    // ディレクトリハンドルは overlapped + BACKUP_SEMANTICS（ディレクトリを開くのに必須）。
-    // 監視中に他プロセスが読み書き・削除できるよう共有モードを広く取る。呼び出しスレッド
-    // （UI）ではなくここで開く (#1214): ネットワークドライブではオープンが数十秒返らない
-    // ことがある。
+    // The directory handle is overlapped + BACKUP_SEMANTICS (required to open a directory). The
+    // share mode is taken wide so that other processes can read, write and delete during the
+    // watch. It is opened here, not on the calling thread (UI) (#1214): on a network drive the
+    // open can take tens of seconds to return.
     //
-    // 開けない間は停止要求を待ちながらリトライし続ける（PR#1218 レビュー P2）。失敗は呼び出し
-    // 側から観測できず再装着もされないため、一時的なネットワーク断などからの回復はここが担う。
-    // 初回試行の失敗は arming 失敗として確定させる（#1155 の観測点は「初回の立ち上げの成否」を
-    // 保ち、確定後に回復してもここでは覆さない。回復はイベントが届き始めることとして現れる）。
+    // While it cannot be opened, it keeps retrying while waiting for the stop request (PR#1218
+    // review P2). A failure cannot be observed from the caller and no re-attach happens, so
+    // recovery from a transient network outage and the like is handled here. A failure of the
+    // first attempt is settled as an arming failure (the observation point of #1155 keeps "whether
+    // the first arming succeeded", and is not overturned here even if recovery follows after it is
+    // settled. Recovery shows up as events beginning to arrive).
     let mut first_attempt = true;
     let dir = loop {
         match unsafe {
@@ -321,7 +360,8 @@ fn watch_loop(
                     publish_arm_result(&armed, false);
                     first_attempt = false;
                 }
-                // 停止イベントを待ちながら間隔をあける。Drop 中でも即座に抜けられる。
+                // Wait out the interval while waiting for the stop event. It can leave at once even
+                // during a Drop.
                 if unsafe { WaitForSingleObject(stop_event, REOPEN_RETRY_MS) } == WAIT_OBJECT_0 {
                     return;
                 }
@@ -329,10 +369,11 @@ fn watch_loop(
         }
     };
 
-    // オープンの完了と停止要求（Drop）は競合し得る。`CreateFileW` のブロック中やリトライ待ちの
-    // タイムアウト直後に停止が要求されていたら、監視 I/O を発行せずここで畳む。これは削減で
-    // あって保証ではない（この確認の直後に要求が来れば、発行済み I/O は従来どおり下のループの
-    // 停止観測 → `CancelIoEx` が畳む）。
+    // The completion of the open and the stop request (Drop) can race. If a stop was requested
+    // while `CreateFileW` was blocked or right after the timeout of the retry wait, wind down here
+    // without issuing the watch I/O. This is a reduction, not a guarantee (if the request comes
+    // right after this check, the I/O already issued is wound down as before by the stop
+    // observation → `CancelIoEx` in the loop below).
     if unsafe { WaitForSingleObject(stop_event, 0) } == WAIT_OBJECT_0 {
         publish_arm_result(&armed, false);
         unsafe {
@@ -341,11 +382,13 @@ fn watch_loop(
         return;
     }
 
-    // overlapped 完了用の自動リセットイベント。WaitForMultipleObjects 後に自動でリセットされる。
+    // The auto-reset event for overlapped completion. It is reset automatically after
+    // WaitForMultipleObjects.
     let io_event = match unsafe { CreateEventW(None, false, false, PCWSTR::null()) } {
         Ok(h) => h,
         Err(_) => {
-            // 監視は立ち上がらない。待ち側をタイムアウト満了まで待たせないよう失敗を確定させる。
+            // The watch does not start. Settle the failure so the waiting side is not made to wait
+            // until the timeout expires.
             publish_arm_result(&armed, false);
             unsafe {
                 let _ = CloseHandle(dir);
@@ -354,28 +397,30 @@ fn watch_loop(
         }
     };
 
-    // FILE_NOTIFY_INFORMATION は DWORD 境界に整列する必要があるため u32 バッファで確保する。
-    // 非再帰は 4 KiB。再帰監視（subtree=true）はサブツリー全体の変更を拾うため取りこぼし
-    // （Overflow → フル再列挙）を避けたく 64 KiB へ拡げる。ネットワーク共有越しの
-    // `ReadDirectoryChangesW` は 64 KiB を超えるバッファ長だと `ERROR_INVALID_PARAMETER` になる
-    // ため、その上限を超えない。
+    // FILE_NOTIFY_INFORMATION must be aligned to a DWORD boundary, so it is allocated as a u32
+    // buffer. Non-recursive is 4 KiB. A recursive watch (subtree=true) picks up changes of the
+    // whole subtree, so to avoid misses (Overflow → full re-enumeration) it is enlarged to 64 KiB.
+    // `ReadDirectoryChangesW` over a network share gives `ERROR_INVALID_PARAMETER` for a buffer
+    // length beyond 64 KiB, so that limit is not exceeded.
     let buf_words = if subtree { 16 * 1024 } else { 1024 };
     let mut buf = vec![0u32; buf_words];
     let buf_len = (buf.len() * std::mem::size_of::<u32>()) as u32;
 
-    // 保留中の overlapped IO はカーネルが完了まで参照するため、ループ外で保持する。
+    // The pending overlapped IO is referenced by the kernel until it completes, so it is kept
+    // outside the loop.
     let mut overlapped = OVERLAPPED {
         hEvent: io_event,
         ..Default::default()
     };
     let handles = [io_event, stop_event];
-    // `io_pending`: ReadDirectoryChangesW が発行済みで完了待ち。
-    // `pending_change`: 未通知の変更を保留中（デバウンス窓を計測中）。
+    // `io_pending`: ReadDirectoryChangesW has been issued and is awaiting completion.
+    // `pending_change`: an unnotified change is pending (the debounce window is being measured).
     let mut io_pending = false;
     let mut pending_change = false;
-    // リスト差分（events=Some）の rename ペアリング用。`RENAMED_OLD_NAME` を保持し、続く
-    // `RENAMED_NEW_NAME`（同一バッファ or 次バッファ）と合成する。窓跨ぎで NEW が来ないまま
-    // デバウンス満了したら削除として確定する (#548)。
+    // For rename pairing of the list differential (events=Some). It holds `RENAMED_OLD_NAME` and
+    // combines it with the following `RENAMED_NEW_NAME` (in the same buffer or the next one). If
+    // the debounce expires without NEW arriving across the window, it is settled as a deletion
+    // (#548).
     let mut pending_old: Option<String> = None;
 
     loop {
@@ -401,13 +446,15 @@ fn watch_loop(
                 break;
             }
             io_pending = true;
-            // ここまで来れば監視要求はカーネルに積まれた = arming 完了。以後に起こった変更は
-            // 検知対象になるので、待っている呼び出し側 (#1155) を解放する。
+            // Having got this far, the watch request has been queued in the kernel = arming is
+            // complete. Changes that happen from now on are subject to detection, so release the
+            // waiting caller (#1155).
             publish_arm_result(&armed, true);
         }
 
-        // 変更保留中はデバウンス窓で待ち、追加変更が来なければ TIMEOUT で確定通知する。
-        // 保留が無ければ次の変更まで無限待機する。
+        // While a change is pending, wait for the debounce window, and if no further change comes,
+        // settle the notification on TIMEOUT. With nothing pending, wait indefinitely until the
+        // next change.
         let timeout = if pending_change {
             debounce_ms
         } else {
@@ -416,22 +463,25 @@ fn watch_loop(
         let wait = unsafe { WaitForMultipleObjects(&handles, false, timeout) };
 
         if wait == WAIT_OBJECT_0 {
-            // 変更通知。ここでは通知せず保留にし、デバウンス窓が満了したらまとめて 1 回通知する。
+            // A change notification. It is not notified here but held pending, and notified all at
+            // once, once, when the debounce window expires.
             let mut bytes = 0u32;
             let io_ok = unsafe { GetOverlappedResult(dir, &overlapped, &mut bytes, false) };
-            // 監視対象ディレクトリ自身が削除/リネームされ I/O が異常終了した場合、
-            // `GetOverlappedResult` はエラーを返す。ここで再発行すると、削除済みハンドルへの
-            // `ReadDirectoryChangesW` が即時エラー完了 → io_event が常時シグナル → 最小 index の
-            // io_event を `WaitForMultipleObjects` が毎回返し stop_event が飢餓 → `FsEvent::Overflow`
-            // を無限に蓄積するタイトループに陥る（Drop の `join()` も永久ブロック、Issue #572）。
-            // 自身の削除/リネームは親ディレクトリ監視 (#552) と存在確認タイマーが検知するため、
-            // この監視はここで終了してよい。
+            // If the watched directory itself is deleted / renamed and the I/O ends abnormally,
+            // `GetOverlappedResult` returns an error. Re-issuing here makes
+            // `ReadDirectoryChangesW` on the deleted handle complete immediately with an error →
+            // io_event is signaled constantly → `WaitForMultipleObjects` returns the io_event with
+            // the smallest index every time and stop_event is starved → it falls into a tight loop
+            // that accumulates `FsEvent::Overflow` endlessly (the `join()` of Drop also blocks
+            // forever, Issue #572). Its own deletion / rename is detected by the parent-directory
+            // watch (#552) and the existence-check timer, so this watch may end here.
             if io_ok.is_err() {
                 break;
             }
-            // 差分更新（events=Some）: 変更を FsEvent へ正規化（rename ペアリング込み）して
-            // 列へ蓄積する。bytes==0 は溢れなので Overflow を入れ、受信側にフル再列挙を促す。
-            // リスト監視（None）は解析せず通知に集約する。
+            // Differential update (events=Some): normalize the changes to FsEvent (including rename
+            // pairing) and accumulate them in the queue. bytes==0 is an overflow, so put in
+            // Overflow and prompt the receiving side to do a full re-enumeration. The list watch
+            // (None) does not parse and aggregates into a notification.
             if let Some(ev) = &events {
                 if bytes == 0 {
                     pending_old = None;
@@ -452,10 +502,12 @@ fn watch_loop(
             io_pending = false;
             pending_change = true;
         } else if wait == WAIT_TIMEOUT {
-            // デバウンス窓が満了。保留中の変更を 1 回だけ UI へ通知する。
-            // 発行済みの IO はそのまま（io_pending=true）で次の変更を待ち続ける。
+            // The debounce window has expired. Notify the UI of the pending change only once.
+            // The IO already issued is left as it is (io_pending=true) and keeps waiting for the
+            // next change.
             if pending_change {
-                // 窓内に NEW が来なかった rename OLD は削除として確定する（窓跨ぎ救済 #548）。
+                // A rename OLD for which NEW did not come within the window is settled as a
+                // deletion (rescue across windows, #548).
                 if let (Some(ev), Some(old)) = (&events, pending_old.take())
                     && let Ok(mut g) = ev.lock()
                 {
@@ -465,12 +517,13 @@ fn watch_loop(
                 pending_change = false;
             }
         } else {
-            // 停止要求（WAIT_OBJECT_0 + 1）または待機失敗。保留中の IO を中断して終了する。
+            // A stop request (WAIT_OBJECT_0 + 1) or a wait failure. Abort the pending IO and end.
             if io_pending {
                 unsafe {
                     let _ = CancelIoEx(dir, Some(&overlapped));
                     let mut bytes = 0u32;
-                    // キャンセル完了まで待ってからハンドルを閉じる（カーネルのバッファ書き込み防止）。
+                    // Wait until the cancellation completes before closing the handle (to prevent
+                    // the kernel from writing into the buffer).
                     let _ = GetOverlappedResult(dir, &overlapped, &mut bytes, true);
                 }
             }
@@ -484,9 +537,10 @@ fn watch_loop(
     }
 }
 
-/// `ReadDirectoryChangesW` が書き込んだ `FILE_NOTIFY_INFORMATION` 列を走査し、`(Action, 名前)` の
-/// 生イベント列を返す（リスト差分更新 #548）。非再帰監視なので `FileName` は監視ルート直下の
-/// 基底名。ペアリング前の素のイベント列で、合成は [`pair_events`] が行う。
+/// Scans the `FILE_NOTIFY_INFORMATION` sequence that `ReadDirectoryChangesW` wrote and returns the
+/// raw event sequence of `(Action, name)` (list differential update #548). It is a non-recursive
+/// watch, so `FileName` is the base name directly under the watch root. This is the plain event
+/// sequence before pairing, and the combining is done by [`pair_events`].
 fn parse_raw_events(buf: &[u32], bytes: usize) -> Vec<(FILE_ACTION, String)> {
     let mut out = Vec::new();
     let base = buf.as_ptr() as *const u8;
@@ -495,11 +549,12 @@ fn parse_raw_events(buf: &[u32], bytes: usize) -> Vec<(FILE_ACTION, String)> {
         if offset + std::mem::size_of::<FILE_NOTIFY_INFORMATION>() > bytes {
             break;
         }
-        // SAFETY: offset はバッファ範囲内で、FILE_NOTIFY_INFORMATION は DWORD 整列。
+        // SAFETY: offset is within the buffer range, and FILE_NOTIFY_INFORMATION is DWORD-aligned.
         let info = unsafe { &*(base.add(offset) as *const FILE_NOTIFY_INFORMATION) };
         let name_len = info.FileNameLength as usize / std::mem::size_of::<u16>();
         let name_ptr = info.FileName.as_ptr();
-        // SAFETY: FileName は FileNameLength バイト分の UTF-16 列がバッファ内に連続する。
+        // SAFETY: FileName is a UTF-16 sequence of FileNameLength bytes that is contiguous in the
+        // buffer.
         let name = unsafe { std::slice::from_raw_parts(name_ptr, name_len) };
         let rel = String::from_utf16_lossy(name);
         if !rel.is_empty() {
@@ -514,25 +569,27 @@ fn parse_raw_events(buf: &[u32], bytes: usize) -> Vec<(FILE_ACTION, String)> {
     out
 }
 
-/// 保持中の rename OLD があれば削除イベントとして確定し、`pending_old` をクリアする。
+/// If there is a held rename OLD, settles it as a deletion event and clears `pending_old`.
 fn flush_pending(pending_old: &mut Option<String>, out: &mut Vec<FsEvent>) {
     if let Some(old) = pending_old.take() {
         out.push(FsEvent::Removed(old));
     }
 }
 
-/// 生イベント列 `raw`（`(Action, 名前)`）を正規化済み [`FsEvent`] へ変換する（rename coherence #548）。
+/// Converts the raw event sequence `raw` (`(Action, name)`) into normalized [`FsEvent`]s (rename
+/// coherence #548).
 ///
-/// `FILE_ACTION_RENAMED_OLD_NAME` を `pending_old` に保持し、続く `RENAMED_NEW_NAME` と合成して
-/// 1 件の `Renamed` にする。OLD/NEW はバッファを跨ぐことがあるため `pending_old` は呼び出し間で
-/// 持ち越す。OLD の直後に NEW 以外が来た場合（ありえないが防御的に）保持中の OLD を削除として
-/// 確定する。NEW が単独で来た場合（先行 OLD が窓外）は追加として扱う。
+/// `FILE_ACTION_RENAMED_OLD_NAME` is held in `pending_old` and combined with the following
+/// `RENAMED_NEW_NAME` into a single `Renamed`. OLD/NEW can span buffers, so `pending_old` is
+/// carried over between calls. If something other than NEW comes right after OLD (it cannot
+/// happen, but defensively), the held OLD is settled as a deletion. If NEW comes alone (the
+/// preceding OLD is outside the window), it is treated as an addition.
 fn pair_events(
     raw: &[(FILE_ACTION, String)],
     pending_old: &mut Option<String>,
     out: &mut Vec<FsEvent>,
 ) {
-    // FILE_ACTION は newtype のため const パターンに使えず `==` 比較で分岐する。
+    // FILE_ACTION is a newtype and cannot be used in a const pattern, so branch with `==`.
     for (action, name) in raw {
         let a = *action;
         if a == FILE_ACTION_ADDED {
@@ -563,20 +620,21 @@ fn pair_events(
 mod tests {
     use super::*;
 
-    /// 実監視を張るテストが使うデバウンス窓。値そのものは検証対象ではないので、既定と同じ
-    /// 150ms を置いて #1375 以前と同じ条件で回す。
+    /// The debounce window used by the tests that place a real watch. The value itself is not what
+    /// is verified, so the same 150ms as the default is used, to run under the same condition as
+    /// before #1375.
     const TEST_DEBOUNCE: Duration = Duration::from_millis(150);
 
     fn raw(action: FILE_ACTION, name: &str) -> (FILE_ACTION, String) {
         (action, name.to_string())
     }
 
-    /// デバウンス窓のミリ秒変換は `INFINITE` へ化けない（#1375）。
+    /// The millisecond conversion of the debounce window does not turn into `INFINITE` (#1375).
     ///
-    /// `WaitForMultipleObjects` のタイムアウトは `u32::MAX` が `INFINITE` そのもので、
-    /// 大きすぎる窓が飽和してこの値になると**保留中の変更が永久に通知されない**
-    /// （次の変更が来るまで待ち続ける）。設定側は 10 秒でクランプしているが、変換の側でも
-    /// 上限の手前で止まることを固定する。
+    /// For the timeout of `WaitForMultipleObjects`, `u32::MAX` is `INFINITE` itself, and if a
+    /// window that is too large saturates to this value, **a pending change is never notified**
+    /// (it waits until the next change comes). The settings side clamps at 10 seconds, but the
+    /// conversion side is also pinned to stop short of the upper limit.
     #[test]
     fn debounce_timeout_never_becomes_infinite() {
         assert_eq!(debounce_timeout_ms(Duration::from_millis(150)), 150);
@@ -584,7 +642,7 @@ mod tests {
         assert_eq!(
             debounce_timeout_ms(Duration::MAX),
             u32::MAX - 1,
-            "飽和先が INFINITE（u32::MAX）だと保留中の変更が通知されなくなる"
+            "if it saturated to INFINITE (u32::MAX), a pending change would never be notified"
         );
         assert_ne!(
             debounce_timeout_ms(Duration::MAX),
@@ -613,7 +671,8 @@ mod tests {
 
     #[test]
     fn pairs_old_and_new_across_buffers() {
-        // OLD がバッファ末尾、NEW が次バッファ先頭に分かれても 1 件に合成する。
+        // Even if OLD is at the end of one buffer and NEW at the start of the next, they combine
+        // into one.
         let mut pending = None;
         let mut out = Vec::new();
         pair_events(
@@ -672,7 +731,7 @@ mod tests {
 
     #[test]
     fn pending_old_followed_by_unrelated_action_flushes_as_removed() {
-        // OLD の直後に NEW でない動作が来たら、保持中の OLD は削除として確定する。
+        // If an action other than NEW comes right after OLD, the held OLD is settled as a deletion.
         let input = vec![
             raw(FILE_ACTION_RENAMED_OLD_NAME, "x"),
             raw(FILE_ACTION_ADDED, "y"),
@@ -687,19 +746,22 @@ mod tests {
         assert!(pending.is_none());
     }
 
-    /// Issue #572 関連スモークテスト: 監視中ディレクトリ自身が削除されても、`watch_loop` が
-    /// 暴走（`FsEvent::Overflow` 無限蓄積）せずワーカースレッドが短時間で終了することを確認する。
+    /// Smoke test related to Issue #572: confirms that even if the watched directory itself is
+    /// deleted, `watch_loop` does not run away (endlessly accumulating `FsEvent::Overflow`) and
+    /// the worker thread ends in a short time.
     ///
-    /// `Drop` は join をワーカー回収スレッドへ任せて即復帰する (#1214) ため、Drop の完了では
-    /// 暴走を検出できない。ワーカーの終了そのものを「ワーカーが持つ `events` の clone が
-    /// 手放され `strong_count` が 1 に戻る」ことで観測する。
+    /// `Drop` leaves the join to the worker reaper thread and returns at once (#1214), so the
+    /// completion of Drop cannot detect a runaway. The end of the worker itself is observed by
+    /// "the clone of `events` that the worker holds is released and `strong_count` returns to 1".
     ///
-    /// 注意: #572 の本質的な暴走は、削除済みハンドルへの `ReadDirectoryChangesW` が即時
-    /// **エラー**完了し続けることで起きる（`GetOverlappedResult` がエラーを返す経路）。この
-    /// エラー完了は実環境のごみ箱送り（DELETE_PENDING）で発生するが、`remove_dir_all` による
-    /// ハード削除では再現しない場合があり、本テストだけでは退行を必ずしも捕捉できない。OS 依存の
-    /// 暴走そのものの検証は実機再現で担保する。ここでは「監視対象削除後にテアダウンが破綻しない」
-    /// という基本不変条件のみを守る。
+    /// Note: the essential runaway of #572 occurs when `ReadDirectoryChangesW` on the deleted
+    /// handle keeps completing immediately with an **error** (the route where
+    /// `GetOverlappedResult` returns an error). This error completion occurs in a real environment
+    /// when sending to the Recycle Bin (DELETE_PENDING), but may not reproduce with a hard
+    /// deletion by `remove_dir_all`, so this test alone does not necessarily catch a regression.
+    /// Verification of the OS-dependent runaway itself is secured by reproducing it on a real
+    /// machine. Here only the basic invariant "teardown does not break down after the watched
+    /// target is deleted" is guarded.
     #[test]
     fn drop_completes_promptly_when_watched_dir_deleted() {
         use std::sync::{Arc, Mutex};
@@ -719,42 +781,45 @@ mod tests {
         )
         .expect("watcher creation");
 
-        // ワーカーが ReadDirectoryChangesW を発行し終える（arming 完了）まで待つ。固定 sleep だと
-        // 高負荷で発行前に削除してしまい、「保留中の I/O がエラー完了する」という検証条件が成立
-        // しないまま緑になる（#572 の退行を取り逃がす）ため、観測点で待って成立を保証する (#1155)。
+        // Wait until the worker finishes issuing ReadDirectoryChangesW (arming is complete). With a
+        // fixed sleep, under high load the deletion would happen before the issue, and the test
+        // would go green without the verification condition "the pending I/O completes with an
+        // error" holding (missing a regression of #572), so wait at the observation point to
+        // guarantee that it holds (#1155).
         assert!(
             watcher.wait_until_armed(crate::tests::wait::ASYNC_RESULT_TIMEOUT),
             "watcher did not arm: the deletion below would not exercise a pending I/O"
         );
 
-        // 監視対象自身をハード削除する（FILE_SHARE_DELETE 付きハンドルがあるため DELETE_PENDING
-        // となり、保留中の I/O がエラー完了する）。
+        // Hard-delete the watched target itself (there is a handle with FILE_SHARE_DELETE, so it
+        // becomes DELETE_PENDING and the pending I/O completes with an error).
         std::fs::remove_dir_all(&watched).unwrap();
 
-        // Drop は即復帰する。暴走していると watch_loop が回り続け events の clone が手放されず、
-        // タイムアウトまで strong_count が下がらないことで検出される。
+        // Drop returns at once. If it runs away, watch_loop keeps running and the clone of events
+        // is not released, which is detected by strong_count not dropping until the timeout.
         drop(watcher);
         crate::tests::wait::until(
             || Arc::strong_count(&events) == 1,
-            "watch_loop の終了（届かなければ、削除されたディレクトリの上で回り続けている）",
+            "watch_loop ending (if it does not arrive, it keeps running over the deleted directory)",
         );
 
-        // 暴走していれば Overflow が無限に積まれる。健全なら高々数件。
+        // If it runs away, Overflow is piled up endlessly. If healthy, a few at most.
         let count = events.lock().unwrap().len();
         assert!(count < 1000, "watch_loop accumulated {count} events (spin)");
     }
 
-    /// 監視ハンドルのオープンは**呼び出しスレッドで行わない** (#1214)。
+    /// The opening of the watch handle is **not done on the calling thread** (#1214).
     ///
-    /// 実在しないパスを渡す。同期実装なら `CreateFileW` がその場で失敗し `new()` が `Err` を
-    /// 返すため、`Ok` で復帰すること自体がオープンが呼び出しスレッドから外れている検出になる
-    /// （ローカルの速い FS でも非同期性を検出できる #1192/#1198 型のテスト）。オープン失敗は
-    /// arming 失敗として現れ、タイムアウト満了を待たずに `false` が確定する。
+    /// Pass a path that does not exist. With a synchronous implementation `CreateFileW` would fail
+    /// on the spot and `new()` would return `Err`, so returning `Ok` is itself the detection that
+    /// the open has left the calling thread (a #1192/#1198-style test that can detect the
+    /// asynchrony even on a fast local FS). The open failure shows up as an arming failure, and
+    /// `false` is settled without waiting for the timeout to expire.
     #[test]
     fn new_does_not_open_handle_on_caller_thread() {
         use std::time::Duration;
 
-        // tempdir を作って即削除し、「確実に存在しない」パスを得る。
+        // Create a tempdir and delete it at once, to get a path that "certainly does not exist".
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("missing");
         drop(dir);
@@ -767,12 +832,15 @@ mod tests {
         );
     }
 
-    /// オープンに失敗した監視は、ワーカーがリトライして**自力で回復する** (#1214, PR#1218 P2)。
+    /// A watch whose open failed is **recovered by itself** as the worker retries (#1214,
+    /// PR#1218 P2).
     ///
-    /// 非同期化でオープン失敗は呼び出し側から観測できず（`Err` は返らない）、呼び出し側の
-    /// 「同一パスなら張り替えない」ガードにより refresh でも再試行されない。同期オープン時代の
-    /// `Err` → 監視なしフォールバック → refresh のたび再試行、という回復経路の代わりが
-    /// このリトライで、一時的に開けなかった対象が後から現れれば監視が立ち上がることを見る。
+    /// With the open made asynchronous, a failure cannot be observed from the caller (`Err` is not
+    /// returned), and because of the caller's "do not re-attach for the same path" guard it is not
+    /// retried by a refresh either. This retry is the substitute for the recovery route of the
+    /// synchronous-open era — `Err` → fallback to no watch → retry on every refresh — and the test
+    /// checks that if a target that could not be opened for a while appears later, the watch
+    /// starts.
     #[test]
     fn worker_retries_open_until_directory_appears() {
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -791,18 +859,19 @@ mod tests {
             false,
         )
         .expect("watcher creation");
-        // 初回試行の失敗は arming 失敗として確定する（回復してもこの観測点は覆さない）。
+        // A failure of the first attempt is settled as an arming failure (this observation point is
+        // not overturned even if recovery follows).
         assert!(
             !watcher.wait_until_armed(Duration::from_secs(10)),
             "arming must fail while the directory does not exist"
         );
 
-        // 監視対象が現れる。以後のリトライでハンドルが開き、監視が立ち上がる。
+        // The watched target appears. On a later retry the handle opens and the watch starts.
         std::fs::create_dir(&watched).unwrap();
 
-        // 立ち上がりの正確な瞬間は観測できない（armed は false で確定済み）ので、変更を
-        // 起こし続けながら通知をポーリングで待つ。1 回だけの作成だと「監視が張られる前」に
-        // 落ちて取りこぼされ、リトライが機能していても偽赤になる。
+        // The exact moment of starting cannot be observed (armed is already settled as false), so
+        // keep making changes and poll for the notification. With a single creation it would fall
+        // "before the watch is placed" and be missed, giving a false red even if the retry works.
         let started = Instant::now();
         let mut i = 0;
         while !notified.load(Ordering::SeqCst)
@@ -818,9 +887,10 @@ mod tests {
         );
     }
 
-    /// 再帰監視（`subtree=true`）は監視ルート配下の**サブフォルダー内**の変更も検知し、
-    /// [`FsEvent`] が運ぶ名前は監視ルートからの相対パス（`\` 区切り）になる（#2250 M1）。
-    /// 非再帰監視だとこの変更は届かない——それが本テストの守る対象。
+    /// A recursive watch (`subtree=true`) also detects changes **inside subfolders** under the
+    /// watch root, and the name that [`FsEvent`] carries becomes a path relative to the watch root
+    /// (`\`-separated) (#2250 M1). A non-recursive watch would not receive this change — that is
+    /// what this test guards.
     #[test]
     fn subtree_watch_reports_paths_relative_to_the_root() {
         let root = tempfile::tempdir().unwrap();
@@ -853,15 +923,17 @@ mod tests {
         );
     }
 
-    /// 再帰監視でサブフォルダー間の rename（同一ボリューム内の move）が来たときの実際の挙動を
-    /// 固定する（#2250 M1）。**実測**: `std::fs::rename` によるサブフォルダー間移動
-    /// （`a\x.txt` → `c\x.txt`、同一ボリューム内）は `RENAMED_OLD_NAME`/`RENAMED_NEW_NAME` の
-    /// ペアではなく、`FILE_ACTION_REMOVED`（旧親 `a` 側）+ `FILE_ACTION_ADDED`（新親 `c` 側）の
-    /// 2 件として届く（`FILE_ACTION_RENAMED_*` は同一ディレクトリ内の名前変更のみで、親が
-    /// 変わる move はこの通知系統に乗らない）。よって `FsEvent::Removed("a\\x.txt")` +
-    /// `FsEvent::Added("c\\x.txt")` になる——これは非再帰の単一ディレクトリ内 rename とは異なる
-    /// 経路なので、`pair_events` 側の変更は不要（名前は監視ルートからの相対パスとしてそのまま
-    /// 通る）。
+    /// Pins the actual behavior when a rename between subfolders (a move within the same volume)
+    /// arrives in a recursive watch (#2250 M1). **Measured**: a move between subfolders by
+    /// `std::fs::rename` (`a\x.txt` → `c\x.txt`, within the same volume) arrives not as a
+    /// `RENAMED_OLD_NAME`/`RENAMED_NEW_NAME` pair but as two entries, `FILE_ACTION_REMOVED` (on the
+    /// old parent `a` side) + `FILE_ACTION_ADDED` (on the new parent `c` side)
+    /// (`FILE_ACTION_RENAMED_*` covers only a rename within the same directory, and a move that
+    /// changes the parent does not ride on this notification family). So it becomes
+    /// `FsEvent::Removed("a\\x.txt")` + `FsEvent::Added("c\\x.txt")` — this is a different route
+    /// from a non-recursive rename within a single directory, so no change is needed on the
+    /// `pair_events` side (the names pass through as they are, as paths relative to the watch
+    /// root).
     #[test]
     fn subtree_watch_reports_cross_subfolder_move_as_remove_and_add() {
         let root = tempfile::tempdir().unwrap();

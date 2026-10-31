@@ -1,37 +1,43 @@
-//! 既知フォルダー（ダウンロード・ドキュメント等）の実パス → ローカライズ表示名の表（#2320）。
+//! The table from the real paths of known folders (Downloads, Documents, etc.) to localized
+//! display names (#2320).
 //!
-//! Explorer は `C:\Users\<u>\Downloads` を `desktop.ini` の `LocalizedResourceName` に従って
-//! 「ダウンロード」と出す。#2299 で `shell:Downloads` 等が `Physical` へ正規化されてから、
-//! タブ名は実パスの `file_name()`（`Downloads`）になっていた。ここはその名前を供給する。
+//! Explorer shows `C:\Users\<u>\Downloads` as `ダウンロード` according to the
+//! `LocalizedResourceName` of `desktop.ini`. Since #2299 normalized `shell:Downloads` and the like
+//! to `Physical`, the tab name had been the `file_name()` of the real path (`Downloads`). This
+//! module supplies that name.
 //!
-//! # 表は 1 回だけ作り、引くときは I/O しない
+//! # The table is built only once, and lookups do no I/O
 //!
-//! タブ名は遷移・タブ挿入・`sync_tabs` のたびに UI スレッドで組まれる。そのたびにシェル API を
-//! 投げると、NAS 上のフォルダーでは `desktop.ini` 読みで数十秒止まりうる（`SHGetFileInfoW` は
-//! コールドで秒単位）。そこで既知フォルダーの実パスと表示名を**プロセスで 1 回だけ**引いて
-//! 表にし、タブ名を組むときは文字列の照合だけで答える。
+//! Tab names are built on the UI thread at every navigation, tab insertion and `sync_tabs`.
+//! Throwing a shell API call each time could stall for tens of seconds on a folder on a NAS because
+//! of the `desktop.ini` read (`SHGetFileInfoW` takes seconds when cold). So the real paths and
+//! display names of the known folders are looked up **only once per process** into a table, and
+//! building a tab name answers with only a string match.
 //!
-//! - ネットワーク越しの既知フォルダー（NAS へのリダイレクト）は表へ入れない（英名のまま）。
-//!   判定は I/O なしの [`network_path::is_network_path`](super::network_path::is_network_path)。
-//! - 表示言語の切替はサインアウトが前提なので表は作り直さない。実行中に既知フォルダーの
-//!   場所を移した場合は、再起動まで旧い場所に名前が付いたままになる。初回に解決できなかった
-//!   既知フォルダー（メディアを抜いたドライブ上など）も、再起動まで英名のまま。
+//! - A known folder over the network (a redirect to a NAS) is not put in the table (it stays the
+//!   English name). The check is the I/O-free
+//!   [`network_path::is_network_path`](super::network_path::is_network_path).
+//! - Switching the display language presupposes signing out, so the table is not rebuilt. If a
+//!   known folder's location is moved while running, the name stays attached to the old location
+//!   until a restart. A known folder that could not be resolved the first time (for example on a
+//!   drive with its media removed) also stays the English name until a restart.
 //!
-//! # 表示専用
+//! # For display only
 //!
-//! ここが返す名前はタブ名などの**表示**にだけ使う。リネーム・比較・同期など名前を同一性に
-//! 使う経路は実パス（`file_name()`）を見ること。
+//! The names returned here are used only for **display**, such as tab names. Routes that use a name
+//! as identity, such as rename, comparison and sync, must look at the real path (`file_name()`).
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-/// `path` が既知フォルダーそのものなら、そのローカライズ表示名を返す。配下は対象外。
+/// If `path` is a known folder itself, returns its localized display name. Items under it are not
+/// targets.
 pub fn localized_name(path: &Path) -> Option<String> {
     static TABLE: OnceLock<Vec<(PathBuf, String)>> = OnceLock::new();
     lookup(TABLE.get_or_init(build_table), path).map(str::to_string)
 }
 
-/// 表の対象。ユーザーフォルダーのうち Explorer がローカライズ名で出すもの。
+/// The targets of the table. Of the user folders, those that Explorer shows with a localized name.
 fn known_folder_ids() -> [&'static windows::core::GUID; 11] {
     use windows::Win32::UI::Shell::{
         FOLDERID_Contacts, FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads,
@@ -54,11 +60,13 @@ fn known_folder_ids() -> [&'static windows::core::GUID; 11] {
 }
 
 fn build_table() -> Vec<(PathBuf, String)> {
-    // 初回はふつう UI スレッド（STA 初期化済み → `S_FALSE` で釣り合う）。テストなど未初期化の
-    // スレッドから来ても、シェル API を投げる間だけ初期化しておく。
+    // The first call is usually on the UI thread (STA already initialized → balanced by
+    // `S_FALSE`). Even if it comes from an uninitialized thread, such as in tests, initialize only
+    // while the shell API is being called.
     let _com = super::com_scope::ComScope::new();
-    // ネットワーク除外ではリムーバブル・メディア無しのドライブ（既知フォルダーを SD カードへ
-    // 移した構成）は外れない。そこでの「ディスクを挿入してください」や長い待ちを即エラーにする。
+    // The network exclusion does not exclude removable drives with no media (a configuration where
+    // a known folder was moved to an SD card). Turn the "Please insert a disk" prompt and the long
+    // wait there into an immediate error.
     super::drives_root_filesystem::with_fail_critical_errors(|| {
         build_table_with(
             known_folder_ids().into_iter().filter_map(known_folder_path),
@@ -68,22 +76,25 @@ fn build_table() -> Vec<(PathBuf, String)> {
     })
 }
 
-/// 既知フォルダーのパスを引くときのフラグ。**存在確認をさせない**（PR#2427 レビュー P2）。
+/// The flag for looking up the path of a known folder. **It does not verify existence** (PR#2427
+/// review P2).
 ///
-/// 既定（`KF_FLAG_DEFAULT`）はパスの存在を確かめるため、切断中・到達不能な NAS へリダイレクト
-/// された既知フォルダーでは、ネットワーク除外（[`build_table_with`]）に届く前のこの取得自体が
-/// ネットワークのタイムアウトを待つ。`SEM_FAILCRITICALERRORS` はこの確認を省かない。現在の
-/// パスだけを引き、存在しないローカルのフォルダーは後段の表示名の取得失敗で落とす。
+/// The default (`KF_FLAG_DEFAULT`) checks that the path exists, so for a known folder redirected to
+/// a disconnected or unreachable NAS, this very lookup, before it reaches the network exclusion
+/// ([`build_table_with`]), waits for a network timeout. `SEM_FAILCRITICALERRORS` does not skip this
+/// check. Only the current path is looked up, and a local folder that does not exist is dropped by
+/// the failure to get the display name at the later stage.
 const KNOWN_FOLDER_FLAGS: windows::Win32::UI::Shell::KNOWN_FOLDER_FLAG =
     windows::Win32::UI::Shell::KF_FLAG_DONT_VERIFY;
 
-/// 既知フォルダーの実パス（存在は確かめない）。解決できなければ `None`。
+/// The real path of a known folder (existence is not checked). `None` if it cannot be resolved.
 ///
-/// 表の構築のほか、`/downloads` などの内蔵エイリアス（#1461）の解決にも使う。
+/// Besides building the table, it is also used to resolve built-in aliases such as `/downloads`
+/// (#1461).
 pub fn known_folder_path(rfid: &windows::core::GUID) -> Option<PathBuf> {
     use windows::Win32::UI::Shell::SHGetKnownFolderPath;
-    // SAFETY: `rfid` は有効な KNOWNFOLDERID。成功時の PWSTR は CoTaskMemAlloc 確保で、
-    //         文字列へ写した後に解放する。
+    // SAFETY: `rfid` is a valid KNOWNFOLDERID. On success the PWSTR is CoTaskMemAlloc-allocated,
+    //         and it is freed after being copied into a string.
     let path = unsafe {
         let pwstr = SHGetKnownFolderPath(rfid, KNOWN_FOLDER_FLAGS, None).ok()?;
         let path = pwstr.to_string().unwrap_or_default();
@@ -93,10 +104,12 @@ pub fn known_folder_path(rfid: &windows::core::GUID) -> Option<PathBuf> {
     (!path.is_empty()).then(|| PathBuf::from(path))
 }
 
-/// 表を組む規則。実機の解決（パス・ネットワーク判定・表示名）を引数で受け、規則だけをテストできる
-/// ようにしてある。
-/// - ネットワーク越しのパスは**表示名を引く前に**外す（引くこと自体が NAS へ触る）。
-/// - 表示名を引けない行、フォルダー名と同じ行（英語環境など。載せても答えは変わらない）は載せない。
+/// The rules for building the table. The resolution on the real machine (paths, network check,
+/// display names) is received as arguments so that only the rules can be tested.
+/// - A path over the network is excluded **before looking up the display name** (the lookup itself
+///   touches the NAS).
+/// - A row whose display name cannot be looked up, and a row identical to the folder name (an
+///   English environment, etc.; listing it would not change the answer), are not listed.
 fn build_table_with(
     paths: impl IntoIterator<Item = PathBuf>,
     is_network: impl Fn(&Path) -> bool,
@@ -115,7 +128,8 @@ fn build_table_with(
         .collect()
 }
 
-/// 表から `path` に完全一致する行の名前を引く。大文字小文字と末尾の区切りは無視する。
+/// Looks up the name of the row that exactly matches `path` in the table. Case and a trailing
+/// separator are ignored.
 fn lookup<'a>(table: &'a [(PathBuf, String)], path: &Path) -> Option<&'a str> {
     let path = trim_trailing_separators(path);
     table
@@ -124,11 +138,12 @@ fn lookup<'a>(table: &'a [(PathBuf, String)], path: &Path) -> Option<&'a str> {
         .map(|(_, name)| name.as_str())
 }
 
-/// `C:\Users\u\Downloads\` → `C:\Users\u\Downloads`。**照合専用**で、`C:\` は `C:` になる
-/// （ドライブルートは既知フォルダーにならないので照合の答えは変わらない）。区切りだけの
-/// パスは空にせずそのまま返す。
+/// `C:\Users\u\Downloads\` → `C:\Users\u\Downloads`. **For matching only**, and `C:\` becomes `C:`
+/// (a drive root is never a known folder, so the answer of the match does not change). A path of
+/// only separators is returned as it is rather than made empty.
 fn trim_trailing_separators(path: &Path) -> &Path {
-    // `String` を経由せず `OsStr` のまま切る（未対サロゲートを潰さない、#1563）。
+    // Cut it as an `OsStr` without going through a `String` (so a lone surrogate does not collapse,
+    // #1563).
     let bytes = path.as_os_str().as_encoded_bytes();
     let mut end = bytes.len();
     while end > 0 && matches!(bytes[end - 1], b'\\' | b'/') {
@@ -137,7 +152,8 @@ fn trim_trailing_separators(path: &Path) -> &Path {
     if end == 0 || end == bytes.len() {
         return path;
     }
-    // SAFETY: 切る位置は ASCII の区切りの直前で、`as_encoded_bytes` の妥当な境界。
+    // SAFETY: the cut position is right before an ASCII separator, a valid boundary of
+    // `as_encoded_bytes`.
     Path::new(unsafe { std::ffi::OsStr::from_encoded_bytes_unchecked(&bytes[..end]) })
 }
 
@@ -158,7 +174,8 @@ mod tests {
         ]
     }
 
-    /// 実パスの表記ゆれ（大文字小文字・末尾の区切り）でも同じ既知フォルダーとして引ける。
+    /// Even with variations in the notation of the real path (case, a trailing separator), it can
+    /// be looked up as the same known folder.
     #[test]
     fn lookup_matches_case_insensitively_and_ignores_trailing_separator() {
         let table = table();
@@ -179,7 +196,8 @@ mod tests {
         );
     }
 
-    /// 名前が付くのは既知フォルダーそのものだけ。配下や名前の前方一致には付けない。
+    /// A name is attached only to the known folder itself. It is not attached to items under it or
+    /// to a prefix match of the name.
     #[test]
     fn lookup_does_not_match_descendant_or_sibling() {
         let table = table();
@@ -198,8 +216,8 @@ mod tests {
         assert_eq!(lookup(&[], Path::new(r"C:\Users\u\Downloads")), None);
     }
 
-    /// ネットワーク越しの既知フォルダーは、**表示名を引く前に**外す（引くこと自体が NAS へ触り
-    /// UI スレッドを止めうる）。
+    /// A known folder over the network is excluded **before looking up the display name** (the
+    /// lookup itself touches the NAS and can stop the UI thread).
     #[test]
     fn build_table_skips_network_paths_without_querying_display_name() {
         let table = build_table_with(
@@ -211,7 +229,7 @@ mod tests {
             |path| {
                 assert!(
                     !path.to_string_lossy().starts_with(r"\\"),
-                    "ネットワーク越しのパスの表示名を引いた: {}",
+                    "looked up the display name of a path over the network: {}",
                     path.display()
                 );
                 Some("ピクチャ".to_string())
@@ -226,9 +244,10 @@ mod tests {
         );
     }
 
-    /// パスの取得は存在確認を省く（PR#2427 レビュー P2）。確認させると、NAS へリダイレクト
-    /// された既知フォルダーでネットワーク除外より前に待たされる。表の規則のテストは解決済みの
-    /// パスを渡すので、この前段はフラグで固定するしかない。
+    /// Getting the path skips the existence check (PR#2427 review P2). If it were made to check, a
+    /// known folder redirected to a NAS would be made to wait before the network exclusion. The
+    /// tests of the table rules pass already-resolved paths, so this earlier stage can only be
+    /// pinned by the flag.
     #[test]
     fn known_folder_path_does_not_verify_existence() {
         use windows::Win32::UI::Shell::KF_FLAG_DONT_VERIFY;
@@ -238,7 +257,8 @@ mod tests {
         );
     }
 
-    /// 表示名を引けない行、フォルダー名と同じ行（英語環境）は載せない。
+    /// A row whose display name cannot be looked up, and a row identical to the folder name (an
+    /// English environment), are not listed.
     #[test]
     fn build_table_skips_unresolved_and_same_as_folder_names() {
         let table = build_table_with(
@@ -260,7 +280,8 @@ mod tests {
         );
     }
 
-    /// 照合専用の末尾切り。区切りだけのパスは空にしない。`C:\` は `C:` になる（照合専用）。
+    /// Trailing trimming for matching only. A path of only separators is not made empty. `C:\`
+    /// becomes `C:` (for matching only).
     #[test]
     fn trim_keeps_non_trailing_paths_intact() {
         assert_eq!(trim_trailing_separators(Path::new(r"C:\")), Path::new("C:"));
