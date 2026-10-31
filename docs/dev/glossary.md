@@ -63,6 +63,9 @@ When a concept is missing, add it here in the same PR that first needs it.
 | 絞り込み | filter | `settings-keybindings-filter` | | |
 | 即時フィルター | instant filter | `shortcut-special-filter` | immediate filter | The filter typed into a pane that narrows the current list while it is open. Some catalog values still say *quick filter*. |
 | フィルターの保持 | held filter | `cmd-toggle-held-filter` | | An instant filter kept across folders. |
+| 無人モード | unattended | `dialog-settings-category-confirm-unattended` | | *Unattended mode* in prose: the default action taken without asking on a name conflict (#1448). |
+| その場編集 | edit in place | `cmd-edit-rename-inline` | | *In-place editing* in prose: renaming in the list itself. |
+| コマンドバー | command bar | `dialog-settings-category-command-bar`, `acc-name-command-bar` | | |
 | マスク | mask | `confirm-transfer-mask-note` | | A file-name pattern (`*.txt`). A held filter applied to an operation becomes its mask. |
 | 除外 | exclude | `sync-preview-row-skip` | | |
 | 並べ替え | sort | `cmd-view-sort-name` | | |
@@ -156,7 +159,6 @@ When a concept is missing, add it here in the same PR that first needs it.
 | 相手 | counterpart | | The item with the same name in the other pane, in a folder comparison or folder sync. |
 | 昇格 | elevation | | Running a file operation with administrator rights after the UAC prompt, as the shell does for a protected location. |
 | 異常名 | abnormal name | `validation.rs` | A name the ordinary Win32 namespace rewrites or cannot reach, such as one with a trailing period or space (`dotdir.`); it is reached only through `\\?\`. |
-| 無人モード | unattended mode | | Running a transfer with a fixed conflict action (skip, overwrite, keep both, keep the newer one) instead of asking per item. |
 | 捕捉 / 捕捉漏れ | capture / missed capture | `Uncaptured` | Recording, from the shell's Post callbacks, what happened to each item of a shell operation (where a transferred item landed, where a deleted item went); a missed capture is an item whose callback did not arrive. |
 | 取りこぼし | miss | | An item a job meant to process that is still not done at the end (it still exists, or was not transferred). The job reports the misses by name as its failure (`ItemsNotTransferred`, `ItemsNotDeleted`, …). |
 | 顛末 | outcome | | How one item of a shell operation ended, decided from its last Post event. |
@@ -165,3 +167,11 @@ When a concept is missing, add it here in the same PR that first needs it.
 | 書き口 | writer | `ExtractOutput` | The one object through which extraction writes a file, resuming at the acknowledged position after a transient network error. The counterpart of the *reader*. |
 | 単一ルート | single root | `SingleRootProbe` | An archive whose entries all sit under one top-level folder, which extraction can strip. |
 | 取得コピー | fetched copy | `fetched_copy_zone` | The local temporary copy of a remote file made so that an application can open it. |
+| 偽装名 | disguised name | `RISKY_FINAL_EXTENSIONS` | A file name that hides its real type, such as a double extension (`invoice.pdf.exe`) or a bidirectional control character (#1372, #1987). |
+| 帯 | band | | A group of keys or values treated together: the `Ctrl`+letter band of the key bindings, the elapsed-time bands of the list colors. |
+| 段 | tier | | A layer of the key bindings by modifier: the unmodified tier, the `Shift` tier, the `Ctrl` tier, the `Alt` tier. |
+| レーン | lane | `intercept_ctrl_in_view`, `intercept_exact_in_view` | One of the separate routes by which a key reaches the key bindings, such as the exact-match lane. Jobs have their own *job lane*. |
+| 横取り | intercept | `intercept_ctrl_in_view`, `intercept_exact_in_view` | A view taking a key before the key bindings see it. |
+| 素通し | pass-through | `key_mapping::is_pass_through_key` | A key handed on unchanged to the control's default behavior. |
+| 常駐運用 | resident operation | `[resident]` | Storing the window in the system tray instead of closing it, and bringing it back with a global hotkey (#1441). |
+| 振り分け | dispatch | `[viewer] rules`, `open_rules` | Choosing which application opens an item by its pattern. |

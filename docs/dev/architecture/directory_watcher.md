@@ -501,7 +501,7 @@ tab switching, pane addition / removal, expanding / collapsing), the guard stays
 - **The resolution of settings is held solely by `application::watch_tuning::WatchTuning`** (default values, clamping,
   regular-expression compilation of the exclusion patterns). What is distributed is not the settings but **the resolver**, so no route arises
   that re-reads the settings every time a watch is attached. For the input and output of the setting values, see
-  [configuration.md](../specs/operations/configuration.md) (section 1.14, "Automatic refresh (watch)").
+  [configuration.md 1.14](../specs/operations/configuration.md#114-automatic-refresh-watch).
 - **A pause also stops the existence check timer (#552 / #1198).** If only the watch were stopped while that check kept running, a pane that you meant to have stopped
   would **move to an ancestor on its own** (the check goes as far as navigating if the folder has disappeared).
   The decision is separated into the pure function `panes_to_probe`—the check goes out to a background thread and can finish instantly,

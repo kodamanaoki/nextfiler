@@ -69,7 +69,7 @@ pub struct Toolbar {
 
 ## 3. Listed commands
 
-The id, display name, glyph, shortcut notation and enabling condition are held as the single source by the [`command_registry`](../../../../src/presentation/command_registry.rs) (#876). `toolbar/commands.rs` holds only **which commands are placed where and in what order** (the layout), and its effective configuration is **the default configuration overlaid with `[command_bar]` of `config.toml` (#2604, [configuration.md §1.38](../operations/configuration.md) (the "1.38 Command bar (command_bar)" section))**.
+The id, display name, glyph, shortcut notation and enabling condition are held as the single source by the [`command_registry`](../../../../src/presentation/command_registry.rs) (#876). `toolbar/commands.rs` holds only **which commands are placed where and in what order** (the layout), and its effective configuration is **the default configuration overlaid with `[command_bar]` of `config.toml` (#2604, [configuration.md §1.38](../operations/configuration.md#138-command-bar-command_bar))**.
 
 ### Effective configuration
 

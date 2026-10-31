@@ -37,7 +37,7 @@ Version numbers follow [Semantic Versioning](https://semver.org/).
 > - A release that is still a draft is not announced (it appears in `/releases/latest` only once published).
 >
 > For the destination, the timing, and the opt-out setting, see
-> [Settings and Configuration Detailed Specification 1.4](../specs/operations/configuration.md) (section 1.4, update check).
+> [Settings and Configuration Detailed Specification 1.4](../specs/operations/configuration.md#14-update-check-update_check).
 
 ---
 

@@ -1,6 +1,6 @@
 # Obtaining a migemo Dictionary
 
-The feature that matches Japanese file names with romaji in [incremental search](../specs/operations/incremental_search.md) (the migemo section) (#864) **does not bundle a dictionary file**.
+The feature that matches Japanese file names with romaji in [incremental search](../specs/operations/incremental_search.md#migemo-searching-japanese-file-names-with-romaji) (#864) **does not bundle a dictionary file**.
 This document explains why it is not bundled, which one to choose, and how to configure it.
 
 ---
@@ -76,7 +76,7 @@ the TOML breaks, and the whole configuration falls back to the defaults.
 The settings dialog shows the result of loading the dictionary (the number of readings, or the reason for a failure).
 Even with a wrong path, search silently falls back to the previous behavior, so if you think it is not taking effect, look here.
 
-For the detailed setting items, see [Settings specification 1.10](../specs/operations/configuration.md) (the migemo section).
+For the detailed setting items, see [Settings specification 1.10](../specs/operations/configuration.md#110-migemo-migemo).
 
 ---
 

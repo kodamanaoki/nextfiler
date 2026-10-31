@@ -24,14 +24,7 @@ use nextfiler::infrastructure::i18n::contains_japanese;
 /// Remove a line when the document is translated; never add one.
 const PENDING_JA: &[&str] = &[
     // D3 #2595 — developer documents
-    "docs/dev/specs/features.md",
-    "docs/dev/specs/operations/chunk_upload.md",
     "docs/dev/specs/operations/commands.md",
-    "docs/dev/specs/operations/configuration.md",
-    "docs/dev/specs/operations/elevation.md",
-    "docs/dev/specs/operations/incremental_search.md",
-    "docs/dev/specs/operations/keyboard.md",
-    "docs/dev/specs/operations/registered_folders.md",
 ];
 
 /// Documents that contain Japanese on purpose, with the reason.
@@ -43,6 +36,16 @@ const JAPANESE_BY_DESIGN: &[(&str, &str)] = &[
     (
         "docs/dev/development/migemo_dictionary.md",
         "its dictionary-format and matching examples are Japanese data (english_policy.md §2)",
+    ),
+    (
+        "docs/dev/specs/operations/configuration.md",
+        "its examples are Japanese data: a disguised file name, a migemo match and the names \
+         Japanese Windows gives copies (english_policy.md §2)",
+    ),
+    (
+        "docs/dev/specs/operations/incremental_search.md",
+        "its migemo examples and the Japanese catalog's status-bar text are Japanese data \
+         (english_policy.md §2)",
     ),
 ];
 
