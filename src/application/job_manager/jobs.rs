@@ -3116,8 +3116,8 @@ fn item_file_name(path: &std::path::Path) -> String {
         .unwrap_or_else(|| path.display().to_string())
 }
 
-/// A job that restores items sent to the Recycle Bin to their original paths (the inverse of the
-/// Undo of Delete; #541).
+/// A job that restores items sent to the Recycle Bin to their original paths (the reverse operation
+/// of Delete, used by Undo; #541).
 ///
 /// The restoration is done with `ShellActionFileSystem::restore_items` (via IContextMenu) for an FS
 /// that has a shell (local), and otherwise with `restore_trashed` of an FS that can restore its
