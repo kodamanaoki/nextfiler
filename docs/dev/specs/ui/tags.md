@@ -1,87 +1,98 @@
-# ファイルタグ（#641 / #1317）
+# File tags (#641 / #1317)
 
-ファイル・フォルダーに色付きのタグを付け、フォルダー階層に依らない「文脈／プロジェクト軸」で
-整理する機能。macOS Finder / Files (files.community) のタグに相当する。
+A feature that attaches colored tags to files and folders and organizes them along a "context /
+project axis" that does not depend on the folder hierarchy. It corresponds to the tags of macOS
+Finder / Files (files.community).
 
-本ページは **P1（タグの定義・永続化・付与/解除・行への表示）**、**P2（サイドバーの「タグ」
-セクションと `tag://` 横断集約ビュー、#1318）**、**P3（移動/リネームへの追従と Omnibar 連携、
-#1319）**、**キーボードでのクイック付与と全解除（#1410）**、**自動付与ルール（#1455）**、
-**一時タグ（#1769）** の仕様。
+This page is the specification of **P1 (tag definition, persistence, assigning / removing, and display
+on rows)**, **P2 (the "Tags" section of the tree and the `tag://` cross-aggregation view, #1318)**,
+**P3 (following moves / renames and address bar integration, #1319)**, **quick assignment from the
+keyboard and removing all tags (#1410)**, **auto-tagging rules (#1455)** and
+**temporary tags (#1769)**.
 
-## モデル
+## Model
 
-| 要素 | 内容 |
+| Element | Content |
 | --- | --- |
-| `Tag` | `id`（安定 ID）・`name`（表示名）・`color`（固定パレットの 1 色） |
-| `TagId` | `t1` / `t2` … の短い文字列。**改名しても変わらない** |
-| `TagColor` | 赤・オレンジ・黄・緑・青・紫・グレーの 7 色（固定） |
-| 付与 | アイテムの**正規 URL** → タグ ID の集合 |
+| `Tag` | `id` (stable ID), `name` (display name), `color` (one color of the fixed palette) |
+| `TagId` | A short string such as `t1` / `t2` …. **It does not change even when renamed** |
+| `TagColor` | 7 colors: red, orange, yellow, green, blue, purple and gray (fixed) |
+| Assignment | The item's **canonical URL** → a set of tag IDs |
 
-定義は `src/domain/tag.rs`、保持は `src/application/tag_manager.rs`。
+The definition is in `src/domain/tag.rs`, and it is held by `src/application/tag_manager.rs`.
 
-### 名前ではなく ID で参照する
+### Reference by ID, not by name
 
-付与表が持つのは `TagId` で、名前ではない。名前で持つと、タグを改名した瞬間にすべての付与が
-迷子になる。名前は表示のためだけの属性なので、同名のタグが 2 つあってもモデルは壊れない
-（作成時に同名を弾かないのはこのため。弾くと 2 つのタグの名前を入れ替えられなくなる）。
+What the assignment table holds is the `TagId`, not the name. If it held names, every assignment
+would be lost the moment a tag is renamed. The name is an attribute only for display, so the model
+does not break even if there are two tags with the same name (this is why creation does not reject a
+duplicate name; rejecting it would make it impossible to swap the names of two tags).
 
-### ID の番号は再利用しない
+### ID numbers are never reused
 
-採番カウンターは状態として持ち、`tags.toml` へ保存する。「現存するタグの最大 + 1」で都度
-求める形にすると、最大 ID のタグを消した瞬間にその番号が空き、次に作ったタグが古い付与を
-引き継いでしまう。
+The numbering counter is held as state and saved to `tags.toml`. If it were computed each time as
+"the maximum among existing tags + 1", the number would become free the moment the tag with the
+largest ID is deleted, and the next tag created would inherit the old assignments.
 
-### 色は固定パレット
+### Colors are a fixed palette
 
-任意の hex を選ばせない理由は 2 つ。ライト/ダークで別の実効色を当てられること（淡い黄色は
-白地で消え、濃い青は暗地で沈む）と、下地に対するコントラスト比をテストで検証できること
-（`tag_badges.rs` の `default_colors_are_visible_on_both_themes` が WCAG 2.1 の非テキスト基準
-3:1 を確認する）。
+There are two reasons for not letting users choose an arbitrary hex value. Different effective
+colors can be applied for light and dark (a pale yellow vanishes on a white background and a dark
+blue sinks on a dark one), and the contrast ratio against the background can be verified by a test
+(`default_colors_are_visible_on_both_themes` in `tag_badges.rs` checks the 3:1 non-text criterion of
+WCAG 2.1).
 
-## アイテム側のキー
+## Keys on the item side
 
-付与先は `VirtualPath::to_canonical_url()` の文字列。ローカルもクラウドも同列に扱える。
+The target of an assignment is the string of `VirtualPath::to_canonical_url()`. Local and cloud are
+handled on the same footing.
 
-**一覧の 1 項目からこのキーを作るのは `item_identity_key`
-（`src/application/navigator/item_location.rs`）だけ。** 付与側（コンテキストメニュー）と
-表示側（装飾器）が同じ関数を通ることで、片方だけ取りこぼす事故が起きない。
+**The only thing that builds this key from one item of the list is `item_identity_key`
+(`src/application/navigator/item_location.rs`).** Because the assigning side (the context menu) and
+the display side (the decorator) go through the same function, the accident of one side dropping
+something cannot happen.
 
-### 「行ける場所」と「同一性」は別物
+### "Navigable location" and "identity" are different things
 
-ピン留め（#657）が欲しいのは**そこへ行ける表現**（`item_canonical_url`）で、Google Drive なら
-`gdrive://root:Google%20Drive/abc123:報告書` のように祖先と表示名を連ねた形になる。
+What pinning (#657) wants is a **representation that lets you go there** (`item_canonical_url`), and
+for Google Drive it takes a form that chains the ancestors and the display name, like
+`gdrive://root:Google%20Drive/abc123:report`.
 
-タグがこれを使うと**ファイルを 1 回リネームしただけでキーが変わり、付けたタグが黙って外れる**
-（移動でも同じ）。検索結果の一覧では項目が `gdrive://abc123` の形で届くため、同じファイルなのに
-通常閲覧時と別のキーになる食い違いも出る。
+If tags used this, **the key would change after renaming a file just once, and the attached tag
+would silently come off** (the same for a move). In a list of search results, items arrive in the
+form `gdrive://abc123`, so a mismatch also occurs where the same file gets a different key from the
+one in ordinary browsing.
 
-そこでタグは、フラット ID のクラウド（Google Drive / Box）では**その項目自身の不透明 ID**
-（`gdrive://abc123`）をキーにする。ID はファイル自身を指し、名前にも置き場所にも依らない。
-ローカル・その他の FS では「行ける場所」と同じ値（パスが同一性そのもの）で、そちらは実体を
-動かすとキーが変わるため**操作のたびに付け替える**（[移動 / リネームへの追従](#移動--リネームへの追従1319)）。
+So for clouds with flat IDs (Google Drive / Box), tags use **the item's own opaque ID**
+(`gdrive://abc123`) as the key. The ID points to the file itself and does not depend on the name or
+the location. For local and other FSes it is the same value as the "navigable location" (the path is
+the identity itself), and since moving the entity there changes the key, **it is re-attached at every
+operation** ([following moves / renames](#following-moves--renames-1319)).
 
-### 導出の例外
+### Exceptions to the derivation
 
-素朴な `current.join(&item.name)` で済むのは普通のフォルダーのときだけで、次の 3 種は別扱いが
-要る（`item_canonical_url` が持つ規則。`item_identity_key` はこれを土台にする）:
+The naive `current.join(&item.name)` is enough only for an ordinary folder, and the following 3 kinds
+need separate handling (the rules held by `item_canonical_url`. `item_identity_key` builds on it):
 
-- **合成一覧**（`pinned://` / `search://` / `tag://{id}`）: 項目は別の場所の実体を指す。
-  `item.path` は現在地の子ではなく、`join` すると `"pinned://\名前"` のようなどこも指さない
-  文字列になる。**`search://` はさらに 1 段深い**（#1774）——行が持つのは基底 FS の
-  **境界パス**であって正規 URL ではないので、基点（`Search { base }`）の側から
-  `VirtualPath::sibling_from_fs_path` で復元する。境界形と正規 URL が食い違うのは
-  SFTP / FTP / WebDAV / S3 / アーカイブで、そこを素の `from_string` に任せると
-  `/home/alice/a.txt` がローカルパスと読まれ、通常閲覧とは別のキーになる。
-  項目ごとに出所 FS が違う `pinned://` / `tag://{id}` は復元する基点を持たない代わりに、
-  行の値が最初から正規 URL になっている。
-- **フラット ID のクラウド**（Google Drive / Box）: アドレスは表示名ではなく不透明 ID。
-  `join(&item.name)` は表示名を ID の位置へ連結し、API は 404 を返す（#774 と同じ罠）。
-- **セクション見出し**（`drives://` / `cloud://` / `wsl://` / `home://`）: 対象外（`None`）。
+- **Synthetic listings** (`pinned://` / `search://` / `tag://{id}`): an item points to an entity in
+  another place. `item.path` is not a child of the current location, and `join` would produce a
+  string that points nowhere, such as `"pinned://\name"`. **`search://` is one level deeper**
+  (#1774) — what the row holds is the **boundary path** of the base FS, not the canonical URL, so it
+  is restored from the base (`Search { base }`) side with `VirtualPath::sibling_from_fs_path`. The
+  boundary form and the canonical URL differ for SFTP / FTP / WebDAV / S3 / archives, and if that
+  were left to a plain `from_string`, `/home/alice/a.txt` would be read as a local path and get a
+  different key from ordinary browsing. `pinned://` / `tag://{id}`, whose items have a different
+  source FS for each item, have no base to restore from, but the value of the row is a canonical URL
+  from the start.
+- **Clouds with flat IDs** (Google Drive / Box): the address is not the display name but an opaque
+  ID. `join(&item.name)` concatenates the display name at the position of the ID, and the API returns
+  404 (the same trap as #774).
+- **Section headings** (`drives://` / `cloud://` / `wsl://` / `home://`): out of scope (`None`).
 
-## 永続化
+## Persistence
 
-実行ファイルの隣の **`tags.toml`**（`config.toml` と同じディレクトリ。導出は
-`infrastructure::app_paths` が単一ソース）。
+**`tags.toml`** next to the executable (in the same directory as `config.toml`. The derivation has
+`infrastructure::app_paths` as its single source).
 
 ```toml
 version = 1
@@ -89,7 +100,7 @@ next_id = 3
 
 [[tags]]
 id = "t1"
-name = "作業中"
+name = "In progress"
 color = "red"
 
 [assignments]
@@ -102,930 +113,1078 @@ under = "file:///C:/work"
 enabled = true
 ```
 
-`config.toml` と分けているのは、設定が終了時に**全体を書き戻す**ため（#1289 / #1290）。同居
-させると、設定が 1 度既定へ落ちた保存でタグまで巻き添えで消える。
+It is kept separate from `config.toml` because the settings are **written back as a whole** on exit
+(#1289 / #1290). If they shared a file, a save in which the settings once fell back to the defaults
+would take the tags down with it.
 
-読めなかった原本は `tags.toml.invalid` へ**複製**して残し、退避できなかったときは以降の保存を
-止める（`ConfigRepository` と同じ規約）。空のタグ集合を書き戻すと、手で付けたタグを取り戻す
-方法が無くなる。
+An original that could not be read is **copied** to `tags.toml.invalid` and kept, and when it could
+not be set aside, later saves are stopped (the same convention as `ConfigRepository`). If an empty
+tag set were written back, there would be no way to recover the tags that were attached by hand.
 
-NTFS の代替データストリーム（ADS）は採らない。移動/コピーで落ち、非 NTFS では消えるため。
+NTFS alternate data streams (ADS) are not adopted. They are lost on a move / copy and vanish on
+non-NTFS.
 
-## 表示
+## Display
 
-- **バッジ**: アイコン枠の**右上**に色の丸。状態オーバーレイ（#479）は右下なので重ならない。
-  同じ隅に複数来たら少しずつずらして重ね、**枠に収まる個数までしか描かない**。
-- **「タグ」列**: 付いているタグ名を定義順に `, ` で連ねる。既定非表示（ヘッダー右クリックで
-  出す）。ソート対象外——先頭タグが同じ行では 2 番目の名前で並ぶことになり、意味のある順序に
-  ならない。タグでまとめて見るのは横断集約ビュー（#1318）の役目。
-- **インフォチップ**（#896）: タグ名を 1 行出す。タグのバッジは `label_key` を持てない（名前は
-  利用者が付けるので静的なメッセージ ID では表せない）ため、ここが色以外の唯一の手掛かりに
-  なる経路。
+- **Badge**: a colored dot at the **upper right** of the icon frame. The state overlay (#479) is at
+  the lower right, so they do not overlap. When several come to the same corner they are shifted
+  slightly and overlapped, and **only as many as fit in the frame are drawn**.
+- **"Tags" column**: the names of the attached tags joined with `, ` in definition order. Hidden by
+  default (shown by right-clicking the header). Not subject to sorting — rows with the same first tag
+  would be ordered by the second name, which is not a meaningful order. Viewing by tag is the job of
+  the cross-aggregation view (#1318).
+- **Info chip** (#896): shows the tag names on one line. A tag badge cannot have a `label_key` (the
+  name is given by the user, so it cannot be expressed by a static message ID), so this is the only
+  route that offers a cue other than color.
 
-並びは**定義順**に揃える。付与した順にすると、同じタグの組でもアイテムごとにバッジと列の並びが
-変わり、一覧を眺めたときに同じ状態だと読み取れない。
+The order is aligned to the **definition order**. If it were the order of assignment, even the same
+set of tags would have the badges and the column ordered differently for each item, and one could not
+read from a glance at the list that they are in the same state.
 
-### タグ自身のアイコン色
+### The tag's own icon color
 
-上の 3 つが「項目に**付いている**タグ」を出すのに対し、**タグそのものを表す行／ノード**
-（`tag://{id}`）は値札 SVG（res 116）を**そのタグの色で焼いて**出す（#1771）。Finder / Files が
-サイドバーのタグを色付きの丸で見せるのと同じで、**タグを選ぶ場面でこそ色が手掛かりになる**
-（名前より先に色で探す）。
+While the 3 above show "the tags **attached** to an item", the **row / node that represents a tag
+itself** (`tag://{id}`) is shown with the price-tag SVG (res 116) **baked in that tag's color**
+(#1771). It is the same as Finder / Files showing the tags in the sidebar as colored dots, and
+**the color is a cue precisely in the scene where you choose a tag** (you look for it by color before
+the name).
 
-対象は 2 か所——ツリーの「タグ」節の子と、`tag://` を開いた一覧の行。**両方が同じ規則で色を
-決める**: `presentation::utils::section_listing_icon` が「どの絵を・どの色で」を返す唯一の点で、
-ツリーの 2 つの入口（初期構築・作り直し）と一覧の適用がそこを通る。決定を分けると、タグを
-1 色足した日にツリーと一覧で違う絵が出る。
+There are 2 targets — the children of the "Tags" section of the tree, and the rows of the list that
+opened `tag://`. **Both decide the color by the same rule**: `presentation::utils::section_listing_icon`
+is the only point that returns "which picture in which color", and the 2 entries of the tree (initial
+construction and rebuild) and the application of the list go through it. If the decision were split,
+on the day one color is added to the tags the tree and the list would show different pictures.
 
-色は**バッジと同じ表**（`tag_badges` の `DEFAULT_COLORS`）から引く。別に持つと行の丸と
-アイコンで色がずれる。
+The color is looked up from the **same table as the badges** (`DEFAULT_COLORS` of `tag_badges`). If
+it were held separately, the color of the dot on a row and of the icon would drift apart.
 
-焼き分けは res_id ではなく**リソースと色の対**でキャッシュする
-（`ItemListView::custom_icon_from_svg(res_id, tint)`）。色を生成 API にだけ通してキーを res_id の
-ままにすると、2 色目が 1 色目のキャッシュを引いて**別タグが同じ絵になる**。
+The baked variants are cached not by res_id but by the **pair of resource and color**
+(`ItemListView::custom_icon_from_svg(res_id, tint)`). If the color were passed only to the
+generation API and the key were left as res_id, the 2nd color would hit the cache of the 1st and
+**different tags would get the same picture**.
 
-**テーマが変わったら焼き直す。** バッジの丸は装飾器が共有の色表を読むので再描画だけで足りるが、
-アイコンは登録済みの iIcon で、色表を組み直しても差し替わらない。焼き直しの口は
-`LayoutController::apply_theme_all` の 1 か所に置く——テーマ・アクセント・ハイコントラスト・
-設定の変更がすべてそこへ集まるため。タグの**色だけ**を変えた確定も、ツリー側の「並びが同じなら
-作り直さない」早期 return を通るので、そこでアイコンだけは当て直す。
+**Rebake when the theme changes.** The badge dots are drawn by the decorator reading the shared color
+table, so a redraw alone is enough, but the icon is an already registered iIcon and is not replaced
+even if the color table is rebuilt. The entry for rebaking is placed in one place,
+`LayoutController::apply_theme_all` — because changes of the theme, the accent, high contrast and the
+settings all gather there. A commit that changes **only the color** of a tag also passes through the
+tree side's early return "do not rebuild if the order is the same", so only the icons are reapplied
+there.
 
-**タブ（`tag://{id}`）には色を出さない。** タブアイコンの取得口（`icon_helper::get_tab_icon`）は
-`VirtualPath` 1 つしか受け取らず色表へ手が届かないうえ、タブ名が `タグ: 作業中` と既に
-「どのタグか」を出している。
+**No color is shown on the tab (`tag://{id}`).** The entry for obtaining a tab icon
+(`icon_helper::get_tab_icon`) accepts only a single `VirtualPath` and cannot reach the color table,
+and moreover the tab name already says "which tag" as `Tag: In progress`.
 
-### 出さない条件
+### Conditions for not showing
 
-**ハイコントラスト表示中に止めるのは「色の丸」だけ。** タグ名・「タグ」列・インフォチップ・
-付与/解除メニューは残す。独自色を混ぜないのが目的（#905 / #865 / #479 と同じ判断）であって、
-機能を止めるのが目的ではない——ここを 1 つのフラグにまとめると、ハイコントラスト利用者だけが
-非色覚的な手掛かり（タグ名）まで失い、付与も管理もできなくなる。
+**What stops during high-contrast display is only the "colored dot".** The tag names, the "Tags"
+column, the info chip and the assign / remove menu remain. The purpose is not to mix in custom colors
+(the same decision as #905 / #865 / #479), not to stop the feature — if this were folded into a single
+flag, only high-contrast users would also lose the non-color cue (the tag name) and could neither
+assign nor manage.
 
-`[tags] enabled = false`（既定は true）は利用者自身の明示的なオプトアウトなので、こちらは
-バッジ・列・メニューをすべて止める。付与そのものは消えないので、戻せばそのまま出る。
+`[tags] enabled = false` (the default is true) is the user's own explicit opt-out, so this one stops
+the badges, the column and the menu entirely. The assignments themselves do not vanish, so if it is
+turned back on they appear as they were.
 
-したがって軸は 2 つある:
+There are therefore 2 axes:
 
-| 軸 | 決めるもの | ハイコントラストで |
+| Axis | What it decides | In high contrast |
 | --- | --- | --- |
-| `TagState::is_active`（設定） | メニュー・列の値・チップ | 落ちない |
-| 色表が空でないか | アイコン隅の色の丸／タグ自身のアイコン色（#1771） | 落ちる |
+| `TagState::is_active` (the setting) | Menu, column values, chip | Does not drop |
+| Whether the color table is non-empty | The colored dot at the icon corner / the tag's own icon color (#1771) | Drops |
 
-ハイコントラストではタグのノードと `tag://` の行も**素の値札アイコン**へ戻る（色を止めるだけで、
-ノードも名前も消さない）。
+In high contrast, the tag nodes and the rows of `tag://` also go back to the **plain price-tag icon**
+(only the color is stopped, and neither the nodes nor the names are removed).
 
-バッジと列の値はどちらも同じ装飾器が同じ表から埋めるので、「バッジは出るのに列は空」という
-食い違いは起こらない（色を描けないときに列だけが残るのは、上記のとおり意図した挙動）。
+The badge and column values are both filled in by the same decorator from the same table, so the
+mismatch "the badge appears but the column is empty" does not occur (the column alone remaining when
+colors cannot be drawn is the intended behavior, as above).
 
-## 付与 / 解除
+## Assigning / removing
 
-項目を右クリック →「タグ」サブメニュー。登録済みタグが並び、**選択の全部に付いているタグだけ**
-チェックが立つ。
+Right-click an item → the "Tags" submenu. The registered tags are listed, and **only the tags that
+are attached to all of the selection** are checked.
 
-トグルの意味は「全部に付いていれば外す、そうでなければ全部に付ける」。一部だけ付いている状態
-からは**付ける側へ倒す**——外す側へ倒すと、付けようとして押したのに何も付かず、しかも既に
-付いていたものまで消える。メニューのチェックも同じ判定なので、見えている状態と押した結果が
-一致する。
+The meaning of the toggle is "remove if attached to all, otherwise attach to all". From a state where
+only some are attached, it **tilts toward attaching** — if it tilted toward removing, pressing to
+attach would attach nothing and would even remove what was already attached. The menu's check uses
+the same decision, so the visible state and the result of pressing agree.
 
-ごみ箱の中の項目には出さない（元の場所へ戻る前提のもので、今のパスに付けても復元後には残らない）。
+It is not shown for items in the Recycle Bin (they are meant to go back to their original place, and
+a tag attached to the current path would not remain after restoration).
 
-メニュー ID は動的帯（`TAG_CMD_FIRST` = `0x3000`、1024 枠）。並び順 index を id に載せ、受信側は
-同じ関数（`TagController::tags`）で同じ並びを引く（#884 のテンプレート・#867 のユーザー
-コマンドと同じ作法）。
+The menu IDs are a dynamic band (`TAG_CMD_FIRST` = `0x3000`, 1024 slots). The index of the order is
+carried in the id, and the receiving side looks up the same order with the same function
+(`TagController::tags`) (the same manner as the template of #884 and the user commands of #867).
 
-帯は以前 64 枠で、65 件目以降のタグは黙って載らなかった。一時タグ（#1769）は作成順で常に末尾に
-来るので、上限に当たると**作ったばかりの作業セット**から付け外しできなくなる（#2251）。いまは
-1024 枠まで載せ（ポップアップは作業領域を超えるとスクロールする）、それでも溢れた分は末尾に
-「ほか N 件は表示していません」を無効項目で出す。1024 件を超えて溢れたタグ（末尾に来る一時タグを
-含む）は、メニューとクイック付与からは付け外しできない——その場合の入口はツリーの「タグ」節の
-タグノードへの D&D（下記、帯を使わないので上限が無い）で、外すのは「すべてのタグを外す」
-（個別には外せない）。1024 件は手で作るタグの数として現実的に届かない上限として置いている。
-載せるのは常に並びの**先頭から**で、並び順は
-変えない（index を id に載せる規約と、管理ダイアログの選択 index を崩さないため）。タグ項目を
-積むのはサブメニューとクイック付与ポップアップで共通の `TagController::add_tag_items` 1 か所。
+The band used to be 64 slots, and tags from the 65th onward were silently not listed. A temporary tag
+(#1769) always comes at the end in creation order, so when the limit is hit, you **can no longer
+attach or remove from the working set you just created** (#2251). It now lists up to 1024 slots (the
+popup scrolls when it exceeds the work area), and for what still overflows, it shows "{ $count } more
+not shown" at the end as a disabled item. Tags that overflow beyond 1024 (including a temporary tag
+that comes at the end) cannot be attached or removed from the menu and the quick assignment — the
+entry in that case is drag and drop onto a tag node of the "Tags" section of the tree (below; it
+does not use the band, so there is no limit), and removing is done with "Remove All Tags" (they cannot
+be removed individually). 1024 is set as a limit that is not realistically reached as a number of
+tags made by hand. What is listed is always **from the head** of the order, and the order is not
+changed (to preserve the convention of carrying the index in the id and the selection index of the
+management dialog). The single place that stacks the tag items, common to the submenu and the quick
+assignment popup, is `TagController::add_tag_items`.
 
-### サイドバーのタグノードへ D&D（#1770）
+### Drag and drop onto a tag node in the tree (#1770)
 
-ツリーの「タグ」節に並ぶタグノード（`tag://{id}`）へ項目をドラッグ＆ドロップすると、そのタグを
-付与する（Files の「サイドバーのタグへドロップ」と同じ挙動）。付与は右クリックの「タグ」
-サブメニューやクイック付与ポップアップと同じ**付ける一方**の操作で、トグルではない——既に
-付いている項目を落としても外れない。確認ダイアログも履歴（Undo）も無く、変更が 1 件でもあれば
-右クリック付与と同じ後始末（`tags.toml` の保存・バッジの再描画・横断集約ビューとツリーの追従）
-が走る。
+Dragging and dropping an item onto a tag node (`tag://{id}`) listed in the "Tags" section of the tree
+assigns that tag (the same behavior as Files' "drop onto a tag in the sidebar"). The assignment is
+the same **attach-only** operation as the right-click "Tags" submenu and the quick assignment popup,
+not a toggle — dropping an item that is already attached does not remove it. There is neither a
+confirmation dialog nor history (Undo), and if there is even one change, the same cleanup as the
+right-click assignment runs (saving `tags.toml`, redrawing the badges, and following in the
+cross-aggregation view and the tree).
 
-付与対象の同一性キーは **FS 境界形へ落とす前の値**から導く（`TagController::drag_source_keys`）。
-一覧の選択は右クリックの「タグ」と同じ `selected_targets`（`item_identity_key`）、ツリーの
-ノードは `item_map` の `VirtualPath` から `location_identity_key`（#1050 のその場改名と同じ）。
-外部（Explorer などからの `CF_HDROP`、または自インスタンス発の OLE ドラッグ）は落ちてきた
-ローカルパス自身の正規 URL（`tag_follow::source_keys(None, …)`）。どれも
-[「行ける場所」と「同一性」は別物](#行ける場所と同一性は別物)の規則を通る。
+The identity key of the assigned target is derived from the **value before it is dropped to the FS
+boundary form** (`TagController::drag_source_keys`). For a selection in the list it is
+`selected_targets` (`item_identity_key`), the same as the right-click "Tags"; for a node of the tree,
+`location_identity_key` from the `VirtualPath` in `item_map` (the same as the in-place rename of
+#1050). For external drags (`CF_HDROP` from Explorer or similar, or an OLE drag originating from the
+own instance), it is the canonical URL of the dropped local path itself
+(`tag_follow::source_keys(None, …)`). All of them go through the rule of
+["Navigable location" and "identity" are different things](#navigable-location-and-identity-are-different-things).
 
-**転送の項目列（`TransferSource::path`）からは導かない。** あちらは FS 境界形で、ツリーの
-Google Drive / Box ノードは末尾 ID だけ、横断集約一覧（`tag://{id}` / `pinned://`）の接続型 FS の
-行は `/home/alice/a.txt` になってスキームを失う。そこから `identity_key_of` を引くと
-`file:///…` という誰も指さないキーへ付き、ドロップは受理されるのにバッジにも集約ビューにも
-現れない（PR#2068 レビュー P2）。ローカルの通常一覧では境界形と正規形が一致するので、そこだけ
-見ていると気づけない。同じ理由で、スプリング遷移（#902）の凍結ソースは `sources` から導き直さず
-**キーそのもの**（`FrozenDragSource::tag_keys`）を持つ。
+**It is not derived from the transfer's item list (`TransferSource::path`).** That is the FS boundary
+form, and for a Google Drive / Box node of the tree it is only the trailing ID, and for a row of a
+connection file system in a cross-aggregation list (`tag://{id}` / `pinned://`) it becomes
+`/home/alice/a.txt` and loses its scheme. If `identity_key_of` is looked up from there, it attaches to
+a key like `file:///…` that nobody points to, and the drop is accepted but appears neither on the
+badge nor in the aggregation view (PR#2068 review P2). In an ordinary local list the boundary form
+and the canonical form coincide, so one cannot notice if looking only there. For the same reason, the
+frozen source of spring navigation (#902) is not re-derived from `sources` but holds the **keys
+themselves** (`FrozenDragSource::tag_keys`).
 
-キーを 1 つも導けない場所（ごみ箱の中の項目など）は明示のガード無しに自然に外れ、定義の無い
-タグ ID へ落としても何も起きない。
+A place where not a single key can be derived (an item in the Recycle Bin, for example) naturally
+falls out without an explicit guard, and dropping onto a tag ID with no definition does nothing.
 
-ドロップの可否カーソルは常に **Link**（リンクの絵）で、キーを 1 つでも導けるかどうかだけで
-決まる。コピーでも移動でもないので Ctrl / Shift の修飾キーは見ず、転送の門番
-（`evaluate_drop`）も通らない。**ドラッグ元の `dwOKEffects` に link が要る**——OLE はドロップ先の
-答えを元の許可でマスクするので、無いと NONE＝禁止カーソルになる。ローカルの `CF_HDROP`
-（`drag_source.rs`）は元から含み、クラウド / アーカイブの仮想ドラッグ
-（`virtual_data_object::ok_effects`）にも含めた。link は元削除の判定で move に数えないので、
-外部のドロップ先が link を選んでも出所は消えない。
+The allowed/not-allowed cursor of the drop is always **Link** (the link picture) and is decided only
+by whether at least one key can be derived. It is neither copy nor move, so the Ctrl / Shift
+modifier keys are not looked at, and it does not pass through the transfer gatekeeper
+(`evaluate_drop`) either. **The drag source's `dwOKEffects` needs link** — OLE masks the drop
+target's answer by the source's permission, so without it the result is NONE = the not-allowed
+cursor. The local `CF_HDROP` (`drag_source.rs`) includes it from the start, and it was added to the
+virtual drag for clouds / archives (`virtual_data_object::ok_effects`) as well. Link is not counted
+as a move in the decision to delete the source, so even if an external drop target chooses link the
+source is not deleted.
 
-セクションの見出し行（`tag://` 自身）はどのタグに付けるか決まらないため宛先にしない。右ボタンで
-ドラッグしてドロップ時メニュー（コピー / 移動 / ショートカット作成）を出す経路でも、宛先が
-タグノードならメニューを出さずそのまま付与する。
+The section's heading row (`tag://` itself) is not made a destination because it is not decided
+which tag to attach to. Even on the route where dragging with the right button shows the drop-time
+menu (copy / move / create shortcut), if the destination is a tag node the menu is not shown and it
+assigns directly.
 
-範囲外: 一覧ペインで `tag://` を開いたときに並ぶタグ行（セクション見出し配下は宛先にしない）と、
-タブ帯の `tag://{id}` タブへのドロップ（合成ビューとして従来どおり拒否する）。詳細は
-[treeview.md のタグノードへのドロップ](treeview.md#タグノードへのドロップはタグの付与1770)を
-参照。
+Out of scope: the tag rows listed when `tag://` is opened in a list pane (those under the section
+heading are not made destinations), and a drop onto a `tag://{id}` tab on the tab strip (rejected as
+before, as a synthetic view). For details, see
+[treeview.md, dropping onto a tag node](treeview.md#dropping-onto-a-tag-node-assigns-the-tag-1770).
 
-### 詳細タブのタグチップ（#1507）
+### Tag chips on the details tab (#1507)
 
-プレビューペインの詳細タブは、出している対象（カーソル行、マーク 2 件以上ならそのマーク全部）の
-タグをチップで並べる。複数のときは**全部に付いているタグだけ**。チップのクリックはそのタグの
-集約（`tag://{id}`）へアクティブペインを移動し（ツリーの「タグ」節と同じ `navigate_to_path`）、
-「×」は対象全部から**手動付与だけ**を外す。「×」を出すのはメニューのチェックと同じ判定
-（`menu_state_for` がチェック済みかつ押せる）のときだけで、ルールだけが配るタグには出さない。
-「＋」はクイック付与ポップアップ（下記）を「＋」の位置に開く。
+The details tab of the preview pane lines up the tags of the shown target (the cursor row, or all the
+marks if there are 2 or more marks) as chips. When there are several, **only the tags attached to all
+of them**. Clicking a chip moves the active pane to that tag's aggregation (`tag://{id}`) (the same
+`navigate_to_path` as the "Tags" section of the tree), and "×" removes **only the manual assignment**
+from all of the target. "×" is shown only when it is the same decision as the menu's check
+(`menu_state_for` is checked and pressable), and is not shown for a tag that only a rule hands out.
+"+" opens the quick assignment popup (below) at the position of "+".
 
-**マーク 1 件でカーソルが別の行にあるときはタグ節を出さない。** 詳細はカーソル行を出すが、
-ポップアップの対象（`selected_targets`）はマークの行なので、出している行と操作される行が食い違う。
-付け外しの後の追従は `refresh_tag_views` の末尾 1 か所（`persist_and_refresh` の全呼び出しが通る）。
+**When there is 1 mark and the cursor is on a different row, the tag section is not shown.** The details
+tab shows the cursor row, but the target of the popup (`selected_targets`) is the marked row, so the
+row being shown and the row being operated on disagree. The follow-up after attaching / removing is
+in one place at the end of `refresh_tag_views` (every call of `persist_and_refresh` goes through it).
 
-**キーボード（#2611）。** ホスト自身にフォーカスがある詳細タブでは、修飾なしの `←` `→` `Home` `End`
-でチップを選び、`Enter` で押し（タグへ移動／「＋」はポップアップ）、`Delete` で「×」を押す。選べる
-停止点は描画・当たり判定と同じ配置（`chip_layout`）から作る `chip_stops`——`Open` と `Add` だけで、
-「×」の半分は停止点にしない。収まらず配置から落ちたチップはマウスと同じくキーでも選べない。押す操作は
-マウスと同じ `post_info_pane_chip` へ合流する。キーを消費するのはチップがあるときだけで、`Delete` は
-選択中が「×」付きのときだけ（#1379）。選択位置は `set_info` をまたいで保ち（外した後は同じ位置＝
-次のチップへ）、タブの切替で先頭へ戻る。選択中のチップには、フォーカスがあるときだけ `text` 色の
-2px 枠を描く（通常の枠は 1px の `border`。ハイコントラストでも太さで区別できる）。支援技術には、
-詳細ペインのタブ帯・タグのチップ・「×」・「＋」を #2612 で MSAA として公開済み（UIA は未対応）。
-公開の形は [アクセシビリティ](../../development/accessibility.md) を参照。
+**Keyboard (#2611).** On the details tab, when the host itself has focus, the unmodified `←` `→`
+`Home` `End` select a chip, `Enter` presses it (move to the tag / "+" opens the popup), and `Delete`
+presses "×". The stops that can be selected are `chip_stops`, built from the same layout as drawing
+and hit testing (`chip_layout`) — only `Open` and `Add`; the "×" half is not made a stop. A chip that
+did not fit and dropped out of the layout cannot be selected by key either, the same as with the
+mouse. The pressing action merges into the same `post_info_pane_chip` as the mouse. Keys are consumed
+only when there are chips, and `Delete` only when the selected one has an "×" (#1379). The selection
+position is kept across `set_info` (after removal, the same position = the next chip) and returns to
+the head on a tab switch. The selected chip gets a 2px frame in the `text` color only while it has
+focus (the normal frame is the 1px `border`; it can be told apart by thickness even in high
+contrast). For assistive technology, the tab strip of the details pane, the tag chips, "×" and "+"
+were already exposed as MSAA in #2612 (UIA is not supported). For the shape of the exposure, see
+[Accessibility](../../development/accessibility.md).
 
-### キーボードでのクイック付与（#1410）
+### Quick assignment from the keyboard (#1410)
 
-タグを並べる場所は 2 つある——右クリックの「タグ」サブメニューと、コマンド `tag-items` が開く
-**クイック付与ポップアップ**。中身は同じで、違うのは開き方と、末尾に「すべてのタグを外す」を
-置くかどうかだけである。
+There are 2 places where tags are listed — the right-click "Tags" submenu and the **quick assignment
+popup** that the command `tag-items` opens. The contents are the same, and the only differences are
+how it is opened and whether "Remove All Tags" is placed at the end.
 
-**先頭 9 件のラベルには数字キーのアクセラレータ（`&1`〜`&9`）を付ける**（両方に付く。タグの
-ラベルを組むのは `TagController::menu_label` 1 か所で、番号付けと `&` の逃がし方そのものは
-**動的に並べるポップアップで共通**の `menu_builder::numbered_label` が持つ——開くアプリの選択
-メニュー #1919 と同じ規約で並ぶ）。自前ポップアップは `DT_HIDEPREFIX` で描くので
-`&` は画面に出ず、「`1 作業中`」のように番号だけが見える。アクセラレータが一意なら
-`popup_menu` が押した時点で確定して閉じるので、**打鍵 1 つで付与 / 解除が決まる**。
+**The labels of the first 9 get number-key accelerators (`&1` to `&9`)** (both get them. The tag
+label is built in one place, `TagController::menu_label`, and the numbering and the way `&` is escaped
+are held by `menu_builder::numbered_label`, **common to the dynamically listed popups** — they are
+lined up by the same convention as the Open With selection menu, #1919). The self-made popup draws
+with `DT_HIDEPREFIX`, so the `&` does not appear on the screen and only the number is visible, as in
+"`1 In progress`". If the accelerator is unique, `popup_menu` commits and closes at the moment of
+pressing, so **a single keystroke decides the assignment / removal**.
 
-- **10 件目以降には番号を振らない。** `10` は 1 打鍵目が `1` と区別できず、1 件目と取り合いに
-  なる。番号のない項目のアクセラレータは、`&` を持たない文言の既定どおり**名前の先頭文字**に
-  落ちる（`layout::mnemonic`）。
-- **タグ名の中の `&` は `&&` へ逃がす。** 逃がさないと名前の一部が画面から消え（`A&B` → `AB`）、
-  消えた文字がその項目のアクセラレータを奪う。番号を振った項目では、`mnemonic` が読むのが
-  **最初の** `&` なので、番号のほうが無効になる。名前は利用者が付けるので `&` は普通に入りうる。
+- **No numbers are given from the 10th onward.** For `10`, the 1st keystroke cannot be told apart from
+  `1`, and it would compete with the 1st item. The accelerator of an item without a number falls to
+  the **first character of the name**, as is the default for text that has no `&` (`layout::mnemonic`).
+- **An `&` in a tag name is escaped to `&&`.** If it is not escaped, part of the name disappears from
+  the screen (`A&B` → `AB`), and the vanished character steals the accelerator of that item. For a
+  numbered item, what `mnemonic` reads is the **first** `&`, so the number becomes invalid. The name is
+  given by the user, so `&` can perfectly well appear in it.
 
-ポップアップは選ばれた id を**そのままタグ帯として `WM_COMMAND` へ戻す**
-（`popup_host::forward_as_command`）。並び順 index を載せた帯を `WM_COMMAND` へ流すのは #1440 が
-禁じた形だが、それが成り立たないのは**受信側が設定を読み直す**ユーザーコマンド（#867）の話で、
-こちらの受信側が引くのはメモリ上の同じタグ一覧である。転送が同期送信で、閉じてから捌かれるまでに
-メッセージが 1 通も挟まらないことも効いている。
+The popup **returns the chosen id as it is to `WM_COMMAND` as a tag-band id**
+(`popup_host::forward_as_command`). Passing a band that carries an order index to `WM_COMMAND` is the
+form that #1440 forbade, but that does not hold here: that concerns user commands (#867), whose
+**receiving side re-reads the settings**, whereas what the receiving side here looks up is the same
+in-memory tag list. It also matters that the forwarding is a synchronous send, and not a single message
+gets in between closing and being handled.
 
-**既定キーは持たない**（#1379 の原則 1「空いているからといって配らない」）。`[keybindings]` に
-`tag-items` と書けば好きな chord へ割り当てられる。
+**There is no default key** (principle 1 of #1379, "do not hand out a key just because it is free").
+If you write `tag-items` in `[keybindings]`, it can be assigned to any chord you like.
 
-### すべてのタグを外す（#1410）
+### Remove All Tags (#1410)
 
-選択項目に付いているタグを一括で落とす（`clear-tags`）。個々のトグルを繰り返す代わりの一発操作
-で、対象はタグ帯のトグルとまったく同じ「アクティブペインの選択」。
+Drops the tags attached to the selected items in one go (`clear-tags`). It is a one-shot operation
+in place of repeating the individual toggles, and the target is exactly the same as the toggle of the
+tag band: "the active pane's selection".
 
-**確認は挟まず、履歴にも積まない。** 付け外しと同じくタグ付与そのものの編集で、同じ操作を
-繰り返せば付け直せる。[見つからない付与の掃除](#見つからない付与の掃除)が確認を挟むのは、落ちる
-対象が画面に見えていないからで、こちらは選択そのものが対象である。
+**No confirmation is inserted and nothing is put in the history.** Like attaching / removing, it is
+an edit of tag assignment itself, and repeating the same operation attaches them again.
+[Sweeping missing assignments](#sweeping-missing-assignments) inserts a confirmation because what
+would be dropped is not visible on the screen, whereas here the selection itself is the target.
 
-有効 / 無効は「選択のどれか 1 つでもタグが付いているか」で決め、**ポップアップと右クリックの
-サブメニューが同じ関数を通る**（`TagController::add_clear_item`）。判定を 2 か所に書くと、
-片方だけ押せる状態が生まれる。
+Enabled / disabled is decided by "whether any one of the selection has a tag attached", and **the
+popup and the right-click submenu go through the same function** (`TagController::add_clear_item`). If
+the decision were written in 2 places, a state where only one side can be pressed would arise.
 
-### 押せる場所からは黙って落とさない
+### Do not drop silently from a place where it can be pressed
 
-右クリックのサブメニューは条件が揃わなければ**出ない**ので理由が要らない。一方、コマンド
-パレットと `[keybindings]` からはいつでも起動できるため、何も起きないと「効かないキー」に見える。
-`tag-items` / `clear-tags` は次の 3 つをトーストで返す。
+The right-click submenu **does not appear** unless its conditions are met, so no reason is needed. On
+the other hand, the command palette and `[keybindings]` can launch it at any time, so if nothing
+happens it looks like a "key that does not work". `tag-items` / `clear-tags` return the following 3
+by toast.
 
-| 条件 | 理由 |
+| Condition | Reason |
 | --- | --- |
-| `[tags] enabled = false` | 利用者自身のオプトアウト（[出さない条件](#出さない条件)） |
-| ごみ箱の中 | 今のパスに付けても復元後には残らない |
-| 選択が無い / 同一性キーを作れない場所 | 付ける先が決まらない |
+| `[tags] enabled = false` | The user's own opt-out ([conditions for not showing](#conditions-for-not-showing)) |
+| Inside the Recycle Bin | A tag attached to the current path would not remain after restoration |
+| No selection / a place where no identity key can be built | What to attach to is not decided |
 
-`new-temporary-tag`（[一時タグ](#一時タグ1769)）も同じ 3 つを同じ文言で返す。
+`new-temporary-tag` ([temporary tags](#temporary-tags-1769)) also returns the same 3 with the same
+wording.
 
-## 一時タグ（#1769）
+## Temporary tags (#1769)
 
-複数フォルダーにまたがる**使い捨ての作業セット**。#1353 で `list://` を作らないと決めた際、
-静的なエントリ集合の器は `tag://` に一本化した。そのうえで残った「残骸を残さない」寿命の扱いが
-これで、器（付与表・`tag://{id}` の集約・ツリーのノード）は通常タグとまったく同じものを使う。
+A **disposable working set** that spans multiple folders. When it was decided in #1353 not to make
+`list://`, the container for a static set of entries was unified into `tag://`. What remained after
+that is the handling of the "leave no remnants" lifetime, which is this, and the container (the
+assignment table, the aggregation of `tag://{id}` and the tree node) uses exactly the same thing as
+ordinary tags.
 
-| 論点 | 決めたこと |
+| Point | Decision |
 | --- | --- |
-| 永続化 | **`tags.toml` に書かない**（メモリだけ）。定義・付与・そのタグを指す自動付与ルールのすべて |
-| 破棄 | **プロセスの終了**で消える（書いていないので何もしなくてよい）。途中で消すなら管理ダイアログの「削除」 |
-| 作成 | コマンド `new-temporary-tag`（選択項目を新しい一時タグにまとめる）と、管理ダイアログの「一時タグ」チェック |
-| 見せ方 | 通常タグと混ぜ、場所・選択肢として出す面で名前に「（一時）」を付ける |
+| Persistence | **Not written to `tags.toml`** (memory only). All of the definition, the assignments and the auto-tagging rules that point to that tag |
+| Discarding | Disappears at **process exit** (nothing needs to be done since it is not written). To remove it midway, use "Delete" in the management dialog |
+| Creation | The command `new-temporary-tag` (groups the selected items into a new temporary tag) and the "Temporary" checkbox of the management dialog |
+| Presentation | Mixed with ordinary tags; on the surfaces that show it as a place or a choice, " (temporary)" is added to the name |
 
-### 保存から除く関門は 1 つ
+### There is one gate that excludes it from saving
 
-`tags.toml` を書く本番の経路は `TagController::persist_and_refresh` の
-`repo.save(&store.snapshot())` だけなので、**`TagManager::snapshot()` 自体が一時タグを除いた
-「保存用の姿」を返す**。一時タグの定義を落とし、付与表の各キーからその ID を抜き（空になった
-キーは落とす）、そのタグを指すルールも除く。呼び出し側は一時かどうかを意識しない。
+The only production route that writes `tags.toml` is `repo.save(&store.snapshot())` of
+`TagController::persist_and_refresh`, so **`TagManager::snapshot()` itself returns the "form for
+saving" with the temporary tags removed**. It drops the definitions of temporary tags, removes that ID
+from each key of the assignment table (dropping keys that became empty), and also removes the rules
+that point to that tag. The caller is not aware of whether a tag is temporary.
 
-**採番カウンター（`next_id`）は除かない。** 一時タグが使った番号（例 `t7`）を書き残さないと、
-次回起動後に作った通常タグが同じ番号を再利用し、タブ・履歴・登録フォルダーに残った `tag://t7`
-が無関係のタグを指してしまう（[ID の番号は再利用しない](#id-の番号は再利用しない)と同じ理由）。
-一時タグを作ったときにも `persist_and_refresh` を通すのは、このカウンターを保存するため
-（とツリー・集約ビューの追従のため）である。
+**The numbering counter (`next_id`) is not removed.** If the number a temporary tag used (e.g. `t7`)
+were not written out, an ordinary tag created after the next startup would reuse the same number, and
+the `tag://t7` left in tabs, history and bookmarks would point to an unrelated tag (the same reason as
+[ID numbers are never reused](#id-numbers-are-never-reused)). The reason for also going through
+`persist_and_refresh` when a temporary tag is created is to save this counter (and to follow in the
+tree and the aggregation view).
 
-書いてから起動時に捨てる形を採らないのは、落ちたときに残骸がファイルへ残るのを避けるため。
-常駐モード（#1441）ではプロセスが生きている限り残る——「終了」はトレイ格納ではなく
-プロセスの終了を指す。
+The form "write it and then discard it at startup" is not adopted, to avoid remnants staying in the
+file when it crashes. In resident mode (#1441) it remains as long as the process lives — "exit" means
+the end of the process, not storing in the tray.
 
-### 作成
+### Creation
 
-`new-temporary-tag`（別名 `temp-tag` / `work-set`）は、アクティブペインの選択項目を新しい一時
-タグに付けて、名前と件数をトーストで知らせる。入口は右クリックの「タグ」サブメニューと
-クイック付与ポップアップの「新しい一時タグにまとめる」、コマンドパレット、`[keybindings]` で、
-すべて同じ `IDM_TAGS_NEW_TEMPORARY` → `TagController::handle_new_temporary_tag` に合流する。
-メニュー項目の可否は両方のメニューで `TagController::add_temporary_item` を通す。**既定キーは
-持たない**（#1379 の原則 1）。
+`new-temporary-tag` (aliases `temp-tag` / `work-set`) attaches the active pane's selected items to a
+new temporary tag and reports the name and the count by toast. The entries are the right-click "Tags"
+submenu, "Group into New Temporary Tag" of the quick assignment popup, the command palette and
+`[keybindings]`, and all of them merge into the same `IDM_TAGS_NEW_TEMPORARY` →
+`TagController::handle_new_temporary_tag`. The enabled state of the menu item goes through
+`TagController::add_temporary_item` for both menus. **There is no default key** (principle 1 of #1379).
 
-- **名前は自動採番**（`作業セット 1`・`作業セット 2` …）。番号はプロセス内のカウンターで、
-  永続化しない。打鍵 1 つで作れることを優先し、名前は尋ねない（改名は管理ダイアログで行える）。
-- **色はグレー固定**。色は利用者が選ぶ属性なので、一時かどうかの手掛かりには使わない。
-- 選択から同一性キーを 1 つも作れなければ何も作らない（番号も消費しない）。
+- **The name is numbered automatically** (`Work set 1`, `Work set 2` …). The number is an in-process
+  counter and is not persisted. Being able to create it with a single keystroke takes priority, so the
+  name is not asked (renaming can be done in the management dialog).
+- **The color is fixed to gray.** The color is an attribute the user chooses, so it is not used as a
+  cue for whether a tag is temporary.
+- If not a single identity key can be built from the selection, nothing is created (the number is not
+  consumed either).
 
-管理ダイアログの「一時タグ（終了時に破棄）」チェックは、作成時の指定と**切り替え**を兼ねる。
-既存の一時タグのチェックを外して「更新」すると通常タグへ**昇格**し、次の保存から `tags.toml`
-に載る（作業セットを残したくなったときに作り直さずに済む）。逆向き（通常 → 一時への**降格**）
-も同じ操作でできるが、こちらは確認を挟む——降格した瞬間にそのタグと付与は `tags.toml` から
-消え、アプリの終了時には破棄される。取り返しが効かない点は削除と同じなので、付与件数を文面に
-出して確認する（`confirm_demote`）。確認は名前・色を含むどの変更よりも先に取り、「いいえ」なら
-その「更新」全体を取り消して入力欄を現在値へ戻す（一部だけ反映すると、キャンセルした操作の
-残りが閉じたときに保存される）。
+The "Temporary (discarded on exit)" checkbox of the management dialog doubles as the specification at
+creation and a **switch**. Unchecking an existing temporary tag and pressing "Update" **promotes** it to
+an ordinary tag, and it goes into `tags.toml` from the next save (so you need not recreate it when you
+decide to keep a working set). The reverse direction (**demoting** ordinary → temporary) can be done by
+the same operation, but this one inserts a confirmation — the moment it is demoted, that tag and its
+assignments vanish from `tags.toml` and are discarded when the application exits. It cannot be undone,
+the same as deletion, so the number of assignments is put in the text for the confirmation
+(`confirm_demote`). The confirmation is taken before any change, including the name and the color, and
+if the answer is "No", that whole "Update" is canceled and the input fields are returned to the current
+values (if only part were reflected, the rest of the canceled operation would be saved when closing).
 
-### 見せ方
+### Presentation
 
-色では区別できない（#1317 のとおり利用者が選ぶ）ので、**名前に「（一時）」を付ける**。付けるのは
-タグを**場所・選択肢として**出す面だけで、組み立ては `tag_aggregate_filesystem::tag_label` が
-単一ソース。
+It cannot be told apart by color (the user chooses it, as in #1317), so **" (temporary)" is added to
+the name**. It is added only on the surfaces that show the tag **as a place or a choice**, and the
+assembly has `tag_aggregate_filesystem::tag_label` as the single source.
 
-| 面 | 表示 |
+| Surface | Display |
 | --- | --- |
-| ツリーの「タグ」節・`tag://` の一覧（`build_tag_children`） | `作業セット 1（一時）` |
-| タブ・パンくず（`tag_display_name` 経由） | 同上（タブは `タグ: 作業セット 1（一時）`） |
-| 右クリックの「タグ」サブメニュー・クイック付与ポップアップ | 同上 |
-| 管理ダイアログの一覧・自動付与ルールダイアログ | 同上 |
-| 項目側（バッジ・「タグ」列・インフォチップ）・`tag:` 検索 | 素の名前（`作業セット 1`） |
+| The "Tags" section of the tree and the `tag://` listing (`build_tag_children`) | `Work set 1 (temporary)` |
+| Tab and breadcrumb (via `tag_display_name`) | Same as above (the tab is `Tag: Work set 1 (temporary)`) |
+| The right-click "Tags" submenu and the quick assignment popup | Same as above |
+| The list of the management dialog and the auto-tagging rules dialog | Same as above |
+| Item side (badge, "Tags" column, info chip) and `tag:` search | The plain name (`Work set 1`) |
 
-項目側に付けないのは、1 行に何個も並ぶ場所で接尾辞が繰り返されると読みにくいため。`tag:` の
-照合は名前で行うので、表示用の接尾辞を混ぜると一致しなくなる。
+It is not added on the item side because a suffix repeated in a place where many are lined up on one
+row is hard to read. The matching of `tag:` is done by name, so mixing in a display suffix would make
+it stop matching.
 
-並びは通常タグと混ぜたまま作成順を保つ。一時タグだけ末尾へ寄せると、メニューの並び順 index
-（`TAG_CMD_FIRST + index`）と管理ダイアログの選択 index が前提とする「作成順」が崩れる。
+The order is kept as creation order, mixed with ordinary tags. If only temporary tags were moved to the
+end, the "creation order" that the menu's order index (`TAG_CMD_FIRST + index`) and the management
+dialog's selection index presuppose would break.
 
-設定のインポート（`layout_controller.rs` の再読込が `load_state` で `tags.toml` の内容へ丸ごと
-置き換える）では、一時タグもまとめて消える。一時タグはメモリ上にしかなく、インポートは
-定義・付与・ルールの全体を原本で置き換える操作なので、除外の余地がない。
+On importing settings (the reload in `layout_controller.rs` replaces the whole content of `tags.toml`
+with `load_state`), the temporary tags also vanish together. Temporary tags exist only in memory, and
+the import is an operation that replaces the whole of the definitions, assignments and rules with the
+original, so there is no room to exclude them.
 
-### 範囲外
+### Out of scope
 
-破棄した一時タグを開いていたタブ・履歴を次回起動で復元すると、ID 名（`t7`）の空の一覧になる。
-通常タグを削除したときと同じ挙動（`tag_display_name` の ID フォールバック）で、番号は再利用
-されないので別のタグを指すことはない。
+If the tabs and history that had a discarded temporary tag open are restored at the next startup, they
+become an empty listing with the ID name (`t7`). It is the same behavior as when an ordinary tag is
+deleted (the ID fallback of `tag_display_name`), and since numbers are not reused, it never points to a
+different tag.
 
-## タグの管理
+## Managing tags
 
-「タグ」サブメニュー →「タグの管理...」。作成・改名・色変更・削除を行う。
+"Tags" submenu → "Manage Tags...". It performs creation, renaming, color change and deletion.
 
-削除はそのタグの**付与もすべて落とす**ため確認を挟み、付いている件数を文面に出す（0 件のタグを
-消すのと 50 件から外すのとで判断が変わる）。付与を残すと参照先の無い ID が `tags.toml` に溜まり
-続け、表示側は読み飛ばすので残骸に気づく機会が無い。
+Deletion **also drops all the assignments** of that tag, so it inserts a confirmation and puts the
+number of attached items in the text (the judgment differs between deleting a tag with 0 items and
+removing it from 50). If the assignments were left, IDs with no referent would keep piling up in
+`tags.toml`, and the display side skips them, so there is no chance to notice the remnants.
 
-## 自動付与ルール（#1455）
+## Auto-tagging rules (#1455)
 
-名前パターンや条件に一致した項目へ、手で付けたのと同じタグを**その場で**足す。DOpus の
-Label Assignments に相当する（調査 #1338）。「タグ」サブメニュー →「自動付与ルール...」で
-編集する。
+Adds the same tag as one attached by hand **on the spot** to items that match a name pattern or a
+condition. It corresponds to DOpus's Label Assignments (survey #1338). It is edited from the "Tags"
+submenu → "Auto-Tagging Rules...".
 
-ルール 1 件は **配るタグ・条件・場所・有効** の 4 つ。定義順に評価し、複数のタグを重ね掛け
-できる。
+A rule has 4 parts: **the tag to hand out, the condition, the location and enabled**. They are
+evaluated in definition order, and multiple tags can be layered.
 
-### 付与表には書かない
+### Not written to the assignment table
 
-ルールが配るタグは**評価のたびに導く派生値**で、`[assignments]` には一切現れない。材料化
-（一致した時点で付与表へ書き込む形）を採らない理由は 3 つ:
+The tags a rule hands out are a **derived value computed at every evaluation** and never appear in
+`[assignments]`. There are 3 reasons for not adopting materialization (the form that writes into the
+assignment table at the time of a match):
 
-- **発火点が列挙しか無い。** NAS やクラウドのフォルダーを一度眺めただけで数千行の付与が
-  書き込まれ、`tags.toml` が際限なく育つ。
-- **ルールを直した瞬間に古くなる。** 書き込んだ付与は条件の変更に追随しないので、「前の条件で
-  付いた分」を消して回る清算パスが別途要る。派生なら常に今の条件に一致し、`enabled = false`
-  で止めた瞬間にきれいに消える。
-- **追従と掃除が巻き込む。** [追従](#移動--リネームへの追従1319)はコピー先へも付与を複製し、
-  [掃除](#見つからない付与の掃除)は付与表を走査する。ルール由来を混ぜると、条件から外れた
-  コピー先にタグが焼き付く。
+- **The only firing point is enumeration.** Merely looking once at a folder on a NAS or in the cloud
+  would write thousands of rows of assignments, and `tags.toml` would grow without bound.
+- **It becomes stale the moment the rule is fixed.** Written assignments do not follow a change of the
+  condition, so a separate settlement pass would be needed to go around deleting "what was attached by
+  the previous condition". If derived, it always matches the current condition, and it disappears
+  cleanly the moment it is stopped with `enabled = false`.
+- **Following and sweeping get drawn in.** [Following](#following-moves--renames-1319) duplicates the
+  assignments to the copy destination as well, and [sweeping](#sweeping-missing-assignments) scans the
+  assignment table. If rule-derived ones were mixed in, the tag would be burned into a copy destination
+  that falls outside the condition.
 
-**その代わり、[横断集約ビュー](#横断集約ビューtag-1318)にはルール由来の項目が出ない。**
-集約の供給元は付与表で、ルールには「どこを走査すれば一致する項目が見つかるか」という起点が
-無い（全ドライブ・全クラウドを舐めるしか手が無い）。一方 [`tag:` 検索](#omnibar-連携tag-1319)は
-歩いている項目ごとに評価するので効く。
+**In exchange, rule-derived items do not appear in the [cross-aggregation view](#cross-aggregation-view-tag-1318).**
+The supplier of the aggregation is the assignment table, and a rule has no starting point of "where to
+scan to find the matching items" (the only way would be to sweep over every drive and every cloud).
+On the other hand, the [`tag:` search](#address-bar-integration-tag-1319) works because it evaluates
+each item as it walks.
 
-### 条件は検索のトークン文法
+### The condition is the search token grammar
 
-`SearchQuery` をそのまま持つ（#650 / #800 / #941）。独自の文法を建てないので、検索で覚えた
-`type:image` や `after:2026-01-01` がそのまま書ける。#1356 が `size:` / `before:` / `attr:` を
-足した（ルール側は何もせず追随した）。
+It holds a `SearchQuery` as it is (#650 / #800 / #941). Since no grammar of its own is built, the
+`type:image` and `after:2026-01-01` learned in search can be written as they are. #1356 added `size:` /
+`before:` / `attr:` (the rule side did nothing and followed).
 
-ただし**評価に I/O や走査が要るトークンは編集時に落とす**（落としたことは警告で伝える）。
-行の装飾は可視行ごと・再描画ごとに走るので、そこで中身を読んだり配下を数えたりはできない:
+However, **tokens whose evaluation needs I/O or a scan are dropped at editing time** (the fact that
+they were dropped is conveyed by a warning). The decoration of a row runs for each visible row and at
+each redraw, so it cannot read the contents or count what is underneath there:
 
-| 落とすもの | 理由 |
+| Dropped | Reason |
 | --- | --- |
-| `content:` | 行を描くたびにファイルの中身を読むことになる |
-| `empty:` | 配下の再帰走査が要る |
-| `tag:` | ルールがタグを参照すると、ルールの評価がルールの評価を呼んで循環する |
-| `in:` `exclude:` | 走査の起点・除外は検索にしか意味が無い（`tag_rule.rs` のモジュール doc） |
+| `content:` | The contents of the file would be read every time a row is drawn |
+| `empty:` | A recursive scan underneath is needed |
+| `tag:` | If a rule refers to a tag, the evaluation of the rule would call the evaluation of the rule, making a cycle |
+| `in:` `exclude:` | The starting point and exclusion of a scan have meaning only for search (the module doc of `tag_rule.rs`) |
 
-**メタデータ条件（`width:` / `taken:` / `artist:` など）は落とさない（#2578）。** 値は行の描画で
-読まず、一覧モデルが全件走査（`MetadataScanJob`）で載せた**走査済みの値**（`SortKey.metadata`）を
-`RowDecorator::decorate_with_metadata` で受け取って評価する（未走査・値なしは不一致）。走査は
-メタデータ条件のルールがある間、`MetadataSortController::ensure_metadata_scan` の需要に数え、
-需要がルールだけのときは**値を読めばタグが変わりうるファイルだけ**を読む——ルールの場所に入り、
-メタデータ以外の安い条件（名前・種類・日付など）も通るもの（`TagState::metadata_rules_apply_to`、
-判定は評価と同じ `scope_witness` と `matches_ignoring_metadata`）。そういうファイルが一覧に無ければ
-需要なしと同じに扱い、飛行中の走査も取り消す。走査の完了では並びが変わらなくても一覧を再描画する。ルールの
-編集（`persist_and_refresh`、全タブ）と、タグ機能の有効・無効が決まるテーマ・設定の適用
-（`LayoutController::ensure_tag_rule_scans`。起動時に復元したタブの列挙はこれより先に完了するため）も
-走査の入口になる。
+**Metadata conditions (`width:` / `taken:` / `artist:`, etc.) are not dropped (#2578).** The value is
+not read when drawing the row; instead the **scanned value** (`SortKey.metadata`) that the list model
+loaded by a full scan (`MetadataScanJob`) is received by `RowDecorator::decorate_with_metadata` and
+evaluated (unscanned or no value means no match). The scan is counted as demand of
+`MetadataSortController::ensure_metadata_scan` while there is a rule with a metadata condition, and
+when the demand is only from rules, it reads **only the files whose tags could change if the value
+were read** — those that enter the rule's location and also pass the cheap conditions other than
+metadata (name, kind, date, etc.) (`TagState::metadata_rules_apply_to`, decided by the same
+`scope_witness` and `matches_ignoring_metadata` as the evaluation). If there is no such file in the
+list, it is treated the same as no demand, and an in-flight scan is also canceled. On completion of a
+scan, the list is redrawn even when the order does not change. Editing a rule (`persist_and_refresh`,
+all tabs) and applying the theme / settings that decide whether the tag feature is enabled
+(`LayoutController::ensure_tag_rule_scans`. Because the enumeration of a tab restored at startup
+completes before this) are also entries to the scan.
 
-`TagRuleSet::tags_for` は値を遅延の提供口で受け、**場所・名前・その他の条件を通ったルールでだけ**、
-1 回の呼び出しにつき高々 1 度引く。提供口は経路ごとに違う: 一覧のバッジ・「タグ」列・タグメニュー・
-詳細タブは一覧モデルの走査済みの値（`Pane::get_selected_file_items_with_metadata`）、検索の `tag:` は
-バッジと食い違わないよう、検索のメタデータ条件と同じ規則でその場でファイルから読む。横断集約ビューに
-ルール由来が出ないのはメタデータ条件でも同じ。
+`TagRuleSet::tags_for` receives the value through a lazy provider, and **only for the rules that passed
+the location, the name and the other conditions**, it pulls at most once per call. The provider differs
+by route: the list's badges, the "Tags" column, the tag menu and the details tab use the scanned values
+of the list model (`Pane::get_selected_file_items_with_metadata`), and the `tag:` of search reads from
+the file on the spot by the same rule as the search's metadata conditions, so that it does not disagree
+with the badges. That rule-derived items do not appear in the cross-aggregation view holds for
+metadata conditions too.
 
-**条件も場所も無いルールは受け付けない。** それは全項目に一致する指定で、保存した瞬間に一覧が
-一色になる。場所だけのルール（`under` のみ）は「この配下は全部このタグ」という意味のある指定
-なので、こちらは通す。
+**A rule with neither a condition nor a location is not accepted.** That is a specification that
+matches every item, and the moment it is saved the list becomes a single color. A rule with only a
+location (`under` alone) is a meaningful specification, "everything under here gets this tag", so this
+one is let through.
 
-### 名前は正規表現かワイルドカードか部分一致か
+### Is the name a regular expression, a wildcard or a substring
 
-名前条件は `term` に載り、照合は**即時フィルター（#642 / #859 / #1444）・パターン一括マーク
-（#860）と同じ `NameMatcher`** に委ねる。`m/…/` と書けば正規表現（#1444。部分一致が既定・
-大小文字は無視・`(?-i)` で区別可）、それ以外で `*` / `?` を含めばワイルドカードマスクの全体
-一致、どちらでもなければ部分一致、`;` 区切りは OR——**読み方をルール側で再実装しない**。
+The name condition goes into `term`, and the matching is delegated to **the same `NameMatcher` as the
+quick filter (#642 / #859 / #1444) and the bulk mark by pattern (#860)**. Written as `m/…/` it is a
+regular expression (#1444. Substring match is the default, case is ignored, and `(?-i)` makes it
+case-sensitive); otherwise, if it contains `*` / `?` it is a whole-match wildcard mask; if neither, a
+substring match; and a `;` separator is OR — **the way of reading is not reimplemented on the rule
+side**.
 
-とくに**角括弧だけではマスクへ倒さない**。`NameMatcher` がモード切替の目印を `*` / `?` に
-限っているのは、`[2024]報告` のような入力を勝手に文字集合と読むとそういう名前のファイルを
-部分一致で探せなくなるためで、ルールだけ目印を増やすと同じ文字列がフィルターとルールで別物に
-なる。
+In particular, **square brackets alone do not tip it into a mask**. `NameMatcher` limits the mark for
+the mode switch to `*` / `?` because, if input like `[2024]report` were arbitrarily read as a character
+set, files with such names could no longer be found by substring match, and if only the rule added
+marks, the same string would mean different things in the filter and in the rule.
 
-**検索の `term` も #2217 から同じ `NameMatcher` で読む**（`SearchQuery::matcher` が委ねる）。
-`*` / `?` は Windows のファイル名に置けないので、ローカル基底では既存の検索の意味は変わらず、
-「`*.bak` に印を付ける」がルールの主用途である事情はそのまま検索にも当てはまる。
+**The `term` of search is also read by the same `NameMatcher` since #2217** (what
+`SearchQuery::matcher` delegates to). `*` / `?` cannot be placed in a Windows file name, so the
+meaning of the existing search does not change on a local base, and the circumstance that "marking
+`*.bak`" is the main use of rules applies to search as it is.
 
-### 場所の限定
+### Limiting the location
 
-`under` はその正規 URL の**配下**（自身を含む）だけを対象にする。判定は追従と同じ
-`is_key_at_or_under` で、**区切りを足す**——足さないと `C:\work2` が `C:\work` の配下に見え、
-隣のフォルダーまでルールが効く。
+`under` targets only the **descendants** (including itself) of that canonical URL. The decision is the
+same `is_key_at_or_under` as following, and it **adds a separator** — without adding it, `C:\work2`
+would look like a descendant of `C:\work`, and the rule would take effect on the neighboring folder
+too.
 
-### 判定材料は同一性キーではなく「祖先の証人」
+### The material for the decision is not the identity key but the "ancestor witness"
 
-比べる相手は付与表の同一性キー（`item_identity_key`）**ではない**。[2 つは別物](#行ける場所と同一性は別物)で、
-フラット ID のクラウド（Google Drive / Box）では同一性キーが**項目自身の不透明 ID**
-（`gdrive://abc123`）＝祖先を持たない形になる。それで祖先を辿ると、**場所を限定したルールが
-直下の項目にも子孫にも一致しない**。
+What it is compared with is **not** the identity key of the assignment table (`item_identity_key`).
+[The two are different things](#navigable-location-and-identity-are-different-things), and for clouds
+with flat IDs (Google Drive / Box) the identity key becomes **the item's own opaque ID**
+(`gdrive://abc123`) = a form with no ancestors. If you walk the ancestors with that, **a rule with a
+limited location matches neither the direct items nor the descendants**.
 
-そこで `scope_witness`（`item_location.rs`）が「その項目が確実にその配下にある、と言える
-ロケーション」を 1 か所で決める:
+So `scope_witness` (`item_location.rs`) decides in one place "a location of which one can say the item
+is certainly under it":
 
-| 一覧 | 証人 | 理由 |
+| Listing | Witness | Reason |
 | --- | --- | --- |
-| 普通のフォルダー（クラウド含む） | 項目の所在（`item_canonical_url`） | 祖先と表示名を連ねた形なので辿れる |
-| **フラット ID のクラウドを基点にした検索** | **列挙が運んだ所在から組んだ項目のロケーション** | 行からは祖先を復元できない（下記） |
-| 階層パスを基点にした検索 | 項目の所在 | 行の所在が完全 |
-| 横断集約 / ピン留めのフラット ID 行 | **無し**（`None`） | 基点が無く、行の値も不透明 ID |
+| An ordinary folder (including cloud) | The item's location (`item_canonical_url`) | It chains the ancestors and the display name, so it can be walked |
+| **Search based on a cloud with flat IDs** | **The item's location built from the location the enumeration carried** | The ancestors cannot be restored from the row (below) |
+| Search based on a hierarchical path | The item's location | The row's location is complete |
+| Flat-ID rows of cross-aggregation / Pinned | **None** (`None`) | There is no base, and the row's value is an opaque ID |
 
-**検索結果の行だけからは祖先を組めない。** 行から所在を組むと `sibling_from_fs_path` を通るが、
-フラット ID のクラウドはそこで `from_string("gdrive://{id}")` へ落ちる——行の `path` に祖先が
-無いためである。
+**The ancestors cannot be built from the row of a search result alone.** Building the location from the
+row goes through `sibling_from_fs_path`, and for a cloud with flat IDs it falls to
+`from_string("gdrive://{id}")` there — because the row's `path` has no ancestors.
 
-そこで**再帰列挙が「降りた道」を結果へ運ぶ**（#1947）。`RelativeLocation` はセグメント列
-（名前の連なり）とは別に、その所在フォルダーの**正規ロケーション**を持つ。名前の連なりだけでは
-GDrive の正規 URL が要求する `id:name` の対を表せないためで、値はフォルダー単位に 1 つ作って
-`Arc` で共有する（項目ごとの費用は増えない）。所在が `None`（＝所在は起点そのもの）の段は
-基点から組む。
+So **the recursive enumeration carries the "route it descended" into the result** (#1947).
+`RelativeLocation` holds, apart from the segment sequence (the chain of names), the **canonical
+location** of the folder it sits in. A chain of names alone cannot express the `id:name` pair that
+GDrive's canonical URL requires, and one value is made per folder and shared by `Arc` (the per-item
+cost does not increase). A level whose location is `None` (= the location is the starting point
+itself) is built from the base.
 
-**`walk` にだけ `VirtualPath` を通す形は採らなかった。** `tag:` の絞り込みは正確になるが、
-バッジの装飾器が持つのは検索ロケーションと行だけで正確な所在を組めないため、「`tag:` では
-出るのにバッジが付かない」という[食い違い](#判定の分担)の逆向きが生まれる。片側だけ直すと、
-両方が同じ口を通るという性質そのものが壊れる。所在に載せた値は
-`FileItem` に残るので、絞り込み・バッジ・右クリックメニューの 3 経路が同じ材料を読む。
+**The form of passing a `VirtualPath` only through `walk` was not adopted.** The narrowing by `tag:`
+would become exact, but what the badge decorator holds is only the search location and the row, and it
+cannot build the exact location, so the reverse of the [mismatch](#division-of-judgment) "it appears in
+`tag:` yet the badge is not attached" would be born. If only one side is fixed, the very property that
+both go through the same entry is broken. The value placed on the location remains in the `FileItem`,
+so the 3 routes of narrowing, badges and the right-click menu read the same material.
 
-**運べなかったときは基点で代表する**（従来の倒し方）。実際にこれへ落ちるのは
-**`path_collection` を欠いた Box の応答**だけである。走査（`walk`）の側は、いま来る基底が
-すべてロケーションを導ける（絶対ローカルとクラウドのみ。ごみ箱はサーバーサイド検索だけで
-引き受け、走査へ落とさない）ので現状は通らないが、導出を持たない基底が将来来たときに
-**嘘の所在を作らない**ための腕として残してある。
-再帰列挙が返す項目はすべて基点の配下なので、基点が限定の配下にあるなら項目もすべてそう。
-逆に基点が限定の配下でなければ、限定のほうが深い場合に一致しうる項目を落とすが、それは
-[確かめられないものを除外する](#判定の分担)という更新日時と同じ倒し方で、過剰に付けるより
-安全である。**導けなかったことを「基点直下」に化けさせない**のが要点で、そちらへ倒すと
-逆に限定の内側だと嘘をつく（過剰付与）。
+**When it could not be carried, it is represented by the base** (the conventional way of tilting). What
+actually falls to this is **only a Box response lacking `path_collection`**. On the scan (`walk`) side,
+every base that comes now can derive a location (only absolute local paths and clouds; the Recycle Bin
+is taken over only by server-side search and does not fall to the scan), so it is not passed at present,
+but it is kept as an arm so as **not to make a false location** when a base that has no derivation comes
+in the future. All the items returned by the recursive enumeration are under the base, so if the base is
+under the limit, all the items are too. Conversely, if the base is not under the limit, items that
+could match are dropped when the limit is deeper, but that is the same way of tilting as [excluding what
+cannot be confirmed](#division-of-judgment) in the modified date, and is safer than over-attaching.
+The point is **not to let "could not derive" masquerade as "directly under the base"**; tilting toward
+that, in turn, lies that it is inside the limit (over-attachment).
 
-証人が無いとき（`None`）に落ちるのは**場所つきのルールだけ**。場所を持たないルールは通常
-どおり効く——ここを「全部一致」にすると、限定したはずのタグが無関係な場所へ広がる。
+What falls to the case with no witness (`None`) is **only a rule with a location**. A rule with no
+location works as usual — if this were made "match everything", a tag that was supposed to be limited
+would spread to unrelated places.
 
-#### 回帰は producer から通して固定する
+#### Regressions are pinned through the producer
 
-「検索基点が `under` より上で、結果項目だけが `under` 配下」のケースは、**producer
-（`walk` の所在）→ `TagCondition`** の経路で縛る。手組みした階層 location を `TagRuleSet` へ
-直接渡す形では、列挙が所在を載せ忘れていても通ってしまう（#1455 の PR で実際に取りこぼした）。
+The case "the search base is above `under`, and only the result items are under `under`" is bound by the
+route **producer (the location of `walk`) → `TagCondition`**. In the form that passes a hand-built
+hierarchical location directly to `TagRuleSet`, it would pass even if the enumeration forgot to put the
+location on (that was actually missed in the PR of #1455).
 
-つまりルールは**同一性と証人の両方**を材料に取る（`TagStore::tags_for_item` の引数が 3 つ
-あるのはこのため）——手動付与を引くのは同一性キー、場所の限定は証人、種別と更新日時は項目。
+That is, a rule takes **both the identity and the witness** as material (this is why `TagStore::tags_for_item`
+has 3 arguments) — the identity key looks up manual assignments, the witness limits the location, and
+the item gives the kind and the modified date.
 
-ここは**利用者が手で打つ唯一の同一性キー**なので、正規 URL へ変換するだけでは足りない。
-どちらを欠いても、一覧にも `tags.toml` にも正しく見えるのに 1 件も一致しないルールができ、
-原因が画面から読めない:
+This is **the only identity key that the user types by hand**, so converting it to a canonical URL is
+not enough. Lacking either produces a rule that looks correct in the list and in `tags.toml` yet matches
+not a single item, with a cause that cannot be read from the screen:
 
-- **`normalize()` を通す。** 末尾の区切り（`C:\work\` → `file:///C:/work/`）とスラッシュ区切り
-  （`C:/work` → `file:///C%3A%2Fwork`）は、素の変換では別物の文字列になる。どちらも
-  エクスプローラーからの貼り付けで普通に起きる。
-- **末尾の `/` を 1 つ落とす。** ドライブルート（`C:\`）の正規 URL は `file:///C:/` で、
-  「接頭辞一致かつ直後が `/`」の判定では子（`file:///C:/a.txt`）が**必ず外れる**——ドライブ
-  全体を対象にするルールが絶対に発火しない。落として `file:///C:` にすると、区切りを足す判定に
-  そのまま乗る。
+- **Pass it through `normalize()`.** A trailing separator (`C:\work\` → `file:///C:/work/`) and slash
+  separators (`C:/work` → `file:///C%3A%2Fwork`) become different strings under a plain conversion.
+  Both occur normally when pasting from Explorer.
+- **Drop one trailing `/`.** The canonical URL of a drive root (`C:\`) is `file:///C:/`, and with the
+  decision "prefix match and the next character is `/`" a child (`file:///C:/a.txt`) **is always
+  missed** — a rule targeting a whole drive would never fire. Dropping it to `file:///C:` lets it ride
+  on the decision that adds a separator as it is.
 
-**大文字小文字は畳まない。** `is_key_at_or_under` はバイト比較で、付与表のキーも一覧が辿った
-経路の綴りをそのまま持つ（アプリのどこにもドライブレターを揃える処理は無い）。ここだけ揃えると、
-小文字で辿っている一覧に対して新たに一致しなくなる。
+**Case is not folded.** `is_key_at_or_under` is a byte comparison, and the keys of the assignment table
+also keep the spelling of the route the list walked as it is (nowhere in the application is there
+processing that aligns the drive letter). Aligning it only here would newly fail to match for a list
+being walked in lowercase.
 
-### 付け外しとの住み分け
+### Dividing the work with attaching / removing
 
-付け外しが動かせるのは**手動付与だけ**で、ルールが配るタグは付与表に無いので外しようがない。
-そこでメニューは「押しても見えているものが変わらない」項目を**チェック付きの無効項目**として
-出す:
+What attaching / removing can move is **only manual assignments**, and the tags a rule hands out are not
+in the assignment table, so there is no way to remove them. So the menu shows an item for which
+"pressing would not change what is visible" as a **checked disabled item**:
 
-| 選択の状態 | チェック | 押せるか |
+| State of the selection | Check | Can it be pressed |
 | --- | --- | --- |
-| 一部にしか付いていない | × | ○（付ける側へ倒れる） |
-| 全部に手動で付いている（ルールは当たらない） | ○ | ○（外れる） |
-| 手動とルールが**重なっている**ものしか無い | ○ | **×**（外しても表示が変わらない） |
-| 全部がルール由来だけ | ○ | **×**（同上） |
-| ルールの当たらない手動付与が 1 つでも混ざる | ○ | ○（その項目の表示が変わる） |
+| Attached to only some | × | ○ (tilts toward attaching) |
+| Attached manually to all (no rule applies) | ○ | ○ (it comes off) |
+| Only items where manual and rule **overlap** | ○ | **×** (removing would not change the display) |
+| All of them are rule-derived only | ○ | **×** (same as above) |
+| Even one manual assignment that no rule applies to is mixed in | ○ | ○ (that item's display changes) |
 
-チェックが**実効の付与**（手動 ∪ ルール）を見るのは、バッジが出ているのにメニューが空欄では
-見えているものと食い違うため。トグルが外す側へ倒れるかの判定も同じ実効の付与で決める——手動
-付与だけで決めると、チェックが立っているのに押すと「付ける側」へ倒れて何も変わらない。
+The check looks at the **effective assignment** (manual ∪ rule) because, if the badge is shown but the
+menu is blank, it disagrees with what is visible. The decision of whether the toggle tilts toward
+removing is also made by the same effective assignment — if decided by manual assignment alone, a check
+would be shown, yet pressing would tilt toward "attaching" and nothing would change.
 
-可否は「押したら**見えているものが変わるか**」で決める。押した結果は 2 通りしかなく、全部に
-付いていれば手動付与を外し、そうでなければ全部に付ける。前者で表示が変わるのは「手動で付いて
-いて、かつルールが配っていない」対象があるときだけである。**重なっている対象しか無いときに
-押せると、見た目が何も変わらないまま手動付与だけが消え、以後そのタグはルール由来のみになって
-メニューから戻せなくなる**（横断集約ビューからも黙って外れる）。
+Whether it can be pressed is decided by "whether pressing **changes what is visible**". There are only 2
+results of pressing: if attached to all, remove the manual assignment; otherwise attach to all. The
+former changes the display only when there is a target that "is attached manually and is not handed out
+by a rule". **If it could be pressed when there are only overlapping targets, the appearance would not
+change at all while only the manual assignment disappeared, and from then on that tag would be
+rule-derived only and could not be restored from the menu** (it would also silently come off the
+cross-aggregation view).
 
-「すべてのタグを外す」は手動付与だけを落とし、可否の判定も手動付与だけを数える。重なっている
-手動付与を落としたいときの逃げ道はこちら。ルールを止めたいならルールを直すのが筋で、項目ごとの
-操作で条件を上書きできる形にすると、どちらが効いているのか追えなくなる。
+"Remove All Tags" drops only manual assignments, and its enabled decision also counts only manual
+assignments. This is the way out when you want to drop overlapping manual assignments. If you want to
+stop a rule, the proper way is to fix the rule, and if a per-item operation could override the
+condition, it could no longer be traced which one is in effect.
 
-### タグを消したらルールも消える
+### Deleting a tag also deletes its rules
 
-削除したタグを指すルールは、[削除](#タグの管理)でも読み込みでも落とす。番号は再利用しないので、
-残したところで二度と効かない（付与表に参照先の無い ID を残さないのと同じ判断）。
+Rules that point to a deleted tag are dropped both on [deletion](#managing-tags) and on loading. Numbers
+are not reused, so even if left they would never take effect again (the same decision as not leaving IDs
+with no referent in the assignment table).
 
-### 変更したら再列挙する場所
+### Where to re-enumerate on a change
 
-ルールを変えると多くの行の見え方が一度に変わる。追従させる先は 3 つで、いずれも合成ビューで
-ファイル監視が効かない:
+Changing a rule changes how many rows look at once. There are 3 places to make follow, and all of them
+are synthetic views where file watching does not work:
 
-| 場所 | なぜ要るか |
+| Place | Why it is needed |
 | --- | --- |
-| `tag://` / `tag://{id}` を開いているペイン | 手動付与の増減で行集合が変わる（#1318 から） |
-| **`tag:` 条件を持つ検索結果**（`search://…&tag=…`） | `tag:` の一致判定は `SearchFileSystem` の**列挙時**に行われるので、描き直しでは行が入れ替わらない |
-| ツリーの「タグ」セクション | 定義の増減がそのまま子になる |
+| The pane that has `tag://` / `tag://{id}` open | The set of rows changes by manual assignments increasing or decreasing (since #1318) |
+| **Search results that have a `tag:` condition** (`search://…&tag=…`) | The match decision of `tag:` is made at **enumeration time** of `SearchFileSystem`, so redrawing does not swap the rows |
+| The "Tags" section of the tree | Increases and decreases of definitions become children as they are |
 
-検索結果を落とすと、開いている `tag:要整理` に新たに一致した項目が現れず、外れた項目が残る。
-ルール変更はこれを一度に多くの行へ起こすので目に見えるが、**手での付け外しでも同じことが
-起きる**（どちらも同じ `persist_and_refresh` を通る）。
+If the search results are dropped, the open `tag:cleanup` does not show newly matching items, and items
+that came off remain. A rule change causes this on many rows at once, so it is visible, but **the same
+happens with manual attaching / removing** (both go through the same `persist_and_refresh`).
 
-タグ条件を持たない検索（`search://…?q=報告`）は対象外。付け外しで行集合が変わらないので、
-再列挙は無駄な走査にしかならない——大きな配下を開いていると付け外しのたびに固まる。
+A search with no tag condition (`search://…?q=report`) is out of scope. The set of rows does not change
+by attaching / removing, so re-enumeration would be only a useless scan — if a large subtree is open, it
+would freeze at every attach / remove.
 
-### 前処理は 1 度だけ
+### Preprocessing is done only once
 
-正規表現のコンパイルは、ルールを差し替えたときに 1 度だけ行って保持する（`TagRuleSet`）。
-行の装飾は可視行ごと・再描画ごとに走るので、都度組むとスクロールのたびにコンパイルすることに
-なる。装飾器の早期打ち切り（付与が 1 件も無ければ正規 URL を組む前に抜ける）は**ルールも
-数える**——付与が 0 件でもルールだけでタグが出るため、付与だけを見て抜けるとルールが一切
-効かない。
+The compilation of the regular expression is done only once when the rules are replaced and is held
+(`TagRuleSet`). The decoration of a row runs for each visible row and at each redraw, so building it each
+time would compile at every scroll. The decorator's early exit (if there is not a single assignment, it
+leaves before building the canonical URL) **also counts the rules** — a tag appears from a rule alone
+even with 0 assignments, so leaving by looking only at assignments would make the rules take no effect
+at all.
 
-## 移動 / リネームへの追従（#1319）
+## Following moves / renames (#1319)
 
-タグの付与先は正規 URL なので、実体を動かすとキーが変わる。追従させないと「整理したらタグが
-全部外れた」になり、タグを付ける動機そのものが失われる。
+The target of a tag assignment is a canonical URL, so moving the entity changes the key. Without
+following, it becomes "I tidied up and all the tags came off", and the very motivation for attaching
+tags is lost.
 
-### 実績で確定する
+### Settled by the results
 
-追従は**投入時に組み（`TagFollowPlan`）、完了時に実績と突き合わせて適用する**。両端の材料が
-別の時点にしか無いからで、片方だけでは成立しない:
+Following is **assembled at submission (`TagFollowPlan`) and applied at completion by matching it with
+the results**. This is because the material for the two ends exists only at separate points in time, and
+one side alone does not hold:
 
-- **出所のキーは投入時に、境界形へ落とす前の値からしか導けない。** 完了通知が返すのは FS 境界パス
-  （`/home/alice/a.txt`）で、そこから正規 URL（`sftp://host/home/alice/a.txt`）は復元できない。
-- **宛先は完了時にしか確定しない。** 一意名の解決（`a (2).txt`）も部分失敗もワーカー側で起きる。
-  投入した一覧をそのまま信じると、作られなかった宛先へタグが移る（#1079 / #935 / #1427 と同型）。
+- **The source key can be derived only at submission, and only from the value before it is dropped to
+  the boundary form.** What the completion notification returns is the FS boundary path
+  (`/home/alice/a.txt`), and from it the canonical URL (`sftp://host/home/alice/a.txt`) cannot be
+  restored.
+- **The destination is settled only at completion.** Both the resolution of a unique name
+  (`a (2).txt`) and partial failure happen on the worker side. If the submitted list were trusted as it
+  is, the tag would move to a destination that was not created (the same type as #1079 / #935 / #1427).
 
-出所のキーは、転送の項目列（`TransferSource::path`）を組む `selection_transfer_sources` が
-**境界形へ落とす前の行の値 / ツリーの `VirtualPath`** から `TagController::transfer_tag_keys` で
-`(境界パス → キー)` の表（`TagSourceKeys`）に確定し、計画へそのまま載せる（#2069）。規則は
-[サイドバーのタグノードへの D&D](#サイドバーのタグノードへ-dd1770) と同じ 2 分岐——一覧は
-`item_identity_key`、ツリーは `location_identity_key`。表は投函（宛先入力・削除の確認・登録
-フォルダーの一覧）や凍結（スプリング遷移・クリップボードの仮想コピー）を跨いで連れていく。
+The source key is settled by `selection_transfer_sources`, which builds the transfer's item list
+(`TransferSource::path`), into the table of `(boundary path → key)` (`TagSourceKeys`) with
+`TagController::transfer_tag_keys` from **the row's value before it is dropped to the boundary form /
+the tree's `VirtualPath`**, and it is carried into the plan as it is (#2069). The rule is the same 2
+branches as [drag and drop onto a tag node in the tree](#drag-and-drop-onto-a-tag-node-in-the-tree-1770)
+— `item_identity_key` for the list and `location_identity_key` for the tree. The table is carried across
+posting (destination input, delete confirmation, bookmark listing) and freezing (spring navigation,
+virtual copy to the clipboard).
 
-**境界パスと一覧のカレントから導き直してはいけない。** 横断集約一覧（`tag://{id}` /
-`pinned://`）の行は境界形へ落ちると接続型 FS で `/home/alice/a.txt`、Google Drive / Box で末尾
-ID だけになり、ツリーの Google Drive / Box ノードも末尾 ID だけになる。そこから引くと
-`file:///…` という誰も指さないキーになり、**移動後の項目からタグが黙って外れる**（コピーなら
-宛先に付かず、恒久削除なら古い付与が掃除まで残る）。ローカルの通常一覧では境界形と正規形が
-一致するので、そこだけ見ていると気づけない（#1770 のレビューで見つかった既存欠陥）。
+**It must not be re-derived from the boundary path and the list's current location.** A row of a
+cross-aggregation list (`tag://{id}` / `pinned://`), once dropped to the boundary form, becomes
+`/home/alice/a.txt` for a connection file system and only the trailing ID for Google Drive / Box, and
+the Google Drive / Box nodes of the tree are also only the trailing ID. Looking up from there gives a key
+like `file:///…` that nobody points to, and **the tag silently comes off the item after the move** (for
+a copy it is not attached to the destination, and for a permanent deletion the old assignment remains
+until sweeping). In an ordinary local list the boundary form and the canonical form coincide, so one
+cannot notice if looking only there (an existing defect found in the review of #1770).
 
-**表の鍵は `(出所 FS, 境界パス)` の対**（#2073）。境界パスだけでは、横断集約一覧で**別の接続先の
-同じパス**（`sftp://host-a/home/a.txt` と `sftp://host-b/home/a.txt` はどちらも `/home/a.txt`）を
-同時に選んだときに項目を区別できず、取り違えると移動では片方のタグが両方の宛先へ付き、恒久削除では
-もう片方の付与が残る（#2069 の時点では衝突した項目を両方とも追従しない倒し方をしていた）。項目の
-同一性はジョブが束ねる単位と同じ**出所 FS のインスタンス**（`is_same_filesystem`）で、完了実績は
-`TransferUndoInfo::item_src_fs` / `deleted_src_fs`（`items` / `deleted_paths` と同順・同数）で
-同じ FS を運んでくる。`TagFollowPlan::resolve` はその 2 列の長さが合わない実績を**丸ごと対象外**に
-する——`zip` で黙って切り詰めると、そこから下だけ壊れる。Undo 基盤は複数 FS の操作を `Opaque` に
-倒す（`PendingTransfer::src_fs` / `PendingDelete::fs` が `None`）ので、この列を読むのはタグ追従だけ。
+**The key of the table is the pair `(source FS, boundary path)`** (#2073). With the boundary path alone,
+when **the same path of different connection targets** (`sftp://host-a/home/a.txt` and
+`sftp://host-b/home/a.txt` are both `/home/a.txt`) is selected at the same time in a cross-aggregation
+list, the items cannot be told apart, and if they are mixed up, in a move the tag of one is attached to
+both destinations, and in a permanent deletion the assignment of the other remains (at the time of #2069,
+colliding items were handled by tilting toward not following either). The identity of an item is the
+**instance of the source FS**, the same unit the job bundles by (`is_same_filesystem`), and the
+completion results carry the same FS by `TransferUndoInfo::item_src_fs` / `deleted_src_fs` (the same
+order and count as `items` / `deleted_paths`). `TagFollowPlan::resolve` treats results whose 2 columns
+differ in length as **entirely out of scope** — silently truncating with `zip` would break only what is
+below that point. The Undo foundation tilts operations across multiple FSes to `Opaque`
+(`PendingTransfer::src_fs` / `PendingDelete::fs` are `None`), so only tag following reads this column.
 
-展開（`Descend::Flatten` / `Lift`）の子は `TransferUndoInfo::descended_placements`（鍵は子の境界
-パス）から出所キーを組むので、別の接続先の同じパスの子は 1 件に上書きされる。それでも導くキーは
-正しい——`DescendedPlacement` の内容は境界パスの構造と展開前の器（横断集約は必ず `Flat`）だけから
-決まるので同じパスなら同じ内容になり、`top_src` を**実績の出所 FS** で表から引き分ければホストごとの
-子キーになる。
+The children of a descent (`Descend::Flatten` / `Lift`) build the source key from
+`TransferUndoInfo::descended_placements` (keyed by the child's boundary path), so children with the same
+path from different connection targets are overwritten into one. Even so, the derived key is correct —
+the content of `DescendedPlacement` is decided only from the structure of the boundary path and the
+container before the descent (a cross-aggregation is always `Flat`), so the same path gives the same
+content, and if `top_src` is looked up from the table by **the results' source FS**, it becomes a
+per-host child key.
 
-行の値が落ちていない一覧（書庫からの取り出し・複製）と、アプリの一覧を経由しないローカル物理
-パス（外部ドロップ・`CF_HDROP`・完了一覧からの再試行）だけは、従来どおり `tag_follow::source_keys`
-で組む。単一 / 一括リネームは #2114 で境界形へ落とす側（`transfer_tag_keys`）へ移した——横断
-集約一覧の行を改名できるようになり、行の値と FS へ渡すパスが別物になったため。キーは押した時点で
-確定させ、ダイアログの投函（`ModalDialogKind::RenameItem` / `BatchRename`）に載せて連れていく。再試行は元の転送の表を引き継がない（降下展開後の葉は表に
-無い）ので、接続型 FS / フラット ID の出所では追従しない（既知の残件）。
+Only lists where the row's value is not dropped (extracting and duplicating from an archive) and local
+physical paths that do not go through the application's list (external drop, `CF_HDROP`, retry from the
+completion list) are built, as before, with `tag_follow::source_keys`. Single / batch rename was moved in
+#2114 to the side that drops to the boundary form (`transfer_tag_keys`) — because rows of a
+cross-aggregation list became renameable, and the row's value and the path handed to the FS became
+different things. The key is settled at the moment of pressing and carried in the dialog's posting
+(`ModalDialogKind::RenameItem` / `BatchRename`). A retry does not inherit the original transfer's table
+(the leaves after a descent are not in the table), so it does not follow for sources of connection file
+systems / flat IDs (a known remaining item).
 
-計画を登録するのは**動詞の合流点**（`submit_transfer` / `submit_single_rename` /
-`open_batch_rename_dialog` / `submit_delete` / 複製の投入）で、適用は完了の合流点
-（`UndoController::handle_completion`）1 箇所。
+The plan is registered at the **merge point of the verbs** (`submit_transfer` /
+`submit_single_rename` / `open_batch_rename_dialog` / `submit_delete` / the submission of a duplicate),
+and the application is in one place, the merge point of completion
+(`UndoController::handle_completion`).
 
-### 逆向きは導出し直さない
+### The reverse direction is not re-derived
 
-Undo / Redo の投入経路（`submit_reverse` / `submit_forward`）は前向きの合流点を**通らない**。
-そこで逆向きの導出をもう一度書くと、経路の数だけ取りこぼしが再発する。代わりに、前向きで実際に
-動かした対を `TagKeyChange` として履歴の 1 段（`HistoryEntry`）へ載せ、Undo は
-`TagKeyChange::revert()` を当てるだけにしてある——逆適用に FS の形の知識が要らない。
+The submission routes of Undo / Redo (`submit_reverse` / `submit_forward`) **do not pass** the forward
+merge point. If the derivation of the reverse direction were written once more, omissions would recur by
+the number of routes. Instead, the pair actually moved in the forward direction is put on one step of the
+history (`HistoryEntry`) as `TagKeyChange`, and Undo only applies `TagKeyChange::revert()` — the reverse
+application needs no knowledge of the FS shape.
 
-`revert()` は全域関数で、`Moved` の逆は向きを入れ替えた `Moved`、`Copied` の逆は `Forgotten`、
-`Forgotten` の逆は `Copied`。Undo 側に種別ごとの分岐が無いのがこの形の要点。
+`revert()` is a total function: the reverse of `Moved` is a `Moved` with the direction swapped, the
+reverse of `Copied` is `Forgotten`, and the reverse of `Forgotten` is `Copied`. The point of this form
+is that the Undo side has no branch per kind.
 
-### フォルダーは配下ごと動く
+### A folder moves with what is under it
 
-フォルダーを 1 つ動かすだけで配下の付与すべてが対象になる。1 件ずつの移動より起きやすい経路で、
-「整理したらタグが全部外れた」の主犯はこちら。実体を列挙する必要は無く、付与表を走査して
-接頭辞（`is_key_at_or_under`）で拾う。**判定には区切りを足す**——足さないと `C:\work2` が
-`C:\work` の配下に見え、隣のフォルダーのタグまで巻き込む。フラット ID のクラウド（Google Drive /
-Box）の子は親のキーの配下に無く接頭辞で拾えないので、ジョブが降りながら控えた配下の着地
-（`TransferUndoInfo::descendant_items`）から子ごとにキーを組む（#2531）。
+Moving just one folder makes every assignment under it a target. It is a route that occurs more easily
+than moving items one by one, and it is the main culprit of "I tidied up and all the tags came off". There
+is no need to enumerate the entities; the assignment table is scanned and picked up by prefix
+(`is_key_at_or_under`). **A separator is added to the decision** — without adding it, `C:\work2` would
+look like a descendant of `C:\work` and would draw in the tags of the neighboring folder. The children of
+a cloud with flat IDs (Google Drive / Box) are not under the parent's key and cannot be picked up by
+prefix, so the key is built per child from the landings of what is under it that the job noted while
+descending (`TransferUndoInfo::descendant_items`) (#2531).
 
-**出所が残った項目は、移動でも頂点と配下を写す**（#2543）。変換して書き出した項目（Google
-ドキュメント → `.docx`。変換を含むフォルダー自身も `Converted`）と、出所の削除で消えなかった項目は
-出所にまだ実体が在る。ジョブは項目ごとに `TransferUndoInfo::retained_sources` へ控え、追従は
-その項目の変更を `Moved` でなく `Copied` で組む。判定を項目ごとにするのは、同じ移動で実際に消えた
-項目は移すため——ジョブ全体の `move_source_retained` で倒すと、消えた項目の付与が旧キーの残骸に
-なる。出所の削除が途中で落ちたときに「どれが消えたか」は `delete_items_partial` の実績
-（`DeleteOutcome::deleted`）から分かるので、消えなかった項目だけが残存になる。
+**For an item whose source remains, even a move copies the top and what is under it** (#2543). Items
+exported with conversion (Google Docs → `.docx`; a folder that contains a conversion is also `Converted`)
+and items that were not removed by the deletion of the source still have an entity at the source. The job
+notes them per item in `TransferUndoInfo::retained_sources`, and following assembles the changes of
+those items as `Copied`, not `Moved`. The decision is made per item because items that actually
+disappeared in the same move are transferred — if tilted by the whole job's `move_source_retained`, the
+assignments of items that disappeared would become remnants of the old key. When deleting the source
+fails midway, "which ones disappeared" is known from the results of `delete_items_partial`
+(`DeleteOutcome::deleted`), so only the items that did not disappear remain.
 
-### 操作ごとの扱い
+### Handling per operation
 
-| 操作 | 追従 | 理由 |
+| Operation | Follow | Reason |
 | --- | --- | --- |
-| 移動 / リネーム | 付け替え（`Moved`） | 同じ実体が別の場所・別の名前になっただけ |
-| コピー / 複製 | 複製先にも付ける（`Copied`）。出所は残る | Finder（xattr）・DOpus（ADS）と同じ挙動 |
-| 出所が残る移動（変換して書き出した項目を含む／出所の削除で消えなかった） | **写し（`Copied`）**。頂点も配下も | 出所にまだ実体が在る。移すと残っている実体からタグが剥がれ、宛先の写しにだけ付く（#2543） |
-| ごみ箱送り | **何もしない** | ごみ箱は「退避」。Undo でも Explorer からでも復元されうる |
-| 恒久削除 | 落とす（`Forgotten`） | 戻る先が無い。**成功したときだけ**——部分失敗で残ったファイルのタグまで落とすと、実体は在るのにタグだけ消える |
+| Move / rename | Re-attach (`Moved`) | The same entity has merely become a different place / a different name |
+| Copy / duplicate | Also attach to the copy (`Copied`). The source remains | The same behavior as Finder (xattr) and DOpus (ADS) |
+| A move whose source remains (including items exported with conversion / those not removed by the deletion of the source) | **Copy (`Copied`)**. Both the top and what is under it | An entity still exists at the source. If transferred, the tag would be stripped from the entity that remains and attached only to the copy at the destination (#2543) |
+| Send to the Recycle Bin | **Do nothing** | The Recycle Bin is a "set aside". It can be restored by Undo or from Explorer |
+| Permanent deletion | Drop (`Forgotten`) | There is nowhere to return to. **Only on success** — if the tags of files that remained after a partial failure were also dropped, the entity would exist but only the tag would vanish |
 
-**宛先がフラット ID のクラウド（Google Drive / Box）なら追従しない。** ID は宛先ディレクトリと
-名前からは組めず、取り違えると実在しないキーへタグが付く（元のファイルからは消え、どこにも
-出てこない）。実害はほぼ無い——フラット ID の FS **内部**の移動・リネームは ID が変わらない＝
-キーも変わらないので、そもそも追従が要らない（P1 が ID をキーに選んだ理由そのもの）。
+**It does not follow if the destination is a cloud with flat IDs (Google Drive / Box).** The ID cannot
+be built from the destination directory and the name, and if mistaken, the tag is attached to a key that
+does not exist (it vanishes from the original file and appears nowhere). The actual harm is almost nil —
+a move or rename **within** an FS with flat IDs does not change the ID = does not change the key, so
+following is not needed in the first place (the very reason P1 chose the ID as the key).
 
-### 見つからない付与の掃除
+### Sweeping missing assignments
 
-アプリの外で消された・動かされたアイテムのキーは追従では拾えない。「タグ」サブメニュー →
-「見つからない付与を掃除...」で、実体が見つからない付与を落とす。件数を出して確認してから
-落とし、履歴（Undo）には積まない（付け外しと同じくタグの付与そのものの編集で、ファイル操作の
-厳密逆順に混ぜる種類の変更ではない）。
+Keys of items that were deleted or moved outside the application cannot be picked up by following. From
+the "Tags" submenu → "Sweep Missing Assignments...", assignments whose entity cannot be found are
+dropped. It shows the count and confirms before dropping, and it is not put on the history (Undo) (like
+attaching / removing, it is an edit of tag assignment itself, not a kind of change to mix into the strict
+reverse order of file operations).
 
-**列挙のたびに自動で落とす形は採らない。** 未接続のドライブや未ログインのクラウドでは実体の
-有無を確かめられず、そこを「無い」と読むとその場所のタグが一斉に消える。同じ理由で、**FS を
-解決できないキーは対象から外す**（集約ビューの列挙がそのキーを黙って落とすのと同じ判断）。
+**A form that drops automatically at every enumeration is not adopted.** On a disconnected drive or a
+cloud that is not signed in, the existence of the entity cannot be confirmed, and reading that as "not
+there" would make the tags of that place vanish all at once. For the same reason, **keys whose FS cannot
+be resolved are excluded from the target** (the same decision as the aggregation view's enumeration
+silently dropping such a key).
 
-キー → FS の解決も実体の走査（`FileSystem::try_exists`）も背景スレッドで行い、結果を
-`AppMessage::TagSweepFinished` で受け取る。UI スレッドで取るのは付与キーの一覧と解決口
-（`Navigator::location_resolver`、`LocationFileSystemResolver`）だけ。到達できない NAS では 1 件が
-数十秒ブロックしうる（#881 / #1192）ので、UI スレッドで回すと掃除を選んだだけでウィンドウが
-固まる。**解決も I/O を伴う**——`archive://` の解決は書庫を開き、ネストした書庫では親から内側を
-一時ファイルへ書き出す（#2138。かつては「解決は I/O を伴わない」として UI スレッド側だった）。
+Both the resolution from key to FS and the scan of entities (`FileSystem::try_exists`) are done on a
+background thread, and the result is received with `AppMessage::TagSweepFinished`. What is taken on the
+UI thread is only the list of assignment keys and the resolution entry (`Navigator::location_resolver`,
+`LocationFileSystemResolver`). On an unreachable NAS, one item can block for tens of seconds (#881 /
+#1192), so running it on the UI thread would freeze the window merely from choosing the sweep. **The
+resolution also involves I/O** — the resolution of `archive://` opens the archive, and for a nested
+archive it writes the inside out from the parent to a temporary file (#2138. It used to be on the UI
+thread side as "resolution involves no I/O").
 
-解決は実在の門番を持たない `resolve_location_unverified` で行う（#2138）。通常の解決
-（`resolve_fs` / `resolve_location`）は書庫・シェルで「そのパスが在るか」を確かめて無ければ
-`PathNotFound` を返すため、それを「解決できない」と読むと**確かに無い書庫内キーだけが永遠に
-掃除されない**。実体の有無は `try_exists` の 1 回で確かめ、`Ok(false)` だけを対象にする
-（`Err`＝読み口の失敗・鍵が要るは「分からない」なので残す、#2127 / #2140）。接続型
-（SFTP / FTP）・REST（Google Drive / Dropbox / Box）・Graph（OneDrive / SharePoint）・S3・WebDAV
-も同じ規則で `try_exists` を上書きしている（#2139）——`stat` / `HEAD` / `get_metadata` の失敗
-のうち `PathNotFound`（404 / `NoSuchKey` / `NoSuchFile`・Dropbox の 409 `path/not_found`・FTP の
-550 のうち不在の慣用句に一致したものと、親の `LIST` が全行解析できて名前が無いもの・Google
-Drive のごみ箱内＝200 + `trashed: true`、#2165）だけが `Ok(false)` で、通信断・認証切れ・権限・
-判別できない応答・解析できない `LIST` 行の混在は `Err`（#2139 / #2162）。`bool` の `exists` は
-従来どおり `false` に畳む互換形なので、掃除に使って
-はいけない。
+The resolution is done with `resolve_location_unverified`, which has no existence gatekeeper (#2138).
+The ordinary resolution (`resolve_fs` / `resolve_location`) checks "whether that path exists" for
+archives and the shell and returns `PathNotFound` if not, so reading that as "cannot be resolved" would
+mean **only the keys inside an archive that certainly do not exist are never swept**. The existence of
+the entity is checked with a single `try_exists`, and only `Ok(false)` is the target (`Err` = a failure
+of the reader, or a key being required, is "unknown", so it is left, #2127 / #2140). Connection types
+(SFTP / FTP), REST (Google Drive / Dropbox / Box), Graph (OneDrive / SharePoint), S3 and WebDAV also
+override `try_exists` by the same rule (#2139) — of the failures of `stat` / `HEAD` / `get_metadata`,
+only `PathNotFound` (404 / `NoSuchKey` / `NoSuchFile`; Dropbox's 409 `path/not_found`; of FTP's 550,
+those that match an idiom for absence, and those where the parent's `LIST` could be parsed in every row
+and the name is not there; for Google Drive, in the trash = 200 + `trashed: true`, #2165) is `Ok(false)`,
+and communication loss, expired authentication, permissions, unrecognizable responses, and a mixture of
+unparseable `LIST` rows are `Err` (#2139 / #2162). The `bool` `exists` is a compatibility form that
+folds to `false` as before, so it must not be used for sweeping.
 
-同じ書庫（`archive_path`）のキーは 1 回の走査の中で書庫 FS を共有する（`ScopedLocationResolver`、
-#2146）。掃除は全付与キーを 1 回で走査するので、その走査の中で共有する——ネスト書庫内のファイルに
-まとめて付けたタグで効く（項目ごとに親を開いて内側を一時ファイルへ書き出していた）。物理書庫の
-`try_exists` が項目ごとに書庫を開くのは共有しても変わらない（[中身の解決](#中身は都度解決する)
-と同じ）。
+Keys of the same archive (`archive_path`) share the archive FS within one scan (`ScopedLocationResolver`,
+#2146). The sweep scans all assignment keys in one go, so they are shared within that scan — this works
+for tags attached in bulk to files inside a nested archive (it used to open the parent for each item
+and write the inside out to a temporary file). That `try_exists` of a physical archive opens the archive
+for each item does not change even when shared (the same as [resolving the contents](#contents-are-resolved-each-time)).
 
-## Omnibar 連携（`tag:`, #1319）
+## Address bar integration (`tag:`, #1319)
 
-検索のトークン文法（#650）に `tag:` を足す。`S` の検索モードと `search://` URL で使える。
+Adds `tag:` to the search token grammar (#650). It can be used in the search mode of `S` and in the
+`search://` URL.
 
 ```text
-報告 tag:作業中,あとで読む tag:重要
+report tag:in-progress,read-later tag:important
 ```
 
-- **カンマ区切りは OR、トークンの繰り返しは AND**（GitHub の `label:` と同じ規約）。Files の
-  カンマ区切り複数指定（`tag:Photos,Important`）もこの形で通る。
-- 値は**タグ名**で ID ではない。`tag://{id}` が ID を載せるのは次回起動でも復元するからで、
-  `search://` は復元しない**その場限りの条件**なので事情が違う。名前で持つと、打った文法が
-  そのままタブ名に現れる（`type:` / `after:` と同じ往復規約）。
-- URL では群ごとに同じキーを繰り返す（`&tag=a,b&tag=c`）。
-- 空の値（`tag:`）や区切りだけ（`tag:,`）は条件なし扱い。空の群を積むと「どのタグにも一致
-  しない」になり、打ち間違えただけで 0 件になる。
+- **Comma separation is OR, and a repeated token is AND** (the same convention as GitHub's `label:`).
+  Files' comma-separated multiple specification (`tag:Photos,Important`) also passes in this form.
+- The value is the **tag name**, not the ID. `tag://{id}` carries the ID because it is restored at the
+  next startup, whereas `search://` is **a one-off condition** that is not restored, so the situation
+  differs. If held by name, the grammar that was typed appears in the tab name as it is (the same
+  round-trip convention as `type:` / `after:`).
+- In the URL, the same key is repeated per group (`&tag=a,b&tag=c`).
+- An empty value (`tag:`) or only a separator (`tag:,`) is treated as no condition. Stacking an empty
+  group would mean "matches no tag", and a mere typo would give 0 results.
 
-### 住み分け
+### Division of roles
 
-| 入口 | トークン文法 | 対象 |
+| Entry | Token grammar | Target |
 | --- | --- | --- |
-| 検索モード（`S`, #649） | 使える（`tag:` を含む） | 現在フォルダー配下を再帰 |
-| 即時フィルター（`/`, #642） | 使える（名前照合に加え、`type:` / `after:` / `before:` / `size:` / `attr:`〔#1356〕とメタデータ条件〔#2572〕）。落とすのは `content:` / `empty:` / `tag:` / `in:` / `exclude:` | 表示中の一覧 |
-| サイドバーの「タグ」（`tag://{id}`, #1318） | — | あらゆる場所（横断集約） |
+| Search mode (`S`, #649) | Usable (including `tag:`) | Recursive under the current folder |
+| Quick filter (`/`, #642) | Usable (in addition to name matching, `type:` / `after:` / `before:` / `size:` / `attr:` [#1356] and metadata conditions [#2572]). Dropped are `content:` / `empty:` / `tag:` / `in:` / `exclude:` | The list being shown |
+| The "Tags" section of the tree (`tag://{id}`, #1318) | — | Every place (cross-aggregation) |
 
-即時フィルターに `tag:` を入れないのは、付与表の参照と再評価が要るから。「この配下でこのタグが
-付いたもの」は検索、「場所に依らず全部」は集約ビュー、と役割が分かれる。
+`tag:` is not put into the quick filter because it needs a lookup of the assignment table and
+re-evaluation. The roles split: "things under this that have this tag" is search, and "everything
+regardless of location" is the aggregation view.
 
-### 判定の分担
+### Division of judgment
 
-条件は `SearchQuery` が持ち、照合は infrastructure（`SearchFileSystem`）が行う（`content:` と
-同じ分担）。付与表が要ることに加え、項目 → 同一性キーの導出が application 層の単一ソース
-（`item_location`）にあり domain から呼べないため。
+The condition is held by `SearchQuery`, and the matching is done by infrastructure
+(`SearchFileSystem`) (the same division as `content:`). In addition to needing the assignment table,
+the derivation from item → identity key is in the application layer's single source (`item_location`)
+and cannot be called from domain.
 
-キーの導出は一覧のバッジと**同じ関数**（`item_identity_key`）を通す。別の式で組むと
-「バッジが出ているのに `tag:` で絞ると消える」という食い違いが起きる。`SearchFileSystem` が
-基点 `VirtualPath` を保持しているのはこのため——行の `path` だけでは基点を要する復元
-（[導出の例外](#導出の例外)）ができない。
+The key derivation goes through the **same function** as the list's badges (`item_identity_key`). If
+built with a different expression, the mismatch "the badge is shown, yet it vanishes when narrowed by
+`tag:`" would occur. This is why `SearchFileSystem` holds the base `VirtualPath` — the row's `path`
+alone cannot do the restoration that requires the base ([exceptions to the derivation](#exceptions-to-the-derivation)).
 
-**付与表が無いのに `tag:` があるときは全件不一致へ倒す。** 条件を黙って落とすと、絞ったつもりの
-一覧に全件が並ぶ——更新日時が取れない項目を除外するのと同じ倒し方。
+**When there is a `tag:` but no assignment table, it tilts toward no match at all.** If the condition
+were silently dropped, every item would line up in a list that was supposed to be narrowed — the same
+way of tilting as excluding items whose modified date cannot be obtained.
 
-## 横断集約ビュー（`tag://`, #1318）
+## Cross-aggregation view (`tag://`, #1318)
 
-サイドバーの「タグ」セクションからタグを選ぶと、そのタグが付いた**あらゆる場所のアイテム**が
-1 つの一覧に並ぶ。フォルダー階層を横断する「場所に依らない整理軸」の出口。
+When a tag is chosen from the "Tags" section of the tree, the **items in every place** that have that
+tag line up in one list. It is the exit of the "location-independent axis of organization" that crosses
+the folder hierarchy.
 
-### 1 つのスキームで 2 段を表す
+### One scheme expresses 2 levels
 
-| ロケーション | 何か | `VirtualPath` | 供給する FS |
+| Location | What it is | `VirtualPath` | Supplying FS |
 | --- | --- | --- | --- |
-| `tag://` | ツリーの「タグ」セクション見出し。子は**定義済みタグ** | `Physical`（疑似ルート） | `SectionRootFileSystem` + `build_tag_children` |
-| `tag://{id}` | そのタグの横断集約。子は**付いたアイテムの実体** | `TagQuery { id }` | `TagAggregateFileSystem` |
+| `tag://` | The heading of the "Tags" section of the tree. The children are the **defined tags** | `Physical` (pseudo root) | `SectionRootFileSystem` + `build_tag_children` |
+| `tag://{id}` | The cross-aggregation of that tag. The children are the **entities of the attached items** | `TagQuery { id }` | `TagAggregateFileSystem` |
 
-見出しと集約で綴りを分けない（`tags://` と `tag://` のような対にしない）のは、「見出しの子＝
-集約」という関係が URL の形からそのまま読めるようにするため。分けると判定・生成・ドキュメントの
-すべてで 2 つの綴りの対応表を持つことになる。
+The spelling is not split between the heading and the aggregation (they are not made a pair like
+`tags://` and `tag://`) so that the relation "the heading's children = the aggregations" can be read
+straight from the shape of the URL. If split, the decision, the generation and the documentation would
+all have to hold a correspondence table of the two spellings.
 
-`from_string` が `TagQuery` を作るのは **id が非空のとき**だけで、`tag://` そのものは末尾の
-フォールバックで `Physical("tag://")` へ落ちる。これで見出しは `pinned://` と完全に同型になる。
+`from_string` makes a `TagQuery` **only when the id is non-empty**, and `tag://` itself falls to
+`Physical("tag://")` by the trailing fallback. This makes the heading exactly isomorphic to `pinned://`.
 
-行き先に載せるのは**名前ではなく ID**。名前で持つと、タグを改名しただけでタブ・履歴・登録
-フォルダーに残ったロケーションが迷子になる（付与表を ID 参照にしたのと同じ理由）。
+What is put on the destination is the **ID, not the name**. If held by name, merely renaming a tag would
+leave the locations remaining in tabs, history and bookmarks lost (the same reason as making the
+assignment table reference IDs).
 
-### 中身は都度解決する
+### Contents are resolved each time
 
-`TagManager::items_with(tag)` が返す正規 URL を `VirtualPath::from_string` で復元し、**項目ごとに
-出所 FS を解決**（`LocationFileSystemResolver`）して `get_item` で実体を引く。種別・サイズ・日時を
-`tags.toml` へ写さないのは、別プロセスの更新で値が古くなり画面が嘘をつくため。そもそも
-「実体が消えたキーは列挙から落とす」という要件が `get_item` を要求するので、写しても往復は減らない。
+The canonical URL returned by `TagManager::items_with(tag)` is restored with `VirtualPath::from_string`,
+the **source FS is resolved per item** (`LocationFileSystemResolver`), and the entity is pulled with
+`get_item`. The kind, size and date are not copied into `tags.toml` because an update by another process
+would make the values stale and the screen would lie. In the first place, the requirement "drop keys
+whose entity has vanished from the enumeration" requires `get_item`, so copying would not reduce the
+round trips.
 
-解決口は実在の門番を持たない `resolve_location_unverified`（#2142。門番なしの口を使う判断は
-[見つからない付与の掃除](#見つからない付与の掃除)と同じ）。`resolve_location` は書庫・シェルで
-「そのパスが在るか」を先に確かめるので、そちらを引くと `archive://` のキーは項目 1 件につき書庫を
-2 回読む（門番 1 回＋`get_item` 1 回）。実体の有無は `get_item` の 1 回だけで答える。
+The resolution entry is `resolve_location_unverified`, which has no existence gatekeeper (#2142. The
+decision to use the entry without a gatekeeper is the same as [sweeping missing assignments](#sweeping-missing-assignments)).
+`resolve_location` first checks "whether that path exists" for archives and the shell, so if that is
+used, a key of `archive://` reads the archive twice per item (1 for the gatekeeper + 1 for `get_item`).
+The existence of the entity is answered by `get_item` alone.
 
-1 回の列挙の中では同じ書庫（`archive_path`）のキーが書庫 FS を共有する（`ScopedLocationResolver`、
-#2146）。共有しないと同じ書庫の項目が N 件あれば書庫 FS を N 回作り、ネスト書庫では項目ごとに
-親を開いて内側を一時ファイルへ書き出す。効くのはそのネスト書庫と生成回数で、**物理書庫では
-`get_item` が項目ごとに書庫を開いて親を列挙するのは変わらない**（`ArchiveFileSystem` はエントリの
-記憶を持たず、毎回 provider を通す）。**列挙をまたいでは持たない**——書庫が差し替わっても次の
-列挙は開き直す。
+Within one enumeration, keys of the same archive (`archive_path`) share the archive FS
+(`ScopedLocationResolver`, #2146). Without sharing, N items of the same archive would create the archive
+FS N times, and for a nested archive the parent would be opened per item and the inside written out to a
+temporary file. What it affects is that nested archive and the number of creations, and **for a physical
+archive, that `get_item` opens the archive per item and enumerates the parent does not change**
+(`ArchiveFileSystem` has no memory of entries and goes through the provider every time). **It is not held
+across enumerations** — even if the archive is replaced, the next enumeration opens it anew.
 
-列挙から**黙って落ちる**のは 3 通り。いずれも 1 件のために一覧全体をエラーにしないための判断:
+There are 3 ways of **silently dropping** from the enumeration. All of them are decisions so that one
+item does not turn the whole list into an error:
 
-- 実体が無い（アプリの外で移動・削除された）。`tags.toml` からの掃除は
-  [見つからない付与の掃除](#見つからない付与の掃除)（利用者が明示的に始める）が担う。
-- 出所 FS を解決できない（未ログインのクラウド・未設定の接続先）。ローカルのタグまで
-  見えなくなってはいけない。
-- キーが `tag://…` 自身（手編集された `tags.toml`）。**再帰の入口**なので入れない。
+- The entity does not exist (moved or deleted outside the application). The sweeping from `tags.toml` is
+  taken on by [sweeping missing assignments](#sweeping-missing-assignments) (which the user starts
+  explicitly).
+- The source FS cannot be resolved (a cloud not signed in, a connection target not configured). The
+  local tags must not become invisible as well.
+- The key is `tag://…` itself (a hand-edited `tags.toml`). It is **the entrance of recursion**, so it is
+  not let in.
 
-クラウドは件数分の往復になるため、`sink.push_batch` で 32 件ずつ逐次供給し、`cancel` で中断できる。
+A cloud takes round trips proportional to the count, so it is supplied sequentially 32 at a time with
+`sink.push_batch` and can be interrupted with `cancel`.
 
-### path 引数のディスパッチ規約
+### Dispatch convention for the path argument
 
-`SearchFileSystem` と同じ形。渡されたパスが**自分の集約ロケーション**なら合成応答、それ以外
-（結果項目の実体パス）は**そのパス自身の FS へ委譲**する。委譲しないと「任意のパスに集約全体を
-返す」ことになり、再帰列挙（`collect_directory`）が無限再帰する。
+The same form as `SearchFileSystem`. If the given path is **its own aggregation location**, a synthetic
+response; otherwise (the entity path of a result item), it is **delegated to the FS of that path
+itself**. Without delegating, it would "return the whole aggregation for any path", and the recursive
+enumeration (`collect_directory`) would recurse infinitely.
 
-判定は接頭辞一致にしない。`tag://` で始まるだけの別のタグ（`tag://t2`）を引き受けると、開いて
-いるのと違うタグの中身が返る。
+The decision is not a prefix match. If it accepted another tag (`tag://t2`) that merely starts with
+`tag://`, the contents of a tag different from the open one would be returned.
 
-委譲先の解決も[中身の解決](#中身は都度解決する)と同じ門番なしの口で行う（#2142）。実在の答えは
-委譲先のメソッドが出す——書庫内の無いエントリへの `try_exists` は門番の `Err(PathNotFound)` では
-なく `Ok(false)` になり、「確かに無い」と「分からない」（読み口の失敗・鍵が要る）の区別（#2127）が
-呼び出し側まで届く。
+The resolution of the delegation target is also done with the same entry without a gatekeeper as
+[resolving the contents](#contents-are-resolved-each-time) (#2142). The answer about existence comes
+from the delegation target's method — `try_exists` on a nonexistent entry in an archive becomes
+`Ok(false)` rather than the gatekeeper's `Err(PathNotFound)`, and the distinction between "certainly
+not there" and "unknown" (a failure of the reader, a key being required) (#2127) reaches the caller.
 
-**ケイパビリティ・アクセサはすべて `None`。** `as_writable()` / `as_shell_actionable()` は引数に
-パスを取らないので、項目ごとに FS が違う一覧では「どの FS の能力か」を決めようがない（先頭項目の
-FS を返すと、2 件目以降が黙って別の FS の実装で処理される）。項目ごとの解決が要る操作は
-呼び出し側が行う:
+**The capability accessors are all `None`.** `as_writable()` / `as_shell_actionable()` take no path as an
+argument, so in a list where each item has a different FS there is no way to decide "whose FS's
+capability" (if the first item's FS were returned, the 2nd and later items would be silently handled by
+another FS's implementation). Operations that need per-item resolution are done by the caller:
 
-| 操作 | どこが項目ごとに解決するか |
+| Operation | Where it is resolved per item |
 | --- | --- |
-| コピー / 移動 | `selection_transfer_sources` の横断集約経路（`is_cross_fs_listing`, #1644） |
-| 開く / 外部オープン / リンク解決 | `FileExecuteController::open_target` |
-| 削除 | 同じ横断集約経路で行ごとに解決し、FS 横断削除の器（#1757）へ投入する。`pinned://` の行だけはピン解除（#1755） |
-| 圧縮 | `cross_fs_listing_compress_target`（#2106）。全行の親フォルダーが 1 つに揃うときだけ、そこへ書庫を置く |
-| 展開 | `cross_fs_listing_extract_target`（#2113）。既定の展開先は書庫の置かれているフォルダー |
-| 改名（単一 / その場編集 / 一括） | `cross_fs_listing_rename_target` / `cross_fs_listing_row_fs`（#2114）。一括は全行が同一 FS のときだけ。`pinned://` の行はピンなので改名しない |
+| Copy / move | The cross-aggregation route of `selection_transfer_sources` (`is_cross_fs_listing`, #1644) |
+| Open / external open / link resolution | `FileExecuteController::open_target` |
+| Delete | Resolved per row by the same cross-aggregation route and submitted to the container of cross-FS deletion (#1757). Only the rows of `pinned://` are unpinned (#1755) |
+| Compress | `cross_fs_listing_compress_target` (#2106). Only when the parent folders of all rows are the same one, the archive is placed there |
+| Extract | `cross_fs_listing_extract_target` (#2113). The default extraction destination is the folder where the archive is placed |
+| Rename (single / in-place edit / batch) | `cross_fs_listing_rename_target` / `cross_fs_listing_row_fs` (#2114). Batch only when all rows are on the same FS. Rows of `pinned://` are pins and are not renamed |
 
-集約ビュー「への」貼り付け・新規作成は、実体を持たない場所なので presentation 層が事前に拒否する
-（`VirtualPath::is_synthetic_view` → `CommandContext::has_real_dest`）。
+Pasting and creating new items "into" the aggregation view are rejected beforehand by the presentation
+layer because it is a place with no entity (`VirtualPath::is_synthetic_view` → `CommandContext::has_real_dest`).
 
-### 「場所」列
+### The "Location" column
 
-検索結果の所在が**起点からの相対**なのに対し、タグ集約の所在は**絶対**（親ロケーションの表示）。
-起点が無いのだから相対にしようがなく、`C:\work\docs` の `docs` だけを見せても別ドライブの同名
-フォルダーと区別が付かない。
+While the location of a search result is **relative to the starting point**, the location of a tag
+aggregation is **absolute** (the display of the parent location). There is no starting point, so it
+cannot be made relative, and showing only the `docs` of `C:\work\docs` could not be told apart from a
+folder of the same name on another drive.
 
-そのぶん**階層再現コピー / 移動（#1645）の対象にはしない**。絶対所在を宛先の下へ再現しても意味が
-無いので、横断集約一覧では素のコピー / 移動へ倒す。**これは `RelativeLocation::root` を持つ所在を
-`placement_segments` が落とすという宣言で成立させる**（#1772）。以前はセグメント列の先頭が `C:` に
-なるおかげで実名検査に落ちていたが、それは偶然であって規則ではなかった——下記の分解で頭を外へ出した
-時点で、残りは `work` / `docs` という実名として通ってしまう（#1757 の「ガードとして効いていたのが
-偶然なら、形を変えた時点でその偶然は消える」）。
+For that reason it is **not made a target of hierarchy-preserving copy / move (#1645)**. Reproducing an
+absolute location under the destination is meaningless, so a cross-aggregation list tilts to the plain
+copy / move. **This is made to hold by the declaration that `placement_segments` drops a location that
+has `RelativeLocation::root`** (#1772). Previously it fell to the real-name check thanks to the head of
+the segment sequence being `C:`, but that was an accident and not a rule — the moment the head is taken
+outside by the decomposition below, the rest passes as the real names `work` / `docs` (#1757's "if what
+was working as a guard was an accident, the accident disappears the moment the shape changes").
 
-**割り戻せない頭はセグメントの外へ置く**（#1772）。`RelativeLocation` はセグメント列を正とし、表示は
-そこから区切りで連結して導く（#1645。名前に区切りを置ける FS で階層再現の宛先を取り違えないための
-設計）。したがって連結で元へ戻らない表記はセグメントにできない——URL 形式の `sftp://host/…` は
-`://` が区切りの 2 連で、割ると空セグメントが落ちて `sftp:/host/…` に化ける。ローカルの `C:` や
-UNC の `\\server\share` も同じで、これらはそもそも「フォルダー名」ではない。
+**A head that cannot be split back is placed outside the segments** (#1772). `RelativeLocation` treats
+the segment sequence as the truth and derives the display by joining them with separators (#1645. A
+design so as not to mistake the destination of hierarchy preservation on an FS where names can contain
+separators). A notation that does not return to the original by concatenation therefore cannot be a
+segment — the URL-form `sftp://host/…` has `://` as a double separator, and splitting it drops the empty
+segment and turns it into `sftp:/host/…`. The same applies to a local `C:` and a UNC `\\server\share`,
+which are not "folder names" in the first place.
 
-そこで**文字列を割らず、`parent()` / `file_name()` で遡って組む**。遡りはセクション見出し
-（`drives://` / `cloud://` …）の 1 つ手前で止め、そこ——ドライブルート `C:\`・サーバールート
-`sftp://alice@host:22/`・SharePoint のライブラリルート——を `RelativeLocation::root`（表示専用）に、
-その下を真のフォルダー名の列として載せる。表示は `(root, segments)` から 1 か所で導くので、2 つが
-別々に更新される形（#1727 の「対を数える」）にはならない。
+So **the string is not split; it is built by tracing back with `parent()` / `file_name()`**. The trace
+stops one before the section heading (`drives://` / `cloud://` …), and there — the drive root `C:\`, the
+server root `sftp://alice@host:22/`, the library root of SharePoint — goes into `RelativeLocation::root`
+(display only), and what is below it goes in as a sequence of true folder names. The display is derived
+from `(root, segments)` in one place, so it does not take the form in which the two are updated
+separately (#1727's "count the pairs").
 
-導いた表示が `address_bar_path()` と一致するかは最後に照合し、外れたものは空欄にする。**バリアント
-ごとの許可リストは持たない**——スキームが増えても勝手に正しい側へ倒れる。
+Whether the derived display agrees with `address_bar_path()` is checked at the end, and what deviates is
+left blank. **No allow-list per variant is kept** — even if schemes increase, it tilts to the correct
+side on its own.
 
-結果として所在が出るのは、ローカル・アーカイブ内部・UNC と、接続型（SFTP / FTP / WebDAV / S3）・
-URL 形式のクラウド（SharePoint / OneDrive / Dropbox）、そしてフラット ID のクラウド
-（Google Drive / Box。下記）。表示はアドレス欄と同じ完全な URL で、混在一覧でもどのサービスの
-どこかが一意に決まる。
+As a result, a location appears for local, inside an archive and UNC, connection types (SFTP / FTP /
+WebDAV / S3), URL-form clouds (SharePoint / OneDrive / Dropbox), and clouds with flat IDs (Google Drive /
+Box; below). The display is the same complete URL as the address bar, and even in a mixed list which
+service and where is uniquely determined.
 
-#### 祖先を持たない付与キーは FS に補ってもらう（#1778）
+#### Assignment keys that have no ancestors are supplemented by the FS (#1778)
 
-フラット ID のクラウドの付与キーは**項目自身の不透明 ID**（`gdrive://{id}`）で祖先が入っていない。
-親を引くと実体のある場所ではなく「クラウドドライブ」見出しへ飛ぶので、キーだけを遡っても所在は
-出せない。そこで `item_location_of` が空を返したときにかぎり
-`FileSystem::resolve_virtual_path` へチェーンの調達を頼み、**戻り値へ同じ `item_location_of` を
-通す**。所在の導出を 2 通り持たせないのが要点で、FS ごとに別の組み立てを書くと綴りが割れる
-（#1645 / #1757）。落とす判定を**バリアント名ではなく「親がセクション見出しか」**にしてあるおかげで、
-補われたチェーンはそのまま出る側へ移る。
+The assignment key of a cloud with flat IDs is the **item's own opaque ID** (`gdrive://{id}`) and has no
+ancestors. Looking up the parent jumps not to the place where the entity is but to the "cloud drive"
+heading, so even tracing back along the key alone cannot produce a location. So only when
+`item_location_of` returned empty, it asks `FileSystem::resolve_virtual_path` to procure the chain, and
+**passes the return value through the same `item_location_of`**. The point is not to hold two derivations
+of the location; if a different assembly were written per FS, the spelling would split (#1645 / #1757).
+Because the dropping decision is **"whether the parent is a section heading", not the variant name**, the
+supplemented chain moves to the displayed side as it is.
 
-補完は**キーだけで出せなかったときにだけ**要求する（1 件につき往復が増えるため）。コストは
-サービスで違う:
+The supplement is requested **only when it could not be produced from the key alone** (because round
+trips increase per item). The cost differs by service:
 
-| | 往復 | 備考 |
+| | Round trips | Notes |
 | --- | --- | --- |
-| Box | 深さに依らず 1 回 | `path_collection` がルートから直接の親までを 1 応答で返す。**一覧の `ITEM_FIELDS` とは分ける**（1 ページ 1000 件の応答が祖先の配列で膨らむ）。取得は `/folders` → 404 → `/files` のフォールバックへ寄せた——`/folders` 決め打ちだった頃はファイルで素通ししており、タグの主対象が埋まらなかった |
-| Google Drive | 段の数だけ（祖先は共有） | `parents` が返すのは直親の **id だけ**なので名前は 1 段ごとに引き直す。provider が id →（名前, 親）を **60 秒**覚えて、同じフォルダーに入った項目どうしで祖先を共有する。寿命を延ばさないのは、フォルダー名が外から変わる値で、長く抱えるほど「場所」列だけが古い綴りを出し続けるため |
+| Box | Once regardless of depth | `path_collection` returns from the root to the direct parent in one response. **Kept separate from the list's `ITEM_FIELDS`** (a response of 1000 items per page would swell with the array of ancestors). The retrieval was moved to the fallback `/folders` → 404 → `/files` — when it was fixed to `/folders`, files passed straight through and the main target of tags went unfilled |
+| Google Drive | As many as the levels (ancestors are shared) | `parents` returns **only the id** of the direct parent, so the name is re-fetched one level at a time. The provider remembers id → (name, parent) for **60 seconds**, and items that came into the same folder share the ancestors. The lifetime is not extended because the folder name is a value that changes from outside, and the longer it is held, the more only the "Location" column keeps showing a stale spelling |
 
-**揃わなければ入力のまま返す。** 途中で失敗したチェーンや上限（64 段）に当たったチェーンは返さない
-——部分的な絶対所在は「途中から始まるパス」になり、しかも自己整合するので下記の照合では気付けない。
+**If it does not come together, the input is returned as it is.** A chain that failed midway or hit the
+limit (64 levels) is not returned — a partial absolute location becomes a "path that starts partway", and
+moreover it is self-consistent, so the check below cannot notice it.
 
-**補ったチェーンを行のパス（`FileItem.path`）へ載せてはいけない。** 合成一覧の同一性キーは行の
-パスから導かれる（`child_location_of` が `from_string` する）ので、`gdrive://{id}` が
-`gdrive://root:Google%20Drive/…/{id}:報告書` に変わると付与表のキーと一致しなくなり、**集約ビューの
-上でだけ**バッジが消えてタグ解除がどこも指さないキーへ流れる。所在は表示専用の `relative_dir` に閉じる。
+**The supplemented chain must not be put on the row's path (`FileItem.path`).** The identity key of a
+synthetic listing is derived from the row's path (`child_location_of` does a `from_string`), so if
+`gdrive://{id}` changed into `gdrive://root:Google%20Drive/…/{id}:report`, it would no longer match the
+key of the assignment table, and **only on the aggregation view** the badge would vanish and the tag
+removal would flow to a key that points nowhere. The location is confined to `relative_dir`, which is
+display-only.
 
-空欄が残るのは:
+What remains blank:
 
-- **祖先を補えない項目**。親を 1 つも持たない Google Drive の項目（「共有アイテム」に置かれたもの）が
-  これで、実体のある置き場所が無いので出さないのが正しい。認証切れ・通信断で補完に失敗したときも
-  同じく空欄へ倒れる。
-- **表示名を持たない ID セグメントを含むチェーン**（`gdrive://{id}` を `from_string` で復元した形、
-  `join(child)` が積む `(child, "")`）。`address_bar_path()` は名前を連結するので空の片が落ちて
-  `Google Drive/` になるのに、`file_name()` は空名を ID で補うため、同じ場所の綴りが 2 通りになって
-  上の照合に落ちる。画面ごとに違う綴りを出さないための正しい挙動。
+- **Items whose ancestors cannot be supplemented.** Items of Google Drive that have no parent at all
+  (those placed in "Shared with me") are this, and since there is no place where the entity sits, not
+  showing is correct. When the supplement fails because of expired authentication or communication loss,
+  it likewise tilts to blank.
+- **Chains containing an ID segment that has no display name** (the form restored from `gdrive://{id}`
+  with `from_string`, the `(child, "")` that `join(child)` stacks). `address_bar_path()` concatenates the
+  names, so the empty piece drops and it becomes `Google Drive/`, whereas `file_name()` fills an empty
+  name with the ID, so the spelling of the same place becomes two kinds and falls out of the check above.
+  This is the correct behavior for not showing different spellings on different screens.
 
 > [!NOTE]
-> かつてここに **Dropbox の空白・非 ASCII を含む名前**が並んでいた。`address_bar_path()` が URL を
-> 符号化したまま返す一方 `file_name()` は復号していたためで、日本語のフォルダーはほぼ全部が空欄に
-> なっていた。照合ガードは正しく落としていただけで、直すべきは綴りのほうだった（#1779 で
-> `address_bar_path()` をデコードへ揃え、Dropbox は出る側へ移った）。
+> **Dropbox names containing spaces or non-ASCII** used to line up here. `address_bar_path()` returned
+> the URL still encoded while `file_name()` decoded it, so almost every folder with a Japanese name was
+> blank. The check guard was only dropping them correctly, and what had to be fixed was the spelling (in
+> #1779 `address_bar_path()` was aligned to decoding, and Dropbox moved to the displayed side).
 
-### セクションの出し方
+### How the section is shown
 
-- **タグが 0 件でも見出しは出す**（ピン留めと同じ扱い）。`cloud://` / `wsl://` が空のとき消えるのは
-  「使える構成が無い」からで、0 件のタグは「まだ使っていない」——意味が違う。
-- `[tags] enabled = false` のときは**節ごと出さない**。バッジも列もメニューも止まっている状態で、
-  ツリーにだけタグが残るのは説明が付かない。
-- ノードのアイコンは見出しと同じ値札 SVG（res 116）を、**そのタグの色で焼いたもの**（#1771）。
-  色は `tag://` の一覧の行と同じ規則で決める（[タグ自身のアイコン色](#タグ自身のアイコン色)）。
-- タグのノードは**末端**（展開トグルを出さない）。種別はディレクトリなので放っておくと三角が
-  出るが、その先は実体ではなくビューで、ツリーの展開（`load_tree_children`）はローカル FS へ
-  流れて必ず空になる。空の子を取り付けて「ロード済み・子 0 件」にして消している。Finder /
-  Files のサイドバーでもタグは選ぶだけの末端で、降りる対象ではない。
+- **The heading is shown even with 0 tags** (the same handling as Pinned). `cloud://` / `wsl://`
+  disappear when empty because "there is no usable configuration", whereas 0 tags means "not used yet"
+  — the meaning differs.
+- When `[tags] enabled = false`, the **whole section is not shown**. Badges, the column and the menu are
+  all stopped, and tags remaining only in the tree could not be explained.
+- The node's icon is the same price-tag SVG (res 116) as the heading, **baked in that tag's color**
+  (#1771). The color is decided by the same rule as the rows of the `tag://` list
+  ([the tag's own icon color](#the-tags-own-icon-color)).
+- A tag node is a **leaf** (no expand toggle is shown). Its kind is directory, so if left alone a
+  triangle would appear, but what lies beyond is not an entity but a view, and the tree's expansion
+  (`load_tree_children`) flows to the local FS and is always empty. It is made "loaded, 0 children" by
+  attaching empty children, and so removed. In the sidebar of Finder / Files as well, a tag is a leaf to
+  merely select, not something to descend into.
 
-### 変更の追従
+### Following changes
 
-合成ビューはファイル監視の対象外（疑似パスは watcher に載らない）なので、付け外し・タグの
-作成/改名/削除のたびに `TagController` から明示的に追従させる（ピン留めの
-`refresh_pinned_listings` と同型）。対象は `tag://` / `tag://{id}` を開いているペインと、
-ツリーの「タグ」セクションの子。
+A synthetic view is outside file watching (pseudo paths are not on the watcher), so at every attach /
+remove and every create / rename / delete of a tag, `TagController` makes it follow explicitly (the same
+type as the Pinned `refresh_pinned_listings`). The targets are the panes that have `tag://` /
+`tag://{id}` open and the children of the "Tags" section of the tree.
 
-ツリー側は**まとめて作り直す**。管理ダイアログは 1 回の確定で作成・改名・色変更・削除が混ざりうる
-ので、差分を組み立てるほうがかえって取りこぼす。子は中身を持たない疑似ノードなので、作り直しても
-失われる状態が無い（`rebuild_tree_roots` は使わない——ツリー全体の展開状態・選択・スクロール位置を
-落とすため）。
+The tree side is **rebuilt in bulk**. The management dialog can mix creation, renaming, color change and
+deletion in one commit, so assembling a diff would rather miss things. The children are pseudo nodes with
+no content, so there is no state lost by rebuilding (`rebuild_tree_roots` is not used — it would drop the
+expansion state, selection and scroll position of the whole tree).
 
-### タブ・履歴・復元
+### Tabs, history, restoration
 
-通常のロケーションとして扱う。`tag://{id}` は**次回起動でも復元する**——`Physical` ではないが基準は
-同じで、ログインも接続も要らず付与表はローカルの `tags.toml` にある。その場限りの条件である
-`search://` を落とすのとは事情が違い、タグは保存された定義である。
+Handled as an ordinary location. `tag://{id}` is **restored at the next startup too** — it is not
+`Physical`, but the criterion is the same: no sign-in or connection is needed, and the assignment table
+is in the local `tags.toml`. This differs from dropping `search://`, which is a one-off condition; a tag
+is a saved definition.
 
-`..`（上へ）で見出し（`tag://`）へ戻る。パンくず・ツリー同期もこの親子関係に乗る。
+`..` (up) returns to the heading (`tag://`). The breadcrumb and the tree synchronization also ride on
+this parent-child relation.
 
-### 名前をどこにどう出すか
+### Where and how the name is shown
 
-URL が持つのは安定 ID だけなので、名前は定義表から引く（`tag_display_name` が単一ソース）。
-**文脈を自前で示す必要があるかで書き分ける**:
+The URL holds only the stable ID, so the name is looked up from the definition table (`tag_display_name`
+is the single source). **It is written differently depending on whether the context needs to be
+indicated by itself**:
 
-| 場所 | 表示 | 理由 |
+| Place | Display | Reason |
 | --- | --- | --- |
-| タブ | `タグ: 作業中` | タブ 1 枚で場所を表すので、名前だけだと普通のフォルダーと区別が付かない |
-| パンくず | `タグ > 作業中` | 親のセグメントが既に「タグ」——葉が文脈を繰り返すと「タグ > タグ: 作業中」になる |
-| ツリー | `作業中` | 同上（親が見出し） |
-| アドレス欄 | `tag://t1` | 打ち直して同じ場所へ行ける形（名前は改名で変わる） |
+| Tab | `Tag: In progress` | One tab represents the place, so the name alone could not be told apart from an ordinary folder |
+| Breadcrumb | `Tags > In progress` | The parent segment is already "Tags" — if the leaf repeated the context it would be "Tags > Tag: In progress" |
+| Tree | `In progress` | Same as above (the parent is the heading) |
+| Address bar | `tag://t1` | A form that can be retyped to go to the same place (the name changes on renaming) |
 
-## 関連
+## Related
 
-- [列・ロールシステム](../../development/columns_and_roles.md) — バッジと列の拡張点（#887）
-- [ListView](listview.md) — 一覧の描画と解決の投入
-- [ツリービュー](treeview.md) — セクション見出しの構成
-- [検索バックエンド](../../development/search_backends.md) — トークン文法と条件の引き受け
-- #1338（Directory Opus 調査）— 自動付与ルールの出所
-- #1356（`size:` / `before:` / `attr:` の追加）— 足りたぶんだけルールの条件も増える
-- #1757（`tag://` からの FS 横断削除の器）
-- [コマンド仕様 § タグを付ける](../operations/commands.md#タグを付ける) — クイック付与と全解除の
-  コマンド定義
+- [Columns and roles system](../../development/columns_and_roles.md) — extension points for badges and columns (#887)
+- [ListView](listview.md) — drawing the list and submitting resolution
+- [Tree view](treeview.md) — the composition of the section headings
+- [Search backends](../../development/search_backends.md) — the token grammar and taking over conditions
+- #1338 (Directory Opus survey) — the origin of the auto-tagging rules
+- #1356 (adding `size:` / `before:` / `attr:`) — as many conditions as were added become available to rules too
+- #1757 (the container of cross-FS deletion from `tag://`)
+- [Command spec § Tag Items](../operations/commands.md) (the "Tag items" section) — the command
+  definitions of quick assignment and remove-all

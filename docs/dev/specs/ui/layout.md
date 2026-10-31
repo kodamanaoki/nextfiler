@@ -286,9 +286,9 @@ NextFiler のウィンドウ構成・レイアウト・デザインに関する�
 - セクション見出しの折りたたみ状態は `window.collapsed_tree_sections` に保存されます
   （**折りたたみ側**を保存するため、一覧に無いセクションは次回起動で展開になります）。
 - 開いていたフォルダーノードは終了時に `window.expanded_tree_nodes` へ書き出し、次回起動で開き直します
-  （#1456。[treeview.md](treeview.md#展開状態の永続化1456)）。
+  （#1456。[treeview.md](treeview.md#persisting-the-expansion-state-1456)）。
 - ツリーにフォーカスがあるときの `/` は、ツリーのノードを絞り込む入力へ入ります（#1447。
-  [treeview.md](treeview.md#ツリーの絞り込み1447)、モードは [address_bar.md](address_bar.md) の `TreeFilter`）。
+  [treeview.md](treeview.md#tree-filtering-1447)、モードは [address_bar.md](address_bar.md) の `TreeFilter`）。
 
 > 詳細仕様: [TreeView](treeview.md)
 
