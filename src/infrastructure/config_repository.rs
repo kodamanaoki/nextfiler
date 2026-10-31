@@ -8,60 +8,64 @@ use tempfile;
 
 pub struct ConfigRepository {
     file_path: PathBuf,
-    /// 読めなかった原本を退避できていない（#1290）。真のあいだ [`ConfigStore::save`] は
-    /// 書き込みを拒否する。
+    /// The unreadable original could not be set aside (#1290). While true,
+    /// [`ConfigStore::save`] refuses to write.
     ///
-    /// 退避が失敗しても save を許すと、既定へ落ちた `AppConfig` の保存が**唯一残っている
-    /// 原本を上書きして消す**。保存を止めるほうは設定が 1 回分保存されないだけで、
-    /// 書いた設定は手元に残る。
+    /// If save were allowed even when setting aside failed, saving an `AppConfig` that had fallen
+    /// back to defaults would **overwrite and erase the only remaining original**. Stopping the
+    /// save only means the settings are not saved once; the settings that were written stay at
+    /// hand.
     save_blocked: AtomicBool,
-    /// このセッションの `.bak` を確定させた（#1446）。真になると以降の
-    /// [`ConfigStore::save`] は `config.toml.bak` を触らない。
+    /// This session's `.bak` has been settled (#1446). Once true, later [`ConfigStore::save`]
+    /// calls do not touch `config.toml.bak`.
     ///
-    /// **1 世代のバックアップは「起動前の内容」で固定する。** save のたびに回転させると、
-    /// 設定が既定へ落ちた起動でまさに事故が起きたときに、同じセッションの 2 回目の save
-    /// （終了時のウィンドウ位置など）が**救えていた原本を既定値で上書きする**。保存は
-    /// 頻繁に走るので、それでは救出できる時間が数秒しか残らない。
+    /// **The one-generation backup is pinned to "the content before startup".** If it rotated at
+    /// every save, then on a startup where the settings fell back to defaults — exactly when the
+    /// accident happens — the second save of the same session (such as the window position at
+    /// exit) would **overwrite the original that could have been rescued with defaults**. Saves
+    /// run frequently, so only a few seconds would be left in which to rescue it.
     backup_taken: AtomicBool,
 }
 
 impl ConfigStore for ConfigRepository {
-    /// 設定ファイルを読み込む。
+    /// Loads the settings file.
     ///
-    /// # エラーハンドリング方針
-    /// 設定ファイルの読み込みや TOML パースに失敗した場合は、
-    /// アプリケーションの起動を妨げないようデフォルト値で続行する。
-    /// これは意図的な設計であり、設定ファイルが壊れていても
-    /// ユーザーが操作できる状態を維持することを優先する。
-    /// 失敗内容は warn ログに記録する。
+    /// # Error handling policy
+    /// If reading the settings file or parsing the TOML fails, it continues with default values
+    /// so as not to block the startup of the application. This is an intentional design, giving
+    /// priority to keeping the application operable for the user even if the settings file is
+    /// corrupted. The failure is recorded in a warn log.
     ///
     /// # migration
-    /// 設定ファイルはまず生の TOML 値として読み込み、トップレベルの `version`
-    /// を確認した上で `migrate` により現行スキーマ（`CURRENT_CONFIG_VERSION`）へ
-    /// 段階的に変換してから `AppConfig` へデシリアライズする。
-    /// version フィールドが無い古いファイルは v0 とみなされる。
+    /// The settings file is first read as a raw TOML value, the top-level `version` is checked,
+    /// it is converted step by step to the current schema (`CURRENT_CONFIG_VERSION`) with
+    /// `migrate`, and only then deserialized into `AppConfig`. An old file without a version
+    /// field is regarded as v0.
     ///
-    /// # 失敗の通知
-    /// 既定へ落ちた事実を知る必要がある起動時の 1 回だけは
-    /// [`ConfigRepository::load_reporting`] を使う（#1290）。ここは従来どおり失敗を捨てる
-    /// ——読み直しは選択が動くたびにも走るため、都度通知する類のものではない。
+    /// # Reporting failure
+    /// Only the one time at startup, when the fact that it fell back to defaults needs to be
+    /// known, uses [`ConfigRepository::load_reporting`] (#1290). Here the failure is discarded as
+    /// before — re-reading also runs every time the selection moves, so it is not something to
+    /// report each time.
     fn load(&self) -> AppConfig {
         self.load_reporting().0
     }
 
-    /// 設定ファイルへ書き込む。
+    /// Writes to the settings file.
     ///
-    /// 読めなかった原本を退避できていないあいだ（`save_blocked`）は書き込みを拒否する。
-    /// この状態で書くと、既定へ落ちた `AppConfig` が唯一残っている原本を上書きして消すため
-    /// （#1290）。
+    /// While the unreadable original has not been set aside (`save_blocked`), writing is
+    /// refused. Writing in this state would make an `AppConfig` that fell back to defaults
+    /// overwrite and erase the only remaining original (#1290).
     ///
-    /// 上書きの前に、起動前の内容を 1 世代だけ `config.toml.bak` へ残す
-    /// （[`back_up_before_overwrite`](ConfigRepository::back_up_before_overwrite), #1446）。
+    /// Before overwriting, the pre-startup content is kept in `config.toml.bak` for exactly one
+    /// generation
+    /// ([`back_up_before_overwrite`](ConfigRepository::back_up_before_overwrite), #1446).
     ///
-    /// 書く内容が現ファイルと一致する場合は**書き込み自体を行わない**。`fs::write` は既存
-    /// ファイルを先に truncate するので、同じ内容で書き直すだけの save でも、途中で失敗すれば
-    /// 原本を壊す。バックアップを取らずに済ませているのは「原本がディスクに残る」からで、
-    /// 書き込みを省いて初めてその前提が成り立つ。
+    /// If the content to write matches the current file, **the write itself is not performed**.
+    /// `fs::write` truncates the existing file first, so even a save that merely rewrites the
+    /// same content breaks the original if it fails midway. Skipping the backup is acceptable
+    /// because "the original remains on disk", and that premise holds only once the write is
+    /// skipped.
     fn save(&self, config: &AppConfig) -> Result<(), Box<dyn std::error::Error>> {
         if self.save_blocked.load(Ordering::Relaxed) {
             return Err(format!(
@@ -70,7 +74,7 @@ impl ConfigStore for ConfigRepository {
             )
             .into());
         }
-        // 保存時は常に現行バージョンを書き込む。
+        // On save, always write the current version.
         let mut config = config.clone();
         config.version = CURRENT_CONFIG_VERSION;
         let content = serialize_config(&config)?;
@@ -82,16 +86,16 @@ impl ConfigStore for ConfigRepository {
     }
 }
 
-/// `AppConfig` を TOML 文字列へシリアライズする。
+/// Serializes `AppConfig` to a TOML string.
 ///
-/// `toml::to_string` は `Vec<RegisteredFolder>` をテーブル配列
-/// （`[[registered_folders]]`）として 1 エントリ 1 ブロックで書き出すため、
-/// エントリ数が増えると設定ファイルが冗長になる。そこで保存時のみ
-/// `toml_edit` で `registered_folders` をインラインテーブルの配列へ整形し、
-/// まとめて記載する。他のセクション（`[window]` など）の書式は変更しない。
+/// `toml::to_string` writes a `Vec<RegisteredFolder>` as an array of tables
+/// (`[[registered_folders]]`), one block per entry, so the settings file becomes verbose as the
+/// number of entries grows. So only on save, `toml_edit` is used to shape `registered_folders`
+/// into an array of inline tables and write them together. The format of the other sections
+/// (such as `[window]`) is not changed.
 ///
-/// 読み込み側は serde のデシリアライズで両書式を区別なく扱えるため、
-/// 既存のテーブル配列形式の設定ファイルもそのまま読み込める。
+/// The loading side handles both formats without distinction through serde deserialization, so
+/// an existing settings file in the array-of-tables form can be read as it is.
 fn serialize_config(config: &AppConfig) -> Result<String, Box<dyn std::error::Error>> {
     let base = toml::to_string(config)?;
     let mut doc: toml_edit::DocumentMut = base.parse()?;
@@ -108,11 +112,11 @@ fn serialize_config(config: &AppConfig) -> Result<String, Box<dyn std::error::Er
                         it.insert(key, v);
                     }
                 }
-                // 閉じ波括弧の前に空白を入れて `{ ... }` に整形する。
+                // Put a space before the closing brace to shape it as `{ ... }`.
                 it.set_trailing(" ");
                 arr.push(it);
             }
-            // エントリごとに改行＋インデントして複数行で整形する。
+            // Break the line and indent per entry to shape it over multiple lines.
             for elem in arr.iter_mut() {
                 elem.decor_mut().set_prefix("\n    ");
             }
@@ -125,7 +129,7 @@ fn serialize_config(config: &AppConfig) -> Result<String, Box<dyn std::error::Er
 
     if let Some(arr) = inline {
         doc["registered_folders"] = toml_edit::value(arr);
-        // キー名と `=` の間に空白を入れる（`registered_folders = [`）。
+        // Put a space between the key name and `=` (`registered_folders = [`).
         if let Some(mut key) = doc.key_mut("registered_folders") {
             key.leaf_decor_mut().set_suffix(" ");
         }
@@ -135,11 +139,12 @@ fn serialize_config(config: &AppConfig) -> Result<String, Box<dyn std::error::Er
 }
 
 impl ConfigRepository {
-    /// 設定ファイルのパスを指定してリポジトリを作る。
+    /// Creates a repository for the given settings file path.
     ///
-    /// `&str` ではなくパスを受けるのは、**非 UTF-8 のパスでも取りこぼさない**ため。
-    /// `to_str()` を通す設計だと、exe のパスが UTF-8 でない環境で呼び出し側が相対名へ
-    /// フォールバックし、読む対象そのものが別ファイル（CWD の `config.toml`）に化ける。
+    /// It takes a path rather than `&str` so that **a non-UTF-8 path is not missed**. With a
+    /// design that goes through `to_str()`, in an environment where the exe's path is not UTF-8
+    /// the caller falls back to a relative name, and the file to read turns into a different
+    /// file (the `config.toml` in the CWD).
     pub fn new(file_path: impl AsRef<Path>) -> Self {
         Self {
             file_path: file_path.as_ref().to_path_buf(),
@@ -148,30 +153,34 @@ impl ConfigRepository {
         }
     }
 
-    /// 設定ファイルと同じ場所の `<元の名前><suffix>` を組み立てる。
+    /// Builds `<original name><suffix>` in the same place as the settings file.
     ///
-    /// `set_extension` ではなく [`OsString::push`] なのは、`config.toml` の `.toml` を
-    /// 落とさず末尾へ足すため（`config.toml.bak` であって `config.bak` ではない）。
-    /// 非 UTF-8 のパスでも壊れないよう `OsString` のまま扱う。
+    /// It uses [`OsString::push`] rather than `set_extension` to append at the end without
+    /// dropping the `.toml` of `config.toml` (it is `config.toml.bak`, not `config.bak`). It is
+    /// handled as an `OsString` throughout so that a non-UTF-8 path does not break.
     fn sibling_with_suffix(&self, suffix: &str) -> PathBuf {
         let mut name = self.file_path.clone().into_os_string();
         name.push(suffix);
         PathBuf::from(name)
     }
 
-    /// 設定を読み込み、**設定全体が既定へ落ちたか**も併せて返す（#1290）。
+    /// Loads the settings and also returns whether **the whole settings fell back to defaults**
+    /// (#1290).
     ///
-    /// 手順は [`ConfigStore::load`] と同一で、違いは失敗を呼び出し側へ渡すことだけ
-    /// （`load` はこの関数へ委譲している）。失敗の詳細は従来どおりここで warn ログに残す。
+    /// The procedure is identical to [`ConfigStore::load`]; the only difference is that the
+    /// failure is handed to the caller (`load` delegates to this function). The details of the
+    /// failure are left in a warn log here as before.
     ///
-    /// 失敗でないのは**ファイルが無いときだけ**（初回起動の正常系）。判定に
-    /// `Path::exists()` は使わない——metadata の取得失敗も `false` へ潰すため、ACL や
-    /// 一時的な I/O エラーで読めないだけの既存ファイルが「無い」に化け、通知も退避も
-    /// されないまま既定で上書きされる。`ErrorKind::NotFound` だけを欠損として扱う。
+    /// The **only** non-failure is a missing file (the normal case on first launch).
+    /// `Path::exists()` is not used for the check — it also collapses a metadata failure into
+    /// `false`, so an existing file that merely cannot be read because of an ACL or a transient
+    /// I/O error would turn into "does not exist" and be overwritten with defaults without any
+    /// notification or set-aside. Only `ErrorKind::NotFound` is treated as missing.
     ///
-    /// 失敗したときは併せて `.bak` の世代を確定させる（#1446）——読めなかった原本は
-    /// `.invalid` が持つので、`.bak` には**前世代の読めていた内容**を残したい。両方に同じ
-    /// 壊れた中身を入れると、健全だった設定を持つ退避先が 1 つも無くなる。
+    /// On failure it also settles the `.bak` generation (#1446) — the unreadable original is
+    /// held by `.invalid`, so we want `.bak` to keep **the previous generation's readable
+    /// content**. If the same corrupted content went into both, there would be no set-aside
+    /// destination left that holds the healthy settings.
     pub fn load_reporting(&self) -> (AppConfig, Option<ConfigLoadFailure>) {
         let outcome = self.load_outcome();
         if outcome.1.is_some() {
@@ -180,12 +189,13 @@ impl ConfigRepository {
         outcome
     }
 
-    /// [`load_reporting`](Self::load_reporting) の本体（読み込みと migration）。
+    /// The body of [`load_reporting`](Self::load_reporting) (loading and migration).
     fn load_outcome(&self) -> (AppConfig, Option<ConfigLoadFailure>) {
         let content = match fs::read_to_string(&self.file_path) {
             Ok(content) => content,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                // ファイルが無い場合はデフォルト値を返す（初回起動時の正常系）
+                // If the file does not exist, return the default values (the normal case on
+                // first launch)
                 return (AppConfig::default(), None);
             }
             Err(e) => {
@@ -222,29 +232,34 @@ impl ConfigRepository {
         }
     }
 
-    /// 読めなかった設定ファイルを `<元の名前>.invalid` へ退避し、その保存先を返す（#1290）。
+    /// Sets the unreadable settings file aside as `<original name>.invalid` and returns where it
+    /// went (#1290).
     ///
-    /// 既定へ落ちた `AppConfig` は**この起動の途中でそのまま保存される**——`main` が
-    /// `zip_filename_encoding` の初期化などで早々に `save` を呼ぶため、利用者が通知を見た
-    /// ときには原本がファイルからも消えている。通知だけでは書いた設定を取り戻せないので、
-    /// **最初の `save` より前**にここを通すこと。
+    /// An `AppConfig` that fell back to defaults is **saved as is partway through this
+    /// startup** — `main` calls `save` early, for example when initializing
+    /// `zip_filename_encoding`, so by the time the user sees the notification the original is
+    /// gone from the file too. A notification alone cannot recover the settings that were
+    /// written, so this must be run **before the first `save`**.
     ///
-    /// `rename` ではなく `copy` なのは、退避に失敗しても原本をその場に残すため。
-    /// 退避先が既にある場合は上書きする——同じ壊れ方を繰り返したときは新しいほうが
-    /// 現状に近い。
+    /// It is `copy` rather than `rename` so that the original stays in place even if setting it
+    /// aside fails. If the set-aside destination already exists, it is overwritten — when the
+    /// same kind of corruption repeats, the newer one is closer to the current state.
     ///
-    /// **退避できなかったときは以降の [`ConfigStore::save`] を止める**。原本を残しても
-    /// 直後の保存が上書きしてしまえば同じことで、「残す」という契約が守れないため
-    /// （退避先が読み取り専用・ディレクトリだった、といったケース）。
+    /// **When it could not be set aside, later [`ConfigStore::save`] calls are stopped.**
+    /// Leaving the original in place does not help if the very next save overwrites it, and the
+    /// "keep it" contract would not hold (for example when the set-aside destination is
+    /// read-only or a directory).
     ///
-    /// 引数は [`load_reporting`](Self::load_reporting) が返した失敗で、`None`（読めた／
-    /// ファイルが無い）なら何もしない。判定を呼び出し側に置くと、正常な設定ファイルまで
-    /// 起動のたびに複製する事故が起きうるため、ここで受け取る。
+    /// The argument is the failure returned by [`load_reporting`](Self::load_reporting); for
+    /// `None` (read fine, or the file is missing) nothing is done. If the decision were left to
+    /// the caller, even a healthy settings file might be copied at every startup, so it is taken
+    /// here.
     pub fn preserve_if_unreadable(&self, failure: Option<ConfigLoadFailure>) -> Option<PathBuf> {
         failure?;
         let backup = self.preserve_unreadable();
         if backup.is_none() {
-            // 保存を許すと、既定へ落ちた AppConfig が唯一残っている原本を消す。
+            // If saving were allowed, an AppConfig that fell back to defaults would erase the
+            // only remaining original.
             self.save_blocked.store(true, Ordering::Relaxed);
             log::error!(
                 "Config saving is disabled for this session to keep the unreadable {} intact",
@@ -254,49 +269,57 @@ impl ConfigRepository {
         backup
     }
 
-    /// 上書きの前に、いま置かれている設定ファイルを `<元の名前>.bak` へ 1 世代だけ残す（#1446）。
+    /// Before overwriting, keeps the settings file currently in place as `<original name>.bak`
+    /// for exactly one generation (#1446).
     ///
-    /// # `.invalid`（#1290）との役割分担
+    /// # Division of roles with `.invalid` (#1290)
     ///
-    /// `.invalid` は**読めなかった**原本を起動時に 1 回だけ退避する。`.bak` が守るのはその逆で、
-    /// **load は成功するのに内容が失われる**経路——手書きのコメントや `AppConfig` が知らない
-    /// キーは保存のたびに struct 由来の出力へ置き換わって消えるし、`path` を欠く
-    /// `registered_folders` のエントリは黙って捨てられたまま確定する。アプリの実行中に手で
-    /// 編集した内容も終了時の保存で上書きされる。
+    /// `.invalid` sets aside, once at startup, an original that **could not be read**. What
+    /// `.bak` protects is the opposite: routes where **load succeeds but content is lost** —
+    /// hand-written comments and keys that `AppConfig` does not know are replaced at every save
+    /// by output derived from the struct and vanish, and an entry of `registered_folders` that
+    /// lacks `path` is silently dropped and the loss becomes final. Content edited by hand while
+    /// the app is running is also overwritten by the save at exit.
     ///
-    /// # 世代は起動につき 1 つ
+    /// # One generation per startup
     ///
-    /// 最初の save で確定させ、以降の save では触らない（`backup_taken`）。保存は頻繁に
-    /// 走るので、save のたびに回転させると救えていた原本がすぐ流れてしまう。
+    /// It is settled at the first save and not touched by later saves (`backup_taken`). Saves
+    /// run frequently, so if it rotated at every save, an original that could have been rescued
+    /// would soon be flushed out.
     ///
-    /// 書く内容が現ファイルと同じなら世代を消費しない——無変更の save で `.bak` を
-    /// `config.toml` の複製に劣化させないため。判定も保全もバイト列で行う（文字列にすると
-    /// 非 UTF-8 の手書きファイルを取りこぼす）。**このとき戻り値 `false` で
-    /// [`ConfigStore::save`] の書き込み自体を止める**——`fs::write` は既存ファイルを先に
-    /// truncate するので、同じ内容で書き直すだけでも途中失敗すれば原本を壊す。「原本は
-    /// ディスクに残る」という前提は、書き込みを省いて初めて成り立つ。
+    /// If the content to write is the same as the current file, the generation is not consumed
+    /// — so that a no-change save does not degrade `.bak` into a duplicate of `config.toml`.
+    /// Both the comparison and the preservation are done on bytes (using strings would miss a
+    /// hand-written non-UTF-8 file). **In that case the return value `false` stops the write of
+    /// [`ConfigStore::save`] itself** — `fs::write` truncates the existing file first, so even
+    /// rewriting the same content breaks the original if it fails midway. The premise "the
+    /// original remains on disk" holds only once the write is skipped.
     ///
-    /// ファイルが無いときは残す原本が無いので、そのまま世代を確定させる（初回起動）。
-    /// 欠損判定に `Path::exists()` を使わないのは [`load_outcome`](Self::load_outcome) と
-    /// 同じ理由で、`ErrorKind::NotFound` だけを欠損として扱う。
+    /// When the file does not exist there is no original to keep, so the generation is settled
+    /// as it is (first launch). `Path::exists()` is not used for the missing check, for the same
+    /// reason as [`load_outcome`](Self::load_outcome); only `ErrorKind::NotFound` is treated as
+    /// missing.
     ///
-    /// # 失敗しても save は止めない
+    /// # Do not stop save on failure
     ///
-    /// `.invalid` の退避失敗が `save_blocked` を立てるのは、それが**唯一残っている原本**
-    /// だからで、ここは事情が違う。上書きされようとしている内容は健全に読めたものであり、
-    /// バックアップを作れないことを理由に保存を止めると、`.bak` が読み取り専用になっている
-    /// だけで設定を二度と保存できなくなる。warn ログに残して保存は続ける。
+    /// A failure to set `.invalid` aside raises `save_blocked` because that is **the only
+    /// remaining original**; the situation here is different. The content about to be
+    /// overwritten was healthily readable, and if saving were stopped because a backup cannot be
+    /// made, the settings could never be saved again merely because `.bak` is read-only. It is
+    /// left in a warn log and the save continues.
     ///
-    /// ただし**取り損ねても後続の save で再試行はしない**。その save が原本を上書きして
-    /// しまう以上、次に `.bak` へ書けるのは自分が書いた内容だけで、前セッションの健全な
-    /// `.bak` を既定値で潰しかねない（防ぎたい事故そのもの）。世代は最初の save で
-    /// 結果によらず確定させる。
+    /// However, **even if the backup is missed, later saves do not retry**. Since that save
+    /// overwrites the original, the only thing that could next be written to `.bak` is the
+    /// content the app itself wrote, which could crush the previous session's healthy `.bak`
+    /// with defaults (the very accident to be prevented). The generation is settled at the first
+    /// save regardless of the result.
     ///
-    /// **1 世代なので、事故に気づかず再起動すると `.bak` も失われる**（新しいセッションの
-    /// 最初の save が回転させる）。多世代管理は行わない方針（#1446）。
+    /// **Being one generation, if the app is restarted without noticing the accident, `.bak` is
+    /// lost too** (the first save of the new session rotates it). Multi-generation management is
+    /// not done by policy (#1446).
     ///
-    /// 戻り値は「[`ConfigStore::save`] が原本を書き込むべきか」。内容が一致するときだけ
-    /// `false` を返す。
+    /// The return value is "whether [`ConfigStore::save`] should write the original". It returns
+    /// `false` only when the content matches.
     fn back_up_before_overwrite(&self, next_content: &[u8]) -> bool {
         if self.backup_taken.load(Ordering::Relaxed) {
             return true;
@@ -304,13 +327,14 @@ impl ConfigRepository {
         let current = match fs::read(&self.file_path) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                // 初回起動。以降このセッションで書かれるのは自分が書いた内容なので、
-                // 世代として残す意味がない。
+                // First launch. From here on, what is written in this session is the content the
+                // app itself wrote, so there is no point in keeping it as a generation.
                 self.backup_taken.store(true, Ordering::Relaxed);
                 return true;
             }
             Err(e) => {
-                // 取り損ねたが save は続く。以降は諦める（下記）。
+                // The backup was missed but the save continues. Give up from here on (see
+                // below).
                 self.backup_taken.store(true, Ordering::Relaxed);
                 log::warn!(
                     "Failed to read {} for backup; saving without one: {:?}",
@@ -321,34 +345,38 @@ impl ConfigRepository {
             }
         };
         if current == next_content {
-            // 内容が変わらない save。書き込みごと省くので原本はそのまま残り、
-            // 世代は次の実変更のために取っておける。
+            // A save whose content does not change. The write is skipped altogether, so the
+            // original stays as it is and the generation can be kept for the next real change.
             return false;
         }
         self.write_backup(&current);
-        // 成否によらずここで世代を確定させる。この save が原本を上書きしてしまう以上、
-        // 次の save で `.bak` へ書けるのは**自分が書いた内容**しかない。それで再試行すると、
-        // 前セッションの健全な `.bak` を既定値で上書きしかねない——本来防ぎたい事故そのもの。
+        // Settle the generation here regardless of the result. Since this save overwrites the
+        // original, the only thing that could be written to `.bak` at the next save is **the
+        // content the app itself wrote**. Retrying with that could overwrite the previous
+        // session's healthy `.bak` with defaults — the very accident to be prevented.
         self.backup_taken.store(true, Ordering::Relaxed);
         true
     }
 
-    /// `current` を `<元の名前>.bak` へ書く。失敗しても**既存の `.bak` はそのまま残す**。
+    /// Writes `current` to `<original name>.bak`. Even on failure, **the existing `.bak` is left
+    /// as it is**.
     ///
-    /// 退避先へ直接 `fs::write` すると、既存ファイルを先に truncate してから書くため、
-    /// 容量不足や途中の I/O エラーで**前セッションの健全な `.bak` を壊したうえで失敗する**。
-    /// この関数の失敗は save を止めないので、そのまま `config.toml` も上書きされ、どちらの
-    /// 世代も復旧できなくなる。一時ファイルへ書き切ってから `rename` で置き換え、途中で
-    /// 落ちたら一時ファイルだけを捨てる。
+    /// Writing directly to the set-aside destination with `fs::write` truncates the existing file
+    /// first and then writes, so on insufficient space or an I/O error midway it **breaks the
+    /// previous session's healthy `.bak` and then fails**. A failure of this function does not
+    /// stop the save, so `config.toml` is overwritten as well, and neither generation can be
+    /// recovered. So it writes to a temporary file in full and then replaces with `rename`, and
+    /// if it fails midway only the temporary file is discarded.
     fn write_backup(&self, current: &[u8]) {
         let backup = self.sibling_with_suffix(".bak");
         let staging = self.sibling_with_suffix(".bak.tmp");
         match fs::write(&staging, current).and_then(|()| fs::rename(&staging, &backup)) {
             Ok(()) => log::info!("Backed up the previous config to {}", backup.display()),
             Err(e) => {
-                // 保存は止めない（`back_up_before_overwrite` の doc コメント参照）。
+                // The save is not stopped (see the doc comment of `back_up_before_overwrite`).
                 log::warn!("Failed to back up config to {}: {:?}", backup.display(), e);
-                // 書きかけの一時ファイルを残さない（消せなくても実害は無いので結果は見ない）。
+                // Do not leave the half-written temporary file (no real harm if it cannot be
+                // removed, so the result is not examined).
                 let _ = fs::remove_file(&staging);
             }
         }
@@ -381,11 +409,12 @@ mod tests {
     use super::*;
     use crate::tests::temp_files::TempConfig;
 
-    /// テスト用の一時設定ファイルと ConfigRepository を作成するヘルパー。
+    /// A helper that creates a temporary settings file for tests and a ConfigRepository.
     ///
-    /// 返すのは一時**ディレクトリごと**設定ファイルを所有する [`TempConfig`] で、スコープ
-    /// 終了時に `save` が作った `<path>.bak` まで一緒に消える（#1708）。以前の
-    /// `NamedTempFile` は自分 1 ファイルしか消さないため、兄弟が `%TEMP%` 直下に残り続けた。
+    /// What it returns is a [`TempConfig`] that owns the settings file **together with its
+    /// temporary directory**, so at the end of the scope even the `<path>.bak` that `save`
+    /// created is removed too (#1708). The former `NamedTempFile` removed only its own single
+    /// file, so its siblings kept lingering directly under `%TEMP%`.
     fn setup_temp_config() -> (TempConfig, ConfigRepository) {
         let temp_file = TempConfig::new();
         let repo = temp_file.repository();
@@ -396,8 +425,8 @@ mod tests {
     fn test_save_and_load() {
         let (_temp_file, repo) = setup_temp_config();
 
-        // setup_temp_config は空ファイルを作成するため、存在するが空の状態
-        // 空ファイルは TOML パース失敗 → デフォルト値を返す
+        // setup_temp_config creates an empty file, so it exists but is empty.
+        // An empty file fails TOML parsing → default values are returned
         let default_config = repo.load();
         assert_eq!(default_config.window.width, 1024); // Default
 
@@ -405,7 +434,7 @@ mod tests {
         new_config.window.width = 1280;
         new_config.window.splitter_pos = Some(0.7);
 
-        repo.save(&new_config).expect("設定の保存に失敗しました");
+        repo.save(&new_config).expect("failed to save the settings");
 
         let loaded_config = repo.load();
         assert_eq!(loaded_config.window.width, 1280);
@@ -414,15 +443,16 @@ mod tests {
 
     #[test]
     fn test_load_nonexistent_file_returns_default() {
-        let temp_dir = tempfile::tempdir().expect("テスト用一時ディレクトリの作成に失敗しました");
+        let temp_dir = tempfile::tempdir().expect("failed to create the test temp directory");
         let file_path = temp_dir.path().join("nonexistent_config.toml");
         let repo = ConfigRepository::new(
             file_path
                 .to_str()
-                .expect("一時ファイルパスの文字列変換に失敗しました"),
+                .expect("failed to convert the temp file path to a string"),
         );
 
-        // ファイルが存在しない場合はデフォルト値で続行する（初回起動時の正常系）
+        // If the file does not exist, continue with the default values (the normal case on
+        // first launch)
         let config = repo.load();
         assert_eq!(config.window.width, 1024);
     }
@@ -431,22 +461,23 @@ mod tests {
     fn test_load_invalid_toml_returns_default() {
         let (_temp_file, repo) = setup_temp_config();
         fs::write(_temp_file.path(), "invalid_toml_content = [")
-            .expect("テスト用 TOML 書き込みに失敗しました");
+            .expect("failed to write the test TOML");
 
-        // TOML パース失敗時はデフォルト値で続行する（warn ログが記録される）
+        // When TOML parsing fails, continue with the default values (a warn log is recorded)
         let config = repo.load();
         assert_eq!(config.window.width, 1024);
     }
 
-    /// version フィールド導入前（v0）の固定設定ファイルが、新コードでも
-    /// 設定値を保持したまま読み込めることを保証する migration の回帰テスト。
+    /// A migration regression test that guarantees a fixed settings file from before the
+    /// version field was introduced (v0) can still be loaded by the new code with its setting
+    /// values preserved.
     ///
-    /// このサンプル文字列は将来も変更しないこと。スキーマを破壊的に変更した際に
-    /// 旧ファイルが読めなくなる退行を検出する役目を持つ。
+    /// Do not change this sample string in the future. Its role is to detect the regression
+    /// where old files become unreadable when the schema is changed destructively.
     #[test]
     fn test_load_v0_config_without_version_field() {
         let (_temp_file, repo) = setup_temp_config();
-        // version フィールドを持たない v0 形式の設定ファイル。
+        // A settings file in the v0 format, which has no version field.
         let v0_toml = "\
 language = \"ja\"
 
@@ -464,40 +495,43 @@ splitter_pos = 0.6
 mode = \"dark\"
 font_size = 14
 ";
-        fs::write(_temp_file.path(), v0_toml).expect("テスト用 TOML 書き込みに失敗しました");
+        fs::write(_temp_file.path(), v0_toml).expect("failed to write the test TOML");
 
         let config = repo.load();
-        // 旧ファイルの設定値が失われていないこと。
+        // The setting values of the old file have not been lost.
         assert_eq!(config.window.width, 1440);
         assert_eq!(config.window.height, 900);
         assert!(config.window.is_maximized);
         assert!(config.window.is_dual_pane);
         assert!(!config.window.show_tree_view);
         assert_eq!(config.window.splitter_pos, Some(0.6));
-        // #1505: 後から足したフィールドは既定（表示）で埋まる。`bool::default()` ＝ false へ
-        // 落ちると、更新しただけの利用者からバーが黙って消える。
+        // #1505: Fields added later are filled with the default (shown). If they fell to
+        // `bool::default()` = false, the bars would silently vanish for a user who merely
+        // updated.
         assert!(config.window.show_toolbar);
         assert!(config.window.show_status_bar);
         assert_eq!(config.language, Some("ja".to_string()));
         let theme = config.theme.expect("theme should be present");
         assert_eq!(theme.mode, "dark");
         assert_eq!(theme.font_size, Some(14));
-        // migration により現行バージョンへ引き上げられていること。
+        // It has been lifted to the current version by migration.
         assert_eq!(
             config.version,
             crate::domain::config::CURRENT_CONFIG_VERSION
         );
     }
 
-    /// v1 の固定設定ファイルが、空ユーザー SFTP の正規 URL を新表記（`@` なし）へ
-    /// 移されたうえで読み込めることを保証する migration の回帰テスト（#1232）。
+    /// A migration regression test (#1232) that guarantees a fixed v1 settings file can be
+    /// loaded after the canonical URL of an empty-user SFTP location has been moved to the new
+    /// spelling (without `@`).
     ///
-    /// このサンプル文字列は将来も変更しないこと。スキーマを破壊的に変更した際に
-    /// 旧ファイルが読めなくなる退行を検出する役目を持つ。
+    /// Do not change this sample string in the future. Its role is to detect the regression
+    /// where old files become unreadable when the schema is changed destructively.
     #[test]
     fn test_load_v1_config_with_empty_user_sftp_keys() {
         let (_temp_file, repo) = setup_temp_config();
-        // v1 形式（空ユーザー SFTP が `sftp://@host:port/path`）の設定ファイル。
+        // A settings file in the v1 format (an empty-user SFTP location is
+        // `sftp://@host:port/path`).
         let v1_toml = "\
 version = 1
 registered_folders = [
@@ -522,63 +556,69 @@ input_history = [\"sftp://@example.com:22/home\", \"file:///C:/work\"]
 sort_role = \"size\"
 sort_descending = true
 ";
-        fs::write(_temp_file.path(), v1_toml).expect("テスト用 TOML 書き込みに失敗しました");
+        fs::write(_temp_file.path(), v1_toml).expect("failed to write the test TOML");
 
         let config = repo.load();
-        // フォルダー個別ビュー設定が新表記のキーへ移り、値は保たれていること。
+        // The per-folder view settings have moved to the key in the new spelling, and the value
+        // is preserved.
         assert_eq!(
             config.resolved_sort("sftp://example.com:22/home"),
             Some(("size".to_string(), true, Vec::new()))
         );
         assert!(
             config.folder_view("sftp://@example.com:22/home").is_none(),
-            "旧表記のキーが残っている"
+            "the key in the old spelling remains"
         );
-        // 登録フォルダーの path も新表記になり、ラベルは保たれていること。
+        // The path of the registered folder is also in the new spelling, and the label is
+        // preserved.
         let folders = config
             .registered_folders
             .expect("registered_folders should be present");
         assert_eq!(folders[0].path, "sftp://example.com:22/srv");
         assert_eq!(folders[0].label, Some("配布".to_string()));
-        // 履歴も新表記へ揃っていること（旧表記が残ると同じ場所が二重に積まれる）。
+        // The history is also aligned to the new spelling (if the old spelling remained, the
+        // same place would be pushed twice).
         let history = config.history.expect("history should be present");
         assert_eq!(history.history, vec!["sftp://example.com:22/home"]);
         assert_eq!(
             history.input_history,
             vec!["sftp://example.com:22/home", "file:///C:/work"]
         );
-        // migration により現行バージョンへ引き上げられていること。
+        // It has been lifted to the current version by migration.
         assert_eq!(
             config.version,
             crate::domain::config::CURRENT_CONFIG_VERSION
         );
     }
 
-    /// 部分的にしか書かれていない設定ファイルの 1 ケース。
+    /// One case of a settings file that is only partially written.
     struct PartialCase {
-        /// 失敗時に出す説明。
+        /// The description shown on failure.
         name: &'static str,
-        /// `config.toml` の中身（書かれていないセクション・キーは既定になるべき）。
+        /// The content of `config.toml` (sections and keys that are not written should become
+        /// the defaults).
         toml: &'static str,
-        /// 読めた `AppConfig` に対する検証。
+        /// The verification against the `AppConfig` that was read.
         check: fn(&AppConfig),
     }
 
-    /// 部分的な `config.toml` が、**書いた値を保ったまま**読めることを確かめる（#1289）。
+    /// Checks that a partial `config.toml` can be read **with the written values preserved**
+    /// (#1289).
     ///
-    /// 必須フィールド（`Option` でも `#[serde(default)]` でもないフィールド）が 1 つでも
-    /// 欠けると `try_into::<AppConfig>()` が失敗し、`load` が設定ファイルを丸ごと捨てて
-    /// `AppConfig::default()` を返す。この壊れ方は「デシリアライズが成功すること」を見る
-    /// テストでは捕まらない（既定へ落ちた `AppConfig` も型としては正常）ため、
-    /// **書いた値が実際に反映されていること**を各ケースでアサートする。
+    /// If even one required field (a field that is neither an `Option` nor
+    /// `#[serde(default)]`) is missing, `try_into::<AppConfig>()` fails and `load` throws away
+    /// the whole settings file and returns `AppConfig::default()`. This kind of breakage is not
+    /// caught by a test that only checks "deserialization succeeds" (an `AppConfig` that fell
+    /// back to defaults is also normal as a type), so each case asserts **that the written
+    /// values are actually reflected**.
     ///
-    /// 併せて「書いていない値が既定になる」ことも確かめる。ここは `WindowConfig::default()`
-    /// の値（x=100 / width=1024 …）であって、フィールド**型**の既定（`i32` なら 0）では
-    /// ないことを固定する——`#[serde(default)]` をコンテナではなくフィールドに付けると
-    /// 幅 0 のウィンドウが復元されるため。
+    /// It also checks that "values that are not written become the defaults". These are the
+    /// values of `WindowConfig::default()` (x=100 / width=1024 …), pinning that they are not the
+    /// default of the field **type** (0 for `i32`) — because putting `#[serde(default)]` on the
+    /// field instead of the container would restore a window of width 0.
     const PARTIAL_CASES: &[PartialCase] = &[
         PartialCase {
-            name: "[[user_commands]] だけ（Issue #1289 の再現手順）",
+            name: "only [[user_commands]] (the reproduction steps of Issue #1289)",
             toml: "\
 [[user_commands]]
 name = \"PowerShell\"
@@ -588,21 +628,23 @@ program = \"powershell.exe\"
                 let commands = config
                     .user_commands
                     .as_ref()
-                    .expect("user_commands が読めていない");
+                    .expect("user_commands could not be read");
                 assert_eq!(commands.len(), 1);
                 assert_eq!(commands[0].display_name(), Some("PowerShell"));
                 assert_eq!(commands[0].program(), Some("powershell.exe"));
-                // 書いていない [window] は既定。型の既定（0）ではない。
+                // The [window] that is not written is the default. It is not the type's default
+                // (0).
                 assert_eq!(config.window.width, 1024);
                 assert_eq!(config.window.x, 100);
             },
         },
         PartialCase {
-            // 右クリックメニューへの露出（#1440）。**綴りを間違えた値が混ざっても
-            // 設定は生き残る**ことがこのケースの主眼——`Vec<ContextMenuScope>` にして serde に
-            // 判定させると、ここで `try_into` が落ちて設定が丸ごと既定へ倒れ、次の保存で
-            // 利用者の `config.toml` を消す（#1446）。
-            name: "[[user_commands]] の context_menus に未知の綴りが混ざる（#1440）",
+            // Exposure in the right-click menu (#1440). The main point of this case is that **the
+            // settings survive even when a misspelled value is mixed in** — if it were made a
+            // `Vec<ContextMenuScope>` and serde decided, `try_into` would fail here, the
+            // settings would fall to the defaults as a whole, and the next save would erase the
+            // user's `config.toml` (#1446).
+            name: "an unknown spelling is mixed into context_menus of [[user_commands]] (#1440)",
             toml: "\
 [[user_commands]]
 name = \"差分\"
@@ -614,22 +656,24 @@ context_menus = [\"background\", \"tabs\", \"item\"]
                 let commands = config
                     .user_commands
                     .as_ref()
-                    .expect("user_commands が読めていない");
-                // 未知の綴り（"tabs"）だけが落ち、残りは生きる。並びは宣言順。
-                // **`"tab"` は #1734 で既知になった**ので例に使えない（既知へ変わると
-                // この行は「未知を落とす」を測らなくなる）。複数形は綴りの規約が単数で
-                // ある限りキーにならず、照合が前方一致へ緩んでいないかも同時に測る。
+                    .expect("user_commands could not be read");
+                // Only the unknown spelling ("tabs") is dropped and the rest survive. The order is
+                // the declaration order. **`"tab"` became known in #1734**, so it cannot be used
+                // as an example (once it becomes known, this line would stop measuring "drops
+                // the unknown"). As long as the spelling convention is singular, a plural does
+                // not become a key, and this also measures whether the matching has loosened to
+                // a prefix match.
                 assert_eq!(
                     commands[0].context_menus(),
                     vec![ContextMenuScope::Item, ContextMenuScope::Background]
                 );
-                // 他の欄が巻き添えになっていない。
+                // The other fields have not been caught up in it.
                 assert_eq!(commands[0].program(), Some("diff.exe"));
                 assert_eq!(config.window.width, 1024);
             },
         },
         PartialCase {
-            name: "トップレベルの language だけ",
+            name: "only the top-level language",
             toml: "language = \"ja\"\n",
             check: |config| {
                 assert_eq!(config.language, Some("ja".to_string()));
@@ -637,16 +681,16 @@ context_menus = [\"background\", \"tabs\", \"item\"]
             },
         },
         PartialCase {
-            name: "[theme] に font_size だけ（mode を省く）",
+            name: "only font_size in [theme] (mode omitted)",
             toml: "\
 [theme]
 font_size = 14
 ",
             check: |config| {
-                let theme = config.theme.as_ref().expect("theme が読めていない");
+                let theme = config.theme.as_ref().expect("theme could not be read");
                 assert_eq!(theme.font_size, Some(14));
-                // mode の既定は空文字だが、大事なのは解決結果が
-                // [theme] セクションごと無い場合と同じ System になること。
+                // The default of mode is an empty string, but what matters is that the resolved
+                // result is the same System as when the whole [theme] section is absent.
                 assert_eq!(
                     crate::presentation::theme::ThemeMode::from(theme.mode.as_str()),
                     crate::presentation::theme::ThemeMode::System
@@ -654,14 +698,14 @@ font_size = 14
             },
         },
         PartialCase {
-            name: "[window] に width だけ",
+            name: "only width in [window]",
             toml: "\
 [window]
 width = 1600
 ",
             check: |config| {
                 assert_eq!(config.window.width, 1600);
-                // 残りは WindowConfig::default()。型の既定（0 / false）ではない。
+                // The rest is WindowConfig::default(). It is not the type's default (0 / false).
                 assert_eq!(config.window.height, 768);
                 assert_eq!(config.window.x, 100);
                 assert_eq!(config.window.y, 100);
@@ -670,38 +714,38 @@ width = 1600
             },
         },
         PartialCase {
-            name: "[history] に history だけ（current_index / input_history を省く）",
+            name: "only history in [history] (current_index / input_history omitted)",
             toml: "\
 [history]
 history = [\"file:///C:/work\"]
 ",
             check: |config| {
-                let history = config.history.as_ref().expect("history が読めていない");
+                let history = config.history.as_ref().expect("history could not be read");
                 assert_eq!(history.history, vec!["file:///C:/work"]);
                 assert_eq!(history.current_index, 0);
                 assert!(history.input_history.is_empty());
                 assert!(
                     history.exclude_patterns.is_empty(),
-                    "exclude_patterns を省いた設定でも既定の空配列で読める（#1406）"
+                    "settings that omit exclude_patterns can still be read, with the default empty array (#1406)"
                 );
             },
         },
         PartialCase {
-            name: "[history] に exclude_patterns が無くても他のキーは保たれる（#1406）",
+            name: "other keys are kept even without exclude_patterns in [history] (#1406)",
             toml: "\
 [history]
 history = [\"file:///C:/work\"]
 input_history = [\"C:\\\\typed\"]
 ",
             check: |config| {
-                let history = config.history.as_ref().expect("history が読めていない");
+                let history = config.history.as_ref().expect("history could not be read");
                 assert_eq!(history.history, vec!["file:///C:/work"]);
                 assert_eq!(history.input_history, vec!["C:\\typed"]);
                 assert!(history.exclude_patterns.is_empty());
             },
         },
         PartialCase {
-            name: "registered_folders の 1 件が path を欠く（そのエントリだけ捨てる）",
+            name: "one entry of registered_folders lacks path (only that entry is dropped)",
             toml: "\
 language = \"ja\"
 registered_folders = [
@@ -713,16 +757,16 @@ registered_folders = [
                 let folders = config
                     .registered_folders
                     .as_ref()
-                    .expect("registered_folders が読めていない");
-                assert_eq!(folders.len(), 1, "path を欠くエントリだけが捨てられる");
+                    .expect("registered_folders could not be read");
+                assert_eq!(folders.len(), 1, "only the entry lacking path is dropped");
                 assert_eq!(folders[0].path, "D:\\Archive");
                 assert_eq!(folders[0].label, Some("書庫".to_string()));
-                // 壊れたエントリは他の設定を巻き込まない。
+                // The broken entry does not drag other settings with it.
                 assert_eq!(config.language, Some("ja".to_string()));
             },
         },
         PartialCase {
-            name: "[[registered_folders]] テーブル配列で path が空白だけ",
+            name: "path is only whitespace in the [[registered_folders]] array of tables",
             toml: "\
 [[registered_folders]]
 path = \"   \"
@@ -735,8 +779,8 @@ path = 'C:\\Projects'
                 let folders = config
                     .registered_folders
                     .as_ref()
-                    .expect("registered_folders が読めていない");
-                assert_eq!(folders.len(), 1, "空白だけの path は捨てられる");
+                    .expect("registered_folders could not be read");
+                assert_eq!(folders.len(), 1, "a path of only whitespace is dropped");
                 assert_eq!(folders[0].path, "C:\\Projects");
             },
         },
@@ -746,58 +790,62 @@ path = 'C:\\Projects'
     fn test_partial_config_keeps_written_values() {
         for case in PARTIAL_CASES {
             let (_temp_file, repo) = setup_temp_config();
-            fs::write(_temp_file.path(), case.toml).expect("テスト用 TOML 書き込みに失敗しました");
+            fs::write(_temp_file.path(), case.toml).expect("failed to write the test TOML");
 
             let config = repo.load();
             (case.check)(&config);
 
-            // ついでに: 部分 config でも migration は現行バージョンまで進む。
+            // Incidentally: even a partial config advances through migration to the current
+            // version.
             assert_eq!(
                 config.version,
                 crate::domain::config::CURRENT_CONFIG_VERSION,
-                "ケース「{}」",
+                "case \"{}\"",
                 case.name
             );
         }
     }
 
-    /// 読み込み結果の 1 ケース（#1290）。
+    /// One case of a load result (#1290).
     struct LoadOutcomeCase {
-        /// 失敗時に出す説明。
+        /// The description shown on failure.
         name: &'static str,
-        /// 設定ファイルの中身。`None` はファイルを置かない（初回起動の正常系）。
+        /// The content of the settings file. `None` means no file is placed (the normal case on
+        /// first launch).
         toml: Option<&'static str>,
-        /// 期待する失敗種別。
+        /// The expected kind of failure.
         expected: Option<ConfigLoadFailure>,
     }
 
-    /// 「設定全体が既定へ落ちた」ことを `load_reporting` が種別付きで返す（#1290）。
+    /// `load_reporting` returns, with its kind, the fact that "the whole settings fell back to
+    /// defaults" (#1290).
     ///
-    /// **ファイルが無い場合を失敗に含めない**のがこの表の要点——初回起動は正常系で、
-    /// ここを失敗にすると全ユーザーの初回起動でトーストが出る。
+    /// The point of this table is that **a missing file is not counted as a failure** — first
+    /// launch is the normal case, and making it a failure would show a toast on every user's
+    /// first launch.
     const LOAD_OUTCOME_CASES: &[LoadOutcomeCase] = &[
         LoadOutcomeCase {
-            name: "TOML として壊れている",
+            name: "broken as TOML",
             toml: Some("invalid_toml_content = ["),
             expected: Some(ConfigLoadFailure::Parse),
         },
         LoadOutcomeCase {
-            name: "キーの型が合わない（width が文字列）",
+            name: "the type of a key does not match (width is a string)",
             toml: Some("[window]\nwidth = \"wide\"\n"),
             expected: Some(ConfigLoadFailure::Deserialize),
         },
         LoadOutcomeCase {
-            name: "空ファイル（TOML としては妥当）",
+            name: "empty file (valid as TOML)",
             toml: Some(""),
             expected: None,
         },
         LoadOutcomeCase {
-            name: "部分設定（#1289 で許容済み）",
+            name: "partial settings (already allowed by #1289)",
             toml: Some("language = \"ja\"\n"),
             expected: None,
         },
         LoadOutcomeCase {
-            name: "ファイルが無い（初回起動の正常系）",
+            name: "no file (the normal case on first launch)",
             toml: None,
             expected: None,
         },
@@ -806,102 +854,108 @@ path = 'C:\\Projects'
     #[test]
     fn load_reporting_returns_failure_kind() {
         for case in LOAD_OUTCOME_CASES {
-            let temp_dir =
-                tempfile::tempdir().expect("テスト用一時ディレクトリの作成に失敗しました");
+            let temp_dir = tempfile::tempdir().expect("failed to create the test temp directory");
             let file_path = temp_dir.path().join("config.toml");
             if let Some(toml) = case.toml {
-                fs::write(&file_path, toml).expect("テスト用 TOML 書き込みに失敗しました");
+                fs::write(&file_path, toml).expect("failed to write the test TOML");
             }
             let repo = ConfigRepository::new(
                 file_path
                     .to_str()
-                    .expect("一時ファイルパスの文字列変換に失敗しました"),
+                    .expect("failed to convert the temp file path to a string"),
             );
 
             let (config, failure) = repo.load_reporting();
-            assert_eq!(failure, case.expected, "ケース「{}」", case.name);
-            // 失敗したケースでは既定へ落ちていること（返り値と種別が食い違わない）。
+            assert_eq!(failure, case.expected, "case \"{}\"", case.name);
+            // In a failing case it has fallen back to defaults (the return value and the kind
+            // do not disagree).
             if case.expected.is_some() {
-                assert_eq!(config.window.width, 1024, "ケース「{}」", case.name);
+                assert_eq!(config.window.width, 1024, "case \"{}\"", case.name);
             }
         }
     }
 
-    /// ファイルはあるのに読み取れない場合は `Read` として報告される（#1290）。
+    /// When the file exists but cannot be read, it is reported as `Read` (#1290).
     ///
-    /// 読み取り不能を作るのに権限をいじると環境依存になるため、設定ファイルの位置に
-    /// **ディレクトリ**を置く（`exists()` は真、`read_to_string` は失敗する）。
+    /// Tampering with permissions to make it unreadable would be environment-dependent, so a
+    /// **directory** is placed at the location of the settings file (`exists()` is true and
+    /// `read_to_string` fails).
     #[test]
     fn load_reporting_reports_read_failure() {
-        let temp_dir = tempfile::tempdir().expect("テスト用一時ディレクトリの作成に失敗しました");
+        let temp_dir = tempfile::tempdir().expect("failed to create the test temp directory");
         let dir_as_config = temp_dir.path().join("config.toml");
-        fs::create_dir(&dir_as_config).expect("ディレクトリの作成に失敗しました");
+        fs::create_dir(&dir_as_config).expect("failed to create the directory");
         let repo = ConfigRepository::new(
             dir_as_config
                 .to_str()
-                .expect("一時ファイルパスの文字列変換に失敗しました"),
+                .expect("failed to convert the temp file path to a string"),
         );
 
         let (_, failure) = repo.load_reporting();
         assert_eq!(failure, Some(ConfigLoadFailure::Read));
     }
 
-    /// 読めなかった設定ファイルは、既定値で上書きされる前に `.invalid` へ退避される（#1290）。
+    /// An unreadable settings file is set aside to `.invalid` before it is overwritten with the
+    /// defaults (#1290).
     #[test]
     fn preserve_if_unreadable_copies_original_before_overwrite() {
-        let temp_dir = tempfile::tempdir().expect("テスト用一時ディレクトリの作成に失敗しました");
+        let temp_dir = tempfile::tempdir().expect("failed to create the test temp directory");
         let file_path = temp_dir.path().join("config.toml");
         let broken = "language = \"ja\"\ninvalid_toml_content = [";
-        fs::write(&file_path, broken).expect("テスト用 TOML 書き込みに失敗しました");
+        fs::write(&file_path, broken).expect("failed to write the test TOML");
         let repo = ConfigRepository::new(
             file_path
                 .to_str()
-                .expect("一時ファイルパスの文字列変換に失敗しました"),
+                .expect("failed to convert the temp file path to a string"),
         );
 
         let (config, failure) = repo.load_reporting();
         let backup = repo
             .preserve_if_unreadable(failure)
-            .expect("退避先が返るべき");
+            .expect("the set-aside destination should be returned");
 
-        // 退避先は元の名前 + `.invalid` で、中身は原本そのまま。
+        // The set-aside destination is the original name + `.invalid`, and the content is the
+        // original as it is.
         assert_eq!(backup, temp_dir.path().join("config.toml.invalid"));
         assert_eq!(
-            fs::read_to_string(&backup).expect("退避先を読めない"),
+            fs::read_to_string(&backup).expect("cannot read the set-aside destination"),
             broken
         );
-        // `copy` なので原本もこの時点では残っている（続く save で上書きされる）。
+        // It is a `copy`, so the original also remains at this point (it is overwritten by the
+        // following save).
         assert_eq!(
-            fs::read_to_string(&file_path).expect("原本を読めない"),
+            fs::read_to_string(&file_path).expect("cannot read the original"),
             broken
         );
 
-        // 退避後に既定を保存しても、退避先は書いた内容を保ったまま（実害の再現）。
-        repo.save(&config).expect("設定の保存に失敗しました");
+        // Even if the defaults are saved after setting aside, the set-aside destination keeps
+        // the content that was written (reproducing the real harm).
+        repo.save(&config).expect("failed to save the settings");
         assert_ne!(
-            fs::read_to_string(&file_path).expect("原本を読めない"),
+            fs::read_to_string(&file_path).expect("cannot read the original"),
             broken,
-            "既定で上書きされるからこそ退避に意味がある"
+            "setting aside is meaningful precisely because it gets overwritten with defaults"
         );
         assert_eq!(
-            fs::read_to_string(&backup).expect("退避先を読めない"),
+            fs::read_to_string(&backup).expect("cannot read the set-aside destination"),
             broken
         );
     }
 
-    /// 読めた設定ファイルは退避しない（#1290）。
+    /// A settings file that was read fine is not set aside (#1290).
     ///
-    /// 判定を呼び出し側に置くと正常な設定ファイルまで起動のたびに複製しかねないので、
-    /// `preserve_if_unreadable` が失敗の有無で分岐することを固定する。
+    /// If the decision were left to the caller, even a healthy settings file might be copied at
+    /// every startup, so this pins that `preserve_if_unreadable` branches on whether there was
+    /// a failure.
     #[test]
     fn preserve_if_unreadable_does_nothing_without_failure() {
-        let temp_dir = tempfile::tempdir().expect("テスト用一時ディレクトリの作成に失敗しました");
+        let temp_dir = tempfile::tempdir().expect("failed to create the test temp directory");
         let file_path = temp_dir.path().join("config.toml");
-        fs::write(&file_path, "language = \"ja\"\n").expect("テスト用 TOML 書き込みに失敗しました");
+        fs::write(&file_path, "language = \"ja\"\n").expect("failed to write the test TOML");
         let repo = ConfigRepository::new(
             file_path
                 .to_str()
-                .expect("一時ファイルパスの文字列変換に失敗しました"),
+                .expect("failed to convert the temp file path to a string"),
         );
 
         let (_, failure) = repo.load_reporting();
@@ -909,50 +963,52 @@ path = 'C:\\Projects'
         assert!(repo.preserve_if_unreadable(failure).is_none());
         assert!(
             !temp_dir.path().join("config.toml.invalid").exists(),
-            "読めた設定ファイルの複製を作ってはいけない"
+            "a copy of a settings file that was read fine must not be made"
         );
     }
 
-    /// 退避に失敗したら、以降の `save` を止めて原本を残す（#1290）。
+    /// If setting aside fails, later `save` calls are stopped and the original is kept (#1290).
     ///
-    /// 「`rename` ではなく `copy` だから原本は残る」は、直後の `save` が上書きしてしまえば
-    /// 成立しない。退避先をディレクトリにして `fs::copy` を失敗させ、**原本が既定値で
-    /// 壊されないこと**まで確かめる。
+    /// "The original remains because it is a `copy`, not a `rename`" does not hold if the very
+    /// next `save` overwrites it. The set-aside destination is made a directory so that
+    /// `fs::copy` fails, and this also checks that **the original is not broken with the
+    /// defaults**.
     #[test]
     fn save_is_refused_when_the_original_could_not_be_preserved() {
-        let temp_dir = tempfile::tempdir().expect("テスト用一時ディレクトリの作成に失敗しました");
+        let temp_dir = tempfile::tempdir().expect("failed to create the test temp directory");
         let file_path = temp_dir.path().join("config.toml");
         let broken = "language = \"ja\"\nbroken = [";
-        fs::write(&file_path, broken).expect("テスト用 TOML 書き込みに失敗しました");
-        // 退避先をディレクトリにしておくと fs::copy は失敗する。
+        fs::write(&file_path, broken).expect("failed to write the test TOML");
+        // Making the set-aside destination a directory makes fs::copy fail.
         fs::create_dir(temp_dir.path().join("config.toml.invalid"))
-            .expect("退避先ディレクトリの作成に失敗しました");
+            .expect("failed to create the set-aside destination directory");
         let repo = ConfigRepository::new(&file_path);
 
         let (config, failure) = repo.load_reporting();
         assert_eq!(failure, Some(ConfigLoadFailure::Parse));
         assert!(
             repo.preserve_if_unreadable(failure).is_none(),
-            "退避は失敗するはず"
+            "setting aside should fail"
         );
 
-        // 退避できていないので保存は拒否され、原本は書いたまま残る。
+        // It was not set aside, so the save is refused and the original remains as written.
         assert!(
             repo.save(&config).is_err(),
-            "退避できていないのに既定値で上書きしてはいけない"
+            "it must not be overwritten with defaults when it was not set aside"
         );
         assert_eq!(
-            fs::read_to_string(&file_path).expect("原本を読めない"),
+            fs::read_to_string(&file_path).expect("cannot read the original"),
             broken
         );
     }
 
-    /// 退避できたときは保存を止めない（上のガードが常時 ON にならないことの対照）。
+    /// When it was set aside, saving is not stopped (a control showing that the guard above is
+    /// not permanently ON).
     #[test]
     fn save_still_works_after_a_successful_preserve() {
-        let temp_dir = tempfile::tempdir().expect("テスト用一時ディレクトリの作成に失敗しました");
+        let temp_dir = tempfile::tempdir().expect("failed to create the test temp directory");
         let file_path = temp_dir.path().join("config.toml");
-        fs::write(&file_path, "broken = [").expect("テスト用 TOML 書き込みに失敗しました");
+        fs::write(&file_path, "broken = [").expect("failed to write the test TOML");
         let repo = ConfigRepository::new(&file_path);
 
         let (config, failure) = repo.load_reporting();
@@ -960,21 +1016,22 @@ path = 'C:\\Projects'
         assert!(repo.save(&config).is_ok());
     }
 
-    /// 「ファイルが無い」と「読めない」を `Path::exists()` で判定しない（#1290）。
+    /// "The file is missing" and "cannot be read" are not decided with `Path::exists()` (#1290).
     ///
-    /// `exists()` は metadata 取得の失敗も `false` に潰すため、判定に使うと読めないだけの
-    /// 既存ファイルが初回起動の正常系に化ける。ここでは欠損（`NotFound`）だけが `None` に
-    /// なることを、読めないケース（`load_reporting_reports_read_failure`）と対で固定する。
+    /// `exists()` also collapses a metadata failure into `false`, so using it for the decision
+    /// would turn an existing file that is merely unreadable into the normal first-launch case.
+    /// Here we pin, paired with the unreadable case (`load_reporting_reports_read_failure`),
+    /// that only a missing file (`NotFound`) gives `None`.
     #[test]
     fn missing_file_is_the_only_non_failure() {
-        let temp_dir = tempfile::tempdir().expect("テスト用一時ディレクトリの作成に失敗しました");
+        let temp_dir = tempfile::tempdir().expect("failed to create the test temp directory");
         let missing = temp_dir.path().join("nonexistent_config.toml");
         let repo = ConfigRepository::new(&missing);
 
         let (config, failure) = repo.load_reporting();
         assert_eq!(failure, None);
         assert_eq!(config.window.width, 1024);
-        // 欠損では退避もしない（複製する原本が無い）。
+        // A missing file is not set aside either (there is no original to copy).
         assert!(repo.preserve_if_unreadable(failure).is_none());
         assert!(
             !temp_dir
@@ -984,46 +1041,48 @@ path = 'C:\\Projects'
         );
     }
 
-    /// 退避先が既にある場合は新しいほうで上書きする（#1290）。
+    /// If the set-aside destination already exists, it is overwritten with the newer one
+    /// (#1290).
     #[test]
     fn preserve_if_unreadable_overwrites_existing_backup() {
-        let temp_dir = tempfile::tempdir().expect("テスト用一時ディレクトリの作成に失敗しました");
+        let temp_dir = tempfile::tempdir().expect("failed to create the test temp directory");
         let file_path = temp_dir.path().join("config.toml");
         let backup_path = temp_dir.path().join("config.toml.invalid");
-        fs::write(&backup_path, "# 前回の退避\n").expect("退避先の作成に失敗しました");
-        fs::write(&file_path, "broken = [").expect("テスト用 TOML 書き込みに失敗しました");
+        fs::write(&backup_path, "# 前回の退避\n").expect("failed to create the set-aside file");
+        fs::write(&file_path, "broken = [").expect("failed to write the test TOML");
         let repo = ConfigRepository::new(
             file_path
                 .to_str()
-                .expect("一時ファイルパスの文字列変換に失敗しました"),
+                .expect("failed to convert the temp file path to a string"),
         );
 
         let (_, failure) = repo.load_reporting();
         repo.preserve_if_unreadable(failure)
-            .expect("退避先が返るべき");
+            .expect("the set-aside destination should be returned");
 
         assert_eq!(
-            fs::read_to_string(&backup_path).expect("退避先を読めない"),
+            fs::read_to_string(&backup_path).expect("cannot read the set-aside destination"),
             "broken = ["
         );
     }
 
-    /// 保存前バックアップ（#1446）用の一時ディレクトリと `ConfigRepository` を作る。
-    /// `initial` が `None` ならファイルを置かない（初回起動）。
+    /// Creates a temporary directory and a `ConfigRepository` for the pre-save backup (#1446).
+    /// If `initial` is `None`, no file is placed (first launch).
     fn setup_config_dir(initial: Option<&str>) -> (tempfile::TempDir, PathBuf, ConfigRepository) {
-        let temp_dir = tempfile::tempdir().expect("テスト用一時ディレクトリの作成に失敗しました");
+        let temp_dir = tempfile::tempdir().expect("failed to create the test temp directory");
         let file_path = temp_dir.path().join("config.toml");
         if let Some(content) = initial {
-            fs::write(&file_path, content).expect("テスト用 TOML 書き込みに失敗しました");
+            fs::write(&file_path, content).expect("failed to write the test TOML");
         }
         let repo = ConfigRepository::new(&file_path);
         (temp_dir, file_path, repo)
     }
 
-    /// 最初の save は、上書きする前の内容を `config.toml.bak` へ残す（#1446）。
+    /// The first save keeps the content from before the overwrite in `config.toml.bak` (#1446).
     ///
-    /// 守りたいのは「load は成功するのに内容が失われる」経路なので、原本には
-    /// **`AppConfig` が持ち回らないもの**（コメント・未知キー）を置いて観測点にする。
+    /// What is to be protected is the route where "load succeeds but content is lost", so the
+    /// original is given **things that `AppConfig` does not carry along** (a comment, an unknown
+    /// key) to serve as the observation point.
     #[test]
     fn backup_keeps_the_content_from_before_the_first_save() {
         let original = "\
@@ -1035,23 +1094,29 @@ unknown_key_kept_by_hand = 42
 
         let config = repo.load();
         assert_eq!(config.language, Some("ja".to_string()));
-        repo.save(&config).expect("設定の保存に失敗しました");
+        repo.save(&config).expect("failed to save the settings");
 
-        // 原本からはコメントも未知キーも消えている（保存は struct から書き直すため）。
-        let saved = fs::read_to_string(&file_path).expect("原本を読めない");
-        assert!(!saved.contains("手書きのコメント"), "保存後の内容: {saved}");
+        // Both the comment and the unknown key are gone from the original (the save rewrites
+        // from the struct).
+        let saved = fs::read_to_string(&file_path).expect("cannot read the original");
+        assert!(
+            !saved.contains("手書きのコメント"),
+            "content after saving: {saved}"
+        );
         assert!(!saved.contains("unknown_key_kept_by_hand"));
-        // それが `.bak` に 1 世代だけ残っている。
+        // They remain in `.bak` for exactly one generation.
         assert_eq!(
-            fs::read_to_string(temp_dir.path().join("config.toml.bak")).expect("退避先を読めない"),
+            fs::read_to_string(temp_dir.path().join("config.toml.bak"))
+                .expect("cannot read the set-aside destination"),
             original
         );
     }
 
-    /// 2 回目以降の save では `.bak` を回転させない（世代は起動につき 1 つ, #1446）。
+    /// The second and later saves do not rotate `.bak` (one generation per startup, #1446).
     ///
-    /// save のたびに回転させる実装だと、設定が既定へ落ちた起動で最初の save が救った原本を
-    /// 同じセッションの次の save（終了時のウィンドウ位置など）が既定値で上書きしてしまう。
+    /// With an implementation that rotates at every save, on a startup where the settings fell
+    /// back to defaults, the original rescued by the first save would be overwritten with
+    /// defaults by the next save of the same session (such as the window position at exit).
     #[test]
     fn backup_is_not_rotated_by_later_saves() {
         let original = "language = 'ja'\n";
@@ -1060,252 +1125,272 @@ unknown_key_kept_by_hand = 42
 
         let mut config = repo.load();
         config.window.width = 1280;
-        repo.save(&config).expect("1 回目の保存に失敗しました");
+        repo.save(&config).expect("first save failed");
         assert_eq!(
-            fs::read_to_string(&backup_path).expect("退避先を読めない"),
+            fs::read_to_string(&backup_path).expect("cannot read the set-aside destination"),
             original
         );
 
-        // 2 回目以降は内容が変わっても `.bak` は起動前のまま。
+        // From the second save on, even if the content changes, `.bak` stays as it was before
+        // startup.
         config.window.width = 1600;
-        repo.save(&config).expect("2 回目の保存に失敗しました");
+        repo.save(&config).expect("second save failed");
         config.window.height = 900;
-        repo.save(&config).expect("3 回目の保存に失敗しました");
+        repo.save(&config).expect("third save failed");
         assert_eq!(
-            fs::read_to_string(&backup_path).expect("退避先を読めない"),
+            fs::read_to_string(&backup_path).expect("cannot read the set-aside destination"),
             original,
-            "後続の save が世代を流してはいけない"
+            "a later save must not flush out the generation"
         );
     }
 
-    /// 内容が変わらない save は世代を消費しない（#1446）。
+    /// A save whose content does not change does not spend the generation (#1446).
     ///
-    /// 消費してしまうと `.bak` が `config.toml` の複製に劣化し、その起動では実質的に
-    /// バックアップが無くなる。世代は**最初に内容が変わる save**が受け取る。
+    /// If it were spent, `.bak` would degrade into a duplicate of `config.toml` and in effect
+    /// there would be no backup for that startup. The generation is received by **the first
+    /// save whose content changes**.
     #[test]
     fn unchanged_save_does_not_spend_the_backup_generation() {
         let mut config = AppConfig::default();
         config.window.width = 1280;
-        // 保存されるのと同じバイト列を原本として置く（version は save が上書きする）。
+        // Place the same bytes as would be saved as the original (save overwrites version).
         let mut as_saved = config.clone();
         as_saved.version = CURRENT_CONFIG_VERSION;
-        let identical = serialize_config(&as_saved).expect("シリアライズに失敗しました");
+        let identical = serialize_config(&as_saved).expect("serialization failed");
 
         let (temp_dir, _file_path, repo) = setup_config_dir(Some(&identical));
         let backup_path = temp_dir.path().join("config.toml.bak");
 
-        repo.save(&config).expect("無変更の保存に失敗しました");
+        repo.save(&config).expect("the unchanged save failed");
         assert!(
             !backup_path.exists(),
-            "内容が同じなら `.bak` を作る必要はない"
+            "there is no need to create `.bak` when the content is the same"
         );
 
-        // 次に内容が変わる save が世代を受け取る。
+        // The next save whose content changes receives the generation.
         config.window.width = 1600;
-        repo.save(&config).expect("保存に失敗しました");
+        repo.save(&config).expect("save failed");
         assert_eq!(
-            fs::read_to_string(&backup_path).expect("退避先を読めない"),
+            fs::read_to_string(&backup_path).expect("cannot read the set-aside destination"),
             identical
         );
     }
 
-    /// 内容が変わらない save は原本の書き込み自体を行わない（PR#1584 レビュー P2）。
+    /// A save whose content does not change does not write the original at all (PR#1584 review
+    /// P2).
     ///
-    /// `fs::write` は既存ファイルを先に truncate するので、同じ内容で書き直すだけの save でも
-    /// 途中失敗すれば原本を壊す。このケースは `.bak` を作らずに済ませている＝「原本はディスクに
-    /// 残る」ことが前提なので、書き込みを省いて初めてその前提が成り立つ。
+    /// `fs::write` truncates the existing file first, so even a save that merely rewrites the
+    /// same content breaks the original if it fails midway. This case gets by without creating
+    /// `.bak`, which presupposes "the original remains on disk", and that premise holds only
+    /// once the write is skipped.
     ///
-    /// 原本を読み取り専用にして、書き込みが起きたら `save` が `Err` になる形で観測する。
+    /// The original is made read-only, and this is observed as `save` returning `Err` if a write
+    /// happens.
     #[test]
     fn unchanged_save_does_not_rewrite_the_original() {
         let mut config = AppConfig::default();
         config.window.width = 1280;
         let mut as_saved = config.clone();
         as_saved.version = CURRENT_CONFIG_VERSION;
-        let identical = serialize_config(&as_saved).expect("シリアライズに失敗しました");
+        let identical = serialize_config(&as_saved).expect("serialization failed");
 
         let (_temp_dir, file_path, repo) = setup_config_dir(Some(&identical));
         let mut perms = fs::metadata(&file_path)
-            .expect("メタデータを取れない")
+            .expect("cannot get the metadata")
             .permissions();
         perms.set_readonly(true);
-        fs::set_permissions(&file_path, perms).expect("読み取り専用にできない");
+        fs::set_permissions(&file_path, perms).expect("cannot make it read-only");
 
         let result = repo.save(&config);
 
-        // 後片付け（読み取り専用のままだと一時ディレクトリを消せない）。
+        // Cleanup (the temporary directory cannot be removed while it stays read-only).
         let mut perms = fs::metadata(&file_path)
-            .expect("メタデータを取れない")
+            .expect("cannot get the metadata")
             .permissions();
-        // Unix で world writable になるという lint だが、対象は Windows 専用アプリの
-        // テスト用一時ファイルで、この直後に削除される。
+        // A lint about becoming world writable on Unix, but the target is a temporary test file
+        // of a Windows-only app, and it is deleted right after this.
         #[allow(clippy::permissions_set_readonly_false)]
         perms.set_readonly(false);
-        fs::set_permissions(&file_path, perms).expect("読み取り専用を解除できない");
+        fs::set_permissions(&file_path, perms).expect("cannot clear read-only");
 
         assert!(
             result.is_ok(),
-            "内容が同じなら書き込みに行かないので失敗しようがない: {result:?}"
+            "if the content is the same no write is attempted, so it cannot fail: {result:?}"
         );
         assert_eq!(
-            fs::read_to_string(&file_path).expect("原本を読めない"),
+            fs::read_to_string(&file_path).expect("cannot read the original"),
             identical
         );
     }
 
-    /// `.bak` の書き込みに失敗しても、既存の `.bak` を壊さない（PR#1584 レビュー P2）。
+    /// Even if writing `.bak` fails, the existing `.bak` is not broken (PR#1584 review P2).
     ///
-    /// 退避先へ直接 `fs::write` すると既存ファイルを先に truncate するため、途中で落ちると
-    /// 前セッションの健全な `.bak` を壊したうえで失敗する。この関数の失敗は save を止めない
-    /// ので、続けて `config.toml` も上書きされ、どちらの世代も復旧できなくなる。
+    /// Writing directly to the set-aside destination with `fs::write` truncates the existing
+    /// file first, so if it fails midway it breaks the previous session's healthy `.bak` and
+    /// then fails. A failure of this function does not stop the save, so `config.toml` is
+    /// overwritten as well, and neither generation can be recovered.
     ///
-    /// 一時ファイルの位置にディレクトリを置いて、置き換え前の書き込みを失敗させる。
+    /// A directory is placed at the location of the temporary file, so that the write before the
+    /// replacement fails.
     #[test]
     fn a_failed_backup_write_keeps_the_existing_backup() {
         let original = "language = 'ja'\n";
         let (temp_dir, file_path, repo) = setup_config_dir(Some(original));
         let backup_path = temp_dir.path().join("config.toml.bak");
         let previous_good = "language = 'ja'\n# 前セッションの健全な世代\n";
-        fs::write(&backup_path, previous_good).expect("退避先の作成に失敗しました");
-        // 一時ファイルの位置をディレクトリで塞ぐ（fs::write が失敗する）。
+        fs::write(&backup_path, previous_good).expect("failed to create the set-aside file");
+        // Block the location of the temporary file with a directory (fs::write fails).
         fs::create_dir(temp_dir.path().join("config.toml.bak.tmp"))
-            .expect("一時ファイル位置のディレクトリ作成に失敗しました");
+            .expect("failed to create the directory at the temp file location");
 
         let mut config = repo.load();
         config.window.width = 1600;
         repo.save(&config)
-            .expect("バックアップに失敗しても保存は続けること");
+            .expect("the save must continue even if the backup fails");
 
         assert_eq!(
-            fs::read_to_string(&backup_path).expect("`.bak` を読めない"),
+            fs::read_to_string(&backup_path).expect("cannot read `.bak`"),
             previous_good,
-            "書き込みに失敗した `.bak` を truncate してはいけない"
+            "a `.bak` whose write failed must not be truncated"
         );
-        // 保存自体は済んでいる。
-        let saved = fs::read_to_string(&file_path).expect("原本を読めない");
-        assert!(saved.contains("width = 1600"), "保存後の内容: {saved}");
+        // The save itself has been done.
+        let saved = fs::read_to_string(&file_path).expect("cannot read the original");
+        assert!(
+            saved.contains("width = 1600"),
+            "content after saving: {saved}"
+        );
     }
 
-    /// 設定ファイルが無い初回起動では `.bak` を作らない（#1446）。
+    /// `.bak` is not created on first launch, when there is no settings file (#1446).
     ///
-    /// 残すべき原本が無く、以降このセッションで書かれるのは自分が書いた内容なので、
-    /// 世代はそのまま確定させる（2 回目の save も `.bak` を作らない）。
+    /// There is no original to keep, and what is written in this session from here on is the
+    /// content the app itself wrote, so the generation is settled as it is (the second save does
+    /// not create `.bak` either).
     #[test]
     fn no_backup_is_created_on_the_first_run() {
         let (temp_dir, _file_path, repo) = setup_config_dir(None);
         let backup_path = temp_dir.path().join("config.toml.bak");
 
         let mut config = repo.load();
-        repo.save(&config).expect("1 回目の保存に失敗しました");
-        assert!(!backup_path.exists(), "残す原本が無い");
+        repo.save(&config).expect("first save failed");
+        assert!(!backup_path.exists(), "there is no original to keep");
 
         config.window.width = 1600;
-        repo.save(&config).expect("2 回目の保存に失敗しました");
+        repo.save(&config).expect("second save failed");
         assert!(
             !backup_path.exists(),
-            "自分が書いた内容を世代として残す意味はない"
+            "there is no point in keeping the app's own content as a generation"
         );
     }
 
-    /// 読めなかった起動では `.bak` を回転させない（#1290 との役割分担, #1446）。
+    /// `.bak` is not rotated on a startup where the file could not be read (division of roles
+    /// with #1290, #1446).
     ///
-    /// 壊れた原本は `.invalid` が受け持つ。ここで `.bak` まで同じ中身にすると、
-    /// **健全だった設定を持つ退避先が 1 つも無くなる**。
+    /// The corrupted original is handled by `.invalid`. If `.bak` also got the same content here,
+    /// **there would be no set-aside destination left that holds the healthy settings**.
     #[test]
     fn unreadable_config_leaves_the_previous_backup_intact() {
         let broken = "language = 'ja'\nbroken = [";
         let (temp_dir, file_path, repo) = setup_config_dir(Some(broken));
         let backup_path = temp_dir.path().join("config.toml.bak");
         let previous_good = "language = 'ja'\n# 前世代の読めていた設定\n";
-        fs::write(&backup_path, previous_good).expect("退避先の作成に失敗しました");
+        fs::write(&backup_path, previous_good).expect("failed to create the set-aside file");
 
         let (config, failure) = repo.load_reporting();
         assert_eq!(failure, Some(ConfigLoadFailure::Parse));
         repo.preserve_if_unreadable(failure)
-            .expect("`.invalid` への退避は成功するはず");
-        repo.save(&config).expect("設定の保存に失敗しました");
+            .expect("setting aside to `.invalid` should succeed");
+        repo.save(&config).expect("failed to save the settings");
 
-        // 壊れた原本は `.invalid` へ、読めていた前世代は `.bak` に残る。
+        // The corrupted original goes to `.invalid`, and the readable previous generation
+        // remains in `.bak`.
         assert_eq!(
             fs::read_to_string(temp_dir.path().join("config.toml.invalid"))
-                .expect("`.invalid` を読めない"),
+                .expect("cannot read `.invalid`"),
             broken
         );
         assert_eq!(
-            fs::read_to_string(&backup_path).expect("`.bak` を読めない"),
+            fs::read_to_string(&backup_path).expect("cannot read `.bak`"),
             previous_good,
-            "壊れた内容で健全な世代を流してはいけない"
+            "a healthy generation must not be flushed out by corrupted content"
         );
-        // 原本は既定で上書きされている（`.invalid` に意味がある状況の再現）。
+        // The original has been overwritten with the defaults (reproducing the situation in
+        // which `.invalid` is meaningful).
         assert_ne!(
-            fs::read_to_string(&file_path).expect("原本を読めない"),
+            fs::read_to_string(&file_path).expect("cannot read the original"),
             broken
         );
     }
 
-    /// バックアップを作れなくても save は止めない（`save_blocked` との対照, #1446）。
+    /// The save does not stop even if the backup cannot be made (a control against
+    /// `save_blocked`, #1446).
     ///
-    /// `.invalid` の退避失敗が保存を止めるのは、それが唯一残っている原本だから。こちらは
-    /// 上書きされる内容が健全に読めたもので、止めると `.bak` が書けないだけで設定を二度と
-    /// 保存できなくなる。
+    /// A failure to set `.invalid` aside stops saving because that is the only remaining
+    /// original. Here the content to be overwritten was healthily readable, and stopping would
+    /// make the settings impossible to ever save again merely because `.bak` cannot be written.
     #[test]
     fn save_succeeds_even_when_the_backup_cannot_be_written() {
         let original = "language = 'ja'\n";
         let (temp_dir, file_path, repo) = setup_config_dir(Some(original));
-        // 退避先をディレクトリにしておくと fs::write は失敗する。
+        // Making the set-aside destination a directory makes fs::write fail.
         fs::create_dir(temp_dir.path().join("config.toml.bak"))
-            .expect("退避先ディレクトリの作成に失敗しました");
+            .expect("failed to create the set-aside destination directory");
 
         let mut config = repo.load();
         config.window.width = 1600;
         repo.save(&config)
-            .expect("バックアップに失敗しても保存は続けること");
+            .expect("the save must continue even if the backup fails");
 
-        let saved = fs::read_to_string(&file_path).expect("原本を読めない");
-        assert!(saved.contains("width = 1600"), "保存後の内容: {saved}");
+        let saved = fs::read_to_string(&file_path).expect("cannot read the original");
+        assert!(
+            saved.contains("width = 1600"),
+            "content after saving: {saved}"
+        );
     }
 
-    /// バックアップを取り損ねた save の後、後続の save は再試行しない（#1446）。
+    /// After a save that missed the backup, later saves do not retry (#1446).
     ///
-    /// 再試行すると、その時点で原本は 1 回目の save に上書きされているので `.bak` へ入るのは
-    /// **自分が書いた内容**になる。設定が既定へ落ちた起動でこれが起きると、前セッションの
-    /// 健全な `.bak` を既定値で潰す——本来防ぎたい事故そのもの。
+    /// If it retried, the original has by then been overwritten by the first save, so what goes
+    /// into `.bak` would be **the content the app itself wrote**. If this happens on a startup
+    /// where the settings fell back to defaults, it crushes the previous session's healthy `.bak`
+    /// with defaults — the very accident to be prevented.
     ///
-    /// 退避先を一時的にディレクトリにして 1 回目を失敗させ、その障害を取り除いてから
-    /// 2 回目を保存する。
+    /// The set-aside destination is temporarily made a directory so that the first save fails,
+    /// and the second is saved after that obstacle is removed.
     #[test]
     fn a_failed_backup_is_not_retried_by_later_saves() {
         let original = "language = 'ja'\n";
         let (temp_dir, _file_path, repo) = setup_config_dir(Some(original));
         let backup_path = temp_dir.path().join("config.toml.bak");
-        fs::create_dir(&backup_path).expect("退避先ディレクトリの作成に失敗しました");
+        fs::create_dir(&backup_path).expect("failed to create the set-aside destination directory");
 
         let mut config = repo.load();
         config.window.width = 1600;
-        repo.save(&config).expect("1 回目の保存に失敗しました");
+        repo.save(&config).expect("first save failed");
 
-        // 障害を取り除いても、この起動ではもうバックアップを取らない。
-        fs::remove_dir(&backup_path).expect("退避先ディレクトリの削除に失敗しました");
+        // Even after the obstacle is removed, no backup is taken any more in this startup.
+        fs::remove_dir(&backup_path).expect("failed to remove the set-aside destination directory");
         config.window.width = 1440;
-        repo.save(&config).expect("2 回目の保存に失敗しました");
+        repo.save(&config).expect("second save failed");
 
         assert!(
             !backup_path.exists(),
-            "原本を失った後に自分が書いた内容を `.bak` へ書いてはいけない"
+            "content the app wrote itself after losing the original must not be written to `.bak`"
         );
     }
 
-    /// `save_blocked` のセッションでは `.bak` も書かない（#1290 + #1446）。
+    /// In a `save_blocked` session `.bak` is not written either (#1290 + #1446).
     ///
-    /// 保存を拒否する以上、上書きは起きないのでバックアップを取る理由も無い。ここで
-    /// `.bak` を作ると、既定へ落ちた `AppConfig` を退避先へ書き込むことになる。
+    /// Since the save is refused, no overwrite happens and there is no reason to take a backup.
+    /// Creating `.bak` here would write an `AppConfig` that fell back to defaults into the
+    /// set-aside destination.
     #[test]
     fn blocked_save_writes_neither_the_config_nor_the_backup() {
         let broken = "language = 'ja'\nbroken = [";
         let (temp_dir, file_path, repo) = setup_config_dir(Some(broken));
-        // `.invalid` をディレクトリにして退避を失敗させる（→ save_blocked）。
+        // Make `.invalid` a directory so that setting aside fails (→ save_blocked).
         fs::create_dir(temp_dir.path().join("config.toml.invalid"))
-            .expect("退避先ディレクトリの作成に失敗しました");
+            .expect("failed to create the set-aside destination directory");
 
         let (config, failure) = repo.load_reporting();
         assert!(repo.preserve_if_unreadable(failure).is_none());
@@ -1313,54 +1398,55 @@ unknown_key_kept_by_hand = 42
 
         assert!(
             !temp_dir.path().join("config.toml.bak").exists(),
-            "拒否した save がバックアップを作ってはいけない"
+            "a refused save must not create a backup"
         );
         assert_eq!(
-            fs::read_to_string(&file_path).expect("原本を読めない"),
+            fs::read_to_string(&file_path).expect("cannot read the original"),
             broken
         );
     }
 
-    /// `config.toml.example` をそのままコピーした設定ファイルが実際に読めることを保証する
-    /// （#1289）。example は `[window]` を含まず「空のままで構いません」と案内しているが、
-    /// `AppConfig.window` が必須だった頃は**このファイルをコピーしただけで設定が丸ごと
-    /// 無視されていた**（`language = "ja"` すら効かない）。
+    /// Guarantees that a settings file copied straight from `config.toml.example` can actually be
+    /// read (#1289). The example has no `[window]` and says "you may leave it empty", but back
+    /// when `AppConfig.window` was required, **merely copying this file made the settings be
+    /// ignored entirely** (even `language = "ja"` had no effect).
     ///
-    /// 実ファイルを `include_str!` で取り込むため、example 側が後から必須フィールドを
-    /// 欠く形へドリフトしてもここで止まる。
+    /// The real file is pulled in with `include_str!`, so even if the example later drifts into
+    /// a form that lacks a required field, this stops it.
     #[test]
     fn test_config_example_loads_as_written() {
         let example = include_str!("../../config.toml.example");
         assert!(
             !example.contains("\n[window]"),
-            "example が [window] を持つようになったらこのテストの前提を見直すこと"
+            "if the example comes to have [window], revisit the premise of this test"
         );
 
         let (_temp_file, repo) = setup_temp_config();
-        fs::write(_temp_file.path(), example).expect("テスト用 TOML 書き込みに失敗しました");
+        fs::write(_temp_file.path(), example).expect("failed to write the test TOML");
 
         let config = repo.load();
-        // example に書かれている値が実際に効いていること。
+        // The values written in the example are actually in effect.
         assert_eq!(config.language, Some("ja".to_string()));
-        let theme = config.theme.expect("[theme] が読めていない");
+        let theme = config.theme.expect("[theme] could not be read");
         assert_eq!(theme.mode, "system");
-        // 書かれていない [window] は既定。
+        // The [window] that is not written is the default.
         assert_eq!(config.window.width, 1024);
     }
 
-    /// `config.toml.example` の `[file_colors]` 一族を**コメント解除して**読み込み、書いた
-    /// とおりに効くことを確かめる。
+    /// Loads the `[file_colors]` family of `config.toml.example` **with the comments removed**
+    /// and checks that it takes effect as written.
     ///
-    /// 上の [`test_config_example_loads_as_written`] は example を全行コメントのまま読むので、
-    /// コメントの内側にある**書式の誤りを素通りする**。この節はほぼ全部がコメントで、しかも
-    /// 経過時間の色分け（#1416）はオプトインなので、**利用者がこの機能へ辿り着く唯一の道が
-    /// このコメント解除**になる。
+    /// [`test_config_example_loads_as_written`] above reads the example with every line still
+    /// commented, so it **lets through format errors inside the comments**. This section is
+    /// almost entirely comments, and the elapsed-time coloring (#1416) is opt-in, so **the only
+    /// way for a user to reach this feature is to uncomment this**.
     ///
-    /// 実際に踏んだ落とし穴（セルフレビュー high）: `age_colors = true` を
-    /// `[file_colors.dark]` より後ろへ置くと、TOML の規則でその行は `file_colors.dark`
-    /// テーブルの中に入る。`dark` は `BTreeMap<String, String>` なので bool が入った時点で
-    /// **`AppConfig` 全体のデシリアライズが失敗し、設定がまるごと既定へ戻る**（#1290 / #1446 の
-    /// 経路）。色表を見るだけのテストでは、色の値は合っているので緑のままだった。
+    /// A pitfall that was actually stepped on (self-review high): if `age_colors = true` is put
+    /// after `[file_colors.dark]`, by the TOML rules that line goes inside the `file_colors.dark`
+    /// table. `dark` is a `BTreeMap<String, String>`, so the moment a bool enters it,
+    /// **deserialization of the whole `AppConfig` fails and the settings return entirely to the
+    /// defaults** (the route of #1290 / #1446). A test that only looks at the color table stayed
+    /// green because the color values were right.
     #[test]
     fn test_config_example_file_colors_block_is_valid_when_uncommented() {
         let example = include_str!("../../config.toml.example");
@@ -1374,14 +1460,15 @@ unknown_key_kept_by_hand = 42
             if !inside {
                 continue;
             }
-            // コメントブロックを抜けたら節の終わり（次の節との間は空行）。
+            // Leaving the comment block is the end of the section (a blank line separates it from
+            // the next section).
             if !line.starts_with('#') {
                 break;
             }
             let Some(body) = line.strip_prefix("# ") else {
-                continue; // `#` だけの区切り行。
+                continue; // A separator line of only `#`.
             };
-            // 散文は `#   ・…` のように字下げされるか `=` を持たないので、ここには当たらない。
+            // Prose is indented like `#   ・…` or has no `=`, so it does not match here.
             let is_table = body.starts_with('[');
             let is_key = body.split_once('=').is_some_and(|(key, _)| {
                 let key = key.trim();
@@ -1397,19 +1484,19 @@ unknown_key_kept_by_hand = 42
         }
         assert!(
             uncommented.contains("age_colors"),
-            "example から [file_colors] の節を拾えていない（見出しの綴りが変わった？）:\n{uncommented}"
+            "could not pick up the [file_colors] section from the example (did the heading's spelling change?):\n{uncommented}"
         );
 
         let (_temp_file, repo) = setup_temp_config();
-        fs::write(_temp_file.path(), &uncommented).expect("テスト用 TOML 書き込みに失敗しました");
+        fs::write(_temp_file.path(), &uncommented).expect("failed to write the test TOML");
         let config = repo.load();
 
-        // デシリアライズが失敗すると `load` は**まるごと既定**を返す。既定と違う値を
-        // 1 つ以上見ないと、その失敗を検出できない。
+        // If deserialization fails, `load` returns **the whole defaults**. That failure cannot
+        // be detected unless at least one value different from the default is looked at.
         assert!(
             config.modified_age_colors_enabled(),
-            "example の age_colors が届いていない（既定は false）。\
-             テーブルの外に置けているか確認すること:\n{uncommented}"
+            "age_colors of the example did not arrive (the default is false). \
+             Check that it is placed outside the table:\n{uncommented}"
         );
         assert_eq!(
             config
@@ -1434,35 +1521,35 @@ unknown_key_kept_by_hand = 42
         );
         assert!(config.warn_suspicious_names());
         assert_eq!(config.suspicious_name_color(false), Some("#A3006E"));
-        // #1438 の 2 つも同じ落とし穴を持つ。`created_age_colors` / `attribute_colors` は
-        // スカラーなので `[file_colors.*]` のテーブルより後ろへ置くとそのテーブルの中へ入り、
-        // 設定がまるごと既定へ戻る（上と同じ経路）。既定は両方 false なので、届いていなければ
-        // ここで落ちる。
+        // The two of #1438 have the same pitfall. `created_age_colors` / `attribute_colors` are
+        // scalars, so if placed after the `[file_colors.*]` tables they go inside that table, and
+        // the settings return entirely to the defaults (the same route as above). The default is
+        // false for both, so if they did not arrive this fails here.
         assert!(
             config.created_age_colors_enabled(),
-            "example の created_age_colors が届いていない（既定は false）:\n{uncommented}"
+            "created_age_colors of the example did not arrive (the default is false):\n{uncommented}"
         );
         assert!(
             config.attribute_colors_enabled(),
-            "example の attribute_colors が届いていない（既定は false）:\n{uncommented}"
+            "attribute_colors of the example did not arrive (the default is false):\n{uncommented}"
         );
-        // 規則はテーブル配列（`[[file_colors.attribute_rules]]`）。example に書いた 3 本が
-        // 順序どおり届く（1 本目が既定と同じ readonly）。
+        // The rules are an array of tables (`[[file_colors.attribute_rules]]`). The 3 written in
+        // the example arrive in order (the first is readonly, the same as the default).
         let rules = config
             .attribute_color_rules()
-            .expect("example の [[file_colors.attribute_rules]] が届いていない");
+            .expect("[[file_colors.attribute_rules]] of the example did not arrive");
         assert_eq!(
             rules
                 .iter()
                 .filter_map(|r| r.attr.as_deref())
                 .collect::<Vec<_>>(),
             ["readonly", "system", "compressed"],
-            "example の規則の並びが変わっている:\n{uncommented}"
+            "the order of the example's rules has changed:\n{uncommented}"
         );
     }
 
-    /// registered_folders がインラインテーブルの配列としてまとめて書き出され、
-    /// テーブル配列（`[[registered_folders]]`）にならないことを確認する。
+    /// Checks that registered_folders is written out together as an array of inline tables and
+    /// does not become an array of tables (`[[registered_folders]]`).
     #[test]
     fn test_registered_folders_serialized_as_inline_array() {
         use crate::domain::config::RegisteredFolder;
@@ -1475,17 +1562,17 @@ unknown_key_kept_by_hand = 42
             RegisteredFolder::new("D:\\Archive".to_string()),
         ]);
 
-        let content = serialize_config(&config).expect("シリアライズに失敗しました");
+        let content = serialize_config(&config).expect("serialization failed");
 
-        // テーブル配列形式にはならないこと。
+        // It does not take the array-of-tables form.
         assert!(
             !content.contains("[[registered_folders]]"),
-            "テーブル配列形式で出力されている: {content}"
+            "it was output in the array-of-tables form: {content}"
         );
-        // インライン配列としてまとめて記載されること。
+        // It is written together as an inline array.
         assert!(
             content.contains("registered_folders = ["),
-            "インライン配列として出力されていない: {content}"
+            "it was not output as an inline array: {content}"
         );
         assert!(
             content.contains("{ path = 'C:\\Users\\user\\Documents', label = \"ドキュメント\" }")
@@ -1493,8 +1580,8 @@ unknown_key_kept_by_hand = 42
         assert!(content.contains("{ path = 'D:\\Archive' }"));
     }
 
-    /// #1359: cascade=true のエントリだけがインラインテーブルに `cascade = true` を持ち、
-    /// false のエントリにはキーが出ない。
+    /// #1359: only the entry with cascade=true has `cascade = true` in its inline table, and the
+    /// key does not appear for the entry with false.
     #[test]
     fn test_registered_folders_cascade_serialized_only_when_true() {
         use crate::domain::config::RegisteredFolder;
@@ -1507,17 +1594,18 @@ unknown_key_kept_by_hand = 42
             RegisteredFolder::new("D:\\Plain".to_string()),
         ]);
 
-        let content = serialize_config(&config).expect("シリアライズに失敗しました");
+        let content = serialize_config(&config).expect("serialization failed");
 
         assert!(
             content.contains("{ path = 'C:\\Cascade', cascade = true }"),
-            "cascade = true が出ていない: {content}"
+            "cascade = true did not appear: {content}"
         );
         assert!(content.contains("{ path = 'D:\\Plain' }"));
         assert_eq!(content.matches("cascade").count(), 1, "{content}");
     }
 
-    /// 新形式（インライン配列）で保存したファイルを再 load し、内容が往復することを確認する。
+    /// Reloads a file saved in the new format (inline array) and checks that the content round-
+    /// trips.
     #[test]
     fn test_registered_folders_inline_roundtrip() {
         use crate::domain::config::RegisteredFolder;
@@ -1530,7 +1618,7 @@ unknown_key_kept_by_hand = 42
             labeled,
             RegisteredFolder::new("https://contoso.sharepoint.com/Shared%20Documents".to_string()),
         ]);
-        repo.save(&config).expect("保存に失敗しました");
+        repo.save(&config).expect("save failed");
 
         let loaded = repo.load();
         let folders = loaded
@@ -1546,8 +1634,8 @@ unknown_key_kept_by_hand = 42
         assert_eq!(folders[1].label, None);
     }
 
-    /// 旧形式（`[[registered_folders]]` テーブル配列）の設定ファイルも
-    /// 後方互換で読み込めることを確認する。
+    /// Checks that a settings file in the old format (`[[registered_folders]]` array of tables)
+    /// can also be loaded, for backward compatibility.
     #[test]
     fn test_load_legacy_table_array_format() {
         let (_temp_file, repo) = setup_temp_config();
@@ -1570,7 +1658,7 @@ label = \"旧\"
 [[registered_folders]]
 path = 'D:\\Another'
 ";
-        fs::write(_temp_file.path(), legacy_toml).expect("テスト用 TOML 書き込みに失敗しました");
+        fs::write(_temp_file.path(), legacy_toml).expect("failed to write the test TOML");
 
         let config = repo.load();
         let folders = config
@@ -1583,22 +1671,23 @@ path = 'D:\\Another'
         assert_eq!(folders[1].label, None);
     }
 
-    /// save 時に常に現行バージョンが書き込まれ、再 load で往復できることを確認する。
+    /// Checks that the current version is always written on save and that it round-trips through
+    /// a reload.
     #[test]
     fn test_save_writes_current_version() {
         let (_temp_file, repo) = setup_temp_config();
-        // version=0 のまま渡しても保存時に現行バージョンへ更新される。
+        // Even if passed with version=0, it is updated to the current version on save.
         let config = AppConfig::default();
         assert_eq!(config.version, 0);
-        repo.save(&config).expect("設定の保存に失敗しました");
+        repo.save(&config).expect("failed to save the settings");
 
-        let content = fs::read_to_string(_temp_file.path()).expect("読み込み失敗");
+        let content = fs::read_to_string(_temp_file.path()).expect("read failed");
         assert!(
             content.contains(&format!(
                 "version = {}",
                 crate::domain::config::CURRENT_CONFIG_VERSION
             )),
-            "保存内容に現行バージョンが含まれること: {content}"
+            "the saved content must include the current version: {content}"
         );
 
         let loaded = repo.load();
@@ -1608,11 +1697,13 @@ path = 'D:\\Another'
         );
     }
 
-    /// サブツリー一括適用（#485）の完了ハンドラーの書き込みパスを、実 `ConfigRepository`
-    /// （`load`=`toml::Value::try_into` 経路 + `save`）で丸ごと再現する統合テスト。
-    /// 開始フォルダーの実効設定を解決 → 子孫 URL 群へ全置換適用 → save → 再 load で、
-    /// 子孫エントリが実ファイル往復後も正しく復元されることを保証する（domain 単体の
-    /// `toml::to_string` 往復とは別の実経路を検証する）。
+    /// An integration test that reproduces the write path of the completion handler of the
+    /// subtree bulk apply (#485) in full with the real `ConfigRepository` (the
+    /// `load` = `toml::Value::try_into` route + `save`). Resolve the effective settings of the
+    /// start folder → apply with full replacement to the group of descendant URLs → save →
+    /// reload, guaranteeing that the descendant entries are restored correctly even after a
+    /// round trip through the real file (it verifies a real route, separate from the domain-only
+    /// `toml::to_string` round trip).
     #[test]
     fn test_apply_view_props_subtree_roundtrip_via_repository() {
         use crate::domain::config::ViewProperties;
@@ -1620,26 +1711,29 @@ path = 'D:\\Another'
 
         let (_temp_file, repo) = setup_temp_config();
 
-        // 開始フォルダーだけにソート（size 降順）を設定して保存。
+        // Set a sort (size descending) only on the start folder and save.
         let start = "file:///C:/tmp/vp485";
         let mut config = AppConfig::default();
         config.set_folder_sort(start.to_string(), "size".to_string(), true, Vec::new());
-        repo.save(&config).expect("初期保存に失敗");
+        repo.save(&config).expect("initial save failed");
 
-        // 完了ハンドラー相当: 実 load → 開始フォルダーの実効設定をスナップショット。
+        // Equivalent to the completion handler: real load → snapshot the effective settings of
+        // the start folder.
         let loaded = repo.load();
         let snapshot = loaded.resolved_view_properties(start);
         assert_eq!(snapshot.sort_role, Some("size".to_string()));
         assert_eq!(snapshot.sort_descending, Some(true));
 
-        // 走査が集めた子孫 URL 群へ全置換適用（一部は既存の独自設定を持つ）。
+        // Apply with full replacement to the group of descendant URLs the scan collected (some
+        // have their own existing settings).
         let descendants = [
             "file:///C:/tmp/vp485/sub1",
             "file:///C:/tmp/vp485/sub1/deep",
             "file:///C:/tmp/vp485/sub2",
         ];
         let mut config = loaded;
-        // sub1 は事前に別設定（name 昇順 + 列幅）を持つ → 全置換で消える。
+        // sub1 has other settings beforehand (name ascending + column width) → they disappear
+        // with the full replacement.
         config
             .folder_views
             .get_or_insert_with(BTreeMap::new)
@@ -1655,28 +1749,31 @@ path = 'D:\\Another'
         for url in descendants {
             config.apply_view_properties_to(url.to_string(), &snapshot);
         }
-        repo.save(&config).expect("適用後保存に失敗");
+        repo.save(&config).expect("save after applying failed");
 
-        // 再 load で子孫が snapshot（size 降順）に揃い、旧 sub1 設定が消えていること。
+        // After the reload, the descendants are aligned to the snapshot (size descending) and
+        // the old sub1 settings are gone.
         let reloaded = repo.load();
         for url in descendants {
             assert_eq!(
                 reloaded.resolved_sort(url),
                 Some(("size".to_string(), true, Vec::new())),
-                "子孫 {url} は size 降順に揃うべき"
+                "descendant {url} should be aligned to size descending"
             );
-            let entry = reloaded.folder_view(url).expect("子孫エントリが存在すべき");
-            assert_eq!(entry, &snapshot, "エントリ全体が snapshot に一致");
+            let entry = reloaded
+                .folder_view(url)
+                .expect("the descendant entry should exist");
+            assert_eq!(entry, &snapshot, "the whole entry matches the snapshot");
         }
-        // sub1 の旧列幅は全置換で消えている。
+        // The old column width of sub1 is gone through the full replacement.
         assert_eq!(
             reloaded
                 .folder_view("file:///C:/tmp/vp485/sub1")
                 .and_then(|e| e.column_widths.as_ref()),
             None,
-            "全置換で子孫の旧 column_widths は消える"
+            "the old column_widths of the descendant disappear through the full replacement"
         );
-        // 開始フォルダー自身は触っていない（子孫のみ適用）。
+        // The start folder itself has not been touched (applied to the descendants only).
         assert_eq!(
             reloaded.resolved_sort(start),
             Some(("size".to_string(), true, Vec::new()))

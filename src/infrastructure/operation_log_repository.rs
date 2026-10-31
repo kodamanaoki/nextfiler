@@ -1,18 +1,22 @@
-//! 永続操作ログ（#1449）の保存。exe の隣の `operation_log.jsonl` を読み書きする。
+//! Storage of the persistent operation log (#1449). Reads and writes `operation_log.jsonl` next
+//! to the exe.
 //!
-//! - 1 行 1 件の JSON Lines で追記する。`config.toml` と別ファイルなのは
-//!   [`folder_size_cache_repository`](super::folder_size_cache_repository) と同じ理由で、
-//!   設定の全体書き戻しに巻き込まれないため。
-//! - 解釈できない行（書きかけ・未知の値）は読み飛ばす。**書き直しではその行は消える**
-//!   （読めないものは書き戻せない）。書きかけの行の後ろへ追記するときは改行を補い、新しい 1 件
-//!   まで巻き込んで読めなくしない。
-//! - 上限を超えたら新しい N 件へ書き直す。
-//! - 書き込みも読み出しも専用スレッド（[`OperationLogWriter`]）で行う。UI スレッドを I/O で
-//!   止めない（exe が SMB 上にあると数十秒止まりうる）。画面は
-//!   [`snapshot_with`](OperationLogWriter::snapshot_with) で読み終えてから開く。終了時だけは
-//!   [`flush`](OperationLogWriter::flush) で待ち行列を書き切るまで待つ。
-//! - 複数プロセスが同時に追記してもよい（append モードで 1 行を 1 回の write）が、
-//!   書き直しの競合までは防がない。
+//! - Entries are appended as JSON Lines, one entry per line. The file is separate from
+//!   `config.toml` for the same reason as
+//!   [`folder_size_cache_repository`](super::folder_size_cache_repository): so that it is not
+//!   caught up in the settings' whole-file write-back.
+//! - Lines that cannot be parsed (half-written, unknown values) are skipped. **A rewrite drops
+//!   those lines** (what cannot be read cannot be written back). When appending after a
+//!   half-written line, a newline is supplied first so that the new entry is not swept into the
+//!   unreadable line.
+//! - When the limit is exceeded, the file is rewritten with the newest N entries.
+//! - Both writing and reading run on a dedicated thread ([`OperationLogWriter`]). The UI thread
+//!   is not stopped by I/O (with the exe on SMB it could stall for tens of seconds). The screen
+//!   opens only after [`snapshot_with`](OperationLogWriter::snapshot_with) has finished
+//!   reading. Only at exit does [`flush`](OperationLogWriter::flush) wait until the queue has
+//!   been written out.
+//! - Several processes may append at the same time (in append mode, one line is one write), but
+//!   races between rewrites are not prevented.
 
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -24,7 +28,7 @@ use std::sync::mpsc;
 use crate::application::operation_log::OperationLogEntry;
 use crate::infrastructure::app_paths;
 
-/// `operation_log.jsonl` の読み書き。
+/// Reads and writes `operation_log.jsonl`.
 #[derive(Clone, Debug)]
 pub struct OperationLogRepository {
     file_path: PathBuf,
@@ -35,10 +39,11 @@ impl OperationLogRepository {
         Self { file_path: path }
     }
 
-    /// 1 件を末尾へ追記する。1 行を 1 回の `write_all` で書く。
+    /// Appends one entry at the end. One line is written with a single `write_all`.
     ///
-    /// 末尾が改行で終わっていなければ（前のプロセスが書きかけで落ちた）、先に改行を補う。補わないと
-    /// 書きかけの行と新しい 1 件が 1 行に連なり、**新しい 1 件まで**読めなくなる。
+    /// If the file does not end with a newline (the previous process crashed mid-write), a
+    /// newline is supplied first. Without it, the half-written line and the new entry would run
+    /// together on one line, and **even the new entry** would become unreadable.
     pub fn append(&self, entry: &OperationLogEntry) -> std::io::Result<()> {
         let mut line = serde_json::to_string(entry).map_err(std::io::Error::other)?;
         line.push('\n');
@@ -58,7 +63,7 @@ impl OperationLogRepository {
         file.write_all(line.as_bytes())
     }
 
-    /// 古い順に全件を返す。解釈できない行は飛ばす。
+    /// Returns all entries, oldest first. Lines that cannot be parsed are skipped.
     pub fn load(&self) -> Vec<OperationLogEntry> {
         let text = match fs::read(&self.file_path) {
             Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
@@ -82,7 +87,7 @@ impl OperationLogRepository {
         entries
     }
 
-    /// 空でない行の数。ファイルが無ければ 0。
+    /// The number of non-empty lines. 0 if the file does not exist.
     pub fn line_count(&self) -> usize {
         match fs::read(&self.file_path) {
             Ok(bytes) => String::from_utf8_lossy(&bytes)
@@ -93,7 +98,8 @@ impl OperationLogRepository {
         }
     }
 
-    /// 末尾 `max_entries` 件だけを残して書き直す。既に収まっていれば何もしない。
+    /// Rewrites the file keeping only the last `max_entries` entries. Does nothing if it already
+    /// fits.
     pub fn compact(&self, max_entries: usize) -> std::io::Result<()> {
         let entries = self.load();
         if entries.len() <= max_entries {
@@ -130,20 +136,23 @@ enum Command {
     Snapshot {
         reply: mpsc::Sender<Vec<OperationLogEntry>>,
     },
-    /// 読み終えたら書き込みスレッドの上で `deliver` を呼ぶ（呼び出し元を待たせない）。
+    /// After reading, calls `deliver` on the writer thread (the caller is not made to wait).
     SnapshotWith { deliver: Deliver },
 }
 
-/// [`OperationLogWriter::snapshot_with`] に渡す受け取り口。
+/// The receiver passed to [`OperationLogWriter::snapshot_with`].
 pub type Deliver = Box<dyn FnOnce(Vec<OperationLogEntry>) + Send>;
 
-/// 書き込みスレッドへの窓口。UI からの入口は [`record_configured`](Self::record_configured) と
-/// [`snapshot_with`](Self::snapshot_with) の 2 つ（ほかに終了時の [`flush`](Self::flush)）。
+/// The entry point to the writer thread. The UI has two entry points,
+/// [`record_configured`](Self::record_configured) and [`snapshot_with`](Self::snapshot_with)
+/// (plus [`flush`](Self::flush) at exit).
 pub struct OperationLogWriter {
     tx: mpsc::Sender<Command>,
     repo: OperationLogRepository,
-    /// 保持件数（`AppConfig::operation_log_max_entries`）。窓ごとの状態に持たず、起動時と設定の
-    /// 反映時にここへ流し込む（並列実行・仮想ごみ箱の方針を `JobManager` へ流すのと同じ 2 か所）。
+    /// The retention count (`AppConfig::operation_log_max_entries`). It is not held in per-window
+    /// state; it is pushed in here at startup and when the settings are applied (the same two
+    /// places where the parallel-execution and Virtual Trash policies are pushed to
+    /// `JobManager`).
     max_entries: AtomicUsize,
 }
 
@@ -189,30 +198,33 @@ impl OperationLogWriter {
         Self {
             tx,
             repo,
-            // **流し込まれるまでは無効（0）。** 主窓の初期化（`main_window_initializer`）が設定の
-            // 値で必ず差し替える。既定値（1000）で始めると、主窓を作らずに完了処理を通すテスト
-            // （`tests/window_state_test.rs` など）が、テスト exe の隣の本物のログへ書き込む。
+            // **Disabled (0) until it is pushed in.** The main window's initialization
+            // (`main_window_initializer`) always replaces it with the configured value. If it
+            // started at the default (1000), tests that run completion handling without creating
+            // a main window (such as `tests/window_state_test.rs`) would write to the real log
+            // next to the test exe.
             max_entries: AtomicUsize::new(0),
         }
     }
 
-    /// 保持件数を差し替える。`0` で以後の記録を止める。
+    /// Replaces the retention count. `0` stops recording from then on.
     pub fn set_max_entries(&self, max_entries: usize) {
         self.max_entries.store(max_entries, Ordering::Relaxed);
     }
 
-    /// いまの保持件数（`0` は記録しない）。
+    /// The current retention count (`0` means nothing is recorded).
     pub fn max_entries(&self) -> usize {
         self.max_entries.load(Ordering::Relaxed)
     }
 
-    /// 設定された保持件数で 1 件を記録する。**呼ぶのは記録点の 1 か所だけ**
-    /// （`tests/operation_log_record_point_test.rs`）。件数を直に渡す口は外へ出さない。
+    /// Records one entry with the configured retention count. **It is called from exactly one
+    /// place, the recording point** (`tests/operation_log_record_point_test.rs`). No entry point
+    /// that takes the count directly is exposed.
     pub fn record_configured(&self, entry: OperationLogEntry) {
         self.record_with(entry, self.max_entries.load(Ordering::Relaxed));
     }
 
-    /// 1 件を記録する。`max_entries == 0` は無効で何もしない。
+    /// Records one entry. `max_entries == 0` means disabled and nothing is done.
     fn record_with(&self, entry: OperationLogEntry, max_entries: usize) {
         if max_entries == 0 {
             return;
@@ -226,11 +238,12 @@ impl OperationLogWriter {
         }
     }
 
-    /// 全件（古い順）を読み、**書き込みスレッドの上で** `deliver` へ渡す。呼び出し元は待たない。
+    /// Reads all entries (oldest first) and hands them to `deliver` **on the writer thread**.
+    /// The caller does not wait.
     ///
-    /// 待ち行列に積まれた記録を先に処理してから読むので、終わったばかりの操作も載る。スレッドが
-    /// 死んでいれば、読み出し専用の使い捨てスレッドで読む（呼び出し元を I/O で止めないことは
-    /// 変えない）。
+    /// Records queued earlier are processed before the read, so an operation that has just
+    /// finished is included. If the thread is dead, the read happens on a throwaway read-only
+    /// thread (the guarantee that the caller is not stopped by I/O is unchanged).
     pub fn snapshot_with(&self, deliver: Deliver) {
         if let Err(mpsc::SendError(Command::SnapshotWith { deliver })) =
             self.tx.send(Command::SnapshotWith { deliver })
@@ -242,9 +255,10 @@ impl OperationLogWriter {
         }
     }
 
-    /// 全件（古い順）。待ち行列を先に処理してから読み、**呼び出し元はその間待つ**——UI からは
-    /// 呼ばない（[`snapshot_with`](Self::snapshot_with) を使う）。終了時の書き切りとテストのため。
-    /// スレッドが死んでいれば呼び出し元のスレッドで直接読む。
+    /// All entries (oldest first). The queue is processed before the read, and **the caller
+    /// waits meanwhile** — so do not call it from the UI (use
+    /// [`snapshot_with`](Self::snapshot_with)). It exists for the write-out at exit and for
+    /// tests. If the thread is dead, it reads directly on the caller's thread.
     pub fn snapshot(&self) -> Vec<OperationLogEntry> {
         let (reply, rx) = mpsc::channel();
         if self.tx.send(Command::Snapshot { reply }).is_ok()
@@ -255,7 +269,7 @@ impl OperationLogWriter {
         self.repo.load()
     }
 
-    /// アプリ全体で 1 つの書き込み口。
+    /// The single writer for the whole app.
     pub fn global() -> &'static OperationLogWriter {
         static WRITER: OnceLock<OperationLogWriter> = OnceLock::new();
         WRITER.get_or_init(|| {
@@ -263,8 +277,9 @@ impl OperationLogWriter {
         })
     }
 
-    /// 待ち行列を書き切るまで待つ。アプリの終了時に 1 回呼ぶ——書き込みスレッドは切り離して
-    /// あり、プロセスの終了で待ち行列ごと消えるので、閉じる直前に終わった操作が残らない。
+    /// Waits until the queue has been written out. Called once at app exit — the writer thread
+    /// is detached and disappears with its queue when the process exits, so an operation that
+    /// finished just before closing would otherwise not be kept.
     pub fn flush(&self) {
         let _ = self.snapshot();
     }
@@ -290,7 +305,7 @@ mod tests {
     }
 
     fn temp_repo() -> (tempfile::TempDir, OperationLogRepository) {
-        let dir = tempfile::tempdir().expect("一時ディレクトリを作れるはず");
+        let dir = tempfile::tempdir().expect("a temporary directory should be creatable");
         let repo = OperationLogRepository::new(dir.path().join("operation_log.jsonl"));
         (dir, repo)
     }
@@ -322,8 +337,10 @@ mod tests {
         assert_eq!(loaded[1].operation, "op2");
     }
 
-    /// 前のプロセスが書きかけで落ちた（末尾に改行が無い）ファイルへ追記しても、**新しい 1 件は
-    /// 読める**。改行を補わないと書きかけの行と 1 行に連なり、新しい 1 件まで捨てられる。
+    /// Even when appending to a file the previous process left half-written (no trailing
+    /// newline), **the new entry is readable**. Without the supplied newline it would run
+    /// together with the half-written line on one line, and even the new entry would be
+    /// discarded.
     #[test]
     fn append_after_a_torn_line_keeps_the_new_entry() {
         let (_dir, repo) = temp_repo();
@@ -334,7 +351,8 @@ mod tests {
         assert_eq!(ops, vec!["op1", "op2"]);
     }
 
-    /// 呼び出し元を待たせずに読む口も、待ち行列に積まれた記録を先に書いてから読む。
+    /// The entry point that reads without making the caller wait also writes the records queued
+    /// earlier before it reads.
     #[test]
     fn snapshot_with_delivers_after_queued_records() {
         let (_dir, repo) = temp_repo();
@@ -346,7 +364,7 @@ mod tests {
         }));
         let entries = rx
             .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
-            .expect("読み終えた一覧が届くはず");
+            .expect("the list should arrive after reading");
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].operation, "op3");
     }

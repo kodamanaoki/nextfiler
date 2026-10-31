@@ -1,19 +1,22 @@
-//! ファイルタグ（#641 / #1317）の永続化。exe 隣の `tags.toml` を読み書きする。
+//! Persistence of file tags (#641 / #1317). Reads and writes `tags.toml` next to the exe.
 //!
-//! # なぜ `config.toml` と別ファイルなのか
+//! # Why a separate file from `config.toml`
 //!
-//! 設定は終了時に**全体を書き戻す**（#1289 / #1290）。付与表は使うほど行数が伸びるので、
-//! 同じファイルに同居させると、設定が 1 度既定へ落ちた保存でタグまで巻き添えで消える。
-//! 逆にタグ側が壊れても設定は無事でいてほしい。壊れ方の巻き添えを切るためにファイルを分ける。
+//! The settings are **written back as a whole** on exit (#1289 / #1290). The assignment table
+//! grows in rows the more it is used, so if it lived in the same file, a save in which the
+//! settings fell back to their defaults once would take the tags down with it as collateral.
+//! Conversely, we want the settings to stay intact even if the tag side is corrupted. The files
+//! are split to cut off that collateral damage.
 //!
-//! # 壊れていた原本の扱い
+//! # Handling of a corrupted original
 //!
-//! [`ConfigRepository`](super::config_repository::ConfigRepository) と同じ規約に揃える——
-//! 読めなかった原本は `tags.toml.invalid` へ**複製**して残し、退避できなかったときは
-//! 以降の保存を止める。空のタグ集合を書き戻して唯一残っている原本を消してしまうと、
-//! 手で付けたタグを取り戻す方法が無くなる。
+//! The convention is aligned with
+//! [`ConfigRepository`](super::config_repository::ConfigRepository) — an original that could
+//! not be read is **copied** to `tags.toml.invalid` and kept, and when it could not be set
+//! aside, later saves are stopped. If an empty tag set were written back and erased the only
+//! remaining original, there would be no way to recover the tags the user attached by hand.
 //!
-//! # ファイル形式
+//! # File format
 //!
 //! ```toml
 //! version = 1
@@ -21,7 +24,7 @@
 //!
 //! [[tags]]
 //! id = "t1"
-//! name = "作業中"
+//! name = "In progress"
 //! color = "red"
 //!
 //! [assignments]
@@ -34,12 +37,12 @@
 //! enabled = true
 //! ```
 //!
-//! `[[rules]]` は自動付与ルール（#1455）。`condition` は検索のトークン表記そのままで、
-//! 解釈は [`TagRule`](crate::application::tag_rule::TagRule) が持つ。
+//! `[[rules]]` holds the auto-assignment rules (#1455). `condition` is exactly the search token
+//! notation; interpreting it is up to [`TagRule`](crate::application::tag_rule::TagRule).
 //!
-//! `assignments` のキーは `VirtualPath::to_canonical_url()` の文字列。手で書き足した生パスも
-//! [`TagManager::load_state`](crate::application::tag_manager::TagManager::load_state) が
-//! 正規化して受け取る。
+//! The keys of `assignments` are the strings of `VirtualPath::to_canonical_url()`. Raw paths
+//! added by hand are also normalized and accepted by
+//! [`TagManager::load_state`](crate::application::tag_manager::TagManager::load_state).
 
 use crate::application::tag_manager::TagSnapshot;
 use crate::application::tag_rule::TagRule;
@@ -51,32 +54,37 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// `tags.toml` のスキーマ版。読み込み側は将来の移行のために記録するだけで、現状は 1 のみ。
+/// Schema version of `tags.toml`. The loading side only records it for future migrations; at
+/// present the only value is 1.
 const CURRENT_TAGS_VERSION: u32 = 1;
 
-/// 読み込みに失敗した理由。呼び出し側が「原本を退避すべきか」を判断するために返す。
+/// The reason a load failed. Returned so that the caller can decide whether the original should
+/// be set aside.
 ///
-/// **ファイルが無いのは失敗ではない**（初回起動の正常系）ので、この型にはならない。
+/// **A missing file is not a failure** (the normal case on first launch), so it is never this
+/// type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TagLoadFailure {
-    /// ファイルは在るが読めなかった（ACL・I/O エラー）。
+    /// The file exists but could not be read (ACL, I/O error).
     Read,
-    /// TOML として解釈できなかった。
+    /// It could not be parsed as TOML.
     Parse,
 }
 
-/// `tags.toml` の読み書き。
+/// Reads and writes `tags.toml`.
 pub struct TagRepository {
     file_path: PathBuf,
-    /// 読めなかった原本を退避できていない。真のあいだ [`save`](Self::save) は書き込みを拒否する。
+    /// The unreadable original could not be set aside. While true, [`save`](Self::save) refuses
+    /// to write.
     save_blocked: AtomicBool,
 }
 
 impl TagRepository {
-    /// 保存先のパスを指定して作る。
+    /// Creates a repository for the given save location.
     ///
-    /// `&str` ではなくパスを受けるのは [`ConfigRepository`](super::config_repository::ConfigRepository)
-    /// と同じ理由——非 UTF-8 のパスでも取りこぼさないため。
+    /// It takes a path rather than `&str` for the same reason as
+    /// [`ConfigRepository`](super::config_repository::ConfigRepository) — so that a non-UTF-8
+    /// path is not missed.
     pub fn new(file_path: impl AsRef<Path>) -> Self {
         Self {
             file_path: file_path.as_ref().to_path_buf(),
@@ -84,11 +92,13 @@ impl TagRepository {
         }
     }
 
-    /// 読み込む。失敗しても起動は妨げず、空のタグ集合で続行する（失敗内容は併せて返す）。
+    /// Loads the tags. Even on failure it does not block startup; it continues with an empty tag
+    /// set (the failure is returned alongside).
     ///
-    /// 失敗でないのは**ファイルが無いときだけ**。判定に `Path::exists()` を使わないのは
-    /// #1290 と同じ理由で、metadata の取得失敗まで「無い」に潰れ、退避されないまま
-    /// 上書きされるため。`ErrorKind::NotFound` だけを欠損として扱う。
+    /// The **only** non-failure is a missing file. `Path::exists()` is not used for the check,
+    /// for the same reason as #1290: a failure to get the metadata would collapse into "does not
+    /// exist" and the file would be overwritten without being set aside. Only
+    /// `ErrorKind::NotFound` is treated as missing.
     pub fn load(&self) -> (TagSnapshot, Option<TagLoadFailure>) {
         let content = match fs::read_to_string(&self.file_path) {
             Ok(content) => content,
@@ -109,18 +119,21 @@ impl TagRepository {
         }
     }
 
-    /// 書き込む。読めなかった原本を退避できていないあいだは拒否する。
+    /// Writes the tags. Refuses while the unreadable original has not been set aside.
     ///
-    /// # 原子的に置き換える
+    /// # Replace atomically
     ///
-    /// **既存ファイルを直接 truncate して書き直さない。** このファイルはタグ定義と全付与の
-    /// 唯一のコピーで、書き込みはタグを 1 つ付け外しするたびに全体を書き直す形で走る。途中で
-    /// 失敗（ディスク枯渇・プロセス終了・電源断）すると、残るのは空か途中まで書けた TOML に
-    /// なる——起動時の `.invalid` 退避も、その時点では壊れた内容しか救えない。
+    /// **Do not truncate the existing file and rewrite it in place.** This file is the only copy
+    /// of the tag definitions and all assignments, and every attach or detach of a tag rewrites
+    /// the whole file. If a write fails midway (disk exhaustion, process exit, power loss), what
+    /// remains is an empty or half-written TOML — and the `.invalid` set-aside at startup can
+    /// only save the already-broken content at that point.
     ///
-    /// そこで同じディレクトリの一時ファイルへ**書き切って `sync_all` まで済ませてから**
-    /// 置き換える。こうすると、どの時点で落ちても旧版か新版のどちらかが必ず残る。同一
-    /// ディレクトリに置くのは、別ボリュームだと置き換えがコピーになって原子性が崩れるため。
+    /// So we write to a temporary file in the same directory and replace the original **only
+    /// after the write is complete and `sync_all` has finished**. That way, whenever a failure
+    /// occurs, either the old version or the new one always remains. It goes in the same
+    /// directory because on another volume the replacement would become a copy and atomicity
+    /// would be lost.
     pub fn save(&self, snapshot: &TagSnapshot) -> Result<(), Box<dyn std::error::Error>> {
         if self.save_blocked.load(Ordering::Relaxed) {
             return Err(format!(
@@ -133,23 +146,25 @@ impl TagRepository {
         let dir = self.file_path.parent().unwrap_or_else(|| Path::new("."));
         let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
         tmp.write_all(content.as_bytes())?;
-        // メタデータだけ先に置き換わって中身が後追いになる事故を避けるため、置き換え前に
-        // ディスクまで送る。
+        // Push it all the way to disk before the replacement, to avoid the accident where only
+        // the metadata is replaced first and the content trails behind.
         tmp.as_file().sync_all()?;
-        // 宛先が既にあっても置き換わる（Windows では MOVEFILE_REPLACE_EXISTING）。失敗時は
-        // 一時ファイルごと戻ってくるので、原本には触れていない。
+        // It replaces the destination even if it already exists (MOVEFILE_REPLACE_EXISTING on
+        // Windows). On failure the temporary file comes back whole, so the original is untouched.
         tmp.persist(&self.file_path).map_err(|e| e.error)?;
         Ok(())
     }
 
-    /// 読めなかった `tags.toml` を `tags.toml.invalid` へ退避し、その保存先を返す。
+    /// Sets the unreadable `tags.toml` aside as `tags.toml.invalid` and returns where it went.
     ///
-    /// 引数は [`load`](Self::load) が返した失敗で、`None`（読めた／ファイルが無い）なら
-    /// 何もしない。判定を呼び出し側へ置くと、正常なファイルまで起動のたびに複製しかねない。
+    /// The argument is the failure returned by [`load`](Self::load); for `None` (read fine, or
+    /// the file is missing) nothing is done. If the decision were left to the caller, even a
+    /// healthy file might be copied at every startup.
     ///
-    /// `rename` ではなく `copy` なのは、退避に失敗しても原本をその場に残すため。
-    /// 退避できなかったときは以降の [`save`](Self::save) を止める——原本を残しても直後の
-    /// 保存が上書きすれば同じことで、「残す」という契約が守れない。
+    /// It is `copy` rather than `rename` so that the original stays in place even if setting it
+    /// aside fails. When it could not be set aside, later [`save`](Self::save) calls are
+    /// stopped — leaving the original in place does not help if the very next save overwrites
+    /// it, and the "keep it" contract would not hold.
     pub fn preserve_if_unreadable(&self, failure: Option<TagLoadFailure>) -> Option<PathBuf> {
         failure?;
         let mut name = self.file_path.clone().into_os_string();
@@ -175,20 +190,20 @@ impl TagRepository {
     }
 }
 
-// ─── ファイル表現（serde）────────────────────────────────────────────────────
+// ─── File representation (serde) ─────────────────────────────────────────────
 
-/// `tags.toml` 全体。`#[serde(default)]` は**コンテナ側**に付ける（#1289）。
-/// フィールド単位にすると、1 項目欠けただけでファイル全体が既定へ落ちる。
+/// The whole of `tags.toml`. `#[serde(default)]` goes on the **container** (#1289).
+/// At field level, a single missing item sends the whole file back to the defaults.
 #[derive(Serialize, Deserialize, Debug, Default)]
 #[serde(default)]
 struct TagFile {
     version: u32,
-    /// 次に採番する ID の番号。削除した番号を再利用しないために保存する。
+    /// The number of the next ID to assign. Saved so that deleted numbers are not reused.
     next_id: u32,
     tags: Vec<TagEntry>,
-    /// アイテムの正規 URL → 付与タグ ID。
+    /// The item's canonical URL → IDs of the assigned tags.
     assignments: HashMap<String, Vec<String>>,
-    /// 自動付与ルール（#1455）。定義順に評価する。
+    /// Auto-assignment rules (#1455). Evaluated in definition order.
     rules: Vec<RuleEntry>,
 }
 
@@ -196,27 +211,28 @@ struct TagFile {
 struct TagEntry {
     id: String,
     name: String,
-    /// 色の保存文字列（[`TagColor::as_str`]）。
+    /// The stored string of the color ([`TagColor::as_str`]).
     color: String,
 }
 
-/// 自動付与ルール 1 件（#1455）。
+/// One auto-assignment rule (#1455).
 ///
-/// 条件は**検索のトークン表記そのまま**（`*.bak type:txt`）で持つ。解釈済みの構造を
-/// 展開して書くと、`SearchQuery` に条件が 1 つ増えるたびにこのファイル形式も変わる——
-/// トークン表記は往復変換が保証されている（`to_omnibar_text` / `parse_omnibar_text`）ので、
-/// 1 つの文字列で足りる。人が `tags.toml` を開いたときに読めるのも同じ形である。
+/// The condition is held in **exactly the search token notation** (`*.bak type:txt`). If the
+/// interpreted structure were expanded and written out, this file format would change every
+/// time `SearchQuery` gained one more condition — the token notation is guaranteed to round-trip
+/// (`to_omnibar_text` / `parse_omnibar_text`), so a single string is enough. It is also the form
+/// a person can read when opening `tags.toml`.
 #[derive(Serialize, Deserialize, Debug, Default)]
 #[serde(default)]
 struct RuleEntry {
-    /// 配るタグの ID。
+    /// The ID of the tag to hand out.
     tag: String,
-    /// 条件のトークン表記。
+    /// The token notation of the condition.
     condition: String,
-    /// 場所の限定（正規 URL）。空なら場所で絞らない。
+    /// Restriction by location (canonical URL). If empty, the location does not narrow it.
     under: String,
-    /// 有効か。**未設定（`None`）は有効**——手で書き足したルールが黙って効かないほうが
-    /// 分かりにくい。
+    /// Whether it is enabled. **Unset (`None`) means enabled** — a hand-added rule that silently
+    /// has no effect is more confusing.
     enabled: Option<bool>,
 }
 
@@ -265,15 +281,16 @@ impl TagFile {
                 .map(|e| Tag {
                     id: TagId::new(e.id),
                     name: e.name,
-                    // 読めない色でもタグ自体は捨てない。捨てると、そのタグの付与が
-                    // `load_state` の「定義に無い ID」として道連れに消える——色の綴りを
-                    // 1 文字間違えただけで付与が失われるのは割に合わない。
+                    // Even with an unreadable color, the tag itself is not discarded. If it were,
+                    // that tag's assignments would be swept away with it as "IDs not in the
+                    // definitions" in `load_state` — losing assignments over a one-character
+                    // misspelling of a color is not worth it.
                     color: TagColor::parse(&e.color).unwrap_or_else(|| {
                         log::warn!("Unknown tag color {:?}, falling back to gray", e.color);
                         TagColor::Gray
                     }),
-                    // `tags.toml` には一時タグを書かない（`TagManager::snapshot` が除く）ので、
-                    // ここで読み込むものはすべて通常タグ。
+                    // Temporary tags are not written to `tags.toml` (`TagManager::snapshot`
+                    // excludes them), so everything loaded here is an ordinary tag.
                     temporary: false,
                 })
                 .collect(),
@@ -286,8 +303,9 @@ impl TagFile {
             rules: self
                 .rules
                 .into_iter()
-                // タグを指していないルールは何も配れないので捨てる。手編集で `tag` を
-                // 書き忘れた行が、条件だけ持ったまま残るのを防ぐ。
+                // A rule that points at no tag can hand out nothing, so it is discarded. This
+                // keeps a row where `tag` was forgotten in a hand edit from lingering with only
+                // a condition.
                 .filter(|r| !r.tag.trim().is_empty())
                 .map(|r| {
                     TagRule::new(
@@ -308,7 +326,7 @@ mod tests {
     use crate::application::tag_manager::TagManager;
 
     fn temp_repo() -> (tempfile::TempDir, TagRepository) {
-        let dir = tempfile::tempdir().expect("一時ディレクトリを作れるはず");
+        let dir = tempfile::tempdir().expect("a temporary directory should be creatable");
         let repo = TagRepository::new(dir.path().join("tags.toml"));
         (dir, repo)
     }
@@ -317,7 +335,8 @@ mod tests {
         let mgr = TagManager::new();
         let red = mgr.create("作業中", TagColor::Red).id;
         let blue = mgr.create("あとで読む", TagColor::Blue).id;
-        // 空白・非 ASCII・`.` を含むキー（TOML のキー引用が要る形）を意図して混ぜる。
+        // Deliberately mix in keys containing whitespace, non-ASCII and `.` (forms that need
+        // TOML key quoting).
         crate::domain::tag::TagStore::assign(&mgr, "file:///C:/work/報告%20書.txt", &red);
         crate::domain::tag::TagStore::assign(&mgr, "file:///C:/work/報告%20書.txt", &blue);
         crate::domain::tag::TagStore::assign(&mgr, "gdrive://abc123", &blue);
@@ -328,16 +347,17 @@ mod tests {
     fn saved_tags_round_trip() {
         let (_dir, repo) = temp_repo();
         let original = sample();
-        repo.save(&original).expect("保存できるはず");
+        repo.save(&original).expect("save should succeed");
 
         let (loaded, failure) = repo.load();
         assert_eq!(failure, None);
-        // `TagManager` を通さない生の読み出しで一致すること（正規化に助けられていない）。
+        // It matches in a raw read that does not go through `TagManager` (normalization is not
+        // helping).
         assert_eq!(loaded, original);
     }
 
-    /// 一時タグ（#1769）は `TagManager::snapshot` の時点で既に落ちているはずだが、実際に
-    /// save → load を往復させても復活しないことを固定する。
+    /// Temporary tags (#1769) should already be dropped at `TagManager::snapshot`, but this pins
+    /// that they do not come back even through an actual save → load round trip.
     #[test]
     fn temporary_tag_is_absent_after_save_and_load() {
         let (_dir, repo) = temp_repo();
@@ -345,7 +365,7 @@ mod tests {
         let temp = mgr
             .create_temporary(&["file:///C:/work/a.txt".to_string()])
             .unwrap();
-        repo.save(&mgr.snapshot()).expect("保存できるはず");
+        repo.save(&mgr.snapshot()).expect("save should succeed");
 
         let (loaded, failure) = repo.load();
         assert_eq!(failure, None);
@@ -358,8 +378,8 @@ mod tests {
         );
     }
 
-    /// ファイルが無いのは初回起動の正常系。失敗として扱うと、起動のたびに空の
-    /// `tags.toml.invalid` が作られる。
+    /// A missing file is the normal case on first launch. If it were treated as a failure, an
+    /// empty `tags.toml.invalid` would be created at every startup.
     #[test]
     fn a_missing_file_is_not_a_failure() {
         let (_dir, repo) = temp_repo();
@@ -369,12 +389,13 @@ mod tests {
         assert_eq!(repo.preserve_if_unreadable(failure), None);
     }
 
-    /// 壊れたファイルは退避してから空で続行する。退避しないと、次の保存で原本が消える。
+    /// A broken file is set aside and then startup continues empty. Without the set-aside, the
+    /// next save would erase the original.
     #[test]
     fn a_broken_file_is_preserved_before_it_is_overwritten() {
         let (dir, repo) = temp_repo();
         let path = dir.path().join("tags.toml");
-        fs::write(&path, "this is not toml [[[").expect("書けるはず");
+        fs::write(&path, "this is not toml [[[").expect("should be writable");
 
         let (loaded, failure) = repo.load();
         assert_eq!(loaded, TagSnapshot::default());
@@ -382,43 +403,45 @@ mod tests {
 
         let backup = repo
             .preserve_if_unreadable(failure)
-            .expect("退避できるはず");
+            .expect("it should be set aside");
         assert_eq!(backup, dir.path().join("tags.toml.invalid"));
         assert_eq!(
             fs::read_to_string(&backup).unwrap(),
             "this is not toml [[[",
-            "退避は複製なので中身がそのまま残る"
+            "the set-aside is a copy, so the content is kept as is"
         );
-        // 原本もその場に残る（rename ではなく copy）。
+        // The original also stays in place (copy, not rename).
         assert!(path.exists());
-        // 退避できたので保存は止まらない。
+        // It was set aside, so saving is not stopped.
         assert!(repo.save(&TagSnapshot::default()).is_ok());
     }
 
-    /// 退避できなかったら保存を止める。止めないと、空のタグ集合が唯一残っている原本を消す。
+    /// If it could not be set aside, saving is stopped. Otherwise an empty tag set would erase
+    /// the only remaining original.
     #[test]
     fn saving_is_blocked_when_the_broken_original_cannot_be_preserved() {
         let (dir, repo) = temp_repo();
-        fs::write(dir.path().join("tags.toml"), "not toml [[[").expect("書けるはず");
-        // 退避先をディレクトリにしておくと `fs::copy` が失敗する。
-        fs::create_dir(dir.path().join("tags.toml.invalid")).expect("作れるはず");
+        fs::write(dir.path().join("tags.toml"), "not toml [[[").expect("should be writable");
+        // Making the set-aside destination a directory makes `fs::copy` fail.
+        fs::create_dir(dir.path().join("tags.toml.invalid")).expect("should be creatable");
 
         let (_, failure) = repo.load();
         assert_eq!(repo.preserve_if_unreadable(failure), None);
 
         let err = repo
             .save(&TagSnapshot::default())
-            .expect_err("退避できていないので保存は拒否される");
+            .expect_err("it was not set aside, so the save is refused");
         assert!(err.to_string().contains("refusing to overwrite"));
-        // 原本は無傷。
+        // The original is intact.
         assert_eq!(
             fs::read_to_string(dir.path().join("tags.toml")).unwrap(),
             "not toml [[["
         );
     }
 
-    /// 未知の色はタグごと捨てずに灰色へ倒す。捨てると、色名を 1 文字間違えただけで
-    /// そのタグの付与が `load_state` の「定義に無い ID」として道連れに消える。
+    /// An unknown color falls to gray without discarding the tag. If the tag were discarded, a
+    /// one-character misspelling of the color name would sweep away that tag's assignments as
+    /// "IDs not in the definitions" in `load_state`.
     #[test]
     fn an_unknown_color_keeps_the_tag_and_its_assignments() {
         let (dir, repo) = temp_repo();
@@ -437,7 +460,7 @@ color = "chartreuse"
 "file:///C:/a.txt" = ["t1"]
 "#,
         )
-        .expect("書けるはず");
+        .expect("should be writable");
 
         let (loaded, failure) = repo.load();
         assert_eq!(failure, None);
@@ -452,9 +475,10 @@ color = "chartreuse"
         );
     }
 
-    /// 書かれていないセクション・キーは既定で埋まる（`#[serde(default)]` はコンテナ側, #1289）。
-    /// フィールド単位に付けていると、`next_id` を書いていない古いファイルでファイル全体が
-    /// 既定へ落ち、**タグが丸ごと消える**。
+    /// Sections and keys that are not written are filled with defaults (`#[serde(default)]` is on
+    /// the container, #1289). If it were put at field level, an old file that does not write
+    /// `next_id` would send the whole file back to the defaults and **the tags would vanish
+    /// entirely**.
     #[test]
     fn a_partial_file_keeps_what_it_does_have() {
         let (dir, repo) = temp_repo();
@@ -467,42 +491,45 @@ name = "作業中"
 color = "red"
 "#,
         )
-        .expect("書けるはず");
+        .expect("should be writable");
 
         let (loaded, failure) = repo.load();
         assert_eq!(failure, None);
-        assert_eq!(loaded.tags.len(), 1, "書いてあるタグは残る");
-        assert_eq!(loaded.next_id, 0, "未設定は 0 で、load_state が繰り上げる");
+        assert_eq!(loaded.tags.len(), 1, "the tag that is written is kept");
+        assert_eq!(loaded.next_id, 0, "unset is 0, and load_state bumps it up");
         assert!(loaded.assignments.is_empty());
     }
 
-    /// 既存ファイルの上へ**繰り返し**保存できること。
+    /// Saving **repeatedly** over an existing file works.
     ///
-    /// 置き換えは一時ファイル → rename で行う。Windows の `rename` は宛先が存在すると失敗する
-    /// ので、置き換えを許す API を使えていないと **2 回目の保存だけが落ちる**（初回しか走らない
-    /// テストではすり抜ける）。付け外しのたびに保存する経路なので、2 回目が本番の常態。
+    /// The replacement goes through a temporary file and a rename. Windows `rename` fails when
+    /// the destination exists, so if an API that allows replacement is not used, **only the
+    /// second save fails** (a test that runs only the first save slips through). This is the
+    /// path that saves on every attach or detach, so the second save is the norm in production.
     #[test]
     fn saving_over_an_existing_file_replaces_it() {
         let (dir, repo) = temp_repo();
         let path = dir.path().join("tags.toml");
 
-        repo.save(&TagSnapshot::default()).expect("1 回目");
+        repo.save(&TagSnapshot::default()).expect("first save");
         let first = fs::read_to_string(&path).unwrap();
 
         let second_snapshot = sample();
-        repo.save(&second_snapshot).expect("2 回目も置き換えられる");
+        repo.save(&second_snapshot)
+            .expect("the second save can also replace it");
         let second = fs::read_to_string(&path).unwrap();
 
         assert_ne!(first, second);
         assert_eq!(repo.load().0, second_snapshot);
     }
 
-    /// 保存後にディレクトリへ一時ファイルが残らない（付け外しのたびにゴミが増えない）。
+    /// No temporary file is left in the directory after saving (garbage does not accumulate at
+    /// every attach or detach).
     #[test]
     fn saving_leaves_no_temporary_files_behind() {
         let (dir, repo) = temp_repo();
         for _ in 0..3 {
-            repo.save(&sample()).expect("保存できるはず");
+            repo.save(&sample()).expect("save should succeed");
         }
         let names: Vec<String> = fs::read_dir(dir.path())
             .unwrap()
@@ -511,11 +538,11 @@ color = "red"
         assert_eq!(names, vec!["tags.toml".to_string()], "{names:?}");
     }
 
-    /// 保存したファイルにスキーマ版が入る（将来の移行の手掛かり）。
+    /// The saved file records the schema version (a clue for future migrations).
     #[test]
     fn the_saved_file_records_the_schema_version() {
         let (dir, repo) = temp_repo();
-        repo.save(&sample()).expect("保存できるはず");
+        repo.save(&sample()).expect("save should succeed");
         let text = fs::read_to_string(dir.path().join("tags.toml")).unwrap();
         assert!(
             text.contains(&format!("version = {CURRENT_TAGS_VERSION}")),
@@ -523,10 +550,10 @@ color = "red"
         );
     }
 
-    // ---- 自動付与ルール（#1455）----
+    // ---- Auto-assignment rules (#1455) ----
 
-    /// ルールは条件・場所・有効の 3 つとも往復する。どれか 1 つ落ちると、開いて保存した
-    /// だけでルールの意味が変わる。
+    /// A rule round-trips all three of condition, location and enabled. If any one is lost, just
+    /// opening and saving changes the meaning of the rule.
     #[test]
     fn rules_round_trip() {
         let (_dir, repo) = temp_repo();
@@ -537,15 +564,15 @@ color = "red"
             TagRule::new(red.clone(), "*.bak type:txt", r"C:\work", true),
             TagRule::new(blue.clone(), "after:2026-01-01", "", false),
         ];
-        repo.save(&snapshot).expect("保存できるはず");
+        repo.save(&snapshot).expect("save should succeed");
 
         let (loaded, failure) = repo.load();
         assert_eq!(failure, None);
         assert_eq!(loaded.rules, snapshot.rules);
     }
 
-    /// 手で書き足したルールに `enabled` が無ければ**有効**として読む。無効側へ倒すと、
-    /// 書いたのに何も起きないルールが黙って残る。
+    /// A hand-added rule without `enabled` is read as **enabled**. If it fell to the disabled
+    /// side, a rule that was written but does nothing would silently remain.
     #[test]
     fn a_hand_written_rule_without_enabled_is_active() {
         let (dir, repo) = temp_repo();
@@ -568,7 +595,7 @@ condition = \"*.bak\"
 ",
             ),
         )
-        .expect("書けるはず");
+        .expect("should be writable");
 
         let (loaded, failure) = repo.load();
         assert_eq!(failure, None);
@@ -577,7 +604,8 @@ condition = \"*.bak\"
         assert_eq!(loaded.rules[0].under, None);
     }
 
-    /// タグを指していない行は捨てる。残すと、配る先の無いルールが一覧に並ぶ。
+    /// A row that points at no tag is discarded. If kept, a rule with nothing to hand out would
+    /// be listed.
     #[test]
     fn a_rule_without_a_tag_is_discarded() {
         let (dir, repo) = temp_repo();
@@ -599,17 +627,17 @@ condition = \"*.bak\"
 ",
             ),
         )
-        .expect("書けるはず");
+        .expect("should be writable");
 
         assert!(repo.load().0.rules.is_empty());
     }
 
-    /// ルールを持たない既存の `tags.toml`（#1455 より前に書かれたもの）もそのまま読める。
+    /// An existing `tags.toml` without rules (written before #1455) still loads as is.
     #[test]
     fn a_file_without_a_rules_table_still_loads() {
         let (_dir, repo) = temp_repo();
         let snapshot = sample();
-        repo.save(&snapshot).expect("保存できるはず");
+        repo.save(&snapshot).expect("save should succeed");
 
         let (loaded, failure) = repo.load();
         assert_eq!(failure, None);
