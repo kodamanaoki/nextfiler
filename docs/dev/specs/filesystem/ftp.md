@@ -67,8 +67,11 @@ ftps://<user>@<host>:<port>/<path on the server>    explicit TLS
 
 `VirtualPath::Ftp { host, port, user, path, secure }` (see
 [Virtual paths](../../architecture/virtual_path.md)). Both schemes default to port 21. `user@` and
-the path are optional; the path is percent-decoded per segment. An `@` inside the user name and the
-bracketed IPv6 form are not supported by the parser. The provider receives the server path as
+the path are optional; the path is percent-decoded per segment. The last `@` before the path ends
+the user name, so a user name that is an e-mail address works
+(`ftps://alice@example.org@ftp.example.net/pub` is user `alice@example.org` on
+`ftp.example.net`). The bracketed IPv6 form is not supported by the parser. The provider receives
+the server path as
 `VirtualPath::fs_boundary_path()` and only normalizes `\` to `/` (`to_remote_path`); passing the
 canonical URL there instead is a caller bug, caught by `debug_assert_server_path` in debug builds.
 
