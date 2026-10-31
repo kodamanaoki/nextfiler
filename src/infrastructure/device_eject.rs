@@ -1,10 +1,11 @@
-//! リムーバブルドライブの安全な取り外し（#1495）。
+//! Safe removal of removable drives (#1495).
 //!
-//! ドライブ文字 → 物理ディスクのデバイスノード → 「取り外し可能」な祖先ノードを求め、
-//! `CM_Request_Device_EjectW` で取り外しを要求する（エクスプローラーの「取り出し」と同じ経路）。
+//! It finds the drive letter → the device node of the physical disk → an ancestor node that is
+//! "removable", and requests removal with `CM_Request_Device_EjectW` (the same route as Explorer's
+//! "Eject").
 //!
-//! **どの公開関数もブロックしうる I/O をする（ボリュームのオープン、デバイス列挙、
-//! 取り外し要求そのもの）。UI スレッドから呼ばないこと（背景スレッド専用）。**
+//! **Every public function does I/O that can block (opening the volume, enumerating devices, the
+//! removal request itself). Do not call them from the UI thread (background threads only).**
 
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
@@ -34,26 +35,27 @@ use windows::core::{GUID, Owned, PCWSTR};
 
 use super::drives_root_filesystem::with_fail_critical_errors;
 
-/// 利用者へ出す失敗理由の分類。
+/// The classification of failure reasons shown to the user.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EjectFailure {
-    /// どこかのプロセス・サービス・ドライバーがデバイスを使用中。
+    /// Some process, service or driver is using the device.
     InUse,
-    /// 取り外し可能なデバイスではない（内蔵ディスク、ネットワーク、複数ディスクにまたがる等）。
+    /// Not a removable device (an internal disk, a network drive, a volume spanning multiple
+    /// disks, etc.).
     NotRemovable,
-    /// OS またはドライバーが取り外しを拒否した（権限・電源・要求不可）。
+    /// The OS or the driver refused the removal (permission, power, request not allowed).
     Rejected,
-    /// 上のどれにも分類できない。
+    /// Cannot be classified as any of the above.
     Other,
 }
 
-/// 取り外しの失敗。
+/// A failure of removal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EjectError {
     pub failure: EjectFailure,
-    /// 拒否したデバイス / アプリ / サービスの名前（OS が返した場合のみ）。
+    /// The name of the device / app / service that refused (only when the OS returned one).
     pub veto_name: Option<String>,
-    /// 診断用（CONFIGRET 値や Win32 エラー）。利用者には出さない。
+    /// For diagnosis (a CONFIGRET value or a Win32 error). Not shown to the user.
     pub detail: String,
 }
 
@@ -67,17 +69,19 @@ impl EjectError {
     }
 }
 
-/// `PNP_VETO_TYPE` の値を利用者向けの理由へ分類する（純粋関数）。
+/// Classifies a `PNP_VETO_TYPE` value into a reason for the user (a pure function).
 ///
-/// - 使用中系 → [`EjectFailure::InUse`]: `OutstandingOpen`（開かれたハンドルが残っている）、
-///   `WindowsApp` / `WindowsService`（アプリ・サービスが拒否）、`PendingClose`（クローズ待ち）、
-///   `Device` / `Driver`（別デバイス・ドライバーが依存）、`LegacyDevice` / `LegacyDriver`
-///   （従来型デバイス・ドライバーが依存）。いずれも使用側を閉じれば再試行で通りうる。
-/// - 要求そのものが通らない系 → [`EjectFailure::Rejected`]: `IllegalDeviceRequest`、
-///   `InsufficientPower`、`NonDisableable`、`InsufficientRights`。
-/// - `Unknown`・`AlreadyRemoved`・範囲外の値 → [`EjectFailure::Other`]
-///   （`AlreadyRemoved` は既に抜かれており、失敗として見せる意味が無い）。
-#[allow(non_upper_case_globals)] // windows crate の定数名（PNP_Veto*）をそのまま pattern に使う
+/// - The in-use family → [`EjectFailure::InUse`]: `OutstandingOpen` (an open handle remains),
+///   `WindowsApp` / `WindowsService` (an app or service refused), `PendingClose` (waiting for
+///   close), `Device` / `Driver` (another device or driver depends on it), `LegacyDevice` /
+///   `LegacyDriver` (a legacy device or driver depends on it). In every case a retry can succeed
+///   once the using side is closed.
+/// - The family where the request itself does not go through → [`EjectFailure::Rejected`]:
+///   `IllegalDeviceRequest`, `InsufficientPower`, `NonDisableable`, `InsufficientRights`.
+/// - `Unknown`, `AlreadyRemoved` and out-of-range values → [`EjectFailure::Other`]
+///   (`AlreadyRemoved` means it has already been unplugged, and there is no point showing it as a
+///   failure).
+#[allow(non_upper_case_globals)] // windows crate constant names (PNP_Veto*) used as patterns
 pub fn veto_reason(veto_type: i32) -> EjectFailure {
     match PNP_VETO_TYPE(veto_type) {
         PNP_VetoOutstandingOpen
@@ -97,12 +101,13 @@ pub fn veto_reason(veto_type: i32) -> EjectFailure {
     }
 }
 
-/// 拒否元の名前のうち、利用者へ見せる意味があるものだけを返す（純粋関数）。
+/// Returns only those refuser names that are meaningful to show to the user (a pure function).
 ///
-/// 名前がアプリ・サービスを指すのは `WindowsApp` / `WindowsService` のときだけ。開いた
-/// ハンドルが残っている（`OutstandingOpen`）ときの名前はボリュームのデバイスインスタンス
-/// パス（実測: `STORAGE\Volume\_??_USBSTOR#Disk&Ven_…`）で、トーストに出しても読めない。
-#[allow(non_upper_case_globals)] // windows crate の定数名（PNP_Veto*）をそのまま pattern に使う
+/// The name points to an app or service only for `WindowsApp` / `WindowsService`. When an open
+/// handle remains (`OutstandingOpen`), the name is the device instance path of the volume
+/// (measured: `STORAGE\Volume\_??_USBSTOR#Disk&Ven_…`), which is unreadable even if put in a
+/// toast.
+#[allow(non_upper_case_globals)] // windows crate constant names (PNP_Veto*) used as patterns
 pub fn user_facing_veto_name(veto_type: i32, name: &str) -> Option<String> {
     match PNP_VETO_TYPE(veto_type) {
         PNP_VetoWindowsApp | PNP_VetoWindowsService if !name.is_empty() => Some(name.to_string()),
@@ -110,8 +115,8 @@ pub fn user_facing_veto_name(veto_type: i32, name: &str) -> Option<String> {
     }
 }
 
-/// `E:\` / `E:` 形式のドライブルートからドライブ文字（大文字）を取り出す。
-/// サブフォルダー付き、UNC、`\\?\` 系、相対パスは `None`（I/O はしない）。
+/// Extracts the drive letter (uppercase) from a drive root of the form `E:\` / `E:`.
+/// A path with subfolders, UNC, the `\\?\` family and relative paths give `None` (no I/O is done).
 pub fn drive_letter_of(path: &Path) -> Option<char> {
     let mut comps = path.components();
     let letter = match comps.next()? {
@@ -132,9 +137,10 @@ pub fn drive_letter_of(path: &Path) -> Option<char> {
 }
 
 fn open_device(path_wide: &[u16]) -> Option<Owned<HANDLE>> {
-    // SAFETY: `path_wide` は NUL 終端済みで、呼び出し中は生存する。アクセス権 0 なので
-    // メディアの読み書きはせず、返ったハンドルは所有権ごと `Owned` へ預けて閉じさせる
-    // （自前の RAII 包みは書かない、guide 1.10）。
+    // SAFETY: `path_wide` is NUL-terminated and stays alive during the call. The access right is 0,
+    // so the media is neither read nor written, and the returned handle is entrusted to `Owned`
+    // together with its ownership and closed by it (no RAII wrapper of our own is written,
+    // guide 1.10).
     unsafe {
         CreateFileW(
             PCWSTR(path_wide.as_ptr()),
@@ -153,8 +159,8 @@ fn open_device(path_wide: &[u16]) -> Option<Owned<HANDLE>> {
 fn device_number_of(handle: &Owned<HANDLE>) -> Option<STORAGE_DEVICE_NUMBER> {
     let mut number = STORAGE_DEVICE_NUMBER::default();
     let mut returned = 0u32;
-    // SAFETY: 出力バッファは `number`（`#[repr(C)]`）で、サイズも同じ型から取る。
-    // 同期呼び出し（OVERLAPPED 無し）なので戻り後にバッファは参照されない。
+    // SAFETY: the output buffer is `number` (`#[repr(C)]`), and the size is taken from the same
+    // type. It is a synchronous call (no OVERLAPPED), so the buffer is not referenced after return.
     unsafe {
         DeviceIoControl(
             **handle,
@@ -175,11 +181,12 @@ fn wide_nul(s: &OsStr) -> Vec<u16> {
     s.encode_wide().chain(std::iter::once(0)).collect()
 }
 
-/// `class_guid` のデバイスインターフェースを列挙し、`target` と同じ
-/// （DeviceType, DeviceNumber）を持つものの DEVINST を返す。
+/// Enumerates the device interfaces of `class_guid` and returns the DEVINST of the one that has
+/// the same (DeviceType, DeviceNumber) as `target`.
 fn find_devinst(class_guid: &GUID, target: &STORAGE_DEVICE_NUMBER) -> Option<u32> {
-    // SAFETY: `class_guid` は呼び出し中生存する。返ったセットは所有権ごと `Owned` へ預け、
-    // `HDEVINFO` の `Free`（`SetupDiDestroyDeviceInfoList`）で一度だけ破棄させる。
+    // SAFETY: `class_guid` stays alive during the call. The returned set is entrusted to `Owned`
+    // together with its ownership, and is destroyed exactly once by the `Free` of `HDEVINFO`
+    // (`SetupDiDestroyDeviceInfoList`).
     let set = unsafe {
         SetupDiGetClassDevsW(
             Some(class_guid),
@@ -197,7 +204,8 @@ fn find_devinst(class_guid: &GUID, target: &STORAGE_DEVICE_NUMBER) -> Option<u32
             cbSize: size_of::<SP_DEVICE_INTERFACE_DATA>() as u32,
             ..Default::default()
         };
-        // SAFETY: `iface` は cbSize を設定済みの出力構造体。列挙し尽くすと Err で抜ける。
+        // SAFETY: `iface` is an output structure with cbSize already set. When the enumeration is
+        // exhausted, it exits with Err.
         if unsafe { SetupDiEnumDeviceInterfaces(*set, None, class_guid, index, &mut iface) }
             .is_err()
         {
@@ -205,9 +213,9 @@ fn find_devinst(class_guid: &GUID, target: &STORAGE_DEVICE_NUMBER) -> Option<u32
         }
         index += 1;
 
-        // 1 回目は必要サイズ取得（ERROR_INSUFFICIENT_BUFFER で失敗するのが正常）。
+        // The first call gets the needed size (failing with ERROR_INSUFFICIENT_BUFFER is normal).
         let mut required = 0u32;
-        // SAFETY: 詳細バッファ無し・サイズ 0 でサイズだけ問い合わせる。
+        // SAFETY: with no detail buffer and size 0, only the size is queried.
         let _ = unsafe {
             SetupDiGetDeviceInterfaceDetailW(*set, &iface, None, 0, Some(&mut required), None)
         };
@@ -215,16 +223,16 @@ fn find_devinst(class_guid: &GUID, target: &STORAGE_DEVICE_NUMBER) -> Option<u32
         if (required as usize) < header {
             continue;
         }
-        // 構造体の整列（4 バイト）を満たすため u32 のバッファで確保する。
+        // To satisfy the structure's alignment (4 bytes), the buffer is allocated as u32.
         let mut buf = vec![0u32; (required as usize).div_ceil(4)];
         let detail = buf.as_mut_ptr() as *mut SP_DEVICE_INTERFACE_DETAIL_DATA_W;
         let mut devinfo = SP_DEVINFO_DATA {
             cbSize: size_of::<SP_DEVINFO_DATA>() as u32,
             ..Default::default()
         };
-        // SAFETY: `detail` は `required` バイト以上の整列済みバッファを指し、cbSize には
-        // 構造体ヘッダーのサイズ（API の規約）を設定する。DevicePath は NUL 終端で
-        // バッファ内に収まる。
+        // SAFETY: `detail` points to an aligned buffer of at least `required` bytes, and cbSize is
+        // set to the size of the structure header (the API's convention). DevicePath is
+        // NUL-terminated and fits inside the buffer.
         let got = unsafe {
             (*detail).cbSize = header as u32;
             SetupDiGetDeviceInterfaceDetailW(
@@ -239,8 +247,9 @@ fn find_devinst(class_guid: &GUID, target: &STORAGE_DEVICE_NUMBER) -> Option<u32
         if got.is_err() {
             continue;
         }
-        // SAFETY: 上の呼び出しが DevicePath に NUL 終端文字列を書いた。`addr_of!` で
-        // 1 要素配列の範囲外参照にならないよう先頭ポインタだけ取る。
+        // SAFETY: the call above wrote a NUL-terminated string into DevicePath. Only the head
+        // pointer is taken with `addr_of!`, so as not to make an out-of-range reference into a
+        // one-element array.
         let path_ptr = unsafe { core::ptr::addr_of!((*detail).DevicePath) } as *const u16;
         let Some(handle) = open_device_ptr(path_ptr) else {
             continue;
@@ -255,9 +264,9 @@ fn find_devinst(class_guid: &GUID, target: &STORAGE_DEVICE_NUMBER) -> Option<u32
 }
 
 fn open_device_ptr(path: *const u16) -> Option<Owned<HANDLE>> {
-    // SAFETY: 呼び出し元が NUL 終端の有効な UTF-16 文字列を渡す。
+    // SAFETY: the caller passes a valid NUL-terminated UTF-16 string.
     let len = unsafe { (0..).take_while(|&i| *path.add(i) != 0).count() };
-    // SAFETY: 直前に長さを数えた範囲（終端 NUL を含む）。
+    // SAFETY: the range whose length was just counted (the terminating NUL included).
     let slice = unsafe { core::slice::from_raw_parts(path, len + 1) };
     open_device(slice)
 }
@@ -265,7 +274,7 @@ fn open_device_ptr(path: *const u16) -> Option<Owned<HANDLE>> {
 fn is_removable_node(devinst: u32) -> bool {
     let mut caps = 0u32;
     let mut len = size_of::<u32>() as u32;
-    // SAFETY: `caps` は u32 一つ分の出力バッファで、`len` にそのサイズを渡している。
+    // SAFETY: `caps` is an output buffer for one u32, and its size is passed in `len`.
     let cr = unsafe {
         CM_Get_DevNode_Registry_PropertyW(
             devinst,
@@ -320,10 +329,10 @@ fn resolve_inner(drive_root: &Path) -> Result<u32, EjectError> {
         )
     })?;
 
-    // 見るのはディスク（光学）ノード自身とその直接の親まで。USB メモリ・UASP・カードリーダーの
-    // 「取り外し可能」はこの範囲に立つ。さらに上（PCIe ブリッジ・Thunderbolt ドック・
-    // ホットプラグ対応コントローラー）まで辿ると、内蔵ディスクがバスごと取り外し可能と判定され、
-    // 配下の無関係なデバイスまでまとめて外してしまう。
+    // Only the disk (optical) node itself and its direct parent are looked at. The "removable" flag
+    // of USB sticks, UASP and card readers stands in this range. Going further up (a PCIe bridge, a
+    // Thunderbolt dock, a hot-plug-capable controller) would judge an internal disk removable
+    // along with its whole bus, and remove unrelated devices under it all at once.
     for depth in 0..=MAX_ANCESTOR_DEPTH {
         if is_removable_node(node) {
             return Ok(node);
@@ -332,7 +341,7 @@ fn resolve_inner(drive_root: &Path) -> Result<u32, EjectError> {
             break;
         }
         let mut parent = 0u32;
-        // SAFETY: `parent` は DEVINST 一つ分の出力先。
+        // SAFETY: `parent` is an output destination for one DEVINST.
         let cr = unsafe { CM_Get_Parent(&mut parent, node, 0) };
         if cr != CR_SUCCESS {
             break;
@@ -345,56 +354,62 @@ fn resolve_inner(drive_root: &Path) -> Result<u32, EjectError> {
     ))
 }
 
-/// 「取り外し可能」を探すのはディスクノードから何段上までか（0 = ディスク自身のみ）。
+/// How many levels up from the disk node to look for "removable" (0 = the disk itself only).
 const MAX_ANCESTOR_DEPTH: u32 = 1;
 
-/// `GetDriveTypeW` の値（windows crate では `Win32_System_WindowsProgramming` feature の下にあり、
-/// 3 定数のために feature を足さない。`network_path.rs` の `DRIVE_REMOTE` と同じ扱い）。
+/// The values of `GetDriveTypeW` (in the windows crate they sit under the
+/// `Win32_System_WindowsProgramming` feature, and the feature is not added for three constants.
+/// Handled the same as `DRIVE_REMOTE` in `network_path.rs`).
 const DRIVE_REMOVABLE: u32 = 2;
 const DRIVE_FIXED: u32 = 3;
 const DRIVE_CDROM: u32 = 5;
 
-/// 取り外しの対象になりうる種類のドライブか（`GetDriveTypeW`）。
+/// Whether it is a kind of drive that can be a target of removal (`GetDriveTypeW`).
 ///
-/// ネットワーク（割り当てドライブ）・RAM ディスク・不明は対象外。ここで先に落とさないと、
-/// 割り当てドライブに対して `\\.\X:` を開きに行き、NAS の応答待ちで判定スレッドが止まる。
+/// Network (assigned drives), RAM disks and unknown are out of scope. If they are not dropped here
+/// first, `\\.\X:` is opened for an assigned drive, and the decision thread stalls waiting for the
+/// NAS to respond.
 fn is_local_device_drive(letter: char) -> bool {
     let root = wide_nul(OsStr::new(&format!("{letter}:\\")));
-    // SAFETY: `root` は NUL 終端済みで呼び出し中生存する。
+    // SAFETY: `root` is NUL-terminated and stays alive during the call.
     let kind = unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) };
     matches!(kind, DRIVE_REMOVABLE | DRIVE_FIXED | DRIVE_CDROM)
 }
 
-/// ドライブルート（`E:\`）から、取り外し要求の対象となる DEVINST を求める。
+/// Finds, from a drive root (`E:\`), the DEVINST that is the target of the removal request.
 ///
-/// 内蔵ディスクや複数ディスクにまたがるボリュームは `NotRemovable`。
-/// **ブロックしうる I/O。UI スレッドから呼ばない（背景スレッド専用）。**
+/// An internal disk or a volume spanning multiple disks is `NotRemovable`.
+/// **I/O that can block. Do not call it from the UI thread (background threads only).**
 pub fn resolve_eject_target(drive_root: &Path) -> Result<u32, EjectError> {
     with_fail_critical_errors(|| resolve_inner(drive_root))
 }
 
-/// 取り外せるドライブか。`resolve_eject_target` が成功するか。
+/// Whether the drive can be removed, i.e. whether `resolve_eject_target` succeeds.
 ///
-/// **ブロックしうる I/O。UI スレッドから呼ばない（背景スレッド専用）。**
+/// **I/O that can block. Do not call it from the UI thread (background threads only).**
 pub fn is_ejectable(drive_root: &Path) -> bool {
     resolve_eject_target(drive_root).is_ok()
 }
 
-/// ドライブの取り外しを要求する。使用中などで拒否されたら理由つきで `Err`。
+/// Requests removal of the drive. If refused, for example because it is in use, `Err` with the
+/// reason.
 ///
-/// **同期でブロックする（ドライバーの応答待ち）。UI スレッドから呼ばない（背景スレッド専用）。**
+/// **Blocks synchronously (waiting for the driver's response). Do not call it from the UI thread
+/// (background threads only).**
 pub fn request_eject(drive_root: &Path) -> Result<(), EjectError> {
     with_fail_critical_errors(|| {
         let devinst = resolve_inner(drive_root)?;
         let mut veto_type = PNP_VetoTypeUnknown;
         let mut name_buf = [0u16; 260];
-        // SAFETY: `veto_type` と `name_buf` は呼び出し中生存し、バッファ長はスライスから
-        // 渡される。
+        // SAFETY: `veto_type` and `name_buf` stay alive during the call, and the buffer length is
+        // passed from the slice.
         let cr = unsafe {
             CM_Request_Device_EjectW(devinst, Some(&mut veto_type), Some(&mut name_buf), 0)
         };
-        // 拒否は `CR_REMOVE_VETOED` の戻り値でも返る。戻り値だけで失敗を決めると拒否の種類と
-        // 相手の名前を捨て、使用中の再試行も効かなくなるので、拒否情報を先に見る。
+        // A refusal is also returned as the return value `CR_REMOVE_VETOED`. Deciding the failure
+        // from the return value alone would throw away the kind of refusal and the name of the
+        // other party, and the retry for in-use would stop working, so the refusal information is
+        // looked at first.
         if veto_type == PNP_VetoTypeUnknown {
             if cr == CR_SUCCESS {
                 return Ok(());
@@ -452,20 +467,21 @@ mod tests {
             (PNP_VetoInsufficientRights, EjectFailure::Rejected),
             (PNP_VetoAlreadyRemoved, EjectFailure::Other),
         ];
-        // 0..=13 を欠け無く網羅していること（表の取りこぼしを検出する）。
+        // Covers 0..=13 without a gap (detects a miss in the table).
         let mut seen: Vec<i32> = table.iter().map(|(v, _)| v.0).collect();
         seen.sort_unstable();
         assert_eq!(seen, (0..=13).collect::<Vec<_>>());
         for (v, expected) in table {
             assert_eq!(veto_reason(v.0), expected, "veto type {}", v.0);
         }
-        // 範囲外の値でも panic せず Other。
+        // Even an out-of-range value gives Other without a panic.
         assert_eq!(veto_reason(-1), EjectFailure::Other);
         assert_eq!(veto_reason(999), EjectFailure::Other);
     }
 
-    /// 拒否元の名前は、アプリ・サービスを指すときだけ利用者へ見せる。開いたハンドルによる
-    /// 拒否の名前はボリュームのデバイスパスで、トーストに出しても読めない（実機で観測）。
+    /// The refuser's name is shown to the user only when it points to an app or service. The name
+    /// of a refusal caused by an open handle is the device path of the volume, which is unreadable
+    /// even if put in a toast (observed on a real machine).
     #[test]
     fn veto_name_is_shown_only_for_apps_and_services() {
         assert_eq!(

@@ -1,20 +1,23 @@
-//! WPD（MTP/PTP）プロバイダー（#1401）。接続型 FS 基盤（#890）の [`ConnectionProvider`] を
-//! WPD COM API で実装する。
+//! The WPD (MTP/PTP) provider (#1401). It implements the [`ConnectionProvider`] of the connection
+//! file system foundation (#890) with the WPD COM API.
 //!
-//! 1 プロバイダー＝1 デバイス。セッションは `IPortableDevice` を開いたもの（[`WpdSession`]）で、
-//! 資格情報は使わない。デバイス内のパスはオブジェクト ID へ [`ObjectIdCache`] で引く
-//! （ID の引き方と古い ID の扱いは [`super::object_tree`]）。
+//! One provider = one device. A session is an opened `IPortableDevice` ([`WpdSession`]), and no
+//! credentials are used. A path inside the device is looked up to an object ID with
+//! [`ObjectIdCache`] (how IDs are looked up and how stale IDs are handled are in
+//! [`super::object_tree`]).
 //!
-//! # ネイティブ転送を opt-in しない理由
+//! # Why native transfer is not opted into
 //!
-//! WPD の `Copy` / `Move`（`IPortableDeviceContent::Copy`/`Move`）は対応するデバイスが少なく、
-//! Android の MTP は受け付けない。既定（`false`）のまま、同一デバイス内の copy/move も共通層の
-//! クロス FS ストリーミング（copy=download+upload、move=copy+delete）へ任せる。
+//! WPD's `Copy` / `Move` (`IPortableDeviceContent::Copy`/`Move`) are supported by few devices, and
+//! Android's MTP does not accept them. With the default (`false`) kept, copy/move within the same
+//! device is also left to the common layer's cross-file-system streaming (copy = download +
+//! upload, move = copy + delete).
 //!
-//! 同一デバイス内のストリーミングは、出所のダウンロードを開いたまま `begin_upload` や上書きの
-//! 退避改名をすると `ERROR_BUSY` で拒まれる。そのため
-//! [`needs_source_closed_before_write`](ConnectionProvider::needs_source_closed_before_write) を
-//! `true` にし、共通層に出所を一時ファイルへ読み切って閉じさせてから書かせる（#2796）。
+//! In streaming within the same device, calling `begin_upload` or the set-aside rename of an
+//! overwrite while the source's download is still open is refused with `ERROR_BUSY`. So
+//! [`needs_source_closed_before_write`](ConnectionProvider::needs_source_closed_before_write) is
+//! set to `true`, and the common layer is made to read the source through into a temporary file and
+//! close it before writing (#2796).
 
 use super::com::WpdSession;
 use super::object_tree::{
@@ -34,16 +37,16 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// `wpd://` のスキーム名。
+/// The scheme name of `wpd://`.
 pub const WPD_SCHEME: &str = "wpd";
 
-/// [`ConnectionProvider`] の WPD 実装（1 デバイスぶん）。
+/// The WPD implementation of [`ConnectionProvider`] (for one device).
 pub(crate) struct WpdProvider {
-    /// 開くデバイスの PnP ID。
+    /// The PnP ID of the device to open.
     pnp_id: String,
-    /// 利用者向けのデバイス名（エラー文言用）。
+    /// The device name for the user (for error messages).
     display_name: String,
-    /// パス → オブジェクト ID。セッション（同じデバイスを開いた複数本）で共有する。
+    /// Path → object ID. Shared by the sessions (several opened on the same device).
     cache: Arc<Mutex<ObjectIdCache>>,
 }
 
@@ -57,7 +60,8 @@ impl WpdProvider {
     }
 
     fn cache(&self) -> std::sync::MutexGuard<'_, ObjectIdCache> {
-        // 毒化は「解決の途中で panic した」だけで、記録は ID の対応表なので続けて使ってよい。
+        // Poisoning only means "panicked in the middle of a resolution", and the record is a table
+        // of ID mappings, so it may keep being used.
         self.cache.lock().unwrap_or_else(|p| p.into_inner())
     }
 
@@ -65,9 +69,9 @@ impl WpdProvider {
         self.cache().resolve(session, path)
     }
 
-    /// `path` の ID で `op` を実行する。キャッシュの ID が古くて `PathNotFound` になったら、
-    /// 引き直して 1 回だけやり直す（不在で失敗した操作は何も起こしていないので、書き込みでも
-    /// 繰り返してよい）。
+    /// Runs `op` with the ID of `path`. If the cached ID is stale and gives `PathNotFound`, looks
+    /// it up again and redoes it exactly once (an operation that failed because of absence caused
+    /// nothing, so it may be repeated even for a write).
     fn with_object<T>(
         &self,
         session: &WpdSession,
@@ -84,7 +88,8 @@ impl WpdProvider {
         }
     }
 
-    /// 親のパスと末尾の名前に分ける。ルートは分けられない（ストレージは作れない）。
+    /// Splits into the parent path and the last name. The root cannot be split (a storage cannot be
+    /// created).
     fn split(path: &Path) -> Result<(PathBuf, String), AppError> {
         let mut segs = segments(path);
         let name = segs
@@ -93,7 +98,7 @@ impl WpdProvider {
         Ok((PathBuf::from(device_path(&segs)), name))
     }
 
-    /// ルート直下（ストレージの並び）には作れない。
+    /// Nothing can be created directly under the root (the row of storages).
     fn ensure_inside_storage(parent: &Path) -> Result<(), AppError> {
         if segments(parent).is_empty() {
             return Err(AppError::Unsupported);
@@ -101,7 +106,7 @@ impl WpdProvider {
         Ok(())
     }
 
-    /// 既存の同名オブジェクトの ID（無ければ `None`）。
+    /// The ID of an existing object of the same name (`None` if there is none).
     fn existing(&self, session: &WpdSession, path: &Path) -> Result<Option<String>, AppError> {
         match self.resolve(session, path) {
             Ok(r) => Ok(Some(r.id)),
@@ -110,11 +115,12 @@ impl WpdProvider {
         }
     }
 
-    /// ファイルで置き換えてよい既存オブジェクトの ID（無ければ `None`）。
+    /// The ID of an existing object that may be replaced by a file (`None` if there is none).
     ///
-    /// 置き換えは「新しいファイルを確定してから古いものを消す」で、消すのは再帰削除。同名が
-    /// フォルダーなら、ファイルを書いた後に**フォルダーを中身ごと**消してしまう（SFTP・ローカルは
-    /// ディレクトリを書き込みで開く時点で失敗して止まる）。書く前に種別を見て止める。
+    /// Replacement is "commit the new file, then delete the old one", and the deletion is
+    /// recursive. If the same name is a folder, the folder would be deleted **together with its
+    /// contents** after the file is written (SFTP and local fail and stop at the point where a
+    /// directory is opened for writing). The kind is checked before writing, and it stops.
     fn existing_file(&self, session: &WpdSession, path: &Path) -> Result<Option<String>, AppError> {
         let Some(id) = self.existing(session, path)? else {
             return Ok(None);
@@ -124,7 +130,7 @@ impl WpdProvider {
     }
 }
 
-/// ファイルの書き込みで置き換えてよいオブジェクトか（フォルダー・ストレージは不可）。
+/// Whether the object may be replaced by writing a file (a folder or storage may not).
 fn ensure_replaceable(existing: &WpdObject, path: &Path) -> Result<(), AppError> {
     if existing.kind.is_container() {
         return Err(AppError::AlreadyExists(path.to_string_lossy().into_owned()));
@@ -132,7 +138,8 @@ fn ensure_replaceable(existing: &WpdObject, path: &Path) -> Result<(), AppError>
     Ok(())
 }
 
-/// 名前の列から `/a/b` 形式のデバイス内パスを作る（一覧の `FileItem::path` と同じ表記）。
+/// Builds an in-device path of the form `/a/b` from a sequence of names (the same notation as the
+/// `FileItem::path` of a listing).
 fn device_path(segs: &[String]) -> String {
     format!("/{}", segs.join("/"))
 }
@@ -158,8 +165,8 @@ fn to_file_item(parent: &Path, object: &WpdObject) -> FileItem {
 impl ConnectionProvider for WpdProvider {
     type Session = WpdSession;
 
-    /// 端末は 1 本ずつしか要求を受けず、ダウンロードを開いたままの書き込み開始・改名を
-    /// `ERROR_BUSY` で拒む（#2796）。
+    /// The device accepts requests only one at a time, and refuses starting a write or a rename
+    /// while a download is still open with `ERROR_BUSY` (#2796).
     fn needs_source_closed_before_write(&self) -> bool {
         true
     }
@@ -172,17 +179,20 @@ impl ConnectionProvider for WpdProvider {
         0
     }
 
-    /// デバイスを開く。プロファイル・資格情報は使わない（デバイスは PnP ID で決まる）。
+    /// Opens the device. The profile and credentials are not used (the device is determined by the
+    /// PnP ID).
     ///
-    /// 開けないとき、不在系（抜かれた後の PnP ID）は [`AppError::DeviceNotConnected`] へ寄せる
-    /// ——`PathNotFound` のまま返すと、`try_exists` が「その場所は無い」と表明してしまう。
-    /// 占有中・応答なし（`ERROR_BUSY` など）は
-    /// [`AppError::DeviceUnresponsive`]（#2760。写像は `WpdSession::open`）。
+    /// When it cannot be opened, the absence family (a PnP ID after unplugging) is steered to
+    /// [`AppError::DeviceNotConnected`] — returned as `PathNotFound`, `try_exists` would assert
+    /// "that place does not exist". Occupied or unresponsive (`ERROR_BUSY` etc.) becomes
+    /// [`AppError::DeviceUnresponsive`] (#2760. The mapping is in `WpdSession::open`).
     ///
-    /// 開けたらパス → ID の記録を捨てる。MTP のオブジェクトハンドルはセッションをまたいで保たれる
-    /// 保証が無く（Android は接続ごとに振り直す）、抜き差し前の ID が**実在する別のオブジェクト**を
-    /// 指しうる。その場合は操作が成功してしまい、`PathNotFound` による引き直しの合図が出ない。
-    /// 抜き差しで古いセッションは切断エラーになり、プールが新しく開き直すのでここを必ず通る。
+    /// Once opened, the path → ID record is discarded. There is no guarantee that an MTP object
+    /// handle is kept across sessions (Android reassigns them on every connection), and an ID from
+    /// before unplugging and replugging can point to **a different object that really exists**. In
+    /// that case the operation succeeds, and the `PathNotFound` signal to look up again does not
+    /// come. After unplugging and replugging, the old session becomes a disconnection error and the
+    /// pool opens a new one, so this place is always passed through.
     fn connect(
         &self,
         _profile: &ConnectionProfile,
@@ -195,11 +205,13 @@ impl ConnectionProvider for WpdProvider {
     }
 
     fn list_dir(&self, session: &Self::Session, path: &Path) -> Result<Vec<FileItem>, AppError> {
-        // 一覧は常に列挙し直し、記録を差し替える（端末側の変化を F5 で拾う）。
+        // A listing is always enumerated again and the record is replaced (changes on the device
+        // side are picked up with F5).
         let fetch = |id: &str| session.children(id);
         let children = self.with_object(session, path, fetch)?;
         self.cache().record_children(path, &children);
-        // 名前の読めない項目は並べない（`WpdObjectKind::Unreadable`。名前の代わりに ID が出る）。
+        // Items whose names cannot be read are not listed (`WpdObjectKind::Unreadable`. The ID
+        // appears instead of the name).
         Ok(children
             .iter()
             .filter(|c| c.kind != WpdObjectKind::Unreadable)
@@ -235,7 +247,8 @@ impl ConnectionProvider for WpdProvider {
         Ok(path.to_path_buf())
     }
 
-    /// 空ファイルを作る。既存なら空のものに置き換える（他の接続型の `create_file` と同じ）。
+    /// Creates an empty file. If one exists, replaces it with an empty one (the same as the
+    /// `create_file` of the other connection file systems).
     fn create_file(
         &self,
         session: &Self::Session,
@@ -247,8 +260,9 @@ impl ConnectionProvider for WpdProvider {
         segs.push(base_name.to_string());
         let path = PathBuf::from(device_path(&segs));
         let replaces = self.existing_file(session, &path)?;
-        // 置き換えは上書きと同じ順序（`transfer` のモジュール doc）: 古いほうを退避してから作り、
-        // 確定したら退避を消す。失敗したら退避を元の名前へ戻す。
+        // Replacement follows the same order as an overwrite (the module doc of `transfer`): set
+        // the old one aside, then create, and delete the set-aside copy once committed. On failure,
+        // the set-aside copy is returned to its original name.
         let replacement = match &replaces {
             Some(old) => {
                 let r = set_aside(session, old, base_name)?;
@@ -288,8 +302,9 @@ impl ConnectionProvider for WpdProvider {
         let mut segs = segments(&parent);
         segs.push(new_name.to_string());
         let renamed = PathBuf::from(device_path(&segs));
-        // MTP は同名のオブジェクトを並べて作れるので、デバイスに任せると同名が 2 つでき、
-        // パスで引けるのは片方だけになる。`create_dir` と同じく先に止める。
+        // MTP can create objects of the same name side by side, so leaving it to the device would
+        // make two with the same name, of which only one can be looked up by path. As with
+        // `create_dir`, it is stopped beforehand.
         if renamed != target && self.existing(session, &renamed)?.is_some() {
             return Err(AppError::AlreadyExists(
                 renamed.to_string_lossy().into_owned(),
@@ -306,7 +321,7 @@ impl ConnectionProvider for WpdProvider {
 
     fn delete_one(&self, session: &Self::Session, path: &Path) -> Result<(), AppError> {
         if segments(path).len() <= 1 {
-            // ストレージそのものは消せない。
+            // A storage itself cannot be deleted.
             return Err(AppError::Unsupported);
         }
         self.with_object(session, path, |id| session.delete(id))?;
@@ -314,7 +329,8 @@ impl ConnectionProvider for WpdProvider {
         Ok(())
     }
 
-    /// 子が 1 つでもあれば消さない（`WritableFileSystem::remove_empty_dir` の契約）。
+    /// Nothing is deleted if there is even one child (the contract of
+    /// `WritableFileSystem::remove_empty_dir`).
     fn remove_empty_dir(
         &self,
         session: &Self::Session,
@@ -381,7 +397,8 @@ impl ConnectionProvider for WpdProvider {
     }
 
     fn finalize_listing(&self, items: &mut Vec<FileItem>) {
-        // フォルダー優先＋名前昇順（大文字小文字無視）。他の接続型と同じ。
+        // Folders first, then ascending by name (ignoring case). The same as the other connection
+        // file systems.
         items.sort_by(|a, b| {
             b.is_dir()
                 .cmp(&a.is_dir())
@@ -405,8 +422,9 @@ mod tests {
         }
     }
 
-    /// 同名がフォルダー（・ストレージ）ならファイルで置き換えない。置き換えは確定後に古い側を
-    /// 再帰削除するので、通すとフォルダーの中身ごと恒久に消える。
+    /// If the same name is a folder (or storage), it is not replaced by a file. Replacement
+    /// recursively deletes the old side after committing, so letting it through would permanently
+    /// delete the folder together with its contents.
     #[test]
     fn folder_is_not_replaceable_by_file() {
         let path = Path::new("/S/DCIM/Camera");

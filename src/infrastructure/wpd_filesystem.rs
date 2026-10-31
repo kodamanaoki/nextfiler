@@ -1,19 +1,22 @@
-//! WPD（Windows Portable Devices）＝ MTP/PTP デバイスのファイルシステム（#1401）。
+//! WPD (Windows Portable Devices) = the file system of MTP/PTP devices (#1401).
 //!
-//! USB でつないだスマホ・デジタルカメラを `wpd://<デバイス名>/<ストレージ>/…` として扱う。
-//! 接続型 FS 基盤（#890、[`crate::infrastructure::connection_filesystem`]）の
-//! [`ConnectionProvider`](crate::domain::connection_provider::ConnectionProvider) を WPD COM API で
-//! 実装し、[`ConnectionPool`] + [`ConnectionFileSystem`] と組み合わせて `Arc<dyn FileSystem>` を得る。
+//! Phones and digital cameras connected over USB are handled as `wpd://<device name>/<storage>/…`.
+//! It implements the foundation's
+//! [`ConnectionProvider`](crate::domain::connection_provider::ConnectionProvider) (connection file
+//! system foundation, #890, [`crate::infrastructure::connection_filesystem`]) with the WPD COM API
+//! and combines it with [`ConnectionPool`] + [`ConnectionFileSystem`] to get an
+//! `Arc<dyn FileSystem>`.
 //!
-//! シェル名前空間（エクスプローラーの「PC」配下に出る端末）を経由しないのは、シェル項目から
-//! 中身を読み書きする経路（`ShellFileSystem` の `open_read` / `as_writable`）が無く、MTP の
-//! 解析名（`\\?\usb#…`）が `\` を含んで親の計算も崩れるため。
+//! The shell namespace (the devices that appear under "This PC" in Explorer) is not used because
+//! it has no route to read or write the contents from a shell item (`open_read` / `as_writable` of
+//! `ShellFileSystem`), and the MTP parsing name (`\\?\usb#…`) contains `\`, which also breaks the
+//! parent computation.
 //!
-//! - [`com`] — WPD COM の薄い層（列挙・開く・読み書き・削除・改名）。
-//! - [`object_tree`] — デバイス内パス → オブジェクト ID の解決とキャッシュ。
-//! - [`provider`] — `ConnectionProvider` の WPD 実装（1 デバイスぶん）。
-//! - [`transfer`] — 転送ストリームの `Read` / `Write` 橋渡し。
-//! - [`devices`] — 接続中デバイスの列挙と名前付け、`wpd://` の解決。
+//! - [`com`] — a thin layer over WPD COM (enumerate, open, read/write, delete, rename).
+//! - [`object_tree`] — resolution of an in-device path to an object ID, and its cache.
+//! - [`provider`] — the WPD implementation of `ConnectionProvider` (for one device).
+//! - [`transfer`] — the `Read` / `Write` bridge of a transfer stream.
+//! - [`devices`] — enumeration and naming of the connected devices, and resolution of `wpd://`.
 //!
 //! [`ConnectionPool`]: crate::infrastructure::connection_filesystem::ConnectionPool
 //! [`ConnectionFileSystem`]: crate::infrastructure::connection_filesystem::ConnectionFileSystem

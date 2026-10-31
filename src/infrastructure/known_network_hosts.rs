@@ -1,17 +1,20 @@
-//! シェルの「ネットワーク」フォルダーの列挙結果へ補う、既知の SMB サーバー（#2561）。
+//! The known SMB servers added to the enumeration result of the shell's "Network" folder (#2561).
 //!
-//! シェルの探索（ネットワーク探索）が無効・Public プロファイルでは「ネットワーク」は 0 件に
-//! なる。保存済みの SMB 接続（smb.json）と、WNet の現在の接続・記憶された接続に出てくる
-//! サーバーは既に分かっているので、`\\HOST` の行として補う。
+//! When the shell's discovery (network discovery) is disabled, or on the Public profile, "Network"
+//! has 0 items. The servers that appear in the saved SMB connections (smb.json) and in the current
+//! and remembered connections of WNet are already known, so they are added as `\\HOST` rows.
 //!
-//! 既存の接続を張る・切る API（`WNetAddConnection*` / `WNetCancelConnection*`）は呼ばない。
-//! WNet の列挙は接続済み・記憶済みの資源の一覧を返すだけでネットワークへは出ない。smb.json は
-//! [`SmbConnectionRepository::load_all`] で読むので、旧形式（`smb_connections.json`）しか無い環境では
-//! その初回だけ新形式への移行の書き込みが起きる（SMB 接続ダイアログを開いたときと同じ）。
+//! The APIs that establish or drop an existing connection (`WNetAddConnection*` /
+//! `WNetCancelConnection*`) are not called. The WNet enumeration only returns the list of connected
+//! and remembered resources and does not go out to the network. smb.json is read by
+//! [`SmbConnectionRepository::load_all`], so in an environment that has only the old format
+//! (`smb_connections.json`), a write that migrates to the new format happens on that first call
+//! only (the same as when the SMB connection dialog is opened).
 //!
-//! WNet の資源は SMB（LanMan）プロバイダーのものだけを採る。WebDAV（`\\host@SSL\…`）や
-//! リモートデスクトップ（`\\tsclient\…`）等の他プロバイダーの資源もサーバー名の形をしているが、
-//! `\\HOST` を開く `ServerShareFileSystem` は SMB の共有を列挙するので、並べても開けない。
+//! Only the resources of the SMB (LanMan) provider are taken from WNet. The resources of other
+//! providers, such as WebDAV (`\\host@SSL\…`) and Remote Desktop (`\\tsclient\…`), also have the
+//! shape of a server name, but `ServerShareFileSystem`, which opens `\\HOST`, enumerates SMB
+//! shares, so listing them would not open.
 
 use crate::domain::file_system::{FileItem, FileType};
 use crate::domain::virtual_path::{unc_server_root, unc_share_parts};
@@ -29,10 +32,11 @@ use windows::Win32::NetworkManagement::WNet::{
 use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
 use windows::core::PWSTR;
 
-/// `WNNC_NET_LANMAN`（Microsoft Windows Network＝SMB のプロバイダー種別。`winnetwk.h`）。
+/// `WNNC_NET_LANMAN` (Microsoft Windows Network = the provider type of SMB. `winnetwk.h`).
 const WNNC_NET_LANMAN: u32 = 0x0002_0000;
 
-/// 既知のサーバー名（保存済み SMB 接続 → WNet の接続中 → 記憶済み）。重複は除かない。
+/// The known server names (saved SMB connections → connected in WNet → remembered). Duplicates
+/// are not removed.
 pub fn known_network_hosts() -> Vec<String> {
     let started = Instant::now();
     let mut hosts: Vec<String> = SmbConnectionRepository::new()
@@ -55,12 +59,13 @@ pub fn known_network_hosts() -> Vec<String> {
     hosts
 }
 
-/// SMB（LanMan）プロバイダーの名前（`lpProvider` と照合する。表示名なので OS の言語で変わりうる
-/// から定数で持たない）。取れなければ `None`（警告済み）。
+/// The name of the SMB (LanMan) provider (checked against `lpProvider`; it is a display name that
+/// can change with the OS language, so it is not held as a constant). `None` if it cannot be
+/// obtained (a warning has been logged).
 fn smb_provider_name() -> Option<String> {
     let mut buffer = [0u16; 256];
     let mut len = buffer.len() as u32;
-    // SAFETY: `buffer` は `len` 文字分の書き込み先。
+    // SAFETY: `buffer` is a write destination for `len` characters.
     let result =
         unsafe { WNetGetProviderNameW(WNNC_NET_LANMAN, PWSTR(buffer.as_mut_ptr()), &mut len) };
     if result != NO_ERROR {
@@ -74,8 +79,9 @@ fn smb_provider_name() -> Option<String> {
     Some(String::from_utf16_lossy(&buffer[..end]))
 }
 
-/// WNet の資源のうち SMB プロバイダーのものからサーバー名を集める。`smb_provider` が `None`
-/// （名前を取れなかった）なら、他プロバイダーを混ぜるより何も採らない方を選ぶ。
+/// Collects the server names from the WNet resources that belong to the SMB provider. When
+/// `smb_provider` is `None` (the name could not be obtained), it takes nothing rather than mixing
+/// in other providers.
 fn smb_servers_of(entries: &[WNetEntry], smb_provider: Option<&str>) -> Vec<String> {
     let Some(smb_provider) = smb_provider else {
         return Vec::new();
@@ -91,10 +97,11 @@ fn smb_servers_of(entries: &[WNetEntry], smb_provider: Option<&str>) -> Vec<Stri
         .collect()
 }
 
-/// `scope` の WNet 資源を列挙する。失敗は警告して空。
+/// Enumerates the WNet resources of `scope`. A failure logs a warning and gives empty.
 fn wnet_entries(scope: NET_RESOURCE_SCOPE) -> Vec<WNetEntry> {
     let mut handle = HANDLE::default();
-    // SAFETY: 出力引数 `handle` は有効。NETRESOURCEW は渡さない（ルートからの列挙）。
+    // SAFETY: the output argument `handle` is valid. No NETRESOURCEW is passed (enumeration from
+    // the root).
     let opened = unsafe {
         WNetOpenEnumW(
             scope,
@@ -123,12 +130,13 @@ fn wnet_entries(scope: NET_RESOURCE_SCOPE) -> Vec<WNetEntry> {
             );
             Vec::new()
         }
-        // 中断フラグを渡していないので来ない。
+        // No abort flag is passed, so this does not occur.
         Err(EnumStop::Cancelled) => Vec::new(),
     }
 }
 
-/// WNet の `lpRemoteName`（`\\srv\share` / `\\srv`）からサーバー名を取る。UNC でなければ `None`。
+/// Takes the server name from the `lpRemoteName` of WNet (`\\srv\share` / `\\srv`). `None` if it is
+/// not UNC.
 pub(crate) fn server_of_remote(remote: &str) -> Option<String> {
     let path = Path::new(remote);
     if let Some(server) = unc_server_root(path) {
@@ -139,7 +147,7 @@ pub(crate) fn server_of_remote(remote: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// 既知ホストの綴りを正規化する。`\\HOST` の形になれないものは `None`。
+/// Normalizes the spelling of a known host. `None` for one that cannot take the form `\\HOST`.
 fn normalize_known_host(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     let host = trimmed
@@ -149,8 +157,9 @@ fn normalize_known_host(raw: &str) -> Option<String> {
     unc_server_root(Path::new(&format!(r"\\{host}")))
 }
 
-/// シェルが返した行へ、既知ホストのうち載っていないものを `\\HOST` 行として末尾に足す。
-/// シェルの行は順序・内容とも変えない。ホストの比較は大小無視で、先に出た綴りを採る。
+/// Appends, to the rows the shell returned, the known hosts that are not listed there as `\\HOST`
+/// rows at the end. The shell's rows are changed in neither order nor content. Hosts are compared
+/// ignoring case, and the spelling that came first is kept.
 pub fn merge_network_hosts(shell_items: Vec<FileItem>, known: &[String]) -> Vec<FileItem> {
     let mut seen: std::collections::HashSet<String> = shell_items
         .iter()
@@ -265,8 +274,9 @@ mod tests {
         assert!(smb_servers_of(&entries, None).is_empty());
     }
 
-    /// 実機の WNet で、SMB プロバイダー名が取れて実際の資源の `lpProvider` と照合できるか
-    /// （名前を取り違えると補完が黙って 0 件になる）。手動実行用。
+    /// Whether, with the WNet of a real machine, the SMB provider name can be obtained and checked
+    /// against the `lpProvider` of the actual resources (if the name is mistaken, the supplement
+    /// silently gives 0 items). For manual runs.
     #[test]
     #[ignore]
     fn live_smb_provider_name_matches_connected_entries() {

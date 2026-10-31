@@ -1,41 +1,43 @@
-//! パスがネットワーク越しかを I/O なしで判定する Win32 バックエンド（#1374）。
+//! The Win32 backend that decides, without I/O, whether a path is across the network (#1374).
 //!
-//! [`NetworkPathProbe`] の具体実装。UNC は文字列の形だけで、ドライブレターは `GetDriveTypeW`
-//! で判定する。アイコン取得モード「ネットワークパスのみ簡易」がこの判定を使う。
+//! The concrete implementation of [`NetworkPathProbe`]. A UNC path is decided by the shape of the
+//! string alone, and a drive letter by `GetDriveTypeW`. The icon fetch mode "simple for network
+//! paths only" uses this decision.
 
 use crate::application::icon_tuning::NetworkPathProbe;
 use std::path::Path;
 use windows::Win32::Storage::FileSystem::GetDriveTypeW;
 use windows::core::HSTRING;
 
-/// `GetDriveTypeW` が返す「ネットワークドライブ」の値。
+/// The value `GetDriveTypeW` returns for a "network drive".
 ///
-/// windows crate の `DRIVE_REMOTE` は `Win32_System_WindowsProgramming` feature の下にあり、
-/// この 1 定数のためだけにその feature 一式を有効化するとビルド対象が増える。値は Win32 の
-/// 公開 ABI（`winbase.h`）で固定なので、ここに置く。
+/// `DRIVE_REMOTE` of the windows crate sits under the `Win32_System_WindowsProgramming` feature,
+/// and enabling that whole feature just for this one constant would grow what is built. The value
+/// is fixed by the public Win32 ABI (`winbase.h`), so it is placed here.
 const DRIVE_REMOTE: u32 = 4;
 
-/// Win32 のネットワークパス判定。
+/// The Win32 network path decision.
 ///
-/// # なぜキャッシュを持たないか
+/// # Why there is no cache
 ///
-/// `GetDriveTypeW` はマウント情報を引くだけで実 I/O を伴わない。この開発機の NAS（`L:` ＝
-/// `\\NAS\Share`）に対する実測は **0.02ms**（8 秒アイドルを挟んだ直後も同じ）で、
-/// `SHGetFileInfoW` がコールドで 2,984ms 掛かるのとは 5 桁違う。キャッシュを持てば
-/// `net use` での割り当て替えやドライブ着脱（#661）で古い判定が残るため、**測った結果として
-/// 持たない**ことを選んでいる。
+/// `GetDriveTypeW` only looks up the mount information and involves no real I/O. The measurement
+/// against the NAS of this development machine (`L:` = `\\NAS\Share`) is **0.02ms** (the same right
+/// after an 8-second idle), five orders of magnitude from the 2,984ms that `SHGetFileInfoW` takes
+/// cold. A cache would leave a stale decision behind when `net use` reassigns a drive or a drive is
+/// attached or detached (#661), so **not having one is a choice made from the measured result**.
 #[derive(Debug, Default)]
 pub struct Win32NetworkPathProbe;
 
-/// 拡張長パス接頭辞（`\\?\` / `\\.\`）を落とし、UNC ならその旨を返す。
+/// Drops the extended long-path prefix (`\\?\` / `\\.\`) and reports that fact if it was UNC.
 ///
-/// `\\?\C:\work` を「`\\` で始まるから UNC」と読むと**ローカル固定ディスクがネットワーク扱い**に
-/// なる。現状アプリはこの形を組み立てないが、判定側で吸収しておかないと将来 `\\?\` を導入した
-/// 途端（#1327 の長パス対応が候補）に静かに壊れる。
+/// Reading `\\?\C:\work` as "UNC because it starts with `\\`" makes a **local fixed disk treated
+/// as a network one**. The app does not build this form today, but unless the decision absorbs it,
+/// things break silently the moment `\\?\` is introduced in the future (the long path support of
+/// #1327 is a candidate).
 fn strip_extended_prefix(text: &str) -> (&str, bool) {
     for prefix in [r"\\?\", r"\\.\"] {
         if let Some(rest) = text.strip_prefix(prefix) {
-            // `\\?\UNC\server\share` は UNC の拡張表記。
+            // `\\?\UNC\server\share` is the extended notation of UNC.
             if let Some(unc) = rest
                 .strip_prefix("UNC\\")
                 .or_else(|| rest.strip_prefix("unc\\"))
@@ -48,31 +50,32 @@ fn strip_extended_prefix(text: &str) -> (&str, bool) {
     (text, false)
 }
 
-/// `path` がネットワーク越しか（I/O なし）。
+/// Whether `path` is across the network (no I/O).
 pub fn is_network_path(path: &Path) -> bool {
     classify(&path.to_string_lossy(), |letter| {
         let root = HSTRING::from(format!("{letter}:\\"));
-        // SAFETY: `root` は null 終端 UTF-16。`GetDriveTypeW` は失敗時も種別値を返すだけで、
-        // 未装着・未準備のドライブでもダイアログを出さない。
+        // SAFETY: `root` is null-terminated UTF-16. `GetDriveTypeW` only returns a type value even
+        // on failure, and shows no dialog for a drive that is not attached or not ready.
         unsafe { GetDriveTypeW(&root) }
     })
 }
 
-/// 判定規則そのもの。ドライブ種別の取得だけを引数に切り出してある。
+/// The decision rule itself. Only the fetch of the drive type is split out as an argument.
 ///
-/// **この切れ目はテストのためにある。** この開発機以外（CI 含む）にはマップされた
-/// ネットワークドライブが無く、`is_network_path` を直接呼ぶテストでは `C:`（＝
-/// `DRIVE_FIXED`）しか通せない。つまり「ドライブ種別を見る」というガードを丸ごと外しても
-/// 全テストが緑のままになる——変異検証で実際に素通りした。種別の取得を差し替えられる形に
-/// して、規則そのものを被テスト単位へ寄せる（#1625 と同じ形）。
+/// **This seam exists for the tests.** Machines other than this development machine (CI
+/// included) have no mapped network drive, and a test that calls `is_network_path` directly can
+/// only pass `C:` (= `DRIVE_FIXED`). That means removing the "look at the drive type" guard
+/// altogether leaves every test green — it actually slipped through mutation verification. By
+/// making the fetch of the type replaceable, the rule itself is moved into the unit under test
+/// (the same shape as #1625).
 fn classify(text: &str, drive_type: impl Fn(char) -> u32) -> bool {
     let (text, forced_unc) = strip_extended_prefix(text);
     if forced_unc {
         return true;
     }
-    // 素の UNC（`\\server\share`）。**WSL の `\\wsl.localhost` も含める**——9P も別プロセス
-    // 越しで、シェルに触らせるとマウントが起きる（#658）。「実体へ触りにいかない」という
-    // モードの約束からすると外す理由がない。
+    // A plain UNC path (`\\server\share`). **WSL's `\\wsl.localhost` is included too** — 9P also
+    // goes through another process, and letting the shell touch it causes a mount (#658). Given the
+    // mode's promise of "do not go touch the real entity", there is no reason to exclude it.
     if text.starts_with(r"\\") || text.starts_with("//") {
         return true;
     }
@@ -80,9 +83,9 @@ fn classify(text: &str, drive_type: impl Fn(char) -> u32) -> bool {
     if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
         return drive_type(bytes[0] as char) == DRIVE_REMOTE;
     }
-    // 相対パス・シェルパーシング名（`::{GUID}`）・クラウド URL は判定対象外。前者 2 つは
-    // ネットワークかどうかを名前から決められず、クラウド URL は別経路（`is_virtual`）で
-    // 既に実パスを渡さない。
+    // Relative paths, shell parsing names (`::{GUID}`) and cloud URLs are outside the decision. The
+    // first two cannot be decided from the name as network or not, and a cloud URL already does
+    // not hand over a real path on another route (`is_virtual`).
     false
 }
 
@@ -100,10 +103,10 @@ mod tests {
 
     const DRIVE_FIXED: u32 = 3;
 
-    /// `Z:` だけがマップされたネットワークドライブ、という環境を模す。
+    /// Imitates an environment where only `Z:` is a mapped network drive.
     ///
-    /// この開発機の NAS（`L:`）や CI の構成に依存せず、**ドライブ種別を見るガードそのもの**を
-    /// 測るために使う。
+    /// It is used to measure **the drive-type guard itself**, independent of the NAS (`L:`) of this
+    /// development machine or the configuration of CI.
     fn fake_drive_type(letter: char) -> u32 {
         if letter.eq_ignore_ascii_case(&'z') {
             DRIVE_REMOTE
@@ -116,7 +119,7 @@ mod tests {
         classify(text, fake_drive_type)
     }
 
-    /// UNC は文字列の形だけで決まる（サーバーへ問い合わせない）。
+    /// UNC is decided by the shape of the string alone (the server is not queried).
     #[test]
     fn unc_paths_are_network() {
         let probed = RefCell::new(Vec::new());
@@ -136,12 +139,13 @@ mod tests {
         }
         assert!(
             probed.borrow().is_empty(),
-            "UNC でドライブ種別を引いてはいけない（引くとサーバー名の 1 文字目を誤って渡す）"
+            "UNC must not look up the drive type (it would wrongly pass the 1st character of the server name)"
         );
     }
 
-    /// マップされたネットワークドライブは種別で判定する。**ここがドライブ種別ガードの本体**で、
-    /// 実機のドライブ構成に依らず両側（remote / fixed）を押さえる。
+    /// A mapped network drive is decided by its type. **This is the body of the drive-type
+    /// guard**, and it covers both sides (remote / fixed) regardless of the drive configuration of
+    /// a real machine.
     #[test]
     fn a_mapped_network_drive_is_network_and_a_fixed_one_is_not() {
         for p in [r"Z:\", "Z:", r"z:\work\a.txt"] {
@@ -152,8 +156,8 @@ mod tests {
         }
     }
 
-    /// 拡張長パス接頭辞は落としてから判定する。`\\?\C:\work` を UNC と読むと、
-    /// ローカル固定ディスクが丸ごとネットワーク扱いになる。
+    /// The extended long-path prefix is dropped before the decision. Reading `\\?\C:\work` as UNC
+    /// makes a local fixed disk wholly treated as a network one.
     #[test]
     fn extended_prefixes_are_stripped_before_the_unc_check() {
         assert!(!classified(r"\\?\C:\work"));
@@ -161,7 +165,7 @@ mod tests {
         assert!(classified(r"\\?\UNC\server\share"));
     }
 
-    /// ボリュームを名指しできないパスはネットワークとみなさない。
+    /// A path that cannot name a volume is not regarded as network.
     #[test]
     fn paths_without_a_volume_are_not_network() {
         for p in [
@@ -175,8 +179,9 @@ mod tests {
         }
     }
 
-    /// 公開 API が同じ規則を通ること（`classify` だけを直せば効く、という配線の確認）。
-    /// 実際の `GetDriveTypeW` を通す唯一のテストで、CI にも必ずある `C:` だけを使う。
+    /// The public API goes through the same rule (a check of the wiring: fixing `classify` alone
+    /// takes effect). It is the only test that goes through the real `GetDriveTypeW`, and uses only
+    /// `C:`, which CI always has.
     #[test]
     fn the_public_entry_point_shares_the_rule() {
         assert!(!is_network_path(&PathBuf::from(r"C:\Windows")));

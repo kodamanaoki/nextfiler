@@ -1,33 +1,38 @@
-//! WPD の転送ストリームを同期 `Read` / `Write` へ橋渡しする（#1401）。
+//! Bridges the transfer streams of WPD to the synchronous `Read` / `Write` (#1401).
 //!
-//! # 書き込みは `flush` で確定する
+//! # A write is committed by `flush`
 //!
-//! WPD のオブジェクトは作成時にサイズを申告し、データを書き切ってから `Commit` で確定する。
-//! 共通層は転送後に必ず `flush` を呼ぶので、そこで確定してデバイス側のエラーを返す。
-//! **`flush` されずに drop されたら確定しない**（キャンセル・途中失敗。FTP の
-//! `FtpWriter` が drop でも確定を試みるのと逆）——確定すれば、申告より短いデータで半端な
-//! オブジェクトができるか、デバイスが拒んで終わるだけで、利用者が得るものが無い。
+//! A WPD object declares its size at creation, and is committed with `Commit` after the data has
+//! been written through. The common layer always calls `flush` after a transfer, so it commits
+//! there and returns the device-side error. **If it is dropped without `flush`, it does not
+//! commit** (cancellation or a mid-way failure. The opposite of FTP's `FtpWriter`, which tries to
+//! commit even on drop) — committing would only produce a half-baked object with less data than
+//! declared, or end with the device refusing, and the user gains nothing.
 //!
-//! サイズが分からない書き込み（`size_hint = None`、エクスポート経路）は、いったん一時ファイルに
-//! 溜めて `flush` の時点で長さを確定させてから送る。
+//! A write whose size is unknown (`size_hint = None`, the export route) is first accumulated in a
+//! temporary file, and sent after the length is settled at the time of `flush`.
 //!
-//! # 上書きは古いほうを退避してから書く
+//! # An overwrite sets the old one aside before writing
 //!
-//! MTP に「既存オブジェクトの中身を差し替える」操作は無い。しかも端末によっては**同じフォルダーに
-//! 同名のオブジェクトを作らせない**（実機 A208SH = Android の MTP で実測: 同名で作り始めると
-//! データの書き込みが `E_FAIL` で拒まれ、元のファイルだけが残る）。そこで上書きは
-//! （[`Replacement`]）
+//! MTP has no operation to "replace the contents of an existing object". Moreover, some devices
+//! **do not let the same name be created twice in the same folder** (measured on a real machine,
+//! A208SH = Android's MTP: starting to create under the same name makes the data write refused
+//! with `E_FAIL`, and only the original file remains). So an overwrite ([`Replacement`]) goes in
+//! this order:
 //!
-//! 1. 古いオブジェクトを退避名（[`aside_name`]）へ改名する——**ここまでに何も消さない**
-//! 2. 空いた本来の名前で書いて確定する
-//! 3. 退避したほうを消す
+//! 1. Rename the old object to a set-aside name ([`aside_name`]) — **nothing is deleted up to
+//!    here**
+//! 2. Write and commit under the vacated original name
+//! 3. Delete the set-aside one
 //!
-//! の順にする。2 が失敗・キャンセルされたら退避名を元へ戻す（元のファイルが元の名前で残る）。
-//! 3 で退避を消せなければ警告ログだけ残して成功を返す（新しい中身は正しい名前で確定している）。
+//! If 2 fails or is canceled, the set-aside name is returned to the original (the original file
+//! remains under its original name). If the set-aside copy cannot be deleted in 3, only a warning
+//! log is left and success is returned (the new contents are committed under the correct name).
 //!
-//! 1 の改名を端末が受け付けない（`Unsupported`）なら、同名を許す端末とみなして従来の
-//! 「同名で作って確定してから古いほうを消す」に降りる（[`Replacement::Alongside`]）。どちらの
-//! 道でも、新しい中身が確定する前に元のファイルを消すことはない。
+//! If the device does not accept the rename of 1 (`Unsupported`), it is regarded as a device that
+//! allows the same name, and falls back to the conventional "create under the same name, commit,
+//! then delete the old one" ([`Replacement::Alongside`]). On either route, the original file is
+//! never deleted before the new contents are committed.
 
 use super::com::{WpdDownload, WpdSession, WpdUpload};
 use super::object_tree::ObjectIdCache;
@@ -39,7 +44,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// ダウンロード（`open_read`）。読み終わりか drop でセッションをプールへ返す。
+/// A download (`open_read`). Returns the session to the pool when reading finishes or on drop.
 pub(crate) struct WpdReader {
     download: WpdDownload,
     lease: SessionLease<WpdSession>,
@@ -55,14 +60,14 @@ impl Read for WpdReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.download.read(buf).inspect_err(|e| {
             if e.kind() == ErrorKind::NotConnected {
-                // 抜かれたデバイスのセッションをプールへ戻さない。
+                // The session of an unplugged device is not returned to the pool.
                 self.lease.poison();
             }
         })
     }
 }
 
-/// アップロードに要るデバイス側の操作（実装は [`WpdSession`]、テストは偽物）。
+/// The device-side operations an upload needs (implemented by [`WpdSession`]; tests use a fake).
 pub(crate) trait UploadDevice: Send + 'static {
     type Upload: UploadStream;
     fn begin_upload(
@@ -75,23 +80,26 @@ pub(crate) trait UploadDevice: Send + 'static {
     fn rename(&self, object_id: &str, new_name: &str) -> Result<(), AppError>;
 }
 
-/// 上書きのとき、古いほうを一時的に退避する名前。同じフォルダーの他の名前と重ならないよう、
-/// 本来の名前にプロセス ID を足す（落ちて残っても、名前から元が分かる）。
+/// The name to which the old one is temporarily set aside during an overwrite. So as not to
+/// collide with other names in the same folder, the process ID is added to the original name (even
+/// if it remains after a crash, the original can be told from the name).
 pub(crate) fn aside_name(name: &str) -> String {
     format!("{name}.nextfiler-{}.bak", std::process::id())
 }
 
-/// 上書きで古いオブジェクトをどう扱っているか（モジュール doc）。
+/// How an overwrite is handling the old object (module doc).
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Replacement {
-    /// 古いほうを退避名へ改名済み。確定したら消し、失敗したら元の名前へ戻す。
+    /// The old one has been renamed to the set-aside name. Deleted once committed, and returned to
+    /// its original name on failure.
     Aside(String),
-    /// 改名できない端末。同名で作って確定してから古いほうを消す。
+    /// A device that cannot rename. Create under the same name, commit, then delete the old one.
     Alongside(String),
 }
 
-/// 上書きの前段: 古いオブジェクト `old_id` を退避名へ改名する。改名を受け付けない端末では
-/// [`Replacement::Alongside`] を返す（その他の失敗はそのまま返し、何も変えない）。
+/// The first stage of an overwrite: renames the old object `old_id` to the set-aside name. On a
+/// device that does not accept renaming, returns [`Replacement::Alongside`] (any other failure is
+/// returned as it is, and nothing is changed).
 pub(crate) fn set_aside<S: UploadDevice + ?Sized>(
     device: &S,
     old_id: &str,
@@ -104,8 +112,9 @@ pub(crate) fn set_aside<S: UploadDevice + ?Sized>(
     }
 }
 
-/// 上書きの後段（確定に成功した後）: 古いほうを消す。消せなくても新しい中身は確定しているので、
-/// 警告ログに留めて成功扱いにする。
+/// The latter stage of an overwrite (after the commit succeeded): deletes the old one. Even if it
+/// cannot be deleted, the new contents are committed, so it stops at a warning log and is treated
+/// as success.
 pub(crate) fn finish_replacement<S: UploadDevice + ?Sized>(device: &S, replacement: Replacement) {
     let (Replacement::Aside(old) | Replacement::Alongside(old)) = replacement;
     if let Err(e) = device.delete(&old) {
@@ -113,13 +122,14 @@ pub(crate) fn finish_replacement<S: UploadDevice + ?Sized>(device: &S, replaceme
     }
 }
 
-/// 上書きを取りやめたとき: 退避していたら元の名前へ戻し、`path` の記録を元のオブジェクトへ
-/// 戻す。
+/// When an overwrite is called off: if the old one was set aside, returns it to its original name
+/// and returns the record of `path` to the original object.
 ///
-/// 退避の時点で `path` の記録は消してあるが、親は「列挙済み」のまま残る。記録を戻さないと、
-/// 次の解決が「列挙済みの親に名前が無い」で `PathNotFound` を返し、元の名前へ戻した実在の
-/// ファイルを不在と答える（PR #2753 のレビュー）。戻せなかったら親の「列挙済み」も外して、
-/// 次の解決で列挙し直させる。
+/// At the time of setting aside, the record of `path` was erased, but the parent stays
+/// "enumerated". Unless the record is restored, the next resolution returns `PathNotFound` with
+/// "the enumerated parent has no such name", and answers that the real file that was returned to
+/// its original name is absent (review of PR #2753). If it could not be returned, the parent's
+/// "enumerated" mark is also removed, so that the next resolution enumerates again.
 pub(crate) fn undo_replacement<S: UploadDevice + ?Sized>(
     device: &S,
     replacement: Replacement,
@@ -141,7 +151,7 @@ pub(crate) fn undo_replacement<S: UploadDevice + ?Sized>(
                 return;
             }
         },
-        // 改名していないので、古いほうは元の名前のまま居る。
+        // Nothing was renamed, so the old one is still there under its original name.
         Replacement::Alongside(old) => old,
     };
     if let Ok(mut cache) = cache.lock() {
@@ -149,7 +159,7 @@ pub(crate) fn undo_replacement<S: UploadDevice + ?Sized>(
     }
 }
 
-/// 書きかけのアップロード（実装は [`WpdUpload`]）。
+/// An upload in progress (implemented by [`WpdUpload`]).
 pub(crate) trait UploadStream: Send {
     fn buffer_size(&self) -> usize;
     fn write_all(&mut self, buf: &[u8]) -> io::Result<()>;
@@ -185,30 +195,31 @@ impl UploadStream for WpdUpload {
     }
 }
 
-/// 書き込み先の確定に要る情報。
+/// The information needed to commit a write destination.
 pub(crate) struct UploadTarget {
-    /// 宛先のデバイス内パス（キャッシュの記録に使う）。
+    /// The in-device path of the destination (used for the cache record).
     pub path: PathBuf,
     pub parent_id: String,
     pub name: String,
-    /// 上書きなら、置き換える既存オブジェクトの ID。
+    /// For an overwrite, the ID of the existing object to be replaced.
     pub replaces: Option<String>,
 }
 
 enum Body<U> {
-    /// サイズ申告済みでデバイスへ直接書いている。
+    /// The size has been declared and the data is written directly to the device.
     Direct { upload: U, remaining: u64 },
-    /// サイズが分からないので一時ファイルへ溜めている。
+    /// The size is unknown, so the data is being accumulated in a temporary file.
     Spool(File),
-    /// 確定済み・破棄済み。
+    /// Committed or discarded.
     Done,
 }
 
-/// アップロード（`open_write`）。`flush` で確定し、drop だけなら破棄する。
+/// An upload (`open_write`). Committed by `flush`, and discarded if only dropped.
 pub(crate) struct WpdWriter<S: UploadDevice = WpdSession> {
     body: Body<S::Upload>,
     target: UploadTarget,
-    /// 上書き中の古いオブジェクトの扱い（確定・取りやめで 1 度だけ消費する）。
+    /// How the old object during an overwrite is handled (consumed exactly once, by commit or by
+    /// calling off).
     replacement: Option<Replacement>,
     lease: SessionLease<S>,
     cache: Arc<Mutex<ObjectIdCache>>,
@@ -218,7 +229,8 @@ pub(crate) struct WpdWriter<S: UploadDevice = WpdSession> {
 }
 
 impl<S: UploadDevice> WpdWriter<S> {
-    /// `size_hint` があればその長さで作成を始め、無ければ一時ファイルへ溜める。
+    /// If there is a `size_hint`, starts creating with that length; if not, accumulates in a
+    /// temporary file.
     pub(crate) fn new(
         lease: SessionLease<S>,
         target: UploadTarget,
@@ -231,7 +243,8 @@ impl<S: UploadDevice> WpdWriter<S> {
             Some(old) => Some(set_aside(lease.get(), old, &target.name)?),
             None => None,
         };
-        // 古いほうを退避した名前で記録を残さない（以後その名前を引くと別物になる）。
+        // Do not leave a record under the name the old one was set aside from (looking that name up
+        // afterwards would find something else).
         if replacement.is_some()
             && let Ok(mut cache) = cache.lock()
         {
@@ -273,7 +286,8 @@ impl<S: UploadDevice> WpdWriter<S> {
             .is_some_and(|c| c.load(Ordering::Relaxed))
     }
 
-    /// 書きかけを捨てる。上書き中なら退避した古いほうを元の名前へ戻す。
+    /// Discards the write in progress. During an overwrite, returns the set-aside old one to its
+    /// original name.
     fn abort(&mut self) {
         if let Body::Direct { upload, .. } = std::mem::replace(&mut self.body, Body::Done) {
             upload.cancel();
@@ -281,7 +295,7 @@ impl<S: UploadDevice> WpdWriter<S> {
         self.restore();
     }
 
-    /// 上書きを取りやめる（退避していれば元の名前へ戻す）。
+    /// Calls off the overwrite (if it was set aside, returns it to its original name).
     fn restore(&mut self) {
         if let Some(r) = self.replacement.take() {
             undo_replacement(
@@ -294,8 +308,8 @@ impl<S: UploadDevice> WpdWriter<S> {
         }
     }
 
-    /// 確定する（溜めていたなら送ってから）。上書きなら確定後に古いオブジェクトを消し、
-    /// 失敗したら退避した古いほうを元の名前へ戻す。
+    /// Commits (after sending, if it had been accumulated). For an overwrite, deletes the old
+    /// object after committing, and on failure returns the set-aside old one to its original name.
     fn finish(&mut self) -> io::Result<()> {
         let result = self.commit_body();
         match &result {
@@ -369,7 +383,7 @@ impl<S: UploadDevice> Write for WpdWriter<S> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         if self.is_cancelled() {
             self.abort();
-            // `Interrupted` は `write_all` が再試行して無限ループになるので使わない。
+            // `Interrupted` is not used, because `write_all` would retry and loop forever.
             return Err(io::Error::other("WPD upload cancelled"));
         }
         let result = match &mut self.body {
@@ -402,7 +416,8 @@ impl<S: UploadDevice> Write for WpdWriter<S> {
         Ok(buf.len())
     }
 
-    /// 共通層は転送後に必ずここを呼ぶ。確定してデバイス側のエラーを返す。
+    /// The common layer always calls this after a transfer. It commits and returns the device-side
+    /// error.
     fn flush(&mut self) -> io::Result<()> {
         self.finish()
     }
@@ -410,7 +425,8 @@ impl<S: UploadDevice> Write for WpdWriter<S> {
 
 impl<S: UploadDevice> Drop for WpdWriter<S> {
     fn drop(&mut self) {
-        // flush されずに落ちた＝キャンセルか途中失敗。確定せずに捨てる（モジュール doc）。
+        // Dropped without flush = canceled or failed midway. Discard without committing (module
+        // doc).
         self.abort();
     }
 }
@@ -427,7 +443,7 @@ mod tests {
     use super::super::object_tree::{ObjectSource, WpdObject};
     use super::*;
 
-    /// デバイスで起きたことの記録。
+    /// A record of what happened on the device.
     #[derive(Default)]
     struct Log {
         events: Mutex<Vec<String>>,
@@ -442,12 +458,12 @@ mod tests {
         }
     }
 
-    /// 失敗させる段。
+    /// The stages to make fail.
     #[derive(Clone, Copy, Default)]
     struct Faults {
         commit: bool,
         delete_old: bool,
-        /// 改名を受け付けない端末（`Unsupported`）。
+        /// A device that does not accept renaming (`Unsupported`).
         no_rename: bool,
     }
 
@@ -508,7 +524,8 @@ mod tests {
         }
     }
 
-    /// 列挙されたら落ちる列挙元（キャッシュだけで答えられることの確認用）。
+    /// An enumeration source that panics if it is enumerated (to confirm that the cache alone can
+    /// answer).
     struct NoSource;
 
     impl ObjectSource for NoSource {
@@ -548,7 +565,8 @@ mod tests {
         format!("rename old-id {}", aside_name("a.jpg"))
     }
 
-    /// 新規は本来の名前で作るだけ（退避も改名も使わない）。
+    /// A new file is simply created under its real name (neither setting aside nor renaming is
+    /// used).
     #[test]
     fn new_file_is_written_under_its_name() {
         let (mut w, log, _) = writer(Faults::default(), Some(3), None);
@@ -557,8 +575,9 @@ mod tests {
         assert_eq!(log.events(), vec!["begin a.jpg 3", "write 3", "commit"]);
     }
 
-    /// 上書きは古いほうを退避してから本来の名前で書き、確定したら退避を消す。同名で作り始めると
-    /// 端末が拒む（実機 A208SH）ので、退避より前に作り始めてはいけない。
+    /// An overwrite sets the old one aside, writes under the real name, and deletes the set-aside
+    /// copy once committed. The device refuses when creation starts under the same name (real
+    /// machine A208SH), so creation must not start before setting aside.
     #[test]
     fn overwrite_sets_old_aside_then_writes() {
         let (mut w, log, _) = writer(Faults::default(), Some(3), Some("old-id"));
@@ -576,8 +595,9 @@ mod tests {
         );
     }
 
-    /// 取りやめて元の名前へ戻したら、記録も元のオブジェクトへ戻す（親が列挙済みのままでも
-    /// 元のファイルを「無い」と答えない）。
+    /// When it is called off and returned to the original name, the record is also returned to the
+    /// original object (so that, even if the parent stays enumerated, the original file is not
+    /// answered as "absent").
     #[test]
     fn restored_object_is_recorded_again() {
         let (mut w, _, cache) = writer(Faults::default(), Some(3), Some("old-id"));
@@ -591,7 +611,8 @@ mod tests {
         assert_eq!(got.id, "old-id");
     }
 
-    /// 確定に失敗したら古いほうを消さず、元の名前へ戻す（元のファイルが元の名前で残る）。
+    /// If the commit fails, the old one is not deleted and is returned to its original name (the
+    /// original file remains under its original name).
     #[test]
     fn failed_commit_restores_old_object() {
         let faults = Faults {
@@ -610,8 +631,9 @@ mod tests {
         assert_eq!(events.last().unwrap(), "rename old-id a.jpg");
     }
 
-    /// 改名を受け付けない端末では、旧の方式（同名で作って確定してから古いほうを消す）に降りる。
-    /// **元のファイルを先に消してはいけない**——改名に失敗した時点で何も消えていない。
+    /// A device that does not accept renaming falls back to the old method (create under the same
+    /// name, commit, then delete the old one). **The original file must not be deleted first** —
+    /// at the point where the rename failed, nothing has been deleted.
     #[test]
     fn device_without_rename_falls_back_to_writing_alongside() {
         let faults = Faults {
@@ -633,7 +655,8 @@ mod tests {
         );
     }
 
-    /// 改名を受け付けない端末で確定に失敗しても、古いほうは消えない。
+    /// Even if the commit fails on a device that does not accept renaming, the old one is not
+    /// deleted.
     #[test]
     fn device_without_rename_keeps_old_on_failure() {
         let faults = Faults {
@@ -652,7 +675,8 @@ mod tests {
         );
     }
 
-    /// 退避を消せなくても、新しい中身は確定しているので成功を返す（退避が残るだけ）。
+    /// Even if the set-aside copy cannot be deleted, the new contents are committed, so success is
+    /// returned (only the set-aside copy remains).
     #[test]
     fn undeletable_aside_is_only_a_warning() {
         let faults = Faults {
@@ -665,7 +689,8 @@ mod tests {
         assert_eq!(log.events().last().unwrap(), "delete old-id");
     }
 
-    /// flush されずに落ちた（キャンセル・途中失敗）書き込みは確定せず破棄し、退避を元へ戻す。
+    /// A write dropped without flush (canceled or failed midway) is discarded without committing,
+    /// and the set-aside copy is returned to its original name.
     #[test]
     fn drop_without_flush_cancels_and_restores() {
         let (mut w, log, _) = writer(Faults::default(), Some(3), Some("old-id"));
@@ -683,7 +708,8 @@ mod tests {
         );
     }
 
-    /// 申告より短いまま flush したら確定しない（半端なオブジェクトを作らない）。
+    /// If flushed while still shorter than declared, it does not commit (no half-baked object is
+    /// made).
     #[test]
     fn short_upload_is_not_committed() {
         let (mut w, log, _) = writer(Faults::default(), Some(5), None);
@@ -693,8 +719,9 @@ mod tests {
         assert!(!events.iter().any(|e| e == "commit"), "{events:?}");
     }
 
-    /// サイズ不明の書き込みは溜めておき、flush で実際の長さを申告して送る。確定した ID は
-    /// キャッシュに記録し、次の解決で列挙し直さない。
+    /// A write of unknown size is accumulated, and at flush the actual length is declared and
+    /// sent. The committed ID is recorded in the cache, and the next resolution does not enumerate
+    /// again.
     #[test]
     fn unknown_size_is_spooled_then_sent() {
         let (mut w, log, cache) = writer(Faults::default(), None, Some("old-id"));

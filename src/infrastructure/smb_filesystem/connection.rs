@@ -14,14 +14,16 @@ fn connected_shares() -> &'static Mutex<HashSet<String>> {
     CONNECTED_SHARES.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
-/// UNCパス（\\server\share 形式）への接続を確立する。
+/// Establishes a connection to a UNC path (`\\server\share` form).
 ///
-/// `None` の引数は NULL のまま `WNetAddConnection2W` へ渡す。NULL は匿名ではない（Win32 の契約）:
-/// - `username` が NULL → 既定のユーザー名（このプロセスのユーザーコンテキスト）
-/// - `password` が NULL → そのユーザーの現在の既定パスワード
-/// - `password` が空文字列 → パスワードを使わない
+/// An argument that is `None` is passed to `WNetAddConnection2W` as NULL. NULL is not anonymous
+/// (the Win32 contract):
+/// - `username` is NULL → the default user name (the user context of this process)
+/// - `password` is NULL → the current default password of that user
+/// - `password` is an empty string → no password is used
 ///
-/// 出典: <https://learn.microsoft.com/en-us/windows/win32/api/winnetwk/nf-winnetwk-wnetaddconnection2w>
+/// Source:
+/// <https://learn.microsoft.com/en-us/windows/win32/api/winnetwk/nf-winnetwk-wnetaddconnection2w>
 pub(super) fn connect_share(
     unc_path: &str,
     username: Option<&str>,
@@ -81,7 +83,7 @@ pub(super) fn connect_share(
     Ok(())
 }
 
-/// UNCパスへの接続を切断する。
+/// Drops the connection to a UNC path.
 pub(super) fn disconnect_share(unc_path: &str) -> Result<(), AppError> {
     let wide: Vec<u16> = unc_path.encode_utf16().chain(std::iter::once(0)).collect();
 
@@ -99,7 +101,7 @@ pub(super) fn disconnect_share(unc_path: &str) -> Result<(), AppError> {
     Ok(())
 }
 
-/// 指定した UNCパスが接続済みかどうかを返す（内部状態のみ参照）。
+/// Returns whether the given UNC path is already connected (refers only to the internal state).
 pub(super) fn is_share_connected(unc_path: &str) -> bool {
     connected_shares()
         .lock()
@@ -107,8 +109,9 @@ pub(super) fn is_share_connected(unc_path: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// `{$path}` に接続先 UNC を差し込む詳細文。**ここでは解決しない**（#1652）——表示までの間に
-/// 言語が切り替わると、外側の `error-smb-connection` だけが新しい言語になって混在する。
+/// A detail message that plugs the destination UNC into `{$path}`. **It is not resolved here**
+/// (#1652) — if the language is switched before display, only the outer `error-smb-connection`
+/// turns into the new language and the two get mixed.
 fn detail(key: &'static str, unc_path: &str) -> ErrorDetail {
     ErrorDetail::key_with(key, vec![("path", unc_path.to_string())])
 }
@@ -120,11 +123,13 @@ pub(crate) fn map_wnet_error(error: WIN32_ERROR, context: &str) -> AppError {
             message: detail("error-detail-smb-access-denied", context),
             win32_code: Some(5),
         },
-        // ERROR_GEN_FAILURE。開発機の NAS へ資格情報なしで失敗（1244）したあと、1 分足らずのあいだ
-        // 同じサーバー名への資格情報なしの試行は、サーバーへ行かずにこれが即答された（共有名が
-        // 違っても同じ。ホスト名と IP は別に数えられ、資格情報付きの試行はサーバーまで届いた, #2497）。
-        // 汎用の失敗なので他の原因でも返るが、`error-detail-smb-other` の「Win32=31」では利用者に
-        // 何も伝わらないため、観測した原因と対処を詳細文にする。
+        // ERROR_GEN_FAILURE. After a failure (1244) without credentials against the NAS of the
+        // development machine, for a little under a minute an attempt without credentials against
+        // the same server name was answered with this at once, without going to the server (the
+        // same even if the share name differed. A host name and an IP are counted separately, and
+        // an attempt with credentials did reach the server, #2497). It is a generic failure, so it
+        // can be returned for other causes too, but "Win32=31" of `error-detail-smb-other` tells
+        // the user nothing, so the detail message states the observed cause and the remedy.
         31 => AppError::SmbConnectionError {
             message: detail("error-detail-smb-gen-failure", context),
             win32_code: Some(31),
@@ -148,9 +153,10 @@ pub(crate) fn map_wnet_error(error: WIN32_ERROR, context: &str) -> AppError {
         121 => AppError::SmbTimeout {
             server: context.to_string(),
         },
-        // ERROR_LOGON_FAILURE / ERROR_INVALID_PASSWORD。誤ったパスワードは 86 で返ることがある
-        // （`\\localhost\C$` へ存在しないユーザー・誤ったパスワードで 86 を実測, #2480）。
-        // 認証の失敗として扱わないと、再入力ダイアログが出ずにエラー文だけで終わる。
+        // ERROR_LOGON_FAILURE / ERROR_INVALID_PASSWORD. A wrong password can come back as 86 (86
+        // was measured for `\\localhost\C$` with a nonexistent user and a wrong password, #2480).
+        // If it is not treated as an authentication failure, the re-entry dialog does not appear
+        // and it ends with only the error text.
         86 | 1326 => AppError::SmbAuthError {
             server: context.to_string(),
         },
@@ -159,19 +165,23 @@ pub(crate) fn map_wnet_error(error: WIN32_ERROR, context: &str) -> AppError {
             message: detail("error-detail-smb-network-unreachable", context),
             win32_code: Some(1231),
         },
-        // ERROR_NOT_AUTHENTICATED。開発機の NAS は存在しない共有へ資格情報なしで接続すると
-        // 67 でなくこれを返した（実在する共有は資格情報なしで通り、架空ユーザーでは 86 が先に
-        // 返った, #2491）。資格情報ありで存在しない共有へ繋いだときの値と、ゲスト接続を許さない
-        // 構成で実在する共有へ資格情報なしで繋いだときの値は未実測。観測した意味は共有名の誤りなので、
-        // 67 と同じく `SmbAuthError` へは写さない（［再接続］の再入力ダイアログに回さない）。
+        // ERROR_NOT_AUTHENTICATED. When connecting without credentials to a nonexistent share, the
+        // NAS of the development machine returned this instead of 67 (an existing share passed
+        // without credentials, and with a fictitious user 86 was returned first, #2491). The value
+        // when connecting to a nonexistent share with credentials, and the value when connecting
+        // without credentials to an existing share on a configuration that does not allow guest
+        // connections, have not been measured. The observed meaning is a mistake in the share name,
+        // so, as with 67, it is not mapped to `SmbAuthError` (it is not sent to the re-entry dialog
+        // of [Reconnect]).
         1244 => AppError::SmbConnectionError {
             message: detail("error-detail-smb-not-authenticated", context),
             win32_code: Some(1244),
         },
         code => AppError::SmbConnectionError {
-            // `code` は文字列で渡す。数値のまま渡すと Fluent の数値整形に載り、桁区切りが
-            // 入る実装へ変わった瞬間にエラーコードが `2,147,943,568` のように化ける
-            // （現行の fluent-bundle では入らないことを実測済み）。
+            // `code` is passed as a string. Passed as a number, it goes through Fluent's number
+            // formatting, and the moment that changes to an implementation that inserts digit
+            // separators, the error code turns into something like `2,147,943,568` (it was measured
+            // that the current fluent-bundle does not insert them).
             message: ErrorDetail::key_with(
                 "error-detail-smb-other",
                 vec![("code", code.to_string()), ("path", context.to_string())],
@@ -248,14 +258,16 @@ mod tests {
 
     #[test]
     fn test_smb_invalid_password_is_auth_failure() {
-        // ERROR_INVALID_PASSWORD (86) → SmbAuthError（誤ったパスワードの実測値, #2480）
+        // ERROR_INVALID_PASSWORD (86) → SmbAuthError (the measured value for a wrong password,
+        // #2480)
         let err = map_wnet_error(WIN32_ERROR(86), r"\\server\share");
         assert!(matches!(err, AppError::SmbAuthError { .. }));
     }
 
     #[test]
     fn test_smb_error_mapping_gen_failure() {
-        // ERROR_GEN_FAILURE (31) は汎用の「Win32=31」でなく、直前の失敗の残りを伝える詳細文を付ける（#2497）
+        // ERROR_GEN_FAILURE (31) gets a detail message that conveys the remnant of the immediately
+        // preceding failure, not the generic "Win32=31" (#2497)
         let err = map_wnet_error(WIN32_ERROR(31), r"\\server\share");
         match err {
             AppError::SmbConnectionError {
@@ -274,7 +286,8 @@ mod tests {
 
     #[test]
     fn test_smb_error_mapping_not_authenticated() {
-        // ERROR_NOT_AUTHENTICATED (1244) は認証失敗へ写さず、専用の詳細文を付ける（#2491）
+        // ERROR_NOT_AUTHENTICATED (1244) is not mapped to an authentication failure, and gets a
+        // dedicated detail message (#2491)
         let err = map_wnet_error(WIN32_ERROR(1244), r"\\server\share");
         match err {
             AppError::SmbConnectionError {

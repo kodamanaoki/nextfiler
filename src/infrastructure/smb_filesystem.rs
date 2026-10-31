@@ -4,17 +4,18 @@ use crate::domain::credential::Credential;
 use crate::domain::error::AppError;
 use std::path::Path;
 
-/// SMB共有への接続ライフサイクルを管理する。
-/// ファイル操作自体は既存の `LocalFileSystem` に委譲し、
-/// このマネージャーは接続確立・切断・状態確認のみを担当する。
+/// Manages the connection lifecycle to SMB shares.
+/// The file operations themselves are delegated to the existing `LocalFileSystem`, and
+/// this manager only establishes and drops connections and checks their state.
 pub struct SmbConnectionManager;
 
 impl SmbConnectionManager {
-    /// UNCパス（`\\server\share`）への接続を確立する。
+    /// Establishes a connection to a UNC path (`\\server\share`).
     ///
-    /// `credential` が `None`、または SMB が扱えない種別（[`Credential::UsernamePassword`] 以外）の
-    /// 場合は資格情報を渡さず、ログオンセッションの既定の資格情報で接続を試みる（匿名ではない。
-    /// 契約は `connection::connect_share`）。
+    /// When `credential` is `None`, or of a kind SMB cannot handle (anything other than
+    /// [`Credential::UsernamePassword`]), no credential is passed and the connection is tried with
+    /// the default credentials of the logon session (it is not anonymous; the contract is
+    /// `connection::connect_share`).
     pub fn connect(
         server: &str,
         share: &str,
@@ -36,19 +37,19 @@ impl SmbConnectionManager {
         connection::connect_share(&unc_path, username, password, domain)
     }
 
-    /// UNCパスへの接続を切断する。
+    /// Drops the connection to a UNC path.
     pub fn disconnect(server: &str, share: &str) -> Result<(), AppError> {
         let unc_path = format!(r"\\{}\{}", server, share);
         connection::disconnect_share(&unc_path)
     }
 
-    /// 指定したサーバー・共有名への接続が確立済みかを返す。
+    /// Returns whether a connection to the given server and share name is already established.
     pub fn is_connected(server: &str, share: &str) -> bool {
         let unc_path = format!(r"\\{}\{}", server, share);
         connection::is_share_connected(&unc_path)
     }
 
-    /// パスが UNCパスであれば `(server, share)` を返す。
+    /// Returns `(server, share)` when the path is a UNC path.
     pub fn parse_unc(path: &Path) -> Option<(String, String)> {
         use std::path::Component;
         for component in path.components() {

@@ -1,22 +1,27 @@
-//! 接続中の WPD デバイスの共有ホルダー（#1401）。
+//! The shared holder of the connected WPD devices (#1401).
 //!
-//! アプリ全体で 1 インスタンスを [`Arc`] 共有し、`wpd://<デバイス名>/…` の解決
-//! （[`FileSystem`] の取得）と、`devices://` に並べるデバイス一覧を担う。
+//! One instance is shared app-wide with [`Arc`], and it takes charge of resolving
+//! `wpd://<device name>/…` (obtaining the [`FileSystem`]) and of the device list lined up under
+//! `devices://`.
 //!
-//! 他の接続型ホルダー（`SftpConnections` 等）と違い、**保存する接続も資格情報も無い**。
-//! デバイスはつながっていれば OS が列挙するので、解決のたびに列挙して名前で引く。
+//! Unlike the other connection holders (`SftpConnections` etc.), **it has neither saved
+//! connections nor credentials**. The OS enumerates devices as long as they are connected, so on
+//! every resolution it enumerates and looks up by name.
 //!
-//! # デバイス名
+//! # Device names
 //!
-//! URL のホスト部は利用者向けの名前（フレンドリ名）にする——アドレスバーで読めて手で打て、
-//! 履歴にもそのまま残る。同じ名前の端末が 2 台つながっていたら、PnP ID の順で 2 台目以降に
-//! ` (2)`, ` (3)` … を付ける（[`assign_names`]）。PnP ID は端末のシリアル番号を含むので、
-//! 同じ 2 台がつながっている限り、抜き差ししても同じ側に同じ名前が付く。
+//! The host part of the URL is the user-facing name (the friendly name) — it can be read in the
+//! address bar, typed by hand, and stays as it is in the history. If two devices with the same name
+//! are connected, ` (2)`, ` (3)` … are appended from the second one on, in PnP ID order
+//! ([`assign_names`]). A PnP ID contains the device's serial number, so as long as the same two
+//! devices are connected, the same name goes to the same one even after unplugging and replugging.
 //!
-//! ただし名前は**そのときつながっている顔ぶれ**で決まる。同名の端末が後から加わる・外れると、
-//! 既存の端末の名前が ` (2)` 付きへ（あるいはその逆へ）変わり、開いていたタブや履歴の
-//! `wpd://名前/…` は別の端末を指しうる。名前が変わった端末の FS は作り直す（[`WpdDevices::resolve`]）
-//! ——古い名前を持ったままの FS を使い回すと、一覧の各行が古い名前（＝別の端末）の場所を名乗る。
+//! However, a name is decided by **the set of devices connected at that moment**. When a device of
+//! the same name joins later or leaves, the name of an existing device changes to one with ` (2)`
+//! (or the reverse), and a `wpd://name/…` in an open tab or in the history can point to a
+//! different device. The file system of a device whose name changed is rebuilt
+//! ([`WpdDevices::resolve`]) — reusing a file system that still holds the old name would make
+//! each row of a listing claim a location under the old name (= a different device).
 
 use super::com::{DeviceInfo, enumerate_devices};
 use super::provider::{WPD_SCHEME, WpdProvider};
@@ -28,33 +33,38 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-/// プールの接続確立へ渡す値。WPD の `Open` にはタイムアウトを指定する口が無く、`connect` は
-/// これを使わない——**WPD の操作に上限は掛かっていない**（応答しない端末を待つのはドライバー任せ）。
-/// プールの構築に値が要るので、他の接続型と同じ値を置いてある。
+/// The value handed to the pool's connection establishment. WPD's `Open` has no slot to specify a
+/// timeout, and `connect` does not use this — **no upper limit is applied to WPD operations**
+/// (waiting for an unresponsive device is left to the driver). A value is needed to build the pool,
+/// so the same value as the other connection file systems is put here.
 const TIMEOUT: Duration = Duration::from_secs(30);
-/// プールに残すセッション数。MTP は 1 デバイスへの要求を直列に処理するので多くは要らない。
+/// The number of sessions left in the pool. MTP processes requests to one device serially, so not
+/// many are needed.
 const MAX_IDLE: usize = 2;
-/// フレンドリ名が取れなかったデバイスの名前。
+/// The name of a device whose friendly name could not be obtained.
 const FALLBACK_NAME: &str = "Device";
 
-/// `devices://` に並べる 1 台。
+/// One device lined up under `devices://`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WpdDeviceEntry {
-    /// URL のホスト部に使う名前（重複時は連番付き）。
+    /// The name used for the host part of the URL (numbered when duplicated).
     pub name: String,
-    /// 端末の同一性（#2758）。名前は顔ぶれでずれるので、抜き差しの前後の突き合わせはこちらで行う。
+    /// The identity of the device (#2758). Names shift with the set of connected devices, so the
+    /// matching before and after unplugging and replugging is done with this.
     pub pnp_id: String,
 }
 
-/// 抜き差しの前後の列挙の差（#2758、[`diff_device_snapshots`]）。名前はどれも URL のホスト部。
+/// The difference between the enumerations before and after unplugging and replugging (#2758,
+/// [`diff_device_snapshots`]). Every name is the host part of the URL.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DeviceChanges {
-    /// 抜かれた端末の（前回の）名前。
+    /// The (previous) names of the devices that were unplugged.
     pub gone: Vec<String>,
-    /// つながったままで名前がずれた端末の（前回の名前, 今回の名前）。同名の端末が加わる・外れると
-    /// 連番（` (2)`）が付け替わる（[`assign_names`]）。
+    /// (previous name, current name) of the devices that stayed connected but whose names shifted.
+    /// When a device of the same name joins or leaves, the sequence number (` (2)`) is
+    /// reassigned ([`assign_names`]).
     pub renamed: Vec<(String, String)>,
-    /// 新しくつながった端末の（今回の）名前。
+    /// The (current) names of the newly connected devices.
     pub arrived: Vec<String>,
 }
 
@@ -64,10 +74,11 @@ impl DeviceChanges {
     }
 }
 
-/// 前回と今回の列挙を **PnP ID で**突き合わせる（#2758）。
+/// Matches the previous and current enumerations **by PnP ID** (#2758).
 ///
-/// 名前で突き合わせない理由はモジュール doc のとおり: 同名の端末が加わると既存の端末の名前が
-/// ` (2)` へずれ、名前が同じでも別の端末を指しうる。
+/// The reason for not matching by name is as in the module doc: when a device of the same name
+/// joins, the name of an existing device shifts to ` (2)`, and even the same name can point to a
+/// different device.
 pub fn diff_device_snapshots(old: &[WpdDeviceEntry], new: &[WpdDeviceEntry]) -> DeviceChanges {
     let new_by_id: HashMap<&str, &str> = new
         .iter()
@@ -92,11 +103,11 @@ pub fn diff_device_snapshots(old: &[WpdDeviceEntry], new: &[WpdDeviceEntry]) -> 
     changes
 }
 
-/// 列挙結果に URL 用の名前を付ける。順序は PnP ID 順。
+/// Gives the enumeration result names for URLs. The order is PnP ID order.
 ///
-/// 名前の中の `/` と `\` は `_` にする（パスの区切りと読まれるため）。同じ名前（大文字小文字を
-/// 区別しない）が続いたら ` (2)` から番号を振る。番号付きの名前が別の端末の実名と重なる場合は
-/// 次の番号へ進む。
+/// `/` and `\` in a name become `_` (because they would be read as path separators). When the same
+/// name (case-insensitive) continues, numbers are assigned from ` (2)`. If a numbered name
+/// collides with the real name of another device, it advances to the next number.
 pub(crate) fn assign_names(mut devices: Vec<DeviceInfo>) -> Vec<(DeviceInfo, String)> {
     devices.sort_by_key(|d| d.pnp_id.to_lowercase());
     let bases: Vec<String> = devices
@@ -115,7 +126,8 @@ pub(crate) fn assign_names(mut devices: Vec<DeviceInfo>) -> Vec<(DeviceInfo, Str
     for (device, base) in devices.into_iter().zip(bases) {
         let mut name = base.clone();
         let mut n = 2;
-        // 照合（`resolve` と `VirtualPath` の等価）と同じく ASCII の大文字小文字だけを畳む。
+        // As with the check (`resolve` and the equality of `VirtualPath`), only ASCII case is
+        // folded.
         while taken.contains(&name.to_ascii_lowercase()) {
             name = format!("{base} ({n})");
             n += 1;
@@ -126,11 +138,13 @@ pub(crate) fn assign_names(mut devices: Vec<DeviceInfo>) -> Vec<(DeviceInfo, Str
     out
 }
 
-/// 接続中のデバイスを名前付きで返す（`devices://` の子）。デバイスとは通信しない。
+/// Returns the connected devices with names (the children of `devices://`). It does not talk to
+/// the devices.
 ///
-/// ホルダーの状態を使わないので自由関数にしてある（セクションの記述子は関数ポインターで
-/// 子を作り、ホルダーを捕まえられない。`wsl_distributions` と同じ形）。列挙に失敗したら
-/// ログに残して空を返す——セクションを開けなくするほどの失敗ではない。
+/// It does not use the holder's state, so it is a free function (the section descriptor builds its
+/// children with a function pointer and cannot capture the holder. The same shape as
+/// `wsl_distributions`). If the enumeration fails, it logs and returns empty — the failure is not
+/// serious enough to make the section unopenable.
 pub fn connected_devices() -> Vec<WpdDeviceEntry> {
     try_connected_devices().unwrap_or_else(|e| {
         log::warn!("WPD: cannot enumerate devices: {e}");
@@ -138,8 +152,9 @@ pub fn connected_devices() -> Vec<WpdDeviceEntry> {
     })
 }
 
-/// [`connected_devices`] の失敗を返す版（#2758）。抜き差しの差分は、列挙の失敗を「0 台」と
-/// 読むと全台を「抜けた」と扱ってしまうので、こちらを使って失敗なら差分を当てない。
+/// The version of [`connected_devices`] that returns the failure (#2758). For the plug/unplug
+/// difference, reading an enumeration failure as "0 devices" would treat all devices as
+/// "unplugged", so this is used and the difference is not applied on failure.
 pub fn try_connected_devices() -> Result<Vec<WpdDeviceEntry>, AppError> {
     Ok(assign_names(enumerate_devices()?)
         .into_iter()
@@ -150,13 +165,13 @@ pub fn try_connected_devices() -> Result<Vec<WpdDeviceEntry>, AppError> {
         .collect())
 }
 
-/// PnP ID → （作ったときの名前, 生成済み [`FileSystem`]）。
+/// PnP ID → (the name at the time it was built, the built [`FileSystem`]).
 type BuiltByDevice = HashMap<String, (String, Arc<dyn FileSystem>)>;
 
-/// 接続中の WPD デバイスの共有ホルダー。
+/// The shared holder of the connected WPD devices.
 pub struct WpdDevices {
-    /// PnP ID → （作ったときの名前, 生成済み [`FileSystem`]）。同じデバイスへはセッションの
-    /// プールを使い回す。名前が変わったら作り直す（モジュール doc）。
+    /// PnP ID → (the name at the time it was built, the built [`FileSystem`]). The session pool is
+    /// reused for the same device. It is rebuilt when the name changes (module doc).
     cache: RwLock<BuiltByDevice>,
 }
 
@@ -173,10 +188,12 @@ impl WpdDevices {
         }
     }
 
-    /// `fs` がこのホルダーの作ったどの端末の FS か（PnP ID）。作っていない FS なら `None`（#2758）。
+    /// Which device's file system `fs` is, among those this holder built (the PnP ID). `None` for a
+    /// file system it did not build (#2758).
     ///
-    /// タブが映している端末は URL の名前ではなく、掴んでいる FS で決まる——抜いた端末のタブは
-    /// URL を変えずに残り、その間に同じ名前を別の端末が引き継ぎうる。
+    /// The device a tab shows is decided not by the name in the URL but by the file system it
+    /// holds — the tab of an unplugged device stays with its URL unchanged, and in the meantime
+    /// another device can take over the same name.
     pub fn device_id_of(&self, fs: &Arc<dyn FileSystem>) -> Option<String> {
         let target = Arc::as_ptr(fs) as *const ();
         self.cache.read().ok()?.iter().find_map(|(id, (_, built))| {
@@ -184,7 +201,8 @@ impl WpdDevices {
         })
     }
 
-    /// テスト用: 端末 `pnp_id` の FS を `name` で作った状態にする。
+    /// For tests: puts the file system of device `pnp_id` into the state of having been built as
+    /// `name`.
     #[cfg(test)]
     pub fn insert_for_test(&self, pnp_id: &str, name: &str, fs: Arc<dyn FileSystem>) {
         self.cache
@@ -193,16 +211,17 @@ impl WpdDevices {
             .insert(pnp_id.to_string(), (name.to_string(), fs));
     }
 
-    /// テスト用の空のホルダー（共有ホルダーを配る引数リレーのテストが使う）。
+    /// An empty holder for tests (used by the test of the argument relay that hands out shared
+    /// holders).
     #[cfg(test)]
     pub fn for_test() -> Arc<Self> {
         Arc::new(Self::new())
     }
 
-    /// `wpd://<name>/` の [`FileSystem`] を返す。つながっていなければ
-    /// [`AppError::DeviceNotConnected`]。
+    /// Returns the [`FileSystem`] of `wpd://<name>/`. If it is not connected,
+    /// [`AppError::DeviceNotConnected`].
     ///
-    /// この時点ではデバイスを開かない（プールの遅延接続）。
+    /// The device is not opened at this point (the pool connects lazily).
     pub fn resolve(&self, name: &str) -> Result<Arc<dyn FileSystem>, AppError> {
         let named = assign_names(enumerate_devices()?);
         let Some((device, name)) = named
@@ -223,7 +242,8 @@ impl WpdDevices {
         let Ok(mut cache) = self.cache.write() else {
             return Ok(Self::build(&device, &name));
         };
-        // 競争で先に（同じ名前で）作られていたらそちらを使う（プールを 2 つ作らない）。
+        // If one was built first (under the same name) in a race, use that one (do not make two
+        // pools).
         if let Some(fs) = cached(&cache) {
             return Ok(fs);
         }
@@ -264,7 +284,7 @@ mod tests {
         assign_names(devices).into_iter().map(|(_, n)| n).collect()
     }
 
-    /// 同じフレンドリ名の 2 台目以降に連番が付く。
+    /// A sequence number is appended from the second device on that has the same friendly name.
     #[test]
     fn duplicate_names_get_numbered() {
         assert_eq!(
@@ -277,7 +297,8 @@ mod tests {
         );
     }
 
-    /// 列挙順が変わっても、同じ端末には同じ名前が付く（PnP ID 順で決める）。
+    /// Even if the enumeration order changes, the same device gets the same name (decided in PnP ID
+    /// order).
     #[test]
     fn numbering_is_stable_across_enumeration_order() {
         let forward = assign_names(vec![dev("usb#1", "Cam"), dev("usb#2", "Cam")]);
@@ -287,7 +308,8 @@ mod tests {
         assert_eq!(forward[1].1, "Cam (2)");
     }
 
-    /// 連番付きの名前が別の端末の実名と重なれば次の番号へ進む。
+    /// If a numbered name collides with the real name of another device, it advances to the next
+    /// number.
     #[test]
     fn numbered_name_skips_real_name() {
         assert_eq!(
@@ -296,7 +318,7 @@ mod tests {
         );
     }
 
-    /// パス区切りは名前に残さない。空の名前は既定名に。
+    /// Path separators are not left in a name. An empty name becomes the default name.
     #[test]
     fn separators_and_empty_names_are_cleaned() {
         assert_eq!(
@@ -312,7 +334,8 @@ mod tests {
         }
     }
 
-    /// 抜かれた端末は前回の名前で、加わった端末は今回の名前で返る。
+    /// An unplugged device is returned by its previous name, and a newly joined device by its
+    /// current name.
     #[test]
     fn diff_reports_gone_and_arrived() {
         let changes = diff_device_snapshots(
@@ -329,8 +352,9 @@ mod tests {
         );
     }
 
-    /// 同名の端末が加わって既存の端末の名前がずれたら、名前でなく PnP ID で追う: 既存の端末は
-    /// 改名、加わった端末が旧名を引き継ぐ。名前で突き合わせると「Pixel は変化なし」になる。
+    /// When a device of the same name joins and the name of an existing device shifts, it is
+    /// tracked by PnP ID, not by name: the existing device is renamed, and the newly joined device
+    /// takes over the old name. Matching by name would give "Pixel is unchanged".
     #[test]
     fn diff_tracks_name_shift_by_pnp_id() {
         let old = [entry("usb#2", "Pixel")];
@@ -352,7 +376,7 @@ mod tests {
         );
     }
 
-    /// 顔ぶれが同じなら空（並びが違っても）。
+    /// Empty if the set of devices is the same (even if the order differs).
     #[test]
     fn diff_of_same_devices_is_empty() {
         let changes = diff_device_snapshots(
@@ -362,7 +386,8 @@ mod tests {
         assert!(changes.is_empty(), "{changes:?}");
     }
 
-    /// 1 台が外れて同名のもう 1 台の連番が外れる（`Pixel (2)` → `Pixel`）。
+    /// One device leaves and the sequence number of the other device of the same name comes off
+    /// (`Pixel (2)` → `Pixel`).
     #[test]
     fn diff_tracks_number_removed_when_twin_leaves() {
         let changes = diff_device_snapshots(
@@ -379,7 +404,8 @@ mod tests {
         );
     }
 
-    /// つながっていない名前は接続ダイアログへ誘導するエラーでなく専用のエラー。
+    /// A name that is not connected gives a dedicated error, not an error that leads to the
+    /// connection dialog.
     #[test]
     fn unknown_device_is_not_connected() {
         let devices = WpdDevices::new();
@@ -390,9 +416,11 @@ mod tests {
         assert!(matches!(err, AppError::DeviceNotConnected(_)), "{err:?}");
     }
 
-    /// 実機（`#[ignore]`）: アプリと同じ経路（`WpdDevices::resolve` → `ConnectionFileSystem`）で
-    /// 既存ファイルを上書きする。8192 バイトずつ書き、`flush` で確定する（job_manager と同じ形）。
-    /// 他の実機テストと並行させると端末が `ERROR_BUSY` を返すので `--test-threads=1` で回す。
+    /// Real machine (`#[ignore]`): overwrites an existing file through the same route as the app
+    /// (`WpdDevices::resolve` → `ConnectionFileSystem`). It writes 8192 bytes at a time and
+    /// commits with `flush` (the same shape as job_manager). Running it in parallel with other
+    /// real-machine tests makes the device return `ERROR_BUSY`, so run it with
+    /// `--test-threads=1`.
     #[test]
     #[ignore]
     fn live_overwrite_through_filesystem() {
@@ -410,7 +438,7 @@ mod tests {
         let storages = collect_directory(fs.as_ref(), Path::new("/")).unwrap();
         let storage = format!("/{}", storages[0].name);
         let dir = format!("{storage}/nextfiler-live-fs-test");
-        // 前の回が落ちて残したものは消してから作り直す。
+        // Delete what an earlier failed run left behind, then create it again.
         if fs.try_exists(Path::new(&dir)).unwrap() {
             w.delete_items_permanently(&[std::path::PathBuf::from(&dir)], None, None, None, None)
                 .unwrap();
@@ -434,7 +462,8 @@ mod tests {
             drop(writer);
             eprintln!("round {round}: done ({:?})", t.elapsed());
             let listed = collect_directory(fs.as_ref(), Path::new(&dir)).unwrap();
-            // 同名を作らせない端末でも、上書きのたびに 1 件のまま中身が入れ替わる。
+            // Even on a device that does not allow same-name creation, the contents are swapped
+            // with each overwrite while the count stays at 1.
             assert_eq!(listed.len(), 1, "{listed:?}");
             assert_eq!(listed[0].name, "small.bin");
             assert_eq!(listed[0].size, body.len() as u64);
@@ -444,9 +473,10 @@ mod tests {
         assert!(!fs.try_exists(Path::new(&dir)).unwrap());
     }
 
-    /// 実機（`#[ignore]`）: 同じ端末の中のコピー（#2796）を、ジョブと同じストリーミング経路
-    /// （`cross_fs_copy_items`）で新規・上書きの 2 回流す。出所を読み切らずに流すと、
-    /// ダウンロードを開いたままの `begin_upload`（上書きは退避の改名）が `ERROR_BUSY` で拒まれる。
+    /// Real machine (`#[ignore]`): runs a copy within the same device (#2796) twice, as new and as
+    /// overwrite, through the same streaming route as a job (`cross_fs_copy_items`). If it is run
+    /// without reading the source through, the `begin_upload` made while the download is still open
+    /// (for an overwrite, the set-aside rename) is refused with `ERROR_BUSY`.
     #[test]
     #[ignore]
     fn live_copy_within_device_through_streaming() {
@@ -519,10 +549,11 @@ mod tests {
             .unwrap();
     }
 
-    /// 実機（`#[ignore]`）: 同じ端末の中の分割・結合（#2800）を、ジョブと同じ
-    /// `file_split::split_file` / `join_files` で流す。出所を読みながらパートを書く（分割）・
-    /// 出力を開いたままパートを読む（結合）と `ERROR_BUSY` で拒まれる。300 KiB ずつに分けるので
-    /// 最後のパートは端数（申告した長さより短く書くと確定しない）。
+    /// Real machine (`#[ignore]`): runs a split and a join within the same device (#2800) through
+    /// the same `file_split::split_file` / `join_files` as a job. Writing parts while reading the
+    /// source (split), or reading parts while the output is still open (join), is refused with
+    /// `ERROR_BUSY`. It splits into 300 KiB pieces, so the last part is a remainder (writing
+    /// less than the declared length does not commit).
     #[test]
     #[ignore]
     fn live_split_join_within_device() {
@@ -571,7 +602,8 @@ mod tests {
         eprintln!("split: {parts:?} ({:?})", t.elapsed());
         assert_eq!(parts.unwrap().len(), 4);
 
-        // 元のファイルを退けてから、同じフォルダーで結合する（出力名の衝突を避ける）。
+        // Move the original file out of the way, then join in the same folder (to avoid a
+        // collision of the output name).
         w.rename(&src, "original.bin", None).unwrap();
         let t = std::time::Instant::now();
         let joined = join_files(
