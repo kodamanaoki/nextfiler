@@ -1,68 +1,70 @@
-//! S3 の応答 XML 解析とリクエスト XML 組み立て（#407）。
+//! Parsing of S3 response XML and assembling of request XML (#407).
 //!
-//! HTTP にも reqwest にも依存せず、文字列 → 構造体（およびその逆）の純粋変換だけを行う
-//! （ネットワーク無しで単体テストできる）。WebDAV の
-//! [`propfind`](crate::infrastructure::webdav_filesystem::propfind) と同じ方針。
+//! It depends neither on HTTP nor on reqwest and performs only pure conversions of string →
+//! struct (and the reverse), so it can be unit-tested without a network. The same policy as
+//! WebDAV's [`propfind`](crate::infrastructure::webdav_filesystem::propfind).
 //!
-//! 要素は**ローカル名**（接頭辞を除いた名前）で判定する。S3 は既定名前空間
-//! （`http://s3.amazonaws.com/doc/2006-03-01/`）を使い接頭辞を付けないのが通例だが、
-//! S3 互換実装が接頭辞を付けても壊れないようにしておく。
+//! Elements are identified by their **local name** (the name without the prefix). S3 normally uses
+//! the default namespace (`http://s3.amazonaws.com/doc/2006-03-01/`) and attaches no prefix, but
+//! it is arranged not to break even if an S3-compatible implementation attaches one.
 //!
-//! # 同じ名前が階層違いで出てくる
+//! # The same name appears at different levels
 //!
-//! `ListObjectsV2` の応答には `<Prefix>` が **2 箇所**現れる——最上位（要求した prefix の
-//! エコーバック）と `<CommonPrefixes>` の中（＝サブフォルダー）。前者をサブフォルダーとして
-//! 拾うと、フォルダーを開くたびに自分自身が子として現れる。そのため本モジュールは
-//! **要素の親子関係**を見て判定する（`<Name>` も `ListBucketResult` 直下ではバケット名、
-//! `<Bucket>` の中ではバケット一覧の 1 件で意味が違う）。
+//! A `ListObjectsV2` response contains `<Prefix>` in **two places** — at the top level (an echo of
+//! the requested prefix) and inside `<CommonPrefixes>` (= a subfolder). If the former were picked
+//! up as a subfolder, the folder itself would appear as its own child every time it is opened. So
+//! this module decides by the **parent-child relationship of the elements** (`<Name>` too has
+//! different meanings: directly under `ListBucketResult` it is the bucket name, and inside
+//! `<Bucket>` it is one entry of the bucket list).
 
 use crate::domain::error::AppError;
 use quick_xml::Reader;
 use quick_xml::events::Event;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// `ListBuckets` が返すバケット 1 件。
+/// One bucket returned by `ListBuckets`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct BucketEntry {
     pub name: String,
     pub creation_date: Option<SystemTime>,
 }
 
-/// `ListObjectsV2` が返すオブジェクト 1 件。
+/// One object returned by `ListObjectsV2`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ObjectEntry {
-    /// バケット内の完全なキー（`photos/2026/a.jpg`）。
+    /// The full key inside the bucket (`photos/2026/a.jpg`).
     pub key: String,
     pub size: u64,
     pub last_modified: Option<SystemTime>,
 }
 
-/// `ListObjectsV2` の 1 ページ。
+/// One page of `ListObjectsV2`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ListObjectsPage {
-    /// `<CommonPrefixes><Prefix>` ＝ サブフォルダー（末尾に区切り `/` が付いたまま）。
+    /// `<CommonPrefixes><Prefix>` = a subfolder (with the separator `/` still at the end).
     pub common_prefixes: Vec<String>,
-    /// `<Contents>` ＝ オブジェクト。
+    /// `<Contents>` = an object.
     pub objects: Vec<ObjectEntry>,
-    /// `<NextContinuationToken>`。`<IsTruncated>` が真のときだけ意味を持つ。
+    /// `<NextContinuationToken>`. It is meaningful only when `<IsTruncated>` is true.
     pub next_continuation_token: Option<String>,
 }
 
-/// S3 のエラー応答本文（`<Error>`）。
+/// The body of an S3 error response (`<Error>`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct S3ErrorBody {
-    /// `NoSuchKey` / `NoSuchBucket` / `AccessDenied` / `SignatureDoesNotMatch` など。
+    /// `NoSuchKey` / `NoSuchBucket` / `AccessDenied` / `SignatureDoesNotMatch`, etc.
     pub code: String,
     pub message: String,
 }
 
-/// 要素のローカル名（接頭辞を除いた名前）を返す。大小はそのまま
-/// （S3 の要素名は `PascalCase` で固定されており、畳むと `Key` と `key` の区別が消える）。
+/// Returns the local name of an element (the name without the prefix). The case is left as it is
+/// (S3's element names are fixed in `PascalCase`, and folding would erase the distinction between
+/// `Key` and `key`).
 fn local_name(name: &str) -> String {
     name.rsplit(':').next().unwrap_or(name).to_string()
 }
 
-/// ISO 8601 / RFC 3339（`2009-10-12T17:50:30.000Z`）を [`SystemTime`] へ変換する。
+/// Converts ISO 8601 / RFC 3339 (`2009-10-12T17:50:30.000Z`) to a [`SystemTime`].
 fn parse_iso8601(text: &str) -> Option<SystemTime> {
     let timestamp = chrono::DateTime::parse_from_rfc3339(text.trim())
         .ok()?
@@ -70,45 +72,51 @@ fn parse_iso8601(text: &str) -> Option<SystemTime> {
     if timestamp >= 0 {
         Some(UNIX_EPOCH + Duration::from_secs(timestamp as u64))
     } else {
-        // 1970 年より前は扱わない（WebDAV 側の解析と同じ判断）。
+        // Dates before 1970 are not handled (the same decision as the WebDAV-side parsing).
         None
     }
 }
 
-/// [`walk`] が呼び出し側へ渡す 1 イベント。
+/// One event that [`walk`] hands to the caller.
 ///
-/// テキストとレコード確定を**同じクロージャ**へ渡すのは、両者が同じ「組み立て中の
-/// レコード」を触るため（2 つのクロージャに分けると同時可変借用になる）。
+/// Text and the finalization of a record are passed to the **same closure** because both touch the
+/// same "record under assembly" (splitting them into two closures would make simultaneous mutable
+/// borrows).
 enum Node<'a> {
-    /// 要素のテキスト。`path` は開いている要素のローカル名のスタックで、末尾が
-    /// このテキストを持つ要素。
+    /// The text of an element. `path` is the stack of the local names of the open elements, and
+    /// its last entry is the element that holds this text.
     Text(&'a [String], &'a str),
-    /// 要素を閉じた直後。`path` は閉じた要素を含む（レコードの確定に使う）。
+    /// Right after an element is closed. `path` includes the closed element (used to finalize a
+    /// record).
     End(&'a [String]),
 }
 
-/// XML を読み進めながら、要素パス（ローカル名のスタック）付きのイベントを `visit` へ渡す。
+/// Reads through the XML and passes events with the element path (a stack of local names) to
+/// `visit`.
 ///
-/// # テキストは要素ごとに貯めてから 1 度だけ渡す
+/// # Text is accumulated per element and passed only once
 ///
-/// quick-xml は実体参照（`&amp;` 等）を [`Event::GeneralRef`] として**テキストとは別の
-/// イベント**で返すため、`Event::Text` をそのまま使うと `a &amp; b` が `"a "` と `" b"` に
-/// 割れる。1 つずつ渡すと受け手は代入で上書きしてしまい（`a & b/c&lt;d&gt;.txt` が
-/// `.txt` になる）、実体参照を含むキーが静かに壊れる。
+/// quick-xml returns entity references (`&amp;` etc.) as [`Event::GeneralRef`], **an event
+/// separate from the text**, so using `Event::Text` as it is would split `a &amp; b` into `"a "`
+/// and `" b"`. If they were passed one by one, the receiver would overwrite by assignment (`a &
+/// b/c&lt;d&gt;.txt` would become `.txt`), and a key containing an entity reference would break
+/// silently.
 ///
-/// そこで要素ごとにバッファを積み、`GeneralRef` を復元しながら連結して、要素を閉じるときに
-/// [`Node::Text`] を 1 度だけ渡す。
+/// So a buffer is accumulated per element, concatenated while restoring the `GeneralRef`, and
+/// [`Node::Text`] is passed only once when the element is closed.
 ///
-/// # 前後の空白は落とさない
+/// # Leading and trailing whitespace is not dropped
 ///
-/// **S3 のキーは前後に空白を含められる。** `" report.txt"` と `"report.txt"` は別オブジェクト
-/// なので、ここで `trim()` すると一覧から得たパスで別のオブジェクトを操作し、本物へは
-/// 二度と辿り着けなくなる。よって渡すのは**生のテキスト**で、`trim()` は数値・真偽・日時など
-/// 空白が意味を持たない値の側（各 parser）で行う。
+/// **An S3 key can contain leading and trailing whitespace.** `" report.txt"` and `"report.txt"`
+/// are different objects, so if `trim()` were done here, the path obtained from a listing would
+/// operate on a different object, and the real one could never be reached again. So what is
+/// passed is the **raw text**, and `trim()` is done on the side of values where whitespace has no
+/// meaning, such as numbers, booleans and dates (each parser).
 ///
-/// 代わりに「要素の入れ子で生じる整形用の空白」を落とすため、**子要素を持つ要素には
-/// [`Node::Text`] を渡さない**（葉要素だけがテキストを持つ、という XML の使い方に依存する）。
-/// `trim()` して空なら捨てる形にしないのは、空白だけのキー（S3 では有効）が消えるため。
+/// Instead, to drop "the formatting whitespace produced by the nesting of elements", **no
+/// [`Node::Text`] is passed for an element that has child elements** (this depends on the way XML
+/// is used where only leaf elements hold text). The reason it is not done by "trim and discard if
+/// empty" is that a key consisting only of whitespace (valid in S3) would disappear.
 fn walk<F>(xml: &str, what: &str, mut visit: F) -> Result<(), AppError>
 where
     F: FnMut(Node<'_>),
@@ -116,12 +124,12 @@ where
     let mut reader = Reader::from_reader(xml.as_bytes());
 
     let mut path: Vec<String> = Vec::new();
-    /// 開いている 1 要素のテキスト蓄積と、子要素を持ったか。
+    /// The accumulated text of one open element, and whether it has had a child.
     struct Pending {
         text: String,
         has_child: bool,
     }
-    // `path` と同じ深さ。
+    // The same depth as `path`.
     let mut texts: Vec<Pending> = Vec::new();
     let mut buf = Vec::new();
 
@@ -151,7 +159,8 @@ where
                 visit(Node::End(&path));
                 path.pop();
             }
-            // 空要素（`<LastModified/>`）は開始と終了が同時に来る。テキストは持たない。
+            // An empty element (`<LastModified/>`) delivers its start and end at the same time. It
+            // holds no text.
             Event::Empty(e) => {
                 if let Some(parent) = texts.last_mut() {
                     parent.has_child = true;
@@ -165,14 +174,15 @@ where
                     top.text.push_str(&t);
                 }
             }
-            // CDATA はそのまま本文として扱う。
+            // CDATA is treated as body text as it is.
             Event::CData(t) => {
                 if let Some(top) = texts.last_mut() {
                     top.text.push_str(&t);
                 }
             }
-            // 実体参照・文字参照。`&name;` の形へ戻してから解決する
-            // （数値文字参照 `&#x41;` も同じ経路で扱える）。
+            // Entity references and character references. Restore them to the form `&name;` and
+            // then resolve (a numeric character reference `&#x41;` can be handled by the same
+            // route).
             Event::GeneralRef(r) => {
                 let resolved = quick_xml::escape::unescape(&format!("&{};", &*r))
                     .map_err(|e| invalid(&e))?
@@ -189,22 +199,22 @@ where
     Ok(())
 }
 
-/// 要素パスの末尾が `parent/child` の並びかを返す。
+/// Returns whether the end of the element path is the sequence `parent/child`.
 fn ends_with(path: &[String], parent: &str, child: &str) -> bool {
     path.len() >= 2 && path[path.len() - 1] == child && path[path.len() - 2] == parent
 }
 
-/// `ListBuckets` の 1 ページ。
+/// One page of `ListBuckets`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ListBucketsPage {
     pub buckets: Vec<BucketEntry>,
-    /// `<ContinuationToken>`（**`NextContinuationToken` ではない**。`ListObjectsV2` と
-    /// 要素名が違うので取り違えると 1 ページ目で打ち切ってしまう）。
-    /// 続きがあるときだけ返る（`IsTruncated` に当たる要素は無い）。
+    /// `<ContinuationToken>` (**not `NextContinuationToken`**. The element name differs from
+    /// `ListObjectsV2`, and mixing them up cuts the listing off at the first page). It is returned
+    /// only when there is more (there is no element corresponding to `IsTruncated`).
     pub continuation_token: Option<String>,
 }
 
-/// `ListAllMyBucketsResult` を解析して 1 ページ分を返す。
+/// Parses `ListAllMyBucketsResult` and returns one page.
 pub fn parse_list_buckets(xml: &str) -> Result<ListBucketsPage, AppError> {
     let mut page = ListBucketsPage::default();
     let buckets = &mut page.buckets;
@@ -212,15 +222,15 @@ pub fn parse_list_buckets(xml: &str) -> Result<ListBucketsPage, AppError> {
     let mut token: Option<String> = None;
 
     walk(xml, "ListBuckets", |node| match node {
-        // 最上位の `<ContinuationToken>`。`<Bucket>` の中には現れない。
+        // The top-level `<ContinuationToken>`. It does not appear inside `<Bucket>`.
         Node::Text(path, text)
             if path.last().is_some_and(|n| n == "ContinuationToken")
                 && !path.iter().any(|n| n == "Bucket") =>
         {
             token = Some(text.trim().to_string());
         }
-        // `<Buckets><Bucket><Name>`。`<Owner><DisplayName>` と取り違えない。
-        // バケット名は DNS 規則で空白を含められないので trim してよい。
+        // `<Buckets><Bucket><Name>`. Do not mix it up with `<Owner><DisplayName>`. A bucket name
+        // cannot contain whitespace under the DNS rules, so trimming is fine.
         Node::Text(path, text) if ends_with(path, "Bucket", "Name") => {
             current.name = text.trim().to_string();
         }
@@ -228,7 +238,7 @@ pub fn parse_list_buckets(xml: &str) -> Result<ListBucketsPage, AppError> {
             current.creation_date = parse_iso8601(text);
         }
         Node::End(path) if path.last().is_some_and(|n| n == "Bucket") => {
-            // 名前の無いバケットは意味を成さないので捨てる。
+            // A bucket without a name is meaningless, so discard it.
             if current.name.is_empty() {
                 current = BucketEntry::default();
             } else {
@@ -242,17 +252,19 @@ pub fn parse_list_buckets(xml: &str) -> Result<ListBucketsPage, AppError> {
     Ok(page)
 }
 
-/// `ListBucketResult`（ListObjectsV2）を解析して 1 ページ分を返す。
+/// Parses `ListBucketResult` (ListObjectsV2) and returns one page.
 pub fn parse_list_objects_v2(xml: &str) -> Result<ListObjectsPage, AppError> {
     let mut page = ListObjectsPage::default();
     let mut current = ObjectEntry::default();
-    // `<IsTruncated>` が偽なら継続トークンは無視する（返してくるサーバーがあるため）。
+    // If `<IsTruncated>` is false, the continuation token is ignored (because some servers return
+    // one anyway).
     let mut is_truncated = false;
     let mut token: Option<String> = None;
 
     walk(xml, "ListObjectsV2", |node| match node {
-        // **キーは生のまま。** S3 のキーは前後に空白を含められ、`" a.txt"` と `"a.txt"` は
-        // 別オブジェクト。trim すると一覧から得たパスで別物を操作することになる。
+        // **The key stays raw.** An S3 key can contain leading and trailing whitespace, and
+        // `" a.txt"` and `"a.txt"` are different objects. Trimming would make the path obtained
+        // from a listing operate on a different object.
         Node::Text(path, text) if ends_with(path, "Contents", "Key") => {
             current.key = text.to_string();
         }
@@ -262,15 +274,17 @@ pub fn parse_list_objects_v2(xml: &str) -> Result<ListObjectsPage, AppError> {
         Node::Text(path, text) if ends_with(path, "Contents", "LastModified") => {
             current.last_modified = parse_iso8601(text);
         }
-        // 最上位の `<Prefix>`（要求のエコーバック）はここに来ない。
-        // キーと同じ理由で生のまま（フォルダー名も前後空白を持ちうる）。
+        // The top-level `<Prefix>` (the echo of the request) does not come here. It stays raw for
+        // the same reason as the key (a folder name can also have leading and trailing
+        // whitespace).
         Node::Text(path, text) if ends_with(path, "CommonPrefixes", "Prefix") => {
             page.common_prefixes.push(text.to_string());
         }
         Node::Text(path, text) if path.last().is_some_and(|n| n == "IsTruncated") => {
             is_truncated = text.trim().eq_ignore_ascii_case("true");
         }
-        // 継続トークンは不透明な識別子で空白に意味は無い。整形して返すサーバーに備えて畳む。
+        // The continuation token is an opaque identifier and whitespace has no meaning in it. Trim
+        // it to prepare for servers that return formatted output.
         Node::Text(path, text) if path.last().is_some_and(|n| n == "NextContinuationToken") => {
             token = Some(text.trim().to_string());
         }
@@ -288,16 +302,17 @@ pub fn parse_list_objects_v2(xml: &str) -> Result<ListObjectsPage, AppError> {
     Ok(page)
 }
 
-/// `<Error>` 本文を解析する。`<Error>` を含まなければ `None`。
+/// Parses an `<Error>` body. `None` if it does not contain `<Error>`.
 ///
-/// **本文が空でも、XML でなくても `None` を返す**（HTML のエラーページを返すプロキシが
-/// 間に入ることがあるため、解析失敗を呼び出し側のエラーにしない）。
+/// **It returns `None` even when the body is empty or is not XML** (a proxy that returns an HTML
+/// error page may sit in between, so a parse failure is not made an error for the caller).
 pub fn parse_error(xml: &str) -> Option<S3ErrorBody> {
     let mut error = S3ErrorBody::default();
     let mut seen = false;
 
     let result = walk(xml, "Error", |node| match node {
-        // コードは `match` の分岐に使うので必ず畳む（空白が混ざると全部が未知コード扱いになる）。
+        // The code is used for the branches of a `match`, so always trim it (if whitespace got in,
+        // everything would be treated as an unknown code).
         Node::Text(path, text) if ends_with(path, "Error", "Code") => {
             error.code = text.trim().to_string();
             seen = true;
@@ -316,7 +331,7 @@ pub fn parse_error(xml: &str) -> Option<S3ErrorBody> {
     }
 }
 
-/// `InitiateMultipartUploadResult` から `UploadId` を取り出す。
+/// Extracts the `UploadId` from `InitiateMultipartUploadResult`.
 pub fn parse_upload_id(xml: &str) -> Result<String, AppError> {
     let mut upload_id: Option<String> = None;
     walk(xml, "InitiateMultipartUpload", |node| {
@@ -333,26 +348,26 @@ pub fn parse_upload_id(xml: &str) -> Result<String, AppError> {
     })
 }
 
-/// `CopyObjectResult` / `CopyPartResult` から `ETag` を取り出す。
+/// Extracts the `ETag` from `CopyObjectResult` / `CopyPartResult`.
 ///
-/// **`ETag` の有無が成功の判定に要る**——S3 はサーバーサイドコピーで
-/// `200 OK` を返してから本文にエラーを書くことがあるため（長時間のコピーで接続を
-/// 保つ設計上の都合）。ステータスだけを見ると失敗を成功と読む。
+/// **The presence of the `ETag` is needed to judge success** — S3 may return `200 OK` for a
+/// server-side copy and then write an error into the body (a design necessity to keep the
+/// connection alive during a long copy). Looking only at the status reads a failure as a success.
 pub fn parse_copy_result_etag(xml: &str) -> Option<String> {
     let mut etag: Option<String> = None;
     let result = walk(xml, "CopyResult", |node| {
         if let Node::Text(path, text) = node
             && path.last().is_some_and(|n| n == "ETag")
         {
-            // ETag はそのまま `CompleteMultipartUpload` の本文へ載せるので、
-            // 整形由来の空白が混じると `InvalidPart` になる。畳んでおく。
+            // The ETag is put into the body of `CompleteMultipartUpload` as it is, so formatting
+            // whitespace getting in would give `InvalidPart`. Trim it.
             etag = Some(text.trim().to_string());
         }
     });
     result.ok().and(etag)
 }
 
-/// XML のテキストとして安全な形へエスケープする。
+/// Escapes into a form that is safe as XML text.
 fn escape_text(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for c in value.chars() {
@@ -368,10 +383,10 @@ fn escape_text(value: &str) -> String {
     out
 }
 
-/// `CompleteMultipartUpload` のリクエスト本文を組み立てる。
+/// Builds the request body of `CompleteMultipartUpload`.
 ///
-/// `parts` は `(パート番号, ETag)`。**パート番号の昇順**でなければ S3 は
-/// `InvalidPartOrder` を返す。
+/// `parts` is `(part number, ETag)`. S3 returns `InvalidPartOrder` unless it is in **ascending
+/// order of part number**.
 pub fn build_complete_multipart_upload(parts: &[(u32, String)]) -> String {
     let mut xml = String::from("<CompleteMultipartUpload>");
     for (number, etag) in parts {

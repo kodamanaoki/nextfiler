@@ -1,23 +1,24 @@
-//! S3 接続の共有ホルダー（#407）。
+//! The shared holder of S3 connections (#407).
 //!
-//! アプリ全体で 1 インスタンスを [`Arc`] 共有し、スキーム解決（[`FileSystem`] の取得）と
-//! 接続プロファイル／資格情報の永続化を集約する。WebDAV の
-//! [`WebDavConnections`](crate::infrastructure::webdav_filesystem::WebDavConnections) と同型で、
-//! HTTP のため接続プールは持たない（reqwest の内部プールが担う）。
+//! One instance is shared across the whole app as an [`Arc`], and it gathers scheme resolution
+//! (obtaining a [`FileSystem`]) and the persistence of connection profiles / credentials. It is of
+//! the same type as WebDAV's
+//! [`WebDavConnections`](crate::infrastructure::webdav_filesystem::WebDavConnections), and since it
+//! is HTTP it has no connection pool (reqwest's internal pool handles that).
 //!
-//! # エンドポイント同一性
+//! # Endpoint identity
 //!
-//! **(scheme, host, port, アクセスキー ID)** で識別する。WebDAV と違ってユーザー（＝アクセス
-//! キー ID）を identity に含めるのは、同じエンドポイントを**複数アカウントで同時に使う**のが
-//! S3 では普通だから（仕事用と個人用の AWS アカウント、MinIO の複数ユーザーなど）。
-//! `VirtualPath::S3` も `user` を保持しており、そちらと対応が取れる。
+//! It is identified by **(scheme, host, port, access key ID)**. Unlike WebDAV, the user (= the
+//! access key ID) is included in the identity because using the same endpoint **with several
+//! accounts at the same time** is normal for S3 (a work and a personal AWS account, several users
+//! of MinIO, and so on). `VirtualPath::S3` also holds `user`, so the two correspond.
 //!
 //! # TLS
 //!
-//! 証明書は Windows / rustls の通常の検証に委ねる（FTPS・WebDAV のような指紋 TOFU は
-//! 持たない）。対象が AWS・Wasabi・R2 といった**公的 CA の証明書を持つサービス**であり、
-//! 自己署名の S3 互換サーバーは開発用途で平文 `s3http://` を使えるため。自己署名 HTTPS の
-//! エンドポイントは本 Issue のスコープ外。
+//! Certificates are left to the normal verification of Windows / rustls (there is no fingerprint
+//! TOFU as in FTPS and WebDAV). This is because the targets are services such as AWS, Wasabi and R2
+//! that **have certificates from a public CA**, and a self-signed S3-compatible server can use
+//! plain `s3http://` for development. Self-signed HTTPS endpoints are out of scope for this Issue.
 
 use crate::domain::connection_profile::ConnectionProfile;
 use crate::domain::connection_registry::ConnectionRegistry;
@@ -33,26 +34,26 @@ use crate::infrastructure::s3_filesystem::sigv4::SigningCredentials;
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
-/// `s3://` / `s3http://` のスキーム文字列を `secure` から返す。
+/// Returns the `s3://` / `s3http://` scheme string from `secure`.
 pub(crate) fn scheme_str(secure: bool) -> &'static str {
     if secure { "s3" } else { "s3http" }
 }
 
-/// `secure` に応じた既定ポート（HTTPS 443 / HTTP 80）。
+/// The default port according to `secure` (HTTPS 443 / HTTP 80).
 pub fn default_port(secure: bool) -> u16 {
     S3Endpoint::default_port(secure)
 }
 
-/// (secure, host, port, アクセスキー ID) から S3 のエンドポイントプロファイルを組み立てる。
+/// Builds the S3 endpoint profile from (secure, host, port, access key ID).
 ///
-/// アクセスキー ID を **`username` と `path` の両方**に入れる。`username` は表示・
-/// 再接続用、`path` は [`ConnectionProfile::credential_key`] が
-/// `scheme/host/port/path` からしかキーを作らないため——ここに入れないと、同じ
-/// エンドポイントの別アカウントが**同じ DPAPI ファイルを奪い合う**。
+/// The access key ID goes into **both `username` and `path`**. `username` is for display and
+/// reconnection; `path` is because [`ConnectionProfile::credential_key`] builds the key only from
+/// `scheme/host/port/path` — without it here, different accounts on the same endpoint would
+/// **fight over the same DPAPI file**.
 ///
-/// S3 の接続 identity を決める**単一ソース**。接続管理 UI（#1329）は編集で接続先が
-/// 置き換わったかを [`ConnectionProfile::same_endpoint`] で判定するため、ここから作った
-/// プロファイルを使う。
+/// This is the **single source** that decides the connection identity of S3. The connection
+/// management UI (#1329) uses the profile built here, because it judges with
+/// [`ConnectionProfile::same_endpoint`] whether an edit replaced the connection target.
 pub fn endpoint_profile(
     host: &str,
     port: u16,
@@ -71,7 +72,7 @@ pub fn endpoint_profile(
     }
 }
 
-/// 資格情報から署名用の値を取り出す。S3 はアクセスキー方式のみを受け付ける。
+/// Extracts the values for signing from the credentials. S3 accepts only the access-key method.
 fn signing_credentials(credential: Option<&Credential>) -> Result<SigningCredentials, AppError> {
     match credential {
         Some(Credential::AccessKey {
@@ -83,8 +84,8 @@ fn signing_credentials(credential: Option<&Credential>) -> Result<SigningCredent
             secret_access_key: secret_access_key.clone(),
             region: region.clone(),
         }),
-        // 匿名アクセスは扱わない。S3 は署名なしの要求を（公開バケットの GET を除き）
-        // 受け付けず、一覧すら取れないため、資格情報なしで繋いでも何も見えない。
+        // Anonymous access is not handled. S3 does not accept an unsigned request (except a GET on
+        // a public bucket) and cannot even list, so connecting without credentials shows nothing.
         _ => Err(AppError::AuthenticationError(
             "S3 requires an access key ID and a secret access key"
                 .to_string()
@@ -93,11 +94,11 @@ fn signing_credentials(credential: Option<&Credential>) -> Result<SigningCredent
     }
 }
 
-/// S3 接続の共有ホルダー。
+/// The shared holder of S3 connections.
 pub struct S3Connections {
-    /// プロファイル（JSON）／資格情報（DPAPI）の永続化。
+    /// Persistence of the profiles (JSON) / credentials (DPAPI).
     repository: S3ConnectionRepository,
-    /// エンドポイント（`credential_key`）→ 生成済み [`FileSystem`] のキャッシュ。
+    /// A cache of endpoint (`credential_key`) → generated [`FileSystem`].
     cache: RwLock<HashMap<String, CachedFileSystem<dyn FileSystem>>>,
 }
 
@@ -108,7 +109,7 @@ impl Default for S3Connections {
 }
 
 impl S3Connections {
-    /// 既定パスのリポジトリでホルダーを構築する。
+    /// Builds the holder with the repository at the default path.
     pub fn new() -> Self {
         Self {
             repository: S3ConnectionRepository::new(),
@@ -116,7 +117,8 @@ impl S3Connections {
         }
     }
 
-    /// テスト用: 一時パスのリポジトリを注入して構築する（実データを汚さない）。
+    /// For tests: builds it by injecting a repository at a temporary path (so real data is not
+    /// polluted).
     #[cfg(test)]
     pub(super) fn with_repository(repository: S3ConnectionRepository) -> Self {
         Self {
@@ -125,22 +127,22 @@ impl S3Connections {
         }
     }
 
-    /// テスト用: 既定パスのホルダーを `Arc` で返す（配線テストのダミー用）。
+    /// For tests: returns a holder at the default path as an `Arc` (a dummy for wiring tests).
     #[cfg(test)]
     pub(crate) fn for_test() -> Arc<Self> {
         Arc::new(Self::new())
     }
 
-    /// クライアントを組み立てる（この時点では接続しない）。
+    /// Assembles the client (it does not connect at this point).
     ///
-    /// アドレス指定形式（path-style / virtual-hosted）の**既定**はホスト名から導く
-    /// （[`S3Endpoint::default_path_style`]）。ユーザーに選ばせないのは、対象として
-    /// 挙がっているサービス（AWS / Wasabi / R2 / MinIO）はいずれも既定で正しく動き、
-    /// 設定項目を 1 つ増やすほうが取り違えの余地を作るため。
+    /// The **default** addressing style (path-style / virtual-hosted) is derived from the host name
+    /// ([`S3Endpoint::default_path_style`]). The user is not made to choose because all the
+    /// services named as targets (AWS / Wasabi / R2 / MinIO) work correctly with the default, and
+    /// adding one more setting would create room for mix-ups.
     ///
-    /// 既定が virtual-hosted でも、**バケット名が DNS 名にできないときは
-    /// リクエスト単位で path-style へ落ちる**（[`S3Endpoint::use_path_style`]）。
-    /// ドット入りバケットが HTTPS の wildcard 証明書に一致しない問題はここで吸収する。
+    /// Even when the default is virtual-hosted, **when the bucket name cannot be a DNS name it
+    /// falls back to path-style per request** ([`S3Endpoint::use_path_style`]). The problem that a
+    /// dotted bucket does not match the HTTPS wildcard certificate is absorbed there.
     fn build_client(
         &self,
         host: &str,
@@ -157,7 +159,7 @@ impl S3Connections {
         S3Client::new(endpoint, signing_credentials(credential)?)
     }
 
-    /// プロファイルと資格情報から [`FileSystem`] を構築する。
+    /// Builds a [`FileSystem`] from the profile and the credentials.
     fn build_fs(
         &self,
         profile: &ConnectionProfile,
@@ -170,22 +172,24 @@ impl S3Connections {
         Ok(Arc::new(S3FileSystem::new(Arc::new(client), label)))
     }
 
-    /// 資格情報を事前検証する（実際に S3 を 1 回叩く）。
+    /// Verifies the credentials in advance (it actually calls S3 once).
     ///
-    /// [`register`](Self::register) は遅延接続のため資格情報が誤っていてもその時点では
-    /// 失敗しない。接続ダイアログのフローでは register の**前に**本関数で確かめ、失敗なら
-    /// 即時に提示して保存・キャッシュを回避する（WebDAV の `probe_auth` と同じ役割）。
+    /// [`register`](Self::register) connects lazily, so it does not fail at that point even if the
+    /// credentials are wrong. In the connection dialog's flow, this function is used to check
+    /// **before** register, and on failure it presents the error immediately so that saving and
+    /// caching are avoided (the same role as WebDAV's `probe_auth`).
     ///
-    /// # 何を投げるかは「開始バケットを指定したか」で変える
+    /// # What is sent depends on whether a starting bucket was specified
     ///
-    /// **`ListBuckets` に固定してはいけない。** あれは `s3:ListAllMyBuckets` という
-    /// **別のアクション**を要求する。特定のバケットにだけ権限を与えたアクセスキー
-    /// （最小権限として普通の構成）はそこで 403 になり、接続を登録することすらできない。
+    /// **It must not be fixed to `ListBuckets`.** That requires `s3:ListAllMyBuckets`, **a
+    /// different action**. An access key granted permission only for a specific bucket (a normal
+    /// configuration under least privilege) gets a 403 there and cannot even register the
+    /// connection.
     ///
-    /// - 開始パスにバケットが含まれる → **そのバケットを 1 件だけ列挙**して確かめる
-    ///   （`s3:ListBucket` だけで通る）。
-    /// - バケット未指定（ルートから始める） → `ListBuckets`。ルート一覧を出すには
-    ///   どのみちこの権限が要るので、ここで確かめるのが正しい。
+    /// - The starting path contains a bucket → check by **listing just one entry of that bucket**
+    ///   (it passes with `s3:ListBucket` alone).
+    /// - No bucket specified (starting from the root) → `ListBuckets`. Showing the root listing
+    ///   needs this permission anyway, so checking it here is correct.
     pub fn probe_auth(
         &self,
         host: &str,
@@ -206,8 +210,8 @@ impl S3Connections {
         Ok(())
     }
 
-    /// 接続ダイアログの確立後に呼ぶ: プロファイル（＋任意で資格情報）を永続化し、
-    /// [`FileSystem`] を生成してキャッシュし、それを返す。
+    /// Called after the connection dialog is established: persists the profile (and optionally the
+    /// credentials), generates and caches a [`FileSystem`], and returns it.
     pub fn register(
         &self,
         host: &str,
@@ -223,8 +227,9 @@ impl S3Connections {
         if save_credentials {
             self.repository.save_credential(&profile, &credential)?;
         } else {
-            // 「保存しない」は**状態の宣言**。以前保存した `.dat` を残すと、編集でチェックを
-            // 外しても古いシークレットキーで再起動後も自動再接続できてしまう（#1329 のレビュー指摘）。
+            // "Do not save" is a **declaration of state**. If a previously saved `.dat` were left,
+            // then even after unchecking it in an edit, the app could still reconnect automatically
+            // after a restart with the old secret key (a review finding of #1329).
             self.repository.delete_credential(&profile)?;
         }
         let key = profile.credential_key();
@@ -232,8 +237,9 @@ impl S3Connections {
             username: profile.username.clone(),
             credential: Some(credential.clone()),
         };
-        // 登録内容が変わったときだけ置き換えて旧を retire する（#2877）。同じなら既存を返す
-        // ——資格情報を変えない繋ぎ直しで、旧インスタンスを握る実行中のジョブを落とさないため。
+        // Replace and retire the old one only when the registration changed (#2877). If it is the
+        // same, return the existing one — so that a reconnect that does not change the credentials
+        // does not bring down a running job that holds the old instance.
         if let Some((fs, existing)) = self.cache.read().unwrap().get(&key)
             && *existing == registration
         {
@@ -246,31 +252,33 @@ impl S3Connections {
             .unwrap()
             .insert(key, (fs.clone(), registration));
         if let Some((old, _)) = replaced {
-            // 変わった登録内容で置き換えられた旧インスタンスは無効化する（古いシークレットキーで
-            // 通信を続けさせない）。S3 の identity はアクセスキー ID まで含むので、ここで置き換わる
-            // のはシークレットキー・リージョンだけを変えた再登録。
+            // The old instance replaced by the changed registration is retired (so that it does not
+            // keep communicating with the old secret key). The identity of S3 includes the access
+            // key ID, so what gets replaced here is a re-registration that changed only the secret
+            // key or the region.
             old.retire();
         }
         Ok(fs)
     }
 
-    /// 保存済み接続プロファイルの一覧を返す（接続管理 UI #1329 と [`ConnectionRegistry`] 用）。
+    /// Returns the list of saved connection profiles (for the connection management UI #1329 and
+    /// [`ConnectionRegistry`]).
     pub fn list(&self) -> Vec<ConnectionProfile> {
         self.repository.load_all()
     }
 
-    /// エンドポイント (secure, host, port, アクセスキー ID) の [`FileSystem`] を解決する
-    /// （スキーム解決から呼ぶ）。
+    /// Resolves the [`FileSystem`] of the endpoint (secure, host, port, access key ID) (called from
+    /// scheme resolution).
     ///
-    /// キャッシュヒットならそれを返す。未キャッシュなら保存済みプロファイル／資格情報から
-    /// 遅延生成する（アプリ再起動後も保存済み資格情報で再接続できる）。プロファイルが
-    /// 未保存なら [`AppError::ConnectionNotRegistered`] を返し、呼び出し側
-    /// （ナビゲーション）が接続ダイアログへ誘導する。
+    /// On a cache hit it returns that. If not cached, it generates one lazily from the saved
+    /// profile / credentials (so it can reconnect with the saved credentials even after the app
+    /// restarts). If the profile is not saved, it returns [`AppError::ConnectionNotRegistered`] and
+    /// the caller (navigation) guides the user to the connection dialog.
     ///
-    /// `access_key_id` が空（`s3://host/bucket` のようにアドレスバーへ直接入力された形）の
-    /// ときは、**そのエンドポイントに登録済みの接続が 1 つだけなら**それを使う。複数ある
-    /// ときはどれを指しているか決められないので未接続として扱う（黙って先頭を選ぶと、
-    /// 意図しないアカウントで操作してしまう）。
+    /// When `access_key_id` is empty (the form typed directly into the address bar, such as
+    /// `s3://host/bucket`), **if exactly one connection is registered for that endpoint**, that one
+    /// is used. If there are several, it cannot decide which one is meant, so it is treated as not
+    /// connected (silently picking the first would operate on an unintended account).
     pub fn resolve(
         &self,
         host: &str,
@@ -293,16 +301,18 @@ impl S3Connections {
             port,
             access_key_id,
         )?;
-        // アクセスキー ID を省いたパスも、絞り込んだプロファイルのキャッシュを先に見る（#2877）。
-        // 見ずに作り直すと、解決のたびに別インスタンスが retire されないまま上書きで捨てられ、
-        // 再登録で retire されたものをタブが掴み続け、付け替えの同一性比較も成り立たない。
+        // A path that omits the access key ID also looks at the cache of the narrowed-down profile
+        // first (#2877). If it rebuilt without looking, every resolution would throw away a
+        // different instance by overwriting it without retiring it, a tab would keep holding the one
+        // retired by a re-registration, and the identity comparison for swapping would not hold.
         if let Some((fs, _)) = self.cache.read().unwrap().get(&profile.credential_key()) {
             return Ok(fs.clone());
         }
 
         let credential = self.repository.load_credential(&profile);
-        // 資格情報が読めない（保存しない選択をした／DPAPI の復号に失敗した）ときは
-        // 「未接続」として扱い、接続ダイアログへ誘導させる（WebDAV と同じ判断）。
+        // When the credentials cannot be read (the user chose not to save them / DPAPI decryption
+        // failed), treat it as "not connected" and guide the user to the connection dialog (the
+        // same decision as WebDAV).
         let Some(credential) = credential else {
             return Err(AppError::ConnectionNotRegistered(format!(
                 "{scheme}://{host}:{port}"
@@ -322,8 +332,9 @@ impl S3Connections {
     }
 }
 
-/// `scheme://host:port`（＋空でなければ `access_key_id`）に一致する保存済みプロファイルを 1 件に絞る。
-/// 0 件は未登録、複数件は曖昧（黙って先頭を選ばない）。
+/// Narrows the saved profiles that match `scheme://host:port` (plus `access_key_id` if it is not
+/// empty) down to one. Zero is unregistered, several is ambiguous (the first is not silently
+/// picked).
 fn select_profile(
     profiles: Vec<ConnectionProfile>,
     scheme: &str,
@@ -364,12 +375,12 @@ impl ConnectionRegistry for S3Connections {
             .contains_key(&profile.credential_key())
     }
 
-    /// キャッシュから外し、**外したインスタンスを無効化する**（#1593）。
+    /// Removes it from the cache and **retires the removed instance** (#1593).
     ///
-    /// S3 は HTTP のため接続プールを持たないが、その代わり [`S3Client`] がアクセスキーを
-    /// 保持している。キャッシュから外すだけでは、既に `Arc` を配ったタブや実行中ジョブが
-    /// **消したはずの資格情報のまま通信を続けられる**。[`FileSystem::retire`] がクライアントを
-    /// 無効化して、そこも塞ぐ。
+    /// S3 has no connection pool because it is HTTP, but in exchange the [`S3Client`] holds the
+    /// access key. Merely removing it from the cache would let a tab or a running job that already
+    /// received the `Arc` **keep communicating with the credentials that were supposed to be
+    /// erased**. [`FileSystem::retire`] retires the client and closes that gap as well.
     fn disconnect(&self, profile: &ConnectionProfile) {
         let removed = self
             .cache
@@ -381,12 +392,13 @@ impl ConnectionRegistry for S3Connections {
         }
     }
 
-    /// S3 は証明書 TOFU を持たない（公的 CA の検証に委ねる）ため、消すのはプロファイルと
-    /// 資格情報の 2 点。
+    /// S3 has no certificate TOFU (it leaves verification to a public CA), so what is erased is the
+    /// two items: the profile and the credentials.
     ///
-    /// 資格情報を先に消し、**失敗したらプロファイルは残したまま中断する**。プロファイルを先に
-    /// （あるいは失敗を無視して）消すと、一覧から行だけが消えて UI から同じ操作をやり直せなく
-    /// なり、消したかったシークレットキーが孤児として残る。
+    /// The credentials are erased first, and **on failure it aborts while leaving the profile in
+    /// place**. If the profile were erased first (or the failure were ignored), only the row would
+    /// disappear from the list, the same operation could not be redone from the UI, and the secret
+    /// key that was meant to be erased would remain as an orphan.
     fn forget(&self, profile: &ConnectionProfile) -> Result<(), AppError> {
         ConnectionRegistry::disconnect(self, profile);
         self.repository.delete_credential(profile)?;

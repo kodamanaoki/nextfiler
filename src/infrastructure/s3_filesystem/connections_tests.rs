@@ -1,8 +1,8 @@
-//! [`connections`](super) の単体テスト。
+//! Unit tests of [`connections`](super).
 //!
-//! DPAPI を伴う保存はユーザーの実データ領域へ書くため、ここでは**保存を伴わない経路**
-//! （プロファイルの組み立て・解決の分岐・資格情報種別のガード）だけを見る。
-//! 実際の保存・復号は実機検証で確かめる。
+//! Saving with DPAPI writes into the user's real data area, so here we look only at the **routes
+//! that involve no saving** (assembling the profile, the branches of resolution, the guard on the
+//! credentials kind). Actual saving and decryption are checked in in-app verification.
 
 use super::*;
 use crate::domain::credential::CredentialKind;
@@ -23,15 +23,15 @@ fn access_key(id: &str) -> Credential {
 
 #[test]
 fn test_scheme_and_default_port_follow_secure() {
-    // **短いほうが HTTPS**（FTP / WebDAV とは逆）。
+    // **The shorter one is HTTPS** (the opposite of FTP / WebDAV).
     assert_eq!(scheme_str(true), "s3");
     assert_eq!(scheme_str(false), "s3http");
     assert_eq!(default_port(true), 443);
     assert_eq!(default_port(false), 80);
 }
 
-/// アクセスキー ID が `credential_key` に効くこと。効かないと、同じエンドポイントの
-/// 別アカウントが同じ DPAPI ファイルを奪い合う。
+/// The access key ID affects `credential_key`. If it did not, different accounts on the same
+/// endpoint would fight over the same DPAPI file.
 #[test]
 fn test_endpoint_profile_puts_the_access_key_in_the_credential_key() {
     let profile = endpoint_profile("s3.example.com", 443, "AKIA1", true);
@@ -47,14 +47,16 @@ fn test_endpoint_profile_omits_empty_access_key() {
     assert_eq!(profile.path, None);
 }
 
-/// 実データディレクトリの DPAPI ファイルと衝突しないホスト名（`.invalid` は予約 TLD）。
+/// A host name that does not collide with the DPAPI files of the real data directory (`.invalid`
+/// is a reserved TLD).
 const TEST_HOST: &str = "s3-registry-test.invalid";
 
-/// **切断・削除は、既に配った `Arc` まで無効化する**（#1593）。
+/// **Disconnecting or deleting retires even the `Arc` that was already handed out** (#1593).
 ///
-/// S3 はクライアントがアクセスキーを保持しているため、キャッシュから外すだけでは
-/// 「一覧では未接続なのに、開いているタブからは消したはずの資格情報で操作できる」状態が
-/// 残る。見るのはホルダーの状態ではなく、**配った側から操作できなくなること**。
+/// In S3 the client holds the access key, so merely removing it from the cache leaves the state
+/// "the list shows it as not connected, yet an open tab can still operate with the credentials
+/// that were supposed to be erased". What is checked is not the state of the holder but that
+/// **operations from the side that was handed the `Arc` become impossible**.
 #[test]
 fn test_releasing_a_connection_retires_the_filesystem_already_handed_out() {
     for release in [
@@ -75,17 +77,18 @@ fn test_releasing_a_connection_retires_the_filesystem_already_handed_out() {
                 handed_out.get_item(std::path::Path::new("/my-bucket/k")),
                 Err(AppError::FileSystemRetired(_))
             ),
-            "手放した接続の FS は、配った先から操作できてはいけない"
+            "the FS of a released connection must not be operable from where it was handed out"
         );
     }
 }
 
-/// #2877: 同じエンドポイントの再登録（接続管理の編集でアクセスキー ID を変えずにシークレット
-/// キーを直した場合）は、既に配った旧インスタンスを無効化する。キャッシュの置き換えだけだと、
-/// タブや実行中ジョブが掴んだ旧 FS が古いシークレットキーで通信を続けてしまう。
+/// #2877: Re-registering the same endpoint (the case where an edit in connection management fixed
+/// the secret key without changing the access key ID) retires the old instance that was already
+/// handed out. With only a replacement in the cache, the old FS held by a tab or a running job
+/// would keep communicating with the old secret key.
 ///
-/// アクセスキー ID を変えた編集は identity ごと変わるので、ここではなく
-/// `ConnectionManagerService::forget_replaced` の削除が旧インスタンスを無効化する。
+/// An edit that changed the access key ID changes the whole identity, so it is not here but the
+/// deletion in `ConnectionManagerService::forget_replaced` that retires the old instance.
 #[test]
 fn test_reregistering_the_same_endpoint_retires_the_filesystem_already_handed_out() {
     let dir = tempfile::tempdir().unwrap();
@@ -107,30 +110,32 @@ fn test_reregistering_the_same_endpoint_retires_the_filesystem_already_handed_ou
             handed_out.get_item(std::path::Path::new("/my-bucket/k")),
             Err(AppError::FileSystemRetired(_))
         ),
-        "置き換えられた旧インスタンスは、配った先から操作できてはいけない"
+        "the replaced old instance must not be operable from where it was handed out"
     );
-    // current に get_item は呼ばない（実接続を試みるため）。キャッシュ上の現行であることだけ見る。
+    // Do not call get_item on current (it would try a real connection). Only check that it is the
+    // current one in the cache.
     let resolved = conns.resolve(TEST_HOST, 443, "AKIA1", true).unwrap();
     assert!(
         std::ptr::eq(
             Arc::as_ptr(&resolved) as *const (),
             Arc::as_ptr(&current) as *const ()
         ),
-        "キャッシュ上の現行インスタンスは再登録で返った FS"
+        "the current instance in the cache is the FS returned by the re-registration"
     );
     assert!(
         !std::ptr::eq(
             Arc::as_ptr(&handed_out) as *const (),
             Arc::as_ptr(&current) as *const ()
         ),
-        "再登録で新しいインスタンスが作られる"
+        "the re-registration creates a new instance"
     );
 }
 
-/// #2877: 資格情報もユーザー名も変えない繋ぎ直し（接続管理の編集で何も変えずに OK 等）は、
-/// 配ったインスタンスを置き換えない——retire すると、それを握って実行中のジョブが次のファイルで
-/// `FileSystemRetired` になって途中で落ちる。同一インスタンスであることだけを見る
-/// （`get_item` は実接続を試みるので呼ばない）。
+/// #2877: A reconnect that changes neither the credentials nor the user name (pressing OK in a
+/// connection management edit without changing anything, etc.) does not replace the instance that
+/// was handed out — if it were retired, a running job holding it would get `FileSystemRetired` at
+/// the next file and fail midway. Only the fact that it is the same instance is checked (`get_item`
+/// is not called because it tries a real connection).
 #[test]
 fn test_reconnecting_with_the_same_registration_keeps_the_filesystem_already_handed_out() {
     let dir = tempfile::tempdir().unwrap();
@@ -146,7 +151,7 @@ fn test_reconnecting_with_the_same_registration_keeps_the_filesystem_already_han
             Arc::as_ptr(&handed_out) as *const (),
             Arc::as_ptr(&again) as *const ()
         ),
-        "同じ登録内容の再登録は、配布済みのインスタンスを返す"
+        "re-registering the same content returns the instance already handed out"
     );
     let resolved = conns.resolve(TEST_HOST, 443, "AKIA1", true).unwrap();
     assert!(
@@ -154,14 +159,15 @@ fn test_reconnecting_with_the_same_registration_keeps_the_filesystem_already_han
             Arc::as_ptr(&resolved) as *const (),
             Arc::as_ptr(&handed_out) as *const ()
         ),
-        "キャッシュ上のインスタンスも配布済みのまま"
+        "the instance in the cache also stays the one handed out"
     );
 }
 
-/// #2877: アクセスキー ID を省いたパス（`s3://host/bucket`）の解決は、絞り込んだプロファイルの
-/// キャッシュ済みインスタンスを返す。作り直すと、再登録で retire されたものをタブが掴み続け、
-/// 付け替えの同一性比較も成り立たない（保存しない登録は資格情報が無いので作り直せず、
-/// 未接続エラーになっていた）。
+/// #2877: Resolving a path that omits the access key ID (`s3://host/bucket`) returns the cached
+/// instance of the narrowed-down profile. If it rebuilt instead, a tab would keep holding the one
+/// retired by a re-registration, and the identity comparison for swapping would not hold (a
+/// registration that is not saved has no credentials and could not be rebuilt, which used to end
+/// in a not-connected error).
 #[test]
 fn test_resolving_without_the_access_key_returns_the_registered_instance() {
     let dir = tempfile::tempdir().unwrap();
@@ -178,14 +184,15 @@ fn test_resolving_without_the_access_key_returns_the_registered_instance() {
     ));
 }
 
-/// #1329: 切断はキャッシュから外すだけで、保存済み接続は残す。
+/// #1329: Disconnecting only removes it from the cache and leaves the saved connection.
 #[test]
 fn test_registry_disconnect_keeps_the_saved_connection() {
     let dir = tempfile::tempdir().unwrap();
     let conns = connections(dir.path());
     let profile = endpoint_profile(TEST_HOST, 443, "AKIA1", true);
 
-    // save_credentials=false: プロファイル JSON（一時パス）だけを書き、DPAPI は触らない。
+    // save_credentials=false: writes only the profile JSON (at a temporary path) and does not
+    // touch DPAPI.
     conns
         .register(TEST_HOST, 443, true, access_key("AKIA1"), false)
         .unwrap();
@@ -196,12 +203,12 @@ fn test_registry_disconnect_keeps_the_saved_connection() {
     assert_eq!(
         ConnectionRegistry::list(&conns).len(),
         1,
-        "切断で保存済み接続が消えてはいけない"
+        "disconnecting must not erase the saved connection"
     );
 }
 
-/// #1329: 同じエンドポイントの別アカウントを巻き添えにしない
-/// （S3 の identity はアクセスキー ID まで含む）。
+/// #1329: Another account on the same endpoint is not dragged along (the identity of S3 includes
+/// the access key ID).
 #[test]
 fn test_registry_forget_keeps_the_other_account_on_the_same_endpoint() {
     let dir = tempfile::tempdir().unwrap();
@@ -221,7 +228,7 @@ fn test_registry_forget_keeps_the_other_account_on_the_same_endpoint() {
     assert_eq!(
         rest[0].username.as_deref(),
         Some("AKIA2"),
-        "別アカウントは残る: {rest:?}"
+        "the other account remains: {rest:?}"
     );
     assert!(ConnectionRegistry::is_mounted(
         &conns,
@@ -229,7 +236,8 @@ fn test_registry_forget_keeps_the_other_account_on_the_same_endpoint() {
     ));
 }
 
-/// S3 はアクセスキー方式のみ。他の資格情報種別は署名を組めないので手前で弾く。
+/// S3 accepts only the access-key method. Other credential kinds cannot form a signature, so they
+/// are rejected up front.
 #[test]
 fn test_only_access_key_credentials_are_accepted() {
     assert!(signing_credentials(Some(&access_key("AKIA1"))).is_ok());
@@ -244,7 +252,8 @@ fn test_only_access_key_credentials_are_accepted() {
     );
 }
 
-/// リージョンは署名の資格情報スコープに入るので、そのまま署名側へ渡ること。
+/// The region goes into the credential scope of the signature, so it must be passed through to the
+/// signing side as it is.
 #[test]
 fn test_signing_credentials_carry_the_region() {
     let credential = Credential::AccessKey {
@@ -257,16 +266,17 @@ fn test_signing_credentials_carry_the_region() {
     assert_eq!(signing.access_key_id, "AKIA1");
 }
 
-/// **`probe_auth` は開始バケットが分かるならそれを列挙して検証する。**
+/// **When the starting bucket is known, `probe_auth` verifies by listing it.**
 ///
-/// `ListBuckets` に固定すると `s3:ListAllMyBuckets` を持たない最小権限キー
-/// （特定バケットにだけ権限を与えた通常の構成）が接続を登録すらできない。別アクションなので、
-/// バケットの一覧権限があっても 403 になる。
+/// If it were fixed to `ListBuckets`, a least-privilege key without `s3:ListAllMyBuckets` (a normal
+/// configuration granting permission only for a specific bucket) could not even register the
+/// connection. It is a different action, so it gets a 403 even if the key has the permission to
+/// list the bucket.
 #[test]
 fn test_probe_auth_uses_the_bucket_when_one_is_given() {
     let mut server = mockito::Server::new();
     let url = url::Url::parse(&server.url()).unwrap();
-    // アカウント全体の一覧は拒否される（最小権限キーの再現）。
+    // The listing of the whole account is rejected (reproducing a least-privilege key).
     let list_all = server
         .mock("GET", "/")
         .match_query(mockito::Matcher::Any)
@@ -274,7 +284,7 @@ fn test_probe_auth_uses_the_bucket_when_one_is_given() {
         .with_body("<Error><Code>AccessDenied</Code><Message>no ListAllMyBuckets</Message></Error>")
         .expect(0)
         .create();
-    // 指定バケットの一覧は通る。
+    // The listing of the specified bucket passes.
     let list_bucket = server
         .mock("GET", "/my-bucket")
         .match_query(mockito::Matcher::Any)
@@ -293,14 +303,14 @@ fn test_probe_auth_uses_the_bucket_when_one_is_given() {
             Some("my-bucket"),
             &access_key("AKIA1"),
         )
-        .expect("バケット指定なら ListBuckets を投げずに検証できること");
+        .expect("with a bucket specified, it must verify without sending ListBuckets");
 
     list_all.assert();
     list_bucket.assert();
 }
 
-/// バケット未指定（ルートから始める接続）は `ListBuckets` で検証する
-/// ——ルート一覧を出すにはどのみちその権限が要るため。
+/// With no bucket specified (a connection that starts from the root), it verifies with
+/// `ListBuckets` — because showing the root listing needs that permission anyway.
 #[test]
 fn test_probe_auth_falls_back_to_list_buckets_at_the_root() {
     let mut server = mockito::Server::new();
@@ -323,7 +333,7 @@ fn test_probe_auth_falls_back_to_list_buckets_at_the_root() {
             None,
             &access_key("AKIA1"),
         )
-        .expect("ルート指定なら ListBuckets で検証する");
+        .expect("with the root specified, it verifies with ListBuckets");
 
     list_all.assert();
 }
@@ -332,20 +342,20 @@ fn test_probe_auth_falls_back_to_list_buckets_at_the_root() {
 fn test_resolve_unregistered_endpoint_reports_not_connected() {
     let dir = tempfile::tempdir().unwrap();
     let conns = connections(dir.path());
-    // `dyn FileSystem` は Debug を実装しないため match で確かめる。
+    // `dyn FileSystem` does not implement Debug, so check with a match.
     match conns.resolve("s3.example.com", 443, "AKIA1", true) {
         Err(AppError::ConnectionNotRegistered(_)) => {}
         Err(other) => panic!("expected ConnectionNotRegistered, got {other:?}"),
-        Ok(_) => panic!("未登録エンドポイントは解決できないはず"),
+        Ok(_) => panic!("an unregistered endpoint should not resolve"),
     }
 }
 
-/// アクセスキー ID を省いた入力（`s3://host/bucket`）は、その host に登録が
-/// **1 つだけ**なら解決してよい。
+/// An input that omits the access key ID (`s3://host/bucket`) may be resolved if there is
+/// **exactly one** registration for that host.
 #[test]
 fn test_resolve_without_access_key_uses_the_only_registered_connection() {
     let mine = endpoint_profile("s3.example.com", 443, "AKIA1", true);
-    // 別ホスト・別スキーム・別ポートは絞り込みで落ちること。
+    // A different host, scheme or port is dropped by the narrowing.
     let profiles = vec![
         endpoint_profile("other.example.com", 443, "AKIA9", true),
         endpoint_profile("s3.example.com", 443, "AKIA9", false),
@@ -354,7 +364,7 @@ fn test_resolve_without_access_key_uses_the_only_registered_connection() {
     ];
 
     let selected = select_profile(profiles, scheme_str(true), "s3.example.com", 443, "")
-        .expect("登録が 1 つだけなら絞り込める");
+        .expect("it can be narrowed down if there is only one registration");
     assert_eq!(selected.username, mine.username);
     assert_eq!(selected.host, "s3.example.com");
 
@@ -365,12 +375,12 @@ fn test_resolve_without_access_key_uses_the_only_registered_connection() {
         443,
         "",
     )
-    .expect("1 件だけの Vec でも解決できる");
+    .expect("a Vec with just one entry also resolves");
     assert_eq!(only.username.as_deref(), Some("AKIA1"));
 }
 
-/// **同じエンドポイントに複数アカウントがあるとき、黙って先頭を選ばない。**
-/// 選ぶと意図しないアカウントで削除・上書きをしてしまう。
+/// **When the same endpoint has several accounts, the first is not silently picked.** Picking one
+/// would delete or overwrite with an unintended account.
 #[test]
 fn test_resolve_without_access_key_is_ambiguous_when_several_are_registered() {
     let dir = tempfile::tempdir().unwrap();
@@ -387,11 +397,12 @@ fn test_resolve_without_access_key_is_ambiguous_when_several_are_registered() {
             assert_eq!(endpoint, "s3://s3.example.com:443");
         }
         Err(other) => panic!("got {other:?}"),
-        Ok(_) => panic!("どのアカウントか決められないはず"),
+        Ok(_) => panic!("it should not be able to decide which account is meant"),
     }
 }
 
-/// `s3://` と `s3http://` は別エンドポイント。片方の登録でもう片方が解決されないこと。
+/// `s3://` and `s3http://` are different endpoints. A registration of one must not resolve the
+/// other.
 #[test]
 fn test_secure_and_plain_do_not_resolve_each_other() {
     let dir = tempfile::tempdir().unwrap();
@@ -405,6 +416,6 @@ fn test_secure_and_plain_do_not_resolve_each_other() {
             assert_eq!(endpoint, "s3http://host:443");
         }
         Err(other) => panic!("got {other:?}"),
-        Ok(_) => panic!("平文側は未登録のはず"),
+        Ok(_) => panic!("the plain side should be unregistered"),
     }
 }

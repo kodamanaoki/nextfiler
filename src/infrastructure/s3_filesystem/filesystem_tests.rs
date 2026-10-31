@@ -1,13 +1,14 @@
-//! [`filesystem`](super) の単体テスト（mockito のモックサーバーに対して実行）。
+//! Unit tests of [`filesystem`](super) (run against a mockito mock server).
 //!
-//! 重点は 3 つ:
+//! There are three points of emphasis:
 //!
-//! 1. **フラットなキー空間を階層に見せる写像**（`CommonPrefixes` ＝ フォルダー、
-//!    フォルダーマーカーを中身として出さない）。
-//! 2. **衝突解決**。S3 には「既存なら失敗する」書き込みが無いので、事前確認を怠ると
-//!    既存を無確認で壊す（#1153）。
-//! 3. **バケット境界のガード**。ルート直下の作成・削除はバケット操作になるため、
-//!    生の API エラーではなく理由の分かるエラーで止める。
+//! 1. **The mapping that shows a flat key space as a hierarchy** (`CommonPrefixes` = folders, and
+//!    the folder marker is not shown as content).
+//! 2. **Conflict resolution.** S3 has no write that "fails if it already exists", so neglecting
+//!    the prior check would corrupt an existing item without confirmation (#1153).
+//! 3. **The guard on the bucket boundary.** Creating or deleting directly under the root is a
+//!    bucket operation, so it is stopped with an error whose reason is clear instead of a raw API
+//!    error.
 
 use super::*;
 use crate::domain::file_system::VecSink;
@@ -34,10 +35,11 @@ fn fs_for(server: &mockito::Server) -> S3FileSystem {
     S3FileSystem::new(Arc::new(client), "minio.local".to_string())
 }
 
-/// 「このプレフィックスの配下には何も無い」を返す一覧モック。
+/// A listing mock that returns "there is nothing under this prefix".
 ///
-/// `expand_source` は**オブジェクトとフォルダーの同名衝突を検出するため常に一覧も引く**ので、
-/// ファイルを対象にするテストにも空の一覧応答が要る。
+/// `expand_source` **always fetches the listing too, in order to detect a same-name collision
+/// between an object and a folder**, so tests that target a file also need an empty listing
+/// response.
 fn mock_empty_listing(server: &mut mockito::Server, bucket: &str) -> mockito::Mock {
     server
         .mock("GET", format!("/{bucket}").as_str())
@@ -53,7 +55,7 @@ fn list(fs: &S3FileSystem, path: &str) -> Vec<FileItem> {
     sink.items
 }
 
-/// 常に指定の選択を返す競合 UI。
+/// A conflict UI that always returns the specified choice.
 struct FixedChoice(OverwriteChoice);
 
 impl JobUiDelegate for FixedChoice {
@@ -62,7 +64,7 @@ impl JobUiDelegate for FixedChoice {
     }
 }
 
-// ─── 一覧 ────────────────────────────────────────────────────────────
+// ─── Listing ─────────────────────────────────────────────────────────
 
 #[test]
 fn test_list_root_shows_buckets_as_folders() {
@@ -84,12 +86,12 @@ fn test_list_root_shows_buckets_as_folders() {
     assert_eq!(items.len(), 2);
     assert!(
         items.iter().all(|i| i.is_dir()),
-        "バケットはフォルダーに見せる"
+        "buckets are shown as folders"
     );
-    // 名前順に整える（S3 の返却順に依存しない）。
+    // Arranged in name order (not dependent on the order S3 returns).
     assert_eq!(items[0].name, "alpha");
     assert_eq!(items[1].name, "zeta");
-    // 子のパスは `/バケット`。
+    // The child's path is `/bucket`.
     assert_eq!(items[0].path.to_string_lossy(), "/alpha");
 }
 
@@ -112,7 +114,7 @@ fn test_list_folder_maps_common_prefixes_to_folders() {
     let fs = fs_for(&server);
     let items = list(&fs, "/b/photos");
     assert_eq!(items.len(), 2);
-    // フォルダー優先。
+    // Folders first.
     assert_eq!(items[0].name, "2026");
     assert!(items[0].is_dir());
     assert_eq!(items[0].path.to_string_lossy(), "/b/photos/2026");
@@ -121,8 +123,8 @@ fn test_list_folder_maps_common_prefixes_to_folders() {
     assert_eq!(items[1].size, 10);
 }
 
-/// **フォルダーマーカーを中身として出さない。** 出すと、フォルダーを開くたびに
-/// 自分自身が子として並び、際限なく潜れてしまう。
+/// **The folder marker is not shown as content.** If shown, the folder itself would line up as a
+/// child every time it is opened, and one could descend endlessly.
 #[test]
 fn test_list_hides_the_folder_marker_object() {
     let mut server = mockito::Server::new();
@@ -144,11 +146,12 @@ fn test_list_hides_the_folder_marker_object() {
     assert_eq!(
         items.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(),
         vec!["a.jpg"],
-        "フォルダーマーカーは中身に出さない"
+        "the folder marker is not shown as content"
     );
 }
 
-/// 一覧はページを跨いで全件返すこと（`IsTruncated` の続きを取りに行く）。
+/// The listing returns everything across pages (it goes to fetch the continuation of
+/// `IsTruncated`).
 #[test]
 fn test_list_follows_continuation_token() {
     let mut server = mockito::Server::new();
@@ -189,11 +192,11 @@ fn test_list_follows_continuation_token() {
     let names: Vec<String> = list(&fs, "/b").into_iter().map(|i| i.name).collect();
     assert!(
         names.contains(&"a.txt".to_string()),
-        "1 ページ目: {names:?}"
+        "first page: {names:?}"
     );
     assert!(
         names.contains(&"b.txt".to_string()),
-        "2 ページ目: {names:?}"
+        "second page: {names:?}"
     );
 }
 
@@ -215,7 +218,7 @@ fn test_get_item_file() {
     assert_eq!(item.size, 42);
 }
 
-/// マーカーの無い**暗黙フォルダー**もフォルダーとして解決できること。
+/// An **implicit folder** without a marker can also be resolved as a folder.
 #[test]
 fn test_get_item_implicit_folder() {
     let mut server = mockito::Server::new();
@@ -236,7 +239,7 @@ fn test_get_item_implicit_folder() {
 
     let fs = fs_for(&server);
     let item = fs.get_item(Path::new("/b/photos")).unwrap();
-    assert!(item.is_dir(), "配下にキーがあればフォルダー");
+    assert!(item.is_dir(), "it is a folder if there are keys below it");
     assert_eq!(item.name, "photos");
 }
 
@@ -257,8 +260,8 @@ fn test_get_item_missing_is_path_not_found() {
     assert!(!fs.exists(Path::new("/b/nope")));
 }
 
-/// `try_exists` は `HeadObject` の 404（→ 空の一覧で「無い」を確定）を `Ok(false)` に写す
-/// （#2139）。
+/// `try_exists` maps a 404 of `HeadObject` (→ "does not exist" is settled by an empty listing) to
+/// `Ok(false)` (#2139).
 #[test]
 fn test_try_exists_reports_404_as_false() {
     let mut server = mockito::Server::new();
@@ -274,8 +277,9 @@ fn test_try_exists_reports_404_as_false() {
     assert!(!fs.try_exists(Path::new("/b/nope")).unwrap());
 }
 
-/// 権限・通信・署名の失敗は「無い」に畳まない（#2139）。`dest_exists` が「無い」と読むと
-/// 無確認の上書きへ進むため、`PathNotFound` ではないことまで確かめる。
+/// A permission, communication or signature failure is not collapsed into "does not exist"
+/// (#2139). If `dest_exists` read it as "does not exist" it would go on to an unconfirmed
+/// overwrite, so the test also checks that it is not `PathNotFound`.
 #[test]
 fn test_try_exists_propagates_403_and_exists_folds_it() {
     let mut server = mockito::Server::new();
@@ -287,13 +291,14 @@ fn test_try_exists_propagates_403_and_exists_folds_it() {
     assert!(!fs.exists(Path::new("/b/secret")));
 }
 
-// ─── 作成 ────────────────────────────────────────────────────────────
+// ─── Creation ────────────────────────────────────────────────────────
 
-/// フォルダー作成は `key/` の 0 バイトマーカーを置く。
+/// Creating a folder puts a 0-byte marker named `key/`.
 ///
-/// **親がバケットそのもの（キーが空）でも通る**（#1855）。フルパスを受けていたころは
-/// `S3Location::Object` 決め打ちで弾いており、親を受けるようになった今その判定を写すと
-/// バケット直下の作成を誤って拒む。判定は `create_file` と同じ「バケットがあるか」。
+/// **It also passes when the parent is the bucket itself (the key is empty)** (#1855). When the
+/// full path was received, it was rejected by hard-coding `S3Location::Object`, and now that the
+/// parent is received, copying that check would wrongly refuse creation directly under a bucket.
+/// The check is the same "is there a bucket" as `create_file`.
 #[test]
 fn test_create_dir_puts_a_marker_object() {
     let mut server = mockito::Server::new();
@@ -310,15 +315,16 @@ fn test_create_dir_puts_a_marker_object() {
         .unwrap()
         .create_dir(Path::new("/b"), "photos", None)
         .unwrap();
-    // 返すのは末尾 `/` の無い通常のパス（子を join する親になる）。
+    // What is returned is the ordinary path without a trailing `/` (it becomes the parent to which
+    // children are joined).
     assert_eq!(created.to_string_lossy(), "/b/photos");
     put.assert();
 }
 
-/// 既存のキーの下へ作るときは、親のキーへ名前を足す（#1855）。
+/// When creating under an existing key, the name is appended to the parent's key (#1855).
 ///
-/// 親のキーを落とす実装だとマーカーが `2026/` になってバケット直下へ現れるので、`PUT` の
-/// URL を見れば必ず落ちる。
+/// An implementation that drops the parent's key would make the marker `2026/` and have it appear
+/// directly under the bucket, so looking at the URL of the `PUT` always makes it fail.
 #[test]
 fn test_create_dir_under_a_key_appends_to_the_parent_key() {
     let mut server = mockito::Server::new();
@@ -339,11 +345,12 @@ fn test_create_dir_under_a_key_appends_to_the_parent_key() {
     put.assert();
 }
 
-/// 名前が空なら**何も PUT しない**（#1871）。
+/// If the name is empty, **nothing is PUT** (#1871).
 ///
-/// 関門は [`WritableFileSystem::create_dir`] 側の 1 本だが、S3 で測るのは**素通しの被害が
-/// ここだけ黙るから**である。`join_key("", "")` は空キーになり、マーカーが `/` ＝ **`/` と
-/// いう名前のオブジェクトを実際に置く**。エラーの種類より先に「往復がゼロ」を固定する。
+/// The gate is the single one on the [`WritableFileSystem::create_dir`] side, but it is measured
+/// on S3 because **the damage of a pass-through is silent only here**. `join_key("", "")` becomes
+/// an empty key, and the marker is `/` = **an object named `/` is actually put**. Before the kind
+/// of error, "zero round trips" is pinned.
 #[test]
 fn test_create_dir_with_an_empty_name_puts_nothing_at_the_bucket_root() {
     let mut server = mockito::Server::new();
@@ -357,13 +364,13 @@ fn test_create_dir_with_an_empty_name_puts_nothing_at_the_bucket_root() {
         .unwrap_err();
     assert!(
         matches!(err, AppError::InvalidPath(_)),
-        "InvalidPath で返ること: {err:?}"
+        "must be returned as InvalidPath: {err:?}"
     );
     never.assert();
 }
 
-/// キーの下でも同じ（#1871）。素通しするとマーカーが `photos/` ＝ **親自身のキー**になり、
-/// 何も増えないのに成功として報告される。
+/// The same under a key (#1871). With a pass-through the marker would be `photos/` = **the
+/// parent's own key**, and success would be reported although nothing is added.
 #[test]
 fn test_create_dir_with_an_empty_name_does_not_rewrite_the_parent_marker() {
     let mut server = mockito::Server::new();
@@ -377,7 +384,7 @@ fn test_create_dir_with_an_empty_name_does_not_rewrite_the_parent_marker() {
         .unwrap_err();
     assert!(
         matches!(err, AppError::InvalidPath(_)),
-        "InvalidPath で返ること: {err:?}"
+        "must be returned as InvalidPath: {err:?}"
     );
     never.assert();
 }
@@ -402,9 +409,10 @@ fn test_create_file_puts_an_empty_object() {
     put.assert();
 }
 
-// ─── バケット境界のガード ────────────────────────────────────────────
+// ─── Guard on the bucket boundary ────────────────────────────────────
 
-/// ルート直下のフォルダー作成は**バケット作成**なので、理由の分かるエラーで止める。
+/// Creating a folder directly under the root is **creating a bucket**, so it is stopped with an
+/// error whose reason is clear.
 #[test]
 fn test_create_dir_at_root_is_rejected_with_a_reason() {
     let server = mockito::Server::new();
@@ -417,7 +425,8 @@ fn test_create_dir_at_root_is_rejected_with_a_reason() {
     assert!(err.to_string().contains("bucket"), "got {err}");
 }
 
-/// バケットそのものの削除も同様に止める（誤操作でバケットが消えない）。
+/// Deleting a bucket itself is stopped in the same way (so a mistaken operation does not remove a
+/// bucket).
 #[test]
 fn test_delete_bucket_is_rejected_with_a_reason() {
     let server = mockito::Server::new();
@@ -430,7 +439,7 @@ fn test_delete_bucket_is_rejected_with_a_reason() {
     assert!(err.to_string().contains("bucket"), "got {err}");
 }
 
-// ─── 削除 ────────────────────────────────────────────────────────────
+// ─── Deletion ────────────────────────────────────────────────────────
 
 #[test]
 fn test_delete_file_sends_one_delete() {
@@ -455,7 +464,7 @@ fn test_delete_file_sends_one_delete() {
     delete.assert();
 }
 
-/// **フォルダー削除は配下のキーを 1 件ずつ消す**（S3 に再帰削除は無い）。
+/// **Deleting a folder deletes the keys below it one by one** (S3 has no recursive deletion).
 #[test]
 fn test_delete_folder_removes_every_key_under_the_prefix() {
     let mut server = mockito::Server::new();
@@ -472,8 +481,9 @@ fn test_delete_folder_removes_every_key_under_the_prefix() {
              </ListBucketResult>",
         )
         .create();
-    // マーカー（`photos/`）はプレフィックス列挙に含まれるので **1 回だけ** DELETE される。
-    // 列挙とは別に消しに行くと同じキーへ 2 回飛ぶ（実装当初そうなっていた）。
+    // The marker (`photos/`) is included in the prefix listing, so it is DELETEd **only once**. If
+    // it were also deleted separately from the listing, two DELETEs would go to the same key (the
+    // implementation originally did so).
     let d_marker = server
         .mock("DELETE", "/b/photos/")
         .with_status(204)
@@ -501,7 +511,7 @@ fn test_delete_folder_removes_every_key_under_the_prefix() {
     d_marker.assert();
 }
 
-/// 削除はごみ箱を経由しない → `TrashedItem` は返さない（Undo 対象外）。
+/// Deletion does not go through a trash → no `TrashedItem` is returned (not an Undo target).
 #[test]
 fn test_delete_reports_no_trashed_items() {
     let mut server = mockito::Server::new();
@@ -523,7 +533,8 @@ fn test_delete_reports_no_trashed_items() {
     assert!(fs.as_writable().unwrap().supports_permanent_delete());
 }
 
-/// S3 は削除が恒久でごみ箱が無いので、仮想ごみ箱の対象になる（#1434）。
+/// S3 deletion is permanent and there is no trash, so it is a target of the Virtual Trash
+/// (#1434).
 #[test]
 fn test_supports_virtual_trash() {
     let server = mockito::Server::new();
@@ -535,9 +546,10 @@ fn test_supports_virtual_trash() {
     );
 }
 
-// ─── remove_empty_dir（#2029）────────────────────────────────────────
+// ─── remove_empty_dir (#2029) ────────────────────────────────────────
 
-/// 配下がマーカー自身だけ（＝空フォルダー）なら、マーカーだけを `DELETE` して `Removed`。
+/// If what is below is only the marker itself (i.e. an empty folder), only the marker is
+/// `DELETE`d and the result is `Removed`.
 #[test]
 fn test_remove_empty_dir_deletes_only_the_marker() {
     let mut server = mockito::Server::new();
@@ -562,7 +574,7 @@ fn test_remove_empty_dir_deletes_only_the_marker() {
         .as_writable()
         .unwrap()
         .remove_empty_dir(Path::new("/b/photos"))
-        .expect("空のフォルダーは消せること");
+        .expect("an empty folder must be removable");
     assert_eq!(
         outcome,
         crate::domain::file_system::EmptyDirRemoval::Removed
@@ -570,7 +582,7 @@ fn test_remove_empty_dir_deletes_only_the_marker() {
     delete.assert();
 }
 
-/// 配下にマーカー以外のキーがあれば `Err` を返し、`DELETE` は送らない。
+/// If there is a key other than the marker below, it returns `Err` and sends no `DELETE`.
 #[test]
 fn test_remove_empty_dir_refuses_a_prefix_with_children() {
     let mut server = mockito::Server::new();
@@ -592,13 +604,13 @@ fn test_remove_empty_dir_refuses_a_prefix_with_children() {
         .as_writable()
         .unwrap()
         .remove_empty_dir(Path::new("/b/photos"));
-    assert!(result.is_err(), "空でないフォルダーを消せてはならない");
+    assert!(result.is_err(), "a non-empty folder must not be removable");
     delete.assert();
 }
 
-// ─── 衝突解決 ────────────────────────────────────────────────────────
+// ─── Conflict resolution ─────────────────────────────────────────────
 
-/// 宛先に同名が無ければ確認せずコピーする。
+/// If there is no item of the same name at the destination, it copies without asking.
 #[test]
 fn test_copy_without_conflict_does_not_ask() {
     let mut server = mockito::Server::new();
@@ -607,7 +619,7 @@ fn test_copy_without_conflict_does_not_ask() {
         .with_status(200)
         .with_header("Content-Length", "1")
         .create();
-    // 宛先は存在しない（HEAD 404 → 一覧も空）。
+    // The destination does not exist (HEAD 404 → the listing is also empty).
     let _dest_head = server
         .mock("HEAD", "/b/dst/a.txt")
         .with_status(404)
@@ -645,12 +657,14 @@ fn test_copy_without_conflict_does_not_ask() {
     copy.assert();
 }
 
-/// 集中複写 / 集中移動（#1479）の宛先名は、**存在確認のキーにも `CopyObject` のキーにも
-/// 同じ綴りで載る**。
+/// The destination name of a flatten copy / flatten move (#1479) **appears with the same spelling
+/// in both the key of the existence check and the key of `CopyObject`**.
 ///
-/// S3 の `CopyObject` は**無条件に上書きする**ので、確認と実際に書くキーが割れると取り返しが
-/// つかない——出所の名前で確認して畳んだ名前で書けば既存を無確認で壊し、逆なら畳んだ名前で
-/// 確認して出所の名前で書くことになり、この機能が防ぐはずの衝突がそのまま起きる。
+/// S3's `CopyObject` **overwrites unconditionally**, so if the key that is checked and the key that
+/// is actually written diverge, it cannot be undone — checking with the source's name and writing
+/// with the folded name would corrupt an existing item without confirmation, and the reverse
+/// would check with the folded name and write with the source's name, so the very collision this
+/// feature is meant to prevent would occur as it is.
 #[test]
 fn test_copy_probes_and_writes_the_given_dest_name() {
     let mut server = mockito::Server::new();
@@ -659,7 +673,8 @@ fn test_copy_probes_and_writes_the_given_dest_name() {
         .with_status(200)
         .with_header("Content-Length", "1")
         .create();
-    // **畳んだ名前で確認する**。出所の名前（`a.txt`）で確認する実装ならこの mock が 0 回になる。
+    // **Check with the folded name.** An implementation that checks with the source's name
+    // (`a.txt`) would leave this mock hit 0 times.
     let probe = server
         .mock("HEAD", "/b/dst/2024_a.txt")
         .with_status(404)
@@ -699,8 +714,9 @@ fn test_copy_probes_and_writes_the_given_dest_name() {
     copy.assert();
 }
 
-/// **宛先が既存なら必ず尋ねる。** `Skip` を選んだらコピーを 1 本も投げないこと
-/// （S3 の `CopyObject` は無条件に上書きするため、投げた時点で既存が消える）。
+/// **If the destination exists, it always asks.** If `Skip` is chosen, not a single copy is sent
+/// (S3's `CopyObject` overwrites unconditionally, so the existing item is gone the moment it is
+/// sent).
 #[test]
 fn test_copy_conflict_skip_does_not_touch_the_destination() {
     let mut server = mockito::Server::new();
@@ -741,7 +757,7 @@ fn test_copy_conflict_skip_does_not_touch_the_destination() {
     copy.assert();
 }
 
-/// `Overwrite` を選んだらそのまま上書きする。
+/// If `Overwrite` is chosen, it overwrites as it is.
 #[test]
 fn test_copy_conflict_overwrite_copies_over() {
     let mut server = mockito::Server::new();
@@ -782,7 +798,7 @@ fn test_copy_conflict_overwrite_copies_over() {
     copy.assert();
 }
 
-/// `Cancel` は転送全体を中止する。
+/// `Cancel` stops the whole transfer.
 #[test]
 fn test_copy_conflict_cancel_stops_the_operation() {
     let mut server = mockito::Server::new();
@@ -818,11 +834,12 @@ fn test_copy_conflict_cancel_stops_the_operation() {
     assert!(matches!(err, AppError::OperationCancelled), "got {err:?}");
 }
 
-/// #2066: 複製も中止の旗を見る。旗が立っていれば `OperationCancelled` で終わり、
-/// **キーを 1 つも複製しない**（`CopyObject` の PUT が 0 回）。
+/// #2066: Duplication also looks at the cancel flag. If the flag is raised, it ends with
+/// `OperationCancelled` and **duplicates not a single key** (0 PUTs of `CopyObject`).
 ///
-/// 旗を先に立てて渡すので、展開（HEAD / 一覧）は済んでもコピーのループの先頭で止まる。
-/// `duplicate_item` に旗を配線していない実装は PUT を 1 回打って `Ok` を返す。
+/// The flag is raised before being passed in, so even though the expansion (HEAD / listing)
+/// finishes, it stops at the head of the copy loop. An implementation that has not wired the flag
+/// into `duplicate_item` would issue one PUT and return `Ok`.
 #[test]
 fn test_duplicate_stops_when_the_cancel_flag_is_raised() {
     use std::sync::atomic::AtomicBool;
@@ -833,7 +850,7 @@ fn test_duplicate_stops_when_the_cancel_flag_is_raised() {
         .with_status(200)
         .with_header("Content-Length", "1")
         .create();
-    // 宛先は存在しない（HEAD 404 → 一覧も空）。
+    // The destination does not exist (HEAD 404 → the listing is also empty).
     let _dest_head = server.mock("HEAD", "/b/a~1.txt").with_status(404).create();
     let _empty = mock_empty_listing(&mut server, "b");
     let copy = server
@@ -855,27 +872,31 @@ fn test_duplicate_stops_when_the_cancel_flag_is_raised() {
     );
     let err = res.unwrap_err();
     assert!(matches!(err, AppError::OperationCancelled), "got {err:?}");
-    assert_eq!(made, None, "1 件も運んでいないので何も作っていない");
+    assert_eq!(
+        made, None,
+        "nothing was carried over, so nothing was created"
+    );
     copy.assert();
 }
 
-// ─── object と同名 prefix の共存 ─────────────────────────────────────
+// ─── Coexistence of an object and a prefix of the same name ──────────
 
-/// **S3 では `foo` オブジェクトと `foo/bar.txt` が共存できる。**
+/// **In S3, an object `foo` and `foo/bar.txt` can coexist.**
 ///
-/// 親を一覧するとファイル `foo` とフォルダー `foo` の両方が出るが、FS 境界のパスは
-/// どちらも `/b/foo` で区別が付かない。「オブジェクトを優先」で畳むと、フォルダーを
-/// 削除したつもりで**ファイルの方が消える**。破壊的操作の入口で止めること。
+/// Listing the parent shows both the file `foo` and the folder `foo`, but the FS boundary path is
+/// `/b/foo` for both and they cannot be told apart. If they were collapsed by "prefer the
+/// object", **the file would be deleted when the user thought they were deleting the folder**. It
+/// must stop at the entry point of the destructive operation.
 #[test]
 fn test_object_colliding_with_a_prefix_is_rejected_instead_of_guessing() {
     let mut server = mockito::Server::new();
-    // `foo` はオブジェクトとして存在する。
+    // `foo` exists as an object.
     let _head = server
         .mock("HEAD", "/b/foo")
         .with_status(200)
         .with_header("Content-Length", "3")
         .create();
-    // 同時に `foo/` 配下にもキーがある。
+    // At the same time there is also a key under `foo/`.
     let _list = server
         .mock("GET", "/b")
         .match_query(mockito::Matcher::Any)
@@ -886,7 +907,7 @@ fn test_object_colliding_with_a_prefix_is_rejected_instead_of_guessing() {
              </ListBucketResult>",
         )
         .create();
-    // どちらの実体も触ってはならない。
+    // Neither of the actual items may be touched.
     let delete_object = server
         .mock("DELETE", "/b/foo")
         .with_status(204)
@@ -907,19 +928,20 @@ fn test_object_colliding_with_a_prefix_is_rejected_instead_of_guessing() {
     assert!(
         err.to_string()
             .contains("both an object and a folder prefix"),
-        "曖昧であることを伝える文面にする: {err}"
+        "the text must convey that it is ambiguous: {err}"
     );
 
     delete_object.assert();
     delete_child.assert();
 }
 
-// ─── 存在確認のエラーを潰さない ──────────────────────────────────────
+// ─── Do not crush an error of the existence check ────────────────────
 
-/// **「確認できなかった」を「存在しない」に潰さない。**
+/// **Do not crush "could not be confirmed" into "does not exist".**
 ///
-/// 宛先の確認が 403 で失敗したのに「無い」と読むと、S3 の無条件 `CopyObject` が
-/// 既存の宛先を無確認で壊す。転送そのものを止めること。
+/// If a check of the destination failed with a 403 and was read as "does not exist", S3's
+/// unconditional `CopyObject` would corrupt the existing destination without confirmation. The
+/// transfer itself must be stopped.
 #[test]
 fn test_destination_probe_failure_stops_the_transfer() {
     let mut server = mockito::Server::new();
@@ -937,7 +959,7 @@ fn test_destination_probe_failure_stops_the_transfer() {
         .with_status(200)
         .with_body("<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>")
         .create();
-    // 宛先の確認が権限エラーで失敗する。
+    // The check of the destination fails with a permission error.
     let _dest_head = server
         .mock("HEAD", "/b/dst/a.txt")
         .with_status(403)
@@ -973,17 +995,18 @@ fn test_destination_probe_failure_stops_the_transfer() {
         .unwrap_err();
     assert!(
         matches!(err, AppError::PermissionDenied(_)),
-        "確認できなかった理由がそのまま出ること: {err:?}"
+        "the reason it could not be confirmed must come out as it is: {err:?}"
     );
 
     copy.assert();
 }
 
-// ─── 自己・自己配下への転送 ──────────────────────────────────────────
+// ─── Transfer onto itself or into its own subtree ────────────────────
 
-/// **同じ場所への移動は実体を失う。** move は「コピーしてから消す」ので、宛先が転送元と
-/// 同じキーになると自分自身をコピーしてから消すことになる（#1153 でフラット ID 系に
-/// 同型のデータ損失があった）。UI 側の no-op ガードに頼らず FS でも止める。
+/// **Moving to the same place loses the actual item.** A move is "copy, then delete", so if the
+/// destination is the same key as the source it would copy itself and then delete (#1153 had the
+/// same type of data loss in the flat-id kinds). It is stopped in the FS too, without relying on
+/// the UI side's no-op guard.
 #[test]
 fn test_move_onto_itself_is_rejected_before_deleting() {
     let mut server = mockito::Server::new();
@@ -992,7 +1015,7 @@ fn test_move_onto_itself_is_rejected_before_deleting() {
         .with_status(200)
         .with_header("Content-Length", "5")
         .create();
-    // コピーも削除も**投げてはならない**。
+    // Neither the copy nor the deletion **may be sent**.
     let copy = server
         .mock("PUT", "/b/dir/a.txt")
         .with_status(200)
@@ -1028,8 +1051,8 @@ fn test_move_onto_itself_is_rejected_before_deleting() {
     delete.assert();
 }
 
-/// フォルダーを自分の配下へ移すと、先に集めたキー一覧の外へ複製が生まれたうえで
-/// 元が消え、木が壊れる。投げる前に止める。
+/// Moving a folder into its own subtree creates a copy outside the key list gathered earlier and
+/// then deletes the original, breaking the tree. It is stopped before anything is sent.
 #[test]
 fn test_move_a_folder_into_its_own_descendant_is_rejected() {
     let mut server = mockito::Server::new();
@@ -1072,7 +1095,8 @@ fn test_move_a_folder_into_its_own_descendant_is_rejected() {
     delete.assert();
 }
 
-/// 別バケットの同名キーは**自己ではない**ので通ること（ガードを効かせすぎない）。
+/// A key of the same name in another bucket is **not itself**, so it passes (the guard is not
+/// applied too strongly).
 #[test]
 fn test_same_key_in_another_bucket_is_not_self() {
     let mut server = mockito::Server::new();
@@ -1119,7 +1143,7 @@ fn test_same_key_in_another_bucket_is_not_self() {
     copy.assert();
 }
 
-// ─── 読み書き ────────────────────────────────────────────────────────
+// ─── Reading and writing ─────────────────────────────────────────────
 
 #[test]
 fn test_open_read_on_a_bucket_is_rejected() {
@@ -1133,7 +1157,8 @@ fn test_open_read_on_a_bucket_is_rejected() {
 fn test_name_equivalence_is_exact() {
     let server = mockito::Server::new();
     let fs = fs_for(&server);
-    // S3 のキーは大小を区別する。粗く畳むと別物が衝突と読まれる（#1162）。
+    // S3 keys are case-sensitive. Folding them coarsely would read different items as colliding
+    // (#1162).
     assert_eq!(fs.name_equivalence(), NameEquivalence::Exact);
 }
 
@@ -1150,14 +1175,16 @@ fn test_timestamps_cannot_be_set() {
     );
 }
 
-/// コピー後の検証（#1387）の「未検証」の材料は、**実際に送った項目だけ**。衝突でスキップした
-/// 項目まで入れると、運んでいないものが問題の行になる。
+/// The material for "unverified" in the post-copy verification (#1387) is **only the items that
+/// were actually sent**. If even the items skipped by a conflict were included, something that was
+/// not carried over would become a problem row.
 ///
-/// 全件を入れる変異で落ちる（`a.txt` がスキップされても `server_copied` に載る）。
+/// It fails under a mutation that includes all the items (`a.txt` would appear in `server_copied`
+/// even if skipped).
 #[test]
 fn copied_items_exclude_skipped_conflicts() {
     let mut server = mockito::Server::new();
-    // a.txt は宛先に居る＝スキップ。b.txt は居ない＝送る。
+    // a.txt is at the destination = skipped. b.txt is not = sent.
     let _a_src = server
         .mock("HEAD", "/b/a.txt")
         .with_status(200)
@@ -1206,7 +1233,8 @@ fn copied_items_exclude_skipped_conflicts() {
     assert_eq!(outcome.server_copied, Some(vec![PathBuf::from("/b/b.txt")]));
 }
 
-/// #2627: `create_file` は条件付き PUT（`If-None-Match: *`）なので排他的作成を宣言する。
+/// #2627: `create_file` is a conditional PUT (`If-None-Match: *`), so it declares exclusive
+/// creation.
 #[tokio::test]
 async fn s3_declares_exclusive_create() {
     let server = mockito::Server::new_async().await;
@@ -1214,9 +1242,9 @@ async fn s3_declares_exclusive_create() {
     assert!(fs.supports_exclusive_create());
 }
 
-/// `item_location` を `s3_filesystem::endpoint_profile` に通すと、クライアントを作った identity
-/// （host / port / アクセスキー ID / secure）と一致する。`S3SchemeProvider::resolve` が引くキーと
-/// 同じ。https と http の両方。
+/// Passing `item_location` through `s3_filesystem::endpoint_profile` matches the identity
+/// (host / port / access key ID / secure) with which the client was created. It is the same as
+/// the key that `S3SchemeProvider::resolve` looks up. Both https and http.
 #[test]
 fn item_location_matches_resolver_identity() {
     use crate::infrastructure::s3_filesystem::endpoint_profile;
@@ -1245,7 +1273,7 @@ fn item_location_matches_resolver_identity() {
             secure: loc_secure,
         } = loc
         else {
-            panic!("S3 は VirtualPath::S3");
+            panic!("S3 must be VirtualPath::S3");
         };
         assert_eq!(
             endpoint_profile(&host, port, &user, loc_secure),

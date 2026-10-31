@@ -1,50 +1,54 @@
-//! Amazon S3 / S3 互換ストレージのファイルシステム（#407）。`s3://`（HTTPS）/ `s3http://`（平文 HTTP）。
+//! File system for Amazon S3 / S3-compatible storage (#407). `s3://` (HTTPS) / `s3http://` (plain
+//! HTTP).
 //!
-//! 1 実装で AWS S3・Wasabi・Cloudflare R2・MinIO など、S3 API を話す多数のサービスを
-//! カバーする。
+//! One implementation covers AWS S3, Wasabi, Cloudflare R2, MinIO and the many other services that
+//! speak the S3 API.
 //!
-//! # 基盤を使わず独立実装する理由
+//! # Why it is implemented independently without a foundation
 //!
-//! `docs/dev/development/filesystem_requirements.md` §1 の判断フローに従う。
+//! It follows the decision flow in §1 of `docs/dev/development/filesystem_requirements.md`.
 //!
-//! - **クラウド基盤①**（[`RestCloudFileSystem`]）は「OAuth + REST-JSON + cursor ページング」
-//!   前提で、`CloudHttp` が 1 操作分のベアラートークンを持ち回る設計。S3 は
-//!   **リクエストごとに AWS Signature Version 4 で署名**するため、この形に乗らない。
-//! - **Graph 双子②** は Microsoft Graph 専用。
-//! - **接続型基盤③**（[`ConnectionFileSystem`]）は「非 HTTP のステートフル接続を同期
-//!   クレートで喋る」前提（tokio 非依存が設計原則）で、HTTP の S3 は乗らない。
+//! - **Cloud foundation (1)** ([`RestCloudFileSystem`]) presupposes "OAuth + REST-JSON + cursor
+//!   paging" and is designed so that `CloudHttp` carries a bearer token for one operation. S3
+//!   **signs every request with AWS Signature Version 4**, so it does not fit this shape.
+//! - **The Graph twin (2)** is dedicated to Microsoft Graph.
+//! - **Connection foundation (3)** ([`ConnectionFileSystem`]) presupposes "talking a non-HTTP
+//!   stateful connection through a synchronous crate" (staying free of tokio is a design
+//!   principle), so HTTP-based S3 does not fit it.
 //!
-//! そこで WebDAV（#870）と同じく `FileSystem` / [`WritableFileSystem`] を直接実装し、
-//! 非同期 reqwest を [`block_on_async`](crate::infrastructure::async_utils::block_on_async) で
-//! 同期契約へ橋渡しする。HTTP 接続の再利用は reqwest の内部プールが担うため接続プール層は
-//! 持たない。
+//! So, as with WebDAV (#870), it implements `FileSystem` / [`WritableFileSystem`] directly and
+//! bridges async reqwest to the synchronous contract with
+//! [`block_on_async`](crate::infrastructure::async_utils::block_on_async). Reuse of HTTP
+//! connections is handled by reqwest's internal pool, so it has no connection-pool layer.
 //!
-//! # 資格情報のモデル
+//! # The credentials model
 //!
-//! OAuth クラウド 5 種のような「1 サービス 1 アカウントをツリーに常設」ではなく、
-//! **SMB / SFTP / FTP / WebDAV と同じ接続型ファミリー**として扱う。エンドポイントごとに
-//! [`ConnectionProfile`] と [`Credential::AccessKey`] を持ち、資格情報は DPAPI 暗号化で
-//! 保存する（`ネットワーク > S3 に接続` から追加）。AWS・Wasabi・R2・MinIO を**同時に**
-//! 複数登録できる必要があるため、この形が要る。
+//! Unlike the five OAuth clouds, which keep "one service, one account permanently in the tree", it
+//! is treated as **the same connection family as SMB / SFTP / FTP / WebDAV**. Each endpoint has a
+//! [`ConnectionProfile`] and a [`Credential::AccessKey`], and the credentials are stored with DPAPI
+//! encryption (added from `Network > Connect to S3`). This shape is needed because AWS, Wasabi, R2
+//! and MinIO must be registrable **at the same time**.
 //!
-//! # キーとフォルダーの写像
+//! # Mapping between keys and folders
 //!
-//! S3 のキー空間はフラットで、ディレクトリという概念は無い。`ListObjectsV2` に
-//! `delimiter=/` を渡したときの `CommonPrefixes` をフォルダー、`Contents` をファイルとして
-//! 見せる。フォルダーの作成は「`key/` という 0 バイトオブジェクトの `PUT`」で表す
-//! （AWS コンソールと同じ慣習）。
+//! The S3 key space is flat and has no concept of a directory. When `delimiter=/` is passed to
+//! `ListObjectsV2`, the `CommonPrefixes` are shown as folders and the `Contents` as files. Creating
+//! a folder is expressed as "a `PUT` of a 0-byte object named `key/`" (the same convention as the
+//! AWS console).
 //!
-//! # モジュール構成
+//! # Module layout
 //!
-//! - [`sigv4`] — AWS Signature Version 4 の署名計算（HTTP 非依存・単体テスト可）。
-//! - [`xml`] — S3 の応答 XML 解析（HTTP 非依存・単体テスト可）。
-//! - [`client`] — reqwest 上の薄い S3 クライアント（エンドポイント／リージョン／
-//!   アドレス指定形式を保持し、各 API を送る）。
-//! - [`error`] — HTTP ステータス／S3 のエラー XML の [`AppError`](crate::domain::error::AppError) 写像。
-//! - [`transfer`] — 同期 `Read`/`Write` と非同期 HTTP を橋渡しする転送ストリーム。
-//! - [`filesystem`] — `FileSystem` / [`WritableFileSystem`] の実装本体。
-//! - [`repository`] — 接続プロファイル（JSON）と資格情報（DPAPI）の永続化。
-//! - [`connections`] — アプリ全体で共有する接続ホルダー（スキーム解決の入口）。
+//! - [`sigv4`] — Signature computation of AWS Signature Version 4 (HTTP-independent, unit-testable).
+//! - [`xml`] — Parsing of S3 response XML (HTTP-independent, unit-testable).
+//! - [`client`] — A thin S3 client on top of reqwest (holds the endpoint / region / addressing
+//!   style and sends each API).
+//! - [`error`] — The mapping of the HTTP status / the S3 error XML to
+//!   [`AppError`](crate::domain::error::AppError).
+//! - [`transfer`] — The transfer streams that bridge synchronous `Read`/`Write` and async HTTP.
+//! - [`filesystem`] — The main implementation of `FileSystem` / [`WritableFileSystem`].
+//! - [`repository`] — Persistence of the connection profiles (JSON) and the credentials (DPAPI).
+//! - [`connections`] — The connection holder shared by the whole app (the entry point for scheme
+//!   resolution).
 //!
 //! [`ConnectionFileSystem`]: crate::infrastructure::connection_filesystem::ConnectionFileSystem
 //! [`RestCloudFileSystem`]: crate::infrastructure::rest_cloud_filesystem::RestCloudFileSystem
@@ -63,7 +67,7 @@ mod connections;
 mod repository;
 mod transfer;
 
-// 実 S3 / S3 互換サーバーに依存するライブ検証（`#[ignore]`、CI 非対象）。
+// Live verification that depends on a real S3 / S3-compatible server (`#[ignore]`, not run in CI).
 #[cfg(test)]
 mod live_server_test;
 
