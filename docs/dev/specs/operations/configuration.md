@@ -189,8 +189,8 @@ How a plaintext `client_secret` left in an old toml is handled is decided by
 > removed at the later launches either. Delete the `client_secret` line from your `config.toml` by
 > hand, or enter it again in the settings dialog and save (it is rewritten to DPAPI and not output to
 > the toml).
-For the registration procedure see the [Google Drive specification](../filesystem/google_drive.md) (section 30, "Registering credentials (bring-your-own credentials)") /
-the [Box specification](../filesystem/box.md) (section 30, "Registering credentials (bring-your-own credentials)").
+For the registration procedure see the [Google Drive specification](../filesystem/google_drive.md#30-registering-credentials-bring-your-own-credentials) /
+the [Box specification](../filesystem/box.md#30-registering-credentials-bring-your-own-credentials).
 
 `enabled` is a toggle for whether to show that service in the tree root of the left pane, and
 `None` (unset) is **treated as disabled = off by default**. The decision is made by the helpers of
@@ -225,7 +225,7 @@ is written the output is the same as in #1874. For `csv` / `tsv`, Drive's specif
 
 Apps Script (`json`) and Vids (`mp4`) have no setting, because Drive returns only one format for
 them. For how the selection reaches the exporting side see the
-[Google Drive specification](../filesystem/google_drive.md) (section 5.3.1, "Export (open_export, #1874)").
+[Google Drive specification 5.3.1](../filesystem/google_drive.md#531-export-open_export-1874).
 
 #### RegisteredFolder
 
@@ -3343,8 +3343,7 @@ launch) · `src/presentation/dialogs/settings_dialog/category/panel_diff.rs` (th
 Before enumerating a network share, try to connect to TCP 445 of the server with a short budget
 (#1376). If there is no response, it fails with `AppError::NetworkUnreachable` (a toast) without
 waiting for the OS's long timeout (about 21 seconds the first time for a UNC on an unreachable IP).
-For the mechanism, see [SMB spec §8](../filesystem/smb.md) (section 8, "Pre-check of reachability
-(#1376)"). A config file that lacks the whole section is treated as the default.
+For the mechanism, see [SMB spec §8](../filesystem/smb.md#8-reachability-pre-check-1376). A config file that lacks the whole section is treated as the default.
 
 | Field | Type | Meaning |
 | --- | --- | --- |
@@ -4279,8 +4278,7 @@ Register an app (a **public client**) in the Azure portal and obtain the `client
 6. Only if you want to pin it to a specific tenant, specify a GUID / domain in
    `[sharepoint].tenant_id`. If unset or empty, it operates with `common`. OneDrive for Business
    shares the same AuthService as `[sharepoint]`, so the tenant is decided by
-   `[sharepoint].tenant_id` ([the "Resolution of tenant_id and the distribution default" section of
-   the OAuth spec](../auth/oauth.md)).
+   `[sharepoint].tenant_id` ([OAuth spec](../auth/oauth.md#resolving-tenant_id-and-the-shipped-default)).
 
 > When `client_id` is unset, the NextFiler default public client is used, so if you only want to try
 > it, it works without any settings. Register the above only if you use your own app.
@@ -4289,8 +4287,7 @@ Register an app (a **public client**) in the Azure portal and obtain the `client
 
 Issue an OAuth client of the "Desktop app" type in a GCP project and register the `client_id` /
 `client_secret` (Bring-your-own credentials). For the details of the procedure, see [Google Drive
-spec §3.0](../filesystem/google_drive.md) (section 3.0, "Registering credentials
-(Bring-your-own credentials)").
+spec §3.0](../filesystem/google_drive.md#30-registering-credentials-bring-your-own-credentials).
 
 - Set `client_id` in `[google_drive].client_id` of `config.toml`.
 - **Do not write `client_secret` in `config.toml`.** If you enter it from the settings dialog →
@@ -4300,7 +4297,7 @@ spec §3.0](../filesystem/google_drive.md) (section 3.0, "Registering credential
 
 Create an app in the [Dropbox App Console](https://www.dropbox.com/developers/apps) and obtain the
 **App key**. Because of the PKCE flow, the **App secret is not needed**. For the details of the
-procedure, see [Dropbox spec §3.3](../filesystem/dropbox.md) (section 3.3, "OAuth flow (PKCE)").
+procedure, see [Dropbox spec §3.3](../filesystem/dropbox.md#33-oauth-flow-pkce).
 
 - Set the App key in `[dropbox].client_id` of `config.toml` (`dropbox.client_id` in the settings
   list also works; it takes effect after a restart). If unset, the empty string `""`, or only
@@ -4315,8 +4312,7 @@ Create a **custom app** in the [Box Developer Console](https://app.box.com/devel
 choose **User Authentication (OAuth 2.0)** as the authentication method, and obtain the `client_id`
 / `client_secret`. The OAuth 2.0 of Box is a confidential client (the token exchange requires the
 `client_secret`) and does not support PKCE, so the same Bring-your-own credentials method as Google
-Drive is taken. For the details of the procedure, see [Box spec §3.0](../filesystem/box.md)
-(section 3.0, "Registering credentials (Bring-your-own credentials)").
+Drive is taken. For the details of the procedure, see [Box spec §3.0](../filesystem/box.md#30-registering-credentials-bring-your-own-credentials).
 
 - Set `client_id` in `[box].client_id` of `config.toml`.
 - **Do not write `client_secret` in `config.toml`.** If you enter it from the settings dialog →
