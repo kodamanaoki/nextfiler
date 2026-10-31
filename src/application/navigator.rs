@@ -48,96 +48,111 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-/// ナビゲーションの種別。`commit_navigation` での履歴操作を決める。
+/// The kind of navigation. Decides the history operation in `commit_navigation`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum NavKind {
-    /// 新しいパスへの遷移。成功時に履歴へ push する。
+    /// A transition to a new path. Pushes onto the history on success.
     Push,
-    /// 履歴を一つ戻る。成功時に index を確定する。
+    /// Goes back one step in the history. Commits the index on success.
     Back,
-    /// 履歴を一つ進む。成功時に index を確定する。
+    /// Goes forward one step in the history. Commits the index on success.
     Forward,
-    /// 履歴の任意位置（stack の index）へ移動する（#1389）。成功時に index をその位置へ
-    /// 確定する。`Push` ではないので現在位置より先の履歴は切り捨てない。
+    /// Moves to an arbitrary position of the history (an index into the stack) (#1389). On success
+    /// it commits the index to that position. It is not a `Push`, so history beyond the current
+    /// position is not truncated.
     Jump(usize),
-    /// 現在パスの再列挙（refresh）。履歴は変更しない。
+    /// Re-enumeration of the current path (refresh). Does not change the history.
     Replace,
-    /// 新規タブの初回列挙（#2013）。パスの正規化は `Push` と同じで、履歴は
-    /// [`Tab::new`](crate::presentation::windows::window_state::tab::Tab::new) が仮置きした
-    /// 現在の 1 件を確定パスで**置き換える**（積まない）。
+    /// The first enumeration of a new tab (#2013). Path normalization is the same as `Push`, and
+    /// the history **replaces** (does not push) the one current entry that
+    /// [`Tab::new`](crate::presentation::windows::window_state::tab::Tab::new) placed provisionally
+    /// with the settled path.
     ///
-    /// `Push` だと仮置きの 1 件に同じ場所がもう 1 件重なって、開いた直後から「戻る」が立つ。
-    /// `Replace` だと `canonicalize_path` / `resolve_virtual_path` / 共有リンク解決（#772）を
-    /// 通らず、IPC（argv）から届いた綴りがそのまま現在地に残る。どちらでもないので種別を分ける。
+    /// With `Push`, the same place would overlap the one provisional entry, and "Back" would be
+    /// enabled from the moment the tab opens. With `Replace`, it would not go through
+    /// `canonicalize_path` / `resolve_virtual_path` / sharing-link resolution (#772), and the
+    /// spelling that arrived from IPC (argv) would stay as the current location as it is. It is
+    /// neither, so the kind is separate.
     Settle,
 }
 
-/// 列挙の実行前に UI スレッドで軽量に組み立てる要求。
+/// A request assembled lightly on the UI thread before the enumeration runs.
 ///
-/// `fs` の解決まで行うが Navigator の状態は変更しない。Concurrent レーンの
-/// ワーカースレッドへ move されるため全フィールドは `Send`。
+/// It goes as far as resolving `fs` but does not change the Navigator's state. It is moved to a
+/// worker thread of the Concurrent lane, so all fields are `Send`.
 pub struct NavigationRequest {
     pub path: VirtualPath,
     pub fs: Arc<dyn FileSystem>,
     pub kind: NavKind,
-    /// 列挙完了後にフォーカスする項目名（`go_up` で元のフォルダー名等）。
+    /// The name of the item to focus after the enumeration completes (the original folder name for
+    /// `go_up`, etc.).
     pub target_name: Option<String>,
-    /// 隠しファイル表示（#835）と常時非表示パターン（#1457）を引く材料。UI 側
-    /// （`request_navigation`）が集めてセットし、[`Navigator::list_for_request`] が**列挙する
-    /// パス**（Push / Settle なら実表記へ直した後）で確定する（#2265）。
+    /// The material for looking up the hidden-files display (#835) and the always-hidden patterns
+    /// (#1457). The UI side (`request_navigation`) collects and sets it, and
+    /// [`Navigator::list_for_request`] settles it with the **path being enumerated** (for Push /
+    /// Settle, after it has been corrected to the real spelling) (#2265).
     pub visibility: VisibilitySource,
 }
 
-/// 列挙成功後に navigator 状態を確定するための情報（`PreparedListing` から items を
-/// 除いたもの）。確定パス・FS・種別・フォーカス対象名を運ぶ。
+/// The information for settling the navigator state after the enumeration succeeds
+/// (`PreparedListing` minus the items). Carries the settled path, the FS, the kind and the name of
+/// the item to focus.
 ///
-/// 列挙完了時 (`commit_navigation`) と、ストリーミング初回バッチ到着時
-/// (`begin_navigation`, #557) の両方で使う。初回バッチで navigator を確定することで、
-/// 列挙完了前の数秒間に `current_path` が遷移元に取り残される split-brain を防ぐ。
+/// Used both when the enumeration completes (`commit_navigation`) and when the first batch of
+/// streaming arrives (`begin_navigation`, #557). Settling the navigator at the first batch prevents
+/// the split-brain in which `current_path` is left behind at the origin of the transition for the
+/// few seconds before the enumeration completes.
 #[derive(Clone)]
 pub struct NavCommit {
     pub path: VirtualPath,
     pub fs: Arc<dyn FileSystem>,
     pub kind: NavKind,
-    /// 列挙完了後にフォーカスする項目名（`go_up` で元のフォルダー名等）。
+    /// The name of the item to focus after the enumeration completes (the original folder name for
+    /// `go_up`, etc.).
     pub target_name: Option<String>,
 }
 
-/// 列挙と後処理が完了した結果。UI スレッドで `commit_navigation` に渡す。
+/// The result of the completed enumeration and post-processing. Passed to `commit_navigation` on
+/// the UI thread.
 pub struct PreparedListing {
     pub path: VirtualPath,
     pub fs: Arc<dyn FileSystem>,
     pub items: Vec<FileItem>,
     pub kind: NavKind,
-    /// 列挙完了後にフォーカスする項目名（`go_up` で元のフォルダー名等）。
+    /// The name of the item to focus after the enumeration completes (the original folder name for
+    /// `go_up`, etc.).
     pub target_name: Option<String>,
-    /// `items` を **どの自然順モード**（#1357）で整列したか。`None` は固定配置の合成リスティング
-    /// （`preserves_listing_order()`）で、名前順に整列していない＝**再整列してはいけない**。
+    /// Under **which natural-order mode** (#1357) `items` was sorted. `None` is a synthetic listing
+    /// with fixed placement (`preserves_listing_order()`) that is not sorted by name = it **must
+    /// not be re-sorted**.
     ///
-    /// UI スレッドは `Some(mode)` がその時点の設定と一致するときだけ再整列を省く
-    /// （`presorted`, #540 Phase 2b）。ワーカーが整列してから UI が受け取るまでの間に
-    /// 設定ダイアログで自然順が切り替わると、並びと照合キーが食い違ったモデルができて
-    /// 差分挿入の二分探索の前提が崩れるため、モードを一緒に運んで突き合わせる。
+    /// The UI thread skips the re-sort only when `Some(mode)` matches the setting at that time
+    /// (`presorted`, #540 Phase 2b). If the natural order is switched in the settings dialog
+    /// between the worker sorting and the UI receiving, a model would be built whose order and
+    /// comparison keys disagree and the premise of the binary search of the differential insertion
+    /// would break, so the mode is carried along and matched.
     pub sorted_natural: Option<bool>,
 }
 
-/// `list_for_request` 用の [`ListingSink`]。各バッチを `on_batch` フックへ転送しつつ
-/// 全件を `items` に蓄積する。最終的な `PreparedListing.items` に使う (#533)。
+/// The [`ListingSink`] for `list_for_request`. Forwards each batch to the `on_batch` hook while
+/// accumulating all of them in `items`. Used for the final `PreparedListing.items` (#533).
 ///
-/// 初回バッチには確定情報 [`NavCommit`] を同梱し、UI 側が到着時点で
-/// `begin_navigation` を呼べるようにする (#557)。
+/// The first batch carries the commit information [`NavCommit`] so that the UI side can call
+/// `begin_navigation` at the time of arrival (#557).
 struct StreamingSink<'a> {
     items: Vec<FileItem>,
     on_batch: Option<&'a dyn Fn(Vec<FileItem>, Option<NavCommit>)>,
-    /// 初回バッチに載せる確定情報。1 回 take して以降は `None`。
+    /// The commit information put on the first batch. Taken once, and `None` afterwards.
     commit: Option<NavCommit>,
-    /// 初回バッチ commit の共有リンク解決に使う FS (#772)。共有リンク（/:f:/s/ 等）は
-    /// `list_directory` が `sharing_url_cache` を埋めた後に push_batch されるため、この
-    /// 時点で解決すると正規 URL になる（列挙前に解決すると生 URL にフォールバックする）。
+    /// The FS used for sharing-link resolution of the first-batch commit (#772). A sharing link
+    /// (/:f:/s/ etc.) is push_batch'ed after `list_directory` has filled `sharing_url_cache`, so
+    /// resolving at this point gives the canonical URL (resolving before the enumeration falls back
+    /// to the raw URL).
     fs: &'a Arc<dyn FileSystem>,
-    /// 隠しファイル表示（#835）と常時非表示パターン（#1457）。各バッチから対象を除外してから
-    /// 逐次表示フックと蓄積 `items` の双方へ渡す。これにより、ストリーミング中のライブ表示と
-    /// 完了時の最終 `items` が同一の（フィルター済み）並びになる。
+    /// The hidden-files display (#835) and the always-hidden patterns (#1457). The targets are
+    /// excluded from each batch and then passed to both the incremental display hook and the
+    /// accumulated `items`. This makes the live display during streaming and the final `items` at
+    /// completion the same (filtered) order.
     visibility: VisibilityFilter,
 }
 
@@ -146,8 +161,8 @@ impl ListingSink for StreamingSink<'_> {
         let mut batch = batch;
         batch.retain(|item| self.visibility.admits(item));
         if let Some(cb) = self.on_batch {
-            // 初回バッチの確定情報。共有リンクはこの時点でキャッシュ済みのため正規 URL へ
-            // 解決する。非共有パスでは no-op (#772)。
+            // The commit information of the first batch. A sharing link is already cached at this
+            // point, so it is resolved to the canonical URL. A no-op for non-sharing paths (#772).
             let commit = self.commit.take().map(|mut c| {
                 c.path = SharingUrlResolver::resolve(c.path, self.fs);
                 c
@@ -162,8 +177,9 @@ impl ListingSink for StreamingSink<'_> {
     }
 }
 
-/// [`Navigator::list_current_visible`] 用の [`ListingSink`]。各バッチから対象を除外してから
-/// 蓄積し、規則を [`ListingSink::visibility`] 経由で FS へも渡す（#2338）。
+/// The [`ListingSink`] for [`Navigator::list_current_visible`]. Excludes the targets from each
+/// batch and then accumulates, and also passes the rule to the FS via [`ListingSink::visibility`]
+/// (#2338).
 struct VisibleSink {
     items: Vec<FileItem>,
     visibility: VisibilityFilter,
@@ -187,27 +203,32 @@ pub struct Navigator {
     current_path: VirtualPath,
 }
 
-/// スキーム解決に失敗した場所を埋める（#1802）。
+/// Fills in a place whose scheme resolution failed (#1802).
 ///
-/// タブは必ず何らかの `FileSystem` を持つので、「解決できなかった」を表す器が要る。**ローカル
-/// FS で埋めない**——それは落ちないための最後の砦であって正しい答えではなく、そのタブだけが
-/// 名前も操作も別物になる（[`UnresolvedFileSystem`] のモジュール解説）。
+/// A tab always has some `FileSystem`, so a container that represents "could not be resolved" is
+/// needed. **It is not filled with the local FS**——that is the last resort for not crashing and not
+/// the right answer, and that tab alone would get different names and operations (see the module
+/// description of [`UnresolvedFileSystem`]).
 ///
-/// 使うのは `Navigator::new` と [`Navigator::relocate_without_listing`]、そして再列挙のたびに
-/// 引き直す [`Navigator::prepare_refresh`] の 3 か所だけ。`prepare_*` 系は解決の失敗を `Err`
-/// のまま呼び出し元へ返せるので、埋め草を挟む必要が無い。
+/// It is used in only three places: `Navigator::new`, [`Navigator::relocate_without_listing`], and
+/// [`Navigator::prepare_refresh`], which re-resolves on every re-enumeration. The `prepare_*`
+/// family can return a resolution failure to the caller as an `Err` as it is, so no stand-in is
+/// needed.
 fn unresolved_fs(cause: AppError) -> Arc<dyn FileSystem> {
     Arc::new(UnresolvedFileSystem::new(cause))
 }
 
-/// Physical パスをファイルシステム上の実際の表記（大文字小文字・8.3 短縮名の展開）へ直す。
-/// 例: 利用者が `c:\home` と入力しても `C:\home` になる。Physical 以外はそのまま返す。
+/// Corrects a Physical path to the actual spelling on the file system (case, expansion of 8.3 short
+/// names). Example: even if the user types `c:\home`, it becomes `C:\home`. Anything other than
+/// Physical is returned as it is.
 ///
-/// **列挙より前に**呼び、直したパスで列挙する（#2260）。項目のパスは列挙に渡したディレクトリの
-/// `join(name)` で組まれるので、現在パスだけを直して列挙を入力どおりの表記で行うと、
-/// その 1 回の一覧だけ項目と現在パスの表記が食い違う。`VirtualPath::Physical` の等値は
-/// 大文字小文字を区別するため、F5 のマーク復元（`SelectionRestore::checked_paths`）が
-/// 全件外れてマークが黙って消えた（実機で確認）。
+/// Call it **before the enumeration** and enumerate with the corrected path (#2260). The path of an
+/// item is built as the `join(name)` of the directory passed to the enumeration, so if only the
+/// current path were corrected and the enumeration done with the spelling as typed, the spelling of
+/// the items and the current path would disagree for that one listing. The equality of
+/// `VirtualPath::Physical` is case-sensitive, so the mark restoration on F5
+/// (`SelectionRestore::checked_paths`) missed every item and the marks silently disappeared
+/// (confirmed in the real app).
 fn canonical_physical(fs: &dyn FileSystem, path: VirtualPath) -> VirtualPath {
     match path {
         VirtualPath::Physical(p) => VirtualPath::Physical(fs.canonicalize_path(&p)),
@@ -249,14 +270,16 @@ impl Navigator {
             archive_fs_factory,
             providers,
         );
-        // 生成時点は「まだどこにも居ない」。`initial_path` を現在地として渡すと、アーカイブの
-        // FS 再利用条件（現在地が同じアーカイブなら作り直さない）がパスだけで成立し、
-        // まだそのアーカイブの FS ではない `local_fs` がそのまま返ってしまう（#1199）。
+        // At creation it is "not anywhere yet". If `initial_path` were passed as the current
+        // location, the reuse condition of an archive's FS (do not rebuild if the current location
+        // is the same archive) would hold on the path alone, and `local_fs`, which is not yet that
+        // archive's FS, would be returned as it is (#1199).
         //
-        // 解決できないときは**ローカル FS で埋めない**（#1802）。前回終了時に開いていた
-        // クラウド／接続型のタブは、ログイン・接続の前に復元されうる。ローカルで埋めると
-        // そのタブだけが別の場所を見に行き、名前も操作も別物になる
-        // （[`UnresolvedFileSystem`] のモジュール解説）。
+        // When it cannot be resolved, **do not fill with the local FS** (#1802). A cloud /
+        // connection tab that was open at the last exit may be restored before sign-in or
+        // connection. Filling with the local FS would make that tab alone look at a different
+        // place, with different names and operations (see the module description of
+        // [`UnresolvedFileSystem`]).
         let initial_fs = router
             .resolve_initial(&initial_path)
             .unwrap_or_else(unresolved_fs);
@@ -272,30 +295,37 @@ impl Navigator {
         &self.current_path
     }
 
-    /// FS 解決までを行う共通処理（`prepare_set_path` / `set_path` の合流点、#2299）。
+    /// The common processing that goes as far as FS resolution (the merge point of
+    /// `prepare_set_path` / `set_path`, #2299).
     ///
-    /// 実フォルダーへ解決する Shell の場所（`shell:Downloads` 等）は、解決した FS 越しに
-    /// [`FileSystem::filesystem_location`] を引き、`Some` なら `Physical` へ正規化して
-    /// もう一度 `router.resolve` する——`ShellFileSystem`（読み書き不可）のまま開くと同期・
-    /// 比較・書き込みが成立しない。名前空間のルート（`shell:Desktop` 等）は
-    /// `filesystem_location` が `None` を返すので対象にならない（詳細は
-    /// [`shell_location_filesystem_path`](crate::infrastructure::shell_filesystem::shell_location_filesystem_path)）。
+    /// For a Shell place that resolves to a real folder (`shell:Downloads` etc.), it asks the
+    /// resolved FS for [`FileSystem::filesystem_location`], and if `Some`, normalizes to `Physical`
+    /// and runs `router.resolve` once more——opening it as `ShellFileSystem` (neither readable nor
+    /// writable) would not make sync, comparison or writing work. The root of a namespace
+    /// (`shell:Desktop` etc.) is not covered, because `filesystem_location` returns `None` for it
+    /// (for details see
+    /// [`shell_location_filesystem_path`](crate::infrastructure::shell_filesystem::shell_location_filesystem_path)).
     ///
-    /// 実フォルダーへ解決しない Shell の場所のうち、名前空間の場所を指す `shell:` の別名
-    /// （`shell:RecycleBinFolder` 等）は、[`FileSystem::namespace_parsing_name`] が返す正規の
-    /// 解析名（`::{645FF040-…}`）の `Shell` へ揃える（#2416）。ごみ箱の文脈の判定
-    /// （[`VirtualPath::is_recycle_bin`]）は解析名で照合するので、別名のまま開くと一覧は同じなのに
-    /// 復元・ごみ箱内の削除・ごみ箱基点の検索が効かなかった。判定側で別名を受けると、パスを鍵に
-    /// する他の消費者（フォルダー別のビュー設定・ツリーの選択同期）で同一性が割れたまま残る。
+    /// Among the Shell places that do not resolve to a real folder, an alias of `shell:` that
+    /// points to a namespace place (`shell:RecycleBinFolder` etc.) is aligned to the `Shell` of the
+    /// canonical parsing name (`::{645FF040-…}`) returned by [`FileSystem::namespace_parsing_name`]
+    /// (#2416). The decision of the Recycle Bin context ([`VirtualPath::is_recycle_bin`]) matches
+    /// by parsing name, so when opened under the alias the list was the same but restore, deletion
+    /// inside the Recycle Bin and search based at the Recycle Bin did not work. If the decision
+    /// side accepted the alias, the other consumers that key on the path (per-folder view settings,
+    /// the tree's selection sync) would be left with the identity still split.
     ///
-    /// Shell でなかった場合・Shell だがどちらの正規化も要らない場合は、解決した FS をそのまま
-    /// 返す。`Physical` パスの実表記（大文字小文字・8.3 短縮名の展開、#2260）への正規化は
-    /// [`canonical_physical`] が別に担う——呼び出し元がそれぞれの規約に沿って呼ぶ
-    /// （`set_path` は列挙の直前、`prepare_set_path` 経由の非同期列挙は `list_for_request`）。
+    /// If it was not a Shell, or it is a Shell that needs neither normalization, the resolved FS is
+    /// returned as it is. The normalization of a `Physical` path to its actual spelling (case,
+    /// expansion of 8.3 short names, #2260) is handled separately by [`canonical_physical`]——the
+    /// caller calls it following each of their own conventions (`set_path` just before the
+    /// enumeration, and the asynchronous enumeration through `prepare_set_path` in
+    /// `list_for_request`).
     ///
-    /// ごみ箱内部表現ガード（`is_recycle_bin_internal`）はここでは見ない。`prepare_set_path` は
-    /// 正規化の前後で見る。同期版 `set_path` はもともと見ていない（#1672 のガードは非同期経路
-    /// だけで、この変更でも足していない）。
+    /// The Recycle Bin internal-representation guard (`is_recycle_bin_internal`) is not looked at
+    /// here. `prepare_set_path` looks at it before and after normalization. The synchronous
+    /// `set_path` never looked at it in the first place (the guard of #1672 is only on the
+    /// asynchronous route, and this change did not add it either).
     fn resolve_location(
         &self,
         path: VirtualPath,
@@ -312,8 +342,9 @@ impl Navigator {
                         .resolve(&physical, &self.current_fs, &self.current_path)?;
                 return Ok((physical, physical_fs));
             }
-            // 名前空間の場所の別名（`shell:RecycleBinFolder` 等）は正規の解析名へ揃える（#2416）。
-            // 別名のままだと解析名で照合する判定（`is_recycle_bin` 等）が偽になる。
+            // An alias of a namespace place (`shell:RecycleBinFolder` etc.) is aligned to the
+            // canonical parsing name (#2416). Left as an alias, the decisions that match by parsing
+            // name (`is_recycle_bin` etc.) would be false.
             if let Some(canonical) = fs.namespace_parsing_name(parsing_name) {
                 let shell = VirtualPath::Shell(canonical.to_string_lossy().into_owned());
                 let shell_fs = self
@@ -333,22 +364,27 @@ impl Navigator {
         self.current_fs.clone()
     }
 
-    /// **列挙せずに**現在地を `path` へ据え直す（#1593）。
+    /// Resets the current location to `path` **without enumerating** (#1593).
     ///
-    /// 無効化された接続・ログアウトしたクラウドを開いていた**背面タブ**を、その場で退避させる
-    /// ために使う。背面タブは表示されていないので、ここで列挙まで走らせるのは無駄になる
-    /// （切り替えたときに `refresh_pane` が列挙する）。要点は**保持していた
-    /// `Arc<dyn FileSystem>` をここで手放すこと**で、それをしない限り、切り替えるまで背面タブが
-    /// 手放したはずの接続を掴み続ける。
+    /// Used to set aside, on the spot, a **background tab** that had a disabled connection or a
+    /// cloud that was signed out of open. A background tab is not displayed, so running the
+    /// enumeration here would be wasteful (`refresh_pane` enumerates it when it is switched to).
+    /// The point is **to let go of the `Arc<dyn FileSystem>` that was held here**; unless that is
+    /// done, the background tab keeps holding the connection that should have been let go of until
+    /// it is switched to.
     ///
-    /// 遷移先の FS は [`FileSystemRouter::resolve_initial`] で引き直す。現在地を渡す
-    /// `resolve` ではないのは、**現在地がもう無効だから**——アーカイブの再利用条件のように
-    /// 現在の FS を返しうる経路へ、退避させたい当の FS を渡すことになる（#1199 と同型）。
-    /// 解決できない場合は理由を抱えた埋め草を挟む（`Navigator::new` と同じ最後の砦。#1802）。
+    /// The FS of the destination is re-resolved with [`FileSystemRouter::resolve_initial`]. It is
+    /// not `resolve`, which takes the current location, because **the current location is no longer
+    /// valid**——that would hand the very FS that should be set aside to a route that may return the
+    /// current FS, like the reuse condition of an archive (the same shape as #1199). If it cannot
+    /// be resolved, a stand-in that carries the reason is put in (the same last resort as
+    /// `Navigator::new`. #1802).
     ///
-    /// 履歴には通常の遷移と同じく push する。**元の場所を履歴から消さない**のは、アクティブ
-    /// タブの退避（`navigate_to_path`）と挙動を揃えるため。戻れば再解決が走り、削除済みなら
-    /// 接続ダイアログへ、切断しただけなら保存済み設定で繋ぎ直す——どちらも利用者の意図どおり。
+    /// The history is pushed as in an ordinary transition. **The original place is not removed from
+    /// the history**, in order to match the behavior of setting aside the active tab
+    /// (`navigate_to_path`). Going back runs the resolution again: if it was deleted, it goes to
+    /// the connection dialog, and if it was only disconnected, it reconnects with the saved
+    /// settings——both as the user intended.
     pub fn relocate_without_listing(&mut self, path: VirtualPath) {
         let fs = self
             .router
@@ -359,18 +395,20 @@ impl Navigator {
         self.history.push(path);
     }
 
-    /// 現在地の FS を引き直し、掴んでいるものと**別のインスタンスが返ったら**差し替える
-    /// （#2877）。差し替えたら `true`。
+    /// Re-resolves the FS of the current location and swaps it **if a different instance from the
+    /// one held is returned** (#2877). Returns `true` if swapped.
     ///
-    /// 同じエンドポイントへ接続し直す（接続管理の編集で資格情報だけ直す）と、ホルダーは旧
-    /// インスタンスを retire して新しいものをキャッシュする。タブは旧 `Arc` を掴んだままなので、
-    /// 再列挙（[`prepare_refresh`](Self::prepare_refresh) は掴んでいる FS をそのまま使う）では
-    /// 戻れない。ここで新しいインスタンスへ付け替える。
+    /// When it reconnects to the same endpoint (fixing only the credentials in connection
+    /// management editing), the holder retires the old instance and caches the new one. The tab
+    /// keeps holding the old `Arc`, so the re-enumeration
+    /// ([`prepare_refresh`](Self::prepare_refresh) uses the held FS as it is) cannot recover. It is
+    /// re-attached to the new instance here.
     ///
-    /// [`relocate_without_listing`](Self::relocate_without_listing) と違い**現在地も履歴も
-    /// 動かさない**——場所は変わっておらず、繋ぎ方が変わっただけ。解決できなければ何もしない
-    /// （掴んでいる FS の失敗がそのまま見えるほうが、埋め草に替えて理由を失うより正しい）。
-    /// 引き直しは `resolve_initial`（現在の FS を再利用しうる経路へ旧 FS を渡さない。#1199）。
+    /// Unlike [`relocate_without_listing`](Self::relocate_without_listing), it **moves neither the
+    /// current location nor the history** ——the place has not changed, only how it is connected. If
+    /// it cannot be resolved, nothing is done (seeing the failure of the held FS as it is is more
+    /// correct than replacing it with a stand-in and losing the reason). The re-resolution is
+    /// `resolve_initial` (do not pass the old FS to a route that may reuse the current FS. #1199).
     pub fn rebind_current_fs(&mut self) -> bool {
         let Ok(fs) = self.router.resolve_initial(&self.current_path) else {
             return false;
@@ -385,11 +423,12 @@ impl Navigator {
         true
     }
 
-    /// 現在地と履歴の各エントリーに `f` を当て、`Some` を返したものを置き換える（#2886）。
-    /// 一つでも変わったら `true`。
+    /// Applies `f` to the current location and each entry of the history and replaces those for
+    /// which it returns `Some` (#2886). Returns `true` if even one changed.
     ///
-    /// 接続し直したエンドポイントの表示上のユーザーを追従させる。場所（host・port・サーバー上の
-    /// パス）は変わらないので、`FileSystem` も履歴の位置も動かさない（`current_fs` は触らない）。
+    /// Makes the displayed user of the reconnected endpoint follow. The place (host, port, path on
+    /// the server) does not change, so neither the `FileSystem` nor the history position is moved
+    /// (`current_fs` is not touched).
     pub fn rewrite_paths(
         &mut self,
         mut f: impl FnMut(&VirtualPath) -> Option<VirtualPath>,
@@ -405,26 +444,30 @@ impl Navigator {
         history_changed || current_changed
     }
 
-    /// 履歴（スタックと現在位置）だけを据え直す（#1993）。据えられたら `true`。
+    /// Resets only the history (the stack and the current position) (#1993). Returns `true` if it
+    /// could be reset.
     ///
-    /// **現在地も `FileSystem` も動かさず、列挙もしない。** そのため `history[index]` が現在地と
-    /// 一致しない履歴は**受け取らずに `false` を返す**——据えてしまうと、以後の「戻る」が現在地と
-    /// 無関係な場所へ飛ぶ。しかも症状は履歴の 2 手目以降にしか出ないので、投入直後を見ても
-    /// 分からない。
+    /// **It moves neither the current location nor the `FileSystem`, and does not enumerate.**
+    /// Therefore a history whose `history[index]` does not match the current location is **not
+    /// accepted and `false` is returned**——if it were set, the later "Back" would jump to a place
+    /// unrelated to the current location. Moreover, the symptom shows only from the second step of
+    /// the history on, so looking right after the injection does not reveal it.
     ///
-    /// **一致を呼び出し側の約束にしない**のが要点。タブ複製は複製元のタブ 1 つから場所と履歴の
-    /// 両方を採るので構造的には成立するが、その材料を運ぶ [`TabSeed`] のフィールドは `pub` で
-    /// 構造体リテラルから直に組めるため、型では防げない（#1992 の「`pub` フィールドは合流点に
-    /// ならない」と同型）。呼び出し口が増えたときに、コンパイルもテストも通ったまま壊れる形を
-    /// 残さない。
+    /// The point is **not to make the match a promise of the caller**. Tab duplication takes both
+    /// the location and the history from a single source tab, so it holds structurally, but the
+    /// fields of [`TabSeed`] that carry that material are `pub` and can be built directly from a
+    /// struct literal, so the type cannot prevent it (the same shape as "a `pub` field is not a
+    /// merge point" in #1992). When the number of callers grows, this leaves no form that breaks
+    /// while compiling and passing tests.
     ///
     /// [`TabSeed`]: crate::presentation::windows::window_state::TabSeed
     ///
-    /// 前身の `restore_history` は現在地を `history[index]` へ移したうえで `apply_path` を
-    /// 呼んでおり、その中で**同期列挙**（`list_current`）が走っていた。本番から一度も
-    /// 呼ばれていなかったため表に出ていなかったが、UI スレッドから呼べばそのまま数十秒の
-    /// ブロックになる（NAS の実測）。複製はまさにその UI スレッドの経路なので、列挙は通常の
-    /// 非同期レーンへ任せてここでは持たない。
+    /// Its predecessor `restore_history` moved the current location to `history[index]` and then
+    /// called `apply_path`, inside which a **synchronous enumeration** (`list_current`) ran. It was
+    /// never called from production, so it had not surfaced, but called from the UI thread it would
+    /// block for tens of seconds as it is (measured on a NAS). Duplication is exactly that
+    /// UI-thread route, so the enumeration is left to the normal asynchronous lane and not held
+    /// here.
     #[must_use]
     pub fn adopt_history(&mut self, history: Vec<VirtualPath>, index: usize) -> bool {
         if history.get(index) != Some(&self.current_path) {
@@ -436,25 +479,27 @@ impl Navigator {
     pub fn set_path(&mut self, path: VirtualPath) -> Result<Vec<FileItem>, AppError> {
         let path = PathResolver::normalize(&self.current_path, path);
 
-        // 実フォルダーへ解決する Shell の場所を Physical へ正規化する（#2299。理由は
-        // `resolve_location`）。
+        // Normalize a Shell place that resolves to a real folder to Physical (#2299. For the reason
+        // see `resolve_location`).
         let (path, next_fs) = self.resolve_location(path)?;
 
-        // Physical パスを実表記へ直してから列挙する（#2260。理由は `canonical_physical`）。
+        // Correct a Physical path to its real spelling before enumerating (#2260. For the reason
+        // see `canonical_physical`).
         let path = canonical_physical(next_fs.as_ref(), path);
 
-        // そのパスでリスト取得ができるか試みる
+        // Try whether the listing can be obtained for that path
         let items = collect_directory(next_fs.as_ref(), &path.to_fs_path())?;
 
-        // 成功した場合のみ状態を更新
+        // Update the state only on success
         self.current_fs = next_fs;
 
-        // 共有リンク（/:f:/s/、/:f:/g/ 等）でナビゲートした場合、解決済みの正規 URL に差し替える。
-        // 共有リンクのまま current_path に格納すると parent() が誤解析してしまうため。
+        // When navigating by a sharing link (/:f:/s/, /:f:/g/ etc.), swap in the resolved canonical
+        // URL. This is because storing the sharing link as it is in current_path would make
+        // parent() misparse it.
         let path = SharingUrlResolver::resolve(path, &self.current_fs);
 
-        // 単一セグメントの GoogleDrive パス（アドレスバー直接入力等）に
-        // 親フォルダー情報を API で補完し、go_up() が機能するようにする。
+        // For a single-segment GoogleDrive path (typed directly into the address bar, etc.),
+        // complement the parent folder information with the API so that go_up() works.
         let path = self.current_fs.resolve_virtual_path(path);
 
         self.history.push(path.clone());
@@ -463,58 +508,70 @@ impl Navigator {
         Ok(items)
     }
 
-    // ─── 非同期ナビゲーション用の prepare / list / commit ──────────────────
-    // set_path 等の同期処理を「FS解決(prepare, UIスレッド・状態不変)」「列挙+後処理
-    // (list, ワーカースレッド)」「状態コミット(commit, 完了時UIスレッド)」に分割したもの。
-    // list_for_request は `&self` を取らない関連関数で、Concurrent レーンで実行する。
+    // ─── prepare / list / commit for asynchronous navigation ────────────────── The synchronous
+    // processing such as set_path split into "FS resolution (prepare, UI thread, state unchanged)",
+    // "enumeration + post-processing (list, worker thread)" and "state commit (commit, UI thread on
+    // completion)". list_for_request is an associated function that does not take `&self` and runs
+    // on the Concurrent lane.
 
-    /// set_path 相当の要求を組み立てる。`list_directory` は呼ばず状態も変えない。
+    /// Assembles the request equivalent to set_path. Does not call `list_directory` and does not
+    /// change the state.
     ///
-    /// # ごみ箱の内部表現はここで止める（#1672）
+    /// # The Recycle Bin's internal representation is stopped here (#1672)
     ///
-    /// ごみ箱の項目を開くと遷移先は `C:\$Recycle.Bin\{SID}\$R…`（#1564 の実測）になる。これは
-    /// 「削除された項目の置き場所」であって利用者に見せる場所ではなく、中身がリンク切れの
-    /// シンボリックリンクなら列挙が `ERROR_PATH_NOT_FOUND` で落ちてエラーにもなる。
+    /// Opening an item in the Recycle Bin makes the destination `C:\$Recycle.Bin\{SID}\$R…`
+    /// (measured in #1564). This is "where deleted items are kept" and not a place to show the
+    /// user, and if the content is a dangling symbolic link, the enumeration fails with
+    /// `ERROR_PATH_NOT_FOUND` and it even becomes an error.
     ///
-    /// **入口ごとではなくここで塞ぐ。** 本番の遷移は `navigate_to_path` へ集まり（呼び出し元の
-    /// 一覧は下の #2299 節）、そこへ一覧の活性化・スプリング遷移・`IDM_FILE_OPEN`・コマンドパレット・**ツリーの選択**・
-    /// **アドレスバー直打ち**が全て集まる。入口ごとに手当てすると入口が増えたときに漏れる
-    /// （#1274 と同型）。判定は [`VirtualPath::is_recycle_bin_internal`] が単一の根拠。
+    /// **It is blocked here, not at each entry point.** Production transitions gather in
+    /// `navigate_to_path` (for the list of callers see the #2299 section below), and activation of
+    /// the file list, spring transitions, `IDM_FILE_OPEN`, the command palette, **the tree's
+    /// selection** and **typing directly into the address bar** all gather there. Handling each
+    /// entry point would leak when entry points are added (the same shape as #1274). The decision
+    /// rests on the single basis [`VirtualPath::is_recycle_bin_internal`].
     ///
-    /// `normalize` の**後**に見るのは、`..` を含む入力が解決された後の実際の遷移先で判定するため。
-    /// FS 解決（`router.resolve`）の**前**に落とすのは、開けないと分かっている場所のために
-    /// FS を引かないため。
+    /// It is looked at **after** `normalize` in order to judge by the actual destination after an
+    /// input containing `..` has been resolved. It is rejected **before** the FS resolution
+    /// (`router.resolve`) so that no FS is fetched for a place already known to be unopenable.
     ///
-    /// # 実フォルダーへ解決する Shell の場所は Physical へ正規化する（#2299）
+    /// # A Shell place that resolves to a real folder is normalized to Physical (#2299)
     ///
-    /// `shell:Downloads` / `shell:SendTo` / `shell:Personal` 等は実フォルダーへ解決するが、
-    /// 正規化しないと現在地が `VirtualPath::Shell` のまま `ShellFileSystem`（読み書き不可）で
-    /// 開かれ、同期・比較・書き込みが成立しない。判定・変換は共通の [`Self::resolve_location`]
-    /// に委ねる（Shell に限らない `Physical` の実表記整えは別途 `set_path` / `list_for_request`
-    /// が `canonical_physical` で行う）。
+    /// `shell:Downloads` / `shell:SendTo` / `shell:Personal` etc. resolve to real folders, but
+    /// without normalization the current location would stay `VirtualPath::Shell` and be opened
+    /// with `ShellFileSystem` (neither readable nor writable), and sync, comparison and writing
+    /// would not work. The decision and conversion are left to the shared
+    /// [`Self::resolve_location`] (the arrangement of a `Physical` path into its real spelling,
+    /// which is not limited to Shell, is done separately by `set_path` / `list_for_request` with
+    /// `canonical_physical`).
     ///
-    /// 同じ場所で、名前空間の場所の `shell:` 別名（`shell:RecycleBinFolder` 等）も正規の解析名
-    /// （`::{645FF040-…}`）へ揃える（#2416。理由は [`Self::resolve_location`]）。下の「戻る・
-    /// 進む・再読込は正規化しない」もこちらに同じく効く。別名を受けた新規タブ（argv 等）の
-    /// 初回列挙が失敗すると現在地と履歴が別名のまま残り、その後の再読込は別名のまま開く。
+    /// In the same place, a `shell:` alias of a namespace place (`shell:RecycleBinFolder` etc.) is
+    /// also aligned to the canonical parsing name (`::{645FF040-…}`) (#2416. For the reason see
+    /// [`Self::resolve_location`]). The "Back, forward and reload do not normalize" below applies
+    /// to this the same way. If the first enumeration of a new tab that received an alias (argv
+    /// etc.) fails, the current location and the history are left as the alias, and a later reload
+    /// opens it as the alias.
     ///
-    /// ごみ箱の内部表現ガード（`is_recycle_bin_internal`）は、正規化の**前**（生の入力）と
-    /// **後**（変換後の実パス）の両方で見る——変換先が `C:\$Recycle.Bin\{SID}\$R…` 形になる
-    /// 経路は無いはずだが、あれば同じ理由でここへ集約したい。
+    /// The Recycle Bin internal-representation guard (`is_recycle_bin_internal`) is looked at both
+    /// **before** normalization (the raw input) and **after** (the real path after
+    /// conversion)——there should be no route where the destination takes the
+    /// `C:\$Recycle.Bin\{SID}\$R…` form, but if there were, it should be gathered here for the same
+    /// reason.
     ///
-    /// **本番でこの関数を呼ぶのは `navigate_to_path` / `navigate_to_path_as_fallback`
-    /// （どちらも navigation_controller）と、`prepare_settle` / `prepare_go_up`（ここから
-    /// 呼ぶ）を通じて集まる。** 戻る・進む・履歴ジャンプ・再読込（`prepare_go_back` /
-    /// `prepare_go_forward` / `prepare_go_history` / `prepare_refresh`）は正規化しない——
-    /// 履歴に積まれている値と、正規化しうる現在地の解決結果がずれると、[`Self::adopt_history`]
-    /// の「`history[index]` は現在地と一致する」という不変条件が壊れるため。この関数経由で
-    /// 積まれる履歴は正規化済みなので、戻る・進む側は素直に運べばよい（旧設定に保存された
-    /// `shell:` の履歴は Shell のまま開く）。
+    /// **In production, this function is reached through `navigate_to_path` /
+    /// `navigate_to_path_as_fallback` (both in navigation_controller), and `prepare_settle` /
+    /// `prepare_go_up` (which call it from here).** Back, forward, history jump and reload
+    /// (`prepare_go_back` / `prepare_go_forward` / `prepare_go_history` / `prepare_refresh`) do not
+    /// normalize—— because if the value pushed onto the history and the resolution result of the
+    /// current location, which may be normalized, drift apart, the invariant of
+    /// [`Self::adopt_history`] that "`history[index]` matches the current location" breaks. The
+    /// history pushed through this function is already normalized, so the back / forward side can
+    /// simply carry it (a `shell:` history saved in an old setting is opened as Shell).
     ///
-    /// 対象は `SFGAO_FILESYSTEM` が立つ Shell の場所のうち名前空間のルート（デスクトップ）以外
-    /// 全部で、`shell:` 形式に限らない。`shell:Fonts` / `shell:History` も実フォルダーの一覧
-    /// （フォントはファミリー単位でなくファイル単位）になる——ファイラーとして実ファイルを
-    /// 見せる方を採った。
+    /// The target is all Shell places with `SFGAO_FILESYSTEM` set except the namespace root (the
+    /// desktop), and is not limited to the `shell:` form. `shell:Fonts` / `shell:History` also
+    /// become listings of a real folder (fonts per file, not per family)——the choice was made to
+    /// show real files, as a file manager.
     pub fn prepare_set_path(&mut self, path: VirtualPath) -> Result<NavigationRequest, AppError> {
         let path = PathResolver::normalize(&self.current_path, path);
         if path.is_recycle_bin_internal() {
@@ -529,32 +586,36 @@ impl Navigator {
             fs,
             kind: NavKind::Push,
             target_name: None,
-            // 既定は非表示・パターン無し。UI 側 request_navigation が遷移先フォルダーの
-            // 設定で上書きする（#835 / #1457）。
+            // The default is hidden with no patterns. The UI-side request_navigation overrides it
+            // with the destination folder's settings (#835 / #1457).
             visibility: VisibilitySource::default(),
         })
     }
 
-    /// 新規タブの初回列挙の要求を組み立てる（#2013）。`prepare_set_path` を現在地で呼び、種別だけ
-    /// [`NavKind::Settle`] にしたもの。
+    /// Assembles the request for the first enumeration of a new tab (#2013). Calls
+    /// `prepare_set_path` with the current location and changes only the kind to
+    /// [`NavKind::Settle`].
     ///
-    /// **引数を取らない**のは、`Tab::new` が指した場所以外へ「着く」経路を作らないため。着く先が
-    /// 現在地と別なら `Settle` の「仮置きの 1 件を置き換える」は履歴の改竄になる。
+    /// It **takes no argument** so as not to create a route that "arrives" at a place other than
+    /// the one `Tab::new` pointed to. If the destination differs from the current location, the
+    /// `Settle` behavior of "replacing the one provisional entry" would be tampering with the
+    /// history.
     ///
-    /// ごみ箱の内部表現（#1672）は `prepare_set_path` がここでも止める——`navigate_to_path` 経由
-    /// だった頃と同じ場所で同じエラーになる。
+    /// The Recycle Bin's internal representation (#1672) is stopped by `prepare_set_path` here
+    /// too——the same error at the same place as when it went through `navigate_to_path`.
     pub fn prepare_settle(&mut self) -> Result<NavigationRequest, AppError> {
         let mut req = self.prepare_set_path(self.current_path.clone())?;
         req.kind = NavKind::Settle;
         Ok(req)
     }
 
-    /// go_up 相当の要求を組み立てる。親があれば Push (元フォルダー名にフォーカス)、
-    /// なければ現在パスの再列挙。
+    /// Assembles the request equivalent to go_up. If there is a parent, Push (focusing the original
+    /// folder name); if not, re-enumerate the current path.
     pub fn prepare_go_up(&mut self) -> Result<NavigationRequest, AppError> {
         if let Some(parent) = self.current_path.parent() {
-            // UNC 共有ルート（`\\server\share`）は `file_name()` が `None` だが（#2107）、親の
-            // `\\server` の一覧では共有名の行になるので、上へ行った先でその行に戻す（#1489）。
+            // A UNC share root (`\\server\share`) has `None` for `file_name()` (#2107), but in the
+            // listing of the parent `\\server` it is a row of the share name, so after going up,
+            // return to that row (#1489).
             let current_name = self
                 .current_path
                 .file_name()
@@ -572,7 +633,8 @@ impl Navigator {
         }
     }
 
-    /// go_back 相当の要求を組み立てる。履歴は peek のみで index は変えない。
+    /// Assembles the request equivalent to go_back. The history is only peeked and the index is not
+    /// changed.
     pub fn prepare_go_back(&mut self) -> Result<NavigationRequest, AppError> {
         if let Some(path) = self.history.peek_back() {
             let path = path.clone();
@@ -591,7 +653,8 @@ impl Navigator {
         }
     }
 
-    /// go_forward 相当の要求を組み立てる。履歴は peek のみで index は変えない。
+    /// Assembles the request equivalent to go_forward. The history is only peeked and the index is
+    /// not changed.
     pub fn prepare_go_forward(&mut self) -> Result<NavigationRequest, AppError> {
         if let Some(path) = self.history.peek_forward() {
             let path = path.clone();
@@ -610,9 +673,9 @@ impl Navigator {
         }
     }
 
-    /// 履歴の任意位置（stack の index）へジャンプする要求を組み立てる。履歴は peek のみで
-    /// index は変えない（#1389）。現在位置と同じ index、または範囲外なら `prepare_refresh`
-    /// へフォールバックする。
+    /// Assembles the request to jump to an arbitrary position of the history (an index into the
+    /// stack). The history is only peeked and the index is not changed (#1389). If the index is the
+    /// same as the current position or out of range, it falls back to `prepare_refresh`.
     pub fn prepare_go_history(&mut self, index: usize) -> Result<NavigationRequest, AppError> {
         let current_index = self.history.as_slice_with_index().1;
         if index != current_index
@@ -633,22 +696,24 @@ impl Navigator {
         Ok(self.prepare_refresh())
     }
 
-    /// 現在の fs/path で再列挙する要求を組み立てる（履歴は変更しない）。
+    /// Assembles the request to re-enumerate with the current fs/path (the history is not changed).
     ///
-    /// # 未解決のまま持ち越している場所はここで引き直す（#1802）
+    /// # A place carried over unresolved is re-resolved here (#1802)
     ///
-    /// 掴んでいるのが埋め草（[`UnresolvedFileSystem`]）なら、現在地の FS を解決し直す。
-    /// **タブは切り替えのたびにここを通る**（`activate_tab` → `refresh_pane` →
-    /// `navigate_refresh`）ので、引き直さないと未解決のタブは永久に未解決のまま——
-    /// ログイン・接続を済ませても、そのタブから離れて戻ってくるまで復帰しない。
+    /// If what is held is a stand-in ([`UnresolvedFileSystem`]), the FS of the current location is
+    /// resolved again. **A tab passes through here on every switch** (`activate_tab` →
+    /// `refresh_pane` → `navigate_refresh`), so without re-resolving, an unresolved tab would stay
+    /// unresolved forever—— even after signing in or connecting, it would not recover until the
+    /// user leaves that tab and comes back.
     ///
-    /// 引き直しても解決できなければ**新しい理由で埋め草を作り直す**。使い回すと、
-    /// 「未ログイン」で埋めたタブが、その後ログアウトから接続削除へ状況が変わっても古い理由を
-    /// 言い続ける。
+    /// If it still cannot be resolved after re-resolving, **the stand-in is rebuilt with the new
+    /// reason**. If reused, a tab filled with "not signed in" would keep stating the old reason
+    /// even after the situation changes from signing out to the connection being deleted.
     ///
-    /// 解決した FS をここで `current_fs` へ書かない（`&self`）のは、確定は列挙が通ってから
-    /// という規約（`begin_navigation` / `commit_navigation`）に合わせるため。列挙が失敗すれば
-    /// タブは埋め草を掴んだままで、次の再列挙でまた引き直す。
+    /// The resolved FS is not written to `current_fs` here (`&self`) in order to match the
+    /// convention that settling comes after the enumeration passes (`begin_navigation` /
+    /// `commit_navigation`). If the enumeration fails, the tab keeps holding the stand-in and
+    /// re-resolves again at the next re-enumeration.
     ///
     /// [`UnresolvedFileSystem`]: crate::infrastructure::unresolved_filesystem::UnresolvedFileSystem
     pub fn prepare_refresh(&self) -> NavigationRequest {
@@ -668,43 +733,49 @@ impl Navigator {
         }
     }
 
-    /// ワーカースレッドで列挙と（Push 時のみ）パス後処理を実行する。`&self` を取らない。
+    /// Runs the enumeration and (only on Push) the path post-processing on a worker thread. Does
+    /// not take `&self`.
     ///
-    /// `cancel` は列挙スキャンの中途キャンセル用トークン。巨大ディレクトリのスキャン中に
-    /// 新しいナビゲーションが来た場合、ジョブ側がこのトークンをセットすることで
-    /// `list_directory` がバッチ境界で `OperationCancelled` を返して停止する。
+    /// `cancel` is a token for canceling the enumeration scan midway. If a new navigation arrives
+    /// during the scan of a huge directory, the job side sets this token, and `list_directory`
+    /// returns `OperationCancelled` at a batch boundary and stops.
     ///
-    /// `on_batch` は各バッチ到着ごとに呼ばれるフック (#533)。UI への逐次 append 通知に使う。
-    /// `Some` の場合でも最終的な全件 `Vec` は従来どおり `PreparedListing.items` に入る。
-    /// 初回バッチの第 2 引数には確定情報 [`NavCommit`] が `Some` で渡る (#557)。
+    /// `on_batch` is a hook called on every batch arrival (#533). Used for incremental append
+    /// notifications to the UI. Even with `Some`, the final full `Vec` still goes into
+    /// `PreparedListing.items` as before. The commit information [`NavCommit`] is passed as `Some`
+    /// in the second argument of the first batch (#557).
     pub fn list_for_request(
         req: &NavigationRequest,
         cancel: Option<&AtomicBool>,
         on_batch: Option<&dyn Fn(Vec<FileItem>, Option<NavCommit>)>,
     ) -> Result<PreparedListing, AppError> {
-        // 応答の無いサーバーは、OS の問い合わせ（到達不能 IP の UNC は初回約 21 秒ブロック）へ
-        // 進む前にここで失敗させる（#1376）。正規化（`canonical_physical`）も実 I/O を伴うので
-        // その前に置く。判定できない（Unknown）・到達可は従来どおり進む。
+        // A server that does not respond fails here, before going on to the OS query (a UNC to an
+        // unreachable IP blocks for about 21 seconds the first time) (#1376). Normalization
+        // (`canonical_physical`) also involves real I/O, so it is placed before that. When it
+        // cannot be determined (Unknown) or is reachable, it proceeds as before.
         if let VirtualPath::Physical(p) = &req.path
             && let Some(server) = crate::infrastructure::network_reachability::unreachable_host(p)
         {
             return Err(AppError::NetworkUnreachable { server });
         }
-        // 確定パスの正規化を列挙の前に済ませ、初回バッチへ同梱する確定情報を組み立てる
-        // (#557)。列挙は実表記へ直したパス（`listing_path`）で行う（#2260）。
-        // Push と Settle（新規タブの初回列挙, #2013）のみ set_path と同じパス正規化を行う。
-        // Back/Forward/Replace は履歴/現在の正規化済みパスをそのまま使う（既存の apply_path /
-        // list_current 挙動）。
+        // Finish normalizing the settled path before the enumeration and assemble the commit
+        // information bundled with the first batch (#557). The enumeration is done with the path
+        // corrected to its real spelling (`listing_path`) (#2260). Only Push and Settle (the first
+        // enumeration of a new tab, #2013) normalize the path the same way as set_path.
+        // Back/Forward/Replace use the normalized path of the history / current as it is (the
+        // existing apply_path / list_current behavior).
         //
-        // 共有リンク（/:f:/s/ 等）の正規 URL への解決だけは列挙後に行う。解決は
-        // `sharing_url_cache` 参照だが、キャッシュを埋めるのは `list_directory` のため、
-        // ここで解決すると生 URL にフォールバックしてしまう (#772)。初回バッチの
-        // `NavCommit.path` は `StreamingSink::push_batch` で、完了時の `PreparedListing.path`
-        // は列挙後にそれぞれ解決する（canonicalize / resolve_virtual_path は Physical /
-        // GoogleDrive 専用でキャッシュ非依存のため従来どおり列挙前に済ませる）。
+        // Only the resolution of a sharing link (/:f:/s/ etc.) to its canonical URL is done after
+        // the enumeration. The resolution reads `sharing_url_cache`, but what fills the cache is
+        // `list_directory`, so resolving here would fall back to the raw URL (#772).
+        // `NavCommit.path` of the first batch is resolved in `StreamingSink::push_batch`, and
+        // `PreparedListing.path` at completion is resolved after the enumeration, each separately
+        // (canonicalize / resolve_virtual_path are dedicated to Physical / GoogleDrive and do not
+        // depend on the cache, so they are done before the enumeration as before).
         //
-        // `listing_path` に `resolve_virtual_path` を掛けないのは、GoogleDrive の親補完が
-        // 列挙に渡すパスの形まで変えてしまうため。列挙へ持ち込むのは実表記の補正だけにする。
+        // `resolve_virtual_path` is not applied to `listing_path` because the parent completion of
+        // GoogleDrive would even change the form of the path passed to the enumeration. Only the
+        // correction of the real spelling is brought into the enumeration.
         let settles = matches!(req.kind, NavKind::Push | NavKind::Settle);
         let listing_path = if settles {
             canonical_physical(req.fs.as_ref(), req.path.clone())
@@ -728,25 +799,28 @@ impl Navigator {
             on_batch,
             commit: Some(commit),
             fs: &req.fs,
-            // フォルダー別の設定は列挙するパスで引く（#2265）。補正前の入力表記で引くと、
-            // 大文字小文字違いの入力でその 1 回の一覧だけフォルダー別の設定が外れる。
+            // The per-folder settings are looked up by the enumerated path (#2265). Looking them up
+            // by the input spelling before the correction would, for an input differing in case,
+            // lose the per-folder settings for that one listing.
             visibility: req.visibility.resolve(&listing_path),
         };
         req.fs
             .list_directory(&listing_path.to_fs_path(), &mut sink, cancel)?;
-        // 共有リンクを正規 URL へ解決する（`list_directory` がキャッシュを埋めた後）。
-        // 非共有パスでは no-op。初回バッチ commit と同一 fs・同一キャッシュで解決するため
-        // `begin_navigation` と `commit_navigation` で同一値になる (#772 / #557)。
+        // Resolve the sharing link to the canonical URL (after `list_directory` has filled the
+        // cache). A no-op for non-sharing paths. It resolves with the same fs and the same cache as
+        // the first-batch commit, so `begin_navigation` and `commit_navigation` get the same value
+        // (#772 / #557).
         let path = SharingUrlResolver::resolve(path, &req.fs);
         let mut items = sink.items;
-        // 表示順への整列を **ワーカースレッド側で** 済ませる（#540 Phase 2b / Design A）。従来は
-        // UI スレッドの `apply_items_to_pane` で `sort_in_display_order` していたため、巨大ディレクトリ
-        // （100万件規模）で確定ソートが UI を数百ミリ秒ブロックしていた。ここで整列して
-        // `PreparedListing.items` をソート済みで返し、UI 側は再整列を省く（`presorted`）。
-        // ストリーミング表示は到着順のライブ表示のままで、完了時にこのソート済み全件へ差し替わる。
-        // 固定配置の合成リスティング（クラウドセクション cloud://, #656）は FS の並びを保つ。
-        // 整列に使った自然順モード（#1357）を一緒に返す。UI 側はこれが受け取り時点の設定と
-        // 一致するときだけ再整列を省く。
+        // Finish the sort into display order **on the worker thread** (#540 Phase 2b / Design A).
+        // Formerly `sort_in_display_order` was done in `apply_items_to_pane` on the UI thread, so
+        // for a huge directory (on the order of a million items) the settled sort blocked the UI
+        // for several hundred milliseconds. Sort here, return `PreparedListing.items` already
+        // sorted, and the UI side skips the re-sort (`presorted`). The streaming display stays a
+        // live display in arrival order, and on completion it is swapped for this sorted full set.
+        // A synthetic listing with fixed placement (the cloud section cloud://, #656) keeps the FS
+        // order. The natural-order mode (#1357) used for the sort is returned together. The UI side
+        // skips the re-sort only when this matches the setting at the time of receipt.
         let sorted_natural = (!req.fs.preserves_listing_order())
             .then(|| crate::application::item_model::sort_in_display_order(&mut items));
 
@@ -760,11 +834,12 @@ impl Navigator {
         })
     }
 
-    /// navigator 状態（`current_fs` / `current_path` / 履歴）を確定する。
+    /// Settles the navigator state (`current_fs` / `current_path` / history).
     ///
-    /// ストリーミング初回バッチ到着時に UI スレッドから呼ばれ、列挙完了を待たずに
-    /// `current_path` を遷移先へ進める (#557)。確定パスは列挙前に正規化済み
-    /// （`list_for_request`）のため、完了時の `commit_navigation` と同一値になる。
+    /// Called from the UI thread on arrival of the first streaming batch, and advances
+    /// `current_path` to the destination without waiting for the enumeration to complete (#557).
+    /// The settled path was already normalized before the enumeration (`list_for_request`), so it
+    /// has the same value as `commit_navigation` at completion.
     pub fn begin_navigation(&mut self, commit: NavCommit) {
         self.current_fs = commit.fs;
         self.current_path = commit.path.clone();
@@ -778,10 +853,11 @@ impl Navigator {
         }
     }
 
-    /// 列挙成功後に UI スレッドで状態を確定し、描画用の items を返す。
+    /// Settles the state on the UI thread after the enumeration succeeds, and returns the items for
+    /// drawing.
     ///
-    /// ストリーミングで既に `begin_navigation` 済みの場合、UI 側はこれを呼ばず
-    /// `PreparedListing.items` を直接使う（二重の履歴 push を避けるため, #557）。
+    /// If `begin_navigation` has already been done by streaming, the UI side does not call this and
+    /// uses `PreparedListing.items` directly (to avoid a double history push, #557).
     pub fn commit_navigation(&mut self, prepared: PreparedListing) -> Vec<FileItem> {
         let PreparedListing {
             path,
@@ -789,8 +865,8 @@ impl Navigator {
             items,
             kind,
             target_name,
-            // 整列に使ったモード（#1357）は UI 側が `apply_items_to_pane` の `presorted` を
-            // 決めるのに使うもので、navigator 状態のコミットには関係しない。
+            // The mode used for the sort (#1357) is used by the UI side to decide the `presorted`
+            // of `apply_items_to_pane`, and has nothing to do with committing the navigator state.
             sorted_natural: _,
         } = prepared;
         self.begin_navigation(NavCommit {
@@ -806,8 +882,9 @@ impl Navigator {
         collect_directory(self.current_fs.as_ref(), &self.current_path.to_fs_path())
     }
 
-    /// 起動時の同期列挙（`apply_initial_listing`）用。`StreamingSink` と同じく規則を sink に
-    /// 載せ、再帰する列挙の降下も絞る（#2338）。
+    /// For the synchronous enumeration at startup (`apply_initial_listing`). Like `StreamingSink`,
+    /// it puts the rule on the sink and also narrows the descent of a recursive enumeration
+    /// (#2338).
     pub fn list_current_visible(
         &self,
         visibility: VisibilityFilter,
@@ -829,27 +906,31 @@ impl Navigator {
         }
     }
 
-    /// この場所の表示名（タブのキャプション）を返す。
+    /// Returns the display name of this place (the tab caption).
     ///
-    /// **FS → ドメイン → アドレス欄表記**の 1 本道で、バリアントごとの分岐は持たない（#1791）。
+    /// A single path of **FS → domain → address bar notation**, with no per-variant branching
+    /// (#1791).
     ///
-    /// - FS が答えられるならそれが正。シェル（`ごみ箱` などの COM 由来の名前）・検索
-    ///   （`検索: report type:image`）・タグ集約（定義表が持つタグ名）は、パスを見ても
-    ///   分からない名前を FS だけが供給できる。実パスの既知フォルダー（`Downloads` →
-    ///   「ダウンロード」）もローカル FS が答える（#2320）。
-    /// - FS が `None` を返す＝**境界パスの綴りが表示名ではない**FS では、ドメインの
-    ///   [`VirtualPath::file_name()`] が正。URL 系クラウドの復号済みセグメント、フラット ID
-    ///   クラウド（Google Drive / Box）のセグメント表示名、接続型のサーバールート（ホスト名）
-    ///   まで、全バリアント分の答えを既に持っている。
+    /// - If the FS can answer, that is correct. A shell (COM-derived names such as `ごみ箱`, "Recycle
+    ///   Bin"), a search (`検索: report type:image`, where `検索` means "Search"), and a tag aggregate
+    ///   (a tag name held by the definition table) are names that cannot be told from the path;
+    ///   only the FS can supply them. A known folder of a real path (`Downloads` → `ダウンロード`,
+    ///   "Downloads") is also answered by the local FS (#2320).
+    /// - For an FS that returns `None` = where **the spelling of the boundary path is not the
+    ///   display name**, the domain's [`VirtualPath::file_name()`] is correct. It already holds the
+    ///   answer for every variant, from the decoded segments of the URL-based clouds and the
+    ///   segment display names of the flat-ID clouds (Google Drive / Box), to the server root (host
+    ///   name) of the connection file systems.
     ///
-    /// 以前はここが「Google Drive なら」「Box なら」の早期 return と、末尾の
-    /// 「SharePoint か OneDrive なら復号」という**許可リスト**でできていた。Dropbox は
-    /// どちらにも載っていないので、アドレス欄・パンくずが `日本語` を出す横でタブだけが
-    /// `%E6%97%A5%E6%9C%AC%E8%AA%9E` になっていた（#1791）。サービスを足すたびに同じ穴が
-    /// 開くので、判定を持たない形へ寄せてある。
+    /// This used to be made of early returns for "if Google Drive" and "if Box" and a final **allow
+    /// list** "if SharePoint or OneDrive, decode". Dropbox was on neither, so while the address bar
+    /// and breadcrumb showed `日本語` ("Japanese"), only the tab showed `%E6%97%A5%E6%9C%AC%E8%AA%9E`
+    /// (#1791). The same hole would open each time a service was added, so it was moved to a form
+    /// with no decision of its own.
     pub fn get_display_name(&self) -> String {
         let path = self.current_path.to_fs_path();
-        // 空文字列は「答えた」に数えない。名前の無いタブは場所を見失うので、次の供給元へ送る。
+        // An empty string does not count as "answered". A tab with no name loses track of its
+        // place, so send it on to the next supplier.
         let non_empty = |n: String| (!n.is_empty()).then_some(n);
         self.current_fs
             .get_display_name(&path)
@@ -896,24 +977,26 @@ impl Navigator {
         self.list_current()
     }
 
-    /// パスに対応する `FileSystem` 実装を返す。
-    /// ファイル操作（コピー・移動）の宛先 FS 解決などに presentation 層から使用される。
+    /// Returns the `FileSystem` implementation corresponding to the path. Used from the
+    /// presentation layer for resolving the destination FS of file operations (copy, move), etc.
     pub fn resolve_fs(&mut self, path: &VirtualPath) -> Result<Arc<dyn FileSystem>, AppError> {
         self.router
             .resolve(path, &self.current_fs, &self.current_path)
     }
 
-    /// ロケーションごとの解決口（#2138）。タグ掃除のように、UI スレッドを離れて付与キー
-    /// ごとに FS を引く用途に使う。`Send + Sync` なので背景スレッドへ持ち出せる。
+    /// A resolver per location (#2138). Used, like the tag sweep, to leave the UI thread and look
+    /// up the FS per assigned key. It is `Send + Sync`, so it can be taken out to a background
+    /// thread.
     pub fn location_resolver(&self) -> Arc<dyn LocationFileSystemResolver> {
         self.router.location_resolver()
     }
 
-    /// `path` が指す項目が**実体としてアーカイブファイル**か（#1199）。
+    /// Whether the item `path` points to is **an archive file as an entity** (#1199).
     ///
-    /// argv / IPC のパスを [`VirtualPath::from_physical_resolving_archives`] で分解する
-    /// presentation 層が、「この成分の先へアーカイブとして入ってよいか」を実体で確かめるために
-    /// 渡す述語。判定そのものはルーター（スキームごとの provider）が持つ。
+    /// A predicate handed to the presentation layer, which splits an argv / IPC path with
+    /// [`VirtualPath::from_physical_resolving_archives`], so that it can check by the entity
+    /// whether "it is acceptable to enter beyond this component as an archive". The decision itself
+    /// is held by the router (the provider per scheme).
     pub fn is_archive_file(&self, path: &VirtualPath) -> bool {
         self.router.is_archive_file(path)
     }
@@ -921,11 +1004,12 @@ impl Navigator {
 
 #[cfg(test)]
 impl Navigator {
-    /// Consumer OneDrive の FS をモックへ差し替える（テスト専用）。
+    /// Swaps the Consumer OneDrive FS for a mock (test only).
     ///
-    /// presentation 層のテスト（合成一覧の per-item FS 解決, #1644）からも使うため
-    /// `pub(crate)`。`https://onedrive.live.com/…` を「実在するクラウド」として解決させる
-    /// 唯一の手段で、これが無いと「クラウドピンを転送できる」ことを単体では確かめられない。
+    /// `pub(crate)` because it is also used from presentation-layer tests (per-item FS resolution
+    /// of a synthetic list, #1644). It is the only means to make `https://onedrive.live.com/…`
+    /// resolve as a "real cloud", and without it, "a cloud pin can be transferred" cannot be
+    /// checked in a unit test.
     pub(crate) fn inject_onedrive_personal_fs(&mut self, fs: Arc<dyn FileSystem>) {
         self.router.inject_onedrive_personal_fs(fs);
     }
@@ -934,8 +1018,8 @@ impl Navigator {
         self.router.inject_onedrive_business_fs(fs);
     }
 
-    /// Dropbox の FS をモックへ差し替える（テスト専用）。「ログインした」と同じ状態を作る
-    /// 唯一の手段で、未解決のまま復元されたタブが再列挙で復帰することを見るのに使う（#1802）。
+    /// Swaps the Dropbox FS for a mock (test only). The only means to create the same state as
+    /// "signed in", used to see that a tab restored unresolved recovers on re-enumeration (#1802).
     fn inject_dropbox_fs(&mut self, fs: Arc<dyn FileSystem>) {
         self.router.inject_dropbox_fs(fs);
     }
@@ -944,8 +1028,8 @@ impl Navigator {
         self.current_path = path;
     }
 
-    /// 現在の FS を差し替える。ケイパビリティ（`as_watchable` 等）で分岐する UI の挙動を
-    /// 「監視あり／なし」の両側で固定するためのテスト seam（#1306）。
+    /// Swaps the current FS. A test seam (#1306) to pin the behavior of the UI that branches on
+    /// capabilities (`as_watchable` etc.) on both sides, "watchable / not watchable".
     pub fn set_current_fs_for_test(&mut self, fs: Arc<dyn FileSystem>) {
         self.current_fs = fs;
     }
@@ -981,57 +1065,62 @@ mod tests {
         )
     }
 
-    /// ごみ箱の内部表現へは遷移しない（#1672）。**入口を問わずここで止まる**のが要点で、
-    /// 一覧の活性化・ツリーの選択・アドレスバー直打ちは全てこの関数へ集まる。
+    /// Does not transition to the Recycle Bin's internal representation (#1672). The point is that
+    /// **it stops here whatever the entry point**; activation of the file list, the tree's
+    /// selection and typing directly into the address bar all gather in this function.
     ///
-    /// FS 解決の前に落ちるので、`MockFileSystem` に `$Recycle.Bin` を登録していなくても
-    /// 結果は「解決できない」ではなく専用のエラーになる（＝生の I/O エラーが文言に出ない）。
+    /// It is rejected before the FS resolution, so even if `$Recycle.Bin` is not registered in
+    /// `MockFileSystem`, the result is the dedicated error and not "cannot be resolved" (= a raw
+    /// I/O error does not appear in the message).
     #[test]
     fn prepare_set_path_refuses_the_recycle_bin_internal_representation() {
         let fs = Arc::new(MockFileSystem::new(vec!["C:\\dir"]));
         let mut nav = make_navigator(fs, "C:\\dir", vec![]);
 
-        // 一覧・ツリーが持つ子のパス（#1564 の実測形）。
+        // Child paths that the list / tree holds (the form measured in #1564).
         let err = nav
             .prepare_set_path(VirtualPath::from_physical(PathBuf::from(
                 r"C:\$Recycle.Bin\S-1-5-21-1-1-1-1000\$R1MRPYA",
             )))
             .err()
-            .expect("ごみ箱の項目は開けない");
+            .expect("an item in the Recycle Bin cannot be opened");
         assert!(
             matches!(err, AppError::RecycleBinItemNotOpenable),
-            "専用のエラーで止める（得られたのは {err:?}）"
+            "it must stop with the dedicated error (got {err:?})"
         );
 
-        // `current.join(name)` が組み立てるシェル配下形（アドレス欄への相対名の直打ち）。
+        // The shell-subordinate form that `current.join(name)` builds (a relative name typed
+        // directly into the address bar).
         let err = nav
             .prepare_set_path(VirtualPath::from_shell(format!(
                 r"{}\DeletedFolder",
                 crate::domain::virtual_path::RECYCLE_BIN_PARSING_NAME
             )))
             .err()
-            .expect("配下の解析名も同じ扱い");
+            .expect("a parsing name under it is treated the same");
         assert!(
             matches!(err, AppError::RecycleBinItemNotOpenable),
-            "シェル配下形も同じ結論へ合流する（得られたのは {err:?}）"
+            "the shell-subordinate form also reaches the same conclusion (got {err:?})"
         );
 
-        // 状態は変えない（要求を組み立てるだけの関数なので、拒否してもカレントは動かない）。
+        // The state is not changed (it is a function that only assembles a request, so even on
+        // rejection the current does not move).
         assert_eq!(
             nav.get_current_path(),
             &VirtualPath::from_physical(PathBuf::from("C:\\dir"))
         );
     }
 
-    /// **ごみ箱そのものは開ける。** ガードを「解析名に GUID を含むか」まで広げると、ごみ箱を
-    /// 開く導線（ツリーのノード・`IDM_GO_RECYCLE_BIN`・ジャンプリスト）が丸ごと死ぬ。
+    /// **The Recycle Bin itself can be opened.** If the guard were widened to "does the parsing
+    /// name contain a GUID", the routes that open the Recycle Bin (the tree node,
+    /// `IDM_GO_RECYCLE_BIN`, the jump list) would all die.
     #[test]
     fn prepare_set_path_still_accepts_the_recycle_bin_itself() {
         let fs = Arc::new(MockFileSystem::new(vec!["C:\\dir"]));
         let mut nav = make_navigator(fs, "C:\\dir", vec![]);
 
-        // Mock はシェル名前空間を列挙できないので Ok とは限らない。見るのは
-        // 「**このガードでは**落ちないこと」——失敗するとしても別の理由でなければならない。
+        // Mock cannot enumerate the shell namespace, so it is not necessarily Ok. What is checked
+        // is "that it does not fail **at this guard**"——if it fails, it must be for another reason.
         let refused = nav
             .prepare_set_path(VirtualPath::from_shell(
                 crate::domain::virtual_path::RECYCLE_BIN_PARSING_NAME.to_string(),
@@ -1039,12 +1128,13 @@ mod tests {
             .err();
         assert!(
             !matches!(refused, Some(AppError::RecycleBinItemNotOpenable)),
-            "ごみ箱そのものをここで塞いではいけない（得られたのは {refused:?}）"
+            "the Recycle Bin itself must not be blocked here (got {refused:?})"
         );
     }
 
-    /// **利用者が作った同名フォルダーは開ける**（PR#1685 レビュー P2）。ごみ箱の実体は
-    /// ボリュームのルート直下にしか無く、`$Recycle.Bin` は一般のディレクトリ名として作れる。
+    /// **A same-named folder the user created can be opened** (PR#1685 review P2). The real Recycle
+    /// Bin exists only directly under the volume root, and `$Recycle.Bin` can be created as an
+    /// ordinary directory name.
     #[test]
     fn prepare_set_path_accepts_a_same_named_folder_that_is_not_at_a_volume_root() {
         let dir = r"C:\work\$Recycle.Bin";
@@ -1052,11 +1142,12 @@ mod tests {
         let mut nav = make_navigator(fs, "C:\\work", vec![]);
 
         nav.prepare_set_path(VirtualPath::from_physical(PathBuf::from(dir)))
-            .expect("ボリューム直下でなければ通常のフォルダー");
+            .expect("a folder not directly under a volume is an ordinary folder");
     }
 
-    /// 実フォルダーへ解決する Shell の場所は `Physical` へ正規化される（#2299）。同期・比較・
-    /// 書き込みが `ShellFileSystem`（読み書き不可）に阻まれないための遷移。
+    /// A Shell place that resolves to a real folder is normalized to `Physical` (#2299). A
+    /// transition so that sync, comparison and writing are not blocked by `ShellFileSystem`
+    /// (neither readable nor writable).
     #[test]
     fn prepare_set_path_normalizes_a_filesystem_shell_location_to_physical() {
         let fs = Arc::new(
@@ -1071,16 +1162,17 @@ mod tests {
 
         let req = nav
             .prepare_set_path(VirtualPath::from_shell("shell:Downloads".to_string()))
-            .expect("実フォルダーへ解決する Shell の場所は開ける");
+            .expect("a Shell place that resolves to a real folder can be opened");
         assert_eq!(
             req.path,
             VirtualPath::from_physical(PathBuf::from("C:\\Users\\u\\Downloads")),
-            "Physical へ正規化されるはず（得られたのは {:?}）",
+            "it should be normalized to Physical (got {:?})",
             req.path
         );
     }
 
-    /// 実フォルダーへ解決しない Shell の場所（名前空間のルート等）は正規化しない（#2299）。
+    /// A Shell place that does not resolve to a real folder (a namespace root, etc.) is not
+    /// normalized (#2299).
     #[test]
     fn prepare_set_path_keeps_a_shell_location_without_a_filesystem_path() {
         let fs = Arc::new(MockFileSystem::new(vec!["C:\\dir", "shell:Desktop"]));
@@ -1088,17 +1180,18 @@ mod tests {
 
         let req = nav
             .prepare_set_path(VirtualPath::from_shell("shell:Desktop".to_string()))
-            .expect("登録が無ければ Shell のまま開ける");
+            .expect("without a registration it is opened as Shell");
         assert_eq!(
             req.path,
             VirtualPath::from_shell("shell:Desktop".to_string()),
-            "登録の無い Shell の場所は正規化してはならない（得られたのは {:?}）",
+            "an unregistered Shell place must not be normalized (got {:?})",
             req.path
         );
     }
 
-    /// `prepare_settle`（新規タブの初回列挙）と同期版 `set_path` も、`prepare_set_path` と同じ
-    /// Physical への正規化を行う（#2299）。合流点が漏れているとここで落ちる。
+    /// `prepare_settle` (the first enumeration of a new tab) and the synchronous `set_path` also do
+    /// the same normalization to Physical as `prepare_set_path` (#2299). If a merge point is
+    /// missed, it fails here.
     #[test]
     fn prepare_settle_and_set_path_normalize_the_same_way() {
         let expected = VirtualPath::from_physical(PathBuf::from("C:\\Users\\u\\Downloads"));
@@ -1111,25 +1204,25 @@ mod tests {
         settled.set_current_path_for_test(VirtualPath::from_shell("shell:Downloads".to_string()));
         let req = settled
             .prepare_settle()
-            .expect("実フォルダーへ解決する現在地は開ける");
+            .expect("a current location that resolves to a real folder can be opened");
         assert_eq!(
             req.path, expected,
-            "prepare_settle も Physical へ正規化する"
+            "prepare_settle also normalizes to Physical"
         );
 
         let mut synced = make_navigator(fs, "C:\\dir", vec![]);
         synced
             .set_path(VirtualPath::from_shell("shell:Downloads".to_string()))
-            .expect("同期版 set_path も開ける");
+            .expect("the synchronous set_path can open it too");
         assert_eq!(
             synced.get_current_path(),
             &expected,
-            "同期版 set_path も Physical へ正規化する"
+            "the synchronous set_path also normalizes to Physical"
         );
     }
 
-    /// 変換先がごみ箱の内部表現（ボリューム直下の `$Recycle.Bin\S-…`）なら、正規化した後でも
-    /// 専用のエラーで止める（#2299）。
+    /// If the destination is the Recycle Bin's internal representation (`$Recycle.Bin\S-…` directly
+    /// under a volume), it is stopped with the dedicated error even after normalization (#2299).
     #[test]
     fn prepare_set_path_refuses_a_filesystem_shell_location_resolving_into_the_recycle_bin() {
         let fs = Arc::new(
@@ -1143,16 +1236,17 @@ mod tests {
         let err = nav
             .prepare_set_path(VirtualPath::from_shell("shell:SomeContainer".to_string()))
             .err()
-            .expect("ごみ箱の内部表現へ解決する場所は開けない");
+            .expect("a place that resolves to the Recycle Bin's internal representation cannot be opened");
         assert!(
             matches!(err, AppError::RecycleBinItemNotOpenable),
-            "変換後の実パスでも専用のエラーで止める（得られたのは {err:?}）"
+            "it must stop with the dedicated error even for the real path after conversion (got {err:?})"
         );
     }
 
-    /// 戻る（履歴を運ぶ経路）は正規化しない（#2299）。正規化すると `history[index]` と現在地が
-    /// ずれ、タブ複製の `adopt_history` が採る「現在地＝履歴の現在位置」が崩れる。旧設定に
-    /// 保存された `shell:` の履歴がこの形で残る。
+    /// Back (the route that carries the history) does not normalize (#2299). Normalizing would make
+    /// `history[index]` and the current location drift apart, and "current location = the current
+    /// position of the history" that `adopt_history` of tab duplication relies on would break. A
+    /// `shell:` history saved in an old setting remains in this form.
     #[test]
     fn prepare_go_back_carries_a_shell_history_entry_as_is() {
         let fs = Arc::new(
@@ -1173,11 +1267,12 @@ mod tests {
             1
         ));
 
-        let req = nav.prepare_go_back().expect("戻れる");
-        assert_eq!(req.path, shell, "履歴の値をそのまま運ぶ");
+        let req = nav.prepare_go_back().expect("can go back");
+        assert_eq!(req.path, shell, "the history value is carried as it is");
     }
 
-    /// ごみ箱の別名（`shell:RecycleBinFolder`）を開いた現在地を作るためのモック（#2416）。
+    /// A mock for creating a current location that opened an alias of the Recycle Bin
+    /// (`shell:RecycleBinFolder`) (#2416).
     fn recycle_bin_alias_fs() -> Arc<MockFileSystem> {
         use crate::domain::virtual_path::RECYCLE_BIN_PARSING_NAME;
         Arc::new(
@@ -1190,8 +1285,9 @@ mod tests {
         )
     }
 
-    /// 名前空間の場所の `shell:` 別名は正規の解析名へ揃える（#2416）。別名のまま開くと一覧は
-    /// ごみ箱なのに `is_recycle_bin` が偽になり、復元・ごみ箱内の削除・基点検索が効かない。
+    /// A `shell:` alias of a namespace place is aligned to the canonical parsing name (#2416).
+    /// Opened as the alias, the list is the Recycle Bin but `is_recycle_bin` is false, and restore,
+    /// deletion inside the Recycle Bin and base-point search do not work.
     #[test]
     fn prepare_set_path_normalizes_a_namespace_alias_to_its_parsing_name() {
         let mut nav = make_navigator(recycle_bin_alias_fs(), "C:\\dir", vec![]);
@@ -1200,20 +1296,24 @@ mod tests {
             .prepare_set_path(VirtualPath::from_shell(
                 "shell:RecycleBinFolder".to_string(),
             ))
-            .expect("ごみ箱の別名は開ける");
+            .expect("an alias of the Recycle Bin can be opened");
         assert_eq!(
             req.path,
             VirtualPath::from_shell(
                 crate::domain::virtual_path::RECYCLE_BIN_PARSING_NAME.to_string()
             ),
-            "正規の解析名へ揃うはず（得られたのは {:?}）",
+            "it should be aligned to the canonical parsing name (got {:?})",
             req.path
         );
-        assert!(req.path.is_recycle_bin(), "ごみ箱の文脈として判定される");
+        assert!(
+            req.path.is_recycle_bin(),
+            "it is judged to be in the Recycle Bin context"
+        );
     }
 
-    /// `prepare_settle`（新規タブの初回列挙）と同期版 `set_path` も、別名を同じ解析名へ揃える
-    /// （#2416）。`resolve_location` を通らない合流点があるとここで落ちる。
+    /// `prepare_settle` (the first enumeration of a new tab) and the synchronous `set_path` also
+    /// align the alias to the same parsing name (#2416). If there is a merge point that does not go
+    /// through `resolve_location`, it fails here.
     #[test]
     fn prepare_settle_and_set_path_normalize_a_namespace_alias_the_same_way() {
         let expected = VirtualPath::from_shell(
@@ -1224,25 +1324,31 @@ mod tests {
         settled.set_current_path_for_test(VirtualPath::from_shell(
             "shell:RecycleBinFolder".to_string(),
         ));
-        let req = settled.prepare_settle().expect("別名の現在地は開ける");
-        assert_eq!(req.path, expected, "prepare_settle も解析名へ揃える");
+        let req = settled
+            .prepare_settle()
+            .expect("a current location given as an alias can be opened");
+        assert_eq!(
+            req.path, expected,
+            "prepare_settle also aligns to the parsing name"
+        );
 
         let mut synced = make_navigator(recycle_bin_alias_fs(), "C:\\dir", vec![]);
         synced
             .set_path(VirtualPath::from_shell(
                 "shell:RecycleBinFolder".to_string(),
             ))
-            .expect("同期版 set_path も開ける");
+            .expect("the synchronous set_path can open it too");
         assert_eq!(
             synced.get_current_path(),
             &expected,
-            "同期版 set_path も解析名へ揃える"
+            "the synchronous set_path also aligns to the parsing name"
         );
     }
 
-    /// 戻る（履歴を運ぶ経路）は別名も正規化しない（#2416。#2299 と同じ `adopt_history` の
-    /// 不変条件）。正規化を通らずに履歴へ残った別名（初回列挙に失敗したタブ等）はこの形で
-    /// 運ばれる——既知の残存として固定する。
+    /// Back (the route that carries the history) does not normalize an alias either (#2416. The
+    /// same `adopt_history` invariant as #2299). An alias that remained in the history without
+    /// passing through normalization (a tab whose first enumeration failed, etc.) is carried in
+    /// this form——pinned as a known remainder.
     #[test]
     fn prepare_go_back_carries_a_namespace_alias_history_entry_as_is() {
         let mut nav = make_navigator(recycle_bin_alias_fs(), "C:\\dir", vec![]);
@@ -1255,8 +1361,8 @@ mod tests {
             1
         ));
 
-        let req = nav.prepare_go_back().expect("戻れる");
-        assert_eq!(req.path, alias, "履歴の値をそのまま運ぶ");
+        let req = nav.prepare_go_back().expect("can go back");
+        assert_eq!(req.path, alias, "the history value is carried as it is");
     }
 
     #[test]
@@ -1311,25 +1417,25 @@ mod tests {
         );
     }
 
-    /// #1489: 一般の UNC 共有ルート（`\\server\share`）の「上へ」はそのサーバー `\\server`
-    /// （共有の一覧）へ行く通常の上移動（Push）で、元の共有の行にフォーカスを戻す。
-    /// #2107 では親なしの再列挙だった。
+    /// #1489: "Up" from a general UNC share root (`\\server\share`) is an ordinary move up (Push)
+    /// to that server `\\server` (the list of shares), and returns the focus to the row of the
+    /// original share. In #2107 it was a re-enumeration with no parent.
     #[test]
     fn go_up_at_a_unc_share_root_goes_to_its_server() {
         let fs = Arc::new(MockFileSystem::new(vec![r"\\server\share"]));
         let mut nav = make_navigator(fs, r"\\server\share", vec![]);
 
-        let req = nav.prepare_go_up().expect("上への移動は失敗しない");
+        let req = nav.prepare_go_up().expect("moving up does not fail");
         assert_eq!(
             req.path,
             VirtualPath::Physical(PathBuf::from(r"\\server")),
-            "共有ルートの親はサーバー"
+            "the parent of a share root is the server"
         );
-        assert_eq!(req.kind, NavKind::Push, "通常の上移動（Replace ではない）");
+        assert_eq!(req.kind, NavKind::Push, "an ordinary move up (not Replace)");
         assert_eq!(
             req.target_name.as_deref(),
             Some("share"),
-            "サーバーの一覧で元の共有の行にフォーカスする"
+            "focus the row of the original share in the server's list"
         );
     }
 
@@ -1415,10 +1521,11 @@ mod tests {
         );
     }
 
-    // ─── ストリーミング初回バッチでの早期確定 (#557) ──────────────────────────
+    // ─── Early commit at the first streaming batch (#557) ──────────────────────────
 
-    /// `list_for_request` の初回バッチにのみ `NavCommit` が同梱され、`begin_navigation`
-    /// による早期確定 → 完了時 `commit_navigation` 省略が二重 push にならないこと。
+    /// `NavCommit` is bundled only with the first batch of `list_for_request`, and the early commit
+    /// by `begin_navigation` → omission of `commit_navigation` at completion must not become a
+    /// double push.
     #[test]
     fn test_streaming_first_batch_commit_no_double_push() {
         let fs = Arc::new(MockFileSystem::new(vec!["C:\\a", "C:\\b"]));
@@ -1428,23 +1535,24 @@ mod tests {
             .prepare_set_path(VirtualPath::from_physical(PathBuf::from("C:\\b")))
             .unwrap();
 
-        // 列挙し、初回バッチで渡る NavCommit を捕捉する。
+        // Enumerate, and capture the NavCommit passed with the first batch.
         let captured: std::cell::RefCell<Vec<Option<NavCommit>>> =
             std::cell::RefCell::new(Vec::new());
         let on_batch =
             |_items: Vec<FileItem>, commit: Option<NavCommit>| captured.borrow_mut().push(commit);
         let prepared = Navigator::list_for_request(&req, None, Some(&on_batch)).unwrap();
 
-        // 初回バッチにのみ NavCommit が載る。
+        // NavCommit is carried only on the first batch.
         let captured = captured.into_inner();
         assert!(!captured.is_empty());
-        assert!(captured[0].is_some(), "初回バッチに NavCommit が無い");
+        assert!(captured[0].is_some(), "the first batch has no NavCommit");
         assert!(
             captured[1..].iter().all(Option::is_none),
-            "後続バッチに NavCommit が載っている"
+            "a later batch carries a NavCommit"
         );
 
-        // 初回バッチ相当の早期確定。current_path が遷移先 B へ進む。
+        // The early commit equivalent to the first batch. current_path advances to the destination
+        // B.
         nav.begin_navigation(captured.into_iter().next().unwrap().unwrap());
         assert_eq!(
             nav.get_current_path().as_physical_path().unwrap(),
@@ -1452,9 +1560,10 @@ mod tests {
         );
         let (_, idx_after_begin) = nav.get_history();
 
-        // 完了時は早期確定済みのため commit_navigation を呼ばない（UI 側の早期確定経路）。
-        // 履歴 index が二重 push で進んでいないことを確認する。
-        let _ = prepared; // items は描画用。ここでは履歴の整合のみ検証。
+        // At completion it is already committed early, so commit_navigation is not called (the UI
+        // side's early-commit route). Confirm that the history index has not advanced from a double
+        // push.
+        let _ = prepared; // items are for drawing. Here only the consistency of the history is verified.
         let (history, idx) = nav.get_history();
         assert_eq!(idx, idx_after_begin);
         assert_eq!(
@@ -1464,7 +1573,7 @@ mod tests {
         assert!(!nav.can_go_forward());
     }
 
-    /// 早期確定（Back）後も履歴 index が正しく一手戻ること。
+    /// After the early commit (Back), the history index also correctly goes back one step.
     #[test]
     fn test_streaming_first_batch_commit_back() {
         let fs = Arc::new(MockFileSystem::new(vec!["C:\\a", "C:\\b"]));
@@ -1490,10 +1599,11 @@ mod tests {
         assert!(nav.can_go_forward());
     }
 
-    // ─── 履歴の任意位置へのジャンプ (#1389) ────────────────────────────────
+    // ─── Jump to an arbitrary position of the history (#1389) ────────────────────────────────
 
-    /// `prepare_go_history` は `Jump` を返し、確定しても `Push` と違って先の履歴を
-    /// 切り捨てない（`can_go_forward` が立ったまま・stack 長も不変）。
+    /// `prepare_go_history` returns `Jump`, and even when committed, unlike `Push`, it does not
+    /// truncate the later history (`can_go_forward` stays enabled and the stack length is
+    /// unchanged).
     #[test]
     fn prepare_go_history_yields_jump_and_commit_keeps_forward_entries() {
         let fs = Arc::new(MockFileSystem::new(vec![
@@ -1527,8 +1637,9 @@ mod tests {
         assert_eq!(nav.get_history().0.len(), 4);
     }
 
-    /// 現在位置と同じ index、または範囲外への `prepare_go_history` は `prepare_refresh`
-    /// （`Replace`）へフォールバックする（`prepare_go_back` の `None` 分岐と同じ扱い）。
+    /// `prepare_go_history` with the same index as the current position, or out of range, falls
+    /// back to `prepare_refresh` (`Replace`) (the same treatment as the `None` branch of
+    /// `prepare_go_back`).
     #[test]
     fn prepare_go_history_to_current_or_out_of_range_falls_back_to_refresh() {
         let fs = Arc::new(MockFileSystem::new(vec!["C:\\a", "C:\\b"]));
@@ -1543,31 +1654,32 @@ mod tests {
         assert_eq!(req.kind, NavKind::Replace);
     }
 
-    // ─── 新規タブの初回列挙 (#2013) ────────────────────────────────────────
+    // ─── First enumeration of a new tab (#2013) ────────────────────────────────────────
 
-    /// 新規タブの初回列挙（`Settle`）は `Tab::new` が仮置きした 1 件を置き換え、「戻る」を
-    /// 立てない。対照として同じ流れを `Push`（`prepare_set_path`）で流すと同じ場所が 2 件重なる
-    /// ——これが #2013 の症状で、`Settle` を `Push` へ戻す退行はここで落ちる。
+    /// The first enumeration of a new tab (`Settle`) replaces the one entry `Tab::new` placed
+    /// provisionally and does not enable "Back". As a contrast, running the same flow with `Push`
+    /// (`prepare_set_path`) overlaps the same place twice ——that is the symptom of #2013, and a
+    /// regression that turns `Settle` back into `Push` fails here.
     #[test]
     fn settle_replaces_the_provisional_entry_instead_of_pushing() {
         let fs = Arc::new(MockFileSystem::new(vec!["C:\\a"]));
         let expected = VirtualPath::from_physical(PathBuf::from("C:\\a"));
 
-        // 対照: Push だと [C:\a, C:\a] になって戻れてしまう。
+        // Contrast: with Push it becomes [C:\a, C:\a] and can go back.
         let mut pushed = make_navigator(fs.clone(), "C:\\a", vec![]);
         let req = pushed.prepare_set_path(expected.clone()).unwrap();
         let prepared = Navigator::list_for_request(&req, None, None).unwrap();
         pushed.commit_navigation(prepared);
         assert!(
             pushed.can_go_back(),
-            "対照が成立していない（Push で同じ場所が重ならない）"
+            "the contrast does not hold (the same place does not overlap with Push)"
         );
 
         let mut nav = make_navigator(fs, "C:\\a", vec![]);
         let req = nav.prepare_settle().unwrap();
         assert_eq!(req.kind, NavKind::Settle);
 
-        // 初回バッチの NavCommit で早期確定する（ストリーミングの本番経路）。
+        // Commit early with the NavCommit of the first batch (the production route of streaming).
         let captured: std::cell::RefCell<Vec<Option<NavCommit>>> =
             std::cell::RefCell::new(Vec::new());
         let on_batch =
@@ -1578,13 +1690,13 @@ mod tests {
             .into_iter()
             .next()
             .flatten()
-            .expect("初回バッチに NavCommit が無い");
+            .expect("the first batch has no NavCommit");
         nav.begin_navigation(first_commit);
 
         assert_eq!(nav.get_current_path(), &expected);
         assert!(
             !nav.can_go_back(),
-            "開いた直後の新規タブに戻れる場所があってはいけない"
+            "a new tab right after opening must not have a place to go back to"
         );
         assert!(!nav.can_go_forward());
         let (history, index) = nav.get_history();
@@ -1592,13 +1704,14 @@ mod tests {
         assert_eq!(index, 0);
     }
 
-    /// `Settle` は `Push` と同じくパスを正規化する（`Replace` は素通し）。IPC（argv）から届いた
-    /// 綴りが現在地に残らないための条件で、`Settle` を `Replace` へ倒す退行はここで落ちる。
+    /// `Settle` normalizes the path just like `Push` (`Replace` passes it through). A condition so
+    /// that the spelling that arrived from IPC (argv) does not remain as the current location; a
+    /// regression that turns `Settle` into `Replace` fails here.
     #[test]
     fn settle_normalizes_the_path_like_push() {
         use std::path::Path;
 
-        /// `canonicalize_path` が常に実表記（大文字）を返す FS。
+        /// An FS whose `canonicalize_path` always returns the real spelling (uppercase).
         struct UpperCaseFs;
         impl FileSystem for UpperCaseFs {
             fn list_directory(
@@ -1635,44 +1748,50 @@ mod tests {
             visibility: VisibilitySource::default(),
         };
 
-        // 対照: Replace は正規化しない。
+        // Contrast: Replace does not normalize.
         let prepared = Navigator::list_for_request(&request(NavKind::Replace), None, None).unwrap();
         assert_eq!(
             prepared.path, typed,
-            "対照が成立していない（Replace が正規化した）"
+            "the contrast does not hold (Replace normalized)"
         );
 
-        // Settle は完了時の PreparedListing.path も初回バッチの NavCommit.path も正規化後。
+        // With Settle, both PreparedListing.path at completion and NavCommit.path of the first
+        // batch are post-normalization.
         let captured: std::cell::RefCell<Vec<Option<NavCommit>>> =
             std::cell::RefCell::new(Vec::new());
         let on_batch =
             |_items: Vec<FileItem>, commit: Option<NavCommit>| captured.borrow_mut().push(commit);
         let prepared =
             Navigator::list_for_request(&request(NavKind::Settle), None, Some(&on_batch)).unwrap();
-        assert_eq!(prepared.path, canonical, "Settle が正規化を通っていない");
+        assert_eq!(
+            prepared.path, canonical,
+            "Settle did not go through normalization"
+        );
         let first_commit = captured
             .into_inner()
             .into_iter()
             .next()
             .flatten()
-            .expect("初回バッチに NavCommit が無い");
+            .expect("the first batch has no NavCommit");
         assert_eq!(
             first_commit.path, canonical,
-            "初回バッチの確定パスが正規化前のまま"
+            "the settled path of the first batch is still pre-normalization"
         );
     }
 
-    /// 実表記が `C:\tmp\Src` の 1 フォルダーだけを持つ FS（#2260）。`canonicalize_path` は
-    /// 大文字小文字を問わずこのフォルダーを実表記へ直し、`list_directory` は**渡されたパスを
-    /// 記録して**、実 FS と同じく `dir.join(name)` で項目のパスを組む。中身は通常の `a.txt` と
-    /// 隠し属性の `h.txt`（#2265）。
+    /// An FS that has only one folder, whose real spelling is `C:\tmp\Src` (#2260).
+    /// `canonicalize_path` corrects this folder to the real spelling regardless of case, and
+    /// `list_directory` **records the path it was given** and builds the item paths with
+    /// `dir.join(name)` like a real FS. The contents are an ordinary `a.txt` and a hidden-attribute
+    /// `h.txt` (#2265).
     struct ActualCaseFs {
         listed: std::sync::Mutex<Vec<PathBuf>>,
     }
     impl ActualCaseFs {
         const ACTUAL: &'static str = r"C:\tmp\Src";
-        /// `ACTUAL` の 8.3 短縮名。大小を畳んでも `ACTUAL` と一致しない表記（#2302 で
-        /// 場所ごとの設定の照合が大小を畳むようになったため、補正の要否を見る対照に使う）。
+        /// The 8.3 short name of `ACTUAL`. A spelling that does not match `ACTUAL` even when case
+        /// is folded (since #2302 made the matching of per-location settings fold case, it is used
+        /// as a contrast to see whether the correction is needed).
         const SHORT: &'static str = r"C:\tmp\SRC~1";
         fn new() -> Self {
             Self {
@@ -1724,11 +1843,13 @@ mod tests {
         }
     }
 
-    /// Push / Settle は**実表記へ直したパスで列挙する**（#2260）。入力どおりの表記で列挙すると、
-    /// その 1 回の一覧だけ項目のパスが現在パスと大文字小文字で食い違い、F5 のマーク復元が
-    /// 全件外れる（実機で確認）。
+    /// Push / Settle **enumerate with the path corrected to the real spelling** (#2260). If
+    /// enumerated with the spelling as typed, the item paths would disagree with the current path
+    /// in case for that one listing, and the mark restoration on F5 would miss every item
+    /// (confirmed in the real app).
     ///
-    /// 落ちる条件: 列挙に `req.path`（入力どおり）を渡す退行。項目の親と確定パスが一致しない。
+    /// Fails when: a regression passes `req.path` (as typed) to the enumeration. The parent of the
+    /// items and the settled path do not match.
     #[test]
     fn push_and_settle_list_with_the_canonical_path() {
         let typed = VirtualPath::from_physical(PathBuf::from(r"C:\TMP\SRC"));
@@ -1752,26 +1873,27 @@ mod tests {
             assert_eq!(
                 fs.listed(),
                 vec![actual.clone()],
-                "{kind:?}: 列挙が入力どおりの表記"
+                "{kind:?}: the enumeration used the spelling as typed"
             );
             assert_eq!(prepared.path, VirtualPath::Physical(actual.clone()));
             for item in &prepared.items {
                 assert_eq!(
                     item.path.parent(),
                     Some(actual.as_path()),
-                    "{kind:?}: 完了時の項目のパスが現在パスと食い違う"
+                    "{kind:?}: the item paths at completion disagree with the current path"
                 );
             }
-            // 逐次表示の初回バッチも同じ表記（こちらが先に一覧へ出る）。
+            // The first batch of the incremental display has the same spelling (it reaches the list
+            // first).
             let (first_items, first_commit) = captured.into_inner().into_iter().next().unwrap();
             assert_eq!(
-                first_commit.expect("初回バッチに NavCommit が無い").path,
+                first_commit.expect("the first batch has no NavCommit").path,
                 VirtualPath::Physical(actual.clone())
             );
             assert_eq!(first_items[0].path, actual.join("a.txt"), "{kind:?}");
         }
 
-        // 対照: Replace は現在パス（正規化済みが前提）をそのまま列挙する。
+        // Contrast: Replace enumerates the current path (assumed to be normalized) as it is.
         let fs = Arc::new(ActualCaseFs::new());
         let req = NavigationRequest {
             path: typed.clone(),
@@ -1784,12 +1906,12 @@ mod tests {
         assert_eq!(
             fs.listed(),
             vec![PathBuf::from(r"C:\TMP\SRC")],
-            "対照が成立していない（Replace が正規化した）"
+            "the contrast does not hold (Replace normalized)"
         );
     }
 
-    /// 到達不能と判定された共有は列挙へ進まず `NetworkUnreachable` で即座に失敗する（#1376）。
-    /// 判定できない（Unknown）ときは従来どおり列挙する。
+    /// A share judged unreachable does not proceed to the enumeration and fails immediately with
+    /// `NetworkUnreachable` (#1376). When it cannot be judged (Unknown), it enumerates as before.
     #[test]
     fn list_for_request_fails_fast_when_unreachable() {
         use crate::infrastructure::network_reachability::{Reachability, with_probe_override};
@@ -1808,17 +1930,17 @@ mod tests {
                 || Navigator::list_for_request(&req, None, None),
             )
             .err()
-            .expect("到達不能なら失敗する");
+            .expect("it fails if unreachable");
             assert!(
                 matches!(&err, AppError::NetworkUnreachable { server } if server == "10.255.255.1"),
                 "{kind:?}: {err:?}"
             );
             assert!(
                 fs.get_calls().is_empty(),
-                "{kind:?}: 列挙へ進んではならない"
+                "{kind:?}: it must not proceed to the enumeration"
             );
 
-            // 対照: Unknown は従来どおり列挙される。
+            // Contrast: Unknown is enumerated as before.
             with_probe_override(
                 |_| Reachability::Unknown,
                 || Navigator::list_for_request(&req, None, None),
@@ -1829,27 +1951,29 @@ mod tests {
                     .contains(&crate::tests::mocks::CallLog::ListDirectory(PathBuf::from(
                         unc
                     ))),
-                "{kind:?}: Unknown では列挙される"
+                "{kind:?}: it is enumerated for Unknown"
             );
         }
     }
 
-    /// `folder_views` の `show_hidden = true` を `url` のフォルダーにだけ持つ設定。
+    /// Settings that hold `show_hidden = true` of `folder_views` only for the folder of `url`.
     fn config_showing_hidden_in(url: &str) -> Arc<crate::domain::config::AppConfig> {
         let mut config = crate::domain::config::AppConfig::default();
         config.set_folder_show_hidden(url.to_string(), true);
         Arc::new(config)
     }
 
-    /// Push / Settle はフォルダー別の「隠しファイルを表示」を**実表記へ直したパスで**引く
-    /// （#2265）。入力どおりの表記で引くと、表記は直って確定するのにその 1 回の一覧だけ設定が
-    /// 外れる（実機で `C:\TMP\NFCS60` → 1 項目・F5 で 2 項目）。
+    /// Push / Settle look up the per-folder "show hidden files" **with the path corrected to the
+    /// real spelling** (#2265). Looking up with the spelling as typed would, although the spelling
+    /// is corrected and settled, lose the settings for that one listing (in the real app
+    /// `C:\TMP\NFCS60` → 1 item, 2 items after F5).
     ///
-    /// 入力は 8.3 短縮名にしてある。#2302 で `folder_views` の照合が大小を畳むようになり、
-    /// 大小違いの入力ではこの退行が表に出なくなった。短縮名は畳んでも実表記と一致しない。
+    /// The input is made an 8.3 short name. Since #2302 the matching of `folder_views` folds case,
+    /// so this regression no longer surfaces with an input differing only in case. A short name
+    /// does not match the real spelling even when folded.
     ///
-    /// 落ちる条件: フィルタを `req.path`（入力どおり）で確定する退行。最終 `items` と逐次
-    /// バッチの両方を見る（逐次バッチが先に一覧へ出る）。
+    /// Fails when: a regression settles the filter with `req.path` (as typed). Look at both the
+    /// final `items` and the incremental batch (the incremental batch reaches the list first).
     #[test]
     fn push_and_settle_resolve_folder_show_hidden_with_the_canonical_path() {
         let typed = VirtualPath::from_physical(PathBuf::from(ActualCaseFs::SHORT));
@@ -1857,7 +1981,7 @@ mod tests {
             VirtualPath::from_physical(PathBuf::from(ActualCaseFs::ACTUAL)).to_canonical_url();
         assert!(
             !crate::domain::virtual_path::same_location(&typed.to_canonical_url(), &actual_url),
-            "前提: 入力表記の URL では設定が引けない"
+            "precondition: the settings cannot be looked up with the URL in the typed spelling"
         );
         let source = VisibilitySource {
             config: Some(config_showing_hidden_in(&actual_url)),
@@ -1881,16 +2005,17 @@ mod tests {
             assert_eq!(
                 names(&prepared.items),
                 vec!["a.txt", "h.txt"],
-                "{kind:?}: 完了時の一覧でフォルダー別の設定が外れた"
+                "{kind:?}: the per-folder settings were lost in the list at completion"
             );
             assert_eq!(
                 streamed.into_inner(),
                 vec!["a.txt", "h.txt"],
-                "{kind:?}: 逐次バッチでフォルダー別の設定が外れた"
+                "{kind:?}: the per-folder settings were lost in the incremental batch"
             );
         }
 
-        // 対照: Replace は表記を直さないので、入力どおりの表記では設定が引けない。
+        // Contrast: Replace does not correct the spelling, so the settings cannot be looked up with
+        // the spelling as typed.
         let req = NavigationRequest {
             path: typed.clone(),
             fs: Arc::new(ActualCaseFs::new()),
@@ -1902,11 +2027,12 @@ mod tests {
         assert_eq!(
             names(&prepared.items),
             vec!["a.txt"],
-            "対照が成立していない（Replace で設定が引けた）"
+            "the contrast does not hold (the settings could be looked up with Replace)"
         );
     }
 
-    /// 同期の `set_path` も実表記へ直したパスで列挙する（#2260）。落ちる条件は上と同じ。
+    /// The synchronous `set_path` also enumerates with the path corrected to the real spelling
+    /// (#2260). The failing condition is the same as above.
     #[test]
     fn set_path_lists_with_the_canonical_path() {
         let fs = Arc::new(ActualCaseFs::new());
@@ -1917,7 +2043,11 @@ mod tests {
             .set_path(VirtualPath::from_physical(PathBuf::from(r"C:\TMP\SRC")))
             .unwrap();
 
-        assert_eq!(fs.listed(), vec![actual.clone()], "列挙が入力どおりの表記");
+        assert_eq!(
+            fs.listed(),
+            vec![actual.clone()],
+            "the enumeration used the spelling as typed"
+        );
         assert_eq!(
             nav.get_current_path(),
             &VirtualPath::Physical(actual.clone())
@@ -1925,22 +2055,25 @@ mod tests {
         assert_eq!(items[0].path, actual.join("a.txt"));
     }
 
-    /// 列挙スキャンの途中で `cancel` が立った場合、`list_for_request` は確定結果
-    /// (`PreparedListing`) を生成せず `OperationCancelled` を返して中断すること (#557 / #533)。
+    /// If `cancel` is set midway through the enumeration scan, `list_for_request` must not produce
+    /// the settled result (`PreparedListing`) and must abort by returning `OperationCancelled`
+    /// (#557 / #533).
     ///
-    /// 初回バッチは `on_batch` へ届く（UI では逐次表示され得る）が、確定は返らない。その
-    /// 「先に届いた初回バッチ」を旧ジョブの遅延到着として捨てるのが presentation 層の
-    /// `job_id` ガード（`pane_controller` 側テスト参照）であり、本テストはその前段として
-    /// 「ワーカーは部分状態を確定させない」ことを保証する。
+    /// The first batch reaches `on_batch` (it may be displayed incrementally in the UI), but no
+    /// settled result is returned. Discarding that "first batch that arrived earlier" as the late
+    /// arrival of the old job is the `job_id` guard of the presentation layer (see the tests on the
+    /// `pane_controller` side), and this test, as the stage before it, guarantees that "the worker
+    /// does not settle a partial state".
     #[test]
     fn test_list_for_request_cancel_mid_listing_yields_no_prepared() {
         use crate::domain::file_system::FileType;
         use std::path::Path;
         use std::sync::atomic::Ordering;
 
-        // 初回バッチを push した直後にキャンセル判定で中断する最小 FS。実 FS の
-        // `list_directory` がバッチ境界でキャンセルを検出して `OperationCancelled` を
-        // 返す挙動を模す（`MockFileSystem` は cancel を無視するため別途用意する）。
+        // A minimal FS that aborts on the cancel check right after pushing the first batch. It
+        // imitates the behavior in which a real FS's `list_directory` detects cancellation at a
+        // batch boundary and returns `OperationCancelled` (`MockFileSystem` ignores cancel, so this
+        // is prepared separately).
         struct CancelMidListingFs {
             first_batch: Vec<FileItem>,
         }
@@ -1951,9 +2084,9 @@ mod tests {
                 sink: &mut dyn ListingSink,
                 cancel: Option<&AtomicBool>,
             ) -> Result<(), AppError> {
-                // 初回バッチは到着させる（逐次表示相当）。
+                // Let the first batch arrive (equivalent to the incremental display).
                 sink.push_batch(self.first_batch.clone());
-                // バッチ境界でキャンセルを検出 → 残りを列挙せず中断する。
+                // Detect cancellation at the batch boundary → abort without enumerating the rest.
                 if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                     return Err(AppError::OperationCancelled);
                 }
@@ -1981,7 +2114,8 @@ mod tests {
         let fs: Arc<dyn FileSystem> = Arc::new(CancelMidListingFs {
             first_batch: first_batch.clone(),
         });
-        // Replace 種別なら Push の正規化経路を避け、`req.path` をそのまま列挙する。
+        // With the Replace kind, avoid the normalization route of Push and enumerate `req.path` as
+        // it is.
         let req = NavigationRequest {
             path: VirtualPath::from_physical(PathBuf::from("C:\\big")),
             fs: fs.clone(),
@@ -1990,7 +2124,8 @@ mod tests {
             visibility: VisibilitySource::default(),
         };
 
-        // 列挙開始前からキャンセル済み（新ナビゲーションで旧ジョブがキャンセルされた状況）。
+        // Already canceled before the enumeration started (the situation where the old job was
+        // canceled by a new navigation).
         let cancel = AtomicBool::new(true);
         let captured: std::cell::RefCell<Vec<Vec<FileItem>>> = std::cell::RefCell::new(Vec::new());
         let on_batch =
@@ -1998,25 +2133,27 @@ mod tests {
 
         let result = Navigator::list_for_request(&req, Some(&cancel), Some(&on_batch));
 
-        // 確定結果は生成されない（部分状態を残さず中断）。
+        // No settled result is produced (aborts without leaving a partial state).
         assert!(
             matches!(result, Err(AppError::OperationCancelled)),
-            "キャンセル時は OperationCancelled を返すべき"
+            "it should return OperationCancelled on cancel"
         );
-        // 初回バッチは on_batch へ届いていた（＝列挙途中で中断された）。
+        // The first batch had reached on_batch (= it was aborted midway through the enumeration).
         let captured = captured.into_inner();
-        assert_eq!(captured.len(), 1, "初回バッチのみ届くはず");
+        assert_eq!(captured.len(), 1, "only the first batch should arrive");
         let names: Vec<_> = captured[0].iter().map(|i| i.name.as_str()).collect();
         assert_eq!(names, vec!["early.txt"]);
     }
 
-    /// `list_for_request` がワーカー側で `sort_in_display_order` 済みの items を返すこと（#540
-    /// Phase 2b / Design A）。UI スレッドでの再整列を省くため、ここで整列が保証される必要がある。
+    /// `list_for_request` must return items already passed through `sort_in_display_order` on the
+    /// worker side (#540 Phase 2b / Design A). To skip the re-sort on the UI thread, the sort must
+    /// be guaranteed here.
     #[test]
     fn test_list_for_request_returns_sorted_items() {
         use crate::domain::file_system::FileType;
         let fs = Arc::new(MockFileSystem::new(vec!["C:\\dir"]));
-        // FindFirstFileW 風の未整列（ディレクトリ・ファイル混在）な列挙結果を仕込む。
+        // Prepare an unsorted (directories and files mixed) enumeration result in the
+        // FindFirstFileW style.
         let unsorted = vec![
             FileItem::new(
                 "zebra.txt".into(),
@@ -2051,15 +2188,17 @@ mod tests {
             .unwrap();
         let prepared = Navigator::list_for_request(&req, None, None).unwrap();
         let names: Vec<_> = prepared.items.iter().map(|i| i.name.clone()).collect();
-        // ディレクトリ優先 → ファイル名 case-insensitive 昇順。
+        // Directories first → file names in case-insensitive ascending order.
         assert_eq!(names, vec!["sub", "Apple.txt", "zebra.txt"]);
     }
 
-    /// 整列に使った自然順モード（#1357）を `PreparedListing.sorted_natural` で持ち帰る。
+    /// Brings back the natural-order mode (#1357) used for the sort in
+    /// `PreparedListing.sorted_natural`.
     ///
-    /// ワーカーがここで整列してから UI がモデルを作るまでの間に設定が切り替わり得るので、
-    /// UI 側はこの値と受け取り時点の設定を突き合わせて再整列の要否を決める。値が
-    /// 「整列に実際に使ったモード」でないと突き合わせが成立しない。
+    /// The setting can be switched between the worker sorting here and the UI building the model,
+    /// so the UI side matches this value against the setting at the time of receipt to decide
+    /// whether a re-sort is needed. Unless the value is "the mode actually used for the sort", the
+    /// matching does not hold.
     #[test]
     fn test_list_for_request_reports_the_natural_sort_mode_it_used() {
         use crate::application::name_sort::NaturalSortGuard;
@@ -2097,9 +2236,9 @@ mod tests {
         }
     }
 
-    /// `NavigationRequest.visibility` のフォルダー別 `show_hidden` を反映して `StreamingSink` が隠しファイル
-    /// （`FILE_ATTRIBUTE_HIDDEN == 0x2`）を除外/表示すること（#835）。最終 `items` と
-    /// ストリーミング逐次バッチの双方でフィルターが一致することも確認する。
+    /// `StreamingSink` must exclude / show hidden files (`FILE_ATTRIBUTE_HIDDEN == 0x2`) reflecting
+    /// the per-folder `show_hidden` of `NavigationRequest.visibility` (#835). It also confirms that
+    /// the filter matches in both the final `items` and the incremental streaming batch.
     #[test]
     fn test_list_for_request_filters_hidden_by_show_hidden_flag() {
         use crate::domain::file_system::FileType;
@@ -2123,7 +2262,8 @@ mod tests {
             fs
         };
 
-        // 設定なし（show_hidden = false）: 隠し項目は最終 items からも逐次バッチからも落ちる。
+        // No setting (show_hidden = false): hidden items are dropped from both the final items and
+        // the incremental batch.
         {
             let mut nav = make_navigator(make_fs(), "C:\\dir", vec![]);
             let req = nav
@@ -2140,17 +2280,17 @@ mod tests {
             assert!(names.contains(&"visible.txt".to_string()));
             assert!(
                 !names.contains(&"secret.txt".to_string()),
-                "非表示時は隠し項目を最終 items から除外する"
+                "when hidden, hidden items are excluded from the final items"
             );
             let streamed = streamed.into_inner();
             assert!(streamed.contains(&"visible.txt".to_string()));
             assert!(
                 !streamed.contains(&"secret.txt".to_string()),
-                "非表示時は隠し項目を逐次バッチからも除外する"
+                "when hidden, hidden items are also excluded from the incremental batch"
             );
         }
 
-        // フォルダー別 show_hidden = true: 隠し項目も表示する。
+        // Per-folder show_hidden = true: hidden items are shown too.
         {
             let mut nav = make_navigator(make_fs(), "C:\\dir", vec![]);
             let mut req = nav
@@ -2163,14 +2303,15 @@ mod tests {
             assert!(names.contains(&"visible.txt".to_string()));
             assert!(
                 names.contains(&"secret.txt".to_string()),
-                "表示時は隠し項目も含める"
+                "when shown, hidden items are included too"
             );
         }
     }
 
-    /// `NavigationRequest.visibility.hide`（#1457）が最終 `items` と逐次バッチの両方から
-    /// 一致項目を落とすこと。`test_list_for_request_filters_hidden_by_show_hidden_flag`
-    /// と同型で、隠し属性ではなく常時非表示パターンを検証する。
+    /// `NavigationRequest.visibility.hide` (#1457) must drop matching items from both the final
+    /// `items` and the incremental batch. The same shape as
+    /// `test_list_for_request_filters_hidden_by_show_hidden_flag`, verifying the always-hidden
+    /// patterns instead of the hidden attribute.
     #[test]
     fn test_list_for_request_hides_global_patterns_in_batches_and_final_items() {
         use crate::domain::file_system::FileType;
@@ -2211,8 +2352,8 @@ mod tests {
         assert_eq!(streamed, vec!["visible.txt".to_string()]);
     }
 
-    /// `sink.visibility()` を記録する FS。降下を絞る再帰列挙（検索・平坦化、#2338）が
-    /// `list_directory` の中でこれを引けることを確かめるためのモック。
+    /// An FS that records `sink.visibility()`. A mock for confirming that a recursive enumeration
+    /// that narrows the descent (search, flattening, #2338) can fetch it inside `list_directory`.
     struct VisibilityRecordingFs {
         recorded: std::sync::Mutex<Option<bool>>,
         items: Vec<FileItem>,
@@ -2239,10 +2380,12 @@ mod tests {
         }
     }
 
-    /// `list_for_request` が組む `StreamingSink` は `sink.visibility()` で規則を返す。
+    /// The `StreamingSink` that `list_for_request` builds returns the rule from
+    /// `sink.visibility()`.
     ///
-    /// 落ちる条件: `StreamingSink::visibility` を実装し忘れて既定の `None` のままになる
-    /// ——再帰する列挙（検索・平坦化、#2338）が降下を絞る規則を FS 側から取れなくなる。
+    /// Fails when: `StreamingSink::visibility` is forgotten and stays at the default `None` ——a
+    /// recursive enumeration (search, flattening, #2338) can no longer obtain, from the FS side,
+    /// the rule that narrows the descent.
     #[test]
     fn list_for_request_hands_the_visibility_to_the_sink() {
         use crate::domain::file_system::FileType;
@@ -2272,21 +2415,21 @@ mod tests {
         assert_eq!(
             *recording.recorded.lock().unwrap(),
             Some(true),
-            "sink.visibility() は None ではなく規則を返すはず"
+            "sink.visibility() should return the rule, not None"
         );
         let names: Vec<_> = prepared.items.iter().map(|i| i.name.clone()).collect();
         assert!(names.contains(&"visible.txt".to_string()));
         assert!(
             !names.contains(&"secret.txt".to_string()),
-            "既定の show_hidden=false で隠し項目は落ちる"
+            "with the default show_hidden=false, hidden items are dropped"
         );
     }
 
-    /// `list_current_visible` も `list_for_request` と同じく規則を sink 経由で FS へ渡し、
-    /// 結果からも隠し属性行を落とす。
+    /// `list_current_visible` also passes the rule to the FS through the sink, like
+    /// `list_for_request`, and drops hidden-attribute rows from the result too.
     ///
-    /// 落ちる条件: `list_current_visible` が規則を渡さない `VecSink` 相当のまま列挙する、
-    /// または `admits` の retain を省いて隠し行が残る。
+    /// Fails when: `list_current_visible` enumerates with something like a `VecSink` that passes no
+    /// rule, or omits the retain of `admits` and hidden rows remain.
     #[test]
     fn list_current_visible_hands_the_visibility_and_filters_rows() {
         use crate::domain::file_system::FileType;
@@ -2315,21 +2458,22 @@ mod tests {
         assert_eq!(
             *recording.recorded.lock().unwrap(),
             Some(true),
-            "sink.visibility() は None ではなく規則を返すはず"
+            "sink.visibility() should return the rule, not None"
         );
         let names: Vec<_> = items.iter().map(|i| i.name.clone()).collect();
         assert!(names.contains(&"visible.txt".to_string()));
         assert!(
             !names.contains(&"secret.txt".to_string()),
-            "既定の show_hidden=false で隠し項目は落ちる"
+            "with the default show_hidden=false, hidden items are dropped"
         );
     }
 
-    /// 共有リンク（/:f:/s/ 等）の Push で、`list_directory` がキャッシュを埋めた後に
-    /// 正規 URL へ解決され、初回バッチ `NavCommit.path`（#557 早期確定経路）と
-    /// `PreparedListing.path`（完了時 commit 経路）の両方が生 URL でなく正規 URL に
-    /// なること (#772)。修正前は列挙前に解決していたためキャッシュ空 → 生 URL に
-    /// フォールバックし、アドレスバー/タブに ID が表示されていた。
+    /// On a Push of a sharing link (/:f:/s/ etc.), it is resolved to the canonical URL after
+    /// `list_directory` has filled the cache, and both the first-batch `NavCommit.path` (the #557
+    /// early-commit route) and `PreparedListing.path` (the commit route at completion) become the
+    /// canonical URL, not the raw URL (#772). Before the fix it was resolved before the
+    /// enumeration, so the cache was empty → it fell back to the raw URL, and the ID was shown in
+    /// the address bar / tab.
     #[test]
     fn test_list_for_request_sharing_url_resolved_after_listing() {
         use crate::domain::file_system::FileType;
@@ -2340,9 +2484,10 @@ mod tests {
         const CANONICAL_URL: &str =
             "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Reports";
 
-        // `resolve_canonical_path` が「`list_directory` 呼出し後にのみ」解決を返す FS。
-        // 実 Graph FS が `list_sharing_url_async` でキャッシュを埋めてから push_batch する
-        // 挙動を模す（`MockFileSystem` は共有リンク解決を持たないため別途用意する）。
+        // An FS whose `resolve_canonical_path` returns a resolution "only after `list_directory` is
+        // called". It imitates the behavior in which the real Graph FS fills the cache with
+        // `list_sharing_url_async` and then does push_batch (`MockFileSystem` has no sharing-link
+        // resolution, so this is prepared separately).
         struct SharingUrlFs {
             listed: AtomicBool,
         }
@@ -2353,7 +2498,8 @@ mod tests {
                 sink: &mut dyn ListingSink,
                 _cancel: Option<&AtomicBool>,
             ) -> Result<(), AppError> {
-                // 列挙でキャッシュが埋まる → 以後 resolve_canonical_path が Some を返す。
+                // The enumeration fills the cache → from then on resolve_canonical_path returns
+                // Some.
                 self.listed.store(true, Ordering::SeqCst);
                 sink.push_batch(vec![FileItem::new(
                     "child".into(),
@@ -2396,7 +2542,7 @@ mod tests {
             visibility: VisibilitySource::default(),
         };
 
-        // 初回バッチの NavCommit を捕捉する。
+        // Capture the NavCommit of the first batch.
         let captured: std::cell::RefCell<Vec<Option<NavCommit>>> =
             std::cell::RefCell::new(Vec::new());
         let on_batch =
@@ -2405,25 +2551,26 @@ mod tests {
 
         let expected = VirtualPath::from_string(CANONICAL_URL);
 
-        // 完了時 commit_navigation 経路（非ストリーミング）が正規 URL。
+        // The commit_navigation route at completion (non-streaming) gives the canonical URL.
         assert_eq!(
             prepared.path, expected,
-            "PreparedListing.path が生の共有 URL のまま（ID 表示バグ）"
+            "PreparedListing.path is still the raw sharing URL (ID display bug)"
         );
 
-        // 初回バッチ NavCommit.path（#557 begin_navigation 早期確定経路）も正規 URL。
+        // The first-batch NavCommit.path (the #557 begin_navigation early-commit route) is also the
+        // canonical URL.
         let captured = captured.into_inner();
         let first_commit = captured
             .first()
             .and_then(|c| c.clone())
-            .expect("初回バッチに NavCommit が無い");
+            .expect("the first batch has no NavCommit");
         assert_eq!(
             first_commit.path, expected,
-            "初回バッチ NavCommit.path が生の共有 URL のまま（ID 表示バグ）"
+            "the first-batch NavCommit.path is still the raw sharing URL (ID display bug)"
         );
     }
 
-    // --- 追加のエッジケーステスト ---
+    // --- Additional edge case tests ---
 
     #[test]
     fn test_enter_archive_transitions() {
@@ -2434,7 +2581,7 @@ mod tests {
             vec![Arc::new(MockArchiveProvider) as Arc<dyn ArchiveProvider>],
         );
 
-        // 1. アーカイブ内に移動 (ルート)
+        // 1. Move into the archive (root)
         let archive_path = VirtualPath::Archive {
             archive_path: Box::new(VirtualPath::Physical(PathBuf::from("C:\\test\\data.zip"))),
             internal_path: PathBuf::from(""),
@@ -2444,7 +2591,7 @@ mod tests {
         assert!(result.is_ok());
         assert_eq!(nav.get_current_path(), &archive_path);
 
-        // 2. アーカイブから物理親ディレクトリに戻る (go_up)
+        // 2. Return from the archive to the physical parent directory (go_up)
         // C:\test\data.zip (Archive Root) -> C:\test (Physical)
         let result = nav.go_up();
         assert!(result.is_ok());
@@ -2459,7 +2606,7 @@ mod tests {
         let fs = Arc::new(MockFileSystem::new(vec!["C:\\a"]));
         let mut nav = make_navigator(fs, "C:\\a", vec![]);
 
-        // 初期状態で戻る/進む
+        // Back / forward in the initial state
         assert!(!nav.can_go_back());
         assert!(!nav.can_go_forward());
 
@@ -2494,19 +2641,20 @@ mod tests {
 
         let result = nav.set_path(archive_path);
         assert!(result.is_err());
-        // パスが変更されていないことを確認
+        // Confirm that the path has not been changed
         assert_eq!(
             nav.get_current_path(),
             &VirtualPath::Physical(PathBuf::from("C:\\test"))
         );
     }
 
-    /// **同じエンドポイントへ接続し直したタブは、場所も履歴も動かさず新しいインスタンスを
-    /// 掴む**（#2877）。
+    /// **A tab that reconnected to the same endpoint holds the new instance without moving the
+    /// location or the history** (#2877).
     ///
-    /// ホルダーは再登録で旧インスタンスを retire するので、掴んだままだと再列挙のたびに
-    /// `FileSystemRetired` になる。`relocate_without_listing` と違って履歴に積まない——積むと
-    /// 「戻る」が同じ場所を 1 回余計に踏み、進む側の履歴も切り捨てる。
+    /// The holder retires the old instance on re-registration, so if it keeps holding it, every
+    /// re-enumeration becomes `FileSystemRetired`. Unlike `relocate_without_listing`, it does not
+    /// push onto the history——pushing would make "Back" step on the same place one extra time, and
+    /// would also truncate the forward history.
     #[test]
     fn test_rebind_current_fs_takes_the_current_instance_without_touching_history() {
         let local_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
@@ -2540,24 +2688,25 @@ mod tests {
 
         assert!(
             nav.rebind_current_fs(),
-            "別インスタンスが返ったら差し替える"
+            "swap when a different instance is returned"
         );
 
         assert!(Arc::ptr_eq(&nav.get_current_fs(), &current));
-        assert_eq!(nav.get_current_path(), &place, "場所は動かさない");
+        assert_eq!(nav.get_current_path(), &place, "the place is not moved");
         let (stack, index) = nav.get_history();
         assert_eq!(
             (stack, index),
             (history_before.as_slice(), index_before),
-            "履歴は動かさない"
+            "the history is not moved"
         );
         assert!(
             !nav.rebind_current_fs(),
-            "既に現行のインスタンスを掴んでいれば何もしない"
+            "do nothing if it already holds the current instance"
         );
     }
 
-    /// 現在地と履歴を書き換えても、`FileSystem` と履歴の位置は動かない（#2886）。
+    /// Even when the current location and the history are rewritten, the `FileSystem` and the
+    /// history position do not move (#2886).
     #[test]
     fn test_rewrite_paths_rewrites_current_and_history_without_touching_the_fs() {
         let local_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
@@ -2593,20 +2742,25 @@ mod tests {
         assert_eq!(stack.len(), 2);
         assert_eq!(&stack[index], nav.get_current_path());
         assert_eq!(stack[0], VirtualPath::from_string("sftp://bob@nas.local/"));
-        assert!(Arc::ptr_eq(&nav.get_current_fs(), &fs), "FS は動かさない");
+        assert!(
+            Arc::ptr_eq(&nav.get_current_fs(), &fs),
+            "the FS is not moved"
+        );
         assert!(
             !nav.rewrite_paths(|p| p.with_connection_user("bob")),
-            "既に同じユーザーなら何も変わらない"
+            "nothing changes if it is already the same user"
         );
     }
 
-    /// **アーカイブを開始パスにして生成したタブは、最初からアーカイブ FS を持つ**（#1199）。
+    /// **A tab created with an archive as its start path has the archive FS from the start**
+    /// (#1199).
     ///
-    /// 生成時の解決へ「開始パスそのもの」を現在地として渡していたため、アーカイブの FS
-    /// 再利用条件がパスだけで成立し、`local_fs` がそのまま `current_fs` になっていた。
-    /// そのタブは以後アーカイブ内をローカル FS で見に行き、続く `set_path`（新規タブは必ず
-    /// 通る）も同じ再利用条件で `local_fs` を使い回して失敗する——argv からアーカイブ内部の
-    /// パスを渡すと「アーカイブ内にパスが存在しません」になっていた実体。
+    /// "The start path itself" was passed as the current location to the resolution at creation, so
+    /// the reuse condition of the archive's FS held on the path alone, and `local_fs` became
+    /// `current_fs` as it was. That tab afterwards looked inside the archive with the local FS, and
+    /// the following `set_path` (which a new tab always goes through) also reused `local_fs` under
+    /// the same reuse condition and failed——the reality behind passing an archive-internal path
+    /// from argv giving `アーカイブ内にパスが存在しません` ("the path does not exist in the archive").
     #[test]
     fn test_new_with_archive_start_path_resolves_archive_fs() {
         let local_fs: Arc<dyn FileSystem> =
@@ -2634,13 +2788,13 @@ mod tests {
 
         assert!(
             !Arc::ptr_eq(&nav.get_current_fs(), &local_fs),
-            "アーカイブ内をローカル FS で見に行ってはいけない"
+            "it must not look inside the archive with the local FS"
         );
-        // 新規タブは生成の直後に同じパスへ `set_path` する（`open_path_in_new_tab`）。
-        // ここが失敗すると一覧が出ずエラーダイアログになる。
+        // A new tab does `set_path` to the same path right after creation (`open_path_in_new_tab`).
+        // If this fails, no list appears and an error dialog results.
         assert!(
             nav.set_path(start_path).is_ok(),
-            "生成直後の同一パスへの set_path も通るべき"
+            "set_path to the same path right after creation should also succeed"
         );
     }
 
@@ -2704,11 +2858,13 @@ mod tests {
         );
     }
 
-    /// 履歴だけを受け取り、**現在地は動かさない**（#1993）。前身の `restore_history` は
-    /// 現在地を `history[index]` へ移したうえで同期列挙まで走らせていた。
+    /// Receives only the history and **does not move the current location** (#1993). Its
+    /// predecessor `restore_history` moved the current location to `history[index]` and then even
+    /// ran a synchronous enumeration.
     ///
-    /// 据える履歴の現在位置は現在地と同じ（`C:\b`）にしてある——複製はその不変条件が成り立つ
-    /// 側から呼ぶので、崩した形で固定すると規約のほうがテストに合わせて緩む。
+    /// The current position of the history to be set is made the same as the current location
+    /// (`C:\b`)——duplication is called from the side where that invariant holds, so pinning a
+    /// broken form would loosen the convention to fit the test.
     #[test]
     fn adopt_history_takes_the_stack_without_moving_the_current_path() {
         let fs = Arc::new(MockFileSystem::new(vec!["C:\\a", "C:\\b", "C:\\c"]));
@@ -2724,12 +2880,13 @@ mod tests {
         assert_eq!(
             nav.get_current_path(),
             &VirtualPath::Physical(PathBuf::from("C:\\b")),
-            "現在地は据え置き"
+            "the current location is left as it is"
         );
         let (hist, idx) = nav.get_history();
         assert_eq!(hist.len(), 3);
         assert_eq!(idx, 1);
-        // 前進先（`C:\c`）が残っていることまで見る。`push` で潰れると戻る側しか壊れない。
+        // Look as far as that the forward destination (`C:\c`) remains. If crushed by `push`, only
+        // the back side would break.
         assert!(nav.can_go_back());
         assert!(nav.can_go_forward());
     }
@@ -2848,10 +3005,11 @@ mod tests {
         assert_eq!(idx, initial_idx);
     }
 
-    /// 現在地と食い違う履歴は受け取らない（#1993）。
+    /// A history that disagrees with the current location is not accepted (#1993).
     ///
-    /// 据えてしまうと以後の「戻る」が現在地と無関係な場所へ飛ぶが、症状は履歴の 2 手目以降に
-    /// しか出ないので、複製直後の状態を見るテストでは捕まらない。ここで入口を閉じておく。
+    /// If set, the later "Back" would jump to a place unrelated to the current location, but the
+    /// symptom shows only from the second step of the history on, so a test that looks at the state
+    /// right after duplication would not catch it. The entrance is closed here.
     #[test]
     fn adopt_history_rejects_a_stack_whose_position_is_not_the_current_path() {
         let fs = Arc::new(MockFileSystem::new(vec!["C:\\a", "C:\\b"]));
@@ -2861,7 +3019,8 @@ mod tests {
         let (initial_hist, initial_idx) = nav.get_history();
         let initial_hist = initial_hist.to_vec();
 
-        // `index` は範囲内だが、その位置が指すのは現在地（`C:\a`）ではなく `C:\b`。
+        // `index` is within range, but the position it points to is `C:\b`, not the current
+        // location (`C:\a`).
         assert!(!nav.adopt_history(
             vec![
                 VirtualPath::from_physical(PathBuf::from("C:\\a")),
@@ -2893,7 +3052,7 @@ mod tests {
         assert_eq!(idx, initial_idx);
     }
 
-    // ─── OneDrive ナビゲーションテスト（Issue #71）──────────────────────────
+    // ─── OneDrive navigation tests (Issue #71) ──────────────────────────
 
     fn make_onedrive_nav() -> Navigator {
         make_navigator(Arc::new(MockFileSystem::new(vec!["C:\\"])), "C:\\", vec![])
@@ -2927,12 +3086,12 @@ mod tests {
         let result = nav.set_path(path);
         assert!(
             result.is_ok(),
-            "Consumer OneDrive への遷移が成功するべき: {:?}",
+            "the transition to Consumer OneDrive should succeed: {:?}",
             result
         );
         assert!(
             matches!(nav.get_current_path(), VirtualPath::OneDrive { .. }),
-            "current_path が OneDrive であるべき"
+            "current_path should be OneDrive"
         );
     }
 
@@ -2952,7 +3111,7 @@ mod tests {
         let result = nav.set_path(path);
         assert!(
             result.is_ok(),
-            "1drv.ms 共有リンクは personal FS へルーティングされるべき: {:?}",
+            "a 1drv.ms sharing link should be routed to the personal FS: {:?}",
             result
         );
     }
@@ -2985,12 +3144,12 @@ mod tests {
         let result = nav.set_path(path);
         assert!(
             result.is_ok(),
-            "Business OneDrive への遷移が成功するべき: {:?}",
+            "the transition to Business OneDrive should succeed: {:?}",
             result
         );
         assert!(
             matches!(nav.get_current_path(), VirtualPath::OneDrive { .. }),
-            "current_path が OneDrive であるべき"
+            "current_path should be OneDrive"
         );
     }
 
@@ -3011,7 +3170,7 @@ mod tests {
         let personal_dyn: Arc<dyn FileSystem> = personal_fs.clone();
         assert!(
             Arc::ptr_eq(&current_fs, &personal_dyn),
-            "set_path 後は注入した OneDrive FS インスタンスが current_fs になるべき"
+            "after set_path, the injected OneDrive FS instance should be current_fs"
         );
     }
 
@@ -3054,10 +3213,11 @@ mod tests {
         assert_eq!(items[1].name, "backup");
     }
 
-    // ─── タブ名（`Navigator::get_display_name`）— #1791 ──────────────────────────
+    // ─── Tab name (`Navigator::get_display_name`) — #1791 ──────────────────────────
 
-    /// 表示名を答えない FS。URL / ID 系クラウドの基盤（`RestCloudFileSystem` /
-    /// `GraphFileSystem`）と同じ立場で、境界パスの綴りは表示名ではないので `None` を返す。
+    /// An FS that does not answer a display name. In the same position as the base of the URL /
+    /// ID-based clouds (`RestCloudFileSystem` / `GraphFileSystem`), the spelling of the boundary
+    /// path is not the display name, so it returns `None`.
     struct NamelessFs;
     impl FileSystem for NamelessFs {
         fn list_directory(
@@ -3082,8 +3242,9 @@ mod tests {
         }
     }
 
-    /// 自分で表示名を答える FS。シェル（COM 由来の `ごみ箱`）・検索・タグ集約と同じ立場で、
-    /// **パスを見ても分からない名前**を供給できる唯一の側。
+    /// An FS that answers the display name itself. In the same position as a shell (COM-derived
+    /// `ごみ箱`, "Recycle Bin"), a search and a tag aggregate, the only side that can supply **a name
+    /// that cannot be told from the path**.
     struct NamedFs(&'static str);
     impl FileSystem for NamedFs {
         fn list_directory(
@@ -3108,8 +3269,9 @@ mod tests {
         }
     }
 
-    /// `fs` を現在の FS、`path` を現在地として据えた Navigator を作る。タブ名はこの 2 つだけで
-    /// 決まるので、列挙を通さずに合成そのものを見る。
+    /// Builds a Navigator with `fs` as the current FS and `path` as the current location. The tab
+    /// name is decided by these two alone, so the composition itself is examined without going
+    /// through an enumeration.
     fn navigator_showing(fs: Arc<dyn FileSystem>, path: VirtualPath) -> Navigator {
         let mut nav = make_navigator(Arc::new(MockFileSystem::new(vec!["C:\\"])), "C:\\", vec![]);
         nav.current_fs = fs;
@@ -3117,9 +3279,9 @@ mod tests {
         nav
     }
 
-    /// #1791 の本体。Dropbox の FS 境界パスはセグメントがパーセントエンコードされているため、
-    /// そこから名前を取るとタブだけが `%E6%97%A5%E6%9C%AC%E8%AA%9E` になる。アドレス欄・
-    /// パンくずと**同じ綴り**が出ることを確かめる。
+    /// The core of #1791. The FS boundary path of Dropbox has percent-encoded segments, so taking
+    /// the name from it makes only the tab `%E6%97%A5%E6%9C%AC%E8%AA%9E`. Confirms that the **same
+    /// spelling** as the address bar and breadcrumb comes out.
     #[test]
     fn dropbox_tab_name_is_decoded_like_the_address_bar() {
         for (url, expected) in [
@@ -3138,8 +3300,9 @@ mod tests {
         }
     }
 
-    /// モックではなく**実物の Dropbox FS**で同じ合成を見る（モックの方が優しいと通ってしまう）。
-    /// `get_display_name` は API を叩かないのでネットワークもトークンも要らない。
+    /// Looks at the same composition with the **real Dropbox FS**, not a mock (a mock that is
+    /// kinder would pass). `get_display_name` does not hit the API, so neither network nor token is
+    /// needed.
     #[test]
     fn dropbox_tab_name_is_decoded_with_the_real_filesystem() {
         use crate::domain::auth::ServiceType;
@@ -3159,8 +3322,9 @@ mod tests {
         assert_eq!(nav.get_display_name(), "日本語");
     }
 
-    /// バリアント別の許可リストを外した回帰。OneDrive / SharePoint はもともと復号されていた
-    /// （そこだけ `match` に載っていた）ので、実物の Graph FS で綴りが変わらないことを見る。
+    /// A regression test for removing the per-variant allow list. OneDrive / SharePoint were
+    /// already decoded (only they were on the `match`), so this looks at the spelling not changing
+    /// with the real Graph FS.
     #[test]
     fn onedrive_tab_name_stays_decoded_with_the_real_filesystem() {
         use crate::domain::auth::ServiceType;
@@ -3180,7 +3344,8 @@ mod tests {
         assert_eq!(nav.get_display_name(), "Shared Documents");
     }
 
-    /// FS が名前を答えられるなら、そちらが正。シェルの `ごみ箱` はパスを見ても導けない。
+    /// If the FS can answer the name, that is correct. The shell's `ごみ箱` ("Recycle Bin") cannot be
+    /// derived from the path.
     #[test]
     fn the_filesystem_answer_wins_over_the_path() {
         let nav = navigator_showing(
@@ -3190,7 +3355,8 @@ mod tests {
         assert_eq!(nav.get_display_name(), "ごみ箱");
     }
 
-    /// 空文字列は「答えた」に数えない（名前の無いタブは場所を見失う）。次の供給元へ送る。
+    /// An empty string does not count as "answered" (a tab with no name loses track of its place).
+    /// Send it on to the next supplier.
     #[test]
     fn an_empty_filesystem_answer_falls_through_to_the_path() {
         let nav = navigator_showing(
@@ -3202,8 +3368,9 @@ mod tests {
         assert_eq!(nav.get_display_name(), "日本語");
     }
 
-    /// フラット ID のクラウドは `to_fs_path()` が裸の id しか返さないので、名前はセグメント側から。
-    /// 以前は Navigator の先頭に置いた 2 つの早期 return がこれを担っていた（#1791 で削除）。
+    /// For a flat-ID cloud, `to_fs_path()` returns only a bare id, so the name comes from the
+    /// segment side. Previously the two early returns at the top of Navigator took charge of this
+    /// (removed in #1791).
     #[test]
     fn flat_id_cloud_tab_names_come_from_the_segments() {
         for (url, expected) in [
@@ -3219,9 +3386,10 @@ mod tests {
         }
     }
 
-    /// フラット ID クラウドも**実物の FS**で見る。以前は Navigator の早期 return が FS を
-    /// 迂回していたので、FS が黙る（`None` を返す）ことに寄りかかる形になった分をここで縛る
-    /// ——迂回をやめた今、FS が裸の id を返せばタブ名は `abc123` に化ける。
+    /// Flat-ID clouds are also looked at with the **real FS**. Previously the Navigator's early
+    /// return bypassed the FS, so the form came to lean on the FS staying silent (returning
+    /// `None`); that part is pinned here ——now that the bypass is gone, if the FS returns a bare
+    /// id, the tab name turns into `abc123`.
     #[test]
     fn google_drive_tab_name_comes_from_the_segments_with_the_real_filesystem() {
         use crate::domain::auth::ServiceType;
@@ -3238,10 +3406,11 @@ mod tests {
         assert_eq!(nav.get_display_name(), "写真");
     }
 
-    /// id チェーンを全部失った状態（`segments` が空）はルート扱い（`is_root()` と同じ）。
-    /// `file_name()` はここで `None` を返すので、名前を出すのは最後のアドレス欄表記
-    /// （`address_bar_path()` が空の連結をルートラベルへ畳む）。以前 Navigator の早期 return が
-    /// 持っていた `unwrap_or_else("Google Drive")` と同じ結果になることを縛る。
+    /// A state that has lost the whole id chain (`segments` is empty) is treated as the root (same
+    /// as `is_root()`). `file_name()` returns `None` here, so what produces the name is the last
+    /// address bar notation (`address_bar_path()` folds an empty join into the root label). Pins
+    /// that it gives the same result as the `unwrap_or_else("Google Drive")` that the Navigator's
+    /// early return used to hold.
     #[test]
     fn flat_id_cloud_root_label_survives_empty_segments() {
         let gd = navigator_showing(
@@ -3261,10 +3430,11 @@ mod tests {
         assert_eq!(bx.get_display_name(), "Box");
     }
 
-    /// 書庫を開いたときのタブ名は書庫のファイル名（`data.zip`）。書庫 FS が受け取るのは
-    /// **内部パス**で、ルートではそれが空なので名前を出せない（`Path::new("").file_name()` は
-    /// `None`）。以前はそこからアドレス欄表記へ直行していたため、タブにフルパス
-    /// `C:\test\data.zip` が出ていた。パンくずの末尾（`VirtualPath::file_name()`）と揃う。
+    /// The tab name when an archive is opened is the archive's file name (`data.zip`). What the
+    /// archive FS receives is the **internal path**, which is empty at the root, so it cannot
+    /// produce a name (`Path::new("").file_name()` is `None`). Previously it went straight from
+    /// there to the address bar notation, so the tab showed the full path `C:\test\data.zip`. It
+    /// now matches the end of the breadcrumb (`VirtualPath::file_name()`).
     #[test]
     fn archive_root_tab_name_is_the_archive_file_name() {
         let fs = Arc::new(MockFileSystem::new(vec!["C:\\test", "C:\\test\\data.zip"]));
@@ -3283,8 +3453,9 @@ mod tests {
         assert_eq!(nav.get_display_name(), "data.zip");
     }
 
-    /// 接続型のサーバールート（`/`）は `Path::file_name()` が `None` なので、以前は URL 全体が
-    /// タブ名になっていた。ドメインへ落ちる形になった副産物でホスト名が出る（#1791）。
+    /// The server root (`/`) of a connection file system has `None` from `Path::file_name()`, so
+    /// previously the whole URL became the tab name. As a by-product of falling through to the
+    /// domain, the host name comes out (#1791).
     #[test]
     fn connection_filesystem_server_root_shows_the_host() {
         let path = VirtualPath::from_string("sftp://alice@example.com:22/");
@@ -3293,8 +3464,9 @@ mod tests {
         assert_eq!(nav.get_display_name(), "example.com");
     }
 
-    /// FS もパスも名前を出せないときだけアドレス欄表記へ落ちる。タグ集約の名前は定義表を
-    /// 見られる FS の役目で、パスが持つのは安定 id（`t1`）だけ。
+    /// Only when neither the FS nor the path can produce a name does it fall to the address bar
+    /// notation. The name of a tag aggregate is the job of an FS that can look at the definition
+    /// table, and the path holds only the stable id (`t1`).
     #[test]
     fn without_any_name_the_tab_falls_back_to_the_address_bar_spelling() {
         let path = VirtualPath::TagQuery { id: "t1".into() };
@@ -3302,10 +3474,11 @@ mod tests {
         assert_eq!(nav.get_display_name(), "tag://t1");
     }
 
-    // ─── ログイン・接続の前に復元されたタブ — #1802 ──────────────────────────
+    // ─── Tabs restored before sign-in / connection — #1802 ──────────────────────────
 
-    /// 前回終了時に開いていた場所を開始パスにしてタブを作る（`left_tabs` の復元と同じ形）。
-    /// 認証も接続プロファイルも無い状態なので、クラウド／接続型はすべて解決に失敗する。
+    /// Creates a tab with the place that was open at the last exit as the start path (the same form
+    /// as the restoration of `left_tabs`). With neither authentication nor a connection profile,
+    /// every cloud / connection file system fails to resolve.
     fn restored_tab(start: VirtualPath, local_fs: Arc<dyn FileSystem>) -> Navigator {
         restored_tab_with(start, local_fs, vec![])
     }
@@ -3339,18 +3512,20 @@ mod tests {
         }
     }
 
-    /// #1802 の本体。**未ログインのクラウド・未接続の接続型は、ローカル FS を掴んだまま
-    /// 復元されてはいけない。**
+    /// The core of #1802. **A cloud not signed in and a connection file system not connected must
+    /// not be restored while holding the local FS.**
     ///
-    /// 掴んでいたのが `local_fs` だと、そのタブだけが別の場所を見に行く——タブ名は境界パスの
-    /// 綴り（`%E6%97%A5%E6%9C%AC%E8%AA%9E`）になり、列挙は URL をローカルパスとして受けて
-    /// Win32 の禁止文字（`:`）で落ちる。**「ログインしていない」にも「入力が URL だった」にも
-    /// 触れないエラー**になるのが実害なので、3 つを対で見る: FS が別物でないこと・名前が
-    /// アドレス欄と同じ綴りであること・失敗の理由がそのスキームのものであること。
+    /// If what is held is `local_fs`, that tab alone looks at a different place——the tab name
+    /// becomes the spelling of the boundary path (`%E6%97%A5%E6%9C%AC%E8%AA%9E`), and the
+    /// enumeration takes the URL as a local path and fails on the Win32 forbidden character (`:`).
+    /// The real harm is that it becomes an **error that mentions neither "not signed in" nor "the
+    /// input was a URL"**, so three things are looked at as a set: that the FS is not a different
+    /// one, that the name has the same spelling as the address bar, and that the reason for the
+    /// failure belongs to that scheme.
     ///
-    /// クラウド（URL 系 / フラット ID 系）と接続型を並べるのは、**解決の失敗が 1 経路**
-    /// （`SchemeProvider::resolve` の `Err`）だから。1 つだけ直しても他が取り残される形の
-    /// 修正になっていないことを、種別をまたいで固定する。
+    /// Clouds (URL-based / flat-ID-based) and connection file systems are lined up because **the
+    /// resolution failure is a single route** (the `Err` of `SchemeProvider::resolve`). Pins across
+    /// kinds that the fix is not of the shape where fixing only one leaves the others behind.
     #[test]
     fn a_tab_restored_before_login_does_not_grab_the_local_filesystem() {
         struct Case {
@@ -3361,19 +3536,19 @@ mod tests {
         }
         let cases = vec![
             Case {
-                label: "url 系クラウド（Dropbox）",
+                label: "URL-based cloud (Dropbox)",
                 start: dropbox_japanese(),
                 expected_name: "日本語",
                 is_expected_cause: |e| matches!(e, AppError::DropboxError(_)),
             },
             Case {
-                label: "フラット id 系クラウド（Google Drive）",
+                label: "flat-id cloud (Google Drive)",
                 start: VirtualPath::from_string("gdrive://root:Google%20Drive/abc123:写真"),
                 expected_name: "写真",
                 is_expected_cause: |e| matches!(e, AppError::GoogleDriveError(_)),
             },
             Case {
-                label: "接続型（SFTP）",
+                label: "connection file system (SFTP)",
                 start: VirtualPath::Sftp {
                     host: "nas.local".to_string(),
                     port: 22,
@@ -3397,64 +3572,68 @@ mod tests {
 
             assert!(
                 !Arc::ptr_eq(&nav.get_current_fs(), &local_fs),
-                "{label}: ローカル FS を掴んだまま復元されている"
+                "{label}: restored while still holding the local FS"
             );
             assert!(
                 nav.get_current_fs().unresolved_cause().is_some(),
-                "{label}: 未解決であることが FS 自身から分からない"
+                "{label}: the FS itself does not reveal that it is unresolved"
             );
             assert_eq!(
                 nav.get_display_name(),
                 expected_name,
-                "{label}: タブ名がアドレス欄・パンくずと違う綴りになっている"
+                "{label}: the tab name has a different spelling from the address bar and breadcrumb"
             );
 
-            let err = nav.list_current().expect_err("未解決の場所は列挙できない");
+            let err = nav
+                .list_current()
+                .expect_err("an unresolved place cannot be enumerated");
             assert!(
                 matches!(err, AppError::Unresolved(_)),
-                "{label}: 解決を経ていないことが型に出ていない: {err:?}"
+                "{label}: the type does not show that no resolution took place: {err:?}"
             );
             assert!(
                 is_expected_cause(err.root_cause()),
-                "{label}: 利用者の次の一手へ繋がらない理由になっている: {:?}",
+                "{label}: the reason does not lead to the user's next step: {:?}",
                 err.root_cause()
             );
         }
     }
 
-    /// **タブを切り替えれば引き直す。** `activate_tab` → `refresh_pane` → `navigate_refresh` は
-    /// [`Navigator::prepare_refresh`] を通るので、ここで引き直さないと未解決のタブは永久に
-    /// 未解決のまま——ログインを済ませても、そのタブは復帰しない。
+    /// **Switching tabs re-resolves.** `activate_tab` → `refresh_pane` → `navigate_refresh` pass
+    /// through [`Navigator::prepare_refresh`], so without re-resolving here an unresolved tab would
+    /// stay unresolved forever——even after signing in, that tab would not recover.
     #[test]
     fn refreshing_reresolves_a_tab_that_was_restored_before_login() {
         let local_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec!["C:\\"]));
         let mut nav = restored_tab(dropbox_japanese(), local_fs.clone());
 
-        // 未ログインのままなら、再列挙の要求もローカルではなく埋め草を運ぶ。
+        // If still not signed in, the re-enumeration request also carries the stand-in, not the
+        // local FS.
         let before = nav.prepare_refresh();
         assert!(
             before.fs.unresolved_cause().is_some(),
-            "未解決のままの再列挙がローカル FS を運んでいる"
+            "the re-enumeration of a still-unresolved tab carries the local FS"
         );
 
-        // ログイン相当（スロットへ FS が入る）。
+        // The equivalent of signing in (an FS enters the slot).
         let dropbox: Arc<dyn FileSystem> = Arc::new(NamelessFs);
         nav.inject_dropbox_fs(dropbox.clone());
 
         let after = nav.prepare_refresh();
         assert!(
             Arc::ptr_eq(&after.fs, &dropbox),
-            "ログイン後の再列挙が本物の FS を引き直していない"
+            "the re-enumeration after signing in did not re-resolve the real FS"
         );
     }
 
-    /// 引き直すのは**未解決のときだけ**。
+    /// Re-resolution is done **only when unresolved**.
     ///
-    /// **アーカイブで見る。** ローカルは `LocalSchemeProvider` が同じ `Arc` を返すので、
-    /// 毎回引き直しても同一性が保たれてしまい、この規則を測れない（門番として素通しする）。
-    /// アーカイブは「現在地が同じアーカイブなら作り直さない」再利用条件を持つ一方、
-    /// `resolve_initial` は現在地を渡さない（#1199）ので**必ず開き直しになる**——解決済みの
-    /// FS まで引き直す実装だと、再列挙のたびに書庫を開き直すことになる。
+    /// **Look with an archive.** For the local FS, `LocalSchemeProvider` returns the same `Arc`, so
+    /// even re-resolving every time would preserve identity and this rule could not be measured (it
+    /// would pass through as a gatekeeper). An archive has a reuse condition of "do not rebuild if
+    /// the current location is the same archive", while `resolve_initial` does not pass the current
+    /// location (#1199), so **it always reopens**——an implementation that re-resolves even a
+    /// resolved FS would reopen the archive on every re-enumeration.
     #[test]
     fn refreshing_keeps_a_resolved_filesystem_as_is() {
         let local_fs: Arc<dyn FileSystem> =
@@ -3471,25 +3650,26 @@ mod tests {
         let held = nav.get_current_fs();
         assert!(
             held.unresolved_cause().is_none(),
-            "前提: アーカイブは解決できている"
+            "precondition: the archive is resolved"
         );
 
         assert!(
             Arc::ptr_eq(&nav.prepare_refresh().fs, &held),
-            "解決済みの FS が再列挙のたびに作り直されている"
+            "the resolved FS is rebuilt on every re-enumeration"
         );
     }
 
-    /// **鍵を尋ねた後の再試行は、埋め草ではなく実際の書庫 FS で列挙できる**
-    /// （PR#1807 レビュー P2）。
+    /// **The retry after asking for a key can enumerate with the actual archive FS, not the
+    /// stand-in** (PR#1807 review P2).
     ///
-    /// 鍵の要る書庫を開いていたタブは、`resolve` が `ArchivePasswordRequired` を返すので
-    /// 埋め草を掴んだまま復元される。#1397 のプロンプトはそこから出せるが、入力後の再試行
-    /// （`navigate_to_path` → `prepare_set_path` → `router.resolve`）は**現在地の FS を
-    /// 渡す**ため、同じ書庫を指す再利用条件が成立して埋め草が返っていた。埋め草の
-    /// `exists()` は常に偽なので `PathNotFound` になり、**正しいパスワードを入れても開き直せ
-    /// ない**。プロンプトが出るところまでではなく、その先の要求が実 FS を掴んで列挙できる
-    /// ところまでを固定する。
+    /// A tab that had an archive requiring a key open is restored while holding the stand-in,
+    /// because `resolve` returns `ArchivePasswordRequired`. The #1397 prompt can be shown from
+    /// there, but the retry after the input (`navigate_to_path` → `prepare_set_path` →
+    /// `router.resolve`) **passes the FS of the current location**, so the reuse condition pointing
+    /// at the same archive held and the stand-in was returned. The stand-in's `exists()` is always
+    /// false, so it became `PathNotFound`, and **even entering the correct password could not
+    /// reopen it**. What is pinned is not just that the prompt appears but that the request after
+    /// it holds a real FS and can enumerate.
     #[test]
     fn retrying_from_an_unresolved_archive_tab_reaches_the_real_filesystem() {
         use crate::infrastructure::unresolved_filesystem::UnresolvedFileSystem;
@@ -3505,27 +3685,29 @@ mod tests {
             local_fs,
             vec![Arc::new(MockArchiveProvider) as Arc<dyn ArchiveProvider>],
         );
-        // 「鍵が要って解決できなかった」状態を現在地に据える。
+        // Place the state "a key was required and it could not be resolved" as the current
+        // location.
         nav.set_current_fs_for_test(Arc::new(UnresolvedFileSystem::new(
             AppError::ArchivePasswordRequired("data.zip".to_string()),
         )));
 
         let req = nav
             .prepare_set_path(inside)
-            .expect("鍵を預けた後の再試行は解決できるべき");
+            .expect("the retry after depositing the key should resolve");
 
         assert!(
             req.fs.unresolved_cause().is_none(),
-            "再試行が埋め草を掴んだまま（正しい鍵を入れても開けない）"
+            "the retry still holds the stand-in (even entering the correct key cannot open it)"
         );
         assert!(
             Navigator::list_for_request(&req, None, None).is_ok(),
-            "実 FS を掴んでいるのに列挙できていない"
+            "it holds the real FS but cannot enumerate"
         );
     }
 
-    /// 背面タブの退避（#1593）も同じ最後の砦を通る。行き先が解決できないときにローカルへ
-    /// 倒すと、退避したはずのタブが `Navigator::new` と同じ状態になる。
+    /// Setting aside a background tab (#1593) also goes through the same last resort. If, when the
+    /// destination cannot be resolved, it fell back to the local FS, the tab that was supposed to
+    /// be set aside would end up in the same state as `Navigator::new`.
     #[test]
     fn relocating_to_an_unresolvable_place_does_not_fall_back_to_the_local_filesystem() {
         let local_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec!["C:\\"]));
@@ -3535,7 +3717,7 @@ mod tests {
 
         assert!(
             !Arc::ptr_eq(&nav.get_current_fs(), &local_fs),
-            "退避先を解決できないときにローカル FS へ倒れている"
+            "when the set-aside destination cannot be resolved, it falls back to the local FS"
         );
         assert!(nav.get_current_fs().unresolved_cause().is_some());
         assert_eq!(nav.get_display_name(), "日本語");

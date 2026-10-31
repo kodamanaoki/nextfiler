@@ -1,24 +1,28 @@
-//! 継続的パス同期モード（#1432）の純粋ロジック。
+//! Pure logic of the continuous path sync mode (#1432).
 //!
-//! オン時に両ペインのパス（基準点）を控え、片側が動いたら反対側の行き先を決める。
-//! - 絶対モード: 基準点が同じ場所なら、移動側の新しい場所をそのまま反対側の行き先にする。
-//! - 相対モード: それ以外は、移動側の基準点からの相対移動（上る段数と下る名前）を反対側の
-//!   基準点に当てはめる。
+//! When turned on, it records the paths of both panes (the reference points); when one side moves,
+//! it decides where the opposite side goes.
+//! - Absolute mode: if the reference points are the same place, the moving side's new place becomes
+//!   the opposite side's destination as it is.
+//! - Relative mode: otherwise, the relative move from the moving side's reference point (the number
+//!   of levels up and the names down) is applied to the opposite side's reference point.
 //!
-//! UI・ジョブ・I/O には触れない。トリガー判定（[`decide_follow`]）も入力を引数で受けるだけ。
+//! It does not touch UI, jobs or I/O. The trigger decision ([`decide_follow`]) also only receives
+//! its input as arguments.
 
 use crate::application::navigator::NavKind;
 use crate::domain::virtual_path::VirtualPath;
 use crate::domain::virtual_path::same_location;
 
-/// 同期モードをオンにした時点の両ペインの場所。ペイン番号は 0 = 左、1 = 右。
+/// The places of both panes at the moment the sync mode was turned on. Pane numbers are 0 = left, 1
+/// = right.
 #[derive(Clone, Debug)]
 pub struct NavSyncBase {
     pub left: VirtualPath,
     pub right: VirtualPath,
-    /// 「追従しなかった」（対応する場所を決められない・反対側がロック中）を既に知らせたか。
-    /// その状態のまま歩き回る間に移動のたびトーストが重ならないよう、追従できるまでは 1 回だけ
-    /// にする。
+    /// Whether "did not follow" (a corresponding place cannot be decided, or the opposite side is
+    /// locked) has already been announced. So that toasts do not pile up on every move while
+    /// walking around in that state, it is made once only, until following becomes possible.
     pub blocked_notified: bool,
 }
 
@@ -31,41 +35,44 @@ impl NavSyncBase {
         }
     }
 
-    /// 基準点の 2 か所が同じ場所か（絶対モードか）。
+    /// Whether the two reference points are the same place (i.e. absolute mode).
     pub fn is_absolute(&self) -> bool {
         same_path(&self.left, &self.right)
     }
 }
 
-/// 反対側ペインの行き先。
+/// The destination of the opposite pane.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FollowTarget {
-    /// この場所へ遷移する。
+    /// Navigate to this place.
     Navigate(VirtualPath),
-    /// 反対側は既にそこにいる（遷移不要）。
+    /// The opposite side is already there (no navigation needed).
     AlreadyThere,
-    /// 行き先を決められない（追従しない）。
+    /// A destination cannot be decided (do not follow).
     Unreachable,
 }
 
-/// 2 つの場所が同じか（ローカルは大小を畳む）。
+/// Whether two places are the same (for local paths, case is folded).
 fn same_path(a: &VirtualPath, b: &VirtualPath) -> bool {
     same_location(&a.to_canonical_url(), &b.to_canonical_url())
 }
 
-/// 相対計算の対象にできない場所か。ID ベース（親子が名前で組めない）・Shell・合成ビュー・書庫。
+/// Whether the place cannot be a target of the relative calculation. ID-based (parent and child
+/// cannot be built from names), Shell, synthetic view, archive.
 ///
-/// 書庫は外側のパスに名前を `join` しても書庫にならない（`D:\b` に `data.zip` と `images` を
-/// 足すと `Physical("D:\b\data.zip\images")` で、書庫のファイルをフォルダーとして列挙して
-/// 失敗する）。書庫へ入る・書庫の中を歩くことは絶対同期（基準点が同じ場所）でだけ写す。
+/// For an archive, `join`ing a name onto the outer path does not yield an archive (adding
+/// `data.zip` and `images` to `D:\b` gives `Physical("D:\b\data.zip\images")`, which enumerates the
+/// archive file as a folder and fails). Entering an archive and walking inside one are mirrored
+/// only in absolute sync (where the reference points are the same place).
 fn not_relative_capable(path: &VirtualPath) -> bool {
     path.is_id_based()
         || matches!(path, VirtualPath::Shell(_) | VirtualPath::Archive { .. })
         || path.is_synthetic_view()
 }
 
-/// `path` 自身から祖先を上る順に並べる。ドライブ等のルート（`is_root_location`）で止め、
-/// その先の疑似ルート（`drives://` 等）へは上らない。別ドライブ同士が疑似ルートで繋がるのを防ぐ。
+/// Lists the ancestors from `path` itself upward. Stops at a root such as a drive
+/// (`is_root_location`), and does not go up to the pseudo roots beyond it (`drives://` etc.). This
+/// prevents different drives from being connected through a pseudo root.
 fn ancestor_chain(path: &VirtualPath) -> Vec<VirtualPath> {
     let mut chain = vec![path.clone()];
     let mut current = path.clone();
@@ -81,7 +88,7 @@ fn ancestor_chain(path: &VirtualPath) -> Vec<VirtualPath> {
     chain
 }
 
-/// 相対モードの行き先。`src0` → `new_path` の移動を `dest0` に写す。
+/// The destination in relative mode. Maps the move `src0` → `new_path` onto `dest0`.
 fn relative_target(
     src0: &VirtualPath,
     dest0: &VirtualPath,
@@ -92,7 +99,8 @@ fn relative_target(
     }
     let src_chain = ancestor_chain(src0);
     let new_chain = ancestor_chain(new_path);
-    // S0 に最も近い共通祖先（k = S0 からの段数、j = P からの段数）。
+    // The common ancestor closest to S0 (k = number of levels from S0, j = number of levels from
+    // P).
     let (k, j) = src_chain.iter().enumerate().find_map(|(k, s)| {
         new_chain
             .iter()
@@ -107,15 +115,16 @@ fn relative_target(
         }
         dest = dest.parent()?;
     }
-    // C から P へ下る名前（P に近い側が先頭なので逆順）。
+    // The names going down from C to P (the side closer to P is first, so reversed).
     for node in new_chain[..j].iter().rev() {
         dest = dest.join(&node.file_name()?)?;
     }
     Some(dest)
 }
 
-/// `moved_pane`（0 = 左、1 = 右）が `new_path` へ動いたときの反対側の行き先。
-/// `dest_current` は反対側の現在地（既にそこなら [`FollowTarget::AlreadyThere`]）。
+/// The destination of the opposite side when `moved_pane` (0 = left, 1 = right) has moved to
+/// `new_path`. `dest_current` is the current location of the opposite side (if it is already there,
+/// [`FollowTarget::AlreadyThere`]).
 pub fn follow_target(
     base: &NavSyncBase,
     moved_pane: usize,
@@ -142,9 +151,9 @@ pub fn follow_target(
     }
 }
 
-/// 完了したナビゲーションが追従を起こすか。アクティブタブの、追従ジョブ自身ではない、
-/// 利用者起点の遷移（Push / Back / Forward / Jump）だけが対象。再列挙（Replace）や
-/// 新規タブの初回列挙（Settle）では動かさない。
+/// Whether a completed navigation triggers following. Only a user-initiated transition (Push / Back
+/// / Forward / Jump) of the active tab that is not the follow job itself is covered. It is not
+/// triggered by a re-enumeration (Replace) or the first enumeration of a new tab (Settle).
 pub fn decide_follow(is_active_tab: bool, kind: NavKind, is_follow_job: bool) -> bool {
     is_active_tab
         && !is_follow_job
@@ -170,7 +179,7 @@ mod tests {
     fn nav(t: FollowTarget) -> VirtualPath {
         match t {
             FollowTarget::Navigate(v) => v,
-            other => panic!("Navigate のはず: {other:?}"),
+            other => panic!("should be Navigate: {other:?}"),
         }
     }
 
@@ -228,18 +237,18 @@ mod tests {
     #[test]
     fn relative_unreachable_cases() {
         let b = base("C:\\a", "D:\\b");
-        // 別ドライブには共通祖先が無い。
+        // Different drives have no common ancestor.
         assert_eq!(
             follow_target(&b, 0, &p("E:\\q"), &p("D:\\b")),
             FollowTarget::Unreachable
         );
-        // D0 が浅く、S0 から C までの段数だけ上がれない。
+        // D0 is shallow and cannot go up as many levels as from S0 to C.
         let b = base("C:\\a\\b\\c", "D:\\x");
         assert_eq!(
             follow_target(&b, 0, &p("C:\\"), &p("D:\\x")),
             FollowTarget::Unreachable
         );
-        // 合成ビュー・Shell・ID 系は相対に使えない。
+        // Synthetic views, Shell and ID-based kinds cannot be used in relative mode.
         let b = base("C:\\a", "D:\\b");
         let search = VirtualPath::Search {
             base: Box::new(p("C:\\a")),
@@ -266,8 +275,8 @@ mod tests {
             follow_target(&b, 0, &p("C:\\a"), &p("D:\\b")),
             FollowTarget::Unreachable
         );
-        // 書庫へ入る移動は相対では写さない。名前を足すと `D:\b\data.zip\images` という
-        // 物理パスになり、書庫のファイルをフォルダーとして列挙して失敗する。
+        // A move into an archive is not mirrored in relative mode. Adding the name makes a physical
+        // path `D:\b\data.zip\images`, which enumerates the archive file as a folder and fails.
         let b = base("C:\\a", "D:\\b");
         let archive = VirtualPath::Archive {
             archive_path: Box::new(p("C:\\a\\data.zip")),
