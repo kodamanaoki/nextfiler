@@ -503,7 +503,7 @@ a power operation to be performed after all jobs have finished can be reserved.
 
 ## 13. Attention request (#2669)
 
-When a job ends, or when a job stops waiting for the user's response, the user's attention is drawn to the window.
+When a job ends, or when a job pauses to wait for the user's response, the user's attention is drawn to the window.
 Unlike the power operation (§12), this is a **permanent setting** (`attention_flash_taskbar` /
 `attention_restore_minimized` of `[file_operations]`, both off by default), switched from "Jobs › Attention" of the settings dialog.
 The judgment and application are in `presentation/windows/attention.rs`.

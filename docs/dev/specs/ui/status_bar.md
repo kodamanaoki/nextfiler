@@ -16,7 +16,7 @@ It can be hidden from the "Status Bar" item of the "View" menu, from the command
 - `MainWindowLayout::layout_status_bar` calls `ShowWindow(SW_HIDE)` and **returns an occupied height of 0**
   (`layout::status_bar_band_height`). The content grows downward by that amount.
 - The cloud connection-state icons at the right end are an owner-draw part of this control, so they are hidden together with it.
-- The bottom margin of the toast notifications (`ToastManager::set_bottom_offset`) also becomes 0. It is subtracted from the same
+- The bottom margin of the toast notifications (`ToastManager::set_bottom_offset`) also becomes 0. It is derived from the same
   decision as the occupied height (`status_bar_band_height_dip`), so the status bar is hidden without leaving only the toasts floating.
 - **The query being typed in an incremental search (`status-search`) appears only here.** While the bar is hidden,
   the string being typed cannot be seen (by design; it happens only when the user hides it explicitly).
