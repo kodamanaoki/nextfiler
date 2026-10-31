@@ -2148,7 +2148,7 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
     - Insertion of a date (`%Y-%m-%d`) / date-time (the default format of the date-time token of batch
       rename, `%Y%m%d_%H%M%S`).
     - Pasting the name at the time of opening: whole `Alt+F` / except the extension `Alt+W` / extension
-      only (without `.`) `Alt+E` (the same assignment as the extension rename of Afxw. They work only
+      only (without `.`) `Alt+E` (the same assignment as the extension rename of AFxW. They work only
       inside the input field and are unrelated to the main window's key bindings).
     - Removal of a "copy" suffix (` - コピー` / ` - Copy` / ` (N)` / `~N`. N is 1 to 3 digits, and
       overlapping ones are removed completely).
@@ -3563,7 +3563,7 @@ differs in the following points.
       is stopped as a missing value (passing an empty argument would make the external tool act on a
       different target). For a registration that needs the count confirmation (`confirm_threshold` below),
       **the input is asked first** — there is no point in asking the count of a user who canceled the input.
-    - The spelling `$~` as `$` + a symbol is modeled on Daina Filer (`だいなファイラー`). `~` is not a
+    - The spelling `$~` as `$` + a symbol is modeled on Dyna (`だいなファイラー`). `~` is not a
       continuation of an identifier, so it can be followed directly, as in `--config=$~\tools.ini`.
     - **Macros take effect only in the argument template and the working directory**, and the executable
       field expands only environment variables (below). Even if `$~\tools\x.exe` is written in the
@@ -4026,1394 +4026,1834 @@ differs in the following points.
   completion, a toast reports the number converted, and the list is re-read.
 - It is recorded in the operation history, but it is not a target of Undo. Use the `.bak` to restore.
 
-#### 画像ファイルの回転
+#### Rotate Image Files
 
-- **動作**: 選択した画像ファイルの画素を左（反時計回り）/ 右（時計回り）へ 90 度回し、ファイルへ書き戻す
-  （#2016）。プレビュー内の回転（`preview-rotate-left` / `preview-rotate-right`、#1488）は表示だけを変える別物。
-- **トリガー**: メニューバーの「ツール > 画像ファイルを左へ回転 / 右へ回転」、項目の右クリックメニュー
-  （回せる画像を選んでいてローカルのフォルダーにいるときだけ出る）、コマンドパレット（`rotate-image-left` /
-  `rotate-image-right`、エイリアス `rotate-file-left` / `rotate-file-right`）。既定のキー割当は持たない。
-- **対象**: 選択したファイルのうち JPEG（`.jpg` `.jpeg` `.jpe` `.jfif`）・PNG・BMP。**ローカルの実フォルダー
-  （SMB を含む）のみ**で、クラウド・書庫・検索結果ではトーストで断る。ファイルへのリンク（シンボリックリンク等）を
-  含む選択は全体を断る（書き戻しがリンクそのものを置き換えてしまうため）。GIF・TIFF・WebP・HEIC など対象外の
-  形式、付随の画像を持つファイル（MPF を持つ JPEG＝Ultra HDR のゲインマップ・MPO、アニメーション PNG）、
-  元の画素形式のまま書き戻せない PNG / BMP は回さず、件数をトーストで知らせる（書き直すと付随の画像や画素の
-  表現が失われるため）。ハードリンクを持つファイルは、回した名前だけが新しい中身になり、他のリンク名は元の
-  中身のまま残る。
-- **JPEG は無劣化で回す**: DCT 係数のまま回すので画質は変わらない。ただし無劣化で回せるのは、右回転なら
-  **高さ**、左回転なら**幅**が MCU（4:2:0 なら 16 画素、4:4:4 なら 8 画素）の倍数のときだけ。満たさない JPEG
-  には触らず、回転の完了後に件数を示して「再エンコードして回転しますか？」と確認する。承認すると品質 0.95・
-  元のサンプリングのまま再エンコードして回す（画質がわずかに落ちる）。
-- **PNG / BMP**: 可逆な形式なので画素をそのまま回して同じ形式で書き直す（パレット・解像度・カラープロファイル・
-  メタデータを引き継ぐ）。
-- **EXIF**: メタデータは引き継ぐ。向き（Orientation）のタグは書き換えず画素を回す。タグが鏡像（2/4/5/7）の
-  画像は、見えている絵が頼んだ向きへ回るよう画素を逆向きに回す。回すと合わなくなる埋め込みサムネイルは消し、
-  EXIF の画素寸法（`PixelXDimension` / `PixelYDimension`）は入れ替える。
-- **書き戻し**: 新しい中身を同じフォルダーの一時ファイルへ書き上げてから `ReplaceFileW` で置き換える。途中で
-  失敗しても元のファイルは変わらず、属性・ACL・作成日時は保たれる。読み取り専用のファイルは書き込みの拒否として
-  失敗にする。失敗した項目は飛ばして残りを続け、失敗した名前を原因つきで知らせる。
-- **取り消し**: 無劣化で回した分は 取り消しで逆向きに回して元の画素へ戻せ、やり直しで回し直せる
-  （無劣化の回転の逆も無劣化）。再エンコードで回した分は画質が戻らないので、履歴に記録だけして取り消しの
-  対象にしない。
-- 回転はジョブで行い、進捗ダイアログでキャンセルできる。完了すると回した件数をトーストで知らせ、一覧を読み直す。
+- **Behavior**: Rotates the pixels of the selected image files 90 degrees to the left
+  (counterclockwise) or right (clockwise) and writes them back to the file (#2016). Rotation inside the
+  preview (`preview-rotate-left` / `preview-rotate-right`, #1488) is a different thing that changes only
+  the display.
+- **Trigger**: "Tools > Rotate Image File Left / Rotate Image File Right" in the menu bar, the context
+  menu of an item (shown only when rotatable images are selected and the current folder is local), and the
+  command palette (`rotate-image-left` / `rotate-image-right`, aliases `rotate-file-left` /
+  `rotate-file-right`). It has no default key assignment.
+- **Target**: Of the selected files, JPEG (`.jpg` `.jpeg` `.jpe` `.jfif`), PNG and BMP. **Only a real
+  local folder (SMB included)**; in the cloud, an archive or search results it is refused with a toast. A
+  selection that contains a link to a file (a symbolic link, etc.) is refused as a whole (because writing
+  back would replace the link itself). Files in an unsupported format such as GIF, TIFF, WebP and HEIC,
+  files that have an attached image (a JPEG with an MPF = the gain map of Ultra HDR or an MPO, an
+  animated PNG), and a PNG / BMP that cannot be written back in its original pixel format are not
+  rotated, and a toast reports the count (because rewriting would lose the attached image or the
+  representation of the pixels). For a file with hard links, only the rotated name gets the new contents,
+  and the other link names remain with the original contents.
+- **JPEG is rotated losslessly**: It is rotated as DCT coefficients, so the image quality does not change.
+  However, lossless rotation is possible only when the **height** (for a right rotation) or the **width**
+  (for a left rotation) is a multiple of the MCU (16 pixels for 4:2:0, 8 pixels for 4:4:4). A JPEG that
+  does not satisfy this is left untouched, and after the rotation completes, the count is shown and
+  "Re-encode and rotate them?" is asked. If approved, it is re-encoded at quality 0.95 with the original
+  sampling and rotated (the image quality drops slightly).
+- **PNG / BMP**: Because the formats are lossless, the pixels are rotated as they are and rewritten in the
+  same format (the palette, resolution, color profile and metadata are carried over).
+- **EXIF**: The metadata is carried over. The Orientation tag is not rewritten; the pixels are rotated. An
+  image whose tag is a mirror image (2/4/5/7) has its pixels rotated in the opposite direction so that the
+  picture as seen turns in the requested direction. An embedded thumbnail that would no longer match after
+  the rotation is removed, and the EXIF pixel dimensions (`PixelXDimension` / `PixelYDimension`) are
+  swapped.
+- **Write back**: The new contents are written out to a temporary file in the same folder and then
+  replaced with `ReplaceFileW`. Even if it fails partway, the original file does not change, and the
+  attributes, ACL and created date-time are preserved. A read-only file is made a failure as a write
+  denial. A failed item is skipped and the rest continue, and the failed names are reported with the
+  cause.
+- **Undo**: What was rotated losslessly can be returned to the original pixels by rotating in the
+  opposite direction with Undo, and rotated again with Redo (the inverse of a lossless rotation is also
+  lossless). What was rotated by re-encoding does not get its quality back, so it is only recorded in the
+  history and is not a target of Undo.
+- The rotation is done by a job and can be canceled in the progress dialog. On completion, a toast
+  reports the number rotated, and the list is re-read.
 
-#### 似た名前のフォルダーへの仕分け
+#### Sort into Similar Folders
 
-- **動作**: 選択した項目を、名前の似たサブフォルダーへ自動で振り分けてコピー / 移動する（#1368）。
-  取引先名や作品名を含むファイルを、同名のフォルダーへ片付ける用途向け。
-- **トリガー**: メニューバーの「ツール > 似た名前のフォルダーへ仕分け…」、コマンドパレット
-  （`sort-similar`、エイリアス `similarcopy` `auto-sort`）。既定のキー割当は持たない。
-- **対象**: 一覧側の選択項目（ファイル・フォルダー）。検索結果などの合成ビューとツリー側のフォーカスでは
-  トーストで断る。出所に書き込めないときは移動を選べない。
-- **候補と照合**: 走査対象は「このフォルダー」と「反対側ペイン」で、ペインに表示されているフォルダーから採る。
-  名前は NFKC・小文字・ひらがな→カタカナで正規化し、数字と記号を落として文字だけにする（ファイルは語幹だけ）。
-  フォルダー名の文字 bigram が項目名に含まれる割合を点数とし、0.6 以上を候補にする。同点なら一致数の多いほう、
-  なお同じなら名前順。1 文字のフォルダーは完全一致のみ、数字だけの名前のフォルダーは候補外。
-  選択したフォルダー自身は候補から除く。
-- **流れ**: プレビューダイアログに項目ごとの仕分け先を出す → 行ごとに外せる → 確定すると 1 回の転送として
-  投入される。1 つの Undo 記録にまとまり、操作前の確認・無人モード・タグ追従は通常の転送と同じ。
+- **Behavior**: Automatically sorts the selected items into subfolders with similar names and copies /
+  moves them (#1368). It is intended for putting away files that contain a client name or a work title
+  into the folder of the same name.
+- **Trigger**: "Tools > Sort into Similar Folders..." in the menu bar and the command palette
+  (`sort-similar`, aliases `similarcopy` `auto-sort`). It has no default key assignment.
+- **Target**: The selected items on the list side (files and folders). With a synthesized view such as
+  search results, and with the focus on the tree side, it is refused with a toast. When the source cannot
+  be written to, Move cannot be chosen.
+- **Candidates and matching**: The scan targets are "this folder" and "the opposite pane", and the folders
+  are taken from what the pane displays. Names are normalized with NFKC, lowercase and hiragana →
+  katakana, and digits and symbols are dropped so that only letters remain (for a file, only the stem).
+  The score is the proportion of the character bigrams of the folder name that the item name contains,
+  and 0.6 or more makes a candidate. On a tie, the one with more matches wins, and if still equal, name
+  order. A folder with a 1-character name matches only exactly, and a folder whose name is only digits is
+  not a candidate. The selected folder itself is excluded from the candidates.
+- **Flow**: The preview dialog shows the sorting destination of each item → each row can be removed →
+  when confirmed, it is submitted as one transfer. It is grouped into one Undo record, and the
+  confirmation before the operation, unattended mode and tag following are the same as a normal transfer.
 
-#### 差分ツールで比較
+#### Compare with Diff Tool
 
-- **動作**: 2 件のファイル（または 2 件のフォルダー）を、登録した外部の差分ツール（WinMerge など）へ
-  左・右の順で渡す。比較そのものは外部ツールが行う。
-- **トリガー**: メニューバーの「ツール > 差分ツールで比較」、コマンドパレット（`compare-files`、
-  エイリアス `external-diff`）。既定のキー割当は持たない（#1379 の方針。`[keybindings]` で任意に割り当てる）。
-  `diff` は `compare-mark`、`merge` は結合（`join`）、`winmerge` は利用者のユーザーコマンドの例に
-  使われているため、エイリアスにはしない。
-- **詳細**:
-  - **対象の選び方**（Total Commander の「Compare by content」に準拠。純関数 `select_pair` が持つ）:
-    1. アクティブペインのマークがちょうど 2 件 → その 2 件（一覧の順）。
-    2. アクティブペインのマークが 3 件以上 → トーストで断る。
-    3. 1 ペイン表示で、上に当たらない → 断る（2 件そろわない）。
-    4. 反対側のペインのマークが 2 件以上 → どれか決められないので断る。
-    5. 各ペインの 1 件は、マークがちょうど 1 件ならそれ、0 件ならカーソル項目。`..` は対象にしない。
-    6. 左は画面上の左ペイン。アクティブが右ペインなら、反対側のペインの項目が左になる。
-    7. 2 件の種別（ファイル / フォルダー）が食い違えば断る。
-  - **ローカルの 2 件**（横断集約一覧の行を含む）は、そのパスを差分ツールへ渡す。フォルダーの比較は
-    ローカル同士だけ。
-  - **コマンド**は `[diff] command`（設定の「差分ツール」）。未設定なら WinMerge（Program Files /
-    LOCALAPPDATA 配下の `WinMergeU.exe`）を自動検出し、`/u` を付けて起動する。どちらも無ければ、
-    対象の過不足より先に設定の案内をトーストで出す（`V` と同じ）。
-  - コマンドラインが上限を超える場合は起動を試みず、専用の理由で断る。
-  - **リモートのファイル**（クラウド・アーカイブ内・接続型 FS など）は、一時ファイルへ取得して渡す
-    （後述）。リモートのフォルダーは対象外。
-  - **事前に断るもの**: ごみ箱の中の項目（削除済みファイルを開かない。`E` / `X` と同じ通知, #1672）、
-    横断集約一覧で出所の FS を解決できない行（`E` と同じ通知）、ローカル実体とは別のシェル名前空間の
-    項目（取得に使う `open_read` を持たないため。トースト）。
+- **Behavior**: Passes 2 files (or 2 folders) to a registered external diff tool (WinMerge, etc.) in the
+  order left, right. The comparison itself is done by the external tool.
+- **Trigger**: "Tools > Compare with Diff Tool" in the menu bar and the command palette
+  (`compare-files`, alias `external-diff`). It has no default key assignment (the policy of #1379; assign
+  one freely in `[keybindings]`). `diff` is used by `compare-mark`, `merge` by join (`join`), and
+  `winmerge` as an example of a user's user command, so they are not made aliases.
+- **Details**:
+  - **How the targets are chosen** (modeled on Total Commander's "Compare by content"; held by the pure
+    function `select_pair`):
+    1. Exactly 2 marks in the active pane → those 2 (in list order).
+    2. 3 or more marks in the active pane → refused with a toast.
+    3. In single-pane display, if the above does not apply → refused (2 items are not available).
+    4. 2 or more marks in the opposite pane → refused, because it cannot be decided which one.
+    5. The 1 item of each pane is, if there is exactly 1 mark, that item, and if 0 marks, the cursor item.
+       `..` is not a target.
+    6. Left is the pane on the left of the screen. If the active pane is the right pane, the item of the
+       opposite pane becomes the left.
+    7. If the kinds of the 2 items (file / folder) differ, it is refused.
+  - **For 2 local items** (including a row of a cross-aggregated list), their paths are passed to the diff
+    tool. Folder comparison is only between local ones.
+  - The **command** is `[diff] command` (the "Diff tool" setting). If unset, WinMerge (`WinMergeU.exe`
+    under Program Files / LOCALAPPDATA) is detected automatically and launched with `/u` added. If neither
+    exists, guidance to the settings is shown in a toast before any shortage or excess of targets (the
+    same as `V`).
+  - If the command line exceeds the limit, no launch is attempted and it is refused with a dedicated
+    reason.
+  - A **remote file** (the cloud, inside an archive, a connection file system, etc.) is fetched to a
+    temporary file and passed (see below). A remote folder is out of scope.
+  - **Refused in advance**: an item inside the Recycle Bin (a deleted file is not opened. The same
+    notification as `E` / `X`, #1672), a row of a cross-aggregated list whose source file system cannot be
+    resolved (the same notification as `E`), and an item of a shell namespace separate from the local
+    entity (because it has no `open_read` to use for fetching. A toast).
 
-##### リモートのファイルの扱い
+##### Handling of Remote Files
 
-外部の差分ツールは OS のパスしか受け取れないため、リモート側（`open_target` で解いた行の FS が
-ローカル実体でないもの）は一時ファイルへ取得してから渡す。ローカルの側はそのまま渡す。
+Because an external diff tool can accept only an OS path, the remote side (one whose row's file system
+resolved with `open_target` is not a local entity) is fetched to a temporary file and then passed. The
+local side is passed as it is.
 
-- **暗号化書庫の中のファイル**は、コピーと同じく鍵を尋ねる（利用者が明示的に始めた取り出しのため, #2187）。
-- **取得はジョブで行う**（`DiffFetchJob`、`op_type = FETCH_FOR_DIFF`、Concurrent レーン）。ネットワーク
-  I/O を UI スレッドで行わないため。進捗ダイアログとキャンセルはファイル検証と同じ汎用経路に載り、
-  表示中の実体は何も変えないので再列挙はしない（`GenericNoRefresh`）。
-- **置き場所**は `%TEMP%\nextfiler-diff\<pid>-<時刻>-<連番>\{left,right}\<表示名>`。1 回の比較ごとに
-  新しいディレクトリを作り、左右を別のサブディレクトリに分ける（同名のファイルどうしを比較しても
-  潰し合わない）。表示名は差分ツールの見出しと拡張子による構文強調のために保つが、仮想 FS 由来なので
-  最後の成分だけを使い、使えない文字・予約デバイス名・末尾のピリオドを無害化する。
-- 取得したファイルは**読み取り専用**にする。一時ファイルを編集して保存しても元のファイルへは
-  戻らないため、保存の時点で差分ツールに止めさせる（WinMerge は「読み取り専用ファイルを上書き
-  しますか？」と尋ねる）。属性を画面に表示するかはツール次第で、WinMerge は表示しない。
-- コマンドラインの長さは一時パスが決まった時点で測る（取得してから断ると待たせた分が無駄になる）。
-- 取得が**成功**したら差分ツールを起動する。**失敗・キャンセル**、または取得後に**起動に失敗**した
-  （`[diff] command` の誤り等）ならそのセッションのディレクトリを消す（差分ツールへは渡っていない）。
-  失敗の通知は汎用のエラー表示（起動の失敗は外部起動と同じ表示）が行う。
-- **後始末**: 差分ツールがいつ閉じたかは分からない（WinMerge は既存のプロセスへ引き渡して即座に
-  終わることがある）ので、比較の直後には消さない。**24 時間より古いセッションを、起動時と、
-  リモートの比較を始めるたびに消す**（背景スレッド）。起動時だけでは、常駐運用（#1441）で窓を
-  閉じてもプロセスが残る間は「次の起動」が来ない。消せなかったもの（まだ開かれている等）は
-  読み取り専用に戻して次の機会に再び試す。取得の完了前に窓を閉じたセッションも、この掃除で消える。
+- **A file inside an encrypted archive** asks for the key, the same as copy (because the user explicitly
+  started the extraction, #2187).
+- **The fetch is done by a job** (`DiffFetchJob`, `op_type = FETCH_FOR_DIFF`, the Concurrent lane). This
+  is so that network I/O is not done on the UI thread. The progress dialog and cancel ride on the same
+  generic route as file verification, and since it changes nothing of the displayed entity, no
+  re-enumeration is done (`GenericNoRefresh`).
+- The **location** is `%TEMP%\nextfiler-diff\<pid>-<time>-<sequence>\{left,right}\<display name>`. A new
+  directory is made for each comparison, and left and right are put in separate subdirectories (so files
+  of the same name do not clobber each other when compared). The display name is kept for the heading of
+  the diff tool and for syntax highlighting by extension, but since it comes from a virtual file system,
+  only the last component is used, and characters that cannot be used, reserved device names and a
+  trailing period are neutralized.
+- The fetched file is made **read-only**. Because editing and saving the temporary file does not return
+  the change to the original file, the diff tool is made to stop at the time of saving (WinMerge asks
+  "Do you want to overwrite the read-only file?"). Whether the attribute is shown on screen depends on the
+  tool, and WinMerge does not show it.
+- The length of the command line is measured at the point the temporary path is decided (refusing after
+  fetching would waste the time the user waited).
+- When the fetch **succeeds**, the diff tool is launched. If it **fails or is canceled**, or if the
+  **launch fails** after fetching (a mistake in `[diff] command`, etc.), the directory of that session is
+  deleted (nothing was passed to the diff tool). The notification of the failure is done by the generic
+  error display (a launch failure has the same display as external launch).
+- **Cleanup**: It cannot be known when the diff tool closed (WinMerge may hand over to an existing process
+  and end immediately), so it is not deleted right after the comparison. **Sessions older than 24 hours
+  are deleted at startup and every time a remote comparison is started** (a background thread). With
+  startup alone, in resident operation (#1441) the "next startup" does not come while the process remains
+  even after the window is closed. What could not be deleted (still open, etc.) is returned to read-only
+  and tried again at the next opportunity. A session whose window was closed before the fetch completed is
+  also deleted by this cleanup.
 
-#### フォルダーサイズの計算
+#### Calculate Folder Size
 
-- **動作**: 選択項目の合計サイズを求める。フォルダーは配下を再帰的に走査し、ファイルは一覧が持つ
-  サイズをそのまま足す（「選択したものは合わせて何バイトか」に答える）。
-- **トリガー**: メニューバーの「ツール > フォルダーサイズを計算」、コマンドパレット。既定のキー割当は
-  持たない。
-- **詳細**:
-  - 結果は 2 か所に出る。**ステータスバー**には全対象の合計を、**サイズ列**には対象 1 件ごとの値を
-    出す。列の値は行に紐づくのでカーソルを動かしても残り、複数のフォルダーを順に測って見比べられる
-    （フォルダー行のサイズ列は通常 ` <dir>` のまま）。列の値は再列挙（`F5`・ファイル操作の完了）で
-    消える。
-  - 走査は `JobManager` の Concurrent レーンで走る。**進捗ダイアログは出さない**——オンデマンドで
-    気軽に押す操作のたびにダイアログが開いては閉じるのを避けるためで、途中経過はステータスバーに
-    「計算中... <ここまでの合計>」として出る。
-  - **中断は移動と再計算が起こす**。別の場所へ移動すると走査を止めて表示も消す（移動先で前の場所の
-    合計が残ると、今いる場所の数字に見えるため）。もう一度計算を始めたときも前の計算を捨てる。
-    中断したときは合計を残さない——途中までの数字が最終値の顔で残るためである。
-  - **ローカルに限らない**。`list_directory` を持つ FS（ローカル / アーカイブ内 / クラウド / SFTP /
-    FTP / WebDAV）はすべて対象である。
-  - **名前代理の reparse point（ジャンクション / シンボリックリンク）には降りない**。辿ると junction cycle
-    （例: `C:\Users\...\Application Data`）で走査が終わらず、リンク先の実体を二重に数えることにも
-    なるためである。ただし**ユーザーが明示的に選んだ起点だけは、それ自体が reparse point でも
-    1 回降りる**（「このジャンクションの中身は何バイトか」に 0 と答えるのは答えになっていない）。
-  - **フォルダーは、コピー・同期・重複検索と同じ基準（#2402）で降りない**（#2409）。中身を透過的に
-    読める tag（重複除去・WOF・Cloud Files）以外の reparse point のフォルダーはすべて飛ばし、
-    「一部読み取れず」の根拠に数える。DFS link（`0x8000000A`）へ降りると DFS クライアントが
-    別の共有を列挙し、選んだ木の外（別のサーバー・ボリューム）の中身まで合計に入る——ジャンクションと
-    同じく、走査がリンクを越えて選んだ範囲の外へ広がる（リンク先が木の中にもあれば二重計上になる）。
-    HSM・ProjFS などの名前代理でないフォルダーも飛ばす側になる（本物の DFS・ProjFS は
-    未実測で、tag を合成したフォルダーでは降りると列挙が 1920 で失敗することを確かめた）。
-    - このため **DFS 名前空間のルート（子がすべて DFS link）を測ると 0 バイト＋「一部読み取れず」**
-      になり、但し書き付きの結果なので永続キャッシュにも残らない。リンク先の共有の大きさは、
-      その DFS link 自体を選んで測る（明示的に選んだ起点は降りる）。
-  - **ファイルは名前代理（reparse tag の `IsReparseTagNameSurrogate`: bit 29）だけ飛ばす**（#1481）。
-    ファイルは数えるだけで中身を読まないので、名前代理でない reparse point（AppExecLink など）は
-    通常の項目として数える（中身を読めない AppExecLink も 0 バイトとして数える）。
-    tag を持たない FS（`0`）の reparse point は、フォルダー・ファイルとも従来どおりリンクとして飛ばす。OneDrive などクラウドの
-    プレースホルダーは、本アプリの既定のプレースホルダー互換モードでは reparse point に見えない
-    ので、この区別に関係なく数えられる（#2397。pwsh / `fsutil` で tag `0x9000601A` が見えるのは
-    expose モードのため）。
-  - 配下に読めない枝（権限・通信断）があっても走査は続き、読めた分の合計を返す。ただしその結果には
-    「一部読み取れず」と添える。飛ばした reparse point がある場合も同じである。但し書き無しで
-    小さい数字を出すと、読めなかった枝ごと数えた値に見えるためである。
-  - 対象が 1 件も読めなくても他の対象の結果は返し、読めなかった対象のサイズ列は空のままにする
-    （`0` と書くと「空のフォルダー」に見える）。
-  - **計算した値は並べ替えにも効く**。サイズ列で並べ替えているときに計算が終わると、その場で
-    並べ替え直し、測ったフォルダーが実サイズの位置へ移る。**測っていないフォルダーは 0 バイト
-    扱いのまま**で、計算した行だけが実サイズで並ぶ。値は行に紐づくので、フォルダーを順に測って
-    いけば大きい順が育っていく。`..` を先頭に、フォルダーをファイルより前に置く並びは変わらない
-    （Explorer と同じで、フォルダーがファイルの間へ割り込むことはない）。
-  - 計算した値は**サイズ列の表示と同じ寿命**である。再列挙（`F5`・ファイル操作の完了）で消え、
-    そのフォルダーの中身が変わったことを監視が知らせたときもその行の値だけ落ちる（中身が
-    変わった時点で合計は陳腐化しており、列は空なのに並びだけが古い合計を主張するのを避ける）。
-  - グループ表示の「サイズ」はフォルダーを専用のグループにまとめるので、計算しても所属する
-    グループは変わらない（グループ内での並びは上のとおり実サイズに従う）。
+- **Behavior**: Finds the total size of the selected items. For a folder, the contents are scanned
+  recursively, and for a file, the size the list holds is added as it is (it answers "how many bytes do
+  the selected things come to together").
+- **Trigger**: "Tools > Calculate Folder Size" in the menu bar and the command palette. It has no default
+  key assignment.
+- **Details**:
+  - The result appears in 2 places. The **status bar** shows the total of all targets, and the **Size
+    column** shows the value of each target. The value in the column is tied to the row, so it remains
+    even when the cursor is moved, and several folders can be measured in turn and compared (the Size
+    column of a folder row normally stays ` <dir>`). The value in the column disappears on re-enumeration
+    (`F5`, completion of a file operation).
+  - The scan runs on the Concurrent lane of `JobManager`. **No progress dialog is shown** — to avoid a
+    dialog opening and closing every time this on-demand operation is pressed casually; the intermediate
+    progress appears in the status bar as "Folder size calculating... <total so far>".
+  - **Navigation and recalculation cause the interruption.** Moving to another place stops the scan and
+    also clears the display (if the total of the previous place remained at the destination, it would look
+    like a number for the place you are in). Starting the calculation again also discards the previous
+    calculation. When interrupted, no total is left — because a number from partway through would remain
+    in the guise of the final value.
+  - **It is not limited to local.** Every file system that has `list_directory` (local / inside an
+    archive / cloud / SFTP / FTP / WebDAV) is a target.
+  - **It does not descend into a name-surrogate reparse point (junction / symbolic link).** Following it
+    would make the scan never end in a junction cycle (for example `C:\Users\...\Application Data`) and
+    would also count the entity of the link target twice. However, **only the origin the user explicitly
+    selected is descended into once, even if it is itself a reparse point** (answering 0 to "how many bytes
+    are in this junction" is not an answer).
+  - **A folder is not descended into by the same criterion as copy, sync and duplicate search (#2402)**
+    (#2409). All folders that are reparse points other than tags whose contents can be read transparently
+    (deduplication, WOF, Cloud Files) are skipped, and counted as grounds for "partly unreadable". If a
+    DFS link (`0x8000000A`) were descended into, the DFS client would enumerate another share, and the
+    contents outside the selected tree (another server or volume) would enter the total — as with a
+    junction, the scan spreads beyond the link to outside the selected range (if the link target is also
+    inside the tree, it is double counted). A folder that is not a name surrogate, such as HSM or ProjFS,
+    is also on the side that is skipped (a real DFS and ProjFS are unmeasured; with a folder whose tag was
+    synthesized, it was confirmed that descending makes the enumeration fail with 1920).
+    - For this reason, **measuring the root of a DFS namespace (all children are DFS links) gives 0 bytes
+      plus "partly unreadable"**, and since the result carries a qualification, it is not left in the
+      persistent cache either. Measure the size of the share of the link target by selecting that DFS link
+      itself (an explicitly selected origin is descended into).
+  - **For a file, only a name surrogate (reparse tag `IsReparseTagNameSurrogate`: bit 29) is skipped**
+    (#1481). A file is only counted and its contents are not read, so a reparse point that is not a name
+    surrogate (AppExecLink, etc.) is counted as a normal item (an AppExecLink whose contents cannot be
+    read is also counted as 0 bytes). A reparse point of a file system that has no tag (`0`) is skipped as
+    a link, for both folders and files, as before. A cloud placeholder such as OneDrive does not look like
+    a reparse point in this app's default placeholder-compatible mode, so it is counted regardless of this
+    distinction (#2397. That tag `0x9000601A` is visible with pwsh / `fsutil` is because of the expose
+    mode).
+  - Even if there is an unreadable branch (permissions, communication loss) underneath, the scan continues
+    and returns the total of what could be read. However, "partly unreadable" is attached to that result.
+    The same applies when there is a skipped reparse point. This is because showing a small number without
+    the qualification would look like a value that counted even the branches that could not be read.
+  - Even if not a single target could be read, the results of the other targets are returned, and the
+    Size column of the target that could not be read is left empty (writing `0` would look like "an empty
+    folder").
+  - **The calculated value also affects sorting.** When sorting by the Size column, the list is re-sorted
+    on the spot when the calculation finishes, and the measured folder moves to the position of its real
+    size. **A folder that has not been measured is still treated as 0 bytes**, and only the calculated rows
+    line up by real size. The value is tied to the row, so measuring folders in turn grows the descending
+    order. The ordering that puts `..` first and folders before files does not change (the same as
+    Explorer; a folder never cuts in among the files).
+  - The calculated value has **the same lifetime as the display of the Size column**. It disappears on
+    re-enumeration (`F5`, completion of a file operation), and when the watcher reports that the contents
+    of that folder changed, only that row's value is dropped (the total went stale the moment the contents
+    changed, and this avoids the column being empty while the order alone asserts the old total).
+  - The "Size" of group display collects folders into a dedicated group, so calculating does not change
+    the group they belong to (the order within the group follows the real size as above).
 
-#### ディスク使用量の計算
+#### Calculate Disk Usage
 
-- **動作**: [フォルダーサイズの計算](#フォルダーサイズの計算)と同じ走査で、論理サイズの合計に
-  加えて**ディスク上の占有サイズの合計**を求め、ステータスバーに
-  「フォルダーサイズ <論理>（ディスク上 <占有>）」の形で並べて出す（#1481）。あふw の
-  `I`（占有合計）／`Shift+I`（単純合計）の使い分けに当たる。
-- **トリガー**: メニューバーの「ツール > ディスク使用量を計算」、コマンドパレット。既定のキー割当は
-  持たない。
-- **詳細**:
-  - **別コマンドにしているのは重いから**である。占有はファイル 1 件ごとに属性だけでハンドルを開いて
-    `GetFileInformationByHandleEx(FileStandardInfo).AllocationSize` を読む（ローカル SSD で 1 件
-    約 70µs、列挙だけの約 3.5 倍）。通常のフォルダーサイズ計算は従来どおり列挙だけで済ませる。
-  - 列挙で得られる AllocationSize は使わない。WOF 圧縮（CompactOS 等）では 0 を返し、ハードリンクの
-    片側では古い値のままになる（実測）。ハンドル経由の値は NTFS 圧縮・スパース・WOF 圧縮・
-    クラウドのオンライン専用ファイル（0）をすべて反映する。属性だけのオープンはクラウドの
-    プレースホルダーを実体化しない。
-  - **ハードリンクは 1 回だけ数える**。リンク数が 2 以上のファイルだけ `FileIdInfo`（ボリューム
-    シリアル＋128-bit FileId）を取り、同じ実体を選択した全対象をまたいで 1 回にまとめる。除いた
-    件数は「ハードリンク重複 N 件を除く」と添える。論理サイズの合計は名前ごとに数える
-    （従来どおりの単純合計）。
-  - 占有を取れなかったファイル（開けない・消えた）は論理サイズで代用し、結果に「一部読み取れず」と
-    添える。この代用は論理サイズの完全性には影響しないので、永続キャッシュ（#1415）への記録は
-    通常の計算と同じ条件で行う。
-  - サイズ列とキャッシュに載るのは**論理サイズ**のままである（占有は合計だけをステータスバーに出す）。
-  - **ローカル（カレントが物理フォルダー）でだけ有効**。クラウド・書庫内・接続型には占有を問える
-    実体が無い。
-  - プロパティ（エクスプローラー）の「ディスク上のサイズ」とは、ハードリンクを 1 回だけ数える点と、
-    MFT に収まる極小ファイルの扱い（エクスプローラーは 0、こちらは数バイト）を除いて一致する。
-  - 中断・表示の寿命・投入元のペイン／タブでだけ出す規則は通常の計算と同じである。
+- **Behavior**: With the same scan as [Calculate Folder Size](#フォルダーサイズの計算), finds the **total
+  of the sizes occupied on disk** in addition to the total of the logical sizes, and shows them side by
+  side in the status bar in the form "Folder size <logical> (<occupied> on disk)" (#1481). It corresponds
+  to the distinction between `I` (the occupied total) and `Shift+I` (the plain total) of AFxW.
+- **Trigger**: "Tools > Calculate Usage on Disk" in the menu bar and the command palette. It has no
+  default key assignment.
+- **Details**:
+  - **It is a separate command because it is heavy.** For the occupied size, a handle is opened for each
+    file with attributes only and `GetFileInformationByHandleEx(FileStandardInfo).AllocationSize` is read
+    (about 70µs per file on a local SSD, about 3.5 times enumeration alone). The normal folder size
+    calculation is still done with enumeration alone, as before.
+  - The AllocationSize obtained by enumeration is not used. With WOF compression (CompactOS, etc.) it
+    returns 0, and on one side of a hard link it stays at an old value (measurement). The value via the
+    handle reflects all of NTFS compression, sparse, WOF compression and a cloud online-only file (0). An
+    attributes-only open does not materialize a cloud placeholder.
+  - **A hard link is counted only once.** Only for a file with a link count of 2 or more, `FileIdInfo`
+    (volume serial + 128-bit FileId) is taken, and the same entity is combined into one across all the
+    selected targets. The number removed is added as "excluding N duplicate hard links". The total of the
+    logical sizes counts per name (the plain total as before).
+  - A file whose occupancy could not be obtained (cannot be opened, disappeared) is substituted with the
+    logical size, and "partly unreadable" is attached to the result. This substitution does not affect the
+    completeness of the logical size, so recording into the persistent cache (#1415) is done under the same
+    condition as the normal calculation.
+  - What goes into the Size column and the cache is still the **logical size** (only the total of the
+    occupancy is shown in the status bar).
+  - **Effective only for local (the current is a physical folder).** In the cloud, inside an archive and
+    on a connection file system, there is no entity to ask for the occupancy.
+  - It agrees with "Size on disk" of Properties (Explorer) except for the point that a hard link is counted
+    only once and the handling of a tiny file that fits in the MFT (Explorer gives 0, this gives a few
+    bytes).
+  - The rules of interruption, the lifetime of the display, and showing only in the pane / tab it was
+    submitted from are the same as the normal calculation.
 
-#### ファイルタイプサマリー
+#### File Type Summary
 
-- **動作**: 今の一覧（選択があれば選択項目）を**拡張子別**に数え、件数・合計サイズ・サイズの
-  割合を読むだけのダイアログに出す。
-- **トリガー**: メニューバーの「ツール > ファイルタイプサマリー…」、コマンドパレット。既定のキー
-  割当は持たない。
-- **詳細**:
-  - **列挙済みの項目を畳むだけで、I/O は一切しない。** 走査量は表示件数ぶんなので UI スレッドで
-    同期に済み、ジョブも進捗も要らない。`list_directory` すら呼ばないため、一覧を出せる FS
-    （ローカル / アーカイブ内 / クラウド / 接続型 / 検索結果）ならどこでも同じように出る。
-  - **数えるのはフィルター適用後の表示中の行**である（即時フィルター中は隠れている項目を
-    数えない）。ステータスバーの件数と食い違わないようにするためで、「今見えているものの
-    内訳」がこの機能の問いである。
-  - **`..` は数えない**（件数にもサイズにも入らない）。ステータスバーの選択サマリと同じ規則で、
-    `..` は今いる場所の中身ではない。
-  - **フォルダーは 1 行にまとめ、サイズを数えない。** 一覧が持つフォルダーの `size` は
-    フォルダー自身の値（多くの FS で 0）で、足すと「フォルダーはすべて空」に見える。サイズと
-    割合の列には `—` を出し、下のサマリー行にも「配下を数えていません」と添える。配下まで
-    数えるのは [フォルダーサイズの計算](#フォルダーサイズの計算)の役目である。
-  - **拡張子は実名（`FileItem::name`）から取り、大文字小文字は畳む。** パスから取ると
-    Google Drive / Box のようなフラット ID の FS で拡張子がまるごと消える（#650 / #865 と
-    同じ理由）。`.JPG` と `.jpg` を別の行に出すと、同じ種類が 2 か所に分かれて合計が読めない。
-    `README` や `.gitignore` のように拡張子を持たないものは「拡張子なし」の 1 行にまとまる
-    （先頭のドットは区切りではない）。
-  - **グループ列**（実行 / 画像 / 音声 / 動画 / 文書 / 書庫）は拡張子別色分け（#865）や
-    検索の `type=`（#650）と**同じ表**（`FileTypeGroup`）から引く。表に無い拡張子の欄は空で、
-    「その他」とは書かない——分類したように見えるが、実際は表に載っていないだけである。
-  - **並びは固定**で、フォルダー行が先頭、以降はサイズ降順 → 件数降順 → 拡張子の辞書順。
-    フォルダーを先頭に置くのは一覧の並び（フォルダーが先）と揃えるためで、サイズを数えて
-    いない行がサイズ降順の最下段に沈むと「フォルダーは 0 バイト」と読めてしまうのも避けている。
-  - **対象は「選択項目のみ」チェックで切り替える。** チェックした項目があるときはそちらから
-    出し、無ければチェックボックスを無効にする。ここでの選択は他のコマンドと同じ**チェック集合**
-    （`Space` / `Ctrl`・`Shift` クリックで入るもの）である。**ハイライトは数えない**——一覧を
-    差し替えるたび先頭行へ、矢印でカーソル行へ移る実質カーソルなので、数えると「選択項目のみ」が
-    既定でカーソル 1 行だけの表になり、`Space` で選んだ項目は 1 件も入らない。
-    `Pane::get_selected_file_items` の「チェックが空ならフォーカス行 1 件」というフォールバックは
-    持ち込まない——操作の対象を 1 つに決める規則であって、内訳の集計の対象ではない（ステータスバーの
-    「N 個選択」は操作の対象件数を示すので、こちらはフォールバックまで含めて同じ規則で数える, #2424）。
-  - **両方の集計は開く前に確定している。** 切替は表示を差し替えるだけで数え直さない。モーダルの
-    間もナビゲーション・自動更新は配送されるので、数え直すと別の場所を数えうる。同じ理由で
-    投函（`ModalDialogKind::FileTypeSummary`）にも集計そのものを載せている。
-  - **数えるものが 1 件も無ければダイアログを出さず**、トーストで返す（空の表を出しても、
-    閉じるだけの操作になる）。ファイル検証・重複ファイルの検索と同じ判断である。
+- **Behavior**: Counts the current list (the selected items, if there is a selection) **by extension**,
+  and shows the count, the total size and the proportion of the size in a read-only dialog.
+- **Trigger**: "Tools > File Type Summary..." in the menu bar and the command palette. It has no default
+  key assignment.
+- **Details**:
+  - **It only folds the already-enumerated items and does no I/O at all.** The amount scanned is the
+    number of displayed items, so it finishes synchronously on the UI thread and needs neither a job nor
+    progress. It does not even call `list_directory`, so it appears the same way on any file system that
+    can show a list (local / inside an archive / cloud / connection file system / search results).
+  - **What is counted is the displayed rows after the filter is applied** (hidden items are not counted
+    during the instant filter). This is so as not to disagree with the count in the status bar, and the
+    question of this feature is "the breakdown of what is visible now".
+  - **`..` is not counted** (it enters neither the count nor the size). It is the same rule as the
+    selection summary of the status bar, and `..` is not a content of the place you are in.
+  - **Folders are put together in 1 row, and their size is not counted.** The `size` of a folder that the
+    list holds is the folder's own value (0 on many file systems), and adding it would make it look like
+    "all folders are empty". `—` is shown in the Size and proportion columns, and "contents are not
+    counted" is also added to the summary row below. Counting down to the contents is the role of
+    [Calculate Folder Size](#フォルダーサイズの計算).
+  - **The extension is taken from the real name (`FileItem::name`), and case is folded.** If taken from
+    the path, the extension disappears entirely on a flat-ID file system such as Google Drive / Box (the
+    same reason as #650 / #865). If `.JPG` and `.jpg` were shown in separate rows, the same kind would be
+    split in 2 places and the total could not be read. Things without an extension, such as `README` and
+    `.gitignore`, are gathered into 1 row of "No extension" (a leading dot is not a separator).
+  - The **Group column** (Executable / Image / Audio / Video / Document / Archive) is looked up from **the
+    same table** (`FileTypeGroup`) as the per-extension coloring (#865) and the `type=` of search (#650).
+    The cell of an extension not in the table is empty, and it is not written "Other" — that would look as
+    if it had been classified, but in fact it is merely not in the table.
+  - **The order is fixed**: the folder row first, then size descending → count descending → lexicographic
+    order of the extension. The folder goes first to match the order of the list (folders first), and it
+    also avoids a row whose size is not counted sinking to the bottom of the size-descending order and
+    reading as "the folder is 0 bytes".
+  - **The target is switched with the "Selected items only" check.** When there are checked items, the
+    summary is made from them, and if there are none, the checkbox is disabled. The selection here is the
+    same **check set** as in the other commands (what enters with `Space` / `Ctrl`- and `Shift`-click).
+    **The highlight is not counted** — it is effectively a cursor that moves to the first row each time the
+    list is replaced and to the cursor row with the arrows, so counting it would make "Selected items only"
+    by default a table of only the 1 cursor row, with not a single item chosen with `Space` in it. The
+    fallback of `Pane::get_selected_file_items`, "if the check is empty, the 1 focused row", is not
+    brought in — it is a rule for deciding one target of an operation, not the target of the aggregation of
+    a breakdown (the "N selected" of the status bar shows the number of operation targets, so it counts by
+    the same rule including the fallback, #2424).
+  - **Both aggregations are fixed before opening.** Switching only swaps the display and does not recount.
+    Navigation and auto update are delivered even during a modal, so recounting could count a different
+    place. For the same reason, the aggregation itself is also carried in the post
+    (`ModalDialogKind::FileTypeSummary`).
+  - **If there is nothing at all to count, no dialog is shown**, and a toast is returned (showing an empty
+    table would make it an operation that only closes). It is the same judgment as file verification and
+    duplicate file search.
 
-#### ファイル一覧のエクスポート
+#### Export File List
 
-- **動作**: 今の一覧（チェックした項目があればそれだけ）を CSV / TSV ファイルに書き出す。
-  棚卸し・監査・納品リストのように、一覧を Excel などへ持ち出す用途向け（#1366）。
-- **トリガー**: メニューバーの「ツール > ファイル一覧をエクスポート…」、コマンドパレット
-  （`export-list`）。既定のキー割当は持たない。
-- **詳細**:
-  - **対象はチェック集合、無ければ表示中の全行**（フィルター適用後の見えている行・表示順）。
-    ハイライト（カーソル行）は数えない——[ファイルタイプサマリー](#ファイルタイプサマリー)と同じ
-    理由で、数えると何も選ばずに押したときにカーソル 1 行だけのファイルになる。`..` は書き出さない。
-    対象が 1 件も無ければダイアログを出さずにトーストで返す。**対象は押した時点で確定する**
-    （ダイアログを出している間に一覧が再列挙されても、書き出すのは押したときの行）。
-  - **検索結果の一覧からも呼べる。** 行は検索にヒットした項目の実パスで出る（ただしサブフォルダー
-    の中身は含められない。下記）。横断集約一覧（ピン留め・タグ）やドライブ等のセクション一覧でも
-    書き出せる。
-  - オプションダイアログで選ぶもの: 形式（CSV / TSV）、UTF-8 BOM の有無（既定はあり。Excel が
-    BOM の無い UTF-8 を Shift_JIS と誤読するため）、出力する列（名前 / パス / 拡張子 / サイズ /
-    更新日時 / 作成日時 / 属性。既定は名前・パス・サイズ・更新日時）、サブフォルダーの中身も
-    含めるか。選んだ設定は保存せず、毎回既定から始まる。続いて保存ダイアログで書き出し先を選ぶ
-    （既定名は `filelist-YYYYMMDD-HHMMSS.csv`。既存ファイルの上書き確認は OS が出す）。
-  - **値の書き方**: サイズはバイト数（桁区切りなし）で、フォルダーは空欄（一覧が持つフォルダーの
-    サイズはフォルダー自身の値で、配下の合計ではない）。日時はローカル時刻の
-    `YYYY-MM-DD HH:MM:SS`、持たない FS（S3 の作成日時など）は空欄。拡張子は名前から取り、
-    フォルダーは空欄。属性は `R`（読み取り専用）`H`（隠し）`S`（システム）`A`（アーカイブ）の
-    並び。パスは[フルパスのコピー](#フルパスのコピー)と同じ表示形（ローカルは実パス、
-    アーカイブ内や SFTP / FTP / S3 は正規 URL、クラウドと WebDAV はブラウザーで開ける URL）。
-  - **ファイル形式**: 先頭行は列の見出し（表示言語で出る）。行末は CRLF。区切り文字（CSV は
-    `,`、TSV はタブ）・`"`・改行を含む値だけを `"` で囲み、`"` は `""` に重ねる（RFC 4180）。
-    `=` などで始まる名前も**書き換えない**（ファイル名そのものを変えることになるため）。
-  - **サブフォルダーの中身も含める**と、各フォルダーの行の直後にその配下を深さ優先で並べる
-    （同じ階層は名前順）。配下の行のパスも**その項目自身から**上と同じ規則で作る（親のパスへ名前を
-    継がない——Google Drive / Box の表示パスは ID の URL で、継ぐとどこも指さない文字列になる）。
-    ジャンクション・シンボリックリンクには降りない。読めなかったフォルダーは飛ばして書き出しを
-    続け、完了のトーストで飛ばした数を知らせる（その中身は含まれていない）。
-    - 横断集約一覧とセクション一覧（ドライブ・クラウド・WSL 等）は、降りる先の FS を項目ごとに
-      引く。1 つでも引けなければ選べず、理由を添える（引けた分だけ降りると、一部のフォルダー
-      だけが黙って中身抜きになる）。
-    - **検索結果では選べない。** 行はもともと配下を再帰走査して当たったものの集まりで、フォルダー
-      の配下で当たった行も並んでいるため、降りると同じ項目が 2 回出る。
-    - 対象にフォルダーが無いときも選べない。
-  - **書き出しは再帰の有無にかかわらずジョブ（Concurrent レーン）で行う**（進捗とキャンセル付き）。
-    書き出し先が NAS だと UI スレッドを止めうるため。同じフォルダーの一時ファイルへ書いてから
-    置き換えるので、キャンセル・失敗で壊れた出力は残らない。完了すると書き出した件数を
-    トーストで知らせる。
+- **Behavior**: Writes the current list (only the checked items, if there are any) out to a CSV / TSV
+  file. It is intended for taking a list out to Excel and the like, as in inventory, auditing and delivery
+  lists (#1366).
+- **Trigger**: "Tools > Export File List..." in the menu bar and the command palette (`export-list`). It
+  has no default key assignment.
+- **Details**:
+  - **The target is the check set, or all displayed rows if there is none** (the visible rows after the
+    filter is applied, in display order). The highlight (the cursor row) is not counted — for the same
+    reason as [File Type Summary](#ファイルタイプサマリー): counting it would make a file with only the 1
+    cursor row when pressed with nothing chosen. `..` is not written out. If there is not a single target,
+    no dialog is shown and a toast is returned. **The target is fixed at the moment of pressing** (even if
+    the list is re-enumerated while the dialog is shown, what is written out is the rows at the time of
+    pressing).
+  - **It can also be called from a list of search results.** The rows come out with the real path of the
+    item that hit the search (however, the contents of subfolders cannot be included; see below). It can
+    also be written out from a cross-aggregated list (pinned, tags) and from a section list such as
+    drives.
+  - What is chosen in the options dialog: the format (CSV / TSV), whether to have a UTF-8 BOM (on by
+    default, because Excel misreads UTF-8 without a BOM as Shift_JIS), the columns to output (Name / Path /
+    Extension / Size / Date modified / Date created / Attributes; the default is Name, Path, Size and Date
+    modified), and whether to include the contents of subfolders too. The chosen settings are not saved,
+    and each time it starts from the defaults. Then the destination is chosen in the save dialog (the
+    default name is `filelist-YYYYMMDD-HHMMSS.csv`; the confirmation to overwrite an existing file is shown
+    by the OS).
+  - **How values are written**: The size is in bytes (without digit grouping), and blank for a folder (the
+    size of a folder that the list holds is the folder's own value, not the total of its contents). The
+    date-time is `YYYY-MM-DD HH:MM:SS` in local time, and blank for a file system that does not have it
+    (such as the created date-time on S3). The extension is taken from the name, and blank for a folder.
+    The attributes are the sequence of `R` (read-only), `H` (hidden), `S` (system) and `A` (archive). The
+    path has the same display form as [Copy Full Path](#フルパスのコピー) (a real path for local, a
+    canonical URL for inside an archive and for SFTP / FTP / S3, and a URL openable in a browser for the
+    cloud and WebDAV).
+  - **File format**: The first row is the column headings (shown in the display language). The line end is
+    CRLF. Only a value that contains the delimiter (`,` for CSV, a tab for TSV), `"` or a line break is
+    enclosed in `"`, and `"` is doubled to `""` (RFC 4180). A name that starts with `=` and the like is
+    **not rewritten** either (because it would change the file name itself).
+  - **Including the contents of subfolders** lines up the contents under each folder row right after that
+    row, depth first (the same level in name order). The path of a row underneath is also made **from that
+    item itself** by the same rule as above (the name is not inherited onto the parent's path — the display
+    path of Google Drive / Box is a URL of an ID, and inheriting would make a string that points
+    nowhere). It does not descend into junctions or symbolic links. A folder that could not be read is
+    skipped and the writing continues, and the completion toast reports the number skipped (its contents
+    are not included).
+    - A cross-aggregated list and a section list (drives, cloud, WSL, etc.) look up the file system to
+      descend into for each item. If even one cannot be looked up, it cannot be chosen, and the reason is
+      attached (descending only into those that could be looked up would silently leave out the contents
+      of just some folders).
+    - **It cannot be chosen in search results.** The rows are originally a collection of what was hit by
+      recursively scanning underneath, and the rows hit under a folder also line up, so descending would
+      show the same item twice.
+    - It cannot be chosen either when there is no folder among the targets.
+  - **The writing is done by a job (the Concurrent lane) whether or not it is recursive** (with progress
+    and cancel). This is because, if the destination is a NAS, it could stall the UI thread. It writes to
+    a temporary file in the same folder and then replaces, so a broken output is not left by cancel or
+    failure. On completion, a toast reports the number of items written.
 
-#### 重複ファイルの検索
+#### Find Duplicate Files
 
-- **動作**: 指定フォルダー配下を再帰走査し、**内容が一致する**ファイルを組にして一覧表示する。
-  結果から選んだファイルは通常の削除へ渡せる。
-- **トリガー**: メニューバーの「ツール > 重複ファイルを検索…」、コマンドパレット。既定のキー割当は
-  持たない。
-- **詳細**:
-  - 走査の前に**オプションダイアログ**を出し、探し方と絞り込みを尋ねる（#1466）。キャンセルすると
-    何も走査しない。選んだ探し方と絞り込みは次に開いたときの初期値になる（セッション内のみ。
-    config には保存しない。[フォルダー比較でマーク](#フォルダー比較でマーク)の条件と同じ扱い）。
-  - 探し方は 2 つ:
-    - **すべての重複を探す**: 起点は**選んだフォルダーすべて**。ここでの「選ぶ」は他のコマンドと
-      同じで、**マーク（チェック）した項目**、マークが無ければ**カーソル位置の項目**（カーソルが
-      フォルダーならそこ）を指す。選んだフォルダーが無ければ現在フォルダー。`..` は落とす（`..`
-      の項目はパスが親フォルダー自身なので、通すとカレントの外を走査する）。結果の場所列は、起点が
-      2 つ以上のとき `起点名/相対パス` になる（どの起点の下かを見分けるため）。別の場所の同名
-      フォルダーを選んだ（検索結果の一覧など）ときは、衝突した起点名をフルパスにする。
-    - **「自分自身と重複している」組は 3 段で作らない**（出口が削除なので、同じ実体を組にすると
-      「1 個目以外を選択」→削除で唯一の実体が消える。見逃しは許すが偽陽性は出さない）:
-      1. **候補をパスで重複排除する。** 入れ子になった起点（親と子を両方選んだ場合など）では同じ
-         ファイルが 2 回見つかるが、これで 1 件になる。パスは ID ベースのクラウド FS でも
-         ファイルごとに一意なので、この判定は FS を問わない。
-      2. **起点が 2 つ以上のときは、リンク（ジャンクション・ディレクトリのシンボリックリンク）の
-         フォルダーを起点にしない。** `A` と、`A` を指すジャンクション `J` を両方選ぶと、パスが違う
-         `A\x` と `J\x` が同じ実体として組になってしまうため。外した結果起点が 0 個になれば現在
-         フォルダー。確認ダイアログの起点表示は外した後の一覧。1 つだけ選んだ場合は従来どおり辿る。
-      3. **内容一致が確定した組の最終段で、実体の ID が同じメンバーを 1 件に畳む。** パスの比較では
-         見分けられない別名——逆ペインの起点がジャンクション経由（`C:\link` → `C:\data`）、
-         ドライブ割り当てと UNC（`Z:\` と `\\nas\share`）、ハードリンク——を拾う。ID はローカル FS の
-         ボリュームのシリアル番号と FileId（リンクを辿った先の実体のもの）。畳んだ後に組の成立条件
-         （2 件以上、基準モードでは基準を含みかつ基準以外も含む）を再判定し、満たさなければ組を
-         捨てる。先勝ちで、基準と同じ実体なら基準を残す。**ID を取れない FS（クラウド等）や取得に
-         失敗したときは畳まず、パスの比較（1）だけに頼る。** 確定した組にだけ引くので I/O は少ない。
-    - **選んだファイルの複製を探す**（基準ファイルモード）: 自ペインで選んだファイルを**基準**に
-      して、**逆ペインの現在フォルダー配下**から同じ内容のファイルを探す。基準と探索先は別の FS
-      でもよい（各ファイルを自分の FS で読む）。報告するのは**基準を含み、かつ基準以外も含む組**
-      だけで、基準と関係の無いサイズの群は 1 バイトも読まない。探索先で基準と同じパスに当たった
-      ファイルは FS を問わず候補から外す（基準が自分自身と組になるのを防ぐ。安全側の見逃しへ倒す）。
-      パスが違っても実体が同じ別名は、上の 3 段目（実体の ID）で畳む。**リンク（シンボリックリンク・
-      ジャンクション等）は基準にしない**（リンクと実体を組にして実体を消すと、リンクが宙吊りになる。
-      走査が配下のリンクを辿らないのと同じ規則）。
-      ファイルを 1 つも選んでいない、2 ペインでない、どちらかのペインが実体のフォルダーでない一覧
-      （検索結果など）のときは選べない。
-  - **絞り込み**は検索と同じ書式（`*.jpg;*.png size:>1MB after:2024-01-01 attr:hidden` など。名前の
-    読み方は[即時フィルター](#即時フィルター)と同じ）で、**走査で見つけたファイルにだけ**かける。
-    フォルダーは絞らずに降り、基準ファイルにはかけない。中身を読む・サブフォルダーを辿る・タグを
-    参照する・検索範囲を指定する条件（`content:` / `empty:` / `tag:` / `in:` / `exclude:`）と、
-    読めない正規表現、**値を読めない条件**（`size:big` / `after:tomorrow` / `type:` など。条件として
-    残らないので落とされたトークンにも載らず、検査しないと黙って外れる）は OK の時点で弾いて
-    ダイアログを閉じない——黙って無視すると絞り込みが効かずに走査が広がり、削除候補が増えるため。
-  - 判定は **サイズ → 先頭 64 KiB のハッシュ → 全体のハッシュ**（SHA-256）の段階比較で、次の段へ
-    進むのは前の段で一致した組だけ。**サイズが一意なファイルは 1 バイトも読まない。** 先頭ブロックの
-    時点で違えば全体は読まない。名前・拡張子・更新日時は判定に使わない（更新日時は下のキャッシュの
-    照合にだけ使う）。
-  - ファイルが先頭ブロックより短ければ、そのハッシュは既に全体ハッシュなので最後の段を飛ばす。
-    「先頭だけ読んだ値」と「読み切った値」は**別のものとして扱う**（同一視すると先頭一致を内容一致
-    として報告することになる）。
-  - **重複と報告した組の内容は同じである**（最終判定が全体ハッシュのため。ただし次項のキャッシュの
-    前提の下で）。逆に、一覧のサイズが実体とずれていると（一覧を取った後に変わった・クラウドが概算を
-    返した）その組は見逃しうる。この機能の出口は削除なので、安全側は見逃しの方である。
-  - **ハッシュはウィンドウ内でキャッシュする**（#2565）。同じウィンドウで走査を繰り返すと、前回
-    計算したハッシュを読み直さずに使う。使うのは **同じ FS インスタンス・同じパスで、一覧のサイズと
-    更新日時がどちらも前回と一致するとき**だけで、更新日時を持たない FS では使わない（書庫の中は
-    書庫ごとに別の FS なので、別の書庫の同じ相対パスと取り違えない）。
-    先頭ブロックのハッシュと全体のハッシュは別のものとして持つ（先頭だけの値を全体として使わない）。
-    読めなかったファイルは記録しない。**基準ファイルには使わない**（基準のサイズと日時はダイアログを
-    開いた時点のペインの一覧の値で、走査し直していない。一覧が古いと、日時が実際には変わっていても
-    古い値で当たり、基準の旧い中身と同じファイルを基準の重複として出してしまう）。キャッシュは
-    ウィンドウを閉じると消え、ディスクには保存しない。
-    **前提: サイズと更新日時を保ったまま中身だけが変わったファイルは、前回の中身で判定される**
-    （[フォルダーの同期](#フォルダーの同期)が中身を読まずに更新日時で「変わったか」を決めるのと
-    同じ前提）。ただし同期は許容誤差つきの新旧比較で、こちらは日時の厳密一致による同一判定である。
-    日時の粒度が粗い FS（FAT/exFAT の 2 秒きざみ、秒単位の SFTP・S3 など）では、同じ粒度の中で同じ
-    サイズのまま書き直されたファイルにも前提が崩れる。日時を書き戻すツールで中身を書き換えた直後など、
-    この前提が崩れうる場合は、ウィンドウを開き直してから走査する。
-  - 0 バイトのファイルどうしも重複として報告する（内容が同じであるため。読む量はゼロ）。
-  - シンボリックリンク / ジャンクションはファイル・フォルダーのどちらも対象外。フォルダーは
-    ジャンクションの循環で走査が終わらなくなり、ファイルは独立した複製ではない（消しても容量は
-    空かず、実体の側を「複製」と思って消せば参照元が壊れる）。判定は**属性ビットと項目種別の
-    両方**で行う——`FILE_ATTRIBUTE_REPARSE_POINT` を立てるのはローカル FS だけで、
-    SFTP / FTP はリンクを種別だけで表すため、属性だけを見るとサーバー上のリンクが実体と同じ組に
-    並ぶ。件数は結果に併記する。名前代理でない reparse point のうち、重複除去のファイルは
-    実体なので候補に入れ、DFS link・AppExecLink などは同じく対象外にする（[コピー](#コピー)と同じ
-    規則, #2402）。
-  - 逐次読みできない形式（RAR）は上限を超えるエントリの先頭だけを取り出せない。その場合は
-    **そのサイズ群だけ先頭比較を飛ばし、全員を全体ハッシュで比べる**。1 件だけを全体ハッシュに
-    しても先頭ハッシュを持つ相手とはキーが食い違い、内容が同じでも出会えないため。読めない
-    こととは区別するので、「読み取れませんでした」には数えない。
-  - 読めなかったフォルダー・ファイルがあっても走査は続き、件数を結果に併記する。**重複が 0 件でも、
-    読めなかったものがあれば「見つかりませんでした」とは言わない**（その分だけ走査が不完全で、
-    重複でないことを確かめられていないため）。
-  - 走査は `JobManager` の Concurrent レーンで走り、進捗ダイアログでキャンセルできる。列挙中は
-    総量が分からないため「計算中」と表示し、ハッシュ段に入ると転送速度と残り時間が出る。
-    **キャンセルすると結果は出ない**（途中までの一覧を見せると、まだ調べていない場所にある相手を
-    見落としたまま削除させることになる）。
-  - 結果ダイアログは組ごとに「名前 / 場所 / サイズ」を並べる。**場所は走査起点からの相対パス**
-    （起点直下は空欄）で、検索結果の場所列（#653）と同じ規約。実パスから導かないのは、ID ベースの
-    クラウド FS（`gdrive://{id}`）では全行が同じ文字列になり、同名ファイルを見分けるという列の
-    役目が消えるため。**選択したファイルが削除対象**で、
-    「各組の 1 個目以外を選択」で機械的にまとめて選べる（この操作で全部が消える選び方にはならない）。
-    削除は通常の削除経路をそのまま通るので、確認ダイアログ・ごみ箱・取り消しが効く。
-  - 基準ファイルモードの結果では、基準は各組の先頭に並び、場所列に「（基準）」の目印が付く。
-    **基準の行は選択できず、削除対象にならない**（選択の変更を拒否し、削除対象を組み立てる段でも
-    除く）。ボタンは「基準以外を選択」になり、各組の基準以外をすべて選ぶ。削除は探索先（逆ペイン）
-    の FS へ出す。
-  - **ローカルに限らない**。列挙と読み取りができる FS はすべて対象。
+- **Behavior**: Recursively scans underneath the specified folders and lists the files whose **contents
+  are identical** as groups. A file chosen from the result can be handed to the normal delete.
+- **Trigger**: "Tools > Find Duplicate Files..." in the menu bar and the command palette. It has no
+  default key assignment.
+- **Details**:
+  - Before the scan, an **options dialog** is shown, asking how to search and how to narrow down (#1466).
+    If canceled, nothing is scanned. The chosen way of searching and narrowing becomes the initial value
+    the next time it is opened (within the session only; not saved to config. The same treatment as the
+    conditions of [Mark by folder comparison](#フォルダー比較でマーク)).
+  - There are 2 ways of searching:
+    - **Find all duplicates**: The origin is **all the selected folders**. "Selected" here is the same as
+      in the other commands and refers to the **marked (checked) items**, or if there is no mark, the
+      **item at the cursor position** (if the cursor is on a folder, that folder). If there is no selected
+      folder, the current folder. `..` is dropped (the item `..` has the folder's parent itself as its
+      path, so letting it through would scan outside the current). The location column of the result
+      becomes `origin name/relative path` when there are 2 or more origins (to tell which origin it is
+      under). When folders of the same name in different places were selected (a list of search results,
+      etc.), the colliding origin names are made full paths.
+    - **A "duplicate of itself" group is not made, in 3 steps** (the output is deletion, so grouping the
+      same entity would make "select all but the first" → delete erase the only entity. Missing one is
+      allowed, but a false positive is not produced):
+      1. **Deduplicate the candidates by path.** With nested origins (such as when both a parent and a
+         child are selected), the same file is found twice, but this makes it 1. A path is unique for each
+         file even on an ID-based cloud file system, so this judgment does not depend on the file system.
+      2. **When there are 2 or more origins, a folder that is a link (a junction or a directory symbolic
+         link) is not made an origin.** If both `A` and a junction `J` pointing to `A` are selected,
+         `A\x` and `J\x`, whose paths differ, would be grouped as the same entity. If, as a result of
+         removing, there are 0 origins, the current folder is used. The display of the origins in the
+         confirmation dialog is the list after removal. When only one is selected, it is followed as
+         before.
+      3. **At the final stage of a group whose content match is confirmed, members with the same entity ID
+         are folded into 1.** It picks up aliases that cannot be told apart by comparing paths — where the
+         origin of the opposite pane goes through a junction (`C:\link` → `C:\data`), a drive assignment
+         and a UNC path (`Z:\` and `\\nas\share`), and a hard link. The ID is the volume serial number and
+         FileId of the local file system (those of the entity at the end of the followed link). After
+         folding, the condition for the group to hold (2 or more members; in reference mode, containing
+         the reference and also something other than the reference) is judged again, and if it is not
+         satisfied the group is discarded. The first one wins, and if it is the same entity as the
+         reference, the reference is kept. **For a file system that cannot obtain an ID (the cloud, etc.),
+         or when obtaining it failed, no folding is done and it relies only on the path comparison (1).**
+         It is looked up only for confirmed groups, so the I/O is small.
+    - **Find duplicates of the selected file** (reference file mode): Takes the file selected in the own
+      pane as the **reference** and looks for files with the same contents **under the current folder of
+      the opposite pane**. The reference and the search destination may be on different file systems
+      (each file is read on its own file system). What is reported is only the **groups that contain the
+      reference and also something other than the reference**, and groups of sizes unrelated to the
+      reference are not read by even 1 byte. A file at the search destination that hits the same path as
+      the reference is excluded from the candidates regardless of the file system (to prevent the
+      reference from being grouped with itself. It leans toward the safe-side miss). An alias whose entity
+      is the same even though the path differs is folded by step 3 above (the entity ID). **A link (a
+      symbolic link, a junction, etc.) is not made the reference** (grouping a link with an entity and
+      deleting the entity would leave the link dangling. The same rule as the scan not following links
+      underneath). It cannot be chosen when no file is selected, when it is not 2 panes, or when either
+      pane is a list that is not an entity folder (search results, etc.).
+  - The **narrowing** has the same notation as search (`*.jpg;*.png size:>1MB after:2024-01-01
+    attr:hidden`, etc. How a name is read is the same as [Instant filter](#即時フィルター)), and is applied
+    **only to the files found by the scan**. Folders are descended into without narrowing, and it is not
+    applied to the reference file. Conditions that read the contents, follow subfolders, refer to tags or
+    specify the search range (`content:` / `empty:` / `tag:` / `in:` / `exclude:`), a regular expression
+    that cannot be parsed, and **conditions whose value cannot be read** (`size:big` / `after:tomorrow` /
+    `type:`, etc. They do not remain as conditions, so they are not even listed among the dropped tokens,
+    and without checking they would silently drop out) are rejected at the time of OK and the dialog is not
+    closed — silently ignoring them would make the narrowing ineffective, the scan would spread, and the
+    deletion candidates would increase.
+  - The judgment is a staged comparison of **size → hash of the first 64 KiB → hash of the whole**
+    (SHA-256), and only the groups that matched at the previous stage advance to the next. **A file whose
+    size is unique is not read by even 1 byte.** If they differ at the first block, the whole is not read.
+    The name, extension and modified date-time are not used for the judgment (the modified date-time is
+    used only for matching the cache below).
+  - If a file is shorter than the first block, its hash is already the whole hash, so the last stage is
+    skipped. "A value from reading only the beginning" and "a value from reading to the end" are **treated
+    as different things** (treating them as the same would report a match of the beginning as a match of
+    the contents).
+  - **The contents of a group reported as duplicates are the same** (because the final judgment is the
+    whole hash; however, under the premise of the cache in the next item). Conversely, if the size on the
+    list is off from the entity (changed after the list was taken, or the cloud returned an estimate), that
+    group can be missed. The output of this feature is deletion, so the safe side is the miss.
+  - **Hashes are cached within the window** (#2565). When the scan is repeated in the same window, the hash
+    computed last time is used without reading again. It is used **only when the file system instance and
+    the path are the same and both the size and the modified date-time on the list match last time**, and
+    it is not used for a file system that has no modified date-time (inside an archive, each archive is a
+    separate file system, so the same relative path of a different archive is not mistaken for it). The
+    hash of the first block and the hash of the whole are held as different things (a value of only the
+    beginning is not used as the whole). A file that could not be read is not recorded. **It is not used
+    for the reference file** (the size and date-time of the reference are the values of the pane's list at
+    the time the dialog was opened and have not been re-scanned. If the list is old, then even though the
+    date-time has actually changed, it would hit with the old value and show a file with the same contents
+    as the old contents of the reference as a duplicate of the reference). The cache disappears when the
+    window is closed and is not saved to disk. **Premise: a file whose contents alone changed while
+    keeping its size and modified date-time is judged by the previous contents** (the same premise as
+    [Synchronize folders](#フォルダーの同期) deciding "changed or not" by the modified date-time without
+    reading the contents). However, the sync is a comparison of newer/older with a tolerance, whereas this
+    is a judgment of sameness by exact match of the date-time. On a file system with coarse date-time
+    granularity (the 2-second step of FAT/exFAT, SFTP and S3 in seconds, etc.), the premise also breaks
+    for a file rewritten with the same size within the same granularity. When this premise may break, such
+    as right after the contents were rewritten with a tool that writes the date-time back, reopen the
+    window before scanning.
+  - Files of 0 bytes are also reported as duplicates of each other (because the contents are the same; the
+    amount read is zero).
+  - Symbolic links / junctions are out of scope for both files and folders. For a folder, the scan would
+    never end due to a junction cycle, and a file is not an independent duplicate (deleting it frees no
+    capacity, and if you take the entity side as the "duplicate" and delete it, the referent breaks). The
+    judgment is made by **both the attribute bit and the item kind** — only the local file system sets
+    `FILE_ATTRIBUTE_REPARSE_POINT`, and SFTP / FTP represent a link by the kind alone, so looking at the
+    attribute alone would line up a link on the server in the same group as the entity. The count is added
+    to the result. Of the reparse points that are not name surrogates, a deduplicated file is an entity,
+    so it is made a candidate, and a DFS link, an AppExecLink, etc. are likewise out of scope (the same
+    rule as [Copy](#コピー), #2402).
+  - For a format that cannot be read sequentially (RAR), only the beginning of an entry over the limit
+    cannot be extracted. In that case, **the first-block comparison is skipped for that size group only,
+    and everyone is compared by the whole hash**. Even if only 1 were made a whole hash, its key would
+    disagree with the counterpart that has a first-block hash, and they could not meet even with the same
+    contents. Because it is distinguished from being unreadable, it is not counted in "could not be read".
+  - Even if there are folders / files that could not be read, the scan continues, and the count is added to
+    the result. **Even with 0 duplicates, if there was anything that could not be read, it does not say
+    "none were found"** (the scan is incomplete by that amount, and it has not been confirmed that they
+    are not duplicates).
+  - The scan runs on the Concurrent lane of `JobManager` and can be canceled in the progress dialog.
+    During enumeration the total is unknown, so "calculating" is shown, and when it enters the hash stage,
+    the transfer speed and the remaining time appear. **When canceled, no result is shown** (showing a
+    list from partway through would let the user delete while overlooking counterparts in places not yet
+    examined).
+  - The result dialog lines up "Name / Location / Size" for each group. The **location is the path
+    relative to the scan origin** (blank directly under the origin), the same convention as the location
+    column of search results (#653). It is not derived from the real path because on an ID-based cloud
+    file system (`gdrive://{id}`) all rows would become the same string, and the column's role of telling
+    files of the same name apart would be lost. **The selected files are the deletion targets**, and
+    "Select all but the first of each group" can mechanically select them together (this operation never
+    leads to a selection in which everything is erased). The deletion goes through the normal delete route
+    as it is, so the confirmation dialog, the Recycle Bin and Undo work.
+  - In the result of reference file mode, the reference is lined up at the head of each group, and a
+    "(reference)" mark is attached to the location column. **The reference row cannot be selected and does
+    not become a deletion target** (a change of selection is refused, and it is also removed at the stage
+    of assembling the deletion targets). The button becomes "Select all but the reference" and selects
+    everything other than the reference in each group. The deletion is issued to the file system of the
+    search destination (the opposite pane).
+  - **It is not limited to local.** Every file system that can enumerate and read is a target.
 
-#### 取り消し
+#### Undo
 
-- **動作**: 直前に完了したファイル操作（コピー / 移動 / 削除 / リネーム等）を取り消して元の状態へ戻す。既定のキーは `Ctrl+Z`（#2587。`Z` 単押しは #2586 で外した）。
-- **詳細**:
-  - 履歴は複数段で、取り消しを繰り返すと新しいものから順に取り消す。
-  - すべての操作が取り消せるわけではない。可逆性の判定と取り消せない条件は [undo_redo.md](../../architecture/undo_redo.md) を参照すること。
-  - 完全削除（`Shift+Delete` / `Ctrl+D`。#2585 で `Shift+D` から移した）は取り消せない。ただし**履歴には記録だけが積まれる**ので、
-    直後の取り消しは「取り消せません」となり、その前の操作を取り消してしまうことはない。
-    [ごみ箱の項目の完全削除](#完全削除)と[ごみ箱を空にする](#ごみ箱を空にする)も同じ扱いだが、
-    そちらは**シェルの確認をキャンセルしたときだけ何も積まない**（実体が失われていないため）。
-  - **途中の操作だけを取り消す**（`undo-history`、#1463）: 編集メニュー「取り消し履歴…」（コマンドパレット
-    の `undo-history`。既定のキー割当は持たない）が履歴を新しい順に「時刻 / 操作 / 対象 / 場所 / 状態」で
-    並べ、選んだ操作だけを新しい操作を残したまま取り消す（複数選択可）。他の操作に依存する段の扱い・
-    実行の流れは [undo_redo.md の「取り消し履歴と任意選択 Undo」](../../architecture/undo_redo.md#the-undo-history-and-arbitrary-selection-undo-1463)
-    を参照すること。
+- **Behavior**: Undoes the file operation (copy / move / delete / rename, etc.) that completed most
+  recently and returns to the original state. The default key is `Ctrl+Z` (#2587; the bare `Z` was
+  removed in #2586).
+- **Details**:
+  - The history has multiple levels, and repeating Undo undoes in order from the newest.
+  - Not every operation can be undone. For the judgment of reversibility and the conditions under which
+    Undo is impossible, see [undo_redo.md](../../architecture/undo_redo.md).
+  - Permanent deletion (`Shift+Delete` / `Ctrl+D`; moved from `Shift+D` in #2585) cannot be undone.
+    However, **only a record is added to the history**, so an Undo right after says "Cannot be undone",
+    and it never undoes the operation before it. [Permanent deletion of an item in the Recycle
+    Bin](#完全削除) and [Empty Recycle Bin](#ごみ箱を空にする) are treated the same way, but there
+    **nothing is added only when the shell confirmation was canceled** (because no entity was lost).
+  - **Undo only an operation in the middle** (`undo-history`, #1463): The Edit menu "Undo History…" (the
+    command palette's `undo-history`; it has no default key assignment) lines up the history from newest
+    with "Time / Operation / Target / Location / Status", and undoes only the chosen operation while
+    leaving the newer operations (multiple selection is possible). For the handling of a level that
+    depends on other operations and the flow of execution, see ["The Undo history and arbitrary selection
+    Undo" in undo_redo.md](../../architecture/undo_redo.md#the-undo-history-and-arbitrary-selection-undo-1463).
 
-#### やり直し
+#### Redo
 
-- **動作**: [取り消し](#取り消し)で戻した操作を、もう一度実行する。既定のキーは `Ctrl+Y`（#2587）。
-- **詳細**: 取り消した順とは逆順にやり直す。新しいファイル操作を行うとやり直し履歴は破棄される。
+- **Behavior**: Executes again an operation that was returned by [Undo](#取り消し). The default key is
+  `Ctrl+Y` (#2587).
+- **Details**: Redoes in the reverse of the order undone. When a new file operation is performed, the Redo
+  history is discarded.
 
-#### 閲覧
+#### Open in Viewer
 
-- **動作**: フォーカス中のファイルを、設定に登録した**閲覧専用アプリ（ビューアー）**で開く。
-- **トリガー**: `V`、コマンドパレット。
-- **詳細**:
-  - Windows の関連付けに従う[ファイルの実行](#ファイルの実行)（`X`）とも、edit 動詞の
-    [編集](#編集)（`E`）とも独立した枠。
-  - 登録は設定ダイアログの「外部アプリ > ビューアー」、または `config.toml` の `[viewer]`。値は
-    コマンドラインの**前置き**で、開くファイルのパスは引用符付きで末尾へ追加される。前置きには
-    引数も書ける（`"C:\Program Files\…\app.exe" -readonly`）。
-  - **開くアプリは対象の名前で決まる**（#1384）。`[[viewer.rules]]` を**上から順に**見て最初に
-    一致した行の前置きで起動し、どれにも一致しなければ `[viewer] command` へ落ちる。パターンの
-    書き方は[即時フィルター](#即時フィルター)と同じで、`;` 区切りの複数マスクを OR で見る
-    （`*` / `?` を含まない綴りは部分一致、`m/…/` と書けば正規表現）。詳細は
-    [設定仕様の 1.6](configuration.md#16-viewer-viewer)。
-  - **一致した行に 2 つ以上のアプリを書いておくと、どれで開くかのメニューが出る**（#1919）。
-    [ファイルの実行](#ファイルの実行)（`X`）側とまったく同じ意味で、器（`[viewer]` か
-    `[[open_rules]]` か）が違っても行の読み方は 1 つ。フォールバック（`[viewer] command`）は
-    1 本しか書けないので、どの行にも一致しなかったときにメニューが出ることはない。
-  - 対象は**アクティブペインでカーソルのある 1 項目**だけ。チェック済みの複数選択は対象に
-    しない（1 ファイルを見るための道具で、10 件を一斉に別プロセスで開くのは事故に近い）。
-    ツリーにフォーカスがあるときも対象はアクティブペインのカーソル行で、ツリーの選択ノード
-    （常にフォルダー）ではない。
-  - [編集](#編集)（`E`）が #1490 で複数選択に対応したのに対し、**こちらは据え置く**。
-    エディターは複数のファイルを 1 つのウィンドウで扱う道具だが、ビューアーはそうではない。
-    #1384 で拡張子別の振り分けが入った後も、対象は 1 件のまま。
-  - 起動は `CreateProcessW` を直接呼ぶ（`ShellExecuteW` は失敗しても成功値を返すことがあり、
-    登録の打ち間違いを利用者へ返せないため）。
-  - 次の場合は起動せず、理由をトーストで知らせる（無反応にはしない）。**理由ごとに別の文言**に
-    する——直しに行く先が違うので、畳むと事実と違う案内になる。
-    - ビューアーが未登録（振り分けも `command` も 1 件も無い）
-    - 対象がフォルダー
-    - 対象がローカルの実体ファイルでない（クラウド / アーカイブ / 疑似 FS / ごみ箱）。
-      外部プロセスへ渡せる OS のファイルシステムパスが無いため。判定は
-      [ターミナルをここで開く](#ターミナルをここで開く) / [ショートカット作成](#ショートカット作成)とは
-      **別条件**で、あちらが「カレントが書き込み先になれるか」を見るのに対し、こちらは
-      「一覧の項目をそのまま外部へ渡せるか」を見る
-    - 振り分けはあるが対象の名前に一致する行が無く、`[viewer] command` も未登録（#1384）
-    - 組み立てたコマンドラインが `CreateProcessW` の 32,767 文字の上限を超える。判定は
-      **組み立てた結果**で起動 1 回ぶんごとに行い、超えるなら起動を試みない（#1490 と同じ規約。
-      試みると「登録したアプリが悪い」と読める別の文言になる）
-  - 拒否条件は**振り分けの解決より先**に見る。フォルダーや非ローカルの項目に「一致する行が
-    ありません」と返すと、直す先がパターンだと誤って読める。
-  - 検索結果ロケーション（`search://`）のヒット行は**起動する**。カレント自身は実体を持たない
-    が、項目は実ローカルファイルだから。基底がクラウド・接続型（SFTP / FTP / WebDAV / S3）の検索では起動しない
-  - 一覧が空でフォーカス行が無いときは、警告も出さずに何もしない。
+- **Behavior**: Opens the focused file with the **view-only application (viewer)** registered in the
+  settings.
+- **Trigger**: `V` and the command palette.
+- **Details**:
+  - It is a frame independent of both [Execute](#ファイルの実行) (`X`), which follows the Windows
+    association, and [Edit](#編集) (`E`), which uses the edit verb.
+  - The registration is "External apps > Viewer" in the settings dialog, or `[viewer]` of `config.toml`.
+    The value is the **prefix** of a command line, and the path of the file to open is appended to the end
+    in quotes. Arguments can also be written in the prefix (`"C:\Program Files\…\app.exe" -readonly`).
+  - **The application to open with is decided by the name of the target** (#1384). `[[viewer.rules]]` is
+    looked at **from the top**, the app is launched with the prefix of the first row that matches, and if
+    none matches it falls back to `[viewer] command`. The way of writing a pattern is the same as
+    [Instant filter](#即時フィルター), and multiple `;`-separated masks are looked at as OR (a spelling
+    that contains no `*` / `?` is a partial match, and writing `m/…/` makes it a regular expression). For
+    details, see [section 1.6 of the configuration spec](configuration.md#16-viewer-viewer).
+  - **If 2 or more applications are written in a matching row, a menu to choose which to open with
+    appears** (#1919). It has exactly the same meaning as on the [Execute](#ファイルの実行) (`X`) side, and
+    even if the container (`[viewer]` or `[[open_rules]]`) differs, the way of reading a row is one. The
+    fallback (`[viewer] command`) can be written as only 1 entry, so when no row matches, the menu does
+    not appear.
+  - The target is only **the 1 item with the cursor in the active pane**. A checked multiple selection is
+    not a target (it is a tool for looking at 1 file, and opening 10 in separate processes at once is
+    close to an accident). Even when the tree has focus, the target is the cursor row of the active pane,
+    not the selected node of the tree (which is always a folder).
+  - Whereas [Edit](#編集) (`E`) became compatible with multiple selection in #1490, **this one is left
+    as it is**. An editor is a tool that handles multiple files in 1 window, but a viewer is not. Even
+    after the dispatch by extension was introduced in #1384, the target remains 1 item.
+  - The launch calls `CreateProcessW` directly (`ShellExecuteW` can return a success value even on
+    failure, so a typo in the registration could not be returned to the user).
+  - In the following cases, it does not launch and the reason is shown in a toast (it is not left
+    unresponsive). **A separate wording is used for each reason** — the place to go to fix it differs, so
+    folding them together would give guidance that differs from the facts.
+    - No viewer is registered (neither a dispatch rule nor `command` exists)
+    - The target is a folder
+    - The target is not a local entity file (cloud / archive / pseudo file system / Recycle Bin). This is
+      because there is no OS file system path that can be handed to an external process. The judgment is
+      a **separate condition** from [Open Terminal Here](#ターミナルをここで開く) / [Create
+      Shortcut](#ショートカット作成): those look at "whether the current can be a write destination",
+      whereas this looks at "whether the item of the list can be handed to the outside as it is"
+    - There are dispatch rules but no row matches the name of the target, and `[viewer] command` is also
+      not registered (#1384)
+    - The assembled command line exceeds the `CreateProcessW` limit of 32,767 characters. The judgment is
+      made on **the assembled result**, for each launch, and if it exceeds, no launch is attempted (the
+      same convention as #1490. Attempting it would give a different wording that reads as "the registered
+      app is bad")
+  - The refusal conditions are checked **before the resolution of the dispatch**. Returning "No row
+    matches" for a folder or a non-local item would be wrongly read as meaning the pattern is what to fix.
+  - A hit row of a search result location (`search://`) **launches**. The current itself has no entity,
+    but the item is a real local file. It does not launch in a search whose base is the cloud or a
+    connection file system (SFTP / FTP / WebDAV / S3)
+  - When the list is empty and there is no focused row, it does nothing without even a warning.
 
-#### ファイル一括作成
+#### Create Multiple Files
 
-- **動作**: テンプレート（または空のファイル）から、連番の名前を付けたファイルを現在のフォルダーへまとめて作成する。コマンド名は `bulk-create`（エイリアス `new-files` / `bulk-new` / `filenewex`）。
-- **トリガー**: メニューバーの「ファイル > ファイル一括作成...」、一覧の右クリック「新規作成」サブメニューの末尾、コマンドパレット。既定のキー割当は持たない。
-- **詳細**:
-  - ダイアログの入力は、種類・前置き・後置き・開始値・桁数・作成数・拡張子。
-    - 種類の先頭は「空のファイル」で、続いて[テンプレートからの新規作成](#テンプレートからの新規作成)と同じ ShellNew テンプレートを並べる（`Command` / `Handler` 型は対象外）。
-    - 名前は「前置き + ゼロ埋め番号 + 後置き + 拡張子」。桁数はゼロ埋めの最小桁数（0〜32）で、溢れた番号は切り詰めない。作成数は 1〜1000。
-    - 拡張子はテンプレートを選んだときは固定、空のファイルのときは入力する。
-    - 既定は、前置き＝テンプレートからの新規作成と同じ既定名＋空白、開始値 1、桁数 2、作成数 10。
-  - プレビューに各名前と状態（作成 / 既存と衝突 / 使えない名前）を並べる。既存との照合は一覧のフィルター前の全項目に対して大文字小文字を区別せずに行い、I/O はしない。使えない名前は Windows のファイル名にならないもの（使えない文字・予約デバイス名・末尾のドットや空白・長すぎる名前）。**1 行でも「作成」以外があると OK を押せない**。
-  - 実行はジョブ（`CreateFilesFromTemplateJob`、op `CREATE_FILES_FROM_TEMPLATE`、Exclusive レーン）で行う。プレビューの後に現れた同名（一覧に出ていない隠しファイル等）は上書きせず、その項目だけ失敗にして残りを続ける。完了トーストで作成数を知らせ、失敗があれば最初の失敗名と理由を添える。
-  - 作成した操作は 1 回の[取り消し](#取り消し)で戻せる（作れた分だけをごみ箱へ送る）。やり直しは同じ名前・同じ中身で作り直し、既に埋まっている名前はその項目だけ失敗にする。取り消し／やり直しが一部だけ済んだときは、済んだ分と残りへ記録を分ける。
-  - **ローカルの物理フォルダーを開いているときだけ実行できる**（テンプレートからの新規作成と同じ判定）。それ以外ではメニューが淡色になり、キーやコマンドパレットから呼んでもトースト「一括作成はローカルフォルダーでのみ行えます」で断る。
+- **Behavior**: Creates files with sequentially numbered names together in the current folder, from a
+  template (or an empty file). The command name is `bulk-create` (aliases `new-files` / `bulk-new` /
+  `filenewex`).
+- **Trigger**: "File > Create Multiple Files..." in the menu bar, the end of the "New" submenu of the
+  right-click on the list, and the command palette. It has no default key assignment.
+- **Details**:
+  - The dialog inputs are the type, prefix, suffix, start value, digits, count and extension.
+    - The head of the type is "Empty file", followed by the same ShellNew templates as [New from
+      Template](#テンプレートからの新規作成) (`Command` / `Handler` types are out of scope).
+    - The name is "prefix + zero-padded number + suffix + extension". The digits is the minimum number of
+      digits of the zero padding (0 to 32), and an overflowing number is not truncated. The count is 1 to
+      1000.
+    - The extension is fixed when a template is chosen, and entered for an empty file.
+    - The defaults are: prefix = the same default name as New from Template + a space, start value 1,
+      digits 2, count 10.
+  - The preview lines up each name and its status (Create / Already exists / Invalid name). The check
+    against existing items is done against all the items of the list before filtering, case-insensitively,
+    and does no I/O. An invalid name is one that cannot become a Windows file name (characters that cannot
+    be used, reserved device names, a trailing dot or space, a name that is too long). **OK cannot be
+    pressed if even 1 row is anything other than "Create".**
+  - The execution is done by a job (`CreateFilesFromTemplateJob`, op `CREATE_FILES_FROM_TEMPLATE`, the
+    Exclusive lane). A name of the same name that appeared after the preview (a hidden file not shown on
+    the list, etc.) is not overwritten; only that item is made a failure and the rest continue. The
+    completion toast reports the number created, and if there was a failure, the first failed name and
+    reason are added.
+  - The operation that created them can be returned with a single [Undo](#取り消し) (only what could be
+    created is sent to the Recycle Bin). Redo recreates them with the same names and the same contents,
+    and a name that is already taken is made a failure for that item only. When Undo / Redo was completed
+    only partly, the record is split into the completed part and the rest.
+  - **It can be executed only when a local physical folder is open** (the same judgment as New from
+    Template). Otherwise the menu is grayed out, and even if called from a key or the command palette, it
+    is refused with the toast "Multiple files can only be created in local folders".
 
-#### ショートカット作成
+#### Create Shortcut
 
-- **動作**: 選択された項目を指す Windows ショートカット（`.lnk`）を、現在のディレクトリに作成する。
-- **トリガー**: メニューバーの「ファイル」、一覧のコンテキストメニュー、コマンドパレット（`create-shortcut` / `link` 等）。既定のキー割当は持たない。
-- **詳細**:
-  - 作成される名前は Explorer と同じ「`<元の名前> - ショートカット.lnk`」で、元の拡張子は名前の一部として残る。
-  - 同名の `.lnk` が既にある場合、および複数選択で同名が競合する場合は「 (2)」「 (3)」… の連番で回避する。
-  - 複数選択時は選択されたぶんだけ作成する。`..`（親ディレクトリ）は対象にしない。
-  - 生成は `IShellLinkW` + `IPersistFile` で行い、作業ディレクトリにはリンク先の親フォルダーを設定する。
-  - 作成した操作は[取り消し](#取り消し)できる（生成された `.lnk` を削除する）。
-  - **ローカルのフォルダーを開いているときだけ実行できる**。クラウド／アーカイブ／疑似フォルダー（ピン留め一覧等）ではグレーアウトし、コンテキストメニューにも現れない。`.lnk` のリンク先はローカルの実体パスに限られるため、クラウドやアーカイブ内の項目も対象外となる。
-- **関連**: `Ctrl+Shift` を押しながらのドラッグ＆ドロップでも、同じ命名規則で任意のフォルダーへショートカットを作成できる。
+- **Behavior**: Creates a Windows shortcut (`.lnk`) pointing to the selected item in the current
+  directory.
+- **Trigger**: The "File" menu of the menu bar, the context menu of the list, and the command palette
+  (`create-shortcut` / `link`, etc.). It has no default key assignment.
+- **Details**:
+  - The name created is "`<original name> - Shortcut.lnk`", the same as Explorer, and the original
+    extension remains as a part of the name.
+  - When a `.lnk` of the same name already exists, and when names of the same name collide in a multiple
+    selection, it is avoided with the sequence " (2)", " (3)"….
+  - With a multiple selection, as many as selected are created. `..` (the parent directory) is not a
+    target.
+  - The generation is done with `IShellLinkW` + `IPersistFile`, and the parent folder of the link target
+    is set as the working directory.
+  - The operation that created them can be [undone](#取り消し) (the generated `.lnk` is deleted).
+  - **It can be executed only when a local folder is open.** In the cloud / archive / pseudo folder (the
+    pinned list, etc.) it is grayed out and does not appear in the context menu either. The link target of
+    a `.lnk` is limited to a local real path, so items in the cloud or inside an archive are also out of
+    scope.
+- **Related**: With drag and drop while holding `Ctrl+Shift`, a shortcut can also be created in any folder
+  with the same naming rule.
 
-#### クリップボードにコピー
+#### Copy to Clipboard
 
-- **動作**: 選択項目を Windows クリップボードへ載せ、Explorer など他のアプリへ渡せるようにする。
-- **トリガー**: メニューバーの「編集 > クリップボードにコピー」、ファイル一覧のコンテキストメニュー、
-  コマンドパレット。既定のキーは `Ctrl+C`（#2587。ツリーにフォーカスがあるときは、ツリーで選んだノードが対象）。
-  アドレスバー・プレビュー・入力欄にフォーカスがあるときは EDIT の既定動作（テキストのコピー）が働き、この束縛は効かない。
-- **詳細**:
-  - [コピー](#コピー)（`C`）はペイン間の転送を実行するコマンドで、こちらは**クリップボードに載せるだけ**の
-    別コマンドである。
-  - ローカルの選択はシェル製のデータオブジェクト（実体を持つ `CF_HDROP`）として載せる。
-  - クラウド / アーカイブの選択は、遅延レンダリングの独自データオブジェクトとして載せる。貼り付け側が
-    要求した時点で中身を取り出すため、コピー操作そのものは即座に終わる。
-  - フォルダーを含む選択では、**渡す項目の一覧（配下の再帰列挙）も背景で用意する**（#1521）。
-    列挙を待つのは貼り付け側が一覧を要求したときで、待つのもそのアプリのスレッドである。したがって
-    コピーの瞬間に固まることはなく、列挙に失敗したときだけ後から警告トーストが出る。
-  - 疑似フォルダー（ピン留め一覧・ドライブ一覧等）など、どちらの形式にもできない選択は警告トーストを
-    出して何もしない。
+- **Behavior**: Puts the selected items on the Windows clipboard so they can be handed to other
+  applications such as Explorer.
+- **Trigger**: "Edit > Copy to Clipboard" in the menu bar, the context menu of the file list, and the
+  command palette. The default key is `Ctrl+C` (#2587; when the tree has focus, the node chosen in the
+  tree is the target). When the address bar, the preview or an input field has focus, the default
+  behavior of EDIT (copying text) works and this binding has no effect.
+- **Details**:
+  - [Copy](#コピー) (`C`) is the command that executes a transfer between panes, and this is a separate
+    command that **only puts on the clipboard**.
+  - A local selection is put on as a shell-made data object (`CF_HDROP` with an entity).
+  - A cloud / archive selection is put on as a custom data object with delayed rendering. The contents are
+    taken out at the time the paste side requests them, so the copy operation itself finishes immediately.
+  - For a selection that contains folders, **the list of items to hand over (the recursive enumeration
+    underneath) is also prepared in the background** (#1521). The wait for the enumeration happens when the
+    paste side requests the list, and what waits is that application's thread. Therefore it does not
+    freeze at the moment of the copy, and only when the enumeration fails does a warning toast appear
+    afterwards.
+  - For a selection that cannot be made into either format, such as a pseudo folder (the pinned list, the
+    drive list, etc.), a warning toast is shown and nothing is done.
 
-#### クリップボードに切り取り
+#### Cut to Clipboard
 
-- **動作**: 選択項目をクリップボードへ載せ、貼り付け側に「移動」を指示する。
-- **トリガー**: [クリップボードにコピー](#クリップボードにコピー)と同じ。既定のキーは `Ctrl+X`（#2587。対象は `Ctrl+C` と同じ）。
-- **詳細**:
-  - コピーに加えて `CFSTR_PREFERREDDROPEFFECT = DROPEFFECT_MOVE` を付与し、切り取った項目を一覧上で
-    薄く表示する（Explorer と同じ見た目）。
-  - **ローカルファイルシステム限定**である。クラウド / アーカイブの選択は警告トーストを出して何もしない
-    （遅延レンダリングでは貼り付けの回数も時点も確定せず、元を削除する契機を定義できないため）。
+- **Behavior**: Puts the selected items on the clipboard and instructs the paste side to "move".
+- **Trigger**: The same as [Copy to Clipboard](#クリップボードにコピー). The default key is `Ctrl+X`
+  (#2587; the target is the same as `Ctrl+C`).
+- **Details**:
+  - In addition to the copy, `CFSTR_PREFERREDDROPEFFECT = DROPEFFECT_MOVE` is attached, and the cut items
+    are displayed dimmed on the list (the same look as Explorer).
+  - It is **limited to the local file system.** A cloud / archive selection shows a warning toast and does
+    nothing (with delayed rendering, neither the number of pastes nor the point in time is fixed, and the
+    trigger for deleting the source cannot be defined).
 
-#### クリップボードから貼り付け
+#### Paste from Clipboard
 
-- **動作**: Windows クリップボードのファイルを、アクティブペインのカレントへ貼り付ける。
-- **トリガー**: メニューバーの「編集 > クリップボードから貼り付け」、ファイル一覧の**余白**の
-  コンテキストメニュー、コマンドパレット。既定のキーは `Ctrl+V`（#2587）。宛先はツリーにフォーカス
-  があっても一覧にあっても、アクティブペインのカレント（メニューと同じ）。
-- **詳細**:
-  - コピーと移動のどちらになるかは修飾キーではなく、切り取り元アプリが指定した
-    `CFSTR_PREFERREDDROPEFFECT` で決まる。
-  - 貼り付け先は常にアクティブペインのカレントである。書き込み可能ならクラウドでもよく、
-    [読み取り専用の場所](#読み取り専用の場所)、および実体を持たない検索結果ロケーションでは
-    実行できない（メニュー項目は淡色になり、キー割当から呼んだ場合は警告トーストで返す）。
-  - クリップボードの中身により 4 経路に分かれる。自分で載せたクラウド / アーカイブのデータは遅延
-    レンダリングを経由せず直接転送し、`CF_HDROP` はローカルパスをソースとして転送し、他アプリの仮想
-    ファイル（Outlook の添付など）は一時ディレクトリへ実体化してから転送する。4 つ目は
-    **スマートペースト**（#1367）で、下の項に書く。
-  - **スマートペースト**: クリップボードに**ファイル形式（`CF_HDROP` / 自前の仮想データ /
-    `FileGroupDescriptor`）が 1 つも無いときだけ**、テキストか画像から新しいファイルを作る
-    （合流点は `paste_to`）。ファイル形式が 1 つでもあれば従来の 3 経路が優先される。`CF_HDROP` が
-    載っているのに取り出せなかったとき（他アプリが握っている等）も、テキストへは進まず警告トースト
-    「貼り付けるデータを取得できませんでした」で返す（ファイルと名前のテキストを並べて載せるアプリで、
-    ファイルを貼ったつもりが `.txt` になるのを避ける）。テキストの形式はあるのに空だったときも同じ
-    トーストで返す。
-    - 優先順は**テキスト、次に画像**である。テキストは UTF-8・BOM なし・改行は変換せずそのままの
-      `.txt` で、空文字列のときは作らない。
-    - 画像は、登録形式 `"PNG"` があればそのバイト列を（PNG シグネチャを検証し、確保の余りを
-      `IEND` の終わりで切り詰めて）そのまま `.png` にする。無ければ `CF_DIB`（24 / 32bpp の `BI_RGB`、標準マスクの 32bpp `BI_BITFIELDS`）を PNG へ
-      変換する。32bpp でアルファが全部 0 のときは不透明として扱う（ヘッダーがアルファマスクを明示して
-      いれば透明のまま残す）。それ以外の形式は警告トースト
-      「この形式の画像は貼り付けられません」で返す。変換と PNG 化は貼り付けた UI スレッドで行うため、
-      画素数は約 6700 万（8K の正方形相当）で頭打ちにし、それを越える画像も同じトーストで断る。
-    - 名前は `[file_operations] paste_name_format`（strftime 書式・拡張子なし、既定
-      `clip_%Y%m%d_%H%M%S`。[設定](configuration.md#118-copy--move-behavior-file_operations)）で決まる。
-      不正な書式、およびファイル名に使えない結果（`:` を含む・空）は警告ログを残して既定を使う。同名が
-      あれば `名前 (2).txt` から連番を送る。
-    - 宛先は**ローカルの物理フォルダー限定**である。カレントへ貼るときはメニュー項目が淡色になる
-      （`needs_paste`）。
-    - 作成は[テンプレートからの新規作成](#テンプレートからの新規作成)（#884）の Data と同じジョブ・記録
-      （`CreateKind::FromTemplate`）である。[取り消し](#取り消し)はごみ箱送り、やり直しは同じバイト列で
-      作り直す。そのため**取り消し履歴は貼り付けた中身を持ち続ける**（大きな画像を何度も貼ると、
-      その分のメモリが履歴に残る）。履歴の件数に上限が無いのは他の操作と同じである。
-    - カレントを表示しているときは、作った行へカーソルを合わせる（その場リネームには入らない）。
-  - 移動の完了は、転送ジョブの成功が確定してから切り取り元アプリへ申告する。投入直後に申告すると、
-    後で失敗・キャンセルされても相手には「移動完了」と伝わったままになるためである。
-  - 実際の転送は[コピー](#コピー) / [移動](#移動)と同じジョブ経路に乗るため、進捗ダイアログ・上書き確認・
-    [取り消し](#取り消し)の扱いも同じである。
+- **Behavior**: Pastes the files on the Windows clipboard into the current of the active pane.
+- **Trigger**: "Edit > Paste from Clipboard" in the menu bar, the context menu of the **blank area** of
+  the file list, and the command palette. The default key is `Ctrl+V` (#2587). The destination is the
+  current of the active pane (the same as the menu), whether the tree or the list has focus.
+- **Details**:
+  - Whether it becomes a copy or a move is decided not by a modifier key but by the
+    `CFSTR_PREFERREDDROPEFFECT` specified by the application that did the cut.
+  - The paste destination is always the current of the active pane. A cloud is also fine if it is
+    writable, and it cannot be executed in a [read-only location](#読み取り専用の場所) or in a search
+    result location that has no entity (the menu item is grayed out, and when called from a key
+    assignment, a warning toast is returned).
+  - It divides into 4 routes according to the contents of the clipboard. Cloud / archive data that this
+    app put on is transferred directly without going through delayed rendering, `CF_HDROP` is transferred
+    with the local path as the source, and a virtual file of another application (an Outlook attachment,
+    etc.) is materialized into a temporary directory and then transferred. The 4th is **Smart Paste**
+    (#1367), which is written in the item below.
+  - **Smart Paste**: **Only when the clipboard has no file format at all (`CF_HDROP` / own virtual data /
+    `FileGroupDescriptor`)**, a new file is created from text or an image (the merge point is `paste_to`).
+    If there is even one file format, the conventional 3 routes take priority. Also when `CF_HDROP` is
+    present but could not be taken out (another application is holding it, etc.), it does not proceed to
+    text and returns with the warning toast "Failed to fetch the data to paste" (to avoid, with an
+    application that puts a file and the text of its name side by side, becoming a `.txt` when a file was
+    meant to be pasted). When a text format exists but was empty, it also returns with the same toast.
+    - The priority is **text, then image**. Text becomes a `.txt` of UTF-8, without a BOM, with line
+      breaks left as they are without conversion, and it is not created for an empty string.
+    - For an image, if there is the registered format `"PNG"`, its byte sequence (after validating the PNG
+      signature and truncating the surplus of the allocation at the end of `IEND`) becomes a `.png` as it
+      is. If not, `CF_DIB` (24 / 32bpp `BI_RGB`, and 32bpp `BI_BITFIELDS` with the standard masks) is
+      converted to PNG. With 32bpp and all alpha 0, it is treated as opaque (if the header explicitly
+      specifies an alpha mask, it is left transparent). Other formats are returned with the warning toast
+      "This image format cannot be pasted". The conversion and the PNG encoding are done on the UI thread
+      that pasted, so the number of pixels is capped at about 67 million (equivalent to an 8K square), and
+      an image exceeding it is also refused with the same toast.
+    - The name is decided by `[file_operations] paste_name_format` (strftime format, without extension,
+      default `clip_%Y%m%d_%H%M%S`; [Settings](configuration.md#118-copy--move-behavior-file_operations)).
+      An invalid format, and a result unusable as a file name (containing `:`, or empty), leave a warning
+      log and use the default. If the same name exists, the sequence advances from `name (2).txt`.
+    - The destination is **limited to a local physical folder.** When pasting to the current, the menu
+      item is grayed out (`needs_paste`).
+    - The creation is the same job and record as the Data of [New from
+      Template](#テンプレートからの新規作成) (#884) (`CreateKind::FromTemplate`). [Undo](#取り消し) sends
+      to the Recycle Bin, and Redo recreates with the same byte sequence. Therefore **the Undo history
+      keeps holding the pasted contents** (pasting a large image many times leaves that much memory in the
+      history). That the number of history entries has no upper limit is the same as for the other
+      operations.
+    - When the current is displayed, the cursor is moved to the created row (it does not enter in-place
+      rename).
+  - The completion of a move is reported to the application that did the cut after the success of the
+    transfer job is confirmed. If reported right after submission, then even if it later fails or is
+    canceled, the other party would remain told "move complete".
+  - The actual transfer rides on the same job route as [Copy](#コピー) / [Move](#移動), so the progress
+    dialog, the overwrite confirmation and the handling of [Undo](#取り消し) are also the same.
 
-#### 選択フォルダーへ貼り付け
+#### Paste into Selected Folder
 
-- **動作**: Windows クリップボードのファイルを、ファイル一覧で選んでいる**サブフォルダーの中へ**
-  貼り付ける。そのフォルダーを開く必要がない。
-- **トリガー**: メニューバーの「編集 > 選択フォルダーへ貼り付け」、ファイル一覧のコンテキスト
-  メニュー（対象がフォルダー 1 件のときだけ項目が出る）、コマンドパレット。**既定のキー割当は
-  持たない**（`[keybindings]` に `paste-into-folder` として割り当てられる）。
-- **詳細**:
-  - [クリップボードから貼り付け](#クリップボードから貼り付け)との違いは**宛先だけ**である。
-    コピー / 移動の決まり方（`CFSTR_PREFERREDDROPEFFECT`）・3 経路の振り分け・上書き確認・
-    [取り消し](#取り消し)・移動の完了申告は、すべて同じ実装を通る。
-  - ファイル形式が無くテキスト / 画像だけのクリップボードでは、[スマートペースト](#クリップボードから貼り付け)
-    の経路になる。このときメニュー項目はカレントがローカルの物理フォルダーのときだけ有効で
-    （クラウド / 書庫 / 検索結果などでは淡色）、それでも宛先がローカルの物理フォルダーでなければ、
-    実行時に警告トースト「テキストや画像からのファイル作成はローカルフォルダーでのみ行えます」で返す。
-    作った行へのカーソル移動はしない。
-  - 対象は**ファイル一覧の選択がちょうど 1 件のフォルダー**のときだけである。マークが 1 件も
-    無ければカーソル行が対象になり（[削除](#削除)などと同じ規則）、`..` は対象にならない。
-    複数選択・ファイル選択のときはメニューに項目自体が出ない。
-  - **ツリーにフォーカスがあるときは実行できない**。そのときの利用者の対象はツリーのノードで
-    あり、一覧の選択で実行すると別の場所へ貼ることになるためである。キー割当から呼んだ場合は
-    警告トーストで返す。
-  - 宛先のファイルシステムは、カレントではなく**選んだ行から**解決する。したがって
-    [検索結果](#検索モード)のヒット行がフォルダーであれば、そこへ直接貼り付けられる（カレントの
-    `search://` は実体を持たないが、行が指すのは基底ファイルシステムの実体である）。ピン留め
-    一覧・タグ一覧の行も同様に、その行自身の場所へ貼り付ける。
-  - 宛先が[読み取り専用の場所](#読み取り専用の場所)のときは警告トーストで返す。行から宛先を
-    導けない場所（ごみ箱・`drives://` などのセクション見出し）では、「選び直せば通る」場合とは
-    **別の文言**で知らせる——フォルダーを選んでいるのに「フォルダーを選べ」と案内すると、
-    誤った理由の警告になるためである。
+- **Behavior**: Pastes the files on the Windows clipboard **into the subfolder** selected in the file
+  list. That folder does not need to be opened.
+- **Trigger**: "Edit > Paste into Selected Folder" in the menu bar, the context menu of the file list (the
+  item appears only when the target is a single folder), and the command palette. **It has no default key
+  assignment** (it can be assigned as `paste-into-folder` in `[keybindings]`).
+- **Details**:
+  - The difference from [Paste from Clipboard](#クリップボードから貼り付け) is **the destination only**.
+    How copy / move is decided (`CFSTR_PREFERREDDROPEFFECT`), the dispatch to the 3 routes, the overwrite
+    confirmation, [Undo](#取り消し) and the report of move completion all go through the same
+    implementation.
+  - For a clipboard with no file format and only text / an image, it becomes the route of [Smart
+    Paste](#クリップボードから貼り付け). In that case the menu item is enabled only when the current is a
+    local physical folder (grayed out in the cloud / archive / search results, etc.), and even so, if the
+    destination is not a local physical folder, it returns at execution with the warning toast "Files can
+    be created from text or images only in local folders". The cursor is not moved to the created row.
+  - The target is only when **the selection of the file list is exactly 1 folder.** If there is no mark at
+    all, the cursor row is the target (the same rule as [Delete](#削除) and others), and `..` is not a
+    target. With a multiple selection or a file selection, the menu does not even show the item.
+  - **It cannot be executed when the tree has focus.** The user's target at that time is a node of the
+    tree, and executing it with the selection of the list would paste into a different place. When called
+    from a key assignment, a warning toast is returned.
+  - The file system of the destination is resolved not from the current but **from the selected row.**
+    Therefore, if the hit row of a [search result](#検索モード) is a folder, it can be pasted into
+    directly (the `search://` current has no entity, but what the row points to is an entity of the base
+    file system). A row of the pinned list or the tag list is likewise pasted into the place of that row
+    itself.
+  - When the destination is a [read-only location](#読み取り専用の場所), a warning toast is returned. In a
+    place where the destination cannot be derived from the row (the Recycle Bin, a section heading such as
+    `drives://`), it is reported with a **different wording** from the case where "choosing again would
+    work" — guiding with "choose a folder" when a folder is selected would be a warning with a wrong
+    reason.
 
-#### クリップボード履歴から貼り付け
+#### Paste from Clipboard History
 
-- **動作**: NextFiler の「クリップボードにコピー / 切り取り」が記録した過去の世代を一覧で選び、
-  その世代をクリップボードへ載せ直してからカレントへ貼り付ける。
-- **トリガー**: メニューバーの「編集 > クリップボード履歴から貼り付け」、ファイル一覧の余白の
-  コンテキストメニュー、コマンドパレット。**既定のキー割当は持たない**（`[keybindings]` に
-  `clipboard-paste-history` として割り当てられる）。
-- **詳細**:
-  - 記録するのは NextFiler の[クリップボードにコピー](#クリップボードにコピー) /
-    [クリップボードに切り取り](#クリップボードに切り取り)だけである。他アプリのコピーは記録しない。
-  - 新しい順に `[file_operations] clipboard_history_size` 世代（既定 15・0 で記録しない・上限 100）を
-    保持する。同じ集合を載せ直すと先頭へ移り、種別（コピー / 切り取り）は最新の操作になる。
-  - 選ぶとその世代をクリップボードへ載せ直し、以降は[クリップボードから貼り付け](#クリップボードから貼り付け)
-    と同じ経路を通る。選んだ世代はクリップボードに残るので、Explorer にも貼り付けられる。
-  - 切り取りの世代は、NextFiler での貼り付けで移動が完了すると履歴から消える。Explorer など他アプリへ
-    貼って移動された世代は残り、選ぶと転送が「見つからない」で失敗する。
-  - 設定で世代数を減らすと、次にコピー / 切り取りしたときか、一覧を開いたときに古い世代から捨てる。
-  - 書き込めない場所（[読み取り専用の場所](#読み取り専用の場所)・検索結果など）では淡色で、
-    載せ直しもしない。
-  - 履歴はアプリ終了で消える（永続化しない）。履歴が空のときも淡色になる。
+- **Behavior**: Chooses from a list a past generation that NextFiler's "Copy / Cut to Clipboard" recorded,
+  puts that generation back on the clipboard, and then pastes it into the current.
+- **Trigger**: "Edit > Paste from Clipboard History" in the menu bar, the context menu of the blank area
+  of the file list, and the command palette. **It has no default key assignment** (it can be assigned as
+  `clipboard-paste-history` in `[keybindings]`).
+- **Details**:
+  - What is recorded is only NextFiler's [Copy to Clipboard](#クリップボードにコピー) / [Cut to
+    Clipboard](#クリップボードに切り取り). Copies of other applications are not recorded.
+  - It keeps `[file_operations] clipboard_history_size` generations from the newest (default 15; 0 means
+    do not record; upper limit 100). Putting the same set back on moves it to the head, and the kind (copy
+    / cut) becomes that of the latest operation.
+  - When one is chosen, that generation is put back on the clipboard, and from then on it goes through the
+    same route as [Paste from Clipboard](#クリップボードから貼り付け). The chosen generation remains on
+    the clipboard, so it can also be pasted into Explorer.
+  - A cut generation disappears from the history when the move is completed by a paste in NextFiler. A
+    generation that was pasted into another application such as Explorer and moved remains, and choosing
+    it makes the transfer fail with "not found".
+  - If the number of generations is reduced in the settings, the old generations are discarded the next
+    time a copy / cut is done or the list is opened.
+  - In a place where it cannot be written ([read-only location](#読み取り専用の場所), search results,
+    etc.) it is grayed out and does not put it back either.
+  - The history disappears when the app exits (it is not persisted). It is also grayed out when the
+    history is empty.
 
-#### フルパスのコピー
+#### Copy Full Path
 
-- **動作**: 選択項目のフルパスを、**文字列として**クリップボードへコピーする。
-- **トリガー**: コンテキストメニューの「パスのコピー」サブメニュー、メニューバーの「編集」、
-  コマンドパレット。**既定のキー割当は持たない**（かつては `V` だったが、[閲覧](#閲覧)へ譲った）。
-  `config.toml` の `[keybindings]` で `copy_path` を任意のキーへ割り当てられる。
-- **詳細**:
-  - ファイルの実体を載せる[クリップボードにコピー](#クリップボードにコピー)とは別で、載せるのは
-    テキスト（`CF_UNICODETEXT`）だけである。したがってローカル限定の制約は無い。
-  - 複数選択時は改行区切りで並べる。コピーした件数をトーストで知らせる。
-  - クラウド / アーカイブなど仮想パスの表現はファイルシステムごとに決まる（ブラウザーで開ける URL か、
-    アドレスバーへ貼り戻せる正規 URL か）。
-  - 接続型 FS は、SFTP / FTP / S3 が `sftp://user@host:port/…` のようなスキーム URL、WebDAV が
-    ブラウザーで開ける http(s) の URL になる。検索結果の行も同じ形（検索の基点から組む）。
-  - ツリーにフォーカスがある場合は、ツリーで選択中のノードが対象になる。
+- **Behavior**: Copies the full path of the selected items to the clipboard **as a string**.
+- **Trigger**: The "Copy Path" submenu of the context menu, the "Edit" menu of the menu bar, and the
+  command palette. **It has no default key assignment** (it used to be `V`, but yielded it to [Open in
+  Viewer](#閲覧)).
+  `copy_path` can be assigned to any key in `[keybindings]` of `config.toml`.
+- **Details**:
+  - It is separate from [Copy to Clipboard](#クリップボードにコピー), which puts the entity of the file,
+    and what it puts is text (`CF_UNICODETEXT`) only. Therefore there is no local-only restriction.
+  - With a multiple selection, they are lined up separated by line breaks. A toast reports the number
+    copied.
+  - The representation of a virtual path such as the cloud / an archive is decided per file system (a URL
+    openable in a browser, or a canonical URL that can be pasted back into the address bar).
+  - For a connection file system, SFTP / FTP / S3 become a scheme URL such as `sftp://user@host:port/…`,
+    and WebDAV becomes an http(s) URL openable in a browser. A row of search results has the same form
+    (built from the base of the search).
+  - When the tree has focus, the node selected in the tree is the target.
 
-#### 名前のコピー
+#### Copy Name
 
-- **動作**: 選択項目の名前（拡張子込み）だけを文字列としてクリップボードへコピーする。
-- **トリガー**: [フルパスのコピー](#フルパスのコピー)と同じ入口。**既定のキー割当は持たない**
-  （かつては `Shift+V`）。`[keybindings]` の `copy_name` で割り当てられる。
-- **詳細**: 複数選択時の扱いはフルパスのコピーと同じ（改行区切り・件数トースト）。
+- **Behavior**: Copies only the name (extension included) of the selected items to the clipboard as a
+  string.
+- **Trigger**: The same entry points as [Copy Full Path](#フルパスのコピー). **It has no default key
+  assignment** (it used to be `Shift+V`). It can be assigned with `copy_name` in `[keybindings]`.
+- **Details**: The handling of a multiple selection is the same as Copy Full Path (separated by line
+  breaks, a count toast).
 
-#### フォルダーパスのコピー
+#### Copy Folder Path
 
-- **動作**: 選択項目が属するフォルダーのパスを文字列としてクリップボードへコピーする。
-- **トリガー**: コンテキストメニューの「パスのコピー」サブメニュー、メニューバーの「編集」、
-  コマンドパレット。**既定のキー割当は持たない**（`[keybindings]` に `copy-parent-path`
-  として割り当てられる。#1530 以前はコマンド名のカタログ非掲載で割当もできなかった）。
-- **詳細**: 対象がすべてルート（親が無い）で 1 行も作れない場合は何もしない。
+- **Behavior**: Copies the path of the folder the selected items belong to, to the clipboard as a string.
+- **Trigger**: The "Copy Path" submenu of the context menu, the "Edit" menu of the menu bar, and the
+  command palette. **It has no default key assignment** (it can be assigned as `copy-parent-path` in
+  `[keybindings]`. Before #1530, the command name was not listed in the catalog and could not be
+  assigned).
+- **Details**: When all the targets are roots (with no parent) and not even 1 row can be made, nothing is
+  done.
 
-#### パス形式を指定したコピー
+#### Copy with a Specified Path Format
 
-- **動作**: [フルパスのコピー](#フルパスのコピー)と同じ対象・同じ並べ方で、**綴りだけを変えて**
-  クリップボードへコピーする。5 形式ある。
+- **Behavior**: With the same targets and the same arrangement as [Copy Full Path](#フルパスのコピー),
+  copies to the clipboard **changing only the spelling.** There are 5 formats.
 
-  | コマンド | 出力 |
+  | Command | Output |
   | --- | --- |
-  | `copy-path-quoted` | `"C:\dir\a.txt"`（二重引用符で囲む） |
+  | `copy-path-quoted` | `"C:\dir\a.txt"` (enclosed in double quotes) |
   | `copy-path-forward-slash` | `C:/dir/a.txt` |
-  | `copy-path-double-backslash` | `C:\\dir\\a.txt`（ソースコード / JSON への埋め込み用） |
+  | `copy-path-double-backslash` | `C:\\dir\\a.txt` (for embedding in source code / JSON) |
   | `copy-path-extended` | `\\?\C:\dir\a.txt` / `\\?\UNC\server\share\a.txt` |
-  | `copy-path-short` | `C:\PROGRA~1\a.txt`（8.3 短縮形式） |
+  | `copy-path-short` | `C:\PROGRA~1\a.txt` (8.3 short form) |
 
-- **トリガー**: コンテキストメニューの「パスのコピー」サブメニュー、コマンドパレット。
-  **メニューバーの「編集」には載せない**（形式違いで 5 項目増えると帯が縦に伸びるため）。
-  既定のキー割当は持たず、`[keybindings]` で上表のコマンド名へ割り当てられる。
-- **詳細**:
-  - **対象は選択項目のフルパスだけ**である。名前のコピー・フォルダーパスのコピーに形式違いは
-    無い（名前はパスではなく、フォルダーパスは形式を替える用途が薄いため）。
-  - **区切りの入れ替え・`\\?\`・8.3 はローカル / UNC のパスにしか適用しない。** クラウドの
-    Web URL やアーカイブの正規 URL は綴りを変えると貼り付け先で開けなくなるだけなので、
-    [フルパスのコピー](#フルパスのコピー)と同じ表現をそのまま出す。**行は落とさない**
-    ——混在選択で「その形式にできない項目だけ黙って消える」ほうが害が大きく、件数トーストも
-    選択と食い違ってしまうためである。引用符だけは例外で、空白を含む URL にも要るため
-    全ファイルシステムへ適用する。
-  - 引用符付きの形式は、名前に `"` を含む項目（ローカルでは作れないがクラウドでは作れる）でも
-    **エスケープしない**。Windows のコマンドライン引数のエスケープ規則はシェルごとに違い、
-    1 つに決めると別のシェルで壊れるためである。
-  - 8.3 形式は `GetShortPathNameW` で引く。**短縮名を引けなかった項目は元のパスのまま出し、
-    その件数をトーストで知らせる**。黙って別の形式を貼ると、利用者は 8.3 のつもりの文字列を
-    8.3 でしか通らない場所へ貼ることになる。なお 8.3 の生成が無効なボリュームでは
-    この API は失敗せず、短縮の要らない部分をそのまま返す（＝入力と同じ文字列になりうる）。
-  - **メニューの有効条件は[フルパスのコピー](#フルパスのコピー)と同じ**（対象があれば有効）で、
-    「ローカルの物理パスのときだけ」へは絞らない。絞る材料が無いためである——有効条件が見る
-    のはアクティブペインのカレントであって対象ではなく（ツリーにフォーカスがあるときは
-    別の場所を指す）、8.3 に至っては可否の判定自体がファイル I/O を伴い、到達不能な共有では
-    メニューを開くだけで UI スレッドが止まる。
+- **Trigger**: The "Copy Path" submenu of the context menu and the command palette. **It is not put in the
+  "Edit" menu of the menu bar** (because 5 more items for the format variants would stretch the band
+  vertically). It has no default key assignment, and can be assigned to the command names in the table
+  above in `[keybindings]`.
+- **Details**:
+  - **The target is only the full path of the selected items.** Copy Name and Copy Folder Path have no
+    format variants (a name is not a path, and there is little use for changing the format of a folder
+    path).
+  - **The replacement of the separator, `\\?\` and 8.3 apply only to local / UNC paths.** Changing the
+    spelling of a cloud Web URL or a canonical URL of an archive would only make it unopenable at the paste
+    destination, so the same representation as [Copy Full Path](#フルパスのコピー) is output as it is.
+    **Rows are not dropped** — in a mixed selection, "only the items that cannot be put in that format
+    silently disappear" does more harm, and the count toast would also disagree with the selection. The
+    quotes alone are an exception: they are also needed for a URL containing spaces, so they are applied to
+    every file system.
+  - A quoted format does **not escape** an item whose name contains `"` (it cannot be created locally but
+    can be in the cloud). The escaping rules for Windows command-line arguments differ by shell, and fixing
+    on one would break in another shell.
+  - The 8.3 form is looked up with `GetShortPathNameW`. **An item whose short name could not be looked up
+    is output as the original path, and the count is reported in a toast.** Silently pasting a different
+    format would have the user paste a string meant to be 8.3 into a place that accepts only 8.3. Note that
+    on a volume where 8.3 generation is disabled, this API does not fail and returns the parts that need no
+    shortening as they are (so it can become the same string as the input).
+  - **The enabling condition of the menu is the same as [Copy Full Path](#フルパスのコピー)** (enabled if
+    there is a target), and is not narrowed to "only for a local physical path." There is no ground to
+    narrow it — the enabling condition looks at the current of the active pane, not the target (when the
+    tree has focus it points elsewhere), and for 8.3 the very judgment of availability involves file I/O,
+    and on an unreachable share merely opening the menu would stall the UI thread.
 
-#### フォルダー構造のコピー
+#### Copy Folder Structure (Relative Paths)
 
-- **動作**: 配下の**フォルダーだけ**を、相対パスの複数行（CRLF 区切り・末尾改行なし）として
-  クリップボードへコピーする（#1365）。[一括作成](#一括作成)へ貼り付けて、フォルダー構成を
-  別の場所へ複製するためのもの。
-- **トリガー**: コンテキストメニューの「パスのコピー」サブメニュー、コマンドパレット
-  （`copy-dir-tree`）。既定のキー割当は持たない。
-- **対象と基準**:
-  - 一覧で**フォルダーを選んでいれば**それらが対象で、各行は選んだフォルダー名から始まる
-    （`Template`、`Template\sub`、`Template\sub\a` …）。選択中のファイルは無視する。
-  - 選択が無ければ（カーソルが `..` か空の一覧）、**カレントの配下全体**が対象で、カレント自身の
-    行は出さない。検索結果・ピン留め・タグなど配下を持たない一覧では対象なしになる。
-  - 選択がファイルだけなら対象なしとしてトーストで知らせる（カレント全体へは倒さない）。
-  - ツリーにフォーカスがあれば、選択ノードが対象で行はノード名から始まる。
-- **詳細**:
-  - 列挙はバックグラウンドのジョブで行い、深さ優先・名前の大文字小文字を無視した順に並べる。
-    ジャンクション / シンボリックリンクのフォルダーは行を出すが中へは降りない。
-  - 相対パスは辿った名前を `\` でつないで作る（FS を問わず `\`）。
-  - 読めなかったフォルダーがあれば、その数を添えた警告トーストにする（コピーした構造は不完全）。
+- **Behavior**: Copies **only the folders** underneath to the clipboard as multiple lines of relative
+  paths (CRLF-separated, no trailing line break) (#1365). It is for pasting into [Create Multiple
+  Files](#一括作成) to replicate the folder structure in another place.
+- **Trigger**: The "Copy Path" submenu of the context menu and the command palette (`copy-dir-tree`). It
+  has no default key assignment.
+- **Target and base**:
+  - If **folders are selected** in the list, they are the targets, and each row starts from the selected
+    folder name (`Template`, `Template\sub`, `Template\sub\a` …). Selected files are ignored.
+  - If there is no selection (the cursor is on `..` or the list is empty), **the whole underneath the
+    current** is the target, and the row of the current itself is not output. For a list that has nothing
+    underneath, such as search results, pinned and tags, there is no target.
+  - If the selection is files only, a toast reports no target (it does not fall back to the whole
+    current).
+  - If the tree has focus, the selected node is the target and the rows start from the node name.
+- **Details**:
+  - The enumeration is done by a background job, depth first, in the order that ignores the case of names.
+    A junction / symbolic link folder gets a row but is not descended into.
+  - A relative path is made by joining the names followed with `\` (`\` regardless of the file system).
+  - If there were folders that could not be read, it becomes a warning toast with that number added (the
+    copied structure is incomplete).
 
-#### 登録フォルダーへコピー / 移動
+#### Copy / Move to Bookmarked Folder
 
-- **動作**: 宛先を[登録フォルダー](registered_folders.md)から選んで、選択項目をコピー / 移動する。
-- **トリガー**: `Ctrl+K`（コピー）/ `Ctrl+M`（移動）、コマンドパレット。
-- **詳細**:
-  - 登録フォルダーの一覧ダイアログが「コピー」/「移動」ボタン付きで開き、そこで選んだパスが宛先になる。
-    2 ペイン表示である必要は無い。
-  - 登録フォルダーが 1 件も無いときは警告トーストを出して何もしない。
-  - 登録フォルダーとして検索結果・タグの一覧など、実体を持たない合成ビューは選べない
-    （選んでも実行できずエラーで返す, #2256）。
-  - 宛先がカレントと同じ場合は何もしない。以降は[コピー](#コピー) / [移動](#移動)と同じジョブ経路で、
-    進捗ダイアログ・上書き確認・[取り消し](#取り消し)も同様に働く。
-  - **リストビューにフォーカスがあるときのコマンド**である。ツリーにフォーカスがある状態の
-    `Ctrl+K` / `Ctrl+M` を押しても何もしない（`Ctrl`+英字は素の英字へフォールバックしないので、
-    `C` / `M` の通常のコピー / 移動にもならない。#2585 で `Shift+C` / `Shift+M` から移した）。
-    コマンドパレットから実行した場合も、パレットを畳むときにフォーカスが一覧へ戻ってから
-    コマンドが走るので、対象は常に一覧の選択になる。
-  - 対象と出所 FS は[コピー](#コピー) / [移動](#移動)と同じ規則で項目ごとに決まる。横断集約一覧
-    （`pinned://` / `tag://{id}`）の行は行ごとの実 FS で投入され、アクティブペインのカレント
-    （セクション疑似 FS）は使わない（#1545 / #2079）。
+- **Behavior**: Chooses the destination from the [bookmarks](registered_folders.md) and copies / moves the
+  selected items.
+- **Trigger**: `Ctrl+K` (copy) / `Ctrl+M` (move) and the command palette.
+- **Details**:
+  - The list dialog of bookmarked folders opens with "Copy" / "Move" buttons, and the path chosen there
+    becomes the destination. It does not need to be a 2-pane display.
+  - When there is not even 1 bookmarked folder, a warning toast is shown and nothing is done.
+  - A synthesized view without an entity, such as a search result or a tag list, cannot be chosen as a
+    bookmarked folder (even if chosen it cannot be executed and returns with an error, #2256).
+  - When the destination is the same as the current, nothing is done. From then on it is the same job
+    route as [Copy](#コピー) / [Move](#移動), and the progress dialog, the overwrite confirmation and
+    [Undo](#取り消し) also work the same.
+  - It is a **command for when the list view has focus.** Pressing `Ctrl+K` / `Ctrl+M` with the tree
+    having focus does nothing (`Ctrl`+letter does not fall back to the bare letter, so it does not become
+    the normal copy / move of `C` / `M` either; moved from `Shift+C` / `Shift+M` in #2585). Also when
+    executed from the command palette, the command runs after the focus returns to the list when the
+    palette is closed, so the target is always the selection of the list.
+  - The targets and the source file system are decided per item by the same rule as [Copy](#コピー) /
+    [Move](#移動). The rows of a cross-aggregated list (`pinned://` / `tag://{id}`) are submitted with
+    each row's real file system, and the current of the active pane (a section pseudo file system) is not
+    used (#1545 / #2079).
 
-#### フォルダーの同期
+#### Synchronize Folders
 
-- **動作**: アクティブペインのフォルダーを同期元、逆ペインを同期先として、差分をプレビューしてから
-  まとめて転送する。
-- **トリガー**: メニューバーの「編集 > フォルダーの同期…」、コマンドパレット。既定のキー割当は持たない。
-- **詳細**:
-  - **2 ペイン表示のときだけ**実行できる。シングルペインではトーストで知らせて何もしない。
-  - 同期元・同期先のどちらかが**実体のフォルダーでない一覧**のときは走査すら始めず、トーストで
-    知らせて何もしない（#2256 / #2289）。対象は、検索結果・タグ集約のような合成ビュー、
-    セクション見出し（ホーム・ピン留め・タグ・ドライブ・クラウド・WSL）、クラウドの合成ルート
-    （OneDrive / SharePoint のルート・SharePoint のサイト・各サービスのルート）、ごみ箱。
-    いずれも別の場所にある実体を並べた一覧で、そこに物を置けず、配下も同じ場所として列挙できない。
-    同期元にすると、コピーは必ず失敗するのにミラーの削除だけが同期先で成立してしまう。
-    その配下の実体（ドライブ `C:\`・WSL のディストリビューション・実クラウドフォルダー）は対象外で、
-    通常どおり同期できる。
-  - Shell 名前空間（PC・コントロールパネル・`shell:` の場所）がどちら側にあっても走査せず、
-    別文言のトーストで知らせる（#2297）。一覧が実フォルダーでも（`shell:SendTo` 等）Shell 経由の
-    一覧からは読み書きできず、同期元にするとコピーは必ず失敗するのにミラーの削除だけが成立する
-    ため。同期先にしても書き込めないのでコピーも削除も成立せず、実行できない計画を見せるだけになる。
-    ごみ箱は前項の一覧の扱い。
-  - 同期元と同期先が同じ場所、または入れ子になっている組み合わせは走査すら始めない。ミラーは
-    「同期先にしか無い」項目を削除するため、同期先が同期元の親だと同期元自身を消してしまうためである。
-  - 走査 → プレビュー → 実行の 3 段で進む。走査と実行はバックグラウンドジョブ（進捗・キャンセル付き）に
-    出すため、深いフォルダーでも UI が固まらない。
-  - プレビューダイアログで操作の一覧を確認してから実行する。モードは
-    **更新**（同期先に無いもの・同期元のほうが新しいものだけを送る。既定）と、**ミラー**（同期先を
-    同期元と同一にする。同期先のほうが新しくても上書きし、同期先にしか無い項目は削除する）の 2 種。
-  - 一覧には**走査で見つかった差分の全行**を走査順に並べ、行ごとに操作（→ コピー / → 上書き /
-    ← コピー / ← 上書き / 削除 / 何もしない）と理由（左のみ・右のみ・内容が違う・サイズが違う・
-    左が新しい・右が新しい）を出す（#1383）。更新モードで送らない行（右のほうが新しい・右にしか
-    無い）も「何もしない」として並ぶ。実行順は一覧の並びと独立で、常に削除 → コピーの順。
-  - **行ごとの上書き**（#1383）: 選択した行（複数可）に「→ 右へ」「← 左へ」「除外」「既定に戻す」を
-    当てられる。既定と違う操作になった行には `*` が付く。
-    - 「← 左へ」は同期先の版を同期元へコピーする（同期元に同名があれば上書き）。同期先にしか無い
-      行にも使え、ミラーでも削除せず同期元へ持ってくる。**同期元にしか無い行と種別違いの行には
-      使えない**（前者は同期元の削除を、後者は種別の置き換えを意味するため）。
-    - 「→ 右へ」は同期先にしか無い行では削除になる（更新モードでも、明示すれば消す）。
-    - 「除外」はその行に何もしない。
-    - 上書きは相対パスで覚えるので、モードを切り替えても、下の「内容も比較」で走査し直しても残る。
-    - サマリは右→左の件数を別に数える（同期元が書き換わることを読み取れるように）。
-  - **日付を無視**（#1383）: 新旧だけの差を差分として扱わず、サイズ（と内容比較を有効にしたときは
-    内容）だけで判定する。計画の段で効くので走査し直さない。
-  - **内容も比較**（#1383）: 同名・同サイズのファイルの組を中身まで比べる（フォルダー比較マークの
-    内容比較と同じ SHA-256 の段階比較）。走査の段で効くため、切り替えるとプレビューを閉じて走査し
-    直す。中身が一致した組は日付が違っても差分から外す（転送しない）。サイズ・日付が同じでも中身が
-    違えば「内容が違う」として転送の対象になる。更新モードでは同期先のほうが新しい組は守る
-    （日付を無視するときは守らない）。読めなかった組は「違う」とは扱わず日付で判定したまま残し、
-    件数をサマリに出す。
-  - 日付を無視・内容も比較の選択はモードと同じくセッション内で覚え（config へは保存しない）、
-    次回の走査・プレビューの初期値になる。
-  - 差分が 1 件も無い場合は、**内容まで比べた走査に限り**トーストで知らせてプレビューを開かない。
-    内容比較なしの走査で差分ゼロのときは空のプレビュー（実行ボタンは無効）を開く——日付・サイズが
-    同じで中身だけ違うファイルは内容比較なしでは差分に現れず、「内容も比較」はプレビューから
-    しか選べないため（#1383）。読めなかったフォルダー、内容を読めなかったファイル、または
-    同期対象から外したリンクがあるときも、件数を示すために空でもプレビューを開く。
-  - ジャンクション / シンボリックリンク（中身を透過的に読めない reparse point）は左右どちらの
-    側でも中へ降りず、同期対象から外して件数をサマリに出す（「リンク N 件は対象外」）。左の
-    実フォルダーと組になった右のジャンクションも同じで、降りない（#2732。降りるとミラーが
-    リンク先——同期先の外——のファイルを消したり書き込んだりする）。重複除去ファイルのように
-    中身を透過的に読めるものは実体として同期する。
-  - 名前照合の大文字小文字の区別は、両ペインのファイルシステムの能力から決める。
-  - **更新日時の新旧は許容誤差を超えた差だけで付ける**（`[file_operations]`
-    `timestamp_tolerance_secs`。既定 2 秒。#1485）。FAT/exFAT と書庫の中は日時を 2 秒きざみ
-    でしか持てず、クラウドとの往復でも秒未満が丸められるため、厳密比較にすると中身の同じ
-    ファイルが恒久的に「新しい」と出続ける。判定は[フォルダーの同期](#フォルダーの同期)と
-    同じ索引を通るので、同じ 2 つのフォルダーがマークと同期プレビューで食い違うことはない。
-  - ディレクトリ同士は**存在の有無だけ**を見る（サイズは常に 0、更新日時は直下エントリの増減で
-    動くだけで中身が新しいことを意味しない）。種別違い（一方がファイル・他方がディレクトリ）は
-    「逆ペインに無い」として扱う。
+- **Behavior**: Takes the folder of the active pane as the sync source and the opposite pane as the sync
+  destination, previews the differences, and then transfers them together.
+- **Trigger**: "Edit > Synchronize Folders..." in the menu bar and the command palette. It has no default
+  key assignment.
+- **Details**:
+  - It can be executed **only in 2-pane display.** In single-pane it reports with a toast and does
+    nothing.
+  - When either the sync source or the sync destination is **a list that is not an entity folder**, it
+    does not even start the scan, reports with a toast and does nothing (#2256 / #2289). The targets are a
+    synthesized view such as search results or a tag aggregation, a section heading (Home, Pinned, Tags,
+    Drives, Cloud, WSL), a synthetic cloud root (the root of OneDrive / SharePoint, a SharePoint site, the
+    root of each service), and the Recycle Bin. All of them are lists that line up entities located in
+    other places, where nothing can be placed and whose underneath cannot be enumerated as the same place.
+    If made the sync source, the copy would always fail while only the deletion of the mirror would take
+    effect at the sync destination. The entities underneath them (a drive `C:\`, a WSL distribution, a
+    real cloud folder) are out of scope for this and can be synchronized as usual.
+  - A Shell namespace (This PC, Control Panel, a `shell:` location) is not scanned on either side, and is
+    reported with a toast of different wording (#2297). Even if the list is a real folder (`shell:SendTo`,
+    etc.), it can be neither read nor written from a list via the Shell, and if made the sync source the
+    copy would always fail while only the deletion of the mirror would take effect. Even as the sync
+    destination, it cannot be written to, so neither copy nor delete would hold, and it would only show a
+    plan that cannot be executed. The Recycle Bin is handled as the lists in the previous item.
+  - A combination where the sync source and the sync destination are the same place, or nested, does not
+    even start the scan. This is because the mirror deletes items that exist "only at the sync
+    destination", and if the sync destination is the parent of the sync source, it would erase the sync
+    source itself.
+  - It proceeds in 3 stages: scan → preview → execute. The scan and the execution are submitted as
+    background jobs (with progress and cancel), so the UI does not freeze even with a deep folder.
+  - The operation list is checked in the preview dialog before executing. There are 2 modes: **Update**
+    (sends only what is not at the sync destination and what is newer at the sync source; the default) and
+    **Mirror** (makes the sync destination identical to the sync source. It overwrites even if the sync
+    destination is newer, and deletes items that exist only at the sync destination).
+  - The list lines up **all the rows of differences found by the scan** in scan order, and for each row
+    shows the action (→ Copy / → Overwrite / ← Copy / ← Overwrite / Delete / (nothing)) and the reason
+    (Left only / Right only / Content differs / Size differs / Left is newer / Right is newer) (#1383).
+    Rows not sent in Update mode (the right is newer, only on the right) also line up as "(nothing)". The
+    execution order is independent of the list order and is always delete → copy.
+  - **Per-row override** (#1383): "→ To right", "← To left", "Exclude" and "Default" can be applied to the
+    selected rows (multiple allowed). A row whose action became different from the default gets `*`.
+    - "← To left" copies the version of the sync destination to the sync source (if the sync source has
+      the same name, it is overwritten). It can also be used for a row that exists only at the sync
+      destination, and even in Mirror it brings it to the sync source without deleting it. **It cannot be
+      used for a row that exists only at the sync source or a row of a different kind** (the former would
+      mean deleting at the sync source, and the latter replacing the kind).
+    - "→ To right" becomes a delete for a row that exists only at the sync destination (even in Update
+      mode, it deletes if explicitly specified).
+    - "Exclude" does nothing to that row.
+    - Overrides are remembered by relative path, so they remain even if the mode is switched or the scan
+      is redone with "Compare content" below.
+    - The summary counts the right → left items separately (so that it can be read that the sync source
+      will be rewritten).
+  - **Ignore dates** (#1383): A difference of only newer/older is not treated as a difference, and the
+    judgment is made by the size alone (and by the contents when the content comparison is enabled). It
+    takes effect at the planning stage, so the scan is not redone.
+  - **Compare content** (#1383): Compares the contents of a pair of files of the same name and size (the
+    same SHA-256 staged comparison as the content comparison of the folder comparison mark). It takes
+    effect at the scan stage, so switching it closes the preview and redoes the scan. A pair whose
+    contents match is removed from the differences even if the dates differ (not transferred). Even if the
+    size and date are the same, if the contents differ it becomes a transfer target as "Content differs".
+    In Update mode, a pair whose sync destination is newer is protected (when ignoring dates it is not
+    protected). A pair that could not be read is not treated as "different" and remains judged by date,
+    and the count is shown in the summary.
+  - The choices of Ignore dates and Compare content are remembered within the session like the mode (not
+    saved to config) and become the initial values of the next scan and preview.
+  - When there is not even 1 difference, **only for a scan that compared down to the contents**, a toast
+    reports it and the preview is not opened. When there are zero differences in a scan without the content
+    comparison, an empty preview (the run button is disabled) is opened — a file with the same date and
+    size and only different contents does not appear as a difference without the content comparison, and
+    "Compare content" can be chosen only from the preview (#1383). Also when there is a folder that could
+    not be read, a file whose contents could not be read, or a link excluded from the sync targets, the
+    preview is opened even if empty, to show the count.
+  - A junction / symbolic link (a reparse point whose contents cannot be read transparently) is not
+    descended into on either the left or the right side, is excluded from the sync targets, and the count
+    is shown in the summary ("N link(s) skipped"). A right-side junction paired with a left real folder is
+    the same and is not descended into (#2732; if descended into, the mirror would delete or write files at
+    the link target — outside the sync destination). Something whose contents can be read transparently,
+    like a deduplicated file, is synchronized as an entity.
+  - Whether name matching is case-sensitive is decided from the capabilities of the file systems of both
+    panes.
+  - **Newer/older of the modified date-time is assigned only for a difference exceeding the tolerance**
+    (`[file_operations]` `timestamp_tolerance_secs`; default 2 seconds; #1485). FAT/exFAT and the inside of
+    an archive can hold date-times only in 2-second steps, and sub-seconds are also rounded in a round trip
+    with the cloud, so with a strict comparison a file with the same contents would keep showing as "newer"
+    permanently. The judgment goes through the same index as [Synchronize
+    Folders](#フォルダーの同期), so the same 2 folders never disagree between the mark and the sync
+    preview.
+  - Directories are compared by **existence only** (the size is always 0, and the modified date-time moves
+    merely with the increase or decrease of the direct entries and does not mean the contents are newer). A
+    difference of kind (one is a file, the other a directory) is treated as "not in the opposite pane".
 
-#### リンク作成
+#### Create Link
 
-- **動作**: 選択された項目を指すリンク（シンボリックリンク / ハードリンク / ジャンクション）を、
-  入力した宛先フォルダーへ**出所と同じ名前**で作成する（#1342）。
-- **トリガー**: メニューバーの「ファイル」、一覧のコンテキストメニュー（出所がローカルの実体のとき
-  だけ現れる）、コマンドパレット（`create-link` / `symlink` / `hardlink` / `junction` / `mklink`）。
-  既定のキー割当は持たない（`[keybindings]` で割り当てられる）。
-- **詳細**:
-  - **宛先入力ダイアログを常に出す**。初期値は反対ペインの現在フォルダー（1 ペインなら自分の
-    現在フォルダー）で、[コピー](#コピー)の宛先入力と同じ入力欄・履歴・登録フォルダー補完を持つ。
-    `[confirmations] ask_transfer_destination` には従わない——種類を選ぶ行があるため。
-  - ダイアログの「種類」は 2 択:
-    - **シンボリックリンク** — ファイルにもフォルダーにも作れる。Windows では作成に特権が要り、
-      開発者モードが無効で管理者でもなければ失敗する（理由はトーストで案内）。
-    - **ハードリンク / ジャンクション** — 対象がファイルならハードリンク、フォルダーなら
-      ジャンクション。どちらも特権不要。ハードリンクは出所と同じボリュームに限られる（別ボリューム
-      は理由をトーストで案内）。ジャンクションはネットワークパスを指せない。
-  - 「相対パスで作成」チェックはシンボリックリンクにだけ効く。宛先フォルダーから見た相対形
-    （`..\src\a.txt`）で保存するので、共通の親ごと移動・改名してもリンクが生きる。別ドライブ
-    など相対にできないときは絶対パスのまま作る。
-  - 宛先に同名の項目があるときは[上書き確認](#コピー)と同じダイアログを出す。「上書き」は既存が
-    ファイル・リンク・**空の**フォルダーのときだけ置き換え、中身のあるフォルダーは失敗させる
-    （木を消さない）。置き換えは**既存を一時名へ退避 → リンクを作成 → 退避を削除**の順で行い、
-    作成に失敗しても既存は元の名前へ戻る（先に消す順序だと、特権不足や別ボリュームで作成が
-    失敗したときに既存だけが消える）。元の名前へ戻せなかったとき（戻し先が作りかけのジャンクションの
-    器や他のプロセスの項目で埋まっている等）は既存を一時名（`{名前}.replaced`）のまま残し、その名前を
-    元の失敗に添えてモーダルで知らせる（#2359）。退避を消せず巻き戻しで作ったリンクも消せなかった
-    とき（作成はできるが削除できない ACL の下で、退避を他のプロセスが開いている等）は、リンクが
-    元の名前に残る。そこにあるのが作ったリンク自身だと確かめられたとき（作成直後に控えた種別・
-    作成日時と一致）だけ、このリンクは失敗した操作の実績として履歴に載り、取り消しで消せる——
-    取り消しが消すのはリンクだけで、既存は一時名のまま残る（#2362）。このときはエラーの文言にも、
-    元の名前に作ったリンクが残っていることとリンクを消せなかった理由を添え、取り消しで消せるときは
-    その旨も添える（#2365。同じ操作で先に別の名前の置き換えが成功していても、残ったリンクは置き換えたリンクとは
-    別に履歴へ載るので添える（#2380。同じ名前を先に上書きしていたときは、その名前ごと取り消さないので添えない）。やり直し（Redo）の失敗は履歴に載らないので添えない）。照会が失敗して
-    確かめられないときは、作成直後の控えがあれば載せ（文言は「残っている可能性」）、取り消しの時点で
-    控えと照合し直してから消す。控えも無ければ載せず、文言にも添えない（他のプロセスの項目を
-    取り消しで消さないため。#2369）。既存が**リンク先そのもの**（1 ペインで宛先を初期値のまま
-    にしたときの選択元）なら置き換えを断る——ハードリンクなら元を消して作成に失敗し、
-    シンボリックリンクなら元が自己参照になるため。「両方残す」は複製と同じ `foo~1.txt` の採番。
-    設定 `[file_operations] unattended` はコピーと同じく効く。
-  - 複数選択時は選択されたぶんだけ作成する。`..`（親ディレクトリ）とルート（ドライブ等）は
-    対象にしない。ツリーにフォーカスがあればそのノードが対象。
-  - 作成した操作は[取り消し](#取り消し)できる（生成したリンクをごみ箱へ送る。リンク先の実体には
-    触れない）。やり直しは記録した名前で同じ場所へ作り直す。**上書きして作ったリンクは取り消さない**
-    （既存を消しているため）。同じ操作で新規に作ったリンクと巻き戻しで残ったリンクだけを取り消し、
-    上書きした分は残して、その件数を取り消しのときにトーストで知らせる（黙って一部だけ戻さない。
-    #2380）。同名の出所を複数選んで同じ操作の中で作ったリンクを上書きしたときは、失ったのが
-    その操作自身のリンクだけなので上書きに数えず、今あるリンクを取り消す。やり直しも記録したリンクだけを作り直す。全件が上書きだった操作は取り消せない（履歴には
-    残る）。ハードリンクはごみ箱の中でも同じ実体を指し続けるので、
-    取り消してもファイルのリンク数は減らず、やり直すと 1 本増える（コピーの取り消しがごみ箱に
-    複製を残すのと同じ。ごみ箱を空にすれば消える。2026-09-14 の実機検証で実測）。
-  - **出所・宛先ともローカルの実体パスに限る**。クラウド／アーカイブ／疑似フォルダーの項目を
-    選んで実行した場合、および宛先にそれらを入力した場合は「ローカル限定」のトーストで返し、
-    何も作らない。
-- **実装**: 種別の分岐は `domain::link`（`LinkMode` → `LinkKind`）、FS の能力は
-  `WritableFileSystem::supports_link_creation` / `create_link`、ジョブは `CreateLinksJob`
-  （`file_op::CREATE_LINKS`）、Undo は `OperationRecord::Link`。
-- **関連**: [ショートカット作成](#ショートカット作成)は `.lnk`（シェルのショートカット）を
-  **カレント直下に自動一意名で**作る別コマンド。
-
----
-
-### ナビゲーション
-
-#### 実行とディレクトリ移動
-
-- **動作**: アクティブペインでカーソルのある 1 項目（ダブルクリックならその行）の種類に応じて
-  「開く」アクションを実行する。チェック済みの複数選択は対象にしない。
-- **トリガー**: `Enter` キー、マウスダブルクリック、コンテキストメニューの「開く」、コマンドパレット。
-- **詳細**:
-  - 項目が `..`（親ディレクトリ）の場合：1つ上の階層へ移動する（`BackSpace` と同等）。
-  - 項目がディレクトリの場合：そのディレクトリの中へ移動する。
-  - 項目がアーカイブ（ZIP等）の場合：アーカイブ内を仮想フォルダーとして開く。
-  - 項目がファイルの場合：関連付けられた既定のアプリケーションで実行する。
-  - **フォルダー行の行き先は入口に依らない。** 活性化（`Enter` / ダブルクリック）、
-    コンテキストメニューの「開く」／コマンドパレット、[ファイルの実行](#ファイルの実行)（`X`）は
-    同じ 1 か所（`listview_notify_handler::open_directory_listing_item`）へ合流する。
-    疑似ルートの合成リスティング（`onedrive-root://` / `sharepoint-root://` /
-    `sharepoint-site://` / `cloud://` / `pinned://`）の行は「現在地の子」ではなく各サービスの
-    実体を指すため、現在地との連結ではなく**行のロケーションそのもの**を開き、未ログインの
-    サービスルートならログイン確認を挟む。入口ごとに分岐を書くと、同じ行なのに `Enter` では
-    開けて「開く」ではエラーになる食い違いが出る（#1718 が踏んだ形。実測では
-    `このスキームには対応していません: onedrive-root://` のモーダルで止まっていた）。
-  - ドラッグ滞留の[スプリング遷移](../ui/listview.md)だけはこの合流点を通らない。合成リスティングでは
-    ログイン確認のモーダルがドラッグ中に出てしまうため、同じ判定を引いて**遷移しない**側に倒す。
-  - **行の上のダブルクリックに `[navigation.double_click]` の割り当てがある修飾キー（Ctrl/Shift/
-    Alt）が押されていれば、活性化の代わりにそのコマンドを実行する**（#1737）。対象は
-    ダブルクリックした行 1 件（その行がクリック前にチェック済みならチェック集合）。詳細は[listview.md のダブルクリックの行き先](../ui/listview.md#where-a-double-click-goes-1506)・
-    [configuration.md の 1.17](configuration.md#117-default-navigation-behavior-navigation)。
-
-#### 親ディレクトリへ移動
-
-- **動作**: 現在のディレクトリの親（1つ上の階層）へ移動する。
-- **トリガー**: `BackSpace`、コマンドバーの「上へ」ボタン、コマンドパレット、**一覧の余白の
-  ダブルクリック**（設定 `[navigation] blank_double_click_go_up`、既定オフ）、**左ペインの `←` /
-  右ペインの `→`**（設定 `[navigation] side_arrow_go_up`、既定オフ。詳細表示でグループ表示して
-  いないときだけ, #1482）。
-- **詳細**:
-  - ドライブのルート（`C:\` 等）の親は `drives://`（ドライブ一覧）で、「上へ」はそこへ移動する。
-    親の無い場所（UNC 共有のルート・クラウドや SFTP 等のルート・`drives://` / `cloud://` などの
-    セクション）では移動せず、その場所を読み直すだけになる。**一覧の `BackSpace` に限り**、設定
-    `[navigation] root_backspace_drives`（既定オフ, #1482）をオンにすると親の無い場所から
-    `drives://` へ移動する（`drives://` 自身・検索結果などの合成ビューは対象外）。
-    詳細は [configuration.md の 1.17](configuration.md#117-default-navigation-behavior-navigation)。
-  - **一覧の余白のダブルクリックは既定では何も起きない**（`[navigation]
-    blank_double_click_go_up`、#1506）。オンにすると詳細表示・グリッド表示で行に当たらない
-    ダブルクリックがこの「上へ」になる。余白の定義はクリックで選択が解除される範囲と同じで、
-    列ヘッダー帯・グループ見出し帯・ツリービューは対象外。詳細は
-    [configuration.md の 1.17](configuration.md#117-default-navigation-behavior-navigation)。
-  - **[即時フィルター](#即時フィルター)中の扱いは設定で選べる**（`[filter] clear_on_go_up`、既定オフ）。
-    オンにすると、絞り込みが掛かっているあいだの「上へ」は移動せず**まずフィルターを解除**し、
-    もう一度押して親フォルダーへ移動する。オフ（既定）ならフィルター中でも 1 回で移動する。
-    [保持フィルター](#フィルターの保持を切り替え)（#1347）はフォルダーを跨いで効くものなので、
-    保持語だけが掛かっているときはオンでも解除に充てず 1 回で移動する。
-    詳細は [configuration.md の 1.13](configuration.md#113-quick-filter-and-always-hidden-filter)。
-  - 2 段階になるのは、**絞り込みが実際に掛かっている状態で**「上へ」が呼ばれたときだけである。
-    一覧の `..` 行を Enter / ダブルクリックで開く操作（[実行とディレクトリ移動](#実行とディレクトリ移動)）と、
-    ドラッグ滞留のスプリング遷移はフィルター中でもそのまま移動する。`..` は絞り込みの照合語に
-    依らず常に表示されるので、この導線は設定をオンにしても残る。
-  - **コマンドパレットから実行する「上へ」は、設定に関わらず 1 回で移動する。** パレット
-    （`:`）は開いた時点で即時フィルターを解除する（[コマンドパレット](#コマンドパレット)の既定の
-    挙動で、一覧はその場で全件表示に戻る）ため、コマンドを選ぶ時点で隠れている行が無い。
-    ここで 1 回目を解除に充てると、画面が何も変わらないまま操作が 1 回空振りする。
-
-#### 履歴を戻る / 進む
-
-- **動作**: アクティブペインのナビゲーション履歴を 1 つ戻る / 進む。
-- **トリガー**: `Alt+←` / `Alt+→`、マウスのサイドボタン（戻る / 進む）、コマンドバーの
-  「戻る」「進む」ボタン、コマンドパレット。
-- **詳細**:
-  - 対象は常にアクティブペインで、ツリービューにフォーカスがあっても変わらない。履歴はタブごとに
-    独立している。
-  - 親フォルダーへの移動（`BackSpace`）とは別物である。戻る先は「1 つ上の階層」ではなく「直前に
-    開いていた場所」で、[ペインのパス同期](#ペインのパス同期)のような通常のナビゲーションもここに積まれる。
-  - メニューバーには載せない（[親ディレクトリへ移動](#親ディレクトリへ移動)と同じくキーボード /
-    マウス / コマンドバー / パレット専用）。戻り先・進み先が無いときは、コマンドバーのボタンが無効に
-    なり、コマンドパレットの候補にも出ない。
-  - 数段まとめて戻る / 進むには[履歴の一覧](#履歴の一覧)を使う。
-
-#### 履歴の一覧
-
-- **動作**: アクティブペインのナビゲーション履歴をポップアップに新しい順で並べ、選んだ地点へ直接移動する（Total Commander の `Alt+↓`（`cm_DirectoryHistory`）相当。Issue #1389）。
-- **トリガー**: `Alt+↓`、コマンドパレット（`history-list` / `history` / `dir-history`）。
-- **詳細**:
-  - 並べるのは[履歴を戻る / 進む](#履歴を戻る--進む)と同じスタック（タブごとに独立）で、**現在地はチェック印付きの無効項目**として出る。現在地より上が「進む」側、下が「戻る」側。**戻る側も進む側も同じ一覧に出る**ので、一度戻った後の進み先もここから選べる。
-  - 現在地以外の行には上から順に `1`〜`9` の数字キーが付く（進み先が無い通常の状態では `1` が直前の場所）。`↑` / `↓` / `Enter` / `Esc` と、先頭文字の打鍵による送りはほかのポップアップと同じ。
-  - 選んだ地点への移動は**履歴の位置を動かす**だけで、新しい場所として積まない（[履歴を戻る / 進む](#履歴を戻る--進む)と同じ `peek → 列挙成功 → 確定` の流れで、種別は `NavKind::Jump`）。したがって 2 つ前へ戻っても「進む」でその 2 件へ順に戻れる。アドレスバーの履歴ドロップダウン（入力履歴）にも登録しない。
-  - 現在地の前後それぞれ 30 件で打ち切る。打ち切った分は「他 N 件は表示していません」の無効項目で明示する。
-  - 履歴が現在地 1 件だけでも開く（無効の現在行だけが出る）。コマンドパレットの候補には、戻り先か進み先のどちらかがあるときだけ出る。
-  - ポップアップはアクティブペインの一覧の左上に出る（ユーザーコマンドのランチャー・タグのクイック付与と同じ位置。マウスカーソルの位置には出さない）。
-  - 対象は常にアクティブペインで、ツリービューにフォーカスがあっても変わらない。Omnibar に入力中は束縛表が効かないので、そこでの `Alt+↓` はコンボボックス既定のドロップダウンのまま。
-
-#### 場所へ移動
-
-- **動作**: 登録フォルダー・ピン留め・ドライブ・定番フォルダー・訪問履歴を Omnibar の 1 つの候補一覧にまとめ、絞り込んで選んだ場所へアクティブペインを移動する（File Pilot の GoTo 窓、Directory Opus の FAYT Folders mode に相当。Issue #1425）。
-- **トリガー**: コマンドパレット（`go-to-place` / `places` / `jump`）。**既定のキー割当は持たない**（#1379 の原則「空きがあっても配らない」。`[keybindings]` から割り当てられる）。カテゴリーは Navigation。
-- **詳細**:
-  - 器は Omnibar のコマンドパレットと同じ（`OmnibarMode::Go`）。文字入力で絞り込み、`↑` / `↓` で選択、`Enter` またはクリックで確定、`Esc` で解除する。打鍵の扱いは `Command` / `Tabs` と同じ `CommandInputKeyHandler` を共用する。
-  - 並びはグループ順「登録フォルダー → ピン留め → ドライブ → 定番フォルダー → 訪問履歴」。行は `接頭辞: 名前  —  表示パス`（日本語表示の接頭辞は 登録 / ピン / ドライブ / 定番 / 履歴）。
-  - 同じ場所（正規 URL）の行は先のグループだけを残し、落とした候補の名前とキーワードは残る行の検索語へ引き継ぐ（ホームをピン留めしても `home` で引ける）。ドライブ行は「そのドライブで最後に居た場所へ入る」（#1350、`navigate_to_drive`）別の動作なので、同じルートを指すパスの行と重ねても落とさない。最後に居た場所を表示パスとして併記する。
-  - 定番フォルダーは `BuiltinFolder::ALL`（home / desktop / documents / downloads / music / pictures / videos）。表示名は Explorer のローカライズ名で、英語名（`/downloads` と同じ綴り）でも引ける。登録フォルダーはエイリアス（#1461）でも引ける。
-  - 絞り込みは名前・表示パス・キーワードそれぞれへの `fuzzy_score` の最大値の降順で、安定ソート（同点はグループ順）。
-  - 行は開いたときに 1 度だけ組む。UI スレッドで応答待ちを起こす問い合わせ（ボリュームラベル、ピンのシェル表示名）はしない。
-  - 確定するとモードを畳んでから、アクティブペインをその場所へ移動する。ペインを移ると畳む（`ModeBinding::Pane`。`Command` / `Tabs` と同じ）。
-  - 開き方は既存の入口に揃える。ピン留めの行はホームのピン留め一覧と同じ（クラウドのサービスルートはログイン確認、ドライブのルートは #1350 の入場）。それ以外のパスの行は、Google Drive / Box で未ログインならアドレス欄の Enter と同じくログイン確認を挟む。
-  - 登録フォルダーの一覧（`Ctrl+B`、[registered_folders.md §3.2](registered_folders.md#32-bookmarks-dialog)）は管理 UI と転送先の選択を兼ねるので置き換えない。
-  - 対象は常にアクティブペイン基準で、ツリービューにフォーカスがあっても開ける。
-  - 範囲外: 自由入力のパス確定とサブフォルダー補完の統合（パス入力は[パス直接入力](#パス直接入力)と `Edit` モードが担う）、タブごとの戻る / 進むスタックを候補源にすること、ボリュームラベルの表示。詳細は [address_bar.md §13](../ui/address_bar.md#13-go-to-place-1425)。
-
-#### ごみ箱を開く
-
-- **動作**: アクティブペインでごみ箱（シェル名前空間）を開く。
-- **トリガー**: メニューバーの「ディレクトリ > ごみ箱を開く」、コマンドパレット。フォルダーツリーの
-  ごみ箱ノードからも同じ場所へ移動できる。
-- **詳細**:
-  - ツリーは非表示にできるため、ツリーのごみ箱ノードだけを導線にすると[復元](#復元)へ到達
-    できない状態が作れてしまう。ツリーの表示状態に依らない入口としてメニューとパレットに置く。
-  - 行き先はツリーのごみ箱ノードと同じシェルの解析名。ごみ箱の実体（`C:\$Recycle.Bin`）を
-    物理パスとして開いてもシェルの復元機能は使えないため、そちらへは移動しない。
-
-#### 仮想ごみ箱を開く
-
-- **動作**: 仮想ごみ箱の**復元画面**（#2714）を開く。退避フォルダー（exe の隣の `virtual-trash\`）の
-  各単位の `manifest.toml` を読んで一覧し、再起動後も退避した物を戻せる。
-- **トリガー**: メニューバーの「ディレクトリ > 仮想ごみ箱を開く」、コマンドパレット
-  （`open-virtual-trash`、別名 `vtrash` / `virtual-trash`）。既定のキー割当は持たない。
-- **詳細**:
-  - **列**: 削除日時 / 名前 / 元の場所 / 状態。
-  - **状態**（4 種）: 「戻せます」／「一部のみ削除」（出所の削除が途中で止まったフォルダー。戻せる）／
-    「元の場所が不明」（旧形式でローカルの絶対パスを補えない。戻せない）／
-    「記録を読めません」（`manifest.toml` が無い・読めない単位。戻せない、完全な削除は可）。
-  - **ボタン**: ［元に戻す］／［完全に削除］／［すべて空にする］／［フォルダーを開く］／［閉じる］。
-    ［元に戻す］は選んだ行がすべて戻せるときだけ押せ、元の場所へ戻す（衝突は確認する）。元の FS は
-    記録した場所からアクティブペインのナビゲーターで引き当て、接続が登録されていないなど引き当て
-    られない単位は戻さずに知らせる。［すべて空にする］の対象は画面を開いたときに見えていた
-    退避単位だけ。［完全に削除］と［すべて空にする］の確認は画面を閉じた後に出す。
-    ［フォルダーを開く］は退避フォルダーをアクティブペインで開く。
-  - ［フォルダーを開く］で退避フォルダーがまだ無いとき（一度も退避していない）は、**作らずに**情報トースト
-    「仮想ごみ箱はまだ使われていません。ごみ箱の無い保存先で削除すると、ここに退避されます。」
-    を出す。
-  - [ごみ箱を開く](#ごみ箱を開く)はシェルのごみ箱（`undelete` で戻せる別物）。
-
-#### ルートディレクトリへ移動
-
-- **動作**: 現在のドライブのルートディレクトリへ直接移動する。
-- **詳細**: 現時点はローカルの物理パスのみ対応している。SharePoint / OneDrive などの仮想パスへの対応は今後実装予定。
-
-#### 前後のドライブへ移動
-
-- **動作**: アクティブペインを、ドライブレター順で**隣にある有効ドライブのルート**へ移動する（あふw の `Ctrl+←` / `Ctrl+→` 相当）。ドライブバーを開かずにキーだけでドライブを渡り歩くための導線。
-- **トリガー**: `Ctrl+←`（前へ）/ `Ctrl+→`（次へ）、コマンドパレット（`prev-drive` / `next-drive`）。
-- **詳細**:
-  - 対象は**ドライブバーに並ぶのと同じ一覧**（`FileSystem::list_drives()` ＝装着済みのドライブレター）。切断されたネットワークドライブもレターが残っていれば含まれる——ここで到達性を問い合わせると未準備ドライブ 1 台で UI が数十秒止まるため、探査はしない。到達できないドライブへ移った場合は、ドライブバーからクリックしたときと同じナビゲーションエラーになる。
-  - **端は巡回する**。末尾のドライブで「次へ」を押すと先頭へ、先頭で「前へ」を押すと末尾へ回る。
-  - 起点は現在パスのドライブで、判定はドライブバーの選択表示と同じ規則。ホーム・クラウド・セクション見出しなど**ディスク配下でない場所からは、ドライブバーが選択しているドライブ**を起点として隣へ移る。そこへ移ってもドライブバーの選択は変わらない（`D:` を見た後にクラウドへ移ればハイライトは `D:` のまま）ため、**画面のハイライトと行き先が食い違わない**のはこの起点を採ったときだけになる。選択が取れないとき（起動直後・取り外し後の古い選択）だけ `C:`、それも無ければ先頭を起点にする。
-  - 行き先が現在パスと同じときだけ何もしない。ドライブが 1 台しか無い環境で `C:\Windows` から押すと `C:\` へ戻る（ドライブバーで現在のドライブを選び直したときと同じ意味論）。
-  - 移動するのは**アクティブペインだけ**で、フォーカスは動かない。検索結果を表示中に押した場合は検索を終了してから移る。
-  - `Ctrl+←` / `Ctrl+→` はリスト / ツリーの**完全一致でのみ**横取りする。同じ矢印でも修飾の組み合わせが違うもの（単押しの `←` / `→`・`Shift+←`・`Ctrl+Shift+←`）は**従来どおりコントロールの既定へ素通しする**ので、ツリーの折りたたみ・展開とグループ表示の畳む・展開は失われない。`Alt+←` / `Alt+→`（履歴の戻る / 進む）は同じ完全一致レーンの別の段。
-
-#### パス直接入力
-
-- **動作**: パス入力ダイアログを表示し、指定されたパスへ移動する。
-- **詳細**:
-  - 入力欄は `↑` で過去に訪れた場所（訪問履歴）、`↓` で登録フォルダーを順にたどれる（`Esc` で打ちかけの入力へ戻る）。実装は 1 本の `EDIT` 欄で、モードは `DialogMode`（`Normal` / `History` / `RegisteredFolder`）が持つ。コンボボックスではない。
-  - 相対パスを入力した場合は、現在のフォルダーからの相対パスとして解釈される。
-  - `/名前` `/$ボリュームラベル` `~` で始まる入力は、フォルダーエイリアスとして一致すればその絶対の場所へ展開してから移動する（#1461。一致しない `/foo` は従来どおり相対扱い。書式と解決順は [address_bar.md §12](../ui/address_bar.md#12-folder-aliases-1461)）。
-  - ただし**スキーム付き URL（`https://…`・`foo://…`・`home://` などの疑似ルート）は相対名として解釈しない** (Issue #1892)。疑似ルートはその場所として開き、開けない URL はアドレスバーの Enter・コマンドライン引数と**同じ**「この URL は開けません」/「このスキームには対応していません」で止まる。判定は `url_scheme()`（`://` の手前が 2 文字以上のスキーム名か。#1302 でアドレスバー・未対応スキーム判定と共有している唯一の規則）で行い、`Path::is_relative()` だけで決めない——Windows のそれは「ドライブレターでも UNC でもない」しか言っておらず URL と相対ファイル名を区別できないため、絶対 URL が現在のフォルダーの子の名前として `join` され、現在地のファイルシステムが返す「見つかりません」——打ち直しても直らないのに綴りの誤りに見えるエラー——になっていた。
-  - **前後の空白は落としてから解釈する** (Issue #1894)。URL を貼り付けると先頭へ空白が入ることがあり（チャット・メール・引用符付きの本文）、残したままだと上の `url_scheme()` が `" https"` の先頭を英字でないと読んで**スキーム付き URL を相対名として `join` する**——#1892 と同じ症状に戻る。弾く側だけでなく `home://` のような対応済みの疑似ルートも同じ穴に落ちる。末尾の空白はエラー文言にも載らなくなる。落とす対象はタブと全角空白も含む。引き換えに**先頭または末尾に空白を持つ名前**（` foo`）は相対名としては入力できないが、絶対パス（`C:\dir\ foo`）の空白は文字列の途中なので落ちず、そちらから到達できる。
-  - `C` や `C:` のみ入力した場合は `C:\` に正規化してから移動する。
-
-#### カーソル移動
-
-- **動作**: リスト内のカーソルを上下左右に移動する。
-- **詳細**: 矢印キーで1項目ずつ移動する。リストの先頭・末尾を超えた場合は折り返しを行わない。
-
-#### 先頭 / 末尾へ移動
-
-- **動作**: フォーカスのあるビュー（一覧またはツリー）のカーソルを先頭 / 末尾の項目へ移し、
-  見える位置までスクロールする（Issue #1390。TC / Explorer の `Home` / `End` 相当）。
-- **トリガー**: `Ctrl+Home`（`cursor-first` / `top`）、`Ctrl+End`（`cursor-last` / `bottom`）、
-  `Ctrl+Shift+Home`（`extend-to-first`）、`Ctrl+Shift+End`（`extend-to-last`）。コマンド
-  パレットからも実行できる。メニューバーには載せない。
-- **詳細**:
-  - `Home` / `End` / `Shift+Home` 単押しのマーク割当（すべてマーク / 解除・反転）は #1379 の
-    判断で残すため、ジャンプは `Ctrl` 併用に置く。`Ctrl+Home` / `Ctrl+End` は英字ではないので
-    修飾 + 英字の予約（インクリメンタルサーチ）には触れない。
-  - `Shift` 併用の 2 つはカーソルを動かしながら範囲選択し、通過区間のチェックも連動させる
-    （`Shift+↓` などと同じ規約。範囲外の既存マークは消さない。[一覧仕様 6 章](../ui/listview.md#range-selection-with-the-keyboard-1423)）。
-    無修飾の 2 つはマークに触れない。
-  - 束縛は `Scope::Any` で、対象はフォーカスのある側（`last_focused_pane`）で決める。ツリーでは
-    先頭 / 末尾のノードへ移り、通常の選択と同じくペインがそのノードへ移動する。ツリーは単独選択
-    なので `Shift` 併用でも範囲選択はしない。`List` だけに割り当てないのは、`Ctrl` 併用の横取り
-    レーンがスコープを見ずキー単位で握るため（ツリーの `Ctrl+End` が横取りされたまま無反応になる）。
-  - **コマンドパレットから実行したときは常に一覧が対象になる。** パレットはコマンドを走らせる前に
-    一覧へフォーカスを戻す（#2079 / #2087）ため、ツリーにフォーカスを置いたままパレットで
-    `cursor-last` を選んでも動くのは一覧。ツリーを動かすのはキー（または `[keybindings]` の割当）から。
-  - 移動はビューへの非同期メッセージ（`ILVM_NAV_EDGE`）で、実キー押下（`WM_KEYDOWN` の矢印・
-    `End`）と同じ行き先計算（グループ表示のグリッドを含む）と後処理（ツリーの選択通知・可視範囲の
-    通知によるアイコン解決）を通る。
-  - 単押しの `End` / `Shift+End` は従来どおりコントロール既定（末尾へ移動 / 末尾まで範囲選択）の
-    まま残る（空きキー扱い。[keyboard.md](keyboard.md)）。
-
-#### ペイン切り替え
-
-- **動作**: フォーカスをアドレスバー・コマンドバー・ツリービュー・各ペイン間で順に切り替える。
-- **詳細**:
-  - フォーカス移動の順序: アドレスバー → コマンドバー → フォルダーバー（表示中だけ。#1431） → ツリービュー → ペイン1 → ペイン2（2画面時）→ アドレスバー（以降ループ）。画面の並び（アドレスバー行 → コマンドバー → 左のツリー → 右のペイン群）どおりで、表示されていない要素は順序から抜ける。
-  - `Shift+Tab` は同じ並びを逆回りする。
-  - ツリービューが非表示の場合: アドレスバー → コマンドバー → ペイン1 → ペイン2 → アドレスバー（以降ループ）。
-  - アドレスバーへ立ち寄ると**パス編集モード**になり、現在パスが全選択された編集欄にフォーカスが移る（`focus-address-bar` コマンドと同じ動作で、そのまま打ち直せる）。既定のパンくず表示はマウス操作専用でキーボードからは操作できないため、立ち寄り先は編集モードとしている。次の立ち寄り先へ移った時点で編集は破棄され、パンくず表示に戻る。即時フィルターなどの入力モードが有効なままここへ来た場合は、そのモードが解除されてパス入力になる。
-  - コマンドバーへ入ると先頭の有効なボタンにフォーカス枠が出る。以降は `←` `→` でボタンを選び、`Space` / `Enter` で実行する（[toolbar.md § キーボード](../ui/toolbar.md#keyboard)）。もう一度 `Tab` を押すと巡回を続ける。
-  - ペインへ移るときの行き先はそのペインの**コンテンツビュー**で、`home://` を表示している間はホーム画面（隠れている一覧ではない）。
-  - どこにもフォーカスが無い状態の `Tab` / `Shift+Tab` はペイン1から始まる（帯からではない）。
-  - 例外として、アドレスバーが**即時フィルター / コマンドパレット / 検索 / マーク**の入力欄になっていて**その入力欄にフォーカスがある**間の `Tab` は巡回せず、直前のビュー（リストビューまたはツリービュー）にフォーカスを戻す。これらはビューから呼び出す一時的な入力モードで、絞り込んだ結果をそのままキー操作したいため。この例外は入力欄から押したときだけで、`Enter` で一覧へ戻ったあと（モードは残っている）の `Tab` は通常どおり巡回する。即時フィルター / 検索 / マークは始めた一覧に結びついているので、巡回で反対側のペインへ移ってもモードは残る（[即時フィルター](#即時フィルター)）。
-
-#### 反対側のペインへフォーカス
-
-- **動作**: フォーカスを**もう一方のペイン**のコンテンツビューへ一発で移す（#1404。だいなの「反対側ウィンドウへ移動」相当）。表示パスは動かさない——[ペインのパス同期](#ペインのパス同期)・[ペインの交換](#ペインの交換)が中身を動かしてフォーカスを留めるのと対になる、**フォーカスだけ**を動かすコマンド。
-- **トリガー**: `F6`、コマンドパレット（`focus-other-pane` / `switch-pane` / `other-pane-focus`）。メニューバーには載せない（同期・交換と同じくキーボード / パレット専用）。
-- **詳細**:
-  - 「もう一方」は**アクティブペイン**を基準に決める。ツリーやアドレスバーにフォーカスがあるときも、アクティブでない側のペインへ移る。
-  - 行き先は[ペイン切り替え](#ペイン切り替え)の `Tab` が着くのと同じコンテンツビュー（`home://` を表示している間はホーム画面）で、アクティブペインの切替とアドレスバー / ツリーへの通知も `Tab` と同じ経路を通る（実装は `LayoutController::focus_pane` の 1 か所を `Tab` 巡回と共有する）。
-  - `Tab` 巡回との違いは**帯・ツリー・プレビューを経由しない**こと。ペインの中にいる限り `Tab` / `Shift+Tab` でも 1 打で行けるが、どちら側にいるか・プレビューが開いているかを考えずに同じキーで往復でき、アドレスバーの編集中やプレビュー本文からも 1 打で反対側のペインへ移れる（基準はアクティブペインなので、着くのは「今いた場所」ではなく**アクティブでない側**）。
-  - `F6` は[フォーカス非依存コマンド](keyboard.md)の許可リストに載せてあるので、アドレスバーがパス編集モードのとき・プレビュー本文や検索欄にフォーカスがあるときも効く。アドレスバーの編集は `Tab` で離れたときと同じく破棄され、パンくず表示へ戻る。左右の絶対指定も同じ許可リストに載せてあるので、ファンクションキーへ割り当てればアドレスバー・プレビューから効く（文字キーへ割り当てた場合は入力欄では効かない。送りと同じ扱い）。
-  - コマンドパレット / タブ一覧の**入力モード中に押すと、そのモードを解除してから**移る（候補のドロップダウンを帯に残したままアクティブペインだけ移さない）。即時フィルター / 検索 / マークは**解除しない**（#2216）——これらは始めた一覧に結びついていて、反対側へ移ったあとの `Esc` も始めた側を解除するので、絞り込んだ一覧を見ながら反対側を操作できる。`F6` は入力欄にフォーカスがある間でも届き、そのときは入力欄のフォーカスが反対側の一覧へ移るだけで照合語は残る。
-  - **シングルペイン表示では移る先が無いため、トーストで通知して何もしない**（同期・交換と同じ）。[もう一方のペインで開く](#もう一方のペインで開く)が単一ペインから 2 ペインを作るのは、右クリックという明示的な意図があった場面のため。フォーカスキーの誤打でレイアウトが変わるのは避ける。2 ペインにしたいときは `2`（[デュアルペイン表示](#デュアルペイン表示)）を使う。
-  - **左右の絶対指定**として `focus-left-pane`（`left-pane`。左ペインへ）・`focus-right-pane`（`right-pane`。右ペインへ）も持つ。どちらも**既定のキー割当は持たない**——相対の `F6` があれば十分に届き、派生形に空きを配らない（#1379 の原則 1）。`focus-left-pane` はシングルペイン表示でも効く（左ペインは常に在るので、ツリーやアドレスバーから一覧へ戻すキーとして `[keybindings]` に割り当てられる）。`focus-right-pane` はシングルペイン表示ではトーストで何もしない。
-  - `F6` を選んだ理由: Windows 共通の「ウィンドウ内のペイン間を移動する」キー（Explorer / Office）であること、`Tab` は修飾に依らず予約なので Issue の `Ctrl+Tab` 案は使えないこと、2 ペイン作業でのフォーカス切替はパス同期（`O`）より頻度が高いので #1379 の原則 1（頻度で配る）に適うこと。ファンクション段からの割当は `Shift+F4`（#1494）に続く 2 例目。
-
-#### アプリ終了
-
-- **動作**: 終了確認ダイアログを表示し、確認後にアプリケーションを終了する。
-- **詳細**:
-  - 「はい」を選択するとアプリケーションが終了する。
-  - 「いいえ」を選択すると終了をキャンセルする。
-  - **「開いているもの・進行中のものを閉じる」が終了確認より優先される。** Omnibar の各モード（パス編集 / 即時フィルター / 検索 / コマンドパレット / マーク / タブ一覧）、[インクリメンタルサーチ](incremental_search.md)（#2276）、内部 D&D（#587）、矩形選択（#838）のいずれかが進行中の `Escape` はそれを解除するだけで、終了確認は出ない。そのどれでもなく
-    アクティブなタブに[保持フィルター](#フィルターの保持を切り替え)（#1347）が掛かっているときは、
-    `Escape` はまず保持を解除する（終了確認は出ない。もう一度押すと終了確認）。ドラッグ系の判定はキーフィルター（`keyboard::navigation`）がプロセスグローバル（`is_drag_in_progress` / `is_rubber_band_in_progress`）を見て行う。**フィルターはビューの `WM_KEYDOWN` より前に走る**ため、ビュー側だけで `Escape` を処理しても終了確認は止まらない。
-  - 複数ウィンドウを開いているときは、`Escape` の終了確認は**そのウィンドウだけ**を閉じる。全ウィンドウを閉じるのはメニューの「終了」（`exit`）。
-  - トレイ格納（[設定・構成 1.32](configuration.md#132-resident-operation-resident)）が有効なときは、`Escape` の確認で「はい」を選んでもそのウィンドウは**閉じずにトレイへ格納**される（×・`Alt+F4`・最小化と同じ合流点）。プロセスを終えるのは「終了」（`exit`）かトレイメニューの「終了」。
+- **Behavior**: Creates a link (symbolic link / hard link / junction) pointing to the selected item in the
+  destination folder entered, **with the same name as the source** (#1342).
+- **Trigger**: The "File" menu of the menu bar, the context menu of the list (it appears only when the
+  source is a local entity), and the command palette (`create-link` / `symlink` / `hardlink` / `junction`
+  / `mklink`). It has no default key assignment (it can be assigned in `[keybindings]`).
+- **Details**:
+  - **The destination input dialog is always shown.** The initial value is the current folder of the
+    opposite pane (the own current folder for 1 pane), and it has the same input field, history and
+    bookmarked-folder completion as the destination input of [Copy](#コピー). It does not follow
+    `[confirmations] ask_transfer_destination` — because there is a row to choose the type.
+  - The "Type" of the dialog has 2 choices:
+    - **Symbolic link** — Can be created for both files and folders. On Windows, creation requires a
+      privilege, and fails unless Developer Mode is enabled or the user is an administrator (the reason is
+      explained in a toast).
+    - **Hard link / Junction** — A hard link if the target is a file, a junction if a folder. Neither
+      needs a privilege. A hard link is limited to the same volume as the source (a different volume is
+      explained in a toast with the reason). A junction cannot point to a network path.
+  - The "Store the target as a relative path" check works only for symbolic links. It is saved in the form
+    relative to the destination folder (`..\src\a.txt`), so the link stays alive even if the common parent
+    is moved or renamed as a whole. When it cannot be made relative, such as across different drives, it is
+    made with the absolute path as it is.
+  - When an item of the same name exists at the destination, the same dialog as the [overwrite
+    confirmation](#コピー) is shown. "Overwrite" replaces only when the existing one is a file, a link or
+    an **empty** folder, and makes a folder with contents fail (a tree is not erased). The replacement is
+    done in the order **move the existing one aside to a temporary name → create the link → delete the
+    aside**, and even if the creation fails, the existing one returns to its original name (with the order
+    of deleting first, when the creation fails due to insufficient privilege or a different volume, only
+    the existing one would be gone). When it could not be returned to the original name (the place to
+    return to is occupied by the shell of a half-made junction or an item of another process, etc.), the
+    existing one is left under the temporary name (`{name}.replaced`), and that name is added to the
+    original failure and reported in a modal (#2359). When the aside could not be deleted and the link
+    made was also unable to be deleted in the rollback (under an ACL that allows creating but not
+    deleting, the aside being open in another process, etc.), the link remains under the original name. Only
+    when it can be confirmed that what is there is the link made itself (matches the kind and created
+    date-time noted right after creation), this link is put on the history as the result of the failed
+    operation and can be deleted by Undo — Undo deletes only the link, and the existing one remains under
+    the temporary name (#2362). In this case the error wording also adds that the link made remains under
+    the original name and the reason the link could not be deleted, and when it can be deleted by Undo,
+    that fact too (#2365. Even if the replacement of another name had succeeded earlier in the same
+    operation, the remaining link is put on the history separately from the replaced link, so it is added
+    (#2380. When the same name had been overwritten earlier, that name is not undone as a whole, so it is
+    not added). A failure of Redo is not put on the history, so it is not added). When the inquiry fails and
+    cannot be confirmed, it is put on the history if there is a note right after creation (the wording is
+    "may remain"), and it is checked against the note again at the time of Undo before deleting. If there
+    is no note either, it is not put on the history, and not added to the wording either (so that Undo does
+    not delete an item of another process; #2369). If the existing one is **the link target itself** (the
+    selection source when the destination was left at the initial value with 1 pane), the replacement is
+    refused — for a hard link it would delete the original and the creation would fail, and for a symbolic
+    link the original would become self-referential. "Keep both" numbers as `foo~1.txt`, the same as
+    Duplicate. The setting `[file_operations] unattended` works the same as for Copy.
+  - With a multiple selection, as many as selected are created. `..` (the parent directory) and a root (a
+    drive, etc.) are not targets. If the tree has focus, that node is the target.
+  - The operation that created them can be [undone](#取り消し) (the generated link is sent to the Recycle
+    Bin. The entity of the link target is not touched). Redo recreates it in the same place with the
+    recorded name. **A link made by overwriting is not undone** (because the existing one was erased). Only
+    links newly made in the same operation and links left by the rollback are undone, what was overwritten
+    is left, and its count is reported in a toast at the time of Undo (a part is not silently left
+    unrestored; #2380). When a link made in the same operation was overwritten by choosing sources of the
+    same name multiple times, what was lost was only that operation's own link, so it is not counted as an
+    overwrite, and the link that exists now is undone. Redo also recreates only the recorded links. An
+    operation in which all were overwrites cannot be undone (it remains in the history). A hard link
+    continues to point to the same entity even inside the Recycle Bin, so undoing does not reduce the
+    link count of the file, and redoing increases it by 1 (the same as the Undo of a copy leaving a
+    duplicate in the Recycle Bin; it disappears if the Recycle Bin is emptied. Measured in the real-machine
+    verification of 2026-09-14).
+  - **Both the source and the destination are limited to local real paths.** If executed with an item of
+    the cloud / an archive / a pseudo folder selected, or if one of them is entered as the destination, it
+    returns with the toast "Links can only be created between local folders" and creates nothing.
+- **Implementation**: The branch by kind is in `domain::link` (`LinkMode` → `LinkKind`), the capability of
+  the file system is `WritableFileSystem::supports_link_creation` / `create_link`, the job is
+  `CreateLinksJob` (`file_op::CREATE_LINKS`), and Undo is `OperationRecord::Link`.
+- **Related**: [Create Shortcut](#ショートカット作成) is a separate command that creates a `.lnk` (a shell
+  shortcut) **directly under the current with an automatic unique name**.
 
 ---
 
-### 選択
+### Navigation
 
-#### 選択/解除
+#### Execute and Go to Directory
 
-- **動作**: カーソル位置にある項目の選択状態を反転させる。
-- **詳細**: キー入力後、カーソルは自動的に次の項目へ移動する（連続選択が容易になる）。
+- **Behavior**: Executes the "open" action according to the kind of the 1 item with the cursor in the
+  active pane (the row of a double click, if double-clicked). A checked multiple selection is not a
+  target.
+- **Trigger**: The `Enter` key, a mouse double click, "Open" in the context menu, and the command palette.
+- **Details**:
+  - If the item is `..` (the parent directory): moves up one level (equivalent to `BackSpace`).
+  - If the item is a directory: moves into that directory.
+  - If the item is an archive (ZIP, etc.): opens the inside of the archive as a virtual folder.
+  - If the item is a file: executes it with the associated default application.
+  - **Where a folder row leads does not depend on the entry point.** Activation (`Enter` / double click),
+    "Open" in the context menu / the command palette, and [Execute](#ファイルの実行) (`X`) merge into the
+    same single place (`listview_notify_handler::open_directory_listing_item`). The rows of the synthetic
+    listings of the pseudo roots (`onedrive-root://` / `sharepoint-root://` / `sharepoint-site://` /
+    `cloud://` / `pinned://`) point not to "a child of the current location" but to the entity of each
+    service, so it opens **the location of the row itself** instead of joining it to the current location,
+    and if it is a service root that is not signed in, a sign-in confirmation is inserted. If a branch were
+    written for each entry point, a mismatch would arise where the same row can be opened with `Enter` but
+    gives an error with "Open" (the form #1718 stepped on; in the measurement, it stopped at the modal
+    `This scheme is not supported: onedrive-root://`).
+  - Only the [spring transition](../ui/listview.md) of a drag dwell does not pass through this merge
+    point. With a synthetic listing, the sign-in confirmation modal would appear during the drag, so the
+    same judgment is looked up and it leans to the side of **not transitioning**.
+  - **If a modifier key (Ctrl/Shift/Alt) that has an assignment in `[navigation.double_click]` is held
+    during a double click on a row, that command is executed instead of the activation** (#1737). The
+    target is the 1 row that was double-clicked (the check set, if that row was checked before the click).
+    For details, see [Where a double click goes in
+    listview.md](../ui/listview.md#where-a-double-click-goes-1506) and [1.17 of
+    configuration.md](configuration.md#117-default-navigation-behavior-navigation).
 
-#### 全選択/解除
+#### Go to Parent Directory
 
-- **動作**: 現在のリストに表示されている全項目の選択・解除を一括で行う。
-- **詳細**: 1つでも選択されている項目がある場合は全解除、1つも選択されていない場合は全選択となる。
+- **Behavior**: Moves to the parent of the current directory (one level up).
+- **Trigger**: `BackSpace`, the "Up" button of the command bar, the command palette, a **double click on
+  the blank area of the list** (setting `[navigation] blank_double_click_go_up`, off by default), and `←`
+  **of the left pane / `→` of the right pane** (setting `[navigation] side_arrow_go_up`, off by default;
+  only in details view without group display, #1482).
+- **Details**:
+  - The parent of a drive root (`C:\`, etc.) is `drives://` (the drive list), and "Up" moves there. In a
+    place with no parent (the root of a UNC share, the root of the cloud or SFTP, etc., a section such as
+    `drives://` / `cloud://`), it does not move and only re-reads that place. **Only for `BackSpace` of the
+    list**, if the setting `[navigation] root_backspace_drives` (off by default, #1482) is turned on, it
+    moves from a place with no parent to `drives://` (`drives://` itself and a synthesized view such as
+    search results are out of scope). For details, see [configuration.md
+    1.17](configuration.md#117-default-navigation-behavior-navigation).
+  - **A double click on the blank area of the list does nothing by default** (`[navigation]
+    blank_double_click_go_up`, #1506). When turned on, a double click that does not hit a row in details /
+    grid display becomes this "Up". The definition of the blank area is the same as the range where a click
+    clears the selection, and the column header band, the group heading band and the tree view are out of
+    scope. For details, see [configuration.md
+    1.17](configuration.md#117-default-navigation-behavior-navigation).
+  - **The handling during the [instant filter](#即時フィルター) can be chosen in the settings** (`[filter]
+    clear_on_go_up`, off by default). When turned on, "Up" while narrowing is applied does not move but
+    **first clears the filter**, and pressing again moves to the parent folder. When off (default), it
+    moves with one press even during the filter. A [held filter](#フィルターの保持を切り替え) (#1347)
+    works across folders, so when only the held word is applied, it is not used for clearing even when on,
+    and moves with one press. For details, see [configuration.md
+    1.13](configuration.md#113-quick-filter-and-always-hidden-filter).
+  - It becomes 2 stages only when "Up" is called **while narrowing is actually applied.** Opening the `..`
+    row of the list with Enter / double click ([Execute and Go to
+    Directory](#実行とディレクトリ移動)), and the spring transition of a drag dwell, move as they are even
+    during the filter. `..` is always displayed regardless of the matching word of the narrowing, so this
+    route remains even if the setting is turned on.
+  - **"Up" executed from the command palette moves with one press regardless of the setting.** The palette
+    (`:`) clears the instant filter at the time it is opened (the default behavior of the [command
+    palette](#コマンドパレット); the list returns to showing all items on the spot), so at the time the
+    command is chosen there are no hidden rows. Using the first press for clearing here would waste one
+    operation with nothing changing on the screen.
 
-#### すべて選択
+#### Back / Forward in History
 
-- **動作**: 現在のリストに表示されている全項目を選択する。
-- **トリガー**: `Ctrl+A`（#2587。一覧専用で、ツリーでは何も起きない）、メニューバーの「編集 > すべて選択」、コマンドバーの「…」、コマンドパレット。
-- **詳細**: [全選択/解除](#全選択解除)（`Home`）と違い**トグルしない**。既に全選択の状態で実行しても
-  解除されない。
+- **Behavior**: Goes back / forward one step in the navigation history of the active pane.
+- **Trigger**: `Alt+←` / `Alt+→`, the mouse side buttons (back / forward), the "Back" and "Forward"
+  buttons of the command bar, and the command palette.
+- **Details**:
+  - The target is always the active pane, and does not change even if the tree view has focus. The history
+    is independent for each tab.
+  - It is a different thing from moving to the parent folder (`BackSpace`). The place to go back to is not
+    "one level up" but "the place that was open just before", and normal navigation such as [Sync Panes by
+    Path](#ペインのパス同期) is also stacked here.
+  - It is not put in the menu bar (keyboard / mouse / command bar / palette only, the same as [Go to
+    Parent Directory](#親ディレクトリへ移動)). When there is no place to go back or forward to, the button
+    of the command bar is disabled, and it does not appear in the candidates of the command palette either.
+  - To go back / forward several steps at once, use the [History List](#履歴の一覧).
 
-#### パターンでマーク
+#### History List
 
-- **動作**: パターンに該当する項目をまとめてマークする。
-- **トリガー**: `G`、メニューバーの「編集 > パターンでマーク…」、コマンドパレット。
-- **詳細**:
-  - アドレスバー行の入力欄（Omnibar）がマークモードで開き、パターンを入力して `Enter` で確定する。
-    入力欄には直前に使ったパターンが復元され、全選択された状態で入る。
-  - 入力の書式は `[スイッチ] パターン`（#1487）。スイッチを 1 つも書かなければ、既定は
-    「全種別・該当行を必ずマーク・[即時フィルター](#即時フィルター)と同じ照合規則」で、
-    #1487 以前とまったく同じ挙動になる。
-  - 既定のパターンの書式は[即時フィルター](#即時フィルター)のファイルマスクと同じ
-    （`*` `?` `[...]`、`;` 区切りの複数マスク）。
-  - 空入力で確定した場合は何も適用せずモードを解除する（記憶している直前パターンも変えない）。
-  - `Escape` でパンくず表示へ戻る。
-  - リストビューにフォーカスがあるときのコマンドで、ツリーでは何も起きない。
-  - 確定で当たるのは**モードを始めた一覧**（#2216。パターンを打っている途中で反対側のペインを
-    クリックしていても、始めた側にマークが付く）。モードが畳まれる条件・反対側で `G` を押した
-    ときの付け替えは[即時フィルター](#即時フィルター)と同じ。
+- **Behavior**: Lines up the navigation history of the active pane in a popup, newest first, and moves
+  directly to the chosen point (equivalent to `Alt+↓` (`cm_DirectoryHistory`) of Total Commander. Issue
+  #1389).
+- **Trigger**: `Alt+↓` and the command palette (`history-list` / `history` / `dir-history`).
+- **Details**:
+  - What is lined up is the same stack as [Back / Forward in History](#履歴を戻る--進む) (independent for
+    each tab), and **the current location appears as a disabled item with a check mark.** Above the
+    current location is the "forward" side, below it the "back" side. **Both the back side and the forward
+    side appear in the same list**, so the forward destinations after having gone back once can also be
+    chosen from here.
+  - Rows other than the current location are given the digit keys `1` to `9` from the top (in the normal
+    state with no forward destination, `1` is the place just before). `↑` / `↓` / `Enter` / `Esc`, and
+    advancing by typing the first character, are the same as the other popups.
+  - Moving to the chosen point only **moves the position of the history** and does not stack it as a new
+    place (the same flow of `peek → enumeration success → commit` as [Back / Forward in
+    History](#履歴を戻る--進む), with the kind `NavKind::Jump`). Therefore, even after going back 2, "Forward"
+    can return to those 2 in order. It is also not registered in the history dropdown of the address bar
+    (the input history).
+  - It is cut off at 30 entries each before and after the current location. The cut-off part is shown
+    explicitly with a disabled item "{count} more not shown".
+  - It opens even if the history is only the 1 current location (only the disabled current row appears). It
+    appears in the candidates of the command palette only when either a back or a forward destination
+    exists.
+  - The popup appears at the upper left of the list of the active pane (the same position as the user
+    command launcher and the quick tag assignment; it is not shown at the mouse cursor position).
+  - The target is always the active pane, and does not change even if the tree view has focus. While typing
+    in the Omnibar, the binding table has no effect, so `Alt+↓` there stays as the combo box's default
+    dropdown.
 
-**スイッチ**（#1487。先頭にだけ書ける。大文字小文字は区別しない）
+#### Go to Place
 
-| スイッチ | 意味 |
+- **Behavior**: Gathers bookmarks, pinned folders, drives, standard folders and visited history into one
+  candidate list of the Omnibar, and moves the active pane to the place chosen after narrowing down
+  (equivalent to File Pilot's GoTo window and Directory Opus's FAYT Folders mode. Issue #1425).
+- **Trigger**: The command palette (`go-to-place` / `places` / `jump`). **It has no default key
+  assignment** (the principle of #1379, "do not hand out even if there is a free slot"; it can be assigned
+  from `[keybindings]`). The category is Navigation.
+- **Details**:
+  - The vessel is the same as the command palette of the Omnibar (`OmnibarMode::Go`). Narrow down by typing
+    characters, select with `↑` / `↓`, confirm with `Enter` or a click, and clear with `Esc`. The handling
+    of keystrokes shares `CommandInputKeyHandler`, the same as `Command` / `Tabs`.
+  - The order is the group order "Bookmarks → Pinned → Drive → Folder → History". A row is `prefix: name  —
+    display path` (the prefixes shown are Bookmarks / Pinned / Drive / Folder / History).
+  - For rows of the same place (canonical URL), only the earlier group is kept, and the name and keywords
+    of the dropped candidate are carried over into the search words of the remaining row (even if Home is
+    pinned, it can be found with `home`). A drive row is a different action, "enter the place last visited
+    on that drive" (#1350, `navigate_to_drive`), so it is not dropped even if it overlaps with a path row
+    pointing to the same root. The place last visited is also shown alongside as the display path.
+  - The standard folders are `BuiltinFolder::ALL` (home / desktop / documents / downloads / music /
+    pictures / videos). The display name is Explorer's localized name, and they can also be found by the
+    English name (the same spelling as `/downloads`). A bookmarked folder can also be found by its alias
+    (#1461).
+  - The narrowing is in descending order of the maximum of `fuzzy_score` against each of the name, the
+    display path and the keywords, with a stable sort (ties in group order).
+  - The rows are built only once when opened. Queries that would cause waiting for a response on the UI
+    thread (volume labels, the shell display name of a pin) are not made.
+  - When confirmed, the mode is closed first, and then the active pane is moved to that place. Moving
+    between panes closes it (`ModeBinding::Pane`; the same as `Command` / `Tabs`).
+  - The way of opening is aligned with the existing entry points. A pinned row is the same as the pinned
+    list of Home (a sign-in confirmation for a cloud service root, and the entry of #1350 for a drive
+    root). A row of any other path inserts a sign-in confirmation if not signed in to Google Drive / Box,
+    the same as Enter in the address bar.
+  - The list of bookmarked folders (`Ctrl+B`, [registered_folders.md
+    §3.2](registered_folders.md#32-bookmarks-dialog)) doubles as a management UI and a choice of transfer
+    destination, so it is not replaced.
+  - The target is always based on the active pane, and it can be opened even if the tree view has focus.
+  - Out of scope: integration of confirming a free-form path with subfolder completion (path entry is
+    handled by [Direct Path Entry](#パス直接入力) and the `Edit` mode), using the per-tab back / forward
+    stacks as a candidate source, and showing volume labels. For details, see
+    [address_bar.md §13](../ui/address_bar.md#13-go-to-place-1425).
+
+#### Open Recycle Bin
+
+- **Behavior**: Opens the Recycle Bin (the shell namespace) in the active pane.
+- **Trigger**: "Directory > Open Recycle Bin" in the menu bar and the command palette. It can also be
+  moved to the same place from the Recycle Bin node of the folder tree.
+- **Details**:
+  - The tree can be hidden, so if only the Recycle Bin node of the tree were the route, a state could be
+    created in which [Restore](#復元) cannot be reached. It is placed in the menu and the palette as an
+    entry point that does not depend on the display state of the tree.
+  - The destination is the same shell parsing name as the Recycle Bin node of the tree. Even if the entity
+    of the Recycle Bin (`C:\$Recycle.Bin`) is opened as a physical path, the shell's restore function
+    cannot be used, so it does not move there.
+
+#### Open Virtual Trash
+
+- **Behavior**: Opens the **restore screen** of the virtual trash (#2714). It reads and lists the
+  `manifest.toml` of each unit in the aside folder (`virtual-trash\` next to the exe), and what was set
+  aside can be restored even after a restart.
+- **Trigger**: "Directory > Open Virtual Trash" in the menu bar and the command palette
+  (`open-virtual-trash`, aliases `vtrash` / `virtual-trash`). It has no default key assignment.
+- **Details**:
+  - **Columns**: Deleted / Name / Original location / Status.
+  - **Status** (4 kinds): "Restorable" / "Partly deleted" (a folder whose deletion of the source stopped
+    partway; restorable) / "Location unknown" (an old format where the local absolute path cannot be
+    supplemented; not restorable) / "Record unreadable" (a unit whose `manifest.toml` is missing or
+    unreadable; not restorable, permanent deletion possible).
+  - **Buttons**: [Restore] / [Delete] / [Empty all] / [Open folder] / [Close]. [Restore] can be pressed
+    only when all the selected rows are restorable, and returns them to the original location (a conflict
+    is confirmed). The original file system is looked up from the recorded location with the navigator of
+    the active pane, and a unit that cannot be looked up, such as when the connection is not registered, is
+    not restored and is reported. The target of [Empty all] is only the units that were visible when the
+    screen was opened. The confirmation of [Delete] and [Empty all] is shown after the screen is closed.
+    [Open folder] opens the aside folder in the active pane.
+  - When the aside folder does not exist yet with [Open folder] (nothing has ever been set aside), it
+    **does not create it** and shows the information toast "The virtual trash has not been used yet.
+    Deleting from a location without a Recycle Bin moves items here."
+  - [Open Recycle Bin](#ごみ箱を開く) is the shell's Recycle Bin (a different thing that `undelete` can
+    restore from).
+
+#### Go to Root Directory
+
+- **Behavior**: Moves directly to the root directory of the current drive.
+- **Details**: At present only local physical paths are supported. Support for virtual paths such as
+  SharePoint / OneDrive is planned for later implementation.
+
+#### Go to Previous / Next Drive
+
+- **Behavior**: Moves the active pane to the **root of the adjacent enabled drive** in drive letter order
+  (equivalent to `Ctrl+←` / `Ctrl+→` of AFxW). A route for hopping between drives with keys alone, without
+  opening the drive bar.
+- **Trigger**: `Ctrl+←` (previous) / `Ctrl+→` (next) and the command palette (`prev-drive` /
+  `next-drive`).
+- **Details**:
+  - The target is **the same list as lines up in the drive bar** (`FileSystem::list_drives()` = the
+    attached drive letters). A disconnected network drive is also included if its letter remains — asking
+    about reachability here would stall the UI for tens of seconds with a single unready drive, so no
+    probing is done. When moving to an unreachable drive, it becomes the same navigation error as when
+    clicked from the drive bar.
+  - **The ends wrap around.** Pressing "next" at the last drive goes to the first, and pressing
+    "previous" at the first goes to the last.
+  - The origin is the drive of the current path, and the judgment is the same rule as the selection
+    display of the drive bar. From a **place that is not under a disk**, such as Home, the cloud and a
+    section heading, it moves to the neighbor taking **the drive the drive bar has selected** as the
+    origin. Even after moving there, the selection of the drive bar does not change (if you move to the
+    cloud after looking at `D:`, the highlight stays at `D:`), so **the highlight on the screen and the
+    destination do not disagree** only when this origin is taken. Only when the selection cannot be
+    obtained (right after startup, or an old selection after removal) is `C:` taken as the origin, and if
+    that does not exist either, the first one.
+  - Only when the destination is the same as the current path does it do nothing. In an environment with
+    only 1 drive, pressing it from `C:\Windows` returns to `C:\` (the same semantics as choosing the
+    current drive again in the drive bar).
+  - What moves is **only the active pane**, and the focus does not move. If pressed while showing search
+    results, it ends the search and then moves.
+  - `Ctrl+←` / `Ctrl+→` are intercepted for the list / tree **only on an exact match.** The same arrow with
+    a different combination of modifiers (a bare `←` / `→`, `Shift+←`, `Ctrl+Shift+←`) **passes through to
+    the control's default as before**, so the collapse and expand of the tree and the collapse and expand
+    of group display are not lost. `Alt+←` / `Alt+→` (back / forward in history) are a different stage of
+    the same exact-match lane.
+
+#### Direct Path Entry
+
+- **Behavior**: Shows the path input dialog and moves to the specified path.
+- **Details**:
+  - The input field can step through places visited in the past (visit history) with `↑` and bookmarked
+    folders with `↓` (`Esc` returns to the input being typed). The implementation is a single `EDIT`
+    field, and the mode is held by `DialogMode` (`Normal` / `History` / `RegisteredFolder`). It is not a
+    combo box.
+  - When a relative path is entered, it is interpreted as relative to the current folder.
+  - An input that starts with `/name`, `/$volume-label` or `~` is, if it matches as a folder alias,
+    expanded to that absolute place and then moved to (#1461. A `/foo` that does not match is treated as
+    relative as before. The notation and the resolution order are in [address_bar.md
+    §12](../ui/address_bar.md#12-folder-aliases-1461)).
+  - However, a **URL with a scheme (`https://…`, `foo://…`, a pseudo root such as `home://`) is not
+    interpreted as a relative name** (Issue #1892). A pseudo root is opened as that place, and a URL that
+    cannot be opened stops with the **same** "This URL cannot be opened" / "This scheme is not supported"
+    as Enter in the address bar and command-line arguments. The judgment is made with `url_scheme()`
+    (whether what precedes `://` is a scheme name of 2 or more characters; the only rule shared since #1302
+    with the address bar and the judgment of unsupported schemes), and is not decided by
+    `Path::is_relative()` alone — that of Windows says only "is neither a drive letter nor UNC" and cannot
+    tell a URL from a relative file name, so an absolute URL was `join`ed as the name of a child of the
+    current folder and became a "not found" returned by the file system of the current location — an error
+    that looks like a spelling mistake though retyping does not fix it.
+  - **Leading and trailing whitespace is dropped before interpreting** (Issue #1894). When a URL is pasted,
+    whitespace can enter at the head (chat, email, quoted text), and if left, the `url_scheme()` above
+    reads the head of `" https"` as not alphabetic and **`join`s a URL with a scheme as a relative name** —
+    returning to the same symptom as #1892. Not only the rejected side but also a supported pseudo root
+    such as `home://` falls into the same hole. Trailing whitespace also no longer appears in the error
+    wording. What is dropped includes tabs and full-width spaces. In exchange, **a name with whitespace at
+    the head or the end** (` foo`) cannot be entered as a relative name, but the whitespace of an absolute
+    path (`C:\dir\ foo`) is in the middle of the string and is not dropped, so it can be reached from
+    there.
+  - When only `C` or `C:` is entered, it is normalized to `C:\` and then moved to.
+
+#### Move Cursor
+
+- **Behavior**: Moves the cursor in the list up, down, left and right.
+- **Details**: Moves one item at a time with the arrow keys. It does not wrap around when going beyond the
+  head or the end of the list.
+
+#### Go to First / Last
+
+- **Behavior**: Moves the cursor of the focused view (the list or the tree) to the first / last item and
+  scrolls to a visible position (Issue #1390. Equivalent to `Home` / `End` of TC / Explorer).
+- **Trigger**: `Ctrl+Home` (`cursor-first` / `top`), `Ctrl+End` (`cursor-last` / `bottom`),
+  `Ctrl+Shift+Home` (`extend-to-first`) and `Ctrl+Shift+End` (`extend-to-last`). It can also be executed
+  from the command palette. It is not put in the menu bar.
+- **Details**:
+  - The mark assignments of a bare `Home` / `End` / `Shift+Home` (mark all / clear, invert) are kept by the
+    judgment of #1379, so the jumps are placed with `Ctrl`. `Ctrl+Home` / `Ctrl+End` are not letters, so
+    they do not touch the reservation of modifier + letter (incremental search).
+  - The 2 with `Shift` select a range while moving the cursor and also link the checks of the section
+    passed through (the same convention as `Shift+↓` and others. Existing marks outside the range are not
+    cleared. [Chapter 6 of the list spec](../ui/listview.md#range-selection-with-the-keyboard-1423)). The 2
+    without modifiers do not touch the marks.
+  - The binding is `Scope::Any`, and the target is decided by the focused side (`last_focused_pane`). In
+    the tree it moves to the first / last node, and as with a normal selection the pane moves to that node.
+    The tree is single-selection, so it does not select a range even with `Shift`. The reason it is not
+    assigned to `List` only is that the lane that intercepts with `Ctrl` holds by key without looking at
+    the scope (the `Ctrl+End` of the tree would be intercepted and stay unresponsive).
+  - **When executed from the command palette, the list is always the target.** The palette returns the
+    focus to the list before running the command (#2079 / #2087), so even if you choose `cursor-last` in
+    the palette while leaving the focus on the tree, what moves is the list. The tree is moved from a key
+    (or an assignment in `[keybindings]`).
+  - The move is an asynchronous message to the view (`ILVM_NAV_EDGE`), and goes through the same
+    destination calculation as real key presses (the arrows and `End` of `WM_KEYDOWN`; including the grid
+    of group display) and the same post-processing (the selection notification of the tree, icon
+    resolution by the notification of the visible range).
+  - A bare `End` / `Shift+End` remains the control default as before (move to the end / select a range to
+    the end) (treated as a free key. [keyboard.md](keyboard.md)).
+
+#### Switch Pane
+
+- **Behavior**: Switches the focus in order among the address bar, the command bar, the tree view and the
+  panes.
+- **Details**:
+  - The order of focus movement: address bar → command bar → folder bar (only while displayed; #1431) →
+    tree view → pane 1 → pane 2 (in 2-pane display) → address bar (and so on, looping). It follows the
+    arrangement on the screen (address bar row → command bar → left tree → right group of panes), and an
+    element that is not displayed drops out of the order.
+  - `Shift+Tab` goes around the same arrangement in reverse.
+  - When the tree view is hidden: address bar → command bar → pane 1 → pane 2 → address bar (and so on,
+    looping).
+  - Stopping by at the address bar puts it in **path edit mode**, and the focus moves to the edit field
+    with the current path fully selected (the same behavior as the `focus-address-bar` command, so it can
+    be retyped as it is). The default breadcrumb display is for mouse operation only and cannot be operated
+    from the keyboard, so the place stopped by is made the edit mode. At the time of moving to the next
+    place stopped by, the edit is discarded and it returns to the breadcrumb display. If an input mode such
+    as the instant filter is still active when coming here, that mode is cleared and it becomes path input.
+  - Entering the command bar shows a focus frame on the first enabled button. From then on, choose a button
+    with `←` `→` and execute with `Space` / `Enter` ([toolbar.md § Keyboard](../ui/toolbar.md#keyboard)).
+    Pressing `Tab` again continues the cycling.
+  - The destination when moving to a pane is that pane's **content view**, and while `home://` is displayed
+    it is the Home screen (not the hidden list).
+  - `Tab` / `Shift+Tab` in a state where nothing has focus starts from pane 1 (not from the band).
+  - As an exception, while the address bar is the input field of the **instant filter / command palette /
+    search / mark** and **that input field has focus**, `Tab` does not cycle and returns the focus to the
+    previous view (the list view or the tree view). These are temporary input modes called up from a view,
+    and the narrowed result is meant to be operated by keys as it is. This exception is only when pressed
+    from the input field, and `Tab` after returning to the list with `Enter` (the mode remains) cycles as
+    usual. The instant filter / search / mark are tied to the list where they were started, so even if
+    cycling moves to the opposite pane, the mode remains ([Instant filter](#即時フィルター)).
+
+#### Focus the Opposite Pane
+
+- **Behavior**: Moves the focus to the content view of **the other pane** in one stroke (#1404.
+  Equivalent to Dyna's "move to the opposite window"). It does not move the displayed path — a command
+  that moves **only the focus**, as the counterpart of [Sync Panes by Path](#ペインのパス同期) and [Swap
+  Panes](#ペインの交換), which move the contents and keep the focus.
+- **Trigger**: `F6` and the command palette (`focus-other-pane` / `switch-pane` / `other-pane-focus`). It
+  is not put in the menu bar (keyboard / palette only, the same as sync and swap).
+- **Details**:
+  - "The other" is decided based on the **active pane**. Even when the tree or the address bar has focus,
+    it moves to the pane on the side that is not active.
+  - The destination is the same content view that `Tab` of [Switch Pane](#ペイン切り替え) arrives at (the
+    Home screen while `home://` is displayed), and the switching of the active pane and the notification
+    to the address bar / tree go through the same route as `Tab` (the implementation shares the single
+    place `LayoutController::focus_pane` with the `Tab` cycling).
+  - The difference from `Tab` cycling is that it **does not pass through the band, the tree or the
+    preview.** While in a pane, `Tab` / `Shift+Tab` can also get there in one stroke, but the same key can
+    go back and forth without thinking about which side you are on or whether the preview is open, and
+    from editing in the address bar or from the preview body too, one stroke moves to the opposite pane
+    (the basis is the active pane, so what it arrives at is **the side that is not active**, not "where you
+    just were").
+  - `F6` is on the allow list of [focus-independent commands](keyboard.md), so it also works when the
+    address bar is in path edit mode and when the preview body or the search field has focus. The edit of
+    the address bar is discarded as when leaving with `Tab`, and it returns to the breadcrumb display. The
+    absolute left/right specifications are also on the same allow list, so if assigned to a function key
+    they work from the address bar and the preview (if assigned to a character key, they do not work in an
+    input field. The same handling as the cycling).
+  - When pressed **during an input mode of the command palette / tab list, that mode is cleared and then**
+    it moves (so as not to move only the active pane while leaving the candidate dropdown in the band). The
+    instant filter / search / mark are **not cleared** (#2216) — they are tied to the list where they were
+    started, and the `Esc` after moving to the opposite side also clears the side where it was started, so
+    the opposite side can be operated while looking at the narrowed list. `F6` arrives even while the input
+    field has focus, and in that case the input field's focus merely moves to the list on the opposite
+    side and the matching word remains.
+  - **In single-pane display there is no destination, so it notifies with a toast and does nothing** (the
+    same as sync and swap). [Open in the Other Pane](#もう一方のペインで開く) creates 2 panes from a single
+    pane because there was explicit intent in the form of a right click. Changing the layout by mistyping a
+    focus key is avoided. To make it 2 panes, use `2` ([Dual Pane Display](#デュアルペイン表示)).
+  - As the **absolute left/right specifications**, there are also `focus-left-pane` (`left-pane`; to the
+    left pane) and `focus-right-pane` (`right-pane`; to the right pane). Neither has a **default key
+    assignment** — the relative `F6` is sufficient to reach, and free slots are not handed out to derived
+    forms (principle 1 of #1379). `focus-left-pane` also works in single-pane display (the left pane always
+    exists, so it can be assigned in `[keybindings]` as a key to return from the tree or the address bar to
+    the list). `focus-right-pane` does nothing but a toast in single-pane display.
+  - The reasons `F6` was chosen: it is the common Windows key for "moving between panes in a window"
+    (Explorer / Office); `Tab` is reserved regardless of modifiers, so the `Ctrl+Tab` proposal of the Issue
+    cannot be used; and focus switching in 2-pane work is more frequent than path sync (`O`), which fits
+    principle 1 of #1379 (hand out by frequency). An assignment from the function row is the 2nd example
+    after `Shift+F4` (#1494).
+
+#### Exit Application
+
+- **Behavior**: Shows the exit confirmation dialog and exits the application after confirmation.
+- **Details**:
+  - Choosing "Yes" exits the application.
+  - Choosing "No" cancels the exit.
+  - **"Close what is open or in progress" takes precedence over the exit confirmation.** An `Escape` while
+    any of the Omnibar modes (path edit / instant filter / search / command palette / mark / tab list),
+    [incremental search](incremental_search.md) (#2276), internal D&D (#587) and rubber-band selection
+    (#838) is in progress only clears that, and the exit confirmation does not appear. If it is none of
+    those and a [held filter](#フィルターの保持を切り替え) (#1347) is applied to the active tab, `Escape`
+    first clears the hold (the exit confirmation does not appear; pressing again gives the exit
+    confirmation). The judgment of the drag types is made by the key filter (`keyboard::navigation`)
+    looking at process globals (`is_drag_in_progress` / `is_rubber_band_in_progress`). **The filter runs
+    before the view's `WM_KEYDOWN`**, so handling `Escape` in the view alone does not stop the exit
+    confirmation.
+  - When multiple windows are open, the `Escape` exit confirmation closes **only that window.** What closes
+    all windows is "Exit" (`exit`) in the menu.
+  - When tray storage ([Settings and Configuration 1.32](configuration.md#132-resident-operation-resident))
+    is enabled, even if "Yes" is chosen at the `Escape` confirmation, that window is **stored in the tray
+    without closing** (the same merge point as ×, `Alt+F4` and minimize). What ends the process is "Exit"
+    (`exit`) or "Exit" of the tray menu.
+
+---
+
+### Selection
+
+#### Toggle Selection
+
+- **Behavior**: Inverts the selection state of the item at the cursor position.
+- **Details**: After the key input, the cursor automatically moves to the next item (making continuous
+  selection easy).
+
+#### Mark All / Clear All
+
+- **Behavior**: Selects or clears all the items displayed in the current list at once.
+- **Details**: If even one item is selected, everything is cleared, and if none is selected, everything is
+  selected.
+
+#### Select All
+
+- **Behavior**: Selects all the items displayed in the current list.
+- **Trigger**: `Ctrl+A` (#2587; list only, and nothing happens in the tree), "Edit > Select All" in the
+  menu bar, "…" of the command bar, and the command palette.
+- **Details**: Unlike [Mark All / Clear All](#全選択解除) (`Home`), it **does not toggle.** Even if executed
+  when everything is already selected, it is not cleared.
+
+#### Mark by Pattern
+
+- **Behavior**: Marks the items that match a pattern together.
+- **Trigger**: `G`, "Edit > Mark by Pattern..." in the menu bar, and the command palette.
+- **Details**:
+  - The input field of the address bar row (Omnibar) opens in mark mode, and a pattern is entered and
+    confirmed with `Enter`. The pattern used last is restored into the input field, which is entered with
+    everything selected.
+  - The input format is `[switches] pattern` (#1487). If no switch is written at all, the default is "all
+    kinds, always mark the matching rows, the same matching rule as the [instant
+    filter](#即時フィルター)", and the behavior is exactly the same as before #1487.
+  - The notation of the default pattern is the same as the file mask of the [instant
+    filter](#即時フィルター) (`*` `?` `[...]`, multiple `;`-separated masks).
+  - When confirmed with an empty input, nothing is applied and the mode is cleared (the remembered last
+    pattern is not changed either).
+  - `Escape` returns to the breadcrumb display.
+  - It is a command for when the list view has focus, and nothing happens in the tree.
+  - What the confirmation hits is **the list where the mode was started** (#2216; even if the opposite
+    pane is clicked midway through typing the pattern, the marks are put on the side where it was started).
+    The conditions under which the mode is closed, and the reassignment when `G` is pressed on the opposite
+    side, are the same as the [instant filter](#即時フィルター).
+
+**Switches** (#1487; can be written only at the head; case-insensitive)
+
+| Switch | Meaning |
 | --- | --- |
-| `-D` | フォルダーだけを対象にする |
-| `-F` | ファイルだけを対象にする |
-| `-U` | 該当行のマークを**外す** |
-| `-!` | 該当行のマークを**各々反転する** |
-| `--` | スイッチ区間をここで終える（以降は全部パターン） |
+| `-D` | Target folders only |
+| `-F` | Target files only |
+| `-U` | **Remove** the marks of the matching rows |
+| `-!` | **Invert** the marks of the matching rows individually |
+| `--` | End the switch section here (everything after is the pattern) |
 
-- スイッチとして扱うのは**上表の綴りに丸ごと一致するトークンだけ**である。`-old*.txt` のような
-  未知の綴りはそこでスイッチ区間を終わらせ、パターンの先頭になる。知らないスイッチを黙って
-  無視する形にすると、綴りを 1 文字打ち間違えただけで**限定したつもりのまま全件へマークが走る**
-  ——落ちる方向を「パターンとして扱う（＝ほぼ何も該当しない）」側へ倒してある。
-- `-D` という名前そのものを狙いたいときは `--` を挟む（`-- -D`）。`--` の後ろは丸ごとパターン部
-  として扱われるので、下の条件トークン（`size:` / `after:` / `before:` 等）もここまでと同じく
-  読む（`-- size:>1MB` は名前ではなく条件として解釈される）。
-- 同じ軸のスイッチを 2 つ書いたときは**後勝ち**（`-D -F` はファイルのみ）。打ち直しの途中で前の
-  スイッチが残った入力を矛盾として弾くより、最後に書いたものを効かせる方が直しやすい。
-- `..`（親ディレクトリ）はどのスイッチでも対象にならない。
-- スイッチだけでパターンが無い入力（`-D` だけなど）は、トーストで知らせてモードを畳まない。
-  空入力（黙って畳む）と分けてあるのは、**何か打ったのに一件も動かない**ときに打ち間違いへ
-  気付けるようにするためである。
+- What is treated as a switch is **only a token that matches a spelling in the table above in its
+  entirety.** An unknown spelling such as `-old*.txt` ends the switch section there and becomes the head of
+  the pattern. If unknown switches were silently ignored, a mistyping of a single character would make
+  **the marking run over all the items while you think it is restricted** — the direction of failure is
+  leaned toward "treat it as a pattern (= almost nothing matches)".
+- To aim at the name `-D` itself, insert `--` (`-- -D`). What follows `--` is treated entirely as the
+  pattern part, so the condition tokens below (`size:` / `after:` / `before:`, etc.) are read the same as
+  up to here (`-- size:>1MB` is interpreted as a condition, not a name).
+- When switches of the same axis are written twice, **the later wins** (`-D -F` is files only). Making the
+  last written one take effect is easier to correct than rejecting as a contradiction an input in which an
+  earlier switch is left over midway through retyping.
+- `..` (the parent directory) is not a target with any switch.
+- An input with only switches and no pattern (such as `-D` alone) is reported with a toast and the mode is
+  not closed. It is separated from an empty input (silently closed) so that, when **something was typed but
+  not a single item moves**, a typo can be noticed.
 
-**正規表現**（#1487 / #1444）
+**Regular expressions** (#1487 / #1444)
 
-- パターンを `m/…/` と書くと正規表現として読む（あふw 由来の書き方）。読み方は
-  [即時フィルター](#即時フィルター)と共通の `NameMatcher`（#1444）で、閉じの `/` は**末尾の
-  1 つ**だけを見るので文字集合の中の `/` をエスケープする必要は無いこと、マスクが名前の
-  **全体一致**なのに対し正規表現は**部分一致**が既定であること（先頭・末尾に固定したいときは
-  `^` `$` を書く）、大文字小文字は既定で無視し `(?-i)` を先頭に付けると区別できることも同じ。
-- **マーク固有の違い**: 即時フィルターと検索では、読めない正規表現（閉じの `/` が無い・
-  コンパイルできない等）は書いたとおりの文字列の**部分一致へ黙って倒れる**が、パターンマークは
-  `MarkPatternSpec::parse` がその場でエラーを受け取れるため、従来どおり**トーストで理由を
-  知らせてモードを畳まない**。
+- Writing the pattern as `m/…/` reads it as a regular expression (a notation derived from AFxW). The way
+  of reading is `NameMatcher` (#1444), shared with the [instant filter](#即時フィルター), and the following
+  are also the same: the closing `/` looks at **only the last one**, so there is no need to escape a `/`
+  inside a character set; whereas a mask is a **whole-match** of the name, a regular expression defaults to
+  a **partial match** (write `^` `$` to anchor to the head / end); and case is ignored by default and can
+  be made significant by putting `(?-i)` at the head.
+- **Difference specific to marks**: In the instant filter and search, a regular expression that cannot be
+  read (no closing `/`, cannot be compiled, etc.) **silently falls back to a partial match** of the string
+  as written, but with the pattern mark, `MarkPatternSpec::parse` can receive the error on the spot, so as
+  before it **reports the reason with a toast and does not close the mode.**
 
-**条件トークン**（#1459）
+**Condition tokens** (#1459)
 
-- スイッチを除いたパターン部は、名前だけでなく[即時フィルター](#即時フィルター)・検索と同じ
-  トークン文法（`type:` `after:` `before:` `size:` `attr:` とその別名。書式は
-  [即時フィルター](#即時フィルター)と同じ）を読む。名前部は省略でき、`size:>1MB` だけでも
-  成立する（例: `-F *.log size:>1MB before:2026-01-01`）。
-- `size:` はフォルダーの容量を表さないため、`size:` を含む条件は**フォルダーへ常に不一致**
-  （[即時フィルター](#即時フィルター)・検索と同じ既存仕様）。
-- メタデータ条件（`width:` / `taken:` / `artist:` など、#2578）は、一覧モデルの走査済みの値
-  （`SortKey.metadata`）で評価する。表示中の行に未走査のファイルがあれば、タブに待ち
-  （`Tab.pending_metadata_mark`）を置いて全件走査（`MetadataSortController::ensure_metadata_scan`、
-  メタデータでの並べ替えと同じ走査）を起こし、トースト「メタデータ取得後にマークします…」を出す。
-  待ちを置いた後に出た**全件走査**（`PendingMetadataMark.awaiting`）が完了した時点で 1 回だけ当て、
-  その時点でまだ未走査の行は不一致にする（読み直しを待ち続けない）。置く前から飛んでいた走査
-  （タグ自動付与ルールの場所で絞った走査でありうる）の完了では当てず、残りを全件走査し直してから
-  当てる。走査済みなら待たずにその場で当てる。待ちは置いた場所（正規 URL）を持ち、同じフォルダーの
-  再列挙（ストリーミング列挙の完了・F5）では捨てずに列挙完了の走査で当て（待ち先はそのとき出た走査へ
-  付け替える）、移動して場所が変わったとき・タブを閉じたとき・後から別のパターンマークをその場で
-  当てたときに捨てる（後から確定した操作が優先する。手動のマーク操作では捨てない）。[直前パターンのマークを切り替え](#直前パターンのマークを切り替え)も同じ待ちを通る。
-- 評価に I/O や走査が要る `content:` / `empty:` / `tag:` / `in:` / `exclude:` はマークの対象を
-  絞れないため、トーストで断って**モードを畳まない**——黙って条件なしへ倒すと、絞ったつもりの
-  まま全件へマークが走るため。既知キーなのに値が読めない条件（`size:big` 等）も同様に断る。
-- `..`（親ディレクトリ）は条件トークンでも対象にならない。
-- 既知キーの綴りと空白が並ぶ正規表現（`m/^img type:\d+$/` 等）は、`m/…/` が 1 つの継続した
-  トークンとして扱われないため、途中の空白の後ろが条件トークンとして食われる制約がある。
-  空白を含まない `m/…/` にはこの制約は掛からない。
-- 条件トークンを 1 つでも書いた入力では、名前部の連続した空白は 1 つに畳まれる（即時フィルター・
-  検索と同じ読み方）。**名前だけの入力**（条件トークンを 1 つも書かない）は元のパターン文字列を
-  そのまま照合するため、この畳みは掛からない（`Copy  of*` のような連続空白や `m/a  b/` の中の
-  空白もそのまま残る）。
+- The pattern part excluding switches reads not only a name but also the same token grammar as the
+  [instant filter](#即時フィルター) and search (`type:` `after:` `before:` `size:` `attr:` and their
+  aliases; the notation is the same as the [instant filter](#即時フィルター)). The name part can be
+  omitted, and `size:>1MB` alone also holds (example: `-F *.log size:>1MB before:2026-01-01`).
+- `size:` does not represent the capacity of a folder, so a condition containing `size:` **never matches a
+  folder** (the existing spec, the same as the [instant filter](#即時フィルター) and search).
+- Metadata conditions (`width:` / `taken:` / `artist:`, etc., #2578) are evaluated with the scanned values
+  of the list model (`SortKey.metadata`). If the displayed rows contain unscanned files, a wait
+  (`Tab.pending_metadata_mark`) is placed on the tab, a full scan
+  (`MetadataSortController::ensure_metadata_scan`, the same scan as sorting by metadata) is triggered, and
+  the toast "Reading metadata before marking…" is shown. It is applied only once, at the time the **full
+  scan** (`PendingMetadataMark.awaiting`) issued after placing the wait completes, and rows that are still
+  unscanned at that point are treated as non-matching (it does not keep waiting for a re-read). It is not
+  applied at the completion of a scan that was already in flight before placing it (which can be a scan
+  narrowed to the location of an auto-tagging rule), and is applied after scanning the rest again as a full
+  scan. If already scanned, it is applied on the spot without waiting. The wait holds the place where it
+  was placed (canonical URL), is not discarded on a re-enumeration of the same folder (completion of a
+  streaming enumeration, F5) but applied at the scan of the enumeration completion (the wait destination is
+  switched to the scan issued at that time), and is discarded when moving and the place changes, when the
+  tab is closed, and when another pattern mark is later applied on the spot (the operation confirmed later
+  takes priority. It is not discarded by manual mark operations). [Toggle Last Pattern
+  Mark](#直前パターンのマークを切り替え) also goes through the same wait.
+- `content:` / `empty:` / `tag:` / `in:` / `exclude:`, whose evaluation needs I/O or a scan, cannot narrow
+  the targets of a mark, so they are refused with a toast and **the mode is not closed** — silently falling
+  back to no condition would make the marking run over all the items while you think you narrowed. A
+  condition whose key is known but whose value cannot be read (`size:big`, etc.) is likewise refused.
+- `..` (the parent directory) is not a target even with condition tokens.
+- A regular expression in which the spelling of a known key and whitespace line up (`m/^img type:\d+$/`,
+  etc.) has the constraint that, because `m/…/` is not treated as one continuous token, what follows the
+  whitespace in the middle is consumed as a condition token. A `m/…/` that contains no whitespace is not
+  subject to this constraint.
+- In an input that writes even one condition token, consecutive whitespace in the name part is folded into
+  one (the same reading as the instant filter and search). An **input of a name only** (writing no
+  condition token) matches the original pattern string as it is, so this folding is not applied
+  (consecutive whitespace such as `Copy  of*`, and the whitespace inside `m/a  b/`, remains as is).
 
-**プリセット**（#1487）
+**Presets** (#1487)
 
-- よく使う入力は名前を付けて登録し、[プリセットでマーク](#プリセットでマーク)で呼び出せる。
-  登録・削除・並べ替えは設定ダイアログの「マーク > プリセット」で行う。詳細は
-  [設定仕様 1.25](configuration.md#125-mark-pattern-presets-mark_pattern_presets)。
+- A frequently used input can be registered with a name and called up with [Mark by
+  Preset](#プリセットでマーク). Registering, deleting and reordering are done in "Marks > Presets" of the
+  settings dialog. For details, see [Settings spec
+  1.25](configuration.md#125-mark-pattern-presets-mark_pattern_presets).
 
-#### プリセットでマーク
+#### Mark by Preset
 
-- **動作**: 登録済みのパターンを名前で選び、その場でマークする。
-- **トリガー**: メニューバーの「編集 > プリセットでマーク…」、コマンドパレット。
-  **既定のキー割当は持たない**（`[keybindings]` に `mark-pattern-preset` として割り当てられる）。
-- **詳細**:
-  - `名前 — パターン` を並べたポップアップが出る。選ぶと[パターンでマーク](#パターンでマーク)の
-    確定と**まったく同じ経路**を通る（スイッチ・正規表現の解釈も、直前パターンとして記憶する
-    ことも同じ）。書式が読めない登録を選んだ場合もトーストの文言まで同じである。
-  - 登録が 0 件のときはポップアップを出さず、トーストで知らせる（空のポップアップは
-    「壊れている」と読まれる）。
-  - **Omnibar のドロップダウンには出さない。** マークモードのキー処理は `F4` / `↑` / `↓` を
-    握り潰す（#644。パス履歴の走査が照合語の入力と衝突するため）ので、そこへ候補を並べると
-    **マウスでしか選べない**一覧になる。加えて COMBOBOX は選んだ行の文字列を編集欄へ自分で
-    写すため、`名前 — パターン` という見出しがそのまま確定対象に化ける。
-  - 候補は**ポップアップを開く時点で確定**させて持ち回る。開いている隙に設定が書き換わっても、
-    画面で選んだ登録と適用するパターンが食い違わない（#1440 / #1358 と同じ配慮）。
-  - 帯に載るのは 64 件までで、超えた分は載せずに省略件数をポップアップへ明示する。
+- **Behavior**: Chooses a registered pattern by name and marks on the spot.
+- **Trigger**: "Edit > Mark by Preset..." in the menu bar and the command palette. **It has no default key
+  assignment** (it can be assigned as `mark-pattern-preset` in `[keybindings]`).
+- **Details**:
+  - A popup lining up `name — pattern` appears. Choosing one goes through **exactly the same route** as the
+    confirmation of [Mark by Pattern](#パターンでマーク) (the interpretation of switches and regular
+    expressions, and remembering it as the last pattern, are the same). Even when a registration whose
+    format cannot be read is chosen, even the wording of the toast is the same.
+  - When there are 0 registrations, the popup is not shown and a toast reports it (an empty popup would be
+    read as "broken").
+  - **It is not put in the dropdown of the Omnibar.** The key handling of the mark mode swallows `F4` /
+    `↑` / `↓` (#644; because stepping through the path history collides with typing the matching word), so
+    lining up candidates there would make a list that **can be chosen only with the mouse.** In addition,
+    the COMBOBOX copies the string of the chosen row into the edit field by itself, so the heading `name —
+    pattern` would turn into the confirmation target as it is.
+  - The candidates are **fixed at the time the popup is opened** and carried around. Even if the settings
+    are rewritten while it is open, the registration chosen on the screen and the pattern applied do not
+    disagree (the same consideration as #1440 / #1358).
+  - Up to 64 entries go on the band, and the part beyond that is not put on, with the omitted count shown
+    explicitly in the popup.
 
-#### 直前パターンのマークを切り替え
+#### Toggle Last Pattern Mark
 
-- **動作**: 直前に確定したパターンで、該当行のマークを**集合として**トグルする。
-- **トリガー**: メニューバーの「編集」、コマンドパレット。**既定のキー割当は持たない**
-  （`[keybindings]` に `mark-pattern-toggle` として割り当てられる。#1525 以前は `End` だった）。
-- **詳細**:
-  - 該当行がすべてマーク済みなら解除し、そうでなければ付与する。**`-!`（各行を個別に反転）とは
-    別物**で、半分だけマーク済みの状態に当てると `-!` は付いていた分と付いていなかった分を
-    入れ替え、こちらは不足分を埋める。
-  - 記憶しているのはスイッチ込みの入力なので、対象の絞り込み（`-D` / `-F` と照合器）は引き継ぐ。
-    動作スイッチ（`-U` / `-!`）は**見ない**——このコマンドの意味は「直前のパターンで付けた
-    マークを畳む / 戻す」で、動作はコマンドの側が決めているからである（`-U` を確定した後に
-    押したとき「解除の解除」が何を指すかは決められない）。
-  - パターンをまだ一度も確定していない場合は何もしない。
-  - `End` の既定割当を外したことで、`End` はリスト / ツリーとも既定動作（末尾へ移動）に戻った。
-    [全選択/解除](#全選択解除)（`Home`）は割当が残るため、先頭 / 末尾は非対称である（#1379 の
-    判断。先頭 / 末尾ジャンプの整備は #1390）。
+- **Behavior**: With the pattern confirmed last, toggles the marks of the matching rows **as a set**.
+- **Trigger**: The "Edit" menu of the menu bar and the command palette. **It has no default key
+  assignment** (it can be assigned as `mark-pattern-toggle` in `[keybindings]`. Before #1525 it was
+  `End`).
+- **Details**:
+  - If all the matching rows are already marked, it clears them, and otherwise it adds them. It is **a
+    different thing from `-!` (invert each row individually)**: applied to a state where only half are
+    marked, `-!` swaps those that were marked with those that were not, whereas this fills in the missing
+    part.
+  - What is remembered is the input including switches, so the narrowing of the targets (`-D` / `-F` and
+    the matcher) is carried over. The action switches (`-U` / `-!`) are **not looked at** — the meaning of
+    this command is "fold away / bring back the marks put with the last pattern", and the action is decided
+    by the command side (when pressed after confirming `-U`, what "undoing the clearing" would point to
+    cannot be decided).
+  - If no pattern has ever been confirmed, nothing is done.
+  - By removing the default assignment of `End`, `End` returned to the default behavior (move to the end)
+    in both the list and the tree. The assignment of [Mark All / Clear All](#全選択解除) (`Home`)
+    remains, so the head / end are asymmetric (the judgment of #1379. The arrangement of the head / end
+    jumps is #1390).
 
-#### マークを反転
+#### Invert Marks
 
-- **動作**: `..`（親ディレクトリ）を除く全項目のマークを、各々反転する。
-- **トリガー**: `Shift+Home`、メニューバーの「編集 > マークを反転」、コマンドパレット。
-- **詳細**: [全選択/解除](#全選択解除)（`Home`）と対になるコマンドである。
+- **Behavior**: Inverts the marks of all items except `..` (the parent directory), each individually.
+- **Trigger**: `Shift+Home`, "Edit > Invert Marks" in the menu bar, and the command palette.
+- **Details**: It is the counterpart command of [Mark All / Clear All](#全選択解除) (`Home`).
 
-#### マークを復元
+#### Restore Marks
 
-- **動作**: 直前のファイル操作を実行する前にマークしていた項目を、再びマークする（#1394。
-  Total Commander の `cm_RestoreSelection` 相当）。
-- **トリガー**: メニューバーの「編集 > マークを復元」、コマンドパレット（`mark-restore` /
-  `restore-selection` / `reselect`）。**既定のキー割当は持たない**（`[keybindings]` に
-  `mark-restore` として割り当てられる）。
-- **詳細**:
-  - マークを控えるのは、一覧のマークを対象に取る操作の入口である。対象の表はマーク無しで
-    操作したときの既定動作（#1484）と**同じ 1 つ**（`command_handler.rs` の
-    `MARK_CONSUMING_COMMANDS`）で、ツリーにフォーカスがあって対象がツリーのノードになる操作では
-    控えない。これに一覧からのドラッグ開始を加える（ツリーからのドラッグは控えない）。ドラッグを
-    始められなかった（運べる項目が無い・データオブジェクトを作れない等で右ドラッグが何もせず
-    終わる）ときは控えを取り消し、前の世代を残す（#2448）。始まっても何も運ばずに終わった
-    ドラッグ（Esc・キャプチャ喪失・ドロップ先の無い所で離した・ドロップ先が受理しなかった・
-    右ドラッグのメニューを取り消した）も同じく取り消す（#2463）。受理されたドロップ（確認
-    ダイアログへ回した転送を含む）なら残す。外部のドロップ先が `Performed DropEffect` を通知した
-    ときは、値が `NONE`（最適化移動）でも運んだ側に数える。控えをドラッグの終わりまで持ち越す
-    間に別の控えが入ったら、取り消してもそちらは潰さない。控えるのは
-    マーク無しの既定動作がカーソル行をマークへ読み替えるより**前**である。確認ダイアログで
-    取り消した場合も控えは更新される（マーク自体は変わっていないため害は無い）。
-  - 覚えるのは**直前 1 世代だけ**で、ウィンドウに 1 つ持つ。永続化はしない。**マークが 0 件の
-    まま操作したときは上書きしない**（前の世代が残る）。
-  - **保存した時と同じ場所を表示しているときだけ**復元する。照合キーは項目の実体パスで、
-    再列挙をまたいだマークの持ち越し（[一覧の更新](../ui/listview.md#keeping-the-cursor-marks-and-scroll-position-across-updates-1407)）
-    と同じ規則である。場所を条件にしないと、別ホストの同じパスや別フォルダーの同名項目まで
-    マークが広がり、その後の操作が意図より広い集合へ向かう。
-  - 復元は**置き換え**である（今付いているマークは外れる）。移動・削除で消えた項目は対象から
-    落ちる。一致する項目が 1 件も無いときは何も変えず、トーストで知らせる。
-  - 即時フィルターで隠れていたマークは控えられず、復元でも外れない（置き換えるのは表示中の行
-    だけで、フィルターを解除すると隠れていたマークが戻る）。
+- **Behavior**: Marks again the items that were marked before the last file operation was executed (#1394.
+  Equivalent to Total Commander's `cm_RestoreSelection`).
+- **Trigger**: "Edit > Restore Marks" in the menu bar and the command palette (`mark-restore` /
+  `restore-selection` / `reselect`). **It has no default key assignment** (it can be assigned as
+  `mark-restore` in `[keybindings]`).
+- **Details**:
+  - What notes the marks is the entry point of an operation that takes the marks of the list as its target.
+    The table of targets is **the same single one** as the default behavior when operating without marks
+    (#1484) (`MARK_CONSUMING_COMMANDS` in `command_handler.rs`), and it does not note for an operation where
+    the tree has focus and the target is a node of the tree. To this is added the start of a drag from the
+    list (a drag from the tree does not note). When the drag could not be started (there is no item that can
+    be carried, the data object cannot be created, etc., and the right drag ends doing nothing), the note is
+    canceled and the previous generation is kept (#2448). A drag that started but ended without carrying
+    anything (Esc, loss of capture, released where there is no drop target, the drop target did not accept
+    it, the menu of the right drag was canceled) is likewise canceled (#2463). If the drop was accepted
+    (including a transfer routed to a confirmation dialog), it is kept. When an external drop target
+    notifies `Performed DropEffect`, it is counted as carried even if the value is `NONE` (an optimized
+    move). If another note enters while the note is carried over until the end of the drag, canceling does
+    not crush that one. The note is taken **before** the default behavior without marks reads the cursor row
+    as a mark. The note is also updated when canceled in the confirmation dialog (no harm because the marks
+    themselves have not changed).
+  - What is remembered is **only the last 1 generation**, held one per window. It is not persisted. **When
+    operated with 0 marks, it is not overwritten** (the previous generation remains).
+  - It restores **only when displaying the same place as when saved.** The matching key is the entity path
+    of the item, the same rule as carrying marks across re-enumerations ([Updating the
+    list](../ui/listview.md#keeping-the-cursor-marks-and-scroll-position-across-updates-1407)). Without the
+    place as a condition, the marks would spread to the same path on another host or an item of the same
+    name in another folder, and the subsequent operation would go to a set wider than intended.
+  - The restore is a **replacement** (the marks currently on are removed). An item that disappeared by a
+    move or delete drops out of the target. When there is not a single matching item, nothing is changed
+    and a toast reports it.
+  - A mark hidden by the instant filter is not noted and is not removed by the restore either (what is
+    replaced is only the displayed rows, and when the filter is cleared the hidden marks return).
 
-#### カーソル以降をマーク
+#### Mark from Cursor to End
 
-- **動作**: 表示中の行のうち、カーソル行から末尾までを加算でマークする（`..` を除く）。既存の
-  マークは保持する。表示中の行だけが対象で、即時フィルターで隠れている行はマークしない。
-  実行後は[直前のマーク位置](#直前のマーク位置から範囲マーク)をカーソル行へ更新する。
-- **トリガー**: メニューバーの「編集 > カーソル以降をマーク」、コマンドパレット（`mark-to-end` /
-  `mark-below`）。**既定のキー割当は持たない**（`[keybindings]` に `mark-to-end` として
-  割り当てられる）。
+- **Behavior**: Of the displayed rows, adds marks from the cursor row to the end (excluding `..`). Existing
+  marks are kept. Only displayed rows are the target, and rows hidden by the instant filter are not marked.
+  After execution, it updates the [last mark position](#直前のマーク位置から範囲マーク) to the cursor row.
+- **Trigger**: "Edit > Mark from Cursor to End" in the menu bar and the command palette (`mark-to-end` /
+  `mark-below`). **It has no default key assignment** (it can be assigned as `mark-to-end` in
+  `[keybindings]`).
 
-#### カーソル以前をマーク
+#### Mark from Start to Cursor
 
-- **動作**: [カーソル以降をマーク](#カーソル以降をマーク)と逆方向で、表示中の行のうち先頭から
-  カーソル行までを加算でマークする（`..` を除く）。既存のマークは保持する。実行後は
-  [直前のマーク位置](#直前のマーク位置から範囲マーク)をカーソル行へ更新する。
-- **トリガー**: メニューバーの「編集 > カーソル以前をマーク」、コマンドパレット（`mark-to-start` /
-  `mark-above`）。**既定のキー割当は持たない**（`[keybindings]` に `mark-to-start` として
-  割り当てられる）。
+- **Behavior**: In the opposite direction to [Mark from Cursor to End](#カーソル以降をマーク), adds marks
+  from the head to the cursor row among the displayed rows (excluding `..`). Existing marks are kept. After
+  execution, it updates the [last mark position](#直前のマーク位置から範囲マーク) to the cursor row.
+- **Trigger**: "Edit > Mark from Start to Cursor" in the menu bar and the command palette (`mark-to-start`
+  / `mark-above`). **It has no default key assignment** (it can be assigned as `mark-to-start` in
+  `[keybindings]`).
 
-#### 直前のマーク位置から範囲マーク
+#### Mark Range from Last Mark
 
-- **動作**: 直前のマーク位置（下記）からカーソル行までを加算でマークする（`..` を除く）。実行後は
-  起点をカーソル行へ更新するため、同じコマンドを続けて押すとマークが伸びていく（PPx の
-  範囲マーク相当のコマンドと同種）。
-- **トリガー**: メニューバーの「編集 > 直前のマーク位置から範囲マーク」、コマンドパレット
-  （`mark-range-from-last` / `mark-range`）。**既定のキー割当は持たない**（`[keybindings]` に
-  `mark-range-from-last` として割り当てられる）。
-- **詳細**:
-  - 「直前のマーク位置」を更新するのは次の操作**だけ**である: `Space` によるマーク切り替え、
-    チェックボックスのクリック、マーク無し操作の既定動作（#1484）が行う 1 行マーク、支援技術の
-    Toggle による 1 行のマーク切り替え、および範囲マークの 3 コマンド自身（実行後にカーソル行へ
-    移す）。1 行の切り替えはマークを**外した**ときも更新する（その行が起点になる）。これ以外の
-    マーク操作——`Ctrl`/`Shift` クリック、`Shift`+矢印等のキーボード範囲選択（#1423）、
-    ラバーバンド（#838）、`Home`、マーク反転、パターン一括マーク、フォルダー比較マーク、
-    マーク復元——は更新しない。
-  - 起点は行番号でなく一覧内の項目（モデルの安定 ID）で覚えるため、並べ替え・フィルター・
-    差分更新を跨いで同じ項目を指し続ける。一覧が差し替わる（フォルダー移動など、モデルを
-    作り直す）と起点は消える。
-  - 起点が無い、または起点の項目が表示されていない（即時フィルターで隠れている・畳んだ
-    グループの中にある・削除された）ときは何も変えず、`toast-mark-range-no-anchor` で知らせる。
+- **Behavior**: Adds marks from the last mark position (below) to the cursor row (excluding `..`). After
+  execution it updates the origin to the cursor row, so pressing the same command repeatedly extends the
+  marks (the same kind as the command equivalent to PPx's range mark).
+- **Trigger**: "Edit > Mark Range from Last Mark" in the menu bar and the command palette
+  (`mark-range-from-last` / `mark-range`). **It has no default key assignment** (it can be assigned as
+  `mark-range-from-last` in `[keybindings]`).
+- **Details**:
+  - What updates the "last mark position" is **only** the following operations: toggling a mark with
+    `Space`, a click on a checkbox, the 1-row mark that the default behavior of an operation without marks
+    (#1484) performs, toggling the mark of 1 row by assistive technology's Toggle, and the 3 range mark
+    commands themselves (they move it to the cursor row after execution). The toggling of 1 row also
+    updates it when the mark was **removed** (that row becomes the origin). Mark operations other than these
+    — `Ctrl`/`Shift` clicks, keyboard range selection such as `Shift`+arrows (#1423), rubber-band (#838),
+    `Home`, Invert Marks, bulk marking by pattern, folder comparison mark, Restore Marks — do not update
+    it.
+  - The origin is remembered not by row number but by the item in the list (the stable ID of the model), so
+    it keeps pointing to the same item across sorting, filtering and differential updates. When the list is
+    replaced (a folder move, etc., where the model is rebuilt), the origin disappears.
+  - When there is no origin, or the item of the origin is not displayed (hidden by the instant filter, in a
+    collapsed group, or deleted), nothing is changed and `toast-mark-range-no-anchor` reports it.
 
-#### 同じ拡張子をマーク
+#### Mark Same Extension
 
-- **動作**: カーソル行と**同じ種別（ファイル/フォルダー）かつ同じ拡張子**の表示中の行を加算で
-  マークする（`..` を除く。Directory Opus の Select SIMILAR 相当、#1459 M2）。既存のマークは
-  保持する。拡張子は名前から取る（`FileItem::extension_str`。Google Drive / Box でも正しく
-  取れる）ので、種別・実体のあるファイルシステムを問わない。拡張子なし同士（`README` と
-  `LICENSE` のように、どちらも拡張子を持たない）も同じ扱いでマークする。
-- **トリガー**: メニューバーの「編集 > 同じ拡張子をマーク」、コマンドパレット
-  （`mark-same-extension` / `similar` / `same-ext`）。**既定のキー割当は持たない**
-  （`[keybindings]` に `mark-same-extension` として割り当てられる）。
-- **詳細**:
-  - 種別まで揃えるのは、拡張子が「その項目の種類の代理」として使われることが多いためである。
-    フォルダーとファイルがたまたま同じ文字列を拡張子欄に持っていても別種類として扱う。
-  - 名前の比較はアクティブペインのファイルシステムが返す名前同一性規則
-    （`NameEquivalence`）に従う。判定側は独自に大文字小文字を畳まない（#970）。
-  - 表示中の行だけが対象で、即時フィルターで隠れている行はマークしない。範囲マークの起点
-    （[直前のマーク位置](#直前のマーク位置から範囲マーク)）は動かさない。
-  - カーソルが無い、またはカーソル行が `..` のときは何もマークせず、`toast-mark-similar-no-cursor`
-    で知らせる。
+- **Behavior**: Adds marks to the displayed rows with **the same kind (file/folder) and the same
+  extension** as the cursor row (excluding `..`. Equivalent to Directory Opus's Select SIMILAR, #1459 M2).
+  Existing marks are kept. The extension is taken from the name (`FileItem::extension_str`; it is taken
+  correctly on Google Drive / Box too), so it does not depend on the kind or on the file system that has an
+  entity. Items without an extension (such as `README` and `LICENSE`, neither having an extension) are also
+  marked in the same way.
+- **Trigger**: "Edit > Mark Same Extension" in the menu bar and the command palette
+  (`mark-same-extension` / `similar` / `same-ext`). **It has no default key assignment** (it can be
+  assigned as `mark-same-extension` in `[keybindings]`).
+- **Details**:
+  - The kind is also matched because the extension is often used as "a proxy for the kind of the item." Even
+    if a folder and a file happen to have the same string in the extension field, they are treated as
+    different kinds.
+  - The comparison of names follows the name identity rule (`NameEquivalence`) that the active pane's file
+    system returns. The judging side does not fold case on its own (#970).
+  - Only displayed rows are the target, and rows hidden by the instant filter are not marked. The origin of
+    the range mark ([last mark position](#直前のマーク位置から範囲マーク)) is not moved.
+  - When there is no cursor, or the cursor row is `..`, nothing is marked and `toast-mark-similar-no-cursor`
+    reports it.
 
-#### 同じベース名をマーク
+#### Mark Same Base Name
 
-- **動作**: カーソル行と**同じベース名**（表示名の最後の `.` より前）の表示中の行を、種別を問わず
-  加算でマークする（`..` を除く。Directory Opus の Select SIMILARBASE 相当、#1459 M2）。既存の
-  マークは保持する。`a.psd` にカーソルがあれば `a.png` や、フォルダー `a` もマークする。
-  ベース名の切り出しは名前を文字列としてだけ扱い、`/` `\` を区切りとして読まない
-  （`Path::file_stem` とは違い、名前の中の区切り文字と同じ綴りで途中から千切れない）。
-- **トリガー**: メニューバーの「編集 > 同じベース名をマーク」、コマンドパレット
-  （`mark-same-basename` / `similar-base` / `same-base`）。**既定のキー割当は持たない**
-  （`[keybindings]` に `mark-same-basename` として割り当てられる）。
-- **詳細**:
-  - 種別を問わないのは、ベース名が一致する項目が「同じ物の派生（別形式で保存したファイル・
-    元になったフォルダー等）」であることを想定しているためで、
-    [同じ拡張子をマーク](#同じ拡張子をマーク)とは非対称な扱いになる。
-  - 名前の比較・表示中限定・起点を動かさない点は[同じ拡張子をマーク](#同じ拡張子をマーク)と
-    同じ。カーソルが無い、またはカーソル行が `..` のときも同様に何もマークせず、
-    `toast-mark-similar-no-cursor` で知らせる。
+- **Behavior**: Adds marks to the displayed rows with **the same base name** as the cursor row (the part of
+  the display name before the last `.`), regardless of kind (excluding `..`. Equivalent to Directory Opus's
+  Select SIMILARBASE, #1459 M2). Existing marks are kept. If the cursor is on `a.psd`, it also marks
+  `a.png` and a folder `a`. The extraction of the base name treats the name only as a string and does not
+  read `/` `\` as separators (unlike `Path::file_stem`, it is not torn off midway by a separator spelled
+  the same as one inside a name).
+- **Trigger**: "Edit > Mark Same Base Name" in the menu bar and the command palette
+  (`mark-same-basename` / `similar-base` / `same-base`). **It has no default key assignment** (it can be
+  assigned as `mark-same-basename` in `[keybindings]`).
+- **Details**:
+  - The kind is not asked because items whose base names match are assumed to be "derivatives of the same
+    thing (a file saved in another format, the folder it came from, etc.)," which makes the handling
+    asymmetric to [Mark Same Extension](#同じ拡張子をマーク).
+  - Name comparison, limiting to displayed rows, and not moving the origin are the same as [Mark Same
+    Extension](#同じ拡張子をマーク). Likewise, when there is no cursor or the cursor row is `..`, nothing is
+    marked and `toast-mark-similar-no-cursor` reports it.
 
-#### マークを逆ペインへ写す
+#### Copy Marks to Other Pane
 
-- **動作**: アクティブペインのマーク（表示中のチェック行）の**名前**を、逆ペインの同名の
-  表示中の行へマークとして写す（`..` を除く。Directory Opus の Select SOURCETODEST 相当、
-  #1459 M3）。既存のマークは保持する（加算）。
-- **トリガー**: メニューバーの「編集 > マークを逆ペインへ写す」、コマンドパレット
-  （`mark-copy-to-other` / `sourcetodest` / `mark-to-other`）。**既定のキー割当は持たない**。
-- **詳細**:
-  - 照合キーは**名前**（ペイン間ではパスが指す実体が違い、Google Drive / Box ではパスが
-    項目 ID なので照合キーにできない）。名前の同一性は両ペインの FS の厳しい方
-    （`NameEquivalence::stricter`）に従う。
-  - 転写先で即時フィルターに隠れた行と `..` はマークしない（表示中の行だけ）。転写元で
-    隠れているチェックも含めない（モデルが今持つチェックだけ）。
-  - アクティブペインは切り替えない。カーソル・範囲マークの起点も動かさない。
-  - 断る条件（この順、いずれもトーストで知らせ何も変えない）:
-    1. ペインが 2 未満（`toast-mark-copy-needs-dual`）。
-    2. どちらかのペインの現在パスが実フォルダーでない一覧（合成ビュー・セクション見出し・
-       合成ルート・ごみ箱・PC やコントロールパネルのようなファイルシステムでない Shell 名前空間、
-       `is_non_folder_listing`、#2289 / #2298）（`toast-mark-copy-synthetic-view`）。
-       名前で写す操作なので、合成ビューが絡むと別フォルダーの同名ファイルまで意図せず
-       広がるため（フォルダー比較・同期と同じ理由）。
-    3. 転写元にマークが 0 件（`toast-mark-copy-none`）。
-  - 成功時は転写先で名前が一致した表示中の行数（既にマーク済みの行を含む）を
-    `toast-mark-copy-marked` で、0 件でも知らせる（効いていないように見えるのを避ける、
-    フォルダー比較マークと同じ）。
+- **Behavior**: Copies the **names** of the marks (the checked displayed rows) of the active pane as marks
+  onto the displayed rows of the same names in the opposite pane (excluding `..`. Equivalent to Directory
+  Opus's Select SOURCETODEST, #1459 M3). Existing marks are kept (additive).
+- **Trigger**: "Edit > Copy Marks to Other Pane" in the menu bar and the command palette
+  (`mark-copy-to-other` / `sourcetodest` / `mark-to-other`). **It has no default key assignment.**
+- **Details**:
+  - The matching key is the **name** (between panes the entities the paths point to differ, and on Google
+    Drive / Box the path is an item ID, so it cannot be a matching key). The identity of names follows the
+    stricter of the file systems of both panes (`NameEquivalence::stricter`).
+  - Rows hidden by the instant filter at the copy destination, and `..`, are not marked (displayed rows
+    only). Checks hidden at the copy source are not included either (only the checks the model currently
+    holds).
+  - The active pane is not switched. The cursor and the origin of the range mark are not moved either.
+  - Refusal conditions (in this order; each reports with a toast and changes nothing):
+    1. Fewer than 2 panes (`toast-mark-copy-needs-dual`).
+    2. The current path of either pane is a list that is not a real folder (a synthesized view, a section
+       heading, a synthetic root, the Recycle Bin, a Shell namespace that is not a file system such as This
+       PC or Control Panel, `is_non_folder_listing`, #2289 / #2298) (`toast-mark-copy-synthetic-view`).
+       Because it is an operation that copies by name, a synthesized view being involved would
+       unintentionally spread to files of the same name in other folders (the same reason as folder
+       comparison and sync).
+    3. 0 marks at the copy source (`toast-mark-copy-none`).
+  - On success, the number of displayed rows whose names matched at the copy destination (including rows
+    already marked) is reported with `toast-mark-copy-marked`, even when it is 0 (to avoid it looking like
+    it had no effect; the same as the folder comparison mark).
 
-#### 逆ペインのマークを写す
+#### Copy Marks from Other Pane
 
-- **動作**: [マークを逆ペインへ写す](#マークを逆ペインへ写す)と逆方向（Directory Opus の
-  Select DESTTOSOURCE 相当、#1459 M3）。逆ペインのマークをアクティブペインへ写す。
-- **トリガー**: メニューバーの「編集 > 逆ペインのマークを写す」、コマンドパレット
-  （`mark-copy-from-other` / `desttosource` / `mark-from-other`）。**既定のキー割当は持たない**。
-- **詳細**: 照合キー・断る条件・トーストは
-  [マークを逆ペインへ写す](#マークを逆ペインへ写す)と同じ（向きだけが逆）。
+- **Behavior**: The opposite direction of [Copy Marks to Other Pane](#マークを逆ペインへ写す) (equivalent to
+  Directory Opus's Select DESTTOSOURCE, #1459 M3). Copies the marks of the opposite pane to the active
+  pane.
+- **Trigger**: "Edit > Copy Marks from Other Pane" in the menu bar and the command palette
+  (`mark-copy-from-other` / `desttosource` / `mark-from-other`). **It has no default key assignment.**
+- **Details**: The matching key, the refusal conditions and the toasts are the same as [Copy Marks to Other
+  Pane](#マークを逆ペインへ写す) (only the direction is reversed).
 
 #### フォルダー比較でマーク
 
