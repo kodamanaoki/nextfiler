@@ -17,15 +17,15 @@ use provider::{GoogleDriveProvider, extract_file_id};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-// ─── 共通ヘルパー ─────────────────────────────────────────────────────────────
+// ─── Common helpers ───────────────────────────────────────────────────────────
 
-/// provider レベルテスト用の HTTP クライアント。
+/// The HTTP client for provider-level tests.
 fn client() -> reqwest::Client {
     crate::infrastructure::http_client::new_client()
 }
 
-/// provider レベルテスト用の `CloudHttp` を借用で組み立てるためのマクロ。
-/// `token` はダミー（`AuthService` を要さず、モックサーバーはトークンを検証しない）。
+/// A macro for building the `CloudHttp` for provider-level tests by borrowing.
+/// `token` is a dummy (no `AuthService` is needed, and the mock server does not verify the token).
 macro_rules! http {
     ($client:expr, $url:expr) => {
         CloudHttp {
@@ -36,19 +36,21 @@ macro_rules! http {
     };
 }
 
-/// FS レベルテスト（`resolve_existing` / `resolve_virtual_path` / 件数ループ / 衝突解決）
-/// 用に、モックサーバー URL を注入した [`GoogleDriveFileSystem`] を作る。
+/// Builds a [`GoogleDriveFileSystem`] with the mock server URL injected, for FS-level tests
+/// (`resolve_existing` / `resolve_virtual_path` / the count loop / collision resolution).
 fn create_test_fs(url: &str) -> GoogleDriveFileSystem {
     let auth_service = auth_service_with_token("dummy_token", ServiceType::GoogleDrive);
     GoogleDriveFileSystem::new(auth_service).with_base_url(url)
 }
 
-// ─── 共通契約（Box と同型）─────────────────────────────────────────────────────
+// ─── Common contract (the same shape as Box) ──────────────────────────────────
 
-/// Google Drive を [`rest_cloud_test_support`] の契約ハーネスに掛けるためのケース記述。
+/// The case description for running Google Drive through the contract harness of
+/// [`rest_cloud_test_support`].
 ///
-/// 検証はハーネス側にあり、ここには Google Drive の URL と JSON の綴りだけを置く
-/// （size が JSON 文字列で返る点も、この本文がそのまま deserializer の検証になる）。
+/// The verification lives on the harness side, and only the URLs and the JSON spelling of Google
+/// Drive are placed here (for the point that size is returned as a JSON string too, this body
+/// serves directly as the verification of the deserializer).
 fn contract_case() -> RestCloudProviderCase {
     RestCloudProviderCase {
         label: "Google Drive",
@@ -58,23 +60,24 @@ fn contract_case() -> RestCloudProviderCase {
         root_id: "root",
         write_parent_id: "PARENT_ID",
         list: ListPageFixture {
-            // `createdTime`（#1748）と `shortcutDetails`（#1869）を要求していることまで
-            // URL で縛る。**一覧で要求していないと、フォルダーへのショートカットを
-            // フォルダーとして並べる材料がそもそも届かない**——応答の側だけを見ていると、
-            // モックが勝手に載せてくれるので気付けない。
+            // Pin down by the URL that `createdTime` (#1748) and `shortcutDetails` (#1869) are
+            // requested. **If the listing does not request them, the material for listing a
+            // shortcut to a folder as a folder never arrives in the first place** — looking only at
+            // the response side, the mock puts them in on its own and this goes unnoticed.
             url_pattern: r"^/files\?q=.*createdTime.*shortcutDetails",
             body: r#"{"files":[
                 {"id":"11","name":"docs","mimeType":"application/vnd.google-apps.folder"},
                 {"id":"22","name":"memo.txt","mimeType":"text/plain","size":"42","modifiedTime":"2024-01-02T03:04:05Z","createdTime":"2023-11-05T09:02:03Z"}
             ]}"#,
             file_modified_epoch: 1_704_164_645,
-            // 更新日時とは別の時刻にしてある（同値だと取り違えが緑になる）。
+            // A time different from the modified time (with an equal value, a mix-up would stay green).
             file_created_epoch: 1_699_174_923,
         },
         pagination: PaginationFixture {
-            // 1 ページ目は pageToken 無しの初回リクエスト。URL は `orderBy=folder,name` で
-            // 終わる（継続リクエストは末尾に `&pageToken=...` が付くため末尾アンカーで
-            // 相互排他になる）。nextPageToken を返して 2 ページ目へ続かせる。
+            // The first page is the initial request without a pageToken. The URL ends with
+            // `orderBy=folder,name` (a continuation request has `&pageToken=...` appended at the
+            // end, so the end anchor makes the two mutually exclusive). It returns nextPageToken to
+            // continue to the second page.
             page1_pattern: r"orderBy=folder,name$",
             page1_body: r#"{"nextPageToken":"P2","files":[{"id":"1","name":"a","mimeType":"text/plain"}]}"#,
             page2_pattern: r"pageToken=P2",
@@ -103,13 +106,13 @@ async fn google_drive_satisfies_the_rest_cloud_provider_api_contract() {
     rest_cloud_test_support::assert_api_contract::<GoogleDriveProvider>(&contract_case()).await;
 }
 
-// ─── 読み取り（provider レベル）─────────────────────────────────────────────────
+// ─── Reads (provider level) ───────────────────────────────────────────────────
 
-/// まだ続きがある場合、`list_page` は `nextPageToken` を継続カーソルとして返す。
+/// When there is more, `list_page` returns `nextPageToken` as the continuation cursor.
 ///
-/// カーソルには**そのページを取った親 id** が綴じ込まれる（#1869）。ショートカットの下を
-/// 列挙しているとき、2 ページ目の `q` を参照先の id で組み直すために要る。共通層は
-/// この値を素通しするだけなので、綴りは `list_page` の中だけで閉じている。
+/// **The parent id that the page was fetched with** is bound into the cursor (#1869). It is needed
+/// to rebuild the `q` of the second page with the target's id while enumerating under a shortcut.
+/// The common layer only passes this value through, so the spelling is closed within `list_page`.
 #[tokio::test]
 async fn test_list_page_returns_next_page_token() {
     let mut server = Server::new_async().await;
@@ -135,8 +138,8 @@ async fn test_list_page_returns_next_page_token() {
     assert_eq!(next, Some("root\u{1}TOKEN2".to_string()));
 }
 
-/// 403 + reason=ACCESS_TOKEN_SCOPE_INSUFFICIENT は生 JSON ではなく
-/// 再ログインを促す `AuthorizationScopeInsufficient` に落とす（#665）。
+/// 403 + reason=ACCESS_TOKEN_SCOPE_INSUFFICIENT falls to `AuthorizationScopeInsufficient`, which
+/// prompts a new sign-in, instead of raw JSON (#665).
 #[tokio::test]
 async fn test_list_page_scope_insufficient_maps_to_reauth_error() {
     let mut server = Server::new_async().await;
@@ -163,7 +166,7 @@ async fn test_list_page_scope_insufficient_maps_to_reauth_error() {
     }
 }
 
-/// スコープ不足以外の 403 は従来どおり `GoogleDriveError`（生本文込み）のままにする。
+/// A 403 other than insufficient scope stays as `GoogleDriveError` (with the raw body) as before.
 #[tokio::test]
 async fn test_list_page_other_403_stays_google_drive_error() {
     let mut server = Server::new_async().await;
@@ -191,12 +194,14 @@ async fn test_list_page_other_403_stays_google_drive_error() {
     }
 }
 
-/// `get_metadata` は単一 `/files/{id}` を引く（Box のような folder↔file フォールバック不要）。
-/// コピー元として渡る `gdrive://{id}` を裸 id に正規化して API を叩く（#462）。
+/// `get_metadata` looks up a single `/files/{id}` (no folder↔file fallback is needed, unlike Box).
+/// It normalizes the `gdrive://{id}` passed in as the copy source to a bare id and hits the API
+/// (#462).
 #[tokio::test]
 async fn test_get_metadata_strips_gdrive_scheme() {
     let mut server = Server::new_async().await;
-    // 裸 id `/files/ABC` のみにマッチ。剥がし損ねると `/files/gdrive://ABC` でマッチせず失敗する。
+    // Matches only the bare id `/files/ABC`. If the stripping failed, it would not match
+    // `/files/gdrive://ABC` and the test would fail.
     let m = server
         .mock("GET", Matcher::Regex(r"^/files/ABC".to_string()))
         .with_status(200)
@@ -217,11 +222,12 @@ async fn test_get_metadata_strips_gdrive_scheme() {
     m.assert_async().await;
 }
 
-/// 消えた項目の 404 は [`AppError::PathNotFound`] へ落とす（#1310）。
+/// A 404 for a vanished item falls to [`AppError::PathNotFound`] (#1310).
 ///
-/// 表示中フォルダーの自己削除判定は「確かに無い」と「判定不能」の区別だけを頼りに、畳んで祖先へ
-/// 飛ぶという後戻りできない動作を決める。生の `GoogleDriveError` のままだと判定不能に倒れて
-/// フォールバックが起きない。Graph / Dropbox / Box / WebDAV / SFTP / FTP は既に同じ形で返す。
+/// The self-deletion check of the displayed folder relies on the distinction between "certainly
+/// gone" and "undecidable" alone to decide the irreversible action of collapsing and jumping to an
+/// ancestor. With a raw `GoogleDriveError` it falls to undecidable and no fallback happens. Graph /
+/// Dropbox / Box / WebDAV / SFTP / FTP already return it in the same shape.
 #[tokio::test]
 async fn test_get_metadata_maps_404_to_path_not_found() {
     let mut server = Server::new_async().await;
@@ -243,13 +249,14 @@ async fn test_get_metadata_maps_404_to_path_not_found() {
         .expect_err("404 should error");
 
     match err {
-        AppError::PathNotFound(p) => assert!(p.contains("GONE"), "対象が分かること: {p}"),
+        AppError::PathNotFound(p) => assert!(p.contains("GONE"), "the target is named: {p}"),
         other => panic!("expected PathNotFound, got {other:?}"),
     }
 }
 
-/// 対照: 404 **以外**の失敗は従来どおり `GoogleDriveError`（生本文込み）のまま。ここまで
-/// `PathNotFound` に畳むと、サーバー障害や権限不足で表示中フォルダーから飛ばされる。
+/// Control: a failure **other than** 404 stays as `GoogleDriveError` (with the raw body) as before.
+/// If even these were folded into `PathNotFound`, a server failure or insufficient permission would
+/// throw the user out of the displayed folder.
 #[tokio::test]
 async fn test_get_metadata_keeps_other_failures_as_google_drive_error() {
     let mut server = Server::new_async().await;
@@ -277,13 +284,14 @@ async fn test_get_metadata_keeps_other_failures_as_google_drive_error() {
     }
 }
 
-/// ごみ箱内の項目（200 + `trashed: true`）は [`AppError::PathNotFound`] へ落とす（#2165）。
+/// An item in the trash (200 + `trashed: true`) falls to [`AppError::PathNotFound`] (#2165).
 ///
-/// 一覧は `trashed = false` で絞るのに `files/{id}` は見ないので、そのままだとタグ掃除も表示中
-/// フォルダーの消滅判定も「在る」と読む。Box はごみ箱内が 404 で「無い」なので、そこへ揃える。
+/// The listing filters with `trashed = false` but `files/{id}` does not look at it, so as it stood
+/// both the tag cleanup and the disappearance check of the displayed folder read "exists". In Box
+/// an item in the trash is 404 = "does not exist", so this is aligned with that.
 ///
-/// モックは `fields` に `trashed` を含む要求にしかマッチしない——要求しなければ応答に載らず、
-/// 判定の材料そのものが無い。
+/// The mock matches only requests whose `fields` contains `trashed` — if it is not requested it
+/// does not ride on the response, and there is no material for the decision at all.
 #[tokio::test]
 async fn test_get_metadata_maps_trashed_to_path_not_found() {
     let mut server = Server::new_async().await;
@@ -306,14 +314,14 @@ async fn test_get_metadata_maps_trashed_to_path_not_found() {
         .expect_err("trashed item should be reported as missing");
 
     match err {
-        AppError::PathNotFound(p) => assert!(p.contains("TRASHED"), "対象が分かること: {p}"),
+        AppError::PathNotFound(p) => assert!(p.contains("TRASHED"), "the target is named: {p}"),
         other => panic!("expected PathNotFound, got {other:?}"),
     }
     m.assert_async().await;
 }
 
-/// 対照: `trashed: false` は従来どおり項目を返す。`trashed` 欠落（要求しなかった応答）は
-/// `test_get_metadata_strips_gdrive_scheme` が同じ `Ok` を固定している。
+/// Control: `trashed: false` returns the item as before. A missing `trashed` (a response where it
+/// was not requested) is pinned to the same `Ok` by `test_get_metadata_strips_gdrive_scheme`.
 #[tokio::test]
 async fn test_get_metadata_keeps_untrashed_item() {
     let mut server = Server::new_async().await;
@@ -334,9 +342,9 @@ async fn test_get_metadata_keeps_untrashed_item() {
     assert_eq!(item.name, "live.txt");
 }
 
-/// FS レベル: `try_exists` はごみ箱内を `Ok(false)`、生きている項目を `Ok(true)` にする
-/// （#2165）。`get_metadata` の `PathNotFound` が `exists_from_lookup`（#2139）まで届くことを
-/// 固定する——タグ掃除が見るのはこの値。
+/// FS level: `try_exists` gives `Ok(false)` for an item in the trash and `Ok(true)` for a live item
+/// (#2165). It pins that the `PathNotFound` of `get_metadata` reaches `exists_from_lookup` (#2139)
+/// — this is the value the tag cleanup looks at.
 #[test]
 fn try_exists_is_false_for_a_trashed_item_and_true_otherwise() {
     let mut server = Server::new();
@@ -359,8 +367,8 @@ fn try_exists_is_false_for_a_trashed_item_and_true_otherwise() {
     assert!(fs.try_exists(Path::new("LIVE")).unwrap());
 }
 
-/// `open_read` は `gdrive://{id}` を裸 id に正規化して `/files/{id}?alt=media` をダウンロードする
-/// （#462, GD→ローカルコピー）。
+/// `open_read` normalizes `gdrive://{id}` to a bare id and downloads `/files/{id}?alt=media`
+/// (#462, GD→local copy).
 #[test]
 fn test_open_read_strips_gdrive_scheme() {
     use std::io::Read;
@@ -371,9 +379,9 @@ fn test_open_read_strips_gdrive_scheme() {
         .with_status(200)
         .with_body("hello drive")
         .create();
-    // **成功経路には 1 往復も足さない**（#1868 / PR#1876 レビュー P2）。名前を引くのは
-    // ネイティブ形式に当たって落ちたときだけで、普通のファイルのコピー・D&D・ハッシュは
-    // 従来どおり 1 往復で済む。
+    // **Not a single round trip is added to the success route** (#1868 / PR#1876 review P2). The
+    // name is looked up only when a native format was hit and failed; copy, D&D and hashing of an
+    // ordinary file still finish in one round trip as before.
     let name_probe = server
         .mock("GET", Matcher::Regex(r"^/files/ABC\?fields=".to_string()))
         .expect(0)
@@ -395,21 +403,24 @@ fn test_open_read_strips_gdrive_scheme() {
     name_probe.assert();
 }
 
-/// ネイティブ形式（Google ドキュメント等）の `open_read` は `GoogleDriveNotDownloadable`（#1868）。
+/// `open_read` of a native format (Google Docs and the like) gives `GoogleDriveNotDownloadable`
+/// (#1868).
 ///
-/// 本文は実測（2026-08-26、`application/vnd.google-apps.document` に `?alt=media`）をそのまま
-/// 写したもの。**フォルダーに投げても同じ本文が返る**ので、この 1 本が両方を覆う。
+/// The body is a copy of a measurement (2026-08-26, `?alt=media` on
+/// `application/vnd.google-apps.document`) as it is. **The same body comes back even when thrown at
+/// a folder**, so this one covers both.
 ///
-/// **種別を確かめる往復は #1868 では足していない。** Box は引っ掛かる signal が無く
-/// `/web_links/{id}` を撃つ必要があった（#1864）が、Drive は応答本文が理由を名乗る。
+/// **No round trip to check the kind was added in #1868.** Box had no signal to catch on and had
+/// to fire `/web_links/{id}` (#1864), but with Drive the response body names the reason.
 ///
-/// ここで `?fields=` が 1 本飛ぶのは **#1869 のショートカット探索**で、#1868 とは別の理由
-/// （失敗したら参照先で引き直す）。ネイティブ形式は `shortcutDetails` を持たないので
-/// 参照先は `None` になり、**最初の 403 の診断がそのまま残る**。
+/// The one `?fields=` request fired here is the **shortcut lookup of #1869**, for a reason separate
+/// from #1868 (retry on the target after a failure). A native format has no `shortcutDetails`, so
+/// the target is `None` and **the diagnosis of the first 403 remains as it is**.
 ///
-/// **その 1 本に名前を相乗りさせる**（PR#1876 レビュー P2）。`SHORTCUT_FIELDS` は元から
-/// `name` を含むので、名前のために往復は増えない——`gd_shortcut_probe` の `expect(1)` が
-/// それを固定する（名前用に 2 本目を撃つ実装にすると期待数を超えて落ちる）。
+/// **The name rides on that one request** (PR#1876 review P2). `SHORTCUT_FIELDS` already contains
+/// `name`, so no round trip is added for the name — the `expect(1)` of `gd_shortcut_probe` pins
+/// that (an implementation that fires a second request for the name would exceed the expected
+/// count and fail).
 #[test]
 fn test_open_read_native_google_doc_is_not_downloadable() {
     let mut server = Server::new();
@@ -420,7 +431,8 @@ fn test_open_read_native_google_doc_is_not_downloadable() {
             r#"{"error":{"code":403,"message":"Only files with binary content can be downloaded. Use Export with Docs Editors files.","errors":[{"message":"Only files with binary content can be downloaded. Use Export with Docs Editors files.","domain":"global","reason":"fileNotDownloadable","location":"alt","locationType":"parameter"}]}}"#,
         )
         .create();
-    // #1869 の探索。ショートカットではないので参照先は `None` になり、`name` だけが効く。
+    // The lookup of #1869. It is not a shortcut, so the target is `None` and only `name` takes
+    // effect.
     let probe = gd_shortcut_probe(
         &mut server,
         "DOC",
@@ -433,13 +445,13 @@ fn test_open_read_native_google_doc_is_not_downloadable() {
     let err = provider
         .open_read(&http!(client, url), Path::new("gdrive://DOC"))
         .err()
-        .expect("ネイティブ形式は読めないので Err になるはず");
+        .expect("a native format cannot be read, so it should be Err");
 
     match err {
         AppError::GoogleDriveNotDownloadable(name) => assert_eq!(
             name.as_deref(),
             Some("EU5 doc"),
-            "どれを書き出せばいいか分かるよう名前を運ぶこと"
+            "the name must be carried so that it is clear which one to export"
         ),
         other => panic!("expected GoogleDriveNotDownloadable, got {other:?}"),
     }
@@ -447,12 +459,14 @@ fn test_open_read_native_google_doc_is_not_downloadable() {
     probe.assert();
 }
 
-/// **名前を引けなくても種別の判定は変わらない**（PR#1876 レビュー P2）。
+/// **The kind decision does not change even when the name cannot be looked up** (PR#1876 review
+/// P2).
 ///
-/// 名前は「あると助かる」ものであって、拒否の理由そのものではない。探索が落ちたときに元の
-/// エラーを別物へすり替えると、直前の 403 が言っている内容を捨てることになる。`None` のまま
-/// 名前に触れない文言（`error-google-drive-not-downloadable`）で出す——**id を代わりに
-/// 埋めない**のは、`1a2B3c…` が利用者にとって雑音でしかないから（#1427）。
+/// The name is a "nice to have", not the reason for the refusal itself. If the original error were
+/// swapped for something else when the lookup fails, what the preceding 403 says would be thrown
+/// away. It stays `None` and is shown with the wording that does not touch the name
+/// (`error-google-drive-not-downloadable`) — **the id is not filled in instead** because
+/// `1a2B3c…` is only noise to the user (#1427).
 #[test]
 fn test_open_read_native_google_doc_without_a_resolvable_name() {
     let mut server = Server::new();
@@ -461,7 +475,7 @@ fn test_open_read_native_google_doc_without_a_resolvable_name() {
         .with_status(403)
         .with_body(r#"{"error":{"code":403,"errors":[{"reason":"fileNotDownloadable"}]}}"#)
         .create();
-    // 探索そのものが失敗する（通信断・認証切れ・404 の代表）。
+    // The lookup itself fails (a stand-in for a connection loss, expired authentication, 404).
     let probe = server
         .mock(
             "GET",
@@ -478,25 +492,27 @@ fn test_open_read_native_google_doc_without_a_resolvable_name() {
     let err = provider
         .open_read(&http!(client, url), Path::new("gdrive://DOC"))
         .err()
-        .expect("ネイティブ形式は読めないので Err になるはず");
+        .expect("a native format cannot be read, so it should be Err");
 
     assert!(
         matches!(err, AppError::GoogleDriveNotDownloadable(None)),
-        "名前が引けなくても GoogleDriveNotDownloadable のままであること: {err:?}"
+        "it must stay GoogleDriveNotDownloadable even if the name cannot be looked up: {err:?}"
     );
     probe.assert();
 }
 
-/// **スコープ不足の 403 は従来どおり再ログインを促す**（#1868）。
+/// **A 403 for insufficient scope still prompts a new sign-in as before** (#1868).
 ///
-/// 本件の直しは同じ 403 にもう 1 本の規則を足すものなので、先に在った分岐を食わないことを
-/// 固定する。ここが逆転すると、本当に権限が足りていないときに「ブラウザーで書き出せ」と
-/// 案内することになり、#1868 と逆向きの誤誘導になる。
+/// The fix for this issue adds one more rule to the same 403, so this pins that it does not eat the
+/// branch that existed earlier. If this were reversed, when the permission is truly insufficient
+/// the user would be told to "export in the browser", a misdirection in the opposite direction of
+/// #1868.
 #[test]
 fn test_open_read_scope_insufficient_still_asks_for_relogin() {
     let mut server = Server::new();
-    // #1869 の探索は失敗の種類を問わず飛ぶ。ショートカットでなければ**最初の失敗**が
-    // そのまま返るので、スコープ不足の診断が「参照先を引けなかった」に化けない。
+    // The lookup of #1869 fires regardless of the kind of failure. If it is not a shortcut,
+    // **the first failure** is returned as it is, so the insufficient-scope diagnosis does not turn
+    // into "could not look up the target".
     let probe = gd_shortcut_probe(
         &mut server,
         "ABC",
@@ -525,11 +541,13 @@ fn test_open_read_scope_insufficient_still_asks_for_relogin() {
     probe.assert();
 }
 
-/// **`fileNotDownloadable` を含んでいても 403 でなければ落とさない**（#1868）。
+/// **Even if `fileNotDownloadable` is contained, it is not mapped unless the status is 403**
+/// (#1868).
 ///
-/// 判定は「その綴りが在るか」と「403 か」の 2 つで、`contains` だけを見る形に緩めると
-/// この test は同じ答えを返してしまう。Drive がこの理由を返すのは実測でも 403 のときだけ
-/// （`?alt=media` / `export`）なので、状態も規則の一部だと明示しておく。
+/// The decision consists of two things, "is that spelling present" and "is it a 403"; if it were
+/// loosened to look only at `contains`, this test would return the same answer. Drive returns this
+/// reason only with a 403 even by measurement (`?alt=media` / `export`), so it is made explicit
+/// that the status is part of the rule too.
 #[test]
 fn test_open_read_not_downloadable_wording_outside_403_stays_raw() {
     let mut server = Server::new();
@@ -559,8 +577,8 @@ fn test_open_read_not_downloadable_wording_outside_403_stays_raw() {
     probe.assert();
 }
 
-/// 単一セグメントの Google Drive パスに対し、**ルートまで**祖先を辿ってチェーンにする
-/// （#1778。複数親モデルの先頭親を採用）。
+/// For a single-segment Google Drive path, walks the ancestors **up to the root** to make a chain
+/// (#1778. The first parent of the multiple-parents model is adopted).
 #[test]
 fn test_resolve_virtual_path_fills_parent_chain() {
     let mut server = Server::new();
@@ -580,7 +598,7 @@ fn test_resolve_virtual_path_fills_parent_chain() {
     match resolved {
         VirtualPath::GoogleDrive { segments } => {
             assert_eq!(segments.len(), 2);
-            // 親はルート(root) なので表示名は "Google Drive" に正規化される
+            // The parent is the root (root), so the display name is normalized to "Google Drive".
             assert_eq!(
                 segments[0],
                 ("root".to_string(), "Google Drive".to_string())
@@ -591,11 +609,13 @@ fn test_resolve_virtual_path_fills_parent_chain() {
     }
 }
 
-/// 祖先が何段あってもルートまで辿る（#1778）。段ごとに `files.get` が 1 回ずつ要る。
+/// However many levels of ancestors there are, it walks up to the root (#1778). One `files.get` is
+/// needed per level.
 ///
-/// **`parents` が返すのは直親の id だけ**なので、名前は 1 段ごとに引き直すしかない
-/// （`path_collection` が全段返る Box とはここが違う）。1 段で止めていた頃は、深いところに
-/// 置いたファイルの「場所」が親フォルダー 1 つぶんしか出せなかった。
+/// **`parents` returns only the id of the direct parent**, so the names have no choice but to be
+/// looked up again for every level (this is where it differs from Box, where `path_collection`
+/// returns all levels). When it stopped at one level, the "location" of a file placed deep could
+/// show only one parent folder's worth.
 #[test]
 fn test_resolve_virtual_path_walks_every_hop_to_the_root() {
     let mut server = Server::new();
@@ -646,11 +666,12 @@ fn test_resolve_virtual_path_walks_every_hop_to_the_root() {
     work.assert();
 }
 
-/// 祖先は**1 回しか引かない**——同じフォルダーに入った 2 件を続けて補完しても、共有する
-/// 祖先の `files.get` は 1 回で済む（#1778）。
+/// Ancestors are **looked up only once** — even when two items in the same folder are completed in
+/// succession, the `files.get` of the shared ancestor finishes in one call (#1778).
 ///
-/// タグの横断集約は 1 件ごとに補完を要求するので、ここが効かないと往復は件数×深さになる。
-/// **起点の項目自身は覚えない**ことも対で見る（覚えるとファイルの改名を引きずるだけ）。
+/// The cross-cutting aggregation of tags requests a completion for each item, so if this does not
+/// work the round trips become count × depth. It also checks as a pair that **the origin item
+/// itself is not remembered** (remembering it would only drag along a file rename).
 #[test]
 fn test_resolve_virtual_path_shares_ancestors_between_items() {
     let mut server = Server::new();
@@ -682,7 +703,7 @@ fn test_resolve_virtual_path_shares_ancestors_between_items() {
         });
         match resolved {
             VirtualPath::GoogleDrive { segments } => {
-                assert_eq!(segments.len(), 3, "{id} のチェーンはルートまで揃う");
+                assert_eq!(segments.len(), 3, "the chain of {id} reaches the root");
                 assert_eq!(segments[1], ("work".to_string(), "work".to_string()));
             }
             other => panic!("expected GoogleDrive variant, got {other:?}"),
@@ -690,15 +711,16 @@ fn test_resolve_virtual_path_shares_ancestors_between_items() {
     }
     first.assert();
     second.assert();
-    // 2 件が共有する祖先は覚え書きから返る。
+    // The ancestor shared by the 2 items is returned from the memo.
     shared.assert();
 }
 
-/// 途中の `files.get` が失敗したら**入力のまま**返す（#1778）。
+/// If a `files.get` midway fails, the input is returned **as it is** (#1778).
 ///
-/// そこまでのチェーンを返すと「途中から始まる絶対所在」になる。しかもそれは自己整合するので、
-/// 受け取り側の照合（`item_location_of` がアドレス欄と突き合わせる）でも気付けない——
-/// 上の階層が消えた場所が、正しい所在として画面に出てしまう。
+/// Returning the chain up to that point would make an "absolute location that starts midway". And
+/// since it is self-consistent, even the receiving side's matching (`item_location_of` compares it
+/// with the address bar) cannot notice — a place with the upper levels gone would be shown on the
+/// screen as a correct location.
 #[test]
 fn test_resolve_virtual_path_keeps_input_when_a_hop_fails() {
     let mut server = Server::new();
@@ -726,7 +748,8 @@ fn test_resolve_virtual_path_keeps_input_when_a_hop_fails() {
     }
 }
 
-/// 親が自分を指す応答でも止まる（#1778）。上限に当たったチェーンは閉じていないので使わない。
+/// It stops even on a response where the parent points to itself (#1778). A chain that hit the limit
+/// is not closed, so it is not used.
 #[test]
 fn test_resolve_virtual_path_stops_on_a_cyclic_parent() {
     let mut server = Server::new();
@@ -751,12 +774,14 @@ fn test_resolve_virtual_path_stops_on_a_cyclic_parent() {
     }
 }
 
-/// `parents` が返す**ルートの実 id** は `("root", "Google Drive")` へ揃える（#1778）。
+/// **The real id of the root** that `parents` returns is aligned to `("root", "Google Drive")`
+/// (#1778).
 ///
-/// Drive が返すのは `root` エイリアスではなく実 id なので、そのまま載せると頭が
-/// `(0AJ…, "マイドライブ")` になる。ツリーから降りて着いた同じ場所の頭は
-/// `("root", "Google Drive")` なので、**同じ場所の綴りが 2 通り**になってアドレス欄・
-/// パンくず・「場所」列が経路で食い違う（#1779 と同型）。
+/// What Drive returns is not the `root` alias but the real id, so if it were put in as it is, the
+/// head would be `(0AJ…, "マイドライブ")` (Drive's own name for My Drive, in Japanese). The head
+/// of the same place reached by descending from the tree is `("root", "Google Drive")`, so
+/// **the same place gets two spellings** and the address bar, the breadcrumbs and the "location"
+/// column disagree depending on the route (the same shape as #1779).
 #[test]
 fn test_resolve_virtual_path_normalizes_the_real_root_id() {
     let mut server = Server::new();
@@ -772,7 +797,7 @@ fn test_resolve_virtual_path_normalizes_the_real_root_id() {
             r#"{"id":"0AJreal","name":"マイドライブ","mimeType":"application/vnd.google-apps.folder"}"#,
         )
         .create();
-    // `fileId=root` はエイリアス。ここで実 id が分かる（アカウントごとに不変）。
+    // `fileId=root` is an alias. The real id becomes known here (it does not change per account).
     let _root_alias = server
         .mock("GET", Matcher::Regex(r"^/files/root".to_string()))
         .with_status(200)
@@ -800,11 +825,12 @@ fn test_resolve_virtual_path_normalizes_the_real_root_id() {
     }
 }
 
-/// 親を 1 つも持たない項目（「共有アイテム」に置かれたもの）は、自分 1 段が**完全なチェーン**
-/// なのでそのまま返す（#1778）。所在が出ないのは正しい。
+/// An item with no parent at all (one placed in "Shared with me") is returned as it is, because its
+/// own single level is a **complete chain** (#1778). It is correct that no location is shown.
 ///
-/// **ルートの実 id と照らして違うことを確かめてから**そのまま返す——「親が無い」だけで
-/// ルート扱いにすると、共有された項目がアカウントのルート直下に置かれているように見える。
+/// It is returned as it is **after checking that it differs from the real id of the root** — if it
+/// were treated as the root merely because it "has no parent", a shared item would look as if it
+/// were placed directly under the root of the account.
 #[test]
 fn test_resolve_virtual_path_accepts_a_parentless_item() {
     let mut server = Server::new();
@@ -837,9 +863,10 @@ fn test_resolve_virtual_path_accepts_a_parentless_item() {
     }
 }
 
-// ─── 書き込み（provider レベル）─────────────────────────────────────────────────
+// ─── Writes (provider level) ──────────────────────────────────────────────────
 
-/// `create_dir` は `POST /files` で作成し、新しい実 id を返す（入れ子コピーの親伝播に必須）。
+/// `create_dir` creates with `POST /files` and returns the new real id (essential for propagating
+/// the parent in a nested copy).
 #[tokio::test]
 async fn test_create_dir_returns_real_id() {
     let mut server = Server::new_async().await;
@@ -855,7 +882,8 @@ async fn test_create_dir_returns_real_id() {
     let url = server.url();
     let client = client();
     let provider = GoogleDriveProvider::create();
-    // 親 id 直下に "sub" を作成する。親と名前は分かれたまま渡る（#1855）。
+    // Create "sub" directly under the parent id. The parent and the name are passed separately
+    // (#1855).
     let created = provider
         .create_dir(&http!(client, url), Path::new("PARENT_ID"), "sub")
         .await
@@ -864,16 +892,17 @@ async fn test_create_dir_returns_real_id() {
     assert_eq!(created, PathBuf::from("NEW_DIR_ID"));
 }
 
-/// **区切りを含む名前でも親 id が壊れない**（#1855）。
+/// **The parent id does not break even for a name containing separators** (#1855).
 ///
-/// Drive は項目名に `/` と `\` を許す。以前は `create_dir` が「親と名前を連結した 1 本のパス」
-/// を受けて `Path::file_name()` / `Path::parent()` で割り戻していたので、`a/b` は名前が `b`・
-/// 親が `PARENT_ID/a`（実在しない id）になり `POST /files` が 404 で落ちていた。Windows の
-/// `Path` は `\` も区切りとして扱うため、**円記号でも同じ割れ方**をする。
+/// Drive allows `/` and `\` in an item name. Previously `create_dir` received "a single path that
+/// concatenated the parent and the name" and split it back with `Path::file_name()` /
+/// `Path::parent()`, so for `a/b` the name became `b` and the parent became `PARENT_ID/a` (a
+/// nonexistent id), and `POST /files` failed with 404. The Windows `Path` also treats `\` as a
+/// separator, so **a backslash splits the same way**.
 ///
-/// 測るのは綴りではなく**要求の中身**——`name` が打たれたとおりで、`parents` が親 id そのもの
-/// であること。ここが割り戻しへ戻ると `name` も `parents` も同時に変わるので、本文を完全一致で
-/// 見れば必ず落ちる。
+/// What is measured is not the spelling but **the contents of the request** — that `name` is as
+/// typed and `parents` is the parent id itself. If this reverted to splitting back, both `name` and
+/// `parents` would change at the same time, so checking the body for an exact match always fails.
 #[tokio::test]
 async fn create_dir_keeps_the_parent_id_for_names_containing_separators() {
     for name in ["a/b", "a\\b", "2026/08 の記録"] {
@@ -901,17 +930,19 @@ async fn create_dir_keeps_the_parent_id_for_names_containing_separators() {
         let created = provider
             .create_dir(&http!(client, url), Path::new("gdrive://PARENT_ID"), name)
             .await
-            .unwrap_or_else(|e| panic!("create_dir({name:?}) が失敗した: {e}"));
+            .unwrap_or_else(|e| panic!("create_dir({name:?}) failed: {e}"));
 
-        assert_eq!(created, PathBuf::from("NEW_DIR_ID"), "名前: {name:?}");
+        assert_eq!(created, PathBuf::from("NEW_DIR_ID"), "name: {name:?}");
         m.assert_async().await;
     }
 }
 
-/// 親の綴りが空ならマイドライブのルート（`root`）へ作る（従来からの既定）。
+/// If the parent's spelling is empty, it is created at the root of My Drive (`root`) (the default
+/// from before).
 ///
-/// 割り戻しをやめた後もこのフォールバックが残っていることを固定する——`parent()` が `None` を
-/// 返すかどうかで決めていた分岐を、`extract_file_id` の結果が空かどうかへ移してある。
+/// This pins that the fallback remains even after the split-back was dropped — the branch that was
+/// decided by whether `parent()` returned `None` has been moved to whether the result of
+/// `extract_file_id` is empty.
 #[tokio::test]
 async fn create_dir_falls_back_to_the_drive_root_when_the_parent_is_empty() {
     let mut server = Server::new_async().await;
@@ -938,7 +969,8 @@ async fn create_dir_falls_back_to_the_drive_root_when_the_parent_is_empty() {
     m.assert_async().await;
 }
 
-/// 名前が空なら往復せずに弾く（作る先の無い要求を Drive へ投げない）。
+/// An empty name is rejected without a round trip (a request with nothing to create is not thrown
+/// at Drive).
 #[tokio::test]
 async fn create_dir_rejects_an_empty_name_without_a_round_trip() {
     let mut server = Server::new_async().await;
@@ -950,22 +982,24 @@ async fn create_dir_rejects_an_empty_name_without_a_round_trip() {
     let err = provider
         .create_dir(&http!(client, url), Path::new("PARENT_ID"), "")
         .await
-        .expect_err("名前が無ければ失敗すること");
+        .expect_err("it must fail without a name");
     assert!(
         matches!(err, AppError::InvalidPath(_)),
-        "InvalidPath で返ること: {err:?}"
+        "it must be returned as InvalidPath: {err:?}"
     );
     never.assert_async().await;
 }
 
-/// `resolve_existing`（WritableFileSystem 経由）は最小応答 `{"files":[{"id":...}]}`
-/// （fields=files(id) に対し name/mimeType を含まない）を parse し、実 id を返す。
-/// DriveFile で受けると JSON parse error になるため #455 のレビュー指摘 P1 の回帰防止。
+/// `resolve_existing` (via WritableFileSystem) parses the minimal response `{"files":[{"id":...}]}`
+/// (which, for fields=files(id), contains no name/mimeType) and returns the real id. Receiving it
+/// as a DriveFile would cause a JSON parse error, so this prevents a regression of the review
+/// finding P1 of #455.
 #[test]
 fn test_resolve_existing_matches_name() {
     let mut server = Server::new();
-    // name フィルタークエリ（`name = 'foo.txt'`）を含むことだけを緩く確認する。
-    // 要求フィールドは一覧と同じ（#1153 で `files(id)` から拡張）ので、応答も一覧と同形。
+    // Loosely check only that it contains the name-filter query (`name = 'foo.txt'`).
+    // The requested fields are the same as the listing (extended from `files(id)` in #1153), so the
+    // response has the same shape as the listing.
     let _found = server
         .mock(
             "GET",
@@ -982,19 +1016,21 @@ fn test_resolve_existing_matches_name() {
     assert_eq!(found, Some(PathBuf::from("REAL_FILE_ID")));
 }
 
-/// 衝突検出の `q` は**バックスラッシュも潰す**（#1855。実機で発見）。
+/// The `q` of collision detection **also escapes backslashes** (#1855. Found in-app).
 ///
-/// Drive は `q` の文字列リテラルで `\` をエスケープ文字として読む。`x\y` をそのまま埋めると
-/// `name = 'x\y'` になり、`\y` が不正なエスケープとして **400 Invalid Value** が返る（実測
-/// 2026-08-25、実アカウント）。ここは `\` を名前に持てる FS なので、到達するのは特殊な話では
-/// ない——**その名前のフォルダーを最初にコピーしようとした 1 回**で出る。
+/// Drive reads `\` as the escape character in a string literal of `q`. Embedding `x\y` as it is
+/// gives `name = 'x\y'`, and `\y` is an invalid escape, so **400 Invalid Value** is returned
+/// (measurement 2026-08-25, real account). This is an FS where `\` can be in a name, so reaching
+/// it is nothing special — it shows up on **the first attempt to copy a folder with such a name**.
 ///
-/// 測るのは綴りではなく**送り出された `q`**（percent-encode 後）。`%5C%5C` が 1 つに戻れば
-/// 落ちる。両方入りの `a\'b` も見るのは、退避の順序が逆だと `\\'` になってリテラルが閉じるため
-/// （`escape_drive_literal` の単体テストと同じ関心を、実際の要求の側からも縛る）。
+/// What is measured is not the spelling but **the `q` that was sent out** (after percent-encoding).
+/// It fails if `%5C%5C` goes back to a single one. The `a\'b` that has both is also checked because,
+/// with the reverse order of setting aside, it would become `\\'` and the literal would close (this
+/// binds the same concern as the unit test of `escape_drive_literal` from the side of the actual
+/// request).
 #[test]
 fn resolve_existing_escapes_backslashes_in_the_name() {
-    // (名前, `q` に現れるべき percent-encode 済みリテラル)
+    // (name, the percent-encoded literal that should appear in `q`)
     for (name, encoded) in [
         (r"x\y", "%27x%5C%5Cy%27"),
         (r"a\'b", "%27a%5C%5C%5C%27b%27"),
@@ -1010,13 +1046,13 @@ fn resolve_existing_escapes_backslashes_in_the_name() {
         let fs = create_test_fs(&server.url());
         let found = fs
             .resolve_existing(Path::new("PARENT_ID"), name)
-            .unwrap_or_else(|e| panic!("resolve_existing({name:?}) が失敗した: {e}"));
-        assert_eq!(found, Some(PathBuf::from("HIT")), "名前: {name:?}");
+            .unwrap_or_else(|e| panic!("resolve_existing({name:?}) failed: {e}"));
+        assert_eq!(found, Some(PathBuf::from("HIT")), "name: {name:?}");
         m.assert();
     }
 }
 
-/// 同名が存在しない場合は `None` を返す。
+/// Returns `None` when no item of the same name exists.
 #[test]
 fn test_resolve_existing_not_found() {
     let mut server = Server::new();
@@ -1033,12 +1069,13 @@ fn test_resolve_existing_not_found() {
     assert_eq!(missing, None);
 }
 
-/// `rename` は `PATCH /files/{id}`（単一エンドポイント）で名前を更新する。
-/// `gdrive://{id}` を裸 id に正規化する（#462）。
+/// `rename` updates the name with `PATCH /files/{id}` (a single endpoint). It normalizes
+/// `gdrive://{id}` to a bare id (#462).
 ///
-/// 現在の更新日時が読めなかったときは **`name` だけを送る**（#1845）。載せる値が無いことを
-/// 理由に現在時刻で埋めると、「日時が揃っている」ように見えて実際は改名時刻を書いただけになる
-/// （`copy_one` の同じ規約）。
+/// When the current modified time could not be read, **only `name` is sent** (#1845). If it were
+/// filled with the current time on the grounds that there is no value to put in, it would look as
+/// if "the date-times are aligned" while in fact only the rename time had been written (the same
+/// convention as `copy_one`).
 #[tokio::test]
 async fn test_rename_strips_gdrive_scheme() {
     let mut server = Server::new_async().await;
@@ -1066,11 +1103,13 @@ async fn test_rename_strips_gdrive_scheme() {
     m.assert_async().await;
 }
 
-/// **改名は更新日時を進めるので、同じ PATCH に現在の日時を載せて打ち消す**（#1845）。
+/// **A rename advances the modified time, so the current date-time is put in the same PATCH to
+/// cancel it** (#1845).
 ///
-/// 実測 2026-08-23: `{"name":...}` だけの PATCH で `modifiedTime` が現在時刻になり、同じ body に
-/// `modifiedTime` を足すと保たれた。改名のあとに `update_modified_time` を撃つ形でも結果は
-/// 同じだが 1 往復増えるので、**PATCH は 1 本**であることまで見張る。
+/// Measurement 2026-08-23: a PATCH of only `{"name":...}` made `modifiedTime` the current time, and
+/// adding `modifiedTime` to the same body preserved it. Firing `update_modified_time` after the
+/// rename gives the same result but adds one round trip, so it also watches that there is **just
+/// one PATCH**.
 #[tokio::test]
 async fn test_rename_carries_the_current_modified_time_in_the_same_patch() {
     let mut server = Server::new_async().await;
@@ -1101,7 +1140,7 @@ async fn test_rename_carries_the_current_modified_time_in_the_same_patch() {
     m.assert_async().await;
 }
 
-/// `delete_one` は `DELETE /files/{id}`（単一エンドポイント）で削除する。
+/// `delete_one` deletes with `DELETE /files/{id}` (a single endpoint).
 #[tokio::test]
 async fn test_delete_one_strips_gdrive_scheme() {
     let mut server = Server::new_async().await;
@@ -1121,11 +1160,12 @@ async fn test_delete_one_strips_gdrive_scheme() {
     m.assert_async().await;
 }
 
-/// `move_one` は複数親モデル: 現在の親を GET し、`addParents`/`removeParents` で付け替える。
+/// `move_one` uses the multiple-parents model: it GETs the current parents and re-parents with
+/// `addParents`/`removeParents`.
 #[tokio::test]
 async fn test_move_one_multi_parent() {
     let mut server = Server::new_async().await;
-    // 現在の親取得（fields=parents）
+    // Fetch the current parents (fields=parents).
     let _get = server
         .mock(
             "GET",
@@ -1135,7 +1175,7 @@ async fn test_move_one_multi_parent() {
         .with_body(r#"{"parents":["OLD_PARENT"]}"#)
         .create_async()
         .await;
-    // 付け替え PATCH: addParents=NEW_PARENT, removeParents=OLD_PARENT
+    // The re-parenting PATCH: addParents=NEW_PARENT, removeParents=OLD_PARENT
     let patch = server
         .mock("PATCH", Matcher::Regex(r"^/files/20".to_string()))
         .match_query(Matcher::AllOf(vec![
@@ -1163,11 +1203,13 @@ async fn test_move_one_multi_parent() {
     patch.assert_async().await;
 }
 
-/// `update_modified_time` も `gdrive://{id}` を裸 id に正規化して `PATCH /files/{id}` する（#462）。
+/// `update_modified_time` also normalizes `gdrive://{id}` to a bare id and does
+/// `PATCH /files/{id}` (#462).
 #[tokio::test]
 async fn test_update_modified_time_strips_gdrive_scheme() {
     let mut server = Server::new_async().await;
-    // 裸 id `/files/ABC` のみにマッチ。剥がし損ねると `/files/gdrive://ABC` でマッチせず失敗する。
+    // Matches only the bare id `/files/ABC`. If the stripping failed, it would not match
+    // `/files/gdrive://ABC` and the test would fail.
     let mock = server
         .mock("PATCH", Matcher::Regex(r"^/files/ABC".to_string()))
         .with_status(200)
@@ -1189,12 +1231,13 @@ async fn test_update_modified_time_strips_gdrive_scheme() {
     mock.assert_async().await;
 }
 
-/// サイズ不明 × 書き込み量が `SESSION_CHUNK_SIZE` の倍数でも、最終チャンクへの
-/// `308 Resume Incomplete`（＝未完了）を成功扱いしない（#1553 の回帰防止）。
+/// Even with an unknown size × a write amount that is a multiple of `SESSION_CHUNK_SIZE`, the
+/// `308 Resume Incomplete` (= incomplete) for the last chunk is not treated as a success
+/// (prevents a regression of #1553).
 ///
-/// 旧実装は終端をチャネル切断から推測しており、倍数のときは決定的に `is_last=false` に
-/// 外していた。GD は `is_last=false` の 308 を「中間チャンク受理」とみなすため、
-/// **未完了のアップロードが成功として通っていた**。
+/// The old implementation inferred the end from the channel disconnection, and for a multiple it
+/// deterministically missed it with `is_last=false`. GD regards a 308 with `is_last=false` as
+/// "intermediate chunk accepted", so **an incomplete upload was passing as a success**.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_open_write_session_rejects_308_on_last_chunk_of_exact_multiple() {
     use crate::infrastructure::upload_config::SESSION_CHUNK_SIZE;
@@ -1213,7 +1256,7 @@ async fn test_open_write_session_rejects_308_on_last_chunk_of_exact_multiple() {
         .await;
 
     let total = SESSION_CHUNK_SIZE * 2;
-    // 中間チャンク（総サイズ未確定）: 308 は受理・継続。
+    // Intermediate chunk (total size not yet fixed): 308 means accepted and continue.
     let first = server
         .mock("PUT", "/resumable-session")
         .match_header(
@@ -1224,7 +1267,7 @@ async fn test_open_write_session_rejects_308_on_last_chunk_of_exact_multiple() {
         .expect(1)
         .create_async()
         .await;
-    // 最終チャンク: 総サイズが確定し、308 なら未完了 → 失敗。
+    // Last chunk: the total size is fixed, and a 308 means incomplete → failure.
     let last = server
         .mock("PUT", "/resumable-session")
         .match_header(
@@ -1240,7 +1283,8 @@ async fn test_open_write_session_rejects_308_on_last_chunk_of_exact_multiple() {
     tokio::task::spawn_blocking(move || {
         let client = client();
         let provider = GoogleDriveProvider::create();
-        // size_hint = None → セッション経路（4 MB 超かもしれない側へ倒す契約）。
+        // size_hint = None → the session route (the contract that leans toward the side that may
+        // exceed 4 MB).
         let mut writer = provider
             .open_write(
                 &http!(client, url),
@@ -1255,7 +1299,7 @@ async fn test_open_write_session_rejects_308_on_last_chunk_of_exact_multiple() {
             .and_then(|()| writer.flush());
         assert!(
             result.is_err(),
-            "最終チャンクの 308 は未完了なので失敗として伝わるべき"
+            "a 308 on the last chunk means incomplete, so it should propagate as a failure"
         );
     })
     .await
@@ -1265,10 +1309,11 @@ async fn test_open_write_session_rejects_308_on_last_chunk_of_exact_multiple() {
     last.assert_async().await;
 }
 
-// ─── 進捗表示名（FS レベル、件数ループ経由）──────────────────────────────────────
+// ─── Progress display names (FS level, via the count loop) ───────────────────────
 
-/// 削除の進捗コールバックには file_id ではなく呼び出し元が渡した実名を載せる（#467）。
-/// GD はフラットな `gdrive://{id}` パスから実名を導けないため、引き回した名前を使う。
+/// The progress callback of a delete carries the real name passed by the caller, not the file_id
+/// (#467). GD cannot derive the real name from the flat `gdrive://{id}` path, so the name that was
+/// carried around is used.
 #[test]
 fn test_delete_items_uses_provided_display_name() {
     let mut server = Server::new();
@@ -1297,7 +1342,8 @@ fn test_delete_items_uses_provided_display_name() {
     );
 }
 
-/// names が無い場合は従来どおり file_id をフォールバック表示する（#467 の後方互換）。
+/// When there are no names, the file_id is shown as a fallback as before (backward compatibility
+/// of #467).
 #[test]
 fn test_delete_items_falls_back_to_file_id_without_names() {
     let mut server = Server::new();
@@ -1322,13 +1368,14 @@ fn test_delete_items_falls_back_to_file_id_without_names() {
     assert_eq!(captured.lock().unwrap().as_slice(), &["ABC".to_string()]);
 }
 
-/// `DELETE /files/{id}` は trash をバイパスするため、恒久削除を宣言する（#862）。
+/// `DELETE /files/{id}` bypasses the trash, so permanent deletion is declared (#862).
 #[test]
 fn test_declares_permanent_delete() {
     assert!(GoogleDriveProvider::create().deletes_permanently());
 }
 
-/// 通常削除は trash へ送って戻せる（#2712）。ID が変わらないので復元できる。
+/// Normal deletion sends to the trash and can be undone (#2712). The ID does not change, so it can
+/// be restored.
 #[test]
 fn test_declares_restorable_trash() {
     assert!(GoogleDriveProvider::create().trashes_restorably());
@@ -1336,8 +1383,9 @@ fn test_declares_restorable_trash() {
     assert!(create_test_fs(&server.url()).supports_trash_restore());
 }
 
-/// 通常削除は `DELETE` でなく `PATCH {"trashed":true}`。戻りは `trash == src`（#2712）。
-/// 恒久のままなら DELETE が呼ばれ、trashed が空なら Undo の材料が無い。
+/// Normal deletion is `PATCH {"trashed":true}`, not `DELETE`. The return is `trash == src`
+/// (#2712). If it stayed permanent DELETE would be called, and if trashed were empty there would be
+/// no material for Undo.
 #[test]
 fn delete_items_partial_trashes_instead_of_deleting() {
     let mut server = Server::new();
@@ -1368,7 +1416,8 @@ fn delete_items_partial_trashes_instead_of_deleting() {
     assert_eq!(outcome.deleted, vec![p]);
 }
 
-/// 完全削除（`delete_items_permanently_partial`）は trash に化けず `DELETE` を送る（#2712）。
+/// Permanent deletion (`delete_items_permanently_partial`) sends `DELETE` without turning into a
+/// trash (#2712).
 #[test]
 fn delete_items_permanently_partial_sends_delete_not_trash() {
     let mut server = Server::new();
@@ -1391,8 +1440,9 @@ fn delete_items_permanently_partial_sends_delete_not_trash() {
     assert_eq!(outcome.deleted, vec![p]);
 }
 
-/// 完全削除（`delete_items_permanently`）も trash に化けず `DELETE` を送る（#2712）。
-/// 既定実装は `delete_items`（trash）へ委譲するので、override が外れると落ちる。
+/// Permanent deletion (`delete_items_permanently`) also sends `DELETE` without turning into a
+/// trash (#2712). The default implementation delegates to `delete_items` (trash), so this fails if
+/// the override comes off.
 #[test]
 fn delete_items_permanently_sends_delete_not_trash() {
     let mut server = Server::new();
@@ -1411,7 +1461,7 @@ fn delete_items_permanently_sends_delete_not_trash() {
     patch.assert();
 }
 
-/// 復元は各項目に `PATCH {"trashed":false}`（#2712）。
+/// Restoring does `PATCH {"trashed":false}` on each item (#2712).
 #[test]
 fn restore_trashed_untrashes_each_item() {
     let mut server = Server::new();
@@ -1445,7 +1495,7 @@ fn ps(v: &[&str]) -> Vec<PathBuf> {
     v.iter().map(PathBuf::from).collect()
 }
 
-/// `trash == src` の `TrashedItem` 列（Google Drive の形）。
+/// A sequence of `TrashedItem` with `trash == src` (the shape of Google Drive).
 fn ti(v: &[&str]) -> Vec<TrashedItem> {
     v.iter()
         .map(|p| TrashedItem {
@@ -1455,8 +1505,9 @@ fn ti(v: &[&str]) -> Vec<TrashedItem> {
         .collect()
 }
 
-/// 1 件目が（404 以外で）失敗しても 2 件目を続け、戻せた分だけ `restored`、失敗した項目は
-/// どちらにも入れず（再試行できる）、最初の失敗を返す（#2712）。
+/// Even if the 1st item fails (other than with 404), the 2nd continues; only what could be restored
+/// goes into `restored`, the failed item goes into neither (so it can be retried), and the first
+/// failure is returned (#2712).
 #[test]
 fn restore_trashed_continues_past_a_failure() {
     let mut server = Server::new();
@@ -1483,12 +1534,13 @@ fn restore_trashed_continues_past_a_failure() {
     assert_eq!(outcome.restored, ps(&["gdrive://B"]));
     assert!(
         outcome.gone.is_empty(),
-        "一時的な失敗を「無い」と確定しない"
+        "a transient failure is not settled as \"gone\""
     );
     assert!(result.is_err());
 }
 
-/// untrash の 404 はごみ箱からも無い項目＝`gone`（`PathNotFound`）。200 の項目は `restored`（#2712）。
+/// A 404 on untrash is an item that is gone from the trash too = `gone` (`PathNotFound`). An item
+/// with 200 is `restored` (#2712).
 #[test]
 fn restore_trashed_reports_404_as_gone() {
     let mut server = Server::new();
@@ -1516,10 +1568,12 @@ fn restore_trashed_reports_404_as_gone() {
     assert!(matches!(result, Err(AppError::PathNotFound(_))));
 }
 
-/// `src` と `trash` が違う項目では、復元の PATCH は鍵（`trash`）だけを叩き、実績も鍵で返す（#2713）。
-/// 落ちる条件: `src` を叩く・`restored` に `src` を積む実装。
-/// （GD は `untrash_one` が `src` を使わないので、`src` だけ別の ID を渡して区別する。`src` が
-/// 届くこと自体は `rest_cloud_filesystem::trash_key_tests` の stub provider が確かめる。）
+/// For an item whose `src` and `trash` differ, the restoring PATCH hits only the key (`trash`) and
+/// the results are also returned by the key (#2713). Fails on: an implementation that hits `src` or
+/// pushes `src` into `restored`.
+/// (GD's `untrash_one` does not use `src`, so only `src` is given a different ID to tell them
+/// apart. That `src` is delivered at all is checked by the stub provider of
+/// `rest_cloud_filesystem::trash_key_tests`.)
 #[test]
 fn restore_trashed_passes_origin_and_reports_by_key() {
     let mut server = Server::new();
@@ -1555,7 +1609,8 @@ fn restore_trashed_passes_origin_and_reports_by_key() {
     assert!(outcome.gone.is_empty());
 }
 
-/// キャンセルが立っていれば 1 件も PATCH せず、実績は空で `OperationCancelled`（#2712）。
+/// If the cancel flag is set, not a single PATCH is sent, the results are empty, and the error is
+/// `OperationCancelled` (#2712).
 #[test]
 fn restore_trashed_stops_on_cancel() {
     let mut server = Server::new();
@@ -1580,10 +1635,11 @@ fn restore_trashed_stops_on_cancel() {
     assert!(matches!(result, Err(AppError::OperationCancelled)));
 }
 
-// ─── 外部オープン（#858）─────────────────────────────────────────────────────
+// ─── External open (#858) ─────────────────────────────────────────────────────
 
-/// ブラウザー用 URL は `files.get` の `webViewLink` をそのまま使う。
-/// ID からの合成（`open?id=`）ではドキュメント種別ごとの正しいエディター URL にならない。
+/// The browser URL uses the `webViewLink` of `files.get` as it is.
+/// Synthesizing from the ID (`open?id=`) would not give the correct editor URL for each document
+/// kind.
 #[test]
 fn browser_url_uses_web_view_link() {
     let mut server = Server::new();
@@ -1611,7 +1667,8 @@ fn browser_url_uses_web_view_link() {
     m.assert();
 }
 
-/// `webViewLink` が返らない項目は無反応にせずエラーにする（呼び出し元がトーストで知らせる）。
+/// An item for which `webViewLink` is not returned becomes an error instead of doing nothing (the
+/// caller notifies with a toast).
 #[test]
 fn browser_url_errors_without_web_view_link() {
     let mut server = Server::new();
@@ -1626,21 +1683,24 @@ fn browser_url_errors_without_web_view_link() {
     assert!(fs.browser_url(&PathBuf::from("gdrive://ABC")).is_err());
 }
 
-/// Google Drive は Office 直リンクを持たないため、実行は必ずブラウザー経路へ落ちる（#858）。
-/// `document_url` は API を叩かずに即 `Err` であること（無駄な往復を作らない）。
+/// Google Drive has no direct Office link, so execution always falls to the browser route (#858).
+/// `document_url` must be an immediate `Err` without hitting the API (no wasted round trip is
+/// made).
 #[test]
 fn document_url_is_unavailable() {
     let fs = create_test_fs("https://www.googleapis.com/drive/v3");
     assert!(fs.document_url(&PathBuf::from("gdrive://ABC")).is_err());
 }
 
-// ─── 同一アカウント内 copy/move の衝突解決（#1153）──────────────────────────
+// ─── Collision resolution of copy/move within the same account (#1153) ───────
 //
-// `supports_native_transfer()` が既定 `true` のため、この経路は共通層の
-// `cross_fs_copy_items`（＝競合を尋ねる場所）を通らない。Google Drive は**同一フォルダー内の
-// 同名を許す**ので、検出しないと衝突はエラーにすらならず黙って同名が 2 つできる。
+// `supports_native_transfer()` defaults to `true`, so this route does not pass through the common
+// layer's `cross_fs_copy_items` (= the place that asks about conflicts). Google Drive **allows the
+// same name within one folder**, so unless it is detected, a collision is not even an error and two
+// items of the same name are silently created.
 
-/// 宛先 `PARENT_ID` 直下の name フィルター検索（`pageSize=1`）。`a.txt` が id `9` で既に居る。
+/// The name-filter search (`pageSize=1`) directly under the destination `PARENT_ID`. `a.txt` is
+/// already there with id `9`.
 fn gd_conflict_probe(server: &mut Server) -> mockito::Mock {
     server
         .mock(
@@ -1653,10 +1713,12 @@ fn gd_conflict_probe(server: &mut Server) -> mockito::Mock {
         .create()
 }
 
-/// 比較材料（#801）とコピーへ引き継ぐ更新日時（#1835）のためのコピー元取得。
+/// Fetching the copy source, for the comparison material (#801) and the modified time carried over
+/// to the copy (#1835).
 ///
-/// `modifiedTime` は**転送時刻と紛れない過去**にしてある。現在時刻に近い値だと、実装が
-/// 出所を見ずに `now` を入れても本文の照合が通ってしまう。
+/// `modifiedTime` is set to **a past that cannot be confused with the transfer time**. With a value
+/// close to the current time, the body match would pass even if the implementation put in `now`
+/// without looking at the source.
 fn gd_source_metadata(server: &mut Server) -> mockito::Mock {
     server
         .mock("GET", Matcher::Regex(r"^/files/10\?fields=".to_string()))
@@ -1667,23 +1729,25 @@ fn gd_source_metadata(server: &mut Server) -> mockito::Mock {
         .create()
 }
 
-/// [`gd_source_metadata`] が申告している更新日時を、Drive の body に載る綴りで書いたもの。
+/// The modified time that [`gd_source_metadata`] reports, written in the spelling that rides on the
+/// Drive body.
 const GD_SOURCE_MODIFIED: &str = "2001-02-03T04:05:06+00:00";
 
-/// [`GD_SOURCE_MODIFIED`] と同じ時刻の [`std::time::SystemTime`]（provider を直接呼ぶ試験用）。
+/// A [`std::time::SystemTime`] of the same time as [`GD_SOURCE_MODIFIED`] (for tests that call the
+/// provider directly).
 fn gd_modified_time() -> std::time::SystemTime {
     std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(981_173_106)
 }
 
-/// 上書きを選んだら、Google Drive の copy に replace 相当が無いので**既存 id を削除してから**
-/// コピーする（削除しないと同名が 2 つ残る）。
+/// When overwrite is chosen, Google Drive's copy has no replace equivalent, so it copies **after
+/// deleting the existing id** (unless it is deleted, two items of the same name remain).
 #[test]
 fn copy_items_overwrite_replaces_only_after_transfer_succeeds() {
     let mut server = Server::new();
-    // 1 回目の name 検索（衝突検出）は既存だけを返す。
+    // The first name search (collision detection) returns only the existing one.
     let probe = gd_conflict_probe(&mut server).expect(1);
     let _src = gd_source_metadata(&mut server);
-    // 一時名の空きを見るための列挙。
+    // The enumeration for checking whether a temporary name is free.
     let _listing = server
         .mock(
             "GET",
@@ -1696,21 +1760,25 @@ fn copy_items_overwrite_replaces_only_after_transfer_succeeds() {
         .mock("POST", "/files/10/copy")
         .match_body(Matcher::PartialJson(serde_json::json!({
             "name": "a.txt.nextfiler-replacing",
-            // 上書きも一時名で作った**新しいオブジェクト**なので、日時は載せないと転送時刻になる。
+            // An overwrite is also a **new object** created under a temporary name, so unless the
+            // date-time is put in it becomes the transfer time.
             "modifiedTime": GD_SOURCE_MODIFIED,
         })))
         .with_status(200)
         .with_body(r#"{"id":"100","name":"a.txt.nextfiler-replacing","mimeType":"text/plain"}"#)
         .expect(1)
         .create();
-    // 2 回目の name 検索は転送後なので一時名の実体が返る（mockito は生成順に、expect を
-    // 使い切ったモックから次のモックへ移る）。
+    // The second name search is after the transfer, so the actual item with the temporary name is
+    // returned (mockito moves in creation order, from a mock whose expect is used up to the next
+    // mock).
     let placed = server
         .mock("GET", Matcher::Regex(r"^/files\?q=.*pageSize=1$".to_string()))
         .with_status(200)
-        // **置かれた実体が申告する日時は転送時刻**にしてある。ここを出所と同じ値にすると、
-        // 「置かれた実体を読んで戻す」実装でもテストが通ってしまう——実アカウントではその形が
-        // 上書き移動で破れた（`move_one` が一時名を載せる＝運んだ時点でもう飛んでいる）。
+        // **The date-time that the placed item reports is made the transfer time.** If it were the
+        // same value as the source, even an implementation that "reads the placed item and sets it
+        // back" would pass the test — with a real account that shape broke on an overwrite move
+        // (`move_one` puts in the temporary name = the date-time has already jumped at the point of
+        // carrying).
         .with_body(
             r#"{"files":[{"id":"100","name":"a.txt.nextfiler-replacing","mimeType":"text/plain","modifiedTime":"2026-08-23T10:00:00Z"}]}"#,
         )
@@ -1721,10 +1789,11 @@ fn copy_items_overwrite_replaces_only_after_transfer_succeeds() {
         .with_status(204)
         .expect(1)
         .create();
-    // **リネームが更新日時を進める**（実測 2026-08-23: Drive の `PATCH {name}` は
-    // `modifiedTime` を現在時刻にする）ので、出所の日時を同じ PATCH に載せて打ち消す
-    // （#1835 / #1845）。載せないと「宛先に同名が有るかどうか」だけで同じコピーの結果が割れる。
-    // **PATCH は 1 本**——名前を据えてから戻す 2 往復にはしない。
+    // **A rename advances the modified time** (measurement 2026-08-23: the `PATCH {name}` of Drive
+    // makes `modifiedTime` the current time), so the source's date-time is put in the same PATCH to
+    // cancel it (#1835 / #1845). Without it, the result of the same copy would split on nothing but
+    // "whether the same name exists at the destination". **One PATCH** — not 2 round trips that set
+    // the name and then put it back.
     let rename = server
         .mock("PATCH", Matcher::Regex(r"^/files/100".to_string()))
         .match_body(Matcher::Json(serde_json::json!({
@@ -1740,7 +1809,8 @@ fn copy_items_overwrite_replaces_only_after_transfer_succeeds() {
     let ui =
         crate::tests::mocks::FixedChoiceDelegate(crate::domain::job_ui::OverwriteChoice::Overwrite);
     let mut conflict = crate::domain::job_ui::ConflictResolver::new(&ui, false);
-    // フラット id なので実名は呼び出し元が引き回す `names` から取る（#467）。
+    // It is a flat id, so the real name is taken from the `names` that the caller carries around
+    // (#467).
     let names = vec!["a.txt".to_string()];
     fs.copy_items(
         &[PathBuf::from("gdrive://10")],
@@ -1762,16 +1832,19 @@ fn copy_items_overwrite_replaces_only_after_transfer_succeeds() {
     assert!(conflict.overwrote());
 }
 
-/// 出所の更新日時が読めないときは、**改名の PATCH に日時を載せない**（#1835 / #1845）。
+/// When the source's modified time cannot be read, **no date-time is put in the rename's PATCH**
+/// (#1835 / #1845).
 ///
-/// 上書きの後始末は改名で日時を飛ばすが、載せるべき値が無いなら**現在時刻で埋めない**——
-/// 埋めると「出所と同じ日時になっている」ように見えて、実際は転送時刻を書き込んだだけになる
-/// （ストリーミング経路の「出所が日時を返さない場合も何もしない」と同じ規約）。
+/// The cleanup of an overwrite makes the date-time jump with a rename, but if there is no value to
+/// put in, it is **not filled with the current time** — filling it would look as if "the date-time
+/// is the same as the source" while in fact only the transfer time had been written (the same
+/// convention as the streaming route's "do nothing even if the source returns no date-time").
 #[test]
 fn copy_items_overwrite_sends_no_timestamp_when_the_source_is_unreadable() {
     let mut server = Server::new();
     let _probe = gd_conflict_probe(&mut server);
-    // 比較材料の取得も更新日時の取得も、この 1 本の失敗に落ちる。
+    // Both the fetch of the comparison material and the fetch of the modified time fall into this
+    // one failure.
     let _src = server
         .mock("GET", Matcher::Regex(r"^/files/10\?fields=".to_string()))
         .with_status(500)
@@ -1811,8 +1884,8 @@ fn copy_items_overwrite_sends_no_timestamp_when_the_source_is_unreadable() {
         .with_body(r#"{"id":"100","name":"a.txt","mimeType":"text/plain"}"#)
         .expect(1)
         .create();
-    // 日時を載せた PATCH が 1 本も出ないこと。`rename` が先に作られているので、
-    // `{"name":"a.txt"}` だけの本文はそちらへ吸われる——ここに来るのは日時を足した本文だけ。
+    // No PATCH carrying a date-time goes out at all. `rename` was created first, so a body of just
+    // `{"name":"a.txt"}` is absorbed by it — only a body with a date-time added comes here.
     let timestamped = server
         .mock("PATCH", Matcher::Regex(r"^/files/100".to_string()))
         .match_body(Matcher::Regex("modifiedTime".to_string()))
@@ -1841,8 +1914,8 @@ fn copy_items_overwrite_sends_no_timestamp_when_the_source_is_unreadable() {
     timestamped.assert();
 }
 
-/// 「両方残す」は `resolve_duplicate_name` で決めた別名を copy の `name` に載せる。
-/// 空き名の判定は宛先フォルダーの列挙（`pageSize=1000`）で行う。
+/// "Keep both" puts the alternative name decided by `resolve_duplicate_name` into the `name` of the
+/// copy. The free-name check is done by enumerating the destination folder (`pageSize=1000`).
 #[test]
 fn copy_items_keep_both_sends_the_resolved_name() {
     let mut server = Server::new();
@@ -1892,12 +1965,13 @@ fn copy_items_keep_both_sends_the_resolved_name() {
     assert!(!conflict.overwrote());
 }
 
-/// **名前を変えない移動には往復を足さない**（#1835）。
+/// **No round trip is added to a move that does not change the name** (#1835).
 ///
-/// 移動そのものは親の付け替えだけで更新日時を動かさない（実測 2026-08-23）。日時が動くのは
-/// `name` を載せたとき——「両方残す」と上書きの一時名——だけなので、素の移動で出所を引くのは
-/// 純粋な無駄になる。**見張るのは「引かないこと」**（`expect(0)`）で、引いてから捨てる実装は
-/// 送信内容だけを見ていても緑のまま通る。
+/// The move itself is only a parent swap and does not move the modified time (measurement
+/// 2026-08-23). The date-time moves only when `name` is put in — "keep both" and the temporary name
+/// of an overwrite — so looking up the source on a plain move would be pure waste. **What is
+/// watched is "not looking it up"** (`expect(0)`); an implementation that looks it up and then
+/// discards it stays green if only the sent content is checked.
 #[test]
 fn move_items_without_conflict_spends_no_extra_round_trip() {
     let mut server = Server::new();
@@ -1909,8 +1983,8 @@ fn move_items_without_conflict_spends_no_extra_round_trip() {
         .with_status(200)
         .with_body(r#"{"files":[]}"#)
         .create();
-    // `get_metadata` は `fields=id,name,...` を要求する。`fields=parents`（移動が引く現在の親）
-    // とは別物なので、この正規表現で分けられる。
+    // `get_metadata` requests `fields=id,name,...`. It is a different thing from `fields=parents`
+    // (the current parents that a move looks up), so this regular expression tells them apart.
     let metadata = server
         .mock("GET", Matcher::Regex(r"^/files/10\?fields=id".to_string()))
         .expect(0)
@@ -1953,12 +2027,13 @@ fn move_items_without_conflict_spends_no_extra_round_trip() {
     patch.assert();
 }
 
-/// **上書き移動でも更新日時を守る**（#1835）。
+/// **The modified time is protected even on an overwrite move** (#1835).
 ///
-/// 移動そのものは親の付け替えなので日時を動かさない（実測 2026-08-23: `addParents` /
-/// `removeParents` の PATCH は `modifiedTime` を保つ）。動かすのは**上書きの後始末の改名**で、
-/// Drive の `PATCH {name}` は `modifiedTime` を現在時刻へ進める。つまり「宛先に同名が有る」
-/// ときだけ、運んだファイルの日時が移動時刻に化ける。
+/// The move itself is a parent swap, so it does not move the date-time (measurement 2026-08-23: the
+/// PATCH of `addParents` / `removeParents` preserves `modifiedTime`). What moves it is **the rename
+/// in the cleanup of the overwrite**, and the `PATCH {name}` of Drive advances `modifiedTime` to the
+/// current time. That is, only when "the same name exists at the destination" does the date-time of
+/// the carried file turn into the move time.
 #[test]
 fn move_items_overwrite_keeps_the_modified_time_through_the_rename() {
     let mut server = Server::new();
@@ -1980,7 +2055,7 @@ fn move_items_overwrite_keeps_the_modified_time_through_the_rename() {
         .with_status(200)
         .with_body(r#"{"parents":["OLD_PARENT"]}"#)
         .create();
-    // 一時名で親を付け替える（＝移動の本体）。
+    // Re-parent under the temporary name (= the body of the move).
     let moved = server
         .mock(
             "PATCH",
@@ -1990,9 +2065,10 @@ fn move_items_overwrite_keeps_the_modified_time_through_the_rename() {
         .with_body(r#"{"id":"10"}"#)
         .expect(1)
         .create();
-    // 転送後の一時名の実体。**移動なので id は出所と同じ**だが、日時は既に転送時刻へ飛んで
-    // いる——一時名での移動は `name` を同じ PATCH に載せる＝改名でもあるため（実測）。
-    // ここを読んで戻す実装では直らないことを、この値が固定する。
+    // The actual item with the temporary name after the transfer. **Being a move, the id is the same
+    // as the source**, but the date-time has already jumped to the transfer time — because a move
+    // under a temporary name puts `name` in the same PATCH = it is also a rename (measured). This
+    // value pins that an implementation that reads this and sets it back would not fix it.
     let placed = server
         .mock("GET", Matcher::Regex(r"^/files\?q=.*pageSize=1$".to_string()))
         .with_status(200)
@@ -2006,7 +2082,8 @@ fn move_items_overwrite_keeps_the_modified_time_through_the_rename() {
         .with_status(204)
         .expect(1)
         .create();
-    // 出所の日時は**改名と同じ PATCH** に載る（#1845）。名前を据えてから戻す 2 往復ではない。
+    // The source's date-time rides on **the same PATCH as the rename** (#1845). It is not 2 round
+    // trips that set the name and then put it back.
     let rename = server
         .mock("PATCH", Matcher::Regex(r"^/files/10$".to_string()))
         .match_body(Matcher::Json(serde_json::json!({
@@ -2042,11 +2119,13 @@ fn move_items_overwrite_keeps_the_modified_time_through_the_rename() {
     rename.assert();
 }
 
-/// 移動の「両方残す」は親の付け替え PATCH のボディに `name` を載せて 1 往復で済ませる。
+/// The "keep both" of a move puts `name` in the body of the parent-swapping PATCH and finishes in
+/// one round trip.
 ///
-/// **`name` を載せた時点で改名でもある**ので、出所の更新日時を同じボディに載せる（#1835。
-/// 実測 2026-08-23: 親の付け替えだけなら日時は保たれるのに、`name` を足すと現在時刻になる。
-/// 同じボディへ `modifiedTime` を足せば保たれることも実測した＝往復は増えない）。
+/// **Once `name` is put in, it is also a rename**, so the source's modified time is put in the same
+/// body (#1835. Measurement 2026-08-23: the date-time is preserved with just the parent swap, but
+/// adding `name` makes it the current time. It was also measured that adding `modifiedTime` to the
+/// same body preserves it = no round trip is added).
 #[test]
 fn move_items_keep_both_sends_the_resolved_name() {
     let mut server = Server::new();
@@ -2060,7 +2139,7 @@ fn move_items_keep_both_sends_the_resolved_name() {
         .with_status(200)
         .with_body(r#"{"files":[{"id":"9","name":"a.txt","mimeType":"text/plain","size":"2"}]}"#)
         .create();
-    // 現在の親取得（fields=parents）
+    // Fetch the current parents (fields=parents).
     let _parents = server
         .mock(
             "GET",
@@ -2071,10 +2150,11 @@ fn move_items_keep_both_sends_the_resolved_name() {
         .create();
     let patch = server
         .mock("PATCH", Matcher::Regex(r"^/files/10".to_string()))
-        // ボディ照合に `Matcher::Json` は使わない——`name` を載せ損ねると PATCH のボディが
-        // 空になり、mockito 側の JSON パースが `unwrap()` で panic してテストプロセスごと
-        // 落ちる（「不一致」で済まない）。
-        // 日時は `+00:00` の `+` が正規表現のメタ文字なので、オフセットの手前までを見る。
+        // `Matcher::Json` is not used for the body match — if `name` fails to be put in, the PATCH
+        // body becomes empty, and the JSON parse on the mockito side panics at `unwrap()` and takes
+        // down the whole test process (it does not stop at a "mismatch").
+        // The `+` of `+00:00` in the date-time is a regex metacharacter, so only the part before
+        // the offset is looked at.
         .match_body(Matcher::AllOf(vec![
             Matcher::Regex(r#""name"\s*:\s*"a~1\.txt""#.to_string()),
             Matcher::Regex(r#""modifiedTime"\s*:\s*"2001-02-03T04:05:06"#.to_string()),
@@ -2104,14 +2184,15 @@ fn move_items_keep_both_sends_the_resolved_name() {
     patch.assert();
 }
 
-/// 衝突が無ければ削除も別名も挟まず、**出所の更新日時を載せた** copy 1 本で済む（#1153 / #1835）。
+/// With no collision, neither a delete nor an alternative name is interposed, and it finishes with
+/// one copy **that carries the source's modified time** (#1153 / #1835).
 ///
-/// `files.copy` は新しいオブジェクトを作るので、`modifiedTime` を送らなければ Drive が
-/// コピー時刻を入れる。この経路はネイティブ転送で `cross_fs_copy_items` を通らないため、
-/// #1827 の書き戻しは走らない——ここで載せなければ日時は失われる。
+/// `files.copy` creates a new object, so unless `modifiedTime` is sent Drive puts in the copy time.
+/// This route is a native transfer and does not pass through `cross_fs_copy_items`, so the
+/// write-back of #1827 does not run — unless it is put in here, the date-time is lost.
 ///
-/// 本文は `Matcher::Json`（完全一致）で見る。`PartialJson` だと余計なフィールドが増えても
-/// 気付けない。
+/// The body is checked with `Matcher::Json` (exact match). With `PartialJson`, an extra field being
+/// added would go unnoticed.
 #[test]
 fn copy_items_without_conflict_sends_plain_copy() {
     let mut server = Server::new();
@@ -2124,7 +2205,8 @@ fn copy_items_without_conflict_sends_plain_copy() {
         .with_body(r#"{"files":[]}"#)
         .expect(1)
         .create();
-    // 衝突が無い＝比較材料は要らないので、この取得は**更新日時のためだけ**に走る。
+    // No collision = no comparison material is needed, so this fetch runs **only for the modified
+    // time**.
     let src = gd_source_metadata(&mut server).expect(1);
     let copy = server
         .mock("POST", "/files/10/copy")
@@ -2159,11 +2241,12 @@ fn copy_items_without_conflict_sends_plain_copy() {
     assert!(!conflict.overwrote());
 }
 
-/// 出所の更新日時が読めなくても**コピーは成功させる**（#1835）。
+/// **The copy succeeds** even when the source's modified time cannot be read (#1835).
 ///
-/// バイトはこれから運ぶのに、日時の材料が揃わないことを理由に「コピーに失敗しました」を
-/// 出すのは事実に反する（#1486 / #1827 の書き戻しがベストエフォートなのと同じ）。日時を
-/// 持たない出所（`modifiedTime` を返さない項目）も同じ扱いで、**現在時刻では埋めない**。
+/// The bytes are about to be carried, so showing "the copy failed" on the grounds that the material
+/// for the date-time is incomplete would be contrary to the facts (the same as the write-back of
+/// #1486 / #1827 being best effort). A source with no date-time (an item that returns no
+/// `modifiedTime`) is treated the same way, and **is not filled with the current time**.
 #[test]
 fn copy_items_still_copies_when_the_source_modified_time_is_unreadable() {
     let mut server = Server::new();
@@ -2211,32 +2294,35 @@ fn copy_items_still_copies_when_the_source_modified_time_is_unreadable() {
     copy.assert();
 }
 
-// ─── フォルダーの階層再現コピー（#1844）─────────────────────────────────────
+// ─── Hierarchy-reproducing copy of folders (#1844) ────────────────────────────
 //
-// Drive の `files.copy` はフォルダーを受け付けない（実測 2026-08-23・実アカウント:
-// `403 {"errors":[{"reason":"cannotCopyFile"}]}`）。`copies_folders()` を偽にして、共通層に
-// **器の作成＋配下 1 件ずつのコピー**へ置き換えさせる。バイトはサーバー側に留まる。
+// The `files.copy` of Drive does not accept folders (measurement 2026-08-23, real account:
+// `403 {"errors":[{"reason":"cannotCopyFile"}]}`). `copies_folders()` is made false so that the
+// common layer replaces it with **creating a container + copying what is underneath one item at a
+// time**. The bytes stay on the server side.
 
-/// フォルダーの JSON 本文を組み立てる（一覧・メタデータの応答用）。
+/// Builds the JSON body of a folder (for the response of a listing / metadata).
 fn gd_folder(id: &str, name: &str) -> String {
     gd_folder_at(id, name, "2001-02-03T04:05:06Z")
 }
 
-/// [`gd_folder`] の更新日時を指定する版。器ごとに別の値を持たせて、**どの器へどの日時が
-/// 渡ったか**まで測るのに使う（#1854）。
+/// The version of [`gd_folder`] that specifies the modified time. It gives each container a
+/// different value and is used to measure even **which date-time was passed to which container**
+/// (#1854).
 fn gd_folder_at(id: &str, name: &str, modified: &str) -> String {
     format!(
         r#"{{"id":"{id}","name":"{name}","mimeType":"application/vnd.google-apps.folder","modifiedTime":"{modified}"}}"#
     )
 }
 
-/// UNIX epoch からの秒で [`std::time::SystemTime`] を作る。
+/// Builds a [`std::time::SystemTime`] from seconds since the UNIX epoch.
 fn gd_time(secs: u64) -> std::time::SystemTime {
     std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs)
 }
 
-/// `parent_id` 直下の列挙（`pageSize=1000`）。衝突検出の name フィルター（`pageSize=1`）とは
-/// URL の末尾で見分けが付くので、同じ `/files` でも取り違えない。
+/// The enumeration directly under `parent_id` (`pageSize=1000`). It can be told apart from the
+/// name filter of collision detection (`pageSize=1`) by the end of the URL, so the two are not
+/// mixed up even though both are `/files`.
 fn gd_children(server: &mut Server, parent_id: &str, body: &str) -> mockito::Mock {
     server
         .mock(
@@ -2249,8 +2335,9 @@ fn gd_children(server: &mut Server, parent_id: &str, body: &str) -> mockito::Moc
         .create()
 }
 
-/// `POST /files` の器の作成。**本文は完全一致で見る**——`PartialJson` だと `modifiedTime` が
-/// 紛れ込んでも気付けない（下記 `copy_items_creates_the_folder_without_a_modified_time`）。
+/// The creation of a container with `POST /files`. **The body is checked for an exact match** —
+/// with `PartialJson`, a stray `modifiedTime` would go unnoticed (see
+/// `copy_items_creates_the_folder_without_a_modified_time` below).
 fn gd_create_dir(
     server: &mut Server,
     name: &str,
@@ -2270,7 +2357,7 @@ fn gd_create_dir(
         .create()
 }
 
-/// 衝突なし（宛先に同名が無い）を返す name フィルター検索。
+/// The name-filter search that returns no collision (no item of the same name at the destination).
 fn gd_no_conflict(server: &mut Server) -> mockito::Mock {
     server
         .mock(
@@ -2283,16 +2370,20 @@ fn gd_no_conflict(server: &mut Server) -> mockito::Mock {
         .create()
 }
 
-/// **フォルダーのコピーは `files.copy` を撃たず、器を作って配下を再現する**（#1844）。
+/// **Copying a folder does not fire `files.copy`; it creates a container and reproduces what is
+/// underneath** (#1844).
 ///
-/// 実測 2026-08-23（実アカウント）: `POST /files/{folderId}/copy` は 403 `cannotCopyFile`。
-/// ファイルは #1835 で日時まで含めて運べるようになったが、フォルダーはそもそも運べなかった。
+/// Measurement 2026-08-23 (real account): `POST /files/{folderId}/copy` is 403 `cannotCopyFile`.
+/// Files became carriable including their date-time in #1835, but folders could not be carried at
+/// all.
 ///
-/// **`POST /files/10/copy` に `.expect(0)` を置くのが要点**——「器を作った」ことだけを見ていると、
-/// 器を作ってから copy も撃つ実装（＝失敗する）が緑のまま通る。
+/// **The crux is putting `.expect(0)` on `POST /files/10/copy`** — if only "a container was
+/// created" were looked at, an implementation that creates the container and then also fires copy
+/// (= which fails) would stay green.
 ///
-/// 配下のファイルには**列挙が返した更新日時をそのまま載せる**（#1835）。ここは往復ゼロで
-/// 満たせる——`copy_one` へ渡す値は既に一覧の `FileItem` が持っている。
+/// The files underneath get **the modified time the enumeration returned, as it is** (#1835). This
+/// can be satisfied with zero round trips — the value passed to `copy_one` is already held by the
+/// listing's `FileItem`.
 #[test]
 fn copy_items_reproduces_a_folder_instead_of_copying_it() {
     let mut server = Server::new();
@@ -2303,7 +2394,7 @@ fn copy_items_reproduces_a_folder_instead_of_copying_it() {
         .with_body(gd_folder("10", "docs"))
         .expect(1)
         .create();
-    // フォルダーそのものを copy しようとしないこと。
+    // It must not try to copy the folder itself.
     let folder_copy = server.mock("POST", "/files/10/copy").expect(0).create();
 
     let root = gd_create_dir(&mut server, "docs", "PARENT_ID", "200");
@@ -2356,7 +2447,7 @@ fn copy_items_reproduces_a_folder_instead_of_copying_it() {
         None,
         None,
     )
-    .expect("フォルダーのコピーが成功すること");
+    .expect("copying a folder must succeed");
 
     probe.assert();
     src.assert();
@@ -2369,16 +2460,18 @@ fn copy_items_reproduces_a_folder_instead_of_copying_it() {
     copy_deep.assert();
 }
 
-/// **名前に `/` を含むフォルダーもコピーできる**（#1855）。
+/// **A folder whose name contains `/` can be copied too** (#1855).
 ///
-/// #1844 の階層再現コピーは「器を作って配下を 1 件ずつ運ぶ」形なので、器の作成がそのまま
-/// `create_dir` を通る。連結してから割り戻していたころは、Drive の Web UI で作られた `a/b` を
-/// NextFiler でコピーすると `{"name":"b","parents":["PARENT_ID/a"]}` になり 404 で落ちていた。
+/// The hierarchy-reproducing copy of #1844 has the shape "create a container and carry what is
+/// underneath one item at a time", so the creation of the container goes straight through
+/// `create_dir`. In the days of concatenating and then splitting back, copying an `a/b` created in
+/// the Drive Web UI with NextFiler gave `{"name":"b","parents":["PARENT_ID/a"]}` and failed with
+/// 404.
 ///
-/// ここが `copy_tree` にとって**唯一の実入口**——`copy_one` はフォルダーを 403 で拒むので
-/// （`copies_folders()` が偽）、器は必ず `create_dir` で作られる。配下のファイルが器の実 id
-/// （`200`）を親としてコピーされるところまで見るのは、親 id が壊れていれば配下も道連れになる
-/// から。
+/// This is **the only real entry point** for `copy_tree` — `copy_one` refuses a folder with 403
+/// (`copies_folders()` is false), so the container is always created by `create_dir`. It goes as far
+/// as checking that the files underneath are copied with the container's real id (`200`) as the
+/// parent because, if the parent id were broken, what is underneath would be dragged down with it.
 #[test]
 fn copy_items_reproduces_a_folder_whose_name_contains_a_separator() {
     let mut server = Server::new();
@@ -2389,7 +2482,8 @@ fn copy_items_reproduces_a_folder_whose_name_contains_a_separator() {
         .with_body(gd_folder("10", "a/b"))
         .expect(1)
         .create();
-    // 器は名前をそのまま載せ、親は宛先フォルダーの id そのもの。
+    // The container carries the name as it is, and the parent is the id of the destination folder
+    // itself.
     let root = gd_create_dir(&mut server, "a/b", "PARENT_ID", "200");
     let list_root = gd_children(
         &mut server,
@@ -2421,7 +2515,7 @@ fn copy_items_reproduces_a_folder_whose_name_contains_a_separator() {
         None,
         None,
     )
-    .expect("区切りを含む名前のフォルダーもコピーできること");
+    .expect("a folder whose name contains a separator must be copyable too");
 
     probe.assert();
     src.assert();
@@ -2430,19 +2524,23 @@ fn copy_items_reproduces_a_folder_whose_name_contains_a_separator() {
     copy_memo.assert();
 }
 
-/// **再現した器の `(実 id, 出所の更新日時)` をジョブ層へ返す**（#1854）。
+/// **Returns the `(real id, source's modified time)` of the reproduced containers to the job layer**
+/// (#1854).
 ///
-/// 器の実 id を知っているのは `create_dir` を撃った FS 自身だけで、ジョブ層が転送前に採る
-/// 相対セグメント列（`transfer_timestamps::collect_source_dir_times`）からは指せない
-/// ——`gdrive://{親}/{名前}` は無効な id になる。だから前走査の関門
-/// （`dest_addressable_by_path`）は Google Drive では偽で、**そちらの経路は最初から走らない**。
+/// The only one that knows the container's real id is the FS that fired `create_dir`, and it cannot
+/// be pointed at from the relative segment sequence that the job layer takes before the transfer
+/// (`transfer_timestamps::collect_source_dir_times`) — `gdrive://{parent}/{name}` becomes an
+/// invalid id. That is why the gate of the pre-scan (`dest_addressable_by_path`) is false for
+/// Google Drive, and **that route does not run in the first place**.
 ///
-/// **`PATCH /files/200` に `.expect(0)` を置くのが要点**——ここで FS が自分で書き戻すと、設定
-/// `preserve_dir_timestamps` が OFF でもフォルダーの日時が戻る経路が 1 つだけできる。返すのは
-/// 事実だけで、使うかどうかはジョブ層が決める。
+/// **The crux is putting `.expect(0)` on `PATCH /files/200`** — if the FS wrote back by itself here,
+/// there would be exactly one route that restores the folder's date-time even when the setting
+/// `preserve_dir_timestamps` is OFF. What is returned is only the fact, and whether to use it is
+/// decided by the job layer.
 ///
-/// 親（`200`）と子（`201`）に**別々の日時**を持たせるのは、1 つの値を全部の器へ配ってしまう
-/// 実装が緑のまま通らないようにするため。並びは**親が先**（`apply_modified` が逆順に適用する）。
+/// The parent (`200`) and the child (`201`) are given **separate date-times** so that an
+/// implementation that hands one value to all containers does not stay green. The order is **the
+/// parent first** (`apply_modified` applies it in reverse).
 #[test]
 fn copy_items_partial_reports_the_reproduced_folders_with_their_source_times() {
     let mut server = Server::new();
@@ -2452,7 +2550,8 @@ fn copy_items_partial_reports_the_reproduced_folders_with_their_source_times() {
         .with_status(200)
         .with_body(gd_folder("10", "docs"))
         .create();
-    // 器の日時は FS が自分で書き戻さない（ジョブ層が設定を見て決める）。
+    // The FS does not write back the containers' date-times by itself (the job layer looks at the
+    // setting and decides).
     let no_patch = server
         .mock("PATCH", Matcher::Regex(r"^/files/20[01]$".to_string()))
         .expect(0)
@@ -2482,27 +2581,30 @@ fn copy_items_partial_reports_the_reproduced_folders_with_their_source_times() {
         None,
         false,
     );
-    result.expect("フォルダーのコピーが成功すること");
+    result.expect("copying a folder must succeed");
 
     assert_eq!(
         outcome.reproduced_dir_times,
         vec![
-            // 親が先。`create_dir` が返した実 id（裸 id）で指す。
+            // The parent first. Pointed at by the real id (bare id) that `create_dir` returned.
             (PathBuf::from("200"), gd_time(981_173_106)),
             (PathBuf::from("201"), gd_time(1_118_131_750)),
         ]
     );
-    // 実宛先は捕捉できないまま（Undo 対象外）。片方が空でももう片方は返る。
+    // The actual destinations remain uncaptured (outside Undo). Even if one side is empty, the other
+    // is returned.
     assert!(outcome.dests.is_empty());
     root.assert();
     sub.assert();
     no_patch.assert();
 }
 
-/// **途中で落ちても、作り終えた器のぶんは返す**（#1854 / #1720 と同じ形）。
+/// **Even if it fails midway, the part for containers already created is returned** (#1854, the
+/// same shape as #1720).
 ///
-/// 器はもう宛先に在るので、そこまでのぶんは日時を揃えられる。`Result` へ畳むと、部分的に
-/// 運べた木のフォルダーだけが転送時刻のまま残る。
+/// The containers are already at the destination, so the date-times up to that point can be
+/// aligned. If it were folded into a `Result`, only the folders of a partially carried tree would
+/// stay at the transfer time.
 #[test]
 fn copy_items_partial_keeps_the_folders_it_reproduced_before_failing() {
     let mut server = Server::new();
@@ -2524,7 +2626,7 @@ fn copy_items_partial_keeps_the_folders_it_reproduced_before_failing() {
         "22",
         r#"{"id":"31","name":"deep.txt","mimeType":"text/plain","size":"3","modifiedTime":"2003-04-05T06:07:08Z"}"#,
     );
-    // 一番深いファイルのコピーだけが落ちる。器 2 つはその前に作り終えている。
+    // Only the copy of the deepest file fails. The 2 containers were finished before that.
     let _copy_deep = server
         .mock("POST", "/files/31/copy")
         .with_status(500)
@@ -2547,31 +2649,37 @@ fn copy_items_partial_keeps_the_folders_it_reproduced_before_failing() {
         false,
     );
 
-    assert!(result.is_err(), "配下のコピーが落ちたら失敗を返すこと");
+    assert!(
+        result.is_err(),
+        "it must return a failure when the copy underneath fails"
+    );
     assert_eq!(
         outcome.reproduced_dir_times,
         vec![
             (PathBuf::from("200"), gd_time(981_173_106)),
             (PathBuf::from("201"), gd_time(1_118_131_750)),
         ],
-        "落ちる前に作り終えた器は返すこと"
+        "containers finished before the failure must be returned"
     );
     root.assert();
     sub.assert();
 }
 
-/// **進捗は「宛先に作った項目」を数える**（#1844）。
+/// **Progress counts "the items created at the destination"** (#1844).
 ///
-/// トップレベル件数は 1 なのに 4 回報告する。`processed_items` を「何件目の項目か」に固定
-/// すると、フォルダー 1 個のコピーが最後まで `processed_items == 0` のままになり、**進捗
-/// ダイアログが最後まで現れない**——表示の条件は `processed_items > 0 || total_bytes > 0` で、
-/// サーバーサイド転送にはバイトが無い（`file_operation_controller` の reveal）。
+/// It reports 4 times even though the top-level count is 1. If `processed_items` were fixed to
+/// "which item number this is", the copy of a single folder would stay at `processed_items == 0`
+/// to the end, and **the progress dialog would not appear until the end** — the display condition
+/// is `processed_items > 0 || total_bytes > 0`, and a server-side transfer has no bytes (the reveal
+/// of `file_operation_controller`).
 ///
-/// `total_items` を超えうるのは、ストリーミング経路（`job_manager::copy_one_item` が配下の
-/// ファイルごとに `processed_items` を進める）が既に採っている数え方と同じ。木の総数を先に
-/// 知るには配下を丸ごと 1 度余計に列挙するしかない。
+/// Being able to exceed `total_items` is the same way of counting that the streaming route
+/// (`job_manager::copy_one_item` advances `processed_items` for each file underneath) already
+/// takes. To know the total of the tree in advance there is no choice but to enumerate everything
+/// underneath one extra time.
 ///
-/// 名前は**今作っている項目のもの**にする（器なら器の名前、配下ならその子の名前）。
+/// The name is that of **the item being created now** (the container's name for a container, the
+/// child's name for something underneath).
 #[test]
 fn copy_items_reports_progress_for_each_reproduced_item() {
     let mut server = Server::new();
@@ -2629,7 +2737,7 @@ fn copy_items_reports_progress_for_each_reproduced_item() {
         Some(&record),
         None,
     )
-    .expect("フォルダーのコピーが成功すること");
+    .expect("copying a folder must succeed");
 
     assert_eq!(
         *seen.lock().unwrap(),
@@ -2642,16 +2750,17 @@ fn copy_items_reports_progress_for_each_reproduced_item() {
     );
 }
 
-/// **作った器には更新日時を載せない**（#1835 / #1486）。
+/// **No modified time is put on the container that was created** (#1835 / #1486).
 ///
-/// 運んだ**フォルダー**の更新日時は #1486 の `preserve_dir_timestamps` が扱う別の話。設定を
-/// 見ずにここで復元すると、設定 OFF でもフォルダーの日時が戻る経路が 1 つだけできる。
-/// 出所のメタデータは `modifiedTime` を持っている（`gd_folder` が載せている）ので、素通しで
-/// 器の作成本文へ流す実装はここで落ちる。
+/// The modified time of a carried **folder** is a separate matter handled by the
+/// `preserve_dir_timestamps` of #1486. If it were restored here without looking at the setting,
+/// there would be exactly one route that restores the folder's date-time even with the setting OFF.
+/// The source's metadata has `modifiedTime` (`gd_folder` puts it in), so an implementation that
+/// passes it straight through into the body of the container creation fails here.
 ///
-/// **本文は `Matcher::Json`（完全一致）で見る。** `PartialJson` だと余計なフィールドが増えても
-/// 気付けない——この Issue より前は「拒まれる `files.copy` の本文に日時が無いこと」を同じ理由で
-/// 見張っていた。
+/// **The body is checked with `Matcher::Json` (exact match).** With `PartialJson`, an extra field
+/// being added would go unnoticed — before this Issue, "the body of the refused `files.copy` has no
+/// date-time" was watched for the same reason.
 #[test]
 fn copy_items_creates_the_folder_without_a_modified_time() {
     let mut server = Server::new();
@@ -2678,20 +2787,22 @@ fn copy_items_creates_the_folder_without_a_modified_time() {
         None,
         None,
     )
-    .expect("空フォルダーのコピーが成功すること");
+    .expect("copying an empty folder must succeed");
 
     create.assert();
 }
 
-/// **自分の配下へコピーしても止まる**（#1844）。
+/// **It stops even when copied into itself** (#1844).
 ///
-/// アプリの規約では copy を自分の配下へ落とすのは許されている（`evaluate_drop` の self/child
-/// 制約は move 限定）。素朴に再帰すると、`sub` を列挙した時点でさっき作った複製が現れて
-/// **際限なくフォルダーが増え続ける**——利用者の Drive に無限にゴミを作る形の事故になる。
-/// フラット id 系ではパスの包含関係を持てないので、S3 のように入口で弾く形は採れない。
+/// By the app's convention, dropping a copy under itself is allowed (the self/child constraint of
+/// `evaluate_drop` is limited to move). Recursing naively, at the moment `sub` is enumerated the
+/// duplicate just created would appear and **folders would keep increasing without limit** — an
+/// accident of the kind that makes endless garbage in the user's Drive. A flat-id kind cannot hold
+/// path containment, so the form of rejecting at the entry point, like S3, cannot be taken.
 ///
-/// この一覧は**器の作成で払い出した id をそのまま子として返す**（宛先が出所の配下にあるときに
-/// 実際に起こること）。終端条件が消えると、この一覧がもう一度引かれて `expect(1)` が破れる。
+/// This listing **returns the id issued by the container creation as a child, as it is** (what
+/// actually happens when the destination is under the source). If the termination condition
+/// disappears, this listing is fetched once more and the `expect(1)` is broken.
 #[test]
 fn copy_items_does_not_descend_into_a_folder_it_just_created() {
     let mut server = Server::new();
@@ -2702,9 +2813,9 @@ fn copy_items_does_not_descend_into_a_folder_it_just_created() {
         .with_body(gd_folder("10", "docs"))
         .create();
     let create = gd_create_dir(&mut server, "docs", "PARENT_ID", "200");
-    // 出所を列挙すると、いま作った器（id `200`）が子として現れる。
+    // When the source is enumerated, the container just created (id `200`) appears as a child.
     let list_src = gd_children(&mut server, "10", &gd_folder("200", "docs"));
-    // 作った器の中は覗きに行かない。
+    // It does not go and peek inside the container that was created.
     let list_created = server
         .mock(
             "GET",
@@ -2727,24 +2838,27 @@ fn copy_items_does_not_descend_into_a_folder_it_just_created() {
         None,
         None,
     )
-    .expect("自分の配下へのコピーも有限で終わること");
+    .expect("a copy into itself must also end in finite time");
 
     create.assert();
     list_src.assert();
     list_created.assert();
 }
 
-/// **階層の途中でキャンセルできる**（#1844）。
+/// **It can be canceled midway through the hierarchy** (#1844).
 ///
-/// 深い木のコピーは API 往復が件数ぶん走るので、トップレベルの境界でしか見ないと押した
-/// 「キャンセル」が最後まで効かない。トークンは**器を作った直後の進捗通知**で立てる——
-/// 「途中で立った」を決定的に再現できる唯一の観測点で、走らせる前に立てると
-/// `copy_all` の外側の検査が先に拾ってしまい、再帰の中の検査を素通りする。
+/// Copying a deep tree runs as many API round trips as there are items, so if it were checked only
+/// at the top-level boundary, the "Cancel" that was pressed would not take effect until the end.
+/// The token is set in **the progress notification right after the container is created** — the
+/// only observation point that can deterministically reproduce "set midway"; if it were set before
+/// running, the outer check of `copy_all` would catch it first and bypass the check inside the
+/// recursion.
 ///
-/// **配下の列挙そのものが走らないこと**まで見る（レビュー P2）。子 1 件ごとの検査だけだと、
-/// 全ページを収集し終えてから初めて止まる——Drive の `pageSize` は 1,000 なので、子の多い
-/// フォルダーでは継続ページを何本も取った後になり、押したキャンセルが長く無反応になる。
-/// `list_all_on` はループの頭で見るので、**1 ページ目を取りに行く前**に返る。
+/// It also checks that **the enumeration underneath does not run at all** (review P2). With only a
+/// per-child check, it would stop only after collecting all the pages — the `pageSize` of Drive is
+/// 1,000, so for a folder with many children it would be after fetching many continuation pages,
+/// and the cancel that was pressed would go unanswered for a long time. `list_all_on` looks at the
+/// top of the loop, so it returns **before going to fetch the 1st page**.
 #[test]
 fn copy_items_stops_reproducing_a_folder_when_cancelled() {
     let mut server = Server::new();
@@ -2788,7 +2902,7 @@ fn copy_items_stops_reproducing_a_folder_when_cancelled() {
     );
     assert!(
         matches!(result, Err(AppError::OperationCancelled)),
-        "キャンセルが伝わること: {result:?}"
+        "the cancellation must propagate: {result:?}"
     );
 
     create.assert();
@@ -2796,11 +2910,11 @@ fn copy_items_stops_reproducing_a_folder_when_cancelled() {
     child_copy.assert();
 }
 
-/// **複製（`duplicate_item`）も同じ経路を通る**（#1844）。
+/// **Duplicating (`duplicate_item`) goes through the same route too** (#1844).
 ///
-/// `copy_one` にフォルダーが渡る経路は「コピー」「上書きの一時名」「複製」の 3 つで、**動詞で
-/// 数えると 2 つに見える**。複製だけ `copy_one` を直に呼んでいると、コピーが直った日に複製だけ
-/// 403 で落ちたままになる。
+/// The routes by which a folder reaches `copy_one` are three — "copy", "the temporary name of an
+/// overwrite" and "duplicate" — and **counted by verb they look like two**. If only duplicate
+/// called `copy_one` directly, on the day copy was fixed only duplicate would still fail with 403.
 #[test]
 fn duplicate_item_reproduces_a_folder() {
     let mut server = Server::new();
@@ -2822,19 +2936,20 @@ fn duplicate_item_reproduces_a_folder() {
         None,
     )
     .1
-    .expect("フォルダーの複製が成功すること");
+    .expect("duplicating a folder must succeed");
 
     folder_copy.assert();
     create.assert();
     list.assert();
 }
 
-/// 中止の旗を**先に立てて**フォルダー複製を呼ぶと、器（`create_dir`）は作られるが配下の列挙
-/// （`list_all_on`）はページ境界の入口で止まる（#2066 PR#2067 レビュー P1）。
+/// If the folder duplicate is called with the cancel flag **set first**, the container
+/// (`create_dir`) is created but the enumeration underneath (`list_all_on`) stops at the entry of
+/// the page boundary (#2066 PR#2067 review P1).
 ///
-/// 合成パス `gdrive://PARENT_ID/docs~1` は `exists` で解決できない（Google Drive はフラット
-/// id で、`resolve_existing` の doc が明記する）ので、戻り値 `.0` が**器の実 id**を運ぶことが
-/// Undo 履歴の唯一の材料になる。
+/// The synthesized path `gdrive://PARENT_ID/docs~1` cannot be resolved with `exists` (Google Drive
+/// is a flat id, as the doc of `resolve_existing` states), so the return value `.0` carrying **the
+/// container's real id** is the only material for the Undo history.
 #[test]
 fn duplicate_item_returns_the_partial_container_when_cancelled_mid_tree() {
     let mut server = Server::new();
@@ -2845,9 +2960,9 @@ fn duplicate_item_returns_the_partial_container_when_cancelled_mid_tree() {
         .create();
     let folder_copy = server.mock("POST", "/files/10/copy").expect(0).create();
     let create = gd_create_dir(&mut server, "docs~1", "PARENT_ID", "200");
-    // 器を作った直後の `list_all_on` はループへ入る前にキャンセルを見るので、1 ページ目すら
-    // 取りに行かない（列挙 0 回。上の `duplicate_item_reproduces_a_folder` は同じ URL で
-    // `expect(1)` を取る）。
+    // The `list_all_on` right after the container is created looks at the cancellation before
+    // entering the loop, so it does not even go to fetch the 1st page (0 enumerations. The
+    // `duplicate_item_reproduces_a_folder` above takes `expect(1)` on the same URL).
     let list = server
         .mock(
             "GET",
@@ -2870,12 +2985,12 @@ fn duplicate_item_returns_the_partial_container_when_cancelled_mid_tree() {
 
     assert!(
         matches!(res, Err(AppError::OperationCancelled)),
-        "キャンセルで返ること: {res:?}"
+        "it must return with a cancellation: {res:?}"
     );
     assert_eq!(
         made,
         Some(PathBuf::from("200")),
-        "器の実 id が部分生成物として返ること"
+        "the container's real id must be returned as the partial product"
     );
 
     folder_copy.assert();
@@ -2883,18 +2998,22 @@ fn duplicate_item_returns_the_partial_container_when_cancelled_mid_tree() {
     list.assert();
 }
 
-/// **上書きの一時名もそのまま器の名前になる**（#1153 / #1844）。
+/// **The temporary name of an overwrite also becomes the container's name as it is** (#1153 /
+/// #1844).
 ///
-/// 宛先に同名の**ファイル**が居るフォルダーのコピー（フォルダー同士の上書きは
-/// `OverwriteUnsupported` で手前で止まる）。一時名で器を作り、転送が済んでから既存を消して
-/// 目的の名前へ改名する——**消すのは転送が成功してから**という規約は階層再現でも同じ。
+/// The copy of a folder where a **file** of the same name exists at the destination (an overwrite
+/// between folders stops earlier with `OverwriteUnsupported`). The container is created under the
+/// temporary name, and after the transfer is done the existing one is deleted and the container is
+/// renamed to the target name — the convention that **deletion happens only after the transfer
+/// succeeds** is the same for the hierarchy reproduction.
 ///
-/// 最後の改名には**日時を載せない**。フォルダーの更新日時は #1486 の担当で、ここで載せると
-/// 「宛先に同名が有るかどうかでフォルダーの日時が変わる」経路ができる。
+/// **No date-time is put in the final rename.** The folder's modified time is the business of
+/// #1486, and putting it in here would create a route where "the folder's date-time changes
+/// depending on whether the same name exists at the destination".
 #[test]
 fn copy_items_overwrite_reproduces_the_folder_under_the_temporary_name() {
     let mut server = Server::new();
-    // 宛先に同名のファイル（id `9`）が居る。
+    // A file of the same name (id `9`) exists at the destination.
     let _probe = server
         .mock(
             "GET",
@@ -2909,7 +3028,7 @@ fn copy_items_overwrite_reproduces_the_folder_under_the_temporary_name() {
         .with_status(200)
         .with_body(gd_folder("10", "docs"))
         .create();
-    // 一時名の空き判定（宛先フォルダーの列挙）。
+    // The check of whether the temporary name is free (the enumeration of the destination folder).
     let _taken = server
         .mock(
             "GET",
@@ -2920,7 +3039,8 @@ fn copy_items_overwrite_reproduces_the_folder_under_the_temporary_name() {
         .create();
     let create = gd_create_dir(&mut server, "docs.nextfiler-replacing", "PARENT_ID", "200");
     let _list = gd_children(&mut server, "10", "");
-    // 後始末: 一時名で置けた実体を引き直す → 既存を消す → 目的の名前へ改名。
+    // Cleanup: look up again the actual item placed under the temporary name → delete the existing
+    // one → rename to the target name.
     let placed = server
         .mock(
             "GET",
@@ -2966,25 +3086,27 @@ fn copy_items_overwrite_reproduces_the_folder_under_the_temporary_name() {
         Some(&record),
         None,
     )
-    .expect("上書きコピーが成功すること");
+    .expect("the overwrite copy must succeed");
 
     create.assert();
     placed.assert();
     delete.assert();
     rename.assert();
-    // **進捗には一時名を出さない。** 転送に使う綴りをそのまま表示すると、利用者には
-    // 見覚えの無い `docs.nextfiler-replacing` が進捗ダイアログに出る。
+    // **The temporary name is not shown in the progress.** If the spelling used for the transfer
+    // were displayed as it is, the progress dialog would show a `docs.nextfiler-replacing` that the
+    // user does not recognize.
     assert_eq!(
         *seen.lock().unwrap(),
         vec![(1, "docs".to_string())],
-        "進捗には目的の名前が出ること"
+        "the target name must appear in the progress"
     );
 }
 
-/// 複製（`duplicate_item`）もコピーと同じく新しいオブジェクトを作るので、出所の更新日時を
-/// 引き継ぐ（#1835）。
+/// Duplicate (`duplicate_item`) also creates a new object just like copy, so it carries over the
+/// source's modified time (#1835).
 ///
-/// ローカルの複製はシェル転送が日時を保つため、揃えないと同じ「複製」が FS によって割れる。
+/// A local duplicate keeps the date-time through the shell transfer, so unless they are aligned,
+/// the same "duplicate" would split depending on the FS.
 #[test]
 fn duplicate_item_carries_the_source_modified_time() {
     let mut server = Server::new();
@@ -3016,11 +3138,12 @@ fn duplicate_item_carries_the_source_modified_time() {
     copy.assert();
 }
 
-/// **F2 のリネームで更新日時を進めない**（#1845）。
+/// **The F2 rename does not advance the modified time** (#1845).
 ///
-/// ローカル・SFTP・FTP・WebDAV の改名は更新日時を変えないのに、Drive の `PATCH {name}` は
-/// `modifiedTime` を現在時刻へ進める（実測 2026-08-23）。**同じ F2 の結果が FS によって割れる**
-/// ので、改名の前の値を引いて同じ PATCH へ載せる。往復は GET 1 本ぶんだけ増える。
+/// A rename on local, SFTP, FTP and WebDAV does not change the modified time, yet the `PATCH
+/// {name}` of Drive advances `modifiedTime` to the current time (measurement 2026-08-23). **The
+/// result of the same F2 would split depending on the FS**, so the value from before the rename is
+/// looked up and put in the same PATCH. The round trips grow by one GET's worth.
 #[test]
 fn rename_keeps_the_modified_time() {
     let mut server = Server::new();
@@ -3044,12 +3167,14 @@ fn rename_keeps_the_modified_time() {
     patch.assert();
 }
 
-/// **フォルダーのリネームでも更新日時を進めない**（#1845）。
+/// **Renaming a folder does not advance the modified time either** (#1845).
 ///
-/// 転送側（`copy_one` / `move_one`）がフォルダーを外すのは、サーバーサイド転送では宛先の実 id を
-/// 持てないから。改名は既存の実体をそのまま指すのでその制約が無く、実測でもフォルダーの
-/// `PATCH {name}` は同じく日時を進め、`modifiedTime` を足せば保たれた（2026-08-23）。
-/// **転送の「フォルダーは対象外」をそのまま流用すると、この経路だけ直らない。**
+/// The transfer side (`copy_one` / `move_one`) excludes folders because a server-side transfer
+/// cannot hold the destination's real id. A rename points at the existing item as it is, so that
+/// constraint does not apply, and by measurement too the `PATCH {name}` of a folder advances the
+/// date-time in the same way, and adding `modifiedTime` preserved it (2026-08-23). **If the
+/// transfer's "folders are out of scope" were reused as it is, only this route would remain
+/// unfixed.**
 #[test]
 fn rename_keeps_the_modified_time_of_a_folder() {
     let mut server = Server::new();
@@ -3082,15 +3207,16 @@ fn rename_keeps_the_modified_time_of_a_folder() {
     patch.assert();
 }
 
-/// **秒未満まで保つ**（#1845 レビュー P2）。
+/// **Keeps the sub-second part** (#1845 review P2).
 ///
-/// Drive の `modifiedTime` はミリ秒を持ち（実測 2026-08-23: `2026-08-23T13:11:02.210Z`）、
-/// 読み取り側は `timestamp_subsec_nanos()` を `SystemTime` へ入れている。書き戻す側で 0 に
-/// 潰すと、**改名は日時を変えないという契約そのもの**が秒未満を削る——1 回の F2 で
-/// `...06.210Z` が `...06Z` になり、日時を厳密に比較するバックアップ / 同期に差分が出る。
+/// The `modifiedTime` of Drive has milliseconds (measurement 2026-08-23:
+/// `2026-08-23T13:11:02.210Z`), and the reading side puts `timestamp_subsec_nanos()` into the
+/// `SystemTime`. If the writing-back side crushes it to 0, **the very contract that a rename does
+/// not change the date-time** shaves off the sub-second part — with a single F2, `...06.210Z`
+/// becomes `...06Z`, and a difference appears in a backup / sync that compares date-times strictly.
 ///
-/// フィクスチャの小数部は**丸めでは復元できない値**にしてある。`.500Z` のような値だと
-/// 切り捨て / 四捨五入の取り違えが偶然一致しうる。
+/// The fractional part of the fixture is a **value that cannot be recovered by rounding**. With a
+/// value like `.500Z`, a mix-up of truncation / rounding could coincidentally match.
 #[test]
 fn rename_keeps_the_sub_second_part_of_the_modified_time() {
     let mut server = Server::new();
@@ -3121,10 +3247,11 @@ fn rename_keeps_the_sub_second_part_of_the_modified_time() {
     patch.assert();
 }
 
-/// 現在の更新日時が読めなくても**改名そのものは通す**（#1845）。
+/// **The rename itself goes through** even when the current modified time cannot be read (#1845).
 ///
-/// 日時を揃えられないことを理由に「名前を変えられません」を出すのは筋が違う。同時に、
-/// **現在時刻で埋めない**——埋めると日時が揃っているように見えて改名時刻を書いただけになる。
+/// Showing "the name cannot be changed" on the grounds that the date-time cannot be aligned would
+/// be misplaced. At the same time, it **is not filled with the current time** — filling it would
+/// look as if the date-times were aligned while in fact only the rename time had been written.
 #[test]
 fn rename_still_succeeds_when_the_modified_time_is_unreadable() {
     let mut server = Server::new();
@@ -3150,15 +3277,16 @@ fn rename_still_succeeds_when_the_modified_time_is_unreadable() {
     patch.assert();
 }
 
-/// **同じフォルダーへの移動でコピー元を消さない**（#1153）。
+/// **A move into the same folder does not delete the copy source** (#1153).
 ///
-/// フラット id 系は `src.parent()` を導けないため UI 側の no-op ガードが素通りする。宛先に
-/// 見つかる同名項目は移動元自身なので、上書きを選ばれても削除に進んではいけない。Google Drive の
-/// 削除は完全削除（`DELETE`）でも trash 送り（`PATCH`）でも、進むと利用者の実体を失わせる。
+/// A flat-id kind cannot derive `src.parent()`, so the UI-side no-op guard is passed through. The
+/// item of the same name found at the destination is the move source itself, so even if overwrite
+/// is chosen it must not proceed to deletion. Google Drive's deletion, whether permanent (`DELETE`)
+/// or sent to the trash (`PATCH`), would make the user lose the actual item if it proceeded.
 #[test]
 fn move_items_into_same_folder_never_deletes_the_source() {
     let mut server = Server::new();
-    // name フィルター検索が移動元自身（id 10）を返す＝同じフォルダーへの移動。
+    // The name-filter search returns the move source itself (id 10) = a move into the same folder.
     let _probe = server
         .mock(
             "GET",
@@ -3174,7 +3302,7 @@ fn move_items_into_same_folder_never_deletes_the_source() {
         .create();
 
     let fs = create_test_fs(&server.url());
-    // 「上書き」を選ぶ delegate でも消してはいけない。
+    // It must not delete even with a delegate that chooses "overwrite".
     let ui =
         crate::tests::mocks::FixedChoiceDelegate(crate::domain::job_ui::OverwriteChoice::Overwrite);
     let mut conflict = crate::domain::job_ui::ConflictResolver::new(&ui, false);
@@ -3196,20 +3324,23 @@ fn move_items_into_same_folder_never_deletes_the_source() {
     assert!(!conflict.overwrote());
 }
 
-// ─── サーバーサイド検索（#1301）──────────────────────────────────────────
+// ─── Server-side search (#1301) ───────────────────────────────────────────────
 
-/// **Google Drive はサーバーサイド検索を引き受けない**（`search://` は再帰走査のまま）。
+/// **Google Drive does not take on server-side search** (`search://` stays on the recursive scan).
 ///
-/// 実測で 2 つが確定している:
+/// Two points are settled by measurement:
 ///
-/// 1. `q` にサブツリーを限定する書き方が無い（`'{id}' in parents` は直下のみ）。
-/// 2. **ルート起点でも基底の外へ広がる**。`files.list` の既定 `user` corpus はマイドライブに
-///    無い共有アイテム（Shared with me）も含み、通常の列挙・再帰走査（`'root' in parents`）と
-///    範囲が食い違う。絞り込みは `sharedWithMe = false` が 400、`'me' in owners` は
-///    マイドライブ配下と厳密に一致しない。
+/// 1. `q` has no way to write a limit to the subtree (`'{id}' in parents` covers only the direct
+///    children).
+/// 2. **Even from the root, it spreads outside the base.** The default `user` corpus of
+///    `files.list` also includes shared items that are not in My Drive (Shared with me), and its
+///    range disagrees with the normal enumeration and the recursive scan (`'root' in parents`). As
+///    for narrowing, `sharedWithMe = false` gives 400, and `'me' in owners` does not exactly match
+///    "under My Drive".
 ///
-/// 一度「ルート起点だけ引き受ける」実装を入れて共有ファイルが結果に出たので、**宣言が
-/// 戻っていないこと**を固定する。ここが真になると、速いが基底の外を返す検索に逆戻りする。
+/// An implementation that "takes on only from the root" was once put in and a shared file appeared
+/// in the results, so this pins that **the declaration has not come back**. If this becomes true,
+/// it reverts to a search that is fast but returns things outside the base.
 #[test]
 fn search_capability_is_never_declared() {
     let fs = create_test_fs("https://www.googleapis.com/drive/v3");
@@ -3221,37 +3352,40 @@ fn search_capability_is_never_declared() {
         ] {
             assert!(
                 !fs.supports_search(Path::new(base), &query),
-                "base={base} query={query:?} は引き受けないべき"
+                "base={base} query={query:?} should not be taken on"
             );
         }
     }
 }
 
-/// `q` の文字列リテラルはバックスラッシュを先に退避してからクォートを処理する。
-/// 順序が逆だと、クォート用に足したバックスラッシュ自身がもう一度エスケープされて
-/// `\\'` になり、リテラルが閉じてクエリが壊れる。
+/// The string literal of `q` sets the backslashes aside first and then handles the quotes. In the
+/// reverse order, the backslash added for the quote would itself be escaped once more and become
+/// `\\'`, the literal would close, and the query would break.
 ///
-/// 検索は引き受けなくなったが、この関数は一覧（`'{id}' in parents`）が使い続ける。
+/// Search is no longer taken on, but this function continues to be used by the listing
+/// (`'{id}' in parents`).
 #[test]
 fn drive_literals_escape_backslashes_before_quotes() {
     use provider::escape_drive_literal;
     assert_eq!(escape_drive_literal("it's"), r"it\'s");
     assert_eq!(escape_drive_literal(r"a\b"), r"a\\b");
-    // 両方入っている場合が本番。`a\'b` になれば正しく、`a\\'b` ならリテラルが閉じる。
+    // The case with both is the real one. `a\'b` is correct, and with `a\\'b` the literal closes.
     assert_eq!(escape_drive_literal(r"a\'b"), r"a\\\'b");
 }
 
-// ─── ショートカット（#1869）────────────────────────────────────────────────────
+// ─── Shortcuts (#1869) ────────────────────────────────────────────────────────
 //
-// Drive のショートカット（`application/vnd.google-apps.shortcut`）は**本体バイトも子も
-// 持たない**項目で、`shortcutDetails` が参照先を指す。同一性はショートカット自身に残す
-// （改名・削除・移動はショートカットに効く）まま、**種別と通行だけ**参照先へ寄せる。
+// A Drive shortcut (`application/vnd.google-apps.shortcut`) is an item that has **neither body
+// bytes nor children**, and `shortcutDetails` points to the target. Identity stays with the
+// shortcut itself (rename, delete and move act on the shortcut), while **only the kind and
+// traversal** are shifted to the target.
 //
-// ここの JSON はモックが返す綴りなので、**実 API がこの形で返すことの根拠にはならない**
-// （#1778）。実アカウントでの確認は Issue の実機検証で行う。
+// The JSON here is the spelling the mock returns, so **it is no grounds for the real API returning
+// this shape** (#1778). Confirmation with a real account is done in the in-app verification of the
+// Issue.
 
-/// ショートカットの JSON 本文。`target_mime` が `None` なら**参照先が辿れない**
-/// （削除済み／権限が無い）ときの形——Drive はフィールドごと落とす。
+/// The JSON body of a shortcut. When `target_mime` is `None` it is the form for when **the target
+/// cannot be followed** (deleted / no permission) — Drive drops the whole field.
 fn gd_shortcut(id: &str, name: &str, target_id: &str, target_mime: Option<&str>) -> String {
     let mime = match target_mime {
         Some(m) => format!(r#","targetMimeType":"{m}""#),
@@ -3263,11 +3397,11 @@ fn gd_shortcut(id: &str, name: &str, target_id: &str, target_mime: Option<&str>)
     )
 }
 
-/// ショートカットかどうかを確かめる 1 往復（`files.get`）。`body` を返す。
+/// The one round trip (`files.get`) that checks whether something is a shortcut. Returns `body`.
 ///
-/// **`fields` に `shortcutDetails` を要求していることまで URL で縛る。** モックは自分が
-/// 書いた JSON を返すので、要求していなくても本文には参照先が載る——綴りを落とす変異が
-/// 応答の側だけを見るテストでは素通りする（#1778）。
+/// **It pins by the URL that `shortcutDetails` is requested in `fields`.** The mock returns the
+/// JSON it wrote itself, so the target rides on the body even if it was not requested — a mutation
+/// that drops the spelling passes unnoticed in a test that looks only at the response side (#1778).
 fn gd_shortcut_probe(server: &mut Server, id: &str, body: &str) -> mockito::Mock {
     server
         .mock(
@@ -3281,10 +3415,11 @@ fn gd_shortcut_probe(server: &mut Server, id: &str, body: &str) -> mockito::Mock
         .create()
 }
 
-/// **フォルダーへのショートカットはフォルダーとして並ぶ**（#1869）。
+/// **A shortcut to a folder is listed as a folder** (#1869).
 ///
-/// 種別は `mimeType`（＝`…apps.shortcut`）ではなく `shortcutDetails.targetMimeType` で決まる。
-/// これが直らないと、一覧でファイルに見えて開いても降りられない。
+/// The kind is decided not by `mimeType` (= `…apps.shortcut`) but by
+/// `shortcutDetails.targetMimeType`. If this is not fixed, it looks like a file in the listing and
+/// cannot be descended into even when opened.
 #[tokio::test]
 async fn list_page_types_a_folder_shortcut_as_a_directory() {
     let mut server = Server::new_async().await;
@@ -3313,13 +3448,13 @@ async fn list_page_types_a_folder_shortcut_as_a_directory() {
 
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].file_type, FileType::Directory);
-    // **同一性はショートカット自身**——改名・削除・移動が参照先へ効いてしまうと、
-    // ショートカットを消したつもりで本体が消える。
+    // **Identity is the shortcut itself** — if rename, delete and move acted on the target, the
+    // actual item would vanish when the user thought they deleted the shortcut.
     assert_eq!(items[0].path, PathBuf::from("gdrive://SC1"));
 }
 
-/// ファイルへのショートカットはファイルのまま。種別を参照先から採ることが
-/// 「何でもフォルダーにする」ではないことを、フォルダー側と対で縛る。
+/// A shortcut to a file stays a file. This binds, as a pair with the folder side, that taking the
+/// kind from the target does not mean "make everything a folder".
 #[tokio::test]
 async fn list_page_types_a_file_shortcut_as_a_file() {
     let mut server = Server::new_async().await;
@@ -3350,11 +3485,12 @@ async fn list_page_types_a_file_shortcut_as_a_file() {
     assert_eq!(items[0].path, PathBuf::from("gdrive://SC2"));
 }
 
-/// **参照先が辿れないショートカットはファイルとして並ぶ**（#1869）。
+/// **A shortcut whose target cannot be followed is listed as a file** (#1869).
 ///
-/// 削除済み・権限が無いと `targetMimeType` はフィールドごと落ちるので、種別は自分の mime
-/// （＝ショートカット）へ戻る。ここでフォルダーに倒すと、開いて空のフォルダーが出る——
-/// 「壊れたリンク」ではなく「空のフォルダー」に見えるぶん、症状としては悪化する。
+/// When the target is deleted or there is no permission, `targetMimeType` is dropped along with the
+/// whole field, so the kind goes back to its own mime (= shortcut). If it were pushed to a folder
+/// here, opening it would show an empty folder — it looks like an "empty folder" rather than a
+/// "broken link", so the symptom is worse.
 #[tokio::test]
 async fn list_page_types_a_broken_shortcut_as_a_file() {
     let mut server = Server::new_async().await;
@@ -3379,12 +3515,12 @@ async fn list_page_types_a_broken_shortcut_as_a_file() {
     assert_eq!(items[0].file_type, FileType::File);
 }
 
-/// **フォルダーへのショートカットの下へ降りると参照先の子が並ぶ**（#1869）。
+/// **Descending under a shortcut to a folder lists the target's children** (#1869).
 ///
-/// ショートカットの id を親にした `q` は 200 + 空リストを返す（エラーにならない）ので、
-/// 空だったときだけ 1 回引いて確かめ、ショートカットなら参照先で引き直す。
-/// **参照先の列挙に `.expect(1)` を置くのが要点**——引き直しをしない実装は
-/// 「空のフォルダー」を返して素通りしてしまう。
+/// A `q` with the shortcut's id as the parent returns 200 + an empty list (it is not an error), so
+/// only when it is empty is one request made to check, and if it is a shortcut the enumeration is
+/// retried on the target. **The crux is putting `.expect(1)` on the target's enumeration** — an
+/// implementation that does not retry returns an "empty folder" and passes unnoticed.
 #[tokio::test]
 async fn list_page_follows_a_folder_shortcut_to_its_target() {
     let mut server = Server::new_async().await;
@@ -3431,10 +3567,11 @@ async fn list_page_follows_a_folder_shortcut_to_its_target() {
     target.assert_async().await;
 }
 
-/// 本当に空のフォルダーは、確かめの 1 往復を払ったうえで**空のまま**返る。
+/// A truly empty folder is returned **still empty** after paying the one round trip of the check.
 ///
-/// 引き直しの列挙に `.expect(0)` を置く——ショートカットでない親まで引き直す実装は、
-/// 上の `list_page_follows_a_folder_shortcut_to_its_target` だけでは緑になる。
+/// `.expect(0)` is put on the retry enumeration — an implementation that retries even for a parent
+/// that is not a shortcut would be green with `list_page_follows_a_folder_shortcut_to_its_target`
+/// above alone.
 #[tokio::test]
 async fn list_page_keeps_an_empty_folder_empty() {
     let mut server = Server::new_async().await;
@@ -3450,8 +3587,9 @@ async fn list_page_keeps_an_empty_folder_empty() {
         "EMPTY",
         r#"{"id":"EMPTY","name":"empty","mimeType":"application/vnd.google-apps.folder"}"#,
     );
-    // 別の親で引き直す実装は、モックに無い URL を撃って 501 になり `Err` で落ちる。
-    // 同じ親で引き直す実装は、下の `empty.assert()`（`expect(1)`）が捕まえる。
+    // An implementation that retries with a different parent fires a URL the mock does not have,
+    // gets 501 and fails with `Err`. An implementation that retries with the same parent is caught
+    // by the `empty.assert()` (`expect(1)`) below.
 
     let url = server.url();
     let client = client();
@@ -3466,10 +3604,11 @@ async fn list_page_keeps_an_empty_folder_empty() {
     probe.assert_async().await;
 }
 
-/// **中身のあるフォルダーでは往復が 1 つも増えない**（#1869）。
+/// **Not a single round trip is added for a folder that has contents** (#1869).
 ///
-/// 確かめを無条件に撃つ実装——「先にショートカットか引く」形——は、通常の一覧すべてに
-/// 1 往復を足す。`.expect(0)` はその形を落とすためにある。
+/// An implementation that fires the check unconditionally — the "look up whether it is a shortcut
+/// first" shape — adds one round trip to every normal listing. The `.expect(0)` is there to fail
+/// that shape.
 #[tokio::test]
 async fn list_page_does_not_probe_when_the_folder_has_children() {
     let mut server = Server::new_async().await;
@@ -3497,10 +3636,12 @@ async fn list_page_does_not_probe_when_the_folder_has_children() {
     probe.assert_async().await;
 }
 
-/// 継続ページ（`cursor` が在る）が空でも確かめない（#1869）。
+/// The check is not made even when a continuation page (where `cursor` is present) is empty
+/// (#1869).
 ///
-/// 継続トークンが返っている時点で 1 ページ目は空でなかった＝ショートカットではないと
-/// 確定している。ここを見落とすと、**ページングの最後の 1 往復ごとに**確かめが増える。
+/// The fact that a continuation token was returned already establishes that the 1st page was not
+/// empty = it is not a shortcut. If this is overlooked, the check is added **at the last round trip
+/// of every paging run**.
 #[tokio::test]
 async fn list_page_does_not_probe_on_a_continuation_page() {
     let mut server = Server::new_async().await;
@@ -3535,10 +3676,10 @@ async fn list_page_does_not_probe_on_a_continuation_page() {
     probe.assert_async().await;
 }
 
-/// **ファイルへのショートカットは参照先の本体を読む**（#1869）。
+/// **A shortcut to a file reads the target's body** (#1869).
 ///
-/// ショートカットの id への `alt=media` は本体を持たないので失敗する。失敗したときだけ
-/// 参照先を引いて 1 度だけ引き直す。
+/// `alt=media` on the shortcut's id fails because it has no body. Only on failure the target is
+/// looked up and downloaded again just once.
 #[test]
 fn open_read_falls_back_to_the_shortcut_target() {
     use std::io::Read;
@@ -3584,10 +3725,10 @@ fn open_read_falls_back_to_the_shortcut_target() {
     target.assert();
 }
 
-/// ショートカットでなければ**最初の失敗をそのまま返す**（#1869）。
+/// If it is not a shortcut, **the first failure is returned as it is** (#1869).
 ///
-/// 参照先を引けなかったことを理由に別のエラーへすり替えると、ふつうのファイルが読めない
-/// ときの診断が消える。
+/// If it were swapped for a different error on the grounds that the target could not be looked up,
+/// the diagnosis for when an ordinary file cannot be read would vanish.
 #[test]
 fn open_read_keeps_the_original_error_for_a_plain_file() {
     let mut server = Server::new();
@@ -3605,7 +3746,7 @@ fn open_read_keeps_the_original_error_for_a_plain_file() {
     let url = server.url();
     let client = client();
     let provider = GoogleDriveProvider::create();
-    // `Box<dyn Read + Send>` は `Debug` を持たないので `expect_err` は使えない。
+    // `Box<dyn Read + Send>` has no `Debug`, so `expect_err` cannot be used.
     let Err(err) = provider.open_read(&http!(client, url), Path::new("gdrive://X9")) else {
         panic!("a plain unreadable file should stay an error");
     };
@@ -3614,14 +3755,15 @@ fn open_read_keeps_the_original_error_for_a_plain_file() {
         AppError::GoogleDriveError(msg) => {
             assert!(
                 msg.contains("insufficientPermissions"),
-                "最初の失敗が残っていない: {msg}"
+                "the first failure did not remain: {msg}"
             );
         }
         other => panic!("expected GoogleDriveError, got {other:?}"),
     }
 }
 
-/// **読めたファイルでは確かめを撃たない**（#1869）。往復ゼロを `.expect(0)` で固定する。
+/// **The check is not fired for a file that could be read** (#1869). Zero round trips is pinned with
+/// `.expect(0)`.
 #[test]
 fn open_read_does_not_probe_on_success() {
     use std::io::Read;
@@ -3652,10 +3794,11 @@ fn open_read_does_not_probe_on_success() {
     probe.assert();
 }
 
-/// **自分自身を指す応答では引き直さない**（#1869）。
+/// **No retry on a response that points to itself** (#1869).
 ///
-/// Drive がこう返すことは無いはずだが、通すと同じ id で引き直して同じ空のページを得る
-/// ——1 往復ぶん無駄になる。列挙の `.expect(1)` がその往復を数えている。
+/// Drive should never return this, but if it were let through, it would look up again with the same
+/// id and get the same empty page — one wasted round trip. The `.expect(1)` of the enumeration
+/// counts that round trip.
 #[tokio::test]
 async fn list_page_ignores_a_self_referential_shortcut() {
     let mut server = Server::new_async().await;
@@ -3689,14 +3832,16 @@ async fn list_page_ignores_a_self_referential_shortcut() {
     empty.assert_async().await;
 }
 
-/// **フォルダーの中の「そのフォルダーへのショートカット」でコピーが止まる**（#1869）。
+/// **The copy stops at a "shortcut to that very folder" inside a folder** (#1869).
 ///
-/// 種別を参照先から採ると、ショートカットは `is_dir()` が真になり階層再現コピーが降りる
-/// ——参照先が祖先だと、**Drive に無限にフォルダーを作り続ける**。`ctx.reproduced`
-/// （#1844）はこの操作が作った器しか見ないので、**元から在る循環**には 1 件も一致しない。
+/// If the kind is taken from the target, a shortcut gets `is_dir()` true and the
+/// hierarchy-reproducing copy descends into it — if the target is an ancestor, **it keeps creating
+/// folders in Drive without end**. `ctx.reproduced` (#1844) looks only at the containers this
+/// operation created, so it matches not one entry of **a cycle that existed from the start**.
 ///
-/// 器の作成に `.expect(1)` を置くのが要点——止まらない実装はここが何度も呼ばれる。
-/// 循環の入口（ショートカット）ぶんの器は作られたまま残るので、そちらは 1 回。
+/// **The crux is putting `.expect(1)` on the container creation** — an implementation that does not
+/// stop calls it many times. The container for the cycle's entry (the shortcut) is left created, so
+/// that one is a single call.
 #[test]
 fn copy_items_stops_at_a_shortcut_that_points_back_to_an_ancestor() {
     let mut server = Server::new();
@@ -3710,8 +3855,9 @@ fn copy_items_stops_at_a_shortcut_that_points_back_to_an_ancestor() {
 
     let root = gd_create_dir(&mut server, "docs", "PARENT_ID", "200");
     let loop_dir = gd_create_dir(&mut server, "docs へのショートカット", "200", "201");
-    // 出所の中身: 自分自身（id=10）を指すショートカット 1 つ。
-    // **2 回引かれる**——1 回目は出所の列挙、2 回目はショートカットの参照先としての列挙。
+    // The contents of the source: one shortcut that points to itself (id=10).
+    // **It is fetched twice** — the 1st time as the enumeration of the source, the 2nd time as the
+    // enumeration of the shortcut's target.
     let list_root = server
         .mock(
             "GET",
@@ -3729,7 +3875,8 @@ fn copy_items_stops_at_a_shortcut_that_points_back_to_an_ancestor() {
         ))
         .expect(2)
         .create();
-    // ショートカットへ降りると空 → 確かめ → 参照先（＝10）の列挙。同じ中身が返る。
+    // Descending into the shortcut gives empty → check → enumeration of the target (= 10). The same
+    // contents come back.
     let _empty = server
         .mock("GET", Matcher::Regex(r"^/files\?q=%27SC1%27".to_string()))
         .with_status(200)
@@ -3769,15 +3916,16 @@ fn copy_items_stops_at_a_shortcut_that_points_back_to_an_ancestor() {
     list_root.assert();
 }
 
-/// **ショートカットの下の 2 ページ目も参照先の id で引く**（#1869）。
+/// **The 2nd page under a shortcut is also fetched with the target's id** (#1869).
 ///
-/// `pageToken` は参照先の `q` に紐づくので、継続要求でショートカット自身の id から `q` を
-/// 組み直すとトークンと問い合わせが食い違う。参照先の子が `pageSize`（1,000）を超えたときだけ
-/// 出るので、1 ページで収まるテストだけでは決して現れない。
+/// The `pageToken` is tied to the target's `q`, so if the continuation request rebuilt `q` from the
+/// shortcut's own id, the token and the query would disagree. It shows up only when the target's
+/// children exceed `pageSize` (1,000), so it never appears in a test that fits in one page.
 ///
-/// 2 ページ目の列挙に `.expect(1)`、確かめ（`files.get`）に `.expect(1)` を置く——継続で
-/// もう一度確かめる実装は往復が増え、ショートカット id で組む実装はこのモックに当たらず
-/// 501 で落ちる。
+/// `.expect(1)` is put on the enumeration of the 2nd page and `.expect(1)` on the check
+/// (`files.get`) — an implementation that checks once more on the continuation adds round trips,
+/// and an implementation that builds with the shortcut id does not hit this mock and fails with
+/// 501.
 #[tokio::test]
 async fn list_page_pages_through_a_shortcut_target() {
     let mut server = Server::new_async().await;
@@ -3828,9 +3976,9 @@ async fn list_page_pages_through_a_shortcut_target() {
         .await
         .expect("first page should succeed");
     assert_eq!(first[0].name, "a");
-    let cursor = cursor.expect("参照先に続きが在るのでカーソルが返るべき");
+    let cursor = cursor.expect("the target has a continuation, so a cursor should be returned");
 
-    // 共通層は**同じ親パス**（ショートカット）とカーソルで呼び直す。
+    // The common layer calls again with **the same parent path** (the shortcut) and the cursor.
     let (second, next) = provider
         .list_page(&http!(client, url), Path::new("gdrive://SC1"), Some(cursor))
         .await
@@ -3844,13 +3992,14 @@ async fn list_page_pages_through_a_shortcut_target() {
     page2.assert_async().await;
 }
 
-/// **循環ガードは兄弟の枝を飛ばさない**（#1869）。
+/// **The cycle guard does not skip sibling branches** (#1869).
 ///
-/// 控えを「この操作で一度でも降りた場所」にすると、A の下に Z（さらに下に Y）と Z への
-/// ショートカットが在るとき、ショートカット側を降りた時点で Y が既に載っていて**中身が
-/// 丸ごと欠ける**——しかも飛ばした結果はエラーにならないので静かに消える。
+/// If the note were "every place descended into at least once in this operation", then when under A
+/// there are Z (with Y further below) and a shortcut to Z, by the time the shortcut side is
+/// descended Y is already on the note and **the contents would be missing entirely** — and since
+/// the skipped result is not an error, it silently vanishes.
 ///
-/// Y の器の作成に `.expect(2)`（Z' の下と SC' の下）を置くのが要点。
+/// The crux is putting `.expect(2)` on the creation of Y's container (under Z' and under SC').
 #[test]
 fn copy_items_reproduces_a_shortcut_target_that_was_already_copied() {
     let mut server = Server::new();
@@ -3863,7 +4012,7 @@ fn copy_items_reproduces_a_shortcut_target_that_was_already_copied() {
         .create();
 
     let _root = gd_create_dir(&mut server, "docs", "PARENT_ID", "200");
-    // A の下: Z（id=20）と Z を指すショートカット（id=SC1）。
+    // Under A: Z (id=20) and a shortcut pointing to Z (id=SC1).
     let _list_root = gd_children(
         &mut server,
         "10",
@@ -3877,7 +4026,7 @@ fn copy_items_reproduces_a_shortcut_target_that_was_already_copied() {
             )
         ),
     );
-    // Z の中身: Y（id=30）。Z 経由とショートカット経由で **2 回** 引かれる。
+    // The contents of Z: Y (id=30). It is fetched **twice**, via Z and via the shortcut.
     let _list_z = server
         .mock(
             "GET",
@@ -3897,7 +4046,7 @@ fn copy_items_reproduces_a_shortcut_target_that_was_already_copied() {
         .with_status(200)
         .with_body(r#"{"files":[]}"#)
         .create();
-    // Y は空なので確かめが走る（ショートカットではない）。
+    // Y is empty, so the check runs (it is not a shortcut).
     let _y_probe = server
         .mock("GET", Matcher::Regex(r"^/files/30\?fields=".to_string()))
         .with_status(200)
@@ -3923,7 +4072,7 @@ fn copy_items_reproduces_a_shortcut_target_that_was_already_copied() {
 
     let _z_dir = gd_create_dir(&mut server, "Z", "200", "201");
     let _sc_dir = gd_create_dir(&mut server, "Z へのショートカット", "200", "202");
-    // **Y の器は 2 つできる**——Z' の下（201）と SC' の下（202）。
+    // **Two containers of Y are made** — under Z' (201) and under SC' (202).
     let y_dirs = server
         .mock("POST", "/files")
         .match_body(Matcher::PartialJson(serde_json::json!({ "name": "Y" })))
@@ -3952,10 +4101,11 @@ fn copy_items_reproduces_a_shortcut_target_that_was_already_copied() {
     y_dirs.assert();
 }
 
-// ─── ネイティブ形式の書き出し（#1874）──────────────────────────────────────────
+// ─── Export of native formats (#1874) ─────────────────────────────────────────
 
-/// `export` のモック。**`mimeType` を URL で縛る**——モックは自分が書いた本文を返すので、
-/// 要求した形式を見ないテストでは「docx を頼んだのに pptx が返る」変異が素通りする。
+/// The mock for `export`. **It pins `mimeType` by the URL** — the mock returns the body it wrote
+/// itself, so a test that does not look at the requested format lets through the mutation "pptx is
+/// returned although docx was asked for".
 fn gd_export(server: &mut Server, id: &str, mime: &str, body: &str) -> mockito::Mock {
     server
         .mock(
@@ -3971,7 +4121,8 @@ fn gd_export(server: &mut Server, id: &str, mime: &str, body: &str) -> mockito::
         .create()
 }
 
-/// 正規表現で特別扱いされる文字（`mimeType` の綴りに現れるのは `.` `+` `-`）を落とす。
+/// Escapes the characters that are special in a regular expression (the ones that appear in the
+/// spelling of `mimeType` are `.` `+` `-`).
 fn regex_lite_escape(s: &str) -> String {
     s.chars()
         .flat_map(|c| {
@@ -3981,16 +4132,19 @@ fn regex_lite_escape(s: &str) -> String {
         .collect()
 }
 
-/// **書き出しは種別ごとの形式で撃ち、実バイト数を名乗る**（#1874）。
+/// **An export is fired in the format for each kind and reports its actual byte count** (#1874).
 ///
-/// **FS が持つセルの現在値が計画に効く**（#1885）。
+/// **The current value of the cell that the FS holds takes effect on the plan** (#1885).
 ///
-/// 設計の要はここ——構築時に受け取った [`ExportFormatCell`] を FS が持ち続け、`export_plan` が
-/// **呼ばれるたびに読む**からこそ、コピーと外部 D&D の 2 経路が設定変更へ同時に追随する。
-/// 構築時の値を写して固める実装だと、起動直後は正しく見えるのに設定変更が永久に届かない。
+/// The crux of the design is here — precisely because the FS keeps holding the
+/// [`ExportFormatCell`] it received at construction and `export_plan` **reads it every time it is
+/// called**, the two routes, copy and external D&D, follow a settings change simultaneously. An
+/// implementation that copies the value at construction and freezes it looks right just after
+/// startup, but a settings change never arrives.
 ///
-/// 名前と `mimeType` の**両方**を見る。片方だけだと、拡張子は `.pdf` なのに docx を撃つ
-/// （またはその逆の）実装が素通りする。往復は無い（`export_plan` は純粋な写像）。
+/// **Both** the name and the `mimeType` are looked at. With only one of them, an implementation
+/// that fires docx although the extension is `.pdf` (or the reverse) would pass unnoticed. There is
+/// no round trip (`export_plan` is a pure mapping).
 #[test]
 fn the_export_plan_reads_the_current_value_of_the_shared_cell() {
     use crate::domain::file_system::ExportableFileSystem;
@@ -4004,25 +4158,40 @@ fn the_export_plan_reads_the_current_value_of_the_shared_cell() {
     );
     let subkind = Some(ItemSubkind::GoogleNative(GoogleNativeKind::Document));
 
-    let plan = fs.export_plan("メモ", subkind).expect("計画が立つこと");
-    assert_eq!(plan.file_name, "メモ.docx", "既定は #1874 の固定値");
+    let plan = fs
+        .export_plan("メモ", subkind)
+        .expect("a plan must be made");
+    assert_eq!(
+        plan.file_name, "メモ.docx",
+        "the default is the fixed value of #1874"
+    );
 
     cell.set(GoogleExportFormats {
         document: DocumentFormat::Pdf,
         ..GoogleExportFormats::default()
     });
 
-    let plan = fs.export_plan("メモ", subkind).expect("計画が立つこと");
-    assert_eq!(plan.file_name, "メモ.pdf", "生きている FS へ変更が届くこと");
-    assert_eq!(plan.mime_type, "application/pdf", "撃つ形式も変わること");
+    let plan = fs
+        .export_plan("メモ", subkind)
+        .expect("a plan must be made");
+    assert_eq!(
+        plan.file_name, "メモ.pdf",
+        "the change must reach the live FS"
+    );
+    assert_eq!(
+        plan.mime_type, "application/pdf",
+        "the format to fire must change too"
+    );
 }
 
-/// 6 種別を 1 本で覆うのは、`mimeType` の綴りと拡張子が同じ表（`domain::google_export`）から
-/// 出ていることを、**FS 境界を通した形**でも押さえるため。純関数側のテストは表そのものを
-/// 見ているが、URL の組み立てで綴りを落とす変異はそちらでは捕まらない。
+/// The 6 kinds are covered by one test to pin, **in a form that passes through the FS boundary**
+/// too, that the spelling of `mimeType` and the extension come from the same table
+/// (`domain::google_export`). The tests on the pure-function side look at the table itself, but a
+/// mutation that drops a spelling while assembling the URL is not caught there.
 ///
-/// **成功経路の往復は 1 本だけ。** ショートカット探索（#1869）も名前の取得（PR#1876）も
-/// 「失敗したときだけ」なので、成功したのに撃つ実装は `expect(0)` で落ちる。
+/// **The success route has just one round trip.** Both the shortcut lookup (#1869) and the fetch of
+/// the name (PR#1876) happen "only on failure", so an implementation that fires them even on
+/// success fails on `expect(0)`.
 #[test]
 fn export_requests_the_format_for_each_native_kind_and_reports_its_length() {
     use std::io::Read;
@@ -4050,7 +4219,7 @@ fn export_requests_the_format_for_each_native_kind_and_reports_its_length() {
         let mut server = Server::new();
         let body = "exported bytes";
         let m = gd_export(&mut server, "DOC", mime, body);
-        // 成功したら探索は 1 本も飛ばない。
+        // On success, not a single lookup is fired.
         let probe = server
             .mock(
                 "GET",
@@ -4065,28 +4234,29 @@ fn export_requests_the_format_for_each_native_kind_and_reports_its_length() {
         let plan = kind.plan("メモ", GoogleExportFormats::default());
         let (mut reader, size) = provider
             .open_export(&http!(client, url), Path::new("gdrive://DOC"), &plan)
-            .unwrap_or_else(|e| panic!("{kind:?} の export は成功するはず: {e:?}"));
+            .unwrap_or_else(|e| panic!("the export of {kind:?} should succeed: {e:?}"));
 
         let mut buf = String::new();
         reader
             .read_to_string(&mut buf)
             .expect("read should succeed");
-        assert_eq!(buf, body, "{kind:?} の本体");
+        assert_eq!(buf, body, "body of {kind:?}");
         assert_eq!(
             size,
             Some(body.len() as u64),
-            "{kind:?}: 応答が名乗った実バイト数を返すこと（一覧の size ではない）"
+            "{kind:?}: must return the actual byte count the response reported (not the size of the listing)"
         );
         m.assert();
         probe.assert();
     }
 }
 
-/// **`Content-Length` が無ければ `None`。** 推測した値で埋めない（#1874）。
+/// **Without a `Content-Length`, `None`.** It is not filled with a guessed value (#1874).
 ///
-/// チャンク転送で返る形式があっても、呼び出し側は「総量不明」として運べる
-/// （進捗はバイトを持たない通知になり、アップロードは終端を `is_last` で確定する）。
-/// ここを一覧の `size` で埋めると、Drive のネイティブ形式では約 119 倍ずれた分母になる。
+/// Even if some format comes back with chunked transfer, the caller can carry it as "total unknown"
+/// (progress becomes a notification without bytes, and the upload fixes the end with `is_last`).
+/// If this were filled with the `size` of the listing, the denominator would be off by about 119
+/// times for a Drive native format.
 #[test]
 fn export_without_a_content_length_reports_an_unknown_size() {
     use std::io::Read;
@@ -4108,23 +4278,28 @@ fn export_without_a_content_length_reports_an_unknown_size() {
     let plan = GoogleNativeKind::Document.plan("メモ", GoogleExportFormats::default());
     let (mut reader, size) = provider
         .open_export(&http!(client, url), Path::new("gdrive://DOC"), &plan)
-        .expect("チャンク転送でも開けること");
+        .expect("it must open even with chunked transfer");
 
     let mut buf = String::new();
     reader
         .read_to_string(&mut buf)
         .expect("read should succeed");
     assert_eq!(buf, "chunked bytes");
-    assert_eq!(size, None, "名乗っていない長さを埋めないこと");
+    assert_eq!(
+        size, None,
+        "a length that was not reported must not be filled in"
+    );
 }
 
-/// **10 MB 超えは専用のエラーへ落ちる**（#1874）。
+/// **Exceeding 10 MB falls to a dedicated error** (#1874).
 ///
-/// `fileNotDownloadable`（#1868）と同じ 403 だが、利用者の次の一手が違う——あちらは
-/// 「持ち出せない種別」で何度試しても変わらないが、こちらはブラウザーから落とせる。
-/// 生 JSON のままにすると、#1868 が閉じた「403 を再ログインで直ると読ませる」穴が開く。
+/// It is the same 403 as `fileNotDownloadable` (#1868), but the user's next move differs — that one
+/// is a "kind that cannot be taken out" and does not change however many times it is tried, whereas
+/// this one can be downloaded from the browser. Leaving it as raw JSON would reopen the hole that
+/// #1868 closed, "making a 403 read as fixable by signing in again".
 ///
-/// 名前は失敗したときの 1 往復から採る（成功経路では撃たない）。
+/// The name is taken from the one round trip made on failure (it is not fired on the success
+/// route).
 #[test]
 fn export_over_the_size_limit_is_its_own_error_with_the_item_name() {
     let mut server = Server::new();
@@ -4152,13 +4327,13 @@ fn export_over_the_size_limit_is_its_own_error_with_the_item_name() {
     let err = provider
         .open_export(&http!(client, url), Path::new("gdrive://BIG"), &plan)
         .err()
-        .expect("上限超えは Err になるはず");
+        .expect("exceeding the limit should be Err");
 
     match err {
         AppError::GoogleDriveExportTooLarge(name) => assert_eq!(
             name.as_deref(),
             Some("大きな資料"),
-            "どの項目をブラウザーで落とせばよいか分かるよう名前を運ぶこと"
+            "the name must be carried so that it is clear which item to download in the browser"
         ),
         other => panic!("expected GoogleDriveExportTooLarge, got {other:?}"),
     }
@@ -4166,10 +4341,11 @@ fn export_over_the_size_limit_is_its_own_error_with_the_item_name() {
     probe.assert();
 }
 
-/// **ショートカットは参照先の id で引き直す**（#1874 / #1869 と同じ形）。
+/// **A shortcut is retried with the target's id** (#1874 / the same shape as #1869).
 ///
-/// 形式と宛先の名前は既に参照先の種別で決まっている（`effective_mime`）ので、引き直すのは
-/// id だけ。引き直さないと、Drive でショートカットを掴んだときだけ書き出しが失敗する。
+/// The format and the destination name are already decided by the target's kind
+/// (`effective_mime`), so only the id is looked up again. Without the retry, the export would fail
+/// only when a shortcut is grabbed in Drive.
 #[test]
 fn export_retries_a_shortcut_with_its_target_id() {
     use std::io::Read;
@@ -4207,7 +4383,7 @@ fn export_retries_a_shortcut_with_its_target_id() {
     let plan = GoogleNativeKind::Document.plan("近道", GoogleExportFormats::default());
     let (mut reader, size) = provider
         .open_export(&http!(client, url), Path::new("gdrive://SHORT"), &plan)
-        .expect("参照先で引き直して開けること");
+        .expect("it must open by retrying on the target");
 
     let mut buf = String::new();
     reader
@@ -4220,11 +4396,13 @@ fn export_retries_a_shortcut_with_its_target_id() {
     retry.assert();
 }
 
-/// **計画は一覧が運んできた細分種別から出る。往復は 1 本も増えない**（#1874）。
+/// **The plan comes from the subkind that the listing carried. Not a single round trip is added**
+/// (#1874).
 ///
-/// `gdrive://{id}` は不透明 id で mime を含まないので、ここで `files.get` を撃つ実装だと
-/// **変換の対象でない通常のファイル 1 件ごとにも**往復が乗る。サーバーを一切用意せずに
-/// 呼べることが、その往復が無いことの証明になっている。
+/// `gdrive://{id}` is an opaque id that does not contain the mime, so an implementation that fires
+/// `files.get` here would add a round trip **even for each ordinary file that is not a target of
+/// conversion**. That it can be called without preparing any server at all is the proof that there
+/// is no such round trip.
 #[test]
 fn export_plan_comes_from_the_listing_without_a_round_trip() {
     let provider = GoogleDriveProvider::create();
@@ -4234,7 +4412,7 @@ fn export_plan_comes_from_the_listing_without_a_round_trip() {
             "メモ",
             Some(ItemSubkind::GoogleNative(GoogleNativeKind::Document)),
         )
-        .expect("ネイティブ形式には計画が在ること");
+        .expect("a native format must have a plan");
     assert_eq!(plan.file_name, "メモ.docx");
     assert_eq!(
         plan.mime_type,
@@ -4243,23 +4421,24 @@ fn export_plan_comes_from_the_listing_without_a_round_trip() {
 
     assert!(
         provider.export_plan("photo.jpg", None).is_none(),
-        "通常のファイルはそのまま運ぶ（計画を持たない）"
+        "an ordinary file is carried as it is (it has no plan)"
     );
     assert!(
         provider
             .export_plan("bookmark", Some(ItemSubkind::Bookmark))
             .is_none(),
-        "Drive に在り得ない細分種別で変換へ倒れないこと"
+        "it must not fall to a conversion for a subkind that cannot exist in Drive"
     );
 }
 
-/// **一覧はネイティブ形式に細分種別を載せ、それ以外には載せない**（#1874）。
+/// **The listing puts a subkind on native formats and on nothing else** (#1874).
 ///
-/// これが落ちると計画が立たず、`open_read` の #1868 の診断で止まったままになる（＝利用者から
-/// 見て「直っていない」）。逆に通常のファイルへ載ると、運べていたものが `export` へ振られる。
+/// If this fails, no plan is made and it stays stopped by the diagnosis of #1868 in `open_read`
+/// (= "not fixed" from the user's point of view). Conversely, if it is put on an ordinary file,
+/// something that could be carried is diverted to `export`.
 ///
-/// **ショートカットは参照先の種別**（`effective_mime`）。参照先が Google スプレッドシートなら
-/// 書き出す形式も宛先の名前もそれで決まる。
+/// **A shortcut gets the target's kind** (`effective_mime`). If the target is a Google Sheet, both
+/// the export format and the destination name are decided by that.
 #[tokio::test]
 async fn list_page_marks_only_exportable_native_items_with_a_subkind() {
     let mut server = Server::new_async().await;
@@ -4300,7 +4479,8 @@ async fn list_page_marks_only_exportable_native_items_with_a_subkind() {
                 "メモ",
                 Some(ItemSubkind::GoogleNative(GoogleNativeKind::Document))
             ),
-            // 書き出せないネイティブ形式は #1868 の診断のまま（あの実装は生きている）。
+            // A native format that cannot be exported stays with the diagnosis of #1868 (that
+            // implementation is alive).
             ("アンケート", None),
             ("写真.jpg", None),
             ("フォルダー", None),
@@ -4312,8 +4492,9 @@ async fn list_page_marks_only_exportable_native_items_with_a_subkind() {
     );
 }
 
-/// 同名でも別の新しい id の実体を作り、既存は変えない（実測 2026-10-13）ので、契約の (b) の側として
-/// 排他的作成を宣言する（#2627）。
+/// Even with the same name it creates a new item with a different id and leaves the existing one
+/// unchanged (measurement 2026-10-13), so it declares exclusive creation as being on the (b) side
+/// of the contract (#2627).
 #[test]
 fn google_drive_declares_exclusive_create() {
     assert!(GoogleDriveProvider::create().supports_exclusive_create());

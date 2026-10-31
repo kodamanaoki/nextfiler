@@ -6,53 +6,56 @@ use std::time::SystemTime;
 
 pub const FOLDER_MIME: &str = "application/vnd.google-apps.folder";
 
-/// Google Drive のルートフォルダー ID。
+/// The ID of the Google Drive root folder.
 pub const ROOT_ID: &str = "root";
 
-/// `files.list` / `files.get` で返される Drive ファイルリソース
+/// The Drive file resource returned by `files.list` / `files.get`.
 #[derive(Deserialize, Debug, Clone)]
 pub struct DriveFile {
     pub id: String,
     pub name: String,
     #[serde(rename = "mimeType")]
     pub mime_type: String,
-    /// サイズは文字列で返される。**フォルダーには `size` が無い**ので 0 に落ちる。
+    /// The size is returned as a string. **A folder has no `size`**, so it falls back to 0.
     ///
-    /// **Google ドキュメント等のネイティブ形式にも `size` は返る**（実測 2026-08-26:
-    /// document で 25403、spreadsheet で 15836〜33592）。ここに「native 形式は size を持たない」
-    /// と書いてあったのは誤りだった（#1868）。ただし**この値は本体バイトの量ではない**——
-    /// そもそも本体バイトが無く（`?alt=media` は 403）、`export` が返す実バイト数とは桁が違う
-    /// （同じ document を docx へ書き出すと 3,032,344 バイト＝約 119 倍）。一覧のこの値を
-    /// ダウンロード量の見積もりに使わないこと。
+    /// **Native formats such as Google Docs also return `size`** (measurement 2026-08-26:
+    /// 25403 for a document, 15836 to 33592 for a spreadsheet). The note that used to be here,
+    /// "native formats have no size", was wrong (#1868). However, **this value is not the amount of
+    /// body bytes** — there are no body bytes to begin with (`?alt=media` returns 403), and it is
+    /// an order of magnitude off from the actual byte count that `export` returns (exporting the
+    /// same document to docx gives 3,032,344 bytes, about 119 times as much). Do not use this
+    /// value from a listing to estimate the download amount.
     #[serde(default, deserialize_with = "deserialize_size")]
     pub size: u64,
     #[serde(rename = "modifiedTime", default)]
     pub modified_time: Option<String>,
-    /// 作成日時（#1748）。`fields=` に `createdTime` を含めて要求したときだけ返る。
+    /// The creation time (#1748). It is returned only when `createdTime` is included in `fields=`.
     #[serde(rename = "createdTime", default)]
     pub created_time: Option<String>,
     #[serde(default)]
     pub parents: Vec<String>,
-    /// ブラウザーで開くための URL（#858）。`fields` に含めて要求したときだけ返る。
+    /// The URL for opening in a browser (#858). It is returned only when requested in `fields`.
     #[serde(rename = "webViewLink", default)]
     pub web_view_link: Option<String>,
-    /// ショートカットの参照先（#1869）。`fields` に含めて要求し、**かつその項目が
-    /// ショートカットのときだけ**返る。
+    /// The target of a shortcut (#1869). It is returned only when requested in `fields` **and the
+    /// item is a shortcut**.
     #[serde(rename = "shortcutDetails", default)]
     pub shortcut_details: Option<ShortcutDetails>,
-    /// ごみ箱に入っているか（#2165）。`fields` に含めて要求したときだけ返る（要求しなければ
-    /// 既定の `false`）。**親フォルダーがごみ箱に入った子孫も真**——Drive は「明示的に」と
-    /// 「親から」を区別せずこの 1 つで答える。
+    /// Whether the item is in the trash (#2165). It is returned only when requested in `fields`
+    /// (when not requested, it stays the default `false`). **A descendant whose parent folder was
+    /// trashed is also true** — Drive answers with this single flag without distinguishing
+    /// "explicitly" from "via the parent".
     #[serde(default)]
     pub trashed: bool,
 }
 
-/// ショートカット（`application/vnd.google-apps.shortcut`）の参照先（#1869）。
+/// The target of a shortcut (`application/vnd.google-apps.shortcut`) (#1869).
 ///
-/// 中の 2 つが `Option` なのは、**参照先が消えている・権限が無いとフィールドごと落ちる**
-/// ため（#1847 の `web_link` で `content_modified_at` が欠落したのと同じ形）。欠けたときに
-/// 何を答えるかは読む側が決める——[`DriveFile::effective_mime`] は自分の mime へ、
-/// [`DriveFile::shortcut_target_id`] は `None` へ落ちる。
+/// The two inner fields are `Option` because **the whole field is dropped when the target is gone
+/// or there is no permission** (the same shape as `content_modified_at` going missing in the
+/// `web_link` of #1847). What to answer when a field is missing is up to the reader —
+/// [`DriveFile::effective_mime`] falls back to its own mime, and
+/// [`DriveFile::shortcut_target_id`] falls back to `None`.
 #[derive(Deserialize, Debug, Clone)]
 pub struct ShortcutDetails {
     #[serde(rename = "targetId", default)]
@@ -69,7 +72,7 @@ where
     Ok(s.and_then(|v| v.parse().ok()).unwrap_or(0))
 }
 
-/// `files.list` のレスポンスラッパー
+/// The response wrapper of `files.list`.
 #[derive(Deserialize, Debug)]
 pub struct FileListResponse {
     #[serde(default)]
@@ -78,10 +81,11 @@ pub struct FileListResponse {
     pub next_page_token: Option<String>,
 }
 
-/// Drive が返す RFC 3339 の日時を [`SystemTime`] へ変換する。
+/// Converts the RFC 3339 date-time that Drive returns into a [`SystemTime`].
 ///
-/// 更新日時と作成日時で**同じ 1 つの関数**を通す。片方だけ別の書き方をすると、綴りを
-/// 取り違えても値の形が同じで気付けない（#1748）。
+/// The modified time and the creation time go through **the same single function**. If only one of
+/// them were written differently, a mix-up of the spelling would go unnoticed because the shape of
+/// the value is the same (#1748).
 fn parse_drive_time(text: Option<&str>) -> Option<SystemTime> {
     let dt = chrono::DateTime::parse_from_rfc3339(text?).ok()?;
     Some(
@@ -91,16 +95,18 @@ fn parse_drive_time(text: Option<&str>) -> Option<SystemTime> {
 }
 
 impl DriveFile {
-    /// 種別を決める mime。**ショートカットなら参照先のもの**（#1869）。
+    /// The mime that decides the kind. **For a shortcut, it is the target's** (#1869).
     ///
-    /// 判定材料は `shortcutDetails` が在るかどうかだけで、`mimeType` が
-    /// `application/vnd.google-apps.shortcut` かは見ない。Drive はこのフィールドを
-    /// ショートカットにしか付けないので**同じ答えを返す 2 つ目の綴り**になり、片方を壊しても
-    /// 出力が変わらない＝どちらの変異も素通りする（#1842）。規則は 1 本に絞る。
+    /// The only thing used to decide is whether `shortcutDetails` is present; whether `mimeType` is
+    /// `application/vnd.google-apps.shortcut` is not looked at. Drive attaches this field only to
+    /// shortcuts, so that would be **a second spelling that returns the same answer**, and breaking
+    /// either one would not change the output = a mutation of either passes unnoticed (#1842). The
+    /// rule is narrowed down to one.
     ///
-    /// 参照先が消えている・権限が無いと `targetMimeType` は落ちるので、そのときは自分の
-    /// mime（＝ショートカット）に戻る。リンク切れは**ファイルとして並ぶ**——開いても降りられ
-    /// ないのは変わらないが、フォルダーのふりをして「空のフォルダー」に見えるよりは正しい。
+    /// When the target is gone or there is no permission, `targetMimeType` is dropped, and then it
+    /// falls back to its own mime (= shortcut). A broken link **is listed as a file** — opening it
+    /// still cannot descend into it, but that is more correct than pretending to be a folder and
+    /// looking like an "empty folder".
     pub fn effective_mime(&self) -> &str {
         self.shortcut_details
             .as_ref()
@@ -108,7 +114,7 @@ impl DriveFile {
             .unwrap_or(&self.mime_type)
     }
 
-    /// ショートカットの参照先 id（#1869）。ショートカットでない・参照先が辿れないなら `None`。
+    /// The target id of a shortcut (#1869). `None` if it is not a shortcut or the target cannot be followed.
     pub fn shortcut_target_id(&self) -> Option<&str> {
         self.shortcut_details
             .as_ref()
@@ -132,18 +138,20 @@ impl DriveFile {
             created,
             attributes: 0,
             reparse_tag: 0,
-            // 所在（#1303）は再帰列挙する側だけが知る。通常の一覧では常に None。
+            // The location (#1303) is known only by the side that enumerates recursively. Always None
+            // in a normal listing.
             relative_dir: None,
-            // 細分種別（#1873）は「書き出しを要するネイティブ形式か」だけを運ぶ（#1874）。
-            // Web URL（`open?id={id}`）は種別に依らず Google 側が振り分けるので、#1873 の
-            // 用途（Box のパスコピー）では None のままでよかったが、**コピーと D&D は
-            // 宛先の名前を決めるのに種別が要る**——`gdrive://{id}` は不透明 id で mime を
-            // 含まず、名前を決める側（`copy_one_item` / 記述子の収集）は一覧が運んできた
-            // 値しか持てない。
+            // The subkind (#1873) carries only "whether it is a native format that needs export"
+            // (#1874). The Web URL (`open?id={id}`) is routed by Google regardless of the kind, so
+            // None was fine for the purpose of #1873 (copying a Box path), but **copy and D&D need
+            // the kind to decide the destination name** — `gdrive://{id}` is an opaque id that
+            // does not contain the mime, and the side that decides the name (`copy_one_item` /
+            // collecting descriptors) has only the value the listing carried.
             //
-            // 見るのは [`effective_mime`](Self::effective_mime)——**ショートカット（#1869）は
-            // 参照先の種別**。参照先が Google ドキュメントなら、書き出す形式も宛先の名前も
-            // 参照先のそれで決まる（引き直すのは id だけ）。
+            // What is looked at is [`effective_mime`](Self::effective_mime) — **for a shortcut
+            // (#1869), it is the target's kind**. If the target is a Google Doc, both the export
+            // format and the destination name are decided by the target's (only the id is looked up
+            // again).
             subkind: GoogleNativeKind::from_mime(self.effective_mime())
                 .map(ItemSubkind::GoogleNative),
         }

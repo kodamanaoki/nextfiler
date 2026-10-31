@@ -1,88 +1,99 @@
-//! OAuth のコールバックで、利用者のブラウザーへ返すページ（#1658・#1659）。
+//! The page returned to the user's browser on an OAuth callback (#1658, #1659).
 //!
-//! # なぜモジュールにするか
+//! # Why a module
 //!
-//! 元は [`super::oauth_token_provider`] の `login` の中に HTML が直書きされていて、表示文字列
-//! （3 文）が日本語のリテラルだった。`make_auth_service` が単一の `OAuthTokenProvider` を 5 系統
-//! （SharePoint / OneDrive 個人 / Google Drive / Dropbox / Box）へ配るので、**OAuth ログインが
-//! 成功するたびに必ず通る**経路で en ロケールでも日本語が出ていた。しかも `<title>` だけ英語
-//! （`Authentication Complete`）で、1 枚の中でロケールが割れていた。
+//! Originally the HTML was written directly inside `login` of [`super::oauth_token_provider`], and
+//! the display strings (3 sentences) were Japanese literals. `make_auth_service` hands a single
+//! `OAuthTokenProvider` to 5 kinds (SharePoint / Personal OneDrive / Google Drive / Dropbox / Box),
+//! so Japanese appeared even in the en locale on a route that **is always passed through whenever
+//! an OAuth sign-in succeeds**. On top of that, only the `<title>` was in English
+//! (`Authentication Complete`), so the locale was split within a single page.
 //!
-//! ページを組み立てる責務をここへ集めると、文言はカタログ、マークアップは Rust という境界が
-//! 1 ファイルの中で閉じる。
+//! Gathering the responsibility of building the page here closes the boundary "wording is in the
+//! catalog, markup is in Rust" within one file.
 //!
-//! # 結果ごとに 1 枚（#1659）
+//! # One page per outcome (#1659)
 //!
-//! 起票時は**成功したときしかページが無かった**。認可コードを取り出せないと呼び出し側が早期
-//! `return` し、`write_all` に到達しないまま `stream` が drop されるので、ブラウザーは空応答を
-//! 受け取って「このページは動作していません」の類を出していた。利用者が同意画面で拒否した
-//! ときが典型で、**自分の意思による正常な操作なのにブラウザーが壊れたように見える**。
+//! When the issue was filed, **there was a page only on success**. When the authorization code
+//! could not be extracted, the caller returned early with `return`, and the `stream` was dropped
+//! without reaching `write_all`, so the browser received an empty response and showed something
+//! like "This page isn't working". The typical case was the user declining on the consent screen,
+//! and **a normal operation of the user's own will makes the browser look broken**.
 //!
-//! そこでコールバックの解釈結果を [`CallbackOutcome`] という 1 つの型にし、
-//! [`response_for`] が**その全域で**ページを返す。`match` は網羅なので、結果を増やしたら
-//! ページを書くまでコンパイルが通らない。「答えを返さない経路」を型で消すのが要点で、
-//! 呼び出し側が `?` で抜けられる余地を残さないことは [`super::oauth_token_provider`] 側の
-//! 責務（そちらの `interpret_callback` は `Result` を返さない）。
+//! So the interpretation result of the callback is made into a single type, [`CallbackOutcome`],
+//! and [`response_for`] returns a page **over its whole domain**. The `match` is exhaustive, so
+//! adding an outcome does not compile until its page is written. The point is to eliminate "a
+//! route that returns no answer" by the type; not leaving the caller room to bail out with `?` is
+//! the responsibility of the [`super::oauth_token_provider`] side (its `interpret_callback` does
+//! not return a `Result`).
 //!
-//! # ロケールをどこから取るか
+//! # Where the locale is taken from
 //!
-//! **アプリの設定言語**（`fl!` ＝ `i18n::LOADER`）から取る。リクエストの `Accept-Language` は
-//! 見ない——このページは利用者がアプリで「ログイン」を押した続きに出るものなので、アプリの
-//! 画面と同じ言語で揃うほうが自然で、ブラウザーの言語が別でも混乱しない。`<html lang>` も
-//! 同じ源から出すので、読み上げと表示がずれない。
+//! It is taken from **the app's setting language** (`fl!` = `i18n::LOADER`). The request's
+//! `Accept-Language` is not looked at — this page appears as the continuation of the user pressing
+//! "Sign in" in the app, so matching the language of the app's screens is more natural and does not
+//! confuse even if the browser's language is different. `<html lang>` is also emitted from the
+//! same source, so screen-reader output and display do not drift apart.
 //!
-//! **ロケールの読み取りは 1 回のスナップショット**（`i18n::with_loader`）。詳細は
-//! [`page_for`] に書いた。
+//! **The locale is read in one snapshot** (`i18n::with_loader`). The details are written at
+//! [`page_for`].
 //!
-//! # カタログの値はプレーンテキスト
+//! # Catalog values are plain text
 //!
-//! マークアップは**このファイルにしか無い**。カタログ側は `<br>` すら持たず、2 文を別々の
-//! キーに分けてある。値は [`escape_html`] を通してから差し込むので、翻訳に `<` や `&` が
-//! 入ってもページは壊れない（「入れない規約」は機械で守れないので、壊れない側を選ぶ）。
+//! The markup exists **only in this file**. The catalog side does not even have a `<br>`, and the
+//! 2 sentences are split into separate keys. Values are inserted after going through
+//! [`escape_html`], so the page does not break even if a translation contains `<` or `&` (a "do not
+//! put them in" convention cannot be kept by machine, so the side that does not break is chosen).
 //!
-//! `<title>` と本文の見出しは**同じキー**を引く。別のキーにすると、片方だけ訳し忘れた
-//! ときに 1 枚の中でロケールが割れる——起票の原因そのものなので、構造で消してある。
+//! The `<title>` and the heading of the body look up **the same key**. With separate keys, if only
+//! one of them were forgotten in translation the locale would be split within a single page — that
+//! is the very cause of the issue, so it is eliminated by the structure.
 
 use crate::infrastructure::i18n;
 
-/// コールバックのリクエストを解釈した結果。
+/// The result of interpreting the callback request.
 ///
-/// **ページの出し分けと、アプリ側のエラー種別の両方がこの 1 つの型から出る。** 片方を
-/// 増やしたときにもう片方を忘れないよう、分岐を 1 か所に寄せてある。
-/// アプリ側への写像は [`super::oauth_token_provider`] が持つ（domain のエラー型は
-/// このモジュールの関心ではない）。
+/// **Both the choice of page and the app-side error kind come from this single type.** The
+/// branching is gathered in one place so that when one is added the other is not forgotten. The
+/// mapping to the app side is held by [`super::oauth_token_provider`] (the domain's error type is
+/// not this module's concern).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CallbackOutcome {
-    /// 認可コードを受け取った。`0` はコードそのもの。
+    /// The authorization code was received. `0` is the code itself.
     Success(String),
-    /// 利用者が同意画面で拒否・キャンセルした（`error=access_denied`）。
+    /// The user declined or canceled on the consent screen (`error=access_denied`).
     ///
-    /// **失敗ではない。** ページの文言もやり直しを促さず、アプリ側は
-    /// `AppError::AuthenticationCancelled`（`severity()` は `Notice`）になる。
+    /// **It is not a failure.** The wording of the page does not urge a retry either, and on the
+    /// app side it becomes `AppError::AuthenticationCancelled` (`severity()` is `Notice`).
     Denied,
-    /// 認可コードが得られなかった。`0` は開発者向けの詳細（サービスが返した
-    /// `error_description`、または URL の解析エラー）。
+    /// The authorization code could not be obtained. `0` is a detail for developers (the
+    /// `error_description` the service returned, or a URL parse error).
     ///
-    /// **この詳細はページに出さない。** 訳せない外部由来の文字列で、出しても利用者の次の
-    /// 一手は変わらない。アプリ側は `AppError::AuthenticationError` としてこれを持つので、
-    /// 原因はアプリの通知で読める（ページとアプリで同じ文字列を二重に出さない）。
+    /// **This detail is not shown on the page.** It is an untranslatable string of external origin,
+    /// and showing it would not change the user's next move. The app side holds it as
+    /// `AppError::AuthenticationError`, so the cause can be read in the app's notification (the same
+    /// string is not shown twice, on the page and in the app).
     Failed(String),
 }
 
-/// コールバックを受けてブラウザーへ返す HTTP レスポンス（ステータス行・ヘッダー・本文）。
+/// The HTTP response (status line, headers, body) returned to the browser on receiving the
+/// callback.
 ///
-/// # なぜどの結果でも `200 OK` か
+/// # Why `200 OK` for every outcome
 ///
-/// 失敗したのは**認可**であって HTTP ではない。リクエストは受理できていて、意味のある
-/// ページを返している。`4xx` にしても利用者に見えるのは同じ本文で、分岐が増えるだけ。
+/// What failed is the **authorization**, not HTTP. The request was accepted and a meaningful page
+/// is returned. Even with a `4xx`, what the user sees is the same body, and only the branching
+/// grows.
 ///
-/// # なぜ長さを明示するか
+/// # Why the length is stated explicitly
 ///
-/// `Content-Length` が無い応答は、本文の終端が**接続が閉じたこと**でしか決まらない。
-/// 応答を書いた直後に接続を手放す実装なので実際には届くが、途中で切れたのか最後まで来たのかを
-/// ブラウザーが区別できない形ではある。このページの目的は「利用者に必ず何かを見せる」ことなので、
-/// 曖昧さは残さない。`Connection: close` は「1 本受けたら終わり」というこのサーバーの実態を
-/// そのまま伝えるもので、ブラウザーが keep-alive を期待して待つのを防ぐ。
+/// For a response without `Content-Length`, the end of the body is determined only by **the
+/// connection closing**. It does reach the browser in practice because the implementation lets go
+/// of the connection right after writing the response, but it is a form in which the browser cannot
+/// tell whether it was cut off midway or came all the way. The purpose of this page is "to always
+/// show the user something", so no ambiguity is left. `Connection: close` conveys the reality of
+/// this server, "it is over once one is received", as it is, and prevents the browser from waiting
+/// in expectation of keep-alive.
 pub fn response_for(outcome: &CallbackOutcome) -> String {
     let body = page_for(outcome);
     format!(
@@ -92,21 +103,22 @@ pub fn response_for(outcome: &CallbackOutcome) -> String {
          Connection: close\r\n\
          \r\n\
          {body}",
-        // 文字数ではなくバイト長。日本語のページは 1 文字が 3 バイトになる。
+        // The byte length, not the character count. In a Japanese page one character is 3 bytes.
         len = body.len(),
     )
 }
 
-/// トークン（implicit）フローの中継ページ（pCloud、#2534）。
+/// The relay page of the token (implicit) flow (pCloud, #2534).
 ///
-/// トークンフローはトークンを URL の**フラグメント**（`#access_token=…`）で返す。ブラウザーは
-/// フラグメントをサーバーへ送らないので、リダイレクト先（`/`）にはクエリの無いリクエストしか
-/// 届かない。このページの JS がフラグメントをクエリへ移して `/cb` へ読み直させ、2 本目の
-/// リクエストで初めてトークンがこちらへ届く。
+/// The token flow returns the token in the URL **fragment** (`#access_token=…`). The browser does
+/// not send the fragment to the server, so only a request without a query reaches the redirect
+/// target (`/`). The JS of this page moves the fragment into the query and has `/cb` reload it, and
+/// only with the second request does the token reach this side.
 ///
-/// **文言を持たない。** 表示される前に次のページへ置き換わるので、訳す対象が無い（結果の
-/// ページは `/cb` の側で [`response_for`] が出す）。`location.replace` にするのは、戻るボタンで
-/// トークン入りの URL へ戻れないようにするため。
+/// **It carries no wording.** It is replaced by the next page before it is displayed, so there is
+/// nothing to translate (the result page is emitted by [`response_for`] on the `/cb` side).
+/// `location.replace` is used so that the back button cannot return to the URL containing the
+/// token.
 pub fn relay_response() -> String {
     const BODY: &str = "<!DOCTYPE html>\
         <html><head><meta charset=\"utf-8\">\
@@ -124,51 +136,58 @@ pub fn relay_response() -> String {
     )
 }
 
-/// 認可応答でないリクエスト（ブラウザーが勝手に取りに来る `/favicon.ico` など）への応答。
+/// The response to a request that is not an authorization response (such as `/favicon.ico`, which
+/// the browser fetches on its own).
 ///
-/// トークンフローの受け付けは**認可応答が来るまで接続を受け続ける**ので、これらにも何か
-/// 返して閉じる（返さずに drop すると、ブラウザーによっては再試行して受け付けを塞ぐ）。
+/// The token flow's listener **keeps accepting connections until the authorization response
+/// arrives**, so it returns something to these as well and closes (if it were dropped without a
+/// reply, some browsers would retry and clog the listener).
 pub fn not_found_response() -> String {
     "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
 }
 
-/// `<html lang>` に載せる既定の言語コード。
+/// The default language code to put in `<html lang>`.
 ///
-/// i18n 未初期化のときに出す。`i18n.toml` の `fallback_language` と同じ値だが、あちらは
-/// ビルド時に `fl!` へ埋め込まれるだけで実行時には読めないので、**別々の定数としてたまたま
-/// 一致している**。ここを空にすると `lang=""` という不正な属性になるため、必ず何か出す。
+/// It is emitted when i18n is not initialized. It is the same value as the `fallback_language` of
+/// `i18n.toml`, but that one is only embedded into `fl!` at build time and cannot be read at run
+/// time, so the two **happen to coincide as separate constants**. Leaving this empty would make an
+/// invalid attribute `lang=""`, so something is always emitted.
 const FALLBACK_LANG: &str = "en";
 
-/// カタログのキーを 1 回だけ書いて解決する。
+/// Resolves a catalog key by writing it only once.
 ///
-/// `fl!` はリテラルの ID しか受けず、未初期化（単体テスト・lock 破損）のときは呼べない。
-/// 素直に書くと `Some` / `None` の両腕に同じキー名を並べることになり、**片方だけ直した
-/// ときに黙ってずれる**。マクロにすればキーは 1 回で済む。
+/// `fl!` accepts only a literal ID and cannot be called when uninitialized (unit tests, a poisoned
+/// lock). Written naively, the same key name would be lined up in both the `Some` and `None` arms,
+/// and **if only one were fixed they would drift silently**. As a macro, the key is needed only
+/// once.
 ///
-/// `$loader` は [`i18n::with_loader`] が渡す `Option<&FluentLanguageLoader>` を想定する。
-/// 同じ guard の中で何度展開しても、見ているスナップショットは 1 つ。
+/// `$loader` is expected to be the `Option<&FluentLanguageLoader>` that [`i18n::with_loader`]
+/// passes. However many times it is expanded within the same guard, the snapshot being looked at is
+/// one.
 macro_rules! catalog_text {
     ($loader:expr, $key:literal) => {
         match $loader {
             Some(loader) => i18n_embed_fl::fl!(loader, $key),
-            // 未初期化。`fl!` と同じくキーをそのまま出す。
+            // Uninitialized. Emit the key as it is, like `fl!`.
             None => $key.to_string(),
         }
     };
 }
 
-/// 結果ごとのページの見た目。
+/// The look of the page for each outcome.
 ///
-/// **色だけで区別しない。** 字形（`glyph`）も変える——ハイコントラストや色覚特性、
-/// モノクロ印刷で色が落ちても成功と失敗が読み分けられるように（アプリ本体の配色方針と同じ）。
+/// **Outcomes are not told apart by color alone.** The glyph (`glyph`) changes too — so that
+/// success and failure can still be told apart when the color is lost to high contrast, color
+/// vision characteristics or monochrome printing (the same as the color policy of the app itself).
 #[derive(Clone, Copy)]
 struct Look {
     glyph: &'static str,
     color: &'static str,
-    /// タブを自動で閉じるか。
+    /// Whether to close the tab automatically.
     ///
-    /// **失敗側では閉じない。** 何が起きたのかを伝えるのがこのページの目的なので、
-    /// 読む前に消えたら意味が無い。成功は伝えることが無いので閉じてよい。
+    /// **It is not closed on the failure side.** The purpose of this page is to tell what happened,
+    /// so it is pointless if it vanishes before being read. On success there is nothing to tell, so
+    /// it may be closed.
     auto_close: bool,
 }
 
@@ -180,7 +199,7 @@ impl Look {
                 color: "#10b981",
                 auto_close: true,
             },
-            // 拒否は利用者の選択であって異常ではないので、赤にしない。
+            // Declining is the user's choice and not an abnormality, so it is not made red.
             CallbackOutcome::Denied => Self {
                 glyph: "✕",
                 color: "#6b7280",
@@ -195,14 +214,14 @@ impl Look {
     }
 }
 
-/// 結果に対応する HTML。
+/// The HTML corresponding to the outcome.
 ///
-/// **ローダーの読み取りは 1 回だけ**（[`i18n::with_loader`]）。`fl!` を 3 回と
-/// `current_language_code()` を別々に呼ぶと lock を 4 回取り直すことになり、その合間に
-/// 利用者が設定ダイアログで言語を切り替えると**1 枚の中で文言と `lang` が食い違う**——
-/// このページは OAuth のコールバックを最大 120 秒待つワーカースレッドで組み立てられるので、
-/// 切り替えが挟まる余地が実際にある（PR #1669 のレビュー指摘）。4 つとも同じスナップ
-/// ショットから出す。
+/// **The loader is read only once** ([`i18n::with_loader`]). If `fl!` were called 3 times and
+/// `current_language_code()` separately, the lock would be taken again 4 times, and if the user
+/// switched the language in the settings dialog in between, **the wording and `lang` would
+/// disagree within a single page** — this page is built on a worker thread that waits up to 120
+/// seconds for the OAuth callback, so there is real room for a switch to slip in (pointed out in
+/// the review of PR #1669). All four are emitted from the same snapshot.
 fn page_for(outcome: &CallbackOutcome) -> String {
     i18n::with_loader(|loader| {
         let lang = loader
@@ -222,20 +241,21 @@ fn page_for(outcome: &CallbackOutcome) -> String {
                 catalog_text!(loader, "auth-callback-failed-message"),
             ),
         };
-        // どの結果でも同じ文（タブを手で閉じてよい）。
+        // The same sentence for every outcome (the tab may be closed by hand).
         let hint = catalog_text!(loader, "auth-callback-close-hint");
         page(Look::of(outcome), &lang, &title, &message, &hint)
     })
 }
 
-/// タブを自動で閉じる本体。[`Look::auto_close`] が真のときだけ差し込む。
+/// The script that closes the tab automatically. It is inserted only when [`Look::auto_close`] is
+/// true.
 const AUTO_CLOSE_SCRIPT: &str =
     "<script>setTimeout(function() { window.close(); }, 1500);</script>";
 
-/// 文言を受け取ってページ 1 枚に組み立てる。**日本語のリテラルをここへ置かないこと**
-/// （`tests/browser_page_i18n_test.rs` が落とす）。
+/// Receives the wording and builds one page. **Do not put Japanese literals here**
+/// (`tests/browser_page_i18n_test.rs` fails on it).
 ///
-/// 引数は 4 つとも**同じスナップショットから来ること**が前提（[`page_for`]）。
+/// It is assumed that all four arguments **come from the same snapshot** ([`page_for`]).
 fn page(look: Look, lang: &str, title: &str, message: &str, hint: &str) -> String {
     format!(
         "<!DOCTYPE html>\
@@ -264,11 +284,12 @@ fn page(look: Look, lang: &str, title: &str, message: &str, hint: &str) -> Strin
     )
 }
 
-/// HTML のテキスト／属性値として安全な形へ直す。
+/// Converts a value into a form that is safe as HTML text / an attribute value.
 ///
-/// `s3_filesystem::xml` に同じ形の `escape_text` があるが、あれは private で、共有すると
-/// S3 の XML 生成と HTML 生成が 1 つの関数に縛られる。実体の選び方も違う——XML の `&apos;` は
-/// HTML4 に無い実体で古い解釈系では素通しになるため、ここは数値参照（`&#39;`）を出す。
+/// `s3_filesystem::xml` has an `escape_text` of the same shape, but that one is private, and sharing
+/// it would bind the XML generation and the HTML generation of S3 to a single function. The choice
+/// of entities also differs — the XML `&apos;` is an entity that HTML4 lacks and passes through
+/// unchanged in old interpreters, so here the numeric reference (`&#39;`) is emitted.
 fn escape_html(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for c in value.chars() {
@@ -288,8 +309,8 @@ fn escape_html(value: &str) -> String {
 mod tests {
     use super::*;
 
-    /// 結果の全種類。**新しい結果を足したらここへ足す**（下の
-    /// `every_outcome_is_covered_here` が忘れを落とす）。
+    /// All kinds of outcomes. **When a new outcome is added, add it here** (the
+    /// `every_outcome_is_covered_here` below fails on a forgotten one).
     fn every_outcome() -> Vec<CallbackOutcome> {
         vec![
             CallbackOutcome::Success("the-code".to_string()),
@@ -298,10 +319,11 @@ mod tests {
         ]
     }
 
-    /// [`every_outcome`] に取りこぼしが無いこと。
+    /// [`every_outcome`] misses nothing.
     ///
-    /// `Vec` の中身は網羅性を検査してもらえないので、`match` を 1 つ噛ませて型に見張らせる。
-    /// 結果を足すとこの `match` がコンパイルエラーになり、一覧を直すまで先へ進めない。
+    /// The contents of a `Vec` are not checked for exhaustiveness, so a `match` is interposed to
+    /// have the type keep watch. Adding an outcome makes this `match` a compile error, and one
+    /// cannot proceed until the list is fixed.
     #[test]
     fn every_outcome_is_covered_here() {
         let mut seen = [false; 3];
@@ -315,48 +337,50 @@ mod tests {
         }
         assert!(
             seen.iter().all(|&s| s),
-            "every_outcome() が全種類を並べていない: {seen:?}"
+            "every_outcome() does not list every kind: {seen:?}"
         );
     }
 
-    /// **どの結果でもブラウザーへ答えが返ること**（#1659 の本題）。
+    /// **An answer is returned to the browser for every outcome** (the main point of #1659).
     ///
-    /// 起票時は成功以外にページが無く、ブラウザーは空応答を受け取っていた。ここは
-    /// 「ページが在る」ことだけを見る。`?` で書かずに抜ける経路が無いことは
-    /// `oauth_token_provider` 側のソケット越しのテストが見る。
+    /// When the issue was filed there was no page other than success, and the browser received an
+    /// empty response. This only checks that "a page exists". That there is no route that exits
+    /// with `?` without writing is checked by the socket-level tests on the `oauth_token_provider`
+    /// side.
     #[test]
     fn every_outcome_answers_the_browser_with_a_page() {
         for outcome in every_outcome() {
             let response = response_for(&outcome);
             let (headers, body) = response
                 .split_once("\r\n\r\n")
-                .unwrap_or_else(|| panic!("{outcome:?}: ヘッダーと本文が空行で区切られていない"));
+                .unwrap_or_else(|| panic!("{outcome:?}: no blank line between headers and body"));
             assert!(
                 headers.starts_with("HTTP/1.1 200 OK\r\n"),
-                "{outcome:?}: ステータス行が違う: {headers:?}"
+                "{outcome:?}: wrong status line: {headers:?}"
             );
             assert!(
                 headers.contains("Content-Type: text/html; charset=utf-8"),
-                "{outcome:?}: Content-Type が無い: {headers:?}"
+                "{outcome:?}: Content-Type is missing: {headers:?}"
             );
             assert!(
                 body.starts_with("<!DOCTYPE html>") && body.ends_with("</html>"),
-                "{outcome:?}: 本文が HTML 文書になっていない:\n{body}"
+                "{outcome:?}: the body is not an HTML document:\n{body}"
             );
-            // 長さは**バイト**で数える。文字数で書くと日本語のページだけ本文が途中で
-            // 切れる（1 文字 3 バイト）——ロケールでしか出ない壊れ方なので機械で押さえる。
+            // The length is counted in **bytes**. Counted in characters, only the Japanese page
+            // would have its body cut off midway (1 character = 3 bytes) — a breakage that shows
+            // up only in a locale, so it is pinned by machine.
             assert!(
                 headers.contains(&format!("Content-Length: {}", body.len())),
-                "{outcome:?}: Content-Length が本文のバイト長と合っていない（本文 {} バイト）: {headers:?}",
+                "{outcome:?}: Content-Length does not match the byte length of the body (body is {} bytes): {headers:?}",
                 body.len()
             );
         }
     }
 
-    /// 失敗側のページが**読む前に閉じない**こと。
+    /// The failure-side page **does not close before being read**.
     ///
-    /// 成功ページの自動クローズをそのまま流用すると、何が起きたのかを伝える前にタブが
-    /// 消える——このページを足した理由そのものが無くなる。
+    /// If the auto-close of the success page were reused as it is, the tab would vanish before
+    /// telling what happened — and the very reason this page was added would be gone.
     #[test]
     fn only_the_success_page_closes_itself() {
         for outcome in every_outcome() {
@@ -364,12 +388,12 @@ mod tests {
             let expected = matches!(outcome, CallbackOutcome::Success(_));
             assert_eq!(
                 closes, expected,
-                "{outcome:?}: 自動クローズの有無が想定と違う（成功だけ閉じる）"
+                "{outcome:?}: auto-close differs from the expectation (only success closes)"
             );
         }
     }
 
-    /// 結果ごとに**字形が違う**こと（色だけに頼らない）。
+    /// **The glyph differs** per outcome (not relying on color alone).
     #[test]
     fn the_outcomes_are_told_apart_by_shape_not_only_by_color() {
         let glyphs: Vec<&str> = every_outcome()
@@ -382,21 +406,22 @@ mod tests {
         assert_eq!(
             unique.len(),
             glyphs.len(),
-            "字形が重複している（色を落とすと見分けられない）: {glyphs:?}"
+            "glyphs are duplicated (they cannot be told apart once the color is lost): {glyphs:?}"
         );
     }
 
-    /// 失敗の詳細（サービス由来の文字列）がページへ漏れないこと。
+    /// The failure detail (a string from the service) does not leak into the page.
     ///
-    /// 訳せない外部由来の文字列で、出しても利用者の次の一手は変わらない。原因はアプリ側の
-    /// 通知が `AppError::AuthenticationError` として持つ。
+    /// It is an untranslatable string of external origin, and showing it would not change the
+    /// user's next move. The cause is held by the app-side notification as
+    /// `AppError::AuthenticationError`.
     #[test]
     fn the_failure_detail_stays_out_of_the_page() {
         let detail = "AADSTS65004: user declined ...";
         let page = response_for(&CallbackOutcome::Failed(detail.to_string()));
         assert!(
             !page.contains("AADSTS65004"),
-            "サービス由来の詳細がページに出ている:\n{page}"
+            "a detail from the service appears on the page:\n{page}"
         );
     }
 
@@ -409,9 +434,10 @@ mod tests {
         assert_eq!(escape_html("plain text"), "plain text");
     }
 
-    /// カタログの値がマークアップを含んでもページが壊れないこと。
+    /// The page does not break even if a catalog value contains markup.
     ///
-    /// 翻訳は後から誰でも足せるので、「値に `<` を書かない」という規約では守れない。
+    /// Anyone can add a translation later, so it cannot be protected by a convention of "do not
+    /// write `<` in a value".
     #[test]
     fn catalog_values_cannot_inject_markup() {
         let html = page(
@@ -423,14 +449,15 @@ mod tests {
         );
         assert!(
             !html.contains("<script>alert(1)</script>"),
-            "カタログの値がタグとして解釈される形で入っている: {html}"
+            "a catalog value is inserted in a form that is interpreted as a tag: {html}"
         );
         assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
         assert!(html.contains("a &amp; b"));
         assert!(html.contains("&quot;quoted&quot;"));
     }
 
-    /// 見出しとタイトルが同じ文言から出ること（1 枚の中でロケールが割れない）。
+    /// The heading and the title come from the same wording (the locale does not split within a
+    /// single page).
     #[test]
     fn the_title_and_the_heading_come_from_the_same_text() {
         let html = page(
@@ -444,24 +471,28 @@ mod tests {
         assert!(html.contains(">Signed in</h2>"));
     }
 
-    /// `<html lang>` が空にならないこと。
+    /// `<html lang>` never becomes empty.
     ///
-    /// **ここでは i18n のローダーに触らない。** `i18n::LOADER` はプロセス全体で 1 つなので、
-    /// `init` / `change_language` を呼ぶと同じバイナリ内の他のテストが読む言語を横から変える
-    /// （`presentation::breadcrumb` のテストは「未初期化ならキーがそのまま返る」ことに依存して
-    /// いる）。ロケールごとの中身は専有プロセスの `tests/auth_callback_page_locale_test.rs` が見る。
+    /// **The i18n loader is not touched here.** `i18n::LOADER` is a single one for the whole process,
+    /// so calling `init` / `change_language` would change the language that other tests in the same
+    /// binary read from the side (the tests of `presentation::breadcrumb` depend on "the key is
+    /// returned as it is when uninitialized"). The contents per locale are checked by
+    /// `tests/auth_callback_page_locale_test.rs`, which runs in a dedicated process.
     #[test]
     fn the_lang_attribute_is_never_empty() {
         for outcome in every_outcome() {
             let html = page_for(&outcome);
             let lang = html
                 .split_once("<html lang=\"")
-                .unwrap_or_else(|| panic!("{outcome:?}: lang 属性が無い"))
+                .unwrap_or_else(|| panic!("{outcome:?}: the lang attribute is missing"))
                 .1
                 .split_once('"')
-                .unwrap_or_else(|| panic!("{outcome:?}: lang 属性が閉じていない"))
+                .unwrap_or_else(|| panic!("{outcome:?}: the lang attribute is not closed"))
                 .0;
-            assert!(!lang.is_empty(), "{outcome:?}: lang 属性が空:\n{html}");
+            assert!(
+                !lang.is_empty(),
+                "{outcome:?}: the lang attribute is empty:\n{html}"
+            );
         }
     }
 }

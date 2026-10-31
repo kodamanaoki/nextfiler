@@ -1,13 +1,15 @@
-//! Google Drive クラウドファイルシステム。
+//! The Google Drive cloud file system.
 //!
-//! 汎用 [`RestCloudFileSystem`](crate::infrastructure::rest_cloud_filesystem::RestCloudFileSystem)
-//! に [`GoogleDriveProvider`] を差し込んだ型（[`GoogleDriveFileSystem`]）として提供する。
-//! Google Drive はフラット id 系（`gdrive://{id}`、ルート `"root"`）で、id だけで
-//! file/folder を判別できる（`mimeType == FOLDER_MIME`）ため取得は単一 `/files/{id}`
-//! で済む。ページングは nextPageToken カーソル、move は複数親モデル
-//! （`addParents`/`removeParents` PATCH）、`size` は JSON 文字列という Box とは別の
-//! 固有点を provider 内で吸収する。delete/copy/move は件数ベースの逐次ループで、共通
-//! ボディ（全ページ収集・件数ループ・trait ブリッジ）は汎用側が担う。
+//! It is provided as the generic
+//! [`RestCloudFileSystem`](crate::infrastructure::rest_cloud_filesystem::RestCloudFileSystem) with
+//! [`GoogleDriveProvider`] plugged in (the type [`GoogleDriveFileSystem`]).
+//! Google Drive is a flat-id kind (`gdrive://{id}`, root `"root"`), and the id alone tells a
+//! file from a folder (`mimeType == FOLDER_MIME`), so a single `/files/{id}` request is enough to
+//! fetch an item. The provider absorbs the points specific to Google Drive that differ from Box:
+//! paging by the nextPageToken cursor, the multiple-parents model for move (`addParents` /
+//! `removeParents` PATCH), and `size` being a JSON string. delete/copy/move are count-based
+//! sequential loops, and the common body (all-page collection, the count loop, the trait bridge) is
+//! handled by the generic side.
 
 use crate::application::auth_service::AuthService;
 use crate::domain::google_export::ExportFormatCell;
@@ -25,16 +27,17 @@ mod tests;
 
 pub use provider::GoogleDriveProvider;
 
-/// Google Drive 用の汎用ファイルシステム型。既存の呼び出し（`GoogleDriveFileSystem::new(auth)`）を
-/// そのまま維持するための型エイリアス。
+/// The generic file system type for Google Drive. A type alias that keeps the existing calls
+/// (`GoogleDriveFileSystem::new(auth)`) working as they are.
 pub type GoogleDriveFileSystem = RestCloudFileSystem<GoogleDriveProvider>;
 
-/// 書き出し形式のセル（#1885）を差し込んで Google Drive の FS を作る。
+/// Builds the Google Drive FS with the export-format cell (#1885) plugged in.
 ///
-/// **アプリの経路はここだけを通る。** 構築点は 3 か所——起動時のセッション復元（`main`）・
-/// ログイン直後（`app_messages`）・ルーターの遅延生成（`scheme_provider`）——あり、どれも
-/// [`CloudFileSystems`] が持つ**同じセル**を渡す。素の `new(auth)` は既定の形式で固まるので、
-/// 設定を反映したい経路から呼んではいけない（残してあるのはテスト用）。
+/// **The app's routes go through this function alone.** There are three construction points — the
+/// session restore at startup (`main`), right after sign-in (`app_messages`), and the router's lazy
+/// creation (`scheme_provider`) — and all of them pass the **same cell** held by
+/// [`CloudFileSystems`]. A bare `new(auth)` is frozen to the default format, so a route that must
+/// reflect the settings must not call it (it is kept for tests).
 ///
 /// [`CloudFileSystems`]: crate::application::navigator::CloudFileSystems
 pub fn google_drive_filesystem(
