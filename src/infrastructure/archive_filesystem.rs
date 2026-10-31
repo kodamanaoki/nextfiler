@@ -60,11 +60,14 @@ pub struct ArchiveFileSystem {
     password: Option<Arc<crate::application::archive_password::ArchivePassword>>,
     /// 書き込みバッチの状態（#1477）。書き込み手段が FS から独立に生きるので `Arc`。
     writes: Arc<WriteState>,
+    /// マークを引き継ぐ根の物理書庫（#2896）。ネストでも外側の物理書庫。`None` は根が分からない。
+    zone_origin: Option<PathBuf>,
 }
 
 impl ArchiveFileSystem {
     pub fn new(archive_path: PathBuf, provider: Arc<dyn ArchiveProvider>) -> Self {
         Self {
+            zone_origin: Some(archive_path.clone()),
             archive_path,
             provider,
             _temp_guards: Vec::new(),
@@ -87,6 +90,7 @@ impl ArchiveFileSystem {
             _password_alias: None,
             password: None,
             writes: Arc::default(),
+            zone_origin: None,
         }
     }
 
@@ -104,7 +108,14 @@ impl ArchiveFileSystem {
             _password_alias: Some(alias),
             password: None,
             writes: Arc::default(),
+            zone_origin: None,
         }
+    }
+
+    /// マークを引き継ぐ根の物理書庫を設定する（#2896）。
+    pub fn with_zone_origin(mut self, root: Option<PathBuf>) -> Self {
+        self.zone_origin = root;
+        self
     }
 
     /// 鍵の預かり所を持たせる（#2187）。`open_read_with_password` がここへ入力値を一時的に
@@ -212,6 +223,19 @@ impl FileSystem for ArchiveFileSystem {
     /// 書き換えても元の書庫へ戻らないので読み取り専用のまま。
     fn as_writable(&self) -> Option<&dyn crate::domain::file_system::WritableFileSystem> {
         (self._temp_guards.is_empty() && self.provider.editor().is_some()).then_some(self)
+    }
+
+    /// 取得コピーのゾーンは根の物理書庫のマークに従う（#2896）。根にマークが無ければ付けない
+    /// （Explorer の展開と同じ）。読めない根（動かされた・ロック中）と解釈できない値は Internet。
+    /// 根が分からないときも出所を信頼できないので Internet。
+    fn fetched_copy_zone(&self, _path: &Path) -> Option<crate::domain::zone_identifier::ZoneId> {
+        use crate::domain::zone_identifier::ZoneId;
+        match &self.zone_origin {
+            // 読めなかった（根が動かされた・ロック中など）を「マーク無し」と読まない
+            // （PR#2905 レビュー P2）。
+            Some(root) => crate::infrastructure::zone_identifier::read_as_origin(root),
+            None => Some(ZoneId::Internet),
+        }
     }
 
     /// 物理書庫なら書庫ファイルのパス（#1477）。ネストした書庫（一時コピー）は物理の同一性を
@@ -480,6 +504,13 @@ impl ArchiveFileSystemFactory for ArchiveFileSystemFactoryImpl {
         temp_guards: Vec<tempfile::TempDir>,
         identity: Option<crate::domain::archive_identity::ArchiveIdentity>,
     ) -> Arc<dyn FileSystem> {
+        // マークを引き継ぐ根（#2896）。同一性があればその根、無くて temp_guards も空なら物理書庫の
+        // 直開きなのでそのパス、それ以外（出所不明の一時コピー）は `None`。
+        let zone_origin = match &identity {
+            Some(identity) => Some(identity.root().to_path_buf()),
+            None if temp_guards.is_empty() => Some(archive_path.clone()),
+            None => None,
+        };
         // 物理書庫の直開きなら別名は要らない。provider が受け取るパスがそのまま
         // 同一性なので、張っても増えるのは表の項目だけである。
         let alias = identity
@@ -496,10 +527,12 @@ impl ArchiveFileSystemFactory for ArchiveFileSystemFactoryImpl {
         match alias {
             Some(alias) => Arc::new(
                 ArchiveFileSystem::with_password_alias(archive_path, provider, temp_guards, alias)
+                    .with_zone_origin(zone_origin)
                     .with_password_store(self.password.clone()),
             ),
             None => Arc::new(
                 ArchiveFileSystem::with_temp_guards(archive_path, provider, temp_guards)
+                    .with_zone_origin(zone_origin)
                     .with_password_store(self.password.clone()),
             ),
         }
@@ -834,6 +867,132 @@ mod tests {
             fs.open_read_bounded(Path::new("any.txt"), 16, None)
                 .is_err(),
             "既定実装は read_entry() へフォールバックしてはならない"
+        );
+    }
+
+    fn make_zip(path: &Path) {
+        use std::io::Write;
+        use zip::write::FileOptions;
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+        let options =
+            FileOptions::<()>::default().compression_method(zip::CompressionMethod::Stored);
+        zip.start_file("a.txt", options).unwrap();
+        zip.write_all(b"x").unwrap();
+        zip.finish().unwrap();
+    }
+
+    fn mark(path: &Path, body: &str) {
+        std::fs::write(format!("{}:Zone.Identifier", path.display()), body).unwrap();
+    }
+
+    #[test]
+    fn fetched_copy_zone_follows_the_physical_archive() {
+        use crate::domain::zone_identifier::ZoneId;
+        use crate::infrastructure::zip_provider::ZipArchiveProvider;
+
+        let dir = tempfile::tempdir().unwrap();
+        let zip_path = dir.path().join("a.zip");
+        make_zip(&zip_path);
+        let fs = ArchiveFileSystem::new(zip_path.clone(), Arc::new(ZipArchiveProvider::default()));
+        assert_eq!(fs.fetched_copy_zone(Path::new("a.txt")), None);
+
+        mark(&zip_path, "[ZoneTransfer]\r\nZoneId=3\r\n");
+        assert_eq!(
+            fs.fetched_copy_zone(Path::new("a.txt")),
+            Some(ZoneId::Internet)
+        );
+    }
+
+    /// 本番の物理書庫は factory を同一性 `None`・一時ディレクトリ無しで通る（scheme_provider の
+    /// Physical 腕）。その腕が根を書庫自身に決めないと、マークの無い書庫の中身まで Internet に
+    /// なる（保護ビューや SmartScreen が毎回出る）。
+    #[test]
+    fn factory_takes_the_zone_of_a_physical_archive_from_the_archive_itself() {
+        use crate::domain::zone_identifier::ZoneId;
+
+        let dir = tempfile::tempdir().unwrap();
+        let zip_path = dir.path().join("a.zip");
+        make_zip(&zip_path);
+        let fs = ArchiveFileSystemFactoryImpl::for_tests().create(
+            zip_path.clone(),
+            Arc::new(MockArchiveProvider),
+            Vec::new(),
+            None,
+        );
+        assert_eq!(fs.fetched_copy_zone(Path::new("a.txt")), None);
+
+        mark(&zip_path, "[ZoneTransfer]\r\nZoneId=3\r\n");
+        assert_eq!(
+            fs.fetched_copy_zone(Path::new("a.txt")),
+            Some(ZoneId::Internet)
+        );
+    }
+
+    #[test]
+    fn fetched_copy_zone_reads_unparsable_mark_as_internet() {
+        use crate::domain::zone_identifier::ZoneId;
+
+        let dir = tempfile::tempdir().unwrap();
+        let zip_path = dir.path().join("a.zip");
+        make_zip(&zip_path);
+        mark(&zip_path, "[ZoneTransfer]\r\nZoneId=abc\r\n");
+        let fs = ArchiveFileSystem::new(zip_path, Arc::new(MockArchiveProvider));
+        assert_eq!(
+            fs.fetched_copy_zone(Path::new("a.txt")),
+            Some(ZoneId::Internet)
+        );
+    }
+
+    #[test]
+    fn nested_archive_takes_the_zone_of_the_root() {
+        use crate::domain::archive_identity::ArchiveIdentity;
+        use crate::domain::zone_identifier::ZoneId;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("outer.zip");
+        make_zip(&root);
+        // 一時コピー側にはマークが無い。
+        let temp_dir = tempfile::tempdir().unwrap();
+        let temp_path = temp_dir.path().join("inner.zip");
+        make_zip(&temp_path);
+
+        let factory = ArchiveFileSystemFactoryImpl::for_tests();
+        let fs = factory.create(
+            temp_path.clone(),
+            Arc::new(MockArchiveProvider),
+            vec![temp_dir],
+            Some(ArchiveIdentity::nested(
+                root.clone(),
+                vec!["inner.zip".into()],
+            )),
+        );
+        // 根を見ている（根が分からないときの Internet とは違う答え）ことを、マーク無しの
+        // `None` と、Internet 以外のゾーンの両方で確かめる。
+        assert_eq!(fs.fetched_copy_zone(Path::new("a.txt")), None);
+        mark(&root, "[ZoneTransfer]\r\nZoneId=2\r\n");
+        assert_eq!(
+            fs.fetched_copy_zone(Path::new("a.txt")),
+            Some(ZoneId::Trusted)
+        );
+        // 進入後に根が動かされても、読めないことを「マーク無し」と読まない（PR#2905 レビュー
+        // P2）。内側は保持した一時コピーから読み続けられるので、ここで None だと警告なしになる。
+        std::fs::remove_file(&root).unwrap();
+        assert_eq!(
+            fs.fetched_copy_zone(Path::new("a.txt")),
+            Some(ZoneId::Internet)
+        );
+
+        // 根が分からない一時コピーは出所を信頼しない。
+        let temp_dir2 = tempfile::tempdir().unwrap();
+        let fs = factory.create(
+            temp_path,
+            Arc::new(MockArchiveProvider),
+            vec![temp_dir2],
+            None,
+        );
+        assert_eq!(
+            fs.fetched_copy_zone(Path::new("a.txt")),
+            Some(ZoneId::Internet)
         );
     }
 

@@ -498,8 +498,17 @@ into the folder and `ParentDir` goes up; everything else goes to
   copy and that *Edit* (`E`, #1458) is what writes changes back (where *Edit* cannot write back —
   a nested archive, an archive other than ZIP — `toast-remote-open-read-only-no-write-back` says
   so instead); nothing is written back from the opened copy. The copy is opened with the default
-  action whatever its kind, as a local file is, and carries no Mark of the Web
-  (`Zone.Identifier`): a program or a script starts without SmartScreen or a prompt. A failed,
+  action whatever its kind, as a local file is, and before it is made read-only it is marked with
+  the Mark of the Web (`Zone.Identifier`, `ZoneId=3`, no `HostUrl`, #2896), so a program or a
+  script shows the Windows security prompt or SmartScreen before it runs. The zone comes from
+  `FileSystem::fetched_copy_zone`: the Internet zone for a remote file system, and for a file
+  inside an archive the mark of the physical archive at the root (also through nested archives),
+  or none when that archive has none — as Explorer does when it extracts. "None" needs the
+  archive to be there with no stream; a root that cannot be read (moved away after entering a
+  nested archive, locked) counts as the Internet zone. If the mark cannot be
+  written the copy is removed and not opened. Copies fetched for the diff tool and for *Edit* are
+  not marked: those tools do not run the file, and Office Protected View would block editing. A
+  failed,
   cancelled or unlaunchable open removes its session at once; a successful session is kept, and
   sessions older than 24 hours (`diff_temp::OPEN_STALE_AFTER`) are removed at startup and on every
   open.

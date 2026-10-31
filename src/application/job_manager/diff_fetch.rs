@@ -27,7 +27,10 @@
 //! - The one for opening (#2880) is a fetch for opening with the associated application. Like the
 //!   one for a diff it is made **read-only** and the SHA-256 is not computed. Some routes have a
 //!   list that carries no size, so the total for the progress is taken from `get_item` of the
-//!   fetch source.
+//!   fetch source. The associated application starts a program or a script as it is, so before
+//!   the copy is made read-only it is marked with the Mark of the Web of the zone the source
+//!   answers (`fetched_copy_zone`, #2896; the copies for a diff and for editing are not marked).
+//!   If the mark cannot be written the copy is removed and the fetch fails.
 //!
 //! The `op_type` of the completion notification is split by purpose (`FETCH_FOR_DIFF` /
 //! `FETCH_FOR_EDIT` / `FETCH_FOR_OPEN`). The UI side that receives them differs, so the same value
@@ -81,8 +84,8 @@ pub enum FetchPurpose {
     /// Edit in an external editor (#1458). Not made read-only, and the SHA-256 of the content is
     /// returned.
     Edit,
-    /// Open with the associated application (#2880). Made read-only after the fetch (the same as
-    /// for a diff).
+    /// Open with the associated application (#2880). Marked with the Mark of the Web (#2896) and
+    /// made read-only after the fetch (the same as for a diff).
     Open,
 }
 
@@ -104,33 +107,55 @@ impl DiffFetchJob {
         if let Some(parent) = target.dest.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let result = Self::copy_into(target, ctx, report, done_bytes, purpose);
+        let result = Self::copy_into(target, ctx, report, done_bytes, purpose)
+            .and_then(|(written, digest)| Self::finish(target, purpose, digest).map(|()| written));
         match result {
-            Ok((written, digest)) => match purpose {
-                FetchPurpose::Diff | FetchPurpose::Open => {
-                    // Make it read-only. Editing and saving the temporary file in the diff tool does
-                    // not carry back to the original, so make the tool stop it at the moment of
-                    // saving (WinMerge asks whether to overwrite; whether the attribute is shown on
-                    // screen depends on the tool, and WinMerge does not show it).
-                    let mut permissions = std::fs::metadata(&target.dest)?.permissions();
-                    permissions.set_readonly(true);
-                    std::fs::set_permissions(&target.dest, permissions)?;
-                    Ok(written)
-                }
-                FetchPurpose::Edit => {
-                    // For editing, hand it over still writable. The fingerprint of the content is
-                    // settled at this point, when the fetch is done.
-                    if let (Some(slot), Some(digest)) = (&target.digest, digest) {
-                        let _ = slot.set(digest);
-                    }
-                    Ok(written)
-                }
-            },
+            Ok(written) => Ok(written),
+            // A failure of the post-processing (the mark, read-only) is removed the same as a
+            // half-written file. A copy left without its mark would start without a warning
+            // outside the open route (the user opening it from the temporary folder directly).
             Err(e) => {
                 let _ = std::fs::remove_file(&target.dest);
                 Err(e)
             }
         }
+    }
+
+    /// The post-processing of a copy that has been written in full (per purpose).
+    fn finish(
+        target: &DiffFetchTarget,
+        purpose: FetchPurpose,
+        digest: Option<[u8; 32]>,
+    ) -> Result<(), AppError> {
+        match purpose {
+            FetchPurpose::Diff | FetchPurpose::Open => {
+                // A copy for opening is started by the associated application (by itself, for a
+                // program or a script), so it is marked with the Mark of the Web of its source's
+                // zone (#2896). The stream cannot be written on a read-only file, so it is written
+                // first. A diff tool only reads the copy and does not run it.
+                if purpose == FetchPurpose::Open
+                    && let Some(zone) = target.fs.fetched_copy_zone(&target.path)
+                {
+                    crate::infrastructure::zone_identifier::write(&target.dest, zone)?;
+                }
+                // Make it read-only. Editing and saving the temporary file in the diff tool does
+                // not carry back to the original, so make the tool stop it at the moment of
+                // saving (WinMerge asks whether to overwrite; whether the attribute is shown on
+                // screen depends on the tool, and WinMerge does not show it).
+                let mut permissions = std::fs::metadata(&target.dest)?.permissions();
+                permissions.set_readonly(true);
+                std::fs::set_permissions(&target.dest, permissions)?;
+            }
+            FetchPurpose::Edit => {
+                // For editing, hand it over still writable (and unmarked: Office Protected View
+                // would stop the edit). The fingerprint of the content is settled at this point,
+                // when the fetch is done.
+                if let (Some(slot), Some(digest)) = (&target.digest, digest) {
+                    let _ = slot.set(digest);
+                }
+            }
+        }
+        Ok(())
     }
 
     fn copy_into(

@@ -25,10 +25,12 @@
 //!
 //! # Programs and scripts
 //!
-//! The copy is opened with the default action whatever its kind, as a local file is: a program or
-//! a script on the server or inside an archive starts at once. The copy carries **no Mark of the
-//! Web** (`Zone.Identifier`), so SmartScreen and the "open this file?" prompt do not appear.
-//! This was decided for #2880; marking the copy is a separate Issue.
+//! The copy is opened with the default action whatever its kind, as a local file is. The fetch job
+//! marks it with the **Mark of the Web** (`Zone.Identifier`) first (#2896), so a program or a
+//! script shows the Windows security prompt or SmartScreen before it runs, as a downloaded one
+//! does. The zone is the source's `FileSystem::fetched_copy_zone`: the Internet zone for a remote
+//! file system, and for an archive entry the mark of the physical archive at the root (none when
+//! that archive has none). A copy whose mark cannot be written is not opened.
 //!
 //! # Cleanup
 //!

@@ -62,9 +62,12 @@ if that server is not registered yet, the same dialog opens with the values fill
   in the associated app (a shortcut, `.lnk` or `.url`, still opens its target). The copy is
   read-only: to change the file and send it back, use *Edit* (`E`) (not possible inside a nested
   archive or an archive other than ZIP). Temporary copies are kept in `%TEMP%` and removed after a
-  day. The same applies to FTP, S3, MEGA, devices (MTP/PTP) and files inside an archive. A program
-  or a script opened this way starts at once, as a local one does, without a security warning, so
-  open only what you trust.
+  day. The same applies to FTP, S3, MEGA, devices (MTP/PTP) and files inside an archive. The copy
+  is marked as coming from the Internet, so a program or a script opened this way shows the Windows
+  security warning or SmartScreen first, as a downloaded one does. A file inside an archive instead
+  carries the mark of the archive itself, as when Explorer extracts it: a ZIP downloaded with a
+  browser passes its warning on, and an archive without a mark (or one from a trusted zone) opens
+  its files without one.
 - A symbolic link to a folder opens as the folder (`Enter`, a double-click or `X`); the address
   shows the link's path.
   A link whose target is missing shows a notice naming the link.

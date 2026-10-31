@@ -1,4 +1,6 @@
-//! `Zone.Identifier`（Mark of the Web）ストリームの読み取り・削除（#1373）。
+//! `Zone.Identifier`（Mark of the Web）ストリームの読み取り・書き込み・削除（#1373）。
+//!
+//! 書き込みは、リモートから取得した「開く用の一時コピー」にマークを付けるために使う（#2896）。
 //!
 //! ゾーンの意味づけ（`ZoneId=<n>` の解釈）は [`crate::domain::zone_identifier`] 側。ここは
 //! OS のファイル API を直に叩く層で、ドメインは `windows` クレートに触れない規約
@@ -29,12 +31,13 @@ use crate::infrastructure::win32_path;
 use std::path::Path;
 use windows::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_INVALID_NAME, ERROR_PATH_NOT_FOUND,
-    GENERIC_READ,
+    GENERIC_READ, GENERIC_WRITE,
 };
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, DeleteFileW, FILE_ATTRIBUTE_READONLY, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    GetFileAttributesW, INVALID_FILE_ATTRIBUTES, OPEN_EXISTING, ReadFile, SetFileAttributesW,
+    CREATE_ALWAYS, CreateFileW, DeleteFileW, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, GetFileAttributesW, INVALID_FILE_ATTRIBUTES, OPEN_EXISTING, ReadFile,
+    SetFileAttributesW, WriteFile,
 };
 use windows::core::{Owned, PCWSTR};
 
@@ -63,6 +66,39 @@ fn stream_wide(path: &Path) -> Vec<u16> {
 /// `crud::resolved_target` を通さないのは、列挙結果のパスは既に FS 境界形の絶対パスで、
 /// 利用者が打った相対パスや `.` / `..` を含む形がここへ来ないため。
 pub fn read(path: &Path) -> Option<ZoneId> {
+    read_stream(path).ok()
+}
+
+/// 取得コピーへ引き継ぐ出所のゾーンとして `path` のマークを読む（#2896、PR#2905 レビュー P2）。
+///
+/// [`read`] と違い、**`None` は「マークが無いと確かめられた」ときだけ**——ストリームが無く
+/// （`FILE_NOT_FOUND`、非 NTFS の `INVALID_NAME`）、かつ `path` 自身は在る。それ以外の失敗
+/// （`path` が消えた・アクセス拒否・共有違反・`ReadFile` の失敗）と解釈できない値は
+/// [`ZoneId::Internet`] に倒す。読めなかったことを「マーク無し」と読むと、マーク付きの書庫を
+/// 動かした後に中のプログラムが警告なしで起動する。
+pub fn read_as_origin(path: &Path) -> Option<ZoneId> {
+    match read_stream(path) {
+        Ok(ZoneId::Unknown) => Some(ZoneId::Internet),
+        Ok(zone) => Some(zone),
+        Err(Some(code)) if is_stream_missing(code) && item_exists(path) => None,
+        Err(_) => Some(ZoneId::Internet),
+    }
+}
+
+/// マークのストリームが無いことを表す Win32 エラー（ストリームを開いたときのもの）。
+fn is_stream_missing(code: u32) -> bool {
+    code == ERROR_FILE_NOT_FOUND.0 || code == ERROR_INVALID_NAME.0
+}
+
+/// `path` 自身が在るか（ストリームの不在と、本体の不在を分けるため）。
+fn item_exists(path: &Path) -> bool {
+    let wide = win32_path::existing_item_wide(path);
+    // SAFETY: `wide` は NUL 終端 UTF-16 として呼び出し中は生存する。
+    unsafe { GetFileAttributesW(PCWSTR(wide.as_ptr())) != INVALID_FILE_ATTRIBUTES }
+}
+
+/// ストリームを開いて読む。失敗は Win32 のコード（取れなければ `None`）で返す。
+fn read_stream(path: &Path) -> Result<ZoneId, Option<u32>> {
     let wide = stream_wide(path);
     // SAFETY: `wide` は NUL 終端 UTF-16 として呼び出し中は生存する。
     let handle = unsafe {
@@ -76,7 +112,7 @@ pub fn read(path: &Path) -> Option<ZoneId> {
             None,
         )
     }
-    .ok()?;
+    .map_err(|e| win32_error_codes::win32_code(&e))?;
     // SAFETY: 直前の `CreateFileW` が返した自分だけが持つハンドル。包みに預けて、関数を抜ける
     // どの経路でも必ず閉じる（#2182）。
     let handle = unsafe { Owned::new(handle) };
@@ -84,11 +120,46 @@ pub fn read(path: &Path) -> Option<ZoneId> {
     let mut buf = [0u8; 4096];
     let mut read_len: u32 = 0;
     // SAFETY: `handle` は直前に開いた有効なハンドル、`buf` は有効なバッファ。
-    if unsafe { ReadFile(*handle, Some(&mut buf), Some(&mut read_len), None) }.is_err() {
-        return None;
-    }
+    unsafe { ReadFile(*handle, Some(&mut buf), Some(&mut read_len), None) }
+        .map_err(|e| win32_error_codes::win32_code(&e))?;
     let text = String::from_utf8_lossy(&buf[..read_len as usize]);
-    Some(ZoneId::parse(&text))
+    Ok(ZoneId::parse(&text))
+}
+
+/// `path` の `Zone.Identifier` ストリームを `zone` で書く（#2896）。既にあれば置き換える。
+///
+/// 本文は `[ZoneTransfer]` と `ZoneId=<n>` だけ（`HostUrl` は書かない）。`path` は呼び出し側で
+/// 解決済みの絶対パスを渡す（[`read`] と同じ前提）。
+pub fn write(path: &Path, zone: ZoneId) -> Result<(), AppError> {
+    let wide = stream_wide(path);
+    // SAFETY: `wide` は NUL 終端 UTF-16 として呼び出し中は生存する。
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            GENERIC_WRITE.0,
+            FILE_SHARE_READ,
+            None,
+            CREATE_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        )
+    }
+    .map_err(|e| AppError::Io(e.into()))?;
+    // SAFETY: 直前の `CreateFileW` が返した自分だけが持つハンドル。包みに預けて閉じ忘れを防ぐ。
+    let handle = unsafe { Owned::new(handle) };
+
+    let body = format!("[ZoneTransfer]\r\nZoneId={}\r\n", zone.id());
+    let mut written: u32 = 0;
+    // SAFETY: `handle` は直前に開いた有効なハンドル、`body` は呼び出し中は生存するバッファ。
+    unsafe { WriteFile(*handle, Some(body.as_bytes()), Some(&mut written), None) }
+        .map_err(|e| AppError::Io(e.into()))?;
+    // 途中で切れた本文（`ZoneId=` の数字が欠けたもの）を成功として残さない。
+    if written as usize != body.len() {
+        return Err(AppError::Io(std::io::Error::from(
+            std::io::ErrorKind::WriteZero,
+        )));
+    }
+    Ok(())
 }
 
 /// 「消すものが無い」を表す Win32 エラー。ストリームが無い（`FILE_NOT_FOUND`）、非 NTFS で
@@ -227,6 +298,66 @@ mod tests {
         std::fs::write(&path, b"x").unwrap();
         write_zone_identifier(&path, "[ZoneTransfer]\r\nZoneId=3\r\n");
         assert_eq!(read(&path), Some(ZoneId::Internet));
+    }
+
+    /// `read_as_origin` が `None`（マーク無し）を返すのは、本体が在りストリームが無いときだけ
+    /// （PR#2905 レビュー P2）。本体の消失・共有違反・解釈できない値は Internet に倒す——
+    /// 読めない失敗を `read` と同じく `None` に畳むと落ちる。
+    #[test]
+    fn read_as_origin_treats_anything_but_a_confirmed_absence_as_internet() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("plain.zip");
+        std::fs::write(&plain, b"x").unwrap();
+        assert_eq!(read_as_origin(&plain), None);
+
+        assert_eq!(
+            read_as_origin(&dir.path().join("moved-away.zip")),
+            Some(ZoneId::Internet)
+        );
+
+        let marked = dir.path().join("marked.zip");
+        std::fs::write(&marked, b"x").unwrap();
+        write_zone_identifier(&marked, "[ZoneTransfer]\r\nZoneId=2\r\n");
+        assert_eq!(read_as_origin(&marked), Some(ZoneId::Trusted));
+        {
+            // 共有なしで掴まれたストリーム（読めない）。
+            let _held = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(format!("{}:Zone.Identifier", marked.display()))
+                .unwrap();
+            assert_eq!(read_as_origin(&marked), Some(ZoneId::Internet));
+        }
+
+        write_zone_identifier(&marked, "[ZoneTransfer]\r\nZoneId=abc\r\n");
+        assert_eq!(read_as_origin(&marked), Some(ZoneId::Internet));
+    }
+
+    #[test]
+    fn write_then_read_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fetched.txt");
+        std::fs::write(&path, b"x").unwrap();
+        write(&path, ZoneId::Internet).unwrap();
+        assert_eq!(read(&path), Some(ZoneId::Internet));
+        assert_eq!(std::fs::read(&path).unwrap(), b"x");
+    }
+
+    #[test]
+    fn write_replaces_an_existing_stream() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fetched.txt");
+        std::fs::write(&path, b"x").unwrap();
+        write_zone_identifier(
+            &path,
+            "[ZoneTransfer]\r\nZoneId=2\r\nHostUrl=https://example.com/\r\n",
+        );
+        write(&path, ZoneId::Internet).unwrap();
+        assert_eq!(read(&path), Some(ZoneId::Internet));
+        let raw = std::fs::read(format!("{}:Zone.Identifier", path.display())).unwrap();
+        assert_eq!(raw, b"[ZoneTransfer]\r\nZoneId=3\r\n");
     }
 
     #[test]

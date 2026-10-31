@@ -282,7 +282,7 @@ src/
 │   ├── diff_temp.rs               # Temporary storage for remote files handed to the diff tool (#1382)
 │   ├── elevation_trust.rs         # DACL check of whether a path may be launched as administrator (#1360)
 │   ├── authenticode.rs            # Verifying Authenticode signatures (`WinVerifyTrust`, #1240)
-│   ├── zone_identifier.rs         # Reading and deleting `Zone.Identifier` (Mark of the Web, #1373)
+│   ├── zone_identifier.rs         # Reading, writing and deleting `Zone.Identifier` (Mark of the Web, #1373, #2896)
 │   ├── restart_manager.rs         # Querying the processes that hold a file (Restart Manager, #1348)
 │   ├── power.rs                   # Power operations (sleep / hibernate / shutdown, #1460)
 │   ├── startup_registration.rs    # Automatic start at sign-in (startup registration, #1441)
@@ -766,7 +766,7 @@ For the details of the lanes, the list of `FileJob`s, and the condition for show
 | `process_launch.rs` / `external_app_launch.rs` / `explorer_launch.rs` / `user_command_launch.rs` | The common part of launching external processes (a direct `CreateProcessW` call), and the launches that ride on it—registered external apps (viewer #855, editor #1490), Explorer (#1360), and user-defined external commands (#867) |
 | `process_exit_wait.rs`                      | Waits on another thread for a launched external process to exit and notifies (to close a remote edit session, #1458) |
 | `diff_tool.rs` / `diff_temp.rs`             | Detecting and launching the external diff tool (WinMerge is the default candidate) (#1382), and the temporary storage for remote files fetched to hand to it |
-| `elevation_trust.rs` / `authenticode.rs` / `zone_identifier.rs` | The DACL check of whether a path may be launched as administrator (#1360), verifying Authenticode signatures (`WinVerifyTrust`, #1240), and reading and deleting `Zone.Identifier` (Mark of the Web) (#1373) |
+| `elevation_trust.rs` / `authenticode.rs` / `zone_identifier.rs` | The DACL check of whether a path may be launched as administrator (#1360), verifying Authenticode signatures (`WinVerifyTrust`, #1240), and reading, writing and deleting `Zone.Identifier` (Mark of the Web) (#1373; writing marks the copies fetched for opening, #2896) |
 | `restart_manager.rs` / `power.rs` / `startup_registration.rs` | Querying the processes that hold a file (Restart Manager, #1348), power operations (sleep / hibernate / shutdown, #1460), and automatic start at sign-in (`Run` under HKCU, #1441) |
 | `keyboard_layout.rs` / `wic_image.rs`       | Determining the installed keyboard layout (once at first launch, #1529), and the shared image decoding through WIC (full-size preview #795, thumbnails of images in archives #1445) |
 | `image_rotate.rs` / `replace_file.rs`       | Rotating the image file itself (#2016. JPEG is rotated as DCT coefficients with `BitmapTransform`, and dimensions that cannot be rotated losslessly are returned untouched. PNG/BMP use `IWICBitmapFlipRotator`. EXIF is carried over, the embedded thumbnail is removed, and the pixel dimensions are swapped), and the common handling that atomically replaces an existing file with the contents of a temporary file via `ReplaceFileW` (on failure it restores from the backup name. Shared with `zip_edit`) |
@@ -1086,7 +1086,7 @@ Exception: the Infrastructure layer implements traits of the Domain layer, so it
 #### Exceptions to Principle 2 (Intended Dependencies)
 
 Among the Application layer, **the places that are themselves responsible for creating and wiring file systems or for executing OS functions** need to know
-concrete types, so they depend on the Infrastructure layer intentionally. Below are **all 14 modules**, test code excluded
+concrete types, so they depend on the Infrastructure layer intentionally. Below are **all 15 modules**, test code excluded
 (measured from the production code in `src/application/` that references `crate::infrastructure`).
 
 | Dependent                                  | Dependency and reason                                               |
@@ -1097,6 +1097,7 @@ concrete types, so they depend on the Infrastructure layer intentionally. Below 
 | `navigator/item_location.rs`               | Decides whether a list is synthetic by the path constants of the pseudo roots (`PINNED_ROOT_PATH` / `synced_folders_filesystem::SYNCED_ROOT_PATH`) |
 | `job_manager.rs`                           | COM initialization of the worker thread (`ComScope`)                 |
 | `job_manager/jobs.rs`                      | The places where a job body calls OS functions directly (`shell_new::create_from_template` / `shortcut::create_shortcut`); the production reader that reads the values of metadata conditions (`item_metadata::MetadataResolver`. Handed to conditional operations, expanding descents, and narrowing by folder size, #2577 / #1984); the judgment that keeps the recursion of the Shell namespace from descending into items that do not point at a real folder (PC, Network, etc.) (`shell_filesystem::shell_location_is_filesystem`, #2298); the direct stat used to record folder sizes (`local_filesystem::query::direct_modified`. The mtime shown in the list does not follow changes in the contents on NTFS, #2327); the acquisition of the allocation used by the disk usage computation (`local_filesystem::query::file_allocation`. The AllocationSize of enumeration is wrong with WOF compression and hard links, #1481); and the mapping of access denial at the place where the list export writes a temporary file directly (`local_filesystem::write_denied::admin_required_or`, and `temp_file_denied_or` for creating the temporary file. It reports writes that cannot be elevated with dedicated wording, #2343 / #2725) |
+| `job_manager/diff_fetch.rs`                | Writing the Mark of the Web on the copy fetched for opening (`zone_identifier::write`. An NTFS alternate data stream written with `CreateFileW`; the zone itself comes from the source through the Domain trait, `FileSystem::fetched_copy_zone`). #2896 |
 | `job_manager/scheduler.rs`                 | Identity check of resource keys (`path_identity::same_wide`. A Win32 ordinal comparison that compares volume GUIDs and `\\server\share` case-insensitively). #1475 |
 | `item_model.rs`                            | The placeholder index when an icon is unresolved (`system_icon::placeholder_icon_index`), and the identity check of rows (`path_identity`. In the differencing keyed by the path of search results, it treats rows from the Everything route and watch events that differ only in the case of the spelling as the same row, #2250) |
 | `smb_connection_service.rs`                | Executing SMB connections (`SmbConnectionManager`) and persisting connection information |
@@ -1109,12 +1110,12 @@ The Application modules other than the above (`batch_rename` / `folder_compare` 
 only on Domain and touch neither Win32 nor concrete file systems, so they can be unit-tested
 with `MockFileSystem` alone.
 
-Note that `grep -rl "crate::infrastructure" src/application/` returns **37 files**.
-Of these, 16 are test code under `job_manager_test/`, and of the remaining 21 files, **7 files** (`preview.rs` /
+Note that `grep -rl "crate::infrastructure" src/application/` returns **38 files**.
+Of these, 16 are test code under `job_manager_test/`, and of the remaining 22 files, **7 files** (`preview.rs` /
 `roles_updater.rs` / `home_model.rs` / `jump_list.rs` / `overlay_provider.rs` / `tag_manager.rs` /
 `icon_tuning.rs`) are
 **only doc-comment links** that point at default backend implementations and the like, and are not dependencies in code.
-The real dependencies are exactly the 14 modules in the table above.
+The real dependencies are exactly the 15 modules in the table above.
 
 The "Dependent" column of the table is written as a path relative to `src/application/`. This list and the counts in the prose of this section are
 checked against the actual references by `tests/architecture_dependency_doc_test.rs`, so if modules are added or removed and

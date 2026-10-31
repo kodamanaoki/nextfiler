@@ -290,6 +290,157 @@ fn open_fetch_marks_the_copy_read_only_and_reports_its_own_op_type() {
     );
 }
 
+/// The fetch for opening (#2896) marks the copy with the Mark of the Web of the zone the source
+/// answers, and only then makes it read-only. Fails if the copy is not marked, or if the mark is
+/// written after the copy is read-only (which fails). The source is the local FS, so the zone it
+/// answers is the mark of the source file itself.
+#[test]
+fn open_fetch_marks_the_copy_before_making_it_read_only() {
+    use crate::domain::zone_identifier::ZoneId;
+
+    let temp = tempfile::tempdir().unwrap();
+    let src = write(temp.path(), "setup.bat", b"@echo off");
+    crate::infrastructure::zone_identifier::write(&src, ZoneId::Internet).unwrap();
+    let dest = temp.path().join("session").join("setup.bat");
+    let job = DiffFetchJob {
+        targets: vec![target(src, dest.clone(), 9)],
+        purpose: FetchPurpose::Open,
+    };
+
+    let (result, _) = run(&job, &AtomicBool::new(false), &|_| {});
+    assert!(result.is_ok(), "{result:?}");
+
+    assert_eq!(
+        crate::infrastructure::zone_identifier::read(&dest),
+        Some(ZoneId::Internet)
+    );
+    assert!(std::fs::metadata(&dest).unwrap().permissions().readonly());
+}
+
+/// When the source answers no zone (`None`), the copy for opening is not marked either (#2896).
+#[test]
+fn open_fetch_leaves_no_mark_when_the_source_has_no_zone() {
+    let temp = tempfile::tempdir().unwrap();
+    let src = write(temp.path(), "notes.txt", b"plain");
+    let dest = temp.path().join("session").join("notes.txt");
+    let job = DiffFetchJob {
+        targets: vec![target(src, dest.clone(), 5)],
+        purpose: FetchPurpose::Open,
+    };
+
+    let (result, _) = run(&job, &AtomicBool::new(false), &|_| {});
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(crate::infrastructure::zone_identifier::read(&dest), None);
+}
+
+/// A source that makes the mark unwritable (#2896). When it is asked for the zone (the copy is
+/// written, the mark is not yet), it opens the stream of the destination without write sharing
+/// and keeps it open. Only delete sharing is allowed, so the job's cleanup (removing the copy)
+/// goes through.
+struct MarkBlockingFs {
+    inner: LocalFileSystem,
+    dest: PathBuf,
+    holder: Mutex<Option<std::fs::File>>,
+}
+
+impl FileSystem for MarkBlockingFs {
+    fn list_directory(
+        &self,
+        path: &Path,
+        sink: &mut dyn crate::domain::file_system::ListingSink,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(), AppError> {
+        self.inner.list_directory(path, sink, cancel)
+    }
+
+    fn exists(&self, path: &Path) -> bool {
+        self.inner.exists(path)
+    }
+
+    fn list_drives(&self) -> Result<Vec<String>, AppError> {
+        self.inner.list_drives()
+    }
+
+    fn get_item(&self, path: &Path) -> Result<crate::domain::file_system::FileItem, AppError> {
+        self.inner.get_item(path)
+    }
+
+    fn open_read(&self, path: &Path) -> Result<Box<dyn std::io::Read + Send>, AppError> {
+        self.inner.open_read(path)
+    }
+
+    fn fetched_copy_zone(&self, _path: &Path) -> Option<crate::domain::zone_identifier::ZoneId> {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_DELETE: u32 = 0x4;
+        let stream = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .share_mode(FILE_SHARE_DELETE)
+            .open(format!("{}:Zone.Identifier", self.dest.display()))
+            .expect("hold the stream of the copy");
+        *self.holder.lock().unwrap() = Some(stream);
+        Some(crate::domain::zone_identifier::ZoneId::Internet)
+    }
+}
+
+/// If the mark cannot be written, the fetch for opening fails and leaves no copy (#2896), so an
+/// unmarked copy never silently brings back "starts without a warning". Fails if the write
+/// failure is swallowed (`let _ =`) or the copy is kept after it.
+#[test]
+fn open_fetch_fails_and_removes_the_copy_when_the_mark_cannot_be_written() {
+    let temp = tempfile::tempdir().unwrap();
+    let src = write(temp.path(), "setup.bat", b"@echo off");
+    let dest = temp.path().join("session").join("setup.bat");
+    let fs = Arc::new(MarkBlockingFs {
+        inner: LocalFileSystem::new(),
+        dest: dest.clone(),
+        holder: Mutex::new(None),
+    });
+    let mut fetch = target(src, dest.clone(), 9);
+    fetch.fs = fs.clone();
+    let job = DiffFetchJob {
+        targets: vec![fetch],
+        purpose: FetchPurpose::Open,
+    };
+
+    let (result, _) = run(&job, &AtomicBool::new(false), &|_| {});
+    assert!(
+        result.is_err(),
+        "the fetch succeeded although the mark could not be written"
+    );
+    // The deletion takes effect once the held handle is closed.
+    drop(fs.holder.lock().unwrap().take());
+    assert!(!dest.exists(), "an unmarked copy was left behind");
+}
+
+/// The copies for a diff and for editing are not marked even when the source is (#2896): a tool
+/// does not run the file, and Office Protected View would stop the edit. Fails if the purpose
+/// check is missed.
+#[test]
+fn diff_and_edit_fetches_are_not_marked() {
+    use crate::domain::zone_identifier::ZoneId;
+
+    for purpose in [FetchPurpose::Diff, FetchPurpose::Edit] {
+        let temp = tempfile::tempdir().unwrap();
+        let src = write(temp.path(), "doc.txt", b"text");
+        crate::infrastructure::zone_identifier::write(&src, ZoneId::Internet).unwrap();
+        let dest = temp.path().join("session").join("doc.txt");
+        let job = DiffFetchJob {
+            targets: vec![target(src, dest.clone(), 4)],
+            purpose,
+        };
+
+        let (result, _) = run(&job, &AtomicBool::new(false), &|_| {});
+        assert!(result.is_ok(), "{purpose:?}: {result:?}");
+        assert_eq!(
+            crate::infrastructure::zone_identifier::read(&dest),
+            None,
+            "the {purpose:?} copy was marked"
+        );
+    }
+}
+
 /// The fetch for opening has a route that carries no listing size and arrives with `size: 0`. The
 /// progress total is taken from the origin's `get_item`. Fails if it is not looked up, since the
 /// total would stay 0.

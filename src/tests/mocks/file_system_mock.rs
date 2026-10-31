@@ -216,6 +216,8 @@ pub struct MockFileSystem {
     pub attribute_change: bool,
     /// `supports_zone_identifier_removal()` の戻り値。既定は `false`（非対応、#1373）。
     pub zone_identifier_removal: bool,
+    /// `fetched_copy_zone()` の戻り値。`None`（未設定）なら trait 既定（Internet、#2896）。
+    pub fetched_copy_zone: Option<Option<crate::domain::zone_identifier::ZoneId>>,
     /// `as_watchable()` が `Some(self)` を返すか（ローカル FS 相当、#1375）。既定は `false`。
     ///
     /// 既定を偽にしてあるのは、ディレクトリ監視を持つのが本番でもローカル FS だけで、
@@ -499,6 +501,7 @@ impl MockFileSystem {
             symlink_paths: Arc::new(Mutex::new(Vec::new())),
             item_names: Arc::new(Mutex::new(HashMap::new())),
             file_identities: Arc::new(Mutex::new(HashMap::new())),
+            fetched_copy_zone: None,
             shell_actionable: false,
             shell_delete_cancelled: false,
             shell_delete_missing: 0,
@@ -590,6 +593,15 @@ impl MockFileSystem {
     /// `supports_attribute_change()` を `true` にする（#1620）。
     pub fn attribute_change(mut self) -> Self {
         self.attribute_change = true;
+        self
+    }
+
+    /// `fetched_copy_zone()` の戻り値を固定する（#2896）。
+    pub fn with_fetched_copy_zone(
+        mut self,
+        zone: Option<crate::domain::zone_identifier::ZoneId>,
+    ) -> Self {
+        self.fetched_copy_zone = Some(zone);
         self
     }
 
@@ -1193,6 +1205,11 @@ impl FileSystem for MockFileSystem {
 
     fn as_compressible(&self) -> Option<&dyn CompressibleFileSystem> {
         Some(self)
+    }
+
+    fn fetched_copy_zone(&self, _path: &Path) -> Option<crate::domain::zone_identifier::ZoneId> {
+        self.fetched_copy_zone
+            .unwrap_or(Some(crate::domain::zone_identifier::ZoneId::Internet))
     }
 
     fn as_shell_actionable(&self) -> Option<&dyn ShellActionFileSystem> {
