@@ -66,8 +66,12 @@ the DPI, the `Tab` stop and the focus return on hiding are common to them.
 
 While the Details tab is active, **no preview job is submitted**: `update_for_selection` branches
 to `show_info` before anything else, and that branch is the only way to the submission code
-(test: `details_tab_does_not_submit_preview_job`). What the Details tab shows is out of scope for
-this document.
+(test: `details_tab_does_not_submit_preview_job`). The tab band click and `switch-side-pane-tab`
+both go through `PreviewController::select_tab` → `apply_tab`, which on switching to Details also
+cancels the job in flight (and advances the generation), stops the slideshow, drops a request held
+back by an exclusion pattern, and releases what the host was holding (handler, EDIT, search band,
+image). Switching back to Preview clears the shown identity, so the same file is generated again.
+What the Details tab shows is out of scope for this document.
 
 On startup, `PreviewController::restore_after_init` creates the host if `preview_visible` was
 saved as `true` and submits the first content.

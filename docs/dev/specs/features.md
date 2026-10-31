@@ -292,17 +292,11 @@ Detailed specification: [Incremental search](operations/incremental_search.md) /
   Images inside archives (ZIP / 7z / RAR and so on) also become thumbnails (an archive that needs a
   key stays as an icon without asking).
 - **Preview pane** (`F3`): shows the contents of the selected file in a side pane. Images are decoded
-  with WIC, text is displayed after its encoding is detected, and everything else is handed to the
-  OS's `IPreviewHandler` (PDF and so on). Text detection goes in the order BOM → UTF-8 validity, and
-  a byte sequence that is neither is read as the **system's ANSI code page** (`GetACP`). Every value
-  Windows can take as an ANSI code page is decoded with that character encoding: Shift_JIS in a
-  Japanese environment, GBK for Simplified Chinese, EUC-KR/UHC for Korean, Big5 for Traditional
-  Chinese, and otherwise Windows-874 / Windows-1250 to 1258. The detected encoding appears in the
-  "Encoding" row of the details. If the text is still garbled, you can choose by hand from UTF-8 /
-  UTF-16LE / UTF-16BE / Shift_JIS / EUC-JP / ISO-2022-JP / GBK / EUC-KR / Big5 / Windows-1251 /
-  Windows-1252 through the right-click on the preview → "Reopen with Encoding" (or the same entry of
-  the View menu, or the command `preview-encoding`). The choice is effective only while that file is
-  displayed, and when the selection moves it returns to automatic detection (no re-reading occurs).
+  with WIC, text is displayed after its encoding is detected (BOM, then UTF-8 validity, then the
+  system's ANSI code page), and everything else is handed to the OS's `IPreviewHandler` (PDF and so
+  on). The detected encoding appears in the "Encoding" row of the details, and if the text is still
+  garbled you can choose another one with the right-click "Reopen with Encoding" (the command
+  `preview-encoding`). See the [preview pane specification](ui/preview_pane.md#71-encoding).
 - **Details tab (Info Pane, #1507)**: switched with the [Details | Preview] tabs at the top of the
   preview pane (the View menu's "Details Pane" and the command `toggle-info-pane`; there is no
   default key). Besides the name, kind, location, size, created time, modified time and attributes of
@@ -314,32 +308,18 @@ Detailed specification: [Incremental search](operations/incremental_search.md) /
   tagging popup for tags. No preview is generated while the Details tab is showing.
 - **Floating preview (#1443)**: the side pane can be shown in a separate floating window (the View
   menu's "Show Preview in Separate Window" and the command `toggle-preview-window`; there is no
-  default key). The same contents (the Preview / Details tabs, stepping, slideshow, search, image
-  operations) are moved to the separate window. The separate window is always on top by default
-  (switch with `toggle-preview-window-topmost`), and it is displayed without being activated, so the
-  focus stays in the list. The position, the size and whether it is a separate window are saved in
-  `[window]`.
-- **Isolation of preview handlers** (#1363): an `IPreviewHandler` is created and operated on a
-  dedicated thread for each display, and the main UI thread does not wait for it to finish. While
-  waiting for creation it shows "Loading…", and if there is no response within 15 seconds it cuts off
-  the display and switches to the metadata display "The program that previews this file type stopped
-  responding, so the preview was abandoned". A handler that did not respond is not called even for
-  files of the same format until one of the stalled calls comes back, and the same display is shown
-  (so that calls are not piled up on a stalled counterpart). The deadline also applies to a load
-  whose selection has moved on and is no longer displayed, so if a load exceeded 15 seconds while you
-  were stepping quickly through the selection, that handler is still not called until it comes back.
-  Loads by the same handler are done one at a time (#2482). If you move the selection to a file of
-  the same format during a load, it keeps waiting at "Loading…", and when the previous load finishes
-  it loads **the file you chose last** (files passed on the way are not loaded). If the previous load
-  has exceeded 15 seconds, the display switches to the "not responding" display above without waiting.
-  Even if you keep sending selections to a stalled handler, loads do not pile up, so the display after
-  it comes back is not kept waiting either. The handler's process is not forcibly terminated (an
-  Office-type handler may be in the same process as a document the user has open). Most handlers run
-  in prevhost.exe or the process of each application, so a crash does not reach the main program
-  either, but the crash of an in-proc handler that has no surrogate takes down the main program with
-  it. If an in-proc handler stalls while drawing, it can be detached while on display, but since that
-  window is a child of the main program's window, closing the window can sometimes make the main
-  program wait.
+  default key). The same contents are moved to the separate window, which is always on top by default
+  and is displayed without being activated, so the focus stays in the list. Its position, size and
+  whether it is a separate window are saved in `[window]`. See the
+  [preview pane specification](ui/preview_pane.md#10-floating-window-1443).
+- **Isolation of preview handlers** (#1363 / #2482): an `IPreviewHandler` is created and operated on
+  a dedicated thread for each display, so the main UI thread never waits for it. While waiting it
+  shows "Loading…", and a handler that does not respond within 15 seconds is cut off and replaced by
+  the metadata display "The program that previews this file type stopped responding, so the preview
+  was abandoned". Loads by the same handler are done one at a time, and only the file you chose last
+  is loaded. The handler's process is never forcibly terminated, and the crash of an in-proc handler
+  that has no surrogate still takes down the main program. See the
+  [preview pane specification](ui/preview_pane.md#6-handler-isolation-1363--2482).
 - **Exclusion from automatic loading** (#1471): a file that matches a pattern written in the setting
   `[preview] excludes` ("Preview" in the settings dialog) does not have its body loaded when selected,
   and only the details and a guidance message are shown. `\\*` excludes everything on the network,
@@ -356,45 +336,17 @@ Detailed specification: [Incremental search](operations/incremental_search.md) /
   of commands.md) / [slideshow](operations/commands.md) (the "Slideshow in the preview" section of
   commands.md).
 - **Operating the preview** (#1362): the preview pane is a stop (at the end of the order) in the `Tab`
-  cycle, and clicking also gives it focus.
-  - *Text*: supports range selection with the mouse and copying with `Ctrl+C`, vertical scrolling,
-    `PageUp` / `PageDown` / `Home` / `End` / `Ctrl+A` (the body is a read-only EDIT and cannot be
-    edited). By default the body is read up to the **first 256KiB**, and when there is more, "…
-    (truncated — right-click and choose “Load the Whole Text” to see the rest)" is shown at the end.
-    When you need the rest, the right-click "Load the Whole Text" (the same as the View menu entry and
-    the command `preview-load-full`) rereads **up to 8MiB**. The default is not raised because the
-    cost of putting the body into an EDIT is about 93 ms/MiB on the UI thread and is **paid every time
-    the selection moves** (#2002). A file over 8MiB is cut at the same position even when reread, so
-    the note changes to "open it in the viewer (`V`) for the whole text". A manual choice of encoding is
-    kept across rereads.
-    `/` opens a search bar at the bottom edge of the pane and jumps to the next candidate at every
-    keystroke. `Enter` goes to the next, `Shift+Enter` to the previous, and `Esc` or `Tab` closes it and
-    returns to the body. The current position and count such as `3 / 17` appear at the right end of the
-    band, and when there is no match "No matches" is shown in the warning color. Matching ignores case
-    and does not take overlaps. **Only the current candidate is highlighted**; all candidates are not
-    highlighted at the same time. Rectangular (block) selection is available with `Alt`+drag (`Alt+Shift`
-    to extend) or `Alt+Shift+↑/↓/←/→/Home/End`, and copying is done with `Ctrl+C` and the right-click
-    (#2003 / #2050).
-  - *Images*: `Ctrl+wheel` zooms from 25% to 800% around the cursor position, and a double-click
-    toggles between fit and actual size. Once zoomed in so that it no longer fits the frame, you can
-    pan by dragging, and the wheel alone pans vertically. When the file shown changes, it returns to
-    the fit display. The right-click (the menu switches to one for images) offers **90-degree rotation
-    left and right, flip horizontally, flip vertically, actual size, fit to window, and copying the
-    image**. The same operations can be called from the command palette (`:`) and `[keybindings]`
-    (the command names are `preview-rotate-left` / `preview-rotate-right` /
-    `preview-flip-horizontal` / `preview-flip-vertical` / `preview-actual-size` / `preview-fit` /
-    `preview-copy-image`). **They are not placed in the menu bar's "View"**. What rotation and
-    flipping change is **the display only**; the contents of the file are not rewritten, and when the
-    selection moves it returns to the original orientation. **Changing the orientation returns to the
-    fit display** (because width and height swap, the previous zoom and pan position lose what they
-    pointed at). While an image is shown, if the preview has focus, `[` / `]` rotate 90 degrees left
-    and right. The copy is put on the clipboard as **`CF_DIB`, in the orientation as seen**.
-    **Transparency is composited onto white and made opaque**: what the preview holds is
-    premultiplied alpha, and if it were put on as it is in 32bpp, most receivers read only the 3 bytes
-    of BGR, so the translucent parts would sink into black. If only `CF_DIBV5`, which can carry alpha,
-    were used, nothing could be pasted in a receiver that does not read V5.
-  - The wheel reaches **the pane under the cursor** (even if you turn it over the preview while the
-    list has focus, the list does not scroll).
+  cycle, and clicking also gives it focus. The wheel reaches **the pane under the cursor** (even if
+  you turn it over the preview while the list has focus, the list does not scroll).
+  - *Text*: mouse range selection, `Ctrl+C`, scrolling and `Ctrl+A` work (the body is read-only). The
+    body is read up to the first 256KiB by default, and the right-click "Load the Whole Text" (the
+    command `preview-load-full`) rereads up to 8MiB. `/` opens a search bar that jumps to the next
+    candidate at every keystroke, and `Alt`+drag selects a rectangle (#2003 / #2050). See the
+    [preview pane specification](ui/preview_pane.md#7-text-viewer).
+  - *Images*: `Ctrl+wheel` zooms from 25% to 800%, a double-click toggles fit and actual size, and
+    the right-click menu offers rotation, flipping, actual size, fit and copying the image. Rotation
+    and flipping change the display only; the file is never rewritten. See the
+    [preview pane specification](ui/preview_pane.md#8-image-viewer).
 - It supports **toggling the display of hidden files** and **choosing visible columns**. The columns
   you can choose are 14: Name / Size / Type / Modified / Created / Status / Zone / Tags / 6 metadata
   columns (date taken, image size, title, artist, album, page count; derived from file contents and
