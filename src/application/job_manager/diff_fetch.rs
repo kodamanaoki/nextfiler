@@ -1,37 +1,43 @@
-//! 差分ツールへ渡すリモートのファイルを一時ファイルへ取得するジョブ（#1382）。
+//! The job that fetches a remote file to be passed to the diff tool into a temporary file (#1382).
 //!
-//! 外部の差分ツールは OS のパスしか受け取れない。SFTP・クラウド・書庫の中のファイルは
-//! `open_read` で読み、呼び出し側（UI）が決めた一時パスへ書いてから
-//! 渡す。ローカル実体の側はそのまま渡すので、このジョブには来ない。
+//! An external diff tool can only receive an OS path. A file on SFTP, in the cloud or inside an
+//! archive is read with `open_read`, written to a temporary path decided by the caller (the UI),
+//! and then passed on. A local entity is passed as is, so it does not come to this job.
 //!
-//! # 汎用の完了経路に載せる理由
+//! # Why it rides on the generic completion route
 //!
-//! 大きなファイルやクラウドでは時間がかかり、利用者が待つ・止める対象になる。進捗ダイアログと
-//! キャンセルはファイル検証（`HASH_FILES`）と同じ汎用経路がそのまま持っているので、結果専用の
-//! 通知を足さず `GenericNoRefresh` にする（何も変えないので再列挙はしない）。起動は UI 側が
-//! 完了通知（`op_type = FETCH_FOR_DIFF`）を受けてから行う。
+//! A large file or the cloud takes time, and the user waits for it or stops it. The progress
+//! dialog and cancellation are already provided by the same generic route as file verification
+//! (`HASH_FILES`), so no result-specific notification is added and it uses `GenericNoRefresh`
+//! (nothing changes, so the list is not re-enumerated). The UI side launches the tool after it
+//! receives the completion notification (`op_type = FETCH_FOR_DIFF`).
 //!
-//! # 用途（[`FetchPurpose`]）
+//! # Purpose ([`FetchPurpose`])
 //!
-//! 同じ取得を、リモートファイルの編集（#1458）も使う。違いは 2 点だけ。
+//! The same fetch is also used by editing a remote file (#1458). There are only two differences.
 //!
-//! - 差分用の一時ファイルは**読み取り専用**にして、ツールでの編集が黙って捨てられるのを止める。
-//!   編集用は編集して保存するのが目的なので読み取り専用にしない。
-//! - 編集用は取得した内容の SHA-256 を [`DiffFetchTarget::digest`] へ返す。保存を検知したときに
-//!   「取得時から内容が変わったか」を比べる基準で、書き出しのループで一緒に計算する（取得後に
-//!   読み直すと大きなファイルでもう一度全体を読むことになる）。
+//! - The temporary file for a diff is made **read-only**, to stop edits made in the tool from
+//!   being silently discarded. The one for editing is not made read-only, because its purpose is
+//!   to edit and save.
+//! - For editing, the SHA-256 of the fetched content is returned in [`DiffFetchTarget::digest`].
+//!   It is the basis for comparing "whether the content has changed since the fetch" when a save
+//!   is detected, and it is computed together in the write loop (re-reading after the fetch would
+//!   mean reading a large file in full once more).
 //!
-//! - 開く用（#2880）は、関連付けのアプリで開くための取得。差分用と同じく**読み取り専用**にし、
-//!   SHA-256 は計算しない。一覧がサイズを持たない経路があるので、進捗の総量は取得元の
-//!   `get_item` から引く。
+//! - The one for opening (#2880) is a fetch for opening with the associated application. Like the
+//!   one for a diff it is made **read-only** and the SHA-256 is not computed. Some routes have a
+//!   list that carries no size, so the total for the progress is taken from `get_item` of the
+//!   fetch source.
 //!
-//! 完了通知の `op_type` は用途で分ける（`FETCH_FOR_DIFF` / `FETCH_FOR_EDIT` / `FETCH_FOR_OPEN`）。受け取る UI の
-//! 側が違うので、同じ値だと取り違える。
+//! The `op_type` of the completion notification is split by purpose (`FETCH_FOR_DIFF` /
+//! `FETCH_FOR_EDIT` / `FETCH_FOR_OPEN`). The UI side that receives them differs, so the same value
+//! would be mistaken for another.
 //!
-//! # 失敗とキャンセル
+//! # Failure and cancellation
 //!
-//! 1 件でも取得できなければ比較はできないので、その時点でジョブを失敗させる。書きかけの
-//! ファイルはここで消す。セッションのディレクトリの後始末は UI 側（成功しなかった完了通知）。
+//! If even one item cannot be fetched the comparison cannot be made, so the job fails at that
+//! point. The half-written file is deleted here. The cleanup of the session's directory is done on
+//! the UI side (on a completion notification that did not succeed).
 
 use super::file_op;
 use super::jobs::{FileJob, JobContext, JobLane};
@@ -44,34 +50,39 @@ use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
 
-/// 読み書きの 1 回分。キャンセルと進捗はこの単位で見る。
+/// One round of reading and writing. Cancellation and progress are checked in this unit.
 const CHUNK: usize = 256 * 1024;
 
-/// 取得する 1 件。
+/// One item to fetch.
 pub struct DiffFetchTarget {
-    /// 読み出し元の FS（行の出所。`open_target` で解決済み）。
+    /// The FS to read from (the source of the row; already resolved by `open_target`).
     pub fs: Arc<dyn FileSystem>,
-    /// `fs` が受け取る形のパス。
+    /// The path in the form `fs` accepts.
     pub path: PathBuf,
-    /// 進捗に出す表示名。
+    /// The display name shown in the progress.
     pub name: String,
-    /// 一覧が持つサイズ（進捗の総量。古いことがある）。
+    /// The size the list holds (the total for the progress; it can be stale).
     pub size: u64,
-    /// 書き出し先（一時ディレクトリの中）。親ディレクトリはジョブが作る。
+    /// The write destination (inside the temporary directory). The job creates the parent
+    /// directory.
     pub dest: PathBuf,
-    /// 取得した内容の SHA-256 の返し先（編集用のみ。差分用は `None`）。成功時にだけ書かれる。
-    /// 失敗・キャンセルでは空のまま——呼び出し側は完了通知の結果で成否を見てから読むこと。
+    /// Where to return the SHA-256 of the fetched content (for editing only; `None` for a diff).
+    /// It is written only on success. On failure or cancellation it stays empty — the caller must
+    /// check success or failure from the result of the completion notification before reading it.
     pub digest: Option<Arc<OnceLock<[u8; 32]>>>,
 }
 
-/// 取得の用途（#1458）。後処理と完了通知の種別が変わる（モジュール doc を参照）。
+/// The purpose of the fetch (#1458). The post-processing and the kind of the completion
+/// notification change (see the module doc).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FetchPurpose {
-    /// 差分ツールへ渡す（#1382）。取得後に読み取り専用にする。
+    /// Pass to the diff tool (#1382). Made read-only after the fetch.
     Diff,
-    /// 外部エディターで編集する（#1458）。読み取り専用にせず、内容の SHA-256 を返す。
+    /// Edit in an external editor (#1458). Not made read-only, and the SHA-256 of the content is
+    /// returned.
     Edit,
-    /// 関連付けのアプリで開く（#2880）。取得後に読み取り専用にする（差分用と同じ）。
+    /// Open with the associated application (#2880). Made read-only after the fetch (the same as
+    /// for a diff).
     Open,
 }
 
@@ -81,7 +92,8 @@ pub struct DiffFetchJob {
 }
 
 impl DiffFetchJob {
-    /// 1 件を取得する。途中で失敗・キャンセルしたら書きかけを消して `Err`。
+    /// Fetches one item. If it fails or is canceled midway, deletes the half-written file and
+    /// returns `Err`.
     fn fetch_one(
         target: &DiffFetchTarget,
         ctx: &JobContext,
@@ -96,16 +108,18 @@ impl DiffFetchJob {
         match result {
             Ok((written, digest)) => match purpose {
                 FetchPurpose::Diff | FetchPurpose::Open => {
-                    // 読み取り専用にする。一時ファイルを差分ツールで編集して保存しても元へは戻らない
-                    // ので、保存の時点でツールに止めさせる（WinMerge は上書きするかを尋ねる。属性を
-                    // 画面に出すかはツール次第で、WinMerge は出さない）。
+                    // Make it read-only. Editing and saving the temporary file in the diff tool does
+                    // not carry back to the original, so make the tool stop it at the moment of
+                    // saving (WinMerge asks whether to overwrite; whether the attribute is shown on
+                    // screen depends on the tool, and WinMerge does not show it).
                     let mut permissions = std::fs::metadata(&target.dest)?.permissions();
                     permissions.set_readonly(true);
                     std::fs::set_permissions(&target.dest, permissions)?;
                     Ok(written)
                 }
                 FetchPurpose::Edit => {
-                    // 編集用は書き込み可能なまま渡す。内容の指紋は、取得が済んだこの時点で確定する。
+                    // For editing, hand it over still writable. The fingerprint of the content is
+                    // settled at this point, when the fetch is done.
                     if let (Some(slot), Some(digest)) = (&target.digest, digest) {
                         let _ = slot.set(digest);
                     }
@@ -126,9 +140,10 @@ impl DiffFetchJob {
         done_bytes: u64,
         purpose: FetchPurpose,
     ) -> Result<(u64, Option<[u8; 32]>), AppError> {
-        // 利用者が明示的に始めた取り出しなので、暗号化書庫の鍵を尋ねてよい（コピーと同じ扱い、
-        // #2187）。`open_read` は預かり所に鍵が無ければ黙って失敗する入口で、使うと暗号化
-        // エントリの比較がパスワードを一度も尋ねずにエラーで終わる。
+        // The user started this extraction explicitly, so it may ask for the key of an encrypted
+        // archive (treated the same as a copy, #2187). `open_read` is an entry point that fails
+        // silently when the store holds no key, and using it makes the comparison of an encrypted
+        // entry end with an error without ever asking for the password.
         let password = ctx.archive_password.map(|store| {
             crate::application::archive_password::JobArchivePassword::new(store, ctx.ui)
         });
@@ -139,7 +154,7 @@ impl DiffFetchJob {
         let mut writer = std::io::BufWriter::new(std::fs::File::create(&target.dest)?);
         let mut buffer = vec![0u8; CHUNK];
         let mut written = 0u64;
-        // 編集用だけ、書き出す内容の SHA-256 を一緒に計算する。
+        // Only for editing, compute the SHA-256 of the written content together.
         let mut hasher = (purpose == FetchPurpose::Edit).then(Sha256::new);
         loop {
             if ctx.cancellation_token.load(Ordering::Relaxed) {
@@ -170,14 +185,14 @@ impl FileJob for DiffFetchJob {
         }
     }
 
-    /// 読み取りと一時ファイルへの書き出しだけで、他のファイル操作をブロックすべきでない。
+    /// It only reads and writes to a temporary file, so it should not block other file operations.
     fn lane(&self) -> JobLane {
         JobLane::Concurrent
     }
 
     fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
-        // 開く用は呼び出し側がサイズを持たないことがあるので、取得元に 1 回だけ尋ねる
-        // （失敗したら一覧のサイズのまま。取得自体は止めない）。
+        // For opening, the caller may not hold the size, so ask the fetch source just once (if it
+        // fails, the size from the list stays; the fetch itself is not stopped).
         let total_bytes: u64 = self
             .targets
             .iter()
@@ -199,7 +214,8 @@ impl FileJob for DiffFetchJob {
                     total_items,
                     processed_items,
                     total_bytes,
-                    // 一覧のサイズは古いことがあり、読めた量が上回ると割合が 100% を超える。
+                    // The size from the list can be stale, and if the amount read exceeds it the
+                    // ratio goes over 100%.
                     processed_bytes: bytes.min(total_bytes),
                     current_item_name: name.to_string(),
                     byte_scope: ByteProgressScope::Job,
@@ -210,11 +226,11 @@ impl FileJob for DiffFetchJob {
                 Self::fetch_one(target, ctx, &report, done_bytes, self.purpose).map_err(|e| {
                     if !matches!(e, AppError::OperationCancelled) {
                         log::warn!(
-                            "{}用の取得に失敗: {}: {e}",
+                            "Failed to fetch for {}: {}: {e}",
                             match self.purpose {
-                                FetchPurpose::Diff => "差分ツール",
-                                FetchPurpose::Edit => "編集",
-                                FetchPurpose::Open => "開く",
+                                FetchPurpose::Diff => "diff tool",
+                                FetchPurpose::Edit => "editing",
+                                FetchPurpose::Open => "opening",
                             },
                             target.path.display()
                         );
