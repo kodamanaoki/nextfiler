@@ -1,7 +1,7 @@
 use crate::domain::virtual_path::VirtualPath;
 
-/// ナビゲーションの前後移動スタックを管理する。
-/// 入力履歴や永続化は `HistoryManager` が担当し、ここでは扱わない。
+/// Manages the back/forward stack of navigation.
+/// Input history and persistence are the job of `HistoryManager` and are not handled here.
 pub struct NavigationHistory {
     stack: Vec<VirtualPath>,
     index: usize,
@@ -19,7 +19,7 @@ impl NavigationHistory {
         &self.stack[self.index]
     }
 
-    /// パスをスタックに積む。現在位置より先の履歴は削除される。
+    /// Pushes a path onto the stack. History beyond the current position is deleted.
     pub fn push(&mut self, path: VirtualPath) {
         if self.index < self.stack.len() - 1 {
             self.stack.truncate(self.index + 1);
@@ -28,15 +28,17 @@ impl NavigationHistory {
         self.index = self.stack.len() - 1;
     }
 
-    /// 現在位置の項目を `path` で置き換える。スタック長も位置も変えない（#2013）。
+    /// Replaces the item at the current position with `path`. Changes neither the stack length nor
+    /// the position (#2013).
     ///
-    /// 新規タブの初回列挙（`NavKind::Settle`）が使う。`new` で仮置きした 1 件を、列挙で確定した
-    /// 正規化済みのパスへ差し替えるためのもので、`push` と違って「戻れる場所」は増えない。
+    /// Used by the first enumeration of a new tab (`NavKind::Settle`). It swaps the one entry
+    /// placed provisionally by `new` for the normalized path settled by the enumeration, and unlike
+    /// `push` it does not add a "place to go back to".
     pub fn replace_current(&mut self, path: VirtualPath) {
         self.stack[self.index] = path;
     }
 
-    /// 一つ前に戻り、新しい現在パスを返す。戻れない場合は `None`。
+    /// Goes back one step and returns the new current path. Returns `None` if it cannot go back.
     pub fn back(&mut self) -> Option<&VirtualPath> {
         if self.index > 0 {
             self.index -= 1;
@@ -46,7 +48,8 @@ impl NavigationHistory {
         }
     }
 
-    /// 一つ先に進み、新しい現在パスを返す。進めない場合は `None`。
+    /// Goes forward one step and returns the new current path. Returns `None` if it cannot go
+    /// forward.
     pub fn forward(&mut self) -> Option<&VirtualPath> {
         if self.index < self.stack.len() - 1 {
             self.index += 1;
@@ -56,8 +59,8 @@ impl NavigationHistory {
         }
     }
 
-    /// 一つ前のパスを返すが index は変更しない（非同期ナビゲーションの先読み用）。
-    /// 列挙が成功してから `commit_back` で index を確定する。
+    /// Returns the previous path but does not change the index (for look-ahead in asynchronous
+    /// navigation). The index is committed with `commit_back` after the enumeration succeeds.
     pub fn peek_back(&self) -> Option<&VirtualPath> {
         if self.index > 0 {
             Some(&self.stack[self.index - 1])
@@ -66,8 +69,8 @@ impl NavigationHistory {
         }
     }
 
-    /// 一つ先のパスを返すが index は変更しない（非同期ナビゲーションの先読み用）。
-    /// 列挙が成功してから `commit_forward` で index を確定する。
+    /// Returns the next path but does not change the index (for look-ahead in asynchronous
+    /// navigation). The index is committed with `commit_forward` after the enumeration succeeds.
     pub fn peek_forward(&self) -> Option<&VirtualPath> {
         if self.index < self.stack.len() - 1 {
             Some(&self.stack[self.index + 1])
@@ -76,29 +79,30 @@ impl NavigationHistory {
         }
     }
 
-    /// 任意位置のパスを返すが index は変更しない（非同期ナビゲーションの先読み用）。
-    /// 列挙が成功してから `commit_jump` で index を確定する。
+    /// Returns the path at an arbitrary position but does not change the index (for look-ahead in
+    /// asynchronous navigation). The index is committed with `commit_jump` after the enumeration
+    /// succeeds.
     pub fn peek_at(&self, index: usize) -> Option<&VirtualPath> {
         self.stack.get(index)
     }
 
-    /// `peek_back` で先読みした移動を確定する（index を一つ戻す）。
+    /// Commits the move looked ahead with `peek_back` (moves the index back by one).
     pub fn commit_back(&mut self) {
         if self.index > 0 {
             self.index -= 1;
         }
     }
 
-    /// `peek_forward` で先読みした移動を確定する（index を一つ進める）。
+    /// Commits the move looked ahead with `peek_forward` (moves the index forward by one).
     pub fn commit_forward(&mut self) {
         if self.index < self.stack.len() - 1 {
             self.index += 1;
         }
     }
 
-    /// `peek_at` で先読みした移動を確定する（index をその位置へ移す）。
-    /// 範囲外なら何もしない——先読みから確定までの間に `push` で `stack` が
-    /// truncate されている可能性があるため（`commit_back` の `if self.index > 0` と同じ防御）。
+    /// Commits the move looked ahead with `peek_at` (moves the index to that position). Does
+    /// nothing when out of range——because `stack` may have been truncated by a `push` between the
+    /// look-ahead and the commit (the same defense as `if self.index > 0` in `commit_back`).
     pub fn commit_jump(&mut self, index: usize) {
         if index < self.stack.len() {
             self.index = index;
@@ -113,14 +117,15 @@ impl NavigationHistory {
         self.index < self.stack.len() - 1
     }
 
-    /// スタック全体とインデックスを返す（永続化用）。
+    /// Returns the whole stack and the index (for persistence).
     pub fn as_slice_with_index(&self) -> (&[VirtualPath], usize) {
         (&self.stack, self.index)
     }
 
-    /// 各エントリーに `f` を当て、`Some` を返したものだけ置き換える（#2886）。1 件でも置き換えたら
-    /// `true`。スタック長も位置も変えない——場所の表記（接続のユーザー）を直すだけで、
-    /// 「戻れる場所」の数や並びは動かさない。
+    /// Applies `f` to each entry and replaces only those for which it returns `Some` (#2886).
+    /// Returns `true` if even one was replaced. Changes neither the stack length nor the
+    /// position——it only fixes the notation of a place (the connection's user), and does not move
+    /// the number or order of the "places to go back to".
     pub fn rewrite_entries(
         &mut self,
         mut f: impl FnMut(&VirtualPath) -> Option<VirtualPath>,
@@ -135,7 +140,7 @@ impl NavigationHistory {
         changed
     }
 
-    /// 保存済み履歴を復元する。不正な引数の場合は何もせず `false` を返す。
+    /// Restores saved history. On invalid arguments it does nothing and returns `false`.
     pub fn restore(&mut self, stack: Vec<VirtualPath>, index: usize) -> bool {
         if !stack.is_empty() && index < stack.len() {
             self.stack = stack;
@@ -187,8 +192,9 @@ mod tests {
         assert_eq!(index, 2);
     }
 
-    /// `replace_current` は現在の項目を差し替えるだけで、戻れる場所を増やさない（#2013）。
-    /// `push` にすり替わると `[a, b]` / index 1 になって「戻る」が立つ。
+    /// `replace_current` only swaps the current item and does not add a place to go back to
+    /// (#2013). If it were swapped for `push`, it would become `[a, b]` / index 1 and "Back" would
+    /// become enabled.
     #[test]
     fn replace_current_keeps_the_stack_length_and_position() {
         let mut history = NavigationHistory::new(vp("a"));
@@ -198,7 +204,7 @@ mod tests {
         assert_eq!(history.current(), &vp("b"));
         assert!(
             !history.can_back(),
-            "置き換えで戻れる場所が増えてはいけない"
+            "a replacement must not add a place to go back to"
         );
         assert!(!history.can_forward());
         let (stack, index) = history.as_slice_with_index();
@@ -250,7 +256,7 @@ mod tests {
         history.push(vp("b"));
         history.push(vp("c"));
 
-        // 途中(a)まで戻ってから新規 push すると b/c は破棄される。
+        // Going back to the middle (a) and then pushing anew discards b/c.
         history.back();
         history.back();
         assert_eq!(history.current(), &vp("a"));
@@ -272,7 +278,7 @@ mod tests {
 
         assert_eq!(history.peek_back(), Some(&vp("b")));
         assert_eq!(history.peek_forward(), None);
-        // peek は index を変えない。
+        // peek does not change the index.
         assert_eq!(history.current(), &vp("c"));
 
         history.back();
@@ -288,12 +294,12 @@ mod tests {
         history.push(vp("b"));
         history.push(vp("c"));
 
-        // peek_back で先読みした b への移動を確定する。
+        // Commit the move to b that was looked ahead with peek_back.
         assert_eq!(history.peek_back(), Some(&vp("b")));
         history.commit_back();
         assert_eq!(history.current(), &vp("b"));
 
-        // peek_forward で先読みした c への移動を確定する。
+        // Commit the move to c that was looked ahead with peek_forward.
         assert_eq!(history.peek_forward(), Some(&vp("c")));
         history.commit_forward();
         assert_eq!(history.current(), &vp("c"));
@@ -304,13 +310,13 @@ mod tests {
         let mut history = NavigationHistory::new(vp("a"));
         history.push(vp("b"));
 
-        // 末尾で commit_forward しても動かない。
+        // commit_forward at the end does not move.
         history.commit_forward();
         assert_eq!(history.current(), &vp("b"));
 
         history.commit_back();
         assert_eq!(history.current(), &vp("a"));
-        // 先頭で commit_back しても動かない。
+        // commit_back at the start does not move.
         history.commit_back();
         assert_eq!(history.current(), &vp("a"));
     }
@@ -323,7 +329,7 @@ mod tests {
 
         assert_eq!(history.peek_at(0), Some(&vp("a")));
         assert_eq!(history.peek_at(3), None);
-        // peek_at は index を変えない。
+        // peek_at does not change the index.
         assert_eq!(history.current(), &vp("c"));
         let (_, index) = history.as_slice_with_index();
         assert_eq!(index, 2);
@@ -341,7 +347,7 @@ mod tests {
         assert_eq!(index, 0);
         assert!(history.can_forward());
 
-        // 範囲外は無視され、index は動かない。
+        // Out of range is ignored, and the index does not move.
         history.commit_jump(5);
         let (_, index) = history.as_slice_with_index();
         assert_eq!(index, 0);
@@ -369,7 +375,7 @@ mod tests {
         let restored = history.restore(vec![], 0);
 
         assert!(!restored);
-        // 状態は不変。
+        // The state is unchanged.
         assert_eq!(history.current(), &vp("a"));
         let (stack, index) = history.as_slice_with_index();
         assert_eq!(stack, &[vp("a")]);
@@ -383,7 +389,7 @@ mod tests {
         let restored = history.restore(vec![vp("x"), vp("y")], 2);
 
         assert!(!restored);
-        // 状態は不変。
+        // The state is unchanged.
         assert_eq!(history.current(), &vp("a"));
         let (stack, index) = history.as_slice_with_index();
         assert_eq!(stack, &[vp("a")]);
@@ -406,7 +412,7 @@ mod tests {
 
         assert!(
             !history.rewrite_entries(|_| None),
-            "何も置換しなければ false"
+            "false if nothing is replaced"
         );
         let (stack, index) = history.as_slice_with_index();
         assert_eq!(stack, &[vp("a"), vp("B"), vp("c")]);

@@ -1,35 +1,40 @@
-//! 接続型 FS の保存済み接続を横断して束ねるユースケース（#1329）。
+//! A use case that bundles the saved connections of the connection file systems across protocols
+//! (#1329).
 //!
-//! SFTP / FTP / WebDAV / S3 の各ホルダーを [`ConnectionRegistry`] として受け取り、接続管理
-//! ダイアログが扱う「1 本の行の並び」へ均す。プロトコルごとの差（識別子に何を含めるか、
-//! TOFU 記録を持つか、実セッションを持つか）はレジストリ側に閉じているため、本サービスは
-//! 並びの決定と操作の委譲だけを行う。
+//! It receives the holders of SFTP / FTP / WebDAV / S3 as [`ConnectionRegistry`] and flattens them
+//! into the "single sequence of rows" that the connection management dialog handles. The
+//! differences between protocols (what the identifier includes, whether TOFU records are kept,
+//! whether real sessions are held) are closed inside the registry side, so this service only does
+//! the decision of the order and the delegation of operations.
 //!
-//! infrastructure 層には依存しない（domain の trait 越しにだけ触る）。
+//! It does not depend on the infrastructure layer (it touches it only through domain traits).
 
 use crate::domain::connection_profile::ConnectionProfile;
 use crate::domain::connection_registry::ConnectionRegistry;
 use crate::domain::error::AppError;
 use crate::domain::virtual_path::find_remote_scheme;
 
-/// 接続管理ダイアログの 1 行。
+/// One row of the connection management dialog.
 #[derive(Debug, Clone)]
 pub struct ConnectionRow {
-    /// 保存済みの接続プロファイル。
+    /// The saved connection profile.
     pub profile: ConnectionProfile,
-    /// アプリがこのエンドポイントの FS を保持しているか（＝切断の対象になるか）。
+    /// Whether the app holds the FS of this endpoint (= whether it is a target of disconnection).
     ///
-    /// **ソケットが今この瞬間張られているかではない**（[`ConnectionRegistry::is_mounted`]）。
+    /// **This is not whether a socket is open at this very moment**
+    /// ([`ConnectionRegistry::is_mounted`]).
     pub mounted: bool,
-    /// この行を担当するレジストリの位置（[`ConnectionManagerService::new`] に渡した順）。
+    /// The position of the registry responsible for this row (the order passed to
+    /// [`ConnectionManagerService::new`]).
     registry_index: usize,
 }
 
-/// URL スキームから一覧のプロトコル列に出す表示名を返す。
+/// Returns the display name shown in the protocol column of the list, from the URL scheme.
 ///
-/// 表示名は**アドレスバーへ入力するスキームそのもの**にする（`davs` を「WebDAV」とだけ書くと
-/// `webdav://` との区別が付かず、編集でどちらを開くか判断できなくなる）。固有名詞なので翻訳
-/// しない。未知のスキームは大文字化して返す。
+/// The display name is **the very scheme typed into the address bar** (writing `davs` as just
+/// "WebDAV" would make it indistinguishable from `webdav://`, and one could no longer tell which
+/// one editing opens). It is a proper noun, so it is not translated. An unknown scheme is returned
+/// uppercased.
 pub fn protocol_label(scheme: &str) -> String {
     match find_remote_scheme(scheme) {
         Some(s) => s.label.to_string(),
@@ -37,10 +42,12 @@ pub fn protocol_label(scheme: &str) -> String {
     }
 }
 
-/// 一覧の接続先列に出す表示文字列（`user@host:port`。ユーザー名が無ければ `host:port`）。
+/// The display string shown in the destination column of the list (`user@host:port`; `host:port` if
+/// there is no user name).
 ///
-/// S3 の `username` はアクセスキー ID で、同一エンドポイントの別アカウントを見分ける唯一の
-/// 手がかりなのでここに出す。ポートは常に出す（`sftp://host:22` と `:2222` は別の接続先）。
+/// The S3 `username` is the access key ID and the only clue for telling apart different accounts on
+/// the same endpoint, so it is shown here. The port is always shown (`sftp://host:22` and `:2222`
+/// are different destinations).
 pub fn endpoint_label(profile: &ConnectionProfile) -> String {
     let host_port = match profile.port {
         Some(port) => format!("{}:{}", profile.host, port),
@@ -52,22 +59,23 @@ pub fn endpoint_label(profile: &ConnectionProfile) -> String {
     }
 }
 
-/// 保存済み接続の一覧・切断・削除を束ねるユースケース。
+/// A use case that bundles listing, disconnecting, and deleting saved connections.
 pub struct ConnectionManagerService<'a> {
     registries: Vec<&'a dyn ConnectionRegistry>,
 }
 
 impl<'a> ConnectionManagerService<'a> {
-    /// レジストリを並べて構築する。行の `registry_index` はこの並びを指す。
+    /// Builds it from registries in order. The `registry_index` of a row points into this order.
     pub fn new(registries: Vec<&'a dyn ConnectionRegistry>) -> Self {
         Self { registries }
     }
 
-    /// 全レジストリの保存済み接続を 1 本の並びにして返す。
+    /// Returns the saved connections of all registries as a single sequence.
     ///
-    /// 並びは (プロトコル表示名, ホスト, ポート, ユーザー名) の昇順で安定させる。レジストリを
-    /// 追加した順や JSON の保存順に引きずられると、同じ一覧を開き直すたびに行が入れ替わり、
-    /// 選択していた行が別の接続へすり替わる。
+    /// The order is kept stable by ascending (protocol display name, host, port, user name). If it
+    /// followed the order the registries were added in or the JSON save order, the rows would be
+    /// swapped each time the same list is reopened, and the row that was selected would be replaced
+    /// by a different connection.
     pub fn rows(&self) -> Vec<ConnectionRow> {
         let mut rows: Vec<ConnectionRow> = self
             .registries
@@ -94,14 +102,15 @@ impl<'a> ConnectionManagerService<'a> {
         rows
     }
 
-    /// セッションを閉じ、生成済み FS をキャッシュから外す。保存済みの設定は消さない。
+    /// Closes the session and removes the created FS from the cache. Saved settings are not
+    /// deleted.
     pub fn disconnect(&self, row: &ConnectionRow) {
         if let Some(registry) = self.registries.get(row.registry_index) {
             registry.disconnect(&row.profile);
         }
     }
 
-    /// 切断したうえで、保存済みプロファイル・資格情報・TOFU 記録を削除する。
+    /// After disconnecting, deletes the saved profile, credentials, and TOFU record.
     pub fn forget(&self, row: &ConnectionRow) -> Result<(), AppError> {
         match self.registries.get(row.registry_index) {
             Some(registry) => registry.forget(&row.profile),
@@ -109,12 +118,12 @@ impl<'a> ConnectionManagerService<'a> {
         }
     }
 
-    /// 編集で接続先そのものが変わったとき、置き換え前のエントリを後始末する。
+    /// When an edit changes the destination itself, cleans up the entry before replacement.
     ///
-    /// 接続の identity（scheme / host / port / path）が変わると
-    /// [`ConnectionProfile::credential_key`] も変わるため、保存し直しただけでは**古い
-    /// プロファイルと古い DPAPI ファイルが孤児として残る**。identity が変わっていなければ
-    /// 保存時の upsert が上書き済みなので何もしない。
+    /// When the identity of the connection (scheme / host / port / path) changes,
+    /// [`ConnectionProfile::credential_key`] changes too, so just saving again leaves **the old
+    /// profile and the old DPAPI file behind as orphans**. If the identity has not changed,
+    /// the upsert at save time has already overwritten it, so nothing is done.
     pub fn forget_replaced(
         &self,
         previous: &ConnectionRow,
@@ -132,10 +141,10 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
 
-    /// 呼ばれた操作を記録するだけのレジストリ。
+    /// A registry that only records the operations called on it.
     ///
-    /// [`ConnectionRegistry`] は `Send + Sync` なので内部可変性は `Mutex` で持つ
-    /// （`RefCell` は `Sync` でない）。
+    /// [`ConnectionRegistry`] is `Send + Sync`, so interior mutability is held with a `Mutex`
+    /// (`RefCell` is not `Sync`).
     #[derive(Default)]
     struct MockRegistry {
         profiles: Mutex<Vec<ConnectionProfile>>,
@@ -215,7 +224,8 @@ mod tests {
 
     #[test]
     fn test_protocol_label_keeps_the_scheme_distinguishable() {
-        // `webdav` と `davs`、`s3` と `s3http` は別エンドポイント。表示でも区別が付くこと。
+        // `webdav` and `davs`, and `s3` and `s3http`, are different endpoints. They must be
+        // distinguishable in the display too.
         assert_eq!(protocol_label("webdav"), "WebDAV");
         assert_eq!(protocol_label("davs"), "DAVS");
         assert_ne!(protocol_label("webdav"), protocol_label("davs"));
@@ -228,7 +238,7 @@ mod tests {
         assert_eq!(protocol_label("mega"), "MEGA");
         assert_eq!(protocol_label("sftp"), "SFTP");
         assert_eq!(protocol_label("ftps"), "FTPS");
-        // 大小は問わない。未知のスキームも消えずに出る。
+        // Case does not matter. An unknown scheme also appears without disappearing.
         assert_eq!(protocol_label("SFTP"), "SFTP");
         assert_eq!(protocol_label("wpd"), "WPD");
     }
@@ -243,8 +253,8 @@ mod tests {
             endpoint_label(&profile("webdav", "host.example", 80, None)),
             "host.example:80"
         );
-        // 空ユーザー名は `@` を出さない（登録経路は空を `None` にするが、手で編集した
-        // 保存ファイルなどから `Some("")` が来ても `@host` と書かない）。
+        // An empty user name does not produce `@` (the registration route turns empty into `None`,
+        // but even if `Some("")` comes from a hand-edited save file, `@host` is not written).
         assert_eq!(
             endpoint_label(&profile("ftp", "host.example", 21, Some(""))),
             "host.example:21"
@@ -253,7 +263,8 @@ mod tests {
 
     #[test]
     fn test_rows_merge_registries_in_a_stable_order() {
-        // 登録順・JSON の保存順に関係なく、同じ並びで返ること（行選択がすり替わらない）。
+        // Returned in the same order regardless of registration order or JSON save order (row
+        // selection is not swapped).
         let sftp = MockRegistry::with(vec![
             profile("sftp", "z.example", 22, Some("u")),
             profile("sftp", "a.example", 22, Some("u")),
@@ -295,8 +306,8 @@ mod tests {
         let service = ConnectionManagerService::new(vec![&sftp]);
         let rows = service.rows();
         assert_eq!(rows.len(), 2);
-        assert!(rows[0].mounted, "a.example は接続中");
-        assert!(!rows[1].mounted, "b.example は未接続");
+        assert!(rows[0].mounted, "a.example is connected");
+        assert!(!rows[1].mounted, "b.example is not connected");
     }
 
     #[test]
@@ -312,9 +323,9 @@ mod tests {
         assert_eq!(MockRegistry::recorded(&sftp.disconnected), vec![key]);
         assert!(
             MockRegistry::recorded(&sftp.forgotten).is_empty(),
-            "切断は削除を伴わない"
+            "disconnecting does not involve deletion"
         );
-        assert_eq!(service.rows().len(), 1, "保存済み接続は残る");
+        assert_eq!(service.rows().len(), 1, "the saved connection remains");
         assert!(!service.rows()[0].mounted);
     }
 
@@ -336,12 +347,12 @@ mod tests {
 
     #[test]
     fn test_operations_are_routed_to_the_owning_registry() {
-        // 行が別レジストリの接続を巻き込んで消さないこと。
+        // A row must not delete the connection of a different registry along with it.
         let sftp = MockRegistry::with(vec![profile("sftp", "host", 22, Some("u"))]);
         let ftp = MockRegistry::with(vec![profile("ftp", "host", 21, Some("u"))]);
         let service = ConnectionManagerService::new(vec![&sftp, &ftp]);
 
-        // 並びは FTP → SFTP。FTP の行を消す。
+        // The order is FTP -> SFTP. Delete the FTP row.
         let rows = service.rows();
         assert_eq!(rows[0].profile.scheme, "ftp");
         service.forget(&rows[0]).unwrap();
@@ -349,7 +360,7 @@ mod tests {
         assert_eq!(MockRegistry::recorded(&ftp.forgotten).len(), 1);
         assert!(
             MockRegistry::recorded(&sftp.forgotten).is_empty(),
-            "SFTP 側は無傷"
+            "the SFTP side is untouched"
         );
         assert_eq!(sftp.list().len(), 1);
     }
@@ -369,16 +380,17 @@ mod tests {
         let service = ConnectionManagerService::new(vec![&sftp]);
         let row = service.rows().remove(0);
 
-        // 同じ接続先へ保存し直した（ユーザー名だけ変えた）→ upsert 済みなので何もしない。
+        // Saved again to the same destination (only the user name changed) -> already upserted, so
+        // nothing is done.
         service
             .forget_replaced(&row, &profile("sftp", "old.example", 22, Some("other")))
             .unwrap();
         assert!(
             MockRegistry::recorded(&sftp.forgotten).is_empty(),
-            "identity が同じなら古いエントリを消してはいけない（消すと保存したばかりの接続が消える）"
+            "if the identity is the same, the old entry must not be deleted (deleting it would delete the connection just saved)"
         );
 
-        // ホストを変えた → 古いプロファイルと DPAPI ファイルが孤児になるので消す。
+        // The host changed -> the old profile and DPAPI file would become orphans, so delete them.
         service
             .forget_replaced(&row, &profile("sftp", "new.example", 22, Some("u")))
             .unwrap();
@@ -390,7 +402,8 @@ mod tests {
 
     #[test]
     fn test_forget_replaced_detects_a_port_only_change() {
-        // ポートも identity。ホストが同じでも別エンドポイントなので後始末が要る。
+        // The port is also part of the identity. Even with the same host it is a different
+        // endpoint, so cleanup is needed.
         let sftp = MockRegistry::with(vec![profile("sftp", "host", 22, Some("u"))]);
         let service = ConnectionManagerService::new(vec![&sftp]);
         let row = service.rows().remove(0);

@@ -1,137 +1,149 @@
-//! リモートファイルの編集セッションの判定（#1458）。
+//! Judgment of a remote file's edit session (#1458).
 //!
-//! リモートのファイルを一時フォルダーへ取得し、外部エディターで編集し、保存のたびに
-//! 上書きアップロードするかを利用者へ尋ねる——その流れの「次に何をするか」だけを決める。
-//! **I/O・Win32・時刻取得は一切しない**（経過時間は引数で受ける）。ハッシュの計算、監視、
-//! ダイアログ、アップロードは呼び出し側（UI 層・インフラ層）の仕事で、ここは各通知を
-//! 受けて判定を返す純粋な状態機械なので、窓もスレッドも無しにテストできる。
+//! A remote file is fetched into a temporary folder, edited in an external editor, and on every
+//! save the user is asked whether to upload it over the original — this module decides only "what
+//! to do next" in that flow. **It does no I/O, no Win32, and no time acquisition** (the elapsed
+//! time comes in as an argument). Hash computation, watching, dialogs, and uploads are the caller's
+//! job (UI layer / infrastructure layer); this is a pure state machine that receives each
+//! notification and returns a decision, so it can be tested without a window or a thread.
 //!
-//! # 規則とその理由
+//! # Rules and their reasons
 //!
-//! - **無変更の保存は尋ねない。** エディターは内容が同じでも保存（更新時刻の変更）を
-//!   する。リモートと一致している内容（`synced`）への保存で毎回尋ねると、ただ保存した
-//!   だけで確認が出てしまう。基準は取得時の内容、アップロード成功後はその内容。
-//! - **断った内容では二度尋ねない。** 断った内容は `declined` に覚え、同じ内容の再保存では
-//!   尋ねない。内容が変われば尋ねる。
-//! - **書き戻しに失敗した内容は、自動では尋ね直さず、利用者が保存し直したら尋ね直す。**
-//!   失敗した内容は `failed` に覚え、完了直後の追い直しや終了時の確認では尋ねない（失敗の
-//!   原因——権限・切断——が残ったまま確認が出続けるのを避ける）。ただし利用者が明示的に
-//!   保存したら、内容が同じでも尋ねる。断った内容と扱いを分けるのは、失敗は利用者の意思
-//!   ではないから——同じ内容で二度と尋ねないと、一時的な切断のあと書き戻す手段が
-//!   「内容を変える」しか無くなる。
-//! - **確認中・アップロード中の保存は後回し。** 保存は `latest` に記録するだけで
-//!   `Ignore` を返し、確認の回答／アップロード完了の時点で `latest` を見て追い直す。
-//!   二重にダイアログを出さず、しかも最後の保存を取りこぼさない。
-//! - **終了通知のハッシュで最後の保存を拾う。** 保存の通知（監視スレッド）と終了の通知
-//!   （待機スレッド）は別スレッドから投函されるので、到着順が逆転しうる。終了時点の
-//!   内容のハッシュを添えてもらい、保存と同じ規則で処理することで、保存通知が
-//!   終了通知より後に着いても最後の保存を失わない。
-//! - **引き渡しは「短時間」かつ「無変更」で見分ける。** 単一インスタンス型のエディター
-//!   は、起動したプロセスが既存ウィンドウへ引き渡してすぐ終わるので、プロセス終了を
-//!   編集の終わりとみなすとセッションが閉じて以後の保存を拾えない。ただし「短時間で
-//!   終わった」だけでは、ファイルへ追記して即終了するスクリプト型のエディターまで
-//!   引き渡しと誤認してしまう。そこで内容が変わっていない（`synced` と同じ）ことも
-//!   条件にする。引き渡しなら終了とせず監視を続ける。
-//! - **一時コピーにしか無い編集は消さない。** 終了時に未反映の内容が残っているなら
-//!   一時ファイルを残す（`KeepTemp`）。消してよいのはリモートと一致しているときだけ。
-//!   判断に使う「最後の内容」は、締める直前に呼び出し側が実ファイルを読み直して
-//!   [`RemoteEditSession::observe`] で渡す——保存の通知はまとめ待ちの分だけ遅れるので、
-//!   通知で観測した内容だけで決めると、保存の直後に窓を閉じたときに編集を消す。
-//! - **書き戻すのは、確認した内容そのものだけ。** 確認に答えるまでの間にも保存は起きうる
-//!   ので、呼び出し側は転送元の写しを作り、その内容が確認した内容（`Upload` が運ぶハッシュ）と
-//!   一致するときだけ送る。一致しなければ送らずに [`RemoteEditSession::on_upload_aborted`] を
-//!   呼ぶ——写しを 2 回読んで一致しても、それが保存途中の内容（切り詰めた直後の空など）で
-//!   ないとは言えないので、**確認した内容との照合**でしか「完成した保存」を保証できない
-//!   （PR#2568 レビュー P2）。取りやめた後は、監視が既に新しい保存を観測していればその内容で
-//!   尋ね直し、まだなら保存の通知を待つ。
+//! - **A save without changes is not asked about.** An editor saves (changes the modification time)
+//!   even when the content is the same. If it asked on every save of content that matches the
+//!   remote (`synced`), a confirmation would appear just because the user saved. The baseline is
+//!   the content at fetch time, and after a successful upload, that content.
+//! - **Declined content is not asked about twice.** Declined content is remembered in `declined`,
+//!   and a re-save of the same content does not ask. If the content changes, it asks.
+//! - **Content whose write-back failed is not re-asked automatically, but is re-asked when the user
+//!   saves again.** Failed content is remembered in `failed`, and it is not asked about in the
+//!   follow-up right after completion or in the confirmation at exit (to avoid a confirmation that
+//!   keeps appearing while the cause of the failure — permissions, a disconnection — remains). But
+//!   when the user explicitly saves, it asks even if the content is the same. Failed content is
+//!   treated differently from declined content because a failure is not the user's intention — if
+//!   it never asked again for the same content, then after a temporary disconnection the only means
+//!   of writing back would be "change the content".
+//! - **A save during confirmation or upload is deferred.** The save is only recorded in `latest`,
+//!   `Ignore` is returned, and when the confirmation is answered / the upload completes, `latest`
+//!   is looked at and asked about again. The dialog is not shown twice, and yet the last save is
+//!   not missed.
+//! - **The hash of the exit notification picks up the last save.** The save notification (watcher
+//!   thread) and the exit notification (wait thread) are posted from different threads, so their
+//!   arrival order can be reversed. The content hash at exit is attached and processed by the same
+//!   rules as a save, so even if the save notification arrives after the exit notification, the
+//!   last save is not lost.
+//! - **A handover is told apart by "short time" and "no change".** A single-instance editor hands
+//!   over from the launched process to the existing window and ends immediately, so if the process
+//!   exit is regarded as the end of editing, the session closes and later saves are not picked up.
+//!   But "ended in a short time" alone would also mistake a script-type editor that appends to the
+//!   file and exits immediately for a handover. So it also requires that the content is unchanged
+//!   (the same as `synced`). For a handover, it does not end and keeps watching.
+//! - **An edit that exists only in the temporary copy is not deleted.** If unreflected content
+//!   remains at exit, the temporary file is kept (`KeepTemp`). It may be deleted only when it
+//!   matches the remote. The "last content" used for the decision is passed by the caller, which
+//!   re-reads the actual file just before closing, via [`RemoteEditSession::observe`] — a save
+//!   notification is delayed by the coalescing wait, so deciding only from the content observed
+//!   through notifications would delete the edit when the window is closed right after a save.
+//! - **Only the very content that was confirmed is written back.** A save can happen while waiting
+//!   for the answer to the confirmation, so the caller makes a copy of the transfer source and
+//!   sends only when its content matches the confirmed content (the hash carried by `Upload`). If
+//!   they do not match, it does not send and calls [`RemoteEditSession::on_upload_aborted`] — even
+//!   if reading the copy twice gives matching results, that does not rule out a save in progress
+//!   (e.g. empty right after truncation), so a "completed save" can be guaranteed only by
+//!   **checking against the confirmed content** (PR#2568 review P2). After an abort, if the watcher
+//!   has already observed a newer save, it asks again with that content; if not yet, it waits for
+//!   the save notification.
 
 use std::time::Duration;
 
-/// ファイル内容の SHA-256。
+/// SHA-256 of the file content.
 pub type ContentHash = [u8; 32];
 
-/// 起動からこの時間内に、内容を変えずに終わったプロセスは「引き渡し」とみなす。
+/// A process that ends within this time of launch without changing the content is regarded as a
+/// "handover".
 ///
-/// **実測で詰めた値ではなく目安**（#1458 の時点）。引き渡しは起動したプロセスが既存の窓を
-/// 見つけてパスを渡すだけなので通常は 1 秒に満たないが、冷えた起動（初回のディスク読み・
-/// 更新確認）で延びる分の余裕を取った。誤判定の向きは非対称で、**短すぎる側が危ない**——
-/// 引き渡しを「終了」と取り違えるとセッションを締めて一時コピーを消し、エディターに開いた
-/// ままのファイルへの以後の保存は書き戻されない。長すぎる側は、無変更ですぐ閉じた普通の
-/// エディターのセッションが窓を閉じるまで残る（監視が 1 本残るだけ）。だから長めに取る。
+/// **A rule-of-thumb value, not one settled by measurement** (as of #1458). A handover is the
+/// launched process finding the existing window and passing the path, so it normally takes under 1
+/// second, but a margin was taken for the extra time of a cold start (first disk read, update
+/// check). The direction of misjudgment is asymmetric, and **the too-short side is dangerous** —
+/// mistaking a handover for an "end" closes the session and deletes the temporary copy, and later
+/// saves to the file still open in the editor are not written back. The too-long side leaves the
+/// session of an ordinary editor that closed immediately without changes until the window is closed
+/// (only one watcher remains). So the value is taken on the long side.
 pub const HANDOFF_WINDOW: Duration = Duration::from_secs(5);
 
-/// 保存通知に対する判定。
+/// Judgment for a save notification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SaveDecision {
-    /// 何もしない（無変更・断った内容・確認中／アップロード中）。
+    /// Do nothing (no change / declined content / during confirmation or upload).
     Ignore,
-    /// この内容をアップロードするか尋ねる。
+    /// Ask whether to upload this content.
     Ask(ContentHash),
 }
 
-/// 確認ダイアログの回答に対する判定。
+/// Judgment for the answer of the confirmation dialog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AnswerDecision {
-    /// この内容をアップロードする。
+    /// Upload this content.
     Upload(ContentHash),
-    /// 確認中に内容が更に変わっていたので、その内容を尋ね直す。
+    /// The content changed further during the confirmation, so ask again about that content.
     Ask(ContentHash),
-    /// 何もしない。
+    /// Do nothing.
     Idle,
-    /// セッションを終える。
+    /// End the session.
     End,
 }
 
-/// アップロード完了に対する判定。
+/// Judgment for upload completion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UploadFollowUp {
     Idle,
-    /// アップロード中に内容が更に変わっていたので尋ねる。
+    /// The content changed further during the upload, so ask.
     Ask(ContentHash),
     End,
 }
 
-/// エディタープロセスの終了に対する判定。
+/// Judgment for the end of the editor process.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExitDecision {
-    /// 引き渡しとみなし、セッションを閉じず監視を続ける。
+    /// Regard it as a handover and keep watching without closing the session.
     KeepWatching,
-    /// 終了時の内容が未反映なので尋ねる（回答後に終了）。
+    /// The content at exit is unreflected, so ask (end after the answer).
     Ask(ContentHash),
-    /// 確認／アップロードの完了を待つ（完了時の判定が `End` を返す）。
+    /// Wait for the confirmation / upload to finish (the judgment at completion returns `End`).
     Wait,
-    /// セッションを終える。
+    /// End the session.
     End,
 }
 
-/// セッション終了時の一時ファイルの扱い。
+/// What to do with the temporary file when the session ends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EndOutcome {
     DeleteTemp,
-    /// 利用者の編集が一時コピーにしか無いので残す。
+    /// The user's edit exists only in the temporary copy, so keep it.
     KeepTemp,
 }
 
-/// 1 つのリモートファイルの編集セッション。
+/// The edit session of one remote file.
 #[derive(Debug)]
 pub struct RemoteEditSession {
-    /// 最後にリモートと一致した内容。
+    /// The content that last matched the remote.
     synced: ContentHash,
-    /// 最後に観測した内容。
+    /// The content observed last.
     latest: ContentHash,
-    /// 断った内容（同じ内容では二度と尋ねない）。
+    /// Declined content (never asked again for the same content).
     declined: Option<ContentHash>,
-    /// 書き戻しに失敗した内容（自動では尋ね直さない。利用者が保存し直せば尋ねる）。
+    /// Content whose write-back failed (not re-asked automatically; asked if the user saves again).
     failed: Option<ContentHash>,
-    /// 確認ダイアログを出している内容。
+    /// The content for which the confirmation dialog is shown.
     asking: Option<ContentHash>,
-    /// アップロード中の内容。
+    /// The content being uploaded.
     uploading: Option<ContentHash>,
     ending: bool,
 }
 
 impl RemoteEditSession {
-    /// `baseline` は取得時の内容のハッシュ（リモートと一致している内容）。
+    /// `baseline` is the hash of the content at fetch time (content that matches the remote).
     pub fn new(baseline: ContentHash) -> Self {
         Self {
             synced: baseline,
@@ -144,7 +156,8 @@ impl RemoteEditSession {
         }
     }
 
-    /// 確認中でもアップロード中でもなく、`latest` が尋ねる価値のある内容なら尋ね始める。
+    /// If neither confirming nor uploading, and `latest` is content worth asking about, start
+    /// asking.
     fn start_ask_if_needed(&mut self) -> Option<ContentHash> {
         if self.busy() {
             return None;
@@ -161,10 +174,11 @@ impl RemoteEditSession {
         self.asking.is_some() || self.uploading.is_some()
     }
 
-    /// 保存を観測した（`hash` は保存後の内容）。
+    /// A save was observed (`hash` is the content after the save).
     pub fn on_saved(&mut self, hash: ContentHash) -> SaveDecision {
         self.latest = hash;
-        // 明示的な保存は、失敗した内容の書き戻しをやり直す意思表示として扱う。
+        // An explicit save is treated as the user's intention to redo the write-back of failed
+        // content.
         self.failed = None;
         match self.start_ask_if_needed() {
             Some(h) => SaveDecision::Ask(h),
@@ -172,7 +186,7 @@ impl RemoteEditSession {
         }
     }
 
-    /// 確認ダイアログに答えた。
+    /// The confirmation dialog was answered.
     pub fn on_answer(&mut self, upload: bool) -> AnswerDecision {
         let Some(asked) = self.asking.take() else {
             return AnswerDecision::Idle;
@@ -191,7 +205,7 @@ impl RemoteEditSession {
         }
     }
 
-    /// アップロードが終わった（`ok` は成否）。
+    /// The upload finished (`ok` is success or failure).
     pub fn on_upload_done(&mut self, ok: bool) -> UploadFollowUp {
         if let Some(h) = self.uploading.take() {
             if ok {
@@ -209,7 +223,7 @@ impl RemoteEditSession {
         }
     }
 
-    /// エディタープロセスが終わった。`elapsed` は起動からの経過、`hash` は終了時点の内容。
+    /// The editor process ended. `elapsed` is the time since launch, `hash` is the content at exit.
     pub fn on_process_exit(&mut self, elapsed: Duration, hash: ContentHash) -> ExitDecision {
         if elapsed < HANDOFF_WINDOW && hash == self.synced && !self.busy() {
             self.latest = hash;
@@ -226,7 +240,7 @@ impl RemoteEditSession {
         }
     }
 
-    /// 終了時に一時ファイルを消してよいか。
+    /// Whether the temporary file may be deleted at exit.
     pub fn end_outcome(&self) -> EndOutcome {
         if self.latest == self.synced && !self.busy() {
             EndOutcome::DeleteTemp
@@ -235,13 +249,15 @@ impl RemoteEditSession {
         }
     }
 
-    /// 書き戻しを始める前に取りやめた（転送元の写しが、確認した内容と一致しなかった——確認の
-    /// 後に保存が始まっていた）。失敗とは扱わない（同じ内容でも次の保存で尋ねる）。
+    /// Aborted before starting the write-back (the copy of the transfer source did not match the
+    /// confirmed content — a save had started after the confirmation). It is not treated as a
+    /// failure (the same content is asked about at the next save).
     ///
-    /// 監視が確認の後に**別の内容の保存を観測していれば**（`latest` が確認した内容と違う）、
-    /// それはまとめ待ちを経た完成した保存なので、その内容で尋ね直す。観測していなければ、
-    /// 写しが読んだのは保存の途中なので尋ねず、その保存が終わって届く通知を待つ——ここで
-    /// ファイルを読んで尋ねると、保存途中の内容で尋ねることになる。
+    /// If the watcher **has observed a save of different content** after the confirmation (`latest`
+    /// differs from the confirmed content), that is a completed save that went through the
+    /// coalescing wait, so ask again with that content. If it has not, the copy read a save in
+    /// progress, so do not ask and wait for the notification that arrives when that save ends —
+    /// reading the file here and asking would ask with content in the middle of a save.
     pub fn on_upload_aborted(&mut self) -> UploadFollowUp {
         let Some(asked) = self.uploading.take() else {
             return UploadFollowUp::Idle;
@@ -258,23 +274,26 @@ impl RemoteEditSession {
         }
     }
 
-    /// 尋ねずに最新の内容だけを記録する。締める直前に実ファイルを読み直した結果を渡し、
-    /// [`end_outcome`](Self::end_outcome) が最後の保存を見落とさないようにする。
+    /// Record only the latest content without asking. Pass the result of re-reading the actual file
+    /// just before closing, so that [`end_outcome`](Self::end_outcome) does not overlook the last
+    /// save.
     pub fn observe(&mut self, hash: ContentHash) {
         self.latest = hash;
     }
 
-    /// プロセス終了により終了処理に入っているか。
+    /// Whether it is in the exit processing because the process ended.
     pub fn is_ending(&self) -> bool {
         self.ending
     }
 
-    /// 最後に観測した内容。終了時点の内容を読めなかった（消された・ロック中）ときの代わりに使う。
+    /// The content observed last. Used instead when the content at exit could not be read (deleted
+    /// / locked).
     pub fn latest(&self) -> ContentHash {
         self.latest
     }
 
-    /// `hash` について確認ダイアログの答えを待っているか（配送先の整合の検査用）。
+    /// Whether it is waiting for the answer of the confirmation dialog for `hash` (for checking the
+    /// consistency of the delivery destination).
     pub fn is_asking(&self, hash: ContentHash) -> bool {
         self.asking == Some(hash)
     }
@@ -290,25 +309,26 @@ mod tests {
     const LONG: Duration = Duration::from_secs(60);
     const SHORT: Duration = Duration::from_millis(300);
 
-    /// baseline と同じ内容の保存で Ask が出たら落ちる。
+    /// Fails if Ask is produced by a save of the same content as the baseline.
     #[test]
     fn same_hash_as_synced_is_ignored() {
         let mut s = RemoteEditSession::new(A);
         assert_eq!(s.on_saved(A), SaveDecision::Ignore);
     }
 
-    /// 確認中の再保存で二重に Ask したら落ちる。
+    /// Fails if Ask is produced twice by a re-save during confirmation.
     #[test]
     fn changed_save_asks_once_and_ignores_repeat_while_asking() {
         let mut s = RemoteEditSession::new(A);
         assert_eq!(s.on_saved(B), SaveDecision::Ask(B));
         assert_eq!(s.on_saved(B), SaveDecision::Ignore);
         assert_eq!(s.on_saved(C), SaveDecision::Ignore);
-        // 回答後は最新の内容を尋ね直す。
+        // After the answer, ask again about the latest content.
         assert_eq!(s.on_answer(false), AnswerDecision::Ask(C));
     }
 
-    /// 断った内容の再保存で再度 Ask したら落ちる。別内容なら Ask しないと落ちる。
+    /// Fails if Ask is produced again by a re-save of declined content. Fails if different content
+    /// does not produce Ask.
     #[test]
     fn declined_hash_is_not_asked_again() {
         let mut s = RemoteEditSession::new(A);
@@ -318,7 +338,8 @@ mod tests {
         assert_eq!(s.on_saved(C), SaveDecision::Ask(C));
     }
 
-    /// アップロード中の保存が Ignore でなければ、または完了後に新内容を尋ねなければ落ちる。
+    /// Fails if a save during upload is not Ignore, or if new content is not asked about after
+    /// completion.
     #[test]
     fn save_during_upload_is_deferred_then_reasked() {
         let mut s = RemoteEditSession::new(A);
@@ -328,9 +349,10 @@ mod tests {
         assert_eq!(s.on_upload_done(true), UploadFollowUp::Ask(C));
     }
 
-    /// 書き戻しに失敗した内容は、完了直後にも終了時にも自動では尋ね直さない（尋ねたら
-    /// 落ちる）が、利用者が同じ内容で保存し直したら尋ねる（尋ねなければ落ちる——一時的な
-    /// 切断のあと、書き戻す手段が「内容を変える」しか無くなる）。
+    /// Content whose write-back failed is not re-asked automatically either right after completion
+    /// or at exit (fails if asked), but is asked when the user saves again with the same content
+    /// (fails if not asked — after a temporary disconnection, the only means of writing back would
+    /// be "change the content").
     #[test]
     fn failed_upload_is_reasked_only_on_an_explicit_save() {
         let mut s = RemoteEditSession::new(A);
@@ -344,25 +366,32 @@ mod tests {
         assert_eq!(
             s.on_process_exit(LONG, B),
             ExitDecision::End,
-            "終了時に失敗した内容を自動で尋ね直さない"
+            "content that failed is not re-asked automatically at exit"
         );
         assert_eq!(s.end_outcome(), EndOutcome::KeepTemp);
     }
 
-    /// 確認の後に別の内容の保存が**完成して観測されていれば**、取りやめた時点でその内容で
-    /// 尋ね直す（待つと、その保存の通知は確認中に処理済みなので二度と来ず、書き戻されない）。
+    /// If a save of different content was **completed and observed** after the confirmation, then
+    /// at the moment of abort ask again with that content (if it waited, the notification of that
+    /// save was already processed during the confirmation and would never come again, so it would
+    /// not be written back).
     #[test]
     fn aborted_upload_reasks_a_newer_observed_save() {
         let mut s = RemoteEditSession::new(A);
         assert_eq!(s.on_saved(B), SaveDecision::Ask(B));
-        assert_eq!(s.on_saved(C), SaveDecision::Ignore, "確認中は後回し");
+        assert_eq!(
+            s.on_saved(C),
+            SaveDecision::Ignore,
+            "deferred during confirmation"
+        );
         assert_eq!(s.on_answer(true), AnswerDecision::Upload(B));
         assert_eq!(s.on_upload_aborted(), UploadFollowUp::Ask(C));
     }
 
-    /// 写しが確認した内容と一致せず、監視も新しい保存を観測していなければ（＝保存の途中を
-    /// 読んだ）、失敗扱いにせず（同じ内容でも次の保存で尋ねる）、その場では尋ね直さない
-    /// （保存途中の内容で尋ねたら落ちる）。
+    /// If the copy does not match the confirmed content and the watcher has not observed a new save
+    /// either (= it read a save in progress), it is not treated as a failure (the same content is
+    /// asked about at the next save), and it does not ask again on the spot (fails if it asks with
+    /// content in the middle of a save).
     #[test]
     fn aborted_upload_waits_for_the_next_save() {
         let mut s = RemoteEditSession::new(A);
@@ -372,10 +401,15 @@ mod tests {
         assert_eq!(s.on_saved(C), SaveDecision::Ask(C));
         assert_eq!(s.on_answer(true), AnswerDecision::Upload(C));
         assert_eq!(s.on_upload_aborted(), UploadFollowUp::Idle);
-        assert_eq!(s.on_saved(C), SaveDecision::Ask(C), "失敗扱いにしない");
+        assert_eq!(
+            s.on_saved(C),
+            SaveDecision::Ask(C),
+            "not treated as a failure"
+        );
     }
 
-    /// 通知の届いていない保存も、締める直前の読み直し（`observe`）で拾って一時コピーを残す。
+    /// A save whose notification has not arrived is also picked up by the re-read just before
+    /// closing (`observe`), and the temporary copy is kept.
     #[test]
     fn observed_unsynced_content_keeps_temp() {
         let mut s = RemoteEditSession::new(A);
@@ -383,7 +417,8 @@ mod tests {
         assert_eq!(s.end_outcome(), EndOutcome::KeepTemp);
     }
 
-    /// 短時間・無変更の終了（引き渡し）で End／ending になったら落ちる。以後の保存も拾える。
+    /// Fails if a short, unchanged exit (a handover) results in End / ending. Later saves can still
+    /// be picked up.
     #[test]
     fn early_unchanged_exit_keeps_watching() {
         let mut s = RemoteEditSession::new(A);
@@ -392,7 +427,8 @@ mod tests {
         assert_eq!(s.on_saved(B), SaveDecision::Ask(B));
     }
 
-    /// 追記して即終了（経過が短く内容が変化）を引き渡し扱いしたら落ちる。
+    /// Fails if append-and-exit immediately (short elapsed time and changed content) is treated as
+    /// a handover.
     #[test]
     fn early_changed_exit_is_a_real_exit() {
         let mut s = RemoteEditSession::new(A);
@@ -401,7 +437,8 @@ mod tests {
         assert_eq!(s.on_answer(false), AnswerDecision::End);
     }
 
-    /// 終了時のハッシュで最後の保存を尋ね、回答（アップロード）後に終わらなければ落ちる。
+    /// Asks about the last save with the hash at exit, and fails if it does not end after the
+    /// answer (upload).
     #[test]
     fn late_exit_with_final_save_asks_then_ends() {
         let mut s = RemoteEditSession::new(A);
@@ -411,7 +448,8 @@ mod tests {
         assert_eq!(s.end_outcome(), EndOutcome::DeleteTemp);
     }
 
-    /// アップロード中の終了で即 End にしたら落ちる（完了を待ち、完了で End）。
+    /// Fails if an exit during an upload goes to End immediately (it waits for completion, and ends
+    /// at completion).
     #[test]
     fn exit_during_upload_waits_then_ends() {
         let mut s = RemoteEditSession::new(A);
@@ -422,7 +460,7 @@ mod tests {
         assert_eq!(s.on_upload_done(true), UploadFollowUp::End);
     }
 
-    /// 未反映の編集があるのに DeleteTemp を返したら落ちる。
+    /// Fails if DeleteTemp is returned although there is an unreflected edit.
     #[test]
     fn end_with_unsynced_keeps_temp() {
         let mut s = RemoteEditSession::new(A);
@@ -430,7 +468,7 @@ mod tests {
         assert_eq!(s.end_outcome(), EndOutcome::KeepTemp);
     }
 
-    /// 同期済みなのに DeleteTemp を返さなければ落ちる。
+    /// Fails if DeleteTemp is not returned although it is synced.
     #[test]
     fn end_after_sync_deletes_temp() {
         let mut s = RemoteEditSession::new(A);
@@ -441,7 +479,7 @@ mod tests {
         assert_eq!(s.end_outcome(), EndOutcome::DeleteTemp);
     }
 
-    /// 断った編集を残したまま DeleteTemp を返したら落ちる。
+    /// Fails if DeleteTemp is returned while a declined edit remains.
     #[test]
     fn declined_then_end_keeps_temp() {
         let mut s = RemoteEditSession::new(A);

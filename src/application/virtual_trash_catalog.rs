@@ -1,8 +1,9 @@
-//! 仮想ごみ箱（#1434）の退避単位の一覧（#2714）。
+//! The list of set-aside units of the virtual trash (#1434) (#2714).
 //!
-//! 退避フォルダー（`<root>\<YYYYMMDD-HHMMSS-xxxxxxxx>\…`）を読み、復元画面が出す行の材料を作る。
-//! 読むだけで何も変えない。**退避単位の形の名前だけ**を数える——退避フォルダーに利用者が
-//! 置いた物は出さない（片付けの対象にもしない）。
+//! Reads the set-aside folders (`<root>\<YYYYMMDD-HHMMSS-xxxxxxxx>\…`) and builds the material for
+//! the rows the restore screen shows. It only reads and changes nothing. It counts **only names of
+//! the set-aside unit's shape** -- things the user placed in a set-aside folder are not shown (and
+//! are not made a target of cleanup either).
 
 use crate::domain::file_system::{FileSystem, FileType, VecSink};
 use crate::domain::virtual_path::VirtualPath;
@@ -10,37 +11,37 @@ use crate::domain::virtual_trash::{MANIFEST_FILE, Manifest, parse_entry_time, re
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-/// 退避単位 1 つ。
+/// One set-aside unit.
 #[derive(Debug, Clone)]
 pub struct TrashEntry {
-    /// `<root>\<entry 名>`。
+    /// `<root>\<entry name>`.
     pub dir: PathBuf,
-    /// 削除時刻（entry 名から読む）。
+    /// The deletion time (read from the entry name).
     pub deleted_at: Option<SystemTime>,
-    /// 退避先に実体が残っている項目だけ（manifest 順）。
+    /// Only the items whose entity remains at the set-aside destination (in manifest order).
     pub items: Vec<TrashItem>,
-    /// manifest が無い／読めない。
+    /// The manifest is missing / unreadable.
     pub unreadable: bool,
 }
 
-/// 退避された項目 1 つ。
+/// One set-aside item.
 #[derive(Debug, Clone)]
 pub struct TrashItem {
-    /// `dir\<group>\<name>`。
+    /// `dir\<group>\<name>`.
     pub trash_path: PathBuf,
     pub name: String,
-    /// manifest の `original`（表示用）。
+    /// The `original` of the manifest (for display).
     pub original: String,
-    /// 戻す先。`None` ＝ 戻せない。
+    /// The destination to restore to. `None` = cannot be restored.
     pub target: Option<VirtualPath>,
-    /// 出所の削除が途中で止まったフォルダーか。
+    /// Whether it is a folder whose source deletion stopped partway.
     pub partial: bool,
 }
 
-/// `root` 直下の退避単位を新しい順（名前の降順）に返す。
+/// Returns the set-aside units directly under `root` in newest-first order (descending by name).
 ///
-/// root が無い・列挙に失敗したときは空。manifest が読めた単位は項目が 0 件でも返す
-/// （「すべて空にする」の対象にするため）。
+/// Empty when root does not exist or enumeration failed. A unit whose manifest could be read is
+/// returned even with 0 items (so that it can be a target of "Empty all").
 pub fn list_entries(local_fs: &dyn FileSystem, root: &Path) -> Vec<TrashEntry> {
     let mut sink = VecSink::default();
     if local_fs.list_directory(root, &mut sink, None).is_err() {
@@ -62,11 +63,12 @@ pub fn list_entries(local_fs: &dyn FileSystem, root: &Path) -> Vec<TrashEntry> {
 fn read_entry(local_fs: &dyn FileSystem, name: String, dir: PathBuf) -> TrashEntry {
     let deleted_at = parse_entry_time(&name);
     let manifest = read_manifest(local_fs, &dir);
-    // manifest は利用者から見えるフォルダーに置いた TOML なので、`name` を信じてパスを組まない。
-    // 単一の実名でない名前（`..\..\X`・`C:\X`・`\\srv\x`）は `join` で退避単位の外を指し、
-    // ［元に戻す］はそれを運んで退避側として恒久削除し、［完全に削除］は外を消す。1 つでも
-    // あれば manifest ごと信用せず、読めない単位として扱う（単位のフォルダーは一覧が見つけた
-    // 実物なので、［完全に削除］の対象にはできる）。
+    // The manifest is a TOML placed in a folder visible to the user, so do not trust `name` to
+    // build a path. A name that is not a single real name (`..\..\X`, `C:\X`, `\\srv\x`) points
+    // outside the set-aside unit with `join`, and "Restore" would carry it, treat it as the
+    // set-aside side, and permanently delete it, and "Delete" would delete the outside. If there is
+    // even one, the whole manifest is not trusted and the unit is treated as unreadable (the unit's
+    // folder is the real thing the listing found, so it can be made a target of "Delete").
     let Some(manifest) = manifest.filter(|m| {
         m.items
             .iter()

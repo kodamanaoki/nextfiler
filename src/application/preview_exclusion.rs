@@ -1,34 +1,39 @@
-//! プレビューの自動読み込みを止める除外パターン（#1471）。
+//! Exclusion patterns that stop the automatic loading of the preview (#1471).
 //!
-//! Directory Opus のビューアペインの除外リスト（調査 #1338）に相当する。低速なネットワーク共有や
-//! 巨大なファイルで、**選んだだけで**読み込みが走るのを止める。除外に当たったファイルも詳細
-//! （種類・サイズ・更新日時）は一覧が持っている値で出し、本文は利用者が明示的に頼んだときだけ読む。
+//! Corresponds to the exclusion list of the viewer pane of Directory Opus (investigation #1338). It
+//! stops loading from running **just because a file was selected** on slow network shares or huge
+//! files. For a file that hits an exclusion, the details (kind, size, modified time) are still
+//! shown from the values the list already has, and the body is read only when the user explicitly
+//! asks.
 //!
-//! # 1 要素ごとに「場所」か「名前」かを決める
+//! # Each element decides "location" or "name" on its own
 //!
-//! `[preview] excludes` の各要素は、区切り（`\` `/`）かドライブの `:` を含めば**場所**、
-//! 含まなければ**名前**として読む:
+//! Each element of `[preview] excludes` is read as a **location** if it contains a separator (`\`
+//! `/`) or the `:` of a drive, and as a **name** if it does not:
 //!
-//! - 場所 … `\\*`（ネットワーク全体）・`L:\*`（ドライブ丸ごと）・`C:\work\big`（フォルダー配下）。
-//!   照合は自動更新の除外（#1375）と同じ [`PathPatterns`] で、そのフォルダー自身と配下すべてに
-//!   当たる。**同じ書き方が監視とプレビューで違う範囲を指さないように**、規則を共用している。
-//! - 名前 … `*.pdf`・`*.iso`。ファイル名全体と大文字小文字を無視して照合する。
+//! - Location … `\\*` (the whole network), `L:\*` (a whole drive), `C:\work\big` (under a folder).
+//!   The matching uses the same [`PathPatterns`] as the auto-refresh exclusion (#1375), and it hits
+//!   that folder itself and everything under it. **So that the same notation does not point at
+//!   different ranges in watching and in the preview**, the rules are shared.
+//! - Name … `*.pdf`, `*.iso`. Matched against the whole file name, ignoring case.
 //!
-//! 要素を 2 つの欄に分けないのは、DOpus の除外リストが 1 本で両方を書く形で、利用者がそれを
-//! そのまま持ち込めるようにするため。
+//! The elements are not split into two fields because the exclusion list of DOpus is one list that
+//! writes both, so that users can bring it over as it is.
 //!
-//! 場所のパターンは項目の `path` の文字列表現に当てる。ローカル・UNC・割り当てドライブでは
-//! 実パスそのもの、クラウドや書庫では各 FS の内部パスになる（`gdrive://*` のようにも書ける）。
-//! 書庫の中は、呼び出し側（`PreviewController::holds_back`）が書庫ファイルの場所でも照合する。
-//! 接続型 FS（SFTP / FTP / WebDAV / S3）の `path` はサーバー上の絶対パスで接続先を含まないので、
-//! 同じ呼び出し側がアドレスバーの形の URL（`sftp://alice@nas.local:22/home/alice/a.txt`）でも
-//! 照合する（#2435）。`sftp://*@nas.local:*` のようにサーバー単位で書ける。URL は常にポートを
-//! 含むので、ホスト名の直後に `:` を書けば `nas.local2` のような別ホストを巻き込まない。
+//! A location pattern is applied to the string representation of the item's `path`. For local, UNC
+//! and mapped drives it is the real path itself, and for the cloud and archives it is the internal
+//! path of each FS (it can also be written like `gdrive://*`). Inside an archive, the caller
+//! (`PreviewController::holds_back`) also matches against the location of the archive file. The
+//! `path` of a connection-type FS (SFTP / FTP / WebDAV / S3) is an absolute path on the server and
+//! does not contain the connection target, so the same caller also matches against a URL in the
+//! address bar form (`sftp://alice@nas.local:22/home/alice/a.txt`) (#2435). It can be written per
+//! server like `sftp://*@nas.local:*`. A URL always contains the port, so writing a `:` right after
+//! the host name does not catch another host such as `nas.local2`.
 //!
-//! # 設定を配るのではなく解決器を配る
+//! # Hand out the resolver, not the settings
 //!
-//! 起動時と設定変更時に 1 度だけ組み、選択が動くたびには正規表現をコンパイルしない
-//! （`WatchTuning` と同じ形）。
+//! Built once at startup and on settings change, so that no regular expression is compiled every
+//! time the selection moves (the same shape as `WatchTuning`).
 
 use crate::domain::config::AppConfig;
 use crate::domain::path_patterns::PathPatterns;
@@ -36,24 +41,27 @@ use crate::domain::wildcard::wildcard_to_regex;
 use regex::{Regex, RegexBuilder};
 use std::path::Path;
 
-/// 要素が「場所」を指すか。区切りかドライブの `:` を含むものを場所として読む。
+/// Whether the element points at a "location". One that contains a separator or the `:` of a drive
+/// is read as a location.
 fn is_place_pattern(element: &str) -> bool {
     element.contains(['\\', '/', ':'])
 }
 
-/// プレビューの自動読み込みの除外（#1471）。[`Self::from_config`] で組む。
+/// Exclusion of the automatic loading of the preview (#1471). Built with [`Self::from_config`].
 #[derive(Debug, Clone, Default)]
 pub struct PreviewExclusion {
-    /// 場所のパターン。
+    /// Location patterns.
     places: PathPatterns,
-    /// 名前のパターンの正規化済み原文（trim + 小文字化）。[`PartialEq`] はこちらで比べる。
+    /// The normalized original text of the name patterns (trim + lowercase). [`PartialEq`] compares
+    /// by this.
     names: Vec<String>,
-    /// `names` を全体一致・大文字小文字無視の正規表現へコンパイルしたもの。
+    /// `names` compiled into a whole-match, case-insensitive regular expression.
     name_regexes: Vec<Regex>,
 }
 
-/// 等価判定は設定由来の値だけで行う（コンパイル済み正規表現は入力から決まる）。
-/// 設定変更で「出し直すか」の判定に使う。
+/// Equivalence is decided only by the values derived from the settings (the compiled regular
+/// expression is determined by the input). Used to decide whether to "redo the display" on a
+/// settings change.
 impl PartialEq for PreviewExclusion {
     fn eq(&self, other: &Self) -> bool {
         self.places == other.places && self.names == other.names
@@ -63,7 +71,8 @@ impl PartialEq for PreviewExclusion {
 impl Eq for PreviewExclusion {}
 
 impl PreviewExclusion {
-    /// 設定から組む。`[preview]` セクションや `excludes` が無ければ何も除外しない（現行挙動）。
+    /// Builds from the settings. If there is no `[preview]` section or no `excludes`, nothing is
+    /// excluded (the current behavior).
     pub fn from_config(config: &AppConfig) -> Self {
         let raw = config
             .preview
@@ -73,7 +82,7 @@ impl PreviewExclusion {
         Self::from_patterns(raw)
     }
 
-    /// 生のパターン列から組む。空白だけの要素は捨てる。
+    /// Builds from a raw list of patterns. Elements that are only whitespace are discarded.
     pub fn from_patterns<S: AsRef<str>>(raw: &[S]) -> Self {
         let mut places = Vec::new();
         let mut names = Vec::new();
@@ -103,21 +112,22 @@ impl PreviewExclusion {
         }
     }
 
-    /// 何も除外しないか。
+    /// Whether nothing is excluded.
     #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.places.is_empty() && self.name_regexes.is_empty()
     }
 
-    /// ファイル（`path` / `name`）の自動読み込みを止めるか。場所と名前のどちらかに当たれば止める。
+    /// Whether to stop the automatic loading of a file (`path` / `name`). It is stopped if either
+    /// the location or the name hits.
     pub fn excludes_file(&self, path: &Path, name: &str) -> bool {
         self.excludes_place(path) || self.name_regexes.iter().any(|re| re.is_match(name))
     }
 
-    /// 場所（フォルダー）に触れずにおくか。場所のパターンだけを見る。
+    /// Whether to leave a location (folder) untouched. Looks only at the location patterns.
     ///
-    /// フォルダー情報のアイコン取得（描画時の `SHGetFileInfoW`）を止めるのに使う。名前の
-    /// パターンは「この種類のファイルを読まない」意味なので、フォルダーには当てない。
+    /// Used to stop the icon fetch of folder information (`SHGetFileInfoW` at draw time). A name
+    /// pattern means "do not read files of this kind", so it is not applied to folders.
     pub fn excludes_place(&self, path: &Path) -> bool {
         self.places.matches_at_or_under(path)
     }
@@ -132,7 +142,7 @@ mod tests {
         PreviewExclusion::from_patterns(patterns)
     }
 
-    /// 設定が無い・空のときは何も除外しない（現行挙動）。
+    /// When there is no setting or it is empty, nothing is excluded (the current behavior).
     #[test]
     fn nothing_is_excluded_without_patterns() {
         let none = PreviewExclusion::from_config(&AppConfig::default());
@@ -143,7 +153,7 @@ mod tests {
         assert!(blank.is_empty());
     }
 
-    /// 設定の `[preview] excludes` から組める。
+    /// Can be built from `[preview] excludes` of the settings.
     #[test]
     fn it_is_built_from_the_preview_section() {
         let config = AppConfig {
@@ -157,7 +167,7 @@ mod tests {
         assert!(e.excludes_file(Path::new(r"C:\a\b.pdf"), "b.pdf"));
     }
 
-    /// 名前のパターンは大文字小文字を無視してファイル名全体に当たる。場所は問わない。
+    /// A name pattern hits the whole file name, ignoring case. The location does not matter.
     #[test]
     fn a_name_pattern_matches_the_whole_name_ignoring_case() {
         let e = exclusion(&["*.pdf"]);
@@ -165,15 +175,15 @@ mod tests {
         assert!(!e.excludes_file(Path::new(r"C:\docs\report.pdf.txt"), "report.pdf.txt"));
     }
 
-    /// 名前のパターンはフォルダー（場所）には当てない。`*.pdf` という名前のフォルダーの
-    /// アイコンまで止める意味は無い。
+    /// A name pattern is not applied to a folder (location). There is no point in stopping even the
+    /// icon of a folder named `*.pdf`.
     #[test]
     fn a_name_pattern_does_not_exclude_a_place() {
         let e = exclusion(&["*.pdf"]);
         assert!(!e.excludes_place(Path::new(r"C:\docs\old.pdf")));
     }
 
-    /// `\\*` はネットワーク上のパスすべてに当たり、ローカルには当たらない。
+    /// `\\*` hits every path on the network and does not hit local ones.
     #[test]
     fn a_unc_wildcard_excludes_every_network_path() {
         let e = exclusion(&[r"\\*"]);
@@ -182,7 +192,7 @@ mod tests {
         assert!(!e.excludes_file(Path::new(r"C:\pics\a.png"), "a.png"));
     }
 
-    /// ドライブ丸ごと（割り当てたネットワークドライブ `L:` を想定）。
+    /// A whole drive (assuming a mapped network drive `L:`).
     #[test]
     fn a_drive_pattern_excludes_the_whole_drive() {
         let e = exclusion(&[r"L:\*"]);
@@ -191,7 +201,8 @@ mod tests {
         assert!(!e.excludes_file(Path::new(r"C:\video\a.mp4"), "a.mp4"));
     }
 
-    /// フォルダーを指すパターンは配下に当たり、名前の接頭辞が同じ別フォルダーには当たらない。
+    /// A pattern that points at a folder hits what is under it, and does not hit another folder
+    /// that has the same name prefix.
     #[test]
     fn a_folder_pattern_excludes_its_subtree_only() {
         let e = exclusion(&[r"C:\big"]);
@@ -199,7 +210,7 @@ mod tests {
         assert!(!e.excludes_file(Path::new(r"C:\bigger\a.iso"), "a.iso"));
     }
 
-    /// 場所と名前を混ぜて書ける（DOpus の除外リストと同じ 1 本の欄）。
+    /// A location and a name can be mixed (one field, the same as the exclusion list of DOpus).
     #[test]
     fn places_and_names_can_be_mixed() {
         let e = exclusion(&[r"\\*", "*.iso"]);
@@ -208,12 +219,14 @@ mod tests {
         assert!(!e.excludes_file(Path::new(r"C:\a.txt"), "a.txt"));
     }
 
-    /// 接続先を含む URL 形のパターン（#2435）。接続先を指す行は祖先として配下に当たる。
-    /// 大文字小文字は区別しない。別ホストには当たらない。
+    /// A URL-form pattern that contains the connection target (#2435). A line that points at the
+    /// connection target hits what is under it as an ancestor. Case is not distinguished. It does
+    /// not hit another host.
     ///
-    /// **ホスト名の直後に `:` を書く形（仕様書が勧める形）が、名前の伸びた別ホストやパス中の
-    /// 同じ文字列を巻き込まないこと。** `*` は区切りもまたぐので、`sftp://*@nas.local*` と
-    /// 書くと `nas.local2` にも、別ホストの `me@nas.local.txt` にも当たる。
+    /// **The form that writes a `:` right after the host name (the form the specification
+    /// recommends) must not catch a host with an extended name or the same string in a path.** `*`
+    /// also crosses separators, so writing `sftp://*@nas.local*` hits `nas.local2` and also
+    /// `me@nas.local.txt` of another host.
     #[test]
     fn a_connection_url_pattern_covers_its_host() {
         let host = exclusion(&["sftp://*@nas.local:*"]);
@@ -225,7 +238,7 @@ mod tests {
             "sftp://bob@other.local:22/home/bob/me@nas.local.txt"
         )));
 
-        // ユーザー名を書かずに開いた URL は `@` を持たないので、ホストから書く。
+        // A URL opened without writing a user name has no `@`, so write it from the host.
         let no_user = exclusion(&["ftp://nas.local:*"]);
         assert!(no_user.excludes_place(Path::new("ftp://nas.local:21/pub/a.txt")));
         assert!(!no_user.excludes_place(Path::new("ftp://mynas.local:21/pub/a.txt")));
@@ -235,7 +248,8 @@ mod tests {
         assert!(!root.excludes_place(Path::new("sftp://alice@nas.local:2222/home/a.txt")));
     }
 
-    /// 等価判定は書いた内容で決まる（設定変更で出し直すかの判定に使う）。
+    /// Equivalence is decided by what was written (used to decide whether to redo the display on a
+    /// settings change).
     #[test]
     fn equality_follows_the_written_patterns() {
         assert_eq!(exclusion(&["*.PDF"]), exclusion(&[" *.pdf "]));

@@ -1,20 +1,23 @@
-//! 場所入力のエイリアス展開（#1461）。
+//! Alias expansion of location input (#1461).
 //!
-//! アドレス欄・移動ダイアログに打たれた次の 3 形を「展開後の場所文字列」へ変換する純粋規則。
+//! Pure rules that convert the following 3 forms typed into the address bar / the go-to dialog into
+//! an "expanded location string".
 //!
-//! - `/名前[\残り]` — 登録フォルダーの `alias`、無ければ内蔵フォルダー名（`/downloads` など）
-//! - `/$ボリュームラベル[\残り]` — ボリュームラベルが一致するドライブのルート
-//! - `~[\残り]` — ホームフォルダー
+//! - `/name[\rest]` — the `alias` of a bookmark, or failing that a built-in folder name (such as
+//!   `/downloads`)
+//! - `/$volume-label[\rest]` — the root of the drive whose volume label matches
+//! - `~[\rest]` — the home folder
 //!
-//! ここは文字列の規則だけを持つ。登録一覧・既知フォルダー・ボリューム列挙は
-//! [`AliasSources`] 越しに受け取る（列挙は I/O を伴うため、domain/application に実装を
-//! 置かず呼び出し側が差し込む）。展開結果は通常の場所入力として解釈され直す。
+//! This holds only the string rules. The registered list, the known folders and the volume
+//! enumeration are received through [`AliasSources`] (enumeration involves I/O, so it is not
+//! implemented in domain/application, and the caller plugs it in). The expansion result is
+//! interpreted again as ordinary location input.
 
 use crate::domain::config::RegisteredFolder;
 use crate::domain::error::AppError;
 use crate::domain::virtual_path::{VirtualPath, encode_segment, url_scheme};
 
-/// 内蔵フォルダー。`/home` `/desktop` のように名前で引ける。
+/// A built-in folder. It can be looked up by name, like `/home` `/desktop`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BuiltinFolder {
     Home,
@@ -37,7 +40,7 @@ impl BuiltinFolder {
         BuiltinFolder::Videos,
     ];
 
-    /// `/名前` で引くときの綴り（小文字。照合は大文字小文字を無視する）。
+    /// The spelling used when looked up with `/name` (lowercase. Matching ignores case).
     pub fn name(self) -> &'static str {
         match self {
             BuiltinFolder::Home => "home",
@@ -51,30 +54,31 @@ impl BuiltinFolder {
     }
 }
 
-/// 列挙されたボリューム 1 件。
+/// One enumerated volume.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Volume {
-    /// ルート（`"E:\\"` 形式）。
+    /// The root (in the `"E:\\"` form).
     pub root: String,
     pub label: String,
 }
 
-/// 展開に必要な外部情報の供給元。
+/// The supplier of the external information needed for expansion.
 pub trait AliasSources {
-    /// 登録フォルダー（`alias` を持つもの）。並び順がそのまま優先順位になる。
+    /// Bookmarks (those that have an `alias`). The order is the priority as it is.
     fn registered(&self) -> Vec<RegisteredFolder>;
-    /// 内蔵フォルダーの実パス。解決できなければ `None`。
+    /// The real path of a built-in folder. `None` if it cannot be resolved.
     fn builtin(&self, folder: BuiltinFolder) -> Option<String>;
-    /// ボリューム一覧。`/$` で始まる入力のときだけ呼ばれる（列挙は I/O を伴うため、
-    /// 他の入力でドライブの応答待ちを起こさない）。
+    /// The list of volumes. Called only for input that starts with `/$` (enumeration involves I/O,
+    /// so other input does not cause a wait for a drive to respond).
     fn volumes(&self) -> Vec<Volume>;
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum AliasOutcome {
-    /// エイリアスではない。呼び出し側が従来の解釈（ルート相対パスなど）へ落とす。
+    /// Not an alias. The caller falls back to the conventional interpretation (a root-relative
+    /// path, etc.).
     NotAlias,
-    /// 展開後の場所文字列。
+    /// The expanded location string.
     Expanded(String),
 }
 
@@ -82,15 +86,18 @@ fn is_sep(c: char) -> bool {
     c == '\\' || c == '/'
 }
 
-/// 入力が [`expand`] の「エイリアスの候補」とする形のとき、その名前（`~` を含む）を返す。
+/// When the input is in a form that [`expand`] treats as an "alias candidate", returns that name
+/// (including `~`).
 ///
-/// 宛先ダイアログ（#2706）が、`NotAlias` になった入力がエイリアスの形だったか
-/// （＝一致する登録・内蔵名が無かっただけか）を見分けるのに使う。`expand` もこの判定を通る。
-/// `/$`（ラベルが空）は形としては `Some("$")` だが、`expand` は `NotAlias` にする。
+/// Used by the destination dialog (#2706) to tell whether an input that became `NotAlias` was in
+/// the alias form (= whether there was merely no matching registration or built-in name). `expand`
+/// also goes through this decision. `/$` (an empty label) is `Some("$")` as a form, but `expand`
+/// makes it `NotAlias`.
 ///
-/// - `~` 単独、または `~\` / `~/` 始まり → `Some("~")`（`~user` は `None`）
-/// - 先頭が `/` ちょうど 1 本で 2 文字目が区切りでない → 最初の区切りまでの名前
-/// - `/` 単独・`//srv/share`・`/\x`・それ以外 → `None`
+/// - `~` alone, or starting with `~\` / `~/` → `Some("~")` (`~user` is `None`)
+/// - exactly one `/` at the start and the second character is not a separator → the name up to the
+///   first separator
+/// - `/` alone, `//srv/share`, `/\x`, anything else → `None`
 pub fn alias_form_name(input: &str) -> Option<&str> {
     if let Some(rest) = input.strip_prefix('~') {
         return (rest.is_empty() || rest.starts_with(is_sep)).then_some("~");
@@ -105,31 +112,34 @@ pub fn alias_form_name(input: &str) -> Option<&str> {
     })
 }
 
-/// 入力をエイリアスとして展開する。
+/// Expands the input as an alias.
 ///
-/// `input` は呼び出し側で前後の空白を落とし済みの前提で、ここでは整えない
-/// （空白の扱いは入口ごとに契約が違う。#1894）。
+/// `input` assumes that the caller has already trimmed the surrounding whitespace, and it is not
+/// tidied here (how whitespace is handled has a different contract at each entry point. #1894).
 ///
-/// - `~` 単独、または `~\` / `~/` で始まるときだけホームを指す。`~user` のような
-///   他の `~` 始まりは通常の名前なので `NotAlias`。
-/// - 先頭が `/` ちょうど 1 本で 2 文字目が区切りでないときだけ候補になる。`//srv/share`
-///   （UNC 風）や `/` 単独、`/\x` をエイリアスと見なさない。
-/// - `/$ラベル` 以外では `volumes()` を呼ばない。
-/// - 名前の解決はユーザー定義（登録順の先頭）が内蔵名より優先。どちらにも無ければ
-///   `NotAlias`（ルート相対パスだった可能性を潰さない）。
+/// - Only `~` alone, or starting with `~\` / `~/`, points to home. Other
+///   `~`-prefixed input such as `~user` is an ordinary name, so `NotAlias`.
+/// - Only when there is exactly one `/` at the start and the second character is not a separator is
+///   it a candidate. `//srv/share` (UNC-like), `/` alone and `/\x` are not regarded as aliases.
+/// - `volumes()` is not called for anything other than `/$label`.
+/// - For name resolution, user-defined ones (the first in registration order) take priority over
+///   built-in names. If neither has it, `NotAlias` (the possibility that it was a root-relative
+///   path is not ruled out).
 pub fn expand(input: &str, sources: &impl AliasSources) -> Result<AliasOutcome, AppError> {
-    // 形の判定は `alias_form_name` が唯一持つ（宛先ダイアログの「一致しない」判定とずらさない）。
+    // The decision of the form is held only by `alias_form_name` (so it does not drift from the
+    // destination dialog's "no match" decision).
     let Some(name) = alias_form_name(input) else {
         return Ok(AliasOutcome::NotAlias);
     };
-    // `~`: 直後が終端か区切りのときだけ（`/~` は `/名前` の側）。
+    // `~`: only when immediately followed by the end or a separator (`/~` is on the side of
+    // `/name`).
     if let Some(rest) = input.strip_prefix('~') {
         let Some(base) = sources.builtin(BuiltinFolder::Home) else {
             return Ok(AliasOutcome::NotAlias);
         };
         return join_rest(&base, rest, "~").map(AliasOutcome::Expanded);
     }
-    // `/` + 名前の後ろが残り（先頭の区切りごと）。
+    // `/` + what follows the name is the rest (including the leading separator).
     let rest = &input[1 + name.len()..];
 
     if let Some(label) = name.strip_prefix('$') {
@@ -171,13 +181,14 @@ pub fn expand(input: &str, sources: &impl AliasSources) -> Result<AliasOutcome, 
     }
 }
 
-/// 基底の場所へ残りを継ぎ足す。`rest` は先頭に区切りを持っていてよい。
+/// Appends the rest to the base location. `rest` may have a leading separator.
 ///
-/// 残りが空（`/proj` `/proj\` `/proj/`）なら基底そのまま。継ぎ足し方は基底の種類で違う:
-/// ローカルは `\` 区切りで素直に連結し、URL 型で子を名前で指せる FS はセグメントを
-/// 符号化して `/` で連結する（解析側がパーセントデコードするため。#1377）。それ以外
-/// （URL 型クラウドは ID ベースで名前から子を作れない、シェル・書庫は別規則）は
-/// 連結した結果が別物になるので `alias_name` つきで拒否する。
+/// If the rest is empty (`/proj` `/proj\` `/proj/`), the base is returned as it is. How to append
+/// differs by the kind of base: local is joined plainly with a `\` separator, and a URL-type FS
+/// whose children can be pointed to by name encodes the segment and joins with `/` (because the
+/// parsing side percent-decodes. #1377). Otherwise (URL-type cloud is ID-based and cannot make a
+/// child from a name, and shell and archive have separate rules), the joined result would be
+/// something else, so it is rejected with `alias_name`.
 fn join_rest(base: &str, rest: &str, alias_name: &str) -> Result<String, AppError> {
     let rest = rest.trim_start_matches(is_sep);
     if rest.is_empty() {
@@ -189,24 +200,28 @@ fn join_rest(base: &str, rest: &str, alias_name: &str) -> Result<String, AppErro
         | VirtualPath::Ftp { .. }
         | VirtualPath::WebDav { .. }
         | VirtualPath::S3 { .. }
-        // WPD（#1401）もデバイス内のパスを URL に継げる。
+        // WPD (#1401) can also append a path within the device to the URL.
         | VirtualPath::Wpd { .. } => true,
-        // Seafile はライブラリの**中**だけ。サーバールート（ライブラリ一覧）の直下の区間は
-        // ライブラリ名ではなく repo_id（#2537）で、名前を継ぐと `Documents` を ID として
-        // 問い合わせて失敗する。補完の `parent_location` と同じ線引き。
+        // Seafile only **inside** a library. The segment directly under the server root (the
+        // library list) is not a library name but a repo_id (#2537), and appending a name would
+        // query `Documents` as an ID and fail. The same dividing line as `parent_location` of
+        // completion.
         VirtualPath::Seafile { path, .. } => !path.trim_matches('/').is_empty(),
-        // MEGA は**全階層で**区間がノードハンドル（表示名ではない、#2536）。名前を継ぐと
-        // ハンドルでない区間になるので、エイリアスの継ぎ足しは常に拒否する。
+        // MEGA has node handles (not display names, #2536) as segments **at every level**.
+        // Appending a name would make the segment a non-handle, so appending an alias is always
+        // rejected.
         VirtualPath::Mega { .. } => false,
         _ => false,
     };
     match location {
-        // `home://` などの疑似ルートやシェルの解析名も `Physical` で返るが、`\` で名前を継ぐと
-        // `home:\sub` のような別物になる。継げるのは素のローカルパス・UNC だけ。
+        // A pseudo root such as `home://` and a shell parsing name are also returned as `Physical`,
+        // but appending a name with `\` would make something else like `home:\sub`. Only a plain
+        // local path or UNC can be appended to.
         VirtualPath::Physical(_)
             if url_scheme(base).is_none() && !VirtualPath::is_shell_parsing_name(base) =>
         {
-            // ドライブルート `E:\` でも `E:\sub` になるよう、末尾の区切りを落としてから足す。
+            // Drop the trailing separator before adding, so that even the drive root `E:\` becomes
+            // `E:\sub`.
             let head = base.trim_end_matches(is_sep);
             Ok(format!("{head}\\{}", rest.replace('/', "\\")))
         }
@@ -224,12 +239,13 @@ fn join_rest(base: &str, rest: &str, alias_name: &str) -> Result<String, AppErro
     }
 }
 
-/// エイリアス名として使える綴りか。
+/// Whether it is a spelling usable as an alias name.
 ///
-/// 空でなく 64 文字以下で、空白・制御文字・`\` `/` `:` を含まず、先頭が `$` でも `~`
-/// でもないこと。区切りと `:` は入力側の分割・ドライブ表記と衝突し、`$` `~` 始まりは
-/// ボリュームラベル・ホームの記法と衝突する。空白は入口が前後を落とすため名前に
-/// 持てない。日本語などは許可する。
+/// It must be non-empty, at most 64 characters, contain no whitespace, control characters, `\` `/`
+/// `:`, and not start with `$` or `~`. Separators and `:` collide with the input side's splitting
+/// and drive notation, and starting with `$` `~` collides with the notation of volume labels and
+/// home. Whitespace cannot be in a name because the entry point trims the ends. Japanese and the
+/// like are allowed.
 pub fn is_valid_alias(s: &str) -> bool {
     !s.is_empty()
         && s.chars().count() <= 64
@@ -280,7 +296,7 @@ mod tests {
         }
     }
 
-    /// `volumes()` を呼ぶと落ちる供給元。
+    /// A supplier that fails when `volumes()` is called.
     struct NoVolumes(Fake);
 
     impl AliasSources for NoVolumes {
@@ -291,7 +307,7 @@ mod tests {
             self.0.builtin(folder)
         }
         fn volumes(&self) -> Vec<Volume> {
-            panic!("volumes() は /$ で始まる入力以外では呼ばれない");
+            panic!("volumes() is not called for input that does not start with /$");
         }
     }
 
@@ -309,7 +325,7 @@ mod tests {
     }
 
     fn ex(s: &impl AliasSources, input: &str) -> AliasOutcome {
-        expand(input, s).expect("展開は成功する")
+        expand(input, s).expect("the expansion succeeds")
     }
 
     fn expanded(s: &str) -> AliasOutcome {
@@ -370,7 +386,7 @@ mod tests {
 
     #[test]
     fn builtin_without_path_is_not_alias() {
-        // Fake は Music を返さない。
+        // Fake does not return Music.
         assert_eq!(ex(&Fake::default(), "/music"), AliasOutcome::NotAlias);
     }
 
@@ -410,7 +426,7 @@ mod tests {
                 assert_eq!(label, "USB");
                 assert_eq!(roots, vec!["E:\\".to_string(), "F:\\".to_string()]);
             }
-            other => panic!("曖昧エラーのはず: {other:?}"),
+            other => panic!("expected an ambiguity error: {other:?}"),
         }
     }
 
@@ -418,7 +434,7 @@ mod tests {
     fn volumes_are_not_enumerated_unless_dollar() {
         let s = NoVolumes(proj());
         for input in ["/proj", "~", "/nope", "/proj\\a", "/", "plain"] {
-            expand(input, &s).expect("volumes() に触れず成功する");
+            expand(input, &s).expect("succeeds without touching volumes()");
         }
     }
 
@@ -432,8 +448,8 @@ mod tests {
         assert_eq!(ex(&s, "/s"), expanded("sftp://u@h:22/home/u"));
     }
 
-    /// Seafile はライブラリの中なら名前を継げるが、サーバールート（ライブラリ一覧）の直下は
-    /// repo_id の区間なので継がない（PR#2705 レビュー P2）。
+    /// Seafile can append a name when inside a library, but directly under the server root (the
+    /// library list) the segment is a repo_id, so it does not append (PR#2705 review P2).
     #[test]
     fn seafile_joins_only_inside_a_library() {
         let s = Fake {
@@ -454,7 +470,8 @@ mod tests {
         );
     }
 
-    /// MEGA は全階層で区間がノードハンドル（#2536）。名前を継ぐエイリアスは常に拒否する。
+    /// MEGA has node handles as segments at every level (#2536). An alias that appends a name is
+    /// always rejected.
     #[test]
     fn mega_never_joins_a_name() {
         let s = Fake {
@@ -477,7 +494,7 @@ mod tests {
         );
     }
 
-    /// WPD デバイスの登録フォルダーは、デバイス内のパスを継げる（#1401）。
+    /// A bookmark of a WPD device can append a path within the device (#1401).
     #[test]
     fn wpd_joins_device_paths() {
         let s = Fake {

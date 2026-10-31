@@ -1,36 +1,37 @@
-//! 一覧の CSV/TSV エクスポート（#1366）の純粋な整形部分。
+//! Pure formatting part of the CSV/TSV export of the list (#1366).
 //!
-//! ここが持つのは「行をどう組むか」「行をどう書式化するか」だけで、対象の確定（チェック行／
-//! 表示中全行）・オプションダイアログ・保存ダイアログ・ジョブ投入は presentation 側が担う
-//! （M2）。走査を伴うジョブ本体は
-//! [`ExportListJob`](crate::application::job_manager::jobs::ExportListJob)。
+//! All this module owns is "how to build a row" and "how to format a row"; fixing the target
+//! (checked rows / all displayed rows), the options dialog, the save dialog and job submission are
+//! handled by the presentation side (M2). The job body that involves scanning is
+//! [`ExportListJob`](crate::application::job_manager::jobs::ExportListJob).
 //!
-//! # 値の規則
+//! # Value rules
 //!
-//! - 拡張子は [`FileItem::extension_str`] を通す——**名前から**取る。Google Drive / Box の
-//!   `path` は `gdrive://{id}` のような不透明な識別子で、拡張子の判定には使えない
-//!   （`FileItem::extension_str` の doc と同じ理由）。フォルダーは常に空文字。
-//! - サイズはファイルだけ。フォルダーの `size` は「フォルダー自身のサイズ」（多くの FS で 0）
-//!   でしかなく、配下の合計ではない（[`crate::application::folder_size`] と同じ理由）ので、
-//!   誤解を避けて空欄にする。
-//! - 日時はローカル時刻（`chrono::DateTime<Local>`）。`SystemTime` のまま書き出すと
-//!   タイムゾーンが伝わらない。
-//! - 属性は Win32 の `FILE_ATTRIBUTE_*` ビットを `R`/`H`/`S`/`A` の頭文字へ変換する。domain 層と
-//!   同じく、`windows` クレートへ依存させないため定数値を直接照合する
-//!   （[`FileItem::is_hidden`] と同じ作法）。
+//! - The extension goes through [`FileItem::extension_str`] -- taken **from the name**. The `path`
+//!   of Google Drive / Box is an opaque identifier such as `gdrive://{id}` and cannot be used to
+//!   determine the extension (the same reason as the doc of `FileItem::extension_str`). For a
+//!   folder it is always an empty string.
+//! - Size is for files only. A folder's `size` is merely "the size of the folder itself" (0 on many
+//!   FSs) and not the total of what is under it (the same reason as
+//!   [`crate::application::folder_size`]), so it is left blank to avoid misunderstanding.
+//! - Date and time are local time (`chrono::DateTime<Local>`). Writing out a `SystemTime` as it is
+//!   does not convey the time zone.
+//! - Attributes convert the Win32 `FILE_ATTRIBUTE_*` bits into the initials `R`/`H`/`S`/`A`. As in
+//!   the domain layer, to avoid depending on the `windows` crate the constant values are matched
+//!   directly (the same practice as [`FileItem::is_hidden`]).
 
 use crate::domain::file_system::FileItem;
 use crate::domain::virtual_path::VirtualPath;
 use std::time::SystemTime;
 
-/// 出力形式。
+/// Output format.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExportFormat {
     Csv,
     Tsv,
 }
 
-/// 出力できる列の種類。
+/// Kinds of columns that can be output.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExportColumn {
     Name,
@@ -43,7 +44,7 @@ pub enum ExportColumn {
 }
 
 impl ExportColumn {
-    /// 選べる列すべて（既定の列選択 UI の並び順そのもの）。
+    /// All selectable columns (the order itself of the default column selection UI).
     pub const ALL: [ExportColumn; 7] = [
         ExportColumn::Name,
         ExportColumn::Path,
@@ -54,7 +55,7 @@ impl ExportColumn {
         ExportColumn::Attributes,
     ];
 
-    /// 見出し行に出す表示名。
+    /// The display name shown in the heading row.
     pub fn header_label(self) -> String {
         match self {
             ExportColumn::Name => crate::fl!("export-list-col-name"),
@@ -68,15 +69,15 @@ impl ExportColumn {
     }
 }
 
-/// エクスポートの設定。オプションダイアログ（M2）が組み立て、ジョブへそのまま渡す。
+/// Export settings. The options dialog (M2) builds them and hands them to the job as they are.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExportOptions {
     pub format: ExportFormat,
-    /// UTF-8 の BOM を先頭へ置くか。Excel で開く前提の既定は `true`
-    /// （BOM が無いと非 ASCII 文字を Shift_JIS と誤認する）。
+    /// Whether to put a UTF-8 BOM at the start. The default, on the premise of opening in Excel, is
+    /// `true` (without a BOM, non-ASCII characters are mistaken for Shift_JIS).
     pub bom: bool,
     pub columns: Vec<ExportColumn>,
-    /// フォルダーの配下を再帰的に含めるか。
+    /// Whether to include what is under folders recursively.
     pub recursive: bool,
 }
 
@@ -96,25 +97,25 @@ impl Default for ExportOptions {
     }
 }
 
-/// 出力の 1 行ぶん。値はすべて表示用に確定済み（列の並びは [`render`] が
-/// [`ExportOptions::columns`] の順で見る）。
+/// One output row. All values are already fixed for display (the order of columns is looked at by
+/// [`render`] in the order of [`ExportOptions::columns`]).
 #[derive(Clone, Debug)]
 pub struct ExportRow {
     pub name: String,
-    /// 表示用のパス（[`DisplayPathFn`] が項目から組む）。
+    /// The path for display ([`DisplayPathFn`] builds it from the item).
     pub path: String,
-    /// 拡張子（先頭のドットを含まない）。フォルダーは空文字。
+    /// The extension (without the leading dot). An empty string for a folder.
     pub extension: String,
-    /// ファイルのバイト数。フォルダーは `None`（空欄で出す）。
+    /// The number of bytes of the file. `None` for a folder (output as blank).
     pub size: Option<u64>,
     pub modified: Option<SystemTime>,
     pub created: Option<SystemTime>,
-    /// `FILE_ATTRIBUTE_*` のビット集合（持たない FS は 0）。
+    /// The bit set of `FILE_ATTRIBUTE_*` (0 for an FS that has none).
     pub attributes: u32,
 }
 
 impl ExportRow {
-    /// `item` と、既に組み立て済みの表示用パスから 1 行を作る。
+    /// Builds one row from `item` and an already assembled display path.
     pub fn from_item(item: &FileItem, display_path: String) -> Self {
         let is_dir = item.is_dir();
         Self {
@@ -133,23 +134,26 @@ impl ExportRow {
     }
 }
 
-/// 行 1 つを「パス」列の文字列にする関数。presentation 側（クリップボードへのパスのコピーと
-/// 同じ規則）が組んでジョブへ渡す。第 1 引数は**その行の所在**（`is_dir`・`subkind` は項目から取る）。
+/// A function that turns one row into the string of the "Path" column. The presentation side (the
+/// same rule as copying a path to the clipboard) builds it and hands it to the job. The first
+/// argument is **the location of that row** (`is_dir` and `subkind` are taken from the item).
 ///
-/// 所在はジョブが組む（#2434）。トップレベルの行は対象確定時の
-/// [`ExportTarget::location`](crate::application::job_manager::jobs::ExportTarget::location)、
-/// 子の行は親の所在の `sibling_from_fs_path(&child.path)`。列挙が返す `item.path` は FS 境界の
-/// パスで、接続型 FS（SFTP / FTP / WebDAV / S3）とアーカイブではスキーム・ホスト・書庫の所在を
-/// 持たないので、項目の `path` だけから所在を読むとそれらが落ちる。
+/// The job builds the location (#2434). For a top-level row it is the
+/// [`ExportTarget::location`](crate::application::job_manager::jobs::ExportTarget::location) fixed
+/// when the target was determined, and for a child row it is `sibling_from_fs_path(&child.path)` of
+/// the parent's location. The `item.path` the enumeration returns is a path at the FS boundary, and
+/// on connection-type FSs (SFTP / FTP / WebDAV / S3) and archives it does not carry the scheme,
+/// host or archive location, so reading the location from the item's `path` alone drops them.
 ///
-/// **子の行も親の表示パスへ名前を継がず、この関数で項目そのものから作る。** 表示パスは FS で
-/// 形が違い（Google Drive / Box は `…open?id={id}` のような ID の URL、OneDrive は
-/// エンコード済みの webUrl）、名前を継ぐとどこも指さない文字列になる（PR レビュー指摘）。
+/// **A child row also does not inherit its name onto the parent's display path; it is built from
+/// the item itself with this function.** The display path differs in form per FS (for Google Drive
+/// / Box it is an ID URL such as `…open?id={id}`, for OneDrive it is an encoded webUrl), and
+/// inheriting the name yields a string that points nowhere (PR review finding).
 pub type DisplayPathFn = std::sync::Arc<dyn Fn(&VirtualPath, &FileItem) -> String + Send + Sync>;
 
-/// `FILE_ATTRIBUTE_READONLY` / `HIDDEN` / `SYSTEM` / `ARCHIVE` の順に立っているものを
-/// `R`/`H`/`S`/`A` で連結する。domain 層と同じく、`windows` クレートへ依存させないため
-/// 定数値を直接照合する。
+/// Of `FILE_ATTRIBUTE_READONLY` / `HIDDEN` / `SYSTEM` / `ARCHIVE`, the ones that are set, in that
+/// order, are concatenated as `R`/`H`/`S`/`A`. As in the domain layer, to avoid depending on the
+/// `windows` crate the constant values are matched directly.
 fn attribute_letters(attributes: u32) -> String {
     const FILE_ATTRIBUTE_READONLY: u32 = 0x0000_0001;
     const FILE_ATTRIBUTE_HIDDEN: u32 = 0x0000_0002;
@@ -172,13 +176,13 @@ fn attribute_letters(attributes: u32) -> String {
     letters
 }
 
-/// ローカル時刻へ変換して書式化する（`%Y-%m-%d %H:%M:%S`）。
+/// Converts to local time and formats it (`%Y-%m-%d %H:%M:%S`).
 fn format_local_time(time: SystemTime) -> String {
     let local: chrono::DateTime<chrono::Local> = time.into();
     local.format("%Y-%m-%d %H:%M:%S").to_string()
 }
 
-/// 列 1 つぶんの表示値を取り出す（空欄は空文字列）。
+/// Extracts the display value of one column (blank is an empty string).
 fn field_value(row: &ExportRow, column: ExportColumn) -> String {
     match column {
         ExportColumn::Name => row.name.clone(),
@@ -191,8 +195,8 @@ fn field_value(row: &ExportRow, column: ExportColumn) -> String {
     }
 }
 
-/// RFC 4180 に沿って、必要なときだけ値を `"` で囲む（区切り文字・`"`・CR・LF のいずれかを
-/// 含むとき）。内部の `"` は `""` に二重化する。
+/// Following RFC 4180, wraps a value in `"` only when needed (when it contains any of the
+/// delimiter, `"`, CR or LF). An inner `"` is doubled to `""`.
 fn quote_if_needed(value: &str, separator: u8) -> String {
     let needs_quote = value.as_bytes().contains(&separator)
         || value.contains('"')
@@ -204,7 +208,7 @@ fn quote_if_needed(value: &str, separator: u8) -> String {
     format!("\"{}\"", value.replace('"', "\"\""))
 }
 
-/// 1 行ぶんを区切り文字で継ぎ、CRLF で終端して `out` へ積む。
+/// Joins one row with the delimiter, terminates it with CRLF and pushes it onto `out`.
 fn write_row(out: &mut Vec<u8>, values: &[String], separator: u8) {
     for (i, value) in values.iter().enumerate() {
         if i > 0 {
@@ -215,14 +219,16 @@ fn write_row(out: &mut Vec<u8>, values: &[String], separator: u8) {
     out.extend_from_slice(b"\r\n");
 }
 
-/// 行の集合をオプションどおりの形式へ書式化する。
+/// Formats a set of rows into the format given by the options.
 ///
-/// 先頭に BOM（`options.bom` のとき `EF BB BF`）→ 見出し行 → 各データ行の順。値の書き換え
-/// （数式化対策など）はしない——それをするなら Excel 側の設定で防ぐべきもので、ここで
-/// 利用者のデータを黙って変えると別の問題（先頭に `'` が付いたまま検索に混ざる等）になる。
+/// In the order: BOM (`EF BB BF` when `options.bom`) -> heading row -> each data row. Rewriting of
+/// values (such as formula-injection countermeasures) is not done -- if that is to be done it
+/// should be prevented by the Excel-side setting, and silently changing the user's data here would
+/// cause another problem (such as a leading `'` staying on and mixing into searches).
 ///
-/// ジョブは全体を 1 度に組まず、[`render_header`] と [`render_row`] で 1 行ずつ書き出す
-/// （大きな一覧を全件メモリに積まないため）。`render` はその 2 つを繋いだものと常に一致する。
+/// The job does not build the whole thing at once but writes out one row at a time with
+/// [`render_header`] and [`render_row`] (so that a large list is not piled up entirely in memory).
+/// `render` always matches the two of them joined together.
 pub fn render(rows: &[ExportRow], options: &ExportOptions) -> Vec<u8> {
     let mut out = render_header(options);
     for row in rows {
@@ -238,7 +244,7 @@ fn separator_of(options: &ExportOptions) -> u8 {
     }
 }
 
-/// ファイルの先頭——BOM（`options.bom` のとき）と見出し行。
+/// The start of the file -- the BOM (when `options.bom`) and the heading row.
 pub fn render_header(options: &ExportOptions) -> Vec<u8> {
     let mut out = Vec::new();
     if options.bom {
@@ -249,7 +255,7 @@ pub fn render_header(options: &ExportOptions) -> Vec<u8> {
     out
 }
 
-/// データ 1 行（CRLF 終端）。
+/// One data row (CRLF-terminated).
 pub fn render_row(row: &ExportRow, options: &ExportOptions) -> Vec<u8> {
     let values: Vec<String> = options
         .columns
@@ -279,10 +285,10 @@ mod tests {
     }
 
     fn as_text(bytes: &[u8]) -> String {
-        String::from_utf8(bytes.to_vec()).expect("UTF-8 のはず")
+        String::from_utf8(bytes.to_vec()).expect("should be UTF-8")
     }
 
-    /// `,` `"` CR LF を含む値は囲まれ、内部の `"` は二重化される。
+    /// A value containing `,` `"` CR LF is wrapped, and an inner `"` is doubled.
     #[test]
     fn render_quotes_fields_with_separator_quote_and_newlines() {
         let rows = vec![ExportRow {
@@ -300,16 +306,19 @@ mod tests {
             columns: vec![ExportColumn::Name, ExportColumn::Path],
             recursive: false,
         };
-        // 引用符の中に改行があるので行へ割らない——見出し行の後ろをそのまま比べる。
+        // There is a line break inside the quotes, so do not split into lines -- compare what
+        // follows the heading row as it is.
         let text = as_text(&render(&rows, &options));
-        let (_, data) = text.split_once("\r\n").expect("見出し行があるはず");
+        let (_, data) = text
+            .split_once("\r\n")
+            .expect("there should be a heading row");
         assert_eq!(
             data, "\"a,b\"\"c\r\nd\",plain\r\n",
-            "区切り文字・引用符・CR・LF を含む値は囲まれ、内部の \" は二重化されるべき"
+            "a value containing the delimiter, a quote, CR or LF should be wrapped, and an inner \" should be doubled"
         );
     }
 
-    /// TSV ではタブ入りの値が囲まれ、カンマだけの値は囲まれない。
+    /// In TSV a value containing a tab is wrapped, and a value with only a comma is not wrapped.
     #[test]
     fn render_tsv_quotes_tab_but_not_comma() {
         let rows = vec![ExportRow {
@@ -328,14 +337,16 @@ mod tests {
             recursive: false,
         };
         let text = as_text(&render(&rows, &options));
-        let (_, data) = text.split_once("\r\n").expect("見出し行があるはず");
+        let (_, data) = text
+            .split_once("\r\n")
+            .expect("there should be a heading row");
         assert_eq!(
             data, "\"a\tb\"\tx,y\r\n",
-            "タブを含む値は囲まれ、カンマだけの値は TSV では囲まれないべき"
+            "a value containing a tab should be wrapped, and a value with only a comma should not be wrapped in TSV"
         );
     }
 
-    /// BOM の有無で先頭バイトが変わる。
+    /// The first bytes change depending on whether there is a BOM.
     #[test]
     fn render_bom_toggle() {
         let rows: Vec<ExportRow> = Vec::new();
@@ -363,11 +374,11 @@ mod tests {
         );
         assert!(
             without_bom.starts_with(ExportColumn::Name.header_label().as_bytes()),
-            "BOM 無しは見出しから始まるべき"
+            "without a BOM it should start with the heading"
         );
     }
 
-    /// 列順は `options.columns` のとおりで、各行は CRLF で終端される。
+    /// The column order follows `options.columns`, and each row is terminated with CRLF.
     #[test]
     fn render_follows_column_order_and_crlf() {
         let rows = vec![file_row("b.txt", "b.txt", 10)];
@@ -389,10 +400,13 @@ mod tests {
             )
         );
         assert_eq!(lines.next().unwrap(), "b.txt,b.txt");
-        assert!(bytes.ends_with(b"\r\n"), "最終行の後にも CRLF があるべき");
+        assert!(
+            bytes.ends_with(b"\r\n"),
+            "there should be a CRLF after the last line too"
+        );
     }
 
-    /// フォルダーはサイズと拡張子が空欄。
+    /// A folder has blank size and extension.
     #[test]
     fn directory_size_and_extension_are_blank() {
         let dir = ExportRow::from_item(
@@ -410,7 +424,7 @@ mod tests {
         assert_eq!(dir.extension, "");
     }
 
-    /// 日時を持たない項目は空欄。
+    /// An item without a date and time is blank.
     #[test]
     fn missing_dates_are_blank() {
         let rows = vec![ExportRow {
@@ -432,7 +446,7 @@ mod tests {
         assert_eq!(text.lines().nth(1).unwrap(), ",");
     }
 
-    /// 属性は R/H/S/A の順で連結される。
+    /// Attributes are concatenated in the order R/H/S/A.
     #[test]
     fn attributes_letters_in_rhsa_order() {
         const READONLY: u32 = 0x1;
@@ -448,12 +462,13 @@ mod tests {
         assert_eq!(attribute_letters(HIDDEN | ARCHIVE), "HA");
     }
 
-    /// 時刻の書式化そのもの（ローカル時刻・秒単位）。
+    /// The formatting of the time itself (local time, in units of seconds).
     #[test]
     fn format_local_time_uses_seconds_precision() {
         let t = SystemTime::UNIX_EPOCH + Duration::from_secs(0);
         let formatted = format_local_time(t);
-        // タイムゾーンで日付が前後しうるので、書式そのもの（長さと区切り文字）だけを見る。
+        // The date can shift with the time zone, so look only at the format itself (the length and
+        // the separators).
         assert_eq!(formatted.len(), "YYYY-mm-dd HH:MM:SS".len());
         assert_eq!(formatted.as_bytes()[4], b'-');
         assert_eq!(formatted.as_bytes()[7], b'-');

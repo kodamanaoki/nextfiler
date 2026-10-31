@@ -1,21 +1,24 @@
-//! コピー後の検証（#1387）。
+//! Verification after a copy (#1387).
 //!
-//! ジョブが転送で**実際に書いた**ファイルの `(出所, 着地)` を集め（[`VerifyTargets`]）、転送の
-//! 後で両側を読み直して SHA-256 で比べる（[`verify_targets`]）。結果は転送の一覧
-//! （[`UnfinishedItem`]）へ載せる行として返し、完了時の一覧・履歴・再試行に乗せる。
+//! Collects the `(source, landing)` of the files the job **actually wrote** in a transfer
+//! ([`VerifyTargets`]), and after the transfer reads both sides again and compares them with
+//! SHA-256 ([`verify_targets`]). The result is returned as rows to put in the transfer's list
+//! ([`UnfinishedItem`]), which ride on the list at completion, the history and retry.
 //!
-//! # 「不一致」と「比べられなかった」を分ける（#879 の教訓）
+//! # Separate "mismatch" from "could not be compared" (the lesson of #879)
 //!
-//! 不一致は破損・改ざんを疑わせる強い主張なので、**両側を最後まで読めて比べた結果**にだけ
-//! 使う。どちらかを読めなかったものは [`UnfinishedKind::VerifyUnreadable`] へ、ファイル単位の
-//! 着地を名指せない転送（サーバー内コピー）は [`UnfinishedKind::NotVerified`] へ分ける。
+//! A mismatch is a strong claim that suggests corruption or tampering, so it is used **only for the
+//! result of reading both sides to the end and comparing them**. What could not be read on either
+//! side goes to [`UnfinishedKind::VerifyUnreadable`], and a transfer that cannot name the landing
+//! per file (a server-side copy) goes to [`UnfinishedKind::NotVerified`].
 //!
-//! # 宛先はキャッシュを迂回して読む
+//! # The destination is read bypassing the cache
 //!
-//! 宛先は [`FileSystem::open_read_for_verify`] で開く。書いた直後に普通に開くと、書き込みで
-//! 載ったキャッシュを読むだけになり、記憶装置へ届いたバイト列を照合できない。出所は鍵を
-//! 尋ねられる入口（[`FileSystem::open_read_with_password`]）で開く——暗号化書庫からのコピーも
-//! 検証できるように。
+//! The destination is opened with [`FileSystem::open_read_for_verify`]. If it were opened normally
+//! right after writing, it would only read the cache that the write put there, and the bytes that
+//! reached the storage could not be checked. The source is opened through the entry point that can
+//! be asked for a key ([`FileSystem::open_read_with_password`]) — so that a copy from an encrypted
+//! archive can be verified too.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -31,48 +34,53 @@ use crate::domain::file_system::{
 
 pub use crate::domain::file_system::VerifyPair;
 
-/// 照合に使うアルゴリズム。重複検索・内容比較と同じ SHA-256。
+/// The algorithm used for the comparison. The same SHA-256 as duplicate search and content
+/// comparison.
 const VERIFY_HASH: HashAlgorithm = HashAlgorithm::Sha256;
 
-/// 転送 1 グループ（同じ出所 FS の項目の塊）ぶんの、検証対象の収集結果。
+/// The collected verification targets for one transfer group (a block of items on the same source
+/// FS).
 pub enum VerifyTargets {
-    /// ファイル単位の着地を名指せた転送。`pairs` は配下を含み、**フォルダーも含みうる**
-    /// （ネイティブ転送の捕捉はフォルダーも返す。ファイルへの絞り込みは [`verify_targets`]）。
+    /// A transfer whose landing could be named per file. `pairs` includes the items below, and
+    /// **can also include folders** (the capture of a native transfer also returns folders.
+    /// Narrowing to files is done by [`verify_targets`]).
     Pairs {
         src_fs: Arc<dyn FileSystem>,
         pairs: Vec<VerifyPair>,
     },
-    /// サーバー内コピーなど、ファイル単位の着地を名指せない転送。検証できなかったことを
-    /// 報せるため、投入時のトップレベル項目だけを持つ。
+    /// A transfer whose landing cannot be named per file, such as a server-side copy. It holds only
+    /// the top-level items at submission, in order to report that verification could not be done.
     NotVerifiable {
-        /// 行の出所 FS（#2648。再試行の owner 引き当てに使う）。
+        /// The source FS of the row (#2648. Used to look up the owner for retry).
         src_fs: Arc<dyn FileSystem>,
         srcs: Vec<PathBuf>,
         names: Vec<String>,
     },
 }
 
-/// 比べる 1 ファイル（フォルダーを除いた後）。
+/// One file to compare (after removing folders).
 struct Job {
     src_fs: Arc<dyn FileSystem>,
     pair: VerifyPair,
     size: u64,
 }
 
-/// 1 ファイルを比べた結末。
+/// The outcome of comparing one file.
 enum Verdict {
     Match,
     Mismatch,
     Unreadable(AppError),
 }
 
-/// 集めた対を読み直して比べ、一覧へ載せる行を返す。
+/// Re-reads the collected pairs, compares them, and returns the rows to put in the list.
 ///
-/// 一致したファイルは行にしない。戻り値の `Result` が `Err` になるのはキャンセルだけで、
-/// そのときもそれまでに見つかった行は返す（不一致を見つけた後で止めても、見つけたことは残す）。
+/// A file that matched does not become a row. The `Result` of the return value becomes `Err` only
+/// on cancellation, and even then the rows found so far are returned (even if it stops after
+/// finding a mismatch, the finding is kept).
 ///
-/// 進捗は [`ByteProgressScope::Verify`] で、検証段階の総量（対象ファイルの合計の 2 倍＝出所と
-/// 宛先の両方を読む）に対する処理済み量を送る。
+/// Progress is sent with [`ByteProgressScope::Verify`] as the processed amount against the total of
+/// the verification stage (twice the sum of the target files = reading both the source and the
+/// destination).
 pub fn verify_targets(
     targets: Vec<VerifyTargets>,
     dest_fs: &dyn FileSystem,
@@ -84,7 +92,7 @@ pub fn verify_targets(
     let mut issues = UnfinishedRows::new();
     let mut jobs = Vec::new();
 
-    // 段階 1: フォルダーを除き、大きさを引く（総量を先に出すため）。
+    // Stage 1: remove folders and look up sizes (to give the total first).
     for target in targets {
         match target {
             VerifyTargets::Pairs { src_fs, pairs } => {
@@ -125,7 +133,7 @@ pub fn verify_targets(
         }
     }
 
-    // 段階 2: 1 件ずつ両側を読む。
+    // Stage 2: read both sides one at a time.
     let total_items = jobs.len();
     let total_bytes: u64 = jobs.iter().map(|j| j.size.saturating_mul(2)).sum();
     let mut done_bytes: u64 = 0;
@@ -172,7 +180,7 @@ fn unreadable(error: &AppError) -> UnfinishedKind {
     }
 }
 
-/// 1 ファイルを比べる。`progress` には両側合わせた読み取り済みバイト数を渡す。
+/// Compares one file. `progress` is given the number of bytes read on both sides combined.
 fn compare(
     job: &Job,
     dest_fs: &dyn FileSystem,
@@ -180,7 +188,7 @@ fn compare(
     cancel: Option<&AtomicBool>,
     progress: &dyn Fn(u64),
 ) -> Verdict {
-    // 大きさが違えば読むまでもない（読み直しは往復とダウンロードを伴う）。
+    // If the sizes differ there is no need to read (re-reading involves round trips and downloads).
     match dest_fs.get_item(&job.pair.dest) {
         Ok(dest) if dest.size != job.size => return Verdict::Mismatch,
         Ok(_) => {}
@@ -254,7 +262,7 @@ mod tests {
             .count()
     }
 
-    /// 同じ中身は行にならない。
+    /// Identical content does not become a row.
     #[test]
     fn identical_bytes_produce_no_row() {
         let dest = fs_with(DEST, b"abcd");
@@ -263,7 +271,8 @@ mod tests {
         assert!(rows.is_empty(), "{rows:?}");
     }
 
-    /// 大きさが同じで中身が 1 バイト違えば不一致。ハッシュを比べていない実装は落ちる。
+    /// If the size is the same but the content differs by one byte, it is a mismatch. An
+    /// implementation that does not compare the hashes fails.
     #[test]
     fn verify_reports_mismatch_when_dest_bytes_differ() {
         let dest = fs_with(DEST, b"abce");
@@ -274,7 +283,7 @@ mod tests {
         assert_eq!(rows[0].src, PathBuf::from(SRC));
     }
 
-    /// 宛先を読めなかったものは「不一致」ではなく「検証できず」（#879）。
+    /// What could not read the destination is "could not verify", not "mismatch" (#879).
     #[test]
     fn verify_counts_unreadable_separately_from_mismatch() {
         let dest = fs_with(DEST, b"abcd");
@@ -289,7 +298,7 @@ mod tests {
         );
     }
 
-    /// 出所の大きさを引けなかったものも「検証できず」。
+    /// What could not look up the source size is also "could not verify".
     #[test]
     fn unreadable_source_metadata_is_not_a_mismatch() {
         let src = fs_with(SRC, b"abcd");
@@ -302,7 +311,8 @@ mod tests {
         ));
     }
 
-    /// 大きさが違えば、どちらも読まずに不一致とする（読む往復を省く）。
+    /// If the sizes differ, it is a mismatch without reading either (saving the round trips of
+    /// reading).
     #[test]
     fn verify_size_mismatch_short_circuits() {
         let src = fs_with(SRC, b"abcd");
@@ -313,7 +323,7 @@ mod tests {
         assert_eq!(opened(&dest), 0);
     }
 
-    /// フォルダーは比べない（ネイティブ転送の捕捉はフォルダーも返す）。
+    /// Folders are not compared (the capture of a native transfer also returns folders).
     #[test]
     fn folders_are_skipped() {
         let src = fs_with(SRC, b"abcd");
@@ -326,12 +336,13 @@ mod tests {
         let (rows, res) = run(src.clone(), dest.as_ref(), vec![dir_pair, pair()]);
         assert!(res.is_ok());
         assert!(rows.is_empty(), "{rows:?}");
-        // 読んだのはファイル 1 件ぶんだけ。
+        // Only one file was read.
         assert_eq!(opened(&src), 1);
     }
 
-    /// 宛先は検証用の入口（キャッシュを迂回する）で開く。`open_read` で済ませると、
-    /// ローカルでは書いたばかりのキャッシュを読むだけになる。
+    /// The destination is opened through the entry point for verification (which bypasses the
+    /// cache). If `open_read` were used, locally it would only read the cache that was just
+    /// written.
     #[test]
     fn destination_is_read_through_the_verify_entry() {
         struct Spy {
@@ -382,7 +393,8 @@ mod tests {
         assert_eq!(*dest.verify_opens.lock().unwrap(), 1);
     }
 
-    /// 宛先の名前が出所と違う対だけ、行へ着地名が載る（再試行がその名前へ向く。#1387）。
+    /// Only for a pair whose destination name differs from the source does the row carry the
+    /// landing name (retry points at that name. #1387).
     #[test]
     fn into_unfinished_carries_the_landed_name_only_when_it_differs() {
         let same = pair().into_unfinished(UnfinishedKind::VerifyMismatch);
@@ -395,7 +407,8 @@ mod tests {
         assert_eq!(row.name, "a.txt");
     }
 
-    /// 着地を名指せない転送は、黙って成功にせず「未検証」の行にする。
+    /// A transfer that cannot name the landing is not silently made a success but becomes a "not
+    /// verified" row.
     #[test]
     fn not_verifiable_groups_become_not_verified_rows() {
         let dest = MockFileSystem::new(vec![]);
@@ -419,7 +432,8 @@ mod tests {
         assert_eq!(rows[0].name, "a.txt");
     }
 
-    /// 進捗は検証段階のスコープで、総量は両側ぶん（2 倍）。最後は総量に達する。
+    /// Progress is in the scope of the verification stage, and the total covers both sides (twice).
+    /// The last one reaches the total.
     #[test]
     fn progress_uses_the_verify_scope_and_counts_both_sides() {
         let dest = fs_with(DEST, b"abcd");
@@ -446,7 +460,7 @@ mod tests {
         assert_eq!((last.total_items, last.processed_items), (1, 1));
     }
 
-    /// キャンセルは `Err` で返るが、それまでに見つかった行は残る。
+    /// Cancellation is returned as `Err`, but the rows found so far remain.
     #[test]
     fn cancellation_keeps_rows_found_so_far() {
         let src = Arc::new(MockFileSystem::new(vec![SRC, "C:\\src\\b.txt"]));
@@ -471,7 +485,7 @@ mod tests {
             dest.as_ref(),
             None,
             Some(&cancel),
-            // 1 件目を終えた（処理済み 1 件）時点で止める。
+            // Stop at the moment the first one is finished (1 processed).
             &|info| {
                 if info.processed_items == 1 {
                     cancel.store(true, Ordering::Relaxed);

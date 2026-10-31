@@ -1,36 +1,41 @@
-//! フォルダーサイズのオンデマンド計算（#39）。
+//! On-demand computation of folder sizes (#39).
 //!
-//! 一覧が持つ `FileItem::size` は**そのフォルダー自身のサイズ**（多くの FS で 0）でしかない。
-//! 「このフォルダーは何バイトか」を答えるには配下を全部列挙して足すしかなく、それは
-//! ネットワーク越しでは数十秒かかりうる。だから UI スレッドでは決してやらず、
-//! [`FolderSizeJob`](crate::application::job_manager::FolderSizeJob) から呼ぶ
-//! （`Path::exists()` ひとつで SMB が 47 秒ブロックした #1198 と同じ轍）。
+//! The `FileItem::size` that the list holds is only **the size of the folder itself** (0 on many
+//! FSs). To answer "how many bytes is this folder", there is no way but to enumerate everything
+//! below it and add it up, and that can take tens of seconds over a network. So it is never done on
+//! the UI thread, and it is called from
+//! [`FolderSizeJob`](crate::application::job_manager::FolderSizeJob) (the same rut as #1198, where
+//! a single `Path::exists()` blocked SMB for 47 seconds).
 //!
-//! 列挙しかしないので、`list_directory` を持つ FS すべて（ローカル / アーカイブ内 /
-//! クラウド / 接続型）でそのまま動く。
+//! It only enumerates, so it works as it is on every FS that has `list_directory` (local / inside
+//! an archive / cloud / connection).
 //!
-//! **フォルダーは、中身を透過的に読めない reparse point には降りない**（#2409。判定は
-//! [`crate::domain::file_system::FileItem::is_opaque_reparse_point`]、コピー・同期・重複検索と
-//! 同じ #2402 の基準）。ジャンクション / シンボリックリンクに加え、DFS link（降りると DFS
-//! クライアントが別の共有を列挙し、選んだ木の外＝別のサーバー・ボリュームの中身まで数える）・
-//! HSM・ProjFS などの名前代理でないフォルダーも飛ばす。透過 tag のフォルダー（expose モードの
-//! Cloud Files）は降りる。DFS 名前空間のルートは 0 バイト＋但し書きになる（リンク先は、その
-//! DFS link 自体を起点に選べば下の例外で測れる）。
+//! **A folder does not descend into a reparse point whose content cannot be read transparently**
+//! (#2409. The judgment is [`crate::domain::file_system::FileItem::is_opaque_reparse_point`], the
+//! same #2402 criterion as copy, sync and duplicate search). In addition to junctions / symbolic
+//! links, it also skips folders that are not name surrogates, such as a DFS link (descending makes
+//! the DFS client enumerate another share, and the content of another server or volume outside the
+//! chosen tree would be counted), HSM, and ProjFS. A folder with a transparent tag (Cloud Files in
+//! expose mode) is descended into. The root of a DFS namespace becomes 0 bytes plus a caveat (the
+//! link target can be measured by the exception below if that DFS link itself is chosen as the
+//! starting point).
 //!
-//! **ファイルは名前代理だけ飛ばす**（[`crate::domain::file_system::FileItem::is_link_reparse_point`],
-//! #1481）。ファイルは数えるだけで中身を読まない（列挙のサイズと、属性オープンでの占有 probe
-//! だけ）ので、AppExecLink は 0 バイトとして、HSM のファイルは論理サイズで数えてよい。
-//! tag を持たない FS（0）はどちらでもリンク扱い。なお OneDrive などクラウドのプレースホルダーは
-//! 本アプリの既定モードでは reparse に見えないので、この区別に関係なく数えられる
-//! （[`crate::domain::file_system::FileItem::is_reparse_point`] の表, #2397）。
-//! `LocalFileSystem` はジャンクションも通常の `Directory` として返すため、辿ると junction cycle
-//! （例: `C:\Users\...\Application Data`）で走査が終わらない。加えて実体を二重に数えることに
-//! なる（リンク先は本来の場所でも数えられる）。飛ばした件数は
-//! [`FolderSizeTotals::skipped_links`] に残し、黙って落とさない。
+//! **A file skips only name surrogates**
+//! ([`crate::domain::file_system::FileItem::is_link_reparse_point`], #1481). A file is only counted
+//! and its content is not read (only the enumerated size and the occupancy probe by attribute
+//! open), so AppExecLink may be counted as 0 bytes and an HSM file by its logical size. An FS that
+//! has no tag (0) treats it as a link either way. Also, cloud placeholders such as OneDrive do not
+//! look like reparse in this application's default mode, so they are counted regardless of this
+//! distinction (the table of [`crate::domain::file_system::FileItem::is_reparse_point`], #2397).
+//! `LocalFileSystem` returns junctions as ordinary `Directory` too, so following them would never
+//! finish the scan because of a junction cycle (for example `C:\Users\...\Application Data`). It
+//! would also count the real thing twice (the link target is also counted at its original place).
+//! The skipped count is kept in [`FolderSizeTotals::skipped_links`] and not dropped silently.
 //!
-//! ただし**ユーザーが明示的に選んだ起点だけは、それ自体が reparse point でも 1 回降りる**。
-//! 「このジャンクションの中身は何バイトか」と尋ねられて 0 と答えるのは答えになっていない。
-//! 起点の中で出会う reparse point は上の規則どおり飛ばすので、循環には入らない。
+//! However, **only a starting point the user explicitly chose is descended into once even if it is
+//! itself a reparse point**. Answering 0 to "how many bytes is the content of this junction" is not
+//! an answer. Reparse points met inside the starting point are skipped by the rule above, so a
+//! cycle is not entered.
 
 use crate::application::roles_updater::RoleResolver;
 use crate::application::subtree_mask::SubtreeMask;
@@ -40,44 +45,47 @@ use crate::domain::virtual_path::VirtualPath;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// 集計の対象 1 件（選択項目 1 つ）。
+/// One target of aggregation (one selected item).
 ///
-/// 表示名を運ぶのはパスから導けない FS があるため（Google Drive の `gdrive://{id}`。#467 と
-/// 同じ理由）。`size` は一覧が持つ値で、ファイルのときだけ意味を持つ。
+/// The display name is carried because some FS cannot derive it from the path (`gdrive://{id}` of
+/// Google Drive. The same reason as #467). `size` is the value the list holds and has meaning only
+/// for a file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FolderSizeTarget {
     pub path: VirtualPath,
     pub name: String,
-    /// 一覧が持つサイズ。フォルダーでは無意味（走査して求め直す）。
+    /// The size the list holds. Meaningless for a folder (it is scanned and obtained again).
     pub size: u64,
     pub is_dir: bool,
-    /// 永続キャッシュ（#1415）のキー。`canonical_url_of` が作る正規 URL 文字列で、
-    /// フォルダーだけ `Some`（ファイルはキャッシュしない）。
+    /// The key of the persistent cache (#1415). The canonical URL string made by
+    /// `canonical_url_of`, and `Some` only for folders (files are not cached).
     pub cache_key: Option<String>,
-    /// このフォルダー自身の最終更新日時。キャッシュへ記録するときの mtime 照合用
-    /// （`FolderSizeCache::lookup` 参照）。投入時は一覧が持つ値だが、**ローカル
-    /// （`VirtualPath::Physical`）のフォルダーは `FolderSizeJob::execute` が計算の前に
-    /// 直接 stat した値（`query::direct_modified`）へ置き換えて記録する**（#2327）。ローカル
-    /// NTFS では、子フォルダーの中身が変わっても親を列挙したときの子の更新日時が無期限に古い
-    /// ままで、一覧の値どうしの照合では陳腐化を検知できないため。クラウド・書庫・接続型は
-    /// 一覧の値のまま。取得できない FS では `None`。
+    /// The last modification time of this folder itself. For matching the mtime when recording to
+    /// the cache (see `FolderSizeCache::lookup`). At submission it is the value the list holds, but
+    /// **for a local (`VirtualPath::Physical`) folder, `FolderSizeJob::execute` replaces it before
+    /// the computation with the value stat-ed directly (`query::direct_modified`) and records
+    /// that** (#2327). Because on a local NTFS the child's modification time when the parent is
+    /// enumerated stays old indefinitely even if the content of a child folder changes, staleness
+    /// cannot be detected by matching values of the list with each other. Cloud, archive and
+    /// connection ones keep the list's value. `None` on an FS that cannot provide it.
     pub modified: Option<std::time::SystemTime>,
 }
 
-/// ファイル 1 件のディスク占有の実測値（#1481）。
+/// The measured disk allocation of one file (#1481).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FileAllocation {
-    /// 実際にディスクを占める量（NTFS 圧縮・スパース・クラウドのオンライン専用を反映）。
+    /// The amount that actually occupies the disk (reflecting NTFS compression, sparse files, and
+    /// cloud online-only).
     pub allocated: u64,
-    /// ハードリンクの同一性（ボリュームのシリアル, FileId128）。リンク数が 2 以上のときだけ
-    /// `Some`。同じ値の名前は同じ実体なので占有は 1 回だけ数える。
+    /// Identity of a hard link (volume serial, FileId128). `Some` only when the link count is 2 or
+    /// more. Names with the same value are the same entity, so the allocation is counted only once.
     pub link_id: Option<(u64, u128)>,
 }
 
-/// ディスク占有の計測器（#1481）。
+/// The instrument that measures disk allocation (#1481).
 ///
-/// `seen` は対象をまたいで重複を除くためのもので、ジョブが 1 個作って全対象で使い回す。
-/// `probe` はファイル 1 件のハンドルを開くので、UI スレッドで呼ばせてはならない。
+/// `seen` is for removing duplicates across targets, and the job makes one and reuses it for all
+/// targets. `probe` opens a handle for one file, so it must not be called on the UI thread.
 pub struct AllocationTally<'a> {
     pub probe: &'a dyn Fn(&std::path::Path) -> Result<FileAllocation, AppError>,
     pub seen: HashSet<(u64, u128)>,
@@ -91,7 +99,8 @@ impl<'a> AllocationTally<'a> {
         }
     }
 
-    /// `path` の占有を `totals` へ足す。取れなければ論理サイズで代用して `alloc_unknown` に数える。
+    /// Adds the allocation of `path` to `totals`. If it cannot be obtained, the logical size is
+    /// substituted and counted in `alloc_unknown`.
     fn add_file(&mut self, totals: &mut FolderSizeTotals, path: &std::path::Path, logical: u64) {
         match (self.probe)(path) {
             Ok(a) => match a.link_id {
@@ -106,36 +115,38 @@ impl<'a> AllocationTally<'a> {
     }
 }
 
-/// 集計結果。
+/// The aggregation result.
 ///
-/// `bytes` 以外を持つのは、数字が何を含んで何を含まないかを言えるようにするため。
-/// エクスプローラーの「サイズ」と食い違ったとき、読めなかった枝があったのか、リンクを
-/// 飛ばしたのかが分からないと、ユーザーはどちらが正しいのか判断できない。
+/// It holds things other than `bytes` so that it can say what the number includes and what it does
+/// not. When it disagrees with Explorer's "Size", unless it is known whether a branch could not be
+/// read or links were skipped, the user cannot judge which is right.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FolderSizeTotals {
-    /// 合計バイト数（ファイルのサイズの総和）。
+    /// Total bytes (the sum of file sizes).
     pub bytes: u64,
-    /// 数えたファイル数。
+    /// Number of files counted.
     pub files: usize,
-    /// 数えたフォルダー数（起点自身は含まない）。
+    /// Number of folders counted (the starting point itself is not included).
     pub dirs: usize,
-    /// 列挙に失敗して走査できなかったフォルダーの件数（アクセス拒否・通信断など）。
-    /// その枝のバイト数は `bytes` に入っていない。
+    /// Number of folders that could not be scanned because enumeration failed (access denied,
+    /// communication loss, and so on). The bytes of that branch are not in `bytes`.
     pub unreadable: usize,
-    /// 降りずに飛ばした reparse point の件数（モジュールドキュメント参照）。
+    /// Number of reparse points skipped without descending (see the module documentation).
     pub skipped_links: usize,
-    /// ディスク占有の合計（#1481）。`AllocationTally` を渡した計測でだけ求める。
-    /// ハードリンクは 1 回だけ数え、占有を取れなかったファイルは論理サイズで代用する。
-    /// tally が無い計測では `allocated` / `deduped_links` / `alloc_unknown` は 0。
+    /// Total disk allocation (#1481). Obtained only by a measurement that is given an
+    /// `AllocationTally`. A hard link is counted only once, and a file whose allocation could not
+    /// be obtained is substituted by the logical size. In a measurement without a tally,
+    /// `allocated` / `deduped_links` / `alloc_unknown` are 0.
     pub allocated: u64,
-    /// 既出のハードリンクとして占有を足さなかった件数。
+    /// Number of items whose allocation was not added because they were already-seen hard links.
     pub deduped_links: usize,
-    /// 占有を取れず論理サイズで代用した件数。
+    /// Number of items whose allocation could not be obtained and was substituted by the logical
+    /// size.
     pub alloc_unknown: usize,
 }
 
 impl FolderSizeTotals {
-    /// 別の集計結果を足し込む（対象が複数ある場合の総計用）。
+    /// Adds in another aggregation result (for the grand total when there are several targets).
     pub fn add(&mut self, other: Self) {
         self.bytes = self.bytes.saturating_add(other.bytes);
         self.files += other.files;
@@ -147,56 +158,64 @@ impl FolderSizeTotals {
         self.alloc_unknown += other.alloc_unknown;
     }
 
-    /// 数字に但し書きが要るか（読めなかった枝・飛ばしたリンクがあるか）。
-    /// 占有の代用（`alloc_unknown`）は含めない（キャッシュの可否は論理の完全性だけで決める）。
+    /// Whether the number needs a caveat (whether there was a branch that could not be read or a
+    /// link that was skipped). The substitution of allocation (`alloc_unknown`) is not included
+    /// (whether to cache is decided only by logical completeness).
     pub fn is_partial(&self) -> bool {
         self.unreadable > 0 || self.skipped_links > 0
     }
 }
 
-/// 対象 1 件の結果。
+/// The result for one target.
 ///
-/// **1 件の失敗でバッチを捨てない**（#643 の `FileHashEntry` と同じ判断）。読めないフォルダーが
-/// 混ざっても他の対象の結果は返し、失敗は文言として残す。`AppError` は `Clone` できず、
-/// UI スレッドへ渡すにはどのみち文字列化が要る。
+/// **A failure of one item does not discard the batch** (the same decision as `FileHashEntry` of
+/// #643). Even if an unreadable folder is mixed in, the results of the other targets are returned
+/// and the failure is kept as a message. `AppError` cannot be `Clone`d, and handing it to the UI
+/// thread needs conversion to a string anyway.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FolderSizeEntry {
     pub target: FolderSizeTarget,
     pub outcome: Result<FolderSizeTotals, String>,
 }
 
-/// 占有モード（tally あり）で、1 フォルダー内でも途中経過を出すファイル数の間隔（#1481）。
-/// probe は 1 件約 70µs かかり、10 万件のフォルダーでは数秒間 `progress` が呼ばれず
-/// 止まって見えるため。tally 無しは従来どおりフォルダー境界だけ。
+/// In allocation mode (with a tally), the interval, in number of files, at which intermediate
+/// progress is emitted even within one folder (#1481). A probe takes about 70µs per item, and in a
+/// folder of 100,000 items `progress` would not be called for several seconds and it would look
+/// stopped. Without a tally, as before, only at folder boundaries.
 const ALLOC_PROGRESS_EVERY_FILES: usize = 256;
 
-/// `root` 配下を再帰的に列挙し、合計サイズを求める。
+/// Recursively enumerates below `root` and obtains the total size.
 ///
-/// - `cancel` が立ったら [`AppError::OperationCancelled`] で抜ける。判定はフォルダー境界ごとで、
-///   `list_directory` にもトークンを渡すのでバッチ境界でも効く。
-/// - **起点自身が列挙できないときだけ `Err`** を返す。「サイズが分からなかった」と
-///   「配下の一部が読めなかった」は別物で、後者は [`FolderSizeTotals::unreadable`] に数えて
-///   走査を続ける（読めた分の合計は返す価値がある）。
-/// - `progress` にはフォルダーを 1 つ読み終えるたびに、その時点の累計を渡す。呼び出し側が
-///   間引く前提で、ここでは間引かない。
-/// - `mask` は保持フィルター（#1347・#2229）の照合語。`Some` でトークンが残っていれば、
-///   **ファイルだけ**一致したものに絞って `files` / `bytes` へ足す。フォルダーは絞らず必ず
-///   辿る（`dirs` の数え方は変えない）——「配下の一致しないファイルまで含めた総量」ではなく
-///   「マスクに合う分だけ」を答えるための絞り込みであって、木の形そのものを刈るわけではない。
-///   `mask` が `None`、または `SubtreeMask::is_empty()` なら絞らない。メタデータ条件（`width:` 等,
-///   #2577）は `metadata` で 1 件ずつ読んで評価し、読むマスクではファイルごとにもキャンセルを見る。
+/// - When `cancel` is set, it exits with [`AppError::OperationCancelled`]. The check is at every
+///   folder boundary, and the token is also passed to `list_directory`, so it works at batch
+///   boundaries too.
+/// - **`Err` is returned only when the starting point itself cannot be enumerated.** "The size is
+///   unknown" and "a part below could not be read" are different things, and the latter is counted
+///   in [`FolderSizeTotals::unreadable`] and the scan continues (the total of what could be read is
+///   worth returning).
+/// - `progress` is given the cumulative total at that point every time one folder is finished. It
+///   assumes the caller thins it out, and it is not thinned here.
+/// - `mask` is the matching term of the held filter (#1347, #2229). If it is `Some` and tokens
+///   remain, **only files** that match are narrowed to and added to `files` / `bytes`. Folders are
+///   not narrowed and are always followed (the way `dirs` is counted does not change) — it is a
+///   narrowing to answer "only the part that fits the mask" rather than "the total including even
+///   non-matching files below", and it does not prune the shape of the tree itself. If `mask` is
+///   `None` or `SubtreeMask::is_empty()`, it does not narrow. Metadata conditions (`width:` and so
+///   on, #2577) are read and evaluated one item at a time with `metadata`, and with a mask that
+///   reads, cancellation is also checked for each file.
 ///
-/// - `alloc` が `Some` ならディスク占有も求める（#1481）。数えるファイルごとに probe し、
-///   **ファイル 1 件ごとにキャンセルを見る**（tally 無しはフォルダー境界のみ）。進捗も
-///   `ALLOC_PROGRESS_EVERY_FILES` 件ごとに出す。
+/// - If `alloc` is `Some`, the disk allocation is also obtained (#1481). It probes for each file
+///   counted, and **checks cancellation for each file** (without a tally, only at folder
+///   boundaries). Progress is also emitted every `ALLOC_PROGRESS_EVERY_FILES` items.
 ///
-/// reparse point の扱いはモジュールドキュメントのとおり。フォルダーは
+/// The treatment of reparse points is as in the module documentation. A folder
 /// [`FileItem::is_opaque_reparse_point`](crate::domain::file_system::FileItem::is_opaque_reparse_point)
-/// で降りるかを決め（#2409）、ファイルは名前代理だけ飛ばす（#1481）。tag を持たない FS（0）は
-/// どちらでもリンク扱い。
+/// decides whether to descend (#2409), and a file skips only name surrogates (#1481). An FS that
+/// has no tag (0) treats it as a link either way.
 ///
-/// 再帰ではなく明示スタックで持つのは、深い階層でネイティブスタックを溢れさせないため
-/// （アーカイブやクラウドのパスは Windows のパス長制限に縛られない）。
+/// It is held in an explicit stack rather than recursion so as not to overflow the native stack in
+/// a deep hierarchy (paths in archives and the cloud are not bound by the Windows path length
+/// limit).
 pub fn measure_tree(
     fs: &dyn FileSystem,
     root: &VirtualPath,
@@ -206,16 +225,18 @@ pub fn measure_tree(
     metadata: &dyn RoleResolver,
     mut alloc: Option<&mut AllocationTally<'_>>,
 ) -> Result<FolderSizeTotals, AppError> {
-    // 1 回だけ組んで走査全体で使い回す（項目ごとに組むと小文字化やタイムゾーン解決が
-    // 項目数ぶん繰り返される。`ItemCondition::matcher` のドキュメントと同じ理由）。
+    // Build once and reuse for the whole scan (building per item would repeat lowercasing and time
+    // zone resolution as many times as there are items. The same reason as the documentation of
+    // `ItemCondition::matcher`).
     let matcher = mask.filter(|m| !m.is_empty()).map(|m| m.matcher(metadata));
-    // メタデータ条件（#2577）の読み取りは 1 件ずつハンドラーを起動する I/O なので、
-    // フォルダー境界の確認だけでは止まるのが遅い。ファイルごとにも確認する。
+    // Reading metadata conditions (#2577) is I/O that starts a handler for each item, so
+    // checking only at folder boundaries is slow to stop. Check for each file too.
     let reads_metadata = mask.is_some_and(SubtreeMask::reads_metadata);
 
     let mut totals = FolderSizeTotals::default();
     let mut pending = vec![root.clone()];
-    // 起点だけは扱いが違う（列挙失敗が `Err`）。最初に取り出す 1 つがそれ。
+    // Only the starting point is handled differently (an enumeration failure is `Err`). The first
+    // one taken out is that.
     let mut root_pending = true;
 
     while let Some(dir) = pending.pop() {
@@ -239,9 +260,10 @@ pub fn measure_tree(
             if item.file_type == FileType::ParentDir {
                 continue;
             }
-            // フォルダーは中身を透過的に読めない reparse point すべてで止め（#2409。DFS link は別の
-            // 共有を数え、HSM・ProjFS は降りると 1920 か取り戻しになる）、ファイルは名前代理だけ
-            // 飛ばす（数えるだけで中身を読まないので、AppExecLink は 0 バイトとして数えてよい。#1481）。
+            // A folder stops at every reparse point whose content cannot be read transparently
+            // (#2409. A DFS link counts another share, and descending into HSM / ProjFS ends in
+            // 1920 or a recall), and a file skips only name surrogates (it is only counted and its
+            // content is not read, so AppExecLink may be counted as 0 bytes. #1481).
             if item.is_link_reparse_point()
                 || (item.file_type.is_dir() && item.is_opaque_reparse_point())
             {
@@ -250,7 +272,8 @@ pub fn measure_tree(
             }
             if item.file_type.is_dir() {
                 totals.dirs += 1;
-                // 子の導出はダブルクリック・ナビゲートと同一（`ApplyViewPropsJob` と同じ単一ソース）。
+                // Child derivation is the same as double-click / navigate (a single source with
+                // `ApplyViewPropsJob`).
                 pending.push(dir.child_for_listing_item(&item.path.to_string_lossy(), &item.name));
             } else {
                 if let Some(matcher) = &matcher {
@@ -258,8 +281,8 @@ pub fn measure_tree(
                         return Err(AppError::OperationCancelled);
                     }
                     if !matcher.matches(&item) {
-                        // 一致しないファイルは黙って飛ばす（読めなかったわけではないので
-                        // `unreadable` には数えない）。
+                        // Files that do not match are skipped silently (it was not that they could
+                        // not be read, so they are not counted in `unreadable`).
                         continue;
                     }
                 }
@@ -285,19 +308,23 @@ pub fn measure_tree(
     Ok(totals)
 }
 
-/// 対象 1 件を測る。フォルダーは [`measure_tree`] で走査し、ファイルは一覧が持つサイズを返す。
+/// Measures one target. A folder is scanned with [`measure_tree`], and a file returns the size the
+/// list holds.
 ///
-/// ファイルを混ぜて選べるのは「選択したものの合計は何バイトか」に答えるため。ファイル側で
-/// 改めて `get_item` を叩かないのは、一覧の値で足りるうえ、クラウドでは 1 件 1 往復になるため。
+/// Files can be mixed into the selection to answer "how many bytes is the total of what was
+/// selected". `get_item` is not called again for a file because the list's value is enough, and on
+/// the cloud it would be one round trip per item.
 ///
-/// `mask` はフォルダー対象の配下だけに効く。**トップレベルの対象がファイルなら、`mask` に
-/// 関わらず必ず数える**——利用者が選択で明示的に指した 1 件を、保持フィルターの照合語だけで
-/// 黙って除くのは筋が通らない。
+/// `mask` takes effect only below a folder target. **If the top-level target is a file, it is
+/// always counted regardless of `mask`** — silently excluding the one item the user explicitly
+/// pointed at by selection, with only the matching term of the held filter, does not make sense.
 ///
-/// `alloc` が `Some` のとき、`target.path` が `Physical` なら probe で占有を求める。`Physical`
-/// でなければ（クラウド・書庫・接続型など。対応する実体が無く占有を求められない）tally を使わず
-/// 論理サイズで測り、そのファイル数を `alloc_unknown` に、バイト数を `allocated` に足して返す
-/// （代用の規則はここだけ。ファイル・フォルダーとも同じ）。`None` なら FS を叩かない。
+/// When `alloc` is `Some` and `target.path` is `Physical`, the allocation is obtained by probe. If
+/// it is not `Physical` (cloud, archive, connection and so on; there is no corresponding entity and
+/// the allocation cannot be obtained), the tally is not used and it is measured by the logical
+/// size, and the file count is added to `alloc_unknown` and the byte count to `allocated`, and
+/// returned (the rule of substitution is only here. The same for files and folders). If `None`, the
+/// FS is not hit.
 pub fn measure_target(
     fs: &dyn FileSystem,
     target: &FolderSizeTarget,
@@ -339,10 +366,10 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Mutex;
 
-    /// reparse point の属性ビット（`FILE_ATTRIBUTE_REPARSE_POINT`）。
+    /// Attribute bit of a reparse point (`FILE_ATTRIBUTE_REPARSE_POINT`).
     const REPARSE: u32 = 0x0000_0400;
 
-    /// メタデータを持たないリゾルバ（メタデータ条件を使わないテスト用）。
+    /// A resolver with no metadata (for tests that do not use metadata conditions).
     struct NoMetadata;
 
     impl RoleResolver for NoMetadata {
@@ -355,7 +382,7 @@ mod tests {
         }
     }
 
-    /// パス → 幅の表を引くリゾルバ（表に無いパスは値なし）。
+    /// A resolver that looks up a path -> width table (a path not in the table has no value).
     struct WidthTable(Vec<(PathBuf, u32)>);
 
     impl RoleResolver for WidthTable {
@@ -412,8 +439,8 @@ mod tests {
         measure_tree(fs, &vpath(root), None, &|_| {}, None, &NoMetadata, None)
     }
 
-    /// 配下を再帰的に足し合わせること。深さ 2 まで降り、途中のフォルダー自身は 0 のまま
-    /// （フォルダーの `size` を足してしまうと二重計上になる）。
+    /// Adding up everything below recursively. It descends to depth 2, and the intermediate folders
+    /// themselves stay at 0 (adding a folder's `size` would count twice).
     #[test]
     fn sums_file_sizes_recursively() {
         let fs = MockFileSystem::new(vec![]);
@@ -434,13 +461,14 @@ mod tests {
         );
 
         let totals = measure(&fs, r"C:\root").unwrap();
-        assert_eq!(totals.bytes, 60, "全階層のファイルを足すべき");
+        assert_eq!(totals.bytes, 60, "the files of all levels should be added");
         assert_eq!(totals.files, 3);
-        assert_eq!(totals.dirs, 2, "起点自身は数えない");
+        assert_eq!(totals.dirs, 2, "the starting point itself is not counted");
         assert!(!totals.is_partial());
     }
 
-    /// `..` は数えない。数えると親フォルダーが子として混ざり、走査が親側へ広がる。
+    /// `..` is not counted. If counted, the parent folder would be mixed in as a child, and the
+    /// scan would spread to the parent side.
     #[test]
     fn parent_dir_entry_is_ignored() {
         let fs = MockFileSystem::new(vec![]);
@@ -461,11 +489,12 @@ mod tests {
 
         let totals = measure(&fs, r"C:\root").unwrap();
         assert_eq!(totals.bytes, 10);
-        assert_eq!(totals.dirs, 0, "`..` をフォルダーとして数えてはならない");
+        assert_eq!(totals.dirs, 0, "`..` must not be counted as a folder");
     }
 
-    /// 配下の 1 枝が読めなくても、読めた分の合計は返す。飛ばした枝は数える
-    /// （黙って落とすと、実際より小さい数字が正しい顔で出る）。
+    /// Even if one branch below cannot be read, the total of what could be read is returned. The
+    /// skipped branch is counted (dropping it silently would show a number smaller than the real
+    /// one looking correct).
     #[test]
     fn unreadable_branch_is_counted_and_walk_continues() {
         let fs = MockFileSystem::new(vec![]);
@@ -477,29 +506,35 @@ mod tests {
                 dir("ok", r"C:\root"),
             ],
         );
-        // `denied` は登録しない＝列挙が `PathNotFound` で失敗する。
+        // `denied` is not registered = enumeration fails with `PathNotFound`.
         fs.set_directory_listing(
             PathBuf::from(r"C:\root\ok"),
             vec![file("b.txt", r"C:\root\ok", 5)],
         );
 
         let totals = measure(&fs, r"C:\root").unwrap();
-        assert_eq!(totals.bytes, 15, "読めた枝の合計は返すべき");
+        assert_eq!(
+            totals.bytes, 15,
+            "the total of the branches that could be read should be returned"
+        );
         assert_eq!(totals.unreadable, 1);
-        assert!(totals.is_partial(), "但し書きが要る状態のはず");
+        assert!(
+            totals.is_partial(),
+            "it should be a state that needs a caveat"
+        );
     }
 
-    /// 起点そのものが読めないのは `Err`。配下の失敗（上のテスト）とは別物で、
-    /// 0 バイトとして返すと「空のフォルダー」と区別が付かない。
+    /// That the starting point itself cannot be read is `Err`. It is different from a failure below
+    /// (the test above), and returning 0 bytes could not be told apart from an "empty folder".
     #[test]
     fn unreadable_root_is_an_error() {
         let fs = MockFileSystem::new(vec![]);
         let err = measure(&fs, r"C:\missing").unwrap_err();
-        assert!(matches!(err, AppError::PathNotFound(_)), "実際: {err:?}");
+        assert!(matches!(err, AppError::PathNotFound(_)), "actual: {err:?}");
     }
 
-    /// reparse point は降りずに数える。辿ると junction cycle で終わらないうえ、
-    /// リンク先の実体を二重に数えることになる。
+    /// A reparse point is counted without descending. Following it would never finish because of a
+    /// junction cycle, and it would count the real thing at the link target twice.
     #[test]
     fn reparse_points_are_skipped_not_followed() {
         let fs = MockFileSystem::new(vec![]);
@@ -510,29 +545,31 @@ mod tests {
                 dir_with("junction", r"C:\root", REPARSE),
             ],
         );
-        // 辿ってしまった場合にだけ効く中身。件数で気付けるよう十分大きくしておく。
+        // Content that takes effect only if it was followed. Make it large enough that it is
+        // noticeable by the count.
         fs.set_directory_listing(
             PathBuf::from(r"C:\root\junction"),
             vec![file("huge.bin", r"C:\root\junction", 1_000_000)],
         );
 
         let totals = measure(&fs, r"C:\root").unwrap();
-        assert_eq!(totals.bytes, 10, "リンクの先を数えてはならない");
+        assert_eq!(totals.bytes, 10, "the link target must not be counted");
         assert_eq!(totals.skipped_links, 1);
-        assert_eq!(totals.dirs, 0, "降りないフォルダーは数に入れない");
+        assert_eq!(totals.dirs, 0, "a folder not descended into is not counted");
         assert!(
             !fs.get_calls()
                 .contains(&crate::tests::mocks::CallLog::ListDirectory(PathBuf::from(
                     r"C:\root\junction"
                 ))),
-            "reparse point を列挙してはならない"
+            "a reparse point must not be enumerated"
         );
     }
 
-    /// クラウドのプレースホルダー（tag 0x9000601A）のフォルダーは名前代理でないので降りて
-    /// 中を数える（#1481）。本アプリの既定モードの列挙ではこの形（reparse 属性つき）では
-    /// 届かず（#2397）、届く経路は確認していない。名前代理でない tag の扱いを固定する
-    /// テストとして残す。
+    /// A cloud placeholder (tag 0x9000601A) folder is not a name surrogate, so it is descended into
+    /// and its content is counted (#1481). In this application's default-mode enumeration it does
+    /// not arrive in this form (with the reparse attribute) (#2397), and the route by which it
+    /// arrives has not been confirmed. It is kept as a test that pins the handling of tags that are
+    /// not name surrogates.
     #[test]
     fn cloud_placeholder_folder_is_descended() {
         let fs = MockFileSystem::new(vec![]);
@@ -552,11 +589,12 @@ mod tests {
         assert_eq!(totals.skipped_links, 0);
     }
 
-    /// クラウドのプレースホルダーのファイルも数える（#1481）。
+    /// A cloud placeholder file is also counted (#1481).
     ///
-    /// 実ローカルの既定モードでは Cloud Files はそもそも reparse に見えず、expose モードで
-    /// 見えても透過 tag なので `classify_file_type` が `File` 型にする（#2402）。ここでは
-    /// tag が見えている側を材料にし、種別も実態どおり `File` にする。
+    /// In the real local default mode Cloud Files does not look like reparse in the first place,
+    /// and even when seen in expose mode it is a transparent tag, so `classify_file_type` makes it
+    /// the `File` type (#2402). Here the side where the tag is visible is used as the material, and
+    /// the kind is also made `File` as in reality.
     #[test]
     fn cloud_placeholder_file_is_counted() {
         let fs = MockFileSystem::new(vec![]);
@@ -577,7 +615,8 @@ mod tests {
         assert_eq!(totals.skipped_links, 0);
     }
 
-    /// 名前代理（ジャンクション 0xA0000003・シンボリックリンク 0xA000000C）は降りない（#1481）。
+    /// Name surrogates (junction 0xA0000003, symbolic link 0xA000000C) are not descended into
+    /// (#1481).
     #[test]
     fn name_surrogate_reparse_is_skipped() {
         let fs = MockFileSystem::new(vec![]);
@@ -606,17 +645,17 @@ mod tests {
                 !calls.contains(&crate::tests::mocks::CallLog::ListDirectory(PathBuf::from(
                     d
                 ))),
-                "{d} を列挙してはならない"
+                "{d} must not be enumerated"
             );
         }
     }
 
-    /// 名前代理でない opaque なフォルダー（DFS link 0x8000000A・HSM 0x80000004・ProjFS
-    /// 0x9000001C）にも降りない（#2409）。DFS link へ降りると DFS クライアントが別の共有を列挙し、
-    /// その中身まで合計に入る。
+    /// An opaque folder that is not a name surrogate (DFS link 0x8000000A, HSM 0x80000004, ProjFS
+    /// 0x9000001C) is not descended into either (#2409). Descending into a DFS link makes the DFS
+    /// client enumerate another share, and its content would be included in the total.
     ///
-    /// 落ちる条件: フォルダーの判定を `is_link_reparse_point()` に戻す（子の 1,000,000 バイトが
-    /// 足され、`dirs` にも数える）。
+    /// Condition to fail: return the folder judgment to `is_link_reparse_point()` (the child's
+    /// 1,000,000 bytes are added, and `dirs` counts it too).
     #[test]
     fn opaque_non_surrogate_folders_are_skipped() {
         let fs = MockFileSystem::new(vec![]);
@@ -640,10 +679,10 @@ mod tests {
         let totals = measure(&fs, r"C:\root").unwrap();
         assert_eq!(
             totals.bytes, 0,
-            "別の共有・取り戻し先の中身を数えてはならない"
+            "the content of another share or recall target must not be counted"
         );
         assert_eq!(totals.skipped_links, 3);
-        assert_eq!(totals.dirs, 0, "降りないフォルダーは数に入れない");
+        assert_eq!(totals.dirs, 0, "a folder not descended into is not counted");
         assert_eq!(totals.unreadable, 0);
         let calls = fs.get_calls();
         for (name, _) in tagged {
@@ -652,16 +691,17 @@ mod tests {
                 !calls.contains(&crate::tests::mocks::CallLog::ListDirectory(PathBuf::from(
                     &d
                 ))),
-                "{d} を列挙してはならない"
+                "{d} must not be enumerated"
             );
         }
     }
 
-    /// ファイルは名前代理でない reparse point を数える（#1481 の扱いを #2409 でも保つ）。
-    /// AppExecLink（`Symlink` 型・0x8000001B）は 0 バイト、重複除去（0x80000013）は論理サイズで。
+    /// A file counts a reparse point that is not a name surrogate (the handling of #1481 is kept in
+    /// #2409 too). AppExecLink (`Symlink` type, 0x8000001B) is 0 bytes, and dedup (0x80000013) is
+    /// the logical size.
     ///
-    /// 落ちる条件: ファイル側まで `is_opaque_reparse_point()` で飛ばす（AppExecLink が
-    /// `skipped_links` に入り `files` が減る）。
+    /// Condition to fail: skip even files by `is_opaque_reparse_point()` (AppExecLink goes into
+    /// `skipped_links` and `files` decreases).
     #[test]
     fn non_surrogate_reparse_files_are_still_counted() {
         let fs = MockFileSystem::new(vec![]);
@@ -685,16 +725,20 @@ mod tests {
         );
 
         let totals = measure(&fs, r"C:\root").unwrap();
-        assert_eq!(totals.files, 2, "AppExecLink も重複除去ファイルも数える");
+        assert_eq!(
+            totals.files, 2,
+            "both AppExecLink and the dedup file are counted"
+        );
         assert_eq!(totals.bytes, 7);
         assert_eq!(totals.skipped_links, 0);
     }
 
-    /// ファイルでも名前代理（シンボリックリンク 0xA000000C）と tag 0（tag を持たない FS）の
-    /// reparse point は数えずに飛ばす（#1481。#2409 でフォルダーと判定が分かれた後も保つ）。
+    /// Even for a file, a reparse point that is a name surrogate (symbolic link 0xA000000C) or has
+    /// tag 0 (an FS that has no tag) is skipped without being counted (#1481. Kept even after the
+    /// judgment split from folders in #2409).
     ///
-    /// 落ちる条件: 判定を `is_dir() && is_opaque_reparse_point()` だけにする（ファイル側の
-    /// `is_link_reparse_point()` を落とす。リンクが `files` / `bytes` に入る）。
+    /// Condition to fail: make the judgment only `is_dir() && is_opaque_reparse_point()` (drop the
+    /// file side's `is_link_reparse_point()`. A link goes into `files` / `bytes`).
     #[test]
     fn name_surrogate_and_untagged_reparse_files_are_skipped() {
         let fs = MockFileSystem::new(vec![]);
@@ -720,12 +764,13 @@ mod tests {
 
         let totals = measure(&fs, r"C:\root").unwrap();
         assert_eq!(totals.skipped_links, 2);
-        assert_eq!(totals.files, 1, "リンクをファイルとして数えてはならない");
+        assert_eq!(totals.files, 1, "a link must not be counted as a file");
         assert_eq!(totals.bytes, 10);
     }
 
-    /// ユーザーが明示的に選んだ起点は、それ自体が reparse point でも 1 回は降りる。
-    /// 「このジャンクションの中身は何バイトか」に 0 と答えるのは答えになっていない。
+    /// A starting point the user explicitly chose is descended into once even if it is itself a
+    /// reparse point. Answering 0 to "how many bytes is the content of this junction" is not an
+    /// answer.
     #[test]
     fn an_explicitly_chosen_reparse_point_root_is_measured() {
         let fs = MockFileSystem::new(vec![]);
@@ -746,7 +791,8 @@ mod tests {
         assert_eq!(totals.bytes, 42);
     }
 
-    /// ファイルは走査せず一覧のサイズをそのまま使う（クラウドで 1 件 1 往復にしない）。
+    /// A file is not scanned and the list's size is used as it is (so that the cloud does not make
+    /// one round trip per item).
     #[test]
     fn a_file_target_uses_the_listed_size_without_listing() {
         let fs = MockFileSystem::new(vec![]);
@@ -764,12 +810,12 @@ mod tests {
         assert_eq!(totals.files, 1);
         assert!(
             fs.get_calls().is_empty(),
-            "ファイルのために FS を叩いてはならない: {:?}",
+            "the FS must not be hit for a file: {:?}",
             fs.get_calls()
         );
     }
 
-    /// 既に立っているキャンセルは 1 フォルダーも列挙せずに抜ける。
+    /// An already-set cancel exits without enumerating even one folder.
     #[test]
     fn cancellation_aborts_before_listing() {
         let fs = MockFileSystem::new(vec![]);
@@ -790,11 +836,15 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, AppError::OperationCancelled));
-        assert!(fs.get_calls().is_empty(), "キャンセル時は列挙しない");
+        assert!(
+            fs.get_calls().is_empty(),
+            "nothing is enumerated when canceled"
+        );
     }
 
-    /// 走査の途中で立ったキャンセルもフォルダー境界で効く。**残りの枝を読まない**ことまで見る
-    /// （キャンセルが効かなければ `sub` が列挙され、呼び出し記録に現れる）。
+    /// A cancel set midway through the scan also takes effect at a folder boundary. It also checks
+    /// that **the remaining branches are not read** (if cancel did not take effect, `sub` would be
+    /// enumerated and appear in the call record).
     #[test]
     fn cancellation_aborts_midway() {
         let fs = MockFileSystem::new(vec![]);
@@ -827,11 +877,11 @@ mod tests {
                 .contains(&crate::tests::mocks::CallLog::ListDirectory(PathBuf::from(
                     r"C:\root\sub"
                 ))),
-            "キャンセル後に残りの枝を読んではならない"
+            "the remaining branches must not be read after cancel"
         );
     }
 
-    /// 進捗はフォルダーを読み終えるたびに、その時点の累計で届く。
+    /// Progress arrives as the cumulative total at that point every time a folder is finished.
     #[test]
     fn progress_reports_running_totals_per_folder() {
         let fs = MockFileSystem::new(vec![]);
@@ -857,11 +907,16 @@ mod tests {
         .unwrap();
 
         let seen = seen.into_inner().unwrap();
-        assert_eq!(seen, vec![10, 30], "フォルダーごとに累計が届くべき");
+        assert_eq!(
+            seen,
+            vec![10, 30],
+            "a cumulative total should arrive for each folder"
+        );
         assert_eq!(seen.last().copied(), Some(totals.bytes));
     }
 
-    /// 複数対象の総計は各結果の足し合わせで、但し書きの根拠も伝播する。
+    /// The grand total of several targets is the sum of each result, and the grounds for a caveat
+    /// are propagated too.
     #[test]
     fn totals_add_up_across_targets() {
         let mut sum = FolderSizeTotals::default();
@@ -883,13 +938,16 @@ mod tests {
         assert_eq!(sum.files, 3);
         assert_eq!(sum.dirs, 1);
         assert_eq!(sum.unreadable, 1);
-        assert!(sum.is_partial(), "1 つでも不完全なら総計も不完全");
+        assert!(
+            sum.is_partial(),
+            "if even one is incomplete, the grand total is incomplete"
+        );
     }
 
-    // ─── 保持フィルターのマスク（#1347・#2229） ─────────────────────────────────
+    // ─── Mask of the held filter (#1347, #2229) ─────────────────────────────────
 
-    /// マスクに一致するファイルだけを足す。フォルダーは絞らず必ず辿る（`dirs` の数え方は
-    /// マスク無しと変わらない）。
+    /// Adds only files that match the mask. Folders are not narrowed and are always followed (the
+    /// way `dirs` is counted is the same as without a mask).
     #[test]
     fn masked_measure_counts_matching_files_only() {
         let fs = MockFileSystem::new(vec![]);
@@ -918,11 +976,17 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(totals.bytes, 15, "*.jpg に一致するファイルだけを足すべき");
+        assert_eq!(
+            totals.bytes, 15,
+            "only the files matching *.jpg should be added"
+        );
         assert_eq!(totals.files, 2);
-        assert_eq!(totals.dirs, 1, "マスクがあってもフォルダーは必ず辿る");
+        assert_eq!(
+            totals.dirs, 1,
+            "folders are always followed even with a mask"
+        );
 
-        // 対照: マスクを外すと `y.txt` の分も足されて 35 になる。
+        // Contrast: removing the mask also adds the part of `y.txt`, giving 35.
         let unmasked = measure_tree(
             &fs,
             &vpath(r"C:\root"),
@@ -936,8 +1000,9 @@ mod tests {
         assert_eq!(unmasked.bytes, 35);
     }
 
-    /// メタデータ条件のマスク（#2577）は、ファイルごとに値を読んで一致したものだけを数える。
-    /// 落ちる条件: メタデータ条件を落とす（全 jpg を数える）、または値なしを一致扱いにする。
+    /// A mask of metadata conditions (#2577) reads the value for each file and counts only those
+    /// that match. Condition to fail: drop the metadata conditions (all jpg are counted), or treat
+    /// no value as a match.
     #[test]
     fn masked_measure_reads_metadata() {
         let fs = MockFileSystem::new(vec![]);
@@ -972,12 +1037,15 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(totals.bytes, 15, "幅 > 1000 の 2 件だけを足すべき");
+        assert_eq!(
+            totals.bytes, 15,
+            "only the 2 items with width > 1000 should be added"
+        );
         assert_eq!(totals.files, 2);
         assert_eq!(totals.dirs, 1);
     }
 
-    /// 読むたびに呼び出しを数え、最初の 1 回で中断を立てるリゾルバ。
+    /// A resolver that counts the calls on each read and sets an abort on the first one.
     struct CancelOnRead<'a> {
         cancel: &'a AtomicBool,
         calls: std::sync::atomic::AtomicUsize,
@@ -995,10 +1063,11 @@ mod tests {
         }
     }
 
-    /// メタデータ条件のマスク（#2577）では、同じフォルダーの中でもファイルごとに中断を見る。
+    /// With a mask of metadata conditions (#2577), abort is checked for each file even within the
+    /// same folder.
     ///
-    /// 落ちる条件: 中断の確認がフォルダー境界だけで、1 件目の読み取り中に中断されても同じ
-    /// フォルダーの残りを読み続ける。
+    /// Condition to fail: the abort check is only at folder boundaries, and even if aborted during
+    /// the read of the first item, the rest of the same folder keeps being read.
     #[test]
     fn masked_measure_stops_reading_metadata_at_cancellation() {
         let fs = MockFileSystem::new(vec![]);
@@ -1031,8 +1100,9 @@ mod tests {
         assert_eq!(resolver.calls.load(Ordering::Relaxed), 1);
     }
 
-    /// トップレベルの対象がファイルなら、マスクに関わらず必ず数える（利用者が明示的に
-    /// 選んだ 1 件を、保持フィルターの照合語だけで黙って除くのは筋が通らない）。
+    /// If the top-level target is a file, it is always counted regardless of the mask (silently
+    /// excluding the one item the user explicitly selected, with only the matching term of the held
+    /// filter, does not make sense).
     #[test]
     fn masked_measure_still_counts_a_selected_file() {
         let fs = MockFileSystem::new(vec![]);
@@ -1059,17 +1129,18 @@ mod tests {
 
         assert_eq!(
             totals.bytes, 123,
-            "名前が一致しなくても、選んだファイルそのものは従来どおり数えるべき"
+            "even if the name does not match, the chosen file itself should be counted as before"
         );
         assert_eq!(totals.files, 1);
     }
 
-    // ─── ディスク占有（#1481） ─────────────────────────────────────────────────
+    // ─── Disk allocation (#1481) ─────────────────────────────────────────────────
 
-    /// `MockProbe::new` の 1 行（パス, 占有, link_id）。
+    /// One row of `MockProbe::new` (path, allocation, link_id).
     type ProbeRow<'a> = (&'a str, u64, Option<(u64, u128)>);
 
-    /// モック probe の応答表。載っていないパスは `Err`。呼ばれたパスを記録する。
+    /// The response table of the mock probe. A path not listed is `Err`. It records the paths that
+    /// were called.
     struct MockProbe {
         table: std::collections::HashMap<PathBuf, FileAllocation>,
         calls: Mutex<Vec<PathBuf>>,
@@ -1129,7 +1200,7 @@ mod tests {
         }
     }
 
-    /// 占有は probe の返した値の和になる（論理サイズではない）。
+    /// The allocation is the sum of the values the probe returned (not the logical size).
     #[test]
     fn allocation_sums_probe_results() {
         let fs = MockFileSystem::new(vec![]);
@@ -1156,12 +1227,13 @@ mod tests {
         .unwrap();
 
         assert_eq!(totals.allocated, 12288);
-        assert_eq!(totals.bytes, 30, "論理サイズは別に数える");
+        assert_eq!(totals.bytes, 30, "the logical size is counted separately");
         assert_eq!(totals.alloc_unknown, 0);
         assert_eq!(totals.deduped_links, 0);
     }
 
-    /// 同じ実体の 2 つの名前は占有を 1 回だけ数える。論理サイズは名前ごとに足す。
+    /// Two names of the same entity count the allocation only once. The logical size is added for
+    /// each name.
     #[test]
     fn hardlink_counted_once_within_tree() {
         let fs = MockFileSystem::new(vec![]);
@@ -1185,13 +1257,13 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(totals.allocated, 4096, "占有は 1 回だけ");
+        assert_eq!(totals.allocated, 4096, "the allocation only once");
         assert_eq!(totals.deduped_links, 1);
-        assert_eq!(totals.bytes, 20, "論理サイズは 2 回とも足す");
+        assert_eq!(totals.bytes, 20, "the logical size is added both times");
         assert_eq!(totals.files, 2);
     }
 
-    /// tally を共有すれば、対象をまたいでも二重に足さない。
+    /// If the tally is shared, nothing is added twice even across targets.
     #[test]
     fn hardlink_counted_once_across_targets() {
         let fs = MockFileSystem::new(vec![]);
@@ -1214,8 +1286,9 @@ mod tests {
         assert_eq!(sum.deduped_links, 1);
     }
 
-    /// 占有を取れなければ論理サイズで代用し、数える。論理の完全性は損なわないので
-    /// `is_partial` は立たない（キャッシュの可否は論理だけで決める）。
+    /// If the allocation cannot be obtained, the logical size is substituted and counted. It does
+    /// not harm logical completeness, so `is_partial` is not set (whether to cache is decided by
+    /// the logical only).
     #[test]
     fn probe_failure_falls_back_to_logical_size() {
         let fs = MockFileSystem::new(vec![]);
@@ -1243,7 +1316,7 @@ mod tests {
         assert!(!totals.is_partial());
     }
 
-    /// tally が無ければ probe を一切呼ばず、占有は 0 のまま。
+    /// Without a tally, the probe is never called and the allocation stays 0.
     #[test]
     fn no_tally_never_probes() {
         let fs = MockFileSystem::new(vec![]);
@@ -1269,7 +1342,8 @@ mod tests {
         assert_eq!(totals.alloc_unknown, 0);
     }
 
-    /// ファイル対象も Physical なら probe して占有を足す（非 Physical の代用は別テスト）。
+    /// A file target is also probed and its allocation added if Physical (the substitution for
+    /// non-Physical is a separate test).
     #[test]
     fn file_target_is_probed_in_on_disk_mode() {
         let fs = MockFileSystem::new(vec![]);
@@ -1293,7 +1367,7 @@ mod tests {
         assert_eq!(totals.bytes, 10);
     }
 
-    /// マスクで除外されたファイルは probe しない（占有にも足さない）。
+    /// A file excluded by the mask is not probed (and not added to the allocation either).
     #[test]
     fn masked_out_files_are_not_probed() {
         let fs = MockFileSystem::new(vec![]);
@@ -1327,8 +1401,8 @@ mod tests {
         assert_eq!(totals.allocated, 4096);
     }
 
-    /// tally があるときはファイルごとにキャンセルを見る。probe の中で立てたら、同じフォルダーの
-    /// 次のファイルは probe しない。
+    /// When there is a tally, cancellation is checked for each file. If it is set inside a probe,
+    /// the next file of the same folder is not probed.
     #[test]
     fn cancellation_checked_per_file_with_tally() {
         let fs = MockFileSystem::new(vec![]);
@@ -1360,16 +1434,21 @@ mod tests {
         .unwrap_err();
 
         assert!(matches!(err, AppError::OperationCancelled));
-        assert_eq!(*calls.lock().unwrap(), 1, "2 件目は probe してはならない");
+        assert_eq!(
+            *calls.lock().unwrap(),
+            1,
+            "the second item must not be probed"
+        );
     }
 
-    /// Physical でない `VirtualPath`（`to_fs_path()` が mock の登録パスと一致する `Shell`）。
+    /// A `VirtualPath` that is not Physical (a `Shell` whose `to_fs_path()` matches the mock's
+    /// registered path).
     fn non_physical(path: &str) -> VirtualPath {
         VirtualPath::Shell(path.to_string())
     }
 
-    /// Physical でないフォルダー対象は tally を使わず（probe 0 回）、論理サイズで代用して
-    /// ファイル数ぶんを `alloc_unknown` に数える。
+    /// A folder target that is not Physical does not use the tally (0 probes), substitutes the
+    /// logical size, and counts the number of files in `alloc_unknown`.
     #[test]
     fn non_physical_folder_target_substitutes_logical_size() {
         let fs = MockFileSystem::new(vec![]);
@@ -1406,7 +1485,8 @@ mod tests {
         assert_eq!(totals.allocated, totals.bytes);
     }
 
-    /// Physical でないファイル対象も probe せず、論理サイズで代用して 1 件を数える。
+    /// A file target that is not Physical is also not probed, the logical size is substituted and 1
+    /// item is counted.
     #[test]
     fn non_physical_file_target_substitutes_logical_size() {
         let fs = MockFileSystem::new(vec![]);
@@ -1434,8 +1514,8 @@ mod tests {
         assert_eq!(totals.allocated, 10);
     }
 
-    /// 占有モードでは 1 フォルダー内でも途中経過を出す（600 件で 256・512 件目と終端の 3 回）。
-    /// tally 無しはフォルダー境界の 1 回だけ。
+    /// In allocation mode, intermediate progress is emitted even within one folder (with 600 items,
+    /// 3 times: at 256, at 512, and at the end). Without a tally, only once at the folder boundary.
     #[test]
     fn progress_is_reported_within_a_folder_with_tally() {
         let fs = MockFileSystem::new(vec![]);
@@ -1462,7 +1542,7 @@ mod tests {
             Some(&mut tally),
         )
         .unwrap();
-        assert!(count.get() >= 3, "実際: {}", count.get());
+        assert!(count.get() >= 3, "actual: {}", count.get());
 
         count.set(0);
         measure_tree(

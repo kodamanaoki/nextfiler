@@ -1,26 +1,29 @@
-//! チェックサムファイル（`.sha256` / `.sha1` / `.md5` / `.sfv`）の書式化と解析（#1391）。
+//! Formatting and parsing of checksum files (`.sha256` / `.sha1` / `.md5` / `.sfv`) (#1391).
 //!
-//! すべて I/O を持たない純関数で、ハッシュ計算そのものは [`crate::application::file_hash`] が
-//! 担う。ジョブ・UI はこのモジュールの上に載る。
+//! All of it is pure functions with no I/O, and the hash computation itself is done by
+//! [`crate::application::file_hash`]. The job and the UI sit on top of this module.
 //!
-//! 設計上の選択:
+//! Design choices:
 //!
-//! - **アルゴリズムは行ごとに 16 進の桁数で決める**（64 → SHA-256、40 → SHA-1、32 → MD5）。
-//!   拡張子は信用しない。`.sha256` に MD5 の行が混ざったファイルや、拡張子を付け間違えた
-//!   ファイルでも、行単位で正しい突き合わせができる。SFV だけは 8 桁の CRC32 が桁数では
-//!   他と区別できない（かつ名前中の 8 桁 16 進と紛れる）ので、呼び出し側が拡張子で
-//!   `sfv` を指定する。
-//! - **書き出しは UTF-8・BOM なし・LF 改行**。GNU coreutils の `sha256sum -c` がそのまま
-//!   読める形にして、Linux / macOS 側の検証と互換を保つ。名前に `\`・改行・CR を含むときは
-//!   GNU の規則どおり行頭に `\` を付けてエスケープする（CR は coreutils 9 系の規則）。
-//! - **壊れた行・不明な桁数の行は「不一致」にせず `unreadable_lines` として数える。**
-//!   不一致は「内容が改ざんされた」という主張になる。貼り間違いや途中で切れた行を
-//!   不一致と呼ぶと、その区別が付かなくなる（#643 の知見）。
+//! - **The algorithm is decided per line by the number of hexadecimal digits** (64 -> SHA-256, 40
+//!   -> SHA-1, 32 -> MD5). The extension is not trusted. Even for a `.sha256` file with MD5 lines
+//!   mixed in, or a file whose extension was attached wrongly, correct matching can be done per
+//!   line. Only for SFV, an 8-digit CRC32 cannot be told apart from the others by digit count (and
+//!   is confused with 8 hexadecimal digits in a name), so the caller specifies `sfv` by extension.
+//! - **Writing is UTF-8, no BOM, LF line endings.** The form is one that GNU coreutils' `sha256sum
+//!   -c` can read as it is, keeping compatibility with verification on Linux / macOS. When a name
+//!   contains `\`, a newline, or CR, it is escaped by putting `\` at the start of the line
+//!   according to the GNU rule (CR is the rule of coreutils 9.x).
+//! - **A broken line or a line of unknown digit count is not made a "mismatch" but counted as
+//!   `unreadable_lines`.** A mismatch is a claim that "the content was tampered with". If a pasting
+//!   mistake or a line cut off midway is called a mismatch, they can no longer be told apart (the
+//!   finding of #643).
 
 use crate::application::file_hash::HashAlgorithm;
 use crate::domain::fs_boundary_path::is_plain_child_name;
 
-/// 書き出し・読み込みできるチェックサムファイルの形式。並び順が UI の表示順。
+/// The formats of checksum files that can be written and read. The order is the display order in
+/// the UI.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ChecksumFormat {
     Sha256,
@@ -32,7 +35,7 @@ pub enum ChecksumFormat {
 impl ChecksumFormat {
     pub const ALL: [ChecksumFormat; 4] = [Self::Sha256, Self::Sha1, Self::Md5, Self::Sfv];
 
-    /// ドットなしの拡張子。
+    /// Extension without a dot.
     pub fn extension(self) -> &'static str {
         match self {
             Self::Sha256 => "sha256",
@@ -42,7 +45,7 @@ impl ChecksumFormat {
         }
     }
 
-    /// この形式が使うハッシュアルゴリズム。
+    /// The hash algorithm this format uses.
     pub fn algorithm(self) -> HashAlgorithm {
         match self {
             Self::Sha256 => HashAlgorithm::Sha256,
@@ -52,7 +55,7 @@ impl ChecksumFormat {
         }
     }
 
-    /// 拡張子（ドットなし・大文字小文字無視）から形式を引く。
+    /// Looks up the format from the extension (without a dot, case-insensitive).
     pub fn from_extension(ext: &str) -> Option<Self> {
         Self::ALL
             .into_iter()
@@ -60,21 +63,22 @@ impl ChecksumFormat {
     }
 }
 
-/// GNU 形式の名前エスケープが要るか（`\`・改行・CR のどれかを含む）。
+/// Whether GNU-format name escaping is needed (contains any of `\`, a newline, CR).
 ///
-/// CR は coreutils 9 系と同じく位置を問わずエスケープする。生のまま書くと、名前の末尾の CR を
-/// 解析が行末の CR（CRLF）として落とし、自分で作ったファイルが「見つかりません」になる（#2645）。
-/// 代わりに coreutils 8.x の `-c` はこの行を「improperly formatted」として読まない（8.32 で実測。
-/// 8.x の戻しは `\\` と `\n` だけ）。名前の途中の CR は生のままなら 8.x でも読めていたが、末尾の CR を
-/// 自分で検証できることを優先する。
+/// CR is escaped regardless of position, as in coreutils 9.x. If written raw, the parser drops a CR
+/// at the end of a name as the CR (CRLF) at the end of the line, and a file made by oneself would
+/// give "not found" (#2645). In exchange, `-c` of coreutils 8.x does not read this line, saying
+/// "improperly formatted" (measured with 8.32. The only restorations in 8.x are `\\` and `\n`). A
+/// CR in the middle of a name could be read by 8.x too if left raw, but being able to verify a CR
+/// at the end by oneself is given priority.
 fn gnu_needs_escape(name: &str) -> bool {
     name.contains(['\\', '\n', '\r'])
 }
 
-/// 1 行を書式化する（末尾改行なし）。
+/// Formats one line (no trailing newline).
 ///
-/// - SHA-256 / SHA-1 / MD5: GNU coreutils 形式 `<hex小文字> *<name>`。
-/// - SFV: `<name> <HEX大文字8桁>`。
+/// - SHA-256 / SHA-1 / MD5: GNU coreutils form `<lowercase hex> *<name>`.
+/// - SFV: `<name> <8 uppercase hex digits>`.
 pub fn format_line(format: ChecksumFormat, hex: &str, name: &str) -> String {
     match format {
         ChecksumFormat::Sfv => format!("{name} {}", hex.to_ascii_uppercase()),
@@ -93,7 +97,8 @@ pub fn format_line(format: ChecksumFormat, hex: &str, name: &str) -> String {
     }
 }
 
-/// ファイル全体の本文を組む。各行を LF で結合して末尾にも LF。SFV だけ先頭にコメント行を置く。
+/// Builds the body of the whole file. Each line is joined with LF, with LF at the end too. Only SFV
+/// puts a comment line at the start.
 pub fn format_document(format: ChecksumFormat, entries: &[(String, String)]) -> String {
     let mut out = String::new();
     if format == ChecksumFormat::Sfv {
@@ -106,27 +111,28 @@ pub fn format_document(format: ChecksumFormat, entries: &[(String, String)]) -> 
     out
 }
 
-/// 解析できた 1 行。
+/// One line that could be parsed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChecksumEntry {
-    /// 1 始まりの行番号。
+    /// 1-based line number.
     pub line_no: usize,
-    /// ファイル中に書かれたままの（エスケープを戻した）パス。
+    /// The path as written in the file (with the escapes restored).
     pub raw_path: String,
     pub algorithm: HashAlgorithm,
-    /// 小文字の 16 進。
+    /// Lowercase hexadecimal.
     pub expected_hex: String,
-    /// `raw_path` の `\` が名前の一部か（区切りではないか）。GNU 形式・BSD タグ形式で
-    /// エスケープされた行（行頭 `\`）だけが真——そこでは `\` は `\\` からしか生まれず、
-    /// 区切りは `/`。エスケープの無い行の `\` は GNU の規則では現れないので、Windows 形式の
-    /// 区切りとして読む。
+    /// Whether the `\` in `raw_path` is part of the name (not a separator). Only a line escaped in
+    /// GNU format or BSD tag format (a leading `\` on the line) is true — there `\` can come only
+    /// from `\\`, and the separator is `/`. A `\` in a line without escaping does not appear under
+    /// the GNU rule, so it is read as a Windows-style separator.
     pub backslash_in_name: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ParsedChecksums {
     pub entries: Vec<ChecksumEntry>,
-    /// 読めなかった行数（コメント・空行は含まない）。不一致とは別に報告する。
+    /// Number of lines that could not be read (comments and blank lines are not included). Reported
+    /// separately from mismatches.
     pub unreadable_lines: usize,
 }
 
@@ -134,7 +140,7 @@ fn is_hex(s: &str) -> bool {
     !s.is_empty() && s.chars().all(|c| c.is_ascii_hexdigit())
 }
 
-/// GNU 形式のエスケープ（`\\` → `\`、`\n` → 改行、`\r` → CR）を戻す。
+/// Restores the GNU-format escapes (`\\` -> `\`, `\n` -> newline, `\r` -> CR).
 fn gnu_unescape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars();
@@ -157,7 +163,7 @@ fn gnu_unescape(s: &str) -> String {
     out
 }
 
-/// BSD タグ（`SHA256` / `SHA-256` / `SHA1` / `SHA-1` / `MD5`）をアルゴリズムへ。
+/// BSD tag (`SHA256` / `SHA-256` / `SHA1` / `SHA-1` / `MD5`) to algorithm.
 fn bsd_tag_algorithm(tag: &str) -> Option<HashAlgorithm> {
     match tag.to_ascii_uppercase().replace('-', "").as_str() {
         "SHA256" => Some(HashAlgorithm::Sha256),
@@ -167,14 +173,16 @@ fn bsd_tag_algorithm(tag: &str) -> Option<HashAlgorithm> {
     }
 }
 
-/// 解析できた 1 行の中身: (名前, アルゴリズム, 16 進, `\` が名前の一部か)。
+/// The content of one line that could be parsed: (name, algorithm, hexadecimal, whether `\` is part
+/// of the name).
 type ParsedLine = (String, HashAlgorithm, String, bool);
 
-/// BSD タグ形式 `[\]TAG (name) = hex`。タグが無ければ `None`（GNU 形式を試す）、
-/// タグはあるが壊れていれば `Some(None)`。
+/// BSD tag form `[\]TAG (name) = hex`. `None` if there is no tag (try the GNU form),
+/// `Some(None)` if there is a tag but it is broken.
 ///
-/// `sha256sum --tag` も名前に `\` や改行を含むと行頭に `\` を付けて名前をエスケープする
-/// （`\SHA256 (a\\b) = …`、coreutils 8.32 で実測）。扱いは GNU 形式と同じ。
+/// `sha256sum --tag` also escapes the name by putting `\` at the start of the line when the name
+/// contains `\` or a newline (`\SHA256 (a\\b) = …`, measured with coreutils 8.32). The handling is
+/// the same as the GNU form.
 fn parse_bsd_line(line: &str) -> Option<Option<ParsedLine>> {
     let (escaped, line) = match line.strip_prefix('\\') {
         Some(r) => (true, r),
@@ -199,7 +207,7 @@ fn parse_bsd_line(line: &str) -> Option<Option<ParsedLine>> {
     Some(Some((name, algorithm, hex.to_ascii_lowercase(), escaped)))
 }
 
-/// GNU 形式 `[\]<hex> [ *]<name>`。
+/// GNU form `[\]<hex> [ *]<name>`.
 fn parse_gnu_line(line: &str) -> Option<ParsedLine> {
     let (escaped, rest) = match line.strip_prefix('\\') {
         Some(r) => (true, r),
@@ -209,7 +217,7 @@ fn parse_gnu_line(line: &str) -> Option<ParsedLine> {
     if !is_hex(hex) {
         return None;
     }
-    // 8 桁（CRC32）は `from_hex_len` が受けないので、ここで unreadable になる。
+    // 8 digits (CRC32) are not accepted by `from_hex_len`, so it becomes unreadable here.
     let algorithm = HashAlgorithm::from_hex_len(hex.len())?;
     let name = after.strip_prefix([' ', '*']).unwrap_or(after);
     if name.is_empty() {
@@ -223,12 +231,14 @@ fn parse_gnu_line(line: &str) -> Option<ParsedLine> {
     Some((name, algorithm, hex.to_ascii_lowercase(), escaped))
 }
 
-/// SFV の 1 行 `<name> <CRC32>`。名前に空白を含んでよいので末尾の語だけを CRC とみなす。
+/// One line of SFV `<name> <CRC32>`. A name may contain spaces, so only the last word is regarded
+/// as the CRC.
 ///
-/// **区切りは ASCII の空白とタブだけ。** `char::is_whitespace` で探すと全角空白・NBSP も
-/// 区切りに当たり、その位置は多バイト文字の先頭なので `idx + 1` が文字の途中を指して
-/// スライスが panic する（受け取ったファイルをそのまま読む経路なので、到達は容易）。
-/// それらで区切られた行は読めない行として数える。
+/// **The separators are only ASCII spaces and tabs.** If searched with `char::is_whitespace`,
+/// full-width spaces and NBSP would also count as separators, and since that position is the start
+/// of a multi-byte character, `idx + 1` would point to the middle of a character and the slice
+/// would panic (it is a route that reads a received file as it is, so it is easy to reach). Lines
+/// separated by those are counted as unreadable lines.
 fn parse_sfv_line(line: &str) -> Option<ParsedLine> {
     let t = line.trim_end();
     let idx = t.rfind([' ', '\t'])?;
@@ -245,7 +255,7 @@ fn parse_sfv_line(line: &str) -> Option<ParsedLine> {
     ))
 }
 
-/// チェックサムファイルの本文を解析する。`sfv` は拡張子から呼び出し側が決める。
+/// Parses the body of a checksum file. `sfv` is decided by the caller from the extension.
 pub fn parse_checksum_text(text: &str, sfv: bool) -> ParsedChecksums {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let comment_mark = if sfv { ';' } else { '#' };
@@ -279,23 +289,26 @@ pub fn parse_checksum_text(text: &str, sfv: bool) -> ParsedChecksums {
     parsed
 }
 
-/// チェックサムファイルのあるフォルダーからの相対パスとして解決できたか。
+/// Whether it could be resolved as a path relative to the folder that has the checksum file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EntryPath {
     Relative(Vec<String>),
-    /// 絶対パス・`..`・ドライブ指定・UNC・`scheme://` など、基準フォルダーの外を指しうるもの。
+    /// Things that can point outside the base folder, such as an absolute path, `..`, a drive
+    /// specification, UNC, and `scheme://`.
     Unresolvable,
 }
 
-/// 書かれたパスを区切りで分割する。空セグメントと `.` は捨てる。
+/// Splits the written path at separators. Empty segments and `.` are dropped.
 ///
-/// 区切りは `/` と `\`。ただし `backslash_in_name` が真（行頭 `\` のエスケープで戻した名前）なら
-/// `\` は名前の一部で、区切りは `/` だけ（[`ChecksumEntry::backslash_in_name`]）。
+/// The separators are `/` and `\`. However, if `backslash_in_name` is true (a name restored from
+/// the escape of a leading `\` on the line), `\` is part of the name and the only separator is `/`
+/// ([`ChecksumEntry::backslash_in_name`]).
 ///
-/// ドライブ指定とみなすのは「ASCII 英字＋`:`＋その行の区切り文字」で始まる行（`C:\…`・`C:/…`）だけ。
-/// `x:y.txt` のように 2 文字目が `:` なだけの名前（SFTP などでは付けられる）は名前として探す。
-/// 検証は一覧の名前キー照合で 1 セグメントずつ降りる（パスを合成しない）ので、判定を絞っても
-/// 基準フォルダーの外は読まない。
+/// Only a line that starts with "an ASCII letter + `:` + the line's separator character" (`C:\…`,
+/// `C:/…`) is regarded as a drive specification. A name whose second character is merely `:`, like
+/// `x:y.txt` (which can be given on SFTP and the like), is looked up as a name. Verification
+/// descends one segment at a time by name-key matching of the list (the path is not composed), so
+/// even if the judgment is narrowed, nothing outside the base folder is read.
 pub fn split_relative_entry(raw: &str, backslash_in_name: bool) -> EntryPath {
     let separators: &[char] = if backslash_in_name {
         &['/']
@@ -326,14 +339,17 @@ pub fn split_relative_entry(raw: &str, backslash_in_name: bool) -> EntryPath {
     }
 }
 
-/// 出力ファイル名の既定。選択 1 件ならその名前、複数ならフォルダー名を使う。
-/// フォルダー名が無い・空・単純な名前でない（ドライブルート等）ときは `checksums`。
+/// The default of the output file name. For 1 selected item its name, for several the folder name.
+/// `checksums` when there is no folder name, it is empty, or it is not a simple name (a drive root
+/// and so on).
 ///
-/// 1 件の名前が単純な名前でない（`:` か `\` を含む。SFTP の `x:y.txt`・Google Drive の
-/// `a\b.txt`）ときも、複数件と同じくフォルダー名 → `checksums` へ倒す（#2664）。その名前から
-/// 作った `x:y.txt.sha256` はジョブの出力名検査（[`is_plain_child_name`]）が理由なしで弾くので、
-/// 名前欄に入れても触らずに OK すると必ず落ちる。`_` などへ置き換えないのは、別の入力
-/// `x_y.txt` の既定名と同じになり、置き換えた名前を利用者が自分の付けた名前と区別できないから。
+/// When the name of 1 item is not a simple name either (contains `:` or `\`. `x:y.txt` of SFTP,
+/// `a\b.txt` of Google Drive), it falls back to folder name -> `checksums` just like several items
+/// (#2664). An `x:y.txt.sha256` made from that name is rejected without a reason by the job's
+/// output name check ([`is_plain_child_name`]), so pressing OK without touching the name field
+/// would always fail. It is not replaced with `_` and the like because it would become the same as
+/// the default name of another input `x_y.txt`, and the user could not tell the replaced name from
+/// a name they gave themselves.
 pub fn default_output_name(
     format: ChecksumFormat,
     selected_names: &[&str],
@@ -351,8 +367,8 @@ pub fn default_output_name(
     }
 }
 
-/// `name` が `.<from の拡張子>`（大文字小文字無視）で終わるときだけ `to` の拡張子へ差し替える。
-/// それ以外は触らない（利用者が自分で付けた名前を壊さない）。
+/// Replaces with the extension of `to` only when `name` ends with `.<extension of from>`
+/// (case-insensitive). Otherwise it is not touched (a name the user gave is not broken).
 pub fn swap_extension(name: &str, from: ChecksumFormat, to: ChecksumFormat) -> String {
     let suffix = format!(".{}", from.extension());
     match name.len().checked_sub(suffix.len()) {
@@ -363,32 +379,38 @@ pub fn swap_extension(name: &str, from: ChecksumFormat, to: ChecksumFormat) -> S
     }
 }
 
-/// チェックサムファイルに書けない名前の理由。[`parse_sfv_line`] / [`split_relative_entry`] が
-/// 元の名前へ戻せない形は、書く前に断るしかない。
+/// The reason for a name that cannot be written to a checksum file. A form that [`parse_sfv_line`]
+/// / [`split_relative_entry`] cannot restore to the original name can only be refused before
+/// writing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unrepresentable {
-    /// `/` を含む。どの形式にもエスケープが無く、区切りとして割られて「見つかりません」になる
-    /// （同名のフォルダー内のファイルを照合しうる）。ローカルの名前には付かないが、
-    /// Google Drive では付けられる。**全形式**で断る。
+    /// Contains `/`. No format has an escape for it, and it is split as a separator and becomes
+    /// "not found" (it could match a file inside a folder of the same name). It is not attached to
+    /// local names, but can be attached on Google Drive. Refused in **all formats**.
     Slash,
-    /// `;` で始まる（前の空白も含む）。行ごとコメントとして読み飛ばされ、検証で結果にも
-    /// 「読み取れない行」にも出ずに**黙って抜け落ちる**。SFV だけ。
+    /// Starts with `;` (including preceding spaces). It is skipped as a comment line, and in
+    /// verification it **silently drops out** without appearing in the result or in "unreadable
+    /// lines". SFV only.
     CommentMark,
-    /// `\` か改行を含む。`\` は区切りとして分割され（「見つかりません」、同名のフォルダーと
-    /// ファイルがあれば別の実体を照合する）、改行は行そのものを割る。ローカルの名前には
-    /// 付かないが、Google Drive / SFTP / WebDAV では付けられる。SFV だけ。
+    /// Contains `\` or a newline. `\` is split as a separator ("not found", and if there is a
+    /// folder and a file of the same name, a different entity is matched), and a newline splits the
+    /// line itself. It is not attached to local names, but can be attached on Google Drive / SFTP /
+    /// WebDAV. SFV only.
     BackslashOrNewline,
-    /// 末尾が空白（`char::is_whitespace`）。解析が名前の末尾を `trim_end` するので削れて
-    /// 「見つかりません」になる。全角空白はローカルの名前の末尾にも付けられる。SFV だけ。
+    /// Ends with a space (`char::is_whitespace`). The parser applies `trim_end` to the end of the
+    /// name, so it is cut and becomes "not found". A full-width space can be attached to the end of
+    /// a local name too. SFV only.
     TrailingWhitespace,
 }
 
-/// `format` で書くと検証で元の名前へ戻らない名前を、理由と一緒に返す（無ければ `None`）。
+/// Returns, together with the reason, a name that does not return to the original name in
+/// verification when written in `format` (`None` if there is none).
 ///
-/// `/` は全形式で断る（判定順は先頭）。残りは SFV に固有の形だけ——GNU / BSD 形式は行頭が 16 進で、
-/// `\`・改行・CR は GNU の規則でエスケープできる。2 文字目が `:` の名前は検証側で名前として
-/// 探すので、ここでは見ない（[`split_relative_entry`]）。
-/// 作成の入口（理由を添えて断る）とジョブ（最後の砦）が共有する。
+/// `/` is refused in all formats (first in the order of judgment). The rest are only forms specific
+/// to SFV — the GNU / BSD forms start the line with hexadecimal, and `\`, a newline and CR can be
+/// escaped by the GNU rule. A name whose second character is `:` is looked up as a name by the
+/// verification side, so it is not looked at here ([`split_relative_entry`]). Shared by the entry
+/// point of creation (refuses with a reason) and the job (the last line of defense).
 pub fn unrepresentable_name<'a>(
     format: ChecksumFormat,
     names: impl IntoIterator<Item = &'a str>,
@@ -412,27 +434,33 @@ pub fn unrepresentable_name<'a>(
     })
 }
 
-/// ファイルごとに 1 つ書き出すときの名前 `<file_name>.<ext>`。
+/// The name when writing one per file `<file_name>.<ext>`.
 pub fn per_file_output_name(format: ChecksumFormat, file_name: &str) -> String {
     format!("{file_name}.{}", format.extension())
 }
 
-/// 出力名が出力先直下の 1 セグメント（[`is_plain_child_name`]）にならない理由（#2664）。
-/// 名前そのものは持たない——当時のトーストは約 27 文字で切れて名前を載せられなかった（#2772 で折り返すようになったが、判断は変えない）。
+/// The reason the output name does not become 1 segment directly under the output destination
+/// ([`is_plain_child_name`]) (#2664). It does not hold the name itself — the toast at the time was
+/// cut at about 27 characters and could not show the name (it now wraps since #2772, but the
+/// decision is unchanged).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnplaceableOutput {
-    /// ファイルごとに作るとき、この入力の名前から作る `<名前>.<拡張子>` が名前にならない
-    /// （`:` か `\` を含む）。画面に名前を変える手段が無いので、まとめて作るよう促すしかない。
+    /// When making one per file, the `<name>.<extension>` made from this input's name does not
+    /// become a name (contains `:` or `\`). There is no means of changing the name on screen, so
+    /// the only option is to urge them to make them together.
     PerFileSource,
-    /// まとめるときに利用者が付けた名前が名前にならない（`/` `\` `:` を含む・`.`・`..`）。
+    /// The name the user gave when making them together does not become a name (contains `/` `\`
+    /// `:`, or is `.` or `..`).
     CombinedName,
 }
 
-/// `mode` で書き出す出力名に、出力先直下の名前にならないものがあればその理由を返す（無ければ `None`）。
+/// Returns the reason if any of the output names written in `mode` does not become a name directly
+/// under the output destination (`None` if there is none).
 ///
-/// ジョブの出力名検査（`CreateChecksumJob::output_names`）と同じ判定を、**投げる前に理由を
-/// 添えて断る**ために入口で先に行う。ジョブの側は `InvalidFileName`（「無効なファイル名です」）
-/// としか言えない。ジョブの検査は最後の砦として残る。
+/// The same judgment as the job's output name check (`CreateChecksumJob::output_names`), done first
+/// at the entry point, in order to **refuse before throwing it, with a reason**. The job side can
+/// only say `InvalidFileName` ("Invalid file name"). The job's check remains as the last line of
+/// defense.
 pub fn unplaceable_output<'a>(
     format: ChecksumFormat,
     mode: &ChecksumCreateMode,
@@ -449,16 +477,17 @@ pub fn unplaceable_output<'a>(
     }
 }
 
-/// チェックサムファイルとして読む上限（これを超えるものは `TooLarge`）。
-/// 本物のチェックサムファイルは 1 行が百バイト程度なので、16 MiB は十分に余裕のある上限で、
-/// 取り違えて巨大ファイルを選んだときにメモリへ全部読み込むのを止める。
+/// The upper limit for reading as a checksum file (anything above this is `TooLarge`). A real
+/// checksum file has about a hundred bytes per line, so 16 MiB is a limit with ample margin, and it
+/// stops reading all of a huge file into memory when one is chosen by mistake.
 pub const MAX_CHECKSUM_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
-/// チェックサムファイルの生バイトを文字列へ復号する。
-/// UTF-8 / UTF-16 の BOM → UTF-8 としての妥当性 → `ansi` の順（テキストプレビューと同じ判定）。
+/// Decodes the raw bytes of a checksum file into a string. In the order of UTF-8 / UTF-16 BOM ->
+/// validity as UTF-8 -> `ansi` (the same judgment as the text preview).
 ///
-/// `ansi` は呼び出し側が渡す（本番はシステムの ANSI コードページ）。ここで `GetACP` を引くと
-/// application 層が Win32 に触れ、テストの結果が OS の言語版で変わる。
+/// `ansi` is passed by the caller (in production the system's ANSI code page). If `GetACP` were
+/// looked up here, the application layer would touch Win32, and the test result would change with
+/// the OS's language edition.
 pub fn decode_checksum_bytes(
     bytes: &[u8],
     ansi: crate::application::preview::TextEncoding,
@@ -467,61 +496,63 @@ pub fn decode_checksum_bytes(
     crate::application::preview::decode_text_from(std::sync::Arc::from(bytes), false, options).text
 }
 
-/// 作成ジョブの出力のまとめ方。
+/// How the output of the creation job is grouped.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ChecksumCreateMode {
-    /// 全ファイルを 1 本のチェックサムファイル `name` へ書く。
+    /// Write all files into one checksum file `name`.
     Combined { name: String },
-    /// ファイルごとに `<file_name>.<ext>` を 1 本ずつ書く。
+    /// Write one `<file_name>.<ext>` per file.
     PerFile,
 }
 
-/// 作成ジョブの結果。
+/// The result of the creation job.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ChecksumCreateOutcome {
-    /// 作った出力ファイル（FS 境界パス）。
+    /// The output files made (FS boundary paths).
     pub written: Vec<std::path::PathBuf>,
 }
 
-/// チェックサムファイル自体の問題（行ごとの結果とは別に報告する）。
+/// Problems of the checksum file itself (reported separately from the per-line results).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ChecksumSourceProblem {
-    /// 開けない・読めない。文言を持つ。
+    /// Cannot be opened or read. Holds a message.
     ReadFailed(String),
-    /// [`MAX_CHECKSUM_FILE_BYTES`] を超える。
+    /// Exceeds [`MAX_CHECKSUM_FILE_BYTES`].
     TooLarge,
-    /// 読める行が 1 行も無い（形式違い・空・壊れている）。「不一致」ではない。
+    /// There is not even one readable line (wrong format, empty, broken). It is not a "mismatch".
     NoEntries,
 }
 
-/// 検証した 1 つのチェックサムファイルの要約。
+/// The summary of one verified checksum file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChecksumSourceReport {
     pub source_name: String,
-    /// 読めた行数。
+    /// Number of lines that could be read.
     pub entries: usize,
-    /// 読めなかった行数（不一致とは別物）。
+    /// Number of lines that could not be read (a different thing from mismatches).
     pub unreadable_lines: usize,
     pub problem: Option<ChecksumSourceProblem>,
 }
 
-/// 1 行の判定。
+/// The judgment of one line.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ChecksumVerdict {
     Match,
     Mismatch,
-    /// 書かれたファイルが基準フォルダーの下に無い（またはフォルダーだった）。
+    /// The written file is not under the base folder (or was a folder).
     Missing,
-    /// ファイルはあるが読めなかった（または一覧が取れなかった）。理由の文言を持つ。
+    /// The file exists but could not be read (or the list could not be obtained). Holds the message
+    /// of the reason.
     Unreadable(String),
-    /// 基準フォルダーの外を指しうるパス（絶対パス・`..` 等）。読まない。
+    /// A path that can point outside the base folder (an absolute path, `..` and so on). Not read.
     Unresolvable,
-    /// 同じ名前の項目が複数あって、どれを照合するか決められない（Google Drive は完全に同じ名前の
-    /// 項目を並べられる）。任意に 1 つを選ぶと、無関係な実体で一致・不一致を言うことになる。
+    /// There are several items of the same name, and which one to match cannot be decided (Google
+    /// Drive can line up items with exactly the same name). If one were chosen arbitrarily, match /
+    /// mismatch would be stated about an unrelated entity.
     Ambiguous,
 }
 
-/// 検証結果の 1 行。
+/// One row of the verification result.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChecksumVerifyRow {
     pub source_name: String,
@@ -531,7 +562,7 @@ pub struct ChecksumVerifyRow {
     pub verdict: ChecksumVerdict,
 }
 
-/// 検証ジョブの結果。
+/// The result of the verification job.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ChecksumVerifyOutcome {
     pub rows: Vec<ChecksumVerifyRow>,
@@ -550,7 +581,7 @@ mod tests {
         parse_checksum_text(text, false)
     }
 
-    /// `*` や先頭空白を名前に含めたら落ちる。
+    /// It fails if `*` or leading whitespace is included in the name.
     #[test]
     fn parses_gnu_text_and_binary_markers() {
         let p = parse(&format!("{H256}  a.txt\n{H256} *a.txt\n"));
@@ -569,8 +600,10 @@ mod tests {
         assert_eq!(p.entries[1].raw_path, "x\ny");
     }
 
-    /// エスケープした `\r` は CR に戻り、CRLF の行末の CR とは別物として扱う（GNU・BSD タグの両方）。
-    /// 戻しの腕が無いと `a\r` という 2 文字の名前になり、行末の CR と区別しないと名前の CR が消える。
+    /// An escaped `\r` returns to CR, and is handled as different from the CR at the end of a CRLF
+    /// line (both GNU and BSD tag). Without the restoring arm it would become a 2-character name
+    /// `a\r`, and unless it is distinguished from the CR at the end of the line, the CR of the name
+    /// would vanish.
     #[test]
     fn parses_escaped_carriage_returns() {
         let p = parse(&format!(
@@ -592,18 +625,23 @@ mod tests {
         assert_eq!(p.entries[0].raw_path, "dir/a b.txt");
         assert_eq!(p.entries[1].algorithm, HashAlgorithm::Sha1);
         assert_eq!(p.entries[1].expected_hex, H1);
-        assert_eq!(p.unreadable_lines, 1, "タグと桁数の食い違いは unreadable");
+        assert_eq!(
+            p.unreadable_lines, 1,
+            "a mismatch between tag and digit count is unreadable"
+        );
     }
 
-    /// `sha256sum --tag` のエスケープ付きの行（`\SHA256 (a\\b) = …`）。行頭の `\` を剥がさないと
-    /// タグとして読めず「読み取れない行」になり、旗を立て忘れると名前の `\` で割れる。
+    /// A line with escape of `sha256sum --tag` (`\SHA256 (a\\b) = …`). Unless the leading `\` is
+    /// stripped, it cannot be read as a tag and becomes an "unreadable line", and if the flag is
+    /// forgotten to be set, it is split at the `\` of the name.
     #[test]
     fn parses_escaped_bsd_tagged_lines() {
         let p = parse(&format!(
             "\\SHA256 (sub/a\\\\b.txt) = {H256}\n\\MD5 (x\\ny) = {H5}\nSHA256 (sub\\c.txt) = {H256}\n"
         ));
         assert_eq!(p.unreadable_lines, 0);
-        // タグはあるが壊れたエスケープ付きの行は、GNU 形式へ回さず読めない行として数える。
+        // A line that has a tag but a broken escape is not sent to the GNU form but counted as an
+        // unreadable line.
         let broken = parse(&format!("\\SHA256 (x) = zz\n\\SHA1 (y) = {H256}\n"));
         assert!(broken.entries.is_empty(), "{:?}", broken.entries);
         assert_eq!(broken.unreadable_lines, 2);
@@ -618,7 +656,7 @@ mod tests {
         assert_eq!(p.entries[1].raw_path, "x\ny");
         assert_eq!(p.entries[1].algorithm, HashAlgorithm::Md5);
         assert!(p.entries[1].backslash_in_name);
-        // エスケープの無い行の `\` は従来どおり区切り。
+        // A `\` in a line without escaping is a separator as before.
         assert!(!p.entries[2].backslash_in_name);
         assert_eq!(
             split_relative_entry(&p.entries[2].raw_path, p.entries[2].backslash_in_name),
@@ -662,13 +700,14 @@ mod tests {
         assert_eq!(p.unreadable_lines, 6);
     }
 
-    /// 全角空白・NBSP で区切られた SFV 行は panic せず、読めない行として数える。
+    /// An SFV line separated by a full-width space or NBSP does not panic and is counted as an
+    /// unreadable line.
     #[test]
     fn sfv_with_multibyte_whitespace_is_unreadable_not_a_panic() {
         let p = parse_checksum_text("a.bin\u{3000}DEADBEEF\nb.bin\u{00a0}DEADBEEF\n", true);
         assert!(p.entries.is_empty(), "{:?}", p.entries);
         assert_eq!(p.unreadable_lines, 2);
-        // 名前の中の全角空白は構わない（区切りは最後の ASCII 空白）。
+        // A full-width space inside a name is fine (the separator is the last ASCII space).
         let p = parse_checksum_text("a\u{3000}b.bin DEADBEEF\n", true);
         assert_eq!(p.entries[0].raw_path, "a\u{3000}b.bin");
     }
@@ -715,9 +754,10 @@ mod tests {
         );
     }
 
-    /// GNU のエスケープで戻した名前の `\` は名前の一部で、区切りは `/` だけ。エスケープの無い行の
-    /// `\` は Windows 形式の区切り。区別しないと、自分で書いた `a\b.txt` の行が `a` と `b.txt` に
-    /// 割れて「見つかりません」（または別の実体を照合）になる。
+    /// The `\` of a name restored by GNU escaping is part of the name, and the only separator is
+    /// `/`. The `\` of a line without escaping is a Windows-style separator. Unless distinguished,
+    /// a line of `a\b.txt` written by oneself would be split into `a` and `b.txt` and become "not
+    /// found" (or match a different entity).
     #[test]
     fn escaped_gnu_names_keep_backslashes_as_name_characters() {
         let p = parse(&format!("\\{H256} *sub/a\\\\b.txt\n{H256} *sub\\c.txt\n"));
@@ -731,7 +771,7 @@ mod tests {
             split_relative_entry(&p.entries[1].raw_path, p.entries[1].backslash_in_name),
             EntryPath::Relative(vec!["sub".into(), "c.txt".into()])
         );
-        // 名前の一部としての `\` で始まっても絶対パスではない。
+        // Even if it starts with a `\` that is part of the name, it is not an absolute path.
         assert_eq!(
             split_relative_entry("\\x", true),
             EntryPath::Relative(vec!["\\x".into()])
@@ -740,8 +780,8 @@ mod tests {
 
     #[test]
     fn format_line_round_trips_through_parse() {
-        // 末尾の CR は GNU の 3 形式で往復する（#2645）。SFV では末尾が空白として断る名前なので、
-        // 下の `unrepresentable_name` のフィルターで外れる。
+        // A CR at the end round-trips in the 3 GNU forms (#2645). In SFV it is a name refused as
+        // ending with whitespace, so it is removed by the filter of `unrepresentable_name` below.
         let names = [
             "plain.txt",
             "with space.txt",
@@ -784,7 +824,7 @@ mod tests {
             format_line(ChecksumFormat::Md5, H5, "a\\b"),
             format!("\\{H5} *a\\\\b")
         );
-        // CR は coreutils 9 系と同じく `\r` の 2 文字で書く。
+        // CR is written as the 2 characters `\r`, as in coreutils 9.x.
         assert_eq!(
             format_line(ChecksumFormat::Md5, H5, "a\r"),
             format!("\\{H5} *a\\r")
@@ -816,9 +856,10 @@ mod tests {
         );
     }
 
-    /// 1 件の名前が出力先で名前にならない（`:` か `\` を含む）ときは、その名前から作らず
-    /// フォルダー名 → `checksums` へ倒す（#2664）。名前から作るとジョブの出力名検査が
-    /// 理由なしで弾くので、名前欄を触らずに OK すると必ず失敗する。
+    /// When the name of 1 item does not become a name at the output destination (contains `:` or
+    /// `\`), it is not made from that name but falls back to folder name -> `checksums` (#2664). If
+    /// made from the name, the job's output name check would reject it without a reason, so
+    /// pressing OK without touching the name field always fails.
     #[test]
     fn default_output_name_skips_single_name_that_cannot_be_a_child() {
         let f = ChecksumFormat::Sha256;
@@ -833,13 +874,14 @@ mod tests {
                 "checksums.sha256",
                 "{name:?}"
             );
-            // 倒した先の名前はジョブの検査を通る。
+            // The name it fell back to passes the job's check.
             assert!(is_plain_child_name(&default_output_name(f, &[name], None)));
         }
     }
 
-    /// まとめるときは付けた名前を、ファイルごとのときは入力から作る名前を、出力先直下の
-    /// 名前になるかで見る（#2664）。ジョブの `output_names` と同じ判定。
+    /// When making them together, the name given; when one per file, the name made from the input —
+    /// each is checked by whether it becomes a name directly under the output destination (#2664).
+    /// The same judgment as the job's `output_names`.
     #[test]
     fn unplaceable_output_names_the_offending_name() {
         use ChecksumCreateMode::{Combined, PerFile};
@@ -868,8 +910,9 @@ mod tests {
         }
     }
 
-    /// `/` は全形式で、`;` 始まり（前の空白も含む）・`\` か改行を含む・末尾が空白の名前は SFV でだけ、
-    /// 理由と一緒に書けない名前として返す（最初に当たったもの。`/` が先頭の判定）。
+    /// `/` in all formats; a name that starts with `;` (including preceding spaces), contains `\`
+    /// or a newline, or ends with whitespace only in SFV, is returned together with the reason as a
+    /// name that cannot be written (the first one that hits. `/` is the first judgment).
     #[test]
     fn rejects_unrepresentable_names_with_a_reason() {
         use Unrepresentable::*;
@@ -886,7 +929,8 @@ mod tests {
             Some(("a.txt\u{3000}", TrailingWhitespace))
         );
         assert_eq!(sfv("a;b.txt"), None);
-        // `/` は全形式。SFV 固有の形と重なっても `/` が先に返る。
+        // `/` is in all formats. Even if it overlaps with a SFV-specific form, `/` is returned
+        // first.
         for format in ChecksumFormat::ALL {
             assert_eq!(
                 unrepresentable_name(format, ["ok.txt", "a/b.txt"]),
@@ -896,7 +940,7 @@ mod tests {
         }
         assert_eq!(sfv(";a/b"), Some((";a/b", Slash)));
         assert_eq!(sfv("a\\b/c "), Some(("a\\b/c ", Slash)));
-        // SFV 固有の形は GNU 3 形式では書ける。
+        // SFV-specific forms can be written in the 3 GNU forms.
         let names = [";a", "a\\b", "a\nb", "a "];
         for format in [
             ChecksumFormat::Sha256,
@@ -907,9 +951,11 @@ mod tests {
         }
     }
 
-    /// 全形式について、断る名前は、書いて読み戻すと元の名前の 1 セグメントにならないものと一致する。
-    /// 解析器（`parse_sfv_line` の区切り・`trim_end`、`split_relative_entry` の区切りとドライブ判定）と
-    /// 判定がずれると、黙って壊れたファイルを書くか、書ける名前を断るかのどちらかになる。
+    /// For all formats, the names that are refused match the names that, when written and read
+    /// back, do not become 1 segment of the original name. If the judgment drifts from the parser
+    /// (the separators and `trim_end` of `parse_sfv_line`, the separators and drive judgment of
+    /// `split_relative_entry`), either a silently broken file is written, or a name that could be
+    /// written is refused.
     #[test]
     fn unrepresentable_matches_what_parse_cannot_round_trip() {
         let names = [
@@ -962,8 +1008,9 @@ mod tests {
         }
     }
 
-    /// ドライブ指定とみなすのは「英字＋`:`＋行の区切り文字」で始まる行だけ。2 文字目が `:` なだけの
-    /// 名前は名前として探す（SFTP などでは付けられる）。
+    /// Only a line that starts with "a letter + `:` + the line's separator character" is regarded
+    /// as a drive specification. A name whose second character is merely `:` is looked up as a name
+    /// (which can be given on SFTP and the like).
     #[test]
     fn drive_letter_followed_by_separator_is_unresolvable() {
         for raw in ["C:\\x", "C:/x", "c:\\x"] {
@@ -980,7 +1027,8 @@ mod tests {
                 "{raw}"
             );
         }
-        // 行頭 `\` のエスケープで戻した名前では `\` は区切りでなく名前の一部。
+        // In a name restored by the escape of a leading `\` on the line, `\` is part of the name
+        // and not a separator.
         assert_eq!(
             split_relative_entry("C:\\x", true),
             EntryPath::Relative(vec!["C:\\x".to_string()])

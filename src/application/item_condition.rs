@@ -1,37 +1,41 @@
-//! 名前＋メタデータ条件の照合（#1356）。即時フィルター（#642）とタグ自動付与ルール（#1455）が
-//! 共用する。
+//! Matching of name + metadata conditions (#1356). Shared by the instant filter (#642) and the
+//! tag auto-assignment rule (#1455).
 //!
-//! # 名前は [`NameMatcher`] に委ねる
+//! # The name is delegated to [`NameMatcher`]
 //!
-//! 名前条件は検索トークン文法の `term` に載るが、照合は即時フィルター（#642 / #859）・
-//! パターン一括マーク（#860）と同じ [`NameMatcher`] に委ねる。`m/…/` の形なら正規表現
-//! （#1444）、`*` / `?` を含めばワイルドカードマスクの全体一致、含まなければ部分一致で、
-//! `;` 区切りは OR——**読み方をここで再実装しない**。
+//! A name condition rides on the `term` of the search token grammar, but matching is delegated to
+//! the same [`NameMatcher`] as the instant filter (#642 / #859) and pattern bulk marking (#860).
+//! In the form `m/…/` it is a regular expression (#1444); if it contains `*` / `?` it is a
+//! whole-name match of a wildcard mask, and if it contains neither it is a substring match, and
+//! `;`-separated parts are OR -- **do not reimplement how it is read here**.
 //!
-//! 独自に判定を書くと、同じ `[2024]報告` がフィルターでは部分一致、ルールでは文字集合と
-//! 読まれる、という食い違いが生まれる（`NameMatcher` がモード切替の目印を `*` / `?` に
-//! 限っているのはまさにその理由で、角括弧を目印に足すとそういう名前のファイルを部分一致で
-//! 探せなくなる）。
+//! If a separate decision were written here, the same `[2024]報告` (`報告` means "report") would be
+//! read as a substring match in the filter but as a character set in the rule -- a discrepancy
+//! (this is exactly why `NameMatcher` limits the markers for switching modes to `*` / `?`; adding
+//! square brackets as a marker would make it impossible to find a file with such a name by
+//! substring match).
 //!
-//! 検索の `term` も #2217 から同じ [`NameMatcher`] で読む（[`SearchQuery::matcher`] が
-//! 委ねる）ので、名前の読み方はアプリ全体で 1 つになった。それでもここが名前を `rest` から
-//! 分けて持つのは、呼び出し側（一覧の再描画・ルール評価）が小文字化済みの `name_lower` を
-//! 1 回だけ畳んで渡すためで、`term` を空にした `SearchQuery` から組んだ `rest` の照合器は
-//! 名前を見ない（項目ごとの `to_lowercase` を繰り返さない）。
+//! Since #2217 the search `term` is also read by the same [`NameMatcher`] ([`SearchQuery::matcher`]
+//! delegates to it), so there is now only one way of reading names in the whole app. The reason
+//! this still keeps the name apart from `rest` is that the caller (list repaint / rule evaluation)
+//! folds the already lowercased `name_lower` only once and passes it in, and the `rest` matcher
+//! built from a `SearchQuery` with `term` emptied does not look at the name (so it does not repeat
+//! `to_lowercase` per item).
 //!
-//! # 落とすトークン
+//! # Dropped tokens
 //!
-//! 評価に I/O や走査が要るトークンは [`ItemCondition::parse`] が落とす（呼び出し側がその場で
-//! 使う——保存前提の呼び出し元は結果の `dropped` を利用者へ伝える）:
+//! Tokens whose evaluation needs I/O or a scan are dropped by [`ItemCondition::parse`] (the caller
+//! uses it on the spot -- a caller that assumes saving tells the user about the `dropped` of the
+//! result):
 //!
-//! | 落とすもの | 理由 |
+//! | What is dropped | Reason |
 //! | --- | --- |
-//! | `content:` | 中身を読む必要がある |
-//! | `empty:` | 配下の再帰走査が要る |
-//! | `tag:` | 付与表を参照する（ルールの評価がルールの評価を呼ぶ循環になりうる） |
-//! | `in:` | 走査の起点は検索にしか意味が無い（#1400。転送の展開は名前しか見ない） |
-//! | `exclude:` | 配下を除く判定は検索の走査が担う（#1400。転送の展開は名前しか見ない） |
-//! | `width:` `height:` `pages:` `taken:` `title:` `artist:` `album:` | 値の読み取りに 1 件ごとの I/O が要る（#2572）。[`ItemCondition::parse_for_listing`] で残す呼び出し側は、一覧の即時フィルター・パターン一括マーク・タグ自動付与ルール・ユーザーコマンドの `when`（#2578）なら全件走査（`MetadataScanJob`）の走査済みの値で、条件付きのコピー / 移動 / 削除と保持スコープの操作（#2577）ならジョブが 1 件ずつ読んで評価する |
+//! | `content:` | The contents must be read |
+//! | `empty:` | A recursive scan of what is under it is needed |
+//! | `tag:` | It consults the assignment table (rule evaluation could call rule evaluation, forming a cycle) |
+//! | `in:` | The starting point of a scan only makes sense for search (#1400. Transfer expansion looks only at names) |
+//! | `exclude:` | The judgment of excluding what is under it is the job of the search scan (#1400. Transfer expansion looks only at names) |
+//! | `width:` `height:` `pages:` `taken:` `title:` `artist:` `album:` | Reading the value needs I/O per item (#2572). The callers that keep them with [`ItemCondition::parse_for_listing`] use the values already filled in by a full scan (`MetadataScanJob`) when it is the instant filter of the list, pattern bulk marking, a tag auto-assignment rule or the `when` of a user command (#2578), and the job reads and evaluates them one item at a time when it is a conditional copy / move / delete or an operation on a held scope (#2577) |
 
 use crate::domain::file_system::FileItem;
 use crate::domain::item_metadata::MetadataSortValues;
@@ -40,40 +44,43 @@ use crate::domain::virtual_path::{
     MetadataConditions, MetadataMatcher, SearchMatcher, SearchQuery,
 };
 
-/// 名前条件とメタデータ条件を分けて持つ。
+/// Holds the name condition and the metadata condition separately.
 pub struct ItemCondition {
-    /// 名前条件。`None` なら名前で絞らない。
+    /// The name condition. If `None`, the name does not narrow.
     name: Option<NameMatcher>,
-    /// 名前条件を抜いた残り（`type:` / `after:` / `before:` / `size:` / `attr:` …）。
-    /// 条件が残っていなければ `None` で、その場合は照合器を組まない。
+    /// What remains after removing the name condition (`type:` / `after:` / `before:` / `size:` /
+    /// `attr:` ...). `None` if no condition remains, in which case no matcher is built.
     rest: Option<SearchQuery>,
-    /// メタデータ条件（`width:` / `title:` …、#2572）。値の読み取りに I/O が要るので、
-    /// 評価は値を渡せる [`ItemConditionMatcher::matches_with_metadata`] だけが行う。
-    /// [`ItemCondition::parse`] は常に `None` にする。
+    /// The metadata condition (`width:` / `title:` ..., #2572). Reading the value needs I/O, so
+    /// only [`ItemConditionMatcher::matches_with_metadata`], which can be given the values,
+    /// evaluates it. [`ItemCondition::parse`] always makes it `None`.
     metadata: Option<MetadataConditions>,
 }
 
-/// [`ItemCondition::parse`] の結果。落としたトークンを添えて返す。
+/// The result of [`ItemCondition::parse`]. Returned together with the dropped tokens.
 pub struct ParsedCondition {
-    /// 名前部とメタデータ部に分けた照合条件。
+    /// The matching condition split into a name part and a metadata part.
     pub condition: ItemCondition,
-    /// 落とした後の `SearchQuery`。保存する側（タグ自動付与ルール）が条件文字列へ戻すために持つ。
+    /// The `SearchQuery` after dropping. Held so that the saving side (the tag auto-assignment
+    /// rule) can turn it back into a condition string.
     pub query: SearchQuery,
-    /// 落としたトークンのキー（`content` / `empty` / `tag` / `in` / `exclude` と、メタデータ条件の
-    /// キー）。落とさなかったときは空。
+    /// The keys of the dropped tokens (`content` / `empty` / `tag` / `in` / `exclude`, and the keys
+    /// of the metadata conditions). Empty when nothing was dropped.
     pub dropped: Vec<&'static str>,
 }
 
 impl ItemCondition {
-    /// 検索トークン文法（`*.jpg size:>1MB type:file after:… before:… attr:hidden`）でテキストを
-    /// 解釈し、評価に I/O や走査が要るトークン（`content:` / `empty:` / `tag:`）を落として報告
-    /// する。メタデータ条件（`width:` …、#2572）も値の読み取りに I/O が要るので落とす。
+    /// Interprets the text with the search token grammar
+    /// (`*.jpg size:>1MB type:file after:… before:… attr:hidden`), drops the tokens whose
+    /// evaluation needs I/O or a scan (`content:` / `empty:` / `tag:`) and reports them. Metadata
+    /// conditions (`width:` ..., #2572) are dropped too, since reading the value needs I/O.
     pub fn parse(text: &str) -> ParsedCondition {
         Self::parse_inner(text, false)
     }
 
-    /// [`parse`](Self::parse) と同じだが、メタデータ条件（#2572）を落とさず残す。一覧の即時
-    /// フィルターが、全件走査（`MetadataScanJob`）で載った値を評価するために使う。
+    /// Same as [`parse`](Self::parse), but keeps the metadata conditions (#2572) instead of
+    /// dropping them. Used by the instant filter of the list to evaluate the values loaded by a
+    /// full scan (`MetadataScanJob`).
     pub fn parse_for_listing(text: &str) -> ParsedCondition {
         Self::parse_inner(text, true)
     }
@@ -113,7 +120,8 @@ impl ItemCondition {
         }
     }
 
-    /// 落とし済みの `SearchQuery` から組む。`term` を [`NameMatcher`] へ、残りを `rest` へ分ける。
+    /// Builds from an already dropped `SearchQuery`. Splits `term` into a [`NameMatcher`] and the
+    /// rest into `rest`.
     pub fn from_query(query: &SearchQuery) -> Self {
         let mut rest = query.clone();
         rest.term = String::new();
@@ -125,26 +133,28 @@ impl ItemCondition {
         }
     }
 
-    /// 名前条件もメタデータ条件も無いか。
+    /// Whether there is neither a name condition nor a metadata condition.
     pub fn is_empty(&self) -> bool {
         self.name.is_none() && self.rest.is_none() && self.metadata.is_none()
     }
 
-    /// メタデータ条件（#2572）を持つか。真なら照合には走査済みの値が要る。
+    /// Whether it has a metadata condition (#2572). If true, matching needs the already scanned
+    /// values.
     pub fn reads_metadata(&self) -> bool {
         self.metadata.is_some()
     }
 
-    /// 名前条件。`None` なら名前で絞らない。
+    /// The name condition. If `None`, the name does not narrow.
     pub fn name(&self) -> Option<&NameMatcher> {
         self.name.as_ref()
     }
 
-    /// 名前と種類（[`SearchQuery::file_type`]）だけで判定できるか。
+    /// Whether it can be decided by the name and the type ([`SearchQuery::file_type`]) alone.
     ///
-    /// サイズ・日付・属性は実体（実サイズ・実際の更新日時・Win32 属性）を要求するので、
-    /// 実体が無い対象（ツリーのノード・タブが指す「場所」）を合成 `FileItem` で照合すると
-    /// 常に不一致になり、掲載が黙って消える。呼び出し側はこれが偽なら照合自体をやめる。
+    /// Size, date and attributes require the entity (real size, real modification time, Win32
+    /// attributes), so matching a target without an entity (a tree node, the "location" a tab
+    /// points at) with a synthetic `FileItem` never matches, and its listing silently disappears.
+    /// If this is false, the caller gives up the matching itself.
     pub fn reads_only_name_and_kind(&self) -> bool {
         if self.metadata.is_some() {
             return false;
@@ -157,8 +167,9 @@ impl ItemCondition {
         without_kind.is_empty()
     }
 
-    /// 1 回の走査で使い回す照合器を組む。項目ごとに組むと、`SearchMatcher` が行う小文字化と
-    /// 日付のタイムゾーン解決が項目数ぶん繰り返される。
+    /// Builds a matcher to be reused across one scan. If built per item, the lowercasing that
+    /// `SearchMatcher` does and the resolution of the date's time zone would be repeated as many
+    /// times as there are items.
     pub fn matcher(&self) -> ItemConditionMatcher<'_> {
         ItemConditionMatcher {
             name: self.name.as_ref(),
@@ -168,7 +179,7 @@ impl ItemCondition {
     }
 }
 
-/// [`ItemCondition::matcher`] で作る、1 回の走査で使い回す照合器。
+/// A matcher made with [`ItemCondition::matcher`], reused across one scan.
 pub struct ItemConditionMatcher<'a> {
     name: Option<&'a NameMatcher>,
     rest: Option<SearchMatcher<'a>>,
@@ -176,12 +187,12 @@ pub struct ItemConditionMatcher<'a> {
 }
 
 impl ItemConditionMatcher<'_> {
-    /// 項目が名前・メタデータの両条件を満たすか（AND）。`name_lower` は小文字化済みの表示名
-    /// （呼び出し側が 1 回だけ畳んで渡す）。
+    /// Whether the item satisfies both the name and metadata conditions (AND). `name_lower` is the
+    /// lowercased display name (the caller folds it only once and passes it in).
     ///
-    /// メタデータ条件（#2572）があるときは**常に偽**。値を渡されない経路は満たすと確認できない
-    /// ので除外する。値を持っている呼び出し側は
-    /// [`matches_with_metadata`](Self::matches_with_metadata) を使う。
+    /// **Always false** when there is a metadata condition (#2572). A path that is not given the
+    /// values cannot confirm that it is satisfied, so it is excluded. A caller that has the values
+    /// uses [`matches_with_metadata`](Self::matches_with_metadata).
     pub fn matches(&self, item: &FileItem, name_lower: &str) -> bool {
         if self.metadata.is_some() {
             return false;
@@ -189,9 +200,9 @@ impl ItemConditionMatcher<'_> {
         self.matches_name_and_rest(item, name_lower)
     }
 
-    /// [`matches`](Self::matches) に加えてメタデータ条件（#2572）を `metadata` で評価する。
-    /// 条件があるのに `metadata` が `None`（未走査・値なし）なら不一致。条件が無ければ
-    /// `metadata` は見ない。
+    /// In addition to [`matches`](Self::matches), evaluates the metadata condition (#2572) with
+    /// `metadata`. If there is a condition but `metadata` is `None` (not scanned, no value), it
+    /// does not match. If there is no condition, `metadata` is not looked at.
     pub fn matches_with_metadata(
         &self,
         item: &FileItem,
@@ -206,9 +217,11 @@ impl ItemConditionMatcher<'_> {
         self.matches_name_and_rest(item, name_lower)
     }
 
-    /// メタデータ条件（#2572）を**見ずに**、名前とそれ以外の条件だけで判定する。呼び出し側が
-    /// 安い条件を先に当て、通った項目にだけ値を引く（`matches_with_metadata` に渡す値を
-    /// 読みに行く）ための口。メタデータ条件の有無にかかわらず結果は同じ。
+    /// Decides **without looking at** the metadata condition (#2572), by the name and the other
+    /// conditions only. An entry for the caller to apply the cheap conditions first and fetch
+    /// values only for the items that passed (going to read the values to pass to
+    /// `matches_with_metadata`). The result is the same whether or not there is a metadata
+    /// condition.
     pub fn matches_ignoring_metadata(&self, item: &FileItem, name_lower: &str) -> bool {
         self.matches_name_and_rest(item, name_lower)
     }
@@ -299,7 +312,7 @@ mod tests {
         assert!(m.matches_with_metadata(&it, "a.jpg", Some(&values(2))));
         assert!(!m.matches_with_metadata(&it, "a.jpg", Some(&values(1))));
         assert!(!m.matches_with_metadata(&it, "a.jpg", None));
-        // 条件が無ければ値は見ない。
+        // If there is no condition, the value is not looked at.
         let plain = ItemCondition::parse_for_listing("a.jpg");
         assert!(
             plain
@@ -375,8 +388,8 @@ mod tests {
 
     #[test]
     fn a_regex_name_condition_sees_the_original_case() {
-        // `matches` が `name_lower` だけを渡していたら、`(?-i)` と `[A-Z]` の区別が死んで
-        // このテストが落ちる（#1444）。
+        // If `matches` passed only `name_lower`, the distinction between `(?-i)` and `[A-Z]` would
+        // die and this test would fail (#1444).
         let parsed = ItemCondition::parse("m/(?-i)^R/");
         assert!(matches(
             &parsed.condition,
@@ -394,31 +407,31 @@ mod tests {
             ItemCondition::parse("*.png type:image")
                 .condition
                 .reads_only_name_and_kind(),
-            "名前 + 種類だけの条件は真であるべき"
+            "a condition of only name + type should be true"
         );
         assert!(
             ItemCondition::parse("")
                 .condition
                 .reads_only_name_and_kind(),
-            "空条件は真であるべき"
+            "an empty condition should be true"
         );
         assert!(
             !ItemCondition::parse("size:>1")
                 .condition
                 .reads_only_name_and_kind(),
-            "size を含むと偽であるべき"
+            "a condition including size should be false"
         );
         assert!(
             !ItemCondition::parse("attr:hidden")
                 .condition
                 .reads_only_name_and_kind(),
-            "attr を含むと偽であるべき"
+            "a condition including attr should be false"
         );
         assert!(
             !ItemCondition::parse("after:2026-01-01")
                 .condition
                 .reads_only_name_and_kind(),
-            "日付を含むと偽であるべき"
+            "a condition including a date should be false"
         );
     }
 }

@@ -1,31 +1,38 @@
-//! フォルダー同期（#940）。2 ペインの左右フォルダーを再帰的に突き合わせ、差分を転送する。
+//! Folder sync (#940). Recursively matches the left and right folders of the 2 panes and transfers
+//! the differences.
 //!
-//! 判定そのものは [`folder_compare`](crate::application::folder_compare) を使う（#861 と共用）。
-//! ここが足すのは「再帰」と「差分をどう転送へ落とすか」の 2 つで、Win32 にも FS にも依存しない。
+//! The judgment itself uses [`folder_compare`](crate::application::folder_compare) (shared with
+//! #861). What is added here is two things, "recursion" and "how to turn the differences into
+//! transfers", and it depends neither on Win32 nor on the FS.
 //!
-//! 走査（[`classify_level`]）と計画（[`SyncPlan::from_scan`]）を分けてあるのが要点で、
-//! **走査結果はモード非依存**にしてある。プレビュー画面でミラー / 更新を切り替えても
-//! 再走査は要らず、同じ [`SyncScan`] から計画を組み直すだけで済む。走査が 1 回きりなら
-//! 「プレビューに出したものがそのまま実行される」という受け入れ基準が構造として保たれる
-//! （2 回走査すると、その間にフォルダーが変わったときプレビューと実行がずれる）。
+//! The key point is that the scan ([`classify_level`]) and the plan ([`SyncPlan::from_scan`]) are
+//! separated, and **the scan result is independent of the mode**. Switching between mirror / update
+//! in the preview screen needs no rescan, and the plan is just rebuilt from the same [`SyncScan`].
+//! If the scan happens only once, the acceptance criterion "what was shown in the preview is
+//! executed as it is" is kept structurally (if scanned twice, the preview and the execution would
+//! drift when the folder changes in between).
 //!
-//! 実際の列挙（`list_directory`）は [`SyncScanJob`] が担う。
+//! The actual enumeration (`list_directory`) is done by [`SyncScanJob`].
 //!
-//! ジャンクション等の不透明な reparse point は左右どちらの側でも中へ降りない。左の実ディレクトリ
-//! と組になった右のリンクも同じで（#2732）、降りるとミラーがリンク先——同期先の外——の
-//! ファイルを消したり書き込んだりする。除外した件数は [`SyncScan::skipped_links`] に出す。
+//! An opaque reparse point such as a junction is not descended into on either the left or the right
+//! side. The same goes for a right-hand link paired with a real directory on the left (#2732); if
+//! descended, the mirror would delete or write files at the link target — outside the sync
+//! destination. The excluded count is shown in [`SyncScan::skipped_links`].
 //!
-//! # 判定のオプションと行ごとの上書き（#1383）
+//! # Judgment options and per-row overrides (#1383)
 //!
-//! - [`SyncOptions::ignore_date`] は**計画の段**（[`SyncPlan::build`]）で効く。走査し直さず
-//!   プレビュー上で切り替えられる。
-//! - [`SyncOptions::compare_content`] は**走査の段**で効く（同サイズの組の読み取りを伴う）。
-//!   日付が同じでも中身が違いうるので、[`classify_level`] は両側に在る同種別のファイルを
-//!   同一でも出し、[`resolve_content`] が内容比較の結果で「一致」の行を外す。したがって
-//!   「内容一致」を表す値は持たない（外れた行がそれ）。読めなかった組は違うと倒さない。
-//! - 行ごとの上書き（[`SyncOverrides`]）のキーは `(相対パス, 左に在るか)`。index でなく
-//!   相対パスで持つのは、再走査をまたいで引き継ぐため。種別違いでは同じ相対パスの行が
-//!   左側・右側の 2 本立つので、左に在るかで分ける。
+//! - [`SyncOptions::ignore_date`] takes effect at **the plan stage** ([`SyncPlan::build`]). It can
+//!   be switched in the preview without rescanning.
+//! - [`SyncOptions::compare_content`] takes effect at **the scan stage** (it involves reading pairs
+//!   of the same size). Even if the dates are the same the content can differ, so
+//!   [`classify_level`] also emits files of the same kind present on both sides even when
+//!   identical, and [`resolve_content`] removes the "match" rows by the result of the content
+//!   comparison. Therefore there is no value that represents "content match" (a removed row is
+//!   that). A pair that could not be read is not decided as different.
+//! - The key of the per-row override ([`SyncOverrides`]) is `(relative path, whether it exists on
+//!   the left)`. It is held by relative path rather than index in order to carry it across rescans.
+//!   With a different kind, rows of the same relative path stand twice, on the left side and on the
+//!   right side, so they are separated by whether it exists on the left.
 //!
 //! [`SyncScanJob`]: crate::application::job_manager::jobs::SyncScanJob
 
@@ -38,106 +45,117 @@ use crate::domain::file_system::{FileItem, FileType, NameEquivalence};
 use crate::domain::timestamp_tolerance::TimestampTolerance;
 use crate::domain::virtual_path::VirtualPath;
 
-/// 同期モード。どちらも「左（アクティブペイン）を正」として右を近づける片方向で、
-/// 双方向（削除の伝播に前回状態の記録が要る）は将来スコープ。
+/// Sync mode. Both are one-way, treating "the left (active pane) as the master" and bringing the
+/// right closer, and bidirectional (deletion propagation needs a record of the previous state) is a
+/// future scope.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
 pub enum SyncMode {
-    /// 更新: 右に無いもの・左が新しいもの・サイズが違うものをコピーする。削除はしない。
+    /// Update: copies what the right lacks, what the left has newer, and what differs in size. Does
+    /// not delete.
     ///
-    /// 既定にしてあるのは、取り消しの効かない削除を伴わないため。ミラーは明示的に選ばせる。
+    /// It is made the default because it does not involve deletion, which cannot be taken back.
+    /// Mirror must be chosen explicitly.
     #[default]
     Update,
-    /// ミラー: 右を左と同じ状態にする。更新の対象に加えて「右の方が新しい」ファイルも左で
-    /// 上書きし、左に無い項目は右から削除する。
+    /// Mirror: makes the right the same state as the left. In addition to the update targets, files
+    /// where "the right is newer" are also overwritten from the left, and items the left lacks are
+    /// deleted from the right.
     Mirror,
 }
 
-/// 判定のオプション（#1383）。セッション内でだけ覚える（呼び出し側の責務）。
+/// Judgment options (#1383). Remembered only within the session (the caller's responsibility).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct SyncOptions {
-    /// 日付を無視（サイズ・内容だけで比べる）。計画の段で効く（再走査不要）。
+    /// Ignore the date (compare only by size and content). Takes effect at the plan stage (no
+    /// rescan needed).
     pub ignore_date: bool,
-    /// 同サイズのファイル組の内容まで比べる。走査の段で効く（読み取りを伴う）。
+    /// Also compare the content of file pairs of the same size. Takes effect at the scan stage
+    /// (involves reading).
     pub compare_content: bool,
 }
 
-/// 内容比較の結果（#1383）。
+/// The result of a content comparison (#1383).
 ///
-/// 「一致」は持たない: 内容一致の行は [`resolve_content`] が走査結果から外す。
+/// There is no "match": rows with matching content are removed from the scan result by
+/// [`resolve_content`].
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub enum ContentVerdict {
-    /// 内容を比べていない（比較しなかった・読めなかった・サイズ違い等）。日付で判定する。
+    /// The content was not compared (not compared, could not be read, different size, and so on).
+    /// Judged by date.
     #[default]
     NotCompared,
-    /// 同サイズだが内容が違う。
+    /// The size is the same but the content differs.
     Differs,
 }
 
-/// 転送の向き。
+/// The direction of the transfer.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub enum SyncDirection {
-    /// 左 → 右（既定）。
+    /// Left -> right (default).
     #[default]
     ToTarget,
-    /// 右 → 左（行ごとの方向変更）。
+    /// Right -> left (direction change per row).
     ToSource,
 }
 
-/// プレビューで利用者が行ごとに選んだ操作（#1383）。
+/// The operation the user chose per row in the preview (#1383).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum SyncChoice {
-    /// 左を正として右へ（左のみ・差分はコピー、右のみは削除）。
+    /// To the right, with the left as the master (copy what is only on the left or differs, delete
+    /// what is only on the right).
     Forward,
-    /// 右の内容を左へコピーする。
+    /// Copy the right's content to the left.
     Reverse,
-    /// この行は何もしない。
+    /// Do nothing for this row.
     Skip,
 }
 
-/// 行ごとの上書き。キーは `(relative, source.is_some())`。
+/// Per-row override. The key is `(relative, source.is_some())`.
 ///
-/// 種別違いでは同じ `relative` の行が左側・右側の 2 本立つので、bool で分ける。index でなく
-/// 相対パスで持つのは再走査をまたいで引き継ぐため。
+/// With a different kind, rows of the same `relative` stand twice, on the left side and on the
+/// right side, so they are separated by the bool. It is held by relative path rather than index in
+/// order to carry it across rescans.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SyncOverrides(HashMap<(String, bool), SyncChoice>);
 
 impl SyncOverrides {
-    /// `entry` に対する上書き。無ければ `None`。
+    /// The override for `entry`. `None` if there is none.
     pub fn get(&self, entry: &SyncEntry) -> Option<SyncChoice> {
         self.0.get(&entry.key()).copied()
     }
 
-    /// `entry` の上書きを設定する。
+    /// Sets the override for `entry`.
     pub fn set(&mut self, entry: &SyncEntry, choice: SyncChoice) {
         self.0.insert(entry.key(), choice);
     }
 
-    /// `entry` の上書きを外して既定へ戻す。
+    /// Removes the override for `entry` and returns to the default.
     pub fn clear(&mut self, entry: &SyncEntry) {
         self.0.remove(&entry.key());
     }
 
-    /// 上書きが 1 件も無いか。
+    /// Whether there is not even one override.
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
 }
 
-/// 1 行が実行時にどうなるか（プレビュー表示と計画の単一ソース）。
+/// What one row becomes at execution (a single source for the preview display and the plan).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum RowAction {
-    /// コピー。`overwrite` は宛先に既に同種別の相手が在るか。
+    /// Copy. `overwrite` is whether a counterpart of the same kind already exists at the
+    /// destination.
     Copy {
         direction: SyncDirection,
         overwrite: bool,
     },
-    /// 右側を削除する。
+    /// Delete the right side.
     Delete,
-    /// 何もしない。
+    /// Do nothing.
     Nothing,
 }
 
-/// 行が差分になった理由（表示用）。
+/// The reason a row became a difference (for display).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum RowReason {
     SourceOnly,
@@ -146,56 +164,65 @@ pub enum RowReason {
     SizeDiffers,
     SourceNewer,
     TargetNewer,
-    /// 差分は無い（内容比較を経たが日付等も同じ、など）。
+    /// There is no difference (it went through the content comparison but the date and so on are
+    /// also the same, for example).
     Same,
 }
 
-/// 走査で見つかった 1 件の差分。モード非依存で、どちらのモードでも同じものが並ぶ。
+/// One difference found by the scan. It is independent of the mode, and the same ones line up in
+/// either mode.
 ///
-/// 差分が無い項目（両側に在って同一）は含めない。プレビューは「これから起きること」の
-/// 一覧であって、フォルダーの内容一覧ではないため。ただし内容比較（#1383）を伴う走査では
-/// 同一に見えるファイル組も出し、[`resolve_content`] が一致を確かめて外す。
+/// Items with no difference (present on both sides and identical) are not included. The preview is
+/// a list of "what is going to happen", not a list of the contents of the folder. However, in a
+/// scan that involves content comparison (#1383), file pairs that look identical are also emitted,
+/// and [`resolve_content`] confirms the match and removes them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SyncEntry {
-    /// 起点からの相対パス（表示用。区切りは `/`）。
+    /// Relative path from the starting point (for display. The separator is `/`).
     pub relative: String,
-    /// ディレクトリか。丸ごとコピー / 丸ごと削除の対象になる。
+    /// Whether it is a directory. It becomes a target of whole copy / whole deletion.
     pub is_dir: bool,
-    /// ファイルサイズ（左に在れば左、右だけなら右）。ディレクトリは 0。
+    /// File size (the left's if it exists on the left, the right's if only on the right). 0 for a
+    /// directory.
     pub size: u64,
-    /// 左の実パス。右にしか無い項目では `None`。
+    /// The real path on the left. `None` for an item only on the right.
     pub source: Option<VirtualPath>,
-    /// 右で突き合わされた同種別の相手の実パス。相手が居ない・種別違いなら `None`。
+    /// The real path of the counterpart of the same kind matched on the right. `None` if there is
+    /// no counterpart or the kind differs.
     pub target: Option<VirtualPath>,
-    /// 右側の親ディレクトリ（＝ `source` のコピー先）。
+    /// The parent directory on the right side (= the copy destination of `source`).
     pub target_parent: VirtualPath,
-    /// 左から見た差分。`source` が `None`（右にしか無い）のときは既定値。
+    /// The difference seen from the left. The default value when `source` is `None` (only on the
+    /// right).
     pub diff: ItemDiff,
-    /// 左側の親ディレクトリ（逆向きコピーの宛先）。左パスの `parent()` から導かない
-    /// （ID ベースの FS ではパスから親を導けない）。
+    /// The parent directory on the left side (the destination of reverse copy). It is not derived
+    /// from the left path's `parent()` (on an ID-based FS the parent cannot be derived from the
+    /// path).
     pub source_parent: VirtualPath,
-    /// 右の相手のサイズ（右にしか無いなら右のサイズ。相手が居ない・ディレクトリなら 0）。
-    /// 逆向きコピーの表示用。
+    /// The size of the right's counterpart (the right's size if only on the right. 0 if there is no
+    /// counterpart or it is a directory). For the display of reverse copy.
     pub target_size: u64,
-    /// 同名の相手が居るが種別が違う（左ファイル × 右ディレクトリ等）。
+    /// There is a counterpart of the same name but the kind differs (left file x right directory,
+    /// and so on).
     pub kind_mismatch: bool,
-    /// 右の相手が不透明な reparse point（シンボリックリンク等）。
+    /// The right's counterpart is an opaque reparse point (a symbolic link and so on).
     ///
-    /// 右のみの行では reparse point を同期対象から外しているが、左の実体と組になった右の
-    /// リンクは相手として残る。← や内容比較でリンク（の先）を読みに行かないよう、ここで
-    /// 印を付けて [`can_reverse`](Self::can_reverse) と内容比較の対象から外す（#1383）。
+    /// For right-only rows, reparse points are excluded from the sync targets, but a right-hand
+    /// link paired with a real entity on the left remains as a counterpart. So that <- and content
+    /// comparison do not go reading the link (or its target), it is marked here and excluded from
+    /// [`can_reverse`](Self::can_reverse) and the content comparison targets (#1383).
     pub target_is_link: bool,
-    /// 内容比較の結果。
+    /// The result of the content comparison.
     pub content: ContentVerdict,
 }
 
 impl SyncEntry {
-    /// 上書きのキー（[`SyncOverrides`]）。
+    /// The key of the override ([`SyncOverrides`]).
     pub fn key(&self) -> (String, bool) {
         (self.relative.clone(), self.source.is_some())
     }
 
-    /// 差分になった理由（表示用）。
+    /// The reason it became a difference (for display).
     pub fn reason(&self) -> RowReason {
         if self.source.is_none() {
             RowReason::TargetOnly
@@ -214,82 +241,94 @@ impl SyncEntry {
         }
     }
 
-    /// 右 → 左へ向きを変えられるか。相手（右の同種別）が居る行と右のみの行は可。
-    /// 左にしか無い行は逆向き＝左の削除になるので不可、種別違いと右がリンクの行も不可。
-    /// 左（同期元）へ書けるかはここでは見ない（FS を知らない層。プレビューが
-    /// `source_writable` で塞ぐ）。
+    /// Whether the direction can be changed to right -> left. Rows with a counterpart (of the same
+    /// kind on the right) and right-only rows are allowed. A left-only row would be a reverse =
+    /// deletion on the left, so it is not allowed, and a different-kind row and a row whose right
+    /// is a link are not allowed either. Whether the left (the sync source) can be written is not
+    /// looked at here (this layer does not know the FS. The preview blocks it with
+    /// `source_writable`).
     pub fn can_reverse(&self) -> bool {
         self.target.is_some() && !self.kind_mismatch && !self.target_is_link
     }
 }
 
-/// 走査結果全体。
+/// The whole scan result.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SyncScan {
     pub entries: Vec<SyncEntry>,
-    /// 同期対象から外した reparse point（ジャンクション / シンボリックリンク）の件数。
+    /// Number of reparse points (junctions / symbolic links) excluded from the sync targets.
     ///
-    /// 黙って飛ばすと「同期したのに中身が違う」に見えるため、プレビューに件数を出して
-    /// 気付けるようにする。
+    /// Skipping silently would look like "I synced but the content differs", so the count is shown
+    /// in the preview so that it can be noticed.
     pub skipped_links: usize,
-    /// 列挙に失敗して走査できなかったフォルダーの件数（アクセス拒否・一時的な通信障害など）。
+    /// Number of folders that could not be scanned because enumeration failed (access denied, a
+    /// temporary communication failure, and so on).
     ///
-    /// その枝は左右どちらの差分にも入らない（＝コピーも削除も起きない）が、**プレビューは
-    /// その分だけ不完全**になる。0 件でない限り必ず提示する。黙っていると、差分が他に無い
-    /// ときに「差分はありません」と出て、読めなかった枝ごと同期済みだと誤解させる。
+    /// That branch goes into the differences of neither the left nor the right (= neither copy nor
+    /// deletion happens), but **the preview is incomplete by that much**. It is always presented
+    /// unless it is 0. If silent, when there are no other differences "there are no differences"
+    /// would appear and mislead the user into thinking everything, including the branch that could
+    /// not be read, is synced.
     pub unreadable: usize,
-    /// 内容比較を経た走査か（[`resolve_content`] が立てる）。
+    /// Whether this is a scan that went through content comparison (set by [`resolve_content`]).
     pub compared_content: bool,
-    /// 内容比較で読めなかったファイル組の数。その組は違うと倒さず、日付で判定する。
+    /// Number of file pairs that could not be read in the content comparison. Such a pair is not
+    /// decided as different, and is judged by date.
     pub unreadable_files: usize,
 }
 
-/// 1 階層を突き合わせた結果。
+/// The result of matching one level.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LevelOutcome {
-    /// この階層で確定した差分。
+    /// The differences settled at this level.
     pub entries: Vec<SyncEntry>,
-    /// 両側に在るディレクトリの対（`(左, 右, 相対パス)`）。走査側が次に降りる先。
+    /// Pairs of directories present on both sides (`(left, right, relative path)`). Where the scan
+    /// side descends next.
     pub descend: Vec<(VirtualPath, VirtualPath, String)>,
-    /// この階層で除外した reparse point の件数。
+    /// Number of reparse points excluded at this level.
     pub skipped_links: usize,
 }
 
-/// 同期元と同期先が同じ場所、または一方が他方の配下か。
+/// Whether the sync source and destination are the same place, or one is below the other.
 ///
-/// **重なったまま同期してはならない。** 例えば元 `C:\root\src` / 先 `C:\root` のミラーでは、
-/// 先の一覧にある `src` が「右にしか無い」と分類され、実行は削除を先に流すので**同期元
-/// そのものをごみ箱へ送ってから**コピーしようとする。逆向き（元 `C:\root` / 先
-/// `C:\root\src`）でも、宛先を自分自身の配下へ複製する計画になる。
+/// **A sync must not be done while they overlap.** For example, in a mirror with source
+/// `C:\root\src` / destination `C:\root`, the `src` in the destination's list is classified as
+/// "only on the right", and since the execution sends deletions first, it would try to copy **after
+/// sending the sync source itself to the Recycle Bin**. In the reverse direction (source `C:\root`
+/// / destination `C:\root\src`) too, it becomes a plan to replicate the destination below itself.
 ///
-/// 判定は FS 上のパスで行い、名前の同一性は [`NameEquivalence::key`] に委ねる（#970 の規約）。
-/// 呼び出し側は**同一 FS のときだけ**この判定を使うこと。別 FS なら文字列が一致しても
-/// 別の場所であり、重なりは起こらない。
+/// The judgment is done on the path on the FS, and the identity of names is entrusted to
+/// [`NameEquivalence::key`] (the convention of #970). The caller must use this judgment **only for
+/// the same FS**. On a different FS, even if the strings match it is a different place, and an
+/// overlap does not occur.
 pub fn paths_overlap(source: &VirtualPath, target: &VirtualPath, case: NameEquivalence) -> bool {
     let source = case.key(&source.to_fs_path());
     let target = case.key(&target.to_fs_path());
     is_within(&source, &target) || is_within(&target, &source)
 }
 
-/// `inner` が `outer` 自身か、その配下か。
+/// Whether `inner` is `outer` itself or below it.
 ///
-/// 末尾の区切りは落としてから比較する。落とさないと、ドライブ直下（`C:/`）を `outer` に
-/// したとき `C:/src` の残りが `/` で始まらず、配下と判定できない。逆に境界を見ないと
-/// `C:/root` と `C:/rootx` を親子と誤判定する。
+/// The trailing separator is dropped before comparing. If not dropped, when a drive root (`C:/`) is
+/// made `outer`, the remainder of `C:/src` does not begin with `/`, and it cannot be judged as
+/// below. Conversely, if the boundary is not looked at, `C:/root` and `C:/rootx` would be misjudged
+/// as parent and child.
 fn is_within(inner: &str, outer: &str) -> bool {
     let outer = outer.trim_end_matches('/');
     let inner = inner.trim_end_matches('/');
     inner == outer || (inner.starts_with(outer) && inner[outer.len()..].starts_with('/'))
 }
 
-/// 1 階層分の左右一覧を突き合わせる。
+/// Matches the left and right lists of one level.
 ///
-/// 両側に在るディレクトリはこの階層では差分にせず [`LevelOutcome::descend`] へ回す
-/// （中身の差分だけを見たいため）。片側にしか無いディレクトリは中へ降りず 1 件の差分として
-/// 出す（丸ごとコピー / 丸ごと削除の方が往復も少なく、プレビューも読みやすい）。
+/// Directories present on both sides are not made differences at this level but sent to
+/// [`LevelOutcome::descend`] (because only the differences of the contents are wanted). A directory
+/// present on only one side is not descended into and is emitted as one difference (whole copy /
+/// whole deletion has fewer round trips, and the preview is also easier to read).
 ///
-/// `compare_content`（#1383）が真なら、両側に在る同種別のファイルを同一でも捨てずに出す
-/// （日付が同じでも中身が違いうる。一致の行は [`resolve_content`] が外す）。
+/// If `compare_content` (#1383) is true, files of the same kind present on both sides are emitted
+/// without being discarded even when identical (even if the dates are the same the content can
+/// differ. Matching rows are removed by [`resolve_content`]).
 #[allow(clippy::too_many_arguments)]
 pub fn classify_level(
     source_dir: &VirtualPath,
@@ -304,7 +343,8 @@ pub fn classify_level(
     let source_index = index_of(source_items, case, tolerance);
     let target_index = index_of(target_items, case, tolerance);
     let mut out = LevelOutcome::default();
-    // 右の相手そのものの引き（実名で引く。`Counterpart` はサイズも reparse の別も持たない）。
+    // Looking up the right's counterpart itself (looked up by actual name. `Counterpart` holds
+    // neither the size nor the reparse distinction).
     let target_by_name: HashMap<&str, &FileItem> =
         target_items.iter().map(|i| (i.name.as_str(), i)).collect();
 
@@ -312,18 +352,21 @@ pub fn classify_level(
         if item.file_type == FileType::ParentDir {
             continue;
         }
-        // リンク等の reparse point は左右どちらの側でも同期対象から外す（中身を透過的に読める
-        // tag——重複除去など——は実体なので同期する。#2402）。ジャンクションを辿ると
-        // junction cycle で走査が終わらず、辿らずにコピーすると実体が複製されて元の
-        // フォルダーより肥大するため、どちらも「同期しない」が安全側。
+        // A reparse point such as a link is excluded from the sync targets on either the left or
+        // the right side (a tag whose content can be read transparently — such as dedup — is a real
+        // entity, so it is synced. #2402). If a junction were followed, the scan would never finish
+        // because of a junction cycle, and if copied without following, the real entity would be
+        // replicated and become larger than the original folder, so for both "do not sync" is the
+        // safe side.
         if item.is_opaque_reparse_point() {
             out.skipped_links += 1;
             continue;
         }
         let is_dir = item.file_type.is_dir();
         let diff = target_index.diff_of(item);
-        // 種別違い（左がファイル・右がディレクトリ等）は相手として扱わない。`diff_of` も
-        // これを `missing` と判定するので、左はコピー対象・右は「右のみ」として別々に立つ。
+        // A different kind (left is a file and right is a directory, and so on) is not treated as a
+        // counterpart. `diff_of` also judges this as `missing`, so the left stands as a copy target
+        // and the right as "only on the right" separately.
         let raw_counterpart = target_index.counterpart_of(&item.name);
         let kind_mismatch = raw_counterpart.is_some_and(|c| c.is_dir != is_dir);
         let counterpart = raw_counterpart.filter(|c| c.is_dir == is_dir);
@@ -331,17 +374,18 @@ pub fn classify_level(
         let relative = join_relative(relative_prefix, &item.name);
 
         if is_dir && let Some(c) = counterpart {
-            // 右の相手がジャンクション等の不透明な reparse point なら降りない（#2732）。
-            // 降りるとリンク先の中身が差分に並び、ミラーがリンク先（同期先の外）のファイルを
-            // 消したり書き込んだりする。件数は下の右側のループが `skipped_links` に数えるので
-            // ここでは足さない（足すと二重に数える）。
+            // If the right's counterpart is an opaque reparse point such as a junction, it is not
+            // descended into (#2732). If descended, the content of the link target would line up in
+            // the differences, and the mirror would delete or write files at the link target
+            // (outside the sync destination). The count is added to `skipped_links` by the
+            // right-side loop below, so it is not added here (adding would count twice).
             if target_by_name
                 .get(c.name)
                 .is_some_and(|t| t.is_opaque_reparse_point())
             {
                 continue;
             }
-            // 両側に在るディレクトリ。中身を見に行く。
+            // A directory present on both sides. Go and look at the content.
             out.descend.push((
                 child_source,
                 target_dir.child_for_listing_item(&c.path.to_string_lossy(), c.name),
@@ -349,8 +393,9 @@ pub fn classify_level(
             ));
             continue;
         }
-        // 両側に在って同一のファイルは転送する理由が無い。ただし内容比較では、日付が同じでも
-        // 中身が違いうるので捨てずに出す（一致の行は `resolve_content` が外す）。
+        // A file present on both sides and identical has no reason to be transferred. However, in
+        // the content comparison, even if the dates are the same the content can differ, so it is
+        // emitted without being discarded (matching rows are removed by `resolve_content`).
         if diff.is_identical() && !(compare_content && !is_dir && counterpart.is_some()) {
             continue;
         }
@@ -380,13 +425,15 @@ pub fn classify_level(
         if item.file_type == FileType::ParentDir {
             continue;
         }
-        // 中身を透過的に読める tag（重複除去など）は実体なので「右のみ」にも数える（#2402）。
+        // A tag whose content can be read transparently (dedup and so on) is a real entity, so it
+        // is also counted in "only on the right" (#2402).
         if item.is_opaque_reparse_point() {
             out.skipped_links += 1;
             continue;
         }
-        // 左に同名（同種別）が居ないものだけが「右のみ」。種別違いも `missing` になるため、
-        // 左のファイルと右のディレクトリは削除 1 件 + コピー 1 件へ分かれる。
+        // Only those that have no same-name (same-kind) counterpart on the left are "only on the
+        // right". A different kind also becomes `missing`, so a left file and a right directory
+        // split into 1 deletion + 1 copy.
         if !source_index.diff_of(item).missing {
             continue;
         }
@@ -401,7 +448,8 @@ pub fn classify_level(
             source_parent: source_dir.clone(),
             target_size: item.size,
             kind_mismatch: source_index.counterpart_of(&item.name).is_some(),
-            // 右のみの行に不透明な reparse point は来ない（上で `skipped_links` へ数えた）。
+            // An opaque reparse point does not come in a right-only row (it was counted in
+            // `skipped_links` above).
             target_is_link: false,
             content: ContentVerdict::NotCompared,
         });
@@ -409,7 +457,8 @@ pub fn classify_level(
     out
 }
 
-/// 内容比較の対象にする行か（両側に在る同種別・同サイズのファイル）。
+/// Whether a row is a target of the content comparison (a file of the same kind and the same size
+/// present on both sides).
 fn is_content_candidate(entry: &SyncEntry) -> bool {
     entry.source.is_some()
         && entry.target.is_some()
@@ -420,7 +469,7 @@ fn is_content_candidate(entry: &SyncEntry) -> bool {
         && !entry.diff.size_differs
 }
 
-/// 内容比較ジョブへ渡す組（#1383）。同サイズのファイル組だけ。
+/// The pairs handed to the content comparison job (#1383). Only file pairs of the same size.
 pub fn content_pairs(scan: &SyncScan) -> Vec<ContentComparePair> {
     scan.entries
         .iter()
@@ -436,11 +485,12 @@ pub fn content_pairs(scan: &SyncScan) -> Vec<ContentComparePair> {
         .collect()
 }
 
-/// 内容比較の結果を走査結果へ反映する（#1383）。
+/// Reflects the result of the content comparison in the scan result (#1383).
 ///
-/// 対象は [`content_pairs`] と同じ行。結果に「一致」とある行は外し、読めなかった行は
-/// 違うと倒さない（日付でも同一なら外し、そうでなければ日付判定のまま残す）。
-/// どちらにも無い行は内容が違うと確かめられたので [`ContentVerdict::Differs`]。
+/// The targets are the same rows as [`content_pairs`]. A row that the result calls "match" is
+/// removed, and a row that could not be read is not decided as different (if identical by date too
+/// it is removed, otherwise it remains with the date judgment). A row in neither was confirmed to
+/// have different content, so [`ContentVerdict::Differs`].
 pub fn resolve_content(scan: &mut SyncScan, result: &ContentCompareResult) {
     let equal: HashSet<&std::path::PathBuf> = result.equal.iter().collect();
     let unreadable: HashSet<&std::path::PathBuf> = result.unreadable.iter().collect();
@@ -478,12 +528,14 @@ fn index_of(
     index
 }
 
-/// 一覧の 1 項目から子パスを導く。ダブルクリック・ナビゲートと同一の導出規則を通す。
+/// Derives a child path from one item of the list. Passes through the same derivation rule as
+/// double-click / navigate.
 fn child_of(dir: &VirtualPath, item: &FileItem) -> VirtualPath {
     dir.child_for_listing_item(&item.path.to_string_lossy(), &item.name)
 }
 
-/// 表示用の相対パスを 1 段伸ばす。区切りは FS に依らず `/` に統一する。
+/// Extends the relative path for display by one level. The separator is unified to `/` regardless
+/// of the FS.
 fn join_relative(prefix: &str, name: &str) -> String {
     if prefix.is_empty() {
         name.to_string()
@@ -492,52 +544,58 @@ fn join_relative(prefix: &str, name: &str) -> String {
     }
 }
 
-/// コピー 1 件。
+/// One copy.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SyncCopy {
-    /// コピー元の実パス（`direction` が `ToTarget` なら左、`ToSource` なら右）。
+    /// The real path of the copy source (the left if `direction` is `ToTarget`, the right if
+    /// `ToSource`).
     pub source: VirtualPath,
-    /// コピー先ディレクトリ（`ToTarget` なら右側の親、`ToSource` なら左側の親）。
+    /// The copy destination directory (the right side's parent for `ToTarget`, the left side's
+    /// parent for `ToSource`).
     pub dest_dir: VirtualPath,
     pub relative: String,
     pub is_dir: bool,
     pub size: u64,
-    /// 宛先側に既に同名（同種別）が在り、上書きになるか。プレビューの表示と事前承認の
-    /// 振り分けに使う。
+    /// Whether a same-name (same-kind) item already exists on the destination side and it becomes
+    /// an overwrite. Used for the preview display and for sorting out advance approval.
     pub overwrite: bool,
-    /// 転送の向き。`ToSource` のとき `source` は右、`dest_dir` は左の親（#1383）。
+    /// The direction of the transfer. With `ToSource`, `source` is the right and `dest_dir` is the
+    /// left's parent (#1383).
     pub direction: SyncDirection,
 }
 
-/// 削除 1 件（ミラーのみ）。
+/// One deletion (mirror only).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SyncDelete {
-    /// 削除する右側の実パス。
+    /// The real path on the right side to delete.
     pub target: VirtualPath,
     pub relative: String,
     pub is_dir: bool,
 }
 
-/// 実行する内容。プレビューに出すものと実行するものが同一であることを型で担保する。
+/// What to execute. It guarantees by type that what is shown in the preview and what is executed
+/// are the same.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SyncPlan {
-    /// このプランを組んだモード。
+    /// The mode that built this plan.
     ///
-    /// 実行そのものには要らない（プランは既にモードを織り込んだ結果）が、プレビューで
-    /// 最後に選ばれたモードを呼び出し側が次回の初期値として覚えるために持たせる。
+    /// It is not needed for execution itself (the plan is already the result that folds in the
+    /// mode), but it is held so that the caller can remember the mode last chosen in the preview as
+    /// the initial value for next time.
     pub mode: SyncMode,
-    /// このプランを組んだ判定オプション（#1383）。`mode` と同じ理由で覚える。
+    /// The judgment options that built this plan (#1383). Remembered for the same reason as `mode`.
     pub options: SyncOptions,
-    /// 削除。ミラーで「右にしか無い」項目。
+    /// Deletion. Items that are "only on the right" in mirror.
     pub deletes: Vec<SyncDelete>,
-    /// コピー。
+    /// Copy.
     pub copies: Vec<SyncCopy>,
 }
 
 impl SyncPlan {
-    /// 走査結果とモードから実行内容を組み立てる（オプション・上書きなし）。
+    /// Builds the execution from the scan result and the mode (no options, no overrides).
     ///
-    /// 走査をやり直さないため、プレビューでのモード切り替えはこの関数を引き直すだけで済む。
+    /// So that the scan is not redone, switching the mode in the preview needs only calling this
+    /// function again.
     pub fn from_scan(scan: &SyncScan, mode: SyncMode) -> Self {
         Self::build(
             scan,
@@ -547,9 +605,10 @@ impl SyncPlan {
         )
     }
 
-    /// 走査結果・モード・オプション・行ごとの上書きから実行内容を組み立てる（#1383）。
+    /// Builds the execution from the scan result, mode, options and per-row overrides (#1383).
     ///
-    /// 各行の扱いは [`row_action`] が決める（プレビューの表示と同じ関数）。走査順に並べる。
+    /// How each row is handled is decided by [`row_action`] (the same function as the preview
+    /// display). Lined up in scan order.
     pub fn build(
         scan: &SyncScan,
         mode: SyncMode,
@@ -605,21 +664,23 @@ impl SyncPlan {
         plan
     }
 
-    /// 実行する総件数（進捗の分母）。
+    /// Total number to execute (the denominator of progress).
     pub fn total(&self) -> usize {
         self.deletes.len() + self.copies.len()
     }
 
-    /// 実行すべきものが 1 件も無いか。
+    /// Whether there is not even one thing to execute.
     pub fn is_empty(&self) -> bool {
         self.total() == 0
     }
 }
 
-/// 1 行が実行時にどうなるか。上書きがあれば優先し、無ければモードの既定に従う。
+/// What one row becomes at execution. An override takes priority if there is one, and otherwise the
+/// mode's default applies.
 ///
-/// 逆向き（Reverse）が許されない行（左のみ・種別違い）では上書きを無視して既定へ戻す。
-/// 順向き（Forward）は右のみの行を更新モードでも削除する——利用者が明示したため。
+/// For a row where reverse (Reverse) is not allowed (left only, different kind), the override is
+/// ignored and returns to the default. Forward deletes a right-only row even in update mode —
+/// because the user explicitly said so.
 pub fn row_action(
     entry: &SyncEntry,
     mode: SyncMode,
@@ -662,12 +723,13 @@ pub fn row_action(
     }
 }
 
-/// 左の項目を右へ転送すべきか。
+/// Whether an item on the left should be transferred to the right.
 ///
-/// ミラーだけが `older`（右の方が新しい）を含める。右を左の複製にするのが目的なので、
-/// 右で加えられた変更は上書きされる。更新モードは逆に、右の新しい版を守るためこれを除く。
-/// 内容が違うと確かめられた行（#1383）も同じ扱いで、更新モードは右が新しければ守る
-/// （日付を無視するときは守らない）。日付を無視するときは新旧だけの差を転送しない。
+/// Only mirror includes `older` (the right is newer). The aim is to make the right a replica of the
+/// left, so changes made on the right are overwritten. Update, conversely, excludes this to protect
+/// the newer version on the right. A row confirmed to have different content (#1383) is treated the
+/// same way, and update protects it if the right is newer (not protected when ignoring the date).
+/// When ignoring the date, a difference of only newer/older is not transferred.
 fn should_transfer(entry: &SyncEntry, mode: SyncMode, options: SyncOptions) -> bool {
     let diff = entry.diff;
     if diff.missing || diff.size_differs {
@@ -715,8 +777,9 @@ mod tests {
         )
     }
 
-    /// 一覧の `path` は列挙が返す絶対パスに合わせる（`child_for_listing_item` が
-    /// 絶対パスをそのまま採るため、この形でないと実際の導出と食い違う）。
+    /// The list's `path` matches the absolute path the enumeration returns
+    /// (`child_for_listing_item` takes an absolute path as it is, so a form other than this would
+    /// disagree with the actual derivation).
     fn under(dir: &str, mut items: Vec<FileItem>) -> Vec<FileItem> {
         for item in &mut items {
             item.path = PathBuf::from(dir).join(&item.name);
@@ -768,20 +831,24 @@ mod tests {
 
     #[test]
     fn overlapping_roots_are_detected_in_both_directions() {
-        // 元が先の配下（元 C:\root\src / 先 C:\root）だと、ミラーは先の一覧にある `src` を
-        // 「右のみ」として消しにかかる＝同期元が消える。逆向きも自分自身の配下への複製になる。
+        // If the source is below the destination (source C:\root\src / destination C:\root), the
+        // mirror goes to delete the `src` in the destination's list as "only on the right" = the
+        // sync source disappears. The reverse direction also replicates below itself.
         let outer = vpath(r"C:\root");
         let inner = vpath(r"C:\root\src");
         for case in [NameEquivalence::IgnoreCase, NameEquivalence::Exact] {
             assert!(paths_overlap(&inner, &outer, case), "case={case:?}");
             assert!(paths_overlap(&outer, &inner, case), "case={case:?}");
-            assert!(paths_overlap(&outer, &outer, case), "同一も重なり");
+            assert!(
+                paths_overlap(&outer, &outer, case),
+                "identical also counts as overlapping"
+            );
         }
     }
 
     #[test]
     fn sibling_roots_do_not_overlap() {
-        // 名前が接頭辞になっているだけの兄弟を親子と誤判定しない。
+        // A sibling whose name is merely a prefix is not misjudged as a parent and child.
         let case = NameEquivalence::IgnoreCase;
         assert!(!paths_overlap(
             &vpath(r"C:\root"),
@@ -797,14 +864,15 @@ mod tests {
 
     #[test]
     fn drive_root_contains_its_children() {
-        // 末尾の区切りを落とさないと `C:\` の配下を配下と判定できない。
+        // Unless the trailing separator is dropped, what is below `C:\` cannot be judged as below.
         let case = NameEquivalence::IgnoreCase;
         assert!(paths_overlap(&vpath(r"C:\src"), &vpath(r"C:\"), case));
     }
 
     #[test]
     fn overlap_follows_the_name_equivalence_rule() {
-        // 大小を区別する FS では `SRC` と `src` は別フォルダー。区別しない FS では同じ。
+        // On an FS that distinguishes case, `SRC` and `src` are different folders. On one that does
+        // not, they are the same.
         let upper = vpath(r"C:\root\SRC");
         let lower = vpath(r"C:\root\src");
         assert!(paths_overlap(&upper, &lower, NameEquivalence::IgnoreCase));
@@ -820,7 +888,8 @@ mod tests {
 
     #[test]
     fn identical_items_produce_no_entry() {
-        // 差分の無い項目はプレビューに出さない（プレビュー＝これから起きること）。
+        // An item with no difference is not shown in the preview (preview = what is going to
+        // happen).
         let out = classify(vec![file("a.txt", 10, 100)], vec![file("a.txt", 10, 100)]);
         assert!(out.entries.is_empty());
         assert!(out.descend.is_empty());
@@ -844,7 +913,7 @@ mod tests {
 
     #[test]
     fn common_directories_are_descended_instead_of_transferred() {
-        // 両側に在るディレクトリは丸ごと運ばず中身を比べる。
+        // A directory present on both sides is not carried whole, and its content is compared.
         let out = classify(vec![dir("sub")], vec![dir("sub")]);
         assert!(out.entries.is_empty());
         assert_eq!(
@@ -859,7 +928,7 @@ mod tests {
 
     #[test]
     fn one_sided_directories_are_transferred_whole() {
-        // 片側にしか無いディレクトリは降りずに 1 件で扱う。
+        // A directory present on only one side is not descended into and is handled as one item.
         let out = classify(vec![dir("only-left")], vec![dir("only-right")]);
         assert!(out.descend.is_empty());
         assert_eq!(out.entries.len(), 2);
@@ -870,7 +939,8 @@ mod tests {
 
     #[test]
     fn descend_uses_the_actual_name_on_the_target_side() {
-        // 大小非区別でも降りる先は右の実表記。左の表記で組み立てると実在しないパスになる。
+        // Even when case-insensitive, the place to descend to is the right's actual spelling.
+        // Building it with the left's spelling gives a path that does not exist.
         let out = classify(vec![dir("Sub")], vec![dir("SUB")]);
         assert_eq!(
             out.descend[0].1,
@@ -895,12 +965,14 @@ mod tests {
 
     #[test]
     fn kind_mismatch_splits_into_delete_and_copy() {
-        // 左がファイル・右が同名ディレクトリ。ミラーは右を消してから左を置く。
+        // The left is a file and the right is a directory of the same name. The mirror deletes the
+        // right and then places the left.
         let scan = scan(vec![file("data", 10, 100)], vec![dir("data")]);
         assert_eq!(scan.entries.len(), 2);
         let plan = SyncPlan::from_scan(&scan, SyncMode::Mirror);
         assert_eq!(relatives(&plan), (vec!["data"], vec!["data"]));
-        // 同名ディレクトリは「同種別の相手」ではないので上書きではない。
+        // A directory of the same name is not "a counterpart of the same kind", so it is not an
+        // overwrite.
         assert!(!plan.copies[0].overwrite);
     }
 
@@ -918,11 +990,12 @@ mod tests {
         assert_eq!(out.entries[0].relative, "a.txt");
     }
 
-    /// 左の実ディレクトリと組になった右のジャンクションへは降りず、差分にも出さない（#2732）。
+    /// Does not descend into a right-hand junction paired with a real directory on the left, and
+    /// does not show it as a difference either (#2732).
     ///
-    /// 件数は右側のループが 1 回だけ数える。
-    /// 落ちる条件: 両側ディレクトリの分岐で右の reparse を見ない（`descend` が 1 件になる）／
-    /// その分岐でも `skipped_links` を足す（2 になる）。
+    /// The count is counted only once by the right-side loop. Condition to fail: the branch for
+    /// directories on both sides does not look at the right's reparse (`descend` becomes 1) / that
+    /// branch also adds `skipped_links` (it becomes 2).
     #[test]
     fn a_junction_on_the_target_side_is_not_descended() {
         let out = classify(
@@ -933,8 +1006,9 @@ mod tests {
         assert!(out.entries.is_empty(), "{:?}", out.entries);
         assert_eq!(out.skipped_links, 1);
 
-        // 逆向き（左がジャンクション・右が実ディレクトリ）も降りず、右の実体を「右のみ」に
-        // しない（ミラーで消さない）。
+        // The reverse direction (left is a junction and right is a real directory) is also not
+        // descended into, and the right's real entity is not made "only on the right" (not deleted
+        // by the mirror).
         let reversed = classify(
             vec![item("sub", FileType::Directory, 0, 100, REPARSE)],
             vec![dir("sub")],
@@ -943,20 +1017,21 @@ mod tests {
         assert!(reversed.entries.is_empty(), "{:?}", reversed.entries);
         assert_eq!(reversed.skipped_links, 1);
 
-        // 対照: 右が実ディレクトリなら降りる。
+        // Contrast: if the right is a real directory, it is descended into.
         let plain = classify(vec![dir("sub")], vec![dir("sub")]);
         assert_eq!(plain.descend.len(), 1);
         assert_eq!(plain.skipped_links, 0);
     }
 
-    /// 重複除去ファイル（reparse だが中身を透過的に読める）。
+    /// A dedup file (reparse but its content can be read transparently).
     fn dedup_file(name: &str, size: u64) -> FileItem {
         item(name, FileType::File, size, 100, REPARSE | 0x20).with_reparse_tag(0x8000_0013)
     }
 
-    /// 左だけにある重複除去ファイルはコピー対象になり、スキップ数に数えない（#2402）。
+    /// A dedup file only on the left becomes a copy target and is not counted in the skip count
+    /// (#2402).
     ///
-    /// 落ちる条件: source 側の判定を `is_reparse_point()` に戻す。
+    /// Condition to fail: return the source-side judgment to `is_reparse_point()`.
     #[test]
     fn a_dedup_file_only_on_the_left_is_a_copy_entry() {
         let out = classify(vec![dedup_file("d.bin", 10)], vec![]);
@@ -967,9 +1042,10 @@ mod tests {
         assert!(out.entries[0].diff.missing);
     }
 
-    /// 右だけにある重複除去ファイルは「右のみ」の項目になり、スキップ数に数えない（#2402）。
+    /// A dedup file only on the right becomes a "right-only" item and is not counted in the skip
+    /// count (#2402).
     ///
-    /// 落ちる条件: target 側の判定を `is_reparse_point()` に戻す。
+    /// Condition to fail: return the target-side judgment to `is_reparse_point()`.
     #[test]
     fn a_dedup_file_only_on_the_right_is_a_right_only_entry() {
         let out = classify(vec![], vec![dedup_file("d.bin", 10)]);
@@ -979,7 +1055,8 @@ mod tests {
         assert!(out.entries[0].source.is_none());
     }
 
-    /// 読めない tag（AppExecLink）は従来どおり両側でスキップ数に数える（#2402）。
+    /// A tag that cannot be read (AppExecLink) is counted in the skip count on both sides as before
+    /// (#2402).
     #[test]
     fn an_app_exec_link_is_still_skipped_on_both_sides() {
         let app_exec = |name: &str| {
@@ -998,21 +1075,22 @@ mod tests {
         assert!(out.descend.is_empty());
     }
 
-    /// 許容差は `classify_level` を素通りして索引まで届く（#1485）。
+    /// The tolerance passes straight through `classify_level` and reaches the index (#1485).
     ///
-    /// 同期は比較マークと**同じ索引**を通るので、片方だけに設定が届かない配線でも
-    /// `folder_compare` のテストは緑のまま——ここで受け取った値が判定を変えることを見る。
+    /// Sync goes through **the same index** as the comparison mark, so even with wiring where the
+    /// setting reaches only one side, the tests of `folder_compare` stay green — here we check that
+    /// the value received changes the judgment.
     #[test]
     fn the_tolerance_reaches_the_index_through_classify_level() {
         let source = vec![file("a.txt", 10, 101)];
         let target = vec![file("a.txt", 10, 100)];
 
-        // 既定（2 秒）では 1 秒差は差分にならない。
+        // With the default (2 seconds), a 1-second difference is not a difference.
         assert!(
             classify(source.clone(), target.clone()).entries.is_empty(),
-            "既定の許容差で 1 秒差が差分になった"
+            "a 1-second difference became a difference with the default tolerance"
         );
-        // 厳密にすると同じ 1 秒差が「新しい」になる。
+        // If made strict, the same 1-second difference becomes "newer".
         let strict = classify_with(source, target, TimestampTolerance::STRICT);
         assert_eq!(strict.entries.len(), 1);
         assert!(strict.entries[0].diff.newer);
@@ -1044,7 +1122,8 @@ mod tests {
 
     #[test]
     fn update_mode_keeps_the_newer_copy_on_the_target_side() {
-        // 右の方が新しく同サイズ。更新モードは右の変更を守るため触らない。
+        // The right is newer and the same size. Update protects the right's change, so it does not
+        // touch it.
         let scan = scan(vec![file("a.txt", 10, 100)], vec![file("a.txt", 10, 300)]);
         assert!(scan.entries[0].diff.older);
         assert!(SyncPlan::from_scan(&scan, SyncMode::Update).is_empty());
@@ -1052,7 +1131,8 @@ mod tests {
 
     #[test]
     fn mirror_mode_overwrites_the_newer_copy_on_the_target_side() {
-        // 同じ走査結果でも、ミラーは右を左の複製にするため上書きする。
+        // Even with the same scan result, the mirror overwrites it in order to make the right a
+        // replica of the left.
         let scan = scan(vec![file("a.txt", 10, 100)], vec![file("a.txt", 10, 300)]);
         let plan = SyncPlan::from_scan(&scan, SyncMode::Mirror);
         assert_eq!(relatives(&plan), (vec!["a.txt"], vec![]));
@@ -1083,7 +1163,7 @@ mod tests {
         let plan = SyncPlan::from_scan(&scan, SyncMode::Update);
         assert_eq!(
             plan.copies[0].source,
-            left().join("a.txt").expect("配下を持つ場所")
+            left().join("a.txt").expect("a place that has children")
         );
         assert_eq!(plan.copies[0].dest_dir, right());
     }
@@ -1098,13 +1178,14 @@ mod tests {
 
     #[test]
     fn default_mode_is_the_one_without_deletions() {
-        // 既定で削除を伴うモードにしない（取り消しの効かない操作を初期値にしない）。
+        // Do not make a mode involving deletion the default (do not make an operation that cannot
+        // be taken back the initial value).
         assert_eq!(SyncMode::default(), SyncMode::Update);
     }
 
     #[test]
     fn plan_remembers_the_mode_it_was_built_with() {
-        // 呼び出し側が「最後に選ばれたモード」を次回の初期値にするために読む。
+        // The caller reads it to make "the mode last chosen" the initial value for next time.
         let scan = scan(vec![file("a.txt", 10, 100)], vec![]);
         assert_eq!(
             SyncPlan::from_scan(&scan, SyncMode::Mirror).mode,
@@ -1116,9 +1197,9 @@ mod tests {
         );
     }
 
-    // ---- #1383: オプション・内容比較・行ごとの上書き ----
+    // ---- #1383: options, content comparison, per-row overrides ----
 
-    /// 内容比較つきで走査する（`compare_content = true`）。
+    /// Scans with content comparison (`compare_content = true`).
     fn content_scan(source: Vec<FileItem>, target: Vec<FileItem>) -> SyncScan {
         let out = classify_level(
             &left(),
@@ -1152,7 +1233,7 @@ mod tests {
         scan.entries
             .iter()
             .find(|e| e.relative == relative && e.source.is_some() == on_left)
-            .expect("行が在る")
+            .expect("the row exists")
     }
 
     #[test]
@@ -1177,7 +1258,7 @@ mod tests {
             let plan = build(&scan, mode, options, &SyncOverrides::default());
             assert_eq!(relatives(&plan), (vec!["resized.txt"], vec![]), "{mode:?}");
         }
-        // 無視しなければ newer はコピーされる（対照）。
+        // Unless ignored, newer is copied (contrast).
         let plain = build(
             &scan,
             SyncMode::Update,
@@ -1196,7 +1277,8 @@ mod tests {
         let with = content_scan(s, t);
         assert_eq!(with.entries.len(), 1);
         assert!(with.entries[0].diff.is_identical());
-        // ディレクトリは内容比較でも降りる扱いのまま（行にしない）。
+        // A directory is still treated as descended into even in content comparison (not made a
+        // row).
         assert!(
             content_scan(vec![dir("d")], vec![dir("d")])
                 .entries
@@ -1234,7 +1316,7 @@ mod tests {
 
     #[test]
     fn content_differs_respects_update_mode_protection_of_newer_target() {
-        // 内容が違い、右の方が新しい。
+        // The content differs, and the right is newer.
         let mut scan = content_scan(vec![file("a.txt", 10, 100)], vec![file("a.txt", 10, 300)]);
         resolve_content(&mut scan, &ContentCompareResult::default());
         let none = SyncOverrides::default();
@@ -1359,10 +1441,12 @@ mod tests {
         assert!(entry(&scan, "data", false).kind_mismatch);
     }
 
-    /// 左の実体と組になった右のリンクは、← にも内容比較にも使わない（#1383）。
+    /// A right-hand link paired with a real entity on the left is used for neither <- nor content
+    /// comparison (#1383).
     ///
-    /// 右のみのリンクは `skipped_links` で外れるが、組になった右のリンクは相手として残る。
-    /// 落ちる条件: `target_is_link` を立てない／`can_reverse`・内容比較の候補が見ない。
+    /// A right-only link is excluded by `skipped_links`, but a right-hand link that was paired
+    /// remains as a counterpart. Condition to fail: `target_is_link` is not set / `can_reverse` and
+    /// the content comparison candidates do not look at it.
     #[test]
     fn a_link_on_the_target_side_is_neither_reversible_nor_compared() {
         let out = classify_level(
@@ -1388,7 +1472,7 @@ mod tests {
         };
         assert!(content_pairs(&scan).is_empty());
 
-        // 対照: 右が実体なら ← も内容比較もできる。
+        // Contrast: if the right is a real entity, both <- and content comparison are possible.
         let plain = classify_level(
             &left(),
             &right(),

@@ -7,23 +7,27 @@ use crate::domain::virtual_path::location_match_key;
 
 const MAX_HISTORY: usize = 10;
 
-/// 除外パターンの入力履歴（#1406）の上限。パスの入力履歴より長いのは、除外セットが
-/// 用途ごとに少数を使い回す形になりやすいため（保存機能の代わりを兼ねる）。
+/// The upper bound of the input history of exclusion patterns (#1406). It is longer than the input
+/// history of paths because exclusion sets tend to be a few reused per purpose (it doubles as a
+/// substitute for a save feature).
 const MAX_EXCLUDE_HISTORY: usize = 20;
 
-/// フォルダーごとの最後のカーソル位置（#1405）をメモリ上に記憶する LRU の上限件数。
+/// The upper bound on the number of entries of the LRU that remembers in memory the last cursor
+/// position per folder (#1405).
 const MAX_CURSOR_MEMORY: usize = 256;
 
 pub struct HistoryManager {
     input_history: Mutex<VecDeque<String>>, // Past entries for input (e.g. dialogs)
     navigation_history: Mutex<(Vec<String>, usize)>, // Navigation stack for main window
-    /// 除外してコピー / 移動（#1406）の入力履歴。パスの入力履歴とは混ぜない（↑↓ で
-    /// パスを選ぶ欄に `*.tmp` が出てくると邪魔になる）。先頭が最新。
+    /// The input history of copy / move with exclusion (#1406). It is not mixed with the input
+    /// history of paths (if `*.tmp` came up in a field where you pick paths with Up/Down it would
+    /// be a nuisance). The head is the newest.
     exclude_patterns: Mutex<Vec<String>>,
-    /// ドライブごとの最終訪問ディレクトリ（#1350）。キーは大文字化したドライブ文字。
+    /// The last visited directory per drive (#1350). The key is the uppercased drive letter.
     drive_dirs: Mutex<BTreeMap<char, String>>,
-    /// フォルダーごとの最後のカーソル位置（#1405）を記憶する LRU。先頭が最新、キーは
-    /// `VirtualPath::to_canonical_url()`。上限（[`MAX_CURSOR_MEMORY`]）を超えたら末尾を落とす。
+    /// An LRU that remembers the last cursor position per folder (#1405). The head is the newest,
+    /// and the key is `VirtualPath::to_canonical_url()`. When it exceeds the upper bound
+    /// ([`MAX_CURSOR_MEMORY`]), the tail is dropped.
     cursor_memory: Mutex<VecDeque<(String, SavedCursorPosition)>>,
 }
 
@@ -82,8 +86,9 @@ impl HistoryManager {
         self.with_input_lock(|hist| hist.iter().cloned().collect())
     }
 
-    /// 除外パターンの履歴（#1406）へ `entry` を積む。同じ文字列（大小文字区別・完全一致）が
-    /// あれば先頭へ移し、無ければ先頭に足す。上限を超えた末尾は落とす。
+    /// Pushes `entry` onto the exclusion pattern history (#1406). If the same string
+    /// (case-sensitive, exact match) exists, it is moved to the head, and if not it is added at the
+    /// head. The tail beyond the upper bound is dropped.
     pub fn add_exclude_pattern(&self, entry: &str) -> Result<(), AppError> {
         self.with_exclude_lock(|hist| {
             hist.retain(|existing| existing != entry);
@@ -92,7 +97,7 @@ impl HistoryManager {
         })
     }
 
-    /// 除外パターンの履歴（#1406）。先頭が最新。
+    /// The exclusion pattern history (#1406). The head is the newest.
     pub fn get_exclude_patterns(&self) -> Result<Vec<String>, AppError> {
         self.with_exclude_lock(|hist| hist.clone())
     }
@@ -137,7 +142,7 @@ impl HistoryManager {
         Ok(f(&mut dirs))
     }
 
-    /// ドライブ `drive`（大小文字は区別しない）の最終訪問ディレクトリを記録する（#1350）。
+    /// Records the last visited directory of drive `drive` (case-insensitive) (#1350).
     pub fn record_drive_dir(&self, drive: char, path: String) -> Result<(), AppError> {
         let key = drive.to_ascii_uppercase();
         self.with_drive_dirs_lock(|dirs| {
@@ -145,7 +150,7 @@ impl HistoryManager {
         })
     }
 
-    /// ドライブ `drive`（大小文字は区別しない）の最終訪問ディレクトリ（#1350）。
+    /// The last visited directory of drive `drive` (case-insensitive) (#1350).
     pub fn drive_dir(&self, drive: char) -> Option<String> {
         let key = drive.to_ascii_uppercase();
         self.with_drive_dirs_lock(|dirs| dirs.get(&key).cloned())
@@ -153,12 +158,13 @@ impl HistoryManager {
             .flatten()
     }
 
-    /// ドライブ `drive`（大小文字は区別しない）の記録が**まだ `expected` のときだけ**消す
-    /// （#1350）。消したら `true`。
+    /// Removes the record of drive `drive` (case-insensitive) **only while it is still `expected`**
+    /// (#1350). `true` if removed.
     ///
-    /// 失敗した入場（`expected` へ向かった列挙）を片付ける側はこちらを使う。列挙の最中に
-    /// 別のタブが同じドライブの別の場所へ移って記録を更新していることがあり、無条件に消すと
-    /// その新しい有効な記録まで失う。比較と消去は同じロックの中で行う。
+    /// The side that cleans up a failed entry (an enumeration heading to `expected`) uses this one.
+    /// During the enumeration, another tab may have moved to a different place on the same drive
+    /// and updated the record, and removing it unconditionally would lose that new valid record as
+    /// well. The comparison and the removal are done inside the same lock.
     pub fn forget_drive_dir_if(&self, drive: char, expected: &str) -> bool {
         let key = drive.to_ascii_uppercase();
         self.with_drive_dirs_lock(|dirs| {
@@ -183,10 +189,12 @@ impl HistoryManager {
         Ok(f(&mut memory))
     }
 
-    /// フォルダー `key`（`VirtualPath::to_canonical_url()`）の最後のカーソル位置（#1405）を
-    /// 記憶する。同じキーが既にあれば取り除いてから先頭へ積み直す（最新扱い）。上限
-    /// （[`MAX_CURSOR_MEMORY`]）を超えたら末尾（最も古い）を落とす。大小違いの旧綴りキー
-    /// （`location_match_key`、#2302）が残っていれば、それも取り除いて今回の綴りへ差し替える。
+    /// Remembers the last cursor position (#1405) of folder `key`
+    /// (`VirtualPath::to_canonical_url()`). If the same key already exists, it is removed and then
+    /// pushed to the head again (treated as the newest). When it exceeds the upper bound
+    /// ([`MAX_CURSOR_MEMORY`]), the tail (the oldest) is dropped. If an old-spelling key differing
+    /// only in case (`location_match_key`, #2302) remains, it is also removed and replaced with the
+    /// current spelling.
     pub fn record_cursor(&self, key: String, pos: SavedCursorPosition) {
         let _ = self.with_cursor_memory_lock(|memory| {
             let query_key = location_match_key(&key);
@@ -198,8 +206,9 @@ impl HistoryManager {
         });
     }
 
-    /// フォルダー `key` の最後のカーソル位置（#1405）。参照のみで LRU の順序は動かさない。
-    /// 大小違いの綴り（`location_match_key`、#2302）でも同じ場所として引ける。
+    /// The last cursor position (#1405) of folder `key`. Reference only; it does not move the order
+    /// of the LRU. It can be looked up as the same place even with a spelling differing in case
+    /// (`location_match_key`, #2302).
     pub fn remembered_cursor(&self, key: &str) -> Option<SavedCursorPosition> {
         let query_key = location_match_key(key);
         self.with_cursor_memory_lock(|memory| {
@@ -212,13 +221,15 @@ impl HistoryManager {
         .flatten()
     }
 
-    /// 接続のユーザーを変えて接続し直したとき、その接続の場所のカーソル記憶を新しいユーザーの
-    /// URL へ引き継ぐ（#2886）。`f` に各エントリの元の綴りのキーを渡し、`Some(new_key)` を返した
-    /// ものはキーだけ `new_key` へ差し替える（`None` は触らない）。位置の値と LRU 上の順序は
-    /// そのまま。
+    /// When a connection is reconnected with a different user, carries over the cursor memory of
+    /// that connection's place to the new user's URL (#2886). Passes `f` the key of each entry's
+    /// original spelling, and for those it returns `Some(new_key)` for only the key is replaced
+    /// with `new_key` (`None` is left untouched). The position value and the order in the LRU stay
+    /// as they are.
     ///
-    /// 移し先に同じ場所（`location_match_key` で照合）の別エントリが既にあるときは、移し先を
-    /// 上書きせず元のエントリも残す（どちらの値も失わない）。1 件でも移したら `true`。
+    /// When the destination already has a different entry for the same place (matched by
+    /// `location_match_key`), the destination is not overwritten and the original entry is also
+    /// kept (neither value is lost). `true` if even one was moved.
     pub fn rekey_cursor_memory(&self, mut f: impl FnMut(&str) -> Option<String>) -> bool {
         self.with_cursor_memory_lock(|memory| {
             let mut moved = false;
@@ -242,10 +253,11 @@ impl HistoryManager {
         .unwrap_or(false)
     }
 
-    /// `keys` のうち記憶にあるものだけを返す（#1405）。終了時に開いているタブの場所の
-    /// ぶんだけ `config.toml` へ書き出すために使う（[`Self::to_config`] は空を返すので、
-    /// 呼び出し側がこちらの結果を `HistoryConfig::cursor_positions` へ入れる）。照合は
-    /// `location_match_key`（#2302）で行うが、返す map のキーは `keys` 側（今の綴り）を使う。
+    /// Returns only those of `keys` that are in memory (#1405). Used to write out to `config.toml`
+    /// only the places of the tabs open at exit ([`Self::to_config`] returns empty, so the caller
+    /// puts this result into `HistoryConfig::cursor_positions`). Matching is done by
+    /// `location_match_key` (#2302), but the keys of the returned map use the `keys` side (the
+    /// current spelling).
     pub fn cursor_positions_for(&self, keys: &[String]) -> BTreeMap<String, SavedCursorPosition> {
         self.with_cursor_memory_lock(|memory| {
             keys.iter()
@@ -278,8 +290,8 @@ impl HistoryManager {
             hist.truncate(MAX_EXCLUDE_HISTORY);
         })?;
 
-        // キーは大文字1文字のドライブ文字のみ有効。それ以外（不正な設定ファイルの手編集等）
-        // は読み捨てる（#1350）。
+        // Only keys that are a single uppercase drive letter are valid. Anything else (a
+        // hand-edited, invalid settings file, etc.) is discarded (#1350).
         self.with_drive_dirs_lock(|dirs| {
             dirs.clear();
             for (key, path) in &config.drive_last_dirs {
@@ -294,8 +306,9 @@ impl HistoryManager {
             }
         })?;
 
-        // 起動時の LRU 初期値として読み込む（#1405）。保存されているのは「終了時に開いていた
-        // タブの場所」のぶんだけなので上限は超えないはずだが、手編集等に備えて切り詰める。
+        // Loaded as the initial value of the LRU at startup (#1405). What is saved is only the
+        // places of the "tabs that were open at exit", so the upper bound should not be exceeded,
+        // but it is truncated in case of hand editing and the like.
         self.with_cursor_memory_lock(|memory| {
             memory.clear();
             for (key, pos) in &config.cursor_positions {
@@ -319,10 +332,11 @@ impl HistoryManager {
                 .collect()
         })?;
 
-        // カーソル記憶（#1405）はここでは書き出さない（常に空）。LRU 全体（最大 256 件）を
-        // 毎回 config へ落とすと、開いてすらいないフォルダーの記憶で config.toml が肥大化する。
-        // 実際に書くのは「終了時に開いているタブの場所」のぶんだけで、呼び出し側が
-        // `cursor_positions_for` の結果を `HistoryConfig::cursor_positions` へ差し込む。
+        // The cursor memory (#1405) is not written out here (always empty). If the whole LRU (up to
+        // 256 entries) were dumped to the config every time, config.toml would bloat with memory of
+        // folders that were never even opened. What is actually written is only "the places of the
+        // tabs open at exit", and the caller inserts the result of `cursor_positions_for` into
+        // `HistoryConfig::cursor_positions`.
         Ok(HistoryConfig {
             history,
             current_index,
@@ -352,14 +366,14 @@ mod tests {
 
     #[test]
     fn test_history_no_trailing_backslash_duplicates() {
-        // address_bar_path() が末尾 \ を正規化した後に登録されるため、
-        // 同一パスが末尾 \ の有無で重複しないことを確認する
+        // Because it is registered after address_bar_path() has normalized the trailing \,
+        // confirm that the same path is not duplicated by the presence or absence of a trailing \
         let manager = HistoryManager::new();
         manager
             .add_history("C:\\Users\\folder".to_string())
             .unwrap();
         manager
-            .add_history("C:\\Users\\folder".to_string()) // 同じパスを再登録
+            .add_history("C:\\Users\\folder".to_string()) // register the same path again
             .unwrap();
 
         let history = manager.get_history().unwrap();
@@ -382,7 +396,7 @@ mod tests {
 
     #[test]
     fn test_history_empty_initially() {
-        // 初期状態では履歴が空であることを確認
+        // Confirm that the history is empty in the initial state
         let manager = HistoryManager::new();
         let history = manager.get_history().unwrap();
         assert!(history.is_empty());
@@ -431,7 +445,8 @@ mod tests {
 
     #[test]
     fn test_load_state_replaces_existing_entries() {
-        // load_state を2回呼んだとき、2回目の内容で完全に置き換わる（追記にならない）
+        // When load_state is called twice, the second content replaces everything completely (it
+        // does not append)
         let manager = HistoryManager::new();
 
         let first = HistoryConfig {
@@ -455,13 +470,17 @@ mod tests {
         manager.load_state(&second).unwrap();
 
         let history = manager.get_history().unwrap();
-        assert_eq!(history.len(), 1, "2回目のload_stateで1件になるはず");
+        assert_eq!(
+            history.len(),
+            1,
+            "the second load_state should leave 1 entry"
+        );
         assert_eq!(history[0], "new/1");
     }
 
     #[test]
     fn test_load_state_preserves_input_history_order() {
-        // load_state 後に get_history でエントリの順序が保持される
+        // After load_state, the order of entries is preserved by get_history
         let manager = HistoryManager::new();
         let config = HistoryConfig {
             input_history: vec![
@@ -486,7 +505,8 @@ mod tests {
 
     #[test]
     fn test_to_config_navigation_index_roundtrip() {
-        // save_navigation_history で保存したインデックスが to_config で正しく取得できる
+        // Confirm that the index saved with save_navigation_history can be obtained correctly with
+        // to_config
         let manager = HistoryManager::new();
         let nav = vec![
             "C:\\a".to_string(),
@@ -500,10 +520,11 @@ mod tests {
         assert_eq!(config.current_index, 2);
     }
 
-    /// 除外パターンの履歴（#1406）は `load_state` → `to_config` で往復する。
+    /// The exclusion pattern history (#1406) round-trips through `load_state` -> `to_config`.
     ///
-    /// 落ちる条件: `to_config` が除外履歴を持たずに空で返す——終了時の `save_config` が
-    /// `[history]` を丸ごと差し替えるので、確定した履歴が毎回消える（セルフレビュー high）。
+    /// Failure condition: `to_config` returns empty without holding the exclusion history -- the
+    /// `save_config` at exit replaces `[history]` wholesale, so the confirmed history would vanish
+    /// every time (self-review high).
     #[test]
     fn exclude_patterns_round_trip_through_config() {
         let manager = HistoryManager::new();
@@ -521,9 +542,10 @@ mod tests {
         );
     }
 
-    /// 同じ入力は先頭へ移り、上限（20 件）を超えた末尾は落ちる。
+    /// The same input moves to the head, and the tail beyond the upper bound (20 entries) is
+    /// dropped.
     ///
-    /// 落ちる条件: 重複が 2 行になる／上限なしで伸び続ける。
+    /// Failure condition: a duplicate becomes 2 rows / it keeps growing without an upper bound.
     #[test]
     fn exclude_patterns_move_to_front_dedupe_and_cap() {
         let manager = HistoryManager::new();
@@ -536,10 +558,10 @@ mod tests {
         assert_eq!(hist.len(), MAX_EXCLUDE_HISTORY);
         assert_eq!(hist[0], "p5");
         assert_eq!(hist.iter().filter(|p| *p == "p5").count(), 1);
-        assert!(!hist.contains(&"p0".to_string()), "最古は落ちる");
+        assert!(!hist.contains(&"p0".to_string()), "the oldest is dropped");
     }
 
-    /// ドライブごとの最終訪問ディレクトリ（#1350）の記録と取得。
+    /// Recording and retrieval of the last visited directory per drive (#1350).
     #[test]
     fn drive_dir_records_and_returns() {
         let manager = HistoryManager::new();
@@ -550,7 +572,7 @@ mod tests {
         assert_eq!(manager.drive_dir('C'), Some("C:\\Windows".to_string()));
     }
 
-    /// キーは大小文字を区別しない——`c` で記録しても `C` で引ける。
+    /// The key is case-insensitive -- recording with `c` can be looked up with `C`.
     #[test]
     fn drive_dir_is_case_insensitive() {
         let manager = HistoryManager::new();
@@ -562,8 +584,9 @@ mod tests {
         assert_eq!(manager.drive_dir('c'), Some("C:\\Windows".to_string()));
     }
 
-    /// 記録が期待した値のときだけ消す。別の値へ更新済みなら残す（PR#2287 P2——失敗した
-    /// 古い入場の片付けが、別のタブが記録した新しい有効な値を消さない）。
+    /// Removes only when the record is the expected value. If it has been updated to a different
+    /// value, it stays (PR#2287 P2 -- the cleanup of a failed old entry does not remove the new
+    /// valid value that another tab recorded).
     #[test]
     fn drive_dir_forget_if_removes_only_the_expected_value() {
         let manager = HistoryManager::new();
@@ -578,16 +601,17 @@ mod tests {
         assert_eq!(manager.drive_dir('D'), None);
     }
 
-    /// 未記録のドライブは `None`。
+    /// An unrecorded drive is `None`.
     #[test]
     fn drive_dir_unset_returns_none() {
         let manager = HistoryManager::new();
         assert_eq!(manager.drive_dir('Z'), None);
     }
 
-    /// `to_config` → `load_state` の往復で `drive_last_dirs` が残る。
+    /// `drive_last_dirs` survives the round trip `to_config` -> `load_state`.
     ///
-    /// 落ちる条件: `to_config` が `drive_last_dirs` を運ばず終了時の保存で記録が消える。
+    /// Failure condition: `to_config` does not carry `drive_last_dirs` and the record vanishes in
+    /// the save at exit.
     #[test]
     fn drive_last_dirs_round_trip_through_config() {
         let manager = HistoryManager::new();
@@ -614,7 +638,7 @@ mod tests {
         assert_eq!(manager2.drive_dir('D'), Some("D:\\Projects".to_string()));
     }
 
-    /// 1 文字・ASCII 英字でないキー（手編集で壊れた設定）は読み捨てる。
+    /// Keys that are not a single ASCII letter (settings broken by hand editing) are discarded.
     #[test]
     fn drive_last_dirs_discards_invalid_keys_on_load() {
         let manager = HistoryManager::new();
@@ -634,8 +658,8 @@ mod tests {
         assert_eq!(manager.drive_dir('E'), Some("E:\\Data".to_string()));
     }
 
-    /// 上限（[`MAX_CURSOR_MEMORY`]）を超えて記録すると、最も古いものから落ちる（#1405）。
-    /// これが無いと LRU が上限なく肥大化し続ける。
+    /// Recording beyond the upper bound ([`MAX_CURSOR_MEMORY`]) drops from the oldest (#1405).
+    /// Without this the LRU would keep bloating without an upper bound.
     #[test]
     fn cursor_memory_evicts_oldest_beyond_limit() {
         let manager = HistoryManager::new();
@@ -650,9 +674,9 @@ mod tests {
             );
         }
 
-        // 最初に記録した (index 0) は上限超過で落ちているはず
+        // The first one recorded (index 0) should have been dropped by exceeding the upper bound
         assert_eq!(manager.remembered_cursor("nf://local/C:/dir0"), None);
-        // 最後に記録したものは残っている
+        // The last one recorded remains
         assert_eq!(
             manager
                 .remembered_cursor(&format!("nf://local/C:/dir{}", MAX_CURSOR_MEMORY))
@@ -661,8 +685,9 @@ mod tests {
         );
     }
 
-    /// 大小違いの綴りでも同じ場所として引ける（`location_match_key`, #2302）。記録し直すと
-    /// 旧綴りのエントリは消え、1 件だけが残る。
+    /// It can be looked up as the same place even with a spelling differing in case
+    /// (`location_match_key`, #2302). When recorded again, the entry of the old spelling disappears
+    /// and only 1 entry remains.
     #[test]
     fn remembered_cursor_ignores_case() {
         let manager = HistoryManager::new();
@@ -691,9 +716,9 @@ mod tests {
             },
         );
 
-        // 旧綴りのエントリは record_cursor の retain で取り除かれているはずなので、
-        // どちらの綴りで引いても更新後の値（"b.txt"）になる（古い値が別エントリとして
-        // 残っていれば、旧綴りでの参照だけ "a.txt" のままになる）。
+        // The entry of the old spelling should have been removed by the retain of record_cursor, so
+        // looking up with either spelling gives the updated value ("b.txt") (if the old value
+        // remained as a separate entry, only the lookup with the old spelling would stay "a.txt").
         assert_eq!(
             manager
                 .remembered_cursor("file:///C:/Work/Foo")
@@ -715,8 +740,9 @@ mod tests {
         );
     }
 
-    /// 同じキーを再度記録すると先頭（最新）へ移る（#1405）。これが無いと、頻繁に訪れる
-    /// フォルダーでも古いままの位置に留まり、上限超過で不当に落ちうる。
+    /// Recording the same key again moves it to the head (the newest) (#1405). Without this, even a
+    /// frequently visited folder would stay at an old position and could be dropped unfairly when
+    /// the upper bound is exceeded.
     #[test]
     fn recording_again_moves_to_front() {
         let manager = HistoryManager::new();
@@ -742,8 +768,8 @@ mod tests {
         assert_eq!(positions["nf://local/C:/a"].name, "new.txt");
     }
 
-    /// `cursor_positions_for` は指定した keys のうち記憶にあるものだけを返す（#1405）。
-    /// これが無いと、終了時の保存が「開いていないタブ」の記憶まで書き出してしまう。
+    /// `cursor_positions_for` returns only those of the specified keys that are in memory (#1405).
+    /// Without this, the save at exit would write out even the memory of "tabs that are not open".
     #[test]
     fn cursor_positions_for_returns_only_requested_keys() {
         let manager = HistoryManager::new();
@@ -774,8 +800,8 @@ mod tests {
         assert!(!positions.contains_key("nf://local/C:/b"));
     }
 
-    /// `load_state` は `config.cursor_positions` を LRU の初期値として読み込む（#1405）。
-    /// これが無いと、起動直後は保存済みのカーソル記憶が一切復元されない。
+    /// `load_state` loads `config.cursor_positions` as the initial value of the LRU (#1405).
+    /// Without this, immediately after startup none of the saved cursor memory is restored.
     #[test]
     fn load_state_seeds_cursor_memory() {
         let manager = HistoryManager::new();
@@ -806,9 +832,9 @@ mod tests {
         );
     }
 
-    /// `to_config` は LRU 全体を書き出さず、`cursor_positions` は常に空（#1405）。
-    /// これが無いと、開いてすらいないフォルダーの記憶まで含めて config.toml が
-    /// 最大 256 件ぶん肥大化し続ける。
+    /// `to_config` does not write out the whole LRU, and `cursor_positions` is always empty
+    /// (#1405). Without this, config.toml would keep bloating by up to 256 entries, including the
+    /// memory of folders that were never even opened.
     #[test]
     fn to_config_does_not_write_the_whole_cursor_memory() {
         let manager = HistoryManager::new();
@@ -833,12 +859,13 @@ mod tests {
         }
     }
 
-    /// 写像で選んだキーだけが新キーへ移り、値と LRU の順序は変わらない。移し先に既に記憶が
-    /// あれば何も変えない（#2886）。
+    /// Only the keys chosen by the mapping move to the new key, and the value and the order in the
+    /// LRU do not change. If the destination already has a memory, nothing is changed (#2886).
     #[test]
     fn rekey_cursor_memory_moves_the_position_and_keeps_the_order() {
         let manager = HistoryManager::new();
-        // record_cursor は先頭へ積むので、記録の逆順が LRU の並び（c, b, a）。
+        // record_cursor pushes to the head, so the reverse of the recording order is the order of
+        // the LRU (c, b, a).
         manager.record_cursor("sftp://alice@nas:22/a".to_string(), cursor_pos("a.txt", 1));
         manager.record_cursor("sftp://alice@nas:22/b".to_string(), cursor_pos("b.txt", 2));
         manager.record_cursor("sftp://carol@nas:22/c".to_string(), cursor_pos("c.txt", 3));
@@ -872,7 +899,7 @@ mod tests {
             ]
         );
 
-        // 移し先が既にある場合は false で何も変わらない。
+        // When the destination already exists, it is false and nothing changes.
         manager.record_cursor("sftp://bob@nas:22/a".to_string(), cursor_pos("x.txt", 9));
         let before: Vec<(String, SavedCursorPosition)> = manager
             .cursor_memory

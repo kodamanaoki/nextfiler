@@ -1,62 +1,70 @@
-//! ファイル操作の転送速度と残り時間の推定（#904）。
+//! Estimating the transfer rate and remaining time of a file operation (#904).
 //!
-//! 進捗通知（[`ProgressInfo`]）の列を時刻つきで受け取り、直近の窓に収まるサンプルから
-//! 移動平均で速度を出し、残りバイト数から残り時間を割る。Win32 に依存しない純粋な計算で、
-//! 表示用の文字列化は presentation 側（`presentation::utils`）が担う。
+//! Receives a series of progress notifications ([`ProgressInfo`]) with timestamps, computes the
+//! rate as a moving average over the samples that fit in the most recent window, and divides the
+//! remaining bytes by it to get the remaining time. This is a pure computation that does not depend
+//! on Win32; turning it into display strings is the job of the presentation side
+//! (`presentation::utils`).
 //!
-//! # 進捗通知の癖
+//! # Quirks of progress notifications
 //!
-//! - [`ByteProgressScope::Item`] の `processed_bytes` は**ファイルごとに 0 へ戻る**。
-//!   累積量は差分を足し合わせて自前で持つ（減少を見たら「次のファイルに移った」と読む）。
-//! - [`ByteProgressScope::Ratio`] はバイトではない代用スケール（Graph サーバーサイド
-//!   コピーの百分率など）。速度に換算すると無意味な値になるので一切取り込まない。
-//! - [`ByteProgressScope::Calculating`] は総量の算出待ち（バイト値は 0）。走査が終わって
-//!   `Job` へ切り替わるまで**サンプルを 1 つも積まない**ので、窓は分母が判明した瞬間から
-//!   始まる。これにより「それまでに進んだぶん」を一気に足した初速の跳ねが起きない。
-//! - 残り時間は「残りバイト数が分かる」ときだけ出す。[`ByteProgressScope::Job`] なら
-//!   常に分かり、[`ByteProgressScope::Item`] は単一項目のジョブに限る（複数項目では
-//!   残りの項目が何バイトあるかを知る手段がない）。
+//! - The `processed_bytes` of [`ByteProgressScope::Item`] **returns to 0 for every file**. The
+//!   cumulative amount is kept here by summing differences (seeing a decrease is read as "moved on
+//!   to the next file").
+//! - [`ByteProgressScope::Ratio`] is a substitute scale that is not bytes (such as the percentage
+//!   of a Graph server-side copy). Converting it to a rate gives a meaningless value, so it is
+//!   never taken in.
+//! - [`ByteProgressScope::Calculating`] is waiting for the total to be computed (the byte values
+//!   are 0). It **accumulates no sample at all** until the scan ends and it switches to `Job`, so
+//!   the window starts at the moment the denominator becomes known. This avoids a jump in the
+//!   initial rate caused by adding up "what had already progressed until then" all at once.
+//! - The remaining time is shown only when "the remaining bytes are known". It is always known for
+//!   [`ByteProgressScope::Job`], and for [`ByteProgressScope::Item`] only for a single-item job
+//!   (with several items there is no way to know how many bytes the remaining items have).
 
 use crate::domain::file_system::{ByteProgressScope, ProgressInfo};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-/// 移動平均を取る窓の長さ。短いと瞬間値に振られ、長いと速度変化への追従が鈍る。
+/// Length of the window over which the moving average is taken. If short, it swings with the
+/// instantaneous value; if long, it is slow to follow changes in the rate.
 const WINDOW: Duration = Duration::from_secs(3);
 
-/// 速度を出し始めるのに必要な最小の観測時間。これを満たさないうちは
-/// 「0.05 秒で 8 MB 進んだ ＝ 160 MB/秒」のような跳ねた初速を出してしまう。
+/// Minimum observation time needed before a rate starts to be shown. Until it is met, a jumpy
+/// initial rate such as `0.05 秒で 8 MB 進んだ ＝ 160 MB/秒` (8 MB in 0.05 seconds = 160 MB/s) would be
+/// shown.
 const MIN_SPAN: Duration = Duration::from_millis(500);
 
-/// 推定した転送速度と残り時間。
+/// The estimated transfer rate and remaining time.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TransferRate {
-    /// 直近の窓での平均速度（バイト/秒）。
+    /// Average rate over the most recent window (bytes per second).
     pub bytes_per_sec: f64,
-    /// 残り時間。残りバイト数が分からないジョブでは `None`。
+    /// Remaining time. `None` for a job whose remaining bytes are unknown.
     pub eta: Option<Duration>,
 }
 
-/// 窓に貯める 1 サンプル（観測時刻と、そこまでの累積転送バイト数）。
+/// One sample stored in the window (the observation time and the cumulative transferred bytes up to
+/// that point).
 #[derive(Debug, Clone, Copy)]
 struct Sample {
     at: Instant,
     cumulative: u64,
 }
 
-/// 進捗通知の列から転送速度・残り時間を推定する。
+/// Estimates the transfer rate and remaining time from a series of progress notifications.
 ///
-/// ジョブ 1 本につき 1 インスタンスを使い、進捗が届くたびに [`observe`](Self::observe) を呼ぶ。
+/// Use one instance per job and call [`observe`](Self::observe) every time progress arrives.
 #[derive(Debug, Default)]
 pub struct TransferRateEstimator {
     window: VecDeque<Sample>,
-    /// ジョブ開始からの累積転送バイト数。
+    /// Cumulative transferred bytes since the job started.
     cumulative: u64,
-    /// 直前に見た通知の項目識別と量（項目の切り替わり検出に使う）。
+    /// Item identity and amount of the notification seen last (used to detect a switch of item).
     last: LastSeen,
 }
 
-/// 直前の通知が「どの項目の・どこまで」だったか。
+/// Which item, and how far, the previous notification was about.
 #[derive(Debug, Default)]
 struct LastSeen {
     name: String,
@@ -69,10 +77,11 @@ impl TransferRateEstimator {
         Self::default()
     }
 
-    /// 進捗を 1 件取り込み、推定値が出せるなら返す。
+    /// Takes in one progress notification and returns an estimate if one can be produced.
     ///
-    /// バイト進捗を持たない通知（総バイト 0、または代用スケール）は取り込まず `None` を返す。
-    /// 「まだサンプルが足りない」場合も `None`。
+    /// A notification that carries no byte progress (total bytes 0, or a substitute scale) is not
+    /// taken in and `None` is returned. `None` is also returned when "there are not enough samples
+    /// yet".
     pub fn observe(&mut self, now: Instant, info: &ProgressInfo) -> Option<TransferRate> {
         if info.byte_scope == ByteProgressScope::Ratio || info.total_bytes == 0 {
             return None;
@@ -114,28 +123,34 @@ impl TransferRateEstimator {
         })
     }
 
-    /// 前回観測からの転送量を求める。
+    /// Computes the amount transferred since the previous observation.
     ///
-    /// [`ByteProgressScope::Job`] の `processed_bytes` はジョブ全体で単調増加なので素直な差分。
-    /// [`ByteProgressScope::Item`] は**項目ごとに 0 へ戻る**ため、切り替わりを見分けたうえで
-    /// 「前の項目の未観測の残り ＋ 新しい項目の既済分」を足す。
+    /// The `processed_bytes` of [`ByteProgressScope::Job`] increases monotonically over the whole
+    /// job, so a plain difference is enough. [`ByteProgressScope::Item`] **returns to 0 for every
+    /// item**, so after telling whether a switch happened, it adds "the unobserved remainder of the
+    /// previous item + the amount already done of the new item".
     ///
-    /// **減少だけを切り替わりの印にしてはいけない。** 進捗は 100 ms でスロットルされる
-    /// （`FileOperationWindowsNotifier`）ので、前の項目の最終通知と次の項目の
-    /// `processed_bytes: 0` がまとめて捨てられることがある。小さい項目から大きい項目へ移ると
-    /// 新しい値のほうが大きくなり、減少だけを見る実装は同一項目の続きと誤認して差分を
-    /// 恒久的に失う（速度が過小・残り時間が過大になる）。
+    /// **A decrease alone must not be used as the sign of a switch.** Progress is throttled to 100
+    /// ms (`FileOperationWindowsNotifier`), so the last notification of the previous item and the
+    /// next item's `processed_bytes: 0` can be dropped together. When going from a small item to a
+    /// large one, the new value is larger, and an implementation that looks only at decreases
+    /// mistakes it for the continuation of the same item and permanently loses the difference (the
+    /// rate is too low and the remaining time too high).
     ///
-    /// `processed_items` の増加も印にはできない。**項目の完了通知は増やしたうえで
-    /// なお前の項目を指している**（`cross_fs_copy_items` は `processed_items += 1` の直後に
-    /// 同じ名前・同じ総量で最終進捗を送る）ため、そこを切り替わりと読むと前の項目の量を
-    /// 二重に数える。名前と総量の変化で見るのが producer 側の実際の並びに合う。
+    /// An increase of `processed_items` cannot be used as a sign either. **The completion
+    /// notification of an item still points at the previous item after incrementing**
+    /// (`cross_fs_copy_items` sends the final progress right after `processed_items += 1` with the
+    /// same name and the same total), so reading that as a switch counts the amount of the previous
+    /// item twice. Looking at changes of name and total matches the actual order on the producer
+    /// side.
     ///
-    /// 残る取りこぼしは「名前も総量も同じ項目が連続し、かつ間の通知が全て落ちた」場合だけ
-    /// （別フォルダーの同名同サイズのファイル）。この並びは続きと区別できない。
+    /// The only remaining miss is when "items with the same name and the same total follow one
+    /// another and all the notifications in between were dropped" (files with the same name and the
+    /// same size in different folders). That sequence cannot be told apart from a continuation.
     fn delta_for(&self, info: &ProgressInfo, processed: u64) -> u64 {
-        // 検証段階（#1387）も段階全体の累積なので `Job` と同じ素直な差分。項目の切り替わり判定へ
-        // 落とすと、ファイルが替わるたびに段階の残り全部が「転送済み」として足される。
+        // The verification stage (#1387) is also cumulative over the whole stage, so it uses the
+        // same plain difference as `Job`. If it fell into the item-switch decision, the whole
+        // remainder of the stage would be added as "transferred" every time the file changes.
         if matches!(
             info.byte_scope,
             ByteProgressScope::Job | ByteProgressScope::Verify
@@ -146,7 +161,8 @@ impl TransferRateEstimator {
             || info.total_bytes != self.last.total
             || processed < self.last.processed;
         if switched {
-            // 初回もここを通る（`last` が空なので前の項目の残りは 0）。
+            // The first call also passes through here (`last` is empty, so the remainder of the
+            // previous item is 0).
             self.last
                 .total
                 .saturating_sub(self.last.processed)
@@ -157,13 +173,14 @@ impl TransferRateEstimator {
     }
 }
 
-/// 残りバイト数が分かるならそれを返す。
+/// Returns the remaining bytes if they are known.
 ///
-/// [`ByteProgressScope::Item`] のバイト量は処理中の 1 ファイル分でしかないため、
-/// ジョブが単一項目（`total_items <= 1`）のときだけ「ジョブの残り」と等しくなる。
+/// The byte amount of [`ByteProgressScope::Item`] is only that of the one file being processed, so
+/// it equals "the remainder of the job" only when the job is a single item (`total_items <= 1`).
 fn remaining_bytes(info: &ProgressInfo) -> Option<u64> {
     let known = match info.byte_scope {
-        // 検証段階（#1387）のバイト値も段階全体の総量なので、`Job` と同じく残りを出せる。
+        // The byte values of the verification stage (#1387) are also the total of the whole stage,
+        // so the remainder can be given just like `Job`.
         ByteProgressScope::Job | ByteProgressScope::Verify => true,
         ByteProgressScope::Item => info.total_items <= 1,
         ByteProgressScope::Ratio
@@ -173,8 +190,8 @@ fn remaining_bytes(info: &ProgressInfo) -> Option<u64> {
     known.then(|| info.total_bytes.saturating_sub(info.processed_bytes))
 }
 
-/// 残りバイト数と速度から残り時間を出す。速度が 0 付近のときは時間を出さない
-/// （0 除算で無限大・桁あふれになるため）。
+/// Computes the remaining time from the remaining bytes and the rate. When the rate is near 0, no
+/// time is given (division by zero would give infinity or overflow).
 fn eta_for(remaining: u64, bytes_per_sec: f64) -> Option<Duration> {
     if bytes_per_sec < 1.0 {
         return None;
@@ -210,11 +227,11 @@ mod tests {
     fn reports_average_speed_over_the_window() {
         let base = Instant::now();
         let mut est = TransferRateEstimator::new();
-        // 1 秒あたり 1 MiB のペースで 2 秒ぶん流す。
+        // Feed it for 2 seconds at a pace of 1 MiB per second.
         assert!(
             est.observe(base, &info(1, 8 << 20, 0, ByteProgressScope::Job))
                 .is_none(),
-            "最初の 1 点だけでは速度を出さない"
+            "no rate is shown from the first point alone"
         );
         est.observe(
             at(base, 1000),
@@ -225,13 +242,13 @@ mod tests {
                 at(base, 2000),
                 &info(1, 8 << 20, 2 << 20, ByteProgressScope::Job),
             )
-            .expect("2 秒ぶん観測すれば速度が出る");
+            .expect("a rate is shown after observing for 2 seconds");
         assert!(
             (rate.bytes_per_sec - (1 << 20) as f64).abs() < 1.0,
-            "{} バイト/秒",
+            "{} bytes/second",
             rate.bytes_per_sec
         );
-        // 残り 6 MiB を 1 MiB/秒 → 6 秒。
+        // The remaining 6 MiB at 1 MiB/second -> 6 seconds.
         assert_eq!(rate.eta.map(|d| d.as_secs()), Some(6));
     }
 
@@ -246,14 +263,14 @@ mod tests {
                 &info(1, 1 << 30, 8 << 20, ByteProgressScope::Job)
             )
             .is_none(),
-            "観測時間が短いうちは跳ねた初速を出さない"
+            "a jumpy initial rate is not shown while the observation time is short"
         );
     }
 
     #[test]
     fn accumulates_across_files_when_processed_bytes_restarts() {
-        // Item スコープの processed_bytes はファイルごとに 0 へ戻る。3 ファイル × 1 MiB を
-        // 1 秒ずつで流したら、累積 3 MiB / 3 秒 ＝ 1 MiB/秒 でなければならない。
+        // The processed_bytes of the Item scope returns to 0 for every file. If 3 files x 1 MiB are
+        // fed at 1 second each, it must be 3 MiB cumulative / 3 seconds = 1 MiB/second.
         let base = Instant::now();
         let mut est = TransferRateEstimator::new();
         let mb = 1u64 << 20;
@@ -264,41 +281,43 @@ mod tests {
         est.observe(at(base, 2001), &info(3, mb, 0, ByteProgressScope::Item));
         let rate = est
             .observe(at(base, 3000), &info(3, mb, mb, ByteProgressScope::Item))
-            .expect("速度が出る");
+            .expect("a rate is shown");
         assert!(
             (rate.bytes_per_sec - mb as f64).abs() < mb as f64 * 0.05,
-            "ファイルの切り替わりで累積が巻き戻っている: {} バイト/秒",
+            "the cumulative amount rewound at a file switch: {} bytes/second",
             rate.bytes_per_sec
         );
     }
 
     #[test]
     fn counts_bytes_already_transferred_when_a_new_file_is_first_seen_mid_way() {
-        // 進捗通知は 100ms でスロットルされる（`FileOperationWindowsNotifier`）ため、
-        // 次のファイルの `processed_bytes: 0` は届かないことがある。そのときの最初の
-        // 観測値（例 3 MiB）は「前回観測以降に転送された量」そのものなので、丸ごと
-        // 足さなければならない。単純な `processed - last` の飽和減算だとここが 0 に潰れ、
-        // ファイルをまたぐたびに速度が実際より低く出る。
+        // Progress notifications are throttled to 100ms (`FileOperationWindowsNotifier`), so the
+        // `processed_bytes: 0` of the next file may not arrive. The first observed value then (for
+        // example 3 MiB) is itself "the amount transferred since the previous observation", so it
+        // must be added in whole. With a plain saturating subtraction `processed - last` it
+        // collapses to 0 here, and the rate comes out lower than the real one every time a file
+        // boundary is crossed.
         let base = Instant::now();
         let mut est = TransferRateEstimator::new();
         let mb = 1u64 << 20;
-        // ファイル A（4 MiB）を 1 秒で転送しきる。
+        // File A (4 MiB) finishes transferring in 1 second.
         est.observe(base, &info(2, 4 * mb, 0, ByteProgressScope::Item));
         est.observe(
             at(base, 1000),
             &info(2, 4 * mb, 4 * mb, ByteProgressScope::Item),
         );
-        // ファイル B（8 MiB）は 0 の通知が捨てられ、いきなり 3 MiB 済みで現れる。
+        // For file B (8 MiB) the 0 notification is dropped, and it appears suddenly with 3 MiB
+        // done.
         let rate = est
             .observe(
                 at(base, 2000),
                 &info(2, 8 * mb, 3 * mb, ByteProgressScope::Item),
             )
-            .expect("速度が出る");
-        // 2 秒で 4 MiB + 3 MiB ＝ 3.5 MiB/秒。
+            .expect("a rate is shown");
+        // 4 MiB + 3 MiB in 2 seconds = 3.5 MiB/second.
         assert!(
             (rate.bytes_per_sec - 3.5 * mb as f64).abs() < mb as f64 * 0.05,
-            "新しいファイルの転送済み分を取りこぼしている: {} バイト/秒",
+            "the already-transferred part of the new file is missed: {} bytes/second",
             rate.bytes_per_sec
         );
     }
@@ -312,61 +331,65 @@ mod tests {
 
     #[test]
     fn counts_the_tail_of_the_previous_file_when_its_last_notification_is_dropped() {
-        // 100ms スロットルは「前ファイルの完了通知」と「次ファイルの 0 通知」をまとめて
-        // 落としうる。小さいファイル → 大きいファイルへ移ると新しい値のほうが大きくなり、
-        // 減少だけを切り替わりの印にする実装は同一ファイルの続きと誤認して、前ファイルの
-        // 残り（ここでは 3 MiB）を恒久的に失う。
+        // The 100ms throttle can drop both the "completion notification of the previous file" and
+        // the "0 notification of the next file" together. When going from a small file to a large
+        // one, the new value is larger, so an implementation that uses only a decrease as the sign
+        // of a switch mistakes it for the continuation of the same file and permanently loses the
+        // remainder of the previous file (3 MiB here).
         let base = Instant::now();
         let mut est = TransferRateEstimator::new();
         let mb = 1u64 << 20;
         est.observe(base, &named_info("a.bin", 4 * mb, 0));
         est.observe(at(base, 1000), &named_info("a.bin", 4 * mb, mb));
-        // a.bin の完了通知（4 MiB）と b.bin の 0 通知が落ち、b.bin が 3 MiB で初めて現れる。
-        // **b.bin は a.bin と同じ大きさ**にしてある。総量が変わらないので、名前の変化を
-        // 切り替わりの印にしていないと同一ファイルの続きと読んでしまう。
+        // The completion notification of a.bin (4 MiB) and the 0 notification of b.bin are dropped,
+        // and b.bin first appears at 3 MiB. **b.bin is made the same size as a.bin.** The total
+        // does not change, so unless a change of name is used as the sign of a switch, it is read
+        // as the continuation of the same file.
         let rate = est
             .observe(at(base, 2000), &named_info("b.bin", 4 * mb, 3 * mb))
-            .expect("速度が出る");
-        // 実際に進んだのは a.bin の 4 MiB 全部 + b.bin の 3 MiB ＝ 2 秒で 7 MiB。
+            .expect("a rate is shown");
+        // What really progressed is all 4 MiB of a.bin + 3 MiB of b.bin = 7 MiB in 2 seconds.
         assert!(
             (rate.bytes_per_sec - 3.5 * mb as f64).abs() < mb as f64 * 0.05,
-            "前ファイルの残りを取りこぼしている: {} バイト/秒",
+            "the remainder of the previous file is missed: {} bytes/second",
             rate.bytes_per_sec
         );
     }
 
     #[test]
     fn same_name_in_another_folder_is_still_a_switch() {
-        // 別フォルダーの同名ファイル（`dir1/a.txt` → `dir2/a.txt`）は名前が変わらない。
-        // 総量の変化も切り替わりの印にしていないと、間の通知が落ちたときに続きと誤認する。
+        // A file with the same name in another folder (`dir1/a.txt` -> `dir2/a.txt`) does not
+        // change its name. Unless a change of total is also used as a sign of a switch, it is
+        // mistaken for a continuation when the notifications in between are dropped.
         let base = Instant::now();
         let mut est = TransferRateEstimator::new();
         let mb = 1u64 << 20;
         est.observe(base, &named_info("a.txt", 4 * mb, 0));
         est.observe(at(base, 1000), &named_info("a.txt", 4 * mb, mb));
-        // 別フォルダーの a.txt（8 MiB）が 3 MiB 済みで初めて現れる。
+        // The a.txt (8 MiB) in the other folder first appears at 3 MiB done.
         let rate = est
             .observe(at(base, 2000), &named_info("a.txt", 8 * mb, 3 * mb))
-            .expect("速度が出る");
-        // 2 秒で 4 MiB + 3 MiB ＝ 3.5 MiB/秒。
+            .expect("a rate is shown");
+        // 4 MiB + 3 MiB in 2 seconds = 3.5 MiB/second.
         assert!(
             (rate.bytes_per_sec - 3.5 * mb as f64).abs() < mb as f64 * 0.05,
-            "総量の変化を切り替わりと読めていない: {} バイト/秒",
+            "a change of total is not read as a switch: {} bytes/second",
             rate.bytes_per_sec
         );
     }
 
     #[test]
     fn completion_notification_of_the_same_file_is_not_a_switch() {
-        // `cross_fs_copy_items` は `processed_items += 1` の直後に、**同じ名前・同じ総量**で
-        // 最終進捗を送る。ここを切り替わりと読むと前ファイルの量を二重に数える
-        // （processed_items の増加を印にできない理由）。
+        // `cross_fs_copy_items` sends the final progress with **the same name and the same total**
+        // right after `processed_items += 1`. Reading it as a switch counts the amount of the
+        // previous file twice (the reason an increase of processed_items cannot be used as the
+        // sign).
         let base = Instant::now();
         let mut est = TransferRateEstimator::new();
         let mb = 1u64 << 20;
         est.observe(base, &named_info("a.bin", 4 * mb, 0));
         est.observe(at(base, 500), &named_info("a.bin", 4 * mb, 2 * mb));
-        // 完了通知（processed_items は増えるが指しているのは同じ a.bin）。
+        // The completion notification (processed_items increases, but it points at the same a.bin).
         let rate = est
             .observe(
                 at(base, 1000),
@@ -375,17 +398,18 @@ mod tests {
                     ..named_info("a.bin", 4 * mb, 4 * mb)
                 },
             )
-            .expect("速度が出る");
-        // 1 秒で 4 MiB。二重計上していれば 6 MiB/秒 になる。
+            .expect("a rate is shown");
+        // 4 MiB in 1 second. With double counting it would be 6 MiB/second.
         assert!(
             (rate.bytes_per_sec - 4.0 * mb as f64).abs() < mb as f64 * 0.05,
-            "同一ファイルの完了通知を切り替わりと誤認している: {} バイト/秒",
+            "the completion notification of the same file is mistaken for a switch: {} bytes/second",
             rate.bytes_per_sec
         );
     }
 
-    /// 検証段階（#1387）も段階全体の累積値なので、名前が変わっても素直な差分で数える。
-    /// 項目の切り替わりと読むと、ファイルが替わるたびに段階の残り全部が足されて速度が跳ねる。
+    /// The verification stage (#1387) is also a cumulative value over the whole stage, so it is
+    /// counted with a plain difference even if the name changes. Reading it as an item switch would
+    /// add the whole remainder of the stage every time the file changes, and the rate would jump.
     #[test]
     fn verify_scope_ignores_the_item_name_changing() {
         let base = Instant::now();
@@ -400,21 +424,22 @@ mod tests {
         est.observe(at(base, 500), &verify("a.bin", mb));
         let rate = est
             .observe(at(base, 1000), &verify("b.bin", 2 * mb))
-            .expect("速度が出る");
+            .expect("a rate is shown");
         assert!(
             (rate.bytes_per_sec - 2.0 * mb as f64).abs() < mb as f64 * 0.05,
-            "検証の進捗でファイル名の変化を項目の切り替わりと読んでいる: {} バイト/秒",
+            "a change of file name in verification progress is read as an item switch: {} bytes/second",
             rate.bytes_per_sec
         );
     }
 
     #[test]
     fn job_scope_ignores_the_item_name_changing() {
-        // ローカル転送（`IFileOperation`）は Job スコープの総量を載せたまま、
-        // `current_item_name` だけが処理中のファイルごとに変わる。ここで項目の
-        // 切り替わり判定へ落ちると「前の項目の残り」としてジョブ総量が足され、
-        // 速度が桁違いに跳ねる。Job の processed_bytes はジョブ全体で単調増加なので、
-        // 名前が変わろうと素直な差分でなければならない。
+        // A local transfer (`IFileOperation`) keeps carrying the total of the Job scope while only
+        // `current_item_name` changes with the file being processed. If it fell into the item
+        // switch decision here, the job total would be added as "the remainder of the previous
+        // item" and the rate would jump by orders of magnitude. The processed_bytes of Job
+        // increases monotonically over the whole job, so even if the name changes it must be a
+        // plain difference.
         let base = Instant::now();
         let mut est = TransferRateEstimator::new();
         let mb = 1u64 << 20;
@@ -427,20 +452,21 @@ mod tests {
         est.observe(at(base, 500), &job("a.bin", mb));
         let rate = est
             .observe(at(base, 1000), &job("b.bin", 2 * mb))
-            .expect("速度が出る");
+            .expect("a rate is shown");
         assert!(
             (rate.bytes_per_sec - 2.0 * mb as f64).abs() < mb as f64 * 0.05,
-            "ファイル名の変化を項目の切り替わりと読んでいる: {} バイト/秒",
+            "a change of file name is read as an item switch: {} bytes/second",
             rate.bytes_per_sec
         );
     }
 
     #[test]
     fn switching_from_calculating_to_job_does_not_spike_the_first_speed() {
-        // フォルダーを含むローカル転送は、走査が終わるまで総量を持たない（#1234）。
-        // 分母が判明した最初の通知には「それまでに進んだぶん」が丸ごと載っているので、
-        // そこを 1 サンプル間の転送量として読むと初速が桁違いに跳ねる。走査中に
-        // サンプルを積まないことで、窓は分母が判明した瞬間から始まる。
+        // A local transfer that includes folders has no total until the scan ends (#1234). The
+        // first notification after the denominator becomes known carries "what had already
+        // progressed until then" in whole, so reading that as the amount transferred between 1
+        // sample makes the initial rate jump by orders of magnitude. By not accumulating samples
+        // during the scan, the window starts at the moment the denominator becomes known.
         let base = Instant::now();
         let mut est = TransferRateEstimator::new();
         let mb = 1u64 << 20;
@@ -449,37 +475,37 @@ mod tests {
             assert!(
                 est.observe(at(base, ms), &info(1, 0, 0, ByteProgressScope::Calculating))
                     .is_none(),
-                "走査中は速度を出さない"
+                "no rate is shown during the scan"
             );
         }
-        // 走査完了。この時点で既に 50 MiB 進んでいる。
+        // The scan is complete. 50 MiB has already progressed by this point.
         assert!(
             est.observe(
                 at(base, 2000),
                 &info(1, total, 50 * mb, ByteProgressScope::Job)
             )
             .is_none(),
-            "分母が判明した最初の 1 点では速度を出さない"
+            "no rate is shown at the first point after the denominator becomes known"
         );
         let rate = est
             .observe(
                 at(base, 3000),
                 &info(1, total, 51 * mb, ByteProgressScope::Job),
             )
-            .expect("速度が出る");
+            .expect("a rate is shown");
         assert!(
             (rate.bytes_per_sec - mb as f64).abs() < mb as f64 * 0.05,
-            "走査中の進捗を 1 サンプルぶんの転送量として数えている: {} バイト/秒",
+            "progress during the scan is counted as the transfer amount of one sample: {} bytes/second",
             rate.bytes_per_sec
         );
-        // 残り 49 MiB を 1 MiB/秒 → 49 秒。
+        // The remaining 49 MiB at 1 MiB/second -> 49 seconds.
         assert_eq!(rate.eta.map(|d| d.as_secs()), Some(49));
     }
 
     #[test]
     fn ratio_scale_is_never_taken_as_bytes() {
-        // Graph のサーバーサイドコピーは total=100 / processed=進捗率 を載せてくる。
-        // これを実バイトとして読むと「数十 B/秒」という無意味な速度になる。
+        // The Graph server-side copy carries total=100 / processed=progress percentage.
+        // Reading this as real bytes gives a meaningless rate of "a few dozen B/second".
         let base = Instant::now();
         let mut est = TransferRateEstimator::new();
         for (ms, percent) in [(0u64, 0u64), (1000, 40), (2000, 80)] {
@@ -489,15 +515,16 @@ mod tests {
                     &info(1, 100, percent, ByteProgressScope::Ratio)
                 )
                 .is_none(),
-                "代用スケールから速度を出してはならない"
+                "no rate may be produced from a substitute scale"
             );
         }
     }
 
     #[test]
     fn no_eta_for_multi_item_jobs_with_per_item_bytes() {
-        // Item スコープの総バイトは「処理中の 1 ファイル」の量。複数項目のジョブでは
-        // 残りの項目が何バイトあるか分からないので、速度だけを出す。
+        // The total bytes of the Item scope is the amount of "the one file being processed". For a
+        // job with several items there is no way to know how many bytes the remaining items have,
+        // so only the rate is shown.
         let base = Instant::now();
         let mut est = TransferRateEstimator::new();
         let mb = 1u64 << 20;
@@ -507,7 +534,7 @@ mod tests {
                 at(base, 1000),
                 &info(5, 4 * mb, mb, ByteProgressScope::Item),
             )
-            .expect("速度は出る");
+            .expect("a rate is shown");
         assert!(rate.bytes_per_sec > 0.0);
         assert_eq!(rate.eta, None);
     }
@@ -523,8 +550,8 @@ mod tests {
                 at(base, 1000),
                 &info(1, 10 * mb, 2 * mb, ByteProgressScope::Item),
             )
-            .expect("速度が出る");
-        // 残り 8 MiB を 2 MiB/秒 → 4 秒。
+            .expect("a rate is shown");
+        // The remaining 8 MiB at 2 MiB/second -> 4 seconds.
         assert_eq!(rate.eta.map(|d| d.as_secs()), Some(4));
     }
 
@@ -536,15 +563,15 @@ mod tests {
             assert!(
                 est.observe(at(base, ms), &info(3, 0, 0, ByteProgressScope::Item))
                     .is_none(),
-                "バイト進捗を持たない通知からは何も出さない"
+                "nothing is produced from a notification that carries no byte progress"
             );
         }
     }
 
     #[test]
     fn window_drops_samples_older_than_the_span() {
-        // 前半は速く、後半で止まったジョブ。窓から出た古いサンプルに引きずられて
-        // 「まだ高速に進んでいる」と表示し続けてはならない。
+        // A job that was fast in the first half and stopped in the second half. It must not keep
+        // showing "still progressing fast" because of the old samples that have left the window.
         let base = Instant::now();
         let mut est = TransferRateEstimator::new();
         let mb = 1u64 << 20;
@@ -554,7 +581,7 @@ mod tests {
             at(base, 500),
             &info(1, total, 50 * mb, ByteProgressScope::Job),
         );
-        // 以降 5 秒間まったく進まない（窓は 3 秒）。
+        // After that nothing progresses at all for 5 seconds (the window is 3 seconds).
         let mut last = None;
         for ms in [1000u64, 2000, 3000, 4000, 5000, 6000] {
             last = est.observe(
@@ -562,11 +589,14 @@ mod tests {
                 &info(1, total, 50 * mb, ByteProgressScope::Job),
             );
         }
-        let rate = last.expect("速度は出る");
+        let rate = last.expect("a rate is shown");
         assert_eq!(
             rate.bytes_per_sec, 0.0,
-            "窓の外の高速サンプルが残っている: {rate:?}"
+            "a fast sample outside the window remains: {rate:?}"
         );
-        assert_eq!(rate.eta, None, "速度 0 で残り時間を出してはならない");
+        assert_eq!(
+            rate.eta, None,
+            "the remaining time must not be shown at rate 0"
+        );
     }
 }

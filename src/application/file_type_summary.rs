@@ -1,86 +1,92 @@
-//! ファイルタイプサマリー（#1467）— 一覧の項目を拡張子別に数える。
+//! File type summary (#1467) -- counts the items of the list by extension.
 //!
-//! ステータスバーは「N 件 / 選択 M 件 S バイト」までしか言わないので、「この 3 万件の内訳は
-//! 何か」「容量を食っているのはどの種類か」に答えられなかった。ここは**既に列挙済みの
-//! [`FileItem`] を畳むだけ**の純粋な集計で、I/O を一切しない。走査量は項目数ぶんなので UI
-//! スレッドから同期で呼べる（配下まで数える #39 とは別物——あちらは列挙が要るのでジョブ）。
+//! The status bar only says up to "N items / M selected, S bytes", so it could not answer "what is
+//! the breakdown of these 30,000 items" or "which kind is eating the capacity". This is a pure
+//! aggregation that **only folds the already enumerated [`FileItem`]s** and does no I/O at all. The
+//! scan volume is the number of items, so it can be called synchronously from the UI thread (unlike
+//! #39, which counts what is under them -- that needs enumeration, so it is a job).
 //!
-//! # 数え方の約束
+//! # Counting conventions
 //!
-//! - **`..` は数えない**。件数にもサイズにも入れないのはステータスバーの選択サマリ
-//!   （[`summarize_selection`](crate::presentation::utils::summarize_selection)）と同じ規則で、
-//!   `..` は今いる場所の中身ではないため。
-//! - **フォルダーは 1 行にまとめ、サイズを数えない**。一覧が持つ `FileItem::size` は
-//!   フォルダー自身のサイズ（多くの FS で 0）でしかなく、足すと「フォルダーはすべて空」に
-//!   見える。配下を数えるのはフォルダーサイズ計算（#39）の役目で、表示側は合計の代わりに
-//!   「数えていない」と出す。
-//! - **拡張子は実名から取る**（[`FileItem::extension_str`]）。`path` から取ると Google Drive /
-//!   Box のようなフラット ID の FS で `gdrive://{id}` を見ることになり、拡張子がまるごと
-//!   消える（#650 / #865 と同じ理由）。
-//! - **大文字小文字は畳む**。`.JPG` と `.jpg` を別の行に出すと、同じ種類が 2 か所に分かれて
-//!   合計が読めなくなる。
+//! - **`..` is not counted.** Leaving it out of both count and size is the same rule as the status
+//!   bar's selection summary
+//!   ([`summarize_selection`](crate::presentation::utils::summarize_selection)), because `..` is
+//!   not part of the contents of where you are.
+//! - **Folders are put together in one row and their size is not counted.** The `FileItem::size`
+//!   the list holds is merely the size of the folder itself (0 on many FSs), and adding it would
+//!   make "all folders are empty" appear. Counting what is under them is the job of the folder size
+//!   calculation (#39), and the display side shows "not counted" instead of a total.
+//! - **The extension is taken from the real name** ([`FileItem::extension_str`]). Taking it from
+//!   `path` would, on an FS with flat IDs such as Google Drive / Box, look at `gdrive://{id}`, and
+//!   the extension would vanish entirely (the same reason as #650 / #865).
+//! - **Case is folded.** Showing `.JPG` and `.jpg` in separate rows would split the same kind into
+//!   two places, and the total could not be read.
 //!
-//! グループ（実行 / 画像 / …）は [`FileTypeGroup`] から引く。拡張子表をここに写すと、
-//! 片方だけ更新して素通りする事故（#866 の型）が起きる。
+//! Groups (executable / image / ...) are looked up from [`FileTypeGroup`]. If the extension table
+//! were copied here, the accident of updating only one side and slipping through (the pattern of
+//! #866) would occur.
 
 use crate::domain::FileItem;
 use crate::domain::file_system::FileType;
 use crate::domain::file_type_group::FileTypeGroup;
 use std::collections::HashMap;
 
-/// 集計行の見出し。
+/// Heading of a summary row.
 ///
-/// 並べ替えの最終タイブレークに使うため `Ord` を導出している（フォルダー → 拡張子なし →
-/// 拡張子の辞書順）。同じ件数・同じサイズの行が実行のたびに入れ替わらないようにするための
-/// ものであって、表示順そのものは [`FileTypeSummary::rows`] の doc を参照。
+/// `Ord` is derived because it is used as the final tie-break of the sort (folder -> no extension
+/// -> lexicographic order of the extension). It exists so that rows with the same count and size do
+/// not swap between runs; for the display order itself see the doc of [`FileTypeSummary::rows`].
 #[derive(Clone, Debug, Hash, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SummaryKey {
-    /// フォルダー（種類を問わず 1 行にまとめる）。
+    /// Folders (put together in one row regardless of kind).
     Folder,
-    /// 拡張子を持たないファイル（`README` / `.gitignore` など）。
+    /// A file without an extension (`README` / `.gitignore` etc.).
     NoExtension,
-    /// 拡張子（小文字・ドットなし）。
+    /// The extension (lowercase, no dot).
     Extension(String),
 }
 
-/// 集計行 1 件。
+/// One summary row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TypeSummaryRow {
     pub key: SummaryKey,
-    /// 拡張子グループ。表に載っていない拡張子と「拡張子なし」は `None`。
+    /// The extension group. `None` for an extension that is not in the table and for "no
+    /// extension".
     pub group: Option<FileTypeGroup>,
     pub count: usize,
-    /// 合計サイズ。フォルダー行は常に 0（数えていない。モジュールドキュメント参照）。
+    /// The total size. Always 0 for the folder row (not counted; see the module documentation).
     pub size: u64,
 }
 
-/// 集計結果一式。
+/// The whole summary result.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FileTypeSummary {
-    /// 表示順の行。**フォルダー行を先頭に固定**し、以降はサイズ降順 → 件数降順 →
-    /// [`SummaryKey`] 昇順で並べる。
+    /// Rows in display order. **The folder row is pinned to the top**, and the rest are sorted by
+    /// size descending -> count descending -> [`SummaryKey`] ascending.
     ///
-    /// フォルダーを先頭に置くのは一覧の並び（フォルダーが先）と揃えるためで、サイズを
-    /// 数えていないフォルダー行がサイズ降順の最下段に沈むと「フォルダーは 0 バイト」と
-    /// 読めてしまうのも避けている。
+    /// The folder goes first to match the order of the list (folders first), and it also avoids the
+    /// folder row, whose size is not counted, sinking to the bottom of the size-descending order
+    /// and reading as "the folder is 0 bytes".
     pub rows: Vec<TypeSummaryRow>,
-    /// 数えた項目数（フォルダーを含む。`..` は含まない）。
+    /// The number of items counted (includes folders; does not include `..`).
     pub total_count: usize,
-    /// 合計サイズ（ファイルのみ）。
+    /// The total size (files only).
     pub total_size: u64,
-    /// フォルダーの件数（`rows` の先頭行と同じ値。0 なら行そのものが無い）。
+    /// The number of folders (the same value as the first row of `rows`; if 0 there is no such row
+    /// at all).
     pub folder_count: usize,
 }
 
 impl FileTypeSummary {
-    /// 1 件も数えなかったか。
+    /// Whether nothing was counted.
     pub fn is_empty(&self) -> bool {
         self.total_count == 0
     }
 
-    /// `size` が合計に占める割合（0.0〜1.0）。合計が 0 バイトなら 0.0。
+    /// The proportion `size` makes up of the total (0.0 to 1.0). 0.0 if the total is 0 bytes.
     ///
-    /// 0 除算を各表示側で気にしなくて済むよう、割る場所をここ 1 か所にしてある。
+    /// The division is in this one place so that each display side does not need to worry about
+    /// division by zero.
     pub fn size_ratio(&self, size: u64) -> f64 {
         if self.total_size == 0 {
             return 0.0;
@@ -89,15 +95,16 @@ impl FileTypeSummary {
     }
 }
 
-/// 項目列を畳んで集計する。`..` は数えない（モジュールドキュメント参照）。
+/// Folds a sequence of items and aggregates it. `..` is not counted (see the module documentation).
 ///
-/// 一覧のモデルは参照のまま走査できる（`for_each_item`）ので、`FileItem` を複製せず
-/// 参照のイテレーターを取る。
+/// The list's model can be scanned by reference (`for_each_item`), so this takes an iterator of
+/// references without cloning `FileItem`.
 pub fn summarize<'a>(items: impl Iterator<Item = &'a FileItem>) -> FileTypeSummary {
     let mut folder_count = 0usize;
     let mut total_count = 0usize;
     let mut total_size = 0u64;
-    // 拡張子 → (件数, サイズ)。行数は高々「そのフォルダーに現れた拡張子の種類数」。
+    // Extension -> (count, size). The number of rows is at most "the number of kinds of extension
+    // that appeared in that folder".
     let mut files: HashMap<SummaryKey, (usize, u64)> = HashMap::new();
 
     for item in items {
@@ -111,14 +118,15 @@ pub fn summarize<'a>(items: impl Iterator<Item = &'a FileItem>) -> FileTypeSumma
         }
         let key = match item.extension_str() {
             Some(ext) if !ext.is_empty() => SummaryKey::Extension(ext.to_lowercase()),
-            // `Path::extension` は `.gitignore` を拡張子なしと見る（先頭のドットは
-            // 区切りではない）。`foo.` のように空になる場合も同じ扱いにする。
+            // `Path::extension` treats `.gitignore` as having no extension (a leading dot is
+            // not a separator). The same treatment applies when it would be empty, as in `foo.`.
             _ => SummaryKey::NoExtension,
         };
         let entry = files.entry(key).or_insert((0, 0));
         entry.0 += 1;
-        // 一覧のサイズは FS 由来なので、合計が u64 を溢れる状況は現実には無い。それでも
-        // 飽和させるのは、溢れた瞬間に debug ビルドだけ落ちる差を作らないため。
+        // The sizes of the list come from the FS, so a situation where the total overflows u64 does
+        // not occur in reality. Still, it saturates so as not to create a difference where only the
+        // debug build fails at the moment of overflow.
         entry.1 = entry.1.saturating_add(item.size);
         total_size = total_size.saturating_add(item.size);
     }
@@ -132,8 +140,9 @@ pub fn summarize<'a>(items: impl Iterator<Item = &'a FileItem>) -> FileTypeSumma
             size,
         })
         .collect();
-    // サイズ降順 → 件数降順 → キー昇順。最後のキー比較は同点の行の並びを実行ごとに
-    // 揺らさないためのもの（`HashMap` の反復順はそのままでは不定）。
+    // Size descending -> count descending -> key ascending. The final key comparison is so that the
+    // order of tied rows does not fluctuate between runs (the iteration order of a `HashMap` is
+    // otherwise undefined).
     rows.sort_by(|a, b| {
         b.size
             .cmp(&a.size)
@@ -160,7 +169,7 @@ pub fn summarize<'a>(items: impl Iterator<Item = &'a FileItem>) -> FileTypeSumma
     }
 }
 
-/// 行の見出しに対応する拡張子グループ。
+/// The extension group corresponding to the heading of a row.
 fn group_of(key: &SummaryKey) -> Option<FileTypeGroup> {
     match key {
         SummaryKey::Folder => Some(FileTypeGroup::Folder),
@@ -174,8 +183,9 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
-    /// `path` は**拡張子を持たない不透明な識別子**にしてある（Google Drive / Box のフラット
-    /// ID を模したもの）。集計が `path` を見ていたら、拡張子の行はすべて消えて落ちる。
+    /// `path` is made an **opaque identifier without an extension** (imitating the flat ID of
+    /// Google Drive / Box). If the aggregation looked at `path`, all the extension rows would
+    /// vanish and this would fail.
     fn item(name: &str, file_type: FileType, size: u64) -> FileItem {
         FileItem::new(
             name.to_string(),
@@ -192,7 +202,7 @@ mod tests {
     }
 
     fn dir(name: &str) -> FileItem {
-        // フォルダーでも一覧が値を持つことはある（数えないことの検証に使う）。
+        // The list can hold a value even for a folder (used to verify that it is not counted).
         item(name, FileType::Directory, 4096)
     }
 
@@ -205,7 +215,7 @@ mod tests {
             .rows
             .iter()
             .find(|r| &r.key == key)
-            .unwrap_or_else(|| panic!("{key:?} の行が無い: {:?}", summary.rows))
+            .unwrap_or_else(|| panic!("no row for {key:?}: {:?}", summary.rows))
     }
 
     #[test]
@@ -223,18 +233,24 @@ mod tests {
 
     #[test]
     fn extension_case_is_folded() {
-        // `.JPG` と `.jpg` が別の行に出ると、同じ種類が 2 か所に分かれて合計が読めない。
+        // If `.JPG` and `.jpg` appeared in separate rows, the same kind would be split into two
+        // places and the total could not be read.
         let items = [file("a.JPG", 1), file("b.jpg", 2), file("c.Jpg", 4)];
         let s = summarize(items.iter());
 
-        assert_eq!(s.rows.len(), 1, "1 行にまとまるはず: {:?}", s.rows);
+        assert_eq!(
+            s.rows.len(),
+            1,
+            "should be put together in one row: {:?}",
+            s.rows
+        );
         let jpg = row(&s, &SummaryKey::Extension("jpg".into()));
         assert_eq!((jpg.count, jpg.size), (3, 7));
     }
 
     #[test]
     fn files_without_extension_share_one_row() {
-        // `.gitignore` は「拡張子 gitignore」ではない（先頭のドットは区切りではない）。
+        // `.gitignore` is not "extension gitignore" (a leading dot is not a separator).
         let items = [
             file("README", 1),
             file(".gitignore", 2),
@@ -242,7 +258,12 @@ mod tests {
         ];
         let s = summarize(items.iter());
 
-        assert_eq!(s.rows.len(), 1, "1 行にまとまるはず: {:?}", s.rows);
+        assert_eq!(
+            s.rows.len(),
+            1,
+            "should be put together in one row: {:?}",
+            s.rows
+        );
         let none = row(&s, &SummaryKey::NoExtension);
         assert_eq!((none.count, none.size), (3, 7));
         assert_eq!(none.group, None);
@@ -250,13 +271,17 @@ mod tests {
 
     #[test]
     fn folders_are_one_row_and_carry_no_size() {
-        // 一覧が持つフォルダーのサイズを足すと「フォルダーはすべて空」に見える（#39 の領分）。
+        // Adding the folder size the list holds would make "all folders are empty" appear (the
+        // domain of #39).
         let items = [dir("src"), dir("docs"), file("a.txt", 10)];
         let s = summarize(items.iter());
 
         assert_eq!(s.folder_count, 2);
         assert_eq!(s.total_count, 3);
-        assert_eq!(s.total_size, 10, "フォルダーのサイズは合計に入らない");
+        assert_eq!(
+            s.total_size, 10,
+            "the size of a folder does not go into the total"
+        );
         let folders = row(&s, &SummaryKey::Folder);
         assert_eq!((folders.count, folders.size), (2, 0));
     }
@@ -268,7 +293,7 @@ mod tests {
 
         assert_eq!(s.total_count, 1);
         assert_eq!(s.total_size, 10);
-        assert_eq!(s.folder_count, 0, "`..` はフォルダーとしても数えない");
+        assert_eq!(s.folder_count, 0, "`..` is not counted as a folder either");
         assert_eq!(s.rows.len(), 1);
     }
 
@@ -280,7 +305,7 @@ mod tests {
         assert_eq!(
             s.rows.first().map(|r| &r.key),
             Some(&SummaryKey::Folder),
-            "サイズ降順に混ぜるとフォルダー行が最下段に沈み「0 バイト」に読める"
+            "mixing it into size descending sinks the folder row to the bottom and reads as \"0 bytes\""
         );
     }
 
@@ -290,7 +315,8 @@ mod tests {
             file("a.txt", 10),
             file("b.txt", 10),
             file("c.zip", 500),
-            // サイズ同点・件数同点は拡張子の辞書順（`HashMap` の反復順で揺らさない）。
+            // Ties in size and count go by the lexicographic order of the extension (not to
+            // fluctuate with the iteration order of a `HashMap`).
             file("d.aaa", 20),
             file("e.bbb", 20),
         ];
@@ -310,7 +336,8 @@ mod tests {
 
     #[test]
     fn group_comes_from_the_shared_table() {
-        // 拡張子表を写さず `FileTypeGroup` から引いていることの門番（写すと #866 の型）。
+        // A gatekeeper that it looks up from `FileTypeGroup` without copying the extension table
+        // (copying it is the pattern of #866).
         let items = [file("a.jpg", 1), file("b.zip", 1), file("c.unknownext", 1)];
         let s = summarize(items.iter());
 
@@ -325,13 +352,13 @@ mod tests {
         assert_eq!(
             row(&s, &SummaryKey::Extension("unknownext".into())).group,
             None,
-            "表に無い拡張子はグループ無し"
+            "an extension not in the table has no group"
         );
     }
 
     #[test]
     fn size_ratio_handles_an_all_zero_listing() {
-        // 0 バイトのファイルばかりのフォルダーで 0 除算しない。
+        // Do not divide by zero for a folder of only 0-byte files.
         let items = [file("a.txt", 0), file("b.txt", 0)];
         let s = summarize(items.iter());
 
@@ -357,7 +384,7 @@ mod tests {
 
     #[test]
     fn totals_saturate_instead_of_overflowing() {
-        // debug ビルドだけ落ちる差を作らない。
+        // Do not create a difference where only the debug build fails.
         let items = [file("a.bin", u64::MAX), file("b.bin", 10)];
         let s = summarize(items.iter());
 

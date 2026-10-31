@@ -1,37 +1,38 @@
-//! ホーム画面（`home://`, #681）に並べるカードの組み立て。
+//! Assembly of the cards laid out on the Home screen (`home://`, #681).
 //!
-//! ドライブ／ピン留め／最近のファイルという 3 つの供給元
-//! （[`build_drives_children`](crate::infrastructure::drives_root_filesystem::build_drives_children) /
-//! [`build_pinned_children`](crate::infrastructure::pinned_root_filesystem::build_pinned_children) /
-//! [`list_recent_files`](crate::infrastructure::recent_files::list_recent_files)）が返した
-//! [`FileItem`] を、カード表示のためのモデルへ揃える純粋な層。Win32 にも描画にも触れないので
-//! そのままユニットテストできる。
+//! A pure layer that arranges the [`FileItem`]s returned by the three suppliers of drives / Pinned
+//! / recent files
+//! ([`build_drives_children`](crate::infrastructure::drives_root_filesystem::build_drives_children)
+//! /
+//! [`build_pinned_children`](crate::infrastructure::pinned_root_filesystem::build_pinned_children)
+//! / [`list_recent_files`](crate::infrastructure::recent_files::list_recent_files)) into a model
+//! for card display. It touches neither Win32 nor drawing, so it can be unit-tested as it is.
 //!
-//! **数値は数値のまま持つ。** ドライブ容量は `(空き, 総容量)` のバイト数で保持し、
-//! 「空き 120.5 GB / 全体 465.8 GB」への整形はビュー側（`presentation::utils` の
-//! `format_disk_free_total`）が行う。整形済みの文字列をここへ入れると、application が
-//! presentation の文言に依存してしまう。
+//! **Numbers are kept as numbers.** Drive capacity is held as the byte counts of `(free, total)`,
+//! and the formatting into "120.5 GB free of 465.8 GB" is done by the view side
+//! (`format_disk_free_total` in `presentation::utils`). If a formatted string were put in here,
+//! application would come to depend on the wording of presentation.
 
 use crate::domain::file_system::FileItem;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-/// ホーム画面のセクション種別。表示順もこの並び。
+/// The kind of a section on the Home screen. The display order is also this order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HomeSectionId {
-    /// ローカルドライブ（容量バー付き）。
+    /// Local drives (with a capacity bar).
     Drives,
-    /// ピン留めしたフォルダー（#657 と同一ソース）。
+    /// Pinned folders (the same source as #657).
     Pinned,
-    /// 最近使ったファイル（シェルの Recent）。
+    /// Recently used files (the shell's Recent).
     Recent,
 }
 
 impl HomeSectionId {
-    /// 見出しのローカライズ表示名。
+    /// The localized display name of the heading.
     ///
-    /// ドライブ・ピン留めは**ツリーの見出しと同じキー**を使う。同じものを指すのに別の言い方を
-    /// すると、ツリーとホームで違う機能に見える。
+    /// Drives and Pinned use **the same key as the tree's heading**. If the same thing is called by
+    /// a different name, the tree and Home look like different features.
     pub fn title(self) -> String {
         match self {
             Self::Drives => crate::fl!("tree-section-drives"),
@@ -41,58 +42,60 @@ impl HomeSectionId {
     }
 }
 
-/// カード 1 枚の種別と、種別ごとの付随情報。
+/// The kind of one card, and the accompanying information for each kind.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HomeCardKind {
-    /// ドライブ。容量バーと「空き / 全体」を出す。
+    /// A drive. Shows the capacity bar and "free / total".
     ///
-    /// `capacity` が `None` なのは、まだ問い合わせが返っていないか取得できないドライブ
-    /// （メディア無し・切断済みマップドライブ）。**バーも数値も出さずドライブ名だけ**にする
-    /// （0 として描くと「空きゼロ」に見える）。
+    /// `capacity` is `None` for a drive whose query has not returned yet or cannot be obtained (no
+    /// media, a disconnected network drive). It shows **only the drive name, with neither the bar
+    /// nor the numbers** (drawing it as 0 would look like "no free space").
     Drive { capacity: Option<(u64, u64)> },
-    /// フォルダー（ピン留め）。
+    /// A folder (Pinned).
     Folder,
-    /// ファイル（最近）。`location` は所在を示す副題（親フォルダー名）。
+    /// A file (recent). `location` is a subtitle showing where it is (the parent folder name).
     File { location: String },
 }
 
-/// ホーム画面のカード 1 枚。
+/// One card on the Home screen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HomeCard {
-    /// 見出し（ドライブのシェル表示名 / ピンの表示名 / ファイル名）。
+    /// The heading (the drive's shell display name / the pin's display name / the file name).
     pub title: String,
-    /// クリックで開く場所。ローカルは実体の絶対パス、クラウドのピンは正規 URL 文字列
-    /// （`VirtualPath::from_string` で復元できる形。`build_pinned_children` と同じ規約）。
+    /// The place opened by a click. For local, the absolute path of the entity; for a cloud pin,
+    /// the canonical URL string (in a form that `VirtualPath::from_string` can restore. The same
+    /// convention as `build_pinned_children`).
     pub target: PathBuf,
-    /// 種別と付随情報。
+    /// The kind and the accompanying information.
     pub kind: HomeCardKind,
 }
 
-/// カードのセクション 1 つ。
+/// One section of cards.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HomeSection {
     pub id: HomeSectionId,
     pub cards: Vec<HomeCard>,
 }
 
-/// ホーム画面全体のモデル。
+/// The model of the whole Home screen.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HomeModel {
-    /// 表示するセクション（**カードが 1 枚も無いセクションは含まない**）。
+    /// The sections to show (**a section with no cards at all is not included**).
     pub sections: Vec<HomeSection>,
 }
 
 impl HomeModel {
-    /// カードの総数。空判定に使う。
+    /// The total number of cards. Used to decide emptiness.
     pub fn card_count(&self) -> usize {
         self.sections.iter().map(|s| s.cards.len()).sum()
     }
 }
 
-/// ドライブ項目を容量付きカードへ。
+/// Turns drive items into cards with capacity.
 ///
-/// `capacities` は [`probe`](crate::presentation) 系のキャッシュと同じ「ドライブ文字列 →
-/// `(空き, 総容量)`」。載っていないドライブは `None` のまま（＝バーを出さない）。
+/// `capacities` is the same "drive string → `(free, total)`" as the
+/// [`probe`](crate::presentation)-family cache. A drive that is not in it stays `None` (= no bar is
+/// shown).
 pub fn build_drive_cards(
     drives: &[FileItem],
     capacities: &HashMap<String, (u64, u64)>,
@@ -111,7 +114,7 @@ pub fn build_drive_cards(
         .collect()
 }
 
-/// ピン留め項目をフォルダーカードへ。
+/// Turns pinned items into folder cards.
 pub fn build_pinned_cards(pinned: &[FileItem]) -> Vec<HomeCard> {
     pinned
         .iter()
@@ -123,10 +126,12 @@ pub fn build_pinned_cards(pinned: &[FileItem]) -> Vec<HomeCard> {
         .collect()
 }
 
-/// 最近のファイル項目をファイルカードへ。副題は**所在（親フォルダー名）**。
+/// Turns recent file items into file cards. The subtitle is the **location (the parent folder
+/// name)**.
 ///
-/// 同名のファイルが別フォルダーに複数あることは珍しくないので、名前だけのカードでは区別が
-/// つかない。親の名前が取れないもの（ドライブ直下など）は親のパス表記へ落とす。
+/// It is not rare for several files of the same name to exist in different folders, so a card with
+/// only the name cannot be told apart. For one whose parent name cannot be obtained (directly under
+/// a drive, etc.), it falls back to the parent's path notation.
 pub fn build_recent_cards(recent: &[FileItem]) -> Vec<HomeCard> {
     recent
         .iter()
@@ -140,7 +145,8 @@ pub fn build_recent_cards(recent: &[FileItem]) -> Vec<HomeCard> {
         .collect()
 }
 
-/// ファイルの所在を表す短いラベル（親フォルダー名。無ければ親のパス表記、それも無ければ空）。
+/// A short label showing where a file is (the parent folder name; if there is none, the parent's
+/// path notation; if that is also missing, empty).
 fn location_label(path: &std::path::Path) -> String {
     let Some(parent) = path.parent() else {
         return String::new();
@@ -151,10 +157,11 @@ fn location_label(path: &std::path::Path) -> String {
         .unwrap_or_else(|| parent.to_string_lossy().to_string())
 }
 
-/// 3 つの供給元からホーム画面のモデルを組む。
+/// Builds the model of the Home screen from the three suppliers.
 ///
-/// **空のセクションは落とす。** 中身の無い見出しだけが残ると、読み込み中なのか本当に空なのか
-/// が見分けられない（ピンを 1 つも作っていない・Recent が空、はどちらも普通に起こる）。
+/// **Empty sections are dropped.** If only a heading with no content remained, it could not be told
+/// whether it is loading or truly empty (having made no pins at all and Recent being empty both
+/// happen normally).
 pub fn build_home_model(
     drives: &[FileItem],
     capacities: &HashMap<String, (u64, u64)>,
@@ -204,7 +211,7 @@ mod tests {
         model.sections.iter().map(|s| s.id).collect()
     }
 
-    /// セクションの並びは ドライブ → ピン留め → 最近 で固定。
+    /// The order of the sections is fixed as drives → Pinned → Recent.
     #[test]
     fn sections_are_in_display_order() {
         let model = build_home_model(
@@ -224,7 +231,8 @@ mod tests {
         assert_eq!(model.card_count(), 3);
     }
 
-    /// 空のセクションは見出しごと落とす。中身の無い見出しは「読み込み中」と区別が付かない。
+    /// An empty section is dropped together with its heading. A heading with no content cannot be
+    /// told apart from "loading".
     #[test]
     fn empty_sections_are_dropped() {
         let model = build_home_model(
@@ -234,7 +242,8 @@ mod tests {
             &[],
         );
         assert_eq!(ids(&model), vec![HomeSectionId::Drives]);
-        // 供給元が全部空ならセクションも 0（ビュー側はプレースホルダーを出す）。
+        // If all the suppliers are empty, the sections are also 0 (the view side shows a
+        // placeholder).
         assert!(
             build_home_model(&[], &HashMap::new(), &[], &[])
                 .sections
@@ -242,8 +251,8 @@ mod tests {
         );
     }
 
-    /// 容量はキャッシュに載っているドライブだけに付く。未取得は `None` のまま
-    /// （0 を入れると「空きゼロ」のバーとして描かれてしまう）。
+    /// Capacity is attached only to drives that are in the cache. Not yet obtained stays `None`
+    /// (putting 0 in would draw it as a "no free space" bar).
     #[test]
     fn drive_capacity_comes_from_the_cache_only() {
         let capacities = HashMap::from([("C:\\".to_string(), (10u64, 20u64))]);
@@ -257,8 +266,9 @@ mod tests {
         assert_eq!(cards[1].kind, HomeCardKind::Drive { capacity: None });
     }
 
-    /// カードの行き先は供給元の `FileItem.path` そのまま。ローカルは実体の絶対パス、
-    /// クラウドのピンは round-trip できる正規 URL 文字列（`build_pinned_children` の規約）。
+    /// The destination of a card is the supplier's `FileItem.path` as it is. For local, the
+    /// absolute path of the entity; for a cloud pin, a canonical URL string that can round-trip
+    /// (the convention of `build_pinned_children`).
     #[test]
     fn pinned_cards_keep_the_source_path_verbatim() {
         let cards = build_pinned_cards(&[
@@ -270,11 +280,13 @@ mod tests {
         assert!(cards.iter().all(|c| c.kind == HomeCardKind::Folder));
     }
 
-    /// **容量の有無はカードの並びを変えない。**
+    /// **The presence or absence of capacity does not change the order of the cards.**
     ///
-    /// ホームの中身は 2 通に分けて届く（先にカード、あとから容量, #681）。アイコンは 1 通目の
-    /// 並びに合わせて 1 度だけ解決し、2 通目でも同じ列を使い回すため、容量を入れた途端に
-    /// セクションやカードの数がずれると**アイコンが 1 つずつずれて**別のカードの絵になる。
+    /// The contents of Home arrive in two deliveries (the cards first, the capacity afterward,
+    /// #681). The icons are resolved only once according to the order of the first delivery, and
+    /// the same sequence is reused for the second, so the moment capacity is put in, if the number
+    /// of sections or cards shifts, **the icons shift one by one** and become the pictures of other
+    /// cards.
     #[test]
     fn capacities_do_not_change_the_card_order() {
         let drives = [dir("C", "C:\\"), dir("D", "D:\\")];
@@ -295,15 +307,16 @@ mod tests {
                 .map(|c| c.target.clone())
                 .collect()
         };
-        assert_eq!(ids(&without), ids(&with), "セクションの構成が変わっている");
+        assert_eq!(ids(&without), ids(&with), "the sections have changed");
         assert_eq!(
             targets(&without),
             targets(&with),
-            "カードの並びが変わっている"
+            "the order of the cards has changed"
         );
     }
 
-    /// 最近のファイルの副題は親フォルダー名。同名ファイルが別フォルダーにあっても区別が付く。
+    /// The subtitle of a recent file is the parent folder name. Even if a file of the same name is
+    /// in a different folder, they can be told apart.
     #[test]
     fn recent_cards_are_labelled_with_the_parent_folder() {
         let cards = build_recent_cards(&[
@@ -324,14 +337,15 @@ mod tests {
         );
     }
 
-    /// 親がドライブルート（名前を持たない）なら、パス表記へ落として空文字にしない。
-    /// 空の副題は「所在が無い」に見え、行の高さだけを取る。
+    /// If the parent is a drive root (which has no name), it falls back to the path notation and is
+    /// not made an empty string. An empty subtitle looks like "there is no location" and only takes
+    /// up row height.
     #[test]
     fn recent_card_location_falls_back_to_the_path() {
         let cards = build_recent_cards(&[file("a.txt", "C:\\a.txt")]);
         let HomeCardKind::File { location } = &cards[0].kind else {
-            panic!("最近のファイルは File カード");
+            panic!("a recent file should be a File card");
         };
-        assert!(!location.is_empty(), "所在が空になっている");
+        assert!(!location.is_empty(), "the location has become empty");
     }
 }

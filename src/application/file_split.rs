@@ -1,21 +1,24 @@
-//! ファイルの分割と結合（#868）。
+//! Splitting and joining of files (#868).
 //!
-//! [`FileSystem::open_read`] と [`WritableFileSystem::open_write`] だけを相手にし、どの FS から
-//! 来たストリームかは問わない。圧縮（`CompressibleFileSystem`）のように FS の能力として
-//! 足さないのは、分割・結合が**形式を持たない純粋なバイト操作**だからで、この 2 つを備えた
-//! FS（ローカル・クラウド・接続型）なら実装を 1 本で共有できる。ジョブ側から見た形は
-//! `job_manager` のストリーミングコピー（`cross_fs_copy_items`）と同じ。
+//! It deals only with [`FileSystem::open_read`] and [`WritableFileSystem::open_write`], and does
+//! not care which FS the stream came from. The reason it is not added as a capability of the FS
+//! like compression (`CompressibleFileSystem`) is that splitting and joining are **pure byte
+//! operations that have no format**, and any FS that has these two (local, cloud, connection type)
+//! can share one implementation. The shape seen from the job side is the same as the streaming copy
+//! of `job_manager` (`cross_fs_copy_items`).
 //!
-//! ## 規約（[`split_size`] が単一ソース）
+//! ## Convention ([`split_size`] is the single source)
 //!
-//! パート名は**元の実名 + `.001`**（`report.pdf` → `report.pdf.001`）。拡張子を落とさない
-//! ので、結合は `.NNN` を剥がすだけで元の名前が無損失で戻る。
+//! A part name is **the original real name + `.001`** (`report.pdf` → `report.pdf.001`). The
+//! extension is not dropped, so joining restores the original name losslessly just by stripping
+//! `.NNN`.
 //!
-//! ## 途中で失敗したら何も残さない
+//! ## If it fails midway, nothing is left
 //!
-//! 分割・結合とも、**エラーやキャンセルで抜けるときは自分が作ったものを消す**。半端に残った
-//! `.001` は「揃っていない連番」として結合側の入力になり得るし、途中までの結合結果は中身が
-//! 欠けたファイルそのもの。元ファイルには触れないので、消しても失うものは無い。
+//! Both splitting and joining **delete what they made when they leave by an error or
+//! cancellation**. A half-finished `.001` can become the input of the joining side as "a sequence
+//! that is not complete", and a joined result that stopped midway is itself a file with missing
+//! content. The original file is not touched, so nothing is lost by deleting.
 //!
 //! [`FileSystem::open_read`]: crate::domain::file_system::FileSystem::open_read
 //! [`WritableFileSystem::open_write`]: crate::domain::file_system::WritableFileSystem::open_write
@@ -33,47 +36,53 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// 1 回の `read` / `write` で運ぶバイト数。
+/// The number of bytes carried by one `read` / `write`.
 ///
-/// ストリーミングコピー（8 KiB）より大きく取るのは、分割・結合が 1 ファイルを端から端まで
-/// 流すだけで、チャンクごとに増える判断（競合確認・項目の切り替え）が無いため。64 KiB は
-/// ハッシュ計算（`file_hash`）と揃えてあり、キャンセルの応答性と読み書き効率の折り合い。
+/// It is taken larger than the streaming copy (8 KiB) because splitting and joining just stream one
+/// file from end to end, and there are no per-chunk decisions that would increase (conflict
+/// confirmation, switching of items). 64 KiB is aligned with the hash computation (`file_hash`), a
+/// compromise between the responsiveness of cancellation and the read/write efficiency.
 const CHUNK_SIZE: usize = 64 * 1024;
 
-/// 進捗コールバックの型（`FileSystem` の各操作と同じ形）。
+/// The type of the progress callback (the same form as each operation of `FileSystem`).
 type ProgressFn<'a> = Option<&'a (dyn Fn(ProgressInfo) + Send + Sync)>;
 
-/// 列挙した 1 項目のうち、分割・結合が使うぶんだけ。
+/// Only the part that splitting and joining use of one enumerated item.
 pub(crate) struct DirEntry {
-    /// 列挙の表示名。同名キーが複数あるとき、完全一致を選ぶのに使う。
+    /// The display name of the enumeration. Used to choose the exact match when there are multiple
+    /// same-name keys.
     pub(crate) name: String,
     pub(crate) path: PathBuf,
     pub(crate) size: u64,
     pub(crate) is_file: bool,
-    /// リンク（シンボリックリンク・ジャンクション・その他の opaque な reparse point）か。
-    /// 分割・結合は見ない。チェックサムの検証が、基準のフォルダーの外へ辿らないために使う（#2634）。
+    /// Whether it is a link (a symbolic link, a junction, or another opaque reparse point).
+    /// Splitting and joining do not look at it. The checksum verification uses it so as not to
+    /// trace outside the reference folder (#2634).
     ///
-    /// 属性ビットとドメインの種別を両方見る。SFTP / FTP はリンクを `FileType::Symlink` +
-    /// `attributes = 0` で返すので、属性だけでは素通りする（重複検索の走査と同じ規則）。
-    /// 名前代理（ジャンクション・シンボリックリンク）に限らず、中身を透過的に読めない reparse
-    /// （HSM・DFS・AppExecLink 等）も含む——他の走査が「辿らない」とする範囲と同じ。
-    /// 中身を透過的に読める tag（重複除去など）は実体なのでリンクとしない（#2402）。
+    /// It looks at both the attribute bits and the domain kind. SFTP / FTP return a link as
+    /// `FileType::Symlink` + `attributes = 0`, so the attributes alone would let it pass (the same
+    /// rule as the scan of duplicate search). Not limited to name surrogates (junctions, symbolic
+    /// links), it also includes reparse points whose content cannot be read transparently (HSM,
+    /// DFS, AppExecLink, etc.) — the same range that other scans treat as "do not trace". A tag
+    /// whose content can be read transparently (deduplication etc.) is a real entity, so it is not
+    /// treated as a link (#2402).
     pub(crate) is_link: bool,
 }
 
-/// キャンセル済みなら `true`。トークンが無いときは常に `false`。
+/// `true` if canceled. Always `false` when there is no token.
 fn is_cancelled(token: Option<&AtomicBool>) -> bool {
     token.is_some_and(|t| t.load(Ordering::Relaxed))
 }
 
-/// 作ってしまったファイルを消す（後始末専用の best-effort）。
+/// Deletes files that were already made (best-effort, for cleanup only).
 ///
-/// 恒久削除を宣言している FS（ローカル等）ではごみ箱を経由しない。**自分が今作った半端な
-/// 中間物**を片付けるだけなので、ユーザーのごみ箱に置いても復元する意味が無く、むしろ
-/// 「消した覚えのないもの」が溜まる。宣言していない FS では通常削除へ落ちる。
+/// For an FS that declares permanent deletion (local, etc.), it does not go through the recycle
+/// bin. It only clears **a half-finished intermediate that was just made**, so putting it in the
+/// user's recycle bin has no point of restoring it, and rather things "the user does not remember
+/// deleting" would pile up. For an FS that does not declare it, it falls to normal deletion.
 ///
-/// ここでの失敗は握り潰す。呼び出し側は既に別のエラー（またはキャンセル）を返す途中で、
-/// 後始末の失敗でそれを差し替えると原因が消える。
+/// A failure here is swallowed. The caller is already on its way to returning another error (or a
+/// cancellation), and replacing it with a cleanup failure would erase the cause.
 pub(crate) fn cleanup(w_fs: &dyn WritableFileSystem, paths: &[PathBuf]) {
     if paths.is_empty() {
         return;
@@ -84,27 +93,36 @@ pub(crate) fn cleanup(w_fs: &dyn WritableFileSystem, paths: &[PathBuf]) {
         w_fs.delete_items(paths, None, None, None, None).map(|_| ())
     };
     if let Err(e) = result {
-        log::warn!("作りかけの出力の後始末に失敗（{} 件）: {e}", paths.len());
+        log::warn!(
+            "Failed to clean up the half-made output ({} items): {e}",
+            paths.len()
+        );
     }
 }
 
-/// `dir` 直下の項目を「名前キー → [`DirEntry`]」で引ける表にする。
+/// Turns the items directly under `dir` into a table that can be looked up as "name key →
+/// [`DirEntry`]".
 ///
-/// 合成パスの [`exists`](FileSystem::exists) で済ませないのは、フラット id の FS
-/// （`gdrive://{id}` / `box://{id}`）では `{dir}/{name}` が有効な id にならず**常に存在しない**
-/// と答えるため（#774 と同型）。1 回の列挙なら階層パスの FS でも往復が増えない。
+/// The reason it does not settle with [`exists`](FileSystem::exists) on a composed path is that on
+/// a flat-id FS (`gdrive://{id}` / `box://{id}`), `{dir}/{name}` does not become a valid id and
+/// **always answers that it does not exist** (the same kind as #774). With one enumeration, round
+/// trips do not increase even on an FS with hierarchical paths.
 ///
-/// キーは FS の名前規則（[`NameEquivalence`]）で畳む。Windows ローカルで `A.TXT.001` と
-/// `a.txt.001` を別物と見ると、既存パートの検出をすり抜けて上書きしてしまう。
+/// The key is folded by the name rule of the FS ([`NameEquivalence`]). If `A.TXT.001` and
+/// `a.txt.001` were seen as different on Windows local, it would slip past the detection of
+/// existing parts and overwrite.
 ///
-/// フォルダーも載せる。名前の衝突判定はファイルに限らないし、逆に**結合の入力はファイルだけ**
-/// に絞る必要がある（`report.pdf.002` という名前のフォルダーをパートと見なすと、サイズ 0 の
-/// 項目として黙って飛ばされ、中身の欠けたファイルができる）。
+/// Folders are also included. The conflict decision of names is not limited to files, and
+/// conversely **the input of joining must be narrowed to files only** (if a folder named
+/// `report.pdf.002` were regarded as a part, it would be silently skipped as an item of size 0, and
+/// a file with missing content would be made).
 ///
-/// **同名の項目は畳まずに全部持つ。** Google Drive は同じフォルダーに**完全に同じ名前**の
-/// 項目を複数置ける（#466 / #774）。1 件へ潰すと、`report.pdf.001` が 2 つあるときに列挙順で
-/// どちらか一方だけが読まれ、別々の分割のパートが混ざった「成功したように見える壊れた出力」が
-/// できる（#868 レビュー P1）。曖昧なまま進めないよう、件数は呼び出し側で見る。
+/// **Items with the same name are all kept without folding.** Google Drive can put multiple items
+/// with **exactly the same name** in the same folder (#466 / #774). If squashed into one, when
+/// there are two `report.pdf.001`, only one of them would be read depending on the enumeration
+/// order, and a "broken output that looks like it succeeded" with parts of different splits mixed
+/// would be made (#868 review P1). The count is checked by the caller so as not to proceed while
+/// ambiguous.
 ///
 /// [`NameEquivalence`]: crate::domain::file_system::NameEquivalence
 pub(crate) fn index_directory(
@@ -126,21 +144,22 @@ pub(crate) fn index_directory(
                 name: item.name,
                 path: item.path,
                 size: item.size,
-                // 「ファイルである」ではなく「ディレクトリでない」で判定する。書庫
-                // （[`FileType::Archive`]）や symlink も中身を読める実体で、`File` だけに
-                // 絞ると `report.zip.001` のようなパートを取りこぼす。
+                // Decide by "not a directory", not by "is a file". An archive
+                // ([`FileType::Archive`]) or a symlink is also an entity whose content can be read,
+                // and narrowing to `File` only would miss a part like `report.zip.001`.
                 is_file: !item.file_type.is_dir(),
             });
     }
     Ok(index)
 }
 
-/// 書き込み先のハンドルを用意する。
+/// Prepares the handle of the write destination.
 ///
-/// id ベースの FS（Google Drive）は書き込み前に実体を作らないと id が得られないため、
-/// [`create_file`](WritableFileSystem::create_file) の戻り値を使う。階層パスの FS は
-/// [`join_child`] で組んだパスをそのまま渡す（`dest_dir.join(name)` は Windows で `\` を挿し、
-/// URL / サーバー絶対パス / id チェーンに対して規約を破る。#1086 と同型）。
+/// An id-based FS (Google Drive) cannot get an id unless the entity is created before writing, so
+/// it uses the return value of [`create_file`](WritableFileSystem::create_file). An FS with
+/// hierarchical paths passes the path built by [`join_child`] as it is (`dest_dir.join(name)`
+/// inserts `\` on Windows and breaks the convention for a URL / a server absolute path / an id
+/// chain. The same kind as #1086).
 fn prepare_target(
     w_fs: &dyn WritableFileSystem,
     dest_dir: &Path,
@@ -153,26 +172,31 @@ fn prepare_target(
     }
 }
 
-/// この FS の書き込み能力。持たない FS（アーカイブ内など）はここで弾く。
+/// The write capability of this FS. An FS that does not have it (inside an archive, etc.) is
+/// rejected here.
 pub(crate) fn writable(fs: &dyn FileSystem) -> Result<&dyn WritableFileSystem, AppError> {
     fs.as_writable().ok_or(AppError::Unsupported)
 }
 
-/// `src` を `part_size` バイトずつに分けて `dest_dir` へ書き出す。
+/// Splits `src` into pieces of `part_size` bytes and writes them out to `dest_dir`.
 ///
-/// `base_name` は出力パートの基底名で、`base_name.001`, `base_name.002`, … が作られる。
-/// `total_bytes` は進捗の分母（元ファイルのサイズ）で、実際の書き出しは**ストリームの終端まで**
-/// 行う。分母が実サイズとずれていても中身が欠けることはない。`size_display` はユーザーが
-/// 指定したサイズの綴りで、パート数が多すぎるときのエラー文へそのまま差し込む。
+/// `base_name` is the base name of the output parts, and `base_name.001`, `base_name.002`, … are
+/// made. `total_bytes` is the denominator of the progress (the size of the original file), and the
+/// actual writing is done **to the end of the stream**. Even if the denominator differs from the
+/// real size, no content is lost. `size_display` is the spelling of the size that the user
+/// specified, and is inserted as is into the error text when there are too many parts.
 ///
-/// 出所の読み取りを閉じないと書けない FS（WPD。#2800）では出所を先に一時ファイルへ読み切り、
-/// パート数と名前の確認は**読み切った実長**でやり直す（一覧の大きさは古い・0 でありうる）。
-/// そのときの進捗の分母は「長さ×2」（読み切り中は `total_bytes`×2、書き込み中は実長×2）。
+/// For an FS that cannot write unless the read of the source is closed (WPD. #2800), the source is
+/// first read through into a temporary file, and the confirmation of the number of parts and names
+/// is redone with **the real length after reading through** (the size of the list may be old or 0).
+/// The progress denominator then is "length × 2" (`total_bytes` × 2 while reading through, real
+/// length × 2 while writing).
 ///
-/// 戻り値は作成したパートのパス（連番順）。
+/// The return value is the paths of the parts made (in sequence order).
 ///
-/// 既存のパートがあれば **1 バイトも書かずに** [`AppError::AlreadyExists`] を返す。上書きすると
-/// 「前回の分割の残骸と今回のパートが混ざった連番」ができ、結合すると壊れたファイルになる。
+/// If there are existing parts, it returns [`AppError::AlreadyExists`] **without writing a single
+/// byte**. Overwriting would make "a sequence in which the leftovers of the previous split and this
+/// time's parts are mixed", and joining it would give a broken file.
 #[allow(clippy::too_many_arguments)]
 pub fn split_file(
     fs: &dyn FileSystem,
@@ -186,10 +210,11 @@ pub fn split_file(
     cancel: Option<&AtomicBool>,
 ) -> Result<Vec<PathBuf>, AppError> {
     let w_fs = writable(fs)?;
-    // 出力名は**カレント直下の 1 セグメント**でなければならない。`join_child` は渡された綴りを
-    // そのまま連結するだけなので、`..\important` や `C:\Windows\x` を通すとカレント外を指し、
-    // 下の「同じフォルダーに同名が無いか」では検出できないまま既存ファイルを切り詰める
-    // （#868 レビュー P1）。
+    // The output name must be **one segment directly under the current**. `join_child` only
+    // concatenates the spelling it is given as is, so if `..\important` or `C:\Windows\x` were let
+    // through it would point outside the current, and an existing file would be truncated without
+    // being detected by the check below, "is there no same name in the same folder" (#868 review
+    // P1).
     if !is_plain_child_name(base_name) {
         return Err(AppError::InvalidFileName(base_name.to_string()));
     }
@@ -197,7 +222,8 @@ pub fn split_file(
         return Err(AppError::SplitTooManyParts(size_display.to_string()));
     }
 
-    // 空ファイルでも 1 個は作る（`.001` が 0 バイト）。結合すれば元どおり空で戻る。
+    // Even an empty file makes one (`.001` is 0 bytes). Joining it returns an empty file as the
+    // original.
     let expected_parts = total_bytes.div_ceil(part_size).max(1);
     if expected_parts > MAX_PARTS {
         return Err(AppError::SplitTooManyParts(size_display.to_string()));
@@ -207,8 +233,9 @@ pub fn split_file(
     let existing = index_directory(fs, dest_dir)?;
     let taken = |name: &str| existing.contains_key(&equivalence.name_key(name));
 
-    // 書き始める前に、これから作る名前が空いていることを**まとめて**確かめる。1 個ずつ
-    // 確かめながら進めると、途中で衝突に気づいたときには既にパートが出来ている。
+    // Before starting to write, confirm **all at once** that the names to be made are free. If
+    // confirmed one by one while proceeding, by the time a collision is noticed midway the parts
+    // have already been made.
     for index in 1..=expected_parts {
         let name = part_name(base_name, index);
         if taken(&name) {
@@ -216,9 +243,10 @@ pub fn split_file(
         }
     }
 
-    // **出所の読み取りを閉じないと書き込めない FS**（WPD。#2800）は、パートを 1 個も作る前に
-    // 出所を一時ファイルへ読み切って読み取りを閉じる。分割は常に同じ FS の中で読み書きするので、
-    // 宛先がどこかを問う必要は無い（#2796 の転送は同一インスタンスかも見る）。
+    // An **FS that cannot write unless the read of the source is closed** (WPD. #2800) reads the
+    // source through into a temporary file and closes the read before making any part. Splitting
+    // always reads and writes within the same FS, so there is no need to ask where the destination
+    // is (the transfer of #2796 also checks whether it is the same instance).
     let mut created: Vec<PathBuf> = Vec::new();
     let result = if w_fs.needs_source_closed_before_write() {
         let (mut file, len) = spool_split_source(
@@ -230,8 +258,9 @@ pub fn split_file(
             progress,
             cancel,
         )?;
-        // 一覧の大きさは古い・0（`WPD_OBJECT_SIZE` を返さない端末）でありうる。実長で
-        // パート数を数え直し、増えたぶんの名前もまとめて確かめる（書き始める前に。上と同じ理由）。
+        // The size of the list may be old or 0 (a device that does not return `WPD_OBJECT_SIZE`).
+        // Count the number of parts again with the real length, and confirm the names of the
+        // increased parts at once as well (before starting to write, for the same reason as above).
         let expected_parts = len.div_ceil(part_size).max(1);
         if expected_parts > MAX_PARTS {
             return Err(AppError::SplitTooManyParts(size_display.to_string()));
@@ -261,7 +290,8 @@ pub fn split_file(
             &mut created,
         )
     } else {
-        // reader はこのブロックで落とす。後始末（`cleanup`）は読み取りを閉じてから走らせる。
+        // The reader is dropped in this block. The cleanup (`cleanup`) is run after the read is
+        // closed.
         let mut reader = fs.open_read(src)?;
         split_stream(
             &mut *reader,
@@ -292,14 +322,17 @@ pub fn split_file(
     }
 }
 
-/// 分割の出所を一時ファイルへ読み切り、先頭へ巻き戻した `(ファイル, 実長)` を返す（#2800）。
+/// Reads the source of a split through into a temporary file and returns `(file, real length)`
+/// rewound to the start (#2800).
 ///
-/// 進捗は 1 本のバーで単調にする（#2796 の転送と同じ形）: 分母を「長さ×2」とし、読み切りが
-/// 前半、パートの書き込みが後半（[`SplitBytes::progress_offset`]）。読み切る前は実長が
-/// 分からないので一覧の大きさ（`total_bytes`）の 2 倍で出す。一覧が 0 と答える端末では読み切りの
-/// 間バーが動かず、書き込みに入ると半分へ進む。総件数（パート数）も一覧からの見積もりから
-/// 実長で数え直した値へ替わる——読む前に実長を知る手段が無いので受け入れる（同じ端末の中の
-/// 転送 #2796 と同じ）。
+/// The progress is made monotonic in one bar (the same form as the transfer of #2796): the
+/// denominator is "length × 2", the reading through is the first half, and the writing of the parts
+/// is the second half ([`SplitBytes::progress_offset`]). Before reading through, the real length is
+/// unknown, so it is shown with twice the size of the list (`total_bytes`). On a device where the
+/// list answers 0, the bar does not move during the reading through and advances to the half when
+/// the writing begins. The total count (the number of parts) also changes from the estimate from
+/// the list to the value recounted with the real length — accepted because there is no means of
+/// knowing the real length before reading (the same as the transfer #2796 within the same device).
 fn spool_split_source(
     fs: &dyn FileSystem,
     src: &Path,
@@ -324,20 +357,22 @@ fn spool_split_source(
     })
 }
 
-/// [`split_stream`] のバイト勘定。
+/// The byte accounting of [`split_stream`].
 struct SplitBytes {
-    /// 進捗の分母。
+    /// The progress denominator.
     progress_total: u64,
-    /// 書き込んだバイト数へ足して進捗に出す量（読み切ったぶん）。
+    /// The amount added to the number of written bytes and shown in the progress (the part read
+    /// through).
     progress_offset: u64,
-    /// 出所の実長が分かっているなら（読み切った）その値。各パートの `open_write` へ**実際に
-    /// 書く長さ**を申告するのに使う。WPD は申告より短く書くと確定しない（最後の端数のパート）。
-    /// 分からないなら `part_size` を申告する。
+    /// If the real length of the source is known (read through), that value. Used to declare to
+    /// `open_write` of each part **the length actually written**. WPD does not finalize if it
+    /// writes less than declared (the part of the last fraction). If unknown, `part_size` is
+    /// declared.
     exact_len: Option<u64>,
 }
 
-/// [`split_file`] の本体（読み書きのループ）。作成したパートは `created` へ積み、失敗しても
-/// 呼び出し側が後始末できるようにする。
+/// The body of [`split_file`] (the read/write loop). The parts made are piled into `created` so
+/// that the caller can clean up even on failure.
 #[allow(clippy::too_many_arguments)]
 fn split_stream(
     reader: &mut dyn Read,
@@ -367,8 +402,9 @@ fn split_stream(
     };
 
     let mut buffer = vec![0u8; CHUNK_SIZE];
-    // `buffer[carry..filled]` が「読み終えたがまだ書いていない」ぶん。パートの境界は読み出し
-    // 単位と揃わないので、あふれたぶんを次のパートの先頭へ持ち越す。
+    // `buffer[carry..filled]` is the part "already read but not yet written". The part boundary
+    // does not align with the read unit, so the overflow is carried over to the head of the next
+    // part.
     let mut carry = 0usize;
     let mut filled = 0usize;
     let mut eof = false;
@@ -376,8 +412,9 @@ fn split_stream(
     let mut index: u64 = 0;
 
     loop {
-        // 次のパートを開くには最低 1 バイト要る。ただし空ファイルだけは例外で、0 バイトの
-        // `.001` を 1 個作る（作らないと結合で戻せる対象が無くなる）。
+        // At least 1 byte is needed to open the next part. The exception is only an empty file,
+        // which makes one 0-byte `.001` (if it were not made, there would be nothing to restore by
+        // joining).
         if carry == filled && !eof {
             if is_cancelled(cancel) {
                 return Err(AppError::OperationCancelled);
@@ -391,22 +428,26 @@ fn split_stream(
         }
 
         index += 1;
-        // 上限は見積もり（`expected_parts`）だけでなく**実際に作った数**でも見る。分母は一覧が
-        // 持つサイズなので、列挙してから分割するまでにファイルが育っていれば見積もりを超えて
-        // 作り続けてしまう。ここが無いと、その状況で上限が素通りする。
+        // The limit is checked not only by the estimate (`expected_parts`) but also by **the number
+        // actually made**. The denominator is the size the list has, so if the file grew between
+        // the enumeration and the split, it would keep making beyond the estimate. Without this,
+        // the limit would pass through in that situation.
         if index > MAX_PARTS {
             return Err(AppError::SplitTooManyParts(size_display.to_string()));
         }
         let name = part_name(base_name, index);
-        // 実サイズが `total_bytes` を超えると事前検査の範囲外の名前が出る。書く直前に確かめる。
+        // If the real size exceeds `total_bytes`, names outside the range of the pre-check appear.
+        // Confirm them just before writing.
         if taken(&name) {
             return Err(AppError::AlreadyExists(name));
         }
         let target = prepare_target(w_fs, dest_dir, &name)?;
-        // 後始末の対象に積むのは**自分が実体を作った名前だけ**: 先に作る FS なら作った時点、
-        // それ以外は `open_write` が通った時点。`open_write` が拒まれた名前まで積むと、列挙の後に
-        // 別の誰かが置いた同名を `cleanup` が消す（#2800 セルフレビュー）。`open_write` が通った
-        // 後に同名が既にあった場合（列挙との間の競争）までは守らない——書き込みそのものが上書きする。
+        // What is piled into the cleanup targets is **only the names for which it made the entity
+        // itself**: at the time of creation for an FS that creates first, otherwise at the time
+        // `open_write` passed. If even names for which `open_write` was refused were piled,
+        // `cleanup` would delete a same name that someone else placed after the enumeration (#2800
+        // self-review). A race where a same name already existed after `open_write` passed (a race
+        // with the enumeration) is not guarded — the writing itself overwrites.
         if w_fs.requires_create_before_write() {
             created.push(target.clone());
         }
@@ -445,8 +486,9 @@ fn split_stream(
             written_total += take as u64;
             report(created.len() - 1, written_total, &name);
         }
-        // クラウド FS では `flush` の完了がアップロードの完了。ここを待たずに次のパートへ
-        // 進むと、進捗の「n 個目まで完了」が実際より先行する。
+        // On a cloud FS, the completion of `flush` is the completion of the upload. If it proceeds
+        // to the next part without waiting here, the progress "completed up to the n-th" runs ahead
+        // of reality.
         writer.flush().map_err(AppError::from_io)?;
         report(created.len(), written_total, &name);
 
@@ -458,16 +500,20 @@ fn split_stream(
     Ok(())
 }
 
-/// `selected_part` と同じ基底名を持つ連番を 1 本のファイルへ結合して `dest_dir` へ書き出す。
+/// Joins the sequence that has the same base name as `selected_part` into one file and writes it
+/// out to `dest_dir`.
 ///
-/// `selected_part` は選択されたパートの実名（`report.pdf.002` のような途中のパートでもよい。
-/// 結合は常に `.001` から行う）。`out_name` は出力ファイル名で、通常は `.NNN` を剥がした元の名前。
+/// `selected_part` is the real name of the selected part (a middle part like `report.pdf.002` is
+/// fine. Joining always goes from `.001`). `out_name` is the output file name, normally the
+/// original name with `.NNN` stripped.
 ///
-/// パスは**すべて `dest_dir` の列挙から取る**。選択項目のパスを持ち回らないのは、列挙が返す
-/// パスがどの FS でも実体を指す（フラット id のクラウドでは実 id）ため、そちらが常に正しいから。
+/// Paths are **all taken from the enumeration of `dest_dir`**. The path of the selected item is not
+/// carried around because the path the enumeration returns points at the entity on any FS (the real
+/// id on a flat-id cloud), so that one is always correct.
 ///
-/// `.001` から最大番号まで**揃っていなければ 1 バイトも書かない**（[`AppError::SplitPartsMissing`]）。
-/// 欠けたところで打ち切ると、エラーも出さずに中身が途中までのファイルができる。
+/// **If they are not complete from `.001` to the maximum number, not a single byte is written**
+/// ([`AppError::SplitPartsMissing`]). If it were cut off at the missing place, a file whose content
+/// stops midway would be made without even an error.
 pub fn join_files(
     fs: &dyn FileSystem,
     selected_part: &str,
@@ -479,7 +525,8 @@ pub fn join_files(
     let w_fs = writable(fs)?;
     let (base, _) = parse_part_name(selected_part)
         .ok_or_else(|| AppError::InvalidFileName(selected_part.to_string()))?;
-    // 出力名はカレント直下の 1 セグメントに限る（分割側と同じ理由。#868 レビュー P1）。
+    // The output name is limited to one segment directly under the current (the same reason as the
+    // split side. #868 review P1).
     if !is_plain_child_name(out_name) {
         return Err(AppError::InvalidFileName(out_name.to_string()));
     }
@@ -488,12 +535,14 @@ pub fn join_files(
     let entries = index_directory(fs, dest_dir)?;
     let base_key = equivalence.name_key(base);
 
-    // 同じ基底名を持つパートの**最大番号**を求める。「見つからなくなるまで」で止めると、
-    // 途中が欠けた連番を「そこまでが全部」と誤認して静かに切り詰めたファイルを作る。
+    // Find the **maximum number** of the parts that have the same base name. If it stops at "until
+    // it is no longer found", a sequence with a missing middle is mistaken for "that is all there
+    // is", and a file quietly truncated is made.
     //
-    // ここではファイルかどうかを見ない。番号を数える側で弾くと、パートと同じ名前の
-    // フォルダーがあったときにその番号ごと存在しないことになり、結局「そこまでが全部」と
-    // 誤認して切り詰める。読めない実体は下の突き合わせで欠番として扱う。
+    // Here it is not checked whether it is a file. If it were rejected on the side that counts
+    // numbers, when there is a folder with the same name as a part that number would not exist at
+    // all, and in the end it would be mistaken for "that is all there is" and truncated. An entity
+    // that cannot be read is treated as a missing number in the matching below.
     let max_index = entries
         .keys()
         .filter_map(|key| parse_part_name(key))
@@ -502,16 +551,18 @@ pub fn join_files(
         .max()
         .unwrap_or(1);
 
-    // 走査範囲は列挙した名前から決まる。番号の上限は `parse_part_name` が持つので
-    // （[`MAX_PARTS`]）、ここで巨大な範囲を回すことはない。事前確保はしない——分量を
-    // 外から来た値から決める必要が無い（#868 レビュー P2）。
+    // The scan range is decided from the enumerated names. The upper limit of the numbers is held
+    // by `parse_part_name` ([`MAX_PARTS`]), so a huge range is never iterated here. No
+    // pre-allocation — there is no need to decide the amount from a value that came from outside
+    // (#868 review P2).
     let mut parts: Vec<(PathBuf, u64)> = Vec::new();
     for index in 1..=max_index {
         let name = part_name(base, index);
         match entries.get(&equivalence.name_key(&name)) {
-            // 同名が複数あるときは**どれを読むか決められない**（Google Drive は同名を共存
-            // させられる）。列挙順で片方を選ぶと、別々の分割のパートが混ざった壊れた出力が
-            // 「成功」として出来上がる（#868 レビュー P1）。
+            // When there are multiple with the same name, **it cannot be decided which to read**
+            // (Google Drive allows the same name to coexist). If one is chosen by the enumeration
+            // order, a broken output with parts of different splits mixed is completed as a
+            // "success" (#868 review P1).
             Some(found) if found.len() > 1 => {
                 return Err(AppError::SplitPartsAmbiguous(name));
             }
@@ -530,11 +581,12 @@ pub fn join_files(
     let total_bytes: u64 = parts.iter().map(|(_, size)| *size).sum();
     let target = prepare_target(w_fs, dest_dir, out_name)?;
 
-    // 失敗したときに出力を消すのは**自分が実体を作ったときだけ**（先に作る FS か、`open_write` が
-    // 通った後）。読み切る経路は全パートを読み終えるまで出力を開かないので、その間（端末の速さと
-    // 大きさしだいで数分）に別の誰かが同名を置き `open_write` が拒まれると、無条件の後始末は
-    // それを恒久削除する（#2800 セルフレビュー）。`open_write` が通った後の競争（既存を上書き
-    // してしまう）までは守らない。
+    // Deleting the output on failure is done **only when it made the entity itself** (an FS that
+    // creates first, or after `open_write` passed). The reading-through route does not open the
+    // output until it has read all the parts, so in the meantime (a few minutes depending on the
+    // speed and size of the device) someone else may place the same name and `open_write` may be
+    // refused, and an unconditional cleanup would permanently delete it (#2800 self-review). A race
+    // after `open_write` passed (overwriting an existing one) is not guarded.
     let mut touched = w_fs.requires_create_before_write();
     let result = join_stream(
         fs,
@@ -559,11 +611,11 @@ pub fn join_files(
     }
 }
 
-/// [`join_files`] の本体（読み書きのループ）。
+/// The body of [`join_files`] (the read/write loop).
 ///
-/// **出所の読み取りを閉じないと書き込めない FS**（WPD。#2800）では、出力の書き込みを開く前に
-/// 全パートを 1 本の一時ファイルへ順に読み切る（[`join_spooled`]）。それ以外はパートを読みながら
-/// 出力へ流す。
+/// For an **FS that cannot write unless the read of the source is closed** (WPD. #2800), before
+/// opening the write of the output, all the parts are read through in order into one temporary file
+/// ([`join_spooled`]). Otherwise the parts are streamed to the output while being read.
 #[allow(clippy::too_many_arguments)]
 fn join_stream(
     fs: &dyn FileSystem,
@@ -628,22 +680,27 @@ fn join_stream(
         }
     }
 
-    // クラウド FS ではここでアップロードが完了する。完了の進捗はその後に送る。
+    // On a cloud FS the upload completes here. The progress of completion is sent after that.
     writer.flush().map_err(AppError::from_io)?;
     report(parts.len(), written, total_bytes);
     Ok(())
 }
 
-/// 全パートを一時ファイルへ読み切ってから出力を書く結合（#2800）。
+/// A join that reads all the parts through into a temporary file and then writes the output
+/// (#2800).
 ///
-/// パートは 1 個ずつ開いて読み切り、閉じてから次を開く（端末への要求は 1 本ずつ）。一時ファイルは
-/// パートごとに分けず 1 本へ足す——パートは最大 [`MAX_PARTS`] 個ありうる。出力へ申告する大きさは
-/// 読み切った実長（一覧の大きさは古い・0 でありうる。WPD は申告と書いた長さが違うと確定しない）。
+/// The parts are opened and read through one at a time, and the next is opened after closing
+/// (requests to the device go one at a time). The temporary file is not separated per part but
+/// appended into one — there can be up to [`MAX_PARTS`] parts. The size declared to the output is
+/// the real length read through (the size of the list may be old or 0. WPD does not finalize if the
+/// declared and the written lengths differ).
 ///
-/// 進捗は 1 本のバーで単調にする（#2796 の転送と同じ形）: 分母を「長さ×2」とし、読み切りが前半、
-/// 書き込みが後半。済んだパートの数は書き込みの側だけで数え（読み切り中は 0。分割の読み切りと
-/// 同じ）、書いたバイトがどのパートの終わりまで届いたかで出す。読み切りでも数えると、書き込みに
-/// 入ったところで件数が 0 へ戻る。
+/// The progress is made monotonic in one bar (the same form as the transfer of #2796): the
+/// denominator is "length × 2", the reading through is the first half, and the writing is the
+/// second half. The number of finished parts is counted on the writing side only (0 while reading
+/// through. The same as the reading through of a split), and is shown by to which part's end the
+/// written bytes have reached. If the reading through also counted, the count would go back to 0
+/// when the writing begins.
 #[allow(clippy::too_many_arguments)]
 fn join_spooled(
     fs: &dyn FileSystem,
@@ -657,7 +714,7 @@ fn join_spooled(
 ) -> Result<(), AppError> {
     let mut spool = tempfile::tempfile().map_err(AppError::Io)?;
     let spool_total = total_bytes.saturating_mul(2);
-    // 各パートの終わりが一時ファイルのどこか（累計）。
+    // Where in the temporary file the end of each part is (cumulative).
     let mut part_ends: Vec<u64> = Vec::new();
     let mut read: u64 = 0;
     for (path, _) in parts {
@@ -726,7 +783,7 @@ mod tests {
         )
     }
 
-    /// 内容を仕込んだ 1 ファイルだけがあるフォルダーの模擬 FS。
+    /// A mock FS of a folder with only one file whose content is prepared.
     fn mock_with_source(dir: &str, name: &str, data: &[u8]) -> MockFileSystem {
         let fs = MockFileSystem::new(vec![dir]);
         fs.set_read_data(PathBuf::from(format!("{dir}/{name}")), data.to_vec());
@@ -753,7 +810,7 @@ mod tests {
             None,
             None,
         )
-        .expect("分割できる");
+        .expect("Splitting works");
 
         assert_eq!(
             parts,
@@ -762,18 +819,18 @@ mod tests {
                 PathBuf::from("C:/work/report.pdf.002"),
                 PathBuf::from("C:/work/report.pdf.003"),
             ],
-            "拡張子を落とさず `.NNN` を足した連番になる"
+            "A sequence made by adding `.NNN` without dropping the extension"
         );
-        // 連結すると元のバイト列に戻り、最後のパートだけが端数。
+        // Concatenating gives back the original bytes, and only the last part is the fraction.
         let written: Vec<u8> = parts
             .iter()
-            .flat_map(|p| fs.get_write_data(p).expect("パートが書かれている"))
+            .flat_map(|p| fs.get_write_data(p).expect("The parts have been written"))
             .collect();
         assert_eq!(written, data);
         assert_eq!(fs.get_write_data(&parts[2]).unwrap().len(), 500);
     }
 
-    /// ちょうど割り切れるときに、0 バイトの余分なパートを作らない。
+    /// When it divides exactly, no extra 0-byte part is made.
     #[test]
     fn split_does_not_append_an_empty_part_when_the_size_divides_evenly() {
         let data = vec![7u8; 2048];
@@ -790,12 +847,13 @@ mod tests {
             None,
             None,
         )
-        .expect("分割できる");
+        .expect("Splitting works");
 
         assert_eq!(parts.len(), 2);
     }
 
-    /// 空ファイルは 0 バイトのパートを 1 個。作らないと結合で戻せる対象が無くなる。
+    /// An empty file makes one 0-byte part. If it were not made, there would be nothing to restore
+    /// by joining.
     #[test]
     fn split_of_an_empty_file_still_produces_one_part() {
         let fs = mock_with_source("C:/work", "empty.bin", &[]);
@@ -811,14 +869,15 @@ mod tests {
             None,
             None,
         )
-        .expect("分割できる");
+        .expect("Splitting works");
 
         assert_eq!(parts, vec![PathBuf::from("C:/work/empty.bin.001")]);
         assert_eq!(fs.get_write_data(&parts[0]).unwrap().len(), 0);
     }
 
-    /// 既存のパートがあるときは **1 バイトも書かない**。上書きすると前回の残骸と混ざった
-    /// 連番ができ、結合結果が静かに壊れる。
+    /// When there are existing parts, **not a single byte is written**. Overwriting would make a
+    /// sequence mixed with the leftovers of last time and the joined result would be quietly
+    /// broken.
     #[test]
     fn split_refuses_to_start_when_a_part_name_is_already_taken() {
         let data = vec![1u8; 3000];
@@ -828,7 +887,8 @@ mod tests {
             PathBuf::from("C:/work"),
             vec![
                 file_item("C:/work", "report.pdf", data.len() as u64),
-                // 大小違いでも同じ名前とみなす FS（Windows ローカル相当）。
+                // An FS that regards names differing only in case as the same name (equivalent to
+                // Windows local).
                 file_item("C:/work", "REPORT.PDF.002", 10),
             ],
         );
@@ -844,18 +904,19 @@ mod tests {
             None,
             None,
         )
-        .expect_err("既存パートがあるので拒否される");
+        .expect_err("Rejected because there are existing parts");
 
         assert!(matches!(err, AppError::AlreadyExists(ref name) if name == "report.pdf.002"));
         assert!(
             !fs.get_calls()
                 .iter()
                 .any(|c| matches!(c, CallLog::OpenWrite(..))),
-            "書き込みを一切始めていない"
+            "Writing has not started at all"
         );
     }
 
-    /// 単位の打ち間違い（`10 MB` のつもりの `10`）は、パート数の上限で弾く。
+    /// A unit typo (`10` where `10 MB` was meant) is rejected by the upper limit of the number of
+    /// parts.
     #[test]
     fn split_rejects_a_size_that_would_produce_too_many_parts() {
         let fs = mock_with_source("C:/work", "big.bin", &[]);
@@ -871,17 +932,19 @@ mod tests {
             None,
             None,
         )
-        .expect_err("パートが多すぎるので拒否される");
+        .expect_err("Rejected because there are too many parts");
 
         assert!(matches!(err, AppError::SplitTooManyParts(ref size) if size == "10"));
     }
 
-    /// 上限は**実際に作った数**でも効く。分母は一覧が持つサイズなので、列挙してから分割する
-    /// までにファイルが育っていると見積もりが小さいまま作り続けてしまう（見積もりだけを
-    /// 見ていると、この状況で上限が素通りする）。
+    /// The limit also works on **the number actually made**. The denominator is the size the list
+    /// has, so if the file grew between the enumeration and the split the estimate stays small and
+    /// it keeps making (if only the estimate were looked at, the limit would pass through in this
+    /// situation).
     #[test]
     fn split_stops_at_the_part_limit_even_when_the_listed_size_was_stale() {
-        // 一覧では 1 バイトだったが、実際は上限を超える数に割れるだけの中身がある。
+        // It was 1 byte in the list, but in reality it has enough content to split into a number
+        // exceeding the limit.
         let data = vec![1u8; (MAX_PARTS + 10) as usize];
         let fs = mock_with_source("C:/work", "growing.log", &data);
 
@@ -896,17 +959,17 @@ mod tests {
             None,
             None,
         )
-        .expect_err("実際に作った数が上限を超えたら止まる");
+        .expect_err("Stops when the number actually made exceeds the limit");
 
         assert!(matches!(err, AppError::SplitTooManyParts(ref size) if size == "1"));
     }
 
-    /// キャンセルすると、作りかけのパートを残さない（恒久削除で片付ける）。
+    /// When canceled, the half-made parts are not left (they are cleared by permanent deletion).
     #[test]
     fn cancelling_a_split_removes_the_parts_it_had_already_created() {
         let data = vec![3u8; 10_000];
         let fs = mock_with_source("C:/work", "movie.mkv", &data);
-        // 1 パート目を書き終えた時点でキャンセルする。
+        // Cancel at the point when the first part has been written.
         let cancel = AtomicBool::new(false);
         let flag = &cancel;
         let progress = move |info: ProgressInfo| {
@@ -926,7 +989,7 @@ mod tests {
             Some(&progress),
             Some(&cancel),
         )
-        .expect_err("キャンセルされる");
+        .expect_err("It is canceled");
 
         assert!(matches!(err, AppError::OperationCancelled));
         let deleted: Vec<Vec<PathBuf>> = fs
@@ -937,20 +1000,22 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(deleted.len(), 1, "後始末は 1 回だけ");
+        assert_eq!(deleted.len(), 1, "The cleanup is done only once");
         assert!(
             deleted[0].contains(&PathBuf::from("C:/work/movie.mkv.001")),
-            "作ったパートが片付けられている: {:?}",
+            "The parts that were made have been cleared: {:?}",
             deleted[0]
         );
     }
 
-    /// 進捗は単調に増え、最後はパート数・総バイトとも分母に届く（完了判定が成立する）。
+    /// The progress increases monotonically, and at the end both the number of parts and the total
+    /// bytes reach the denominator (the completion decision holds).
     #[test]
     fn split_progress_is_monotonic_and_reaches_the_totals() {
         let data = vec![9u8; 5000];
         let fs = mock_with_source("C:/work", "data.bin", &data);
-        /// 1 回の進捗通知から見たい 4 つの値 ＝ (処理済み件数, 処理済みバイト, 総件数, 総バイト)。
+        /// The 4 values wanted from one progress notification = (processed count, processed bytes,
+        /// total count, total bytes).
         type ProgressSample = (usize, u64, usize, u64);
         let log: Arc<Mutex<Vec<ProgressSample>>> = Arc::new(Mutex::new(Vec::new()));
         let sink = log.clone();
@@ -974,7 +1039,7 @@ mod tests {
             Some(&progress),
             None,
         )
-        .expect("分割できる");
+        .expect("Splitting works");
 
         let log = log.lock().unwrap();
         assert!(!log.is_empty());
@@ -984,7 +1049,7 @@ mod tests {
             assert_eq!(total_bytes, data.len() as u64);
             assert!(
                 (done, bytes) >= previous,
-                "進捗が戻っている: {previous:?} → {:?}",
+                "The progress went back: {previous:?} → {:?}",
                 (done, bytes)
             );
             previous = (done, bytes);
@@ -992,8 +1057,9 @@ mod tests {
         assert_eq!(previous, (parts.len(), data.len() as u64));
     }
 
-    /// 連番の途中が欠けていたら **1 バイトも書かない**。欠けたところで打ち切ると、エラーも
-    /// 出さずに中身が途中までのファイルができる。
+    /// If the middle of the sequence is missing, **not a single byte is written**. If it were cut
+    /// off at the missing place, a file whose content stops midway would be made without even an
+    /// error.
     #[test]
     fn join_refuses_a_sequence_with_a_hole_in_it() {
         let fs = MockFileSystem::new(vec!["C:/work"]);
@@ -1016,20 +1082,21 @@ mod tests {
             None,
             None,
         )
-        .expect_err("002 が無いので拒否される");
+        .expect_err("Rejected because 002 is missing");
 
         assert!(matches!(err, AppError::SplitPartsMissing(ref name) if name == "report.pdf.002"));
         assert!(
             !fs.get_calls()
                 .iter()
                 .any(|c| matches!(c, CallLog::OpenWrite(..))),
-            "書き込みを一切始めていない"
+            "Writing has not started at all"
         );
     }
 
-    /// パートと同じ名前のフォルダーは**欠番として扱う**（読めない実体を 0 バイトのパートと
-    /// して素通りさせない）。番号を数える段で除くと、その番号ごと存在しないことになり
-    /// 「そこまでが全部」と誤認して切り詰めたファイルができる。
+    /// A folder with the same name as a part is **treated as a missing number** (an unreadable
+    /// entity is not let through as a 0-byte part). If it were removed at the stage of counting
+    /// numbers, that number would not exist at all, and a file mistaken for "that is all there is"
+    /// and truncated would be made.
     #[test]
     fn join_does_not_treat_a_directory_as_a_part() {
         let fs = MockFileSystem::new(vec!["C:/work"]);
@@ -1049,13 +1116,13 @@ mod tests {
             None,
             None,
         )
-        .expect_err("002 はフォルダーなのでパートではない");
+        .expect_err("002 is a folder so it is not a part");
 
         assert!(matches!(err, AppError::SplitPartsMissing(ref name) if name == "report.pdf.002"));
     }
 
-    /// 途中のパート（`.002`）を選んでも結合は常に `.001` から始める。そこから先だけを繋いだ
-    /// 半端なファイルは作らない。
+    /// Even if a middle part (`.002`) is selected, joining always starts from `.001`. A
+    /// half-finished file that joined only from there on is not made.
     #[test]
     fn join_from_a_middle_part_still_starts_at_the_first_one() {
         let fs = mock_with_source("C:/work", "report.pdf.002", &[0u8; 4]);
@@ -1068,12 +1135,13 @@ mod tests {
             None,
             None,
         )
-        .expect_err("先頭が無いので結合しない");
+        .expect_err("It does not join because the first is missing");
 
         assert!(matches!(err, AppError::SplitPartsMissing(ref name) if name == "report.pdf.001"));
     }
 
-    /// 出力名が既に使われていたら書かない（結合結果で既存ファイルを潰さない）。
+    /// If the output name is already used, it does not write (the joined result does not crush an
+    /// existing file).
     #[test]
     fn join_refuses_to_overwrite_an_existing_output() {
         let fs = MockFileSystem::new(vec!["C:/work"]);
@@ -1094,14 +1162,14 @@ mod tests {
             None,
             None,
         )
-        .expect_err("既存の出力を潰さない");
+        .expect_err("It does not crush the existing output");
 
         assert!(matches!(err, AppError::AlreadyExists(ref name) if name == "report.pdf"));
     }
 
-    /// 出力名でカレント外を指せてはいけない（#868 レビュー P1）。`join_child` は綴りを
-    /// そのまま連結するだけなので、素通しすると同じフォルダーの衝突検査を回避したまま
-    /// 別の場所の既存ファイルを切り詰める。
+    /// The output name must not be able to point outside the current (#868 review P1). `join_child`
+    /// only concatenates the spelling as it is, so if let through, it would truncate an existing
+    /// file in another place while bypassing the collision check of the same folder.
     #[test]
     fn split_and_join_refuse_output_names_that_escape_the_directory() {
         for name in [
@@ -1122,7 +1190,7 @@ mod tests {
                 None,
                 None,
             )
-            .expect_err("カレント外を指す基底名は拒否される");
+            .expect_err("A base name pointing outside the current is rejected");
             assert!(
                 matches!(err, AppError::InvalidFileName(ref n) if n == name),
                 "{name}"
@@ -1131,7 +1199,7 @@ mod tests {
                 !fs.get_calls()
                     .iter()
                     .any(|c| matches!(c, CallLog::OpenWrite(..))),
-                "{name}: 書き込みを始めていない"
+                "{name}: Writing has not started"
             );
 
             let fs = mock_with_source("C:/work", "report.pdf.001", &[0u8; 8]);
@@ -1143,7 +1211,7 @@ mod tests {
                 None,
                 None,
             )
-            .expect_err("カレント外を指す出力名は拒否される");
+            .expect_err("An output name pointing outside the current is rejected");
             assert!(
                 matches!(err, AppError::InvalidFileName(ref n) if n == name),
                 "{name}"
@@ -1151,14 +1219,15 @@ mod tests {
         }
     }
 
-    /// 同名のパートが複数あるときは、どちらを読むか決められないので書き始めない
-    /// （#868 レビュー P1）。Google Drive は同じフォルダーに同名を共存させられる。
+    /// When there are multiple parts with the same name, it cannot be decided which to read, so
+    /// writing is not started (#868 review P1). Google Drive allows the same name to coexist in the
+    /// same folder.
     #[test]
     fn join_refuses_a_sequence_with_duplicate_part_names() {
         let fs = MockFileSystem::new(vec!["C:/work"]);
         fs.set_read_data(PathBuf::from("C:/work/a"), vec![1u8; 8]);
         fs.set_read_data(PathBuf::from("C:/work/b"), vec![2u8; 8]);
-        // 同じ名前 `report.pdf.001` を持つ別実体が 2 つ（フラット id の FS 相当）。
+        // Two separate entities with the same name `report.pdf.001` (equivalent to a flat-id FS).
         let mut dup_a = file_item("C:/work", "report.pdf.001", 8);
         dup_a.path = PathBuf::from("C:/work/a");
         let mut dup_b = file_item("C:/work", "report.pdf.001", 8);
@@ -1173,21 +1242,22 @@ mod tests {
             None,
             None,
         )
-        .expect_err("どちらのパートを読むべきか決められない");
+        .expect_err("It cannot be decided which part to read");
 
         assert!(matches!(err, AppError::SplitPartsAmbiguous(ref name) if name == "report.pdf.001"));
         assert!(
             !fs.get_calls()
                 .iter()
                 .any(|c| matches!(c, CallLog::OpenWrite(..))),
-            "書き込みを一切始めていない"
+            "Writing has not started at all"
         );
     }
 
-    /// `.000` を選んでも空ファイルを「成功」として作らない（#868 再レビュー P2）。
+    /// Even if `.000` is selected, an empty file is not made as a "success" (#868 re-review P2).
     ///
-    /// 0 番を連番として受けると結合の最大番号が 0 になり、突き合わせの `1..=0` が空回りして
-    /// **入力を 1 件も読まないまま出力を作り flush する**。番号の下限が無いとここが通る。
+    /// If number 0 were accepted as a sequence, the maximum number of the join would be 0, the
+    /// `1..=0` of the matching would spin idle, and **the output would be made and flushed without
+    /// reading a single input**. Without a lower bound on the number, this passes.
     #[test]
     fn join_from_a_zero_numbered_name_does_not_produce_an_empty_output() {
         let fs = MockFileSystem::new(vec!["C:/work"]);
@@ -1205,19 +1275,20 @@ mod tests {
             None,
             None,
         )
-        .expect_err("0 番はこの規約の連番ではない");
+        .expect_err("Number 0 is not a sequence of this convention");
 
         assert!(matches!(err, AppError::InvalidFileName(ref n) if n == "report.pdf.000"));
         assert!(
             !fs.get_calls()
                 .iter()
                 .any(|c| matches!(c, CallLog::OpenWrite(..))),
-            "空の出力ファイルを作っていない"
+            "An empty output file has not been made"
         );
     }
 
-    /// 上限を超える番号のファイルが同じ基底名で転がっていても、走査範囲にはしない
-    /// （#868 レビュー P2）。ここが素通りすると欠番エラーへ到達する前に確保で落ちる。
+    /// Even if a file with a number exceeding the limit lies around with the same base name, it is
+    /// not made the scan range (#868 review P2). If this passed, it would fail in the allocation
+    /// before reaching the missing-number error.
     #[test]
     fn join_ignores_part_numbers_beyond_the_limit() {
         let fs = MockFileSystem::new(vec!["C:/work"]);
@@ -1238,13 +1309,14 @@ mod tests {
             None,
             None,
         )
-        .expect("上限超えの番号は連番の一部ではないので、001 だけで結合できる");
+        .expect("A number over the limit is not part of the sequence, so it can be joined with 001 alone");
 
         assert_eq!(joined, PathBuf::from("C:/work/report.pdf"));
         assert_eq!(fs.get_write_data(&joined).unwrap().len(), 8);
     }
 
-    /// 書き込み能力を持たない FS（アーカイブ内など）は、読めても分割・結合できない。
+    /// A FS that does not have write capability (inside an archive, etc.) can be read but cannot be
+    /// split or joined.
     #[test]
     fn split_and_join_need_a_writable_file_system() {
         let fs = MockReadOnlyFs(MockFileSystem::new(vec!["C:/work"]));

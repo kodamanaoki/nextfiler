@@ -821,7 +821,7 @@ let jobs: Vec<JobDescriptor> = job_manager.list_jobs(); // unfinished jobs in su
   - For the kinds whose material does not remain on the UI side (SORT / RESOLVE_SHORTCUT /
     RESOLVE_DUPLICATE_NAME / METADATA_SCAN), the wait field is removed directly. METADATA_SCAN neither
     resubmits nor applies the pattern mark (an input that panics will panic every time, which would
-    make a panic → resubmit loop). If the immediate filter on a metadata condition is in effect, it
+    make a panic → resubmit loop). If the instant filter on a metadata condition is in effect, it
     switches the placeholder of the list to a failure and notifies—the "loading" display is decided
     not by the presence of the job but by whether `Unscanned` remains in the key, so merely removing
     the wait does not clear it.

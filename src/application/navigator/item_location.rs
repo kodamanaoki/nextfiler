@@ -1,73 +1,82 @@
-//! 一覧の 1 項目を、保存・照合に使える**正規 URL**へ直す（#657 / #1317）。
+//! Turns one item of a list into a **canonical URL** usable for storing and matching (#657 /
+//! #1317).
 //!
-//! ピン留め（#657）とファイルタグ（#1317）は、どちらも「一覧で選んだ項目」を
-//! `VirtualPath::to_canonical_url()` の文字列で覚える。導出をそれぞれの入口で書くと、
-//! 下に並ぶ例外のどれかを片方だけ取りこぼす——**取りこぼしは入口の数だけ再発する**ので、
-//! 導出はこの 1 関数に閉じる。
+//! Pins (#657) and file tags (#1317) both remember "the item chosen in the list" as the string of
+//! `VirtualPath::to_canonical_url()`. If each entry point wrote its own derivation, one side would
+//! miss some of the exceptions listed below——**the omissions would recur as many times as there are
+//! entry points**, so the derivation is closed in this one function.
 //!
-//! 素朴に `current.join(&item.name)` としてよいのは、カレントが実体を持つ普通のフォルダーの
-//! ときだけで、次の 4 種は別扱いが要る:
+//! A naive `current.join(&item.name)` is fine only when the current is an ordinary folder with a
+//! real entity, and the following four kinds need separate handling:
 //!
-//! - **合成一覧**（`pinned://` / `search://` / `tag://{id}`）: 項目は別の場所の実体を指しており、
-//!   `item.path` は現在地の子ではない。`join` すると `"pinned://\名前"` のようなどこも
-//!   指さない文字列になる。**さらに `search://` は 2 段**——行が持つのは基底 FS の
-//!   **境界パス**であって正規 URL ではないため、基点の側から復元する（#1774）。
-//!   境界形と正規 URL が食い違うのは SFTP / FTP / WebDAV / S3 / アーカイブで、そこでは
-//!   `from_string` がローカルパスと読み、通常閲覧とは別のキーになる。
-//! - **フラット ID のクラウド**（Google Drive / Box）: 項目のアドレスは表示名ではなく
-//!   不透明 ID。`join(&item.name)` は表示名を ID の位置へ連結してしまい、API は 404 を返す
-//!   （#774 と同じ罠）。ID から child を組む＝ダブルクリックのナビゲーションと同じ規則。
-//! - **セクション見出し**（`drives://` / `cloud://` / `wsl://` / `home://`）: 配下の項目は
-//!   `join` で導出できない合成ノード。対象外（`None`）とし、判定はスキームレジストリへ
-//!   委ねるのでセクションが増えてもここは変わらない（#658 で `wsl://` を個別列挙から
-//!   取りこぼした）。
-//! - **不透明な共有リンク**（`/:f:/s/…` / `/:f:/g/…` / `1drv.ms/…` / Dropbox の
-//!   `…/scl/fo/…`, #1808 / #1806）: 配下が無いので
-//!   `join` 自体が `None` を返す。行の側が Graph の `webUrl`＝解決済みの正規 URL を持って
-//!   いるので、そちらをロケーションとして使う（合成一覧と同じ形だが、理由は「項目ごとに
-//!   FS が違う」ではなく「カレントが階層を持たない」）。
+//! - **Synthetic lists** (`pinned://` / `search://` / `tag://{id}`): the items point to entities
+//!   elsewhere, and `item.path` is not a child of the current location. `join` gives a string
+//!   pointing nowhere, such as `"pinned://\name"`. **Moreover, `search://` has two stages**——what a
+//!   row holds is the base FS's **boundary path**, not a canonical URL, so it is restored from the
+//!   base point (#1774). The boundary form and the canonical URL differ for SFTP / FTP / WebDAV /
+//!   S3 / archives, where `from_string` reads it as a local path and it becomes a different key
+//!   from ordinary browsing.
+//! - **Flat-ID clouds** (Google Drive / Box): the address of an item is not the display name but an
+//!   opaque ID. `join(&item.name)` concatenates the display name into the position of the ID, and
+//!   the API returns 404 (the same trap as #774). Build the child from the ID = the same rule as
+//!   the navigation of a double click.
+//! - **Section headings** (`drives://` / `cloud://` / `wsl://` / `home://`): the items under them
+//!   are synthetic nodes that cannot be derived with `join`. They are out of scope (`None`), and
+//!   the decision is left to the scheme registry, so this does not change when sections are added
+//!   (`wsl://` was missed from an individual enumeration in #658).
+//! - **Opaque sharing links** (`/:f:/s/…` / `/:f:/g/…` / `1drv.ms/…` / Dropbox's `…/scl/fo/…`,
+//!   #1808 / #1806): there is nothing under them, so `join` itself returns `None`. The row side
+//!   holds Graph's `webUrl` = the resolved canonical URL, so that is used as the location (the same
+//!   shape as the synthetic lists, but the reason is not "the FS differs per item" but "the current
+//!   has no hierarchy").
 
 use crate::domain::file_system::FileItem;
 use crate::domain::virtual_path::VirtualPath;
 use std::path::Path;
 
-/// カレント `current` を表示中の一覧にある `item` の正規 URL。導出できない場所なら `None`。
+/// The canonical URL of `item` in the list being displayed with the current `current`. `None` if
+/// the place cannot be derived.
 ///
-/// `item` の種別（ファイル／ディレクトリ）は問わない。ディレクトリだけを対象にしたい
-/// 呼び出し側（ピン留め）は、呼ぶ前に自分で絞る。
+/// The kind of `item` (file / directory) does not matter. A caller that wants only directories
+/// (pins) narrows them itself before calling.
 pub fn item_canonical_url(current: &VirtualPath, item: &FileItem) -> Option<String> {
     canonical_url_of(current, &item.name, &item.path)
 }
 
-/// [`item_canonical_url`] と同じ規則を、`FileItem` を組まずに `(表示名, ロケーション)` から引く。
+/// The same rule as [`item_canonical_url`], looked up from `(display name, location)` without
+/// building a `FileItem`.
 ///
-/// 導出が読むのは元から名前とパスの 2 つだけ。項目列（`TransferSource`）しか手元に無い
-/// 呼び出し側（#1319 の転送追従）が、一覧の `FileItem` を**引き直さずに**同じ規則を通せる
-/// ようにするための口——同じ材料から 2 度導く形にすると、片方だけ更新し忘れる（#1645）。
+/// The derivation originally reads only the two, name and path. This is the entrance so that a
+/// caller that has only the item list (`TransferSource`) (the transfer follow-up of #1319) can pass
+/// the same rule **without re-fetching** the list's `FileItem` ——deriving twice from the same
+/// material would risk updating only one of them (#1645).
 pub fn canonical_url_of(current: &VirtualPath, name: &str, path: &Path) -> Option<String> {
     Some(child_location_of(current, name, path)?.to_canonical_url())
 }
 
-/// 一覧の 1 項目が指す**ロケーション**。導出できない場所なら `None`。
-/// [`canonical_url_of`] はこれを [`VirtualPath::to_canonical_url`] したもの。
+/// The **location** that one item of the list points to. `None` if the place cannot be derived.
+/// [`canonical_url_of`] is this passed through [`VirtualPath::to_canonical_url`].
 ///
-/// # 文字列へ落とさずに欲しい呼び出し側がある
+/// # Some callers want it without dropping to a string
 ///
-/// 内部 D&D の宛先（フォルダー行, `resolve_drop_target`）は、行の `item.path` を
-/// `VirtualPath::from_string` するだけでは足りない——接続型 FS の項目パスは
-/// `/home/alice/sub` という **FS 境界形**なので、そう解釈すると `Physical` に化けて出所の
-/// スキームを失う。転送そのものは同じ境界パスを渡すので成功してしまい、**タグの追従
-/// （#1319）だけが `file:///home/alice/sub/a.txt` という誰も指さないキーへ流れる**。
+/// The destination of an internal D&D (a folder row, `resolve_drop_target`) is not served by just
+/// `VirtualPath::from_string` of the row's `item.path`——the item path of a connection file system
+/// is an **FS boundary form** like `/home/alice/sub`, and interpreting it so turns it into
+/// `Physical`, losing the source scheme. The transfer itself passes the same boundary path and so
+/// succeeds, and **only the tag follow-up (#1319) flows into the key
+/// `file:///home/alice/sub/a.txt`, which nobody points to**.
 ///
-/// カレントから組めば、フラット ID のクラウドの ID 規約も含めて 1 つの規則で決まる。
+/// Building from the current location settles everything, including the ID convention of flat-ID
+/// clouds, with one rule.
 pub fn child_location_of(current: &VirtualPath, name: &str, path: &Path) -> Option<VirtualPath> {
-    // 検索結果の行が持つのは**基底 FS の境界パス**で、それ自身の正規 URL ではない（#1774）。
-    // 基点は 1 つに決まっているので、そこからロケーションを復元する。
+    // What a search-result row holds is the **boundary path of the base FS**, not its own canonical
+    // URL (#1774). The base point is decided uniquely, so the location is restored from it.
     if let VirtualPath::Search { .. } = current {
         return Some(row_location_of(current, path));
     }
-    // 項目ごとに出所 FS が違う一覧（`pinned://` / `tag://{id}`）の項目は、それ自身が完全な
-    // ロケーション。復元する基点が無い代わりに、行の値がすでに正規 URL になっている。
+    // The items of a list whose source FS differs per item (`pinned://` / `tag://{id}`) are
+    // themselves complete locations. In place of a base point to restore from, the row's value is
+    // already a canonical URL.
     if is_synthetic_listing(current) {
         return Some(VirtualPath::from_string(&path.to_string_lossy()));
     }
@@ -78,33 +87,39 @@ pub fn child_location_of(current: &VirtualPath, name: &str, path: &Path) -> Opti
         VirtualPath::GoogleDrive { .. } => flat_id_child(current, name, path, "gdrive://"),
         VirtualPath::Box { .. } => flat_id_child(current, name, path, "box://"),
         VirtualPath::PCloud { .. } => flat_id_child(current, name, path, "pcloud://"),
-        // Seafile のルート直下は表示名（ライブラリ名）と境界パスの区間（repo_id）が別物
-        // （#2537）。名前で join すると同一性キーが表示名で組まれ、同名ライブラリが同じキーに
-        // 畳まれる。行の境界パスから組む。
+        // Directly under the Seafile root, the display name (library name) and the boundary path's
+        // segment (repo_id) are different things (#2537). Joining by name would build the identity
+        // key from the display name, and libraries with the same name would be folded into the same
+        // key. Build from the row's boundary path.
         VirtualPath::Seafile { .. } => current.sibling_from_fs_path(path),
-        // MEGA（#2536）は**全階層で**表示名≠区間（区間は常にノードハンドルで、同じ親に同名の
-        // ノードが並びうる）。名前で join するとハンドルでない区間を組んでしまう。
+        // For MEGA (#2536), the display name differs from the segment **at every level** (the
+        // segment is always a node handle, and nodes with the same name can sit under the same
+        // parent). Joining by name would build a segment that is not a handle.
         VirtualPath::Mega { .. } => current.sibling_from_fs_path(path),
-        // 配下を持たない場所（不透明な共有リンク、#1808）は名前で子を組めない。共有リンク
-        // 経由の一覧の行は Graph の `webUrl` を持つ＝**行の値がそれ自体で完全なロケーション**
-        // なのでそちらを使う（`VirtualPath::child_for_listing_item` と同じ吸収の仕方）。
+        // A place with nothing under it (an opaque sharing link, #1808) cannot build a child by
+        // name. A row of a list through a sharing link holds Graph's `webUrl` = **the row's value
+        // is itself a complete location**, so that is used (the same way of absorbing it as
+        // `VirtualPath::child_for_listing_item`).
         _ => current
             .join(name)
             .unwrap_or_else(|| VirtualPath::from_string(&path.to_string_lossy())),
     })
 }
 
-/// 一覧の 1 行が持つ `path`（FS 境界パス）を、**行が持つ表示形を保ったまま**ロケーションへ直す。
+/// Turns the `path` (FS boundary path) of one list row into a location, **keeping the display form
+/// the row holds**.
 ///
-/// 接続型 FS（SFTP / FTP / WebDAV / S3）とアーカイブの行は `/home/alice/a.txt` や書庫内パス
-/// `sub/f.txt` という**境界形**を持ち、`VirtualPath::from_string` で読むと `Physical` に化けて
-/// スキーム・ホスト・ポートを失う。カレント（検索結果なら基点）から組めば所在が残る。
+/// Rows of connection file systems (SFTP / FTP / WebDAV / S3) and archives hold a **boundary form**
+/// such as `/home/alice/a.txt` or an in-archive path `sub/f.txt`, and reading it with
+/// `VirtualPath::from_string` turns it into `Physical`, losing the scheme, host and port. Building
+/// from the current (the base point for a search result) keeps the location.
 ///
-/// [`child_location_of`] との使い分け: あちらは同一性キー用で、`join(name)` で子を組み直し、
-/// 組めない場所は `None` にする。こちらは**行の値を信じる全域規則**で、境界形と正規 URL が
-/// 食い違う FS だけを組み直し、他は `from_string` に落ちる（値は従来と同一）。Physical の
-/// `\\?\` や Graph の `webUrl` を `join(name)` で組み直さないのはそのため。`None` は返さない
-/// （Shell やセクション見出しも `from_string` に落ちる＝従来どおり）。
+/// How it differs from [`child_location_of`]: that one is for identity keys, rebuilds the child
+/// with `join(name)`, and gives `None` for a place that cannot be built. This one is a **total rule
+/// that trusts the row's value**, rebuilds only the FS where the boundary form and the canonical
+/// URL differ, and falls to `from_string` for the rest (the value is identical to before). That is
+/// why Physical's `\\?\` and Graph's `webUrl` are not rebuilt with `join(name)`. It never returns
+/// `None` (a Shell or a section heading also falls to `from_string` = as before).
 pub fn row_location_of(current: &VirtualPath, path: &Path) -> VirtualPath {
     match current {
         VirtualPath::Search { base, .. } => base.sibling_from_fs_path(path),
@@ -112,44 +127,51 @@ pub fn row_location_of(current: &VirtualPath, path: &Path) -> VirtualPath {
     }
 }
 
-/// 自動付与ルールの「場所」の限定（#1455）を判定するための**祖先の証人**。
-/// 判定できる材料が無いなら `None`。
+/// The **ancestor witness** for judging the "location" restriction of an auto-assignment rule
+/// (#1455). `None` if there is no material to judge with.
 ///
-/// 普通は項目の所在（[`item_canonical_url`]）そのもの。これが同一性キーでは駄目なのは、
-/// フラット ID のクラウド（Google Drive / Box）の同一性キーが項目自身の不透明 ID
-/// （`gdrive://abc123`）＝祖先を持たないためで、そちらで祖先を辿ると場所を限定したルールが
-/// 全件外れる。
+/// Ordinarily it is the item's location itself ([`item_canonical_url`]). The reason the identity
+/// key will not do is that the identity key of a flat-ID cloud (Google Drive / Box) is the item's
+/// own opaque ID (`gdrive://abc123`) = it has no ancestors, so following ancestors with it makes a
+/// rule restricted to a location miss every item.
 ///
-/// # 検索結果では行だけから祖先を組めない
+/// # In a search result the ancestors cannot be built from the row alone
 ///
-/// 検索結果の行から所在を組むと [`VirtualPath::sibling_from_fs_path`] を通るが、フラット ID の
-/// クラウドはそこで `from_string("gdrive://{id}")` へ落ちる——**行の `path` に祖先が無い**。
+/// Building the location from a search-result row goes through
+/// [`VirtualPath::sibling_from_fs_path`], but for flat-ID clouds that falls to
+/// `from_string("gdrive://{id}")` there——**the row's `path` has no ancestors**.
 ///
-/// そこで**列挙が降りた道を読む**（#1947）。[`RelativeLocation::location`] が所在フォルダーの
-/// 正規ロケーションを運んでいるので、そこから項目の子を組めば通常閲覧と同じ値になる。
-/// 所在そのものが無い（`relative_dir` が `None`）＝**基点直下**なので、基点から組む。
+/// So **read the road the enumeration descended** (#1947). [`RelativeLocation::location`] carries
+/// the canonical location of the folder where the item sits, so building the item's child from it
+/// gives the same value as ordinary browsing. If there is no location (`relative_dir` is `None`) =
+/// **directly under the base point**, so build from the base point.
 ///
-/// 運べなかった producer では、従来どおり**基点で代表する**。再帰列挙が返す項目はすべて
-/// 基点の配下なので、基点が限定の配下にあるなら項目もすべてそうである。この形は「基点が
-/// 限定の配下にある」ときしか正確でなく、基点が限定より上にあると一致しうる項目を落とすが、
-/// **確かめられないものを除外する**という更新日時と同じ倒し方で、過剰に付けるより安全である。
+/// For a producer that could not carry it, the **base point represents it** as before. Every item a
+/// recursive enumeration returns is under the base point, so if the base point is under the
+/// restriction, every item is too. This form is correct only when "the base point is under the
+/// restriction"; when the base point is above the restriction it drops items that might match, but
+/// that is the same way of leaning as for update time, **excluding what cannot be confirmed**, and
+/// is safer than over-assigning.
 ///
-/// ## 「所在が無い」を基点直下として扱ってよい理由
+/// ## Why "no location" may be treated as directly under the base point
 ///
-/// `relative_dir` の `None` は「所在＝起点そのもの」という既存の契約（`compute_roles` の
-/// 「場所」列が空欄になる形）だが、Box のサーバーサイド検索では `path_collection` を欠く
-/// 応答でも `None` になりうる——そこでは所在が本当は分からない。それでも基点から組んでよい
-/// のは、この値の用途が [`is_key_at_or_under`] だけで、結果が**基点で代表したときと一致する**
-/// から: 限定が基点と同じか上なら真（Box の検索は `ancestor_folder_ids` で基点配下に限られる
-/// ので正しい）、限定が基点より深ければ `{基点}/{id}:{名前}` はその配下に入らないので偽。
+/// A `None` of `relative_dir` is the existing contract "location = the origin itself" (the shape in
+/// which the "Location" column of `compute_roles` is blank), but in Box's server-side search it can
+/// be `None` even for a response that lacks `path_collection` ——the location is then truly unknown.
+/// It is still fine to build from the base point because the use of this value is only
+/// [`is_key_at_or_under`], and the result **matches representing it by the base point**: if the
+/// restriction is the same as or above the base point, true (Box's search is limited to under the
+/// base point by `ancestor_folder_ids`, so this is right), and if the restriction is deeper than
+/// the base point, `{base}/{id}:{name}` does not fall under it, so false.
 ///
 /// [`RelativeLocation::location`]: crate::domain::file_system::RelativeLocation::location
 ///
-/// # 証人が無い場合
+/// # When there is no witness
 ///
-/// 横断集約（`tag://{id}`）やピン留めの一覧は、項目ごとに出所が違って基点が無い。行の値が
-/// フラット ID なら祖先を辿る手が無く、`None`（場所つきルールは一致しない）になる。場所を
-/// 持たないルールはこの値を見ないので、そちらは通常どおり効く。
+/// The cross-cutting aggregate (`tag://{id}`) and pinned lists have a different source per item and
+/// no base point. If the row's value is a flat ID, there is no way to follow the ancestors, and it
+/// is `None` (a rule with a location does not match). A rule without a location does not look at
+/// this value, so it works as usual.
 pub fn scope_witness(current: &VirtualPath, item: &FileItem) -> Option<String> {
     if let VirtualPath::Search { base, .. } = current
         && matches!(
@@ -169,32 +191,38 @@ pub fn scope_witness(current: &VirtualPath, item: &FileItem) -> Option<String> {
     item_canonical_url(current, item)
 }
 
-/// 検索結果（`search://`）の 1 項目を**複製する先**——その項目自身の親フォルダー（#2261）。
-/// 導出できない、または複製先にすべきでない場所なら `None`。
+/// The **duplication destination** of one search-result (`search://`) item——the item's own parent
+/// folder (#2261). `None` if it cannot be derived or the place should not be a duplication
+/// destination.
 ///
-/// 複製はカレントへ置く操作だが、検索結果のカレントはどこも指さない合成ロケーションなので、
-/// 通常ビューと同じ規則（`pane.get_current_path()`）を使うと壊れる。ここでは行の側から
-/// 「元あった場所」を求め、そこを複製先にする。
+/// Duplication is an operation that puts into the current, but the current of a search result is a
+/// synthetic location pointing nowhere, so using the same rule as the ordinary view
+/// (`pane.get_current_path()`) would break. Here the "original place" is obtained from the row side
+/// and made the duplication destination.
 ///
-/// - **ごみ箱を基点にした検索**（[`VirtualPath::is_recycle_bin`]）は `None`。ごみ箱の中へは
-///   複製を作れない。
-/// - **フラット ID のクラウド**（Google Drive / Box）は行の `path` に祖先が無く
-///   （`gdrive://{id}`）、`sibling_from_fs_path` では親を復元できない。[`scope_witness`] と
-///   同じ理由で**列挙が運んだ所在ロケーション**（[`RelativeLocation::location`]）を読む。
-///   `relative_dir` が `None` なら基点直下（`scope_witness` と同じ既存の契約）として基点
-///   そのもの。運ばれていれば `location()` の値、運ばれていても組めなかった（`location()` が
-///   `None`）なら `None` のまま伝える。
+/// - **A search based at the Recycle Bin** ([`VirtualPath::is_recycle_bin`]) is `None`. A duplicate
+///   cannot be made inside the Recycle Bin.
+/// - **Flat-ID clouds** (Google Drive / Box) have no ancestors in the row's `path`
+///   (`gdrive://{id}`), and the parent cannot be restored with `sibling_from_fs_path`. For the same
+///   reason as [`scope_witness`], read the **location carried by the enumeration**
+///   ([`RelativeLocation::location`]). If `relative_dir` is `None`, it is directly under the base
+///   point (the same existing contract as `scope_witness`), so the base point itself. If it is
+///   carried, the value of `location()`; if it is carried but could not be built (`location()` is
+///   `None`), `None` is passed on as it is.
 ///
-///   **例外: Box のサーバーサイド検索で `path_collection` を欠いた応答の項目は、基点へ
-///   複製される。** `search_relative_dir` はその応答でも基点直下と同じ `None` を返し、ここ
-///   では区別できない。`scope_witness` ではこの曖昧さが結果を変えない（用途が
-///   `is_key_at_or_under` だけ）が、書き込み先では変える。`path_collection` を要求して
-///   返らないのは Box の想定外応答（`ancestor_folder_ids` の検索では通常載る）なので、
-///   producer 側で区別できるようにするまではこの例外を契約として明記する。
-/// - **それ以外**（階層パスの FS）は行の `item.path` そのものから親が確実に出せる
-///   （Graph / Dropbox のサーバー検索は所在ロケーションを載せないことがあるが、階層パスは
-///   `split_child` で親境界パスが求まるので、そちらに頼らずに済む）。[`split_child`] で
-///   親の境界パスを切り出し、基点から [`VirtualPath::sibling_from_fs_path`] で正規化する。
+///   **Exception: an item of a Box server-side search response lacking `path_collection` is
+///   duplicated into the base point.** `search_relative_dir` returns the same `None` as directly
+///   under the base point even for that response, and here it cannot be told apart. In
+///   `scope_witness` this ambiguity does not change the result (the use is only
+///   `is_key_at_or_under`), but for a write destination it does. Requesting `path_collection` and
+///   not getting it back is an unexpected response from Box (it is normally included in a search by
+///   `ancestor_folder_ids`), so until the producer side can tell them apart this exception is
+///   stated as a contract.
+/// - **Otherwise** (hierarchical-path FS), the parent can be reliably obtained from the row's
+///   `item.path` itself (the server search of Graph / Dropbox may not carry the location, but with
+///   hierarchical paths the parent boundary path is obtained with `split_child`, so there is no
+///   need to rely on that). The parent's boundary path is cut out with [`split_child`] and
+///   normalized from the base point with [`VirtualPath::sibling_from_fs_path`].
 pub fn search_hit_parent(current: &VirtualPath, item: &FileItem) -> Option<VirtualPath> {
     let VirtualPath::Search { base, .. } = current else {
         return None;
@@ -218,14 +246,16 @@ pub fn search_hit_parent(current: &VirtualPath, item: &FileItem) -> Option<Virtu
     Some(base.sibling_from_fs_path(&parent))
 }
 
-/// 項目が「別の場所の実体」を指す合成一覧か（`pinned://` / 検索結果 / `tag://{id}`）。
+/// Whether it is a synthetic list whose items point to "entities elsewhere" (`pinned://` / search
+/// results / `tag://{id}`).
 ///
-/// 足し忘れると、集約ビュー上で付けたタグが `join` 由来のゴミキーへ入り、元の場所では
-/// 付いていないように見える。
+/// If forgotten to be added, a tag attached on an aggregate view would go into a garbage key
+/// derived from `join`, and look as if it were not attached at the original place.
 ///
-/// この述語は正規 URL の導出以外にも効く（#1644）。合成一覧では **move の Undo 戻し先が
-/// 1 つに定まらない**（`selection_src_parent`）——項目ごとに親が違うので、カレント
-/// （`pinned://` / `search://…`）を返すとどこも指さない文字列が戻し転送の宛先になる。
+/// This predicate also matters beyond canonical URL derivation (#1644). In a synthetic list, **the
+/// restore destination of a move's Undo cannot be fixed to one** (`selection_src_parent`)——the
+/// parent differs per item, so returning the current (`pinned://` / `search://…`) would make a
+/// string pointing nowhere the destination of the restoring transfer.
 pub fn is_synthetic_listing(current: &VirtualPath) -> bool {
     if matches!(current, VirtualPath::Search { .. }) {
         return true;
@@ -233,27 +263,30 @@ pub fn is_synthetic_listing(current: &VirtualPath) -> bool {
     is_cross_fs_listing(current)
 }
 
-/// 項目ごとに**出所 FS が違いうる**一覧か（#1644 / #1318）。`pinned://` / `sync://` と `tag://{id}`。
+/// Whether it is a list where **the source FS can differ per item** (#1644 / #1318). `pinned://` /
+/// `sync://` and `tag://{id}`.
 ///
-/// `sync://`（#1508 / #2440）の行は同期クライアントのルート（`C:\Users\x\OneDrive` 等の絶対
-/// ローカルパス）で、カレントのセクション疑似 FS では引けない。行ごとに引き直す。
+/// A row of `sync://` (#1508 / #2440) is the root of a sync client (an absolute local path such as
+/// `C:\Users\x\OneDrive`) and cannot be looked up by the current's section pseudo FS. Re-resolve
+/// per row.
 ///
-/// [`is_synthetic_listing`] との差は**検索結果**で、こちらには含めない。検索は
-/// 「1 つの基底 FS を再帰走査した結果」なので、項目の FS は必ずその基底 1 つ——ペインが
-/// 持つ `SearchFileSystem` が基底へ委譲する形が正しい。
+/// The difference from [`is_synthetic_listing`] is **search results**, which are not included here.
+/// A search is "the result of recursively scanning one base FS", so the item's FS is always that
+/// one base——the right form is for the pane's `SearchFileSystem` to delegate to the base.
 ///
-/// # なぜ検索を混ぜてはいけないか
+/// # Why search must not be mixed in
 ///
-/// 検索結果の項目パスは**その項目自身の FS を表さない**。ごみ箱を基点にした検索（#1586）の
-/// 行が持つのは `C:\$Recycle.Bin\…\$R…` という**ローカルの物理パス**で、基底 FS は
-/// `ShellFileSystem` である。アーカイブ基点の検索も同様に `書庫.zip\内部` の形で、
-/// `VirtualPath::from_string` はこれをアーカイブとして解釈しない（ローカルへ落ちる）。
-/// 項目ごとに引き直すと、**基点を見なければ分からない出所 FS を取り違える**。
+/// The item path of a search result **does not represent the item's own FS**. A row of a search
+/// based at the Recycle Bin (#1586) holds a **local physical path** `C:\$Recycle.Bin\…\$R…`, and
+/// the base FS is `ShellFileSystem`. A search based at an archive likewise has the form
+/// `archive.zip\inner`, and `VirtualPath::from_string` does not interpret this as an archive (it
+/// falls to local). Re-resolving per item would **mistake the source FS, which cannot be known
+/// without looking at the base point**.
 ///
-/// タグの横断集約（`tag://{id}`, #1318）は本当に項目ごとに FS が違う（ローカルとクラウドの
-/// タグが同じ一覧に並ぶ）ので、こちらに入る。**「タグ」セクション見出し（`tag://`）は入らない**
-/// ——あちらの子はタグそのもの（`tag://{id}`）で、実体を指す項目ではないため、
-/// [`is_section_listing`] が対象外として弾くのが正しい。
+/// The cross-cutting aggregate of tags (`tag://{id}`, #1318) truly has a different FS per item
+/// (local and cloud tags line up in the same list), so it belongs here. **The "Tags" section
+/// heading (`tag://`) does not** ——its children are the tags themselves (`tag://{id}`), not items
+/// pointing to entities, so it is right for [`is_section_listing`] to reject it as out of scope.
 pub fn is_cross_fs_listing(current: &VirtualPath) -> bool {
     match current {
         VirtualPath::Physical(p) => {
@@ -266,55 +299,59 @@ pub fn is_cross_fs_listing(current: &VirtualPath) -> bool {
     }
 }
 
-/// カレントがセクション見出し（`drives://` 等）か。判定はスキームレジストリの単一ソースへ委ねる。
+/// Whether the current is a section heading (`drives://` etc.). The decision is left to the single
+/// source in the scheme registry.
 fn is_section_listing(current: &VirtualPath) -> bool {
     matches!(current, VirtualPath::Physical(p)
         if super::is_section_root(&p.to_string_lossy()))
 }
 
-/// 一覧の 1 項目を、**アイテムの同一性**を表すキーへ直す（#1317）。導出できない場所なら `None`。
+/// Turns one item of a list into a key representing **the item's identity** (#1317). `None` if the
+/// place cannot be derived.
 ///
-/// タグの付与先はこちらを使う。[`item_canonical_url`] との違いはフラット ID のクラウド
-/// （Google Drive / Box）だけで、そこでは**その項目自身の不透明 ID** をキーにする。
+/// The assignment target of a tag uses this. The only difference from [`item_canonical_url`] is
+/// flat-ID clouds (Google Drive / Box), where **the item's own opaque ID** is the key.
 ///
-/// # なぜ「行ける場所」と分けるのか
+/// # Why it is separate from "the place you can navigate to"
 ///
-/// ピン留め（#657）が欲しいのは**そこへ行ける表現**なので、Google Drive の正規 URL は
-/// `gdrive://root:Google%20Drive/abc123:報告書` のように祖先と表示名を連ねた形になる。これを
-/// タグのキーに使うと、**ファイルを 1 回リネームしただけでキーが変わり、付けたタグが黙って
-/// 外れる**（移動でも同じ）。検索結果の一覧では項目が `gdrive://abc123` の形で届くため、
-/// 同じファイルなのに通常閲覧時と別のキーになる、という食い違いも出る。
+/// What pins (#657) want is a **representation you can navigate to**, so the canonical URL of
+/// Google Drive is a form chaining ancestors and display names, like
+/// `gdrive://root:Google%20Drive/abc123:report`. Using this as a tag key would make **the key
+/// change after renaming the file once, and the attached tag silently come off** (the same for a
+/// move). In a search-result list the item arrives in the form `gdrive://abc123`, so there is also
+/// a mismatch where the same file gets a different key from ordinary browsing.
 ///
-/// 不透明 ID はそのファイル自身を指し、名前にも置き場所にも依らない。タグが欲しいのは
-/// まさにその同一性なので、こちらを採る。
+/// The opaque ID points to the file itself and depends on neither the name nor the place. This is
+/// exactly the identity a tag wants, so it is adopted.
 ///
-/// ローカル・その他の FS では [`item_canonical_url`] と同じ値になる（パスが同一性そのもの）。
-/// そちらの移動追従は #1319 が扱う。
+/// For local and other FS it is the same value as [`item_canonical_url`] (the path is the identity
+/// itself). Its move follow-up is handled by #1319.
 pub fn item_identity_key(current: &VirtualPath, item: &FileItem) -> Option<String> {
     identity_key_of(current, &item.name, &item.path)
 }
 
-/// [`item_identity_key`] と同じ規則を、`FileItem` を組まずに `(表示名, ロケーション)` から引く。
-/// 使い分けの理由は [`canonical_url_of`] を参照。
+/// The same rule as [`item_identity_key`], looked up from `(display name, location)` without
+/// building a `FileItem`. For the reason for the split, see [`canonical_url_of`].
 pub fn identity_key_of(current: &VirtualPath, name: &str, path: &Path) -> Option<String> {
     if matches!(
         current,
         VirtualPath::GoogleDrive { .. } | VirtualPath::Box { .. } | VirtualPath::PCloud { .. }
     ) {
-        // `path` は `gdrive://{id}` / `box://{id}`。表示名セグメントを持たないので、
-        // `from_string` → `to_canonical_url` の往復で ID だけの正規形に落ちる。合成一覧
-        // （検索結果）から来た同じ項目も、この経路で同じ文字列になる。
+        // `path` is `gdrive://{id}` / `box://{id}`. It has no display-name segment, so the round
+        // trip `from_string` → `to_canonical_url` falls to the canonical form of just the ID. The
+        // same item coming from a synthetic list (a search result) becomes the same string through
+        // this route.
         return Some(VirtualPath::from_string(&path.to_string_lossy()).to_canonical_url());
     }
     canonical_url_of(current, name, path)
 }
 
-/// **ロケーションそのもの**の同一性キー（#1319）。導けないなら `None`。
+/// The identity key of the **location itself** (#1319). `None` if it cannot be derived.
 ///
-/// 一覧の行ではなく場所が対象のとき——ツリーのノード（#1050 のその場改名）——に使う。
-/// 一覧の行と違って「どの一覧に居たか」は要らないが、フラット ID のクラウドだけは
-/// 正規 URL が祖先と表示名を連ねた形（`gdrive://root:Drive/abc:報告書`）なので、
-/// [`item_identity_key`] と同じく**末尾の ID だけ**へ落とす。
+/// Used when the target is not a list row but a place——a tree node (the in-place rename of #1050).
+/// Unlike a list row, "which list it was in" is not needed, but only for flat-ID clouds the
+/// canonical URL is a form chaining ancestors and display names (`gdrive://root:Drive/abc:report`),
+/// so as with [`item_identity_key`] it is reduced to **only the trailing ID**.
 pub fn location_identity_key(location: &VirtualPath) -> Option<String> {
     let flat_id = match location {
         VirtualPath::GoogleDrive { segments } => Some(("gdrive://", segments)),
@@ -332,33 +369,37 @@ pub fn location_identity_key(location: &VirtualPath) -> Option<String> {
     Some(location.to_canonical_url())
 }
 
-/// 転送（コピー / 移動）で宛先に生まれた実体の**同一性キー**（#1319）。導けないなら `None`。
+/// The **identity key** of the entity born at the destination by a transfer (copy / move) (#1319).
+/// `None` if it cannot be derived.
 ///
-/// `rel_dir` は階層再現（#1645）で宛先の下へ切ったセグメント列（空 ＝ 宛先直下）。
-/// `dest_boundary` はジョブが報告した**実際の生成先**（FS 境界形）で、名前はここから取る
-/// ——一意名の解決（`a (2).txt`）はワーカー側で起きるので、投入時には決められない。
+/// `rel_dir` is the sequence of segments cut under the destination by hierarchy preservation
+/// (#1645) (empty = directly under the destination). `dest_boundary` is the **actual landing
+/// place** the job reported (FS boundary form), and the name is taken from it ——the resolution of a
+/// unique name (`a (2).txt`) happens on the worker side, so it cannot be decided at submission.
 ///
-/// # 宛先がフラット ID のクラウドなら追従しない
+/// # Do not follow when the destination is a flat-ID cloud
 ///
-/// Google Drive / Box の同一性キーは項目自身の不透明 ID で、宛先ディレクトリと名前からは
-/// 組めない。ジョブは実 ID を報告するが、ネイティブ転送（同一 FS 内）では合成パスを返す
-/// こともある——**取り違えると、実在しないキーへタグが付く**（元のファイルからは消え、
-/// どこにも出てこない）。導けないことを `None` で表し、追従させない。
+/// The identity key of Google Drive / Box is the item's own opaque ID, and cannot be built from the
+/// destination directory and the name. The job reports the real ID, but a native transfer (within
+/// the same FS) may also return a synthetic path——**if mistaken, the tag is attached to a
+/// nonexistent key** (it disappears from the original file and appears nowhere). The inability to
+/// derive is expressed by `None`, and no following is done.
 ///
-/// 実害はほぼ無い。フラット ID の FS **内部**の移動・リネームは ID が変わらない＝キーも
-/// 変わらないので、そもそも追従が要らない（P1 が ID をキーに選んだ理由そのもの）。残るのは
-/// 「階層パスの FS からフラット ID のクラウドへ移した」場合だけで、出所のキーが残骸として
-/// 残る（掃除の対象になる）。
+/// There is almost no real harm. A move or rename **inside** a flat-ID FS does not change the ID =
+/// does not change the key, so following is not needed in the first place (exactly the reason P1
+/// chose the ID as the key). What remains is only the case of "moved from a hierarchical-path FS to
+/// a flat-ID cloud", where the source key is left behind as debris (a target of cleanup).
 pub fn transferred_identity_key(
     dest_dir: &VirtualPath,
     rel_dir: &[String],
     dest_boundary: &Path,
 ) -> Option<String> {
-    // MEGA（#2536）も組めない: 境界パスの区間はノードハンドルで、`rel_dir` と名前は表示名。
-    // 宛先ディレクトリと名前から組むと `/<h>/report.txt` という実在しないキーになる。実績が
-    // ハンドルで返る経路——同一 FS 内のネイティブ移動（#2755）と、別の FS からのストリーミング
-    // 転送（ジョブが `landed_identity` で引き直す、#2763）——は、タグ追従が
-    // [`natively_moved_identity_key`] で組む。
+    // MEGA (#2536) cannot be built either: the boundary path's segments are node handles, while
+    // `rel_dir` and the name are display names. Building from the destination directory and the
+    // name gives the nonexistent key `/<h>/report.txt`. The routes where the results come back as
+    // handles——a native move within the same FS (#2755) and a streaming transfer from another FS
+    // (the job re-fetches with `landed_identity`, #2763)——are built by the tag follow-up with
+    // [`natively_moved_identity_key`].
     if matches!(
         dest_dir,
         VirtualPath::GoogleDrive { .. }
@@ -368,8 +409,9 @@ pub fn transferred_identity_key(
     ) {
         return None;
     }
-    // 実体を持たない場所へは転送できない。ここへ来るのは想定外だが、`join` で
-    // どこも指さないキーを作らないよう入口で落とす（[`item_canonical_url`] と同じ規約）。
+    // Cannot transfer to a place with no entity. Reaching here is unexpected, but to avoid making a
+    // key pointing nowhere with `join`, it is rejected at the entrance (the same convention as
+    // [`item_canonical_url`]).
     if dest_dir.is_shell() || is_section_listing(dest_dir) || is_synthetic_listing(dest_dir) {
         return None;
     }
@@ -377,9 +419,10 @@ pub fn transferred_identity_key(
     if name.is_empty() {
         return None;
     }
-    // 配下を持たない場所（不透明な共有リンク、#1808）へも組めない。`join` が `None` を
-    // 返すので、そのまま「導けない」として伝える——ここで無理に組むと、どこも指さないキーへ
-    // タグが流れる（上のフラット ID と同じ壊れ方）。
+    // Cannot be built for a place with nothing under it (an opaque sharing link, #1808) either.
+    // `join` returns `None`, so it is passed on as "cannot be derived" as it is——forcing a build
+    // here would send the tag to a key pointing nowhere (the same way of breaking as the flat ID
+    // above).
     let mut target = dest_dir.clone();
     for seg in rel_dir {
         target = target.join(seg)?;
@@ -387,19 +430,23 @@ pub fn transferred_identity_key(
     Some(target.join(&name)?.to_canonical_url())
 }
 
-/// 同一 FS 内の**ネイティブ移動**で宛先に着いた実体の同一性キー（#2755）。導けないなら `None`。
+/// The identity key of the entity that arrived at the destination by a **native move** within the
+/// same FS (#2755). `None` if it cannot be derived.
 ///
-/// MEGA の移動（`m`）はノードのハンドルを変えない。ジョブが報告する実宛先は
-/// `/<宛先の連鎖>/<元のハンドル>` で、そのまま一覧の行が導くキー（`identity_key_of`）になる。
-/// `rel_dir` は実宛先が連鎖ごと持っているので使わない。
+/// A MEGA move (`m`) does not change the node's handle. The actual destination the job reports is
+/// `/<destination chain>/<original handle>`, which is itself the key the list row derives
+/// (`identity_key_of`). `rel_dir` is not used, because the actual destination carries the whole
+/// chain.
 ///
-/// 別の FS からのストリーミング転送でも、ジョブは実績を書いたノードの `/<連鎖>/<新ハンドル>` で
-/// 記録する（`landed_identity`、#2763）ので同じ規則で組める（配下は控えた着地から 1 件ずつ）。
-/// `Document` のような 8 文字英数字の名前はハンドルと形で区別できないので、**実績がハンドルで返る
-/// 経路かどうかは呼び出し側が決める**こと（出所 FS と宛先 FS の同一性・ジョブの契約）。ここでは
-/// 最後の区間がハンドルの形かだけを見る。
+/// Even for a streaming transfer from another FS, the job records with `/<chain>/<new handle>` of
+/// the node it wrote the results for (`landed_identity`, #2763), so it can be built by the same
+/// rule (the items under it one at a time from the recorded landing). A name of 8 alphanumeric
+/// characters such as `Document` cannot be told from a handle by form, so **whether it is a route
+/// where the results come back as handles is decided by the caller** (the identity of the source FS
+/// and the destination FS, the job's contract). Here only whether the last segment has the form of
+/// a handle is looked at.
 ///
-/// MEGA 以外は [`transferred_identity_key`] に委譲する（挙動不変）。
+/// For anything other than MEGA it delegates to [`transferred_identity_key`] (behavior unchanged).
 pub fn natively_moved_identity_key(
     dest_dir: &VirtualPath,
     rel_dir: &[String],
@@ -423,15 +470,17 @@ pub fn natively_moved_identity_key(
     )
 }
 
-/// 境界パスの区間が表示名でなく項目の同一性（ノードハンドル）のロケーションか（MEGA、#2763）。
-/// その宛先へ別の FS から運んだ項目は、頂点も配下も新しいハンドルになるので、出所のキーの接頭辞を
-/// 差し替えても宛先キーにならない。
+/// Whether the boundary path's segment is not the display name but the item's identity (a node
+/// handle) in the location (MEGA, #2763). For an item carried to that destination from another FS,
+/// both the top and what is under it get new handles, so replacing the source key's prefix does not
+/// give the destination key.
 pub fn names_by_identity(location: &VirtualPath) -> bool {
     matches!(location, VirtualPath::Mega { .. })
 }
 
-/// MEGA のノードハンドルの形（8 文字、ASCII 英数字・`-`・`_`）。
-/// `infrastructure/mega_filesystem/path.rs` の `is_handle` と同じ規則（層方向のため複製）。
+/// The form of a MEGA node handle (8 characters, ASCII alphanumerics, `-` and `_`). The same rule
+/// as `is_handle` in `infrastructure/mega_filesystem/path.rs` (duplicated because of the layer
+/// direction).
 fn looks_like_mega_handle(text: &str) -> bool {
     text.len() == 8
         && text
@@ -439,15 +488,15 @@ fn looks_like_mega_handle(text: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
-/// リネーム後の同一性キー（#1319）。導けないなら `None`。
+/// The identity key after a rename (#1319). `None` if it cannot be derived.
 ///
-/// フラット ID のクラウド（Google Drive / Box）のキーは項目自身の不透明 ID なので、
-/// **リネームしても変わらない**。`None` は「導けない」と「変わらない」を兼ねる——呼び出し側は
-/// どちらでも付け替えないのが正しい。
+/// The key of a flat-ID cloud (Google Drive / Box) is the item's own opaque ID, so it **does not
+/// change on rename**. `None` serves as both "cannot be derived" and "unchanged"——the caller is
+/// right not to re-attach in either case.
 pub fn renamed_identity_key(old_key: &str, new_name: &str) -> Option<String> {
     let old = VirtualPath::from_string(old_key);
-    // MEGA（#2536）も同じ: キーは**ハンドルの連鎖**で、改名してもノードのハンドルは変わらない。
-    // 名前で組むと `/<親>/<新しい名前>` という、どこも指さないキーになる。
+    // MEGA (#2536) is the same: the key is the **chain of handles**, and the node's handle does not
+    // change on rename. Building by name would give `/<parent>/<new name>`, a key pointing nowhere.
     if matches!(
         old,
         VirtualPath::GoogleDrive { .. }
@@ -460,15 +509,17 @@ pub fn renamed_identity_key(old_key: &str, new_name: &str) -> Option<String> {
     Some(old.parent()?.join(new_name)?.to_canonical_url())
 }
 
-/// フラット ID のクラウド（Google Drive / Box）へ**作り直して**着地した項目の同一性キー
-/// （#2508）。`old_key` がその項目の旧キーでないなら `None`。
+/// The identity key of an item that **was recreated** and landed in a flat-ID cloud (Google Drive /
+/// Box) (#2508). `None` if `old_key` is not the old key of that item.
 ///
-/// クラウドからよそへ移した項目の戻し（Undo）は、クラウドへ実体を作り直すので ID が変わる。
-/// キーは ID そのものなので、名前から組む [`renamed_identity_key`] では導けない——実績が報告した
-/// 着地（`actual`。境界形の裸の ID か `gdrive://{id}`）の ID から組む。
+/// Restoring (Undo) an item moved from a cloud elsewhere recreates the entity in the cloud, so the
+/// ID changes. The key is the ID itself, so it cannot be derived with [`renamed_identity_key`],
+/// which builds from the name——build it from the ID of the landing the results reported (`actual`.
+/// A bare ID in the boundary form or `gdrive://{id}`).
 ///
-/// `planned` は記録上の着地（同じく裸の ID か `gdrive://{id}`）で、`old_key` の ID と一致した
-/// ときだけその項目の旧キーとみなす。着地の ID が空や区切りを含む（ID ではない）なら `None`。
+/// `planned` is the recorded landing (likewise a bare ID or `gdrive://{id}`), and only when it
+/// matches the ID of `old_key` is it regarded as the old key of that item. If the landing's ID is
+/// empty or contains a separator (it is not an ID), `None`.
 pub fn relanded_flat_id_key(old_key: &str, planned: &Path, actual: &Path) -> Option<String> {
     let old = VirtualPath::from_string(old_key);
     let scheme = match old {
@@ -491,18 +542,21 @@ pub fn relanded_flat_id_key(old_key: &str, planned: &Path, actual: &Path) -> Opt
     location_identity_key(&VirtualPath::from_string(&format!("{scheme}{new_id}")))
 }
 
-/// MEGA へ**作り直して**着地した項目の同一性キー（#2764）。`old_key` がその項目の旧キーでないなら
-/// `None`。[`relanded_flat_id_key`] の MEGA 版。
+/// The identity key of an item that **was recreated** and landed in MEGA (#2764). `None` if
+/// `old_key` is not the old key of that item. The MEGA version of [`relanded_flat_id_key`].
 ///
-/// MEGA から運び出した項目の戻し（Undo）や、ローカルから MEGA への Redo は、実体を書き直すので
-/// ノードのハンドルが変わる。キーはハンドルの連鎖なので、旧ハンドルのキーへ戻すと新しい実体には
-/// 付かず旧キーが残骸になる。ジョブが報告した実績（`actual`、`/<連鎖>/<新ハンドル>`）から組む。
+/// An Undo of an item carried out of MEGA, or a Redo from local to MEGA, rewrites the entity, so
+/// the node's handle changes. The key is the chain of handles, so putting it back to the key of the
+/// old handle would not attach to the new entity and the old key would become debris. Build it from
+/// the results the job reported (`actual`, `/<chain>/<new handle>`).
 ///
-/// `planned` は記録上の着地（`/<連鎖>/<旧ハンドル>`）で、`old_key` の境界パスと一致したときだけ
-/// その項目の旧キーとみなす。`actual` の最後の区間がハンドルの形でない（名前の形の合成パス
-/// `/<連鎖>/report.txt`＝引き直せなかった着地）なら `None`。ただし `Makefile` のような 8 文字
-/// 英数字の名前はハンドルと形で区別できない——実績がハンドルで返る経路（ジョブが `landed_identity`
-/// で引き直す。引けなければ `log::error!` を出す）であることは呼び出し側が前提にしている。
+/// `planned` is the recorded landing (`/<chain>/<old handle>`), and only when it matches the
+/// boundary path of `old_key` is it regarded as the old key of that item. If the last segment of
+/// `actual` does not have the form of a handle (a synthetic path in the form of a name
+/// `/<chain>/report.txt` = a landing that could not be re-fetched), `None`. However, a name of 8
+/// alphanumeric characters such as `Makefile` cannot be told from a handle by form——the caller
+/// presupposes that this is a route where the results come back as handles (the job re-fetches with
+/// `landed_identity`, and emits `log::error!` if it cannot).
 pub fn relanded_handle_key(old_key: &str, planned: &Path, actual: &Path) -> Option<String> {
     let old = VirtualPath::from_string(old_key);
     if !matches!(old, VirtualPath::Mega { .. }) || old.fs_boundary_path() != planned {
@@ -519,23 +573,24 @@ pub fn relanded_handle_key(old_key: &str, planned: &Path, actual: &Path) -> Opti
     Some(old.sibling_from_fs_path(actual).to_canonical_url())
 }
 
-/// `key` が `ancestor` 自身か、その配下か（#1319）。
+/// Whether `key` is `ancestor` itself or under it (#1319).
 ///
-/// フォルダーを動かすと**配下の付与ぜんぶ**が付け替えの対象になる。「整理したらタグが全部
-/// 外れた」の主犯はこちらで、1 件ずつの移動より起きやすい。
+/// When a folder is moved, **all the assignments under it** become targets of re-attachment. This
+/// is the chief culprit of "after tidying up, all the tags came off", and happens more easily than
+/// a move of a single item.
 ///
-/// 判定に区切りを足すのは、正規 URL がセグメントを `/` で連ねた形（`file:///C:/work/a.txt`）
-/// だから。足さずに接頭辞一致にすると `file:///C:/work2` が `file:///C:/work` の配下に見え、
-/// 隣のフォルダーのタグまで巻き込む。
+/// A separator is added to the check because the canonical URL is a form chaining segments with `/`
+/// (`file:///C:/work/a.txt`). With a bare prefix match, `file:///C:/work2` would look like it is
+/// under `file:///C:/work`, and would drag in the tags of the neighboring folder.
 pub fn is_key_at_or_under(key: &str, ancestor: &str) -> bool {
     key == ancestor
         || (key.starts_with(ancestor) && key.as_bytes().get(ancestor.len()) == Some(&b'/'))
 }
 
-/// `key` の `ancestor` の部分を `new_ancestor` へ差し替える（#1319）。配下でなければ `None`。
+/// Replaces the `ancestor` part of `key` with `new_ancestor` (#1319). `None` if it is not under it.
 ///
-/// 残りのセグメントはそのまま繋ぐ。正規 URL はセグメント単位でパーセントエンコード済み
-/// （`file:///C:/My%20Docs/a.txt`）なので、切って繋いでも符号化が壊れない。
+/// The remaining segments are joined as they are. The canonical URL is already percent-encoded per
+/// segment (`file:///C:/My%20Docs/a.txt`), so cutting and joining does not break the encoding.
 pub fn rebase_identity_key(key: &str, ancestor: &str, new_ancestor: &str) -> Option<String> {
     if !is_key_at_or_under(key, ancestor) {
         return None;
@@ -543,10 +598,11 @@ pub fn rebase_identity_key(key: &str, ancestor: &str, new_ancestor: &str) -> Opt
     Some(format!("{new_ancestor}{}", &key[ancestor.len()..]))
 }
 
-/// フラット ID のクラウド（Google Drive / Box）で、`item.path` の ID から子パスを組む。
+/// For a flat-ID cloud (Google Drive / Box), builds the child path from the ID of `item.path`.
 ///
-/// child を組めない（カレントがそのサービスのパスでない等）ときは `item.path` をそのまま
-/// 解釈する。表示名セグメントは落ちるが、ID は保たれるので指す先は変わらない。
+/// When the child cannot be built (the current is not a path of that service, etc.), `item.path` is
+/// interpreted as it is. The display-name segment is dropped, but the ID is kept, so the target
+/// pointed to does not change.
 fn flat_id_child(current: &VirtualPath, name: &str, path: &Path, scheme: &str) -> VirtualPath {
     let raw = path.to_string_lossy();
     let file_id = raw.strip_prefix(scheme).unwrap_or(&raw);
@@ -564,9 +620,9 @@ fn flat_id_child(current: &VirtualPath, name: &str, path: &Path, scheme: &str) -
 mod tests {
     use super::*;
 
-    // ---- 場所の限定の「祖先の証人」（#1455）----
+    // ---- The "ancestor witness" of the location restriction (#1455) ----
 
-    /// 普通の一覧では、証人は項目の所在そのもの。
+    /// In an ordinary list, the witness is the item's location itself.
     #[test]
     fn a_witness_in_a_normal_listing_is_the_item_location() {
         let current = VirtualPath::from_string(r"C:\work");
@@ -577,55 +633,58 @@ mod tests {
         );
     }
 
-    /// フラット ID のクラウドを普通に辿っているときは、所在が祖先と表示名を連ねた形になる
-    /// ので、そのまま証人になる。
+    /// When walking an ordinary flat-ID cloud, the location has the form chaining ancestors and
+    /// display names, so it serves as the witness as it is.
     #[test]
     fn a_witness_on_a_flat_id_cloud_listing_keeps_the_ancestors() {
         let current = VirtualPath::from_string("gdrive://root:Google%20Drive/fld123:報告");
         let row = item("a.txt", "gdrive://abc123");
-        let witness = scope_witness(&current, &row).expect("導出できる");
+        let witness = scope_witness(&current, &row).expect("can be derived");
         assert!(
             witness.starts_with(&current.to_canonical_url()),
-            "祖先を含んでいない: {witness}"
+            "does not include the ancestors: {witness}"
         );
     }
 
-    /// **フラット ID のクラウドを基点にした検索では、行から祖先を復元できない。**
+    /// **In a search based at a flat-ID cloud, the ancestors cannot be restored from the row.**
     ///
-    /// `sibling_from_fs_path` が `gdrive://{id}` へ落とすためで、そのまま渡すと場所を
-    /// 限定したルールが検索結果でだけ一致しなくなる（通常の一覧では一致するのに）。
-    /// そこで**列挙が運んだ所在ロケーション**（#1947）から項目の子を組む。
+    /// This is because `sibling_from_fs_path` falls to `gdrive://{id}`, and passing it as it is
+    /// would make a rule with a restricted location fail to match only in search results (although
+    /// it matches in an ordinary list). So build the item's child from the **location carried by
+    /// the enumeration** (#1947).
     #[test]
     fn a_witness_in_a_search_over_a_flat_id_cloud_uses_the_carried_location() {
         let base = VirtualPath::from_string("gdrive://root:Google%20Drive");
         let current = search_over(&base);
-        // 走査は `報告` まで降りている。
+        // The scan has descended to `報告` ("report").
         let dir = base
             .google_drive_child("fld123", "報告")
-            .expect("Google Drive の子");
+            .expect("child of Google Drive");
         let row = located(item("a.txt", "gdrive://abc123"), Some(dir.clone()));
 
-        // 素の所在は祖先を失っている（ここが穴だった）。
+        // The bare location has lost its ancestors (this was the hole).
         assert_eq!(
             item_canonical_url(&current, &row).as_deref(),
             Some("gdrive://abc123")
         );
-        // 証人は運んだ所在の子＝通常閲覧と同じ値。基点より深い限定にも一致する。
+        // The witness is a child of the carried location = the same value as ordinary browsing. It
+        // also matches a restriction deeper than the base point.
         assert_eq!(
             scope_witness(&current, &row),
             item_canonical_url(&dir, &row),
-            "通常の一覧で組んだ所在と同じでなければならない"
+            "must be the same as the location built in an ordinary list"
         );
         assert!(
             is_key_at_or_under(
                 &scope_witness(&current, &row).unwrap(),
                 &dir.to_canonical_url()
             ),
-            "基点より深い限定の配下だと言えること"
+            "it must be possible to say it is under a restriction deeper than the base point"
         );
     }
 
-    /// 所在そのものが `None` なら**基点直下**。基点から組めば正確になる。
+    /// If the location itself is `None`, it is **directly under the base point**. Building from the
+    /// base point makes it accurate.
     #[test]
     fn a_witness_without_a_location_is_built_from_the_base() {
         let base = VirtualPath::from_string("gdrive://root:Google%20Drive");
@@ -637,10 +696,12 @@ mod tests {
         );
     }
 
-    /// 所在はあるのにロケーションを**運べなかった** producer では、従来どおり基点で代表する。
+    /// For a producer that has a location but **could not carry** the location, the base point
+    /// represents it as before.
     ///
-    /// ここで「基点直下」へ倒してはならない——導けなかったことを嘘の所在に化けさせると、
-    /// 限定の内側だと誤って言う（過剰付与）。
+    /// It must not be leaned to "directly under the base point" here——turning an inability to
+    /// derive into a false location would wrongly say it is inside the restriction
+    /// (over-assignment).
     #[test]
     fn a_witness_falls_back_to_the_base_when_the_walk_could_not_carry_a_location() {
         let base = VirtualPath::from_string("gdrive://root:Google%20Drive");
@@ -649,8 +710,9 @@ mod tests {
         assert_eq!(scope_witness(&current, &row), Some(base.to_canonical_url()));
     }
 
-    /// 階層パスの FS を基点にした検索では、行の所在が完全なので基点へ倒さない。倒すと、
-    /// 基点より深いフォルダーを指定したルールが配下の全項目へ広がってしまう。
+    /// In a search based at a hierarchical-path FS, the row's location is complete, so it is not
+    /// leaned to the base point. If it were, a rule specifying a folder deeper than the base point
+    /// would spread to every item under it.
     #[test]
     fn a_witness_in_a_search_over_a_hierarchical_fs_stays_on_the_item() {
         let current = VirtualPath::Search {
@@ -678,11 +740,12 @@ mod tests {
         )
     }
 
-    /// 走査が降りた先で見つかった行（#1947）。`location` が `None` なら「所在はあるのに
-    /// ロケーションを組めなかった」段を表す。
+    /// A row found where the scan descended (#1947). If `location` is `None`, it represents the
+    /// stage "there is a location but the location could not be built".
     ///
-    /// セグメントの名前は証人の導出には効かない（組むのはロケーションのほう）。「場所」列に
-    /// 出る値と証人が別の材料であることが、ここで区別できる。
+    /// The segment's name does not affect the derivation of the witness (what is built is the
+    /// location). That the value shown in the "Location" column and the witness are different
+    /// materials can be told apart here.
     fn located(item: FileItem, location: Option<VirtualPath>) -> FileItem {
         item.with_relative_dir(crate::domain::file_system::RelativeLocation::child(
             None, "報告", '/', location,
@@ -693,7 +756,7 @@ mod tests {
         VirtualPath::Physical(PathBuf::from(p))
     }
 
-    /// `base` を基点にした検索結果ロケーション（ペインのカレントと同じ値）。
+    /// The search-result location based at `base` (the same value as the pane's current).
     fn search_over(base: &VirtualPath) -> VirtualPath {
         VirtualPath::Search {
             base: Box::new(base.clone()),
@@ -704,36 +767,36 @@ mod tests {
     #[test]
     fn a_normal_folder_joins_the_name() {
         let url = item_canonical_url(&physical(r"C:\work"), &item("a.txt", r"C:\work\a.txt"))
-            .expect("普通のフォルダーは導出できる");
+            .expect("an ordinary folder can be derived");
         assert_eq!(url, physical(r"C:\work\a.txt").to_canonical_url());
     }
 
-    /// 合成一覧では `item.path` が完全なロケーション。`join` すると
-    /// `"pinned://\名前"` のようなどこも指さない文字列になる。
+    /// In a synthetic list, `item.path` is a complete location. `join` gives
+    /// a string pointing nowhere, such as `"pinned://\name"`.
     #[test]
     fn synthetic_listings_use_the_item_path() {
         let pinned = physical("pinned://");
-        let url = item_canonical_url(&pinned, &item("work", r"C:\work")).expect("ピン一覧");
+        let url = item_canonical_url(&pinned, &item("work", r"C:\work")).expect("pinned list");
         assert_eq!(url, physical(r"C:\work").to_canonical_url());
         assert!(!url.contains("pinned"));
     }
 
-    /// 検索結果の項目も実体を指す。ここを落とすと、検索結果の上で付けたタグが元の場所で
-    /// 付いていないように見える。
+    /// An item of a search result also points to an entity. If this is dropped, a tag attached on a
+    /// search result would look as if it were not attached at the original place.
     #[test]
     fn search_results_use_the_item_path() {
         let search = VirtualPath::from_string("search://file:///C:/work?q=report");
         assert!(
             matches!(search, VirtualPath::Search { .. }),
-            "検索 URL として解釈されること: {search:?}"
+            "must be interpreted as a search URL: {search:?}"
         );
-        let url =
-            item_canonical_url(&search, &item("a.txt", r"C:\work\sub\a.txt")).expect("検索結果");
+        let url = item_canonical_url(&search, &item("a.txt", r"C:\work\sub\a.txt"))
+            .expect("search results");
         assert_eq!(url, physical(r"C:\work\sub\a.txt").to_canonical_url());
     }
 
-    /// フラット ID のクラウドで `join(&item.name)` を使うと、表示名を ID の位置へ連結して
-    /// しまう（API は 404 を返す, #774）。ID から child を組むこと。
+    /// Using `join(&item.name)` for a flat-ID cloud concatenates the display name into the
+    /// position of the ID (the API returns 404, #774). Build the child from the ID.
     #[test]
     fn flat_id_clouds_address_by_id_not_by_display_name() {
         let current = VirtualPath::GoogleDrive {
@@ -741,10 +804,13 @@ mod tests {
         };
         let url = item_canonical_url(&current, &item("報告書.docx", "gdrive://abc123"))
             .expect("Google Drive");
-        assert!(url.contains("abc123"), "ID がキーに含まれること: {url}");
+        assert!(
+            url.contains("abc123"),
+            "the ID must be contained in the key: {url}"
+        );
         assert!(
             !url.contains("gdrive://root/%E5%A0%B1"),
-            "表示名を ID として連結してはならない: {url}"
+            "the display name must not be concatenated as the ID: {url}"
         );
 
         let current = VirtualPath::Box {
@@ -754,10 +820,11 @@ mod tests {
         assert!(url.contains("99887"), "{url}");
     }
 
-    /// タグのキー（#1317）は、フラット ID のクラウドでは**項目自身の ID だけ**になる。
+    /// The tag key (#1317) for a flat-ID cloud is **only the item's own ID**.
     ///
-    /// 「行ける場所」（表示名を連ねた形）をキーにすると、ファイルをリネームした瞬間にキーが
-    /// 変わって付けたタグが黙って外れる。検索結果から来た同じ項目とも食い違う。
+    /// If the "place you can navigate to" (the form chaining display names) were used as the key,
+    /// the key would change the moment the file is renamed and the attached tag would silently come
+    /// off. It would also disagree with the same item coming from a search result.
     #[test]
     fn the_tag_key_of_a_flat_id_cloud_item_is_just_its_id() {
         let browsing = VirtualPath::GoogleDrive {
@@ -765,12 +832,12 @@ mod tests {
         };
         let it = item("報告書.docx", "gdrive://abc123");
 
-        let navigable = item_canonical_url(&browsing, &it).expect("行ける場所");
-        let identity = item_identity_key(&browsing, &it).expect("同一性キー");
-        assert_ne!(navigable, identity, "2 つは別物であるべき");
+        let navigable = item_canonical_url(&browsing, &it).expect("navigable location");
+        let identity = item_identity_key(&browsing, &it).expect("identity key");
+        assert_ne!(navigable, identity, "the two should be different");
         assert_eq!(identity, "gdrive://abc123");
 
-        // リネーム後も同じキー。「行ける場所」のほうは変わってしまう。
+        // The same key even after a rename. The "place you can navigate to" side changes.
         let renamed = item("最終報告書.docx", "gdrive://abc123");
         assert_eq!(
             item_identity_key(&browsing, &renamed).as_deref(),
@@ -781,14 +848,14 @@ mod tests {
             Some(navigable.as_str())
         );
 
-        // 検索結果から来た同じ項目とも一致する。
+        // It also matches the same item coming from a search result.
         let search = VirtualPath::from_string("search://gdrive://root?q=report");
         assert_eq!(
             item_identity_key(&search, &it).as_deref(),
             Some("gdrive://abc123")
         );
 
-        // Box も同じ規則。
+        // Box follows the same rule.
         let box_dir = VirtualPath::Box {
             segments: vec![("0".into(), "Box".into())],
         };
@@ -798,7 +865,8 @@ mod tests {
         );
     }
 
-    /// ローカルではタグのキーと「行ける場所」は同じ（パスが同一性そのもの）。
+    /// Locally, the tag key and the "place you can navigate to" are the same (the path is the
+    /// identity itself).
     #[test]
     fn the_tag_key_of_a_local_item_matches_its_location() {
         let dir = physical(r"C:\work");
@@ -806,41 +874,52 @@ mod tests {
         assert_eq!(item_identity_key(&dir, &it), item_canonical_url(&dir, &it));
     }
 
-    /// 検索結果は「合成一覧」だが「横断集約一覧」ではない（#1644）。
+    /// A search result is a "synthetic list" but not a "cross-cutting aggregate list" (#1644).
     ///
-    /// 2 つを 1 つの述語で兼ねると、転送の出所 FS を**項目パスから**引き直すことになる。
-    /// 検索結果の項目パスはその項目自身の FS を表さない——ごみ箱基点の検索（#1586）の行は
-    /// `C:\$Recycle.Bin\…\$R…` というローカルの物理パスだが、基底 FS は `ShellFileSystem` で、
-    /// アーカイブ基点の検索の `書庫.zip\内部` を `from_string` はアーカイブとして解釈しない。
-    /// どちらも「基点を見なければ分からない」ので、検索は基底 1 つに委ねる側へ残す。
+    /// Using one predicate for both would mean re-fetching the transfer's source FS **from the item
+    /// path**. The item path of a search result does not represent the item's own FS——a row of a
+    /// search based at the Recycle Bin (#1586) is the local physical path `C:\$Recycle.Bin\…\$R…`,
+    /// but the base FS is `ShellFileSystem`, and `from_string` does not interpret
+    /// `archive.zip\inner` of a search based at an archive as an archive. Both "cannot be known
+    /// without looking at the base point", so search is left on the side that delegates to the
+    /// single base.
     #[test]
     fn a_search_listing_is_synthetic_but_not_cross_fs() {
         let search = VirtualPath::from_string("search://file:///C:/work?q=report");
         assert!(matches!(search, VirtualPath::Search { .. }), "{search:?}");
-        assert!(is_synthetic_listing(&search), "検索は合成一覧");
-        assert!(!is_cross_fs_listing(&search), "検索は横断集約一覧ではない");
+        assert!(
+            is_synthetic_listing(&search),
+            "a search is a synthetic list"
+        );
+        assert!(
+            !is_cross_fs_listing(&search),
+            "a search is not a cross-cutting aggregate list"
+        );
 
-        // ピン留めは両方とも真（項目ごとに FS が違いうる本命）。
+        // Pinned is true for both (the real thing, where the FS can differ per item).
         let pinned = physical("pinned://");
         assert!(is_synthetic_listing(&pinned));
         assert!(is_cross_fs_listing(&pinned));
 
-        // 同期フォルダー（#2440）も両方とも真（行は絶対ローカルパスで、行ごとに FS を引く）。
+        // A synced folder (#2440) is also true for both (the row is an absolute local path, and the
+        // FS is looked up per row).
         let synced = physical("sync://");
         assert!(is_synthetic_listing(&synced));
         assert!(is_cross_fs_listing(&synced));
 
-        // 普通のフォルダーはどちらでもない。
+        // An ordinary folder is neither.
         let dir = physical(r"C:\work");
         assert!(!is_synthetic_listing(&dir));
         assert!(!is_cross_fs_listing(&dir));
     }
 
-    /// タグの**集約**（`tag://{id}`）は両方とも真、**見出し**（`tag://`）はどちらも偽（#1318）。
+    /// The tag **aggregate** (`tag://{id}`) is true for both, and the **heading** (`tag://`) is
+    /// false for both (#1318).
     ///
-    /// 同じスキームの 2 段を 1 つの述語で兼ねてはいけない。見出しの子はタグそのもの
-    /// （実体を指さない合成ノード）なので、正規 URL の導出も転送の出所解決も成り立たない
-    /// ——`item_canonical_url` は見出しをセクションとして `None` に落とすのが正しい。
+    /// Two stages of the same scheme must not be served by one predicate. The heading's children
+    /// are the tags themselves (synthetic nodes not pointing to entities), so neither the
+    /// derivation of a canonical URL nor the resolution of the transfer's source holds ——it is
+    /// right for `item_canonical_url` to treat the heading as a section and drop it to `None`.
     #[test]
     fn a_tag_aggregate_is_cross_fs_but_its_section_header_is_not() {
         let aggregate = VirtualPath::from_string("tag://t1");
@@ -848,30 +927,41 @@ mod tests {
             matches!(aggregate, VirtualPath::TagQuery { .. }),
             "{aggregate:?}"
         );
-        assert!(is_synthetic_listing(&aggregate), "集約は合成一覧");
-        assert!(is_cross_fs_listing(&aggregate), "集約は横断集約一覧");
+        assert!(
+            is_synthetic_listing(&aggregate),
+            "an aggregate is a synthetic list"
+        );
+        assert!(
+            is_cross_fs_listing(&aggregate),
+            "an aggregate is a cross-cutting aggregate list"
+        );
 
         let header = VirtualPath::from_string("tag://");
         assert!(matches!(header, VirtualPath::Physical(_)), "{header:?}");
-        assert!(!is_synthetic_listing(&header), "見出しは合成一覧ではない");
+        assert!(
+            !is_synthetic_listing(&header),
+            "a heading is not a synthetic list"
+        );
         assert!(
             !is_cross_fs_listing(&header),
-            "見出しは横断集約一覧ではない"
+            "a heading is not a cross-cutting aggregate list"
         );
         assert_eq!(
             item_canonical_url(&header, &item("作業中", "tag://t1")),
             None,
-            "見出しの子は正規 URL を持たない（セクションとして対象外）"
+            "a heading's child has no canonical URL (out of scope as a section)"
         );
     }
 
-    /// セクション見出しの配下は導出できない。個別列挙ではなくレジストリへ委ねているので、
-    /// セクションが増えてもここは変わらない（#658 で `wsl://` を取りこぼした）。
+    /// Under a section heading nothing can be derived. The decision is left to the registry, not an
+    /// individual enumeration, so this does not change when sections are added (`wsl://` was missed
+    /// in #658).
     #[test]
     fn section_headers_yield_nothing() {
         for spec in super::super::section_specs() {
-            // ホームとピン留めは別扱い（ピンは合成一覧、ホームは子を持たない）。同期フォルダー
-            // （#2440）もピンと同じ合成一覧で、行は自身の絶対パスが正規 URL になる。
+            // Home and pins are treated separately (a pin is a synthetic list, and Home has no
+            // children). A synced folder (#2440) is also a synthetic list like a pin, and the row's
+            // own absolute path is the canonical URL.
             if spec.root_path == "pinned://" || spec.root_path == "sync://" {
                 continue;
             }
@@ -888,7 +978,7 @@ mod tests {
                 &item("OneDrive", r"C:\Users\x\OneDrive")
             ),
             Some(physical(r"C:\Users\x\OneDrive").to_canonical_url()),
-            "同期フォルダーの行は自身の絶対パスが正規 URL（ピンと同じ合成一覧）"
+            "a synced-folder row's own absolute path is its canonical URL (a synthetic list like pins)"
         );
         assert_eq!(
             item_canonical_url(
@@ -899,10 +989,11 @@ mod tests {
         );
     }
 
-    // ===== 移動・リネームへの追従（#1319） =====
+    // ===== Follow-up on move and rename (#1319) =====
 
-    /// 宛先の名前は**実績**から取る。投入時に決められない（一意名の解決 `a (2).txt` は
-    /// ワーカー側で起きる）ので、投入した名前で組むと存在しないキーへタグが移る。
+    /// The destination's name is taken from the **results**. It cannot be decided at submission
+    /// (the resolution of a unique name `a (2).txt` happens on the worker side), so building with
+    /// the submitted name would move the tag to a nonexistent key.
     #[test]
     fn a_transferred_key_takes_its_name_from_the_actual_destination() {
         let key = transferred_identity_key(
@@ -910,12 +1001,13 @@ mod tests {
             &[],
             std::path::Path::new(r"C:\dst\a (2).txt"),
         )
-        .expect("導けるはず");
+        .expect("should be derivable");
         assert_eq!(key, physical(r"C:\dst\a (2).txt").to_canonical_url());
     }
 
-    /// 階層再現（#1645）の配置を通す。通さないと、**追従だけが黙って平坦化する**
-    /// ——別フォルダーの同名ファイル 2 件が 1 つのキーへ集まり、片方のタグが消える。
+    /// Pass the placement of hierarchy preservation (#1645). If not passed, **only the follow-up
+    /// silently flattens** ——two files of the same name from different folders gather into one key,
+    /// and one of the tags disappears.
     #[test]
     fn a_transferred_key_goes_under_the_recreated_hierarchy() {
         let key = transferred_identity_key(
@@ -923,29 +1015,31 @@ mod tests {
             &["2024".to_string(), "Q1".to_string()],
             std::path::Path::new(r"C:\dst\2024\Q1\a.txt"),
         )
-        .expect("導けるはず");
+        .expect("should be derivable");
         assert_eq!(key, physical(r"C:\dst\2024\Q1\a.txt").to_canonical_url());
     }
 
-    /// 接続型 FS は境界パス（`/home/alice/a.txt`）と正規 URL（`sftp://host/home/alice/a.txt`）が
-    /// 別物。名前だけを実績から取り、キーは**宛先ロケーション**の側から組む。
+    /// For a connection file system, the boundary path (`/home/alice/a.txt`) and the canonical URL
+    /// (`sftp://host/home/alice/a.txt`) are different things. Take only the name from the results,
+    /// and build the key from the **destination location** side.
     #[test]
     fn a_transferred_key_on_a_connection_fs_is_built_from_the_destination_location() {
         let dest = VirtualPath::from_string("sftp://host/home/alice");
         assert!(matches!(dest, VirtualPath::Sftp { .. }), "{dest:?}");
         let key = transferred_identity_key(&dest, &[], std::path::Path::new("/home/alice/a.txt"))
-            .expect("導けるはず");
+            .expect("should be derivable");
         assert_eq!(
             key,
             dest.join("a.txt")
-                .expect("配下を持つ場所")
+                .expect("a place that has children")
                 .to_canonical_url()
         );
         assert!(key.starts_with("sftp://"), "{key}");
     }
 
-    /// 宛先がフラット ID のクラウドなら追従しない。ID は宛先ディレクトリと名前からは組めず、
-    /// 取り違えると実在しないキーへタグが付く（元のファイルからは消える）。
+    /// Do not follow if the destination is a flat-ID cloud. The ID cannot be built from the
+    /// destination directory and the name, and if mistaken, the tag is attached to a nonexistent
+    /// key (it disappears from the original file).
     #[test]
     fn a_flat_id_destination_is_not_followed() {
         let gdrive = VirtualPath::GoogleDrive {
@@ -964,7 +1058,8 @@ mod tests {
         );
     }
 
-    /// 合成一覧（`pinned://` / `tag://{id}` / 検索結果）は実体を持たないので宛先にならない。
+    /// A synthetic list (`pinned://` / `tag://{id}` / search results) has no entity, so it cannot
+    /// be a destination.
     #[test]
     fn a_synthetic_listing_is_never_a_transfer_destination() {
         for dest in [
@@ -980,24 +1075,28 @@ mod tests {
         }
     }
 
-    /// **共有リンクを表示中の一覧の行は、行のパスがそのままロケーション**（#1808）。
+    /// **For a row of a list showing a sharing link, the row's path is the location as it is**
+    /// (#1808).
     ///
-    /// 共有リンクには配下が無いので `join` は `None` を返す。ここで無理に組むと、ピン留めと
-    /// タグのキーが**どこも指さない「別の共有 URL」**になる（フラット ID のクラウドで
-    /// `join(&item.name)` が壊れるのと同じ形）。共有リンク経由の一覧の行は Graph の `webUrl`
-    /// ＝解決済みの正規 URL なので、そちらを使えば通常閲覧時と同じキーになる。
+    /// A sharing link has nothing under it, so `join` returns `None`. Forcing a build here would
+    /// make the pin and tag keys **"another sharing URL" pointing nowhere** (the same shape as
+    /// `join(&item.name)` breaking on a flat-ID cloud). A row of a list through a sharing link is
+    /// Graph's `webUrl` = the resolved canonical URL, so using that gives the same key as ordinary
+    /// browsing.
     #[test]
     fn a_row_under_a_sharing_link_keeps_its_own_location() {
         let share =
             VirtualPath::from_string("https://contoso.sharepoint.com/:f:/s/Team/Ec12345?e=abcd");
         assert!(share.is_opaque_sharing_location(), "{share:?}");
         let row = "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Reports/Q1.xlsx";
-        let location = child_location_of(&share, "Q1.xlsx", Path::new(row)).expect("導ける");
+        let location =
+            child_location_of(&share, "Q1.xlsx", Path::new(row)).expect("can be derived");
         assert_eq!(location, VirtualPath::from_string(row));
-        // 共有リンクへ名前を連ねた値になっていないこと。等値比較だけだと期待値の書き換えで
-        // 通ってしまうので、判定が外れていることも見る。
+        // That it is not a value chaining a name onto the sharing link. An equality comparison
+        // alone would pass by rewriting the expectation, so also check that the decision is off.
         assert!(!location.is_opaque_sharing_location(), "{location:?}");
-        // 同じ場所を通常閲覧（解決済み URL のタブ）で見たときと同じキーになる。
+        // It becomes the same key as when the same place is viewed in ordinary browsing (a tab of
+        // the resolved URL).
         let resolved = VirtualPath::from_string(
             "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Reports",
         );
@@ -1007,9 +1106,10 @@ mod tests {
         );
     }
 
-    /// 宛先が共有リンクなら追従しない（#1808）。配下を持たない場所へは転送先のキーを組めず、
-    /// 組むと「別の共有 URL」というどこも指さないキーへタグが流れる（フラット ID のクラウドを
-    /// `None` にしているのと同じ理由）。
+    /// Do not follow if the destination is a sharing link (#1808). The transfer destination's key
+    /// cannot be built for a place with nothing under it, and building one would send the tag to a
+    /// key pointing nowhere, "another sharing URL" (the same reason as making flat-ID clouds
+    /// `None`).
     #[test]
     fn a_transferred_key_into_a_sharing_link_is_not_derivable() {
         let share =
@@ -1018,57 +1118,65 @@ mod tests {
             transferred_identity_key(&share, &[], Path::new("a.txt")),
             None,
         );
-        // 途中のセグメント（`rel_dir`）で落ちる形も同じ。
+        // The form that fails at an intermediate segment (`rel_dir`) is the same.
         assert_eq!(
             transferred_identity_key(&share, &["sub".to_string()], Path::new("a.txt")),
             None,
         );
     }
 
-    /// 接続型 FS のフォルダー行を**ロケーション**として取り出すとき、出所のスキームを保つ。
+    /// When taking out a folder row of a connection file system as a **location**, keep the source
+    /// scheme.
     ///
-    /// 項目パスは FS 境界形（`/home/alice/sub`）なので、`from_string` するだけでは `Physical` に
-    /// 化ける。境界形は同じなので転送そのものは成功してしまい、**タグの追従だけが
-    /// `file:///home/…` という誰も指さないキーへ流れる**（PR #1775 レビュー P2）。
+    /// The item path is an FS boundary form (`/home/alice/sub`), so just `from_string` turns it
+    /// into `Physical`. The boundary form is the same, so the transfer itself succeeds, and **only
+    /// the tag follow-up flows into the key `file:///home/…`, which nobody points to** (PR #1775
+    /// review P2).
     #[test]
     fn a_connection_fs_row_keeps_its_scheme_as_a_location() {
         let current = VirtualPath::from_string("sftp://host/home/alice");
-        let row = child_location_of(&current, "sub", Path::new("/home/alice/sub")).expect("導ける");
+        let row = child_location_of(&current, "sub", Path::new("/home/alice/sub"))
+            .expect("can be derived");
         assert!(matches!(row, VirtualPath::Sftp { .. }), "{row:?}");
-        // 境界形は素の解釈と同じ（転送の宛先は変わらない＝この差は転送では見えない）。
+        // The boundary form is the same as the plain interpretation (the transfer destination does
+        // not change = this difference is not visible in the transfer).
         assert_eq!(row.fs_boundary_path(), PathBuf::from("/home/alice/sub"));
         assert!(matches!(
             VirtualPath::from_string("/home/alice/sub"),
             VirtualPath::Physical(_)
         ));
-        // 宛先ロケーションとして使えば、追従先も `sftp://` のまま。
+        // If used as the destination location, the follow-up destination stays `sftp://` too.
         let key = transferred_identity_key(&row, &[], Path::new("/home/alice/sub/a.txt"))
-            .expect("導ける");
+            .expect("can be derived");
         assert!(key.starts_with("sftp://"), "{key}");
     }
 
-    /// **検索結果の行が、通常閲覧と同じ同一性キーになる**（#1774）。
+    /// **A search-result row gets the same identity key as ordinary browsing** (#1774).
     ///
-    /// 行が持つ `path` は基底 FS の境界パス（`/home/alice/a.txt`）で、その項目自身の正規 URL
-    /// ではない。`from_string` するだけだと `file:///%2Fhome%2Falice%2Fa.txt` という
-    /// `Physical` になり、**同じファイルなのに閲覧中と検索中でタグの付け先が変わる**。
+    /// The `path` a row holds is the base FS's boundary path (`/home/alice/a.txt`), not that item's
+    /// own canonical URL. With only `from_string` it becomes `Physical` as
+    /// `file:///%2Fhome%2Falice%2Fa.txt`, and **the tag's attachment target changes between
+    /// browsing and searching although it is the same file**.
     #[test]
     fn a_search_row_on_a_connection_fs_matches_the_browsing_key() {
         let dir = VirtualPath::from_string("sftp://host/home/alice");
         let it = item("a.txt", "/home/alice/a.txt");
 
-        let browsing = item_identity_key(&dir, &it).expect("閲覧中の項目");
-        let search = item_identity_key(&search_over(&dir), &it).expect("検索結果の項目");
+        let browsing = item_identity_key(&dir, &it).expect("item being browsed");
+        let search =
+            item_identity_key(&search_over(&dir), &it).expect("item in the search results");
         assert_eq!(search, browsing);
         assert!(search.starts_with("sftp://"), "{search}");
-        // 素の解釈はローカルパスに化ける（この差が本 Issue の実体）。
+        // The plain interpretation turns into a local path (this difference is the substance of
+        // this Issue).
         assert!(matches!(
             VirtualPath::from_string("/home/alice/a.txt"),
             VirtualPath::Physical(_)
         ));
     }
 
-    /// アーカイブ基点も同じ。境界形は書庫内の内部パスで、スキームを持たない。
+    /// A base point at an archive is the same. The boundary form is the internal path inside the
+    /// archive and has no scheme.
     #[test]
     fn a_search_row_inside_an_archive_matches_the_browsing_key() {
         let dir = VirtualPath::Archive {
@@ -1077,14 +1185,16 @@ mod tests {
         };
         let it = item("a.txt", "sub/a.txt");
 
-        let browsing = item_identity_key(&dir, &it).expect("閲覧中の項目");
-        let search = item_identity_key(&search_over(&dir), &it).expect("検索結果の項目");
+        let browsing = item_identity_key(&dir, &it).expect("item being browsed");
+        let search =
+            item_identity_key(&search_over(&dir), &it).expect("item in the search results");
         assert_eq!(search, browsing);
         assert!(search.starts_with("archive://"), "{search}");
     }
 
-    /// 境界形と正規 URL が一致する基点（ローカル・URL 系クラウド・フラット ID・ごみ箱）では
-    /// **値が変わらない**。復元を全域関数にしたので、ここが崩れると全基点が巻き添えになる。
+    /// For a base point where the boundary form and the canonical URL match (local, URL-based
+    /// clouds, flat ID, the Recycle Bin), **the value does not change**. The restoration was made a
+    /// total function, so if this breaks, every base point is dragged along.
     #[test]
     fn a_search_row_on_a_plain_base_keeps_the_item_path() {
         let cases = [
@@ -1101,7 +1211,8 @@ mod tests {
                 "報告書.docx",
                 "gdrive://abc123",
             ),
-            // ごみ箱を基点にした検索（#1586）。列挙が返す子はシェルの解析名ではなく絶対パス。
+            // A search based at the Recycle Bin (#1586). The children the enumeration returns are
+            // absolute paths, not the shell's parsing names.
             (
                 VirtualPath::Shell("::{645FF040-5081-101B-9F08-00AA002F954E}".into()),
                 "$RXYZ.txt",
@@ -1110,7 +1221,8 @@ mod tests {
         ];
         for (base, name, path) in cases {
             let it = item(name, path);
-            let key = item_identity_key(&search_over(&base), &it).expect("検索結果の項目");
+            let key =
+                item_identity_key(&search_over(&base), &it).expect("item in the search results");
             assert_eq!(
                 key,
                 VirtualPath::from_string(path).to_canonical_url(),
@@ -1119,28 +1231,31 @@ mod tests {
         }
     }
 
-    /// フラット ID のクラウドのフォルダー行は、表示名ではなく ID で子を組む（従来の規約）。
+    /// A folder row of a flat-ID cloud builds its child with the ID, not the display name (the
+    /// existing convention).
     #[test]
     fn a_flat_id_row_keeps_addressing_by_id() {
         let current = VirtualPath::GoogleDrive {
             segments: vec![("root".into(), "Google Drive".into())],
         };
-        let row =
-            child_location_of(&current, "報告書", Path::new("gdrive://abc123")).expect("導ける");
+        let row = child_location_of(&current, "報告書", Path::new("gdrive://abc123"))
+            .expect("can be derived");
         assert!(matches!(row, VirtualPath::GoogleDrive { .. }), "{row:?}");
-        // 境界形は末尾の実 ID。表示名を id の位置へ連結してしまうと API が 404 を返す。
+        // The boundary form is the real ID at the end. Concatenating the display name into the
+        // position of the id makes the API return 404.
         assert_eq!(row.fs_boundary_path(), PathBuf::from("abc123"));
     }
 
-    /// pCloud も同じ規約（#2534）: 行の `pcloud://{種別接頭辞込みの id}` から子を組み、
-    /// 境界形は末尾の id、同一性キーはその id だけ。
+    /// pCloud follows the same convention (#2534): build the child from the row's `pcloud://{id
+    /// including the kind prefix}`, the boundary form is the trailing id, and the identity key is
+    /// only that id.
     #[test]
     fn a_pcloud_row_keeps_addressing_by_prefixed_id() {
         let current = VirtualPath::PCloud {
             segments: vec![("d0".into(), "pCloud".into())],
         };
-        let row =
-            child_location_of(&current, "報告書", Path::new("pcloud://d123")).expect("導ける");
+        let row = child_location_of(&current, "報告書", Path::new("pcloud://d123"))
+            .expect("can be derived");
         assert!(matches!(row, VirtualPath::PCloud { .. }), "{row:?}");
         assert_eq!(row.fs_boundary_path(), PathBuf::from("d123"));
 
@@ -1153,9 +1268,9 @@ mod tests {
             location_identity_key(&row).as_deref(),
             Some("pcloud://d123")
         );
-        // リネームでも ID は変わらないのでキーは動かない。
+        // The ID does not change even on rename, so the key does not move.
         assert_eq!(renamed_identity_key("pcloud://f456", "new.txt"), None);
-        // 作り直して着地した項目は実績の id からキーを組む。
+        // An item that was recreated and landed builds its key from the id of the results.
         assert_eq!(
             relanded_flat_id_key("pcloud://f11", Path::new("f11"), Path::new("f22")),
             Some(VirtualPath::from_string("pcloud://f22").to_canonical_url())
@@ -1171,8 +1286,8 @@ mod tests {
         );
     }
 
-    /// フラット ID のクラウドはリネームでキーが変わらない。`None` は「導けない」ではなく
-    /// 「付け替える必要が無い」を表す（P1 が ID をキーに選んだ理由そのもの）。
+    /// A flat-ID cloud's key does not change on rename. `None` represents not "cannot be derived"
+    /// but "no need to re-attach" (exactly the reason P1 chose the ID as the key).
     #[test]
     fn renaming_a_flat_id_item_does_not_move_its_key() {
         assert_eq!(
@@ -1180,15 +1295,16 @@ mod tests {
             None
         );
         assert_eq!(renamed_identity_key("box://99887", "new.docx"), None);
-        // MEGA はハンドルの連鎖がキー。改名してもハンドルは変わらない（#2536）。
+        // For MEGA the key is the chain of handles. The handle does not change on rename (#2536).
         assert_eq!(
             renamed_identity_key("mega://alice@example.com/AbCd1234/EfGh5678", "new.docx"),
             None
         );
     }
 
-    /// #2508: フラット ID のクラウドへ作り直して着地した項目は、実績の ID からキーを組む。
-    /// 記録上の着地は裸の ID でも `gdrive://{id}` でも同じ項目とみなす。
+    /// #2508: an item that was recreated and landed in a flat-ID cloud builds its key from the ID
+    /// of the results. The recorded landing is regarded as the same item whether it is a bare ID or
+    /// `gdrive://{id}`.
     #[test]
     fn a_relanded_flat_id_key_is_built_from_the_actual_id() {
         let new_key = VirtualPath::from_string("gdrive://new1").to_canonical_url();
@@ -1215,8 +1331,8 @@ mod tests {
         );
     }
 
-    /// #2764: MEGA へ作り直して着地した項目は、実績の新しいハンドルからキーを組む。
-    /// 落ちる条件: 新しいハンドルで組まない。
+    /// #2764: an item that was recreated and landed in MEGA builds its key from the new handle of
+    /// the results. Fails when: the key is not built from the new handle.
     #[test]
     fn a_relanded_handle_key_is_built_from_the_actual_handle() {
         assert_eq!(
@@ -1232,7 +1348,8 @@ mod tests {
         );
     }
 
-    /// #2764: 別の項目・名前の形の着地・MEGA でない旧キーは対象外。
+    /// #2764: another item, a landing in the form of a name, and an old key that is not MEGA's are
+    /// out of scope.
     #[test]
     fn a_relanded_handle_key_needs_the_same_item_and_a_handle_landing() {
         let old = "mega://me@example.com/DIRA0001/SUBC0003";
@@ -1268,7 +1385,8 @@ mod tests {
         }
     }
 
-    /// #2508: 別の項目（ID が違う）・ID でない着地・パスで組めるキーは対象外。
+    /// #2508: another item (a different ID), a landing that is not an ID, and a key that can be
+    /// built from a path are out of scope.
     #[test]
     fn a_relanded_flat_id_key_needs_the_same_item_and_an_id_landing() {
         assert_eq!(
@@ -1290,8 +1408,9 @@ mod tests {
         );
     }
 
-    /// フォルダーを動かすと**配下の付与ぜんぶ**が付け替えの対象になる。1 件ずつの移動より
-    /// 起きやすい経路で、「整理したらタグが全部外れた」の主犯。
+    /// When a folder is moved, **all the assignments under it** become targets of re-attachment.
+    /// This is a route that happens more easily than a move of a single item, and the chief culprit
+    /// of "after tidying up, all the tags came off".
     #[test]
     fn descendant_keys_move_with_their_folder() {
         let from = physical(r"C:\work").to_canonical_url();
@@ -1307,23 +1426,21 @@ mod tests {
                     .as_str()
             )
         );
-        // フォルダー自身も対象。
+        // The folder itself is also a target.
         assert_eq!(
             rebase_identity_key(&from, &from, &to).as_deref(),
             Some(to.as_str())
         );
     }
 
-    /// 区切りを足さずに接頭辞一致で判定すると、名前が伸びただけの**隣のフォルダー**を
-    /// 配下と読む。`C:\work2` のタグが `C:\work` の移動で巻き込まれることになる。
+    /// If judged by a prefix match without adding a separator, the **neighboring folder** whose
+    /// name merely got longer is read as under it. The tag of `C:\work2` would be dragged in by the
+    /// move of `C:\work`.
     #[test]
     fn a_sibling_with_a_longer_name_is_not_under_the_folder() {
         let from = physical(r"C:\work").to_canonical_url();
         let sibling = physical(r"C:\work2\a.txt").to_canonical_url();
-        assert!(
-            sibling.starts_with(&from),
-            "接頭辞としては一致する: {sibling}"
-        );
+        assert!(sibling.starts_with(&from), "matches as a prefix: {sibling}");
         assert!(!is_key_at_or_under(&sibling, &from));
         assert_eq!(
             rebase_identity_key(&sibling, &from, &physical(r"D:\x").to_canonical_url()),
@@ -1331,9 +1448,10 @@ mod tests {
         );
     }
 
-    // ---- 検索結果からの複製先（#2261） ----
+    // ---- Duplication destination from a search result (#2261) ----
 
-    /// ローカル基点: 行の境界パスから親を直接切り出す。`relative_dir` が無くても組める。
+    /// Local base point: the parent is cut out directly from the row's boundary path. It can be
+    /// built even without `relative_dir`.
     #[test]
     fn search_hit_parent_uses_the_rows_own_path_on_a_local_base() {
         let base = physical(r"C:\base");
@@ -1345,7 +1463,8 @@ mod tests {
         );
     }
 
-    /// SFTP 基点: 階層パスなので親は行の境界パスから求まる。
+    /// SFTP base point: it is a hierarchical path, so the parent is obtained from the row's
+    /// boundary path.
     #[test]
     fn search_hit_parent_uses_the_rows_own_path_on_an_sftp_base() {
         let base = VirtualPath::Sftp {
@@ -1367,19 +1486,21 @@ mod tests {
         );
     }
 
-    /// Google Drive 基点で所在ロケーションが運ばれていれば、それが複製先になる。
+    /// With a Google Drive base point, if the location is carried, that becomes the duplication
+    /// destination.
     #[test]
     fn search_hit_parent_uses_the_carried_location_on_a_flat_id_base() {
         let base = VirtualPath::from_string("gdrive://root:Google%20Drive");
         let current = search_over(&base);
         let dir = base
             .google_drive_child("fld123", "報告")
-            .expect("Google Drive の子");
+            .expect("child of Google Drive");
         let row = located(item("a.txt", "gdrive://abc123"), Some(dir.clone()));
         assert_eq!(search_hit_parent(&current, &row), Some(dir));
     }
 
-    /// Google Drive 基点で `relative_dir` が `None`（＝基点直下）なら、複製先は基点そのもの。
+    /// With a Google Drive base point, if `relative_dir` is `None` (= directly under the base
+    /// point), the duplication destination is the base point itself.
     #[test]
     fn search_hit_parent_falls_back_to_the_base_when_relative_dir_is_absent() {
         let base = VirtualPath::from_string("gdrive://root:Google%20Drive");
@@ -1388,7 +1509,8 @@ mod tests {
         assert_eq!(search_hit_parent(&current, &row), Some(base));
     }
 
-    /// Google Drive 基点で所在は運ばれているが `location()` が組めていなければ `None`。
+    /// With a Google Drive base point, `None` if the location is carried but `location()` could not
+    /// be built.
     #[test]
     fn search_hit_parent_is_none_when_the_carried_location_is_missing() {
         let base = VirtualPath::from_string("gdrive://root:Google%20Drive");
@@ -1397,7 +1519,7 @@ mod tests {
         assert_eq!(search_hit_parent(&current, &row), None);
     }
 
-    /// ごみ箱を基点にした検索では複製先を組まない。
+    /// A search based at the Recycle Bin does not build a duplication destination.
     #[test]
     fn search_hit_parent_is_none_over_the_recycle_bin() {
         let base =
@@ -1407,7 +1529,7 @@ mod tests {
         assert_eq!(search_hit_parent(&current, &row), None);
     }
 
-    /// 検索結果でないカレントでは `None`。
+    /// `None` for a current that is not a search result.
     #[test]
     fn search_hit_parent_is_none_outside_a_search_view() {
         let current = physical(r"C:\work");
@@ -1415,7 +1537,7 @@ mod tests {
         assert_eq!(search_hit_parent(&current, &row), None);
     }
 
-    // ---- 行の境界パスからのロケーション（#2434）----
+    // ---- Location from the row's boundary path (#2434) ----
 
     #[test]
     fn row_location_keeps_sftp_scheme_host_and_port() {
@@ -1428,8 +1550,9 @@ mod tests {
         );
     }
 
-    /// Seafile のルート直下の行は表示名（ライブラリ名）が境界パスの区間（repo_id）と違う
-    /// （#2537）。同一性キーは行の境界パスから組み、同名ライブラリを同じキーに畳まない。
+    /// A row directly under the Seafile root has a display name (library name) different from the
+    /// boundary path's segment (repo_id) (#2537). The identity key is built from the row's boundary
+    /// path, so libraries with the same name are not folded into the same key.
     #[test]
     fn child_location_of_seafile_library_uses_the_row_path_not_the_name() {
         let root = VirtualPath::from_string("seafilehttp://tester@example.com@127.0.0.1:8000/");
@@ -1438,13 +1561,13 @@ mod tests {
             "probe-lib",
             Path::new("/92d6b725-ac7d-4183-ab14-715cd3f882cd"),
         )
-        .expect("Seafile の行は所在を持つ");
+        .expect("a Seafile row has a location");
         let b = child_location_of(
             &root,
             "probe-lib",
             Path::new("/f49b15df-fa2a-48fb-8a88-c16fc2134248"),
         )
-        .expect("Seafile の行は所在を持つ");
+        .expect("a Seafile row has a location");
         assert_eq!(
             a.to_canonical_url(),
             "seafilehttp://tester@example.com@127.0.0.1:8000/92d6b725-ac7d-4183-ab14-715cd3f882cd"
@@ -1452,8 +1575,8 @@ mod tests {
         assert_ne!(a.to_canonical_url(), b.to_canonical_url());
     }
 
-    /// MEGA へ転送した項目の追従キーは組めない（宛先の区間はハンドルで、名前から合成すると
-    /// 実在しないキーへタグが流れる, #2536）。
+    /// The follow-up key of an item transferred to MEGA cannot be built (the destination's segment
+    /// is a handle, and composing it from the name would send the tag to a nonexistent key, #2536).
     #[test]
     fn transferred_identity_key_into_mega_is_not_derived() {
         let dest = VirtualPath::from_string("mega://alice@example.com/AbCd1234");
@@ -1471,12 +1594,13 @@ mod tests {
         );
     }
 
-    /// ネイティブ移動の実宛先（`/<連鎖>/<元のハンドル>`）は、一覧の行が導くキーと一致する（#2755）。
+    /// The actual destination of a native move (`/<chain>/<original handle>`) matches the key the
+    /// list row derives (#2755).
     #[test]
     fn natively_moved_identity_key_into_mega_uses_the_landed_chain() {
         let dest = VirtualPath::from_string("mega://alice@example.com/DIRB0002");
         let expected = identity_key_of(&dest, "a.txt", Path::new("/DIRB0002/FILE0001"))
-            .expect("行のキーは導ける");
+            .expect("the row's key can be derived");
         let key = natively_moved_identity_key(&dest, &[], Path::new("/DIRB0002/FILE0001"));
         assert_eq!(key.as_deref(), Some(expected.as_str()));
         assert_eq!(
@@ -1489,7 +1613,8 @@ mod tests {
         );
     }
 
-    /// 最後の区間が名前の形（ストリーミングの合成パス）なら組まない（#2755）。
+    /// Not built if the last segment has the form of a name (a synthetic path of streaming)
+    /// (#2755).
     #[test]
     fn natively_moved_identity_key_rejects_a_name_shaped_tail() {
         let dest = VirtualPath::from_string("mega://alice@example.com/DIRB0002");
@@ -1499,7 +1624,7 @@ mod tests {
         );
     }
 
-    /// MEGA 以外は [`transferred_identity_key`] と同じ（#2755）。
+    /// Other than MEGA, it is the same as [`transferred_identity_key`] (#2755).
     #[test]
     fn natively_moved_identity_key_defers_to_the_transfer_rule_outside_mega() {
         let dest = physical(r"C:\dst");
@@ -1517,22 +1642,23 @@ mod tests {
         );
     }
 
-    /// MEGA は**全階層で**表示名が境界パスの区間（ノードハンドル）と違う。名前で join すると
-    /// 同名のノードが同じ同一性キーに畳まれ、ハンドルでない区間も組んでしまう（#2536）。
+    /// In MEGA, the display name differs from the boundary path's segment (node handle) **at every
+    /// level**. Joining by name would fold nodes of the same name into the same identity key, and
+    /// also build a segment that is not a handle (#2536).
     #[test]
     fn child_location_of_mega_uses_the_row_path_not_the_name() {
         let root = VirtualPath::from_string("mega://alice@example.com/");
         let a = child_location_of(&root, "report.txt", Path::new("/AbCd1234"))
-            .expect("MEGA の行は所在を持つ");
+            .expect("a MEGA row has a location");
         let b = child_location_of(&root, "report.txt", Path::new("/EfGh5678"))
-            .expect("MEGA の行は所在を持つ");
+            .expect("a MEGA row has a location");
         assert_eq!(a.to_canonical_url(), "mega://alice@example.com/AbCd1234");
         assert_ne!(a.to_canonical_url(), b.to_canonical_url());
 
-        // 深い階層でも同じ（Seafile はルート直下だけだった）。
+        // The same at deeper levels (Seafile was only directly under the root).
         let dir = VirtualPath::from_string("mega://alice@example.com/AbCd1234");
         let c = child_location_of(&dir, "report.txt", Path::new("/AbCd1234/IjKl9012"))
-            .expect("MEGA の行は所在を持つ");
+            .expect("a MEGA row has a location");
         assert_eq!(
             c.to_canonical_url(),
             "mega://alice@example.com/AbCd1234/IjKl9012"
@@ -1578,7 +1704,8 @@ mod tests {
         );
     }
 
-    /// `from_string` に落ちる場所では値が従来と同一（退行の見張り）。
+    /// For a place that falls to `from_string`, the value is identical to before (a watch against
+    /// regression).
     #[test]
     fn row_location_is_unchanged_where_the_boundary_form_is_canonical() {
         let cases: &[(VirtualPath, &str)] = &[

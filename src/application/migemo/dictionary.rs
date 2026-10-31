@@ -1,30 +1,33 @@
-//! migemo 辞書（読み → 単語）の保持と前方一致引き（#864）。
+//! The migemo dictionary (reading -> words): storage and prefix lookup (#864).
 //!
-//! 辞書ファイルは 1 行 1 読みの `読み(ひらがな)\t単語1\t単語2…` というテキスト。
-//! 実在する 2 つの配布物で**行の並びが違う**（BSD 版の yet-another-migemo-dict は読み順、
-//! GPL 版の migemo-dict-latest は読みの長い順）ため、ファイルの順序に依存せず
-//! [`BTreeMap`] へ入れ直してから引く。ソート済みを前提にストリームで舐める実装にすると、
-//! 片方の辞書でだけ何も引けなくなる。
+//! The dictionary file is text with one reading per line: `読み(ひらがな)\t単語1\t単語2…` (a hiragana
+//! reading, then tab-separated words). The two real distributions **order their lines differently**
+//! (the BSD one, yet-another-migemo-dict, is in reading order; the GPL one, migemo-dict-latest, is
+//! in descending reading length), so lookups do not depend on the file's order: the entries are
+//! re-inserted into a [`BTreeMap`] before being queried. An implementation that assumed sorted
+//! input and scanned the stream would find nothing in one of the two dictionaries.
 
 use super::normalize_for_match;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// 読み → 単語群。
+/// Reading -> words.
 #[derive(Debug, Default)]
 pub struct MigemoDictionary {
     entries: BTreeMap<String, Vec<String>>,
 }
 
 impl MigemoDictionary {
-    /// 辞書テキストを読み込む。
+    /// Loads the dictionary text.
     ///
-    /// 行区切りは CRLF / LF のどちらでもよい（配布物によって異なる）。タブを含まない行と
-    /// 単語が 1 つも無い行は読み飛ばす。同じ読みが複数行に現れた場合は単語を足し合わせる。
+    /// The line separator may be either CRLF or LF (it differs between distributions). Lines
+    /// without a tab and lines with no word at all are skipped. When the same reading appears on
+    /// several lines, the words are merged.
     ///
-    /// 読みも単語も取り込みの時点で [`normalize_for_match`] を通す。**読みを素のまま入れると、
-    /// 分解済み（`か` + U+3099）で作られた辞書が引けなくなる**——引く側の読みはローマ字から
-    /// 作るので必ず合成済みで、前方一致しない。揃える場所を照合側だけにすると、この非対称が
-    /// 残る。
+    /// Both readings and words go through [`normalize_for_match`] when they are loaded. **Storing
+    /// readings as they are would make a dictionary built with decomposed text (`か` + U+3099)
+    /// impossible to query**: the reading on the querying side is built from romaji, so it is
+    /// always composed and never matches by prefix. Normalizing only on the matching side would
+    /// leave this asymmetry.
     ///
     /// [`normalize_for_match`]: super::normalize_for_match
     pub fn parse(text: &str) -> Self {
@@ -48,24 +51,25 @@ impl MigemoDictionary {
         Self { entries }
     }
 
-    /// 登録された読みの数。
+    /// The number of registered readings.
     pub fn len(&self) -> usize {
         self.entries.len()
     }
 
-    /// 読みが 1 つも無いか。読み込みに失敗した辞書を「使わない」と判断するのに使う。
+    /// Whether there are no readings at all. Used to decide not to use a dictionary that failed to
+    /// load.
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 
-    /// 読みが `prefix` で始まるエントリの単語を `out` へ集める。
+    /// Collects into `out` the words of the entries whose reading starts with `prefix`.
     ///
-    /// `out` の要素数が `limit` を超えた時点で打ち切り `false` を返す。呼び出し側は
-    /// 打ち切られた候補集合を**使わない**（絞り込めていない候補で飛ぶと、利用者から見て
-    /// 無関係な項目へカーソルが動く）。
+    /// Stops and returns `false` as soon as the number of elements in `out` exceeds `limit`. The
+    /// caller **must not use** the truncated candidate set (jumping on candidates that are not
+    /// narrowed down would move the cursor to an item that looks unrelated to the user).
     ///
-    /// `prefix` が空のときは何も集めない。空の読みで引くと辞書全体が候補になり、
-    /// 必ず `limit` を超えるだけで意味がないため。
+    /// Collects nothing when `prefix` is empty. Querying with an empty reading makes the whole
+    /// dictionary a candidate set, which always exceeds `limit` and is meaningless.
     pub fn collect_words(&self, prefix: &str, limit: usize, out: &mut BTreeSet<String>) -> bool {
         if prefix.is_empty() {
             return true;
@@ -90,7 +94,8 @@ impl MigemoDictionary {
 mod tests {
     use super::*;
 
-    /// 実配布物と同じ形（`読み\t単語…`）の小さな辞書。実辞書ファイルには依存させない。
+    /// A small dictionary in the same shape as the real distributions (`読み\t単語…`, i.e. reading,
+    /// tab, words). It does not depend on the real dictionary file.
     const SAMPLE: &str = "けっさん\t決算\r\n\
                           けっさく\t傑作\t欠作\r\n\
                           けっか\t結果\r\n\
@@ -120,20 +125,20 @@ mod tests {
                 "決算".to_string(),
                 "結果".to_string(),
             ]),
-            "読みの前方一致で「けっ」から始まる全エントリの単語が集まる"
+            "prefix matching on the reading collects the words of every entry starting with `けっ`"
         );
     }
 
     #[test]
     fn stops_at_the_prefix_range_end() {
-        // `BTreeMap::range` は上限を持たないので、接頭辞から外れた時点で抜けているか。
-        // 抜け損なうと「こうこく」まで候補に入る。
+        // `BTreeMap::range` has no upper bound, so check that the lookup stops once it leaves the
+        // prefix. If it failed to stop, it would pull in `こうこく` as a candidate.
         let dict = MigemoDictionary::parse(SAMPLE);
         let mut out = BTreeSet::new();
         assert!(dict.collect_words("けっさ", 100, &mut out));
         assert!(
             !out.contains("広告"),
-            "接頭辞の範囲を越えて集めていない: {out:?}"
+            "does not collect beyond the prefix range: {out:?}"
         );
     }
 
@@ -143,7 +148,7 @@ mod tests {
         let mut out = BTreeSet::new();
         assert!(
             !dict.collect_words("けっ", 2, &mut out),
-            "上限を超えたら false を返す"
+            "returns false when the limit is exceeded"
         );
     }
 
@@ -152,14 +157,18 @@ mod tests {
         let dict = MigemoDictionary::parse(SAMPLE);
         let mut out = BTreeSet::new();
         assert!(dict.collect_words("", 100, &mut out));
-        assert!(out.is_empty(), "空の読みでは辞書全体を候補にしない");
+        assert!(
+            out.is_empty(),
+            "an empty reading does not make the whole dictionary a candidate"
+        );
     }
 
     #[test]
     fn tolerates_lf_only_and_malformed_lines() {
-        // 配布物によって改行が違う。単語の無い行・空行は読み飛ばす。
+        // Line breaks differ between distributions. Lines without a word and empty lines are
+        // skipped.
         let dict = MigemoDictionary::parse("あい\t愛\nよみだけ\n\n\tたんごだけ\n");
-        assert_eq!(dict.len(), 1, "単語の無い行は登録しない");
+        assert_eq!(dict.len(), 1, "a line without a word is not registered");
 
         let mut out = BTreeSet::new();
         assert!(dict.collect_words("あい", 100, &mut out));
@@ -176,15 +185,16 @@ mod tests {
         assert_eq!(
             out,
             BTreeSet::from(["愛".to_string(), "藍".to_string()]),
-            "同じ読みが複数行に現れたら足し合わせる"
+            "the same reading on several lines is merged"
         );
     }
 
     #[test]
     fn normalizes_readings_and_words_on_ingest() {
-        // 分解済み（`か` + U+3099）で作られた辞書でも、合成済みの読みで引ける。
-        // 揃える場所を照合側だけにすると、引く側の読み（ローマ字由来なので必ず合成済み）と
-        // 非対称になり、この辞書からは 1 件も引けなくなる。
+        // A dictionary built with decomposed text (`か` + U+3099) can still be queried with a
+        // composed reading. If only the matching side were normalized, it would be asymmetric with
+        // the querying reading (always composed because it comes from romaji), and not a single
+        // entry could be found in this dictionary.
         let dict = MigemoDictionary::parse("か\u{3099}っこう\tか\u{3099}くえん\n");
 
         let mut out = BTreeSet::new();
@@ -192,13 +202,14 @@ mod tests {
         assert_eq!(
             out,
             BTreeSet::from(["がくえん".to_string()]),
-            "読みも単語も合成済みで持つ"
+            "both readings and words are held composed"
         );
     }
 
     #[test]
     fn is_independent_of_line_order() {
-        // GPL 版の辞書は読みの長い順に並んでいる。並びを変えても同じ結果になること。
+        // The GPL distribution's dictionary is ordered by descending reading length. The result
+        // must be the same when the order changes.
         let sorted = MigemoDictionary::parse("けっか\t結果\nけっさん\t決算\n");
         let reversed = MigemoDictionary::parse("けっさん\t決算\nけっか\t結果\n");
 
@@ -206,6 +217,6 @@ mod tests {
         let mut b = BTreeSet::new();
         assert!(sorted.collect_words("けっ", 100, &mut a));
         assert!(reversed.collect_words("けっ", 100, &mut b));
-        assert_eq!(a, b, "行の並びに依存しない");
+        assert_eq!(a, b, "does not depend on the order of lines");
     }
 }

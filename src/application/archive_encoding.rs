@@ -1,72 +1,81 @@
-//! アーカイブのファイル名エンコーディング（#1502）。
+//! File name encoding of archives (#1502).
 //!
-//! ZIP のエントリ名は、汎用ビットフラグ 11（UTF-8 フラグ）が立っていなければ「どの文字
-//! コードで書かれているか」がアーカイブ自身に入っていない。NextFiler は設定
-//! `zip_filename_encoding`（初回起動時にシステムの ANSI コードページを保存）を既定として
-//! 使うが、日本語 Windows で中国語圏の ZIP を開くような**書庫ごとに正解が違う**ケースは
-//! 1 つのグローバル値では救えない。ここはその救済で、書庫 1 つ単位の上書きを預かる。
+//! A ZIP entry name does not carry in the archive itself "which character encoding it is written
+//! in" unless general purpose bit flag 11 (the UTF-8 flag) is set. NextFiler uses the setting
+//! `zip_filename_encoding` (the system's ANSI code page is saved on first launch) as the default,
+//! but a case where **the right answer differs per archive**, such as opening a ZIP from a
+//! Chinese-speaking region on Japanese Windows, cannot be rescued by one global value. This is that
+//! rescue, and it holds an override per archive.
 //!
-//! # 閲覧側と展開側で同じ値を配る（#1283 の不変条件）
+//! # Hand out the same value to the browsing side and the extraction side (the invariant of #1283)
 //!
-//! ZIP のコードページは**閲覧（`archive://` として開いた一覧）と展開（展開コマンド）の
-//! 双方**が使う。片方だけに配ると、同じ書庫で一覧に出る名前と展開されるファイル名が
-//! 食い違う。#1283 はそれを「`main.rs` が 1 つの値を両方へ配る」形で守っていた。
+//! The ZIP code page is used by **both browsing (the list opened as `archive://`) and extraction
+//! (the extract command)**. If it is handed to only one of them, the names shown in the list and
+//! the extracted file names of the same archive diverge. #1283 protected it in the form "`main.rs`
+//! hands one value to both".
 //!
-//! 書庫ごとの上書きが入ると「1 つの値」では表せなくなるため、**同じ解決器を両方へ配る**形へ
-//! 一般化する。閲覧側 [`ZipArchiveProvider`] も展開側 [`LocalFileSystem`] も、呼び出しごとに
-//! 対象アーカイブの物理パスを受け取っているので、そのパスでここを引けば両側の答えが必ず
-//! 一致する（[`code_page_for`](ArchiveEncoding::code_page_for) が唯一の決定点）。
+//! Once per-archive overrides come in, it can no longer be expressed as "one value", so it is
+//! generalized to the form that **hands the same resolver to both**. Both the browsing side
+//! [`ZipArchiveProvider`] and the extraction side [`LocalFileSystem`] receive the physical path of
+//! the target archive on every call, so looking this up with that path makes the answers of both
+//! sides necessarily agree ([`code_page_for`](ArchiveEncoding::code_page_for) is the single
+//! decision point).
 //!
 //! [`ZipArchiveProvider`]: crate::infrastructure::zip_provider::ZipArchiveProvider
 //! [`LocalFileSystem`]: crate::infrastructure::local_filesystem::LocalFileSystem
 //!
-//! # 形式ごとの既定（#1633）
+//! # Per-format default (#1633)
 //!
-//! 対象は ZIP だけではない。LZH はヘッダーに UTF-8 フラグに相当するものすら持たないので、
-//! 同じ救済が要る。ただし**既定は設定値ではない**——実在する LZH はほぼ日本語圏の道具で
-//! 作られており、閲覧者の ACP が 1252 でも CP932 が当たる。そこで形式側が
-//! [`ArchiveProvider::filename_code_page_default`] で自分の既定を申告し、
-//! [`code_page_for_format`](ArchiveEncoding::code_page_for_format) が
-//! **上書き → 形式の既定 → 設定**の順に落とす。ここを 1 か所にしてあるので、復号に使う値と
-//! ポップアップの「既定」表示が割れない。
+//! The target is not only ZIP. LZH does not even have anything equivalent to the UTF-8 flag in its
+//! header, so it needs the same rescue. However, **the default is not a setting value** — real LZH
+//! files are almost all made with tools of the Japanese-speaking world, and CP932 applies even when
+//! the viewer's ACP is 1252. So the format side declares its own default with
+//! [`ArchiveProvider::filename_code_page_default`], and
+//! [`code_page_for_format`](ArchiveEncoding::code_page_for_format) falls through in the order
+//! **override → format default → setting**. Since this is in one place, the value used for decoding
+//! and the "default" shown in the popup do not split.
 //!
 //! [`ArchiveProvider::filename_code_page_default`]:
 //!     crate::domain::archive_provider::ArchiveProvider::filename_code_page_default
 //!
-//! # 物理アーカイブ単位
+//! # Per physical archive
 //!
-//! 上書きの単位は**物理ファイルとして存在するアーカイブ**である。書庫内書庫（ネスト）は
-//! 内側を一時ファイルへ書き出してから開くため、provider が受け取る物理パスは実行のたびに
-//! 変わる一時パスで、利用者が指せるパスと構造的に対応しない。ネストは対象外
-//! （UI 側が対象解決の時点で落とす）。
+//! The unit of an override is **an archive that exists as a physical file**. An archive within an
+//! archive (nested) is opened by writing the inner one out to a temporary file, so the physical
+//! path the provider receives is a temporary path that changes on every run, and it structurally
+//! does not correspond to a path the user can point at. Nesting is out of scope (the UI side drops
+//! it at the time it resolves the target).
 //!
-//! # セッション限り
+//! # Session only
 //!
-//! 上書きは設定ファイルへ書かない。「この書庫は化けているから読み替える」という一時的な
-//! 救済で、次回起動時まで覚えていてほしい種類の設定ではないため。恒久的に変えたいときは
-//! 既定そのもの（`zip_filename_encoding`）を直す。
+//! The override is not written to the settings file. It is a temporary rescue, "this archive is
+//! garbled so read it differently", and not the kind of setting you want remembered until the next
+//! launch. To change it permanently, fix the default itself (`zip_filename_encoding`).
 
 use std::path::Path;
 use std::sync::RwLock;
 
-/// 手動指定のポップアップ（#1502）に並べる候補 1 件。
+/// One candidate listed in the manual-specification popup (#1502).
 pub struct CodePageChoice {
-    /// Windows コードページ番号。設定 `zip_filename_encoding` に書く値と同じ。
+    /// Windows code page number. The same as the value written in the setting
+    /// `zip_filename_encoding`.
     pub code_page: u32,
-    /// 表示名。文字コード名は固有名詞なので i18n しない（#1361 と同じ扱い）。番号を併記する
-    /// のは、設定ファイルへ恒久的に書き写すときにそのまま使えるようにするため。
+    /// Display name. Encoding names are proper nouns, so they are not i18n'd (the same treatment as
+    /// #1361). The number is shown alongside so that it can be used as is when copying it
+    /// permanently into the settings file.
     pub label: &'static str,
 }
 
-/// ポップアップに並べる候補の正典（#1502）。
+/// The canonical list of candidates listed in the popup (#1502).
 ///
-/// **ZIP のエントリ名として現実に使われるコードページ**を挙げる。
-/// [`TextEncoding::MENU_CANDIDATES`](crate::application::preview::TextEncoding::MENU_CANDIDATES)
-/// は流用しない——あちらはテキスト**内容**の候補で、UTF-16 や ISO-2022-JP のように ZIP の
-/// 名前としては現れないものを含み、逆に DOS 時代の書庫が使う CP437 / CP850 を持たない。
-/// 「同じ型の全部と見せる分は別の定数にする」（#1361）の一段外側で、**語彙そのものが別**。
+/// Lists **the code pages actually used for ZIP entry names**.
+/// [`TextEncoding::MENU_CANDIDATES`](crate::application::preview::TextEncoding::MENU_CANDIDATES) is
+/// not reused — that one is the candidates for text **content**, and includes ones such as UTF-16
+/// and ISO-2022-JP that do not appear as ZIP names, while on the contrary it lacks CP437 / CP850,
+/// which DOS-era archives use. This is one step further out than "what is shown as the whole of the
+/// same type is made a separate constant" (#1361): **the vocabulary itself is different**.
 ///
-/// 並びは Unicode → 日本語 → 他の CJK → DOS → Windows の各国語。
+/// The order is Unicode → Japanese → other CJK → DOS → the national languages of Windows.
 pub const MENU_CANDIDATES: &[CodePageChoice] = &[
     CodePageChoice {
         code_page: 65001,
@@ -114,30 +123,36 @@ pub const MENU_CANDIDATES: &[CodePageChoice] = &[
     },
 ];
 
-/// アーカイブのファイル名エンコーディングの決定点（#1502）。
+/// The decision point of the file name encoding of archives (#1502).
 ///
-/// 既定 1 つと、物理アーカイブごとの上書きを持つ。アプリ全体で**ただ 1 つ**を作り、閲覧側と
-/// 展開側の両方へ同じ `Arc` を配る（モジュールの説明を参照）。
+/// Holds one default and an override per physical archive. Exactly **one** is made for the whole
+/// app, and the same `Arc` is handed to both the browsing side and the extraction side (see the
+/// description of the module).
 pub struct ArchiveEncoding {
-    /// 上書きが無いときのコードページ。設定 `zip_filename_encoding`（未確定なら UTF-8）。
+    /// The code page used when there is no override. The setting `zip_filename_encoding` (UTF-8 if
+    /// not yet determined).
     default_code_page: u32,
-    /// 物理アーカイブパスの UTF-16 列（無変換）とコードページの対。
+    /// Pairs of the UTF-16 sequence of a physical archive path (unconverted) and a code page.
     ///
-    /// **`HashMap` にしない。** 「同じ書庫か」は Windows の序数・大文字小文字非区別の比較器
-    /// （[`same_archive`]）で決まり、それと整合するハッシュを作る手段が無いため、線形に突き
-    /// 合わせる。件数は**利用者がこのセッションで指定した書庫の数**（通常 0〜数件）で、
-    /// 指定が 1 件も無ければ比較そのものが走らない。
+    /// **Not a `HashMap`.** "Whether it is the same archive" is decided by the Windows ordinal,
+    /// case-insensitive comparator ([`same_archive`]), and there is no way to make a hash
+    /// consistent with it, so entries are matched linearly. The number of entries is **the number
+    /// of archives the user specified in this session** (normally 0 to a few), and if nothing is
+    /// specified, the comparison itself never runs.
     overrides: RwLock<Vec<(Vec<u16>, u32)>>,
 }
 
-/// 2 つのパスが同じ書庫を指すか。**「同じ書庫か」の唯一の規則**（#1502）。
+/// Whether two paths point at the same archive. **The only rule for "is it the same archive"**
+/// (#1502).
 ///
-/// 上書きの引き当て（[`ArchiveEncoding::override_for`]）と、指定後にどのタブを掃き出すかの
-/// 判定は、**必ずこの 1 つを通す**。片方だけ別の畳み方を書くと「上書きは効いたのに掃き出しは
-/// 走らない」（あるいはその逆）という形でずれる。
+/// The lookup of an override ([`ArchiveEncoding::override_for`]) and the decision of which tabs to
+/// sweep out after a specification must **always go through this one**. If only one of them writes
+/// a different way of folding, they diverge in the form "the override took effect but the sweep did
+/// not run" (or the reverse).
 ///
-/// 判定そのものは [`path_identity::same_path`] へ委ねる。理由はそちらの doc にまとめてある
-/// （序数比較でなければならないこと・`String` を経由しないこと・I/O を持ち込まないこと）。
+/// The decision itself is delegated to [`path_identity::same_path`]. The reasons are collected in
+/// the doc of that function (that it must be an ordinal comparison, that it must not go through
+/// `String`, and that it must not bring in I/O).
 ///
 /// [`path_identity::same_path`]: crate::infrastructure::path_identity::same_path
 pub fn same_archive(left: &Path, right: &Path) -> bool {
@@ -145,7 +160,7 @@ pub fn same_archive(left: &Path, right: &Path) -> bool {
 }
 
 impl ArchiveEncoding {
-    /// 既定のコードページを指定して作る。
+    /// Builds with the default code page specified.
     pub fn new(default_code_page: u32) -> Self {
         Self {
             default_code_page,
@@ -153,24 +168,27 @@ impl ArchiveEncoding {
         }
     }
 
-    /// 上書きが無いときに使うコードページ（設定 `zip_filename_encoding`）。
+    /// The code page used when there is no override (the setting `zip_filename_encoding`).
     pub fn default_code_page(&self) -> u32 {
         self.default_code_page
     }
 
-    /// `archive_path` のエントリ名を復号するコードページ。**閲覧側と展開側の唯一の決定点**。
+    /// The code page that decodes the entry names of `archive_path`. **The only decision point of
+    /// the browsing side and the extraction side**.
     ///
-    /// 形式ごとの既定を持たない形式（ZIP）用の入口。持つ形式は
-    /// [`code_page_for_format`](Self::code_page_for_format) を使う。
+    /// The entry point for a format that has no per-format default (ZIP). For a format that has
+    /// one, use [`code_page_for_format`](Self::code_page_for_format).
     pub fn code_page_for(&self, archive_path: &Path) -> u32 {
         self.code_page_for_format(archive_path, None)
     }
 
-    /// 形式の既定（[`ArchiveProvider::filename_code_page_default`]）を踏まえた決定点（#1633）。
+    /// The decision point that takes the default of the format
+    /// ([`ArchiveProvider::filename_code_page_default`]) into account (#1633).
     ///
-    /// 優先順は **書庫ごとの上書き → 形式の既定 → 設定 `zip_filename_encoding`**。
-    /// 形式の既定を設定より優先するのは、それが「閲覧者の環境ではなく書庫の出自で決まる」と
-    /// 申告された値だからである（LZH の CP932）。利用者が明示的に選んだ上書きだけがそれを覆す。
+    /// The priority order is **per-archive override → format default → setting
+    /// `zip_filename_encoding`**. The format default takes priority over the setting because it is
+    /// a value declared as "decided by the origin of the archive, not by the viewer's environment"
+    /// (CP932 of LZH). Only an override the user explicitly chose overrides it.
     ///
     /// [`ArchiveProvider::filename_code_page_default`]:
     ///     crate::domain::archive_provider::ArchiveProvider::filename_code_page_default
@@ -179,22 +197,25 @@ impl ArchiveEncoding {
             .unwrap_or_else(|| self.effective_default(format_default))
     }
 
-    /// 上書きが無いときに使う値。指定ポップアップの「既定」表示もここを引く（#1633）。
+    /// The value used when there is no override. The "default" display of the specification popup
+    /// also looks up here (#1633).
     pub fn effective_default(&self, format_default: Option<u32>) -> u32 {
         format_default.unwrap_or(self.default_code_page)
     }
 
-    /// `archive_path` に手動指定があればその値（無ければ `None`）。
+    /// The value if `archive_path` has a manual specification (`None` if not).
     ///
-    /// [`code_page_for`](Self::code_page_for) と違い**既定へ落とさない**。ポップアップの
-    /// チェック位置は「指定されているか」で決まり、たまたま既定と同じ値を選んだ状態と
-    /// 何も指定していない状態を区別する必要がある。
+    /// Unlike [`code_page_for`](Self::code_page_for), it **does not fall back to the default**. The
+    /// check position of the popup is decided by "whether it is specified", and it must distinguish
+    /// the state of having chosen a value that happens to equal the default from the state of
+    /// having specified nothing.
     pub fn override_for(&self, archive_path: &Path) -> Option<u32> {
         use crate::infrastructure::path_identity;
 
         let entries = self.overrides.read().ok()?;
         if entries.is_empty() {
-            // 指定が 1 件も無いのが通常の状態。比較器を呼ばずに抜ける。
+            // Having no specification at all is the normal state. Leave without calling the
+            // comparator.
             return None;
         }
         let wide = path_identity::wide(archive_path);
@@ -204,7 +225,7 @@ impl ArchiveEncoding {
             .map(|(_, code_page)| *code_page)
     }
 
-    /// `archive_path` の手動指定を設定する（`None` で解除＝既定へ戻す）。
+    /// Sets the manual specification of `archive_path` (`None` clears it = returns to the default).
     pub fn set_override(&self, archive_path: &Path, code_page: Option<u32>) {
         use crate::infrastructure::path_identity;
 
@@ -212,8 +233,9 @@ impl ArchiveEncoding {
         let Ok(mut entries) = self.overrides.write() else {
             return;
         };
-        // 既存の綴りが残っていると、次の引き当てでどちらが当たるか分からなくなる。
-        // 設定でも解除でも、まず同じ書庫を指す項目を全部落としてから入れ直す。
+        // If an existing spelling remains, it becomes unclear which one hits in the next lookup.
+        // For both setting and clearing, first drop every entry that points at the same archive,
+        // then put it in again.
         entries.retain(|(stored, _)| !path_identity::same_wide(stored, &wide));
         if let Some(code_page) = code_page {
             entries.push((wide, code_page));
@@ -222,8 +244,9 @@ impl ArchiveEncoding {
 }
 
 impl Default for ArchiveEncoding {
-    /// 設定なしで構築されるテスト・後方互換用フォールバック。ZIP のエントリ名を UTF-8 として
-    /// 扱う（閲覧側 `ZipArchiveProvider::default` / 展開側 `LocalFileSystem::new` と同じ既定）。
+    /// A fallback for tests and backward compatibility, built without settings. Treats ZIP entry
+    /// names as UTF-8 (the same default as the browsing side `ZipArchiveProvider::default` / the
+    /// extraction side `LocalFileSystem::new`).
     fn default() -> Self {
         Self::new(crate::infrastructure::code_page::CP_UTF8)
     }
@@ -250,12 +273,13 @@ mod tests {
         assert_eq!(
             encoding.code_page_for(Path::new(r"C:\jp.zip")),
             932,
-            "上書きは書庫 1 つ単位。ほかの書庫は既定のまま"
+            "The override is per archive. Other archives stay at the default"
         );
     }
 
-    /// 解除は「既定と同じ値を入れる」ではなく**表から消す**（`override_for` が `None` に戻る）。
-    /// 既定と同じ値を残すと、ポップアップのチェックが「自動」ではなくその候補に付いたままになる。
+    /// Clearing does not "put in the same value as the default" but **removes it from the table**
+    /// (`override_for` returns to `None`). If a value equal to the default were left, the check of
+    /// the popup would stay on that candidate instead of on "Auto".
     #[test]
     fn clearing_an_override_removes_the_entry() {
         let encoding = ArchiveEncoding::new(932);
@@ -266,11 +290,12 @@ mod tests {
         assert_eq!(encoding.code_page_for(Path::new(r"C:\a.zip")), 932);
     }
 
-    /// **別の綴りで指定し直しても、指す先は 1 つに保たれる。**
+    /// **Even if specified again under a different spelling, what it points at is kept to one.**
     ///
-    /// 表は線形に突き合わせるので、同じ書庫を指す項目が 2 つ残ると「どちらが当たるか」が
-    /// 並び順まかせになる。設定は必ず既存項目を落としてから入れ直すこと（`set_override` の
-    /// `retain`）を、大文字小文字違いの綴りで押さえる。
+    /// The table is matched linearly, so if two entries pointing at the same archive remain, "which
+    /// one hits" is left to the order. That settings must always drop the existing entry before
+    /// putting it in again (the `retain` of `set_override`) is pinned down with spellings that
+    /// differ in case.
     #[test]
     fn setting_an_override_again_with_different_casing_replaces_it() {
         let encoding = ArchiveEncoding::new(932);
@@ -286,15 +311,17 @@ mod tests {
             Some(949)
         );
 
-        // 解除も綴り違いで効く（片方の綴りの項目だけが残らない）。
+        // Clearing also works across spellings (an entry of only one spelling does not remain).
         encoding.set_override(&PathBuf::from(r"C:\TEMP\A.ZIP"), None);
         assert_eq!(encoding.override_for(Path::new(r"C:\Temp\A.zip")), None);
     }
 
-    /// **形式が既定を申告したら、設定 `zip_filename_encoding` より優先する**（#1633）。
+    /// **When a format declares a default, it takes priority over the setting
+    /// `zip_filename_encoding`** (#1633).
     ///
-    /// LZH は閲覧者の ACP ではなく CP932 が既定。設定値を優先すると、非日本語環境では
-    /// 従来（Shift_JIS 決め打ち）読めていた書庫が既定で化ける。
+    /// The default of LZH is CP932, not the viewer's ACP. If the setting value took priority, in a
+    /// non-Japanese environment an archive that could be read before (with Shift_JIS hard-coded)
+    /// would be garbled by default.
     #[test]
     fn a_format_default_wins_over_the_setting() {
         let encoding = ArchiveEncoding::new(1252);
@@ -305,7 +332,8 @@ mod tests {
         );
         assert_eq!(encoding.effective_default(Some(932)), 932);
 
-        // 申告しない形式（ZIP）は設定値のまま。`code_page_for` は申告なしと同じ答えを返す。
+        // A format that does not declare (ZIP) stays at the setting value. `code_page_for` returns
+        // the same answer as no declaration.
         assert_eq!(
             encoding.code_page_for_format(Path::new(r"C:\a.zip"), None),
             1252
@@ -320,8 +348,8 @@ mod tests {
         );
     }
 
-    /// **利用者が選んだ上書きは形式の既定も覆す**（#1633）。覆せないと、CP932 以外で作られた
-    /// LZH を読み替える手段が無くなる。
+    /// **An override the user chose also overrides the format default** (#1633). If it could not,
+    /// there would be no means of reading differently an LZH made with something other than CP932.
     #[test]
     fn an_override_wins_over_the_format_default() {
         let encoding = ArchiveEncoding::new(1252);
@@ -334,11 +362,12 @@ mod tests {
         assert_eq!(
             encoding.code_page_for_format(Path::new(r"C:\jp.lzh"), Some(932)),
             932,
-            "ほかの書庫は形式の既定のまま"
+            "Other archives stay at the format default"
         );
     }
 
-    /// 既定と同じ値を**明示的に選んだ**状態は、指定なしと区別して覚える。
+    /// The state of having **explicitly chosen** a value equal to the default is remembered
+    /// distinguishably from no specification.
     #[test]
     fn an_override_equal_to_the_default_is_still_an_override() {
         let encoding = ArchiveEncoding::new(932);
@@ -347,12 +376,13 @@ mod tests {
         assert_eq!(encoding.override_for(Path::new(r"C:\a.zip")), Some(932));
     }
 
-    /// Windows のパスは大文字小文字を区別しない。UI が指したパスと provider が受け取るパスで
-    /// 綴りが揺れても同じ書庫として引けること。
+    /// Windows paths are case-insensitive. The same archive must be found even if the spelling
+    /// differs between the path the UI pointed at and the path the provider receives.
     ///
-    /// **非 ASCII も畳む。** アドレスバーへ `C:\ärchiv\a.zip` と手入力して開き、そこで指定した
-    /// 上書きは、親フォルダーの一覧から実体表記 `C:\Ärchiv\a.zip` で展開したときにも効かないと
-    /// いけない——効かないと閲覧だけ新しいコードページで、展開は既定に戻る（PR#1631 再レビュー）。
+    /// **Non-ASCII is folded too.** An override specified after typing `C:\ärchiv\a.zip` into the
+    /// address bar and opening it there must also take effect when extracting from the list of the
+    /// parent folder with the real spelling `C:\Ärchiv\a.zip` — if it does not, only browsing uses
+    /// the new code page and extraction returns to the default (PR#1631 re-review).
     #[test]
     fn lookup_ignores_path_case() {
         let encoding = ArchiveEncoding::new(932);
@@ -367,7 +397,7 @@ mod tests {
         assert_eq!(
             encoding.code_page_for(Path::new(r"C:\Ärchiv\a.zip")),
             936,
-            "手入力の表記で指定した上書きが、実体表記の展開に届いていない"
+            "The override specified with the hand-typed spelling does not reach the extraction with the real spelling"
         );
         assert!(same_archive(
             Path::new(r"C:\ärchiv\a.zip"),
@@ -375,9 +405,10 @@ mod tests {
         ));
     }
 
-    /// 未対サロゲートを含むパスで作った書庫パス。`lead` を変えると、`String` を経由する
-    /// 実装では**同じ `U+FFFD` へ潰れて区別できなくなる**別々のパスになる（#1563 の
-    /// `lone_surrogate_name_with` と同じ材料）。
+    /// An archive path made from a path that contains an unpaired surrogate. When `lead` is
+    /// changed, an implementation that goes through `String` gets different paths that **collapse
+    /// into the same `U+FFFD` and become indistinguishable** (the same material as
+    /// `lone_surrogate_name_with` of #1563).
     fn lone_surrogate_archive(lead: u16) -> PathBuf {
         use std::os::windows::ffi::OsStringExt;
 
@@ -387,12 +418,14 @@ mod tests {
         PathBuf::from(std::ffi::OsString::from_wide(&wide))
     }
 
-    /// **未対サロゲートだけが違う 2 つの書庫は別物として扱う**（#1563 の契約 × #1502）。
+    /// **Two archives that differ only in an unpaired surrogate are treated as different things**
+    /// (the contract of #1563 × #1502).
     ///
-    /// Windows のファイル名は妥当な UTF-16 である必要がなく、一覧はそういう名前を `PathBuf` の
-    /// まま返す。引き当てキーを `to_string_lossy()` で作ると両方 `U+FFFD` へ潰れて同じ書庫に
-    /// 見えるため、片方に指定したコードページが**もう片方の閲覧と展開にも適用される**
-    /// （PR #1631 レビュー P2）。掃き出しの対象判定まで巻き添えになるので、両方を押さえる。
+    /// A Windows file name does not have to be valid UTF-16, and the list returns such names as a
+    /// `PathBuf` as they are. If the lookup key is made with `to_string_lossy()`, both collapse
+    /// into `U+FFFD` and look like the same archive, so a code page specified for one **is applied
+    /// to the browsing and extraction of the other too** (PR #1631 review P2). The decision of the
+    /// sweep target gets dragged in as well, so both are pinned down.
     #[test]
     fn archives_differing_only_in_a_lone_surrogate_are_distinct() {
         let a = lone_surrogate_archive(0xD800);
@@ -400,10 +433,13 @@ mod tests {
         assert_eq!(
             a.to_string_lossy(),
             b.to_string_lossy(),
-            "前提: lossy 変換では区別できない 2 つのパス"
+            "Premise: two paths that cannot be told apart by lossy conversion"
         );
 
-        assert!(!same_archive(&a, &b), "別の書庫が同一と判定されている");
+        assert!(
+            !same_archive(&a, &b),
+            "Different archives are judged to be the same"
+        );
 
         let encoding = ArchiveEncoding::new(932);
         encoding.set_override(&a, Some(936));
@@ -411,16 +447,18 @@ mod tests {
         assert_eq!(
             encoding.code_page_for(&b),
             932,
-            "指定していない書庫へ上書きが漏れている"
+            "The override leaks to an archive that was not specified"
         );
         assert_eq!(encoding.override_for(&b), None);
     }
 
-    /// 「同じ書庫か」を問う [`same_archive`] は、上書き表の引き当てと**同じ答え**を返す。
+    /// [`same_archive`], which asks "is it the same archive", returns the **same answer** as the
+    /// lookup of the override table.
     ///
-    /// 指定後にどのタブを掃き出すかはこの述語で決まるので、引き当てとずれると
-    /// 「上書きは効いたのに一覧は古い名前のまま」になる。材料に未対サロゲートを使うのは、
-    /// どちらか片方だけを lossy な実装へ書き直したときに**実際に割れる**組み合わせだから。
+    /// Which tabs are swept out after a specification is decided by this predicate, so if it
+    /// diverges from the lookup it becomes "the override took effect but the list stays with the
+    /// old names". An unpaired surrogate is used as the material because it is the combination that
+    /// **actually splits** when only one of the two is rewritten into a lossy implementation.
     #[test]
     fn same_archive_agrees_with_the_override_lookup() {
         let stored = lone_surrogate_archive(0xD800);
@@ -429,15 +467,17 @@ mod tests {
         let encoding = ArchiveEncoding::new(932);
         encoding.set_override(&stored, Some(936));
 
-        // 同じ綴りは両方が真、違う綴りは両方が偽——2 つの判断が常に一致する。
+        // The same spelling is true for both, a different spelling is false for both — the two
+        // judgments always agree.
         assert!(same_archive(&stored, &stored));
         assert_eq!(encoding.code_page_for(&stored), 936);
         assert!(!same_archive(&stored, &other));
         assert_eq!(encoding.code_page_for(&other), 932);
     }
 
-    /// 候補が空だと「指定できるのに何も選べない」ポップアップになる。並びと表示名の重複も
-    /// 一緒に見張る（同じ番号を 2 つ並べるとチェックが 2 か所に付く）。
+    /// If the candidates are empty, the popup becomes one where "it can be specified but nothing
+    /// can be chosen". The order and the duplication of display names are also watched together (if
+    /// the same number is listed twice, the check appears in two places).
     #[test]
     fn menu_candidates_are_unique_and_non_empty() {
         assert!(!MENU_CANDIDATES.is_empty());
@@ -446,11 +486,19 @@ mod tests {
         let count = code_pages.len();
         code_pages.sort_unstable();
         code_pages.dedup();
-        assert_eq!(code_pages.len(), count, "候補のコードページが重複している");
+        assert_eq!(
+            code_pages.len(),
+            count,
+            "The code pages of the candidates are duplicated"
+        );
 
         let mut labels: Vec<&str> = MENU_CANDIDATES.iter().map(|c| c.label).collect();
         labels.sort_unstable();
         labels.dedup();
-        assert_eq!(labels.len(), count, "候補の表示名が重複している");
+        assert_eq!(
+            labels.len(),
+            count,
+            "The display names of the candidates are duplicated"
+        );
     }
 }

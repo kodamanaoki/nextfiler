@@ -61,7 +61,8 @@ When a concept is missing, add it here in the same PR that first needs it.
 | インクリメンタルサーチ | incremental search | `dialog-settings-category-migemo` | type-ahead | |
 | 検索 | search | `cmd-search` | | |
 | 絞り込み | filter | `settings-keybindings-filter` | | |
-| フィルターの保持 | held filter | `cmd-toggle-held-filter` | | A quick filter kept across folders. |
+| 即時フィルター | instant filter | `shortcut-special-filter` | immediate filter | The filter typed into a pane that narrows the current list while it is open. Some catalog values still say *quick filter*. |
+| フィルターの保持 | held filter | `cmd-toggle-held-filter` | | An instant filter kept across folders. |
 | マスク | mask | `confirm-transfer-mask-note` | | A file-name pattern (`*.txt`). A held filter applied to an operation becomes its mask. |
 | 除外 | exclude | `sync-preview-row-skip` | | |
 | 並べ替え | sort | `cmd-view-sort-name` | | |
@@ -140,3 +141,16 @@ When a concept is missing, add it here in the same PR that first needs it.
 | 後始末 | cleanup | | The step after a job's main work that removes what it left behind, such as the source folders a move emptied. The Virtual Trash's purge of expired set-aside units (掃除) is also *cleanup*. |
 | 控え / 控える | note | | Information a job keeps aside to use later, such as the identity of a link right after creation or the landing of an item. |
 | 預かり所 | custodian | `ArchivePassword` | The single object that holds the keys of encrypted archives for the whole application. |
+| 安定 ID | stable ID | `FileItemModel::source_index` | The index of an item in the model's append-only arena; unlike the display index it does not shift when items are inserted, removed or re-sorted. |
+| 表示 index | display index | | The position of an item in the list as shown, after sorting, filtering and grouping. |
+| 差分更新 | differential update | | Applying a change to a list item by item (insert, remove, update) instead of rebuilding it. |
+| 背景ソート | background sort | | Sorting a large listing on a worker thread before it reaches the UI thread (#540). |
+| 自然順 | natural order | | Sorting that compares runs of digits as numbers (`img2` before `img10`). |
+| 世代ガード | generation guard | | A counter checked when a late result arrives, so that a result of an earlier request is dropped. |
+| 同一性キー | identity key | `identity_key_of` | The string that identifies an item (for tags, history, …), as opposed to the canonical URL used to navigate to it. |
+| 埋め草 | stand-in | `UnresolvedFileSystem` | The file system a tab holds when its location could not be resolved, so that it can report why. Elsewhere 埋め草 is translated by what it is, such as *filler* for a placeholder value. |
+| 背面タブ | background tab | | A tab that is not the active one in its pane. |
+| タグ追従 | tag following | `TagFollowPlan` | Moving tag assignments along with a file operation, so that a moved or renamed item keeps its tags. |
+| 付け替え | re-pointing | `TagKeyChange::Moved` | Moving an assignment from an old key to a new one. |
+| 照合キー | collation key | | A key built once from a name so that names compare by it instead of by their raw text. |
+| 相手 | counterpart | | The item with the same name in the other pane, in a folder comparison or folder sync. |

@@ -1,17 +1,18 @@
-//! 祖先チェーン構築（#676）。
+//! Building the ancestor chain (#676).
 //!
-//! ある `VirtualPath` から「最上位の祖先 → … → 自分自身」の並びを組み立てる。
-//! ツリービューの自動展開（`sync_tree_with_current_path`）とアドレスバーのパンくず
-//! （#676）が**同じ並び**を必要とするため、単一の純粋関数へ集約する。
+//! Builds the sequence "topmost ancestor → … → itself" from a given `VirtualPath`.
+//! The tree view's auto-expansion (`sync_tree_with_current_path`) and the address bar's breadcrumb
+//! (#676) need the **same sequence**, so it is gathered into a single pure function.
 //!
-//! 素朴に [`VirtualPath::parent`] を辿るだけでは不足する。`parent()` はバリアントごとに
-//! 打ち切り方が非対称で、SharePoint のライブラリルートと OneDrive のルートは `cloud://`
-//! へ繋がらず `None` を返して途切れる（`virtual_path/ops.rs`）。一方 Google Drive / Box /
-//! Dropbox は `cloud://` まで繋がる。この断絶を、統合スキームレジストリの
-//! [`root_vpath_for_service`] と `cloud://` の明示追加で埋めるのがここでの仕事。
+//! Simply following [`VirtualPath::parent`] is not enough. `parent()` cuts off asymmetrically per
+//! variant: the SharePoint library root and the OneDrive root do not connect to `cloud://` and
+//! break off by returning `None` (`virtual_path/ops.rs`). Google Drive / Box / Dropbox, on the
+//! other hand, connect all the way to `cloud://`. The job here is to fill this gap with the unified
+//! scheme registry's [`root_vpath_for_service`] and an explicit addition of `cloud://`.
 //!
-//! 層配置: スキームレジストリ（`scheme_registry`）と疑似ルート定数に依存するため domain に
-//! は置けず、レジストリと同じ application 層に置く。
+//! Layer placement: it depends on the scheme registry (`scheme_registry`) and the pseudo-root
+//! constants, so it cannot go in domain, and is placed in the application layer, the same as the
+//! registry.
 
 use super::root_vpath_for_service;
 use crate::domain::virtual_path::VirtualPath;
@@ -22,10 +23,10 @@ use crate::infrastructure::sharepoint_root_filesystem::{
 };
 use std::path::PathBuf;
 
-/// `path` が SharePoint / OneDrive の疑似ルート（`Physical` 表現）かどうか。
+/// Whether `path` is a SharePoint / OneDrive pseudo root (the `Physical` representation).
 ///
-/// これらは実体が `Physical` なので [`VirtualPath::is_cloud`] では true にならない。
-/// `cloud://` を祖先に持つべきかの判定でのみ併用する。
+/// Their entity is `Physical`, so [`VirtualPath::is_cloud`] does not return true for them.
+/// Used together only for deciding whether `cloud://` should be an ancestor.
 fn is_pseudo_cloud_root(path: &VirtualPath) -> bool {
     matches!(path, VirtualPath::Physical(p) if {
         let s = p.to_string_lossy();
@@ -33,15 +34,17 @@ fn is_pseudo_cloud_root(path: &VirtualPath) -> bool {
     })
 }
 
-/// `current` の祖先チェーンを **最上位の祖先が先頭・`current` 自身が末尾** の順で返す。
+/// Returns the ancestor chain of `current` in the order **topmost ancestor first, `current` itself
+/// last**.
 ///
-/// 戻り値は必ず 1 要素以上（最低でも `current` 自身）を含む。
+/// The return value always contains at least one element (at minimum `current` itself).
 ///
-/// - `parent()` を辿れるところは辿る（ドライブ直下 `C:\` の親 `drives://` 等はここで入る）
-/// - SharePoint の通常サイト配下では、中間の「サイト」ノードを補う
-/// - クラウド配下では自サービスのルート疑似ノードを補う（`parent()` が `None` で
-///   途切れるバリアントがあるため。OneDrive personal/business は合成ルートへ畳み込まれる）
-/// - クラウド配下では「クラウドドライブ」セクション見出し `cloud://` を最上位として補う
+/// - Follow `parent()` as far as it goes (the parent `drives://` of a drive root `C:\` etc. enters
+///   here)
+/// - Under an ordinary SharePoint site, the intermediate "site" node is supplied
+/// - Under a cloud, the service's own root pseudo node is supplied (because some variants have
+///   `parent()` break off at `None`. OneDrive personal/business are folded into a synthetic root)
+/// - Under a cloud, the "Cloud Drives" section heading `cloud://` is supplied as the topmost
 pub fn ancestor_chain(current: &VirtualPath) -> Vec<VirtualPath> {
     let mut chain: Vec<VirtualPath> = vec![current.clone()];
 
@@ -51,8 +54,9 @@ pub fn ancestor_chain(current: &VirtualPath) -> Vec<VirtualPath> {
         temp_path = parent;
     }
 
-    // SharePoint は中間の「サイト」ノードを持つため、通常サイト配下のみサイトノードを
-    // 親として追加する（クラウド共通のルート追加は下の service_type 駆動へ集約, #780）。
+    // SharePoint has an intermediate "site" node, so only under an ordinary site is the site node
+    // added as a parent (the root addition common to the clouds is gathered into the
+    // service_type-driven code below, #780).
     if matches!(current, VirtualPath::SharePoint { .. }) {
         let url = current.to_canonical_url();
         if let Some((site_url, _, _)) = VirtualPath::parse_sharepoint_url_parts(&url)
@@ -64,15 +68,15 @@ pub fn ancestor_chain(current: &VirtualPath) -> Vec<VirtualPath> {
         }
     }
 
-    // クラウド配下は自サービスのルート疑似ノードを祖先として追加する。旧・バリアント別
-    // 5 連続 if（追記漏れ実績あり #657）を、統合スキームレジストリの root_vpath 単一
-    // ルックアップへ集約する（#780）。
+    // Under a cloud, the service's own root pseudo node is added as an ancestor. The former
+    // per-variant run of five `if`s (which had a record of missed additions, #657) is gathered into
+    // a single root_vpath lookup in the unified scheme registry (#780).
     //
-    // ただし **`parent()` が既に返した祖先は足さない**。Google Drive / Box / Dropbox は
-    // ルートの `parent()` が `cloud://` を返すため上の while で「ルート → cloud://」まで
-    // 揃っており、無条件に足すと `cloud > root > cloud > root > child` と階層が丸ごと
-    // 重複する。補完が要るのは `parent()` が `None` で途切れる SharePoint ライブラリルート
-    // と OneDrive ルートだけ。
+    // However, **do not add an ancestor that `parent()` already returned**. For Google Drive / Box
+    // / Dropbox, `parent()` of the root returns `cloud://`, so the `while` above has already lined
+    // up "root → cloud://", and adding unconditionally would duplicate the whole hierarchy as
+    // `cloud > root > cloud > root > child`. The supplement is needed only for the SharePoint
+    // library root and the OneDrive root, where `parent()` breaks off at `None`.
     if let Some(service) = current.service_type()
         && let Some(root) = root_vpath_for_service(service)
         && !chain.contains(&root)
@@ -80,16 +84,18 @@ pub fn ancestor_chain(current: &VirtualPath) -> Vec<VirtualPath> {
         chain.push(root);
     }
 
-    // クラウド配下は「クラウドドライブ」セクション見出し（cloud://, #656）も祖先に含める。
-    // 「クラウドか」は VirtualPath の単一定義（is_cloud, #777）へ寄せ、Physical 表現の
-    // 疑似ルート（SharePoint ルート/サイト・OneDrive ルート）だけを併せて判定する。
-    // ここも上と同じ理由で既出なら足さない。
+    // Under a cloud, the "Cloud Drives" section heading (cloud://, #656) is also included as an
+    // ancestor. "Is it a cloud" is deferred to the single definition on VirtualPath (is_cloud,
+    // #777), and only the pseudo roots of the Physical representation (SharePoint root/site,
+    // OneDrive root) are additionally checked. Here too, for the same reason as above, it is not
+    // added if already present.
     let cloud_root = VirtualPath::Physical(PathBuf::from(CLOUD_ROOT_PATH));
     if (current.is_cloud() || is_pseudo_cloud_root(current)) && !chain.contains(&cloud_root) {
         chain.push(cloud_root);
     }
 
-    // ここまで「自分 → 祖先」の順で積んだため、最上位が先頭に来るよう反転する。
+    // Up to here the items were pushed in the order "self → ancestors", so reverse it so the
+    // topmost comes first.
     chain.reverse();
     chain
 }
@@ -99,7 +105,7 @@ mod tests {
     use super::*;
     use crate::domain::virtual_path::SearchQuery;
 
-    /// 祖先チェーンを正規 URL の並びへ落として比較しやすくする。
+    /// Reduces the ancestor chain to a sequence of canonical URLs to make it easy to compare.
     fn urls(path: &VirtualPath) -> Vec<String> {
         ancestor_chain(path)
             .iter()
@@ -112,7 +118,7 @@ mod tests {
         let path = VirtualPath::from_string(r"C:\Users\test\Documents");
         let chain = ancestor_chain(&path);
 
-        // 最上位は「ドライブ」セクション、末尾は自分自身
+        // The topmost is the "Drives" section, and the last is itself
         assert_eq!(
             chain.first().map(|p| p.to_canonical_url()),
             Some("drives://".to_string())
@@ -125,15 +131,15 @@ mod tests {
     #[test]
     fn drive_root_has_drives_section_as_only_ancestor() {
         let path = VirtualPath::from_string(r"C:\");
-        // ローカルパスの正規 URL は file:/// 形式（display.rs）
+        // The canonical URL of a local path is in the file:/// form (display.rs)
         assert_eq!(
             urls(&path),
             vec!["drives://".to_string(), "file:///C:/".to_string()]
         );
     }
 
-    /// WSL の実体は UNC の実パスなので、`parent()` を辿るだけで「WSL」セクションまで繋がる
-    /// （クラウドのような補完は要らない）。#658。
+    /// The entity of WSL is a real UNC path, so just following `parent()` connects all the way to
+    /// the "WSL" section (no completion like the clouds' is needed). #658.
     #[test]
     fn wsl_path_chains_up_to_wsl_section() {
         let path = VirtualPath::from_string(r"\\wsl.localhost\Ubuntu\home\user");
@@ -142,7 +148,7 @@ mod tests {
         assert_eq!(
             chain.first().map(|p| p.to_canonical_url()),
             Some("wsl://".to_string()),
-            "最上位は WSL セクション: {:?}",
+            "the topmost is the WSL section: {:?}",
             urls(&path)
         );
         assert_eq!(chain.last(), Some(&path));
@@ -151,11 +157,11 @@ mod tests {
         assert_no_duplicates(&path);
     }
 
-    /// #1489: 一般の UNC 共有ルートの親はサーバー `\\server`、その親はシェルの「ネットワーク」
-    /// ノードなので、チェーンはネットワークノードから始まる（`drives://` は含まない）。
-    /// #2107 では共有ルート自身から始まっていた。`drives://` を含まない点は変わらない——
-    /// 含めるとツリー同期（`sync_tree_to_current`）が UNC 遷移のたびにドライブ一覧を
-    /// `Reload` する。
+    /// #1489: the parent of a general UNC share root is the server `\\server`, and its parent is
+    /// the shell's "Network" node, so the chain starts from the Network node (it does not include
+    /// `drives://`). In #2107 it started from the share root itself. That it does not include
+    /// `drives://` is unchanged—— including it would make the tree sync (`sync_tree_to_current`)
+    /// `Reload` the drive list on every UNC transition.
     #[test]
     fn unc_share_chain_starts_at_the_network_node() {
         let path = VirtualPath::from_string(r"\\server\share\a\b");
@@ -177,14 +183,15 @@ mod tests {
         assert_eq!(chain.last(), Some(&path));
         assert!(
             !urls(&path).contains(&"drives://".to_string()),
-            "drives:// はドライブレターしか含まない偽の階層なので含めない: {:?}",
+            "drives:// is a false level that contains only drive letters, so it is not included: {:?}",
             urls(&path)
         );
         assert_no_duplicates(&path);
     }
 
-    /// WPD デバイス内のパスは `parent()` を辿るだけで「デバイス」セクション `devices://` まで
-    /// 繋がる（実体が `Physical` の WSL と違い専用の補完は要らない）。#1401。
+    /// A path inside a WPD device connects all the way to the "Devices" section `devices://` just
+    /// by following `parent()` (unlike WSL, whose entity is `Physical`, no dedicated completion is
+    /// needed). #1401.
     #[test]
     fn wpd_path_chains_up_to_devices_section() {
         let path = VirtualPath::from_string("wpd://dev/a");
@@ -202,7 +209,7 @@ mod tests {
 
     #[test]
     fn section_root_is_its_own_chain() {
-        // セクション見出し自身は親を持たない（ops.rs で None）
+        // A section heading itself has no parent (None in ops.rs)
         for root in [
             "drives://",
             "cloud://",
@@ -216,15 +223,16 @@ mod tests {
         }
     }
 
-    /// チェーンに同じ階層が 2 回現れないこと。
+    /// The same level must not appear twice in the chain.
     ///
-    /// 先頭と末尾だけを見るテストでは、途中で祖先が丸ごと重複していても素通りしてしまう
-    /// （実際に `cloud > root > cloud > root > child` を見逃した）。
+    /// A test that looks only at the first and last would let through a case where an ancestor is
+    /// duplicated wholesale in the middle (it actually missed `cloud > root > cloud > root >
+    /// child`).
     fn assert_no_duplicates(path: &VirtualPath) {
         let chain = ancestor_chain(path);
         for (i, a) in chain.iter().enumerate() {
             for b in chain.iter().skip(i + 1) {
-                assert_ne!(a, b, "重複した階層がある: {:?}", urls(path));
+                assert_ne!(a, b, "there is a duplicated level: {:?}", urls(path));
             }
         }
     }
@@ -238,8 +246,9 @@ mod tests {
 
         let chain = ancestor_chain(&child);
 
-        // GD ルートの parent() は既に cloud:// を返すため、補完で重ねてはいけない。
-        // 期待は cloud:// > Google Drive > 作業フォルダー のちょうど 3 段。
+        // The parent() of the GD root already returns cloud://, so the completion must not stack on
+        // top of it. The expectation is exactly three levels: cloud:// > Google Drive > working
+        // folder.
         assert_eq!(chain.len(), 3, "chain={:?}", urls(&child));
         assert_eq!(chain[0], VirtualPath::from_string("cloud://"));
         assert_eq!(chain[1], root);
@@ -277,7 +286,8 @@ mod tests {
 
     #[test]
     fn cloud_roots_are_not_duplicated_for_any_service() {
-        // parent() が cloud:// まで繋がる系（GD/Box/pCloud/Dropbox）で補完が二重にならないこと
+        // In the kinds where parent() connects all the way to cloud:// (GD/Box/pCloud/Dropbox), the
+        // completion must not be doubled
         for root in [
             "gdrive://root",
             "box://0",
@@ -289,7 +299,7 @@ mod tests {
             assert_eq!(
                 chain.len(),
                 2,
-                "root={root} は cloud:// > 自分 の 2 段のはず: {:?}",
+                "root={root} should be two levels, cloud:// > itself: {:?}",
                 urls(&path)
             );
             assert_eq!(chain[0], VirtualPath::from_string("cloud://"));
@@ -299,8 +309,9 @@ mod tests {
 
     #[test]
     fn onedrive_root_gets_service_root_supplemented() {
-        // OneDrive のドライブルートは parent() が None で途切れるため、補完が効かないと
-        // チェーンが自分 1 件だけになり、パンくずが上位階層を失う
+        // The parent() of the OneDrive drive root breaks off at None, so if the completion did not
+        // work, the chain would be just the one item itself, and the breadcrumb would lose the
+        // upper levels
         let path = VirtualPath::OneDrive {
             url: "https://onedrive.live.com".to_string(),
         };
@@ -308,7 +319,7 @@ mod tests {
 
         assert!(
             chain.len() >= 2,
-            "parent() 断絶の補完が効いていない: {:?}",
+            "the completion of the parent() break is not working: {:?}",
             urls(&path)
         );
         assert_eq!(chain[0], VirtualPath::from_string("cloud://"));
@@ -316,9 +327,10 @@ mod tests {
         assert_no_duplicates(&path);
     }
 
-    /// 個人用 OneDrive のルート直下は、ドライブルート `https://onedrive.live.com` を挟んで
-    /// 疑似ルートへ繋がる（#2790）。`parent()` が直下を親なしと返していた間は、ドライブルートが
-    /// 抜けて `cloud:// > onedrive-root:// > 子` になっていた。
+    /// Directly under the root of personal OneDrive, the chain connects to the pseudo root through
+    /// the drive root `https://onedrive.live.com` (#2790). While `parent()` returned that the
+    /// directly-under item has no parent, the drive root was missing and the chain was `cloud:// >
+    /// onedrive-root:// > child`.
     #[test]
     fn onedrive_consumer_root_child_chains_through_drive_root() {
         let path = VirtualPath::from_string("https://onedrive.live.com/nf-verify-2781");
@@ -336,7 +348,8 @@ mod tests {
 
     #[test]
     fn cloud_section_is_topmost_for_pseudo_cloud_roots() {
-        // Physical 表現の疑似ルートは is_cloud() が false なので、専用判定が効いていること
+        // A pseudo root of the Physical representation gets false from is_cloud(), so check that
+        // the dedicated check works
         for root in [SHAREPOINT_ROOT_PATH, ONEDRIVE_ROOT_PATH] {
             let path = VirtualPath::from_string(root);
             let urls = urls(&path);
@@ -358,7 +371,7 @@ mod tests {
 
         let chain = ancestor_chain(&search);
         assert_eq!(chain.last(), Some(&search));
-        // search:// の親は base なので、base のチェーンがそのまま前置される
+        // The parent of search:// is base, so the chain of base is prepended as it is
         assert_eq!(chain[chain.len() - 2], base);
         assert_eq!(
             chain.first().map(|p| p.to_canonical_url()),
@@ -366,15 +379,16 @@ mod tests {
         );
     }
 
-    /// 共有リンクのパンくずに**存在しないノードを並べない**（#1796）。
+    /// **Do not line up nonexistent nodes** in the breadcrumb of a sharing link (#1796).
     ///
-    /// `parent()` が構造を割って書き戻していた頃、共有リンクの祖先チェーンは
-    /// `%3Af%3A > %3Af%3A/s > %3Af%3A/s/Team > 自分` になっていた——どれも開けない場所で、
-    /// パンくずのクリックとツリーの自動展開がそこへ行こうとする。ここが**ペイン側から見た
-    /// 到達点**（[`ancestor_chain`] はパンくずとツリー同期が共有する唯一の並び）。
+    /// While `parent()` broke the structure and wrote it back, the ancestor chain of a sharing link
+    /// was `%3Af%3A > %3Af%3A/s > %3Af%3A/s/Team > itself` — all places that cannot be opened,
+    /// where a breadcrumb click and the tree's auto-expansion would try to go. This is the **point
+    /// reached from the pane side** ([`ancestor_chain`] is the only sequence shared by the
+    /// breadcrumb and the tree sync).
     ///
-    /// `Some(自分自身)` を返す実装にすると上の `while let Some(parent)` が止まらないので、
-    /// この形（`None` で打ち切る）でなければならない。
+    /// An implementation returning `Some(itself)` would never stop the `while let Some(parent)`
+    /// above, so it must be this form (cut off with `None`).
     #[test]
     fn sharing_link_chain_has_no_fabricated_ancestors() {
         for (url, service_root) in [
@@ -397,7 +411,7 @@ mod tests {
                     service_root.to_string(),
                     url.to_string(),
                 ],
-                "共有リンクの祖先は「クラウド > サービスルート > 自分」だけ: {url}"
+                "the ancestors of a sharing link are only 'cloud > service root > itself': {url}"
             );
             assert_no_duplicates(&path);
         }
@@ -405,7 +419,7 @@ mod tests {
 
     #[test]
     fn chain_is_never_empty() {
-        // どのバリアントでも最低限「自分自身」は返る
+        // Whatever the variant, at least "itself" is returned
         let path = VirtualPath::from_string("pinned://");
         assert_eq!(ancestor_chain(&path).len(), 1);
     }
