@@ -18,29 +18,34 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::core::PCWSTR;
 
-/// Win32 の GetLongPathNameW で 8.3 短縮名を長い名前へ展開する。ドライブレターは大文字へ揃える。
-/// パスが存在しない場合など失敗時は入力をそのまま返す。
+/// Expands 8.3 short names to long names with Win32's GetLongPathNameW. The drive letter is
+/// aligned to uppercase. On failure, such as when the path does not exist, the input is
+/// returned as it is.
 ///
-/// **大文字小文字の実表記化ではない**（#2264）。`GetLongPathNameW` が実表記へ置き換えるのは
-/// **短い名前として一致した構成要素だけ**で、長い名前として一致した構成要素は入力の表記のまま
-/// 返す（実測: `c:\tmp\nfcase2260` → `c:\tmp\nfcase2260`、`C:\TMP\NFCASE2260` →
-/// `C:\tmp\NFCASE2260`）。実表記が要るなら [`real_case_path`] を使う。
+/// **This is not conversion to the real case spelling** (#2264). What `GetLongPathNameW`
+/// replaces with the real spelling is **only the components that matched as a short name**; a
+/// component that matched as a long name is returned in the input's spelling (measured:
+/// `c:\tmp\nfcase2260` → `c:\tmp\nfcase2260`, `C:\TMP\NFCASE2260` → `C:\tmp\NFCASE2260`). If the
+/// real spelling is needed, use [`real_case_path`].
 ///
-/// **戻り値から `\\?\` を剥がす**（#1327）。verbatim を渡すと `GetLongPathNameW` は verbatim の
-/// まま返してくる（実測: 300 文字のディレクトリで戻り値 304 文字）。この関数の戻り値は
-/// `FileItem.path` や表示パスとしてアプリの中を流れるので、そこに接頭辞を混ぜると
-/// **同じフォルダーが経路によって別の文字列になる**。
+/// **Strips `\\?\` from the return value** (#1327). If a verbatim path is passed,
+/// `GetLongPathNameW` returns it still verbatim (measured: for a 300-character directory the
+/// return value is 304 characters). The return value of this function flows through the app as
+/// `FileItem.path` and display paths, so mixing the prefix into it makes **the same folder a
+/// different string depending on the route**.
 pub fn get_long_path_name(path: &Path) -> PathBuf {
     try_long_path_name(path).unwrap_or_else(|| path.to_path_buf())
 }
 
-/// [`get_long_path_name`] の本体。`GetLongPathNameW` が失敗したら `None`（＝パスが無い・届かない）。
+/// The body of [`get_long_path_name`]. `None` if `GetLongPathNameW` fails (= the path does not
+/// exist or cannot be reached).
 fn try_long_path_name(path: &Path) -> Option<PathBuf> {
-    // 相手は「アプリが手にしている実在の項目」なので `existing_item_wide`（#1719）。既定の
-    // 変換だと `C:\dir\dotdir.` が隣の `dotdir` に解決され、**別のフォルダーの表記**を返す。
+    // The subject is "an existing item the app holds", so `existing_item_wide` (#1719). With the
+    // default conversion, `C:\dir\dotdir.` would resolve to the neighboring `dotdir` and return
+    // **the spelling of a different folder**.
     let path_wide = win32_path::existing_item_wide(path);
     let mut result = unsafe {
-        // None を渡すと必要なバッファサイズ（null 終端含む）を返す
+        // Passing None returns the required buffer size (including the null terminator)
         let needed = GetLongPathNameW(PCWSTR(path_wide.as_ptr()), None);
         if needed == 0 {
             return None;
@@ -53,33 +58,41 @@ fn try_long_path_name(path: &Path) -> Option<PathBuf> {
         buf.truncate(written as usize);
         win32_path::strip_verbatim_prefix(&buf)
     };
-    // GetLongPathNameW はドライブレターのケーシングを変更しないため、
-    // "X:\" 形式のパス先頭を大文字に正規化する。
+    // GetLongPathNameW does not change the casing of the drive letter, so the head of a path in
+    // the "X:\" form is normalized to uppercase.
     uppercase_drive_letter(&mut result);
     Some(PathBuf::from(OsString::from_wide(&result)))
 }
 
-/// パスをファイルシステム上の実際の表記（大文字小文字・8.3 短縮名の展開）へ直す（#2264）。
+/// Fixes a path to its real spelling on the file system (case, expansion of 8.3 short names)
+/// (#2264).
 ///
-/// [`get_long_path_name`] で 8.3 を展開したうえで、名前の構成要素を 1 つずつ `FindFirstFileW` で
-/// 引き、ディレクトリエントリに記録された名前（`cFileName`）へ差し替える。
+/// After expanding 8.3 with [`get_long_path_name`], it looks up the name components one by one
+/// with `FindFirstFileW` and replaces them with the name recorded in the directory entry
+/// (`cFileName`).
 ///
-/// - **リンクの位置を保つ**。`FindFirstFileW` はリンクそのもののエントリを返すので、ジャンクション
-///   やシンボリックリンクを経由するパスはリンクの名前のまま残る。`GetFinalPathNameByHandleW` を
-///   使わないのはこのため（あちらは途中のリンクまで解決し、リンク先のパスを返す）。
-/// - **`GetLongPathNameW` が失敗したら入力をそのまま返し、構成要素は引かない**。無いパスや
-///   届かない共有で構成要素の数だけ問い合わせを重ねない（不達の NAS では 1 回ごとに数十秒
-///   待つ）。途中まで実在するパスの前半だけを直すこともしない。
-/// - 構成要素は `FindFirstFileW` へ**パターンとして**渡るが、ワイルドカード（`*` `?` `<` `>` `"`）を
-///   含む入力はここまで来ない。`GetLongPathNameW` が成功した時点で全構成要素が実在する名前だと
-///   確定しており、それらの文字はファイル名に現れない。そのうえで、差し替えるのは返った名前が
-///   元の名前と**大文字小文字を除いて一致したときだけ**にしてある。
-/// - 大文字小文字を区別するディレクトリ（`fsutil file setCaseSensitiveInfo`）に大小違いの同名が
-///   並ぶ場合の答えは未実測（作成に管理者権限が要り測れていない）。
-/// - 引けなかった構成要素（権限不足など）は元の表記のまま残して先へ進む。UNC のサーバー名・共有名と
-///   ドライブのルートには触らない。
+/// - **It keeps the location of links.** `FindFirstFileW` returns the entry of the link itself,
+///   so a path that goes through a junction or a symbolic link stays with the link's name. This
+///   is why `GetFinalPathNameByHandleW` is not used (it resolves even the links in the middle
+///   and returns the path of the link target).
+/// - **If `GetLongPathNameW` fails, it returns the input as it is and does not look up the
+///   components.** It does not pile up as many queries as there are components for a missing
+///   path or an unreachable share (on an unreachable NAS each one waits tens of seconds). It
+///   also does not fix only the first half of a path that exists partway.
+/// - The components are passed to `FindFirstFileW` **as a pattern**, but input containing
+///   wildcards (`*` `?` `<` `>` `"`) does not get this far. By the time `GetLongPathNameW`
+///   succeeds, all components are confirmed to be names that exist, and those characters do not
+///   appear in file names. On top of that, the replacement is made **only when the returned name
+///   matches the original name apart from case**.
+/// - The answer when same names differing only in case coexist in a case-sensitive directory
+///   (`fsutil file setCaseSensitiveInfo`) has not been measured (creating one needs
+///   administrator rights and it could not be measured).
+/// - A component that could not be looked up (insufficient permissions and the like) is left in
+///   its original spelling and processing moves on. The server name and share name of a UNC path
+///   and the root of a drive are not touched.
 ///
-/// 構成要素ごとに問い合わせるので、**UI スレッドで呼ばない**（SMB では 1 構成要素ごとに往復する）。
+/// Since it queries per component, **do not call it on the UI thread** (over SMB each component
+/// is a round trip).
 pub fn real_case_path(path: &Path) -> PathBuf {
     use std::path::Component;
 
@@ -88,7 +101,8 @@ pub fn real_case_path(path: &Path) -> PathBuf {
     };
     let mut components = long.components().peekable();
     let mut rebuilt = PathBuf::new();
-    // 先頭の Prefix / RootDir はそのまま積む（ドライブのルートや `\\server\share` は引けない）。
+    // Push the leading Prefix / RootDir as they are (a drive root or `\\server\share` cannot be
+    // looked up).
     while let Some(c) =
         components.next_if(|c| matches!(c, Component::Prefix(_) | Component::RootDir))
     {
@@ -102,7 +116,8 @@ pub fn real_case_path(path: &Path) -> PathBuf {
         .collect::<Option<Vec<_>>>()
     {
         Some(names) => names,
-        // `.` / `..` が残っているパスは組み直さない（何を指すかをここで決めない）。
+        // A path with `.` / `..` remaining is not rebuilt (what it points at is not decided
+        // here).
         None => return long,
     };
     for name in names {
@@ -119,12 +134,14 @@ pub fn real_case_path(path: &Path) -> PathBuf {
     rebuilt
 }
 
-/// `path` の末尾の項目がディレクトリエントリに記録されている名前（UTF-16 のまま）。
+/// The name recorded in the directory entry for the last item of `path` (kept as UTF-16).
 fn find_entry_name(path: &Path) -> Option<Vec<u16>> {
-    // `get_item` と同じく、異常名は名前そのものを指す形で引く（#1706 / #1719）。
+    // As with `get_item`, an abnormal name is looked up in a form that points at the name itself
+    // (#1706 / #1719).
     let path_wide = win32_path::existing_item_wide(path);
     let mut find_data = WIN32_FIND_DATAW::default();
-    // SAFETY: `path_wide` は null 終端済みの UTF-16 列で、`find_data` は有効な書き込み先。
+    // SAFETY: `path_wide` is a null-terminated UTF-16 sequence and `find_data` is a valid write
+    // destination.
     unsafe {
         let handle = FindFirstFileW(PCWSTR(path_wide.as_ptr()), &mut find_data).ok()?;
         if handle == INVALID_HANDLE_VALUE {
@@ -140,11 +157,13 @@ fn find_entry_name(path: &Path) -> Option<Vec<u16>> {
     Some(find_data.cFileName[..len].to_vec())
 }
 
-/// `X:\…` 形式のドライブレターを大文字へ揃える（UTF-16 のまま先頭 1 要素だけ触る）。
+/// Aligns the drive letter in the `X:\…` form to uppercase (touching only the first element,
+/// kept as UTF-16).
 ///
-/// `String` を経由しないのは、未対サロゲートを含む名前がここで U+FFFD へ落ちないようにする
-/// ため（#1563）。ドライブレターと `:` はどちらも ASCII なので、UTF-16 の先頭 2 要素を
-/// 見れば判定できる（サロゲートペアの片割れと衝突しない）。
+/// It does not go through `String` so that a name containing a lone surrogate does not collapse
+/// to U+FFFD here (#1563). The drive letter and `:` are both ASCII, so it can be decided by
+/// looking at the first 2 elements of the UTF-16 (it does not collide with half of a surrogate
+/// pair).
 fn uppercase_drive_letter(path: &mut [u16]) {
     if path.len() >= 2
         && path[1] == u16::from(b':')
@@ -155,21 +174,23 @@ fn uppercase_drive_letter(path: &mut [u16]) {
     }
 }
 
-/// 1 回の `sink.push_batch` で渡すエントリ数。巨大ディレクトリでも全件スキャンの完了を
-/// 待たずに逐次表示でき、かつバッチ境界でキャンセルを確認できる粒度。
+/// The number of entries handed over per `sink.push_batch`. A granularity at which even a huge
+/// directory can be shown incrementally without waiting for the whole scan to finish, and
+/// cancellation can be checked at batch boundaries.
 const LISTING_BATCH_SIZE: usize = 256;
 
-/// `FindFirstFileW` の失敗が「一致するものが無かった」を指すか。
+/// Whether a `FindFirstFileW` failure means "nothing matched".
 ///
-/// **これは「パスが存在しない」とは別物**。`FindFirstFileW` は、ドライブのルート
-/// （実測: `FindFirstFileW(r"C:\")` は `ERROR_FILE_NOT_FOUND`。#1620）や、実在するのに
-/// パターンに 1 件も当たらない場合にも同じコードを返す。不在を名乗るには
-/// [`try_exists`] が `Ok(false)` と答えるところまで確かめる必要がある。
+/// **This is different from "the path does not exist".** `FindFirstFileW` returns the same code
+/// for a drive root (measured: `FindFirstFileW(r"C:\")` gives `ERROR_FILE_NOT_FOUND`. #1620) and
+/// for a path that exists but matches the pattern not even once. To declare absence, it must be
+/// confirmed up to the point where [`try_exists`] answers `Ok(false)`.
 ///
-/// 比較を [`win32_error_codes::win32_code`] 経由にしているのが要点で、以前はここが
-/// `e.code().0 as u32` を `2` / `3` と比べていた。`Error::code()` が返すのは HRESULT
-/// （`0x80070002` / `0x80070003`）なので**この比較は永久に偽**であり、
-/// [`AppError::PathNotFound`] の枝も「空ディレクトリ」の枝も丸ごと死んでいた（#1673）。
+/// The point is that the comparison goes through [`win32_error_codes::win32_code`]; formerly
+/// this compared `e.code().0 as u32` with `2` / `3`. What `Error::code()` returns is an HRESULT
+/// (`0x80070002` / `0x80070003`), so **that comparison was always false**, and both the
+/// [`AppError::PathNotFound`] branch and the "empty directory" branch were entirely dead
+/// (#1673).
 fn is_no_match(error: &windows::core::Error) -> bool {
     matches!(
         win32_error_codes::win32_code(error),
@@ -177,11 +198,11 @@ fn is_no_match(error: &windows::core::Error) -> bool {
     )
 }
 
-/// 分類に当たらなかった失敗を [`AppError::Io`] へ写す。
+/// Maps a failure that fell outside the classification to [`AppError::Io`].
 ///
-/// Win32 コードが取れるときは**それで** [`std::io::Error`] を組む。`windows::core::Error`
-/// をそのまま `into()` すると HRESULT が OS エラー番号として残り、利用者には
-/// `os error -2147024891` のような値が出る（#1673 の症状はこの形だった）。
+/// When a Win32 code can be obtained, the [`std::io::Error`] is built **from it**. If
+/// `windows::core::Error` is simply `into()`-ed, the HRESULT remains as the OS error number and
+/// the user sees a value like `os error -2147024891` (the symptom of #1673 was this form).
 fn to_io_error(error: &windows::core::Error) -> AppError {
     match win32_error_codes::win32_code(error) {
         Some(code) => AppError::Io(std::io::Error::from_raw_os_error(code as i32)),
@@ -189,10 +210,11 @@ fn to_io_error(error: &windows::core::Error) -> AppError {
     }
 }
 
-/// `FindFirstFileW` が失敗した列挙を締める。
+/// Closes out a listing where `FindFirstFileW` failed.
 ///
-/// `Err` と `INVALID_HANDLE_VALUE` の 2 経路から呼ぶ。**判定を 2 か所に割ると、片方だけ
-/// 直しても検査が緑になる**ので 1 本にまとめてある（#1673）。
+/// It is called from two routes, `Err` and `INVALID_HANDLE_VALUE`. **If the decision is split
+/// into two places, fixing only one of them still leaves the check green**, so it is gathered
+/// into one (#1673).
 fn finish_failed_listing(
     error: &windows::core::Error,
     path: &Path,
@@ -200,25 +222,29 @@ fn finish_failed_listing(
     sink: &mut dyn ListingSink,
 ) -> Result<(), AppError> {
     if is_no_match(error) {
-        // 不在の判定は [`try_exists`] で行う。`Path::exists()` は通常名前空間で解決するので、
-        // 列挙が「その名前のフォルダーは無い」と言っているのに**隣を見て「在る」と答える**
-        // ——`C:\foo.\bar` が実在する `C:\foo\bar` に解決される形で、症状は
-        // 「存在しないフォルダーが空フォルダーとして開く」になる（#1719）。
+        // The decision of absence is made with [`try_exists`]. `Path::exists()` resolves in the
+        // ordinary namespace, so even though the listing says "there is no folder of that name"
+        // it **looks at the neighbor and answers "exists"** — `C:\foo.\bar` resolves to the
+        // existing `C:\foo\bar`, and the symptom is "a nonexistent folder opens as an empty
+        // folder" (#1719).
         return finish_no_match_listing(error, path, try_exists(path), batch, sink);
     }
-    // その他のエラー（アクセス拒否など）はエラーとして返す
+    // Other errors (access denied and the like) are returned as errors
     Err(to_io_error(error))
 }
 
-/// 「一致無し」で終わった列挙を、パスの存在確認の答え `presence` で締める（#2140）。
+/// Closes out a listing that ended in "no match", with the answer `presence` of the path
+/// existence check (#2140).
 ///
-/// `PathNotFound` は上流で「確かに無い」と読まれるので、名乗るのは `Ok(false)`（＝ `Missing`）
-/// のときだけ。`Err`（判定不能。NAS の瞬断など）は列挙側のエラーのまま返す——ここを
-/// 「`Ok(false)` 以外は空ディレクトリ」と一括りにすると、瞬断が「`..` だけの空フォルダーが正常に
-/// 開いた」という無音の結果になる（#1719 が潰した見え方。セルフレビュー high）。
+/// `PathNotFound` is read upstream as "certainly absent", so it is declared only when `Ok(false)`
+/// (= `Missing`). `Err` (undecidable; a momentary NAS drop and the like) is returned as the
+/// listing's own error — if this were lumped as "anything other than `Ok(false)` is an empty
+/// directory", a momentary drop would become the silent result "an empty folder with only `..`
+/// opened normally" (the appearance #1719 eliminated; self-review high).
 ///
-/// 存在確認を引数にしてあるのは、`Err` を実ファイルシステムでは作れない（`FindFirstFileW` の
-/// 「一致無し」と `GetFileAttributesW` の失敗が 2 呼び出しの間で割れる必要がある）ため。
+/// The existence check is made an argument because an `Err` cannot be produced on a real file
+/// system (the "no match" of `FindFirstFileW` and the failure of `GetFileAttributesW` would have
+/// to diverge between the 2 calls).
 fn finish_no_match_listing(
     error: &windows::core::Error,
     path: &Path,
@@ -230,7 +256,7 @@ fn finish_no_match_listing(
         Ok(false) => Err(AppError::PathNotFound(path.display().to_string())),
         Err(_) => Err(to_io_error(error)),
         Ok(true) => {
-            // 空ディレクトリ: 蓄積済みの ".." だけを渡して完了する
+            // Empty directory: hand over only the accumulated ".." and complete
             sink.push_batch(batch);
             Ok(())
         }
@@ -242,13 +268,14 @@ pub fn list_directory(
     sink: &mut dyn ListingSink,
     cancel: Option<&AtomicBool>,
 ) -> Result<(), AppError> {
-    // ドライブ相対パス（`X:`）で呼ばれると、列挙パターンは `X:\*`（ルート絶対）なのに
-    // 項目パスは `X:name`（ドライブ相対）になり、一覧の中で解釈が食い違う。プレフィックス
-    // （ドライブレター / UNC）を持つパスだけ正規化して解釈を単一化する（#958）。
+    // When called with a drive-relative path (`X:`), the enumeration pattern is `X:\*`
+    // (root-absolute) while the item paths become `X:name` (drive-relative), and the
+    // interpretation diverges inside the listing. Only paths that have a prefix (drive letter /
+    // UNC) are normalized, to unify the interpretation (#958).
     //
-    // プレフィックスの無い相対パス（`.` / `..` / `..\foo`）はプロセスのカレント
-    // ディレクトリ基準という意味を持ち、`normalize_path_buf` の `.` / `..` 解決は
-    // その基準を失わせる（`..\foo` → `foo`）。触らずにそのまま通す。
+    // A relative path without a prefix (`.` / `..` / `..\foo`) means "relative to the process's
+    // current directory", and the `.` / `..` resolution of `normalize_path_buf` would lose that
+    // base (`..\foo` → `foo`). It is passed through untouched.
     let path = match path.components().next() {
         Some(std::path::Component::Prefix(_)) => {
             crate::domain::virtual_path::normalize_path_buf(path)
@@ -256,7 +283,8 @@ pub fn list_directory(
         _ => path.to_path_buf(),
     };
 
-    // パスの各コンポーネントを検証（既に在る場所を開くので、名前の形では弾かない。#1706）
+    // Validate each component of the path (it opens a place that already exists, so it does not
+    // reject by the form of the name. #1706)
     for component in path.components() {
         if let std::path::Component::Normal(name) = component {
             validation::validate_existing_path_component(&name.to_string_lossy())?;
@@ -278,11 +306,12 @@ pub fn list_directory(
         ));
     }
 
-    // 列挙パターン（`<dir>\*`）は UTF-16 のまま組む。`String` を挟むと、フォルダー名側に
-    // 未対サロゲートがあるときに存在しないディレクトリを列挙しにいく（#1563）。`\\?\` を
-    // 付けるのは `MAX_PATH` 超のフォルダーで `FindFirstFileW` が `ERROR_PATH_NOT_FOUND` に
-    // なるため（#1327）と、異常名のフォルダーで**隣の中身が返る**のを避けるため（#1719）。
-    // **項目のパスは変換前の `path` から組む**ので、一覧に接頭辞は出ない。
+    // The enumeration pattern (`<dir>\*`) is built as UTF-16. If a `String` is put in between, a
+    // lone surrogate on the folder-name side makes it enumerate a directory that does not exist
+    // (#1563). The `\\?\` is added because `FindFirstFileW` gives `ERROR_PATH_NOT_FOUND` for a
+    // folder beyond `MAX_PATH` (#1327), and to avoid **the neighbor's contents being returned**
+    // for a folder with an abnormal name (#1719). **Item paths are built from the `path` before
+    // conversion**, so the prefix does not appear in the listing.
     let pattern_wide = win32_path::existing_dir_enum_pattern(&path);
     let mut find_data = WIN32_FIND_DATAW::default();
 
@@ -304,9 +333,9 @@ pub fn list_directory(
                 .position(|&c| c == 0)
                 .unwrap_or(find_data.cFileName.len());
             let name_wide = &find_data.cFileName[0..len];
-            // 表示名は `String`（妥当な UTF-16 でない名前は U+FFFD になる）だが、パスは
-            // **表示名からではなく元の UTF-16 から**組む。`String` 経由のパスは実在しない
-            // ものになり、その項目に対する操作が全滅する（#1563）。
+            // The display name is a `String` (a name that is not valid UTF-16 becomes U+FFFD), but
+            // the path is built **from the original UTF-16, not from the display name**. A path
+            // via `String` would not exist, and every operation on that item would fail (#1563).
             let name = String::from_utf16_lossy(name_wide);
 
             if name != "." && name != ".." {
@@ -325,13 +354,13 @@ pub fn list_directory(
                 let size =
                     ((find_data.nFileSizeHigh as u64) << 32) | (find_data.nFileSizeLow as u64);
                 let last_modified = filetime_to_system_time(find_data.ftLastWriteTime);
-                // 作成日時（#1500）は同じ `WIN32_FIND_DATAW` に既に載っているので、追加の
-                // I/O もハンドルも要らない。FAT 等で未設定なら 0 が入り、
-                // `filetime_to_system_time` が `None` を返す。
+                // The creation time (#1500) is already carried in the same `WIN32_FIND_DATAW`, so
+                // no extra I/O or handle is needed. If unset on FAT and the like, 0 is stored and
+                // `filetime_to_system_time` returns `None`.
                 let created = filetime_to_system_time(find_data.ftCreationTime);
                 let full_path = path.join(OsString::from_wide(name_wide));
-                // reparse tag（#1481）は同じ `WIN32_FIND_DATAW.dwReserved0` から追加 I/O 無しで
-                // 取る。reparse 属性が立っているときだけ有効な値。
+                // The reparse tag (#1481) is taken from the same `WIN32_FIND_DATAW.dwReserved0`
+                // without extra I/O. It is a valid value only when the reparse attribute is set.
                 let reparse_tag = if is_reparse_point {
                     find_data.dwReserved0
                 } else {
@@ -351,8 +380,8 @@ pub fn list_directory(
                     .with_reparse_tag(reparse_tag),
                 );
 
-                // バッチが満ちたら逐次配信する。境界でキャンセルを確認し、
-                // セットされていれば FindClose 後に中断する。
+                // When a batch fills, deliver it incrementally. Check for cancellation at the
+                // boundary, and if set, abort after FindClose.
                 if batch.len() >= LISTING_BATCH_SIZE {
                     if is_cancelled() {
                         let _ = FindClose(handle);
@@ -377,42 +406,47 @@ pub fn list_directory(
     Ok(())
 }
 
-/// パスが在るかの 3 値（#1198）。「無い」と「分からない」を分けるための型。
+/// The 3 values for whether a path exists (#1198). A type for separating "absent" from "unknown".
 ///
-/// 存在確認の用途は**外部削除の検知**（#552）で、`Missing` はそのまま「表示中フォルダーを畳んで
-/// 祖先へ飛ぶ」という後戻りできない動作に繋がる。ネットワークが一瞬途切れただけで飛ばされては
-/// たまらないので、`Missing` は**確かに無いと分かったときだけ**にする。
+/// The use of the existence check is **detecting external deletion** (#552), and `Missing`
+/// leads directly to the irreversible action "fold the displayed folder and jump to an
+/// ancestor". Being thrown out by a mere momentary network drop would be intolerable, so
+/// `Missing` is **only when it is known for certain to be absent**.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PathPresence {
-    /// 在る（アクセス拒否など「開けないが在る」も含む）。
+    /// Exists (including "cannot be opened but exists", such as access denied).
     Present,
-    /// 確かに無い。振り分けは [`presence_from_error`] を参照。
+    /// Certainly absent. See [`presence_from_error`] for the sorting.
     Missing,
-    /// 判定できない（ネットワーク断・共有消失・タイムアウト等）。**在る側として扱う。**
+    /// Cannot be decided (network disconnection, share disappearance, timeout, etc.). **Treated
+    /// as the exists side.**
     Unknown,
 }
 
 impl PathPresence {
-    /// 「確かに無い」か。フォールバックを起こしてよいのはこれが真のときだけ。
+    /// Whether it is "certainly absent". The fallback may be triggered only when this is true.
     pub fn is_missing(self) -> bool {
         self == PathPresence::Missing
     }
 }
 
-/// `GetFileAttributesW` の失敗コードを [`PathPresence`] へ振り分ける（#1198）。
+/// Sorts a `GetFileAttributesW` failure code into [`PathPresence`] (#1198).
 ///
-/// Win32 API を呼ばない純粋関数にして、分類の誤りを単体テストで捕まえられるようにしている。
-/// ここが甘いと「ネットワークが一瞬切れただけで表示中フォルダーから飛ばされる」か、逆に
-/// 「本当に消えたのに残骸を表示し続ける」のどちらかになる。
+/// It is a pure function that does not call the Win32 API, so that a classification mistake can
+/// be caught by a unit test. If this is lax, the result is either "being thrown out of the
+/// displayed folder by a mere momentary network drop" or, conversely, "continuing to show
+/// debris although it is truly gone".
 pub(crate) fn presence_from_error(code: u32) -> PathPresence {
     use windows::Win32::Foundation::{ERROR_INVALID_DRIVE, ERROR_INVALID_NAME};
-    // 「その名前のものは無い」と言い切れるコードだけを Missing にする。ERROR_INVALID_DRIVE は
-    // ドライブ自体の割り当てが無い（マップ解除済み）＝表示し続けても意味が無いので Missing 側。
+    // Only codes that can assert "nothing of that name exists" become Missing.
+    // ERROR_INVALID_DRIVE means the drive itself is not assigned (the mapping was released) =
+    // there is no point in continuing to show it, so it is on the Missing side.
     //
-    // 残りはすべて Unknown ＝**在る側**。ネットワーク断（ERROR_BAD_NETPATH /
-    // ERROR_NETNAME_DELETED / ERROR_SEM_TIMEOUT 等）は相手が落ちているだけで共有は消えて
-    // いない場合があり、飛ばしてしまうと復帰時に戻れない。アクセス拒否・共有違反は
-    // 「開けないが在る」。未知のコードも同じ扱いにして安全側へ倒す。
+    // All the rest are Unknown = **the exists side**. A network disconnection
+    // (ERROR_BAD_NETPATH / ERROR_NETNAME_DELETED / ERROR_SEM_TIMEOUT, etc.) may be just the other
+    // end being down with the share not gone, and if we jumped away we could not come back on
+    // recovery. Access denied and sharing violation are "cannot be opened but exists". Unknown
+    // codes are treated the same, falling to the safe side.
     if code == ERROR_FILE_NOT_FOUND.0
         || code == ERROR_PATH_NOT_FOUND.0
         || code == ERROR_INVALID_NAME.0
@@ -424,13 +458,14 @@ pub(crate) fn presence_from_error(code: u32) -> PathPresence {
     }
 }
 
-/// 名前そのものを指す形で `GetFileAttributesW` を呼ぶ（#1706 / #1719 / #2140）。
+/// Calls `GetFileAttributesW` in a form that points at the name itself (#1706 / #1719 / #2140).
 ///
-/// 選び分け（異常名なら `exact_wide`、それ以外は `file_api_wide`。`MAX_PATH` 超は
-/// `file_api_wide` 側で `\\?\` 化）は [`win32_path::existing_item_wide`] に一本化してある。
-/// 成功は `Ok(属性)`、失敗は `Err(GetLastError)`。未準備メディアや切断済みマップドライブを
-/// 含み得るので [`with_fail_critical_errors`]（[`crate::infrastructure::drives_root_filesystem::with_fail_critical_errors`]）
-/// で包む。
+/// The selection (`exact_wide` for an abnormal name, `file_api_wide` otherwise; beyond
+/// `MAX_PATH` it is made `\\?\` on the `file_api_wide` side) is unified in
+/// [`win32_path::existing_item_wide`]. Success is `Ok(attributes)`, failure is
+/// `Err(GetLastError)`. It may involve unready media or a disconnected mapped drive, so it is
+/// wrapped in [`with_fail_critical_errors`]
+/// ([`crate::infrastructure::drives_root_filesystem::with_fail_critical_errors`]).
 fn probe_attributes(path: &Path) -> Result<u32, u32> {
     let wide = win32_path::existing_item_wide(path);
     crate::infrastructure::drives_root_filesystem::with_fail_critical_errors(|| {
@@ -443,11 +478,13 @@ fn probe_attributes(path: &Path) -> Result<u32, u32> {
     })
 }
 
-/// [`probe_attributes`] の結果を「確認済みで無い」だけ `false` に畳んだ形へ変換する（#2140）。
+/// Converts the result of [`probe_attributes`] into a form where only "confirmed absent" is
+/// folded into `false` (#2140).
 ///
-/// `Err` は「分からない」——`bool` に畳む側（[`exists`]）だけが `false` にする。ここで
-/// `Unknown` を `Ok(false)` に畳んでしまうと、NAS の瞬断が「パスが見つかりません」に化けて
-/// Undo の対象照合（`targets_present`）とタグの掃除が「実体なし」と誤認する（#2140 の欠陥そのもの）。
+/// `Err` means "unknown" — only the side that folds into `bool` ([`exists`]) turns it into
+/// `false`. If `Unknown` were folded into `Ok(false)` here, a momentary NAS drop would turn into
+/// "path not found", and the Undo target check (`targets_present`) and the tag sweep would
+/// mistake it for "no entity" (the very defect of #2140).
 pub(crate) fn exists_from_probe(probe: Result<u32, u32>) -> Result<bool, AppError> {
     match probe {
         Ok(_) => Ok(true),
@@ -461,26 +498,28 @@ pub(crate) fn exists_from_probe(probe: Result<u32, u32>) -> Result<bool, AppErro
     }
 }
 
-/// パスが在るかを **`GetFileAttributesW`** で確かめる（#1198）。
+/// Checks whether a path exists with **`GetFileAttributesW`** (#1198).
 ///
-/// # `Path::exists()` を使わないこと（実測）
+/// # Do not use `Path::exists()` (measured)
 ///
-/// `Path::exists()` は `std::fs::metadata` ＝ **`CreateFileW` でハンドルを開く**ため、SMB では
-/// 実 I/O になる。実機のマップネットワークドライブ（`\\NAS\Share` を `L:` へ割り当て）に対し
-/// 1 秒間隔で 25 回叩いた計測では、通常 2〜3ms のところ **13.5s / 20.4s / 27.3s / 47.6s** と
-/// 周期的にブロックした。同じ判定を `GetFileAttributesW`（ハンドルを開かない属性問い合わせ）で
-/// 行うと**全サンプルが 1ms 未満**だった。表示中フォルダーの存在確認 (#552) は 1 秒周期の
-/// `WM_TIMER` から UI スレッドで走るため、前者だとアプリがそのまま数十秒固まる（#1198）。
+/// `Path::exists()` is `std::fs::metadata` = it **opens a handle with `CreateFileW`**, so over
+/// SMB it is real I/O. In a measurement that hit a real mapped network drive (`\\NAS\Share`
+/// assigned to `L:`) 25 times at 1-second intervals, where it is normally 2 to 3 ms it blocked
+/// periodically at **13.5s / 20.4s / 27.3s / 47.6s**. Making the same check with
+/// `GetFileAttributesW` (an attribute query that does not open a handle), **all samples were
+/// under 1 ms**. The existence check of the displayed folder (#552) runs on the UI thread from a
+/// 1-second-period `WM_TIMER`, so with the former the app would freeze for tens of seconds
+/// (#1198).
 ///
-/// 未準備メディアや切断済みマップドライブを含み得るので
+/// It may involve unready media or a disconnected mapped drive, so it is wrapped in
 /// [`with_fail_critical_errors`](crate::infrastructure::drives_root_filesystem::with_fail_critical_errors)
-/// で包む（包まないと「ディスクを挿入してください」ダイアログが出る／長時間ブロックする）。
-/// エラーモードは**スレッドごと**の設定なので、呼ぶスレッドの中で包む必要がある
-/// （[`probe_attributes`] が引き受ける）。
+/// (without wrapping, an "insert a disk" dialog appears / it blocks for a long time).
+/// The error mode is a **per-thread** setting, so it must be wrapped inside the calling thread
+/// ([`probe_attributes`] takes care of it).
 ///
-/// `MAX_PATH`(260) 超のパス（`\\?\` 化しないと err=3＝`Missing` に化ける。#1198 / #1327）や
-/// 異常名（末尾ピリオド / スペース。#1719）は [`win32_path::existing_item_wide`] が形式の
-/// 選び分けごと引き受ける。
+/// A path beyond `MAX_PATH`(260) (without `\\?\` it turns into err=3 = `Missing`. #1198 /
+/// #1327) and an abnormal name (trailing period / space. #1719) are taken care of, including the
+/// selection of the form, by [`win32_path::existing_item_wide`].
 pub fn path_presence(path: &Path) -> PathPresence {
     match probe_attributes(path) {
         Ok(_) => PathPresence::Present,
@@ -488,17 +527,22 @@ pub fn path_presence(path: &Path) -> PathPresence {
     }
 }
 
-/// パスが実在するかを、**分からなかった場合を `Err` で返す**形で確かめる（#2140）。
+/// Checks whether a path really exists, in a form that **returns the unknown case as `Err`**
+/// (#2140).
 ///
-/// [`FileSystem::try_exists`](crate::domain::file_system::FileSystem::try_exists) の
-/// `LocalFileSystem` 側の実体。NAS の瞬断（`ERROR_BAD_NETPATH`(53) /
-/// `ERROR_NETNAME_DELETED`(64) / `ERROR_BAD_NET_NAME`(67) / `ERROR_SEM_TIMEOUT`(121) 等）を
-/// `Ok(false)` へ畳むと、`targets_present` が Undo 履歴のレコードを恒久的に破棄したり、
-/// タグ掃除が接続が戻れば見えるはずのタグを「実体なし」と数えて捨てたりする（#2140）。
+/// The `LocalFileSystem`-side implementation of
+/// [`FileSystem::try_exists`](crate::domain::file_system::FileSystem::try_exists). If a
+/// momentary NAS drop (`ERROR_BAD_NETPATH`(53) / `ERROR_NETNAME_DELETED`(64) /
+/// `ERROR_BAD_NET_NAME`(67) / `ERROR_SEM_TIMEOUT`(121), etc.) were folded into `Ok(false)`,
+/// `targets_present` would permanently discard records of the Undo history, and the tag sweep
+/// would count tags that should become visible once the connection returns as "no entity" and
+/// throw them away (#2140).
 ///
-/// パスとして成立しない成分（禁止文字・制御文字）を含むものは照会せず `Ok(false)` を返す。
-/// **異常名（末尾ピリオド / スペース・予約デバイス名）はここで弾かない**（#1706）。実在するのに
-/// 「無い」と答えると、その項目に対する操作が上位で全部前提から崩れる。
+/// A path containing a component that does not hold as a path (forbidden characters, control
+/// characters) is not queried and returns `Ok(false)`. **An abnormal name (trailing period /
+/// space, reserved device name) is not rejected here** (#1706). If it answered "absent" for
+/// something that exists, every operation on that item would collapse upstream from the
+/// premise.
 pub fn try_exists(path: &Path) -> Result<bool, AppError> {
     let has_invalid_component = path.components().any(|component| {
         if let std::path::Component::Normal(name) = component {
@@ -514,28 +558,32 @@ pub fn try_exists(path: &Path) -> Result<bool, AppError> {
     exists_from_probe(probe_attributes(path))
 }
 
-/// パスが実在するか。[`try_exists`] の `Err`（判定不能）を `false` へ畳んだ互換形。
+/// Whether a path really exists. A compatibility form that folds the `Err` (undecidable) of
+/// [`try_exists`] into `false`.
 ///
-/// 呼び出し元の大半（書き込み先の空き判定・一意名の生成など）は「分からない」を「無い」側へ
-/// 丸めても後戻りできる動作しかしないので `bool` のままでよい——「無い」を根拠に後戻りできない
-/// 動作（表示中フォルダーを畳んで祖先へ飛ぶ、Undo 履歴を破棄する、タグを掃除する）をする側
-/// だけが [`try_exists`] を直接使い、`Err` を在る側に倒す。
+/// Most callers (checking whether a write destination is free, generating a unique name, etc.)
+/// only perform actions that are reversible even if "unknown" is rounded to the "absent" side,
+/// so `bool` is fine — only the side that performs an action that cannot be reversed on the
+/// basis of "absent" (fold the displayed folder and jump to an ancestor, discard the Undo
+/// history, sweep tags) uses [`try_exists`] directly and falls `Err` to the exists side.
 ///
-/// # 元は `Path::exists()`（`CreateFileW`）だった（#1198 実測）
+/// # It was originally `Path::exists()` (`CreateFileW`) (#1198 measurement)
 ///
-/// SMB ではハンドルを開く分だけ実 I/O になり、マップネットワークドライブで
-/// **13.5s / 20.4s / 27.3s / 47.6s** の周期的なブロックを計測した。`GetFileAttributesW`
-/// （属性照会のみ、ハンドルを開かない）へ置き換えると全サンプルが 1ms 未満になった。
+/// Over SMB, opening a handle makes it real I/O, and periodic blocks of
+/// **13.5s / 20.4s / 27.3s / 47.6s** were measured on a mapped network drive. Replacing it with
+/// `GetFileAttributesW` (attribute query only, no handle opened) brought all samples under 1 ms.
 ///
-/// **意味が変わる唯一の点**: dangling symlink / ジャンクションで、`Path::exists()` はリンク先
-/// を辿って解決できなければ `false` を返していたが、`GetFileAttributesW` はリンク自身を見るので
-/// `true` を返す。一覧（`FindFirstFileW`）に出ている項目である以上「在る」という答えのほうが
-/// ファイラーとしては正しい。
+/// **The only point where the meaning changes**: for a dangling symlink / junction,
+/// `Path::exists()` returned `false` if it could not resolve by following the link target, but
+/// `GetFileAttributesW` looks at the link itself and returns `true`. Since the item appears in
+/// the listing (`FindFirstFileW`), the answer "exists" is the more correct one for a file
+/// manager.
 ///
-/// std の `Path::exists()` が暗黙に引き受けていた残りの面（#1198 で 4 回取りこぼした）は
-/// `win32_path::existing_item_wide` が担う: `MAX_PATH` 超は `\\?\` 化、未対サロゲートは
-/// UTF-16 のまま扱う、`.`/`..` を含むパスは verbatim 化せず通常名前空間の解決に任せる、
-/// 末尾ピリオド/スペースは名前そのものを指す verbatim 形へ切り替える。
+/// The remaining aspects that std's `Path::exists()` implicitly took care of (missed 4 times in
+/// #1198) are handled by `win32_path::existing_item_wide`: beyond `MAX_PATH` it is made `\\?\`,
+/// lone surrogates are handled as UTF-16, a path containing `.`/`..` is not made verbatim and is
+/// left to the ordinary namespace resolution, and a trailing period/space is switched to the
+/// verbatim form that points at the name itself.
 pub fn exists(path: &Path) -> bool {
     try_exists(path).unwrap_or(false)
 }
@@ -556,13 +604,15 @@ pub fn list_drives() -> Result<Vec<String>, AppError> {
     Ok(drives)
 }
 
-/// 一覧（[`list_directory`]）と単項目取得（[`get_item`]）が共有する種別の分類（#2402）。
+/// The classification of kinds shared by the listing ([`list_directory`]) and the single-item
+/// fetch ([`get_item`]) (#2402).
 ///
-/// 中身を透過的に読める reparse tag（重複除去・WOF・Cloud Files。
-/// [`is_transparent_reparse_tag`]）のファイルは実体として読めるので `FileType::File` にする。
-/// リンク型（`Symlink`）にすると、走査・コピーが「リンクなので辿らない／複製する」側へ倒れて
-/// 重複除去ファイルの中身を落とす。`Archive` 判定は reparse より前に置いたまま。
-/// `tag` は reparse 属性が立っているときだけ意味を持つ（`dwReserved0`）。
+/// A file with a reparse tag whose contents can be read transparently (deduplication, WOF, Cloud
+/// Files; [`is_transparent_reparse_tag`]) can be read as a real file, so it is made
+/// `FileType::File`. If it were made a link type (`Symlink`), scanning and copying would fall to
+/// the "it is a link, so do not follow / replicate it" side and drop the contents of the
+/// deduplicated file. The `Archive` check is left before the reparse check. `tag` has meaning
+/// only when the reparse attribute is set (`dwReserved0`).
 fn classify_file_type(
     is_directory: bool,
     is_reparse_point: bool,
@@ -586,25 +636,26 @@ pub fn get_item(path: &Path) -> Result<FileItem, AppError> {
             validation::validate_existing_path_component(&name.to_string_lossy())?;
         }
     }
-    // 異常名は通常名前空間では別のものに解決される（`C:\dir\CON.` は実在する `CON` を指す）ので、
-    // 名前そのものを指す形で照会する（#1706）。選び分けは `existing_item_wide` が持つ（#1719）。
+    // An abnormal name resolves to something else in the ordinary namespace (`C:\dir\CON.` points
+    // at the existing `CON`), so it is queried in a form that points at the name itself (#1706).
+    // The selection is held by `existing_item_wide` (#1719).
     let path_wide = win32_path::existing_item_wide(path);
     let mut find_data = WIN32_FIND_DATAW::default();
 
     unsafe {
-        // 不在は [`AppError::PathNotFound`] として分類する（#1673）。ただし
-        // [`is_no_match`] のとおりコードだけでは不在と言い切れず、実在するドライブの
-        // ルートもここへ来る（#1620）。`PathNotFound` はコードベース全体で「確かに無い」の
-        // 契約（`exists_from_lookup` / `presence_from_app_error` がそれだけを「無い」に写す。
-        // 後戻りできない動作——表示中のフォルダーから離れる・タグを掃除する——の根拠になる）
-        // なので、判定不能なものに名乗らせない。`exists()` が真なら [`AppError::Io`]
-        // （＝判定不能な「在る側」）のままにする。
+        // Absence is classified as [`AppError::PathNotFound`] (#1673). However, as in
+        // [`is_no_match`], the code alone cannot assert absence, and the root of an existing
+        // drive also comes here (#1620). `PathNotFound` is the contract of "certainly absent"
+        // across the codebase (`exists_from_lookup` / `presence_from_app_error` map only it to
+        // "absent". It is the basis for irreversible actions — leaving the displayed folder,
+        // sweeping tags), so do not let something undecidable claim it. If `exists()` is true,
+        // it stays [`AppError::Io`] (= the undecidable "exists side").
         let handle = match FindFirstFileW(PCWSTR(path_wide.as_ptr()), &mut find_data) {
             Ok(h) => h,
             Err(e) => {
-                // `PathNotFound` は上流で「確かに無い」と読まれるので、名乗るのは確実に
-                // `Ok(false)`（＝ `Missing`）のときだけ。`Err`（判定不能）は元のエラーのまま
-                // 返す（#2140）。
+                // `PathNotFound` is read upstream as "certainly absent", so it is declared only
+                // when it is definitely `Ok(false)` (= `Missing`). `Err` (undecidable) is
+                // returned as the original error (#2140).
                 if is_no_match(&e) && matches!(try_exists(path), Ok(false)) {
                     return Err(AppError::PathNotFound(path.display().to_string()));
                 }
@@ -633,7 +684,8 @@ pub fn get_item(path: &Path) -> Result<FileItem, AppError> {
 
         let size = ((find_data.nFileSizeHigh as u64) << 32) | (find_data.nFileSizeLow as u64);
         let last_modified = filetime_to_system_time(find_data.ftLastWriteTime);
-        // 作成日時（#1500）。一覧と同じ `WIN32_FIND_DATAW` から追加 I/O 無しで取る。
+        // The creation time (#1500). Taken from the same `WIN32_FIND_DATAW` as the listing
+        // without extra I/O.
         let created = filetime_to_system_time(find_data.ftCreationTime);
 
         Ok(FileItem::new(
@@ -653,19 +705,22 @@ pub fn get_item(path: &Path) -> Result<FileItem, AppError> {
     }
 }
 
-/// フォルダーを**直接** stat した最終更新日時（#2327）。
+/// The last-modified time of a folder obtained by stat-ing it **directly** (#2327).
 ///
-/// **一覧（`FindFirstFileW` / `NtQueryDirectoryFile`）や [`get_item`] が返す値とは食い違う**
-/// ことがローカル NTFS で実測されている: 子フォルダー B の直下へファイルを追加しても、親を
-/// 列挙したときに載る B の更新日時は**無期限に古いまま**（60 秒待っても動かない）。
-/// `get_item`（`FindFirstFileW` 一本）も一覧と同じ古い値を返す。`GetFileAttributesExW` で
-/// **B 自身を直接 stat する**（`.NET Directory.GetLastWriteTimeUtc` と同じ経路）か、B の中身を
-/// 一度列挙すると、その時点で一覧側の値も追いつく。追いついても、親の非再帰監視
-/// （`ReadDirectoryChangesW`）には通知が出ない。
+/// It has been measured on local NTFS that **it can disagree with the value returned by the
+/// listing (`FindFirstFileW` / `NtQueryDirectoryFile`) and [`get_item`]**: even after adding a
+/// file directly under a child folder B, the modification time of B that appears when the parent
+/// is enumerated **stays stale indefinitely** (it does not move even after waiting 60 seconds).
+/// `get_item` (`FindFirstFileW` alone) also returns the same stale value as the listing. If B is
+/// **stat-ed directly** with `GetFileAttributesExW` (the same route as .NET's
+/// `Directory.GetLastWriteTimeUtc`), or if the contents of B are enumerated once, the
+/// listing-side value catches up at that point. Even when it catches up, no notification is
+/// issued to the parent's non-recursive watch (`ReadDirectoryChangesW`).
 ///
-/// **UI スレッドから呼ばない。** `GetFileAttributesExW` も他の Win32 メタデータ API と同じく
-/// 到達不能な NAS で数十秒ブロックしうる（#1198。`Path::exists()` の実測）。呼び出しは
-/// 背景スレッド（`FolderSizeJob`・キャッシュの陳腐化確認）からに限る。
+/// **Do not call it from the UI thread.** Like other Win32 metadata APIs, `GetFileAttributesExW`
+/// can block for tens of seconds on an unreachable NAS (#1198; the `Path::exists()`
+/// measurement). Calls are limited to background threads (`FolderSizeJob`, cache staleness
+/// checks).
 pub fn direct_modified(path: &Path) -> Option<std::time::SystemTime> {
     use windows::Win32::Storage::FileSystem::{GetFileAttributesExW, GetFileExInfoStandard};
 
@@ -682,27 +737,29 @@ pub fn direct_modified(path: &Path) -> Option<std::time::SystemTime> {
     filetime_to_system_time(data.ftLastWriteTime)
 }
 
-/// ファイル 1 件の**ディスク占有サイズ**とハードリンクの同一性を求める（#1481）。
+/// Finds the **size on disk** of one file and the identity of its hard links (#1481).
 ///
-/// 正しい占有値が取れるのは、**属性だけで開いたハンドルの
-/// `GetFileInformationByHandleEx(FileStandardInfo).AllocationSize`** だけ（C: NTFS 4KiB で実測）。
-/// ディレクトリ列挙（`FindFirstFileW` 等）の AllocationSize は WOF 圧縮などで 0 と嘘をつき、
-/// ハードリンクの片側では古い値のままになる。実測: 通常 200000B→200704、NTFS 圧縮→16384、
-/// WOF 圧縮→16384、スパース→0、OneDrive のオンライン専用→0。
+/// The correct allocation value can be obtained only from **`GetFileInformationByHandleEx(
+/// FileStandardInfo).AllocationSize` of a handle opened for attributes only** (measured on C:
+/// NTFS 4KiB). The AllocationSize of a directory enumeration (`FindFirstFileW` etc.) lies with 0
+/// for WOF compression and the like, and stays stale on one side of a hard link. Measured:
+/// normal 200000B→200704, NTFS compression→16384, WOF compression→16384, sparse→0, OneDrive
+/// online-only→0.
 ///
-/// - **最初は `FILE_FLAG_OPEN_REPARSE_POINT` を付けない。** 付けると WOF 圧縮ファイルの値が
-///   取れなくなる。ただし AppExecLink（`%LOCALAPPDATA%\Microsoft\WindowsApps\*.exe`、
-///   tag 0x8000001B）のように reparse を解決できないファイルは `ERROR_CANT_ACCESS_FILE` で
-///   開けないので、「無い」系以外で失敗したときに限り `FILE_FLAG_OPEN_REPARSE_POINT` を足して
-///   1 回だけ開き直し、reparse point 自体の占有（実測 0）を取る。
-/// - 属性だけの（`FILE_READ_ATTRIBUTES`）オープンはクラウドのプレースホルダーを**実体化しない**
-///   （OneDrive で実測。ダウンロードが走らない）。
-/// - `link_id` は `NumberOfLinks > 1` のときだけ `FileIdInfo` から採る（ボリュームのシリアル,
-///   128-bit FileId）。`FileIdInfo` を返さない FS（一部の NAS）や全ゼロのときは `None`
-///   （重複を除けず、リンクは名前ごとに数える）。
+/// - **`FILE_FLAG_OPEN_REPARSE_POINT` is not set at first.** Setting it makes the value of a
+///   WOF-compressed file unobtainable. However, a file whose reparse cannot be resolved, such as
+///   an AppExecLink (`%LOCALAPPDATA%\Microsoft\WindowsApps\*.exe`, tag 0x8000001B), cannot be
+///   opened (`ERROR_CANT_ACCESS_FILE`), so only when it fails with something other than the
+///   "not found" family does it add `FILE_FLAG_OPEN_REPARSE_POINT` and reopen exactly once, to
+///   get the allocation of the reparse point itself (measured 0).
+/// - An attributes-only (`FILE_READ_ATTRIBUTES`) open does **not materialize** a cloud
+///   placeholder (measured with OneDrive; no download runs).
+/// - `link_id` is taken from `FileIdInfo` only when `NumberOfLinks > 1` (volume serial, 128-bit
+///   FileId). It is `None` for an FS that does not return `FileIdInfo` (some NAS) or when it is
+///   all zero (duplicates cannot be removed, and links are counted per name).
 ///
-/// **UI スレッドから呼ばない。** ハンドルを開くので到達不能な NAS で数十秒ブロックしうる
-/// （#1198）。呼び出しは背景スレッド（`FolderSizeJob`）からに限る。
+/// **Do not call it from the UI thread.** It opens a handle, so it can block for tens of seconds
+/// on an unreachable NAS (#1198). Calls are limited to background threads (`FolderSizeJob`).
 pub fn file_allocation(
     path: &Path,
 ) -> Result<crate::application::folder_size::FileAllocation, AppError> {
@@ -730,18 +787,20 @@ pub fn file_allocation(
         };
         let handle = match open(FILE_FLAG_BACKUP_SEMANTICS) {
             Ok(h) => h,
-            // 「無い」系はそのまま失敗（開き直しても同じ）。
+            // The "not found" family fails as it is (reopening gives the same result).
             Err(e)
                 if e.code() == ERROR_FILE_NOT_FOUND.to_hresult()
                     || e.code() == ERROR_PATH_NOT_FOUND.to_hresult() =>
             {
                 return Err(to_io_error(&e));
             }
-            // reparse を解決できないファイル（AppExecLink 等）は reparse point 自体を開く。
+            // A file whose reparse cannot be resolved (AppExecLink etc.) has the reparse point
+            // itself opened.
             Err(_) => open(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
                 .map_err(|e| to_io_error(&e))?,
         };
-        // 所有権を包みに預けて、以後どの経路でも `CloseHandle` を忘れない。
+        // Entrust ownership to the wrapper, so that `CloseHandle` is never forgotten on any route
+        // from here on.
         let handle = Owned::new(handle);
 
         let mut standard = FILE_STANDARD_INFO::default();
@@ -774,14 +833,17 @@ pub fn file_allocation(
     }
 }
 
-/// `path` の実体の識別子（ボリュームのシリアル番号と 128 ビットの FileId）。取れない・FileId が
-/// 全ゼロ（`FileIdInfo` を返さない FS の一部）なら `None`。
+/// The identifier of the entity of `path` (the volume serial number and a 128-bit FileId).
+/// `None` if it cannot be obtained or the FileId is all zero (some FS that do not return
+/// `FileIdInfo`).
 ///
-/// 属性だけの（`FILE_READ_ATTRIBUTES`）オープンで `FileIdInfo` を引く。**`FILE_FLAG_OPEN_REPARSE_POINT`
-/// は付けない**——junction・ディレクトリ symlink・ファイル symlink を辿った先の**実体**の ID が
-/// 欲しい（リンク自身の ID では別名どうしが一致しない）。ハードリンクは同じ値になる。
+/// It queries `FileIdInfo` with an attributes-only (`FILE_READ_ATTRIBUTES`) open.
+/// **`FILE_FLAG_OPEN_REPARSE_POINT` is not set** — the ID of the **entity** reached by following
+/// a junction, directory symlink, or file symlink is wanted (with the link's own ID, aliases
+/// would not match each other). Hard links get the same value.
 ///
-/// **UI スレッドから呼ばない。** ハンドルを開くので到達不能な NAS で数十秒ブロックしうる（#1198）。
+/// **Do not call it from the UI thread.** It opens a handle, so it can block for tens of seconds
+/// on an unreachable NAS (#1198).
 pub fn file_identity(path: &Path) -> Option<crate::domain::file_system::FileIdentity> {
     use windows::Win32::Storage::FileSystem::{
         CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_INFO, FILE_READ_ATTRIBUTES,
@@ -826,8 +888,10 @@ mod tests {
     use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
     use windows::core::HRESULT;
 
-    /// ハードリンクは同じ実体なので同じ識別子、別のファイルは別の識別子になる。
-    /// 落ちる条件: ハンドルの ID を取らずパスやサイズで代用する／ボリュームか FileId の片方しか見ない。
+    /// Hard links are the same entity and so get the same identifier; a different file gets a
+    /// different identifier.
+    /// Fails when: the ID of the handle is not taken and the path or size is substituted / only
+    /// one of the volume and the FileId is looked at.
     #[test]
     fn file_identity_matches_for_hard_links_and_differs_otherwise() {
         let temp = tempfile::TempDir::new().expect("temp dir");
@@ -837,17 +901,20 @@ mod tests {
         std::fs::write(&a, b"same").expect("a");
         std::fs::write(&other, b"same").expect("other");
         std::fs::hard_link(&a, &b).expect("hard link");
-        let ia = file_identity(&a).expect("a の識別子");
-        let ib = file_identity(&b).expect("b の識別子");
-        let io = file_identity(&other).expect("other の識別子");
+        let ia = file_identity(&a).expect("identifier of a");
+        let ib = file_identity(&b).expect("identifier of b");
+        let io = file_identity(&other).expect("identifier of other");
         assert_eq!(ia, ib);
-        assert_ne!(ia, io, "内容が同じでも別のファイルは別の識別子");
+        assert_ne!(
+            ia, io,
+            "a different file gets a different identifier even with the same contents"
+        );
         assert!(file_identity(&temp.path().join("missing.bin")).is_none());
     }
 
-    /// ディレクトリ symlink 経由でも実体の識別子は同じ。シンボリックリンクを作れない環境
-    /// （開発者モードも昇格も無い）ではスキップする。
-    /// 落ちる条件: `FILE_FLAG_OPEN_REPARSE_POINT` を付けてリンク自身を開く。
+    /// The identifier of the entity is the same through a directory symlink too. Skipped in an
+    /// environment that cannot create symbolic links (neither developer mode nor elevation).
+    /// Fails when: `FILE_FLAG_OPEN_REPARSE_POINT` is set and the link itself is opened.
     #[test]
     fn file_identity_is_equal_through_a_directory_link() {
         let temp = tempfile::TempDir::new().expect("temp dir");
@@ -856,17 +923,18 @@ mod tests {
         std::fs::write(real.join("x.bin"), b"x").expect("x");
         let link = temp.path().join("link");
         if std::os::windows::fs::symlink_dir(&real, &link).is_err() {
-            eprintln!("symlink を作れない環境のためスキップ");
+            eprintln!("skipped because the environment cannot create symlinks");
             return;
         }
-        let direct = file_identity(&real.join("x.bin")).expect("直接");
-        let via = file_identity(&link.join("x.bin")).expect("リンク経由");
+        let direct = file_identity(&real.join("x.bin")).expect("direct");
+        let via = file_identity(&link.join("x.bin")).expect("via the link");
         assert_eq!(direct, via);
         assert_eq!(file_identity(&real), file_identity(&link));
     }
 
-    /// 占有サイズはクラスタ単位に切り上がる。1 バイトのファイルは 1 クラスタ以内、200000 バイトは
-    /// 論理サイズ以上でクラスタ（4096 の倍数。NTFS 既定。ここは dev/CI の C: 前提）。
+    /// The allocated size rounds up to the cluster. A 1-byte file is within 1 cluster, and 200000
+    /// bytes is at least the logical size and a cluster multiple (a multiple of 4096; the NTFS
+    /// default. This assumes C: on dev/CI).
     #[test]
     fn file_allocation_reports_cluster_rounded_size() {
         let temp = tempfile::TempDir::new().expect("temp dir");
@@ -876,16 +944,22 @@ mod tests {
         std::fs::write(&big, vec![7u8; 200_000]).expect("write");
 
         let s = file_allocation(&small).expect("small");
-        assert!(s.allocated <= 65536, "実際: {}", s.allocated);
+        assert!(s.allocated <= 65536, "actual: {}", s.allocated);
         assert_eq!(s.link_id, None);
 
         let b = file_allocation(&big).expect("big");
-        assert!(b.allocated >= 200_000, "実際: {}", b.allocated);
-        assert_eq!(b.allocated % 4096, 0, "クラスタ単位のはず: {}", b.allocated);
+        assert!(b.allocated >= 200_000, "actual: {}", b.allocated);
+        assert_eq!(
+            b.allocated % 4096,
+            0,
+            "should be a cluster multiple: {}",
+            b.allocated
+        );
         assert_eq!(b.link_id, None);
     }
 
-    /// ハードリンクの 2 名は同じ link_id を返す（占有を 1 回だけ数える根拠）。
+    /// Two names of a hard link return the same link_id (the basis for counting the allocation
+    /// only once).
     #[test]
     fn file_allocation_shares_link_id_between_hardlinks() {
         let temp = tempfile::TempDir::new().expect("temp dir");
@@ -896,23 +970,27 @@ mod tests {
 
         let fa = file_allocation(&a).expect("a");
         let fb = file_allocation(&b).expect("b");
-        assert!(fa.link_id.is_some(), "リンク数 2 なら Some のはず");
+        assert!(
+            fa.link_id.is_some(),
+            "should be Some when the link count is 2"
+        );
         assert_eq!(fa.link_id, fb.link_id);
     }
 
-    /// 開けなかった reparse ファイル（AppExecLink 等）も開き直しで `Ok` になる。
-    /// WindowsApps に reparse 属性（0x400）付きのファイルが無い環境では何も検証せず戻る。
+    /// A reparse file that could not be opened (AppExecLink etc.) also becomes `Ok` on a reopen.
+    /// In an environment where WindowsApps has no file with the reparse attribute (0x400), it
+    /// returns without verifying anything.
     #[test]
     fn file_allocation_opens_unresolvable_reparse_files() {
         use std::os::windows::fs::MetadataExt;
 
         let Ok(local) = std::env::var("LOCALAPPDATA") else {
-            eprintln!("skip: LOCALAPPDATA が無い");
+            eprintln!("skip: LOCALAPPDATA is missing");
             return;
         };
         let dir = Path::new(&local).join("Microsoft").join("WindowsApps");
         let Ok(entries) = std::fs::read_dir(&dir) else {
-            eprintln!("skip: WindowsApps が読めない");
+            eprintln!("skip: WindowsApps cannot be read");
             return;
         };
         let mut checked = 0;
@@ -924,35 +1002,39 @@ mod tests {
                 let path = entry.path();
                 assert!(
                     file_allocation(&path).is_ok(),
-                    "開けるはず: {}",
+                    "should be openable: {}",
                     path.display()
                 );
                 checked += 1;
             }
         }
         if checked == 0 {
-            eprintln!("skip: reparse 属性付きのファイルが WindowsApps に無い");
+            eprintln!("skip: no file with the reparse attribute in WindowsApps");
         }
     }
 
-    /// 無いパスは `Err`（呼び出し側が論理サイズで代用する）。
+    /// A missing path is `Err` (the caller substitutes the logical size).
     #[test]
     fn file_allocation_missing_path_is_an_error() {
         let temp = tempfile::TempDir::new().expect("temp dir");
         assert!(file_allocation(&temp.path().join("none.bin")).is_err());
     }
 
-    /// `u32` の HRESULT からエラーを組む。実際に届く値（`0x80070003`）の見た目のまま書く。
+    /// Builds an error from a `u32` HRESULT. Written in the same look as the value that actually
+    /// arrives (`0x80070003`).
     fn error_from(hresult: u32) -> windows::core::Error {
         windows::core::Error::from_hresult(HRESULT(hresult as i32))
     }
 
-    /// 列挙と単一取得の双方が作成日時（#1500）を載せ、値が **`FindFirstFileW` とは別 API**
-    /// （`std::fs::Metadata::created` = `GetFileInformationByHandle` 系）の答えと一致すること。
+    /// Both the listing and the single fetch carry the creation time (#1500), and the value
+    /// matches the answer of **an API other than `FindFirstFileW`**
+    /// (`std::fs::Metadata::created` = the `GetFileInformationByHandle` family).
     ///
-    /// 「`Some` である」だけを見ると `ftLastWriteTime` を読む取り違えが緑で通るので、
-    /// 独立した経路の値と突き合わせる。**更新日時を 10 年前へ書き換えて両者を離す**のが要点で、
-    /// 作って書くだけでは作成日時と更新日時が同じ 100ns 値になり、取り違えても一致してしまう。
+    /// Looking only at "it is `Some`" would let a mix-up that reads `ftLastWriteTime` pass green,
+    /// so it is matched against the value from an independent route. The point is **rewriting the
+    /// modification time to 10 years ago to separate the two**; if it is only created and
+    /// written, the creation time and the modification time are the same 100ns value, and they
+    /// would match even if mixed up.
     #[test]
     fn listing_and_get_item_supply_the_creation_time_from_find_data() {
         let temp = tempfile::TempDir::new().expect("temp dir");
@@ -968,12 +1050,12 @@ mod tests {
             None,
             None,
         )
-        .expect("更新日時の書き換え");
+        .expect("rewriting the modification time");
 
         let truth = std::fs::metadata(&file)
             .expect("metadata")
             .created()
-            .expect("NTFS は作成日時を持つ");
+            .expect("NTFS has a creation time");
 
         let mut sink = VecSink::default();
         list_directory(temp.path(), &mut sink, None).expect("list");
@@ -981,42 +1063,42 @@ mod tests {
             .items
             .iter()
             .find(|i| i.name == "created.txt")
-            .expect("列挙結果に対象が居る");
+            .expect("the target is in the listing result");
         assert_eq!(
             listed.created,
             Some(truth),
-            "列挙の作成日時が別 API の答えと違う"
+            "the creation time of the listing differs from the answer of the other API"
         );
         assert_ne!(
             listed.created, listed.last_modified,
-            "作成日時が更新日時の写しになっている"
+            "the creation time is a copy of the modification time"
         );
 
         let single = get_item(&file).expect("get_item");
         assert_eq!(
             single.created,
             Some(truth),
-            "単一取得の作成日時が別 API の答えと違う"
+            "the creation time of the single fetch differs from the answer of the other API"
         );
 
-        // `..` は合成項目なので日時を持たない。
+        // `..` is a synthesized item, so it has no timestamps.
         let parent = sink
             .items
             .iter()
             .find(|i| i.name == "..")
-            .expect("`..` が居る");
+            .expect("`..` is present");
         assert_eq!(parent.created, None);
     }
 
-    /// 「一致無し」は **HRESULT でラップされた形**で届く。
+    /// "No match" arrives **in the HRESULT-wrapped form**.
     #[test]
     fn is_no_match_accepts_hresult_wrapped_codes() {
         assert!(is_no_match(&error_from(0x80070002))); // ERROR_FILE_NOT_FOUND
         assert!(is_no_match(&error_from(0x80070003))); // ERROR_PATH_NOT_FOUND
     }
 
-    /// **生の Win32 コードは届かない**。`2` / `3` と比べていたのが #1673 の穴で、
-    /// この向きを測っておかないと元の書き方へ戻す変異が緑で通る。
+    /// **A bare Win32 code does not arrive.** Comparing with `2` / `3` was the hole of #1673, and
+    /// unless this direction is measured, a mutation reverting to the original way passes green.
     #[test]
     fn is_no_match_rejects_bare_win32_codes_and_other_failures() {
         assert!(!is_no_match(&error_from(ERROR_FILE_NOT_FOUND.0)));
@@ -1025,19 +1107,21 @@ mod tests {
         assert!(!is_no_match(&error_from(0x80004005))); // E_FAIL
     }
 
-    /// 分類外の失敗は Win32 コードで [`std::io::Error`] を組む。HRESULT のまま渡すと
-    /// 利用者には `os error -2147024891` という値が出る（#1673）。
+    /// A failure outside the classification builds the [`std::io::Error`] from the Win32 code.
+    /// If the HRESULT is passed as it is, the user sees a value like `os error -2147024891`
+    /// (#1673).
     #[test]
     fn to_io_error_uses_the_win32_code_not_the_raw_hresult() {
         let AppError::Io(io) = to_io_error(&error_from(0x80070005)) else {
-            panic!("Io を期待");
+            panic!("expected Io");
         };
         assert_eq!(io.raw_os_error(), Some(ERROR_ACCESS_DENIED.0 as i32));
     }
 
-    /// 「一致無し」でもパスが実在するなら**空ディレクトリ**として正常終了し、蓄積済みの
-    /// `..` を渡す。実在するのに `ERROR_FILE_NOT_FOUND` が返る経路（空のドライブルート）は
-    /// 単体テストからは作れないので、失敗の分類だけをここで固定する。
+    /// Even with "no match", if the path really exists it finishes normally as an **empty
+    /// directory** and hands over the accumulated `..`. The route where `ERROR_FILE_NOT_FOUND`
+    /// is returned although the path exists (an empty drive root) cannot be produced from a unit
+    /// test, so only the classification of the failure is pinned here.
     #[test]
     fn a_no_match_failure_on_an_existing_path_finishes_as_an_empty_directory() {
         let temp = tempfile::TempDir::new().expect("temp dir");
@@ -1053,11 +1137,19 @@ mod tests {
 
         let res = finish_failed_listing(&error_from(0x80070003), temp.path(), batch, &mut sink);
 
-        assert!(res.is_ok(), "空ディレクトリは失敗にしない: {res:?}");
-        assert_eq!(sink.items.len(), 1, "蓄積済みの `..` は渡される");
+        assert!(
+            res.is_ok(),
+            "an empty directory must not be a failure: {res:?}"
+        );
+        assert_eq!(
+            sink.items.len(),
+            1,
+            "the accumulated `..` must be handed over"
+        );
     }
 
-    /// 同じコードでもパスが実在しなければ [`AppError::PathNotFound`]。
+    /// With the same code, if the path does not really exist it is
+    /// [`AppError::PathNotFound`].
     #[test]
     fn a_no_match_failure_on_a_missing_path_is_path_not_found() {
         let temp = tempfile::TempDir::new().expect("temp dir");
@@ -1070,11 +1162,12 @@ mod tests {
             matches!(res, Err(AppError::PathNotFound(_))),
             "expected PathNotFound, got {res:?}"
         );
-        assert!(sink.items.is_empty(), "失敗した列挙は何も渡さない");
+        assert!(sink.items.is_empty(), "a failed listing hands over nothing");
     }
 
-    /// 分類に当たらない失敗は、パスが実在しなくても [`AppError::Io`] のまま。
-    /// アクセス拒否を「無い」と読むと、上位が表示中のフォルダーから離れてよいと判断する。
+    /// A failure outside the classification stays [`AppError::Io`] even if the path does not
+    /// exist. If access denied were read as "absent", the upper layer would decide it may leave
+    /// the displayed folder.
     #[test]
     fn other_failures_stay_io_even_when_the_path_is_missing() {
         let temp = tempfile::TempDir::new().expect("temp dir");
@@ -1086,9 +1179,10 @@ mod tests {
         assert!(matches!(res, Err(AppError::Io(_))), "got {res:?}");
     }
 
-    /// 「一致無し」の直後に存在確認が判定不能（`Err`）になったら、空ディレクトリとして
-    /// **完了させない**（#2140）。`Ok(false)` 以外を空ディレクトリに一括りにする変異で落ちる
-    /// （瞬断が「`..` だけの空フォルダーが正常に開いた」という無音の結果になる）。
+    /// If the existence check right after "no match" turns undecidable (`Err`), it is **not
+    /// completed** as an empty directory (#2140). It fails under a mutation that lumps everything
+    /// other than `Ok(false)` into an empty directory (a momentary drop would become the silent
+    /// result "an empty folder with only `..` opened normally").
     #[test]
     fn a_no_match_failure_with_unknown_presence_is_not_an_empty_listing() {
         let temp = tempfile::TempDir::new().expect("temp dir");
@@ -1113,9 +1207,12 @@ mod tests {
 
         assert!(
             matches!(res, Err(AppError::Io(_))),
-            "判定不能は列挙側のエラーのまま返す（PathNotFound でも Ok でもない）: {res:?}"
+            "undecidable is returned as the listing's own error (neither PathNotFound nor Ok): {res:?}"
         );
-        assert!(sink.items.is_empty(), "失敗した列挙は `..` も渡さない");
+        assert!(
+            sink.items.is_empty(),
+            "a failed listing does not hand over `..` either"
+        );
     }
 
     #[test]
@@ -1123,7 +1220,8 @@ mod tests {
         use windows::Win32::Foundation::{
             ERROR_FILE_NOT_FOUND, ERROR_INVALID_DRIVE, ERROR_INVALID_NAME, ERROR_PATH_NOT_FOUND,
         };
-        // 「その名前のものは無い」と言い切れるコードだけが Missing＝祖先へ畳んでよい。
+        // Only codes that can assert "nothing of that name exists" are Missing = may fold to an
+        // ancestor.
         for code in [
             ERROR_FILE_NOT_FOUND.0,
             ERROR_PATH_NOT_FOUND.0,
@@ -1139,9 +1237,10 @@ mod tests {
         use windows::Win32::Foundation::{
             ERROR_ACCESS_DENIED, ERROR_BAD_NETPATH, ERROR_NETNAME_DELETED, ERROR_SEM_TIMEOUT,
         };
-        // ネットワークが一瞬途切れた・相手が落ちている・権限が無いだけで表示中フォルダーから
-        // 飛ばされてはいけない。実機のマップネットワークドライブでは `Path::exists()` が
-        // 39.7 秒待った末に「無い」と答える瞬間が実在した（#1198）。
+        // One must not be thrown out of the displayed folder merely because the network dropped
+        // for a moment, the other end is down, or there is no permission. On a real mapped
+        // network drive there was a moment when `Path::exists()` waited 39.7 seconds and then
+        // answered "absent" (#1198).
         for code in [
             ERROR_BAD_NETPATH.0,
             ERROR_NETNAME_DELETED.0,
@@ -1153,11 +1252,13 @@ mod tests {
         }
     }
 
-    /// 途中に `.` を挟んだ実在パスを「消えた」と誤判定しないこと（PR#1204 レビュー指摘）。
+    /// An existing path with a `.` in the middle must not be misjudged as "gone" (PR#1204 review
+    /// finding).
     ///
-    /// verbatim パスでは `.` が解決されないため、`C:\foo\.\bar` を素通しで `\\?\` 化すると
-    /// 実在するのに `Missing` になる。`Path::components()` は途中の `.` を正規化して落とすので、
-    /// そちらでガードすると素通りする——**同じ絵を実ファイルシステムで固定する**。
+    /// A verbatim path does not resolve `.`, so if `C:\foo\.\bar` were made `\\?\` as it is, it
+    /// would become `Missing` although it exists. `Path::components()` normalizes away a `.` in
+    /// the middle, so a guard there would slip through — **the same picture is pinned on a real
+    /// file system**.
     #[test]
     fn path_presence_handles_dot_segments_in_real_paths() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -1170,32 +1271,36 @@ mod tests {
         let dotdot = tmp.path().join("foo").join("bar").join("..").join("bar");
         assert_eq!(path_presence(&dotdot), PathPresence::Present);
 
-        // 実在しないものは `.` を挟んでも Missing のまま（ガードで甘くなっていない）。
+        // A nonexistent one stays Missing even with a `.` in between (the guard did not make it
+        // lax).
         let gone = tmp.path().join("foo").join(".").join("no-such-child");
         assert_eq!(path_presence(&gone), PathPresence::Missing);
     }
 
-    /// 末尾ピリオド / スペースを含むパスは**その名前の項目**について答えること（#1719）。
+    /// A path containing a trailing period / space answers about **the item of that name**
+    /// (#1719).
     ///
-    /// # PR#1204 のときとは答えが変わっている
+    /// # The answer has changed since PR#1204
     ///
-    /// 元はここが「置き換え前の `Path::exists()`（＝通常名前空間）と同じ答えになること」を
-    /// 固定していた。通常名前空間は `foo.\bar` を `foo\bar` に解決するので、`foo` しか無くても
-    /// `Present` を返すのが正しい、という契約だった。
+    /// This originally pinned "gives the same answer as the pre-replacement `Path::exists()` (=
+    /// the ordinary namespace)". The ordinary namespace resolves `foo.\bar` to `foo\bar`, so the
+    /// contract was that returning `Present` is correct even if only `foo` exists.
     ///
-    /// #1706 / #1719 でその前提が消えた。一覧も照会も「その名前の項目」を指すようになったため、
-    /// `foo.\bar` は**開けない**（`PathNotFound`）。ここだけ通常名前空間に合わせると
-    /// **開けないフォルダーを「健在」と答える**ことになり、しかも隣が消えた / 増えたときに
-    /// 表示中フォルダーの生死を隣で判定してしまう。よって基準は [`exists`] 側へ揃える。
+    /// #1706 / #1719 removed that premise. Both the listing and the query now point at "the item
+    /// of that name", so `foo.\bar` **cannot be opened** (`PathNotFound`). Matching only this to
+    /// the ordinary namespace would **answer "alive" for a folder that cannot be opened**, and
+    /// when the neighbor disappeared / appeared it would judge the life or death of the displayed
+    /// folder by the neighbor. So the reference is aligned to the [`exists`] side.
     ///
-    /// #1198 が守っているのは `.` / `..` を含むパス（`path_presence_handles_dot_segments_in_real_paths`）
-    /// で、そちらは今も通常名前空間の解決を保つ。
+    /// What #1198 guards is the path containing `.` / `..`
+    /// (`path_presence_handles_dot_segments_in_real_paths`), which still keeps the ordinary
+    /// namespace resolution.
     #[test]
     fn path_presence_answers_about_the_named_item_for_trailing_dot_and_space() {
         let tmp = tempfile::tempdir().expect("tempdir");
         std::fs::create_dir_all(tmp.path().join("foo").join("bar")).expect("create_dir_all");
 
-        // `foo.` という名前の項目は無い（在るのは `foo`）ので Missing。
+        // There is no item named `foo.` (what exists is `foo`), so Missing.
         let via_dot = tmp.path().join("foo.").join("bar");
         assert_eq!(path_presence(&via_dot), PathPresence::Missing);
         assert_eq!(
@@ -1207,18 +1312,21 @@ mod tests {
             PathPresence::Missing
         );
 
-        // 実在する異常名なら Present（「常に Missing」で通る実装になっていないこと）。
+        // An abnormal name that exists is Present (so the implementation is not one that passes
+        // with "always Missing").
         let real_dot = tmp.path().join("dotdir.");
         std::fs::create_dir(win32_path::exact_path(&real_dot)).expect("create dotdir.");
         assert_eq!(path_presence(&real_dot), PathPresence::Present);
 
-        // 判定基準は一覧・照会側（`exists`）と一致していること。ここが割れると、
-        // 「開けるのに消えたと言われる」か「開けないのに健在と言われる」のどちらかになる。
+        // The decision criterion matches the listing / query side (`exists`). If this diverges,
+        // it becomes either "told it is gone although it can be opened" or "told it is alive
+        // although it cannot be opened".
         for p in [
             via_dot,
             tmp.path().join("foo").join("bar."),
             tmp.path().join("foo").join("bar "),
-            // 中間セグメントの末尾スペースは通常名前空間でも解決されない（＝どちらも「無い」）。
+            // A trailing space on an intermediate segment is not resolved even in the ordinary
+            // namespace (= both say "absent").
             tmp.path().join("foo ").join("bar"),
             real_dot,
             tmp.path().join("foo").join("bar"),
@@ -1226,16 +1334,17 @@ mod tests {
             assert_eq!(
                 path_presence(&p) != PathPresence::Missing,
                 exists(&p),
-                "{p:?} は exists() と同じ答えになるべき"
+                "{p:?} should give the same answer as exists()"
             );
         }
     }
 
-    /// [`exists_from_probe`] が「確実に無い」（`Missing`）だけを `Ok(false)` に畳むこと（#2140）。
+    /// That [`exists_from_probe`] folds only "certainly absent" (`Missing`) into `Ok(false)`
+    /// (#2140).
     ///
-    /// **Unknown を `Ok(false)` に畳む変異**（Issue の欠陥そのもの——NAS の瞬断が
-    /// 「パスが見つかりません」に化ける）と、**Missing を `Err` にする変異**（通常の不在確認まで
-    /// エラー扱いになる）の両方でこのテストが落ちる。
+    /// This test fails under both **a mutation that folds Unknown into `Ok(false)`** (the very
+    /// defect of the Issue — a momentary NAS drop turns into "path not found") and **a mutation
+    /// that makes Missing an `Err`** (even an ordinary absence check is treated as an error).
     #[test]
     fn try_exists_folds_only_confirmed_absence_to_false() {
         use windows::Win32::Foundation::{
@@ -1252,7 +1361,7 @@ mod tests {
         ] {
             assert!(
                 matches!(exists_from_probe(Err(code)), Ok(false)),
-                "確実な不在 {code} は Ok(false): {:?}",
+                "certain absence {code} is Ok(false): {:?}",
                 exists_from_probe(Err(code))
             );
         }
@@ -1268,7 +1377,7 @@ mod tests {
                 Err(AppError::Io(e)) => {
                     assert_eq!(e.raw_os_error(), Some(code as i32), "code={code}");
                 }
-                other => panic!("code={code} は Err(AppError::Io) を期待: {other:?}"),
+                other => panic!("code={code} expected Err(AppError::Io): {other:?}"),
             }
         }
 
@@ -1278,13 +1387,14 @@ mod tests {
         ));
     }
 
-    /// 到達不能な UNC 共有への `GetFileAttributesW` が実機でどう分類されるかのライブ検証
-    /// （#2140）。CI 非対象・実機検証用:
-    /// `cargo test --lib try_exists_unreachable_share_probe -- --ignored --nocapture`。
+    /// A live verification of how `GetFileAttributesW` to an unreachable UNC share is classified
+    /// on a real machine (#2140). Not a CI target; for real-machine verification:
+    /// `cargo test --lib try_exists_unreachable_share_probe -- --ignored --nocapture`.
     ///
-    /// SMB クライアントの状態（DNS 解決の失敗か、名前解決後の接続失敗か等）によって
-    /// 53 / 67 / 1231 のどれかになるので値は固定しない。**`Err(AppError::Io)` であること**
-    /// （＝ `Ok(false)` へ畳まれていないこと）だけを固定する。
+    /// Depending on the state of the SMB client (DNS resolution failure, a connection failure
+    /// after name resolution, etc.) it becomes one of 53 / 67 / 1231, so the value is not pinned.
+    /// Only **that it is `Err(AppError::Io)`** (= that it is not folded into `Ok(false)`) is
+    /// pinned.
     #[test]
     #[ignore]
     fn try_exists_unreachable_share_probe() {
@@ -1300,14 +1410,14 @@ mod tests {
         );
         assert!(
             matches!(result, Err(AppError::Io(_))),
-            "到達不能な共有は判定不能 Err のはず: {result:?}"
+            "an unreachable share should be an undecidable Err: {result:?}"
         );
 
-        assert!(!exists(path), "exists() は Err を false へ畳む");
+        assert!(!exists(path), "exists() folds Err into false");
         assert_eq!(
             path_presence(path),
             PathPresence::Unknown,
-            "path_presence も在る側（Unknown）に倒すはず"
+            "path_presence should also fall to the exists side (Unknown)"
         );
     }
 }
