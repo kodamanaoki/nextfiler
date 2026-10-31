@@ -185,8 +185,13 @@ impl DialogState {
 
     /// 接続し直したエンドポイントを控える。同じダイアログで先に手放していた分は取り下げる
     /// （「切断 → 編集」の最終状態は接続済み。タブはホームへ退避させず新しい接続へ付け替える）。
+    ///
+    /// 先に接続し直していた同じ接続の控えも置き換える。タブの表示ユーザーは控えのユーザーへ
+    /// 書き換わる（#2886）ので、「alice → bob → carol」と 2 回編集して bob が残ると、実体は
+    /// carol で動くのに bob と表示される。
     fn note_reconnected(&mut self, profile: ConnectionProfile) {
         self.withdraw_invalidated(&profile);
+        self.reconnected.retain(|p| !p.same_endpoint(&profile));
         self.reconnected.push(profile);
     }
 
@@ -1117,5 +1122,21 @@ mod tests {
         disconnected_then_edited.note_reconnected(nas_as_bob.clone());
         assert_eq!(disconnected_then_edited.invalidated, vec![other]);
         assert_eq!(disconnected_then_edited.reconnected, vec![nas_as_bob]);
+    }
+
+    /// **同じ接続を 2 回編集したら、後の控えだけが残る**（#2886）。タブの表示ユーザーは控えの
+    /// ユーザーへ書き換わるので、先の控えが残ると実体と違うユーザーを表示する。
+    #[test]
+    fn editing_the_same_endpoint_twice_keeps_only_the_later_user() {
+        let nas_as_bob = profile("sftp", "nas.local", 22, "bob");
+        let nas_as_carol = profile("sftp", "nas.local", 22, "carol");
+        let other = profile("sftp", "other.local", 22, "alice");
+
+        let mut state = dialog_state();
+        state.note_reconnected(other.clone());
+        state.note_reconnected(nas_as_bob);
+        state.note_reconnected(nas_as_carol.clone());
+
+        assert_eq!(state.reconnected, vec![other, nas_as_carol]);
     }
 }

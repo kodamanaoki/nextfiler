@@ -139,6 +139,39 @@ impl TabDecorationManager {
         }
     }
 
+    /// 接続のユーザーを変えて接続し直したとき、その接続の場所の装飾を新しいユーザーの URL へ
+    /// 引き継ぐ（#2886）。`f` に各エントリの元の綴り（[`Stored::path`]）を渡し、`Some(new_key)`
+    /// を返したものを `new_key` へ移す（`None` は触らない）。色・名前・読めなかった色の原文は
+    /// そのまま運ぶ。
+    ///
+    /// 移し先に同じ場所（`location_match_key` で照合）の別エントリが既にあるときは、移し先を
+    /// 上書きせず元のエントリも残す（どちらの値も失わない）。1 件でも移したら `true`。
+    pub fn rekey(&self, mut f: impl FnMut(&str) -> Option<String>) -> bool {
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        // 走査中にマップを変えないよう、移動候補を先に集める。
+        let candidates: Vec<(String, String)> = guard
+            .iter()
+            .filter_map(|(map_key, stored)| {
+                f(&stored.path).map(|new_key| (map_key.clone(), new_key))
+            })
+            .collect();
+        let mut moved = false;
+        for (old_map_key, new_key) in candidates {
+            let new_map_key = location_match_key(&new_key);
+            // 自分自身への移動（綴りだけの変更）は衝突ではない。
+            if new_map_key != old_map_key && guard.contains_key(&new_map_key) {
+                continue;
+            }
+            let Some(mut stored) = guard.remove(&old_map_key) else {
+                continue;
+            };
+            stored.path = new_key;
+            guard.insert(new_map_key, stored);
+            moved = true;
+        }
+        moved
+    }
+
     /// 現在の状態を `Vec<TabDecorationEntry>` として返す（設定保存用）。`path`（元の綴り）
     /// 順に並べる。
     pub fn to_config(&self) -> Vec<TabDecorationEntry> {
@@ -373,5 +406,64 @@ mod tests {
         assert_eq!(config[0].path, "file:///C:/work/foo");
         assert_eq!(config[0].color.as_deref(), Some("blue"));
         assert_eq!(config[0].label.as_deref(), Some("仕事"));
+    }
+
+    fn alice_to_bob(key: &str) -> Option<String> {
+        key.contains("alice@")
+            .then(|| key.replace("alice@", "bob@"))
+    }
+
+    /// 旧キーの装飾が新キーへ移り、旧キーでは引けなくなる（読めなかった色の原文も運ぶ）。
+    #[test]
+    fn rekey_moves_the_decoration_to_the_new_key() {
+        let manager = TabDecorationManager::new();
+        manager.load_state(&[
+            TabDecorationEntry {
+                path: "sftp://alice@nas:22/home".to_string(),
+                color: Some("red".to_string()),
+                label: Some("仕事".to_string()),
+            },
+            TabDecorationEntry {
+                path: "sftp://alice@nas:22/odd".to_string(),
+                color: Some("chartreuse".to_string()),
+                label: None,
+            },
+        ]);
+
+        assert!(manager.rekey(alice_to_bob));
+
+        assert_eq!(manager.get("sftp://alice@nas:22/home"), None);
+        assert_eq!(
+            manager.get("sftp://bob@nas:22/home"),
+            Some(TabDecoration {
+                color: Some(TagColor::Red),
+                label: Some("仕事".to_string()),
+            })
+        );
+        let config = manager.to_config();
+        assert_eq!(config.len(), 2);
+        assert_eq!(config[0].path, "sftp://bob@nas:22/home");
+        assert_eq!(config[1].path, "sftp://bob@nas:22/odd");
+        assert_eq!(config[1].color.as_deref(), Some("chartreuse"));
+    }
+
+    /// 移し先に装飾が既にあれば上書きせず、元も残す。
+    #[test]
+    fn rekey_keeps_both_when_the_new_key_already_has_a_decoration() {
+        let manager = TabDecorationManager::new();
+        manager.set_color("sftp://alice@nas:22/home", Some(TagColor::Red));
+        manager.set_color("sftp://bob@nas:22/home", Some(TagColor::Blue));
+
+        assert!(!manager.rekey(alice_to_bob));
+
+        assert_eq!(
+            manager.get("sftp://alice@nas:22/home").unwrap().color,
+            Some(TagColor::Red)
+        );
+        assert_eq!(
+            manager.get("sftp://bob@nas:22/home").unwrap().color,
+            Some(TagColor::Blue)
+        );
+        assert_eq!(manager.to_config().len(), 2);
     }
 }

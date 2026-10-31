@@ -212,6 +212,36 @@ impl HistoryManager {
         .flatten()
     }
 
+    /// 接続のユーザーを変えて接続し直したとき、その接続の場所のカーソル記憶を新しいユーザーの
+    /// URL へ引き継ぐ（#2886）。`f` に各エントリの元の綴りのキーを渡し、`Some(new_key)` を返した
+    /// ものはキーだけ `new_key` へ差し替える（`None` は触らない）。位置の値と LRU 上の順序は
+    /// そのまま。
+    ///
+    /// 移し先に同じ場所（`location_match_key` で照合）の別エントリが既にあるときは、移し先を
+    /// 上書きせず元のエントリも残す（どちらの値も失わない）。1 件でも移したら `true`。
+    pub fn rekey_cursor_memory(&self, mut f: impl FnMut(&str) -> Option<String>) -> bool {
+        self.with_cursor_memory_lock(|memory| {
+            let mut moved = false;
+            for i in 0..memory.len() {
+                let Some(new_key) = f(&memory[i].0) else {
+                    continue;
+                };
+                let new_match = location_match_key(&new_key);
+                let collides = memory
+                    .iter()
+                    .enumerate()
+                    .any(|(j, (k, _))| j != i && location_match_key(k) == new_match);
+                if collides {
+                    continue;
+                }
+                memory[i].0 = new_key;
+                moved = true;
+            }
+            moved
+        })
+        .unwrap_or(false)
+    }
+
     /// `keys` のうち記憶にあるものだけを返す（#1405）。終了時に開いているタブの場所の
     /// ぶんだけ `config.toml` へ書き出すために使う（[`Self::to_config`] は空を返すので、
     /// 呼び出し側がこちらの結果を `HistoryConfig::cursor_positions` へ入れる）。照合は
@@ -793,5 +823,75 @@ mod tests {
 
         let exported = manager.to_config().unwrap();
         assert!(exported.cursor_positions.is_empty());
+    }
+
+    fn cursor_pos(name: &str, index: i32) -> SavedCursorPosition {
+        SavedCursorPosition {
+            name: name.to_string(),
+            index: Some(index),
+            scroll_offset: None,
+        }
+    }
+
+    /// 写像で選んだキーだけが新キーへ移り、値と LRU の順序は変わらない。移し先に既に記憶が
+    /// あれば何も変えない（#2886）。
+    #[test]
+    fn rekey_cursor_memory_moves_the_position_and_keeps_the_order() {
+        let manager = HistoryManager::new();
+        // record_cursor は先頭へ積むので、記録の逆順が LRU の並び（c, b, a）。
+        manager.record_cursor("sftp://alice@nas:22/a".to_string(), cursor_pos("a.txt", 1));
+        manager.record_cursor("sftp://alice@nas:22/b".to_string(), cursor_pos("b.txt", 2));
+        manager.record_cursor("sftp://carol@nas:22/c".to_string(), cursor_pos("c.txt", 3));
+
+        let moved =
+            manager.rekey_cursor_memory(|k| k.ends_with("/b").then(|| k.replace("alice@", "bob@")));
+        assert!(moved);
+
+        assert_eq!(manager.remembered_cursor("sftp://alice@nas:22/b"), None);
+        assert_eq!(
+            manager.remembered_cursor("sftp://bob@nas:22/b"),
+            Some(cursor_pos("b.txt", 2))
+        );
+        assert_eq!(
+            manager.remembered_cursor("sftp://alice@nas:22/a"),
+            Some(cursor_pos("a.txt", 1))
+        );
+        let order: Vec<String> = manager
+            .cursor_memory
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(k, _)| k.clone())
+            .collect();
+        assert_eq!(
+            order,
+            [
+                "sftp://carol@nas:22/c",
+                "sftp://bob@nas:22/b",
+                "sftp://alice@nas:22/a"
+            ]
+        );
+
+        // 移し先が既にある場合は false で何も変わらない。
+        manager.record_cursor("sftp://bob@nas:22/a".to_string(), cursor_pos("x.txt", 9));
+        let before: Vec<(String, SavedCursorPosition)> = manager
+            .cursor_memory
+            .lock()
+            .unwrap()
+            .iter()
+            .cloned()
+            .collect();
+        assert!(!manager.rekey_cursor_memory(|k| {
+            k.ends_with("alice@nas:22/a")
+                .then(|| k.replace("alice@", "bob@"))
+        }));
+        let after: Vec<(String, SavedCursorPosition)> = manager
+            .cursor_memory
+            .lock()
+            .unwrap()
+            .iter()
+            .cloned()
+            .collect();
+        assert_eq!(before, after);
     }
 }

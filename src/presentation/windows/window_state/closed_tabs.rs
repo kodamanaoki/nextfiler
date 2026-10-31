@@ -92,6 +92,22 @@ impl ClosedTabHistory {
         }
     }
 
+    /// 全記録の `path` と `history` の各要素に `f` を当て、`Some` を返したものを置き換える
+    /// （#2886）。`history_index` は変えない。接続のユーザーを付け替えたとき、閉じたタブの
+    /// 復元先が旧ユーザーのまま残らないようにする。
+    pub fn rewrite_paths(&mut self, mut f: impl FnMut(&VirtualPath) -> Option<VirtualPath>) {
+        for entry in &mut self.entries {
+            if let Some(new) = f(&entry.path) {
+                entry.path = new;
+            }
+            for p in &mut entry.history {
+                if let Some(new) = f(p) {
+                    *p = new;
+                }
+            }
+        }
+    }
+
     /// 記録の件数。
     pub fn len(&self) -> usize {
         self.entries.len()
@@ -192,5 +208,30 @@ mod tests {
             history.remove(5).is_none(),
             "範囲外の index は None を返すべき"
         );
+    }
+
+    /// `path` と `history` の全要素が書き換わり、`history_index` は動かない（#2886）。
+    #[test]
+    fn rewrite_paths_rewrites_path_and_history_of_every_record() {
+        let old = |n: &str| VirtualPath::from_string(&format!("sftp://alice@nas.local/{n}"));
+        let new = |n: &str| VirtualPath::from_string(&format!("sftp://bob@nas.local/{n}"));
+        let mut history = ClosedTabHistory::default();
+        for (i, n) in ["a", "b"].into_iter().enumerate() {
+            let mut tab = dummy(i);
+            tab.path = old(n);
+            tab.history = vec![old("root"), old(n)];
+            tab.history_index = 1;
+            history.push(tab);
+        }
+
+        history.rewrite_paths(|p| p.with_connection_user("bob"));
+
+        let got: Vec<_> = history.iter_recent_first().map(|(_, t)| t).collect();
+        assert_eq!(got.len(), 2);
+        for (t, n) in [(got[0], "b"), (got[1], "a")] {
+            assert_eq!(t.path, new(n));
+            assert_eq!(t.history, vec![new("root"), new(n)]);
+            assert_eq!(t.history_index, 1);
+        }
     }
 }

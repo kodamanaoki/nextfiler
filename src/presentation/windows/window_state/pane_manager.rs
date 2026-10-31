@@ -32,6 +32,11 @@ impl PaneManager {
         &self.closed_tabs
     }
 
+    /// 閉じたタブの記録の場所を書き換える（接続し直したエンドポイントのユーザーの追従、#2886）。
+    pub fn closed_tabs_mut(&mut self) -> &mut ClosedTabHistory {
+        &mut self.closed_tabs
+    }
+
     /// 直近に閉じたタブの記録を取り出す（復元用、#1343）。
     pub fn pop_closed_tab(&mut self) -> Option<ClosedTab> {
         self.closed_tabs.pop()

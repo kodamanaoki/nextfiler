@@ -111,6 +111,36 @@ fn opened_on(gone: &ConnectionProfile, open: &ConnectionProfile) -> bool {
         && gone.port == open.port
 }
 
+/// `path` が接続し直したエンドポイントの場所なら、ユーザーをその登録のユーザーへ書き換えた形を
+/// 返す（#2886）。書き換えるものが無ければ `None`。
+///
+/// 同一性は [`ConnectionProfile::same_endpoint`]（ユーザーを含まない）で照合する。ユーザーを
+/// 書き換えられるのは identity にユーザーを含まない SFTP / FTP / WebDAV だけで、その判断は
+/// [`VirtualPath::with_connection_user`] が持つ。検索結果は基底で照合し、基底を書き換える。
+fn with_reconnected_user(
+    path: &VirtualPath,
+    reconnected: &[ConnectionProfile],
+) -> Option<VirtualPath> {
+    let open = connect_flow::endpoint_profile_of(path.search_base().unwrap_or(path))?;
+    let now = reconnected.iter().find(|r| r.same_endpoint(&open))?;
+    path.with_connection_user(now.username.as_deref().unwrap_or(""))
+}
+
+/// 場所ごとの設定のキー（canonical URL）を、[`with_reconnected_user`] で書き換えた URL にする
+/// （#2886）。書き換えるものが無ければ `None`。
+///
+/// 解析（`VirtualPath::from_string`）は接続し直したスキームの URL と、検索結果（`search://`）の
+/// URL だけに絞る。設定は全フォルダー分あり、無関係なキーまで解析し直す理由が無い。検索結果は
+/// 基底がその接続ならタブの装飾を持ちうる（キーは `search://` で始まり、基底のスキームは
+/// 先頭に現れない）ので、解析して基底で判定する。
+fn reconnected_location_key(key: &str, reconnected: &[ConnectionProfile]) -> Option<String> {
+    let scheme = key.split_once("://")?.0;
+    if scheme != "search" && !reconnected.iter().any(|r| r.scheme == scheme) {
+        return None;
+    }
+    with_reconnected_user(&VirtualPath::from_string(key), reconnected).map(|p| p.to_canonical_url())
+}
+
 /// 書庫を外側まで辿った、いちばん外の物理パス。物理パスでも書庫でもなければ `None`。
 fn outermost_physical(path: &VirtualPath) -> Option<&Path> {
     match path {
@@ -322,6 +352,10 @@ impl FsInvalidationController {
     ///   `in_flight_listing_path` で拾い）列挙を捨てて移動を取り消す——その列挙は旧インスタンスで
     ///   走っており、後着の完了が retire 済みの FS を現在の FS に据える。接続ダイアログはモーダル
     ///   なので、どちらも起こるのはダイアログを開く前に始まった移動が閉じるまで終わらなかったときだけ。
+    /// - **ユーザーを変えて接続し直した場合**（SFTP / FTP / WebDAV。#2886）は、全タブの現在地・
+    ///   履歴と閉じたタブの記録のうち、この接続の場所のユーザーを新しいユーザーへ書き換える
+    ///   （[`follow_reconnected_user`](Self::follow_reconnected_user)）。付け替えだけでは実体が新しい
+    ///   資格情報で動くのにアドレス欄・見出し・「戻る」が旧ユーザーを出し続ける。
     pub fn rebind_reconnected(state: &mut WindowState, reconnected: &[ConnectionProfile]) {
         Self::rebind_in_place(state, reconnected, None);
     }
@@ -347,9 +381,24 @@ impl FsInvalidationController {
         if reconnected.is_empty() {
             return;
         }
+        // 場所ごとの設定はタブの見出し（装飾）と再列挙（ビュー設定）が読むので、タブより先に移す。
+        Self::carry_over_location_settings(state, reconnected);
         let target = FsInvalidation::Endpoints(reconnected.to_vec());
         for pane_index in 0..state.ui.pane_manager.panes.len() {
             let active_index = state.ui.pane_manager.panes[pane_index].active_tab_index();
+            // 表示上のユーザーの追従（#2886）は付け替えより先に、**全タブ**へ当てる——現在地が
+            // 別の場所のタブも、履歴にこの接続の場所を持っていれば「戻る」で旧ユーザーが出る。
+            let relabeled: Vec<usize> = state.ui.pane_manager.panes[pane_index]
+                .tabs
+                .iter_mut()
+                .enumerate()
+                .filter_map(|(index, tab)| {
+                    Self::follow_reconnected_user(tab, reconnected).then_some(index)
+                })
+                .collect();
+            for &tab_index in &relabeled {
+                state.ui.pane_manager.panes[pane_index].refresh_tab_label(tab_index);
+            }
             let rebound: Vec<usize> = state.ui.pane_manager.panes[pane_index]
                 .tabs
                 .iter_mut()
@@ -374,12 +423,67 @@ impl FsInvalidationController {
                 );
                 Self::discard_listing_on_old_fs(state, pane_index, tab_index);
             }
-            let touched_active =
-                rebound.contains(&active_index) || moving_in.contains(&active_index);
+            // 現在地のユーザーだけが変わったアクティブタブも再列挙する（アドレス欄は列挙の完了で
+            // 現在地から作り直される）。
+            let touched_active = rebound.contains(&active_index)
+                || moving_in.contains(&active_index)
+                || relabeled.contains(&active_index);
             if touched_active && navigating_pane != Some(pane_index) {
                 NavigationController::navigate_refresh(state, pane_index, None);
             }
         }
+        state
+            .ui
+            .pane_manager
+            .closed_tabs_mut()
+            .rewrite_paths(|path| with_reconnected_user(path, reconnected));
+    }
+
+    /// 接続し直したエンドポイントの**場所ごとの設定**を新しいユーザーの URL へ引き継ぐ（#2886）。
+    ///
+    /// 対象は `location_match_key` が束ねる 3 つ——タブの色・名前（#1437）、フォルダー別ビュー
+    /// （#478）、カーソル位置の記憶（#1405）。どれもユーザー入りの canonical URL をキーに持つので、
+    /// 現在地を書き換えた途端に開いているタブから外れる。移し先に既に値があれば上書きしない。
+    ///
+    /// **タグ（付与・ルールのスコープ）は移さない。** 場所でなくファイルに付くデータで、Undo の
+    /// 記録も同じキーを持つ（キーの変更は `tag_follow` の仕組みを通す必要がある）。
+    fn carry_over_location_settings(state: &WindowState, reconnected: &[ConnectionProfile]) {
+        let rekey = |key: &str| reconnected_location_key(key, reconnected);
+        let services = &state.services;
+        if services.tab_decoration_manager.rekey(rekey) {
+            super::LayoutController::persist_tab_decorations(state);
+        }
+        // カーソル記憶はメモリ上の LRU で、終了時に開いているタブのぶんだけ保存される。
+        services.history_manager.rekey_cursor_memory(rekey);
+        if let Some(repo) = &services.config_repository {
+            let mut config = repo.load();
+            if config.rekey_folder_views(rekey)
+                && let Err(e) = repo.save(&config)
+            {
+                log::error!("Failed to save config: {:?}", e);
+            }
+        }
+    }
+
+    /// タブの現在地と履歴の、接続し直したエンドポイントの場所を新しいユーザーへ書き換える
+    /// （#2886）。**現在地が変わったら** `true`（見出しとアドレス欄を作り直す対象）。
+    ///
+    /// 検索結果の隠しファイル表示の一時オーバーライド（#835）は現在地の canonical URL を鍵に
+    /// 持つので、現在地と一緒に鍵も移す——移さないと書き換えた途端に失効して表示が戻る。
+    fn follow_reconnected_user(tab: &mut Tab, reconnected: &[ConnectionProfile]) -> bool {
+        let before = tab.navigator.get_current_path().to_canonical_url();
+        tab.navigator
+            .rewrite_paths(|path| with_reconnected_user(path, reconnected));
+        let after = tab.navigator.get_current_path().to_canonical_url();
+        if before == after {
+            return false;
+        }
+        if let Some((key, _)) = tab.show_hidden_override.as_mut()
+            && *key == before
+        {
+            *key = after;
+        }
+        true
     }
 
     /// `pane_index` のタブのうち、`excluded` 以外で進行中の列挙の要求先が `target` に当たるもの
@@ -1238,6 +1342,397 @@ mod tests {
             crate::fl!("tree-home"),
             "見出しは退避先（ホーム）を指すべき"
         );
+    }
+
+    fn sftp_as(host: &str, user: &str, path: &str) -> VirtualPath {
+        VirtualPath::Sftp {
+            host: host.to_string(),
+            port: 22,
+            user: user.to_string(),
+            path: path.to_string(),
+        }
+    }
+
+    fn sftp_profile_as(host: &str, user: &str) -> ConnectionProfile {
+        crate::infrastructure::sftp_filesystem::endpoint_profile(host, 22, user)
+    }
+
+    /// **ユーザーを変えて接続し直したタブは、現在地と履歴のうちその接続の場所だけが新しい
+    /// ユーザーになる**（#2886）。位置・場所・他の接続の場所は動かない。
+    ///
+    /// 付け替え（#2877）は FS だけを替えるので、放っておくとアドレス欄・見出し・「戻る」が旧
+    /// ユーザーを出し続ける（実体は新しい資格情報で動いている）。
+    #[test]
+    fn a_tab_reconnected_as_another_user_shows_the_new_user_in_place_and_history() {
+        let mut state = create_test_state();
+        let here = sftp_as("nas.local", "alice", "/home/alice");
+        let retired: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let background = state.ui.pane_manager.panes[0].add_tab(here.clone());
+        open_tab_on(&mut state, background, here.clone(), retired);
+        let elsewhere = sftp_as("other.local", "alice", "/");
+        assert!(
+            state.ui.pane_manager.panes[0].tabs[background]
+                .navigator
+                .adopt_history(
+                    vec![
+                        sftp_as("nas.local", "alice", "/"),
+                        physical("C:\\work"),
+                        elsewhere.clone(),
+                        here,
+                    ],
+                    3,
+                )
+        );
+        let current: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        reconnect(&mut state, "nas.local", 22, current.clone());
+
+        FsInvalidationController::rebind_reconnected(
+            &mut state,
+            &[sftp_profile_as("nas.local", "bob")],
+        );
+
+        let nav = &state.ui.pane_manager.panes[0].tabs[background].navigator;
+        assert_eq!(
+            nav.get_current_path(),
+            &sftp_as("nas.local", "bob", "/home/alice"),
+            "サーバー上のパスはそのまま、ユーザーだけが変わる"
+        );
+        let (stack, index) = nav.get_history();
+        assert_eq!(
+            stack,
+            &[
+                sftp_as("nas.local", "bob", "/"),
+                physical("C:\\work"),
+                elsewhere,
+                sftp_as("nas.local", "bob", "/home/alice"),
+            ],
+            "別の接続とローカルの履歴は動かさない"
+        );
+        assert_eq!(index, 3);
+        assert!(Arc::ptr_eq(&nav.get_current_fs(), &current));
+    }
+
+    /// 保存した内容をそのまま返すだけの config ストア。
+    struct MemoryConfigStore(std::sync::Mutex<crate::domain::config::AppConfig>);
+
+    impl crate::domain::config::ConfigStore for MemoryConfigStore {
+        fn load(&self) -> crate::domain::config::AppConfig {
+            self.0.lock().unwrap().clone()
+        }
+        fn save(
+            &self,
+            config: &crate::domain::config::AppConfig,
+        ) -> Result<(), Box<dyn std::error::Error>> {
+            *self.0.lock().unwrap() = config.clone();
+            Ok(())
+        }
+    }
+
+    /// **ユーザーを変えて接続し直すと、その接続の場所ごとの設定（タブ装飾・フォルダー別ビュー・
+    /// カーソル記憶）が新しいユーザーの URL へ移り、保存もされる**（#2886）。他の接続の設定は
+    /// 動かない。
+    ///
+    /// 移さないと、現在地を書き換えた途端に開いているタブから色・名前・並び順・カーソル位置が
+    /// 外れる。パスに空白を含めて、canonical URL の往復（符号化）でもキーが一致することを見る。
+    #[test]
+    fn location_settings_on_the_endpoint_move_to_the_new_user() {
+        use crate::domain::config::{AppConfig, ConfigStore, ViewProperties};
+        use crate::domain::tag::TagColor;
+
+        let mut state = create_test_state();
+        let alice = sftp_as("nas.local", "alice", "/home/my docs").to_canonical_url();
+        let bob = sftp_as("nas.local", "bob", "/home/my docs").to_canonical_url();
+        let other = sftp_as("other.local", "alice", "/").to_canonical_url();
+        let store = Arc::new(MemoryConfigStore(std::sync::Mutex::new(AppConfig {
+            folder_views: Some(std::collections::BTreeMap::from([
+                (
+                    alice.clone(),
+                    ViewProperties {
+                        sort_role: Some("size".to_string()),
+                        ..Default::default()
+                    },
+                ),
+                (other.clone(), ViewProperties::default()),
+            ])),
+            ..Default::default()
+        })));
+        state.services.config_repository = Some(store.clone());
+        let decorations = state.services.tab_decoration_manager.clone();
+        decorations.set_color(&alice, Some(TagColor::Red));
+        decorations.set_color(&other, Some(TagColor::Blue));
+        state.services.history_manager.record_cursor(
+            alice.clone(),
+            crate::domain::config::SavedCursorPosition {
+                name: "a.txt".to_string(),
+                index: Some(3),
+                scroll_offset: None,
+            },
+        );
+
+        FsInvalidationController::rebind_reconnected(
+            &mut state,
+            &[sftp_profile_as("nas.local", "bob")],
+        );
+
+        assert_eq!(decorations.get(&alice), None, "旧ユーザーの装飾は残さない");
+        assert_eq!(
+            decorations.get(&bob).and_then(|d| d.color),
+            Some(TagColor::Red)
+        );
+        assert_eq!(
+            decorations.get(&other).and_then(|d| d.color),
+            Some(TagColor::Blue),
+            "別の接続は動かさない"
+        );
+        assert!(
+            store
+                .load()
+                .tab_decorations
+                .is_some_and(|entries| entries.iter().any(|e| e.path == bob)),
+            "装飾の付け替えは即時保存する"
+        );
+        let saved = store.load();
+        assert!(saved.folder_view(&alice).is_none());
+        assert_eq!(
+            saved.folder_view(&bob).and_then(|p| p.sort_role.as_deref()),
+            Some("size")
+        );
+        assert!(saved.folder_view(&other).is_some());
+        let history = &state.services.history_manager;
+        assert_eq!(history.remembered_cursor(&alice), None);
+        assert_eq!(
+            history.remembered_cursor(&bob).and_then(|p| p.index),
+            Some(3)
+        );
+    }
+
+    /// **検索結果タブの色・名前も、基底の接続のユーザーを変えると新しい URL へ移る**（#2886・
+    /// PR#2899 レビュー P2）。キーは `search://…` で始まり基底のスキームが先頭に無いので、スキームで
+    /// 絞り込むと漏れる。タブ側は基底を書き換えた新しい URL で装飾を引く。
+    #[test]
+    fn a_search_tab_decoration_moves_to_the_new_user() {
+        use crate::domain::tag::TagColor;
+        use crate::domain::virtual_path::SearchQuery;
+
+        let mut state = create_test_state();
+        let search_on = |user: &str| {
+            VirtualPath::Search {
+                base: Box::new(sftp_as("nas.local", user, "/home")),
+                query: Box::new(SearchQuery::new("report")),
+            }
+            .to_canonical_url()
+        };
+        let decorations = state.services.tab_decoration_manager.clone();
+        decorations.set_color(&search_on("alice"), Some(TagColor::Green));
+        decorations.set_label(&search_on("alice"), Some("報告書".to_string()));
+
+        FsInvalidationController::rebind_reconnected(
+            &mut state,
+            &[sftp_profile_as("nas.local", "bob")],
+        );
+
+        assert_eq!(decorations.get(&search_on("alice")), None);
+        let moved = decorations
+            .get(&search_on("bob"))
+            .expect("検索結果タブの装飾も新しいユーザーの URL へ移るべき");
+        assert_eq!(moved.color, Some(TagColor::Green));
+        assert_eq!(moved.label.as_deref(), Some("報告書"));
+    }
+
+    /// **現在地のユーザーだけが変わったアクティブタブも再列挙する**（#2886）。アドレス欄は列挙の
+    /// 完了で現在地から作り直されるので、付け替えが起きなくても（既に現行のインスタンスを
+    /// 掴んでいても）再列挙しないとアドレス欄が旧ユーザーのまま残る。
+    #[test]
+    fn an_active_tab_whose_user_alone_changed_is_relisted() {
+        let mut state = create_test_state();
+        enable_role_resolve_jobs(&mut state);
+        let current: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        open_tab_on(
+            &mut state,
+            0,
+            sftp_as("nas.local", "alice", "/home"),
+            current.clone(),
+        );
+        reconnect(&mut state, "nas.local", 22, current.clone());
+
+        FsInvalidationController::rebind_reconnected(
+            &mut state,
+            &[sftp_profile_as("nas.local", "bob")],
+        );
+
+        let tab = state.ui.pane_manager.panes[0].active_tab();
+        assert!(
+            Arc::ptr_eq(&tab.navigator.get_current_fs(), &current),
+            "前提: 付け替えは起きていない"
+        );
+        assert_eq!(
+            tab.navigator.get_current_path(),
+            &sftp_as("nas.local", "bob", "/home")
+        );
+        assert!(
+            tab.in_flight_listing.is_some(),
+            "ユーザーが変わっただけでも再列挙を投入するべき"
+        );
+    }
+
+    /// **現在地が別の場所のタブも、履歴にあるその接続の場所は新しいユーザーになる**（#2886）。
+    /// 現在地も FS も動かさず、列挙もしない。
+    #[test]
+    fn the_history_of_a_tab_elsewhere_follows_the_new_user() {
+        let mut state = create_test_state();
+        enable_role_resolve_jobs(&mut state);
+        let here = physical("C:\\work");
+        let local: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let background = state.ui.pane_manager.panes[0].add_tab(here.clone());
+        open_tab_on(&mut state, background, here.clone(), local.clone());
+        assert!(
+            state.ui.pane_manager.panes[0].tabs[background]
+                .navigator
+                .adopt_history(vec![sftp_as("nas.local", "alice", "/"), here.clone()], 1)
+        );
+        reconnect(
+            &mut state,
+            "nas.local",
+            22,
+            Arc::new(MockFileSystem::new(vec![])),
+        );
+
+        FsInvalidationController::rebind_reconnected(
+            &mut state,
+            &[sftp_profile_as("nas.local", "bob")],
+        );
+
+        let tab = &state.ui.pane_manager.panes[0].tabs[background];
+        assert_eq!(
+            tab.navigator.get_history(),
+            (&[sftp_as("nas.local", "bob", "/"), here.clone()][..], 1)
+        );
+        assert_eq!(tab.navigator.get_current_path(), &here);
+        assert!(Arc::ptr_eq(&tab.navigator.get_current_fs(), &local));
+        assert!(tab.in_flight_listing.is_none(), "列挙は投入しない");
+    }
+
+    /// **閉じたタブの記録も新しいユーザーで復元される**（#2886）。記録は場所と履歴だけを持つので、
+    /// 書き換えないと開き直したタブが旧ユーザーを出す。
+    #[test]
+    fn closed_tab_records_on_the_endpoint_follow_the_new_user() {
+        let mut state = create_test_state();
+        let here = sftp_as("nas.local", "alice", "/home/alice");
+        let tab = state.ui.pane_manager.panes[0].add_tab(here.clone());
+        open_tab_on(&mut state, tab, here, Arc::new(MockFileSystem::new(vec![])));
+        assert!(state.ui.pane_manager.remove_tab(0, tab));
+
+        FsInvalidationController::rebind_reconnected(
+            &mut state,
+            &[sftp_profile_as("nas.local", "bob")],
+        );
+
+        let (_, record) = state
+            .ui
+            .pane_manager
+            .closed_tabs()
+            .iter_recent_first()
+            .next()
+            .expect("閉じたタブが記録されているべき");
+        assert_eq!(record.path, sftp_as("nas.local", "bob", "/home/alice"));
+        assert!(
+            record
+                .history
+                .iter()
+                .all(|p| !matches!(p, VirtualPath::Sftp { user, .. } if user == "alice")),
+            "履歴にも旧ユーザーを残さない: {:?}",
+            record.history
+        );
+    }
+
+    /// **検索結果のタブは基底のユーザーが変わり、隠しファイル表示の一時オーバーライド（#835）は
+    /// 新しい現在地へ付いて行く**（#2886）。鍵が旧い URL のままだと書き換えた途端に失効する。
+    #[test]
+    fn a_search_tab_follows_the_new_user_with_its_hidden_override() {
+        use crate::domain::virtual_path::SearchQuery;
+
+        let mut state = create_test_state();
+        let search_on = |user: &str| VirtualPath::Search {
+            base: Box::new(sftp_as("nas.local", user, "/home")),
+            query: Box::new(SearchQuery::new("report")),
+        };
+        let background = state.ui.pane_manager.panes[0].add_tab(search_on("alice"));
+        open_tab_on(
+            &mut state,
+            background,
+            search_on("alice"),
+            Arc::new(MockFileSystem::new(vec![])),
+        );
+        state.ui.pane_manager.panes[0].tabs[background].show_hidden_override =
+            Some((search_on("alice").to_canonical_url(), true));
+        reconnect(
+            &mut state,
+            "nas.local",
+            22,
+            Arc::new(MockFileSystem::new(vec![])),
+        );
+
+        FsInvalidationController::rebind_reconnected(
+            &mut state,
+            &[sftp_profile_as("nas.local", "bob")],
+        );
+
+        let tab = &state.ui.pane_manager.panes[0].tabs[background];
+        assert_eq!(tab.navigator.get_current_path(), &search_on("bob"));
+        assert_eq!(
+            tab.show_hidden_override,
+            Some((search_on("bob").to_canonical_url(), true))
+        );
+    }
+
+    /// 照合はエンドポイント（ユーザーを含まない）で行い、スキームが違えば別物（#2886）。
+    /// ユーザーを identity に含む S3 は書き換えない。
+    #[test]
+    fn reconnected_user_matches_by_endpoint_and_skips_identities_with_the_user() {
+        use crate::infrastructure::{ftp_filesystem, s3_filesystem, webdav_filesystem};
+
+        let dav = |user: &str| VirtualPath::WebDav {
+            host: "dav.local".to_string(),
+            port: 443,
+            user: user.to_string(),
+            path: "/files".to_string(),
+            secure: true,
+        };
+        let davs_as_bob = webdav_filesystem::endpoint_profile("dav.local", 443, "bob", true);
+        assert_eq!(
+            with_reconnected_user(&dav("alice"), std::slice::from_ref(&davs_as_bob)),
+            Some(dav("bob"))
+        );
+        let plain_as_bob = webdav_filesystem::endpoint_profile("dav.local", 443, "bob", false);
+        assert_eq!(
+            with_reconnected_user(&dav("alice"), &[plain_as_bob]),
+            None,
+            "webdav:// と davs:// は別の接続"
+        );
+        let ftp = VirtualPath::Ftp {
+            host: "ftp.local".to_string(),
+            port: 21,
+            user: "alice".to_string(),
+            path: "/".to_string(),
+            secure: false,
+        };
+        let anonymous = ftp_filesystem::endpoint_profile("ftp.local", 21, "", false);
+        assert!(
+            matches!(
+                with_reconnected_user(&ftp, &[anonymous]),
+                Some(VirtualPath::Ftp { ref user, .. }) if user.is_empty()
+            ),
+            "匿名へ変えたらユーザーを空にする"
+        );
+        let s3 = VirtualPath::S3 {
+            host: "s3.local".to_string(),
+            port: 443,
+            user: "AKIAOLD".to_string(),
+            path: "/bucket".to_string(),
+            secure: true,
+        };
+        let s3_registration = s3_filesystem::endpoint_profile("s3.local", 443, "AKIAOLD", true);
+        assert_eq!(with_reconnected_user(&s3, &[s3_registration]), None);
     }
 
     fn sftp(host: &str, port: u16) -> VirtualPath {

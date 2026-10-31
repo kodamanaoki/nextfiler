@@ -1200,6 +1200,79 @@ impl VirtualPath {
         }
     }
 
+    /// Returns this path with the connection user replaced by `user`, or `None` when there is
+    /// nothing to replace (the user is already `user`, or this location has no such user).
+    ///
+    /// Only SFTP / FTP / WebDAV keep the user **out of** the connection identity (scheme, host,
+    /// port), so the registration of the same endpoint can change its user while the location stays
+    /// the same. This follows the displayed user of the current location / history / closed tabs
+    /// after such a change. For S3 (the access key ID), Seafile and MEGA the user is part of the
+    /// identity: changing it makes a different endpoint, which is not handled here (#2886).
+    /// `Search` recurses into its base. Every variant is listed (no `_ =>`) so that adding a variant
+    /// causes a compile error.
+    pub fn with_connection_user(&self, user: &str) -> Option<VirtualPath> {
+        match self {
+            Self::Sftp {
+                host,
+                port,
+                user: current,
+                path,
+            } if current != user => Some(Self::Sftp {
+                host: host.clone(),
+                port: *port,
+                user: user.to_string(),
+                path: path.clone(),
+            }),
+            Self::Ftp {
+                host,
+                port,
+                user: current,
+                path,
+                secure,
+            } if current != user => Some(Self::Ftp {
+                host: host.clone(),
+                port: *port,
+                user: user.to_string(),
+                path: path.clone(),
+                secure: *secure,
+            }),
+            Self::WebDav {
+                host,
+                port,
+                user: current,
+                path,
+                secure,
+            } if current != user => Some(Self::WebDav {
+                host: host.clone(),
+                port: *port,
+                user: user.to_string(),
+                path: path.clone(),
+                secure: *secure,
+            }),
+            Self::Search { base, query } => base.with_connection_user(user).map(|b| Self::Search {
+                base: Box::new(b),
+                query: query.clone(),
+            }),
+            Self::Sftp { .. }
+            | Self::Ftp { .. }
+            | Self::WebDav { .. }
+            | Self::Physical(_)
+            | Self::Archive { .. }
+            | Self::Shell(_)
+            | Self::SharePoint { .. }
+            | Self::OneDrive { .. }
+            | Self::GoogleDrive { .. }
+            | Self::Dropbox { .. }
+            | Self::Box { .. }
+            | Self::PCloud { .. }
+            | Self::S3 { .. }
+            | Self::Seafile { .. }
+            | Self::Mega { .. }
+            | Self::Wpd { .. }
+            | Self::TagQuery { .. } => None,
+        }
+    }
+
     /// Google Drive only: returns a new VirtualPath with a child folder added to the current path
     pub fn google_drive_child(&self, file_id: &str, display_name: &str) -> Option<Self> {
         if let Self::GoogleDrive { segments } = self {
