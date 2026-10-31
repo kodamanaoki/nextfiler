@@ -85,7 +85,8 @@ davs://<user>@<host>:<port>/<path on the server>      HTTPS
 [Virtual paths](../../architecture/virtual_path.md)). `webdav` is plain HTTP and `davs` is HTTPS
 (the reverse of S3 and Seafile). `parse_webdav` applies these rules:
 
-- The default port is 80 for `webdav://` and 443 for `davs://` (`WEBDAV_DEFAULT_PORT_HTTP`,
+- The default port is 80 for `webdav://` and 443 for `davs://` (`webdav_default_port` in the
+  parser; the infrastructure side has the same values as `WEBDAV_DEFAULT_PORT_HTTP` and
   `WEBDAV_DEFAULT_PORT_HTTPS`). A `:port` that is not a number is **silently replaced by the default**.
 - `user@` and the path are optional. The path is percent-decoded per segment and stored decoded.
 - The last `@` of the authority ends the user name. The bracketed IPv6 form is not supported.
@@ -163,7 +164,10 @@ anonymous connection therefore opens with an empty user name; the user ticks the
    is shown. With *Connect without credentials* the user and password boxes are disabled and
    ignored ([§4](#4-authentication)). The base path (`normalize_start_path`) becomes `/` when empty,
    gets a leading `/`, loses trailing `/`, and has the scheme and host stripped if a whole URL was
-   pasted; it is not percent-decoded.
+   pasted; it is **not percent-decoded**. The result is used as a decoded server path and encoded
+   again when the request is built, so a pasted URL that contains escapes (`%40` for `@`, `%20` for a
+   space) asks for a different path (`%2540`, `%2520`) and the credential check below fails with
+   `404`. Such a path has to be typed decoded.
 2. **Certificate check (HTTPS only)** — `WebDavConnections::probe_cert` builds a client in
    `CertMode::CaptureOnly` without credentials and sends `OPTIONS /` to complete a TLS handshake;
    the status of the response is ignored. The certificate captured during the handshake decides the
@@ -387,9 +391,12 @@ purpose ([§3.2](#32-flow)) and can wait up to the limits of [§8.1](#81-time-li
 
 There is **no limit on a whole request** (`WebDavClient::new` documents why): a large transfer that
 keeps moving is never cut off, only a silence of 30 s is. There is no keepalive, no connection pool
-of our own and no reconnect logic. The only automatic retry is the one `http_client::builder` sets for
-connection attempts that fail because Windows ran out of local ports (`WSAENOBUFS`, `WSAEADDRINUSE`,
-#1692); a request already sent is never repeated, and a streamed body cannot be.
+of our own and no reconnect logic. **A failed transport is never retried**: the only retry after a
+network failure is the one `http_client::builder` sets for connection attempts that fail because
+Windows ran out of local ports (`WSAENOBUFS`, `WSAEADDRINUSE`, #1692); a request that timed out or
+was cut is not sent again, and a streamed body cannot be. The two retries on an *answer* are
+separate: once after learning a Digest challenge ([§4](#4-authentication)) and once after a
+trailing-slash redirect ([§8.2](#82-redirects)).
 
 ### 8.2 Redirects
 
@@ -582,7 +589,11 @@ collection gives `409` → `InvalidPath`.
 
 Cancel is checked before each `write`; a cancelled upload returns `ErrorKind::Other`
 (`Interrupted` would make `write_all` retry forever) and drops the sending side of the channel
-(`WebDavWriter::abort`).
+(`WebDavWriter::abort`). **Dropping it ends the body normally instead of aborting the request**
+(`ChunkStream` returns `None`), so the server may store what it has received. Measured against
+wsgidav 4.3.5 on 2026-10-31: 1,000 bytes written, then cancelled — the file existed afterwards with
+those 1,000 bytes and `GET` answered `200`, both without a size (chunked) and with
+`Content-Length: 10000`. A writer dropped without `flush` finalizes the same way.
 
 ### 9.4 Copy and move
 
@@ -702,7 +713,7 @@ re-measured.
 
 | Server or situation | Behavior | Handled by |
 | --- | --- | --- |
-| wsgidav 4.3.5 (plain, self-signed HTTPS, Digest-only plain and HTTPS) | all `live_*` tests pass; collection `DELETE` without `/` answers `204` with no redirect; `COPY` / `MOVE` without `Depth` copy the whole tree; `MOVE` of a collection with `Depth: 0` is `400`; an existing destination with `Overwrite: F` is `412` | [§9.1](#91-mapping) |
+| wsgidav 4.3.5 (plain, self-signed HTTPS, Digest-only plain) | all ten `live_*` tests pass (2026-10-31); with Digest-only HTTPS only the seven tests that existed on 2026-07-23 are recorded as passing; collection `DELETE` without `/` answers `204` with no redirect; `COPY` / `MOVE` without `Depth` copy the whole tree; `MOVE` of a collection with `Depth: 0` is `400`; an existing destination with `Overwrite: F` is `412` | [§9.1](#91-mapping) |
 | Nextcloud 33.0.6 under `/remote.php/dav/files/<user>/` | all `live_*` tests pass; `creationdate` of a collection is the Unix epoch; `DELETE` goes to the server trash | [§9.2](#92-listing-and-lookup-propfind), [§9.5](#95-delete) |
 | Apache `mod_dav` | a collection requested without `/` is redirected; `Location` may be `http://` behind a TLS-terminating proxy; escaping of `( ) + , &` differs from ours; Digest nonce lifetime 300 s by default | [§8.2](#82-redirects), [§4](#4-authentication) |
 | IIS | `<href>` may be an absolute URL; older versions do not accept a chunked request body | [§9.2](#92-listing-and-lookup-propfind), [§9.3](#93-new-files-and-writing) |
@@ -727,6 +738,10 @@ re-measured.
 - The design relies on `Overwrite: F` and `If-None-Match: *` being honored; a server that does not
   honor them overwrites silently ([§9.3](#93-new-files-and-writing), [§9.4](#94-copy-and-move)).
 - `405` is reported as `AlreadyExists` whatever the method ([§8.3](#83-errors)).
+- Cancelling an upload, or an upload whose writer is dropped without `flush`, can leave the part
+  already sent on the server as the file ([§9.3](#93-new-files-and-writing)).
+- A base path pasted with percent-escapes is not decoded and fails the credential check
+  ([§3.2](#32-flow)).
 - Several transfers assembled at once may use `nc` values out of order, which a server with strict
   `nc` checking rejects; serializing them was judged too costly (`authorized_request`).
 - A listing is read whole into memory and shown in one batch ([§9.2](#92-listing-and-lookup-propfind)).
@@ -745,9 +760,9 @@ re-measured.
 | unit tests in `client` | `mockito` | yes | URL building and escaping, `href` handling, Basic header, redirect retry and its conditions, `COPY` / `MOVE` headers (`Depth` absent, `Overwrite`, `Destination` follows the source), Digest learning, same-nonce stop, `nc`, `refresh_auth_for_transfer`, retirement, `If-None-Match` |
 | unit tests in `digest` | none | yes | challenge parsing, algorithm choice, RFC 7616 / RFC 2617 / RFC 2069 test vectors |
 | unit tests in `propfind` | none | yes | prefixes, 404 propstats, absolute `href`, `creationdate` and the epoch, truncated and malformed XML, dates |
-| unit tests in `error`, `transfer`, `repository`, `connections` | `mockito` where HTTP is needed | yes | status → `AppError`, redirect message, writer states and cancel, profile store, registration, restart, retirement, certificate record sharing |
+| unit tests in `error`, `transfer`, `repository`, `connections` | `mockito` where HTTP is needed | yes | status → `AppError`, redirect message, writer states and cancel, profile store, registration, restart, retirement, `forget` removing the certificate record |
 | unit tests in `filesystem` | `mockito` | yes | one request per item, conflict resolution (overwrite, skip, keep both, cancel), `412` → `AlreadyExists`, `try_exists`, the Office matrix (`office_can_open`), Nextcloud trash path |
-| `webdav_connect_dialog`, `cert_tofu`, `cloud_web_url`, `virtual_path`, `connect_dialog_for` | none | yes | input validation, the trust store and verifier, URL for other applications, parsing and display, routing of an unconnected address |
+| `webdav_connect_dialog`, `cert_tofu`, `cloud_web_url`, `virtual_path`, `connect_dialog_for` | none | yes | input validation, the trust store and verifier and whether a certificate record is shared with another profile (`cert_tofu`), URL for other applications, parsing and display, routing of an unconnected address |
 | `webdav_filesystem::live_server_test` (`live_*`, ten tests) | any WebDAV server named by `NEXTFILER_WEBDAV_*` | no (`#[ignore]`) | listing, base path, create / upload / copy / move / delete, collection copy and move with children, addressing of special names, conflict choices, large file streaming, Digest negotiation, the Office link verdict, exclusive create |
 
 There is no in-process WebDAV or TLS server. `mockito` serves plain HTTP only, so the TLS paths are
@@ -763,7 +778,7 @@ is unset. The variables are described at the top of `live_server_test.rs`:
 | `NEXTFILER_WEBDAV_PATH` | base path; default `/` |
 | `NEXTFILER_WEBDAV_USER`, `NEXTFILER_WEBDAV_PASS` | credentials; without a user the connection is anonymous |
 | `NEXTFILER_WEBDAV_PLAIN` | when set, `webdav://` instead of `davs://` |
-| `NEXTFILER_WEBDAV_EXPECT_DIGEST` | when `1`, the Digest test requires the switch to Digest |
+| `NEXTFILER_WEBDAV_EXPECT_DIGEST` | when set (to any value), the Digest test requires the switch to Digest |
 | `NEXTFILER_WEBDAV_EXPECT_OFFICE_LINK` | `1` or `0`: the expected verdict of `document_url` |
 
 ```

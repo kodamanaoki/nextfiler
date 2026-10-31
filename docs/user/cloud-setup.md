@@ -133,7 +133,9 @@ the user's own path, so the root does not work there:
 | Nextcloud, ownCloud | `/remote.php/dav/files/<user name>` (the older `/remote.php/webdav` also works) |
 
 You can also paste the whole WebDAV address that the server shows (for example Nextcloud's
-*Files settings > WebDAV*) into the base path; only its path is used.
+*Files settings > WebDAV*) into the base path; only its path is used. Escaped characters in it are
+not converted back: if the address contains `%` codes, such as `%40` for `@` or `%20` for a space,
+type the path with the real characters instead (`/remote.php/dav/files/alice@example.com`).
 
 "Use HTTPS (recommended)" is on by default and encrypts the password and the file contents. Turn it
 off only for a server without HTTPS; plain HTTP sends everything unencrypted.
@@ -147,8 +149,9 @@ dialog opens with the values filled in, the path as the base path.
   accepted the same way, and from then on the same certificate is required. When the certificate
   changes — also when it is renewed — opening the server fails with a connection error (it does not
   say that the certificate changed). Connect again with "Connect to WebDAV Server..." or "Edit" in
-  "Manage Connections...": a warning then shows the old and the new fingerprint.
-  Trusting a server for FTPS does not trust it for WebDAV.
+  "Manage Connections...": a warning then shows the old and the new fingerprint. A changed
+  certificate can also mean that someone is intercepting the connection, so answer *Yes* only when
+  you know it was replaced. Trusting a server for FTPS does not trust it for WebDAV.
 - With "Save credentials", the password is saved encrypted. Without it, you connect through the
   dialog again after restarting the app. A connection without credentials reconnects by itself.
 - `webdav://` and `davs://` to the same server are separate connections. Each holds one user:
@@ -160,12 +163,14 @@ dialog opens with the values filled in, the path as the base path.
   from the server's web page ("Deleted files"). On other WebDAV servers a deleted item is first set
   aside in Virtual Trash and can be put back with Undo, as for SFTP.
 - Times and attributes cannot be changed.
-- Opening a file with `Enter` or a double-click does not download it: NextFiler hands its web
+- Opening a file with `Enter`, a double-click or `X` does not download it: NextFiler hands its web
   address, without your password, to the browser, which asks you to sign in again if the server
   requires it. An Office document opens directly in the Office app only on a connection without
   credentials (and, over HTTPS, only when Windows itself trusts the server's certificate). To change
   a file and send it back from NextFiler, use *Edit* (`E`).
 - There is no file locking: another person or app can change the same file at the same time.
+- A cancelled upload can leave the part already sent on the server as an incomplete file; delete
+  it, or copy the file again.
 
 ### Seafile
 
