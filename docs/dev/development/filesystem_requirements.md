@@ -610,7 +610,7 @@ active mode (PORT), FXP and REST resume are outside the initial scope (separate 
 
 ### WebDAV (#870) mapping
 
-Implemented (`infrastructure/webdav_filesystem/`). **It is not put on any of the three foundations, and `FileSystem` /
+Implemented (`infrastructure/webdav_filesystem/`); the full specification is [WebDAV](../specs/filesystem/webdav.md). **It is not put on any of the three foundations, and `FileSystem` /
 `WritableFileSystem` are implemented directly.** There are two reasons:
 
 - The connection-based foundation ③ presupposes "speaking a non-HTTP stateful connection with a synchronous crate" (**no dependence on tokio** is

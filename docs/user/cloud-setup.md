@@ -117,6 +117,61 @@ in.
 - A file opened with `Enter` is a read-only temporary copy, as for SFTP. A symbolic link to a
   folder cannot be opened as the folder; go to the folder it points to by that folder's own path.
 
+### WebDAV
+
+With "Connect to WebDAV Server...", enter the host, the port (443, or 80 without HTTPS, if left
+empty), the base path, the user name and the password, or tick "Connect without credentials" for a
+server that needs no sign-in. The method (Basic or Digest) is chosen automatically to match the
+server.
+
+The base path is the folder on the server where WebDAV starts; it opens first after connecting.
+Leave it empty for a server that serves WebDAV from its root. Nextcloud and ownCloud serve it below
+the user's own path, so the root does not work there:
+
+| Server | Base path |
+| --- | --- |
+| Nextcloud, ownCloud | `/remote.php/dav/files/<user name>` (the older `/remote.php/webdav` also works) |
+
+You can also paste the whole WebDAV address that the server shows (for example Nextcloud's
+*Files settings > WebDAV*) into the base path; only its path is used. Escaped characters in it are
+not converted back: if the address contains `%` codes, such as `%40` for `@` or `%20` for a space,
+type the path with the real characters instead (`/remote.php/dav/files/alice@example.com`).
+
+"Use HTTPS (recommended)" is on by default and encrypts the password and the file contents. Turn it
+off only for a server without HTTPS; plain HTTP sends everything unencrypted.
+
+You can also type an address such as `davs://alice@cloud.example.com/remote.php/dav/files/alice`
+(or `webdav://` for plain HTTP) in the address bar; if that server is not registered yet, the same
+dialog opens with the values filled in, the path as the base path.
+
+- **The first time you connect with HTTPS, NextFiler shows the server certificate's fingerprint**
+  and asks whether to trust it, as for FTPS: self-signed certificates, common on NAS devices, are
+  accepted the same way, and from then on the same certificate is required. When the certificate
+  changes — also when it is renewed — opening the server fails with a connection error (it does not
+  say that the certificate changed). Connect again with "Connect to WebDAV Server..." or "Edit" in
+  "Manage Connections...": a warning then shows the old and the new fingerprint. A changed
+  certificate can also mean that someone is intercepting the connection, so answer *Yes* only when
+  you know it was replaced. Trusting a server for FTPS does not trust it for WebDAV.
+- With "Save credentials", the password is saved encrypted. Without it, you connect through the
+  dialog again after restarting the app. A connection without credentials reconnects by itself.
+- `webdav://` and `davs://` to the same server are separate connections. Each holds one user:
+  connecting as another user replaces the earlier one.
+- "Edit" in "Manage Connections..." does not remember the base path or the password; enter them
+  again (for Nextcloud and ownCloud the connection fails without the base path).
+- Copying or moving within the same server is done on the server, without downloading the data.
+- Deleting on Nextcloud or ownCloud moves the item to the server's own trash, where you restore it
+  from the server's web page ("Deleted files"). On other WebDAV servers a deleted item is first set
+  aside in Virtual Trash and can be put back with Undo, as for SFTP.
+- Times and attributes cannot be changed.
+- Opening a file with `Enter`, a double-click or `X` does not download it: NextFiler hands its web
+  address, without your password, to the browser, which asks you to sign in again if the server
+  requires it. An Office document opens directly in the Office app only on a connection without
+  credentials (and, over HTTPS, only when Windows itself trusts the server's certificate). To change
+  a file and send it back from NextFiler, use *Edit* (`E`).
+- There is no file locking: another person or app can change the same file at the same time.
+- A cancelled upload can leave the part already sent on the server as an incomplete file; delete
+  it, or copy the file again.
+
 ### Seafile
 
 With "Connect to Seafile...", enter the server name, the user name (email address) and the password.
