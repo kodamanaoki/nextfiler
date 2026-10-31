@@ -1,8 +1,9 @@
-//! テキスト変換の分析ジョブと変換ジョブ（#1369）。
+//! The analysis job and the conversion job for text conversion (#1369).
 //!
-//! 判定・変換そのものは `text_convert` のユニットテストが押さえている。ここは**ジョブとしての
-//! 振る舞い**——`.bak` の確保と後始末、書き換えに失敗したときの元の扱い、部分失敗の集計、
-//! キャンセル——を、実ファイル（一時フォルダー）で見る。書き換えの失敗は `FaultyLocalFs` で注入する。
+//! The detection and conversion themselves are covered by the unit tests of `text_convert`. This
+//! file looks at **behavior as a job** — securing and cleaning up the `.bak`, how the original is
+//! treated when a rewrite fails, the tally of partial failures, and cancellation — with real files
+//! (a temporary folder). Rewrite failures are injected with `FaultyLocalFs`.
 
 use super::super::*;
 use crate::application::file_hash::HashTarget;
@@ -19,12 +20,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tempfile::TempDir;
 
-/// ローカル FS に、上書き口の失敗を差し込めるようにした FS。削除はごみ箱を通さず直接消す。
+/// A local FS into which failures of the overwrite opening can be injected. Deletion does not go
+/// through the Recycle Bin but removes directly.
 struct FaultyLocalFs {
     inner: LocalFileSystem,
-    /// `open_overwrite_existing` 自体を失敗させる（元は無傷）。
+    /// Fails `open_overwrite_existing` itself (the original is intact).
     fail_overwrite_open: AtomicBool,
-    /// `open_overwrite_existing` は開けるが、書き込みで失敗させる（元は空になっている）。
+    /// `open_overwrite_existing` can open, but the write fails (the original has become empty).
     fail_overwrite_write: AtomicBool,
 }
 
@@ -196,7 +198,8 @@ impl WritableFileSystem for FaultyLocalFs {
         }
         let real = self.inner.open_overwrite_existing(path)?;
         if self.fail_overwrite_write.load(Ordering::Relaxed) {
-            // 本物を開いて切り詰めたうえで、書き込みだけ失敗させる（元が壊れた状態を再現する）。
+            // Open the real one and truncate it, then fail only the write (reproducing a state where
+            // the original is corrupted).
             drop(real);
             return Ok(Box::new(FailingWriter));
         }
@@ -204,7 +207,7 @@ impl WritableFileSystem for FaultyLocalFs {
     }
 }
 
-/// ジョブを単体で実行する。`on_progress` は進捗のたびに呼ばれる。
+/// Runs the job on its own. `on_progress` is called on every progress update.
 fn run_with(
     job: &dyn FileJob,
     token: &AtomicBool,
@@ -229,7 +232,8 @@ fn run(job: &dyn FileJob) -> Result<(), AppError> {
     run_with(job, &AtomicBool::new(false), &|_| {})
 }
 
-/// ジョブを実行し、完了通知へ載せた「実変更があったか」（`TransferUndoInfo::changed_any`）も返す。
+/// Runs the job and also returns "whether there was a real change" (`TransferUndoInfo::changed_any`)
+/// carried in the completion notification.
 fn run_reporting_change(job: &dyn FileJob) -> (Result<(), AppError>, bool) {
     let progress: &(dyn Fn(ProgressInfo) + Send + Sync) = &|_| {};
     let token = AtomicBool::new(false);
@@ -252,11 +256,13 @@ fn run_reporting_change(job: &dyn FileJob) -> (Result<(), AppError>, bool) {
     (result, changed)
 }
 
-/// 部分失敗で `Err` に終わっても、書き換えた実体があれば完了通知に実変更として載る（PR#2697
-/// レビュー P2）。何も書き換えていない失敗は載らない。
+/// Even if a partial failure ends in `Err`, if any entity was rewritten it is carried in the
+/// completion notification as a real change (PR#2697 review P2). A failure that rewrote nothing is
+/// not carried.
 ///
-/// 落ちる条件: `changed_any` を立てない（部分成功が履歴に積まれず、直後の Undo が一つ前の
-/// 無関係な操作に届く）／何も書いていない失敗でも立てる。
+/// Fails when: `changed_any` is not set (a partial success is not pushed onto the history, and the
+/// Undo right afterwards reaches the previous unrelated operation) / it is set even for a failure
+/// that wrote nothing.
 #[test]
 fn partial_failure_reports_the_change_to_history() {
     let dir = TempDir::new().unwrap();
@@ -273,7 +279,10 @@ fn partial_failure_reports_the_change_to_history() {
     );
     let (result, changed) = run_reporting_change(&job);
     assert!(result.is_err());
-    assert!(changed, "書き換えた good.txt が実変更として載っていない");
+    assert!(
+        changed,
+        "the rewritten good.txt is not carried as a real change"
+    );
 
     let dir = TempDir::new().unwrap();
     let bad = put(&dir, "bad.txt", "😀".as_bytes());
@@ -285,10 +294,14 @@ fn partial_failure_reports_the_change_to_history() {
     );
     let (result, changed) = run_reporting_change(&job);
     assert!(result.is_err());
-    assert!(!changed, "何も書き換えていない失敗が実変更になっている");
+    assert!(
+        !changed,
+        "a failure that rewrote nothing has become a real change"
+    );
 }
 
-/// 書き込みの途中で失敗した（元を切り詰めた）項目も実変更として載る。
+/// An item that failed midway through writing (the original was truncated) is also carried as a real
+/// change.
 #[test]
 fn write_failure_reports_the_change_to_history() {
     let dir = TempDir::new().unwrap();
@@ -305,7 +318,7 @@ fn write_failure_reports_the_change_to_history() {
     assert!(result.is_err());
     assert!(
         changed,
-        "切り詰めた可能性のある上書きが実変更として載っていない"
+        "an overwrite that may have truncated the file is not carried as a real change"
     );
 }
 
@@ -313,7 +326,7 @@ fn sjis(text: &str) -> Vec<u8> {
     encoding_rs::SHIFT_JIS.encode(text).0.into_owned()
 }
 
-/// 一時フォルダーにファイルを書き、`HashTarget` を返す。
+/// Writes a file into the temporary folder and returns a `HashTarget`.
 fn put(dir: &TempDir, name: &str, bytes: &[u8]) -> HashTarget {
     let path = dir.path().join(name);
     std::fs::write(&path, bytes).expect("write");
@@ -357,7 +370,7 @@ fn exists(dir: &TempDir, name: &str) -> bool {
     dir.path().join(name).exists()
 }
 
-/// `.bak` は元のバイト列、対象は変換後のバイト列になる。
+/// The `.bak` holds the original bytes, and the target holds the converted bytes.
 #[test]
 fn convert_writes_bak_with_original_then_target() {
     let dir = TempDir::new().unwrap();
@@ -371,7 +384,11 @@ fn convert_writes_bak_with_original_then_target() {
     );
     run(&job).expect("convert");
 
-    assert_eq!(read(&dir, "a.txt.bak"), original, ".bak は元のバイト列");
+    assert_eq!(
+        read(&dir, "a.txt.bak"),
+        original,
+        "the .bak holds the original bytes"
+    );
     assert_eq!(read(&dir, "a.txt"), "日本語\r\n".as_bytes());
     let o = outcome.lock().unwrap();
     assert_eq!(o.converted, vec!["a.txt"]);
@@ -379,7 +396,7 @@ fn convert_writes_bak_with_original_then_target() {
     assert!(o.unchanged.is_empty() && o.preserved_backups.is_empty());
 }
 
-/// `keep_backup = false` の成功では `.bak` を消す。
+/// On success with `keep_backup = false`, the `.bak` is deleted.
 #[test]
 fn no_keep_removes_bak_after_success() {
     let dir = TempDir::new().unwrap();
@@ -393,13 +410,13 @@ fn no_keep_removes_bak_after_success() {
     run(&job).expect("convert");
 
     assert_eq!(read(&dir, "a.txt"), "日本語".as_bytes());
-    assert!(!exists(&dir, "a.txt.bak"), ".bak が残った");
+    assert!(!exists(&dir, "a.txt.bak"), "the .bak remained");
     let o = outcome.lock().unwrap();
     assert_eq!(o.converted, vec!["a.txt"]);
     assert!(o.backups.is_empty());
 }
 
-/// 変更なしの項目は書かず、`.bak` も作らない（mtime も動かさない）。
+/// An unchanged item is not written, and no `.bak` is created (the mtime is not moved either).
 #[test]
 fn unchanged_file_is_untouched_and_gets_no_bak() {
     let dir = TempDir::new().unwrap();
@@ -421,19 +438,23 @@ fn unchanged_file_is_untouched_and_gets_no_bak() {
     );
     run(&job).expect("convert");
 
-    assert!(!exists(&dir, "a.txt.bak"), "変更なしで .bak が作られた");
+    assert!(
+        !exists(&dir, "a.txt.bak"),
+        "a .bak was created for an unchanged item"
+    );
     assert_eq!(read(&dir, "a.txt"), "日本語\n".as_bytes());
     assert_eq!(
         std::fs::metadata(&a.path).unwrap().modified().unwrap(),
         before,
-        "mtime が動いた"
+        "the mtime moved"
     );
     let o = outcome.lock().unwrap();
     assert_eq!(o.unchanged, vec!["a.txt"]);
     assert!(o.converted.is_empty() && o.backups.is_empty());
 }
 
-/// 表せない文字を含む項目だけ飛ばし、ほかは変換する。結果は名前つきの集計になる。
+/// Only items containing unrepresentable characters are skipped; the others are converted. The
+/// result becomes a tally with names.
 #[test]
 fn unmappable_item_skipped_others_converted() {
     let dir = TempDir::new().unwrap();
@@ -449,29 +470,36 @@ fn unmappable_item_skipped_others_converted() {
         TargetEncoding::ShiftJis,
         true,
     );
-    let err = run(&job).expect_err("部分失敗");
+    let err = run(&job).expect_err("partial failure");
 
     match err {
         AppError::TextNotConverted { names, cause, .. } => {
-            assert_eq!(names, "bad.txt", "失敗した 1 件だけが名前に載る");
+            assert_eq!(
+                names, "bad.txt",
+                "only the 1 failed item appears in the names"
+            );
             assert!(
                 matches!(*cause, AppError::TextUnmappable { .. }),
                 "{cause:?}"
             );
         }
-        other => panic!("TextNotConverted を期待: {other:?}"),
+        other => panic!("expected TextNotConverted: {other:?}"),
     }
-    assert_eq!(read(&dir, "bad.txt"), bad_bytes, "失敗した項目は無傷");
+    assert_eq!(
+        read(&dir, "bad.txt"),
+        bad_bytes,
+        "the failed item is intact"
+    );
     assert!(
         !exists(&dir, "bad.txt.bak"),
-        "失敗した項目に .bak が作られた"
+        "a .bak was created for the failed item"
     );
     assert_eq!(read(&dir, "good.txt"), sjis("日本語"));
     assert_eq!(read(&dir, "good.txt.bak"), "日本語".as_bytes());
     assert_eq!(outcome.lock().unwrap().converted, vec!["good.txt"]);
 }
 
-/// 対象が 1 件なら包まず、元のエラーをそのまま返す。
+/// If there is only 1 target, it is not wrapped and the original error is returned as is.
 #[test]
 fn single_item_failure_is_not_wrapped() {
     let dir = TempDir::new().unwrap();
@@ -487,11 +515,11 @@ fn single_item_failure_is_not_wrapped() {
             assert_eq!(ch, "😀");
             assert_eq!(target, "Shift_JIS");
         }
-        other => panic!("TextUnmappable を期待: {other:?}"),
+        other => panic!("expected TextUnmappable: {other:?}"),
     }
 }
 
-/// 既存の `.bak` は上書きせず、空き名（`(2)`）へ進む。
+/// An existing `.bak` is not overwritten; it proceeds to a free name (`(2)`).
 #[test]
 fn existing_bak_is_not_overwritten() {
     let dir = TempDir::new().unwrap();
@@ -509,13 +537,13 @@ fn existing_bak_is_not_overwritten() {
     assert_eq!(
         read(&dir, "a.txt.bak"),
         b"KEEP ME",
-        "既存の .bak が書き換わった"
+        "the existing .bak was rewritten"
     );
     assert_eq!(read(&dir, "a.txt (2).bak"), original);
     assert_eq!(outcome.lock().unwrap().backups, vec!["a.txt (2).bak"]);
 }
 
-/// 上書き口の open が失敗したら、元は無傷なので `.bak` を片付ける。
+/// If the open of the overwrite opening fails, the original is intact, so the `.bak` is cleaned up.
 #[test]
 fn overwrite_open_failure_removes_bak_and_keeps_original() {
     let dir = TempDir::new().unwrap();
@@ -531,13 +559,13 @@ fn overwrite_open_failure_removes_bak_and_keeps_original() {
     );
     assert!(run(&job).is_err());
 
-    assert!(!exists(&dir, "a.txt.bak"), ".bak が残った");
-    assert_eq!(read(&dir, "a.txt"), original, "元が変わった");
+    assert!(!exists(&dir, "a.txt.bak"), "the .bak remained");
+    assert_eq!(read(&dir, "a.txt"), original, "the original changed");
     let o = outcome.lock().unwrap();
     assert!(o.converted.is_empty() && o.backups.is_empty() && o.preserved_backups.is_empty());
 }
 
-/// open 後の書き込みが失敗したら、`keep_backup = false` でも `.bak` を残して知らせる。
+/// If the write after open fails, the `.bak` is kept and reported even with `keep_backup = false`.
 #[test]
 fn write_failure_keeps_bak_even_without_keep() {
     let dir = TempDir::new().unwrap();
@@ -553,13 +581,13 @@ fn write_failure_keeps_bak_even_without_keep() {
     );
     assert!(run(&job).is_err());
 
-    assert_eq!(read(&dir, "a.txt.bak"), original, ".bak が消えた");
+    assert_eq!(read(&dir, "a.txt.bak"), original, "the .bak disappeared");
     let o = outcome.lock().unwrap();
     assert_eq!(o.preserved_backups, vec!["a.txt.bak"]);
     assert!(o.backups.is_empty() && o.converted.is_empty());
 }
 
-/// キャンセル後の項目には触れない。
+/// Items after cancellation are not touched.
 #[test]
 fn cancel_between_items() {
     let dir = TempDir::new().unwrap();
@@ -579,7 +607,8 @@ fn cancel_between_items() {
         true,
     );
     let token = AtomicBool::new(false);
-    // 2 件目（添字 1）の着手の進捗でキャンセルする。1 件目までは済み、3 件目は触れない。
+    // Cancel on the progress of starting the 2nd item (index 1). Up to the 1st is done, and the 3rd is
+    // not touched.
     let result = run_with(&job, &token, &|info| {
         if info.processed_items == 1 {
             token.store(true, Ordering::Relaxed);
@@ -593,17 +622,18 @@ fn cancel_between_items() {
     assert_eq!(
         read(&dir, "f2.txt"),
         originals[2],
-        "キャンセル後の項目が変わった"
+        "an item after cancellation changed"
     );
     assert!(!exists(&dir, "f2.txt.bak"));
     assert_eq!(
         outcome.lock().unwrap().converted,
         vec!["f0.txt", "f1.txt"],
-        "着手済みの項目は完了する"
+        "an item already started completes"
     );
 }
 
-/// 分析: 文字コード・改行・sample と、外す理由（バイナリ・上限超え・読めない）。
+/// Analysis: character encoding, line endings, sample, and the reasons for exclusion (binary, over
+/// the limit, unreadable).
 #[test]
 fn analyze_reports_detection_sample_and_exclusions() {
     let dir = TempDir::new().unwrap();
@@ -615,7 +645,7 @@ fn analyze_reports_detection_sample_and_exclusions() {
     let mut big_ascii = vec![b'a'; 10_000];
     big_ascii.push(b'\n');
     let long = put(&dir, "long.txt", &big_ascii);
-    // 一覧のサイズが上限超え（読まずに外す）。
+    // The listing size is over the limit (excluded without reading).
     let mut huge = put(&dir, "huge.txt", b"small");
     huge.size = TEXT_CONVERT_MAX_BYTES + 1;
     let missing = HashTarget {
@@ -634,7 +664,7 @@ fn analyze_reports_detection_sample_and_exclusions() {
     run(&job).expect("analyze");
 
     let r = outcome.lock().unwrap();
-    assert_eq!(r.len(), 6, "入力と同じ件数");
+    assert_eq!(r.len(), 6, "the same count as the input");
     let names: Vec<&str> = r.iter().map(|a| a.target.name.as_str()).collect();
     assert_eq!(
         names,
@@ -646,7 +676,7 @@ fn analyze_reports_detection_sample_and_exclusions() {
             "huge.txt",
             "missing.txt"
         ],
-        "入力と同じ順"
+        "the same order as the input"
     );
 
     assert_eq!(r[0].detection.encoding, Some(TextEncoding::ShiftJis));
@@ -665,12 +695,15 @@ fn analyze_reports_detection_sample_and_exclusions() {
     assert_eq!(
         r[3].sample.len(),
         crate::application::text_convert::SAMPLE_BYTES,
-        "sample は先頭 SAMPLE_BYTES まで"
+        "the sample is up to the leading SAMPLE_BYTES"
     );
 
     assert_eq!(r[4].detection.exclusion, Some(Exclusion::TooLarge));
     assert!(r[4].sample.is_empty());
 
     assert_eq!(r[5].detection.exclusion, Some(Exclusion::Unreadable));
-    assert!(r[5].error.is_some(), "読めない理由が載る");
+    assert!(
+        r[5].error.is_some(),
+        "the reason it is unreadable is carried"
+    );
 }

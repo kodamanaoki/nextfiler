@@ -1,8 +1,9 @@
-//! `JobContext::archive_password` の配線（#2187 M2）。
+//! Wiring of `JobContext::archive_password` (#2187 M2).
 //!
-//! `CopyJob`（ストリーミング腕）が `ctx.archive_password` から鍵の調達先を組み立てて
-//! `cross_fs_copy_items` へ渡すこと、`ctx.archive_password` が `None` の経路は尋ねないこと、
-//! `JobManager` が構築時に渡された預かり所をそのまま `JobContext` へ載せることの 3 つを確かめる。
+//! Checks three things: `CopyJob` (the streaming arm) builds the key source from
+//! `ctx.archive_password` and passes it to `cross_fs_copy_items`; the route where
+//! `ctx.archive_password` is `None` does not prompt; and `JobManager` puts the custody store it was
+//! given at construction into `JobContext` as is.
 
 use super::super::{CopyJob, FileJob, JobContext, JobManager};
 use crate::application::archive_password::ArchivePassword;
@@ -18,10 +19,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// 出所 FS のモック。`a.txt` を 1 件だけ持ち、`open_read` は常に鍵を要求する
-/// （`open_read_with_password` を経由したときだけ、渡された調達先を通して鍵を得る）。
+/// Mock of the source FS. It holds just one item, `a.txt`, and `open_read` always demands a key
+/// (the key is obtained through the given source only when going via `open_read_with_password`).
 struct KeyedSourceFs {
-    /// `open_read_with_password` に渡された `source` が `Some` だったか（呼び出しごとに 1 要素）。
+    /// Whether the `source` passed to `open_read_with_password` was `Some` (one element per call).
     seen_source: Mutex<Vec<bool>>,
 }
 
@@ -95,7 +96,7 @@ impl FileSystem for KeyedSourceFs {
     }
 }
 
-/// 常に `"k"` を答える `JobUiDelegate`（呼ばれた回数を数える）。
+/// A `JobUiDelegate` that always answers `"k"` (it counts how many times it was called).
 #[derive(Default)]
 struct AnswerK {
     calls: AtomicUsize,
@@ -112,7 +113,7 @@ impl JobUiDelegate for AnswerK {
     }
 }
 
-/// `CopyJob` 1 件を、指定した `archive_password` で組んだ `JobContext` に対して直接実行する。
+/// Directly runs one `CopyJob` against a `JobContext` built with the specified `archive_password`.
 fn run_copy(
     src_fs: Arc<dyn FileSystem>,
     dest_fs: Arc<dyn FileSystem>,
@@ -158,21 +159,25 @@ fn copy_job_hands_password_source_built_from_ctx_to_the_source_fs() {
 
     let result = run_copy(src_fs_dyn, dest_fs, &ui, Some(&store));
 
-    assert!(result.is_ok(), "鍵が通れば成功するはず: {:?}", result);
+    assert!(
+        result.is_ok(),
+        "should succeed once the key passes: {:?}",
+        result
+    );
     assert_eq!(
         *src_fs.seen_source.lock().unwrap(),
         vec![true],
-        "ctx.archive_password が Some のときは調達先を渡すこと"
+        "the key source must be passed when ctx.archive_password is Some"
     );
     assert_eq!(
         ui.calls.load(Ordering::Relaxed),
         1,
-        "尋ねるのは1回だけ（覚えた鍵を使い回す）"
+        "prompts only once (the remembered key is reused)"
     );
     assert_eq!(
         store.password_for_identity(&ArchiveIdentity::physical(PathBuf::from("a.zip"))),
         Some("k".to_string()),
-        "通った鍵は預かり所へ残ること"
+        "the key that passed must remain in the custody store"
     );
 }
 
@@ -187,24 +192,24 @@ fn copy_job_without_store_does_not_ask() {
 
     assert!(
         matches!(result, Err(AppError::ArchivePasswordRequired(_))),
-        "鍵の調達先が無ければ尋ねずに失敗すること: {:?}",
+        "must fail without prompting when there is no key source: {:?}",
         result
     );
     assert_eq!(
         *src_fs.seen_source.lock().unwrap(),
         vec![false],
-        "ctx.archive_password が None のときは調達先を渡さないこと"
+        "the key source must not be passed when ctx.archive_password is None"
     );
     assert_eq!(
         ui.calls.load(Ordering::Relaxed),
         0,
-        "調達先が無い経路では尋ねてはならない"
+        "must not prompt on a route that has no key source"
     );
 }
 
 #[test]
 fn job_manager_provides_the_store_it_was_built_with() {
-    /// `execute` の瞬間に見えた `ctx.archive_password` のアドレスを控えるだけのジョブ。
+    /// A job that only notes the address of `ctx.archive_password` seen at the moment of `execute`.
     struct CaptureCtxJob {
         seen: Arc<Mutex<Option<usize>>>,
     }
@@ -249,16 +254,17 @@ fn job_manager_provides_the_store_it_was_built_with() {
     let recorded_addr = recorded
         .lock()
         .unwrap()
-        .expect("run_job は archive_password を Some で渡すはず");
+        .expect("run_job should pass archive_password as Some");
     assert_eq!(
         recorded_addr,
         Arc::as_ptr(&store) as usize,
-        "JobManager が構築時に渡された Arc の中身がそのまま JobContext へ載ること"
+        "JobManager must put the contents of the Arc given at construction into JobContext as is"
     );
 }
 
-/// 差分ツール用の取得（#1382）も、コピーと同じく `ctx.archive_password` から鍵の調達先を
-/// 組んで渡す。`open_read` のままだと、暗号化エントリの比較は一度も尋ねずに失敗する。
+/// The fetch for the diff tool (#1382) likewise builds the key source from
+/// `ctx.archive_password` and passes it, just as a copy does. With plain `open_read`, comparing an
+/// encrypted entry fails without ever prompting.
 #[test]
 fn diff_fetch_job_asks_for_the_archive_password() {
     use super::super::{DiffFetchJob, DiffFetchTarget, FetchPurpose};
@@ -293,11 +299,14 @@ fn diff_fetch_job_asks_for_the_archive_password() {
 
     let result = job.execute(&ctx);
 
-    assert!(result.is_ok(), "鍵が通れば取得できるはず: {result:?}");
+    assert!(
+        result.is_ok(),
+        "should be fetched once the key passes: {result:?}"
+    );
     assert_eq!(
         *src_fs.seen_source.lock().unwrap(),
         vec![true],
-        "取得は鍵の調達先を渡して読むこと"
+        "the fetch must read with the key source passed"
     );
     assert_eq!(ui.calls.load(Ordering::Relaxed), 1);
     assert_eq!(std::fs::read(&dest).unwrap(), b"secret");

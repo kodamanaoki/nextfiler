@@ -1,8 +1,9 @@
-//! 運ばれなかった項目が完了通知まで届くこと（#1904）。
+//! Items that were not carried reach the completion notification (#1904).
 //!
-//! Issue が守りたいのは「無人モードは確認で止まらない代わりに、後からまとめて確認できる」。
-//! そこが成立しているかは**ジョブの中の変数**では測れない——通知に載って初めて UI が
-//! 一覧を出せるので、`JobContext` の出力枠と `notify_complete` の両方で見る。
+//! What the Issue wants to protect is "unattended mode does not stop for confirmation, in exchange
+//! the items can be reviewed together afterwards". Whether that holds cannot be measured by a
+//! **variable inside the job** — the UI can show the listing only once it is carried in the
+//! notification, so both the `JobContext` output container and `notify_complete` are checked.
 
 use super::super::{
     CopyJob, FileJob, JobContext, JobManager, MoveJob, TransferBehavior, TransferSource,
@@ -29,7 +30,7 @@ fn srcs(items: Vec<(PathBuf, String, Arc<dyn FileSystem>)>) -> Vec<TransferSourc
         .collect()
 }
 
-/// ジョブを 1 本走らせ、`(成功したか, 一覧)` を返す。
+/// Runs one job and returns `(whether it succeeded, the listing)`.
 fn run(job: Box<dyn FileJob>, choice: OverwriteChoice) -> (bool, Vec<(PathBuf, UnfinishedKind)>) {
     let progress = |_: ProgressInfo| {};
     let cancel = AtomicBool::new(false);
@@ -48,7 +49,7 @@ fn run(job: Box<dyn FileJob>, choice: OverwriteChoice) -> (bool, Vec<(PathBuf, U
         .transfer_report
         .borrow()
         .clone()
-        .expect("転送ジョブは一覧の枠を必ず書き出すこと（空でも `Some`）");
+        .expect("the transfer job always writes the listing container (`Some` even if empty)");
     let items = report
         .unfinished
         .into_iter()
@@ -57,7 +58,8 @@ fn run(job: Box<dyn FileJob>, choice: OverwriteChoice) -> (bool, Vec<(PathBuf, U
     (res.is_ok(), items)
 }
 
-/// 出所に 2 件、宛先には片方だけが既にある状態を組む（＝そこだけ衝突する）。
+/// Sets up a state with 2 items at the source and only one of them already at the destination (=
+/// only that one conflicts).
 fn conflicting_pair() -> (Arc<dyn FileSystem>, Arc<dyn FileSystem>, PathBuf, PathBuf) {
     let dest_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec!["C:\\dest\\dup.txt"]));
 
@@ -92,23 +94,23 @@ fn copy_job(
     }
 }
 
-/// **スキップした項目が一覧に載る。** ここが空だと「まとめて確認できる」という約束を、
-/// いちばん起きやすい場面（衝突してスキップ）で裏切る。
+/// **Skipped items appear in the listing.** If this is empty, the promise that "they can be reviewed
+/// together" is broken in the most likely scenario (skipping on a conflict).
 #[test]
 fn a_skipped_item_reaches_the_report() {
     let (src_fs, dest_fs, dup, fresh) = conflicting_pair();
     let job = copy_job(&src_fs, dest_fs, dup.clone(), fresh);
     let (ok, items) = run(Box::new(job), OverwriteChoice::Skip);
-    assert!(ok, "スキップは失敗ではない");
+    assert!(ok, "a skip is not a failure");
     assert_eq!(
         items,
         vec![(dup, UnfinishedKind::Skipped)],
-        "スキップした項目だけが載ること"
+        "only the skipped items must appear"
     );
 }
 
-/// **運べた項目は載らない。** 全部載せると一覧が転送のログになり、「運ばれなかったもの」
-/// という一覧の意味が消える。
+/// **Items that were carried do not appear.** If everything were listed, the listing would become a
+/// transfer log and the meaning of the listing as "what was not carried" would vanish.
 #[test]
 fn a_transferred_item_is_absent_from_the_report() {
     let (src_fs, dest_fs, dup, fresh) = conflicting_pair();
@@ -116,24 +118,29 @@ fn a_transferred_item_is_absent_from_the_report() {
     let (_, items) = run(Box::new(job), OverwriteChoice::Skip);
     assert!(
         !items.iter().any(|(src, _)| src == &fresh),
-        "運べた項目が一覧に混ざっている: {items:?}"
+        "carried items are mixed into the listing: {items:?}"
     );
 }
 
-/// **上書きした転送でも一覧の枠は出る。** Undo の記録（`transfer_undo`）は上書きが 1 件でも
-/// あれば非可逆として落ちるので、そちらに相乗りさせていると一覧まで道連れになる。
-/// 枠の有無は `run` の `expect` が測っている。
+/// **The listing container is produced even for a transfer that overwrote.** The Undo record
+/// (`transfer_undo`) is dropped as irreversible if there is even one overwrite, so if the listing
+/// piggybacked on it, the listing would be dragged down too. The presence of the container is
+/// measured by the `expect` in `run`.
 #[test]
 fn overwriting_does_not_suppress_the_report() {
     let (src_fs, dest_fs, dup, fresh) = conflicting_pair();
     let job = copy_job(&src_fs, dest_fs, dup, fresh);
     let (ok, items) = run(Box::new(job), OverwriteChoice::Overwrite);
     assert!(ok);
-    assert!(items.is_empty(), "全部運べたなら一覧は空: {items:?}");
+    assert!(
+        items.is_empty(),
+        "if everything was carried the listing is empty: {items:?}"
+    );
 }
 
-/// move でも同じように載る。**コピーだけに配線して移動を忘れる**のがこの手の追加でいちばん
-/// 起きる漏れで、移動は「出所が残ったのか消えたのか」が絡むぶん一覧の必要性が高い。
+/// It appears the same way for a move. **Wiring only the copy and forgetting the move** is the most
+/// common omission in additions of this kind, and since a move involves "did the source remain or
+/// was it deleted", the listing is all the more necessary.
 #[test]
 fn a_move_reports_its_skipped_items_too() {
     let (src_fs, dest_fs, dup, fresh) = conflicting_pair();
@@ -156,12 +163,13 @@ fn a_move_reports_its_skipped_items_too() {
     assert_eq!(items, vec![(dup, UnfinishedKind::Skipped)]);
 }
 
-/// 完了通知まで運ぶ。**`JobContext` に書けていることは、届いていることの証明にならない**
-/// ——`run_job` が取り出して通知へ載せるところまで見る（在ること≠届くこと）。
+/// It is carried all the way to the completion notification. **Being written to `JobContext` is no
+/// proof that it arrived** — this checks as far as `run_job` taking it out and carrying it in the
+/// notification (being there ≠ arriving).
 ///
-/// 方針は無人モードで与える（確認ダイアログを出さずに答えが決まる）。**この Issue が
-/// 支えている経路そのもの**で、確認で止まらない代わりに外した項目が後から確認できなければ
-/// ならない。
+/// The policy is given by unattended mode (the answer is decided without showing a confirmation
+/// dialog). This is **the very route this Issue supports**: in exchange for not stopping for
+/// confirmation, the items that were left out must be reviewable afterwards.
 fn reports_for(
     policy: UnattendedPolicy,
 ) -> Vec<Option<crate::application::job_manager::TransferReport>> {
@@ -186,15 +194,15 @@ fn reports_for(
     reports.clone()
 }
 
-/// **報せることがある転送は通知に載る。** ここが届かないと、ジョブが集めた一覧は
-/// どこにも出ないまま捨てられる。
+/// **A transfer that has something to report is carried in the notification.** If this does not
+/// arrive, the listing the job collected is discarded without appearing anywhere.
 #[test]
 fn a_non_empty_report_reaches_the_notifier() {
     let reports = reports_for(UnattendedPolicy::Skip);
     assert_eq!(reports.len(), 1);
     let report = reports[0]
         .as_ref()
-        .expect("スキップがあった転送は通知に一覧を載せること");
+        .expect("a transfer that had skips must carry the listing in the notification");
     assert_eq!(
         report
             .unfinished
@@ -205,22 +213,24 @@ fn a_non_empty_report_reaches_the_notifier() {
     );
 }
 
-/// **空の一覧は完了通知に載らない。** 受け取り側が「`Some` なら一覧を出す」と書けるように、
-/// 報せることが無い転送は `None` で届く——ここが `Some(空)` だと、**衝突が 1 件も無い
-/// ふつうのコピーのたびに空のダイアログが出る**。
+/// **An empty listing is not carried in the completion notification.** So that the receiver can
+/// simply write "show the listing if `Some`", a transfer with nothing to report arrives as `None` —
+/// if this were `Some(empty)`, **an empty dialog would appear on every ordinary copy that has not a
+/// single conflict**.
 #[test]
 fn an_empty_report_is_not_delivered_to_the_notifier() {
     let reports = reports_for(UnattendedPolicy::Overwrite);
     assert_eq!(reports.len(), 1);
     assert!(
         reports[0].is_none(),
-        "運ばれなかった項目が無い転送は通知に一覧を載せないこと"
+        "a transfer with no uncarried items must not carry a listing in the notification"
     );
 }
 
-/// コピー後の検証（#1387）を通すジョブ。出所 `C:\src\a.txt`（"abcd"）を `C:\dest` へ運ぶ。
-/// `on_disk` は宛先を読み直したときに返る中身（モックの書き込みは読み口へ反映されないので、
-/// 「記憶装置に届いたバイト列」をここで決める）。
+/// A job that goes through post-copy verification (#1387). Carries the source `C:\src\a.txt`
+/// ("abcd") to `C:\dest`. `on_disk` is the contents returned when the destination is read back (the
+/// mock's writes are not reflected in the read side, so "the bytes that reached storage" are decided
+/// here).
 fn verify_job(verify: bool, on_disk: &[u8]) -> (CopyJob, Arc<MockFileSystem>) {
     let src_inner = MockFileSystem::new(vec![]);
     src_inner.set_read_data(PathBuf::from("C:\\src\\a.txt"), b"abcd".to_vec());
@@ -246,8 +256,9 @@ fn verify_job(verify: bool, on_disk: &[u8]) -> (CopyJob, Arc<MockFileSystem>) {
     (job, dest)
 }
 
-/// 検証つきのコピーで宛先の中身が違えば、その項目が「不一致」で一覧に載る（#1387）。
-/// ジョブ自体は成功——運べてはいる。結末は一覧が語る。
+/// In a copy with verification, if the destination's contents differ, that item appears in the
+/// listing as a "mismatch" (#1387). The job itself succeeds — the item was carried. The outcome is
+/// told by the listing.
 #[test]
 fn copy_job_with_verify_reports_a_mismatch() {
     let (job, _) = verify_job(true, b"abce");
@@ -262,7 +273,7 @@ fn copy_job_with_verify_reports_a_mismatch() {
     );
 }
 
-/// 一致すれば一覧は空。
+/// If it matches, the listing is empty.
 #[test]
 fn copy_job_with_verify_and_matching_bytes_reports_nothing() {
     let (job, _) = verify_job(true, b"abcd");
@@ -271,7 +282,8 @@ fn copy_job_with_verify_and_matching_bytes_reports_nothing() {
     assert!(items.is_empty(), "{items:?}");
 }
 
-/// 既定（検証しない）では宛先を読み直さない。中身が違っても一覧に出ない。
+/// By default (no verification), the destination is not read back. Even if the contents differ, it
+/// does not appear in the listing.
 #[test]
 fn copy_job_without_verify_reads_nothing_back() {
     let (job, dest) = verify_job(false, b"abce");
@@ -283,6 +295,6 @@ fn copy_job_without_verify_reads_nothing_back() {
             .get_calls()
             .iter()
             .any(|c| matches!(c, crate::tests::mocks::CallLog::OpenRead(_))),
-        "検証しないのに宛先を読んだ"
+        "the destination was read although verification is off"
     );
 }

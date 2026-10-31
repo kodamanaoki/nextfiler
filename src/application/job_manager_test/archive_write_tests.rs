@@ -1,7 +1,9 @@
-//! 書庫（ZIP）への転送（#1477）——`cross_fs_copy_items` / `MoveJob` と実 `ArchiveFileSystem` をつなぐ。
+//! Transfers into an archive (ZIP) (#1477) — connects `cross_fs_copy_items` / `MoveJob` to the real
+//! `ArchiveFileSystem`.
 //!
-//! 書庫は 1 回の書き換えでしか変えられない。転送ジョブが書き込みバッチで挟むことで、何件運んでも
-//! 書き換えが 1 回に収まること、失敗したら書庫が変わらないことを守る。
+//! An archive can only be changed by a single rewrite. By bracketing the transfer job with a write
+//! batch, these tests guarantee that the rewrite happens once no matter how many items are carried,
+//! and that the archive is left unchanged if the transfer fails.
 
 use super::super::{FileJob, JobContext, MoveJob, TransferSource, cross_fs_copy_items};
 use crate::domain::archive_provider::ArchiveProvider;
@@ -97,7 +99,7 @@ fn copy_into_zip_rewrites_the_archive_once() {
     let zip = dir.path().join("dest.zip");
     make_zip(&zip, &[("keep.txt", b"keep")]);
 
-    // 出所の更新日時（DOS の 2 秒精度に収まる偶数秒）。
+    // The source's modification time (an even number of seconds, which fits DOS's 2-second precision).
     let stamp = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
     let src = dir.path().join("src");
     for (name, body) in [("a.txt", "AAA"), ("b.txt", "BBB"), ("c.txt", "CCC")] {
@@ -118,7 +120,11 @@ fn copy_into_zip_rewrites_the_archive_once() {
     );
     assert!(result.is_ok(), "{result:?}");
     assert_eq!(outcomes.len(), 4);
-    assert_eq!(replace_count(&zip), 1, "項目ごとに書き直していたら落ちる");
+    assert_eq!(
+        replace_count(&zip),
+        1,
+        "fails if the archive is rewritten per item"
+    );
 
     let all = read_all(&zip);
     for (name, body) in [
@@ -131,12 +137,13 @@ fn copy_into_zip_rewrites_the_archive_once() {
     ] {
         assert!(
             all.contains(&(name.to_string(), body.as_bytes().to_vec())),
-            "{name} が無い: {:?}",
+            "{name} is missing: {:?}",
             all.iter().map(|(n, _)| n).collect::<Vec<_>>()
         );
     }
 
-    // 更新日時は出所と一致する（DOS 日時は 2 秒精度・現地壁時計）。
+    // The modification time matches the source (DOS date-time has 2-second precision and is local
+    // wall-clock time).
     let entries = ZipArchiveProvider::with_code_page(932)
         .list_entries(&zip, None)
         .unwrap();
@@ -151,7 +158,10 @@ fn copy_into_zip_rewrites_the_archive_once() {
             .duration_since(stamp)
             .unwrap_or_else(|e| e.duration())
             .as_secs();
-        assert!(diff <= 2, "{name}: 出所と {diff} 秒ずれている");
+        assert!(
+            diff <= 2,
+            "{name}: differs from the source by {diff} seconds"
+        );
     }
 }
 
@@ -190,7 +200,7 @@ fn an_encrypted_zip_refuses_the_batch_before_writing() {
     write_local(&src.join("a.txt"), b"AAA", None);
 
     let dest = archive_fs(&zip);
-    // begin 自体が断る。
+    // `begin` itself refuses.
     let w = dest.as_writable().unwrap();
     match w.begin_write_batch() {
         Err(AppError::ArchiveError(detail)) => {
@@ -199,7 +209,7 @@ fn an_encrypted_zip_refuses_the_batch_before_writing() {
                 ErrorDetail::key("error-detail-archive-write-encrypted")
             );
         }
-        other => panic!("暗号化書庫を断る Err を期待: {other:?}"),
+        other => panic!("expected an Err refusing the encrypted archive: {other:?}"),
     }
 
     let (outcomes, unfinished, result) = copy_into_archive(vec![src.join("a.txt")], &dest);
@@ -267,11 +277,12 @@ fn move_from_zip_to_local_deletes_the_entries_from_the_archive() {
     assert_eq!(
         read_all(&zip),
         vec![("c.txt".to_string(), b"CCC".to_vec())],
-        "移動した分が書庫から消えていない"
+        "the moved items have not disappeared from the archive"
     );
 }
 
-/// `MoveJob` を 1 回走らせて結果を返す（出所 FS・宛先 FS・宛先ディレクトリを指定する）。
+/// Runs `MoveJob` once and returns the result (specifies the source FS, destination FS and
+/// destination directory).
 fn run_move(
     items: Vec<(PathBuf, Arc<dyn FileSystem>)>,
     dest: PathBuf,
@@ -317,8 +328,9 @@ fn run_move(
     job.execute(&ctx)
 }
 
-/// 書庫自身（またはそれを含むフォルダー）をその書庫の中へ移すと、書庫を commit した後に物理
-/// 書庫が消える。何も書かずに断り、書庫が無傷で残ること。
+/// Moving the archive itself (or a folder containing it) into that archive makes the physical
+/// archive disappear after the archive is committed. It must refuse without writing anything, and
+/// the archive must remain intact.
 #[test]
 fn move_of_the_archive_itself_into_it_is_refused_and_the_archive_survives() {
     let dir = tempfile::tempdir().unwrap();
@@ -341,14 +353,19 @@ fn move_of_the_archive_itself_into_it_is_refused_and_the_archive_survives() {
             "{}: {result:?}",
             src.display()
         );
-        assert!(zip.exists(), "{}: 物理書庫が消えた", src.display());
+        assert!(
+            zip.exists(),
+            "{}: the physical archive disappeared",
+            src.display()
+        );
         assert_eq!(std::fs::read(&zip).unwrap(), before);
     }
     assert_eq!(replace_count(&zip), 0);
 }
 
-/// 同じ zip を 2 つのインスタンスで開き（両ペイン）、ルートの `a.txt` を同じルートへ移す。
-/// 自分自身を書いた後に出所として消すと唯一のエントリが消える。断って中身ごと残ること。
+/// Opens the same zip in two instances (both panes) and moves the root `a.txt` to the same root.
+/// Deleting it as the source after writing itself would delete the only entry. It must refuse and
+/// the contents must remain.
 #[test]
 fn self_move_across_two_instances_of_the_same_archive_keeps_the_entry() {
     let dir = tempfile::tempdir().unwrap();

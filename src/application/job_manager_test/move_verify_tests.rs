@@ -1,7 +1,9 @@
-//! FS をまたぐ移動の検証（#2621）——出所を消す前に照合し、一致した項目だけ出所を消す。
+//! Verification of moves across FSes (#2621) — match before deleting the source, and delete the
+//! source only for items that matched.
 //!
-//! 守りたいのは「宛先が壊れたまま出所を消さない」こと。観測は出所 FS への削除呼び出し
-//! （[`CallLog::DeleteItems`]）と、ジョブが書き出した一覧・Undo の材料で行う。
+//! What must be protected is "do not delete the source while the destination is corrupt". It is
+//! observed through the delete calls to the source FS ([`CallLog::DeleteItems`]) and the listing and
+//! Undo material that the job wrote out.
 
 use super::super::{FileJob, JobContext, MoveJob, TransferSource};
 use crate::domain::file_system::{
@@ -24,7 +26,8 @@ fn file_item(path: &str, name: &str) -> FileItem {
     )
 }
 
-/// 出所: フォルダー `C:\src\dir\{a,b}.txt` と単独の `C:\src\solo.txt`（どれも中身 "data"）。
+/// Source: the folder `C:\src\dir\{a,b}.txt` and a standalone `C:\src\solo.txt` (all with contents
+/// "data").
 fn source() -> Arc<MockFileSystem> {
     let src = Arc::new(MockFileSystem::new(vec![
         "C:\\src\\dir",
@@ -50,8 +53,9 @@ fn source() -> Arc<MockFileSystem> {
     src
 }
 
-/// 宛先。`corrupt` に挙げた着地だけ、読み直すと違う中身（"datx"）を返す
-/// （モックの書き込みは読み口へ反映されないので、記憶装置に届いたバイト列をここで決める）。
+/// Destination. Only the landings listed in `corrupt` return different contents ("datx") when read
+/// back (the mock's writes are not reflected in the read side, so the bytes that reached storage
+/// are decided here).
 fn dest(corrupt: &[&str]) -> Arc<MockFileSystem> {
     let dest = Arc::new(MockFileSystem::new(vec!["C:\\dest"]));
     for p in [
@@ -104,7 +108,8 @@ struct Ran {
     move_source_retained: bool,
 }
 
-/// ジョブを 1 本走らせる。`cancel_on_verify` が真なら、照合の進捗が来た時点でキャンセルする。
+/// Runs one job. If `cancel_on_verify` is true, it cancels at the moment the matching progress
+/// arrives.
 fn run(job: &MoveJob, cancel_on_verify: bool) -> Ran {
     let cancel = AtomicBool::new(false);
     let progress = |info: ProgressInfo| {
@@ -129,7 +134,7 @@ fn run(job: &MoveJob, cancel_on_verify: bool) -> Ran {
         .transfer_report
         .borrow()
         .clone()
-        .expect("転送ジョブは一覧の枠を必ず書き出すこと")
+        .expect("the transfer job must always write out the listing container")
         .unfinished;
     let move_source_retained = ctx
         .transfer_undo
@@ -144,7 +149,8 @@ fn run(job: &MoveJob, cancel_on_verify: bool) -> Ran {
     }
 }
 
-/// 出所 FS へ削除を頼んだトップレベル（呼び出しをまたいで連結）。
+/// The top-level items for which deletion was requested from the source FS (concatenated across
+/// calls).
 fn deleted(src: &MockFileSystem) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = src
         .get_calls()
@@ -159,17 +165,19 @@ fn deleted(src: &MockFileSystem) -> Vec<PathBuf> {
     out
 }
 
-/// 宛先を読み直したか（照合が走ったか）。
+/// Whether the destination was read back (whether matching ran).
 fn read_back(dest: &MockFileSystem) -> bool {
     dest.get_calls()
         .iter()
         .any(|c| matches!(c, CallLog::OpenRead(_)))
 }
 
-/// 単独ファイルの宛先が壊れていたら、その出所は消さない。一致したフォルダーは消す。
+/// If a standalone file's destination is corrupt, its source is not deleted. A folder that matched
+/// is deleted.
 ///
-/// 照合の結果で削除を絞らない変異（今までどおり運べた全部を消す）で落ちる。一覧には
-/// 「不一致」の行が載り、出所が残ったことを Undo の材料にも印す（可逆 Move として記録しない）。
+/// Fails under a mutation that does not narrow deletion by the matching result (deleting everything
+/// that could be carried, as before). The listing carries a "mismatch" row, and the fact that the
+/// source remained is also marked in the Undo material (it is not recorded as a reversible Move).
 #[test]
 fn move_verify_mismatch_keeps_the_source() {
     let src = source();
@@ -192,11 +200,12 @@ fn move_verify_mismatch_keeps_the_source() {
     );
     assert!(
         ran.move_source_retained,
-        "出所を残したのに可逆 Move として記録しうる"
+        "the source was kept, yet it could be recorded as a reversible Move"
     );
 }
 
-/// すべて一致すれば、今までの移動と同じく全部の出所を消し、一覧は空。
+/// If everything matches, all the sources are deleted just as in a move so far, and the listing is
+/// empty.
 #[test]
 fn move_verify_match_deletes_the_source() {
     let src = source();
@@ -204,7 +213,10 @@ fn move_verify_match_deletes_the_source() {
     let ran = run(&move_job(&src, &dest, true), false);
 
     assert!(ran.ok);
-    assert!(read_back(&dest), "検証 ON なのに照合していない");
+    assert!(
+        read_back(&dest),
+        "verification is ON but no matching was done"
+    );
     assert_eq!(
         deleted(&src),
         vec![
@@ -216,10 +228,12 @@ fn move_verify_match_deletes_the_source() {
     assert!(!ran.move_source_retained);
 }
 
-/// フォルダーの子が 1 件でも不一致なら、一致した兄弟ごとフォルダーの出所を残す。
+/// If even one child of a folder mismatches, the folder's source is kept along with its matching
+/// siblings.
 ///
-/// 削除はトップレベル単位なので、問題の行をファイル単位でしか見ない変異（子の不一致を
-/// トップレベルへ結ばない）で、壊れた子を含むフォルダーが消える。
+/// Deletion is per top-level item, so under a mutation that looks at problem rows only per file
+/// (not tying a child's mismatch to its top-level item), the folder containing the corrupt child is
+/// deleted.
 #[test]
 fn move_verify_keeps_the_whole_folder_when_one_child_mismatches() {
     let src = source();
@@ -234,9 +248,11 @@ fn move_verify_keeps_the_whole_folder_when_one_child_mismatches() {
     assert!(ran.move_source_retained);
 }
 
-/// 照合の途中でキャンセルしたら、照合を終えていない項目の出所は 1 件も消さない。
+/// If cancelled midway through matching, not a single source of an item whose matching has not
+/// finished is deleted.
 ///
-/// キャンセルを「問題なし」と読む変異（`verified` を見ない）で、照合していない出所が消える。
+/// Under a mutation that reads cancellation as "no problem" (not looking at `verified`), sources
+/// that were not matched get deleted.
 #[test]
 fn move_verify_cancelled_keeps_unverified_sources() {
     let src = source();
@@ -248,7 +264,8 @@ fn move_verify_cancelled_keeps_unverified_sources() {
     assert!(ran.move_source_retained);
 }
 
-/// 検証 OFF の移動は今までどおり: 宛先を読み直さず、壊れていても全部の出所を消す。
+/// A move with verification OFF is as before: it does not read the destination back and deletes all
+/// the sources even if corrupt.
 #[test]
 fn move_without_verify_is_unchanged() {
     let src = source();
@@ -256,7 +273,10 @@ fn move_without_verify_is_unchanged() {
     let ran = run(&move_job(&src, &dest, false), false);
 
     assert!(ran.ok);
-    assert!(!read_back(&dest), "検証しないのに宛先を読んだ");
+    assert!(
+        !read_back(&dest),
+        "the destination was read although verification is off"
+    );
     assert_eq!(
         deleted(&src),
         vec![
@@ -278,10 +298,11 @@ fn issue(src: &str, top: &str) -> UnfinishedItem {
     }
 }
 
-/// 問題の行は `top_src` でトップレベルへ結ぶ（パスの包含では結ばない）。
+/// A problem row is tied to its top-level item by `top_src` (not by path containment).
 ///
-/// フラット id 系では子 `gdrive://CHILD` が親 `gdrive://PARENT` の下に見えないので、
-/// `src` の包含で探す変異はフォルダーを消す側へ倒れる。
+/// On flat-id kinds the child `gdrive://CHILD` does not appear under the parent
+/// `gdrive://PARENT`, so a mutation that searches by containment of `src` leans toward deleting the
+/// folder.
 #[test]
 fn sources_cleared_by_verify_ties_rows_by_top_src() {
     let copied = vec![
@@ -297,7 +318,7 @@ fn sources_cleared_by_verify_ties_rows_by_top_src() {
     assert_eq!(keep, vec![PathBuf::from("gdrive://PARENT")]);
 }
 
-/// 照合を終えていなければ全部残す。
+/// If matching has not finished, everything is kept.
 #[test]
 fn sources_cleared_by_verify_keeps_everything_when_unverified() {
     let copied = vec![PathBuf::from("C:\\a"), PathBuf::from("C:\\b")];
@@ -307,10 +328,12 @@ fn sources_cleared_by_verify_keeps_everything_when_unverified() {
     assert_eq!(keep, copied);
 }
 
-/// ネイティブ転送の腕（出所と宛先が同じインスタンス）。`C:\src\{a,b}.txt` を `C:\dest` へ。
-/// `rewrites` はボリュームをまたぐか、`corrupt` は読み直すと違う中身を返す着地。
+/// The native transfer arm (source and destination are the same instance). `C:\src\{a,b}.txt` to
+/// `C:\dest`. `rewrites` is whether it crosses volumes, and `corrupt` is the landings that return
+/// different contents when read back.
 fn native_fs(rewrites: bool, reports_pairs: bool, corrupt: &[&str]) -> Arc<MockFileSystem> {
-    // 着地を返す（ローカル FS のシェル転送の捕捉相当）。返さないと「着いた」項目が 0 件になる。
+    // Returns the landings (equivalent to capturing a shell transfer on the local FS). Without it,
+    // the number of items that "arrived" would be 0.
     let fs = Arc::new(
         MockFileSystem::new(vec!["C:\\src\\a.txt", "C:\\src\\b.txt", "C:\\dest"])
             .capture_transfer_dests(),
@@ -358,7 +381,7 @@ fn native_move_job(fs: &Arc<MockFileSystem>, verify: bool) -> MoveJob {
     }
 }
 
-/// `(コピーを頼んだか, 移動を頼んだか)`。
+/// `(whether a copy was requested, whether a move was requested)`.
 fn native_calls(fs: &MockFileSystem) -> (bool, bool) {
     let calls = fs.get_calls();
     (
@@ -367,17 +390,22 @@ fn native_calls(fs: &MockFileSystem) -> (bool, bool) {
     )
 }
 
-/// ボリュームをまたぐネイティブ移動を検証つきで行うと、シェルの移動へ渡さずに
-/// 「コピー → 照合 → 一致した出所だけ削除」に割る。
+/// When a native move across volumes is done with verification, it is not passed to the shell's
+/// move but split into "copy → match → delete only the sources that matched".
 ///
-/// 割らない変異（`move_items` へ渡す）では照合の前に出所が消え、不一致の `b.txt` も消える。
+/// Under a mutation that does not split (passes to `move_items`), the source is deleted before
+/// matching and the mismatched `b.txt` is deleted too.
 #[test]
 fn rewriting_native_move_routes_through_copy_verify_delete() {
     let fs = native_fs(true, true, &["C:\\dest\\b.txt"]);
     let ran = run(&native_move_job(&fs, true), false);
 
     assert!(ran.ok);
-    assert_eq!(native_calls(&fs), (true, false), "コピーに割っていない");
+    assert_eq!(
+        native_calls(&fs),
+        (true, false),
+        "was not split into a copy"
+    );
     assert_eq!(deleted(&fs), vec![PathBuf::from("C:\\src\\a.txt")]);
     let rows: Vec<(PathBuf, UnfinishedKind)> = ran
         .unfinished
@@ -394,8 +422,8 @@ fn rewriting_native_move_routes_through_copy_verify_delete() {
     assert!(ran.move_source_retained);
 }
 
-/// 同じボリュームの中の移動は中身を書き直さないので、検証つきでもシェルの移動のまま
-/// （照合しない）。
+/// A move within the same volume does not rewrite the contents, so even with verification it stays
+/// the shell's move (no matching).
 #[test]
 fn native_move_within_a_volume_is_not_verified() {
     let fs = native_fs(false, true, &["C:\\dest\\b.txt"]);
@@ -403,10 +431,13 @@ fn native_move_within_a_volume_is_not_verified() {
 
     assert!(ran.ok);
     assert_eq!(native_calls(&fs), (false, true));
-    assert!(!read_back(&fs), "付け替えなのに照合した");
+    assert!(
+        !read_back(&fs),
+        "matched although it is only a re-attachment"
+    );
 }
 
-/// 検証 OFF なら、ボリュームをまたいでも今までどおりシェルの移動へ渡す。
+/// With verification OFF, even across volumes it is passed to the shell's move as before.
 #[test]
 fn rewriting_native_move_without_verify_is_unchanged() {
     let fs = native_fs(true, true, &[]);
@@ -414,12 +445,16 @@ fn rewriting_native_move_without_verify_is_unchanged() {
 
     assert!(ran.ok);
     assert_eq!(native_calls(&fs), (false, true));
-    assert!(deleted(&fs).is_empty(), "シェルの移動に任せず自分で消した");
+    assert!(
+        deleted(&fs).is_empty(),
+        "deleted by itself instead of leaving it to the shell's move"
+    );
 }
 
-/// 対を控えられなかったら照合できない——全部を「未検証」として出所を残す（安全側）。
+/// If the pairs could not be noted, matching is impossible — everything is treated as "unverified"
+/// and the sources are kept (the safe side).
 ///
-/// `None` を「問題なし」と読む変異で、照合していない出所が消える。
+/// Under a mutation that reads `None` as "no problem", sources that were not matched get deleted.
 #[test]
 fn rewriting_native_move_without_pairs_keeps_every_source() {
     let fs = native_fs(true, false, &[]);
@@ -436,11 +471,12 @@ fn rewriting_native_move_without_pairs_keeps_every_source() {
     assert!(ran.move_source_retained);
 }
 
-/// シェルのコピーが項目別に「運ばれなかった」と返した頂点（フォルダーの子のスキップ等）は、
-/// 照合が通っても出所を消さない。
+/// A vertex that the shell's copy reported per item as "not carried" (a skipped child of a folder
+/// and the like) does not have its source deleted even if matching passes.
 ///
-/// 運ばれなかった行で絞らない変異で、子をスキップしたフォルダーの出所が消える（スキップした
-/// 子は宛先に無いので、出所と一緒に失われる）。
+/// Under a mutation that does not narrow by the not-carried rows, the source of a folder with a
+/// skipped child gets deleted (the skipped child is not in the destination, so it is lost together
+/// with the source).
 #[test]
 fn rewriting_native_move_keeps_a_top_with_an_untransferred_child() {
     let fs = native_fs(true, true, &[]);
@@ -459,10 +495,12 @@ fn rewriting_native_move_keeps_a_top_with_an_untransferred_child() {
     assert!(ran.move_source_retained);
 }
 
-/// 着地にも運ばれなかった行にも現れない頂点（無人モードが宛先の同名フォルダーへ降りた）は、
-/// 出所を残したことを印し、一覧に出す（PR#2621 セルフレビュー）。
+/// A vertex that appears in neither the landings nor the not-carried rows (unattended mode
+/// descended into a same-named folder at the destination) is marked as having kept its source and
+/// shown in the listing (PR#2621 self-review).
 ///
-/// 着いた頂点だけを見る変異では、出所が丸ごと残ったのにジョブは「成功・一覧なし」で終わる。
+/// Under a mutation that looks only at the vertices that arrived, the source remains entirely yet
+/// the job ends as "success, no listing".
 #[test]
 fn rewriting_native_move_reports_a_descended_top() {
     let fs = native_fs(true, true, &[]);
@@ -493,7 +531,7 @@ fn rewriting_native_move_reports_a_descended_top() {
     assert!(ran.move_source_retained);
 }
 
-/// シェルのコピーが失敗したら 1 件も消さず、ジョブは失敗で返る。
+/// If the shell's copy fails, not a single item is deleted and the job returns with a failure.
 #[test]
 fn rewriting_native_move_copy_failure_deletes_nothing() {
     let fs = native_fs(true, true, &[]);
@@ -504,11 +542,11 @@ fn rewriting_native_move_copy_failure_deletes_nothing() {
     assert!(deleted(&fs).is_empty(), "{:?}", deleted(&fs));
 }
 
-/// ストリーミングの移動は**グループごとに**照合してから消す。後ろのグループの転送が失敗しても、
-/// 先のグループの照合済みの出所は消えている。
+/// A streaming move matches **per group** and then deletes. Even if the transfer of a later group
+/// fails, the matched sources of the earlier group have already been deleted.
 ///
-/// 照合と削除をループの外（全グループの後）へ出す変異では、グループ 2 の失敗の `?` で
-/// グループ 1 の出所を消す時機が無くなる。
+/// Under a mutation that moves matching and deletion outside the loop (after all groups), the `?`
+/// on group 2's failure leaves no chance to delete group 1's sources.
 #[test]
 fn streaming_move_verifies_and_deletes_per_group() {
     let src1 = Arc::new(MockFileSystem::new(vec!["C:\\s1\\a.txt"]));
@@ -550,8 +588,8 @@ fn streaming_move_verifies_and_deletes_per_group() {
     };
     let ran = run(&job, false);
 
-    assert!(!ran.ok, "グループ 2 の失敗が伝わっていない");
-    assert!(read_back(&dest), "グループ 1 を照合していない");
+    assert!(!ran.ok, "group 2's failure was not propagated");
+    assert!(read_back(&dest), "group 1 was not matched");
     assert_eq!(deleted(&src1), vec![PathBuf::from("C:\\s1\\a.txt")]);
     assert!(deleted(&src2).is_empty(), "{:?}", deleted(&src2));
 }

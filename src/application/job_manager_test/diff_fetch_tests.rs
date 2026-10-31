@@ -1,7 +1,7 @@
-//! 差分ツール用の取得ジョブ（#1382）。
+//! Fetch job for the diff tool (#1382).
 //!
-//! 出所 FS は実ファイル（`LocalFileSystem` + tempdir）で代用する。ジョブが見るのは
-//! `open_read` だけなので、リモートかどうかは振る舞いに影響しない。
+//! The source FS is substituted with real files (`LocalFileSystem` + tempdir). The job looks only
+//! at `open_read`, so whether it is remote does not affect the behavior.
 
 use super::super::*;
 use crate::domain::file_system::ProgressInfo;
@@ -21,7 +21,8 @@ fn target(src: PathBuf, dest: PathBuf, size: u64) -> DiffFetchTarget {
     }
 }
 
-/// ジョブを単体で実行する。`on_progress` は進捗が届くたびに呼ばれる（途中キャンセルに使う）。
+/// Runs the job on its own. `on_progress` is called each time progress arrives (used for
+/// cancelling midway).
 fn run(
     job: &DiffFetchJob,
     token: &AtomicBool,
@@ -55,7 +56,8 @@ fn write(dir: &Path, name: &str, data: &[u8]) -> PathBuf {
     path
 }
 
-/// 左右を別々のサブディレクトリへ書き、読み取り専用にする。同名でも潰し合わない。
+/// Writes left and right into separate subdirectories and makes them read-only. Same-named files do
+/// not clobber each other.
 #[test]
 fn diff_fetch_writes_both_sides_read_only() {
     let temp = tempfile::tempdir().unwrap();
@@ -84,17 +86,17 @@ fn diff_fetch_writes_both_sides_read_only() {
     for dest in [&left_dest, &right_dest] {
         assert!(
             std::fs::metadata(dest).unwrap().permissions().readonly(),
-            "{dest:?} は読み取り専用であること（編集が黙って捨てられないように）"
+            "{dest:?} must be read-only (so that edits are not silently discarded)"
         );
     }
-    let last = progress.last().expect("進捗が届くこと");
+    let last = progress.last().expect("progress must arrive");
     assert_eq!(last.total_bytes, 14);
     assert_eq!(last.processed_bytes, 14);
 
     crate::infrastructure::diff_temp::remove_session(&session).unwrap();
 }
 
-/// 読めない出所があればジョブは失敗し、書き出し先を残さない。
+/// If there is an unreadable source, the job fails and leaves no output destination behind.
 #[test]
 fn diff_fetch_unreadable_source_fails_without_leftover() {
     let temp = tempfile::tempdir().unwrap();
@@ -108,11 +110,11 @@ fn diff_fetch_unreadable_source_fails_without_leftover() {
     assert!(!dest.exists());
 }
 
-/// 途中でキャンセルされたら `OperationCancelled` で終わり、書きかけを消す。
+/// If cancelled midway, it ends with `OperationCancelled` and removes the partially written file.
 #[test]
 fn diff_fetch_cancel_midway_removes_partial_file() {
     let temp = tempfile::tempdir().unwrap();
-    // 読み書きの 1 回分（256 KiB）を超える大きさにして、途中で止められるようにする。
+    // Make it larger than one read/write unit (256 KiB) so that it can be stopped midway.
     let big = vec![7u8; 700 * 1024];
     let src = write(temp.path(), "big.bin", &big);
     let dest = temp.path().join("session").join("right").join("big.bin");
@@ -121,7 +123,7 @@ fn diff_fetch_cancel_midway_removes_partial_file() {
         purpose: FetchPurpose::Diff,
     };
     let token = AtomicBool::new(false);
-    // 最初のチャンクを書いた報告でキャンセルする。
+    // Cancel on the report of the first chunk being written.
     let (result, _) = run(&job, &token, &|info| {
         if info.processed_bytes > 0 {
             token.store(true, Ordering::Relaxed);
@@ -131,10 +133,11 @@ fn diff_fetch_cancel_midway_removes_partial_file() {
         matches!(result, Err(AppError::OperationCancelled)),
         "{result:?}"
     );
-    assert!(!dest.exists(), "書きかけのファイルが残っている");
+    assert!(!dest.exists(), "a partially written file remains");
 }
 
-/// 何も変えないので再列挙しない汎用経路（進捗ダイアログとキャンセルは使う）。
+/// A generic route that does not re-enumerate because it changes nothing (it does use the progress
+/// dialog and cancellation).
 #[test]
 fn diff_fetch_is_a_generic_no_refresh_concurrent_job() {
     let job = DiffFetchJob {
@@ -149,9 +152,10 @@ fn diff_fetch_is_a_generic_no_refresh_concurrent_job() {
     );
 }
 
-/// 編集用の取得（#1458）は、一時ファイルを読み取り専用にせず、書き出した内容の SHA-256 を
-/// `digest` へ返す。読み取り専用にする（差分用の後処理が漏れる）／digest を取らない実装だと落ちる。
-/// 複数チャンクにまたがる大きさにして、ハッシュ更新がチャンクごとに積み上がることも見る。
+/// The fetch for editing (#1458) does not make the temporary file read-only, and returns the SHA-256
+/// of the written contents to `digest`. Fails on an implementation that makes it read-only (the
+/// diff's post-processing leaks in) or that does not take a digest. The size spans multiple chunks
+/// so that the hash updates accumulating chunk by chunk are checked too.
 #[test]
 fn edit_fetch_is_writable_and_records_digest() {
     use sha2::{Digest as _, Sha256};
@@ -181,16 +185,21 @@ fn edit_fetch_is_writable_and_records_digest() {
     assert_eq!(std::fs::read(&dest).unwrap(), content);
     assert!(
         !std::fs::metadata(&dest).unwrap().permissions().readonly(),
-        "編集用は読み取り専用にしない"
+        "the fetch for editing must not be made read-only"
     );
     let expected: [u8; 32] = Sha256::digest(&content).into();
-    assert_eq!(digest.get(), Some(&expected), "内容の SHA-256 が返ること");
+    assert_eq!(
+        digest.get(),
+        Some(&expected),
+        "the SHA-256 of the contents must be returned"
+    );
 }
 
-/// 編集の書き戻し（#1458）は、**取得に使った項目のパスそのもの**へ写しの内容を書く。
-/// 宛先を「フォルダー＋名前」で組み直す実装（転送への回り道）だと、Google Drive の同名
-/// ファイルで別の実体へ書く（PR#2568 レビュー P1）——書いた先が項目のパスでなければ落ちる。
-/// 完了で一覧を読み直す（`Generic`）ことも見る。
+/// The write-back of an edit (#1458) writes the copy's contents to **the very path of the item used
+/// for the fetch**. An implementation that rebuilds the destination as "folder + name" (a detour
+/// through the transfer) would write to a different entity for same-named files on Google Drive
+/// (PR#2568 review P1) — fails if the place written to is not the item's path. It also checks that
+/// the listing is reloaded on completion (`Generic`).
 #[test]
 fn edit_write_back_writes_to_the_item_path_itself() {
     use crate::tests::mocks::MockFileSystem;
@@ -242,7 +251,7 @@ fn edit_write_back_writes_to_the_item_path_itself() {
     assert_eq!(
         writes,
         vec![CallLog::OpenWrite(item, Some(content.len() as u64))],
-        "項目のパスへ 1 回だけ書くべき"
+        "should write exactly once, to the item's path"
     );
     let last = seen.into_inner().unwrap().pop().unwrap();
     assert_eq!(
@@ -251,8 +260,9 @@ fn edit_write_back_writes_to_the_item_path_itself() {
     );
 }
 
-/// 開く用の取得（#2880）は、差分用と同じく読み取り専用にし、専用の op 種別で通知する。
-/// 読み取り専用にしない（Edit と同じ後処理）／op 種別を取り違える実装だと落ちる。
+/// The fetch for opening (#2880) is made read-only just like the one for diffing, and is notified
+/// with a dedicated op kind. Fails on an implementation that does not make it read-only (the same
+/// post-processing as Edit) or that mixes up the op kind.
 #[test]
 fn open_fetch_marks_the_copy_read_only_and_reports_its_own_op_type() {
     let temp = tempfile::tempdir().unwrap();
@@ -276,12 +286,13 @@ fn open_fetch_marks_the_copy_read_only_and_reports_its_own_op_type() {
     assert_eq!(std::fs::read(&dest).unwrap(), content);
     assert!(
         std::fs::metadata(&dest).unwrap().permissions().readonly(),
-        "開く用は読み取り専用にする"
+        "the fetch for opening must be made read-only"
     );
 }
 
-/// 開く用は一覧のサイズを持たない経路があり `size: 0` で来る。進捗の総量は取得元の
-/// `get_item` から取る。引かないと総量が 0 のままで落ちる。
+/// The fetch for opening has a route that carries no listing size and arrives with `size: 0`. The
+/// progress total is taken from the origin's `get_item`. Fails if it is not looked up, since the
+/// total would stay 0.
 #[test]
 fn open_fetch_takes_the_total_from_get_item_when_the_size_is_unknown() {
     let temp = tempfile::tempdir().unwrap();
@@ -299,7 +310,7 @@ fn open_fetch_takes_the_total_from_get_item_when_the_size_is_unknown() {
     assert!(!seen.is_empty());
     assert!(
         seen.iter().all(|p| p.total_bytes == content.len() as u64),
-        "総量は get_item のサイズ: {:?}",
+        "the total is the size from get_item: {:?}",
         seen.iter().map(|p| p.total_bytes).collect::<Vec<_>>()
     );
     assert_eq!(seen.last().unwrap().processed_bytes, content.len() as u64);

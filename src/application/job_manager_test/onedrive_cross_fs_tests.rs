@@ -10,8 +10,9 @@ use crate::tests::mocks::{FixedChoiceDelegate, MockFileSystem};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// OneDrive FS を模倣する薄いラッパー。src と別インスタンスにすることで
-/// `is_same_filesystem()`（`Arc::ptr_eq` のインスタンス同一性）が false を返し、クロスFS コピーパスを通す。
+/// A thin wrapper imitating the OneDrive FS. By making it a separate instance from src,
+/// `is_same_filesystem()` (instance identity via `Arc::ptr_eq`) returns false and the cross-FS copy
+/// path is taken.
 struct OdMockFs(Arc<MockFileSystem>);
 
 impl FileSystem for OdMockFs {
@@ -142,7 +143,8 @@ impl WritableFileSystem for OdMockFs {
 
 fn no_op_progress(_: ProgressInfo) {}
 
-/// テスト用: 常に Overwrite で `cross_fs_copy_items` を呼び、outcomes を破棄して Result を返す。
+/// For tests: calls `cross_fs_copy_items` with Overwrite always, discards the outcomes and returns
+/// the Result.
 fn run_od_copy(
     srcs: Vec<PathBuf>,
     src_fs: Arc<dyn FileSystem>,
@@ -169,7 +171,7 @@ fn run_od_copy(
 }
 
 // -----------------------------------------------------------------------
-// Test 1: Local → OneDrive (Consumer) コピー
+// Test 1: Local → OneDrive (Consumer) copy
 // -----------------------------------------------------------------------
 #[test]
 fn test_local_to_onedrive_copy() {
@@ -182,26 +184,26 @@ fn test_local_to_onedrive_copy() {
     let src_fs: Arc<dyn FileSystem> = Arc::new(src);
     let dest_fs: Arc<dyn FileSystem> = Arc::new(OdMockFs(dest_inner.clone()));
 
-    // Consumer OneDrive 形式の宛先
+    // A destination in the Consumer OneDrive form
     let dest_dir = PathBuf::from("C:\\onedrive_dest");
 
     let result = run_od_copy(vec![file_path], src_fs.clone(), dest_dir.clone(), dest_fs);
 
     assert!(
         result.is_ok(),
-        "Local → OneDrive copy が成功するべき: {:?}",
+        "Local → OneDrive copy should succeed: {:?}",
         result
     );
 
-    // OpenRead がソース FS で呼ばれたことを確認
+    // Confirm that OpenRead was called on the source FS
     let calls = src_fs.as_ref();
-    // src_fs は MockFileSystem なのでダウンキャストできないが、
-    // result が Ok であれば open_read が正常に動いたことの間接的な証拠
+    // src_fs is a MockFileSystem and cannot be downcast, but
+    // a result of Ok is indirect evidence that open_read worked correctly
     let _ = calls;
 }
 
 // -----------------------------------------------------------------------
-// Test 2: OneDrive → Local コピー（逆方向）
+// Test 2: OneDrive → Local copy (reverse direction)
 // -----------------------------------------------------------------------
 #[test]
 fn test_onedrive_to_local_copy() {
@@ -212,7 +214,7 @@ fn test_onedrive_to_local_copy() {
 
     let dest_inner = Arc::new(MockFileSystem::new(vec![]));
 
-    // OneDrive を src, ローカル MockFileSystem を dest とする
+    // OneDrive is src, the local MockFileSystem is dest
     let src_fs: Arc<dyn FileSystem> = Arc::new(OdMockFs(src_inner.clone()));
     let dest_fs: Arc<dyn FileSystem> = dest_inner.clone();
 
@@ -227,22 +229,25 @@ fn test_onedrive_to_local_copy() {
 
     assert!(
         result.is_ok(),
-        "OneDrive → Local copy が成功するべき: {:?}",
+        "OneDrive → Local copy should succeed: {:?}",
         result
     );
 
-    // コピー先にデータが書き込まれていることを確認
+    // Confirm that data was written to the copy destination
     let written = dest_inner.get_write_data(&dest_dir.join("photo.jpg"));
-    assert!(written.is_some(), "コピー先にファイルが書き込まれるべき");
+    assert!(
+        written.is_some(),
+        "a file should be written to the copy destination"
+    );
     assert_eq!(written.unwrap(), content);
 }
 
 // -----------------------------------------------------------------------
-// Test 3: OneDrive → SharePoint コピー（異クラウド間）
+// Test 3: OneDrive → SharePoint copy (between different clouds)
 // -----------------------------------------------------------------------
 #[test]
 fn test_onedrive_to_sharepoint_copy() {
-    /// SharePoint を模倣する別の薄いラッパー
+    /// Another thin wrapper imitating SharePoint
     struct SpMockFs(Arc<MockFileSystem>);
 
     impl FileSystem for SpMockFs {
@@ -377,7 +382,7 @@ fn test_onedrive_to_sharepoint_copy() {
     let src_fs: Arc<dyn FileSystem> = Arc::new(OdMockFs(src_inner.clone()));
     let sp_dest_fs: Arc<dyn FileSystem> = Arc::new(SpMockFs(dest_inner.clone()));
 
-    // SharePoint 形式の宛先パス
+    // A destination path in the SharePoint form
     let dest_dir = PathBuf::from("C:\\sp_dest");
 
     let result = run_od_copy(
@@ -389,21 +394,21 @@ fn test_onedrive_to_sharepoint_copy() {
 
     assert!(
         result.is_ok(),
-        "OneDrive → SharePoint copy が成功するべき: {:?}",
+        "OneDrive → SharePoint copy should succeed: {:?}",
         result
     );
 
-    // dest に書き込まれたことを確認
+    // Confirm that it was written to dest
     let written = dest_inner.get_write_data(&dest_dir.join("shared_file.xlsx"));
     assert!(
         written.is_some(),
-        "SharePoint 宛先にファイルが書き込まれるべき"
+        "a file should be written to the SharePoint destination"
     );
     assert_eq!(written.unwrap(), content);
 }
 
 // -----------------------------------------------------------------------
-// Test 4: Local → OneDrive 移動（コピー後にソース削除）
+// Test 4: Local → OneDrive move (delete the source after the copy)
 // -----------------------------------------------------------------------
 #[test]
 fn test_local_to_onedrive_move() {
@@ -421,7 +426,7 @@ fn test_local_to_onedrive_move() {
 
     let dest_dir = PathBuf::from("C:\\onedrive_dest");
 
-    // 移動: cross_fs_copy_items でコピーしてから delete_items
+    // Move: copy with cross_fs_copy_items, then delete_items
     let copy_result = run_od_copy(
         vec![file_path.clone()],
         src_fs.clone(),
@@ -430,11 +435,11 @@ fn test_local_to_onedrive_move() {
     );
     assert!(
         copy_result.is_ok(),
-        "コピーが成功するべき: {:?}",
+        "the copy should succeed: {:?}",
         copy_result
     );
 
-    // コピー成功後、ソースを削除（移動のシミュレーション）
+    // After the copy succeeds, delete the source (simulating a move)
     let delete_result = src_fs.as_writable().unwrap().delete_items(
         std::slice::from_ref(&file_path),
         None,
@@ -442,23 +447,26 @@ fn test_local_to_onedrive_move() {
         None,
         None,
     );
-    assert!(delete_result.is_ok(), "ソース削除が成功するべき");
+    assert!(delete_result.is_ok(), "deleting the source should succeed");
 
-    // OpenRead がソースで呼ばれたことを確認
+    // Confirm that OpenRead was called on the source
     let calls = src.get_calls();
     assert!(
         calls.iter().any(|c| matches!(c, CallLog::OpenRead(_))),
-        "OpenRead がソース FS で呼ばれるべき"
+        "OpenRead should be called on the source FS"
     );
 
-    // DeleteItems がソースで呼ばれたことを確認
+    // Confirm that DeleteItems was called on the source
     assert!(
         calls.iter().any(|c| matches!(c, CallLog::DeleteItems(_))),
-        "DeleteItems がソース FS で呼ばれるべき"
+        "DeleteItems should be called on the source FS"
     );
 
-    // コピー先に書き込まれたことを確認
+    // Confirm that it was written to the copy destination
     let written = dest_inner.get_write_data(&dest_dir.join("move_me.txt"));
-    assert!(written.is_some(), "コピー先にファイルが書き込まれるべき");
+    assert!(
+        written.is_some(),
+        "a file should be written to the copy destination"
+    );
     assert_eq!(written.unwrap(), content);
 }
