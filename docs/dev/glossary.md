@@ -180,3 +180,10 @@ When a concept is missing, add it here in the same PR that first needs it.
 | 受け皿 | catcher | | Something placed in advance to receive what arrives later: a slot that a write fills with the id of the item it created, or a mock handler for the requests of one kind. |
 | 退避路 | fallback route | | The route taken when the preferred one cannot be used, such as a full re-fetch when an incremental update cannot catch up. |
 | フラット id 系 / パスベース | flat-id kinds / path-based kinds | `CloudProvider` | Cloud services that address an item by an id with no path (Google Drive, Box) versus by a path (Dropbox). |
+| 基準タブ | reference tab | | The tab a tab command acts on: the tab that was right-clicked, or the active tab when run as a command. |
+| 照合語 | matching word | | The text typed into an instant filter, matched against item names. |
+| 余白メニュー | margin menu | | The right-click menu of the empty area of the tree or the list (not of an item). |
+| 反対ペイン / 逆ペイン | opposite pane | | The pane that is not the active one in a dual-pane view. UI labels say *other pane* (*Move Tab to Other Pane*). |
+| 預ける | deposit | `ArchivePassword` | Handing the key of an encrypted archive to the custodian for the rest of the session. |
+| 基準点 | reference point | | In navigation sync, the pair of locations that later moves are replayed relative to. |
+| 逃がす | divert | | Opening a navigation in another tab because the current tab is locked. |

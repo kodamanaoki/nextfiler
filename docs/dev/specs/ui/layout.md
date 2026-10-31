@@ -29,7 +29,7 @@ The specification of the window configuration, layout and design of NextFiler.
   the settings dialog.
 - The operation to **open the selected folder in the other pane** (`open-in-other-pane`, #1496) creates the 2nd pane first and then opens it
   if there is only 1 pane. A pane count has a maximum of 2, so "open in a new pane" and
-  "open in the opposite pane" are the same operation ([command specification](../operations/commands.md) (the "Open in the other pane" section)).
+  "open in the opposite pane" are the same operation ([command specification](../operations/commands.md#open-in-the-other-pane)).
 - With a single pane, **dragging a tab to the right 1/4 edge of the list and releasing** makes 2 panes, and that tab
   moves to the right pane (#1497. [Tab bar specification 8.4.2](tab_control.md#842-drag-to-the-right-edge-of-the-list-to-make-2-panes-1497)). The new pane always
   appears on the right, so only the right edge accepts it. It cannot be split vertically (panes are up to 2, left and right).
@@ -388,7 +388,7 @@ with real `HWND`s and measures that "the destination of the arrow keys does not 
   and its content is cleared at the same time.** Expressing it by disabling instead of putting the row in and out is because putting it in and out would move the dialog's
   height and the positions of the rows below every time the format changes. The reason for not leaving the content is that a disabled input field
   cannot be retyped in place, and switching to a tar family while holding a key would leave no way out of the refusal at confirmation.
-- For the choices, defaults and handling of the password, see [the compress command](../operations/commands.md) (the "Compress" section).
+- For the choices, defaults and handling of the password, see [the compress command](../operations/commands.md#compress).
 
 > Related: [Bookmarks](../operations/registered_folders.md)
 

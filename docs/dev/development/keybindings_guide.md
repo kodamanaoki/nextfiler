@@ -277,7 +277,7 @@ b(Chord::plain(KEY_H), Scope::List, menu::IDM_FILE_HASH),
 (#906). The list is generated automatically from the registry and the effective binding table, so
 **assigning a key also lists it automatically** (the order within each category is the registry's declaration order).
 For how to name the command, follow
-[Command specification § The command naming system](../specs/operations/commands.md) (the section on the command name system: command name / alias / feature name).
+[Command specification § Command Name System (Command Name / Alias / Feature Name)](../specs/operations/commands.md#command-name-system-command-name--alias--feature-name).
 `config.toml.example` does not hold a list of names (it refers to `commands.md`), so no
 follow-up is needed.
 For a keyboard-only command that is not shown in menus or the palette, register it with `in_palette: false` / `menu_key: None`.

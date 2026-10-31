@@ -233,14 +233,14 @@ What is carried in `lparam` is the **pressed point**, not the release position. 
 | Item | Condition for appearing |
 | --- | --- |
 | Open in New Tab (#1418) | Always. The tree holds a confirmed `VirtualPath` in `item_map`, so there is no kind that cannot be offered |
-| Open in Other Pane (#1496) | Always. It is the second item that opens the same node in another place, so it is lined up directly under New Tab. If there is one pane, a second one is created at execution time ([command spec](../operations/commands.md) (the "Open in Other Pane" section)) |
+| Open in Other Pane (#1496) | Always. It is the second item that opens the same node in another place, so it is lined up directly under New Tab. If there is one pane, a second one is created at execution time ([command spec](../operations/commands.md#open-in-the-other-pane)) |
 | Remove Pin | A node directly under the `pinned://` section (decided not by the vpath but by the **structure** — so that it can be told apart even if a cloud service root is pinned) |
 | Manage Cloud Connections | A cloud service root |
 | Unmount Drive (#1414) | When it is a drive row directly under the `drives://` section and that letter was set up with `subst` (`dos_device::subst_target`). **It is checked before the eject decision** (even if the underlying entity is removable, no eject is offered on a subst row). When chosen, it carries the pressed node's letter with `AppMessage::UnmountDriveRequested` (the reason for not using `WM_COMMAND` is the same as for eject) |
 | Safely Remove Drive (#1495) | When it is a drive row directly under the `drives://` section (decided by the **structure**. Not offered for a pinned `E:\`) and that root is removable (reading a cache decided by a background thread). When chosen, it carries the pressed node's drive with `AppMessage::EjectDriveRequested` (`WM_COMMAND` is not used because it would target the active pane's current drive) |
 | User commands (#1735) | Registrations that have `context_menus = ["tree"]` in `[[user_commands]]`. After a separator, they are lined up flat at the end |
 
-The listing convention for user commands is the same as on the list side (#1440, [listview spec](listview.md#listing-user-commands-1440)), and the only difference is the **target of the macros**. From the tree, `$F` / `$N` / `$D` / `$MF` are filled in from the pressed node ([command spec](../operations/commands.md) (the "User commands" section)). The node and the settings snapshot are carried in the `data` of `PopupRequest` until the selection is committed, and the id of the dynamic band is launched on the spot without flowing into `WM_COMMAND` — because `WM_COMMAND` can carry only the id, and if the receiving side re-read the settings, **a different external process that was reordered during the time the menu was open** would be launched.
+The listing convention for user commands is the same as on the list side (#1440, [listview spec](listview.md#listing-user-commands-1440)), and the only difference is the **target of the macros**. From the tree, `$F` / `$N` / `$D` / `$MF` are filled in from the pressed node ([command spec](../operations/commands.md#user-commands)). The node and the settings snapshot are carried in the `data` of `PopupRequest` until the selection is committed, and the id of the dynamic band is launched on the spot without flowing into `WM_COMMAND` — because `WM_COMMAND` can carry only the id, and if the receiving side re-read the settings, **a different external process that was reordered during the time the menu was open** would be launched.
 
 #### Margin (background menu, #1752)
 
@@ -452,7 +452,7 @@ A feature that separates the tree's selection from the pane's navigation. It is 
 When `/` (or the command `tree-filter`, or the tree margin menu) is pressed with the tree focused,
 the address bar changes to `OmnibarMode::TreeFilter` and the tree is narrowed down with every
 keystroke. It is the same input field and the same matching rules (`ItemCondition`. Substring match,
-the `*` / `?` mask, `m/…/`) as the list's [quick filter](../operations/commands.md) (the "Quick filter" section).
+the `*` / `?` mask, `m/…/`) as the list's [quick filter](../operations/commands.md#instant-filter).
 
 ### What appears
 

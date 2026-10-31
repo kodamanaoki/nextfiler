@@ -365,7 +365,7 @@ The press and drag state are collected **before** `ReleaseCapture`. Releasing ca
 `WM_MBUTTONUP` sends `AppMessage::CloseTab` to the tab under the cursor. The decision is the `tab_at` of 8.0, so nothing is closed on the accessories of the band or outside the window.
 
 Even for a locked tab (#1395), the band sends `CloseTab`. The refusal and the warning toast are the job of the receiving side (`PaneLifecycleController::close_tab`),
-so that `Ctrl+F4` and the right-click menu follow the same rule ([command specification](../operations/commands.md) (the "Lock tab" section)).
+so that `Ctrl+F4` and the right-click menu follow the same rule ([command specification](../operations/commands.md#toggle-tab-lock)).
 
 ### 8.3 Hover
 
@@ -391,7 +391,7 @@ If the grabbed tab is carried over **the opposite pane's tab bar** and released,
 
 - On the **+ button** of the other's band → **duplicate** (the original tab remains. The insertion position is the same setting as for a new tab, `window.new_tab_position`)
 - On anywhere else on the other's band → **move**. The insertion position is "in front of the tab whose center is to the right of the pointer" (`drag::cross_drop_slot`), and both ends can be reached even when the widths differ
-- The substance is `tab_ops::transfer_tab`. It is the same merge point as the command and the right-click menu, and what is carried over (history, cursor, marks, scroll), the handling of locks, and the refusal for the last tab are as in the [command specification](../operations/commands.md) (the "Move / duplicate tab to the opposite pane" section)
+- The substance is `tab_ops::transfer_tab`. It is the same merge point as the command and the right-click menu, and what is carried over (history, cursor, marks, scroll), the handling of locks, and the refusal for the last tab are as in the [command specification](../operations/commands.md#move--copy-tab-to-other-pane)
 
 The exchange between bands does not go through the parent; the grabbing side's band directly `SendMessage`s a private message to the other's band (the same division as the file drag's `NFTB_DRAG_OVER` (8.8): the other's rectangle and order are known only to the other's band).
 
@@ -431,7 +431,7 @@ If `WM_LBUTTONDOWN` is on the + button, `pressed_new_tab` is set, and **no tab i
 
 ### 8.5.1 New tab in the background (#1418)
 
-**Middle-clicking** a folder in the list or tree opens that folder as a new tab in the background. The right-click menu "Open in New Tab" (list, tree, and breadcrumb segments (#1714)) and the command `open-in-new-tab` take the same route (`tab_ops::open_path_in_background_tab`). For details, see the [command specification](../operations/commands.md) (the "Open in new tab" section).
+**Middle-clicking** a folder in the list or tree opens that folder as a new tab in the background. The right-click menu "Open in New Tab" (list, tree, and breadcrumb segments (#1714)) and the command `open-in-new-tab` take the same route (`tab_ops::open_path_in_background_tab`). For details, see the [command specification](../operations/commands.md#open-in-new-tab).
 
 There are 2 differences from the point of view of the tab bar.
 
@@ -498,7 +498,7 @@ The manual internal D&D (the fallback when neither OLE `IDataObject` could be ma
 
 ### 8.9 Right-click menu (#1734)
 
-Right-clicking a tab shows a menu that targets **the tab that was pressed**. Its contents are "New Tab / Duplicate Tab / Move Tab to Other Pane / Copy Tab to Other Pane (#1417. Dimmed for a single pane and for moving the last tab) / Lock Tab (#1395. The lock of the pressed tab is shown by a check) / Rename Tab… / Tab Color ▸ (#1437. "None" and 7 colors, with the current color of the pressed tab's place shown by a check. Neither appears on the margin) / Close Tab / Close Other Tabs / Close Tabs to the Left / Close Tabs to the Right / Reopen Closed Tab (#1343) / Save Tab Set… / Open Tab Set… (#1396. Neither depends on the pressed tab, and they also appear on the margin)", and at the end are lined up user commands (#1440) with `context_menus = ["tab"]` written. "Reopen Closed Tab" is dimmed if the record of closed tabs (`PaneManager::closed_tabs`) is empty, and when pressed it opens into **the pane of the pressed bar** ([command specification](../operations/commands.md) (the "Reopen closed tab" section)).
+Right-clicking a tab shows a menu that targets **the tab that was pressed**. Its contents are "New Tab / Duplicate Tab / Move Tab to Other Pane / Copy Tab to Other Pane (#1417. Dimmed for a single pane and for moving the last tab) / Lock Tab (#1395. The lock of the pressed tab is shown by a check) / Rename Tab… / Tab Color ▸ (#1437. "None" and 7 colors, with the current color of the pressed tab's place shown by a check. Neither appears on the margin) / Close Tab / Close Other Tabs / Close Tabs to the Left / Close Tabs to the Right / Reopen Closed Tab (#1343) / Save Tab Set… / Open Tab Set… (#1396. Neither depends on the pressed tab, and they also appear on the margin)", and at the end are lined up user commands (#1440) with `context_menus = ["tab"]` written. "Reopen Closed Tab" is dimmed if the record of closed tabs (`PaneManager::closed_tabs`) is empty, and when pressed it opens into **the pane of the pressed bar** ([command specification](../operations/commands.md#reopen-closed-tab)).
 
 **This band handles neither `WM_RBUTTONDOWN` nor `WM_CONTEXTMENU` itself.** The default processing (`DefWindowProc`) generates `WM_CONTEXTMENU` from `WM_RBUTTONUP` and forwards it to the parent. The band is a direct child of the main window (`main_window_initializer`), so it arrives with `hwnd_target` = the band at **the same entry** as the list, tree and column header (`MainWindowActions::handle_wm_context_menu`). The assembly is `main_window_actions::show_tab_context_menu`.
 

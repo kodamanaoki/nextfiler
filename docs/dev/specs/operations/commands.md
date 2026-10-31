@@ -3,7 +3,7 @@
 This document specifies the commands available in NextFiler. Click a feature name to jump to its
 detailed behavior specification.
 Command identifiers (command names) and palette aliases are collected in
-[Command name system](#コマンド名の体系コマンド名--エイリアス--機能名).
+[Command name system](#command-name-system-command-name--alias--feature-name).
 For the complete list of keyboard shortcuts, see [Keyboard Shortcuts](keyboard.md).
 
 ## Command Name System (Command Name / Alias / Feature Name)
@@ -505,84 +505,84 @@ The implementation is `window_state::command_sequence_controller`.
 
 | Command | Key | Summary |
 | :--- | :--- | :--- |
-| [Copy](#コピー) | `C` | Copies the selected files to another location |
-| [Move](#移動) | `M` | Moves the selected files to another location |
-| [Copy Keeping Folders](#階層を保ってコピー--階層を保って移動) | Palette only | Creates a subfolder for each location shown by the list (the "Location" of a search result) and copies into the destination (#1645) |
-| [Move Keeping Folders](#階層を保ってコピー--階層を保って移動) | Palette only | Moves with the same layout |
-| [Copy Flattening Folders](#階層を畳んでコピー--階層を畳んで移動) | Palette only | Prefixes the file name with its location and copies everything directly under the destination (flatten copy; #1479 / #1984) |
-| [Move Flattening Folders](#階層を畳んでコピー--階層を畳んで移動) | Palette only | Moves with the same layout (flatten move) |
-| [Copy As](#別名でコピー--別名で移動) | Palette only | Copies one selected item under a new name that the user specifies (#1473) |
-| [Move As](#別名でコピー--別名で移動) | Palette only | Moves one selected item under a new name that the user specifies |
-| [Copy Filtered](#条件付きコピー--条件付き移動) | Palette only | Copies only the items that match the conditions of a saved filter to the opposite pane (#1451) |
-| [Move Filtered](#条件付きコピー--条件付き移動) | Palette only | Moves only the items that match the same conditions to the opposite pane |
-| [Copy excluding patterns](#除外してコピー--除外して移動) | Palette only | Copies only the items that do not match the entered exclusion patterns to the opposite pane (#1406) |
-| [Move excluding patterns](#除外してコピー--除外して移動) | Palette only | Moves only the items that do not match the exclusion patterns to the opposite pane |
-| [Lift Folder Contents](#フォルダーの中身を引き上げ) | Palette only | Moves the direct children of the selected folder into the current folder and removes the folder that became empty (#1439) |
-| [Duplicate](#複製) | `B` | Duplicates the selected files in the same location |
-| [Delete](#削除) | `D` / `Delete` | Deletes the selected files (sends them to the Recycle Bin) |
-| [Delete Permanently](#完全削除) | `Ctrl+D` / `Shift+Delete` | Deletes without going through the Recycle Bin (cannot be undone) |
-| [Delete with Saved Filter](#条件付き削除) | Palette only | Sends only the files that match the conditions of a saved filter to the Recycle Bin (#2240) |
-| [Restore](#復元) | Menu only | Returns the selected items in the Recycle Bin to their original locations |
-| [Restore All](#すべて復元) | Menu only | Returns all items in the Recycle Bin to their original locations |
-| [Empty Recycle Bin](#ごみ箱を空にする) | Menu only | Permanently deletes all items in the Recycle Bin (cannot be undone) |
-| [Rename](#リネーム) | `R` | Renames the selected files (batch rename when several are selected) |
-| [Rename (edit in place)](#その場編集) | `F2` | Edits the name directly in the view |
-| [Batch Rename](#一括リネーム) | Menu only | Renames the selected items together by a rule |
-| [New Folder](#新規フォルダー作成) | `K` | Creates a new folder in the current directory |
-| [Move Selection to New Folder](#選択項目を新しいフォルダーへ移動) | Menu only | Creates a new folder and moves the selected items into it together |
-| [New File](#新規ファイル作成) | `N` | Creates a new empty file in the current directory |
-| [New from Template](#テンプレートからの新規作成) | Menu only | Creates from a template registered with the shell (ShellNew) |
-| [Create Multiple Files](#ファイル一括作成) | Menu only | Creates files with sequentially numbered names together from a template |
-| [Change Attributes](#属性変更) | `A` | Changes the attributes of the selected files |
-| [Change Timestamp](#タイムスタンプ変更) | `T` | Changes the timestamps of the selected files |
-| [Unblock](#ブロックの解除) | Menu only | Removes the Zone.Identifier (Mark of the Web) of the selected items (local only; for a folder, the items under it too) |
-| [Edit](#編集) | `E` | Opens the file on the cursor row in the editor (explicit specification and multiple selection via settings) |
-| [Open in Viewer](#閲覧) | `V` | Opens the file on the cursor row in the viewer application registered in the settings |
-| [Properties](#プロパティ表示) | `I` | Shows the properties of the selected files |
-| [Compress](#圧縮) | `P` | Bundles the selected items into a ZIP (local only) |
-| [Extract](#展開) | `U` | Extracts the selected archive (local only). If the inside of an archive is open, extracts only the chosen items |
-| [Split File](#ファイルの分割) | Menu only | Splits the selected file into sequentially numbered parts of a specified size |
-| [Join Files](#ファイルの結合) | Menu only | Restores sequentially numbered parts into one file |
-| [Execute](#ファイルの実行) | `X` | Executes the file on the cursor row |
-| [Open terminal here](#ターミナルをここで開く) | `Shift+F4` | Opens a terminal with the current folder as its working directory (local only) |
-| [Open terminal here as administrator](#管理者としてターミナルをここで開く) | Menu only | Opens the same location in an elevated terminal (local only) |
-| [Open in File Explorer](#エクスプローラーで開く) | Menu only | Opens the current folder in Windows File Explorer (local only) |
-| [User commands](#ユーザーコマンド) | `Ctrl+U` | Chooses an external command registered in the settings from the launcher and starts it |
-| [Tag items (pick with number keys)](#タグを付ける) | Palette only | Lists the registered tags in a popup and toggles them with the number keys |
-| [Remove all tags](#タグをすべて外す) | Menu only | Removes the tags attached to the selected items all at once |
-| [Group into new temporary tag](#新しい一時タグにまとめる) | Menu only | Groups the selected items under a throwaway tag that is not saved |
-| [Verify files (hashes and digital signatures)](#ファイルの検証) | Menu only | Calculates the hashes of the selected files and checks them against known values |
-| [Create a checksum file (.sha256 / .sha1 / .md5 / .sfv)](#チェックサムファイルの作成) | Menu only | Writes `.sha256` / `.sha1` / `.md5` / `.sfv` for the selected files |
-| [Verify files with a checksum file](#チェックサムファイルで検証) | Menu only | Checks all the files listed in a checksum file at once |
-| [Convert encoding and line endings](#文字コード改行コードの変換) | Menu only | Rewrites the encoding and line endings of the selected text files together (the originals are set aside as `.bak`) |
-| [Compare with diff tool](#差分ツールで比較) | Menu only | Passes 2 files (or folders) to an external diff tool |
-| [Calculate folder size (sum of contents)](#フォルダーサイズの計算) | Menu only | Counts the total size of the selected items including what is under them |
-| [Calculate disk usage (allocated size, hard links counted once)](#ディスク使用量の計算) | Menu only | Obtains the total allocated on disk (hard links counted once) in addition to the logical total |
-| [File type summary (count and size by extension)](#ファイルタイプサマリー) | Menu / Palette | Shows the current list (the selected items, if any) by extension with count, total size and percentage |
-| [Export file list (CSV / TSV)](#ファイル一覧のエクスポート) | Menu / Palette | Writes the current list (only the checked items, if any) to CSV / TSV (#1366) |
-| [Find duplicate files (matched by content)](#重複ファイルの検索) | Menu only | Searches under the folder (multiple origins and narrowing possible) for files whose content matches, or for duplicates of the chosen file, and shows them in groups |
-| [Create Shortcut](#ショートカット作成) | Menu only | Creates a shortcut (.lnk) to the selected items |
-| [Create Link](#リンク作成) | Menu only | Creates a symbolic link / hard link / junction pointing at the selected items in the opposite pane |
-| [Copy to Clipboard](#クリップボードにコピー) | `Ctrl+C` | Copies the selected items to the Windows clipboard |
-| [Cut to Clipboard](#クリップボードに切り取り) | `Ctrl+X` | Cuts the selected items to the Windows clipboard |
-| [Paste from Clipboard](#クリップボードから貼り付け) | `Ctrl+V` | Pastes the files on the clipboard (if none, text / an image turned into a file) into the current folder |
-| [Paste into Selected Folder](#選択フォルダーへ貼り付け) | Menu only | Pastes the files on the clipboard (if none, text / an image turned into a file) into the subfolder chosen in the list |
-| [Paste from Clipboard History](#クリップボード履歴から貼り付け) | Menu only | Chooses a past generation of the clipboard recorded by NextFiler, puts it back on the clipboard and pastes it into the current folder |
-| [Copy Full Path](#フルパスのコピー) | Menu only | Copies the full path of the selected items as a string |
-| [Copy Name](#名前のコピー) | Menu only | Copies the name of the selected items as a string |
-| [Copy Folder Path](#フォルダーパスのコピー) | Menu only | Copies the path of the folder that the selected items belong to |
-| [Copy Quoted Full Path](#パス形式を指定したコピー) | Menu only | Copies the full path enclosed in double quotes |
-| [Copy with Forward Slashes](#パス形式を指定したコピー) | Menu only | Copies the full path with the separators replaced by forward slashes |
-| [Copy with Double Backslashes](#パス形式を指定したコピー) | Menu only | Copies the full path with the separators replaced by double backslashes |
-| [Copy Long Path Form](#パス形式を指定したコピー) | Menu only | Copies the full path in the extended-length form with `\\?\` |
-| [Copy 8.3 Short Form](#パス形式を指定したコピー) | Menu only | Copies the full path in the 8.3 short form |
-| [Copy Folder Structure (Relative Paths)](#フォルダー構造のコピー) | Menu only | Copies only the folders under the selection as multiple lines of relative paths |
-| [Copy to Bookmarked Folder](#登録フォルダーへコピー--移動) | `Ctrl+K` | Chooses the destination from the bookmarks and copies |
-| [Move to Bookmarked Folder](#登録フォルダーへコピー--移動) | `Ctrl+M` | Chooses the destination from the bookmarks and moves |
-| [Synchronize folders](#フォルダーの同期) | Menu only | Previews the differences against the opposite pane and then transfers |
-| [Undo](#取り消し) | `Ctrl+Z` / menu / palette (`undo`) | Undoes the last file operation |
-| [Redo](#やり直し) | `Ctrl+Y` / menu / palette (`redo`) | Redoes an operation that was undone |
-| [Undo history](#取り消し) | Menu / palette (`undo-history`) | Undoes only the operation chosen from the list of the history (#1463) |
+| [Copy](#copy) | `C` | Copies the selected files to another location |
+| [Move](#move) | `M` | Moves the selected files to another location |
+| [Copy Keeping Folders](#copy-keeping-folders--move-keeping-folders) | Palette only | Creates a subfolder for each location shown by the list (the "Location" of a search result) and copies into the destination (#1645) |
+| [Move Keeping Folders](#copy-keeping-folders--move-keeping-folders) | Palette only | Moves with the same layout |
+| [Copy Flattening Folders](#copy-flattening-folders--move-flattening-folders) | Palette only | Prefixes the file name with its location and copies everything directly under the destination (flatten copy; #1479 / #1984) |
+| [Move Flattening Folders](#copy-flattening-folders--move-flattening-folders) | Palette only | Moves with the same layout (flatten move) |
+| [Copy As](#copy-as--move-as) | Palette only | Copies one selected item under a new name that the user specifies (#1473) |
+| [Move As](#copy-as--move-as) | Palette only | Moves one selected item under a new name that the user specifies |
+| [Copy Filtered](#copy-filtered--move-filtered) | Palette only | Copies only the items that match the conditions of a saved filter to the opposite pane (#1451) |
+| [Move Filtered](#copy-filtered--move-filtered) | Palette only | Moves only the items that match the same conditions to the opposite pane |
+| [Copy excluding patterns](#copy-excluding-patterns--move-excluding-patterns) | Palette only | Copies only the items that do not match the entered exclusion patterns to the opposite pane (#1406) |
+| [Move excluding patterns](#copy-excluding-patterns--move-excluding-patterns) | Palette only | Moves only the items that do not match the exclusion patterns to the opposite pane |
+| [Lift Folder Contents](#lift-folder-contents) | Palette only | Moves the direct children of the selected folder into the current folder and removes the folder that became empty (#1439) |
+| [Duplicate](#duplicate) | `B` | Duplicates the selected files in the same location |
+| [Delete](#delete) | `D` / `Delete` | Deletes the selected files (sends them to the Recycle Bin) |
+| [Delete Permanently](#delete-permanently) | `Ctrl+D` / `Shift+Delete` | Deletes without going through the Recycle Bin (cannot be undone) |
+| [Delete with Saved Filter](#delete-with-saved-filter) | Palette only | Sends only the files that match the conditions of a saved filter to the Recycle Bin (#2240) |
+| [Restore](#restore) | Menu only | Returns the selected items in the Recycle Bin to their original locations |
+| [Restore All](#restore-all) | Menu only | Returns all items in the Recycle Bin to their original locations |
+| [Empty Recycle Bin](#empty-recycle-bin) | Menu only | Permanently deletes all items in the Recycle Bin (cannot be undone) |
+| [Rename](#rename) | `R` | Renames the selected files (batch rename when several are selected) |
+| [Rename (edit in place)](#rename-edit-in-place) | `F2` | Edits the name directly in the view |
+| [Batch Rename](#batch-rename) | Menu only | Renames the selected items together by a rule |
+| [New Folder](#new-folder) | `K` | Creates a new folder in the current directory |
+| [Move Selection to New Folder](#move-selection-to-new-folder) | Menu only | Creates a new folder and moves the selected items into it together |
+| [New File](#new-file) | `N` | Creates a new empty file in the current directory |
+| [New from Template](#new-from-template) | Menu only | Creates from a template registered with the shell (ShellNew) |
+| [Create Multiple Files](#create-multiple-files) | Menu only | Creates files with sequentially numbered names together from a template |
+| [Change Attributes](#change-attributes) | `A` | Changes the attributes of the selected files |
+| [Change Timestamp](#change-timestamp) | `T` | Changes the timestamps of the selected files |
+| [Unblock](#unblock) | Menu only | Removes the Zone.Identifier (Mark of the Web) of the selected items (local only; for a folder, the items under it too) |
+| [Edit](#edit) | `E` | Opens the file on the cursor row in the editor (explicit specification and multiple selection via settings) |
+| [Open in Viewer](#open-in-viewer) | `V` | Opens the file on the cursor row in the viewer application registered in the settings |
+| [Properties](#properties) | `I` | Shows the properties of the selected files |
+| [Compress](#compress) | `P` | Bundles the selected items into a ZIP (local only) |
+| [Extract](#extract) | `U` | Extracts the selected archive (local only). If the inside of an archive is open, extracts only the chosen items |
+| [Split File](#split-file) | Menu only | Splits the selected file into sequentially numbered parts of a specified size |
+| [Join Files](#join-files) | Menu only | Restores sequentially numbered parts into one file |
+| [Execute](#execute) | `X` | Executes the file on the cursor row |
+| [Open terminal here](#open-terminal-here) | `Shift+F4` | Opens a terminal with the current folder as its working directory (local only) |
+| [Open terminal here as administrator](#open-terminal-here-as-administrator) | Menu only | Opens the same location in an elevated terminal (local only) |
+| [Open in File Explorer](#open-in-file-explorer) | Menu only | Opens the current folder in Windows File Explorer (local only) |
+| [User commands](#user-commands) | `Ctrl+U` | Chooses an external command registered in the settings from the launcher and starts it |
+| [Tag items (pick with number keys)](#tag-items-pick-with-number-keys) | Palette only | Lists the registered tags in a popup and toggles them with the number keys |
+| [Remove all tags](#remove-all-tags) | Menu only | Removes the tags attached to the selected items all at once |
+| [Group into new temporary tag](#group-into-new-temporary-tag) | Menu only | Groups the selected items under a throwaway tag that is not saved |
+| [Verify files (hashes and digital signatures)](#verify-files) | Menu only | Calculates the hashes of the selected files and checks them against known values |
+| [Create a checksum file (.sha256 / .sha1 / .md5 / .sfv)](#create-checksum-file) | Menu only | Writes `.sha256` / `.sha1` / `.md5` / `.sfv` for the selected files |
+| [Verify files with a checksum file](#verify-with-checksum-file) | Menu only | Checks all the files listed in a checksum file at once |
+| [Convert encoding and line endings](#convert-text-encoding--line-endings) | Menu only | Rewrites the encoding and line endings of the selected text files together (the originals are set aside as `.bak`) |
+| [Compare with diff tool](#compare-with-diff-tool) | Menu only | Passes 2 files (or folders) to an external diff tool |
+| [Calculate folder size (sum of contents)](#calculate-folder-size) | Menu only | Counts the total size of the selected items including what is under them |
+| [Calculate disk usage (allocated size, hard links counted once)](#calculate-disk-usage) | Menu only | Obtains the total allocated on disk (hard links counted once) in addition to the logical total |
+| [File type summary (count and size by extension)](#file-type-summary) | Menu / Palette | Shows the current list (the selected items, if any) by extension with count, total size and percentage |
+| [Export file list (CSV / TSV)](#export-file-list) | Menu / Palette | Writes the current list (only the checked items, if any) to CSV / TSV (#1366) |
+| [Find duplicate files (matched by content)](#find-duplicate-files) | Menu only | Searches under the folder (multiple origins and narrowing possible) for files whose content matches, or for duplicates of the chosen file, and shows them in groups |
+| [Create Shortcut](#create-shortcut) | Menu only | Creates a shortcut (.lnk) to the selected items |
+| [Create Link](#create-link) | Menu only | Creates a symbolic link / hard link / junction pointing at the selected items in the opposite pane |
+| [Copy to Clipboard](#copy-to-clipboard) | `Ctrl+C` | Copies the selected items to the Windows clipboard |
+| [Cut to Clipboard](#cut-to-clipboard) | `Ctrl+X` | Cuts the selected items to the Windows clipboard |
+| [Paste from Clipboard](#paste-from-clipboard) | `Ctrl+V` | Pastes the files on the clipboard (if none, text / an image turned into a file) into the current folder |
+| [Paste into Selected Folder](#paste-into-selected-folder) | Menu only | Pastes the files on the clipboard (if none, text / an image turned into a file) into the subfolder chosen in the list |
+| [Paste from Clipboard History](#paste-from-clipboard-history) | Menu only | Chooses a past generation of the clipboard recorded by NextFiler, puts it back on the clipboard and pastes it into the current folder |
+| [Copy Full Path](#copy-full-path) | Menu only | Copies the full path of the selected items as a string |
+| [Copy Name](#copy-name) | Menu only | Copies the name of the selected items as a string |
+| [Copy Folder Path](#copy-folder-path) | Menu only | Copies the path of the folder that the selected items belong to |
+| [Copy Quoted Full Path](#copy-with-a-specified-path-format) | Menu only | Copies the full path enclosed in double quotes |
+| [Copy with Forward Slashes](#copy-with-a-specified-path-format) | Menu only | Copies the full path with the separators replaced by forward slashes |
+| [Copy with Double Backslashes](#copy-with-a-specified-path-format) | Menu only | Copies the full path with the separators replaced by double backslashes |
+| [Copy Long Path Form](#copy-with-a-specified-path-format) | Menu only | Copies the full path in the extended-length form with `\\?\` |
+| [Copy 8.3 Short Form](#copy-with-a-specified-path-format) | Menu only | Copies the full path in the 8.3 short form |
+| [Copy Folder Structure (Relative Paths)](#copy-folder-structure-relative-paths) | Menu only | Copies only the folders under the selection as multiple lines of relative paths |
+| [Copy to Bookmarked Folder](#copy--move-to-bookmarked-folder) | `Ctrl+K` | Chooses the destination from the bookmarks and copies |
+| [Move to Bookmarked Folder](#copy--move-to-bookmarked-folder) | `Ctrl+M` | Chooses the destination from the bookmarks and moves |
+| [Synchronize folders](#synchronize-folders) | Menu only | Previews the differences against the opposite pane and then transfers |
+| [Undo](#undo) | `Ctrl+Z` / menu / palette (`undo`) | Undoes the last file operation |
+| [Redo](#redo) | `Ctrl+Y` / menu / palette (`redo`) | Redoes an operation that was undone |
+| [Undo history](#undo) | Menu / palette (`undo-history`) | Undoes only the operation chosen from the list of the history (#1463) |
 
 ---
 
@@ -590,27 +590,27 @@ The implementation is `window_state::command_sequence_controller`.
 
 | Command | Key | Summary |
 | :--- | :--- | :--- |
-| [Enter and change directory](#実行とディレクトリ移動) | `Enter` | Moves to the folder or executes the file |
-| [Go to parent directory](#親ディレクトリへ移動) | `BackSpace` | Moves up one level |
-| [Back in history](#履歴を戻る--進む) | `Alt+←` | Goes back one step in the navigation history |
-| [Forward in history](#履歴を戻る--進む) | `Alt+→` | Goes forward one step in the navigation history |
-| [History list](#履歴の一覧) | `Alt+↓` | Chooses from a list of the navigation history and moves there |
-| [Go to place](#場所へ移動) | Palette (`go-to-place`). No default key | Lists bookmarks, pinned folders, drives, standard folders and visited history in one list, and narrows it down to move |
-| [Go to root directory](#ルートディレクトリへ移動) | `\` | Moves to the root of the drive |
-| [Go to previous / next drive](#前後のドライブへ移動) | `Ctrl+←` / `Ctrl+→` | Moves to the root of the adjacent enabled drive |
+| [Enter and change directory](#execute-and-go-to-directory) | `Enter` | Moves to the folder or executes the file |
+| [Go to parent directory](#go-to-parent-directory) | `BackSpace` | Moves up one level |
+| [Back in history](#back--forward-in-history) | `Alt+←` | Goes back one step in the navigation history |
+| [Forward in history](#back--forward-in-history) | `Alt+→` | Goes forward one step in the navigation history |
+| [History list](#history-list) | `Alt+↓` | Chooses from a list of the navigation history and moves there |
+| [Go to place](#go-to-place) | Palette (`go-to-place`). No default key | Lists bookmarks, pinned folders, drives, standard folders and visited history in one list, and narrows it down to move |
+| [Go to root directory](#go-to-root-directory) | `\` | Moves to the root of the drive |
+| [Go to previous / next drive](#go-to-previous--next-drive) | `Ctrl+←` / `Ctrl+→` | Moves to the root of the adjacent enabled drive |
 | Safely remove a drive (`eject-drive`) | Menu / Palette | Safely removes a removable local drive (#1495. For details, see [Feature Specification §8](../features.md#8-automatic-refresh-and-following-devices)) |
 | Mount as a drive letter (`mount-as-drive`) | Menu / Palette | Assigns the current folder to a free drive letter (equivalent to `subst`; #1414) |
 | Unmount a drive (`unmount-drive`) | Menu / Palette | Releases the assignment of the current `subst` drive (#1414) |
 | Map a network drive (`map-network-drive`) | Menu / Palette | Assigns a share to a drive letter in the standard OS dialog (equivalent to `net use`; #1378) |
 | Disconnect a network drive (`disconnect-network-drive`) | Menu / Palette | Disconnects the current network drive (#1378) |
-| [Open Recycle Bin](#ごみ箱を開く) | Menu only | Opens the Recycle Bin in the active pane |
-| [Open Virtual Trash](#仮想ごみ箱を開く) | Menu only | Opens the restore screen of the Virtual Trash (Undo / Delete Permanently / Empty All) |
-| [Direct path entry](#パス直接入力) | `L` | Moves to the specified path |
-| [Cursor movement](#カーソル移動) | Arrow keys | Moves the cursor in the list |
-| [Move to first / last](#先頭--末尾へ移動) | `Ctrl+Home` / `Ctrl+End` (range selection with `Shift`) | Moves the cursor of the list / tree to the first / last item |
-| [Switch panes](#ペイン切り替え) | `Tab` / `Shift+Tab` | Switches the focus among the address bar, the command bar, the tree view and the panes |
-| [Focus Other Pane](#反対側のペインへフォーカス) | `F6` | Moves only the focus to the other pane without going through the bars or the tree (absolute left / right specification is in the palette) |
-| [Exit the application](#アプリ終了) | `Escape` | Shows the exit confirmation dialog and exits the application |
+| [Open Recycle Bin](#open-recycle-bin) | Menu only | Opens the Recycle Bin in the active pane |
+| [Open Virtual Trash](#open-virtual-trash) | Menu only | Opens the restore screen of the Virtual Trash (Undo / Delete Permanently / Empty All) |
+| [Direct path entry](#direct-path-entry) | `L` | Moves to the specified path |
+| [Cursor movement](#move-cursor) | Arrow keys | Moves the cursor in the list |
+| [Move to first / last](#go-to-first--last) | `Ctrl+Home` / `Ctrl+End` (range selection with `Shift`) | Moves the cursor of the list / tree to the first / last item |
+| [Switch panes](#switch-pane) | `Tab` / `Shift+Tab` | Switches the focus among the address bar, the command bar, the tree view and the panes |
+| [Focus Other Pane](#focus-the-opposite-pane) | `F6` | Moves only the focus to the other pane without going through the bars or the tree (absolute left / right specification is in the palette) |
+| [Exit the application](#exit-application) | `Escape` | Shows the exit confirmation dialog and exits the application |
 
 ---
 
@@ -621,22 +621,22 @@ the commands that choose the target of a batch operation are called "mark".
 
 | Command | Key | Summary |
 | :--- | :--- | :--- |
-| [Select / clear](#選択解除) | `Space` | Toggles the selection at the cursor position |
-| [Select all / clear all](#全選択解除) | `Home` | Toggles the selection of all files |
-| [Select All](#すべて選択) | `Ctrl+A` (list only) | Selects all files (does not toggle) |
-| [Mark by pattern](#パターンでマーク) | `G` | Marks the items that match a pattern together (type restriction, clearing, inversion, regular expressions, presets) |
-| [Mark by preset](#プリセットでマーク) | Menu only | Chooses a registered pattern by name and marks |
-| [Toggle last pattern mark](#直前パターンのマークを切り替え) | Menu only | Toggles the marks with the pattern confirmed last |
-| [Invert marks](#マークを反転) | `Shift+Home` | Inverts the mark of every item except `..` individually |
-| [Mark by folder comparison](#フォルダー比較でマーク) | Menu only | Marks the items that fall under the differences against the opposite pane |
-| [Restore marks](#マークを復元) | Menu / Palette | Marks again the items that were marked before the last file operation (#1394) |
-| [Mark from cursor to end](#カーソル以降をマーク) | Menu / Palette | Adds marks from the cursor row to the end (#1346) |
-| [Mark from start to cursor](#カーソル以前をマーク) | Menu / Palette | Adds marks from the start to the cursor row (#1346) |
-| [Mark range from last mark](#直前のマーク位置から範囲マーク) | Menu / Palette | Adds marks from the last marked position to the cursor row (#1346) |
-| [Mark same extension](#同じ拡張子をマーク) | Menu / Palette | Marks the rows with the same type and the same extension as the cursor row (#1459) |
-| [Mark same base name](#同じベース名をマーク) | Menu / Palette | Marks the rows with the same base name as the cursor row regardless of type (#1459) |
-| [Copy marks to other pane](#マークを逆ペインへ写す) | Menu / Palette | Copies the marks of the active pane to the items with the same name in the opposite pane (#1459) |
-| [Copy marks from other pane](#逆ペインのマークを写す) | Menu / Palette | Copies the marks of the opposite pane to the items with the same name in the active pane (#1459) |
+| [Select / clear](#toggle-selection) | `Space` | Toggles the selection at the cursor position |
+| [Select all / clear all](#mark-all--clear-all) | `Home` | Toggles the selection of all files |
+| [Select All](#select-all) | `Ctrl+A` (list only) | Selects all files (does not toggle) |
+| [Mark by pattern](#mark-by-pattern) | `G` | Marks the items that match a pattern together (type restriction, clearing, inversion, regular expressions, presets) |
+| [Mark by preset](#mark-by-preset) | Menu only | Chooses a registered pattern by name and marks |
+| [Toggle last pattern mark](#toggle-last-pattern-mark) | Menu only | Toggles the marks with the pattern confirmed last |
+| [Invert marks](#invert-marks) | `Shift+Home` | Inverts the mark of every item except `..` individually |
+| [Mark by folder comparison](#mark-by-folder-comparison) | Menu only | Marks the items that fall under the differences against the opposite pane |
+| [Restore marks](#restore-marks) | Menu / Palette | Marks again the items that were marked before the last file operation (#1394) |
+| [Mark from cursor to end](#mark-from-cursor-to-end) | Menu / Palette | Adds marks from the cursor row to the end (#1346) |
+| [Mark from start to cursor](#mark-from-start-to-cursor) | Menu / Palette | Adds marks from the start to the cursor row (#1346) |
+| [Mark range from last mark](#mark-range-from-last-mark) | Menu / Palette | Adds marks from the last marked position to the cursor row (#1346) |
+| [Mark same extension](#mark-same-extension) | Menu / Palette | Marks the rows with the same type and the same extension as the cursor row (#1459) |
+| [Mark same base name](#mark-same-base-name) | Menu / Palette | Marks the rows with the same base name as the cursor row regardless of type (#1459) |
+| [Copy marks to other pane](#copy-marks-to-other-pane) | Menu / Palette | Copies the marks of the active pane to the items with the same name in the opposite pane (#1459) |
+| [Copy marks from other pane](#copy-marks-from-other-pane) | Menu / Palette | Copies the marks of the opposite pane to the items with the same name in the active pane (#1459) |
 
 ---
 
@@ -644,39 +644,39 @@ the commands that choose the target of a batch operation are called "mark".
 
 | Command | Key | Summary |
 | :--- | :--- | :--- |
-| [Refresh](#最新の情報に更新) | `F5` | Re-enumerates the active pane |
-| [Single pane view](#シングルペイン表示) | `1` | Switches to single pane mode |
-| [Dual pane view](#デュアルペイン表示) | `2` | Switches to the side-by-side display of two screens |
-| [Toggle the folder tree](#フォルダーツリー切り替え) | `3` | Toggles the display of the folder tree on and off |
+| [Refresh](#refresh) | `F5` | Re-enumerates the active pane |
+| [Single pane view](#single-pane-view) | `1` | Switches to single pane mode |
+| [Dual pane view](#dual-pane-view) | `2` | Switches to the side-by-side display of two screens |
+| [Toggle the folder tree](#toggle-tree-view) | `3` | Toggles the display of the folder tree on and off |
 | Expand Tree to Current Folder (`tree-reveal-current`) | Tree margin menu / Palette | Opens the tree down to the current folder (#1752) |
 | Collapse All Tree Nodes (`tree-collapse-all`) | Tree margin menu / Palette | Collapses all the nodes of the tree (#1752) |
 | Collapse Tree Except Current Folder (`tree-collapse-others`) | Tree margin menu / Palette | Collapses the tree leaving only the branch that leads to the current location (#1468) |
 | Lock / unlock the tree selection (`toggle-tree-lock`) | View menu / Tree margin menu / Palette (no default key) | While locked, moving the selection in the tree does not move the pane, and `Enter` moves to the selected node. Lasts for the session only (#1898. For details, see "Selection lock" in treeview.md) |
-| Filter Tree (`tree-filter`) | `/` (while the tree has focus) / Tree margin menu / Palette | Narrows the nodes of the tree by the typed word (#1447. For details, see [Instant filter](#即時フィルター)) |
-| [Toggle the toolbar](#ツールバー切り替え) | Menu / Palette | Toggles the display of the toolbar (command bar) on and off |
-| [Toggle the status bar](#ステータスバー切り替え) | Menu / Palette | Toggles the display of the status bar on and off |
-| [Focus the address bar](#アドレスバーへフォーカス) | `Ctrl+L` / `Tab` cycle / Palette | Switches the breadcrumbs to an input field to edit the path |
-| [Toggle the grid view](#グリッド表示切り替え) | Menu only | Toggles between the details view and the grid (large icon) view |
-| [Change the icon size](#アイコンサイズの変更) | `Ctrl+Wheel` | Switches the icon size of the grid among medium / large / extra large |
-| [Change the sort order](#並べ替えの変更) | Menu / Palette | Changes the sort key (name / size / date modified / date created / type) and ascending / descending from the keyboard |
-| [Multi-level sort](#多段の並べ替え) | `Ctrl`+click on the column header / Menu / Palette | Orders the items that tie on the primary key by a second and a third key |
+| Filter Tree (`tree-filter`) | `/` (while the tree has focus) / Tree margin menu / Palette | Narrows the nodes of the tree by the typed word (#1447. For details, see [Instant filter](#instant-filter)) |
+| [Toggle the toolbar](#toggle-toolbar) | Menu / Palette | Toggles the display of the toolbar (command bar) on and off |
+| [Toggle the status bar](#toggle-status-bar) | Menu / Palette | Toggles the display of the status bar on and off |
+| [Focus the address bar](#focus-the-address-bar) | `Ctrl+L` / `Tab` cycle / Palette | Switches the breadcrumbs to an input field to edit the path |
+| [Toggle the grid view](#toggle-griddetails-view) | Menu only | Toggles between the details view and the grid (large icon) view |
+| [Change the icon size](#change-icon-size) | `Ctrl+Wheel` | Switches the icon size of the grid among medium / large / extra large |
+| [Change the sort order](#change-sort-order) | Menu / Palette | Changes the sort key (name / size / date modified / date created / type) and ascending / descending from the keyboard |
+| [Multi-level sort](#multi-level-sort) | `Ctrl`+click on the column header / Menu / Palette | Orders the items that tie on the primary key by a second and a third key |
 | Choose Grouping (`group-menu`) | Menu / Palette | Opens a popup to choose the grouping key (for details, see [Group display of the ListView](../ui/listview.md#group-display-880)) |
 | Grouping keys (`group-none` / `group-by-*`) | Palette only | Groups by name / type / date modified / date created / size and the metadata columns, or does not group (#880 / #1291 / #2570) |
-| [Toggle hidden files](#隠しファイル表示切り替え) | Menu only | Toggles the display of hidden files on and off |
-| [Include Subfolders](#サブフォルダーを含めて表示) | Menu / Palette | Merges all the items underneath into one list / returns to the original folder |
-| [Suspend always-hidden patterns](#常時非表示パターンの一時解除) | Menu / Palette | Releases / resumes, for the session only, the always-hidden patterns common to all folders |
+| [Toggle hidden files](#toggle-hidden-files) | Menu only | Toggles the display of hidden files on and off |
+| [Include Subfolders](#include-subfolders) | Menu / Palette | Merges all the items underneath into one list / returns to the original folder |
+| [Suspend always-hidden patterns](#suspend-always-hidden-patterns) | Menu / Palette | Releases / resumes, for the session only, the always-hidden patterns common to all folders |
 | Pause auto update (`toggle-auto-update`) | Menu / Palette | Pauses / resumes the auto update (the state is not saved. For details, see [Feature Specification §8](../features.md#8-automatic-refresh-and-following-devices)) |
-| [Filter by preset](#プリセットで絞り込み) | Menu / Palette | Adds a built-in condition such as "Modified today", "Modified this month" or "1 MB or larger" to the instant filter |
-| [Toggle held filter](#フィルターの保持を切り替え) | Menu / Palette / `Shift+Enter` (while typing a filter) | Moves the matching word of the instant filter to the held state / releases it |
+| [Filter by preset](#filter-by-preset) | Menu / Palette | Adds a built-in condition such as "Modified today", "Modified this month" or "1 MB or larger" to the instant filter |
+| [Toggle held filter](#toggle-held-filter) | Menu / Palette / `Shift+Enter` (while typing a filter) | Moves the matching word of the instant filter to the held state / releases it |
 | Toggle applying the held filter to operations (`toggle-held-filter-scope`) | Menu / Palette | Switches whether the matching word of the held filter also applies to copy / move and folder size (#2229. For details, see [Feature Specification §3](../features.md#3-search-and-filtering)) |
-| [Switch the displayed columns](#表示する列の切り替え) | Menu only | Toggles the display of each column of the details view on and off |
-| [Toggle the preview](#プレビュー表示切り替え) | `F3` | Toggles the display of the preview pane on and off |
+| [Switch the displayed columns](#switch-displayed-columns) | Menu only | Toggles the display of each column of the details view on and off |
+| [Toggle the preview](#toggle-preview-pane) | `F3` | Toggles the display of the preview pane on and off |
 | Toggle Details Pane (`toggle-info-pane`) | Menu / Palette | Toggles the display of the details pane (the *Details* tab of the preview pane) (#1507) |
 | Toggle Preview in Separate Window (`toggle-preview-window`) | Menu / Palette | Moves the side pane to a floating separate window / returns it to the right dock. No default key (#1443) |
 | Toggle Preview Window Always on Top (`toggle-preview-window-topmost`) | Menu / Palette | Switches whether the separate window is always on top (default ON; #1443) |
 | Switch Side Pane Tab (`switch-side-pane-tab`) | Palette only | Switches the *Details* / *Preview* tab of the preview pane (#1507) |
-| [Advance the preview through files](#プレビューのファイル送り) | Palette / right-click on the preview | Moves what the preview shows to the next / previous file in the same folder (#1408) |
-| [Preview slideshow](#プレビューのスライドショー) | Palette / right-click on the preview | Keeps advancing automatically to the next file at a fixed interval (a toggle between start and stop; #2015) |
+| [Advance the preview through files](#advance-preview-through-files) | Palette / right-click on the preview | Moves what the preview shows to the next / previous file in the same folder (#1408) |
+| [Preview slideshow](#preview-slideshow) | Palette / right-click on the preview | Keeps advancing automatically to the next file at a fixed interval (a toggle between start and stop; #2015) |
 | Pick Preview Text Encoding (`preview-encoding`) | Menu / Palette | Shows the preview text again in the specified encoding (valid only while that file is shown. For details, see [Feature Specification §4](../features.md#4-display-and-views)) |
 | Load the Whole Preview Text (`preview-load-full`) | Menu / Palette | Reads again the text that was cut at the start, up to 8MiB (#2002) |
 | Load the Excluded File into the Preview (`preview-load-excluded`) | Menu / Palette | Loads the text of a file that falls under the exclusion patterns of automatic loading (#1471) |
@@ -688,15 +688,15 @@ the commands that choose the target of a batch operation are called "mark".
 | Fit the Preview Image to the Pane (`preview-fit`) | Menu / Palette | Shows the whole image, fitting it into the frame (fit) |
 | Copy the Preview Image (`preview-copy-image`) | Menu / Palette | Puts the image in the orientation that is visible on the clipboard as `CF_DIB` |
 | Copy the Preview Selection (`preview-copy-text`) | Menu / Palette | Copies the rectangular selection of the preview text (the linear selection if there is none) (#2003) |
-| [Pick Archive File Name Encoding](#書庫の文字コードを指定) | Menu / Palette | Switches the code page used to read the file names of an archive, for that archive only (`archive-encoding`; #1502) |
-| [Enter Archive Password](#書庫のパスワードを入力) | Menu / Palette | Explicitly deposits the key of an encrypted archive (`archive-password`; #2177) |
-| [Apply view settings to all subfolders](#表示設定の一括適用) | Menu only | Recursively applies the view settings of the current folder to everything under it |
-| [Reset View Settings for This Folder](#表示設定を既定に戻す) | Menu / Palette | Discards the individual view settings of the current folder and returns to the default |
-| [Sync panes by path](#ペインのパス同期) | `O` / `Ctrl+O` | Makes the displayed path match the other one of the 2 screens |
-| [Navigation Sync](#ナビゲーション同期) | Menu / Palette | Keeps the opposite pane following later moves (toggle) |
-| [Swap Pane Contents](#ペインの交換) | Palette | Swaps what the left and right panes show |
-| [Open in the Other Pane](#もう一方のペインで開く) | Right-click / Palette | Opens the folder at the cursor position in the other pane while keeping the current location (in single pane, switches to 2 panes and opens; #1496) |
-| [Change the theme](#テーマ変更) | Settings dialog | Switches the color theme |
+| [Pick Archive File Name Encoding](#pick-archive-file-name-encoding) | Menu / Palette | Switches the code page used to read the file names of an archive, for that archive only (`archive-encoding`; #1502) |
+| [Enter Archive Password](#enter-archive-password) | Menu / Palette | Explicitly deposits the key of an encrypted archive (`archive-password`; #2177) |
+| [Apply view settings to all subfolders](#apply-view-settings-to-all-subfolders) | Menu only | Recursively applies the view settings of the current folder to everything under it |
+| [Reset View Settings for This Folder](#reset-view-settings-for-this-folder) | Menu / Palette | Discards the individual view settings of the current folder and returns to the default |
+| [Sync panes by path](#sync-panes-by-path) | `O` / `Ctrl+O` | Makes the displayed path match the other one of the 2 screens |
+| [Navigation Sync](#navigation-sync) | Menu / Palette | Keeps the opposite pane following later moves (toggle) |
+| [Swap Pane Contents](#swap-pane-contents) | Palette | Swaps what the left and right panes show |
+| [Open in the Other Pane](#open-in-the-other-pane) | Right-click / Palette | Opens the folder at the cursor position in the other pane while keeping the current location (in single pane, switches to 2 panes and opens; #1496) |
+| [Change the theme](#change-theme) | Settings dialog | Switches the color theme |
 
 Among the toggle items, the main ones — folder tree / toolbar / status bar / grid view /
 hidden files / preview / details pane / pause of auto update / suspension of always-hidden patterns /
@@ -715,24 +715,24 @@ real state even when the pane, tab or folder is switched
 
 | Command | Key | Summary |
 | :--- | :--- | :--- |
-| [New tab](#タブを新規作成) | `Ctrl+Insert` / `Ctrl+T` | Opens a new tab (by default, the current path) |
-| [Close tab](#タブを閉じる) | `Ctrl+F4` / `Ctrl+W` / middle click | Closes the currently active tab (the right-click menu acts on the tab that was clicked) |
-| [Open in new tab](#新しいタブで開く) | Middle click | Opens the folder at the cursor position in a new background tab |
-| [Previous tab](#前のタブへ移動) | `Ctrl+PageUp` | Switches to the previous tab |
-| [Next tab](#次のタブへ移動) | `Ctrl+PageDown` | Switches to the next tab |
-| [Tab list](#タブの一覧) | `Ctrl+↓` | Narrows down the open tabs and the closed tabs in a list, chooses one and switches to it |
-| [Duplicate tab](#タブを複製) | — | Opens one more tab with the same location, view state and navigation history as the reference tab |
-| [Lock tab](#タブをロック) | — | Makes the reference tab unclosable and diverts moves made in place to a new tab |
-| [Move tab to other pane](#タブを反対のペインへ移動--複製) | — | Moves the reference tab to the other pane (right-click on the tab bar and drag also work; #1417) |
-| [Copy tab to other pane](#タブを反対のペインへ移動--複製) | — | Duplicates the reference tab into the other pane (#1417) |
-| [Rename tab / tab color](#タブ名を変更--タブの色) | — | Gives a custom name and color to the location of the reference tab (from a right-click on the tab bar; #1437) |
-| [Reopen closed tab](#閉じたタブを開き直す) | — | Reopens the tab closed most recently (`reopen-closed-tab`; #1343) |
-| [Close other tabs](#他のタブを閉じる) | — | Closes all tabs other than the reference tab |
-| [Close tabs to the left](#左のタブをすべて閉じる) | — | Closes the tabs to the left of the reference tab |
-| [Close tabs to the right](#右のタブをすべて閉じる) | — | Closes the tabs to the right of the reference tab |
-| [Move tab left / right](#タブを左右へ移動) | — | Reorders the active tab from the keyboard |
-| [Select tab by number](#番号でタブを選択) | — | Switches directly to the 1st to 8th / the last tab |
-| [Tab sets](#タブセット) | — | Saves the tab layout of both panes under a name, and opens (replace / append) or deletes it |
+| [New tab](#new-tab) | `Ctrl+Insert` / `Ctrl+T` | Opens a new tab (by default, the current path) |
+| [Close tab](#close-tab) | `Ctrl+F4` / `Ctrl+W` / middle click | Closes the currently active tab (the right-click menu acts on the tab that was clicked) |
+| [Open in new tab](#open-in-new-tab) | Middle click | Opens the folder at the cursor position in a new background tab |
+| [Previous tab](#previous-tab) | `Ctrl+PageUp` | Switches to the previous tab |
+| [Next tab](#next-tab) | `Ctrl+PageDown` | Switches to the next tab |
+| [Tab list](#tab-list) | `Ctrl+↓` | Narrows down the open tabs and the closed tabs in a list, chooses one and switches to it |
+| [Duplicate tab](#duplicate-tab) | — | Opens one more tab with the same location, view state and navigation history as the reference tab |
+| [Lock tab](#toggle-tab-lock) | — | Makes the reference tab unclosable and diverts moves made in place to a new tab |
+| [Move tab to other pane](#move--copy-tab-to-other-pane) | — | Moves the reference tab to the other pane (right-click on the tab bar and drag also work; #1417) |
+| [Copy tab to other pane](#move--copy-tab-to-other-pane) | — | Duplicates the reference tab into the other pane (#1417) |
+| [Rename tab / tab color](#rename-tab--tab-color) | — | Gives a custom name and color to the location of the reference tab (from a right-click on the tab bar; #1437) |
+| [Reopen closed tab](#reopen-closed-tab) | — | Reopens the tab closed most recently (`reopen-closed-tab`; #1343) |
+| [Close other tabs](#close-other-tabs) | — | Closes all tabs other than the reference tab |
+| [Close tabs to the left](#close-tabs-to-the-left) | — | Closes the tabs to the left of the reference tab |
+| [Close tabs to the right](#close-tabs-to-the-right) | — | Closes the tabs to the right of the reference tab |
+| [Move tab left / right](#move-tab-left--right) | — | Reorders the active tab from the keyboard |
+| [Select tab by number](#select-tab-by-number) | — | Switches directly to the 1st to 8th / the last tab |
+| [Tab sets](#tab-sets) | — | Saves the tab layout of both panes under a name, and opens (replace / append) or deletes it |
 
 ---
 
@@ -745,22 +745,22 @@ menu only one of sign-in and sign-out appears.
 
 | Command | Key | Summary |
 | :--- | :--- | :--- |
-| [Connect to an SMB share](#smb-接続) | Menu only | Enters the host / share and the credentials and connects |
-| [Manage connected SMB shares](#smb-接続) | Menu only | Lists, edits and deletes the saved SMB connections |
-| [Connect to an SFTP server](#sftp-接続) | Menu only | Registers and opens an `sftp://` destination |
-| [Connect to an FTP server](#ftp--ftps-接続) | Menu only | Registers and opens an `ftp://` / `ftps://` destination |
-| [Connect to a WebDAV server](#webdav-接続) | Menu only | Registers and opens a `webdav://` / `davs://` destination |
-| [Connect to S3 / S3-compatible storage](#s3--s3-互換ストレージ接続) | Menu only | Registers and opens an `s3://` / `s3http://` destination |
-| [Connect to a Seafile server](#seafile-接続) | Menu only | Registers and opens a `seafile://` / `seafilehttp://` destination |
-| [Manage Connections](#接続の管理) | Menu only | Lists, creates, edits, disconnects and deletes the saved connections of SFTP / FTP / WebDAV / S3 / Seafile |
-| [Sign in to Microsoft 365](#microsoft-365-ログイン) | Menu only | Connects to SharePoint / OneDrive Business |
-| [Sign out of Microsoft 365](#microsoft-365-ログアウト) | Menu only | Disconnects the Microsoft 365 connection |
-| [Sign in to OneDrive Personal](#onedrive-個人用ログイン) | Menu only | Connects to OneDrive Personal |
-| [Sign out of OneDrive Personal](#onedrive-個人用ログアウト) | Menu only | Disconnects the OneDrive Personal connection |
-| [Sign in to / out of Google Drive](#google-drive-ログイン--ログアウト) | Menu only | Connects to / disconnects from Google Drive |
-| [Sign in to / out of Dropbox](#dropbox-ログイン--ログアウト) | Menu only | Connects to / disconnects from Dropbox |
-| [Sign in to / out of Box](#box-ログイン--ログアウト) | Menu only | Connects to / disconnects from Box |
-| [Manage Cloud Connections](#クラウド接続の管理) | None | Manages enabling / disabling and the credentials of the cloud connections |
+| [Connect to an SMB share](#smb-connect) | Menu only | Enters the host / share and the credentials and connects |
+| [Manage connected SMB shares](#smb-connect) | Menu only | Lists, edits and deletes the saved SMB connections |
+| [Connect to an SFTP server](#sftp-connect) | Menu only | Registers and opens an `sftp://` destination |
+| [Connect to an FTP server](#ftp--ftps-connect) | Menu only | Registers and opens an `ftp://` / `ftps://` destination |
+| [Connect to a WebDAV server](#webdav-connect) | Menu only | Registers and opens a `webdav://` / `davs://` destination |
+| [Connect to S3 / S3-compatible storage](#s3--s3-compatible-storage-connect) | Menu only | Registers and opens an `s3://` / `s3http://` destination |
+| [Connect to a Seafile server](#seafile-connect) | Menu only | Registers and opens a `seafile://` / `seafilehttp://` destination |
+| [Manage Connections](#manage-connections) | Menu only | Lists, creates, edits, disconnects and deletes the saved connections of SFTP / FTP / WebDAV / S3 / Seafile |
+| [Sign in to Microsoft 365](#sign-in-to-microsoft-365) | Menu only | Connects to SharePoint / OneDrive Business |
+| [Sign out of Microsoft 365](#sign-out-of-microsoft-365) | Menu only | Disconnects the Microsoft 365 connection |
+| [Sign in to OneDrive Personal](#sign-in-to-onedrive-personal) | Menu only | Connects to OneDrive Personal |
+| [Sign out of OneDrive Personal](#sign-out-of-onedrive-personal) | Menu only | Disconnects the OneDrive Personal connection |
+| [Sign in to / out of Google Drive](#sign-in-to--out-of-google-drive) | Menu only | Connects to / disconnects from Google Drive |
+| [Sign in to / out of Dropbox](#sign-in-to--out-of-dropbox) | Menu only | Connects to / disconnects from Dropbox |
+| [Sign in to / out of Box](#sign-in-to--out-of-box) | Menu only | Connects to / disconnects from Box |
+| [Manage Cloud Connections](#manage-cloud-connections) | None | Manages enabling / disabling and the credentials of the cloud connections |
 
 ---
 
@@ -768,12 +768,12 @@ menu only one of sign-in and sign-out appears.
 
 | Command | Key | Summary |
 | :--- | :--- | :--- |
-| [Incremental search](#インクリメンタルサーチ) | `Shift+[A-Z]` | Jumps to the item that starts with the typed characters (the modifier key can be changed with `[incremental_search]`) |
-| [Instant filter](#即時フィルター) | `/` | Narrows the displayed list by the typed word |
-| [Search mode](#検索モード) | `S` / `Ctrl+F` | Enters a search word and opens the result as `search://` |
-| [Find empty folders](#空フォルダーを検索) | Menu only | Opens the empty folders under the current folder as a search result |
-| [Search with Saved Filter](#保存したフィルターで検索) | Palette only | Chooses a saved filter and opens the result of searching with its conditions |
-| [Command palette](#コマンドパレット) | `:` | Enters a command name and runs the command |
+| [Incremental search](#incremental-search) | `Shift+[A-Z]` | Jumps to the item that starts with the typed characters (the modifier key can be changed with `[incremental_search]`) |
+| [Instant filter](#instant-filter) | `/` | Narrows the displayed list by the typed word |
+| [Search mode](#search-mode) | `S` / `Ctrl+F` | Enters a search word and opens the result as `search://` |
+| [Find empty folders](#find-empty-folders) | Menu only | Opens the empty folders under the current folder as a search result |
+| [Search with Saved Filter](#search-with-saved-filter) | Palette only | Chooses a saved filter and opens the result of searching with its conditions |
+| [Command palette](#command-palette) | `:` | Enters a command name and runs the command |
 
 ---
 
@@ -781,11 +781,11 @@ menu only one of sign-in and sign-out appears.
 
 | Command | Key | Summary |
 | :--- | :--- | :--- |
-| [Toggle Bookmark](#登録フォルダーのトグル) | `Q` | Adds / removes the current folder to / from the bookmarks |
-| [Bookmarks](#登録フォルダー一覧) | `Ctrl+B` | Opens the dialog that lists the bookmarks |
+| [Toggle Bookmark](#toggle-bookmark) | `Q` | Adds / removes the current folder to / from the bookmarks |
+| [Bookmarks](#bookmarks) | `Ctrl+B` | Opens the dialog that lists the bookmarks |
 | Copy to Folder under a Bookmark (`copy-to-folder-menu`) | Palette only | Chooses the destination from the hierarchical menu of the bookmarks and copies (#1359) |
 | Move to Folder under a Bookmark (`move-to-folder-menu`) | Palette only | Chooses the destination from the hierarchical menu of the bookmarks and moves (#1359) |
-| [Toggle Pinned Folder](#ピン留めのトグル) | `^` | Adds / removes the current folder to / from "Pinned" in the tree |
+| [Toggle Pinned Folder](#toggle-pinned-folder) | `^` | Adds / removes the current folder to / from "Pinned" in the tree |
 
 ---
 
@@ -793,9 +793,9 @@ menu only one of sign-in and sign-out appears.
 
 | Command | Key | Summary |
 | :--- | :--- | :--- |
-| [Open settings](#設定を開く) | Menu only | Opens the settings dialog |
-| [Keyboard shortcuts](#ショートカット一覧) | `F1` | Shows the list of keyboard shortcuts |
-| [About](#バージョン情報) | Menu only | Shows the version information dialog |
+| [Open settings](#open-settings) | Menu only | Opens the settings dialog |
+| [Keyboard shortcuts](#keyboard-shortcuts) | `F1` | Shows the list of keyboard shortcuts |
+| [About](#about) | Menu only | Shows the version information dialog |
 | Notification History (`notifications`) | Menu / Palette | Looks back, in a list, at the toasts that disappeared automatically (#1411) |
 | Job List (`jobs`) | Menu / Palette | Lists the running and waiting jobs and cancels them individually. The results of finished jobs can also be reviewed (#2019 / #2020) |
 | Operation Log (`operation-log`) | Menu / Palette | Lets the record of file operations that went through `JobManager` (including Undo and Redo, and permanent deletion, compression, extraction and sync, which are outside the scope of Undo) be searched and exported even after a restart. The record is `operation_log.jsonl` next to the exe (#1449) |
@@ -808,9 +808,9 @@ menu only one of sign-in and sign-out appears.
 
 | Command | Key | Summary |
 | :--- | :--- | :--- |
-| [New window](#新しいウィンドウ) | Menu only | Opens a new window with the current location as its first tab |
+| [New window](#new-window) | Menu only | Opens a new window with the current location as its first tab |
 | Center Window (`center-window`) | Palette only | Moves the window to the center of the primary monitor (a manual way to bring it back when it has gone off screen; #1419) |
-| [Exit](#アプリ終了) | Menu only | Closes all windows and exits the application (exits without hiding even while stored in the tray) |
+| [Exit](#exit-application) | Menu only | Closes all windows and exits the application (exits without hiding even while stored in the tray) |
 
 ---
 
@@ -820,8 +820,8 @@ menu only one of sign-in and sign-out appears.
 
 #### Operation Target
 
-The target of [Delete](#削除) / [Delete Permanently](#完全削除) / [Rename](#リネーム) /
-[Batch Rename](#一括リネーム) / [Copy](#コピー) / [Move](#移動) is decided by **the side that last
+The target of [Delete](#delete) / [Delete Permanently](#delete-permanently) / [Rename](#rename) /
+[Batch Rename](#batch-rename) / [Copy](#copy) / [Move](#move) is decided by **the side that last
 had focus**. In the file list it is the selected items (the cursor row if nothing is selected); in
 the tree it is the selected tree node.
 
@@ -841,9 +841,9 @@ server.
 
 When the target's file system cannot be resolved (signed out, connection lost, etc.), the operation
 is not performed — the active pane's file system is not used as a substitute. Whichever of
-[Copy](#コピー) / [Move](#移動), [Create Link](#リンク作成),
-[Copy / Move to Bookmarked Folder](#登録フォルダーへコピー--移動), [Delete](#削除),
-[Compress](#圧縮) and [Rename](#リネーム) it comes from, the user is told with the **same single
+[Copy](#copy) / [Move](#move), [Create Link](#create-link),
+[Copy / Move to Bookmarked Folder](#copy--move-to-bookmarked-folder), [Delete](#delete),
+[Compress](#compress) and [Rename](#rename) it comes from, the user is told with the **same single
 message** (#2115; if each entry point had its own wording, a silent no-op would return whenever an
 entry point is added). In a cross-aggregated list (`pinned://` / `tag://{id}`) the file system is
 resolved per row, so the message adds **the number of rows that could not be resolved and the name of
@@ -866,7 +866,7 @@ before. The following can be done inside a ZIP.
   folder, new file, rename, duplicate, move (into an archive, out of an archive, within an archive),
   and changing the modified time (there are no created or accessed times).
 - Delete **does not go through the Recycle Bin and cannot be restored** (treated the same as
-  permanent deletion). A delete inside an archive is not covered by [Undo](#取り消し), and a copy
+  permanent deletion). A delete inside an archive is not covered by [Undo](#undo), and a copy
   into an archive cannot be undone either. A move from local into an archive can be undone (it reads
   back from the archive and deletes the archive side).
 - Changing attributes, Unblock, and creating links are not supported. Renaming an in-archive node on
@@ -882,8 +882,8 @@ before. The following can be done inside a ZIP.
   character encoding) and compressed data do not change. If another program has the archive open, the
   replacement fails and the archive is unchanged.
 
-**The creating commands that write into the current folder** ([New Folder](#新規フォルダー作成),
-[New File](#新規ファイル作成)) additionally reject **synthetic views that have no entity**, such as
+**The creating commands that write into the current folder** ([New Folder](#new-folder),
+[New File](#new-file)) additionally reject **synthetic views that have no entity**, such as
 search results and tag lists (including the case where the current `as_writable()` can return true,
 because the base file system delegated to is writable) (#2256). The decision checks whether it is a
 synthetic view first and then looks at `as_writable()` — search results delegate to the base and
@@ -891,29 +891,29 @@ return true, so `as_writable()` alone cannot tell them apart, and tag aggregatio
 checking it later would produce the "read-only" message (so that both synthetic views show the same
 message).
 
-**[Duplicate](#複製) is an exception** (#2261). In search results the destination is the original
+**[Duplicate](#duplicate) is an exception** (#2261). In search results the destination is the original
 parent folder of each item rather than the current folder, so a synthetic view is not rejected across
 the board — only the tag list (where the source file system differs per item) is still rejected.
 
 The target commands are the following.
 
-- Those that write into the current folder: [New Folder](#新規フォルダー作成),
-  [Move Selection to New Folder](#選択項目を新しいフォルダーへ移動), [New File](#新規ファイル作成),
-  [Paste from Clipboard](#クリップボードから貼り付け)
-- Those that write into a chosen **subfolder**: [Paste into Selected Folder](#選択フォルダーへ貼り付け)
+- Those that write into the current folder: [New Folder](#new-folder),
+  [Move Selection to New Folder](#move-selection-to-new-folder), [New File](#new-file),
+  [Paste from Clipboard](#paste-from-clipboard)
+- Those that write into a chosen **subfolder**: [Paste into Selected Folder](#paste-into-selected-folder)
   (the decision is made not on the current folder but on the file system resolved from the chosen row)
-- Those that delete or rewrite the target itself: [Delete](#削除), [Delete Permanently](#完全削除),
-  [Rename](#リネーム) (including [edit in place](#その場編集)), [Batch Rename](#一括リネーム),
-  [Duplicate](#複製), [Change Timestamp](#タイムスタンプ変更), [Move](#移動),
-  [Move Keeping Folders](#階層を保ってコピー--階層を保って移動),
-  [Move Flattening Folders](#階層を畳んでコピー--階層を畳んで移動)
+- Those that delete or rewrite the target itself: [Delete](#delete), [Delete Permanently](#delete-permanently),
+  [Rename](#rename) (including [edit in place](#rename-edit-in-place)), [Batch Rename](#batch-rename),
+  [Duplicate](#duplicate), [Change Timestamp](#change-timestamp), [Move](#move),
+  [Move Keeping Folders](#copy-keeping-folders--move-keeping-folders),
+  [Move Flattening Folders](#copy-flattening-folders--move-flattening-folders)
 
 **Only in the Recycle Bin list, the delete commands are outside this restriction.** Items in the
 Recycle Bin do not pass through the write capability, but they can be permanently deleted with the
 shell's `delete` verb (the verbs of a Recycle Bin item that can be confirmed on a real machine are
-the four `undelete` / `cut` / `delete` / `properties`). [Delete](#削除) and
-[Delete Permanently](#完全削除) are enabled in the Recycle Bin, and both are in fact permanent
-deletion through the shell. **[Rename](#リネーム) and [Batch Rename](#一括リネーム) stay grayed
+the four `undelete` / `cut` / `delete` / `properties`). [Delete](#delete) and
+[Delete Permanently](#delete-permanently) are enabled in the Recycle Bin, and both are in fact permanent
+deletion through the shell. **[Rename](#rename) and [Batch Rename](#batch-rename) stay grayed
 out** — there is no `rename` verb, so enabling them would only make them pressable and nothing would
 happen. Move, Duplicate and Change Timestamp stay grayed out for the same reason.
 
@@ -934,7 +934,7 @@ operation with a path and a file system that do not match.
 
 So the second stage (at run time) is always decided regardless of where the focus is. The same goes
 for routes that call with the target's file system stated explicitly, such as deleting from the
-results of [Find Duplicate Files](#重複ファイルの検索).
+results of [Find Duplicate Files](#find-duplicate-files).
 
 Only the first stage (grayed-out display) is an exception: **it does not decide when the target is a
 tree node**. Resolving the node's file system requires going through the router, and for an archive
@@ -942,7 +942,7 @@ that would mean opening the entity. This decision runs every time the menu opens
 selection changes, so it cannot be put there. The result is that the item is not grayed out and the
 command runs and returns with a warning toast.
 
-[Copy](#コピー) and [Copy to Clipboard](#クリップボードにコピー) are not subject to the restriction.
+[Copy](#copy) and [Copy to Clipboard](#copy-to-clipboard) are not subject to the restriction.
 They **take things out of** a read-only location and no writing occurs.
 
 #### Confirmation Policy
@@ -958,19 +958,19 @@ each command below applies as is.
   user is asked just before the transfer, e.g. `Copy { $count } item(s) to "{ $dest }"?`. Because
   this confirmation sits at the merge point of transfers, it appears not only for keys and menus but
   also for **drag & drop, paste, transfer to a bookmarked folder, and
-  [Move Selection to New Folder](#選択項目を新しいフォルダーへ移動)**. It does not appear for the
-  restoring transfer of [Undo](#取り消し). The confirmation for deleting an item in the Recycle Bin
-  and the one for [Empty Recycle Bin](#ごみ箱を空にする) are shown by Windows, so this setting cannot
-  turn them off. [Compress](#圧縮) and [Extract](#展開) have no dedicated toggle — a destination input
+  [Move Selection to New Folder](#move-selection-to-new-folder)**. It does not appear for the
+  restoring transfer of [Undo](#undo). The confirmation for deleting an item in the Recycle Bin
+  and the one for [Empty Recycle Bin](#empty-recycle-bin) are shown by Windows, so this setting cannot
+  turn them off. [Compress](#compress) and [Extract](#extract) have no dedicated toggle — a destination input
   dialog is always shown before either runs, so layering one on top would ask the same question twice
   (the route that takes items out of an archive goes through a transfer, so the copy toggle applies).
-  It also does not appear for [Synchronize folders](#フォルダーの同期) (that is a separate mechanism
+  It also does not appear for [Synchronize folders](#synchronize-folders) (that is a separate mechanism
   that shows the differences as a list and gets approval before running; **decided to be a permanent
-  exception**, #1916). [Duplicate](#複製) does not go through the merge point of transfers, but
+  exception**, #1916). [Duplicate](#duplicate) does not go through the merge point of transfers, but
   **`before_copy` does apply** — for one item the name input dialog doubles as the approval, so it is
   not layered, and only for several items the user is asked `Duplicate { $count } item(s)?` (#1924;
   duplicate is also listed on the unattended-mode side, but that is a separate matter).
-  **Only [Move Selection to New Folder](#選択項目を新しいフォルダーへ移動) asks after the folder is
+  **Only [Move Selection to New Folder](#move-selection-to-new-folder) asks after the folder is
   created** — because it submits the transfer after receiving the completion notification of the
   creation. If the user declines, an empty folder is left.
 - **Default behavior when nothing is marked** (`unmarked_action`). The default `"operate"` is exactly
@@ -978,19 +978,19 @@ each command below applies as is.
   the target". `"mark"` only marks the cursor position and does not start the operation (pressing
   again executes it), and `"nothing"` does nothing. It applies only to **file operations that consume
   the mark set as their target**; commands that look only at the one item at the cursor position, such
-  as [Execute](#ファイルの実行), [Edit](#編集) and [Show Properties](#プロパティ表示), do not change.
+  as [Execute](#execute), [Edit](#edit) and [Show Properties](#properties), do not change.
   **Even when the folder tree has focus, only the commands whose target is a tree node pass through**;
-  [Duplicate](#複製), [Split File](#ファイルの分割), [Join Files](#ファイルの結合),
-  [Change Attributes](#属性変更) and [Change Timestamp](#タイムスタンプ変更) have the file list fixed as
-  their target, so they apply regardless of focus. [Extract](#展開) is fixed to the file list **only
+  [Duplicate](#duplicate), [Split File](#split-file), [Join Files](#join-files),
+  [Change Attributes](#change-attributes) and [Change Timestamp](#change-timestamp) have the file list fixed as
+  their target, so they apply regardless of focus. [Extract](#extract) is fixed to the file list **only
   while inside an archive** (taking items out of an archive targets only the selection in the list).
   When the cursor is on `..`, nothing is marked either (`..` is not a target of operations).
 - **Confirmation of the destination** (`ask_transfer_destination`; #1403). Off by default. When on,
-  the destination input dialog is also shown for two-pane [Copy](#コピー) / [Move](#移動) (including
+  the destination input dialog is also shown for two-pane [Copy](#copy) / [Move](#move) (including
   the keeping-folders / flattening variants). The initial value is the opposite pane. **It applies
   only to this entry point** — drag & drop, paste,
-  [Copy / Move to Bookmarked Folder](#登録フォルダーへコピー--移動) and
-  [Move Selection to New Folder](#選択項目を新しいフォルダーへ移動) do not show it, because the
+  [Copy / Move to Bookmarked Folder](#copy--move-to-bookmarked-folder) and
+  [Move Selection to New Folder](#move-selection-to-new-folder) do not show it, because the
   destination is decided by the operation itself. It applies independently of the confirmation before
   an operation. **The use of stopping an accidental drop (the Tablacus `confirmdrop` equivalent that a
   follow-up comment on #1403 named) is covered not by this setting but by `before_copy` /
@@ -1002,7 +1002,7 @@ each command below applies as is.
 
 Note that this setting is not reflected in the grayed-out display of commands. "It could run but
 cannot be pressed" does more harm, which is the same judgment as the first stage of
-[Read-Only Locations](#読み取り専用の場所).
+[Read-Only Locations](#read-only-locations).
 
 #### Copy
 
@@ -1028,7 +1028,7 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
     everything else, so it takes effect on all the same routes as unattended mode (#1448). Drag & drop,
     paste and transfer to a bookmarked folder have no place to choose it, so they stay with the
     unattended mode of the setting.
-  - When the dialog is opened from [Copy As](#別名でコピー--別名で移動), a "Name" row is also added to
+  - When the dialog is opened from [Copy As](#copy-as--move-as), a "Name" row is also added to
     this dialog (#1473). It is not shown with a plain `C` / `M`.
   - The copy destination input dialog also has a **"Verify after copying" check** (#1387; in the move
     dialog it becomes "Verify before deleting the source", whose initial value is
@@ -1067,10 +1067,10 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
     confirmation dialog** (unattended mode, #1448). The choices are "Overwrite", "Skip", "Keep both"
     and "Keep the newer one", and the default `"off"` is the behavior of asking every time described
     above. The rules of application are as follows:
-    - **It applies only to copy and move and to their [redo](#やり直し)**. The restoring transfer of
-      [Undo](#取り消し) asks for confirmation regardless of the setting (silently handling an existing
+    - **It applies only to copy and move and to their [redo](#redo)**. The restoring transfer of
+      [Undo](#undo) asks for confirmation regardless of the setting (silently handling an existing
       item at the restore destination would make Undo a second destruction). It does not apply to
-      [Duplicate](#複製), [Synchronize folders](#フォルダーの同期) or [Extract](#展開).
+      [Duplicate](#duplicate), [Synchronize folders](#synchronize-folders) or [Extract](#extract).
     - **With "Keep the newer one", an item whose modified time cannot be obtained on even one side is
       skipped** (so is an item with the same time). **The tolerance does not apply to this decision**
       (#1485) — local-to-local is left to `FOFX_KEEPNEWERFILE` and it is Windows that compares the
@@ -1169,7 +1169,7 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
     unboundedly deep, and even when it can be followed all the way, the entity at the link target would
     be transferred twice. However, **only the origin that the user explicitly chose is descended into
     once even if it is itself a reparse point** (the same rule as
-    [Calculate folder size](#フォルダーサイズの計算); creating only an empty folder for "I want to copy
+    [Calculate folder size](#calculate-folder-size); creating only an empty folder for "I want to copy
     this junction" is not an answer).
   - **However, a reparse point whose contents can be read transparently is not skipped but carried as
     an entity** (#2402). The target is Windows Server deduplication (tag `0x80000013`) files; OneDrive
@@ -1178,9 +1178,9 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
     that are not name surrogates (DFS link, HSM, AppExecLink, AF_UNIX socket, etc.) are skipped like
     links. In an environment without the filter responsible for deduplication (for example a
     deduplicated volume was re-attached), that file cannot be read and stops as a failure — a visible
-    failure is chosen over silently skipping. The same rule also applies to [Move](#移動),
-    [Copy / Move Flattening Folders](#階層を畳んでコピー--階層を畳んで移動),
-    [Synchronize folders](#フォルダーの同期), [Find Duplicate Files](#重複ファイルの検索) and sending
+    failure is chosen over silently skipping. The same rule also applies to [Move](#move),
+    [Copy / Move Flattening Folders](#copy-flattening-folders--move-flattening-folders),
+    [Synchronize folders](#synchronize-folders), [Find Duplicate Files](#find-duplicate-files) and sending
     out to the outside by drag & drop.
   - **In a local-to-local copy, the ACL of the copy is only what is inherited from the destination
     folder**. Neither the explicit (non-inherited) ACEs the source had nor the inherited ACEs it had
@@ -1212,7 +1212,7 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
     so as not to make the user carry again what was carried, and the place to fix it is Windows
     Properties.
   - **NextFiler does not change the owner**. A copy / duplicate creates a new object at the
-    destination, so the owner becomes the user who operated, and a [Move](#移動) re-links the same
+    destination, so the owner becomes the user who operated, and a [Move](#move) re-links the same
     object, so the owner stays as it is. How it behaves when transferring an item owned by another user
     has not been verified (setting the owner to another user itself requires administrator rights, so
     material cannot be created).
@@ -1308,7 +1308,7 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
           (`timestamp_change_support()` is `None`).
     - **What is under a reparse point is out of scope** (the scan of the source does not descend into
       links, so it stays at the transfer time).
-    - It does not apply to [Duplicate](#複製). [Synchronize folders](#フォルダーの同期) is out of scope
+    - It does not apply to [Duplicate](#duplicate). [Synchronize folders](#synchronize-folders) is out of scope
       for folders, but **the modified time of files is preserved in sync as well** (because it goes
       through the same streaming route. If it were not preserved, a file copied by sync would keep
       showing up in the next comparison as a difference where "the source is older").
@@ -1323,20 +1323,20 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
   - In single-pane view, a destination folder path input dialog is shown.
   - In two-pane view, the folder path of the opposite pane becomes the destination folder path.
   - The destination input dialog when the setting `[confirmations] ask_transfer_destination` is enabled
-    is the same as [Copy](#コピー) (including the "Conflict" combo, #2017). The "Name" row (#1473) when
-    opened from [Move As](#別名でコピー--別名で移動) is also the same as [Copy](#コピー).
+    is the same as [Copy](#copy) (including the "Conflict" combo, #2017). The "Name" row (#1473) when
+    opened from [Move As](#copy-as--move-as) is also the same as [Copy](#copy).
   - While moving, a progress dialog is shown and canceling is possible.
   - If the destination folder does not exist, the folder is created automatically.
   - If a file with the same name exists in the destination folder, the same overwrite confirmation
-    dialog as [Copy](#コピー) is shown. The handling of unattended mode (`[file_operations]
-    unattended`) is also the same as [Copy](#コピー).
+    dialog as [Copy](#copy) is shown. The handling of unattended mode (`[file_operations]
+    unattended`) is also the same as [Copy](#copy).
   - **In a move within the same volume, a reparse point is carried as a link** (the destination also
     stays a junction / symbolic link, and the entity at the link target remains in its original
     place). The handling of a move across volumes is left to the OS shell transfer and is not
     specified.
   - **When moving to a destination that does not go through the OS shell transfer, such as
     cloud / SFTP / FTP / WebDAV, reparse points underneath are skipped, the same as
-    [Copy](#コピー). If even one link was skipped, the source of that top-level item is left
+    [Copy](#copy). If even one link was skipped, the source of that top-level item is left
     undeleted.** This is because if the source were deleted without carrying the link, the junction
     itself would silently disappear even though the entity at the link target is unharmed (handled the
     same as when files that were "skipped" in the overwrite confirmation remain underneath). An item
@@ -1344,9 +1344,9 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
     as a failure; #2625).
   - **In a move within the same volume, the times of a folder are carried as they are as well** (the OS
     re-links the same object; measured). In a move across volumes / file systems, as with
-    [Copy](#コピー), the modified time of a folder becomes the transfer time, and it is covered by the
+    [Copy](#copy), the modified time of a folder becomes the transfer time, and it is covered by the
     setting `[file_operations] preserve_dir_timestamps` (the rules are the same as
-    [Copy](#コピー)).
+    [Copy](#copy)).
   - **In a move within the same volume, explicit (non-inherited) ACEs are carried to the destination as
     they are.** Only inherited ACEs are re-applied from the destination folder (the inherited ACEs
     received from the source do not remain). This is because a same-volume move is a re-linking of the
@@ -1360,42 +1360,42 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
     blocking, drops the explicit ACEs, and aligns to the inheritance of the destination folder** (the
     same state as turning inheritance back on in Windows Properties). The default is `"keep"`, which is
     as described above. The scope of application and the handling when it could not be applied are the
-    same as [Copy](#コピー).
+    same as [Copy](#copy).
   - **A move whose permissions were adjusted with this setting also gets its permissions restored by
-    [Undo](#取り消し)**. A move is a re-linking of the same object, so restoring only the position and
+    [Undo](#undo)**. A move is a re-linking of the same object, so restoring only the position and
     leaving the permissions would leave "the blocking of the private folder released even though it was
     undone". What is written back is the explicit ACEs and the blocking of the adjusted item, and the
     values recorded at transfer time are used (even if the setting is changed later, that move is
-    restored as recorded). [Copy](#コピー) sends the destination to the Recycle Bin on Undo, so the
+    restored as recorded). [Copy](#copy) sends the destination to the Recycle Bin on Undo, so the
     adjustment disappears with it.
   - The handling of the owner and the scope for which the ACL is specified (limited to local NTFS to
-    local NTFS on the same volume) are the same as [Copy](#コピー).
+    local NTFS on the same volume) are the same as [Copy](#copy).
   - If the destination folder is the same as the current folder, nothing is done.
-  - It cannot be executed when the source is a [read-only location](#読み取り専用の場所) (because a
-    move involves deleting the source). [Copy](#コピー) can still be done in the same situation.
+  - It cannot be executed when the source is a [read-only location](#read-only-locations) (because a
+    move involves deleting the source). [Copy](#copy) can still be done in the same situation.
 
 #### Copy Keeping Folders / Move Keeping Folders
 
-- **Behavior**: Carries to the same target and the same destination as [Copy](#コピー) /
-  [Move](#移動), but instead of lining them up directly under the destination, it **creates a
+- **Behavior**: Carries to the same target and the same destination as [Copy](#copy) /
+  [Move](#move), but instead of lining them up directly under the destination, it **creates a
   subfolder for each location that the list shows** and places the items there.
 - **Details**:
   - The location is **the folder of that file as seen from the origin of the search**, shown in the
-    "Location" column of [Search](#検索モード) results. If you select `src\a\x.rs` and `src\b\x.rs` from
+    "Location" column of [Search](#search-mode) results. If you select `src\a\x.rs` and `src\b\x.rs` from
     the results of a search originating at `C:\proj` and copy them keeping folders to `D:\out`, they
-    become `D:\out\src\a\x.rs` and `D:\out\src\b\x.rs`. A plain [Copy](#コピー) would give
+    become `D:\out\src\a\x.rs` and `D:\out\src\b\x.rs`. A plain [Copy](#copy) would give
     `D:\out\x.rs` as the destination for both, so the one carried later would go through the
     overwrite confirmation.
   - **The list side decides the location** (it uses the same value as the "Location" column of
-    [Search](#検索モード) results). The approach of working out a common parent folder from the paths of
+    [Search](#search-mode) results). The approach of working out a common parent folder from the paths of
     the selected items is not taken — in Google Drive / Box the path of an item is an ID and the parent
     cannot be followed, and if drives or file systems are mixed, the common parent itself does not
     exist.
-  - Therefore **a list that has no location gives the same result as a plain [Copy](#コピー) /
-    [Move](#移動)**. An ordinary folder list and a `pinned://` list fall under this (each item of
+  - Therefore **a list that has no location gives the same result as a plain [Copy](#copy) /
+    [Move](#move)**. An ordinary folder list and a `pinned://` list fall under this (each item of
     `pinned://` is its own origin, so there is no subfolder to create under the destination).
-  - **The cross-aggregated tag list (`tag://{id}`) also falls back to a plain [Copy](#コピー) /
-    [Move](#移動).** What the "Location" column shows here is not relative to an origin but **an
+  - **The cross-aggregated tag list (`tag://{id}`) also falls back to a plain [Copy](#copy) /
+    [Move](#move).** What the "Location" column shows here is not relative to an origin but **an
     absolute location** (`C:\work\docs` or `sftp://alice@host:22/home/alice`), and reproducing it under
     the destination has no meaning.
   - Intermediate folders are created **only as many as there are distinct locations**. However many
@@ -1412,40 +1412,40 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
     chosen as the destination (copying `C:\src\a\x.txt` in the search results of `C:\src` keeping
     folders to `C:\src` gives `C:\src\a\x.txt` = the original place).
   - The overwrite confirmation, progress, canceling and the handling of reparse points at the
-    destination are the same as [Copy](#コピー) / [Move](#移動). Only the place where things are created
+    destination are the same as [Copy](#copy) / [Move](#move). Only the place where things are created
     differs; the way of carrying does not change.
-  - What [Undo](#取り消し) restores is **only the carried items**. The intermediate folders created along
+  - What [Undo](#undo) restores is **only the carried items**. The intermediate folders created along
     the way remain (they remain as folders with empty contents, and deleting them is left to the
-    user's operation). [Redo](#やり直し) carries again **with the same placement** (it does not line
+    user's operation). [Redo](#redo) carries again **with the same placement** (it does not line
     them up directly under the destination again).
-  - It appears in the command palette under the same condition as [Copy](#コピー) / [Move](#移動) (when
+  - It appears in the command palette under the same condition as [Copy](#copy) / [Move](#move) (when
     there is a target). It also appears when the tree has focus, but a tree selection has no location,
-    so the result is the same as a plain [Copy](#コピー) / [Move](#移動).
+    so the result is the same as a plain [Copy](#copy) / [Move](#move).
   - It has no default key assignment. To use it, call it from the command palette or `[keybindings]`.
     When assigned in `[keybindings]`, the assignment works only when the file list has focus.
 
 #### Copy Flattening Folders / Move Flattening Folders
 
 - **Behavior**: Carries to **the same target and the same destination** as
-  [Copy Keeping Folders / Move Keeping Folders](#階層を保ってコピー--階層を保って移動), but instead of
+  [Copy Keeping Folders / Move Keeping Folders](#copy-keeping-folders--move-keeping-folders), but instead of
   creating subfolders, it **joins the location with a separator and puts it at the head of the file
   name**, and lines the files up directly under the destination. It gathers scattered files in one
   place while keeping the hierarchy they came from as a name.
 - **Details**:
-  - The definition of the location is the same as [Copy Keeping Folders](#階層を保ってコピー--階層を保って移動).
+  - The definition of the location is the same as [Copy Keeping Folders](#copy-keeping-folders--move-keeping-folders).
     If you select `src\a\x.rs` and `src\b\x.rs` from the results of a search originating at `C:\proj`
     and copy them flattening folders to `D:\out`, they become `D:\out\src_a_x.rs` and
-    `D:\out\src_b_x.rs`. A plain [Copy](#コピー) would give `D:\out\x.rs` as the destination for both,
+    `D:\out\src_b_x.rs`. A plain [Copy](#copy) would give `D:\out\x.rs` as the destination for both,
     so the one carried later would go through the overwrite confirmation.
   - **The separator can be set** (`file_operations.flatten_separator`, `_` by default). It must be a
     single character that can be used in a file name, and any other spelling returns to the default.
   - **In a list that has no location, the selected files give the same result as a plain
-    [Copy](#コピー) / [Move](#移動)**. An ordinary folder list, a `pinned://` list and a tree selection
+    [Copy](#copy) / [Move](#move)**. An ordinary folder list, a `pinned://` list and a tree selection
     fall under this, because there is no hierarchy to flatten. **However, when a folder is selected, it
     descends underneath** (see "When a folder is selected" below) — having no location is a matter of
     the list side, and the hierarchy inside the folder exists separately from it.
-  - **The cross-aggregated tag list (`tag://{id}`) also falls back to a plain [Copy](#コピー) /
-    [Move](#移動)**. The reason is the same as [Copy Keeping Folders](#階層を保ってコピー--階層を保って移動):
+  - **The cross-aggregated tag list (`tag://{id}`) also falls back to a plain [Copy](#copy) /
+    [Move](#move)**. The reason is the same as [Copy Keeping Folders](#copy-keeping-folders--move-keeping-folders):
     the location here is an absolute place, and putting it at the head of a name has no meaning.
   - **An item whose flattened result would not be a file name is placed under the source's name as it
     is.** A location that came from a file system that allows `/` `:` `*` `?` and so on in names, like
@@ -1466,9 +1466,9 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
   - **Empty folders underneath do not appear at the destination**, because what is gathered is files.
     It does not descend into reparse points (junctions / symbolic links) below the origin, and the
     files beyond them are not carried either (those whose contents can be read transparently, such as
-    deduplicated files, are carried; the same rule as [Copy](#コピー)). To lift **only one level, without
+    deduplicated files, are carried; the same rule as [Copy](#copy)). To lift **only one level, without
     changing the name**, rather than all levels underneath, use
-    [Lift Folder Contents](#フォルダーの中身を引き上げ).
+    [Lift Folder Contents](#lift-folder-contents).
   - **When moving flattening folders, source folders that became empty are deleted** (#2029). Files
     underneath are moved one by one, so after carrying, the marked folder and the subfolders
     underneath are cleaned up in **deepest-first order with a "delete only when empty" deletion**.
@@ -1478,15 +1478,15 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
     deleted (the operation gathers the files underneath, so the container disappearing as well is the
     expected result). On file systems that do not have this deletion (Google Drive / Dropbox / OneDrive
     / SharePoint / WebDAV / Seafile / MEGA, which only have an API that deletes everything underneath),
-    the container remains, and the user [deletes](#削除) the no-longer-needed container. It is also left
+    the container remains, and the user [deletes](#delete) the no-longer-needed container. It is also left
     when the origin is a junction / symbolic link (a link would disappear even if the link target is not
     empty). It is not deleted for a move that was undone or interrupted.
   - When flattened results end up with the same name (`a\b_c.txt` and `a_b\c.txt`), they go through the
     ordinary overwrite confirmation.
   - The overwrite confirmation, progress, canceling and the handling of reparse points at the
-    destination are the same as [Copy](#コピー) / [Move](#移動). Only the name placed differs; the way
+    destination are the same as [Copy](#copy) / [Move](#move). Only the name placed differs; the way
     of carrying does not change.
-  - [Undo](#取り消し) restores the carried items, and [Redo](#やり直し) carries again **under the same
+  - [Undo](#undo) restores the carried items, and [Redo](#redo) carries again **under the same
     name** (it does not return to the source's name).
   - When gathering by selecting a folder, the tags attached to the files underneath follow to the
     destination under the flattened name (#1319). At submission only the folder is known, so the
@@ -1494,18 +1494,18 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
     time (from the real name of the folder, the real-name sequence of the location and the real name).
     Under a folder for which the list carried a location (search results), the original hierarchy
     cannot be built, so it does not follow.
-  - **[Move Flattening Folders](#階層を畳んでコピー--階層を畳んで移動) with a folder selected can also be
+  - **[Move Flattening Folders](#copy-flattening-folders--move-flattening-folders) with a folder selected can also be
     undone** (#2030 / #2033). Undo restores each file **to its original name in its original
     hierarchy**, and a container that had disappeared is recreated when restoring (#2029). However,
-    an empty subfolder that had no file underneath is not restored, and if [Redo](#やり直し) is done
+    an empty subfolder that had no file underneath is not restored, and if [Redo](#redo) is done
     after the Undo, the recreated container remains (Redo only carries the files again and does not
     clean up containers). When the list carries a location (search results / tag aggregation), and when
     the original name contains a spelling that cannot be interpreted as a one-level child, the original
     hierarchy cannot be built, so it cannot be undone (the record remains but has no reverse
-    operation). **[Copy Flattening Folders](#階層を畳んでコピー--階層を畳んで移動) can always be
+    operation). **[Copy Flattening Folders](#copy-flattening-folders--move-flattening-folders) can always be
     undone** — its Undo only sends what was created at the destination to the Recycle Bin, so it can be
     undone correctly even after gathering what is underneath.
-  - It appears in the command palette under the same condition as [Copy](#コピー) / [Move](#移動) (when
+  - It appears in the command palette under the same condition as [Copy](#copy) / [Move](#move) (when
     there is a target). **When the tree has focus, it descends under the selected folder** (a tree
     selection has no location, so there is no location to put at the head of the name, and the
     flattening starts from the folder's own name).
@@ -1524,14 +1524,14 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
     pane; the current folder for a single pane)", "Name (initial value is the name of the selected
     item; **the focus at the time of opening is here**)" and "Conflict (#2017)".
   - Confirming with the name left empty or left as the original name gives the same result as a plain
-    [Copy](#コピー) / [Move](#移動) (a use that changes only the destination). A spelling that cannot be
+    [Copy](#copy) / [Move](#move) (a use that changes only the destination). A spelling that cannot be
     a name in Windows (`* ? " < > |`, reserved device names, a trailing dot or space) is refused with
     "Invalid file name: {$name}" without being submitted.
   - If only the name is changed with the destination being the current folder, the result is the same as
-    [Duplicate](#複製) (placing it under another name in the same place).
+    [Duplicate](#duplicate) (placing it under another name in the same place).
   - The change of name is carried by `TransferSource::dest_name` of the job layer (the same entry as the
-    flatten copy of #1479), so the confirmation of same-name conflicts, [Undo](#取り消し) /
-    [Redo](#やり直し), tag following (#1319) and retry from the completion list (#1904) are the same as
+    flatten copy of #1479), so the confirmation of same-name conflicts, [Undo](#undo) /
+    [Redo](#redo), tag following (#1319) and retry from the completion list (#1904) are the same as
     a plain copy / move.
   - It is not put in the menu bar. It is called from `copy-as` / `move-as` (aliases `copy-rename` /
     `move-rename`) in the command palette and from `[keybindings]`. There is no default key assignment.
@@ -1544,7 +1544,7 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
 - **Details**:
   - A selected **folder** carries only the files underneath that match the condition, **keeping the
     hierarchy** (the expansion of the contents uses the same mechanism as when the
-    [held filter](#フィルターの保持を切り替え) is also applied to operations, #2229). **Files selected
+    [held filter](#toggle-held-filter) is also applied to operations, #2229). **Files selected
     directly** in the list are carried only if they match the condition — selecting everything and
     choosing "Images" carries only the images. The same condition also works on a folder selected in
     the tree.
@@ -1577,8 +1577,8 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
     checking the condition.
   - How the destination is decided (the opposite pane for two panes, the destination input dialog for a
     single pane or `ask_transfer_destination`), the refusal of a root and the refusal of a move from a
-    read-only location are the same as [Copy](#コピー) / [Move](#移動).
-  - Deletion is handled separately by [Delete with Saved Filter](#条件付き削除) (the way the confirmation
+    read-only location are the same as [Copy](#copy) / [Move](#move).
+  - Deletion is handled separately by [Delete with Saved Filter](#delete-with-saved-filter) (the way the confirmation
     is shown differs).
   - When there are 0 registrations, one disabled line ("No saved filters (add one in Settings > Filter >
     Presets)") is shown in the popup.
@@ -1619,7 +1619,7 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
     it returns silently without opening the dialog.
   - It is independent of the held filter and of the mask of Copy Filtered / Move Filtered, and does not
     stack. How the destination is decided, the refusal of a root and the refusal of a move from a
-    read-only location are the same as [Copy](#コピー) / [Move](#移動). In addition, a transfer whose
+    read-only location are the same as [Copy](#copy) / [Move](#move). In addition, a transfer whose
     destination is the selected folder itself or something underneath it is refused before the
     confirmation (a folder with exclusions is decomposed and carried file by file, so the shell's
     refusal to "copy into itself" does not work).
@@ -1635,7 +1635,7 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
 - **Behavior**: Moves **only the direct children** of the selected folders (several allowed) as they are
   into the current folder, and deletes the folders that became empty (#1439; equivalent to Tablacus
   Explorer's `movecontentup` / Files's Flatten). Unlike
-  [Move Flattening Folders](#階層を畳んでコピー--階層を畳んで移動), it does not descend through every
+  [Move Flattening Folders](#copy-flattening-folders--move-flattening-folders), it does not descend through every
   level underneath, and it does not change names.
 - **Details**:
   - The target is **only the selection in the file list**. A folder selected in the tree is not a
@@ -1646,7 +1646,7 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
   - It refuses if a root (directly under a drive, etc.) is mixed into the selection. If **even one
     non-folder is mixed into the selection**, it refuses with "Lift Folder Contents works only on
     folders". It also refuses, for the same reason as a move, when the destination is a
-    [read-only location](#読み取り専用の場所) (a nested archive, inside an archive other than ZIP,
+    [read-only location](#read-only-locations) (a nested archive, inside an archive other than ZIP,
     etc.).
   - **The confirmation is always shown regardless of the `[confirmations]` setting.** It is treated as
     a destructive operation that involves deleting empty folders, and even if `before_move` is enabled,
@@ -1667,17 +1667,17 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
     empty" deletion** (#2029). If a child that could not be carried or a skipped child remains, the
     container stays. On file systems that do not have this deletion (Google Drive, Dropbox, OneDrive,
     SharePoint, WebDAV, Seafile, MEGA), the container remains, and the user
-    [deletes](#削除) the no-longer-needed container. When the container is a junction / symbolic link,
-    it is not deleted. The container is not deleted even for an interrupted lift. [Copy](#コピー) has no
+    [deletes](#delete) the no-longer-needed container. When the container is a junction / symbolic link,
+    it is not deleted. The container is not deleted even for an interrupted lift. [Copy](#copy) has no
     lift (it is a move-only operation).
-  - [Undo](#取り消し) returns each carried child into the original container. A container that had
+  - [Undo](#undo) returns each carried child into the original container. A container that had
     disappeared is recreated when restoring, by the same route (#2030 / #2033) as
-    [Move Flattening Folders](#階層を畳んでコピー--階層を畳んで移動). However, [Redo](#やり直し) only
+    [Move Flattening Folders](#copy-flattening-folders--move-flattening-folders). However, [Redo](#redo) only
     carries the children again, and does not remove the container that Undo recreated (the same
     constraint as #2029).
   - A retry from the completion list (#1904) resubmits a row for which the container itself could not be
     read as a "lift", and for a row for which a child under the container could not be read
-    individually, resubmits only that child as a plain [Move](#移動).
+    individually, resubmits only that child as a plain [Move](#move).
   - The tags attached to the lifted children (together with everything underneath, for a subfolder)
     follow to the new place (#1319). At submission only the container is known, so the following is done
     by rebuilding the source key of the child from the placement the job recorded at expansion time (the
@@ -1695,7 +1695,7 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
 - **Details**:
   - If one or more items are selected, the selected items are duplicated. If not even one item is
     selected, the item at the cursor position is duplicated (the same target rule as
-    [Delete](#削除)). `..` is not a target.
+    [Delete](#delete)). `..` is not a target.
   - The initial value of the new file name is the name with `~1` inserted before the extension
     (`report.txt` → `report~1.txt`).
   - If the initial value already exists, the numeric part is incremented to make a file name that does
@@ -1705,11 +1705,11 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
   - **The dialog that asks for the name is shown only when the target is one item.** With several, no
     dialog is shown and the items are duplicated as they are under the names decided by the rule above
     (the question is not repeated for each item, and a single name is not asked for all of them either;
-    just as [Rename](#リネーム) switches to [Batch Rename](#一括リネーム) with a multiple selection, the
+    just as [Rename](#rename) switches to [Batch Rename](#batch-rename) with a multiple selection, the
     number of targets decides the mode).
   - **When `[confirmations] before_copy` is enabled, duplicating several items asks for confirmation
     before starting** (#1924). For one item, the dialog that asks for the name doubles as the approval,
-    so it is not layered ([Confirmation Policy](#操作確認ポリシー)). With the default (disabled), nothing
+    so it is not layered ([Confirmation Policy](#confirmation-policy)). With the default (disabled), nothing
     is added as before.
   - While duplicating, a progress dialog is shown and canceling is possible.
   - **When the target is one item, the number of copies (default 1, 1 to 999) can be specified together
@@ -1727,7 +1727,7 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
       cloud, checking for free names needs communication). Even if the user moves to another tab or
       folder or starts duplicating another item in the meantime, the approved duplication is not
       withdrawn and is created in the original place.
-    - The N copies can be [undone](#取り消し) and redone as one operation.
+    - The N copies can be [undone](#undo) and redone as one operation.
     - **When one of the serial numbers could not be created, the rest for the same duplication source
       are not created** (the cause should be common to the source and the destination, so the same
       failure is not repeated). What could be created remains, and what could not be created is reported
@@ -1737,22 +1737,22 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
   - **One failure does not stop the rest.** A duplication of a multiple selection is N independent
     generations, so even if one name that the shell cannot address (a trailing period, etc.) is mixed
     in, the others are duplicated. Items that could not be created are reported by name, and those that
-    could be created can be [undone](#取り消し) as one operation. When not even one could be created, the
+    could be created can be [undone](#undo) as one operation. When not even one could be created, the
     cause is reported as it is, without rounding it off.
   - **The modified time of a file becomes the source's value** (#1835). Locally, the OS shell transfer
     preserves it, and a duplicate within the same cloud puts the source's time on it as with
-    [Copy](#コピー) (only when the destination's `timestamp_change_support()` is other than `None`; the
+    [Copy](#copy) (only when the destination's `timestamp_change_support()` is other than `None`; the
     one that puts the value on is Google Drive, and Box does not because the server inherits it — in both
     cases the result is the source's time). The modified time of a folder is not affected by a duplicate
     even if the setting `preserve_dir_timestamps` is enabled.
-  - The handling of the ACL is the same as [Copy](#コピー). The duplicate is a new object in the same
+  - The handling of the ACL is the same as [Copy](#copy). The duplicate is a new object in the same
     folder, so it has only the inheritance from that folder, and the source's explicit ACEs are not
     carried over. **The `copy_acl` setting applies likewise** — the destination is the same parent
     folder, so what it inherits does not change, but duplicating a folder with inheritance blocked
     releases the blocking and makes the contents readable with the parent's permissions, the same as a
     copy.
   - In an ordinary view the destination is the same folder as the target, so it cannot be executed in a
-    [read-only location](#読み取り専用の場所). It returns with a warning toast before the dialog asking
+    [read-only location](#read-only-locations). It returns with a warning toast before the dialog asking
     for the name is shown.
   - **In a place only administrators can write to, UAC appears twice after the shell's elevation
     prompt** (the copy and the finishing rename; #1450). For details, see
@@ -1780,7 +1780,7 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
   - **A reparse point (junction / symbolic link) deletes only the link itself and does not touch the
     entity at the link target.** Following it would delete the real data at the link target, a data
     loss accident. This is the same for any of a directory junction, a directory symbolic link and a
-    file symbolic link, and also for [Delete Permanently](#完全削除). The same goes for the recursive
+    file symbolic link, and also for [Delete Permanently](#delete-permanently). The same goes for the recursive
     deletion of a folder: if there is a reparse point underneath, only the link is removed and it does
     not descend to the link target.
   - A delete confirmation dialog is shown.
@@ -1788,7 +1788,7 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
   - **For items that require administrator permission, the shell's elevation prompt (UAC) is shown
     after the rest has been deleted** (#1450). Items for which the user did not continue are reported as
     "administrator permission is required to delete". The same applies to
-    [Delete Permanently](#完全削除). For details, see [UAC elevation](elevation.md#4-delete).
+    [Delete Permanently](#delete-permanently). For details, see [UAC elevation](elevation.md#4-delete).
   - **Items that could not be deleted because another app is using them are skipped, the rest is
     deleted, and then they are reported** (#1348). A local deletion does not show the OS error UI
     (`FOF_NOERRORUI`), so items in use are skipped automatically. After completion a modal "These items
@@ -1798,13 +1798,13 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
     - Only local files are queried, and network paths are not (RM answers only for processes on this
       machine, and it can stall waiting to reach the share). RM answers only per file, so whether the
       holder can be named depends on in what unit the shell returns the failure (measurement):
-      [Delete Permanently](#完全削除) deletes what is underneath one by one, so the **file underneath**
+      [Delete Permanently](#delete-permanently) deletes what is underneath one by one, so the **file underneath**
       that failed can be queried. Sending to the Recycle Bin fails without doing anything to the whole
       folder if even one file underneath is in use, so the failure is the folder itself and cannot be
       named (the conventional wording results). At most 10 paths are queried per operation. A folder
       with a name the shell cannot address (a trailing period, etc.) does not go through this route, so
       what is underneath is not queried and not named.
-  - **What [Undo](#取り消し) can restore is items that went into the shell's Recycle Bin and items that
+  - **What [Undo](#undo) can restore is items that went into the shell's Recycle Bin and items that
     were set aside in the Virtual Trash.** The shell's Recycle Bin can restore only when the "path inside
     the Recycle Bin" could be captured at deletion (`WritableFileSystem::delete_items` returns empty
     restore information when it cannot be captured, and the caller treats that deletion as irreversible
@@ -1815,7 +1815,7 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
       (`\\server\share`), network drives and removable drives (decided by `GetDriveTypeW`). A normal
       deletion of these does not delete but **moves** to `virtual-trash\` next to the exe, and Undo can
       return it to the original place. What is set aside is only a deletion the user chose (this command
-      and [Delete with Saved Filter](#条件付き削除)); it is not set aside when Undo removes products (the
+      and [Delete with Saved Filter](#delete-with-saved-filter)); it is not set aside when Undo removes products (the
       Undo of a copy, etc.) or when the source of a move to the outside is deleted.
     - **Mechanism**: `virtual-trash\<YYYYMMDD-HHMMSS-xxxxxxxx>\` (UTC set-aside date-time plus random
       digits) is the container for one deletion, and inside it `manifest.toml` (deletion date-time,
@@ -1826,11 +1826,11 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
       destination is deleted. However, when the deletion of a **folder** stopped midway (only some
       children disappeared in a recursive deletion on SFTP / FTP), that copy is the only copy of the
       children that disappeared, so the copy and the container are kept and it is not put in the Undo
-      record (to restore by hand, go through [Open Virtual Trash](#仮想ごみ箱を開く)). If not even one
+      record (to restore by hand, go through [Open Virtual Trash](#open-virtual-trash)). If not even one
       item could be set aside, the container is deleted as well.
     - **Limit**: Before setting aside, the total size is measured (per source file system), and if it
       exceeds `virtual_trash_max_mb` (default 1024 MiB, clamped to 1 to 1048576), **nothing is deleted**
-      and a modal points to [Delete Permanently](#完全削除) (`Shift+Delete`). The same when the size
+      and a modal points to [Delete Permanently](#delete-permanently) (`Shift+Delete`). The same when the size
       could not be measured.
     - **Retention**: `virtual_trash_days` (default 7, maximum 3650). Each time something is set aside,
       only the containers whose name is in the container form and whose period has passed are permanently
@@ -1848,7 +1848,7 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
       check of Undo and is discarded. Even after disabling it in the settings, what has already been set
       aside can be restored.
     - Restarting the app clears the Undo history, but `virtual-trash\` remains. To restore by hand, go
-      through [Open Virtual Trash](#仮想ごみ箱を開く).
+      through [Open Virtual Trash](#open-virtual-trash).
     - **Google Drive sends to the Drive trash rather than the Virtual Trash** (#2712). A normal deletion
       is `PATCH /files/{id}` `{"trashed": true}` (the ID does not change), Undo returns to the original
       place with `{"trashed": false}`, and Redo sends to the trash again. Permanent deletion
@@ -1957,11 +1957,11 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
       to set aside nested into itself).
     - For the nature of deletion per file system, also see the table in
       [Key Bindings](keyboard.md#file-operations).
-  - To explicitly delete without going through the Recycle Bin, use [Delete Permanently](#完全削除).
-  - **When the Recycle Bin is open, it is executed as [Delete Permanently](#完全削除).** An item that is
+  - To explicitly delete without going through the Recycle Bin, use [Delete Permanently](#delete-permanently).
+  - **When the Recycle Bin is open, it is executed as [Delete Permanently](#delete-permanently).** An item that is
     already in the Recycle Bin cannot be sent to the Recycle Bin, so it has no meaning as a normal
     deletion (Explorer is the same).
-  - It cannot be executed in a [read-only location](#読み取り専用の場所). It returns with a warning
+  - It cannot be executed in a [read-only location](#read-only-locations). It returns with a warning
     toast **before the delete confirmation dialog is shown**. The Recycle Bin list is an exception, where
     only the delete commands are enabled.
 
@@ -1971,51 +1971,51 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
 - **Trigger**: `Ctrl+D` / `Shift+Delete`, *Edit > Delete Permanently* in the menu bar, the command
   palette.
 - **Details**:
-  - The way the target is chosen is the same as [Delete](#削除) (the checked ones if any, otherwise the
+  - The way the target is chosen is the same as [Delete](#delete) (the checked ones if any, otherwise the
     cursor position). However, `..` (the parent directory) is excluded from the target at the entry
     point. Because it cannot be taken back, this closes the route by which merely having the cursor on
     `..` could delete the current folder's parent.
   - Because it cannot be undone, a **confirmation dialog with different wording** from a normal delete
     is shown.
   - **It does not go through the Virtual Trash (#1434).** Even in a location without a Recycle Bin, it
-    deletes permanently without setting aside (see "Undo" in [Delete](#削除)).
-  - **Only a record is put** in the [Undo](#取り消し) history (it cannot be undone). If
-    [Undo](#取り消し) is run right afterwards, it says "The last operation cannot be undone" and **does
+    deletes permanently without setting aside (see "Undo" in [Delete](#delete)).
+  - **Only a record is put** in the [Undo](#undo) history (it cannot be undone). If
+    [Undo](#undo) is run right afterwards, it says "The last operation cannot be undone" and **does
     not go back to the operation before it**.
-  - The handling of reparse points is the same as [Delete](#削除): **only the link itself is deleted**.
+  - The handling of reparse points is the same as [Delete](#delete): **only the link itself is deleted**.
   - On file systems that cannot guarantee permanent deletion it is **executed as a normal delete** (the
     confirmation dialog also uses the wording of a normal delete). This is so that it does not say
     "This cannot be undone" for OneDrive / SharePoint / Box / Dropbox, whose deletion goes to the
     server-side trash and can be restored. For the correspondence table, see
     [Key Bindings](keyboard.md#file-operations).
-  - In a [read-only location](#読み取り専用の場所), as with [Delete](#削除), it returns with a warning
+  - In a [read-only location](#read-only-locations), as with [Delete](#delete), it returns with a warning
     toast before the confirmation dialog is shown.
   - **For items in the Recycle Bin, it deletes with the shell's `delete` verb.** The same route is also
-    entered when run with [Delete](#削除) (`D` / `Delete`). Only in this case does the behavior change as
+    entered when run with [Delete](#delete) (`D` / `Delete`). Only in this case does the behavior change as
     follows.
     - The substance is the shell's `delete` verb, which can run only on items in the Recycle Bin
       namespace. The entity path of an item (`C:\$Recycle.Bin\…\$R…`) must not be deleted as a file — the
       paired `$I…` (metadata of the original path and deletion date-time) would be left behind. As with
-      [Restore](#復元), the Recycle Bin is enumerated, the entity paths are matched, and it runs on the
+      [Restore](#restore), the Recycle Bin is enumerated, the entity paths are matched, and it runs on the
       namespace item that was found.
     - **The app does not show a confirmation dialog.** This is because the shell shows this verb's own
       confirmation (`完全に削除しますか?`, with the count for a multiple selection), the same handling as
-      [Empty Recycle Bin](#ごみ箱を空にする). This confirmation cannot be suppressed (it appears even
+      [Empty Recycle Bin](#empty-recycle-bin). This confirmation cannot be suppressed (it appears even
       with `CMIC_MASK_FLAG_NO_UI` set).
     - **Even with a multiple selection, it is combined into one call.** Running per item would show the
       confirmation as many times as there are selected items.
     - Choosing "No" in the shell's confirmation still returns success. What is notified as an error is
       only when running the verb itself failed and when the selected item was not found in the Recycle
       Bin (when another app deleted it first).
-    - In the [Undo](#取り消し) history, **a record is put only when it was actually deleted** (it cannot be
+    - In the [Undo](#undo) history, **a record is put only when it was actually deleted** (it cannot be
       undone). This route calls the shell API directly, so it has no completion notification, and the
       record is also put here. Whether to put it is decided not by the return value but by **checking
       whether the target's entity (`$R…`) disappeared** — canceling the shell's confirmation also returns
       success, so deciding by the return value would block Undo with an operation that did nothing. The
       decision is an existence check for the selected count and does not re-enumerate the Recycle Bin
       (it can be thousands of items).
-    - **The same applies to the result list of a [Search](#検索モード) based on the Recycle Bin** (it
-      rides on the same decision as [Restore](#復元)).
+    - **The same applies to the result list of a [Search](#search-mode) based on the Recycle Bin** (it
+      rides on the same decision as [Restore](#restore)).
     - It does not enter this route when the folder tree has focus. The target then is the tree's selected
       node (the Recycle Bin itself), not an item inside the Recycle Bin.
     - The file list context menu shows **"Delete Permanently"** instead of "Delete" in the Recycle Bin
@@ -2027,7 +2027,7 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
   condition", and sends **only the selected files that match the condition** to the Recycle Bin
   (#2240). The folder itself is not deleted.
 - **Details**:
-  - The way the target is narrowed is the same as [Copy Filtered / Move Filtered](#条件付きコピー--条件付き移動).
+  - The way the target is narrowed is the same as [Copy Filtered / Move Filtered](#copy-filtered--move-filtered).
     For a selected **folder**, only the matching files underneath are the target, and for **files
     selected directly** in the list, only the matching ones are the target. The same condition also
     works on a folder selected in the tree.
@@ -2039,7 +2039,7 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
     included in the target).
   - **It does not descend into a reparse point (junction / symbolic link).** This is the same even when
     the selected folder itself is a link, and the real files at the link target are not deleted (aligned
-    with [Delete](#削除) deleting only the link itself. Copy Filtered / Move Filtered descend once into a
+    with [Delete](#delete) deleting only the link itself. Copy Filtered / Move Filtered descend once into a
     selected link, so this is where they differ).
   - The confirmation is **always shown regardless of the delete confirmation setting
     (`[confirmations]`)**. The harm of leaving behind or over-deleting while believing it was narrowed
@@ -2050,16 +2050,16 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
     reads the files one by one to decide, so the count in the confirmation matches the number actually
     deleted.
   - **Only sending to the Recycle Bin**; there is no permanent-deletion version. Files with a name that
-    cannot be sent to the Recycle Bin are, as with a normal [Delete](#削除), removed from the target
+    cannot be sent to the Recycle Bin are, as with a normal [Delete](#delete), removed from the target
     before the confirmation and the user is told by a toast.
-  - Folders that became empty are also left. To delete a branch from which the files are gone, [delete](#削除)
+  - Folders that became empty are also left. To delete a branch from which the files are gone, [delete](#delete)
     the folder separately.
-  - One [Undo](#取り消し) returns all the files deleted by this operation to their original places (the
-    conditions under which they can be restored are the same as [Delete](#削除)).
-  - The conditions for refusing are shared with [Copy Filtered / Move Filtered](#条件付きコピー--条件付き移動)
+  - One [Undo](#undo) returns all the files deleted by this operation to their original places (the
+    conditions under which they can be restored are the same as [Delete](#delete)).
+  - The conditions for refusing are shared with [Copy Filtered / Move Filtered](#copy-filtered--move-filtered)
     (a registration containing `content:` / `empty:` / `tag:`, an empty registration, an unreadable
     regular expression, a token whose value cannot be read). In addition, a selection that includes a
-    root, the Recycle Bin list, the pinned list, and a [read-only location](#読み取り専用の場所) are
+    root, the Recycle Bin list, the pinned list, and a [read-only location](#read-only-locations) are
     refused before examining. When nothing is selected, it returns silently.
   - Even if files change between the examination and the deletion, what is deleted is only the files
     fixed at the time of the examination (a file that disappeared in the meantime is notified as a
@@ -2079,14 +2079,14 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
     candidate in the palette). The shell's `undelete` verb, which is the substance of restore, exists
     only for items in the Recycle Bin namespace, and there is no room for it to run in an ordinary
     folder.
-  - **It is also enabled in the result list of a [Search](#検索モード) based on the Recycle Bin**
+  - **It is also enabled in the result list of a [Search](#search-mode) based on the Recycle Bin**
     (#1586). The current location of search results is `search://`, but the decision looks as far as the
     base — the entity path of an item (`C:\$Recycle.Bin\…`) is a local physical path, so it cannot be
     told from the item side to be the Recycle Bin. "Restore All" and "Empty Recycle Bin" also appear in
     the blank-area context menu under the same condition.
-  - To permanently delete the selected items individually, use [Delete Permanently](#完全削除) (in the
-    Recycle Bin, [Delete](#削除) gives the same result).
-  - In the [Undo](#取り消し) history, **a record is put only when it was actually restored** (it cannot
+  - To permanently delete the selected items individually, use [Delete Permanently](#delete-permanently) (in the
+    Recycle Bin, [Delete](#delete) gives the same result).
+  - In the [Undo](#undo) history, **a record is put only when it was actually restored** (it cannot
     be undone). This route calls the shell API directly, so it has no completion notification, and the
     record is also put here. Whether to put it is decided not by the return value but by **checking
     whether the target's entity (`$R…`) disappeared from the Recycle Bin** — `undelete` also returns
@@ -2111,7 +2111,7 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
     Bin can be thousands.
   - **It can be executed even with an empty Recycle Bin** (to avoid becoming unpressable while the list
     enumeration is partway in asynchronously, the count is not looked at). Therefore in the
-    [Undo](#取り消し) history, as with [Restore](#復元), **a record is put only when something was
+    [Undo](#undo) history, as with [Restore](#restore), **a record is put only when something was
     actually restored** (it cannot be undone). Putting one for a round with none, or with everything
     canceled, would block Undo with an operation that did nothing.
 
@@ -2126,7 +2126,7 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
     together with the shell's dialog that includes the count.
   - The target is the Recycle Bin of all drives, and there is no UI to empty per drive (the same as
     Explorer).
-  - In the [Undo](#取り消し) history, **a record is put only when it was actually emptied** (it cannot be
+  - In the [Undo](#undo) history, **a record is put only when it was actually emptied** (it cannot be
     undone). It is not put when the shell's confirmation was canceled. **The decision is made by the
     entity, not the return value** — `SHEmptyRecycleBin` returns success even on cancel, so the first
     item of the Recycle Bin is noted before executing, and it is decided by whether that has disappeared
@@ -2140,7 +2140,7 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
 - **Details**:
   - If one item is selected, the selected item is renamed.
   - If not even one item is selected, the item at the cursor position is renamed.
-  - **If two or more items are selected, it branches to the [Batch Rename](#一括リネーム) dialog.**
+  - **If two or more items are selected, it branches to the [Batch Rename](#batch-rename) dialog.**
   - A name input dialog is shown. It is shown with the current name prefilled.
   - **The name input dialog comes with assist** (#2676; only at this entry point, and it does not
     appear in input dialogs such as the duplicate name, tab name or destination). The menu of the
@@ -2165,37 +2165,37 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
   - When the tree has focus, the target is the tree's selected node, and pseudo nodes (section headings,
     drives, cloud roots, pinned items) cannot be renamed, so it does nothing. A pinned item has the path
     of a real folder, so if it were not rejected here, the referenced target itself could be renamed.
-  - It cannot be executed in a [read-only location](#読み取り専用の場所). It returns with a warning
+  - It cannot be executed in a [read-only location](#read-only-locations). It returns with a warning
     toast before the name input dialog is shown.
   - **A row of a cross-aggregated list (`tag://{id}`) renames the entity the row points to, on its real
     file system** (#2114). The rows are entities in different places, so looking at feasibility on the
     pane's current file system (the read-only section pseudo file system) would always refuse. Even when
     renamed, [the tag follows the entity](../ui/tags.md#following-moves--renames-1319). When the row's
     file system cannot be resolved, it refuses with the same single message as
-    [Operation Target](#操作の対象).
+    [Operation Target](#operation-target).
     - **A row of `pinned://` cannot be renamed.** The row is a registration record called a pin, and the
       meaning differs from the operation of renaming the referenced entity (the same handling as the
       tree's pinned node). It returns with a toast "Pinned items cannot be renamed".
-    - [Batch Rename](#一括リネーム) of a multiple selection is opened **only when all rows are on the
+    - [Batch Rename](#batch-rename) of a multiple selection is opened **only when all rows are on the
       same file system (connection target)**. Being in different folders or on different drives (the
       same local file system) is fine (the new name is attached under each row's parent), but if file
       systems are mixed it refuses with "Items on different services or connections cannot be renamed
-      together" — because the batch rename job and [Undo](#取り消し) assume "one batch = one file
+      together" — because the batch rename job and [Undo](#undo) assume "one batch = one file
       system".
 
 #### Rename (edit in place)
 
 - **Behavior**: Edits a row's label directly in the view to change the name (inline rename).
 - **Trigger**: `F2`. The standard Windows rename key, which coexists with the dialog route of
-  [Rename](#リネーム).
+  [Rename](#rename).
 - **Details**:
   - The target is a single selection in the list view / grid display (the cursor row if nothing is
     checked), or a real directory node of the folder tree.
   - `..` and pseudo nodes of the tree **do nothing** (they do not fall through to the dialog either).
   - When edit in place cannot be started (multiple selection, no view), it falls back to the same dialog
-    behavior as [Rename](#リネーム). Therefore `F2` with a multiple selection becomes the
-    [Batch Rename](#一括リネーム) dialog.
-  - After confirming, submitting the rename job and registering with [Undo](#取り消し) merge into the
+    behavior as [Rename](#rename). Therefore `F2` with a multiple selection becomes the
+    [Batch Rename](#batch-rename) dialog.
+  - After confirming, submitting the rename job and registering with [Undo](#undo) merge into the
     same processing as the dialog route.
   - **The keys during editing are only the following 4**, and no other key assignment works at all
     (including the `F1` help; the reason is in [keyboard.md](../operations/keyboard.md)). Each is
@@ -2222,25 +2222,25 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
       and the edit of the next row starts **immediately**. When the name was changed, it starts after the
       submitted rename has completed and the list has settled — the landing of the rename rebuilds the
       list's model, and an edit opened earlier would be folded away. The way of waiting uses the same
-      mechanism as [New from Template](#テンプレートからの新規作成).
+      mechanism as [New from Template](#new-from-template).
     - **In the tree, `Tab` is the same confirming end as `Enter`**, and does not move to the adjacent node.
       The visible order of the tree is mixed with pseudo nodes that cannot be renamed, such as section
       headings, drives, cloud roots and pinned items, but the view has no way to decide which they are
       (the view knows neither the file system nor the section structure).
-  - In [New from Template](#テンプレートからの新規作成), this edit in place starts automatically at the
+  - In [New from Template](#new-from-template), this edit in place starts automatically at the
     point the created item appears in the list.
-  - It cannot be executed in a [read-only location](#読み取り専用の場所). It returns with a warning
+  - It cannot be executed in a [read-only location](#read-only-locations). It returns with a warning
     toast **before starting** the edit (it does not report a failure after the user has retyped).
   - In a cross-aggregated list (`tag://{id}`), both the writability and the submission destination after
     confirming are decided by **the file system of the entity the cursor row points to** (#2114, the same
-    rule as [Rename](#リネーム)). A row of `pinned://` does not start editing ("Pinned items cannot be
+    rule as [Rename](#rename)). A row of `pinned://` does not start editing ("Pinned items cannot be
     renamed").
 
 #### Batch Rename
 
 - **Behavior**: Changes the names of the selected items all at once according to rules.
 - **Trigger**: *Edit > Batch Rename...* in the menu bar, the command palette, and a multiple selection
-  with [Rename](#リネーム) (`R` / `F2`). It has no default key assignment. When called from the menu /
+  with [Rename](#rename) (`R` / `F2`). It has no default key assignment. When called from the menu /
   palette, the batch rename dialog opens even if only one item is selected.
 - **Details**:
   - In the upper part of the dialog the parameters of each stage are edited, and the list in the lower
@@ -2385,7 +2385,7 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
   - `..` (the parent directory) is excluded from the target at the entry point.
   - When the tree has focus, the target is the one selected tree node, and pseudo nodes (section
     headings, drives, cloud roots, pinned items) do nothing with the same gatekeeper as
-    [Rename](#リネーム) (#2129). A pinned item has the path of a real folder, so if it were not rejected
+    [Rename](#rename) (#2129). A pinned item has the path of a real folder, so if it were not rejected
     here, the referenced target of the pin itself could be renamed from the menu bar /
     `[keybindings]`.
   - Locally, all items are renamed in **one shell operation** (#2346). When an item partway cannot be
@@ -2395,7 +2395,7 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
     ([Elevation §2](elevation.md#2-one-prompt-per-operation)). A skipped item is not renamed, and the
     completion is treated as a partial completion (cancel). Servers of cloud and connection types rename
     per item and stop at the first failure.
-  - [Undo](#取り消し) treats **1 batch = 1 operation**. Even for a cancel partway or a partial failure,
+  - [Undo](#undo) treats **1 batch = 1 operation**. Even for a cancel partway or a partial failure,
     only the items that could actually be renamed are put in the history, so it can be undone as it is
     from a state where only half was renamed. The same applies when Undo / Redo fails for only some of the
     items: only the items that could be undone (redone) move to the opposite history, and the failed
@@ -2406,13 +2406,13 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
     removed from the history, and notified by a warning toast. Operations before it can still be undone.
     When it did not come back because of cancel, the shell's "Skip", a file in use, etc., it is not
     deleted and the rest remains in the history (it can be undone after closing the file).
-  - It cannot be executed in a [read-only location](#読み取り専用の場所). It returns with a warning toast
+  - It cannot be executed in a [read-only location](#read-only-locations). It returns with a warning toast
     before the dialog is opened.
   - The rows of a cross-aggregated list (`tag://{id}`) are renamed on each row's real file system
     (#2114). The dialog is opened **only when all rows are on the same file system**, and if they are
     mixed it returns with "Items on different services or connections cannot be renamed together". Rows
     in different folders can be renamed together. A row of `pinned://` is not a target. For details, see
-    [Rename](#リネーム).
+    [Rename](#rename).
 
 #### New Folder
 
@@ -2421,15 +2421,15 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
   - A dialog for entering the folder name is shown.
   - If the folder name is empty, nothing is done.
   - If the folder name already exists, an error message is shown.
-  - **Multiple folders can be created at once** (#1365). For details, see [Bulk Creation](#一括作成).
+  - **Multiple folders can be created at once** (#1365). For details, see [Bulk Creation](#bulk-creation).
   - In a place that requires administrator permission, the folder can be created by elevating with UAC
     after Windows' "Access to the destination folder was denied [Continue]" (#2344). For details, see
     [UAC elevation](elevation.md#7-new-folder--new-file).
   - **When the list has a selection**, one row with the checkbox "Move the selected items into it"
-    appears. For details, see [Move Selection to New Folder](#選択項目を新しいフォルダーへ移動).
+    appears. For details, see [Move Selection to New Folder](#move-selection-to-new-folder).
   - One row with the checkbox "Open the new folder after creating it" appears **always**. For details,
-    see [Enter the Created Folder](#作成したフォルダーへ進入).
-  - It cannot be executed in a [read-only location](#読み取り専用の場所). The menu item is grayed out,
+    see [Enter the Created Folder](#enter-the-created-folder).
+  - It cannot be executed in a [read-only location](#read-only-locations). The menu item is grayed out,
     and when it is called from a key assignment, it returns with a warning toast before the input
     dialog is shown. It likewise cannot be executed in a synthetic view that has no entity of its
     own, such as search results or a tag list (#2256).
@@ -2469,7 +2469,7 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
   this operation** to the Recycle Bin and does not touch folders that already existed. Redo creates
   again with the same input (existing ones are skipped). The levels newly created by Redo may differ
   from the previous time, so the target of the next Undo is decided anew from the result of Redo. Only
-  local creation can be undone (the same as [New Folder](#新規フォルダー作成)).
+  local creation can be undone (the same as [New Folder](#new-folder)).
 - **Combination with the other checkboxes**:
   - If there is one item (including a hierarchy such as `a\b\c`), "Move" and "Open" take effect, and
     the destination is the **leaf** folder (it may already exist). The way of creating is the same as
@@ -2478,15 +2478,15 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
     is not determined). If "Move the selected items" is checked, the destination is not determined, so
     a warning toast reports it **without creating anything**.
 - **Duplicating a structure**: When the text copied by
-  [Copy Folder Structure (Relative Paths)](#フォルダー構造のコピー) is pasted into this input field at
+  [Copy Folder Structure (Relative Paths)](#copy-folder-structure-relative-paths) is pasted into this input field at
   another location, the same folder structure is created.
 
 #### Enter the Created Folder
 
-- **Behavior**: Right after a folder is created by [New Folder](#新規フォルダー作成), opens that
+- **Behavior**: Right after a folder is created by [New Folder](#new-folder), opens that
   folder. The flow of creating and starting work inside it right away becomes one step shorter.
 - **Entry point**: Only the checkbox "Open the new folder after creating it" in the dialog of
-  [New Folder](#新規フォルダー作成). It has no dedicated command and no key assignment.
+  [New Folder](#new-folder). It has no dedicated command and no key assignment.
 - **Details**:
   - The checkbox **always appears, regardless of whether there is a selection**. Whether you want to
     start working inside has nothing to do with what is selected at the moment (this is where it
@@ -2498,7 +2498,7 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
     steps.**
   - The place to open is **the place that was actually created** (the return value of
     `WritableFileSystem::create_dir`). The composed `{parent}/{name}` is not used — the reason is the
-    same as in [Move Selection to New Folder](#選択項目を新しいフォルダーへ移動).
+    same as in [Move Selection to New Folder](#move-selection-to-new-folder).
   - When the creation fails (a folder of the same name already exists, etc.), it does not enter.
   - **It opens only when the active tab of the pane that submitted the creation is still at the
     destination of the creation.** The creation is a job, so on the cloud it takes time to complete.
@@ -2506,7 +2506,7 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
     afterwards is an accident. The check is "is that pane currently opening the destination of the
     creation", so if the user has switched to another tab that opens the same place, that one opens.
     Nothing is reported when it did not enter — it is conveyed by the screen staying as it is.
-  - It is **independent** of [Move Selection to New Folder](#選択項目を新しいフォルダーへ移動), and if
+  - It is **independent** of [Move Selection to New Folder](#move-selection-to-new-folder), and if
     both are chosen, both happen (the move is submitted and then the folder is entered, so the
     completion of the move is seen inside).
 
@@ -2516,7 +2516,7 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
   was invoked into it together. The operation of gathering scattered files into one folder finishes
   in one step.
 - **Entry points**: There are three, and all lead to the same dialog and the same result.
-  - Press **`Shift+Enter`** in the dialog of [New Folder](#新規フォルダー作成) (`K`). The checkbox is
+  - Press **`Shift+Enter`** in the dialog of [New Folder](#new-folder) (`K`). The checkbox is
     checked and then the dialog is confirmed.
   - Check the checkbox in the same dialog and press `Enter` / OK.
   - The "Directory" menu, or `new-folder-with-selection` in the command palette. The checkbox is
@@ -2525,7 +2525,7 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
   - The checkbox appears only **when the list has focus and there is a selection**. The selection in
     the tree is "that place itself", and it could end up putting the folder itself or its ancestor
     into a folder created directly under the current one, so it is out of scope.
-  - The move is done by the same job as the ordinary [Move](#移動), so it can be [undone](#取り消し).
+  - The move is done by the same job as the ordinary [Move](#move), so it can be [undone](#undo).
     The creation and the move are put in the history as **two separate operations** (executing Undo
     twice returns the move and then removes the folder).
   - The destination uses **the place that was actually created** (the return value of
@@ -2538,10 +2538,10 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
     a warning toast reports that the move could not be done. The judgment goes through the same rule
     as drag & drop (`evaluate_drop`).
   - The checkbox is the only place where `Shift+Enter` has a meaning. **"Open the new folder after
-    creating it" in the same dialog** ([Enter the Created Folder](#作成したフォルダーへ進入), #1483),
+    creating it" in the same dialog** ([Enter the Created Folder](#enter-the-created-folder), #1483),
     the extraction destination dialog ("Skip the top folder if the archive contains only one" of
-    [Extract](#展開), #1364) and the compression dialog ("Create a separate archive for each selected
-    item" of [Compress](#圧縮), #1478) also have checkboxes, but the meaning of `Shift+Enter` exists
+    [Extract](#extract), #1364) and the compression dialog ("Create a separate archive for each selected
+    item" of [Compress](#compress), #1478) also have checkboxes, but the meaning of `Shift+Enter` exists
     **only for this checkbox**, so `Shift+Enter` there is the same as a plain `Enter`. The side that
     looks up the modifier looks at the kind of row by name (`move_selection_row`), so even if the
     number of rows having a checkbox increases, the meaning does not move. Rename and Split have no
@@ -2553,14 +2553,14 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
 - **Details**:
   - **No dialog is shown.** The name is fixed to `New File`, and if it already exists, a
     non-duplicate name such as `New File (2)`, `New File (3)` … is decided automatically.
-  - The name is decided before the creation, so [Undo](#取り消し) can identify the created item and
+  - The name is decided before the creation, so [Undo](#undo) can identify the created item and
     delete it.
   - In a place that requires administrator permission, it can be created after the confirmation and
-    UAC, the same as [New Folder](#新規フォルダー作成) (#2344).
-  - To create one with a name of your choice, use [New from Template](#テンプレートからの新規作成)
-    (it enters [in-place editing](#その場編集) right after the creation).
-  - It cannot be executed in a [read-only location](#読み取り専用の場所) (the same treatment as
-    [New Folder](#新規フォルダー作成)). It likewise cannot be executed in a synthetic view that has no
+    UAC, the same as [New Folder](#new-folder) (#2344).
+  - To create one with a name of your choice, use [New from Template](#new-from-template)
+    (it enters [in-place editing](#rename-edit-in-place) right after the creation).
+  - It cannot be executed in a [read-only location](#read-only-locations) (the same treatment as
+    [New Folder](#new-folder)). It likewise cannot be executed in a synthetic view that has no
     entity of its own, such as search results or a tag list (#2256).
 - **Future implementation candidate**:
   - Show a file name input dialog. The initial value of the file name would be the same as for the
@@ -2572,7 +2572,7 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
   registered with the shell.
 - **Entry point**: **Right-click on the margin of the file list (a place with no row)** → the "New"
   submenu. The same submenu also lists "Folder" (`K`) and "Empty File" (`N`), and at the end lists
-  [Create Multiple Files](#ファイル一括作成) (#2678). A right-click on a row is the item-oriented menu
+  [Create Multiple Files](#create-multiple-files) (#2678). A right-click on a row is the item-oriented menu
   as before, and on a column header it is the "Columns to Show" menu.
 - **Details**:
   - The list is built from the registry `HKCR\<extension>\ShellNew` and
@@ -2611,7 +2611,7 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
     itself, so it is not mixed up even if the active pane is opening a different place. Section
     headings ("Drives", "Cloud Drives", "Pinned"), the pseudo roots of the cloud, and **the root of a
     drive (such as `C:\`)** are not targets, and return with the same warning toast as above.
-    The old attributes used for [Undo](#取り消し) are re-read from the file system, so if they cannot
+    The old attributes used for [Undo](#undo) are re-read from the file system, so if they cannot
     be obtained, it notifies and does not open the dialog (undoing without the old attributes would
     drop all attributes).
 
@@ -2636,10 +2636,10 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
   - **A reparse point (junction / symbolic link) has the date-time of the link itself changed, and the
     entity of the link target is not changed.** This is because following it would unintentionally
     rewrite the date-times of the file/folder of the link target. The initial values of the dialog and
-    the old values for [Undo](#取り消し) are likewise read from the link itself. The modified date-time
+    the old values for [Undo](#undo) are likewise read from the link itself. The modified date-time
     shown in the list is also that of the link itself, so the targets of display, change and Undo line
     up.
-  - It cannot be executed in a [read-only location](#読み取り専用の場所). As before, it returns with
+  - It cannot be executed in a [read-only location](#read-only-locations). As before, it returns with
     the warning toast "Timestamp change is not supported in this location" before the dialog, and in
     addition the menu and palette items are grayed out.
   - `T` while the folder tree has focus works as a separate command (`folder-timestamp`) that targets
@@ -2671,7 +2671,7 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
     without confirmation as a harmless operation, the same as Explorer's "Unblock".
   - If a target is read-only, the attribute is temporarily removed for the deletion and restored
     regardless of success or failure.
-  - It is out of scope for [Undo](#取り消し). The inverse operation of recreating a stream has no
+  - It is out of scope for [Undo](#undo). The inverse operation of recreating a stream has no
     meaning.
   - On completion, a toast reports the number of streams actually removed. **When it ends in failure
     or cancel, no count is shown** (a failure produces an error notification. What was removed partway
@@ -2692,11 +2692,11 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
   the file association (the `edit` verb).
 - **Trigger**: `E` and the command palette. It is not placed in the menu bar. **`E` works only when the
   list has focus** (`Scope::List`. While the tree has focus, the key is unbound and nothing happens
-  even if it is forwarded). This is where it differs from [Execute](#ファイルの実行) (`X`) and
-  [Open in Viewer](#閲覧) (`V`), which do not depend on focus.
+  even if it is forwarded). This is where it differs from [Execute](#execute) (`X`) and
+  [Open in Viewer](#open-in-viewer) (`V`), which do not depend on focus.
 - **Details**:
   - **The application to open** is decided by the setting `[editor] command` (#1490). The value is
-    exactly the same **command-line prefix** as for [Open in Viewer](#閲覧) (`V`): arguments can be
+    exactly the same **command-line prefix** as for [Open in Viewer](#open-in-viewer) (`V`): arguments can be
     written, and the path of the file to open is appended at the end with quotation marks. It is shared
     with `V` including the convention that quoting on the prefix side is the user's responsibility
     (the implementation is also in a single place, `external_app_launch`), so that "a notation that
@@ -2723,13 +2723,13 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
     before launching (the default is 10 items, `0` means no confirmation, #1371). What is counted is
     **the number of files**, not the number of processes to start — even one process of `"together"` is
     an accident if it is handed 500 items.
-  - [Open in Viewer](#閲覧) (`V`) is left **not supporting multiple selection**. A viewer is a tool for
+  - [Open in Viewer](#open-in-viewer) (`V`) is left **not supporting multiple selection**. A viewer is a tool for
     looking at one file, and there is no point in handing it several together. `E` was made to support
     it because an editor is a tool that handles several files in one window (opening them in tabs), and
     since the default is `"focused"`, **only users who set it reach it**. Whether to add the same
     setting to `V` is within the domain of #1384 (routing the viewer to external apps).
   - The execution target is decided by **the file system of the active pane** (#1886). It also goes
-    through the merge point to which [Execute](#ファイルの実行) moved in #857, so in a cross-aggregated
+    through the merge point to which [Execute](#execute) moved in #857, so in a cross-aggregated
     list (`pinned://` / `tag://{id}`) the file system of the source is looked up again for each row.
   - In the following cases it does not launch and reports the reason with a toast (it is not left
     unresponsive). The order of judgment is also this order, and for a folder row in the Recycle Bin it
@@ -2744,13 +2744,13 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
       result of dropping is 0 items, it has the same wording as for 1 item.
     - The target is an item inside the Recycle Bin (#1672). The path of the row is a real local path
       such as `C:\$Recycle.Bin\{SID}\$R…`, so letting it pass through would **open a deleted file in
-      the editor**. The wording and the route are shared with [Execute](#ファイルの実行).
+      the editor**. The wording and the route are shared with [Execute](#execute).
     - The file system of the location cannot hand the target to the outside. **The judgment changes
       with the way of opening** — the `edit` verb is executed by the file system itself, so "can the
       path be handed to the OS shell" is enough, but an explicitly specified editor hands the OS path
       directly to an external process, so it also checks "is it a local-entity file system". What
       remains here is only the namespace of the OS shell that is not a local entity, and cloud /
-      connection / S3 / archive go to [Editing Remote Files](#リモートファイルの編集) below. The hit
+      connection / S3 / archive go to [Editing Remote Files](#editing-remote-files) below. The hit
       rows of search results (`search://`) are decided by the base (if the base is local, it **is
       launched**, and if non-local, it is a remote edit).
     - A **multiple selection** that contains a remote item (#1458). Remote editing monitors and
@@ -2844,7 +2844,7 @@ always overwrites).
     compression**. The destination is the currently open folder if the target is the selection of the
     list, and the parent folder of that node if the target is a tree node (because the archive is
     created on the same file system as the target). The target and the file system are, as with
-    [Delete](#削除) and others, **decided together by the side that decided the target** (#1545 /
+    [Delete](#delete) and others, **decided together by the side that decided the target** (#1545 /
     #2086). A node that has no parent folder, such as the root of a drive or a cloud service, cannot be
     a target and returns with a warning toast.
   - **The formats that can be created** are the following 7 kinds. `ArchiveFormat`
@@ -2923,11 +2923,11 @@ always overwrites).
       7z that was created is extracted with a wrong key, it is treated as corrupted and not as
       "Incorrect password"** — the archive has no material to authenticate the key, so a wrong key and
       corruption cannot in principle be distinguished (see the judgment convention of
-      [Extract](#展開)). ZIP has a password verification value, so a wrong key is clearly recognized.
+      [Extract](#extract)). ZIP has a password verification value, so a wrong key is clearly recognized.
     - **The key that was entered is not kept anywhere.** It is not written to the settings file or the
       history, and is only carried as the specification for one job (only the format and the level
       remain). When the created archive is later browsed or extracted, the password is asked for again,
-      the same as in [Extract](#展開).
+      the same as in [Extract](#extract).
   - **A separate archive can be created for each selected item** (#1478). When "Create a separate
     archive for each selected item (named after each item)" is checked, the selection is not gathered,
     and compression jobs are submitted for the number of items, as **1 item = 1 archive**. If a folder
@@ -2956,7 +2956,7 @@ always overwrites).
       together" would receive as many archives as there are items, with the name typed in the name field
       unused.
     - Jobs are independent per item, so both the progress and the unit put in the history are per item
-      (the compression itself is only recorded and cannot be [undone](#取り消し). This is the same as the
+      (the compression itself is only recorded and cannot be [undone](#undo). This is the same as the
       single mode).
   - **The format chosen last time is remembered** (the setting `last_compress_format`). The default name
     is `<name>.<extension of the previous format>`, which is the first selected item with its extension
@@ -2995,7 +2995,7 @@ always overwrites).
     is entered as the extraction destination, it cannot be executed (#2256).
   - The target is **only for a single selection**. If 2 or more are selected, nothing is done (when
     taking out from inside an archive, multiple selection is possible. See "[Taking Out from Inside an
-    Archive](#書庫の中から取り出す)" below).
+    Archive](#taking-out-from-inside-an-archive)" below).
   - **If the contents of the archive are only a single folder, it can be extracted without creating that
     hierarchy** (#1364). There is a checkbox in the extraction destination dialog, and when it is
     checked, the output is `dest\file.txt` instead of `dest\src\file.txt`.
@@ -3006,12 +3006,12 @@ always overwrites).
       - There is not a single entry under that folder (an empty folder was merely packed. If peeled,
         nothing would remain as the extraction result).
       - The first segment is not a plain name (`..` or a drive letter). **If peeled, it would slip
-        through [the check of entries pointing outside the extraction destination](#展開)**, so it is
+        through [the check of entries pointing outside the extraction destination](#extract)**, so it is
         not peeled here.
     - The judgment of whether to peel is made with **the same name that is used for writing**. The entry
       names of a ZIP look at the spelling after decoding with
       [`zip_filename_encoding`](configuration.md#13-initial-determination-of-zip_filename_encoding) (and
-      [the per-archive override](#書庫の文字コードを指定)), so a Japanese folder name is peeled in the
+      [the per-archive override](#pick-archive-file-name-encoding)), so a Japanese folder name is peeled in the
       same way.
     - Even when peeled, **the denominator of the progress remains the total number of entries in the
       archive**, and the count also advances for the entry of the root that is not written.
@@ -3021,7 +3021,7 @@ always overwrites).
     - **The check of entries pointing outside the extraction destination works on the name after
       peeling.** An entry such as `root/../../x.txt` is rejected at the point where it becomes
       `../../x.txt` after peeling.
-  - **What can be extracted are the same 7 formats as can be created by [Compress](#圧縮)** (#1275). The
+  - **What can be extracted are the same 7 formats as can be created by [Compress](#compress)** (#1275). The
     format is decided from the file name of the archive — unlike the compression side, the extraction
     side has nothing other than the name to tell "what this archive is". For the judgment, in addition to
     the main extension, the same **alias extensions** as on the browsing side are used (`.tgz` / `.tbz2`
@@ -3032,7 +3032,7 @@ always overwrites).
     even an archive whose names are written in Shift-JIS is written to disk with the same names as shown
     in the list. The judgment of whether it is a directory and the check outside the extraction
     destination are also made on the decoded names. If a per-archive override is set in
-    [Pick Archive File Name Encoding](#書庫の文字コードを指定), the extraction also uses that
+    [Pick Archive File Name Encoding](#pick-archive-file-name-encoding), the extraction also uses that
     value (the list and the extraction never end up with different names).
   - **ZIP / 7z with a password can be extracted** (#1397). For an archive that needs a key, a password
     input dialog appears at the start of the extraction, and when the correct key is entered, the
@@ -3115,7 +3115,7 @@ always overwrites).
     time.
   - **When it fails or is canceled partway, the partially written output file is deleted** (#2074). A cut
     file cannot be distinguished by appearance from a complete file. Files that have been completely
-    written up to then remain as they are (the same convention as [Split File](#ファイルの分割)). The
+    written up to then remain as they are (the same convention as [Split File](#split-file)). The
     cancel takes effect even in the middle of writing (every 64 KiB). When the deletion itself fails with
     a transient network error, it is retried with the same rule as reading (up to 3 times, 1-second
     intervals) — if the extraction destination is a NAS, the momentary disconnection that dropped the
@@ -3158,8 +3158,8 @@ differs in the following points.
   placed** — the current folder is inside the archive, which is read-only for archives other than ZIP and
   for nested archives, so it would not be a value that can be confirmed as it is. For a nested archive, it
   goes back to the location of the outermost archive that has an entity.
-- The substance is the same job as the ordinary [Copy](#コピー), so the progress, the overwrite
-  confirmation, [Undo](#取り消し) and the following of tags all work by the same rules as Copy.
+- The substance is the same job as the ordinary [Copy](#copy), so the progress, the overwrite
+  confirmation, [Undo](#undo) and the following of tags all work by the same rules as Copy.
 - The "Skip the top folder if the archive contains only one" checkbox **does not appear**. Since the user
   names the items, silently peeling the selected folder goes against the intent. If there is a hierarchy
   to remove, enter it and select again.
@@ -3180,7 +3180,7 @@ differs in the following points.
     split size**. The destination is the currently open folder, and **the original file remains as it
     is** (it is not a move).
   - The part name is **the original name + `.001`** (`report.pdf` → `report.pdf.001`,
-    `report.pdf.002`, …). The extension is not dropped, so [Join Files](#ファイルの結合) can restore the
+    `report.pdf.002`, …). The extension is not dropped, so [Join Files](#join-files) can restore the
     original name and extension merely by stripping `.NNN`. The sequence number is zero-padded to 3
     digits, and beyond 999 the digits grow, as in `.1000`.
   - **The split size can be chosen from the dropdown or written by hand** (an editable combo). The
@@ -3209,7 +3209,7 @@ differs in the following points.
 
 #### Join Files
 
-- **Behavior**: Restores the numbered parts made by [Split File](#ファイルの分割) into a single file
+- **Behavior**: Restores the numbered parts made by [Split File](#split-file) into a single file
   (#868).
 - **Trigger**: "Tools > Join Files..." in the menu bar, and the command palette (`join` / `merge` /
   `concat`). **It has no default key assignment** (it can be assigned as `join` in `[keybindings]`).
@@ -3229,7 +3229,7 @@ differs in the following points.
   - When it fails or is canceled partway, the partially written output file is deleted.
   - If a name that is not numbered is selected, it ends with the toast "Not a numbered part (.001, .002,
     ...)" without opening the dialog.
-  - The conditions for the target file system are the same as [Split File](#ファイルの分割).
+  - The conditions for the target file system are the same as [Split File](#split-file).
 
 #### Execute
 
@@ -3239,17 +3239,17 @@ differs in the following points.
 - **Details**:
   - In a context similar to Windows' "Run", it launches with arguments specified as needed.
   - The target is **only the one item under the cursor in the active pane**. A checked multiple
-    selection is not a target (for the same reason as [Open in Viewer](#閲覧)). Even when the tree has
+    selection is not a target (for the same reason as [Open in Viewer](#open-in-viewer)). Even when the tree has
     focus, the target is the cursor row of the active pane, not the selected node of the tree (which is
     always a folder).
   - When the cursor row is a folder, it moves into it at the same merge point as
-    [Execute and Go to Directory](#実行とディレクトリ移動) (`..` is "up", and an archive remains an
+    [Execute and Go to Directory](#execute-and-go-to-directory) (`..` is "up", and an archive remains an
     association execution — entering an archive is the job of the activation side).
   - **The application to open can be overridden by file name** (#1358). `[[open_rules]]` is looked at
     **from the top in order**, it launches with the prefix of the first row that matches, and if none
     matches it falls back to the Windows association as before. **The association itself is not
     rewritten** — this table is merely laid over it. The way of writing the pattern is the same as
-    [Instant Filter](#即時フィルター) and [Open in Viewer](#閲覧), and multiple `;`-separated masks are
+    [Instant Filter](#instant-filter) and [Open in Viewer](#open-in-viewer), and multiple `;`-separated masks are
     ORed (a spelling that contains no `*` / `?` is a substring match, and if written as `m/…/` it is a
     regular expression). For details, see
     [section 1.23 of the configuration specification](configuration.md#123-dispatching-the-apps-to-open-with-open_rules).
@@ -3273,7 +3273,7 @@ differs in the following points.
     - When the assembled command line exceeds the limit (32,767 characters), a toast reports the reason
       **without falling back to the association**. Falling back would become "I wrote a routing but it
       opened with the default application", which cannot be distinguished from the setting not taking
-      effect (the same convention as [Open in Viewer](#閲覧) and [Edit](#編集)). On a row with 2 or more
+      effect (the same convention as [Open in Viewer](#open-in-viewer) and [Edit](#edit)). On a row with 2 or more
       candidates, this judgment is made for each candidate **after choosing** — dropping them before
       listing would make them vanish in a way whose cause cannot be read: "the application I registered
       does not appear in the menu".
@@ -3319,7 +3319,7 @@ differs in the following points.
 
 #### Open terminal here as administrator
 
-- **Behavior**: Opens the same place as [Open terminal here](#ターミナルをここで開く) in a terminal
+- **Behavior**: Opens the same place as [Open terminal here](#open-terminal-here) in a terminal
   elevated **as administrator** (#1360).
 - **Trigger**: "Tools > Open Terminal Here as Administrator" in the menu bar and the command palette. It
   has no default key assignment.
@@ -3343,8 +3343,8 @@ differs in the following points.
     directory, so if an exe of the same name is placed there, **the user gives UAC consent to a different
     binary while believing it is the intended terminal**. What is searched is the system directory → the
     Windows directory → **only the absolute-path entries** of `PATH`, and relative entries (`.` / `bin` /
-    `\tools`) are dropped. The [terminal](#ターミナルをここで開く) and
-    [File Explorer](#エクスプローラーで開く) of the normal version also go through the same resolution
+    `\tools`) are dropped. The [terminal](#open-terminal-here) and
+    [File Explorer](#open-in-file-explorer) of the normal version also go through the same resolution
     (because `CreateProcessW` likewise searches the current directory).
     - As far as was measured on this development machine by placing an exe of the same name in both the
       current directory and `lpDirectory`, **the genuine one was launched for all 3 candidates** (`pwsh` /
@@ -3428,7 +3428,7 @@ differs in the following points.
     process. Therefore what can be detected is only up to "could `explorer.exe` be started", and whether
     the window appeared cannot be tracked.
   - It can be executed **only locally** (including UNC shares). The conditions and behavior are the same
-    as [Open terminal here](#ターミナルをここで開く).
+    as [Open terminal here](#open-terminal-here).
 
 #### User commands
 
@@ -3470,7 +3470,7 @@ differs in the following points.
     `PopupRequest::with_data` of `popup_host::with_state` (the slot for "a value carried over until after
     closing" that came in with #1725), and it is resolved as `entry_for_command_id` → `run_entry`. **The
     caller's promise "pass the same snapshot" is held by the type**, so there is no way to pass the wrong
-    one. The naming in `[keybindings]` ([User-Defined Commands](#ユーザー定義コマンド1344)) can go through
+    one. The naming in `[keybindings]` ([User-Defined Commands](#user-defined-commands-1344)) can go through
     `WM_COMMAND` because what is carried is not an index but **the slot of the alias**, which points to the
     same registration even after reordering.
   - **Where the candidates are listed can be narrowed with `patterns`** (#1358). A registration that has
@@ -3563,7 +3563,7 @@ differs in the following points.
       is stopped as a missing value (passing an empty argument would make the external tool act on a
       different target). For a registration that needs the count confirmation (`confirm_threshold` below),
       **the input is asked first** — there is no point in asking the count of a user who canceled the input.
-    - The spelling `$~` as `$` + a symbol is modeled on Dyna (`だいなファイラー`). `~` is not a
+    - The spelling `$~` as `$` + a symbol is modeled on Dyna. `~` is not a
       continuation of an identifier, so it can be followed directly, as in `--config=$~\tools.ini`.
     - **Macros take effect only in the argument template and the working directory**, and the executable
       field expands only environment variables (below). Even if `$~\tools\x.exe` is written in the
@@ -3603,7 +3603,7 @@ differs in the following points.
       sequence.
     - Even if one item partway cannot be launched, **the rest continue**. What the user asked for is "to
       run this against this sequence", and the decision to give up is not ours (the same as the multiple
-      launch of [Edit](#編集)). The toast reports **only the first failure** — only one is shown, so
+      launch of [Edit](#edit)). The toast reports **only the first failure** — only one is shown, so
       stacking N of them would fill the screen and make the first reason unreadable.
     - **When launched from the right-click of the tree, the target is the one node**, so the launch is also
       once. If the check set of the list were consulted here, it would launch N times against the contents of
@@ -3631,11 +3631,11 @@ differs in the following points.
 
     A node is both an "item" and a "place", and there is no separate container peeking at its contents, so
     `$F` and `$D` coincide. If `$D` were the parent folder, **a folder the user did not press** would become
-    the target, which is the same shape as the mix-up (#1103 / #1113) that [Operation Target](#操作の対象)
+    the target, which is the same shape as the mix-up (#1103 / #1113) that [Operation Target](#operation-target)
     avoids. Reducing `$MF` to the one node is the application of the same rule as the list side's "if
     nothing is checked, the one cursor row" (making it valueless would mean only registrations that have
     `$MF` silently do not work in the tree). Which node it is is decided by **the selected node of the
-    tree** (the same rule as [Operation Target](#操作の対象)). On a right-click on a row, `WM_RBUTTONDOWN`
+    tree** (the same rule as [Operation Target](#operation-target)). On a right-click on a row, `WM_RBUTTONDOWN`
     has already selected that row alone, so it coincides with the pressed row, but a right-click on the
     margin does not move the selection, so in that case the selected node is the target (the same as "Open
     in new tab" #1418).
@@ -3650,8 +3650,8 @@ differs in the following points.
     place interpreted as 1 argument, so it is not enclosed.
   - When the cursor is on `..`, it is not made a target of `$F` / `$N` / `$MF`. The path held by the `..`
     item is the parent folder itself, and letting it through would make the external tool act on the
-    parent folder (the same treatment as [Duplicate](#複製) / [Properties](#プロパティ表示)).
-  - It launches by calling `CreateProcessW` directly (for the same reason as [Open in Viewer](#閲覧)). What
+    parent folder (the same treatment as [Duplicate](#duplicate) / [Properties](#properties)).
+  - It launches by calling `CreateProcessW` directly (for the same reason as [Open in Viewer](#open-in-viewer)). What
     is supported is an executable image (`.exe` / `.com`), and `.bat` / `.cmd` are not put in the filter of
     "Browse..." either.
   - In the following cases it does not launch and reports the reason with a toast (it is not left
@@ -3734,7 +3734,7 @@ differs in the following points.
   (`clear-tags`). **It has no default key.**
 - **Details**:
   - The target is the same "selection of the active pane" as the toggle of the tag band, and the
-    [conditions under which it does not launch](#タグを付ける) are also the same.
+    [conditions under which it does not launch](#tag-items-pick-with-number-keys) are also the same.
   - **No confirmation is inserted, and it is not put in the Undo history either.** Like attaching and
     detaching, it is an edit of the tag assignment itself, and not a kind of change to be mixed into the
     strict reverse order of file operations
@@ -3753,13 +3753,13 @@ differs in the following points.
   reports the name and the count with a toast. A temporary tag is not saved to `tags.toml` and disappears
   when the app exits ([tags.md § Temporary tags](../ui/tags.md#temporary-tags-1769)).
 - **Trigger**: Right-click → "Tags" → "Group into New Temporary Tag", the
-  [quick assignment popup](#タグを付ける), and the command palette (`new-temporary-tag`). **It has no
+  [quick assignment popup](#tag-items-pick-with-number-keys), and the command palette (`new-temporary-tag`). **It has no
   default key.**
 - **Details**:
   - The name is auto-numbered (`Work set 1` …), and the color is gray. Renaming, changing the color and
     promoting to a normal tag are done in "Manage Tags..." (uncheck "Temporary (discarded on exit)" and
     press "Update").
-  - The target and the [conditions under which it does not launch](#タグを付ける) are the same as the
+  - The target and the [conditions under which it does not launch](#tag-items-pick-with-number-keys) are the same as the
     toggle of the tag band.
   - In the "Tags" section of the tree and in menus, " (temporary)" is appended to the name.
 
@@ -3843,10 +3843,10 @@ differs in the following points.
   (`create-checksum`, aliases `sfv` `crc-create`). It has no default key assignment.
 - **Details**:
   - The target is the selected **files**, and folders and `..` are dropped (the same as
-    [Verify Files](#ファイルの検証)). If there is no file, a toast reports it and the dialog is not shown.
+    [Verify Files](#verify-files)). If there is no file, a toast reports it and the dialog is not shown.
   - When the selection contains a **file link** (a symbolic link, an SFTP / FTP link, or a reparse point
     whose contents cannot be read transparently), it is refused before the dialog is shown with "Links
-    can't be included: <name>" (#2634). [Verify with Checksum File](#チェックサムファイルで検証) does not
+    can't be included: <name>" (#2634). [Verify with Checksum File](#verify-with-checksum-file) does not
     follow links, so a row that hashed the link target could not be verified by itself. If only the link
     were silently dropped, it would become a product that "I thought I checked everything but looked at
     only a part", so the whole selection is refused.
@@ -3914,7 +3914,7 @@ differs in the following points.
   - The computation and the writing are done by a job and can be canceled in the progress dialog. On
     completion, a toast reports the number of files made, and the list is re-read.
   - It is recorded in the operation history, but it is not a target of Undo (there is no inverse operation
-    of deleting the file made. The same treatment as [Split File](#ファイルの分割)).
+    of deleting the file made. The same treatment as [Split File](#split-file)).
 
 #### Verify with Checksum File
 
@@ -3967,7 +3967,7 @@ differs in the following points.
     "Cannot resolve location"). **A line that cannot be read as a format is not made a "Mismatch", and only
     its count is reported as "unreadable lines"** — a mismatch is an assertion that makes one suspect
     tampering, and if it were shown for a broken line or a line cut off partway, they could no longer be
-    distinguished (the same idea as "Not a recognizable hash value" of [Verify Files](#ファイルの検証)). If
+    distinguished (the same idea as "Not a recognizable hash value" of [Verify Files](#verify-files)). If
     the checksum file itself cannot be read, is too large (over 16 MiB), or has not a single readable line,
     that fact is shown at the top of the list.
   - The list puts **rows with problems first** (Mismatch → Missing → Unreadable → Cannot resolve location →
@@ -4233,7 +4233,7 @@ local side is passed as it is.
 
 #### Calculate Disk Usage
 
-- **Behavior**: With the same scan as [Calculate Folder Size](#フォルダーサイズの計算), finds the **total
+- **Behavior**: With the same scan as [Calculate Folder Size](#calculate-folder-size), finds the **total
   of the sizes occupied on disk** in addition to the total of the logical sizes, and shows them side by
   side in the status bar in the form "Folder size <logical> (<occupied> on disk)" (#1481). It corresponds
   to the distinction between `I` (the occupied total) and `Shift+I` (the plain total) of AFxW.
@@ -4286,7 +4286,7 @@ local side is passed as it is.
     list holds is the folder's own value (0 on many file systems), and adding it would make it look like
     "all folders are empty". `—` is shown in the Size and proportion columns, and "contents are not
     counted" is also added to the summary row below. Counting down to the contents is the role of
-    [Calculate Folder Size](#フォルダーサイズの計算).
+    [Calculate Folder Size](#calculate-folder-size).
   - **The extension is taken from the real name (`FileItem::name`), and case is folded.** If taken from
     the path, the extension disappears entirely on a flat-ID file system such as Google Drive / Box (the
     same reason as #650 / #865). If `.JPG` and `.jpg` were shown in separate rows, the same kind would be
@@ -4328,7 +4328,7 @@ local side is passed as it is.
 - **Details**:
   - **The target is the check set, or all displayed rows if there is none** (the visible rows after the
     filter is applied, in display order). The highlight (the cursor row) is not counted — for the same
-    reason as [File Type Summary](#ファイルタイプサマリー): counting it would make a file with only the 1
+    reason as [File Type Summary](#file-type-summary): counting it would make a file with only the 1
     cursor row when pressed with nothing chosen. `..` is not written out. If there is not a single target,
     no dialog is shown and a toast is returned. **The target is fixed at the moment of pressing** (even if
     the list is re-enumerated while the dialog is shown, what is written out is the rows at the time of
@@ -4349,7 +4349,7 @@ local side is passed as it is.
     date-time is `YYYY-MM-DD HH:MM:SS` in local time, and blank for a file system that does not have it
     (such as the created date-time on S3). The extension is taken from the name, and blank for a folder.
     The attributes are the sequence of `R` (read-only), `H` (hidden), `S` (system) and `A` (archive). The
-    path has the same display form as [Copy Full Path](#フルパスのコピー) (a real path for local, a
+    path has the same display form as [Copy Full Path](#copy-full-path) (a real path for local, a
     canonical URL for inside an archive and for SFTP / FTP / S3, and a URL openable in a browser for the
     cloud and WebDAV).
   - **File format**: The first row is the column headings (shown in the display language). The line end is
@@ -4386,7 +4386,7 @@ local side is passed as it is.
   - Before the scan, an **options dialog** is shown, asking how to search and how to narrow down (#1466).
     If canceled, nothing is scanned. The chosen way of searching and narrowing becomes the initial value
     the next time it is opened (within the session only; not saved to config. The same treatment as the
-    conditions of [Mark by folder comparison](#フォルダー比較でマーク)).
+    conditions of [Mark by folder comparison](#mark-by-folder-comparison)).
   - There are 2 ways of searching:
     - **Find all duplicates**: The origin is **all the selected folders**. "Selected" here is the same as
       in the other commands and refers to the **marked (checked) items**, or if there is no mark, the
@@ -4433,7 +4433,7 @@ local side is passed as it is.
       underneath). It cannot be chosen when no file is selected, when it is not 2 panes, or when either
       pane is a list that is not an entity folder (search results, etc.).
   - The **narrowing** has the same notation as search (`*.jpg;*.png size:>1MB after:2024-01-01
-    attr:hidden`, etc. How a name is read is the same as [Instant filter](#即時フィルター)), and is applied
+    attr:hidden`, etc. How a name is read is the same as [Instant filter](#instant-filter)), and is applied
     **only to the files found by the scan**. Folders are descended into without narrowing, and it is not
     applied to the reference file. Conditions that read the contents, follow subfolders, refer to tags or
     specify the search range (`content:` / `empty:` / `tag:` / `in:` / `exclude:`), a regular expression
@@ -4468,7 +4468,7 @@ local side is passed as it is.
     as the old contents of the reference as a duplicate of the reference). The cache disappears when the
     window is closed and is not saved to disk. **Premise: a file whose contents alone changed while
     keeping its size and modified date-time is judged by the previous contents** (the same premise as
-    [Synchronize folders](#フォルダーの同期) deciding "changed or not" by the modified date-time without
+    [Synchronize folders](#synchronize-folders) deciding "changed or not" by the modified date-time without
     reading the contents). However, the sync is a comparison of newer/older with a tolerance, whereas this
     is a judgment of sameness by exact match of the date-time. On a file system with coarse date-time
     granularity (the 2-second step of FAT/exFAT, SFTP and S3 in seconds, etc.), the premise also breaks
@@ -4485,7 +4485,7 @@ local side is passed as it is.
     attribute alone would line up a link on the server in the same group as the entity. The count is added
     to the result. Of the reparse points that are not name surrogates, a deduplicated file is an entity,
     so it is made a candidate, and a DFS link, an AppExecLink, etc. are likewise out of scope (the same
-    rule as [Copy](#コピー), #2402).
+    rule as [Copy](#copy), #2402).
   - For a format that cannot be read sequentially (RAR), only the beginning of an entry over the limit
     cannot be extracted. In that case, **the first-block comparison is skipped for that size group only,
     and everyone is compared by the whole hash**. Even if only 1 were made a whole hash, its key would
@@ -4528,7 +4528,7 @@ local side is passed as it is.
   - Permanent deletion (`Shift+Delete` / `Ctrl+D`; moved from `Shift+D` in #2585) cannot be undone.
     However, **only a record is added to the history**, so an Undo right after says "Cannot be undone",
     and it never undoes the operation before it. [Permanent deletion of an item in the Recycle
-    Bin](#完全削除) and [Empty Recycle Bin](#ごみ箱を空にする) are treated the same way, but there
+    Bin](#delete-permanently) and [Empty Recycle Bin](#empty-recycle-bin) are treated the same way, but there
     **nothing is added only when the shell confirmation was canceled** (because no entity was lost).
   - **Undo only an operation in the middle** (`undo-history`, #1463): The Edit menu "Undo History…" (the
     command palette's `undo-history`; it has no default key assignment) lines up the history from newest
@@ -4539,7 +4539,7 @@ local side is passed as it is.
 
 #### Redo
 
-- **Behavior**: Executes again an operation that was returned by [Undo](#取り消し). The default key is
+- **Behavior**: Executes again an operation that was returned by [Undo](#undo). The default key is
   `Ctrl+Y` (#2587).
 - **Details**: Redoes in the reverse of the order undone. When a new file operation is performed, the Redo
   history is discarded.
@@ -4550,19 +4550,19 @@ local side is passed as it is.
   settings.
 - **Trigger**: `V` and the command palette.
 - **Details**:
-  - It is a frame independent of both [Execute](#ファイルの実行) (`X`), which follows the Windows
-    association, and [Edit](#編集) (`E`), which uses the edit verb.
+  - It is a frame independent of both [Execute](#execute) (`X`), which follows the Windows
+    association, and [Edit](#edit) (`E`), which uses the edit verb.
   - The registration is "External apps > Viewer" in the settings dialog, or `[viewer]` of `config.toml`.
     The value is the **prefix** of a command line, and the path of the file to open is appended to the end
     in quotes. Arguments can also be written in the prefix (`"C:\Program Files\…\app.exe" -readonly`).
   - **The application to open with is decided by the name of the target** (#1384). `[[viewer.rules]]` is
     looked at **from the top**, the app is launched with the prefix of the first row that matches, and if
     none matches it falls back to `[viewer] command`. The way of writing a pattern is the same as
-    [Instant filter](#即時フィルター), and multiple `;`-separated masks are looked at as OR (a spelling
+    [Instant filter](#instant-filter), and multiple `;`-separated masks are looked at as OR (a spelling
     that contains no `*` / `?` is a partial match, and writing `m/…/` makes it a regular expression). For
     details, see [section 1.6 of the configuration spec](configuration.md#16-viewer-viewer).
   - **If 2 or more applications are written in a matching row, a menu to choose which to open with
-    appears** (#1919). It has exactly the same meaning as on the [Execute](#ファイルの実行) (`X`) side, and
+    appears** (#1919). It has exactly the same meaning as on the [Execute](#execute) (`X`) side, and
     even if the container (`[viewer]` or `[[open_rules]]`) differs, the way of reading a row is one. The
     fallback (`[viewer] command`) can be written as only 1 entry, so when no row matches, the menu does
     not appear.
@@ -4570,7 +4570,7 @@ local side is passed as it is.
     not a target (it is a tool for looking at 1 file, and opening 10 in separate processes at once is
     close to an accident). Even when the tree has focus, the target is the cursor row of the active pane,
     not the selected node of the tree (which is always a folder).
-  - Whereas [Edit](#編集) (`E`) became compatible with multiple selection in #1490, **this one is left
+  - Whereas [Edit](#edit) (`E`) became compatible with multiple selection in #1490, **this one is left
     as it is**. An editor is a tool that handles multiple files in 1 window, but a viewer is not. Even
     after the dispatch by extension was introduced in #1384, the target remains 1 item.
   - The launch calls `CreateProcessW` directly (`ShellExecuteW` can return a success value even on
@@ -4582,8 +4582,8 @@ local side is passed as it is.
     - The target is a folder
     - The target is not a local entity file (cloud / archive / pseudo file system / Recycle Bin). This is
       because there is no OS file system path that can be handed to an external process. The judgment is
-      a **separate condition** from [Open Terminal Here](#ターミナルをここで開く) / [Create
-      Shortcut](#ショートカット作成): those look at "whether the current can be a write destination",
+      a **separate condition** from [Open Terminal Here](#open-terminal-here) / [Create
+      Shortcut](#create-shortcut): those look at "whether the current can be a write destination",
       whereas this looks at "whether the item of the list can be handed to the outside as it is"
     - There are dispatch rules but no row matches the name of the target, and `[viewer] command` is also
       not registered (#1384)
@@ -4608,7 +4608,7 @@ local side is passed as it is.
 - **Details**:
   - The dialog inputs are the type, prefix, suffix, start value, digits, count and extension.
     - The head of the type is "Empty file", followed by the same ShellNew templates as [New from
-      Template](#テンプレートからの新規作成) (`Command` / `Handler` types are out of scope).
+      Template](#new-from-template) (`Command` / `Handler` types are out of scope).
     - The name is "prefix + zero-padded number + suffix + extension". The digits is the minimum number of
       digits of the zero padding (0 to 32), and an overflowing number is not truncated. The count is 1 to
       1000.
@@ -4625,7 +4625,7 @@ local side is passed as it is.
     the list, etc.) is not overwritten; only that item is made a failure and the rest continue. The
     completion toast reports the number created, and if there was a failure, the first failed name and
     reason are added.
-  - The operation that created them can be returned with a single [Undo](#取り消し) (only what could be
+  - The operation that created them can be returned with a single [Undo](#undo) (only what could be
     created is sent to the Recycle Bin). Redo recreates them with the same names and the same contents,
     and a name that is already taken is made a failure for that item only. When Undo / Redo was completed
     only partly, the record is split into the completed part and the rest.
@@ -4648,7 +4648,7 @@ local side is passed as it is.
     target.
   - The generation is done with `IShellLinkW` + `IPersistFile`, and the parent folder of the link target
     is set as the working directory.
-  - The operation that created them can be [undone](#取り消し) (the generated `.lnk` is deleted).
+  - The operation that created them can be [undone](#undo) (the generated `.lnk` is deleted).
   - **It can be executed only when a local folder is open.** In the cloud / archive / pseudo folder (the
     pinned list, etc.) it is grayed out and does not appear in the context menu either. The link target of
     a `.lnk` is limited to a local real path, so items in the cloud or inside an archive are also out of
@@ -4665,7 +4665,7 @@ local side is passed as it is.
   tree is the target). When the address bar, the preview or an input field has focus, the default
   behavior of EDIT (copying text) works and this binding has no effect.
 - **Details**:
-  - [Copy](#コピー) (`C`) is the command that executes a transfer between panes, and this is a separate
+  - [Copy](#copy) (`C`) is the command that executes a transfer between panes, and this is a separate
     command that **only puts on the clipboard**.
   - A local selection is put on as a shell-made data object (`CF_HDROP` with an entity).
   - A cloud / archive selection is put on as a custom data object with delayed rendering. The contents are
@@ -4681,7 +4681,7 @@ local side is passed as it is.
 #### Cut to Clipboard
 
 - **Behavior**: Puts the selected items on the clipboard and instructs the paste side to "move".
-- **Trigger**: The same as [Copy to Clipboard](#クリップボードにコピー). The default key is `Ctrl+X`
+- **Trigger**: The same as [Copy to Clipboard](#copy-to-clipboard). The default key is `Ctrl+X`
   (#2587; the target is the same as `Ctrl+C`).
 - **Details**:
   - In addition to the copy, `CFSTR_PREFERREDDROPEFFECT = DROPEFFECT_MOVE` is attached, and the cut items
@@ -4700,7 +4700,7 @@ local side is passed as it is.
   - Whether it becomes a copy or a move is decided not by a modifier key but by the
     `CFSTR_PREFERREDDROPEFFECT` specified by the application that did the cut.
   - The paste destination is always the current of the active pane. A cloud is also fine if it is
-    writable, and it cannot be executed in a [read-only location](#読み取り専用の場所) or in a search
+    writable, and it cannot be executed in a [read-only location](#read-only-locations) or in a search
     result location that has no entity (the menu item is grayed out, and when called from a key
     assignment, a warning toast is returned).
   - It divides into 4 routes according to the contents of the clipboard. Cloud / archive data that this
@@ -4732,7 +4732,7 @@ local side is passed as it is.
     - The destination is **limited to a local physical folder.** When pasting to the current, the menu
       item is grayed out (`needs_paste`).
     - The creation is the same job and record as the Data of [New from
-      Template](#テンプレートからの新規作成) (#884) (`CreateKind::FromTemplate`). [Undo](#取り消し) sends
+      Template](#new-from-template) (#884) (`CreateKind::FromTemplate`). [Undo](#undo) sends
       to the Recycle Bin, and Redo recreates with the same byte sequence. Therefore **the Undo history
       keeps holding the pasted contents** (pasting a large image many times leaves that much memory in the
       history). That the number of history entries has no upper limit is the same as for the other
@@ -4742,8 +4742,8 @@ local side is passed as it is.
   - The completion of a move is reported to the application that did the cut after the success of the
     transfer job is confirmed. If reported right after submission, then even if it later fails or is
     canceled, the other party would remain told "move complete".
-  - The actual transfer rides on the same job route as [Copy](#コピー) / [Move](#移動), so the progress
-    dialog, the overwrite confirmation and the handling of [Undo](#取り消し) are also the same.
+  - The actual transfer rides on the same job route as [Copy](#copy) / [Move](#move), so the progress
+    dialog, the overwrite confirmation and the handling of [Undo](#undo) are also the same.
 
 #### Paste into Selected Folder
 
@@ -4753,27 +4753,27 @@ local side is passed as it is.
   item appears only when the target is a single folder), and the command palette. **It has no default key
   assignment** (it can be assigned as `paste-into-folder` in `[keybindings]`).
 - **Details**:
-  - The difference from [Paste from Clipboard](#クリップボードから貼り付け) is **the destination only**.
+  - The difference from [Paste from Clipboard](#paste-from-clipboard) is **the destination only**.
     How copy / move is decided (`CFSTR_PREFERREDDROPEFFECT`), the dispatch to the 3 routes, the overwrite
-    confirmation, [Undo](#取り消し) and the report of move completion all go through the same
+    confirmation, [Undo](#undo) and the report of move completion all go through the same
     implementation.
   - For a clipboard with no file format and only text / an image, it becomes the route of [Smart
-    Paste](#クリップボードから貼り付け). In that case the menu item is enabled only when the current is a
+    Paste](#paste-from-clipboard). In that case the menu item is enabled only when the current is a
     local physical folder (grayed out in the cloud / archive / search results, etc.), and even so, if the
     destination is not a local physical folder, it returns at execution with the warning toast "Files can
     be created from text or images only in local folders". The cursor is not moved to the created row.
   - The target is only when **the selection of the file list is exactly 1 folder.** If there is no mark at
-    all, the cursor row is the target (the same rule as [Delete](#削除) and others), and `..` is not a
+    all, the cursor row is the target (the same rule as [Delete](#delete) and others), and `..` is not a
     target. With a multiple selection or a file selection, the menu does not even show the item.
   - **It cannot be executed when the tree has focus.** The user's target at that time is a node of the
     tree, and executing it with the selection of the list would paste into a different place. When called
     from a key assignment, a warning toast is returned.
   - The file system of the destination is resolved not from the current but **from the selected row.**
-    Therefore, if the hit row of a [search result](#検索モード) is a folder, it can be pasted into
+    Therefore, if the hit row of a [search result](#search-mode) is a folder, it can be pasted into
     directly (the `search://` current has no entity, but what the row points to is an entity of the base
     file system). A row of the pinned list or the tag list is likewise pasted into the place of that row
     itself.
-  - When the destination is a [read-only location](#読み取り専用の場所), a warning toast is returned. In a
+  - When the destination is a [read-only location](#read-only-locations), a warning toast is returned. In a
     place where the destination cannot be derived from the row (the Recycle Bin, a section heading such as
     `drives://`), it is reported with a **different wording** from the case where "choosing again would
     work" — guiding with "choose a folder" when a folder is selected would be a warning with a wrong
@@ -4787,20 +4787,20 @@ local side is passed as it is.
   of the file list, and the command palette. **It has no default key assignment** (it can be assigned as
   `clipboard-paste-history` in `[keybindings]`).
 - **Details**:
-  - What is recorded is only NextFiler's [Copy to Clipboard](#クリップボードにコピー) / [Cut to
-    Clipboard](#クリップボードに切り取り). Copies of other applications are not recorded.
+  - What is recorded is only NextFiler's [Copy to Clipboard](#copy-to-clipboard) / [Cut to
+    Clipboard](#cut-to-clipboard). Copies of other applications are not recorded.
   - It keeps `[file_operations] clipboard_history_size` generations from the newest (default 15; 0 means
     do not record; upper limit 100). Putting the same set back on moves it to the head, and the kind (copy
     / cut) becomes that of the latest operation.
   - When one is chosen, that generation is put back on the clipboard, and from then on it goes through the
-    same route as [Paste from Clipboard](#クリップボードから貼り付け). The chosen generation remains on
+    same route as [Paste from Clipboard](#paste-from-clipboard). The chosen generation remains on
     the clipboard, so it can also be pasted into Explorer.
   - A cut generation disappears from the history when the move is completed by a paste in NextFiler. A
     generation that was pasted into another application such as Explorer and moved remains, and choosing
     it makes the transfer fail with "not found".
   - If the number of generations is reduced in the settings, the old generations are discarded the next
     time a copy / cut is done or the list is opened.
-  - In a place where it cannot be written ([read-only location](#読み取り専用の場所), search results,
+  - In a place where it cannot be written ([read-only location](#read-only-locations), search results,
     etc.) it is grayed out and does not put it back either.
   - The history disappears when the app exits (it is not persisted). It is also grayed out when the
     history is empty.
@@ -4810,10 +4810,10 @@ local side is passed as it is.
 - **Behavior**: Copies the full path of the selected items to the clipboard **as a string**.
 - **Trigger**: The "Copy Path" submenu of the context menu, the "Edit" menu of the menu bar, and the
   command palette. **It has no default key assignment** (it used to be `V`, but yielded it to [Open in
-  Viewer](#閲覧)).
+  Viewer](#open-in-viewer)).
   `copy_path` can be assigned to any key in `[keybindings]` of `config.toml`.
 - **Details**:
-  - It is separate from [Copy to Clipboard](#クリップボードにコピー), which puts the entity of the file,
+  - It is separate from [Copy to Clipboard](#copy-to-clipboard), which puts the entity of the file,
     and what it puts is text (`CF_UNICODETEXT`) only. Therefore there is no local-only restriction.
   - With a multiple selection, they are lined up separated by line breaks. A toast reports the number
     copied.
@@ -4828,7 +4828,7 @@ local side is passed as it is.
 
 - **Behavior**: Copies only the name (extension included) of the selected items to the clipboard as a
   string.
-- **Trigger**: The same entry points as [Copy Full Path](#フルパスのコピー). **It has no default key
+- **Trigger**: The same entry points as [Copy Full Path](#copy-full-path). **It has no default key
   assignment** (it used to be `Shift+V`). It can be assigned with `copy_name` in `[keybindings]`.
 - **Details**: The handling of a multiple selection is the same as Copy Full Path (separated by line
   breaks, a count toast).
@@ -4845,7 +4845,7 @@ local side is passed as it is.
 
 #### Copy with a Specified Path Format
 
-- **Behavior**: With the same targets and the same arrangement as [Copy Full Path](#フルパスのコピー),
+- **Behavior**: With the same targets and the same arrangement as [Copy Full Path](#copy-full-path),
   copies to the clipboard **changing only the spelling.** There are 5 formats.
 
   | Command | Output |
@@ -4866,7 +4866,7 @@ local side is passed as it is.
     path).
   - **The replacement of the separator, `\\?\` and 8.3 apply only to local / UNC paths.** Changing the
     spelling of a cloud Web URL or a canonical URL of an archive would only make it unopenable at the paste
-    destination, so the same representation as [Copy Full Path](#フルパスのコピー) is output as it is.
+    destination, so the same representation as [Copy Full Path](#copy-full-path) is output as it is.
     **Rows are not dropped** — in a mixed selection, "only the items that cannot be put in that format
     silently disappear" does more harm, and the count toast would also disagree with the selection. The
     quotes alone are an exception: they are also needed for a URL containing spaces, so they are applied to
@@ -4879,7 +4879,7 @@ local side is passed as it is.
     format would have the user paste a string meant to be 8.3 into a place that accepts only 8.3. Note that
     on a volume where 8.3 generation is disabled, this API does not fail and returns the parts that need no
     shortening as they are (so it can become the same string as the input).
-  - **The enabling condition of the menu is the same as [Copy Full Path](#フルパスのコピー)** (enabled if
+  - **The enabling condition of the menu is the same as [Copy Full Path](#copy-full-path)** (enabled if
     there is a target), and is not narrowed to "only for a local physical path." There is no ground to
     narrow it — the enabling condition looks at the current of the active pane, not the target (when the
     tree has focus it points elsewhere), and for 8.3 the very judgment of availability involves file I/O,
@@ -4889,7 +4889,7 @@ local side is passed as it is.
 
 - **Behavior**: Copies **only the folders** underneath to the clipboard as multiple lines of relative
   paths (CRLF-separated, no trailing line break) (#1365). It is for pasting into [Create Multiple
-  Files](#一括作成) to replicate the folder structure in another place.
+  Files](#bulk-creation) to replicate the folder structure in another place.
 - **Trigger**: The "Copy Path" submenu of the context menu and the command palette (`copy-dir-tree`). It
   has no default key assignment.
 - **Target and base**:
@@ -4920,15 +4920,15 @@ local side is passed as it is.
   - A synthesized view without an entity, such as a search result or a tag list, cannot be chosen as a
     bookmarked folder (even if chosen it cannot be executed and returns with an error, #2256).
   - When the destination is the same as the current, nothing is done. From then on it is the same job
-    route as [Copy](#コピー) / [Move](#移動), and the progress dialog, the overwrite confirmation and
-    [Undo](#取り消し) also work the same.
+    route as [Copy](#copy) / [Move](#move), and the progress dialog, the overwrite confirmation and
+    [Undo](#undo) also work the same.
   - It is a **command for when the list view has focus.** Pressing `Ctrl+K` / `Ctrl+M` with the tree
     having focus does nothing (`Ctrl`+letter does not fall back to the bare letter, so it does not become
     the normal copy / move of `C` / `M` either; moved from `Shift+C` / `Shift+M` in #2585). Also when
     executed from the command palette, the command runs after the focus returns to the list when the
     palette is closed, so the target is always the selection of the list.
-  - The targets and the source file system are decided per item by the same rule as [Copy](#コピー) /
-    [Move](#移動). The rows of a cross-aggregated list (`pinned://` / `tag://{id}`) are submitted with
+  - The targets and the source file system are decided per item by the same rule as [Copy](#copy) /
+    [Move](#move). The rows of a cross-aggregated list (`pinned://` / `tag://{id}`) are submitted with
     each row's real file system, and the current of the active pane (a section pseudo file system) is not
     used (#1545 / #2079).
 
@@ -5018,7 +5018,7 @@ local side is passed as it is.
     an archive can hold date-times only in 2-second steps, and sub-seconds are also rounded in a round trip
     with the cloud, so with a strict comparison a file with the same contents would keep showing as "newer"
     permanently. The judgment goes through the same index as [Synchronize
-    Folders](#フォルダーの同期), so the same 2 folders never disagree between the mark and the sync
+    Folders](#synchronize-folders), so the same 2 folders never disagree between the mark and the sync
     preview.
   - Directories are compared by **existence only** (the size is always 0, and the modified date-time moves
     merely with the increase or decrease of the direct entries and does not mean the contents are newer). A
@@ -5034,7 +5034,7 @@ local side is passed as it is.
 - **Details**:
   - **The destination input dialog is always shown.** The initial value is the current folder of the
     opposite pane (the own current folder for 1 pane), and it has the same input field, history and
-    bookmarked-folder completion as the destination input of [Copy](#コピー). It does not follow
+    bookmarked-folder completion as the destination input of [Copy](#copy). It does not follow
     `[confirmations] ask_transfer_destination` — because there is a row to choose the type.
   - The "Type" of the dialog has 2 choices:
     - **Symbolic link** — Can be created for both files and folders. On Windows, creation requires a
@@ -5048,7 +5048,7 @@ local side is passed as it is.
     is moved or renamed as a whole. When it cannot be made relative, such as across different drives, it is
     made with the absolute path as it is.
   - When an item of the same name exists at the destination, the same dialog as the [overwrite
-    confirmation](#コピー) is shown. "Overwrite" replaces only when the existing one is a file, a link or
+    confirmation](#copy) is shown. "Overwrite" replaces only when the existing one is a file, a link or
     an **empty** folder, and makes a folder with contents fail (a tree is not erased). The replacement is
     done in the order **move the existing one aside to a temporary name → create the link → delete the
     aside**, and even if the creation fails, the existing one returns to its original name (with the order
@@ -5078,7 +5078,7 @@ local side is passed as it is.
     Duplicate. The setting `[file_operations] unattended` works the same as for Copy.
   - With a multiple selection, as many as selected are created. `..` (the parent directory) and a root (a
     drive, etc.) are not targets. If the tree has focus, that node is the target.
-  - The operation that created them can be [undone](#取り消し) (the generated link is sent to the Recycle
+  - The operation that created them can be [undone](#undo) (the generated link is sent to the Recycle
     Bin. The entity of the link target is not touched). Redo recreates it in the same place with the
     recorded name. **A link made by overwriting is not undone** (because the existing one was erased). Only
     links newly made in the same operation and links left by the rollback are undone, what was overwritten
@@ -5097,7 +5097,7 @@ local side is passed as it is.
 - **Implementation**: The branch by kind is in `domain::link` (`LinkMode` → `LinkKind`), the capability of
   the file system is `WritableFileSystem::supports_link_creation` / `create_link`, the job is
   `CreateLinksJob` (`file_op::CREATE_LINKS`), and Undo is `OperationRecord::Link`.
-- **Related**: [Create Shortcut](#ショートカット作成) is a separate command that creates a `.lnk` (a shell
+- **Related**: [Create Shortcut](#create-shortcut) is a separate command that creates a `.lnk` (a shell
   shortcut) **directly under the current with an automatic unique name**.
 
 ---
@@ -5116,7 +5116,7 @@ local side is passed as it is.
   - If the item is an archive (ZIP, etc.): opens the inside of the archive as a virtual folder.
   - If the item is a file: executes it with the associated default application.
   - **Where a folder row leads does not depend on the entry point.** Activation (`Enter` / double click),
-    "Open" in the context menu / the command palette, and [Execute](#ファイルの実行) (`X`) merge into the
+    "Open" in the context menu / the command palette, and [Execute](#execute) (`X`) merge into the
     same single place (`listview_notify_handler::open_directory_listing_item`). The rows of the synthetic
     listings of the pseudo roots (`onedrive-root://` / `sharepoint-root://` / `sharepoint-site://` /
     `cloud://` / `pinned://`) point not to "a child of the current location" but to the entity of each
@@ -5156,21 +5156,21 @@ local side is passed as it is.
     clears the selection, and the column header band, the group heading band and the tree view are out of
     scope. For details, see [configuration.md
     1.17](configuration.md#117-default-navigation-behavior-navigation).
-  - **The handling during the [instant filter](#即時フィルター) can be chosen in the settings** (`[filter]
+  - **The handling during the [instant filter](#instant-filter) can be chosen in the settings** (`[filter]
     clear_on_go_up`, off by default). When turned on, "Up" while narrowing is applied does not move but
     **first clears the filter**, and pressing again moves to the parent folder. When off (default), it
-    moves with one press even during the filter. A [held filter](#フィルターの保持を切り替え) (#1347)
+    moves with one press even during the filter. A [held filter](#toggle-held-filter) (#1347)
     works across folders, so when only the held word is applied, it is not used for clearing even when on,
     and moves with one press. For details, see [configuration.md
     1.13](configuration.md#113-quick-filter-and-always-hidden-filter).
   - It becomes 2 stages only when "Up" is called **while narrowing is actually applied.** Opening the `..`
     row of the list with Enter / double click ([Execute and Go to
-    Directory](#実行とディレクトリ移動)), and the spring transition of a drag dwell, move as they are even
+    Directory](#execute-and-go-to-directory)), and the spring transition of a drag dwell, move as they are even
     during the filter. `..` is always displayed regardless of the matching word of the narrowing, so this
     route remains even if the setting is turned on.
   - **"Up" executed from the command palette moves with one press regardless of the setting.** The palette
     (`:`) clears the instant filter at the time it is opened (the default behavior of the [command
-    palette](#コマンドパレット); the list returns to showing all items on the spot), so at the time the
+    palette](#command-palette); the list returns to showing all items on the spot), so at the time the
     command is chosen there are no hidden rows. Using the first press for clearing here would waste one
     operation with nothing changing on the screen.
 
@@ -5184,11 +5184,11 @@ local side is passed as it is.
     is independent for each tab.
   - It is a different thing from moving to the parent folder (`BackSpace`). The place to go back to is not
     "one level up" but "the place that was open just before", and normal navigation such as [Sync Panes by
-    Path](#ペインのパス同期) is also stacked here.
+    Path](#sync-panes-by-path) is also stacked here.
   - It is not put in the menu bar (keyboard / mouse / command bar / palette only, the same as [Go to
-    Parent Directory](#親ディレクトリへ移動)). When there is no place to go back or forward to, the button
+    Parent Directory](#go-to-parent-directory)). When there is no place to go back or forward to, the button
     of the command bar is disabled, and it does not appear in the candidates of the command palette either.
-  - To go back / forward several steps at once, use the [History List](#履歴の一覧).
+  - To go back / forward several steps at once, use the [History List](#history-list).
 
 #### History List
 
@@ -5197,7 +5197,7 @@ local side is passed as it is.
   #1389).
 - **Trigger**: `Alt+↓` and the command palette (`history-list` / `history` / `dir-history`).
 - **Details**:
-  - What is lined up is the same stack as [Back / Forward in History](#履歴を戻る--進む) (independent for
+  - What is lined up is the same stack as [Back / Forward in History](#back--forward-in-history) (independent for
     each tab), and **the current location appears as a disabled item with a check mark.** Above the
     current location is the "forward" side, below it the "back" side. **Both the back side and the forward
     side appear in the same list**, so the forward destinations after having gone back once can also be
@@ -5207,7 +5207,7 @@ local side is passed as it is.
     advancing by typing the first character, are the same as the other popups.
   - Moving to the chosen point only **moves the position of the history** and does not stack it as a new
     place (the same flow of `peek → enumeration success → commit` as [Back / Forward in
-    History](#履歴を戻る--進む), with the kind `NavKind::Jump`). Therefore, even after going back 2, "Forward"
+    History](#back--forward-in-history), with the kind `NavKind::Jump`). Therefore, even after going back 2, "Forward"
     can return to those 2 in order. It is also not registered in the history dropdown of the address bar
     (the input history).
   - It is cut off at 30 entries each before and after the current location. The cut-off part is shown
@@ -5259,7 +5259,7 @@ local side is passed as it is.
     destination, so it is not replaced.
   - The target is always based on the active pane, and it can be opened even if the tree view has focus.
   - Out of scope: integration of confirming a free-form path with subfolder completion (path entry is
-    handled by [Direct Path Entry](#パス直接入力) and the `Edit` mode), using the per-tab back / forward
+    handled by [Direct Path Entry](#direct-path-entry) and the `Edit` mode), using the per-tab back / forward
     stacks as a candidate source, and showing volume labels. For details, see
     [address_bar.md §13](../ui/address_bar.md#13-go-to-place-1425).
 
@@ -5270,7 +5270,7 @@ local side is passed as it is.
   moved to the same place from the Recycle Bin node of the folder tree.
 - **Details**:
   - The tree can be hidden, so if only the Recycle Bin node of the tree were the route, a state could be
-    created in which [Restore](#復元) cannot be reached. It is placed in the menu and the palette as an
+    created in which [Restore](#restore) cannot be reached. It is placed in the menu and the palette as an
     entry point that does not depend on the display state of the tree.
   - The destination is the same shell parsing name as the Recycle Bin node of the tree. Even if the entity
     of the Recycle Bin (`C:\$Recycle.Bin`) is opened as a physical path, the shell's restore function
@@ -5299,7 +5299,7 @@ local side is passed as it is.
   - When the aside folder does not exist yet with [Open folder] (nothing has ever been set aside), it
     **does not create it** and shows the information toast "The virtual trash has not been used yet.
     Deleting from a location without a Recycle Bin moves items here."
-  - [Open Recycle Bin](#ごみ箱を開く) is the shell's Recycle Bin (a different thing that `undelete` can
+  - [Open Recycle Bin](#open-recycle-bin) is the shell's Recycle Bin (a different thing that `undelete` can
     restore from).
 
 #### Go to Root Directory
@@ -5443,20 +5443,20 @@ local side is passed as it is.
     and the narrowed result is meant to be operated by keys as it is. This exception is only when pressed
     from the input field, and `Tab` after returning to the list with `Enter` (the mode remains) cycles as
     usual. The instant filter / search / mark are tied to the list where they were started, so even if
-    cycling moves to the opposite pane, the mode remains ([Instant filter](#即時フィルター)).
+    cycling moves to the opposite pane, the mode remains ([Instant filter](#instant-filter)).
 
 #### Focus the Opposite Pane
 
 - **Behavior**: Moves the focus to the content view of **the other pane** in one stroke (#1404.
   Equivalent to Dyna's "move to the opposite window"). It does not move the displayed path — a command
-  that moves **only the focus**, as the counterpart of [Sync Panes by Path](#ペインのパス同期) and [Swap
-  Panes](#ペインの交換), which move the contents and keep the focus.
+  that moves **only the focus**, as the counterpart of [Sync Panes by Path](#sync-panes-by-path) and [Swap
+  Panes](#swap-pane-contents), which move the contents and keep the focus.
 - **Trigger**: `F6` and the command palette (`focus-other-pane` / `switch-pane` / `other-pane-focus`). It
   is not put in the menu bar (keyboard / palette only, the same as sync and swap).
 - **Details**:
   - "The other" is decided based on the **active pane**. Even when the tree or the address bar has focus,
     it moves to the pane on the side that is not active.
-  - The destination is the same content view that `Tab` of [Switch Pane](#ペイン切り替え) arrives at (the
+  - The destination is the same content view that `Tab` of [Switch Pane](#switch-pane) arrives at (the
     Home screen while `home://` is displayed), and the switching of the active pane and the notification
     to the address bar / tree go through the same route as `Tab` (the implementation shares the single
     place `LayoutController::focus_pane` with the `Tab` cycling).
@@ -5480,9 +5480,9 @@ local side is passed as it is.
     field has focus, and in that case the input field's focus merely moves to the list on the opposite
     side and the matching word remains.
   - **In single-pane display there is no destination, so it notifies with a toast and does nothing** (the
-    same as sync and swap). [Open in the Other Pane](#もう一方のペインで開く) creates 2 panes from a single
+    same as sync and swap). [Open in the Other Pane](#open-in-the-other-pane) creates 2 panes from a single
     pane because there was explicit intent in the form of a right click. Changing the layout by mistyping a
-    focus key is avoided. To make it 2 panes, use `2` ([Dual Pane Display](#デュアルペイン表示)).
+    focus key is avoided. To make it 2 panes, use `2` ([Dual Pane Display](#dual-pane-view)).
   - As the **absolute left/right specifications**, there are also `focus-left-pane` (`left-pane`; to the
     left pane) and `focus-right-pane` (`right-pane`; to the right pane). Neither has a **default key
     assignment** — the relative `F6` is sufficient to reach, and free slots are not handed out to derived
@@ -5505,7 +5505,7 @@ local side is passed as it is.
     any of the Omnibar modes (path edit / instant filter / search / command palette / mark / tab list),
     [incremental search](incremental_search.md) (#2276), internal D&D (#587) and rubber-band selection
     (#838) is in progress only clears that, and the exit confirmation does not appear. If it is none of
-    those and a [held filter](#フィルターの保持を切り替え) (#1347) is applied to the active tab, `Escape`
+    those and a [held filter](#toggle-held-filter) (#1347) is applied to the active tab, `Escape`
     first clears the hold (the exit confirmation does not appear; pressing again gives the exit
     confirmation). The judgment of the drag types is made by the key filter (`keyboard::navigation`)
     looking at process globals (`is_drag_in_progress` / `is_rubber_band_in_progress`). **The filter runs
@@ -5539,7 +5539,7 @@ local side is passed as it is.
 - **Behavior**: Selects all the items displayed in the current list.
 - **Trigger**: `Ctrl+A` (#2587; list only, and nothing happens in the tree), "Edit > Select All" in the
   menu bar, "…" of the command bar, and the command palette.
-- **Details**: Unlike [Mark All / Clear All](#全選択解除) (`Home`), it **does not toggle.** Even if executed
+- **Details**: Unlike [Mark All / Clear All](#mark-all--clear-all) (`Home`), it **does not toggle.** Even if executed
   when everything is already selected, it is not cleared.
 
 #### Mark by Pattern
@@ -5552,9 +5552,9 @@ local side is passed as it is.
     everything selected.
   - The input format is `[switches] pattern` (#1487). If no switch is written at all, the default is "all
     kinds, always mark the matching rows, the same matching rule as the [instant
-    filter](#即時フィルター)", and the behavior is exactly the same as before #1487.
+    filter](#instant-filter)", and the behavior is exactly the same as before #1487.
   - The notation of the default pattern is the same as the file mask of the [instant
-    filter](#即時フィルター) (`*` `?` `[...]`, multiple `;`-separated masks).
+    filter](#instant-filter) (`*` `?` `[...]`, multiple `;`-separated masks).
   - When confirmed with an empty input, nothing is applied and the mode is cleared (the remembered last
     pattern is not changed either).
   - `Escape` returns to the breadcrumb display.
@@ -5562,7 +5562,7 @@ local side is passed as it is.
   - What the confirmation hits is **the list where the mode was started** (#2216; even if the opposite
     pane is clicked midway through typing the pattern, the marks are put on the side where it was started).
     The conditions under which the mode is closed, and the reassignment when `G` is pressed on the opposite
-    side, are the same as the [instant filter](#即時フィルター).
+    side, are the same as the [instant filter](#instant-filter).
 
 **Switches** (#1487; can be written only at the head; case-insensitive)
 
@@ -5593,7 +5593,7 @@ local side is passed as it is.
 **Regular expressions** (#1487 / #1444)
 
 - Writing the pattern as `m/…/` reads it as a regular expression (a notation derived from AFxW). The way
-  of reading is `NameMatcher` (#1444), shared with the [instant filter](#即時フィルター), and the following
+  of reading is `NameMatcher` (#1444), shared with the [instant filter](#instant-filter), and the following
   are also the same: the closing `/` looks at **only the last one**, so there is no need to escape a `/`
   inside a character set; whereas a mask is a **whole-match** of the name, a regular expression defaults to
   a **partial match** (write `^` `$` to anchor to the head / end); and case is ignored by default and can
@@ -5606,11 +5606,11 @@ local side is passed as it is.
 **Condition tokens** (#1459)
 
 - The pattern part excluding switches reads not only a name but also the same token grammar as the
-  [instant filter](#即時フィルター) and search (`type:` `after:` `before:` `size:` `attr:` and their
-  aliases; the notation is the same as the [instant filter](#即時フィルター)). The name part can be
+  [instant filter](#instant-filter) and search (`type:` `after:` `before:` `size:` `attr:` and their
+  aliases; the notation is the same as the [instant filter](#instant-filter)). The name part can be
   omitted, and `size:>1MB` alone also holds (example: `-F *.log size:>1MB before:2026-01-01`).
 - `size:` does not represent the capacity of a folder, so a condition containing `size:` **never matches a
-  folder** (the existing spec, the same as the [instant filter](#即時フィルター) and search).
+  folder** (the existing spec, the same as the [instant filter](#instant-filter) and search).
 - Metadata conditions (`width:` / `taken:` / `artist:`, etc., #2578) are evaluated with the scanned values
   of the list model (`SortKey.metadata`). If the displayed rows contain unscanned files, a wait
   (`Tab.pending_metadata_mark`) is placed on the tab, a full scan
@@ -5626,7 +5626,7 @@ local side is passed as it is.
   switched to the scan issued at that time), and is discarded when moving and the place changes, when the
   tab is closed, and when another pattern mark is later applied on the spot (the operation confirmed later
   takes priority. It is not discarded by manual mark operations). [Toggle Last Pattern
-  Mark](#直前パターンのマークを切り替え) also goes through the same wait.
+  Mark](#toggle-last-pattern-mark) also goes through the same wait.
 - `content:` / `empty:` / `tag:` / `in:` / `exclude:`, whose evaluation needs I/O or a scan, cannot narrow
   the targets of a mark, so they are refused with a toast and **the mode is not closed** — silently falling
   back to no condition would make the marking run over all the items while you think you narrowed. A
@@ -5644,7 +5644,7 @@ local side is passed as it is.
 **Presets** (#1487)
 
 - A frequently used input can be registered with a name and called up with [Mark by
-  Preset](#プリセットでマーク). Registering, deleting and reordering are done in "Marks > Presets" of the
+  Preset](#mark-by-preset). Registering, deleting and reordering are done in "Marks > Presets" of the
   settings dialog. For details, see [Settings spec
   1.25](configuration.md#125-mark-pattern-presets-mark_pattern_presets).
 
@@ -5655,7 +5655,7 @@ local side is passed as it is.
   assignment** (it can be assigned as `mark-pattern-preset` in `[keybindings]`).
 - **Details**:
   - A popup lining up `name — pattern` appears. Choosing one goes through **exactly the same route** as the
-    confirmation of [Mark by Pattern](#パターンでマーク) (the interpretation of switches and regular
+    confirmation of [Mark by Pattern](#mark-by-pattern) (the interpretation of switches and regular
     expressions, and remembering it as the last pattern, are the same). Even when a registration whose
     format cannot be read is chosen, even the wording of the toast is the same.
   - When there are 0 registrations, the popup is not shown and a toast reports it (an empty popup would be
@@ -5689,7 +5689,7 @@ local side is passed as it is.
     cannot be decided).
   - If no pattern has ever been confirmed, nothing is done.
   - By removing the default assignment of `End`, `End` returned to the default behavior (move to the end)
-    in both the list and the tree. The assignment of [Mark All / Clear All](#全選択解除) (`Home`)
+    in both the list and the tree. The assignment of [Mark All / Clear All](#mark-all--clear-all) (`Home`)
     remains, so the head / end are asymmetric (the judgment of #1379. The arrangement of the head / end
     jumps is #1390).
 
@@ -5697,7 +5697,7 @@ local side is passed as it is.
 
 - **Behavior**: Inverts the marks of all items except `..` (the parent directory), each individually.
 - **Trigger**: `Shift+Home`, "Edit > Invert Marks" in the menu bar, and the command palette.
-- **Details**: It is the counterpart command of [Mark All / Clear All](#全選択解除) (`Home`).
+- **Details**: It is the counterpart command of [Mark All / Clear All](#mark-all--clear-all) (`Home`).
 
 #### Restore Marks
 
@@ -5739,16 +5739,16 @@ local side is passed as it is.
 
 - **Behavior**: Of the displayed rows, adds marks from the cursor row to the end (excluding `..`). Existing
   marks are kept. Only displayed rows are the target, and rows hidden by the instant filter are not marked.
-  After execution, it updates the [last mark position](#直前のマーク位置から範囲マーク) to the cursor row.
+  After execution, it updates the [last mark position](#mark-range-from-last-mark) to the cursor row.
 - **Trigger**: "Edit > Mark from Cursor to End" in the menu bar and the command palette (`mark-to-end` /
   `mark-below`). **It has no default key assignment** (it can be assigned as `mark-to-end` in
   `[keybindings]`).
 
 #### Mark from Start to Cursor
 
-- **Behavior**: In the opposite direction to [Mark from Cursor to End](#カーソル以降をマーク), adds marks
+- **Behavior**: In the opposite direction to [Mark from Cursor to End](#mark-from-cursor-to-end), adds marks
   from the head to the cursor row among the displayed rows (excluding `..`). Existing marks are kept. After
-  execution, it updates the [last mark position](#直前のマーク位置から範囲マーク) to the cursor row.
+  execution, it updates the [last mark position](#mark-range-from-last-mark) to the cursor row.
 - **Trigger**: "Edit > Mark from Start to Cursor" in the menu bar and the command palette (`mark-to-start`
   / `mark-above`). **It has no default key assignment** (it can be assigned as `mark-to-start` in
   `[keybindings]`).
@@ -5794,7 +5794,7 @@ local side is passed as it is.
   - The comparison of names follows the name identity rule (`NameEquivalence`) that the active pane's file
     system returns. The judging side does not fold case on its own (#970).
   - Only displayed rows are the target, and rows hidden by the instant filter are not marked. The origin of
-    the range mark ([last mark position](#直前のマーク位置から範囲マーク)) is not moved.
+    the range mark ([last mark position](#mark-range-from-last-mark)) is not moved.
   - When there is no cursor, or the cursor row is `..`, nothing is marked and `toast-mark-similar-no-cursor`
     reports it.
 
@@ -5812,9 +5812,9 @@ local side is passed as it is.
 - **Details**:
   - The kind is not asked because items whose base names match are assumed to be "derivatives of the same
     thing (a file saved in another format, the folder it came from, etc.)," which makes the handling
-    asymmetric to [Mark Same Extension](#同じ拡張子をマーク).
+    asymmetric to [Mark Same Extension](#mark-same-extension).
   - Name comparison, limiting to displayed rows, and not moving the origin are the same as [Mark Same
-    Extension](#同じ拡張子をマーク). Likewise, when there is no cursor or the cursor row is `..`, nothing is
+    Extension](#mark-same-extension). Likewise, when there is no cursor or the cursor row is `..`, nothing is
     marked and `toast-mark-similar-no-cursor` reports it.
 
 #### Copy Marks to Other Pane
@@ -5847,13 +5847,13 @@ local side is passed as it is.
 
 #### Copy Marks from Other Pane
 
-- **Behavior**: The opposite direction of [Copy Marks to Other Pane](#マークを逆ペインへ写す) (equivalent to
+- **Behavior**: The opposite direction of [Copy Marks to Other Pane](#copy-marks-to-other-pane) (equivalent to
   Directory Opus's Select DESTTOSOURCE, #1459 M3). Copies the marks of the opposite pane to the active
   pane.
 - **Trigger**: "Edit > Copy Marks from Other Pane" in the menu bar and the command palette
   (`mark-copy-from-other` / `desttosource` / `mark-from-other`). **It has no default key assignment.**
 - **Details**: The matching key, the refusal conditions and the toasts are the same as [Copy Marks to Other
-  Pane](#マークを逆ペインへ写す) (only the direction is reversed).
+  Pane](#copy-marks-to-other-pane) (only the direction is reversed).
 
 #### Mark by Folder Comparison
 
@@ -5870,7 +5870,7 @@ local side is passed as it is.
     synthetic root of a cloud, the Recycle Bin), it does not even show the condition dialog; it reports
     with a toast and does nothing (#2283 / #2289). The counterpart is looked up by name, so a file of the
     same name in another folder would be matched against the same single item of the opposite pane.
-    This is the same judgment as [Synchronize Folders](#フォルダーの同期) (see there for the list of
+    This is the same judgment as [Synchronize Folders](#synchronize-folders) (see there for the list of
     targets). In addition, a **Shell namespace that is not a file system**, such as This PC or Control
     Panel, is refused with the same toast (#2298): what is listed there are drives and applets, and
     matching them against the names of a real folder is meaningless. A Shell location that resolves to a
@@ -5903,7 +5903,7 @@ local side is passed as it is.
     of an archive can hold timestamps only in 2-second steps, and a round trip through the cloud also
     rounds off the sub-second part, so a strict comparison would keep showing files with identical
     contents as "newer" permanently. The judgment goes through the same index as
-    [Synchronize Folders](#フォルダーの同期), so the same two folders never disagree between the marks and
+    [Synchronize Folders](#synchronize-folders), so the same two folders never disagree between the marks and
     the sync preview.
   - Directory against directory looks at **existence only** (the size is always 0, and the modification
     time just moves with the increase and decrease of direct entries and does not mean the contents are
@@ -5929,13 +5929,13 @@ local side is passed as it is.
 #### Single Pane View
 
 - **Behavior**: Switches the display to single-pane mode (`1`, command `single-pane`).
-- **Details**: The trigger and the behavior are gathered in [Split / Unify Panes](#ペインの分割--単一化).
+- **Details**: The trigger and the behavior are gathered in [Split / Unify Panes](#split--unify-panes).
 
 #### Dual Pane View
 
 - **Behavior**: Switches the display to dual-pane mode (two screens, left and right) (`2`, command
   `dual-pane`).
-- **Details**: The trigger and the behavior are gathered in [Split / Unify Panes](#ペインの分割--単一化).
+- **Details**: The trigger and the behavior are gathered in [Split / Unify Panes](#split--unify-panes).
 
 #### Toggle Tree View
 
@@ -6115,7 +6115,7 @@ local side is passed as it is.
 - **Details**:
   - What actually happens is a navigation to `search://{current folder}?q=&flatten=1`, riding on the same
     foundation as search results (streaming enumeration, the Everything index, recursive scan, the
-    "Location" column, and following the list live, #2250). The [Instant Filter](#即時フィルター) and
+    "Location" column, and following the list live, #2250). The [Instant Filter](#instant-filter) and
     sorting also work as they are.
   - The check mark is shown only while the current location of the active pane is a flattened view (judged
     only by the shape of the path).
@@ -6153,7 +6153,7 @@ local side is passed as it is.
 
 - **Behavior**: Chooses a built-in condition (modified today / this week / this month, 1 MB / 10 MB / 100
   MB or larger) from a popup, adds the corresponding token (`after:2026-09-22 before:2026-09-23` /
-  `size:>=1MB`) to the input field of the [Instant Filter](#即時フィルター) and applies it on the spot
+  `size:>=1MB`) to the input field of the [Instant Filter](#instant-filter) and applies it on the spot
   (#1356).
 - **Trigger**: The *View* menu, or the command palette `filter-preset`. **It has no default key
   assignment** (it can be assigned as `filter-preset` in `[keybindings]`).
@@ -6178,7 +6178,7 @@ local side is passed as it is.
     saved filter points to the whole condition, so simply adding it to the remaining matching words would
     make the name and the contents disagree. If there are none, the lower section does not appear.
   - **It is not shown in the dropdown of the Omnibar.** The reason is the same as for
-    [Mark by Preset](#プリセットでマーク) (`F4` / `↑` / `↓` are swallowed so it cannot be chosen with the
+    [Mark by Preset](#mark-by-preset) (`F4` / `↑` / `↓` are swallowed so it cannot be chosen with the
     keyboard, and the COMBOBOX copies the heading into the matching word).
 
 #### Search with Saved Filter
@@ -6190,7 +6190,7 @@ local side is passed as it is.
   placed in the menu.
 - **Details**:
   - Since it only chooses a registration whose condition is fixed, it does not enter the Omnibar and
-    navigates directly, in the same form as [Find Empty Folders](#空フォルダーを検索). If the current
+    navigates directly, in the same form as [Find Empty Folders](#find-empty-folders). If the current
     location is already a search result, the origin (base) is carried over.
   - If not a single condition can be taken (an empty string, or a registration with only whitespace), it
     does nothing.
@@ -6198,12 +6198,12 @@ local side is passed as it is.
     navigation happens (the same handling as confirming a search with `S`).
   - When there are 0 registrations, the popup shows one disabled row ("No saved filters (add one in
     Settings > Filter > Presets)").
-  - The list it invokes is shared with the lower section of [Filter by Preset](#プリセットで絞り込み) and
-    [Copy Filtered / Move Filtered](#条件付きコピー--条件付き移動) (they read the same setting).
+  - The list it invokes is shared with the lower section of [Filter by Preset](#filter-by-preset) and
+    [Copy Filtered / Move Filtered](#copy-filtered--move-filtered) (they read the same setting).
 
 #### Toggle Held Filter
 
-- **Behavior**: Moves the matching word of the [Instant Filter](#即時フィルター) into the held state /
+- **Behavior**: Moves the matching word of the [Instant Filter](#instant-filter) into the held state /
   releases it (#1347). While held, the same matching word is re-applied at every rebuild, even when
   moving to another folder. It affects the display only, and not the targets of operations such as copy.
 - **Trigger**: The *View* menu, the command palette `toggle-held-filter`, or `Shift+Enter` while typing
@@ -6330,7 +6330,7 @@ local side is passed as it is.
 
 - **Behavior**: Keeps advancing what the preview shows to the next file automatically at a fixed interval
   (#2015). One step of advance is exactly the same as `preview-next` of [Advance Preview Through
-  Files](#プレビューのファイル送り), and there are no rules of its own for the target, what is skipped, or
+  Files](#advance-preview-through-files), and there are no rules of its own for the target, what is skipped, or
   the handling of the edge.
 - **Trigger**: The command palette (`preview-slideshow`; toggles start and stop) and the right-click menu
   of the preview ("Slideshow"; a check is shown while running). There is no default key assignment. As
@@ -6402,7 +6402,7 @@ local side is passed as it is.
     than ZIP and LZH), it ends with the toast "This format stores the encoding of its file names". The
     judgment is not by the extension but by the declaration of the provider that actually performs the
     decoding (`ArchiveProvider::uses_filename_code_page`).
-  - **The specification takes effect on both the listing (browsing) and [Extract](#展開) at the same
+  - **The specification takes effect on both the listing (browsing) and [Extract](#extract) at the same
     time.** Both look up the same decision point with the same archive path, so "the name shown in the
     list differs from the extracted file name" cannot happen (the invariant of #1283). LZH is outside the
     scope of extraction and creation, so what takes effect is the display of the list only (#1633).
@@ -6421,7 +6421,7 @@ local side is passed as it is.
 - **Trigger**: The *View* menu, the right-click menu of the file list (listed only when the target is
   decided), and the command palette (`archive-password`).
 - **Details**:
-  - **Why it is needed**: There are originally two routes that ask for the key — [Extract](#展開), and a
+  - **Why it is needed**: There are originally two routes that ask for the key — [Extract](#extract), and a
     navigation that tried to open `archive://` and failed with "a key is needed" — but an archive whose
     **header is plain text and only the contents are encrypted** (`rar a -p` / `zip -e` / `-mhe=off` of
     7z) passes the listing and so never reaches the latter, and since rar is outside the scope of
@@ -6492,7 +6492,7 @@ local side is passed as it is.
 - **Behavior**: Discards the individual view settings saved for the current folder (the display mode, the
   icon size, the sort, the group display, the hidden files, the visible columns, the column widths) and
   returns to the defaults. It is the reverse operation of [Apply View Settings to All
-  Subfolders](#表示設定の一括適用).
+  Subfolders](#apply-view-settings-to-all-subfolders).
 - **Details**:
   - What it returns to is the **global default (`view_defaults`)**, not the hard-coded default. It only
     deletes the `folder_views` entry, so from then on this folder goes through exactly the same resolution
@@ -6530,7 +6530,7 @@ local side is passed as it is.
   - Virtual paths such as the cloud, archives and search results can be synced too. The pane being synced
     to resolves the file system of that path again, so an archive is reopened.
   - It matches once, on the spot, and does not follow later moves. To keep following, use [Navigation
-    Sync](#ナビゲーション同期). If it is run while [Navigation Sync](#ナビゲーション同期) is on, the
+    Sync](#navigation-sync). If it is run while [Navigation Sync](#navigation-sync) is on, the
     result of the matching (both panes at the same place) becomes the new reference point.
 
 #### Navigation Sync
@@ -6541,14 +6541,14 @@ local side is passed as it is.
   backup / mirror. Whichever pane moves, the other one follows (bidirectional).
 - **Trigger**: "View > Navigation Sync" in the menu bar (a check is shown while on), and the command
   palette (`toggle-nav-sync` / `nav-sync` / `sync-lock` / `navigation-lock`). **It has no default key
-  assignment** (for the same reason as [Swap Pane Contents](#ペインの交換)). To use it, assign
+  assignment** (for the same reason as [Swap Pane Contents](#swap-pane-contents)). To use it, assign
   `toggle-nav-sync` in `[keybindings]`.
 - **Details**:
   - **Reference point**: The places of both panes at the moment it is turned on are noted as the reference
     point, and from then on every destination is decided from this reference point.
     - **When turned on with both panes at the same place (absolute sync)**: the place of the pane that
       moved is copied as it is to the opposite side. Virtual paths such as the cloud, archives and search
-      results are copied too (the same range as [Sync Panes by Path](#ペインのパス同期)).
+      results are copied too (the same range as [Sync Panes by Path](#sync-panes-by-path)).
     - **When turned on at different places (relative replay)**: "the number of levels gone up from the
       reference point, and the names descended from there" of the pane that moved is applied to the
       reference point of the opposite side. For example, if it is turned on with `C:\proj\src` ⇔
@@ -6582,11 +6582,11 @@ local side is passed as it is.
   - The move on the side that followed is pushed onto the history as an ordinary navigation (`Backspace` /
     Back returns to the original place). The focus and the active pane do not move. If the opposite side
     is already at the destination, nothing happens.
-  - If the tab on the opposite side is [locked](#タブをロック), it is not moved and a toast reports it (it
+  - If the tab on the opposite side is [locked](#toggle-tab-lock), it is not moved and a toast reports it (it
     is not diverted to a new tab — diverting would add a tab at every move). The toast is shown only once
     until it becomes able to follow.
-  - If [Sync Panes by Path](#ペインのパス同期), [Swap Pane Contents](#ペインの交換) or [Open in the Other
-    Pane](#もう一方のペインで開く) is run while it is on, the actual places of both panes at the point
+  - If [Sync Panes by Path](#sync-panes-by-path), [Swap Pane Contents](#swap-pane-contents) or [Open in the Other
+    Pane](#open-in-the-other-pane) is run while it is on, the actual places of both panes at the point
     when the loading of that move finishes become the new reference point. Even when the move fails, what
     becomes the reference is the actual place, not the place that was not reached (when it was done
     without moving, it is retaken on the spot). The moves these cause do not become triggers for
@@ -6613,7 +6613,7 @@ local side is passed as it is.
     move. The selection state is not carried to the destination, and the focus lands on the first item.
   - Both panes navigate as ordinary navigations, so **it is pushed onto the history of both** (`Backspace`
     / Back returns to the original path).
-  - As with [Sync Panes by Path](#ペインのパス同期), the focus and the active pane do not move. Only the
+  - As with [Sync Panes by Path](#sync-panes-by-path), the focus and the active pane do not move. Only the
     contents of left and right are swapped.
   - If both panes already have the same path open, nothing happens (because only the history would grow
     while the appearance does not change).
@@ -6649,9 +6649,9 @@ local side is passed as it is.
 - **Trigger**: "Open in Other Pane" in the right-click menu of the list / folder tree, a right click on a
   breadcrumb segment (#1714), and the command palette (`open-in-other-pane` / `other-pane` /
   `open-other`). **It has no default key assignment** (for the same reason as [Swap Pane
-  Contents](#ペインの交換)).
+  Contents](#swap-pane-contents)).
 - **Details**:
-  - Whereas [Sync Panes by Path](#ペインのパス同期) copies the current location, this one sends **only the
+  - Whereas [Sync Panes by Path](#sync-panes-by-path) copies the current location, this one sends **only the
     chosen place**. The pane at hand does not move.
   - **In the single-pane view, it makes 2 panes and then opens** (#1496). Sync and swap take the contents
     of the opposite pane as their material and so need a counterpart, but here the caller passes the target
@@ -6667,7 +6667,7 @@ local side is passed as it is.
 #### Change Theme
 
 - **Behavior**: Switches the color theme of the application.
-- **Trigger**: [Open Settings](#設定を開く) ("Settings > Open Settings..." in the menu bar) → the "Theme"
+- **Trigger**: [Open Settings](#open-settings) ("Settings > Open Settings..." in the menu bar) → the "Theme"
   category of the settings dialog. **There is no direct switching item in the menu bar.**
 - **Details**:
   - One is chosen from three kinds: System / Light / Dark.
@@ -6701,7 +6701,7 @@ local side is passed as it is.
   - The rule **applies equally to every route of closing** — `Ctrl+F4` / the command / the bulk close
     (others / left / right), and "Close Tab" of the middle click and the right-click menu.
   - Besides the `Ctrl+F4` key, a tab can also be closed by clicking it with the middle mouse button.
-  - **A [locked tab](#タブをロック) is not closed** (#1395). Whether one tries to close it with `Ctrl+F4`,
+  - **A [locked tab](#toggle-tab-lock) is not closed** (#1395). Whether one tries to close it with `Ctrl+F4`,
     a middle click or the right-click menu, it is refused and a warning toast is shown ("Close Tab" in the
     right-click menu is grayed out). A lock is shown at the position of the ×, and pressing it only
     selects the tab.
@@ -6775,7 +6775,7 @@ local side is passed as it is.
   the tab bar — the reference in this case is **the tab that was clicked**, which is not necessarily the
   active tab.
 - **Details**:
-  - The difference from [New Tab](#タブを新規作成) is that it does **not look at** the setting "New tabs
+  - The difference from [New Tab](#new-tab) is that it does **not look at** the setting "New tabs
     open at" (`window.new_tab_location`). If that one is set to "Home", `Ctrl+Insert` opens `home://`, so
     it would not be a duplicate.
   - The position where it is added follows the setting of the insertion position
@@ -6811,10 +6811,10 @@ local side is passed as it is.
   case is **the tab that was clicked**. Dragging between tab bars (for details, see [Tab Control
   specification](../ui/tab_control.md#841-drag-to-the-opposite-pane-1417) 8.4.1).
 - **Details**:
-  - What is carried over is the same as [Duplicate Tab](#タブを複製): the place, the cursor position, the
+  - What is carried over is the same as [Duplicate Tab](#duplicate-tab): the place, the cursor position, the
     marks (checks), the scroll position and the navigation history. A move additionally **carries the lock
     state** — a duplicate does not (a duplicate is always treated as a "new tab").
-  - A move is not left in the **history of closed tabs** ([Close Tab](#タブを閉じる), #1343), because the
+  - A move is not left in the **history of closed tabs** ([Close Tab](#close-tab), #1343), because the
     tab was not closed but merely changed its place.
   - **The last tab of a pane cannot be moved** (the pane would become empty). Running it shows a warning
     toast. A duplicate is not subject to this restriction.
@@ -6836,7 +6836,7 @@ local side is passed as it is.
   clicked tab.
 - **Appearance**: A locked tab draws a lock (Segoe Fluent Icons `U+E72E`) at the position of the ×
   ([Tab Control specification](../ui/tab_control.md) 6.6).
-- **Closing operations**: It is refused in every route of [Close Tab](#タブを閉じる) and a warning toast is
+- **Closing operations**: It is refused in every route of [Close Tab](#close-tab) and a warning toast is
   shown. Close Other / Left / Right Tabs leave it silently. If the last one in the 2 panes is locked, the
   pane is not folded either. The automatic close when a folder disappears externally
   (`watch.on_folder_gone = "close-tab"`, #1991) also does not close a locked tab and moves it to the
@@ -6862,7 +6862,7 @@ local side is passed as it is.
     password input of an encrypted archive. These go through `navigate_to_path_as_fallback` and move on the
     spot even when locked (if they did not move, the tab would stay in a nonexistent place / an invalid
     FS).
-- **Carrying over**: It is not carried over to a duplicate ([Duplicate Tab](#タブを複製)) or to the tab of
+- **Carrying over**: It is not carried over to a duplicate ([Duplicate Tab](#duplicate-tab)) or to the tab of
   the diversion destination. It moves together with the tab on reordering. It is kept across restarts
   (`window.left_locked_tabs` / `right_locked_tabs`, [Settings](configuration.md)). The lock of a tab that
   is not saved (network, cloud, search results, etc.) is not saved either.
@@ -6894,7 +6894,7 @@ local side is passed as it is.
 - **Behavior**: Closes all the tabs other than the reference tab (#1428).
 - **Entry points**: The command `close-other-tabs` (the reference is the active tab of the active pane)
   and the right-click menu of the tab bar (the reference is **the tab that was clicked**, #1734).
-- **Details**: A [locked tab](#タブをロック) is silently left (#1395; Close Left / Right Tabs are the
+- **Details**: A [locked tab](#toggle-tab-lock) is silently left (#1395; Close Left / Right Tabs are the
   same). If there is nothing to close (there is only one tab, or all the rest are locked), nothing
   happens. In the right-click menu, that combination is shown **grayed out** (the judgment is the same
   `close_range_targets` for listing and execution). If the reference is the active tab, the displayed tab
@@ -6924,7 +6924,7 @@ local side is passed as it is.
 - **Entry points**: The command `reopen-closed-tab` (alias `undo-close-tab`; command palette /
   user-assigned key; there is no default key) and the right-click menu of the tab bar (it also appears on
   the blank area; grayed out if the history is empty). There is also an entry point that chooses a row of
-  a closed tab from the [Tab List](#タブの一覧) (#1392).
+  a closed tab from the [Tab List](#tab-list) (#1392).
 - **Details**:
   - What is recorded is **when the user closed the tab** — `Ctrl+F4`, a middle click on the band / ×,
     "Close" and "Close Other / Left / Right Tabs" of the right-click menu, and when the last one of a pane
@@ -6978,10 +6978,10 @@ local side is passed as it is.
   refused.
 - **Replace**:
   - The number of panes is matched to the set (2 → 1 pane folds the right pane. Making a single pane is
-    outside the scope of locks — the same as [Lock Tab](#タブをロック)).
+    outside the scope of locks — the same as [Lock Tab](#toggle-tab-lock)).
   - In each pane, **the tabs of the set are appended to the end first**, and then the old tabs are closed.
     A locked old tab is not closed and remains before the tabs of the set. The closed old tabs enter the
-    record of [Reopen Closed Tab](#閉じたタブを開き直す) (the tabs of the right pane folded in 2 → 1 pane
+    record of [Reopen Closed Tab](#reopen-closed-tab) (the tabs of the right pane folded in 2 → 1 pane
     do not enter — the same handling as a pane switch).
   - It switches to the active tab and the active pane of the set.
 - **Append**: Appended after the current tabs, and the active tab is not moved. A set of 2 panes is
@@ -7011,21 +7011,21 @@ local side is passed as it is.
     of the selected row into the edit field.
   - The order is a single column of: the tabs of the active pane in the order of last activation (**the
     currently displayed tab is not listed**) → the tabs of the opposite pane (the displayed one first) →
-    the history of [Reopen Closed Tab](#閉じたタブを開き直す), newest first. Pressing `Enter` with
+    the history of [Reopen Closed Tab](#reopen-closed-tab), newest first. Pressing `Enter` with
     nothing typed switches to "the tab that was active just before" with the field left empty (a
     round trip to the previous point, like `Alt+Tab`).
   - In the 1-pane view, no prefix is put on the rows. In the 2-pane view, `Left:` / `Right:` are put to
     show the pane they belong to. Choosing a row of the opposite pane **also switches the active pane**
-    (the switch itself merges into the same `activate_tab` as [Previous Tab](#前のタブへ移動) / [Next
-    Tab](#次のタブへ移動)).
+    (the switch itself merges into the same `activate_tab` as [Previous Tab](#previous-tab) / [Next
+    Tab](#next-tab)).
   - The rows of closed tabs are given the prefix `Closed:` and lined up at the end of the list, newest
     first. Choosing one takes out **only that record** and reopens it in the active pane (the position it
-    returns to and what is carried over are the same as [Reopen Closed Tab](#閉じたタブを開き直す)).
+    returns to and what is carried over are the same as [Reopen Closed Tab](#reopen-closed-tab)).
   - Matching is done against both the name and the path of the tab (prefix match > substring match >
     subsequence).
   - The rows are held by the identity at the time the popup was opened. If the corresponding tab has
     disappeared while it was open, for example by being closed, choosing it does nothing (the same rule as
-    the [History List](#履歴の一覧)).
+    the [History List](#history-list)).
   - The target is always based on the active pane, and it can be opened even when the tree view has the
     focus. While typing in the Omnibar the binding table is not effective, so `Ctrl+↓` there stays as the
     combo box default.
@@ -7089,7 +7089,7 @@ Detailed specification: [incremental_search.md](incremental_search.md)
 #### Instant Filter
 
 - **Behavior**: Empties the input field, enters the filter mode, and narrows the current list by the
-  typed word. In a tab where a [held filter](#フィルターの保持を切り替え) (#1347) is applied, it enters
+  typed word. In a tab where a [held filter](#toggle-held-filter) (#1347) is applied, it enters
   with the held word put in the input field (and fully selected).
 - **Details**:
   - The narrowing is reflected at every typed character. An empty input is treated the same as
@@ -7100,7 +7100,7 @@ Detailed specification: [incremental_search.md](incremental_search.md)
     is holding, it returns not to all items but to the narrowing by the held word. `Shift+Enter` moves the
     current matching word into the held state (if empty, it releases the hold).
   - **The mode is tied to the list where it was started (the pane and the tab)** (#2216). Even if one
-    moves to the opposite pane with `Tab` / [`F6`](#反対側のペインへフォーカス) / the mouse while narrowed,
+    moves to the opposite pane with `Tab` / [`F6`](#focus-the-opposite-pane) / the mouse while narrowed,
     the narrowing remains, and the `Escape` afterward releases **the side where it was started**
     wherever the focus is (the list on the opposite side is not touched). A re-enumeration of the
     opposite side (`F5`, file watching) is independent of the mode, and even if the same folder is open,
@@ -7114,7 +7114,7 @@ Detailed specification: [incremental_search.md](incremental_search.md)
     in that pane (even to the same folder), or when that tab or pane was closed.** On a re-enumeration of
     the same folder (the completion of a file operation, file watching, `F5`), the matching word is
     re-applied to the new list even if the side where it started is in the background.
-  - If the setting `[filter] clear_on_go_up` (default off) is turned on, ["Up"](#親ディレクトリへ移動)
+  - If the setting `[filter] clear_on_go_up` (default off) is turned on, ["Up"](#go-to-parent-directory)
     during narrowing is **first spent on releasing the filter**, and pressing it once more moves to the
     parent folder. When only `/` has been pressed and the matching word is empty, there are no hidden rows,
     so it moves as it is without interposing a release. In a tab that is holding, the first step is used
@@ -7126,7 +7126,7 @@ Detailed specification: [incremental_search.md](incremental_search.md)
     unclosed one, an empty body, one that cannot be compiled — falls back to a partial match of the
     string as written** (because making it conditionless would return to displaying all items). Further,
     lining up `type:` / `after:` / `before:` / `size:` / `attr:` separated by spaces narrows by AND
-    (#1356). How to write them is the same as the [Search Mode](#検索モード). `content:` / `empty:` /
+    (#1356). How to write them is the same as the [Search Mode](#search-mode). `content:` / `empty:` /
     `tag:` do not work because they cannot be evaluated by the redraw of the list.
   - **`/` while the tree has the focus narrows the tree** (#1447. It can also be entered from the command
     `tree-filter` and the tree margin menu). The matching rules are the same, and only the matched folders
@@ -7148,7 +7148,7 @@ Detailed specification: [incremental_search.md](incremental_search.md)
     folders (Google Drive / OneDrive / SharePoint / Dropbox / Box), connection-type folders (SFTP / FTP /
     WebDAV / S3, #1388) and the Recycle Bin can be the origin. The conditions under which the mode is
     folded and the re-attachment when opened again on the opposite side are the same as the [Instant
-    Filter](#即時フィルター).
+    Filter](#instant-filter).
   - The input is interpreted with a token grammar such as `report type:image after:2026-01-01`. The name
     part is a regular expression if written as `m/…/` (read the same as the instant filter, #1444);
     otherwise, if it contains `*` / `?`, a whole-match of a wildcard mask (read the same as the instant
@@ -7184,8 +7184,8 @@ Detailed specification: [incremental_search.md](incremental_search.md)
     origin.
   - **From the Recycle Bin origin, only directly under it is searched** (#1586). It does not descend into
     deleted folders — what can be returned to the original place are only the items directly under the
-    Recycle Bin, so lining up the contents too would mix in items that cannot be [restored](#復元) in the
-    results. From the result list, [Restore](#復元) and [Delete Permanently](#完全削除) can be done just
+    Recycle Bin, so lining up the contents too would mix in items that cannot be [restored](#restore) in the
+    results. From the result list, [Restore](#restore) and [Delete Permanently](#delete-permanently) can be done just
     as from the list. In the Recycle Bin, `content:`, `after:` and `empty:folders` cannot be specified
     (because neither the contents of items nor the date modified can be obtained), and it does not move
     and notifies that it is not supported.
@@ -7202,7 +7202,7 @@ Detailed specification: [incremental_search.md](incremental_search.md)
   - If the current location is already a search result, the origin (base) of that search is carried over
     (`search://` is not nested).
   - The rows of the results have the paths of the entities, so they can be multiply selected as they are
-    and [deleted](#削除) (to the Recycle Bin, [Undo](#取り消し) possible).
+    and [deleted](#delete) (to the Recycle Bin, [Undo](#undo) possible).
 
 #### Command Palette
 
@@ -7211,15 +7211,15 @@ Detailed specification: [incremental_search.md](incremental_search.md)
 - **Details**:
   - Right after starting, all commands are listed as candidates, and they are narrowed by fuzzy matching
     according to the input. For the matching targets and the priority, see [Command Name System §
-    Filtering in the Palette](#パレットでの絞り込み).
+    Filtering in the Palette](#filtering-in-the-palette).
   - Each row shows the command name alongside the feature name (`Duplicate  —  duplicate`). This is so
     that words that can be typed without using an IME are always on the screen.
   - `Enter` runs the selected candidate (the first one if none is selected). When a command name or alias
     has been typed in full, that command always comes first (because the word space is unique).
-  - Commands with no key assignment ([Copy Folder Path](#フォルダーパスのコピー), [Batch
-    Rename](#一括リネーム), [Synchronize Folders](#フォルダーの同期), [Find Empty
-    Folders](#空フォルダーを検索), [Open terminal here](#ターミナルをここで開く), [Verify
-    Files](#ファイルの検証), [Calculate Folder Size](#フォルダーサイズの計算), etc.) can also be run from
+  - Commands with no key assignment ([Copy Folder Path](#copy-folder-path), [Batch
+    Rename](#batch-rename), [Synchronize Folders](#synchronize-folders), [Find Empty
+    Folders](#find-empty-folders), [Open terminal here](#open-terminal-here), [Verify
+    Files](#verify-files), [Calculate Folder Size](#calculate-folder-size), etc.) can also be run from
     here.
   - Commands that cannot be run in the current context do not appear as candidates (the enabled
     conditions are shared with the menu and the command bar).
@@ -7328,7 +7328,7 @@ Detailed specification: [incremental_search.md](incremental_search.md)
 
 - **Behavior**: Connects to an FTP / FTPS server and makes it browsable as `ftp://` / `ftps://`.
 - **Details**:
-  - The flow is the same type as [SFTP Connect](#sftp-接続). Only when FTPS is chosen, a **TOFU
+  - The flow is the same type as [SFTP Connect](#sftp-connect). Only when FTPS is chosen, a **TOFU
     confirmation of the server certificate** is performed before authentication.
   - The advance verification of the credentials, the persistence with DPAPI, and the move to the root
     after connecting are also the same as SFTP.
@@ -7415,8 +7415,8 @@ Detailed specification: [incremental_search.md](incremental_search.md)
   New, Edit, Disconnect and Delete.
 - **Trigger**: "Manage Connections..." in the Network menu, and the command palette
   (`connection-manage`).
-- **Out of scope**: SMB is handled by [Manage SMB Connections](#smb-接続), and the cloud by [Manage Cloud
-  Connections](#クラウド接続の管理) (SMB establishes a connection of the OS and the cloud edits registered
+- **Out of scope**: SMB is handled by [Manage SMB Connections](#smb-connect), and the cloud by [Manage Cloud
+  Connections](#manage-cloud-connections) (SMB establishes a connection of the OS and the cloud edits registered
   folders, so the data models differ).
 - **Details**:
   - The list has 3 columns: Protocol / Endpoint / Status. **"Connected" in the Status column means "the
@@ -7448,7 +7448,7 @@ Detailed specification: [incremental_search.md](incremental_search.md)
     I/O in progress may run to completion, but after that the same connection is never reused (for SFTP /
     FTP, the connection that a transfer returned is also closed without being returned to the pool).
   - **A cloud sign-out is reflected to the tabs by the same mechanism** (each sign-out of the Network menu,
-    not [Manage Cloud Connections](#クラウド接続の管理)). Invalidating on the file system side is needed
+    not [Manage Cloud Connections](#manage-cloud-connections)). Invalidating on the file system side is needed
     only for the connection types; for the cloud, the credentials are held by the authentication service,
     so at the point the token is erased by the sign-out, nothing can be done from the old file system. Note
     that when only a background token refresh has failed, the tabs are not moved (because it is not the
@@ -7486,7 +7486,7 @@ Detailed specification: [incremental_search.md](incremental_search.md)
   - An item of the same name that targets the **folder selected in the list** is also in the context menu
     of a folder row (that one targets the selected row, not the current location).
   - For copy / move with a bookmark as the destination, see [Copy / Move to Bookmarked
-    Folder](#登録フォルダーへコピー--移動).
+    Folder](#copy--move-to-bookmarked-folder).
 
 #### Bookmarks
 
@@ -7562,7 +7562,7 @@ Detailed specification: [incremental_search.md](incremental_search.md)
 - **Details**: For the composition of the categories and the responsibility of each panel, see
   [configuration.md §3 Settings Dialog](configuration.md#3-settings-dialog), and for the details of the
   setting items, [configuration.md](configuration.md) (for switching the theme, see [Change
-  Theme](#テーマ変更)).
+  Theme](#change-theme)).
 
 #### Keyboard Shortcuts
 

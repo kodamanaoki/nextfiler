@@ -29,9 +29,8 @@ key bindings see [key bindings](operations/keyboard.md), and for the screen layo
 Detailed specifications per storage: [WPD](filesystem/wpd.md) / [SharePoint](filesystem/sharepoint.md) / [OneDrive](filesystem/onedrive.md) / [Google Drive](filesystem/google_drive.md) / [Dropbox](filesystem/dropbox.md) / [Box](filesystem/box.md) / [pCloud](filesystem/pcloud.md) / [SMB](filesystem/smb.md) / [path handling](filesystem/path_handling.md) / [archive format providers](../development/archive_providers.md) / [authentication](auth/overview.md)
 
 Note that **browsing** an archive works for all the formats above, but creating and extracting work
-for only some of them. The [Compress](operations/commands.md) command (the "Compress" section of
-commands.md) can create, and the [Extract](operations/commands.md) command (the "Extract" section
-of commands.md) can read, the same 7 formats: ZIP / 7z / TAR / TAR+gzip / TAR+bzip2 / TAR+xz /
+for only some of them. The [Compress](operations/commands.md#compress) command can create, and the [Extract](operations/commands.md#extract) command
+can read, the same 7 formats: ZIP / 7z / TAR / TAR+gzip / TAR+bzip2 / TAR+xz /
 TAR+zstd (when compressing you choose one from a drop-down, and the last choice is remembered).
 Both are limited to the local file system.
 
@@ -49,8 +48,8 @@ Features around compression and extraction:
   command `archive-encoding`, #1502; LZH file names are handled the same way, #1633).
 - An ISO can be read through its UDF namespace too (#1856).
 
-[Split](operations/commands.md) (the "Split a file" section of commands.md) and
-[Join](operations/commands.md) (the "Join files" section of commands.md) are separate from archives:
+[Split](operations/commands.md#split-file) and
+[Join](operations/commands.md#join-files) are separate from archives:
 they cut a file into numbered pieces of a given size (`report.pdf.001`, `report.pdf.002`, …) and put
 them back into one file. They are plain byte operations with no compression and no format, so
 **they also work on cloud and connection-based storage wherever it is writable**.
@@ -160,7 +159,7 @@ automatically.
 - **Filtered delete** (the command `delete-filtered`, #2240): sends to the Recycle Bin only the files,
   within the selection, that match the conditions of a saved filter (`[[saved_filters]]`). The
   confirmation shows the number of target files and a list.
-  [Command specification](operations/commands.md) (the "Filtered delete" section of commands.md)
+  [Command specification](operations/commands.md#delete-with-saved-filter)
 - `/` `:` `S` each work as a mode of the address bar (the address bar that doubles as the input field).
 - A search result becomes a single location of the form
   `search://{canonical URL of the base}?q={search words}`, so it rides on ordinary navigation such as
@@ -275,9 +274,7 @@ entry is not listed for an unscanned item. Because the value is split at spaces,
 space (`C:\Program Files`) cannot be written in `in:`. Negation (the `-` prefix) and phrase
 specification by quotation marks are unsupported at present. The feature of saving conditions under
 a name and calling them up (#1451) is realized without adding tokens, by saving to
-`[[saved_filters]]` and calling from [Filter by Preset](operations/commands.md) (the "Filter by
-preset" section of commands.md) / [Search with a saved filter](operations/commands.md) (the "Search
-with a saved filter" section of commands.md). The exclusion patterns of the transfer itself
+`[[saved_filters]]` and calling from [Filter by Preset](operations/commands.md#filter-by-preset) / [Search with a saved filter](operations/commands.md#search-with-saved-filter). The exclusion patterns of the transfer itself
 (separated by `;`, one level of name, a trailing `/` limits to folders) are handled by a different
 entry point from the search tokens, `copy-excluding` / `move-excluding` (#1406).
 
@@ -352,9 +349,7 @@ Detailed specification: [Incremental search](operations/incremental_search.md) /
   keep browsing into the neighboring folder when you reach the end of a folder. The slideshow performs
   the same stepping automatically at a fixed interval (the setting `slideshow_interval_secs`, 5
   seconds by default; the command `preview-slideshow`). For details see the
-  [command specification](operations/commands.md) (the "Stepping through files in the preview" section
-  of commands.md) / [slideshow](operations/commands.md) (the "Slideshow in the preview" section of
-  commands.md).
+  [command specification](operations/commands.md#advance-preview-through-files) / [slideshow](operations/commands.md#preview-slideshow).
 - **Operating the preview** (#1362): the preview pane is a stop (at the end of the order) in the `Tab`
   cycle, and clicking also gives it focus.
   - *Text*: supports range selection with the mouse and copying with `Ctrl+C`, vertical scrolling,
@@ -731,8 +726,7 @@ Detailed specifications: [bookmarks](operations/registered_folders.md) / [Home v
   is looked up with Restart Manager and shown (#1348).
 - **Editing remote files**: pressing `E` on one item of a file system that has no local entity (SFTP /
   FTP / WebDAV / S3 / Seafile / MEGA / cloud) edits it through a temporary copy and, after confirming
-  the save, writes it back (#1458; [command specification](operations/commands.md) (the "Editing a
-  remote file" section of commands.md)).
+  the save, writes it back (#1458; [command specification](operations/commands.md#editing-remote-files)).
 - **Attributes and timestamps**: attribute change adds compressed, encrypted and not-indexed, and
   actually reflects them in NTFS compression and EFS (#1464). Timestamps can be changed by a relative
   shift in order to correct clock skew (#1465).
@@ -742,7 +736,7 @@ Detailed specifications: [bookmarks](operations/registered_folders.md) / [Home v
   writes them back. JPEG is rotated losslessly, and one that cannot be made lossless because of its
   dimensions is re-encoded after confirmation. What was rotated losslessly can be restored with Undo
   (the commands `rotate-image-left` / `rotate-image-right`, #2016;
-  [command specification](operations/commands.md) (the "Rotating image files" section of commands.md)).
+  [command specification](operations/commands.md#rotate-image-files)).
 - **Automatic sorting into folders with similar names**: distributes the selected items by copy / move
   into subfolders whose names are similar (the command `sort-similar`, #1368).
   - Normalization: after NFKC, lowercase and hiragana → katakana, digits and symbols are dropped and
@@ -894,7 +888,7 @@ Detailed specification: [directory watching](../architecture/directory_watcher.m
   an alias per registration (#1344), repeated execution per marked item (#1345), `steps`, which run
   built-in commands in order (#1536), extension of the argument macros (#1537), and narrowing of what
   is listed by `when` (an item condition) (#1736). For details see the
-  [command specification](operations/commands.md) (the "User commands" section of commands.md).
+  [command specification](operations/commands.md#user-commands).
 - **Routing of the opening application**: the "opening app" per extension (file name pattern)
   (`open_rules`; when several apps are assigned to the same name, a selection menu appears at run
   time; #1358 / #1919), routing per extension of the viewer (`V`) (#1384), and explicit specification
@@ -920,8 +914,7 @@ Detailed specification: [directory watching](../architecture/directory_watcher.m
 - **Copying the full path**: besides the normal format, 5 kinds, quoted, forward slashes, doubled
   backslashes, `\\?\` long path and 8.3 short form, can each be used as an independent command from the
   "Copy Path" submenu and the command palette (#1413; for a cloud or archive item, everything except
-  quoted stays in the base notation; [command specification](operations/commands.md) (the "Copy with a
-  specified path format" section of commands.md)).
+  quoted stays in the base notation; [command specification](operations/commands.md#copy-with-a-specified-path-format)).
 - **"New" templates**: reads the `ShellNew` registrations in the registry and creates files from the
   same per-extension templates as Explorer.
 - **Bulk file creation**: creates files in bulk with serial names from a template (or an empty file).
@@ -955,8 +948,7 @@ Detailed specification: [directory watching](../architecture/directory_watcher.m
   location as its first tab. Each window has its own tabs, navigation and job progress independently,
   and a settings change is reflected in all windows. The state of the last closed window becomes the
   default for the next startup (on a Windows sign-out / shutdown, the window last active).
-  Detailed specification: [command specification 10](operations/commands.md) (section 10, "Window
-  commands")
+  Detailed specification: [command specification 10](operations/commands.md#10-window-commands)
 - **Resident operation**: starts automatically at sign-in to Windows, stores into the system tray
   without destroying the window on × and minimize, and brings to the front with a global hotkey (when
   storing is enabled and it is in front, it stores). While tray storing is enabled, startup at sign-in

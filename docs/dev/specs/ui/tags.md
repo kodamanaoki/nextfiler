@@ -1186,5 +1186,5 @@ indicated by itself**:
 - #1338 (Directory Opus survey) — the origin of the auto-tagging rules
 - #1356 (adding `size:` / `before:` / `attr:`) — as many conditions as were added become available to rules too
 - #1757 (the container of cross-FS deletion from `tag://`)
-- [Command spec § Tag Items](../operations/commands.md) (the "Tag items" section) — the command
+- [Command spec § Tag Items](../operations/commands.md#tag-items-pick-with-number-keys) — the command
   definitions of quick assignment and remove-all

@@ -32,8 +32,7 @@ the same "writable once elevated" relation as `Program Files`.
   to all" and press "Continue", UAC appears only once and all 3 items are carried over.
 - **The next operation shows the prompt and UAC again**. The elevation of the previous operation is not
   carried over.
-- Copy / move / delete / a single rename / [batch rename](commands.md) (the "Batch Rename" section of
-  commands.md) are one shell operation per job, so it is "once per job".
+- Copy / move / delete / a single rename / [batch rename](commands.md#batch-rename) are one shell operation per job, so it is "once per job".
   - Batch rename **stacks the renames of all items into one shell operation** (#2346). When the
     operation was split per item, 3 items showed 3 prompts (with no parent window), and UAC appeared each
     time you continued (measured). Once they are combined, there is one prompt (attached to the main
@@ -54,7 +53,7 @@ the same "writable once elevated" relation as `Program Files`.
     the return value, and an item that had not been renamed was recorded in the history as a success.
     Measured).
 - **A job that splits the shell operation per item is proportional to the number of items** (read from the
-  code; the counts were not measured): [duplicate](commands.md) (the "Duplicate" section of commands.md)
+  code; the counts were not measured): [duplicate](commands.md#duplicate)
   is one copy per item (plus the rename of §3), so up to 2N times for N items.
 - An item carried over after elevation also has its real destination captured by the shell's progress
   notification, so it enters the history and can be undone (the Undo operation is itself a write to a
@@ -67,7 +66,7 @@ the same "writable once elevated" relation as `Program Files`.
 ## 3. Duplicate
 
 Duplicate has the shell copy to a **temporary name** and then renames to the real name ([command
-specification: Duplicate](commands.md) (the "Duplicate" section of commands.md)). In a protected
+specification: Duplicate](commands.md#duplicate)). In a protected
 location, the elevated shell copy succeeds up to the temporary name, but the following rename
 (`MoveFileExW`) is refused with NextFiler's permission. **Only when the rename is access denied, it is
 redone with the shell's rename**, so the prompt and UAC appear **twice**, once for the copy and once for

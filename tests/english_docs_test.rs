@@ -22,10 +22,10 @@ use nextfiler::infrastructure::i18n::contains_japanese;
 
 /// Documents that are allowed to contain Japanese because their translation step has not run yet.
 /// Remove a line when the document is translated; never add one.
-const PENDING_JA: &[&str] = &[
-    // D3 #2595 — developer documents
-    "docs/dev/specs/operations/commands.md",
-];
+///
+/// Empty since D3 finished (#2858): every Markdown file is English or listed in
+/// [`JAPANESE_BY_DESIGN`]. The constant stays so that the two-way check below keeps its shape.
+const PENDING_JA: &[&str] = &[];
 
 /// Documents that contain Japanese on purpose, with the reason.
 const JAPANESE_BY_DESIGN: &[(&str, &str)] = &[
@@ -41,6 +41,12 @@ const JAPANESE_BY_DESIGN: &[(&str, &str)] = &[
         "docs/dev/specs/operations/configuration.md",
         "its examples are Japanese data: a disguised file name, a migemo match and the names \
          Japanese Windows gives copies (english_policy.md §2)",
+    ),
+    (
+        "docs/dev/specs/operations/commands.md",
+        "its examples are Japanese data: the shell's permanent-deletion prompt and the copy suffix \
+         that Japanese Windows appends, which the rename suffix removal matches \
+         (english_policy.md §2)",
     ),
     (
         "docs/dev/specs/operations/incremental_search.md",

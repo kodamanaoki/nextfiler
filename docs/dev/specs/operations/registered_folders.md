@@ -143,7 +143,7 @@ point at the saved text in the middle of the cycle, and the string the user type
 - The return value is `(Option<RegisteredFolderPick>, bool)` = (what was picked, whether anything changed).
   `RegisteredFolderPick` is `Path(String)` (a bookmark of the list) or `Cascade` ([Browse Tree…])
 - The cross-jump with filtering (bookmarks, Pinned, drives, standard folders, visit history) is
-  handled by `go-to-place` ([commands.md](commands.md), the "Go to Place" section). This dialog is kept
+  handled by `go-to-place` ([Go to Place](commands.md#go-to-place)). This dialog is kept
   for managing registrations and choosing a transfer destination
 
 ### 3.3 Transfer to a bookmark (`Ctrl+K` / `Ctrl+M`) and the cascading destination menu (#1359)
