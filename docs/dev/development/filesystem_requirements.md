@@ -586,7 +586,7 @@ authentication, host key TOFU, where it is stored, timeouts and the handling of 
 
 ### FTP / FTPS (#871) mapping
 
-Implemented (`infrastructure/ftp_filesystem/`). It uses `suppaftp`'s **synchronous** API, so no tokio runtime is
+Implemented (`infrastructure/ftp_filesystem/`); the full specification is [FTP / FTPS](../specs/filesystem/ftp.md). It uses `suppaftp`'s **synchronous** API, so no tokio runtime is
 involved, and `&Session` → `&mut FtpStream` is bridged with the interior mutability of `RefCell` (the pool lends one session to only one thread and one operation at a time,
 so runtime borrows do not conflict).
 
@@ -598,7 +598,7 @@ so runtime borrows do not conflict).
 | `list_dir` / `stat` | Parses `LIST` with `suppaftp::list::ListParser` (POSIX → DOS fallback). There is no single stat command, so `stat` does a LIST of the parent and looks up by name match. When the name is absent, if even one line could not be parsed it is not collapsed into `PathNotFound` but is `Io` ("unknown"), and only when all lines could be parsed is it `PathNotFound` (blank lines are ignored. The leading `ls -l` summary `total N` is excluded only when the same listing has POSIX lines, and otherwise it cannot be told from a bare name `total 12`, so it is `Io`. #2162) |
 | `open_read` | Wraps the `TransferStream` of `RETR` (`retr_as_stream`) in `FtpReader` (`Read`) and holds one exclusively with a `SessionLease`. At EOF, `TransferStream::finish` (closes the data connection and reads 226 on the control channel); on an early end, it `shutdown`s both sockets and then discards and `poison`s (`TransferStream` waits for the response even on drop, so dropping it as is would stall until `op_timeout`. #2767) |
 | `open_write` | Wraps the `TransferStream` of `STOR` (`put_with_stream`) in `FtpWriter` (`Write`). On `flush`/drop, `TransferStream::finish` finalizes the transfer + detects errors. Cancellation aborts with `ErrorKind::Other` (`Interrupted`, which `write_all` retries, is not allowed), and, as with an early end of `open_read`, discards without waiting for the response and `poison`s |
-| `create_dir` / `create_file` / `rename` | `MKD` / `STOR` of an empty byte string (equivalent to touch) / `RNFR` + `RNTO` (rename within the same directory) |
+| `create_dir` / `create_file` / `rename` | `MKD` / `STOR` of an empty byte string (unlike touch, it **empties an existing file**, so `supports_exclusive_create` stays `false`, #2627) / `RNFR` + `RNTO` (rename within the same directory) |
 | `delete_one` | First tries `DELE` (file deletion), and if it fails, deletes the contents recursively as a directory and then `RMD`. The decision "`LIST <path>` succeeded = a directory" is not possible (vsftpd/proftpd return the file's own line for `LIST <file>` and would misjudge) |
 | `copy_one` / native | No server-side copy. The capability flag covers copy/move as one, so `supports_native_transfer` is **left at the default `false`** and copy/move go to streaming (copy = download + upload, move = copy + delete) |
 | `is_fatal_disconnect` | The default (socket break) |

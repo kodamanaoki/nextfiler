@@ -504,7 +504,7 @@ The middle-click "open in a new tab" acts on `Directory` rows only and does noth
 FTP also lists links as `Symlink`, and the job is submitted for them too (only the shell capability
 is checked). Its `stat` reads the parent's `LIST` and does not follow the link, so on success the
 job cannot tell the target kind and the row keeps the file route after one `LIST` round trip; a
-failed lookup is reported naming the link, as on SFTP.
+failed lookup is reported naming the link, as on SFTP ([FTP §10](ftp.md#10-symbolic-links-and-opening-an-item)).
 
 Measured against OpenSSH (`atmoz/sftp`) before #2879: `Enter` and the `execute` command (`X`) on a
 link to a folder each showed the `error-external-open-unavailable` toast and started no process;
