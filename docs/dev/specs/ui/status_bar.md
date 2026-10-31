@@ -1,36 +1,34 @@
-# StatusBar 仕様
+# StatusBar Specification
 
-## 1. 概要
+## 1. Overview
 
-`StatusBar` はウィンドウ下部に現在の状態を表示するコモンコントロール（`STATUSCLASSNAMEW`）のラッパーです。区画（パート）は 2 つで、左側にテキスト情報（項目数・選択・ディスク空き容量）、右端にクラウドサービスの接続状態アイコンをオーナードローで描きます。
+`StatusBar` is a wrapper around the common control (`STATUSCLASSNAMEW`) that shows the current state at the bottom of the window. It has two parts: the left one shows text information (item count, selection, free disk space), and the right end draws the connection-state icons of the cloud services by owner-draw.
 
-- **ウィンドウクラス:** `STATUSCLASSNAMEW`（`WS_CHILD | WS_VISIBLE | CCS_NORESIZE`）
-- **コントロール ID:** `id::STATUS_BAR`
-- **高さ:** `theme.scale(layout::STATUS_BAR_HEIGHT)`（96dpi 基準 32px）。配置は `MainWindowLayout::layout_status_bar` が行う
-- **実装ファイル:** `src/presentation/components/status_bar.rs`
+- **Window class:** `STATUSCLASSNAMEW` (`WS_CHILD | WS_VISIBLE | CCS_NORESIZE`)
+- **Control ID:** `id::STATUS_BAR`
+- **Height:** `theme.scale(layout::STATUS_BAR_HEIGHT)` (32px at 96 dpi). `MainWindowLayout::layout_status_bar` places it
+- **Implementation file:** `src/presentation/components/status_bar.rs`
 
-### 1.1 表示・非表示（#1505）
+### 1.1 Show and hide (#1505)
 
-「表示」メニューの「ステータスバー」・コマンドパレット（`toggle-status-bar`）・設定ダイアログの
-「表示 › レイアウト」から隠せます。状態は `LayoutState::show_status_bar` が持ち、
-`window.show_status_bar`（既定 `true`）へ永続化します。既定キーは配っていません。
+It can be hidden from the "Status Bar" item of the "View" menu, from the command palette (`toggle-status-bar`), and from "View › Layout" in the settings dialog. The state is held by `LayoutState::show_status_bar` and persisted to `window.show_status_bar` (default `true`). No default key is assigned.
 
-- `MainWindowLayout::layout_status_bar` が `ShowWindow(SW_HIDE)` し、**占有高さ 0 を返します**
-  （`layout::status_bar_band_height`）。コンテンツはその分だけ下へ伸びます。
-- 右端のクラウド接続状態アイコンは本コントロールのオーナードロー区画なので、一緒に隠れます。
-- トースト通知の下端余白（`ToastManager::set_bottom_offset`）も 0 になります。占有高さと同じ
-  判断（`status_bar_band_height_dip`）から引くので、隠したのにトーストだけ浮く、が起きません。
-- **インクリメンタルサーチの打鍵中クエリ（`status-search`）はここにしか出ません。** 隠している
-  あいだは入力中の文字列が見えません（仕様。利用者が明示的に隠したときだけ起きる）。
-- 切り替えの入口は `LayoutController::apply_bar_visibility` を通します。
+- `MainWindowLayout::layout_status_bar` calls `ShowWindow(SW_HIDE)` and **returns an occupied height of 0**
+  (`layout::status_bar_band_height`). The content grows downward by that amount.
+- The cloud connection-state icons at the right end are an owner-draw part of this control, so they are hidden together with it.
+- The bottom margin of the toast notifications (`ToastManager::set_bottom_offset`) also becomes 0. It is subtracted from the same
+  decision as the occupied height (`status_bar_band_height_dip`), so the status bar is hidden without leaving only the toasts floating.
+- **The query being typed in an incremental search (`status-search`) appears only here.** While the bar is hidden,
+  the string being typed cannot be seen (by design; it happens only when the user hides it explicitly).
+- The entry point for toggling goes through `LayoutController::apply_bar_visibility`.
 
 ---
 
-`CCS_NORESIZE` は #817 で追加しました。これが無いとステータスバーは自身の `WM_SIZE` でフォント高さ由来の固有高さへ自己再配置し、レイアウトが指定した高さを無視します。その差分がリスト／ツリー下端との隙間になります。`SBARS_SIZEGRIP` は指定していません。
+`CCS_NORESIZE` was added in #817. Without it, the status bar repositions itself on its own `WM_SIZE` to the intrinsic height derived from the font height and ignores the height the layout specified. That difference becomes the gap at the bottom of the list / tree. `SBARS_SIZEGRIP` is not specified.
 
 ---
 
-## 2. 構造体
+## 2. Structure
 
 ```rust
 pub struct StatusBar {
@@ -38,25 +36,25 @@ pub struct StatusBar {
 }
 ```
 
-| フィールド | 型 | 説明 |
+| Field | Type | Description |
 | --- | --- | --- |
-| `handle` | `HWND` | `STATUSCLASSNAMEW` コントロールハンドル |
+| `handle` | `HWND` | The `STATUSCLASSNAMEW` control handle |
 
 ---
 
-## 3. 区画構成
+## 3. Part layout
 
-`set_parts(widths)` で区画数と各区画の右端 X 座標を設定します。最後の要素に `-1` を渡すと残り幅をすべて使用します。
+`set_parts(widths)` sets the number of parts and the right-edge X coordinate of each. Passing `-1` as the last element uses all the remaining width.
 
 ```rust
-// 例: 左から 200px・300px・残り全部 の 3 区画
+// Example: 3 parts — 200px, 300px, and everything else, from the left
 status_bar.set_parts(&[200, 300, -1]);
 ```
 
-実際の構成は 2 区画です。生成直後（`MainWindowInitializer`）は `set_parts(&[-1])` の 1 区画で、レイアウトが走るたびに `MainWindowLayout::layout_status_bar` が組み直します。
+The actual layout has 2 parts. Right after creation (`MainWindowInitializer`) it is the 1 part of `set_parts(&[-1])`, and `MainWindowLayout::layout_status_bar` rebuilds it each time the layout runs.
 
 ```rust
-// main_window_layout.rs::layout_status_bar（要点のみ）
+// main_window_layout.rs::layout_status_bar (essentials only)
 let grip = GetSystemMetricsForDpi(SM_CXVSCROLL, theme.dpi);
 let icon_area = CloudStatusIcons::required_width_px(theme.dpi) + grip;
 let pt0 = (width - icon_area).max(100);
@@ -64,150 +62,150 @@ sb.set_parts(&[pt0, -1]);
 sb.set_part_owner_draw(1);
 ```
 
-- 右端に確保するアイコン領域の幅はアイコン数から `CloudStatusIcons::required_width_px(dpi)` が算出します。
-- `SBARS_SIZEGRIP` を指定していなくても、最終パートの `SB_GETRECT` が返す `right` は右端よりサイズグリップ幅ぶん内側になります。`SM_CXVSCROLL` を上乗せして確保しないと最左のアイコンが見切れます。
-- Part 1 はレイアウトのたびにオーナードローへ設定し直します（`set_parts` で区画を作り直すため）。
+- The width of the icon area reserved at the right end is computed from the number of icons by `CloudStatusIcons::required_width_px(dpi)`.
+- Even though `SBARS_SIZEGRIP` is not specified, the `right` returned by `SB_GETRECT` for the last part is inside the right end by the width of the size grip. If `SM_CXVSCROLL` is not added to the reserved area, the leftmost icon is cut off.
+- Part 1 is set to owner-draw again on every layout (because `set_parts` recreates the parts).
 
 ---
 
-## 4. 表示内容
+## 4. Displayed content
 
-### Part 0（テキスト）
+### Part 0 (text)
 
-`StatusUiController::update_status_info` が組み立てます（#680）。ネイティブのくぼみ枠を持つマルチパートではなく、1 パートへ空白 4 個区切りでフラットに合成します（#670 Fluent 方針）。
+`StatusUiController::update_status_info` composes it (#680). Instead of a multi-part layout with native sunken borders, it composes the segments flatly into one part, separated by 4 spaces (the #670 Fluent policy).
 
-| 条件 | 表示 | メッセージ ID |
+| Condition | Display | Message ID |
 | --- | --- | --- |
-| インクリメンタルサーチ中（#2315） | クエリ（一致方式・マークサーチの一時切り替え中はその旨を添える。他のセグメントは出さない） | `status-search` / `status-search-tagged` |
-| 二段ストロークの 2 打目待ち（#1351） | 1 打目のキー表記と取り消し方（他のセグメントは出さない。検索中の次、処理中より優先。タイムアウトを持たないので待っているあいだ見せ続ける） | `status-key-prefix-pending` |
-| バックグラウンドジョブ実行中 | 処理中（他のセグメントは出さない） | `status-processing` |
-| 上記以外は常時 | 項目数（`..` を除く） | `status-items` |
-| 即時フィルター中（#642） | 可視 / 全件（項目数の代わり） | `status-items-filtered` |
-| 保持フィルター中（#1347） | 保持している照合語（件数の直後。アクティブタブが保持しているときだけ）。操作にも適用する設定（#2229）で、実際に操作へ渡るマスクがあるときは別の文言 | `status-held-filter` / `status-held-filter-scoped` |
-| 選択 1 件以上・ファイルを含む | 選択件数と合計サイズ | `status-selection` |
-| 選択 1 件以上・フォルダーのみ | 選択件数のみ | `status-selection-simple` |
-| フォルダーサイズを計算したとき（#39） | 走査中は「計算中... + 途中経過」、完了後は合計 | `status-folder-size-computing` / `status-folder-size` / `status-folder-size-partial` |
-| 〃（マスク付き、#2229） | 上と同じ出し分けに「（マスク …）」を添える。マスク付きは但し書きより優先する専用文言で、「一部読み取れず」はその文言へ添える | `status-folder-size-masked` / `status-folder-size-masked-computing` / `status-folder-size-masked-partial` |
-| ディスク使用量を計算したとき（#1481） | 上と同じ文言の `{$size}` を「論理（ディスク上 占有）」へ差し替える。ハードリンクの重複を除いたら件数も添える | `folder-size-with-allocated` / `folder-size-with-allocated-dedup` |
-| ローカルドライブ配下 | 空き / 全体 | `status-disk` |
-| 自動更新の一時停止中（#1375） | 停止中だけ出す（ウィンドウ全体の状態なので場所にまつわる列を割らず末尾側） | `status-auto-update-paused` |
-| 継続的パス同期がオン（#1432） | オンのときだけ出す（同上） | `status-nav-sync` |
+| During an incremental search (#2315) | The query (with the match mode, and a note of it while the mark search is temporarily switched on. No other segments are shown) | `status-search` / `status-search-tagged` |
+| Waiting for the 2nd stroke of a two-stroke key (#1351) | The notation of the 1st key and how to cancel (no other segments are shown. Next to the search in priority, above the processing display. It has no timeout, so it keeps showing while waiting) | `status-key-prefix-pending` |
+| A background job is running | Processing (no other segments are shown) | `status-processing` |
+| Always, otherwise | The item count (excluding `..`) | `status-items` |
+| During a quick filter (#642) | Visible / total (instead of the item count) | `status-items-filtered` |
+| During a held filter (#1347) | The held matching word (right after the count. Only when the active tab holds one). With the setting that also applies it to operations (#2229), a different wording is used when there is a mask that actually reaches the operation | `status-held-filter` / `status-held-filter-scoped` |
+| 1 or more selected, including a file | The selection count and the total size | `status-selection` |
+| 1 or more selected, folders only | The selection count only | `status-selection-simple` |
+| When a folder size was calculated (#39) | While scanning, "calculating... + progress so far"; after completion, the total | `status-folder-size-computing` / `status-folder-size` / `status-folder-size-partial` |
+| Likewise (with a mask, #2229) | The same split as above with "(mask …)" appended. The masked one is a dedicated wording that takes priority over the caveat, and "partly unreadable" is attached to that wording | `status-folder-size-masked` / `status-folder-size-masked-computing` / `status-folder-size-masked-partial` |
+| When the disk usage was calculated (#1481) | Replaces the `{$size}` of the same wording with "logical (occupied on disk)". When duplicates by hard links were removed, the count is appended too | `folder-size-with-allocated` / `folder-size-with-allocated-dedup` |
+| Under a local drive | Free / total | `status-disk` |
+| While auto update is paused (#1375) | Shown only while paused (it is a state of the whole window, so it goes toward the end without splitting the location-related segments) | `status-auto-update-paused` |
+| Continuous path sync is on (#1432) | Shown only while on (same as above) | `status-nav-sync` |
 
-セグメントの並びは 件数 → 保持フィルター → 選択 → フォルダーサイズ → ディスク → 一時停止 → パス同期 です（`build_status_segments` と `push_nav_sync_segment`）。
+The segments are ordered count → held filter → selection → folder size → disk → paused → path sync (`build_status_segments` and `push_nav_sync_segment`).
 
-表の「選択」は**操作の対象**と同じ集合です（`Pane::get_selected_file_items` と同じ規則, #2424）。マーク（チェック）が 1 件でもあればマークした行、無ければカーソル行の 1 件を数え、`..` は数えません。ハイライトではありません——ハイライトは実質カーソル行の 1 件なので、数えると何行マークしても「1 個選択」と出て、コピー・削除で実際に操作される件数と食い違います。カーソルが `..` にありマークも無いときは、選択のセグメント自体を出しません。
+The "selection" in the table is **the same set as the target of operations** (the same rule as `Pane::get_selected_file_items`, #2424). If even one item is marked (checked), the marked rows are counted; otherwise the one row at the cursor is counted, and `..` is not counted. It is not the highlight — the highlight is effectively the single row at the cursor, so counting it would show "1 selected" no matter how many rows are marked, which would disagree with the number actually operated on by copy and delete. When the cursor is on `..` and nothing is marked, the selection segment itself is not shown.
 
-フォルダーサイズ（#39）は「選択の合計」ではなく **直前に計算した結果** です。選択が動いても消さず、別の場所へ移動するか次の計算を始めるまで残ります（`FolderSizeController` が `UIState::folder_size` を落とす）。
+The folder size (#39) is **the result of the last calculation**, not "the total of the selection". It is not cleared when the selection moves; it stays until the user moves to another location or starts the next calculation (`FolderSizeController` drops `UIState::folder_size`).
 
-**出るのは投入元のペイン・タブを見ているときだけ**です（`folder_size_segment`）。Part 0 の他のセグメントはすべてアクティブペインのアクティブタブの話なので、そこへ別の場所の合計を混ぜると、右ペインの件数の隣に左ペインのフォルダーサイズが並びます。別ペインへの切り替えとタブ切り替えでは**破棄せず非表示**にします——戻れば同じ場所の話に戻るうえ、対象ごとの値はそのタブのサイズ列に残っているため、合計だけ消えると辻褄が合いません。タブ切り替えは `active_tab_index` を変えて `refresh_pane`（`NavKind::Replace`）するだけなので、ナビゲーション側の破棄（`moves_elsewhere`）には掛かりません。選択セグメントの直後に置くのは、選択の合計サイズがファイルぶんしか数えていないのに対しこちらは配下まで数えた値で、並べて見えるほうが違いが分かるためです。読めなかった枝や辿らなかった reparse point があった結果は `status-folder-size-partial` で必ずその旨を添えます——但し書き無しで小さい数字を出すと、読めなかった枝ごと数えた値に見えます。中断（移動・再計算）ではセグメントごと消えます。途中までの合計を残すと、実際より小さい数字が最終値の顔で残るためです。
+**It is shown only while looking at the pane and tab it was submitted from** (`folder_size_segment`). All the other segments of Part 0 are about the active tab of the active pane, so mixing in a total for another location would put the left pane's folder size next to the right pane's count. On switching to the other pane and on switching tabs it is **hidden rather than discarded** — going back returns to the same location, and the per-target values remain in that tab's size column, so it would be inconsistent if only the total disappeared. A tab switch just changes `active_tab_index` and calls `refresh_pane` (`NavKind::Replace`), so it is not caught by the discard on the navigation side (`moves_elsewhere`). It is placed right after the selection segment because the total size of the selection counts only the files, whereas this one counts down into the contents, and seeing them side by side makes the difference clear. A result that had an unreadable branch or a reparse point that was not followed always carries a note to that effect through `status-folder-size-partial` — showing a small number without a caveat would look like a value that counted the unreadable branches too. An interruption (a move or a recalculation) removes the whole segment. Leaving a partial total would leave a number smaller than the real one with the face of a final value.
 
-ディスク使用量の計算（#1481）は同じセグメントを使い、`{$size}` に渡す文字列だけを `folder-size-with-allocated(-dedup)` で組み直します（マスク・計算中・但し書きの出し分けはそのまま。キーの組み合わせを増やさない）。占有を取れず論理サイズで代用したファイルがあるときも `-partial` の但し書きを出します（`FolderSizeTotals::alloc_unknown`）。この条件は表示だけのもので、`is_partial()`（キャッシュの可否）には含めません。
+The disk usage calculation (#1481) uses the same segment and only re-composes the string passed to `{$size}` with `folder-size-with-allocated(-dedup)` (the split between mask, calculating and caveat stays as is. The combinations of keys are not increased). The `-partial` caveat is also shown when there is a file whose allocation could not be obtained and was replaced by the logical size (`FolderSizeTotals::alloc_unknown`). This condition is for display only and is not included in `is_partial()` (whether it can be cached).
 
-ディスク容量の問い合わせ（`GetDiskFreeSpaceExW`）は、選択変更のたびではなく `StatusUiController::update_status_bar` を通る節目（ナビゲーション完了・ファイル操作完了・ディレクトリ監視の変更通知など）でのみ起こします。状態は `UIState::disk_space`（`window_state/disk_space.rs` の `DiskSpaceState`）が持ちます。
+The disk capacity query (`GetDiskFreeSpaceExW`) is issued not on every selection change but only at the junctures that go through `StatusUiController::update_status_bar` (navigation completion, file operation completion, a directory watch change notification, and so on). The state is held by `UIState::disk_space` (`DiskSpaceState` in `window_state/disk_space.rs`).
 
-`status-disk` の整形 `utils::format_disk_free_total` と、背景問い合わせ `utils::spawn_disk_free_total`（`disk_free_total` を `with_fail_critical_errors` 付きで `thread::Builder` のワーカーへ出す）は、ドライブバーの空き容量表示（#881・[drive_bar.md](drive_bar.md) §6）と共有する単一ソースです。ステータスバーは**現在ドライブ**ぶんだけを出し、ドライブごとの比較はドライブバーのドロップダウンが担います。
+The formatting `utils::format_disk_free_total` for `status-disk` and the background query `utils::spawn_disk_free_total` (which sends `disk_free_total`, with `with_fail_critical_errors`, to a `thread::Builder` worker) are a single source shared with the free-space display of the drive bar (#881, [drive_bar.md](drive_bar.md) §6). The status bar shows only the **current drive**, and the comparison between drives is the job of the drive bar's dropdown.
 
-#### 背景問い合わせと遅延表示（#1192）
+#### Background query and delayed display (#1192)
 
-**`GetDiskFreeSpaceExW` は速いとは限りません。** マップネットワークドライブでは接続中かつコールドのとき実測 5,841ms（ウォームは 1ms、ローカル固定ディスクは 0ms）で、`local_disk_query_path` が通す `std::path::Prefix::Disk` にはマップネットワークドライブも入ります。UI スレッドで同期に呼ぶと、コールドな `L:\...` へ移動しただけでアプリが数秒固まりました。
+**`GetDiskFreeSpaceExW` is not necessarily fast.** On a mapped network drive it measured 5,841ms when connected and cold (1ms when warm, 0ms for a local fixed disk), and the `std::path::Prefix::Disk` that `local_disk_query_path` lets through includes mapped network drives. Calling it synchronously on the UI thread froze the app for several seconds just by moving to a cold `L:\...`.
 
-そこで問い合わせは背景スレッドへ出し、**UI スレッドは待ちません**。結果は `AppMessage::DiskSpaceProbed`（[async_message_flow.md](../../architecture/async_message_flow.md)）で UI スレッドへ戻り、`StatusUiController::handle_disk_space_probed` が Part 0 を組み直します。ドライブバー（#881）はキャッシュを次のユーザー操作で読むだけで足りますが、ステータスバーはナビゲーション直後にその場で出すものなので、戻りの通知が要ります。容量は秒単位で変わる値ではないため、1 テンポ遅れて出て困ることはありません。
+So the query is sent to a background thread, and **the UI thread does not wait**. The result returns to the UI thread through `AppMessage::DiskSpaceProbed` ([async_message_flow.md](../../architecture/async_message_flow.md)), and `StatusUiController::handle_disk_space_probed` rebuilds Part 0. The drive bar (#881) only needs to read the cache on the next user action, but the status bar shows it on the spot right after navigation, so the returning notification is needed. The capacity is not a value that changes by the second, so there is no harm in it appearing one beat late.
 
-- **表示値を捨てるのはドライブが変わったときだけ**です。同じドライブ内でフォルダーを移動するたびに消してから出し直すと、遅いドライブでは「容量が消えては戻る」を繰り返します。逆に別ドライブへ移ったときに残すと**別ドライブの数字**を出してしまうため、そこでは必ず捨てます。
-- **問い合わせ先はドライブルートへ丸めません。** `GetDiskFreeSpaceExW` は与えたパスを含むボリュームを見るので、ディレクトリマウントポイント（`C:\mnt\data` に別ボリュームをマウント）では丸めると別ボリュームの容量になります。
-- **同じパスへの問い合わせは同時 1 本**に絞ります（`ProbeTicket`。`Drop` で印が下りるので、スレッドを起こせなかったときも取り残されません）。ディレクトリ監視の変更通知は連打で届くため、絞らないと遅いドライブでスレッドが積み上がります。
-- **問い合わせ中に移動していたら結果は捨てます**（受信時の現在パスと照合）。5.8 秒級のドライブでは「返ってきた頃には別の場所にいる」が普通に起きます。移動先では新しい問い合わせが走っているので、正しい値はそちらが運びます。
-- **受信ハンドラーから `refresh_disk_space` を呼んではいけません。** 新しい問い合わせが起きて再び戻ってくるため、問い合わせが止まらなくなります（更新は Part 0 の再合成だけで足ります）。
-- **インクリメンタルサーチ中も描き直してかまいません。** 検索中の Part 0 は合成が検索表示を返すので、入力中のクエリ表示は消えません（下記）。
+- **The displayed value is discarded only when the drive changes.** If it were cleared and re-shown on every folder move within the same drive, a slow drive would repeat "the capacity disappears and comes back". Conversely, keeping it when moving to another drive would show **another drive's number**, so it is always discarded there.
+- **The query target is not rounded to the drive root.** `GetDiskFreeSpaceExW` looks at the volume that contains the given path, so with a directory mount point (another volume mounted at `C:\mnt\data`), rounding would yield the capacity of the other volume.
+- **Queries for the same path are limited to one at a time** (`ProbeTicket`. The mark is lowered on `Drop`, so it is not left behind even when a thread could not be started). Directory watch change notifications arrive in bursts, so without the limit threads would pile up on a slow drive.
+- **If the user has moved while the query was in flight, the result is discarded** (checked against the current path at receipt). With a drive in the 5.8-second class, "by the time it returns, we are somewhere else" happens routinely. A new query is running at the destination, so the correct value comes with that one.
+- **`refresh_disk_space` must not be called from the receiving handler.** A new query would start and come back again, so the queries would never stop (re-composing Part 0 is enough for the update).
+- **Redrawing is fine during an incremental search too.** During a search the composition of Part 0 returns the search display, so the display of the query being typed does not disappear (see below).
 
-#### インクリメンタルサーチ中の表示（#2315）
+#### Display during an incremental search (#2315)
 
-**Part 0 を書くのは `update_status_info` の 1 か所だけ**で、検索中かどうかは合成（`status_part0_text`）が見て、検索中なら `SearchController::search_status_text` を返します。サーチ側（`keyboard/search.rs`）も直接は書かず、クエリを変えるたびに `update_status_info` を呼ぶだけで、検索表示の文字列は `SearchController::search_status_text`（`search_controller.rs`）が組み立てます。検索の終了（`end_search`）も自分で `update_status_info` を呼んで件数表示へ戻します（呼び出し元それぞれの後始末に任せない）。
+**Part 0 is written in exactly one place, `update_status_info`**, and whether a search is in progress is looked at by the composition (`status_part0_text`), which returns `SearchController::search_status_text` during a search. The search side (`keyboard/search.rs`) does not write it directly either; it just calls `update_status_info` every time the query changes, and the string of the search display is built by `SearchController::search_status_text` (`search_controller.rs`). The end of the search (`end_search`) also calls `update_status_info` itself to return to the count display (it is not left to the cleanup of each caller).
 
-かつてはサーチ側が `set_text` で直接書き、他の書き手には遠慮させていました（`may_repaint_status_part0`）。これは「サーチ自身が起こす選択変更通知より後に書くので勝つ」前提に立っていましたが、一覧ビューは選択の変化を**次のメッセージ（実測では `WM_PAINT`）の出口**でまとめて `ILVN_COMMAND_TARGET_CHANGED` として送るため、通知はサーチが書いた**後**に届きます。一致項目へカーソルが動く検索では毎回、件数表示がクエリ表示を上書きしていました（#2315）。書き手ごとに遠慮させる形は、書き手が増えるたびに漏れるので、合成側の優先順位 1 つへ置き換えています。検索表示はバックグラウンドジョブの処理中表示より優先します（打鍵中の利用者が見たいのはクエリで、処理件数は検索の終了＝最後の検索操作からリセットタイマーの 3 秒で戻る）。
+It used to be that the search side wrote directly with `set_text` and made other writers hold back (`may_repaint_status_part0`). This stood on the premise that "the search writes after the selection change notification it causes itself, so it wins", but the list view sends selection changes together as `ILVN_COMMAND_TARGET_CHANGED` at **the exit of the next message (`WM_PAINT` in measurement)**, so the notification arrives **after** the search has written. In a search where the cursor moves to a matching item, the count display overwrote the query display every time (#2315). The form where each writer is made to hold back leaks whenever a writer is added, so it was replaced with a single priority in the composition. The search display takes priority over the processing display of a background job (what the user typing wants to see is the query, and the processing count returns when the search ends = 3 seconds after the last search operation, by the reset timer).
 
-### Part 1（オーナードロー）
+### Part 1 (owner-draw)
 
-`CloudStatusIcons` がクラウドサービスの接続状態アイコンを右詰めで描きます。管理するのは M365 / OneDrive（個人）/ Google Drive / Dropbox / Box の 5 サービスで、接続済みのものだけを描画します。ツールチップには接続ユーザー名を出し、取得できないときは「接続済み」とだけ表示します（`status-*-connected` / `status-*-connected-anonymous`）。
+`CloudStatusIcons` draws the connection-state icons of the cloud services right-aligned. It manages the 5 services M365 / OneDrive (personal) / Google Drive / Dropbox / Box, and draws only the connected ones. The tooltip shows the connected user name, and when it cannot be obtained it shows just "Connected" (`status-*-connected` / `status-*-connected-anonymous`).
 
 ---
 
-## 5. 公開メソッド
+## 5. Public methods
 
-| メソッド | 定義 | 説明 |
+| Method | Definition | Description |
 | --- | --- | --- |
-| `new(parent, id)` | 固有 | コントロールを生成する。`id` はコントロール ID（`id::STATUS_BAR`）で `HMENU` として渡す |
-| `get_handle()` | 固有 / trait | `HWND` を返す。位置・サイズは `windows/main_window_layout.rs` がこのハンドルを `DeferWindowPos` へ渡して与える（#1194 でコントロール側の `resize()` は廃止） |
-| `set_parts(widths)` | 固有 / trait | 区画幅の配列を設定する |
-| `set_part_text(part, text)` | 固有 / trait | 指定区画のテキストを設定する |
-| `set_text(text)` | 固有 / trait | 区画 0 のテキストを設定する |
-| `set_part_owner_draw(part)` | 固有 | 指定区画をオーナードローにする（§6） |
-| `get_part_rect(part)` | 固有 | 指定区画の矩形（クライアント座標）を返す |
-| `apply_font(font)` | trait のみ | `WM_SETFONT` でフォントを適用する |
+| `new(parent, id)` | Inherent | Creates the control. `id` is the control ID (`id::STATUS_BAR`) and is passed as an `HMENU` |
+| `get_handle()` | Inherent / trait | Returns the `HWND`. The position and size are given by `windows/main_window_layout.rs` passing this handle to `DeferWindowPos` (the control-side `resize()` was removed in #1194) |
+| `set_parts(widths)` | Inherent / trait | Sets the array of part widths |
+| `set_part_text(part, text)` | Inherent / trait | Sets the text of the given part |
+| `set_text(text)` | Inherent / trait | Sets the text of part 0 |
+| `set_part_owner_draw(part)` | Inherent | Makes the given part owner-draw (§6) |
+| `get_part_rect(part)` | Inherent | Returns the rectangle (client coordinates) of the given part |
+| `apply_font(font)` | Trait only | Applies the font with `WM_SETFONT` |
 
-「trait」は `components/specs.rs` の `StatusBarOperation` を指します。
+"Trait" refers to `StatusBarOperation` in `components/specs.rs`.
 
-現状の呼び出し実態には次のずれがあります。
+The current calls have the following discrepancies.
 
-- **フォントは `apply_font` を通りません。** `UIComponents::status_bar` は trait object ではなく具象型 `Option<StatusBar>` で保持されるため、実際のフォント適用は `LayoutController::apply_theme_all` が `HWND` へ直接 `WM_SETFONT`（Caption フォント）を送っています。`apply_font` の呼び出し元はありません。
-- **`get_part_rect` の呼び出し元もありません。** Part 1 の矩形取得は `cloud_status_icons.rs` が同等の私的ヘルパーを別に持っています。
-- ライブラリクレート（`src/lib.rs` が各モジュールを `pub` 公開）のため、これらは `dead_code` として検出されません。
+- **The font does not go through `apply_font`.** `UIComponents::status_bar` is held as the concrete type `Option<StatusBar>`, not as a trait object, so the actual font application is done by `LayoutController::apply_theme_all` sending `WM_SETFONT` (the Caption font) directly to the `HWND`. `apply_font` has no callers.
+- **`get_part_rect` has no callers either.** `cloud_status_icons.rs` has its own private helper, separate, for getting the rectangle of Part 1.
+- Because this is a library crate (`src/lib.rs` exposes each module as `pub`), these are not detected as `dead_code`.
 
 ---
 
-## 6. オーナードロー
+## 6. Owner-draw
 
-`set_part_owner_draw(part)` は `SB_SETTEXTW` の `WPARAM` に `SBT_OWNERDRAW`（`0x1000`）を OR して送ります。以降その区画の描画はコントロール自身ではなく、親ウィンドウへ届く `WM_DRAWITEM` で行います。
+`set_part_owner_draw(part)` sends `SB_SETTEXTW` with `SBT_OWNERDRAW` (`0x1000`) ORed into the `WPARAM`. From then on the drawing of that part is done not by the control itself but by `WM_DRAWITEM`, which reaches the parent window.
 
 ```
 MainWindowLayout::layout_status_bar
-  └─ sb.set_part_owner_draw(1)          Part 1 をオーナードロー化
-       ↓ （区画の再描画時）
+  └─ sb.set_part_owner_draw(1)          Make Part 1 owner-draw
+       ↓ (when the part is redrawn)
 MainWindow::wnd_proc  WM_DRAWITEM
-  └─ DRAWITEMSTRUCT.hwndItem == status_bar.get_handle() か判定
-       └─ CloudStatusIcons::draw(dis)   背景塗り + 接続済みアイコン描画
-            → LRESULT(1) を返す
+  └─ Is DRAWITEMSTRUCT.hwndItem == status_bar.get_handle()?
+       └─ CloudStatusIcons::draw(dis)   Fill the background + draw the connected icons
+            → returns LRESULT(1)
 ```
 
-判別に `CtlType` を使わないのは、コモンコントロールのステータスバーが `CtlType = 0` を送ってきて `ODT_STATUS`（5）と一致しないためです。`hwndItem` で比較します。
+`CtlType` is not used for the discrimination because the common-control status bar sends `CtlType = 0`, which does not match `ODT_STATUS` (5). The comparison is by `hwndItem`.
 
-アイコンの配置は `CloudStatusIcons::update_state` が `SB_GETRECT`（Part 1）で得た矩形を基準に右から左へ計算し、`InvalidateRect` で再描画を促します。
+`CloudStatusIcons::update_state` computes the icon placement from right to left, based on the rectangle obtained by `SB_GETRECT` (Part 1), and prompts a redraw with `InvalidateRect`.
 
 ---
 
-## 7. Win32 メッセージ
+## 7. Win32 messages
 
-| メッセージ | 送信元 | 用途 |
+| Message | Sender | Purpose |
 | --- | --- | --- |
-| `SB_SETPARTS` | `set_parts` | 区画数と各区画の右端 X を設定 |
-| `SB_SETTEXTW` | `set_part_text` | 指定区画のテキスト設定 |
-| `SB_SETTEXTW` + `SBT_OWNERDRAW` | `set_part_owner_draw` | 指定区画をオーナードローに設定 |
-| `SB_GETRECT` | `get_part_rect`（呼び出し元なし）/ `cloud_status_icons.rs` の私的ヘルパー | 指定区画の矩形取得 |
-| `WM_SETFONT` | `apply_font`（呼び出し元なし）/ `LayoutController` | フォント適用 |
-| `WM_DRAWITEM` | （親ウィンドウが受信） | オーナードロー区画の描画要求 |
+| `SB_SETPARTS` | `set_parts` | Sets the number of parts and the right-edge X of each |
+| `SB_SETTEXTW` | `set_part_text` | Sets the text of the given part |
+| `SB_SETTEXTW` + `SBT_OWNERDRAW` | `set_part_owner_draw` | Sets the given part to owner-draw |
+| `SB_GETRECT` | `get_part_rect` (no callers) / the private helper in `cloud_status_icons.rs` | Gets the rectangle of the given part |
+| `WM_SETFONT` | `apply_font` (no callers) / `LayoutController` | Applies the font |
+| `WM_DRAWITEM` | (received by the parent window) | A request to draw an owner-draw part |
 
 ---
 
-## 8. 依存関係
+## 8. Dependencies
 
-| 依存先 | 用途 |
+| Depends on | Purpose |
 | --- | --- |
-| `window_state/ui_components.rs` | `UIComponents` 内で `Option<StatusBar>`（具象型）として保持 |
-| `components/specs.rs` | `StatusBarOperation` を実装する |
-| `windows/main_window_initializer.rs` | 生成と初期区画設定 |
-| `windows/main_window_layout.rs` | 高さ・幅の配置と 2 区画への組み直し |
-| `window_state/status_ui_controller.rs` | Part 0 のテキスト更新、Part 1 の状態更新 |
-| `window_state/disk_space.rs` | Part 0 のディスク空き容量の取得状態（背景問い合わせ・表示値の保持、#1192） |
-| `components/cloud_status_icons.rs` | Part 1 のアイコン描画とツールチップ |
-| `windows/main_window.rs` | `WM_DRAWITEM` を `CloudStatusIcons::draw` へ振り分ける |
-| `window_state/layout_controller.rs` | ダークモード適用とフォント適用 |
-| `keyboard/search.rs` | クエリが変わるたびに `update_status_info` を呼ぶ（Part 0 を書くのは `update_status_info` の 1 か所だけ。検索表示の文字列は `SearchController::search_status_text`。非表示中は見えない、#1505） |
-| `window_state/search_controller.rs` | 検索中の Part 0 の文字列 `search_status_text`（#2315） |
-| `window_state/layout_controller.rs` | 表示・非表示の反映（`apply_bar_visibility`、#1505） |
+| `window_state/ui_components.rs` | Held inside `UIComponents` as `Option<StatusBar>` (the concrete type) |
+| `components/specs.rs` | Implements `StatusBarOperation` |
+| `windows/main_window_initializer.rs` | Creation and initial part setup |
+| `windows/main_window_layout.rs` | Placement of height and width, and the rebuild into 2 parts |
+| `window_state/status_ui_controller.rs` | Updating the text of Part 0 and the state of Part 1 |
+| `window_state/disk_space.rs` | The acquisition state of the free disk space in Part 0 (background query and holding the displayed value, #1192) |
+| `components/cloud_status_icons.rs` | Drawing of the Part 1 icons and the tooltip |
+| `windows/main_window.rs` | Dispatches `WM_DRAWITEM` to `CloudStatusIcons::draw` |
+| `window_state/layout_controller.rs` | Applying dark mode and applying the font |
+| `keyboard/search.rs` | Calls `update_status_info` every time the query changes (Part 0 is written only in `update_status_info`. The string of the search display is `SearchController::search_status_text`. It cannot be seen while hidden, #1505) |
+| `window_state/search_controller.rs` | `search_status_text`, the string of Part 0 during a search (#2315) |
+| `window_state/layout_controller.rs` | Reflecting show / hide (`apply_bar_visibility`, #1505) |
 
 ---
 
-## 9. リソース管理
+## 9. Resource management
 
-- `handle` は親ウィンドウの破棄に伴い自動破棄されます。
-- Part 1 を描く `CloudStatusIcons` は別コンポーネントで、`HICON`（5 個）とツールチップウィンドウを自身の `Drop` で解放します。
+- `handle` is destroyed automatically along with the destruction of the parent window.
+- `CloudStatusIcons`, which draws Part 1, is a separate component and releases its `HICON`s (5 of them) and the tooltip window in its own `Drop`.
