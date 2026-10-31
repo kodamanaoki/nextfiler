@@ -1,288 +1,318 @@
-# インクリメンタルサーチ仕様
+# Incremental Search Specification
 
 ---
 
-## 概要
+## Overview
 
-現在表示中のリスト内で、入力した文字で始まる項目（部分一致モードでは入力した文字を含む項目）を検索し、カーソルをジャンプさせる機能。検索中は一致箇所をハイライト表示する（#1469）。
-
----
-
-## 操作
-
-以下の「正方向の修飾」「逆方向の修飾」は既定でそれぞれ `Shift` / `Ctrl+Shift`（正方向は #2585 で `Ctrl` から移した）。
-`config.toml` の `[incremental_search]` で変えられる（下記「[起動修飾キーの設定](#起動修飾キーの設定1380)」）。
-
-- **開始**: 正方向の修飾 + `[A-Z]`（既定 `Shift+[A-Z]`。リスト / ツリーにフォーカスがある状態）
-- **クエリ拡張**: 検索中に `[A-Z]` キー（修飾なし。`Shift` だけの組み合わせは、正方向の修飾が `Shift` の既定では起動キーそのものなので追加にならない）を続けて入力
-- **クエリ削除**: 検索中に `Backspace` キーを押すとクエリの末尾1文字を削除して再検索
-- **次項目サーチ**: 検索中にクエリの末尾と同じ文字を正方向の修飾で再入力
-- **前項目サーチ**: 検索中にクエリの末尾と同じ文字を逆方向の修飾（既定 `Ctrl+Shift`）で再入力
-- **逆方向新規検索**: 未検索中、または別文字を逆方向の修飾で入力（現在カーソルより前から逆方向に検索）
-- **検索中だけの操作**（#2293。下記「[検索中の操作](#検索中の操作2293)」）: `↓` / `↑` で次 / 前の該当へ、
-  `Ctrl+Space` で該当する項目をすべてマーク、`Tab` で一致方式（前方一致 / 部分一致）の切り替え、
-  `Shift+Space` でマークサーチ（マークした項目だけを対象にする）の切り替え。どれも検索を続ける
-- **終了**: `A-Z` / `Backspace` と上記の検索中の操作以外のキー入力、クエリ1文字時の `Backspace`、またはタイムアウト。
-  `Ctrl` を含む英字のうち起動キーでないもの（例: 既定設定の `Ctrl+Alt+K`）も終了させる。
-  検索中に起動キー（`Shift`+英字）を押したときは従来どおり、同じ文字なら次の候補へ進み、違う文字ならその 1 文字で検索をやり直す。
-  続きの入力には修飾なしの英字を使う。
-  `Alt` 併用（`Ctrl` なし）の英字は `WM_SYSKEYDOWN` で届き、起動キーか `Alt` 束縛のあるキーで
-  なければ横取りしないので、検索は終わらずメニューのニーモニックへ流れる（#1380 以前からの挙動）
+A feature that searches the currently displayed list for items that start with the typed characters (in substring match mode, items that contain the typed characters) and jumps the cursor to them. While searching, the matched part is highlighted (#1469).
 
 ---
 
-## 動作詳細
+## Operations
 
-### 検索対象
+The "forward modifier" and "backward modifier" below are by default `Shift` / `Ctrl+Shift` respectively (the forward one was moved from `Ctrl` in #2585).
+They can be changed in `[incremental_search]` of `config.toml` (below, "[Setting the start modifier keys](#起動修飾キーの設定1380)").
 
-- **対象**: ファイル名（`name` フィールド）のみ
-- **マッチング方式**: 既定は前方一致（`starts_with`）。`[incremental_search] match_mode = "substring"`
-  で部分一致（名前のどこかに含む）へ切り替えられる（下記「[一致方式の設定](#一致方式の設定1469)」）。
-  migemo 辞書を設定している場合は、ローマ字から導いた候補（漢字・ひらがな・カタカナ）の一致も
-  加わり、候補にも同じ方式（前方一致／部分一致）が効く（下記「migemo」）
-- **大文字小文字**: 区別しない（クエリとファイル名をともに NFC 正規化したうえで小文字化して比較する。`migemo::normalize_for_match`。分解済みの濁点などは合成されて照合される）
-- **正規表現には対応しない。** 正規表現（`m/…/`）は即時フィルター（`/`）と検索（`S`）の名前部で
-  使える（#1444）が、インクリメンタルサーチは `IncrementalMatcher` の前方一致／部分一致＋migemo のまま
-  変わらない。
+- **Start**: forward modifier + `[A-Z]` (default `Shift+[A-Z]`. With focus on the list / tree)
+- **Extend the query**: keep typing `[A-Z]` keys (no modifier) during a search (a `Shift`-only combination does not add, because with the default where the forward modifier is `Shift` it is the start key itself)
+- **Delete from the query**: pressing the `Backspace` key during a search deletes the last 1 character of the query and searches again
+- **Next-item search**: during a search, type again the same character as the end of the query with the forward modifier
+- **Previous-item search**: during a search, type again the same character as the end of the query with the backward modifier (default `Ctrl+Shift`)
+- **New backward search**: when not searching, or when typing a different character with the backward modifier (searches backward from before the current cursor)
+- **Operations only while searching** (#2293. Below, "[Operations while searching](#検索中の操作2293)"): `↓` / `↑` go to the next / previous match,
+  `Ctrl+Space` marks all matching items, `Tab` switches the match mode (prefix match / substring match),
+  and `Shift+Space` switches mark search (target only the marked items). All of them keep the search going
+- **End**: key input other than `A-Z` / `Backspace` and the operations while searching above, `Backspace` when the query is 1 character, or the timeout.
+  A letter with `Ctrl` that is not a start key (for example `Ctrl+Alt+K` in the default settings) also ends it.
+  When a start key (`Shift` + letter) is pressed during a search, as before, the same character advances to the next candidate and a different character restarts the search with that 1 character.
+  Use letters without a modifier for continued input.
+  A letter with `Alt` (without `Ctrl`) arrives as `WM_SYSKEYDOWN`, and since it is not intercepted unless it is a start key or a key with an `Alt` binding,
+  the search does not end and it flows to the menu mnemonics (the behavior since before #1380)
 
-該当判定は `IncrementalMatcher`（`src/application/incremental_matcher.rs`）**1 か所**が持ち、
-順方向の走査・逆方向の走査・検索開始時の「現在の項目が既に該当するか」の 3 つの入口はすべて
-そこを通る。判定を各入口へ直接書くと、入口を増やすたびに同じ取りこぼしが再発する。
-一致方式の切り替え（#1469）もこの型の中だけで行い、3 つの入口は変わらない。
+---
 
-### 検索開始
+## Behavior details
 
-正方向の修飾 + `[A-Z]` を入力すると検索モードに入り、入力文字で始まる項目にカーソルが移動する。現在フォーカスのある項目がすでにその文字で始まる場合は、その次にマッチする項目にカーソルが移動する。
+### Search target
 
-### クエリ拡張
+- **Target**: the file name (the `name` field) only
+- **Matching method**: the default is prefix match (`starts_with`). `[incremental_search] match_mode = "substring"`
+  switches to substring match (contained anywhere in the name) (below, "[Setting the match mode](#一致方式の設定1469)").
+  When a migemo dictionary is configured, matches of candidates derived from romaji (kanji, hiragana,
+  katakana) are added, and the same method (prefix / substring) applies to the candidates too (below,
+  "migemo")
+- **Case**: not distinguished (the query and the file name are both NFC-normalized and then lowercased before comparing. `migemo::normalize_for_match`. Decomposed voiced-sound marks and the like are composed and then matched)
+- **Regular expressions are not supported.** Regular expressions (`m/…/`) can be used in the name part of
+  the instant filter (`/`) and search (`S`) (#1444), but incremental search stays with the prefix /
+  substring match of `IncrementalMatcher` plus migemo.
 
-検索中に `[A-Z]` キーを続けて入力すると、クエリが拡張されて検索が更新される。
+The matching decision is held in **one place**, `IncrementalMatcher` (`src/application/incremental_matcher.rs`),
+and the 3 entry points — the forward scan, the backward scan, and the search-start check "does the current item
+already match?" — all go through it. If the decision were written directly into each entry point, the same
+omission would recur every time an entry point is added.
+The switching of the match mode (#1469) is also done only inside this type, and the 3 entry points do not change.
 
-拡張後のクエリにマッチする項目が存在しない場合、クエリは入力した1文字にリセットされ、その1文字による検索が行われる。例えばクエリが "AB" の状態で "C" を入力し "ABC" にマッチがなければ、クエリは "C" に置き換わる。
+### Starting a search
 
-### 次項目サーチ
+Typing the forward modifier + `[A-Z]` enters search mode, and the cursor moves to an item that starts with the typed character. If the item that currently has focus already starts with that character, the cursor moves to the next matching item after it.
 
-以下の2条件をすべて満たすとき、現在カーソルのある項目の次にマッチする項目にカーソルが移動する：
+### Extending the query
 
-1. 既に検索モード中である
-2. 入力文字がクエリの末尾の文字と同じである（クエリの文字数は問わない）
+Continuing to type `[A-Z]` keys during a search extends the query and updates the search.
 
-リスト末尾を超えると先頭に折り返す（ラップアラウンド）。
+If no item matches the extended query, the query is reset to the 1 character that was typed, and a search with that 1 character is made. For example, when "C" is typed while the query is "AB" and nothing matches "ABC", the query is replaced with "C".
 
-### 前項目サーチ
+### Next-item search
 
-以下の2条件をすべて満たすとき、現在カーソルのある項目の前にマッチする項目にカーソルが移動する：
+When all of the following 2 conditions are met, the cursor moves to the item that matches after the item where the cursor currently is:
 
-1. 既に検索モード中である
-2. 逆方向の修飾を押しながら入力した文字がクエリの末尾の文字と同じである
+1. Search mode is already active
+2. The typed character is the same as the last character of the query (regardless of the length of the query)
 
-リスト先頭を超えると末尾に折り返す（ラップアラウンド）。
+Beyond the end of the list it wraps around to the beginning (wraparound).
 
-### 逆方向新規検索
+### Previous-item search
 
-未検索中に逆方向の修飾 + `[A-Z]` を入力、または検索中にクエリ末尾と異なる文字を逆方向の修飾で入力すると、新しいクエリで逆方向検索を開始する。現在カーソルのある項目の1つ前から逆順に検索し、見つからなければリスト末尾へラップアラウンドして継続する。
+When all of the following 2 conditions are met, the cursor moves to the item that matches before the item where the cursor currently is:
 
-### タイムアウト
+1. Search mode is already active
+2. The character typed while holding the backward modifier is the same as the last character of the query
 
-最後のキー入力から **3秒** 経過すると、検索クエリが自動的にリセットされて検索モードが終了する。
+Beyond the beginning of the list it wraps around to the end (wraparound).
 
-### クエリ削除
+### New backward search
 
-検索中に `Backspace` を押すと、クエリの末尾1文字が削除されて短縮されたクエリで再検索する。クエリが1文字の状態で `Backspace` を押すと検索モードが終了する。
+Typing the backward modifier + `[A-Z]` when not searching, or typing a character different from the end of the query with the backward modifier during a search, starts a backward search with the new query. It searches in reverse order from the item just before the one where the cursor currently is, and if nothing is found it wraps around to the end of the list and continues.
 
-### 検索モードの終了
+### Timeout
 
-`A-Z`・`Backspace`・[検索中の操作](#検索中の操作2293)（`↑` `↓` `Tab` `Ctrl+Space` `Shift+Space`）以外のキー（`Enter`、`Space`、`Escape`、`Delete`、ファイル操作コマンドキー等）を押すと検索モードが終了する。`←` `→` `PageUp` `PageDown` と修飾付きの `↑` `↓`（`Shift+↓` の範囲選択など）は一覧の既定動作へそのまま渡り、検索はタイムアウトまで続く。クエリが1文字の状態での `Backspace` も終了トリガーとなる。ファイル操作コマンドキーは検索モードを終了させてからコマンドを実行する。`Escape` だけは検索モードの終了で打鍵を消費し、終了確認ダイアログは出さない（#2276。検索していないときの `Escape` は従来どおり終了確認）。保持フィルター（#1347）が掛かっていても、この `Escape` が閉じるのは検索だけで、保持の解除は次の `Escape` になる。例外として内部 D&D・矩形選択の進行中は、同じ `Escape` がドラッグも中止する。
+When **3 seconds** have passed since the last key input, the search query is reset automatically and search mode ends.
 
-マウスで別のタブ・別のペイン（ホームビューを含む）へ切り替えたときも、検索を始めたビューからアクティブビューが変わった時点で検索モードが終了する（#2296。キーボードでの切り替えは打鍵で既に終わっているのと揃える）。判定はビュー（タブ）の同一性で行うので、同じビューの再列挙の完了では終わらない。合流点は `PanelHost::url_changed`（一覧側の切り替えはすべてここを通る）とホームビューの `HVN_GOT_FOCUS` の 2 か所。
+### Deleting from the query
 
-### ステータスバー表示
+Pressing `Backspace` during a search deletes the last 1 character of the query and searches again with the shortened query. Pressing `Backspace` when the query is 1 character ends search mode.
 
-検索中はステータスバー Part 0 に現在のクエリが表示される。文言はメッセージ ID `status-search`
-（ja: `検索: {$query}` / en: `Search: {$query}`）。一致方式が部分一致、またはマークだけを対象に
-しているときは、その旨のタグを足した `status-search-tagged`（ja: `検索 [{$tags}]: {$query}` /
-en: `Search [{$tags}]: {$query}`）になる。タグは `status-search-tag-substring`（ja: 部分一致 /
-en: substring）と `status-search-tag-marked`（ja: マークのみ / en: marked only）で、両方のときは
-`status-search-tag-separator`（ja: `・` / en: `, `）でつなぐ（`SearchController::search_status_text`）。検索モード終了時は通常の表示（アイテム数等）に戻る。
+### Ending search mode
 
-- **検索中はずっとクエリを出す**（#2315）。一致項目へカーソルが動いたときの選択変更通知、ディスク容量の問い合わせ完了、バックグラウンドジョブの完了、言語変更など、打鍵と無関係な経路から状態バーが書き直されてもクエリ表示のまま。検索中に `Shift+↓` などで選択を動かしても、選択件数ではなくクエリを出す（件数表示は検索の終了で戻る）。処理中の件数表示（`status-processing`）より優先する。
-- 実装: 状態バー Part 0 の合成（`StatusUiController::status_part0_text`）が、検索中なら `SearchController::search_status_text` を返す。サーチ側は直接書かず `update_status_info` を呼び、`end_search` も自分で `update_status_info` を呼んで件数表示へ戻す（詳細は [status_bar.md](../ui/status_bar.md)「インクリメンタルサーチ中の表示」）。
+Pressing a key other than `A-Z`, `Backspace` and the [operations while searching](#検索中の操作2293) (`↑` `↓` `Tab` `Ctrl+Space` `Shift+Space`) (`Enter`, `Space`, `Escape`, `Delete`, file operation command keys and the like) ends search mode. `←` `→` `PageUp` `PageDown` and `↑` `↓` with a modifier (such as range selection with `Shift+↓`) are passed as they are to the default behavior of the list, and the search continues until the timeout. `Backspace` when the query is 1 character is also an end trigger. A file operation command key ends search mode and then runs the command. Only `Escape` consumes the keystroke by ending search mode and does not show the exit confirmation dialog (#2276. `Escape` when not searching is the exit confirmation as before). Even when a held filter (#1347) is applied, what this `Escape` closes is only the search, and releasing the hold is for the next `Escape`. As an exception, while an internal drag & drop or a rectangle selection is in progress, the same `Escape` also aborts the drag.
 
-### 一致箇所のハイライト（#1469）
+Also when switching to another tab or another pane (including the Home view) with the mouse, search mode ends at the moment the active view changes from the view where the search started (#2296. This aligns it with the keyboard, where the keystroke has already ended it). The decision is made on the identity of the view (tab), so it does not end when the re-enumeration of the same view completes. The merge points are 2 places: `PanelHost::url_changed` (all switching on the list side goes through here) and `HVN_GOT_FOCUS` of the Home view.
 
-検索中は、**アクティブペインのアクティブタブの一覧**で画面に見えている行のうち、クエリに
-該当する行すべてについて、名前の一致箇所の背面をマーカー色で塗る。カーソル行だけでなく
-次に飛ぶ先の候補も見える。詳細表示・一覧・グリッド（大アイコン／サムネイル）のいずれでも出る。
+### Status bar display
 
-- **範囲**: 前方一致なら名前の先頭からクエリの長さぶん、部分一致なら最も左の一致箇所。
-  migemo の候補で当たった場合は候補の単語ぶん（例: `kessan` → 「決算」の 2 文字）。同じ位置で
-  ASCII と候補の両方が当たるときは長い方、別の位置で当たるときは左の方を採る。
-- **色**: 文字色は変えず、背面を不透明なマーカー色（ライトは淡黄、ダークは暗い琥珀。
-  トークン `search_match_fill`）で塗る。ハイコントラストでは塗らず、一致箇所の下に文字色で
-  2px の下線を引く（#905 の「色でなく形で区別」）。
-- **表示名との対応**: 照合は正規化（NFC＋小文字化）した名前で行うので、一致範囲は元の名前の
-  位置へ写し戻してから描く（分解済みの濁点などで位置がずれない）。Bidi 制御文字を `<U+XXXX>`
-  として開いた表示名、拡張子を残した中間省略（`語幹…拡張子`）の表示名にも写す。省略で消えた
-  部分だけに当たった場合は塗らず、省略記号を跨ぐ一致は見えている先頭部分までを塗る。
-- **消えるとき**: 検索モードが終わると（キー入力・`Esc`・タイムアウト・移動・マウスでの
-  タブ／ペイン切り替えなどすべての終了経路）ハイライトも消える。
-- 照合器は検索状態からビューへ共有（`Arc`）で渡し、クエリや辞書・方式が変わって照合器が
-  組み直されたときだけ再描画する。配るのは `SearchController::sync_highlight` 1 か所で、
-  呼ぶのは走査 2 本（`perform_search_and_jump` / `_backward`）・`end_search`・辞書読み込み完了で
-  走査し直さない分岐の 4 か所に、設定の再適用で一致方式が変わったときと、検索中の `Tab` /
-  `Shift+Space` による切り替え（#2293）を加えた 6 か所。マークサーチ中かどうかも照合器と一緒に
-  配り、ビューは未マークの行を塗らない。
+While searching, the current query is shown in status bar Part 0. The wording is the message ID `status-search`
+(ja: `検索: {$query}` / en: `Search: {$query}`). When the match mode is substring match, or only the marked
+items are targeted, it becomes `status-search-tagged` (ja: `検索 [{$tags}]: {$query}` /
+en: `Search [{$tags}]: {$query}`), which adds a tag saying so. The tags are `status-search-tag-substring` (ja: 部分一致 /
+en: substring) and `status-search-tag-marked` (ja: マークのみ / en: marked only), and when both apply they are
+joined with `status-search-tag-separator` (ja: `・` / en: `, `) (`SearchController::search_status_text`). When search mode ends, it returns to the normal display (item count and so on).
 
-### スクロール位置の一致マーカー（#2294）
+- **The query is shown for the whole search** (#2315). Even when the status bar is rewritten from a route unrelated to keystrokes — the selection-change notification when the cursor moves to a matching item, the completion of a disk-space query, the completion of a background job, a language change — it stays on the query display. Even when the selection is moved during a search with `Shift+↓` and the like, the query is shown instead of the selection count (the count display returns when the search ends). It takes precedence over the count display while processing (`status-processing`).
+- Implementation: the composition of status bar Part 0 (`StatusUiController::status_part0_text`) returns `SearchController::search_status_text` while searching. The search side does not write directly but calls `update_status_info`, and `end_search` also calls `update_status_info` itself to return to the count display (for the details, see [status_bar.md](../ui/status_bar.md), "Display during incremental search").
 
-検索中は、一覧の右端（縦スクロールバーのすぐ左）の幅 4 DIP の帯に、**一覧全体**での一致行の
-位置を目印として描く。画面外にある一致がどのあたりにどれだけあるかが分かる。
+### Highlighting the matched part (#1469)
 
-- **位置**: 各一致行の内容上の位置を、全体の高さに対する比率でスクロールバーの溝（上下の矢印を
-  除いた範囲）へ写す。つまみのおおよその位置と対応する（つまみは自身の長さぶん短い範囲を動くので、
-  厳密には一致しない）。重なる目印は 1 つにまとめ、
-  1 行が 2 DIP 未満に潰れる件数でも 2 DIP の高さで描く。詳細表示・グループ表示・グリッドのいずれでも
-  同じ規則（行／セルの内容上の位置）。
-- **出る条件**: ハイライトと同じく**アクティブペインのアクティブタブ**だけ。クエリが空（全件一致）の
-  とき・全件が画面に収まっていてスクロールできないときは描かない。マークサーチ中はマーク済みの
-  一致行だけ（該当規則は `IncrementalMatcher::is_hit` 1 か所で、走査と共通）。
-- **色**: トークン `search_marker_fill`（ライトは濃い琥珀、ダークは明るい琥珀）。細い目印なので
-  一致範囲の背面色 `search_match_fill` より濃い。ハイコントラストでは帯の地を背景色（`COLOR_WINDOW`）で
-  塗り、その上に文字色（`COLOR_WINDOWTEXT`）で目印を描く。目印の高さにある無関係な行が選択面
-  （`COLOR_HIGHLIGHT`）でも、目印が面に溶けないようにするため。
-- **描き先を標準スクロールバーにしない理由**: 一覧のスクロールバーは標準の非クライアント
-  スクロールバーで、`SetScrollInfo` の再描画・つまみのドラッグ・hover は `WM_NCPAINT` を経ずに
-  システムが描き直すため、上描きした目印がそのたびに消える。帯のぶん一覧の幅を縮めることも
-  しない（検索中にグリッドの列数が変わって並びが入れ替わるのを避ける）。帯は行の右端 4 DIP に重なる。
-- **費用**: 一致した行の index をビューにキャッシュし、照合器（クエリ・方式・辞書が変わると
-  組み直される）・マークサーチのオン/オフ・並びの版数（`SelectionManager::structure_epoch`）・
-  マークサーチ中に限りチェック集合の版数（`check_epoch`）のどれかが変わったときだけ全件を照合し
-  直す。照合し直しは `WM_PAINT` の描画前に 1 か所で行い、一致集合が変わったら帯を描き直す——
-  並びやチェックを変える側はマーカーの存在を知らなくてよい。スクロールで画素をずらすコマ
-  （`ScrollWindowEx`）では、目印の本来の位置とずれた残像の位置だけを描き直させる（帯全体を
-  無効化すると全可視行が再描画に掛かり、スクロール時の部分再描画が効かなくなる）。
+While searching, for all the rows that match the query among the rows visible on screen in the **list of the
+active tab of the active pane**, the background of the matched part of the name is painted with a marker
+color. Not only the cursor row but also the candidates to jump to next are visible. It appears in any of
+the details view, the list, and the grid (large icons / thumbnails).
 
-### ヒットなしの場合
+- **Range**: for prefix match, the length of the query from the beginning of the name; for substring match,
+  the leftmost match. When matched by a migemo candidate, the length of the candidate word (for example:
+  `kessan` → the 2 characters of 「決算」). When both ASCII and a candidate match at the same position the
+  longer one is taken, and when they match at different positions the left one is taken.
+- **Color**: the text color is not changed, and the background is painted with an opaque marker color (a
+  pale yellow in light, a dark amber in dark. The token `search_match_fill`). In high contrast it is not
+  painted, and a 2px underline in the text color is drawn under the matched part (#905's "distinguish by
+  shape, not by color").
+- **Correspondence with the displayed name**: the matching is done on the normalized (NFC + lowercased)
+  name, so the match range is mapped back to the position in the original name before drawing (the
+  position does not shift with decomposed voiced-sound marks and the like). It is mapped also onto display
+  names where Bidi control characters are opened as `<U+XXXX>` and onto display names with middle
+  truncation that keeps the extension (`stem…extension`). When only the part that disappeared by the
+  truncation matched, it is not painted, and a match that straddles the ellipsis is painted up to the
+  visible leading part.
+- **When it disappears**: when search mode ends (every end route: key input, `Esc`, timeout, navigation,
+  switching the tab / pane with the mouse, and so on) the highlight disappears too.
+- The matcher is handed from the search state to the view by sharing (`Arc`), and a redraw is done only when
+  the matcher is rebuilt because the query, the dictionary or the mode changed. The place that distributes it
+  is the one place `SearchController::sync_highlight`, and it is called from 6 places: the 4 places of the
+  2 scans (`perform_search_and_jump` / `_backward`), `end_search`, and the branch at the completion of
+  loading the dictionary that does not rescan, plus the case where the match mode changed on re-applying
+  the settings, and the switching by `Tab` / `Shift+Space` during a search (#2293). Whether mark search is
+  active is also distributed together with the matcher, and the view does not paint unmarked rows.
 
-マッチする項目が存在しない場合、カーソルは移動しない。
+### Match markers at the scroll position (#2294)
 
-### 検索中の操作（#2293）
+While searching, in a band 4 DIP wide at the right edge of the list (just left of the vertical scroll
+bar), the positions of the matching rows in the **whole list** are drawn as marks. You can see roughly where
+and how many matches are off screen.
 
-検索中（リストかツリーにフォーカスがあるとき）だけ効く操作。どれも検索モードを保ったまま、
-リセットタイマー（3 秒）を張り直す。束縛表（`[keybindings]`）には載らず、検索していないときの
-各キーの働き（`Tab` = ペイン切り替え、`Space` 系 = マークのトグル、`↑` `↓` = カーソル移動）は
-変わらない。起動修飾 + 英字の予約帯（#1379 / #1380）と重ならないよう、英字は使わない。
+- **Position**: the position of each matching row in the content is mapped, by its ratio to the whole
+  height, onto the scroll bar's groove (the range excluding the up and down arrows). It corresponds to the
+  approximate position of the thumb (the thumb moves in a range shorter by its own length, so it does not
+  match exactly). Overlapping marks are merged into one, and even when the count squeezes one row below
+  2 DIP, a mark is drawn with a height of 2 DIP. The same rule (the position of the row / cell in the
+  content) applies to the details view, the group view and the grid.
+- **When it appears**: like the highlight, only for the **active tab of the active pane**. It is not drawn
+  when the query is empty (everything matches) or when everything fits on the screen and cannot scroll.
+  During mark search, only the matching rows that are marked (the matching rule is the one place
+  `IncrementalMatcher::is_hit`, shared with the scan).
+- **Color**: the token `search_marker_fill` (a deep amber in light, a bright amber in dark). Because the
+  mark is thin, it is darker than `search_match_fill`, the background color of the matched range. In high
+  contrast, the background of the band is painted with the background color (`COLOR_WINDOW`) and the marks
+  are drawn on it with the text color (`COLOR_WINDOWTEXT`). This is so that the mark does not melt into the
+  selection surface (`COLOR_HIGHLIGHT`) even when an unrelated row at the mark's height is selected.
+- **Why it is not drawn onto the standard scroll bar**: the scroll bar of the list is the standard
+  non-client scroll bar, and the redraw by `SetScrollInfo`, dragging the thumb and hover are redrawn by the
+  system without going through `WM_NCPAINT`, so a mark painted over it would disappear each time. The width
+  of the list is also not shrunk by the band (to avoid the number of grid columns changing during a search
+  and the layout being reshuffled). The band overlaps the right 4 DIP of the rows.
+- **Cost**: the indexes of the matching rows are cached in the view, and all items are matched again only
+  when any of these change: the matcher (rebuilt when the query, the mode or the dictionary changes), mark
+  search on/off, the version of the order (`SelectionManager::structure_epoch`), and, only during mark
+  search, the version of the check set (`check_epoch`). The re-matching is done in one place before drawing
+  in `WM_PAINT`, and the band is redrawn when the set of matches changes — the side that changes the order
+  or the checks does not need to know the marker exists. For a frame where pixels are shifted by scrolling
+  (`ScrollWindowEx`), only the marks' proper positions and the positions of the shifted afterimages are
+  made to redraw (invalidating the whole band would put every visible row into the redraw and defeat the
+  partial redraw during scrolling).
 
-| キー | 動作 |
+### No hit
+
+When no matching item exists, the cursor does not move.
+
+### Operations while searching (#2293)
+
+Operations that work only while searching (when the list or tree has focus). All of them keep search mode
+and re-arm the reset timer (3 seconds). They are not on the binding table (`[keybindings]`), and the
+function of each key when not searching (`Tab` = switch panes, `Space` family = toggle the mark, `↑` `↓` =
+move the cursor) does not change. Letters are not used so as not to overlap the reserved band of start
+modifier + letter (#1379 / #1380).
+
+| Key | Behavior |
 |---|---|
-| `↓` / `↑` | 次 / 前の該当へ移る（次項目サーチ・前項目サーチと同じ。端では反対側へ回る）。修飾付きは対象外 |
-| `Ctrl+Space` | 今の条件で該当する項目をすべてマークする。既存のマークは保つ（加算）。`..` と即時フィルターで隠れた項目は対象外。該当が無ければトースト |
-| `Tab` | 一致方式を切り替える（前方一致 ⇔ 部分一致） |
-| `Shift+Space` | マークサーチの切り替え。オンの間はマークした項目だけを該当とする。マークが 1 つも無いとオンにできずトーストで断る |
+| `↓` / `↑` | Go to the next / previous match (the same as next-item search and previous-item search. At the ends it goes around to the opposite side). With a modifier it is out of scope |
+| `Ctrl+Space` | Marks all the items that match under the current condition. Existing marks are kept (additive). `..` and items hidden by the instant filter are excluded. A toast if nothing matches |
+| `Tab` | Switches the match mode (prefix match ⇔ substring match) |
+| `Shift+Space` | Switches mark search. While on, only the marked items count as matches. When there is not a single mark it cannot be turned on and is refused with a toast |
 
-- **切り替えはその検索の間だけ。** 検索モードが終わる（どの終了経路でも）と、一致方式は
-  `[incremental_search] match_mode` の値へ、マークサーチはオフへ戻る。
-- **切り替えた直後**: カーソル行が新しい条件でも該当すれば動かない。該当しなければカーソルの次から
-  順方向に探して移る。どれも該当しなければ動かさず、クエリも保つ（1 文字へのリセットはしない）。
-- **状態バー**: 既定（前方一致・全項目）以外のときは `検索 [部分一致・マークのみ]: kes` のように
-  今のモードを添える。
-- **マークサーチの該当判定**: 名前の一致（`IncrementalMatcher`）に「マーク済み」を重ねる。走査
-  2 本・検索開始時の現在項目チェック・`Ctrl+Space` の 4 つの入口はすべて
-  `SearchController::is_hit` を通る。一致箇所のハイライトもマークサーチ中は未マークの行に付かない。
+- **The switching lasts only for that search.** When search mode ends (by any end route), the match mode
+  returns to the value of `[incremental_search] match_mode` and mark search returns to off.
+- **Right after switching**: if the cursor row also matches under the new condition, it does not move. If
+  it does not match, it searches forward from after the cursor and moves. If nothing matches, it does not
+  move and keeps the query too (it does not reset to 1 character).
+- **Status bar**: when it is other than the default (prefix match, all items), the current mode is
+  appended, as in `Search [substring, marked only]: kes`.
+- **The matching decision of mark search**: "marked" is layered over the name match (`IncrementalMatcher`).
+  The 4 entry points — the 2 scans, the current-item check at search start, and `Ctrl+Space` — all go
+  through `SearchController::is_hit`. The highlight of the matched part also does not attach to unmarked
+  rows during mark search.
 
 ---
 
-## 起動修飾キーの設定（#1380）
+## Setting the start modifier keys (#1380)
 
 ```toml
 [incremental_search]
-forward  = "Shift"       # 正方向（既定）
-backward = "Ctrl+Shift"  # 逆方向（既定）
+forward  = "Shift"       # forward (default)
+backward = "Ctrl+Shift"  # backward (default)
 ```
 
-- **値**: `Ctrl` / `Alt` / `Shift` の空でない組み合わせ 7 通り（`[keybindings]` と同じ修飾子の
-  書き方。大文字小文字・順番は自由）か、割り当てなしの `"none"` / `""`。未設定は既定。
-  解釈できない値は既定へ戻して警告ログを出す。起動時と設定ダイアログの OK で読み直す（#1409。ファイルは監視しないので、手で書き換えた
-  ときは設定ダイアログの OK か再起動で反映）。
-- **正方向と逆方向は独立に決める。** 同じ組み合わせを書いた場合は逆方向を無効にして警告ログを出す。
-- **判定は修飾の完全一致。** `Shift` と `Ctrl+Shift`、`Ctrl` と `Ctrl+Shift`、`Ctrl` と `Ctrl+Alt` は別の組み合わせ。
-- **予約**: 選ばれている組み合わせ + `A`〜`Z` の 26 個ずつを丸ごと予約する（#1379 の原則。
-  一部だけ明け渡すことはしない）。割り当てなしにした方向の 26 個は予約から外れ、
-  `[keybindings]` で割り当てられる。空いた英字帯へ既定のコマンドを配り直すことはしない。
-  `Ctrl+Alt` + 英字（AltGr）は設定に依らず常に予約。起動修飾に `Ctrl+Alt` を選ぶこともできるが、
-  国際配列（独配列など）では AltGr で打つ記号がその間サーチの起動になる。
-- **既定の束縛との衝突**: 予約帯に入った既定の束縛は外す。例えば `forward = "Ctrl"` にすると、
-  既定の `Ctrl+K` / `Ctrl+M` / `Ctrl+D` / `Ctrl+B` / `Ctrl+O` / `Ctrl+U` はキーを失う
-  （メニュー・コマンドパレットからは実行できる）。
-  ショートカット一覧（F1）とツールバーの表記も追随する。
-- **旧い起動修飾の利用者への移行**（#2585）: `forward` を書いていない利用者は新しい既定の `Shift` へ移る。
-  `forward = "Ctrl"` と明示した利用者は `Ctrl`+英字の予約が残るので、退避先の `Ctrl+K/M/D/B/O/U` が使えない。
-  代わりに退避前の `Shift+C` / `Shift+M` / `Shift+D` / `Shift+L` / `Shift+O` / `Shift+X` を
-  実効表へ戻す（`binding::LEGACY_SHIFT_FALLBACKS`。戻し先が予約に当たる設定では戻さない）。
-  `Shift+Q`（クラウド管理）の直書きは撤去したので戻らない（ネットワークメニューとコマンドパレットから実行し、
-  `[keybindings]` で `cloud-manage` として割り当て直せる）。
-  `forward` を書かず `backward` だけを新しい既定の正方向と同じ `"Shift"` にしていた旧 config は、書いた当時の
-  正方向が旧既定の `Ctrl` だったので、`forward` に `Ctrl` を当てる（新しい既定を当てると正方向と逆方向が
-  衝突して逆方向が黙って消え、`Shift`+英字の意味も逆から順へ反転するため）。この場合も `Shift` 段の既定は戻らない
-  （逆方向の予約に当たる）。
-- **`Alt` を含む組み合わせ**: `Alt` 併用キーは `WM_SYSKEYDOWN` で届くので、`KeyEventFilter` の
-  syskey 分岐が一覧 / ツリーにフォーカスがあるときだけ横取りする。その間はメニューバーの
-  ニーモニック（`Alt+F` など）が効かない（`Alt` 単独や `F10` でメニューは開ける）。既定設定では
-  `Alt` + 英字を横取りしない。
+- **Values**: the 7 non-empty combinations of `Ctrl` / `Alt` / `Shift` (written the same way as the
+  modifiers of `[keybindings]`; case and order are free), or `"none"` / `""` for no assignment. Unset
+  means the default. A value that cannot be interpreted is returned to the default with a warning log. It is
+  re-read at startup and at OK in the settings dialog (#1409. The file is not watched, so when rewritten
+  by hand it takes effect at OK in the settings dialog or on restart).
+- **Forward and backward are decided independently.** If the same combination is written, the backward one
+  is disabled and a warning log is written.
+- **The decision is an exact match of the modifiers.** `Shift` and `Ctrl+Shift`, `Ctrl` and `Ctrl+Shift`,
+  and `Ctrl` and `Ctrl+Alt` are different combinations.
+- **Reservation**: the chosen combination + `A` to `Z`, 26 keys each, is reserved as a whole (the principle
+  of #1379. Part of it is not given up). The 26 keys of a direction set to no assignment are released from
+  the reservation and can be assigned in `[keybindings]`. Default commands are not redistributed into the
+  freed letter band.
+  `Ctrl+Alt` + letter (AltGr) is always reserved regardless of the settings. `Ctrl+Alt` can also be chosen
+  as the start modifier, but on international layouts (such as the German one) the symbols typed with
+  AltGr become starts of the search in the meantime.
+- **Collision with default bindings**: default bindings that fall into the reserved band are removed. For
+  example, with `forward = "Ctrl"`, the default `Ctrl+K` / `Ctrl+M` / `Ctrl+D` / `Ctrl+B` / `Ctrl+O` /
+  `Ctrl+U` lose their keys (they can still be run from the menu and the command palette).
+  The keyboard shortcuts list (F1) and the toolbar notation follow.
+- **Migration for users of the old start modifier** (#2585): users who have not written `forward` move to
+  the new default `Shift`. Users who explicitly wrote `forward = "Ctrl"` keep the reservation of `Ctrl` +
+  letter, so the evacuation targets `Ctrl+K/M/D/B/O/U` cannot be used. Instead, the pre-evacuation
+  `Shift+C` / `Shift+M` / `Shift+D` / `Shift+L` / `Shift+O` / `Shift+X` are returned to the effective table
+  (`binding::LEGACY_SHIFT_FALLBACKS`. They are not returned in a setting where the return target hits the
+  reservation). The hard-coded `Shift+Q` (cloud management) was removed and does not come back (run it from
+  the Network menu and the command palette, and it can be reassigned in `[keybindings]` as `cloud-manage`).
+  For an old config that did not write `forward` and set only `backward` to `"Shift"`, the same as the new
+  default forward, the forward at the time of writing was the old default `Ctrl`, so `Ctrl` is applied to
+  `forward` (applying the new default would collide forward and backward and silently erase backward, and
+  would also flip the meaning of `Shift` + letter from backward to forward). In this case too the defaults of
+  the `Shift` tier do not come back (they hit the backward reservation).
+- **Combinations including `Alt`**: a key with `Alt` arrives as `WM_SYSKEYDOWN`, so the syskey branch of
+  `KeyEventFilter` intercepts it only when the list / tree has focus. In the meantime the menu bar
+  mnemonics (such as `Alt+F`) do not work (the menu can still be opened with `Alt` alone or `F10`). In the
+  default settings `Alt` + letter is not intercepted.
 
 ---
 
-## 一致方式の設定（#1469）
+## Setting the match mode (#1469)
 
 ```toml
 [incremental_search]
-match_mode = "substring"  # 部分一致（既定は "prefix" ＝前方一致）
+match_mode = "substring"  # substring match (the default is "prefix" = prefix match)
 ```
 
-- **値**: `"prefix"`（前方一致、既定）か `"substring"`（部分一致）。大文字小文字は問わない。
-  未設定は前方一致。解釈できない値は前方一致へ戻して警告ログを出す（その項目だけが既定へ
-  落ち、設定全体は巻き込まない）。
-- **反映**: 起動時と、設定ダイアログの OK（設定の再適用）で読み直す。設定ダイアログの
-  「検索 › インクリメンタルサーチ」にある「ファイル名の途中にも一致させる」チェックボックス
-  からも切り替えられる（#2295）。チェックを外すと `match_mode` キー自体を書かない（既定＝
-  前方一致に戻る）。検索中に `Tab` で一時的に切り替えられる（#2293、その検索の間だけ。
-  「[検索中の操作](#検索中の操作2293)」）。
-- **部分一致では**名前のどこかにクエリを含む項目へ当たる（`port` で `report.txt`）。
-  検索開始時の「現在の項目が既に該当するか」・次／前項目サーチ・拡張後に該当が無いときの
-  1 文字へのリセットは、どれも同じ判定で動く（規則は前方一致のときと同じ）。
-- migemo の候補にも同じ方式が効く。部分一致では `kessan` で「2026年決算.xlsx」にも当たる。
+- **Values**: `"prefix"` (prefix match, the default) or `"substring"` (substring match). Case does not
+  matter. Unset means prefix match. A value that cannot be interpreted is returned to prefix match with a
+  warning log (only that item falls to the default; the whole settings are not dragged along).
+- **Applying**: it is re-read at startup and at OK in the settings dialog (re-applying the settings). It
+  can also be switched from the "Match anywhere in the file name (substring match)" check box in "Search ›
+  Incremental search" of the settings dialog (#2295). Unchecking it does not write the `match_mode` key
+  itself (it returns to the default = prefix match). During a search it can be switched temporarily with
+  `Tab` (#2293, only for that search. "[Operations while searching](#検索中の操作2293)").
+- **With substring match**, it hits items that contain the query anywhere in the name (`port` hits
+  `report.txt`). The search-start check "does the current item already match?", next / previous-item
+  search, and the reset to 1 character when nothing matches after extending all work with the same
+  decision (the rules are the same as for prefix match).
+- The same method applies to migemo candidates too. With substring match, `kessan` also hits 「2026年決算.xlsx」.
 
 ---
 
-## migemo（ローマ字で日本語ファイル名を検索）
+## migemo (searching Japanese file names with romaji)
 
-migemo 辞書を設定すると、ローマ字入力のまま日本語ファイル名へジャンプできる（#864）。
-`kessan` と打てば「決算資料.xlsx」に当たる。**辞書は同梱していない**ため、既定では
-この節の動作は起きず、上記の ASCII 一致（前方一致／部分一致）だけで動く。
+When a migemo dictionary is configured, you can jump to Japanese file names while typing romaji (#864).
+Typing `kessan` hits 「決算資料.xlsx」. Because **the dictionary is not bundled**, by default the behavior of
+this section does not occur, and it works with only the ASCII match above (prefix / substring match).
 
-- 設定: `[migemo]` の `enabled` / `dict_path`（[設定仕様](configuration.md#110-migemomigemo)）
-- 辞書の入手: [migemo 辞書の入手](../../development/migemo_dictionary.md)
+- Settings: `enabled` / `dict_path` of `[migemo]` ([configuration specification](configuration.md#110-migemomigemo))
+- Getting the dictionary: [Getting the migemo dictionary](../../development/migemo_dictionary.md)
 
-### 当たり方
+### How it matches
 
-入力したローマ字を読み（ひらがな）へ直し、その読みで始まる辞書エントリの単語を候補にする。
-候補には辞書の単語（漢字など）に加えて、読みそのもの（ひらがな）とそのカタカナも入る。
-既定の前方一致モードでは、表示名がそのいずれかで**始まる**ときに該当とする。部分一致モード
-（`match_mode = "substring"`、#1469）では、表示名のどこかにそのいずれかを含めば該当とする——
-英字だけ途中にも当たり日本語名は先頭にしか当たらない、という食い違いを作らないため。
+The typed romaji is converted to a reading (hiragana), and the words of the dictionary entries that start
+with that reading become the candidates. The candidates include, besides the dictionary words (kanji and
+so on), the reading itself (hiragana) and its katakana. In the default prefix match mode, an item matches
+when the display name **starts with** any of them. In substring match mode (`match_mode = "substring"`, #1469),
+it matches when the display name contains any of them anywhere — so as not to create a mismatch in
+which only ASCII hits in the middle and Japanese names hit only at the beginning.
 
-- `kessan` → 読み `けっさん` → 候補「決算」「けっさん」「ケッサン」
-- 末尾が母音で終わっていない入力（`kes` の `s`）は未確定として扱い、そこに続きうるかな
-  （さ行）と**促音**を補って引く。促音を補わないと「決算(けっさん)」が `kessa` まで打つまで
-  出てこない
-- 末尾の `n` は「ん」で終わる読みと、な行へ続く途中の両方として引く（`sin` は「新」にも
-  「品」にも当たる）。`nn` と明示的に打った場合は「ん」で確定する
+- `kessan` → reading `けっさん` → candidates 「決算」「けっさん」「ケッサン」
+- An input whose end does not finish on a vowel (the `s` of `kes`) is treated as undetermined, and it is
+  looked up supplementing the kana that may follow (the sa row) and the **sokuon** (the small っ). Without
+  supplementing the sokuon, 「決算(けっさん)」 would not appear until `kessa` is typed
+- A trailing `n` is looked up both as a reading that ends with 「ん」 and as being on the way to continue
+  into the na row (`sin` hits both 「新」 and 「品」). When `nn` is typed explicitly, it is settled as 「ん」
 
-### ASCII 一致との関係
+### Relation to the ASCII match
 
-migemo の候補一致は ASCII 一致（前方一致／部分一致のうち設定した方）に**加わる**。辞書があってもこれまで当たっていた名前は
-当たり続ける。辞書が無い・無効・読み込み中・候補が多すぎる場合は ASCII 一致だけになる。
+The candidate match of migemo is **added to** the ASCII match (whichever of prefix / substring match is
+set). Names that matched until now keep matching even with a dictionary. When there is no dictionary, it
+is disabled, it is loading, or there are too many candidates, only the ASCII match applies.
 
-候補が多すぎる場合とは、子音 1 文字のように読みが行全体へ広がる入力を指す（実辞書で
-14,000 件を超える）。絞り込めていない候補で飛ぶと、利用者から見て無関係な項目へカーソルが
-動くため、そういう入力では migemo を使わない。実際には 2 文字目を打った時点で効き始める。
+Too many candidates means an input whose reading spreads over a whole row, such as a single consonant
+(over 14,000 entries in the real dictionary). Jumping with candidates that are not narrowed down moves the
+cursor to items that look unrelated to the user, so migemo is not used for such input. In practice it
+starts to work when the 2nd character is typed.
