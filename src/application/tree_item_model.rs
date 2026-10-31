@@ -1,17 +1,19 @@
-//! `TreeItemModel`, an `ItemModel` implementation that folds a tree into a "flat visible list with expansion state"
-//! (the counterpart of the expansion feature of Dolphin's `KFileItemModel`).
+//! `TreeItemModel`, an `ItemModel` implementation that folds a tree into a "flat visible list with
+//! expansion state" (the counterpart of the expansion feature of Dolphin's `KFileItemModel`).
 //!
-//! Instead of the native TreeView's `HTREEITEM` tree, it holds the nodes in an arena (`Vec<Node>`) and separately keeps
-//! a visible list (`visible`) in which only the expanded nodes are laid out in preorder.
-//! The view (the tree mode of the presentation-side `ItemListView`) can,
-//! like other flat lists, draw the tree with only `count` / `data(index)`, and reads the indentation by `level`
-//! and the expansion toggle by `expandable` / `expanded` from `ItemRoles`.
+//! Instead of the native TreeView's `HTREEITEM` tree, it holds the nodes in an arena (`Vec<Node>`)
+//! and separately keeps a visible list (`visible`) in which only the expanded nodes are laid out in
+//! preorder. The view (the tree mode of the presentation-side `ItemListView`) can, like other flat
+//! lists, draw the tree with only `count` / `data(index)`, and reads the indentation by `level` and
+//! the expansion toggle by `expandable` / `expanded` from `ItemRoles`.
 //!
-//! **The model itself does not do lazy populate (fetching children).** The model has no IO and only shows
-//! the nodes that were expanded but are not yet loaded through [`TreeItemModel::pending_load`]. The actual fetching of children is done by the driving side
-//! (the demo; in the future app wiring, `tree_controller`), which returns the result through [`TreeItemModel::set_children`].
-//! A node's identity is identified by an opaque handle (the arena index) that does not change when folded,
-//! so an asynchronous completion that arrives after the visible list was reordered is still reflected on the right node.
+//! **The model itself does not do lazy populate (fetching children).** The model has no IO and only
+//! shows the nodes that were expanded but are not yet loaded through
+//! [`TreeItemModel::pending_load`]. The actual fetching of children is done by the driving side
+//! (the demo; in the future app wiring, `tree_controller`), which returns the result through
+//! [`TreeItemModel::set_children`]. A node's identity is identified by an opaque handle (the arena
+//! index) that does not change when folded, so an asynchronous completion that arrives after the
+//! visible list was reordered is still reflected on the right node.
 
 use crate::application::item_condition::{ItemCondition, ItemConditionMatcher};
 use crate::application::item_model::{IconRef, ItemModel, ItemRoles, SortRole, file_item_roles};
@@ -26,27 +28,32 @@ struct Node {
     item: FileItem,
     /// The arena index list of the child nodes (display order = after sorting).
     children: Vec<usize>,
-    /// The arena index of the parent node (`None` for a root). Kept to look up the section in the tree that the node belongs to
-    /// (like the pinned items directly under `pinned://` that cannot be renamed #1050, there are properties
-    /// derived from the parent that **cannot be told from the path alone**). Held as a real field to avoid a reverse-lookup scan of `children`.
+    /// The arena index of the parent node (`None` for a root). Kept to look up the section in the
+    /// tree that the node belongs to (like the pinned items directly under `pinned://` that cannot
+    /// be renamed #1050, there are properties derived from the parent that **cannot be told from
+    /// the path alone**). Held as a real field to avoid a reverse-lookup scan of `children`.
     parent: Option<usize>,
     /// The depth (the root is 0). Used for drawing the indentation.
     level: u16,
-    /// Whether it is a node that can have children (a directory). Whether to show the expansion toggle.
+    /// Whether it is a node that can have children (a directory). Whether to show the expansion
+    /// toggle.
     expandable: bool,
     /// Whether it is currently expanded.
     expanded: bool,
-    /// Whether fetching the children has completed. When `expandable && !loaded`, expanding needs lazy loading.
+    /// Whether fetching the children has completed. When `expandable && !loaded`, expanding needs
+    /// lazy loading.
     loaded: bool,
-    /// Whether to keep the children in the order they were given (fixed placement of the cloud section and the like, #656).
-    /// The children of a `true` node are not reordered by attach/append/update either.
+    /// Whether to keep the children in the order they were given (fixed placement of the cloud
+    /// section and the like, #656). The children of a `true` node are not reordered by
+    /// attach/append/update either.
     fixed_order: bool,
 }
 
 /// The answer of [`TreeItemModel::selection_landing`].
 ///
-/// The selection itself is held by **display index**, and the record of "the node that was selected just before" is held by
-/// **node handle**. If only one of them is updated, the row that was landed on is treated as the next user selection change (PR #1825).
+/// The selection itself is held by **display index**, and the record of "the node that was selected
+/// just before" is held by **node handle**. If only one of them is updated, the row that was landed
+/// on is treated as the next user selection change (PR #1825).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct SelectionLanding {
     /// The node handle that was landed on.
@@ -57,7 +64,8 @@ pub struct SelectionLanding {
 
 /// An `ItemModel` that supplies the tree as a flat list of visible nodes.
 pub struct TreeItemModel {
-    /// All nodes. The arena index matches the node handle. Nothing is deleted (folding only removes from the visible list).
+    /// All nodes. The arena index matches the node handle. Nothing is deleted (folding only removes
+    /// from the visible list).
     nodes: Vec<Node>,
     /// The index list of the root nodes (display order).
     roots: Vec<usize>,
@@ -65,33 +73,38 @@ pub struct TreeItemModel {
     visible: Vec<usize>,
     /// The sort criterion of siblings.
     sort: SortRole,
-    /// Whether to sort names in natural order (comparing digit sequences as numbers) (#1357). Read at construction from
-    /// [`name_sort::natural_sort_enabled`]. Reflecting a setting change is done by
-    /// [`set_natural_sort`](Self::set_natural_sort).
+    /// Whether to sort names in natural order (comparing digit sequences as numbers) (#1357). Read
+    /// at construction from [`name_sort::natural_sort_enabled`]. Reflecting a setting change is
+    /// done by [`set_natural_sort`](Self::set_natural_sort).
     ///
-    /// Unlike the list (`FileItemModel`) it holds no collation key. The tree sorts per sibling group, and
-    /// the count per sort is small, so the gain of a cache is small; and it matches the existing implementation (outside the scope of #540)
-    /// that already calls `to_lowercase()` on every comparison.
+    /// Unlike the list (`FileItemModel`) it holds no collation key. The tree sorts per sibling
+    /// group, and the count per sort is small, so the gain of a cache is small; and it matches the
+    /// existing implementation (outside the scope of #540) that already calls `to_lowercase()` on
+    /// every comparison.
     natural: bool,
-    /// The real icon resolved asynchronously (arena index -> iIcon + the shell's overlay index, #898).
+    /// The real icon resolved asynchronously (arena index -> iIcon + the shell's overlay index,
+    /// #898).
     ///
-    /// In the tree the display-order index moves on expand/collapse, so it is held under a
-    /// **stable node handle (arena index) key** instead of a display-index key as in the List. `data()` applies it to the placeholder with priority.
+    /// In the tree the display-order index moves on expand/collapse, so it is held under a **stable
+    /// node handle (arena index) key** instead of a display-index key as in the List. `data()`
+    /// applies it to the placeholder with priority.
     icon_overrides: HashMap<usize, IconRef>,
     /// The filter (collation term, conditions). `None` means not filtered (#1447).
     ///
-    /// #1447: filtering changes **only the display** and does not change the expansion flags. The search covers **loaded nodes only**
-    /// (unloaded children are not enumerated and no load request is issued). While filtering, the expansion flags are ignored and
-    /// only the nodes that "match themselves or have a matching descendant" are pushed into `visible`.
+    /// #1447: filtering changes **only the display** and does not change the expansion flags. The
+    /// search covers **loaded nodes only** (unloaded children are not enumerated and no load
+    /// request is issued). While filtering, the expansion flags are ignored and only the nodes that
+    /// "match themselves or have a matching descendant" are pushed into `visible`.
     filter: Option<(String, ItemCondition)>,
-    /// The nodes that "have one or more displayed children" while filtering (precomputed in `rebuild_visible`).
-    /// Empty when not filtering.
+    /// The nodes that "have one or more displayed children" while filtering (precomputed in
+    /// `rebuild_visible`). Empty when not filtering.
     filter_parents: HashSet<usize>,
 }
 
 impl TreeItemModel {
-    /// Creates it from the given roots. Each root can be expanded and is unloaded if it is a directory.
-    /// The roots **keep the given order** (they are not sorted). The display-order handles are returned by [`Self::root_nodes`].
+    /// Creates it from the given roots. Each root can be expanded and is unloaded if it is a
+    /// directory. The roots **keep the given order** (they are not sorted). The display-order
+    /// handles are returned by [`Self::root_nodes`].
     pub fn new(roots: Vec<FileItem>) -> Self {
         let mut model = Self {
             nodes: Vec::new(),
@@ -113,7 +126,8 @@ impl TreeItemModel {
         model
     }
 
-    /// Pushes a new node into the arena and returns its index. Children and expansion state are initialized to empty.
+    /// Pushes a new node into the arena and returns its index. Children and expansion state are
+    /// initialized to empty.
     fn push_node(&mut self, item: FileItem, level: u16, parent: Option<usize>) -> usize {
         let expandable = item.file_type.is_dir();
         let idx = self.nodes.len();
@@ -130,7 +144,8 @@ impl TreeItemModel {
         idx
     }
 
-    /// Sorts the given list of sibling indexes by the current sort criterion (directories first -> role -> name).
+    /// Sorts the given list of sibling indexes by the current sort criterion (directories first ->
+    /// role -> name).
     fn sort_order(&self, indices: &mut [usize]) {
         let sort = self.sort;
         let natural = self.natural;
@@ -143,8 +158,9 @@ impl TreeItemModel {
 
     /// Sorts the child list of every node by the current sort criterion.
     ///
-    /// **The roots are not sorted.** The roots must keep the intentional order given by the caller (the fixed placement of the shell namespace roots and
-    /// cloud roots). Only the children (the contents of folders) are sorted.
+    /// **The roots are not sorted.** The roots must keep the intentional order given by the caller
+    /// (the fixed placement of the shell namespace roots and cloud roots). Only the children (the
+    /// contents of folders) are sorted.
     fn sort_all(&mut self) {
         for i in 0..self.nodes.len() {
             if self.nodes[i].fixed_order {
@@ -174,9 +190,9 @@ impl TreeItemModel {
         self.filter_parents = parents;
     }
 
-    /// `push_visible` for filtering (#1447). Ignores the expansion flags, walks all loaded children, and
-    /// pushes a node only when it matches itself or has a matching descendant. Returns `true` if pushed.
-    /// A node that pushed children is recorded in `parents`.
+    /// `push_visible` for filtering (#1447). Ignores the expansion flags, walks all loaded
+    /// children, and pushes a node only when it matches itself or has a matching descendant.
+    /// Returns `true` if pushed. A node that pushed children is recorded in `parents`.
     fn push_filtered(
         &self,
         node: usize,
@@ -202,8 +218,9 @@ impl TreeItemModel {
         true
     }
 
-    /// Sets the filter (#1447). When `query` is `None`, only whitespace, or leaves no conditions after interpretation,
-    /// it is cleared (the same judgment as `FileItemModel::set_filter`). The expansion flags are not changed.
+    /// Sets the filter (#1447). When `query` is `None`, only whitespace, or leaves no conditions
+    /// after interpretation, it is cleared (the same judgment as `FileItemModel::set_filter`). The
+    /// expansion flags are not changed.
     pub fn set_filter(&mut self, query: Option<&str>) {
         self.filter = query.and_then(|q| {
             let trimmed = q.trim();
@@ -221,8 +238,9 @@ impl TreeItemModel {
         self.filter.as_ref().map(|(text, _)| text.as_str())
     }
 
-    /// Whether node `node` is structurally visible (it exists and all ancestors are expanded. A root is always true).
-    /// It is unrelated to filtering, and when not filtering it equals `visible_index_of(node).is_some()`.
+    /// Whether node `node` is structurally visible (it exists and all ancestors are expanded. A
+    /// root is always true). It is unrelated to filtering, and when not filtering it equals
+    /// `visible_index_of(node).is_some()`.
     pub fn is_structurally_visible(&self, node: usize) -> bool {
         let Some(mut n) = self.nodes.get(node) else {
             return false;
@@ -257,12 +275,14 @@ impl TreeItemModel {
         self.set_expanded(index, !expanded);
     }
 
-    /// The implementation that attaches the children `children` to `node` (an arena index). Marks it loaded, sorts the children and
-    /// rebuilds the visible list. If the node is already expanded, the children appear in the visible list.
+    /// The implementation that attaches the children `children` to `node` (an arena index). Marks
+    /// it loaded, sorts the children and rebuilds the visible list. If the node is already
+    /// expanded, the children appear in the visible list.
     ///
-    /// The return value is the list of handles of the attached child nodes **in the same order as the input `children`** (the display is
-    /// in sorted order, but the input order is kept so that the driving side can zip them with the input metadata (VirtualPath, etc.)
-    /// and register them). The display-order child handles are obtained by [`Self::node_children`].
+    /// The return value is the list of handles of the attached child nodes **in the same order as
+    /// the input `children`** (the display is in sorted order, but the input order is kept so that
+    /// the driving side can zip them with the input metadata (VirtualPath, etc.) and register
+    /// them). The display-order child handles are obtained by [`Self::node_children`].
     fn attach_children(&mut self, node: usize, children: Vec<FileItem>) -> Vec<usize> {
         let Some(n) = self.nodes.get(node) else {
             return Vec::new();
@@ -273,7 +293,8 @@ impl TreeItemModel {
             .into_iter()
             .map(|item| self.push_node(item, level, Some(node)))
             .collect();
-        // Keep the child list for display in sorted order (fixed-order nodes stay in input order, #656).
+        // Keep the child list for display in sorted order (fixed-order nodes stay in input order,
+        // #656).
         let mut sorted = pushed.clone();
         if !self.nodes[node].fixed_order {
             self.sort_order(&mut sorted);
@@ -288,9 +309,10 @@ impl TreeItemModel {
     // ========================================================
     // Public API based on node handles (for the real-app wiring of #480 Phase G-3)
     //
-    // The driving side (tree_controller) operates the tree by **stable node handles (arena indexes)** instead of HTREEITEM.
-    // The handle does not change even if the display-order index moves on expand/collapse/sort, so the
-    // node->VirtualPath mapping and the bookkeeping of asynchronous role resolution can be held safely on the controller side.
+    // The driving side (tree_controller) operates the tree by **stable node handles (arena
+    // indexes)** instead of HTREEITEM. The handle does not change even if the display-order index
+    // moves on expand/collapse/sort, so the node->VirtualPath mapping and the bookkeeping of
+    // asynchronous role resolution can be held safely on the controller side.
     // ========================================================
 
     /// The list of root node handles (display order).
@@ -298,7 +320,8 @@ impl TreeItemModel {
         self.roots.clone()
     }
 
-    /// The list of child handles directly under node `node` (display order). Empty if unloaded/out of range.
+    /// The list of child handles directly under node `node` (display order). Empty if unloaded/out
+    /// of range.
     pub fn node_children(&self, node: usize) -> Vec<usize> {
         self.nodes
             .get(node)
@@ -313,14 +336,16 @@ impl TreeItemModel {
 
     /// The parent handle of node `node` (`None` for a root).
     ///
-    /// Some properties of a node cannot be told from the path and **are decided by the section it belongs to** (the pinned items directly under
-    /// `pinned://` have the path of a real folder, but we do not want them renamed #1050). This is the entry point for the driving side to
+    /// Some properties of a node cannot be told from the path and **are decided by the section it
+    /// belongs to** (the pinned items directly under `pinned://` have the path of a real folder,
+    /// but we do not want them renamed #1050). This is the entry point for the driving side to
     /// judge that.
     pub fn node_parent(&self, node: usize) -> Option<usize> {
         self.nodes.get(node).and_then(|n| n.parent)
     }
 
-    /// Whether the children of node `node` have been fetched. When `expandable && !loaded`, expanding needs lazy loading.
+    /// Whether the children of node `node` have been fetched. When `expandable && !loaded`,
+    /// expanding needs lazy loading.
     pub fn is_node_loaded(&self, node: usize) -> bool {
         self.nodes.get(node).is_some_and(|n| n.loaded)
     }
@@ -335,7 +360,8 @@ impl TreeItemModel {
         self.arena_index(index)
     }
 
-    /// Returns the current display-order index of node `node`. `None` if it is not visible (under an expanded ancestor).
+    /// Returns the current display-order index of node `node`. `None` if it is not visible (under
+    /// an expanded ancestor).
     pub fn visible_index_of(&self, node: usize) -> Option<usize> {
         self.visible.iter().position(|&n| n == node)
     }
@@ -358,8 +384,9 @@ impl TreeItemModel {
     /// that rebuilds the visible list each time. This walks all nodes and then runs
     /// [`rebuild_visible`](Self::rebuild_visible) just **once**.
     ///
-    /// Only the expansion state is collapsed; `loaded` and the children are not dropped -- dropping them would run
-    /// an enumeration at every re-expansion and mix up the meaning with `reset_node_children` (the refresh of the cloud roots).
+    /// Only the expansion state is collapsed; `loaded` and the children are not dropped -- dropping
+    /// them would run an enumeration at every re-expansion and mix up the meaning with
+    /// `reset_node_children` (the refresh of the cloud roots).
     pub fn collapse_all(&mut self) -> bool {
         let mut changed = false;
         for node in &mut self.nodes {
@@ -374,23 +401,28 @@ impl TreeItemModel {
         changed
     }
 
-    /// Where to settle the selection that was on `node` after a structural change (PR #1825 review P2).
+    /// Where to settle the selection that was on `node` after a structural change (PR #1825 review
+    /// P2).
     ///
     /// - If still visible after the change, the node itself
-    /// - If it became invisible (an ancestor was collapsed, or it was removed), **the nearest visible ancestor**
+    /// - If it became invisible (an ancestor was collapsed, or it was removed), **the nearest
+    ///   visible ancestor**
     /// - If none is visible, `None` (the caller discards the selection)
     ///
-    /// **It must not be "leave it as it is if invisible".** The selection is held by display index, so leaving it
-    /// leaves **another node that moved up to that index** selected. An out-of-range index
-    /// is dropped by `SelectionManager::set_count`, but one in range stays, so **only when the collapsed result happens to fit
-    /// does it silently move to another node** -- the target of `Shift+F10` and the arrow keys changes to that one as well.
+    /// **It must not be "leave it as it is if invisible".** The selection is held by display index,
+    /// so leaving it leaves **another node that moved up to that index** selected. An out-of-range
+    /// index is dropped by `SelectionManager::set_count`, but one in range stays, so **only when
+    /// the collapsed result happens to fit does it silently move to another node** -- the target of
+    /// `Shift+F10` and the arrow keys changes to that one as well.
     ///
-    /// It falls to the nearest visible ancestor because the row of the node that was collapsed is there (the same landing as
-    /// the native TreeView). A root is always visible, so in practice it is almost always `Some`.
+    /// It falls to the nearest visible ancestor because the row of the node that was collapsed is
+    /// there (the same landing as the native TreeView). A root is always visible, so in practice it
+    /// is almost always `Some`.
     ///
-    /// **It returns the node as well as the index.** The caller must update **both** the selection (display index) and the record of
-    /// "the node that was selected just before" (node handle) -- if the latter is left behind,
-    /// the ancestor that was landed on is read as the next user selection change and extra navigation occurs.
+    /// **It returns the node as well as the index.** The caller must update **both** the selection
+    /// (display index) and the record of "the node that was selected just before" (node handle) --
+    /// if the latter is left behind, the ancestor that was landed on is read as the next user
+    /// selection change and extra navigation occurs.
     pub fn selection_landing(&self, node: usize) -> Option<SelectionLanding> {
         let mut candidate = Some(node);
         while let Some(current) = candidate {
@@ -412,15 +444,17 @@ impl TreeItemModel {
         }
     }
 
-    /// Attaches the children `children` to node `node` and returns the list of attached child handles (the handle-returning version of [`Self::set_children`]).
-    /// The driving side registers the node->VirtualPath mapping with the returned handles.
+    /// Attaches the children `children` to node `node` and returns the list of attached child
+    /// handles (the handle-returning version of [`Self::set_children`]). The driving side registers
+    /// the node->VirtualPath mapping with the returned handles.
     pub fn set_node_children(&mut self, node: usize, children: Vec<FileItem>) -> Vec<usize> {
         self.attach_children(node, children)
     }
 
-    /// Attaches the children to `node` **in the order given** and does not reorder this node's children afterwards (#656).
-    /// For the fixed placement directly under a section heading (the cloud is SharePoint->OneDrive->GD->Dropbox->Box,
-    /// Pinned is the registration order in config #657, WSL is the order already fixed on the enumeration side #658).
+    /// Attaches the children to `node` **in the order given** and does not reorder this node's
+    /// children afterwards (#656). For the fixed placement directly under a section heading (the
+    /// cloud is SharePoint->OneDrive->GD->Dropbox->Box, Pinned is the registration order in config
+    /// #657, WSL is the order already fixed on the enumeration side #658).
     pub fn set_node_children_ordered(
         &mut self,
         node: usize,
@@ -432,8 +466,9 @@ impl TreeItemModel {
         self.attach_children(node, children)
     }
 
-    /// Adds one child `item` to the expanded, loaded `parent` and returns its handle.
-    /// Existing children are kept, and the new one is inserted into the display order by sorting (for dynamic addition of SharePoint sites/libraries).
+    /// Adds one child `item` to the expanded, loaded `parent` and returns its handle. Existing
+    /// children are kept, and the new one is inserted into the display order by sorting (for
+    /// dynamic addition of SharePoint sites/libraries).
     pub fn append_child(&mut self, parent: usize, item: FileItem) -> Option<usize> {
         let p = self.nodes.get(parent)?;
         let level = p.level.saturating_add(1);
@@ -441,7 +476,8 @@ impl TreeItemModel {
         let n = &mut self.nodes[parent];
         n.children.push(idx);
         n.loaded = true;
-        // Re-sort the children to keep the display order (fixed-order nodes stay appended at the end, #656).
+        // Re-sort the children to keep the display order (fixed-order nodes stay appended at the
+        // end, #656).
         if !self.nodes[parent].fixed_order {
             let mut children = std::mem::take(&mut self.nodes[parent].children);
             self.sort_order(&mut children);
@@ -451,9 +487,10 @@ impl TreeItemModel {
         Some(idx)
     }
 
-    /// Removes `child` from the children of `parent` (for REMOVED of the tree differential update #549). Returns
-    /// `true` if removed. The `child` node stays in the arena but is no longer referenced (the same policy as
-    /// [`Self::reset_node_children`]). Rebuilds the visible list. `false` if it is not a child of `parent` or is out of range.
+    /// Removes `child` from the children of `parent` (for REMOVED of the tree differential update
+    /// #549). Returns `true` if removed. The `child` node stays in the arena but is no longer
+    /// referenced (the same policy as [`Self::reset_node_children`]). Rebuilds the visible list.
+    /// `false` if it is not a child of `parent` or is out of range.
     pub fn remove_child(&mut self, parent: usize, child: usize) -> bool {
         let Some(p) = self.nodes.get_mut(parent) else {
             return false;
@@ -466,22 +503,28 @@ impl TreeItemModel {
         true
     }
 
-    /// Moves the child `child` of `parent` to **before** the `slot`-th child in the current order (`slot == the number of children`
-    /// means the end). Returns `true` if the order changed (drag-and-drop reordering of Pinned #1899).
+    /// Moves the child `child` of `parent` to **before** the `slot`-th child in the current order
+    /// (`slot == the number of children` means the end). Returns `true` if the order changed
+    /// (drag-and-drop reordering of Pinned #1899).
     ///
-    /// **Nodes are not rebuilt.** Only the order of `children` is moved, so the expansion state, load state, icons and `item_map` mapping of
-    /// `child` and its descendants all stay as they are. If the whole section is
-    /// rebuilt (the shape of `refresh_tag_section`), everything under the expanded pins is collapsed.
+    /// **Nodes are not rebuilt.** Only the order of `children` is moved, so the expansion state,
+    /// load state, icons and `item_map` mapping of `child` and its descendants all stay as they
+    /// are. If the whole section is rebuilt (the shape of `refresh_tag_section`), everything under
+    /// the expanded pins is collapsed.
     ///
-    /// `slot` is counted in the order **before removal**, the same as [`PinnedFolderManager::reorder`]
-    /// (the adjustment that only a forward move shifts the index by one is confined here).
+    /// `slot` is counted in the order **before removal**, the same as
+    /// [`PinnedFolderManager::reorder`] (the adjustment that only a forward move shifts the index
+    /// by one is confined here).
     ///
     /// The callee assumes a `fixed_order` node (directly under a section heading). If used on
-    /// siblings sorted by name, the order is restored by the sort of the next `append_child` / `update_child`.
+    /// siblings sorted by name, the order is restored by the sort of the next `append_child` /
+    /// `update_child`.
     ///
-    /// `false` if `parent`/`child` is out of range, `child` is not a child of `parent`, or `slot` would not move it.
+    /// `false` if `parent`/`child` is out of range, `child` is not a child of `parent`, or `slot`
+    /// would not move it.
     ///
-    /// [`PinnedFolderManager::reorder`]: crate::application::pinned_folder_manager::PinnedFolderManager::reorder
+    /// [`PinnedFolderManager::reorder`]:
+    /// crate::application::pinned_folder_manager::PinnedFolderManager::reorder
     pub fn move_child(&mut self, parent: usize, child: usize, slot: usize) -> bool {
         let Some(p) = self.nodes.get_mut(parent) else {
             return false;
@@ -500,10 +543,11 @@ impl TreeItemModel {
         true
     }
 
-    /// Replaces the source data of the display of the child `child` of `parent` with `item`, re-sorts the children of `parent` and
-    /// relocates the display position (for RENAMED of the tree differential update #549). The expansion state, load state and
-    /// child nodes of `child` are kept as they are. Rebuilds the visible list. Does nothing if `parent`/`child` is out of range or
-    /// `child` is not a child of `parent`.
+    /// Replaces the source data of the display of the child `child` of `parent` with `item`,
+    /// re-sorts the children of `parent` and relocates the display position (for RENAMED of the
+    /// tree differential update #549). The expansion state, load state and child nodes of `child`
+    /// are kept as they are. Rebuilds the visible list. Does nothing if `parent`/`child` is out of
+    /// range or `child` is not a child of `parent`.
     pub fn update_child(&mut self, parent: usize, child: usize, item: FileItem) {
         if parent >= self.nodes.len() || child >= self.nodes.len() {
             return;
@@ -512,7 +556,8 @@ impl TreeItemModel {
             return;
         }
         self.nodes[child].item = item;
-        // Re-sort the children of the parent to keep the display order (fixed-order nodes keep their order, #656).
+        // Re-sort the children of the parent to keep the display order (fixed-order nodes keep
+        // their order, #656).
         if !self.nodes[parent].fixed_order {
             let mut children = std::mem::take(&mut self.nodes[parent].children);
             self.sort_order(&mut children);
@@ -524,13 +569,16 @@ impl TreeItemModel {
     /// Replaces only the display text of node `node` (for re-applying on a locale switch #1675).
     /// Returns `true` if it changed. `false` if out of range or the text is the same.
     ///
-    /// Unlike [`update_child`](Self::update_child) it **does not re-sort**. What changes its name on a locale switch
-    /// is only the section headings (roots) and the fixed-order nodes directly under them, and the order of neither
-    /// depends on the name -- roots are outside [`sort_all`](Self::sort_all), and those directly under the cloud are
-    /// `fixed_order`. If they were re-sorted, merely changing the language would swap the order of the headings (Home -> Pinned ->
-    /// Drives...). **Do not use it for siblings sorted by name** (use `update_child` for those).
+    /// Unlike [`update_child`](Self::update_child) it **does not re-sort**. What changes its name
+    /// on a locale switch is only the section headings (roots) and the fixed-order nodes directly
+    /// under them, and the order of neither depends on the name -- roots are outside
+    /// [`sort_all`](Self::sort_all), and those directly under the cloud are `fixed_order`. If they
+    /// were re-sorted, merely changing the language would swap the order of the headings (Home ->
+    /// Pinned -> Drives...). **Do not use it for siblings sorted by name** (use `update_child` for
+    /// those).
     ///
-    /// It does not rebuild the visible list either (neither the display order nor the visible set changes). Redrawing is the caller's responsibility.
+    /// It does not rebuild the visible list either (neither the display order nor the visible set
+    /// changes). Redrawing is the caller's responsibility.
     pub fn set_node_text(&mut self, node: usize, text: String) -> bool {
         let Some(n) = self.nodes.get_mut(node) else {
             return false;
@@ -556,8 +604,9 @@ impl TreeItemModel {
         true
     }
 
-    /// Returns node `node` to "not expanded, not loaded, no children" (for the refresh of the cloud roots).
-    /// The old child nodes stay in the arena but are no longer referenced. Rebuilds the visible list.
+    /// Returns node `node` to "not expanded, not loaded, no children" (for the refresh of the cloud
+    /// roots). The old child nodes stay in the arena but are no longer referenced. Rebuilds the
+    /// visible list.
     pub fn reset_node_children(&mut self, node: usize) {
         let Some(n) = self.nodes.get_mut(node) else {
             return;
@@ -606,11 +655,12 @@ impl ItemModel for TreeItemModel {
     fn data(&self, index: usize) -> Option<ItemRoles> {
         let arena = self.arena_index(index)?;
         let node = &self.nodes[arena];
-        // Whether to show the expansion toggle (the triangle): for a directory that is either "unloaded (contents unknown)"
-        // or "loaded with children". A loaded directory with 0 children is a leaf, so no triangle is shown
-        // (the same as the native TreeView).
+        // Whether to show the expansion toggle (the triangle): for a directory that is either
+        // "unloaded (contents unknown)" or "loaded with children". A loaded directory with 0
+        // children is a leaf, so no triangle is shown (the same as the native TreeView).
         let (has_expander, expanded) = if self.filter.is_some() {
-            // While filtering (#1447): only nodes with displayed children are drawn as expanded, as ancestors.
+            // While filtering (#1447): only nodes with displayed children are drawn as expanded, as
+            // ancestors.
             let shown = self.filter_parents.contains(&arena);
             (shown, shown)
         } else {
@@ -621,7 +671,8 @@ impl ItemModel for TreeItemModel {
         };
         // The tree has no "Location" column (#653), so show_location is always false.
         let mut roles = file_item_roles(&node.item, node.level, has_expander, expanded, false);
-        // If there is an asynchronously resolved real icon, apply it to the placeholder with priority.
+        // If there is an asynchronously resolved real icon, apply it to the placeholder with
+        // priority.
         if let Some(&icon) = self.icon_overrides.get(&arena) {
             roles.icon = icon;
         }
@@ -746,7 +797,8 @@ mod tests {
     #[test]
     fn expand_marks_pending_load_until_children_set() {
         let mut model = TreeItemModel::new(vec![dir("a")]);
-        // Right after expanding, the children are unloaded -> pending_load is set. The visible count does not change.
+        // Right after expanding, the children are unloaded -> pending_load is set. The visible
+        // count does not change.
         model.set_expanded(0, true);
         assert!(model.data(0).unwrap().expanded);
         assert_eq!(model.count(), 1);
@@ -761,9 +813,10 @@ mod tests {
 
     /// #1752: `collapse_all` collapses **all the way down**.
     ///
-    /// An implementation that collapses only the root looks the same, but the `expanded` of the descendants remains, so the next time the root is
-    /// opened the whole subtree comes back (it cannot be called "collapse all"). The tree watcher
-    /// (#537) decides its targets by "visible and expanded" for the same reason, and the leftover teeth keep working unseen.
+    /// An implementation that collapses only the root looks the same, but the `expanded` of the
+    /// descendants remains, so the next time the root is opened the whole subtree comes back (it
+    /// cannot be called "collapse all"). The tree watcher (#537) decides its targets by "visible
+    /// and expanded" for the same reason, and the leftover teeth keep working unseen.
     #[test]
     fn collapse_all_collapses_descendants_too() {
         let mut model = TreeItemModel::new(vec![dir("a"), dir("b")]);
@@ -783,23 +836,27 @@ mod tests {
             "Unless collapsed down to the grandchildren, the subtree comes back the moment the parent is reopened"
         );
 
-        // Only the expansion state is collapsed. The children are not dropped, so no re-enumeration is needed after reopening.
+        // Only the expansion state is collapsed. The children are not dropped, so no re-enumeration
+        // is needed after reopening.
         model.set_node_expanded(a, true);
         assert_eq!(names(&model), vec!["a", "a1", "b"]);
         assert!(model.pending_load(0).is_none());
     }
 
-    /// PR #1825 review P2: a selection that became invisible by collapsing falls to **the nearest visible ancestor**.
+    /// PR #1825 review P2: a selection that became invisible by collapsing falls to **the nearest
+    /// visible ancestor**.
     ///
-    /// With "leave it as it is if invisible", the selection is held by display index, so **another node that moved up to that
-    /// index** ends up selected. Here, if you select `a1x` (index 2 before collapsing) and
-    /// collapse everything, the visible rows are the 2 rows `a`(0) / `b`(1) -- index 2 is out of range, so `set_count` drops
-    /// it, but **on a real machine with 8 sections in a row it fits in the range and silently moves to another node**.
-    /// If the destination is decided from the node rather than the index, it lands on the right row regardless of the count.
+    /// With "leave it as it is if invisible", the selection is held by display index, so **another
+    /// node that moved up to that index** ends up selected. Here, if you select `a1x` (index 2
+    /// before collapsing) and collapse everything, the visible rows are the 2 rows `a`(0) / `b`(1)
+    /// -- index 2 is out of range, so `set_count` drops it, but **on a real machine with 8 sections
+    /// in a row it fits in the range and silently moves to another node**. If the destination is
+    /// decided from the node rather than the index, it lands on the right row regardless of the
+    /// count.
     ///
-    /// This also pins that **the node is returned together** (PR #1825 re-review). The caller must advance both the selection
-    /// (display index) and the record of "the node that was selected just before", and with the index alone
-    /// the latter cannot be updated correctly.
+    /// This also pins that **the node is returned together** (PR #1825 re-review). The caller must
+    /// advance both the selection (display index) and the record of "the node that was selected
+    /// just before", and with the index alone the latter cannot be updated correctly.
     #[test]
     fn selection_lands_on_the_nearest_visible_ancestor_after_collapsing() {
         let mut model = TreeItemModel::new(vec![dir("a"), dir("b")]);
@@ -818,7 +875,8 @@ mod tests {
             "If visible, itself"
         );
 
-        // Collapse only `a1` -> `a1x` is invisible. The landing is the nearest visible ancestor = `a1` (index 1).
+        // Collapse only `a1` -> `a1x` is invisible. The landing is the nearest visible ancestor =
+        // `a1` (index 1).
         model.set_node_expanded(a1, false);
         assert_eq!(
             model.selection_landing(a1x),
@@ -836,7 +894,8 @@ mod tests {
         );
     }
 
-    /// A root is always visible, so the landing of the root itself is itself (= the same as leaving it as it is).
+    /// A root is always visible, so the landing of the root itself is itself (= the same as leaving
+    /// it as it is).
     #[test]
     fn selection_landing_of_a_root_is_itself() {
         let mut model = TreeItemModel::new(vec![dir("a"), dir("b")]);
@@ -856,8 +915,9 @@ mod tests {
         assert_eq!(names(&model), vec!["a", "b"]);
     }
 
-    /// #1675: re-applying the headings replaces **only the names** and moves neither the order of the roots nor the expansion state.
-    /// If they were re-sorted, merely changing the language would swap the order of the headings (Home -> Drives).
+    /// #1675: re-applying the headings replaces **only the names** and moves neither the order of
+    /// the roots nor the expansion state. If they were re-sorted, merely changing the language
+    /// would swap the order of the headings (Home -> Drives).
     #[test]
     fn set_node_text_replaces_only_the_name() {
         let mut model = TreeItemModel::new(vec![dir("ホーム"), dir("ドライブ")]);
@@ -889,7 +949,8 @@ mod tests {
         let mut model = TreeItemModel::new(vec![dir("cloud")]);
         model.set_expanded(0, true);
         let node = model.pending_load(0).unwrap();
-        // Give them in a fixed order different from the ascending name order (Box < Dropbox < ... < SharePoint).
+        // Give them in a fixed order different from the ascending name order (Box < Dropbox < ... <
+        // SharePoint).
         model.set_node_children_ordered(
             node,
             vec![
@@ -911,8 +972,8 @@ mod tests {
                 "Box"
             ]
         );
-        // Even if re-attached with the ordinary set_node_children (with sorting), the fixed order is kept
-        // (assuming the set_children merge point of the asynchronous populate route).
+        // Even if re-attached with the ordinary set_node_children (with sorting), the fixed order
+        // is kept (assuming the set_children merge point of the asynchronous populate route).
         model.set_node_children(node, vec![dir("SharePoint"), dir("OneDrive"), dir("Box")]);
         assert_eq!(
             names(&model),
@@ -930,7 +991,8 @@ mod tests {
         // Collapsing makes the descendants disappear from the visible list.
         model.set_expanded(0, false);
         assert_eq!(names(&model), vec!["a"]);
-        // On re-expansion the children appear immediately because they are loaded (pending is not set).
+        // On re-expansion the children appear immediately because they are loaded (pending is not
+        // set).
         model.set_expanded(0, true);
         assert_eq!(names(&model), vec!["a", "a1"]);
         assert!(model.pending_load(0).is_none());
@@ -981,7 +1043,8 @@ mod tests {
         let mut model = TreeItemModel::new(vec![dir("a"), dir("b")]);
         model.set_expanded(0, true);
         let a = model.pending_load(0).unwrap();
-        // Even if b is expanded first and the children of a are put in late, they go into a correctly by NodeId.
+        // Even if b is expanded first and the children of a are put in late, they go into a
+        // correctly by NodeId.
         model.set_expanded(1, true);
         let b = model.pending_load(1).unwrap();
         model.set_children(b, vec![dir("b1")]);
@@ -1027,8 +1090,9 @@ mod tests {
         model
     }
 
-    /// The children of the tree are also in natural order (#1357). Unless it follows the same rule as the list, the same folder would
-    /// look to be in a different order in the left pane and in the list.
+    /// The children of the tree are also in natural order (#1357). Unless it follows the same rule
+    /// as the list, the same folder would look to be in a different order in the left pane and in
+    /// the list.
     #[test]
     fn natural_sort_orders_children_numerically() {
         let _guard = name_sort::NaturalSortGuard::set(true);
@@ -1179,8 +1243,9 @@ mod tests {
         assert!(!model.remove_child(root, 999));
     }
 
-    /// `move_child` moves only the order and keeps the **expansion state and descendants** of the moved node (#1899).
-    /// If the section were rebuilt as a whole, everything under the expanded pins would be collapsed.
+    /// `move_child` moves only the order and keeps the **expansion state and descendants** of the
+    /// moved node (#1899). If the section were rebuilt as a whole, everything under the expanded
+    /// pins would be collapsed.
     #[test]
     fn move_child_reorders_while_keeping_expanded_subtree() {
         let mut model = TreeItemModel::new(vec![dir("root")]);
@@ -1192,17 +1257,19 @@ mod tests {
         model.set_node_children(kids[2], vec![dir("c1")]);
         assert_eq!(names(&model), vec!["root", "a", "b", "c", "c1"]);
 
-        // Backward: a to before c (slot=2). After removal c is at index 1, so passing `slot` as it is to
-        // insert would give b, c, a.
+        // Backward: a to before c (slot=2). After removal c is at index 1, so passing `slot` as it
+        // is to insert would give b, c, a.
         assert!(model.move_child(root, kids[0], 2));
         assert_eq!(names(&model), vec!["root", "b", "a", "c", "c1"]);
 
-        // Forward: c to the head (slot=0). The expansion state and the child c1 come along as they are.
+        // Forward: c to the head (slot=0). The expansion state and the child c1 come along as they
+        // are.
         assert!(model.move_child(root, kids[2], 0));
         assert_eq!(names(&model), vec!["root", "c", "c1", "b", "a"]);
         assert!(model.data(1).unwrap().expanded);
 
-        // A slot that does not move (its own position and the next one), a handle that is not a child, and out of range give false.
+        // A slot that does not move (its own position and the next one), a handle that is not a
+        // child, and out of range give false.
         assert!(!model.move_child(root, kids[2], 0));
         assert!(!model.move_child(root, kids[2], 1));
         assert!(!model.move_child(root, 999, 0));
@@ -1233,7 +1300,8 @@ mod tests {
         model.set_node_expanded(kids[0], true);
         model.set_node_children(kids[0], vec![dir("a1")]);
         assert_eq!(names(&model), vec!["root", "a", "a1", "b"]);
-        // Rename a to c -> it stays before b (c < b does not hold, so c is after b). The expansion and children are kept.
+        // Rename a to c -> it stays before b (c < b does not hold, so c is after b). The expansion
+        // and children are kept.
         model.update_child(root, kids[0], dir("c"));
         assert_eq!(names(&model), vec!["root", "b", "c", "a1"]);
         assert!(model.is_node_expanded(kids[0]));

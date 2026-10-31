@@ -1,25 +1,31 @@
 //! Bucket computation and group-boundary construction for group display (#880).
 //!
-//! Takes the display order (the `order` of [`FileItemModel`](super::FileItemModel) -> the immediate-filter projection) as input,
-//! distributes each item into a bucket per [`SortRole`], and returns the visible index list reordered into
-//! **runs contiguous per bucket** together with the list of those runs ([`GroupSpan`]).
+//! Takes the display order (the `order` of [`FileItemModel`](super::FileItemModel) -> the
+//! immediate-filter projection) as input, distributes each item into a bucket per [`SortRole`], and
+//! returns the visible index list reordered into **runs contiguous per bucket** together with the
+//! list of those runs ([`GroupSpan`]).
 //!
 //! Key points of the design:
 //!
-//! - **The sort body (`key_cmp` / `order`) is not touched.** `order` has the invariant "already sorted by the current sort role",
-//!   and the binary search of differential insertion ([`FileItemModel::insert_item`](super::FileItemModel::insert_item))
-//!   and the background sort (#540) depend on it. Grouping is done as a **stable redistribution** after that stage,
-//!   so the order within a group keeps the original sort order as it is.
-//! - **`..` (`ParentDir`) belongs to no group.** It is always left at the head as a single row at visible index 0.
-//!   The convention that excludes `..` from being checked (`controller::is_protected`) judges by "index 0 and the name is
-//!   `..`", so breaking this would make `..` checkable.
-//! - **The bucket order is defined ascending, and for a descending sort the order of the groups is reversed as a whole.** Otherwise
-//!   we would get a non-monotonic order such as "the group headings go A->Z but the contents go Z->A".
-//! - **The no-value group of metadata (#2570) is placed at the end in both ascending and descending order.** To match the sort,
-//!   which places no-value at the end in both directions (#1385), after reversing the order of the groups for descending
-//!   only the group of [`METADATA_ORDER_NONE`] is put back at the end. Whether a value exists is decided **per field**.
-//! - **[`GroupKey`] is locale-independent** (the order number and lowercase text), and only the display label
-//!   is locale-dependent. The collapsed state is identified by the key, so switching the language keeps the groups collapsed.
+//! - **The sort body (`key_cmp` / `order`) is not touched.** `order` has the invariant "already
+//!   sorted by the current sort role", and the binary search of differential insertion
+//!   ([`FileItemModel::insert_item`](super::FileItemModel::insert_item)) and the background sort
+//!   (#540) depend on it. Grouping is done as a **stable redistribution** after that stage, so the
+//!   order within a group keeps the original sort order as it is.
+//! - **`..` (`ParentDir`) belongs to no group.** It is always left at the head as a single row at
+//!   visible index 0. The convention that excludes `..` from being checked
+//!   (`controller::is_protected`) judges by "index 0 and the name is `..`", so breaking this would
+//!   make `..` checkable.
+//! - **The bucket order is defined ascending, and for a descending sort the order of the groups is
+//!   reversed as a whole.** Otherwise we would get a non-monotonic order such as "the group
+//!   headings go A->Z but the contents go Z->A".
+//! - **The no-value group of metadata (#2570) is placed at the end in both ascending and descending
+//!   order.** To match the sort, which places no-value at the end in both directions (#1385), after
+//!   reversing the order of the groups for descending only the group of [`METADATA_ORDER_NONE`] is
+//!   put back at the end. Whether a value exists is decided **per field**.
+//! - **[`GroupKey`] is locale-independent** (the order number and lowercase text), and only the
+//!   display label is locale-dependent. The collapsed state is identified by the key, so switching
+//!   the language keeps the groups collapsed.
 
 use super::SortRole;
 use crate::domain::file_system::{FileItem, FileType};
@@ -28,16 +34,19 @@ use chrono::{DateTime, Datelike, Duration, Local};
 use std::collections::HashSet;
 use std::time::SystemTime;
 
-/// The stable key of a group. Responsible for identifying the collapsed state and for the order of groups relative to each other.
+/// The stable key of a group. Responsible for identifying the collapsed state and for the order of
+/// groups relative to each other.
 ///
-/// `order` is the ascending position of the bucket (smaller is earlier), and `text` is the locale-independent lowercase text
-/// that subdivides within the same `order` (the first letter of a name, an extension). The display label ([`GroupSpan::label`]) is
-/// locale-dependent and so is not included in the key.
+/// `order` is the ascending position of the bucket (smaller is earlier), and `text` is the
+/// locale-independent lowercase text that subdivides within the same `order` (the first letter of a
+/// name, an extension). The display label ([`GroupSpan::label`]) is locale-dependent and so is not
+/// included in the key.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct GroupKey {
     /// The ascending position of the bucket.
     pub order: u32,
-    /// The subdivision key within the same `order` (lowercase, locale-independent). An empty string for buckets that need none.
+    /// The subdivision key within the same `order` (lowercase, locale-independent). An empty string
+    /// for buckets that need none.
     pub text: String,
 }
 
@@ -55,16 +64,19 @@ impl GroupKey {
     }
 }
 
-/// The visible information of one group. The view (`Layouter` / `renderer`) uses it for geometry and header drawing.
+/// The visible information of one group. The view (`Layouter` / `renderer`) uses it for geometry
+/// and header drawing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GroupSpan {
     /// The stable key. Identifies the target of the collapse toggle.
     pub key: GroupKey,
     /// The display label (formatted, locale-dependent text).
     pub label: String,
-    /// The total number of items that belong to this group. The count shown in the header, even while collapsed, is this one.
+    /// The total number of items that belong to this group. The count shown in the header, even
+    /// while collapsed, is this one.
     pub total: usize,
-    /// Whether it is collapsed. When `true`, the items of this group do not appear in the visible index list.
+    /// Whether it is collapsed. When `true`, the items of this group do not appear in the visible
+    /// index list.
     pub collapsed: bool,
 }
 
@@ -75,19 +87,21 @@ impl GroupSpan {
     }
 }
 
-/// The bucket order of the name group (ascending). Matches the character order of `name_lower` (symbols < digits < Latin letters < kana/kanji)
-/// so that the order of the groups and the order within a group do not contradict each other.
+/// The bucket order of the name group (ascending). Matches the character order of `name_lower`
+/// (symbols < digits < Latin letters < kana/kanji) so that the order of the groups and the order
+/// within a group do not contradict each other.
 const NAME_ORDER_SYMBOL: u32 = 0;
 const NAME_ORDER_DIGIT: u32 = 1;
 const NAME_ORDER_ASCII_ALPHA: u32 = 2;
 const NAME_ORDER_OTHER: u32 = 3;
 
-/// The bucket order of the kind group (ascending). Directories first, then the extension (none first).
-/// The same order as `key_cmp` sorting by `None` < `Some` of `ext_lower`.
+/// The bucket order of the kind group (ascending). Directories first, then the extension (none
+/// first). The same order as `key_cmp` sorting by `None` < `Some` of `ext_lower`.
 const TYPE_ORDER_DIR: u32 = 0;
 const TYPE_ORDER_FILE: u32 = 1;
 
-/// The bucket order of the date group (**ascending = oldest first**). For a descending sort the caller reverses it as a whole.
+/// The bucket order of the date group (**ascending = oldest first**). For a descending sort the
+/// caller reverses it as a whole.
 const DATE_ORDER_UNKNOWN: u32 = 0;
 const DATE_ORDER_OLDER: u32 = 1;
 const DATE_ORDER_THIS_YEAR: u32 = 2;
@@ -97,7 +111,8 @@ const DATE_ORDER_THIS_WEEK: u32 = 5;
 const DATE_ORDER_YESTERDAY: u32 = 6;
 const DATE_ORDER_TODAY: u32 = 7;
 
-/// The bucket order of the size group (ascending = smallest first). Directories have no size and form a separate slot.
+/// The bucket order of the size group (ascending = smallest first). Directories have no size and
+/// form a separate slot.
 const SIZE_ORDER_FOLDER: u32 = 0;
 const SIZE_ORDER_EMPTY: u32 = 1;
 const SIZE_ORDER_SMALL: u32 = 2;
@@ -110,9 +125,10 @@ const SIZE_SMALL_MAX: u64 = 1024 * 1024; // 1 MiB
 const SIZE_MEDIUM_MAX: u64 = 128 * 1024 * 1024; // 128 MiB
 const SIZE_LARGE_MAX: u64 = 1024 * 1024 * 1024; // 1 GiB
 
-/// The bucket order of the metadata group. Groups that have a value start at 0 (artist and album all
-/// use [`METADATA_ORDER_VALUE`] with `text` subdividing), and no-value is always [`METADATA_ORDER_NONE`] at the end.
-/// Folders use [`METADATA_ORDER_FOLDER`], which is at the head in both ascending and descending order ([`group_items`] pins it).
+/// The bucket order of the metadata group. Groups that have a value start at 0 (artist and album
+/// all use [`METADATA_ORDER_VALUE`] with `text` subdividing), and no-value is always
+/// [`METADATA_ORDER_NONE`] at the end. Folders use [`METADATA_ORDER_FOLDER`], which is at the head
+/// in both ascending and descending order ([`group_items`] pins it).
 const METADATA_ORDER_VALUE: u32 = 0;
 const METADATA_ORDER_FOLDER: u32 = u32::MAX - 1;
 const METADATA_ORDER_NONE: u32 = u32::MAX;
@@ -123,7 +139,8 @@ const DIMENSIONS_ORDER_MEDIUM: u32 = 1;
 const DIMENSIONS_ORDER_LARGE: u32 = 2;
 const DIMENSIONS_ORDER_HUGE: u32 = 3;
 
-/// The boundaries of the image-size bands (pixel count = width x height). The upper limit is **inclusive** (exactly 1920x1080 is "Medium").
+/// The boundaries of the image-size bands (pixel count = width x height). The upper limit is
+/// **inclusive** (exactly 1920x1080 is "Medium").
 const DIMENSIONS_SMALL_MAX: u64 = 640 * 480; // VGA
 const DIMENSIONS_MEDIUM_MAX: u64 = 1920 * 1080; // Full HD
 const DIMENSIONS_LARGE_MAX: u64 = 3840 * 2160; // 4K
@@ -134,18 +151,21 @@ const PAGES_ORDER_FEW: u32 = 1;
 const PAGES_ORDER_MANY: u32 = 2;
 const PAGES_ORDER_LOTS: u32 = 3;
 
-/// The boundaries of the page-count bands. The upper limit is inclusive (exactly 10 pages is "2–10 pages").
+/// The boundaries of the page-count bands. The upper limit is inclusive (exactly 10 pages is "2–10
+/// pages").
 const PAGES_FEW_MAX: u32 = 10;
 const PAGES_MANY_MAX: u32 = 100;
 
-/// Returns the stable key of the group that `item` belongs to. `..` (`ParentDir`) belongs to no group, so it gives
-/// `None`. `now` is the reference time of the date buckets, and the caller captures it only once and passes it to all items
-/// (if the current time were taken for each item, the moment it crossed a boundary (midnight) the items would split into
-/// "Today" and "Yesterday" within the same rebuild).
+/// Returns the stable key of the group that `item` belongs to. `..` (`ParentDir`) belongs to no
+/// group, so it gives `None`. `now` is the reference time of the date buckets, and the caller
+/// captures it only once and passes it to all items (if the current time were taken for each item,
+/// the moment it crossed a boundary (midnight) the items would split into "Today" and "Yesterday"
+/// within the same rebuild).
 ///
 /// `metadata` is looked at only for the metadata role (#2570). A folder gets its dedicated group
-/// ([`METADATA_ORDER_FOLDER`]). A file whose `metadata` is `None` (not scanned, or scanned with no value) or that has
-/// no value in that field gets the dedicated no-value group ([`METADATA_ORDER_NONE`]).
+/// ([`METADATA_ORDER_FOLDER`]). A file whose `metadata` is `None` (not scanned, or scanned with no
+/// value) or that has no value in that field gets the dedicated no-value group
+/// ([`METADATA_ORDER_NONE`]).
 pub(crate) fn group_key_of(
     item: &FileItem,
     metadata: Option<&MetadataSortValues>,
@@ -161,8 +181,8 @@ pub(crate) fn group_key_of(
         SortRole::ModifiedTime => GroupKey::plain(date_order(item.last_modified, now)),
         SortRole::CreatedTime => GroupKey::plain(date_order(item.created, now)),
         SortRole::Size => GroupKey::plain(size_order(item)),
-        // A folder has no value, but it is not mixed into "no value"; it is placed at the head in a dedicated group (matching the sort's
-        // directories-first and the folder slot of size).
+        // A folder has no value, but it is not mixed into "no value"; it is placed at the head in a
+        // dedicated group (matching the sort's directories-first and the folder slot of size).
         SortRole::Metadata(_) if item.file_type.is_dir() => GroupKey::plain(METADATA_ORDER_FOLDER),
         SortRole::Metadata(field) => metadata_key(field, metadata, now),
     })
@@ -174,7 +194,8 @@ fn metadata_key(
     metadata: Option<&MetadataSortValues>,
     now: DateTime<Local>,
 ) -> GroupKey {
-    // 0 pages (a broken or empty document) is treated as no value. Putting it in the "1 page" band would make the heading false.
+    // 0 pages (a broken or empty document) is treated as no value. Putting it in the "1 page" band
+    // would make the heading false.
     let Some(values) = metadata
         .filter(|m| m.has(field))
         .filter(|m| field != MetadataField::PageCount || m.meta.page_count != Some(0))
@@ -207,10 +228,12 @@ fn metadata_key(
     }
 }
 
-/// The bucket by the first letter of the display name. The comparison is done on the lowercased character, matching the order of `name_lower`.
+/// The bucket by the first letter of the display name. The comparison is done on the lowercased
+/// character, matching the order of `name_lower`.
 fn name_key(name: &str) -> GroupKey {
-    // Look at only 1 character, the first letter, lowercased. Even for a character for which `to_lowercase` expands into multiple characters
-    // (e.g. 'İ'), representing it by the first 1 character is enough.
+    // Look at only 1 character, the first letter, lowercased. Even for a character for which
+    // `to_lowercase` expands into multiple characters (e.g. 'İ'), representing it by the first 1
+    // character is enough.
     let Some(first) = name.chars().next() else {
         return GroupKey::new(NAME_ORDER_OTHER, "");
     };
@@ -240,8 +263,9 @@ fn type_key(item: &FileItem) -> GroupKey {
     GroupKey::new(TYPE_ORDER_FILE, ext)
 }
 
-/// The bucket order by date (ascending = oldest first). Shared by the modified time (#880) and the created time (#1500),
-/// so it receives the date itself rather than a `FileItem`. An item with no value gets `DATE_ORDER_UNKNOWN`.
+/// The bucket order by date (ascending = oldest first). Shared by the modified time (#880) and the
+/// created time (#1500), so it receives the date itself rather than a `FileItem`. An item with no
+/// value gets `DATE_ORDER_UNKNOWN`.
 fn date_order(at: Option<SystemTime>, now: DateTime<Local>) -> u32 {
     let Some(at) = at else {
         return DATE_ORDER_UNKNOWN;
@@ -256,7 +280,8 @@ fn date_order(at: Option<SystemTime>, now: DateTime<Local>) -> u32 {
     if today.pred_opt() == Some(date) {
         return DATE_ORDER_YESTERDAY;
     }
-    // The ISO week includes the year, so "This week" and "Last week" do not get mixed even across a year boundary.
+    // The ISO week includes the year, so "This week" and "Last week" do not get mixed even across a
+    // year boundary.
     if date.iso_week() == today.iso_week() {
         return DATE_ORDER_THIS_WEEK;
     }
@@ -272,7 +297,8 @@ fn date_order(at: Option<SystemTime>, now: DateTime<Local>) -> u32 {
     DATE_ORDER_OLDER
 }
 
-/// The bucket order by size (ascending = smallest first). Directories have no size and so are an independent group.
+/// The bucket order by size (ascending = smallest first). Directories have no size and so are an
+/// independent group.
 fn size_order(item: &FileItem) -> u32 {
     if item.file_type.is_dir() {
         return SIZE_ORDER_FOLDER;
@@ -286,10 +312,11 @@ fn size_order(item: &FileItem) -> u32 {
     }
 }
 
-/// The display label of a group (locale-dependent). `key` is locale-independent, so only here it is translated.
+/// The display label of a group (locale-dependent). `key` is locale-independent, so only here it is
+/// translated.
 ///
-/// `first` is the metadata of the first member of the group (#2570). Used so that the headings of artist and album
-/// are shown in the original spelling rather than the lowercased key.
+/// `first` is the metadata of the first member of the group (#2570). Used so that the headings of
+/// artist and album are shown in the original spelling rather than the lowercased key.
 fn group_label(key: &GroupKey, role: SortRole, first: Option<&MetadataSortValues>) -> String {
     match role {
         SortRole::Name => name_label(key),
@@ -322,13 +349,15 @@ fn name_label(key: &GroupKey) -> String {
     match key.order {
         NAME_ORDER_DIGIT => crate::fl!("group-name-digits"),
         NAME_ORDER_SYMBOL => crate::fl!("group-name-symbols"),
-        // Latin letters and kana/kanji are the first letter itself (ASCII is shown in uppercase). If empty, `Other`.
+        // Latin letters and kana/kanji are the first letter itself (ASCII is shown in uppercase).
+        // If empty, `Other`.
         _ if key.text.is_empty() => crate::fl!("group-name-other"),
         _ => key.text.to_uppercase(),
     }
 }
 
-/// The label of the date role. The shooting date and time (#2570) is the same bucket, so it is shared.
+/// The label of the date role. The shooting date and time (#2570) is the same bucket, so it is
+/// shared.
 fn date_label(key: &GroupKey) -> String {
     match key.order {
         DATE_ORDER_TODAY => crate::fl!("group-date-today"),
@@ -357,7 +386,8 @@ fn metadata_label(
     match field {
         MetadataField::DateTaken => date_label(key),
         MetadataField::Title => name_label(key),
-        // Show the original spelling of the first member that belongs to the same key (lowercased). If it cannot be taken, the key's text.
+        // Show the original spelling of the first member that belongs to the same key (lowercased).
+        // If it cannot be taken, the key's text.
         MetadataField::Artist | MetadataField::Album => first
             .and_then(|m| m.display_text(field))
             .unwrap_or_else(|| key.text.clone()),
@@ -376,12 +406,13 @@ fn metadata_label(
     }
 }
 
-/// The result of grouping. A pair of the visible index list (`view`) and the group boundaries (`groups`).
+/// The result of grouping. A pair of the visible index list (`view`) and the group boundaries
+/// (`groups`).
 ///
-/// `view` is "`..` (if any) -> the items arranged in group order", and **does not include the items of
-/// collapsed groups**. By removing the collapsed items from the model's visible index space, all consumers that handle indexes --
-/// selection, checking, key movement, rectangle selection and incremental search --
-/// need not see a state where "hidden indexes are mixed in".
+/// `view` is "`..` (if any) -> the items arranged in group order", and **does not include the items
+/// of collapsed groups**. By removing the collapsed items from the model's visible index space, all
+/// consumers that handle indexes -- selection, checking, key movement, rectangle selection and
+/// incremental search -- need not see a state where "hidden indexes are mixed in".
 pub(crate) struct Grouped {
     /// The visible index list (source index).
     pub view: Vec<usize>,
@@ -391,11 +422,13 @@ pub(crate) struct Grouped {
     pub leading: usize,
 }
 
-/// Stably redistributes `base` (the source index list in display order) into contiguous runs per bucket.
+/// Stably redistributes `base` (the source index list in display order) into contiguous runs per
+/// bucket.
 ///
-/// When `descending` is true the order of the groups is reversed (the order within a group stays that of `base` =
-/// the already sorted descending order is kept). The groups whose keys are in `collapsed` are
-/// excluded from `view`, but remain as a [`GroupSpan`], so the header continues to be drawn.
+/// When `descending` is true the order of the groups is reversed (the order within a group stays
+/// that of `base` = the already sorted descending order is kept). The groups whose keys are in
+/// `collapsed` are excluded from `view`, but remain as a [`GroupSpan`], so the header continues to
+/// be drawn.
 ///
 /// `metadata_of` returns the scanned metadata of the item from a source index (#2570. Not looked at
 /// for roles other than the metadata role).
@@ -408,8 +441,8 @@ pub(crate) fn group_items<'a>(
     collapsed: &HashSet<GroupKey>,
     now: DateTime<Local>,
 ) -> Grouped {
-    // `..` is the head row that belongs to no group. Unless it is separated here, reversing the order of the groups
-    // for descending would send it to the end.
+    // `..` is the head row that belongs to no group. Unless it is separated here, reversing the
+    // order of the groups for descending would send it to the end.
     let mut leading = Vec::new();
     let mut keyed: Vec<(GroupKey, usize)> = Vec::with_capacity(base.len());
     for &src in base {
@@ -419,7 +452,8 @@ pub(crate) fn group_items<'a>(
         }
     }
 
-    // It is a stable sort, so the order within the same bucket stays that of `base` (= the current sort order).
+    // It is a stable sort, so the order within the same bucket stays that of `base` (= the current
+    // sort order).
     keyed.sort_by(|a, b| a.0.cmp(&b.0));
 
     // Merge consecutive runs of the same key into 1 group.
@@ -431,9 +465,10 @@ pub(crate) fn group_items<'a>(
                 let idx = groups.len() - 1;
                 groups[idx].total += 1;
                 members[idx].push(src);
-                // For headings of the value itself (artist, album), if spellings that differ only in case
-                // are mixed, the heading would flicker each time ascending/descending is switched, depending on the first member. Decide on
-                // the "minimum of the original spellings", which does not depend on the order.
+                // For headings of the value itself (artist, album), if spellings that differ only
+                // in case are mixed, the heading would flicker each time ascending/descending is
+                // switched, depending on the first member. Decide on the "minimum of the original
+                // spellings", which does not depend on the order.
                 if let SortRole::Metadata(field @ (MetadataField::Artist | MetadataField::Album)) =
                     role
                     && let Some(text) = metadata_of(src).and_then(|m| m.display_text(field))
@@ -460,9 +495,10 @@ pub(crate) fn group_items<'a>(
         groups.reverse();
         members.reverse();
     }
-    // For metadata groups, pin folders at the head in both ascending and descending, and no-value at the end
-    // (matching the sort's directories-first and "no-value at the end in both directions"). In ascending order they are already lined up
-    // after the value groups as FOLDER -> NONE in key order, so put them back regardless of direction.
+    // For metadata groups, pin folders at the head in both ascending and descending, and no-value
+    // at the end (matching the sort's directories-first and "no-value at the end in both
+    // directions"). In ascending order they are already lined up after the value groups as FOLDER
+    // -> NONE in key order, so put them back regardless of direction.
     if matches!(role, SortRole::Metadata(_)) {
         if let Some(i) = groups
             .iter()
@@ -506,9 +542,9 @@ mod tests {
     use std::path::PathBuf;
     use std::time::{Duration as StdDuration, SystemTime, UNIX_EPOCH};
 
-    /// The reference time (local). Tests of the date buckets do not use the real time and always pass this.
-    /// Using the real time would change the this-week/last-week judgment by "the day of the week the test was run" and fail on
-    /// CI across a day boundary. 2026-08-05 is a Wednesday.
+    /// The reference time (local). Tests of the date buckets do not use the real time and always
+    /// pass this. Using the real time would change the this-week/last-week judgment by "the day of
+    /// the week the test was run" and fail on CI across a day boundary. 2026-08-05 is a Wednesday.
     fn now() -> DateTime<Local> {
         Local.with_ymd_and_hms(2026, 8, 5, 12, 0, 0).unwrap()
     }
@@ -573,8 +609,8 @@ mod tests {
 
     #[test]
     fn parent_dir_never_joins_a_group() {
-        // If `..` were put into a group, it would move off visible index 0 and `is_protected` (index 0 and
-        // the name is `..`) would stop working, making `..` checkable.
+        // If `..` were put into a group, it would move off visible index 0 and `is_protected`
+        // (index 0 and the name is `..`) would stop working, making `..` checkable.
         assert_eq!(group_key_of(&parent(), None, SortRole::Name, now()), None);
         let items = vec![parent(), file("b.txt", 1, None), file("a.txt", 1, None)];
         let g = group_all(&items, SortRole::Name, false);
@@ -602,8 +638,9 @@ mod tests {
 
     #[test]
     fn name_buckets_follow_the_ascending_name_order() {
-        // Symbols < digits < Latin letters < kana/kanji. Unless this matches the character order of `name_lower`,
-        // the order of the group headings and the order of the contents contradict each other.
+        // Symbols < digits < Latin letters < kana/kanji. Unless this matches the character order of
+        // `name_lower`, the order of the group headings and the order of the contents contradict
+        // each other.
         let items = vec![
             file("あいうえお.txt", 1, None),
             file("apple.txt", 1, None),
@@ -612,7 +649,8 @@ mod tests {
             file("Avocado.txt", 1, None),
         ];
         let g = group_all(&items, SortRole::Name, false);
-        // The label depends on the translation catalog (not initialized in unit tests), so look at the order by key.
+        // The label depends on the translation catalog (not initialized in unit tests), so look at
+        // the order by key.
         assert_eq!(
             g.groups.iter().map(|s| s.key.clone()).collect::<Vec<_>>(),
             vec![
@@ -624,14 +662,16 @@ mod tests {
         );
         // Differences in case go into the same group.
         assert_eq!(g.groups[2].total, 2);
-        // The labels of Latin letters and kana/kanji come out as the first letter itself without going through translation (ASCII in uppercase).
+        // The labels of Latin letters and kana/kanji come out as the first letter itself without
+        // going through translation (ASCII in uppercase).
         assert_eq!(labels(&g)[2], "A");
         assert_eq!(labels(&g)[3], "あ");
     }
 
     #[test]
     fn name_grouping_preserves_the_order_within_a_group() {
-        // It is a stable distribution, so within a group the order of the sorted `base` stays as it is.
+        // It is a stable distribution, so within a group the order of the sorted `base` stays as it
+        // is.
         let items = vec![
             file("ant.txt", 1, None),
             file("apple.txt", 1, None),
@@ -691,7 +731,8 @@ mod tests {
     #[test]
     fn date_buckets_use_the_injected_now() {
         // Based on 2026-08-05 (Wed), 1 item per bucket. Using the real time would move the
-        // this-week/last-week judgment by the day of the week, and CI would fail depending on the day.
+        // this-week/last-week judgment by the day of the week, and CI would fail depending on the
+        // day.
         let items = [
             file("today", 1, at(2026, 8, 5)),
             file("yesterday", 1, at(2026, 8, 4)),
@@ -717,13 +758,14 @@ mod tests {
 
     #[test]
     fn a_future_timestamp_falls_into_today() {
-        // Even if a future date comes from clock skew or a broken archive time, no dedicated bucket is made; it is pulled into "Today".
+        // Even if a future date comes from clock skew or a broken archive time, no dedicated bucket
+        // is made; it is pulled into "Today".
         let f = file("future", 1, at(2030, 1, 1));
         assert_eq!(date_order(f.last_modified, now()), DATE_ORDER_TODAY);
     }
 
-    /// Grouping by created time (#1500) must look at `created`. They are given values different from the modified time, so that
-    /// mixing them up would change the bucket.
+    /// Grouping by created time (#1500) must look at `created`. They are given values different
+    /// from the modified time, so that mixing them up would change the bucket.
     #[test]
     fn created_grouping_uses_created_not_modified() {
         crate::tests::i18n::init_i18n();
@@ -808,8 +850,8 @@ mod tests {
 
     #[test]
     fn group_keys_are_locale_independent() {
-        // The label is locale-dependent but the key does not change. Even if the language is switched, a collapsed group
-        // stays collapsed (because it is identified by key match).
+        // The label is locale-dependent but the key does not change. Even if the language is
+        // switched, a collapsed group stays collapsed (because it is identified by key match).
         let a = group_key_of(&file("apple.txt", 1, None), None, SortRole::Name, now()).unwrap();
         let b = group_key_of(&file("Apricot.txt", 1, None), None, SortRole::Name, now()).unwrap();
         assert_eq!(a, b);
@@ -883,7 +925,8 @@ mod tests {
         g.groups.iter().map(|s| s.key.order).collect()
     }
 
-    /// Even if reversing the order of the groups for descending, the no-value group stays at the end.
+    /// Even if reversing the order of the groups for descending, the no-value group stays at the
+    /// end.
     #[test]
     fn metadata_none_group_stays_last_in_both_directions() {
         crate::tests::i18n::init_i18n();
@@ -904,7 +947,8 @@ mod tests {
         assert_eq!(labels(&desc)[2], crate::fl!("group-metadata-none"));
     }
 
-    /// Whether a value exists is per field. An item with only a title has no value for the shooting date and time.
+    /// Whether a value exists is per field. An item with only a title has no value for the shooting
+    /// date and time.
     #[test]
     fn date_taken_grouping_is_per_field() {
         crate::tests::i18n::init_i18n();
@@ -922,7 +966,8 @@ mod tests {
         assert_eq!(labels(&g)[1], crate::fl!("group-metadata-none"));
     }
 
-    /// Differences in case form the same group. The heading is the original spelling (the first member).
+    /// Differences in case form the same group. The heading is the original spelling (the first
+    /// member).
     #[test]
     fn artist_groups_merge_case_and_keep_original_label() {
         let items = files(3);
@@ -1031,7 +1076,8 @@ mod tests {
         assert_eq!(labels(&g), vec![crate::fl!("group-pages-many")]);
     }
 
-    /// A file with no metadata (not scanned, or scanned with no value) goes into the no-value group.
+    /// A file with no metadata (not scanned, or scanned with no value) goes into the no-value
+    /// group.
     #[test]
     fn unscanned_items_fall_into_none_group() {
         crate::tests::i18n::init_i18n();
@@ -1044,11 +1090,11 @@ mod tests {
         }
     }
 
-    /// A folder is not mixed into "no value"; in a dedicated group it is at the head in both ascending and descending (matching the sort's
-    /// directories-first. A self-review finding).
+    /// A folder is not mixed into "no value"; in a dedicated group it is at the head in both
+    /// ascending and descending (matching the sort's directories-first. A self-review finding).
     ///
-    /// Failing conditions: the folder goes into the no-value group and sinks to the end / the reversal of descending sends the folder
-    /// behind the value groups.
+    /// Failing conditions: the folder goes into the no-value group and sinks to the end / the
+    /// reversal of descending sends the folder behind the value groups.
     #[test]
     fn folders_get_their_own_group_first_in_both_directions() {
         crate::tests::i18n::init_i18n();
@@ -1066,7 +1112,8 @@ mod tests {
         }
     }
 
-    /// 0 pages does not go into the "1 page" band and is no value (because the heading would be false).
+    /// 0 pages does not go into the "1 page" band and is no value (because the heading would be
+    /// false).
     #[test]
     fn zero_pages_fall_into_none_group() {
         let m = sv(paged(0));
@@ -1076,9 +1123,11 @@ mod tests {
         );
     }
 
-    /// Even if spellings that differ only in case are mixed, the heading is the same regardless of the order (ascending/descending).
+    /// Even if spellings that differ only in case are mixed, the heading is the same regardless of
+    /// the order (ascending/descending).
     ///
-    /// Failing condition: deciding the heading by the spelling of the first member -- if the order (`base`) is reversed it flickers to "bob".
+    /// Failing condition: deciding the heading by the spelling of the first member -- if the order
+    /// (`base`) is reversed it flickers to "bob".
     #[test]
     fn value_group_label_does_not_depend_on_member_order() {
         let items = files(2);
