@@ -1,26 +1,27 @@
-//! 「ドライブ」セクション（`drives://`）の中身を供給する読み取り専用の疑似 FS。
+//! A read-only pseudo file system that supplies the contents of the "Drives" section
+//! (`drives://`).
 //!
-//! ツリーの「ドライブ」セクション見出しを ListView で開いたとき、ローカルドライブの
-//! 一覧を項目として列挙する（#656）。旧「PC」シェルノードの置き換えで、実 FS を持たず
-//! ローカル FS の `list_drives()` を束ねる合成ビュー。ツリーのセクション子構築
-//! （`build_tree_roots`）と同一ソースから列挙する。
+//! When the tree's "Drives" section heading is opened in the ListView, it lists the local drives
+//! as items (#656). It replaces the old "PC" shell node: a synthetic view that has no real file
+//! system of its own and bundles the local file system's `list_drives()`. It lists from the same
+//! source as the tree's section-child construction (`build_tree_roots`).
 //!
-//! 読み取り専用（`as_writable` / `as_compressible` は `None`）。
+//! Read-only (`as_writable` / `as_compressible` are `None`).
 
 use crate::domain::file_system::{FileItem, FileSystem, FileType};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-/// `drives://` 疑似パス本体。
+/// The pseudo path of `drives://` itself.
 pub const DRIVES_ROOT_PATH: &str = "drives://";
 
-/// パスの Explorer 表示名（`SHGFI_DISPLAYNAME`）を取得する。
-/// ドライブはボリュームラベル付き（例: 「ローカル ディスク (C:)」#656）、特殊フォルダーは
-/// `desktop.ini` 準拠のローカライズ名（「デスクトップ」等 #657）を返す。
-/// 取得できない場合は None（呼び出し側で生パス文字列等へフォールバック）。
+/// Gets the Explorer display name (`SHGFI_DISPLAYNAME`) of a path.
+/// A drive returns its name with the volume label (e.g. `ローカル ディスク (C:)`, #656), and a
+/// special folder returns the localized name based on `desktop.ini` (`デスクトップ` etc., #657).
+/// Returns None when it cannot be obtained (the caller falls back to the raw path string etc.).
 ///
-/// 実パスへアクセスするため、未準備メディア・切断ドライブでブロックし得る呼び出し元は
-/// [`with_fail_critical_errors`] で包むこと。
+/// Because it accesses the real path, a caller that can block on unready media or a disconnected
+/// drive must wrap it in [`with_fail_critical_errors`].
 pub(crate) fn shell_display_name(path: &str) -> Option<String> {
     use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
     use windows::Win32::UI::Shell::{SHFILEINFOW, SHGFI_DISPLAYNAME, SHGetFileInfoW};
@@ -48,10 +49,11 @@ pub(crate) fn shell_display_name(path: &str) -> Option<String> {
     }
 }
 
-/// このスレッドのエラーモードを一時的に `SEM_FAILCRITICALERRORS` にして `f` を実行する。
-/// 未準備のリムーバブル/リモートドライブ（メディア無し USB・CD、切断されたマップドライブ）
-/// へのシェル API アクセスが「ディスクを挿入してください」ダイアログを出したり長時間
-/// ブロックしないようにする（未準備アクセスは即エラーで返る）。実行後に元へ戻す。
+/// Runs `f` with this thread's error mode temporarily set to `SEM_FAILCRITICALERRORS`.
+/// This keeps shell API access to an unready removable / remote drive (a USB drive or CD with no
+/// media, a disconnected mapped drive) from showing the "Please insert a disk" dialog or blocking
+/// for a long time (an unready access returns an error immediately). The mode is restored
+/// afterwards.
 pub(crate) fn with_fail_critical_errors<T>(f: impl FnOnce() -> T) -> T {
     use windows::Win32::System::Diagnostics::Debug::{
         SEM_FAILCRITICALERRORS, SetThreadErrorMode, THREAD_ERROR_MODE,
@@ -67,13 +69,13 @@ pub(crate) fn with_fail_critical_errors<T>(f: impl FnOnce() -> T) -> T {
     result
 }
 
-/// 「ドライブ」セクション（`drives://`）直下の項目を構築する（#656 / #664）。
+/// Builds the items directly under the "Drives" section (`drives://`) (#656 / #664).
 ///
-/// ローカルドライブ一覧をボリュームラベル付きシェル表示名で列挙する。名前は
-/// `list_drives()` が返すドライブ文字順を保ち、未準備ドライブでのダイアログ/ブロック
-/// 防止は [`with_fail_critical_errors`] に委譲する。統合疑似 FS
-/// [`SectionRootFileSystem`](crate::infrastructure::section_root_filesystem) へ
-/// クロージャで注入される。
+/// Lists the local drives by their shell display names with the volume label. The names keep the
+/// drive-letter order that `list_drives()` returns, and preventing the dialog / blocking on an
+/// unready drive is delegated to [`with_fail_critical_errors`]. It is injected as a closure into
+/// the unified pseudo file system
+/// [`SectionRootFileSystem`](crate::infrastructure::section_root_filesystem).
 pub fn build_drives_children(local_fs: &Arc<dyn FileSystem>) -> Vec<FileItem> {
     let drives = local_fs.list_drives().unwrap_or_default();
     with_fail_critical_errors(|| {
@@ -102,20 +104,21 @@ mod tests {
 
     #[test]
     fn test_lists_local_drives() {
-        // MockFileSystem::list_drives は既定で ["C:\\"] を返す。
+        // MockFileSystem::list_drives returns ["C:\\"] by default.
         let local: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec!["C:\\"]));
         let items = build_drives_children(&local);
         assert_eq!(items.len(), 1);
-        // 名前はシェル表示名（環境依存: 「ローカル ディスク (C:)」等）。取得不能時は
-        // 生ドライブ文字列へフォールバックするため、いずれにせよ空にはならない。
+        // The name is the shell display name (environment-dependent: `ローカル ディスク (C:)`
+        // etc.). When it cannot be obtained it falls back to the raw drive string, so it is never
+        // empty either way.
         assert!(!items[0].name.is_empty());
         assert!(items.iter().all(|i| i.file_type == FileType::Directory));
         assert_eq!(items[0].path, PathBuf::from("C:\\"));
     }
 
-    /// 複数台のとき、`list_drives()` が返したドライブ文字順をそのまま保つこと。
-    /// セクションは名前ソートしない（`preserves_listing_order`）ので、ここで並べ替えたり
-    /// 取りこぼしたりすると DriveBar と一覧の並びが食い違う。
+    /// With several drives, the drive-letter order returned by `list_drives()` must be kept as it
+    /// is. The section does not sort by name (`preserves_listing_order`), so reordering or missing
+    /// a drive here would make the DriveBar and the list disagree on order.
     #[test]
     fn test_lists_every_drive_in_source_order() {
         let local: Arc<dyn FileSystem> = local_with_drives(vec!["C:\\", "D:\\", "Z:\\"]);
@@ -130,8 +133,9 @@ mod tests {
         );
     }
 
-    /// 項目のメタデータは疑似ディレクトリとして固定（サイズ 0・更新日時なし・属性 0）。
-    /// 表示名は環境依存だが、シェル解決に失敗しても生ドライブ文字列へ落ちるので空にならない。
+    /// The item metadata is fixed as a pseudo directory (size 0, no modification time, attributes
+    /// 0). The display name is environment-dependent, but even if shell resolution fails it falls
+    /// back to the raw drive string, so it is never empty.
     #[test]
     fn test_items_are_directories_without_metadata() {
         let local: Arc<dyn FileSystem> = local_with_drives(vec!["C:\\", "D:\\"]);
@@ -144,15 +148,16 @@ mod tests {
         }
     }
 
-    /// ドライブが 1 台も無ければ空（セクション見出しは出るが中身は 0 件）。
+    /// With no drives at all the list is empty (the section heading appears but has 0 items).
     #[test]
     fn test_no_drives_lists_nothing() {
         let local: Arc<dyn FileSystem> = local_with_drives(vec![]);
         assert!(build_drives_children(&local).is_empty());
     }
 
-    /// `list_drives()` が失敗しても空一覧で返すこと（`unwrap_or_default`）。ここで
-    /// panic やエラー伝播に変わると、セクションを開いただけでナビゲーションが落ちる。
+    /// Even if `list_drives()` fails, an empty list must be returned (`unwrap_or_default`). If this
+    /// changed to a panic or error propagation, merely opening the section would bring navigation
+    /// down.
     #[test]
     fn test_list_drives_error_lists_nothing() {
         let mock = local_with_drives(vec!["C:\\", "D:\\"]);
