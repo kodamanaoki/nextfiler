@@ -1,358 +1,386 @@
-# 設定・構成 詳細仕様
+# Configuration Detailed Specification
 
-アプリケーション設定（`AppConfig`）のデータモデル・永続化フォーマット・設定ダイアログの構成、
-および設定変更が UI に反映される経路をまとめる。
+This document covers the application settings (`AppConfig`): the data model, the persistence
+format, the layout of the settings dialog, and the route by which a settings change reaches the UI.
 
-設定はクリーンアーキテクチャの 3 レイヤーに分かれて実装されている。
+Settings are implemented across the three layers of the clean architecture.
 
-| レイヤー | 実体 | 役割 |
+| Layer | Implementation | Role |
 | --- | --- | --- |
-| Domain | `src/domain/config.rs` | 設定スキーマ（`AppConfig` と関連構造体）・`ConfigStore` トレイト・スキーマバージョン定数 |
-| Infrastructure | `src/infrastructure/config_repository.rs` | TOML ファイルの読み書き（`ConfigStore` の実装） |
-| Presentation | `src/presentation/dialogs/settings_dialog/` | 設定ダイアログ（ユーザーが設定値を編集する UI） |
+| Domain | `src/domain/config.rs` | The settings schema (`AppConfig` and its related structs), the `ConfigStore` trait, and the schema version constant |
+| Infrastructure | `src/infrastructure/config_repository.rs` | Reading and writing the TOML file (the implementation of `ConfigStore`) |
+| Presentation | `src/presentation/dialogs/settings_dialog/` | The settings dialog (the UI in which the user edits setting values) |
 
 ---
 
-## 1. Config データモデル
+## 1. Config Data Model
 
 ### 1.1 AppConfig
 
-`src/domain/config.rs` の `AppConfig` がアプリ全体の設定を保持するルート構造体。
-TOML へ直接シリアライズ／デシリアライズされる。
+`AppConfig` in `src/domain/config.rs` is the root struct that holds the settings of the whole
+application. It is serialized to and deserialized from TOML directly.
 
-| フィールド | 型 | 意味 |
+| Field | Type | Meaning |
 | --- | --- | --- |
-| `version` | `u32` | 設定スキーマのバージョン番号。欠如時は `0`（version 導入前）とみなす。詳細は [2.3](#23-スキーマバージョニング) |
-| `window` | `WindowConfig` | ウィンドウの位置・サイズ・ペイン／タブの状態。`Option` ではないが `[window]` セクションを省略してよい（欠けたキーは既定値。[2.2](#22-読み書きフロー) の「エラーハンドリング方針」） |
-| `language` | `Option<String>` | UI 言語コード（`"ja"` / `"en"`）。`None` ならシステムロケールから決定 |
-| `theme` | `Option<ThemeConfig>` | テーマ（配色モード）とフォント設定、描画効果（#1421）と交互行色（#1430） |
-| `history` | `Option<HistoryConfig>` | ナビゲーション履歴・アドレスバー入力履歴 |
-| `sharepoint` | `Option<SharePointConfig>` | SharePoint の OAuth クライアント情報 |
-| `onedrive` | `Option<OneDriveConfig>` | OneDrive の OAuth クライアント情報 |
-| `google_drive` | `Option<GoogleDriveConfig>` | Google Drive の OAuth クライアント情報と、ネイティブ形式の書き出し形式（#1885） |
-| `dropbox` | `Option<DropboxConfig>` | Dropbox の OAuth クライアント情報 |
-| `box` | `Option<BoxConfig>` | Box の OAuth クライアント情報。`box` は Rust の予約語のためフィールド名は `box_storage` とし、`#[serde(rename = "box")]` で TOML セクション名を `[box]` にしている |
-| `pcloud` | `Option<PCloudConfig>` | pCloud の設定（#2534）。`enabled` だけ（資格情報は埋め込みの公開 `client_id` なので持たない） |
-| `registered_folders` | `Option<Vec<RegisteredFolder>>` | 登録フォルダー（ブックマーク）。詳細は [登録フォルダー仕様](registered_folders.md) |
-| `tab_decorations` | `Option<Vec<TabDecorationEntry>>` | タブの色分け・カスタム名（#1437）。`{path, color, label}` の配列で、`path` は `VirtualPath::to_canonical_url()`。詳細は [1.2](#12-サブ構造体) |
-| `pinned_folders` | `Option<Vec<String>>` | 左ペイン「ピン留め」セクションのピン一覧（`VirtualPath` の正規 URL 文字列）。登録フォルダーとは独立した別管理。詳細は [1.2](#12-サブ構造体) |
-| `folder_views` | `Option<BTreeMap<String, ViewProperties>>` | フォルダー単位のビュー設定。キーは `VirtualPath::to_canonical_url()`。詳細は [1.2](#12-サブ構造体) |
-| `view_defaults` | `Option<ViewProperties>` | ビュー設定のグローバル既定（`folder_views` の一段上のフォールバック）。詳細は [1.2](#12-サブ構造体) |
-| `keybindings` | `Option<BTreeMap<String, KeybindingEntry>>` | キーバインディングのカスタマイズ。`"chord" = "コマンド名"`（`KeybindingEntry::Command`、全文脈で再定義。`"X K"` の空白区切りは二段ストローク）と、サブテーブル `[keybindings.list]` / `[keybindings.tree]`（`KeybindingEntry::Section`、その scope だけを置き換え。`#[serde(untagged)]`）のマップで既定の割当を上書きする（#1351）。詳細は [キーボード操作仕様](keyboard.md) |
-| `keyboard_layout` | `Option<String>` | 既定キーバインドの配列差を選ぶ配列（`"jis"` / `"us"`、未知の値は JIS）。`None` なら初回起動時に判定して保存し、以後は保存値に従う（#1529）。詳細は [keyboard.md § キーバインディングのカスタマイズ](keyboard.md#キーバインディングのカスタマイズ41) |
-| `incremental_search` | `Option<IncrementalSearchConfig>` | インクリメンタルサーチの起動修飾キー（`[incremental_search]` の `forward` / `backward`。`Ctrl`/`Alt`/`Shift` の組み合わせか `"none"`。未設定は `Shift` / `Ctrl+Shift`。#2585 で正方向の既定を `Ctrl` から移した）。予約帯もこれに追随する（#1380）。詳細は [incremental_search.md § 起動修飾キーの設定](incremental_search.md#起動修飾キーの設定1380)。同じセクションの `match_mode` で一致方式（`"prefix"` 前方一致・既定 / `"substring"` 部分一致）を選ぶ（#1469、[§ 一致方式の設定](incremental_search.md#一致方式の設定1469)） |
-| `zip_filename_encoding` | `Option<u32>` | 書庫のエントリ名復号に使う Windows コードページ番号（形式が自分の既定を申告していなければこれが既定）。詳細は [1.3](#13-zip_filename_encoding-の初回確定) |
-| `last_compress_format` | `Option<String>` | 圧縮コマンドで前回選んだアーカイブ形式（`"zip"` / `"7z"` / `"tar"` / `"tar.gz"` / `"tar.bz2"` / `"tar.xz"` / `"tar.zst"`）。次回の初期選択に使う。未設定・未知の値は ZIP 扱い。設定ダイアログには出さず、圧縮を実行するたびに更新される。詳細は [圧縮コマンド](commands.md#圧縮) |
-| `last_compress_level` | `Option<String>` | 圧縮コマンドで前回選んだ圧縮レベル（`"store"` / `"fastest"` / `"fast"` / `"normal"` / `"good"` / `"best"`）。次回の初期選択に使う。未設定・未知の値は「標準」扱い。形式ごとに別々には覚えない。設定ダイアログには出さず、レベルを出す形式で圧縮を実行するたびに更新される。詳細は [圧縮コマンド](commands.md#圧縮) |
-| `last_create_dir_enter_created` | `Option<bool>` | 新規フォルダー作成コマンドで前回チェックが入っていたか（「作成後にこのフォルダーを開く」）。次回の初期値に使う。未設定は偽＝従来どおり作った場所に留まる。設定ダイアログには出さず、フォルダーを作成して値が変わったときだけ更新される。詳細は [作成したフォルダーへ進入](commands.md#作成したフォルダーへ進入) |
-| `last_extract_skip_single_root` | `Option<bool>` | 展開コマンドで前回チェックが入っていたか（「中身が単一のフォルダーなら、その階層を作らない」）。次回の初期値に使う。未設定は偽＝従来どおり階層を作る。設定ダイアログには出さず、展開を実行して値が変わったときだけ更新される。**剥がせる書庫かどうかの判定は展開側が持つ**ので、ここに入るのは利用者の意思だけである。詳細は [展開コマンド](commands.md#展開) |
-| `batch_rename_presets` | `Option<Vec<BatchRenamePresetConfig>>` | 一括リネームダイアログの名前付きプリセット（配列＝ドロップダウンの並び順＝保存順）。設定ダイアログには出さず、ダイアログで保存・削除したときだけ更新される。詳細は [1.22](#122-一括リネームのプリセットbatch_rename_presets) |
-| `mark_pattern_presets` | `Option<Vec<MarkPatternPresetConfig>>` | パターンでマーク（`G`）の名前付きプリセット（配列＝ポップアップの並び順＝保存順）。詳細は [1.25](#125-パターンマークのプリセットmark_pattern_presets) |
-| `saved_filters` | `Option<Vec<SavedFilterConfig>>` | 保存可能フィルターの名前付きプリセット（配列＝設定パネルの一覧の並び順＝保存順）。詳細は [1.33](#133-保存可能フィルターのプリセットsaved_filters) |
-| `update_check` | `Option<UpdateCheckConfig>` | 起動時の更新チェック（有効/無効と前回チェック時刻）。詳細は [1.4](#14-更新チェックupdate_check) |
-| `resident` | `Option<ResidentConfig>` | 常駐運用（トレイ格納・グローバルホットキー。#1441）。セクションごと無い設定ファイルは既定（トレイ格納なし・ホットキーなし）として扱う。詳細は [1.32](#132-常駐運用resident) |
-| `jump_list` | `Option<JumpListConfig>` | タスクバーのジャンプリスト。詳細は [1.5](#15-ジャンプリストjump_list) |
-| `editor` | `Option<EditorConfig>` | `E` で開くエディターの明示指定と、複数選択時の扱い。詳細は [1.21](#121-エディターeditor) |
-| `diff` | `Option<DiffConfig>` | 「差分ツールで比較」が起動する外部ツールの明示指定。未設定なら WinMerge を自動検出する。詳細は [1.35](#135-差分ツールdiff) |
-| `viewer` | `Option<ViewerConfig>` | `V` で開く閲覧専用アプリ（ビューアー）の登録と、拡張子パターン別の振り分け。詳細は [1.6](#16-ビューアーviewer) |
-| `open_rules` | `Option<Vec<LaunchRuleConfig>>` | `X` / Enter / ダブルクリックで開くアプリの、ファイル名パターン別の振り分け（配列＝評価順）。一致する行が無ければ Windows の関連付けで開く。1 行に 2 件以上のアプリを書くと実行時に選択メニューが出る（#1919）。詳細は [1.23](#123-開くアプリの振り分けopen_rules) |
-| `user_commands` | `Option<Vec<UserCommandConfig>>` | `Ctrl+U` のランチャー（と `context_menus` を書いた登録は右クリックメニュー）に並べるユーザー定義外部コマンドの登録（配列＝ランチャーの並び順）。`patterns` を書いた登録は対象のファイル名に一致したときだけ、`when` を書いた登録は対象が条件（ItemCondition）に一致したときだけ並ぶ。`steps` を書いた登録は外部プログラムの代わりに内蔵コマンドを順に実行する。詳細は [1.7](#17-ユーザー定義外部コマンドuser_commands) |
-| `user_command` | `Option<UserCommandOptionsConfig>` | ユーザー定義外部コマンド全体に掛かる設定（#1345）。登録の配列 `user_commands` とは別のセクション。セクションごと無い設定ファイルは既定として扱う。詳細は [1.27](#127-ユーザーコマンド全体の設定user_command) |
-| `file_colors` | `Option<FileColorConfig>` | 拡張子別の色分け・隠しファイルの淡色表示・偽装名の警告色・経過時間の色分け・属性の色分け。詳細は [1.8](#18-一覧の色分けfile_colors) |
-| `overlays` | `Option<OverlayConfig>` | アイテム状態オーバーレイ（Git 等の状態バッジ）。詳細は [1.9](#19-アイテム状態オーバーレイoverlays) |
-| `tags` | `Option<TagConfig>` | ファイルタグ（#641 / #1317）の表示の可否。タグの実データは `config.toml` ではなく `tags.toml`。詳細は [1.37](#137-タグtags) |
-| `migemo` | `Option<MigemoConfig>` | ローマ字で日本語ファイル名を引くインクリメンタルサーチ（migemo）。詳細は [1.10](#110-migemomigemo) |
-| `search` | `Option<SearchConfig>` | `search://` の実行（Everything の索引を使うか）。詳細は [1.31](#131-検索search) |
-| `panes` | `Option<PaneConfig>` | 非アクティブペインの減光（オプトイン）。詳細は [1.11](#111-ペインの見せ方panes) |
-| `sort` | `Option<SortConfig>` | 並べ替えの共通設定（自然順ソート）。詳細は [1.12](#112-並べ替えsort) |
-| `filter` | `Option<FilterConfig>` | 即時フィルターの共通設定（「上へ」でまず解除するか）と、全フォルダー共通の常時非表示パターン。詳細は [1.13](#113-即時フィルターと常時非表示filter) |
-| `columns` | `Option<ColumnsConfig>` | 詳細表示の列の共通設定（常時オートフィット・列の自動非表示）。詳細は [1.26](#126-詳細表示の列columns) |
-| `navigation` | `Option<NavigationConfig>` | マウス・カーソルによる移動の既定動作（余白のダブルクリックで「上へ」）。詳細は [1.17](#117-移動の既定動作navigation) |
-| `mouse_gestures` | `Option<MouseGestureConfig>` | 一覧・ツリーの右ドラッグによるマウスジェスチャ（有効/無効・行の上での既定動作・方向列とコマンドの割当）。詳細は [1.34](#134-マウスジェスチャmouse_gestures) |
-| `command_bar` | `Option<CommandBarConfig>` | コマンドバーに並べるコマンド（帯へ直接置く列と「…」へ収める列）。詳細は [1.38](#138-コマンドバーcommand_bar) |
-| `preview` | `Option<PreviewConfig>` | プレビューのファイル送りで、フォルダーの端まで送ったとき隣のフォルダーへ続けて閲覧するか（オプトイン）と、スライドショーの間隔、自動読み込みの除外パターン。詳細は [1.30](#130-プレビューpreview) |
-| `file_operations` | `Option<FileOperationsConfig>` | コピー / 移動の振る舞い（アクセス権・フォルダーの更新日時・無人モード）。詳細は [1.18](#118-コピー--移動の振る舞いfile_operations) |
-| `confirmations` | `Option<ConfirmationsConfig>` | 操作前に確認を出すか（種別ごと）と、コピー / 移動の宛先を確認するか、マークが無いまま操作を起こしたときの既定動作。詳細は [1.19](#119-操作確認ポリシーconfirmations) |
-| `watch` | `Option<WatchConfig>` | ディレクトリ監視（自動更新）のチューニング。詳細は [1.14](#114-自動更新watch) |
-| `icons` | `Option<IconConfig>` | アイコン取得の応答性チューニング（簡易モード・拡張子指定・タイムアウト）。詳細は [1.16](#116-アイコンicons) |
-| `network` | `Option<NetworkConfig>` | ネットワーク共有の到達性の事前チェック（TCP 445 を試す予算）。詳細は [1.36](#136-ネットワーク到達性の事前チェックnetwork) |
+| `version` | `u32` | The version number of the settings schema. When absent it is treated as `0` (before the version was introduced). See [2.3](#23-スキーマバージョニング) |
+| `window` | `WindowConfig` | The window position and size and the pane / tab state. It is not an `Option`, but the `[window]` section may be omitted (a missing key takes its default; see "Error handling policy" in [2.2](#22-読み書きフロー)) |
+| `language` | `Option<String>` | The UI language code (`"ja"` / `"en"`). `None` means it is decided from the system locale |
+| `theme` | `Option<ThemeConfig>` | The theme (color mode) and font settings, the rendering effects (#1421), and the alternating row color (#1430) |
+| `history` | `Option<HistoryConfig>` | The navigation history and the address bar input history |
+| `sharepoint` | `Option<SharePointConfig>` | The OAuth client information for SharePoint |
+| `onedrive` | `Option<OneDriveConfig>` | The OAuth client information for OneDrive |
+| `google_drive` | `Option<GoogleDriveConfig>` | The OAuth client information for Google Drive, and the export formats for native formats (#1885) |
+| `dropbox` | `Option<DropboxConfig>` | The OAuth client information for Dropbox |
+| `box` | `Option<BoxConfig>` | The OAuth client information for Box. Because `box` is a reserved word in Rust, the field is named `box_storage`, and `#[serde(rename = "box")]` makes the TOML section name `[box]` |
+| `pcloud` | `Option<PCloudConfig>` | The pCloud settings (#2534). Only `enabled` (there are no credentials, because the public `client_id` is embedded) |
+| `registered_folders` | `Option<Vec<RegisteredFolder>>` | The bookmarks. See the [bookmarks specification](registered_folders.md) |
+| `tab_decorations` | `Option<Vec<TabDecorationEntry>>` | The tab colors and custom names (#1437). An array of `{path, color, label}`, where `path` is `VirtualPath::to_canonical_url()`. See [1.2](#12-サブ構造体) |
+| `pinned_folders` | `Option<Vec<String>>` | The list of pins in the left pane's Pinned section (canonical URL strings of `VirtualPath`). Managed separately and independently of the bookmarks. See [1.2](#12-サブ構造体) |
+| `folder_views` | `Option<BTreeMap<String, ViewProperties>>` | The per-folder view settings. The key is `VirtualPath::to_canonical_url()`. See [1.2](#12-サブ構造体) |
+| `view_defaults` | `Option<ViewProperties>` | The global default of the view settings (the fallback one level above `folder_views`). See [1.2](#12-サブ構造体) |
+| `keybindings` | `Option<BTreeMap<String, KeybindingEntry>>` | The customization of the key bindings. It overrides the default assignments with a map of `"chord" = "command name"` (`KeybindingEntry::Command`, redefined in every context; a space-separated `"X K"` is a two-stroke sequence) and the sub-tables `[keybindings.list]` / `[keybindings.tree]` (`KeybindingEntry::Section`, which replace only that scope; `#[serde(untagged)]`) (#1351). See the [keyboard operation specification](keyboard.md) |
+| `keyboard_layout` | `Option<String>` | The layout that selects the layout differences of the default key bindings (`"jis"` / `"us"`; an unknown value is JIS). With `None` it is determined and saved on the first launch, and from then on the saved value is followed (#1529). See [keyboard.md § Customizing key bindings](keyboard.md#キーバインディングのカスタマイズ41) |
+| `incremental_search` | `Option<IncrementalSearchConfig>` | The modifier keys that start incremental search (`forward` / `backward` in `[incremental_search]`; a combination of `Ctrl` / `Alt` / `Shift`, or `"none"`. When unset they are `Shift` / `Ctrl+Shift`; #2585 moved the forward default from `Ctrl`). The reserved band follows it (#1380). See [incremental_search.md § Configuring the start modifier keys](incremental_search.md#起動修飾キーの設定1380). The `match_mode` of the same section selects the match method (`"prefix"` prefix match, the default / `"substring"` substring match) (#1469, [§ Configuring the match method](incremental_search.md#一致方式の設定1469)) |
+| `zip_filename_encoding` | `Option<u32>` | The Windows code page number used to decode entry names of an archive (the default unless the format declares its own default). See [1.3](#13-zip_filename_encoding-の初回確定) |
+| `last_compress_format` | `Option<String>` | The archive format chosen last in the compress command (`"zip"` / `"7z"` / `"tar"` / `"tar.gz"` / `"tar.bz2"` / `"tar.xz"` / `"tar.zst"`). Used for the next initial selection. Unset and unknown values are treated as ZIP. It is not shown in the settings dialog, and is updated each time a compression is run. See [the Compress section of commands.md](commands.md) |
+| `last_compress_level` | `Option<String>` | The compression level chosen last in the compress command (`"store"` / `"fastest"` / `"fast"` / `"normal"` / `"good"` / `"best"`). Used for the next initial selection. Unset and unknown values are treated as "Normal". It is not remembered separately for each format. It is not shown in the settings dialog, and is updated each time a compression is run in a format that offers a level. See [the Compress section of commands.md](commands.md) |
+| `last_create_dir_enter_created` | `Option<bool>` | Whether the check box was checked last time in the new folder command ("Open this folder after creating it"). Used for the next initial value. Unset is false = stay where the folder was created, as before. It is not shown in the settings dialog, and is updated only when the value changes as a result of creating a folder. See [the "Enter the created folder" section of commands.md](commands.md) |
+| `last_extract_skip_single_root` | `Option<bool>` | Whether the check box was checked last time in the extract command ("If the contents are a single folder, do not create that level"). Used for the next initial value. Unset is false = create the level, as before. It is not shown in the settings dialog, and is updated only when the value changes as a result of an extraction. **Whether an archive can be stripped is decided on the extraction side**, so what is stored here is only the user's intent. See [the Extract section of commands.md](commands.md) |
+| `batch_rename_presets` | `Option<Vec<BatchRenamePresetConfig>>` | The named presets of the batch rename dialog (array order = drop-down order = saved order). It is not shown in the settings dialog, and is updated only when a preset is saved or deleted in the dialog. See [1.22](#122-一括リネームのプリセットbatch_rename_presets) |
+| `mark_pattern_presets` | `Option<Vec<MarkPatternPresetConfig>>` | The named presets of Mark by Pattern (`G`) (array order = popup order = saved order). See [1.25](#125-パターンマークのプリセットmark_pattern_presets) |
+| `saved_filters` | `Option<Vec<SavedFilterConfig>>` | The named presets of the savable filter (array order = order of the list in the settings panel = saved order). See [1.33](#133-保存可能フィルターのプリセットsaved_filters) |
+| `update_check` | `Option<UpdateCheckConfig>` | The update check at startup (enabled / disabled and the time of the last check). See [1.4](#14-更新チェックupdate_check) |
+| `resident` | `Option<ResidentConfig>` | Resident operation (storing in the tray and the global hotkey; #1441). A settings file with no such section is treated as the default (no storing in the tray, no hotkey). See [1.32](#132-常駐運用resident) |
+| `jump_list` | `Option<JumpListConfig>` | The taskbar jump list. See [1.5](#15-ジャンプリストjump_list) |
+| `editor` | `Option<EditorConfig>` | The explicit choice of the editor opened with `E`, and the handling of a multiple selection. See [1.21](#121-エディターeditor) |
+| `diff` | `Option<DiffConfig>` | The explicit choice of the external tool that "Compare with Diff Tool" launches. When unset, WinMerge is detected automatically. See [1.35](#135-差分ツールdiff) |
+| `viewer` | `Option<ViewerConfig>` | The registration of the view-only app (viewer) opened with `V`, and the dispatch by extension pattern. See [1.6](#16-ビューアーviewer) |
+| `open_rules` | `Option<Vec<LaunchRuleConfig>>` | The dispatch, by file name pattern, of the app opened with `X` / Enter / double-click (array = evaluation order). When no row matches, the file is opened with the Windows association. A row that lists two or more apps shows a selection menu at run time (#1919). See [1.23](#123-開くアプリの振り分けopen_rules) |
+| `user_commands` | `Option<Vec<UserCommandConfig>>` | The registration of user-defined external commands listed in the `Ctrl+U` launcher (and, for registrations with `context_menus`, in the right-click menu) (array = launcher order). A registration with `patterns` is listed only when the target file name matches; one with `when` only when the target matches the condition (ItemCondition). A registration with `steps` runs built-in commands in order instead of an external program. See [1.7](#17-ユーザー定義外部コマンドuser_commands) |
+| `user_command` | `Option<UserCommandOptionsConfig>` | The settings that apply to the user-defined external commands as a whole (#1345). A section separate from the registration array `user_commands`. A settings file with no such section is treated as the default. See [1.27](#127-ユーザーコマンド全体の設定user_command) |
+| `file_colors` | `Option<FileColorConfig>` | The coloring by extension, the dimmed display of hidden files, the warning color for disguised names, the coloring by elapsed time, and the coloring by attribute. See [1.8](#18-一覧の色分けfile_colors) |
+| `overlays` | `Option<OverlayConfig>` | The item state overlays (state badges such as Git). See [1.9](#19-アイテム状態オーバーレイoverlays) |
+| `tags` | `Option<TagConfig>` | Whether to show file tags (#641 / #1317). The actual tag data is in `tags.toml`, not `config.toml`. See [1.37](#137-タグtags) |
+| `migemo` | `Option<MigemoConfig>` | Incremental search that finds Japanese file names from romaji (migemo). See [1.10](#110-migemomigemo) |
+| `search` | `Option<SearchConfig>` | The execution of `search://` (whether to use the Everything index). See [1.31](#131-検索search) |
+| `panes` | `Option<PaneConfig>` | The dimming of the inactive pane (opt-in). See [1.11](#111-ペインの見せ方panes) |
+| `sort` | `Option<SortConfig>` | The common sort settings (natural sort). See [1.12](#112-並べ替えsort) |
+| `filter` | `Option<FilterConfig>` | The common settings of the quick filter (whether "Up" first clears it) and the always-hidden patterns shared by all folders. See [1.13](#113-即時フィルターと常時非表示filter) |
+| `columns` | `Option<ColumnsConfig>` | The common settings of the columns of the details view (always auto-fit, and automatic hiding of columns). See [1.26](#126-詳細表示の列columns) |
+| `navigation` | `Option<NavigationConfig>` | The default behavior of navigation by mouse and cursor ("Up" on a double-click in the blank area). See [1.17](#117-移動の既定動作navigation) |
+| `mouse_gestures` | `Option<MouseGestureConfig>` | The mouse gestures by right-drag in the list and the tree (enabled / disabled, the default behavior over a row, and the assignment of direction sequences to commands). See [1.34](#134-マウスジェスチャmouse_gestures) |
+| `command_bar` | `Option<CommandBarConfig>` | The commands listed in the command bar (the ones placed directly on the band and the ones stored under "..."). See [1.38](#138-コマンドバーcommand_bar) |
+| `preview` | `Option<PreviewConfig>` | Whether, when file stepping in the preview reaches the end of a folder, browsing continues into the adjacent folder (opt-in), the slideshow interval, and the exclude patterns for auto-loading. See [1.30](#130-プレビューpreview) |
+| `file_operations` | `Option<FileOperationsConfig>` | The behavior of copy / move (permissions, folder modification times, unattended mode). See [1.18](#118-コピー--移動の振る舞いfile_operations) |
+| `confirmations` | `Option<ConfirmationsConfig>` | Whether to show a confirmation before an operation (per kind), whether to confirm the destination of a copy / move, and the default behavior when an operation is started with no marks. See [1.19](#119-操作確認ポリシーconfirmations) |
+| `watch` | `Option<WatchConfig>` | The tuning of directory watching (automatic refresh). See [1.14](#114-自動更新watch) |
+| `icons` | `Option<IconConfig>` | The responsiveness tuning of icon retrieval (simple mode, extension list, timeout). See [1.16](#116-アイコンicons) |
+| `network` | `Option<NetworkConfig>` | The pre-check of the reachability of a network share (the budget for trying TCP 445). See [1.36](#136-ネットワーク到達性の事前チェックnetwork) |
 
-> `#[derive(Default)]` を持ち、すべてのフィールドが欠けてもデフォルト値で動作する。
-> `Option<T>` または `#[serde(default)]` のフィールドは、設定ファイルに無くても
-> 既存ファイルを壊さずに後から追加できる（破壊的でない変更）。
+> It has `#[derive(Default)]`, and it works with default values even when every field is missing.
+> A field that is `Option<T>` or `#[serde(default)]` can be added later without breaking an
+> existing file even if it is absent from the settings file (a non-breaking change).
 
-### 1.2 サブ構造体
+### 1.2 Sub-structs
 
 #### WindowConfig
 
-ウィンドウの状態を保持する。アプリ終了時の状態を次回起動時に復元するために使う。位置・大きさ・
-最大化が書かれるのはウィンドウを閉じたとき（`WM_DESTROY`）・トレイへ格納したとき（#1441）・Windows の
-サインアウト／シャットダウン／再起動（`WM_ENDSESSION`、#2194。ウィンドウは閉じられないので、その時点の
-全ウィンドウを最後にアクティブだったものを最後に書く）。タブ列・分割位置・表示トグルは、登録フォルダーや
-接続の確定など実行中の保存でも書かれる。
+Holds the state of the window. It is used to restore the state at exit on the next launch. The
+position, size and maximized state are written when the window is closed (`WM_DESTROY`), when it is
+stored in the tray (#1441), and at a Windows sign-out / shutdown / restart (`WM_ENDSESSION`, #2194;
+the windows are not closed, so all the windows at that moment are written, the one that was active
+last being written last). The tab list, the splitter position and the display toggles are also
+written by saves during a run, such as when a bookmark or a connection is confirmed.
 
-| フィールド | 型 | 既定 | 意味 |
+| Field | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `x` / `y` | `i32` | `100` / `100` | ウィンドウ左上座標。`GetWindowPlacement` の `rcNormalPosition` 由来の**ワークスペース座標**（実ピクセル）で、復元も `SetWindowPlacement` で行う。**起動時に画面外でないか検証**し、どのモニターにも載っていなければ主モニター中央へ復帰する（設定は書き換えない。[UI 仕様](../ui/layout.md#ウィンドウ位置の復元と画面外復帰1419)） |
-| `width` / `height` | `i32` | `1024` / `768` | ウィンドウサイズ |
-| `is_maximized` | `bool` | `false` | 最大化状態 |
-| `is_dual_pane` | `bool` | `false` | 2 画面分割の有無 |
-| `show_tree_view` | `bool` | `true` | ツリービュー（サイドバー）の表示 |
-| `show_toolbar` | `bool` | `true` | ツールバー（コマンドバー）の表示（#1505）。隠すのはヘッダー帯の下段だけで、アドレスバー行は残る |
-| `show_folder_bar` | `bool` | `false` | フォルダーバー（登録フォルダー常設バー、#1431）の表示。ヘッダー帯のコマンドバー行の下に 1 行足す。[フォルダーバー仕様](../ui/folder_bar.md) |
-| `show_status_bar` | `bool` | `true` | ステータスバーの表示（#1505）。クラウド接続アイコンとインクリメンタルサーチのクエリ表示も一緒に隠れる |
-| `splitter_pos` | `Option<f32>` | `None` | 左右ペインのスプリッター位置（比率）。`None` は 0.5。読み出し時に 0.1〜0.9 へクランプ |
-| `tree_splitter_pos` | `Option<f32>` | `None` | ツリービューの幅（作業幅に対する比率）。`None` は 0.25。読み出し時に 0.1〜0.5 へクランプ（非有限値は既定へ） |
-| `left_pane_path` / `right_pane_path` | `Option<String>` | `None` | 各ペインの表示パス |
-| `left_tabs` / `right_tabs` | `Option<Vec<String>>` | `None` | 各ペインのタブ一覧（パス） |
-| `left_active_tab_index` / `right_active_tab_index` | `Option<usize>` | `None` | 各ペインのアクティブタブ |
-| `left_locked_tabs` / `right_locked_tabs` | `Option<Vec<usize>>` | `None` | ロック中のタブ（#1395）。`left_tabs` / `right_tabs` の並びに対する index で、ロックが 1 つも無ければ書かない。範囲外の index は読み飛ばす。`left_tabs` の要素を表形式にしないのは、旧ビルドがそれを読めずに config 全体を既定へ落とすため（未知のフィールドなら読み飛ばされる） |
-| `preview_visible` | `bool` | `false` | プレビュー / 詳細情報ペインの表示状態（F3 でトグル） |
-| `preview_width` | `Option<i32>` | `None` | プレビューペインの幅（96 DPI 論理ピクセル）。`None` は `LayoutState` の既定幅 |
-| `side_pane_tab` | `"preview"` / `"details"` | `"preview"` | プレビューペインが映すタブ（#1507）。キーの無い旧 config は `"preview"` |
-| `collapsed_tree_sections` | `Option<Vec<String>>` | `None` | ツリーで**折りたたみ中**のセクション見出しの疑似ルートパス（`"drives://"` / `"pinned://"` / `"cloud://"` / `"sync://"` / `"wsl://"`）。ここに無いセクションは展開扱い |
-| `expanded_tree_nodes` | `Option<Vec<String>>` | `None` | ツリーで**展開中**のフォルダーノードのパス（#1456）。再起動後に開き直す。保存形は正規 URL ではなく**物理パスの文字列**（`C:\work` の形）。載るのは `VirtualPath::Physical` の絶対パスで、ネットワークの場所（UNC・割り当てドライブ。`network_path::is_network_path`）・クラウド・接続型 FS・書庫のノードは載らない（`TreeController::is_persistable_expansion_path`。復元側も同じ門を通す）。可視で展開中のノードに加えて、前回分でまだ開けていない枝（`pending_expansions`）も書き出す。並びは浅い順、上限 200 件。セクション見出しは `collapsed_tree_sections` が持つのでここには入らない |
-| `new_tab_location` | `Option<String>` | `None` | 新規タブの初期表示（`"current"` = 現在のフォルダー / `"home"` = ホーム画面 `home://`）。未設定・未知の値はいずれも `"current"` 扱い |
-| `new_tab_find_existing` | `Option<String>` | `None` | 「新しいタブで開く」で同じ場所のタブが既にあるとき合流するか（`"never"` = 常に新規タブ / `"pane"` = そのペインのタブへ切り替える）。未設定・未知の値はいずれも `"never"` 扱い。`Ctrl+Insert` とタブバーの + は対象外 |
-| `new_tab_position` | `Option<String>` | `None` | 新規タブをタブ列のどこへ挿すか（`"end"` = 末尾 / `"adjacent"` = アクティブタブの右隣）。未設定・未知の値はいずれも `"end"` 扱い（従来の挙動）。**起動時のタブ復元は対象外**。詳細は [1.29](#129-新規タブの挿入位置new_tab_position) |
-| `startup_location` | `Option<String>` | `None` | 起動時に開く場所（`"restore"` = 前回のセッションを復元 / `"folder"` = `startup_folder` / `"home"` = ホーム画面 `home://`）。未設定・未知の値はいずれも `"restore"` 扱い。詳細は [1.20](#120-起動時に開く場所startup_location--startup_folder) |
-| `startup_folder` | `Option<String>` | `None` | `startup_location = "folder"` のときに開く場所。詳細は [1.20](#120-起動時に開く場所startup_location--startup_folder) |
-| `close_tab_focus` | `Option<String>` | `None` | アクティブタブを閉じたあとにアクティブにするタブ（`"right"` = 右のタブ / `"left"` = 左のタブ / `"first"` = 先頭 / `"last"` = 末尾 / `"recent"` = 直前にアクティブだったタブ）。未設定・未知の値はいずれも `"right"` 扱い（従来の挙動）。詳細は [1.28](#128-タブを閉じたあとの落とし先close_tab_focus) |
+| `x` / `y` | `i32` | `100` / `100` | The upper-left coordinates of the window. **Workspace coordinates** (real pixels) derived from `rcNormalPosition` of `GetWindowPlacement`, and restoring is also done with `SetWindowPlacement`. **At startup it is verified that the window is not off screen**, and if it is not on any monitor it returns to the center of the primary monitor (the settings are not rewritten; [UI specification](../ui/layout.md) (section "Restoring the window position and returning from off screen", #1419)) |
+| `width` / `height` | `i32` | `1024` / `768` | The window size |
+| `is_maximized` | `bool` | `false` | The maximized state |
+| `is_dual_pane` | `bool` | `false` | Whether the view is split into two panes |
+| `show_tree_view` | `bool` | `true` | Whether the tree view is shown |
+| `show_toolbar` | `bool` | `true` | Whether the toolbar (command bar) is shown (#1505). Only the lower row of the header band is hidden; the address bar row remains |
+| `show_folder_bar` | `bool` | `false` | Whether the folder bar (the permanent bookmark bar, #1431) is shown. It adds one row below the command bar row of the header band. [Folder bar specification](../ui/folder_bar.md) |
+| `show_status_bar` | `bool` | `true` | Whether the status bar is shown (#1505). The cloud connection icon and the incremental search query display are hidden together with it |
+| `splitter_pos` | `Option<f32>` | `None` | The splitter position (ratio) between the left and right panes. `None` is 0.5. Clamped to 0.1 to 0.9 when read |
+| `tree_splitter_pos` | `Option<f32>` | `None` | The width of the tree view (ratio to the working width). `None` is 0.25. Clamped to 0.1 to 0.5 when read (a non-finite value goes to the default) |
+| `left_pane_path` / `right_pane_path` | `Option<String>` | `None` | The path shown in each pane |
+| `left_tabs` / `right_tabs` | `Option<Vec<String>>` | `None` | The list of tabs (paths) of each pane |
+| `left_active_tab_index` / `right_active_tab_index` | `Option<usize>` | `None` | The active tab of each pane |
+| `left_locked_tabs` / `right_locked_tabs` | `Option<Vec<usize>>` | `None` | The locked tabs (#1395). Indexes into the order of `left_tabs` / `right_tabs`; nothing is written when no tab is locked. An out-of-range index is skipped. The elements of `left_tabs` are not made tables because an old build cannot read that and would drop the whole config to the default (an unknown field is skipped) |
+| `preview_visible` | `bool` | `false` | Whether the preview / details pane is shown (toggled with F3) |
+| `preview_width` | `Option<i32>` | `None` | The width of the preview pane (96 DPI logical pixels). `None` is the default width of `LayoutState` |
+| `side_pane_tab` | `"preview"` / `"details"` | `"preview"` | The tab the preview pane shows (#1507). An old config without the key is `"preview"` |
+| `collapsed_tree_sections` | `Option<Vec<String>>` | `None` | The pseudo root paths of the section headings that are **collapsed** in the tree (`"drives://"` / `"pinned://"` / `"cloud://"` / `"sync://"` / `"wsl://"`). A section not listed here is treated as expanded |
+| `expanded_tree_nodes` | `Option<Vec<String>>` | `None` | The paths of the folder nodes that are **expanded** in the tree (#1456). They are reopened after a restart. The saved form is **a physical path string** (in the form `C:\work`), not a canonical URL. What is listed is an absolute path of `VirtualPath::Physical`; nodes of network locations (UNC and assigned drives; `network_path::is_network_path`), clouds, connection file systems and archives are not listed (`TreeController::is_persistable_expansion_path`; the restore side goes through the same gate). Besides the visible expanded nodes, the branches from the previous run that could not yet be opened (`pending_expansions`) are also written. The order is shallowest first, with an upper limit of 200 entries. The section headings are held by `collapsed_tree_sections`, so they are not included here |
+| `new_tab_location` | `Option<String>` | `None` | The initial view of a new tab (`"current"` = the current folder / `"home"` = the Home screen `home://`). Unset and unknown values are both treated as `"current"` |
+| `new_tab_find_existing` | `Option<String>` | `None` | Whether "Open in New Tab" merges into an existing tab when one for the same location already exists (`"never"` = always a new tab / `"pane"` = switch to the tab of that pane). Unset and unknown values are both treated as `"never"`. `Ctrl+Insert` and the + of the tab bar are not covered |
+| `new_tab_position` | `Option<String>` | `None` | Where in the tab row a new tab is inserted (`"end"` = at the end / `"adjacent"` = right next to the active tab). Unset and unknown values are both treated as `"end"` (the previous behavior). **The tab restoration at startup is not covered**. See [1.29](#129-新規タブの挿入位置new_tab_position) |
+| `startup_location` | `Option<String>` | `None` | The location opened at startup (`"restore"` = restore the previous session / `"folder"` = `startup_folder` / `"home"` = the Home screen `home://`). Unset and unknown values are both treated as `"restore"`. See [1.20](#120-起動時に開く場所startup_location--startup_folder) |
+| `startup_folder` | `Option<String>` | `None` | The location to open when `startup_location = "folder"`. See [1.20](#120-起動時に開く場所startup_location--startup_folder) |
+| `close_tab_focus` | `Option<String>` | `None` | The tab to activate after the active tab is closed (`"right"` = the tab to the right / `"left"` = the tab to the left / `"first"` = the first / `"last"` = the last / `"recent"` = the tab that was active just before). Unset and unknown values are both treated as `"right"` (the previous behavior). See [1.28](#128-タブを閉じたあとの落とし先close_tab_focus) |
 
 #### ThemeConfig
 
-| フィールド | 型 | 意味 |
+| Field | Type | Meaning |
 | --- | --- | --- |
-| `mode` | `String` | 配色モード（`"system"` / `"light"` / `"dark"`） |
-| `font_family` | `Option<String>` | フォント名。`None` ならタイプランプ既定の面（`Segoe UI Variable Text` / `Small`。非搭載環境は `Segoe UI` へフォールバック） |
-| `font_size` | `Option<i32>` | フォントサイズ（pt）。`None` ならタイプランプ既定（`TextStyle` ごとの px サイズ）。詳細は [テーマ仕様](../ui/theme.md) |
-| `backdrop` | `String` | 半透明のバックドロップ（Mica ＋ ポップアップメニューの Acrylic）を張るか。`"auto"`（既定）/ `"off"`。#1421 |
-| `animations` | `String` | アプリ内アニメーション（hover のフェード / タブのスピナー）を動かすか。`"auto"`（既定）/ `"off"`。#1421 |
-| `alternating_rows` | `bool` | 詳細（List）表示で 1 行おきに帯を敷くか。既定 `false`（オプトイン）。詳細は [1.24](#124-交互行色alternating_rows) |
-| `alternating_row_light` | `Option<String>` | 帯の色をライトテーマで上書きする（`"#RRGGBB"`）。`None` はトークンからの導出色 |
-| `alternating_row_dark` | `Option<String>` | 帯の色をダークテーマで上書きする。形式は `alternating_row_light` と同じ |
+| `mode` | `String` | The color mode (`"system"` / `"light"` / `"dark"`) |
+| `font_family` | `Option<String>` | The font name. With `None`, the type ramp default face (`Segoe UI Variable Text` / `Small`; an environment without it falls back to `Segoe UI`) |
+| `font_size` | `Option<i32>` | The font size (pt). With `None`, the type ramp default (the px size per `TextStyle`). See the [theme specification](../ui/theme.md) |
+| `backdrop` | `String` | Whether to apply the translucent backdrop (Mica + Acrylic for popup menus). `"auto"` (default) / `"off"`. #1421 |
+| `animations` | `String` | Whether to run the in-app animations (hover fade / tab spinner). `"auto"` (default) / `"off"`. #1421 |
+| `alternating_rows` | `bool` | Whether to lay a band on every other row in the details (List) view. Default `false` (opt-in). See [1.24](#124-交互行色alternating_rows) |
+| `alternating_row_light` | `Option<String>` | Overrides the band color in the light theme (`"#RRGGBB"`). `None` is the color derived from the tokens |
+| `alternating_row_dark` | `Option<String>` | Overrides the band color in the dark theme. The format is the same as `alternating_row_light` |
 
-`backdrop` / `animations` は **`"off"`（大小文字は無視）だけが無効**で、空文字・`"auto"`・未知の
-綴りはすべて自動判定へ倒す（`mode` と同じ規約）。`"auto"` でもハイコントラスト・非対応 OS・
-システムのアニメーション設定による自動無効化はそのまま効く。詳細は
-[テーマ仕様 2.7](../ui/theme.md)。
+For `backdrop` / `animations`, **only `"off"` (case-insensitive) disables the feature**; an empty
+string, `"auto"` and any unknown spelling all fall back to automatic detection (the same convention
+as `mode`). Even with `"auto"`, the automatic disabling by high contrast, an unsupported OS or the
+system animation setting still takes effect. For details see the
+[theme specification](../ui/theme.md) (section 2.7).
 
 #### HistoryConfig
 
-| フィールド | 型 | 意味 |
+| Field | Type | Meaning |
 | --- | --- | --- |
-| `history` | `Vec<String>` | 訪問したパスの履歴 |
-| `current_index` | `usize` | 履歴内の現在位置 |
-| `input_history` | `Vec<String>` | アドレスバーへの入力履歴 |
-| `exclude_patterns` | `Vec<String>` | 除外してコピー / 移動（`copy-excluding` / `move-excluding`, #1406）の入力履歴。先頭が最新、最大 20 件 |
-| `drive_last_dirs` | `BTreeMap<String, String>` | ドライブごとの最終訪問ディレクトリ（#1350）。キーは大文字 1 文字のドライブ文字（例: `"C"`）、値は表示形パス（例: `"C:\\Windows"`）。`HistoryManager` が実行中保持し、終了時に config へ保存する。詳細は [1.17](#117-移動の既定動作navigation) |
-| `cursor_positions` | `BTreeMap<String, SavedCursorPosition>` | フォルダーごとの最後のカーソル位置（#1405）。キーは `VirtualPath::to_canonical_url()`、値は `name`（行の名前）・`index`（行位置）・`scroll_offset`（px）。実行中は `HistoryManager` が LRU（最大 256 件）で保持し、**書き出すのは保存時に開いているタブの場所のぶんだけ**（書庫内のタブは保存パスが親フォルダーへ変わるので除く）。空なら出力しない。詳細は [1.17](#117-移動の既定動作navigation) |
+| `history` | `Vec<String>` | The history of visited paths |
+| `current_index` | `usize` | The current position in the history |
+| `input_history` | `Vec<String>` | The input history of the address bar |
+| `exclude_patterns` | `Vec<String>` | The input history of copy / move with exclusion (`copy-excluding` / `move-excluding`, #1406). The newest is first, with at most 20 entries |
+| `drive_last_dirs` | `BTreeMap<String, String>` | The last visited directory of each drive (#1350). The key is a one-character uppercase drive letter (for example `"C"`), and the value is a path in display form (for example `"C:\\Windows"`). `HistoryManager` holds it while running and saves it to the config at exit. See [1.17](#117-移動の既定動作navigation) |
+| `cursor_positions` | `BTreeMap<String, SavedCursorPosition>` | The last cursor position of each folder (#1405). The key is `VirtualPath::to_canonical_url()`, and the value is `name` (the name of the row), `index` (the row position) and `scroll_offset` (px). While running, `HistoryManager` holds it as an LRU (at most 256 entries), and **only the entries for the locations of the tabs open at save time are written** (a tab inside an archive is excluded, because its saved path changes to the parent folder). Nothing is output when it is empty. See [1.17](#117-移動の既定動作navigation) |
 
-#### クラウドストレージ設定
+#### Cloud storage settings
 
-`SharePointConfig` / `OneDriveConfig` / `GoogleDriveConfig` / `DropboxConfig` / `BoxConfig` / `PCloudConfig` は、
-各サービスの OAuth クライアント情報（pCloud は表示の有効/無効のみ）を保持する。
+`SharePointConfig` / `OneDriveConfig` / `GoogleDriveConfig` / `DropboxConfig` / `BoxConfig` / `PCloudConfig` hold
+the OAuth client information of each service (for pCloud, only enabled / disabled for display).
 
-| 構造体 | フィールド | 備考 |
+| Struct | Fields | Notes |
 | --- | --- | --- |
-| `SharePointConfig` | `client_id` / `tenant_id` / `enabled` | `tenant_id` 未設定・空は `common`（マルチテナント） |
-| `OneDriveConfig` | `client_id` / `tenant_id` / `enabled` | OneDrive for Business の tenant は `[sharepoint].tenant_id` で決まる |
-| `GoogleDriveConfig` | `client_id` / `client_secret` / `enabled` / `export_document` / `export_spreadsheet` / `export_presentation` / `export_drawing` | Bring-your-own credentials。`client_secret` は移行用の読み取り専用。`export_*` は認証と無関係な書き出し形式（#1885, 下記） |
-| `DropboxConfig` | `client_id` / `enabled` | パブリッククライアント＋PKCE のため secret を持たない。app key は同梱しないので Bring-your-own（`client_id` 必須、#2821） |
-| `BoxConfig` | `client_id` / `client_secret` / `enabled` | confidential client（PKCE 非対応）のため Bring-your-own credentials |
-| `PCloudConfig` | `enabled` | 埋め込みの公開 `client_id` とトークンフローで動くため、資格情報を持たない。ログインは［ネットワーク］メニューの「pCloud ログイン」。[pCloud 仕様](../filesystem/pcloud.md) |
+| `SharePointConfig` | `client_id` / `tenant_id` / `enabled` | An unset or empty `tenant_id` is `common` (multi-tenant) |
+| `OneDriveConfig` | `client_id` / `tenant_id` / `enabled` | The tenant of OneDrive for Business is determined by `[sharepoint].tenant_id` |
+| `GoogleDriveConfig` | `client_id` / `client_secret` / `enabled` / `export_document` / `export_spreadsheet` / `export_presentation` / `export_drawing` | Bring-your-own credentials. `client_secret` is read-only, for migration. `export_*` are the export formats, unrelated to authentication (#1885, below) |
+| `DropboxConfig` | `client_id` / `enabled` | It has no secret because it is a public client + PKCE. The app key is not bundled, so it is bring-your-own (`client_id` is required, #2821) |
+| `BoxConfig` | `client_id` / `client_secret` / `enabled` | Bring-your-own credentials, because it is a confidential client (PKCE is not supported) |
+| `PCloudConfig` | `enabled` | It has no credentials, because it works with the embedded public `client_id` and the token flow. Sign-in is "Sign in to pCloud" in the Network menu. [pCloud specification](../filesystem/pcloud.md) |
 
-Dropbox はパブリッククライアント＋PKCE フローのため `client_id`（app key）のみを持ち、
-`client_secret` は使用しない（過去に書かれた値は読み込み時に無視される）。
-Google Drive と Box は Bring-your-own credentials 方式で、`client_id` を `config.toml` に保持するが、
-`client_secret` は **DPAPI 暗号化ファイル**に保存し `config.toml` には書き込まない
-（`#[serde(skip_serializing)]`）。
+Dropbox is a public client with the PKCE flow, so it has only `client_id` (the app key) and does not
+use `client_secret` (a value written in the past is ignored when loaded).
+Google Drive and Box use the bring-your-own credentials method: `client_id` is kept in `config.toml`,
+but `client_secret` is stored in a **DPAPI-encrypted file** and is not written to `config.toml`
+(`#[serde(skip_serializing)]`).
 
-旧 toml に残った平文 `client_secret` の扱いは `dpapi_secret_store` の
-`resolve_or_migrate_google_drive_secret` / `resolve_or_migrate_box_secret` が決める。
+How a plaintext `client_secret` left in an old toml is handled is decided by
+`resolve_or_migrate_google_drive_secret` / `resolve_or_migrate_box_secret` in `dpapi_secret_store`.
 
-- **DPAPI に保存済みの値がある**場合はそれを優先し、平文は読まれず**移行も行われない**。
-  この場合 toml に平文が残っていても除去されない（次回起動でも残る）。
-- **DPAPI が未保存**で平文がある場合のみ DPAPI へ移行し、`main.rs` が `client_secret = None` に
-  してから config を再保存する。**この再保存に成功したときだけ**（`skip_serializing` と併せて）
-  toml から平文が消える。再保存に失敗した場合は `warn` ログを出すだけで平文は残る。
-  DPAPI への保存自体に失敗した場合はそのセッションで平文を使うだけで、再保存も行わない。
+- **When there is a value already saved in DPAPI**, it takes priority, the plaintext is not read, and
+  **no migration is performed**. In this case the plaintext is not removed even if it remains in the
+  toml (it is still there at the next launch).
+- Only when **nothing is saved in DPAPI** and there is plaintext is it migrated to DPAPI, and
+  `main.rs` sets `client_secret = None` and then saves the config again. **Only when this re-save
+  succeeds** (together with `skip_serializing`) does the plaintext disappear from the toml. If the
+  re-save fails, only a `warn` log is written and the plaintext remains.
+  If saving to DPAPI itself fails, the plaintext is simply used for that session, and no re-save is
+  performed either.
 
-> **平文が残り続けるケース**: 移行後は DPAPI に値があるため、次回以降の起動は 1 つ目の分岐
-> （既存値を優先し移行しない）へ入る。したがって移行時の config 再保存に失敗すると、その平文は
-> 以後の起動でも除去されない。手元の `config.toml` から `client_secret` 行を手動で削除するか、
-> 設定ダイアログで入力し直して保存する（DPAPI へ書き直され、toml には出力されない）。
-登録手順は [Google Drive 仕様](../filesystem/google_drive.md#30-registering-credentials-bring-your-own-credentials) /
-[Box 仕様](../filesystem/box.md#30-registering-credentials-bring-your-own-credentials) を参照。
+> **A case in which the plaintext keeps remaining**: after the migration the value is in DPAPI, so
+> the following launches enter the first branch (the existing value takes priority and nothing is
+> migrated). Therefore, if the re-save of the config at migration time fails, that plaintext is not
+> removed at the later launches either. Delete the `client_secret` line from your `config.toml` by
+> hand, or enter it again in the settings dialog and save (it is rewritten to DPAPI and not output to
+> the toml).
+For the registration procedure see the [Google Drive specification](../filesystem/google_drive.md) (section 30, "Registering credentials (bring-your-own credentials)") /
+the [Box specification](../filesystem/box.md) (section 30, "Registering credentials (bring-your-own credentials)").
 
-`enabled` は左ペインのツリールートへそのサービスを表示するかのトグルで、
-`None`（未設定）は**無効扱い＝既定オフ**。判定は `AppConfig` のヘルパー
-（`sharepoint_enabled()` / `onedrive_enabled()` / `google_drive_enabled()` /
-`dropbox_enabled()` / `box_enabled()`）が行い、設定ダイアログの「ネットワーク」＞「サービス」パネル
-（[3.2](#32-各パネルの責務)）から切り替える。
+`enabled` is a toggle for whether to show that service in the tree root of the left pane, and
+`None` (unset) is **treated as disabled = off by default**. The decision is made by the helpers of
+`AppConfig` (`sharepoint_enabled()` / `onedrive_enabled()` / `google_drive_enabled()` /
+`dropbox_enabled()` / `box_enabled()`), and it is switched from the "Network" > "Services" panel of
+the settings dialog ([3.2](#32-各パネルの責務)).
 
-> これらは OAuth の**アプリ登録情報**であり、取得済みのアクセストークンは設定ファイルではなく
-> DPAPI で別途保護して保存する。認証の全体像は [認証 / OAuth 仕様](../auth/oauth.md) を参照。
+> These are the **application registration information** of OAuth; the access tokens that have been
+> obtained are not kept in the settings file but are protected separately with DPAPI. For the whole
+> picture of authentication see the [authentication / OAuth specification](../auth/oauth.md).
 
-##### Google ネイティブ形式の書き出し形式（#1885）
+##### Export formats for Google native formats (#1885)
 
-`[google_drive]` の `export_document` / `export_spreadsheet` / `export_presentation` /
-`export_drawing` は、Google ドキュメント等を**ほかの場所へコピーするとき**に変換する形式を決める
-（Drive 上には実体が無いので変換しないと持ち出せない。#1868 / #1874）。値は**拡張子と同じ綴り**で、
-config を人が読んで分かるようにしてある。
+`export_document` / `export_spreadsheet` / `export_presentation` /
+`export_drawing` of `[google_drive]` decide the format to convert to when a Google Doc and the like
+are **copied somewhere else** (they have no body on Drive, so they cannot be taken out without
+converting; #1868 / #1874). The value is **the same spelling as the extension**, so that a person
+reading the config can understand it.
 
-| キー | 選べる値（**太字が既定**） |
+| Key | Selectable values (**bold is the default**) |
 | --- | --- |
 | `export_document` | **`docx`** / `odt` / `rtf` / `pdf` / `txt` / `epub` / `md` |
 | `export_spreadsheet` | **`xlsx`** / `ods` / `pdf` / `csv` / `tsv` |
 | `export_presentation` | **`pptx`** / `odp` / `pdf` / `txt` |
 | `export_drawing` | **`png`** / `pdf` / `jpg` / `svg` |
 
-**未設定・未知の綴りはすべて既定へ倒れる**（綴りを間違えたときに黙って別の形式で書き出される
-より、設定が効いていないほうが気付ける。`[icons] mode` と同じ規約）。既定は Drive 自身の
-ダウンロード既定なので、書かなければ #1874 のときと同じ出力になる。`csv` / `tsv` は Drive の
-仕様で**先頭のシートだけ**が書き出される。
+**Unset and unknown spellings all fall back to the default** (when a spelling is wrong, it is
+easier to notice that the setting has no effect than to have a different format silently written;
+the same convention as `[icons] mode`). The default is Drive's own download default, so if nothing
+is written the output is the same as in #1874. For `csv` / `tsv`, Drive's specification exports
+**only the first sheet**.
 
-Apps Script（`json`）と Vids（`mp4`）は Drive が 1 形式しか返さないため設定を持たない。
-選択がどう書き出す側へ届くかは
-[Google Drive 仕様 5.3.1](../filesystem/google_drive.md#531-export-open_export-1874) を参照。
+Apps Script (`json`) and Vids (`mp4`) have no setting, because Drive returns only one format for
+them. For how the selection reaches the exporting side see the
+[Google Drive specification](../filesystem/google_drive.md) (section 5.3.1, "Export (open_export, #1874)").
 
 #### RegisteredFolder
 
-登録フォルダー（ブックマーク）の 1 件分。`path` と任意の `label`、`cascade`（bool、既定 false、
-false のときは保存時に省略。#1359: カスケード宛先メニューで階層サブメニューとして展開する）を持つ。
-データモデルと UI の詳細は [登録フォルダー仕様](registered_folders.md) を参照。
+One bookmark. It has `path`, an optional `label`, and `cascade` (bool, default false, omitted on
+save when false; #1359: expanded as a hierarchical submenu in the cascade destination menu).
+For the details of the data model and the UI see the [bookmarks specification](registered_folders.md).
 
 #### TabDecorationEntry
 
-タブの色分け・カスタム名（#1437）の 1 件分。同じ `path` を開いているタブすべてに適用される
-（[コマンド仕様](commands.md#タブ名を変更--タブの色)）。
+One entry of the tab color and custom name (#1437). It applies to all the tabs that open the same
+`path` ([the "Rename Tab / Tab Color" section of commands.md](commands.md)).
 
-| フィールド | 型 | 説明 |
+| Field | Type | Description |
 | --- | --- | --- |
-| `path` | `String` | 場所の正規 URL（`folder_views` のキーと同じ。照合は完全一致） |
-| `color` | `Option<String>` | 色。`red` / `orange` / `yellow` / `green` / `blue` / `purple` / `gray`（タグと同じパレット。大文字小文字は区別しない）。未知の値は無色として表示し、保存では原文のまま書き戻す（そのパスの色を選び直すまで消さない） |
-| `label` | `Option<String>` | タブに出す名前。前後の空白は落とし、空なら無し |
+| `path` | `String` | The canonical URL of the location (the same as the key of `folder_views`; matched exactly) |
+| `color` | `Option<String>` | The color. `red` / `orange` / `yellow` / `green` / `blue` / `purple` / `gray` (the same palette as tags; case-insensitive). An unknown value is shown as no color, and on save it is written back as it was (it is not deleted until the color of that path is chosen again) |
+| `label` | `Option<String>` | The name shown on the tab. Leading and trailing whitespace is dropped, and an empty one means none |
 
-`path` を欠く（または空白だけの）エントリと、`color` も `label` も無いエントリは
-**そのエントリだけ**を読み飛ばす（`deserialize_tab_decorations`、`registered_folders` と同じ方針）。
-変更は即時保存し（`LayoutController::persist_tab_decorations`）、終了時の `save_config` も
-メモリの値を書き戻す。設定の読み込み（インポート）は `reload_from_config` が読み直す。
+An entry that lacks `path` (or has only whitespace) and an entry with neither `color` nor `label`
+are skipped, **that entry only** (`deserialize_tab_decorations`, the same policy as
+`registered_folders`). Changes are saved immediately (`LayoutController::persist_tab_decorations`),
+and the `save_config` at exit also writes back the in-memory value. Loading the settings (import)
+is re-read by `reload_from_config`.
 
 ```toml
 [[tab_decorations]]
 path = "file:///C:/work"
 color = "blue"
-label = "作業"
+label = "Work"
 ```
 
 #### ViewProperties
 
-フォルダー単位・グローバル既定のビュー設定。`folder_views`（フォルダー個別）と
-`view_defaults`（グローバル既定）の双方が同じ構造体を使い、同一スキーマで階層を表現する。
+The view settings per folder and the global default. Both `folder_views` (per folder) and
+`view_defaults` (global default) use the same struct, expressing the hierarchy with the same schema.
 
-| フィールド | 型 | 意味 |
+| Field | Type | Meaning |
 | --- | --- | --- |
-| `view_mode` | `Option<String>` | 表示モード（`"details"` / `"grid"`） |
-| `sort_role` | `Option<String>` | ソート基準（`"name"` / `"size"` / `"modified"` / `"created"` / `"type"`、メタデータ列 #1385 の `"date_taken"` / `"dimensions"` / `"title"` / `"artist"` / `"album"` / `"pages"`） |
-| `sort_descending` | `Option<bool>` | ソートが降順か |
-| `sort_then` | `Option<Vec<String>>` | 副ソートキー（#1462）。要素は `"<role>:asc"` / `"<role>:desc"` で、主キーの次から優先順 |
-| `show_hidden` | `Option<bool>` | 隠しファイルを表示するか |
-| `visible_columns` | `Option<Vec<String>>` | 表示する列（列名の並び。`"name"` / `"size"` / `"type"` / `"modified"` / `"created"` / `"status"` / `"zone"` / `"tags"` / `"date_taken"` / `"dimensions"` / `"title"` / `"artist"` / `"album"` / `"pages"`） |
-| `column_widths` | `Option<BTreeMap<String, i32>>` | 列名 → 幅（96 DPI 論理ピクセル） |
-| `icon_size` | `Option<String>` | グリッドのアイコンサイズ段（`"medium"` / `"large"` / `"extra-large"`） |
-| `group_role` | `Option<String>` | グループ表示の基準（`sort_role` と同じ文字列 / `"none"`）。メタデータの基準（`"date_taken"` など）も使える（#2570） |
+| `view_mode` | `Option<String>` | The display mode (`"details"` / `"grid"`) |
+| `sort_role` | `Option<String>` | The sort key (`"name"` / `"size"` / `"modified"` / `"created"` / `"type"`, and the metadata columns of #1385: `"date_taken"` / `"dimensions"` / `"title"` / `"artist"` / `"album"` / `"pages"`) |
+| `sort_descending` | `Option<bool>` | Whether the sort is descending |
+| `sort_then` | `Option<Vec<String>>` | The secondary sort keys (#1462). Each element is `"<role>:asc"` / `"<role>:desc"`, in priority order after the primary key |
+| `show_hidden` | `Option<bool>` | Whether to show hidden files |
+| `visible_columns` | `Option<Vec<String>>` | The columns to show (a list of column names: `"name"` / `"size"` / `"type"` / `"modified"` / `"created"` / `"status"` / `"zone"` / `"tags"` / `"date_taken"` / `"dimensions"` / `"title"` / `"artist"` / `"album"` / `"pages"`) |
+| `column_widths` | `Option<BTreeMap<String, i32>>` | Column name -> width (96 DPI logical pixels) |
+| `icon_size` | `Option<String>` | The icon size step of the grid (`"medium"` / `"large"` / `"extra-large"`) |
+| `group_role` | `Option<String>` | The key of the group display (the same strings as `sort_role` / `"none"`). A metadata key (such as `"date_taken"`) can also be used (#2570) |
 
-各フィールドは `Option` で、未指定は上位のフォールバックへ委ねる。解決順は
-**フォルダー個別（`folder_views[canonical_url]`）→ グローバル既定（`view_defaults`）→
-ハードコード既定**。`AppConfig` が項目ごとに解決／更新のヘルパーを持つ。
+Each field is an `Option`, and unspecified leaves it to the upper fallback. The resolution order is
+**per folder (`folder_views[canonical_url]`) -> global default (`view_defaults`) ->
+hard-coded default**. `AppConfig` has resolve / update helpers for each item.
 
-| 用途 | メソッド |
+| Use | Methods |
 | --- | --- |
-| 解決 | `resolved_sort` / `resolved_view_mode` / `resolved_show_hidden` / `resolved_visible_columns` / `resolved_column_widths` / `resolved_icon_size` / `resolved_group_role` |
-| 更新（部分 upsert） | `set_folder_sort` / `set_folder_view_mode` / `set_folder_show_hidden` / `set_folder_visible_columns` / `set_folder_column_widths` / `set_folder_icon_size` / `set_folder_group_role` |
-| サブツリー一括適用 | `resolved_view_properties`（スナップショット）/ `apply_view_properties_to`（エントリ全置換） |
-| 既定へ戻す | `clear_folder_view`（エントリ削除。消えたら `true`） |
+| Resolve | `resolved_sort` / `resolved_view_mode` / `resolved_show_hidden` / `resolved_visible_columns` / `resolved_column_widths` / `resolved_icon_size` / `resolved_group_role` |
+| Update (partial upsert) | `set_folder_sort` / `set_folder_view_mode` / `set_folder_show_hidden` / `set_folder_visible_columns` / `set_folder_column_widths` / `set_folder_icon_size` / `set_folder_group_role` |
+| Apply to a subtree at once | `resolved_view_properties` (snapshot) / `apply_view_properties_to` (replace the whole entry) |
+| Return to the default | `clear_folder_view` (deletes the entry; `true` if it was removed) |
 
-- `sort_role` / `view_mode` / `icon_size` などは domain 層が application / presentation 層の enum に
-  依存しないよう**文字列**で保持し、`SortRole::from_config_str` / `IconSize::from_config_str` などが
-  相互変換する。未知の文字列は変換側が `None` を返し、その項目だけがハードコード既定へ落ちる。
-- `sort_then` は**単独ではフォールバックしない**。`sort_role` を取った階層（フォルダー個別か
-  グローバル既定か）と同じ側から組で取り、そちらにキーが無ければ副キー無しになる。独立に
-  フォールバックさせると、フォルダーで「名前」だけに戻したのに既定の副キーが混ざって並ぶ。
-  読めない要素（未知の基準・`asc` / `desc` 以外・主キーや既出と同じ基準・4 つ目以降）は
-  `SortSpec::from_config` が捨てる。副キーが空なら保存時にキーごと消す。
-- `group_role` だけは 3 状態を持つ: **キー無し**（上位へフォールバック）/ **`"none"`**
-  （グループ化しないと決めた）/ **ロール名**（その基準でグループ化）。「グループ化しない」を
-  キーの削除で表すと、グローバル既定でグループ化しているときにフォルダー個別の解除が
-  上位へフォールバックして戻ってしまうため、番兵値 `GROUP_ROLE_NONE` を書く。
-  `SortRole::from_config_str` はこれを未知として `None` を返すので、解決側は素通しでよい。
-  折りたたみ状態は保存しない（フォルダーを開き直せば全展開）。
-- `column_widths` だけは**列単位のオーバーレイ**（グローバル既定に個別を列ごとに重ねる）で、
-  他の項目は「個別があれば個別、無ければ既定」のフォールバックになる。
-- `folder_views` のキーは `VirtualPath::to_canonical_url()` の文字列。`#[serde(flatten)]` は
-  `toml::Value::try_into`（`ConfigRepository::load` の経路）でフィールドを取りこぼすため使わず、
-  `BTreeMap` で「キー → ネストしたテーブル」として保持する（キー順が安定し TOML 差分も抑えられる）。
-- `set_folder_*` は指定項目だけを upsert して他フィールドを保持するのに対し、
-  `apply_view_properties_to` はエントリ全体を置き換える（サブツリー一括適用で、開始フォルダーで
-  未設定＝`None` の項目を子孫でも `None` に揃え、同じ上位フォールバックへ寄せるため）。
-- `clear_folder_view` は 1 フォルダーのエントリを**丸ごと消す**（[表示設定を既定に戻す](commands.md#表示設定を既定に戻す)）。
-  項目ごとに `None` を書き戻す形にしないのは、`group_role` の番兵 `"none"` が「キー無し」とは
-  別の状態であり、キーを残したままではグローバル既定へ戻せないため。空になった `folder_views` は
-  `None` へ畳む——`pinned_folders` と違い「未 seed」と「全消し」を区別しない（未登録フォルダーは
-  `view_defaults` へ落ちるだけで再 seed の対象が無い）ので、空テーブルを書き残す意味がない。
+- `sort_role` / `view_mode` / `icon_size` and the like are held as **strings** so that the domain layer
+  does not depend on the enums of the application / presentation layers, and
+  `SortRole::from_config_str` / `IconSize::from_config_str` and the like convert in both directions.
+  For an unknown string the conversion side returns `None`, and only that item falls to the
+  hard-coded default.
+- `sort_then` **does not fall back on its own**. It is taken as a set from the same side (per folder
+  or global default) as the level that supplied `sort_role`, and if that side has no keys there are
+  no secondary keys. If it fell back independently, a folder that was returned to "name" only would
+  still be sorted with the default's secondary keys mixed in.
+  Elements that cannot be read (an unknown key, anything other than `asc` / `desc`, the same key as
+  the primary or one already seen, and the fourth and later) are discarded by
+  `SortSpec::from_config`. When the secondary keys are empty, the key itself is removed on save.
+- Only `group_role` has three states: **no key** (fall back to the upper level) / **`"none"`**
+  (decided not to group) / **a role name** (group by that key). If "do not group" were expressed by
+  deleting the key, then when the global default groups, clearing it for one folder would fall back
+  to the upper level and come back, so the sentinel value `GROUP_ROLE_NONE` is written.
+  `SortRole::from_config_str` returns `None` for it as unknown, so the resolving side can pass it
+  through. The collapsed state is not saved (reopening the folder expands everything).
+- Only `column_widths` is a **per-column overlay** (the individual widths are laid over the global
+  default column by column), and the other items fall back as "the individual one if there is one,
+  otherwise the default".
+- The key of `folder_views` is the string of `VirtualPath::to_canonical_url()`. `#[serde(flatten)]`
+  is not used because `toml::Value::try_into` (the route of `ConfigRepository::load`) drops fields
+  with it, and the data is held as "key -> nested table" in a `BTreeMap` (the key order is stable and
+  the TOML diff is kept small).
+- While `set_folder_*` upserts only the specified item and keeps the other fields,
+  `apply_view_properties_to` replaces the whole entry (in a subtree-wide application, so that an item
+  unset = `None` in the starting folder is also made `None` in the descendants, bringing them to the
+  same upper fallback).
+- `clear_folder_view` **deletes the whole entry** of one folder ([the "Reset view settings to default" section of commands.md](commands.md)).
+  It does not write `None` back item by item because the sentinel `"none"` of `group_role` is a
+  state different from "no key", and leaving the key would not return it to the global default. An
+  empty `folder_views` is collapsed to `None` — unlike `pinned_folders`, "not yet seeded" and
+  "cleared completely" are not distinguished (an unregistered folder just falls to `view_defaults`
+  and there is nothing to re-seed), so there is no point in leaving an empty table written.
 
 #### pinned_folders
 
-左ペインの「ピン留め」セクションに並ぶパスの一覧。登録フォルダー（`registered_folders`）とは
-独立した別管理で、Explorer のクイックアクセスとも非連動。`VirtualPath` の正規 URL 文字列で
-保持するため、クラウドパス（`gdrive://` 等）もピン留めできる。
+The list of paths shown in the Pinned section of the left pane. It is managed separately and
+independently of the bookmarks (`registered_folders`), and is not linked to Explorer's Quick Access.
+Because it is held as canonical URL strings of `VirtualPath`, cloud paths (`gdrive://` and the like)
+can also be pinned.
 
-- `None`（キー未存在）は「一度も初期化されていない」状態で、初回起動時に既定セット
-  （デスクトップ / ダウンロード / ドキュメント）を seed する。
-- `Some([])`（空リスト）はユーザーが全ピンを解除した状態で、再 seed しない
-  （両者を区別するため、空でも `Some([])` を書き出す）。
-- ピンはラベルを持たない（表示名はパスから解決）ため、`pinned_folders = ["...", "..."]` の
-  文字列配列 1 個で保存する。読み込みは旧形式（`{ path = ... }` のテーブル配列）も許容する。
+- `None` (the key does not exist) is the state "never initialized", and on the first launch the
+  default set (Desktop / Downloads / Documents) is seeded.
+- `Some([])` (an empty list) is the state in which the user removed every pin, and it is not seeded
+  again (to distinguish the two, `Some([])` is written even when empty).
+- A pin has no label (the display name is resolved from the path), so it is saved as a single string
+  array `pinned_folders = ["...", "..."]`. Loading also accepts the old form (an array of tables
+  `{ path = ... }`).
 
-### 1.3 zip_filename_encoding の初回確定
+### 1.3 Initial determination of zip_filename_encoding
 
-ZIP 仕様は UTF-8 フラグ未設定時のファイル名エンコーディングを規定しておらず、作成側 OS の
-ロケールに依存する（日本語 Windows なら CP932 など）。閲覧者の実行環境（`CP_ACP`）を毎回
-参照するとロケールに暗黙依存してしまうため、明示的に設定として保持する。
+The ZIP specification does not define the file name encoding when the UTF-8 flag is not set, and it
+depends on the locale of the OS that created the archive (for example CP932 on Japanese Windows).
+Referring to the viewer's execution environment (`CP_ACP`) every time would make it implicitly
+dependent on the locale, so it is kept explicitly as a setting.
 
-初回起動時に `zip_filename_encoding` が `None` の場合、`src/main.rs` がシステムの ANSI
-コードページ（`GetACP()`）を取得してこのフィールドへ書き込み、設定ファイルへ保存する。
-以後は保存済みの値を使う。例: `932`（CP932/Shift-JIS）、`1252`（Windows-1252）、`65001`（UTF-8）。
+At the first launch, when `zip_filename_encoding` is `None`, `src/main.rs` obtains the system's ANSI
+code page (`GetACP()`), writes it to this field, and saves it to the settings file. From then on
+the saved value is used. Examples: `932` (CP932/Shift-JIS), `1252` (Windows-1252), `65001` (UTF-8).
 
-この値は**閲覧（書庫を `archive://` として開いたときの一覧）と展開（[展開コマンド](commands.md#展開)）
-の双方**が使う。片方だけに配ると、同じ書庫で一覧に出る名前と展開されるファイル名が食い違う（#1283）。
+This value is used by **both browsing (the listing when an archive is opened as `archive://`) and
+extraction ([the Extract section of commands.md](commands.md))**. If it were given to only one of
+them, the names shown in the listing and the file names that are extracted would disagree for the
+same archive (#1283).
 
-配るのは**1 つの値ではなく 1 つの解決器**である（#1502）。`main.rs` が
-`ArchiveEncoding`（`src/application/archive_encoding.rs`）を 1 つ作り、閲覧側
-`ZipArchiveProvider::new(encoding)`・展開側 `LocalFileSystem::with_zip_encoding(encoding)`・
-指定 UI の 3 者へ同じ `Arc` を渡す。両側とも呼び出しごとに対象書庫の物理パスを受け取っており、
-そのパスでこの 1 か所を引くため、答えは必ず一致する。
+What is handed out is **not a single value but a single resolver** (#1502). `main.rs` creates one
+`ArchiveEncoding` (`src/application/archive_encoding.rs`) and passes the same `Arc` to the three
+parties: the browsing side `ZipArchiveProvider::new(encoding)`, the extraction side
+`LocalFileSystem::with_zip_encoding(encoding)`, and the specification UI. Both sides receive the
+physical path of the target archive on each call and look up this one place by that path, so the
+answers always agree.
 
-この設定は**上書きが無いときの既定**である。書庫 1 つ単位の上書きは
-[書庫の文字コードを指定](commands.md#書庫の文字コードを指定)から設定でき、そちらはセッション
-限りでこのファイルには残らない。
+This setting is **the default when there is no override**. An override for a single archive can be
+set from [the "Specify the archive character encoding" section of commands.md](commands.md), and it
+lasts only for the session and is not left in this file.
 
-**形式が自分の既定を申告していれば、この設定より優先する**（#1633）。優先順は
-**書庫ごとの上書き → 形式の既定 → この設定**（`ArchiveEncoding::code_page_for_format`）。
-現状の申告は LZH のみで CP932（`LZH_DEFAULT_CODE_PAGE`）。LZH ヘッダーは ZIP の UTF-8 フラグに
-相当するものを持たず、実在する書庫はほぼ日本語圏の道具で作られているため、閲覧者の ACP が
-1252 でも CP932 が当たる。ZIP は世界中の道具が作るので申告せず、この設定をそのまま既定にする。
+**When a format declares its own default, that takes priority over this setting** (#1633). The
+priority order is **per-archive override -> the format's default -> this setting**
+(`ArchiveEncoding::code_page_for_format`). At present only LZH declares one, CP932
+(`LZH_DEFAULT_CODE_PAGE`). The LZH header has nothing that corresponds to ZIP's UTF-8 flag, and the
+archives that actually exist are almost all made by tools from Japanese-speaking regions, so CP932
+applies even when the viewer's ACP is 1252. ZIP is made by tools all over the world, so it does not
+declare one and simply uses this setting as its default.
 
-### 1.4 更新チェック（update_check）
+### 1.4 Update check (update_check)
 
-起動時に GitHub Releases の最新リリースを確認し、新版があればトーストで知らせる（#803）。
-**通知と誘導のみ**で、ダウンロードや自己更新（self-update）は行わない。
+At startup the latest release on GitHub Releases is checked, and if there is a new version the user
+is told with a toast (#803). It is **notification and guidance only**; no download or self-update is
+performed.
 
-| フィールド | 型 | 意味 |
+| Field | Type | Meaning |
 | --- | --- | --- |
-| `enabled` | `Option<bool>` | チェックを行うか。**未設定は有効**（既定オン）。`false` で完全に停止し、通信も行わない |
-| `last_checked` | `Option<String>` | 最後にチェックを**試みた**時刻（RFC 3339）。アプリが書き換える |
+| `enabled` | `Option<bool>` | Whether to perform the check. **Unset is enabled** (on by default). `false` stops it completely, and no communication is made either |
+| `last_checked` | `Option<String>` | The time of the last check that was **attempted** (RFC 3339). Rewritten by the app |
 
 ```toml
 [update_check]
@@ -360,82 +388,91 @@ enabled = true
 last_checked = "2026-07-29T09:00:00+00:00"
 ```
 
-**通信先とタイミング**
+**Destination and timing**
 
-| 項目 | 内容 |
+| Item | Content |
 | --- | --- |
-| 通信先 | `https://api.github.com/repos/kodamanaoki/nextfiler/releases/latest`（この 1 本のみ） |
-| 認証 | 不要（public リポジトリの匿名 API）。送信するのは `User-Agent: nextfiler/<version>` と `Accept` のみで、利用者を識別する情報は送らない |
-| タイミング | アプリ起動時。前回チェックから 24 時間未満なら問い合わせない |
-| 実行スレッド | 背景スレッド（UI スレッドでは HTTP を叩かない）。タイムアウトは 10 秒 |
+| Destination | `https://api.github.com/repos/kodamanaoki/nextfiler/releases/latest` (this one only) |
+| Authentication | Not needed (the anonymous API of a public repository). Only `User-Agent: nextfiler/<version>` and `Accept` are sent, and no information that identifies the user is sent |
+| Timing | At app startup. No query is made if less than 24 hours have passed since the previous check |
+| Execution thread | A background thread (HTTP is not called on the UI thread). The timeout is 10 seconds |
 
-- `last_checked` は成否ではなく「試みた」時点で、**問い合わせの前に**保存する。オフラインや
-  レート制限で失敗しても、毎起動のたびに再試行しない。
-- 失敗（オフライン・レート制限・未リリース）はログに残すだけで通知しない。起動が遅くなったり
-  エラーが出たりしない。
-- 新版があるときだけトーストを出し、クリックでリリースページを既定ブラウザーで開く
-  （[ToastNotification 仕様](../ui/toast_notification.md)）。
-- バージョン比較は `major.minor.patch` の 3 要素がそろったタグだけを対象にする。短縮タグ
-  （`v1` / `v1.2`）・プレリリースタグ（`-` を含む）・解釈できないタグは、いずれも「新版なし」
-  として扱う（欠けた要素を 0 で補うと、タグ付けミスのたびに誤ったリリースへ誘導してしまう）。
+- `last_checked` is the time of the "attempt", not of success, and it is saved **before the query**.
+  Even if the query fails because of being offline or a rate limit, it is not retried at every
+  launch.
+- A failure (offline, rate limit, not yet released) is only left in the log and is not notified.
+  Startup does not become slow and no error appears.
+- A toast is shown only when there is a new version, and clicking it opens the release page in the
+  default browser ([ToastNotification specification](../ui/toast_notification.md)).
+- The version comparison covers only tags that have all three components `major.minor.patch`.
+  Shortened tags (`v1` / `v1.2`), prerelease tags (containing `-`) and tags that cannot be
+  interpreted are all treated as "no new version" (padding the missing components with 0 would guide
+  the user to a wrong release every time a tagging mistake is made).
 
-実装: `src/domain/update_check.rs`（比較）・`src/application/update_check_service.rs`（頻度制限と
-判定）・`src/infrastructure/github_release_source.rs`（HTTP）・`src/main.rs`（起動時の起動）。
+Implementation: `src/domain/update_check.rs` (comparison), `src/application/update_check_service.rs`
+(rate limiting and judgment), `src/infrastructure/github_release_source.rs` (HTTP), and
+`src/main.rs` (started at startup).
 
-### 1.5 ジャンプリスト（jump_list）
+### 1.5 Jump list (jump_list)
 
-タスクバーのボタンを右クリックしたときに出るジャンプリストへ、「ピン留め」と「最近使った場所」の
-2 カテゴリを載せる（#799）。項目をクリックすると、そのフォルダーを開く引数付きで NextFiler が
-起動し、既に起動していればシングルインスタンス IPC（#487）で既存ウィンドウの新規タブとして開く。
+Two categories, "Pinned" and "Recent locations", are put on the jump list that appears when the
+taskbar button is right-clicked (#799). Clicking an item launches NextFiler with an argument that
+opens that folder, and if it is already running, the folder is opened as a new tab of the existing
+window through the single-instance IPC (#487).
 
-| フィールド | 型 | 意味 |
+| Field | Type | Meaning |
 | --- | --- | --- |
-| `recent_enabled` | `Option<bool>` | 「最近使った場所」を載せるか。**未設定は有効**（既定オン）。`false` にすると訪問履歴を載せない |
+| `recent_enabled` | `Option<bool>` | Whether to put "Recent locations" on the list. **Unset is enabled** (on by default). With `false`, the visit history is not put on it |
 
 ```toml
 [jump_list]
 recent_enabled = false
 ```
 
-- **「ピン留め」は `recent_enabled` の影響を受けない。** ユーザーが明示的に登録した場所であり、
-  訪問の記録ではないため。
-- `recent_enabled = false` へ変えた場合、既にジャンプリストへ出ている「最近」も、設定変更の
-  反映（またはアプリ再起動）時の再公開で消える。ジャンプリストはユーザープロファイル配下に
-  永続化され NextFiler の終了後も残るため、消えることまでを含めて設定の意味とする。
-- 載せる対象は**ピン留めできる場所と同じ集合**（`is_real_location`）。ツリーのセクション見出し
-  （`pinned://` / `drives://` / `cloud://` / `sync://` / `wsl://`）とシェル名前空間（ごみ箱等）は載せない。
-- 各カテゴリの上限は 10 件。実際に表示される件数は Windows 側の設定
-  （「ジャンプ リストに表示する最近使った項目の数」）に従い、溢れた分は表示されない。
-  同設定を切ると**カスタムカテゴリごと表示されなくなる**（アプリ側では制御できない）。
-- ユーザーがジャンプリストの項目を自分で削除した場合、その場所は以後載せない
-  （`GetRemovedDestinations` の内容を毎回除外する。除外を怠るとカテゴリごと登録に失敗する）。
-- 項目の引数は、実体のあるローカル／UNC パスは**ネイティブ表記**（`C:\Users\foo`）、
-  ネイティブ表記を持たないクラウド・アーカイブ・クラウド疑似ルートは正規 URL
-  （`gdrive://…`）。`file:///C:/…` 形は使わない。
+- **"Pinned" is not affected by `recent_enabled`.** It is a place the user explicitly registered, not
+  a record of visits.
+- When it is changed to `recent_enabled = false`, the "Recent" entries already on the jump list also
+  disappear when it is republished upon reflecting the settings change (or restarting the app). The
+  jump list is persisted under the user profile and remains after NextFiler exits, so the meaning of
+  the setting includes that they disappear.
+- What is put on it is **the same set as the places that can be pinned** (`is_real_location`). The
+  section headings of the tree (`pinned://` / `drives://` / `cloud://` / `sync://` / `wsl://`) and
+  the shell namespace (the Recycle Bin and so on) are not put on it.
+- The upper limit of each category is 10 entries. The number actually displayed follows the Windows
+  setting ("Number of recent items to display in Jump Lists"), and the overflow is not displayed.
+  Turning that setting off **makes the custom categories disappear altogether** (the app cannot
+  control this).
+- If the user deletes an item of the jump list by themselves, that location is not put on it
+  afterwards (the content of `GetRemovedDestinations` is excluded every time; if the exclusion is
+  neglected, the registration of the whole category fails).
+- The argument of an item is the **native notation** (`C:\Users\foo`) for a local / UNC path that
+  actually exists, and the canonical URL (`gdrive://...`) for clouds, archives and cloud pseudo
+  roots that have no native notation. The `file:///C:/...` form is not used.
 
-実装: `src/domain/jump_list.rs`（項目モデルと削除済み項目の除外）・
-`src/application/jump_list.rs`（カテゴリの組み立て）・
-`src/infrastructure/jump_list.rs`（`ICustomDestinationList` での登録）・
-`src/presentation/windows/window_state/jump_list_controller.rs`（更新の起点）。
+Implementation: `src/domain/jump_list.rs` (the item model and the exclusion of deleted items),
+`src/application/jump_list.rs` (assembling the categories),
+`src/infrastructure/jump_list.rs` (registration with `ICustomDestinationList`), and
+`src/presentation/windows/window_state/jump_list_controller.rs` (the starting point of updates).
 
-### 1.6 ビューアー（viewer）
+### 1.6 Viewer (viewer)
 
-`V` キーで、フォーカス中のファイルを「閲覧専用アプリ」で開く（#855）。Windows の関連付けに従う
-`X`（実行）や edit 動詞の `E`（編集）とは独立した枠。**拡張子パターン別の振り分けを持ち**（#1384）、
-一致する行が無ければ単一の登録（`command`）へ落ちる。
+With the `V` key, the focused file is opened in a "view-only app" (#855). It is a slot independent of
+`X` (Execute), which follows the Windows association, and of `E` (Edit), which uses the edit verb.
+It **has a dispatch by extension pattern** (#1384), and when no row matches, it falls to the single
+registration (`command`).
 
-| フィールド | 型 | 意味 |
+| Field | Type | Meaning |
 | --- | --- | --- |
-| `command` | `Option<String>` | ビューアーを起動するコマンドラインの**前置き**。未設定・空白のみは「未登録」。`rules` のどれにも一致しなかったときのフォールバックでもある |
-| `rules` | `Option<Vec<LaunchRuleConfig>>` | 拡張子パターン別の振り分け（#1384）。`[[viewer.rules]]` の**並びが評価順**。未設定は「振り分けなし」＝#1384 以前の挙動 |
+| `command` | `Option<String>` | The **prefix** of the command line that launches the viewer. Unset or whitespace only means "not registered". It is also the fallback when none of the `rules` match |
+| `rules` | `Option<Vec<LaunchRuleConfig>>` | The dispatch by extension pattern (#1384). The **order of `[[viewer.rules]]` is the evaluation order**. Unset means "no dispatch" = the behavior before #1384 |
 
-`LaunchRuleConfig`（`[[viewer.rules]]` の 1 要素。`[[open_rules]]` と**同じ型**）:
+`LaunchRuleConfig` (one element of `[[viewer.rules]]`; **the same type** as `[[open_rules]]`):
 
-| フィールド | 型 | 意味 |
+| Field | Type | Meaning |
 | --- | --- | --- |
-| `patterns` | `Option<String>` | 対象のファイル名パターン。マスク（`*` / `?` を含む書き方）なら `;` 区切りで複数書ける |
-| `command` | `Option<String>` | この行に一致したときの**1 つ目**の前置き。書き方は `[viewer] command` と同一 |
-| `commands` | `Option<Vec<String>>` | **2 つ目以降**の前置き（#1919）。`command` の後ろへ並ぶ。合わせて 2 件以上になる行は、開くときに選択メニューが出る。未設定と空配列は同じ意味（書き出しではキーごと消える） |
+| `patterns` | `Option<String>` | The file name pattern of the target. A mask (a form containing `*` / `?`) can list several, separated by `;` |
+| `command` | `Option<String>` | The **first** prefix used when this row matches. It is written the same way as `[viewer] command` |
+| `commands` | `Option<Vec<String>>` | The **second and later** prefixes (#1919). They follow `command`. A row that has two or more in total shows a selection menu when opening. Unset and an empty array mean the same (the key itself disappears on write) |
 
 ```toml
 [viewer]
@@ -448,212 +485,236 @@ command = '"C:\tools\largefileviewer.exe" -readonly'
 [[viewer.rules]]
 patterns = "*.bin;*.dat"
 command = '"C:\tools\hexedit.exe"'
-# 2 つ目以降を書くと、`V` を押したときにどちらで開くかのメニューが出る（#1919）。
+# If a second or later one is written, pressing `V` shows a menu asking which one to open with (#1919).
 commands = ['"C:\tools\binviewer.exe"']
 ```
 
-- **解決順**は「`rules` を先頭から見て最初に一致した行 → `command`」。判定は
-  `ViewerDispatch`（`src/application/viewer_rules.rs`）が単独で持ち、config 側は生の値を運ぶだけ。
-- **一致した行が 2 件以上の前置きを持つなら、実行時に選択メニューが出る**（#1919）。並びは
-  `command` → `commands` の順そのままで、これがメニューの並びになる。`X` / Enter 側
-  （[1.23](#123-開くアプリの振り分けopen_rules)）と**まったく同じ意味**——器は分かれていても
-  行の読み方は 1 つなので、共有の編集ダイアログで足した 2 件目が片方でしか効かない、という
-  差を作らない。フォールバック（`[viewer] command`）は 1 本しか書けないので、どの行にも
-  一致しなかったときにメニューが出ることはない。
-- **パターンの読み方は即時フィルター（`/`）と同一**（`NameMatcher`）。`m/…/` と書けば正規表現
-  （#1444。部分一致が既定・大小文字は無視・`(?-i)` で区別可）、それ以外で `*` / `?` を含めば
-  ファイル名**全体**に対するマスクで、`;` 区切りの複数マスクを OR で見る。どちらでもなければ
-  **書いたとおりの部分一致**になる。ここだけ別の読み方にすると、同じ `img[0-9]?.txt` が
-  絞り込みと振り分けで違う意味を持ってしまう。
-  - したがって `log` と書くと `catalog.txt` にも当たる——拡張子だけに効かせたいなら `*.log`。
-  - **`;` が区切りとして効くのもマスクのときだけ。** `"log;txt"` は「`log` または `txt`」では
-    なく `log;txt` という並びの部分一致になり、事実上どのファイルにも当たらない（即時フィルター
-    なら 0 件表示で気付けるが、振り分けは黙ってフォールバックへ落ちる）。
-- **`patterns` か `command` を欠く行は `AppConfig::viewer_rules()` が落とす**（config からは
-  消さない）。設定ダイアログは打ちかけの登録もそのまま保存できるので、判定を読み出し側の 1 か所へ
-  寄せてある（`user_commands` と同じ方針）。
-- 値は実行ファイルのパス**だけ**ではなく、コマンドラインの前置き。起動時にこの文字列をそのまま
-  先頭へ置き、末尾へ**引用符で囲んだ対象ファイルのパス**を足す。したがって引数付きの登録が
-  そのまま通る一方、前置き側の引用は利用者の責任になる（パスに空白を含む実行ファイルは自分で
-  `"` で囲む）。設定ダイアログの「外部アプリ > ビューアー」の「参照…」で選んだ場合は、必要なら
-  自動で囲まれる。**この規約は `rules` の各行も同じ**（実装は `executable_prefix` の 1 か所）。
-- 設定ダイアログで入力欄を空にすると `command = ""`、振り分けを全部消すと `rules = []` として
-  保存される（キーごと消すと旧値が残ってしまうため）。空文字列・空白のみは
-  `AppConfig::viewer_command()` が未登録へ畳む。
-- 起動は `CreateProcessW` を直接呼ぶ。`ShellExecuteW` は何も起動できなくても成功値を返すことが
-  あり、登録の打ち間違いを利用者へ返せない。
-- 起動しない場合（未登録・フォルダー・非ローカル・一致する行が無い・コマンドライン長超過）は
-  無反応にせずトーストで理由を知らせる。**理由ごとに別の文言**にする——直しに行く先が違うので、
-  畳むと事実と違う案内になる。詳細は [コマンド仕様の「閲覧」](commands.md#閲覧)。
+- The **resolution order** is "look at `rules` from the top and take the first row that matches ->
+  `command`". The decision is held by `ViewerDispatch` (`src/application/viewer_rules.rs`) alone, and
+  the config side only carries the raw values.
+- **If the matched row has two or more prefixes, a selection menu appears at run time** (#1919). The
+  order is exactly `command` -> `commands`, and this becomes the order of the menu. It has **exactly
+  the same meaning** as on the `X` / Enter side ([1.23](#123-開くアプリの振り分けopen_rules)) — even
+  though the containers are separate, the way a row is read is one, so there is no difference such
+  as a second entry added in the shared edit dialog taking effect on only one of them. The fallback
+  (`[viewer] command`) can hold only one, so the menu never appears when no row matched.
+- **The way the pattern is read is the same as the quick filter (`/`)** (`NameMatcher`). If it is
+  written as `m/.../`, it is a regular expression (#1444; partial match by default, case-insensitive,
+  and case can be distinguished with `(?-i)`); otherwise, if it contains `*` / `?`, it is a mask
+  against the **whole** file name, and multiple masks separated by `;` are combined with OR. If it
+  is neither, it is a **partial match exactly as written**. If only this place read it differently,
+  the same `img[0-9]?.txt` would have different meanings in filtering and in dispatch.
+  - Therefore writing `log` also hits `catalog.txt` — if you want it to apply only to the extension,
+    use `*.log`.
+  - **`;` also works as a separator only for a mask.** `"log;txt"` is not "`log` or `txt`" but a
+    partial match of the sequence `log;txt`, which effectively hits no file (the quick filter would
+    show 0 results and one would notice, but the dispatch silently falls to the fallback).
+- **A row that lacks `patterns` or `command` is dropped by `AppConfig::viewer_rules()`** (it is not
+  removed from the config). The settings dialog can save a registration that is half typed as it is,
+  so the judgment is gathered in one place on the reading side (the same policy as `user_commands`).
+- The value is not **only** the path of the executable but the prefix of the command line. At launch
+  this string is placed at the head as it is, and the **quoted path of the target file** is added at
+  the end. Therefore a registration with arguments passes as it is, while the quoting on the prefix
+  side is the user's responsibility (enclose an executable whose path contains spaces in `"` yourself).
+  When the file is chosen with "Browse..." under "External apps > Viewer" in the settings dialog, it
+  is enclosed automatically if necessary. **This convention is the same for every row of `rules`**
+  (the implementation is in the one place `executable_prefix`).
+- Emptying the input field in the settings dialog saves `command = ""`, and deleting all the
+  dispatch rows saves `rules = []` (because deleting the key itself would leave the old value).
+  An empty string or whitespace only is folded to "not registered" by `AppConfig::viewer_command()`.
+- Launching calls `CreateProcessW` directly. `ShellExecuteW` may return a success value even when it
+  cannot launch anything, and a typo in the registration could not be returned to the user.
+- When it does not launch (not registered, a folder, non-local, no matching row, command line length
+  exceeded), instead of doing nothing it tells the reason with a toast. **The wording differs for each
+  reason** — the place to go to fix it is different, so folding them would give guidance that does
+  not match the facts. For details see [the "View" section of the command specification](commands.md).
 
-#### なぜ振り分けの器が `[viewer]` なのか（#1384 / #1358）
+#### Why the container of the dispatch is `[viewer]` (#1384 / #1358)
 
-`X` / Enter 側にも同型の「ファイル名パターン別の開くアプリテーブル」がある
-（[1.23](#123-開くアプリの振り分けopen_rules)）が、**`V` の開き先を決める場所はここ 1 か所**に
-する。`[viewer]`（`V`）と `[editor]`（`E`）が既にコマンドごとに分かれている構造へ「`V` も参照する
-別テーブル」を足すと、どちらが勝つかを利用者もコードも毎回考えることになる。#1358 が扱うのは
-`X` / Enter 側と `user_commands` の絞り込みで、共有するのは器ではなく**ルールの型
-（`LaunchRuleConfig`）と照合器（`NameMatcher`）、そして表の読み方（`LaunchRules`）**。
+The `X` / Enter side also has a table of the same kind, "apps to open by file name pattern"
+([1.23](#123-開くアプリの振り分けopen_rules)), but **the place that decides where `V` opens is this
+one place**. Adding "another table that `V` also refers to" to a structure in which `[viewer]` (`V`)
+and `[editor]` (`E`) are already separated per command would make both the user and the code think
+every time about which one wins. What #1358 handles is the `X` / Enter side and the filtering of
+`user_commands`, and what is shared is not the container but **the rule type (`LaunchRuleConfig`),
+the matcher (`NameMatcher`) and the way the table is read (`LaunchRules`)**.
 
-型名に `Viewer` を残していないのはそのためで、serde が見るキー（`patterns` / `command`）は
-#1384 のまま変わらない。
+That is why `Viewer` is not left in the type name, and the keys serde sees (`patterns` / `command`)
+remain as in #1384.
 
-実装: `src/application/launch_rules.rs`（振り分けの表。`[[open_rules]]` と共有）・
-`src/application/viewer_rules.rs`（`V` 固有の 2 段構え——表 → `[viewer] command`）・
-`src/infrastructure/external_app_launch.rs`（コマンドラインの組み立てと起動。エディターと共有）・
-`src/presentation/windows/window_state/file_execute_controller.rs`（対象と拒否条件の判定）・
-`src/presentation/dialogs/settings_dialog/category/panel_viewer.rs`（設定 UI）・
-`src/presentation/dialogs/launch_rule_edit_dialog.rs`（振り分け 1 件の編集。`[[open_rules]]` と共有）。
+Implementation: `src/application/launch_rules.rs` (the dispatch table; shared with `[[open_rules]]`),
+`src/application/viewer_rules.rs` (the two-stage structure specific to `V` — table -> `[viewer] command`),
+`src/infrastructure/external_app_launch.rs` (assembling the command line and launching; shared with the editor),
+`src/presentation/windows/window_state/file_execute_controller.rs` (judging the target and the refusal conditions),
+`src/presentation/dialogs/settings_dialog/category/panel_viewer.rs` (the settings UI), and
+`src/presentation/dialogs/launch_rule_edit_dialog.rs` (editing one dispatch row; shared with `[[open_rules]]`).
 
-### 1.7 ユーザー定義外部コマンド（user_commands）
+### 1.7 User-defined external commands (user_commands)
 
-`Ctrl+U` のランチャーに並べる外部コマンドの登録（#867）。配列の**並び順がランチャーの並び順**で、
-設定ダイアログの「外部アプリ > ユーザーコマンド」で編集する。
+The registration of external commands listed in the `Ctrl+U` launcher (#867). The **order of the
+array is the order of the launcher**, and it is edited in "External apps > User commands" of the
+settings dialog.
 
-| フィールド | 型 | 意味 |
+| Field | Type | Meaning |
 | --- | --- | --- |
-| `name` | `Option<String>` | ランチャーに出す表示名。空欄の登録は一覧に出さない |
-| `alias` | `Option<String>` | コマンドパレットと `[keybindings]` から名指しするための英単語名（#1344）。未設定はランチャー専用 |
-| `program` | `Option<String>` | 実行ファイルのパス、または PATH 上の名前。`steps`（#1536）とはどちらか一方で、両方空・両方ありの登録は一覧に出さない |
-| `args` | `Option<String>` | 引数テンプレート（マクロと `%NAME%` の環境変数が使える。一覧は [コマンド仕様](commands.md#ユーザーコマンド)）。未設定・空欄は「引数なし」 |
-| `working_dir` | `Option<String>` | 作業ディレクトリのテンプレート（マクロと環境変数が使える）。未設定・空欄は NextFiler と同じ |
-| `patterns` | `Option<String>` | この登録を出す対象のファイル名パターン（#1358）。未設定・空欄は常に出す。書き方は `[[viewer.rules]]` の `patterns` と同一 |
-| `when` | `Option<String>` | この登録を出す対象の条件（#1736）。`ItemCondition` の検索トークン文法（`type:image` / `size:>1MB` / `attr:hidden` / `after:` など）。`patterns` とは別欄で AND。未設定・空欄は常に出す |
-| `context_menus` | `Option<Vec<String>>` | この登録を出す右クリックメニュー（#1440 / #1735）。`"item"`（一覧の項目の上）/ `"background"`（一覧の余白）/ `"tree"`（フォルダーツリー）。未設定・空配列はランチャー専用 |
-| `per_item` | `Option<bool>` | チェック項目 1 件ごとに 1 回ずつ起動する（#1345）。未設定・`false` は従来どおり 1 回だけ |
-| `steps` | `Option<Vec<String>>` | 外部プログラムの代わりに順に実行する内蔵コマンド名の列（#1536）。`program` とはどちらか一方。名前は起動時に一括で解決し、1 つでも引けなければ何も始めない。詳細は [コマンド仕様](commands.md#内蔵コマンドの列1536) |
+| `name` | `Option<String>` | The display name shown in the launcher. A registration with it blank is not listed |
+| `alias` | `Option<String>` | An English word name for naming the command from the command palette and `[keybindings]` (#1344). Unset means launcher only |
+| `program` | `Option<String>` | The path of the executable, or a name on PATH. Exactly one of this and `steps` (#1536); a registration with both empty or both present is not listed |
+| `args` | `Option<String>` | The argument template (macros and `%NAME%` environment variables can be used; for the list see [the command specification](commands.md)). Unset or blank means "no arguments" |
+| `working_dir` | `Option<String>` | The template of the working directory (macros and environment variables can be used). Unset or blank is the same as NextFiler's |
+| `patterns` | `Option<String>` | The file name pattern of the targets for which this registration is listed (#1358). Unset or blank means always listed. It is written the same way as `patterns` of `[[viewer.rules]]` |
+| `when` | `Option<String>` | The condition of the targets for which this registration is listed (#1736). The search token grammar of `ItemCondition` (`type:image` / `size:>1MB` / `attr:hidden` / `after:` and so on). A separate field from `patterns`, combined with AND. Unset or blank means always listed |
+| `context_menus` | `Option<Vec<String>>` | The right-click menus in which this registration is listed (#1440 / #1735). `"item"` (on an item of the list) / `"background"` (the blank area of the list) / `"tree"` (the folder tree). Unset or an empty array means launcher only |
+| `per_item` | `Option<bool>` | Launch once for each checked item (#1345). Unset or `false` launches only once, as before |
+| `steps` | `Option<Vec<String>>` | A sequence of built-in command names to run in order instead of an external program (#1536). Exactly one of this and `program`. The names are resolved all at once at launch, and if even one cannot be found, nothing is started. See [the "Sequence of built-in commands (#1536)" section of the command specification](commands.md) |
 
 ```toml
 [[user_commands]]
-name = "差分を取る"
+name = "Diff"
 alias = "win-merge"
 program = 'C:\Program Files\WinMerge\WinMergeU.exe'
 args = "$D $O"
 
 [[user_commands]]
-name = "画像を開く"
+name = "Open image"
 program = 'C:\tools\imageviewer.exe'
 args = "$F"
 patterns = "*.png;*.jpg"
 context_menus = ["item"]
 
 [[user_commands]]
-name = "小さい画像だけ変換"
+name = "Convert small images only"
 program = 'C:\tools\convert.exe'
 args = "$F"
 when = "type:image size:<10MB"
 ```
 
-- **引用はすべて NextFiler が行う**。実行ファイルもマクロで差し込むパスも 1 引数として囲まれる
-  ので、`args = '"$F"'` のように自分で囲む必要はない（囲むと二重引用になる）。テンプレートの
-  リテラル部分は囲まないため、`--input=$F` のような綴りも壊れない。ビューアー（[1.6](#16-ビューアーviewer)）が
-  「前置き 1 本・引用は利用者の責任」なのとは規約が違う。
-- 使えるマクロは [コマンド仕様の「ユーザーコマンド」](commands.md#ユーザーコマンド)を参照。
-  `$$` は `$` そのもの、未知の綴り（`$JAVA_HOME` など）はリテラルとして通る。
-- 表示名を欠く登録と、実行ファイルと `steps` のちょうど一方を持たない登録（`is_runnable`）は `AppConfig::user_commands()` が落とす（設定ダイアログは
-  打ちかけの登録もそのまま保存するため、判定は 1 か所に寄せてある）。
-- 設定ダイアログで全部消すと `user_commands = []` として保存される（キーごと消すと旧値が
-  残ってしまうため）。
-- `alias` を書いた登録はコマンドパレット（`:`）に内蔵コマンドと並び、`[keybindings]` からキーを
-  割り当てられる（#1344）。語形の規約・内蔵コマンドとの衝突時の優先順位・キー割当が並べ替えに
-  追随する仕組みは
-  [コマンド仕様の「ユーザー定義コマンド」](commands.md#ユーザー定義コマンド1344)を参照。
-  語形が規約外の値や内蔵と衝突する値は採用されず `log::warn!` に落ちる（設定ダイアログは
-  入力時に理由を出して拒む）。
-- `context_menus` を書いた登録は、右クリックメニューの末尾へフラットに並ぶ（#1440 / #1735）。
-  綴りは `"item"`（一覧の項目の上）・`"background"`（一覧の余白）・`"tree"`（フォルダーツリー）
-  で、大文字小文字と前後の空白は無視される。**未知の綴りはその 1 つだけが落ち、設定の解析は落ちない**
-  ——`Vec<ContextMenuScope>` にして serde に判定させると、綴りを 1 つ間違えただけで
-  `config.toml` 全体が既定へ倒れ、次の保存で原本を消す（[保存前バックアップ](#保存前バックアップconfigtomlbak)）。
-  掲載の可否だけを決める欄なので、非ローカルやマクロの値欠けは**掲載時には見ない**（出したうえで、
-  実行時に既存のトーストが理由を言う）。
-- `patterns` を書いた登録は、**対象のファイル名に一致したときだけ**ランチャーと右クリック
-  メニューに並ぶ（#1358）。書き方は振り分け（[1.6](#16-ビューアーviewer)）と同じ `NameMatcher` で、
-  `m/…/` なら正規表現（#1444）・`*` / `?` を含めば全体マスク・`;` 区切りで OR・どちらでもなければ
-  部分一致。対象は `Ctrl+U` と一覧の
-  右クリックがカーソル行 / 押した行、ツリーの右クリックが押したノード。**対象が決まらない場所
-  （一覧の余白）では出ない。**
-  - **掲載時に見るのはこの欄だけ**である。上の「掲載の可否だけを決める欄なので、非ローカルや
-    マクロの値欠けは掲載時には見ない」は**環境側の**事情の話で、`patterns` は利用者が「この名前の
-    ときだけ出す」と明示的に書いた条件なので扱いが違う。
-  - **エイリアスやキー割当で名指しした起動は絞り込まない。** 利用者がその登録を名指ししている
-    以上、対象の名前で黙って無反応にするほうが説明が付かない。
-  - 読めないパターン（空白のみ）は**絞り込みなし**として扱う。ここで落とすと、打ち間違えた瞬間に
-    登録がどこからも消えて直す手掛かりが無くなる（`context_menus` の未知の綴りと同じ寛容さ）。
-  - 登録が 0 件のときと、あるのにどれも一致しないときは**別の文言**でトーストを出す（直しに行く
-    先が違う）。
-- `when` を書いた登録は、**対象が条件に一致したときだけ**ランチャーと右クリックメニューに
-  並ぶ（#1736）。書き方は `ItemCondition` の検索トークン文法（`type:image` / `size:>1MB` /
-  `attr:hidden` / `after:` / 名前マスクなど）で、`patterns` とは別欄で **AND**。
-  - 一覧の項目上とランチャー（`$MF` と同じ選択集合）は**選択している全項目が一致したときだけ**
-    出る。ツリー・タブは押したノード／タブを名前とフォルダーとして照合し、size / 日付 / attr
-    のように読むにはファイルシステムへの追加アクセスが要る条件を含む `when` はそこには出さない
-    （種類は常にフォルダーとして見るので、書庫のルートを開いたタブも `type:archive` には一致しない）。
-    対象が決まらない場所（一覧の余白）では出ない。
-  - `content:` / `empty:` / `tag:` / `in:` / `exclude:` は `ItemCondition::parse` が読めずに
-    落とす（`dropped`）。落とした結果、条件が空になる（これらのトークンしか書いていない）
-    ときは絞り込みなしとして扱う。
-  - **エイリアスやキー割当で名指しした起動は絞り込まない**（`patterns` と同じ扱い）。
-- `"tree"` から起動したときだけ、**マクロの対象が一覧ではなく右クリックしたノード**になる
-  （#1735）。詳細は [コマンド仕様の「ユーザーコマンド」](commands.md#ユーザーコマンド)。
-- `per_item` を書いた登録は、**チェック項目 1 件ごとに 1 回ずつ**起動する（#1345）。各回の
-  `$F` / `$N` / `$MF` はその 1 件だけを指し、`$D` / `$O` は据え置く（逆ペインの項目 `$OF` 系・
-  `$MO`・`$I`・`$~` も据え置き、#1537）。1 ファイル = 1 プロセスを
-  前提とする外部ツール（変換・アップロード系）へ渡すためのもので、`$MF`（1 プロセスへ全件）
-  とは渡し方が違う。
-  - **反復するのは項目に紐づくマクロ（`$F` / `$N` / `$MF`）を使っている登録だけ**である。
-    `$D` しか使わない登録を N 回起こしても、どの起動もその項目と無関係で、同じ引数の
-    プロセスが N 個並ぶだけになる（外部ツール側は成功するので、事故に見えない形で事故に
-    なる）。「実際に使っているマクロで判断する」のは起動の可否判定と同じ規則である。
-  - 起動順は**マーク順**（＝一覧の並び）。**ただし「直列」なのは起動の順序だけで、前の
-    プロセスの終了は待たない**——待つと UI スレッドが外部ツールの実行時間ぶん止まる。
-    完了を待って次を起こす形は #1536（内蔵コマンドの列挙）の領分である。
-  - 途中の 1 件が起動できなくても**残りは続ける**。利用者が求めたのは「この並びに対して
-    実行すること」で、諦める判断はこちらのものではない（`E` の複数起動と同じ）。トーストで
-    知らせるのは**最初の失敗だけ**——1 本しか出ないので、N 件ぶん積むと最初の理由が読めなく
-    なる。
-  - ツリーの右クリックから起動したときは対象がノード 1 件なので、`per_item` を書いても
-    起動は 1 回である。
-  - 大量マーク時の暴発は `[user_command] confirm_threshold`（[1.27](#127-ユーザーコマンド全体の設定user_command)）が
-    止める。
+- **NextFiler does all the quoting.** Both the executable and the paths inserted by macros are
+  enclosed as one argument, so there is no need to enclose them yourself like `args = '"$F"'`
+  (doing so causes double quoting). The literal parts of the template are not enclosed, so a spelling
+  such as `--input=$F` does not break either. The convention differs from the viewer
+  ([1.6](#16-ビューアーviewer)), which is "one prefix, quoting is the user's responsibility".
+- For the macros that can be used, see [the "User commands" section of the command specification](commands.md).
+  `$$` is `$` itself, and an unknown spelling (such as `$JAVA_HOME`) passes through as a literal.
+- A registration without a display name, and a registration that does not have exactly one of an
+  executable and `steps` (`is_runnable`), are dropped by `AppConfig::user_commands()` (the settings
+  dialog saves a registration that is half typed as it is, so the judgment is gathered in one place).
+- Deleting everything in the settings dialog saves `user_commands = []` (because deleting the key
+  itself would leave the old value).
+- A registration that has an `alias` is listed in the command palette (`:`) alongside the built-in
+  commands, and a key can be assigned to it from `[keybindings]` (#1344). For the convention of the
+  word form, the priority when it collides with a built-in command, and the mechanism by which key
+  bindings follow reordering, see
+  [the "User-defined commands (#1344)" section of the command specification](commands.md).
+  A value whose word form is outside the convention, or one that collides with a built-in, is not
+  adopted and falls to `log::warn!` (the settings dialog gives the reason when typing and refuses
+  it).
+- A registration that has `context_menus` is placed flat at the end of the right-click menu
+  (#1440 / #1735). The spellings are `"item"` (on an item of the list), `"background"` (the blank
+  area of the list) and `"tree"` (the folder tree), and case and leading/trailing whitespace are ignored. **An
+  unknown spelling drops only that one entry, and the parsing of the settings does not fail** — if it
+  were made a `Vec<ContextMenuScope>` and left to serde to judge, a single misspelling would drop the
+  whole `config.toml` to the default and erase the original at the next save
+  ([backup before saving](#保存前バックアップconfigtomlbak)). Because it is a field that decides
+  only whether to list, non-local and missing macro values are **not looked at at listing time**
+  (it is listed, and the existing toast says the reason at run time).
+- A registration that has `patterns` is placed in the launcher and the right-click menu **only when
+  the target file name matches** (#1358). It is written with the same `NameMatcher` as the dispatch
+  ([1.6](#16-ビューアーviewer)): `m/.../` is a regular expression (#1444), one containing `*` / `?`
+  is a whole-name mask, `;` separates alternatives combined with OR, and anything else is a partial
+  match. The target is the cursor row / pressed row for `Ctrl+U` and for a right-click in the list,
+  and the pressed node for a right-click in the tree. **It is not listed where the target is not
+  determined (the blank area of the list).**
+  - **This field is the only one looked at at listing time.** The "because it is a field that decides
+    only whether to list, non-local and missing macro values are not looked at at listing time"
+    above is about circumstances **on the environment side**, and `patterns` is handled differently
+    because it is a condition the user explicitly wrote as "list this only for this name".
+  - **A launch named by an alias or a key binding is not narrowed.** Since the user is naming that
+    registration, silently doing nothing because of the target's name would be harder to explain.
+  - A pattern that cannot be read (whitespace only) is treated as **no narrowing**. If it were
+    dropped here, the registration would vanish from everywhere the moment it is mistyped and there
+    would be no clue to fix it (the same leniency as the unknown spelling of `context_menus`).
+  - When there are 0 registrations and when there are some but none matches, a toast is shown with
+    **different wording** (the place to go to fix it is different).
+- A registration that has `when` is placed in the launcher and the right-click menu **only when the
+  target matches the condition** (#1736). It is written in the search token grammar of
+  `ItemCondition` (`type:image` / `size:>1MB` / `attr:hidden` / `after:` / name masks and so on), in
+  a separate field from `patterns`, combined with **AND**.
+  - On an item of the list and in the launcher (the same selection set as `$MF`), it is listed
+    **only when all the selected items match**. For the tree and tabs, the pressed node / tab is
+    matched as a name and a folder, and a `when` containing a condition whose reading needs extra
+    access to the file system, such as size / date / attr, is not listed there (the kind is always
+    seen as a folder, so even a tab that opened the root of an archive does not match `type:archive`).
+    It is not listed where the target is not determined (the blank area of the list).
+  - `content:` / `empty:` / `tag:` / `in:` / `exclude:` cannot be read by `ItemCondition::parse` and
+    are dropped (`dropped`). When the condition becomes empty as a result of dropping (only these
+    tokens were written), it is treated as no narrowing.
+  - **A launch named by an alias or a key binding is not narrowed** (handled the same as
+    `patterns`).
+- Only when launched from `"tree"`, **the target of the macros is the right-clicked node, not the
+  list** (#1735). For details see [the "User commands" section of the command specification](commands.md).
+- A registration that has `per_item` is launched **once for each checked item** (#1345). In each run
+  `$F` / `$N` / `$MF` point to that one item only, and `$D` / `$O` are kept fixed (the opposite-pane
+  item macros of the `$OF` family, `$MO`, `$I` and `$~` are also kept fixed, #1537). It is meant for
+  passing to external tools that assume 1 file = 1 process (conversion and upload kinds), and it is
+  passed differently from `$MF` (all items to one process).
+  - **Only a registration that uses a macro tied to the item (`$F` / `$N` / `$MF`) is repeated.**
+    Launching N times a registration that uses only `$D` would merely line up N processes with the
+    same arguments, each unrelated to the item (the external tool succeeds, so it becomes an accident
+    in a form that does not look like one). "Judging by the macros actually used" is the same rule as
+    the judgment of whether it can be launched.
+  - The launch order is the **mark order** (= the order of the list). **However, "serial" applies
+    only to the order of launching, and the end of the previous process is not waited for** —
+    waiting would stop the UI thread for the running time of the external tool. A form that waits for
+    completion and then starts the next belongs to #1536 (the sequence of built-in commands).
+  - Even if one in the middle cannot be launched, **the rest continue**. What the user asked for is
+    "to run this on this sequence", and the decision to give up is not ours to make (the same as the
+    multiple launch of `E`). The toast notifies **only the first failure** — only one can be shown, so
+    stacking N would make the first reason unreadable.
+  - When launched from a right-click in the tree, the target is one node, so the launch is once even
+    if `per_item` is written.
+  - A runaway with a large number of marks is stopped by `[user_command] confirm_threshold`
+    ([1.27](#127-ユーザーコマンド全体の設定user_command)).
 
-実装: `src/domain/user_command.rs`（マクロの定義とテンプレートの解析・右クリックメニューの
-スコープ）・
-`src/infrastructure/user_command_launch.rs`（値の差し込み・引用・起動）・
-`src/infrastructure/process_launch.rs`（`CreateProcessW` と Win32 引用規則の共通部）・
-`src/presentation/command_registry/user_entries.rs`（エイリアスの採否判定・#1344）・
-`src/presentation/windows/window_state/user_command_controller.rs`（ランチャーと対象の判定）・
-`src/presentation/dialogs/settings_dialog/category/panel_user_commands.rs`・
-`src/presentation/dialogs/user_command_edit_dialog.rs`（設定 UI）。
+Implementation: `src/domain/user_command.rs` (the macro definitions, the template parsing, and the
+scope of the right-click menu),
+`src/infrastructure/user_command_launch.rs` (inserting values, quoting, and launching),
+`src/infrastructure/process_launch.rs` (`CreateProcessW` and the shared part of the Win32 quoting rules),
+`src/presentation/command_registry/user_entries.rs` (judging whether an alias is adopted; #1344),
+`src/presentation/windows/window_state/user_command_controller.rs` (the launcher and judging the target),
+`src/presentation/dialogs/settings_dialog/category/panel_user_commands.rs`, and
+`src/presentation/dialogs/user_command_edit_dialog.rs` (the settings UI).
 
 ---
 
-### 1.8 一覧の色分け（file_colors）
+### 1.8 File list coloring (file_colors)
 
-一覧の**名前**の文字色を拡張子グループごとに変え、隠し属性の項目を淡色で表示する（#865）。
-加えて、偽装を狙って組まれたファイル名を警告色で最優先表示する（#1372）。
-名前の色が及ぶのは名前だけで、サイズ・種類・作成日時の各列は既定色のまま（詳細は
-[ListView 仕様](../ui/listview.md)の「描画」）。**更新日時列だけ**は別軸で、最終更新からの
-経過時間の帯ごとに色を変えられる（#1416。既定オフ）。セクションごと無い設定ファイルは既定
-（内蔵パレットで色分け・隠しは淡色・偽装名は警告色・経過時間の色分けは無し）として扱う。
+The text color of the **name** in the list is changed per extension group, and items with the hidden
+attribute are shown in a faded color (#865). In addition, a file name built to disguise itself is
+shown with the highest priority in a warning color (#1372). The color of the name reaches only the
+name; the Size, Type and Created columns stay in the default color (for details see "Rendering" in
+the [ListView specification](../ui/listview.md)). **Only the Modified column** is on a separate axis
+and can change its color per band of the time elapsed since the last modification (#1416; off by
+default). A settings file with no such section is treated as the default (coloring with the built-in
+palette, hidden items faded, disguised names in the warning color, and no coloring by elapsed time).
 
-| フィールド | 型 | 意味 |
+| Field | Type | Meaning |
 | --- | --- | --- |
-| `enabled` | `Option<bool>` | 拡張子グループごとの色分けを行うか。未設定は**有効** |
-| `dim_hidden` | `Option<bool>` | 隠し属性（`FILE_ATTRIBUTE_HIDDEN`）の項目を淡色にするか。未設定は**有効** |
-| `light` | `Option<BTreeMap<String, String>>` | ライトテーマでの色の上書き。「グループ名 → `"#RRGGBB"`」 |
-| `dark` | `Option<BTreeMap<String, String>>` | ダークテーマでの色の上書き。形式は `light` と同じ |
-| `warn_suspicious_names` | `Option<bool>` | 偽装名（#1372）を警告色で表示するか。未設定は**有効** |
-| `suspicious_light` | `Option<String>` | 警告色をライトテーマで上書きする（`"#RRGGBB"`）。`None` は内蔵既定 |
-| `suspicious_dark` | `Option<String>` | 警告色をダークテーマで上書きする。形式は `suspicious_light` と同じ |
-| `age_colors` | `Option<bool>` | 更新日時を経過時間の帯ごとに色分けするか（#1416）。未設定は**無効**（オプトイン） |
-| `age_light` | `Option<BTreeMap<String, String>>` | ライトテーマでの帯の色の上書き。「帯の名前 → `"#RRGGBB"`」 |
-| `age_dark` | `Option<BTreeMap<String, String>>` | ダークテーマでの帯の色の上書き。形式は `age_light` と同じ |
-| `created_age_colors` | `Option<bool>` | **作成日時列**にも経過時間の色分けを行うか（#1438）。未設定は**無効**（オプトイン）。色表は `age_light` / `age_dark` を更新日時列と共用する |
-| `attribute_colors` | `Option<bool>` | 属性による名前の色分けを行うか（#1438）。未設定は**無効**（オプトイン） |
-| `attribute_rules` | `Option<Vec<AttributeRuleConfig>>` | 属性の色分けの規則（#1438）。`[[file_colors.attribute_rules]]` の**並びが評価順**。書くと内蔵既定を丸ごと置き換える |
+| `enabled` | `Option<bool>` | Whether to color per extension group. Unset is **enabled** |
+| `dim_hidden` | `Option<bool>` | Whether to fade items with the hidden attribute (`FILE_ATTRIBUTE_HIDDEN`). Unset is **enabled** |
+| `light` | `Option<BTreeMap<String, String>>` | Color overrides in the light theme. "Group name -> `"#RRGGBB"`" |
+| `dark` | `Option<BTreeMap<String, String>>` | Color overrides in the dark theme. The format is the same as `light` |
+| `warn_suspicious_names` | `Option<bool>` | Whether to show disguised names (#1372) in the warning color. Unset is **enabled** |
+| `suspicious_light` | `Option<String>` | Overrides the warning color in the light theme (`"#RRGGBB"`). `None` is the built-in default |
+| `suspicious_dark` | `Option<String>` | Overrides the warning color in the dark theme. The format is the same as `suspicious_light` |
+| `age_colors` | `Option<bool>` | Whether to color the modification time per band of elapsed time (#1416). Unset is **disabled** (opt-in) |
+| `age_light` | `Option<BTreeMap<String, String>>` | Overrides of the band colors in the light theme. "Band name -> `"#RRGGBB"`" |
+| `age_dark` | `Option<BTreeMap<String, String>>` | Overrides of the band colors in the dark theme. The format is the same as `age_light` |
+| `created_age_colors` | `Option<bool>` | Whether to also color the **Created column** by elapsed time (#1438). Unset is **disabled** (opt-in). The color table, `age_light` / `age_dark`, is shared with the Modified column |
+| `attribute_colors` | `Option<bool>` | Whether to color names by attribute (#1438). Unset is **disabled** (opt-in) |
+| `attribute_rules` | `Option<Vec<AttributeRuleConfig>>` | The rules of the attribute coloring (#1438). The **order of `[[file_colors.attribute_rules]]` is the evaluation order**. Writing it replaces the built-in default as a whole |
 
-`AttributeRuleConfig` は `attr`（属性名） / `light` / `dark`（`"#RRGGBB"`）の 3 欄。
+`AttributeRuleConfig` has three fields: `attr` (the attribute name) / `light` / `dark` (`"#RRGGBB"`).
 
 ```toml
 [file_colors]
@@ -680,331 +741,393 @@ light = "#467800"
 dark = "#A5D364"
 ```
 
-- グループ名は検索の `type=` フィルターと**同じ綴り**（`executable` / `archive` / `image` /
-  `video` / `audio` / `document`）。拡張子とグループの対応は `domain/file_type_group.rs` の
-  `FileTypeGroup` が単一定義として持ち、検索と色分けが共有する（表を 2 か所に持つと、
-  片方だけ更新して静かに食い違う）。`folder` / `file` は拡張子を持たない検索専用の擬似
-  グループなので、色は指定できない。
-- 書いたグループだけが内蔵既定を置き換える。**解釈できない項目はその 1 行だけを捨てる**
-  （未知のグループ名・読めない色）。enum や色を型で持つと、値 1 つの誤りで `AppConfig` 全体の
-  デシリアライズが失敗し、`ConfigRepository::load` が設定をまるごと既定へ戻してしまうため、
-  ここは文字列で保持する（`last_compress_format` と同じ理由）。
-- 既定色はライト / ダークそれぞれの下地に対し WCAG 2.1 の本文基準（4.5:1）以上のコントラストを
-  満たす。単体テスト `default_colors_are_readable_on_both_themes` が門になっており、
-  `config.toml.example` に載せた既定値との食い違いも
-  `config_example_documents_the_current_defaults` が検出する。
-- **ハイコントラスト表示中は、この設定に関わらず色分け・淡色表示・経過時間の色分け・属性の
-  色分けとも行わない**（#905 と同じ判断。コントラストを保証したい配色に、システムの想定外の
-  色を混ぜない）。
+- The group names are **spelled the same** as the `type=` filter of search (`executable` / `archive` /
+  `image` / `video` / `audio` / `document`). The correspondence between extensions and groups is held
+  as a single definition by `FileTypeGroup` in `domain/file_type_group.rs`, and search and coloring
+  share it (with the table in two places, updating only one would silently make them disagree).
+  `folder` / `file` are pseudo groups for search only, which have no extension, so a color cannot
+  be specified for them.
+- Only the groups written replace the built-in default. **An item that cannot be interpreted drops
+  only that one line** (an unknown group name, an unreadable color). If an enum or a color were held
+  as a type, an error in a single value would make the deserialization of the whole `AppConfig` fail,
+  and `ConfigRepository::load` would return the settings wholesale to the default, so strings are held
+  here (the same reason as `last_compress_format`).
+- The default colors meet a contrast of at least the WCAG 2.1 body-text standard (4.5:1) against the
+  background of each of light and dark. The unit test `default_colors_are_readable_on_both_themes` is
+  the gate, and `config_example_documents_the_current_defaults` also detects any disagreement with
+  the default values listed in `config.toml.example`.
+- **While the high contrast display is in effect, regardless of this setting, none of coloring,
+  fading, coloring by elapsed time or coloring by attribute is done** (the same judgment as #905: the
+  system does not mix unexpected colors into a color scheme whose contrast it wants to guarantee).
 - `enabled` / `dim_hidden` / `warn_suspicious_names` / `age_colors` / `created_age_colors` /
-  `attribute_colors` は**それぞれ独立に効く**。
-  色分けを切っても隠しファイルの淡色表示と偽装名の警告は残る。警告を装飾の ON/OFF に従属
-  させないのは、これが見た目の好みではなく**誤実行を防ぐための表示**だから。経過時間の
-  色分けが独立なのは理由が別で、こちらは**色が乗る列が違う**（名前列 / 更新日時列 /
-  作成日時列）。属性の色分けは名前列という同じ列に乗るが、それでも独立にしてある——拡張子の
-  色分けが「種別を色で表す」装飾の好みなのに対し、属性色は「この項目の扱いに注意が要る」
-  という状態の表示で、`dim_hidden` と同じ位置付けだから。
-- 反映はテーマ再適用（`LayoutController::apply_theme_all`）に相乗りする。テーマ変更と設定変更が
-  どちらもここを通るため、色表の再計算フックは 1 か所で足りる。一覧モデルは色表を `Arc` で
-  共有しているので、色が変わってもモデルの作り直しは要らない。
+  `attribute_colors` take effect **independently of each other**.
+  Even if the coloring is turned off, the fading of hidden files and the warning for disguised names
+  remain. The warning is not made subordinate to the decoration's ON/OFF because it is not a matter
+  of visual preference but **a display to prevent mistaken execution**. The coloring by elapsed time
+  is independent for a different reason: it differs in **the column the color is applied to** (the
+  Name column / the Modified column / the Created column). The coloring by attribute is applied to the
+  same column, the Name column, but it is still made independent — the extension coloring is a
+  decoration preference that "expresses the kind by color", whereas the attribute color is a display
+  of the state "this item needs care in handling", which has the same standing as `dim_hidden`.
+- The reflection rides on the theme re-application (`LayoutController::apply_theme_all`). Both a theme
+  change and a settings change pass through here, so one place is enough for the hook that recomputes
+  the color table. The list model shares the color table through an `Arc`, so the model does not have
+  to be rebuilt when a color changes.
 
-#### 偽装名の警告（#1372）
+#### Warning for disguised names (#1372)
 
-次の 3 つのいずれかに当たる名前を「偽装を狙って組まれた名前」とみなし、**拡張子グループの色を
-上書きして**警告色で描く。判定は名前の文字列走査だけで完結し、FS への問い合わせを伴わない。
+A name that hits any of the following three is regarded as "a name built to disguise itself", and
+is drawn in the warning color, **overriding the extension group color**. The judgment is completed by
+scanning the name string alone, without any query to the file system.
 
-| 規則 | 内容 | 例（拾う） | 例（拾わない） |
+| Rule | Content | Example (picked up) | Example (not picked up) |
 | --- | --- | --- | --- |
-| 双方向制御文字 | Unicode の Bidi_Control（U+061C / U+200E / U+200F / U+202A–U+202E / U+2066–U+2069）を含む | `photo<RLO>gnp.exe` | — |
-| 拡張子直前の詰め物 | 最終拡張子の直前に空白が **4 個以上**連なる（Unicode の White_Space すべて。全角空白・NBSP を含む） | `document.txt          .exe` | `my file .txt` |
-| 二重拡張子 | 最終拡張子が `RISKY_FINAL_EXTENSIONS`（後述）で、その 1 つ手前が**危険拡張子でない既知拡張子** | `invoice.pdf.exe` / `invoice.pdf.lnk` / `請求書.pdf.js` | `setup.v1.exe` / `data.tar.gz` / `installer.msi.exe` |
+| Bidirectional control characters | Contains a Unicode Bidi_Control character (U+061C / U+200E / U+200F / U+202A-U+202E / U+2066-U+2069) | `photo<RLO>gnp.exe` | — |
+| Padding before the extension | **4 or more** whitespace characters in a row immediately before the final extension (all Unicode White_Space, including the full-width space and NBSP) | `document.txt          .exe` | `my file .txt` |
+| Double extension | The final extension is in `RISKY_FINAL_EXTENSIONS` (below), and the one right before it is a **known extension that is not a dangerous extension** | `invoice.pdf.exe` / `invoice.pdf.lnk` / `請求書.pdf.js` | `setup.v1.exe` / `data.tar.gz` / `installer.msi.exe` |
 
-- 拡張子由来の 2 規則は**ファイルにだけ**当てる（フォルダーの `.` 以降は中身の種別を表さない
-  ——拡張子別色分けが `is_dir` を除くのと同じ判断）。双方向制御文字だけはフォルダー名でも
-  判定する。`..`（`ParentDir`）はどの規則の対象にもしない。
-- **2 つの拡張子規則の間に隙間を作らない**。拡張子の前後の空白は照合前に落とすので、
-  `invoice.pdf .exe`（空白 1 個＝詰め物の閾値未満）も二重拡張子として拾う。落とさないと
-  内側が `"pdf "` になって表に当たらず、**`invoice.pdf.exe` に空白を 1 つ足すだけで
-  両方の規則をすり抜けられる**（セルフレビュー high）。同じ理由で、内側の拡張子には
-  「先頭ドットは拡張子ではない」の規約を当てない（`.pdf.exe` は正当な名前ではない）。
-- **規則を意図的に狭く保つ**。誤検出を出すと利用者が警告色を無視するようになり、本当に危険な
-  ファイルが埋もれる。二重拡張子で内側の拡張子が既知のものに限られるのは、`setup.v1.exe` の
-  ような版番号付きの命名を拾わないため。
+- The two extension-derived rules are applied **to files only** (what follows the `.` of a folder
+  does not express the kind of its contents — the same judgment as the coloring per extension
+  excluding `is_dir`). Only the bidirectional control characters are also judged for folder names.
+  `..` (`ParentDir`) is not made the target of any rule.
+- **Leave no gap between the two extension rules.** Whitespace before and after an extension is
+  dropped before matching, so `invoice.pdf .exe` (one space = below the padding threshold) is also
+  picked up as a double extension. If it were not dropped, the inner part would become `"pdf "` and
+  would not hit the table, and **just adding one space to `invoice.pdf.exe` would slip past both
+  rules** (self-review high). For the same reason, the convention "a leading dot is not an extension"
+  is not applied to the inner extension (`.pdf.exe` is not a legitimate name).
+- **Keep the rules deliberately narrow.** If false positives are produced, users start to ignore the
+  warning color, and files that are really dangerous get buried. The inner extension of a double
+  extension is limited to known ones so as not to pick up names with a version number such as
+  `setup.v1.exe`.
 
-##### 危険拡張子の表（`RISKY_FINAL_EXTENSIONS`）
+##### The table of dangerous extensions (`RISKY_FINAL_EXTENSIONS`)
 
-二重拡張子の**外側**に来たら危険とみなす拡張子は、`suspicious_name.rs` が
-`FileTypeGroup::Executable` とは**別に持つ**。
+The extensions regarded as dangerous when they come on the **outside** of a double extension are
+held by `suspicious_name.rs` **separately from** `FileTypeGroup::Executable`.
 
-- **`Executable` に相乗りしない理由**が 2 つある。(1) あちらは色分けと `type=` 検索のための
-  見た目のグループで、`lnk` / `js` / `hta` / `url` のような「実行はされるがファイル種別として
-  実行ファイルに見せたくないもの」を持たず、**最も多い手口である `invoice.pdf.lnk` /
-  `請求書.pdf.js` を丸ごと取り逃がす**。(2) 誰かが色分けの都合で `Executable` から語を抜いた
-  瞬間に、セキュリティ規則が静かに狭まる。
-- 表を分けた代償（`Executable` に語を足したとき追随しない）は
-  `risky_extensions_cover_every_executable_group_extension` が門にしており、包含が崩れると落ちる。
-- 収録の基準は「Windows でダブルクリックすると実行され、かつ `<無害な拡張子>.<これ>` という
-  綴りに正当な用途が無い」もの。`py` / `sh` のように**関連付け次第で実行される拡張子は入れない**
-  ——関連付けの有無は名前から知り得ず、誤検出が誤実行より確実に増える。
-- **「実行ファイルらしく見えない起動形式」を取りこぼしやすい**。ショートカット（`lnk` /
-  `url` / `scf`）・スクリプト（`js` / `jse` / `wsh` / `hta`）に加え、ClickOnce の
-  `application`（配置マニフェスト）と `appref-ms`（インストール済みアプリの起動用ファイル）が
-  入っている。後者 2 つは PR#1986 のレビューで漏れが見つかったもので、基準は満たすのに
-  「拡張子が実行ファイルに見えない」ため見落とされやすい類型。表へ語を足すときは、
-  `.exe` から連想する語だけでなく**この類型を先に洗う**こと。
-- `js` / `jse` は入れてある。生成物に `bundle.html.js` のような名前があるソースツリーでは
-  警告色が出るが、`invoice.pdf.js` を取り逃がす損のほうが大きいと判断した（誤検出の代償は
-  名前がマゼンタになることだけで、操作は一切妨げない。気になる場合は
-  `warn_suspicious_names = false` で切れる）。
-- **既定色は橙ではなくマゼンタ系**。出典（As/R）と Issue は橙を挙げていたが、このアプリでは
-  `video`（色相 ≈32°）と `executable`（≈3°）が既に橙〜赤を占めており、その間に警告色を置くと
-  **最も警告対象になりやすい実行ファイルと見分けられない**。色相環で最も混むのは
-  `executable`（≈3°）と `archive`（≈278°）の間で、そこを二等分する位置が採り得る最大の余裕
-  （約 42°）になる。ライト `#A3006E`・ダーク `#FF82D1` はどちらもその二等分点を狙ってある。
-  単体テスト `warning_color_is_distinct_from_every_group_color` が全グループとの色相差
-  **40° 以上**を門として守り、`default_colors_are_readable_on_both_themes` が下地との
-  コントラスト 4.5:1 を守る。
-  - ダーク側を素直に「ライトを明るくした色」（`#FF8AC8`）にすると `executable` のダーク色
-    `#FF8A80` と **R・G が同値で B だけが違う**状態になり、最も弁別が要る組み合わせ
-    （偽装名 vs 素の実行ファイル）がいちばん近くなる（36.5°）。門が 25° だった当初はこれを
-    素通りさせていた（セルフレビュー medium）ので、色を離すと同時に門も実測の上限直下へ
-    締めてある。
-- **優先度は装飾器の並び順ではなく 1 つの `RowDecorator` の中で解決する**。警告と拡張子色は
-  同じ `ItemRoles::text_color` を奪い合うため、別々の装飾器に分けると「警告が後」という不変条件が
-  `RowDecorators::into_vec` の並びに埋もれ、並べ替えた瞬間に警告が静かに消える。
-- 警告色が読めない綴りだったときは**既定色へ倒し、警告そのものは出し続ける**（設定の書き損じで
-  安全機能が黙るのを避ける）。ハイコントラスト中に出さないのは色分けと同じ。
-#### 双方向制御文字の可視化（#1987）
+- There are two **reasons for not riding on `Executable`**. (1) That is a group for appearance, for
+  coloring and `type=` search, and it does not hold things like `lnk` / `js` / `hta` / `url`, which
+  "are executed but that we do not want to show as executables as a file kind", so it **misses
+  `invoice.pdf.lnk` / `請求書.pdf.js`, the most common trick, altogether**. (2) The moment someone
+  removes a word from `Executable` for the sake of coloring, the security rule narrows silently.
+- The price of splitting the tables (not following when a word is added to `Executable`) is gated by
+  `risky_extensions_cover_every_executable_group_extension`, which fails when the inclusion breaks.
+- The criterion for inclusion is something that "is executed when double-clicked on Windows, and has
+  no legitimate use in the spelling `<harmless extension>.<this>`". **Extensions that are executed
+  depending on the association, such as `py` / `sh`, are not included** — whether an association
+  exists cannot be known from the name, and false positives would certainly increase more than
+  mistaken executions.
+- **Launch formats that do not look like executables are easy to miss.** In addition to shortcuts
+  (`lnk` / `url` / `scf`) and scripts (`js` / `jse` / `wsh` / `hta`), ClickOnce's `application` (the
+  deployment manifest) and `appref-ms` (the file for launching an installed app) are included. The
+  latter two were found missing in the review of PR#1986; they are a type that meets the criterion
+  but is easy to overlook because "the extension does not look like an executable". When adding a word
+  to the table, **go over this type first**, not only the words associated with `.exe`.
+- `js` / `jse` are included. A warning color appears in source trees where the generated output has
+  names like `bundle.html.js`, but it was judged that the loss of missing `invoice.pdf.js` is larger
+  (the price of a false positive is only that the name turns magenta, and it hinders no operation.
+  If it bothers you, it can be turned off with `warn_suspicious_names = false`).
+- **The default color is magenta-based, not orange.** The source (As/R) and the Issue named orange,
+  but in this app `video` (hue about 32 degrees) and `executable` (about 3 degrees) already occupy
+  orange to red, and placing the warning color between them would make it **indistinguishable from
+  executables, which are the most likely subject of a warning**. The most crowded part of the hue
+  circle is between `executable` (about 3 degrees) and `archive` (about 278 degrees), and the position
+  that bisects it gives the largest margin that can be taken (about 42 degrees). The light `#A3006E`
+  and the dark `#FF82D1` both aim at that bisecting point. The unit test
+  `warning_color_is_distinct_from_every_group_color` guards a hue difference of **40 degrees or more**
+  from every group as its gate, and `default_colors_are_readable_on_both_themes` guards the 4.5:1
+  contrast with the background.
+  - If the dark side were simply made "the light color brightened" (`#FF8AC8`), it would be in a
+    state where **R and G are the same and only B differs** from the dark color `#FF8A80` of
+    `executable`, and the combination that most needs to be told apart (a disguised name versus a
+    plain executable) would become the closest (36.5 degrees). When the gate was 25 degrees at first,
+    this passed through (self-review medium), so at the same time as moving the colors apart, the gate
+    was also tightened to just below the measured upper limit.
+- **The priority is resolved inside one `RowDecorator`, not by the order of the decorators.** The
+  warning and the extension color compete for the same `ItemRoles::text_color`, so if they were split
+  into separate decorators, the invariant "the warning comes later" would be buried in the order of
+  `RowDecorators::into_vec`, and the moment the order is changed the warning would silently vanish.
+- When the warning color is a spelling that cannot be read, **it falls back to the default color and
+  the warning itself continues to be shown** (to avoid a safety feature going silent because of a
+  mistake in the settings). It is not shown during high contrast, the same as the coloring.
+#### Visualizing bidirectional control characters (#1987)
 
-3 つの規則のうち**双方向制御文字だけ**は、色を付けるだけでは足りない。色は「この名前は怪しい」と
-伝えるだけで、**欺瞞そのものは画面に残る**——実体 `photo\u{202E}gnp.exe` は警告色が付いたまま
-`photoexe.png` と表示される（PR#1986 の実機検証で確認）。そこで `display_safe`
-（`suspicious_name.rs`）が制御文字を `<U+202E>` の綴りへ開き、**描く直前にだけ**効かせる。
+Of the three rules, **only the bidirectional control characters** are not sufficiently handled by
+adding a color. A color only conveys "this name is suspicious", and **the deception itself remains on
+the screen** — the real name `photo\u{202E}gnp.exe` is displayed as `photoexe.png` with the warning
+color still applied (confirmed in the in-app verification of PR#1986). So `display_safe`
+(`suspicious_name.rs`) expands the control characters into the spelling `<U+202E>`, and applies this
+**only immediately before drawing**.
 
-- **除去ではなく可視化**。落とすと表示名と実名が黙って食い違い、見えているとおりに打ち込んだ
-  利用者が存在しないファイルを探すことになる。埋まっているものは埋まっていると見せる。
-- **綴りは符号位置へ統一する**。Unicode の標準略号は `U+202C` が **`PDF`**（Pop Directional
-  Formatting）で、`<RLO>` 形にすると一覧に `photo<PDF>gnp.exe` と出る。拡張子の偽装を伝える
-  表示が別の拡張子を騙るので採らない（`display_safe_does_not_spell_a_control_as_a_file_extension`）。
-- **`ItemRoles::name` は書き換えない**。あれはインラインリネームの原本（`state.inline.original`）・
-  即時フィルターの照合対象・D&D の判定材料を兼ねており、無害化を引き上げると **F2 で開いた名前を
-  そのまま確定した瞬間にファイルが `photo<U+202E>gnp.exe` という別名になる**。
-  `roles_keep_the_real_name_even_when_it_carries_bidi_controls`（`item_model.rs`）と
-  `filter_matches_the_real_name_not_the_displayed_spelling` が門になる。
-- **`text_draw::draw_text` へ一律に仕込まない**。あの共有ラッパーはプレビューペインの**本文**
-  （＝ファイルの中身）も通るため、正当な右横書き文書が `<U+202B>` の散らばった塊になる。
-  加えて `DrawTextW` を直接呼ぶ箇所が別に残っており、あそこは合流点ではない。名前が画面へ出る
-  口を数えて明示的に通す。
+- **Visualization, not removal.** Dropping them would silently make the displayed name and the real
+  name disagree, and a user who typed in exactly what is seen would look for a file that does not
+  exist. What is hidden is shown as hidden.
+- **The spelling is unified to the code point.** In Unicode's standard abbreviations, `U+202C` is
+  **`PDF`** (Pop Directional Formatting), so with the `<RLO>` form the list would show
+  `photo<PDF>gnp.exe`. A display that conveys the disguise of an extension would itself pose as
+  another extension, so it is not adopted
+  (`display_safe_does_not_spell_a_control_as_a_file_extension`).
+- **`ItemRoles::name` is not rewritten.** It doubles as the original for inline rename
+  (`state.inline.original`), the matching target of the quick filter, and the material for the D&D
+  judgment, and if the sanitizing were lifted up there, **the moment a name opened with F2 is
+  confirmed as it is, the file would get the different name `photo<U+202E>gnp.exe`**.
+  `roles_keep_the_real_name_even_when_it_carries_bidi_controls` (`item_model.rs`) and
+  `filter_matches_the_real_name_not_the_displayed_spelling` are the gates.
+- **It is not built uniformly into `text_draw::draw_text`.** That shared wrapper is also passed by the
+  **body** of the preview pane (= the content of the file), so a legitimate right-to-left document
+  would become a clump scattered with `<U+202B>`. Besides, there are other places that call
+  `DrawTextW` directly, and those are not a merge point. The places through which a name reaches the
+  screen are counted and explicitly passed.
 
-| 面 | 通す場所 |
+| Surface | Where it passes |
 | --- | --- |
-| 一覧（詳細 / グリッド）・ツリー | `item_list_view::display_name`（`draw_name_text` / グリッドのラベル / `cell_text(NAME)`） |
-| 列幅のオートフィット | `effective_cell_text` 経由で同じ綴りを測る |
-| グループ見出し | `item_list_view::group_header_text`（種別グループのラベルは拡張子そのもの） |
-| 支援技術（MSAA / UIA）の名前 | `accessible::get_accName` / `uia::row` / `uia::cell`（3 つとも画面と同じ綴り） |
-| パンくず・そのフライアウト | `breadcrumb::segment_label` / `flyout_children` / `apply_tag_labels` / `address_bar_view`（Shell の表示名を載せ直す） |
-| タブ | `Tab::get_name` |
-| ホーム画面のカード（最近のファイル・ドライブ） | `home_view::renderer::draw_text`（この画面で文字を出す唯一の口） |
-| インフォチップ | `info_tip::build_content` |
-| プレビューの見出し | `preview_controller::safe_title`（本文は**通さない**） |
-| 上書き確認 / 削除確認 / 転送確認 | `heading_text` / `section_title` / `display_items` / `transfer_confirm_text` |
+| List (details / grid) and tree | `item_list_view::display_name` (`draw_name_text` / the grid label / `cell_text(NAME)`) |
+| Auto-fit of column widths | Measures the same spelling via `effective_cell_text` |
+| Group headings | `item_list_view::group_header_text` (the label of a kind group is the extension itself) |
+| Names for assistive technology (MSAA / UIA) | `accessible::get_accName` / `uia::row` / `uia::cell` (all three use the same spelling as the screen) |
+| Breadcrumbs and their flyouts | `breadcrumb::segment_label` / `flyout_children` / `apply_tag_labels` / `address_bar_view` (re-applying the display name of the Shell) |
+| Tab | `Tab::get_name` |
+| Cards of the Home screen (recent files, drives) | `home_view::renderer::draw_text` (the only outlet that puts text on this screen) |
+| Info chip | `info_tip::build_content` |
+| Heading of the preview | `preview_controller::safe_title` (the body is **not** passed) |
+| Overwrite confirmation / delete confirmation / transfer confirmation | `heading_text` / `section_title` / `display_items` / `transfer_confirm_text` |
 
-**ホーム画面は一覧より危うい**。カードは 1 クリックで `ActivatedCard { is_file: true }` →
-シェルの実行経路へ直行するのに、#1372 の警告色は一覧の `RowDecorator` にしか乗っていない。
-`HomeCard::title` そのものを書き換えてはいけないのは `ItemRoles::name` と同型の理由で、
-`ActivatedCard::name` としてファイルの実行経路の拡張子判定に使われる。
+**The Home screen is more dangerous than the list.** A card goes straight to the Shell's execution
+route with one click, as `ActivatedCard { is_file: true }`, yet the warning color of #1372 rides only
+on the `RowDecorator` of the list. `HomeCard::title` itself must not be rewritten, for the same kind
+of reason as `ItemRoles::name`: it is used as `ActivatedCard::name` for the extension judgment of the
+file's execution route.
 
-**転送確認は名前だけでなく宛先まで壊れる**。`fl!` は `set_use_isolating(false)`（`i18n.rs`）で
-挿入値を FSI/PDI で囲まないため、名前に残った `U+202E` は**続く `dest` の並びまで反転させる**。
-「`photoexe.png` を `…\pmeT\` へ移動しますか」という、名前も行き先も偽の文になる。
+**The transfer confirmation breaks not only the name but also the destination.** `fl!` does not
+enclose inserted values in FSI/PDI because of `set_use_isolating(false)` (`i18n.rs`), so a `U+202E`
+remaining in the name **reverses the following `dest` sequence as well**. The result is a sentence in
+which both the name and the destination are false: "Move `photoexe.png` to `...\pmeT\`?"
 
-##### まだ通していない面
+##### Surfaces not yet passed
 
-上表が全部ではない。名前を出すが**実行・削除の決め手にならない**補助的な表示は、今回は
-手当てしていない:
+The table above is not all of them. Auxiliary displays that show a name but **do not decide
+execution or deletion** have not been handled this time:
 
-- 進捗ダイアログの現在項目（`file_progress_dialog.rs`）・転送レポートの「名前」列
-  （`transfer_report_controller.rs`）
-- プロパティダイアログのキャプション（`property_dialog.rs`）
-- 書庫のパスワード入力・文字コード選択が出す書庫名（`archive_password_dialog.rs` /
-  `archive_encoding_controller.rs`）
-- ファイルタイプサマリー・フォルダー比較・同期プレビューの各一覧
+- The current item of the progress dialog (`file_progress_dialog.rs`) and the "Name" column of the
+  transfer report (`transfer_report_controller.rs`)
+- The caption of the properties dialog (`property_dialog.rs`)
+- The archive name shown by the archive password input and the character encoding selection
+  (`archive_password_dialog.rs` / `archive_encoding_controller.rs`)
+- The lists of the file type summary, the folder comparison and the sync preview
 
-これらを 1 つずつ貼って回るより、**`fl!` に名前を差し込むメッセージそのものを数える**ほうが
-筋が良い。`set_use_isolating(false)` である以上、名前を差し込むどのメッセージでも同じ「文の
-続きまで反転する」が起こるため、`display_safe` を個別に貼るか `fl!` 側で名前用の引数だけ
-分離するかは設計判断になる。ここは別 Issue の範囲とする。
+Rather than going around pasting it one by one, it is more sensible to **count the messages
+themselves that insert a name into `fl!`**. As long as `set_use_isolating(false)` holds, any message
+that inserts a name causes the same "reversing continues to the rest of the sentence", so whether to
+paste `display_safe` individually or to separate only the name argument on the `fl!` side is a
+design decision. This is left to a separate Issue.
 
-- **描く側と測る側を必ず揃える**。名前列の幅は `effective_cell_text` が集めた文字列を測って
-  決まる（#1829 で全列常時オートフィット）。片方だけ無害化すると、開いたぶん広がった綴りに
-  列幅が足りず**末尾の本当の拡張子が `DT_END_ELLIPSIS` に食われる**。
-  `the_width_measured_matches_the_name_drawn` が門。
-- **編集する面には効かせない**。F2 のインラインリネーム・バッチリネーム・アドレスバー・Omnibar は
-  `EDIT` に実名を載せる。上書き確認のアイコン解決（`SectionSpec::name` → `SHGetFileInfoW`）も
-  実名のまま渡す。
+- **Always align the drawing side and the measuring side.** The width of the Name column is decided
+  by measuring the strings gathered by `effective_cell_text` (all columns are always auto-fit
+  since #1829). If only one side is sanitized, the column width is insufficient for the spelling that has
+  widened by the expansion, and **the real extension at the end is eaten by `DT_END_ELLIPSIS`**.
+  `the_width_measured_matches_the_name_drawn` is the gate.
+- **Do not apply it to the surfaces that edit.** The inline rename with F2, the batch rename, the
+  address bar (`Omnibar` in the code) put the real name into `EDIT`. The icon resolution of the overwrite
+  confirmation (`SectionSpec::name` -> `SHGetFileInfoW`) also passes the real name as it is.
 
-#### 経過時間の色分け（#1416）
+#### Coloring by elapsed time (#1416)
 
-最終更新からの経過時間で**更新日時列**の文字色を変える。新しいものほど暖色・古いものほど寒色
-（One Commander の hot/cold）。
+The text color of the **Modified column** is changed by the time elapsed since the last modification.
+The newer, the warmer; the older, the cooler (One Commander's hot/cold).
 
-| 帯（config キー） | 経過時間 | ライト既定 | ダーク既定 |
+| Band (config key) | Elapsed time | Light default | Dark default |
 | --- | --- | --- | --- |
-| `day` | 24 時間以内 | `#C43E00` | `#FF9E6B` |
-| `week` | 7 日以内 | `#8A6A00` | `#E0C060` |
-| `month` | 30 日以内 | `#1A6E5E` | `#66D6BC` |
-| `older` | それ以前 | `#5B6270` | `#A8B0BE` |
+| `day` | Within 24 hours | `#C43E00` | `#FF9E6B` |
+| `week` | Within 7 days | `#8A6A00` | `#E0C060` |
+| `month` | Within 30 days | `#1A6E5E` | `#66D6BC` |
+| `older` | Older than that | `#5B6270` | `#A8B0BE` |
 
-- **ここだけ既定が無効**（オプトイン）。拡張子色は該当する種別だけ・警告は稀な名前だけに付くが、
-  経過時間は**どの行にも必ず 1 つ当てはまる**ので、既定で入れると一覧の見た目が全行変わる。
-- **帯の区切り（24 時間 / 7 日 / 30 日）は設定にしない**。帯の数と境界を可変にすると、
-  「既定色と帯が 1 対 1 に対応する」という前提が崩れ、上書きの規約が書けなくなる。
-  境界ちょうどは**新しい側**に属する（「24 時間以内」に 24 時間を含む）。
-- 色が乗るのは**更新日時列だけ**。作成日時列（#1500）へ同じ帯を出すのは別の設定
-  （`created_age_colors`, #1438）で、`age_colors` だけを有効にしても作成日時列は既定色のまま。
-  どの列がどのロールを使うかは `renderer::cell_text_color` が 1 か所で決め、
-  `only_the_modified_column_takes_the_age_color` が列レジストリ全体を対照に検査する
-  （列名を手で並べた表にすると、あとから足した列が静かに検査を迂回する）。
-- 列を持たない**グリッド表示では出ない**（適用先の列そのものが無い）。
-- **更新日時を持たない項目**（列が `----`）と `..` には色を付けない。値の無いセルが
-  ある帯に属しているように見えてしまう。**未来の日時**（クロック差・書庫やクラウドの申告値）は
-  最も新しい帯へ倒す（「最も古い」と真逆に伝えるより無難）。
-- 帯の判定は**描画のたびに現在時刻から**行う。色表には帯の色しか持たない——「今」を表へ
-  畳み込むと、テーマも設定も変えずに開きっぱなしにしたウィンドウで時刻が凍る。逆に、
-  時間が経っただけでは再描画は起きないので、色が切り替わるのは次にその行が描かれたとき。
-- 既定色は 4.5:1 のコントラスト（`default_age_colors_are_readable_on_both_themes`）に加えて、
-  **帯どうしが CIELAB の色差 ΔE76 で 25 以上離れている**ことを
-  `age_bands_are_mutually_distinguishable` が門にする。#1372 の警告色が使う**色相距離の門は
-  流用しない**——hot→cold のランプは隣接帯の色相が近いのが正しく、色相距離を課すと 4 帯を
-  虹色に散らすことを強いられて「どちらが新しいか」が読めなくなる。
-- 拡張子グループの色と色相が近い組み合わせはあるが、両者は**別々の列**に出るので取り違え
-  ようがない（名前列＝拡張子・更新日時列＝経過時間）。
+- **Only this one is disabled by default** (opt-in). The extension color attaches only to the
+  matching kinds and the warning only to rare names, but the elapsed time **always applies to exactly
+  one band for every row**, so enabling it by default would change the appearance of every row of the
+  list.
+- **The band boundaries (24 hours / 7 days / 30 days) are not made a setting.** If the number and the
+  boundaries of the bands were made variable, the premise that "the default colors and the bands
+  correspond one to one" would collapse, and the convention for overrides could not be written. A
+  value exactly on a boundary belongs to the **newer side** ("within 24 hours" includes 24 hours).
+- The color is applied to **the Modified column only**. Showing the same bands on the Created column
+  (#1500) is a separate setting (`created_age_colors`, #1438), and enabling only `age_colors` leaves
+  the Created column in the default color. Which column uses which role is decided in one place by
+  `renderer::cell_text_color`, and `only_the_modified_column_takes_the_age_color` checks it against the
+  whole column registry (with a table that lists the column names by hand, a column added later would
+  silently bypass the check).
+- It is **not shown in the grid view**, which has no columns (the column to apply it to does not
+  exist).
+- No color is applied to an **item that has no modification time** (the column shows `----`) or to
+  `..`. A cell with no value would look as if it belonged to some band. A **future time** (clock
+  skew, a value declared by an archive or the cloud) is put into the newest band (safer than telling
+  the opposite, "oldest").
+- The band is judged **from the current time at each drawing**. The color table holds only the band
+  colors — if "now" were folded into the table, the time would freeze in a window left open without
+  changing the theme or the settings. Conversely, redrawing does not happen merely because time has
+  passed, so the color switches the next time that row is drawn.
+- In addition to the 4.5:1 contrast (`default_age_colors_are_readable_on_both_themes`), the default
+  colors are gated by `age_bands_are_mutually_distinguishable`, which requires that **the bands are
+  at least 25 apart in the CIELAB color difference ΔE76**. The gate on hue distance that the
+  warning color of #1372 uses is **not reused** — in a hot-to-cold ramp it is right for adjacent bands to
+  be close in hue, and imposing a hue distance would force the four bands to be scattered like a
+  rainbow, making "which is newer" unreadable.
+- There are combinations whose hue is close to that of an extension group color, but the two appear
+  in **separate columns** so they cannot be mistaken (Name column = extension, Modified column =
+  elapsed time).
 
-#### 作成日時の経過時間の色分け（#1438）
+#### Coloring the Created column by elapsed time (#1438)
 
-`created_age_colors` を有効にすると、上と**同じ帯・同じ色表**を作成日時列（#1500）へも出す。
+When `created_age_colors` is enabled, the **same bands and the same color table** as above are shown
+in the Created column (#1500) too.
 
-- **色表は共用する**（`age_light` / `age_dark` の 1 組が両列に効く）。列ごとに別の色表を持たせると、
-  同じ「24 時間以内」が列によって違う色になり、帯の色が表している「新しい＝暖色」という 1 つの
-  意味が崩れる。上書きも 1 か所で両列に効く。
-- **門は別**（`age_colors` / `created_age_colors`）で、片方だけ有効にできる。ロールも別
-  （`modified_color` / `created_color`）——同じ行で更新と作成の帯が違うのは普通（作ってから
-  何度も直したファイル）で、1 つのロールを共有すると後から入れたほうが前を消す。
-  `the_two_date_columns_do_not_cross_their_age_colors` が、**片方だけ色を持つ行**で交差を検査する
-  （両方に同じ色を入れた行で測ると、ロールを取り違えても同じ色が出て気付けない）。
-- **既定は無効**。作成日時列そのものが既定非表示（供給しない FS がある。#1748）なので、
-  有効にしても列を出すまで見た目は変わらない。
-- **作成日時を持たない項目**（列が `----`。S3・SFTP/FTP・書庫・Dropbox）には色を付けない。
-  未来の日時の扱い・「今」を表へ畳み込まない点は更新日時列と同じ。
+- **The color table is shared** (one pair of `age_light` / `age_dark` applies to both columns). If a
+  separate color table were held per column, the same "within 24 hours" would become a different color
+  depending on the column, and the single meaning that the band color expresses, "new = warm", would
+  collapse. An override also applies to both columns in one place.
+- **The gates are separate** (`age_colors` / `created_age_colors`), and only one of them can be
+  enabled. The roles are separate too (`modified_color` / `created_color`) — it is normal for the
+  modification and creation bands to differ in the same row (a file edited many times since it was
+  created), and if one role were shared, the one put in later would erase the earlier one.
+  `the_two_date_columns_do_not_cross_their_age_colors` checks the crossing with **a row where only one
+  has a color** (measuring with a row that has the same color in both would produce the same color
+  even if the roles were mixed up, and one would not notice).
+- **The default is disabled.** The Created column itself is hidden by default (some file systems do
+  not supply it; #1748), so enabling it does not change the appearance until the column is shown.
+- No color is applied to an **item that has no creation time** (the column shows `----`: S3, SFTP/FTP,
+  archives, Dropbox). The handling of future times and the point of not folding "now" into the table
+  are the same as for the Modified column.
 
-#### 属性による色分け（#1438）
+#### Coloring by attribute (#1438)
 
-`attribute_colors` を有効にすると、属性を持つ項目の**名前**を専用の色で描く。
+When `attribute_colors` is enabled, the **name** of an item that has an attribute is drawn in a
+dedicated color.
 
-| 属性名（`attr`） | `FILE_ATTRIBUTE_*` | 既定の規則に入るか |
+| Attribute name (`attr`) | `FILE_ATTRIBUTE_*` | Included in the default rules? |
 | --- | --- | --- |
 | `readonly` | `READONLY` | ✅ |
 | `system` | `SYSTEM` | ✅ |
-| `hidden` | `HIDDEN` | ❌（淡色表示 `dim_hidden` が受け持つ） |
-| `archive` | `ARCHIVE` | ❌（ほぼ全ファイルに立っている） |
+| `hidden` | `HIDDEN` | ❌ (the faded display `dim_hidden` takes care of it) |
+| `archive` | `ARCHIVE` | ❌ (it is set on almost every file) |
 | `compressed` | `COMPRESSED` | ❌ |
 | `encrypted` | `ENCRYPTED` | ❌ |
 
-- **優先順位は 偽装名の警告 > 属性 > 拡張子グループ。** 3 者は同じ `text_color` を奪い合うので、
-  #1372 と同じく 1 つの `RowDecorator` の中で解決する。属性が拡張子より上なのは、属性が
-  **この項目 1 つの状態**を表すのに対し拡張子は**種別という集合**を表すからで、既定オフの
-  こちらを入れたのは利用者自身だから——切り替えた本人が期待するのは「属性が見える」ほう。
-- **既定色は 1 つで、既定の 2 規則が共有する**（ライト `#467800` / ダーク `#A5D364`、色相 ≈85°）。
-  属性ごとに色相を割り当てないのは、名前列に既に 6 グループ + 警告の 7 色相が乗っており、
-  **実測でどの既存色からも 40°（`MIN_WARNING_HUE_DISTANCE`）離せる隙間が 1 本しか残っていない**
-  から（最大の隙間は `Video` 32.6° と `Image` 137.6° の間の 105°）。分けたい利用者は規則ごとに
-  色を書ける。既定色は `attribute_color_is_distinct_from_every_group_color` が門になって守る。
-- **`[[file_colors.attribute_rules]]` を 1 つでも書くと、内蔵既定を丸ごと置き換える。** 並びが
-  評価順で、最初に当たった規則の色を使う。継ぎ足しにすると「足した行がどこへ入るか」を
-  利用者が決められない（`[[open_rules]]` と同じ判断）。**「書いていない」と「空の表を書いた」は
-  別**で、後者は規則なしになる（空の表を書いて既定が戻ってくるのは説明が付かない）。
-- 規則を順序付きの表にしてあるのは、#1474 の評価式基盤が入ったとき `attr = "readonly"` を
-  `when = "<式>"` へ置き換えるだけで**条件式ベースの色分け**へ伸ばせるようにするため。
-- **解釈できない行はその行だけ捨てる**。属性名の無い行・未知の属性名の行は落とし、読めない色は
-  既定の属性色へ倒して規則自体は生かす。**全部の行が落ちたら規則なし**で、そこで内蔵既定へ
-  戻したりはしない（利用者が置き換えた規則が黙って復活するほうが説明が付かない）。
-- **ディレクトリにも付く**。拡張子の色分けは中身の種別を表すのでフォルダーに付けないが、
-  システムフォルダー・隠しフォルダー・NTFS 圧縮/暗号化は属性そのものに意味がある。`..` は
-  他の装飾と同じく対象外。
-- **`readonly` だけはフォルダーに当てない**（`FileAttrKind::applies_to_dir`）。フォルダーに立つ
-  `FILE_ATTRIBUTE_READONLY` は「読み取り専用」ではなく**「カスタム表示あり（`desktop.ini` を
-  持つ）」の印**で、Microsoft のドキュメントもディレクトリでは honored されないと明記している。
-  実測（開発機・2026-09-05）でユーザープロファイル直下は **62 フォルダー中 13** がこのビットを
-  持ち、Desktop / Documents / Downloads / Pictures / OneDrive が並ぶ——当てると**最もよく開く
-  フォルダーが軒並み属性色**になり、色が何も伝えなくなる（#1571 が `SFGAO_READONLY` を実属性へ
-  写さなかったのと同じ形の取り違え）。当たらない規則は**飛ばして次を見る**（そこで走査を
-  打ち切ると、`readonly` を先頭に書いた利用者の 2 本目以降がフォルダーに効かなくなる）。
-- **属性を持たない FS では出ない**。クラウド・書庫・SFTP / FTP は `attributes` に 0 を入れる
-  （`filesystem_requirements.md`）。シェル名前空間の項目は `READONLY` が
-  `PKEY_FileAttributes` 側から入る（#1571 の `merge_attributes`）。
-- `attr` の綴りは `FileAttrKind::as_str`。`archive` は**アーカイブ属性**であって、
-  `[file_colors.light]` のキーに書く `archive`（書庫グループ）とは別物。別のマップに属するので
-  キーとしては衝突しないが、同じ綴りが 2 つの意味を持つ。
+- **The priority is disguised-name warning > attribute > extension group.** The three compete for the
+  same `text_color`, so, as in #1372, they are resolved inside one `RowDecorator`. The attribute is
+  above the extension because an attribute expresses the **state of this one item**, whereas an
+  extension expresses **a set called a kind**, and because it was the user themselves who turned this
+  one on, which is off by default — what the person who switched it on expects is that "the
+  attribute is visible".
+- **There is one default color, shared by the two default rules** (light `#467800` / dark `#A5D364`,
+  hue about 85 degrees). A hue is not assigned per attribute because the Name column already carries
+  seven hues, 6 groups + the warning, and **by measurement only one gap remains that can be kept 40
+  degrees (`MIN_WARNING_HUE_DISTANCE`) away from every existing color** (the largest gap is the 105
+  degrees between `Video` at 32.6 degrees and `Image` at 137.6 degrees). A user who wants to separate
+  them can write a color per rule. The default color is guarded by
+  `attribute_color_is_distinct_from_every_group_color` as its gate.
+- **Writing even one `[[file_colors.attribute_rules]]` replaces the built-in default as a whole.** The
+  order is the evaluation order, and the color of the first rule that hits is used. If it were
+  additive, the user could not decide "where the added row goes in" (the same judgment as
+  `[[open_rules]]`). **"Not written" and "wrote an empty table" are different**: the latter means no
+  rules (the default coming back after writing an empty table would be hard to explain).
+- The rules are an ordered table so that, when the expression foundation of #1474 arrives,
+  `attr = "readonly"` can simply be replaced by `when = "<expression>"` and extended to **coloring
+  based on conditional expressions**.
+- **A row that cannot be interpreted drops only that row.** A row without an attribute name and a row
+  with an unknown attribute name are dropped, and an unreadable color falls back to the default
+  attribute color while the rule itself stays alive. **If every row is dropped there are no rules**,
+  and it does not return to the built-in default there (the rules the user replaced silently coming
+  back would be hard to explain).
+- **It also applies to directories.** The extension coloring expresses the kind of the contents, so
+  it is not applied to folders, but for system folders, hidden folders and NTFS compression /
+  encryption the attribute itself has meaning. `..` is excluded, as with other decorations.
+- **Only `readonly` is not applied to folders** (`FileAttrKind::applies_to_dir`). The
+  `FILE_ATTRIBUTE_READONLY` set on a folder is not "read-only" but **a mark of "has a custom view
+  (has a `desktop.ini`)"**, and Microsoft's documentation also states that it is not honored on
+  directories. By measurement (development machine, 2026-09-05), **13 of 62 folders** directly under
+  the user profile have this bit, with Desktop / Documents / Downloads / Pictures / OneDrive among
+  them — applying it would make **the most frequently opened folders all attribute-colored**, and
+  the color would convey nothing (the same kind of mix-up as #1571 not mapping `SFGAO_READONLY` to a
+  real attribute). A rule that does not apply is **skipped and the next one is looked at** (if the
+  scan were stopped there, the second and later rules of a user who wrote `readonly` first would no
+  longer work on folders).
+- **It does not appear on file systems without attributes.** Clouds, archives and SFTP / FTP put 0 in
+  `attributes` (`filesystem_requirements.md`). For items in the shell namespace, `READONLY` comes in
+  from the `PKEY_FileAttributes` side (`merge_attributes` of #1571).
+- The spelling of `attr` is `FileAttrKind::as_str`. `archive` is the **archive attribute**, and is a
+  different thing from the `archive` (the archive group) written as a key of `[file_colors.light]`.
+  They belong to different maps, so they do not collide as keys, but the same spelling has two
+  meanings.
 
-実装: `src/domain/suspicious_name.rs`（偽装名の判定と `display_safe`）・
-`src/domain/file_type_group.rs`（拡張子とグループの対応）・
-`src/presentation/itemviews/file_colors.rs`（色の解決と `RowDecorator`・経過時間の帯）・
-`src/presentation/itemviews/item_list_view/renderer.rs`（列ごとの文字色）・
-`src/presentation/windows/window_state/directory_listing_controller.rs`（モデルへの配線）・
-上表の各表示面。
+Implementation: `src/domain/suspicious_name.rs` (the judgment of disguised names and `display_safe`),
+`src/domain/file_type_group.rs` (the correspondence between extensions and groups),
+`src/presentation/itemviews/file_colors.rs` (color resolution, the `RowDecorator`, and the elapsed
+time bands),
+`src/presentation/itemviews/item_list_view/renderer.rs` (the text color per column),
+`src/presentation/windows/window_state/directory_listing_controller.rs` (wiring to the model), and
+each display surface in the table above.
 
 ---
 
-### 1.9 アイテム状態オーバーレイ（overlays）
+### 1.9 Item state overlays (overlays)
 
-一覧のアイコン枠の隅に、そのアイテムの状態を小さな丸で重ねる（#479）。状態の提供元は
-[`OverlayProvider`](../../development/columns_and_roles.md#providers-of-item-state-overlays-479) で、
-現在の実装は Git 作業ツリーの状態のみ。セクションごと無い設定ファイルは既定（有効）として扱う。
+A small circle showing the item's state is overlaid on a corner of the icon frame in the list (#479).
+The provider of the state is the
+[`OverlayProvider`](../../development/columns_and_roles.md#providers-of-item-state-overlays-479),
+and the current implementation provides only the state of a Git working tree. A settings file with
+no such section is treated as the default (enabled).
 
-| フィールド | 型 | 意味 |
+| Field | Type | Meaning |
 | --- | --- | --- |
-| `enabled` | `Option<bool>` | 状態バッジを出すか。未設定は**有効** |
+| `enabled` | `Option<bool>` | Whether to show state badges. Unset is **enabled** |
 
 ```toml
 [overlays]
 enabled = true
 ```
 
-- **切ると走査ごと止まる。** バッジを描かないだけでなく、[`OverlayProvider::begin`] への
-  問い合わせ自体を行わない。状態の取得は外部プロセスの起動やネットワーク I/O を伴うため、
-  出しもしない値のためにフォルダーを走査する理由が無い。判定は色表 1 つ
-  （`OverlayBadgeState::is_active`）に寄せてあり、「描くのに走査しない」「走査するのに描かない」
-  の食い違いが起こらない。
-- **ハイコントラスト表示中は、この設定に関わらずバッジを描かない**（#905 / #865 と同じ判断）。
-  したがって走査も起きない。
-- 個々の提供元ごとの切り替えは持たない。提供元が 2 つ以上になってから足す。
-- 既定色はライト / ダークそれぞれの下地に対し WCAG 2.1 の非テキスト基準（1.4.11、3:1）以上の
-  コントラストを満たす。単体テスト `default_colors_are_visible_on_both_themes` が門になる。
-- 色だけで意味を伝えない。各バッジは i18n メッセージ ID を持ち、項目のインフォチップ（#896）が
-  「状態」の行として文字で出す。
-- 反映は色分け（#865）と同じくテーマ再適用（`LayoutController::apply_theme_all`）に相乗りする。
-  設定で後から有効にしたときは、そこで全ペインの走査も起こすため次のフォルダー移動を待たない。
+- **Turning it off stops the scan as well.** Not only are the badges not drawn, but the query to
+  [`OverlayProvider::begin`] itself is not made. Obtaining the state involves launching an external
+  process and network I/O, so there is no reason to scan a folder for a value that will not be shown.
+  The judgment is gathered in one color table (`OverlayBadgeState::is_active`), so the mismatches "it
+  draws but does not scan" and "it scans but does not draw" cannot occur.
+- **While the high contrast display is in effect, badges are not drawn regardless of this setting**
+  (the same judgment as #905 / #865). Therefore no scan happens either.
+- There is no per-provider switch. It will be added once there are two or more providers.
+- The default colors meet a contrast of at least the WCAG 2.1 non-text standard (1.4.11, 3:1) against
+  the background of each of light and dark. The unit test `default_colors_are_visible_on_both_themes`
+  is the gate.
+- The meaning is not conveyed by color alone. Each badge has an i18n message ID, and the info chip of
+  the item (#896) shows it in words as the "State" row.
+- As with the coloring (#865), the reflection rides on the theme re-application
+  (`LayoutController::apply_theme_all`). When it is enabled later in the settings, the scan of all
+  panes is also triggered at that point, so it does not wait for the next folder navigation.
 
 [`OverlayProvider::begin`]: ../../development/columns_and_roles.md#providers-of-item-state-overlays-479
 
-実装: `src/domain/overlay_state.rs`（状態の意味）・`src/application/overlay_provider.rs`
-（提供口とレジストリ）・`src/infrastructure/overlay/git_status.rs`（Git の提供元）・
-`src/presentation/itemviews/overlay_badges.rs`（色の解決と `RowDecorator`）・
-`src/presentation/windows/window_state/overlay_controller.rs`（走査の起動と取り込み）。
+Implementation: `src/domain/overlay_state.rs` (the meaning of the states),
+`src/application/overlay_provider.rs` (the provider port and the registry),
+`src/infrastructure/overlay/git_status.rs` (the Git provider),
+`src/presentation/itemviews/overlay_badges.rs` (color resolution and the `RowDecorator`), and
+`src/presentation/windows/window_state/overlay_controller.rs` (starting the scan and taking in the
+results).
 
-### 1.10 migemo（migemo）
+### 1.10 migemo (migemo)
 
-`Shift+[A-Z]`（起動修飾は `[incremental_search]` で変えられる）で始まる[インクリメンタルサーチ](incremental_search.md)を、ローマ字入力のまま
-日本語ファイル名へ当てられるようにする（#864）。`kessan` と打つと「決算資料.xlsx」へ飛ぶ。
+It makes the [incremental search](incremental_search.md) started with `Shift+[A-Z]` (the start
+modifier can be changed in `[incremental_search]`) match Japanese file names with romaji input as it
+is (#864). Typing `kessan` jumps to "決算資料.xlsx".
 
-**辞書は同梱していない。** C/Migemo の標準辞書は SKK 辞書から生成された GPL であり、
-配布物に含められないため、利用者が置いたファイルを `dict_path` で指したときだけ有効になる。
-辞書の入手先と選び方は [migemo 辞書の入手](../../development/migemo_dictionary.md)。
+**No dictionary is bundled.** The standard dictionary of C/Migemo is GPL, generated from the SKK
+dictionary, and cannot be included in the distribution, so it becomes effective only when the user
+points `dict_path` at a file they have placed. For where to get a dictionary and how to choose one,
+see [obtaining a migemo dictionary](../../development/migemo_dictionary.md).
 
-| フィールド | 型 | 意味 |
+| Field | Type | Meaning |
 | --- | --- | --- |
-| `enabled` | `Option<bool>` | migemo を使うか。未設定は**有効**。辞書のパスを消さずに一時的に切るためのもので、無効なら辞書を読み込まない |
-| `dict_path` | `Option<String>` | 辞書ファイルのパス。未設定・空欄は「辞書なし」 |
+| `enabled` | `Option<bool>` | Whether to use migemo. Unset is **enabled**. It is for turning it off temporarily without erasing the dictionary path, and when disabled the dictionary is not loaded |
+| `dict_path` | `Option<String>` | The path of the dictionary file. Unset or blank means "no dictionary" |
 
 ```toml
 [migemo]
@@ -1012,37 +1135,43 @@ enabled = true
 dict_path = 'C:\tools\migemo\migemo-dict'
 ```
 
-- パスは**リテラル文字列（`'…'`）で書く**。`"…"` だと `\t` 等がエスケープとして解釈され、
-  TOML として壊れて設定全体が既定へ戻る。
-- **辞書が無い間は従来どおり**の ASCII 一致（既定は前方一致。`[incremental_search] match_mode`
-  で部分一致にでき、候補一致にも同じ方式が効く）で動く。辞書があるときも ASCII 一致は
-  生きており、migemo の候補一致が**加わる**だけなので、これまで当たっていた名前が
-  当たらなくなることはない。
-- 辞書の読み込みは**背景スレッド**で行う。実測で 2.6MB / 89,177 エントリに 180ms（debug
-  ビルド）かかり、ネットワークドライブ上ならさらに伸びる。UI スレッドで待つと最初のキー
-  入力が固まる（#1198 と同型）。読み終わるまでは ASCII 一致（設定の方式）で動く。
-- 同じ辞書を指したまま設定ダイアログで OK しても読み直さない。ただし**前回失敗していれば
-  読み直す**（辞書を置き直した利用者が、パスを変えずに再試行できる必要がある）。
-- 候補が多すぎる入力（子音 1 文字は読みが行全体へ広がり、実辞書で 14,000 件を超える）では
-  候補集合を作らず ASCII 一致（設定の方式）だけに落ちる。絞り込めていない候補で飛ぶと、利用者から見て
-  無関係な項目へカーソルが動くため。上限は `MAX_CANDIDATES`（5,000）。
-- 読み込み結果（読みの件数・失敗の理由）は設定ダイアログの「検索 > インクリメンタルサーチ」に出る。
-  パスを間違えても検索は黙って従来動作へ落ちるので、表示が無いと原因が分からない。
+- Write the path as a **literal string (`'...'`)**. With `"..."`, `\t` and the like are interpreted as
+  escapes, the TOML breaks, and the whole settings revert to the default.
+- **While there is no dictionary it works as before**, with ASCII matching (prefix match by default;
+  it can be made substring match with `[incremental_search] match_mode`, and the same method also
+  applies to candidate matching). Even when there is a dictionary, ASCII matching stays alive and the
+  candidate matching of migemo is only **added**, so a name that used to hit never stops hitting.
+- The dictionary is loaded on a **background thread**. By measurement, 2.6MB / 89,177 entries take
+  180ms (debug build), and it takes longer still on a network drive. Waiting on the UI thread would
+  freeze the first key input (the same type as #1198). Until loading finishes it works with ASCII
+  matching (the method in the settings).
+- Pressing OK in the settings dialog while pointing at the same dictionary does not reload it.
+  However, **if the previous attempt failed it is reloaded** (a user who has put the dictionary back
+  must be able to retry without changing the path).
+- For an input with too many candidates (a single consonant spreads its readings over the whole row,
+  exceeding 14,000 in the real dictionary), no candidate set is built and it falls to ASCII matching
+  (the method in the settings) only. This is because jumping on candidates that have not been
+  narrowed down would move the cursor to an item unrelated from the user's point of view. The upper
+  limit is `MAX_CANDIDATES` (5,000).
+- The load result (the number of readings and the reason for a failure) is shown in "Search >
+  Incremental search" of the settings dialog. Even when the path is wrong the search silently falls
+  back to the previous behavior, so without that display the cause cannot be found.
 
-実装: `src/domain/romaji.rs`（ローマ字 → 読み）・`src/application/migemo/`（辞書と候補展開）・
-`src/application/incremental_matcher.rs`（該当判定の単一ソース）・
-`src/infrastructure/migemo_dict_loader.rs`（ファイル読み込みとエンコーディング）・
-`src/presentation/windows/window_state/migemo_state.rs`（背景読み込みと状態）。
+Implementation: `src/domain/romaji.rs` (romaji -> reading), `src/application/migemo/` (the dictionary
+and candidate expansion), `src/application/incremental_matcher.rs` (the single source of the match
+judgment), `src/infrastructure/migemo_dict_loader.rs` (file loading and encodings), and
+`src/presentation/windows/window_state/migemo_state.rs` (background loading and state).
 
-### 1.11 ペインの見せ方（panes）
+### 1.11 How panes are shown (panes)
 
-2 ペイン運用でどちらが操作対象かを分かりやすくするため、**非アクティブ側のペインの中身を
-一律に減光する**（#1429）。セクションごと無い設定ファイルは既定（減光しない）として扱う。
+To make it easy to see which one is the operation target in two-pane use, **the contents of the
+inactive pane are uniformly dimmed** (#1429). A settings file with no such section is treated as the
+default (no dimming).
 
-| フィールド | 型 | 意味 |
+| Field | Type | Meaning |
 | --- | --- | --- |
-| `dim_inactive` | `Option<bool>` | 非アクティブペインの中身を減光するか。未設定は**無効**（オプトイン） |
-| `inactive_opacity` | `Option<i64>` | 減光後の不透明度（%）。未設定は `80`。`50`〜`100` へクランプする（`100` は減光なしと同義）。`dim_inactive` が偽なら参照しない |
+| `dim_inactive` | `Option<bool>` | Whether to dim the contents of the inactive pane. Unset is **disabled** (opt-in) |
+| `inactive_opacity` | `Option<i64>` | The opacity after dimming (%). Unset is `80`. Clamped to `50` to `100` (`100` is equivalent to no dimming). Not referred to if `dim_inactive` is false |
 
 ```toml
 [panes]
@@ -1050,65 +1179,74 @@ dim_inactive = true
 inactive_opacity = 80
 ```
 
-- **既定はオフ。** 減光は「見えにくくする」方向の装飾なので、現行の見た目を変えずに済む
-  オプトインにしてある。設定ダイアログの「表示 › 一覧」に ON/OFF のチェックボックスがあり、
-  不透明度の微調整は `config.toml` を直接編集する（`file_colors` の色上書きと同じ扱い）。
-- **ハイコントラスト表示中は、この設定に関わらず減光しない**（#905 / #865 / #479 と同じ判断）。
-  「見える／見えない」の 2 値で組まれた配色に半透明を重ねても、区別の手掛かりは増えず
-  コントラストだけが落ちる（[テーマ 2.5.1](../ui/theme.md)）。
-- **単一ペインでは何も起きない。** 減光の対象は「アクティブでないペイン」なので、ペインが
-  1 つのときは常に対象が無い。
-- `inactive_opacity` を `i64`（TOML の整数そのもの）で受けるのは、`-5` や `1000` を書かれても
-  **そのキーだけ**をクランプで吸収するため。狭い型にすると範囲外の 1 行で `AppConfig` 全体の
-  デシリアライズが失敗し、設定がまるごと既定へ戻る（`last_compress_format` と同じ理由）。
-- 反映は色分け（#865）と同じくテーマ再適用（`LayoutController::apply_theme_all`）に相乗りする。
-  設定変更・テーマ変更・ハイコントラスト切替がすべてこの 1 か所を通るため、片方だけ古い状態が
-  残る事故が起きない。
+- **The default is off.** Dimming is a decoration in the direction of "making things harder to see",
+  so it is an opt-in that leaves the current appearance unchanged. There is an ON/OFF check box in
+  "View > File list" of the settings dialog, and the fine adjustment of the opacity is done by
+  editing `config.toml` directly (handled the same as the color overrides of `file_colors`).
+- **While the high contrast display is in effect, there is no dimming regardless of this setting**
+  (the same judgment as #905 / #865 / #479). Overlaying translucency on a color scheme built on the
+  two values "visible / invisible" adds no clue for telling things apart and only lowers the contrast
+  ([theme 2.5.1](../ui/theme.md)).
+- **Nothing happens in a single pane.** The target of dimming is "the pane that is not active", so
+  when there is only one pane there is never a target.
+- `inactive_opacity` is received as an `i64` (the TOML integer as it is) so that even if `-5` or
+  `1000` is written, **only that key** is absorbed by clamping. With a narrower type, a single
+  out-of-range line would make the deserialization of the whole `AppConfig` fail, and the settings
+  would revert wholesale to the default (the same reason as `last_compress_format`).
+- As with the coloring (#865), the reflection rides on the theme re-application
+  (`LayoutController::apply_theme_all`). A settings change, a theme change and a high contrast switch
+  all pass through this one place, so the accident in which only one side is left in an old state
+  does not occur.
 
-実装: `src/domain/config.rs`（`PaneConfig` と `AppConfig::inactive_pane_dim_alpha`）・
-`src/presentation/windows/window_state/pane_manager.rs`（どのペインへいくつ配るか）・
-`src/presentation/paint.rs`（半透明合成）・
-`src/presentation/itemviews/item_list_view/renderer.rs` と
-`src/presentation/components/home_view/renderer.rs`（ベールを乗せる位置）。
+Implementation: `src/domain/config.rs` (`PaneConfig` and `AppConfig::inactive_pane_dim_alpha`),
+`src/presentation/windows/window_state/pane_manager.rs` (which panes get how much),
+`src/presentation/paint.rs` (translucent compositing), and
+`src/presentation/itemviews/item_list_view/renderer.rs` and
+`src/presentation/components/home_view/renderer.rs` (where to lay the veil).
 
-### 1.12 並べ替え（sort）
+### 1.12 Sort (sort)
 
-名前の比較規則（#1357）。フォルダー個別（`folder_views`）ではなく**アプリ全体**の設定です。
-名前の比較は一覧・ツリー・列挙ワーカーの整列で共通の前提になっており、フォルダーごとに
-変えると「どの規則で整列済みか」が経路ごとに割れるためです。
+The comparison rule for names (#1357). It is a setting of the **whole application**, not per folder
+(`folder_views`). The comparison of names is a common premise of the ordering in the list, the tree
+and the enumeration worker, and varying it per folder would split "by which rule it has been
+ordered" from route to route.
 
-| フィールド | 型 | 意味 |
+| Field | Type | Meaning |
 | --- | --- | --- |
-| `natural` | `Option<bool>` | ファイル名中の連番を数値として比較するか（自然順）。未設定は**有効**（Explorer 準拠） |
+| `natural` | `Option<bool>` | Whether to compare the sequence numbers in a file name as numbers (natural order). Unset is **enabled** (following Explorer) |
 
 ```toml
 [sort]
 natural = true
 ```
 
-- 有効なら `img1 / img2 / img10`、無効なら素の辞書順で `img1 / img10 / img2`。
-  規則の詳細（先行ゼロの扱い・Explorer と一致しない範囲）は
-  [listview.md の「自然順ソート」](../ui/listview.md#自然順ソート1357)。
-- 設定ダイアログの「表示 › 一覧」から切り替えます。OK した時点で、開いている全ペイン・
-  全タブの一覧とツリーが**即座に**並べ替え直されます（再起動も再列挙も不要）。
-- 無効にすると名前の照合キーを作らなくなるため、大量件数でのソートのコストも #1357 以前へ
-  戻ります。速度と引き換えに切りたい場合の逃げ道です。
+- When enabled the order is `img1 / img2 / img10`; when disabled it is plain lexicographic order,
+  `img1 / img10 / img2`. For the details of the rule (the handling of leading zeros, and the range
+  where it does not match Explorer) see
+  [the "Natural sort" section of listview.md](../ui/listview.md).
+- It is switched from "View > File list" of the settings dialog. At the moment OK is pressed, the
+  lists and trees of all open panes and all tabs are re-sorted **immediately** (no restart and no
+  re-enumeration are needed).
+- Disabling it stops building the matching key of names, so the cost of sorting a large number of
+  items also returns to what it was before #1357. It is an escape hatch for when you want to turn it
+  off in exchange for speed.
 
-実装: `src/application/name_sort.rs`（規則と実行時フラグ）・
-`src/application/item_model.rs`（一覧の照合キーと `sort_in_display_order`）・
-`src/application/tree_item_model.rs`（ツリーの比較）。
+Implementation: `src/application/name_sort.rs` (the rule and the run-time flag),
+`src/application/item_model.rs` (the matching key of the list and `sort_in_display_order`), and
+`src/application/tree_item_model.rs` (the comparison of the tree).
 
-### 1.13 即時フィルターと常時非表示（filter）
+### 1.13 Quick filter and always hidden (filter)
 
-[即時フィルター](commands.md#即時フィルター)（`/`）中の「上へ」の扱い（#1442）と、全フォルダー
-共通の常時非表示パターン（#1457）。セクションごと無い設定ファイルは両方とも既定
-（従来どおり 1 回で親フォルダーへ移動・常時非表示パターン無し）として扱います。
+The handling of "Up" during the [quick filter](commands.md) (`/`) (#1442; the "Quick filter" section
+of commands.md), and the always-hidden patterns shared by all folders (#1457). A settings file with
+no such section is treated as the default for both (a single press moves to the parent folder, as
+before, and no always-hidden patterns).
 
-| フィールド | 型 | 意味 |
+| Field | Type | Meaning |
 | --- | --- | --- |
-| `clear_on_go_up` | `Option<bool>` | 即時フィルターが掛かっているあいだの「上へ」を、まずフィルター解除に充てるか。未設定は**無効**（オプトイン）。保持フィルター（#1347）の保持語だけが掛かっているときは対象外（1 回で移動する） |
-| `hide_patterns` | `Option<Vec<String>>` | 全フォルダー共通の常時非表示パターン（#1457）。1 要素 1 パターン。`None`/空は無効 |
-| `held_scopes_operations` | `Option<bool>` | 保持フィルター（#1347）の照合語を、フォルダーを選んだコピー/移動とフォルダーサイズ（#39）の配下計算にも効かせるか（#2229）。未設定は**無効**（オプトイン） |
+| `clear_on_go_up` | `Option<bool>` | Whether "Up" while the quick filter is applied is first spent on clearing the filter. Unset is **disabled** (opt-in). It does not apply when only the held word of a held filter (#1347) is applied (a single press moves) |
+| `hide_patterns` | `Option<Vec<String>>` | The always-hidden patterns shared by all folders (#1457). One pattern per element. `None` / empty is disabled |
+| `held_scopes_operations` | `Option<bool>` | Whether the matching word of a held filter (#1347) also applies to a copy / move with a folder selected and to the descendant computation of folder size (#39) (#2229). Unset is **disabled** (opt-in) |
 
 ```toml
 [filter]
@@ -1117,63 +1255,79 @@ hide_patterns = ['desktop.ini', 'Thumbs.db', '*.tmp']
 held_scopes_operations = true
 ```
 
-- **既定はオフ。** 「上へ」を押した回数と移動した階層が 1 対 1 でなくなる方向の変更なので、
-  現行の操作感を変えずに済むオプトインにしてあります（減光 `panes` と同じ判断）。設定
-  ダイアログの「移動 › カーソル」に ON/OFF のチェックボックスがあります。
-- 対象は[「上へ」](commands.md#親ディレクトリへ移動)として呼ばれる経路（`BackSpace`・コマンド
-  バーの「↑」）です。`..` 行を Enter / ダブルクリックで開く操作と、ドラッグ滞留のスプリング
-  遷移は**フィルター中でもそのまま移動**します。前者は対象の行を目で見て選んでいるので 2 段階に
-  する意味が無く、後者はフィルター中に `..` へスプリングできないとドラッグを中止せずに戻る手段が
-  消えるためです。
-- **コマンドパレットから実行する「上へ」も 1 回で移動します。** パレット（`:`）は開いた時点で
-  即時フィルターを解除する（`OmnibarController::activate_command` の既存の後始末）ので、コマンドを
-  選ぶ時点で隠れている行が無く、下の「行が隠れているか」で判定する規則がそのまま働きます。
-- **判定は「フィルターモードか」ではなく「行が隠れているか」**です。`/` を押しただけ（照合語が
-  空）の状態は絞り込みが掛かっていないので、解除を挟まずそのまま移動します。ここをモードで
-  判定すると、画面が何も変わらないまま「上へ」が 1 回飲まれます。
-- **`hide_patterns` は全体一致**（`NameMatcher::from_masks`。要素ごとに 1 マスクで、要素の中の `;` は文字そのもの）で、大小文字は無視します。**`m/…/` の正規表現（#1444）は読みません**——各行は名前そのものとして書かれる器で、`m/` で始まる名前を隠せなくなる方が困るためです。
-  効くのは一覧とツリーの両経路（`VisibilityFilter::admits`）で、解決点は
-  `DirectoryListingController::resolve_visibility` の 1 本です。項目が一覧へ入る入口は
-  列挙（`StreamingSink`・起動時の同期列挙 `apply_initial_listing`）と監視イベントの差分
-  （`list_diff_for_event` / `apply_tree_fs_events_for_dir`）の両方で、**どちらも同じ判定を
-  通ります**——列挙だけで落とすと、`Thumbs.db` が作られた瞬間に監視経由で現れて次の再列挙まで
-  居座ります。フィルターに掛かっていた名前からの改名（`a.tmp` → `a.txt`）は旧名が一覧に無いので、
-  ビューが `Rename` を挿入として扱います。
-- FS を選びません。`search://` の結果・書庫の中・クラウドでも同じパターンが効きます
-  （DOpus の global filters と同じ）。検索で `*.tmp` を探しても出ないのはこのためです。
-  検索とサブフォルダーを含めて表示（平坦化）は、パターンに当たるフォルダー（と、隠しファイルを
-  表示しないときの隠し属性のフォルダー）の**配下へも降りません**（#2338。規則は列挙のたびに
-  `ListingSink::visibility` で検索 FS へ渡ります）。
-- 変更は設定ダイアログの OK で反映します。パターン列が変わったときだけ全ペインの再列挙と
-  各ペインの現在フォルダーのツリーノードの取り直しまで込みで反映になります（`GlobalHideState::apply_config`）。他の展開中ノードは次に畳んで開いたときに新しいフィルターを通ります（可視ノード全部を取り直すとツリーが最上位まで畳まれる）。
-- **一時解除はセッション限りで保存しません**（`GlobalHideState::suspended`）。トグルする
-  コマンドは [commands.md](commands.md) を参照してください。
-- **`held_scopes_operations` は既定オフ。** 保持フィルターの照合語を、フォルダーを選んだ
-  コピー/移動とフォルダーサイズの配下計算にも効かせるオプトインです（#2229）。オンにすると、
-  保持フィルターが張られたままの転送で、フォルダーの配下から照合語に一致しないファイルを
-  黙って除外します——気付かないうちに一部だけ運ばれるとデータ欠落と誤認されうるため、
-  既定では効きません。保持語のメタデータ条件（`width:` 等）もジョブが 1 件ずつ読んで評価します（#2577）。詳細は [features.md の「検索・絞り込み」](../features.md#3-検索絞り込み)
-  を参照。トグルは `toggle-held-filter-scope`（[commands.md](commands.md)）。
+- **The default is off.** It is a change in the direction where the number of times "Up" is pressed
+  and the number of levels moved are no longer one to one, so it is an opt-in that leaves the current
+  feel of operation unchanged (the same judgment as the dimming `panes`). There is an ON/OFF check box
+  in "Navigation > Cursor" of the settings dialog.
+- The target is the route called as ["Up"](commands.md) (`BackSpace`, and the "Up" button of the
+  command bar; the "Go to parent directory" section of commands.md). Opening the `..` row with
+  Enter / double-click, and the spring transition of a drag dwell, **move as they are even during a
+  filter**. For the former, the target row has been chosen by looking at it, so there is no point in
+  making it two steps; for the latter, if one cannot spring to `..` during a filter, the means of
+  going back without canceling the drag disappears.
+- **"Up" executed from the command palette also moves with one press.** The palette (`:`) clears the
+  quick filter at the moment it is opened (the existing cleanup in
+  `OmnibarController::activate_command`), so there is no hidden row at the time the command is
+  chosen, and the rule below, judged by "whether rows are hidden", works as it is.
+- **The judgment is not "whether it is in filter mode" but "whether rows are hidden".** The state in
+  which only `/` has been pressed (the matching word is empty) has no narrowing applied, so it moves
+  as it is without inserting a clear. If this were judged by the mode, "Up" would be swallowed once
+  with nothing changing on the screen.
+- **`hide_patterns` is a whole-name match** (`NameMatcher::from_masks`; one mask per element, and a
+  `;` inside an element is the character itself), and case is ignored. **It does not read `m/.../`
+  regular expressions (#1444)** — each row is a container written as the name itself, and being
+  unable to hide a name that starts with `m/` would be worse.
+  It takes effect on both the list and the tree routes (`VisibilityFilter::admits`), and the
+  resolution point is the single `DirectoryListingController::resolve_visibility`. The entry points
+  by which an item enters the list are both the enumeration (`StreamingSink`, and the synchronous
+  enumeration at startup `apply_initial_listing`) and the diffs of watch events
+  (`list_diff_for_event` / `apply_tree_fs_events_for_dir`), and **both pass through the same
+  judgment** — if it were dropped in the enumeration only, `Thumbs.db` would appear via the watcher
+  the moment it is created and stay until the next re-enumeration. For a rename from a name that was
+  being filtered out (`a.tmp` -> `a.txt`), the old name is not in the list, so the view treats
+  `Rename` as an insertion.
+- It does not depend on the file system. The same patterns take effect on `search://` results,
+  inside archives and on clouds (the same as DOpus's global filters). This is why a search for
+  `*.tmp` does not show them. Search and Show with Subfolders (flatten) **do not descend into the
+  descendants either** of a folder that hits a pattern (and of a hidden-attribute folder when hidden
+  files are not shown) (#2338; the rules are passed to the search FS by `ListingSink::visibility`
+  at each enumeration).
+- Changes are reflected with OK in the settings dialog. Only when the pattern list changes is the
+  reflection accompanied by the re-enumeration of all panes and the re-fetching of the tree node of
+  each pane's current folder (`GlobalHideState::apply_config`). Other expanded nodes pass through
+  the new filter the next time they are collapsed and opened (re-fetching all visible nodes would
+  collapse the tree up to the top).
+- **The temporary suspension is session-only and is not saved** (`GlobalHideState::suspended`). For
+  the command that toggles it, see [commands.md](commands.md).
+- **`held_scopes_operations` is off by default.** It is an opt-in that makes the matching word of a
+  held filter also apply to a copy / move with a folder selected and to the descendant computation of
+  folder size (#2229). When turned on, in a transfer made while a held filter is still applied, files
+  under the folder that do not match the matching word are silently excluded — if only part of the
+  contents were carried without the user noticing, it could be mistaken for data loss, so it does not
+  apply by default. The metadata conditions of the held word (`width:` and the like) are also read
+  and evaluated one by one by the job (#2577). For details see
+  [features.md "Search and filtering"](../features.md#3-検索絞り込み). The toggle is
+  `toggle-held-filter-scope` ([commands.md](commands.md)).
 
-実装: `src/presentation/windows/window_state/navigation_controller.rs`（`navigate_go_up` の
-ガードと、ガードを通さない `navigate_go_up_ignoring_filter`）・
-`src/presentation/windows/window_state/omnibar_controller.rs`（`clear_filter_if_filtering`）・
-`src/domain/visibility_filter.rs`（`VisibilityFilter::admits`）・
-`src/application/visibility_filter.rs`（解決材料 `VisibilitySource`）・
-`src/presentation/windows/window_state/global_hide_state.rs`（`GlobalHideState`）。
+Implementation: `src/presentation/windows/window_state/navigation_controller.rs` (the guard of
+`navigate_go_up`, and `navigate_go_up_ignoring_filter`, which does not pass the guard),
+`src/presentation/windows/window_state/omnibar_controller.rs` (`clear_filter_if_filtering`),
+`src/domain/visibility_filter.rs` (`VisibilityFilter::admits`),
+`src/application/visibility_filter.rs` (the resolution material `VisibilitySource`), and
+`src/presentation/windows/window_state/global_hide_state.rs` (`GlobalHideState`).
 
-### 1.14 自動更新（watch）
+### 1.14 Automatic refresh (watch)
 
-[ディレクトリ監視](../../architecture/directory_watcher.md)の効き方（#1375）。セクションごと
-無い設定ファイルは既定（デバウンス 150ms・項目数の閾値なし・除外なし）＝**現行挙動**として
-扱います。
+How [directory watching](../../architecture/directory_watcher.md) behaves (#1375). A settings file
+with no such section is treated as the default (debounce 150ms, no item count threshold, no
+exclusions) = the **current behavior**.
 
-| フィールド | 型 | 意味 |
+| Field | Type | Meaning |
 | --- | --- | --- |
-| `debounce_ms` | `Option<u32>` | 変更検知後に追加の変更をまとめる窓（ミリ秒）。未設定は 150。読み出し時に 10〜10000 へクランプ |
-| `max_items` | `Option<usize>` | 表示中フォルダーの項目数がこの数**以上**なら自動更新しない。未設定と `0` は無制限 |
-| `excludes` | `Option<Vec<String>>` | 監視しないパスのワイルドカードパターン。未設定は空 |
-| `on_folder_gone` | `Option<String>` | 表示中のフォルダーが消えたときの動作（`"ancestor"` = 最寄りの既存の祖先へ移動 / `"close-tab"` = そのタブを閉じる）。未設定・未知の値はいずれも `"ancestor"` 扱い |
+| `debounce_ms` | `Option<u32>` | The window (milliseconds) for batching additional changes after a change is detected. Unset is 150. Clamped to 10 to 10000 when read |
+| `max_items` | `Option<usize>` | Automatic refresh is not done when the number of items of the displayed folder is **at least** this number. Unset and `0` mean unlimited |
+| `excludes` | `Option<Vec<String>>` | Wildcard patterns of paths that are not watched. Unset is empty |
+| `on_folder_gone` | `Option<String>` | The behavior when the displayed folder has disappeared (`"ancestor"` = move to the nearest existing ancestor / `"close-tab"` = close that tab). Unset and unknown values are both treated as `"ancestor"` |
 
 ```toml
 [watch]
@@ -1183,62 +1337,75 @@ excludes = ['\\unstable-server\share', 'Z:\*']
 on_folder_gone = "close-tab"
 ```
 
-- **一時停止はここにありません。** セッション限りの状態として持ち、保存しません（表示メニューの
-  「自動更新を一時停止」で切り替えます）。保存すると、止めたまま再起動した利用者に一覧が黙って
-  古いまま出続けます。停止中はステータスバーに「自動更新 停止中」が出ます。
-- **`debounce_ms` は上下にクランプします。** `0` を素通しすると変更 1 件ごとに通知が飛び、一括
-  コピー中に per-item stat と差分適用がイベントの数だけ走ります——デバウンスを設定できるように
-  したことで、まさに避けたかったイベント嵐を設定から作れてしまいます。上限で止めるのは、
-  長すぎる窓が「自動更新が壊れている」と区別できないためです。設定ダイアログで入力した値も
-  **同じ定数でクランプしてから保存**するので、保存値と実際に効く値は一致します。
-- **`max_items` が効くのは一覧だけです。** ツリーのノード監視は対象外——ノードはそのフォルダーの
-  項目数を知らず（子として読んだサブフォルダーの数は別物）、数え直すには閾値が避けようとしている
-  ディレクトリ走査が要るためです。判定は列挙が確定した件数で行い、ストリーミング中は
-  「分からない」として監視を張ります（途中までの件数で判定すると、大きいフォルダーほど
-  「まだ少ない」と見えて閾値を素通りします）。
-- **`excludes` のパターンはフォルダーを指し、そのフォルダー自身と配下すべてを外します。**
-  `*` / `?` / `[...]` が使え、読み方は[一括リネーム](commands.md#一括リネーム)や即時フィルターの
-  マスクと共通です。大文字小文字は区別せず、末尾の `\` の有無も問いません。UNC はサーバー名だけ
-  では祖先を遡り切れない（`\\server\share` が根）ため、サーバー単位で外すときは `\\server\*` と
-  書きます。
-- 設定を変えると**監視を張り直します**（`on_settings_changed`）。デバウンス窓は監視スレッドの
-  生成時に渡し切りで、除外・閾値も装着時にしか見ないため、張り直さないと次のナビゲーションまで
-  古い方針のまま効き続けます。`on_folder_gone` だけは張り直しに関係しません（チューニングでは
-  なく動作の選択で、畳むたびに読み直します）。
-- **`on_folder_gone` が変えるのは「どう畳むか」だけで、「いつ畳むか」は変わりません（#1991）。**
-  表示中のフォルダーが消えたら祖先へ移る、という #552 からの動きはそのまま既定で、`"close-tab"`
-  はその行き先をタブのクローズに差し替えます。判定（確かに消えていると分かったときだけ・一時停止中は
-  動かない・列挙中は見送る）は共有したままなので、NAS の切断や認証切れ（`PathPresence::Unknown` ＝
-  在る側）でタブが閉じることはありません。
-- **リムーバブルの取り外しやマップ解除ではタブは閉じません（#661）。** 閉じるのは**フォールバック先の
-  祖先が求まったときだけ**です。ドライブごと消えると表示中フォルダーもその祖先も一緒に `Missing` に
-  なって行き先が求まらず、従来どおり「何もしない」に落ちます。閉じるための条件を別に設けていないので、
-  「一時的な不在」と「恒久的な削除」の線引きが 1 か所（祖先が生き残っているか）で済んでいます。
-- **最後の 1 枚は閉じません。** タブが 1 枚しかないペインでは `tab_ops::close_tabs` が閉じるのを拒む
-  （[タブ](../ui/tab_control.md)の規則）ので、既定と同じく祖先へ移ります。落とし先が枚数によって
-  変わる（ペインを畳む・ホームへ飛ばす）形にはしていません。
-- 閉じたことは**トーストで知らせます**。祖先へ移った場合はアドレスバーとツリーに移動の痕跡が残りますが、
-  タブが消えると画面に何も残らないためです。名前は `display_safe`（#1987）を通してから出します。
-- **引き金は「削除」に限りません。** 判定は `PathPresence::Missing`＝「その名前のものは無い」なので、
-  エクスプローラーでの**名前の変更や別ドライブへの移動**でも同じ扱いになります。設定と通知の文言を
-  「削除されたら」ではなく「なくなったら」にしてあるのはこのためです。
+- **There is no pause here.** It is held as session-only state and is not saved (it is switched with
+  "Pause Auto Update" in the View menu). If it were saved, a user who restarted with it stopped would
+  keep seeing a silently stale list. While it is paused, the status bar shows "Auto update paused".
+- **`debounce_ms` is clamped at both ends.** If `0` were passed through, a notification would be sent
+  for every single change, and during a bulk copy the per-item stat and the diff application would
+  run as many times as there are events — by making the debounce configurable, the very event storm
+  we wanted to avoid could be created from the settings. The upper limit is there because a window
+  that is too long cannot be told apart from "automatic refresh is broken". The value entered in the
+  settings dialog is also **clamped with the same constant before saving**, so the saved value and
+  the value that actually takes effect agree.
+- **`max_items` takes effect only on the list.** The node watching of the tree is not covered — a
+  node does not know the number of items of its folder (the number of subfolders read as children is
+  a different thing), and counting again would require the directory scan that the threshold is
+  trying to avoid. The judgment is made with the count at which the enumeration was finalized, and
+  while streaming it is treated as "unknown" and the watch is installed (judging by the count so far
+  would make a larger folder look "still small" and slip past the threshold).
+- **The pattern of `excludes` points at a folder, and excludes that folder itself and everything under
+  it.** `*` / `?` / `[...]` can be used, and the way they are read is shared with the masks of
+  [batch rename](commands.md) (the "Batch rename" section of commands.md) and of the quick filter.
+  Case is not distinguished, and whether there is a trailing `\` does not matter. For UNC, the
+  ancestors cannot be traced back with only the server name (`\\server\share` is the root), so to
+  exclude per server, write `\\server\*`.
+- Changing the settings **re-installs the watches** (`on_settings_changed`). The debounce window is
+  handed over once when the watch thread is created, and the exclusions and the threshold are looked
+  at only at installation, so without re-installing, the old policy would keep taking effect until
+  the next navigation. Only `on_folder_gone` is unrelated to re-installation (it is a choice of
+  behavior, not tuning, and is re-read each time the tab is collapsed).
+- **What `on_folder_gone` changes is only "how to collapse", not "when to collapse" (#1991).** The
+  behavior since #552, moving to an ancestor when the displayed folder disappears, remains the
+  default, and `"close-tab"` replaces that destination with closing the tab. The judgment (only when
+  it is known for sure that it has disappeared; it does not act while paused; it is postponed during
+  enumeration) is still shared, so a tab is not closed by a NAS disconnection or an expired
+  authentication (`PathPresence::Unknown` = the "present" side).
+- **A tab is not closed by removing removable media or unmapping a drive (#661).** It closes **only
+  when the ancestor to fall back to has been found**. When a drive disappears as a whole, the
+  displayed folder and its ancestors both become `Missing` together and no destination is found, so
+  it falls to "do nothing" as before. No separate condition for closing was provided, so the line
+  between "temporary absence" and "permanent deletion" is drawn in one place (whether the ancestor
+  survives).
+- **The last tab is not closed.** In a pane with only one tab, `tab_ops::close_tabs` refuses to close
+  it (the rule of [tabs](../ui/tab_control.md)), so, as with the default, it moves to the ancestor.
+  The destination was not made to vary with the number of tabs (collapsing the pane, sending to
+  Home).
+- Closing is **notified with a toast**. When it moves to an ancestor, a trace of the move remains in
+  the address bar and the tree, but when a tab disappears nothing remains on the screen. The name is
+  shown after passing through `display_safe` (#1987).
+- **The trigger is not limited to "deletion".** The judgment is `PathPresence::Missing` = "there is
+  nothing by that name", so a **rename or a move to another drive** in Explorer is handled the same
+  way. This is why the wording of the setting and the notification is "when it is gone", not "when it
+  is deleted".
 
-実装: `src/application/watch_tuning.rs`（設定の解決）・
-`src/presentation/windows/window_state/watch_state.rs`（一時停止と解決済みチューニングの保持）・
-`src/presentation/windows/window_state/dir_watcher_controller.rs`（一覧側の装着判定と、
-`apply_fallback` ＝消えたときの動作の選択）・
-`src/presentation/windows/window_state/tree_controller.rs`（ツリー側の装着判定）。
+Implementation: `src/application/watch_tuning.rs` (resolving the settings),
+`src/presentation/windows/window_state/watch_state.rs` (holding the pause and the resolved tuning),
+`src/presentation/windows/window_state/dir_watcher_controller.rs` (the installation judgment on the
+list side, and `apply_fallback` = the choice of behavior when it has disappeared), and
+`src/presentation/windows/window_state/tree_controller.rs` (the installation judgment on the tree
+side).
 
-### 1.15 描画効果の手動制御（theme.backdrop / theme.animations）
+### 1.15 Manual control of rendering effects (theme.backdrop / theme.animations)
 
-Mica・Acrylic とアプリ内アニメーションを手で切る口（#1421）。`[theme]` セクションに属します
-（[1.2 の ThemeConfig](#themeconfig)）。**既定は `"auto"` ＝現行挙動そのまま**で、
-`"off"`（大小文字は無視）だけが無効、それ以外の綴りはすべて `"auto"` として読みます。
+The outlet for switching off Mica / Acrylic and the in-app animations by hand (#1421). It belongs to
+the `[theme]` section ([ThemeConfig in 1.2](#themeconfig)). **The default is `"auto"` = the current
+behavior as it is**; only `"off"` (case-insensitive) disables, and every other spelling is read as
+`"auto"`.
 
-| フィールド | `"off"` で止まるもの |
+| Field | What `"off"` stops |
 | --- | --- |
-| `backdrop` | メインウィンドウの Mica（#822）とヘッダー帯のフレーム延長、ポップアップメニューの Acrylic（#853） |
-| `animations` | hover のフェード（#682）、タブの読み込みスピナーの回転（#679） |
+| `backdrop` | The Mica of the main window (#822) and the frame extension of the header band, and the Acrylic of popup menus (#853) |
+| `animations` | The hover fade (#682) and the rotation of the tab loading spinner (#679) |
 
 ```toml
 [theme]
@@ -1246,33 +1413,38 @@ backdrop = "off"
 animations = "off"
 ```
 
-- **想定は逃げ道**です。描画が乱れる環境・低スペック機・リモートデスクトップで、半透明の地や
-  短いフェードを止めるための手段で、既定で切る類のものではありません。
-- **`"on"` はありません。** `"auto"` は「自動判定を殺さない」意味で、ハイコントラスト・
-  非対応 OS・システムの「アニメーションを表示する」による無効化は `"auto"` でもそのまま効きます。
-  設定ダイアログの「テーマ」ではチェック済み＝`"auto"`、外す＝`"off"` として書きます。
-- **`backdrop` は Mica とメニューの Acrylic を一緒に切ります。** 半透明を切りたい理由は
-  ウィンドウの種類で変わらないため、判定を `Theme::backdrop_requested()` 1 つに集約して両方が
-  そこを見ます（片方だけ残ると「Mica は切れたのにメニューは透ける」状態になります）。
-- **反映は再起動不要**で、テーマ再適用（`LayoutController::apply_theme_all`）に相乗りします。
-  実行中に切っても直前の `DWMSBT_MAINWINDOW` が残らないよう、無効側では `DWMSBT_NONE` を
-  明示的に設定し直します。
+- **It is meant as an escape hatch.** It is a means of stopping the translucent background and the
+  short fades in environments where rendering is garbled, on low-spec machines and in remote
+  desktop, and is not the kind of thing to turn off by default.
+- **There is no `"on"`.** `"auto"` means "do not kill the automatic detection", and the disabling by
+  high contrast, an unsupported OS and the system's "Show animations" still takes effect with
+  `"auto"`. In "Theme" of the settings dialog, it is written as checked = `"auto"` and unchecked =
+  `"off"`.
+- **`backdrop` turns off Mica and the menu's Acrylic together.** The reason for wanting to turn off
+  translucency does not change with the kind of window, so the judgment is gathered in the single
+  `Theme::backdrop_requested()` and both look at it (if only one remained, the state "Mica is off but
+  the menu is see-through" would occur).
+- **The reflection needs no restart**, and rides on the theme re-application
+  (`LayoutController::apply_theme_all`). So that the `DWMSBT_MAINWINDOW` set just before does not
+  remain even when it is turned off while running, `DWMSBT_NONE` is explicitly set again on the
+  disabling side.
 
-実装: `src/domain/config.rs`（`ThemeConfig::backdrop_allowed` / `animations_allowed`）・
-`src/presentation/theme.rs`（`Theme::backdrop_requested` と `apply_window_frame_attributes`）・
-`src/presentation/motion.rs`（`set_app_animations` / `animations_enabled`）・
-`src/presentation/components/popup_menu.rs`（`MenuPopupStyle::from_theme`）。
-詳細は [テーマ仕様 2.7](../ui/theme.md)。
-### 1.16 アイコン（icons）
+Implementation: `src/domain/config.rs` (`ThemeConfig::backdrop_allowed` / `animations_allowed`),
+`src/presentation/theme.rs` (`Theme::backdrop_requested` and `apply_window_frame_attributes`),
+`src/presentation/motion.rs` (`set_app_animations` / `animations_enabled`), and
+`src/presentation/components/popup_menu.rs` (`MenuPopupStyle::from_theme`).
+For details see the [theme specification](../ui/theme.md) (section 2.7).
+### 1.16 Icons (icons)
 
-アイコン取得の速度と品質のトレードオフ（#1374）。セクションごと無い設定ファイルは既定
-（通常モード・拡張子指定なし・タイムアウト無効）＝**現行挙動**として扱います。
+The trade-off between the speed and the quality of icon retrieval (#1374). A settings file with no
+such section is treated as the default (normal mode, no extension list, timeout disabled) = the
+**current behavior**.
 
-| フィールド | 型 | 意味 |
+| Field | Type | Meaning |
 | --- | --- | --- |
-| `mode` | `Option<String>` | 取得モード。`"normal"`（既定）/ `"network-simple"` / `"simple"`。未知の文字列は `"normal"` へ倒す |
-| `simple_extensions` | `Option<Vec<String>>` | 常に簡易アイコンで済ませる拡張子。`"exe"` / `".exe"` / `"EXE"` は同じ意味。未設定は空 |
-| `timeout_ms` | `Option<u32>` | 1 件の取得がこの時間を超えたら、以後そのボリュームを簡易へ落とす。未設定と `0` は無効。読み出し時に 50〜60000 へクランプ |
+| `mode` | `Option<String>` | The retrieval mode. `"normal"` (default) / `"network-simple"` / `"simple"`. An unknown string falls to `"normal"` |
+| `simple_extensions` | `Option<Vec<String>>` | Extensions that are always handled with a simple icon. `"exe"` / `".exe"` / `"EXE"` mean the same. Unset is empty |
+| `timeout_ms` | `Option<u32>` | When one retrieval exceeds this time, that volume is thereafter dropped to simple. Unset and `0` are disabled. Clamped to 50 to 60000 when read |
 
 ```toml
 [icons]
@@ -1281,54 +1453,61 @@ simple_extensions = ["exe", "dll"]
 timeout_ms = 800
 ```
 
-- **「簡易」とは `SHGFI_USEFILEATTRIBUTES` で引いたアイコンです。** 名前の拡張子とファイル属性
-  だけから決まるのでファイルシステムへ触りません。クラウドの URL・WSL の共有ルート・書庫内の
-  項目（`is_virtual`）が元から使っている経路と同じもので、この設定が足したのは**取得手段ではなく
-  判定**です。
-- **代償は 2 つあります。** シェルのオーバーレイ（ショートカットの矢印など）が付かず、実行ファイルは
-  埋め込みアイコンではなく共通の EXE アイコンになります。速度と引き換えの設定なので、既定は
-  オフのままにしてあります。
-- **ネットワーク判定に I/O は伴いません。** UNC（`\\server\share`）は文字列の形で、ドライブレターは
-  `GetDriveTypeW` で判定します。この判定は UI スレッド（ツリーのルート構築・ドライブ着脱・
-  ピン追加）からも通るため、ここで実 I/O を撃つと「ネットワークを避ける設定」自体がネットワーク
-  待ちを作ります。`GetDriveTypeW` はマウント情報を引くだけで、この開発機の NAS 実測で 0.02ms
-  でした（同じパスに対する `SHGetFileInfoW` はコールドで 2,984ms）。WSL の `\\wsl.localhost` も
-  ネットワーク側に含めます（9P も別プロセス越しで、シェルに触らせるとマウントが起きる。#658）。
-- **`simple_extensions` はフォルダーには効きません。** 「その種別のファイルの中身をシェルに読ませ
-  ない」ための設定なので、`backup.old` のような名前のフォルダーを巻き込みません。モードが
-  `"normal"` のままでも効きます。
-- **`timeout_ms` が記録する単位はフォルダーではなくボリューム**（ドライブレター、または
-  `\\server\share`）です。遅さの原因は共有そのもので、フォルダー単位で覚えると同じ死んだ共有の
-  隣のフォルダーを開くたびに閾値ぶんを払い直します。ボリュームを名指しできないパス（相対パス・
-  シェルパーシング名）は記録も参照もしません。
-- **閾値を超えた取得自体は最後まで待ちます。** `SHGetFileInfoW` は途中で諦められないので、効くのは
-  「次の 1 件から」です。この記録はセッション限りで、設定を変えると白紙に戻ります。
-- 設定を変えると**ツリーのルートと全ペインのアイコンを引き直します**（`on_settings_changed`）。
-  解決済みのアイコンは引き直さない限り古い方針のまま残るためです。ツリーのルート（ドライブ・
-  ピン留め）は UI スレッドで同期取得したアイコンを持ち、可視ノードのロール解決では引き直され
-  ないので、ここだけはルート再構築を通します。
+- **A "simple" icon is an icon fetched with `SHGFI_USEFILEATTRIBUTES`.** It is decided only from the
+  extension of the name and the file attributes, so it does not touch the file system. It is the same
+  route that cloud URLs, the WSL share root and items inside archives (`is_virtual`) already use, and
+  what this setting added is **the judgment, not the means of retrieval**.
+- **There are two costs.** Shell overlays (such as the shortcut arrow) are not attached, and an
+  executable gets the common EXE icon instead of its embedded icon. It is a setting traded for speed,
+  so the default is left off.
+- **The network judgment involves no I/O.** UNC (`\\server\share`) is judged by the shape of the
+  string, and a drive letter with `GetDriveTypeW`. This judgment is also passed from the UI thread
+  (building the tree roots, drive attach/detach, adding a pin), so firing real I/O here would make the
+  "setting to avoid the network" itself create a wait for the network. `GetDriveTypeW` only looks up
+  mount information, and measured against the NAS of this development machine it took 0.02ms (for
+  the same path, `SHGetFileInfoW` cold took 2,984ms). WSL's `\\wsl.localhost` is also included on the
+  network side (9P also goes through another process, and letting the shell touch it causes a
+  mount; #658).
+- **`simple_extensions` does not apply to folders.** It is a setting to "not let the shell read the
+  contents of files of that kind", so it does not pull in a folder with a name such as `backup.old`.
+  It takes effect even if the mode remains `"normal"`.
+- **The unit that `timeout_ms` records is the volume, not the folder** (a drive letter, or
+  `\\server\share`). The cause of slowness is the share itself, and if it were remembered per folder,
+  every time you opened a neighboring folder on the same dead share you would pay the threshold
+  again. A path that cannot name a volume (a relative path, a shell parsing name) is neither recorded
+  nor referenced.
+- **A retrieval that has exceeded the threshold is itself waited for to the end.** `SHGetFileInfoW`
+  cannot be given up halfway, so what takes effect is "from the next one". This record is
+  session-only and is reset by changing the settings.
+- Changing the settings **re-fetches the icons of the tree roots and of all panes**
+  (`on_settings_changed`). This is because resolved icons remain under the old policy unless they are
+  re-fetched. The tree roots (drives, Pinned) hold icons fetched synchronously on the UI thread and
+  are not re-fetched by the role resolution of visible nodes, so only here the roots are rebuilt.
 
-実装: `src/application/icon_tuning.rs`（設定の解決と判定）・
-`src/infrastructure/network_path.rs`（ネットワーク判定の Win32 実装）・
-`src/infrastructure/system_icon.rs`（唯一の取得口 `resolve_icon`）。
-**実パスをシェルへ渡す `get_file_icon` は `system_icon` モジュールの外から呼べません。**
-取得経路を 1 つ足すたびに「簡易モードが効かない経路」が静かに増えるのを、可視性で止めています。
+Implementation: `src/application/icon_tuning.rs` (resolving the settings and the judgment),
+`src/infrastructure/network_path.rs` (the Win32 implementation of the network judgment), and
+`src/infrastructure/system_icon.rs` (the only retrieval outlet, `resolve_icon`).
+**`get_file_icon`, which passes a real path to the shell, cannot be called from outside the
+`system_icon` module.** Visibility prevents the "routes where simple mode does not take effect" from
+silently increasing every time one retrieval route is added.
 
-### 1.17 移動の既定動作（navigation）
+### 1.17 Default navigation behavior (navigation)
 
-マウス・カーソルによる移動の既定動作（#1506 / #1350 / #1405 / #1482）。セクションごと無い設定ファイルは既定
-（余白のダブルクリックでは何も起きない・端ループしない・←/→ は親へ行かない・ルートの Backspace は
-ドライブ一覧を開かない・ドライブごとの最終訪問ディレクトリとカーソル位置の記憶は使う）として扱います。
+The default behavior of navigation by mouse and cursor (#1506 / #1350 / #1405 / #1482). A settings
+file with no such section is treated as the default (nothing happens on a double-click in the blank
+area, no wrapping at the edges, ←/→ do not go to the parent, Backspace at a root does not open the
+drive list, and the memory of the last visited directory per drive and of the cursor position is
+used).
 
-| フィールド | 型 | 意味 |
+| Field | Type | Meaning |
 | --- | --- | --- |
-| `blank_double_click_go_up` | `Option<bool>` | 一覧の余白（行のない領域）のダブルクリックで親フォルダーへ移動するか。未設定は**無効**（オプトイン） |
-| `wrap_cursor` | `Option<bool>` | 一覧の端で `↑` / `↓` を押したとき反対の端へ回り込むか（#1482）。未設定は**無効**（端で止まる） |
-| `side_arrow_go_up` | `Option<bool>` | グループ表示していない詳細表示で、**左ペインの `←` / 右ペインの `→`** を親フォルダーへの移動に使うか（#1482）。未設定は**無効** |
-| `root_backspace_drives` | `Option<bool>` | 親の無い場所（ルート）で一覧の `Backspace` を押したとき `drives://`（ドライブ一覧）へ移動するか（#1482）。未設定は**無効**（その場所を読み直すだけ） |
-| `double_click` | `Option<BTreeMap<String, String>>` | 一覧の**行の上**のダブルクリック時、押されている修飾キー（Ctrl/Shift/Altの組）→ コマンド名の実効表（#1737）。未設定・割り当ての無い組は**無効**（従来どおり `ILVN_ITEM_ACTIVATED` で開く） |
-| `remember_drive_dirs` | `Option<bool>` | ドライブごとの最終訪問ディレクトリ（#1350、`[history] drive_last_dirs`）を**使う**か。未設定は**有効** |
-| `remember_cursor_positions` | `Option<bool>` | フォルダーごとのカーソル位置の記憶（#1405、`[history] cursor_positions`）を**使う**か。未設定は**有効**。設定ダイアログには無い（「タブ」パネルに行の余白が無い） |
+| `blank_double_click_go_up` | `Option<bool>` | Whether a double-click on the blank area of the list (the region with no rows) moves to the parent folder. Unset is **disabled** (opt-in) |
+| `wrap_cursor` | `Option<bool>` | Whether pressing `↑` / `↓` at an edge of the list wraps around to the opposite edge (#1482). Unset is **disabled** (stops at the edge) |
+| `side_arrow_go_up` | `Option<bool>` | In a details view that is not grouped, whether **`←` in the left pane / `→` in the right pane** is used to move to the parent folder (#1482). Unset is **disabled** |
+| `root_backspace_drives` | `Option<bool>` | Whether pressing `Backspace` in the list at a place with no parent (a root) moves to `drives://` (the drive list) (#1482). Unset is **disabled** (it only re-reads that place) |
+| `double_click` | `Option<BTreeMap<String, String>>` | The effective table of held modifier keys (a combination of Ctrl/Shift/Alt) -> command name for a double-click **on a row** of the list (#1737). Unset, and a combination with no assignment, are **disabled** (it opens with `ILVN_ITEM_ACTIVATED` as before) |
+| `remember_drive_dirs` | `Option<bool>` | Whether to **use** the last visited directory per drive (#1350, `[history] drive_last_dirs`). Unset is **enabled** |
+| `remember_cursor_positions` | `Option<bool>` | Whether to **use** the memory of the cursor position per folder (#1405, `[history] cursor_positions`). Unset is **enabled**. It is not in the settings dialog (the "Tabs" panel has no room for a row) |
 
 ```toml
 [navigation]
@@ -1344,181 +1523,221 @@ remember_cursor_positions = true
 "Ctrl" = "open-in-new-tab"
 ```
 
-- **`blank_double_click_go_up` の既定はオフ。** 余白は選択解除のために押す場所でもあり、素早く 2 回押しただけで場所が変わる
-  のは現行の操作感を変える方向なので、減光 `panes`・即時フィルター `filter` と同じオプトインに
-  してあります。設定ダイアログの「移動 › カーソル」に ON/OFF のチェックボックスがあります（#1482 で「表示」から移設）。
-- **「余白」の定義はヒットテスト（`Layouter::hit_test`）に委ねます。** 詳細表示なら列合計幅より
-  右の余りと行の無い下側、グリッド表示ならセルの外——いずれも「押しても行が選ばれない場所」で、
-  クリックで選択が解除される範囲と自動的に一致します。**列ヘッダー帯とグループ見出し帯は
-  対象外**です。前者はソート非対応の列（場所列 #653・状態列 #1105）と最終列より右がヒットテスト
-  でも `None` になるため明示的に除き、後者は折りたたみ／展開が先に捌きます（[listview.md の
-  グループ表示](../ui/listview.md)）。ツリービューには効きません。
-- 呼ぶのは[「上へ」](commands.md#親ディレクトリへ移動)と同じ `navigate_go_up` です。`..` 行の
-  Enter / ダブルクリックが使う `navigate_go_up_ignoring_filter` ではないので、`filter`
-  （[1.13](#113-即時フィルターと常時非表示filter)）を on にしていれば絞り込み中の 1 回目はフィルター解除に
-  充てられます。余白は目で見て選んだ対象ではないため、「必ず移動」側には置きません。
-- 設定は**ダブルクリックのたびに読みます**（`ConfigStore::load`）。打鍵のたびに走る `BackSpace`
-  と違い TOML の解析を挟んでも体感に出ない頻度なので、`UIComponents` のキャッシュ（1.13）を
-  持たず、設定ダイアログで変えた直後の 1 回目から効きます（`window.new_tab_find_existing` と
-  同じ規約）。
+- **The default of `blank_double_click_go_up` is off.** The blank area is also a place pressed to
+  clear the selection, and having the location change from just two quick presses is in the
+  direction of changing the current feel of operation, so it is the same opt-in as the dimming
+  `panes` and the quick filter `filter`. There is an ON/OFF check box in "Navigation > Cursor" of the
+  settings dialog (moved from "View" in #1482).
+- **The definition of "blank area" is left to the hit test (`Layouter::hit_test`).** In the details
+  view it is the remainder to the right of the total column width and the part below with no rows;
+  in the grid view it is outside the cells — in every case a "place where pressing does not select a
+  row", which automatically coincides with the range where a click clears the selection. **The column
+  header band and the group heading band are excluded.** The former is explicitly excluded because
+  columns that do not support sorting (the Location column #653 and the State column #1105) and the
+  area to the right of the last column are also `None` in the hit test, and the latter is handled
+  first by collapsing / expanding ([group display in listview.md](../ui/listview.md)). It does not
+  work in the tree view.
+- What is called is the same `navigate_go_up` as ["Up"](commands.md) (the "Go to parent directory"
+  section of commands.md). It is not `navigate_go_up_ignoring_filter`, which is used by Enter /
+  double-click on the `..` row, so if `filter` ([1.13](#113-即時フィルターと常時非表示filter)) is on, the
+  first press during narrowing is spent on clearing the filter. The blank area is not a target chosen
+  by looking at it, so it is not put on the "always move" side.
+- The setting is **read at every double-click** (`ConfigStore::load`). Unlike `BackSpace`, which runs
+  at every keystroke, this is a frequency at which TOML parsing does not show up in the perceived
+  response, so it does not hold the `UIComponents` cache (1.13), and it takes effect from the first
+  time right after changing it in the settings dialog (the same convention as
+  `window.new_tab_find_existing`).
 
-- **`double_click`（#1737）は行の上だけに効き、余白・列ヘッダー帯・フォルダーツリーには効きません。**
-  修飾キーが 1 つも押されていないダブルクリックは表を引かず、従来どおり `ILVN_ITEM_ACTIVATED` を
-  送ります。修飾キーが押されていても表に割り当てが無ければ同様に活性化へフォールバックします。
-  完全一致（Ctrl/Shift/Alt 3 つとも一致）でのみ引くので、`"Ctrl"` の割り当ては `Ctrl+Shift` には
-  効きません。コマンドの対象は**必ずダブルクリックした行を含む**——その行がクリック前に
-  チェック済みならチェック集合、チェックの外ならチェックを外してその行 1 件です（キー操作の
-  「チェックがあればチェックが対象」にすると、フォーカスで対象を取るコマンドと、チェックで
-  取るプロパティ・削除などとで、指した行と別の項目が操作される）。1 打目の
-  `WM_LBUTTONDOWN` で Ctrl は選択トグル・Shift は範囲選択が**チェックまで**書き換えている（#600）
-  ため、割り当てがある修飾の組では 1 打目の直前に選択状態を控え（`pre_modifier_click`）、2 打目で
-  そこへ戻してから当該行を単独ハイライトします（`ItemListController::on_modifier_dblclick_command`）。
-  同じ修飾の組を別表記で重ねた場合は表記の辞書順で後ろが残り、警告を出します。ツリー専用
-  コマンドは `binding::double_click_command` の解決時点で除外済みです。
+- **`double_click` (#1737) takes effect only on a row, and not on the blank area, the column header
+  band or the folder tree.** A double-click with no modifier key held does not consult the table and
+  sends `ILVN_ITEM_ACTIVATED` as before. Even with a modifier key held, if the table has no
+  assignment it falls back to activation in the same way. The table is consulted only on an exact
+  match (all three of Ctrl/Shift/Alt matching), so an assignment for `"Ctrl"` does not work for
+  `Ctrl+Shift`. The target of the command **always includes the double-clicked row** — if that row
+  was checked before the click it is the checked set, and if it was outside the checks the checks are
+  cleared and it is that one row (making it "if there are checks, the checks are the target" as in
+  key operations would make a different item from the pointed row be operated on, between commands
+  that take their target from focus and those, such as Properties and Delete, that take it from the
+  checks). Because the `WM_LBUTTONDOWN` of the first click rewrites even **the checks** (Ctrl toggles
+  the selection and Shift selects a range; #600), for a modifier combination that has an assignment
+  the selection state is saved just before the first click (`pre_modifier_click`), and at the second
+  click it is restored and then that row alone is highlighted
+  (`ItemListController::on_modifier_dblclick_command`). When the same modifier combination is
+  written twice in different notations, the later one in the lexicographic order of the notation
+  remains and a warning is output. Tree-only commands are already excluded at the resolution point of
+  `binding::double_click_command`.
 
-#### カーソル移動の 3 トグル（#1482）
+#### The three cursor movement toggles (#1482)
 
-2 画面キーボードファイラー（あふw）流の作法を、3 つの独立したオプトインにしてあります。いずれも
-**既定オフ**・設定ダイアログの「移動 › カーソル」で切り替えられ、**フォルダーツリーには効きません**
-（ツリーは `↑` / `↓` がそのままフォルダー移動になり、`←` は既に「折りたたみ / 親へ」を持つため）。
-ビュー（`ItemListView`）は config を持たないので、判断はビューの外で行います——端ループは
-プロセス全体のフラグ（`item_list_view::set_cursor_wrap`。起動時と `SettingsChanged` で反映）、
-残り 2 つは `UIComponents` のキャッシュ（`filter_clear_on_go_up` と同型。打鍵のたびに TOML を
-読まない）です。どれも再起動なしで、設定ダイアログの OK 直後から効きます。
+The manners of the two-pane keyboard file manager (AFxW) are provided as three independent opt-ins.
+All are **off by default** and can be switched in "Navigation > Cursor" of the settings dialog, and
+they **do not apply to the folder tree** (in the tree `↑` / `↓` are folder movement as they are, and
+`←` already has "collapse / go to parent"). The view (`ItemListView`) does not hold the config, so
+the decisions are made outside the view — the edge wrap is a process-wide flag
+(`item_list_view::set_cursor_wrap`, applied at startup and on `SettingsChanged`), and the other two
+are caches of `UIComponents` (the same type as `filter_clear_on_go_up`; TOML is not read at every
+keystroke). All take effect right after OK in the settings dialog, with no restart.
 
-- **`wrap_cursor`**: 先頭の項目で `↑` を押すと末尾へ、末尾で `↓` を押すと先頭へ移ります。
-  **回るのは修飾なしの `↑` / `↓` だけ**で、`Shift`（範囲選択を反対端へ飛ばさない）・
-  `PageUp` / `PageDown`・`Ctrl+Home` / `Ctrl+End` は従来どおり端で止まります。グリッド
-  （アイコン表示）では「先頭の項目 / 末尾の項目」が端で、先頭行の途中から `↑` を押すと従来どおり
-  まず先頭の項目へ移り、もう一度押すと末尾へ回ります。**グループ表示中のグリッドは見出しも
-  停留点**なので、行き先が無くなったところ（最初の見出しで `↑`・最後の停留点で `↓`）で回ります。
-  着地点は常に項目で、見出しには着地しません（`Ctrl+Home` / `Ctrl+End` の着地点と同じ）。
-  実装は `input::wrap_target`（詳細・グリッド）・`grid_group_nav` の行き先無し・
-  `group_focus::wrap_keep`（見出し上の `↑` / `↓`）。
-- **`side_arrow_go_up`**: **左ペインで `←`、右ペインで `→`**（＝外側を指す矢印）が「上へ」になります。
-  内側を指す矢印は何もしません。**親の無い場所では何もしません**——「上へ」はそこで「その場所の
-  読み直し」に落ちるので、矢印の押しっぱなしで SMB 共有やクラウドのルートを打鍵の数だけ再列挙
-  しないよう、その手前で止めます（`root_backspace_drives` を on にしていても `drives://` へは
-  行きません。そちらは `Backspace` だけの規則です）。1 画面表示ではペインが左（index 0）だけなので `←` が効きます。
-  効くのは**詳細表示でグループ表示していないとき**だけです——グリッドでは `←` / `→` が水平移動、
-  グループ表示中は折りたたみ / 展開（[listview.md のキーボードと支援技術](../ui/listview.md)）に
-  使われているためです。修飾キー付き（`Shift` / `Ctrl`）は対象外で、インクリメンタルサーチ中も
-  何もしません。呼ぶのは `Backspace` と同じ `navigate_go_up` なので `filter` の 2 段階も効きます。
-  `[keybindings]` に `Left` / `Right` を割り当てた場合は**利用者の割当が優先**します（完全一致の
-  割当は一覧へ届く前に横取りされる）。ビューは押された事実を `ILVN_LEFT_ARROW` /
-  `ILVN_RIGHT_ARROW` で送るだけで、ペインの左右と設定の判定は `listview_notify_handler`
-  （`side_arrow_goes_up`）が行います。キーバインドでは「左右のペインで別のキーを親へ」という
-  条件分けが書けないので、設定として持っています。
-- **`root_backspace_drives`**: 親の無い場所で一覧の `Backspace` を押すと `drives://` へ移動します。
-  「親の無い場所」は「上へ」が行き先を持たない場所そのもの（`VirtualPathOps::parent` が `None`）で、
-  UNC 共有のルート（`\\server\share`）・クラウドや SFTP / FTP / WebDAV / S3 のルート・
-  `cloud://` などのセクションが当たります。**ドライブのルート（`C:\`）は設定に関わらず従来から
-  `drives://` へ上がる**ので変わりません。`drives://` 自身と、検索結果・タグなどの合成ビューは
-  対象外です（`navigation_controller::backspace_opens_drive_list`）。即時フィルターの 1 段目（1.13）が
-  先に判定されます。効くのは一覧の `Backspace` だけで、ツールバーの「上へ」・`go-up` コマンド・
-  ツリーの `Backspace` は変わりません。
+- **`wrap_cursor`**: Pressing `↑` on the first item moves to the last, and pressing `↓` on the last
+  moves to the first. **Only an unmodified `↑` / `↓` wraps**; `Shift` (so that a range selection does
+  not jump to the opposite end), `PageUp` / `PageDown` and `Ctrl+Home` / `Ctrl+End` stop at the edge
+  as before. In the grid (icon view), "the first item / the last item" are the edges; pressing `↑`
+  from the middle of the first row first moves to the first item, as before, and pressing it once
+  more wraps to the last. **In a grouped grid the headings are also stopping points**, so it wraps
+  where there is no destination left (`↑` at the first heading, `↓` at the last stopping point). The
+  landing point is always an item and never a heading (the same as the landing point of `Ctrl+Home` /
+  `Ctrl+End`). The implementation is `input::wrap_target` (details and grid), the no-destination case
+  of `grid_group_nav`, and `group_focus::wrap_keep` (`↑` / `↓` on a heading).
+- **`side_arrow_go_up`**: **`←` in the left pane and `→` in the right pane** (= the arrow pointing
+  outward) become "Up". The arrow pointing inward does nothing. **It does nothing at a place with no
+  parent** — "Up" falls to "re-read that place" there, so it is stopped before that so that holding
+  down the arrow does not re-enumerate the root of an SMB share or a cloud as many times as there are
+  keystrokes (even with `root_backspace_drives` on it does not go to `drives://`; that is a rule for
+  `Backspace` only). In single-pane view the only pane is the left one (index 0), so `←` works.
+  It works **only in the details view when not grouped** — in the grid `←` / `→` are horizontal
+  movement, and in grouped display they are used for collapse / expand ([keyboard and assistive
+  technology in listview.md](../ui/listview.md)). With a modifier key (`Shift` / `Ctrl`) it is out of
+  scope, and it also does nothing during incremental search. What is called is the same
+  `navigate_go_up` as `Backspace`, so the two steps of `filter` also take effect. When `Left` /
+  `Right` is assigned in `[keybindings]`, **the user's assignment takes priority** (an exact-match
+  assignment is intercepted before it reaches the list). The view only sends the fact of the press
+  with `ILVN_LEFT_ARROW` / `ILVN_RIGHT_ARROW`, and the judgment of the pane's left/right and of the
+  setting is done by `listview_notify_handler` (`side_arrow_goes_up`). Key bindings cannot express a
+  conditional split such as "a different key goes to the parent in the left and right panes", so it
+  is held as a setting.
+- **`root_backspace_drives`**: Pressing `Backspace` in the list at a place with no parent moves to
+  `drives://`. "A place with no parent" is exactly a place for which "Up" has no destination
+  (`VirtualPathOps::parent` is `None`), and it hits the root of a UNC share (`\\server\share`), the
+  roots of clouds and SFTP / FTP / WebDAV / S3, and sections such as `cloud://`. **A drive root
+  (`C:\`) has always gone up to `drives://` regardless of the setting**, so that does not change.
+  `drives://` itself and synthetic views such as search results and tags are out of scope
+  (`navigation_controller::backspace_opens_drive_list`). The first step of the quick filter (1.13) is
+  judged first. It takes effect only on `Backspace` in the list; the "Up" of the toolbar, the `go-up`
+  command and `Backspace` in the tree do not change.
 
-実装: `src/presentation/itemviews/item_list_view/input.rs`（`dblclick_action`＝行の上と余白の
-振り分け、修飾キーと実効表からコマンド実行を分ける）・
-`src/presentation/keyboard/binding.rs`（`double_click_command`＝実効表の解決）・
-`src/presentation/windows/listview_notify_handler.rs`（`handle_blank_dblclick`＝設定の
-判定と「上へ」の呼び出し）。
+Implementation: `src/presentation/itemviews/item_list_view/input.rs` (`dblclick_action` = the split
+between on a row and the blank area, and separating command execution by modifier keys and the
+effective table),
+`src/presentation/keyboard/binding.rs` (`double_click_command` = resolving the effective table), and
+`src/presentation/windows/listview_notify_handler.rs` (`handle_blank_dblclick` = the judgment of the
+setting and the call of "Up").
 
-`remember_drive_dirs`（#1350）はドライブごとの最終訪問ディレクトリの記憶を使うかで、
-記憶そのもの（`[history] drive_last_dirs`）とは分けてあります。ドライブ文字で始まるパス
-（割り当てたネットワークドライブ・`subst` を含む。UNC は対象外）への列挙が成功するたびに、
-ドライブ文字ごとの最終ディレクトリを更新します。隠れたタブへ届いた完了も記録し、設定がオフでも
-記録は続けます。**同一パスの再列挙（`Replace`）では記録しません**——更新・監視由来の再列挙に
-加え、タブの切り替えもこれに当たるので、**切り替えて眺めただけのタブは「最後に訪れた」に
-数えません**（記録は移動で辿り着いた場所だけ）。
+`remember_drive_dirs` (#1350) is whether to use the memory of the last visited directory per drive,
+and it is kept separate from the memory itself (`[history] drive_last_dirs`). Each time an enumeration
+of a path that starts with a drive letter (including assigned network drives and `subst`; UNC is out
+of scope) succeeds, the last directory for that drive letter is updated. A completion that reached a
+hidden tab is also recorded, and the recording continues even when the setting is off. **A
+re-enumeration of the same path (`Replace`) is not recorded** — in addition to the re-enumeration
+caused by refresh and watching, switching tabs also falls under this, so **a tab that was only
+switched to and looked at is not counted as "last visited"** (the record is only the places reached
+by navigation).
 
-- **`remember_drive_dirs` の既定はオン。**
-- **使う入口**はドライブバーでのドライブ選択・`Ctrl+←`/`Ctrl+→` によるドライブの巡回・
-  ホームのドライブカードとピン留め（`pinned://`）のドライブのルート・ドライブ一覧
-  （`drives://`）の行の活性化です。いずれも `NavigationController::navigate_to_drive` に
-  集まります。**今いるドライブと同じドライブを選んだときはルートへ**移動します（#972 の従来動作）。
-  「今いるドライブ」はドライブバーのハイライトと同じく表示パス（`address_bar_path`）から
-  導くので、書庫の中（`D:\x.zip\inner`）も D: に数えます（記憶キーは書庫の中を対象外にしている
-  ので、同一ドライブの判定には使いません）。
-- **使わない入口**（常にルートへ入る）は `\`（ルートへ移動）・ツリーのドライブノード
-  （矢印キーでドライブ節を上下するたびに記憶先へ移り、ツリーのカーソルが記憶先へ引き剥がされる
-  ため）・パンくず・アドレス入力・ドラッグ中のスプリング遷移（#902。ドロップ先を探す操作で、行が
-  指す場所と別のフォルダーが開くと取り違える）です。
-- 記憶先の列挙が **`PathNotFound`（確かに無い）で失敗したら**記憶を消してルートへ退避し、
-  エラーは出しません。切断・通信断など「確かに無い」と言えない失敗では退避せず記憶も残し、
-  通常のエラー通知に任せます（到達できないネットワークドライブで、ルートの列挙でもう一度
-  タイムアウトを待たせないため）。`PermissionDenied` は退避せず通常のエラー通知にしたうえで
-  **記憶だけ消します**——恒久的に入れなくなった記憶先を残すと、別ドライブから入るたびに同じ
-  失敗を繰り返し、抜け出す手段が無いため。失敗が隠れたタブへ届いた場合と、列挙中にタブが
-  ロック（#1395）された場合は、記憶を消すだけで退避しません（退避はアクティブタブにしか効かず、
-  ロックされたタブは記憶先へまだコミットしておらず元の場所に居るので、ロックを越えて動かす
-  理由が無い）。
-- 記録から除くのは同一パスの再列挙（`Replace`）に加え、背景タブを**初めて**表示したときの遅延
-  初回（`Tab::deferred_settle` の `Settle`。タブの復元・タブセット #1396・背景で開いたタブ）です。
-  どちらもタブを切り替えて眺めただけなので、記憶を上書きしません。
-- 退避の印（`Tab::pending_drive_fallback`）はジョブ ID で照合し、`navigate_to_drive` がその
-  呼び出しで立てたジョブにだけ付けます。印には入場で使った記録の値も載せ、失敗時の消去は
-  **記録がまだその値のときだけ**行います（`HistoryManager::forget_drive_dir_if`。比較と消去は
-  同じロック内）。列挙の最中に別のタブが同じドライブの別の場所へ移って記録を更新していれば、
-  それは新しい有効な記録なので残します。
-- 設定ダイアログの「移動 › カーソル」に ON/OFF のチェックボックスがあります（`panel_navigation.rs`）。
+- **The default of `remember_drive_dirs` is on.**
+- **The entry points that use it** are choosing a drive in the drive bar, cycling through the drives
+  with `Ctrl+←`/`Ctrl+→`, the drive card on Home and the drive roots in Pinned (`pinned://`), and the
+  activation of a row in the drive list (`drives://`). All of them converge on
+  `NavigationController::navigate_to_drive`. **When the same drive as the current one is chosen, it
+  moves to the root** (the behavior of #972 as before). "The current drive" is derived from the
+  display path (`address_bar_path`), the same as the highlight of the drive bar, so inside an archive
+  (`D:\x.zip\inner`) also counts as D: (the memory key excludes the inside of an archive, so it is not
+  used for the same-drive judgment).
+- **The entry points that do not use it** (always entering at the root) are `\` (move to root), the
+  drive nodes of the tree (every time you move up and down through the drive nodes with the arrow
+  keys it would jump to the remembered place, and the tree cursor would be pulled away to the
+  remembered place), breadcrumbs, address input, and the spring transition during a drag (#902; it is
+  an operation to look for a drop target, and opening a folder different from the place the row
+  points to would be a mix-up).
+- If the enumeration of the remembered place **fails with `PathNotFound` (it is certainly not
+  there)**, the memory is erased and it falls back to the root, and no error is shown. For failures
+  such as disconnection or a communication break where one cannot say "it is certainly not there", it
+  does not fall back and the memory is kept, leaving it to the normal error notification (so that an
+  unreachable network drive does not make the user wait for a timeout again with the enumeration of
+  the root). `PermissionDenied` does not fall back and is given the normal error notification, and
+  **only the memory is erased** — leaving a remembered place that can no longer be entered
+  permanently would repeat the same failure every time one enters from another drive, with no way out.
+  When the failure reaches a hidden tab, and when the tab is locked (#1395) during the enumeration,
+  the memory is only erased and there is no fallback (the fallback works only on the active tab, and a
+  locked tab has not yet committed to the remembered place and is still in its original location, so
+  there is no reason to move it past the lock).
+- What is excluded from the record, in addition to the re-enumeration of the same path (`Replace`), is
+  the deferred first time (the `Settle` of `Tab::deferred_settle`; tab restoration, tab sets #1396,
+  and tabs opened in the background) when a background tab is shown **for the first time**. In both
+  cases the tab was only switched to and looked at, so the memory is not overwritten.
+- The fallback mark (`Tab::pending_drive_fallback`) is matched by job ID and attached only to the job
+  that `navigate_to_drive` raised in that call. The mark also carries the value of the record used for
+  the entry, and the erasure on failure is performed **only when the record still has that value**
+  (`HistoryManager::forget_drive_dir_if`; the comparison and the erasure are inside the same lock). If
+  another tab has moved to a different place on the same drive during the enumeration and updated the
+  record, that is a new valid record, so it is kept.
+- There is an ON/OFF check box in "Navigation > Cursor" of the settings dialog (`panel_navigation.rs`).
 
-`remember_cursor_positions`（#1405）はフォルダーごとのカーソル位置の記憶を使うかで、これも記憶
-そのもの（`[history] cursor_positions`）とは分けてあり、設定がオフでも記録は続けます。
+`remember_cursor_positions` (#1405) is whether to use the memory of the cursor position per folder; it
+too is kept separate from the memory itself (`[history] cursor_positions`), and the recording continues
+even when the setting is off.
 
-- **記録する時点**: そのフォルダーを離れるとき（`request_navigation` で種別が `Replace` 以外、
-  ジョブ投入の前に離れる前の表示から採る）・タブ / ペインを閉じるとき（デュアルペイン解除を含む）・
-  `save_config` のとき（全タブ）。**ストリーミング表示の途中（`Tab::streaming_listing`）は記録
-  しません**——途中の一覧は `set_model` でカーソルが先頭へ潰れており、`..` で記憶を上書きするため。
-  一度も列挙していないタブ（未表示の背景タブ）も記録しません。**タブの切り替えだけでは記録
-  しません**——切り替えた先で同じフォルダーを開いても、当たるのは元のタブの今の位置ではなく
-  最後に記録した位置です。
-- **戻す時点**: 列挙完了（`handle_list_dir_complete`）で種別が `Replace` 以外、`target_name` も
-  越境の着地（#1408）も無いとき。**空の `target_name`（`Some("")`＝「先頭を選ぶ」）は名指しなしとして
-  記憶を引きます**——一覧でフォルダーを開く（Enter / ダブルクリック）・`\`・クラウドの項目を開く経路が
-  これを渡すので、数えると最もよく使う入り方で記憶が効かない。名前を名指しした `target_name`
-  （「上へ」の元フォルダー名など）は記憶より優先です。`Settle`（新規タブ・起動時に復元した背景タブの初回表示）も含み、
-  隠れたタブへ届いた完了にも当てます。起動時の同期列挙（`apply_initial_listing`）でも引きます。
-  戻し方は再列挙の復帰（#1049 / #1407）と同じ `SelectionStrategy::Restore`（名前 → 位置へ
-  クランプ）で、スクロール位置も戻します（px のまま持ち越すので、DPI の違う画面で開き直すと見える範囲は
-  おおよそ。カーソル行は `ensure_visible` で必ず画面内に入る）。`pending_selection` がある列挙ではそちらが優先です。
-  **`Replace` でも記憶を当てる例外が 2 つあります**: ロック中タブ（#1395）から逃がした戻る / 進む /
-  ジャンプと、表示状態の無いタブの複製（`navigate_seeded`。seed の選択が空なら記憶で埋める）、および
-  起動時の初回列挙に失敗したペインの開き直し（`retry_failed_initial_listings`。空のヒントを記憶で
-  置き換える）。
-- **対象外**: 合成ビュー（`search://` / `tag://`、名前が重複しうる）と `home://`。
-- **次回起動へ書き出すキー**は、起動時にタブとして復元される場所（ローカルの `Physical`・UNC 以外）
-  のタブだけです（`compute_cursor_memory_keys`）。書庫の中のタブは保存時に親フォルダーへ置き換わる
-  （`Pane::tab_path_string`）が、そのフォルダーの記憶も**持ち越しません**——再起動後は先頭から始まります。
+- **When it is recorded**: when leaving that folder (in `request_navigation`, when the kind is other
+  than `Replace`; taken from the display before leaving, before the job is submitted), when closing a
+  tab / pane (including leaving dual pane), and at `save_config` (all tabs). **It is not recorded
+  during streaming display (`Tab::streaming_listing`)** — the list in progress has had its cursor
+  collapsed to the top by `set_model`, and it would overwrite the memory with `..`. A tab that has
+  never been enumerated (a background tab that has not been shown) is not recorded either. **Merely
+  switching tabs does not record** — even if the same folder is opened at the destination of the
+  switch, what hits is the last recorded position, not the current position of the original tab.
+- **When it is restored**: at enumeration completion (`handle_list_dir_complete`) when the kind is other
+  than `Replace` and there is neither a `target_name` nor a cross-boundary landing (#1408). **An empty
+  `target_name` (`Some("")` = "select the first") looks up the memory as having no name specified** —
+  the routes that open a folder in the list (Enter / double-click), `\`, and opening a cloud item pass
+  this, so if it were counted, the memory would not work on the most frequently used way of entering.
+  A `target_name` that names a name (such as the name of the original folder of "Up") takes priority
+  over the memory. It includes `Settle` (the first display of a new tab or of a background tab
+  restored at startup), and is also applied to a completion that reached a hidden tab. It is also
+  looked up in the synchronous enumeration at startup (`apply_initial_listing`). The way it is
+  restored is the same `SelectionStrategy::Restore` (name -> clamp to position) as the recovery of a
+  re-enumeration (#1049 / #1407), and the scroll position is also restored (it is carried over in px,
+  so when reopened on a screen with a different DPI the visible range is approximate; the cursor row
+  always comes into view with `ensure_visible`). In an enumeration that has a `pending_selection`,
+  that takes priority. **There are three exceptions in which the memory is applied even to
+  `Replace`**: back / forward / jump that escaped from a locked tab (#1395); duplicating a tab that
+  has no display state (`navigate_seeded`; if the seed's selection is empty it is filled with the
+  memory); and reopening a pane whose first enumeration at startup failed
+  (`retry_failed_initial_listings`; an empty hint is replaced with the memory).
+- **Out of scope**: synthetic views (`search://` / `tag://`, whose names can be duplicated) and
+  `home://`.
+- **The keys written out for the next launch** are only those of the tabs at places restored as tabs
+  at startup (local `Physical`, other than UNC) (`compute_cursor_memory_keys`). A tab inside an
+  archive is replaced with the parent folder at save time (`Pane::tab_path_string`), but the memory
+  of that folder is also **not carried over** — after a restart it starts from the top.
 
-実装: `src/presentation/windows/window_state/navigation_controller.rs`（`cursor_memory_key` /
-`remember_tab_cursor` / `remembered_selection`）・`directory_listing_controller.rs`
-（`apply_items_to_pane_with_memory`）・`src/application/history_manager.rs`（LRU）。
+Implementation: `src/presentation/windows/window_state/navigation_controller.rs`
+(`cursor_memory_key` / `remember_tab_cursor` / `remembered_selection`), `directory_listing_controller.rs`
+(`apply_items_to_pane_with_memory`), and `src/application/history_manager.rs` (the LRU).
 
-### 1.18 コピー / 移動の振る舞い（file_operations）
+### 1.18 Copy / move behavior (file_operations)
 
-コピー / 移動でアクセス権（NTFS の DACL）をどう扱うか（#1583）・フォルダーの更新日時を
-保持するか（#1486）・同名衝突で確認を出さずに流すか（無人モード #1448）・更新日時の比較で
-どこまでを「同時刻」とみなすか（#1485）。セクションごと無い設定ファイルは**ほとんどが既定＝
-現行挙動**です（唯一の例外は `timestamp_tolerance_secs`。理由はその節に書いてあります）。
+How copy / move handles access rights (the NTFS DACL) (#1583), whether to preserve the modification
+time of folders (#1486), whether to let same-name conflicts through without asking for confirmation
+(unattended mode, #1448), and how far apart modification times may be and still count as "the same
+time" (#1485). For a settings file with no such section, **almost everything is the default = the
+current behavior** (the only exception is `timestamp_tolerance_secs`; the reason is written in its
+section).
 
-| フィールド | 型 | 意味 |
+| Field | Type | Meaning |
 | --- | --- | --- |
-| `copy_acl` | `Option<String>` | コピー / 複製先のアクセス権。`"inherit"`（既定）＝宛先フォルダーからの継承だけ / `"preserve"`＝コピー元の明示 ACE と継承の遮断を持ち込む |
-| `move_acl` | `Option<String>` | 移動先のアクセス権。`"keep"`（既定）＝運ばれてきた明示 ACE と遮断をそのまま / `"reinherit"`＝遮断を解除し明示 ACE を落として移動先の継承へ揃える |
-| `preserve_dir_timestamps` | `Option<bool>` | 運んだフォルダーの**更新日時**を出所と同じ日時へ戻すか。`None`/未設定と `false` は無効（既定・現行挙動＝中身を書き込んだ時刻になる） |
-| `unattended` | `Option<String>` | 同名衝突の既定動作（無人モード）。`"off"`（既定・現行挙動＝毎回確認する）/ `"overwrite"` / `"skip"` / `"keep-both"` / `"newer"`（新しい方を残す） |
-| `timestamp_tolerance_secs` | `Option<u32>` | 更新日時の比較で「同時刻」とみなす許容差（秒）。`None`/未設定は **2 秒**、`0` は厳密比較。読み出し時に 0〜86400（1 日）へクランプする |
-| `flatten_separator` | `Option<String>` | [階層を畳んでコピー / 移動](commands.md#階層を畳んでコピー--階層を畳んで移動)で所在を名前へ連結するときの区切り文字。`None`/未設定は `"_"`。**ファイル名に使える 1 文字**でなければならず、空・2 文字以上・`\ / : * ? " < > \|`・制御文字はすべて既定へ落ちる |
-| `parallel_transfers` | `Option<bool>` | 無関係な宛先どうしの操作（コピー / 移動 / 複製 / 圧縮 / 展開）を同時に実行するか。`None`/未設定と `false` は無効（既定・現行挙動＝1 件ずつ） |
-| `verify_after_copy` | `Option<bool>` | コピーの後で出所と宛先を読み直して SHA-256 で照合するか（の既定）。`None`/未設定と `false` は無効（既定・現行挙動＝照合しない） |
-| `verify_after_move` | `Option<bool>` | FS をまたぐ移動・別ボリュームの移動で、出所を消す前に出所と宛先を読み直して SHA-256 で照合するか（の既定、#2621）。`None`/未設定と `false` は無効（既定・現行挙動＝照合しない） |
-| `virtual_trash_days` | `Option<u32>` | 仮想ごみ箱（#1434）に退避した削除を残す日数。`None`/未設定は **7**、上限 3650 にクランプ。**`0` で仮想ごみ箱を無効**にし、ごみ箱の無い保存先の削除は従来どおり恒久削除になる |
-| `virtual_trash_max_mb` | `Option<u64>` | 1 回の削除で仮想ごみ箱へ退避できる合計サイズの上限（MiB）。`None`/未設定は **1024**、1〜1048576 にクランプ。超えると何も消さずに `Shift+Delete` を案内する |
-| `attention_flash_taskbar` | `Option<bool>` | ジョブ完了・入力待ちのとき、窓が前面に無ければタスクバーのボタンを点滅するか（#2669）。`None`/未設定と `false` は無効（既定・現行挙動）。詳細は[下の節](#attention_flash_taskbar2669) |
-| `attention_restore_minimized` | `Option<bool>` | 同じ契機で、窓が最小化されていたら元のサイズへ戻すか（#2669）。`None`/未設定と `false` は無効（既定・現行挙動）。詳細は[下の節](#attention_restore_minimized2669) |
-| `paste_name_format` | `Option<String>` | スマートペースト（#1367。クリップボードにファイルが無くテキスト / 画像だけのとき、貼り付けでファイルを作る）で付ける名前の strftime 書式。拡張子は含めない。`None`/未設定は `"clip_%Y%m%d_%H%M%S"`。不正な書式、およびファイル名に使えない結果（`:` を含む・空）は警告ログを残して既定へ落ちる。同名があれば `名前 (2).txt` から連番を送る |
-| `clipboard_history_size` | `Option<u32>` | クリップボード履歴（#1433）に残す世代数。`None`/未設定は 15、`0` は記録しない。上限 100 にクランプする（解釈は `AppConfig::clipboard_history_size` が 1 か所）。記録するのは NextFiler 自身の「クリップボードへコピー/切り取り」だけで、セッション中のみ保持する（永続化しない） |
+| `copy_acl` | `Option<String>` | The access rights of the copy / duplicate destination. `"inherit"` (default) = only inheritance from the destination folder / `"preserve"` = bring over the explicit ACEs of the source and the blocking of inheritance |
+| `move_acl` | `Option<String>` | The access rights of the move destination. `"keep"` (default) = the carried explicit ACEs and the blocking as they are / `"reinherit"` = clear the blocking, drop the explicit ACEs, and align with the inheritance of the move destination |
+| `preserve_dir_timestamps` | `Option<bool>` | Whether to restore the **modification time** of the folders that were carried to the same time as the source. `None` / unset and `false` are disabled (default, current behavior = the time the contents were written) |
+| `unattended` | `Option<String>` | The default behavior for a same-name conflict (unattended mode). `"off"` (default, current behavior = ask every time) / `"overwrite"` / `"skip"` / `"keep-both"` / `"newer"` (keep the newer one) |
+| `timestamp_tolerance_secs` | `Option<u32>` | The tolerance (seconds) within which modification times are regarded as "the same time" in a comparison. `None` / unset is **2 seconds**, and `0` is a strict comparison. Clamped to 0 to 86400 (1 day) when read |
+| `flatten_separator` | `Option<String>` | The separator character used when [Copy / Move with Folders Flattened](commands.md) concatenates the location into the name (the "Copy flattened / Move flattened" section of commands.md). `None` / unset is `"_"`. It must be **one character usable in a file name**, and an empty string, two or more characters, `\ / : * ? " < > \|`, and control characters all fall to the default |
+| `parallel_transfers` | `Option<bool>` | Whether to run operations between unrelated destinations (copy / move / duplicate / compress / extract) at the same time. `None` / unset and `false` are disabled (default, current behavior = one at a time) |
+| `verify_after_copy` | `Option<bool>` | (The default of) whether to re-read the source and the destination after a copy and compare them with SHA-256. `None` / unset and `false` are disabled (default, current behavior = no verification) |
+| `verify_after_move` | `Option<bool>` | (The default of) whether, for a move across file systems or across volumes, to re-read the source and the destination before deleting the source and compare them with SHA-256 (#2621). `None` / unset and `false` are disabled (default, current behavior = no verification) |
+| `virtual_trash_days` | `Option<u32>` | The number of days to keep deletions set aside in the Virtual Trash (#1434). `None` / unset is **7**, clamped to an upper limit of 3650. **`0` disables the Virtual Trash**, and deletion on a storage location without a Recycle Bin becomes permanent deletion as before |
+| `virtual_trash_max_mb` | `Option<u64>` | The upper limit (MiB) of the total size that one deletion can set aside into the Virtual Trash. `None` / unset is **1024**, clamped to 1 to 1048576. If it is exceeded, nothing is deleted and `Shift+Delete` is suggested |
+| `attention_flash_taskbar` | `Option<bool>` | Whether to flash the taskbar button, when a job completes or input is awaited and the window is not in the foreground (#2669). `None` / unset and `false` are disabled (default, current behavior). For details see [the section below](#attention_flash_taskbar2669) |
+| `attention_restore_minimized` | `Option<bool>` | Whether, on the same trigger, to restore the window to its original size if it was minimized (#2669). `None` / unset and `false` are disabled (default, current behavior). For details see [the section below](#attention_restore_minimized2669) |
+| `paste_name_format` | `Option<String>` | The strftime format of the name given by smart paste (#1367; when the clipboard has no files but only text / an image, pasting creates a file). It does not include the extension. `None` / unset is `"clip_%Y%m%d_%H%M%S"`. An invalid format, and a result that cannot be used as a file name (contains `:`, or is empty), leave a warning log and fall to the default. If the name already exists, the sequence number is advanced from `name (2).txt` |
+| `clipboard_history_size` | `Option<u32>` | The number of generations kept in the clipboard history (#1433). `None` / unset is 15, and `0` records nothing. Clamped to an upper limit of 100 (the interpretation is in one place, `AppConfig::clipboard_history_size`). What is recorded is only NextFiler's own "Copy to Clipboard / Cut", and it is kept only during the session (not persisted) |
 
 ```toml
 [file_operations]
@@ -1539,339 +1758,417 @@ paste_name_format = "clip_%Y%m%d_%H%M%S"
 clipboard_history_size = 15
 ```
 
-- **どちらも既定は現行挙動。** #1476 の実測が示したとおり事故は両方向にあり——コピーは継承の
-  遮断が外れて私的フォルダーが公開され、移動は明示 ACE と遮断が運ばれて共有側の権限が付いて
-  こない——**どちらの選択にも事故の方向がある**（継承し直せば元の明示 ACE は落ち、持ち込めば
-  緩すぎる ACE が制限の厳しい場所へ付いてくる）。利用者が選んだときだけ書き換えます。
-- **未知の綴りは既定へ倒します。** 設定ファイルは手で書けるので、打ち間違いが「知らないうちに
-  権限を書き換える」側へ倒れてはいけません（`theme.backdrop` #1421 と同じ規約）。大文字小文字も
-  区別するので、`"Preserve"` は既定になります。
-- 効く範囲は[コピー](commands.md#コピー) / [移動](commands.md#移動)に書いたとおりで、**転送した
-  トップレベル項目・上書きしなかった項目・出所と宛先が同一のローカルボリューム**に限ります。
-  クラウド / 接続型はもちろん、**SMB 共有は NTFS を backing に持っていても対象外**です
-  （判定はボリューム GUID の一致で、ネットワーク上のパスは GUID を持たない）。別ボリューム間も
-  対象外で、そこは #1589 が未検証のまま残している範囲です。
-- `move_acl = "reinherit"` で調整した移動は、**[取り消し](commands.md#取り消し)で権限も戻ります**。
-  戻す値は転送時に記録したもので、設定を後から変えてもその移動は記録どおりに戻ります。
-- 設定は**転送を投入するたびに読みます**（`ConfigStore::load`）。設定ダイアログで変えた直後の
-  1 回目から効きます（`navigation` と同じ規約）。設定ダイアログの「ファイル操作 ›
-  アクセス権」に 2 つのコンボボックスがあります。
+- **Both default to the current behavior.** As the measurement of #1476 showed, accidents occur in
+  both directions — on copy, the blocking of inheritance comes off and a private folder is exposed;
+  on move, the explicit ACEs and the blocking are carried and the permissions of the sharing side do
+  not come along — **either choice has a direction of accident** (if it is re-inherited, the original
+  explicit ACEs are dropped; if it is brought over, an ACE that is too loose follows into a place with
+  strict restrictions). It is rewritten only when the user chooses.
+- **An unknown spelling falls to the default.** The settings file can be written by hand, so a typo
+  must not fall to the side of "rewriting the permissions without anyone knowing" (the same
+  convention as `theme.backdrop` #1421). Case is also distinguished, so `"Preserve"` becomes the
+  default.
+- The range in which it takes effect is as written in [Copy](commands.md) / [Move](commands.md) (the
+  "Copy" and "Move" sections of commands.md), and is limited to **the top-level items transferred,
+  items that were not overwritten, and a source and a destination on the same local volume**. Of
+  course clouds / connection file systems are out, and **an SMB share is out of scope even if it has
+  NTFS as its backing** (the judgment is by a match of the volume GUID, and a path on the network has
+  no GUID). Between different volumes is also out of scope, which is the range that #1589 leaves
+  unverified.
+- A move adjusted with `move_acl = "reinherit"` also **gets its permissions back with
+  [Undo](commands.md)** (the "Undo" section of commands.md). The values to restore are those recorded
+  at the time of transfer, and even if the setting is changed later, that move is restored as
+  recorded.
+- The setting is **read every time a transfer is submitted** (`ConfigStore::load`). It takes effect
+  from the first time right after changing it in the settings dialog (the same convention as
+  `navigation`). There are two combo boxes in "File operations > Permissions" of the settings dialog.
 
-#### `preserve_dir_timestamps`（#1486）
+#### `preserve_dir_timestamps` (#1486)
 
-- **戻すのは更新日時だけ。** 作成日時・アクセス日時には触れません。ファイルが現に保持している
-  のが更新日時だけで（実測: ローカル → ローカルのコピーではファイルの作成日時も転送時刻になり、
-  ボリューム跨ぎの移動では OS が作成日時を保持する）、フォルダーをファイルと同じ扱いへ揃える
-  のがこの設定の意味だからです。
-- **書き戻すのは配下を全部書き終えた後。** フォルダーの更新日時は子を書き込んだ時点で進むので、
-  作った直後に設定しても消えます。シェル任せの転送でも同じで、`IFileOperationProgressSink` の
-  `PostCopyItem` は親 → 子 → 孫の順に届きます（親の Post は子を書く前に発火する）。
-- **既定はオフ。** 既にあるフォルダーへ混ぜて運ぶと、**宛先フォルダー自身の更新日時も出所の値で
-  上書き**されます。ACL と同じく、利用者が選んだときだけ書き換えます。
-- **同じボリュームの移動はもともと保たれます**（OS が日時ごと付け替える。実測済み）。この設定が
-  効くのはコピーと、ボリューム / FS を跨ぐ移動です。
-- **クラウド / 接続先はベストエフォート。** 宛先 FS の
-  `WritableFileSystem::timestamp_change_support()` が `None` 以外を返す場合だけ書き戻します
-  （宣言は[§4.3 の表](../ui/dialogs/properties.md#43-filesystem-側の対応能力照会)）。
-  書き戻しに失敗しても**転送そのものは失敗させません**
-  （バイトはもう運び終わっており、日時が揃わないことを「コピーに失敗しました」と呼ぶのは事実に
-  反する）。失敗は warn ログに残ります。
-- **reparse point（ジャンクション / シンボリックリンク）の配下は対象外。** 出所の走査が
-  #1516 と同じ規則でリンクへ降りないため、シェルがリンク先の実体を複製して作った宛先フォルダーは
-  転送時刻のままになります。
-- **[複製](commands.md#複製)と[フォルダー同期](commands.md#フォルダーの同期)には効きません。**
-  複製は `duplicate_item` という別経路で、同期は自前の確認フローを持つ別の操作です。
-- **この設定はフォルダーだけのものです。ファイルの更新日時に設定はありません**
-  （#1827。ローカルのネイティブ転送は元から OS が保持し、クロス FS のストリーミング経路も
-  運び終えたファイルごとに書き戻す）。この設定をオフにしたままクラウドや書庫からローカルへ
-  コピーしても、ファイルの日付は失われません。フォルダー同期でも同じです。ただしフォルダーと
-  同じく、**宛先が日時の変更を受け付ける場合だけ**で、同一クラウド内で完結するサーバーサイド
-  転送は[コピー](commands.md#コピー)のとおり規定していません。
-- 収集の経路は宛先 FS の性質で 3 つに分かれます。いずれも**書き戻すのは配下を書き終えた後**で、
-  適用の規約は共通です。
-    1. クロス FS のストリーミングコピーは `create_dir` の戻り値（ID ベース FS では実 id）を
-       その場で控えるので追加の列挙が要りません。
-    2. シェル任せのネイティブ転送は途中経過を覗けないため、**転送前に**出所ツリーを走査して
-       相対セグメント列を採ります（移動では運び終えた時点で出所が消えているため）。相対
-       セグメント列で子を指せない ID ベース宛先（Box / Google Drive）では走査自体を行いません。
-    3. Google Drive のサーバーサイドコピーは、Drive がフォルダーのコピーを受け付けないため
-       **器を作って配下をコピー**する形で階層を再現します（#1844）。器を作ったのは FS 自身なので
-       実 id を持っており、`(実 id, 出所の更新日時)` を返させて書き戻します（#1854）。追加の
-       往復はありません。**戻すかどうかを決めるのはこの設定**で、FS の側は事実を返すだけです。
+- **Only the modification time is restored.** The creation time and the access time are not touched.
+  What a file actually keeps is only the modification time (measured: in a local-to-local copy the
+  file's creation time also becomes the transfer time, and in a move across volumes the OS preserves
+  the creation time), and the meaning of this setting is to align folders with files.
+- **It is written back after everything underneath has been written.** The modification time of a
+  folder advances when a child is written, so setting it right after creating it would be lost. The
+  same applies to a transfer left to the shell: `PostCopyItem` of `IFileOperationProgressSink` is
+  delivered in the order parent -> child -> grandchild (the parent's Post fires before its children are
+  written).
+- **The default is off.** When carried by mixing into an existing folder, **the modification time of
+  the destination folder itself is also overwritten with the source's value**. As with the ACL, it is
+  rewritten only when the user chooses.
+- **A move within the same volume is preserved from the start** (the OS re-attaches it together with
+  the times; measured). This setting takes effect for a copy and for a move across volumes / file
+  systems.
+- **Clouds / connection destinations are best effort.** It is written back only when
+  `WritableFileSystem::timestamp_change_support()` of the destination FS returns something other than
+  `None` (the declaration is in
+  [the table of section 4.3](../ui/dialogs/properties.md) (section 4.3, "Capability query on the
+  FileSystem side")). Even if the write-back fails, **the transfer itself is not made to fail** (the
+  bytes have already been carried, and calling the failure to align the times "the copy failed"
+  would be contrary to the facts). The failure is left in the warn log.
+- **Under a reparse point (junction / symbolic link) is out of scope.** The scan of the source does
+  not descend into links by the same rule as #1516, so a destination folder created by the shell
+  duplicating the entity at the link target stays at the transfer time.
+- **It does not apply to [Duplicate](commands.md) or [Folder Sync](commands.md)** (the "Duplicate" and
+  "Folder sync" sections of commands.md). Duplicate is a separate route, `duplicate_item`, and sync is
+  a separate operation with its own confirmation flow.
+- **This setting is for folders only. There is no setting for the modification time of files**
+  (#1827. A local native transfer has always had the OS preserve it, and the cross-FS streaming route
+  also writes it back for each file it has finished carrying). Even if this setting is left off,
+  copying from a cloud or an archive to local does not lose the file's dates. The same is true for
+  folder sync. However, as with folders, this holds **only when the destination accepts changing the
+  time**, and a server-side transfer completed within the same cloud is not specified, as stated in
+  [Copy](commands.md) (the "Copy" section of commands.md).
+- The collection routes divide into three by the nature of the destination FS. In every case **the
+  write-back is after everything underneath has been written**, and the convention for applying it is
+  common.
+    1. The cross-FS streaming copy keeps the return value of `create_dir` (the real id in ID-based
+       file systems) on the spot, so no additional enumeration is needed.
+    2. A native transfer left to the shell cannot peek at the intermediate progress, so **before the
+       transfer** the source tree is scanned and a sequence of relative segments is taken (because in a
+       move the source is gone by the time the carrying is finished). For an ID-based destination
+       (Box / Google Drive) where children cannot be pointed at with a sequence of relative segments,
+       the scan itself is not performed.
+    3. The server-side copy of Google Drive reproduces the hierarchy by **creating the container and
+       copying the contents under it**, because Drive does not accept a folder copy (#1844). The one
+       that created the container is the FS itself, so it holds the real id, and it is made to return
+       `(real id, the source's modification time)` for write-back (#1854). There is no additional round
+       trip. **What decides whether to restore is this setting**, and the FS side only returns the
+       facts.
 
-#### `unattended`（無人モード・#1448）
+#### `unattended` (unattended mode, #1448)
 
-同名の項目に当たったときの動作を**先に 1 つ決めておき、確認ダイアログを出さずに流します**。
-選べるのは「上書き」「スキップ」「両方残す」「新しい方を残す」の 4 つで、既定の `"off"` は
-毎回確認する現行挙動です。
+When a same-name item is hit, the behavior is **decided one way beforehand, and the transfer goes
+through without showing a confirmation dialog**. There are four choices, "Overwrite", "Skip", "Keep
+both" and "Keep the newer one", and the default `"off"` is the current behavior of asking every time.
 
-- **効くのはコピーと移動、そして「やり直し」（Redo）まで。** [取り消し](commands.md#取り消し)の
-  戻し転送には効かせません——戻し先に何かあるのは「取り消したい操作が上書きしていた」ときで、
-  そこを設定の方針で黙って処理すると取り消しが 2 度目の破壊になります。[複製](commands.md#複製)・
-  [フォルダー同期](commands.md#フォルダーの同期)・[展開](commands.md#展開)にも効きません
-  （同期は自前の確認フローを持ち、`preserve_dir_timestamps` と同じ理由で別経路）。
-- **未知の綴りは `"off"` へ倒します。** 打ち間違いが「知らないうちに上書きする」側へ倒れては
-  いけないため（`copy_acl` と同じ規約）。
-- **「新しい方を残す」で更新日時が片側でも分からない項目はスキップします。** 尋ねられない以上
-  どちらかに倒すしかなく、既存を壊さない側を選んでいます。同時刻もスキップです。
-- **「両方残す」の付ける名前は経路で違い、ローカル側の綴りは約束できません。** ローカルは
-  シェルの `FOF_RENAMEONCOLLISION` に任せるので綴りは OS とロケールが決めます（実測: 日本語
-  Windows は `dup - コピー.txt`。**同じ環境の OS 確認ダイアログが名乗る `dup (2).txt` とすら
-  一致しませんでした**）。クラウド / 接続型 / FS 跨ぎは `application::unique_name` の規則
-  （`foo~1.txt`。#801）です。**文書にも UI にも具体的な綴りを書かないこと。**
-- **どの方針も、既存フォルダーへはマージして「衝突したファイル」単位で効きます。** 宛先に同名の
-  フォルダーがあるというだけで、フォルダーごとスキップしたり別名にしたりはしません。クロス FS の
-  `cross_fs_copy_items` が `create_dir` でマージしてファイル単位に解決するのと同じ粒度で、
-  ここを揃えないと同じ設定・同じ操作が宛先の種類で別物になります。
-- **ローカル同士の転送は `IFileOperation` にフラグで伝えます。** 上書きは
-  `FOF_NOCONFIRMATION`、両方残すは `FOF_RENAMEONCOLLISION`、新しい方は `FOFX_KEEPNEWERFILE`。
-  ただし**シェル任せでマージが成立するのは上書きと「新しい方」だけ**です（実 FS で確認済み）:
-    - **スキップに対応するフラグは無い**ので、衝突した項目を渡す前に外します。
-    - **`FOF_RENAMEONCOLLISION` はフォルダーをマージしません**。素で渡すと衝突したフォルダーを
-      丸ごと別名で作り、既存のフォルダーには 1 件も足しません（実測。`box` が在ると
-      `box - コピー` ができて `box\fresh.txt` は作られない）。
+- **It applies to copy and move, and up to Redo.** It is not applied to the restoring transfer of
+  [Undo](commands.md) (the "Undo" section of commands.md) — something at the restore destination means
+  "the operation to be undone had overwritten it", and silently handling that by the policy of the
+  setting would make the undo a second destruction. It also does not apply to
+  [Duplicate](commands.md), [Folder Sync](commands.md) and [Extract](commands.md) (the "Duplicate",
+  "Folder sync" and "Extract" sections of commands.md) (sync has its own confirmation flow and is a
+  separate route for the same reason as `preserve_dir_timestamps`).
+- **An unknown spelling falls to `"off"`.** A typo must not fall to the side of "overwriting without
+  anyone knowing" (the same convention as `copy_acl`).
+- **For "Keep the newer one", an item for which the modification time is unknown on even one side is
+  skipped.** Since it cannot be asked, it has to fall to one side, and the side that does not break the
+  existing one is chosen. The same time is also skipped.
+- **The name given by "Keep both" differs by route, and the spelling on the local side cannot be
+  promised.** Local is left to the shell's `FOF_RENAMEONCOLLISION`, so the spelling is decided by the
+  OS and the locale (measured: Japanese Windows gives `dup - コピー.txt`; **it did not even match the
+  `dup (2).txt` that the OS confirmation dialog of the same environment announces**). Clouds /
+  connection file systems / cross-FS use the rule of `application::unique_name` (`foo~1.txt`; #801).
+  **Do not write a concrete spelling in the documents or in the UI.**
+- **Every policy merges into an existing folder and takes effect per "conflicting file".** Just because
+  a folder of the same name exists at the destination, the whole folder is not skipped or given
+  another name. It is the same granularity as `cross_fs_copy_items` of the cross-FS merging with
+  `create_dir` and resolving per file; if this were not aligned, the same setting and the same
+  operation would be different things depending on the kind of destination.
+- **A transfer between local locations conveys it to `IFileOperation` with flags.** Overwrite is
+  `FOF_NOCONFIRMATION`, keep both is `FOF_RENAMEONCOLLISION`, and keep the newer one is
+  `FOFX_KEEPNEWERFILE`. However, **a merge holds with the shell only for overwrite and "keep the
+  newer one"** (confirmed on a real FS):
+    - **There is no flag corresponding to skip**, so the conflicting items are removed before being
+      passed.
+    - **`FOF_RENAMEONCOLLISION` does not merge folders.** Passed as is, it creates the conflicting
+      folder wholesale under another name and adds nothing to the existing folder (measured: if `box`
+      exists, `box - コピー` is made and `box\fresh.txt` is not created).
   
-  そこでこの 2 方針では、衝突したのが**両側ともフォルダーなら中へ降り**、降りきった先の葉だけを
-  （その既存フォルダーを宛先として）シェルへ積みます——スキップは葉を落とし、両方残すは葉を渡して
-  シェルにファイル単位で改名させます。降りるのは両側にフォルダーがあるときだけなので、この経路が
-  宛先のフォルダーを作ることはありません。出所の reparse point には降りません（#1516 と同じ規約）。
-- **スキップだけは `FOF_NOCONFIRMATION` を付けません。** 衝突項目を渡していないので通常は確認が
-  出ず、出るとしたら**判定から実行までに別プロセスが同名を作った本物のレース**だけです。そこで
-  抑止していると、スキップが既存を無確認で上書きします（公開契約と正反対）。レースで確認が出れば
-  無人運転は止まりますが、**止まるほうが壊すよりまし**という判断です。
-- **移動では、開いた出所フォルダーが空になったら消します。** 降りた先の子だけが `MoveItem` に
-  積まれ、フォルダー自身は移動されないため、始末しないと全部運び終えても空の殻が出所に残り
-  「移動したのにコピーされただけ」に見えます。深い順に `remove_dir` を試すだけなので、
-  **スキップした子や運べなかった子が残っているフォルダーは自然に残ります**（`remove_dir_all` は
-  使いません——残っている子ごと消えます）。
-  方針どおり外した項目は「転送できなかった」（`ItemsNotTransferred` #1720）としては報せません
-  ——利用者が選んだとおりに転送しなかったのであって、取りこぼしではないからです。一方、
-  **マージのために降りようとして列挙できなかったフォルダーと、シェルで指せない名前の子は
-  取りこぼしとして報せます**（運ぶつもりだったので）。
-- **クラウドの上書き順序は変わりません。** 「一時名で転送 → 既存を削除 → 改名」の順（#1153）は
-  FS 側にあり、無人モードは `ConflictResolver` が返す答えを変えるだけです。
-- **無人モードのときだけ OS のエラー UI も抑止します**（`FOF_NOERRORUI`。#1904）。付けないと、
-  項目が 1 件失敗しただけでシェルのモーダルが出て**無人運転がそこで止まります**（実測: 宛先を
-  排他で開いたままコピーすると「使用中のフォルダー」が出ました）。失敗を黙らせるのではなく、
-  **顛末を捕まえて完了時の一覧で見せる**ほうへ寄せています。既定（`"off"`）では従来どおり OS の
-  エラー UI が出ます——利用者が張り付いている前提の経路で、その場で再試行を選べるほうが速いためです。
-- **運ばれなかった項目は完了時に一覧で見せます**（#1904）。無人モードは「確認で止まらない」代わりに、
-  **何が運ばれなかったかを後から確認する手段**と対で初めて実用になります。詳細は
-  [commands.md の「コピー」](commands.md#コピー)を参照してください。
-- 設定は `copy_acl` と同じく**転送を投入するたびに読みます**。設定ダイアログの
-  「確認 › 無人モード」にコンボボックスがあります。
-- **転送 1 回だけの上書き**（#2017）。コピー / 移動の宛先入力ダイアログ（1 ペイン時、または
-  `[confirmations] ask_transfer_destination` が有効なとき）の「衝突時」コンボは、この設定を
-  初期値にして、**その転送だけ**別の方針（「確認する」を含む）を選べます。設定へは書き戻し
-  ません——次の転送も、やり直し（Redo）も、この設定の値から始まります。取り消し（Undo）の
-  戻し転送が常に確認するのは変わりません。効くのはそのダイアログを通る転送だけで、D&D・
-  貼り付け・登録フォルダーへの転送は設定のままです。実装は
-  `FileOperationController::open_transfer_destination`（開く前に解いた `TransferPolicy` の
-  `unattended` を確定値で上書きし `submit_transfer_with_policy` へ）。
+  So for these two policies, when the conflict is **a folder on both sides, it descends into it**, and
+  only the leaves it has reached are loaded to the shell (with that existing folder as the
+  destination) — skip drops the leaves, and keep both passes the leaves and has the shell rename them
+  per file. It descends only when there is a folder on both sides, so this route never creates a
+  destination folder. It does not descend into a reparse point of the source (the same
+  convention as #1516).
+- **Only skip does not add `FOF_NOCONFIRMATION`.** Since the conflicting items are not passed, no
+  confirmation normally appears, and if one does appear, it is only **a real race in which another
+  process created the same name between the judgment and the execution**. If it were suppressed
+  there, skip would overwrite the existing one without confirmation (the opposite of the public
+  contract). If a confirmation appears in a race, the unattended run stops, but the judgment is that
+  **stopping is better than breaking**.
+- **In a move, a source folder that was opened is removed when it becomes empty.** Only the children
+  below are loaded into `MoveItem`, and the folder itself is not moved, so without cleanup, even after
+  everything has been carried an empty shell would remain at the source and it would look like "I
+  moved it but it was only copied". It merely tries `remove_dir` from the deepest, so **a folder in
+  which a skipped child or a child that could not be carried remains naturally stays** (it does not
+  use `remove_dir_all` — that would delete the remaining children too).
+  Items removed according to the policy are not reported as "could not be transferred"
+  (`ItemsNotTransferred` #1720) — they were not transferred as the user chose, so they are not an
+  omission. On the other hand, **a folder that could not be enumerated when trying to descend for a
+  merge, and a child whose name cannot be pointed at in the shell, are reported as omissions** (since
+  they were meant to be carried).
+- **The overwrite order for clouds does not change.** The order "transfer under a temporary name ->
+  delete the existing -> rename" (#1153) is on the FS side, and unattended mode only changes the
+  answer that `ConflictResolver` returns.
+- **Only in unattended mode is the OS's error UI also suppressed** (`FOF_NOERRORUI`; #1904). Without
+  it, a failure of even one item would bring up a shell modal and **the unattended run would stop
+  there** (measured: copying with the destination held open exclusively brought up "Folder In Use").
+  Rather than silencing the failure, it is oriented toward **capturing the outcome and showing it in
+  the list at completion**. By default (`"off"`) the OS's error UI appears as before — it is a route
+  that assumes the user is watching, and being able to choose retry on the spot is faster.
+- **Items that were not carried are shown in a list at completion** (#1904). Unattended mode, in
+  exchange for "not stopping at confirmation", becomes practical only when paired with **a means of
+  checking afterwards what was not carried**. For details see
+  [the "Copy" section of commands.md](commands.md).
+- As with `copy_acl`, the setting is **read every time a transfer is submitted**. There is a combo box
+  in "Confirmations > Unattended" of the settings dialog.
+- **Overriding for a single transfer** (#2017). The "Conflict" combo of the copy / move destination
+  input dialog (with a single pane, or when `[confirmations] ask_transfer_destination` is enabled)
+  takes this setting as its initial value and lets you choose a different policy (including "Ask")
+  for **that transfer only**. It is not written back to the settings — the next transfer, and Redo,
+  also start from the value of this setting. That the restoring transfer of Undo always asks does not
+  change. It takes effect only on transfers that pass through that dialog; D&D, paste and transfers
+  to a bookmark remain as in the settings. The implementation is
+  `FileOperationController::open_transfer_destination` (it overwrites `unattended` of the
+  `TransferPolicy` resolved before opening with the confirmed value and passes it to
+  `submit_transfer_with_policy`).
 
-実装: `src/domain/acl.rs`（綴りの解釈と指示の型）・`src/infrastructure/local_filesystem/acl.rs`
-（DACL の読み書き）・`src/application/job_manager/transfer_timestamps.rs`（日時の採取と書き戻し。
-フォルダー / ファイル共通）・`src/application/job_manager/jobs.rs`（転送の実績へ適用）・
-`src/presentation/dialogs/settings_dialog/category/panel_file_operations.rs`（アクセス権）と
-`src/presentation/dialogs/settings_dialog/category/panel_timestamps.rs`（フォルダーの更新日時）。
-無人モードは
-`src/domain/job_ui.rs`（`UnattendedPolicy` と `ConflictResolver`）・
-`src/infrastructure/local_filesystem/transfer.rs`（`IFileOperation` のフラグ写像とスキップの
-事前の絞り込み）・`src/presentation/dialogs/settings_dialog/category/panel_unattended.rs`。
-完了時の一覧（#1904）は `src/infrastructure/local_filesystem/win32_error_codes.rs`（Post イベント
-の顛末の判定）・`src/infrastructure/local_filesystem/progress_sink.rs`（顛末の捕捉）・
-`src/application/job_manager.rs`（`TransferReport`）・
-`src/presentation/windows/window_state/transfer_report_controller.rs`（行の組み立てと再試行）・
-`src/presentation/dialogs/transfer_report_dialog.rs`。シェルの非保証な挙動に乗っている部分は
-`src/infrastructure/local_filesystem/transfer_outcome_probe.rs`（`#[ignore]`）が実測で押さえます。
+Implementation: `src/domain/acl.rs` (interpreting the spelling and the instruction type),
+`src/infrastructure/local_filesystem/acl.rs` (reading and writing the DACL),
+`src/application/job_manager/transfer_timestamps.rs` (collecting and writing back times; common to
+folders and files), `src/application/job_manager/jobs.rs` (applying to the results of the transfer),
+`src/presentation/dialogs/settings_dialog/category/panel_file_operations.rs` (access rights), and
+`src/presentation/dialogs/settings_dialog/category/panel_timestamps.rs` (the modification time of
+folders). Unattended mode is in
+`src/domain/job_ui.rs` (`UnattendedPolicy` and `ConflictResolver`),
+`src/infrastructure/local_filesystem/transfer.rs` (the flag mapping of `IFileOperation` and the
+advance narrowing for skip), and `src/presentation/dialogs/settings_dialog/category/panel_unattended.rs`.
+The list at completion (#1904) is in `src/infrastructure/local_filesystem/win32_error_codes.rs`
+(judging the outcome of a Post event), `src/infrastructure/local_filesystem/progress_sink.rs`
+(capturing the outcome), `src/application/job_manager.rs` (`TransferReport`),
+`src/presentation/windows/window_state/transfer_report_controller.rs` (assembling the rows and retry),
+and `src/presentation/dialogs/transfer_report_dialog.rs`. The parts that rely on non-guaranteed
+behavior of the shell are pinned down by measurement in
+`src/infrastructure/local_filesystem/transfer_outcome_probe.rs` (`#[ignore]`).
 
-#### `timestamp_tolerance_secs`（更新日時の許容誤差・#1485）
+#### `timestamp_tolerance_secs` (modification time tolerance, #1485)
 
-更新日時の差が**この秒数以内なら「同じ日時」**として扱います。`None`（未設定）は **2 秒**、
-`0` は厳密比較。読み出し時に 0〜86400（1 日）へクランプします。
+If the difference in modification times is **within this number of seconds, they are treated as "the
+same time"**. `None` (unset) is **2 seconds**, and `0` is a strict comparison. It is clamped to 0 to
+86400 (1 day) when read.
 
-- **効くのは 3 か所**です。
-    - [フォルダー比較でマーク](commands.md#フォルダー比較でマーク)の「逆ペインより新しい」
-    - [フォルダーの同期](commands.md#フォルダーの同期)の差分判定（比較マークと同じ索引を通る）
-    - [上書き確認ダイアログ](commands.md#コピー)が更新日時の行へ付ける「新しい」の印
-- **無人モードの「新しい方を残す」には効きません。** ローカル同士の転送はこの方針を
-  `FOFX_KEEPNEWERFILE` に預けており、日時を比べるのは Windows 側で、許容差を渡す手段が
-  ありません。ここだけ緩めると**同じ設定・同じ操作が宛先の種類で別物になる**（1 秒新しい
-  ファイルがローカルでは上書きされ、クラウドではスキップされる）ため、割らずに厳密比較のまま
-  にしてあります。効く 3 か所は NextFiler が自分で比べているので、全ファイルシステムで同じ
-  規則にできます。
-- **既定が「現行挙動」ではない唯一の設定**です。比較マークとフォルダー同期は #1485 以前から
-  同じ 2 秒をハードコードしていた（＝既定のままなら変わらない）のに対し、上書き確認ダイアログの
-  「新しい」印だけは厳密比較でした。既定でも印の出方が変わりますが、**変わるのは表示だけ**で、
-  何が上書きされるかは変わりません。
-- **既定を 2 秒にしてあるのは FAT/exFAT と DOS 時刻の粒度**です。USB メモリと書庫の中は
-  更新日時を 2 秒きざみでしか持てず、クラウドとの往復でも秒未満が丸められるため、厳密比較では
-  中身が同じファイルが恒久的に「新しい」と判定され続けます。
-- **境界は「超えたとき」だけ差が付きます。** 許容差 2 秒でちょうど 2 秒の差は同時刻です
-  （丸めで生じうる最大の差がちょうど 2 秒になるため）。
-- 上限を 1 日で止めているのは、無制限にすると何もかも同時刻になり比較機能そのものが黙って
-  死ぬためです。夏時間の 1 時間差を吸収したい運用向けに 3600 は書けます。
+- **It takes effect in three places.**
+    - "Newer than the opposite pane" in [Mark by Folder Comparison](commands.md) (the "Mark by folder
+      comparison" section of commands.md)
+    - The difference judgment of [Folder Sync](commands.md) (it passes through the same index as the
+      comparison marks) (the "Folder sync" section of commands.md)
+    - The "newer" mark that the [overwrite confirmation dialog](commands.md) puts on the modification
+      time row (the "Copy" section of commands.md)
+- **It does not apply to the "Keep the newer one" of unattended mode.** A transfer between local
+  locations entrusts this policy to `FOFX_KEEPNEWERFILE`, and it is Windows that compares the times,
+  with no means of passing a tolerance. Loosening only here would make **the same setting and the same
+  operation different things depending on the kind of destination** (a file one second newer would be
+  overwritten locally and skipped on a cloud), so it is left as a strict comparison rather than
+  splitting. The three places where it does take effect are compared by NextFiler itself, so the same
+  rule can be applied on every file system.
+- **It is the only setting whose default is not "the current behavior".** The comparison marks and
+  folder sync had hard-coded the same 2 seconds since before #1485 (= no change if left at the
+  default), whereas only the "newer" mark of the overwrite confirmation dialog was a strict
+  comparison. The way the mark appears changes even at the default, but **only the display changes**,
+  and what gets overwritten does not.
+- **The default is 2 seconds because of FAT/exFAT and the granularity of DOS time.** USB memory sticks
+  and the inside of archives can hold the modification time only in 2-second steps, and the sub-second
+  part is also rounded in a round trip with the cloud, so with a strict comparison a file with the
+  same contents would be judged "newer" permanently.
+- **The boundary makes a difference only "when exceeded".** With a tolerance of 2 seconds, a
+  difference of exactly 2 seconds is the same time (because the largest difference that rounding can
+  produce is exactly 2 seconds).
+- The upper limit is stopped at 1 day because, if unlimited, everything would be the same time and the
+  comparison feature itself would silently die. 3600 can be written for use cases that want to absorb
+  the 1-hour difference of daylight saving time.
 
-実装: `src/domain/timestamp_tolerance.rs`（解釈・クランプ・比較の単一ソース）・
-`src/application/folder_compare.rs`（`FolderIndex` が値を持つ）・`src/domain/job_ui.rs`
-（`ConflictResolver` が `ConflictInfo` へ刻む）・
-`src/presentation/dialogs/overwrite_confirm_dialog.rs`（「新しい」印）・
-`src/presentation/dialogs/settings_dialog/category/panel_timestamps.rs`。
+Implementation: `src/domain/timestamp_tolerance.rs` (the single source of interpretation, clamping
+and comparison), `src/application/folder_compare.rs` (`FolderIndex` holds the value),
+`src/domain/job_ui.rs` (`ConflictResolver` stamps it onto `ConflictInfo`),
+`src/presentation/dialogs/overwrite_confirm_dialog.rs` (the "newer" mark), and
+`src/presentation/dialogs/settings_dialog/category/panel_timestamps.rs`.
 
-#### `virtual_trash_days` / `virtual_trash_max_mb`（#1434）
+#### `virtual_trash_days` / `virtual_trash_max_mb` (#1434)
 
-ごみ箱の無い保存先（SFTP / FTP・WebDAV・S3、ローカルの共有・ネットワークドライブ・リムーバブル）の
-通常削除を、exe の隣の `virtual-trash\` への退避に置き換える機能の設定です。仕組みは
-[commands.md の削除](commands.md#削除)、記録は [undo_redo.md](../../architecture/undo_redo.md#virtual-trash-1434)。
+Settings for the feature that replaces the normal deletion on storage locations without a Recycle Bin
+(SFTP / FTP, WebDAV, S3, and local shares, network drives and removable media) with setting items
+aside into `virtual-trash\` next to the exe. The mechanism is in
+[the deletion section of commands.md](commands.md), and the record is in
+[undo_redo.md](../../architecture/undo_redo.md#virtual-trash-1434).
 
-- `virtual_trash_days` は保持日数です。退避するたびに、期限を過ぎた器（名前が
-  `YYYYMMDD-HHMMSS-xxxxxxxx` の形のもの）だけを恒久削除します。**`0` は機能の無効化**で、掃除も
-  しません。退避済みの分は無効にした後でも取り消しで戻せます（記録が退避先の FS を持つため）。
-- `virtual_trash_max_mb` は 1 回の削除の合計サイズの上限です（出所の FS ごとに測ります）。測って
-  から動かすので、超えたときはその FS の項目は 1 件も消えません。
-- 設定ダイアログの「ファイル操作 › 仮想ごみ箱」から変えられます（#2715,
-  `src/presentation/dialogs/settings_dialog/category/panel_virtual_trash.rs`）。空欄はキーを書かず
-  既定のまま、`0` 日は無効として書きます。保存する値は読み出しと同じ範囲へクランプするので、
-  ファイルに残る値と実際に効く値はずれません。
-- 起動時と設定ダイアログの OK で `JobManager` へ流し込みます（`set_virtual_trash`）。以後の削除から
-  効きます。
+- `virtual_trash_days` is the number of days to keep. Each time something is set aside, only the
+  containers whose period has expired (those whose name is of the form `YYYYMMDD-HHMMSS-xxxxxxxx`) are
+  permanently deleted. **`0` disables the feature**, and no cleanup is done either. What has already
+  been set aside can still be restored by Undo after disabling (because the record holds the FS of
+  the place it was set aside to).
+- `virtual_trash_max_mb` is the upper limit of the total size of one deletion (measured per source
+  FS). It is measured and then moved, so when it is exceeded, not a single item of that FS is deleted.
+- It can be changed from "File operations > Virtual Trash" of the settings dialog (#2715,
+  `src/presentation/dialogs/settings_dialog/category/panel_virtual_trash.rs`). A blank field writes
+  no key and stays at the default, and `0` days is written as disabled. The value saved is clamped to
+  the same range as when read, so the value left in the file and the value that actually takes effect
+  do not diverge.
+- At startup and on OK of the settings dialog it is poured into `JobManager` (`set_virtual_trash`). It
+  takes effect from the deletions after that.
 
-実装: `src/domain/virtual_trash.rs`（方針・器の名前・期限・マニフェスト）・
-`src/application/job_manager/virtual_trash_jobs.rs`（退避と復元）。
+Implementation: `src/domain/virtual_trash.rs` (the policy, the container name, the expiry and the
+manifest) and `src/application/job_manager/virtual_trash_jobs.rs` (setting aside and restoring).
 
-#### `parallel_transfers`（#1475）
+#### `parallel_transfers` (#1475)
 
-`JobManager` の Exclusive レーンは、資源キーの交わらないジョブを並走させられます。この設定は
-それを許可するかどうかの旗です。
+The Exclusive lane of `JobManager` can run jobs whose resource keys do not intersect in parallel. This
+setting is the flag for whether to allow that.
 
-- **既定はオフです。** 媒体の種類は自動では判別しません。HDD ではヘッドシークが競合して並列の
-  ほうが遅くなり、SSD では並列のほうが速くなりますが、NAS や仮想ドライブでは seek penalty の
-  有無を機械的に判別できないため、既定を「現行挙動＝直列」にし、利用者が選んだときだけ並列に
-  します。
-- **効く範囲は転送系 5 種**（コピー / 移動 / 複製 / 圧縮 / 展開）です。リネーム・削除・作成・
-  フォルダー同期の適用・ごみ箱からの復元は、この設定に関係なく常に投入順どおり実行されます。
-- **同じドライブ / 共有 / アカウントに触れる操作は、この設定をオンにしても投入順のまま**
-  実行されます。並列に走るのは資源キーが交わらないジョブどうしだけです。
-- 設定ダイアログの「ジョブ › 並列実行」から切り替えられます。
-- 設定は起動時と設定ダイアログの OK（`AppMessage::SettingsChanged`）で `JobManager` へ
-  流し込みます（`set_parallel_transfers`）。**以後の投入から効き**、待ち行列に入っている
-  ジョブと実行中のジョブには遡りません（`submit()` が投入の瞬間の値を投入メッセージへ同梱し、
-  ディスパッチャはそれだけを見ます——ディスパッチャ側で設定を読み直すと、前のジョブのキー解決で
-  止まっている間に投入した分が切り替え後のモードで解かれます）。
+- **The default is off.** The kind of medium is not detected automatically. On an HDD, head seeks
+  conflict and parallel is slower; on an SSD parallel is faster; but on a NAS or a virtual drive the
+  presence of a seek penalty cannot be determined mechanically, so the default is "current behavior =
+  serial", and it becomes parallel only when the user chooses.
+- **The range in which it takes effect is the 5 transfer kinds** (copy / move / duplicate / compress /
+  extract). Rename, delete, create, applying a folder sync, and restoring from the Recycle Bin are
+  always executed in the order submitted, regardless of this setting.
+- **Operations that touch the same drive / share / account are executed in the order submitted even
+  with this setting on.** What runs in parallel is only jobs whose resource keys do not intersect.
+- It can be switched from "Jobs > Parallel execution" of the settings dialog.
+- The setting is poured into `JobManager` at startup and on OK of the settings dialog
+  (`AppMessage::SettingsChanged`) (`set_parallel_transfers`). **It takes effect from the submissions
+  after that**, and does not go back to jobs already in the queue or running (`submit()` bundles the
+  value at the moment of submission into the submission message, and the dispatcher looks only at that
+  — if the dispatcher re-read the settings, items submitted while it was stopped at the key resolution
+  of the previous job would be resolved in the mode after the switch).
 
-実装: `src/application/job_manager.rs`（`JobManager::set_parallel_transfers` /
-`parallel_transfers`）・
-`src/presentation/windows/main_window_initializer.rs`（起動時の反映）・
-`src/presentation/windows/main_window/app_messages.rs`（`on_settings_changed` での反映）・
-`src/presentation/dialogs/settings_dialog/category/panel_parallel.rs`。
+Implementation: `src/application/job_manager.rs` (`JobManager::set_parallel_transfers` /
+`parallel_transfers`),
+`src/presentation/windows/main_window_initializer.rs` (reflecting at startup),
+`src/presentation/windows/main_window/app_messages.rs` (reflecting in `on_settings_changed`), and
+`src/presentation/dialogs/settings_dialog/category/panel_parallel.rs`.
 
-#### `verify_after_copy`（#1387）
+#### `verify_after_copy` (#1387)
 
-コピーが終わった後に**検証段階**を足し、運んだファイルの出所と宛先を読み直して照合します。
-重要なデータや大容量メディアへの転送で、宛先に届いたバイト列が出所と同じかを確かめるためのもの
-です（Total Commander の Verify に相当）。
+A **verification stage** is added after the copy finishes, and the source and the destination of the
+files carried are re-read and compared. It is for confirming, in a transfer of important data or to
+large-capacity media, that the byte sequence that reached the destination is the same as the source
+(equivalent to Total Commander's Verify).
 
-- **既定はオフです。** 読み直しのぶん時間がかかります（おおむね対象を 2 回読む時間）。
-- この値は**既定**で、宛先入力ダイアログ（[コピー](commands.md#コピー)）の「コピー後に検証する」
-  チェックの初期値になります。チェックはその転送 1 回だけに効き、設定へ書き戻しません。
-  ダイアログを経ない転送（ドラッグ＆ドロップ・貼り付け・登録フォルダーへの転送）は設定の値のまま
-  です。
-- **このキーが効くのはコピーと、その[やり直し](commands.md#やり直し)だけです。** 複製・フォルダー
-  同期・展開・取り消しの戻し転送は検証しません。移動は別のキー `verify_after_move` で決まります
-  （下の「`verify_after_move`」）。
-- **比べるのは転送が実際に書いたファイルだけです。** シェル転送（ローカル同士）はシェルが
-  報告した `PostCopyItem` の `(出所, 実宛先)`、FS をまたぐ転送は書き込みを終えた点で控えた
-  `(出所, 着地)` を使います。スキップ・失敗した項目、フォルダー、変換して書き出した項目
-  （Google ドキュメント → Office 形式など。バイト列で比べられない）は比べません。
-- **比べ方**: 宛先の大きさが出所と違えば読まずに不一致とします。同じなら両側を最後まで読んで
-  SHA-256 を比べます。出所は暗号化書庫の鍵を尋ねられる入口（`open_read_with_password`）で、
-  宛先は `FileSystem::open_read_for_verify` で開きます。
-  - **ローカルの宛先はキャッシュを迂回して読みます**（`FILE_FLAG_NO_BUFFERING`）。書いた直後に
-    普通に開くと書き込みで載ったキャッシュから返り、記憶装置へ届いたバイト列を照合できない
-    ためです。迂回を受け付けない場所では通常の読みへ落ちます。クラウド・接続型はサーバーから
-    読み直すので既定（`open_read`）のままです。他 FS へ委譲する FS（検索結果・タグ集約）は
-    委譲先へ転送します。
-- **結果は転送の一覧に載ります**（理由の列）。一致したファイルは載りません。
-  - 「検証で不一致」: 両側を読み切って比べ、一致しなかった。**改ざん・破損を疑わせる強い主張
-    なので、両側を読めたときにだけ使います**（#879 の教訓）。
-  - 「検証できず」: 出所か宛先を読めず、比べられなかった（理由の詳細つき）。
-  - 「未検証（サーバー内コピー）」: 同じクラウドの中で完結するコピーは、ファイル単位の着地を
-    名指せないので検証していない。黙って成功にすると、検証を選んだのに検証されていないことが
-    見えなくなるためです。転送そのものが失敗したグループには付けません（失敗はそれ自体が
-    報告されます）。
-  - 運べてはいるので、ジョブは成功で終わり、ジョブ履歴の結末は既存の「一部未転送」になります
-    （詳細の見出しは「コピー・検証で問題のあった項目」へ切り替えます）。一覧から
-    再試行すると、その項目をもう一度コピーします（上書き確認が出ます）。
-- **進捗**: 検証段階は `ByteProgressScope::Verify` で、総量は対象ファイルの合計の 2 倍（両側を
-  読む）です。進捗ダイアログは操作名に「（検証中）」を添え、速度・残り時間の推定をやり直します。
-  バーは段階ごとに 0 から測り直します（TC の「コピー 0〜50%・検証 50〜100%」とは違います。
-  シェル転送の進捗は OS の作業単位で数えており、半分へ縮めると経路ごとにずれるためです）。
-- **再試行は元の転送の検証を引き継ぎます**（宛先入力ダイアログでその 1 回だけ付けた検証も）。
-  「検証で不一致」を直すつもりの再コピーが、検証されないまま成功で終わらないようにするため
-  です。
-- **キャンセル**: コピー中に止めたなら検証しません。検証中に止めると結果はキャンセルになり
-  ますが、運んだものは[取り消し](commands.md#取り消し)できるまま残ります。キャンセルした
-  ジョブは他の転送と同じく一覧のダイアログを出さないので、それまでに見つかった不一致は
-  **ジョブ履歴の詳細にだけ**残ります。
-- **出所がコピーの後で変わったとき**（追記中のログなど）も「検証で不一致」になります。
-  出所の変化と宛先の破損は区別しません。
-- **ネットワーク上の宛先**（SMB など）でキャッシュを迂回できるのはこのパソコン側のキャッシュ
-  だけで、サーバー側のキャッシュは迂回しません。
+- **The default is off.** It takes time for the re-reading (roughly the time to read the target twice).
+- This value is the **default**, and becomes the initial value of the "Verify after copying" check box
+  of the destination input dialog ([Copy](commands.md), the "Copy" section of commands.md). The check
+  takes effect for that one transfer only and is not written back to the settings. A transfer that does
+  not go through the dialog (drag and drop, paste, transfer to a bookmark) stays at the value of the
+  setting.
+- **This key applies only to copy and its [Redo](commands.md)** (the "Redo" section of commands.md).
+  The restoring transfer of duplicate, folder sync, extract and Undo is not verified. A move is decided
+  by a separate key, `verify_after_move` ("`verify_after_move`" below).
+- **What is compared is only the files that the transfer actually wrote.** For a shell transfer
+  (local to local) it uses the `(source, actual destination)` of `PostCopyItem` that the shell
+  reported, and for a cross-FS transfer the `(source, landing)` kept at the point where the writing was
+  finished. Items that were skipped or failed, folders, and items written out after conversion (Google
+  Docs -> Office formats and the like, which cannot be compared as byte sequences) are not compared.
+- **How it compares**: if the size of the destination differs from the source it is judged a mismatch
+  without reading. If it is the same, both sides are read to the end and the SHA-256 values are
+  compared. The source is opened through the entry point where the key of an encrypted archive can be
+  asked (`open_read_with_password`), and the destination with `FileSystem::open_read_for_verify`.
+  - **A local destination is read bypassing the cache** (`FILE_FLAG_NO_BUFFERING`). If opened normally
+    right after writing, it would be returned from the cache loaded by the write, and the byte sequence
+    that reached the storage device could not be compared. In a place that does not accept bypassing,
+    it falls to a normal read. Clouds and connection file systems re-read from the server, so they
+    stay at the default (`open_read`). File systems that delegate to other FSs (search results, tag
+    aggregation) forward to the delegate.
+- **The result is listed in the transfer list** (the reason column). A file that matched is not listed.
+  - "Verification mismatch": both sides were read to the end and compared, and they did not match.
+    **This is a strong claim that suggests tampering or corruption, so it is used only when both sides
+    could be read** (the lesson of #879).
+  - "Could not verify": the source or the destination could not be read and could not be compared (with
+    the details of the reason).
+  - "Not verified (server-side copy)": a copy completed within the same cloud cannot name a
+    per-file landing, so it was not verified. If it were silently counted as a success, it would become
+    invisible that it was not verified even though verification was chosen. It is not attached to a
+    group whose transfer itself failed (the failure is reported by itself).
+  - The items could be carried, so the job ends in success and the outcome in the job history becomes
+    the existing "Incomplete" (the heading of the details is switched to "Items with copy or
+    verification problems"). Retrying from the list copies that item again (an overwrite confirmation
+    appears).
+- **Progress**: the verification stage is `ByteProgressScope::Verify`, and the total is twice the sum
+  of the target files (both sides are read). The progress dialog appends "(verifying)" to the
+  operation name and restarts the estimate of speed and remaining time. The bar is re-measured from 0
+  for each stage (unlike TC's "copy 0 to 50%, verify 50 to 100%". The progress of a shell transfer is
+  counted in the OS's work units, and shrinking it to half would make it deviate from route to route).
+- **A retry inherits the verification of the original transfer** (including a verification attached
+  for that one time in the destination input dialog). This is so that a re-copy meant to fix a
+  "Verification mismatch" does not end in success without being verified.
+- **Cancel**: if stopped during the copy, there is no verification. If stopped during verification the
+  result becomes canceled, but what was carried remains able to be [undone](commands.md) (the "Undo"
+  section of commands.md). A canceled job does not show the list dialog, like other transfers, so the
+  mismatches found up to then remain **only in the details of the job history**.
+- **When the source changed after the copy** (such as a log being appended to) it also becomes a
+  "Verification mismatch". A change in the source and corruption of the destination are not
+  distinguished.
+- **For a destination on the network** (SMB and the like), what can be bypassed is only the cache on
+  this PC's side, and the cache on the server side is not bypassed.
 
-実装: `src/application/copy_verify.rs`（照合と一覧の行）・
-`src/application/job_manager/jobs.rs`（`CopyJob::execute` の検証段階と対の収集）・
-`src/application/job_manager.rs`（`copy_one_item` の書き込み完了点）・
-`src/infrastructure/local_filesystem/transfer.rs`（シェル転送の対）・
-`src/infrastructure/local_filesystem/unbuffered_read.rs`（キャッシュを迂回する読み）・
-`src/presentation/dialogs/settings_dialog/category/panel_verify.rs`。
+Implementation: `src/application/copy_verify.rs` (the comparison and the rows of the list),
+`src/application/job_manager/jobs.rs` (the verification stage of `CopyJob::execute` and collecting the
+pairs), `src/application/job_manager.rs` (the write completion point of `copy_one_item`),
+`src/infrastructure/local_filesystem/transfer.rs` (the pairs of a shell transfer),
+`src/infrastructure/local_filesystem/unbuffered_read.rs` (reading that bypasses the cache), and
+`src/presentation/dialogs/settings_dialog/category/panel_verify.rs`.
 
-#### `verify_after_move`（#2621）
+#### `verify_after_move` (#2621)
 
-[`verify_after_copy`](#verify_after_copy1387) の移動版です。FS をまたぐ移動・別ボリュームの移動は
-「コピーしてから出所を消す」ので、出所を消す**前**に出所と宛先を照合し、**一致した項目だけ**
-出所を消します。
+The move version of [`verify_after_copy`](#verify_after_copy1387). A move across file systems or
+across volumes is "copy and then delete the source", so the source and the destination are compared
+**before** the source is deleted, and the source is deleted **only for the items that matched**.
 
-- **既定はオフです。** 読み直しのぶん時間がかかります。
-- この値は**既定**で、宛先入力ダイアログ（[移動](commands.md#移動)）の「出所を消す前に検証する」
-  チェックの初期値になります。チェックはその転送 1 回だけに効き、設定へ書き戻しません。
-- 同じボリューム内の移動（名前の付け替え）と、同一アカウントのサーバー内で完結する移動は
-  照合しません（`native_move_rewrites_data` の既定 `false`）。S3 のサーバー内移動は付け替えでなく
-  サーバー側のコピー＋削除だが、1 回の呼び出しで削除まで済むため間に照合を挟めず、対象外とする。
-- **ストリーミング移動**（クラウド・SFTP 等をまたぐ移動）は、グループごとに「コピー → 照合 →
-  **一致したトップレベルだけ**出所を削除」を行います。進捗は Job → Verify → Job … と行き来し、
-  進捗ダイアログの「（検証中）」は検証の間だけ付きます。
-- **問題の行が 1 件でも属するトップレベルは、フォルダーごと出所を残します。** フォルダーの子 1 件が
-  不一致・検証不能・未検証なら、そのフォルダー全体の出所を消しません。残した項目は完了時の一覧に
-  移動版の文言（「出所を残しました」）で載り、一覧から再試行できます。
-- **ボリュームをまたぐローカル移動**（C:→D:、ローカル→NAS）は、シェルの移動に渡さず、シェルの
-  コピー → 照合 → 削除に割ります。出所の削除はごみ箱経由で、既存のクラウドへの移動と同じ削除です。
-  そのため検証 OFF のシェル移動（出所を恒久的に消す）と違い、**出所のドライブの空き容量はごみ箱を
-  空にするまで戻りません**（ごみ箱の上限を超える項目はシェルが恒久削除へ落とす）。
-- 無人モード（スキップ・両方残す）で宛先の同名フォルダーへ降りた頂点は、子が運ばれても頂点の着地が
-  無いので出所をフォルダーごと残し、一覧に「未検証（出所を残しました）」で載せます（黙って残さない）。
-- **出所を残した項目があると、Undo の記録は取りません**（出所も残る中間状態であり、#544 と同じ扱い）。
-- 照合をキャンセルしたら、照合していない出所は消しません。
-- 取り消しの戻し転送は検証しません（`MoveJob.verify` は常に偽）。
-- 設定ダイアログ「検証」ページ（`panel_verify.rs`）のもう 1 つのチェックが書き込み口です。
+- **The default is off.** It takes time for the re-reading.
+- This value is the **default**, and becomes the initial value of the "Verify before deleting the
+  source" check box of the destination input dialog ([Move](commands.md), the "Move" section of
+  commands.md). The check takes effect for that one transfer only and is not written back to the
+  settings.
+- A move within the same volume (re-attaching the name) and a move completed within the server of the
+  same account are not compared (the default `false` of `native_move_rewrites_data`). A move within an
+  S3 server is not a re-attachment but a server-side copy + delete, but since the deletion is also
+  completed in one call, a comparison cannot be inserted in between, and it is out of scope.
+- **A streaming move** (a move across clouds, SFTP and so on) performs "copy -> compare -> delete the
+  source **only for the top-level items that matched**" for each group. The progress goes back and
+  forth Job -> Verify -> Job ..., and the "(verifying)" of the progress dialog is attached only during
+  the verification.
+- **A top-level item to which even one problem row belongs keeps its source, folder and all.** If one
+  child of a folder is a mismatch, unverifiable or unverified, the source of that whole folder is not
+  deleted. The items kept appear in the list at completion with the move version of the wording
+  ("source kept"), and can be retried from the list.
+- **A local move across volumes** (C: -> D:, local -> NAS) is not passed to the shell's move but is
+  split into the shell's copy -> compare -> delete. The deletion of the source goes through the
+  Recycle Bin, the same deletion as the existing move to a cloud. Therefore, unlike a shell move with
+  verification OFF (which permanently deletes the source), **the free space of the source drive does
+  not come back until the Recycle Bin is emptied** (an item exceeding the Recycle Bin's limit is
+  dropped by the shell to permanent deletion).
+- A top-level item that descended into a same-name destination folder in unattended mode (skip, keep
+  both) has no landing for the top-level item even if the children were carried, so the source is kept
+  as a whole folder and is listed as "Not verified (source kept)" (it is not silently kept).
+- **When there are items whose source was kept, no Undo record is made** (it is an intermediate state
+  in which the source also remains, and is handled the same as #544).
+- If the comparison is canceled, sources that have not been compared are not deleted.
+- The restoring transfer of Undo is not verified (`MoveJob.verify` is always false).
+- The other check box on the "Verification" page of the settings dialog (`panel_verify.rs`) is the
+  write entry point.
 
-#### `attention_flash_taskbar`（#2669）
+#### `attention_flash_taskbar` (#2669)
 
-ジョブ完了・入力待ちのとき、**窓が前面に無ければ**タスクバーのボタンを点滅させます
-（`FlashWindowEx`。窓を前面にすると止まります）。
+When a job completes or input is awaited, **if the window is not in the foreground**, the taskbar
+button is flashed (`FlashWindowEx`; it stops when the window is brought to the foreground).
 
-- **既定はオフです。** 別の作業をしている利用者の注意を勝手に引かない現行挙動を保ちます。
-- 契機は「投入したファイル操作がすべて終わったとき」と「操作の途中で応答を待つとき（上書きの
-  確認・書庫のパスワードなど）」です。窓ごとに判定し、内蔵コマンドの連続実行は最後のステップが
-  終わったときに知らせます。
-- 読み手は `AppConfig::attention_flash_taskbar()` の窓口だけを通します。
-- 設定ダイアログの「ジョブ › 注意喚起」から切り替えられます
-  （`src/presentation/dialogs/settings_dialog/category/panel_attention.rs`）。
+- **The default is off.** It keeps the current behavior of not drawing the attention of a user who is
+  doing other work without asking.
+- The triggers are "when all the submitted file operations have finished" and "when waiting for a
+  response in the middle of an operation (an overwrite confirmation, an archive password and so on)".
+  It is judged per window, and for a continuous run of built-in commands it notifies when the last step
+  has finished.
+- The reader goes only through the single window `AppConfig::attention_flash_taskbar()`.
+- It can be switched from "Jobs > Attention" of the settings dialog
+  (`src/presentation/dialogs/settings_dialog/category/panel_attention.rs`).
 
-#### `attention_restore_minimized`（#2669）
+#### `attention_restore_minimized` (#2669)
 
-`attention_flash_taskbar` と同じ契機で、窓が**最小化されていたら元のサイズへ戻します**。
-既定はオフ（現行挙動＝最小化のまま）。読み手は `AppConfig::attention_restore_minimized()` の
-窓口だけを通します。書き込み口は同じ「注意喚起」ページです。
+On the same trigger as `attention_flash_taskbar`, if the window is **minimized, it is restored to its
+original size**. The default is off (current behavior = it stays minimized). The reader goes only
+through the single window `AppConfig::attention_restore_minimized()`. The write entry point is the
+same "Attention" page.
 
 ---
 
@@ -2879,7 +3176,7 @@ command = '"C:\Program Files\WinMerge\WinMergeU.exe" /u /e'
 ネットワーク共有を列挙する前に、サーバーの TCP 445 へ短い予算で接続を試みる（#1376）。
 応答が無ければ OS の長いタイムアウト（到達不能 IP の UNC は初回約 21 秒）を待たずに
 `AppError::NetworkUnreachable`（トースト）で失敗させる。仕組みは
-[SMB 仕様 §8](../filesystem/smb.md#8-reachability-pre-check-1376) を参照。セクションごと無い設定ファイルは既定として扱う。
+[SMB 仕様 §8](../filesystem/smb.md#8-到達性の事前チェック1376) を参照。セクションごと無い設定ファイルは既定として扱う。
 
 | フィールド | 型 | 意味 |
 | --- | --- | --- |
@@ -3708,7 +4005,7 @@ Azure ポータルでアプリ（**パブリッククライアント**）を登�
    と `[onedrive].client_id` に設定する。
 6. 特定テナントへ固定したい場合のみ `[sharepoint].tenant_id` に GUID／ドメインを指定する。未設定・空なら
    `common` で動作する。OneDrive for Business は `[sharepoint]` と同じ AuthService を共有するため、
-   tenant は `[sharepoint].tenant_id` で決まる（[OAuth 仕様](../auth/oauth.md#resolving-tenant_id-and-the-shipped-default)）。
+   tenant は `[sharepoint].tenant_id` で決まる（[OAuth 仕様](../auth/oauth.md#tenant_id-の解決と配布既定)）。
 
 > `client_id` 未設定時は NextFiler 既定のパブリッククライアントが使われるため、まず試すだけなら
 > 設定なしでも動作する。独自アプリを使う場合のみ上記を登録する。
@@ -3717,7 +4014,7 @@ Azure ポータルでアプリ（**パブリッククライアント**）を登�
 
 GCP プロジェクトで「デスクトップアプリ」型 OAuth クライアントを発行し、`client_id` /
 `client_secret` を登録する（Bring-your-own credentials）。手順の詳細は
-[Google Drive 仕様 §3.0](../filesystem/google_drive.md#30-registering-credentials-bring-your-own-credentials) を参照。
+[Google Drive 仕様 §3.0](../filesystem/google_drive.md#30-認証情報の登録bring-your-own-credentials) を参照。
 
 - `client_id` は `config.toml` の `[google_drive].client_id` に設定する。
 - `client_secret` は **`config.toml` に書かない**。設定ダイアログ →「ネットワーク」＞「Google Drive」から
@@ -3727,7 +4024,7 @@ GCP プロジェクトで「デスクトップアプリ」型 OAuth クライア
 
 [Dropbox App Console](https://www.dropbox.com/developers/apps) でアプリを作成し、**App key** を取得する。
 PKCE フローのため **App secret は不要**。手順の詳細は
-[Dropbox 仕様 §3.3](../filesystem/dropbox.md#33-oauth-flow-pkce) を参照。
+[Dropbox 仕様 §3.3](../filesystem/dropbox.md#33-oauth-フローpkce) を参照。
 
 - App key を `config.toml` の `[dropbox].client_id` に設定する（設定一覧の `dropbox.client_id` でもよい。
   反映は再起動後）。未設定・空文字 `""`・空白のみなら未構成で、ログインを始めずに登録を促す案内を出す
@@ -3740,7 +4037,7 @@ PKCE フローのため **App secret は不要**。手順の詳細は
 **ユーザー認証（OAuth 2.0）** を選んで `client_id` / `client_secret` を取得する。Box の OAuth 2.0 は confidential client
 （token 交換に `client_secret` が必須）で PKCE 非対応のため、Google Drive と同じ
 Bring-your-own credentials 方式を採る。手順の詳細は
-[Box 仕様 §3.0](../filesystem/box.md#30-registering-credentials-bring-your-own-credentials) を参照。
+[Box 仕様 §3.0](../filesystem/box.md#30-認証情報の登録bring-your-own-credentials) を参照。
 
 - `client_id` は `config.toml` の `[box].client_id` に設定する。
 - `client_secret` は **`config.toml` に書かない**。設定ダイアログ →「ネットワーク」＞「Box」から入力すると
