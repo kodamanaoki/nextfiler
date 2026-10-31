@@ -431,10 +431,7 @@ pub(crate) mod menu_access_key {
 /// 全ロケールのキー集合と各メッセージが参照する変数の集合が一致することを検証する。
 #[cfg(test)]
 mod tests {
-    use super::{
-        APP_NAME, JA_TERMS, Localizations, contains_japanese, spellings_of,
-        term_usage,
-    };
+    use super::{APP_NAME, JA_TERMS, Localizations, contains_japanese, spellings_of, term_usage};
     use fluent_syntax::ast;
     use std::collections::{BTreeMap, BTreeSet};
 
