@@ -1,129 +1,137 @@
-//! デジタル署名（Authenticode）の検証結果を表す型と、検証の依頼口（#1240）。
+//! Types that represent the result of verifying a digital signature (Authenticode), and the entry
+//! for requesting verification (#1240).
 //!
-//! 実装は `infrastructure::authenticode`（`WinVerifyTrust` 直叩き）で、ここには Win32 の型を
-//! 持ち込まない。ジョブ（`application`）は [`SignatureVerifier`] だけを知り、具体実装は
-//! `presentation` が注入する（`PreviewResolver` と同じ形）。テストがスタブを差し込めるのも
-//! この分離による。
+//! The implementation is `infrastructure::authenticode` (calling `WinVerifyTrust` directly), and no
+//! Win32 types are brought in here. The job (`application`) knows only [`SignatureVerifier`], and
+//! the concrete implementation is injected by `presentation` (the same shape as `PreviewResolver`).
+//! That tests can plug in a stub is also due to this separation.
 //!
-//! **ローカルファイル限定。** `WinVerifyTrust` は実ファイルパスを要求するため、クラウド・
-//! アーカイブ内・接続型 FS は対象外（#643 のハッシュは `open_read` で全 FS を通す）。判定は
-//! 「対象パスがローカルか」ではなく**呼び出し側がこの検証器を渡すかどうか**で表す——パスの
-//! 見た目で判定するとアーカイブ内の項目（絶対パスに見える）を取り違える。
+//! **Local files only.** `WinVerifyTrust` requires a real file path, so clouds, items inside
+//! archives and connection-type FSs are out of scope (the hash of #643 goes through every FS via
+//! `open_read`). The decision is expressed not by "whether the target path is local" but by
+//! **whether the caller passes this verifier** -- deciding by how the path looks would mix up an
+//! item inside an archive (which looks like an absolute path).
 
 use crate::domain::error::AppError;
 use std::path::Path;
 use std::time::SystemTime;
 
-/// 署名の信頼判定。
+/// The trust decision of a signature.
 ///
-/// **`WinVerifyTrust` の HRESULT をそのまま UI へ出さない。** 「有効／無効」の二値でもない——
-/// 「署名が無い」と「署名が壊れている」と「ルートが信頼されていない」は、利用者が取るべき
-/// 行動がそれぞれ違う（#643 の「読み取れません」と「一致しません」を分けたのと同じ理由で、
-/// 弱い事実を強い主張に丸めない）。
+/// **Do not show the HRESULT of `WinVerifyTrust` to the UI as it is.** It is not a valid/invalid
+/// binary either -- "no signature", "the signature is broken" and "the root is not trusted" each
+/// call for a different action from the user (the same reason as separating "cannot be read" and
+/// "does not match" in #643: do not round a weak fact into a strong claim).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SignatureTrust {
-    /// 署名が有効で、証明書チェーンも信頼されている。
+    /// The signature is valid and the certificate chain is also trusted.
     Trusted,
-    /// 署名が付いていない。
+    /// No signature is attached.
     NoSignature,
-    /// この形式は Authenticode の対象外（署名を持ちようがない）。
+    /// This format is outside the scope of Authenticode (it cannot have a signature).
     NotApplicable,
-    /// 署名はあるが読み取れない／壊れている。
+    /// There is a signature but it cannot be read / it is broken.
     Malformed,
-    /// 署名後にファイルが改変されている（ダイジェスト不一致）。
+    /// The file was modified after signing (digest mismatch).
     BadDigest,
-    /// 証明書チェーンのルートが信頼されていない（自己署名・社内 CA など）。
+    /// The root of the certificate chain is not trusted (self-signed, an in-house CA, etc.).
     UntrustedRoot,
-    /// 明示的に信頼しないと設定されている。
+    /// It is explicitly configured as not trusted.
     ExplicitDistrust,
-    /// 証明書の有効期限が切れている（タイムスタンプでも救済されなかった）。
+    /// The certificate has expired (and a timestamp did not rescue it).
     Expired,
-    /// 証明書が失効している。
+    /// The certificate has been revoked.
     Revoked,
-    /// 失効情報を取得できなかった（＝失効しているかどうかが分からない）。
+    /// Revocation information could not be obtained (= it is unknown whether it has been revoked).
     RevocationUnavailable,
-    /// チェーンを構築できない・用途が合わない等、上のどれでもない拒否。
+    /// A rejection that is none of the above, such as the chain cannot be built or the purpose does
+    /// not match.
     NotTrusted,
-    /// 上のどれにも当たらない HRESULT。値を持ち回って UI に出す（握り潰すと
-    /// 「なぜ駄目なのか分からない」だけが残る）。
+    /// An HRESULT that fits none of the above. The value is carried along and shown in the UI (if
+    /// it were swallowed, only "I don't know why it is bad" would remain).
     Other(i32),
 }
 
 impl SignatureTrust {
-    /// 署名そのものが存在するか。
+    /// Whether the signature itself exists.
     ///
-    /// 「無い」と「あるが問題がある」を分ける述語で、UI は前者を**署名され得る形式のときだけ**
-    /// 表示する（[`is_normally_signed`]）。
+    /// A predicate that separates "none" from "present but problematic"; the UI shows the former
+    /// **only for formats that can be signed** ([`is_normally_signed`]).
     pub fn has_signature(self) -> bool {
         !matches!(self, Self::NoSignature | Self::NotApplicable)
     }
 }
 
-/// 1 ファイル分の署名検証結果。
+/// The signature verification result for one file.
 ///
-/// `chain` は署名者 → 中間 CA → ルートの順の表示名。署名が無ければ空。
-/// `timestamp` は署名時刻の副署（タイムスタンプ）で、付いていなければ `None`
-/// （**「署名した時刻」ではない**——タイムスタンプが無い署名は証明書の期限切れとともに
-/// 検証できなくなるため、有無そのものが情報になる）。
+/// `chain` is the display names in the order signer -> intermediate CA -> root. Empty if there is
+/// no signature. `timestamp` is the countersignature of the signing time (the timestamp), and
+/// `None` if none is attached (**it is not "the time of signing"** -- a signature without a
+/// timestamp can no longer be verified once the certificate expires, so its presence or absence is
+/// itself information).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SignatureReport {
     pub trust: SignatureTrust,
     pub chain: Vec<String>,
     pub timestamp: Option<SystemTime>,
-    /// ファイルに埋め込まれた署名ではなく、**カタログ**の署名で検証したか。
+    /// Whether it was verified by the signature of the **catalog** rather than a signature embedded
+    /// in the file.
     ///
-    /// Windows のシステムバイナリやドライバーはカタログでのみ署名される。利用者に伝える
-    /// 意味があるのは、**カタログ署名はファイルに付いて回らない**ため——別のマシンへ
-    /// コピーすると同じファイルが「署名されていません」になる。配布物の検証という用途では
-    /// 埋め込み署名と同一には扱えない。
+    /// Windows system binaries and drivers are signed only by catalogs. The reason it is meaningful
+    /// to tell the user is that **a catalog signature does not travel with the file** -- if it is
+    /// copied to another machine the same file becomes "not signed". For the purpose of verifying a
+    /// distributed file it cannot be treated the same as an embedded signature.
     pub catalog: bool,
 }
 
-/// ファイルの実体を指す目印。
+/// A mark that points at the file's actual entity.
 ///
-/// **サイズと更新日時では実体を特定できない。** 同じサイズのファイルへ差し替えて更新日時を
-/// 元に戻せば一致してしまう（時刻を保存するコピーでも起こる）。ボリューム連番とファイル ID は
-/// 差し替えで必ず変わり、変更時刻（`ChangeTime`）は**更新日時を書き戻す操作そのもの**でも
-/// 進むため、両方を持って初めて「同じ実体のままか」を言える。
+/// **Size and modification time cannot identify the entity.** If it is replaced by a file of the
+/// same size and the modification time is restored, they match (this also happens with a copy that
+/// preserves times). The volume serial number and the file ID always change on replacement, and the
+/// change time (`ChangeTime`) advances even with **the operation of writing back the modification
+/// time itself**, so only by holding both can we say "is it still the same entity".
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FileIdentity {
-    /// ボリューム連番。別ドライブの同 ID と混同しないために持つ。
+    /// The volume serial number. Held so as not to confuse the same ID on a different drive.
     pub volume: u64,
-    /// 128 bit のファイル ID。**差し替え（削除→作成・リネーム）で必ず変わる。**
+    /// The 128-bit file ID. **It always changes on replacement (delete -> create, rename).**
     pub file_id: [u8; 16],
     pub size: u64,
     pub last_write: i64,
-    /// 変更時刻。`SetFileTime` で更新日時を書き戻しても**これは進む**ので、
-    /// 「中身を上書きして日時を戻す」も検出できる。
+    /// The change time. Even if the modification time is written back with `SetFileTime`, **this
+    /// advances**, so "overwrite the contents and restore the date" can also be detected.
     pub change_time: i64,
 }
 
-/// ファイルの署名検証を依頼する口。
+/// The entry for requesting signature verification of a file.
 ///
-/// **UI スレッドから呼んではならない。** 失効確認（CRL / OCSP）でネットワークに出るため、
-/// 実装は秒単位でブロックしうる（#1198 / #1206 / #1214 と同じ轍）。呼び出しは `JobManager` の
-/// ジョブスレッドからに限る。
+/// **Must not be called from the UI thread.** It goes out to the network for revocation checks (CRL
+/// / OCSP), so the implementation can block for seconds (the same trap as #1198 / #1206 / #1214).
+/// Calls are limited to the job thread of `JobManager`.
 pub trait SignatureVerifier: Send + Sync {
     fn verify(&self, path: &Path) -> Result<SignatureReport, AppError>;
 
-    /// 実体の目印を撮る。取れなければ `None`（＝突き合わせ不能）。
+    /// Takes a mark of the entity. `None` if it cannot be taken (= cannot be matched).
     ///
-    /// 署名検証と同じ trait に置いてあるのは、**この目印が要る理由が署名検証そのものだから**。
-    /// ハッシュは `FileSystem::open_read` のストリームから、署名は `WinVerifyTrust` が
-    /// パスから開き直したファイルから採るので、両者の間に差し替えられると別の実体の結果が
-    /// 1 行に並ぶ。呼び出し側は前後で撮って突き合わせる。
+    /// It is placed on the same trait as signature verification because **the reason this mark is
+    /// needed is signature verification itself**. The hash is taken from the stream of
+    /// `FileSystem::open_read`, and the signature from the file `WinVerifyTrust` reopened from the
+    /// path, so if it is replaced between the two, results for different entities line up in one
+    /// row. The caller takes it before and after and matches them.
     fn identity(&self, path: &Path) -> Option<FileIdentity>;
 }
 
-/// 通常 Authenticode 署名が付く形式か（拡張子で判定）。
+/// Whether it is a format that normally carries an Authenticode signature (decided by extension).
 ///
-/// **この判定が制御するのは「署名されていません」と言うかどうかだけで、署名の検出そのものは
-/// 拡張子に依存しない。** 署名が実際に付いていれば、どんな拡張子でも結果を出す。写真や
-/// テキストに対して毎回「署名されていません」と出すのは、事実ではあっても検証の役に立たない
-/// 雑音で、OS のプロパティシートも署名を持つファイルにしか「デジタル署名」タブを出さない。
+/// **What this decision controls is only whether to say "not signed"; the detection of the
+/// signature itself does not depend on the extension.** If a signature is actually attached, a
+/// result is given with any extension. Showing "not signed" every time for photos and text is true,
+/// but it is noise that is of no use for verification, and the OS property sheet too shows the
+/// "Digital Signatures" tab only for files that have a signature.
 pub fn is_normally_signed(name: &str) -> bool {
-    // 実行形式・インストーラー・スクリプト・パッケージ。配布物として受け取り、署名の有無が
-    // そのまま判断材料になるものだけを挙げる。
+    // Executables, installers, scripts, packages. Only the ones that are received as distributed
+    // files and whose signature presence is directly a basis for judgment are listed.
     const SIGNED_EXTENSIONS: &[&str] = &[
         "exe",
         "dll",
@@ -159,9 +167,9 @@ pub fn is_normally_signed(name: &str) -> bool {
 mod tests {
     use super::*;
 
-    /// 「署名が無い」と「対象外」だけが署名を持たない。**残りはすべて「署名はある」側**——
-    /// 取り違えると、改変されたファイル（`BadDigest`）を「署名されていません」と表示して
-    /// しまい、最も伝えるべき事実が消える。
+    /// Only "no signature" and "out of scope" have no signature. **All the rest are on the "has a
+    /// signature" side** -- if mixed up, a modified file (`BadDigest`) would be displayed as "not
+    /// signed", and the fact most worth conveying would vanish.
     #[test]
     fn only_missing_and_inapplicable_lack_a_signature() {
         for trust in [SignatureTrust::NoSignature, SignatureTrust::NotApplicable] {
@@ -198,8 +206,8 @@ mod tests {
         }
     }
 
-    /// 拡張子を持たないもの・データファイルは対象外。**ここが true に転ぶと、写真 1 枚ごとに
-    /// 「署名されていません」が並ぶ。**
+    /// Things without an extension and data files are out of scope. **If this turns true, "not
+    /// signed" lines up for every single photo.**
     #[test]
     fn data_files_are_not_normally_signed() {
         for name in [

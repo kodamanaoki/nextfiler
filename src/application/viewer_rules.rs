@@ -1,32 +1,34 @@
-//! `V`（閲覧）の拡張子別振り分けの解決（#1384）。
+//! Resolution of the per-extension dispatch of `V` (view) (#1384).
 //!
-//! 表そのもの（パターンの読み方・評価順・不完全な行の扱い）は
-//! [`LaunchRules`] が持ち、`X` / Enter の `[[open_rules]]`（#1358）と共有する。この型が足すのは
-//! **`V` に固有の 2 段構え**だけ——どれにも一致しなければ [`AppConfig::viewer_command`] へ
-//! フォールバックする、という [`ViewerConfig`](crate::domain::config::ViewerConfig) の構造である。
+//! The table itself (how patterns are read, the evaluation order, the treatment of incomplete rows)
+//! is held by [`LaunchRules`] and shared with the `[[open_rules]]` of `X` / Enter (#1358). All this
+//! type adds is **the two-step structure specific to `V`** -- falling back to
+//! [`AppConfig::viewer_command`] when nothing matches, which is the structure of
+//! [`ViewerConfig`](crate::domain::config::ViewerConfig).
 //!
-//! 「一致した行が無く、フォールバックも未登録」は [`resolve`](ViewerDispatch::resolve) が
-//! `None` を返し、呼び出し側が**未登録とは別の理由**で断る（同じ理由に畳むと、ルールを
-//! 登録している利用者へ「ビューアーが未登録です」という事実と違う案内が出る）。
+//! "No row matched and the fallback is not registered" makes [`resolve`](ViewerDispatch::resolve)
+//! return `None`, and the caller refuses for a **reason different from "not registered"** (if
+//! folded into the same reason, a user who has registered rules would be given the guidance "no
+//! viewer is registered", which is not the fact).
 
 use crate::application::launch_rules::LaunchRules;
 use crate::domain::config::AppConfig;
 
-/// `V` の振り分け表とフォールバック（#1384）。
+/// The dispatch table of `V` and the fallback (#1384).
 pub struct ViewerDispatch {
-    /// `[[viewer.rules]]` を登録順に読んだ表。
+    /// The table read from `[[viewer.rules]]` in registration order.
     rules: LaunchRules,
-    /// どれにも一致しなかったときの前置き（`[viewer] command`）。
+    /// The prefix used when nothing matched (`[viewer] command`).
     ///
-    /// **表の側と同じ「並び」の形で持つ**（#1919）。`[viewer] command` は 1 本しか書けない
-    /// ので中身は必ず 1 件だが、返り値の型を揃えておけば呼び出し側が「振り分けで決まったのか
-    /// フォールバックなのか」で分岐せずに済む——分岐が要ると、選択メニューを出す判断が
-    /// 2 か所に増える。
+    /// **Held in the same "sequence" form as the table side** (#1919). Only one `[viewer] command`
+    /// can be written, so its content is always one entry, but if the return type is aligned the
+    /// caller does not need to branch on "was it decided by dispatch or is it the fallback" -- if a
+    /// branch were needed, the decision to show the selection menu would be in two places.
     fallback: Option<Vec<String>>,
 }
 
 impl ViewerDispatch {
-    /// 設定から振り分け表を組む。
+    /// Builds the dispatch table from the settings.
     pub fn from_config(config: &AppConfig) -> Self {
         Self {
             rules: LaunchRules::from_rules(config.viewer_rules()),
@@ -34,20 +36,23 @@ impl ViewerDispatch {
         }
     }
 
-    /// 振り分けもフォールバックも 1 件も無いか（＝ビューアーが未登録）。
+    /// Whether there is neither a dispatch entry nor a fallback (= no viewer is registered).
     pub fn is_empty(&self) -> bool {
         self.rules.is_empty() && self.fallback.is_none()
     }
 
-    /// `file_name` を開く前置きの**並び**。一致する行もフォールバックも無ければ `None`。
+    /// The **sequence** of prefixes to open `file_name` with. `None` if there is neither a matching
+    /// row nor a fallback.
     ///
-    /// 2 件以上なら `V` も実行時に選択メニューを出す（#1919）。**`X` / Enter 側と同じ意味に
-    /// してある**のが要点で、同じ `LaunchRuleConfig` の行が器によって違う読まれ方をすると、
-    /// 共有の編集ダイアログで 2 件目を足したのに `V` では黙って 1 つ目しか使われない、という
-    /// 説明の付かない差が生まれる。
+    /// If there are two or more, `V` also shows a selection menu at run time (#1919). The key point
+    /// is that **it is given the same meaning as the `X` / Enter side**: if a row of the same
+    /// `LaunchRuleConfig` were read differently depending on the container, then having added a
+    /// second entry in the shared edit dialog, only the first would silently be used by `V` -- an
+    /// inexplicable difference would arise.
     ///
-    /// 引数は**表示名**（`FileItem::name`）で、大文字小文字は無視する。フルパスを渡しては
-    /// いけない——`*.txt` のようなマスクは全体一致なので、`C:\dir\a.txt` を渡すと当たらない。
+    /// The argument is the **display name** (`FileItem::name`), and case is ignored. A full path
+    /// must not be passed -- a mask like `*.txt` is a whole match, so passing `C:\dir\a.txt` would
+    /// not match.
     pub fn resolve(&self, file_name: &str) -> Option<&[String]> {
         self.rules.resolve(file_name).or(self.fallback.as_deref())
     }
@@ -58,7 +63,7 @@ mod tests {
     use super::*;
     use crate::domain::config::{LaunchRuleConfig, ViewerConfig};
 
-    /// `[viewer]` セクションを組む。`rules` は (パターン, 前置き) の並び。
+    /// Builds a `[viewer]` section. `rules` is a sequence of (pattern, prefix).
     fn config(command: Option<&str>, rules: &[(&str, &str)]) -> AppConfig {
         AppConfig {
             viewer: Some(ViewerConfig {
@@ -78,14 +83,16 @@ mod tests {
         }
     }
 
-    /// 解決結果を `&str` の並びで見る（表側のテストと同じ読み方）。
+    /// Looks at the resolution result as a sequence of `&str` (the same reading as the table-side
+    /// tests).
     fn resolved<'a>(dispatch: &'a ViewerDispatch, file_name: &str) -> Option<Vec<&'a str>> {
         dispatch
             .resolve(file_name)
             .map(|commands| commands.iter().map(String::as_str).collect())
     }
 
-    /// `[viewer]` セクションごと無い旧 config は「振り分けなし・未登録」（#1384 以前と同じ）。
+    /// An old config without even the `[viewer]` section is "no dispatch, not registered" (the same
+    /// as before #1384).
     #[test]
     fn a_config_without_the_viewer_section_dispatches_nothing() {
         let dispatch = ViewerDispatch::from_config(&AppConfig::default());
@@ -94,7 +101,8 @@ mod tests {
         assert_eq!(resolved(&dispatch, "a.txt"), None);
     }
 
-    /// ルールが 1 件も無ければ、どのファイルでもフォールバックが出る（#855 の挙動そのまま）。
+    /// If there is no rule at all, the fallback comes out for any file (the behavior of #855 as it
+    /// is).
     #[test]
     fn without_rules_every_file_falls_back_to_the_single_command() {
         let dispatch = ViewerDispatch::from_config(&config(Some("v.exe"), &[]));
@@ -104,11 +112,11 @@ mod tests {
         assert_eq!(resolved(&dispatch, "b.bin"), Some(vec!["v.exe"]));
     }
 
-    /// `[[viewer.rules]]` が**登録順のまま**表へ渡っている（先頭一致が勝つ）。
+    /// `[[viewer.rules]]` is handed to the table **in registration order** (the first match wins).
     ///
-    /// パターンの読み方そのものは [`LaunchRules`] のテストが縛る。ここが見ているのは
-    /// 「`[viewer]` の行がその表へ正しく載っているか」で、配線が逆順・重複になっても
-    /// 表側のテストは緑のままになる。
+    /// How patterns are read is itself bound by the tests of [`LaunchRules`]. What is looked at
+    /// here is "whether the rows of `[viewer]` are placed on that table correctly"; even if the
+    /// wiring were reversed or duplicated, the table-side tests would stay green.
     #[test]
     fn viewer_rules_reach_the_table_in_order() {
         let dispatch = ViewerDispatch::from_config(&config(
@@ -120,7 +128,7 @@ mod tests {
         assert_eq!(resolved(&dispatch, "readme.txt"), Some(vec!["editor.exe"]));
     }
 
-    /// 未マッチはフォールバックへ落ちる。フォールバックが無ければ `None`。
+    /// A non-match falls to the fallback. `None` if there is no fallback.
     #[test]
     fn an_unmatched_name_falls_back_and_then_gives_up() {
         let with_fallback =
@@ -130,19 +138,20 @@ mod tests {
         let without_fallback = ViewerDispatch::from_config(&config(None, &[("*.log", "tail.exe")]));
         assert!(
             !without_fallback.is_empty(),
-            "ルールがあるので「未登録」ではない"
+            "there are rules, so it is not \"not registered\""
         );
         assert_eq!(
             resolved(&without_fallback, "a.png"),
             None,
-            "一致もフォールバックも無い場合は未登録とは別の理由で断らせる"
+            "when there is neither a match nor a fallback, refuse for a reason different from not registered"
         );
     }
 
-    /// **`;` が区切りとして効かない書き方は黙ってフォールバックへ落ちる**（#1384 の代償）。
+    /// **A way of writing in which `;` does not work as a separator silently falls to the
+    /// fallback** (the cost of #1384).
     ///
-    /// 表の側は「当たらない」までしか言えないので、`V` から見たときに何が起きるか
-    /// ——0 件表示ではなくフォールバック起動——はここで固定する。
+    /// The table side can only say "does not match", so what happens when seen from `V`
+    /// -- the fallback is launched rather than a 0-item display -- is pinned here.
     #[test]
     fn a_pattern_that_cannot_match_falls_back_silently() {
         let dispatch =
@@ -155,7 +164,8 @@ mod tests {
         );
     }
 
-    /// パターンか前置きを欠く行は振り分けに効かない（`AppConfig::viewer_rules` が落とす）。
+    /// A row lacking the pattern or the prefix has no effect on dispatch (`AppConfig::viewer_rules`
+    /// drops it).
     #[test]
     fn incomplete_rules_are_dropped() {
         let config = AppConfig {
@@ -191,16 +201,17 @@ mod tests {
         assert_eq!(
             resolved(&dispatch, "app.log"),
             Some(vec!["tail.exe"]),
-            "前置きが空白のみの行は飛ばして、その後ろの完全な行が当たる"
+            "a row whose prefix is whitespace only is skipped, and the complete row after it matches"
         );
         assert_eq!(resolved(&dispatch, "other.txt"), None);
     }
 
-    /// `[[viewer.rules]]` の行に 2 件目以降を書くと、`V` にもそのまま並びで届く（#1919）。
+    /// When a second or later entry is written in a row of `[[viewer.rules]]`, it also reaches `V`
+    /// as it is, in a sequence (#1919).
     ///
-    /// **`X` / Enter 側と同じ意味**であることをここで固定する。器が違っても行の読み方は
-    /// 1 つ、という共有型の前提が崩れると、同じ編集ダイアログで足した 2 件目が片方でしか
-    /// 効かない。
+    /// Pins here that it has **the same meaning as the `X` / Enter side**. If the premise of the
+    /// shared type, that the way of reading a row is one even if the container differs, broke, the
+    /// second entry added in the same edit dialog would work for only one of them.
     #[test]
     fn a_viewer_rule_can_carry_several_commands() {
         let config = AppConfig {
@@ -223,7 +234,7 @@ mod tests {
         assert_eq!(
             resolved(&dispatch, "a.png"),
             Some(vec!["fallback.exe"]),
-            "フォールバックは 1 件のまま（`[viewer] command` は 1 本しか書けない）"
+            "the fallback stays one entry (only one `[viewer] command` can be written)"
         );
     }
 }

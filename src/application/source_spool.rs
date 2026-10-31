@@ -1,23 +1,25 @@
-//! 出所を一時ファイルへ読み切る（#2796）。
+//! Reads the source fully into a temporary file (#2796).
 //!
-//! 同一インスタンスの中で運ぶとき、出所の読み取りを開いたままでは書き込みを始められない FS
-//! （[`WritableFileSystem::needs_source_closed_before_write`]。WPD）のために、ストリーミング転送が
-//! 出所を先に読み切って reader を閉じられるようにする。
+//! When carrying within the same instance, for an FS that cannot start writing while the source
+//! read is still open ([`WritableFileSystem::needs_source_closed_before_write`]; WPD), this lets a
+//! streaming transfer read the source first and close the reader.
 //!
-//! 分割・結合（`file_split`）からも使う（#2800）。
+//! It is also used from split / join (`file_split`) (#2800).
 //!
-//! [`WritableFileSystem::needs_source_closed_before_write`]: crate::domain::file_system::WritableFileSystem::needs_source_closed_before_write
+//! [`WritableFileSystem::needs_source_closed_before_write`]:
+//! crate::domain::file_system::WritableFileSystem::needs_source_closed_before_write
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 
 use crate::domain::error::AppError;
 
-/// `reader` を最後まで一時ファイルへ写し、先頭へ巻き戻した `(ファイル, 長さ)` を返す。
+/// Copies `reader` to the end into a temporary file, and returns `(file, length)` rewound to the
+/// start.
 ///
-/// チャンクごとに `is_cancelled` を確かめ、立っていれば [`AppError::OperationCancelled`] を返す
-/// （一時ファイルは drop で消える）。`progress` には**ここまでに読んだ累計バイト数**を渡す。
-/// I/O の失敗は [`AppError::Io`]。
+/// Checks `is_cancelled` per chunk and, if set, returns [`AppError::OperationCancelled`] (the
+/// temporary file is removed on drop). `progress` is given **the cumulative number of bytes read so
+/// far**. An I/O failure is [`AppError::Io`].
 pub(crate) fn spool_source(
     reader: &mut dyn Read,
     is_cancelled: &dyn Fn() -> bool,
@@ -29,10 +31,12 @@ pub(crate) fn spool_source(
     Ok((file, total))
 }
 
-/// `reader` を最後まで `file` の**現在位置から**追記し、この呼び出しで読んだバイト数を返す。
+/// Appends `reader` to the end **from the current position** of `file`, and returns the number of
+/// bytes read in this call.
 ///
-/// 巻き戻しはしない。`progress` にはこの呼び出しの中での累計を渡す。キャンセルは各チャンクの前に
-/// 確かめ、立っていれば [`AppError::OperationCancelled`]。I/O の失敗は [`AppError::Io`]。
+/// It does not rewind. `progress` is given the cumulative total within this call. Cancellation is
+/// checked before each chunk and, if set, [`AppError::OperationCancelled`]. An I/O failure is
+/// [`AppError::Io`].
 pub(crate) fn spool_into(
     reader: &mut dyn Read,
     file: &mut File,
@@ -62,8 +66,9 @@ mod tests {
     use std::cell::Cell;
     use std::io::Cursor;
 
-    /// 中身がそのまま先頭から読め、長さと進捗の最終値が一致する。
-    /// 落ちる条件: 巻き戻しを忘れる（先頭から読めない）／長さ・累計がずれる。
+    /// The contents can be read as they are from the start, and the length and the final value of
+    /// progress match. Failure condition: forgetting to rewind (cannot read from the start) / the
+    /// length or the cumulative total is off.
     #[test]
     fn spools_everything_and_rewinds() {
         let data: Vec<u8> = (0..20_000u32).map(|i| (i % 251) as u8).collect();
@@ -73,14 +78,18 @@ mod tests {
             spool_source(&mut reader, &|| false, &mut |n| seen.push(n)).expect("spool");
         assert_eq!(len, data.len() as u64);
         assert_eq!(seen.last().copied(), Some(len));
-        assert!(seen.windows(2).all(|w| w[0] < w[1]), "進捗は単調増加");
+        assert!(
+            seen.windows(2).all(|w| w[0] < w[1]),
+            "progress increases monotonically"
+        );
         let mut back = Vec::new();
         file.read_to_end(&mut back).unwrap();
         assert_eq!(back, data);
     }
 
-    /// 途中でキャンセルが立つと `OperationCancelled` で止まり、以降は読まない。
-    /// 落ちる条件: キャンセルを見ずに最後まで読む／別のエラーに化ける。
+    /// If cancellation is set partway it stops with `OperationCancelled` and reads no more
+    /// afterwards. Failure condition: reading to the end without looking at cancellation / turning
+    /// into a different error.
     #[test]
     fn cancel_while_spooling_writes_nothing() {
         let mut reader = Cursor::new(vec![7u8; 100_000]);
@@ -93,13 +102,14 @@ mod tests {
         assert!(matches!(res, Err(AppError::OperationCancelled)));
         assert!(
             reader.position() < 100_000,
-            "キャンセル後に読み続けていない: {}",
+            "not still reading after cancellation: {}",
             reader.position()
         );
     }
 
-    /// 既存の中身の後ろへ追記し、戻り値はその呼び出しで読んだ長さだけ。
-    /// 落ちる条件: 先頭から上書きする／戻り値が累計になる。
+    /// Appends after the existing contents, and the return value is only the length read in that
+    /// call. Failure condition: overwriting from the start / the return value becoming the
+    /// cumulative total.
     #[test]
     fn spool_into_appends_at_current_position() {
         use std::io::{Seek, SeekFrom, Write};
