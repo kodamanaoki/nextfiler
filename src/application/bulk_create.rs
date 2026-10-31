@@ -1,71 +1,77 @@
-//! ファイル一括作成（#2678）の名前の組み立てと、作成前の判定。
+//! Name building for bulk file creation (#2678) and the checks before creating.
 //!
-//! 名前は「前置き + ゼロ埋めの番号 + 後置き + 拡張子」。連番の考え方は一括リネームの
-//! 連番トークン `{counter}`（#937 / #1386。[`crate::application::rename_tokens`]）に合わせてある
-//! ——桁数はゼロ埋めの**最小**桁数で、溢れた番号は切り詰めない。
+//! A name is "prefix + zero-padded number + suffix + extension". The idea of the numbering follows
+//! the bulk rename counter token `{counter}` (#937 / #1386; [`crate::application::rename_tokens`])
+//! -- the digit count is the **minimum** width of the zero padding, and a number that overflows it
+//! is not truncated.
 //!
-//! 番号は 1 つずつ異なるので、同じバッチの中で名前が重なることは無い。判定が見るのは
-//! 「既にある名前と重なるか」と「作れる綴りか」の 2 つだけ。
+//! Each number is different, so names never collide within the same batch. The checks look at only
+//! two things: "does it collide with an existing name" and "is it a spelling that can be created".
 //!
-//! 既にある名前の集合は呼び出し側が渡す（[`ExistingNames`]）。ここでは I/O をしない——
-//! ローカルの物理フォルダーには SMB の共有も含まれ、名前ごとに `exists` を叩くと UI が
-//! 数十秒止まりうる（`project_ui_thread_stall`）。集合に無い既存ファイルは、作成ジョブの
-//! 排他的な作成が既存を変えずに失敗として数える。
+//! The set of existing names is passed in by the caller ([`ExistingNames`]). No I/O is done here --
+//! a local physical folder includes SMB shares, and calling `exists` for every name can freeze the
+//! UI for tens of seconds (`project_ui_thread_stall`). An existing file that is not in the set is
+//! counted as a failure by the exclusive creation of the create job, without changing the existing
+//! file.
 
 use crate::application::batch_rename::MAX_ZERO_PAD_WIDTH;
 use std::collections::HashSet;
 
-/// 1 回に作れる件数の上限。
+/// The maximum number of files that can be created at once.
 ///
-/// 上限が無いと、桁を打ち間違えただけで数十万件の作成を投げられる。プレビューも件数ぶんの
-/// 行を作るので、ここで頭打ちにする。
+/// Without a limit, a single mistyped digit could submit the creation of hundreds of thousands of
+/// files. The preview also builds a row per file, so the count is capped here.
 pub const MAX_BULK_CREATE_COUNT: usize = 1000;
 
-/// 一括作成の名前の書式と件数。
+/// The name format and count for bulk creation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BulkCreateSpec {
-    /// 番号の前に置く文字列。
+    /// The string placed before the number.
     pub prefix: String,
-    /// 番号の後ろ（拡張子の手前）に置く文字列。
+    /// The string placed after the number (before the extension).
     pub suffix: String,
-    /// 先頭ドット付きの拡張子（`".txt"`）か空。[`normalize_extension`] を通した値を渡すこと。
+    /// An extension with a leading dot (`".txt"`) or empty. Pass a value that went through
+    /// [`normalize_extension`].
     pub extension: String,
-    /// 最初の番号。
+    /// The first number.
     pub start: u64,
-    /// ゼロ埋めの最小桁数（`0` ならゼロ埋めしない）。[`MAX_ZERO_PAD_WIDTH`] で頭打ち。
+    /// The minimum width of the zero padding (`0` means no zero padding). Capped at
+    /// [`MAX_ZERO_PAD_WIDTH`].
     pub width: usize,
-    /// 作る件数（1〜[`MAX_BULK_CREATE_COUNT`]）。
+    /// The number of files to create (1 to [`MAX_BULK_CREATE_COUNT`]).
     pub count: usize,
 }
 
-/// 書式そのものが受け付けられない理由。
+/// The reason the format itself cannot be accepted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BulkCreateSpecError {
-    /// 件数が 0 か上限を超える。
+    /// The count is 0 or exceeds the limit.
     CountOutOfRange,
-    /// 開始値から件数ぶん進めると番号が `u64` を溢れる。
+    /// Advancing from the start value by the count overflows the number past `u64`.
     NumberOverflow,
 }
 
-/// 1 件の名前の判定。
+/// The verdict for one name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BulkNameStatus {
-    /// 作れる。
+    /// It can be created.
     Create,
-    /// 既にある名前と重なる。
+    /// It collides with an existing name.
     Exists,
-    /// Windows のファイル名にならない（使えない文字・予約デバイス名・末尾のドット／空白・長すぎる）。
+    /// It would not be a Windows file name (unusable characters, a reserved device name, a trailing
+    /// dot or space, too long).
     Invalid,
 }
 
-/// プレビューの 1 行。
+/// One row of the preview.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BulkNamePlanEntry {
     pub name: String,
     pub status: BulkNameStatus,
 }
 
-/// 作成先に既にある名前の集合。大文字小文字を区別せずに照合する（Windows の名前の同一性）。
+/// The set of names that already exist in the destination. Matched case-insensitively (the identity
+/// of names on Windows).
 #[derive(Debug, Clone, Default)]
 pub struct ExistingNames(HashSet<String>);
 
@@ -88,8 +94,8 @@ impl ExistingNames {
     }
 }
 
-/// 利用者が打った拡張子を `".txt"` の形へそろえる。前後の空白を落とし、ドットが無ければ
-/// 付ける。空（ドットだけを含む）なら空。
+/// Aligns the extension the user typed to the form `".txt"`. Trims surrounding whitespace and adds
+/// the dot if missing. Empty (including a lone dot) becomes empty.
 pub fn normalize_extension(input: &str) -> String {
     let trimmed = input.trim();
     let body = trimmed.trim_start_matches('.');
@@ -101,14 +107,15 @@ pub fn normalize_extension(input: &str) -> String {
 }
 
 impl BulkCreateSpec {
-    /// 作る名前を番号順に返す。
+    /// Returns the names to create in numeric order.
     pub fn names(&self) -> Result<Vec<String>, BulkCreateSpecError> {
         if self.count == 0 || self.count > MAX_BULK_CREATE_COUNT {
             return Err(BulkCreateSpecError::CountOutOfRange);
         }
-        // 最後の番号が溢れる書式は受け付けない。一括リネームの連番のように飽和させると、上限で
-        // 同じ番号が続き、モジュール doc の「バッチ内で名前が重ならない」が崩れる——プレビューは
-        // 全行「作成」なのに、ジョブが 2 件目以降を `AlreadyExists` で落とす。
+        // A format whose last number overflows is not accepted. Saturating it, like the counter of
+        // bulk rename, would make the same number repeat at the limit and break the module doc's
+        // "names do not collide within a batch" -- the preview would show every row as "create",
+        // while the job would drop the second and later ones with `AlreadyExists`.
         if self.start.checked_add(self.count as u64 - 1).is_none() {
             return Err(BulkCreateSpecError::NumberOverflow);
         }
@@ -125,10 +132,10 @@ impl BulkCreateSpec {
     }
 }
 
-/// 書式から名前を組み、1 件ずつ判定する。
+/// Builds the names from the format and checks them one by one.
 ///
-/// 使えない綴りを先に見る（[`is_generatable_name`]）——既にある名前と重なっていても、
-/// 作れない名前であることのほうが直し方を語る。
+/// Unusable spellings are checked first ([`is_generatable_name`]) -- even if a name also collides
+/// with an existing one, the fact that it cannot be created tells the user how to fix it.
 ///
 /// [`is_generatable_name`]: crate::domain::file_name::is_generatable_name
 pub fn plan(
@@ -151,10 +158,10 @@ pub fn plan(
         .collect())
 }
 
-/// プレビューのとおりに実行してよいか。1 件でも作れない行があれば偽。
+/// Whether it is fine to run exactly as previewed. False if even one row cannot be created.
 ///
-/// 作れる分だけ作る形にはしない——利用者が見たプレビューと結果の件数が食い違い、番号の
-/// 抜けた連番が黙って残る。
+/// It is not made to create only what can be created -- the count of the preview the user saw would
+/// diverge from the result, and a numbering with missing numbers would silently remain.
 pub fn is_executable(plan: &[BulkNamePlanEntry]) -> bool {
     !plan.is_empty() && plan.iter().all(|e| e.status == BulkNameStatus::Create)
 }
@@ -188,7 +195,7 @@ mod tests {
                 "memo_011_draft.txt"
             ]
         );
-        // 桁数 0 はゼロ埋めしない。拡張子が空なら付けない。
+        // A width of 0 means no zero padding. If the extension is empty, it is not appended.
         let s = BulkCreateSpec {
             extension: String::new(),
             ..spec("a", 1, 0, 2)
@@ -196,7 +203,7 @@ mod tests {
         assert_eq!(s.names().unwrap(), vec!["a1", "a2"]);
     }
 
-    /// 桁数を超えた番号は切り詰めない（一括リネームの連番と同じ）。
+    /// A number beyond the width is not truncated (the same as the counter of bulk rename).
     #[test]
     fn width_overflow_keeps_digits() {
         assert_eq!(
@@ -205,8 +212,9 @@ mod tests {
         );
     }
 
-    /// 番号が溢れる書式は拒否する（飽和させると同じ名前が続き、プレビューと結果が食い違う）。
-    /// 最後の番号がちょうど上限なら受け付ける。
+    /// A format whose numbers overflow is rejected (saturating would repeat the same name, and the
+    /// preview and the result would diverge). It is accepted if the last number is exactly the
+    /// limit.
     #[test]
     fn overflowing_numbers_are_rejected_instead_of_repeating() {
         assert_eq!(
@@ -240,15 +248,17 @@ mod tests {
     #[test]
     fn reserved_or_trailing_dot_is_invalid() {
         let existing = ExistingNames::default();
-        // `COM` + 1 は予約デバイス名 `COM1`（拡張子付きでも作れない）。
+        // `COM` + 1 is the reserved device name `COM1` (it cannot be created even with an
+        // extension).
         let p = plan(&spec("COM", 1, 1, 2), &existing).unwrap();
         assert_eq!(p[0].status, BulkNameStatus::Invalid);
-        // `COM10` は予約名ではない。
+        // `COM10` is not a reserved name.
         assert_eq!(
             plan(&spec("COM", 10, 1, 1), &existing).unwrap()[0].status,
             BulkNameStatus::Create
         );
-        // 拡張子が空で後置きが `.` で終わると、末尾のドットを通常名前空間が落とす。
+        // If the extension is empty and the suffix ends with `.`, the normal namespace drops the
+        // trailing dot.
         let s = BulkCreateSpec {
             suffix: ".".to_string(),
             extension: String::new(),
@@ -258,14 +268,15 @@ mod tests {
             plan(&s, &existing).unwrap()[0].status,
             BulkNameStatus::Invalid
         );
-        // 使えない文字。
+        // Unusable characters.
         assert_eq!(
             plan(&spec("a?", 1, 0, 1), &existing).unwrap()[0].status,
             BulkNameStatus::Invalid
         );
     }
 
-    /// 既存と重なり、かつ作れない名前は「作れない」を示す（直し方を語るのはそちら）。
+    /// A name that both collides with an existing one and cannot be created is reported as "cannot
+    /// be created" (that is what tells how to fix it).
     #[test]
     fn invalid_wins_over_exists() {
         let existing = ExistingNames::from_names(["com1.txt"]);

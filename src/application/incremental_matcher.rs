@@ -1,21 +1,25 @@
-//! インクリメンタルサーチの照合規則（#864 / #1469）。
+//! Matching rules of incremental search (#864 / #1469).
 //!
-//! `Shift+[A-Z]` で始まるリスト内検索（`docs/dev/specs/operations/incremental_search.md`）が
-//! 「この表示名は今のクエリに該当するか」を判断する**唯一の場所**。
+//! The **only place** where in-list search starting with `Shift+[A-Z]`
+//! (`docs/dev/specs/operations/incremental_search.md`) decides "does this display name match the
+//! current query".
 //!
-//! 判定は元々 `SearchController` の順方向・逆方向の走査と、検索開始時の「現在の項目が既に
-//! 該当するか」の 3 か所へ `starts_with` が直接書かれていた。migemo の分岐をそのまま足すと、
-//! 入口を 1 つ増やすたびに同じ取りこぼしが再発する（#1274 で同型の失敗をした）ので、規則を
-//! この型に閉じて 3 か所はここを呼ぶだけにしてある。
+//! This decision used to be written as a direct `starts_with` in three places: the forward and
+//! backward scans of `SearchController`, and the check at the start of a search of whether the
+//! current item already matches. Adding a migemo branch as it was would reintroduce the same
+//! omission every time an entry point is added (#1274 failed in the same way), so the rules are
+//! closed in this type and the three places only call it.
 //!
-//! （呼び出し元の名前は本文で示すだけに留める。application から presentation へは
-//! doc リンクであっても向けない。）
+//! (The names of the callers are only given in prose. The application layer must not point at
+//! presentation, even through a doc link.)
 //!
-//! migemo 辞書が無い・無効・候補が多すぎるときは、**従来と同一の ASCII 前方一致**に落ちる。
+//! When the migemo dictionary is missing, disabled, or has too many candidates, matching falls back
+//! to **the same ASCII prefix match as before**.
 //!
-//! [`IncrementalMatchMode`] で該当の取り方を切り替える。既定の [`Prefix`](IncrementalMatchMode::Prefix)
-//! は表示名の先頭からの一致（前方一致であって部分一致ではない）、
-//! [`Substring`](IncrementalMatchMode::Substring) は名前中のどこかへの一致を該当とする。
+//! [`IncrementalMatchMode`] switches how a match is taken. The default,
+//! [`Prefix`](IncrementalMatchMode::Prefix), is a match from the start of the display name (a
+//! prefix match, not a substring match), and [`Substring`](IncrementalMatchMode::Substring) counts
+//! a match anywhere in the name as a hit.
 
 use crate::application::migemo::{
     CandidateSet, MigemoDictionary, candidates, normalize_for_match, source_span,
@@ -23,21 +27,22 @@ use crate::application::migemo::{
 use crate::domain::config::IncrementalSearchConfig;
 use std::ops::Range;
 
-/// インクリメンタルサーチの該当判定の方式（#1469）。
+/// The method of deciding a hit in incremental search (#1469).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum IncrementalMatchMode {
-    /// 表示名の先頭からの一致（既定）。
+    /// A match from the start of the display name (default).
     #[default]
     Prefix,
-    /// 表示名中のどこかへの一致。
+    /// A match anywhere in the display name.
     Substring,
 }
 
 impl IncrementalMatchMode {
-    /// 設定から方式を決める。`None`・未設定・空値は [`Prefix`](Self::Prefix)。
-    /// 綴りが不明な値は警告を出したうえで [`Prefix`](Self::Prefix) へ落ちる
-    /// （#1446 と同じ理由——不正値がこの 1 項目だけを既定へ落とし、`AppConfig` 全体の
-    /// デシリアライズを道連れにしない）。
+    /// Decides the method from the settings. `None`, unset and empty values are
+    /// [`Prefix`](Self::Prefix). A value with an unknown spelling falls back to
+    /// [`Prefix`](Self::Prefix) after a warning (for the same reason as #1446 -- an invalid value
+    /// should reset only this one item to its default, and not drag down the deserialization of the
+    /// whole `AppConfig`).
     pub fn from_config(cfg: Option<&IncrementalSearchConfig>) -> Self {
         let Some(mode) = cfg.and_then(|cfg| cfg.match_mode.as_deref()) else {
             return Self::Prefix;
@@ -46,32 +51,36 @@ impl IncrementalMatchMode {
             "prefix" => Self::Prefix,
             "substring" => Self::Substring,
             other => {
-                log::warn!("incremental_search.match_mode の値が不明: {other}（prefix へ既定）");
+                log::warn!(
+                    "unknown value of incremental_search.match_mode: {other} (defaulting to prefix)"
+                );
                 Self::Prefix
             }
         }
     }
 }
 
-/// クエリ 1 つ分の照合器。
+/// A matcher for a single query.
 ///
-/// クエリが変わったときだけ組み直す。表示名 1 件ごとに辞書を引くと、1,000 件のフォルダーで
-/// 1 キー入力あたり 1,000 回の辞書引きになる。
+/// Rebuilt only when the query changes. Looking up the dictionary for every display name would mean
+/// 1,000 dictionary lookups per key press in a folder of 1,000 items.
 #[derive(Debug)]
 pub struct IncrementalMatcher {
-    /// 小文字化済みのクエリ。ASCII 一致（従来の挙動）に使う。
+    /// The lowercased query. Used for the ASCII match (the conventional behavior).
     query_lower: String,
-    /// migemo の候補集合。辞書が無い・候補が多すぎる場合は `None`。
+    /// The migemo candidate set. `None` when there is no dictionary or there are too many
+    /// candidates.
     candidates: Option<CandidateSet>,
-    /// 該当判定の方式。
+    /// The method of deciding a hit.
     mode: IncrementalMatchMode,
 }
 
 impl IncrementalMatcher {
-    /// クエリと（あれば）辞書、該当判定の方式から照合器を組む。
+    /// Builds a matcher from the query, the dictionary (if any) and the method of deciding a hit.
     pub fn new(query: &str, dict: Option<&MigemoDictionary>, mode: IncrementalMatchMode) -> Self {
-        // 表示名側と同じ正規形にしておく（クエリは `A-Z` 由来なので実質は小文字化だけだが、
-        // 比べる 2 つを別の関数で作らないほうが後で食い違わない）。
+        // Align to the same normal form as the display-name side (the query comes from `A-Z`, so it
+        // is effectively just lowercasing, but not building the two things being compared with
+        // different functions keeps them from diverging later).
         let query_lower = normalize_for_match(query);
         let candidates = dict.and_then(|dict| candidates::build(&query_lower, dict));
         Self {
@@ -81,7 +90,7 @@ impl IncrementalMatcher {
         }
     }
 
-    /// クエリの無い照合器。検索していない間の置き場所。
+    /// A matcher with no query. A placeholder while no search is running.
     pub fn empty() -> Self {
         Self {
             query_lower: String::new(),
@@ -90,15 +99,15 @@ impl IncrementalMatcher {
         }
     }
 
-    /// 正規化済みキー `name_key` 上での一致範囲を探す。
+    /// Finds the match range on the normalized key `name_key`.
     ///
-    /// - [`Prefix`](IncrementalMatchMode::Prefix): ASCII 前方一致（`0..query.len()`）と
-    ///   migemo の `longest_at(key, 0)` のうち長い方。
-    /// - [`Substring`](IncrementalMatchMode::Substring): 各 char 境界 `s` について ASCII
-    ///   （`key[s..].starts_with(query)`）と migemo の `longest_at(key, s)` を見て、
-    ///   **最も左**の開始位置を採る。同じ開始位置なら長い方。
+    /// - [`Prefix`](IncrementalMatchMode::Prefix): the longer of the ASCII prefix match
+    ///   (`0..query.len()`) and migemo's `longest_at(key, 0)`.
+    /// - [`Substring`](IncrementalMatchMode::Substring): for each char boundary `s`, looks at ASCII
+    ///   (`key[s..].starts_with(query)`) and migemo's `longest_at(key, s)`, and takes
+    ///   the **leftmost** start position. For the same start position, the longer one.
     ///
-    /// 空クエリは常に `0..0`（従来どおり全一致）。
+    /// An empty query is always `0..0` (everything matches, as before).
     fn find_key(&self, name_key: &str) -> Option<Range<usize>> {
         if self.query_lower.is_empty() {
             return Some(0..0);
@@ -142,8 +151,9 @@ impl IncrementalMatcher {
                         (None, None) => None,
                     };
                     if let Some(end) = end {
-                        // 最も左の開始位置を優先。既に見つけていれば、それより右の開始位置は
-                        // 見る必要が無い（左優先が確定した時点で打ち切ってよい）。
+                        // The leftmost start position takes priority. Once one has been found,
+                        // start positions to its right need not be looked at (the scan may stop as
+                        // soon as the left priority is settled).
                         if let Some(current) = &best {
                             if current.start < start {
                                 break;
@@ -160,36 +170,36 @@ impl IncrementalMatcher {
         }
     }
 
-    /// 表示名 `name` が現在のクエリに該当するか。
+    /// Whether the display name `name` matches the current query.
     ///
-    /// 大文字小文字は区別せず、Unicode の合成形も揃えてから比べる
-    /// （[`normalize_for_match`]）。migemo の候補があれば、ASCII 一致に
-    /// **加えて**候補一致でも該当とする（従来当たっていた名前が当たらなくなることはない）。
+    /// Case is ignored, and Unicode composed forms are aligned before comparing
+    /// ([`normalize_for_match`]). If there are migemo candidates, a candidate match counts as a hit
+    /// **in addition to** the ASCII match (a name that used to match never stops matching).
     pub fn matches(&self, name: &str) -> bool {
         self.find_key(&normalize_for_match(name)).is_some()
     }
 
-    /// 表示名 `name` の中で現在のクエリに該当する範囲（元の `name` 上のバイト範囲）。
-    /// 該当しなければ `None`。
+    /// The range within the display name `name` that matches the current query (a byte range on the
+    /// original `name`). `None` if it does not match.
     pub fn match_span(&self, name: &str) -> Option<Range<usize>> {
         let name_key = normalize_for_match(name);
         let key_range = self.find_key(&name_key)?;
         Some(source_span(name, key_range))
     }
 
-    /// migemo の候補集合を持っているか（テストと診断用）。
+    /// Whether it holds a migemo candidate set (for tests and diagnostics).
     pub fn has_migemo_candidates(&self) -> bool {
         self.candidates.is_some()
     }
 
-    /// クエリを持っているか（空でないか）。
+    /// Whether it has a query (is non-empty).
     pub fn has_query(&self) -> bool {
         !self.query_lower.is_empty()
     }
 
-    /// インクリメンタルサーチの該当規則（名前一致＋マークサーチ中はチェック済みのみ）の
-    /// **唯一の定義**。`SearchController::is_hit` と一覧ビューのスクロールマーカー（#2294）が
-    /// ここを通る。
+    /// The **single definition** of the incremental search hit rule (name match, plus checked items
+    /// only during a mark search). `SearchController::is_hit` and the scroll markers of the list
+    /// view (#2294) go through here.
     pub fn is_hit(&self, name: &str, marked_only: bool, is_checked: bool) -> bool {
         self.matches(name) && (!marked_only || is_checked)
     }
@@ -205,8 +215,8 @@ mod tests {
 
     #[test]
     fn falls_back_to_ascii_prefix_without_dictionary() {
-        // 辞書が無いときは従来どおりの ASCII 前方一致。受け入れ基準の
-        // 「辞書未配置でも従来の検索が劣化しない」がこれ。
+        // Without a dictionary it is the conventional ASCII prefix match. The acceptance criterion
+        // "the conventional search does not degrade even when no dictionary is placed" is this.
         let matcher = IncrementalMatcher::new("re", None, IncrementalMatchMode::Prefix);
         assert!(matcher.matches("README.md"));
         assert!(matcher.matches("report.txt"));
@@ -231,7 +241,8 @@ mod tests {
 
     #[test]
     fn ascii_prefix_still_wins_with_dictionary() {
-        // 辞書があっても ASCII 前方一致は生きている。`kessan` で始まる英字名も当たる。
+        // Even with a dictionary, the ASCII prefix match stays alive. An English-letter name
+        // starting with `kessan` also matches.
         let dict = dict();
         let matcher = IncrementalMatcher::new("kessan", Some(&dict), IncrementalMatchMode::Prefix);
         assert!(matcher.matches("kessan_report.txt"));
@@ -239,8 +250,8 @@ mod tests {
 
     #[test]
     fn empty_matcher_matches_everything() {
-        // 空クエリの `starts_with("")` は常に真。検索していない間の置き場所なので、
-        // 走査に使われることはないが、挙動を明示しておく。
+        // `starts_with("")` of an empty query is always true. It is a placeholder while no search
+        // is running, so it is never used for a scan, but the behavior is made explicit.
         let matcher = IncrementalMatcher::empty();
         assert!(matcher.matches("anything"));
     }
@@ -251,21 +262,21 @@ mod tests {
         let matcher = IncrementalMatcher::new("kessan", Some(&dict), IncrementalMatchMode::Prefix);
         assert!(
             !matcher.matches("2026年決算.xlsx"),
-            "前方一致であって部分一致ではない"
+            "a prefix match, not a substring match"
         );
     }
 
     #[test]
     fn matches_decomposed_names() {
-        // 走査は生の表示名を渡してくるので、正規化はこの型の責任。
-        // 分解済みの濁点（macOS 由来のファイル名）でも当たること。
+        // The scan passes the raw display name, so normalization is this type's responsibility.
+        // It must match even a decomposed dakuten (file names from macOS).
         let dict = MigemoDictionary::parse("がっこう\t学校\n");
         let matcher = IncrementalMatcher::new("gakkou", Some(&dict), IncrementalMatchMode::Prefix);
 
-        assert!(matcher.matches("学校案内.pdf"), "合成済みの漢字名");
+        assert!(matcher.matches("学校案内.pdf"), "a composed kanji name");
         assert!(
             matcher.matches("か\u{3099}っこう.txt"),
-            "分解済みのひらがな名（素の to_lowercase() だけでは当たらない）"
+            "a decomposed hiragana name (a bare to_lowercase() alone would not match)"
         );
     }
 
@@ -290,14 +301,15 @@ mod tests {
 
     #[test]
     fn migemo_span_picks_longest_candidate() {
-        // "kes" は「け」+ 未確定 `s`（促音含む）なので、"けっ"（→「決」）と "けっさん"
-        // （→「決算」、"けっさん".starts_with("けっ") で同じ候補集合に入る）の両方が候補になる。
+        // `kes` is `け` + the unsettled `s` (including the sokuon), so both `けっ` (-> `決`) and `けっさん`
+        // (-> `決算`; `"けっさん".starts_with("けっ")` puts it in the same candidate set) become
+        // candidates.
         let dict = MigemoDictionary::parse("けっ\t決\nけっさん\t決算\n");
         let matcher = IncrementalMatcher::new("kes", Some(&dict), IncrementalMatchMode::Prefix);
         assert_eq!(
             matcher.match_span("決算資料.xlsx"),
             Some(0.."決算".len()),
-            "「決」でなく「決算」まで拾う"
+            "picks up `決算`, not just `決`"
         );
     }
 
@@ -315,11 +327,12 @@ mod tests {
 
     #[test]
     fn leftmost_match_wins() {
-        // ASCII は先頭の "port" に、migemo は末尾の「決算」に当たる。左を採る。
+        // ASCII matches the leading `port`, and migemo matches the trailing `決算`. The left one is
+        // taken.
         let dict = MigemoDictionary::parse("けっさん\t決算\n");
         let matcher =
             IncrementalMatcher::new("kessan", Some(&dict), IncrementalMatchMode::Substring);
-        // クエリを ASCII 側にも当てるため、"kessan" をそのまま名前へ混ぜる。
+        // To also apply the query on the ASCII side, `kessan` is mixed into the name as it is.
         let name = "kessan決算.txt";
         assert_eq!(matcher.match_span(name), Some(0.."kessan".len()));
     }
@@ -371,13 +384,14 @@ mod tests {
     #[test]
     fn is_hit_requires_check_only_in_marked_mode() {
         let matcher = IncrementalMatcher::new("re", None, IncrementalMatchMode::Prefix);
-        // marked_only が偽ならチェック状態は無関係。
+        // When marked_only is false, the check state is irrelevant.
         assert!(matcher.is_hit("report.txt", false, false));
         assert!(matcher.is_hit("report.txt", false, true));
-        // marked_only が真ならチェック済みだけが該当。
+        // When marked_only is true, only checked items match.
         assert!(!matcher.is_hit("report.txt", true, false));
         assert!(matcher.is_hit("report.txt", true, true));
-        // 名前が該当しなければ marked_only・チェック状態に関わらず非該当。
+        // If the name does not match, it does not match regardless of marked_only and the check
+        // state.
         assert!(!matcher.is_hit("notes.txt", true, true));
         assert!(!matcher.is_hit("notes.txt", false, true));
     }
