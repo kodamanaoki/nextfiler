@@ -814,1261 +814,1605 @@ menu only one of sign-in and sign-out appears.
 
 ---
 
-## コマンド詳細仕様
+## Detailed Command Specification
 
-### ファイル操作
+### File Operations
 
-#### 操作の対象
+#### Operation Target
 
-[削除](#削除) / [完全削除](#完全削除) / [リネーム](#リネーム) / [一括リネーム](#一括リネーム) /
-[コピー](#コピー) / [移動](#移動)の対象は、**最後にフォーカスがあった側**で決まる。一覧なら選択項目
-（選択が無ければカーソル行）、ツリーならツリーの選択ノードである。
+The target of [Delete](#削除) / [Delete Permanently](#完全削除) / [Rename](#リネーム) /
+[Batch Rename](#一括リネーム) / [Copy](#コピー) / [Move](#移動) is decided by **the side that last
+had focus**. In the file list it is the selected items (the cursor row if nothing is selected); in
+the tree it is the selected tree node.
 
-対象のファイルシステムは、その対象と**一組で**決める。ツリーの対象ならノードのパスから引き、一覧の
-対象ならアクティブペインの現在のファイルシステムを使う。ツリーはアクティブペインと別の場所を指しうる
-ため（ローカルを開いたままクラウドのノードを消す、クラウドを開いたままローカルのノードを改名する等）、
-対象だけをツリーから取ってファイルシステムをアクティブペインから取ると、パスと組み合わせが食い違った
-まま操作が投入される。
+The target's file system is decided **together with** the target, as one pair. For a tree target the
+file system is resolved from the node's path; for a file list target the active pane's current file
+system is used. The tree can point to a different location than the active pane (deleting a cloud
+node while a local folder is open, renaming a local node while a cloud folder is open, and so on),
+so taking only the target from the tree and the file system from the active pane would submit an
+operation with a path and a file system that do not match.
 
-ファイルシステムへ渡すパスの形も対象の出どころで決まり、常に**そのファイルシステムの境界形**である
-（ローカルは絶対パス、アーカイブは書庫内パス、SFTP / FTP / WebDAV / S3 はサーバー上の絶対パス、
-Google Drive / Box は項目 ID）。表示やクリップボードへ出す正規 URL（`sftp://user@host/…`）とは
-別物で、これを操作へ渡すとサーバー上の別のパスとして解釈される。
+The form of the path handed to the file system is also decided by where the target came from, and is
+always **that file system's boundary form** (an absolute path for local, an in-archive path for an
+archive, an absolute path on the server for SFTP / FTP / WebDAV / S3, an item ID for Google Drive /
+Box). It is a different thing from the canonical URL shown on screen and put on the clipboard
+(`sftp://user@host/…`); handing that to an operation would be interpreted as a different path on the
+server.
 
-対象のファイルシステムを引けないとき（サインアウト・接続断など）は、アクティブペイン側で代用せずに
-操作を行わない。その旨は [コピー](#コピー) / [移動](#移動)・[リンク作成](#リンク作成)・
-[登録フォルダーへコピー / 移動](#登録フォルダーへコピー--移動)・[削除](#削除)・[圧縮](#圧縮)・[リネーム](#リネーム)のどれから来ても**同じ 1 つの
-メッセージ**で知らせる（#2115。入口ごとに文言を持つと、入口が増えたときに無音の no-op が戻る）。
-横断集約一覧（`pinned://` / `tag://{id}`）では行ごとに FS を引くので、解決できなかった**行数と
-先頭の行の名前**を添える——「1 件でも解決できなければ選択全体を断る」規約はそのままで、どの行が
-原因かだけを利用者に返す。D&D は対象外で、可否はドラッグ中のカーソル（禁止）が示し、投入時には
-何も出さない。
+When the target's file system cannot be resolved (signed out, connection lost, etc.), the operation
+is not performed — the active pane's file system is not used as a substitute. Whichever of
+[Copy](#コピー) / [Move](#移動), [Create Link](#リンク作成),
+[Copy / Move to Bookmarked Folder](#登録フォルダーへコピー--移動), [Delete](#削除),
+[Compress](#圧縮) and [Rename](#リネーム) it comes from, the user is told with the **same single
+message** (#2115; if each entry point had its own wording, a silent no-op would return whenever an
+entry point is added). In a cross-aggregated list (`pinned://` / `tag://{id}`) the file system is
+resolved per row, so the message adds **the number of rows that could not be resolved and the name of
+the first one** — the rule "if even one cannot be resolved, the whole selection is refused" stays as
+it is, and only which row caused it is returned to the user. Drag & drop is out of scope: whether it
+is allowed is shown by the cursor during the drag (prohibited), and nothing is shown at drop time.
 
-#### 読み取り専用の場所
+#### Read-Only Locations
 
-書き込みに対応していないファイルシステム（ネストした書庫の中・ZIP 以外の書庫の中、`drives://` などの
-疑似ルート、ごみ箱の一覧）では、書き込みを伴うコマンドを**実行前に**弾く。判定はファイルシステムの
-書き込み能力（`as_writable()`）の有無だけで行い、「アーカイブかどうか」のような種別では判断しない。
+In file systems that do not support writing (inside a nested archive or inside an archive other than
+ZIP, pseudo roots such as `drives://`, the Recycle Bin list), commands that write are rejected
+**before execution**. The decision is made only by whether the file system has write capability
+(`as_writable()`), never by a kind such as "is it an archive".
 
-**物理書庫の ZIP は書き込み可**である（#1477）。ネストした書庫（一時コピーを開いたもの）と、7z / RAR /
-tar 系 / 単体圧縮 / CAB / ISO / LZH は従来どおり読み取り専用。ZIP の中では次ができる。
+**A ZIP in a physical archive is writable** (#1477). Nested archives (a temporary copy that was
+opened), and 7z / RAR / tar family / single-file compression / CAB / ISO / LZH are read-only as
+before. The following can be done inside a ZIP.
 
-- コピー・貼り付け・ドラッグ＆ドロップによる追加（同名は上書き確認）、新規フォルダー、新規ファイル、
-  名前の変更、複製、移動（書庫へ・書庫から・書庫内）、更新日時の変更（作成・アクセス日時は無い）。
-- 削除は**ごみ箱を経由せず元に戻せない**（完全削除と同じ扱い）。書庫内の削除は[取り消し](#取り消し)の
-  対象にならず、書庫へのコピーも取り消せない。ローカルから書庫への移動は取り消せる（書庫から読み戻して
-  書庫側を消す）。
-- 属性の変更・ブロック解除・リンクの作成は非対応。ツリー上の書庫内ノードの名前変更も不可。
-- 次の書庫は**操作の開始時に**エラーで断る: 暗号化エントリを含む、ZIP64（4 GiB 超・65535 件以上）、
-  自己解凍などの先頭データ付き・分割書庫。
-- コピー・移動の転送と日時の一括変更は 1 回の書き換えにまとめる。名前の変更（一括リネームを含む）・複製・削除・新規作成は操作 1 回（一括リネームと複製は 1 件）ごとに書庫を書き直すので、大きな書庫では時間がかかる。書き換えは書庫全体を同じフォルダーの一時ファイルへ書き直して原子的に置き換える。
-  触らないエントリは元のバイト範囲のまま写すので、既存の名前（文字コードを含む）と圧縮データは変わらない。
-  他のプログラムが書庫を開いていると置き換えに失敗し、書庫は変わらない。
+- Adding by copy, paste, or drag & drop (a same-name item asks for overwrite confirmation), new
+  folder, new file, rename, duplicate, move (into an archive, out of an archive, within an archive),
+  and changing the modified time (there are no created or accessed times).
+- Delete **does not go through the Recycle Bin and cannot be restored** (treated the same as
+  permanent deletion). A delete inside an archive is not covered by [Undo](#取り消し), and a copy
+  into an archive cannot be undone either. A move from local into an archive can be undone (it reads
+  back from the archive and deletes the archive side).
+- Changing attributes, Unblock, and creating links are not supported. Renaming an in-archive node on
+  the tree is not possible either.
+- The following archives are rejected with an error **at the start of the operation**: those that
+  contain encrypted entries, ZIP64 (over 4 GiB or 65535 or more entries), and archives with leading
+  data such as self-extracting ones, and split archives.
+- Transfers by copy / move and bulk timestamp changes are combined into one rewrite. Rename
+  (including batch rename), duplicate, delete and create rewrite the archive once per operation (once
+  per item for batch rename and duplicate), so it takes time for a big archive. A rewrite writes the
+  whole archive to a temporary file in the same folder and replaces the original atomically. Entries
+  that are not touched are copied in their original byte ranges, so existing names (including their
+  character encoding) and compressed data do not change. If another program has the archive open, the
+  replacement fails and the archive is unchanged.
 
-**カレントへ書く作成系**（[新規フォルダー作成](#新規フォルダー作成)、[新規ファイル作成](#新規ファイル作成)）
-はこれに加えて、検索結果・タグの一覧など**実体を持たない合成ビュー**（カレントの
-`as_writable()` が真を返しうる場合を含む——委譲先の基底 FS が書き込み可能なため）も弾く（#2256）。
-判定は合成ビューかどうかを先に見てから `as_writable()` を見る——検索結果は基底へ委譲して真を
-返すため `as_writable()` だけでは見分けが付かず、タグ集約は `None` なので後に見ると「読み取り専用」
-の案内になってしまう（どちらの合成ビューでも同じ案内を出すため）。
+**The creating commands that write into the current folder** ([New Folder](#新規フォルダー作成),
+[New File](#新規ファイル作成)) additionally reject **synthetic views that have no entity**, such as
+search results and tag lists (including the case where the current `as_writable()` can return true,
+because the base file system delegated to is writable) (#2256). The decision checks whether it is a
+synthetic view first and then looks at `as_writable()` — search results delegate to the base and
+return true, so `as_writable()` alone cannot tell them apart, and tag aggregation returns `None`, so
+checking it later would produce the "read-only" message (so that both synthetic views show the same
+message).
 
-**[複製](#複製)は例外**である（#2261）。検索結果では宛先がカレントではなく各項目の元の親
-フォルダーに決まるため、合成ビューだからといって一律には弾かない——タグの一覧（項目ごとに
-出所 FS が違う）だけを引き続き弾く。
+**[Duplicate](#複製) is an exception** (#2261). In search results the destination is the original
+parent folder of each item rather than the current folder, so a synthetic view is not rejected across
+the board — only the tag list (where the source file system differs per item) is still rejected.
 
-対象は次のコマンドである。
+The target commands are the following.
 
-- カレントへ書くもの: [新規フォルダー作成](#新規フォルダー作成)、
-  [選択項目を新しいフォルダーへ移動](#選択項目を新しいフォルダーへ移動)、[新規ファイル作成](#新規ファイル作成)、
-  [クリップボードから貼り付け](#クリップボードから貼り付け)
-- 選んだ**サブフォルダー**へ書くもの: [選択フォルダーへ貼り付け](#選択フォルダーへ貼り付け)
-  （判定はカレントではなく、選んだ行から解決したファイルシステムに対して行う）
-- 対象そのものを消す / 書き換えるもの: [削除](#削除)、[完全削除](#完全削除)、
-  [リネーム](#リネーム)（[その場編集](#その場編集)を含む）、[一括リネーム](#一括リネーム)、
-  [複製](#複製)、[タイムスタンプ変更](#タイムスタンプ変更)、[移動](#移動)、
-  [階層を保って移動](#階層を保ってコピー--階層を保って移動)、
-  [階層を畳んで移動](#階層を畳んでコピー--階層を畳んで移動)
+- Those that write into the current folder: [New Folder](#新規フォルダー作成),
+  [Move Selection to New Folder](#選択項目を新しいフォルダーへ移動), [New File](#新規ファイル作成),
+  [Paste from Clipboard](#クリップボードから貼り付け)
+- Those that write into a chosen **subfolder**: [Paste into Selected Folder](#選択フォルダーへ貼り付け)
+  (the decision is made not on the current folder but on the file system resolved from the chosen row)
+- Those that delete or rewrite the target itself: [Delete](#削除), [Delete Permanently](#完全削除),
+  [Rename](#リネーム) (including [edit in place](#その場編集)), [Batch Rename](#一括リネーム),
+  [Duplicate](#複製), [Change Timestamp](#タイムスタンプ変更), [Move](#移動),
+  [Move Keeping Folders](#階層を保ってコピー--階層を保って移動),
+  [Move Flattening Folders](#階層を畳んでコピー--階層を畳んで移動)
 
-**ごみ箱の一覧だけは、削除系がこの制限の外にある**。ごみ箱の項目は書き込み能力を通らないが、シェルの
-`delete` verb で恒久削除できるためである（実機で確認できるごみ箱項目の verb は `undelete` / `cut` /
-`delete` / `properties` の 4 つ）。[削除](#削除)・[完全削除](#完全削除)はごみ箱でも有効にし、実体は
-どちらもシェル経由の恒久削除にする。**[リネーム](#リネーム)と[一括リネーム](#一括リネーム)は淡色の
-まま**である——`rename` verb は存在せず、有効にしても押せるだけで何も起きない。移動・複製・
-タイムスタンプ変更も同じ理由で淡色のままとする。
+**Only in the Recycle Bin list, the delete commands are outside this restriction.** Items in the
+Recycle Bin do not pass through the write capability, but they can be permanently deleted with the
+shell's `delete` verb (the verbs of a Recycle Bin item that can be confirmed on a real machine are
+the four `undelete` / `cut` / `delete` / `properties`). [Delete](#削除) and
+[Delete Permanently](#完全削除) are enabled in the Recycle Bin, and both are in fact permanent
+deletion through the shell. **[Rename](#リネーム) and [Batch Rename](#一括リネーム) stay grayed
+out** — there is no `rename` verb, so enabling them would only make them pressable and nothing would
+happen. Move, Duplicate and Change Timestamp stay grayed out for the same reason.
 
-弾き方は 2 段である。
+There are two stages of rejection.
 
-1. メニューバー・コマンドバー・コマンドパレット・コンテキストメニューでは項目を**淡色**にする。
-2. 実行時にも同じ判定を行い、実行できない場合は**確認ダイアログや入力ダイアログを出す前に**
-   「この場所は読み取り専用です」と警告トーストで返す。`config.toml` の `[keybindings]` で割り当てた
-   キーはメニューの淡色表示を経由しないため、こちらが最終的な歯止めになる。
+1. In the menu bar, command bar, command palette and context menu, the item is **grayed out**.
+2. At run time the same decision is made, and if it cannot be executed, a warning toast "This
+   location is read-only" is returned **before any confirmation dialog or input dialog is shown**.
+   Keys assigned in `[keybindings]` of `config.toml` do not go through the menu's grayed-out display,
+   so this is the final safeguard.
 
-判定に使うファイルシステムは、**対象を決めた側が一緒に決める**。ツリーにフォーカスがあるときの対象は
-ツリーの選択ノードなので、ファイルシステムもそのノードのパスから引く。アクティブペインの現在の
-ファイルシステムは使わない——ツリーはアクティブペインとは別の場所を指しうる（アーカイブを開いたまま、
-ツリー上のローカルフォルダーを消す等）ため、ペイン側を使うと正当な操作を塞ぐ一方で、パスと
-ファイルシステムが食い違ったまま操作を投入することにもなる。
+The file system used for the decision is **decided together by the side that decided the target**.
+When the tree has focus, the target is the tree's selected node, so the file system is also resolved
+from that node's path. The active pane's current file system is not used — the tree can point to a
+different location than the active pane (deleting a local folder on the tree while an archive is
+open, etc.), so using the pane side would block a legitimate operation and would also submit an
+operation with a path and a file system that do not match.
 
-したがって 2 段目（実行時）はフォーカスの所在に関係なく必ず判定する。[重複ファイルの検索](#重複ファイルの検索)の
-結果からの削除のように、対象のファイルシステムを明示して呼ぶ経路も同じである。
+So the second stage (at run time) is always decided regardless of where the focus is. The same goes
+for routes that call with the target's file system stated explicitly, such as deleting from the
+results of [Find Duplicate Files](#重複ファイルの検索).
 
-1 段目（淡色表示）だけは例外で、**対象がツリーのノードのときは判定しない**。ノードのファイルシステムを
-引くにはルーターを通す必要があり、アーカイブなら実体を開くことになる。この判定はメニューを開くたび・
-選択が変わるたびに走るため、そこへ入れられない。淡色にならずに実行して警告トーストで返る形になる。
+Only the first stage (grayed-out display) is an exception: **it does not decide when the target is a
+tree node**. Resolving the node's file system requires going through the router, and for an archive
+that would mean opening the entity. This decision runs every time the menu opens and every time the
+selection changes, so it cannot be put there. The result is that the item is not grayed out and the
+command runs and returns with a warning toast.
 
-[コピー](#コピー)と[クリップボードにコピー](#クリップボードにコピー)は制限の対象ではない。
-読み取り専用の場所から**取り出す**操作であり、書き込みは発生しないためである。
+[Copy](#コピー) and [Copy to Clipboard](#クリップボードにコピー) are not subject to the restriction.
+They **take things out of** a read-only location and no writing occurs.
 
-#### 操作確認ポリシー
+#### Confirmation Policy
 
-「どこで手を止めるか」は設定 `[confirmations]`
-（[configuration.md](configuration.md#119-confirmation-policy-confirmations)）で選べる（#1484）。
-**既定はすべて現行挙動**で、設定を触っていなければ以下の各コマンドの記述はそのまま当てはまる。
+"Where to stop and ask" can be chosen with the setting `[confirmations]`
+([configuration.md](configuration.md#119-confirmation-policy-confirmations)) (#1484).
+**Every default is the current behavior**, so if you have not touched the setting, the description of
+each command below applies as is.
 
-- **操作前の確認**（`before_copy` / `before_move` / `before_delete` /
-  `before_permanent_delete`）。削除の 2 つは既定でオンなので、これは確認を**減らす**側の
-  トグルになる。コピー / 移動は既定オフで、オンにすると転送の直前に「N 件を『宛先』へ
-  コピーします」と訊く。この確認は転送の合流点にあるため、キー・メニューだけでなく
-  **ドラッグ＆ドロップ・貼り付け・登録フォルダーへの転送・[選択項目を新しいフォルダーへ
-  移動](#選択項目を新しいフォルダーへ移動)にも出る**。[取り消し](#取り消し)の戻し転送には
-  出ない。ごみ箱の中の項目を消すときと[ごみ箱を空にする](#ごみ箱を空にする)ときの確認は
-  Windows が出すものなので、この設定では消せない。[圧縮](#圧縮)と[展開](#展開)に専用の
-  トグルは無い——どちらも実行前に宛先入力ダイアログが必ず出るため、重ねると同じ問いが 2 回に
-  なる（書庫の中から取り出す経路は転送を通るのでコピーのトグルが効く）。
-  [フォルダーの同期](#フォルダーの同期)にも出ない（あちらは実行前に差分を一覧で見せて
-  承認をもらう別のしくみ。**恒久的な例外と決めた**。#1916）。[複製](#複製)は転送の合流点を
-  通らないが、**`before_copy` は効く**——1 件のときは名前入力ダイアログが承認を兼ねるので
-  重ねず、複数件のときだけ「N 件を複製します」と訊く（#1924。無人モードの側の一覧にも複製が
-  挙がっているが、そちらとは別の話）。
-  **[選択項目を新しいフォルダーへ移動](#選択項目を新しいフォルダーへ移動)
-  だけは、フォルダーを作ったあとに訊く**——作成の完了通知を受けてから転送を投入するため。
-  断ると空のフォルダーが残る。
-- **マークが無いときの既定動作**（`unmarked_action`）。既定の `"operate"` は各コマンドが書いて
-  いる「1つの項目も選択されていない場合は、カーソル位置の項目を対象にする」そのもの。
-  `"mark"` はカーソル位置をマークするだけで操作を始めず（もう一度押すと実行される）、
-  `"nothing"` は何もしない。効くのは**マーク集合を対象として消費するファイル操作**だけで、
-  [ファイルの実行](#ファイルの実行)・[編集](#編集)・[プロパティ表示](#プロパティ表示)の
-  ようにカーソル位置の 1 件だけを見るコマンドは変わらない。**フォルダーツリーにフォーカスが
-  あるときも、素通りするのは対象がツリーのノードになるコマンドだけ**で、
-  [複製](#複製)・[ファイルの分割](#ファイルの分割)・[ファイルの結合](#ファイルの結合)・
-  [属性変更](#属性変更)・[タイムスタンプ変更](#タイムスタンプ変更)は対象が一覧固定なので
-  フォーカスに関係なく効く。[展開](#展開)は**書庫の中にいるときだけ**一覧固定になる
-  （書庫の中からの取り出しは一覧の選択だけを対象にするため）。`..` にカーソルがあるときは
-  マークもしない（`..` は操作の対象にならない）。
-- **宛先の確認**（`ask_transfer_destination`。#1403）。既定オフ。オンにすると 2 ペインの
-  [コピー](#コピー) / [移動](#移動)（階層を保って / 畳んでの変種を含む）でも宛先入力ダイアログを
-  挟む。初期値は反対ペイン。**効くのはこの入口だけ**——ドラッグ＆ドロップ・貼り付け・
-  [登録フォルダーへコピー / 移動](#登録フォルダーへコピー--移動)・
-  [選択項目を新しいフォルダーへ移動](#選択項目を新しいフォルダーへ移動)は宛先が操作そのもので
-  決まっているので出ない。操作前の確認とは独立に効く。**ドロップの誤操作を止めたい用途
-  （#1403 の後続コメントが挙げた Tablacus の `confirmdrop` 相当）は、この設定ではなく上の
-  `before_copy` / `before_move` が担う**——あちらは D&D にも出て、件数と宛先を名乗る。
-  この宛先入力ダイアログには「衝突時」コンボ（#2017）も並び、その転送 1 回だけの同名衝突の
-  方針を選べる。初期値は `[file_operations] unattended`。1 ペインは元からこのダイアログが
-  出るので、この設定に依らず選べる。
+- **Confirmation before an operation** (`before_copy` / `before_move` / `before_delete` /
+  `before_permanent_delete`). The two for delete are on by default, so for them this is a toggle on
+  the side that **reduces** confirmations. Copy / move are off by default, and when turned on, the
+  user is asked just before the transfer, e.g. `Copy { $count } item(s) to "{ $dest }"?`. Because
+  this confirmation sits at the merge point of transfers, it appears not only for keys and menus but
+  also for **drag & drop, paste, transfer to a bookmarked folder, and
+  [Move Selection to New Folder](#選択項目を新しいフォルダーへ移動)**. It does not appear for the
+  restoring transfer of [Undo](#取り消し). The confirmation for deleting an item in the Recycle Bin
+  and the one for [Empty Recycle Bin](#ごみ箱を空にする) are shown by Windows, so this setting cannot
+  turn them off. [Compress](#圧縮) and [Extract](#展開) have no dedicated toggle — a destination input
+  dialog is always shown before either runs, so layering one on top would ask the same question twice
+  (the route that takes items out of an archive goes through a transfer, so the copy toggle applies).
+  It also does not appear for [Synchronize folders](#フォルダーの同期) (that is a separate mechanism
+  that shows the differences as a list and gets approval before running; **decided to be a permanent
+  exception**, #1916). [Duplicate](#複製) does not go through the merge point of transfers, but
+  **`before_copy` does apply** — for one item the name input dialog doubles as the approval, so it is
+  not layered, and only for several items the user is asked `Duplicate { $count } item(s)?` (#1924;
+  duplicate is also listed on the unattended-mode side, but that is a separate matter).
+  **Only [Move Selection to New Folder](#選択項目を新しいフォルダーへ移動) asks after the folder is
+  created** — because it submits the transfer after receiving the completion notification of the
+  creation. If the user declines, an empty folder is left.
+- **Default behavior when nothing is marked** (`unmarked_action`). The default `"operate"` is exactly
+  what each command describes as "if not even one item is selected, the item at the cursor position is
+  the target". `"mark"` only marks the cursor position and does not start the operation (pressing
+  again executes it), and `"nothing"` does nothing. It applies only to **file operations that consume
+  the mark set as their target**; commands that look only at the one item at the cursor position, such
+  as [Execute](#ファイルの実行), [Edit](#編集) and [Show Properties](#プロパティ表示), do not change.
+  **Even when the folder tree has focus, only the commands whose target is a tree node pass through**;
+  [Duplicate](#複製), [Split File](#ファイルの分割), [Join Files](#ファイルの結合),
+  [Change Attributes](#属性変更) and [Change Timestamp](#タイムスタンプ変更) have the file list fixed as
+  their target, so they apply regardless of focus. [Extract](#展開) is fixed to the file list **only
+  while inside an archive** (taking items out of an archive targets only the selection in the list).
+  When the cursor is on `..`, nothing is marked either (`..` is not a target of operations).
+- **Confirmation of the destination** (`ask_transfer_destination`; #1403). Off by default. When on,
+  the destination input dialog is also shown for two-pane [Copy](#コピー) / [Move](#移動) (including
+  the keeping-folders / flattening variants). The initial value is the opposite pane. **It applies
+  only to this entry point** — drag & drop, paste,
+  [Copy / Move to Bookmarked Folder](#登録フォルダーへコピー--移動) and
+  [Move Selection to New Folder](#選択項目を新しいフォルダーへ移動) do not show it, because the
+  destination is decided by the operation itself. It applies independently of the confirmation before
+  an operation. **The use of stopping an accidental drop (the Tablacus `confirmdrop` equivalent that a
+  follow-up comment on #1403 named) is covered not by this setting but by `before_copy` /
+  `before_move` above** — those also appear for drag & drop and state the count and the destination.
+  This destination input dialog also has a "Conflict" combo (#2017), where the policy for same-name
+  conflicts for that one transfer only can be chosen. The initial value is
+  `[file_operations] unattended`. A single pane shows this dialog from the start, so it can be chosen regardless of this
+  setting.
 
-なお、この設定はコマンドの淡色表示には反映しない。「実行できるのに押せない」ほうが害が大きい
-ためで、[読み取り専用の場所](#読み取り専用の場所)の 1 段目と同じ判断である。
+Note that this setting is not reflected in the grayed-out display of commands. "It could run but
+cannot be pressed" does more harm, which is the same judgment as the first stage of
+[Read-Only Locations](#読み取り専用の場所).
 
-#### コピー
+#### Copy
 
-- **動作**: 選択されている1つ以上の項目を、別のフォルダーへコピーする。
-- **詳細**:
-  - 1つ以上の項目が選択されている場合は、選択されている項目をコピーする。
-  - 1つの項目も選択されていない場合は、カーソル位置の項目をコピーする。
-  - 1ペイン表示の場合、コピー先フォルダーパス入力ダイアログが表示される。
-  - 2ペイン表示の場合、反対側のペインのフォルダーパスがコピー先フォルダーパスとなる。
-  - 設定 `[confirmations] ask_transfer_destination`
-    （[configuration.md](configuration.md#119-confirmation-policy-confirmations)）が有効なら、2 ペイン
-    表示でも宛先入力ダイアログが出る（#1403）。初期値は反対側のペインのフォルダーパスで、その
-    まま Enter なら上と同じ結果、書き換えれば任意の場所へコピーできる。ダイアログは 1 ペイン時と
-    同じもの。`before_copy` の確認とは独立で、両方有効なら宛先を入力した後に確認も出る。
-  - 宛先入力ダイアログ（1 ペイン時・上記設定が有効なとき）には**「衝突時」コンボ**が並ぶ
-    （#2017）。「確認する / 上書き / スキップ / 両方残す / 新しい方を残す」から**その転送
-    1 回だけ**の同名衝突の方針を選べる。初期値は `[file_operations] unattended` の現在値で、
-    そのまま Enter なら設定どおり。選択は設定へ書き戻さず、次の転送・やり直しは設定の値に
-    戻る。ローカル同士はシェルのフラグ、それ以外は `ConflictResolver` へ翻訳されるので、
-    無人モード（#1448）と同じ経路すべてに効く。ドラッグ＆ドロップ・貼り付け・登録フォルダー
-    への転送には選ぶ場が無いので、設定の無人モードのまま。
-  - [別名でコピー](#別名でコピー--別名で移動)から開いたときは、このダイアログに「名前」の行も
-    加わる（#1473）。素の `C` / `M` では出ない。
-  - コピーの宛先入力ダイアログには**「コピー後に検証する」チェック**も並ぶ（#1387。移動の
-    ダイアログでは「出所を消す前に検証する」になり、初期値は `verify_after_move`、#2621）。
-    チェックすると、コピーの後で運んだファイルの出所と宛先を読み直して SHA-256 で
-    照合し、一致しなかったもの・読めずに比べられなかったものを完了時の一覧に出す。初期値は
-    `[file_operations] verify_after_copy`（既定オフ）で、選択は設定へ書き戻さない。ダイアログを
-    経ない転送は設定の値のまま。詳細は
-    [configuration.md](configuration.md#verify_after_copy-1387)。
-  - **移動の検証**（#2621。[configuration.md](configuration.md#verify_after_move-2621)）:
-    (a) ストリーミング移動（クラウド・SFTP 等をまたぐ）はグループごとにコピー → 照合 →
-    一致したトップレベルだけ出所を削除する。(b) 問題の行が 1 件でも属するトップレベルは
-    フォルダーごと出所を残す。(c) ボリュームをまたぐローカル移動（C:→D:、ローカル→NAS）は
-    シェルの移動に渡さず、シェルのコピー → 照合 → 削除（出所の削除はごみ箱経由）に割る。
-    同一ボリュームの移動（付け替え）と同一アカウントのサーバー内で完結する移動は照合しない。
-    (d) 出所を残した項目があると Undo の記録は取らない（出所も残る中間状態、#544 と同じ）。
-    (e) 照合をキャンセルしたら、照合していない出所は消さない。(f) Undo の戻し転送は照合しない。
-  - コピー中は進捗ダイアログが表示され、キャンセルが可能である。
-  - コピー先フォルダーが存在しない場合、フォルダーが自動的に作成される。
-  - コピー先フォルダーに同名ファイルが存在する場合、上書き確認ダイアログが表示される。ダイアログには
-    コピー元とコピー先のサイズ・更新日時が並び、新しい方・大きい方に印が付く。**「新しい」の印は
-    更新日時の許容誤差**（`[file_operations]` `timestamp_tolerance_secs`。既定 2 秒。#1485）
-    **を超えた差にだけ付く**——比較マーク・フォルダー同期と同じ規則。印が変わるだけで、
-    どちらを上書きするかは変わらない。選べるのは
-    「上書き」「スキップ」「両方残す」「キャンセル」で、「両方残す」は既存を残したまま `foo~1.txt` の
-    ような別名でコピーする。複数項目を操作しているときは「以降の同名ファイルにも適用する」を
-    チェックでき、これはどの選択肢にも効く。
-  - 同一ローカルドライブ内など、OS のシェル転送で完結する場合は Windows 標準の競合ダイアログが
-    代わりに表示される。
-  - 設定 `[file_operations] unattended`（[configuration.md](configuration.md#118-copy--move-behavior-file_operations)）で
-    **同名衝突の既定動作を先に決めておくと、確認ダイアログを出さずに流す**（無人モード #1448）。
-    選べるのは「上書き」「スキップ」「両方残す」「新しい方を残す」で、既定の `"off"` は上記の
-    毎回確認する挙動。適用の規約は次のとおり:
-    - **コピー・移動と、その[やり直し](#やり直し)にだけ効く**。[取り消し](#取り消し)の戻し転送は
-      設定にかかわらず確認する（戻し先の既存を黙って処理すると、取り消しが 2 度目の破壊になる）。
-      [複製](#複製)・[フォルダー同期](#フォルダーの同期)・[展開](#展開)には効かない。
-    - **「新しい方を残す」で更新日時が片側でも取れない項目はスキップする**（同時刻も同じ）。
-      **この判定に許容誤差は効かない**（#1485）——ローカル同士は `FOFX_KEEPNEWERFILE` に
-      預けており日時を比べるのは Windows 側で、片方だけ緩めると同じ設定・同じ操作が宛先の
-      種類で別物になるため。
-      尋ねられない以上どちらかに倒すしかなく、既存を壊さない側を選ぶ。
-    - **「両方残す」の命名は経路で違い、ローカル側の綴りは規定しない**。シェル任せで OS と
-      ロケールが決めるため（実測では、同じ環境の OS 確認ダイアログが名乗る綴りとすら違った）。
-      クラウド / 接続型 / FS 跨ぎは `foo~1.txt`（#801）。
-    - **どの方針も、既存フォルダーへはマージして「衝突したファイル」単位で効く**。宛先に同名の
-      フォルダーがあるというだけで、フォルダーごとスキップしたり別名にしたりはしない。
-    - **「スキップ」と「両方残す」は、衝突したフォルダーを開いてから積む**。前者は対応する
-      `FOF_*` が無く、後者の `FOF_RENAMEONCOLLISION` はフォルダーをマージせず丸ごと別名にして
-      しまうため（どちらも実測）。両側ともフォルダーなら中へ降り、降りきった葉だけを積む——
-      スキップは葉を落とし、両方残すは葉を渡してファイル単位で改名させる。方針どおり外した項目は
-      「転送できなかった」としては報せない（利用者が選んだとおりに転送しなかったのであって、
-      取りこぼしではない）。降りようとして列挙できなかったフォルダーだけは取りこぼしとして報せる。
-    - **スキップでは上書き確認を抑止しない**。衝突項目を渡していないので通常は出ず、出るとしたら
-      判定から実行までに別プロセスが同名を作ったレースだけ。そこで抑止すると既存を無確認で
-      上書きすることになる（止まるほうが壊すよりまし）。
-    - **移動では、開いた出所フォルダーが空になったら消す**。降りた先の子だけが移動され、
-      フォルダー自身は移動されないため。スキップした子が残っているフォルダーは残る。
-    - **無人モードのときだけ、OS のエラー UI も抑止する**（`FOF_NOERRORUI`。#1904）。付けないと、
-      項目が 1 件失敗しただけでシェルのモーダルが出て無人運転がそこで止まる（実測: 宛先を排他で
-      開いたままコピーすると「使用中のフォルダー」が出た）。既定（`"off"`）では従来どおり OS の
-      エラー UI が出る——利用者が張り付いている前提の経路で、その場で再試行を選べるほうが速い。
-  - **運ばれなかった項目は、完了時に一覧で見せる**（#1904）。スキップ・失敗が 1 件でもあれば
-    ダイアログを出し、0 件なら出さない。一覧は「名前 / 出所 / 理由」で、チェックを付けた項目を
-    そのまま再試行できる。規約は次のとおり:
-    - **載るのはトップレベルとは限らない**。フォルダーの中で 1 件だけ失敗したなら、その葉が載る。
-      「出所」に親フォルダーを出すのは、同名の葉が複数並びうるため。
-    - **スキップと失敗を同じ理由に畳まない**。前者は利用者が選んだとおりの結果、後者は直すべき
-      問題で、再試行の意味が違う。運ばれたかどうかが分からない項目は「不明」として残し、
-      「運べた」側へ倒さない。
-    - **使用中で失敗した項目は、理由に保持者を添える**（#1348）。共有違反・アクセス拒否のコードで
-      失敗したとき、Restart Manager で「アプリ名 (PID n)」を引いて「OS の文言（使用中: …）」にする。
-      シェルが知らせるのは転送元だけなので、宛先側のコード（`COPYENGINE_E_*_DEST`）は宛先で
-      作られるはずのパスを組んで照会する。引けなければ OS の文言だけを出す。
-    - **再試行は無人モードを外して投入する**。方針どおりスキップされた項目を同じ方針で投入しても
-      同じ理由でまたスキップされるだけで、再試行の意味は「今度は個別に決めたい」だからである。
-    - **配下の葉は階層ごと戻す**。`box` を運んで `box\inner\b.txt` が失敗したなら、再試行の着地点
-      は `<宛先>\box\inner\b.txt` になる。
-    - **再試行は行の出所 FS ごと運び直す**（#2648）。タグやピン留めの一覧のように出所の違う項目を
-      まとめて運ぶと、別の SFTP 接続の同じパス（どちらも `/home/u/a.txt`）が同じ一覧に並びうる。
-      行ごとに自分の接続から運び直し、パスが同じ別の行を巻き込まない。
-    - **一覧が空でも「全部運べた」の保証ではない**。項目ごとの顛末を返さない FS
-      （サーバーサイド転送のクラウド）では常に空になる。何が起きたかを語るのは完了時のエラーの
-      ほうで、一覧はそれを肩代わりしない。
-    - **FS 跨ぎ（ストリーミング）の転送は、最初の失敗でジョブ全体が止まる**。したがって一覧に
-      載る「失敗」は最大 1 件で、それ以降の項目は試行されていない。スキップは複数件載る。
-      **配下のフォルダーを列挙できなかった**（アクセス拒否・通信エラー等）ときもこの「失敗」に
-      なる（中身の欠けたフォルダーを成功として残さない。#2625）。行に載るのは**失敗した葉**
-      ——列挙できなかったフォルダー、読み書きできなかったファイル、宛先に作れなかったフォルダー
-      ——で、トップレベル自身が失敗したときだけトップレベルの行になる（#2632）。再試行はその葉を
-      元の階層へ戻す（フォルダーならその配下ごと運ぶ）。失敗より前に運べた兄弟は宛先に残る。
-      **同じトップレベルの中でまだ試していなかった項目は「未試行」として並ぶ**——失敗した葉の行
-      だけを再試行すると、その葉しか運ばれず木が欠けるため。失敗の行と未試行の行を一緒に選べば、
-      運べた兄弟を送り直さずに木が揃う。**失敗より後ろのトップレベル項目も「未試行」として
-      並ぶ**（#2638）——載せないと、10 件選んで 3 件目で止まったとき残り 7 件が運ばれていない
-      ことを宛先と見比べないと分からず、再試行でも拾えない。
-    - **後続の出所のまとまりは、経路を問わず「未試行」として並ぶ**（#2638）。転送は出所 FS と
-      宛先の階層ごとのまとまり単位で順に行い、どこかで失敗するとそれ以降のまとまりには着手
-      しない——FS 跨ぎに限らず、ネイティブ転送の失敗・宛先の中間フォルダーを作れなかったとき
-      （そのまとまり自身も未試行になる）も同じ。失敗したまとまりが項目ごとの顛末を返さない FS
-      や、中間フォルダーの作成の失敗では、**「失敗」の行が無いまま「未試行」の行だけが並ぶ**
-      ことがある（何が起きたかは完了時のエラーが語る）。再試行での置き場所と宛先名（集中複写で
-      畳んだ名前）は投入時のその項目のものを引き継ぐ。移動でも未試行の項目の出所は消さない。
-    - **利用者が止めた（キャンセルした）転送では未試行の行を出さない**——自分で止めたものを
-      一覧に並べ直す意味はない。
-  - **reparse point（ジャンクション / シンボリックリンク）はリンクではなくリンク先の実体が
-    複製される**（コピー先はリンクではなく通常のフォルダー / ファイルになる）。Explorer と同じ
-    挙動で、リンク先の実体は元のまま残る。リンクのままコピーする手段は用意していない。
-  - **クラウド / SFTP / FTP / WebDAV など、OS のシェル転送に載らない宛先へコピーする場合は、
-    配下の reparse point には降りない**（リンクは転送されず、宛先には現れない）。辿ると自分の
-    祖先を指すジャンクション（例: `C:\Users\<user>\Application Data`）で走査が際限なく深くなり、
-    辿り切れる場合もリンク先の実体を二重に転送することになるためである。ただし
-    **ユーザーが明示的に選んだ起点だけは、それ自体が reparse point でも 1 回降りる**
-    （[フォルダーサイズの計算](#フォルダーサイズの計算)と同じ規約。「このジャンクションを
-    コピーしたい」に対して空のフォルダーだけを作るのは答えになっていない）。
-  - **ただし、中身を透過的に読める reparse point は飛ばさず実体として運ぶ**（#2402）。対象は
-    Windows Server の重複除去（tag `0x80000013`）のファイルで、OneDrive などクラウドの
-    プレースホルダーと WOF 圧縮のファイルは、本アプリの既定のプレースホルダー互換モードでは
-    そもそも reparse point に見えない。それ以外の名前代理でない reparse point（DFS link・HSM・
-    AppExecLink・AF_UNIX ソケットなど）はリンクと同じく飛ばす。重複除去の担当フィルターが無い
-    環境（重複除去ボリュームを付け替えた等）では、そのファイルは読めずに失敗として止まる——
-    黙って飛ばすより見える失敗を選んでいる。同じ規則は[移動](#移動)・
-    [階層を畳んでコピー / 移動](#階層を畳んでコピー--階層を畳んで移動)・[フォルダーの同期](#フォルダーの同期)・
-    [重複ファイルの検索](#重複ファイルの検索)・ドラッグ＆ドロップでの外部への送り出しにも効く。
-  - **ローカルどうしのコピーでは、コピー先の ACL はコピー先フォルダーからの継承だけになる**。
-    コピー元が持っていた明示（非継承）ACE も、コピー元フォルダーから受け継いでいた継承 ACE も、
-    コピー先へは引き継がれない。コピーは宛先に新しいオブジェクトを作る操作だからである。
-  - **継承を遮断したフォルダー（「このフォルダーだけ権限を切り離す」設定にしたもの）をコピーすると、
-    遮断そのものが失われる**。コピー先では宛先フォルダーの継承が全面的に適用されるため、私的な
-    フォルダーを共有フォルダーへコピーした時点で、共有側の権限で中身が読めるようになる。
-  - 設定 `[file_operations] copy_acl = "preserve"`（[configuration.md](configuration.md#118-copy--move-behavior-file_operations)）を
-    選ぶと、**コピー元の明示 ACE と継承の遮断をコピー先へ持ち込む**。既定は `"inherit"` で
-    上記の Windows どおりの扱い。適用対象は次で、条件を外れた項目は既定のまま運ぶ:
-    - **転送したトップレベル項目だけ**。配下へは降りない（継承 ACE は OS が子オブジェクトへ
-      伝播するので、遮断と明示 ACE をトップレベルへ戻せば配下の実効権限もそれに従う）。
-    - **上書きしなかった項目だけ**。上書きした宛先は元から在ったオブジェクトなので、そこに
-      付いていた権限を書き換えない。
-    - **出所と宛先が同一のローカルボリュームで、そこがアクセス権を保存する場合だけ**。判定は
-      ボリューム GUID（`GetVolumeNameForVolumeMountPointW`）の一致で行う——ドライブ文字と
-      マウントポイントは同じボリュームに複数付きうるので、根の綴りでは比べられない。クラウド /
-      SFTP / FTP / WebDAV はもちろん、**NTFS を backing に持つ SMB 共有も対象外**（ボリューム
-      GUID を持たない）。別ボリューム間も対象外で、そこは #1589 が未検証のまま残している範囲。
-  - 転送そのものが終わったあとにアクセス権だけ調整できなかった場合は、**転送は成功として扱い**、
-    調整できなかった項目を挙げて知らせる。運べているものを運び直させないためで、直す先は
-    Windows のプロパティになる。
-  - **NextFiler は所有者を付け替えない**。コピー / 複製は宛先に新しいオブジェクトを作るため所有者は
-    操作したユーザーになり、[移動](#移動)は同じオブジェクトの付け替えなので所有者はそのまま残る。
-    他のユーザーが所有する項目を転送したときの扱いは検証していない（所有者を別ユーザーに設定する
-    こと自体に管理者権限が要り、材料を作れないため）。
-  - ACL について規定するのは**同一ボリュームのローカル NTFS どうし**の場合だけである。
-    ボリュームをまたぐ転送は OS のシェル転送に委ねており、現時点では規定しない（未検証。#1589）。
-    ACL を持たない宛先（クラウド / SFTP / FTP / WebDAV、および ACL を保存しない SMB 共有）では、
-    そもそもアクセス権は転送されない。
-  - **ローカル → ローカルではファイルの更新日時は保持されるが、作られたフォルダーの更新日時は
-    「中身を書き込んだ時刻」になる**（OS のシェル転送でも同じ。実測済み）。作成日時はファイル・
-    フォルダーとも転送時刻になる。
-  - **ストリーミング経路（クロス FS）でもファイルの更新日時を出所の値へ揃える**（#1827）。
-    設定を設けないのは、ローカルのネイティブ転送（`IFileOperation`）が設定なしで既に保持しており、
-    設定で分けると同じコピー操作の結果が経路によって割れるためである。運び終えたファイルごとに
-    書き戻し、条件はフォルダー側と同じ 1 本——**宛先の `timestamp_change_support()` が `None`
-    以外のときだけ**で、受け付けない宛先（宣言は
-    [§4.3 の表](../ui/dialogs/properties.md#43-filesystem-support-capability-query)）では転送時刻のままになる。
-    出所が更新日時を返さない場合も何もしない（現在時刻などで埋めない）。
-    **書き戻せなくても転送は成功として扱う**。
-    - **書き戻すのは書き込みハンドルを閉じた後**。`flush()` が返った時点で宛先の実体が確定して
-      いるとは限らない（Dropbox はアップロードセッションを `Drop` で確定する）。
-    - 書き戻す先は**実際に書いた宛先**。上書きなら既存の実体、別名保存（`~1`）なら新しく作った
-      ほうで、出所の名前から組み直した合成パスではない。
-  - **同一クラウド / 同一接続先の中で完結する転送（サーバーサイドの `copy_items` / `move_items`）**
-    はストリーミングを通らないため上記の書き戻しは走らない。**コピーは出所の更新日時を宛先へ載せる**
-    （#1835）。サーバーサイドのコピーは新しいオブジェクトを作るので、載せなければ日時はコピー時刻に
-    なる。条件はストリーミング経路と同じ 1 本——**宛先の `timestamp_change_support()` が `None` 以外の
-    ときだけ**で、値を載せるのは Google Drive（`files.copy` の `modifiedTime`）。**Box は受け付ける
-    が載せない**——`content_modified_at` はサーバー側がコピーで継承するため載せる必要が無く、
-    結果は同じく出所の日時になる（#1847。`server_side_ops_preserve_modified_time()`。
-    詳細は[cloud_storage_providers.md](../../development/cloud_storage_providers.md)）。
-    受け付けない宛先（宣言は
-    [§4.3 の表](../ui/dialogs/properties.md#43-filesystem-support-capability-query)）ではコピー時刻のままになる。
-    **複製（`B`）も同じ扱い**で、ローカルの複製が日時を保つのと揃う。
-    - **書き戻せなくても転送は成功として扱う**。出所が更新日時を返さない場合も何もしない
-      （現在時刻などで埋めない）。
-    - **移動でも出所の更新日時を保つ**。移動そのものは既存オブジェクトの親を付け替えるだけで
-      日時を動かさないが、**名前を変える移動は改名でもある**——「両方残す」の別名と、上書きが
-      使う一時名がこれにあたり、Google Drive は `name` を載せた更新で更新日時を現在時刻へ
-      進める（実測）。名前を変えるときだけ出所の日時を同じ要求に載せる（往復は増えない）。
-    - **上書きは最後の改名でもう一度日時が動く**（「一時名で転送 → 既存を削除 → 目的の名前へ
-      改名」の 3 手）。**転送より前に採った出所の値**へ戻すので、コピー・移動とも
-      **宛先に同名が有るかどうかで結果は変わらない**。
-    - **フォルダーの更新日時は設定 `preserve_dir_timestamps` の担当**（下記）。ファイルと違って
-      設定を選んだときだけ戻る。
-  - 設定 `[file_operations] preserve_dir_timestamps = true`（[configuration.md](configuration.md#118-copy--move-behavior-file_operations)）を
-    選ぶと、**運んだフォルダーの更新日時を出所と同じ日時へ戻す**（入れ子のフォルダーも対象）。
-    既定は無効で上記のまま。適用の規約は次のとおり:
-    - **戻すのは更新日時だけ**。作成日時・アクセス日時には触れない（ファイルの扱いに揃える）。
-    - **書き戻すのは配下を全部書き終えた後**。フォルダーの更新日時は子を書き込んだ時点で進むため。
-    - **途中で失敗した転送でも、それまでに作ったフォルダーには書き戻す**（ネイティブ経路・FS 跨ぎの
-      ストリーミングとも, #2633）。**利用者が中断したときは書き戻さない**（FS 跨ぎの転送。止めた操作の
-      あとに宛先へ手を足さない）。
-    - **既にあるフォルダーへマージした場合、その宛先フォルダー自身の更新日時も出所の値になる**。
-    - **宛先が日時の変更を受け付ける場合だけ**書き戻す（`timestamp_change_support()` が
-      `None` 以外。宣言は
-      [§4.3 の表](../ui/dialogs/properties.md#43-filesystem-support-capability-query)）。**クラウド / 接続型はベストエフォート**
-      で、とくに FTP の `MFMT` はサーバー任意の拡張＋フォルダーを拒むサーバーがあるため、
-      多くの環境で転送時刻のまま残る。**書き戻せなくても転送は成功として扱う**。
-    - **同一クラウド内で完結する転送（サーバーサイドの `copy_items` / `move_items`）**。宛先の
-      子フォルダーを指すには実アドレスが要るが、フラット id 系（Box / Google Drive）で実 id を返すのは
-      `create_dir` だけで、サーバーサイド転送はその戻り値を持たない。したがって**転送前に採った
-      相対セグメント列からは戻せない**（この経路では走査そのものを行わない）。ただし:
-        - **Google Drive のコピーは戻る**（#1854）。Drive はフォルダーのサーバーサイドコピーを
-          受け付けないため、**器を作って配下をコピー**する形で階層を再現しており、器を作ったのは
-          FS 自身＝実 id を持っている。設定が有効なら、配下を書き終えた後に深いほうから書き戻す。
-        - **移動はそもそも日時が動かない**（既存のフォルダーの親を付け替えるだけで、器が新しく
-          作られない）。名前を変える移動が改名として日時を進める点はファイルと同じ扱い（上記）。
-        - **Box はこの経路の対象外**。フォルダーのコピーをサーバーサイドで受け付けるため器を
-          作り直さず、戻すべき「この転送が作ったフォルダー」が無い（`content_modified_at` が
-          コピーで継承されることは #1847 でファイルについて実測している）。
-        - それ以外の同一クラウド内転送（OneDrive / SharePoint / Dropbox）は、そもそも宛先が日時の
-          変更を受け付けない（`timestamp_change_support()` が `None`）ので対象外。
-    - **reparse point の配下は対象外**（出所の走査がリンクへ降りないため、転送時刻のまま残る）。
-    - [複製](#複製)には効かない。[フォルダー同期](#フォルダーの同期)はフォルダーについては
-      対象外だが、**ファイルの更新日時は同期でも保持される**（同じストリーミング経路を通るため。
-      保持しないと、同期でコピーしたファイルが次回の比較でも「出所のほうが古い」差分として
-      出続ける）。
-  - コピー先フォルダーが現在のフォルダーと同じ場合、何もしない。
+- **Behavior**: Copies one or more selected items to another folder.
+- **Details**:
+  - If one or more items are selected, the selected items are copied.
+  - If not even one item is selected, the item at the cursor position is copied.
+  - In single-pane view, a destination folder path input dialog is shown.
+  - In two-pane view, the folder path of the opposite pane becomes the destination folder path.
+  - If the setting `[confirmations] ask_transfer_destination`
+    ([configuration.md](configuration.md#119-confirmation-policy-confirmations)) is enabled, the
+    destination input dialog is shown even in two-pane view (#1403). The initial value is the folder
+    path of the opposite pane, so pressing Enter as is gives the same result as above, and rewriting
+    it lets you copy to any location. The dialog is the same as the one in single-pane view. It is
+    independent of the `before_copy` confirmation; if both are enabled, the confirmation is also shown
+    after the destination is entered.
+  - The destination input dialog (in single-pane view, or when the setting above is enabled) has a
+    **"Conflict" combo** (#2017). From "Ask / Overwrite / Skip / Keep both / Keep the newer one" you can
+    choose the policy for same-name conflicts **for that one transfer only**. The initial value is the
+    current value of `[file_operations] unattended`, so pressing Enter as is follows the setting. The
+    choice is not written back to the setting, and the next transfer or redo returns to the value of
+    the setting. It is translated into shell flags for local-to-local and into `ConflictResolver` for
+    everything else, so it takes effect on all the same routes as unattended mode (#1448). Drag & drop,
+    paste and transfer to a bookmarked folder have no place to choose it, so they stay with the
+    unattended mode of the setting.
+  - When the dialog is opened from [Copy As](#別名でコピー--別名で移動), a "Name" row is also added to
+    this dialog (#1473). It is not shown with a plain `C` / `M`.
+  - The copy destination input dialog also has a **"Verify after copying" check** (#1387; in the move
+    dialog it becomes "Verify before deleting the source", whose initial value is
+    `verify_after_move`, #2621). When checked, after the copy the source and destination of the
+    carried files are read again and compared by SHA-256, and those that did not match and those that
+    could not be compared because they could not be read are shown in the list at completion. The
+    initial value is `[file_operations] verify_after_copy` (off by default), and the choice is not
+    written back to the setting. A transfer that does not go through the dialog stays with the value
+    of the setting. For details, see [configuration.md](configuration.md#verify_after_copy-1387).
+  - **Move verification** (#2621; [configuration.md](configuration.md#verify_after_move-2621)):
+    (a) A streaming move (across cloud, SFTP, etc.) copies, then verifies, group by group, and deletes
+    the source only for the top-level items that matched. (b) A top-level item to which even one
+    problem row belongs keeps its source as a whole folder. (c) A local move across volumes (C: to D:,
+    local to NAS) is not handed to the shell's move; it is split into the shell's copy, verification and
+    deletion (the source is deleted through the Recycle Bin). A same-volume move (re-linking) and a
+    move that completes inside a server of the same account are not verified. (d) If any item kept its
+    source, no Undo record is taken (an intermediate state where the source also remains, the same as
+    #544). (e) If the verification is canceled, sources that were not verified are not deleted. (f) The
+    restoring transfer of Undo is not verified.
+  - While copying, a progress dialog is shown and canceling is possible.
+  - If the destination folder does not exist, the folder is created automatically.
+  - If a file with the same name exists in the destination folder, an overwrite confirmation dialog is
+    shown. The dialog lists the size and modified time of the source and the destination, and marks
+    the newer one and the larger one. **The "newer" mark is put only on a difference that exceeds the
+    modified-time tolerance** (`[file_operations]` `timestamp_tolerance_secs`; default 2 seconds;
+    #1485) — the same rule as Mark by folder comparison and folder synchronization. Only the mark
+    changes; which one is overwritten does not. The choices are "Overwrite", "Skip", "Keep both" and
+    "Cancel", and "Keep both" copies under another name such as `foo~1.txt` while keeping the existing
+    one. When several items are being operated on, "Apply to all remaining files" can be checked, and
+    it applies to every choice.
+  - When the transfer completes within the OS shell transfer, such as within the same local drive, the
+    standard Windows conflict dialog is shown instead.
+  - With the setting `[file_operations] unattended`
+    ([configuration.md](configuration.md#118-copy--move-behavior-file_operations)), **deciding the
+    default behavior for same-name conflicts beforehand lets the transfer run without showing the
+    confirmation dialog** (unattended mode, #1448). The choices are "Overwrite", "Skip", "Keep both"
+    and "Keep the newer one", and the default `"off"` is the behavior of asking every time described
+    above. The rules of application are as follows:
+    - **It applies only to copy and move and to their [redo](#やり直し)**. The restoring transfer of
+      [Undo](#取り消し) asks for confirmation regardless of the setting (silently handling an existing
+      item at the restore destination would make Undo a second destruction). It does not apply to
+      [Duplicate](#複製), [Synchronize folders](#フォルダーの同期) or [Extract](#展開).
+    - **With "Keep the newer one", an item whose modified time cannot be obtained on even one side is
+      skipped** (so is an item with the same time). **The tolerance does not apply to this decision**
+      (#1485) — local-to-local is left to `FOFX_KEEPNEWERFILE` and it is Windows that compares the
+      times, and loosening only one side would make the same setting and the same operation a different
+      thing depending on the kind of destination. Since it cannot ask, it has to lean to one side, and
+      the side that does not destroy the existing item is chosen.
+    - **The naming of "Keep both" differs by route, and the local spelling is not specified**. It is
+      left to the shell, so the OS and the locale decide (in measurement it even differed from the
+      spelling stated by the OS confirmation dialog in the same environment). Cloud / connection file
+      system / cross-file-system uses `foo~1.txt` (#801).
+    - **Every policy merges into an existing folder and works per "conflicting file"**. A folder is not
+      skipped as a whole or renamed just because the destination has a folder of the same name.
+    - **"Skip" and "Keep both" open the conflicting folder and then queue**. For the former there is no
+      corresponding `FOF_*`, and the latter's `FOF_RENAMEONCOLLISION` does not merge the folder but
+      renames it as a whole (both by measurement). If both sides are folders, it descends into them and
+      queues only the leaves it reached — skip drops the leaf, and keep both hands over the leaf so that
+      it is renamed file by file. Items excluded according to the policy are not reported as "could not
+      be transferred" (they were not transferred exactly as the user chose, so it is not a miss). Only a
+      folder that could not be enumerated when trying to descend is reported as a miss.
+    - **Skip does not suppress the overwrite confirmation**. Conflicting items are not handed over, so
+      it normally does not appear, and when it does, it is only a race where another process created the
+      same name between the decision and the execution. Suppressing it there would overwrite the existing
+      item without confirmation (stopping is better than destroying).
+    - **In a move, the opened source folder is deleted when it becomes empty**. Only the children that
+      were descended into are moved, and the folder itself is not. A folder with a skipped child left in
+      it stays.
+    - **Only in unattended mode, the OS error UI is also suppressed** (`FOF_NOERRORUI`; #1904). Without
+      it, a single failed item would bring up a shell modal and the unattended run would stop there
+      (measurement: copying while the destination was held open exclusively showed "Folder In Use").
+      With the default (`"off"`), the OS error UI appears as before — on a route where the user is
+      assumed to be sitting at the screen, being able to choose retry on the spot is faster.
+  - **Items that were not carried are shown in a list at completion** (#1904). If there is even one
+    skip or failure, a dialog is shown, and with 0 it is not. The list has "Name / Location / Reason",
+    and the items checked can be retried as they are. The rules are as follows:
+    - **What is listed is not necessarily a top-level item**. If only one item inside a folder failed,
+      that leaf is listed. The parent folder is shown in "Location" because several leaves with the same
+      name can line up.
+    - **Skips and failures are not folded into the same reason**. The former is a result exactly as the
+      user chose, and the latter is a problem to fix, so the meaning of a retry differs. An item for
+      which it is not known whether it was carried stays as "Unknown" and is not leaned to the "carried"
+      side.
+    - **An item that failed because it was in use gets its holder added to the reason** (#1348). When it
+      failed with a sharing violation or access denied code, Restart Manager is queried for "app name
+      (PID n)" and the reason becomes the form `{reason} (open in: {apps})`, where the reason is the
+      OS message. The shell reports only the source, so for a destination-side code
+      (`COPYENGINE_E_*_DEST`) the path that should have been created at the destination is built and
+      queried. If it cannot be looked up, only the OS message is shown.
+    - **A retry is submitted with unattended mode removed**. Submitting an item that was skipped by the
+      policy with the same policy would only skip it again for the same reason, and the point of a retry
+      is "this time I want to decide individually".
+    - **Leaves underneath are restored with their hierarchy**. If `box` was carried and
+      `box\inner\b.txt` failed, the landing of the retry is `<destination>\box\inner\b.txt`.
+    - **A retry carries again per row's source file system** (#2648). When items with different sources
+      are carried together, as in a tag or pinned list, the same path of different SFTP connections
+      (both `/home/u/a.txt`) can line up in the same list. Each row is carried again from its own
+      connection, and another row with the same path is not dragged in.
+    - **An empty list is not a guarantee that "everything was carried"**. A file system that does not
+      return an outcome per item (a cloud with server-side transfer) always gives an empty list. What
+      tells you what happened is the error at completion, and the list does not take that over.
+    - **A cross-file-system (streaming) transfer stops the whole job at the first failure**. Therefore
+      at most 1 "failure" is listed, and the items after it were not attempted. Skips are listed in
+      multiple rows. **A folder underneath that could not be enumerated** (access denied, communication
+      error, etc.) also becomes this "failure" (a folder with missing contents is not left as a
+      success; #2625). What is listed in the row is **the failed leaf** — a folder that could not be
+      enumerated, a file that could not be read or written, a folder that could not be created at the
+      destination — and only when the top level itself failed does it become a row for the top level
+      (#2632). A retry puts that leaf back into its original hierarchy (for a folder, it is carried
+      together with everything under it). Siblings that were carried before the failure remain at the
+      destination. **Items in the same top level that had not been tried yet are listed as "Not
+      attempted"** — if only the row of the failed leaf were retried, only that leaf would be carried
+      and the tree would have a gap. Selecting the failure row and the not-attempted rows together
+      completes the tree without sending the carried siblings again. **Top-level items after the failure
+      are also listed as "Not attempted"** (#2638) — if they were not listed, when 10 items were
+      selected and it stopped at the 3rd, you could not tell that the remaining 7 had not been carried
+      without comparing against the destination, and a retry could not pick them up either.
+    - **Subsequent groups of sources are listed as "Not attempted" whatever the route** (#2638). A
+      transfer proceeds in order, one group per source file system and destination hierarchy, and when
+      it fails somewhere it does not start the groups after that — not only cross-file-system, but also
+      a failure of the native transfer and when an intermediate folder at the destination could not be
+      created (in which case the group itself also becomes not attempted). When the group that failed
+      belongs to a file system that does not return an outcome per item, or when creating an
+      intermediate folder failed, **only "Not attempted" rows may line up without a "Failed" row** (what
+      happened is told by the error at completion). The placement and the destination name on retry
+      (the name folded by a flatten copy) are inherited from that item at submission. Even in a move,
+      the source of a not-attempted item is not deleted.
+    - **No not-attempted rows are shown for a transfer that the user stopped (canceled)** — there is no
+      point in listing again what the user stopped.
+  - **A reparse point (junction / symbolic link) is not copied as a link; the entity at the link target
+    is duplicated** (the copy becomes an ordinary folder / file, not a link). This is the same behavior
+    as Explorer, and the entity at the link target remains as it was. There is no means to copy as a
+    link.
+  - **When copying to a destination that does not go through the OS shell transfer, such as
+    cloud / SFTP / FTP / WebDAV, it does not descend into reparse points underneath** (a link is not
+    transferred and does not appear at the destination). This is because following a junction that
+    points to its own ancestor (for example `C:\Users\<user>\Application Data`) makes the scan
+    unboundedly deep, and even when it can be followed all the way, the entity at the link target would
+    be transferred twice. However, **only the origin that the user explicitly chose is descended into
+    once even if it is itself a reparse point** (the same rule as
+    [Calculate folder size](#フォルダーサイズの計算); creating only an empty folder for "I want to copy
+    this junction" is not an answer).
+  - **However, a reparse point whose contents can be read transparently is not skipped but carried as
+    an entity** (#2402). The target is Windows Server deduplication (tag `0x80000013`) files; OneDrive
+    and other cloud placeholders and WOF-compressed files do not appear to be reparse points in the
+    first place in this application's default placeholder compatibility mode. Other reparse points
+    that are not name surrogates (DFS link, HSM, AppExecLink, AF_UNIX socket, etc.) are skipped like
+    links. In an environment without the filter responsible for deduplication (for example a
+    deduplicated volume was re-attached), that file cannot be read and stops as a failure — a visible
+    failure is chosen over silently skipping. The same rule also applies to [Move](#移動),
+    [Copy / Move Flattening Folders](#階層を畳んでコピー--階層を畳んで移動),
+    [Synchronize folders](#フォルダーの同期), [Find Duplicate Files](#重複ファイルの検索) and sending
+    out to the outside by drag & drop.
+  - **In a local-to-local copy, the ACL of the copy is only what is inherited from the destination
+    folder**. Neither the explicit (non-inherited) ACEs the source had nor the inherited ACEs it had
+    received from the source folder are carried over to the destination. This is because a copy is an
+    operation that creates a new object at the destination.
+  - **Copying a folder with inheritance blocked (one set to "disconnect permissions for this folder
+    only") loses the blocking itself**. At the destination the inheritance of the destination folder
+    applies in full, so the moment a private folder is copied into a shared folder, its contents become
+    readable with the permissions of the shared side.
+  - Choosing the setting `[file_operations] copy_acl = "preserve"`
+    ([configuration.md](configuration.md#118-copy--move-behavior-file_operations)) **brings the
+    source's explicit ACEs and the inheritance blocking to the destination**. The default is
+    `"inherit"`, the Windows handling described above. The scope of application is below, and items
+    outside the conditions are carried with the default:
+    - **Only the top-level items that were transferred**. It does not descend underneath (the OS
+      propagates inherited ACEs to child objects, so if the blocking and the explicit ACEs are put back
+      on the top level, the effective permissions underneath follow them too).
+    - **Only items that were not overwritten**. An overwritten destination is an object that was there
+      from the start, so the permissions on it are not rewritten.
+    - **Only when the source and destination are on the same local volume and that volume preserves
+      access rights**. The decision is made by a match of the volume GUID
+      (`GetVolumeNameForVolumeMountPointW`) — drive letters and mount points can be attached in
+      multiples to the same volume, so they cannot be compared by the spelling of the root. Cloud /
+      SFTP / FTP / WebDAV are of course excluded, and **an SMB share backed by NTFS is also excluded**
+      (it has no volume GUID). Between different volumes is also excluded, and that is the range that
+      #1589 leaves unverified.
+  - If only the access rights could not be adjusted after the transfer itself finished, **the transfer
+    is treated as a success** and the items that could not be adjusted are listed and reported. This is
+    so as not to make the user carry again what was carried, and the place to fix it is Windows
+    Properties.
+  - **NextFiler does not change the owner**. A copy / duplicate creates a new object at the
+    destination, so the owner becomes the user who operated, and a [Move](#移動) re-links the same
+    object, so the owner stays as it is. How it behaves when transferring an item owned by another user
+    has not been verified (setting the owner to another user itself requires administrator rights, so
+    material cannot be created).
+  - The ACL is specified only for the case of **local NTFS to local NTFS on the same volume**. A
+    transfer across volumes is left to the OS shell transfer and is not specified at present
+    (unverified; #1589). For a destination without ACLs (cloud / SFTP / FTP / WebDAV, and an SMB share
+    that does not preserve ACLs), access rights are not transferred in the first place.
+  - **In local-to-local, a file's modified time is preserved, but the modified time of a created
+    folder becomes "the time the contents were written"** (the same with the OS shell transfer; measured).
+    The created time becomes the transfer time for both files and folders.
+  - **Also on the streaming route (cross file system), the modified time of a file is aligned to the
+    source's value** (#1827). No setting is provided because the local native transfer
+    (`IFileOperation`) already preserves it without a setting, and splitting it by a setting would make
+    the result of the same copy operation differ by route. It is written back file by file after
+    carrying, and the condition is one, the same as for the folder side — **only when the destination's
+    `timestamp_change_support()` is other than `None`**; for a destination that does not accept it (the
+    declarations are in [the table of §4.3](../ui/dialogs/properties.md#43-filesystem-support-capability-query)),
+    it stays at the transfer time. If the source does not return a modified time, nothing is done
+    either (it is not filled with the current time, etc.). **Even if it cannot be written back, the
+    transfer is treated as a success**.
+    - **It is written back after the write handle is closed**. It is not guaranteed that the entity at
+      the destination is settled by the time `flush()` returns (Dropbox settles the upload session in
+      `Drop`).
+    - The destination written back to is **the destination actually written**. For an overwrite it is
+      the existing entity, and for a renamed save (`~1`) it is the one newly created, not a synthetic
+      path reassembled from the source's name.
+  - **A transfer that completes within the same cloud / the same connection target (server-side
+    `copy_items` / `move_items`)** does not go through streaming, so the write-back above does not run.
+    **A copy puts the source's modified time on the destination** (#1835). A server-side copy creates a
+    new object, so unless it is put on, the time becomes the copy time. The condition is one, the same
+    as the streaming route — **only when the destination's `timestamp_change_support()` is other than
+    `None`** — and the one that puts the value on is Google Drive (`modifiedTime` of `files.copy`).
+    **Box accepts it but does not put it on** — the server inherits `content_modified_at` by the copy,
+    so there is no need to put it on, and the result is likewise the source's time (#1847;
+    `server_side_ops_preserve_modified_time()`. For details, see
+    [cloud_storage_providers.md](../../development/cloud_storage_providers.md)). For a destination that
+    does not accept it (the declarations are in
+    [the table of §4.3](../ui/dialogs/properties.md#43-filesystem-support-capability-query)), it stays
+    at the copy time. **Duplicate (`B`) is handled the same way**, matching the fact that a local
+    duplicate keeps the time.
+    - **Even if it cannot be written back, the transfer is treated as a success**. If the source does
+      not return a modified time, nothing is done either (it is not filled with the current time, etc.).
+    - **A move also preserves the source's modified time**. The move itself only re-links the parent of
+      an existing object and does not move the time, but **a move that changes the name is also a
+      rename** — the alias of "Keep both" and the temporary name used by an overwrite count — and Google
+      Drive advances the modified time to the current time with an update that carries `name`
+      (measurement). Only when the name changes, the source's time is carried in the same request (round
+      trips do not increase).
+    - **An overwrite moves the time once more in the final rename** (the 3 steps of "transfer under a
+      temporary name, delete the existing one, rename to the target name"). It is restored to **the
+      source value taken before the transfer**, so for both copy and move **the result does not change
+      depending on whether the destination has the same name**.
+    - **The modified time of folders is the job of the setting `preserve_dir_timestamps`** (below).
+      Unlike files, it is restored only when the setting is chosen.
+  - Choosing the setting `[file_operations] preserve_dir_timestamps = true`
+    ([configuration.md](configuration.md#118-copy--move-behavior-file_operations)) **restores the
+    modified time of the carried folders to the same time as the source** (nested folders are also
+    covered). It is disabled by default and stays as above. The rules of application are as follows:
+    - **Only the modified time is restored**. The created time and the accessed time are not touched
+      (aligned with the handling of files).
+    - **It is written back after everything underneath has been written**. The modified time of a
+      folder advances at the point a child is written.
+    - **Even for a transfer that failed midway, it is written back to the folders created so far** (both
+      the native route and the cross-file-system streaming, #2633). **When the user interrupted, it is
+      not written back** (a cross-file-system transfer. Nothing is added to the destination after an
+      operation that was stopped).
+    - **When merged into an existing folder, the modified time of that destination folder itself also
+      becomes the source's value**.
+    - **It is written back only when the destination accepts a time change**
+      (`timestamp_change_support()` is other than `None`. The declarations are in
+      [the table of §4.3](../ui/dialogs/properties.md#43-filesystem-support-capability-query)).
+      **Cloud / connection types are best effort**, and in particular FTP `MFMT` is a server-optional
+      extension and some servers reject folders, so in many environments it stays at the transfer time.
+      **Even if it cannot be written back, the transfer is treated as a success**.
+    - **A transfer that completes within the same cloud (server-side `copy_items` / `move_items`)**.
+      Pointing to a child folder at the destination needs a real address, and in the flat-ID systems
+      (Box / Google Drive) only `create_dir` returns a real ID, and a server-side transfer does not have
+      that return value. Therefore **it cannot be restored from the relative segment list taken before
+      the transfer** (this route does not scan at all). However:
+        - **A Google Drive copy is restored** (#1854). Drive does not accept a server-side copy of a
+          folder, so it reproduces the hierarchy by **creating a container and copying what is under
+          it**, and the one that created the container is the file system itself = it has the real ID.
+          If the setting is enabled, after everything underneath has been written, it writes back from
+          the deepest.
+        - **A move does not move the time in the first place** (it only re-links the parent of an
+          existing folder, and no container is newly created). The point that a move that changes the
+          name advances the time as a rename is handled the same as for files (above).
+        - **Box is outside this route**. It accepts a folder copy server-side, so it does not recreate a
+          container, and there is no "folder that this transfer created" to restore
+          (that `content_modified_at` is inherited by the copy was measured for files in #1847).
+        - Other transfers within the same cloud (OneDrive / SharePoint / Dropbox) are out of scope
+          because the destination does not accept a time change in the first place
+          (`timestamp_change_support()` is `None`).
+    - **What is under a reparse point is out of scope** (the scan of the source does not descend into
+      links, so it stays at the transfer time).
+    - It does not apply to [Duplicate](#複製). [Synchronize folders](#フォルダーの同期) is out of scope
+      for folders, but **the modified time of files is preserved in sync as well** (because it goes
+      through the same streaming route. If it were not preserved, a file copied by sync would keep
+      showing up in the next comparison as a difference where "the source is older").
+  - If the destination folder is the same as the current folder, nothing is done.
 
-#### 移動
+#### Move
 
-- **動作**: 選択されている1つ以上の項目を、別のフォルダーへ移動する。
-- **詳細**:
-  - 1つ以上の項目が選択されている場合は、選択されている項目を移動する。
-  - 1つの項目も選択されていない場合は、カーソル位置の項目を移動する。
-  - 1ペイン表示の場合、移動先フォルダーパス入力ダイアログが表示される。
-  - 2ペイン表示の場合、反対側のペインのフォルダーパスが移動先フォルダーパスとなる。
-  - 設定 `[confirmations] ask_transfer_destination` が有効なときの宛先入力ダイアログは
-    [コピー](#コピー)と同じ（「衝突時」コンボ #2017 を含む）。[別名で移動](#別名でコピー--別名で移動)
-    から開いたときの「名前」の行（#1473）も[コピー](#コピー)と同じ。
-  - 移動中は進捗ダイアログが表示され、キャンセルが可能である。
-  - 移動先フォルダーが存在しない場合、フォルダーが自動的に作成される。
-  - 移動先フォルダーに同名ファイルが存在する場合、[コピー](#コピー)と同じ上書き確認ダイアログが
-    表示される。無人モード（`[file_operations] unattended`）の扱いも[コピー](#コピー)と同じ。
-  - **同一ボリューム内の移動では reparse point はリンクのまま運ばれる**（移動先もジャンクション /
-    シンボリックリンクのままで、リンク先の実体は元の場所に残る）。ボリュームをまたぐ移動での
-    扱いは OS のシェル転送に委ねており、規定しない。
-  - **クラウド / SFTP / FTP / WebDAV など、OS のシェル転送に載らない宛先への移動では、配下の
-    reparse point は[コピー](#コピー)と同じく飛ばす。飛ばしたリンクが 1 つでもあれば、その
-    トップレベル項目の移動元は削除せずに残す**。リンクを運ばないまま移動元を消すと、リンク先の
-    実体は無傷でもジャンクションそのものが黙って消えるためである（上書き確認で「スキップ」した
-    ファイルが配下に残る場合と同じ扱い）。
-    配下のフォルダーを列挙できなかった項目も移動元を残す（コピーと同じく失敗としてジョブが止まる。
-    #2625）。
-  - **同一ボリューム内の移動ではフォルダーの日時もそのまま運ばれる**（OS が同じオブジェクトを
-    付け替えるため。実測済み）。ボリューム / FS をまたぐ移動では[コピー](#コピー)と同じく
-    フォルダーの更新日時が転送時刻になり、設定 `[file_operations] preserve_dir_timestamps` の
-    対象になる（規約は[コピー](#コピー)と同じ）。
-  - **同一ボリューム内の移動では、明示（非継承）ACE がそのまま移動先へ運ばれる**。継承 ACE だけは
-    移動先フォルダーの分に張り直される（移動元から受け継いでいた継承 ACE は残らない）。同一
-    ボリュームの移動は同じオブジェクトの付け替えであり、新しいオブジェクトは作られないためである。
-    緩すぎる明示 ACE を付けた項目を制限の厳しい場所へ移しても、その ACE は付いたままになる。
-  - **継承を遮断したフォルダーを移動すると、遮断ごと運ばれて移動先フォルダーの権限は一切付かない**。
-    私的なフォルダーを共有フォルダーへ移しても、共有側の権限が付いてこない。
-  - 設定 `[file_operations] move_acl = "reinherit"`（[configuration.md](configuration.md#118-copy--move-behavior-file_operations)）を
-    選ぶと、**遮断を解除し明示 ACE を落として、移動先フォルダーの継承へ揃える**（Windows の
-    プロパティで継承を有効に戻すのと同じ状態）。既定は `"keep"` で上記のままである。適用対象・
-    適用できなかったときの扱いは[コピー](#コピー)と同じ。
-  - **この設定で権限を調整した移動は、[取り消し](#取り消し)で権限も元へ戻る**。移動は同じ
-    オブジェクトの付け替えなので、位置だけ戻して権限を放置すると「取り消したのに私的フォルダーの
-    遮断が外れたまま」になる。書き戻すのは調整した項目の明示 ACE と遮断で、値は転送時に記録した
-    ものを使う（あとから設定を変えても、その移動は記録どおりに戻る）。[コピー](#コピー)は
-    Undo で宛先ごとごみ箱へ送るため、調整も一緒に消える。
-  - 所有者の扱いと、ACL について規定する範囲（同一ボリュームのローカル NTFS どうしに限る）は
-    [コピー](#コピー)と同じである。
-  - 移動先フォルダーが現在のフォルダーと同じ場合、何もしない。
-  - 移動元が[読み取り専用の場所](#読み取り専用の場所)のときは実行できない（移動は出所の削除を
-    伴うため）。同じ状況でも[コピー](#コピー)は行える。
+- **Behavior**: Moves one or more selected items to another folder.
+- **Details**:
+  - If one or more items are selected, the selected items are moved.
+  - If not even one item is selected, the item at the cursor position is moved.
+  - In single-pane view, a destination folder path input dialog is shown.
+  - In two-pane view, the folder path of the opposite pane becomes the destination folder path.
+  - The destination input dialog when the setting `[confirmations] ask_transfer_destination` is enabled
+    is the same as [Copy](#コピー) (including the "Conflict" combo, #2017). The "Name" row (#1473) when
+    opened from [Move As](#別名でコピー--別名で移動) is also the same as [Copy](#コピー).
+  - While moving, a progress dialog is shown and canceling is possible.
+  - If the destination folder does not exist, the folder is created automatically.
+  - If a file with the same name exists in the destination folder, the same overwrite confirmation
+    dialog as [Copy](#コピー) is shown. The handling of unattended mode (`[file_operations]
+    unattended`) is also the same as [Copy](#コピー).
+  - **In a move within the same volume, a reparse point is carried as a link** (the destination also
+    stays a junction / symbolic link, and the entity at the link target remains in its original
+    place). The handling of a move across volumes is left to the OS shell transfer and is not
+    specified.
+  - **When moving to a destination that does not go through the OS shell transfer, such as
+    cloud / SFTP / FTP / WebDAV, reparse points underneath are skipped, the same as
+    [Copy](#コピー). If even one link was skipped, the source of that top-level item is left
+    undeleted.** This is because if the source were deleted without carrying the link, the junction
+    itself would silently disappear even though the entity at the link target is unharmed (handled the
+    same as when files that were "skipped" in the overwrite confirmation remain underneath). An item
+    whose underlying folder could not be enumerated also keeps its source (as with copy, the job stops
+    as a failure; #2625).
+  - **In a move within the same volume, the times of a folder are carried as they are as well** (the OS
+    re-links the same object; measured). In a move across volumes / file systems, as with
+    [Copy](#コピー), the modified time of a folder becomes the transfer time, and it is covered by the
+    setting `[file_operations] preserve_dir_timestamps` (the rules are the same as
+    [Copy](#コピー)).
+  - **In a move within the same volume, explicit (non-inherited) ACEs are carried to the destination as
+    they are.** Only inherited ACEs are re-applied from the destination folder (the inherited ACEs
+    received from the source do not remain). This is because a same-volume move is a re-linking of the
+    same object and no new object is created. Even if an item with an overly loose explicit ACE is
+    moved to a more restrictive place, that ACE stays attached.
+  - **Moving a folder with inheritance blocked carries the blocking along, and no permissions of the
+    destination folder are applied at all.** Even if a private folder is moved into a shared folder,
+    the permissions of the shared side do not come with it.
+  - Choosing the setting `[file_operations] move_acl = "reinherit"`
+    ([configuration.md](configuration.md#118-copy--move-behavior-file_operations)) **releases the
+    blocking, drops the explicit ACEs, and aligns to the inheritance of the destination folder** (the
+    same state as turning inheritance back on in Windows Properties). The default is `"keep"`, which is
+    as described above. The scope of application and the handling when it could not be applied are the
+    same as [Copy](#コピー).
+  - **A move whose permissions were adjusted with this setting also gets its permissions restored by
+    [Undo](#取り消し)**. A move is a re-linking of the same object, so restoring only the position and
+    leaving the permissions would leave "the blocking of the private folder released even though it was
+    undone". What is written back is the explicit ACEs and the blocking of the adjusted item, and the
+    values recorded at transfer time are used (even if the setting is changed later, that move is
+    restored as recorded). [Copy](#コピー) sends the destination to the Recycle Bin on Undo, so the
+    adjustment disappears with it.
+  - The handling of the owner and the scope for which the ACL is specified (limited to local NTFS to
+    local NTFS on the same volume) are the same as [Copy](#コピー).
+  - If the destination folder is the same as the current folder, nothing is done.
+  - It cannot be executed when the source is a [read-only location](#読み取り専用の場所) (because a
+    move involves deleting the source). [Copy](#コピー) can still be done in the same situation.
 
-#### 階層を保ってコピー / 階層を保って移動
+#### Copy Keeping Folders / Move Keeping Folders
 
-- **動作**: [コピー](#コピー) / [移動](#移動)と同じ対象・同じ宛先へ運ぶが、宛先の直下に並べるのでは
-  なく、**一覧が示している所在ごとサブフォルダーを作って**そこへ置く。
-- **詳細**:
-  - 所在とは、[検索](#検索モード)結果の「場所」列に出ている、**検索の起点から見たそのファイルのフォルダー**
-    である。`C:\proj` を起点に検索した結果から `src\a\x.rs` と `src\b\x.rs` を選んで `D:\out` へ
-    階層を保ってコピーすると、`D:\out\src\a\x.rs` と `D:\out\src\b\x.rs` になる。素の[コピー](#コピー)は
-    どちらも `D:\out\x.rs` を宛先にするため、後から運んだ方が上書き確認に掛かる。
-  - **所在を決めるのは一覧の側**である（[検索](#検索モード)結果の「場所」列と同じ値を使う）。選択した項目の
-    パスから共通の親フォルダーを割り出す方式は採らない——Google Drive / Box では項目のパスが ID で
-    親を辿れず、ドライブやファイルシステムが混ざれば共通の親そのものが存在しないためである。
-  - したがって**所在を持たない一覧では、素の[コピー](#コピー) / [移動](#移動)と同じ結果になる**。
-    通常のフォルダーの一覧、および `pinned://` の一覧がこれに当たる（`pinned://` の各項目は
-    それ自体が起点なので、宛先の下に作るサブフォルダーが無い）。
-  - **タグの横断集約一覧（`tag://{id}`）も素の[コピー](#コピー) / [移動](#移動)へ倒す。** ここの
-    「場所」列に出ているのは起点からの相対ではなく**絶対の置き場所**（`C:\work\docs` や
-    `sftp://alice@host:22/home/alice`）で、宛先の下へ再現しても意味がないためである。
-  - 中間フォルダーは**所在の実数だけ**作る。同じ所在の項目が何件あっても作成は 1 回で、既に同名の
-    フォルダーがあればそれを使う。
-  - **宛先でフォルダー名にできない所在を持つ項目は、宛先の直下へ置く**。Google Drive のように
-    名前に `/` や `:` を許すファイルシステムから来た所在がこれに当たる（`2024/Q1` という 1 つの
-    フォルダー名は、宛先では 1 段のフォルダーとして作れない）。段を割って作ると**元の階層とは
-    別の場所**へ置くことになるため、そこは従来どおりの配置へ倒し、同名衝突は上書き確認に委ねる。
-  - 宛先が現在のフォルダーと同じで、かつ所在を再現すると**元の場所に戻る**場合は何もしない。
-    検索の起点そのものを宛先に選んだときがこれに当たる（`C:\src` の検索結果 `C:\src\a\x.txt` を
-    `C:\src` へ階層を保ってコピーすると `C:\src\a\x.txt` ＝ 元の場所になる）。
-  - 宛先での上書き確認・進捗・キャンセル・reparse point の扱いは[コピー](#コピー) / [移動](#移動)と
-    同じである。作られる場所が違うだけで、運び方は変わらない。
-  - [取り消し](#取り消し)で戻るのは**運んだ項目**だけである。途中で作った中間フォルダーは残る
-    （中身が空のフォルダーとして残り、削除は利用者の操作に委ねる）。
-    [やり直し](#やり直し)は**同じ配置で**運び直す（宛先の直下に並べ直したりはしない）。
-  - コマンドパレットには、[コピー](#コピー) / [移動](#移動)と同じ条件（対象があるとき）で出る。
-    ツリーにフォーカスがあるときも出るが、ツリーの選択には所在が無いので結果は素の
-    [コピー](#コピー) / [移動](#移動)と同じになる。
-  - 既定のキー割り当ては持たない。使うならコマンドパレットか `[keybindings]` から呼ぶ。
-    `[keybindings]` で割り当てた場合、その割り当てが効くのは一覧にフォーカスがあるときだけである。
+- **Behavior**: Carries to the same target and the same destination as [Copy](#コピー) /
+  [Move](#移動), but instead of lining them up directly under the destination, it **creates a
+  subfolder for each location that the list shows** and places the items there.
+- **Details**:
+  - The location is **the folder of that file as seen from the origin of the search**, shown in the
+    "Location" column of [Search](#検索モード) results. If you select `src\a\x.rs` and `src\b\x.rs` from
+    the results of a search originating at `C:\proj` and copy them keeping folders to `D:\out`, they
+    become `D:\out\src\a\x.rs` and `D:\out\src\b\x.rs`. A plain [Copy](#コピー) would give
+    `D:\out\x.rs` as the destination for both, so the one carried later would go through the
+    overwrite confirmation.
+  - **The list side decides the location** (it uses the same value as the "Location" column of
+    [Search](#検索モード) results). The approach of working out a common parent folder from the paths of
+    the selected items is not taken — in Google Drive / Box the path of an item is an ID and the parent
+    cannot be followed, and if drives or file systems are mixed, the common parent itself does not
+    exist.
+  - Therefore **a list that has no location gives the same result as a plain [Copy](#コピー) /
+    [Move](#移動)**. An ordinary folder list and a `pinned://` list fall under this (each item of
+    `pinned://` is its own origin, so there is no subfolder to create under the destination).
+  - **The cross-aggregated tag list (`tag://{id}`) also falls back to a plain [Copy](#コピー) /
+    [Move](#移動).** What the "Location" column shows here is not relative to an origin but **an
+    absolute location** (`C:\work\docs` or `sftp://alice@host:22/home/alice`), and reproducing it under
+    the destination has no meaning.
+  - Intermediate folders are created **only as many as there are distinct locations**. However many
+    items have the same location, the creation is done once, and if a folder with the same name
+    already exists, it is used.
+  - **An item whose location cannot be a folder name at the destination is placed directly under the
+    destination.** A location that came from a file system that allows `/` or `:` in names, like Google
+    Drive, falls under this (a single folder name `2024/Q1` cannot be created as a one-level folder at
+    the destination). Splitting the levels to create it would place it **in a different place from the
+    original hierarchy**, so it falls back to the conventional placement there and leaves same-name
+    conflicts to the overwrite confirmation.
+  - If the destination is the same as the current folder and reproducing the location would **return to
+    the original place**, nothing is done. This is the case when the origin of the search itself is
+    chosen as the destination (copying `C:\src\a\x.txt` in the search results of `C:\src` keeping
+    folders to `C:\src` gives `C:\src\a\x.txt` = the original place).
+  - The overwrite confirmation, progress, canceling and the handling of reparse points at the
+    destination are the same as [Copy](#コピー) / [Move](#移動). Only the place where things are created
+    differs; the way of carrying does not change.
+  - What [Undo](#取り消し) restores is **only the carried items**. The intermediate folders created along
+    the way remain (they remain as folders with empty contents, and deleting them is left to the
+    user's operation). [Redo](#やり直し) carries again **with the same placement** (it does not line
+    them up directly under the destination again).
+  - It appears in the command palette under the same condition as [Copy](#コピー) / [Move](#移動) (when
+    there is a target). It also appears when the tree has focus, but a tree selection has no location,
+    so the result is the same as a plain [Copy](#コピー) / [Move](#移動).
+  - It has no default key assignment. To use it, call it from the command palette or `[keybindings]`.
+    When assigned in `[keybindings]`, the assignment works only when the file list has focus.
 
-#### 階層を畳んでコピー / 階層を畳んで移動
+#### Copy Flattening Folders / Move Flattening Folders
 
-- **動作**: [階層を保ってコピー / 階層を保って移動](#階層を保ってコピー--階層を保って移動)と
-  **同じ対象・同じ宛先**へ運ぶが、サブフォルダーを作るのではなく、**所在を区切り文字で連結して
-  ファイル名の頭に付け**、宛先の直下へ並べる。散らばったファイルを 1 か所へ集めつつ、由来の
-  階層を名前として残す。
-- **詳細**:
-  - 所在の定義は[階層を保ってコピー](#階層を保ってコピー--階層を保って移動)と同じである。
-    `C:\proj` を起点に検索した結果から `src\a\x.rs` と `src\b\x.rs` を選んで `D:\out` へ
-    階層を畳んでコピーすると、`D:\out\src_a_x.rs` と `D:\out\src_b_x.rs` になる。素の
-    [コピー](#コピー)はどちらも `D:\out\x.rs` を宛先にするため、後から運んだ方が上書き確認に
-    掛かる。
-  - **区切り文字は設定できる**（`file_operations.flatten_separator`、既定は `_`）。ファイル名に
-    使える 1 文字でなければならず、そうでない綴りは既定に戻る。
-  - **所在を持たない一覧では、選んだファイルは素の[コピー](#コピー) / [移動](#移動)と同じ結果に
-    なる**。通常のフォルダーの一覧・`pinned://` の一覧・ツリーの選択がこれに当たり、畳む階層が
-    無いためである。**ただしフォルダーを選んだときは配下を降りる**（下の「フォルダーを選んだ
-    場合」）——所在が無いのは一覧の側の話で、フォルダーの中の階層はそれとは別に在る。
-  - **タグの横断集約一覧（`tag://{id}`）も素の[コピー](#コピー) / [移動](#移動)へ倒す**。理由は
-    [階層を保ってコピー](#階層を保ってコピー--階層を保って移動)と同じで、ここの所在は絶対の
-    置き場所であり、名前の頭に付けても意味がないためである。
-  - **畳んだ結果がファイル名にならない項目は、出所の名前のまま置く**。Google Drive のように
-    `/` `:` `*` `?` などを名前に許すファイルシステムから来た所在がこれに当たる（畳んだ結果が
-    255 文字を超える場合も同じ）。半端に整形して別の名前で置くより、従来どおりの名前へ倒し、
-    同名衝突は上書き確認に委ねる。判定は Windows の規則で固定してあり、**宛先がその綴りを
-    受け付けるかは見ない**——見ると、同じ操作が宛先の種類で別の名前になる。
-  - **フォルダーを選んだ場合、その配下全階層のファイルを集める**（#1984）。器は作らず、1 ファイル
-    1 項目として宛先の直下へ並べる。名前は**マークしたフォルダーの名前を頭に残したまま**、その
-    配下での所在を続けて畳む——`C:\proj` を開いてフォルダー `img`（配下に `a\x.png` と `y.png`）
-    をマークして `D:\out` へ運ぶと、`D:\out\img_a_x.png` と `D:\out\img_y.png` になる。
-    一覧が所在を載せている（検索結果）なら、その所在がさらに頭に付く（`src` に在る `img` なら
-    `src_img_a_x.png`）。フォルダーの名前を残すのは、別々のフォルダーの同じ相対位置に在る同名
-    ファイル（`img\a\x.png` と `doc\a\x.png`）を同時に集めても衝突させないためである。
-  - **配下の空のフォルダーは宛先に現れない**。集めるのはファイルだからである。起点より下の
-    reparse point（ジャンクション / シンボリックリンク）には降りず、その先のファイルも運ばない
-    （重複除去のファイルのように中身を透過的に読めるものは運ぶ。[コピー](#コピー)と同じ規則）。
-    配下全階層ではなく**1 段だけ・名前を変えずに**引き上げたいときは
-    [フォルダーの中身を引き上げ](#フォルダーの中身を引き上げ)を使う。
-  - **階層を畳んで移動したとき、空になった出所のフォルダーは消す**（#2029）。配下のファイルは
-    1 件ずつ移動されるので、運び終えたあとにマークしたフォルダーとその配下のサブフォルダーを
-    **深い順に「空のときだけ消す」削除**で始末する。空でない（列挙が返さなかった子・スキップした
-    子・運べなかった子が残っている）フォルダーは残る——空でなければ必ず失敗する削除に乗せて
-    いるので、残っている子を巻き込むことは無い。中身が空だったサブフォルダーも消える（配下の
-    ファイルを集める操作なので、器ごと無くなるのが期待される結果）。この削除を持たない
-    ファイルシステム（Google Drive / Dropbox / OneDrive / SharePoint / WebDAV / Seafile / MEGA。
-    削除が配下ごと消す API しか無い）では器が残り、要らなくなった器は利用者が[削除](#削除)する。起点が
-    ジャンクション / シンボリックリンクのときも残す（リンクはリンク先が空でなくても消えて
-    しまう）。取り消した移動や中断した移動では消さない。
-  - 畳んだ結果どうしが同名になる場合（`a\b_c.txt` と `a_b\c.txt`）は、通常の上書き確認に掛かる。
-  - 宛先での上書き確認・進捗・キャンセル・reparse point の扱いは[コピー](#コピー) / [移動](#移動)と
-    同じである。置かれる名前が違うだけで、運び方は変わらない。
-  - [取り消し](#取り消し)は運んだ項目を戻し、[やり直し](#やり直し)は**同じ名前で**運び直す
-    （出所の名前に戻したりはしない）。
-  - フォルダーを選んで集めたとき、配下のファイルに付いていたタグは畳んだ名前の宛先へ追従する
-    （#1319）。投入時にはフォルダーしか分かっていないので、追従はジョブが展開時に記録した
-    配置（フォルダーの実名からその所在の実名列と実名）から出所キーを組み直して行う。一覧が
-    所在を載せていた（検索結果）フォルダーの配下は、元の階層を組めないので追従しない。
-  - **フォルダーを選んだ[階層を畳んで移動](#階層を畳んでコピー--階層を畳んで移動)も取り消せる**
-    （#2030 / #2033）。取り消しは各ファイルを**元の階層の元の名前へ**戻し、消えていた器は
-    戻すときに作り直す（#2029）。ただし、配下にファイルを 1 つも持たなかった空のサブフォルダーは
-    戻らず、取り消したあとに[やり直し](#やり直し)をすると作り直した器は残る（やり直しは
-    ファイルを運び直すだけで、器の始末はしない）。一覧が所在を載せている（検索結果 / タグ集約）
-    場合と、元の名前が 1 段の子として解釈できない綴りを含む場合は、元の階層を組めないので
-    取り消せない（記録は残るが逆操作を持たない）。**[階層を畳んでコピー](#階層を畳んでコピー--階層を畳んで移動)は
-    常に取り消せる**——あちらの取り消しは運び先に作られたものをごみ箱へ送るだけなので、配下を
-    集めた後でも正しく取り消せる。
-  - コマンドパレットには、[コピー](#コピー) / [移動](#移動)と同じ条件（対象があるとき）で出る。
-    **ツリーにフォーカスがあるときは、選択しているフォルダーの配下を降りる**（ツリーの選択には
-    所在が無いので名前の頭に付く所在は無く、フォルダー自身の名前から畳み始める）。
-  - 既定のキー割り当ては持たない。`[keybindings]` で割り当てた場合、その割り当てが効くのは
-    一覧にフォーカスがあるときだけである。
+- **Behavior**: Carries to **the same target and the same destination** as
+  [Copy Keeping Folders / Move Keeping Folders](#階層を保ってコピー--階層を保って移動), but instead of
+  creating subfolders, it **joins the location with a separator and puts it at the head of the file
+  name**, and lines the files up directly under the destination. It gathers scattered files in one
+  place while keeping the hierarchy they came from as a name.
+- **Details**:
+  - The definition of the location is the same as [Copy Keeping Folders](#階層を保ってコピー--階層を保って移動).
+    If you select `src\a\x.rs` and `src\b\x.rs` from the results of a search originating at `C:\proj`
+    and copy them flattening folders to `D:\out`, they become `D:\out\src_a_x.rs` and
+    `D:\out\src_b_x.rs`. A plain [Copy](#コピー) would give `D:\out\x.rs` as the destination for both,
+    so the one carried later would go through the overwrite confirmation.
+  - **The separator can be set** (`file_operations.flatten_separator`, `_` by default). It must be a
+    single character that can be used in a file name, and any other spelling returns to the default.
+  - **In a list that has no location, the selected files give the same result as a plain
+    [Copy](#コピー) / [Move](#移動)**. An ordinary folder list, a `pinned://` list and a tree selection
+    fall under this, because there is no hierarchy to flatten. **However, when a folder is selected, it
+    descends underneath** (see "When a folder is selected" below) — having no location is a matter of
+    the list side, and the hierarchy inside the folder exists separately from it.
+  - **The cross-aggregated tag list (`tag://{id}`) also falls back to a plain [Copy](#コピー) /
+    [Move](#移動)**. The reason is the same as [Copy Keeping Folders](#階層を保ってコピー--階層を保って移動):
+    the location here is an absolute place, and putting it at the head of a name has no meaning.
+  - **An item whose flattened result would not be a file name is placed under the source's name as it
+    is.** A location that came from a file system that allows `/` `:` `*` `?` and so on in names, like
+    Google Drive, falls under this (the same when the flattened result exceeds 255 characters). Rather
+    than half-formatting it and placing it under a different name, it falls back to the conventional
+    name and leaves same-name conflicts to the overwrite confirmation. The decision is fixed by Windows
+    rules and **does not look at whether the destination accepts that spelling** — if it did, the same
+    operation would give a different name depending on the kind of destination.
+  - **When a folder is selected, files at every level underneath it are gathered** (#1984). No
+    container is created, and the files are lined up directly under the destination, one file one item.
+    The name keeps **the name of the marked folder at its head** and then folds in the location
+    underneath it — if you open `C:\proj`, mark the folder `img` (which has `a\x.png` and `y.png`
+    underneath), and carry it to `D:\out`, you get `D:\out\img_a_x.png` and `D:\out\img_y.png`. If the
+    list carries a location (search results), that location is put at the head as well (for an `img`
+    located in `src`, `src_img_a_x.png`). The folder name is kept so that files with the same name at
+    the same relative position in different folders (`img\a\x.png` and `doc\a\x.png`) do not collide
+    even when gathered at the same time.
+  - **Empty folders underneath do not appear at the destination**, because what is gathered is files.
+    It does not descend into reparse points (junctions / symbolic links) below the origin, and the
+    files beyond them are not carried either (those whose contents can be read transparently, such as
+    deduplicated files, are carried; the same rule as [Copy](#コピー)). To lift **only one level, without
+    changing the name**, rather than all levels underneath, use
+    [Lift Folder Contents](#フォルダーの中身を引き上げ).
+  - **When moving flattening folders, source folders that became empty are deleted** (#2029). Files
+    underneath are moved one by one, so after carrying, the marked folder and the subfolders
+    underneath are cleaned up in **deepest-first order with a "delete only when empty" deletion**.
+    A folder that is not empty (a child that the enumeration did not return, a skipped child, or a
+    child that could not be carried remains) stays — it rides on a deletion that always fails unless
+    empty, so it never drags in the children that remain. Subfolders whose contents were empty are also
+    deleted (the operation gathers the files underneath, so the container disappearing as well is the
+    expected result). On file systems that do not have this deletion (Google Drive / Dropbox / OneDrive
+    / SharePoint / WebDAV / Seafile / MEGA, which only have an API that deletes everything underneath),
+    the container remains, and the user [deletes](#削除) the no-longer-needed container. It is also left
+    when the origin is a junction / symbolic link (a link would disappear even if the link target is not
+    empty). It is not deleted for a move that was undone or interrupted.
+  - When flattened results end up with the same name (`a\b_c.txt` and `a_b\c.txt`), they go through the
+    ordinary overwrite confirmation.
+  - The overwrite confirmation, progress, canceling and the handling of reparse points at the
+    destination are the same as [Copy](#コピー) / [Move](#移動). Only the name placed differs; the way
+    of carrying does not change.
+  - [Undo](#取り消し) restores the carried items, and [Redo](#やり直し) carries again **under the same
+    name** (it does not return to the source's name).
+  - When gathering by selecting a folder, the tags attached to the files underneath follow to the
+    destination under the flattened name (#1319). At submission only the folder is known, so the
+    following is done by rebuilding the source key from the placement the job recorded at expansion
+    time (from the real name of the folder, the real-name sequence of the location and the real name).
+    Under a folder for which the list carried a location (search results), the original hierarchy
+    cannot be built, so it does not follow.
+  - **[Move Flattening Folders](#階層を畳んでコピー--階層を畳んで移動) with a folder selected can also be
+    undone** (#2030 / #2033). Undo restores each file **to its original name in its original
+    hierarchy**, and a container that had disappeared is recreated when restoring (#2029). However,
+    an empty subfolder that had no file underneath is not restored, and if [Redo](#やり直し) is done
+    after the Undo, the recreated container remains (Redo only carries the files again and does not
+    clean up containers). When the list carries a location (search results / tag aggregation), and when
+    the original name contains a spelling that cannot be interpreted as a one-level child, the original
+    hierarchy cannot be built, so it cannot be undone (the record remains but has no reverse
+    operation). **[Copy Flattening Folders](#階層を畳んでコピー--階層を畳んで移動) can always be
+    undone** — its Undo only sends what was created at the destination to the Recycle Bin, so it can be
+    undone correctly even after gathering what is underneath.
+  - It appears in the command palette under the same condition as [Copy](#コピー) / [Move](#移動) (when
+    there is a target). **When the tree has focus, it descends under the selected folder** (a tree
+    selection has no location, so there is no location to put at the head of the name, and the
+    flattening starts from the folder's own name).
+  - It has no default key assignment. When assigned in `[keybindings]`, the assignment works only when
+    the file list has focus.
 
-#### 別名でコピー / 別名で移動
+#### Copy As / Move As
 
-- **動作**: 選択 1 件を、宛先入力ダイアログで**新しい名前を指定して**コピー / 移動する
-  （#1473。Directory Opus の Copy As 相当）。
-- **詳細**:
-  - 2 件以上を選んで実行すると「1 件だけ選んで実行してください」と断る（複数件のワイルドカード
-    による一括変換は第 2 段階で未実装）。
-  - ペイン数や `[confirmations] ask_transfer_destination` に依らず、常に宛先入力ダイアログが
-    出る。行は上から「宛先（初期値は反対ペイン。1 ペインなら現在のフォルダー）」「名前（初期値は
-    選択項目の名前。**開いた時点のフォーカスはここ**）」「衝突時（#2017）」。
-  - 名前を空のまま・または元の名前のまま確定すると、素の[コピー](#コピー) / [移動](#移動)と
-    同じ結果（宛先だけ変える使い方）。Windows で名前にできない綴り（`* ? " < > |`・予約デバイス名・
-    末尾のドットやスペース）は投入せずに「無効なファイル名です」で断る。
-  - 宛先が現在のフォルダーで名前だけ変えると、[複製](#複製)と同じ結果になる（別名で同じ場所へ
-    置く）。
-  - 名前の変更はジョブ層の `TransferSource::dest_name`（#1479 の集中複写と同じ口）で運ばれるので、
-    同名衝突の確認・[取り消し](#取り消し) / [やり直し](#やり直し)・タグ追従（#1319）・完了一覧
-    からの再試行（#1904）は素のコピー / 移動と同じ。
-  - メニューバーには載せない。コマンドパレットの `copy-as` / `move-as`（エイリアス `copy-rename` /
-    `move-rename`）と `[keybindings]` から呼ぶ。既定のキー割当は無い。
+- **Behavior**: Copies / moves one selected item **by specifying a new name** in the destination input
+  dialog (#1473; equivalent to Directory Opus's Copy As).
+- **Details**:
+  - Running it with 2 or more selected shows "Copy As / Move As work on exactly one selected item"
+    and refuses (bulk conversion of several items by wildcard is stage 2 and not implemented).
+  - Regardless of the number of panes or `[confirmations] ask_transfer_destination`, the destination
+    input dialog is always shown. The rows from the top are "Destination (initial value is the opposite
+    pane; the current folder for a single pane)", "Name (initial value is the name of the selected
+    item; **the focus at the time of opening is here**)" and "Conflict (#2017)".
+  - Confirming with the name left empty or left as the original name gives the same result as a plain
+    [Copy](#コピー) / [Move](#移動) (a use that changes only the destination). A spelling that cannot be
+    a name in Windows (`* ? " < > |`, reserved device names, a trailing dot or space) is refused with
+    "Invalid file name: {$name}" without being submitted.
+  - If only the name is changed with the destination being the current folder, the result is the same as
+    [Duplicate](#複製) (placing it under another name in the same place).
+  - The change of name is carried by `TransferSource::dest_name` of the job layer (the same entry as the
+    flatten copy of #1479), so the confirmation of same-name conflicts, [Undo](#取り消し) /
+    [Redo](#やり直し), tag following (#1319) and retry from the completion list (#1904) are the same as
+    a plain copy / move.
+  - It is not put in the menu bar. It is called from `copy-as` / `move-as` (aliases `copy-rename` /
+    `move-rename`) in the command palette and from `[keybindings]`. There is no default key assignment.
 
-#### 条件付きコピー / 条件付き移動
+#### Copy Filtered / Move Filtered
 
-- **動作**: `[[saved_filters]]` に登録した条件（[保存可能フィルター](configuration.md#133-saved-filter-presets-saved_filters)）を
-  「名前 — 条件」の一覧から選び、選択のうち**条件に一致するものだけ**を反対ペインへコピー /
-  移動する（#1451。Directory Opus のフィルター付き操作相当）。
-- **詳細**:
-  - 選んだ**フォルダー**は、配下で条件に一致するファイルだけを**階層を保って**運ぶ（中身の
-    展開は[フィルターの保持](#フィルターの保持を切り替え)を操作にも適用したとき（#2229）と同じ仕組み）。一覧で
-    **直接選んだファイル**は、条件に一致するものだけを運ぶ——「全部選んで『画像』を選ぶ」で
-    画像だけが運ばれる。ツリーで選んだフォルダーにも同じ条件が効く。
-  - 保持フィルターの設定とは独立で、重ねない。効くのは選んだ条件だけである。
-  - フォルダーを含む転送は、確認の設定に関わらず常に確認を挟み、本文に条件を示す（保持
-    フィルターのマスク付き転送と同じ）。条件がメタデータ条件を含むときは、ファイルだけを選んだ
-    転送も同じく確認を挟む（直接選んだファイルにも条件を付けてジョブへ渡すため）。
-  - 直接選んだファイルが 1 件も一致せずフォルダーも無いときは「選択した項目に、保存した
-    フィルターの条件に一致するものがありません」で断る。
-  - メタデータ条件（`width:` / `height:` / `pages:` / `taken:` / `title:` / `artist:` / `album:`）も
-    使える（#2577）。値は入口では読まず、ジョブが配下と直接選んだファイルを 1 件ずつ読んで判定する
-    （名前などの安い条件を先に当て、通ったファイルだけ読む）。そのため入口の判定と確認の件数は
-    メタデータ条件を除いた数になり、運んでみて 1 件も一致しなかったときは「条件に一致するファイルは
-    ありませんでした」とトーストで知らせる（保持フィルターのマスク付き
-    転送で一致が 0 件だったときも同じ）。調べるのに時間がかかる間（0.5 秒を超えたら）は進捗
-    ダイアログに「対象を集めています」と件数を出し、そこから中断できる。ローカル実体の無い場所
-    （クラウド・SFTP/FTP・書庫）ではメタデータ条件に一致するものは 0 件になる。
-  - `content:` / `empty:` / `tag:` を含む登録は、他の条件と混ざっていても断る（これらは一覧の
-    即時フィルターと同じく照合から落ちるので、`*.log content:ERROR` を黙って `*.log` として運ぶと
-    「絞ったつもりで余分に運ぶ」になる）。条件が空の登録と、名前部が読めない正規表現
-    （`m/…` の閉じ忘れ等）、既知のキーなのに値が読めないトークン（`after:tomorrow` / `size:big`
-    等。即時フィルターでは入力途中として黙って条件なしになるが、運ぶ入口でそれを許すと日付や
-    サイズで外すつもりだったものまで運ぶ）も断る。何も選んでいないときは、条件を検査せずに黙って戻る。
-  - 宛先の決め方（2 ペインなら反対ペイン、1 ペインや `ask_transfer_destination` なら宛先入力
-    ダイアログ）・ルートの拒否・読み取り専用の場所からの移動の拒否は[コピー](#コピー) /
-    [移動](#移動)と同じ。
-  - 削除は[条件付き削除](#条件付き削除)が別に受け持つ（確認の出し方が違う）。
-  - 登録が 0 件のときは、ポップアップに無効な 1 行（「保存したフィルターはありません」）を出す。
-  - メニューバーには載せない。コマンドパレットの `copy-filtered` / `move-filtered`（エイリアス
-    `copy-with-filter` / `move-with-filter`）と `[keybindings]` から呼ぶ。既定のキー割当は無い。
+- **Behavior**: Chooses a condition registered in `[[saved_filters]]` ([saved filter](configuration.md#133-saved-filter-presets-saved_filters))
+  from the list of "name — condition", and copies / moves **only the selected items that match the
+  condition** to the opposite pane (#1451; equivalent to Directory Opus's filtered operation).
+- **Details**:
+  - A selected **folder** carries only the files underneath that match the condition, **keeping the
+    hierarchy** (the expansion of the contents uses the same mechanism as when the
+    [held filter](#フィルターの保持を切り替え) is also applied to operations, #2229). **Files selected
+    directly** in the list are carried only if they match the condition — selecting everything and
+    choosing "Images" carries only the images. The same condition also works on a folder selected in
+    the tree.
+  - It is independent of the held filter setting and does not stack. Only the condition chosen applies.
+  - A transfer that includes a folder always includes a confirmation regardless of the confirmation
+    setting, and shows the condition in the body (the same as a transfer with the mask of the held
+    filter). When the condition contains a metadata condition, a transfer of only files also includes a
+    confirmation (because the condition is also attached to the directly selected files and handed to the
+    job).
+  - When none of the directly selected files match and there is no folder, it refuses with "No selected
+    item matches the saved filter".
+  - Metadata conditions (`width:` / `height:` / `pages:` / `taken:` / `title:` / `artist:` / `album:`)
+    can also be used (#2577). The value is not read at the entry; the job reads the files underneath
+    and the directly selected files one by one to decide (the cheap conditions such as the name are
+    applied first, and only files that passed are read). Therefore the entry's decision and the count
+    in the confirmation are the number excluding metadata conditions, and when none matched after
+    carrying, a toast "No files matched the condition" is shown (the same when a transfer with the mask
+    of the held filter matched 0 files). While the investigation takes time (once it exceeds 0.5
+    seconds), the progress dialog shows `Collecting items... ({ $found } found)` with the count, and
+    it can be interrupted from there. In a place with no local entity (cloud, SFTP/FTP, archive), the
+    items matching a metadata condition are 0.
+  - A registration containing `content:` / `empty:` / `tag:` is refused even if mixed with other
+    conditions (these drop out of the matching just like the instant filter of the list, so silently
+    carrying `*.log content:ERROR` as `*.log` would "carry extra while believing it was narrowed"). It
+    also refuses a registration with an empty condition, a regular expression whose name part cannot be
+    read (an unclosed `m/…`, etc.), and a token that has a known key but whose value cannot be read
+    (`after:tomorrow` / `size:big`, etc.; the instant filter silently treats it as no condition as
+    being in the middle of typing, but permitting that at the entry for carrying would carry even what
+    was meant to be excluded by date or size). When nothing is selected, it returns silently without
+    checking the condition.
+  - How the destination is decided (the opposite pane for two panes, the destination input dialog for a
+    single pane or `ask_transfer_destination`), the refusal of a root and the refusal of a move from a
+    read-only location are the same as [Copy](#コピー) / [Move](#移動).
+  - Deletion is handled separately by [Delete with Saved Filter](#条件付き削除) (the way the confirmation
+    is shown differs).
+  - When there are 0 registrations, one disabled line ("No saved filters (add one in Settings > Filter >
+    Presets)") is shown in the popup.
+  - It is not put in the menu bar. It is called from `copy-filtered` / `move-filtered` (aliases
+    `copy-with-filter` / `move-with-filter`) in the command palette and from `[keybindings]`. There is
+    no default key assignment.
 
-#### 除外してコピー / 除外して移動
+#### Copy excluding patterns / Move excluding patterns
 
-- **動作**: その場でダイアログに打った除外パターンに一致しないものだけを、選択から反対ペインへ
-  コピー / 移動する（#1406。Directory Opus のフィルター付き操作の除外版）。
-- **詳細**:
-  - 書式は `;` 区切りの複数パターン。各要素は名前 1 段（ワイルドカード可）で、パスの階層は
-    書けない。末尾に `/` または `\` を 1 個付けると**フォルダーだけに一致**する
-    （`node_modules/` は同名のファイルを除外しないが、`*.tmp` はファイル・フォルダー両方に
-    一致する）。大文字小文字は区別しない（例: `*.tmp;node_modules/`）。
-  - 一覧・ツリーで**直接選んだ項目**にも効く——選択そのものが一致すれば運ばない。選んだ
-    **フォルダー**は、除外物を含まないフォルダーはそのまま運び、配下に除外に一致する項目が
-    あればそれだけを取り除いて残りを階層ごと運ぶ。配下が全部除外された場合もフォルダー自体は
-    空のまま作る。
-  - Undo はコピーなら運んだ項目をごみ箱へ送り、移動なら運んだ項目を元の場所へ戻す。ただし
-    宛先に作ったフォルダー（中身が全部除外されて空で作ったものを含む）は Undo で消えない
-    ——保持フィルター（#2229）・階層再現（#1645）と同じ既知の限界。
-  - 移動では、除外された項目は出所にそのまま残る（運ばれたものだけが出所から消える）。
-  - ダイアログのエディット部は編集可能なコンボボックスで、過去の入力履歴（最大 20 件、
-    `[history] exclude_patterns`）を上から並べる。初期値は履歴の先頭（無ければ空）。
-  - 空欄のまま確定するとキャンセルと同じ（何も転送しない。除外なしで運ぶなら通常の
-    コピー / 移動を使う）。パターンの
-    途中に区切り文字がある（`a/b` のように末尾以外に `/` や `\` がある）と「パスの区切りを
-    含むパターンは使えません」で断る。
-  - 選んだ項目が全部除外パターンに一致し、運ぶものが無くなったときは「選んだ項目はすべて
-    除外パターンに一致したため、何も転送しません」で断る。何も選んでいないときは、ダイアログを
-    開かずに黙って戻る。
-  - 保持フィルター・条件付きコピー / 移動のマスクとは独立で、重ねない。宛先の決め方・ルートの
-    拒否・読み取り専用の場所からの移動の拒否は[コピー](#コピー) / [移動](#移動)と同じ。
-    加えて、選んだフォルダー自身やその配下を宛先にした転送は確認より前に断る（除外付きの
-    フォルダーはファイル単位へ分解して運ぶので、シェルの「自分の中へコピー」拒否が働かない）。
-  - 確認ダイアログの要否は通常のコピー / 移動の設定に従う（除外は直前のダイアログで打った
-    条件なので、保持フィルターのように確認を強制しない）。
-  - メニューバーには載せない。コマンドパレットの `copy-excluding` / `move-excluding`（エイリアス
-    `copy-with-exclude` / `move-with-exclude`）と `[keybindings]` から呼ぶ。既定のキー割当は無い。
+- **Behavior**: Copies / moves from the selection to the opposite pane only the items that do not match
+  the exclude pattern typed into the dialog on the spot (#1406; the exclusion version of Directory
+  Opus's filtered operation).
+- **Details**:
+  - The format is multiple patterns separated by `;`. Each element is one level of name (wildcards
+    allowed), and the hierarchy of a path cannot be written. Putting one `/` or `\` at the end
+    **matches only folders** (`node_modules/` does not exclude a file with the same name, but `*.tmp`
+    matches both files and folders). It is case-insensitive (example: `*.tmp;node_modules/`).
+  - It also works on **directly selected items** in the list and tree — if the selection itself
+    matches, it is not carried. For a selected **folder**, a folder that contains nothing to exclude is
+    carried as is, and if there are items underneath that match the exclusion, only those are removed
+    and the rest is carried with its hierarchy. Even when everything underneath is excluded, the folder
+    itself is created empty.
+  - For Undo, a copy sends the carried items to the Recycle Bin, and a move returns the carried items to
+    their original place. However, a folder created at the destination (including one created empty
+    because all its contents were excluded) is not removed by Undo — the same known limit as the held
+    filter (#2229) and hierarchy reproduction (#1645).
+  - In a move, excluded items remain at the source as they are (only what was carried disappears from the
+    source).
+  - The edit part of the dialog is an editable combo box, and lists the past input history (up to 20
+    entries, `[history] exclude_patterns`) from the top. The initial value is the head of the history
+    (empty if none).
+  - Confirming with an empty field is the same as canceling (nothing is transferred; to carry with no
+    exclusion, use the ordinary copy / move). If there is a separator in the middle of a pattern (a `/`
+    or `\` somewhere other than the end, like `a/b`), it refuses with "This pattern cannot include a path
+    separator (use a name only): { $pattern }".
+  - When all the selected items match the exclude patterns and nothing is left to carry, it refuses with
+    "All selected items match the exclude pattern, so nothing was transferred". When nothing is selected,
+    it returns silently without opening the dialog.
+  - It is independent of the held filter and of the mask of Copy Filtered / Move Filtered, and does not
+    stack. How the destination is decided, the refusal of a root and the refusal of a move from a
+    read-only location are the same as [Copy](#コピー) / [Move](#移動). In addition, a transfer whose
+    destination is the selected folder itself or something underneath it is refused before the
+    confirmation (a folder with exclusions is decomposed and carried file by file, so the shell's
+    refusal to "copy into itself" does not work).
+  - Whether a confirmation dialog is needed follows the setting for ordinary copy / move (the exclusion
+    is a condition typed in the dialog just before, so unlike the held filter it does not force a
+    confirmation).
+  - It is not put in the menu bar. It is called from `copy-excluding` / `move-excluding` (aliases
+    `copy-with-exclude` / `move-with-exclude`) in the command palette and from `[keybindings]`. There is
+    no default key assignment.
 
-#### フォルダーの中身を引き上げ
+#### Lift Folder Contents
 
-- **動作**: 選んだフォルダー（複数可）の**直下の子だけ**をそのままカレントフォルダーへ移動し、
-  空になったフォルダーを消す（#1439。Tablacus Explorer の `movecontentup` / Files の Flatten
-  相当）。[階層を畳んで移動](#階層を畳んでコピー--階層を畳んで移動)と違って配下全階層は降りず、
-  名前も変えない。
-- **詳細**:
-  - 対象は**一覧の選択だけ**である。ツリーで選んでいるフォルダーは対象にならない。宛先は常に
-    アクティブペインのカレントフォルダーである。
-  - 検索結果・タグ集約のような**合成ビュー**や、`pinned://` のような**横断集約一覧**がカレント
-    のときは「検索結果やタグの一覧へはコピー/移動できません」で断る。宛先に実体のある
-    フォルダーが要るためである。
-  - ルート（ドライブ直下など）が選択に混ざっていると断る。選択に**フォルダー以外が 1 件でも
-    混ざっている**と「フォルダーだけを選んでください」で断る。宛先が
-    [読み取り専用の場所](#読み取り専用の場所)（ネストした書庫・ZIP 以外の書庫の中など）のときも、移動と同じ理由で断る。
-  - **確認は `[confirmations]` の設定に関わらず常に出る**。空フォルダーの削除を伴う破壊的な
-    操作として扱うためで、`before_move` を有効にしていても専用の文言で 1 回だけ確認する。
-    1 件のときは「『（フォルダー名）』の中身を『（宛先）』へ移動し、空になったフォルダーを
-    削除します。よろしいですか？」、複数件のときは件数で束ねた同趣旨の文言になる。
-  - 直下の子は**ファイルもサブフォルダーもそのまま 1 件 1 項目**として運ぶ（サブフォルダーは
-    階層ごと運び、中をさらに展開しない）。同名衝突は通常の移動と同じ上書き確認 /
-    転送ごとの衝突方針（#2017）に掛かる。**引き上げる器と同じ名前の子**（大文字小文字の区別は
-    そのファイルシステムの規則による）は運び先で器自身と衝突するので運ばず、完了一覧に
-    「スキップ」として残る。
-  - 器の列挙に失敗したときは、その器の中身を運ばず「失敗」として完了一覧に残し、器も消さない。
-    選んだ時点ではフォルダーでも、実行までの間に別物になっていた（消えた・ファイルに置き換わった
-    等）項目は「スキップ」として残る。
-  - 直下の子をすべて運び終えたあと、器を**「空のときだけ消す」削除**（#2029）で片付ける。
-    運べなかった子・スキップした子が残っていれば器は残る。この削除を持たないファイルシステム
-    （Google Drive・Dropbox・OneDrive・SharePoint・WebDAV・Seafile・MEGA）では器が残るので、要らなくなった
-    器は利用者が[削除](#削除)する。器がジャンクション / シンボリックリンクのときは消さない。
-    中断した引き上げでも器は消さない。[コピー](#コピー)には引き上げは無い（移動だけの操作）。
-  - [取り消し](#取り消し)は、運んだ各子を元の器の中へ戻す。消えていた器は戻すときに
-    [階層を畳んで移動](#階層を畳んでコピー--階層を畳んで移動)と同じ経路（#2030 / #2033）で
-    作り直す。ただし[やり直し](#やり直し)は子を運び直すだけで、取り消しが作り直した器は
-    消さない（#2029 と同じ制約）。
-  - 完了一覧からの再試行（#1904）は、器そのものが読めなかった行を「引き上げ」として再投入し、
-    器の下の子が個別に読めなかった行はその子だけを素の[移動](#移動)として再投入する。
-  - 引き上げた子（サブフォルダーならその配下ごと）に付いていたタグは新しい場所へ追従する
-    （#1319）。投入時には器しか分かっていないので、追従はジョブが展開時に記録した配置
-    （器の実名と子の実名）から子の出所キーを組み直して行う。
-  - コンテキストメニューでは、右クリックした行が**フォルダーで、カレントフォルダーが
-    書き込み可能なとき**だけ、項目向けメニューの「選択フォルダーへ貼り付け」の下に
-    「フォルダーの中身を引き上げ(&L)」として出る（条件を満たさなければ項目ごと出ない）。
-  - メニューバーには載せない。コマンドパレットの `lift-contents`（エイリアス `lift` /
-    `move-content-up` / `unnest`）と `[keybindings]` から呼ぶ。既定のキー割当は無い。
+- **Behavior**: Moves **only the direct children** of the selected folders (several allowed) as they are
+  into the current folder, and deletes the folders that became empty (#1439; equivalent to Tablacus
+  Explorer's `movecontentup` / Files's Flatten). Unlike
+  [Move Flattening Folders](#階層を畳んでコピー--階層を畳んで移動), it does not descend through every
+  level underneath, and it does not change names.
+- **Details**:
+  - The target is **only the selection in the file list**. A folder selected in the tree is not a
+    target. The destination is always the current folder of the active pane.
+  - When a **synthetic view** such as search results or tag aggregation, or a **cross-aggregated list**
+    such as `pinned://`, is current, it refuses with "Cannot copy or move items into search results or
+    tag views". This is because a folder with an entity is needed as the destination.
+  - It refuses if a root (directly under a drive, etc.) is mixed into the selection. If **even one
+    non-folder is mixed into the selection**, it refuses with "Lift Folder Contents works only on
+    folders". It also refuses, for the same reason as a move, when the destination is a
+    [read-only location](#読み取り専用の場所) (a nested archive, inside an archive other than ZIP,
+    etc.).
+  - **The confirmation is always shown regardless of the `[confirmations]` setting.** It is treated as
+    a destructive operation that involves deleting empty folders, and even if `before_move` is enabled,
+    it asks only once with its dedicated wording. For one item it is `Move the contents of "{ $name }"
+    into "{ $dest }" and delete the emptied folder?`, and for several it is the same wording bundled by
+    count (`Move the contents of { $count } folders into "{ $dest }" and delete the emptied folders?`).
+  - Direct children are carried **as one item each, whether a file or a subfolder** (a subfolder is
+    carried with its hierarchy and is not expanded further). Same-name conflicts go through the same
+    overwrite confirmation as an ordinary move / the per-transfer conflict policy (#2017). **A child with
+    the same name as the container being lifted** (case sensitivity follows the rules of that file
+    system) would collide with the container itself at the destination, so it is not carried and remains
+    in the completion list as "Skipped".
+  - When enumerating the container failed, the contents of that container are not carried, it remains as
+    "Failed" in the completion list, and the container is not deleted either. An item that was a folder
+    when selected but had become something else by the time of execution (deleted, replaced with a file,
+    etc.) remains as "Skipped".
+  - After all direct children have been carried, the container is cleaned up with a **"delete only when
+    empty" deletion** (#2029). If a child that could not be carried or a skipped child remains, the
+    container stays. On file systems that do not have this deletion (Google Drive, Dropbox, OneDrive,
+    SharePoint, WebDAV, Seafile, MEGA), the container remains, and the user
+    [deletes](#削除) the no-longer-needed container. When the container is a junction / symbolic link,
+    it is not deleted. The container is not deleted even for an interrupted lift. [Copy](#コピー) has no
+    lift (it is a move-only operation).
+  - [Undo](#取り消し) returns each carried child into the original container. A container that had
+    disappeared is recreated when restoring, by the same route (#2030 / #2033) as
+    [Move Flattening Folders](#階層を畳んでコピー--階層を畳んで移動). However, [Redo](#やり直し) only
+    carries the children again, and does not remove the container that Undo recreated (the same
+    constraint as #2029).
+  - A retry from the completion list (#1904) resubmits a row for which the container itself could not be
+    read as a "lift", and for a row for which a child under the container could not be read
+    individually, resubmits only that child as a plain [Move](#移動).
+  - The tags attached to the lifted children (together with everything underneath, for a subfolder)
+    follow to the new place (#1319). At submission only the container is known, so the following is done
+    by rebuilding the source key of the child from the placement the job recorded at expansion time (the
+    real name of the container and the real name of the child).
+  - In the context menu, only **when the right-clicked row is a folder and the current folder is
+    writable**, "Lift Folder Contents" appears under "Paste into Selected Folder" in the item menu (if
+    the condition is not met, the item does not appear at all).
+  - It is not put in the menu bar. It is called from `lift-contents` (aliases `lift` /
+    `move-content-up` / `unnest`) in the command palette and from `[keybindings]`. There is no default
+    key assignment.
 
-#### 複製
+#### Duplicate
 
-- **動作**: 選択されている項目を、同じフォルダー内に名前を変えて複製する。
-- **詳細**:
-  - 1 つ以上の項目が選択されている場合は、選択されている項目を複製する。1 つの項目も選択されていない
-    場合は、カーソル位置の項目を複製する（[削除](#削除)と同じ対象規則）。`..` は対象にしない。
-  - 新しいファイル名の初期値は、拡張子の手前に `~1` を挟んだ名前（`report.txt` → `report~1.txt`）とする。
-  - 初期値が既に存在する場合には、数値部分をインクリメントして重複しないファイル名にする。元の名前が
-    既に `~N` で終わっているときは `N+1` から始める。**同時に複製する項目どうしでも名前は重ならない**
-    ——`foo.txt` と `foo~1.txt` を一緒に選んだ場合、採番は `foo~2.txt` と `foo~3.txt` になる。
-  - **名前を訊くダイアログが出るのは対象が 1 件のときだけ**である。複数のときはダイアログを出さず、
-    上の規則で決まった名前でそのまま複製する（件数ぶん問いを重ねることはせず、まとめて 1 つの名前を
-    訊くこともしない。[リネーム](#リネーム)が複数選択で[一括リネーム](#一括リネーム)へ切り替わるのと
-    同じく、対象の数がモードを決める）。
-  - **`[confirmations] before_copy` を有効にしている場合、複数件の複製は始める前に確認する**
-    （#1924）。1 件のときは名前を訊くダイアログが承認を兼ねるので重ねない
-    （[操作確認ポリシー](#操作確認ポリシー)）。既定（無効）では従来どおり何も増えない。
-  - 複製中は進捗ダイアログが表示され、キャンセルが可能である。
-  - **対象が 1 件のときは、名前と一緒に複製数（既定 1、1〜999）を指定できる**（#2677）。2 以上を
-    指定すると、1 個目はダイアログで確定した名前のまま、2 個目以降はその名前を基に上の `~N` 規則で
-    次の空き番号を取る（`report~1.txt` で 3 個なら `report~1.txt`・`report~2.txt`・`report~3.txt`、
-    既にある番号は飛ばす。`notes.txt` と打って 3 個なら `notes.txt`・`notes~1.txt`・`notes~2.txt`）。
-    - 名前と複製数を訊いたダイアログが承認を兼ねるので、`before_copy` の確認は複製数に関わらず
-      重ねない。複数選択のときはダイアログを出さないので、複製数も指定できない（各 1 個）。
-    - 1 から 999 の整数として読めない値（0・空欄・上限超え）なら、警告トーストで知らせて何も
-      しない。
-    - 2 個目以降の名前は、ダイアログを閉じた後に裏で決める（クラウドでは空きの確認に通信が要る）。
-      その間に別のタブ・フォルダーへ移ったり別の項目を複製し始めたりしても、承認した複製は取り
-      やめず、元の場所へ作る。
-    - N 個は 1 回の操作として[取り消し](#取り消し)・やり直しできる。
-    - **連番の 1 つが作れなかった時点で、同じ複製元の残りは作らない**（原因は複製元・複製先に共通の
-      はずで、同じ失敗を重ねない）。作れた分は残し、作れなかった分は生成予定の名前を挙げて報告する。
-  - 複製先のファイル名が複製元と同じ場合、何もしない（対象が 1 件でダイアログを出したときのみ起きる）。
-  - **1 件の失敗で残りを止めない。** 複数選択の複製は独立した N 個の生成なので、シェルで指せない名前
-    （末尾ピリオド等）が 1 つ混ざっていても他は複製する。作れなかった項目は名前を挙げて報告し、
-    作れた分は 1 回の操作として[取り消し](#取り消し)できる。1 件も作れなかったときは、丸めずに
-    その原因をそのまま知らせる。
-  - **ファイルの更新日時は複製元の値になる**（#1835）。ローカルは OS のシェル転送が保持し、
-    同一クラウド内の複製は[コピー](#コピー)と同じく出所の日時を載せる（宛先の
-    `timestamp_change_support()` が `None` 以外のときだけ。値を載せるのは Google Drive で、Box は
-    サーバー側が継承するため載せない——どちらも結果は複製元の日時になる）。フォルダーの
-    更新日時は設定 `preserve_dir_timestamps` を有効にしても複製には効かない。
-  - ACL の扱いは[コピー](#コピー)と同じである。複製先は同じフォルダーの新しいオブジェクトなので、
-    そのフォルダーからの継承だけを持ち、複製元の明示 ACE は引き継がれない。**`copy_acl` の設定も
-    同じく効く**——複製先は同じ親フォルダーなので継承してくるものは変わらないが、継承を遮断した
-    フォルダーを複製すると遮断が外れて中身が親の権限で読めるようになるのはコピーと同じである。
-  - 複製先は通常ビューでは対象と同じフォルダーなので、[読み取り専用の場所](#読み取り専用の場所)
-    では実行できない。名前を訊くダイアログを出す前に警告トーストで返す。
-  - **管理者だけが書ける場所では、シェルの昇格確認に続けて UAC が 2 回出る**（コピーと仕上げの改名。
-    #1450）。詳細は [UAC 昇格](elevation.md#3-duplicate)。
-  - **検索結果では、各項目をその項目の元の親フォルダーへ複製する**（#2261）。カレント
-    （どこも指さない合成ロケーション）ではなく行の側から所在を求めるため、複製先が項目ごとに
-    違うことがある。1 件でも親フォルダーを決められない項目（対応する所在情報を運べない一部の
-    クラウド検索など）があれば、何も複製せず警告トーストで返す。ごみ箱を基点にした検索結果
-    では複製先が無いので実行できない。ただし Box のサーバー検索で親フォルダーの列
-    （`path_collection`）を欠いた応答の項目だけは、基点直下の項目と区別できないため、
-    基点フォルダーへ複製される（Box の想定外応答で、通常は起きない）。
-  - タグの一覧（`tag://{id}`）は実体を持たない合成ビューであり、項目ごとに出所の FS が違ううえ
-    複製先を組む前例が無いため、引き続き実行できない（#2256）。
+- **Behavior**: Duplicates the selected items under a changed name in the same folder.
+- **Details**:
+  - If one or more items are selected, the selected items are duplicated. If not even one item is
+    selected, the item at the cursor position is duplicated (the same target rule as
+    [Delete](#削除)). `..` is not a target.
+  - The initial value of the new file name is the name with `~1` inserted before the extension
+    (`report.txt` → `report~1.txt`).
+  - If the initial value already exists, the numeric part is incremented to make a file name that does
+    not collide. If the original name already ends in `~N`, it starts from `N+1`. **Names do not collide
+    even among items duplicated at the same time** — if `foo.txt` and `foo~1.txt` are selected together,
+    the numbering becomes `foo~2.txt` and `foo~3.txt`.
+  - **The dialog that asks for the name is shown only when the target is one item.** With several, no
+    dialog is shown and the items are duplicated as they are under the names decided by the rule above
+    (the question is not repeated for each item, and a single name is not asked for all of them either;
+    just as [Rename](#リネーム) switches to [Batch Rename](#一括リネーム) with a multiple selection, the
+    number of targets decides the mode).
+  - **When `[confirmations] before_copy` is enabled, duplicating several items asks for confirmation
+    before starting** (#1924). For one item, the dialog that asks for the name doubles as the approval,
+    so it is not layered ([Confirmation Policy](#操作確認ポリシー)). With the default (disabled), nothing
+    is added as before.
+  - While duplicating, a progress dialog is shown and canceling is possible.
+  - **When the target is one item, the number of copies (default 1, 1 to 999) can be specified together
+    with the name** (#2677). If 2 or more is specified, the first one keeps the name confirmed in the
+    dialog, and from the second on, the next free number is taken from that name by the `~N` rule above
+    (for 3 copies of `report~1.txt`: `report~1.txt`, `report~2.txt` and `report~3.txt`, skipping numbers
+    that already exist. For 3 copies after typing `notes.txt`: `notes.txt`, `notes~1.txt` and
+    `notes~2.txt`).
+    - The dialog that asked for the name and the number of copies doubles as the approval, so the
+      `before_copy` confirmation is not layered regardless of the number of copies. With a multiple
+      selection no dialog is shown, so the number of copies cannot be specified either (1 each).
+    - If the value cannot be read as an integer from 1 to 999 (0, empty, over the upper limit), a warning
+      toast is shown and nothing is done.
+    - The names of the second and later are decided in the background after the dialog closes (on the
+      cloud, checking for free names needs communication). Even if the user moves to another tab or
+      folder or starts duplicating another item in the meantime, the approved duplication is not
+      withdrawn and is created in the original place.
+    - The N copies can be [undone](#取り消し) and redone as one operation.
+    - **When one of the serial numbers could not be created, the rest for the same duplication source
+      are not created** (the cause should be common to the source and the destination, so the same
+      failure is not repeated). What could be created remains, and what could not be created is reported
+      by listing the names that were to be generated.
+  - If the destination file name is the same as the source, nothing is done (this happens only when the
+    dialog was shown with one target).
+  - **One failure does not stop the rest.** A duplication of a multiple selection is N independent
+    generations, so even if one name that the shell cannot address (a trailing period, etc.) is mixed
+    in, the others are duplicated. Items that could not be created are reported by name, and those that
+    could be created can be [undone](#取り消し) as one operation. When not even one could be created, the
+    cause is reported as it is, without rounding it off.
+  - **The modified time of a file becomes the source's value** (#1835). Locally, the OS shell transfer
+    preserves it, and a duplicate within the same cloud puts the source's time on it as with
+    [Copy](#コピー) (only when the destination's `timestamp_change_support()` is other than `None`; the
+    one that puts the value on is Google Drive, and Box does not because the server inherits it — in both
+    cases the result is the source's time). The modified time of a folder is not affected by a duplicate
+    even if the setting `preserve_dir_timestamps` is enabled.
+  - The handling of the ACL is the same as [Copy](#コピー). The duplicate is a new object in the same
+    folder, so it has only the inheritance from that folder, and the source's explicit ACEs are not
+    carried over. **The `copy_acl` setting applies likewise** — the destination is the same parent
+    folder, so what it inherits does not change, but duplicating a folder with inheritance blocked
+    releases the blocking and makes the contents readable with the parent's permissions, the same as a
+    copy.
+  - In an ordinary view the destination is the same folder as the target, so it cannot be executed in a
+    [read-only location](#読み取り専用の場所). It returns with a warning toast before the dialog asking
+    for the name is shown.
+  - **In a place only administrators can write to, UAC appears twice after the shell's elevation
+    prompt** (the copy and the finishing rename; #1450). For details, see
+    [UAC elevation](elevation.md#3-duplicate).
+  - **In search results, each item is duplicated into that item's original parent folder** (#2261).
+    The location is obtained from the row side rather than from the current location (a synthetic
+    location that points nowhere), so the destination can differ per item. If even one item has a parent
+    folder that cannot be decided (such as some cloud searches that cannot carry the corresponding
+    location information), nothing is duplicated and it returns with a warning toast. Search results
+    based on the Recycle Bin have no destination, so they cannot be executed. However, only an item in a
+    Box server search whose response lacked the parent folder column (`path_collection`) cannot be
+    distinguished from an item directly under the base, so it is duplicated into the base folder (an
+    unexpected Box response, which does not normally happen).
+  - The tag list (`tag://{id}`) is a synthetic view with no entity, the source file system differs per
+    item, and there is no precedent for building the destination, so it still cannot be executed
+    (#2256).
 
-#### 削除
+#### Delete
 
-- **動作**: 選択されている項目を削除する。
-- **詳細**:
-  - 1つ以上の項目が選択されている場合は、選択されている項目を削除する。
-  - 1つの項目も選択されていない場合は、カーソル位置の項目を削除する。
-  - 削除対象がフォルダーの場合、フォルダーとその中身を再帰的に削除する。
-  - **reparse point（ジャンクション / シンボリックリンク）はリンク自体だけを削除し、リンク先の
-    実体には触れない**。辿ってしまうとリンク先の実データが消えるデータ損失事故になるためである。
-    ディレクトリジャンクション・ディレクトリシンボリックリンク・ファイルシンボリックリンクの
-    いずれでも、[完全削除](#完全削除)でも同じである。フォルダーの再帰削除も同様で、配下に
-    reparse point があればリンクだけを消してリンク先には降りない。
-  - 削除確認ダイアログが表示される。
-  - 削除中は進捗ダイアログが表示され、中断（キャンセル）が可能である。
-  - **管理者の権限が要る項目は、残りを消したあとでシェルの昇格確認（UAC）を出す**（#1450）。
-    続行しなかった項目は「削除するには管理者の権限が必要です」と報告する。[完全削除](#完全削除)でも
-    同じ。詳細は [UAC 昇格](elevation.md#4-delete)。
-  - **ほかのアプリが使用中で消せなかった項目は、飛ばして残りを消したうえで報告する**（#1348）。
-    ローカルの削除は OS のエラー UI を出さない（`FOF_NOERRORUI`）ので、使用中の項目は自動で
-    スキップされる。完了後に「次の項目は削除されませんでした」のモーダルを出し、Restart Manager で
-    保持者を引けたときは「ファイル名: アプリ名 (PID n)」を添える（引けなければ従来の「使用中の
-    可能性があります」の文言）。消えた側は通常どおりごみ箱に入る。
-    - 照会するのはローカルのファイルだけで、ネットワークパスは照会しない（RM はこのマシンの
-      プロセスしか答えず、共有への到達待ちで止まりうる）。RM はファイル単位でしか答えないので、
-      保持者を名指しできるかはシェルがどの単位で失敗を返すかで決まる（実測）:
-      [完全削除](#完全削除)は配下を 1 件ずつ消すので、失敗した**配下のファイル**を照会できる。
-      ごみ箱送りは、配下に使用中のファイルが 1 つでもあるとフォルダーごと何もせずに失敗する
-      ので、失敗はフォルダー自身になり名指しできない（従来の文言になる）。1 回の操作で照会するのは
-      10 パスまで。
-      シェルで指せない名前（末尾ピリオド等）のフォルダーはこの経路を通らないため、配下は照会
-      されず名指しされない。
-  - **[取り消し](#取り消し)で戻せるのは、シェルのごみ箱に入った項目と、仮想ごみ箱へ退避した
-    項目**である。シェルのごみ箱は削除時に「ごみ箱内のパス」を捕捉できた場合だけ戻せる
-    （`WritableFileSystem::delete_items` は捕捉できない場合に空の復元情報を返し、呼び出し側は
-    その削除を非可逆として扱う＝履歴に積まない）。捕捉できるのはローカルのごみ箱だけなので、
-    ごみ箱の無い保存先は次の**仮想ごみ箱**で受ける（#1434）。
-    - **仮想ごみ箱の対象**（`WritableFileSystem::supports_virtual_trash(path)` が真の項目）:
-      SFTP / FTP・WebDAV（Nextcloud / ownCloud を除く）・S3、およびローカルの UNC パス
-      （`\\server\share`）・ネットワークドライブ・リムーバブルドライブ（`GetDriveTypeW` で判定）。
-      これらの通常削除は、削除せずに exe の隣の `virtual-trash\` へ**移動**し、取り消しで元の場所へ
-      戻せる。退避するのは利用者が選んだ削除（このコマンド・[条件付き削除](#条件付き削除)）だけで、
-      取り消しが生成物を消すとき（コピーの取り消し等）や、外部への移動の出所を消すときは退避しない。
-    - **仕組み**: `virtual-trash\<YYYYMMDD-HHMMSS-xxxxxxxx>\`（UTC の退避日時＋乱数）を 1 回の削除の
-      器とし、中に `manifest.toml`（削除日時・元の場所・各項目の元パス）と、元の親フォルダーごとに
-      番号を振った `<n>\<名前>` を置く。移動は内部で移動ジョブを使う（FS をまたぐときは
-      コピーしてから、運べた分だけ出所を削除。照合は `verify_after_move` に従う）。出所を消せなかった
-      項目は退避扱いにせず、退避先の複製を消す。ただし**フォルダー**の削除が途中で止まったとき
-      （SFTP / FTP の再帰削除で一部の子だけ消えた）は、消えた子の唯一のコピーなので複製と器を残し、
-      取り消しの記録には載せない（手で戻すときは[仮想ごみ箱を開く](#仮想ごみ箱を開く)から）。
-      1 件も退避できなければ器ごと消す。
-    - **上限**: 退避の前に合計サイズを（出所の FS ごとに）測り、`virtual_trash_max_mb`（既定 1024 MiB、1〜1048576 に
-      クランプ）を超えるときは**何も消さず**、モーダルで[完全削除](#完全削除)（`Shift+Delete`）を
-      案内する。サイズを測れなかったときも同じ。
-    - **保持**: `virtual_trash_days`（既定 7、上限 3650）。退避するたびに、名前が器の形で期限を過ぎた
-      ものだけを恒久削除する。読めない名前（利用者が置いた物）は消さない。**`0` で仮想ごみ箱を
-      無効**にでき、そのときは従来どおり恒久削除になる。設定は
-      [configuration.md](configuration.md#118-copy--move-behavior-file_operations)。
-    - **取り消し**: 退避先から元の親フォルダーへ**コピー**で戻し、戻せた分の退避先を恒久削除する
-      （移動にするとシェルのごみ箱へ複製が溜まるため）。［両方残す］で別名に戻ったときは、やり直し
-      の対象もその別名になる（利用者が残した既存の同名は消さない）。同名があれば確認ダイアログを出し、無人
-      モードは効かせない。［スキップ］した項目は取り消し側に残る。やり直しはもう一度退避する
-      （その間に仮想ごみ箱を無効にしていても退避する。恒久削除には化けない）。
-      期限切れで掃除された器の記録は、取り消しの投入前確認で不在と分かり破棄される。設定で無効に
-      した後も、退避済みの分は戻せる。
-    - アプリを再起動すると取り消し履歴は消えるが、`virtual-trash\` は残る。手で戻すときは
-      [仮想ごみ箱を開く](#仮想ごみ箱を開く)から辿る。
-    - **Google Drive は仮想ごみ箱ではなく Drive のごみ箱へ送る**（#2712）。通常削除は
-      `PATCH /files/{id}` `{"trashed": true}`（ID は変わらない）で、取り消しは
-      `{"trashed": false}` で元の場所へ戻し、やり直しは再びごみ箱へ送る。
-      完全削除（`Shift+Delete`）は従来どおり `DELETE /files/{id}` で、ごみ箱を経由せず取り消せない。
-      取り消しの前に Drive のごみ箱から完全に消された項目（Web で空にした等）は戻せず、その旨の
-      エラーが出る。その項目は記録から外れ（戻せた項目はやり直せる）、次の取り消しは前の操作へ
-      進む。Drive 側のごみ箱は 30 日で自動的に空になる。
-    - **OneDrive 個人用・Box・Dropbox のファイルとフォルダーも同様にサービスのごみ箱へ送り、取り消しで戻せる**（#2713）。
-      - OneDrive 個人用: 削除前に `GET ?$select=id` で item id を控え、`POST /me/drive/items/{id}/restore`
-        で戻す（id 不変・削除時のパスへ。フォルダーは中身ごと）。
-        - 元の親がまだごみ箱に居る間は戻さず記録に残す（親を先に戻せば次の取り消しで戻る）。
-        - 元の親（またはその上位のフォルダー）が削除後に移動・改名されていたら戻さず記録に残す（元の場所へ
-          戻せば次の取り消しで戻る）。restore は削除時のパスへ戻すので、親が動いた後は失敗するか、旧パスに
-          作られた同名の別フォルダーの中へ戻ってしまうため（#2775）。
-      - Box: `POST /{files|folders|web_links}/{id}` で戻す（id 不変。フォルダーは中身ごと）。
-      - Dropbox のファイル: file id を控え、`files/list_revisions` の最新 rev で `files/restore` する。
-      - Dropbox のフォルダー（#2751）: `files/restore` は rev 必須でフォルダーに無く、削除済みフォルダーの中身も
-        列挙できないため、**削除の前に** `files/list_folder {recursive}` で配下のファイル（相対パス・id・rev）と
-        空のフォルダー（葉）を控え、その控えを復元の鍵（`dbxtree:{JSON}`）にしてから `files/delete_v2` する。
-        ファイル 1 件の削除でも列挙の往復が 1 回増える（409 `not_folder` で種別を判定）。列挙から削除までの間に
-        足された項目は控えに載らない（Dropbox のごみ箱には残る）。
-        - 往復の数（ファイル＋空のフォルダー）が 100 を超えるフォルダー、および列挙に失敗したフォルダーは控えず、
-          従来どおりその削除全体が取り消せない記録になる。
-        - 取り消しは、元の場所に生きているフォルダーがあれば中身を見て、**控えに無い id のファイル、または控えと別の相対パスに居る控えの id のファイルが 1 つでもあれば
-          `AlreadyExists` で何もしない**。控えの id のファイルだけ（またはファイルが無い）なら合流し、足りない
-          ファイルだけを控えた rev で `files/restore` し（id は元のまま）、その後に空のフォルダーを
-          `create_folder_v2` で作り直す。
-        - 409 `in_progress` は呼び直さず（呼び直すと `f (1).txt` のような複製ができる）、同じ id で生きるまで最大
-          60 秒待つ。待ちきれなければエラーで止め、記録は残す。
-        - 全ファイルがもう戻せなければ「もう戻せない」として記録から外れる。一部だけ戻せないファイルがあっても、
-          残りを戻して成功扱いにする（失ったものはログに警告）。
-        - 1 件約 3.5 秒かかるので、100 件で最悪約 6 分。取り消しは往復の合間で効く。
-      - やり直しは再びごみ箱へ送る。
-      - **同名の項目が元の場所にあるときは戻さず止まる**（「既に存在します」）。OneDrive 個人用の restore は
-        既存の方を `a(1).txt` に改名し、Dropbox の restore は既存ファイルを黙って上書きするため、戻す前に
-        元のパスを確かめ、別の項目がいれば restore を呼ばない（同じ項目ならもう戻っているので成功扱い）。
-        Box は 409 `item_name_in_use` で止まる。止まった項目は記録に残り、名前を変えて再び取り消せる。
-        確認から復元までの間に別の項目が作られる競争は Dropbox・OneDrive で残る（API に条件指定が無い）。
-      - サービスのごみ箱からも消えた項目（OneDrive 404・Box 全族 404・Dropbox の rev / パスが無い）は
-        「もう戻せない」として記録から外れ、戻せた分はやり直せる。
-    - **MEGA も同様にごみ箱（Rubbish Bin）へ `m` で送り、取り消しで戻せる**（#2756）。
-      - 削除時の正規の連鎖を控え、元の親へ `m` で戻す（ハンドル不変。フォルダーは中身ごと）。やり直しは再びごみ箱へ送る。
-      - 戻す前にサーバーの最新の状態に追いつき（変更分の受け取り。できなければ一覧全体を取り直す）、**元の親に同名の項目があれば戻さず止まる**（「既に存在します」。MEGA は同名を拒まず並べるため）。止まった項目は記録に残る。確認から `m` までの間に他のクライアントが同名を作る競争は残る。
-      - 元の親がまだごみ箱に居る間は戻さず記録に残す（親を先に戻せば次の取り消しで戻る）。
-      - 元の親（またはその上位のフォルダー）が削除後に別の場所へ移されていたら戻さず記録に残す（元の場所へ
-        戻せば次の取り消しで戻る）。移動先へ戻すと、履歴が持つ元のパスとずれて続くやり直しが失敗するため。
-      - ノードがごみ箱からも消えた・元の親が消えた（またはごみ箱以外の Vault 等へ移された）・ごみ箱の外の別の場所へ移されたものは「もう戻せない」として記録から外れる。
-    - **業務用 OneDrive / SharePoint も、サイトの recycleBin（Graph beta）から取り消しで戻せる**（#2750。v1.0 の
-      `items/{id}/restore` は 400 `notSupported`）。
-      - 削除前に `sharepointIds`（site）と `webUrl` を控え、同名の recycleBin 項目を beta で一覧（前）→ v1.0 の
-        `DELETE` → 一覧し直し（新行が無ければ 300ms 間隔で計 4 回）、増えた 1 件の id を鍵に足す。2 件以上なら元の親の
-        場所（`deletedFromLocation`）で絞る。1 件あたり一覧 2 回ぶん往復が増える。
-      - site を組めない・beta の一覧が失敗・1 件に定まらないときは鍵なし＝**その削除は取り消しで戻せない記録**になる
-        （削除自体は成功）。beta は予告なく変わりうるが、変わっても削除は成功し取り消しが使えないだけ。
-      - 戻す前に確かめる: 元の場所に別の項目があれば呼ばず「既に存在します」（呼ぶと既存が改名される）。同じ id なら
-        既に戻っている。ごみ箱に無ければ「もう戻せない」として記録から外れる。元の親のパスに元の親が居ない
-        （親がごみ箱・移動/改名・旧パスに同名の別フォルダー）ときはエラーで記録に残す（呼ぶと別フォルダーの中へ戻る）。
-      - 戻すのは `POST beta/sites/{site}/recycleBin/items/restore`（1 件ずつ。207 の項目別 error はエラー）。recycleBin の
-        id は削除のたびに新しくなるので、やり直しで再削除すると鍵が替わり履歴の `trash_paths` を更新する。
-    - **対象外**（従来どおり取り消しでは戻せない。復元は各サービスの Web UI 等から行う）:
-      - Dropbox の、往復の数が 100 を超えるフォルダーと、配下の列挙に失敗したフォルダー。**これらを 1 件でも
-        含む Dropbox の削除は、その削除全体が取り消せない記録になる**（一部だけ記録すると戻せないフォルダーが
-        履歴から黙って消えるため）。
-      - Nextcloud / ownCloud・Seafile・pCloud。
-      - 書庫（ZIP 等）の中の項目。
-    - 退避フォルダーの配下の項目の削除は、退避せず従来どおり消す（自分自身へ入れ子に退避しないため）。
-    - ファイルシステムごとの削除の性質は [キーバインド](keyboard.md#file-operations) の表も参照すること。
-  - ごみ箱を経由しない削除を明示的に行う場合は[完全削除](#完全削除)を使う。
-  - **ごみ箱を開いているときは[完全削除](#完全削除)として実行する**。既にごみ箱にある項目を
-    ごみ箱へ送ることはできないため、通常削除としての意味を持たない（Explorer も同じ）。
-  - [読み取り専用の場所](#読み取り専用の場所)では実行できない。**削除確認ダイアログを出す前**に
-    警告トーストで返す。ごみ箱の一覧は例外で、削除系だけが有効になる。
+- **Behavior**: Deletes the selected items.
+- **Details**:
+  - If one or more items are selected, the selected items are deleted.
+  - If not even one item is selected, the item at the cursor position is deleted.
+  - When the target to delete is a folder, the folder and its contents are deleted recursively.
+  - **A reparse point (junction / symbolic link) deletes only the link itself and does not touch the
+    entity at the link target.** Following it would delete the real data at the link target, a data
+    loss accident. This is the same for any of a directory junction, a directory symbolic link and a
+    file symbolic link, and also for [Delete Permanently](#完全削除). The same goes for the recursive
+    deletion of a folder: if there is a reparse point underneath, only the link is removed and it does
+    not descend to the link target.
+  - A delete confirmation dialog is shown.
+  - While deleting, a progress dialog is shown and interrupting (canceling) is possible.
+  - **For items that require administrator permission, the shell's elevation prompt (UAC) is shown
+    after the rest has been deleted** (#1450). Items for which the user did not continue are reported as
+    "administrator permission is required to delete". The same applies to
+    [Delete Permanently](#完全削除). For details, see [UAC elevation](elevation.md#4-delete).
+  - **Items that could not be deleted because another app is using them are skipped, the rest is
+    deleted, and then they are reported** (#1348). A local deletion does not show the OS error UI
+    (`FOF_NOERRORUI`), so items in use are skipped automatically. After completion a modal "These items
+    were not deleted" is shown, and when Restart Manager could look up the holder, "file name: app name
+    (PID n)" is added (if it could not, the conventional wording "may be in use"). The ones that
+    disappeared go into the Recycle Bin as usual.
+    - Only local files are queried, and network paths are not (RM answers only for processes on this
+      machine, and it can stall waiting to reach the share). RM answers only per file, so whether the
+      holder can be named depends on in what unit the shell returns the failure (measurement):
+      [Delete Permanently](#完全削除) deletes what is underneath one by one, so the **file underneath**
+      that failed can be queried. Sending to the Recycle Bin fails without doing anything to the whole
+      folder if even one file underneath is in use, so the failure is the folder itself and cannot be
+      named (the conventional wording results). At most 10 paths are queried per operation. A folder
+      with a name the shell cannot address (a trailing period, etc.) does not go through this route, so
+      what is underneath is not queried and not named.
+  - **What [Undo](#取り消し) can restore is items that went into the shell's Recycle Bin and items that
+    were set aside in the Virtual Trash.** The shell's Recycle Bin can restore only when the "path inside
+    the Recycle Bin" could be captured at deletion (`WritableFileSystem::delete_items` returns empty
+    restore information when it cannot be captured, and the caller treats that deletion as irreversible
+    = it is not put in the history). Only the local Recycle Bin can be captured, so locations without a
+    Recycle Bin are covered by the following **Virtual Trash** (#1434).
+    - **Targets of the Virtual Trash** (items for which `WritableFileSystem::supports_virtual_trash(path)`
+      is true): SFTP / FTP, WebDAV (except Nextcloud / ownCloud) and S3, and local UNC paths
+      (`\\server\share`), network drives and removable drives (decided by `GetDriveTypeW`). A normal
+      deletion of these does not delete but **moves** to `virtual-trash\` next to the exe, and Undo can
+      return it to the original place. What is set aside is only a deletion the user chose (this command
+      and [Delete with Saved Filter](#条件付き削除)); it is not set aside when Undo removes products (the
+      Undo of a copy, etc.) or when the source of a move to the outside is deleted.
+    - **Mechanism**: `virtual-trash\<YYYYMMDD-HHMMSS-xxxxxxxx>\` (UTC set-aside date-time plus random
+      digits) is the container for one deletion, and inside it `manifest.toml` (deletion date-time,
+      original place, original path of each item) and `<n>\<name>` numbered per original parent folder
+      are placed. A move internally uses a move job (when crossing file systems, it copies and then
+      deletes the source only for what was carried; verification follows `verify_after_move`). An item
+      whose source could not be deleted is not treated as set aside, and the copy at the set-aside
+      destination is deleted. However, when the deletion of a **folder** stopped midway (only some
+      children disappeared in a recursive deletion on SFTP / FTP), that copy is the only copy of the
+      children that disappeared, so the copy and the container are kept and it is not put in the Undo
+      record (to restore by hand, go through [Open Virtual Trash](#仮想ごみ箱を開く)). If not even one
+      item could be set aside, the container is deleted as well.
+    - **Limit**: Before setting aside, the total size is measured (per source file system), and if it
+      exceeds `virtual_trash_max_mb` (default 1024 MiB, clamped to 1 to 1048576), **nothing is deleted**
+      and a modal points to [Delete Permanently](#完全削除) (`Shift+Delete`). The same when the size
+      could not be measured.
+    - **Retention**: `virtual_trash_days` (default 7, maximum 3650). Each time something is set aside,
+      only the containers whose name is in the container form and whose period has passed are permanently
+      deleted. Names that cannot be read (things the user placed) are not deleted. **`0` disables the
+      Virtual Trash**, and then deletion is permanent as before. The setting is in
+      [configuration.md](configuration.md#118-copy--move-behavior-file_operations).
+    - **Undo**: It **copies** from the set-aside destination back to the original parent folder, and
+      permanently deletes the set-aside destination of what could be restored (a move would pile up
+      copies in the shell's Recycle Bin). When it returned under another name by "Keep both", the target
+      of Redo is also that other name (the existing same-name item that the user kept is not deleted). If
+      there is a same name, a confirmation dialog is shown, and unattended mode is not applied. Items
+      that were skipped with "Skip" remain on the Undo side. Redo sets aside again (it sets aside even if the
+      Virtual Trash was disabled in the meantime; it does not turn into a permanent deletion). The record
+      of a container that was cleaned up after expiring is found to be absent in the pre-submission
+      check of Undo and is discarded. Even after disabling it in the settings, what has already been set
+      aside can be restored.
+    - Restarting the app clears the Undo history, but `virtual-trash\` remains. To restore by hand, go
+      through [Open Virtual Trash](#仮想ごみ箱を開く).
+    - **Google Drive sends to the Drive trash rather than the Virtual Trash** (#2712). A normal deletion
+      is `PATCH /files/{id}` `{"trashed": true}` (the ID does not change), Undo returns to the original
+      place with `{"trashed": false}`, and Redo sends to the trash again. Permanent deletion
+      (`Shift+Delete`) is `DELETE /files/{id}` as before, does not go through the trash and cannot be
+      undone. An item that was completely removed from the Drive trash before the Undo (emptied on the
+      web, etc.) cannot be restored, and an error to that effect is shown. That item is removed from the
+      record (items that could be restored can be redone), and the next Undo moves on to the previous
+      operation. The trash on the Drive side is emptied automatically after 30 days.
+    - **Files and folders of OneDrive personal, Box and Dropbox are likewise sent to the service's trash
+      and can be restored by Undo** (#2713).
+      - OneDrive personal: before deleting, the item id is noted with `GET ?$select=id`, and it is
+        restored with `POST /me/drive/items/{id}/restore` (the id does not change; to the path at
+        deletion time; a folder with its contents).
+        - While the original parent is still in the trash, it is not restored and stays in the record
+          (restoring the parent first lets the next Undo restore it).
+        - If the original parent (or a folder above it) was moved or renamed after the deletion, it is
+          not restored and stays in the record (restoring it to the original place lets the next Undo
+          restore it). restore returns to the path at deletion time, so after the parent has moved it
+          either fails or returns into another folder of the same name that was created at the old path
+          (#2775).
+      - Box: restored with `POST /{files|folders|web_links}/{id}` (the id does not change; a folder with
+        its contents).
+      - Dropbox file: the file id is noted and `files/restore` is done with the latest rev of
+        `files/list_revisions`.
+      - Dropbox folder (#2751): `files/restore` requires a rev, which a folder does not have, and the
+        contents of a deleted folder cannot be enumerated either, so **before deleting**, the files
+        underneath (relative path, id, rev) and empty folders (leaves) are noted with
+        `files/list_folder {recursive}`, that note is made the key for restoring (`dbxtree:{JSON}`), and
+        then `files/delete_v2` is done. Even deleting one file adds one enumeration round trip (the kind
+        is decided by 409 `not_folder`). Items added between the enumeration and the deletion are not in
+        the note (they remain in the Dropbox trash).
+        - A folder whose number of round trips (files plus empty folders) exceeds 100, and a folder whose
+          enumeration failed, are not noted, and as before that whole deletion becomes a record that
+          cannot be undone.
+        - Undo looks at the contents if a living folder exists at the original place, and **if there is
+          even one file with an id not in the note, or a file with an id in the note at a relative path
+          different from the note, it does nothing with `AlreadyExists`**. If there are only files with
+          ids in the note (or no files), it merges, runs `files/restore` with the noted rev only for the
+          missing files (the id stays the original), and then recreates the empty folders with
+          `create_folder_v2`.
+        - On 409 `in_progress` it does not call again (calling again would create a duplicate such as
+          `f (1).txt`), and waits up to 60 seconds until it is alive with the same id. If the wait runs
+          out, it stops with an error and keeps the record.
+        - If none of the files can be restored anymore, it is removed from the record as "can no longer
+          be restored". Even if some files cannot be restored, the rest is restored and treated as a
+          success (what was lost is warned in the log).
+        - It takes about 3.5 seconds per item, so for 100 items about 6 minutes at worst. Undo can be
+          interrupted between round trips.
+      - Redo sends to the trash again.
+      - **When an item with the same name exists at the original place, it stops without restoring**
+        ("Already exists"). The restore of OneDrive personal renames the existing one to `a(1).txt`, and
+        the restore of Dropbox silently overwrites the existing file, so the original path is checked
+        before restoring, and if another item is there, restore is not called (if it is the same item, it
+        is already restored and is treated as a success). Box stops with 409 `item_name_in_use`. The
+        stopped item stays in the record and can be undone again after renaming. A race in which another
+        item is created between the check and the restore remains in Dropbox and OneDrive (the API has no
+        conditional specification).
+      - An item that has also disappeared from the service's trash (OneDrive 404, the whole Box family
+        404, Dropbox with no rev / path) is removed from the record as "can no longer be restored", and
+        what could be restored can be redone.
+    - **MEGA likewise sends to the Rubbish Bin with `m` and can be restored by Undo** (#2756).
+      - The canonical chain at deletion is noted, and it is returned to the original parent with `m` (the
+        handle does not change; a folder with its contents). Redo sends to the trash again.
+      - Before restoring it catches up with the server's latest state (receiving the changes; if that
+        fails, it fetches the whole list again), and **if there is an item with the same name in the
+        original parent, it stops without restoring** ("Already exists"; because MEGA does not reject
+        same names but lines them up). The stopped item stays in the record. A race in which another
+        client creates the same name between the check and `m` remains.
+      - While the original parent is still in the trash, it is not restored and stays in the record
+        (restoring the parent first lets the next Undo restore it).
+      - If the original parent (or a folder above it) was moved to another place after the deletion, it is
+        not restored and stays in the record (restoring it to the original place lets the next Undo
+        restore it). Restoring to the move destination would drift from the original path the history
+        holds and the Redo that follows would fail.
+      - A node that has also disappeared from the trash, whose original parent disappeared (or was moved
+        to a Vault or other place that is not the trash), or that was moved to another place outside the
+        trash is removed from the record as "can no longer be restored".
+    - **OneDrive for Business / SharePoint can also be restored by Undo from the site's recycleBin (Graph
+      beta)** (#2750; `items/{id}/restore` of v1.0 gives 400 `notSupported`).
+      - Before deleting, `sharepointIds` (site) and `webUrl` are noted; the recycleBin items of the same
+        name are listed with beta (before), `DELETE` of v1.0 is done, and the list is taken again (if no
+        new row, 4 times in total at 300 ms intervals), and the id of the one item that increased is added
+        as the key. If there are 2 or more, they are narrowed by the location of the original parent
+        (`deletedFromLocation`). Round trips for 2 listings increase per item.
+      - When the site cannot be built, the beta listing fails, or it does not settle to one item, there is
+        no key = **that deletion becomes a record that cannot be undone** (the deletion itself succeeds).
+        beta can change without notice, but even if it changes, the deletion succeeds and Undo just
+        becomes unavailable.
+      - Checked before restoring: if there is another item at the original place, it is not called and
+        "Already exists" is returned (calling would rename the existing one). If it is the same id, it is
+        already restored. If it is not in the trash, it is removed from the record as "can no longer be
+        restored". When the original parent is not at the path of the original parent (the parent is in
+        the trash, moved / renamed, or another folder of the same name at the old path), it stays in the
+        record with an error (calling would restore into another folder).
+      - What restores is `POST beta/sites/{site}/recycleBin/items/restore` (one at a time; a per-item
+        error in a 207 is an error). The id of the recycleBin is new on every deletion, so when Redo
+        deletes again the key changes and `trash_paths` of the history is updated.
+    - **Out of scope** (cannot be restored by Undo as before; restore from each service's web UI, etc.):
+      - Dropbox folders whose number of round trips exceeds 100, and folders whose enumeration of what is
+        underneath failed. **A Dropbox deletion that includes even one of these becomes, as a whole, a
+        record that cannot be undone** (recording only part would silently drop the folders that cannot
+        be restored from the history).
+      - Nextcloud / ownCloud, Seafile and pCloud.
+      - Items inside an archive (ZIP, etc.).
+    - Deleting an item under the set-aside folder deletes it as before, without setting aside (so as not
+      to set aside nested into itself).
+    - For the nature of deletion per file system, also see the table in
+      [Key Bindings](keyboard.md#file-operations).
+  - To explicitly delete without going through the Recycle Bin, use [Delete Permanently](#完全削除).
+  - **When the Recycle Bin is open, it is executed as [Delete Permanently](#完全削除).** An item that is
+    already in the Recycle Bin cannot be sent to the Recycle Bin, so it has no meaning as a normal
+    deletion (Explorer is the same).
+  - It cannot be executed in a [read-only location](#読み取り専用の場所). It returns with a warning
+    toast **before the delete confirmation dialog is shown**. The Recycle Bin list is an exception, where
+    only the delete commands are enabled.
 
-#### 完全削除
+#### Delete Permanently
 
-- **動作**: 選択されている項目を、ごみ箱を経由せずに削除する。
-- **トリガー**: `Ctrl+D` / `Shift+Delete`、メニューバーの「編集 > 完全に削除」、コマンドパレット。
-- **詳細**:
-  - 対象の選び方は[削除](#削除)と同じ（チェック済みがあればそれ、無ければカーソル位置）。ただし
-    `..`（親ディレクトリ）は入口で対象から外す。取り返しがつかないため、カーソルが `..` にあるだけの
-    状態でカレントの親を消してしまう経路を塞いでいる。
-  - 取り消せないため、通常削除とは**文言の異なる確認ダイアログ**を表示する。
-  - **仮想ごみ箱（#1434）は通らない**。ごみ箱の無い保存先でも退避せずに恒久削除する
-    （[削除](#削除)の「取り消し」を参照）。
-  - [取り消し](#取り消し)の履歴には**記録だけが積まれる**（取り消せない）。直後に[取り消し](#取り消し)を
-    実行すると「取り消せません」と案内し、**その前の操作までは戻らない**。
-  - reparse point の扱いは[削除](#削除)と同じで、**リンク自体だけを消す**。
-  - 恒久削除を保証できないファイルシステムでは**通常削除として実行**する（確認ダイアログも通常削除の
-    文言になる）。OneDrive / SharePoint / Box / Dropbox の削除はサーバー側のごみ箱行きで復元できるため、
-    「元に戻せません」と案内しないための扱いである。対応表は
-    [キーバインド](keyboard.md#file-operations) を参照すること。
-  - [読み取り専用の場所](#読み取り専用の場所)では[削除](#削除)と同じく、確認ダイアログを出す前に
-    警告トーストで返す。
-  - **ごみ箱の項目に対しては、シェルの `delete` verb で消す**。[削除](#削除)（`D` / `Delete`）で
-    実行したときも同じ経路に入る。この場合だけ挙動が次のように変わる。
-    - 実体はシェルの `delete` verb で、ごみ箱名前空間の項目に対してのみ実行できる。項目の実体パス
-      （`C:\$Recycle.Bin\…\$R…`）をファイルとして消してはならない——対になる `$I…`（元のパスと
-      削除日時のメタデータ）が取り残される。[復元](#復元)と同じく、ごみ箱を列挙して実体パスを
-      突き合わせ、見つかった名前空間項目に対して実行する。
-    - **確認ダイアログはアプリ側で出さない**。シェルがこの verb 自身の確認（「完全に削除しますか?」・
-      複数選択なら件数入り）を出すためで、[ごみ箱を空にする](#ごみ箱を空にする)と同じ扱いである。
-      この確認は抑止できない（`CMIC_MASK_FLAG_NO_UI` を立てても出る）。
-    - **選択が複数でも 1 回の呼び出しにまとめる**。項目ごとに実行すると確認が選択件数ぶん出る。
-    - シェルの確認で「いいえ」を選んでも成功が返る。エラーとして通知するのは、verb の実行
-      そのものに失敗したときと、選択項目がごみ箱で見つからなかったとき（ほかのアプリが先に
-      消した場合）だけである。
-    - [取り消し](#取り消し)の履歴には、**実際に消えたときだけ記録が積まれる**（取り消せない）。
-      この経路はシェルの API を直接呼ぶため完了通知を持たず、記録もこの場で積む。積むかどうかは
-      戻り値ではなく、**対象の実体（`$R…`）が消えたかを確かめて**決める——シェルの確認を
-      キャンセルしても成功が返るので、戻り値で決めると何もしていない操作で取り消しが塞がれる。
-      判定は選択件数ぶんの存在確認で、ごみ箱の再列挙は行わない（数千件になりうるため）。
-    - **ごみ箱を基点にした[検索](#検索モード)の結果一覧でも同じ**（[復元](#復元)と同じ判定に乗る）。
-    - フォルダーツリーにフォーカスがあるときはこの経路に入らない。そのときの対象はツリーの選択
-      ノード（ごみ箱そのもの）であって、ごみ箱の中の項目ではない。
-    - ファイル一覧のコンテキストメニューは、ごみ箱では「削除」ではなく**「完全に削除」**を出す
-      （戻せる操作に見せないため）。
+- **Behavior**: Deletes the selected items without going through the Recycle Bin.
+- **Trigger**: `Ctrl+D` / `Shift+Delete`, *Edit > Delete Permanently* in the menu bar, the command
+  palette.
+- **Details**:
+  - The way the target is chosen is the same as [Delete](#削除) (the checked ones if any, otherwise the
+    cursor position). However, `..` (the parent directory) is excluded from the target at the entry
+    point. Because it cannot be taken back, this closes the route by which merely having the cursor on
+    `..` could delete the current folder's parent.
+  - Because it cannot be undone, a **confirmation dialog with different wording** from a normal delete
+    is shown.
+  - **It does not go through the Virtual Trash (#1434).** Even in a location without a Recycle Bin, it
+    deletes permanently without setting aside (see "Undo" in [Delete](#削除)).
+  - **Only a record is put** in the [Undo](#取り消し) history (it cannot be undone). If
+    [Undo](#取り消し) is run right afterwards, it says "The last operation cannot be undone" and **does
+    not go back to the operation before it**.
+  - The handling of reparse points is the same as [Delete](#削除): **only the link itself is deleted**.
+  - On file systems that cannot guarantee permanent deletion it is **executed as a normal delete** (the
+    confirmation dialog also uses the wording of a normal delete). This is so that it does not say
+    "This cannot be undone" for OneDrive / SharePoint / Box / Dropbox, whose deletion goes to the
+    server-side trash and can be restored. For the correspondence table, see
+    [Key Bindings](keyboard.md#file-operations).
+  - In a [read-only location](#読み取り専用の場所), as with [Delete](#削除), it returns with a warning
+    toast before the confirmation dialog is shown.
+  - **For items in the Recycle Bin, it deletes with the shell's `delete` verb.** The same route is also
+    entered when run with [Delete](#削除) (`D` / `Delete`). Only in this case does the behavior change as
+    follows.
+    - The substance is the shell's `delete` verb, which can run only on items in the Recycle Bin
+      namespace. The entity path of an item (`C:\$Recycle.Bin\…\$R…`) must not be deleted as a file — the
+      paired `$I…` (metadata of the original path and deletion date-time) would be left behind. As with
+      [Restore](#復元), the Recycle Bin is enumerated, the entity paths are matched, and it runs on the
+      namespace item that was found.
+    - **The app does not show a confirmation dialog.** This is because the shell shows this verb's own
+      confirmation (`完全に削除しますか?`, with the count for a multiple selection), the same handling as
+      [Empty Recycle Bin](#ごみ箱を空にする). This confirmation cannot be suppressed (it appears even
+      with `CMIC_MASK_FLAG_NO_UI` set).
+    - **Even with a multiple selection, it is combined into one call.** Running per item would show the
+      confirmation as many times as there are selected items.
+    - Choosing "No" in the shell's confirmation still returns success. What is notified as an error is
+      only when running the verb itself failed and when the selected item was not found in the Recycle
+      Bin (when another app deleted it first).
+    - In the [Undo](#取り消し) history, **a record is put only when it was actually deleted** (it cannot be
+      undone). This route calls the shell API directly, so it has no completion notification, and the
+      record is also put here. Whether to put it is decided not by the return value but by **checking
+      whether the target's entity (`$R…`) disappeared** — canceling the shell's confirmation also returns
+      success, so deciding by the return value would block Undo with an operation that did nothing. The
+      decision is an existence check for the selected count and does not re-enumerate the Recycle Bin
+      (it can be thousands of items).
+    - **The same applies to the result list of a [Search](#検索モード) based on the Recycle Bin** (it
+      rides on the same decision as [Restore](#復元)).
+    - It does not enter this route when the folder tree has focus. The target then is the tree's selected
+      node (the Recycle Bin itself), not an item inside the Recycle Bin.
+    - The file list context menu shows **"Delete Permanently"** instead of "Delete" in the Recycle Bin
+      (so that it does not look like a reversible operation).
 
-#### 条件付き削除
+#### Delete with Saved Filter
 
-- **動作**: `[[saved_filters]]` に登録した条件を「名前 — 条件」の一覧から選び、選択のうち
-  **条件に一致するファイルだけ**をごみ箱へ送る（#2240）。フォルダーそのものは消さない。
-- **詳細**:
-  - 対象の絞り方は[条件付きコピー / 条件付き移動](#条件付きコピー--条件付き移動)と同じ。選んだ
-    **フォルダー**は配下で一致するファイルだけが対象になり、一覧で**直接選んだファイル**は
-    一致するものだけが対象になる。ツリーで選んだフォルダーにも同じ条件が効く。
-  - 確認の前に配下を調べ（進捗ダイアログが出て中断できる）、**実際に消すファイルの数**を確定
-    させる。確認ダイアログには保存したフィルターの名前・条件・ファイル数と、対象のファイルを
-    「フォルダー\サブフォルダー\名前」の形で最大 500 行並べる。読み取れなかったフォルダーと
-    降りなかったリンクがあれば、その数を本文に添える（そこにある一致ファイルは対象に含めない）。
-  - **reparse point（ジャンクション / シンボリックリンク）の中へは降りない**。選んだフォルダー
-    自身がリンクでも同じで、リンク先の実ファイルは消さない（[削除](#削除)がリンク自体だけを
-    消すのと揃える。条件付きコピー / 移動は選んだリンクの中へ 1 回だけ降りるので、ここが違う）。
-  - 確認は**削除確認の設定（`[confirmations]`）に関わらず常に出す**。絞ったつもりで消し残す
-    ／消しすぎる被害は転送より大きいためである。
-  - 一致するファイルが 1 件も無いときは、確認を出さずにトーストで知らせる。
-  - メタデータ条件（`width:` 等）も使える（#2577）。確認前の走査がファイルを 1 件ずつ読んで判定する
-    ので、確認の件数は実際に消す数と一致する。
-  - **ごみ箱送りだけ**で、完全削除の版は無い。ごみ箱へ送れない名前のファイルは、通常の
-    [削除](#削除)と同じく確認より前に対象から外してトーストで知らせる。
-  - 空になったフォルダーも残す。ファイルが無くなった枝を消したいときは、別途フォルダーを
-    [削除](#削除)する。
-  - [取り消し](#取り消し) 1 回で、この操作で消した全ファイルが元の場所に戻る（戻せる条件は
-    [削除](#削除)と同じ）。
-  - 断る条件は[条件付きコピー / 条件付き移動](#条件付きコピー--条件付き移動)と共通（`content:` /
-    `empty:` / `tag:` を含む登録・空の登録・読めない正規表現・値の読めないトークン）。加えて、
-    ルートを含む選択、ごみ箱の一覧・ピン留めの一覧、[読み取り専用の場所](#読み取り専用の場所)は
-    調べる前に断る。何も選んでいないときは黙って戻る。
-  - 調べてから消すまでの間にファイルが変わっても、消すのは調べた時点で確定したファイルだけ
-    である（その間に消えたファイルは削除の失敗として通知される）。
-  - メニューバーには載せない。コマンドパレットの `delete-filtered`（エイリアス
-    `delete-with-filter`）と `[keybindings]` から呼ぶ。既定のキー割当は無い。
+- **Behavior**: Chooses a condition registered in `[[saved_filters]]` from the list of "name —
+  condition", and sends **only the selected files that match the condition** to the Recycle Bin
+  (#2240). The folder itself is not deleted.
+- **Details**:
+  - The way the target is narrowed is the same as [Copy Filtered / Move Filtered](#条件付きコピー--条件付き移動).
+    For a selected **folder**, only the matching files underneath are the target, and for **files
+    selected directly** in the list, only the matching ones are the target. The same condition also
+    works on a folder selected in the tree.
+  - Before the confirmation, what is underneath is examined (a progress dialog appears and can be
+    interrupted) and **the number of files to actually delete** is fixed. The confirmation dialog lists
+    the name, condition and file count of the saved filter, and the target files in the form
+    "folder\subfolder\name", up to 500 lines. If there are folders that could not be read and links that
+    were not descended into, their number is added to the body (matching files located there are not
+    included in the target).
+  - **It does not descend into a reparse point (junction / symbolic link).** This is the same even when
+    the selected folder itself is a link, and the real files at the link target are not deleted (aligned
+    with [Delete](#削除) deleting only the link itself. Copy Filtered / Move Filtered descend once into a
+    selected link, so this is where they differ).
+  - The confirmation is **always shown regardless of the delete confirmation setting
+    (`[confirmations]`)**. The harm of leaving behind or over-deleting while believing it was narrowed
+    is greater than that of a transfer.
+  - When there is not even one matching file, the user is told by a toast without showing the
+    confirmation.
+  - Metadata conditions (`width:`, etc.) can also be used (#2577). The scan before the confirmation
+    reads the files one by one to decide, so the count in the confirmation matches the number actually
+    deleted.
+  - **Only sending to the Recycle Bin**; there is no permanent-deletion version. Files with a name that
+    cannot be sent to the Recycle Bin are, as with a normal [Delete](#削除), removed from the target
+    before the confirmation and the user is told by a toast.
+  - Folders that became empty are also left. To delete a branch from which the files are gone, [delete](#削除)
+    the folder separately.
+  - One [Undo](#取り消し) returns all the files deleted by this operation to their original places (the
+    conditions under which they can be restored are the same as [Delete](#削除)).
+  - The conditions for refusing are shared with [Copy Filtered / Move Filtered](#条件付きコピー--条件付き移動)
+    (a registration containing `content:` / `empty:` / `tag:`, an empty registration, an unreadable
+    regular expression, a token whose value cannot be read). In addition, a selection that includes a
+    root, the Recycle Bin list, the pinned list, and a [read-only location](#読み取り専用の場所) are
+    refused before examining. When nothing is selected, it returns silently.
+  - Even if files change between the examination and the deletion, what is deleted is only the files
+    fixed at the time of the examination (a file that disappeared in the meantime is notified as a
+    deletion failure).
+  - It is not put in the menu bar. It is called from `delete-filtered` (alias `delete-with-filter`) in
+    the command palette and from `[keybindings]`. There is no default key assignment.
 
-#### 復元
+#### Restore
 
-- **動作**: ごみ箱を開いているときに、選択項目を元の場所へ戻す。
-- **トリガー**: ごみ箱を開いている状態でのファイル一覧のコンテキストメニュー、メニューバーの
-  「編集 > 元に戻す」、コマンドパレット。
-- **詳細**: シェルの復元機能（`ShellActionFileSystem::restore_items`）に委ねるため、元の場所が
-  失われている場合の扱いは Explorer と同じである。復元後はカレントを再列挙する。
-  - **ごみ箱を開いていないときは無効**になる（メニューでは淡色、パレットでは候補に出ない）。
-    復元の実体であるシェルの `undelete` verb はごみ箱名前空間の項目にしか存在せず、通常の
-    フォルダーでは実行できる余地が無いため。
-  - **ごみ箱を基点にした[検索](#検索モード)の結果一覧でも有効**（#1586）。検索結果のカレントは
-    `search://` だが、判定は基点まで見る——項目の実体パス（`C:\$Recycle.Bin\…`）はローカルの
-    物理パスなので、項目側からはごみ箱と判別できない。「すべて復元」「ごみ箱を空にする」も
-    同じ条件で余白のコンテキストメニューに出る。
-  - 選択項目を個別に恒久削除する場合は[完全削除](#完全削除)を使う（ごみ箱では[削除](#削除)も
-    同じ結果になる）。
-  - [取り消し](#取り消し)の履歴には、**実際に戻ったときだけ記録が積まれる**（取り消せない）。
-    この経路はシェルの API を直接呼ぶため完了通知を持たず、記録もこの場で積む。積むかどうかは
-    戻り値ではなく、**対象の実体（`$R…`）がごみ箱から消えたかを確かめて**決める——`undelete` は
-    衝突ダイアログをキャンセルされても成功が返るので、戻り値で決めると何もしていない操作で
-    取り消しが塞がれる。積まなければ逆に、復元の直後の取り消しが**一つ前の無関係な操作**を
-    取り消す。
-  - 取り消せないのは、戻した先（元の場所）を持たないため。復元そのものは、もう一度削除すれば
-    元に戻せる。
+- **Behavior**: When the Recycle Bin is open, returns the selected items to their original places.
+- **Trigger**: The file list context menu while the Recycle Bin is open, *Edit > Restore* in the menu
+  bar, the command palette.
+- **Details**: It is left to the shell's restore function (`ShellActionFileSystem::restore_items`), so
+  the handling when the original place has been lost is the same as Explorer. After restoring, the
+  current folder is enumerated again.
+  - **It is disabled when the Recycle Bin is not open** (grayed out in the menu, not offered as a
+    candidate in the palette). The shell's `undelete` verb, which is the substance of restore, exists
+    only for items in the Recycle Bin namespace, and there is no room for it to run in an ordinary
+    folder.
+  - **It is also enabled in the result list of a [Search](#検索モード) based on the Recycle Bin**
+    (#1586). The current location of search results is `search://`, but the decision looks as far as the
+    base — the entity path of an item (`C:\$Recycle.Bin\…`) is a local physical path, so it cannot be
+    told from the item side to be the Recycle Bin. "Restore All" and "Empty Recycle Bin" also appear in
+    the blank-area context menu under the same condition.
+  - To permanently delete the selected items individually, use [Delete Permanently](#完全削除) (in the
+    Recycle Bin, [Delete](#削除) gives the same result).
+  - In the [Undo](#取り消し) history, **a record is put only when it was actually restored** (it cannot
+    be undone). This route calls the shell API directly, so it has no completion notification, and the
+    record is also put here. Whether to put it is decided not by the return value but by **checking
+    whether the target's entity (`$R…`) disappeared from the Recycle Bin** — `undelete` also returns
+    success when the conflict dialog is canceled, so deciding by the return value would block Undo with
+    an operation that did nothing. Conversely, if it is not put, an Undo right after a restore would undo
+    **the previous, unrelated operation**.
+  - It cannot be undone because there is no place to return to (the original place). The restore itself
+    can be reverted by deleting again.
 
-#### すべて復元
+#### Restore All
 
-- **動作**: ごみ箱の全項目を元の場所へ戻す。
-- **トリガー**: ごみ箱を開いている状態でのメニューバーの「編集 > すべて元に戻す」、ファイル一覧の
-  余白（選択なし）のコンテキストメニュー、コマンドパレット。
-- **詳細**:
-  - 対象は**シェルの列挙結果**であって一覧ビューに見えている項目ではない。表示フィルター
-    （隠しファイルを表示しない等）で減った一覧を対象にすると、見えていない項目が残る。
-  - 元の場所が失われている項目は復元できない。**1 件の失敗で打ち切らず**、残りの項目の復元を
-    続けてから失敗件数を通知する。
-  - 列挙と復元はジョブ（バックグラウンド）で実行する。ごみ箱の項目数は数千件になりうる。
-  - **空のごみ箱でも実行できる**（一覧の列挙が非同期で入る途中に押せなくなるのを避けるため、
-    件数は見ない）。そのため[取り消し](#取り消し)の履歴には、[復元](#復元)と同じく**実際に
-    戻ったときだけ**記録が積まれる（取り消せない）。1 件も無かった回・すべてキャンセルされた
-    回で積むと、何もしていない操作で取り消しが塞がれる。
+- **Behavior**: Returns all items in the Recycle Bin to their original places.
+- **Trigger**: *Edit > Restore All* in the menu bar while the Recycle Bin is open, the blank-area (no
+  selection) context menu of the file list, the command palette.
+- **Details**:
+  - The target is **the shell's enumeration result**, not the items visible in the list view. If the
+    target were the list reduced by a display filter (not showing hidden files, etc.), the items that
+    are not visible would be left.
+  - An item whose original place has been lost cannot be restored. It **does not abort at one failure**;
+    it continues restoring the remaining items and then notifies the number of failures.
+  - The enumeration and restoration run as a job (in the background). The number of items in the Recycle
+    Bin can be thousands.
+  - **It can be executed even with an empty Recycle Bin** (to avoid becoming unpressable while the list
+    enumeration is partway in asynchronously, the count is not looked at). Therefore in the
+    [Undo](#取り消し) history, as with [Restore](#復元), **a record is put only when something was
+    actually restored** (it cannot be undone). Putting one for a round with none, or with everything
+    canceled, would block Undo with an operation that did nothing.
 
-#### ごみ箱を空にする
+#### Empty Recycle Bin
 
-- **動作**: ごみ箱の全項目を恒久削除する。
-- **トリガー**: メニューバーの「編集 > ごみ箱を空にする」、ごみ箱を開いているときのファイル一覧の
-  余白（選択なし）のコンテキストメニュー、コマンドパレット。
-- **詳細**:
-  - 確認ダイアログ・進捗表示・完了音はシェル（`SHEmptyRecycleBin`）に任せる。アプリ側で
-    確認を重ねると、シェルの件数入りダイアログと合わせて同じ問いが 2 回出る。
-  - 対象は全ドライブのごみ箱で、ドライブごとに分けて空にする UI は持たない（Explorer と同じ）。
-  - [取り消し](#取り消し)の履歴には、**実際に空にしたときだけ記録が積まれる**（取り消せない）。
-    シェルの確認をキャンセルしたときは積まない。**判定は戻り値ではなく実体で行う**——
-    `SHEmptyRecycleBin` はキャンセルでも成功を返すため、実行前にごみ箱の先頭 1 件を控えておき、
-    実行後にそれが消えているかで決める。ごみ箱が元から空だったときも積まない。
-  - ごみ箱を開いていなくても実行できる（対象がカレントではなくごみ箱そのものであるため）。
+- **Behavior**: Permanently deletes all items in the Recycle Bin.
+- **Trigger**: *Edit > Empty Recycle Bin* in the menu bar, the blank-area (no selection) context menu of
+  the file list while the Recycle Bin is open, the command palette.
+- **Details**:
+  - The confirmation dialog, progress display and completion sound are left to the shell
+    (`SHEmptyRecycleBin`). Layering a confirmation on the app side would show the same question twice,
+    together with the shell's dialog that includes the count.
+  - The target is the Recycle Bin of all drives, and there is no UI to empty per drive (the same as
+    Explorer).
+  - In the [Undo](#取り消し) history, **a record is put only when it was actually emptied** (it cannot be
+    undone). It is not put when the shell's confirmation was canceled. **The decision is made by the
+    entity, not the return value** — `SHEmptyRecycleBin` returns success even on cancel, so the first
+    item of the Recycle Bin is noted before executing, and it is decided by whether that has disappeared
+    after executing. It is not put either when the Recycle Bin was empty from the start.
+  - It can be executed even when the Recycle Bin is not open (because the target is the Recycle Bin
+    itself, not the current folder).
 
-#### リネーム
+#### Rename
 
-- **動作**: 選択された項目の名前をダイアログで変更する。
-- **詳細**:
-  - 1つの項目が選択されている場合は、選択されている項目をリネームする。
-  - 1つの項目も選択されていない場合は、カーソル位置の項目をリネームする。
-  - **2つ以上の項目が選択されている場合は[一括リネーム](#一括リネーム)ダイアログへ分岐する**。
-  - 名前入力ダイアログが表示される。現在の名前がプレフィルされた状態で表示される。
-  - **名前入力ダイアログには補助が付く**（#2676。この入口だけで、複製名・タブ名・宛先などの
-    入力ダイアログには出ない）。ボタン帯左端の「補助」ボタンのメニューと、入力欄の `Alt` キー:
-    - 日付（`%Y-%m-%d`）/ 日時（一括リネームの日時トークンの既定書式 `%Y%m%d_%H%M%S`）の挿入。
-    - 開いた時点の名前の貼り付け: 全体 `Alt+F` / 拡張子以外 `Alt+W` / 拡張子のみ（`.` なし）`Alt+E`
-      （あふw の拡張改名と同じ割当。入力欄の中だけで効き、主窓のキー束縛とは関係しない）。
-    - 「コピー」語尾の除去（` - コピー` / ` - Copy` / ` (N)` / `~N`。N は 1〜3 桁で、重なりは取り切る）。
-    - 先頭 / 末尾の数字（全角を含む）を、隣の区切り（空白・`_`・`-`・`.`）ごと除去。
-    - 挿入と貼り付けはキャレット位置（選択があれば置き換え）。**ただし開いてからまだ編集していない
-      間の全選択（開いた直後の状態）は置き換えず語幹の末尾へ挿す**（名前全体の貼り付けだけは常に
-      置き換える）。除去は語幹だけに効き、結果が空になるなら何もしない。拡張子の分け方は一括リネームと
-      同じ規則で、フォルダーも区別しない——ただし「拡張子」に空白を含むなら拡張子と見なさない
-      （`v1.0 - コピー` の語尾を除去できるように）。どれも `Ctrl+Z` で戻せる。
-  - リネーム先のファイル名がリネーム元と同じ場合、何もしない。
-  - ツリーにフォーカスがある場合の対象はツリーの選択ノードで、疑似ノード（セクション見出し・
-    ドライブ・クラウドルート・ピン留め項目）は改名できないため空振りする。ピン留め項目は実フォルダーの
-    パスを持つため、ここで弾かないと参照先そのものを改名できてしまう。
-  - [読み取り専用の場所](#読み取り専用の場所)では実行できない。名前入力ダイアログを出す前に警告
-    トーストで返す。
-  - **横断集約一覧（`tag://{id}`）の行は、行が指す実体をその実 FS で改名する**（#2114）。行は
-    別々の場所の実体なので、ペインのカレント FS（読み取り専用のセクション疑似 FS）で可否を
-    見ると常に断ってしまう。改名しても[タグは実体に付いていく](../ui/tags.md#following-moves--renames-1319)。
-    行の FS を解決できないときは[操作の対象](#操作の対象)と同じ 1 つのメッセージで断る。
-    - **`pinned://` の行は改名できない**。行はピンという登録レコードで、参照先の実体を改名する
-      操作とは意味が違う（ツリーのピン留めノードと同じ扱い）。「ピン留めは改名できません」の
-      トーストで返す。
-    - 複数選択の[一括リネーム](#一括リネーム)は、**全行が同じ FS（接続先）にある
-      ときだけ**開く。別々のフォルダーや別ドライブ（同じローカル FS）にあるのは構わない（新しい名前は行ごとの親の下に付く）が、
-      FS が混ざると「別の接続先の項目は一緒に改名できません」で断る——一括リネームのジョブと
-      [取り消し](#取り消し)は「1 バッチ＝1 つの FS」を前提にしているため。
+- **Behavior**: Changes the name of the selected item in a dialog.
+- **Details**:
+  - If one item is selected, the selected item is renamed.
+  - If not even one item is selected, the item at the cursor position is renamed.
+  - **If two or more items are selected, it branches to the [Batch Rename](#一括リネーム) dialog.**
+  - A name input dialog is shown. It is shown with the current name prefilled.
+  - **The name input dialog comes with assist** (#2676; only at this entry point, and it does not
+    appear in input dialogs such as the duplicate name, tab name or destination). The menu of the
+    "Assist" button at the left end of the button strip, and the `Alt` keys in the input field:
+    - Insertion of a date (`%Y-%m-%d`) / date-time (the default format of the date-time token of batch
+      rename, `%Y%m%d_%H%M%S`).
+    - Pasting the name at the time of opening: whole `Alt+F` / except the extension `Alt+W` / extension
+      only (without `.`) `Alt+E` (the same assignment as the extension rename of Afxw. They work only
+      inside the input field and are unrelated to the main window's key bindings).
+    - Removal of a "copy" suffix (` - コピー` / ` - Copy` / ` (N)` / `~N`. N is 1 to 3 digits, and
+      overlapping ones are removed completely).
+    - Removal of the leading / trailing digits (including full-width ones), together with the adjacent
+      separator (space, `_`, `-`, `.`).
+    - Insertion and pasting are at the caret position (replacing the selection if there is one).
+      **However, the select-all state before any edit since opening (the state right after opening) is not
+      replaced; the text is inserted at the end of the stem** (only pasting the whole name always
+      replaces). Removal works only on the stem, and does nothing if the result would be empty. The way
+      the extension is split is the same rule as batch rename, and folders are not distinguished either
+      — however, if the "extension" contains a space, it is not regarded as an extension (so that the
+      suffix of `v1.0 - コピー` can be removed). All of them can be reverted with `Ctrl+Z`.
+  - If the destination file name is the same as the source, nothing is done.
+  - When the tree has focus, the target is the tree's selected node, and pseudo nodes (section headings,
+    drives, cloud roots, pinned items) cannot be renamed, so it does nothing. A pinned item has the path
+    of a real folder, so if it were not rejected here, the referenced target itself could be renamed.
+  - It cannot be executed in a [read-only location](#読み取り専用の場所). It returns with a warning
+    toast before the name input dialog is shown.
+  - **A row of a cross-aggregated list (`tag://{id}`) renames the entity the row points to, on its real
+    file system** (#2114). The rows are entities in different places, so looking at feasibility on the
+    pane's current file system (the read-only section pseudo file system) would always refuse. Even when
+    renamed, [the tag follows the entity](../ui/tags.md#following-moves--renames-1319). When the row's
+    file system cannot be resolved, it refuses with the same single message as
+    [Operation Target](#操作の対象).
+    - **A row of `pinned://` cannot be renamed.** The row is a registration record called a pin, and the
+      meaning differs from the operation of renaming the referenced entity (the same handling as the
+      tree's pinned node). It returns with a toast "Pinned items cannot be renamed".
+    - [Batch Rename](#一括リネーム) of a multiple selection is opened **only when all rows are on the
+      same file system (connection target)**. Being in different folders or on different drives (the
+      same local file system) is fine (the new name is attached under each row's parent), but if file
+      systems are mixed it refuses with "Items on different services or connections cannot be renamed
+      together" — because the batch rename job and [Undo](#取り消し) assume "one batch = one file
+      system".
 
-#### その場編集
+#### Rename (edit in place)
 
-- **動作**: ビュー内で行のラベルを直接編集して名前を変更する（インラインリネーム）。
-- **トリガー**: `F2`。Windows 標準の名前変更キーで、[リネーム](#リネーム)のダイアログ経路と併存する。
-- **詳細**:
-  - 対象はリストビュー / グリッド表示の単一選択（チェックが無ければカーソル行）、またはフォルダーツリーの
-    実ディレクトリノード。
-  - `..` とツリーの疑似ノードは**空振り**する（ダイアログへも落とさない）。
-  - その場編集を開始できない場合（複数選択・ビュー不在）は、[リネーム](#リネーム)と同じダイアログ動作へ
-    フォールバックする。したがって複数選択の `F2` は[一括リネーム](#一括リネーム)ダイアログになる。
-  - 確定後の改名ジョブ投入と[取り消し](#取り消し)への登録は、ダイアログ経路と同じ処理へ合流する。
-  - **編集中のキーは以下の 4 つだけ**で、他のキー割当は一切効かない（`F1` のヘルプも含む。理由は
-    [keyboard.md](../operations/keyboard.md)）。いずれも重ねた `EDIT` が直接
-    受けるもので、`[keybindings]` では変えられない。
-    - `Enter`: 確定する。名前が空 / 前後空白を除いて元と同じなら、改名は投入しない（取消と同じ）。
-    - `Esc`: **元の名前を維持して取り消す。** 打ち込んだ内容は破棄し、改名は投入しない。
-    - `F2`: 選択範囲を **幹 → 拡張子 → 全体 → 幹** と巡回する。範囲は打鍵後の**現在の入力**から
-      決まるので、打ち換えた後に押しても正しい位置を選ぶ。拡張子の段は区切りのドットを含まない
-      （含めると打ち換えで区切り自体が消える）。**拡張子を持たない名前——ディレクトリ、ドットの
-      無い名前、`.gitignore` のような先頭ドットのみ——は常に全体**で、押しても変わらない。
-    - `Tab` / `Shift+Tab`: 確定して**次 / 前の項目のその場編集へ続ける**。詳細は下記。
-  - `Tab` / `Shift+Tab` での連続編集はリスト / グリッドのみ。移る先は**表示順で隣の項目**で、
-    グリッドでは同じ段の隣のセル（段の端なら次の段の先頭）になる。
-    - 端では**折り返さず**編集を終える。一巡して既に打ち換えた項目へ戻り、同じ項目を二度
-      編集させないため。`..` へも移らない（編集を始められない行なので、移ると空振りになる）。
-    - 名前を変えずに `Tab` を押したときは、改名を投入しないので一覧は動かず、次の行の編集が
-      **すぐ**始まる。名前を変えたときは、投入した改名が完了して一覧が落ち着いてから始まる——
-      改名の着地で一覧のモデルが作り直され、先に開いた編集は畳まれてしまうため。待ち方は
-      [テンプレートからの新規作成](#テンプレートからの新規作成)と同じ仕組みを使う。
-    - **ツリーでは `Tab` は `Enter` と同じ確定終了**で、隣のノードへは移らない。ツリーの可視順には
-      セクション見出し・ドライブ・クラウドルート・ピン留めといった改名できない疑似ノードが混じるが、
-      どれがそれかの判断はビュー側には無い（ビューは FS もセクション構成も知らない）。
-  - [テンプレートからの新規作成](#テンプレートからの新規作成)では、作成した項目が一覧に現れた時点で
-    このその場編集が自動的に始まる。
-  - [読み取り専用の場所](#読み取り専用の場所)では実行できない。編集を**始める前**に警告トーストで
-    返す（打ち換えてから失敗を知らせない）。
-  - 横断集約一覧（`tag://{id}`）では、書き込み可否も確定後の投入先も**カーソル行が指す実体の
-    FS** で決まる（#2114、[リネーム](#リネーム)と同じ規則）。`pinned://` の行は編集を始めない
-    （「ピン留めは改名できません」）。
+- **Behavior**: Edits a row's label directly in the view to change the name (inline rename).
+- **Trigger**: `F2`. The standard Windows rename key, which coexists with the dialog route of
+  [Rename](#リネーム).
+- **Details**:
+  - The target is a single selection in the list view / grid display (the cursor row if nothing is
+    checked), or a real directory node of the folder tree.
+  - `..` and pseudo nodes of the tree **do nothing** (they do not fall through to the dialog either).
+  - When edit in place cannot be started (multiple selection, no view), it falls back to the same dialog
+    behavior as [Rename](#リネーム). Therefore `F2` with a multiple selection becomes the
+    [Batch Rename](#一括リネーム) dialog.
+  - After confirming, submitting the rename job and registering with [Undo](#取り消し) merge into the
+    same processing as the dialog route.
+  - **The keys during editing are only the following 4**, and no other key assignment works at all
+    (including the `F1` help; the reason is in [keyboard.md](../operations/keyboard.md)). Each is
+    received directly by the overlaid `EDIT` and cannot be changed in `[keybindings]`.
+    - `Enter`: Confirms. If the name is empty / the same as the original apart from leading and trailing
+      whitespace, no rename is submitted (the same as canceling).
+    - `Esc`: **Cancels, keeping the original name.** The typed content is discarded and no rename is
+      submitted.
+    - `F2`: Cycles the selection range through **stem → extension → whole → stem**. The range is decided
+      from the **current input** after typing, so pressing it after retyping also selects the correct
+      position. The extension stage does not include the separating dot (including it would make the
+      separator itself disappear when retyped). **A name without an extension — a directory, a name with
+      no dot, only a leading dot like `.gitignore` — is always the whole**, and pressing it changes
+      nothing.
+    - `Tab` / `Shift+Tab`: Confirms and **continues to the edit in place of the next / previous item**.
+      Details below.
+  - Continuous editing with `Tab` / `Shift+Tab` is only in the list / grid. The destination is **the
+    adjacent item in display order**, and in the grid it is the adjacent cell in the same row (at the end
+    of a row, the head of the next row).
+    - At the end it **does not wrap around** and ends the editing. This is so that it does not go around
+      once and come back to an already retyped item, making the same item be edited twice. It does not
+      move to `..` either (it is a row where editing cannot be started, so moving there would be a no-op).
+    - When `Tab` is pressed without changing the name, no rename is submitted, so the list does not move
+      and the edit of the next row starts **immediately**. When the name was changed, it starts after the
+      submitted rename has completed and the list has settled — the landing of the rename rebuilds the
+      list's model, and an edit opened earlier would be folded away. The way of waiting uses the same
+      mechanism as [New from Template](#テンプレートからの新規作成).
+    - **In the tree, `Tab` is the same confirming end as `Enter`**, and does not move to the adjacent node.
+      The visible order of the tree is mixed with pseudo nodes that cannot be renamed, such as section
+      headings, drives, cloud roots and pinned items, but the view has no way to decide which they are
+      (the view knows neither the file system nor the section structure).
+  - In [New from Template](#テンプレートからの新規作成), this edit in place starts automatically at the
+    point the created item appears in the list.
+  - It cannot be executed in a [read-only location](#読み取り専用の場所). It returns with a warning
+    toast **before starting** the edit (it does not report a failure after the user has retyped).
+  - In a cross-aggregated list (`tag://{id}`), both the writability and the submission destination after
+    confirming are decided by **the file system of the entity the cursor row points to** (#2114, the same
+    rule as [Rename](#リネーム)). A row of `pinned://` does not start editing ("Pinned items cannot be
+    renamed").
 
-#### 一括リネーム
+#### Batch Rename
 
-- **動作**: 選択された項目の名前を、規則に沿ってまとめて変更する。
-- **トリガー**: メニューバーの「編集 > 一括リネーム…」、コマンドパレット、および[リネーム](#リネーム)
-  （`R` / `F2`）の複数選択時。既定のキー割当は持たない。メニュー / パレットから呼んだ場合は、選択が
-  1 件でも一括リネームダイアログが開く。
-- **詳細**:
-  - ダイアログの上段で各段のパラメーターを編集し、下段の一覧に「対象名 / 新しい名前 / 状態」を
-    リアルタイムでプレビューする。
-  - **段はすべて同時に効く**（#1386。それまでは 4 種の操作から 1 つを選ぶ排他だった）。次の順で
-    掛かり、後の段は前の段の結果を見る（Total Commander の Multi-Rename Tool / Directory Opus の
-    Advanced Rename と同じ順）。どの段も既定では何もしないので、触った段だけが効く。
-    1. **名前**: 名前テンプレート。既定は `{name}`（元の名前そのまま）。トークン（下表）と文字を
-       組み合わせて名前を作り直す。欄を空にしたときも `{name}` と同じ扱い（入力途中で全件が
-       無効名にならない）。
-    2. **置換**: 検索文字列を置換する。検索欄が空なら何もしない。検索モードは固定文字列 /
-       ワイルドカード（`*` `?` `[...]`、対象範囲の全体一致）/ 正規表現（`regex` クレート構文。
-       置換側で `$1` / `${name}` が使える）の 3 種で、「大文字小文字を区別しない」も選べる。
-    3. **桁揃え**: 「数値の桁を揃える」を入れたときだけ、名前の中にある数値をゼロ埋めして桁を
-       揃える。「自動」は**この段に入る名前**（名前テンプレートと置換を通した後）の最大桁に合わせる。
-    4. **大文字小文字**: 変更しない（既定）/ 大文字 / 小文字 / タイトルケース（Unicode 対応）。
-  - 「連番」行の開始値・増分・ゼロ埋め桁数は、`{counter}` トークンの既定値である（連番は操作では
-    なくトークン。名前テンプレートにも置換文字列にも書ける）。
-  - 拡張子を対象に含めるかは全段共通のチェックボックスで切り替える。含めないときは拡張子を除いた
-    部分に全段を掛けて元の拡張子を付け直し、含めるときは拡張子を含む名前全体に掛ける
-    （拡張子を残すなら名前テンプレートに `{ext}` を書く）。含めるときに名前テンプレートが元の名前
-    （`{name}` / `{ext}`）を参照しないと拡張子ごと作り直すことになるので、チェックの文言が
-    「拡張子も置き換える」に変わる（#937 の連番と同じ注意。名前としては正しいので衝突には
-    ならず、実行は止めない）。
-  - 例: 「更新日 + 連番 + 拡張子を小文字に」は、拡張子を含めて名前 `{modified:%Y%m%d}_{counter}{ext}`・
-    大文字小文字「小文字」の 1 回で済む。左から 3 文字目の後ろへの挿入は `{name:..3}挿入{name:4..}`、
-    2 文字の削除は `{name:..3}{name:6..}`（位置指定の挿入・削除は部分文字列の組み合わせで書く）。
-  - **トークン**（#2573 / #1370 / #1386）: 名前テンプレートと置換文字列には、元の名前の一部・連番、
-    項目ごとのメタデータ（[メタデータ列](../ui/listview.md#sorting-the-metadata-columns-1385)と同じ
-    Windows プロパティシステムの値）、ファイルの日時、所在のフォルダー名を差し込める。各欄の右の
-    「差し込み…」ボタンから選ぶと、**その行の欄**のカーソル位置へ入る。
+- **Behavior**: Changes the names of the selected items all at once according to rules.
+- **Trigger**: *Edit > Batch Rename...* in the menu bar, the command palette, and a multiple selection
+  with [Rename](#リネーム) (`R` / `F2`). It has no default key assignment. When called from the menu /
+  palette, the batch rename dialog opens even if only one item is selected.
+- **Details**:
+  - In the upper part of the dialog the parameters of each stage are edited, and the list in the lower
+    part previews "Current Name / New Name / Status" in real time.
+  - **All stages take effect at the same time** (#1386; until then it was exclusive, choosing one of 4
+    kinds of operation). They apply in the following order, and a later stage sees the result of the
+    earlier stage (the same order as Total Commander's Multi-Rename Tool and Directory Opus's Advanced
+    Rename). No stage does anything by default, so only the stages that were touched take effect.
+    1. **Name**: the name template. The default is `{name}` (the original name as it is). The name is
+       rebuilt by combining tokens (table below) and characters. Emptying the field is also treated the
+       same as `{name}` (so that all items do not become invalid names while typing).
+    2. **Replace**: replaces the search string. If the search field is empty, nothing is done. There are
+       3 search modes: plain text / wildcard (`*` `?` `[...]`, a whole match of the target range) /
+       regular expression (`regex` crate syntax; `$1` / `${name}` can be used on the replacement side),
+       and "Ignore case" can also be chosen.
+    3. **Pad**: only when "Pad numbers" is checked, the numbers in the name are zero-padded so that the
+       digit counts match. "Auto" matches the longest digit count of **the names entering this stage**
+       (after they have gone through the name template and replace).
+    4. **Case**: Unchanged (default) / UPPERCASE / lowercase / Title Case (Unicode-aware).
+  - The start value, step and zero-padding digit count of the "Counter" row are the default values of the
+    `{counter}` token (the counter is not an operation but a token. It can be written in the name
+    template and also in the replacement string).
+  - Whether to include the extension in the target is switched by a checkbox common to all stages. When
+    it is not included, all stages are applied to the part without the extension and the original
+    extension is attached again, and when it is included, they are applied to the whole name including
+    the extension (to keep the extension, write `{ext}` in the name template). When included and the name
+    template does not refer to the original name (`{name}` / `{ext}`), the extension is rebuilt along
+    with it, so the wording of the check changes to "Replace file extension too" (the same caution as the
+    counter of #937. The name is valid as a name, so it does not become a conflict, and execution is not
+    stopped).
+  - Example: "modified date + counter + extension in lowercase" needs only one pass, including the
+    extension, with the name `{modified:%Y%m%d}_{counter}{ext}` and the case "lowercase". Inserting after
+    the 3rd character from the left is `{name:..3}insert{name:4..}`, and deleting 2 characters is
+    `{name:..3}{name:6..}` (insertion and deletion at a position are written as a combination of
+    substrings).
+  - **Tokens** (#2573 / #1370 / #1386): In the name template and the replacement string you can insert
+    part of the original name, a counter, per-item metadata (the same Windows property system values as
+    the [metadata columns](../ui/listview.md#sorting-the-metadata-columns-1385)), the file's date-times,
+    and the folder names of its location. Choosing from the "Macros..." button to the right of each field
+    inserts into **that row's field** at the cursor position.
 
-    | トークン | 値 |
+    | Token | Value |
     |---|---|
-    | `{name}` | 元の名前（拡張子を対象に含めないなら拡張子を除いた部分）。置換文字列の中でも元の名前を指す |
-    | `{name:<範囲>}` | 元の名前の一部。位置は **1 始まり・両端を含む**文字単位で、負の値は末尾から数える。`{name:2..5}`（2〜5 文字目）/ `{name:3..}`（3 文字目以降）/ `{name:..5}`（先頭 5 文字）/ `{name:-3..}`（末尾 3 文字）/ `{name:4}`（4 文字目）。範囲外は名前の端で切り詰め、始点が終点を越えれば空 |
-    | `{ext}` | 元の拡張子（`.` 付き。無ければ空）。**拡張子を対象に含めるとき用**——含めないときは拡張子が自動で付け直されるので、`{ext}` を書くと二重になる（`a.txt` → `a.txt.txt`）。含めるときの `{name}` は拡張子込みなので、拡張子を残して名前を作り直すなら `{name}` を使わず `{counter}{ext}` のように書く |
-    | `{counter}` | 連番。「連番」行の開始値・増分・桁数に従い、一覧の並び順に採番する |
-    | `{counter:<開始>+<増分>:<桁数><基数>}` | 連番の指定（TC の `[C10+5:3]` 相当）。どの部分も省略でき、省略した値は「連番」行に従う。`{counter:10+5:3}` は 010, 015, 020…。末尾の `x` / `X` で 16 進（小文字 / 大文字）: `{counter::4X}` は 0001…000A… |
-    | `{taken}` / `{taken:<書式>}` | 撮影日時（ローカル時刻）。書式は strftime（例 `{taken:%Y-%m-%d_%H%M}`）、省略時 `%Y%m%d_%H%M%S` |
-    | `{created}` / `{created:<書式>}` | 作成日時（ローカル時刻。書式は `{taken}` と同じ）。一覧の「作成日時」列と同じ FS の値 |
-    | `{modified}` / `{modified:<書式>}` | 更新日時（同上）。一覧の「更新日時」列と同じ FS の値 |
-    | `{parent}` | 項目を含むフォルダーの名前（`C:\Photos\Trip\a.jpg` なら `Trip`） |
-    | `{grandparent}` | その 1 つ上のフォルダーの名前（同 `Photos`） |
-    | `{width}` / `{height}` | 画像の幅・高さ（画素） |
-    | `{title}` | タイトル |
-    | `{artist}` | アーティスト（複数は `; ` で連結） |
-    | `{album}` | アルバム |
-    | `{pages}` | ページ数 |
+    | `{name}` | The original name (the part without the extension if the extension is not included in the target). Inside the replacement string it also refers to the original name |
+    | `{name:<range>}` | Part of the original name. Positions are in characters, **1-based and inclusive at both ends**, and a negative value counts from the end. `{name:2..5}` (2nd to 5th characters) / `{name:3..}` (3rd character onward) / `{name:..5}` (first 5 characters) / `{name:-3..}` (last 3 characters) / `{name:4}` (4th character). A range outside is clipped to the ends of the name, and if the start passes the end it is empty |
+    | `{ext}` | The original extension (with `.`; empty if none). **For when the extension is included in the target** — when it is not included, the extension is attached again automatically, so writing `{ext}` doubles it (`a.txt` → `a.txt.txt`). `{name}` when included contains the extension, so to rebuild the name while keeping the extension, do not use `{name}` and write something like `{counter}{ext}` |
+    | `{counter}` | A counter. Follows the start value, step and digit count of the "Counter" row, and is numbered in the order of the list |
+    | `{counter:<start>+<step>:<digits><base>}` | A counter specification (equivalent to TC's `[C10+5:3]`). Any part can be omitted, and an omitted value follows the "Counter" row. `{counter:10+5:3}` gives 010, 015, 020… A trailing `x` / `X` gives hexadecimal (lowercase / uppercase): `{counter::4X}` gives 0001…000A… |
+    | `{taken}` / `{taken:<format>}` | The date taken (local time). The format is strftime (example `{taken:%Y-%m-%d_%H%M}`), `%Y%m%d_%H%M%S` if omitted |
+    | `{created}` / `{created:<format>}` | The date created (local time. The format is the same as `{taken}`). The same file system value as the "Date created" column of the list |
+    | `{modified}` / `{modified:<format>}` | The date modified (same as above). The same file system value as the "Date modified" column of the list |
+    | `{parent}` | The name of the folder containing the item (`Trip` for `C:\Photos\Trip\a.jpg`) |
+    | `{grandparent}` | The name of the folder one level above that (`Photos` in the same example) |
+    | `{width}` / `{height}` | The width and height of an image (pixels) |
+    | `{title}` | The title |
+    | `{artist}` | The artist (several are joined with `; `) |
+    | `{album}` | The album |
+    | `{pages}` | The page count |
 
-    - 未知の `{foo}` と閉じない `{` は文字のまま残る（エスケープ記法は無い）。#1386 より前に
-      置換文字列へ文字として書いていた `{name}` / `{ext}` / `{counter}` は、#1386 以後は
-      トークンとして展開される（保存済みプリセットの置換文字列も同じ）。ただし
-      `{name:…}` / `{counter:…}` の指定が読めないとき（`{counter:+}` / `{name:0}` 等）は、不正な
-      正規表現と同じく理由をサマリに出して実行を抑止する（書き損じが文字のまま名前に入るのを防ぐ）。
-    - `{name}` / `{ext}` / `{counter}` は項目そのものから組むので、読み込みを待たず、値なしにも
-      ならない。元の名前の一部は名前として正しい文字列なので、下記の置き換えや前後の空白の除去を
-      しない（空白で始まる部分文字列もそのまま入る）。
-    - **正規表現モードでは `${title}` のように直前が `$` の `{...}` はキャプチャ参照**で、
-      トークンにはならない（名前付きグループを `${title}` で参照していた置換の意味を変えない）。
-      `$1{title}` のように参照の直後にトークンを書いても、参照は `$1` のまま効く。書式が不正な
-      `{taken:…}` / `{created:…}` / `{modified:…}` は、不正な正規表現と同じく理由をサマリに出して
-      実行を抑止する。
-    - 値に含まれるファイル名に使えない文字（`\ / : * ? " < > |`・制御文字）は `_` に置き換え、
-      前後の空白を落とす。正規表現・ワイルドカードの置換でも、値の `$` `*` `?` は参照として
-      解釈されない（文字のまま入る）。
-    - **値の無い項目はその項目だけスキップ**する（状態「値なし（スキップ）」・灰色）。衝突では
-      ないので実行は止めず、サマリにスキップ件数を出す。スキップした項目は元の名前の位置に
-      留まるので、そこへ改名する他の項目はバッチ内重複になる。検索に一致しない項目は値を引かず
-      「変更なし」のまま。
-    - メタデータと日時は**それらのトークンを使い始めたときに一度だけ**背景で読む（使わない限り
-      I/O しない）。読み終えるまで該当行は「読み込み中」で、実行ボタンは無効。メタデータは仮想パス
-      （クラウド・接続型・書庫内）とフォルダーには無い。**日時はフォルダーにもあり、クラウド・
-      接続型でも FS が返す値を使う**（FS が作成日時を持たない場所では `{created}` が値なしになる）。
-      ダイアログを閉じると読み取りは取り消す。
-    - `{parent}` / `{grandparent}` は**パスから組むので読み込みを待たない**（このトークンだけなら
-      「読み込み中」にならない）。ドライブや共有のルート（`C:\` / `\\server\share`）は名前を持たない
-      ので、その直下の項目では値なし。**Windows のパス（ドライブ・UNC）を持つ項目だけが値を持ち**、
-      URL の形で項目を指すクラウド・接続型（SFTP / FTP / WebDAV / S3 等）の項目は値なしになる
-      ——Google Drive のようにパスの親がフォルダーを表さない場所があり、名前を取り違えないため。
-    - **日時は日時のトークンを使うときだけ読む**。クラウド・接続型では 1 件ごとにサーバーへ
-      問い合わせるので、メタデータのトークンだけのルールでは読まない。メタデータを読み終えた後に
-      日時のトークンを足すと、日時込みでもう一度だけ読み直す（その間は「読み込み中」）。
-  - **設定一式に名前を付けて保存し、名前を選ぶだけで呼び出せる**（プリセット）。ダイアログ
-    最上段の「プリセット」行が入口で、名前の欄・「保存」・「削除」の 3 つだけを持つ。
-    - 名前の欄は**選ぶ欄と名前を付ける欄を兼ねる**（編集可能なドロップダウン）。候補から
-      選べばその場で呼び出し、打てば新しい名前になる。別の入力ダイアログは重ねない。
-    - 「保存」はその時点の入力一式を、打たれている名前で登録する。名前が空欄の間は押せない。
-      **名前の欄で押した `Enter` は「保存」**で、リネームの実行にはならない。
-      同名の登録があるときは上書き確認を出す——プリセットは手で詰め直すのに手間が掛かる
-      もので、名前が偶然ぶつかっただけで黙って消えては困るためである。
-    - 「削除」は**その名前の登録が実在するときだけ**押せる。打ちかけの名前で押せてしまうと、
-      何が消えるのか押す前に分からない。削除しても名前の欄の文字は残す（同じ名前で付け直す
-      ときに打ち直さずに済む）。
-    - 呼び出すと、**全段の入力一式が丸ごと**入れ替わる（効いていない段の値も戻る）。
-      **例外は桁揃えの「n 番目」の値**で、対象が「n 番目」でないときの n は保存
-      されず 1 に戻る——保存できる形（`NumberTarget`）が n を「n 番目」の中にしか持たない
-      ためで、ダイアログがその欄を読む側（対象が「n 番目」のときだけ効く）と同じ扱いである。
-    - **候補から選び直せば、同じ名前でも呼び出し直せる。** 呼び出した後に欄を手でいじって
-      から元へ戻したい、という流れがそのまま通る（選択が「変わった」ときだけを見ていると
-      ここが素通りする）。ドロップダウンを Esc で閉じただけのときは何も起きない。
-    - **プリセットの保存・削除は、このダイアログをキャンセルしても残る。** 保存してから
-      リネーム自体はやめるのは普通の流れで、そこで登録が消えては保存した意味が無い。逆に
-      保存も削除もしなければ設定ファイルには一切触れない。
-    - 保存先は設定 [`batch_rename_presets`](configuration.md#122-batch-rename-presets-batch_rename_presets)。
-      設定ダイアログには出さない。
-    - **#1386 より前（排他の操作だった頃）に保存したプリセットも呼び出せる。** そのとき選んでいた
-      操作の段だけが効き、ほかの操作のために残っていた値は効かない。連番だったものは名前テンプレート
-      `前置き{counter}後置き` に読み替える。保存し直すと新しい形で書かれる。
-  - 衝突（バッチ内での重複・既存ファイルとの重複・無効名）の行は赤字で描き、衝突がある間、または
-    変更対象が 0 件の間は実行ボタンを無効にする。不正な正規表現・トークンの書式も同様に実行を
-    抑止する。
-  - `..`（親ディレクトリ）は入口で対象から外す。
-  - ツリーにフォーカスがある場合の対象はツリーの選択ノード 1 件で、疑似ノード（セクション見出し・
-    ドライブ・クラウドルート・ピン留め項目）は[リネーム](#リネーム)と同じ門番で空振りする（#2129）。
-    ピン留め項目は実フォルダーのパスを持つため、ここで弾かないとメニューバー / `[keybindings]` から
-    ピンの参照先そのものを改名できてしまう。
-  - ローカルでは全項目の改名を **1 回のシェル操作**で行う（#2346）。途中の項目が改名できないとき
-    （使用中・管理者の権限が要る場所など）はシェルが確認を出し、「スキップ」を選べば残りを続ける。
-    確認には「同じ処理を現在の項目すべてに適用」が付き、管理者の権限が要る場所でも確認と UAC は
-    1 回で済む（[昇格 §2](elevation.md#2-one-prompt-per-operation)）。スキップした項目は改名されず、
-    完了は部分的な完了（キャンセル）として扱う。クラウドや接続型のサーバーは項目ごとに改名し、
-    最初の失敗で止まる。
-  - [取り消し](#取り消し)は **1 バッチ = 1 操作**として扱う。途中キャンセルや部分失敗でも、実際に
-    改名できた分だけが履歴に積まれるため、半分だけ改名された状態からそのまま戻せる。
-    取り消し・やり直しが一部の項目だけ失敗した場合も同じで、戻せた（やり直せた）項目だけが
-    反対側の履歴へ移り、失敗した項目は元の側に残る。もう一度取り消せば残りだけを試し、やり直せば
-    戻せた項目だけを改名し直す。タグの付け替えも項目ごとに追従する（#2358）。残りをもう一度
-    試しても 1 件も戻らず（やり直せず）、失敗が名前の検証エラー（例: 異常名 `dot.` への戻し）なら、
-    毎回失敗する項目と見なして履歴から削除し、警告トーストで知らせる。それより前の操作は引き続き
-    取り消せる。キャンセル・シェルの［スキップ］・使用中のファイルなどで戻らなかったときは削除せず、
-    残りは履歴に残る（ファイルを閉じてから取り消せる）。
-  - [読み取り専用の場所](#読み取り専用の場所)では実行できない。ダイアログを開く前に警告トーストで返す。
-  - 横断集約一覧（`tag://{id}`）の行は行ごとの実 FS で改名する（#2114）。**全行が同じ FS に
-    あるときだけ**ダイアログを開き、混ざっていれば「別の接続先の項目は一緒に改名できません」で
-    返す。別々のフォルダーの行は一緒に改名できる。`pinned://` の行は対象にならない。詳細は
-    [リネーム](#リネーム)。
+    - An unknown `{foo}` and an unclosed `{` remain as characters (there is no escape notation). A
+      `{name}` / `{ext}` / `{counter}` that had been written as characters in the replacement string
+      before #1386 is expanded as a token after #1386 (the same for the replacement strings of saved
+      presets). However, when the specification of `{name:…}` / `{counter:…}` cannot be read
+      (`{counter:+}` / `{name:0}`, etc.), the reason is shown in the summary and execution is suppressed,
+      the same as an invalid regular expression (to prevent a typo from going into the name as
+      characters).
+    - `{name}` / `{ext}` / `{counter}` are built from the item itself, so they do not wait for loading
+      and never become valueless. A part of the original name is a valid string as a name, so the
+      replacement below and the removal of leading and trailing whitespace are not applied (a substring
+      that starts with whitespace goes in as it is).
+    - **In regular expression mode, a `{...}` immediately preceded by `$`, such as `${title}`, is a
+      capture reference** and does not become a token (so as not to change the meaning of a replacement
+      that referred to a named group with `${title}`). Even when a token is written immediately after a
+      reference, as in `$1{title}`, the reference stays `$1`. An invalid `{taken:…}` / `{created:…}` /
+      `{modified:…}` shows the reason in the summary and suppresses execution, the same as an invalid
+      regular expression.
+    - Characters in a value that cannot be used in a file name (`\ / : * ? " < > |` and control
+      characters) are replaced with `_`, and leading and trailing whitespace is dropped. Also in
+      regular-expression and wildcard replacement, `$` `*` `?` in a value are not interpreted as
+      references (they go in as characters).
+    - **An item with no value is skipped for that item only** (the status "No value (skipped)", gray).
+      It is not a conflict, so execution is not stopped, and the skipped count is shown in the summary. A
+      skipped item stays at the position of its original name, so another item that is renamed to it
+      becomes a duplicate within the batch. An item that does not match the search keeps "No change"
+      without its value being fetched.
+    - Metadata and date-times are read in the background **only once, when those tokens start to be
+      used** (no I/O unless they are used). Until reading finishes, the corresponding rows are "Loading..."
+      and the execute button is disabled. Metadata does not exist for virtual paths (inside cloud /
+      connection / archive) and folders. **Date-times exist for folders too, and for cloud / connection
+      types the value the file system returns is used** (in a place where the file system has no created
+      date, `{created}` becomes valueless). Closing the dialog cancels the reading.
+    - `{parent}` / `{grandparent}` are **built from the path, so they do not wait for loading** (with only
+      these tokens it does not become "Loading..."). The root of a drive or share (`C:\` /
+      `\\server\share`) has no name, so an item directly under it has no value. **Only an item with a
+      Windows path (drive, UNC) has a value**, and an item of a cloud / connection type that points to
+      items in URL form (SFTP / FTP / WebDAV / S3, etc.) has no value — there are places like Google
+      Drive where the parent of a path does not represent a folder, and this is so that names are not
+      mistaken.
+    - **Date-times are read only when a date-time token is used.** On cloud / connection types it queries
+      the server per item, so they are not read by the rule that applies to metadata tokens alone. If a
+      date-time token is added after the metadata has been read, it is read again once, this time with the
+      date-times (during that time it is "Loading...").
+  - **A whole set of settings can be saved under a name and called up just by choosing the name**
+    (presets). The "Preset" row at the top of the dialog is the entry point, and it has only 3 things: the
+    name field, "Save" and "Delete".
+    - The name field is **both the field to choose from and the field to give a name** (an editable
+      dropdown). Choosing from the candidates calls it up on the spot, and typing makes a new name. No
+      separate input dialog is layered.
+    - "Save" registers the whole current input under the typed name. It cannot be pressed while the name
+      is empty. **`Enter` pressed in the name field is "Save"** and does not execute the rename. When a
+      registration of the same name exists, an overwrite confirmation is shown — a preset takes effort to
+      repack by hand, and it would be bad for it to be silently erased just because a name happened to
+      collide.
+    - "Delete" can be pressed **only when a registration of that name actually exists**. If it could be
+      pressed with a half-typed name, it would not be known before pressing what would be deleted. Even
+      after deleting, the characters in the name field are kept (so that you do not have to retype them
+      when re-saving under the same name).
+    - Calling one up replaces **the whole input of all stages** (the values of stages that were not in
+      effect are also restored). **The exception is the value of "Nth" in Pad**: when the target is not
+      "Nth", n is not saved and goes back to 1 — the form it can be saved in (`NumberTarget`) holds n
+      only inside "Nth", which is the same handling as the side where the dialog reads that field (it
+      takes effect only when the target is "Nth").
+    - **Choosing again from the candidates can call up the same name again.** The flow of "I touched the
+      field by hand after calling it up and now want to go back" goes through as it is (looking only at
+      when the selection "changed" would miss this). When the dropdown is merely closed with Esc, nothing
+      happens.
+    - **Saving and deleting presets remain even if this dialog is canceled.** Saving and then giving up
+      the rename itself is a normal flow, and the registration disappearing there would make the saving
+      pointless. Conversely, if nothing is saved or deleted, the configuration file is not touched at
+      all.
+    - The storage is the setting
+      [`batch_rename_presets`](configuration.md#122-batch-rename-presets-batch_rename_presets). It is not
+      shown in the settings dialog.
+    - **Presets saved before #1386 (when it was an exclusive operation) can also be called up.** Only the
+      stage of the operation chosen at that time takes effect, and values left over for the other
+      operations do not. What was a counter is read as the name template `prefix{counter}suffix`. When
+      saved again, it is written in the new form.
+  - Rows with a conflict (duplicate within the batch, duplicate with an existing file, invalid name) are
+    drawn in red, and while there is a conflict, or while the number of items to change is 0, the execute
+    button is disabled. An invalid regular expression and an invalid token format likewise suppress
+    execution.
+  - `..` (the parent directory) is excluded from the target at the entry point.
+  - When the tree has focus, the target is the one selected tree node, and pseudo nodes (section
+    headings, drives, cloud roots, pinned items) do nothing with the same gatekeeper as
+    [Rename](#リネーム) (#2129). A pinned item has the path of a real folder, so if it were not rejected
+    here, the referenced target of the pin itself could be renamed from the menu bar /
+    `[keybindings]`.
+  - Locally, all items are renamed in **one shell operation** (#2346). When an item partway cannot be
+    renamed (in use, a place that needs administrator permission, etc.), the shell shows a confirmation,
+    and choosing "Skip" continues with the rest. The confirmation has "Do this for all current items",
+    and even in a place that needs administrator permission the confirmation and UAC are needed only once
+    ([Elevation §2](elevation.md#2-one-prompt-per-operation)). A skipped item is not renamed, and the
+    completion is treated as a partial completion (cancel). Servers of cloud and connection types rename
+    per item and stop at the first failure.
+  - [Undo](#取り消し) treats **1 batch = 1 operation**. Even for a cancel partway or a partial failure,
+    only the items that could actually be renamed are put in the history, so it can be undone as it is
+    from a state where only half was renamed. The same applies when Undo / Redo fails for only some of the
+    items: only the items that could be undone (redone) move to the opposite history, and the failed
+    items remain on the original side. Undoing again tries only the rest, and redoing renames again only
+    the items that could be undone. The re-pointing of tags also follows per item (#2358). If trying the
+    rest again does not bring back (redo) even one item, and the failure is a name validation error (for
+    example, restoring to the abnormal name `dot.`), it is regarded as an item that fails every time,
+    removed from the history, and notified by a warning toast. Operations before it can still be undone.
+    When it did not come back because of cancel, the shell's "Skip", a file in use, etc., it is not
+    deleted and the rest remains in the history (it can be undone after closing the file).
+  - It cannot be executed in a [read-only location](#読み取り専用の場所). It returns with a warning toast
+    before the dialog is opened.
+  - The rows of a cross-aggregated list (`tag://{id}`) are renamed on each row's real file system
+    (#2114). The dialog is opened **only when all rows are on the same file system**, and if they are
+    mixed it returns with "Items on different services or connections cannot be renamed together". Rows
+    in different folders can be renamed together. A row of `pinned://` is not a target. For details, see
+    [Rename](#リネーム).
 
 #### 新規フォルダー作成
 
