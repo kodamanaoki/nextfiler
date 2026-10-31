@@ -1,59 +1,62 @@
-//! 差分ツールへ渡すために取得したリモートのファイルの置き場所（#1382）。
+//! The location of remote files fetched to be handed to the diff tool (#1382).
 //!
-//! # 置き場所
+//! # Location
 //!
-//! `%TEMP%\nextfiler-diff\<pid>-<時刻>-<連番>\{left,right}\<表示名>`。
+//! `%TEMP%\nextfiler-diff\<pid>-<time>-<seq>\{left,right}\<display name>`.
 //!
-//! - 1 回の比較ごとに 1 つのディレクトリ（セッション）を作る。前の比較のファイルを差分ツールが
-//!   まだ開いているかもしれないので、使い回さない。
-//! - 左右を別のサブディレクトリに分ける。`a\readme.txt` と `b\readme.txt` の比較は名前が同じで、
-//!   同じ場所へ書くと片方が消える。
-//! - ファイル名は**表示名を保つ**（差分ツールの見出しと、拡張子による構文強調のため）。
-//!   ただし表示名は仮想 FS 由来なので、そのままパスへ連結しない（[`sanitize_file_name`]）。
+//! - One directory (a session) is made per comparison. The diff tool may still have the files of
+//!   the previous comparison open, so it is not reused.
+//! - Left and right are split into separate subdirectories. A comparison of `a\readme.txt` and
+//!   `b\readme.txt` has the same name, and writing to the same place would make one of them vanish.
+//! - The file name **keeps the display name** (for the diff tool's heading and for syntax
+//!   highlighting by extension). However, the display name comes from a virtual file system, so it
+//!   is not concatenated onto the path as it is ([`sanitize_file_name`]).
 //!
-//! # 編集用のルート
+//! # Root for editing
 //!
-//! リモートファイルの編集（#1458）は同じ仕組みを別のルート（[`edit_root`] =
-//! `%TEMP%\nextfiler-edit`）で使う。掃く期限だけが違う（[`EDIT_STALE_AFTER`]）。
+//! Editing a remote file (#1458) uses the same mechanism with a different root ([`edit_root`] =
+//! `%TEMP%\nextfiler-edit`). Only the sweep deadline differs ([`EDIT_STALE_AFTER`]).
 //!
-//! # 開く用のルート
+//! # Root for opening
 //!
-//! リモートファイルを関連付けのアプリで開く（#2880）取得は [`open_root`] =
-//! `%TEMP%\nextfiler-open` を使う。開いたコピーは読み取り専用で利用者の編集を持たないので、
-//! 掃く期限は差分用と同じ 24 時間（[`OPEN_STALE_AFTER`]）。
+//! The fetch that opens a remote file with the associated app (#2880) uses [`open_root`] =
+//! `%TEMP%\nextfiler-open`. The opened copy is read-only and carries no user edits, so the sweep
+//! deadline is the same 24 hours as for diffs ([`OPEN_STALE_AFTER`]).
 //!
-//! # 後始末
+//! # Cleanup
 //!
-//! 差分ツールがいつ閉じられたかは分からない（WinMerge は既存のプロセスへ引き渡して即座に終わる
-//! ことがある）。そのため比較の直後には消さず、**起動時とリモートの比較を始めるたびに、24 時間
-//! より古いセッションを消す**（[`sweep_stale`]。常駐運用では「次の起動」が何日も来ない）。
-//! 取得に失敗・キャンセルした、または起動に失敗したセッションは、その場で消す（差分ツールへは
-//! 渡っていない）。
+//! It is not known when the diff tool is closed (WinMerge may hand off to an existing process and
+//! finish immediately). So sessions are not deleted right after a comparison, and **at startup and
+//! each time a remote comparison starts, sessions older than 24 hours are deleted**
+//! ([`sweep_stale`]; in resident operation the "next startup" does not come for days). A session
+//! whose fetch failed or was canceled, or whose launch failed, is deleted on the spot (it was
+//! never handed to the diff tool).
 
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// `%TEMP%` の下に作る置き場所の名前。
+/// The name of the location made under `%TEMP%`.
 const ROOT_NAME: &str = "nextfiler-diff";
 
-/// 編集用の置き場所の名前（#1458）。差分用（24 時間で掃く）と分けるのは、編集は
-/// エディターで数日開きっぱなしになりうるため、掃く期限（[`EDIT_STALE_AFTER`]）が違うから。
+/// The name of the location for editing (#1458). It is kept separate from the one for diffs (swept
+/// at 24 hours) because an edit can stay open in an editor for days, so the sweep deadline
+/// ([`EDIT_STALE_AFTER`]) differs.
 const EDIT_ROOT_NAME: &str = "nextfiler-edit";
 
-/// 開く用の置き場所の名前（#2880）。
+/// The name of the location for opening (#2880).
 const OPEN_ROOT_NAME: &str = "nextfiler-open";
 
-/// これより古いセッションは起動時に消す。
+/// Sessions older than this are deleted at startup.
 pub const STALE_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// 1 つのファイル名に許す長さ（**UTF-16 の単位数**。Win32 のパス長はこの単位で数える）。
-/// `MAX_PATH` の手前に収め、一時ディレクトリ側の長さを足しても、長いパスに対応していない
-/// 差分ツールが開けるようにする。
+/// The length allowed for one file name (**the number of UTF-16 units**; a Win32 path length is
+/// counted in this unit). It is kept short of `MAX_PATH` so that even after adding the length on
+/// the temporary directory side, a diff tool that does not support long paths can open it.
 const MAX_NAME_UNITS: usize = 120;
 
-/// 比較の左右。
+/// Left and right of a comparison.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiffSlot {
     Left,
@@ -69,35 +72,37 @@ impl DiffSlot {
     }
 }
 
-/// 置き場所の根（`%TEMP%\nextfiler-diff`）。
+/// The root of the location (`%TEMP%\nextfiler-diff`).
 pub fn root() -> PathBuf {
     std::env::temp_dir().join(ROOT_NAME)
 }
 
-/// 編集用の置き場所の根（`%TEMP%\nextfiler-edit`、#1458）。
+/// The root of the location for editing (`%TEMP%\nextfiler-edit`, #1458).
 ///
-/// セッションの切り方・名前の安全化・掃き出しは差分用と同じ関数（root を引数に取る）を使う。
+/// How a session is cut, how names are made safe and the sweep use the same functions as for diffs
+/// (which take the root as an argument).
 pub fn edit_root() -> PathBuf {
     std::env::temp_dir().join(EDIT_ROOT_NAME)
 }
 
-/// 編集用のセッションを掃く期限（7 日）。編集中のファイルは保存のたびに更新されるが、
-/// セッションのディレクトリ自体の更新日時は動かないので、差分用の 24 時間では長く開いた
-/// エディターの下から消しかねない。
+/// The deadline for sweeping an editing session (7 days). The file being edited is updated at every
+/// save, but the modification time of the session directory itself does not move, so the 24 hours
+/// for diffs could delete it from under an editor that has been open for a long time.
 pub const EDIT_STALE_AFTER: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
-/// 開く用の置き場所の根（`%TEMP%\nextfiler-open`、#2880）。
+/// The root of the location for opening (`%TEMP%\nextfiler-open`, #2880).
 pub fn open_root() -> PathBuf {
     std::env::temp_dir().join(OPEN_ROOT_NAME)
 }
 
-/// 開く用のセッションを掃く期限（24 時間）。開いたコピーは読み取り専用で利用者の編集を
-/// 持たないので、差分用と同じでよい。
+/// The deadline for sweeping an opening session (24 hours). The opened copy is read-only and
+/// carries no user edits, so the same as for diffs is fine.
 pub const OPEN_STALE_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// 新しいセッションのディレクトリのパスを決める（作成はしない）。
+/// Decides the path of the directory of a new session (does not create it).
 ///
-/// 同じプロセスの同じ時刻でも重ならないよう連番を足す。
+/// A sequence number is added so that sessions do not overlap even at the same time in the same
+/// process.
 pub fn new_session_dir(root: &Path) -> PathBuf {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let stamp = SystemTime::now()
@@ -108,22 +113,26 @@ pub fn new_session_dir(root: &Path) -> PathBuf {
     root.join(format!("{}-{stamp}-{seq}", std::process::id()))
 }
 
-/// セッション内で `slot` 側のファイルを置くパス。
+/// The path within the session where the file of the `slot` side is put.
 pub fn slot_path(session: &Path, slot: DiffSlot, display_name: &str) -> PathBuf {
     session
         .join(slot.dir_name())
         .join(sanitize_file_name(display_name))
 }
 
-/// 仮想 FS 由来の表示名を、1 つのファイル名として安全な形にする。
+/// Turns a display name that comes from a virtual file system into a form that is safe as a single
+/// file name.
 ///
-/// - 区切り文字（`\` `/`）の前は捨て、最後の成分だけを使う（`..\..\x` で置き場所の外へ
-///   出られないように）。
-/// - Windows のファイル名に使えない文字と制御文字は `_` に置き換える。
-/// - 末尾のピリオドと空白は落とす（Win32 が黙って削り、別名になる）。
-/// - 空・`.`・`..` は `file` にする。
-/// - 予約デバイス名（`CON` `NUL` `COM1` など。拡張子付きも同じ）は先頭に `_` を付ける。
-/// - 長すぎる名前は拡張子を残して詰める。
+/// - What comes before a separator (`\` `/`) is thrown away and only the last component is used
+///   (so that `..\..\x` cannot get out of the location).
+/// - Characters that cannot be used in a Windows file name and control characters are replaced
+///   with `_`.
+/// - Trailing periods and spaces are dropped (Win32 silently strips them, making it a different
+///   name).
+/// - Empty, `.` and `..` become `file`.
+/// - A reserved device name (`CON` `NUL` `COM1`, etc.; the same with an extension) gets `_` at the
+///   front.
+/// - A name that is too long is shortened, keeping the extension.
 pub fn sanitize_file_name(display_name: &str) -> String {
     let last = display_name
         .rsplit(['\\', '/'])
@@ -149,7 +158,8 @@ pub fn sanitize_file_name(display_name: &str) -> String {
     shorten(&name)
 }
 
-/// 予約デバイス名か。`COM` / `LPT` の番号は 1〜9 に加え、上付きの `¹²³` も予約されている。
+/// Whether it is a reserved device name. For `COM` / `LPT`, in addition to the numbers 1 to 9, the
+/// superscript `¹²³` are also reserved.
 fn is_reserved_device_name(name: &str) -> bool {
     let stem = name.split('.').next().unwrap_or(name).trim_end();
     let upper = stem.to_ascii_uppercase();
@@ -173,8 +183,9 @@ fn utf16_len(s: &str) -> usize {
     s.chars().map(char::len_utf16).sum()
 }
 
-/// 長すぎる名前を、拡張子（最後の `.` 以降。短いものに限る）を残して詰める。長さは UTF-16 の
-/// 単位で数え、サロゲートペアの途中では切らない（`char` 単位で落とす）。
+/// Shortens a name that is too long, keeping the extension (from the last `.`; only a short one).
+/// The length is counted in UTF-16 units, and a cut is never made in the middle of a surrogate
+/// pair (characters are dropped per `char`).
 fn shorten(name: &str) -> String {
     if utf16_len(name) <= MAX_NAME_UNITS {
         return name.to_string();
@@ -197,11 +208,12 @@ fn shorten(name: &str) -> String {
     format!("{stem}{ext}")
 }
 
-/// ファイルを読み取り専用にする（**テスト支援**）。
+/// Makes a file read-only (**test support**).
 ///
-/// 本番で取得したファイルを読み取り専用にするのは取得ジョブ（`DiffFetchJob`）で、同じ処理を
-/// そちらに直接書いてある（application 層から infrastructure への依存を増やさないため）。
-/// ここは、その状態を再現して後始末を確かめるテストのためにある。
+/// What makes a file fetched in production read-only is the fetch job (`DiffFetchJob`), and the
+/// same processing is written directly there (so as not to increase the dependency from the
+/// application layer to infrastructure). This exists for tests that reproduce that state and
+/// check the cleanup.
 #[cfg(test)]
 pub(crate) fn mark_read_only(path: &Path) -> io::Result<()> {
     let mut permissions = std::fs::metadata(path)?.permissions();
@@ -209,12 +221,12 @@ pub(crate) fn mark_read_only(path: &Path) -> io::Result<()> {
     std::fs::set_permissions(path, permissions)
 }
 
-/// セッションのディレクトリを中身ごと消す。読み取り専用のファイルも消す。
+/// Deletes the session directory along with its contents. Read-only files are deleted too.
 ///
-/// Windows の `remove_dir_all` は読み取り専用のファイルで失敗することがあるので、
-/// 先に属性を外してから消す。**消せなかったら、残ったファイルを読み取り専用に戻す**——
-/// 差分ツールがまだ開いているファイルが書き込み可能になると、編集が黙って捨てられるのを
-/// 防ぐ保護が外れる。
+/// Windows' `remove_dir_all` can fail on a read-only file, so the attribute is removed first and
+/// then it is deleted. **If it could not be deleted, the remaining files are made read-only
+/// again** — if a file that the diff tool still has open became writable, the protection that
+/// keeps edits from being silently discarded would be lost.
 pub fn remove_session(session: &Path) -> io::Result<()> {
     set_read_only_recursive(session, false);
     let result = std::fs::remove_dir_all(session);
@@ -248,9 +260,11 @@ fn set_read_only_recursive(dir: &Path, read_only: bool) {
     }
 }
 
-/// `root` の下で、更新日時が `now - max_age` より古いセッションを消す。消した数を返す。
+/// Under `root`, deletes the sessions whose modification time is older than `now - max_age`.
+/// Returns the number deleted.
 ///
-/// 起動時に 1 回呼ぶ。消せなかったもの（差分ツールがまだ開いている等）は次の起動で再び試す。
+/// Called once at startup. Those that could not be deleted (the diff tool still has them open,
+/// etc.) are tried again at the next startup.
 pub fn sweep_stale(root: &Path, now: SystemTime, max_age: Duration) -> usize {
     let Ok(entries) = std::fs::read_dir(root) else {
         return 0;
@@ -273,7 +287,9 @@ pub fn sweep_stale(root: &Path, now: SystemTime, max_age: Duration) -> usize {
         }
         match remove_session(&path) {
             Ok(()) => removed += 1,
-            Err(e) => log::info!("一時ファイルを消せない（次回再試行）: {path:?}: {e}"),
+            Err(e) => log::info!(
+                "could not delete the temporary file (will retry next time): {path:?}: {e}"
+            ),
         }
     }
     removed
@@ -283,8 +299,9 @@ pub fn sweep_stale(root: &Path, now: SystemTime, max_age: Duration) -> usize {
 mod tests {
     use super::*;
 
-    /// 編集用の根は差分用と別の場所（#1458）。差分用の 24 時間の掃き出しが編集中のコピーを
-    /// 消さないための分離なので、末尾の名前と期限の差を固定する。
+    /// The root for editing is a separate location from the one for diffs (#1458). The separation
+    /// exists so that the 24-hour sweep for diffs does not delete a copy being edited, so the
+    /// trailing name and the difference in deadline are pinned.
     #[test]
     fn edit_root_is_separate_from_the_diff_root() {
         assert!(edit_root().ends_with("nextfiler-edit"));
@@ -292,7 +309,8 @@ mod tests {
         assert!(EDIT_STALE_AFTER > STALE_AFTER);
     }
 
-    /// 開く用の根（#2880）は差分用・編集用と互いに別の場所。掃き出しの期限が混ざらないための分離。
+    /// The root for opening (#2880) is a location separate from both the diff one and the editing
+    /// one. The separation exists so that the sweep deadlines are not mixed.
     #[test]
     fn open_root_is_separate_from_the_diff_and_edit_roots() {
         assert!(open_root().ends_with("nextfiler-open"));
@@ -309,7 +327,7 @@ mod tests {
         );
     }
 
-    /// 表示名に区切りが混ざっても置き場所の外へ出ない。
+    /// Even if a separator is mixed into the display name, it does not get out of the location.
     #[test]
     fn sanitize_drops_path_components() {
         assert_eq!(sanitize_file_name(r"..\..\evil.txt"), "evil.txt");
@@ -347,14 +365,15 @@ mod tests {
         assert_eq!(utf16_len(&short), MAX_NAME_UNITS);
         assert!(short.ends_with(".txt"));
 
-        // BMP 外の文字は 1 文字で UTF-16 の 2 単位。単位で数えないと倍の長さになる。
+        // A character outside the BMP is 2 UTF-16 units for 1 character. Without counting by unit
+        // it would be double the length.
         let wide = format!("{}.txt", "😀".repeat(100));
         let short = sanitize_file_name(&wide);
         assert!(utf16_len(&short) <= MAX_NAME_UNITS, "{}", utf16_len(&short));
         assert!(short.ends_with(".txt"));
     }
 
-    /// 左右で同じ名前でも同じ場所にならない。
+    /// Even with the same name on left and right, they do not end up in the same place.
     #[test]
     fn left_right_same_name_do_not_collide() {
         let session = Path::new(r"C:\t\s");
@@ -370,7 +389,7 @@ mod tests {
         assert_ne!(new_session_dir(root), new_session_dir(root));
     }
 
-    /// 読み取り専用にしたファイルもセッションごと消せる。
+    /// A file made read-only can also be deleted along with the session.
     #[test]
     fn remove_session_removes_read_only_files() {
         let temp = tempfile::tempdir().unwrap();
@@ -394,14 +413,14 @@ mod tests {
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(&file, b"x").unwrap();
         mark_read_only(&file).unwrap();
-        // 置き場所の直下にあるファイルはセッションではないので触らない。
+        // A file directly under the location is not a session, so it is not touched.
         std::fs::write(root.join("stray.txt"), b"y").unwrap();
 
-        // 作ったばかりなので「今」から見れば新しい。
+        // It was just made, so it is new as seen from "now".
         assert_eq!(sweep_stale(root, SystemTime::now(), STALE_AFTER), 0);
         assert!(session.exists());
 
-        // 25 時間後から見れば古い。
+        // Seen from 25 hours later, it is old.
         let later = SystemTime::now() + Duration::from_secs(25 * 60 * 60);
         assert_eq!(sweep_stale(root, later, STALE_AFTER), 1);
         assert!(!session.exists());

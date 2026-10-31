@@ -1,13 +1,16 @@
-//! 既存ファイルを、同じフォルダーに書いた一時ファイルの中身へ原子的に置き換える。
+//! Atomically replaces an existing file with the contents of a temporary file written in the same
+//! folder.
 //!
-//! 書庫への書き込み（#1477）と画像の回転（#2016）が使う。どちらも「新しい中身を最後まで
-//! 書き上げてから、`ReplaceFileW` で 1 回だけ差し替える」形で、途中で失敗しても元のファイルは
-//! 1 バイトも変わらない。`ReplaceFileW` は置き換え先の属性・ACL・作成日時・代替データストリームを
-//! 新しい中身へ引き継ぐ（`open_overwrite_existing` での上書きと違い、書き込み途中の失敗で元が
-//! 壊れることもない）。
+//! Used by writing to an archive (#1477) and by image rotation (#2016). Both take the form "write
+//! the new contents to the end, then swap them in with `ReplaceFileW` just once", so even if it
+//! fails midway the original file does not change by a single byte. `ReplaceFileW` carries the
+//! attributes, ACL, creation time and alternate data streams of the replaced file over to the new
+//! contents (and, unlike overwriting with `open_overwrite_existing`, a failure in the middle of
+//! writing cannot corrupt the original).
 //!
-//! 失敗時の後始末（バックアップ名からの戻し）はここだけが持つ。利用者へ見せる「置き換えに
-//! 失敗した」の文言は呼び出し側の領分なので、[`replace_file_with`] へエラーの作り方を渡す。
+//! Only this module holds the cleanup on failure (restoring from the backup name). The wording
+//! "the replacement failed" shown to the user is the caller's domain, so how to build the error is
+//! passed to [`replace_file_with`].
 
 use crate::domain::error::AppError;
 use crate::infrastructure::local_filesystem::write_denied::admin_required_or;
@@ -16,17 +19,17 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-/// `ReplaceFileW` / `MoveFileExW` の呼び出し口。失敗は Win32 エラーコード（取れなければ 0）。
-/// 失敗時の後始末を試験するために差し替えられるようにしてある。
+/// The gateway for calling `ReplaceFileW` / `MoveFileExW`. A failure is a Win32 error code (0 if
+/// it cannot be obtained). It can be swapped out so that the cleanup on failure can be tested.
 pub(crate) trait ReplaceOps {
     fn replace(&self, target: &Path, replacement: &Path, backup: &Path) -> Result<(), u32>;
     fn move_file(&self, from: &Path, to: &Path, replace_existing: bool) -> Result<(), u32>;
 }
 
-/// 本番の実装（Win32 を呼ぶ）。
+/// The production implementation (calls Win32).
 pub(crate) struct Win32ReplaceOps;
 
-/// `HRESULT_FROM_WIN32` (0x8007xxxx) から Win32 エラーを取り出す。
+/// Extracts the Win32 error from an `HRESULT_FROM_WIN32` (0x8007xxxx).
 fn win32_code(e: &windows::core::Error) -> u32 {
     let hr = e.code().0 as u32;
     if hr >> 16 == 0x8007 { hr & 0xFFFF } else { 0 }
@@ -40,7 +43,8 @@ impl ReplaceOps for Win32ReplaceOps {
         let target = win32_path::file_api_wide(target);
         let source = win32_path::file_api_wide(replacement);
         let backup = win32_path::file_api_wide(backup);
-        // SAFETY: いずれも NUL 終端の UTF-16 で、呼び出しの間 `target` / `source` / `backup` が生きている。
+        // SAFETY: All are NUL-terminated UTF-16, and `target` / `source` / `backup` stay alive
+        // during the call.
         unsafe {
             ReplaceFileW(
                 PCWSTR(target.as_ptr()),
@@ -67,7 +71,7 @@ impl ReplaceOps for Win32ReplaceOps {
         } else {
             MOVE_FILE_FLAGS(0)
         };
-        // SAFETY: どちらも NUL 終端の UTF-16 で、呼び出しの間 `from` / `to` が生きている。
+        // SAFETY: Both are NUL-terminated UTF-16, and `from` / `to` stay alive during the call.
         unsafe { MoveFileExW(PCWSTR(from.as_ptr()), PCWSTR(to.as_ptr()), flags) }
             .map_err(|e| win32_code(&e))
     }
@@ -76,7 +80,8 @@ impl ReplaceOps for Win32ReplaceOps {
 pub(crate) const ERROR_UNABLE_TO_MOVE_REPLACEMENT: u32 = 1176;
 pub(crate) const ERROR_UNABLE_TO_MOVE_REPLACEMENT_2: u32 = 1177;
 
-/// 同じフォルダーの、まだ存在しないバックアップ名（名前を決めるだけで作らない）。
+/// A backup name in the same folder that does not exist yet (only decides the name, does not create
+/// it).
 fn backup_path(target: &Path) -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -90,18 +95,20 @@ fn remove_backup(backup: &Path) {
     if let Err(e) = std::fs::remove_file(backup)
         && e.kind() != io::ErrorKind::NotFound
     {
-        log::warn!("置き換えのバックアップを消せませんでした: {backup:?}: {e}");
+        log::warn!("Could not delete the backup of the replacement: {backup:?}: {e}");
     }
 }
 
-/// `target` を `replacement` の中身に置き換える。
+/// Replaces `target` with the contents of `replacement`.
 ///
-/// バックアップ名を渡して `ReplaceFileW` を呼ぶ。渡さないと 1176 で元のファイルが既に消えており、
-/// 直後の一時ファイルの Drop で新旧どちらも失う。成功したら `replacement` は消えている。
+/// Calls `ReplaceFileW` with a backup name. Without one, on 1176 the original file is already gone,
+/// and the Drop of the temporary file right after loses both old and new. On success `replacement`
+/// is gone.
 ///
-/// `failed` は「置き換えられなかった（元は無傷）」を利用者へ伝えるエラー。使用中（32）や
-/// 1175/1176、戻しまで失敗した 1177 で返す。アクセス拒否（5）はローカルなら
-/// `WriteAccessDenied`（`target` を名指す）へ写し、ネットワークの場所は `failed` のまま。
+/// `failed` is the error that tells the user "it could not be replaced (the original is
+/// untouched)". It is returned for in-use (32), 1175/1176, and 1177 where even the restore
+/// failed. Access denied (5) is mapped to `WriteAccessDenied` (naming `target`) for a local
+/// location, and stays `failed` for a network location.
 pub(crate) fn replace_file_with(
     target: &Path,
     replacement: tempfile::TempPath,
@@ -115,7 +122,8 @@ pub(crate) fn replace_file_with(
             remove_backup(&backup);
             Ok(())
         }
-        // 元のファイルはバックアップ名、新しい中身は一時名のまま残っている。
+        // The original file remains under the backup name, and the new contents under the temporary
+        // name.
         Err(ERROR_UNABLE_TO_MOVE_REPLACEMENT_2) => {
             if ops.move_file(&replacement, target, true).is_ok() {
                 let _ = replacement.keep();
@@ -124,21 +132,24 @@ pub(crate) fn replace_file_with(
             }
             if ops.move_file(&backup, target, false).is_err() {
                 log::error!(
-                    "ファイルを置き換えられず、元に戻せませんでした。元の中身はバックアップとして残っています: {backup:?}"
+                    "Could not replace the file and could not restore it. The original contents remain as a backup: {backup:?}"
                 );
             }
             Err(failed())
         }
-        // バックアップ指定時は両ファイルとも元の名前のまま（元は無傷）。
+        // When a backup is specified, both files keep their original names (the original is
+        // untouched).
         Err(ERROR_UNABLE_TO_MOVE_REPLACEMENT) => Err(failed()),
         Err(code) => {
-            // 両ファイルとも変わっていない。バックアップ名ができていたら（元が在るときだけ）消す。
+            // Neither file has changed. If a backup name was made (only when the original exists),
+            // delete it.
             if target.exists() {
                 remove_backup(&backup);
             }
             match code {
-                // ERROR_ACCESS_DENIED。読み取り専用属性のファイルで返る（使用中は 32。#2710 で実測）。
-                // ローカルなら書き込みの拒否として写し、ネットワークの場所は従来の文言のまま。
+                // ERROR_ACCESS_DENIED. Returned for a file with the read-only attribute (in use is
+                // 32; measured in #2710). For a local location it is mapped to a write denial, and
+                // a network location keeps the previous wording.
                 5 => match admin_required_or(AppError::Io(io::Error::from_raw_os_error(5)), target)
                 {
                     denied @ AppError::WriteAccessDenied(_) => Err(denied),

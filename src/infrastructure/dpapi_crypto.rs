@@ -1,12 +1,12 @@
-//! Windows DPAPI（`CryptProtectData` / `CryptUnprotectData`）による暗号化プリミティブ。
+//! Encryption primitive built on Windows DPAPI (`CryptProtectData` / `CryptUnprotectData`).
 //!
-//! 現在の Windows ユーザーに紐づく鍵で任意バイト列を暗号化・復号する。OAuth トークン
-//! （[`super::auth::dpapi_token_storage`]）・BYO シークレット（[`super::auth::dpapi_secret_store`]）・
-//! 汎用資格情報（[`super::credential`]）が共有する下位プリミティブ。
+//! Encrypts and decrypts arbitrary bytes with a key tied to the current Windows user. A low-level
+//! primitive shared by OAuth tokens ([`super::auth::dpapi_token_storage`]), BYO secrets
+//! ([`super::auth::dpapi_secret_store`]) and general-purpose credentials ([`super::credential`]).
 
 use crate::domain::error::AppError;
 
-/// DPAPI で暗号化する（`CRYPTPROTECT_UI_FORBIDDEN`）。
+/// Encrypts with DPAPI (`CRYPTPROTECT_UI_FORBIDDEN`).
 pub(crate) fn encrypt(data: &[u8]) -> Result<Vec<u8>, AppError> {
     use windows::Win32::Security::Cryptography::{
         CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData,
@@ -37,7 +37,7 @@ pub(crate) fn encrypt(data: &[u8]) -> Result<Vec<u8>, AppError> {
     }
 }
 
-/// DPAPI で復号する（`CRYPTPROTECT_UI_FORBIDDEN`）。
+/// Decrypts with DPAPI (`CRYPTPROTECT_UI_FORBIDDEN`).
 pub(crate) fn decrypt(data: &[u8]) -> Result<Vec<u8>, AppError> {
     use windows::Win32::Security::Cryptography::{
         CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptUnprotectData,

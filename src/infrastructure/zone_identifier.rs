@@ -1,26 +1,28 @@
-//! `Zone.Identifier`（Mark of the Web）ストリームの読み取り・書き込み・削除（#1373）。
+//! Reading, writing and deleting the `Zone.Identifier` (Mark of the Web) stream (#1373).
 //!
-//! 書き込みは、リモートから取得した「開く用の一時コピー」にマークを付けるために使う（#2896）。
+//! Writing is used to put the mark on a "temporary copy for opening" fetched from a remote (#2896).
 //!
-//! ゾーンの意味づけ（`ZoneId=<n>` の解釈）は [`crate::domain::zone_identifier`] 側。ここは
-//! OS のファイル API を直に叩く層で、ドメインは `windows` クレートに触れない規約
-//! （`docs/dev/development/guide.md`）のためインフラに置く。
+//! The meaning given to a zone (the interpretation of `ZoneId=<n>`) is on the
+//! [`crate::domain::zone_identifier`] side. This is the layer that hits the OS file API directly,
+//! and it lives in infrastructure because of the rule that the domain does not touch the `windows`
+//! crate (`docs/dev/development/guide.md`).
 //!
-//! # 実測（2026-09-20, Windows 11 26200, NTFS）
+//! # Measurements (2026-09-20, Windows 11 26200, NTFS)
 //!
-//! - `\\?\<path>:Zone.Identifier` を `GetFileAttributesW` / `CreateFileW`（読み）/
-//!   `DeleteFileW` にそのまま渡せる。存在しないストリームは `ERROR_FILE_NOT_FOUND`。
-//! - **読み取り専用ファイル**のストリームを `DeleteFileW` すると `ERROR_ACCESS_DENIED`。
-//!   `FILE_ATTRIBUTE_READONLY` を外すと消せる。
-//! - ストリーム削除後もファイル本文と `LastWriteTime` は変わらない。
-//! - ディレクトリにも `Zone.Identifier` は付けられ、同じ `DeleteFileW` で消せる。
-//! - 非 NTFS（FAT 等）では `path:stream` の形自体が `ERROR_INVALID_NAME` になる（本機に FAT
-//!   ボリュームが無いため未実測。「無い」扱いにする）。
-//! - **Cloud Files のプレースホルダーはハイドレートしない**（OneDrive の未ハイドレート項目
-//!   `attrs=0x501620` に対して ADS の `CreateFileW`（読み）と `DeleteFileW` を行っても
-//!   `RECALL_ON_DATA_ACCESS` は立ったまま、本文はダウンロードされない）。「ゾーン」列は可視範囲
-//!   の全項目でストリームを開くので、ここが要点——OneDrive フォルダーで列を出しても可視分が
-//!   落ちてくることは無い。
+//! - `\\?\<path>:Zone.Identifier` can be passed as it is to `GetFileAttributesW` / `CreateFileW`
+//!   (read) / `DeleteFileW`. A stream that does not exist gives `ERROR_FILE_NOT_FOUND`.
+//! - `DeleteFileW` on the stream of a **read-only file** gives `ERROR_ACCESS_DENIED`. It can be
+//!   deleted once `FILE_ATTRIBUTE_READONLY` is removed.
+//! - After the stream is deleted, the file body and `LastWriteTime` do not change.
+//! - A directory can also get a `Zone.Identifier`, and it can be deleted with the same
+//!   `DeleteFileW`.
+//! - On non-NTFS (FAT, etc.) the `path:stream` form itself gives `ERROR_INVALID_NAME` (not measured
+//!   because this machine has no FAT volume; it is treated as "absent").
+//! - **A Cloud Files placeholder is not hydrated** (even when `CreateFileW` (read) and
+//!   `DeleteFileW` on the ADS are done for an unhydrated OneDrive item with `attrs=0x501620`,
+//!   `RECALL_ON_DATA_ACCESS` stays set and the body is not downloaded). The "Zone" column opens the
+//!   stream for every item in the visible range, so this is the key point — showing the column in a
+//!   OneDrive folder does not cause the visible items to be downloaded.
 
 use crate::application::roles_updater::{RoleItem, RoleKind, RoleResolver, RoleValue};
 use crate::domain::error::AppError;
@@ -43,39 +45,44 @@ use windows::core::{Owned, PCWSTR};
 
 const STREAM_NAME: &str = "Zone.Identifier";
 
-/// `path` の `Zone.Identifier` ストリームを指す、NUL 終端の UTF-16 を組み立てる。
+/// Builds the NUL-terminated UTF-16 that points at the `Zone.Identifier` stream of `path`.
 ///
-/// **ストリームのパス組み立てはこの 1 か所だけ**（読み・削除・属性照会すべてがここを通る）。
-/// 呼び出し側で既に `local_filesystem::crud::resolved_target` 相当を通した絶対パスを渡す前提で、
-/// この関数自身は正規化しない（`.` / `..` を含む相対パスをそのまま渡すと verbatim 変換の結果が
-/// 呼び出しごとに変わりうる）。
+/// **This is the only place that builds the stream path** (reading, deleting and attribute queries
+/// all go through here). It assumes the caller passes an absolute path that has already gone
+/// through the equivalent of `local_filesystem::crud::resolved_target`, and this function itself
+/// does not normalize (passing a relative path containing `.` / `..` as it is could make the result
+/// of the verbatim conversion differ from call to call).
 fn stream_wide(path: &Path) -> Vec<u16> {
     let mut wide = win32_path::existing_item_wide(path);
-    wide.pop(); // 末尾 NUL を外す。
+    wide.pop(); // Remove the trailing NUL.
     wide.extend(format!(":{STREAM_NAME}").encode_utf16());
     wide.push(0);
     wide
 }
 
-/// `path` に `Zone.Identifier` があれば読んでゾーンを返す。
+/// If `path` has a `Zone.Identifier`, reads it and returns the zone.
 ///
-/// 開けなければ（無い・非 NTFS・アクセス拒否のいずれでも）`None` に倒す——列は「確かにある」
-/// ものだけを出す。ハンドルが開けた後の失敗（`ReadFile`）も同様に `None`。
+/// If it cannot be opened (whether absent, non-NTFS or access denied) it falls to `None` — the
+/// column shows only what is "certainly there". A failure after the handle was opened
+/// (`ReadFile`) is likewise `None`.
 ///
-/// `path` は一覧（`RoleItem.path`）由来の絶対パスをそのまま受ける。[`remove`] と違って
-/// `crud::resolved_target` を通さないのは、列挙結果のパスは既に FS 境界形の絶対パスで、
-/// 利用者が打った相対パスや `.` / `..` を含む形がここへ来ないため。
+/// `path` takes an absolute path that comes from the listing (`RoleItem.path`) as it is. Unlike
+/// [`remove`], it does not go through `crud::resolved_target`, because the paths of enumeration
+/// results are already absolute paths in the file system boundary form, and a relative path typed
+/// by the user or a form containing `.` / `..` does not arrive here.
 pub fn read(path: &Path) -> Option<ZoneId> {
     read_stream(path).ok()
 }
 
-/// 取得コピーへ引き継ぐ出所のゾーンとして `path` のマークを読む（#2896、PR#2905 レビュー P2）。
+/// Reads the mark of `path` as the source zone to carry over to a fetched copy (#2896, PR#2905
+/// review P2).
 ///
-/// [`read`] と違い、**`None` は「マークが無いと確かめられた」ときだけ**——ストリームが無く
-/// （`FILE_NOT_FOUND`、非 NTFS の `INVALID_NAME`）、かつ `path` 自身は在る。それ以外の失敗
-/// （`path` が消えた・アクセス拒否・共有違反・`ReadFile` の失敗）と解釈できない値は
-/// [`ZoneId::Internet`] に倒す。読めなかったことを「マーク無し」と読むと、マーク付きの書庫を
-/// 動かした後に中のプログラムが警告なしで起動する。
+/// Unlike [`read`], **`None` only when "it was confirmed that there is no mark"** — the stream is
+/// absent (`FILE_NOT_FOUND`, or `INVALID_NAME` on non-NTFS) and `path` itself exists. Any other
+/// failure (`path` vanished, access denied, a sharing violation, a failed `ReadFile`) and a value
+/// that cannot be interpreted fall to [`ZoneId::Internet`]. If failing to read were read as "no
+/// mark", then after an archive carrying a mark is moved, a program inside it would launch without
+/// a warning.
 pub fn read_as_origin(path: &Path) -> Option<ZoneId> {
     match read_stream(path) {
         Ok(ZoneId::Unknown) => Some(ZoneId::Internet),
@@ -85,22 +92,23 @@ pub fn read_as_origin(path: &Path) -> Option<ZoneId> {
     }
 }
 
-/// マークのストリームが無いことを表す Win32 エラー（ストリームを開いたときのもの）。
+/// The Win32 errors that mean the mark stream is absent (those from opening the stream).
 fn is_stream_missing(code: u32) -> bool {
     code == ERROR_FILE_NOT_FOUND.0 || code == ERROR_INVALID_NAME.0
 }
 
-/// `path` 自身が在るか（ストリームの不在と、本体の不在を分けるため）。
+/// Whether `path` itself exists (to tell the absence of the stream from the absence of the item).
 fn item_exists(path: &Path) -> bool {
     let wide = win32_path::existing_item_wide(path);
-    // SAFETY: `wide` は NUL 終端 UTF-16 として呼び出し中は生存する。
+    // SAFETY: `wide` is NUL-terminated UTF-16 and stays alive during the call.
     unsafe { GetFileAttributesW(PCWSTR(wide.as_ptr())) != INVALID_FILE_ATTRIBUTES }
 }
 
-/// ストリームを開いて読む。失敗は Win32 のコード（取れなければ `None`）で返す。
+/// Opens and reads the stream. A failure is returned as a Win32 code (`None` if it cannot be
+/// obtained).
 fn read_stream(path: &Path) -> Result<ZoneId, Option<u32>> {
     let wide = stream_wide(path);
-    // SAFETY: `wide` は NUL 終端 UTF-16 として呼び出し中は生存する。
+    // SAFETY: `wide` is NUL-terminated UTF-16 and stays alive during the call.
     let handle = unsafe {
         CreateFileW(
             PCWSTR(wide.as_ptr()),
@@ -113,26 +121,27 @@ fn read_stream(path: &Path) -> Result<ZoneId, Option<u32>> {
         )
     }
     .map_err(|e| win32_error_codes::win32_code(&e))?;
-    // SAFETY: 直前の `CreateFileW` が返した自分だけが持つハンドル。包みに預けて、関数を抜ける
-    // どの経路でも必ず閉じる（#2182）。
+    // SAFETY: A handle returned by the `CreateFileW` just above and held by us alone. It is
+    // entrusted to a wrapper so that it is always closed on every path out of the function (#2182).
     let handle = unsafe { Owned::new(handle) };
 
     let mut buf = [0u8; 4096];
     let mut read_len: u32 = 0;
-    // SAFETY: `handle` は直前に開いた有効なハンドル、`buf` は有効なバッファ。
+    // SAFETY: `handle` is a valid handle opened just before, and `buf` is a valid buffer.
     unsafe { ReadFile(*handle, Some(&mut buf), Some(&mut read_len), None) }
         .map_err(|e| win32_error_codes::win32_code(&e))?;
     let text = String::from_utf8_lossy(&buf[..read_len as usize]);
     Ok(ZoneId::parse(&text))
 }
 
-/// `path` の `Zone.Identifier` ストリームを `zone` で書く（#2896）。既にあれば置き換える。
+/// Writes the `Zone.Identifier` stream of `path` with `zone` (#2896). Replaces it if it already
+/// exists.
 ///
-/// 本文は `[ZoneTransfer]` と `ZoneId=<n>` だけ（`HostUrl` は書かない）。`path` は呼び出し側で
-/// 解決済みの絶対パスを渡す（[`read`] と同じ前提）。
+/// The body is only `[ZoneTransfer]` and `ZoneId=<n>` (`HostUrl` is not written). `path` is an
+/// absolute path already resolved by the caller (the same premise as [`read`]).
 pub fn write(path: &Path, zone: ZoneId) -> Result<(), AppError> {
     let wide = stream_wide(path);
-    // SAFETY: `wide` は NUL 終端 UTF-16 として呼び出し中は生存する。
+    // SAFETY: `wide` is NUL-terminated UTF-16 and stays alive during the call.
     let handle = unsafe {
         CreateFileW(
             PCWSTR(wide.as_ptr()),
@@ -145,15 +154,17 @@ pub fn write(path: &Path, zone: ZoneId) -> Result<(), AppError> {
         )
     }
     .map_err(|e| AppError::Io(e.into()))?;
-    // SAFETY: 直前の `CreateFileW` が返した自分だけが持つハンドル。包みに預けて閉じ忘れを防ぐ。
+    // SAFETY: A handle returned by the `CreateFileW` just above and held by us alone. It is
+    // entrusted to a wrapper to prevent forgetting to close it.
     let handle = unsafe { Owned::new(handle) };
 
     let body = format!("[ZoneTransfer]\r\nZoneId={}\r\n", zone.id());
     let mut written: u32 = 0;
-    // SAFETY: `handle` は直前に開いた有効なハンドル、`body` は呼び出し中は生存するバッファ。
+    // SAFETY: `handle` is a valid handle opened just before, and `body` is a buffer that stays
+    // alive during the call.
     unsafe { WriteFile(*handle, Some(body.as_bytes()), Some(&mut written), None) }
         .map_err(|e| AppError::Io(e.into()))?;
-    // 途中で切れた本文（`ZoneId=` の数字が欠けたもの）を成功として残さない。
+    // Do not leave a body cut off midway (one missing the digit of `ZoneId=`) as a success.
     if written as usize != body.len() {
         return Err(AppError::Io(std::io::Error::from(
             std::io::ErrorKind::WriteZero,
@@ -162,18 +173,20 @@ pub fn write(path: &Path, zone: ZoneId) -> Result<(), AppError> {
     Ok(())
 }
 
-/// 「消すものが無い」を表す Win32 エラー。ストリームが無い（`FILE_NOT_FOUND`）、非 NTFS で
-/// `path:stream` の形自体が受け付けられない（`INVALID_NAME`）、再帰走査の途中で親フォルダーごと
-/// 消えた（`PATH_NOT_FOUND`）のどれも、ジョブにとっては「解除するものが無かった」で同じ。
+/// The Win32 errors that mean "there is nothing to delete". The stream is absent
+/// (`FILE_NOT_FOUND`), the `path:stream` form itself is not accepted on non-NTFS (`INVALID_NAME`),
+/// and the parent folder itself vanished in the middle of a recursive scan (`PATH_NOT_FOUND`) are
+/// all the same for a job: "there was nothing to unblock".
 fn is_absent(code: u32) -> bool {
     code == ERROR_FILE_NOT_FOUND.0 || code == ERROR_INVALID_NAME.0 || code == ERROR_PATH_NOT_FOUND.0
 }
 
-/// `path` の `Zone.Identifier` ストリームを削除する。消したら `Ok(true)`、元から無ければ
-/// `Ok(false)`（[`is_absent`]）。読み取り専用ファイルは属性を一時的に外して再試行する（実測）。
+/// Deletes the `Zone.Identifier` stream of `path`. `Ok(true)` if it was deleted, `Ok(false)` if it
+/// was not there to begin with ([`is_absent`]). For a read-only file, the attribute is temporarily
+/// removed and the deletion is retried (measured).
 pub fn remove(path: &Path) -> Result<bool, AppError> {
-    // 直接の書き込みなので昇格できない。アクセス拒否は専用の文言へ（#2343）。読み取り専用を
-    // 外しても消せなかった拒否もここで写る。
+    // This is a direct write, so it cannot be elevated. Access denied gets a dedicated wording
+    // (#2343). A denial that persisted even after removing read-only is mapped here too.
     remove_stream(path).map_err(|e| {
         crate::infrastructure::local_filesystem::write_denied::admin_required_or(e, path)
     })
@@ -181,7 +194,7 @@ pub fn remove(path: &Path) -> Result<bool, AppError> {
 
 fn remove_stream(path: &Path) -> Result<bool, AppError> {
     let stream = stream_wide(path);
-    // SAFETY: `stream` は NUL 終端 UTF-16 として呼び出し中は生存する。
+    // SAFETY: `stream` is NUL-terminated UTF-16 and stays alive during the call.
     match unsafe { DeleteFileW(PCWSTR(stream.as_ptr())) } {
         Ok(()) => Ok(true),
         Err(e) => match win32_error_codes::win32_code(&e) {
@@ -194,15 +207,16 @@ fn remove_stream(path: &Path) -> Result<bool, AppError> {
     }
 }
 
-/// [`remove`] が `ERROR_ACCESS_DENIED` を受けたときの再試行。
+/// The retry when [`remove`] received `ERROR_ACCESS_DENIED`.
 ///
-/// 属性を照会し、`FILE_ATTRIBUTE_READONLY` が立っていなければ（＝別の理由での拒否）元の
-/// エラーをそのまま返す。立っていれば外して再試行し、**削除の成否に関わらず**元の属性へ戻す。
-/// 属性の復元自体が失敗したら、削除の結果よりそれを優先して知らせる（呼び出し元に「属性が
-/// 変わったままかもしれない」ことを伝えるため）。
+/// Queries the attributes, and if `FILE_ATTRIBUTE_READONLY` is not set (i.e. the denial is for
+/// another reason) returns the original error as it is. If it is set, removes it and retries, and
+/// restores the original attributes **regardless of whether the deletion succeeded**.
+/// If restoring the attributes itself fails, that is reported in preference to the result of the
+/// deletion (to tell the caller that "the attributes may have been left changed").
 fn remove_after_clearing_readonly(path: &Path, stream: &[u16]) -> Result<bool, AppError> {
     let attr_wide = win32_path::existing_item_wide(path);
-    // SAFETY: `attr_wide` は NUL 終端 UTF-16 として呼び出し中は生存する。
+    // SAFETY: `attr_wide` is NUL-terminated UTF-16 and stays alive during the call.
     let original = unsafe { GetFileAttributesW(PCWSTR(attr_wide.as_ptr())) };
     if original == INVALID_FILE_ATTRIBUTES || original & FILE_ATTRIBUTE_READONLY.0 == 0 {
         return Err(AppError::Io(std::io::Error::from_raw_os_error(
@@ -211,12 +225,13 @@ fn remove_after_clearing_readonly(path: &Path, stream: &[u16]) -> Result<bool, A
     }
 
     let cleared = FILE_FLAGS_AND_ATTRIBUTES(original & !FILE_ATTRIBUTE_READONLY.0);
-    // SAFETY: 上と同じ `attr_wide` を使う。
+    // SAFETY: Uses the same `attr_wide` as above.
     if let Err(e) = unsafe { SetFileAttributesW(PCWSTR(attr_wide.as_ptr()), cleared) } {
         return Err(AppError::Io(e.into()));
     }
 
-    // SAFETY: `stream` は呼び出し元 (`remove`) が組んだ NUL 終端 UTF-16 で、呼び出し中は生存する。
+    // SAFETY: `stream` is NUL-terminated UTF-16 built by the caller (`remove`), and stays alive
+    // during the call.
     let delete_outcome = match unsafe { DeleteFileW(PCWSTR(stream.as_ptr())) } {
         Ok(()) => Ok(true),
         Err(e) => match win32_error_codes::win32_code(&e) {
@@ -226,7 +241,7 @@ fn remove_after_clearing_readonly(path: &Path, stream: &[u16]) -> Result<bool, A
     };
 
     let original_flags = FILE_FLAGS_AND_ATTRIBUTES(original);
-    // SAFETY: 同じ `attr_wide`。
+    // SAFETY: The same `attr_wide`.
     if let Err(e) = unsafe { SetFileAttributesW(PCWSTR(attr_wide.as_ptr()), original_flags) } {
         return Err(AppError::Io(e.into()));
     }
@@ -234,7 +249,7 @@ fn remove_after_clearing_readonly(path: &Path, stream: &[u16]) -> Result<bool, A
     delete_outcome
 }
 
-/// `RoleKind::ZoneId` の解決バックエンド（#1373）。
+/// The resolution backend for `RoleKind::ZoneId` (#1373).
 pub struct ZoneIdResolver;
 
 impl RoleResolver for ZoneIdResolver {
@@ -246,9 +261,9 @@ impl RoleResolver for ZoneIdResolver {
     }
 }
 
-/// 1 アイテム分の Zone.Identifier ゾーン。`sync_status.rs` の `sync_status_for` と同じ理由で、
-/// 仮想パス（実体がローカルに無いか触ると副作用がある）と `..`（[`FileType::ParentDir`]）は
-/// 対象外。
+/// The Zone.Identifier zone for one item. For the same reason as `sync_status_for` in
+/// `sync_status.rs`, virtual paths (whose real entity is not local or has side effects when
+/// touched) and `..` ([`FileType::ParentDir`]) are out of scope.
 pub fn zone_id_for(item: &RoleItem) -> Option<ZoneId> {
     if item.is_virtual || item.file_type == FileType::ParentDir {
         return None;
@@ -300,9 +315,10 @@ mod tests {
         assert_eq!(read(&path), Some(ZoneId::Internet));
     }
 
-    /// `read_as_origin` が `None`（マーク無し）を返すのは、本体が在りストリームが無いときだけ
-    /// （PR#2905 レビュー P2）。本体の消失・共有違反・解釈できない値は Internet に倒す——
-    /// 読めない失敗を `read` と同じく `None` に畳むと落ちる。
+    /// `read_as_origin` returns `None` (no mark) only when the item exists and the stream does not
+    /// (PR#2905 review P2). The item vanishing, a sharing violation and a value that cannot be
+    /// interpreted fall to Internet — this fails if an unreadable failure is collapsed to `None` as
+    /// `read` does.
     #[test]
     fn read_as_origin_treats_anything_but_a_confirmed_absence_as_internet() {
         use std::os::windows::fs::OpenOptionsExt;
@@ -322,7 +338,7 @@ mod tests {
         write_zone_identifier(&marked, "[ZoneTransfer]\r\nZoneId=2\r\n");
         assert_eq!(read_as_origin(&marked), Some(ZoneId::Trusted));
         {
-            // 共有なしで掴まれたストリーム（読めない）。
+            // A stream held with no sharing (cannot be read).
             let _held = std::fs::OpenOptions::new()
                 .read(true)
                 .share_mode(0)
@@ -399,10 +415,10 @@ mod tests {
         assert_eq!(read(&path), None);
         assert!(
             std::fs::metadata(&path).unwrap().permissions().readonly(),
-            "削除後も READONLY が立っていること"
+            "READONLY must still be set after the deletion"
         );
 
-        // 後片付け: TempDir の Drop が読み取り専用ファイルを消せるようにしておく。
+        // Cleanup: let the Drop of TempDir be able to delete the read-only file.
         #[allow(clippy::permissions_set_readonly_false)]
         {
             let mut perms = std::fs::metadata(&path).unwrap().permissions();

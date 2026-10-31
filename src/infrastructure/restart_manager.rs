@@ -1,11 +1,12 @@
-//! 削除・上書き失敗時に「誰がファイルを掴んでいるか」を Restart Manager へ問い合わせる（#1348）。
+//! Asks the Restart Manager "who is holding the file" when a deletion or overwrite fails (#1348).
 //!
-//! Restart Manager はファイル**単位**でしか答えない。フォルダーを渡しても「このフォルダーを
-//! カレントディレクトリにしているプロセス」までは取れない（RM 自身がそれを持たないため）。
-//! ここで扱うのは常に個々のファイルパスで、呼び出し側（ジョブ層）がどのパスを照会するかを
-//! 選ぶ。問い合わせに失敗しても常に空の一覧を返す——利用者への文言はこの一覧が空なら
-//! 「使用中の可能性があります」のような従来どおりの一般的な文言へ戻るだけで、機能が壊れる
-//! わけではないため、ここでエラーを外へ伝播させる必要がない。
+//! The Restart Manager answers only per **file**. Even if a folder is passed, it cannot return "the
+//! processes that have this folder as their current directory" (because RM itself does not hold
+//! that). What is handled here is always an individual file path, and the caller (the job layer)
+//! chooses which path to query. Even when the query fails, an empty list is always returned — if
+//! this list is empty, the wording shown to the user simply goes back to the usual generic wording
+//! such as "might be in use", and the feature does not break, so there is no need to propagate the
+//! error outward here.
 
 use crate::domain::file_system::LockHolder;
 use crate::infrastructure::network_path::is_network_path;
@@ -20,23 +21,26 @@ use windows::Win32::System::RestartManager::{
 };
 use windows::core::PCWSTR;
 
-/// 1 回の `RmGetList` 呼び出しで、必要サイズが変わり続けた場合に諦めるまでの再試行回数。
+/// The number of retries before giving up when the required size keeps changing within one
+/// `RmGetList` call.
 ///
-/// 通常は「0 件で問い合わせて必要数を取得 → その数だけ確保して取得」の 2 回で終わる。
-/// 3 回目以降も `ERROR_MORE_DATA` が続くのは、他プロセスがその瞬間に RM セッションへ
-/// 登録し続けているような異常系でしかなく、ここで無限に粘る理由がない。
+/// Normally it ends in 2 calls: "query with 0 entries to get the required count -> allocate that
+/// many and fetch". `ERROR_MORE_DATA` continuing on the third call and later happens only in an
+/// abnormal case such as another process registering with the RM session at that very moment, and
+/// there is no reason to persist forever here.
 const MAX_RM_GET_LIST_ATTEMPTS: usize = 3;
 
-/// `path` を掴んでいるプロセスの一覧。問い合わせられない・失敗した場合は空。
+/// The list of processes holding `path`. Empty if it cannot be queried or the query failed.
 ///
-/// # なぜネットワークパスを照会しないか
+/// # Why network paths are not queried
 ///
-/// Restart Manager はローカルの実行中プロセスを列挙する仕組みで、ネットワーク共有側で
-/// 誰がファイルを開いているかまでは答えない（サーバー側の話であってこのマシンの RM の
-/// 管轄外）。それにも関わらず `RmRegisterResources` へ渡すと、共有への到達性次第では
-/// 応答待ちでブロックし得る——`Path::exists()` が SMB で数十秒止まるのと同じ地雷
-/// （`project_ui_thread_stall.md`）を Restart Manager 経由で踏み直すことになる。
-/// [`is_lookup_target`] で先に弾き、**存在確認 I/O は一切行わない**。
+/// The Restart Manager is a mechanism for enumerating local running processes, and it does not
+/// answer who has a file open on the network share side (that is the server's business and outside
+/// the jurisdiction of this machine's RM). Even so, if the path is passed to `RmRegisterResources`,
+/// it can block waiting for a response depending on the reachability of the share — we would step
+/// again on the same mine as `Path::exists()` stopping for tens of seconds on SMB
+/// (`project_ui_thread_stall.md`), this time via the Restart Manager. It is rejected first by
+/// [`is_lookup_target`], and **no existence-check I/O is done at all**.
 pub fn locking_processes(path: &Path) -> Vec<LockHolder> {
     if !is_lookup_target(path) {
         return Vec::new();
@@ -44,7 +48,7 @@ pub fn locking_processes(path: &Path) -> Vec<LockHolder> {
     match locking_processes_uncached(path) {
         Ok(holders) => holders,
         Err(reason) => {
-            log::debug!("Restart Manager への問い合わせに失敗（{path:?}）: {reason}");
+            log::debug!("The query to the Restart Manager failed ({path:?}): {reason}");
             Vec::new()
         }
     }
@@ -68,7 +72,7 @@ fn locking_processes_uncached(path: &Path) -> Result<Vec<LockHolder>, String> {
     Ok(holders)
 }
 
-/// `RM_PROCESS_INFO.strAppName` を NUL 終端までの `String` にする。
+/// Turns `RM_PROCESS_INFO.strAppName` into a `String` up to the NUL terminator.
 fn app_name_of(info: &RM_PROCESS_INFO) -> String {
     let nul_at = info
         .strAppName
@@ -78,11 +82,11 @@ fn app_name_of(info: &RM_PROCESS_INFO) -> String {
     String::from_utf16_lossy(&info.strAppName[..nul_at])
 }
 
-/// `RmStartSession` 〜 `RmEndSession` を必ず対で呼ぶための RAII ガード。
+/// An RAII guard to make sure `RmStartSession` and `RmEndSession` are always called as a pair.
 ///
-/// セッションを開いたまま早期リターンすると RM 側にセッションが残り続ける。呼び出しの
-/// 経路がどこで失敗して戻っても `Drop` が `RmEndSession` を呼ぶ形にして、後始末を
-/// 呼び出し側の分岐と無関係にしておく。
+/// If an early return happens with the session still open, the session stays on the RM side. So
+/// that `Drop` calls `RmEndSession` wherever the call route fails and returns, the cleanup is made
+/// independent of the caller's branches.
 struct RmSession {
     handle: u32,
 }
@@ -90,11 +94,12 @@ struct RmSession {
 impl RmSession {
     fn start() -> Result<Self, String> {
         let mut handle: u32 = 0;
-        // セッションキーの受け皿。`CCH_RM_SESSION_KEY` は終端 NUL を含まない文字数なので
-        // `+1` する（`RmStartSession` のドキュメント上の規約）。
+        // The receptacle for the session key. `CCH_RM_SESSION_KEY` is a character count that does
+        // not include the terminating NUL, so add `+1` (a convention in the `RmStartSession`
+        // documentation).
         let mut session_key = vec![0u16; (CCH_RM_SESSION_KEY + 1) as usize];
-        // SAFETY: `session_key` は `RmStartSession` が書き込む先で、要求どおりの長さを
-        //         確保している。
+        // SAFETY: `session_key` is the destination that `RmStartSession` writes to, and the
+        //         requested length has been allocated.
         let result = unsafe {
             RmStartSession(
                 &mut handle,
@@ -109,11 +114,13 @@ impl RmSession {
     }
 
     fn register(&self, path: &Path) -> Result<(), String> {
-        // 異常名（末尾ピリオド / スペース）は通常形式のまま渡すと RM 内部の名前解決で
-        // 隣の `dot` へ丸められ、保持者ゼロで返る（M3 の実測）。項目そのものを指す入口を通す。
+        // An abnormal name (trailing period / space) passed in the ordinary form is rounded to the
+        // neighboring `dot` in the RM's internal name resolution and returns with zero holders (the
+        // M3 measurement). Go through the entry that points at the item itself.
         let wide = win32_path::existing_item_wide(path);
         let filenames = [PCWSTR(wide.as_ptr())];
-        // SAFETY: `filenames` は 1 件、要素は NUL 終端の生存中バッファを指す。
+        // SAFETY: `filenames` has one entry, and the element points at a live NUL-terminated
+        // buffer.
         let result = unsafe { RmRegisterResources(self.handle, Some(&filenames), None, None) };
         if result.is_err() {
             return Err(format!("RmRegisterResources: {result:?}"));
@@ -122,11 +129,11 @@ impl RmSession {
     }
 
     fn get_list(&self) -> Result<Vec<RM_PROCESS_INFO>, String> {
-        // まず 0 件で呼び、必要件数（`needed`）を取得する。
+        // First call with 0 entries and get the required count (`needed`).
         let mut needed: u32 = 0;
         let mut fetched: u32 = 0;
         let mut reboot_reasons: u32 = 0;
-        // SAFETY: `rgaffectedapps` は渡さない（`None`）ので `pnprocinfo` は 0 のまま渡す。
+        // SAFETY: `rgaffectedapps` is not passed (`None`), so `pnprocinfo` is passed as 0.
         let mut result = unsafe {
             RmGetList(
                 self.handle,
@@ -142,7 +149,8 @@ impl RmSession {
         while result == ERROR_MORE_DATA && attempts < MAX_RM_GET_LIST_ATTEMPTS {
             buf = vec![RM_PROCESS_INFO::default(); needed as usize];
             fetched = needed;
-            // SAFETY: `buf` はちょうど `fetched`（= 直前に得た `needed`）件ぶん確保済み。
+            // SAFETY: `buf` has been allocated for exactly `fetched` (= the `needed` just obtained)
+            // entries.
             result = unsafe {
                 RmGetList(
                     self.handle,
@@ -165,35 +173,38 @@ impl RmSession {
 
 impl Drop for RmSession {
     fn drop(&mut self) {
-        // SAFETY: `self.handle` は `RmStartSession` が返したハンドルで、二重に閉じない
-        //         （このガードは 1 セッションにつき 1 個しか作らない）。
+        // SAFETY: `self.handle` is the handle returned by `RmStartSession` and is not closed twice
+        //         (this guard is created only once per session).
         unsafe {
             let _ = RmEndSession(self.handle);
         }
     }
 }
 
-/// `path` を Restart Manager へ照会してよいか。
+/// Whether `path` may be queried to the Restart Manager.
 ///
-/// UNC（`\\server\share\...` や拡張表記 `\\?\UNC\...`）とマップ済みネットワークドライブは
-/// 除外する。理由は [`locking_processes`] のドキュメントを参照。判定はネットワークパス
-/// 判定（[`is_network_path`]）にそのまま委譲する——UNC は文字列の形だけ、ドライブレターは
-/// `GetDriveTypeW`（マウント情報のみ、実測 0.02ms）で決まり、どちらも `path` の**存在は
-/// 確認しない**。
+/// UNC paths (`\\server\share\...` and the extended form `\\?\UNC\...`) and mapped network drives
+/// are excluded. For the reason, see the documentation of [`locking_processes`]. The decision is
+/// delegated as it is to the network path check ([`is_network_path`]) — UNC is decided by the shape
+/// of the string alone, and a drive letter by `GetDriveTypeW` (mount information only, measured at
+/// 0.02 ms), and neither **checks whether `path` exists**.
 pub fn is_lookup_target(path: &Path) -> bool {
     !is_network_path(path)
 }
 
-/// 削除・上書きが失敗した `(パス, Win32/HRESULT コード)` の一覧から、「使用中」を意味する
-/// コードのものだけ Restart Manager へ照会し、`(パス, ロック保持者一覧)` を返す。
+/// From the list of `(path, Win32/HRESULT code)` where a deletion or overwrite failed, queries the
+/// Restart Manager only for those whose code means "in use", and returns `(path, list of lock
+/// holders)`.
 ///
-/// 空の結果（照会したが誰も掴んでいなかった）は落とす——利用者に伝えられる情報が無い
-/// パスをそのまま一覧へ載せても、原因欄が空白のまま行だけ増えるため。
+/// An empty result (queried, but nobody was holding it) is dropped — putting a path with no
+/// information to tell the user into the list as it is would only add rows with a blank cause
+/// column.
 pub fn holders_for_failures(failures: &[(PathBuf, u32)]) -> Vec<(PathBuf, Vec<LockHolder>)> {
-    /// 一括削除・上書きは数千件に及び得るが、Restart Manager への照会はプロセス列挙を
-    /// 伴う相応に重い呼び出し。利用者へ見せられるのは一言に収まる数件（表示側は
-    /// さらに [`crate::domain::file_system::format_lock_holders`] で畳む）なので、
-    /// 先頭からこの件数だけ照会すれば十分。
+    /// A bulk deletion or overwrite can reach thousands of entries, but a query to the Restart
+    /// Manager is a fairly heavy call that involves enumerating processes. What can be shown to the
+    /// user is a few entries that fit in a phrase (the display side folds further with
+    /// [`crate::domain::file_system::format_lock_holders`]), so querying only this many from the
+    /// head is enough.
     const MAX_QUERIES: usize = 10;
 
     let mut seen_paths = std::collections::HashSet::new();
@@ -217,26 +228,28 @@ pub fn holders_for_failures(failures: &[(PathBuf, u32)]) -> Vec<(PathBuf, Vec<Lo
     results
 }
 
-/// 削除・上書き失敗のコードが「他プロセスが使用中」を意味するか。
+/// Whether the code of a deletion or overwrite failure means "in use by another process".
 ///
-/// Win32 の生コード（32 / 33 / 5）と、それを `HRESULT_FROM_WIN32` で包んだ形
-/// （`0x8007_0020` / `0x8007_0021` / `0x8007_0005`）の両方を受け付ける——ローカル経路と
-/// シェルの `IFileOperation` 経路とでコードの現れ方が違うため（`win32_error_codes.rs`
-/// と同じ事情）。加えて `IFileOperation` 由来の `COPYENGINE_E_*`（共有違反・アクセス拒否の
-/// 転送元・転送先）も同じ意味で扱う。
+/// Accepts both the raw Win32 codes (32 / 33 / 5) and the form wrapped with `HRESULT_FROM_WIN32`
+/// (`0x8007_0020` / `0x8007_0021` / `0x8007_0005`) — because the code appears differently on the
+/// local route and on the shell's `IFileOperation` route (the same circumstance as
+/// `win32_error_codes.rs`). In addition, the `COPYENGINE_E_*` codes from `IFileOperation` (the
+/// source and destination of a sharing violation or access denied) are treated as having the same
+/// meaning.
 ///
-/// これは[`is_sharing_code`]（狭義の共有違反）に**アクセス拒否系も加えた**広義の判定——
-/// [`holders_for_failures`] は削除失敗の一覧を対象にした一覧表示で、アクセス拒否も含めて
-/// Restart Manager へ照会すること自体には害が無い（保持者がゼロなら単に一覧へ載らない）。
-/// 一方、原因を断定する文言（[`crate::domain::error::AppError::FileInUse`]）と組む側は
-/// [`is_sharing_code`] を使うこと——アクセス拒否は実行中の exe を削除しようとした等、
-/// 保持者が原因のことが多いが ACL 由来のこともあり、呼び出し側が原因を断定しない文言と
-/// 組む必要がある。
+/// This is a broad decision that **adds the access-denied family** to [`is_sharing_code`] (the
+/// narrow sharing violation) — [`holders_for_failures`] is a listing aimed at the list of deletion
+/// failures, and querying the Restart Manager including access denied does no harm in itself (if
+/// there are zero holders it simply does not appear in the list). On the other hand, the side that
+/// pairs it with wording that asserts the cause ([`crate::domain::error::AppError::FileInUse`])
+/// must use [`is_sharing_code`] — access denied is often caused by a holder, as when trying to
+/// delete a running exe, but can also come from an ACL, so the caller needs to pair it with wording
+/// that does not assert the cause.
 pub fn is_in_use_code(code: u32) -> bool {
     is_sharing_code(code) || is_access_denied_code(code)
 }
 
-/// アクセス拒否系のコードか（`is_in_use_code` の内訳）。
+/// Whether it is a code of the access-denied family (a breakdown of `is_in_use_code`).
 fn is_access_denied_code(code: u32) -> bool {
     use crate::infrastructure::local_filesystem::win32_error_codes::{
         COPYENGINE_E_ACCESS_DENIED_DEST, COPYENGINE_E_ACCESS_DENIED_SRC,
@@ -249,11 +262,13 @@ fn is_access_denied_code(code: u32) -> bool {
         || code == COPYENGINE_E_ACCESS_DENIED_DEST
 }
 
-/// 削除・改名・書き込み失敗のコードが**共有違反**（他プロセスが排他的に開いている）を意味するか。
+/// Whether the code of a deletion, rename or write failure means a **sharing violation** (another
+/// process has it open exclusively).
 ///
-/// `is_in_use_code` と違い、アクセス拒否系は含めない——アクセス拒否は ACL 起因のこともあり、
-/// 「保持者を見つけた＝それが原因」と断定できない。[`AppError::FileInUse`] のように**原因を
-/// 名指しで断定する**文言と組む側はこちらを使うこと（#1348 self-review M2）。
+/// Unlike `is_in_use_code`, the access-denied family is not included — access denied can also be
+/// caused by an ACL, so it cannot be asserted that "a holder was found = that is the cause". The
+/// side that pairs it with wording that **names and asserts the cause**, like
+/// [`AppError::FileInUse`], must use this (#1348 self-review M2).
 ///
 /// [`AppError::FileInUse`]: crate::domain::error::AppError::FileInUse
 pub fn is_sharing_code(code: u32) -> bool {
@@ -278,15 +293,16 @@ mod tests {
     use std::os::windows::fs::OpenOptionsExt;
     use tempfile::TempDir;
 
-    /// このプロセス自身が排他ロックしているファイルを、このプロセス自身が保持者として
-    /// 見つけられること。実プロセス起動なしでロック保持者を確実に作れる唯一の方法。
+    /// This process can find, as the holder, a file that this process itself has locked
+    /// exclusively. The only way to reliably create a lock holder without launching a real process.
     #[test]
     fn finds_this_process_holding_a_file() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("locked.txt");
         std::fs::write(&path, b"x").unwrap();
 
-        // share_mode(0) で読み書き・削除いずれの共有も許さないハンドルを開いたまま保持する。
+        // Keep open a handle with share_mode(0) that allows no sharing of reading, writing or
+        // deletion.
         let _file = OpenOptions::new()
             .read(true)
             .share_mode(0)
@@ -296,13 +312,14 @@ mod tests {
         let holders = locking_processes(&path);
         assert!(
             holders.iter().any(|h| h.pid == std::process::id()),
-            "自プロセスが保持者に含まれるはず: {holders:?}"
+            "this process should be among the holders: {holders:?}"
         );
     }
 
-    /// 異常名（末尾ピリオド）のファイルでも保持者を引けること。通常形式で渡すと RM は
-    /// `dot.` を `dot` へ丸めて空を返す——異常名の削除・改名（`delete_without_shell` /
-    /// `rename_without_shell`）が名指しできなくなる。
+    /// The holder can be looked up even for a file with an abnormal name (a trailing period).
+    /// Passed in the ordinary form, the RM rounds `dot.` to `dot` and returns empty — and then the
+    /// deletion and rename of an abnormal name (`delete_without_shell` / `rename_without_shell`)
+    /// could no longer name the holder.
     #[test]
     fn finds_the_holder_of_a_trailing_dot_name() {
         let dir = TempDir::new().unwrap();
@@ -316,12 +333,13 @@ mod tests {
             .unwrap();
 
         let holders = locking_processes(&path);
-        // 異常名は `TempDir` の後始末（通常形式）では消せないので、ここで exact 形で消す。
+        // An abnormal name cannot be deleted by the cleanup of `TempDir` (ordinary form), so delete
+        // it here in the exact form.
         drop(file);
         let _ = std::fs::remove_file(win32_path::exact_path(&path));
         assert!(
             holders.iter().any(|h| h.pid == std::process::id()),
-            "自プロセスが保持者に含まれるはず: {holders:?}"
+            "this process should be among the holders: {holders:?}"
         );
     }
 
@@ -357,24 +375,28 @@ mod tests {
             0x8027_0021, // COPYENGINE_E_ACCESS_DENIED_SRC
             0x8027_0022, // COPYENGINE_E_ACCESS_DENIED_DEST
         ] {
-            assert!(is_in_use_code(code), "0x{code:08X} は使用中コードのはず");
+            assert!(
+                is_in_use_code(code),
+                "0x{code:08X} should be an in-use code"
+            );
         }
 
         for code in [
-            0x8007_0003_u32, // ERROR_PATH_NOT_FOUND（HRESULT）
+            0x8007_0003_u32, // ERROR_PATH_NOT_FOUND (HRESULT)
             0x8000_4005,     // E_FAIL
             0x8027_0000,     // COPYENGINE_E_USER_CANCELLED
-            0x8007_04C7,     // キャンセル
+            0x8007_04C7,     // canceled
         ] {
             assert!(
                 !is_in_use_code(code),
-                "0x{code:08X} は使用中コードでないはず"
+                "0x{code:08X} should not be an in-use code"
             );
         }
     }
 
-    /// `is_sharing_code` は共有違反系だけを true にし、**アクセス拒否系は偽になる**
-    /// （#1348 self-review M2）——`is_in_use_code` は両方を true にするのと対照。
+    /// `is_sharing_code` makes only the sharing-violation family true, and **the access-denied
+    /// family is false** (#1348 self-review M2) — in contrast to `is_in_use_code`, which makes both
+    /// true.
     #[test]
     fn is_sharing_code_table() {
         for code in [
@@ -385,7 +407,10 @@ mod tests {
             0x8027_0027, // COPYENGINE_E_SHARING_VIOLATION_SRC
             0x8027_0028, // COPYENGINE_E_SHARING_VIOLATION_DEST
         ] {
-            assert!(is_sharing_code(code), "0x{code:08X} は共有違反コードのはず");
+            assert!(
+                is_sharing_code(code),
+                "0x{code:08X} should be a sharing violation code"
+            );
         }
 
         for code in [
@@ -393,12 +418,12 @@ mod tests {
             0x8007_0005,
             0x8027_0021, // COPYENGINE_E_ACCESS_DENIED_SRC
             0x8027_0022, // COPYENGINE_E_ACCESS_DENIED_DEST
-            0x8007_0003, // ERROR_PATH_NOT_FOUND（HRESULT）
+            0x8007_0003, // ERROR_PATH_NOT_FOUND (HRESULT)
             0x8000_4005, // E_FAIL
         ] {
             assert!(
                 !is_sharing_code(code),
-                "0x{code:08X} は共有違反コードでないはず（アクセス拒否は原因を断定しない）"
+                "0x{code:08X} should not be a sharing violation code (access denied does not assert the cause)"
             );
         }
     }
@@ -414,7 +439,7 @@ mod tests {
             .open(&path)
             .unwrap();
 
-        // ロック中のファイルでも、コードが使用中を意味しなければ照会しない。
+        // Even for a locked file, it is not queried unless the code means in use.
         let failures = vec![(path.clone(), 0x8007_0003_u32)];
         assert_eq!(holders_for_failures(&failures), Vec::new());
     }

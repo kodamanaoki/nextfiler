@@ -5,16 +5,18 @@ use crate::infrastructure::json_file::{
 };
 use std::path::PathBuf;
 
-/// [`ConnectionProfile`] の一覧を平文 JSON で保存する汎用ストア。
+/// A general-purpose store that saves a list of [`ConnectionProfile`] as plain-text JSON.
 ///
-/// 秘匿部を含まない（パスワード等は [`super::DpapiCredentialStore`] が別途暗号化保存する）ため
-/// 平文でよい。スキーム毎に `<data_dir>/nextfiler/connections/<scheme>.json` へ保存する。
+/// It contains no secret part (passwords and the like are encrypted and saved separately by
+/// [`super::DpapiCredentialStore`]), so plain text is fine. It is saved per scheme to
+/// `<data_dir>/nextfiler/connections/<scheme>.json`.
 pub struct JsonConnectionProfileStore {
     file_path: PathBuf,
 }
 
 impl JsonConnectionProfileStore {
-    /// スキーム名に対応する `<data_dir>/nextfiler/connections/<scheme>.json` を保存先とする。
+    /// Uses `<data_dir>/nextfiler/connections/<scheme>.json` for the scheme name as the save
+    /// destination.
     pub fn for_scheme(scheme: &str) -> Self {
         let mut path = dirs::data_dir().unwrap_or_else(|| PathBuf::from("."));
         path.push("nextfiler");
@@ -23,12 +25,13 @@ impl JsonConnectionProfileStore {
         Self { file_path: path }
     }
 
-    /// 保存先ファイルが存在するかを返す（移行の要否判定に使う）。
+    /// Returns whether the save destination file exists (used to decide whether migration is
+    /// needed).
     pub fn exists(&self) -> bool {
         self.file_path.exists()
     }
 
-    /// テスト用: 任意のファイルパスを注入する。
+    /// For tests: injects an arbitrary file path.
     #[cfg(test)]
     pub fn with_path(path: PathBuf) -> Self {
         Self { file_path: path }
@@ -59,9 +62,10 @@ impl ConnectionProfileStore for JsonConnectionProfileStore {
         }
     }
 
-    /// 書く直前に毎回、現在のファイルを確かめる（このストアはキャッシュを持たず毎回読むため、
-    /// 起動時の判断を持ち越さない。tab_set_repository と同じ理由）。壊れていれば `.invalid` へ
-    /// 退避してから書き、退避できなければ原本に触れず失敗にする（#2875）。
+    /// Checks the current file every time right before writing (this store has no cache and reads
+    /// every time, so it carries over no decision made at startup; the same reason as
+    /// tab_set_repository). If it is broken, it is set aside to `.invalid` before writing, and if
+    /// it cannot be set aside, the original is left untouched and the write fails (#2875).
     fn save_all(&self, profiles: &[ConnectionProfile]) -> Result<(), AppError> {
         guard_overwrite::<Vec<ConnectionProfile>>(&self.file_path, "connection profiles")?;
         write_json_atomically(&self.file_path, profiles)
@@ -170,7 +174,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("smb.json");
         std::fs::write(&path, b"{not valid json").unwrap();
-        // 退避先の名前を全部ディレクトリで塞いで、退避を失敗させる。
+        // Block every set-aside destination name with a directory, so that setting aside fails.
         crate::infrastructure::json_file::block_all_backups(&path);
 
         let store = JsonConnectionProfileStore::with_path(path.clone());

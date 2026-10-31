@@ -1,5 +1,5 @@
 pub mod app_paths;
-/// アーカイブプロバイダーの列挙結果を比較するためのテスト共通ヘルパー（#710）。
+/// Shared test helper for comparing the listing results of archive providers (#710).
 #[cfg(test)]
 pub mod archive_entry_test_support;
 pub mod archive_filesystem;
@@ -80,7 +80,7 @@ pub mod recent_files;
 pub mod registry;
 pub(crate) mod replace_file;
 pub mod rest_cloud_filesystem;
-/// フラット id 系 REST provider（Box / Google Drive）共通の契約テストハーネス（#711）。
+/// Contract test harness shared by the flat-id REST providers (Box / Google Drive) (#711).
 #[cfg(test)]
 pub mod rest_cloud_test_support;
 pub mod restart_manager;
@@ -97,7 +97,8 @@ pub mod sharepoint_root_filesystem;
 pub mod shell_filesystem;
 pub mod shell_new;
 pub mod shortcut;
-/// 単一ファイル圧縮プロバイダー（gz/bz2/xz/lz4/zst）共通の契約テストハーネス（#709）。
+/// Contract test harness shared by the single-file compression providers (gz/bz2/xz/lz4/zst)
+/// (#709).
 #[cfg(test)]
 pub mod single_file_archive_test_support;
 pub mod single_instance;

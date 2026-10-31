@@ -1,25 +1,28 @@
-//! 仮想 FS（クラウド／アーカイブ／リモート）の実体を一時ファイルへ書き出す共通処理
-//! （#849 / #1062）。
+//! Shared processing that writes the real entity of a virtual file system (cloud / archive /
+//! remote) out to a temporary file (#849 / #1062).
 //!
-//! Win32 のシェル API には**実ファイルパスしか受け付けない**ものがある
-//! （`IPreviewHandler` の `IInitializeWithFile`、`.lnk` を読む `IPersistFile::Load` 等）。
-//! これらを仮想 FS の項目に適用するには、いったんローカルへ落とすほかない。
+//! Some Win32 shell APIs **accept only real file paths** (`IInitializeWithFile` of
+//! `IPreviewHandler`, `IPersistFile::Load` for reading a `.lnk`, etc.). To apply them to an item of
+//! a virtual file system, there is no choice but to bring it down to local storage first.
 //!
-//! 書き出し先を一時ディレクトリ直下に閉じ込めるのがこのモジュールの役目で、呼び出し側は
-//! 返された `TempDir` を**使い終わるまで保持する**（drop でディレクトリごと消える）。
+//! This module's job is to confine the output to directly under the temporary directory, and the
+//! caller **keeps the returned `TempDir` until it is done using it** (dropping it removes the whole
+//! directory).
 
 use crate::domain::error::AppError;
 use std::path::PathBuf;
 
-/// バイト列を一時ディレクトリ内へ `<stem>.<ext_bare>` の固定名で書き出し、
-/// `(ディレクトリ guard, 書き出したパス)` を返す。
+/// Writes the bytes into a temporary directory under the fixed name `<stem>.<ext_bare>` and
+/// returns `(directory guard, the path written)`.
 ///
-/// 拡張子を保つために `tempfile::NamedTempFile`（ランダム名で拡張子が付かない）ではなく
-/// 一時ディレクトリを作る。拡張子から対象を判定するシェル API が多く、失うと解釈されない。
+/// To keep the extension, it creates a temporary directory rather than a
+/// `tempfile::NamedTempFile` (which has a random name and no extension). Many shell APIs decide
+/// what the target is from its extension, and without it the file is not interpreted.
 ///
-/// **`stem` / `ext_bare` に仮想 FS 由来の名前を渡してはいけない。** アーカイブのエントリ名等に
-/// `..\\..\\target` のようなパス成分が含まれると一時ディレクトリの外へ書き出せてしまう。呼び出し
-/// 側が検証済みの固定値（リテラルや `LinkKind::extension()`）だけを渡すこと。
+/// **Never pass a name that comes from a virtual file system as `stem` / `ext_bare`.** If an
+/// archive entry name or the like contains a path component such as `..\\..\\target`, the file
+/// could be written outside the temporary directory. The caller must pass only verified fixed
+/// values (literals or `LinkKind::extension()`).
 pub fn spill_to_temp(
     bytes: &[u8],
     stem: &str,
@@ -35,7 +38,7 @@ pub fn spill_to_temp(
 mod tests {
     use super::*;
 
-    /// 書き出し先は必ず一時ディレクトリ直下の `<stem>.<ext>` に閉じ込められる。
+    /// The output is always confined to `<stem>.<ext>` directly under the temporary directory.
     #[test]
     fn spill_to_temp_uses_fixed_safe_basename_in_tempdir() {
         let (dir, path) = spill_to_temp(b"data", "preview", "pdf").expect("spill ok");
@@ -48,7 +51,7 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"data");
     }
 
-    /// guard を drop すると一時ディレクトリごと消える（呼び出し側は使用中は保持する）。
+    /// Dropping the guard removes the whole temporary directory (the caller keeps it while in use).
     #[test]
     fn dropping_guard_removes_the_directory() {
         let (dir, path) = spill_to_temp(b"data", "link", "lnk").expect("spill ok");

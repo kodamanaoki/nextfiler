@@ -1,15 +1,16 @@
-//! Windows サインイン時の自動起動（スタートアップ登録、#1441）。
+//! Automatic launch at Windows sign-in (startup registration, #1441).
 //!
-//! `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` の値 `NextFiler` に、実行ファイルの
-//! 絶対パスを引用符付きで書き、[`TRAY_SWITCH`] を添える（#2191。トレイ格納が効く config なら
-//! サインイン時に窓を出さず、既に動いていれば何もしない）。**config には持たず、このレジストリ
-//! 値の有無が真実**——設定パネル（M3）がここを通じて直接読み書きする。
+//! Writes the absolute path of the executable, quoted, to the value `NextFiler` of
+//! `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, and appends [`TRAY_SWITCH`] (#2191; with a
+//! config where tray minimization takes effect, no window is shown at sign-in, and if it is already
+//! running nothing happens). **It is not held in config; the presence of this registry value is the
+//! truth** — the settings panel (M3) reads and writes it directly through here.
 //!
-//! 登録済みの値は設定パネルの OK のたびに今の実行ファイルで書き直される（#1441）ので、
-//! スイッチを持たない古い値もそこで揃う。
+//! A registered value is rewritten with the current executable each time OK is pressed in the
+//! settings panel (#1441), so an old value without the switch is brought up to date there too.
 //!
-//! タスクマネージャーの「スタートアップ アプリ」で無効化された状態（`StartupApproved` 側の
-//! 印）はここでは見ない。値そのものが在るかどうかだけを扱う。
+//! The disabled state in Task Manager's "Startup apps" (the mark on the `StartupApproved` side) is
+//! not looked at here. Only whether the value itself exists is handled.
 
 use std::path::Path;
 
@@ -19,38 +20,39 @@ use windows::Win32::System::Registry::HKEY_CURRENT_USER;
 use super::registry::RegKey;
 use super::single_instance::TRAY_SWITCH;
 
-/// スタートアップ登録の書き込み先（`HKCU` 配下）。
+/// Where the startup registration is written (under `HKCU`).
 pub const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 
-/// 登録する値の名前。
+/// The name of the value to register.
 pub const VALUE_NAME: &str = "NextFiler";
 
-/// `Run` 値に書き込むコマンドライン。パスに空白を含みうるため引用符で囲み、サインイン時の
-/// 起動であることを [`TRAY_SWITCH`] で伝える（#2191）。
+/// The command line written to the `Run` value. The path may contain spaces, so it is enclosed in
+/// quotes, and [`TRAY_SWITCH`] tells that this is a launch at sign-in (#2191).
 pub fn run_command_line(exe: &Path) -> String {
     format!("\"{}\" {TRAY_SWITCH}", exe.display())
 }
 
-/// スタートアップ登録の読み書き抽象。設定パネルがテストで差し替えられるようにトレイトへ切る。
+/// An abstraction over reading and writing the startup registration. It is cut out into a trait so
+/// that the settings panel can be swapped out in tests.
 pub trait StartupRegistrar {
-    /// 現在登録されているか。
+    /// Whether it is currently registered.
     fn is_registered(&self) -> bool;
-    /// 登録する / 解除する。
+    /// Registers / unregisters.
     fn set_registered(&self, on: bool) -> Result<(), String>;
 }
 
-/// `HKCU\...\Run` の値 `NextFiler` を扱う実装。
+/// The implementation that handles the value `NextFiler` of `HKCU\...\Run`.
 pub struct RunKeyRegistrar {
     subkey: String,
 }
 
 impl RunKeyRegistrar {
-    /// 実際のスタートアップ登録先（[`RUN_SUBKEY`]）を扱うインスタンスを作る。
+    /// Creates an instance that handles the real startup registration destination ([`RUN_SUBKEY`]).
     pub fn new() -> Self {
         Self::at(RUN_SUBKEY)
     }
 
-    /// サブキーを差し替えたインスタンスを作る（テスト用。**HKCU 配下限定**）。
+    /// Creates an instance with the subkey swapped out (for tests; **limited to under HKCU**).
     pub fn at(subkey: impl Into<String>) -> Self {
         Self {
             subkey: subkey.into(),
@@ -79,13 +81,16 @@ impl StartupRegistrar for RunKeyRegistrar {
                 .map_err(|e| format!("failed to open/create {}: {e:?}", self.subkey))?;
             key.set_string(VALUE_NAME, &command_line)
         } else {
-            // 解除はキーを作らない（作ってから値を消すのは無駄で、#2698 ではテストどうしの
-            // 親キーの作成・削除の競合の片側にもなっていた）。キーが無い以外の失敗（アクセス
-            // 拒否など）は失敗として返す——旧実装は開けなければ一律に成功扱いで、外したつもりの
-            // 自動起動が残っても設定パネルは何も言わなかった。
+            // Unregistering does not create the key (creating it and then deleting the value is
+            // wasteful, and in #2698 it was also one side of the race between tests creating and
+            // deleting a parent key). A failure other than the key being missing (access denied,
+            // etc.) is returned as a failure — the old implementation treated anything that could
+            // not be opened as success uniformly, and even if the autostart that was supposed to be
+            // removed remained, the settings panel said nothing.
             match RegKey::open_existing_for_write(HKEY_CURRENT_USER, &self.subkey) {
                 Ok(key) => key.delete_value(VALUE_NAME),
-                // キー自体が無ければ、その値も「無い」ので解除としては成功。
+                // If the key itself is missing, the value is "absent" too, so unregistering is a
+                // success.
                 Err(e) if e == ERROR_FILE_NOT_FOUND => Ok(()),
                 Err(e) => Err(format!("failed to open {}: {e:?}", self.subkey)),
             }
@@ -101,15 +106,16 @@ mod tests {
     use windows::Win32::System::Registry::RegDeleteKeyW;
     use windows::core::PCWSTR;
 
-    /// テストが作ったサブキーを、成功・失敗を問わず片付ける RAII ガード。
-    /// **実際の [`RUN_SUBKEY`] には決して触れない**（テスト専用のサブキーだけを対象にする）。
+    /// An RAII guard that cleans up the subkey a test created, whether it succeeded or failed.
+    /// **It never touches the real [`RUN_SUBKEY`]** (it targets only the test-only subkey).
     struct CleanupGuard(String);
 
     impl Drop for CleanupGuard {
         fn drop(&mut self) {
-            // 葉から親へ順に消す。親は他のテストの葉が残っていれば `RegDeleteKeyW` が
-            // 失敗するだけで、最後に消した側が空になった親を片付ける（開発機に
-            // `Software\NextFiler\Tests` を残さない）。`TEST_ROOT` より上は消さない。
+            // Delete from the leaf up to the parents. If another test's leaf remains under a
+            // parent, `RegDeleteKeyW` simply fails, and the side that deletes last cleans up the
+            // parent that became empty (so `Software\NextFiler\Tests` is not left on the
+            // development machine). Nothing above `TEST_ROOT` is deleted.
             let mut subkey = self.0.as_str();
             loop {
                 let w: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
@@ -124,10 +130,11 @@ mod tests {
         }
     }
 
-    /// テスト専用サブキーの根。ガードが消すのはここまで（`Software\NextFiler` は残す）。
+    /// The root of the test-only subkeys. The guard deletes up to here (`Software\NextFiler` is
+    /// kept).
     const TEST_ROOT: &str = r"Software\NextFiler\Tests";
 
-    /// 並列実行しても衝突しないテスト専用サブキー名を作る。
+    /// Makes a test-only subkey name that does not collide even when run in parallel.
     fn unique_test_subkey() -> String {
         static COUNTER: AtomicU32 = AtomicU32::new(0);
         let n = COUNTER.fetch_add(1, Ordering::SeqCst);
@@ -138,17 +145,18 @@ mod tests {
         )
     }
 
-    /// テスト専用サブキーの**葉を作る**。共有の親（`Tests` / `StartupRegistration`）は、別の
-    /// テスト（同プロセスの並列実行でも、他 worktree の `cargo test` でも）の [`CleanupGuard`]
-    /// が空になった時点で消すので、葉を作る途中で親を消されると `RegCreateKeyExW` は
-    /// `ERROR_KEY_DELETED` で失敗する（#2698）。そのコードのときだけ作り直す。**ほかのコードは
-    /// やり直さずに落とす**（見分けずにやり直すと本物の失敗を吸い込む）。
+    /// **Creates the leaf** of the test-only subkey. The shared parents (`Tests` /
+    /// `StartupRegistration`) are deleted by the [`CleanupGuard`] of another test (whether run in
+    /// parallel in the same process or by `cargo test` in another worktree) at the moment they
+    /// become empty, so if a parent is deleted while the leaf is being created, `RegCreateKeyExW`
+    /// fails with `ERROR_KEY_DELETED` (#2698). It retries only for that code. **Other codes fail
+    /// without retrying** (retrying without telling them apart would swallow real failures).
     ///
-    /// 葉ができてしまえば、サブキーを持つ親は `RegDeleteKeyW` で消せないので、以後の
-    /// `set_registered` / `is_registered` はこの競合に当たらない。
+    /// Once the leaf exists, a parent that has a subkey cannot be deleted by `RegDeleteKeyW`, so
+    /// the later `set_registered` / `is_registered` do not run into this race.
     ///
-    /// やり直すたびに 1 行を標準エラーへ出す。`--nocapture` で数えれば、門番が実際に働いた
-    /// 回数（＝これが無ければ落ちていた回数）を確かめられる。
+    /// Each retry writes one line to standard error. Counting with `--nocapture` confirms how many
+    /// times the gatekeeper actually worked (= how many times it would have failed without it).
     fn create_test_subkey(subkey: &str) {
         const MAX_ATTEMPTS: u32 = 100;
         for attempt in 1..=MAX_ATTEMPTS {
@@ -165,8 +173,8 @@ mod tests {
         panic!("failed to create test subkey {subkey}: ERROR_KEY_DELETED {MAX_ATTEMPTS} times");
     }
 
-    /// 引用符で囲んだ exe の後に `--tray` が付く（#2191）。スイッチが落ちると、サインインの
-    /// たびに窓が前面へ出る #1441 の形へ戻る。
+    /// `--tray` is appended after the quoted exe (#2191). If the switch drops, it goes back to the
+    /// form of #1441, where a window comes to the front at every sign-in.
     #[test]
     fn run_command_line_quotes_the_exe_and_appends_the_tray_switch() {
         let exe = Path::new(r"C:\Program Files\NextFiler\nextfiler.exe");
@@ -213,8 +221,9 @@ mod tests {
         assert!(registrar.set_registered(false).is_ok());
     }
 
-    /// キーが無いときの解除は成功し、**キーを作らない**（#2698）。`RegCreateKeyExW` へ
-    /// 戻ると、解除のたびに空のキーが生まれ、テストでは親キーの削除との競合の片側になる。
+    /// Unregistering when the key is missing succeeds and **does not create the key** (#2698). If
+    /// it went back to `RegCreateKeyExW`, an empty key would be born at every unregistration, and
+    /// in tests it would be one side of the race with the deletion of the parent key.
     #[test]
     fn unregistering_does_not_create_the_key() {
         let subkey = unique_test_subkey();

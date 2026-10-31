@@ -1,7 +1,7 @@
-//! 現在のプロセスのユーザー SID の取得。
+//! Getting the user SID of the current process.
 //!
-//! ごみ箱・同期フォルダー検出・テストが共有する中立な置き場（特定の機能モジュールに
-//! 置くと、無関係な利用者がその機能へ依存してしまう）。
+//! A neutral home shared by the Recycle Bin, synced-folder detection and tests (putting it in a
+//! specific feature module would make unrelated users depend on that feature).
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree};
 use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
@@ -9,42 +9,46 @@ use windows::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, Tok
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::core::PWSTR;
 
-/// このプロセスのユーザー SID（`S-1-5-21-…` 形式）。引けなければ `None`。
+/// The user SID of this process (in the `S-1-5-21-…` form). `None` if it cannot be looked up.
 ///
-/// プロセスの間ずっと変わらないので 1 回だけ引く。ごみ箱の自分のぶんの特定
-/// （`$Recycle.Bin\<SID>`）、ACE を自分に向けて組むテスト（`create_links_tests`。#2359）、
-/// 同期フォルダー登録の自分のぶんの選別（`UserSyncRoots` の値名が SID。#1508）が使う。
+/// It never changes for the lifetime of the process, so it is looked up only once. It is used to
+/// identify one's own share of the Recycle Bin (`$Recycle.Bin\<SID>`), by the test that builds an
+/// ACE aimed at oneself (`create_links_tests`; #2359), and to pick out one's own share of the
+/// synced-folder registrations (the value names of `UserSyncRoots` are SIDs; #1508).
 pub fn current_user_sid() -> Option<&'static str> {
     static SID: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     SID.get_or_init(query_user_sid).as_deref()
 }
 
-/// プロセストークンからユーザー SID を引く。
+/// Looks up the user SID from the process token.
 fn query_user_sid() -> Option<String> {
     let mut token = HANDLE::default();
-    // SAFETY: `GetCurrentProcess` は疑似ハンドルを返すだけで失敗しない。`token` は有効な
-    //         書き込み先で、成功したときだけ中身が入る。
+    // SAFETY: `GetCurrentProcess` only returns a pseudo handle and does not fail. `token` is a
+    //         valid destination, and its contents are filled in only on success.
     unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }.ok()?;
-    // SAFETY: `token` は直上の `OpenProcessToken` が返した `TOKEN_QUERY` 付きの有効なハンドル。
+    // SAFETY: `token` is a valid handle with `TOKEN_QUERY` returned by the `OpenProcessToken`
+    //         just above.
     let sid = unsafe { token_user_sid(token) };
-    // SAFETY: 同上。閉じるのはここだけ。
+    // SAFETY: Same as above. This is the only place that closes it.
     let _ = unsafe { CloseHandle(token) };
     sid
 }
 
-/// `TokenUser` を読み、SID を文字列にする。
+/// Reads `TokenUser` and turns the SID into a string.
 ///
 /// # Safety
-/// `token` は `TOKEN_QUERY` を持つ有効なトークンハンドルであること。
+/// `token` must be a valid token handle that has `TOKEN_QUERY`.
 unsafe fn token_user_sid(token: HANDLE) -> Option<String> {
-    // SAFETY: 呼び出し側の契約により `token` は有効。1 回目は長さを聞くだけ（バッファ不足で
-    //         `Err` が返るので握る）、2 回目はその長さぶん確保した領域へ書かせる。`raw` は
-    //         成功したときだけ確保され、その場で `LocalFree` する。
+    // SAFETY: By the caller's contract `token` is valid. The first call only asks for the length
+    //         (it returns `Err` because the buffer is too small, so we swallow it), and the second
+    //         makes it write into an area allocated for that length. `raw` is allocated only on
+    //         success and is freed with `LocalFree` on the spot.
     unsafe {
         let mut len = 0u32;
         let _ = GetTokenInformation(token, TokenUser, None, 0, &mut len);
-        // `TOKEN_USER` はポインターを含むので `Vec<u8>` では整列が足りない。`u64` で確保して
-        // 整列を型に持たせる（`len` が 0 でも 1 要素は取り、空スライスを参照しない）。
+        // `TOKEN_USER` contains pointers, so a `Vec<u8>` does not give enough alignment. Allocate
+        // with `u64` so that the type carries the alignment (even when `len` is 0 one element is
+        // taken, so an empty slice is never referenced).
         let mut buf = vec![0u64; (len as usize).div_ceil(std::mem::size_of::<u64>()).max(1)];
         GetTokenInformation(
             token,
@@ -69,7 +73,7 @@ mod tests {
 
     #[test]
     fn current_user_sid_is_well_formed() {
-        let sid = current_user_sid().expect("SID が引ける");
-        assert!(sid.starts_with("S-1-5-"), "SID の形でない: {sid}");
+        let sid = current_user_sid().expect("the SID can be looked up");
+        assert!(sid.starts_with("S-1-5-"), "not shaped like a SID: {sid}");
     }
 }

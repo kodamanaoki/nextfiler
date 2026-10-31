@@ -1,18 +1,22 @@
-//! Windows レジストリ読み書きの共有ラッパ（#1071）。
+//! A shared wrapper for reading and writing the Windows registry (#1071).
 //!
-//! 読み取りが主の薄いラッパで（書き込みは下記の限られた用途だけ）、`RegOpenKeyExW` / `RegQueryValueExW` を直に
-//! 書くときの定型 —— UTF-16 への詰め替え、`RegCloseKey` の閉じ忘れ、「型とサイズを問い合わせて
-//! から本読みする」2 段構え —— をここへ集約する。読めない・型が違う場合は一律 `None` を返し、
-//! 呼び出し側は「読めなければ既定へ落とす」形で書ける（レジストリの欠落は異常ではない）。
+//! A thin wrapper mainly for reading (writing is only for the limited uses below), which gathers
+//! here the boilerplate of writing `RegOpenKeyExW` / `RegQueryValueExW` directly — repacking into
+//! UTF-16, forgetting to close with `RegCloseKey`, and the two-step approach of "query the type and
+//! size, then do the real read". When a value cannot be read or has the wrong type, it uniformly
+//! returns `None`, so callers can write in the form "fall to the default if it cannot be read" (a
+//! missing registry value is not abnormal).
 //!
-//! **値の型は必ず検査する。** レジストリの値は任意の型で登録できるため、`REG_SZ` のつもりで
-//! `REG_BINARY` を UTF-16 として読むと文字化けした文字列がそのまま画面や CLSID 解決へ流れる。
-//! 各 `read_*` は期待する型に合わなければ読まずに `None` を返す。
+//! **The type of a value is always checked.** A registry value can be registered with any type, so
+//! reading a `REG_BINARY` as UTF-16 on the assumption that it is `REG_SZ` would send a garbled
+//! string straight to the screen or to CLSID resolution. Each `read_*` returns `None` without
+//! reading if the type does not match the expected one.
 //!
-//! 書き込みは **HKCU 配下の自アプリの値**に限る（スタートアップ登録、#1441）。`HKLM` や
-//! 他アプリのキーへは書かない。読み取りの [`RegKey::open`] は従来どおり `KEY_READ` のみで、
-//! 書き込みが要る場面では [`RegKey::open_for_write`]（無ければ作る）か
-//! [`RegKey::open_existing_for_write`]（作らない。値を消すだけの用途）を別に使う。
+//! Writing is limited to **the app's own values under HKCU** (startup registration, #1441). It does
+//! not write to `HKLM` or to another app's keys. [`RegKey::open`] for reading remains `KEY_READ`
+//! only as before, and where writing is needed, [`RegKey::open_for_write`] (creates the key if
+//! missing) or [`RegKey::open_existing_for_write`] (does not create it; for uses that only delete a
+//! value) is used separately.
 
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, WIN32_ERROR};
 use windows::Win32::System::Registry::{
@@ -22,7 +26,8 @@ use windows::Win32::System::Registry::{
 };
 use windows::core::{PCWSTR, PWSTR};
 
-/// `HKEY` の RAII ラッパ。`Drop` で確実に閉じる（早期 return が多いので手で閉じると漏れる）。
+/// An RAII wrapper for `HKEY`. `Drop` closes it reliably (there are many early returns, so closing
+/// by hand would leak).
 pub struct RegKey(HKEY);
 
 impl Drop for RegKey {
@@ -34,7 +39,7 @@ impl Drop for RegKey {
 }
 
 impl RegKey {
-    /// `root\subkey` を読み取り専用で開く。開けなければ `None`。
+    /// Opens `root\subkey` read-only. `None` if it cannot be opened.
     pub fn open(root: HKEY, subkey: &str) -> Option<Self> {
         let w: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
         unsafe {
@@ -45,12 +50,14 @@ impl RegKey {
         }
     }
 
-    /// `root\subkey` を書き込み可能で開く。無ければ作る（`RegCreateKeyExW`）。
-    /// **HKCU 配下の自アプリの値に限って**使うこと（[`Self::set_string`] / [`Self::delete_value`]
-    /// と対）。`KEY_QUERY_VALUE` も含めるため、開いたキーで `read_string` 等も使える。
+    /// Opens `root\subkey` for writing. Creates it if missing (`RegCreateKeyExW`).
+    /// Use it **only for the app's own values under HKCU** (paired with [`Self::set_string`] /
+    /// [`Self::delete_value`]). `KEY_QUERY_VALUE` is included too, so `read_string` and the like
+    /// can also be used on the opened key.
     ///
-    /// 失敗は `WIN32_ERROR` のまま返す。途中の親キーを作った直後に別の誰かがそれを消すと
-    /// `ERROR_KEY_DELETED` になる（#2698）ので、コードを捨てると原因が追えない。
+    /// A failure is returned as the `WIN32_ERROR` as it is. If someone else deletes an
+    /// intermediate parent key right after it was created, the result is `ERROR_KEY_DELETED`
+    /// (#2698), so discarding the code would make the cause untraceable.
     pub fn open_for_write(root: HKEY, subkey: &str) -> Result<Self, WIN32_ERROR> {
         let w: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
         unsafe {
@@ -74,9 +81,9 @@ impl RegKey {
         }
     }
 
-    /// `root\subkey` を書き込み可能で開く。[`Self::open_for_write`] と違い**キーを作らない**
-    /// （値を消すだけの用途で、無いキーを作ってから消す無駄を避ける。#2698）。無ければ
-    /// `ERROR_FILE_NOT_FOUND`。
+    /// Opens `root\subkey` for writing. Unlike [`Self::open_for_write`] it **does not create the
+    /// key** (for uses that only delete a value, avoiding the waste of creating a missing key and
+    /// then deleting from it; #2698). If it is missing, `ERROR_FILE_NOT_FOUND`.
     pub fn open_existing_for_write(root: HKEY, subkey: &str) -> Result<Self, WIN32_ERROR> {
         let w: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
         unsafe {
@@ -96,7 +103,8 @@ impl RegKey {
         }
     }
 
-    /// `REG_SZ` として文字列を書く。失敗すれば `WIN32_ERROR` を含む説明文字列を返す。
+    /// Writes a string as `REG_SZ`. On failure, returns a description string that includes the
+    /// `WIN32_ERROR`.
     pub fn set_string(&self, name: &str, value: &str) -> Result<(), String> {
         let name_w: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
         let value_w: Vec<u16> = value.encode_utf16().chain(std::iter::once(0)).collect();
@@ -109,7 +117,8 @@ impl RegKey {
             .ok_or_else(|| format!("RegSetValueExW failed: {result:?}"))
     }
 
-    /// 値を消す。**値が元から無い場合も `Ok(())`**（「無い状態にする」が目的のため）。
+    /// Deletes a value. **`Ok(())` also when the value was not there to begin with** (because the
+    /// goal is to "make it absent").
     pub fn delete_value(&self, name: &str) -> Result<(), String> {
         let name_w: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
         let result = unsafe { RegDeleteValueW(self.0, PCWSTR(name_w.as_ptr())) };
@@ -120,15 +129,18 @@ impl RegKey {
         }
     }
 
-    /// 値の有無だけを見る（`ShellNew` の `NullFile` / `Command` は中身に意味が無い）。
+    /// Looks only at whether the value exists (the contents of `NullFile` / `Command` of `ShellNew`
+    /// carry no meaning).
     pub fn value_exists(&self, name: &str) -> bool {
         self.query(name, None).is_some()
     }
 
-    /// `REG_SZ` / `REG_EXPAND_SZ` を文字列として読む。`name` が空文字ならキーの既定値。
+    /// Reads `REG_SZ` / `REG_EXPAND_SZ` as a string. If `name` is an empty string, it is the key's
+    /// default value.
     ///
-    /// 前後の空白を落とし、空文字になる場合は `None`（値はあるが中身が無い状態を、呼び出し側で
-    /// 「読めなかった」と同じに扱わせる）。
+    /// Leading and trailing whitespace is dropped, and if the result is an empty string it is
+    /// `None` (so that the caller treats a value that exists but has no contents the same as "could
+    /// not be read").
     pub fn read_string(&self, name: &str) -> Option<String> {
         let (ty, size) = self.query(name, None)?;
         if ty != REG_SZ && ty != REG_EXPAND_SZ {
@@ -147,10 +159,10 @@ impl RegKey {
         (!s.is_empty()).then_some(s)
     }
 
-    /// `REG_DWORD` を `u32` として読む。型か長さが合わなければ `None`。
+    /// Reads `REG_DWORD` as a `u32`. `None` if the type or the length does not match.
     ///
-    /// `REG_DWORD` はリトルエンディアン固定（`REG_DWORD_LITTLE_ENDIAN` と同値）なので、
-    /// バイト列をそのまま `from_le_bytes` で組み立てる。
+    /// `REG_DWORD` is fixed to little-endian (the same value as `REG_DWORD_LITTLE_ENDIAN`), so the
+    /// byte sequence is assembled as it is with `from_le_bytes`.
     pub fn read_dword(&self, name: &str) -> Option<u32> {
         const LEN: usize = std::mem::size_of::<u32>();
         let (ty, size) = self.query(name, None)?;
@@ -162,7 +174,7 @@ impl RegKey {
         (read as usize == LEN).then(|| u32::from_le_bytes(buf))
     }
 
-    /// `REG_BINARY` をバイト列として読む。
+    /// Reads `REG_BINARY` as a byte sequence.
     pub fn read_binary(&self, name: &str) -> Option<Vec<u8>> {
         let (ty, size) = self.query(name, None)?;
         if ty != REG_BINARY || size == 0 {
@@ -174,7 +186,8 @@ impl RegKey {
         Some(buf)
     }
 
-    /// `RegQueryValueExW` の共通部分。`buf` が `None` なら型とサイズだけを問い合わせる。
+    /// The common part of `RegQueryValueExW`. If `buf` is `None`, only the type and size are
+    /// queried.
     fn query(&self, name: &str, buf: Option<&mut [u8]>) -> Option<(REG_VALUE_TYPE, u32)> {
         use windows::Win32::Foundation::ERROR_SUCCESS;
         let w: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
@@ -195,12 +208,13 @@ impl RegKey {
     }
 }
 
-/// `root\subkey` 直下のサブキー名を列挙する。開けない場合は空。
+/// Enumerates the subkey names directly under `root\subkey`. Empty if it cannot be opened.
 pub fn enum_subkeys(root: HKEY, subkey: &str) -> Vec<String> {
     let Some(key) = RegKey::open(root, subkey) else {
         return Vec::new();
     };
-    // レジストリのキー名長上限は 255 文字。終端ぶんを足して固定長で回す。
+    // The upper limit of a registry key name is 255 characters. Add room for the terminator and
+    // loop with a fixed length.
     const NAME_MAX: usize = 256;
     let mut out = Vec::new();
     let mut index = 0u32;
@@ -233,9 +247,10 @@ mod tests {
     use super::*;
     use windows::Win32::System::Registry::{HKEY_CLASSES_ROOT, HKEY_LOCAL_MACHINE};
 
-    /// テストが読む先。どの Windows NT にも在るキーで、`CurrentBuild` が `REG_SZ`、
-    /// `InstallDate` が `REG_DWORD`。値そのもの（ビルド番号・インストール日時）は環境依存
-    /// なので主張せず、**型の扱い**だけを検証する。
+    /// Where the tests read. A key present on every Windows NT, where `CurrentBuild` is `REG_SZ`
+    /// and `InstallDate` is `REG_DWORD`. The values themselves (build number, install date) depend
+    /// on the environment, so nothing is asserted about them, and only **the handling of types** is
+    /// verified.
     const NT_CURRENT_VERSION: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
 
     #[test]
@@ -245,58 +260,61 @@ mod tests {
 
     #[test]
     fn value_exists_distinguishes_present_and_absent() {
-        let key = RegKey::open(HKEY_LOCAL_MACHINE, NT_CURRENT_VERSION).expect("NT のキーは在る");
+        let key = RegKey::open(HKEY_LOCAL_MACHINE, NT_CURRENT_VERSION).expect("the NT key exists");
         assert!(key.value_exists("CurrentBuild"));
         assert!(!key.value_exists("NextFilerNoSuchValue"));
     }
 
-    /// 期待する型で読めること、そして**型が違えば読まずに `None` を返す**こと。後者が無いと
-    /// `REG_DWORD` の 4 バイトを UTF-16 文字列として拾うような読み方が通ってしまう。
+    /// A value can be read with the expected type, and **with a different type it returns `None`
+    /// without reading**. Without the latter, a way of reading such as picking up the 4 bytes of a
+    /// `REG_DWORD` as a UTF-16 string would get through.
     #[test]
     fn read_accessors_enforce_value_type() {
-        let key = RegKey::open(HKEY_LOCAL_MACHINE, NT_CURRENT_VERSION).expect("NT のキーは在る");
+        let key = RegKey::open(HKEY_LOCAL_MACHINE, NT_CURRENT_VERSION).expect("the NT key exists");
 
         let build = key
             .read_string("CurrentBuild")
-            .expect("REG_SZ として読める");
+            .expect("can be read as REG_SZ");
         assert!(!build.is_empty());
         assert_eq!(
             key.read_dword("CurrentBuild"),
             None,
-            "REG_SZ を DWORD で読まない"
+            "a REG_SZ is not read as a DWORD"
         );
 
         assert!(
             key.read_dword("InstallDate").is_some(),
-            "REG_DWORD として読める"
+            "can be read as REG_DWORD"
         );
         assert_eq!(
             key.read_string("InstallDate"),
             None,
-            "REG_DWORD を文字列で読まない"
+            "a REG_DWORD is not read as a string"
         );
         assert_eq!(
             key.read_binary("CurrentBuild"),
             None,
-            "REG_SZ をバイト列で読まない"
+            "a REG_SZ is not read as a byte sequence"
         );
     }
 
-    /// 存在しない値は型を問わず `None`。
+    /// A nonexistent value is `None` regardless of type.
     #[test]
     fn missing_value_reads_as_none() {
-        let key = RegKey::open(HKEY_LOCAL_MACHINE, NT_CURRENT_VERSION).expect("NT のキーは在る");
+        let key = RegKey::open(HKEY_LOCAL_MACHINE, NT_CURRENT_VERSION).expect("the NT key exists");
         assert_eq!(key.read_string("NextFilerNoSuchValue"), None);
         assert_eq!(key.read_dword("NextFilerNoSuchValue"), None);
         assert_eq!(key.read_binary("NextFilerNoSuchValue"), None);
     }
 
-    /// 空の値名でキーの**既定値**が読めること。`preview_resolver` の CLSID 解決はこの規約に
-    /// 乗っているため（`HKCR\.ext` の既定値 = ProgID、`shellex\{...}` の既定値 = CLSID）、
-    /// ここが崩れるとプレビューハンドラーが一切引けなくなる。
+    /// The key's **default value** can be read with an empty value name. The CLSID resolution of
+    /// `preview_resolver` rides on this convention (the default value of `HKCR\.ext` = ProgID, the
+    /// default value of `shellex\{...}` = CLSID), so if this breaks, no preview handler can be
+    /// looked up at all.
     ///
-    /// どの拡張子が既定値を持つかは環境依存なので特定のキーは指定せず、「HKCR の拡張子キーの
-    /// うち既定値を持つものが在る」ことだけを主張する。
+    /// Which extensions have a default value depends on the environment, so no specific key is
+    /// named, and all that is asserted is that "among the extension keys of HKCR there is one that
+    /// has a default value".
     #[test]
     fn read_string_reads_key_default_value() {
         let with_default = enum_subkeys(HKEY_CLASSES_ROOT, "")
@@ -304,16 +322,17 @@ mod tests {
             .filter(|k| k.starts_with('.'))
             .filter_map(|k| RegKey::open(HKEY_CLASSES_ROOT, &k)?.read_string(""))
             .next();
-        let progid = with_default.expect("HKCR の拡張子キーに既定値(ProgID)を持つものが在る");
+        let progid = with_default.expect("an extension key of HKCR has a default value (ProgID)");
         assert!(!progid.is_empty());
     }
 
-    /// 列挙は開けたキーで結果を返し、開けないキーでは空（`Err` を投げず既定へ落ちる）。
+    /// Enumeration returns results for a key that can be opened, and empty for a key that cannot
+    /// (it does not throw an `Err` and falls to the default).
     #[test]
     fn enum_subkeys_returns_empty_for_missing_key() {
         assert!(
             !enum_subkeys(HKEY_CLASSES_ROOT, "").is_empty(),
-            "HKCR 直下は非空"
+            "directly under HKCR is non-empty"
         );
         assert!(enum_subkeys(HKEY_CLASSES_ROOT, "NoSuchKey\\NextFiler\\Test").is_empty());
     }

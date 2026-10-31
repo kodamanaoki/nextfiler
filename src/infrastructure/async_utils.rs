@@ -17,7 +17,8 @@ where
             })
         }),
         Err(_) => {
-            // tokioコンテキストが存在しない場合（ワーカースレッド等）、新しくランタイムを作成して実行する
+            // When no tokio context exists (e.g. a worker thread), create a new runtime and run on
+            // it
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?;

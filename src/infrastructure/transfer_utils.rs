@@ -2,13 +2,14 @@ use crate::domain::error::AppError;
 use crate::domain::file_system::{ByteProgressScope, ProgressInfo};
 use std::sync::atomic::Ordering;
 
-/// コールバック型エイリアス：進捗通知関数の `Option` ラッパー
+/// Callback type alias: an `Option` wrapper around the progress notification function
 pub type ProgressCallback<'a> = Option<&'a (dyn Fn(ProgressInfo) + Send + Sync)>;
 
-/// 進捗コールバックが設定されている場合に `ProgressInfo` を通知する。
+/// Notifies `ProgressInfo` when a progress callback is set.
 ///
-/// `byte_scope` はバイト値の意味づけ（#904）。実バイトを載せない代用スケールで
-/// [`ByteProgressScope::Ratio`] を渡し忘れると、転送速度がその代用値から算出されてしまう。
+/// `byte_scope` gives the byte values their meaning (#904). If a stand-in scale that does not
+/// carry real bytes forgets to pass [`ByteProgressScope::Ratio`], the transfer speed is computed
+/// from those stand-in values.
 pub fn notify_progress(
     callback: ProgressCallback<'_>,
     total_items: usize,
@@ -30,7 +31,7 @@ pub fn notify_progress(
     }
 }
 
-/// キャンセルトークンが立っている場合に `AppError::OperationCancelled` を返す
+/// Returns `AppError::OperationCancelled` when the cancellation token is set
 pub fn check_cancellation(token: Option<&std::sync::atomic::AtomicBool>) -> Result<(), AppError> {
     if let Some(token) = token
         && token.load(Ordering::Relaxed)

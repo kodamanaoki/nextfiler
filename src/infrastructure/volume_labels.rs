@@ -1,46 +1,49 @@
-//! ローカルドライブのボリュームラベル列挙（#1461 の `/$ラベル`）。
+//! Enumeration of the volume labels of local drives (the `/$label` of #1461).
 //!
-//! `GetLogicalDrives` のドライブ文字ごとに種別を見て、ローカルのものだけ
-//! `GetVolumeInformationW` でラベルを引く。呼び出しは `/$` を確定したときの UI スレッドで、
-//! 打鍵ごとには呼ばない。
+//! For each drive letter of `GetLogicalDrives`, it looks at the type and fetches the label with
+//! `GetVolumeInformationW` for local ones only. It is called on the UI thread when `/$` is
+//! committed, and not on every keystroke.
 //!
-//! - **ネットワークドライブは外す。** ラベルの取得が共有先へ触り、到達不能な NAS では
-//!   UI スレッドを数十秒止める（開発機の `L:` で最悪 47 秒）。種別の判定（`GetDriveTypeW`）は
-//!   I/O を伴わないので先に見る。
-//! - **subst のドライブは外す。** 実体のボリュームのラベルをそのまま返すため、`C:` と同じ
-//!   ラベルの文字が増え、`/$` がいつも「複数あります」になる。
-//! - メディアの無いリムーバブル・CD は `SEM_FAILCRITICALERRORS` の下で即失敗させ、
-//!   「ディスクを挿入してください」を出さずに列から落とす。
+//! - **Network drives are excluded.** Getting the label touches the share, and on an unreachable
+//!   NAS it stops the UI thread for tens of seconds (47 seconds at worst on the development
+//!   machine's `L:`). The type check (`GetDriveTypeW`) involves no I/O, so it is looked at first.
+//! - **subst drives are excluded.** They return the label of the underlying volume as it is, so
+//!   letters with the same label as `C:` would appear and `/$` would always give "Several drives
+//!   have the volume label …".
+//! - Removable drives and CDs with no media are made to fail immediately under
+//!   `SEM_FAILCRITICALERRORS` and are dropped from the list without showing "Please insert a
+//!   disk".
 
 use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW};
 use windows::core::HSTRING;
 
-/// `GetDriveTypeW` の値（`winbase.h` の公開 ABI。`DRIVE_REMOTE` を
-/// [`network_path`](super::network_path) が直書きしているのと同じ理由で、feature を足さずに置く）。
+/// Values of `GetDriveTypeW` (the public ABI of `winbase.h`; placed here without adding a feature,
+/// for the same reason that [`network_path`](super::network_path) hardcodes `DRIVE_REMOTE`).
 const DRIVE_REMOVABLE: u32 = 2;
 const DRIVE_FIXED: u32 = 3;
 const DRIVE_CDROM: u32 = 5;
 const DRIVE_RAMDISK: u32 = 6;
 
-/// 列挙したローカルボリューム 1 件。
+/// One enumerated local volume.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalVolume {
-    /// ルート（`"E:\\"` 形式）。
+    /// The root (in the `"E:\\"` form).
     pub root: String,
-    /// ボリュームラベル（無ければ空）。
+    /// The volume label (empty if there is none).
     pub label: String,
 }
 
-/// ローカルドライブのボリュームラベルを、ドライブ文字の昇順で返す。
+/// Returns the volume labels of local drives in ascending order of drive letter.
 pub fn local_volumes() -> Vec<LocalVolume> {
-    // SAFETY: 引数を取らず、ビットマスクを返すだけ。
+    // SAFETY: Takes no arguments and only returns a bit mask.
     let mask = unsafe { GetLogicalDrives() };
     super::drives_root_filesystem::with_fail_critical_errors(|| {
         select_volumes(
             mask,
             |root| {
                 let root = HSTRING::from(root);
-                // SAFETY: `root` は null 終端 UTF-16。失敗時も種別値を返すだけ。
+                // SAFETY: `root` is null-terminated UTF-16. Even on failure it only returns a type
+                // value.
                 unsafe { GetDriveTypeW(&root) }
             },
             |letter| super::dos_device::subst_target(letter).is_some(),
@@ -49,21 +52,23 @@ pub fn local_volumes() -> Vec<LocalVolume> {
     })
 }
 
-/// `root` のボリュームラベル。取得できなければ `None`（メディア無しなど）。
+/// The volume label of `root`. `None` if it cannot be obtained (no media, etc.).
 fn volume_label(root: &str) -> Option<String> {
     let root = HSTRING::from(root);
     let mut name = [0u16; 261];
-    // SAFETY: `root` は null 終端 UTF-16、`name` は MAX_PATH+1 の書き込み先。他の出力は要らない。
+    // SAFETY: `root` is null-terminated UTF-16, and `name` is a MAX_PATH+1 destination. The other
+    //         outputs are not needed.
     unsafe { GetVolumeInformationW(&root, Some(&mut name), None, None, None, None) }.ok()?;
     let len = name.iter().position(|&c| c == 0).unwrap_or(name.len());
     Some(String::from_utf16_lossy(&name[..len]))
 }
 
-/// 列挙の規則。OS への問い合わせを引数で受け、規則だけをテストできるようにしてある
-/// （CI にはネットワークドライブも subst も無く、実 API のテストでは除外の枝を通せない）。
+/// The enumeration rules. The queries to the OS are received as arguments so that the rules alone
+/// can be tested (CI has neither network drives nor subst drives, and a test with the real API
+/// cannot pass through the exclusion branches).
 ///
-/// 種別と subst の判定を**ラベルの取得より先に**行う——ラベルの取得そのものが外したい
-/// ドライブへ触るため。
+/// The type and subst checks are done **before getting the label** — because getting the label
+/// itself touches the drive we want to exclude.
 fn select_volumes(
     mask: u32,
     drive_type: impl Fn(&str) -> u32,
@@ -112,7 +117,7 @@ mod tests {
             |letter| letter == 'S',
             |root| {
                 asked.borrow_mut().push(root.to_string());
-                // D: はメディア無し。
+                // D: has no media.
                 (root != "D:\\").then(|| format!("vol-{}", &root[..1]))
             },
         );
@@ -129,11 +134,12 @@ mod tests {
                 },
             ]
         );
-        // ネットワークと subst はラベルを引きにいかない。
+        // Network and subst drives do not go to fetch the label.
         assert_eq!(*asked.borrow(), vec!["C:\\", "D:\\", "E:\\"]);
     }
 
-    /// 実 API を通す。CI にも必ずある `C:` が列に入り、ネットワークドライブは入らない。
+    /// Goes through the real API. `C:`, which CI always has, is in the list, and network drives are
+    /// not.
     #[test]
     fn real_enumeration_contains_system_drive_and_no_network_drive() {
         let volumes = local_volumes();
@@ -143,7 +149,7 @@ mod tests {
         );
         for v in &volumes {
             let root = HSTRING::from(v.root.as_str());
-            // SAFETY: null 終端 UTF-16。
+            // SAFETY: Null-terminated UTF-16.
             assert_ne!(unsafe { GetDriveTypeW(&root) }, 4, "{v:?}");
         }
     }
