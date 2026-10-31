@@ -7,9 +7,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[derive(Deserialize, Debug)]
 pub struct DropboxEntry {
-    // POST /2/files/upload の応答（FileMetadata 単体）には ".tag" が含まれない。
-    // list_folder 等の union 応答にのみ付与されるため default 化して両方を受ける。
-    // 空文字のとき to_file_item は File 扱い（tag == "folder" 判定）。
+    // The response of POST /2/files/upload (a bare FileMetadata) does not contain ".tag".
+    // It is attached only to union responses such as list_folder, so it is made default to accept
+    // both. When it is an empty string, to_file_item treats it as a File (the tag == "folder"
+    // check).
     #[serde(rename = ".tag", default)]
     pub tag: String,
     pub name: String,
@@ -19,28 +20,32 @@ pub struct DropboxEntry {
     pub server_modified: Option<String>,
 }
 
-/// `sharing/get_shared_link_metadata` の応答（#1806）。
+/// The response of `sharing/get_shared_link_metadata` (#1806).
 ///
-/// # `path_lower` の有無が 2 つの経路を分ける唯一の材料
+/// # Whether `path_lower` is present is the only material that separates the two routes
 ///
-/// Dropbox の仕様は「リンク先が**認証中の利用者の Dropbox にあり、かつリンクの作成者が
-/// その利用者**であるときだけ `path_lower` を返す」。つまりこの欄が欠けていることが
-/// 「他人の共有リンク＝自分のパス空間に居場所が無い」の判定そのものになる。
+/// Dropbox's specification is "`path_lower` is returned only when the link target is **in the
+/// authenticated user's Dropbox and the creator of the link is that user**". So this field being
+/// absent is itself the determination of "someone else's sharing link = it has no place in my own
+/// path space".
 ///
-/// # `path_lower` をそのまま項目 URL にしてはいけない
+/// # `path_lower` must not be used as the item URL as is
 ///
-/// 名のとおり**小文字化された**パスなので、`…/home/my work` という、通常ナビゲーションが
-/// 作る `…/home/My Work` とは**別の値**になる。タブ合流（#1712）・履歴の重複排除・現在パスとの
-/// 一致判定はいずれも値の等価で見ているので、揃って外れる。大小を保った綴りは `id` を
-/// `files/get_metadata` へ渡して `path_display` として取り直す。
+/// As the name says it is a **lowercased** path, so `…/home/my work` is a **different value**
+/// from the `…/home/My Work` that ordinary navigation produces. Tab merging (#1712), history
+/// de-duplication and the match against the current path all look at value equality, so they all
+/// miss. The case-preserving spelling is obtained by passing `id` to `files/get_metadata` and
+/// fetching `path_display` again.
 #[derive(Deserialize)]
 pub struct SharedLinkMetadata {
-    /// 項目の安定 ID（`id:abc123`）。`files/get_metadata` の `path` にそのまま渡せる。
+    /// The stable ID of the item (`id:abc123`). It can be passed as is to the `path` of
+    /// `files/get_metadata`.
     pub id: Option<String>,
     pub path_lower: Option<String>,
 }
 
-/// `path_display`（`/A/B/c.txt`）の親（`/A/B`）。ルート直下なら空文字列＝ルート（#1806）。
+/// The parent (`/A/B`) of `path_display` (`/A/B/c.txt`). Directly under the root it is the empty
+/// string = the root (#1806).
 pub fn parent_display_path(path_display: &str) -> &str {
     match path_display.rfind('/') {
         Some(pos) => &path_display[..pos],
@@ -67,9 +72,9 @@ pub struct CreateFolderResult {
     pub metadata: DropboxEntry,
 }
 
-/// `files/search_v2` / `files/search/continue_v2` の応答（#1301）。
+/// The response of `files/search_v2` / `files/search/continue_v2` (#1301).
 ///
-/// `cursor` は `has_more` が真のときだけ意味を持つ。
+/// `cursor` is meaningful only when `has_more` is true.
 #[derive(Deserialize)]
 pub struct SearchV2Response {
     pub matches: Vec<SearchV2Match>,
@@ -84,7 +89,8 @@ pub struct SearchV2Match {
     pub metadata: SearchV2MatchMetadata,
 }
 
-/// `MetadataV2` union。`.tag` が `metadata` のときだけ実体を持つ（`deleted` 等は持たない）。
+/// The `MetadataV2` union. Only when `.tag` is `metadata` does it hold the actual item (`deleted`
+/// and the like do not).
 #[derive(Deserialize)]
 pub struct SearchV2MatchMetadata {
     #[serde(default)]
@@ -113,22 +119,24 @@ impl DropboxEntry {
             file_type,
             size: self.size,
             last_modified,
-            // 作成日時（#1500）は未供給。Dropbox のメタデータに「作成日時」に相当する項目は
-            // 無い（`client_modified` はクライアント側の更新日時であって作成日時ではない）。
+            // The creation time (#1500) is not supplied. Dropbox's metadata has no field that
+            // corresponds to a "creation time" (`client_modified` is the client-side modified
+            // time, not the creation time).
             created: None,
             attributes: 0,
             reparse_tag: 0,
-            // 所在（#1303）は再帰列挙する側だけが知る。通常の一覧では常に None。
+            // The location (#1303) is known only to the side that enumerates recursively. Always
+            // None in an ordinary listing.
             relative_dir: None,
-            // 細分種別（#1873）は持たない。Dropbox のパスコピーは `VirtualPath` が保持している
-            // webUrl をそのまま出すので、種別で綴りが変わらない。
+            // No subkind (#1873). Path copy for Dropbox emits the webUrl held by `VirtualPath` as
+            // is, so the spelling does not change by kind.
             subkind: None,
         }
     }
 }
 
-/// Dropbox path_display ("/Work/Projects/file.txt") を Web URL に変換する。
-/// 各セグメントを URL エンコードする。
+/// Converts a Dropbox path_display ("/Work/Projects/file.txt") into a Web URL.
+/// Each segment is URL-encoded.
 pub fn path_display_to_url(path_display: &str) -> String {
     let encoded = path_display
         .trim_start_matches('/')
@@ -143,17 +151,17 @@ pub fn path_display_to_url(path_display: &str) -> String {
     }
 }
 
-/// ファイルの項目 URL（`…/home/A/B/c.xlsx`）を、Dropbox Web がプレビューを開く形
-/// （`…/home/A/B?preview=c.xlsx`）へ整える（#858）。
+/// Shapes the item URL of a file (`…/home/A/B/c.xlsx`) into the form in which Dropbox Web opens a
+/// preview (`…/home/A/B?preview=c.xlsx`) (#858).
 ///
-/// Dropbox Web はフォルダーを表示して中の 1 件をプレビューする作りで、`/home/{親}` +
-/// `?preview={ファイル名}` がその deep link。項目 URL の各セグメントは
-/// [`path_display_to_url`] でパーセントエンコード済みなので、クエリ値としてもそのまま使える。
+/// Dropbox Web is built to display a folder and preview one item in it, and `/home/{parent}` +
+/// `?preview={file name}` is that deep link. Each segment of the item URL is already
+/// percent-encoded by [`path_display_to_url`], so it can be used as is as the query value too.
 pub fn file_preview_url(item_url: &str) -> String {
-    // Windows の PathBuf::join が "\" を挿入することがあるため "/" に正規化する。
+    // Windows' PathBuf::join may insert "\", so normalize to "/".
     let item_url = item_url.replace('\\', "/");
     match item_url.rsplit_once('/') {
-        // ルート直下のファイルでは親が `https://www.dropbox.com/home` そのものになる。
+        // For a file directly under the root, the parent is `https://www.dropbox.com/home` itself.
         Some((parent, name)) if !name.is_empty() && parent.starts_with(DROPBOX_HOME_URL) => {
             format!("{}?preview={}", parent, name)
         }
@@ -161,28 +169,31 @@ pub fn file_preview_url(item_url: &str) -> String {
     }
 }
 
-/// Dropbox Web URL から Dropbox API パスを取得する。
+/// Gets the Dropbox API path from a Dropbox Web URL.
 /// "https://www.dropbox.com/home/Work/Projects" → "/Work/Projects"
 /// "https://www.dropbox.com/home" → ""
 ///
-/// # 剥がせなかったら握り潰さずにエラーにする（#1800）
+/// # If the prefix cannot be stripped, return an error instead of swallowing it (#1800)
 ///
-/// 以前は `strip_prefix(DROPBOX_HOME_URL).unwrap_or("")` で、**「ルートである」と「前置が
-/// 違って剥がせなかった」を同じ空文字列へ畳んでいた**。空文字列は Dropbox API のルート指定
-/// そのものなので、`/home` 配下でない URL（共有リンク `…/scl/fi/…` など）を渡すと
-/// `files/list_folder` が**アカウントのルート**を列挙し、共有リンクを開いたつもりの利用者に
-/// 警告なしでアカウントのルートを見せていた（実機で対照ビルドと突き合わせて確認）。
+/// It used to be `strip_prefix(DROPBOX_HOME_URL).unwrap_or("")`, which **folded "it is the root"
+/// and "the prefix differed so it could not be stripped" into the same empty string**. The empty
+/// string is itself the Dropbox API's way of specifying the root, so passing a URL that is not
+/// under `/home` (a sharing link such as `…/scl/fi/…`) made `files/list_folder` enumerate **the
+/// account root**, showing the account root without a warning to a user who thought they had
+/// opened a sharing link (confirmed by comparing against a control build in-app).
 ///
-/// 入口（[`VirtualPath::from_string`](crate::domain::virtual_path::VirtualPath::from_string)）が
-/// 受ける非 `/home` は共有リンクだけになり（#1806）、それは列挙の入口で
+/// The only non-`/home` form the entry point
+/// ([`VirtualPath::from_string`](crate::domain::virtual_path::VirtualPath::from_string)) accepts
+/// is a sharing link (#1806), and at the entry point of the enumeration
 /// [`CloudProvider::resolve_sharing_url`](crate::infrastructure::rest_cloud_filesystem::CloudProvider::resolve_sharing_url)
-/// が正規パスへ差し替えてからここへ来る。つまりここへ届く綴りは `/home` 配下だけ——
-/// **解決を通らない動詞**（`get_metadata` / `delete` / `copy` を共有リンクへ直に向けた場合）
-/// だけが例外で、そのときはこの `Result` が握り潰しでなくエラーとして表に出る。
-/// `Result` にしてあるのは、**同じ握り潰しを二度と作らない**ため——呼び出し側に判別する
-/// 材料が無いことが欠陥の根だった。
+/// replaces it with a canonical path before it comes here. So the only spellings that reach here
+/// are under `/home` — the sole exception is a **verb that does not go through the resolution**
+/// (`get_metadata` / `delete` / `copy` aimed directly at a sharing link), and then this `Result`
+/// surfaces as an error instead of being swallowed. It is a `Result` so that **the same
+/// swallowing is never created again** — the root of the defect was that the caller had no
+/// material to tell the two apart.
 pub fn url_to_api_path(url: &str) -> Result<String, AppError> {
-    // Windows の PathBuf::join が "\" を挿入することがあるため "/" に正規化する
+    // Windows' PathBuf::join may insert "\", so normalize to "/"
     let normalized = url.replace('\\', "/");
     let path_part = normalized
         .strip_prefix(DROPBOX_HOME_URL)

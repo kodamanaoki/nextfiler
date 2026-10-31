@@ -15,50 +15,54 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::SystemTime;
 
-/// Box Content API v2 のベース URL
+/// The base URL of the Box Content API v2
 pub const BASE_URL: &str = "https://api.box.com/2.0";
-/// アップロード用のベース URL（本番のみ置換される）。
+/// The base URL for uploads (replaced only in production).
 const UPLOAD_BASE_URL: &str = "https://upload.box.com/api/2.0";
 
-/// 一覧・メタデータ取得で要求するフィールド。
+/// The fields requested when listing and fetching metadata.
 ///
-/// `modified_at` と `content_modified_at` の**両方**を要求する。読むのは後者だが、
-/// `web_link` はそれを持たず前者へフォールバックするため（#1847。`models.rs` 参照）。
+/// **Both** `modified_at` and `content_modified_at` are requested. What is read is the latter, but
+/// a `web_link` does not have it and falls back to the former (#1847; see `models.rs`).
 const ITEM_FIELDS: &str = "id,name,type,size,modified_at,content_modified_at,created_at";
-/// [`CloudProvider::resolve_virtual_path`] の祖先チェーン補完で要求するフィールド（#1778）。
+/// The fields requested when completing the ancestor chain of
+/// [`CloudProvider::resolve_virtual_path`] (#1778).
 ///
-/// **一覧（[`ITEM_FIELDS`]）とは分ける。** `path_collection` は 1 件ごとに祖先の配列を抱えるので、
-/// 1 ページ 1000 件返る `list_page` に足すと応答が丸ごと膨らむ。補完は 1 件ずつの要求なので、
-/// そちらにだけ載せる。サイズ・日時は所在の組み立てに要らないので落としてある。
+/// **Kept separate from the listing ([`ITEM_FIELDS`]).** `path_collection` carries an array of
+/// ancestors per item, so adding it to `list_page`, which returns 1000 items per page, would bloat
+/// the whole response. The completion is a request per item, so it is carried only there. The size
+/// and times are dropped because the location does not need them.
 const ANCESTOR_FIELDS: &str = "id,name,type,path_collection";
-/// 外部オープン（[`CloudProvider::browser_url`]）が要求するフィールド（#1859）。
+/// The fields requested by external open ([`CloudProvider::browser_url`]) (#1859).
 ///
-/// **要るのは種別だけ。** URL は id と種別だけで決まり、名前・サイズ・日時は使わない。
-/// `path_collection` を積んだ [`ANCESTOR_FIELDS`] を使い回すと、1 回開くたびに祖先の配列を
-/// 引くことになる。
+/// **Only the kind is needed.** The URL is decided by the id and the kind alone, and the name,
+/// size and times are not used. Reusing [`ANCESTOR_FIELDS`], which carries `path_collection`, would
+/// fetch the array of ancestors on every open.
 const BROWSER_FIELDS: &str = "id,type";
-/// 1 ページあたりの取得件数（Box の上限）。
+/// The number of items fetched per page (Box's upper limit).
 const PAGE_LIMIT: u64 = 1000;
-/// 検索（#1301）で要求するフィールド。
+/// The fields requested by a search (#1301).
 ///
-/// 一覧と違い **`path_collection` を足す**。検索は任意の深さから項目を返すので、
-/// 「場所」列（#1303）に出す所在を `parent` 1 段だけでは組み立てられない。
+/// Unlike the listing, **`path_collection` is added**. A search returns items from any depth, so
+/// the location shown in the "Location" column (#1303) cannot be built from the single `parent`
+/// level alone.
 const SEARCH_FIELDS: &str =
     "id,name,type,size,modified_at,content_modified_at,created_at,path_collection";
 
-/// 検索（#1301）の 1 ページあたり取得件数。`/search` の上限は 200 で、一覧の 1000 より小さい。
+/// The number of items fetched per page of a search (#1301). The upper limit of `/search` is 200,
+/// smaller than the listing's 1000.
 const SEARCH_PAGE_LIMIT: u64 = 200;
-/// 検索の offset 上限。これを超える要求は Box が 400 で拒否する。
+/// The upper limit of the search offset. Box rejects a request beyond this with a 400.
 const SEARCH_MAX_OFFSET: u64 = 10_000;
 
-/// アカウントのルート（id [`ROOT_ID`]）のアプリ側の綴り。ツリー・アドレス欄・タグ集約が
-/// 出しているのと同じ値で、Box が返すロケール依存の名前はここへ揃える
-/// （[`account_root_display_name`]）。
+/// The app-side spelling of the account root (id [`ROOT_ID`]). The same value that the tree, the
+/// address bar and tag aggregation show; the locale-dependent name that Box returns is matched to
+/// this ([`account_root_display_name`]).
 const ROOT_DISPLAY_NAME: &str = "Box";
 
-// ─── HTTP ユーティリティ ──────────────────────────────────────────────────────
+// ─── HTTP utilities ──────────────────────────────────────────────────────
 
-/// Box API レスポンスのステータスを確認し、エラーの場合はエラーを返す。
+/// Checks the status of a Box API response and returns an error if it is one.
 pub(crate) async fn check_box_response(
     response: reqwest::Response,
     context: &str,
@@ -73,30 +77,36 @@ pub(crate) async fn check_box_response(
     .await
 }
 
-/// 受け取ったパスから Box の item_id を取り出す。
+/// Extracts the Box item_id from the received path.
 ///
-/// 一覧アイテムの `FileItem.path` は `box://{id}` 形式で生成されるため、コピー元・削除・
-/// リネーム等でこの形式のまま渡ってくることがある。スキームを剥がして裸の id を返す。
-/// ナビゲーション経由（`VirtualPath::to_fs_path()`）の裸 id はそのまま返す（no-op）。
+/// The `FileItem.path` of a listed item is generated in the form `box://{id}`, so it may arrive in
+/// this form as is for copy sources, deletion, renaming and so on. The scheme is stripped and the
+/// bare id is returned. A bare id that came through navigation (`VirtualPath::to_fs_path()`) is
+/// returned as is (a no-op).
 pub(crate) fn extract_file_id(path: &Path) -> String {
     let s = path.to_string_lossy();
     s.strip_prefix("box://").unwrap_or(&s).to_string()
 }
 
-/// [`SystemTime`] を Box の `content_modified_at`（RFC 3339）へ直す。表現できない値なら `None`。
+/// Converts a [`SystemTime`] into Box's `content_modified_at` (RFC 3339). `None` for a value that
+/// cannot be represented.
 ///
-/// **秒未満を落とすこと**（#1847）。Box は秒未満を含む綴りを受け付けず、`2019-07-08T09:10:11.123Z`
-/// のような値に 400 `not a valid rfc 3339 formatted date` を返す（実測 2026-08-24）。Google Drive の
-/// [`to_drive_time`] が逆に秒未満まで渡すのは、あちらの `modifiedTime` がミリ秒を持ち読み側が
-/// それを保持するため（#1845）——**同じ「保つ」でも、丸めるべき側と丸めてはいけない側がある**。
+/// **Sub-seconds must be dropped** (#1847). Box does not accept a spelling that includes
+/// sub-seconds, and returns a 400 `not a valid rfc 3339 formatted date` for a value such as
+/// `2019-07-08T09:10:11.123Z` (measurement 2026-08-24). Google Drive's [`to_drive_time`] on the
+/// contrary passes even the sub-seconds, because Drive's `modifiedTime` has milliseconds and the
+/// reading side keeps them (#1845) — **even among those that "keep" the value, there is a side that
+/// should round and a side that must not**.
 ///
-/// 読み取り側（`parse_box_time`）が受ける Box の値は常に秒精度なので、読んで書き戻すだけの操作で
-/// 値が変わることはない。丸めが効くのは、利用者がタイムスタンプ変更ダイアログで秒未満を持つ値を
-/// 指定した場合と、ローカルから運んだ日時を書き戻す場合（#1827）。
+/// The Box values received by the reading side (`parse_box_time`) are always second-precision, so
+/// an operation that only reads and writes back never changes the value. The rounding takes effect
+/// when the user specifies a value with sub-seconds in the timestamp-change dialog, and when a
+/// date-time carried from local is written back (#1827).
 ///
-/// 丸めるのは**書式の側 1 か所**（`SecondsFormat::Secs`）。`from_timestamp` にも 0 を渡して
-/// 二重に落とすと、どちらを壊しても出力が変わらない——変異が両方とも素通りする。秒未満は
-/// ここまで運んでおいて、綴りにするところで落とす。
+/// The rounding is done at **one place, on the format side** (`SecondsFormat::Secs`). If 0 were
+/// also passed to `from_timestamp` to drop it twice, the output would not change whichever of the
+/// two were broken — the mutations would both slip through. Carry the sub-seconds up to here, and
+/// drop them where the spelling is produced.
 ///
 /// [`to_drive_time`]: crate::infrastructure::google_drive_filesystem
 fn to_box_time(t: SystemTime) -> Option<String> {
@@ -105,30 +115,31 @@ fn to_box_time(t: SystemTime) -> Option<String> {
         .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
 }
 
-/// `upload.box.com` のアップロード用ベース URL を導出する。
+/// Derives the base URL for uploads on `upload.box.com`.
 ///
-/// 本番では `https://api.box.com/2.0` → `https://upload.box.com/api/2.0` に置換する。
-/// テストでは `base_url` がモックサーバー URL のため置換は no-op となり、同一サーバーへ
-/// アップロードが向かう（Google Drive writer と同方針）。
+/// In production it replaces `https://api.box.com/2.0` with `https://upload.box.com/api/2.0`. In
+/// tests `base_url` is the mock server URL, so the replacement is a no-op and the upload goes to
+/// the same server (the same policy as the Google Drive writer).
 pub(crate) fn upload_base(base_url: &str) -> String {
     base_url.replace(BASE_URL, UPLOAD_BASE_URL)
 }
 
-/// Box のアイテム種別＝**エンドポイントの族**（#1858）。
+/// The Box item kind = the **endpoint family** (#1858).
 ///
-/// Box の id は種別を持たず、取得も更新も削除もコピーも族ごとに URL が分かれる。しかも
-/// アプリが受け取るのは `box://{id}` だけで種別を運んでいないので、**当たるまで順に試す**しかない。
-/// 試す順と「最後まで 404 だったときの答え」を 1 か所に集めたのが [`try_item_kinds`]。
+/// A Box id carries no kind, and get, update, delete and copy all have a different URL per family.
+/// Moreover the app receives only `box://{id}` and does not carry the kind, so there is no choice
+/// but to **try in turn until one hits**. [`try_item_kinds`] gathers in one place the order to try
+/// and "the answer when it was 404 to the very end".
 #[derive(Clone, Copy)]
 enum ItemKind {
     File,
     Folder,
-    /// ブックマーク。Box Web から普通に作れて一覧に並ぶ（#1858）。
+    /// A bookmark. It can be created ordinarily from Box Web and lines up in listings (#1858).
     WebLink,
 }
 
 impl ItemKind {
-    /// URL のリソース部（`/{segment}/{id}`）。
+    /// The resource part of the URL (`/{segment}/{id}`).
     fn segment(self) -> &'static str {
         match self {
             ItemKind::File => "files",
@@ -137,11 +148,12 @@ impl ItemKind {
         }
     }
 
-    /// `DELETE` に付けるクエリ。フォルダーだけ配下ごと消す指定が要る。
+    /// The query attached to `DELETE`. Only a folder needs the specification to delete it together
+    /// with what is under it.
     ///
-    /// **ワイルドカードで受けない。** 族を足したときに「配下を持つか」を既定で答えてしまうと、
-    /// 配下を持たない種別へ `recursive=true` を引きずるか、その逆になる。網羅させて、
-    /// 新しい族はここで決めさせる。
+    /// **Not taken by a wildcard.** If, when a family is added, "does it have contents" were
+    /// answered by default, `recursive=true` would be dragged onto a kind that has no contents, or
+    /// the reverse. Make the match exhaustive, so that a new family has to decide here.
     fn delete_query(self) -> &'static str {
         match self {
             ItemKind::Folder => "?recursive=true",
@@ -150,34 +162,39 @@ impl ItemKind {
     }
 }
 
-/// 種別不明の id に対して試す順（`files` 先行）。更新・削除・コピーが使う。
+/// The order to try for an id of unknown kind (`files` first). Used by update, delete and copy.
 ///
-/// **`WebLink` は必ず最後**（#1858）。ブックマークは稀なので、ここに 3 族目を足しても
-/// ファイル 1 往復・フォルダー 2 往復は据え置きで、増えるのは web_link のときだけ。
+/// **`WebLink` must be last** (#1858). Bookmarks are rare, so even with a third family added here,
+/// one round trip for a file and two for a folder stay as they were; the increase is only for a
+/// web_link.
 const KINDS_FILE_FIRST: [ItemKind; 3] = [ItemKind::File, ItemKind::Folder, ItemKind::WebLink];
-/// 種別不明の id に対して試す順（`folders` 先行）。[`fetch_entry`] が使う。
+/// The order to try for an id of unknown kind (`folders` first). Used by [`fetch_entry`].
 const KINDS_FOLDER_FIRST: [ItemKind; 3] = [ItemKind::Folder, ItemKind::File, ItemKind::WebLink];
-/// 更新日時の書き換え（[`CloudProvider::update_modified_time`]）だけが使う 2 族（#1858）。
+/// The two families used only by rewriting the modified time
+/// ([`CloudProvider::update_modified_time`]) (#1858).
 ///
-/// **`WebLink` を入れてはならない。** `PUT /web_links/{id}` に `content_modified_at` を載せると
-/// **200 を返すが黙って無視される**（実測 2026-08-24・#1847）ので、ここに足すと「成功と出るのに
-/// 変わらない」という #1828 と同じ形になる。web_link は
-/// [`CloudProvider::update_modified_time`] が [`AppError::Unsupported`] へ落とす。
+/// **`WebLink` must not be included.** Putting `content_modified_at` on `PUT /web_links/{id}`
+/// **returns 200 but is silently ignored** (measurement 2026-08-24, #1847), so adding it here
+/// would take the same form as #1828, "it says success but nothing changes".
+/// [`CloudProvider::update_modified_time`] drops a web_link to [`AppError::Unsupported`].
 const KINDS_TIMESTAMP: [ItemKind; 2] = [ItemKind::File, ItemKind::Folder];
 
-/// `kinds` の順に要求を撃ち、**404 なら次の族へ**進む（#1858）。
+/// Fires requests in the order of `kinds`, and **on a 404 moves on to the next family** (#1858).
 ///
-/// 404 で次へ進むのは「その族の URL では見つからない」だけで、他の族で見つかる余地があるため。
-/// **最後の族まで 404 なら [`AppError::PathNotFound`]** を返す——ここを
-/// [`check_box_response`] に通すと Box の生 JSON を載せた `BoxError` になり、「消えた項目」と
-/// 「Box 側の異常」が同じ顔をする。
+/// It moves on at a 404 because that only means "not found at the URL of that family" and there is
+/// room for it to be found in another family. **If it is 404 up to the last family,
+/// [`AppError::PathNotFound`]** is returned — passing this through [`check_box_response`] would
+/// give a `BoxError` carrying Box's raw JSON, and a "vanished item" and a "Box-side anomaly" would
+/// look the same.
 ///
-/// 載せるのは裸の id ではなく `box://{id}`。この値は「パスが見つかりません: {message}」として
-/// **利用者にそのまま出る**ので、[`FileItem::path`](crate::domain::file_system::FileItem::path) と
-/// 同じ綴りにする——裸の数字だけでは何を指しているのか読み取れない。
+/// What is carried is `box://{id}`, not the bare id. This value is **shown to the user as is** as
+/// "Path not found: {message}", so it takes the same spelling as
+/// [`FileItem::path`](crate::domain::file_system::FileItem::path) — a bare number alone does not
+/// tell what it points at.
 ///
-/// 継続の判定は**残りがあるかどうか**で行う。先頭の族名を決め打ちで書くと（3 族に増える前の形）、
-/// 族を足したときに最後の腕が黙って握り潰される。
+/// Whether to continue is judged by **whether anything remains**. Writing the first family name
+/// hard-coded (the form before it grew to 3 families) would silently swallow the last arm when a
+/// family is added.
 fn item_not_found(id: &str) -> AppError {
     AppError::PathNotFound(format!("box://{id}"))
 }
@@ -197,27 +214,30 @@ where
         let resp = send(kind).await?;
         if resp.status() == reqwest::StatusCode::NOT_FOUND {
             if !rest.as_slice().is_empty() {
-                continue; // その族には無い → 次の族で試す
+                continue; // not in that family -> try the next family
             }
             return Err(item_not_found(id));
         }
         return check_box_response(resp, context).await;
     }
-    // 空の `kinds` を渡されたときの終端。「全族 404」の答えはループの中にある。
+    // The terminal for when an empty `kinds` is passed. The answer for "404 in every family" is
+    // inside the loop.
     Err(item_not_found(id))
 }
 
-/// `kinds` の順に `GET /{kind}/{id}` を試して `BoxEntry` を返す。
+/// Tries `GET /{kind}/{id}` in the order of `kinds` and returns a `BoxEntry`.
 ///
-/// Box は id だけでは種別を判別できず取得エンドポイントが分かれるため、当たるまで順に試す
-/// （[`try_item_kinds`]）。`web_link` は `fields=` に `size` / `content_modified_at` を含めても
-/// 返さないが、[`BoxEntry`] の既定（0 / `None` → `modified_at` へフォールバック）で吸収できる
-/// （実測 2026-08-24・#1858）。`path_collection` は返るので所在の補完もそのまま効く。
+/// Box cannot tell the kind from an id alone and the get endpoints are separate, so it tries in
+/// turn until one hits ([`try_item_kinds`]). A `web_link` does not return `size` /
+/// `content_modified_at` even if they are included in `fields=`, but this can be absorbed by the
+/// defaults of [`BoxEntry`] (0 / `None` -> fallback to `modified_at`) (measurement 2026-08-24,
+/// #1858). `path_collection` is returned, so the completion of the location works as is.
 ///
-/// **試す族は呼び出し側が渡す**（#1859）。一覧・メタデータは折り返しの多いフォルダーを
-/// 先に当てたいが、外部オープン（[`CloudProvider::browser_url`]）はディレクトリを弾いた
-/// 後から呼ばれるのでファイル先行のほうが往復が減る。既定を持たせると、増えた呼び出し口が
-/// 自分に合わない順を黙って引く。
+/// **The families to try are passed by the caller** (#1859). For listing and metadata, it is
+/// desirable to hit a folder, which has many redirections, first; but external open
+/// ([`CloudProvider::browser_url`]) is called after directories have been rejected, so trying
+/// files first needs fewer round trips. If a default were provided, a newly added call site would
+/// silently draw an order that does not suit it.
 async fn fetch_entry(
     http: &CloudHttp<'_>,
     kinds: &[ItemKind],
@@ -247,11 +267,11 @@ async fn fetch_entry(
         .map_err(|e: reqwest::Error| AppError::BoxError(format!("JSON parse error: {}", e)))
 }
 
-/// `kinds` の順に `PUT /{kind}/{id}` を試し、JSON ボディで属性を更新する。
-/// rename（`name`）・move（`parent.id`）・更新日時（`content_modified_at`）で共用する。
+/// Tries `PUT /{kind}/{id}` in the order of `kinds`, and updates attributes with a JSON body.
+/// Shared by rename (`name`), move (`parent.id`) and the modified time (`content_modified_at`).
 ///
-/// **試す族は呼び出し側が渡す**（#1858）。rename / move は 3 族すべてに効くが、更新日時だけは
-/// `web_links` を外さなければならない（[`KINDS_TIMESTAMP`] 参照）。
+/// **The families to try are passed by the caller** (#1858). rename / move work on all 3
+/// families, but only the modified time must exclude `web_links` (see [`KINDS_TIMESTAMP`]).
 async fn update_item(
     http: &CloudHttp<'_>,
     kinds: &[ItemKind],
@@ -275,17 +295,20 @@ async fn update_item(
     .map(|_| ())
 }
 
-/// その id が `web_link`（Box のブックマーク）か（#1847 レビュー P2）。
+/// Whether the id is a `web_link` (a Box bookmark) (#1847 review P2).
 ///
-/// 本命の要求が失敗したときだけ呼ぶ。**存在しない id と「在るが files でも folders でもない
-/// id」を区別する**ためのもので、前者は元のエラーのまま、後者は `Unsupported` へ落とす。
+/// Called only when the main request fails. It exists to **tell an id that does not exist from an
+/// id that exists but is neither a file nor a folder**; the former keeps the original error and
+/// the latter drops to `Unsupported`.
 ///
-/// 判定できないとき（通信失敗・その他のステータス）は `false`。元のエラーを保つほうが安全で、
-/// 「非対応」と言い切るには web_link だと確かめられている必要がある。
+/// When it cannot be determined (a communication failure or another status), `false`. Keeping the
+/// original error is safer, and to state flatly "not supported" it must have been confirmed to be
+/// a web_link.
 ///
-/// **[`CloudHttp`] ではなく素の 3 つを取る**（#1864）。`open_read` の判定はダウンロード
-/// スレッド（`'static` のクロージャ）で走るので、借用の束を持ち込めない。同じ判定を 2 つ
-/// 書き分けると、片方だけ綴りが変わっても出力が同じで気付けない。
+/// **It takes the bare three values, not a [`CloudHttp`]** (#1864). The determination in
+/// `open_read` runs on the download thread (a `'static` closure), so it cannot take in a bundle of
+/// borrows. If the same determination were written twice separately, a change of spelling in only
+/// one of them would go unnoticed because the output is the same.
 pub(crate) async fn is_web_link(
     client: &reqwest::Client,
     base_url: &str,
@@ -303,8 +326,8 @@ pub(crate) async fn is_web_link(
     resp.status().is_success()
 }
 
-/// 409 の本文が `code == "item_name_in_use"`（同じ親に同名の項目がある）か（#2627）。
-/// 文字列の部分一致ではなく JSON の `code` フィールドで判定する。
+/// Whether the body of a 409 has `code == "item_name_in_use"` (a same-named item exists in the
+/// same parent) (#2627). Judged by the JSON `code` field, not by a partial string match.
 fn is_item_name_in_use_body(body: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(body)
         .ok()
@@ -312,12 +335,14 @@ fn is_item_name_in_use_body(body: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// ごみ箱の項目を元の親へ戻す（`POST /{kind}/{id}`、#2713）。
+/// Restores an item in the trash to its original parent (`POST /{kind}/{id}`, #2713).
 ///
-/// 実測 2026-10-21: 成功は 201（id 不変・フォルダーは中身ごと）。元の親に同名があれば 409
-/// `item_name_in_use`、親もごみ箱にあれば 400、すでに生きている項目へは 403。
-/// [`try_item_kinds`] は 404 以外を [`check_box_response`] へ通して 409 / 403 を区別できないので、
-/// 「404 なら次の族、全族 404 なら [`item_not_found`]」の規則だけを守る専用ループにしている。
+/// Measurement 2026-10-21: success is 201 (id unchanged; a folder together with its contents). If
+/// a same-named item exists in the original parent, 409 `item_name_in_use`; if the parent is in the
+/// trash too, 400; for an item that is already live, 403. [`try_item_kinds`] passes everything but
+/// 404 through [`check_box_response`] and so cannot tell 409 / 403 apart, so this is a dedicated
+/// loop that keeps only the rule "on a 404 the next family, on a 404 in every family
+/// [`item_not_found`]".
 async fn restore_trashed_item(http: &CloudHttp<'_>, id: &str) -> Result<(), AppError> {
     let mut rest = KINDS_FILE_FIRST.iter();
     while let Some(&kind) = rest.next() {
@@ -332,7 +357,7 @@ async fn restore_trashed_item(http: &CloudHttp<'_>, id: &str) -> Result<(), AppE
         let status = resp.status();
         if status == reqwest::StatusCode::NOT_FOUND {
             if !rest.as_slice().is_empty() {
-                continue; // その族には無い → 次の族で試す
+                continue; // not in that family -> try the next family
             }
             return Err(item_not_found(id));
         }
@@ -342,7 +367,8 @@ async fn restore_trashed_item(http: &CloudHttp<'_>, id: &str) -> Result<(), AppE
         if status == reqwest::StatusCode::CONFLICT {
             let body = resp.text().await.unwrap_or_default();
             if is_item_name_in_use_body(&body) {
-                // 元の親に同名がある。ごみ箱側の名前を添える（取れなければ id）。
+                // A same-named item exists in the original parent. Attach the name on the trash
+                // side (the id if it cannot be obtained).
                 let name = trashed_item_name(http, kind, id)
                     .await
                     .unwrap_or_else(|| format!("box://{id}"));
@@ -353,7 +379,8 @@ async fn restore_trashed_item(http: &CloudHttp<'_>, id: &str) -> Result<(), AppE
             )));
         }
         if status == reqwest::StatusCode::FORBIDDEN {
-            // 外で戻された項目へ POST すると 403。いま生きているなら目的は達している。
+            // POSTing to an item that was restored from outside gives a 403. If it is live now,
+            // the purpose has already been achieved.
             if item_is_active(http, kind, id).await {
                 return Ok(());
             }
@@ -363,7 +390,7 @@ async fn restore_trashed_item(http: &CloudHttp<'_>, id: &str) -> Result<(), AppE
     Err(item_not_found(id))
 }
 
-/// `GET /{kind}/{id}/trash?fields=name` でごみ箱内の項目名を取る。
+/// Gets the name of an item in the trash with `GET /{kind}/{id}/trash?fields=name`.
 async fn trashed_item_name(http: &CloudHttp<'_>, kind: ItemKind, id: &str) -> Option<String> {
     let resp = http
         .client
@@ -384,7 +411,7 @@ async fn trashed_item_name(http: &CloudHttp<'_>, kind: ItemKind, id: &str) -> Op
     v["name"].as_str().map(str::to_string)
 }
 
-/// `GET /{kind}/{id}?fields=item_status` が 200 で `active`（ごみ箱の外で生きている）か。
+/// Whether `GET /{kind}/{id}?fields=item_status` is 200 with `active` (live outside the trash).
 async fn item_is_active(http: &CloudHttp<'_>, kind: ItemKind, id: &str) -> bool {
     let Ok(resp) = http
         .client
@@ -409,11 +436,13 @@ async fn item_is_active(http: &CloudHttp<'_>, kind: ItemKind, id: &str) -> bool 
         .is_some_and(|v| v["item_status"].as_str() == Some("active"))
 }
 
-/// マルチパート simple upload を実行し、作成・更新されたファイルのレスポンスを返す。
-/// `attributes` を渡すと multipart の `attributes` パートとして先に送る（新規作成用）。
+/// Performs a multipart simple upload and returns the response for the created or updated file.
+/// When `attributes` is passed, it is sent first as the multipart `attributes` part (for new
+/// creation).
 ///
-/// 新規作成（`attributes` あり）で同名が既にあると Box は 409 `item_name_in_use` を返し、既存の
-/// 中身は変わらない（実測 2026-10-13）。これは `AppError::AlreadyExists(name)` にする（#2627）。
+/// On new creation (with `attributes`), if a same-named item already exists Box returns a 409
+/// `item_name_in_use` and the existing content does not change (measurement 2026-10-13). This is
+/// turned into `AppError::AlreadyExists(name)` (#2627).
 async fn multipart_upload(
     http: &CloudHttp<'_>,
     url: &str,
@@ -457,7 +486,8 @@ async fn multipart_upload(
         .map_err(|e: reqwest::Error| AppError::BoxError(format!("JSON parse error: {}", e)))
 }
 
-/// chunked upload セッションを開始し、セッション情報（id・part_size・実エンドポイント）を返す。
+/// Starts a chunked upload session and returns the session information (id, part_size, the actual
+/// endpoints).
 pub(crate) async fn create_upload_session(
     http: &CloudHttp<'_>,
     file_id: &str,
@@ -483,48 +513,54 @@ pub(crate) async fn create_upload_session(
         .map_err(|e: reqwest::Error| AppError::BoxError(format!("JSON parse error: {}", e)))
 }
 
-// ─── CloudProvider 実装 ──────────────────────────────────────────────────────
+// ─── CloudProvider implementation ──────────────────────────────────────────────────────
 
-/// 検索ヒットの所在を、検索起点から見た相対表示パスへ組む（#1301 / #1303）。
-/// 起点直下なら `None`（「場所」列は空欄）。
+/// Builds the location of a search hit into a relative display path as seen from the search origin
+/// (#1301 / #1303). Directly under the origin it is `None` (the "Location" column is blank).
 ///
-/// Box の検索結果は id しか返さず、`path_collection`（ルートから直接の親まで）が唯一の
-/// 手掛かり。**起点 id より後ろの名前だけ**を繋ぐ——起点自身とその上を含めると、利用者が
-/// 見ている場所より上の階層まで列に出る。
+/// Box's search results return only an id, and `path_collection` (from the root to the direct
+/// parent) is the only clue. **Only the names after the origin id** are joined — including the
+/// origin itself and what is above it would make the column show levels above the place the user
+/// is looking at.
 ///
-/// **名前をそのままセグメントとして渡す**（#1645）。`path_collection` は名前が既に離散して
-/// いるので、連結してから割り直す必要がない——連結した文字列を割る形は、名前に区切りを含める
-/// FS で境界を失う（[`RelativeLocation`] を参照）。
+/// **Names are passed as segments as they are** (#1645). `path_collection` already has the names
+/// discrete, so there is no need to join and split again — the form that splits a joined string
+/// loses the boundary on an FS whose names may contain the separator (see [`RelativeLocation`]).
 ///
-/// # 起点がチェーンに無いときは「絶対所在」にする（#1819）
+/// # When the origin is not in the chain, make it an "absolute location" (#1819)
 ///
-/// `ancestor_folder_ids` の外から返る結果は、実アカウントへのプローブでは**一度も観測でき
-/// なかった**——`ancestor_folder_ids=X` は X 自身すら返さず、返る結果はすべてルート
-/// （id `0`）から起点を通るチェーンを持ち、`path_collection.total_count` と `entries` の
-/// 長さも一致した（切り詰め無し）。Box の API リファレンスは `path_collection` を
-/// "starting at the root" とだけ書き、切り詰めやコラボレーターでの見え方は**何も保証して
-/// いない**ので、腕そのものは残す。
+/// A result returned from outside `ancestor_folder_ids` was **never observed** in probes against a
+/// real account — `ancestor_folder_ids=X` does not even return X itself, every result returned has
+/// a chain that passes through the origin starting from the root (id `0`), and the lengths of
+/// `path_collection.total_count` and `entries` also matched (no truncation). The Box API reference
+/// says only "starting at the root" about `path_collection` and **guarantees nothing** about
+/// truncation or how it looks to collaborators, so the arm itself is kept.
 ///
-/// **残すが `None` にはしない。** `None` は「場所＝検索起点そのもの」を表す既存の契約
-/// （`item_model::compute_roles`）なので、起点の配下でない項目にそれを返すと「起点直下に
-/// ある」と黙って言うことになる。綴りが違うより悪い。
+/// **It is kept but never made `None`.** `None` is the existing contract meaning "location = the
+/// search origin itself" (`item_model::compute_roles`), so returning it for an item that is not
+/// under the origin would silently say "it is directly under the origin". That is worse than a
+/// different spelling.
 ///
-/// 返すのは [`RelativeLocation::absolute`] の**絶対所在**で、相対所在
-/// （[`RelativeLocation::new`]）にはしない。理由は 2 つあり、どちらも表示だけの話ではない。
+/// What is returned is the **absolute location** of [`RelativeLocation::absolute`], not a relative
+/// location ([`RelativeLocation::new`]). There are two reasons, and neither is only a matter of
+/// display.
 ///
-/// 1. **頭はフォルダー名ではない。** Box が `path_collection` の先頭に返すルート名は
-///    アカウントのロケール依存で（実測では `すべてのファイル`、英語アカウントでは
-///    `All Files`）、ツリー・アドレス欄・タグ集約が出す `Box` と食い違う。
-///    [`account_root_display_name`] を通して綴りを 1 つに揃える。**頭がアカウントのルート
-///    とは限らない**（ごみ箱 = id `1`。#1821）が、そのときは Box が返した名前をそのまま置く
-///    ——`None` は「所在＝起点そのもの」で塞がっており、揃える相手のアプリ側の綴りも無い。
-///    名前が空の頭は id で代替する。空文字の頭は絶対所在を相対所在へ落としてしまい、
-///    同じ「起点そのもの」の嘘へ回り込むため。
-/// 2. **相対のまま渡すと階層再現コピーが宛先に作ってしまう。** 相対所在は表示専用ではなく、
-///    階層再現コピー / 移動（#1645）が宛先の下に切るサブフォルダーの列そのもの
-///    （`TransferSource::with_rel_dir`）。ルートから始まる絶対チェーンを相対として渡すと、
-///    宛先に `すべてのファイル\…` というフォルダーが実際に作られる。絶対所在は
-///    `placement_segments` が明示的に落とすので、この誤配置が構造として起きない（#1772）。
+/// 1. **The head is not a folder name.** The root name that Box returns at the head of
+///    `path_collection` depends on the account's locale (`すべてのファイル` in a measurement, and
+///    `All Files` for an English account) and disagrees with the `Box` that the tree, the address
+///    bar and tag aggregation show. The spelling is unified to one through
+///    [`account_root_display_name`]. **The head is not necessarily the account root** (the trash =
+///    id `1`; #1821), but in that case the name Box returned is put as is — `None` is already
+///    taken by "location = the origin itself", and there is no app-side spelling to match to. A
+///    head whose name is empty is replaced by the id. An empty-string head would drop an absolute
+///    location to a relative one, and wrap around to the same lie of "the origin itself".
+/// 2. **If passed as relative, hierarchy-reproducing copy creates it at the destination.** A
+///    relative location is not display-only; it is the very list of subfolders that
+///    hierarchy-reproducing copy / move (#1645) cuts under the destination
+///    (`TransferSource::with_rel_dir`). If an absolute chain starting from the root were passed as
+///    relative, a folder named `すべてのファイル\…` would actually be created at the destination.
+///    An absolute location is explicitly dropped by `placement_segments`, so this misplacement
+///    cannot structurally happen (#1772).
 fn search_relative_dir(entry: &BoxEntry, base_id: &str) -> Option<RelativeLocation> {
     let entries = &entry.path_collection.as_ref()?.entries;
     let names_from = |from: usize| -> Vec<Arc<str>> {
@@ -535,9 +571,10 @@ fn search_relative_dir(entry: &BoxEntry, base_id: &str) -> Option<RelativeLocati
             .map(Arc::from)
             .collect()
     };
-    // 所在フォルダーの正規ロケーション（#1947）。名前の列とは別の材料で、`id:name` の対が
-    // 要る場所の限定（#1455）の判定に使う。組めなければ `None` のままでよい——後段は
-    // 基点で代表する側へ倒れる。
+    // The canonical location of the location folder (#1947). A material separate from the list of
+    // names, used for the determination of limiting by location (#1455), which needs `id:name`
+    // pairs. If it cannot be built, `None` is fine — the later stage falls back to the side that
+    // represents it by the base.
     let location = search_parent_location(entries);
     match entries.iter().position(|p| p.id == base_id) {
         Some(i) => RelativeLocation::new(names_from(i + 1), CLOUD_LOCATION_SEPARATOR)
@@ -546,11 +583,12 @@ fn search_relative_dir(entry: &BoxEntry, base_id: &str) -> Option<RelativeLocati
             let head = entries.first()?;
             let head_name = match account_root_display_name(head) {
                 Some(app_name) => app_name,
-                // 空文字を渡すと [`RelativeLocation::absolute`] は**相対所在へ落ちる**
-                // （`new` と同じ扱い）。頭より下が無ければそのまま `None`＝「所在は起点
-                // そのもの」に化けるので、綴りが違うどころではない嘘になる（#1819）。
-                // `name` は `#[serde(default)]` なので応答が欠けば空になりうる。名乗れない
-                // ときは id を出して、**絶対所在であること**だけは保つ。
+                // Passing an empty string makes [`RelativeLocation::absolute`] **drop to a
+                // relative location** (the same treatment as `new`). If nothing is below the head
+                // it becomes `None` = "the location is the origin itself" as is, which is a lie
+                // far beyond a difference of spelling (#1819). `name` is `#[serde(default)]`, so
+                // it can be empty if the response lacks it. When it cannot name itself, emit the
+                // id, and keep at least **that it is an absolute location**.
                 None if head.name.is_empty() => head.id.as_str(),
                 None => head.name.as_str(),
             };
@@ -560,17 +598,19 @@ fn search_relative_dir(entry: &BoxEntry, base_id: &str) -> Option<RelativeLocati
     }
 }
 
-/// 検索ヒットの**所在フォルダー**の正規ロケーション（#1947）。組めないなら `None`。
+/// The canonical location of the **location folder** of a search hit (#1947). `None` if it cannot
+/// be built.
 ///
-/// `path_collection` はルートから直接の親までなので、チェーンの全体がそのまま所在フォルダー
-/// を指す。[`BoxProvider::resolve_virtual_path`] と同じ規則で組む——**頭がアカウントのルート
-/// であることまで確かめる**（#1821。ごみ箱は id `1` を頭に持ち、同じ形のチェーンが返る）。
-/// ルートまで揃わないチェーンは組まない: 途中から始まる絶対パスは自己整合してしまい、
-/// 受け取り側の照合では気付けないまま「そこにある」と嘘をつく（#1778）。
+/// `path_collection` runs from the root to the direct parent, so the whole chain points as is at
+/// the location folder. It is built by the same rule as [`BoxProvider::resolve_virtual_path`] —
+/// **it even checks that the head is the account root** (#1821; the trash has id `1` at its head,
+/// and a chain of the same shape is returned). A chain that does not reach the root is not built:
+/// an absolute path that starts midway is self-consistent, and tells the lie "it is there" without
+/// the matching on the receiving side being able to notice (#1778).
 ///
-/// 頭の綴りを [`account_root_display_name`] で揃えるのは表示のためではない。この値は
-/// 場所の限定（#1455）と**接頭辞一致で突き合わせる**ので、ロケール依存の
-/// `すべてのファイル` が混ざると一致しなくなる。
+/// Unifying the spelling of the head with [`account_root_display_name`] is not for display. This
+/// value is **matched by prefix** against the limiting by location (#1455), so a mix of the
+/// locale-dependent `すべてのファイル` would stop it from matching.
 fn search_parent_location(entries: &[BoxParent]) -> Option<VirtualPath> {
     let root_name = account_root_display_name(entries.first()?)?;
     let mut chain: Vec<(String, String)> = Vec::with_capacity(entries.len());
@@ -579,14 +619,15 @@ fn search_parent_location(entries: &[BoxParent]) -> Option<VirtualPath> {
     Some(VirtualPath::Box { segments: chain })
 }
 
-/// Box 固有点を実装する provider。
+/// The provider that implements what is specific to Box.
 ///
-/// Box はフラット id 系（`box://{id}`、ルート `"0"`）で、id だけでは file/folder を判別
-/// できないため、取得・更新・削除・コピーの各操作で `/folders`↔`/files` の 404
-/// フォールバックを行う。ページングは offset + total_count、アップロードは
-/// session API（可変 part_size）＋ [`BoxChunkStrategy`](crate::infrastructure::chunk_uploader::BoxChunkStrategy)。
-/// これらの差異を provider 内に隠蔽し、共通ボディ（件数ループ・全ページ収集・ブリッジ）は
-/// [`RestCloudFileSystem`] が担う。
+/// Box is a flat-id kind (`box://{id}`, root `"0"`), and an id alone does not tell a file from a
+/// folder, so each of the get, update, delete and copy operations performs the `/folders`↔`/files`
+/// 404 fallback. Paging is offset + total_count, and upload is the session API (variable
+/// part_size) plus
+/// [`BoxChunkStrategy`](crate::infrastructure::chunk_uploader::BoxChunkStrategy). These
+/// differences are hidden inside the provider, and the common body (the count loop, all-page
+/// collection, the bridge) is owned by [`RestCloudFileSystem`].
 pub struct BoxProvider;
 
 impl CloudProvider for BoxProvider {
@@ -598,7 +639,7 @@ impl CloudProvider for BoxProvider {
         BASE_URL.to_string()
     }
 
-    // ─── 読み取り操作 ─────────────────────────────────────────────────────
+    // ─── Read operations ─────────────────────────────────────────────────────
 
     async fn list_page<'a>(
         &'a self,
@@ -607,7 +648,7 @@ impl CloudProvider for BoxProvider {
         cursor: Option<String>,
     ) -> Result<(Vec<FileItem>, Option<String>), AppError> {
         let folder_id = extract_file_id(parent);
-        // フラット id 系の cursor は offset を文字列で載せる（None は最初のページ = 0）。
+        // The cursor of a flat-id kind carries the offset as a string (None is the first page = 0).
         let offset: u64 = cursor.as_deref().and_then(|s| s.parse().ok()).unwrap_or(0);
 
         let url = format!(
@@ -641,19 +682,22 @@ impl CloudProvider for BoxProvider {
         Ok((items, next))
     }
 
-    /// `GET /2.0/search` は `ancestor_folder_ids` で配下限定検索ができるので、起点は問わない。
+    /// `GET /2.0/search` can do a search limited to what is under `ancestor_folder_ids`, so the
+    /// origin does not matter.
     fn supports_search(&self, _base: &Path, query: &SearchQuery) -> bool {
         query.server_search_needle().is_some()
     }
 
-    /// 検索の 1 ページ（offset ページネーション）。
+    /// One page of a search (offset pagination).
     ///
-    /// **`content_types` を内容条件の有無で切り替える。** 既定は名前・説明・本文・コメント・
-    /// タグの全部が対象で、名前だけの検索でも本文一致が混ざる。名前条件は `SearchMatcher` で
-    /// 再照合されるため誤って出ることはないが、無駄な往復とページ送りが増える。
+    /// **`content_types` is switched by whether there is a content condition.** By default the
+    /// name, description, body text, comments and tags are all targets, so even a name-only search
+    /// gets body-text matches mixed in. The name condition is matched again by `SearchMatcher`, so
+    /// nothing wrong is shown, but useless round trips and page turns increase.
     ///
-    /// **offset は 10000 で頭打ち**（超えると Box が 400 を返す）。そこまで来たら打ち切る——
-    /// 400 を出して検索全体を失敗させるより、取れた分を返して止まるほうが実害が小さい。
+    /// **The offset is capped at 10000** (Box returns a 400 beyond it). When it gets that far, cut
+    /// off — stopping after returning what could be obtained does less actual harm than raising a
+    /// 400 and failing the whole search.
     async fn search_page<'a>(
         &'a self,
         http: &'a CloudHttp<'a>,
@@ -723,16 +767,18 @@ impl CloudProvider for BoxProvider {
         Ok(entry.to_file_item())
     }
 
-    // ─── 書き込み操作 ─────────────────────────────────────────────────────
+    // ─── Write operations ─────────────────────────────────────────────────────
 
-    /// **名前は割り戻さない**（#1855）。Box は名前に `/` `\` を許さないので Drive のような
-    /// 実害は無いが、**弾くのはサーバーの仕事**——連結した綴りを割り戻す形だと、その名前が
-    /// 400 で拒まれる代わりに黙って別の親（存在しない id）を指すことになる。名前は
-    /// [`create_file`](Self::create_file) と同じくそのまま送る。
+    /// **The name is not split back** (#1855). Box does not allow `/` `\` in a name, so there is
+    /// no actual harm like Drive's, but **rejecting is the server's job** — with a form that splits
+    /// the joined spelling back, instead of that name being rejected with a 400 it would silently
+    /// point at a different parent (a nonexistent id). The name is sent as is, the same as
+    /// [`create_file`](Self::create_file).
     ///
-    /// **空名のガードは [`WritableFileSystem::create_dir`] の関門（#1871）と二重に見えるが、
-    /// 守っている窓が違う。** `RestCloudFileSystem::copy_tree` は器を作るのにこの
-    /// `create_dir` を**直に**呼ぶので、FS 層の関門はそこへ届かない。
+    /// **The empty-name guard looks like a duplicate of the gate of
+    /// [`WritableFileSystem::create_dir`] (#1871), but they guard different windows.**
+    /// `RestCloudFileSystem::copy_tree` calls this `create_dir` **directly** to create a container,
+    /// so the gate of the FS layer does not reach there.
     ///
     /// [`WritableFileSystem::create_dir`]: crate::domain::file_system::WritableFileSystem::create_dir
     async fn create_dir<'a>(
@@ -767,7 +813,7 @@ impl CloudProvider for BoxProvider {
             .json()
             .await
             .map_err(|e: reqwest::Error| AppError::BoxError(format!("JSON parse error: {}", e)))?;
-        // 新しく割り当てられた実 id を返す（クロス FS コピーの親に使う）。
+        // Return the newly assigned actual id (used as the parent of a cross-FS copy).
         Ok(PathBuf::from(entry.id))
     }
 
@@ -777,8 +823,8 @@ impl CloudProvider for BoxProvider {
         parent_path: &'a Path,
         base_name: &'a str,
     ) -> Result<PathBuf, AppError> {
-        // Box はメタデータのみのファイル作成エンドポイントを持たないため、空の本体を
-        // simple upload して実 id を得る（その後 `open_write` が新バージョンを送る）。
+        // Box has no metadata-only file creation endpoint, so an empty body is simple-uploaded to
+        // obtain the actual id (afterwards `open_write` sends the new version).
         let parent_id = extract_file_id(parent_path);
         let url = format!("{}/files/content", upload_base(http.base_url));
         let attributes = serde_json::json!({
@@ -798,23 +844,27 @@ impl CloudProvider for BoxProvider {
         http: &'a CloudHttp<'a>,
         target: &'a Path,
         new_name: &'a str,
-        // `server_side_ops_preserve_modified_time()` が `true` なので常に `None` が渡る（#1847）。
-        // 呼び出し側は現在値を引く往復も払わない——`PUT {name}` は読み側の
-        // `content_modified_at` を保つ（進むのは読まない `modified_at` だけ。実測 2026-08-24）。
-        // Google Drive はここが逆で、`name` を載せた PATCH が `modifiedTime` を現在時刻へ
-        // 進めるため値を載せ直す必要がある（#1845）。
+        // `server_side_ops_preserve_modified_time()` is `true`, so `None` is always passed (#1847).
+        // The caller does not pay a round trip to fetch the current value either — `PUT {name}`
+        // keeps the `content_modified_at` that the reading side uses (only the unread `modified_at`
+        // advances; measurement 2026-08-24). Google Drive is the opposite here: a PATCH carrying
+        // `name` advances `modifiedTime` to the current time, so the value must be put on again
+        // (#1845).
         _modified: Option<SystemTime>,
     ) -> Result<(), AppError> {
         let id = extract_file_id(target);
         let body = serde_json::json!({ "name": new_name });
-        // 3 族すべてに効く。`PUT /web_links/{id}` に `name` を載せると 200（実測 2026-08-24・#1858）。
+        // Works on all 3 families. Putting `name` on `PUT /web_links/{id}` gives 200 (measurement
+        // 2026-08-24, #1858).
         update_item(http, &KINDS_FILE_FIRST, &id, &body, "rename").await
     }
 
-    // `deletes_permanently` は既定の false のまま。Box の `DELETE /files|folders|web_links/{id}` は
-    // trash 行き（enterprise 設定次第）で、恒久削除には trash の purge が別途要るため（#862）。
-    // **web_link も同じ**（実測 2026-08-24・#1858: `DELETE /web_links/{id}` の 204 のあと
-    // `GET /web_links/{id}/trash` が `item_status:"trashed"` と 30 日後の `purged_at` を返す）。
+    // `deletes_permanently` stays at the default false. Box's `DELETE /files|folders|web_links/{id}`
+    // sends to the trash (depending on the enterprise settings), and permanent deletion would need
+    // a separate purge of the trash (#862).
+    // **A web_link is the same** (measurement 2026-08-24, #1858: after the 204 of
+    // `DELETE /web_links/{id}`, `GET /web_links/{id}/trash` returns `item_status:"trashed"` and a
+    // `purged_at` 30 days later).
     async fn delete_one<'a>(
         &'a self,
         http: &'a CloudHttp<'a>,
@@ -842,13 +892,14 @@ impl CloudProvider for BoxProvider {
         .map(|_| ())
     }
 
-    /// `DELETE` はごみ箱行きで、復元は id 不変の `POST /{kind}/{id}`（実測 2026-10-21）。
-    /// 復元の鍵は入力パスそのもの。
+    /// `DELETE` sends to the trash, and restoring is `POST /{kind}/{id}` with the id unchanged
+    /// (measurement 2026-10-21). The restore key is the input path itself.
     fn trashes_restorably(&self) -> bool {
         true
     }
 
-    /// `delete_one` と同じ DELETE（ごみ箱行き）。id が変わらないので入力パスが鍵になる。
+    /// The same DELETE as `delete_one` (sent to the trash). The id does not change, so the input
+    /// path becomes the key.
     async fn trash_one<'a>(
         &'a self,
         http: &'a CloudHttp<'a>,
@@ -868,9 +919,9 @@ impl CloudProvider for BoxProvider {
         restore_trashed_item(http, &extract_file_id(trash)).await
     }
 
-    /// `recursive=true` を付けない `DELETE /folders/{id}` は空でないと 409 `folder_not_empty`
-    /// を返す（#2029）ので、そのまま原語に乗る。ファイル id を渡された場合は `folders` の
-    /// URL では見つからず 404 になり、フォルダー以外を消さない。
+    /// A `DELETE /folders/{id}` without `recursive=true` returns a 409 `folder_not_empty` if the
+    /// folder is not empty (#2029), so it fits the primitive as is. If a file id is passed, it is
+    /// not found at the `folders` URL and gives a 404, so nothing but a folder is deleted.
     async fn remove_empty_dir<'a>(
         &'a self,
         http: &'a CloudHttp<'a>,
@@ -894,10 +945,12 @@ impl CloudProvider for BoxProvider {
         src: &'a Path,
         dest_parent: &'a Path,
         new_name: Option<&'a str>,
-        // `server_side_ops_preserve_modified_time()` が `true` なので常に `None` が渡る（#1847）。
-        // **載せる必要が無い**——実測 2026-08-24: コピー先の `content_modified_at`（読み側が採る値）
-        // はコピー元から自動継承され、`POST /files/{id}/copy` の body に別の日時を載せても
-        // 201 で受理されたうえで**無視される**（継承が勝つ）。フォルダーのコピーでも同じ。
+        // `server_side_ops_preserve_modified_time()` is `true`, so `None` is always passed (#1847).
+        // **There is no need to put it on** — measurement 2026-08-24: the `content_modified_at` of
+        // the copy destination (the value the reading side adopts) is inherited automatically from
+        // the copy source, and even if a different date-time is put in the body of
+        // `POST /files/{id}/copy`, it is accepted with 201 and then **ignored** (the inheritance
+        // wins). The same for copying a folder.
         _modified: Option<SystemTime>,
     ) -> Result<(), AppError> {
         let id = extract_file_id(src);
@@ -906,7 +959,8 @@ impl CloudProvider for BoxProvider {
         if let Some(name) = new_name {
             body["name"] = serde_json::Value::String(name.to_string());
         }
-        // 族ごとに撃ち直すので、ボディは借用で渡す（`Fn` クロージャからは動かせない）。
+        // It is fired again per family, so the body is passed by borrow (it cannot be moved out of
+        // an `Fn` closure).
         let body = &body;
         try_item_kinds(&KINDS_FILE_FIRST, &id, "copy_item", |kind| {
             let url = format!("{}/{}/{}/copy", http.base_url, kind.segment(), id);
@@ -930,30 +984,33 @@ impl CloudProvider for BoxProvider {
         src: &'a Path,
         dest_parent: &'a Path,
         new_name: Option<&'a str>,
-        // `copy_one` と同じ理由で常に `None` が渡る（#1847）。別名での移動が送る
-        // `PUT {parent, name}` でも `content_modified_at` は保たれる（実測 2026-08-24）。
+        // For the same reason as `copy_one`, `None` is always passed (#1847). Even the
+        // `PUT {parent, name}` that a move under an alternate name sends keeps
+        // `content_modified_at` (measurement 2026-08-24).
         _modified: Option<SystemTime>,
     ) -> Result<(), AppError> {
         let id = extract_file_id(src);
         let dest_id = extract_file_id(dest_parent);
-        // 移動は親 id の付け替え。Box は単一親のため `parent.id` を更新するだけ。
-        // 「両方残す」（#801）の別名は同じ PUT の `name` に載せて 1 往復で済ませる。
+        // A move is a swap of the parent id. Box has a single parent, so it only updates
+        // `parent.id`. The alternate name of "Keep both" (#801) goes into the `name` of the same
+        // PUT, finishing in one round trip.
         let mut body = serde_json::json!({ "parent": { "id": dest_id } });
         if let Some(name) = new_name {
             body["name"] = serde_json::Value::String(name.to_string());
         }
-        // 3 族すべてに効く。`PUT /web_links/{id}` は `parent` 単独でも `parent`+`name` でも
-        // 200（実測 2026-08-24・#1858）。
+        // Works on all 3 families. `PUT /web_links/{id}` gives 200 for `parent` alone as well as
+        // for `parent`+`name` (measurement 2026-08-24, #1858).
         update_item(http, &KINDS_FILE_FIRST, &id, &body, "move").await
     }
 
-    /// フラット id 系なので合成パスは有効な id にならない。子を列挙して名前一致を引く
-    /// （`resolve_existing` と同じ手段・#1153）。
+    /// It is a flat-id kind, so a composed path does not become a valid id. Enumerate the children
+    /// and look up a name match (the same means as `resolve_existing`, #1153).
     ///
-    /// 照合は完全一致ではなく [`name_equivalence`](CloudProvider::name_equivalence) の規則
-    /// （Box は大小非区別）で行う。完全一致だと、既存 `Report.txt` に `report.txt` を送っても
-    /// 「衝突なし」と読んでしまい、確認を出さないまま Box 側の 409（`item_name_in_use`）で
-    /// 失敗する——つまり**普通の衝突で確認が迂回される**。
+    /// The matching uses the rule of [`name_equivalence`](CloudProvider::name_equivalence) (Box is
+    /// case-insensitive), not an exact match. With an exact match, even sending `report.txt` for an
+    /// existing `Report.txt` would be read as "no conflict" and fail with Box's 409
+    /// (`item_name_in_use`) without ever showing the confirmation — i.e. **the confirmation is
+    /// bypassed for an ordinary conflict**.
     async fn find_existing<'a>(
         &'a self,
         http: &'a CloudHttp<'a>,
@@ -978,33 +1035,40 @@ impl CloudProvider for BoxProvider {
         }
     }
 
-    /// 更新日時を書き換える（#1847）。
+    /// Rewrites the modified time (#1847).
     ///
-    /// 読み側が採っている `content_modified_at`（`models.rs`）をそのまま `PUT` する。#1846 の
-    /// 時点で「書き込む口はあるが読んでいる値は動かせない」として非対応だったのは、読み側が
-    /// `modified_at`（クライアントから指定できないサーバー側の最終更新時刻）だったため。
-    /// 読み側を移したことで、**書ける口と読む値が同じフィールドになった**。
+    /// `PUT`s as is the `content_modified_at` that the reading side adopts (`models.rs`). At the
+    /// time of #1846 it was unsupported on the grounds that "there is a place to write but the
+    /// value being read cannot be moved", because the reading side was `modified_at` (the
+    /// server-side last-update time that the client cannot specify). By moving the reading side,
+    /// **the place that can be written and the value that is read became the same field**.
     ///
-    /// [`update_item`] を通すのでファイル・フォルダーの両方に効く（`PUT /files/{id}` → 404 →
-    /// `PUT /folders/{id}`）。フォルダーにも効くことは実測済み（2026-08-24）。
+    /// It goes through [`update_item`], so it works on both files and folders (`PUT /files/{id}` →
+    /// 404 → `PUT /folders/{id}`). That it also works on folders has been confirmed by measurement
+    /// (2026-08-24).
     ///
-    /// **`web_link`（Box のブックマーク）だけは対応できないので `Unsupported` へ落とす**
-    /// （レビュー P2）。`timestamp_change_support()` は FS 単位でしか宣言できないため、一覧に
-    /// 混ざる web_link を選んでもダイアログは更新日時を有効にする。そこで
-    /// [`update_item`] の files→folders は**両方 404**（実測: `f_{id}` / `d_{id}` が見つからない）
-    /// になり、実体は在るのに「見つからない」という**嘘のエラー**で終わっていた。
+    /// **Only a `web_link` (a Box bookmark) cannot be handled, so it drops to `Unsupported`**
+    /// (review P2). `timestamp_change_support()` can be declared only per FS, so even when a
+    /// web_link mixed into a listing is selected, the dialog enables the modified time. Then the
+    /// files→folders of [`update_item`] was **404 for both** (measurement: `f_{id}` / `d_{id}`
+    /// not found), and although the actual item exists it ended in a **false error** saying "not
+    /// found".
     ///
-    /// **ここだけ試す族が 2 つ**（[`KINDS_TIMESTAMP`]）。改名・移動・削除・コピーは #1858 で
-    /// `web_links` を 3 族目に足したが、更新日時は足せない——理由は次の段落のとおりで、
-    /// **同じ `update_item` を通る操作でも「web_link に届くか」は操作ごとに違う**。
+    /// **Only here are there 2 families to try** ([`KINDS_TIMESTAMP`]). For rename, move, delete
+    /// and copy, #1858 added `web_links` as a third family, but the modified time cannot add it —
+    /// the reason is in the next paragraph, and **even among operations that go through the same
+    /// `update_item`, "does it reach a web_link" differs per operation**.
     ///
-    /// 判定は失敗した後にだけ走るので、成功経路の往復は増えない。
+    /// The determination runs only after a failure, so the success route gets no extra round
+    /// trip.
     ///
-    /// **`/web_links/{id}` へ振り分ける案は採らない。** 実測 2026-08-24: `content_modified_at` を
-    /// 載せた `PUT /web_links/{id}` は **200 を返すが応答にそのフィールドが無く、`modified_at` は
-    /// その PUT で「今」へ進む**——つまり黙って無視される。ここへ通すと「成功と出るのに変わらない」
-    /// になり、#1828 が `Ok(())` を捨てたのと同じ形（しかも指定と逆向きに進む）になる。
-    /// **書ける口があるかではなく、読んでいる値が動くかで決める**（#1846）。
+    /// **The idea of routing to `/web_links/{id}` is not adopted.** Measurement 2026-08-24: a
+    /// `PUT /web_links/{id}` carrying `content_modified_at` **returns 200 but the response has no
+    /// such field, and `modified_at` advances to "now" with that PUT** — that is, it is silently
+    /// ignored. Passing it through here would give "it says success but nothing changes", the same
+    /// form as the `Ok(())` that #1828 discarded (and moreover it advances in the direction
+    /// opposite to what was specified). **Decide by whether the value being read moves, not by
+    /// whether there is a place to write** (#1846).
     async fn update_modified_time<'a>(
         &'a self,
         http: &'a CloudHttp<'a>,
@@ -1016,12 +1080,15 @@ impl CloudProvider for BoxProvider {
             .ok_or_else(|| AppError::InvalidPath("Invalid timestamp".to_string().into()))?;
         let body = serde_json::json!({ "content_modified_at": rfc3339 });
         match update_item(http, &KINDS_TIMESTAMP, &id, &body, "update_modified_time").await {
-            // 成功経路には 1 往復も足さない。種別を見に行くのは**失敗した後**だけ。
+            // Add no round trip to the success route. The kind is looked up only **after a
+            // failure**.
             //
-            // **エラーの型では絞らない。** 最後の族まで 404 だと `PathNotFound` になるが、
-            // それは #1858 で `try_item_kinds` へ寄せた結果であって、ここが頼ってよい契約ではない
-            // ——族の並びが変われば型も変わる。文字列に "404" を探す形も Box のエラー本文の
-            // 綴りに依存する。**失敗したこと**だけを条件にして、種別の確認そのものに判定させる。
+            // **Do not narrow by the type of the error.** A 404 up to the last family gives
+            // `PathNotFound`, but that is a result of consolidating into `try_item_kinds` in #1858
+            // and not a contract that may be relied on here — if the order of the families
+            // changes, so does the type. A form that looks for "404" in a string also depends on
+            // the spelling of Box's error body. Make **the fact of failure** the only condition,
+            // and let the kind check itself decide.
             Err(e) => {
                 if is_web_link(http.client, http.base_url, http.token, &id).await {
                     Err(AppError::Unsupported)
@@ -1054,49 +1121,53 @@ impl CloudProvider for BoxProvider {
         super::writer::open_write(http, path, size_hint, progress_callback, cancellation_token)
     }
 
-    // ─── ポリシー hook（フラット id 系）───────────────────────────────────
+    // ─── Policy hooks (flat-id kind) ───────────────────────────────────
 
-    /// Box は同一フォルダー内の名前を**大小に加えて分音記号も非区別**で一意にする（#1162）。
+    /// Box makes names within the same folder unique **insensitive to diacritics as well as
+    /// case** (#1162).
     ///
-    /// 根拠は Box Community の Box スタッフによる明言:
-    /// 「File/folder names are case-insensitive (no distinction between "a" and "A") and
-    /// accent-insensitive (no distinction between "a" and "ă")」
+    /// The ground is a statement by Box staff on the Box Community:
+    /// "File/folder names are case-insensitive (no distinction between "a" and "A") and
+    /// accent-insensitive (no distinction between "a" and "ă")"
     /// <https://community.box.com/end-user-forum-26/using-pinyin-in-filenames-3217>
     ///
-    /// 大小だけの宣言（#1153 の到達点）では、既存 `Test.txt` に `tèst.txt` を送っても
-    /// 「衝突なし」と読み、**上書き確認を出さないまま** Box の 409（`item_name_in_use`）で
-    /// 失敗していた。畳む範囲は
-    /// [`NameEquivalence::IgnoreCaseAndAccents`](crate::domain::file_system::NameEquivalence)
-    /// の注記どおり結合分音記号のみで、Box の実装より粗くならないようにしてある。
+    /// With the case-only declaration (where #1153 had got to), even sending `tèst.txt` for an
+    /// existing `Test.txt` was read as "no conflict" and failed with Box's 409
+    /// (`item_name_in_use`) **without showing the overwrite confirmation**. The range that is
+    /// folded is only combining diacritics, as noted in
+    /// [`NameEquivalence::IgnoreCaseAndAccents`](crate::domain::file_system::NameEquivalence), so
+    /// that it is never coarser than Box's implementation.
     fn name_equivalence(&self) -> NameEquivalence {
         NameEquivalence::IgnoreCaseAndAccents
     }
 
-    /// 同一判定は id で行う。`box://{id}` と裸 id（ナビゲーション経由）が混在するため、
-    /// パスの文字列比較では同じ項目を取り逃す（#1153）。
+    /// Sameness is judged by id. `box://{id}` and a bare id (through navigation) are mixed, so a
+    /// string comparison of paths would miss the same item (#1153).
     fn is_same_item(&self, a: &Path, b: &Path) -> bool {
         extract_file_id(a) == extract_file_id(b)
     }
 
     fn item_name(&self, path: &Path, names: Option<&[String]>, index: usize) -> String {
-        // フラット id のため実名は引き回した `names[index]` を使う（無ければ id, #467）。
+        // It is a flat id, so the actual name uses the `names[index]` that was carried along (the
+        // id if absent, #467).
         display_name_at(names, index, &extract_file_id(path))
     }
 
     fn duplicate_parent<'a>(&self, _src: &'a Path, dest_dir: &'a Path) -> &'a Path {
-        // フラット id パスでは `src.parent()` が複製先を導けないため、呼び出し元が渡す
-        // 複製先フォルダー（`dest_dir`）をそのまま親 id として使う。
+        // With a flat-id path `src.parent()` cannot derive the duplicate destination, so the
+        // duplicate destination folder (`dest_dir`) passed by the caller is used as is as the
+        // parent id.
         dest_dir
     }
 
-    /// `create_file` は同名があると 409 `item_name_in_use` を返し、既存の中身を変えない
-    /// （実アカウントの生 API プローブ、2026-10-13）。#2627。
+    /// If a same-named item exists, `create_file` returns a 409 `item_name_in_use` and leaves the
+    /// existing content unchanged (a raw API probe on a real account, 2026-10-13). #2627.
     fn supports_exclusive_create(&self) -> bool {
         true
     }
 
     fn requires_create_before_write(&self) -> bool {
-        // Box はファイル本体への書き込み前に、`create_file` で実 id を取得する必要がある。
+        // Before writing the file body, Box must obtain the actual id with `create_file`.
         true
     }
 
@@ -1105,42 +1176,47 @@ impl CloudProvider for BoxProvider {
     }
 
     fn timestamp_change_support(&self) -> crate::domain::file_system::TimestampSupport {
-        // 読み側が `content_modified_at` を採るようになり、その値は `PUT` で動かせる（#1847）。
-        // 作成日時は不可——`content_created_at` はフォルダーで `content_modified_at` に連動して
-        // 動いてしまい、独立に指定できるものではない（`models.rs` の `created_at` 参照）。
+        // The reading side now adopts `content_modified_at`, and that value can be moved with `PUT`
+        // (#1847). The creation time cannot — `content_created_at` moves in step with
+        // `content_modified_at` for folders and cannot be specified independently (see
+        // `created_at` in `models.rs`).
         crate::domain::file_system::TimestampSupport::ModifiedOnly
     }
 
     fn server_side_ops_preserve_modified_time(&self) -> bool {
-        // `content_modified_at` は copy で元の値が自動継承され、`PUT {name}`（改名）でも
-        // `PUT {parent, name}`（別名での移動）でも保たれる（実測 2026-08-24）。出所を引く
-        // 往復は無用なので、`copy_one` / `move_one` / `rename` には `None` が渡る。
+        // `content_modified_at` is inherited automatically from the original by a copy, and is kept
+        // by `PUT {name}` (rename) and `PUT {parent, name}` (move under an alternate name) as well
+        // (measurement 2026-08-24). A round trip to fetch the source is unnecessary, so `None` is
+        // passed to `copy_one` / `move_one` / `rename`.
         true
     }
 
-    /// `box://{id}` から Box Web の URL を合成する（#858 / #1859）。
+    /// Composes the Box Web URL from `box://{id}` (#858 / #1859).
     ///
-    /// **種別をサーバーに訊いてから組む。** Box の Web URL は id だけで決まるが、経路は
-    /// 種別ごとに厳密で、取り違えると Box 内の 404 ページになる（実測 2026-08-26・#1859:
-    /// ブックマークの id を `/file/` に載せると「お探しのページが見つかりません。」）。
-    /// `box://{id}` は種別を運ばないので、**この経路には**1 往復で確かめる以外に区別する手が
-    /// 無い——Google Drive の同名メソッドが `webViewLink` を引くのと同じ判断で、**実行経路は
-    /// 1 往復を払える**。往復を持てないパスコピー（#863）は列挙が載せた
-    /// [`FileItem::subkind`](crate::domain::file_system::FileItem::subkind) を読む（#1873）。
-    /// 綴りへの写像はどちらも
-    /// [`BoxItemKind::from_item`](crate::domain::cloud_web_url::BoxItemKind::from_item) 1 つ。
+    /// **The kind is asked of the server before building.** Box's Web URL is decided by the id
+    /// alone, but the route is strict per kind, and a mix-up gives a 404 page inside Box
+    /// (measurement 2026-08-26, #1859: putting a bookmark's id on `/file/` gives
+    /// `お探しのページが見つかりません。` ("The page you are looking for cannot be found.")).
+    /// `box://{id}` does not carry the kind, so **for this route** there is no way to tell them
+    /// apart other than confirming with one round trip — the same judgment as the same-named
+    /// method of Google Drive fetching `webViewLink`; **the execution route can afford one round
+    /// trip**. Path copy (#863), which cannot hold a round trip, reads the
+    /// [`FileItem::subkind`](crate::domain::file_system::FileItem::subkind) that the enumeration
+    /// carried (#1873). The mapping to the spelling is the single
+    /// [`BoxItemKind::from_item`](crate::domain::cloud_web_url::BoxItemKind::from_item) for both.
     ///
-    /// 族の順は**ファイル先行**。ここへ来るのは `open_directly` がディレクトリを弾いた後
-    /// なので、ほぼ常に 1 往復で当たる。ブックマークだけ 3 往復になるが、
-    /// 「稀な族を最後に置く」のは #1858 が置いた順そのもの。
+    /// The order of the families is **files first**. What comes here is after `open_directly` has
+    /// rejected directories, so it almost always hits in one round trip. Only a bookmark takes 3
+    /// round trips, but "put the rare family last" is exactly the order that #1858 set.
     ///
-    /// **UI スレッドが 1 往復ぶん止まる**のは承知のうえ（`open_directly` から同期で呼ばれる）。
-    /// Google Drive の `browser_url` が既に同じ形で、利用者が明示的に Enter / ダブルクリック
-    /// した直後の 1 要求に限られる。合成へ戻すと種別を知る手が無くなる。
+    /// **The UI thread stalling for one round trip** is accepted knowingly (it is called
+    /// synchronously from `open_directly`). Google Drive's `browser_url` already has the same
+    /// form, and it is limited to the single request right after the user explicitly pressed Enter
+    /// / double-clicked. Going back to composition would leave no way to know the kind.
     ///
-    /// **`false` 決め打ちをやめたことで前提が 1 つ減る。** 以前は「実行経路にディレクトリは
-    /// 来ない」という*呼び出し側の性質*に寄りかかっており、`.url` 解決（#1063）のような
-    /// 別経路が Box を扱い始めた途端にフォルダーが `/file/{id}` に化ける形だった。
+    /// **Dropping the hard-coded `false` removes one premise.** It used to lean on a *property of
+    /// the caller*, "no directory comes to the execution route", and as soon as another route such
+    /// as `.url` resolution (#1063) started handling Box, a folder would turn into `/file/{id}`.
     fn browser_url(&self, fs: &RestCloudFileSystem<Self>, path: &Path) -> Result<String, AppError> {
         let id = extract_file_id(path);
         if id.is_empty() {
@@ -1166,9 +1242,10 @@ impl CloudProvider for BoxProvider {
         dir: &Path,
         name: &str,
     ) -> Result<Option<PathBuf>, AppError> {
-        // 合成パスは有効な id にならず `exists` が常に false になるため、子を列挙して名前
-        // 一致を引き、その **実 id** を返す。判定手段を 1 つに保つため探索そのものは
-        // 非同期版の `find_existing` に持たせ、こちらはその同期ラッパーにする（#1153）。
+        // A composed path does not become a valid id and `exists` is always false, so enumerate the
+        // children, look up a name match, and return its **actual id**. To keep the means of
+        // determination to one, the search itself is held by the async `find_existing`, and this
+        // is its synchronous wrapper (#1153).
         block_on_async(async {
             let token = fs.get_token()?;
             let http = fs.http(&token);
@@ -1179,30 +1256,33 @@ impl CloudProvider for BoxProvider {
         })?
     }
 
-    /// 単一セグメントの Box パス（アドレスバー直接入力・タグの付与キー）に**ルートまでの
-    /// 祖先チェーン**を補完する（#1778）。
+    /// Completes a single-segment Box path (typed directly into the address bar, or the key a tag
+    /// is attached with) with the **ancestor chain up to the root** (#1778).
     ///
-    /// # `/folders` 決め打ちをやめた（#1778）
+    /// # The hard-coded `/folders` was dropped (#1778)
     ///
-    /// 以前は `/folders/{id}` を直に叩いていたので、**ファイルでは 404 になって素通ししていた**。
-    /// タグの主対象はファイル（`box://{id}` が付与キー）なので、それでは所在が埋まらない。
-    /// 種別に依らず引ける [`fetch_entry`]（`/folders` → 404 → `/files`）へ寄せる。
+    /// It used to hit `/folders/{id}` directly, so **a file got a 404 and was passed through
+    /// untouched**. The main target of tags is files (`box://{id}` is the attachment key), so the
+    /// location would not be filled in. It is moved to [`fetch_entry`], which can look up
+    /// regardless of kind (`/folders` → 404 → `/files`).
     ///
-    /// # 深さに依らず 1 回の取得
+    /// # One fetch regardless of depth
     ///
-    /// `path_collection` がルートから直接の親までを 1 応答で返す。段ごとに親を引き直す
-    /// Google Drive 側と違い、取得はここだけで閉じる（検索の所在組み立て
-    /// [`search_relative_dir`] が使っているのと同じ材料）。ただし [`fetch_entry`] は種別を
-    /// 判別できないぶん `/folders` → 404 → `/files` と最大 2 リクエスト撃つので、**ファイルでは
-    /// HTTP は 2 回**になる（深さには依らない）。
+    /// `path_collection` returns everything from the root to the direct parent in one response.
+    /// Unlike the Google Drive side, which looks up the parent again at each level, the fetch is
+    /// closed here (the same material that the location building of search,
+    /// [`search_relative_dir`], uses). However, [`fetch_entry`] cannot tell the kind, so it fires
+    /// at most 2 requests, `/folders` → 404 → `/files`, and **for a file the HTTP count is 2** (it
+    /// does not depend on depth).
     ///
-    /// # 頭がアカウントのルートでなければ組まない（#1821）
+    /// # If the head is not the account root, do not build (#1821)
     ///
-    /// `path_collection` が**在ること**は「ルートまで揃っていること」を意味しない。Box の
-    /// 構造上の擬似ルートは `0` だけでなく**ごみ箱が id `1`** で、そちらを頭に持つチェーンが
-    /// 同じ形で返る（`GET /{folders|files}/{id}/trash`）。頭を見ずに組むと、下の
-    /// `path_collection` 欠落と同じ「途中から始まる絶対所在」を自分で作ることになる
-    /// ——しかも自己整合するので受け取り側の照合では気付けない。
+    /// That `path_collection` **exists** does not mean "it is complete up to the root". Box's
+    /// structural pseudo roots are not only `0`; **the trash is id `1`**, and a chain with that at
+    /// its head comes back in the same shape (`GET /{folders|files}/{id}/trash`). Building without
+    /// looking at the head would create by ourselves the same "absolute location that starts
+    /// midway" as the missing `path_collection` below — and since it is self-consistent, the
+    /// matching on the receiving side cannot notice.
     fn resolve_virtual_path(
         &self,
         fs: &RestCloudFileSystem<Self>,
@@ -1232,16 +1312,18 @@ impl CloudProvider for BoxProvider {
             None => return path,
         };
 
-        // `path_collection` を要求したのに返らないのは想定外の応答。**部分的なチェーンは
-        // 組まない**——ルートまで揃わない所在は「途中から始まる絶対パス」になり、
-        // 自己整合してしまうので受け取り側の照合でも気付けない（#1778）。
+        // `path_collection` was requested but not returned, which is an unexpected response.
+        // **Do not build a partial chain** — a location that is not complete up to the root
+        // becomes an "absolute path that starts midway", and since it is self-consistent the
+        // matching on the receiving side cannot notice (#1778).
         let Some(collection) = entry.path_collection else {
             return path;
         };
 
-        // 頭がアカウントのルートであることまで確かめる（#1821）。ごみ箱（id `1`）を頭に
-        // 持つチェーンはここで落ち、所在は空欄へ倒れる——「ごみ箱にあるので所在を言えない」
-        // は嘘ではないが、`Box` から始まる所在をでっち上げるのは嘘になる。
+        // Even check that the head is the account root (#1821). A chain with the trash (id `1`) at
+        // its head falls out here, and the location falls back to blank — "it is in the trash, so
+        // the location cannot be stated" is not a lie, but fabricating a location that starts from
+        // `Box` would be.
         let Some(root_name) = collection
             .entries
             .first()
@@ -1262,31 +1344,36 @@ impl CloudProvider for BoxProvider {
     }
 }
 
-/// 祖先チェーンの**頭がアカウントのルートであることを確かめて**、アプリ側の綴りを返す。
-/// ルート以外が頭なら `None`。
+/// **Checks that the head of the ancestor chain is the account root**, and returns the app-side
+/// spelling. `None` if the head is anything but the root.
 ///
-/// Box が `path_collection` で返すルート名はツリーやアドレス欄が出している `Box` と食い違う。
-/// しかも**アカウントのロケール依存**で、実測では `すべてのファイル`、英語アカウントでは
-/// `All Files` になる（#1819）。**同じ場所の綴りを 2 通りにしない**のがここの役目——所在の
-/// 照合（`tag_aggregate_filesystem::item_location_of`）はアドレス欄の綴りと突き合わせるので、
-/// 揃っていなければ所在ごと空欄に倒れる。
+/// The root name that Box returns in `path_collection` disagrees with the `Box` that the tree and
+/// the address bar show. Moreover it **depends on the account's locale**: in a measurement it is
+/// `すべてのファイル`, and for an English account `All Files` (#1819). The job here is to **not
+/// have two spellings for the same place** — the matching of the location
+/// (`tag_aggregate_filesystem::item_location_of`) is made against the spelling of the address bar,
+/// so if they are not unified the whole location falls back to blank.
 ///
-/// # 頭がルートとは限らない（#1821）
+/// # The head is not necessarily the root (#1821)
 ///
-/// **Box の構造上の擬似ルートは `0` だけではない。** ごみ箱は id `1` で、`path_collection` の
-/// 頭にはロケール依存の名前（実測 `ごみ箱`、英語アカウントでは `Trash`）で現れる。
-/// `is_plain_child_name` を満たす普通の名前なので、下流の検査でも気付けない。
+/// **Box's structural pseudo roots are not only `0`.** The trash is id `1`, and at the head of
+/// `path_collection` it appears with a locale-dependent name (in a measurement `ごみ箱`, and for
+/// an English account `Trash`). It is an ordinary name that satisfies `is_plain_child_name`, so
+/// even the downstream checks cannot notice.
 ///
-/// だから「頭＝ルート」を暗黙の前提にはできない。**戻り値を `Option` にして、頭がルートで
-/// なかったときの答えを呼び出し側に書かせる**——答えは呼び出し口ごとに違う。
+/// So "head = root" cannot be an implicit premise. **The return value is made an `Option`, and
+/// the caller is made to write the answer for when the head is not the root** — the answer differs
+/// per call site.
 ///
-/// - [`BoxProvider::resolve_virtual_path`] が組むのは [`VirtualPath`]＝同一性と遷移先を持つ値。
-///   ルートまで揃わないチェーンは**組まずに入力のまま返す**
-///   （`docs/dev/development/cloud_storage_providers.md` の契約）。
-/// - [`search_relative_dir`] が組むのは表示専用の [`RelativeLocation`]。`None`（＝所在は起点
-///   そのもの）へは倒せず（#1819）、揃える相手のアプリ側の綴りも**無い**（ごみ箱の UI がまだ
-///   無いので、ここで綴りを決めると存在しない機能の文言を先に決めることになる）。そこで
-///   Box が返した名前をそのまま「割り戻せない頭」として置く。
+/// - What [`BoxProvider::resolve_virtual_path`] builds is a [`VirtualPath`] = a value with
+///   identity and a navigation destination. A chain that is not complete up to the root is
+///   **returned as the input without being built** (the contract of
+///   `docs/dev/development/cloud_storage_providers.md`).
+/// - What [`search_relative_dir`] builds is the display-only [`RelativeLocation`]. It cannot fall
+///   back to `None` (= the location is the origin itself) (#1819), and there is **no** app-side
+///   spelling to match to either (the trash has no UI yet, so deciding a spelling here would be
+///   deciding the wording of a feature that does not exist). So the name Box returned is placed as
+///   is as a "head that cannot be split back".
 fn account_root_display_name(head: &BoxParent) -> Option<&'static str> {
     (head.id == ROOT_ID).then_some(ROOT_DISPLAY_NAME)
 }

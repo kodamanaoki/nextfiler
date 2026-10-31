@@ -9,19 +9,20 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-/// このサイズ以上のファイルは chunked upload セッションを使う。
-/// 未満（およびサイズ不明）は simple upload（マルチパート 1 回）で送る。
-/// Box の chunked upload はセッション作成時に総サイズが必須のため、サイズ不明時は使えない。
+/// A file of this size or larger uses a chunked upload session.
+/// Anything smaller (and an unknown size) is sent by a simple upload (one multipart request).
+/// Box's chunked upload requires the total size when the session is created, so it cannot be
+/// used when the size is unknown.
 const CHUNK_THRESHOLD: u64 = 20 * 1024 * 1024;
 
-/// `open_write` で返す Writer。
+/// The Writer returned by `open_write`.
 ///
-/// サイズに応じて 2 つの方式を使い分ける（Google Drive writer と同構造）:
-/// - `≤ CHUNK_THRESHOLD`（サイズ不明含む）: バッファして `flush` 時に新バージョンを
-///   マルチパートで一括アップロードする。
-/// - `> CHUNK_THRESHOLD`: chunked upload セッションを開始し、サーバー指定の `part_size`
-///   単位でストリーミング送信する（パートごと SHA-1 ＋ 全体 SHA-1 commit は
-///   `BoxChunkStrategy` が担う）。
+/// Two methods are used depending on the size (the same structure as the Google Drive writer):
+/// - `≤ CHUNK_THRESHOLD` (including an unknown size): buffers, and on `flush` uploads the new
+///   version in one multipart request.
+/// - `> CHUNK_THRESHOLD`: starts a chunked upload session and streams in units of the
+///   server-specified `part_size` (the per-part SHA-1 plus the whole-file SHA-1 commit are
+///   handled by `BoxChunkStrategy`).
 pub fn open_write(
     http: &CloudHttp<'_>,
     path: &Path,
@@ -48,9 +49,9 @@ pub fn open_write(
         }));
     }
 
-    // chunked: セッションを開始して part_size と Box 割り当ての実エンドポイントを得る。
-    // パート PUT / commit の URL はリージョン等で upload ホストが変わり得るため、
-    // 自前で組み立てず必ずレスポンスの session_endpoints を使う。
+    // chunked: start a session to obtain the part_size and the actual endpoints assigned by Box.
+    // The upload host of the part PUT / commit URLs can change by region and so on, so always use
+    // the session_endpoints of the response instead of building them yourself.
     let total_size = size_hint;
     let session = block_on_async(create_upload_session(
         http,
@@ -106,10 +107,10 @@ pub fn open_write(
     }))
 }
 
-/// 小ファイルを新バージョンとしてマルチパートで一括アップロードする。
+/// Uploads a small file as a new version in one multipart request.
 ///
-/// Box の upload／upload version は `attributes`（JSON）パートを `file` より先に必須とする。
-/// 新バージョンでは名前・親を変更しないため空オブジェクトを送る。
+/// Box's upload / upload version requires the `attributes` (JSON) part before `file`.
+/// A new version changes neither the name nor the parent, so an empty object is sent.
 async fn do_simple_upload(
     client: &reqwest::Client,
     token: &str,
@@ -140,8 +141,8 @@ async fn do_simple_upload(
     Ok(())
 }
 
-/// バックグラウンドで chunked upload セッションへパートを送信し、最後に commit するタスク。
-/// 既存の Tokio ランタイム上で動作し、`block_on_async` は使わない。
+/// The task that sends parts to a chunked upload session in the background and commits at the end.
+/// It runs on an existing Tokio runtime and does not use `block_on_async`.
 #[allow(clippy::too_many_arguments)]
 async fn background_upload_task(
     rx: tokio::sync::mpsc::Receiver<UploadChunk>,
@@ -170,28 +171,29 @@ async fn background_upload_task(
 }
 
 enum BoxUploadMode {
-    /// `≤ CHUNK_THRESHOLD`: バッファして flush 時に一度だけマルチパート POST する。
+    /// `≤ CHUNK_THRESHOLD`: buffers, and on flush sends a multipart POST exactly once.
     Simple {
         buffer: Vec<u8>,
         url: String,
         token: String,
         client: reqwest::Client,
     },
-    /// `> CHUNK_THRESHOLD`: バックグラウンドタスクへ `part_size` 単位でパートを送り、
-    /// パートごとの ACK で `write()` をブロックしてバックプレッシャーをかける。
+    /// `> CHUNK_THRESHOLD`: sends parts to the background task in units of `part_size`, and
+    /// applies backpressure by blocking `write()` on the ACK of each part.
     Session {
-        /// `part_size` を **超える** までバイトを溜める。最終パートは常にここに残り、
-        /// `flush()` が `is_last = true` で送る（#1553）。
+        /// Accumulates bytes until they **exceed** `part_size`. The last part always stays here,
+        /// and `flush()` sends it with `is_last = true` (#1553).
         chunk_buf: Vec<u8>,
-        /// サーバー指定の 1 パートのバイト数（最終パートを除き厳守する）。
+        /// The number of bytes of one part specified by the server (honored strictly except for
+        /// the last part).
         part_size: usize,
-        /// 送信側。`flush()` で最終パートを送ってから `None` にする。
+        /// The sending side. `flush()` sends the last part and then sets it to `None`.
         tx: Option<tokio::sync::mpsc::Sender<UploadChunk>>,
-        /// パート 1 件アップロード完了ごとに `()` を受信する。`write()` はこれでブロックする。
+        /// Receives `()` each time the upload of one part completes. `write()` blocks on this.
         ack_rx: std::sync::mpsc::Receiver<()>,
-        /// バックグラウンドタスクの最終結果（commit 含む）を受け取る。
+        /// Receives the final result of the background task (including the commit).
         result_rx: std::sync::mpsc::Receiver<io::Result<()>>,
-        /// Tokio コンテキストが無かった場合に生成したランタイム（タスク完了まで保持）。
+        /// The runtime created when there was no Tokio context (kept until the task completes).
         _runtime: Option<tokio::runtime::Runtime>,
     },
 }
@@ -216,10 +218,11 @@ impl Write for BoxWriter {
                 ..
             } => {
                 chunk_buf.extend_from_slice(buf);
-                // part_size 単位でバックグラウンドへ送り、各パートの ACK を待つ。
-                // ACK 待ちで write() が実アップロード完了までブロックする。
-                // 厳密大なりで切り出すため、ここから送るパートは末尾ではあり得ない（#1553）。
-                // Box が要求する「最終以外は part_size ちょうど」も保たれる。
+                // Send to the background in units of part_size and wait for the ACK of each part.
+                // Waiting for the ACK blocks write() until the actual upload completes.
+                // The cut is made on strictly-greater-than, so a part sent from here can never be
+                // the last one (#1553). Box's requirement that every part except the last is
+                // exactly part_size is also kept.
                 while chunk_buf.len() > *part_size {
                     let data: Vec<u8> = chunk_buf.drain(..*part_size).collect();
                     if let Some(sender) = tx.as_ref() {
@@ -234,8 +237,9 @@ impl Write for BoxWriter {
                                     e
                                 ))
                             })?;
-                        // ACK が切れた＝バックグラウンドが先に終了した。切断そのものは症状
-                        // なので、残された本当の失敗理由（HTTP ステータス等）を返す。
+                        // The ACK channel closing = the background finished first. The
+                        // disconnection itself is a symptom, so return the real reason for the
+                        // failure that was left behind (the HTTP status and so on).
                         if ack_rx.recv().is_err() {
                             return Err(crate::infrastructure::chunk_uploader::upload_failure(
                                 result_rx,
@@ -256,7 +260,7 @@ impl Write for BoxWriter {
                 token,
                 client,
             } => {
-                // 空ファイル（0 バイトの新バージョン）でもアップロードして内容を確定する。
+                // Upload even an empty file (a new 0-byte version) to settle its content.
                 let bytes = std::mem::take(buffer);
                 let client = client.clone();
                 let token = token.clone();
@@ -271,7 +275,7 @@ impl Write for BoxWriter {
                 result_rx,
                 ..
             } => {
-                // 取り置いた残りを最終パート（`is_last = true`）として送信する。
+                // Send the remainder that was held back as the last part (`is_last = true`).
                 let remaining = std::mem::take(chunk_buf);
                 if !remaining.is_empty()
                     && let Some(sender) = tx.as_ref()
@@ -285,7 +289,7 @@ impl Write for BoxWriter {
                             io::Error::other(format!("Upload task terminated unexpectedly: {}", e))
                         })?;
                 }
-                // sender をドロップしてバックグラウンドタスクを解放する（commit が走る）。
+                // Drop the sender to release the background task (the commit runs).
                 *tx = None;
                 result_rx.recv().map_err(|e| {
                     io::Error::other(format!("Upload task did not return a result: {}", e))

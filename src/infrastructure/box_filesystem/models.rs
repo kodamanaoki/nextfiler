@@ -4,15 +4,15 @@ use serde::Deserialize;
 use std::path::PathBuf;
 use std::time::SystemTime;
 
-/// Box のルートフォルダー ID。
+/// The ID of Box's root folder.
 pub const ROOT_ID: &str = "0";
 
-/// Box のフォルダー種別を表す `type` フィールド値。
+/// The `type` field value that denotes the folder kind in Box.
 pub const FOLDER_TYPE: &str = "folder";
-/// Box のブックマーク種別を表す `type` フィールド値（#1858 / #1859）。
+/// The `type` field value that denotes the bookmark kind in Box (#1858 / #1859).
 pub const WEB_LINK_TYPE: &str = "web_link";
 
-/// `GET /folders/{id}/items` や `GET /files|folders/{id}` で返される Box アイテムリソース。
+/// The Box item resource returned by `GET /folders/{id}/items` and `GET /files|folders/{id}`.
 #[derive(Deserialize, Debug, Clone)]
 pub struct BoxEntry {
     /// `"file"` / `"folder"` / `"web_link"`
@@ -21,60 +21,65 @@ pub struct BoxEntry {
     pub id: String,
     #[serde(default)]
     pub name: String,
-    /// バイト数。フォルダーや一部の種別では省略され得るため既定 0。
+    /// The size in bytes. Defaults to 0 because it can be omitted for folders and some kinds.
     #[serde(default)]
     pub size: u64,
-    /// **サーバー側の最終更新時刻**。RFC 3339（タイムゾーンオフセット付き）。
+    /// **The server-side last-update time**. RFC 3339 (with a time zone offset).
     ///
-    /// 更新日時としては読まない（#1847）。クライアントから指定できず、`PUT /files/{id}` を
-    /// 撃つたびに——たとえ改名だけでも——現在時刻へ進む。読むのは
-    /// [`content_modified_at`](Self::content_modified_at) で、こちらはそれが欠けている
-    /// `web_link` のフォールバックとしてだけ使う。
+    /// It is not read as the modified time (#1847). The client cannot specify it, and every
+    /// `PUT /files/{id}` — even a mere rename — advances it to the current time. What is read is
+    /// [`content_modified_at`](Self::content_modified_at); this one is used only as the fallback
+    /// for a `web_link`, which lacks that field.
     #[serde(default)]
     pub modified_at: Option<String>,
-    /// **更新日時（#1847）**。RFC 3339（タイムゾーンオフセット付き）。`fields=` に
-    /// `content_modified_at` を含めて要求したときだけ返る。
+    /// **The modified time (#1847)**. RFC 3339 (with a time zone offset). Returned only when
+    /// `content_modified_at` is included in the `fields=` of the request.
     ///
-    /// Box Web UI が "Modified" として出しているのもこちらで（実測 2026-08-24: `modified_at` と
-    /// 2 週間ずれた実ファイルで確認）、クライアントから `PUT` で指定でき、コピーでは元の値が
-    /// 自動継承され、改名・移動でも保たれる。
+    /// This is also what the Box Web UI shows as "Modified" (measurement 2026-08-24: confirmed
+    /// with a real file whose value was 2 weeks apart from `modified_at`); the client can specify
+    /// it with `PUT`, a copy inherits the original value automatically, and it is kept across a
+    /// rename or move.
     ///
-    /// **`web_link`（Box のブックマーク）はこのフィールドを持たない**（実測 2026-08-24: 応答に
-    /// 現れない）。一覧に混ざり [`to_file_item`](BoxEntry::to_file_item) は folder 以外を
-    /// `File` として通すので、[`modified_at`](Self::modified_at) へのフォールバックは
-    /// 到達する腕である——落とすと web_link の更新日時が空欄になる。
+    /// **A `web_link` (a Box bookmark) does not have this field** (measurement 2026-08-24: it does
+    /// not appear in the response). It is mixed into listings, and
+    /// [`to_file_item`](BoxEntry::to_file_item) passes everything but a folder as a `File`, so the
+    /// fallback to [`modified_at`](Self::modified_at) is an arm that is reached — dropping it
+    /// leaves the modified time of a web_link blank.
     #[serde(default)]
     pub content_modified_at: Option<String>,
-    /// 作成日時（#1748）。RFC 3339（タイムゾーンオフセット付き）。`fields=` に `created_at` を
-    /// 含めて要求したときだけ返る。
+    /// The creation time (#1748). RFC 3339 (with a time zone offset). Returned only when
+    /// `created_at` is included in the `fields=` of the request.
     ///
-    /// **`content_created_at` ではない。** 更新日時を `content_modified_at` へ移した（#1847）
-    /// 今も、作成日時はこちらのまま。理由が変わったので書き残す——**フォルダーでは
-    /// `content_created_at` が `content_modified_at` に連動して動く**（実測 2026-08-24:
-    /// `PUT /folders/{id}` に `content_modified_at` だけを送ると `content_created_at` も同じ値に
-    /// なった）。作成日時の読み側もそちらへ移すと、「更新日時だけ変えられる」という
+    /// **Not `content_created_at`.** Even now that the modified time has moved to
+    /// `content_modified_at` (#1847), the creation time stays with this one. The reason changed,
+    /// so it is written down — **for a folder, `content_created_at` moves in step with
+    /// `content_modified_at`** (measurement 2026-08-24: sending only `content_modified_at` to
+    /// `PUT /folders/{id}` made `content_created_at` the same value too). If the reading side of
+    /// the creation time were also moved there, the declaration of
     /// [`TimestampSupport::ModifiedOnly`](crate::domain::file_system::TimestampSupport::ModifiedOnly)
-    /// の宣言が、フォルダーに対して振る舞いと割れる。
+    /// that "only the modified time can be changed" would split from the behavior for folders.
     #[serde(default)]
     pub created_at: Option<String>,
-    /// ルートからこの項目の親までの祖先チェーン。`fields=path_collection` を要求したときだけ入る。
+    /// The chain of ancestors from the root to the parent of this item. Filled in only when
+    /// `fields=path_collection` is requested.
     ///
-    /// 検索結果の所在（#1301 の「場所」列）と、単一セグメントのパスへの祖先補完
-    /// （`resolve_virtual_path`, #1778）が使う。**直接の親 1 段（`parent`）は持たない**——
-    /// 補完はルートまで揃って初めて所在に使えるので、1 段だけ返るフィールドは
-    /// 「途中から始まる絶対パス」を作る材料にしかならなかった。
+    /// Used for the location of a search result (the "Location" column of #1301) and for ancestor
+    /// completion of a single-segment path (`resolve_virtual_path`, #1778). **It does not hold the
+    /// single direct-parent level (`parent`)** — the completion can be used for a location only
+    /// once it is complete up to the root, so a field returning just one level was only material
+    /// for building an absolute path that starts midway.
     #[serde(default)]
     pub path_collection: Option<BoxPathCollection>,
 }
 
-/// `path_collection`。`entries` はルートから順に並ぶ（末尾が直接の親）。
+/// `path_collection`. `entries` run in order from the root (the last is the direct parent).
 #[derive(Deserialize, Debug, Clone)]
 pub struct BoxPathCollection {
     #[serde(default)]
     pub entries: Vec<BoxParent>,
 }
 
-/// Box アイテムの親フォルダー参照。
+/// The reference to the parent folder of a Box item.
 #[derive(Deserialize, Debug, Clone)]
 pub struct BoxParent {
     pub id: String,
@@ -82,7 +87,7 @@ pub struct BoxParent {
     pub name: String,
 }
 
-/// `GET /folders/{id}/items` のレスポンス（offset/limit ページネーション）。
+/// The response of `GET /folders/{id}/items` (offset/limit pagination).
 #[derive(Deserialize, Debug)]
 pub struct BoxFolderItems {
     #[serde(default)]
@@ -95,8 +100,8 @@ pub struct BoxFolderItems {
     pub limit: u64,
 }
 
-/// `GET /2.0/search` のレスポンス（#1301）。形は `/folders/{id}/items` と同じ
-/// offset/limit ページネーションだが、`entries` に任意の深さの項目が並ぶ。
+/// The response of `GET /2.0/search` (#1301). The shape is the same offset/limit pagination as
+/// `/folders/{id}/items`, but `entries` holds items of arbitrary depth.
 #[derive(Deserialize, Debug)]
 pub struct BoxSearchResults {
     #[serde(default)]
@@ -107,37 +112,39 @@ pub struct BoxSearchResults {
     pub offset: u64,
 }
 
-/// simple upload（`POST /files/content` ／ `/files/{id}/content`）のレスポンス。
-/// 作成・更新されたファイルが `entries` に 1 件返る。
+/// The response of a simple upload (`POST /files/content` / `/files/{id}/content`).
+/// The created or updated file is returned as one item in `entries`.
 #[derive(Deserialize, Debug)]
 pub struct BoxUploadResult {
     #[serde(default)]
     pub entries: Vec<BoxEntry>,
 }
 
-/// `POST /files/{id}/upload_sessions` のレスポンス（chunked upload セッション）。
+/// The response of `POST /files/{id}/upload_sessions` (a chunked upload session).
 #[derive(Deserialize, Debug)]
 pub struct BoxUploadSession {
-    /// セッション ID。
+    /// The session ID.
     pub id: String,
-    /// 1 パートあたりのバイト数（最終パートを除き厳守する必要がある）。
+    /// The number of bytes per part (must be honored strictly except for the last part).
     pub part_size: u64,
-    /// Box が割り当てたパート PUT / commit の実 URL。
-    /// リージョン等により upload ホストが変わり得るため、自前で組み立てず必ずこれを使う。
+    /// The actual URLs for the part PUT / commit that Box assigned.
+    /// The upload host can change by region and so on, so always use these instead of
+    /// building the URLs yourself.
     pub session_endpoints: BoxUploadSessionEndpoints,
 }
 
-/// upload session のパート PUT / commit エンドポイント URL。
+/// The endpoint URLs for the part PUT / commit of an upload session.
 #[derive(Deserialize, Debug)]
 pub struct BoxUploadSessionEndpoints {
     pub upload_part: String,
     pub commit: String,
 }
 
-/// Box が返す RFC 3339 の日時を [`SystemTime`] へ変換する。
+/// Converts an RFC 3339 date-time returned by Box into a [`SystemTime`].
 ///
-/// 更新日時と作成日時で**同じ 1 つの関数**を通す。片方だけ別の書き方をすると、綴りを
-/// 取り違えても値の形が同じで気付けない（#1748）。
+/// The modified time and the creation time go through **the same single function**. If only one
+/// of them were written differently, a mix-up of the spelling would go unnoticed because the
+/// shape of the value is the same (#1748).
 fn parse_box_time(text: Option<&str>) -> Option<SystemTime> {
     let dt = chrono::DateTime::parse_from_rfc3339(text?).ok()?;
     Some(
@@ -151,24 +158,26 @@ impl BoxEntry {
         self.entry_type == FOLDER_TYPE
     }
 
-    /// `FileType` の 2 値へ丸めると失われる細分種別（#1873）。応答の `type` が
-    /// `web_link` かを読む唯一の場所。
+    /// The subkind that is lost when rounding to the two values of `FileType` (#1873). The only
+    /// place that reads whether the `type` of the response is `web_link`.
     ///
-    /// 未知の `type` は `None`。**[`to_file_item`](Self::to_file_item) の既定と揃える**ため
-    /// ——あちらも folder 以外を `File` にするので、一覧に「ファイル」として並んでいる項目の
-    /// URL がファイル URL になり、2 つの綴りが同じ既定で動く。
-    /// （どの綴りが「まし」かでは決めない。実測 2026-08-26・#1859 では
-    /// `/web_link/{file の id}` も `/file/{web_link の id}` も同じ 404 ページで、
-    /// 外した綴り同士に差は無かった。）
+    /// An unknown `type` is `None`. This is **to match the default of
+    /// [`to_file_item`](Self::to_file_item)** — that one also makes everything but a folder a
+    /// `File`, so the URL of an item listed as a "file" becomes a file URL, and the two spellings
+    /// work with the same default.
+    /// (It is not decided by which spelling is "better". In the measurement of 2026-08-26 for
+    /// #1859, `/web_link/{id of a file}` and `/file/{id of a web_link}` both gave the same 404
+    /// page, so there was no difference between the spellings that missed.)
     pub fn subkind(&self) -> Option<ItemSubkind> {
         (self.entry_type == WEB_LINK_TYPE).then_some(ItemSubkind::Bookmark)
     }
 
-    /// Box Web の URL 経路を決める種別（#1859）。
+    /// The kind that decides the URL route of Box Web (#1859).
     ///
-    /// **[`to_file_item`](Self::to_file_item) が載せるのと同じ 2 つの材料から組む**（#1873）。
-    /// 実行経路（`browser_url`）はここを、パスコピーは `FileItem` 側を通るが、写像は
-    /// [`BoxItemKind::from_item`] 1 つなので**2 つの経路が別の綴りへ分かれることがない**。
+    /// **Built from the same two materials that [`to_file_item`](Self::to_file_item) carries**
+    /// (#1873). The execution route (`browser_url`) goes through here and path copy goes through
+    /// the `FileItem` side, but the mapping is the single [`BoxItemKind::from_item`], so **the two
+    /// routes never split into different spellings**.
     pub fn web_url_kind(&self) -> BoxItemKind {
         BoxItemKind::from_item(self.is_folder(), self.subkind())
     }
@@ -179,8 +188,8 @@ impl BoxEntry {
         } else {
             FileType::File
         };
-        // 更新日時は `content_modified_at`（#1847）。`web_link` はそれを持たないので
-        // `modified_at` へ落ちる（フィールドの doc 参照）。
+        // The modified time is `content_modified_at` (#1847). A `web_link` does not have it, so
+        // it falls to `modified_at` (see the doc of the field).
         let last_modified = parse_box_time(
             self.content_modified_at
                 .as_deref()
@@ -196,10 +205,11 @@ impl BoxEntry {
             created,
             attributes: 0,
             reparse_tag: 0,
-            // 所在（#1303）は再帰列挙する側だけが知る。通常の一覧では常に None。
+            // The location (#1303) is known only to the side that enumerates recursively. Always
+            // None in an ordinary listing.
             relative_dir: None,
-            // `file_type` が `File` へ丸める `web_link` を、種別として別に運ぶ（#1873）。
-            // これが presentation まで届かないと、パスコピーが `/file/{id}` を出す。
+            // Carry the `web_link` that `file_type` rounds to `File` separately, as a kind
+            // (#1873). If this does not reach the presentation layer, path copy emits `/file/{id}`.
             subkind: self.subkind(),
         }
     }
@@ -216,8 +226,9 @@ mod tests {
         .expect("BoxEntry should deserialize")
     }
 
-    /// 実行経路（`web_url_kind`）とパスコピー（`FileItem::subkind`）が**同じ材料から組まれる**
-    /// こと（#1873）。片方だけを直した #1859 の形に戻ると、この対応表のどこかが割れる。
+    /// The execution route (`web_url_kind`) and path copy (`FileItem::subkind`) are **built from
+    /// the same material** (#1873). If it went back to the shape of #1859, where only one of them
+    /// was fixed, somewhere in this table would split.
     #[test]
     fn url_kind_and_subkind_agree_for_every_type() {
         for (entry_type, kind, subkind) in [
@@ -230,19 +241,20 @@ mod tests {
             ),
         ] {
             let e = entry(entry_type);
-            assert_eq!(e.web_url_kind(), kind, "{entry_type} の URL 経路");
-            assert_eq!(e.subkind(), subkind, "{entry_type} の細分種別");
+            assert_eq!(e.web_url_kind(), kind, "URL route of {entry_type}");
+            assert_eq!(e.subkind(), subkind, "subkind of {entry_type}");
             assert_eq!(
                 e.to_file_item().subkind,
                 subkind,
-                "{entry_type} は FileItem へも同じ値を載せるべき"
+                "{entry_type} should carry the same value onto the FileItem"
             );
         }
     }
 
-    /// 未知の `type` は `to_file_item` の既定（folder 以外は `File`）と揃えて「ファイル」扱い。
-    /// 細分種別も持たせない——`web_link` かどうか分からないものを `/web_link/` へ送ると、
-    /// 実測で確かめた 404（#1859）をこちらから作りに行くことになる。
+    /// An unknown `type` is treated as a "file", matching the default of `to_file_item` (anything
+    /// but a folder is a `File`). It is not given a subkind either — sending something that may or
+    /// may not be a `web_link` to `/web_link/` would go out of our way to produce the 404 that was
+    /// confirmed by measurement (#1859).
     #[test]
     fn an_unknown_type_stays_a_plain_file() {
         let e = entry("something-new");

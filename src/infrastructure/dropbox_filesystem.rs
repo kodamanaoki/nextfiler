@@ -1,11 +1,12 @@
-//! Dropbox クラウドファイルシステム。
+//! Dropbox cloud file system.
 //!
-//! 汎用 [`RestCloudFileSystem`](crate::infrastructure::rest_cloud_filesystem::RestCloudFileSystem)
-//! に [`DropboxProvider`] を差し込んだ型（[`DropboxFileSystem`]）として提供する。
-//! Dropbox は階層パスベース（`https://www.dropbox.com/home/...` を API パスへ変換）で、
-//! delete/copy/move は件数ベースの逐次ループ。provider は 1 件単位の API 呼び出しと
-//! わずかなポリシー（`src.parent()` 由来の複製先・`file_name()` 由来の進捗表示名）だけを
-//! 持ち込み、共通ボディは汎用側が担う。
+//! Provided as a type ([`DropboxFileSystem`]) that plugs [`DropboxProvider`] into the generic
+//! [`RestCloudFileSystem`](crate::infrastructure::rest_cloud_filesystem::RestCloudFileSystem).
+//! Dropbox is hierarchical path-based (`https://www.dropbox.com/home/...` is converted to an API
+//! path), and delete/copy/move are count-based sequential loops. The provider brings in only the
+//! per-item API calls and a little policy (the duplicate destination derived from `src.parent()`
+//! and the progress display name derived from `file_name()`); the generic side owns the common
+//! body.
 
 use crate::infrastructure::rest_cloud_filesystem::RestCloudFileSystem;
 
@@ -21,23 +22,24 @@ mod tests;
 pub const API_BASE_URL: &str = "https://api.dropboxapi.com/2";
 pub const CONTENT_BASE_URL: &str = "https://content.dropboxapi.com/2";
 
-/// Dropbox 用の汎用ファイルシステム型。既存の呼び出し（`DropboxFileSystem::new(auth)`）を
-/// そのまま維持するための型エイリアス。
+/// The generic file system type for Dropbox. A type alias that keeps the existing calls
+/// (`DropboxFileSystem::new(auth)`) working unchanged.
 pub type DropboxFileSystem = RestCloudFileSystem<DropboxProvider>;
 
-/// Dropbox 固有点を実装する provider。API ベース URL は汎用側の `base_url` が持つため、
-/// ここでは content API（アップロード/ダウンロード）の追加ベース URL のみを保持する。
+/// The provider that implements what is specific to Dropbox. The API base URL is held by the
+/// generic side's `base_url`, so this holds only the additional base URL of the content API
+/// (upload/download).
 pub struct DropboxProvider {
     pub(super) content_base_url: String,
 }
 
-/// `Dropbox-API-Arg` ヘッダー用に JSON を ASCII セーフな文字列へ変換する。
+/// Converts JSON into an ASCII-safe string for the `Dropbox-API-Arg` header.
 ///
-/// reqwest の `HeaderValue` は非 ASCII バイトを許可しないため、`arg.to_string()`
-/// をそのまま渡すと日本語などを含む Dropbox パスでヘッダー生成に失敗する。
-/// Dropbox Content API は HTTP ヘッダーに JSON を載せる際、非 ASCII 文字を
-/// `\uXXXX`（BMP 外はサロゲートペア）でエスケープした形式を受理するため、
-/// それに変換する。
+/// reqwest's `HeaderValue` does not allow non-ASCII bytes, so passing `arg.to_string()` as is
+/// makes header construction fail for a Dropbox path that contains Japanese or the like.
+/// The Dropbox Content API accepts, when JSON is carried in an HTTP header, a form in which
+/// non-ASCII characters are escaped as `\uXXXX` (a surrogate pair outside the BMP), so the value
+/// is converted to that.
 pub(super) fn header_safe_json(value: &serde_json::Value) -> String {
     let json = value.to_string();
     let mut out = String::with_capacity(json.len());

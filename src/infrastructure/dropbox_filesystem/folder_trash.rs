@@ -1,24 +1,29 @@
-//! Dropbox のフォルダー削除を `Z` で戻す（#2751）。
+//! Restores a deleted Dropbox folder with `Z` (#2751).
 //!
-//! `files/restore` は rev を要し、フォルダーには rev が無い。しかも削除済みフォルダーへの
-//! `list_folder` は 409 `path/not_found` で、後から中身を列挙できない。そこで**削除の前に**
-//! 配下のファイル（相対パス・id・rev）と空のフォルダーを控え、その控え（[`FolderManifest`]）を
-//! 復元の鍵（`TrashedItem::trash`）へ畳む。戻すときはファイルを 1 件ずつ `files/restore` し、
-//! 空のフォルダーを `create_folder_v2` で作り直す。
+//! `files/restore` needs a rev, and a folder has no rev. Moreover `list_folder` on a deleted
+//! folder gives 409 `path/not_found`, so the contents cannot be enumerated afterwards. So **before
+//! the deletion** the files under it (relative path, id, rev) and the empty folders are noted down,
+//! and that note (the [`FolderManifest`]) is folded into the restore key (`TrashedItem::trash`).
+//! On restoring, the files are `files/restore`d one at a time, and the empty folders are
+//! recreated with `create_folder_v2`.
 //!
-//! 実測（2026-10-24）で決めた点:
+//! Points decided by measurement (2026-10-24):
 //!
-//! - 子の `files/restore` は消えた親フォルダーを作り直す。**作り直したフォルダーの id は新しい**
-//!   （元の id は戻らない）ので、「既に戻っているか」はフォルダーの id でなくファイルの id で見る。
-//! - 控えた rev はそのまま `files/restore` に渡せる（`list_revisions` を経なくてよい）。
-//!   戻ったファイルは元の id のまま。
-//! - `files/restore` は同じパスの別 id のファイルを**黙って上書き**し、利用者が作り直した同名の
-//!   フォルダーへは**その中へ** 200 で戻る。だから元の場所に生きているフォルダーの中身を先に見る。
-//! - `files/restore` は 1 件に約 3.5 秒かかり、時に 409 `in_progress`（受け付けたが未完了）を
-//!   返す。`in_progress` の復元は後で完了し、その間に同じ復元を呼び直すと `f (1).txt` の
-//!   ような複製ができる。だから `in_progress` は失敗とせず、戻るまで待つ。
-//! - 1 件 3.5 秒なので、往復の数（ファイル＋空のフォルダー）が [`MAX_RESTORE_UNITS`] を超える
-//!   フォルダーは控えない（その削除は今までどおり取り消せない記録になる）。
+//! - A child's `files/restore` recreates the vanished parent folder. **The id of the recreated
+//!   folder is new** (the original id does not come back), so "has it already been restored" is
+//!   judged by the id of the file, not the id of the folder.
+//! - The noted rev can be passed as is to `files/restore` (no need to go through
+//!   `list_revisions`). The restored file keeps its original id.
+//! - `files/restore` **silently overwrites** a file with a different id at the same path, and for a
+//!   same-named folder the user recreated it restores **into it** with a 200. So the contents of a
+//!   live folder at the original location are looked at first.
+//! - `files/restore` takes about 3.5 seconds per item, and sometimes returns 409 `in_progress`
+//!   (accepted but not finished). The `in_progress` restore completes later, and calling the same
+//!   restore again in the meantime makes a duplicate such as `f (1).txt`. So `in_progress` is not
+//!   treated as a failure, and the code waits until it comes back.
+//! - At 3.5 seconds per item, a folder whose number of round trips (files plus empty folders)
+//!   exceeds [`MAX_RESTORE_UNITS`] is not noted down (its deletion becomes a record that cannot be
+//!   undone, as before).
 
 use super::models::url_to_api_path;
 use super::provider::{
@@ -32,13 +37,15 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-/// フォルダーの鍵の接頭辞。ファイルの鍵（`id:...`）と見分ける。
+/// The prefix of a folder key. It tells a folder key from a file key (`id:...`).
 pub(super) const FOLDER_KEY_PREFIX: &str = "dbxtree:";
 
-/// 控える往復の上限（ファイル＋空のフォルダー）。`files/restore` 1 件約 3.5 秒で最悪約 6 分。
+/// The upper limit of round trips to note down (files plus empty folders). At about 3.5 seconds
+/// per `files/restore`, the worst case is about 6 minutes.
 pub(super) const MAX_RESTORE_UNITS: usize = 100;
 
-/// `in_progress` の復元が戻るまで待つ上限と間隔（テストでは打ち切りを待てる長さに縮める）。
+/// The upper limit and the interval for waiting until an `in_progress` restore comes back (in
+/// tests, shortened to a length where the cut-off can be waited for).
 const IN_PROGRESS_WAIT: Duration = if cfg!(test) {
     Duration::from_millis(300)
 } else {
@@ -50,21 +57,25 @@ const IN_PROGRESS_POLL: Duration = if cfg!(test) {
     Duration::from_secs(2)
 };
 
-/// 削除したフォルダーの控え。パスはすべて削除したフォルダーからの相対（`sub/f.txt`）で、
-/// 大文字小文字は各項目の `name` から組む（`path_display` は末尾以外の大小を保証しない）。
+/// The note of a deleted folder. Every path is relative to the deleted folder (`sub/f.txt`), and
+/// the letter case is built from the `name` of each item (`path_display` does not guarantee the
+/// case of anything but the last segment).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct FolderManifest {
-    /// 削除したフォルダー自身の id（`id:...`）。復元には使わない（作り直したフォルダーの id は
-    /// 新しい）が、**鍵を削除対象ごとに一意にする**ために載せる——中身だけの鍵だと空のフォルダー
-    /// 同士が同じ鍵になり、鍵で照合する復元実績（`TrashRestoreOutcome`）が片方の成功をもう片方の
-    /// 成功と取り違える（戻していない方まで Redo 側へ移り、`Y` が利用者の項目を消す。PR#2786 P1）。
+    /// The id of the deleted folder itself (`id:...`). It is not used for the restore (the id of
+    /// the recreated folder is new), but is carried to **make the key unique per deletion
+    /// target** — with a key of the contents alone, empty folders would share the same key, and
+    /// the restore results matched by key (`TrashRestoreOutcome`) would mistake the success of one
+    /// for the success of the other (even the one not restored would move to the Redo side, and
+    /// `Y` would delete the user's item. PR#2786 P1).
     #[serde(rename = "o")]
     pub origin: String,
-    /// 配下のファイル。
+    /// The files under it.
     #[serde(rename = "f")]
     pub files: Vec<ManifestFile>,
-    /// 配下に何も無いフォルダー（葉）。途中のフォルダーはファイルの復元か
-    /// `create_folder_v2`（親もまとめて作る）が作り直すので控えない。
+    /// The folders with nothing under them (leaves). Intermediate folders are not noted down,
+    /// because the restore of a file or `create_folder_v2` (which creates the parents together)
+    /// recreates them.
     #[serde(rename = "d")]
     pub empty_dirs: Vec<String>,
 }
@@ -80,15 +91,20 @@ pub(super) struct ManifestFile {
 }
 
 impl FolderManifest {
-    /// `list_folder {recursive}` の項目（削除するフォルダー自身を含む）から控えを組む。
+    /// Builds the note from the items of `list_folder {recursive}` (including the folder to be
+    /// deleted itself).
     ///
-    /// 往復の数が [`MAX_RESTORE_UNITS`] を超える・項目の形が読めないときは `None`。
+    /// `None` when the number of round trips exceeds [`MAX_RESTORE_UNITS`] or the shape of an item
+    /// cannot be read.
     ///
-    /// 起点は `path_lower` が `api_path`（列挙した起点の API パス）と大小無視で一致するフォルダー。
-    /// 見つからなければ `None`——「最も浅いフォルダー」で推定すると、起点の載らない応答で
-    /// 配下のフォルダーを起点と取り違え、別の場所へ黙って戻す控えができる（PR セルフレビュー）。
+    /// The origin is the folder whose `path_lower` matches `api_path` (the API path of the
+    /// enumerated origin) ignoring case. `None` if it is not found — estimating it as "the
+    /// shallowest folder" would, for a response that does not contain the origin, mistake a folder
+    /// under it for the origin and produce a note that silently restores to a different place (PR
+    /// self-review).
     pub(super) fn from_entries(api_path: &str, entries: &[serde_json::Value]) -> Option<Self> {
-        // 起点自身が 1 件載るので、往復の上限＋1 件を超えれば組むまでもなく超過。
+        // The origin itself is listed as one item, so more than the round-trip limit plus 1 is
+        // over the limit without even building.
         if entries.len() > MAX_RESTORE_UNITS + 1 {
             return None;
         }
@@ -100,7 +116,8 @@ impl FolderManifest {
         let top = want.clone();
         let origin = top_entry["id"].as_str()?.to_string();
         let prefix = format!("{top}/");
-        // 相対の小文字パス → 名前。大小を保った相対パスを区間ごとに引き直すため。
+        // Relative lowercase path → name. To look up the case-preserving relative path again
+        // segment by segment.
         let mut names: HashMap<String, String> = HashMap::new();
         let mut folders: Vec<String> = Vec::new();
         let mut files: Vec<(String, String, String)> = Vec::new();
@@ -118,7 +135,8 @@ impl FolderManifest {
                     e["id"].as_str()?.to_string(),
                     e["rev"].as_str()?.to_string(),
                 )),
-                // 削除済み（`include_deleted` を付けないので来ないはず）は控えない。
+                // Deleted entries (they should not come, since `include_deleted` is not set) are
+                // not noted down.
                 _ => {}
             }
         }
@@ -135,7 +153,7 @@ impl FolderManifest {
             }
             Some(out)
         };
-        // 葉＝自分の下に何も無いフォルダー。
+        // A leaf = a folder with nothing under it.
         let has_child = |rel: &str| {
             let p = format!("{rel}/");
             names.keys().any(|k| k.starts_with(&p))
@@ -169,7 +187,7 @@ impl FolderManifest {
         PathBuf::from(format!("{FOLDER_KEY_PREFIX}{json}"))
     }
 
-    /// フォルダーの鍵なら控えを返す。接頭辞が違えば `Ok(None)`（ファイルの鍵）。
+    /// Returns the note if it is a folder key. `Ok(None)` if the prefix differs (a file key).
     pub(super) fn decode(key: &Path) -> Result<Option<Self>, AppError> {
         let key = key.to_string_lossy();
         let Some(json) = key.strip_prefix(FOLDER_KEY_PREFIX) else {
@@ -181,27 +199,30 @@ impl FolderManifest {
     }
 }
 
-/// 起点の `list_folder {recursive}` の結果。
+/// The result of `list_folder {recursive}` on the origin.
 pub(super) enum Tree {
-    /// 起点はフォルダー。項目（起点自身を含む）。`limit` を超えたら打ち切った印 `truncated`。
+    /// The origin is a folder. The items (including the origin itself). `truncated` marks that it
+    /// was cut off after exceeding `limit`.
     Folder {
         entries: Vec<serde_json::Value>,
         truncated: bool,
     },
-    /// 起点はファイル（409 `path/not_folder`）。
+    /// The origin is a file (409 `path/not_folder`).
     NotFolder,
-    /// 起点が無い（409 `path/not_found`）。
+    /// The origin does not exist (409 `path/not_found`).
     NotFound,
 }
 
-/// `api_path` を再帰列挙する。項目が `limit` を超えたところで打ち切る（ページ単位。数えるのは
-/// フォルダーも含む項目の数なので、往復の数より先に打ち切りに届くことがある——安全側の不一致）。
+/// Enumerates `api_path` recursively. It cuts off where the items exceed `limit` (in units of
+/// pages. What is counted is the number of items including folders, so the cut-off can be reached
+/// before the number of round trips — a mismatch on the safe side).
 pub(super) async fn list_tree(
     http: &CloudHttp<'_>,
     api_path: &str,
     limit: usize,
 ) -> Result<Tree, AppError> {
-    // 1 ページの件数も上限に合わせる（上限 101 件の控えのために 2000 件を受け取らない）。
+    // Match the number of items per page to the limit too (do not receive 2000 items for a note
+    // whose limit is 101 items).
     let page = limit.saturating_add(1).clamp(1, 2000);
     let resp = post_json(
         http,
@@ -249,10 +270,12 @@ pub(super) async fn list_tree(
     }
 }
 
-/// 削除の前に控えを取る。取れない（大きすぎる・列挙に失敗した）なら `None`——削除そのものは
-/// 止めない（今までどおり取り消せない記録になるだけ）。起点がフォルダーでないときも `None`。
+/// Takes the note before the deletion. `None` if it cannot be taken (too large, or the enumeration
+/// failed) — the deletion itself is not stopped (it just becomes a record that cannot be undone,
+/// as before). Also `None` when the origin is not a folder.
 pub(super) async fn capture(http: &CloudHttp<'_>, api_path: &str) -> Option<FolderManifest> {
-    // 起点自身も項目に載るので、上限＋1 件までは打ち切らずに読む。
+    // The origin itself is also listed as an item, so read up to the limit plus 1 without cutting
+    // off.
     match list_tree(http, api_path, MAX_RESTORE_UNITS + 1).await {
         Ok(Tree::Folder {
             entries,
@@ -260,32 +283,40 @@ pub(super) async fn capture(http: &CloudHttp<'_>, api_path: &str) -> Option<Fold
         }) => FolderManifest::from_entries(api_path, &entries),
         Ok(_) => None,
         Err(e) => {
-            log::warn!("Dropbox: 削除前の列挙に失敗したので取り消せない削除にします: {e}");
+            log::warn!(
+                "Dropbox: enumeration before deletion failed, so the deletion is made non-undoable: {e}"
+            );
             None
         }
     }
 }
 
-/// 控えからフォルダーを戻す。`src` は削除したフォルダーの元の URL。
+/// Restores the folder from the note. `src` is the original URL of the deleted folder.
 ///
-/// 1. 元の場所に生きているフォルダーがあれば中身を見る。生きているファイルは**どれも控えの
-///    相対パスに控えと同じ id で**居なければならない——控えに無い id（利用者の物）、控えの id でも
-///    別の場所（利用者が改名・移動した）に居るものが 1 つでもあれば `AlreadyExists`。
-///    `files/restore` は同じパスの別 id を黙って上書きするので、id だけで「戻し済み」と読むと、
-///    `a.txt`(id:A) を `b.txt` へ改名された状態で id:B を `b.txt` へ戻して利用者のファイルを
-///    潰す（PR#2786 P2）。すべて元の位置に居る（＝途中まで戻した続き・外で戻された）か
-///    ファイルが無いなら、足りない分だけ戻す（利用者が作り直したファイルの無い同名フォルダーへは
-///    合流する。何も上書きしないため）。ファイルが居座っていれば `AlreadyExists`。
-/// 2. まだ生きていないファイルを控えた rev で `files/restore`。
-/// 3. 全ファイルがもう戻せない（`not_found` / `invalid_revision`）なら `PathNotFound`（gone）。
-///    フォルダーを作る前に判定する（戻せないのに空の器だけ作らない）。**一部だけ戻せない**
-///    ときは残りを戻して成功とし、失った件数を警告ログに残す——その分はもう Dropbox の
-///    ごみ箱にも無く、記録を残しても `Z` は二度と戻せない（残すと Undo の先頭に居座る）。
-/// 4. 空のフォルダーを `create_folder_v2` で作る（既にあれば良し）。
+/// 1. If a live folder exists at the original location, look at its contents. Every live file
+///    must be **at the relative path of the note with the same id as the note** — if even one
+///    has an id that is not in the note (the user's own), or has an id from the note but sits
+///    elsewhere (the user renamed or moved it), it is `AlreadyExists`. `files/restore` silently
+///    overwrites a different id at the same path, so reading "already restored" from the id
+///    alone would, with `a.txt`(id:A) renamed to `b.txt`, restore id:B to `b.txt` and crush the
+///    user's file (PR#2786 P2). If all of them sit at their original positions (= the
+///    continuation of a partial restore, or restored from outside) or there are no files, only
+///    the missing ones are restored (it merges into a same-named folder the user recreated that
+///    has no files, because nothing is overwritten). If a file squats there, `AlreadyExists`.
+/// 2. `files/restore` the files that are not yet live, with the noted rev.
+/// 3. If every file can no longer be restored (`not_found` / `invalid_revision`), `PathNotFound`
+///    (gone). This is decided before creating the folder (do not create only an empty container
+///    when nothing can be restored). When **only some cannot be restored**, the rest are restored
+///    and it counts as a success, and the lost count is left in a warning log — those are no
+///    longer in the Dropbox trash either, and even if the record were kept `Z` could never
+///    restore it again (keeping it would squat at the top of Undo).
+/// 4. Create the empty folders with `create_folder_v2` (fine if they already exist).
 ///
-/// **残る競争**: `in_progress` の待ちが打ち切られた後、その復元が終わる前に次の `Z` をすると、
-/// 1 の列挙にまだ現れないので同じファイルへ `files/restore` を呼び直し、複製（`f (1).txt`）が
-/// できうる。受け付け済みの復元を問い合わせる API が無いため、待ちの上限で薄めるだけにしている。
+/// **The remaining race**: if the next `Z` is done after the wait for `in_progress` was cut off
+/// and before that restore finishes, it does not yet appear in the enumeration of 1, so
+/// `files/restore` is called again on the same file and a duplicate (`f (1).txt`) can be made.
+/// There is no API to query an accepted restore, so it is only diluted by the upper limit of the
+/// wait.
 pub(super) async fn untrash_folder(
     http: &CloudHttp<'_>,
     src: &Path,
@@ -294,7 +325,8 @@ pub(super) async fn untrash_folder(
 ) -> Result<(), AppError> {
     let api_path = url_to_api_path(&src.to_string_lossy())?;
     let name = api_path.rsplit('/').next().unwrap_or(&api_path).to_string();
-    // 控えの小文字の相対パス → id。Dropbox のパスは大小を区別しないので `path_lower` と突き合わせる。
+    // The note's lowercase relative path → id. Dropbox paths are case-insensitive, so match against
+    // `path_lower`.
     let ours: HashMap<String, &str> = manifest
         .files
         .iter()
@@ -302,7 +334,7 @@ pub(super) async fn untrash_folder(
         .collect();
     let prefix = format!("{}/", api_path.to_lowercase());
 
-    // 1. 元の場所。
+    // 1. The original location.
     let live: HashSet<String> = match list_tree(http, &api_path, usize::MAX).await? {
         Tree::NotFound => HashSet::new(),
         Tree::NotFolder => return Err(AppError::AlreadyExists(name)),
@@ -324,7 +356,7 @@ pub(super) async fn untrash_folder(
         }
     };
 
-    // 2. ファイル。
+    // 2. The files.
     let mut gone = 0usize;
     for f in manifest.files.iter().filter(|f| !live.contains(&f.id)) {
         check_cancel(cancel)?;
@@ -335,18 +367,18 @@ pub(super) async fn untrash_folder(
         }
     }
 
-    // 3. 全部もう戻せない。
+    // 3. None can be restored any more.
     if !manifest.files.is_empty() && live.is_empty() && gone == manifest.files.len() {
         return Err(AppError::PathNotFound(src.to_string_lossy().into_owned()));
     }
     if gone > 0 {
         log::warn!(
-            "Dropbox: {api_path} の {gone}/{} 件はもう戻せないため、残りだけ戻します",
+            "Dropbox: {gone}/{} items of {api_path} can no longer be restored; restoring the rest",
             manifest.files.len()
         );
     }
 
-    // 4. 空のフォルダー。控えが空なら起点自身が空のフォルダーだった。
+    // 4. The empty folders. If the note is empty, the origin itself was an empty folder.
     let dirs: Vec<String> = if manifest.files.is_empty() && manifest.empty_dirs.is_empty() {
         vec![api_path.clone()]
     } else {
@@ -393,7 +425,8 @@ async fn restore_file(
             "restore: HTTP 409 — {body}"
         )));
     }
-    // 受け付けたが未完了。呼び直すと複製ができるので、同じ id で生きるまで待つ。
+    // Accepted but not finished. Calling again would make a duplicate, so wait until it is live
+    // with the same id.
     let start = std::time::Instant::now();
     loop {
         if is_live_with_id(http, path, &f.id).await? {
@@ -431,8 +464,8 @@ async fn is_live_with_id(http: &CloudHttp<'_>, path: &str, id: &str) -> Result<b
     Ok(v["id"].as_str() == Some(id))
 }
 
-/// `create_folder_v2`（親もまとめて作る。実測）。同名のフォルダーが既にあれば良し、
-/// ファイルが居座っていれば `AlreadyExists`。
+/// `create_folder_v2` (creates the parents together; measurement). Fine if a same-named folder
+/// already exists; `AlreadyExists` if a file squats there.
 async fn create_folder_if_missing(http: &CloudHttp<'_>, api_path: &str) -> Result<(), AppError> {
     let resp = post_json(
         http,
@@ -487,8 +520,10 @@ mod tests {
         json!({".tag": tag, "path_lower": lower, "name": name, "id": format!("id:{name}"), "rev": format!("r{name}")})
     }
 
-    /// 起点自身を除き、ファイルと「下に何も無いフォルダー」だけを、名前の大小で控える。
-    /// 落ちる条件: 途中のフォルダーまで控える／`path_lower` の小文字のまま控える。
+    /// Excluding the origin itself, notes down only the files and the "folders with nothing under
+    /// them", with the case of the names.
+    /// Fails when: it also notes intermediate folders / it notes the lowercase of `path_lower` as
+    /// is.
     #[test]
     fn manifest_keeps_files_and_empty_leaves_with_display_case() {
         let entries = vec![
@@ -519,8 +554,9 @@ mod tests {
         assert_eq!(m.origin, "id:A");
     }
 
-    /// 中身が同じ（空の）フォルダー同士でも鍵は別物。落ちる条件: 中身だけで鍵を組む
-    /// （鍵で照合する復元実績が片方の成功をもう片方と取り違える。PR#2786 P1）。
+    /// Folders with the same (empty) contents still get different keys. Fails when: the key is
+    /// built from the contents alone (the restore results matched by key would mistake the success
+    /// of one for the other. PR#2786 P1).
     #[test]
     fn empty_folders_get_distinct_keys() {
         let a = FolderManifest::from_entries("/w/a", &[entry("folder", "/w/a", "a")]).unwrap();
@@ -528,7 +564,8 @@ mod tests {
         assert_ne!(a.encode(), b.encode());
     }
 
-    /// 往復の数が上限を超えたら控えない。落ちる条件: 上限を見ない。
+    /// No note is taken when the number of round trips exceeds the limit. Fails when: the limit is
+    /// not checked.
     #[test]
     fn manifest_over_limit_is_none() {
         let mut entries = vec![entry("folder", "/a", "a")];
@@ -540,8 +577,10 @@ mod tests {
         assert!(FolderManifest::from_entries("/a", &entries).is_some());
     }
 
-    /// 起点自身が応答に載らなければ控えない（配下のフォルダーを起点と取り違えない）。
-    /// 落ちる条件: 最も浅いフォルダーを起点と推定し、`b/f.txt` を `f.txt` として控える。
+    /// No note is taken if the origin itself is not in the response (a folder under it is not
+    /// mistaken for the origin).
+    /// Fails when: the shallowest folder is estimated as the origin and `b/f.txt` is noted as
+    /// `f.txt`.
     #[test]
     fn manifest_without_top_entry_is_none() {
         let entries = vec![
@@ -551,7 +590,7 @@ mod tests {
         assert!(FolderManifest::from_entries("/w/a", &entries).is_none());
     }
 
-    /// 鍵は往復でき、ファイルの鍵（`id:`）はフォルダーの鍵と取り違えない。
+    /// The key round-trips, and a file key (`id:`) is not mistaken for a folder key.
     #[test]
     fn manifest_key_round_trips_and_file_key_is_not_a_folder() {
         let m = FolderManifest {
