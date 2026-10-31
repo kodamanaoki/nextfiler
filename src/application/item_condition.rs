@@ -1,10 +1,10 @@
-//! Matching of name + metadata conditions (#1356). Shared by the immediate filter (#642) and the
+//! Matching of name + metadata conditions (#1356). Shared by the instant filter (#642) and the
 //! tag auto-assignment rule (#1455).
 //!
 //! # The name is delegated to [`NameMatcher`]
 //!
 //! A name condition rides on the `term` of the search token grammar, but matching is delegated to
-//! the same [`NameMatcher`] as the immediate filter (#642 / #859) and pattern bulk marking (#860).
+//! the same [`NameMatcher`] as the instant filter (#642 / #859) and pattern bulk marking (#860).
 //! In the form `m/…/` it is a regular expression (#1444); if it contains `*` / `?` it is a
 //! whole-name match of a wildcard mask, and if it contains neither it is a substring match, and
 //! `;`-separated parts are OR -- **do not reimplement how it is read here**.
@@ -35,7 +35,7 @@
 //! | `tag:` | It consults the assignment table (rule evaluation could call rule evaluation, forming a cycle) |
 //! | `in:` | The starting point of a scan only makes sense for search (#1400. Transfer expansion looks only at names) |
 //! | `exclude:` | The judgment of excluding what is under it is the job of the search scan (#1400. Transfer expansion looks only at names) |
-//! | `width:` `height:` `pages:` `taken:` `title:` `artist:` `album:` | Reading the value needs I/O per item (#2572). The callers that keep them with [`ItemCondition::parse_for_listing`] use the values already filled in by a full scan (`MetadataScanJob`) when it is the immediate filter of the list, pattern bulk marking, a tag auto-assignment rule or the `when` of a user command (#2578), and the job reads and evaluates them one item at a time when it is a conditional copy / move / delete or an operation on a held scope (#2577) |
+//! | `width:` `height:` `pages:` `taken:` `title:` `artist:` `album:` | Reading the value needs I/O per item (#2572). The callers that keep them with [`ItemCondition::parse_for_listing`] use the values already filled in by a full scan (`MetadataScanJob`) when it is the instant filter of the list, pattern bulk marking, a tag auto-assignment rule or the `when` of a user command (#2578), and the job reads and evaluates them one item at a time when it is a conditional copy / move / delete or an operation on a held scope (#2577) |
 
 use crate::domain::file_system::FileItem;
 use crate::domain::item_metadata::MetadataSortValues;
@@ -79,7 +79,7 @@ impl ItemCondition {
     }
 
     /// Same as [`parse`](Self::parse), but keeps the metadata conditions (#2572) instead of
-    /// dropping them. Used by the immediate filter of the list to evaluate the values loaded by a
+    /// dropping them. Used by the instant filter of the list to evaluate the values loaded by a
     /// full scan (`MetadataScanJob`).
     pub fn parse_for_listing(text: &str) -> ParsedCondition {
         Self::parse_inner(text, true)

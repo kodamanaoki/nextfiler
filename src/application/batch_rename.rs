@@ -119,7 +119,7 @@ pub enum SearchMode {
     /// A wildcard. Interprets `*` (zero or more characters), `?` (any one character) and `[...]` (a
     /// character set), and decides by a **whole match of the target range**. How the pattern is
     /// read is concentrated in [`crate::domain::wildcard`] and is the same as the file mask of the
-    /// immediate filter (#859). A `*` / `?` on the replacement side corresponds to a `*` / `?` on
+    /// instant filter (#859). A `*` / `?` on the replacement side corresponds to a `*` / `?` on
     /// the search side in order of appearance and is replaced by the actual matched string (the
     /// same feel as DOS's `ren *.txt *.bak`). A name that does not match is left untransformed (=
     /// "no change" in the preview).

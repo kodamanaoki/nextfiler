@@ -257,7 +257,7 @@ pub struct MoveLanding {
 /// If the landing-side key matches the ID of the planned landing, it is re-pointed to the key of
 /// the ID in the results ([`relanded_flat_id_key`]). What can be fixed is only the key of the
 /// recorded item itself — with flat IDs the keys under it are not under the apex. In a move that
-/// expanded (descent flattening, lift), each child is a recorded item and has its own landing, so
+/// expanded (descent aggregation, lift), each child is a recorded item and has its own landing, so
 /// each is re-pointed individually. For what is under a folder that was not expanded, adding the
 /// landings of the descendants the job recorded to `landings` with [`descendant_flat_landings`]
 /// re-points each child (#2531).
@@ -1307,8 +1307,8 @@ struct RemovedSourceForgets {
 /// Builds, per **which item's span to add it to**, the changes that drop the assignments of the
 /// source folders removed by the cleanup of a move (#2029) (#2784).
 ///
-/// A folder is not a recorded item (what descent flattening and lift carry is what is under it), so
-/// unless dropped here, a key with no entity remains as a leftover. What is dropped is **exactly
+/// A folder is not a recorded item (what descent aggregation and lift carry is what is under it),
+/// so unless dropped here, a key with no entity remains as a leftover. What is dropped is **exactly
 /// the folder's key** — what is under it is already moved as items (`Moved`), or if it remained,
 /// the cleanup fails and does not come here.
 ///
@@ -3266,7 +3266,7 @@ mod tests {
         assert_eq!(store.assigned_ids(&url(r"C:\p\inner\c.txt")), vec![red]);
     }
 
-    /// A file that fell to the name folded by descent flattening (#1984) also follows by building
+    /// A file that fell to the name folded by descent aggregation (#1984) also follows by building
     /// the source key from the placement.
     #[test]
     fn a_flattened_descendant_carries_its_tag_with_the_folded_name() {
@@ -3890,7 +3890,7 @@ mod tests {
         );
     }
 
-    /// An item split into children by expansion (lift, descent flattening) is also tied to the
+    /// An item split into children by expansion (lift, descent aggregation) is also tied to the
     /// correct parent key for each source FS. Children of different connection destinations with
     /// the same boundary path are not mixed up.
     #[test]

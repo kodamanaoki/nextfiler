@@ -48,7 +48,7 @@ pub enum HomeCardKind {
     /// A drive. Shows the capacity bar and "free / total".
     ///
     /// `capacity` is `None` for a drive whose query has not returned yet or cannot be obtained (no
-    /// media, a disconnected mapped drive). It shows **only the drive name, with neither the bar
+    /// media, a disconnected network drive). It shows **only the drive name, with neither the bar
     /// nor the numbers** (drawing it as 0 would look like "no free space").
     Drive { capacity: Option<(u64, u64)> },
     /// A folder (Pinned).

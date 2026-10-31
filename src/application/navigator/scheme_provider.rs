@@ -1000,8 +1000,8 @@ impl SchemeProvider for SeafileSchemeProvider {
 
 /// Resolves MEGA (`mega://`) via the connection holder ([`MegaConnections`]) (#2536).
 ///
-/// The host is fixed, so it looks up the [`FileSystem`] of the login name (`user`) from the holder.
-/// If the login name is empty, it is the one if there is a single registration, and ambiguous
+/// The host is fixed, so it looks up the [`FileSystem`] of the user name (`user`) from the holder.
+/// If the user name is empty, it is the one if there is a single registration, and ambiguous
 /// ([`AppError::ConnectionAmbiguous`]) if there are several. If not connected, it returns
 /// [`AppError::ConnectionNotRegistered`], and the UI layer guides to the connection dialog.
 struct MegaSchemeProvider {

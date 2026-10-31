@@ -38,7 +38,7 @@
 //! It reuses the search token grammar (#650 / #800 / #941 / #1319 / #1356). It does not build its
 //! own grammar, so `type:image` and `after:2026-01-01`, which users have learned in search, can be
 //! written as they are. The split and matching of the name part and the metadata part are held by
-//! [`ItemCondition`] (shared with the immediate filter #642), and this additionally holds only the
+//! [`ItemCondition`] (shared with the instant filter #642), and this additionally holds only the
 //! cleanup that assumes saving (dropping I/O tokens and reporting them, limiting the location, and
 //! folding duplicate tags ).
 //!
@@ -66,7 +66,7 @@
 //!
 //! A name condition rides on [`SearchQuery::term`], but how to read it is not reimplemented here.
 //! [`ItemCondition`] holds the separation into `NameMatcher`, so the interpretation of the same
-//! `[2024]報告` between a rule and the immediate filter cannot drift apart.
+//! `[2024]報告` between a rule and the instant filter cannot drift apart.
 
 use crate::application::item_condition::ItemCondition;
 use crate::application::navigator::is_key_at_or_under;
@@ -177,7 +177,7 @@ pub fn parse_condition(text: &str) -> ParsedCondition {
 struct CompiledRule {
     tag: TagId,
     /// The split and matching of the name condition and the metadata condition. How to read is
-    /// shared with the immediate filter ([`ItemCondition`]).
+    /// shared with the instant filter ([`ItemCondition`]).
     condition: ItemCondition,
     under: Option<String>,
 }
@@ -409,7 +409,7 @@ mod tests {
         );
     }
 
-    /// An OR separated by `;` also works the same as the immediate filter (a result of leaving the
+    /// An OR separated by `;` also works the same as the instant filter (a result of leaving the
     /// reading to `NameMatcher`).
     #[test]
     fn semicolon_separated_masks_are_ored() {

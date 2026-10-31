@@ -12,7 +12,7 @@
 //! scattered across the config side and the execution side, a discrepancy between the value the
 //! settings panel wrote and the value execution reads would creep in quietly.
 //!
-//! # Patterns are read the same as the immediate filter
+//! # Patterns are read the same as the instant filter
 //!
 //! Matching uses [`NameMatcher`] as it is -- multiple `;`-separated masks are seen with OR, and if
 //! `*` / `?` is included it is a mask against the **whole** file name, and if not it is a substring
@@ -23,7 +23,7 @@
 //! match, so it also matches `catalog.txt`. To make it apply only to the extension, write `*.log`
 //! (the docs also carry it in this form). For the same reason **`;` works as a separator only for
 //! masks** -- `"log;txt"` becomes a substring match of the sequence `log;txt`, and effectively
-//! matches no file. With the immediate filter you would notice from the 0-item display, but
+//! matches no file. With the instant filter you would notice from the 0-item display, but
 //! dispatch silently falls to no match, so it is supplemented by the wording and the docs.
 //!
 //! # The opening targets of one row are not necessarily one (#1919)
@@ -192,7 +192,7 @@ mod tests {
     ///
     /// This is a convention, not a side effect of the implementation, so it is pinned here and
     /// paired with the docs. `"log;txt"` is not "`log` or `txt`" but a substring match of the
-    /// sequence `log;txt`, and effectively matches no file. With the immediate filter you would
+    /// sequence `log;txt`, and effectively matches no file. With the instant filter you would
     /// notice immediately from the 0-item display, but dispatch **silently falls to no match**, so
     /// from the screen you cannot notice that the way of writing was wrong.
     #[test]
@@ -210,7 +210,7 @@ mod tests {
         assert_eq!(resolved(&masked, "readme.txt"), Some(vec!["tail.exe"]));
     }
 
-    /// `m/…/` is matched as a regular expression (the same reading as the immediate filter; every
+    /// `m/…/` is matched as a regular expression (the same reading as the instant filter; every
     /// entrance via `NameMatcher::parse` inherits this).
     #[test]
     fn a_regex_pattern_resolves_like_the_quick_filter() {

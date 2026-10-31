@@ -129,7 +129,7 @@ pub struct PreparedListing {
     /// The UI thread skips the re-sort only when `Some(mode)` matches the setting at that time
     /// (`presorted`, #540 Phase 2b). If the natural order is switched in the settings dialog
     /// between the worker sorting and the UI receiving, a model would be built whose order and
-    /// comparison keys disagree and the premise of the binary search of the differential insertion
+    /// collation keys disagree and the premise of the binary search of the differential insertion
     /// would break, so the mode is carried along and matched.
     pub sorted_natural: Option<bool>,
 }

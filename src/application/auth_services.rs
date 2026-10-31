@@ -13,7 +13,7 @@ use std::sync::Arc;
 ///
 /// It is a shared slot of the same kind as
 /// [`CloudFileSystems`](crate::application::navigator::CloudFileSystems), but this one is
-/// **immutable once built at startup** (login / logout only change the token state inside
+/// **immutable once built at startup** (sign-in / sign-out only change the token state inside
 /// `AuthService`; the composition of the registry does not change), so it is a read-only map
 /// without an `RwLock`.
 ///

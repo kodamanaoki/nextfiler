@@ -23,7 +23,7 @@
 //! the boundary path of an archive or SFTP) were passed to Win32, it would read something else
 //! relative to the current directory, and an abnormal name such as one with a trailing period would
 //! be normalized into something else (`a.jpg.` -> `a.jpg`). For a starting point with no local
-//! entity, metadata conditions give 0 items (the same as the immediate filter and the search of the
+//! entity, metadata conditions give 0 items (the same as the instant filter and the search of the
 //! list).
 
 use crate::application::item_condition::{ItemCondition, ItemConditionMatcher};

@@ -22,9 +22,9 @@
 //!
 //! If the provider itself were made to ask, a modal would pop up from **scans the user did not
 //! start**, such as thumbnail generation, content search, and entering a nested archive. All of
-//! them pull `read_entry` from a worker thread, so regardless of "which folder is being looked at
-//! now", any number of times, and without notice. The purpose of this division of labor is to keep
-//! the routes that ask in a form that can be enumerated.
+//! them pull `read_entry` from a worker thread, so a modal could appear regardless of "which folder
+//! is being looked at now", any number of times, and without notice. The purpose of this division
+//! of labor is to keep the routes that ask in a form that can be enumerated.
 //!
 //! # The value is written out nowhere
 //!

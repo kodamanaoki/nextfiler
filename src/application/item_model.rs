@@ -504,7 +504,7 @@ pub trait ItemModel {
         None
     }
 
-    /// Scans all items ignoring the immediate filter (#642) (#861 folder comparison).
+    /// Scans all items ignoring the instant filter (#642) (#861 folder comparison).
     ///
     /// An entry point for consumers that need "the items that actually exist in that folder" rather
     /// than "the rows currently displayed". If the other side of a comparison is looked at through
@@ -644,19 +644,19 @@ pub trait ItemModel {
         None
     }
 
-    /// Whether the immediate filter (#642) is enabled. Only filterable implementations (the flat
+    /// Whether the instant filter (#642) is enabled. Only filterable implementations (the flat
     /// model) can return `true`.
     fn is_filtered(&self) -> bool {
         false
     }
 
-    /// Whether the immediate filter has a metadata condition and there are items not yet scanned
+    /// Whether the instant filter has a metadata condition and there are items not yet scanned
     /// (#2572). While true, the filter result is not final (unscanned items are hidden).
     fn filter_awaits_metadata(&self) -> bool {
         false
     }
 
-    /// Whether the immediate filter reads metadata (#2572). If true, it is evaluated after waiting
+    /// Whether the instant filter reads metadata (#2572). If true, it is evaluated after waiting
     /// for the result of the full scan.
     fn filter_reads_metadata(&self) -> bool {
         false
@@ -747,7 +747,7 @@ pub(crate) struct SortKey {
     /// Whether it is a directory (`Directory` / `ParentDir`). Placed before files.
     is_dir: bool,
     /// The lowercased display name. Used for the `Name` role, the equal-value tiebreak common to
-    /// all roles, and the matching of the immediate filter (#642).
+    /// all roles, and the matching of the instant filter (#642).
     name_lower: String,
     /// The collation key of the name, held only when natural order (#1357) is enabled. If `Some`,
     /// the `Name` role and the tiebreak compare by this byte sequence.
@@ -1075,19 +1075,19 @@ pub struct FileItemModel {
     natural: bool,
     /// The set of source indexes of expanded items (used when displayed as a tree).
     expanded: HashSet<usize>,
-    /// The immediate filter (#642 / #859 / #1356). `None` means the filter is disabled. It holds
+    /// The instant filter (#642 / #859 / #1356). `None` means the filter is disabled. It holds
     /// the trimmed input, the conditions interpreted from it (the name part is, via `NameMatcher`,
     /// a case-insensitive partial match or a whole match of a wildcard mask; `type:` / `after:` /
     /// `before:` / `size:` / `attr:` are metadata conditions), and whether to exempt folders from
     /// matching (`keep_dirs`). `keep_dirs` is for the held filter (#1347) -- a held filter stays in
     /// effect across folder moves, so if folders are not visible one cannot descend into the
-    /// contents (#2229). The temporary immediate filter while typing stays `false` and narrows
+    /// contents (#2229). The temporary instant filter while typing stays `false` and narrows
     /// folders too as before.
     filter: Option<(String, ItemCondition, bool)>,
     /// The list of display-order source indexes of the visible items. `None` means no projection =
     /// `order` is used as it is.
     ///
-    /// The **composed result** of the immediate filter (#642) and grouping (#880), built in the
+    /// The **composed result** of the instant filter (#642) and grouping (#880), built in the
     /// order: `order` -> narrow by the filter -> stably distribute per group bucket and remove the
     /// collapsed part. With the filter alone, the sort order of `order` is kept as it is, and `..`
     /// (ParentDir) is always included at the head.
@@ -1222,7 +1222,7 @@ impl FileItemModel {
         }
     }
 
-    /// Sets the collation term of the immediate filter (#642 / #1356). When `query` is whitespace
+    /// Sets the collation term of the instant filter (#642 / #1356). When `query` is whitespace
     /// only / `None` it is cleared. The sort order (`order`) is kept and only the matching ones are
     /// gathered into `view`. `..` (ParentDir) is always shown regardless of the term (to leave the
     /// route to move to the parent folder).
@@ -1274,13 +1274,13 @@ impl FileItemModel {
     /// Whether the filter is enabled (#642).
     ///
     /// Grouping (#880) also uses the same `view`, so `view.is_some()` cannot be used as a
-    /// substitute. This is true only while the immediate filter is applied, and the view looks at
+    /// substitute. This is true only while the instant filter is applied, and the view looks at
     /// it to show the "0 matches" placeholder.
     pub fn is_filtered(&self) -> bool {
         self.filter.is_some()
     }
 
-    /// Whether the immediate filter is enabled and its conditions read metadata (#2572).
+    /// Whether the instant filter is enabled and its conditions read metadata (#2572).
     pub fn filter_reads_metadata(&self) -> bool {
         self.filter
             .as_ref()
@@ -1335,7 +1335,7 @@ impl FileItemModel {
         true
     }
 
-    /// The display order with only the immediate filter (#642) applied. `None` if the filter is
+    /// The display order with only the instant filter (#642) applied. `None` if the filter is
     /// disabled (= `order` is referenced directly). It keeps the order of `order` as it is and
     /// leaves only the matching ones, so the sort order is maintained.
     fn filtered_order(&self) -> Option<Vec<usize>> {
@@ -1361,7 +1361,7 @@ impl FileItemModel {
     /// Recomputes the visible view `view` from `order` based on the current `filter` and `group`
     /// (#642 / #880).
     ///
-    /// 1. Narrow by the immediate filter (the order of `order` is kept as it is = the sort order is
+    /// 1. Narrow by the instant filter (the order of `order` is kept as it is = the sort order is
     ///    maintained).
     /// 2. If grouping is enabled, **stably** redistribute into contiguous runs per bucket and drop
     ///    the items of collapsed groups.
@@ -1485,7 +1485,7 @@ impl FileItemModel {
     /// When the current sort specification contains `Metadata` in **the primary key or a secondary
     /// key**, **this method itself re-sorts** (the reason is the same as `set_measured_sizes`: to
     /// keep the sorted invariant of `order`). Even if it does not, if the grouping criterion is
-    /// metadata (#2570) or the immediate filter reads metadata (#2572; the loaded value changes the
+    /// metadata (#2570) or the instant filter reads metadata (#2572; the loaded value changes the
     /// visible set), it rebuilds the visible view. If it is none of these, the order does not
     /// change, so it just writes the keys.
     ///
@@ -2235,7 +2235,7 @@ mod tests {
     /// display (`presentation::itemviews::item_list_view::display_name`). If it were lifted up to
     /// here, three things would break at once -- F2 makes `roles.name` the initial value of the
     /// `EDIT` and `state.inline.original`, so **the moment it is confirmed the file gets another
-    /// name**, the immediate filter matches against a spelling that is not on screen, and the
+    /// name**, the instant filter matches against a spelling that is not on screen, and the
     /// inputs for the D&D decision also differ from the actual item.
     ///
     /// "The display is fixed, so fix it at the source" is a natural move, so it is made to go red
@@ -2691,7 +2691,7 @@ mod tests {
         assert_eq!(names(&model), vec!["b.txt", "a.txt"]);
     }
 
-    /// Even when natural order is switched, the visible view of the immediate filter (#642) is
+    /// Even when natural order is switched, the visible view of the instant filter (#642) is
     /// rebuilt in the new display order.
     #[test]
     fn set_natural_sort_rebuilds_the_filtered_view() {
@@ -4389,7 +4389,7 @@ mod tests {
         assert_eq!(names(&model), vec!["big", "mid", "small"]);
     }
 
-    // ---- Immediate filter (#642) ----
+    // ---- Instant filter (#642) ----
 
     #[test]
     fn filter_hides_non_matching_and_count_shrinks() {
@@ -4428,7 +4428,7 @@ mod tests {
         assert_eq!(names(&model), vec!["photos", "a.jpg"]);
     }
 
-    /// Contrast: the temporary immediate filter while typing (`set_filter`) narrows folders too as
+    /// Contrast: the temporary instant filter while typing (`set_filter`) narrows folders too as
     /// before (#2229).
     #[test]
     fn transient_filter_still_hides_directories() {
@@ -4458,7 +4458,7 @@ mod tests {
         assert_eq!(names(&model), vec!["README.md"]);
     }
 
-    /// #1987: the immediate filter matches against the **real name**, not the spelling opened for
+    /// #1987: the instant filter matches against the **real name**, not the spelling opened for
     /// display.
     ///
     /// If the neutralization were lifted into `ItemRoles` or the model, the `<U+202E>` visible on
@@ -4568,7 +4568,7 @@ mod tests {
         assert_eq!(names(&model), vec!["photos", "a.jpg"]);
     }
 
-    /// #1356: the immediate filter interprets the same token grammar as search, and can narrow by
+    /// #1356: the instant filter interprets the same token grammar as search, and can narrow by
     /// conditions other than the name.
     #[test]
     fn filter_accepts_tokens_beyond_the_name() {

@@ -1,7 +1,7 @@
 //! Bucket computation and group-boundary construction for group display (#880).
 //!
 //! Takes the display order (the `order` of [`FileItemModel`](super::FileItemModel) -> the
-//! immediate-filter projection) as input, distributes each item into a bucket per [`SortRole`], and
+//! instant-filter projection) as input, distributes each item into a bucket per [`SortRole`], and
 //! returns the visible index list reordered into **runs contiguous per bucket** together with the
 //! list of those runs ([`GroupSpan`]).
 //!

@@ -17,7 +17,7 @@
 //! | `--` | End the switch section here (everything after is the pattern) |
 //!
 //! How the pattern is read is delegated wholesale to [`NameMatcher`], shared with the `term` of the
-//! immediate filter and search (#1444) -- the form `m/…/` is a regular expression (derived from
+//! instant filter and search (#1444) -- the form `m/…/` is a regular expression (derived from
 //! `あふw`), a pattern containing `*` / `?` is a whole-name match of a mask, and one without them is
 //! a substring match.
 //!
@@ -26,7 +26,7 @@
 //! The pattern part, after the switches are removed, reads not only the name but also the search
 //! token grammar of [`ItemCondition`] (`size:>1MB` `after:2026-01-01` `before:…` `type:file`
 //! `attr:hidden` and their aliases). The name part can be omitted, and `size:>1MB` alone is valid.
-//! The reading is aligned with the immediate filter and search in one place (`ItemCondition` /
+//! The reading is aligned with the instant filter and search in one place (`ItemCondition` /
 //! `SearchQuery`), and a second parse is not done here (do not add another language for writing
 //! conditions, #1474).
 //!
@@ -58,7 +58,7 @@
 //! in a broken form). `m/…/` without whitespace is not subject to this constraint.
 //!
 //! **For input that has even one condition token, consecutive whitespace in the name part is folded
-//! into one** (the same reading as the immediate filter and search --
+//! into one** (the same reading as the instant filter and search --
 //! `SearchQuery::parse_omnibar_text` reassembles the whitespace-separated token sequence with
 //! `join(" ")`). **Input of only a name (no condition token) does not go through this folding and
 //! matches the original pattern string as it is**, so consecutive whitespace and the whitespace

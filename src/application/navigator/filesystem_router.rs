@@ -1311,7 +1311,7 @@ mod tests {
     /// `mega://` is routed to the MEGA provider.
     ///
     /// If it reached, it is [`AppError::ConnectionNotRegistered`], and if it matches nowhere, it is
-    /// [`AppError::InvalidPath`]. The login name is an `.invalid` that does not collide with saved
+    /// [`AppError::InvalidPath`]. The user name is an `.invalid` that does not collide with saved
     /// connections of real data.
     #[test]
     fn mega_dispatches_to_mega_provider() {
