@@ -1,22 +1,26 @@
-//! Authenticode 署名の検証（#1240）。`WinVerifyTrust` を直に叩く
-//! [`SignatureVerifier`](crate::application::file_signature::SignatureVerifier) の実装。
+//! Verification of Authenticode signatures (#1240). The implementation of
+//! [`SignatureVerifier`](crate::application::file_signature::SignatureVerifier) that calls
+//! `WinVerifyTrust` directly.
 //!
-//! **OS のプロパティシートとの差は「結論を出すこと」。** シェルの「デジタル署名」タブは
-//! 証明書を見せるだけで有効／無効を言わない。ここでは `WinVerifyTrust` の信頼判定
-//! （失効・ルート未信頼・署名後の改変）をそのまま結論として持ち帰る。
+//! **The difference from the OS property sheet is that "it reaches a conclusion".** The shell's
+//! `デジタル署名` (Digital Signatures) tab only shows the certificates and does not say valid or
+//! invalid. Here the trust decision of `WinVerifyTrust` (revocation, an untrusted root, a
+//! modification after signing) is brought back as the conclusion as is.
 //!
-//! **UI スレッドから呼んではならない。** 失効確認（CRL / OCSP）でネットワークに出るため、
-//! 遅い経路では秒単位でブロックする（#1198 / #1206 / #1214）。呼び出しは `FileHashJob`
-//! （Concurrent レーン）からに限る。
+//! **It must not be called from the UI thread.** Revocation checking (CRL / OCSP) goes out to the
+//! network, so on a slow route it blocks for seconds (#1198 / #1206 / #1214). It may be called only
+//! from `FileHashJob` (the Concurrent lane).
 //!
-//! 検証状態（`hWVTStateData`）は `WTD_STATEACTION_VERIFY` で開いたら**必ず**
-//! `WTD_STATEACTION_CLOSE` で閉じる。閉じないと証明書チェーンごとハンドルが漏れる。
+//! The verification state (`hWVTStateData`), once opened with `WTD_STATEACTION_VERIFY`, **must**
+//! be closed with `WTD_STATEACTION_CLOSE`. If it is not closed, the handle leaks together with the
+//! certificate chain.
 //!
-//! **埋め込み署名が無いときはカタログ署名も探す。** `WTD_CHOICE_FILE` はファイル自身に
-//! 埋め込まれた署名しか見ないため、これだけだと Windows のシステムバイナリやドライバー
-//! （カタログでのみ署名される）を「署名されていません」と**誤って断定する**。OS のシートは
-//! そういうファイルにタブを出さないだけで「無い」とは言わないが、こちらは結論を出す画面なので
-//! 黙る選択肢が無い。
+//! **When there is no embedded signature, catalog signatures are looked up too.**
+//! `WTD_CHOICE_FILE` looks only at the signature embedded in the file itself, so with that alone
+//! the Windows system binaries and drivers (which are signed only through a catalog) would be
+//! **wrongly asserted** as "Not signed". The OS sheet merely does not show the tab for such files
+//! and does not say "there is none", but this is a screen that reaches a conclusion, so it has no
+//! option to stay silent.
 
 use crate::application::file_signature::{
     FileIdentity, SignatureReport, SignatureTrust, SignatureVerifier,
@@ -54,35 +58,38 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::core::{Owned, PCWSTR, w};
 
-/// `WinVerifyTrust` の `hwnd` に渡す「UI を出さない」印（`INVALID_HANDLE_VALUE`）。
+/// The "show no UI" mark (`INVALID_HANDLE_VALUE`) passed as the `hwnd` of `WinVerifyTrust`.
 ///
-/// `WTD_UI_NONE` と併せて**必ず**指定する。ジョブスレッドから呼ぶので、証明書の信頼を
-/// 尋ねるダイアログが出ると誰も応えられないまま固まる。
+/// It is **always** specified together with `WTD_UI_NONE`. It is called from a job thread, so if a
+/// dialog asking about trust in a certificate appeared, nobody could answer it and it would hang.
 const NO_UI_WINDOW: HWND = HWND(-1isize as *mut core::ffi::c_void);
 
-/// 証明書の表示名を読む際の上限。`CertGetNameStringW` は必要長を返すので本来は不要だが、
-/// 壊れた証明書で異常な長さを返された場合に確保量を抑える。
+/// The upper limit when reading the display name of a certificate. `CertGetNameStringW` returns
+/// the required length so this is not needed in principle, but it limits the amount allocated if
+/// an abnormal length is returned for a broken certificate.
 const MAX_NAME_CHARS: usize = 1024;
 
 pub struct AuthenticodeVerifier;
 
-/// 検証で Win32 へ渡す UTF-16（NUL 終端）を組む。途中に NUL があるパスは `None`。
+/// Builds the UTF-16 (NUL-terminated) passed to Win32 for verification. A path with a NUL in the
+/// middle gives `None`.
 ///
-/// 相手は一覧から手にしている実在の項目なので [`win32_path::existing_item_wide`] を通す
-/// （#1327 の長パスと #1727 の異常名を同時に満たす）。既定の変換だと `C:\dir\dot.` は通常
-/// 名前空間で `C:\dir\dot` に解決されるので、隣に署名済みの `dot` が在ると**その署名を
-/// この項目のものとして報告する**——書き込みではないぶん静かだが、誤報は「署名を確かめた」と
-/// いう画面の結論そのものを裏切る。
+/// The target is an actual item held from a listing, so it goes through
+/// [`win32_path::existing_item_wide`] (satisfying the long paths of #1327 and the abnormal names of
+/// #1727 at the same time). With the default conversion, `C:\dir\dot.` resolves to `C:\dir\dot` in
+/// the normal namespace, so if a signed `dot` exists next to it, **that signature would be reported
+/// as this item's** — it is quiet because it is not a write, but a false report betrays the very
+/// conclusion of the screen, "the signature was checked".
 ///
-/// `MAX_PATH`(260) 超でも通るよう verbatim 形にする（#1327）。ここは
-/// `CreateFileW`（kernel32）と `WinVerifyTrust`（wintrust）の両方へ同じバッファが行くが、
-/// **wintrust も `\\?\` を受け付ける**ことを実測で確かめてある——`WTD_CHOICE_FILE`
-/// （`a_signed_system_binary_yields_signer_chain_and_timestamp`）と `WTD_CHOICE_CATALOG`
-/// （`a_catalog_signed_binary_is_not_reported_as_unsigned`）の両経路が verbatim でも署名を
-/// 読めている。シェル API とは違う（あちらは長さに関係なく `E_INVALIDARG`）。
+/// It is made the verbatim form so that it works beyond `MAX_PATH` (260) (#1327). The same buffer
+/// goes to both `CreateFileW` (kernel32) and `WinVerifyTrust` (wintrust), and it has been confirmed
+/// by measurement that **wintrust also accepts `\\?\`** — both the `WTD_CHOICE_FILE` route
+/// (`a_signed_system_binary_yields_signer_chain_and_timestamp`) and the `WTD_CHOICE_CATALOG` route
+/// (`a_catalog_signed_binary_is_not_reported_as_unsigned`) can read the signature even when
+/// verbatim. This differs from the shell API (which gives `E_INVALIDARG` regardless of length).
 ///
-/// 途中の NUL を先に弾くのは、`PCWSTR` にした時点で別のパスになるから。黙って別ファイルを
-/// 検証するより、検証しなかったと言う。
+/// A NUL in the middle is rejected first because the moment it becomes a `PCWSTR` it is a different
+/// path. Saying "it was not verified" is better than silently verifying a different file.
 fn verification_wide(path: &Path) -> Option<Vec<u16>> {
     if path.as_os_str().encode_wide().any(|u| u == 0) {
         return None;
@@ -97,8 +104,9 @@ impl SignatureVerifier for AuthenticodeVerifier {
         };
 
         let embedded = unsafe { verify_embedded(&wide) };
-        // **埋め込み署名が無いときだけカタログを探す。** 署名が付いていれば結論は既に出ており、
-        // カタログを引く必要は無い（そのぶんファイルをもう一度ハッシュすることになる）。
+        // **Look up the catalog only when there is no embedded signature.** If a signature is
+        // attached the conclusion is already reached and there is no need to consult the catalog
+        // (which would mean hashing the file once more).
         if embedded.trust != SignatureTrust::NoSignature {
             return Ok(embedded);
         }
@@ -110,14 +118,15 @@ impl SignatureVerifier for AuthenticodeVerifier {
     }
 }
 
-/// 実体の目印を撮る。
+/// Takes a marker of the actual item.
 ///
-/// **`FILE_READ_ATTRIBUTES` だけで開く。** 読み取り権限を要求すると、権限の無いファイルで
-/// 目印が取れずに「確かめられない」へ倒れる。共有は 3 種すべて許し、他プロセスの読み書き・
-/// 削除を妨げない（検証のために外の世界を止めてはいけない）。
+/// **Opens with only `FILE_READ_ATTRIBUTES`.** Requesting read permission would fail to get the
+/// marker for a file without permission and fall to "cannot be confirmed". All 3 kinds of sharing
+/// are allowed so that other processes' reads, writes and deletions are not obstructed (the
+/// outside world must not be stopped for the sake of verification).
 ///
 /// # Safety
-/// `wide` は NUL 終端のパスであること。
+/// `wide` must be a NUL-terminated path.
 unsafe fn file_identity(wide: &[u16]) -> Option<FileIdentity> {
     unsafe {
         let handle = CreateFileW(
@@ -130,7 +139,8 @@ unsafe fn file_identity(wide: &[u16]) -> Option<FileIdentity> {
             None,
         )
         .ok()?;
-        // 所有権を包みに預けて、以後どの経路でも `CloseHandle` を忘れない（#2182）。
+        // Hand the ownership to the wrapper so that `CloseHandle` is never forgotten on any route
+        // from here on (#2182).
         let handle = Owned::new(handle);
 
         let mut id = FILE_ID_INFO::default();
@@ -170,30 +180,30 @@ unsafe fn file_identity(wide: &[u16]) -> Option<FileIdentity> {
     }
 }
 
-/// `WinVerifyTrust` の生の結果。判定へ写す前の材料。
+/// The raw result of `WinVerifyTrust`. The material before it is mapped to a verdict.
 struct RawVerdict {
     status: i32,
-    /// `TRUST_E_NOSIGNATURE` のときだけ意味を持つ（[`classify`] 参照）。
+    /// Meaningful only for `TRUST_E_NOSIGNATURE` (see [`classify`]).
     last_error: i32,
     chain: Vec<String>,
     timestamp: Option<SystemTime>,
 }
 
-/// 検証状態を開き、判定と中身を取り出して**必ず閉じる**。
+/// Opens the verification state, extracts the verdict and the contents, and **always closes it**.
 ///
-/// `union` が指す構造体（`WINTRUST_FILE_INFO` / `WINTRUST_CATALOG_INFO`）は呼び出し側が
-/// この関数の呼び出し中ずっと生かしておくこと。
+/// The structure that `union` points to (`WINTRUST_FILE_INFO` / `WINTRUST_CATALOG_INFO`) must be
+/// kept alive by the caller throughout the call of this function.
 ///
 /// # Safety
-/// `union` の中身が `choice` と対応し、指す先が有効であること。
+/// The content of `union` must correspond to `choice`, and what it points to must be valid.
 unsafe fn run_verify(union: WINTRUST_DATA_0, choice: WINTRUST_DATA_UNION_CHOICE) -> RawVerdict {
     let mut data = WINTRUST_DATA {
         cbStruct: std::mem::size_of::<WINTRUST_DATA>() as u32,
         dwUIChoice: WTD_UI_NONE,
-        // 失効確認はチェーン全体に掛ける。**ここを切ると、このモジュールの存在理由
-        // （信頼判定の結論を出す）が失われる**——失効した証明書で署名された配布物を
-        // 「有効」と表示するのは、判定しないより悪い。ルート自身は自己署名で失効の
-        // 概念が無いため除外する。
+        // Apply the revocation check to the whole chain. **Turning this off would lose the reason
+        // this module exists (reaching a conclusion on trust)** — showing a distribution signed
+        // with a revoked certificate as "Valid" is worse than not judging. The root itself is
+        // excluded because it is self-signed and has no notion of revocation.
         fdwRevocationChecks: WTD_REVOKE_WHOLECHAIN,
         dwUnionChoice: choice,
         Anonymous: union,
@@ -209,13 +219,15 @@ unsafe fn run_verify(union: WINTRUST_DATA_0, choice: WINTRUST_DATA_UNION_CHOICE)
             &mut action,
             &mut data as *mut WINTRUST_DATA as *mut core::ffi::c_void,
         );
-        // `TRUST_E_NOSIGNATURE` は「署名が無い」と「署名はあるが読み取れない」の両方で返る。
-        // 区別は直後の `GetLastError` にしか出ない（MSDN の検証サンプルと同じ手順）ので、
-        // 他の Win32 呼び出しを挟む前に読む。
+        // `TRUST_E_NOSIGNATURE` is returned both for "there is no signature" and for "there is a
+        // signature but it cannot be read". The distinction shows only in the `GetLastError`
+        // right after (the same procedure as the MSDN verification sample), so read it before
+        // making any other Win32 call.
         let last_error = GetLastError().0 as i32;
         let (chain, timestamp) = collect_details(data.hWVTStateData);
 
-        // 開いた検証状態は必ず閉じる。閉じ忘れると証明書チェーンごと漏れる。
+        // Always close the verification state that was opened. If it is forgotten, it leaks
+        // together with the certificate chain.
         data.dwStateAction = WTD_STATEACTION_CLOSE;
         WinVerifyTrust(
             NO_UI_WINDOW,
@@ -232,12 +244,13 @@ unsafe fn run_verify(union: WINTRUST_DATA_0, choice: WINTRUST_DATA_UNION_CHOICE)
     }
 }
 
-/// 生の結果を [`SignatureReport`] へ写す。
+/// Maps the raw result to a [`SignatureReport`].
 ///
-/// 署名が無いと判定したのに署名の中身が残っていることはない（署名者が取れなければチェーンも
-/// 副署も空で返る）が、**片方だけ守ると不変条件にならない**。「署名されていません」の直後に
-/// 署名者やタイムスタンプが並ぶ表示は、この画面が出してはいけない種類の矛盾なので、判定と
-/// 中身をここで一度に揃える。
+/// It never happens that the contents of a signature remain although "no signature" was decided
+/// (if the signer cannot be obtained, the chain and the countersignature come back empty too), but
+/// **guarding only one side does not make an invariant**. A display where a signer or a timestamp
+/// is listed right after "Not signed" is the kind of contradiction this screen must not show, so the
+/// verdict and the contents are aligned here at once.
 fn to_report(verdict: RawVerdict, catalog: bool) -> SignatureReport {
     let trust = classify(verdict.status, verdict.last_error);
     let (chain, timestamp) = if trust.has_signature() {
@@ -253,10 +266,10 @@ fn to_report(verdict: RawVerdict, catalog: bool) -> SignatureReport {
     }
 }
 
-/// ファイルに埋め込まれた署名を検証する。
+/// Verifies the signature embedded in the file.
 ///
 /// # Safety
-/// `wide` は NUL 終端のパスであること。
+/// `wide` must be a NUL-terminated path.
 unsafe fn verify_embedded(wide: &[u16]) -> SignatureReport {
     let mut file_info = WINTRUST_FILE_INFO {
         cbStruct: std::mem::size_of::<WINTRUST_FILE_INFO>() as u32,
@@ -264,7 +277,8 @@ unsafe fn verify_embedded(wide: &[u16]) -> SignatureReport {
         hFile: HANDLE::default(),
         pgKnownSubject: std::ptr::null_mut(),
     };
-    // SAFETY: `file_info` / `wide` はこの関数が生きている間だけ参照され、呼び出し中に動かない。
+    // SAFETY: `file_info` / `wide` are referenced only while this function is alive and do not
+    // move during the call.
     let verdict = unsafe {
         run_verify(
             WINTRUST_DATA_0 {
@@ -276,27 +290,27 @@ unsafe fn verify_embedded(wide: &[u16]) -> SignatureReport {
     to_report(verdict, false)
 }
 
-/// 所属カタログを探して検証する。カタログが見つからなければ `None`。
+/// Looks up the catalog the file belongs to and verifies it. `None` if no catalog is found.
 ///
-/// **これが無いと Windows のシステムバイナリやドライバーを「署名されていません」と誤って
-/// 断定する。** `WTD_CHOICE_FILE` は埋め込み署名しか見ないのに対し、この経路はファイルの
-/// ハッシュから所属カタログを引き当てて、そのカタログの署名を検証する。
+/// **Without this, a Windows system binary or driver would be wrongly asserted as "Not signed".**
+/// Whereas `WTD_CHOICE_FILE` looks only at the embedded signature, this route finds the catalog
+/// the file belongs to from the hash of the file and verifies the signature of that catalog.
 ///
-/// ファイルをもう一度ハッシュする（`CryptCATAdminCalcHashFromFileHandle2`）ので、埋め込み
-/// 署名が無いと分かった場合にだけ呼ぶこと。
+/// It hashes the file once more (`CryptCATAdminCalcHashFromFileHandle2`), so call it only when it
+/// is known that there is no embedded signature.
 ///
 /// # Safety
-/// `wide` は NUL 終端のパスであること。
+/// `wide` must be a NUL-terminated path.
 unsafe fn verify_catalog(wide: &[u16]) -> Option<SignatureReport> {
     unsafe {
         let mut admin: isize = 0;
-        // SHA-256 のカタログを対象にする（SHA-1 版の `CryptCATAdminAcquireContext` では
-        // 現行 Windows のカタログを引けない）。
+        // Target SHA-256 catalogs (the SHA-1 version, `CryptCATAdminAcquireContext`, cannot look up
+        // the catalogs of the current Windows).
         CryptCATAdminAcquireContext2(&mut admin, None, w!("SHA256"), None, None).ok()?;
         let admin = CatAdminHandle(admin);
 
-        // 共有は 3 種すべて許す。検証のために開くだけなので、他プロセスの読み書き・削除を
-        // 妨げてはならない。
+        // Allow all 3 kinds of sharing. It is opened only for verification, so it must not obstruct
+        // other processes' reads, writes and deletions.
         let file = CreateFileW(
             PCWSTR(wide.as_ptr()),
             GENERIC_READ.0,
@@ -309,8 +323,8 @@ unsafe fn verify_catalog(wide: &[u16]) -> Option<SignatureReport> {
         .ok()?;
         let file = Owned::new(file);
 
-        // 1 回目は必要長を得るための呼び出しで、バッファ不足として**失敗が返る**。
-        // ここで `?` すると常に諦めることになる。
+        // The first call is to obtain the required length, and it **returns a failure** as the
+        // buffer is insufficient. Using `?` here would mean always giving up.
         let mut hash_len: u32 = 0;
         let _ = CryptCATAdminCalcHashFromFileHandle2(admin.0, *file, &mut hash_len, None, None);
         if hash_len == 0 {
@@ -328,7 +342,7 @@ unsafe fn verify_catalog(wide: &[u16]) -> Option<SignatureReport> {
 
         let catalog = CryptCATAdminEnumCatalogFromHash(admin.0, &hash, None, None);
         if catalog == 0 {
-            // どのカタログにも属していない＝本当に未署名。
+            // It belongs to no catalog, i.e. it is really unsigned.
             return None;
         }
         let catalog = CatalogContext {
@@ -342,7 +356,8 @@ unsafe fn verify_catalog(wide: &[u16]) -> Option<SignatureReport> {
         };
         CryptCATCatalogInfoFromContext(catalog.context, &mut info, 0).ok()?;
 
-        // メンバータグはファイルハッシュの大文字 16 進表記（カタログ内の項目名）。
+        // The member tag is the uppercase hexadecimal notation of the file hash (the item name
+        // inside the catalog).
         let mut tag: Vec<u16> = hex_upper(&hash).encode_utf16().collect();
         tag.push(0);
 
@@ -367,7 +382,8 @@ unsafe fn verify_catalog(wide: &[u16]) -> Option<SignatureReport> {
     }
 }
 
-/// `CryptCATAdminAcquireContext2` のハンドル。**早期 return でも必ず解放する**ために持つ。
+/// The handle of `CryptCATAdminAcquireContext2`. Held so that it is **always released even on an
+/// early return**.
 struct CatAdminHandle(isize);
 
 impl Drop for CatAdminHandle {
@@ -378,7 +394,7 @@ impl Drop for CatAdminHandle {
     }
 }
 
-/// `CryptCATAdminEnumCatalogFromHash` が返したカタログ文脈。
+/// The catalog context that `CryptCATAdminEnumCatalogFromHash` returned.
 struct CatalogContext {
     admin: isize,
     context: isize,
@@ -392,28 +408,32 @@ impl Drop for CatalogContext {
     }
 }
 
-/// バイト列を大文字 16 進へ（カタログのメンバータグ表記）。
+/// Converts a byte sequence to uppercase hexadecimal (the notation of the catalog's member tag).
 fn hex_upper(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
     let mut s = String::with_capacity(bytes.len() * 2);
     for b in bytes {
-        // `String` への `write!` は失敗しない。
+        // `write!` to a `String` does not fail.
         let _ = write!(s, "{b:02X}");
     }
     s
 }
 
-/// `WinVerifyTrust` の戻り値（と `TRUST_E_NOSIGNATURE` のときの `GetLastError`）を判定へ写す。
+/// Maps the return value of `WinVerifyTrust` (and the `GetLastError` for `TRUST_E_NOSIGNATURE`) to
+/// a verdict.
 ///
-/// **HRESULT をそのまま UI へ流さない。** 利用者が取るべき行動は「署名が無い」「改変されて
-/// いる」「ルートが信頼されていない」で全く違うため、意味のある単位まで畳んでから渡す。
-/// 表に無い値は [`SignatureTrust::Other`] として値ごと運ぶ（潰すと理由が消える）。
+/// **The HRESULT is not passed to the UI as is.** The action the user should take is completely
+/// different for "there is no signature", "it has been tampered with" and "the root is not
+/// trusted", so it is folded into meaningful units before being handed over. A value not in the
+/// table is carried along with its value as [`SignatureTrust::Other`] (collapsing it would lose the
+/// reason).
 ///
-/// Win32 を呼ばない純粋関数にしてあるのは、この対応表こそが判定の中身だから——実ファイルを
-/// 用意しないと確かめられない形にすると、取り違えに気付けない。
+/// It is made a pure function that does not call Win32 because this mapping table is the substance
+/// of the verdict — if it took a shape that cannot be checked without preparing real files, a mix-up
+/// would go unnoticed.
 fn classify(status: i32, last_error: i32) -> SignatureTrust {
-    // `HRESULT` 定数はそのままではパターンに書けない（フィールドアクセスは不可）ため、
-    // i32 の const へ写してから match する。
+    // `HRESULT` constants cannot be written in a pattern as they are (field access is not allowed),
+    // so they are mapped to i32 consts and then matched.
     const NO_SIGNATURE: i32 = TRUST_E_NOSIGNATURE.0;
     const FORM_UNKNOWN: i32 = TRUST_E_SUBJECT_FORM_UNKNOWN.0;
     const PROVIDER_UNKNOWN: i32 = TRUST_E_PROVIDER_UNKNOWN.0;
@@ -434,38 +454,41 @@ fn classify(status: i32, last_error: i32) -> SignatureTrust {
         return SignatureTrust::Trusted;
     }
     match status {
-        // 「署名が無い」と「署名はあるが壊れている」はここでしか分かれない。
+        // "There is no signature" and "there is a signature but it is broken" are separated only
+        // here.
         NO_SIGNATURE => match last_error {
             NO_SIGNATURE | FORM_UNKNOWN | PROVIDER_UNKNOWN => SignatureTrust::NoSignature,
             _ => SignatureTrust::Malformed,
         },
-        // この形式は Authenticode の対象外（署名を持ちようがない）。
+        // This format is outside Authenticode (it cannot carry a signature).
         FORM_UNKNOWN | PROVIDER_UNKNOWN => SignatureTrust::NotApplicable,
-        // 署名後にファイルが変わっている。**この画面で最も重い事実。**
+        // The file changed after it was signed. **The heaviest fact on this screen.**
         BAD_DIGEST => SignatureTrust::BadDigest,
         EXPLICIT_DISTRUST => SignatureTrust::ExplicitDistrust,
         UNTRUSTED_ROOT | UNTRUSTED_TEST_ROOT => SignatureTrust::UntrustedRoot,
         EXPIRED => SignatureTrust::Expired,
         REVOKED => SignatureTrust::Revoked,
-        // 失効しているかどうかが**分からない**。「有効」とも「失効」とも言えない。
+        // Whether it is revoked is **unknown**. It can be called neither "Valid" nor "revoked".
         REVOCATION_OFFLINE => SignatureTrust::RevocationUnavailable,
         NOT_TRUSTED | CHAINING | PURPOSE | WRONG_USAGE | SECURITY_SETTINGS => {
             SignatureTrust::NotTrusted
         }
-        // ファイルを開けない（消えた・ロックされている）等。署名の問題ではないので
-        // 「信頼できない」とは言わず、値のまま出す。
+        // The file cannot be opened (it vanished, it is locked) and the like. It is not a problem
+        // of the signature, so it is not called "not trusted" and the value is shown as is.
         _ => SignatureTrust::Other(status),
     }
 }
 
-/// 検証状態から署名者・証明書チェーン・タイムスタンプを取り出す。
+/// Extracts the signer, the certificate chain and the timestamp from the verification state.
 ///
-/// 署名が無ければ署名者が取れず `(空, None)` になる。**判定そのものは呼び出し側が
-/// `WinVerifyTrust` の戻り値から決める**ので、ここが空でも「署名が無い」とは限らない
-/// （壊れた署名では判定だけが出る）。
+/// If there is no signature the signer cannot be obtained and the result is `(empty, None)`.
+/// **The verdict itself is decided by the caller from the return value of `WinVerifyTrust`**, so
+/// even if this is empty it does not necessarily mean "there is no signature" (with a broken
+/// signature only the verdict comes out).
 ///
 /// # Safety
-/// `state` は `WTD_STATEACTION_VERIFY` が返した有効な検証状態で、まだ閉じていないこと。
+/// `state` must be a valid verification state that `WTD_STATEACTION_VERIFY` returned and that has
+/// not been closed yet.
 unsafe fn collect_details(state: HANDLE) -> (Vec<String>, Option<SystemTime>) {
     if state.is_invalid() {
         return (Vec::new(), None);
@@ -475,8 +498,8 @@ unsafe fn collect_details(state: HANDLE) -> (Vec<String>, Option<SystemTime>) {
         if prov.is_null() {
             return (Vec::new(), None);
         }
-        // 署名は複数付きうる（デュアル署名）が、判定は `WinVerifyTrust` が選んだ 1 本目に
-        // 対して出ているので、表示もそれに合わせる。
+        // Several signatures can be attached (dual signing), but the verdict is given for the first
+        // one that `WinVerifyTrust` chose, so the display is matched to it.
         let signer = WTHelperGetProvSignerFromChain(prov, 0, false, 0);
         if signer.is_null() {
             return (Vec::new(), None);
@@ -496,13 +519,14 @@ unsafe fn collect_details(state: HANDLE) -> (Vec<String>, Option<SystemTime>) {
     }
 }
 
-/// 副署（タイムスタンプ）の時刻。付いていなければ `None`。
+/// The time of the countersignature (timestamp). `None` if there is none.
 ///
-/// 署名者自身の `sftVerifyAsOf` は**タイムスタンプが無いと現在時刻になる**ので使えない
-/// （「今日署名された」ように見えてしまう）。副署が存在するときだけ、その時刻を採る。
+/// The signer's own `sftVerifyAsOf` **becomes the current time when there is no timestamp**, so it
+/// cannot be used (it would look as if it was "signed today"). The time is taken only when a
+/// countersignature exists.
 ///
 /// # Safety
-/// `signer` は有効な `CRYPT_PROVIDER_SGNR` を指すこと。
+/// `signer` must point to a valid `CRYPT_PROVIDER_SGNR`.
 unsafe fn timestamp_of(signer: *mut CRYPT_PROVIDER_SGNR) -> Option<SystemTime> {
     unsafe {
         if (*signer).csCounterSigners == 0 || (*signer).pasCounterSigners.is_null() {
@@ -512,10 +536,11 @@ unsafe fn timestamp_of(signer: *mut CRYPT_PROVIDER_SGNR) -> Option<SystemTime> {
     }
 }
 
-/// 証明書の表示名（`CN` があればそれ、無ければ他の名前属性）。空なら `None`。
+/// The display name of a certificate (the `CN` if there is one, otherwise another name attribute).
+/// `None` if empty.
 ///
 /// # Safety
-/// `cert` は有効な `CERT_CONTEXT` を指すこと。
+/// `cert` must point to a valid `CERT_CONTEXT`.
 unsafe fn cert_display_name(
     cert: *const windows::Win32::Security::Cryptography::CERT_CONTEXT,
 ) -> Option<String> {
@@ -523,7 +548,8 @@ unsafe fn cert_display_name(
         return None;
     }
     unsafe {
-        // 必要長（終端 NUL を含む文字数）を先に問い合わせる。名前が無いときは 1 が返る。
+        // First ask for the required length (the number of characters including the terminating
+        // NUL). When there is no name, 1 is returned.
         let len = CertGetNameStringW(cert, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0, None, None) as usize;
         if len <= 1 {
             return None;
@@ -535,7 +561,7 @@ unsafe fn cert_display_name(
         if written <= 1 {
             return None;
         }
-        // 戻り値は終端 NUL を含む文字数。
+        // The return value is the number of characters including the terminating NUL.
         let name = String::from_utf16_lossy(&buf[..written - 1]);
         (!name.trim().is_empty()).then_some(name)
     }
@@ -546,21 +572,22 @@ mod tests {
     use super::*;
     use windows::Win32::Foundation::CRYPT_E_FILE_ERROR;
 
-    /// 成功は `S_OK`（0）だけ。**`GetLastError` は見ない**——直前の無関係な API が残した値で
-    /// 成功が失敗に化ける。
+    /// Only `S_OK` (0) is a success. **`GetLastError` is not looked at** — a success would turn into
+    /// a failure because of a value left by an unrelated API called just before.
     #[test]
     fn success_is_trusted_regardless_of_last_error() {
         assert_eq!(classify(0, 0), SignatureTrust::Trusted);
         assert_eq!(
             classify(0, TRUST_E_BAD_DIGEST.0),
             SignatureTrust::Trusted,
-            "S_OK なら last_error は無関係"
+            "with S_OK, last_error is irrelevant"
         );
     }
 
-    /// **`TRUST_E_NOSIGNATURE` は 2 つの意味を持つ。** 「署名が無い」と「署名はあるが読み取れ
-    /// ない」は `GetLastError` でしか分かれず、後者を「署名されていません」と表示すると、
-    /// 壊れた署名（＝疑うべき状態）が「ただの未署名」に見える。
+    /// **`TRUST_E_NOSIGNATURE` has 2 meanings.** "There is no signature" and "there is a signature
+    /// but it cannot be read" are separated only by `GetLastError`, and if the latter were displayed
+    /// as "Not signed", a broken signature (i.e. a state to be suspicious of) would look like "merely
+    /// unsigned".
     #[test]
     fn no_signature_and_malformed_signature_are_distinguished_by_last_error() {
         for last in [
@@ -580,8 +607,9 @@ mod tests {
         );
     }
 
-    /// 実際に返りうる HRESULT が、それぞれ**別の**判定へ落ちること。同じ判定へ潰れていると
-    /// 「失効している」と「失効か分からない」の区別が消える。
+    /// The HRESULTs that can actually be returned must each fall to a **different** verdict. If they
+    /// collapsed into the same verdict, the distinction between "revoked" and "unknown whether
+    /// revoked" would vanish.
     #[test]
     fn known_failures_map_to_distinct_verdicts() {
         let cases = [
@@ -611,30 +639,32 @@ mod tests {
         for (status, expected) in cases {
             assert_eq!(classify(status, 0), expected, "status={status:#x}");
         }
-        // 失効の 3 状態（している / していない / 分からない）が畳まれていないこと。
+        // The 3 states of revocation (revoked / not revoked / unknown) must not be folded together.
         assert_ne!(
             classify(CERT_E_REVOKED.0, 0),
             classify(CRYPT_E_REVOCATION_OFFLINE.0, 0)
         );
     }
 
-    /// 未知の HRESULT は値ごと持ち帰る。**潰すと「なぜ駄目なのか分からない」だけが残る。**
+    /// An unknown HRESULT is carried back together with its value. **Collapsing it would leave only
+    /// "we do not know why it is no good".**
     #[test]
     fn unknown_status_keeps_the_code() {
         let status = 0x8007_0005_u32 as i32; // E_ACCESSDENIED
         assert_eq!(classify(status, 0), SignatureTrust::Other(status));
     }
 
-    /// 署名を持ちようがない形式は「対象外」。**「署名されていません」ではない**——
-    /// テキストや画像に毎回「署名されていません」と出ると、実行形式の未署名という
-    /// 本当に見るべき事実がその中に埋もれる。
+    /// A format that cannot carry a signature is "not applicable". **It is not "Not signed"** — if
+    /// "Not signed" appeared every time for text and images, the fact that really should be seen,
+    /// that an executable is unsigned, would be buried among them.
     #[test]
     fn a_plain_data_file_is_reported_as_not_applicable() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("plain.txt");
         std::fs::write(&path, b"not signed").unwrap();
 
-        // 繰り返し呼ぶ：検証状態を閉じ忘れていれば破綻する経路でもある。
+        // Call it repeatedly: this is also a route that breaks if the verification state was not
+        // closed.
         for _ in 0..3 {
             let report = AuthenticodeVerifier.verify(&path).unwrap();
             assert_eq!(report.trust, SignatureTrust::NotApplicable);
@@ -643,13 +673,14 @@ mod tests {
         }
     }
 
-    /// 実際に署名されたファイルから、署名者・証明書チェーン・タイムスタンプまで取り出せる
-    /// （`WTHelper*` の配線が生きていること）。
+    /// From an actually signed file, the signer, the certificate chain and the timestamp can be
+    /// extracted (the `WTHelper*` wiring is alive).
     ///
-    /// **信頼判定そのものは assert しない。** 失効確認はネットワークに出るため、遮断された
-    /// 環境では `Trusted` にならない。ここで確かめたいのは「署名を見つけて中身を読めるか」。
-    /// カタログ署名しか持たない `notepad.exe` 等ではなく、埋め込み署名を持つ `kernel32.dll`
-    /// を対象にする（`WTD_CHOICE_FILE` はカタログを探さない）。
+    /// **The trust verdict itself is not asserted.** Revocation checking goes out to the network, so
+    /// in a blocked environment it does not become `Trusted`. What is to be confirmed here is
+    /// "whether the signature is found and its contents can be read". The target is
+    /// `kernel32.dll`, which has an embedded signature, rather than `notepad.exe` and the like,
+    /// which have only catalog signatures (`WTD_CHOICE_FILE` does not look up catalogs).
     #[test]
     fn a_signed_system_binary_yields_signer_chain_and_timestamp() {
         let path = std::path::Path::new(r"C:\Windows\System32\kernel32.dll");
@@ -660,31 +691,35 @@ mod tests {
 
         assert!(
             report.trust.has_signature(),
-            "署名済みバイナリを未署名と判定した: {:?}",
+            "a signed binary was judged unsigned: {:?}",
             report.trust
         );
         assert!(
             report.chain.len() >= 2,
-            "署名者からルートまでのチェーンが取れていない: {:?}",
+            "the chain from the signer to the root was not obtained: {:?}",
             report.chain
         );
         assert!(
             report.chain.iter().all(|n| !n.trim().is_empty()),
-            "名前が空の証明書がある: {:?}",
+            "there is a certificate with an empty name: {:?}",
             report.chain
         );
         assert!(
             report.timestamp.is_some(),
-            "副署（タイムスタンプ）を取り出せていない"
+            "the countersignature (timestamp) was not extracted"
         );
-        assert!(!report.catalog, "埋め込み署名なのでカタログではない");
+        assert!(
+            !report.catalog,
+            "it is an embedded signature, so not a catalog"
+        );
     }
 
-    /// **カタログ署名しか持たないファイルを「署名されていません」と言わない**（レビュー指摘 P1）。
+    /// **A file that has only a catalog signature is not called "Not signed"** (review finding P1).
     ///
-    /// `notepad.exe` は Windows のカタログでのみ署名されており、埋め込み署名だけを見る
-    /// `WTD_CHOICE_FILE` では未署名に見える。ここが落ちると、一般的な Windows バイナリと
-    /// ドライバー（`is_normally_signed` に `sys` を含む）に対して逆の結論を表示することになる。
+    /// `notepad.exe` is signed only through a Windows catalog, and looks unsigned to
+    /// `WTD_CHOICE_FILE`, which looks only at embedded signatures. If this fails, the opposite
+    /// conclusion would be displayed for ordinary Windows binaries and drivers (`sys` is included in
+    /// `is_normally_signed`).
     #[test]
     fn a_catalog_signed_binary_is_not_reported_as_unsigned() {
         let path = std::path::Path::new(r"C:\Windows\System32\notepad.exe");
@@ -695,22 +730,22 @@ mod tests {
 
         assert!(
             report.trust.has_signature(),
-            "カタログ署名を見落として未署名と判定した: {:?}",
+            "a catalog signature was overlooked and it was judged unsigned: {:?}",
             report.trust
         );
         assert!(
             report.catalog,
-            "カタログ経由で検証したことが呼び出し側に伝わらない"
+            "the fact that it was verified through a catalog does not reach the caller"
         );
         assert!(
             !report.chain.is_empty(),
-            "カタログの署名者が取れていない: {:?}",
+            "the signer of the catalog was not obtained: {:?}",
             report.chain
         );
     }
 
-    /// カタログにも属さない本物の未署名ファイルは、これまでどおり「署名なし」。
-    /// **カタログ検索の追加で何でも「署名あり」に転ばないこと**の裏取り。
+    /// A genuinely unsigned file that belongs to no catalog stays "no signature", as before. A
+    /// confirmation that **adding the catalog search does not tip everything over to "signed"**.
     #[test]
     fn a_genuinely_unsigned_binary_stays_unsigned() {
         let path = std::env::current_exe().unwrap();
@@ -719,14 +754,15 @@ mod tests {
         assert_eq!(
             report.trust,
             SignatureTrust::NoSignature,
-            "自ビルドのテストバイナリは署名されていない"
+            "the test binary built by ourselves is not signed"
         );
         assert!(!report.catalog);
     }
 
-    /// **同じサイズのファイルへ差し替えて更新日時を書き戻しても、目印は変わる。**
-    /// サイズと更新日時だけを見ていると素通りする経路で、ここが効かないとハッシュと署名で
-    /// 別々の実体を見た結果が 1 行に並ぶ。
+    /// **Even if it is replaced with a file of the same size and the modification time is written
+    /// back, the marker changes.** This is a route that slips through if only the size and the
+    /// modification time are looked at, and if this does not work, the results of seeing different
+    /// actual items with the hash and with the signature would be lined up in one row.
     #[test]
     fn a_same_size_replacement_with_a_restored_timestamp_changes_the_identity() {
         let dir = tempfile::tempdir().unwrap();
@@ -736,28 +772,31 @@ mod tests {
 
         let before = AuthenticodeVerifier
             .identity(&path)
-            .expect("目印が撮れるべき");
+            .expect("the marker should be obtainable");
 
-        // 差し替え（削除 → 同じサイズで作成）＋ 更新日時の書き戻し。
+        // Replace (delete → create with the same size) + write back the modification time.
         std::fs::remove_file(&path).unwrap();
         std::fs::write(&path, b"bbbb").unwrap();
         set_last_write(&path, original_write);
 
         let after = AuthenticodeVerifier
             .identity(&path)
-            .expect("目印が撮れるべき");
-        assert_eq!(before.size, after.size, "サイズは同じ（この test の前提）");
+            .expect("the marker should be obtainable");
+        assert_eq!(
+            before.size, after.size,
+            "the size is the same (a premise of this test)"
+        );
         assert_eq!(
             before.last_write, after.last_write,
-            "更新日時も書き戻されている（この test の前提）"
+            "the modification time was also written back (a premise of this test)"
         );
         assert_ne!(
             before, after,
-            "差し替えられたのに同じ実体だと判定してはならない"
+            "it must not be judged to be the same actual item although it was replaced"
         );
     }
 
-    /// 触っていなければ目印は変わらない（過剰検出の回帰止め）。
+    /// If it was not touched, the marker does not change (a regression guard against over-detection).
     #[test]
     fn an_untouched_file_keeps_the_same_identity() {
         let dir = tempfile::tempdir().unwrap();
@@ -769,16 +808,19 @@ mod tests {
         assert_eq!(first, second);
     }
 
-    /// `MAX_PATH`(260) 超のファイルでも目印を撮れること（#1327 / PR#1703 レビュー指摘 P2）。
+    /// The marker can be taken even for a file beyond `MAX_PATH` (260) (#1327 / PR#1703 review
+    /// finding P2).
     ///
-    /// **失敗の出方が「検証エラー」ではなく「ハッシュ結果の消失」になる**のがこの穴の質の悪い
-    /// ところ。`file_identity` の `CreateFileW` が長パスで開けないと `identity` は前後とも
-    /// `None` を返し、[`FileHashJob::execute`] の
-    /// `(before, after)` 照合が `_` 枝——「変わっていないことを確かめられなかった」——へ落ちる。
-    /// そこは成功したハッシュ結果を `file-verify-identity-unknown` のエラーへ置き換え、署名結果も
-    /// 消すので、一覧も読み取りも通っているのに**ファイル検証機能だけが失敗する**。
+    /// What makes this hole nasty is that **the way the failure shows up is not a "verification
+    /// error" but "the hash result vanishes"**. If the `CreateFileW` of `file_identity` cannot open a
+    /// long path, `identity` returns `None` both before and after, and the `(before, after)`
+    /// comparison of [`FileHashJob::execute`] falls to the `_` arm — "it could not be confirmed that
+    /// it has not changed". That arm replaces the successful hash result with the error
+    /// `file-verify-identity-unknown` and also erases the signature result, so **only the file
+    /// verification feature fails** even though listing and reading both work.
     ///
-    /// 前後 2 回撮って一致まで見るのは、片方だけ撮れても照合は `_` 枝へ落ちるため。
+    /// Taking it twice, before and after, and checking that they match is because even if only one
+    /// could be taken, the comparison would fall to the `_` arm.
     ///
     /// [`FileHashJob::execute`]: crate::application::job_manager::jobs
     #[test]
@@ -790,19 +832,23 @@ mod tests {
 
         let before = AuthenticodeVerifier
             .identity(&path)
-            .expect("長パスでも目印を撮れること（撮れないとハッシュ結果ごと捨てられる）");
+            .expect("the marker can be taken even for a long path (if it cannot, the hash result is thrown away with it)");
         let after = AuthenticodeVerifier
             .identity(&path)
-            .expect("2 回目も撮れること");
-        assert_eq!(before, after, "触っていないので目印は変わらない");
+            .expect("it can be taken the second time too");
+        assert_eq!(
+            before, after,
+            "it was not touched, so the marker does not change"
+        );
     }
 
-    /// `MAX_PATH` 超のファイルでも署名を読めること（同 P2）。
+    /// The signature can be read even for a file beyond `MAX_PATH` (the same P2).
     ///
-    /// 署名済みバイナリを長パス配下へ複製して検証する。Authenticode は中身に対する署名なので、
-    /// 複製しても埋め込み署名は有効なまま——`WTD_CHOICE_FILE` の経路が長パスで通るかだけが
-    /// 出る。`WinVerifyTrust` へも `\\?\` 付きのバッファが渡る（[`verification_wide`]）ので、
-    /// **wintrust が verbatim を受け付ける**ことの裏取りも兼ねる。
+    /// A signed binary is copied under a long path and verified. Authenticode is a signature over
+    /// the contents, so the embedded signature stays valid after copying — only whether the
+    /// `WTD_CHOICE_FILE` route works with a long path shows up. A buffer with `\\?\` is also passed to
+    /// `WinVerifyTrust` ([`verification_wide`]), so this doubles as a confirmation that **wintrust
+    /// accepts verbatim**.
     #[test]
     fn a_signed_binary_under_a_long_path_still_reports_its_signature() {
         let source = std::path::Path::new(r"C:\Windows\System32\kernel32.dll");
@@ -812,32 +858,35 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let deep = crate::tests::long_paths::deep_dir(dir.path());
         let copy = deep.join("kernel32.dll");
-        std::fs::copy(source, &copy).expect("長パスへ複製できること");
+        std::fs::copy(source, &copy).expect("it can be copied to a long path");
 
         let report = AuthenticodeVerifier.verify(&copy).unwrap();
         assert!(
             report.trust.has_signature(),
-            "長パス配下の署名済みバイナリを未署名と判定した: {:?}",
+            "a signed binary under a long path was judged unsigned: {:?}",
             report.trust
         );
         assert!(
             !report.chain.is_empty(),
-            "署名者を取り出せていない: {:?}",
+            "the signer was not extracted: {:?}",
             report.chain
         );
     }
 
-    /// 異常名のファイルの署名検証が**隣の項目**を見ないこと（#1727）。
+    /// Signature verification of a file with an abnormal name must not look at the **neighboring
+    /// item** (#1727).
     ///
-    /// 既定の変換だと `C:\dir\sig.` は通常名前空間で `C:\dir\sig` に解決される。隣が在れば
-    /// `CreateFileW` も `WinVerifyTrust` も**成功して隣の署名を報告する**——書き込みではない
-    /// ぶん静かだが、「この実行ファイルは署名されている」という結論そのものが別のファイルの
-    /// ものになる。
+    /// With the default conversion, `C:\dir\sig.` resolves to `C:\dir\sig` in the normal namespace.
+    /// If the neighbor exists, `CreateFileW` and `WinVerifyTrust` both **succeed and report the
+    /// neighbor's signature** — it is quiet because it is not a write, but the very conclusion "this
+    /// executable is signed" would belong to a different file.
     ///
-    /// **署名済みの側を異常名にする。** 逆（異常名＝未署名）だけだと、`\\?\` 付きの異常名で
-    /// wintrust が開けなかった場合も「未署名」に見えて合格してしまう。署名済みを異常名側に
-    /// 置けば、報告が出ること自体が**verbatim + 異常名で署名を読めた**ことの裏取りになる。
-    /// 逆向き（未署名の異常名が隣の署名を借りない）も同じ材料の対で見る。
+    /// **The signed side is given the abnormal name.** With only the opposite (abnormal name =
+    /// unsigned), the case where wintrust could not open an abnormal name with `\\?\` would also look
+    /// "unsigned" and pass. If the signed one is placed on the abnormal-name side, the fact that a
+    /// report appears is itself a confirmation that **the signature could be read with verbatim +
+    /// an abnormal name**. The opposite direction (an unsigned abnormal name does not borrow the
+    /// neighbor's signature) is looked at with the same pair of materials.
     #[test]
     fn signature_verification_does_not_look_at_the_normalized_neighbour() {
         use crate::tests::abnormal_names as fixture;
@@ -847,31 +896,36 @@ mod tests {
             return;
         }
 
-        // 署名済みが異常名 / 未署名が隣。
+        // The signed one has the abnormal name / the unsigned one is the neighbor.
         let dir = tempfile::tempdir().unwrap();
         let neighbour = dir.path().join("sig");
-        std::fs::write(&neighbour, b"not a signed binary").expect("隣を作れること");
+        std::fs::write(&neighbour, b"not a signed binary").expect("the neighbor can be created");
         let odd = fixture::create_file(dir.path(), "sig.");
-        std::fs::copy(source, win32_path::exact_path(&odd)).expect("異常名へ複製できること");
+        std::fs::copy(source, win32_path::exact_path(&odd))
+            .expect("it can be copied to the abnormal name");
 
         let report = AuthenticodeVerifier.verify(&odd).unwrap();
         assert!(
             report.trust.has_signature(),
-            "異常名の側の署名を読めていない（隣の未署名ファイルを見ている）: {:?}",
+            "the signature on the abnormal-name side was not read (it is looking at the neighboring unsigned file): {:?}",
             report.trust
         );
         let odd_id = AuthenticodeVerifier
             .identity(&odd)
-            .expect("異常名でも目印を撮れること");
+            .expect("the marker can be taken even for an abnormal name");
         let neighbour_id = AuthenticodeVerifier
             .identity(&neighbour)
-            .expect("隣の目印も撮れること");
-        assert_ne!(odd_id, neighbour_id, "隣と同じ実体を撮ってはいけない");
+            .expect("the neighbor's marker can be taken too");
+        assert_ne!(
+            odd_id, neighbour_id,
+            "it must not take the same actual item as the neighbor"
+        );
 
-        // 逆向き: 未署名が異常名 / 署名済みが隣。隣の署名をこの項目のものとして報告しない。
+        // The opposite direction: the unsigned one has the abnormal name / the signed one is the
+        // neighbor. The neighbor's signature is not reported as this item's.
         let dir = tempfile::tempdir().unwrap();
         let neighbour = dir.path().join("sig");
-        std::fs::copy(source, &neighbour).expect("隣へ複製できること");
+        std::fs::copy(source, &neighbour).expect("it can be copied to the neighbor");
         let odd = fixture::create_file(dir.path(), "sig.");
         std::fs::write(win32_path::exact_path(&odd), b"not a signed binary").expect("write");
 
@@ -881,17 +935,18 @@ mod tests {
                 .unwrap()
                 .trust
                 .has_signature(),
-            "材料の裏取り: 隣は署名済みであること"
+            "confirmation of the material: the neighbor must be signed"
         );
         let report = AuthenticodeVerifier.verify(&odd).unwrap();
         assert!(
             !report.trust.has_signature(),
-            "隣の署名をこの項目のものとして報告してはいけない: {:?}",
+            "the neighbor's signature must not be reported as this item's: {:?}",
             report.trust
         );
     }
 
-    /// 実在しないファイルの目印は撮れない（＝呼び出し側は「確かめられない」扱いにする）。
+    /// The marker of a nonexistent file cannot be taken (i.e. the caller treats it as "cannot be
+    /// confirmed").
     #[test]
     fn a_missing_file_has_no_identity() {
         let dir = tempfile::tempdir().unwrap();
@@ -901,13 +956,14 @@ mod tests {
         );
     }
 
-    /// 更新日時だけを書き戻すヘルパー（`SetFileTime`）。
+    /// A helper that writes back only the modification time (`SetFileTime`).
     fn set_last_write(path: &std::path::Path, time: SystemTime) {
         use crate::infrastructure::filetime_utils::system_time_to_filetime;
         use windows::Win32::Storage::FileSystem::{FILE_GENERIC_WRITE, SetFileTime};
 
-        // 被テスト側と同じ変換を通す。ここだけ通常形式にすると、長パス（#1327）や異常名
-        // （#1727）の材料を使う検査が「実装の穴」ではなく**ヘルパーの都合**で落ちる。
+        // Go through the same conversion as the code under test. If only this were in the normal
+        // form, the checks that use the long-path (#1327) or abnormal-name (#1727) materials would
+        // fail because of **the helper's circumstances**, not a "hole in the implementation".
         let wide = win32_path::existing_item_wide(path);
         let ft = system_time_to_filetime(time).unwrap();
         unsafe {
@@ -926,7 +982,8 @@ mod tests {
         }
     }
 
-    /// 実在しないパスでも落ちない（`Err` か、署名なし相当の判定を返す）。
+    /// It does not fail even for a nonexistent path (it returns an `Err`, or a verdict equivalent to
+    /// no signature).
     #[test]
     fn verifying_a_missing_file_does_not_panic() {
         let dir = tempfile::tempdir().unwrap();

@@ -1,12 +1,14 @@
-//! GitHub Releases から最新リリースを取得する [`ReleaseSource`] 実装（#803）。
+//! The [`ReleaseSource`] implementation that fetches the latest release from GitHub Releases
+//! (#803).
 //!
-//! 通信先は `https://api.github.com/repos/kodamanaoki/nextfiler/releases/latest` の 1 本だけ。
-//! 認証は不要（public リポジトリの匿名 API）で、送るのは User-Agent と Accept のみ。
-//! `/releases/latest` は draft / prerelease を除いた最新の安定版を返す。
+//! There is only one communication target, `https://api.github.com/repos/kodamanaoki/nextfiler/releases/latest`.
+//! No authentication is needed (the anonymous API of a public repository), and only User-Agent and
+//! Accept are sent. `/releases/latest` returns the latest stable version, excluding drafts and
+//! prereleases.
 //!
-//! [`ReleaseSource::latest_release`] は同期メソッドなので、既存のクラウド FS と同じく
-//! [`block_on_async`] で非同期 reqwest を橋渡しする。**UI スレッドから呼ばないこと**
-//! （呼び出し側が背景スレッドで実行し、結果を `AppMessage` で UI へ渡す）。
+//! [`ReleaseSource::latest_release`] is a synchronous method, so async reqwest is bridged with
+//! [`block_on_async`], the same as the existing cloud FSs. **Do not call it from the UI thread**
+//! (the caller runs it on a background thread and passes the result to the UI with `AppMessage`).
 
 use crate::domain::error::AppError;
 use crate::domain::update_check::{ReleaseInfo, ReleaseSource};
@@ -15,17 +17,18 @@ use crate::infrastructure::http_client;
 use serde::Deserialize;
 use std::time::Duration;
 
-/// 既定の API ベース URL。テストのみ [`GitHubReleaseSource::with_api_base`] で差し替える。
+/// The default API base URL. Only tests replace it, with [`GitHubReleaseSource::with_api_base`].
 const DEFAULT_API_BASE: &str = "https://api.github.com";
-/// 更新を確認する対象リポジトリ（`owner/repo`）。
+/// The repository whose updates are checked (`owner/repo`).
 ///
-/// バージョン情報ダイアログ（#1183）が案内する URL と同じリポジトリでなければならないので、
-/// あちらのテストから参照できるよう公開している。
+/// It must be the same repository as the URL that the About dialog (#1183) points to, so it is made
+/// public so that the tests over there can reference it.
 pub(crate) const REPO: &str = "kodamanaoki/nextfiler";
-/// 応答を待つ上限。起動直後の背景スレッドなので UI は止まらないが、無限に待たせない。
+/// The upper limit on waiting for a response. It runs on a background thread right after startup,
+/// so the UI does not stop, but it is not made to wait forever.
 const TIMEOUT_SECS: u64 = 10;
 
-/// `/releases/latest` の応答のうち使うフィールドだけを拾う。
+/// Picks up only the fields used from the response of `/releases/latest`.
 #[derive(Deserialize)]
 struct LatestRelease {
     tag_name: String,
@@ -42,15 +45,16 @@ impl GitHubReleaseSource {
         Self::with_api_base(DEFAULT_API_BASE)
     }
 
-    /// API ベース URL を差し替えて生成する（テストでモックサーバーへ向けるため）。
+    /// Creates with the API base URL replaced (to point at a mock server in tests).
     pub fn with_api_base(api_base: impl Into<String>) -> Self {
-        // GitHub API は User-Agent 必須（無いと 403）。バージョンを載せておく。
+        // The GitHub API requires a User-Agent (403 without it). The version is included.
         let client = http_client::builder()
             .timeout(Duration::from_secs(TIMEOUT_SECS))
             .user_agent(concat!("nextfiler/", env!("CARGO_PKG_VERSION")))
             .build()
             .unwrap_or_else(|e| {
-                // builder が失敗しても更新チェックだけのために起動を諦める必要はない。
+                // Even if the builder fails, there is no need to give up starting up just for the
+                // update check.
                 log::warn!("failed to build update-check HTTP client ({e}); using default");
                 http_client::new_client()
             });
@@ -75,8 +79,9 @@ impl Default for GitHubReleaseSource {
 }
 
 impl ReleaseSource for GitHubReleaseSource {
-    /// 失敗はすべて [`AppError::Unknown`] に丸める。呼び出し側（`update_check_service`）は
-    /// 内容で分岐せずログへ落とすだけなので、種別を作り分ける意味がない。
+    /// Every failure is rounded to [`AppError::Unknown`]. The caller (`update_check_service`) does
+    /// not branch on the content and only writes it to the log, so there is no point in
+    /// distinguishing kinds.
     fn latest_release(&self) -> Result<ReleaseInfo, AppError> {
         let url = self.latest_release_url();
         let client = self.client.clone();
@@ -93,7 +98,7 @@ impl ReleaseSource for GitHubReleaseSource {
 
             let status = response.status();
             if !status.is_success() {
-                // 未リリース（404）・レート制限（403）もここに来る。
+                // No release yet (404) and rate limiting (403) also come here.
                 return Err(AppError::Unknown(
                     format!("update check returned HTTP {status}").into(),
                 ));
@@ -141,7 +146,8 @@ mod tests {
         );
     }
 
-    /// GitHub API は User-Agent 必須。付けないと 403 になるので送信を固定する。
+    /// The GitHub API requires a User-Agent. Without it the result is 403, so what is sent is
+    /// pinned.
     #[test]
     fn sends_user_agent_and_accept_headers() {
         let mut server = Server::new();
@@ -158,11 +164,12 @@ mod tests {
 
         let source = GitHubReleaseSource::with_api_base(server.url());
         assert!(source.latest_release().is_ok());
-        // ヘッダーが一致しなければモックにマッチせずここで落ちる。
+        // If the headers do not match, the mock does not match and it fails here.
         _m.assert();
     }
 
-    /// リリースが 1 件も無いリポジトリは 404。エラーとして返し、上位が握りつぶす。
+    /// A repository with no release at all gives 404. It is returned as an error and the upper layer
+    /// swallows it.
     #[test]
     fn fails_when_no_release_exists() {
         let mut server = Server::new();
@@ -176,7 +183,7 @@ mod tests {
         assert!(source.latest_release().is_err());
     }
 
-    /// レート制限（403）もエラー扱い。
+    /// Rate limiting (403) is also treated as an error.
     #[test]
     fn fails_on_rate_limit() {
         let mut server = Server::new();
@@ -203,7 +210,7 @@ mod tests {
         assert!(source.latest_release().is_err());
     }
 
-    /// ベース URL 末尾のスラッシュがあってもパスが二重にならない。
+    /// Even if the base URL ends with a slash, the path does not get doubled.
     #[test]
     fn builds_url_without_double_slash() {
         let source = GitHubReleaseSource::with_api_base("https://api.example.test/");

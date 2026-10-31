@@ -3,10 +3,11 @@ use crate::domain::error::AppError;
 use crate::infrastructure::cloud_primitives::{check_rest_response, spawn_streaming_download};
 use std::io::Read;
 
-/// `getfilelink` が返したホスト・パスから本体のダウンロード URL を組む。
+/// Builds the download URL of the content from the host and path that `getfilelink` returned.
 ///
-/// pCloud は `hosts` を**スキーム無しのホスト名**で返すので `https://` を前置する。
-/// すでにスキーム付き（`http://127.0.0.1:…` など。テストのモックサーバー）ならそのまま使う。
+/// pCloud returns `hosts` as **host names without a scheme**, so `https://` is prepended. If a
+/// scheme is already present (`http://127.0.0.1:…` and the like, the mock server of the tests), it
+/// is used as is.
 pub(super) fn download_url(link: &FileLink) -> Result<String, AppError> {
     let host = link
         .hosts
@@ -19,9 +20,10 @@ pub(super) fn download_url(link: &FileLink) -> Result<String, AppError> {
     }
 }
 
-/// バックグラウンドスレッドでダウンロードしながらパイプで読み取るリーダーを返す。
+/// Returns a reader that downloads on a background thread and is read through a pipe.
 ///
-/// **認証ヘッダーは付けない。** `getfilelink` の URL は署名済みで、`Range` にも 206 で応える。
+/// **No authentication header is attached.** The `getfilelink` URL is already signed, and it also
+/// answers `Range` with 206.
 pub fn open_read(
     client: &reqwest::Client,
     link: &FileLink,

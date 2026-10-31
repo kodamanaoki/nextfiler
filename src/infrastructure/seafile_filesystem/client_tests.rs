@@ -1,7 +1,8 @@
-//! [`client`](super) の単体テスト（mockito）。
+//! Unit tests of [`client`](super) (mockito).
 //!
-//! 見るのは **URL・クエリのエンコード・ヘッダー（Authorization / OTP）の組み立て**と
-//! **応答の解釈**（実測した Seafile の応答形をモックで再現する）。
+//! What they check is **the encoding of URLs and queries, the assembly of headers (Authorization /
+//! OTP)** and **the interpretation of responses** (the response shapes of Seafile that were
+//! measured are reproduced with mocks).
 
 use super::*;
 use mockito::{Matcher, Server};
@@ -19,7 +20,7 @@ fn mock_client(server: &Server, token: Option<&str>) -> SeafileClient {
     .unwrap()
 }
 
-// ─── エンドポイント ──────────────────────────────────────────────────
+// ─── Endpoints ────────────────────────────────────────────────────────
 
 #[test]
 fn test_origin_omits_default_port() {
@@ -34,7 +35,7 @@ fn test_origin_omits_default_port() {
         ep("h.example", 8000, false).origin(),
         "http://h.example:8000"
     );
-    // 平文の 443 / TLS の 80 は既定ではないので書く。
+    // 443 for plain and 80 for TLS are not defaults, so they are written.
     assert_eq!(ep("h.example", 443, false).origin(), "http://h.example:443");
     assert_eq!(ep("::1", 8000, false).origin(), "http://[::1]:8000");
 }
@@ -45,7 +46,7 @@ fn test_default_port_by_scheme() {
     assert_eq!(SeafileEndpoint::default_port(false), 80);
 }
 
-// ─── 認証 ────────────────────────────────────────────────────────────
+// ─── Authentication ───────────────────────────────────────────────────
 
 #[tokio::test]
 async fn test_auth_token_returns_token() {
@@ -69,8 +70,8 @@ async fn test_auth_token_returns_token() {
     mock.assert_async().await;
 }
 
-/// 2FA 有効で OTP 無し: 400 + レスポンスヘッダー `X-Seafile-OTP: required`（実測）。
-/// ヘッダー名は大小を区別しない。
+/// 2FA enabled and no OTP: 400 + the response header `X-Seafile-OTP: required` (measurement).
+/// The header name is case-insensitive.
 #[tokio::test]
 async fn test_auth_token_otp_required() {
     let mut server = Server::new_async().await;
@@ -86,8 +87,8 @@ async fn test_auth_token_otp_required() {
     assert_eq!(outcome, AuthTokenOutcome::OtpRequired);
 }
 
-/// 誤パスワード（実測: 400、ヘッダー無し、本文だけ）は拒否。OTP 要求と取り違えると
-/// 誤パスワードで OTP 欄が開いてしまう。
+/// A wrong password (measurement: 400, no header, only the body) is a rejection. If confused with
+/// an OTP request, a wrong password would open the OTP field.
 #[tokio::test]
 async fn test_auth_token_bad_credentials() {
     let mut server = Server::new_async().await;
@@ -105,8 +106,9 @@ async fn test_auth_token_bad_credentials() {
     );
 }
 
-/// 誤 OTP（ライブ実測: 400。**`X-Seafile-OTP: required` ヘッダーが付く**）も拒否。OTP を送って
-/// いるのにヘッダーだけで「要求」と読むと、誤コードで欄が開き直るだけで拒否の文言が届かない。
+/// A wrong OTP (live measurement: 400, **the `X-Seafile-OTP: required` header is attached**) is
+/// also a rejection. If it were read as a "request" from the header alone although an OTP was
+/// sent, a wrong code would merely reopen the field and the rejection message would not arrive.
 #[tokio::test]
 async fn test_auth_token_bad_otp_is_rejected_not_otp_required() {
     let mut server = Server::new_async().await;
@@ -122,7 +124,7 @@ async fn test_auth_token_bad_otp_is_rejected_not_otp_required() {
     assert!(matches!(outcome, AuthTokenOutcome::Rejected(m) if m.contains("invalid")));
 }
 
-/// OTP は要求ヘッダー `X-SEAFILE-OTP` で送る。
+/// The OTP is sent in the request header `X-SEAFILE-OTP`.
 #[tokio::test]
 async fn test_auth_token_sends_otp_header() {
     let mut server = Server::new_async().await;
@@ -138,7 +140,7 @@ async fn test_auth_token_sends_otp_header() {
     mock.assert_async().await;
 }
 
-/// OTP を渡さないときはヘッダーを付けない。
+/// The header is not attached when no OTP is passed.
 #[tokio::test]
 async fn test_auth_token_without_otp_sends_no_otp_header() {
     let mut server = Server::new_async().await;
@@ -167,9 +169,9 @@ async fn test_auth_token_server_error_is_error() {
     assert!(matches!(err, AppError::Io(_)), "{err:?}");
 }
 
-// ─── トークンヘッダー ────────────────────────────────────────────────
+// ─── Token header ─────────────────────────────────────────────────────
 
-/// origin 配下の API には `Authorization: Token <token>` を付ける。付け忘れると 403。
+/// `Authorization: Token <token>` is attached to the APIs under the origin. Forgetting it gives 403.
 #[tokio::test]
 async fn test_api_requests_carry_token_header() {
     let mut server = Server::new_async().await;
@@ -220,7 +222,7 @@ async fn test_set_token_applies_to_later_requests() {
     mock.assert_async().await;
 }
 
-/// 無効トークン（実測: 401 `{"detail":"Invalid token"}`）は認証エラー。
+/// An invalid token (measurement: 401 `{"detail":"Invalid token"}`) is an authentication error.
 #[tokio::test]
 async fn test_invalid_token_maps_to_authentication_error() {
     let mut server = Server::new_async().await;
@@ -251,9 +253,10 @@ async fn test_retired_client_refuses_requests() {
     assert!(client.link_request(Method::GET, "http://x/").is_err());
 }
 
-// ─── ライブラリ ──────────────────────────────────────────────────────
+// ─── Libraries ────────────────────────────────────────────────────────
 
-/// 実測: 同じ id が種別違いで重複しうる。id で重複排除し最初に出たものを残す。
+/// Measurement: the same id can be duplicated under different kinds. Duplicates are removed by id
+/// and the one that appeared first is kept.
 #[tokio::test]
 async fn test_list_repos_dedups_by_id() {
     let mut server = Server::new_async().await;
@@ -272,7 +275,7 @@ async fn test_list_repos_dedups_by_id() {
     let repos = mock_client(&server, Some("t")).list_repos().await.unwrap();
     assert_eq!(repos.len(), 2);
     assert_eq!(repos[0].id, "r1");
-    assert_eq!(repos[0].kind, "repo", "最初に出たものを残す");
+    assert_eq!(repos[0].kind, "repo", "the one that appeared first is kept");
     assert_eq!(repos[0].name, "Mine");
     assert_eq!(repos[0].permission, "rw");
     assert_eq!(repos[0].size, 10);
@@ -285,7 +288,8 @@ async fn test_list_repos_dedups_by_id() {
     assert_eq!(repos[1].permission, "r");
 }
 
-/// 実測: 同名ライブラリが並ぶ。名前で畳まず id が違えば別物として残す。
+/// Measurement: libraries with the same name are listed side by side. They are not folded by name;
+/// if the ids differ they are kept as separate items.
 #[tokio::test]
 async fn test_list_repos_keeps_same_name_distinct_ids() {
     let mut server = Server::new_async().await;
@@ -340,7 +344,7 @@ async fn test_repo_info_missing_is_path_not_found() {
     assert!(matches!(err, AppError::PathNotFound(_)), "{err:?}");
 }
 
-// ─── 参照 ────────────────────────────────────────────────────────────
+// ─── Lookup ───────────────────────────────────────────────────────────
 
 #[tokio::test]
 async fn test_list_dir_parses_files_and_dirs() {
@@ -393,7 +397,8 @@ async fn test_file_detail_parses_seconds_mtime() {
     );
 }
 
-/// `/api/v2.1/.../dir/detail/` の `mtime` は ISO8601 文字列（実測）。クエリ名は `path`。
+/// The `mtime` of `/api/v2.1/.../dir/detail/` is an ISO8601 string (measurement). The query name is
+/// `path`.
 #[tokio::test]
 async fn test_dir_detail_parses_iso8601_mtime() {
     let mut server = Server::new_async().await;
@@ -434,9 +439,9 @@ fn test_parse_mtime_variants() {
     assert_eq!(parse_mtime(None), None);
 }
 
-/// 日本語・空白・`& + # %`・`(1)` を含む名前がクエリで壊れない。エンコードを怠ると
-/// `#` 以降が切れる・`&` が別引数になる・`+` が空白に化けるため、サーバーが受け取る
-/// **デコード後の値**で固定する。
+/// A name containing Japanese, whitespace, `& + # %` and `(1)` is not broken in the query.
+/// Neglecting the encoding would cut everything after `#`, turn `&` into a separate argument and
+/// turn `+` into a space, so it is pinned by the **decoded value** that the server receives.
 #[tokio::test]
 async fn test_query_path_is_percent_encoded() {
     let tricky = "/日本語 フォルダ/a&b+c#d%e (1).txt";
@@ -506,9 +511,10 @@ fn test_enc_encodes_reserved_characters() {
     assert_eq!(enc("日"), "%E6%97%A5");
 }
 
-// ─── 作成・改名・削除 ────────────────────────────────────────────────
+// ─── Create, rename and delete ────────────────────────────────────────
 
-/// 実測: 同名が在ると `new (1)` で成功する。返った実際の名前をそのまま返す。
+/// Measurement: if the same name exists it succeeds as `new (1)`. The actual name that came back is
+/// returned as is.
 #[tokio::test]
 async fn test_mkdir_returns_server_obj_name() {
     let mut server = Server::new_async().await;
@@ -599,7 +605,8 @@ async fn test_rename_file_and_dir_use_their_own_endpoints() {
     dir.assert_async().await;
 }
 
-/// `/` を含む新名は 400 `name invalid.`（実測）→ 名前の不正として返る。
+/// A new name containing `/` is 400 `name invalid.` (measurement) → it comes back as an invalid
+/// name.
 #[tokio::test]
 async fn test_rename_with_slash_maps_to_invalid_file_name() {
     let mut server = Server::new_async().await;
@@ -651,9 +658,9 @@ async fn test_delete_readonly_share_is_permission_denied() {
     assert!(matches!(err, AppError::PermissionDenied(_)), "{err:?}");
 }
 
-// ─── コピー・移動 ────────────────────────────────────────────────────
+// ─── Copy and move ────────────────────────────────────────────────────
 
-/// 実測: 衝突時は `sub (1)` で着地し、その名前が `obj_name` で返る。
+/// Measurement: on a conflict it lands as `sub (1)` and that name comes back as `obj_name`.
 #[tokio::test]
 async fn test_fileops_copy_returns_landed_name() {
     let mut server = Server::new_async().await;
@@ -695,7 +702,8 @@ async fn test_fileops_move_uses_move_endpoint() {
     mock.assert_async().await;
 }
 
-/// `sync-batch-*`（出所が無くても成功が返り着地名も無い）は使わない。
+/// `sync-batch-*` (a success comes back even if the source does not exist, and there is no landing
+/// name either) is not used.
 #[tokio::test]
 async fn test_fileops_never_calls_sync_batch_endpoints() {
     let mut server = Server::new_async().await;
@@ -753,7 +761,7 @@ async fn test_fileops_without_obj_name_is_an_error() {
     assert!(matches!(err, AppError::Io(_)), "{err:?}");
 }
 
-// ─── リンク ──────────────────────────────────────────────────────────
+// ─── Links ────────────────────────────────────────────────────────────
 
 #[tokio::test]
 async fn test_links_are_json_strings() {

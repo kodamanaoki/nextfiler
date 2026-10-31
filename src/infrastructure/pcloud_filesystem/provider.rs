@@ -17,38 +17,44 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, RwLock};
 use std::time::SystemTime;
 
-/// 不正なトークン。**リージョン違いのホストへ投げた正しいトークンも同じ値で返る**（実測 2026-10-20）。
+/// Invalid token. **A correct token sent to a host of the wrong region also returns the same
+/// value** (measurement 2026-10-20).
 const RESULT_INVALID_TOKEN: i64 = 2094;
-/// Log in required（トークンが無い／失効）。
+/// Log in required (no token / the token has expired).
 const RESULT_LOGIN_REQUIRED: i64 = 1000;
-/// File not found。
+/// File not found.
 const RESULT_FILE_NOT_FOUND: i64 = 2009;
-/// Directory does not exist。
+/// Directory does not exist.
 const RESULT_DIR_NOT_FOUND: i64 = 2005;
-/// File or folder already exists（`noover=1` 付きの改名・移動・コピー、`createfolder`）。
+/// File or folder already exists (rename, move and copy with `noover=1`, and `createfolder`).
 const RESULT_ALREADY_EXISTS: i64 = 2004;
 
-/// `resolve_virtual_path` が祖先をたどる深さの上限（循環・異常応答の保険）。
+/// The upper limit of the depth to which `resolve_virtual_path` follows ancestors (insurance
+/// against cycles and abnormal responses).
 const MAX_ANCESTOR_DEPTH: usize = 128;
 
-/// pCloud API の応答の `result` が認証失敗か。
+/// Whether the `result` of a pCloud API response is an authentication failure.
 fn is_auth_error(result: i64) -> bool {
     result == RESULT_INVALID_TOKEN || result == RESULT_LOGIN_REQUIRED
 }
 
-/// 応答本文の `result`（0=成功）と `error` から `AppError` を組む。**1 関数に集約**。
+/// Builds an `AppError` from the `result` (0 = success) and `error` of the response body.
+/// **Consolidated into one function.**
 ///
-/// pCloud は失敗でも HTTP 200 を返すので、HTTP ステータスではなくここで判定する。
+/// pCloud returns HTTP 200 even on failure, so the decision is made here rather than from the HTTP
+/// status.
 ///
 /// - 2094 / 1000 → [`AppError::Unauthorized`]
-/// - 2009 / 2005 → [`AppError::PathNotFound`]（`subject` は `pcloud://…` の綴り）
-/// - 2004 → [`AppError::AlreadyExists`]。Box の `item_name_in_use`（409）と Dropbox の
-///   `path/conflict` が作成系で同じ `AlreadyExists` に写っているのに合わせる（#2627）。
-///   載せる文字列は呼び出し側が [`conflict_named`] で**衝突した名前**へ差し替える。
-/// - 2006（空でないフォルダーの `deletefolder`）はここでは写さず [`AppError::PCloudError`]。
-///   Box の `remove_empty_dir` も 409 `folder_not_empty` を専用の `AppError` にせず原語の
-///   エラーのまま返している（`box_filesystem/provider.rs` の `remove_empty_dir`）。
-/// - それ以外 → [`AppError::PCloudError`]
+/// - 2009 / 2005 → [`AppError::PathNotFound`] (`subject` is the `pcloud://…` spelling)
+/// - 2004 → [`AppError::AlreadyExists`]. This matches Box's `item_name_in_use` (409) and Dropbox's
+///   `path/conflict`, which are both mapped to the same `AlreadyExists` for the creation kinds
+///   (#2627). The caller replaces the string it carries with the **conflicting name** through
+///   [`conflict_named`].
+/// - 2006 (`deletefolder` of a non-empty folder) is not mapped here and becomes
+///   [`AppError::PCloudError`]. Box's `remove_empty_dir` likewise does not turn 409
+///   `folder_not_empty` into a dedicated `AppError` but returns it as the original error (see
+///   `remove_empty_dir` in `box_filesystem/provider.rs`).
+/// - Anything else → [`AppError::PCloudError`]
 fn map_api_error(method: &str, result: i64, error: &str, subject: &str) -> AppError {
     match result {
         r if is_auth_error(r) => AppError::Unauthorized,
@@ -58,8 +64,8 @@ fn map_api_error(method: &str, result: i64, error: &str, subject: &str) -> AppEr
     }
 }
 
-/// 衝突（2004）の `AlreadyExists` に載せる文字列を、衝突した**名前**へ差し替える。
-/// 他のエラーはそのまま。
+/// Replaces the string carried by the `AlreadyExists` of a conflict (2004) with the **name** that
+/// conflicted. Other errors are left as they are.
 fn conflict_named(err: AppError, name: &str) -> AppError {
     match err {
         AppError::AlreadyExists(_) => AppError::AlreadyExists(name.to_string()),
@@ -67,14 +73,15 @@ fn conflict_named(err: AppError, name: &str) -> AppError {
     }
 }
 
-/// `SystemTime` を Unix 秒（文字列）へ。1970 年より前は表現できないので `None`。
+/// Converts a `SystemTime` to Unix seconds (as a string). `None` before 1970, which cannot be
+/// represented.
 fn unix_secs(t: SystemTime) -> Option<String> {
     t.duration_since(SystemTime::UNIX_EPOCH)
         .ok()
         .map(|d| d.as_secs().to_string())
 }
 
-/// フォルダー id（`d…` / `pcloud://d…`）の数値部。フォルダーでなければ `PathNotFound`。
+/// The numeric part of a folder id (`d…` / `pcloud://d…`). `PathNotFound` if it is not a folder.
 fn folder_number(path: &Path) -> Result<String, AppError> {
     let id = extract_id(path);
     match parse_id(&id) {
@@ -85,7 +92,8 @@ fn folder_number(path: &Path) -> Result<String, AppError> {
     }
 }
 
-/// 項目 id の種別と数値部（`d…` / `f…` の両方）。解釈できなければ `PathNotFound`。
+/// The kind and numeric part of an item id (both `d…` and `f…`). `PathNotFound` if it cannot be
+/// interpreted.
 fn item_kind_and_number(path: &Path) -> Result<(IdKind, String), AppError> {
     let id = extract_id(path);
     match parse_id(&id) {
@@ -96,18 +104,19 @@ fn item_kind_and_number(path: &Path) -> Result<(IdKind, String), AppError> {
     }
 }
 
-/// クエリ文字列を組む（reqwest の `query` は feature 外）。
-/// 0 バイトのアップロードの本文（`multipart/form-data`、空のファイル部 1 つ）と `Content-Type`。
+/// Builds the query string (reqwest's `query` is outside the enabled features).
+/// The body of a 0-byte upload (`multipart/form-data`, one empty file part) and its `Content-Type`.
 ///
-/// **`PUT uploadfile` に長さ 0 の本文を送ると、サーバーが約 2 分応答を返さない**（ファイルは
-/// その後で作られる。2026-10-20 実測、実機検証で新規ファイル作成が 2 分固まって発覚）。
-/// 本文の無い `POST` は即 200 だが何も作らない。空のファイル部を持つ multipart の `POST` なら
-/// 0.7 秒以内に作られ、`renameifexists`・同名の上書き（同じ fileid のまま 0 バイト）・UTF-8 の
-/// 名前も PUT と同じに振る舞う（実測）。名前は**ファイル部の `filename`** が使われ、クエリの
-/// `filename` は無視される（実測）。
+/// **Sending a zero-length body with `PUT uploadfile` makes the server not respond for about 2
+/// minutes** (the file is created afterwards; measured 2026-10-20, found when creating a new file
+/// froze for 2 minutes during in-app verification). A `POST` with no body returns 200 immediately
+/// but creates nothing. A multipart `POST` with an empty file part creates the file within 0.7
+/// seconds, and `renameifexists`, overwriting a file of the same name (0 bytes, keeping the same
+/// fileid) and UTF-8 names behave the same as with PUT (measurement). The name used is the
+/// **`filename` of the file part**, and the `filename` in the query is ignored (measurement).
 ///
-/// `filename` の `"` と改行は HTML の multipart 符号化と同じく `%22` / `%0D` / `%0A` にする
-/// （区切りを壊さないため。Windows の名前にはどれも現れない）。
+/// A `"` and line breaks in `filename` become `%22` / `%0D` / `%0A`, the same as HTML's multipart
+/// encoding (so as not to break the delimiters; none of them appears in a Windows name).
 pub(super) fn empty_upload_form(filename: &str) -> (String, Vec<u8>) {
     const BOUNDARY: &str = "nextfiler-pcloud-empty-upload";
     let escaped = filename
@@ -137,8 +146,8 @@ pub(super) fn build_url(base: &str, method: &str, params: &[(&str, &str)]) -> St
     format!("{}/{}?{}", base.trim_end_matches('/'), method, query)
 }
 
-/// 応答の HTTP 検査（401 → `Unauthorized`、非 200 → `PCloudError`）と JSON 読み。
-/// 本文の `result` は見ない（呼び出し側が [`check_result`] で見る）。
+/// The HTTP check of a response (401 → `Unauthorized`, non-200 → `PCloudError`) and the JSON read.
+/// The `result` of the body is not looked at (the caller looks at it with [`check_result`]).
 pub(super) async fn read_json(
     resp: reqwest::Response,
     method: &str,
@@ -156,12 +165,12 @@ pub(super) async fn read_json(
     })
 }
 
-/// 応答本文の `result` を読む。欠けていれば `None`。
+/// Reads the `result` of the response body. `None` if it is missing.
 fn result_code(value: &serde_json::Value) -> Option<i64> {
     value.get("result").and_then(|r| r.as_i64())
 }
 
-/// 応答本文を `result` で検査し、成功ならそのまま返す。
+/// Checks the response body by its `result` and returns it as is on success.
 pub(super) fn check_result(
     method: &str,
     value: serde_json::Value,
@@ -179,26 +188,28 @@ pub(super) fn check_result(
     }
 }
 
-/// pCloud の provider。
+/// The pCloud provider.
 ///
-/// **リージョンはトークンに持たせない。** アカウントごとに `api.pcloud.com`（US）か
-/// `eapi.pcloud.com`（EU）の一方だけが通るので、候補ベース URL の列 [`hosts`](Self::hosts) を
-/// 持ち、実際の要求を候補へ順に投げて決める。決まったホストはトークン単位でキャッシュする。
-/// すべての API 呼び出しは [`api_call`](Self::api_call) 1 つを通る。
+/// **The region is not stored in the token.** For each account only one of `api.pcloud.com` (US)
+/// and `eapi.pcloud.com` (EU) works, so the provider holds a list of candidate base URLs
+/// ([`hosts`](Self::hosts)) and decides by sending the actual request to the candidates in turn.
+/// The host that was decided is cached per token. Every API call goes through the single
+/// [`api_call`](Self::api_call).
 pub struct PCloudProvider {
-    /// 候補のベース URL（既定は [`PCLOUD_API_HOSTS`] に `https://` を付けたもの）。
+    /// The candidate base URLs (by default [`PCLOUD_API_HOSTS`] with `https://` prepended).
     pub(super) hosts: Vec<String>,
-    /// 解決済みのリージョン（トークン → ベース URL）。
+    /// The resolved regions (token → base URL).
     resolved: RwLock<HashMap<String, String>>,
 }
 
 impl PCloudProvider {
-    /// `CloudHttp.base_url` による固定（空なら固定なし）。
+    /// The pin by `CloudHttp.base_url` (no pin if it is empty).
     fn pinned_base<'h>(&self, http: &'h CloudHttp<'_>) -> Option<&'h str> {
         (!http.base_url.is_empty()).then_some(http.base_url)
     }
 
-    /// 要求の送り先になったベース URL（固定があればそれ、無ければ解決済みのキャッシュ）。
+    /// The base URL that became the destination of the request (the pin if there is one, otherwise
+    /// the resolved cache).
     fn effective_base(&self, http: &CloudHttp<'_>) -> Option<String> {
         self.pinned_base(http)
             .map(str::to_string)
@@ -218,15 +229,17 @@ impl PCloudProvider {
         }
     }
 
-    /// `base` の `method` へ 1 回要求を投げ、本文の JSON を返す（`result` は見ない）。
+    /// Sends one request to `method` of `base` and returns the JSON of the body (the `result` is not
+    /// looked at).
     ///
-    /// `put_body` が `Some` なら `PUT`（`uploadfile` 用。本文は生バイト）で、**`Content-Length` を
-    /// 明示する**——reqwest は長さ 0 の本文に長さヘッダーを付けず、pCloud は 0 バイトも
-    /// `Content-Length: 0` で通った（実測）ので、サーバー実装差に依存しないよう常に明示する
-    /// （#1077 / #1080）。`None` は `GET`。
+    /// If `put_body` is `Some` it is a `PUT` (for `uploadfile`; the body is raw bytes) and
+    /// **`Content-Length` is set explicitly** — reqwest does not attach a length header to a
+    /// zero-length body, and pCloud accepted 0 bytes with `Content-Length: 0` (measurement), so it
+    /// is always set explicitly so as not to depend on differences between server implementations
+    /// (#1077 / #1080). `None` is a `GET`.
     ///
-    /// HTTP 自体の失敗（接続断・非 200）だけをここで `AppError` にする。401 は
-    /// [`AppError::Unauthorized`]。
+    /// Only failures of HTTP itself (a dropped connection, non-200) become an `AppError` here. 401 is
+    /// [`AppError::Unauthorized`].
     async fn send(
         &self,
         http: &CloudHttp<'_>,
@@ -238,7 +251,7 @@ impl PCloudProvider {
         let url = build_url(base, method, params);
         let request = match put_body {
             None => http.client.get(url),
-            // 0 バイトは PUT で送らない（[`empty_upload_form`] 参照）。
+            // A 0-byte body is not sent with PUT (see [`empty_upload_form`]).
             Some([]) => {
                 let filename = params
                     .iter()
@@ -266,16 +279,19 @@ impl PCloudProvider {
         read_json(resp, method).await
     }
 
-    /// **すべての API 呼び出しの唯一の口**。リージョンの解決とエラーの写像をここで行う。
+    /// **The single entry point of every API call.** Region resolution and the mapping of errors
+    /// are done here.
     ///
-    /// - そのトークンのホストが解決済みなら**そこだけ**へ投げる。2094 / 1000 は
-    ///   [`AppError::Unauthorized`]（再試行しない）。
-    /// - 未解決なら候補を順に**実際の要求そのもの**で試し、認証失敗（2094 / 1000）なら次の
-    ///   候補へ進む。それ以外を返したらその結果を返し、**成功したときだけ**その候補をキャッシュする。
-    ///   全候補が認証失敗なら [`AppError::Unauthorized`]。リージョン違いは認証の段階で弾かれて
-    ///   副作用が無いので、作成系の要求でもこの再試行は安全（実測 2026-10-20）。
+    /// - If the host of that token is already resolved, the request goes to **that host only**.
+    ///   2094 / 1000 is [`AppError::Unauthorized`] (no retry).
+    /// - If it is unresolved, the candidates are tried in turn with **the actual request itself**,
+    ///   and on an authentication failure (2094 / 1000) the next candidate is tried. When anything
+    ///   else comes back, that result is returned, and the candidate is cached **only on success**.
+    ///   If every candidate fails authentication the result is [`AppError::Unauthorized`]. A wrong
+    ///   region is rejected at the authentication stage and has no side effect, so this retry is
+    ///   safe even for creation requests (measurement 2026-10-20).
     ///
-    /// `subject` は不在エラー（2009 / 2005）に載せる `pcloud://…` の綴り。
+    /// `subject` is the `pcloud://…` spelling to put in the not-found errors (2009 / 2005).
     async fn api_call(
         &self,
         http: &CloudHttp<'_>,
@@ -286,9 +302,9 @@ impl PCloudProvider {
         self.api_request(http, method, params, subject, None).await
     }
 
-    /// [`api_call`](Self::api_call) の本体。`put_body` が `Some` なら `PUT`（小さなアップロード
-    /// 用。`create_file`）。**書き込みも同じ規則を通る**——リージョン解決が散らばると、読み取りと
-    /// 書き込みで別のホストを引く事故になる。
+    /// The body of [`api_call`](Self::api_call). If `put_body` is `Some` it is a `PUT` (for small
+    /// uploads; `create_file`). **Writes go through the same rule** — if region resolution were
+    /// scattered, reads and writes would end up picking different hosts.
     async fn api_request(
         &self,
         http: &CloudHttp<'_>,
@@ -297,9 +313,9 @@ impl PCloudProvider {
         subject: &str,
         put_body: Option<&[u8]>,
     ) -> Result<serde_json::Value, AppError> {
-        // `CloudHttp.base_url` が空でなければ**そのホストに固定**する（リージョン解決を通さない）。
-        // 製品の `base_url()` は空なので通常は効かず、テスト（共通ハーネスが mockito の URL を
-        // 渡す）の継ぎ目として使う。
+        // If `CloudHttp.base_url` is not empty, **pin to that host** (region resolution is not
+        // used). The product's `base_url()` is empty, so this normally has no effect; it is used as
+        // a seam for tests (the common harness passes the URL of mockito).
         if let Some(base) = self.pinned_base(http) {
             let value = self.send(http, base, method, params, put_body).await?;
             return check_result(method, value, subject);
@@ -311,12 +327,13 @@ impl PCloudProvider {
         for base in &self.hosts {
             let value = self.send(http, base, method, params, put_body).await?;
             if result_code(&value).is_some_and(is_auth_error) {
-                continue; // リージョン違い（または本当に不正なトークン）→ 次の候補
+                continue; // Wrong region (or a really invalid token) → the next candidate
             }
-            // **キャッシュするのは成功したときだけ。** 「リージョン違いは必ず認証の段階で 2094」は
-            // 実測 1 アカウント分の事実で、引数の検査（2001 など）が認証より先に返るメソッドが
-            // あれば、失敗応答で別リージョンへ固定してしまい、以後は再ログインまで 2094 が続く。
-            // 失敗はキャッシュせずに返し、次の呼び出しでまた候補を順に試す。
+            // **Cache only on success.** "A wrong region is always 2094 at the authentication
+            // stage" is a fact measured on a single account; if some method returned its argument
+            // check (2001 and the like) before authentication, a failure response would pin to the
+            // wrong region and 2094 would continue until the next sign-in. A failure is returned
+            // without being cached, and the next call tries the candidates in turn again.
             if result_code(&value) == Some(0) {
                 self.remember_base(http.token, base);
             }
@@ -325,7 +342,7 @@ impl PCloudProvider {
         Err(AppError::Unauthorized)
     }
 
-    /// [`api_call`](Self::api_call) の結果を型へ読む。
+    /// Reads the result of [`api_call`](Self::api_call) into a type.
     async fn call_as<T: DeserializeOwned>(
         &self,
         http: &CloudHttp<'_>,
@@ -338,7 +355,7 @@ impl PCloudProvider {
             .map_err(|e| AppError::PCloudError(format!("{method}: JSON parse error: {e}")))
     }
 
-    /// 1 件のメタデータ（フォルダーは `nofiles=1` の `listfolder`、ファイルは `stat`）。
+    /// The metadata of one entry (`listfolder` with `nofiles=1` for a folder, `stat` for a file).
     async fn entry_meta(&self, http: &CloudHttp<'_>, id: &str) -> Result<PCloudEntry, AppError> {
         let subject = item_path(id).to_string_lossy().into_owned();
         let Some((kind, number)) = parse_id(id) else {
@@ -372,8 +389,8 @@ impl PCloudProvider {
         Ok(resp.metadata)
     }
 
-    /// `resolve_virtual_path` の本体: `id` からルートまで `parentfolderid` をたどって
-    /// `(id, 表示名)` のチェーンを組む。
+    /// The body of `resolve_virtual_path`: follows `parentfolderid` from `id` up to the root and
+    /// builds a chain of `(id, display name)`.
     async fn ancestor_chain(
         &self,
         http: &CloudHttp<'_>,
@@ -397,7 +414,8 @@ impl PCloudProvider {
             parent = entry.parentfolderid;
         }
         if parent.is_none() {
-            // ルートまで揃わないチェーンは組まない（途中から始まる絶対パスは自己整合してしまう）。
+            // A chain that does not reach the root is not built (an absolute path that starts midway
+            // would be self-consistent).
             return Err(AppError::PCloudError(
                 "ancestor chain does not reach the root".to_string(),
             ));
@@ -419,16 +437,16 @@ impl CloudProvider for PCloudProvider {
         }
     }
 
-    /// **空を返す**（＝固定なし）。リージョンは [`PCloudProvider::api_call`] がトークンごとに
-    /// 決めるので、`CloudHttp.base_url` は製品では使わない。空でない値が渡ったときだけ
-    /// そのホストに固定する（テストの継ぎ目）。
+    /// **Returns empty** (i.e. no pin). The region is decided per token by
+    /// [`PCloudProvider::api_call`], so `CloudHttp.base_url` is not used in the product. Only when a
+    /// non-empty value is passed does it pin to that host (a seam for tests).
     fn base_url(&self) -> String {
         String::new()
     }
 
-    // ─── 読み取り操作 ─────────────────────────────────────────────────────
+    // ─── Read operations ──────────────────────────────────────────────────
 
-    /// `listfolder` 1 回で全件が返る（**ページング無し**）ので、カーソルは常に `None`。
+    /// One `listfolder` returns every entry (**no paging**), so the cursor is always `None`.
     async fn list_page<'a>(
         &'a self,
         http: &'a CloudHttp<'a>,
@@ -468,19 +486,22 @@ impl CloudProvider for PCloudProvider {
         let entry = self.entry_meta(http, &id).await?;
         let mut item = entry.to_file_item();
         if id == ROOT_ID {
-            // pCloud はルートの名前を `"/"` で返す。ツリー・アドレス欄の綴りへ揃える。
+            // pCloud returns the name of the root as `"/"`. Align it to the spelling of the tree and
+            // the address bar.
             item.name = ROOT_DISPLAY_NAME.to_string();
         }
         Ok(item)
     }
 
-    // ─── 書き込み操作 ─────────────────────────────────────────────────────
+    // ─── Write operations ─────────────────────────────────────────────────
     //
-    // 衝突は **サーバーに任せず、必ず `noover=1` を付けて 2004 で止める**。実測（2026-10-20）で
-    // `renamefile` / `copyfile` は付けないと**同名の既存を黙って上書きする**（`renamefile` は
-    // 応答に `deletedfileid` を返すだけ）。`noover=1` は文書に無いが実測で効く。
+    // Conflicts are **not left to the server; `noover=1` is always attached to stop at 2004**. In
+    // measurement (2026-10-20) `renamefile` / `copyfile` **silently overwrite an existing item of
+    // the same name** unless it is attached (`renamefile` only returns `deletedfileid` in the
+    // response). `noover=1` is not in the documentation but takes effect in measurement.
 
-    /// `createfolder` → 新フォルダーの `pcloud://d<folderid>`。同名があれば 2004（`AlreadyExists`）。
+    /// `createfolder` → the `pcloud://d<folderid>` of the new folder. 2004 (`AlreadyExists`) if a
+    /// folder of the same name exists.
     async fn create_dir<'a>(
         &'a self,
         http: &'a CloudHttp<'a>,
@@ -505,16 +526,17 @@ impl CloudProvider for PCloudProvider {
             )
             .await
             .map_err(|e| conflict_named(e, name))?;
-        // 新しく割り当てられた実 id を返す（クロス FS コピーの親に使う）。
+        // Return the newly assigned actual id (used as the parent of a cross-FS copy).
         Ok(item_path(&resp.metadata.item_id()))
     }
 
-    /// 空ファイルを作る。**既存の実体を変えない**（`supports_exclusive_create`）。
+    /// Creates an empty file. **Does not change an existing item** (`supports_exclusive_create`).
     ///
-    /// `uploadfile` は同名があると**同じ fileid のまま上書きする**ので、そのまま使うと既存を
-    /// 空にしてしまう。`renameifexists=1` を付けると上書きせず `a (2).txt` のような別名で作る
-    /// （既存は変わらない）。返った名前が要求名と違えば既存があったということなので、作られた
-    /// 別名ファイルを `deletefile` で消して `AlreadyExists` を返す。
+    /// `uploadfile` **overwrites keeping the same fileid** when a file of the same name exists, so
+    /// using it as is would empty the existing file. With `renameifexists=1` it does not overwrite
+    /// but creates a file under another name such as `a (2).txt` (the existing file is unchanged).
+    /// If the returned name differs from the requested name an existing file was there, so the
+    /// alias file that was created is deleted with `deletefile` and `AlreadyExists` is returned.
     async fn create_file<'a>(
         &'a self,
         http: &'a CloudHttp<'a>,
@@ -547,7 +569,8 @@ impl CloudProvider for PCloudProvider {
         })?;
         let id = entry.item_id();
         if entry.name != base_name {
-            // 同名の既存があった。作ってしまった別名ファイルを片付けて、既存を変えずに断る。
+            // An existing file of the same name was there. Clean up the alias file that was created
+            // anyway and refuse without changing the existing one.
             if let Some((IdKind::File, number)) = parse_id(&id)
                 && let Err(e) = self
                     .api_call(
@@ -565,12 +588,13 @@ impl CloudProvider for PCloudProvider {
         Ok(item_path(&id))
     }
 
-    /// 改名。`noover=1` を付けるので同名があれば 2004（`AlreadyExists`）。
+    /// Rename. `noover=1` is attached, so 2004 (`AlreadyExists`) if the name exists.
     ///
-    /// `_modified`: `renamefile` / `renamefolder` が更新日時を動かすかは**実測していない**。
-    /// 名前の付け替えだけで日時は動かない前提で、ここでは使わない（動かす場合は
-    /// `update_modified_time` で打ち直す必要があり、その自己コピーは created を「今」にする副作用が
-    /// あるため、実測なしには足さない）。
+    /// `_modified`: whether `renamefile` / `renamefolder` moves the modification time has **not been
+    /// measured**. On the assumption that merely changing the name does not move the time, it is
+    /// not used here (if it did move, the time would have to be set again with
+    /// `update_modified_time`, whose self-copy has the side effect of making created "now", so it
+    /// is not added without a measurement).
     async fn rename<'a>(
         &'a self,
         http: &'a CloudHttp<'a>,
@@ -597,8 +621,8 @@ impl CloudProvider for PCloudProvider {
         .map_err(|e| conflict_named(e, new_name))
     }
 
-    /// ファイルは `deletefile`、フォルダーは `deletefolderrecursive`。どちらもごみ箱行き
-    /// （成功は result 0、再削除は 2009）。
+    /// `deletefile` for a file, `deletefolderrecursive` for a folder. Both are sent to the trash
+    /// (success is result 0, deleting again is 2009).
     async fn delete_one<'a>(
         &'a self,
         http: &'a CloudHttp<'a>,
@@ -615,7 +639,8 @@ impl CloudProvider for PCloudProvider {
             .map(|_| ())
     }
 
-    /// `deletefolder` は空でないと 2006 で止まる（`PCloudError`）。ファイル id は弾く。
+    /// `deletefolder` stops at 2006 if the folder is not empty (`PCloudError`). A file id is
+    /// rejected.
     async fn remove_empty_dir<'a>(
         &'a self,
         http: &'a CloudHttp<'a>,
@@ -628,9 +653,10 @@ impl CloudProvider for PCloudProvider {
         Ok(EmptyDirRemoval::Removed)
     }
 
-    /// ファイルだけ（`copies_folders()` が偽なのでフォルダーは共通層が器の作成＋配下 1 件ずつの
-    /// コピーへ置き換える）。`noover=1` で既存があれば 2004。`modified` があれば `mtime` で
-    /// コピー先の更新日時にする（付けないと modified はコピー時刻になる。実測）。
+    /// Files only (`copies_folders()` is false, so for a folder the common layer substitutes the
+    /// creation of a container plus a copy of each child one by one). 2004 if an item exists, with
+    /// `noover=1`. If `modified` is given it becomes the modification time of the copy through
+    /// `mtime` (without it modified becomes the time of the copy; measurement).
     async fn copy_one<'a>(
         &'a self,
         http: &'a CloudHttp<'a>,
@@ -658,17 +684,18 @@ impl CloudProvider for PCloudProvider {
             .await
             .map(|_| ())
             .map_err(|e| match new_name {
-                // 名前を変えない転送の衝突は、出所の名前をここでは知らないので `subject` のまま返す
-                // （空の名前で `AlreadyExists("")` にしない）。
+                // For a conflict of a transfer that does not change the name, the source's name is
+                // not known here, so it is returned as the `subject` (do not make it
+                // `AlreadyExists("")` with an empty name).
                 Some(name) => conflict_named(e, name),
                 None => e,
             })
     }
 
-    /// 移動（`new_name` があれば同時に改名）。ファイルは `renamefile`、フォルダーは
-    /// `renamefolder` に `tofolderid`。`noover=1` で既存があれば 2004。
+    /// Move (renaming at the same time if `new_name` is given). `renamefile` for a file,
+    /// `renamefolder` with `tofolderid` for a folder. 2004 if an item exists, with `noover=1`.
     ///
-    /// `_modified`: [`rename`](Self::rename) と同じ理由で使わない。
+    /// `_modified`: not used, for the same reason as [`rename`](Self::rename).
     async fn move_one<'a>(
         &'a self,
         http: &'a CloudHttp<'a>,
@@ -693,15 +720,16 @@ impl CloudProvider for PCloudProvider {
             .await
             .map(|_| ())
             .map_err(|e| match new_name {
-                // 名前を変えない転送の衝突は、出所の名前をここでは知らないので `subject` のまま返す
-                // （空の名前で `AlreadyExists("")` にしない）。
+                // For a conflict of a transfer that does not change the name, the source's name is
+                // not known here, so it is returned as the `subject` (do not make it
+                // `AlreadyExists("")` with an empty name).
                 Some(name) => conflict_named(e, name),
                 None => e,
             })
     }
 
-    /// 衝突検出。子を列挙して**大文字小文字を区別して**名前一致を引く（pCloud は
-    /// `a.txt` と `A.TXT` を同じフォルダーに共存させる。実測 2026-10-20）。
+    /// Conflict detection. Lists the children and looks for a name match **case-sensitively**
+    /// (pCloud lets `a.txt` and `A.TXT` coexist in the same folder; measurement 2026-10-20).
     async fn find_existing<'a>(
         &'a self,
         http: &'a CloudHttp<'a>,
@@ -718,8 +746,9 @@ impl CloudProvider for PCloudProvider {
 
     // ─── I/O ──────────────────────────────────────────────────────────────
 
-    /// `getfilelink` で署名済み URL を得てから本体を GET する。同期 API なので、リージョン未解決
-    /// でもここで解決する（[`PCloudProvider::api_call`] を `block_on_async` で回す）。
+    /// Gets a signed URL with `getfilelink` and then fetches the content with GET. This is a
+    /// synchronous API, so even if the region is unresolved it is resolved here (running
+    /// [`PCloudProvider::api_call`] with `block_on_async`).
     fn open_read(
         &self,
         http: &CloudHttp<'_>,
@@ -738,10 +767,11 @@ impl CloudProvider for PCloudProvider {
         super::reader::open_read(http.client, &link)
     }
 
-    /// 既存ファイルの中身を**同じ fileid のまま**上書きする。`stat` で親フォルダーと名前を得て、
-    /// `PUT uploadfile?folderid=<親>&filename=<名前>&nopartial=1` で送る（同名は同じ fileid で
-    /// 上書きされる。実測）。`stat` がリージョンを解決してキャッシュするので、書き込み本体
-    /// （別スレッド・別ランタイム）はそのホストへ直接送る。
+    /// Overwrites the content of an existing file **keeping the same fileid**. Gets the parent folder
+    /// and name with `stat` and sends with `PUT uploadfile?folderid=<parent>&filename=<name>&nopartial=1`
+    /// (a file of the same name is overwritten with the same fileid; measurement). `stat` resolves
+    /// and caches the region, so the write itself (another thread, another runtime) sends directly
+    /// to that host.
     fn open_write(
         &self,
         http: &CloudHttp<'_>,
@@ -785,33 +815,35 @@ impl CloudProvider for PCloudProvider {
         )
     }
 
-    // ─── ポリシー hook（フラット id 系）───────────────────────────────────
+    // ─── Policy hooks (flat-id kinds) ─────────────────────────────────────
 
-    /// ID 系: `{親}/{名前}` を綴っても有効な id にならないので、書き込み前に `create_file` で実 id を
-    /// 得る（`open_write` は既存 fileid への上書き）。
+    /// ID kinds: spelling `{parent}/{name}` does not make a valid id, so the actual id is obtained
+    /// with `create_file` before writing (`open_write` overwrites an existing fileid).
     fn requires_create_before_write(&self) -> bool {
         true
     }
 
-    /// `create_file` は `renameifexists=1` で別名に逃がし、別名になったら片付けて断るので、
-    /// 既存の実体を変えない（#2627）。
+    /// `create_file` sidesteps to another name with `renameifexists=1` and, if it landed under
+    /// another name, cleans up and refuses, so it does not change the existing item (#2627).
     fn supports_exclusive_create(&self) -> bool {
         true
     }
 
-    /// `copyfolder` は `toname` を無視し、同名フォルダーがあると**中身を混ぜる**（実測）ので使わない。
-    /// 共通層が器の作成（`create_dir`）＋配下 1 件ずつのコピー（`copy_one`）へ置き換える。
+    /// `copyfolder` is not used because it ignores `toname` and **merges the contents** when a
+    /// folder of the same name exists (measurement). The common layer substitutes the creation of a
+    /// container (`create_dir`) plus a copy of each child one by one (`copy_one`).
     fn copies_folders(&self) -> bool {
         false
     }
 
-    /// `deletefile` / `deletefolderrecursive` はごみ箱行き。
+    /// `deletefile` / `deletefolderrecursive` send to the trash.
     fn deletes_permanently(&self) -> bool {
         false
     }
 
-    /// ごみ箱の一覧・復元 API（`trash_list` 等）は OAuth トークンでは 1000 で使えない。
-    /// 戻せないので Undo 用の `trash_one` / `untrash_one` は宣言しない。
+    /// The trash listing and restore APIs (`trash_list` and the like) cannot be used with an OAuth
+    /// token (1000). Nothing can be put back, so `trash_one` / `untrash_one` for Undo are not
+    /// declared.
     fn trashes_restorably(&self) -> bool {
         false
     }
@@ -820,16 +852,18 @@ impl CloudProvider for PCloudProvider {
         Err(AppError::Unsupported)
     }
 
-    /// 更新日時だけ変えられる（`update_modified_time` の自己コピー）。作成日時は動かせない
-    /// （自己コピーは created を「今」にする）。
+    /// Only the modification time can be changed (the self-copy of `update_modified_time`). The
+    /// creation time cannot be moved (a self-copy makes created "now").
     fn timestamp_change_support(&self) -> TimestampSupport {
         TimestampSupport::ModifiedOnly
     }
 
-    /// 自己コピーで modified を変える。`fileid` は変わらないが、created は「今」になる（実測）。
+    /// Changes modified with a self-copy. The `fileid` does not change, but created becomes "now"
+    /// (measurement).
     ///
-    /// 親と名前は `stat` から得る。**`noover` は付けない**——付けると自分自身と衝突して 2004 に
-    /// なる。フォルダーには使えない（`copyfile` はファイル専用）。
+    /// The parent and name are obtained from `stat`. **`noover` is not attached** — attaching it
+    /// would conflict with the item itself and give 2004. It cannot be used for folders
+    /// (`copyfile` is for files only).
     async fn update_modified_time<'a>(
         &'a self,
         http: &'a CloudHttp<'a>,
@@ -849,9 +883,11 @@ impl CloudProvider for PCloudProvider {
             AppError::PCloudError("stat: response has no parentfolderid".to_string())
         })?;
         let parent = parent.to_string();
-        // 自己コピーは `ctime` を渡さないと作成日時を「今」にする。更新日時だけの変更で作成日時まで
-        // 失うと Undo でも戻らない（Undo は変えた種別の旧値しか記録しない）ので、`stat` で得た
-        // 作成日時を `ctime` で渡し直す（`ctime` は `mtime` と併用。2026-10-21 実測で created 不変）。
+        // A self-copy makes the creation time "now" unless `ctime` is passed. If a change of only
+        // the modification time also lost the creation time, Undo would not restore it (Undo records
+        // only the old value of the kind that was changed), so the creation time obtained with
+        // `stat` is passed again as `ctime` (`ctime` is used together with `mtime`; created
+        // unchanged in the 2026-10-21 measurement).
         let ctime = meta.created.map(|c| c.max(0).to_string());
         let mut params: Vec<(&str, &str)> = vec![
             ("fileid", &number),
@@ -867,40 +903,46 @@ impl CloudProvider for PCloudProvider {
             .map(|_| ())
     }
 
-    /// pCloud は名前の**大文字小文字を区別する**（`a.txt` と `A.TXT`、`dirA` と `DIRA` が
-    /// 同じフォルダーに共存する。実測 2026-10-20）。
+    /// pCloud **distinguishes case** in names (`a.txt` and `A.TXT`, `dirA` and `DIRA` coexist in
+    /// the same folder; measurement 2026-10-20).
     fn name_equivalence(&self) -> NameEquivalence {
         NameEquivalence::Exact
     }
 
-    /// 同一判定は id で行う。`pcloud://{id}` と裸 id（ナビゲーション経由）が混在する。
+    /// Sameness is decided by id. `pcloud://{id}` and bare ids (via navigation) are mixed.
     fn is_same_item(&self, a: &Path, b: &Path) -> bool {
         extract_id(a) == extract_id(b)
     }
 
     fn item_name(&self, path: &Path, names: Option<&[String]>, index: usize) -> String {
-        // フラット id のため実名は引き回した `names[index]` を使う（無ければ id）。
+        // The ids are flat, so the real name uses the `names[index]` that was passed around (the id
+        // if there is none).
         display_name_at(names, index, &extract_id(path))
     }
 
     fn duplicate_parent<'a>(&self, _src: &'a Path, dest_dir: &'a Path) -> &'a Path {
-        // フラット id パスでは `src.parent()` が複製先を導けないので、呼び出し元が渡す
-        // 複製先フォルダー（`dest_dir`）をそのまま親 id として使う。
+        // With flat-id paths `src.parent()` cannot lead to the duplicate destination, so the
+        // destination folder the caller passes (`dest_dir`) is used as is as the parent id.
         dest_dir
     }
 
-    /// 単一セグメントの pCloud パス（アドレスバー直接入力・タグの付与キー）に**ルートまでの
-    /// 祖先チェーン**を補完する。`parentfolderid` をルートまで 1 段ずつたどる。
+    /// Completes a single-segment pCloud path (typed directly into the address bar, or a tag
+    /// assignment key) with the **ancestor chain up to the root**. Follows `parentfolderid` one
+    /// level at a time up to the root.
     ///
-    /// ルートまで揃わなかった（取得失敗・循環など）ときは**組まずに入力のまま返す**
-    /// （途中から始まる絶対パスは自己整合してしまい、受け取り側で気付けない）。
-    /// 書き込み先の既存同名を解決する（衝突検出・一意名の採番・既存フォルダーへの降下）。
+    /// If the chain does not reach the root (a fetch failure, a cycle, and so on) it **is not built
+    /// and the input is returned as is** (an absolute path that starts midway would be
+    /// self-consistent, and the receiving side could not notice).
+    /// Resolves an existing item of the same name at the write destination (conflict detection,
+    /// numbering of unique names, descending into an existing folder).
     ///
-    /// **override 必須。** 既定の `Ok(None)` と `requires_create_before_write() == true` の組は
-    /// 共通層に「既存なし」と決め打ちさせる（`unique_name::name_exists`）——新規作成の採番が
-    /// 効かず 2004 で落ち、別 FS からのコピーで衝突ダイアログが出ず、既存フォルダーへの階層
-    /// コピーが `createfolder` の 2004 で止まる。判定手段を 1 つに保つため探索は
-    /// [`find_existing`](CloudProvider::find_existing) に任せ、ここはその同期ラッパー（Box と同型）。
+    /// **Override required.** The default `Ok(None)` combined with
+    /// `requires_create_before_write() == true` makes the common layer assume "nothing exists"
+    /// (`unique_name::name_exists`) — numbering for new creation does not take effect and fails
+    /// with 2004, a copy from another FS shows no conflict dialog, and a hierarchical copy into an
+    /// existing folder stops at the 2004 of `createfolder`. To keep a single means of decision, the
+    /// search is left to [`find_existing`](CloudProvider::find_existing), and this is its
+    /// synchronous wrapper (the same shape as Box).
     fn resolve_existing(
         &self,
         fs: &RestCloudFileSystem<Self>,

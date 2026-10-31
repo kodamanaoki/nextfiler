@@ -1,17 +1,19 @@
-//! pCloud provider / FS のテスト（mockito）。
+//! Tests of the pCloud provider / FS (mockito).
 //!
-//! FS レベルの API（`collect_directory` / `open_read` / `resolve_virtual_path`）は内部で
-//! `block_on_async` を使うので、`#[tokio::test]` の中からは呼ばない（`rest_cloud_test_support`
-//! 冒頭の注記）。FS レベルは同期の `#[test]` + `Server::new()`、provider レベルの非同期操作は
-//! `#[tokio::test]` + `Server::new_async()` で書く。
+//! The FS-level APIs (`collect_directory` / `open_read` / `resolve_virtual_path`) use
+//! `block_on_async` internally, so they are not called from inside a `#[tokio::test]` (see the note
+//! at the top of `rest_cloud_test_support`). FS-level tests are written as a synchronous `#[test]` +
+//! `Server::new()`, and provider-level async operations as `#[tokio::test]` + `Server::new_async()`.
 //!
-//! **共通の契約ハーネス（`rest_cloud_test_support::assert_contract` / `assert_api_contract`）には
-//! 乗らない**（M2 時点）。ハーネスは (1) 一覧の folder/file id が接頭辞なしの `11` / `22`、
-//! (2) 2 ページに分かれる一覧、(3) `create_file` / `copy_one` の成功、を固定で前提にしているが、
-//! pCloud は id が `d11` / `f22` と接頭辞込みで、一覧はページング無し、書き込み系は M3 までは
-//! 未実装のため。ここではハーネスが見ている項目を pCloud の綴りで個別に固定している。
-//! 宣言と実装が対であることを見る [`assert_timestamp_declaration_matches_implementation`] だけは
-//! provider の形に依らないので、そのまま通す。
+//! **They do not fit the common contract harness (`rest_cloud_test_support::assert_contract` /
+//! `assert_api_contract`)** (as of M2). The harness fixes as premises (1) the folder/file ids of a
+//! listing being `11` / `22` without a prefix, (2) a listing split into 2 pages, and (3) the
+//! success of `create_file` / `copy_one`, but pCloud's ids carry the prefix as `d11` / `f22`, its
+//! listing has no paging, and the write operations were not implemented until M3. Here the items
+//! the harness looks at are pinned individually in pCloud's spelling.
+//! Only [`assert_timestamp_declaration_matches_implementation`], which checks that the declaration
+//! and the implementation are a pair, does not depend on the shape of the provider, so it is run
+//! as is.
 
 use super::*;
 use crate::domain::auth::ServiceType;
@@ -33,21 +35,21 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
-// ─── 共通ヘルパー ─────────────────────────────────────────────────────────────
+// ─── Common helpers ───────────────────────────────────────────────────────────
 
 fn client() -> reqwest::Client {
     crate::infrastructure::http_client::new_client()
 }
 
-/// 候補ホスト（ベース URL）を差し替えた provider。
+/// A provider with the candidate hosts (base URLs) replaced.
 fn provider_with_hosts(hosts: &[String]) -> PCloudProvider {
     let mut provider = PCloudProvider::create();
     provider.hosts = hosts.to_vec();
     provider
 }
 
-/// provider レベルテスト用の `CloudHttp`。`base_url` は pCloud では使われない（リージョンは
-/// provider が決める）ので空でよい。
+/// The `CloudHttp` for provider-level tests. `base_url` is not used by pCloud (the provider decides
+/// the region), so it may be empty.
 macro_rules! http {
     ($client:expr) => {
         CloudHttp {
@@ -65,7 +67,8 @@ macro_rules! http {
     };
 }
 
-/// FS レベルテスト用。候補ホストを mockito サーバーの URL へ差し替えた [`PCloudFileSystem`]。
+/// For FS-level tests. A [`PCloudFileSystem`] with the candidate hosts replaced by the URL of the
+/// mockito server.
 fn create_test_fs(hosts: &[String]) -> PCloudFileSystem {
     let auth_service = auth_service_with_token("dummy_token", ServiceType::PCloud);
     let mut fs = PCloudFileSystem::new(auth_service);
@@ -76,14 +79,15 @@ fn create_test_fs(hosts: &[String]) -> PCloudFileSystem {
 
 const INVALID_TOKEN: &str = r#"{"result":2094,"error":"Invalid 'access_token' provided."}"#;
 
-/// `listfolder?folderid={id}&timeformat=timestamp`（nofiles なし）にだけ一致する正規表現。
+/// A regular expression that matches only `listfolder?folderid={id}&timeformat=timestamp` (without
+/// nofiles).
 fn listfolder_pattern(folder_id: u64) -> Matcher {
     Matcher::Regex(format!(
         r"^/listfolder\?folderid={folder_id}&timeformat=timestamp$"
     ))
 }
 
-/// `listfolder?folderid={id}&nofiles=1&timeformat=timestamp` にだけ一致する正規表現。
+/// A regular expression that matches only `listfolder?folderid={id}&nofiles=1&timeformat=timestamp`.
 fn listfolder_nofiles_pattern(folder_id: u64) -> Matcher {
     Matcher::Regex(format!(
         r"^/listfolder\?folderid={folder_id}&nofiles=1&timeformat=timestamp$"
@@ -107,11 +111,12 @@ fn epoch(secs: u64) -> Option<SystemTime> {
     Some(SystemTime::UNIX_EPOCH + Duration::from_secs(secs))
 }
 
-// ─── エラーの写像（HTTP 200 + 本文の result）──────────────────────────────────
+// ─── Mapping of errors (HTTP 200 + the result in the body) ────────────────────
 
-/// **HTTP ステータスだけで判定する退行を捕まえる。** pCloud は失敗でも 200 を返し、本文の
-/// `result` が 0 でないことでしか失敗を伝えない。ステータスだけを見る実装は、この応答を
-/// 成功として読み、`metadata` が無いことで別のエラー（解析失敗）に化ける。
+/// **Catches a regression that decides by the HTTP status alone.** pCloud returns 200 even on
+/// failure and reports a failure only through a non-zero `result` in the body. An implementation
+/// that looks only at the status reads this response as a success and turns into a different error
+/// (a parse failure) because `metadata` is missing.
 #[tokio::test]
 async fn result_nonzero_on_http_200_is_error() {
     let mut server = Server::new_async().await;
@@ -128,16 +133,16 @@ async fn result_nonzero_on_http_200_is_error() {
     let err = provider
         .get_metadata(&http!(client), Path::new("pcloud://f7"))
         .await
-        .expect_err("result 2009 は HTTP 200 でも失敗");
+        .expect_err("result 2009 is a failure even with HTTP 200");
 
     assert!(
         matches!(&err, AppError::PathNotFound(p) if p == "pcloud://f7"),
-        "2009 は PathNotFound(pcloud://…) になるはずが {err:?}"
+        "2009 should become PathNotFound(pcloud://…) but got {err:?}"
     );
     m.assert_async().await;
 }
 
-/// 存在しない folderid の `listfolder`（2005）は `PathNotFound`。
+/// `listfolder` of a nonexistent folderid (2005) is `PathNotFound`.
 #[tokio::test]
 async fn result_2005_on_listfolder_is_path_not_found() {
     let mut server = Server::new_async().await;
@@ -153,15 +158,16 @@ async fn result_2005_on_listfolder_is_path_not_found() {
     let err = provider
         .list_page(&http!(client), Path::new("pcloud://d999"), None)
         .await
-        .expect_err("2005 は失敗");
+        .expect_err("2005 is a failure");
 
     assert!(
         matches!(&err, AppError::PathNotFound(p) if p == "pcloud://d999"),
-        "2005 は PathNotFound になるはずが {err:?}"
+        "2005 should become PathNotFound but got {err:?}"
     );
 }
 
-/// 認証・不在以外の `result` は `PCloudError` で、メソッド名・コード・文言を運ぶ。
+/// A `result` other than authentication and not-found is a `PCloudError` and carries the method
+/// name, the code and the message.
 #[tokio::test]
 async fn other_result_codes_become_pcloud_error() {
     let mut server = Server::new_async().await;
@@ -177,19 +183,25 @@ async fn other_result_codes_become_pcloud_error() {
     let err = provider
         .list_page(&http!(client), Path::new("pcloud://d0"), None)
         .await
-        .expect_err("2003 は失敗");
+        .expect_err("2003 is a failure");
 
     match err {
         AppError::PCloudError(m) => {
-            assert!(m.contains("listfolder"), "メソッド名を含むはず: {m}");
-            assert!(m.contains("2003"), "コードを含むはず: {m}");
-            assert!(m.contains("Access denied"), "文言を含むはず: {m}");
+            assert!(
+                m.contains("listfolder"),
+                "should contain the method name: {m}"
+            );
+            assert!(m.contains("2003"), "should contain the code: {m}");
+            assert!(
+                m.contains("Access denied"),
+                "should contain the message: {m}"
+            );
         }
-        other => panic!("PCloudError を期待: {other:?}"),
+        other => panic!("expected PCloudError: {other:?}"),
     }
 }
 
-/// HTTP 自体の失敗: 401 は `Unauthorized`、それ以外の非 200 は `PCloudError`。
+/// Failures of HTTP itself: 401 is `Unauthorized`, any other non-200 is `PCloudError`.
 #[tokio::test]
 async fn http_level_failures_are_mapped() {
     let mut server = Server::new_async().await;
@@ -224,10 +236,11 @@ async fn http_level_failures_are_mapped() {
     );
 }
 
-// ─── リージョン解決 ───────────────────────────────────────────────────────────
+// ─── Region resolution ────────────────────────────────────────────────────────
 
-/// 候補 1 が 2094（リージョン違い）なら候補 2 へ進み、**解決後は候補 2 にしか飛ばない**。
-/// 候補 1 のモックを `expect(1)` で見張る（初回の 1 回だけ）。
+/// If candidate 1 gives 2094 (wrong region) the next step is candidate 2, and **after resolution
+/// requests go only to candidate 2**. The mock of candidate 1 is watched with `expect(1)` (only the
+/// first call).
 #[tokio::test]
 async fn region_falls_back_to_second_host_on_2094() {
     let mut first = Server::new_async().await;
@@ -254,8 +267,8 @@ async fn region_falls_back_to_second_host_on_2094() {
         let (items, next) = provider
             .list_page(&http!(client), Path::new("pcloud://d0"), None)
             .await
-            .unwrap_or_else(|e| panic!("{round} 回目の list_page は成功するはず: {e:?}"));
-        assert_eq!(items.len(), 2, "{round} 回目");
+            .unwrap_or_else(|e| panic!("list_page of round {round} should succeed: {e:?}"));
+        assert_eq!(items.len(), 2, "round {round}");
         assert_eq!(next, None);
     }
 
@@ -263,12 +276,13 @@ async fn region_falls_back_to_second_host_on_2094() {
     second_mock.assert_async().await;
 }
 
-/// 解決済みキャッシュは**トークン単位**。別のトークンは未解決なので、候補 1 から試し直す。
+/// The resolved cache is **per token**. Another token is unresolved, so it tries again from
+/// candidate 1.
 #[tokio::test]
 async fn region_cache_is_per_token() {
     let mut first = Server::new_async().await;
     let mut second = Server::new_async().await;
-    // token_a: 候補 1 は 2094、候補 2 が通る。token_b: 候補 1 が通る。
+    // token_a: candidate 1 gives 2094 and candidate 2 succeeds. token_b: candidate 1 succeeds.
     let _a1 = first
         .mock("GET", listfolder_pattern(0))
         .match_header("authorization", "Bearer token_a")
@@ -297,15 +311,15 @@ async fn region_cache_is_per_token() {
     provider
         .list_page(&http!(client, "token_a"), Path::new("d0"), None)
         .await
-        .expect("token_a は候補 2 で通る");
+        .expect("token_a succeeds on candidate 2");
     provider
         .list_page(&http!(client, "token_b"), Path::new("d0"), None)
         .await
-        .expect("token_b は候補 1 で通る（token_a の解決結果を引きずらない）");
+        .expect("token_b succeeds on candidate 1 (does not carry over the resolution of token_a)");
     _b1.assert_async().await;
 }
 
-/// すべての候補が 2094 なら `Unauthorized`（トークンが本当に不正）。
+/// If every candidate gives 2094 the result is `Unauthorized` (the token is really invalid).
 #[tokio::test]
 async fn both_regions_2094_is_unauthorized() {
     let mut first = Server::new_async().await;
@@ -330,20 +344,21 @@ async fn both_regions_2094_is_unauthorized() {
     let err = provider
         .list_page(&http!(client), Path::new("pcloud://d0"), None)
         .await
-        .expect_err("全候補 2094");
+        .expect_err("every candidate gives 2094");
 
     assert!(matches!(err, AppError::Unauthorized), "{err:?}");
     first_mock.assert_async().await;
     second_mock.assert_async().await;
 }
 
-/// 解決済みのホストが 2094 を返したら `Unauthorized`。**他の候補へ再試行しない**（解決済みの
-/// ホストで認証が通らなくなった＝トークン失効であって、リージョン違いではない）。
+/// If the resolved host returns 2094 the result is `Unauthorized`. **It does not retry on the
+/// other candidates** (authentication no longer passing on the resolved host means the token has
+/// expired, not that the region is wrong).
 #[tokio::test]
 async fn cached_host_2094_is_unauthorized_without_reprobe() {
     let mut first = Server::new_async().await;
     let mut second = Server::new_async().await;
-    // 1 回目（folderid=0）は候補 1 が通り、リージョンが候補 1 に解決される。
+    // The first call (folderid=0) succeeds on candidate 1 and the region is resolved to candidate 1.
     let ok = first
         .mock("GET", listfolder_pattern(0))
         .with_status(200)
@@ -351,7 +366,7 @@ async fn cached_host_2094_is_unauthorized_without_reprobe() {
         .expect(1)
         .create_async()
         .await;
-    // 2 回目（folderid=1）は解決済みの候補 1 が 2094 を返す。
+    // On the second call (folderid=1) the resolved candidate 1 returns 2094.
     let revoked = first
         .mock("GET", listfolder_pattern(1))
         .with_status(200)
@@ -359,7 +374,7 @@ async fn cached_host_2094_is_unauthorized_without_reprobe() {
         .expect(1)
         .create_async()
         .await;
-    // 候補 2 は一度も叩かれてはならない。
+    // Candidate 2 must never be hit.
     let untouched = second
         .mock("GET", Matcher::Any)
         .with_status(200)
@@ -373,11 +388,11 @@ async fn cached_host_2094_is_unauthorized_without_reprobe() {
     provider
         .list_page(&http!(client), Path::new("pcloud://d0"), None)
         .await
-        .expect("1 回目は通る");
+        .expect("the first call succeeds");
     let err = provider
         .list_page(&http!(client), Path::new("pcloud://d1"), None)
         .await
-        .expect_err("解決済みホストの 2094");
+        .expect_err("2094 from the resolved host");
 
     assert!(matches!(err, AppError::Unauthorized), "{err:?}");
     ok.assert_async().await;
@@ -385,7 +400,8 @@ async fn cached_host_2094_is_unauthorized_without_reprobe() {
     untouched.assert_async().await;
 }
 
-/// 「Log in required」（1000）も認証失敗として扱う（解決済みホストでは `Unauthorized`）。
+/// "Log in required" (1000) is also treated as an authentication failure (`Unauthorized` on a
+/// resolved host).
 #[tokio::test]
 async fn cached_host_login_required_is_unauthorized() {
     let mut server = Server::new_async().await;
@@ -407,7 +423,7 @@ async fn cached_host_login_required_is_unauthorized() {
     provider
         .list_page(&http!(client), Path::new("pcloud://d0"), None)
         .await
-        .expect("1 回目は通る");
+        .expect("the first call succeeds");
     let err = provider
         .list_page(&http!(client), Path::new("pcloud://d1"), None)
         .await
@@ -415,10 +431,11 @@ async fn cached_host_login_required_is_unauthorized() {
     assert!(matches!(err, AppError::Unauthorized), "{err:?}");
 }
 
-// ─── 読み取り ─────────────────────────────────────────────────────────────────
+// ─── Reads ────────────────────────────────────────────────────────────────────
 
-/// `d` / `f` の id が `pcloud://d…` / `pcloud://f…` になり、サイズ・更新日時（Unix 秒）・
-/// フォルダー判別が載る。ページングは無いのでカーソルは常に `None`。
+/// The `d` / `f` ids become `pcloud://d…` / `pcloud://f…`, and the size, modification time (Unix
+/// seconds) and folder discrimination are carried. There is no paging, so the cursor is always
+/// `None`.
 #[tokio::test]
 async fn list_page_maps_folders_and_files() {
     let mut server = Server::new_async().await;
@@ -451,12 +468,13 @@ async fn list_page_maps_folders_and_files() {
     assert_eq!(items[1].created, epoch(1_699_174_923));
     assert_ne!(
         items[1].created, items[1].last_modified,
-        "作成日時と更新日時は別々に読む"
+        "the creation time and the modification time are read separately"
     );
-    assert_eq!(next, None, "ページング無し: カーソルは常に None");
+    assert_eq!(next, None, "no paging: the cursor is always None");
 }
 
-/// 親フォルダーは `pcloud://d…` でも裸の `d…`（ナビゲーション経由）でも同じ列挙になる。
+/// The parent folder gives the same listing whether it is `pcloud://d…` or a bare `d…` (via
+/// navigation).
 #[tokio::test]
 async fn list_page_accepts_bare_and_schemed_ids() {
     let mut server = Server::new_async().await;
@@ -479,7 +497,8 @@ async fn list_page_accepts_bare_and_schemed_ids() {
     m.assert_async().await;
 }
 
-/// ファイルの id を列挙しようとしても要求は飛ばず `PathNotFound`（種別は id の接頭辞で判る）。
+/// Trying to list a file's id sends no request and gives `PathNotFound` (the kind is known from the
+/// id prefix).
 #[tokio::test]
 async fn list_page_on_a_file_id_does_not_call_the_api() {
     let mut server = Server::new_async().await;
@@ -496,13 +515,13 @@ async fn list_page_on_a_file_id_does_not_call_the_api() {
     let err = provider
         .list_page(&http!(client), Path::new("pcloud://f22"), None)
         .await
-        .expect_err("ファイル id は列挙できない");
+        .expect_err("a file id cannot be listed");
     assert!(matches!(err, AppError::PathNotFound(_)), "{err:?}");
     untouched.assert_async().await;
 }
 
-/// `get_metadata`: ファイル（`f`）は `stat`、フォルダー（`d`）は `nofiles=1` の `listfolder`。
-/// ルートの名前（pCloud は `"/"`）はアプリ側の綴りへ揃う。
+/// `get_metadata`: `stat` for a file (`f`), `listfolder` with `nofiles=1` for a folder (`d`). The
+/// name of the root (`"/"` in pCloud) is aligned to the app's spelling.
 #[tokio::test]
 async fn get_metadata_uses_stat_for_files_and_listfolder_for_folders() {
     let mut server = Server::new_async().await;
@@ -559,7 +578,7 @@ async fn get_metadata_uses_stat_for_files_and_listfolder_for_folders() {
         .expect("root");
     assert_eq!(
         root_item.name, "pCloud",
-        "ルートの名前 `/` はアプリ側の綴りへ"
+        "the root name `/` is aligned to the app's spelling"
     );
 
     stat.assert_async().await;
@@ -567,10 +586,10 @@ async fn get_metadata_uses_stat_for_files_and_listfolder_for_folders() {
     root.assert_async().await;
 }
 
-// ─── 名前の同一性・衝突検出 ───────────────────────────────────────────────────
+// ─── Name equivalence and conflict detection ──────────────────────────────────
 
-/// pCloud は同一フォルダー内で `a.txt` と `A.TXT` を共存させる（実測 2026-10-20）ので、
-/// 名前の同一性は大文字小文字を区別する。
+/// pCloud lets `a.txt` and `A.TXT` coexist in the same folder (measurement 2026-10-20), so name
+/// equivalence distinguishes case.
 #[test]
 fn name_equivalence_is_exact() {
     let provider = PCloudProvider::create();
@@ -581,8 +600,9 @@ fn name_equivalence_is_exact() {
     assert_eq!(eq.name_key("a.txt"), eq.name_key("a.txt"));
 }
 
-/// `a.txt` を探して `A.TXT` だけが在るなら `None`。大小非区別の照合に退行すると、存在しない
-/// 衝突を見つけて「上書き確認」を出し、共存できるはずの名前を潰してしまう。
+/// Looking for `a.txt` when only `A.TXT` exists gives `None`. If this regressed to a
+/// case-insensitive match, it would find a conflict that does not exist, show the "overwrite
+/// confirmation", and crush a name that should be able to coexist.
 #[tokio::test]
 async fn find_existing_is_case_sensitive() {
     let mut server = Server::new_async().await;
@@ -610,7 +630,7 @@ async fn find_existing_is_case_sensitive() {
             .await
             .expect("find")
             .is_none(),
-        "`a.txt` と `A.TXT` は別名"
+        "`a.txt` and `A.TXT` are different names"
     );
     assert!(
         provider
@@ -618,23 +638,23 @@ async fn find_existing_is_case_sensitive() {
             .await
             .expect("find")
             .is_none(),
-        "`dira` と `DIRA` は別名"
+        "`dira` and `DIRA` are different names"
     );
     let hit = provider
         .find_existing(&http, dir, "A.TXT")
         .await
         .expect("find")
-        .expect("完全一致は見つかる");
+        .expect("an exact match is found");
     assert_eq!(hit.path, Path::new("pcloud://f100"));
 }
 
-/// 同一判定は id で行う（`pcloud://` 付きと裸 id が混在する）。
+/// Sameness is decided by id (ids with `pcloud://` and bare ids are mixed).
 #[test]
 fn is_same_item_compares_ids_not_spelling() {
     let provider = PCloudProvider::create();
     assert!(provider.is_same_item(Path::new("pcloud://f1"), Path::new("f1")));
     assert!(!provider.is_same_item(Path::new("pcloud://f1"), Path::new("pcloud://f2")));
-    // 同じ番号でも種別が違えば別の項目（フォルダー 1 とファイル 1）。
+    // Even with the same number, a different kind is a different item (folder 1 and file 1).
     assert!(!provider.is_same_item(Path::new("pcloud://d1"), Path::new("pcloud://f1")));
 }
 
@@ -654,15 +674,19 @@ fn item_name_prefers_carried_names_and_duplicate_parent_is_dest_dir() {
     );
 }
 
-// ─── id の組立・分解 ──────────────────────────────────────────────────────────
+// ─── Building and splitting ids ───────────────────────────────────────────────
 
 #[test]
 fn id_helpers_round_trip() {
     assert_eq!(extract_id(Path::new("pcloud://d12")), "d12");
-    assert_eq!(extract_id(Path::new("d12")), "d12", "裸 id は no-op");
+    assert_eq!(extract_id(Path::new("d12")), "d12", "a bare id is a no-op");
     assert_eq!(parse_id("d0"), Some((IdKind::Folder, 0)));
     assert_eq!(parse_id("f456"), Some((IdKind::File, 456)));
-    assert_eq!(parse_id("456"), None, "接頭辞が無い id は種別が判らない");
+    assert_eq!(
+        parse_id("456"),
+        None,
+        "an id without a prefix has an unknown kind"
+    );
     assert_eq!(parse_id("dabc"), None);
     assert_eq!(parse_id("d"), None);
     assert_eq!(parse_id(""), None);
@@ -670,10 +694,11 @@ fn id_helpers_round_trip() {
     assert_eq!(models::format_id(IdKind::File, 7), "f7");
 }
 
-// ─── ダウンロード（getfilelink）──────────────────────────────────────────────
+// ─── Download (getfilelink) ───────────────────────────────────────────────────
 
-/// `getfilelink` の hosts/path へ **認証ヘッダー無しで** GET して本体を返す。
-/// （`getfilelink` 自体は Bearer を付ける。署名済み URL に Bearer を付けて送らない。）
+/// Fetches the content with GET to the hosts/path of `getfilelink` **without an authentication
+/// header**. (`getfilelink` itself carries the Bearer. The Bearer is not attached when sending to
+/// the signed URL.)
 #[test]
 fn open_read_follows_getfilelink() {
     let mut server = Server::new();
@@ -711,8 +736,8 @@ fn open_read_follows_getfilelink() {
     body.assert();
 }
 
-/// 同期の `open_read` でも、リージョン未解決なら解決してから `getfilelink` を投げる
-/// （候補 1 が 2094 → 候補 2 で通る）。
+/// The synchronous `open_read` too resolves an unresolved region before sending `getfilelink`
+/// (candidate 1 gives 2094 → candidate 2 succeeds).
 #[test]
 fn open_read_resolves_region_when_unresolved() {
     let mut first = Server::new();
@@ -758,7 +783,7 @@ fn open_read_resolves_region_when_unresolved() {
     body.assert();
 }
 
-/// フォルダー id は読めない（要求を飛ばさず `PathNotFound`）。
+/// A folder id cannot be read (`PathNotFound` without sending a request).
 #[test]
 fn open_read_on_a_folder_id_is_path_not_found() {
     let mut server = Server::new();
@@ -771,14 +796,14 @@ fn open_read_on_a_folder_id_is_path_not_found() {
     let err = fs
         .open_read(Path::new("pcloud://d3"))
         .err()
-        .expect("フォルダーは open_read できない");
+        .expect("a folder cannot be opened with open_read");
     assert!(matches!(err, AppError::PathNotFound(_)), "{err:?}");
     untouched.assert();
 }
 
-// ─── FS レベル（全件収集）─────────────────────────────────────────────────────
+// ─── FS level (all-entry collection) ──────────────────────────────────────────
 
-/// FS 経由の全件収集: ページング無しの `listfolder` 1 回で全件が集まる。
+/// All-entry collection through the FS: one `listfolder` without paging gathers every entry.
 #[test]
 fn collect_directory_reads_all_children_in_one_call() {
     let mut server = Server::new();
@@ -798,7 +823,7 @@ fn collect_directory_reads_all_children_in_one_call() {
     m.assert();
 }
 
-/// FS 経由でも、存在しない folderid（2005）は `PathNotFound` で届く。
+/// Through the FS too, a nonexistent folderid (2005) arrives as `PathNotFound`.
 #[test]
 fn collect_directory_on_missing_folder_is_path_not_found() {
     let mut server = Server::new();
@@ -814,12 +839,12 @@ fn collect_directory_on_missing_folder_is_path_not_found() {
 
 // ─── resolve_virtual_path ─────────────────────────────────────────────────────
 
-/// 単一セグメントのパスに、`parentfolderid` をルートまでたどって祖先チェーンを補完する。
-/// ルートの綴りは pCloud の `"/"` ではなくアプリ側の `pCloud`。
+/// A single-segment path is completed with the ancestor chain by following `parentfolderid` up to
+/// the root. The spelling of the root is the app's `pCloud`, not pCloud's `"/"`.
 #[test]
 fn resolve_virtual_path_walks_parentfolderid() {
     let mut server = Server::new();
-    // ファイル f9 → 親 d300 → 親 d200 → 親 d0（ルート）。
+    // File f9 → parent d300 → parent d200 → parent d0 (the root).
     let file = server
         .mock("GET", stat_pattern(9))
         .with_status(200)
@@ -847,7 +872,7 @@ fn resolve_virtual_path_walks_parentfolderid() {
         )
         .expect(1)
         .create();
-    // ルート（d0）は引かない。
+    // The root (d0) is not looked up.
     let root = server
         .mock("GET", listfolder_nofiles_pattern(0))
         .with_status(200)
@@ -878,7 +903,8 @@ fn resolve_virtual_path_walks_parentfolderid() {
     root.assert();
 }
 
-/// ルートそのもの・複数セグメント（補完済み）・取得失敗のときは入力のまま返す。
+/// For the root itself, multiple segments (already completed) and a fetch failure, the input is
+/// returned as is.
 #[test]
 fn resolve_virtual_path_leaves_unresolvable_input_untouched() {
     let mut server = Server::new();
@@ -913,19 +939,20 @@ fn resolve_virtual_path_leaves_unresolvable_input_untouched() {
     let resolved = fs.resolve_virtual_path(missing.clone());
     assert!(
         matches!(&resolved, VirtualPath::PCloud { segments } if segments.len() == 1 && segments[0].0 == "d77"),
-        "取得に失敗したら途中から始まるチェーンを作らず入力のまま: {resolved:?}"
+        "on a fetch failure no chain that starts midway is built and the input is kept: {resolved:?}"
     );
 
-    // 他のバリアントは素通し。
+    // Other variants pass through.
     let physical = VirtualPath::Physical(std::path::PathBuf::from(r"C:\tmp"));
     assert_eq!(fs.resolve_virtual_path(physical.clone()), physical);
     untouched.assert();
 }
 
-// ─── 宣言と実装の対・書き込み系（M3 までの仮実装）─────────────────────────────────
+// ─── Declaration/implementation pairing and writes (provisional until M3) ─────
 
-/// `timestamp_change_support()` の宣言と `update_modified_time` の実装が対であること。
-/// pCloud は宣言が `None`（既定）なので `Unsupported` を返し、1 往復も払わない。
+/// The declaration of `timestamp_change_support()` and the implementation of
+/// `update_modified_time` are a pair. pCloud's declaration is `None` (the default), so it returns
+/// `Unsupported` and pays not a single round trip.
 #[tokio::test]
 async fn timestamp_declaration_matches_implementation() {
     rest_cloud_test_support::assert_timestamp_declaration_matches_implementation::<PCloudProvider>(
@@ -935,7 +962,8 @@ async fn timestamp_declaration_matches_implementation() {
     .await;
 }
 
-/// 既定の候補は `PCLOUD_API_HOSTS`（`https://` 付き）で、`base_url()` は空（固定なし）。
+/// The default candidates are `PCLOUD_API_HOSTS` (with `https://`), and `base_url()` is empty (no
+/// pin).
 #[test]
 fn default_hosts_are_the_two_regions_with_https() {
     let provider = PCloudProvider::create();
@@ -946,15 +974,15 @@ fn default_hosts_are_the_two_regions_with_https() {
             "https://eapi.pcloud.com".to_string()
         ]
     );
-    // `base_url()` は空（＝固定なし）。リージョンは `api_call` がトークンごとに決める。
+    // `base_url()` is empty (i.e. no pin). The region is decided per token by `api_call`.
     assert_eq!(provider.base_url(), "");
 }
 
-// ─── M3: 書き込み系 ───────────────────────────────────────────────────────────
+// ─── M3: write operations ─────────────────────────────────────────────────────
 
 const OK: &str = r#"{"result":0}"#;
 
-/// `/{method}?…` で、クエリに `parts`（`k=v`）が**すべて**含まれる要求にだけ一致する。
+/// Matches only a request to `/{method}?…` whose query contains **all** of `parts` (`k=v`).
 fn call(method: &str, parts: &[&str]) -> Matcher {
     let mut all = vec![Matcher::Regex(format!(r"^/{method}\?"))];
     for part in parts {
@@ -977,15 +1005,16 @@ fn upload_body(file_id: u64, parent: u64, name: &str) -> String {
     )
 }
 
-/// 書き込みの provider レベルテストの下ごしらえ。
+/// Preparation for the provider-level tests of writes.
 async fn write_fixture() -> (mockito::ServerGuard, PCloudProvider, reqwest::Client) {
     let server = Server::new_async().await;
     let provider = provider_with_hosts(&[server.url()]);
     (server, provider, client())
 }
 
-/// **黙って上書きする退行を捕まえる。** `renamefile` は `noover=1` が無いと同名の既存ファイルを
-/// 黙って上書きする（応答に `deletedfileid`。実測 2026-10-20）。ファイルもフォルダーも付ける。
+/// **Catches a regression that overwrites silently.** `renamefile` silently overwrites an existing
+/// file of the same name without `noover=1` (`deletedfileid` in the response; measurement
+/// 2026-10-20). It is attached for both files and folders.
 #[tokio::test]
 async fn rename_sends_noover() {
     let (mut server, provider, client) = write_fixture().await;
@@ -1026,7 +1055,7 @@ async fn rename_sends_noover() {
     folder.assert_async().await;
 }
 
-/// 移動も同じ: `tofolderid` を伴う `renamefile` / `renamefolder` に `noover=1`。
+/// Move is the same: `noover=1` on `renamefile` / `renamefolder` with `tofolderid`.
 #[tokio::test]
 async fn move_sends_noover() {
     let (mut server, provider, client) = write_fixture().await;
@@ -1073,9 +1102,9 @@ async fn move_sends_noover() {
     folder.assert_async().await;
 }
 
-/// 2004（既存）は、Box の `item_name_in_use` / Dropbox の `path/conflict` と同じ
-/// `AppError::AlreadyExists` になり、載るのは衝突した**名前**。改名・移動・コピー・フォルダー作成
-/// のすべてで。
+/// 2004 (exists) becomes `AppError::AlreadyExists`, the same as Box's `item_name_in_use` and
+/// Dropbox's `path/conflict`, and what it carries is the **name** that conflicted. In all of
+/// rename, move, copy and folder creation.
 #[tokio::test]
 async fn rename_conflict_2004_maps_to_existing_error() {
     let (mut server, provider, client) = write_fixture().await;
@@ -1092,7 +1121,7 @@ async fn rename_conflict_2004_maps_to_existing_error() {
     let is_existing = |r: Result<(), AppError>, name: &str| {
         assert!(
             matches!(&r, Err(AppError::AlreadyExists(n)) if n == name),
-            "AlreadyExists({name}) を期待: {r:?}"
+            "expected AlreadyExists({name}): {r:?}"
         );
     };
     is_existing(provider.rename(&http, f, "b.txt", None).await, "b.txt");
@@ -1112,8 +1141,8 @@ async fn rename_conflict_2004_maps_to_existing_error() {
     );
 }
 
-/// `copyfile` は `noover=1`（付けないと上書き）。`modified` があれば `mtime=<Unix 秒>`、
-/// `new_name` があれば `toname`。`modified` が無ければ `mtime` は送らない。
+/// `copyfile` carries `noover=1` (without it, it overwrites). `mtime=<Unix seconds>` if `modified`
+/// is given, `toname` if `new_name` is given. If `modified` is absent, `mtime` is not sent.
 #[tokio::test]
 async fn copy_file_sends_noover_and_mtime() {
     let (mut server, provider, client) = write_fixture().await;
@@ -1139,7 +1168,7 @@ async fn copy_file_sends_noover_and_mtime() {
     let without_mtime = server
         .mock(
             "GET",
-            // `mtime` を含まない完全一致（`modified` が無ければ送らない）。
+            // An exact match that does not contain `mtime` (it is not sent if `modified` is absent).
             Matcher::Regex(r"^/copyfile\?fileid=6&tofolderid=9&noover=1$".to_string()),
         )
         .with_status(200)
@@ -1167,7 +1196,8 @@ async fn copy_file_sends_noover_and_mtime() {
     with_mtime.assert_async().await;
     without_mtime.assert_async().await;
 
-    // フォルダーは受けない（`copies_folders()` が偽で共通層が器の作成＋1 件ずつに置き換える）。
+    // Folders are not accepted (`copies_folders()` is false and the common layer substitutes the
+    // creation of a container plus one-by-one copies).
     let err = provider
         .copy_one(&http, Path::new("pcloud://d5"), Path::new("d9"), None, None)
         .await
@@ -1176,18 +1206,19 @@ async fn copy_file_sends_noover_and_mtime() {
     assert!(!provider.copies_folders());
 }
 
-/// フォルダーのコピーは `copyfolder`（`toname` を無視し、同名フォルダーがあると中身を混ぜる）を
-/// **使わず**、`createfolder` で器を作って配下を `copyfile` で 1 件ずつ運ぶ。
+/// A folder copy **does not use** `copyfolder` (which ignores `toname` and merges the contents when
+/// a folder of the same name exists) but creates a container with `createfolder` and carries the
+/// children one by one with `copyfile`.
 #[test]
 fn copy_folder_uses_tree_copy_not_copyfolder() {
     let mut server = Server::new();
-    // 宛先（d0）の列挙: 衝突なし。
+    // Listing of the destination (d0): no conflict.
     let _dest = server
         .mock("GET", listfolder_pattern(0))
         .with_status(200)
         .with_body(r#"{"result":0,"metadata":{"id":"d0","name":"/","isfolder":true,"folderid":0,"contents":[]}}"#)
         .create();
-    // 出所のメタデータ（フォルダー判別）。
+    // The metadata of the source (folder discrimination).
     let _src_meta = server
         .mock("GET", listfolder_nofiles_pattern(10))
         .with_status(200)
@@ -1196,7 +1227,7 @@ fn copy_folder_uses_tree_copy_not_copyfolder() {
             "parentfolderid":0,"modified":1700000100}}"#,
         )
         .create();
-    // 出所の配下: ファイル 1 件。
+    // Under the source: one file.
     let _src_children = server
         .mock("GET", listfolder_pattern(10))
         .with_status(200)
@@ -1255,8 +1286,9 @@ fn copy_folder_uses_tree_copy_not_copyfolder() {
     copyfolder.assert();
 }
 
-/// `create_file` は**既存を変えない**。`uploadfile` は同名があると同じ fileid のまま上書きする
-/// ので `renameifexists=1` で別名に逃がし、別名になったら片付けて `AlreadyExists` を返す。
+/// `create_file` **does not change an existing file**. `uploadfile` overwrites keeping the same
+/// fileid when a file of the same name exists, so it sidesteps to another name with
+/// `renameifexists=1` and, if it landed under another name, cleans up and returns `AlreadyExists`.
 #[tokio::test]
 async fn create_file_is_exclusive() {
     let (mut server, provider, client) = write_fixture().await;
@@ -1281,7 +1313,7 @@ async fn create_file_is_exclusive() {
         .expect(1)
         .create_async()
         .await;
-    // 既存がある名前: pCloud は `taken (2).txt` として別に作る。
+    // A name that already exists: pCloud creates a separate file as `taken (2).txt`.
     let renamed = server
         .mock(
             "POST",
@@ -1299,7 +1331,7 @@ async fn create_file_is_exclusive() {
         .expect(1)
         .create_async()
         .await;
-    // 成功した名前のほうは片付けない。
+    // The one with the name that succeeded is not cleaned up.
     let no_cleanup = server
         .mock("GET", call("deletefile", &["fileid=77"]))
         .with_status(200)
@@ -1318,7 +1350,7 @@ async fn create_file_is_exclusive() {
     let err = provider
         .create_file(&http, Path::new("pcloud://d3"), "taken.txt")
         .await
-        .expect_err("既存の名前");
+        .expect_err("an existing name");
     assert!(
         matches!(&err, AppError::AlreadyExists(n) if n == "taken.txt"),
         "{err:?}"
@@ -1329,12 +1361,14 @@ async fn create_file_is_exclusive() {
     no_cleanup.assert_async().await;
 }
 
-/// 0 バイトの作成は **PUT で送らず**、空のファイル部を持つ multipart の POST で送る。
+/// Creating 0 bytes is **not sent with PUT** but with a multipart POST that has an empty file part.
 ///
-/// 長さ 0 の `PUT uploadfile` はサーバーが約 2 分応答を返さない（2026-10-20 実測。実機検証で
-/// 新規ファイル作成が 2 分固まり、その間 pCloud の後続ジョブも待たされた）。名前はファイル部の
-/// `filename` が使われる（クエリの `filename` は無視される。実測）ので、そこへ入れること。
-/// 長さは明示する（reqwest は本文の長さヘッダーを付けないことがある。#1077 / #1080）。
+/// A zero-length `PUT uploadfile` makes the server not respond for about 2 minutes (measured
+/// 2026-10-20; creating a new file froze for 2 minutes during in-app verification, and the
+/// subsequent pCloud jobs were kept waiting in the meantime). The name used is the `filename` of
+/// the file part (the `filename` in the query is ignored; measurement), so it must be put there.
+/// The length is set explicitly (reqwest may not attach a length header to the body; #1077 /
+/// #1080).
 #[tokio::test]
 async fn upload_zero_bytes_uses_multipart_post_not_put() {
     let (mut server, provider, client) = write_fixture().await;
@@ -1368,8 +1402,8 @@ async fn upload_zero_bytes_uses_multipart_post_not_put() {
     put.assert_async().await;
 }
 
-/// 既存ファイルを 0 バイトへ上書きする書き込みも PUT でなく multipart の POST（同じ fileid への上書き。
-/// `renameifexists` を付けない）。
+/// A write that overwrites an existing file with 0 bytes is also a multipart POST rather than a
+/// PUT (an overwrite onto the same fileid; `renameifexists` is not attached).
 #[test]
 fn open_write_of_zero_bytes_uses_multipart_post() {
     let mut server = Server::new();
@@ -1406,7 +1440,8 @@ fn open_write_of_zero_bytes_uses_multipart_post() {
     put.assert();
 }
 
-/// 空ファイルの multipart 本文: 区切り・ファイル部・終端の形と、名前の `"` / 改行の符号化。
+/// The multipart body of an empty file: the shape of the delimiter, the file part and the
+/// terminator, and the encoding of `"` / line breaks in the name.
 #[test]
 fn empty_upload_form_has_one_empty_file_part() {
     let (content_type, form) = super::provider::empty_upload_form("a\"b\r\nc.txt");
@@ -1424,9 +1459,9 @@ fn empty_upload_form_has_one_empty_file_part() {
     );
 }
 
-/// 既存ファイルへの書き込みは `stat` で親と名前を得て、`PUT uploadfile?folderid=<親>&filename=<名前>`
-/// （`renameifexists` を付けない＝同じ fileid へ上書き）で**長さ付き**の生バイトを送る。
-/// 進捗は送ったバイト数。
+/// A write to an existing file gets the parent and name with `stat` and sends the raw bytes
+/// **with a length** by `PUT uploadfile?folderid=<parent>&filename=<name>` (`renameifexists` is not
+/// attached, i.e. an overwrite onto the same fileid). The progress is the number of bytes sent.
 #[test]
 fn open_write_overwrites_same_fileid_in_parent() {
     let mut server = Server::new();
@@ -1440,7 +1475,7 @@ fn open_write_overwrites_same_fileid_in_parent() {
     let upload = server
         .mock(
             "PUT",
-            // `renameifexists` を含まない完全一致（同じ fileid への上書き）。
+            // An exact match that does not contain `renameifexists` (an overwrite onto the same fileid).
             Matcher::Regex(
                 r"^/uploadfile\?folderid=300&filename=memo\.txt&nopartial=1$".to_string(),
             ),
@@ -1466,13 +1501,13 @@ fn open_write_overwrites_same_fileid_in_parent() {
             None,
         )
         .expect("open_write");
-    // 小分けに書いても 1 回の PUT になる。
+    // Even when written in small pieces it becomes a single PUT.
     writer.write_all(&body[..5]).unwrap();
     writer.write_all(&body[5..]).unwrap();
     assert_eq!(
         progress.load(Ordering::SeqCst),
         0,
-        "送信は flush まで始まらない"
+        "sending does not start until flush"
     );
     writer.flush().expect("flush uploads");
 
@@ -1481,7 +1516,8 @@ fn open_write_overwrites_same_fileid_in_parent() {
     upload.assert();
 }
 
-/// 本文が複数の塊にまたがっても、`Content-Length` は全体の長さ（チャンク転送にならない）。
+/// Even when the body spans several chunks, `Content-Length` is the whole length (it does not
+/// become chunked transfer).
 #[test]
 fn upload_put_has_content_length() {
     let mut server = Server::new();
@@ -1512,7 +1548,8 @@ fn upload_put_has_content_length() {
     upload.assert();
 }
 
-/// 書き込みの途中でキャンセルされたら、送らずに中断する（`Drop` でも送らない）。
+/// If canceled midway through a write, it is interrupted without sending (nothing is sent on `Drop`
+/// either).
 #[test]
 fn open_write_cancel_never_uploads() {
     let mut server = Server::new();
@@ -1537,11 +1574,11 @@ fn open_write_cancel_never_uploads() {
     cancel.store(true, Ordering::SeqCst);
     assert!(
         writer.write_all(b"def").is_err(),
-        "キャンセル後の write は失敗"
+        "a write after cancellation fails"
     );
     let _ = writer.flush();
     drop(writer);
-    // flush されずに捨てた writer も送らない。
+    // A writer that is discarded without a flush does not send either.
     let dropped = fs
         .open_write(Path::new("f5"), None, None, None)
         .expect("open_write");
@@ -1549,8 +1586,9 @@ fn open_write_cancel_never_uploads() {
     upload.assert();
 }
 
-/// 削除はごみ箱行きの API を使う: ファイル `deletefile`、フォルダー `deletefolderrecursive`。
-/// 完全削除ではなく、OAuth では復元できない（`trashes_restorably` を宣言しない）。
+/// Deletion uses the APIs that send to the trash: `deletefile` for a file, `deletefolderrecursive`
+/// for a folder. It is not a permanent deletion, and with OAuth it cannot be restored
+/// (`trashes_restorably` is not declared).
 #[tokio::test]
 async fn delete_file_and_folder_use_trash_methods() {
     let (mut server, provider, client) = write_fixture().await;
@@ -1583,8 +1621,8 @@ async fn delete_file_and_folder_use_trash_methods() {
     assert!(!provider.trashes_restorably());
 }
 
-/// 空フォルダーの削除は `deletefolder`（空でなければ 2006 で止まる＝`PCloudError`）。
-/// ファイル id は要求を飛ばさず弾く。
+/// Deleting an empty folder is `deletefolder` (it stops at 2006 if not empty, i.e. `PCloudError`).
+/// A file id is rejected without sending a request.
 #[tokio::test]
 async fn remove_empty_dir_uses_deletefolder() {
     let (mut server, provider, client) = write_fixture().await;
@@ -1638,8 +1676,9 @@ async fn remove_empty_dir_uses_deletefolder() {
     recursive.assert_async().await;
 }
 
-/// 更新日時の変更は**自分自身への `copyfile`**（親と名前は `stat` から）。`noover` を付けると
-/// 自分自身と衝突して 2004 になるので**付けない**。
+/// Changing the modification time is a **`copyfile` onto itself** (the parent and name come from
+/// `stat`). Attaching `noover` would conflict with the item itself and give 2004, so it is **not
+/// attached**.
 #[tokio::test]
 async fn update_modified_time_uses_self_copyfile_with_mtime() {
     let (mut server, provider, client) = write_fixture().await;
@@ -1658,9 +1697,10 @@ async fn update_modified_time_uses_self_copyfile_with_mtime() {
     let copy = server
         .mock(
             "GET",
-            // 完全一致: `noover` を含む綴りは別物として弾く。`ctime` は `stat` の作成日時
-            // （`file_meta` の 1699174923）——渡さないと自己コピーが作成日時を「今」にして、
-            // 更新日時だけの変更で作成日時まで失う（PR #2747 レビュー P2）。
+            // Exact match: a spelling that contains `noover` is rejected as something else. `ctime`
+            // is the creation time of `stat` (1699174923 of `file_meta`) — without it the
+            // self-copy makes the creation time "now" and a change of only the modification time
+            // loses the creation time too (PR #2747 review P2).
             Matcher::Regex(
                 r"^/copyfile\?fileid=22&tofolderid=300&toname=memo\.txt&mtime=981173106&ctime=1699174923$"
                     .to_string(),
@@ -1688,7 +1728,7 @@ async fn update_modified_time_uses_self_copyfile_with_mtime() {
     copy.assert_async().await;
     noover.assert_async().await;
 
-    // フォルダーには使えない（`copyfile` はファイル専用）。
+    // It cannot be used for folders (`copyfile` is for files only).
     let err = provider
         .update_modified_time(&http!(client), Path::new("pcloud://d1"), when)
         .await
@@ -1696,7 +1736,7 @@ async fn update_modified_time_uses_self_copyfile_with_mtime() {
     assert!(matches!(err, AppError::Unsupported), "{err:?}");
 }
 
-/// `createfolder` は新フォルダーの `pcloud://d<folderid>` を返す。名前は URL エンコードされる。
+/// `createfolder` returns the `pcloud://d<folderid>` of the new folder. The name is URL-encoded.
 #[tokio::test]
 async fn create_dir_returns_folder_path() {
     let (mut server, provider, client) = write_fixture().await;
@@ -1723,7 +1763,7 @@ async fn create_dir_returns_folder_path() {
     assert_eq!(path, Path::new("pcloud://d77"));
     m.assert_async().await;
 
-    // 空名は要求を飛ばさず弾く。
+    // An empty name is rejected without sending a request.
     let err = provider
         .create_dir(&http!(client), Path::new("pcloud://d4"), "")
         .await
@@ -1731,8 +1771,9 @@ async fn create_dir_returns_folder_path() {
     assert!(matches!(err, AppError::InvalidPath(_)), "{err:?}");
 }
 
-/// 書き込み系も**読み取りと同じリージョン解決**を通る: 未解決で 1 本目が 2094 なら 2 本目へ進み、
-/// 解決後は 2 本目にしか飛ばない（`createfolder` は 1 回目だけ両方、2 回目以降は片方）。
+/// Writes too go through **the same region resolution as reads**: if unresolved and the first
+/// candidate gives 2094, the next step is the second, and after resolution requests go only to the
+/// second (`createfolder` hits both only the first time, and one of them from the second time on).
 #[tokio::test]
 async fn writes_go_through_region_resolution() {
     let mut first = Server::new_async().await;
@@ -1765,13 +1806,15 @@ async fn writes_go_through_region_resolution() {
     second_mock.assert_async().await;
 }
 
-// ─── 既存同名の解決（セルフレビュー high）──────────────────────────────────
+// ─── Resolving an existing item of the same name (self-review high) ───────────
 
-/// `resolve_existing` が子を列挙して**実 id** を返し、`name_exists` が真になること。
+/// `resolve_existing` lists the children and returns the **actual id**, and `name_exists` becomes
+/// true.
 ///
-/// 既定の `Ok(None)` のままだと、`requires_create_before_write() == true` の組で共通層が
-/// 「既存なし」と決め打ちする（`unique_name::name_exists`）——新規作成の採番が効かず 2004 で
-/// 落ち、別 FS からのコピーで衝突ダイアログが出ず、既存フォルダーへの階層コピーが止まる。
+/// With the default `Ok(None)` left as is, the combination with `requires_create_before_write() ==
+/// true` makes the common layer assume "nothing exists" (`unique_name::name_exists`) — numbering
+/// for new creation does not take effect and fails with 2004, a copy from another FS shows no
+/// conflict dialog, and a hierarchical copy into an existing folder stops.
 #[test]
 fn resolve_existing_finds_the_same_name_by_listing() {
     let mut server = Server::new();
@@ -1785,23 +1828,23 @@ fn resolve_existing_finds_the_same_name_by_listing() {
         )
         .create();
     let fs = create_test_fs(&[server.url()]);
-    let w = fs.as_writable().expect("pCloud は書き込める");
+    let w = fs.as_writable().expect("pCloud is writable");
 
     assert_eq!(
         w.resolve_existing(Path::new("pcloud://d0"), "New File")
-            .expect("列挙できるはず"),
+            .expect("should be able to list"),
         Some(PathBuf::from("f20"))
     );
     assert_eq!(
         w.resolve_existing(Path::new("pcloud://d0"), "proj")
-            .expect("列挙できるはず"),
+            .expect("should be able to list"),
         Some(PathBuf::from("d30"))
     );
     assert_eq!(
         w.resolve_existing(Path::new("pcloud://d0"), "new file")
-            .expect("列挙できるはず"),
+            .expect("should be able to list"),
         None,
-        "大文字小文字を区別する"
+        "case is distinguished"
     );
     assert!(crate::application::unique_name::name_exists(
         &fs,
@@ -1815,16 +1858,18 @@ fn resolve_existing_finds_the_same_name_by_listing() {
     ));
 }
 
-/// 未解決のリージョンで、認証以外の**失敗**応答はキャッシュしないこと（セルフレビュー low）。
+/// With an unresolved region, a **failure** response other than authentication must not be cached
+/// (self-review low).
 ///
-/// 失敗でホストを固定すると、もしそれが別リージョンだった場合に以後は 2094 が続き、
-/// 再ログインまで直らない。成功したときだけ固定する。
+/// If the host were pinned on a failure and it turned out to be the wrong region, 2094 would
+/// continue from then on and not be fixed until the next sign-in. It is pinned only on success.
 #[tokio::test]
 async fn region_is_cached_only_on_success() {
     let mut first = Server::new_async().await;
     let mut second = Server::new_async().await;
-    // 1 本目: 候補 1 が 2009（失敗）を返す → キャッシュしない。
-    // 2 本目: 候補 1 が 2094、候補 2 が成功 → 候補 1 に固定されていなければ候補 2 で通る。
+    // First call: candidate 1 returns 2009 (a failure) → not cached.
+    // Second call: candidate 1 gives 2094 and candidate 2 succeeds → it succeeds on candidate 2
+    // unless it was pinned to candidate 1.
     let stat_fail = first
         .mock("GET", Matcher::Regex(r"^/stat\?".to_string()))
         .with_status(200)
@@ -1852,19 +1897,20 @@ async fn region_is_cached_only_on_success() {
     let err = provider
         .get_metadata(&http!(client), Path::new("pcloud://f9"))
         .await
-        .expect_err("2009 は失敗");
+        .expect_err("2009 is a failure");
     assert!(matches!(err, AppError::PathNotFound(_)), "{err:?}");
     provider
         .list_page(&http!(client), Path::new("pcloud://d0"), None)
         .await
-        .expect("候補 2 で成功するはず（候補 1 に固定されていない）");
+        .expect("should succeed on candidate 2 (not pinned to candidate 1)");
 
     stat_fail.assert_async().await;
     list_first.assert_async().await;
     list_second.assert_async().await;
 }
 
-/// 名前を変えない移動の衝突で、`AlreadyExists("")`（空の名前）にならないこと（セルフレビュー low）。
+/// A conflict in a move that does not change the name must not become `AlreadyExists("")` (an
+/// empty name) (self-review low).
 #[tokio::test]
 async fn move_conflict_without_new_name_keeps_a_name() {
     let mut server = Server::new_async().await;
@@ -1885,9 +1931,9 @@ async fn move_conflict_without_new_name_keeps_a_name() {
             None,
         )
         .await
-        .expect_err("2004 は衝突");
+        .expect_err("2004 is a conflict");
     match err {
-        AppError::AlreadyExists(name) => assert!(!name.is_empty(), "名前が空"),
-        other => panic!("AlreadyExists のはず: {other:?}"),
+        AppError::AlreadyExists(name) => assert!(!name.is_empty(), "the name is empty"),
+        other => panic!("should be AlreadyExists: {other:?}"),
     }
 }

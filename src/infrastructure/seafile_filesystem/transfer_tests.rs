@@ -1,7 +1,7 @@
-//! [`transfer`](super) の単体テスト。
+//! Unit tests of [`transfer`](super).
 //!
-//! 転送は自前スレッド＋自前ランタイムで走るため、テストは同期（非 `#[tokio::test]`）で書く
-//! （S3 / WebDAV の `transfer` テストと同じ）。
+//! Transfers run on their own thread with their own runtime, so the tests are written
+//! synchronously (not `#[tokio::test]`), the same as the `transfer` tests of S3 / WebDAV.
 
 use super::*;
 use crate::infrastructure::seafile_filesystem::client::SeafileEndpoint;
@@ -30,15 +30,16 @@ fn start_writer(client: &SeafileClient, size_hint: Option<u64>) -> SeafileWriter
     SeafileWriter::start(client, "r1", "/dir", "a b.txt", size_hint, None, None).unwrap()
 }
 
-/// `upload-link` の応答に使う、`base` 配下のアップロード URL。
+/// The upload URL under `base`, used in the response of `upload-link`.
 fn link_body(base: &str) -> String {
     format!("\"{base}/seafhttp/upload-api/tok\"")
 }
 
-// ─── アップロード ────────────────────────────────────────────────────
+// ─── Upload ───────────────────────────────────────────────────────────
 
-/// `flush` で multipart を `?ret-json=1` へ POST する。フォームは `parent_dir`（リンク取得時と
-/// 同じ値）・`replace=1`・`file`（filename＝書き込み先の名前、本文）。
+/// `flush` POSTs the multipart to `?ret-json=1`. The form has `parent_dir` (the same value as when
+/// the link was obtained), `replace=1` and `file` (filename = the name of the write destination,
+/// and the body).
 #[test]
 fn test_writer_flush_posts_multipart_with_replace() {
     let mut server = Server::new();
@@ -74,7 +75,7 @@ fn test_writer_flush_posts_multipart_with_replace() {
     post.assert();
 }
 
-/// サイズ既知なら長さ付き（chunked でない）で送る。
+/// If the size is known it is sent with a length (not chunked).
 #[test]
 fn test_writer_with_size_hint_sends_content_length() {
     let mut server = Server::new();
@@ -101,7 +102,7 @@ fn test_writer_with_size_hint_sends_content_length() {
     post.assert();
 }
 
-/// 0 バイトのファイルも作れる（何も書かずに `flush`）。
+/// A 0-byte file can also be created (`flush` without writing anything).
 #[test]
 fn test_writer_empty_file_flush_succeeds() {
     let mut server = Server::new();
@@ -124,7 +125,7 @@ fn test_writer_empty_file_flush_succeeds() {
     post.assert();
 }
 
-/// 失敗（読み取り専用共有の 403 など）は `flush` で表面化する。
+/// A failure (such as the 403 of a read-only share) surfaces at `flush`.
 #[test]
 fn test_writer_flush_propagates_server_error() {
     let mut server = Server::new();
@@ -142,13 +143,14 @@ fn test_writer_flush_propagates_server_error() {
         .create();
     let client = mock_client(&server, Some("tkn"));
     let mut writer = start_writer(&client, None);
-    // サーバーが先に応答を返しても `write` 側のエラーとして出うるので、どちらでも拾う。
+    // Even if the server responds first, it can show up as an error on the `write` side, so catch
+    // either.
     let result = writer.write_all(b"x").and_then(|()| writer.flush());
-    let err = result.expect_err("403 は伝播する");
+    let err = result.expect_err("the 403 propagates");
     assert!(err.to_string().contains("403"), "{err}");
 }
 
-/// 200 でも JSON 配列でなければ失敗として扱う（別の何かが答えている）。
+/// Even a 200 is treated as a failure unless it is a JSON array (something else is answering).
 #[test]
 fn test_writer_flush_rejects_non_array_success_body() {
     let mut server = Server::new();
@@ -167,11 +169,13 @@ fn test_writer_flush_rejects_non_array_success_body() {
     let client = mock_client(&server, Some("tkn"));
     let mut writer = start_writer(&client, None);
     writer.write_all(b"x").unwrap();
-    let err = writer.flush().expect_err("配列でない 200 は失敗");
+    let err = writer
+        .flush()
+        .expect_err("a 200 that is not an array is a failure");
     assert!(err.to_string().contains("unexpected response"), "{err}");
 }
 
-/// アップロードのリンクが取れない（親が無い 404）は `start` で失敗する。
+/// If the upload link cannot be obtained (a 404 because the parent does not exist), `start` fails.
 #[test]
 fn test_writer_start_fails_when_upload_link_unavailable() {
     let mut server = Server::new();
@@ -184,12 +188,13 @@ fn test_writer_start_fails_when_upload_link_unavailable() {
     let client = mock_client(&server, Some("tkn"));
     let err = SeafileWriter::start(&client, "r1", "/dir", "a", None, None, None)
         .err()
-        .expect("リンクが取れなければ開けない");
+        .expect("it cannot be opened if the link cannot be obtained");
     assert!(matches!(err, AppError::PathNotFound(_)), "{err:?}");
 }
 
-/// 実測: リンクにトークンが入っているので Authorization は要らない。API のトークンを
-/// リンク先へ送らない（`upload-link` の取得には付き、POST には付かない）。
+/// Measurement: the link already contains a token, so Authorization is not needed. The API token
+/// is not sent to the link destination (it is attached to obtaining the `upload-link` but not to
+/// the POST).
 #[test]
 fn test_upload_sends_no_authorization_to_link() {
     let mut server = Server::new();
@@ -217,12 +222,13 @@ fn test_upload_sends_no_authorization_to_link() {
     post.assert();
 }
 
-/// **`flush` されずに drop されたら確定しない**（本文を正常に閉じない）。
+/// **If dropped without `flush`, nothing is committed** (the body is not closed normally).
 ///
-/// 共通層はキャンセルや読み取り失敗で `flush` せずに writer を drop する。ここで本文を閉じると
-/// サーバーは途中までの内容を完結したアップロードとして既存ファイルへ置き換える。
-/// 生の TCP リスナーで「データは届いたが、chunked の終端（`0\r\n\r\n`）も multipart の
-/// 閉じ境界も無いまま接続が閉じられた」ことを観測する。
+/// The common layer drops the writer without `flush` on cancellation or a read failure. If the body
+/// were closed here, the server would replace the existing file with the partial content as a
+/// completed upload. With a raw TCP listener it observes that "the data arrived, but the
+/// connection was closed with neither the chunked terminator (`0\r\n\r\n`) nor the closing
+/// boundary of the multipart".
 #[test]
 fn test_writer_drop_without_flush_does_not_commit() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -252,7 +258,7 @@ fn test_writer_drop_without_flush_does_not_commit() {
                 {
                     break true;
                 }
-                // 相手が接続を切った（RST 等）。
+                // The peer cut the connection (RST and the like).
                 Err(_) => break false,
             }
         };
@@ -272,26 +278,26 @@ fn test_writer_drop_without_flush_does_not_commit() {
     writer.write_all(b"partial-data").unwrap();
     seen_rx
         .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
-        .expect("データがサーバーへ届くはず");
+        .expect("the data should reach the server");
     drop(writer);
 
     let (received, ended_by_timeout) = handle.join().unwrap();
     assert!(
         !ended_by_timeout,
-        "drop で接続が閉じられるはずが、閉じられずに待ちが尽きた"
+        "the connection should be closed by the drop, but the wait ran out without it being closed"
     );
     let text = String::from_utf8_lossy(&received);
     assert!(
         !text.ends_with("0\r\n\r\n"),
-        "chunked の終端を送ってはならない（確定してしまう）: {text:?}"
+        "the chunked terminator must not be sent (it would commit): {text:?}"
     );
     assert!(
         !text.contains("--\r\n"),
-        "multipart の閉じ境界を送ってはならない: {text:?}"
+        "the closing boundary of the multipart must not be sent: {text:?}"
     );
 }
 
-/// 一度も書かずに drop しても確定しない（空ファイルで上書きしない）。
+/// Nothing is committed even if dropped without ever writing (an empty file does not overwrite).
 #[test]
 fn test_writer_drop_without_any_write_posts_nothing_complete() {
     let mut server = Server::new();
@@ -311,12 +317,13 @@ fn test_writer_drop_without_any_write_posts_nothing_complete() {
     let client = mock_client(&server, Some("tkn"));
     let writer = start_writer(&client, None);
     drop(writer);
-    // アップロードスレッドが中断を処理する時間を与えたうえで「完結した POST は無い」を確かめる。
+    // After giving the upload thread time to handle the abort, confirm that "there is no completed
+    // POST".
     std::thread::sleep(Duration::from_millis(500));
     post.assert();
 }
 
-/// キャンセルは `Interrupted` でないエラーで中断し、確定しない。
+/// Cancellation aborts with an error that is not `Interrupted` and does not commit.
 #[test]
 fn test_cancel_aborts_without_interrupted_kind() {
     let mut server = Server::new();
@@ -330,14 +337,18 @@ fn test_cancel_aborts_without_interrupted_kind() {
     let cancel = Arc::new(AtomicBool::new(true));
     let mut writer =
         SeafileWriter::start(&client, "r1", "/dir", "a", None, None, Some(cancel)).unwrap();
-    let err = writer.write(b"x").expect_err("キャンセル時は中断エラー");
+    let err = writer
+        .write(b"x")
+        .expect_err("an abort error on cancellation");
     assert_ne!(err.kind(), io::ErrorKind::Interrupted);
     assert!(err.to_string().contains("cancelled"), "{err}");
-    let err = writer.write(b"x").expect_err("中断後の書き込みは失敗する");
+    let err = writer
+        .write(b"x")
+        .expect_err("a write after the abort fails");
     assert!(err.to_string().contains("cancelled"), "{err}");
 }
 
-/// 進捗は累積バイト数で通知される。
+/// The progress is reported as the cumulative number of bytes.
 #[test]
 fn test_write_reports_cumulative_progress() {
     let mut server = Server::new();
@@ -391,14 +402,16 @@ fn test_flush_is_idempotent_and_write_after_flush_fails() {
     let mut writer = start_writer(&client, None);
     writer.flush().unwrap();
     writer.flush().unwrap();
-    let err = writer.write(b"x").expect_err("確定後の書き込みは失敗する");
+    let err = writer
+        .write(b"x")
+        .expect_err("a write after the commit fails");
     assert!(err.to_string().contains("already finalized"), "{err}");
 }
 
-// ─── ダウンロード ────────────────────────────────────────────────────
+// ─── Download ─────────────────────────────────────────────────────────
 
-/// リンクから本文をストリームで読める。リンクへの GET には Authorization を付けない
-/// （`download_link` の取得には付く）。
+/// The body can be read as a stream from the link. Authorization is not attached to the GET to the
+/// link (it is attached to obtaining `download_link`).
 #[test]
 fn test_reader_streams_download_link_without_authorization() {
     let payload: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
@@ -428,7 +441,8 @@ fn test_reader_streams_download_link_without_authorization() {
     file.assert();
 }
 
-/// リンク先の失敗（失効済み 403 など）は、リーダーを返す前に表面化する。
+/// A failure at the link destination (such as a 403 for an expired link) surfaces before the reader
+/// is returned.
 #[test]
 fn test_reader_surfaces_link_failure_before_returning_reader() {
     let mut server = Server::new();
@@ -446,12 +460,12 @@ fn test_reader_surfaces_link_failure_before_returning_reader() {
     let client = mock_client(&server, Some("tkn"));
     let err = open_reader(&client, "r1", "/x")
         .err()
-        .expect("403 はリーダーを返す前に伝わる");
+        .expect("the 403 is conveyed before the reader is returned");
     assert!(matches!(err, AppError::Io(_)), "{err:?}");
     assert!(err.to_string().contains("403"), "{err}");
 }
 
-/// ダウンロードリンクが取れない（無い／フォルダー: 404）は `PathNotFound`。
+/// If the download link cannot be obtained (it does not exist / a folder: 404), `PathNotFound`.
 #[test]
 fn test_reader_missing_file_is_path_not_found() {
     let mut server = Server::new();

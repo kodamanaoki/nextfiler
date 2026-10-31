@@ -1,31 +1,39 @@
-//! `FileSystem` / [`WritableFileSystem`] の Seafile 実装（#2537）。
+//! The Seafile implementation of `FileSystem` / [`WritableFileSystem`] (#2537).
 //!
-//! 非同期 reqwest（[`SeafileClient`]）を [`block_on_async`] で同期契約へ橋渡しする
-//! （S3 / WebDAV と同じ async→sync 方式）。
+//! It bridges async reqwest ([`SeafileClient`]) to the synchronous contract with
+//! [`block_on_async`] (the same async→sync approach as S3 / WebDAV).
 //!
-//! # 階層の見せ方
+//! # How the hierarchy is presented
 //!
-//! ルート（`/`）は**ライブラリ一覧**で、ライブラリがフォルダーに見える。ライブラリは名前でなく
-//! repo_id で識別する（`/<repo_id>/<パス>`。同名ライブラリが並ぶため。実測）。ライブラリの
-//! 情報（名前・暗号化・権限）は一覧取得時に FS 内へ控え、未控えなら `repo_info` で引く。
+//! The root (`/`) is the **library list**, and libraries appear as folders. A library is
+//! identified by repo_id rather than by name (`/<repo_id>/<path>`; because libraries with the same
+//! name can be listed side by side; measurement). The library's information (name, encryption,
+//! permission) is noted inside the FS when the list is fetched, and looked up with `repo_info` if
+//! not yet noted.
 //!
-//! # 暗号化ライブラリは拒否する
+//! # Encrypted libraries are rejected
 //!
-//! 未解錠の暗号化ライブラリの `dir` は **200 で空配列**を返す（実測）。素通しすると「空の
-//! フォルダー」に化けて、利用者は中身が消えたと誤解する。配下の列挙・読み書き・作成・転送は
-//! [`ENCRYPTED_LIBRARY_KEY`] を載せたエラーで拒否する（ライブラリ自身の列挙・`get_item` は通す）。
+//! The `dir` of a locked encrypted library returns **200 with an empty array** (measurement).
+//! Letting it through would turn it into an "empty folder", and the user would misunderstand that
+//! the contents had vanished. Listing, reading, writing, creating and transferring under it are
+//! rejected with an error that carries [`ENCRYPTED_LIBRARY_KEY`] (listing the library itself and
+//! `get_item` are let through).
 //!
-//! # 衝突でサーバーが黙って改名する（実測）
+//! # On a conflict the server silently renames (measurement)
 //!
-//! 作成・改名・コピー・移動は同名が在っても失敗せず `x (1)` で成功する。API の成否では衝突を
-//! 検知できないので、**事前に宛先の存在を確かめ**（確認できなければ止める）、送信後に返った
-//! `obj_name` が要求と違えば（競争で自動改名された）**黙って成功にせず**エラーで報告する。
+//! Creating, renaming, copying and moving do not fail even when the same name exists but succeed
+//! as `x (1)`. A conflict cannot be detected from the success of the API, so **the existence of the
+//! destination is checked beforehand** (and it stops if that cannot be confirmed), and if the
+//! `obj_name` returned after sending differs from the request (it was automatically renamed by a
+//! race) it is reported as an error **instead of being silently turned into a success**.
 //!
-//! # ネイティブ転送
+//! # Native transfer
 //!
-//! `fileops/copy|move` でサーバー側に転送する（ライブラリ跨ぎ可）。衝突解決は本 FS の責務
-//! （[`ConflictResolver`]）。上書きは「**別名で着地 → 古い宛先を削除 → 着地物を目的名へ改名**」の
-//! 順で、どこで失敗しても内容を失わない（着地より前に消さない）。
+//! Transfers on the server side with `fileops/copy|move` (it can cross libraries). Conflict
+//! resolution is the responsibility of this FS ([`ConflictResolver`]). An overwrite goes in the
+//! order "**land under another name → delete the old destination → rename the landed item to the
+//! target name**", so content is not lost wherever it fails (nothing is deleted before the
+//! landing).
 
 use crate::application::unique_name::resolve_duplicate_name;
 use crate::domain::error::{AppError, ErrorDetail};
@@ -51,29 +59,30 @@ use std::sync::{Arc, RwLock};
 use std::time::SystemTime;
 use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_ENCRYPTED, FILE_ATTRIBUTE_READONLY};
 
-/// 暗号化ライブラリを拒否するエラーに載せる i18n キー（引数 `name` ＝ライブラリ名）。
-/// カタログへの追加は表示層の仕事（本モジュールはキーだけを運ぶ）。
+/// The i18n key to put in the error that rejects an encrypted library (the argument `name` = the
+/// library name). Adding it to the catalog is the job of the presentation layer (this module only
+/// carries the key).
 pub const ENCRYPTED_LIBRARY_KEY: &str = "seafile-error-encrypted-library";
 
-/// 「両方残す」で試す候補名の上限（暴走止め。S3 と同じ）。
+/// The upper limit of candidate names tried for "keep both" (a runaway stop; the same as S3).
 const KEEP_BOTH_MAX_ATTEMPTS: usize = 100;
 
-/// 控えておくライブラリ情報。
+/// The library information that is noted.
 #[derive(Debug, Clone)]
 struct RepoMeta {
     name: String,
     encrypted: bool,
-    /// permission が `r`（読み取り専用の共有）。
+    /// The permission is `r` (a read-only share).
     readonly: bool,
 }
 
-/// 転送・複製の出所 1 件。
+/// One source of a transfer / duplication.
 struct Source {
     repo_id: String,
-    /// 出所の親（ライブラリ内の絶対パス）。
+    /// The parent of the source (an absolute path inside the library).
     parent: String,
     name: String,
-    /// 出所自身（ライブラリ内の絶対パス）。
+    /// The source itself (an absolute path inside the library).
     inner: String,
     item: FileItem,
 }
@@ -98,12 +107,12 @@ enum Verb {
     Move,
 }
 
-/// Seafile サーバー 1 つ（＋API トークン 1 つ）を表すファイルシステム。
+/// A file system that represents one Seafile server (plus one API token).
 pub struct SeafileFileSystem {
     client: Arc<SeafileClient>,
-    /// 表示・ルートの名前用のエンドポイント名。
+    /// The endpoint name used for display and for the name of the root.
     label: String,
-    /// repo_id → ライブラリ情報。
+    /// repo_id → library information.
     repos: RwLock<HashMap<String, RepoMeta>>,
 }
 
@@ -120,7 +129,7 @@ impl SeafileFileSystem {
         &self.client
     }
 
-    // ─── ライブラリ情報 ──────────────────────────────────────────────
+    // ─── Library information ──────────────────────────────────────────
 
     fn remember(&self, repo_id: &str, meta: RepoMeta) {
         self.repos
@@ -137,7 +146,7 @@ impl SeafileFileSystem {
             .cloned()
     }
 
-    /// 控えがあればそれを、無ければ `repo_info` で引いて控える。
+    /// Returns the noted entry if there is one, otherwise looks it up with `repo_info` and notes it.
     fn repo_meta(&self, repo_id: &str) -> Result<RepoMeta, AppError> {
         if let Some(meta) = self.cached(repo_id) {
             return Ok(meta);
@@ -145,7 +154,7 @@ impl SeafileFileSystem {
         self.fetch_repo_meta(repo_id)
     }
 
-    /// 控えを使わず `repo_info` で引き直して控える。
+    /// Looks up again with `repo_info` without using the noted entry, and notes it.
     fn fetch_repo_meta(&self, repo_id: &str) -> Result<RepoMeta, AppError> {
         let repo = block_on_async(self.client.repo_info(repo_id))??;
         let meta = meta_of(&repo);
@@ -153,7 +162,8 @@ impl SeafileFileSystem {
         Ok(meta)
     }
 
-    /// 配下を操作してよいライブラリか確かめる。**暗号化ライブラリは拒否**（モジュール doc）。
+    /// Checks that the library may be operated on below it. **An encrypted library is rejected**
+    /// (see the module doc).
     fn ensure_open(&self, repo_id: &str) -> Result<RepoMeta, AppError> {
         let meta = self.repo_meta(repo_id)?;
         if meta.encrypted {
@@ -162,9 +172,10 @@ impl SeafileFileSystem {
         Ok(meta)
     }
 
-    // ─── 照会 ────────────────────────────────────────────────────────
+    // ─── Lookup ───────────────────────────────────────────────────────
 
-    /// 単一項目のメタデータ。配下は file detail → 404 なら dir detail（最大 2 往復）。
+    /// The metadata of a single item. Below a library: file detail → dir detail if that is 404 (at
+    /// most 2 round trips).
     fn stat(&self, path: &Path) -> Result<FileItem, AppError> {
         match parse_location(path) {
             SeafileLocation::Root => Ok(FileItem::new(
@@ -176,7 +187,8 @@ impl SeafileFileSystem {
                 0,
             )),
             SeafileLocation::Library { repo_id } => {
-                // 存在確認を兼ねるので控えを使わず引き直す。
+                // This doubles as an existence check, so look up again without using the noted
+                // entry.
                 let repo = block_on_async(self.client.repo_info(&repo_id))??;
                 let meta = meta_of(&repo);
                 self.remember(&repo_id, meta.clone());
@@ -190,18 +202,20 @@ impl SeafileFileSystem {
         self.ensure_open(repo_id)?;
         let dirent = match block_on_async(self.client.file_detail(repo_id, inner))? {
             Ok(d) => d,
-            // ファイルとしては無い＝フォルダーかもしれないので続ける。
+            // It does not exist as a file, i.e. it may be a folder, so continue.
             Err(AppError::PathNotFound(_)) => {
                 block_on_async(self.client.dir_detail(repo_id, inner))??
             }
-            // 権限・通信の失敗は潰さない（`try_exists` が「無い」と読み、無確認の転送へ進む）。
+            // A permission or communication failure is not swallowed (`try_exists` would read it
+            // as "does not exist" and proceed to a transfer without confirmation).
             Err(e) => return Err(e),
         };
         let (parent, _) = parent_and_name(inner);
         Ok(dirent_item(repo_id, &parent, dirent))
     }
 
-    /// 項目が在れば `Some`。**確認できなかった（403・通信断）は `Err` のまま**。
+    /// `Some` if the item exists. **If it could not be confirmed (403, a dropped connection) it stays
+    /// an `Err`.**
     fn lookup(&self, repo_id: &str, inner: &str) -> Result<Option<FileItem>, AppError> {
         match self.stat_inner(repo_id, inner) {
             Ok(item) => Ok(Some(item)),
@@ -214,9 +228,10 @@ impl SeafileFileSystem {
         Ok(self.lookup(repo_id, inner)?.is_some())
     }
 
-    // ─── 作成・改名の共通部 ──────────────────────────────────────────
+    // ─── Common part of create and rename ─────────────────────────────
 
-    /// 作成・改名の宛先が空いていることを確かめる。在れば `AlreadyExists`、確認できなければ `Err`。
+    /// Checks that the destination of a create / rename is free. `AlreadyExists` if it exists, `Err`
+    /// if it cannot be confirmed.
     fn ensure_free(&self, repo_id: &str, inner: &str) -> Result<(), AppError> {
         if self.dest_exists(repo_id, inner)? {
             return Err(AppError::AlreadyExists(to_fs_path(repo_id, inner)));
@@ -224,7 +239,7 @@ impl SeafileFileSystem {
         Ok(())
     }
 
-    // ─── 転送 ────────────────────────────────────────────────────────
+    // ─── Transfer ─────────────────────────────────────────────────────
 
     fn fileops(
         &self,
@@ -269,8 +284,8 @@ impl SeafileFileSystem {
         }
     }
 
-    /// 出所を引いて [`Source`] にする。無ければ `PathNotFound`（fileops は出所が無くても成功を
-    /// 返しうるので、事前に確かめる）。
+    /// Looks up the source and makes it a [`Source`]. `PathNotFound` if it does not exist (fileops
+    /// can return a success even if the source does not exist, so it is checked beforehand).
     fn source_of(&self, repo_id: &str, inner: &str) -> Result<Source, AppError> {
         let item = self.stat_inner(repo_id, inner)?;
         let (parent, name) = parent_and_name(inner);
@@ -283,7 +298,8 @@ impl SeafileFileSystem {
         })
     }
 
-    /// 競合ダイアログへ渡す比較材料。取れなかった側は空のまま渡す。
+    /// The comparison material handed to the conflict dialog. A side that could not be obtained is
+    /// passed empty.
     fn conflict_info(&self, source: &Source, existing: &FileItem, name: &str) -> ConflictInfo {
         ConflictInfo::new(
             name,
@@ -293,7 +309,8 @@ impl SeafileFileSystem {
         .with_dest_name(existing.name.clone())
     }
 
-    /// 「両方残す」で使う空き名を探す（`foo.txt` → `foo~1.txt`）。大小は区別する（`Exact`）。
+    /// Finds a free name to use for "keep both" (`foo.txt` → `foo~1.txt`). Case is distinguished
+    /// (`Exact`).
     fn pick_free_name(&self, repo_id: &str, dir: &str, name: &str) -> Result<String, AppError> {
         let mut taken = vec![name.to_string()];
         for _ in 0..KEEP_BOTH_MAX_ATTEMPTS {
@@ -306,8 +323,9 @@ impl SeafileFileSystem {
         Err(AppError::AlreadyExists(join_inner(dir, name)))
     }
 
-    /// 1 項目を転送する。`Ok(false)` は Skip。着地後の段階が失敗したときは、着地物の実際の
-    /// 名前をエラー詳細に含める（実宛先は捕捉しない＝Undo 対象外。他のクラウド FS と同じ）。
+    /// Transfers one item. `Ok(false)` is Skip. When a stage after the landing fails, the actual
+    /// name of the landed item is included in the error detail (the actual destination is not
+    /// captured, i.e. it is outside Undo; the same as the other cloud FSs).
     #[allow(clippy::too_many_arguments)]
     fn transfer_one(
         &self,
@@ -321,9 +339,10 @@ impl SeafileFileSystem {
     ) -> Result<bool, AppError> {
         let target_inner = join_inner(dst_dir, name);
 
-        // **自分自身・自分の配下への転送を弾く。衝突確認より前で。** 自分自身への移動を
-        // 上書きと読むと出所を消し、配下へのコピーは自分の中へ増殖し、配下への移動は
-        // sync-batch-move なら 500、fileops なら 520 になる（実測）。S3 と同じ判定。
+        // **Reject a transfer onto itself or into its own subtree, before the conflict check.**
+        // Reading a move onto itself as an overwrite would delete the source, a copy into the
+        // subtree would multiply inside itself, and a move into the subtree gives 500 with
+        // sync-batch-move and 520 with fileops (measurement). The same decision as S3.
         if source.repo_id == dst_repo {
             if target_inner == source.inner {
                 return Err(AppError::InvalidPath(
@@ -358,8 +377,9 @@ impl SeafileFileSystem {
                 ConflictResolution::Skip => return Ok(false),
                 ConflictResolution::Cancel => return Err(AppError::OperationCancelled),
                 ConflictResolution::Overwrite => {
-                    // フォルダーが絡む上書きは、既存の中身ごと消すことになり Explorer の
-                    // 「マージして 1 件ずつ尋ねる」と結果が別物になる（S3 と同じ判断）。
+                    // An overwrite that involves a folder would delete it together with the
+                    // existing contents, and the result would differ from Explorer's "merge and
+                    // ask one by one" (the same decision as S3).
                     if source.is_dir() || existing.is_dir() {
                         return Err(AppError::OverwriteUnsupported(name.to_string()));
                     }
@@ -374,12 +394,14 @@ impl SeafileFileSystem {
             return Err(AppError::OperationCancelled);
         }
 
-        // **同じ親フォルダー内の移動は fileops/move を使えない**: 実測で 400
-        // `The destination directory is the same as the source.`（`dest_names` による別名への
-        // 移動＝実質は改名）。改名として扱う。上書きも他経路と同じ「着地 → 古い宛先を削除 →
-        // 目的名へ改名」の順（宛先が在れば改名はサーバーが `target (1)` 等へ自動改名して
-        // 成功する＝実測。改名が失敗しても古い宛先は無傷。消した古い宛先はサーバーの
-        // ごみ箱に残る）。
+        // **A move within the same parent folder cannot use fileops/move**: measurement gives 400
+        // `The destination directory is the same as the source.` (a move to another name through
+        // `dest_names` is in effect a rename). It is treated as a rename. An overwrite also goes
+        // in the same order as the other routes, "landing → delete the old destination → rename
+        // to the target name" (if the destination exists, the server automatically renames the
+        // rename to `target (1)` or the like and it succeeds; measurement. Even if the rename
+        // fails, the old destination is unharmed. The old destination that was deleted remains in
+        // the server's trash).
         if verb == Verb::Move && source.repo_id == dst_repo && source.parent == dst_dir {
             let actual = self.rename_kind(dst_repo, &source.inner, source.kind(), &target)?;
             if !overwriting {
@@ -389,7 +411,7 @@ impl SeafileFileSystem {
                 return Ok(true);
             }
             if actual == target {
-                // 改名の間に既存が消えていた（競争）。消す物は無い。
+                // The existing item vanished during the rename (a race). There is nothing to delete.
                 return Ok(true);
             }
             block_on_async(self.client.delete_file(dst_repo, &target_inner))
@@ -407,16 +429,18 @@ impl SeafileFileSystem {
             return Ok(true);
         }
 
-        // 着地。宛先に同名が在ればサーバーが自動で別名にする（実測）ので、上書きでも既存は
-        // まだ無傷。
+        // Landing. If the same name exists at the destination the server automatically gives
+        // another name (measurement), so even for an overwrite the existing item is still
+        // unharmed.
         let landed_name = self.fileops(verb, source, dst_repo, dst_dir)?;
 
         if overwriting {
             if landed_name == target {
-                // 着地の間に既存が消えていた（競争）。着地物がそのまま目的名で、消す物は無い。
+                // The existing item vanished during the landing (a race). The landed item is already
+                // under the target name and there is nothing to delete.
                 return Ok(true);
             }
-            // 着地物が無事に在る**今**初めて古い宛先を消す。
+            // Only **now**, when the landed item is safely there, delete the old destination.
             block_on_async(self.client.delete_file(dst_repo, &target_inner))
                 .and_then(|r| r)
                 .map_err(|e| {
@@ -440,7 +464,8 @@ impl SeafileFileSystem {
         Ok(true)
     }
 
-    /// copy / move の共通ボディ。実宛先は捕捉しない（呼び出し側は空の実績を返す）。
+    /// The common body of copy / move. The actual destination is not captured (the caller returns
+    /// empty results).
     #[allow(clippy::too_many_arguments)]
     fn transfer_items(
         &self,
@@ -473,8 +498,8 @@ impl SeafileFileSystem {
                 };
                 self.ensure_open(&repo_id)?;
                 let source = self.source_of(&repo_id, &path)?;
-                // 宛先で名乗る名前（#1479）。衝突検出・「両方残す」・自己転送のガードがすべて
-                // これで決まる。
+                // The name it goes by at the destination (#1479). Conflict detection, "keep both"
+                // and the self-transfer guard are all decided by this.
                 let name = crate::domain::file_system::dest_name_at(dest_names, i, &source.name);
 
                 let outcome = self.transfer_one(
@@ -487,7 +512,7 @@ impl SeafileFileSystem {
                     cancellation_token,
                 );
                 if outcome? {
-                    // 実際に送った項目だけ控える（スキップは入らない。#1387）。
+                    // Note only the items that were actually sent (skips are not included; #1387).
                     sent.push(src.clone());
                     emit_progress(progress_callback, &name, i, total);
                 }
@@ -496,12 +521,13 @@ impl SeafileFileSystem {
         })()
     }
 
-    /// 1 項目を削除する（種別に応じて file / dir エンドポイント）。
+    /// Deletes one item (the file / dir endpoint according to the kind).
     fn delete_one(&self, path: &Path) -> Result<(), AppError> {
         let SeafileLocation::Item { repo_id, path } = parse_location(path) else {
             return Err(reject_library_level("delete"));
         };
-        // 実測: file エンドポイントは無いものでも 200 を返す。種別の判定を兼ねて存在を確かめる。
+        // Measurement: the file endpoint returns 200 even for something that does not exist. The
+        // existence is checked, which doubles as the decision of the kind.
         let item = self.stat_inner(&repo_id, &path)?;
         if item.is_dir() {
             block_on_async(self.client.delete_dir(&repo_id, &path))?
@@ -511,15 +537,16 @@ impl SeafileFileSystem {
     }
 }
 
-// ─── 部品 ────────────────────────────────────────────────────────────────
+// ─── Parts ────────────────────────────────────────────────────────────────
 
 fn is_cancelled(token: Option<&AtomicBool>) -> bool {
     token.map(|t| t.load(Ordering::Relaxed)).unwrap_or(false)
 }
 
-/// 暗号化ライブラリの拒否。`InvalidPath` を選ぶのは、`ErrorDetail`（キー＋引数を表示時に解決）を
-/// 運べて「この場所では操作できない」の意味に最も近いため（`PermissionDenied` は `String` で
-/// 翻訳できない）。
+/// The rejection of an encrypted library. `InvalidPath` is chosen because it can carry an
+/// `ErrorDetail` (a key + arguments resolved at display time) and is closest in meaning to "this
+/// cannot be operated on at this location" (`PermissionDenied` is a `String` and cannot be
+/// translated).
 fn encrypted_error(library_name: &str) -> AppError {
     AppError::InvalidPath(ErrorDetail::key_with(
         ENCRYPTED_LIBRARY_KEY,
@@ -527,7 +554,8 @@ fn encrypted_error(library_name: &str) -> AppError {
     ))
 }
 
-/// 競争でサーバーが要求と違う名前を付けたことの報告。**サーバー上には自動改名の項目が残る**。
+/// The report that, through a race, the server gave a name different from the request. **The
+/// automatically renamed item remains on the server.**
 fn server_renamed_error(requested: &str, actual: &str) -> AppError {
     AppError::AlreadyExists(format!(
         "{requested}: the name was taken concurrently, so the server named it '{actual}' \
@@ -535,7 +563,8 @@ fn server_renamed_error(requested: &str, actual: &str) -> AppError {
     ))
 }
 
-/// 着地後の段階（古い宛先の削除・改名）が失敗したときの報告。着地物の実際の名前を残す。
+/// The report for when a stage after the landing (deleting the old destination, renaming) fails.
+/// It keeps the actual name of the landed item.
 fn landed_remains(landed_name: &str, step: &str, cause: &AppError) -> AppError {
     AppError::Io(std::io::Error::other(format!(
         "{step} failed: {cause}; the transferred item remains on the server as '{landed_name}'"
@@ -588,7 +617,7 @@ fn dirent_item(repo_id: &str, parent_inner: &str, dirent: SeafileDirent) -> File
     )
 }
 
-/// 件数ベースの進捗を通知する（fileops はバイト進捗を返さないため 0 を入れる）。
+/// Reports count-based progress (fileops does not return byte progress, so 0 is put in).
 fn emit_progress(
     callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
     name: &str,
@@ -614,7 +643,7 @@ fn unsupported(message: &str) -> AppError {
     ))
 }
 
-// ─── FileSystem トレイト実装 ───────────────────────────────────────────────
+// ─── FileSystem trait implementation ──────────────────────────────────────
 
 impl FileSystem for SeafileFileSystem {
     fn list_directory(
@@ -627,7 +656,8 @@ impl FileSystem for SeafileFileSystem {
             return Err(AppError::OperationCancelled);
         }
         let (repo_id, inner) = match parse_location(path) {
-            // ルートはライブラリ一覧。同名のライブラリは別の path（repo_id）で別行に出す。
+            // The root is the library list. Libraries with the same name appear on separate rows
+            // with different paths (repo_id).
             SeafileLocation::Root => {
                 let repos = block_on_async(self.client.list_repos())??;
                 let mut items = Vec::with_capacity(repos.len());
@@ -643,7 +673,8 @@ impl FileSystem for SeafileFileSystem {
             SeafileLocation::Item { repo_id, path } => (repo_id, path),
         };
 
-        // 暗号化ライブラリの dir は 200 の空配列（実測）。空フォルダーに化けさせない。
+        // The dir of an encrypted library is a 200 with an empty array (measurement). Do not let it
+        // turn into an empty folder.
         self.ensure_open(&repo_id)?;
         let dirents = block_on_async(self.client.list_dir(&repo_id, &inner))??;
         if is_cancelled(cancel) {
@@ -661,13 +692,13 @@ impl FileSystem for SeafileFileSystem {
         self.try_exists(path).unwrap_or(false)
     }
 
-    /// `stat` の失敗を「無い」に畳まない（#2139）。404 は `PathNotFound` に写っているので
-    /// それだけ `Ok(false)`。403・タイムアウトは `Err` のまま上げる。
+    /// Does not fold a failure of `stat` into "does not exist" (#2139). A 404 is mapped to
+    /// `PathNotFound`, so only that gives `Ok(false)`. A 403 or a timeout is raised as an `Err`.
     fn try_exists(&self, path: &Path) -> Result<bool, AppError> {
         exists_from_lookup(self.stat(path))
     }
 
-    /// Seafile は大小を区別する（`a.txt` と `A.txt` が共存する。実測）。
+    /// Seafile distinguishes case (`a.txt` and `A.txt` coexist; measurement).
     fn name_equivalence(&self) -> NameEquivalence {
         NameEquivalence::Exact
     }
@@ -680,8 +711,9 @@ impl FileSystem for SeafileFileSystem {
         self.stat(path)
     }
 
-    /// ライブラリ（`/<repo_id>`）はライブラリ名。それ以外は `None`（既定の表示へ落とす）。
-    /// 表示のたびに通信しないよう**控え済みのときだけ**答える（一覧・`get_item` で控える）。
+    /// For a library (`/<repo_id>`) it is the library name. Otherwise `None` (fall back to the
+    /// default display). So as not to communicate on every display, it answers **only when the
+    /// entry is already noted** (noted by the listing and `get_item`).
     fn get_display_name(&self, path: &Path) -> Option<String> {
         match parse_location(path) {
             SeafileLocation::Library { repo_id } => self.cached(&repo_id).map(|m| m.name),
@@ -709,17 +741,18 @@ impl FileSystem for SeafileFileSystem {
         Some(self)
     }
 
-    /// クライアントごと無効化する（#1593）。API トークンをクライアントが保持しているので、
-    /// ここを塞がないと、キャッシュから外したあともタブや実行中ジョブが掴んだ `Arc` で操作を
-    /// 続けられてしまう。
+    /// Invalidates the client as a whole (#1593). The client holds the API token, so unless this is
+    /// closed off, a tab or a running job could continue operating through the `Arc` it grabbed even
+    /// after it was removed from the cache.
     fn retire(&self) {
         self.client.retire();
     }
 }
 
-// ─── Web で開く ──────────────────────────────────────────────────────────
+// ─── Open on the web ──────────────────────────────────────────────────────
 
-/// URL のパス部のセグメントをパーセントエンコードして `/` で連結する（先頭にも `/`）。
+/// Percent-encodes the segments of the path part of a URL and joins them with `/` (also with a
+/// leading `/`).
 fn encode_path(inner: &str) -> String {
     inner
         .split('/')
@@ -729,8 +762,9 @@ fn encode_path(inner: &str) -> String {
 }
 
 impl WebOpenableFileSystem for SeafileFileSystem {
-    /// ファイル `{origin}/lib/{repo_id}/file{path}`、フォルダー `{origin}/library/{repo_id}/{名前}{path}`、
-    /// ライブラリ `{origin}/library/{repo_id}/{名前}/`、ルート `{origin}/`（未ログインならログイン画面へ）。
+    /// A file is `{origin}/lib/{repo_id}/file{path}`, a folder is
+    /// `{origin}/library/{repo_id}/{name}{path}`, a library is `{origin}/library/{repo_id}/{name}/`,
+    /// and the root is `{origin}/` (to the login screen if not signed in).
     fn browser_url(&self, path: &Path) -> Result<String, AppError> {
         let origin = self.client.endpoint().origin();
         match parse_location(path) {
@@ -765,13 +799,14 @@ impl WebOpenableFileSystem for SeafileFileSystem {
     }
 }
 
-// ─── WritableFileSystem トレイト実装 ──────────────────────────────────────
+// ─── WritableFileSystem trait implementation ──────────────────────────────
 
 impl WritableFileSystem for SeafileFileSystem {
-    /// `parent_path` の直下に `name` のフォルダーを作る。
+    /// Creates a folder named `name` directly under `parent_path`.
     ///
-    /// 実測: mkdir は同名が在っても失敗せず `name (1)` で成功する。事前に宛先を確かめ、返った
-    /// `obj_name` が要求と違えば（競争）黙って成功にせず `AlreadyExists` で報告する。
+    /// Measurement: mkdir does not fail even if the same name exists but succeeds as `name (1)`. The
+    /// destination is checked beforehand, and if the returned `obj_name` differs from the request
+    /// (a race) it is reported as `AlreadyExists` instead of being silently turned into a success.
     fn create_dir_impl(
         &self,
         parent_path: &Path,
@@ -796,13 +831,14 @@ impl WritableFileSystem for SeafileFileSystem {
     }
 
     fn supports_native_transfer(&self) -> bool {
-        // fileops/copy|move でサーバー側に転送できる。
+        // It can transfer on the server side with fileops/copy|move.
         true
     }
 
-    /// 事前確認（`ensure_free`）で既存を避け、競争で同名が現れてサーバーが自動改名した場合も、
-    /// 今作ったばかりの空ファイルを削除して `AlreadyExists` を返す＝既存を変えず、改名された
-    /// 実体も残さない（#2627）。
+    /// It avoids an existing item with the up-front check (`ensure_free`), and even when the same
+    /// name appears through a race and the server renames automatically, it deletes the empty
+    /// file that was just created and returns `AlreadyExists` — it neither changes the existing
+    /// item nor leaves the renamed actual item behind (#2627).
     fn supports_exclusive_create(&self) -> bool {
         true
     }
@@ -825,8 +861,8 @@ impl WritableFileSystem for SeafileFileSystem {
         self.ensure_free(&repo_id, &inner)?;
         let actual = block_on_async(self.client.create_file(&repo_id, &inner))??;
         if actual != base_name {
-            // サーバーが `x (1).ext` として作ってしまった空ファイルを取り消す。取り消せなければ、
-            // 残った名前を伝える従来のエラーにする。
+            // Cancel the empty file that the server created anyway as `x (1).ext`. If it cannot be
+            // canceled, use the conventional error that tells the name that remained.
             let renamed_inner = join_inner(&parent_inner, &actual);
             return Err(
                 match block_on_async(self.client.delete_file(&repo_id, &renamed_inner)) {
@@ -838,12 +874,14 @@ impl WritableFileSystem for SeafileFileSystem {
         Ok(PathBuf::from(to_fs_path(&repo_id, &inner)))
     }
 
-    /// 改名。ファイルとフォルダーでエンドポイントが別（種別は `get_item` で判定）。
+    /// Rename. Files and folders have different endpoints (the kind is decided with `get_item`).
     ///
-    /// 実測: 既存名への改名は失敗せず自動改名で成功するので、事前に宛先を確かめる。大小だけの
-    /// 改名（`a.txt` → `A.txt`）は `Exact` の比較で別名なので、`A.txt` の存在だけを見る（現名の
-    /// `a.txt` に自分自身でヒットしない。サーバーは大小を区別する）。現名と完全に同じ名前への
-    /// 改名は何もしない（送ると自動改名される）。
+    /// Measurement: renaming to an existing name does not fail but succeeds by an automatic rename,
+    /// so the destination is checked beforehand. A rename that changes only the case (`a.txt` →
+    /// `A.txt`) is a different name under the `Exact` comparison, so only the existence of
+    /// `A.txt` is looked at (the current name `a.txt` does not hit the item itself; the server
+    /// distinguishes case). A rename to a name exactly the same as the current one does nothing
+    /// (sending it would trigger an automatic rename).
     fn rename(&self, target: &Path, new_name: &str, _owner: Option<isize>) -> Result<(), AppError> {
         let SeafileLocation::Item { repo_id, path } = parse_location(target) else {
             return Err(reject_library_level("rename"));
@@ -860,9 +898,10 @@ impl WritableFileSystem for SeafileFileSystem {
         Ok(())
     }
 
-    /// 削除物はサーバー側のライブラリのごみ箱へ入る。**単一項目の恒久削除 API は無い**ので、
-    /// 「ごみ箱を経由しない恒久削除」を宣言しない（[`supports_permanent_delete`] は既定の偽。
-    /// UI は恒久削除を要求せず通常削除へ倒す）。
+    /// Deleted items go into the library's trash on the server side. **There is no API for the
+    /// permanent deletion of a single item**, so "permanent deletion that bypasses the trash" is
+    /// not declared ([`supports_permanent_delete`] is the default false. The UI does not request a
+    /// permanent deletion and falls back to a normal deletion).
     ///
     /// [`supports_permanent_delete`]: WritableFileSystem::supports_permanent_delete
     fn delete_items(
@@ -873,13 +912,15 @@ impl WritableFileSystem for SeafileFileSystem {
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&AtomicBool>,
     ) -> Result<Vec<TrashedItem>, AppError> {
-        // ごみ箱内パスは捕捉できない → 空 Vec を返し非可逆（Undo 対象外）とする。
+        // The path inside the trash cannot be captured → return an empty Vec and treat it as
+        // irreversible (outside Undo).
         self.delete_items_partial(paths, names, owner, progress_callback, cancellation_token)
             .1
             .map(|()| Vec::new())
     }
 
-    /// 失敗しても消せた分の実績を返す（#1764）。1 件ずつ消すので途中で落ちてもそこまでは消えている。
+    /// Even on failure, returns the results for what could be deleted (#1764). Items are deleted one
+    /// by one, so even if it fails midway, everything up to that point is deleted.
     fn delete_items_partial(
         &self,
         paths: &[PathBuf],
@@ -911,10 +952,11 @@ impl WritableFileSystem for SeafileFileSystem {
         )
     }
 
-    /// 恒久削除は持たない（`supports_permanent_delete` は偽。削除はライブラリのごみ箱へ入り、
-    /// 単一項目を恒久削除する API が無い）。`delete_items_partial` と対で override しておく
-    /// （#1764 の対の規約）——既定の非 partial 版への委譲に任せず、何も消していないことを
-    /// 実績つきで明示する。
+    /// It has no permanent deletion (`supports_permanent_delete` is false. Deletion goes into the
+    /// library's trash, and there is no API that permanently deletes a single item). It is
+    /// overridden as a pair with `delete_items_partial` (the pairing convention of #1764) — rather
+    /// than leaving it to the delegation to the default non-partial version, it states with
+    /// results that nothing was deleted.
     fn delete_items_permanently_partial(
         &self,
         _paths: &[PathBuf],
@@ -1000,7 +1042,8 @@ impl WritableFileSystem for SeafileFileSystem {
             cancellation_token,
             &mut server_copied,
         );
-        // サーバー内コピーなので着地は名指せない。実際に送った項目だけを報せる（#1387）。
+        // It is a copy within the server, so the landing cannot be named. Only the items that were
+        // actually sent are reported (#1387).
         (
             NativeCopyOutcome {
                 server_copied: Some(server_copied),
@@ -1034,8 +1077,9 @@ impl WritableFileSystem for SeafileFileSystem {
         (NativeCopyOutcome::default(), result)
     }
 
-    /// `dest_dir` の直下に `new_name` で複製する。fileops で着地させ、サーバーが付けた名前
-    /// （同じ親なら `x (1)`）が `new_name` と違えば `new_name` へ改名する（呼び出し規約どおりの名前）。
+    /// Duplicates directly under `dest_dir` as `new_name`. It lands with fileops, and if the name
+    /// the server gave (`x (1)` for the same parent) differs from `new_name`, it renames to
+    /// `new_name` (the name as the calling convention requires).
     fn duplicate_item(
         &self,
         src: &Path,

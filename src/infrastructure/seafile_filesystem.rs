@@ -1,46 +1,54 @@
-//! Seafile Web API の接続型ファイルシステム（#2537）。`seafile://`（HTTPS）/ `seafilehttp://`（平文 HTTP）。
+//! Connection file system for the Seafile Web API (#2537). `seafile://` (HTTPS) / `seafilehttp://`
+//! (plain HTTP).
 //!
-//! # 基盤を使わず直接実装する理由
+//! # Why it is implemented directly without a foundation
 //!
-//! `docs/dev/development/filesystem_requirements.md` §1 の判断フローに従い、S3（#407）・
-//! WebDAV（#870）と同じく `FileSystem` / `WritableFileSystem` を直接実装し、非同期 reqwest を
-//! [`block_on_async`](crate::infrastructure::async_utils::block_on_async) で同期契約へ橋渡しする。
+//! Following the decision flow in §1 of `docs/dev/development/filesystem_requirements.md`, like S3
+//! (#407) and WebDAV (#870), it implements `FileSystem` / `WritableFileSystem` directly and bridges
+//! async reqwest to the synchronous contract with
+//! [`block_on_async`](crate::infrastructure::async_utils::block_on_async).
 //!
-//! - クラウド基盤①（`RestCloudFileSystem`）は OAuth 前提で、Seafile の「ユーザー名＋パスワード
-//!   （＋2FA）で API トークンを得る」認証に合わない。
-//! - 接続型基盤③（`ConnectionFileSystem`）は非 HTTP のステートフル接続用。
+//! - The cloud foundation (1) (`RestCloudFileSystem`) presupposes OAuth and does not fit Seafile's
+//!   authentication, which obtains an API token with a user name + password (+ 2FA).
+//! - The connection foundation (3) (`ConnectionFileSystem`) is for non-HTTP stateful connections.
 //!
-//! # 資格情報はトークンだけ
+//! # The credentials are the token only
 //!
-//! 保存するのは `Credential::ApiToken { username, token }` だけで、**パスワードは保存しない**。
-//! 2FA が有効な利用者ではパスワードを再利用できないうえ、トークンは利用者ごとに 1 本で何度
-//! ログインしても同じ値になる（実測）。そのため接続を削除してもトークンをサーバー側で失効
-//! させない（失効させると同じ利用者の他クライアントまでログアウトする）。
+//! Only `Credential::ApiToken { username, token }` is stored, and **the password is not stored**.
+//! A user with 2FA enabled cannot reuse the password, and the token is one per user and has the same
+//! value no matter how many times one logs in (measurement). For that reason, deleting a connection
+//! does not revoke the token on the server (revoking it would also log the same user out of their
+//! other clients).
 //!
-//! # ライブラリは repo_id で識別する
+//! # A library is identified by repo_id
 //!
-//! 境界パスは `/<repo_id>/<ライブラリ内パス>`（`/` ＝ライブラリ一覧）。**同名のライブラリが
-//! 並ぶ**（自分で同名を作れる・共有された物が自分の物と同名になる。実測）ので、ライブラリ名では
-//! 識別できない。名前は表示にだけ使う。
+//! The boundary path is `/<repo_id>/<path inside the library>` (`/` = the library list).
+//! **Libraries with the same name can be listed side by side** (one can create the same name
+//! oneself, and a shared library can have the same name as one's own; measurement), so a library
+//! cannot be identified by its name. The name is used only for display.
 //!
-//! # 衝突でサーバーが黙って改名する（実測）
+//! # On a conflict the server silently renames (measurement)
 //!
-//! 作成・改名・コピー・移動は、同名が在っても**失敗せず `x (1)` のように改名して成功する**
-//! （応答の `obj_name` が実際の名前）。アップロードも `replace=0` なら別名になる。API の成否で
-//! 衝突を検知できないので、FS 側で**事前に宛先の存在を確かめる**方針とする。本モジュールの
-//! クライアントは実際に着地した名前をそのまま返す責務までを負い、要求した名前との食い違い
-//! （競争で改名された）を黙って成功にしないのは呼び出し側（FS 実装）の仕事。
+//! Creating, renaming, copying and moving **do not fail but succeed by renaming, as in `x (1)`**,
+//! even when the same name exists (the `obj_name` of the response is the actual name). An upload
+//! also lands under another name with `replace=0`. A conflict cannot be detected from the success
+//! of the API, so the policy is for the FS side to **check beforehand that the destination exists**.
+//! The client of this module is responsible only for returning the name that actually landed, as
+//! is; not silently turning a mismatch with the requested name (renamed by a race) into a success
+//! is the job of the caller (the FS implementation).
 //!
-//! # モジュール構成
+//! # Module layout
 //!
-//! - [`path`] — 境界パス `/<repo_id>/<パス>` と (repo_id, ライブラリ内パス) の相互変換。
-//! - [`error`] — HTTP ステータスと本文（`error_msg` / `detail` / `non_field_errors`）の
-//!   [`AppError`](crate::domain::error::AppError) 写像。
-//! - [`filesystem`] — `FileSystem` / `WritableFileSystem` の実装。
-//! - [`client`] — reqwest 上の薄い Seafile クライアント（トークン認証・各 API）。
-//! - [`transfer`] — 同期 `Read`/`Write` と非同期 HTTP を橋渡しする転送ストリーム。
-//! - `repository` — 接続プロファイル（JSON）と API トークン（DPAPI）の永続化。
-//! - `connections` — 接続の共有ホルダー（ログイン・登録・スキーム解決・`ConnectionRegistry`）。
+//! - [`path`] — Mutual conversion between the boundary path `/<repo_id>/<path>` and (repo_id, path
+//!   inside the library).
+//! - [`error`] — The mapping of the HTTP status and body (`error_msg` / `detail` /
+//!   `non_field_errors`) to [`AppError`](crate::domain::error::AppError).
+//! - [`filesystem`] — The implementation of `FileSystem` / `WritableFileSystem`.
+//! - [`client`] — A thin Seafile client on top of reqwest (token authentication, each API).
+//! - [`transfer`] — The transfer streams that bridge synchronous `Read`/`Write` and async HTTP.
+//! - `repository` — Persistence of connection profiles (JSON) and API tokens (DPAPI).
+//! - `connections` — The shared holder of connections (login, registration, scheme resolution,
+//!   `ConnectionRegistry`).
 
 pub mod client;
 pub mod error;

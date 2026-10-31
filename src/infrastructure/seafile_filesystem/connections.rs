@@ -1,27 +1,30 @@
-//! Seafile 接続の共有ホルダー（#2537）。
+//! The shared holder of Seafile connections (#2537).
 //!
-//! アプリ全体で 1 インスタンスを [`Arc`] 共有し、スキーム解決（[`FileSystem`] の取得）と
-//! 接続プロファイル／資格情報の永続化を集約する。S3 の
-//! [`S3Connections`](crate::infrastructure::s3_filesystem::S3Connections) と同型で、HTTP のため
-//! 接続プールは持たない。
+//! One instance is shared across the whole app through an [`Arc`], and it consolidates scheme
+//! resolution (obtaining a [`FileSystem`]) and the persistence of connection profiles and
+//! credentials. It has the same shape as S3's
+//! [`S3Connections`](crate::infrastructure::s3_filesystem::S3Connections), and because it is HTTP
+//! it has no connection pool.
 //!
-//! # エンドポイント同一性
+//! # Endpoint identity
 //!
-//! **(scheme, host, port, ユーザー)** で識別する。ユーザーは Seafile のログイン名（メール
-//! アドレス）。同じサーバーを複数アカウントで同時に使えるようにするため identity に含める。
+//! Identified by **(scheme, host, port, user)**. The user is the Seafile login name (an email
+//! address). It is included in the identity so that the same server can be used by several accounts
+//! at the same time.
 //!
-//! # 保存するのはトークンだけ
+//! # Only the token is stored
 //!
-//! 永続化・キャッシュに載る資格情報は [`Credential::ApiToken`] のみ。パスワードは
-//! [`login`](SeafileConnections::login) の引数として通り過ぎるだけで、`register` には型として
-//! 渡らない。**接続の削除でもサーバー側のトークンは失効させない**: トークンは利用者ごとに
-//! 1 本で何度ログインしても同じ値になる（実測）ため、失効させると同じ利用者の他クライアント
-//! （デスクトップ同期クライアントなど）までログアウトされる。
+//! The only credential that goes into persistence and the cache is [`Credential::ApiToken`]. The
+//! password merely passes through as an argument of [`login`](SeafileConnections::login) and never
+//! reaches `register` as a type. **Deleting a connection does not revoke the token on the server
+//! either**: the token is one per user and has the same value no matter how many times one logs
+//! in (measurement), so revoking it would also log the same user out of their other clients (such
+//! as the desktop sync client).
 //!
 //! # TLS
 //!
-//! 証明書は Windows / rustls の通常の検証に委ねる。自己署名の HTTPS は対象外で、
-//! 開発用途は平文 `seafilehttp://` を使う。
+//! Certificates are left to the normal verification of Windows / rustls. Self-signed HTTPS is out
+//! of scope, and for development the plain `seafilehttp://` is used.
 
 use crate::domain::connection_profile::ConnectionProfile;
 use crate::domain::connection_registry::ConnectionRegistry;
@@ -38,30 +41,32 @@ use crate::infrastructure::seafile_filesystem::repository::SeafileConnectionRepo
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
-/// `seafile://` / `seafilehttp://` のスキーム文字列を `secure` から返す。
+/// Returns the scheme string, `seafile://` / `seafilehttp://`, from `secure`.
 pub(crate) fn scheme_str(secure: bool) -> &'static str {
     if secure { "seafile" } else { "seafilehttp" }
 }
 
-/// `secure` に応じた既定ポート（HTTPS 443 / HTTP 80）。
+/// The default port according to `secure` (HTTPS 443 / HTTP 80).
 pub fn default_port(secure: bool) -> u16 {
     SeafileEndpoint::default_port(secure)
 }
 
-/// (secure, host, port, ユーザー) から Seafile のエンドポイントプロファイルを組み立てる。
+/// Builds a Seafile endpoint profile from (secure, host, port, user).
 ///
-/// ユーザーを **`username` と `path` の両方**に入れる。`username` は生のユーザー名で、表示・
-/// resolve の照合に使う。`path` は [`ConnectionProfile::credential_key`] が
-/// `scheme/host/port/path` からしかキーを作らないため——ここに入れないと、同じサーバーの別
-/// アカウントが**同じ DPAPI ファイルを奪い合う**。
+/// The user goes into **both `username` and `path`**. `username` is the raw user name, used for
+/// display and for matching in resolve. `path` is there because
+/// [`ConnectionProfile::credential_key`] builds the key only from `scheme/host/port/path` — without
+/// it, different accounts on the same server would **fight over the same DPAPI file**.
 ///
-/// `path` には生のユーザー名でなく、**可逆で英数字だけの符号化**（`u` + UTF-8 の小文字 hex）を
-/// 入れる。`credential_key` は英数字と `-` 以外を `_` に潰すので、生のまま入れると
-/// `john.doe@corp` と `john_doe@corp`（`john+doe@corp` も）が同じキーになり、片方の登録が
-/// もう片方のトークンを上書きし、resolve で別人の FS が返る。
+/// `path` gets not the raw user name but a **reversible, alphanumeric-only encoding** (`u` + the
+/// lowercase hex of the UTF-8). `credential_key` flattens everything other than alphanumerics and
+/// `-` into `_`, so putting it in raw would make `john.doe@corp` and `john_doe@corp` (and
+/// `john+doe@corp` too) the same key, the registration of one would overwrite the token of the
+/// other, and resolve would return another person's FS.
 ///
-/// Seafile の接続 identity を決める**単一ソース**。接続管理 UI は編集で接続先が置き換わったかを
-/// [`ConnectionProfile::same_endpoint`] で判定するため、ここから作ったプロファイルを使う。
+/// The **single source** that decides the connection identity of Seafile. The connection-management
+/// UI decides with [`ConnectionProfile::same_endpoint`] whether an edit replaced the connection
+/// target, so use a profile built from here.
 pub fn endpoint_profile(host: &str, port: u16, user: &str, secure: bool) -> ConnectionProfile {
     ConnectionProfile {
         scheme: scheme_str(secure).to_string(),
@@ -75,16 +80,17 @@ pub fn endpoint_profile(host: &str, port: u16, user: &str, secure: bool) -> Conn
     }
 }
 
-/// [`SeafileConnections::login`] の結果。
+/// The result of [`SeafileConnections::login`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoginOutcome {
-    /// ログイン成功。API トークン。
+    /// Login succeeded. The API token.
     Token(String),
-    /// 2FA が有効で、ワンタイムコードが必要。
+    /// 2FA is enabled and a one-time code is required.
     OtpRequired,
 }
 
-/// 保存済み／登録済みの資格情報から API トークンを取り出す。`ApiToken` 以外は未設定扱い。
+/// Extracts the API token from saved / registered credentials. Anything other than `ApiToken` is
+/// treated as not set.
 fn api_token(credential: Option<&Credential>, endpoint: &str) -> Result<String, AppError> {
     match credential {
         Some(Credential::ApiToken { token, .. }) => Ok(token.clone()),
@@ -92,12 +98,13 @@ fn api_token(credential: Option<&Credential>, endpoint: &str) -> Result<String, 
     }
 }
 
-/// Seafile 接続の共有ホルダー。
+/// The shared holder of Seafile connections.
 pub struct SeafileConnections {
-    /// プロファイル（JSON）／資格情報（DPAPI）の永続化。
+    /// Persistence of profiles (JSON) / credentials (DPAPI).
     repository: SeafileConnectionRepository,
-    /// エンドポイント（`credential_key`）→ 生成済み [`FileSystem`] のキャッシュ。
-    /// 値の [`Registration`] は、そのインスタンスを作った登録内容（#2885）。
+    /// A cache of endpoint (`credential_key`) → generated [`FileSystem`].
+    /// The [`Registration`] in the value is the registration content that built that instance
+    /// (#2885).
     cache: RwLock<HashMap<String, CachedFileSystem<dyn FileSystem>>>,
 }
 
@@ -108,7 +115,7 @@ impl Default for SeafileConnections {
 }
 
 impl SeafileConnections {
-    /// 既定パスのリポジトリでホルダーを構築する。
+    /// Builds the holder with the repository at the default paths.
     pub fn new() -> Self {
         Self {
             repository: SeafileConnectionRepository::new(),
@@ -116,7 +123,7 @@ impl SeafileConnections {
         }
     }
 
-    /// テスト用: 一時パスのリポジトリを注入して構築する（実データを汚さない）。
+    /// For tests: builds by injecting a repository at temporary paths (does not pollute real data).
     #[cfg(test)]
     pub(super) fn with_repository(repository: SeafileConnectionRepository) -> Self {
         Self {
@@ -125,7 +132,7 @@ impl SeafileConnections {
         }
     }
 
-    /// テスト用: 既定パスのホルダーを `Arc` で返す（配線テストのダミー用）。
+    /// For tests: returns a holder at the default paths as an `Arc` (a dummy for wiring tests).
     #[cfg(test)]
     pub(crate) fn for_test() -> Arc<Self> {
         Arc::new(Self::new())
@@ -147,7 +154,7 @@ impl SeafileConnections {
         )
     }
 
-    /// プロファイルとトークンから [`FileSystem`] を構築する（この時点では接続しない）。
+    /// Builds a [`FileSystem`] from the profile and the token (it does not connect at this point).
     fn build_fs(
         profile: &ConnectionProfile,
         credential: Option<&Credential>,
@@ -160,11 +167,11 @@ impl SeafileConnections {
         Ok(Arc::new(SeafileFileSystem::new(Arc::new(client), label)))
     }
 
-    /// ユーザー名とパスワード（と任意のワンタイムコード）で API トークンを得る。
+    /// Obtains an API token with a user name and password (and an optional one-time code).
     ///
-    /// 2FA が有効でコードが無いときは [`LoginOutcome::OtpRequired`] を返す（呼び出し側が
-    /// コード欄を出して再度呼ぶ）。資格情報・コードの拒否は
-    /// [`AppError::AuthenticationError`]（詳細にサーバーの文言）。
+    /// When 2FA is enabled and there is no code, it returns [`LoginOutcome::OtpRequired`] (the
+    /// caller shows a code field and calls again). A rejection of the credentials or the code is
+    /// [`AppError::AuthenticationError`] (with the server's message as the detail).
     pub fn login(
         &self,
         host: &str,
@@ -184,10 +191,10 @@ impl SeafileConnections {
         }
     }
 
-    /// トークンを事前検証する（`ping` を 1 回叩く）。
+    /// Verifies the token in advance (hits `ping` once).
     ///
-    /// [`register`](Self::register) は遅延接続のため、接続ダイアログのフローでは register の前に
-    /// 本関数で確かめ、失敗なら保存・キャッシュを避ける。
+    /// [`register`](Self::register) connects lazily, so in the flow of the connection dialog this
+    /// function checks before register, and on failure saving and caching are avoided.
     pub fn probe_auth(
         &self,
         host: &str,
@@ -200,20 +207,22 @@ impl SeafileConnections {
         Ok(())
     }
 
-    /// 接続の確立後に呼ぶ: プロファイル（＋任意でトークン）を永続化し、[`FileSystem`] を
-    /// 生成してキャッシュし、それを返す。
+    /// Called after a connection is established: persists the profile (plus the token, optionally),
+    /// generates and caches a [`FileSystem`], and returns it.
     ///
-    /// `profile` は [`endpoint_profile`] で作ったもの。`credential` は
-    /// [`Credential::ApiToken`] でなければならない（パスワードはここへ渡らない）。
-    /// `save` が偽なら**以前保存したトークンファイルを削除する**（「保存しない」は状態の宣言で、
-    /// 残すと編集でチェックを外しても古いトークンで自動再接続できてしまう）。
+    /// `profile` is one built with [`endpoint_profile`]. `credential` must be a
+    /// [`Credential::ApiToken`] (the password never reaches here). If `save` is false, **the token
+    /// file saved earlier is deleted** ("do not save" is a declaration of state, and if it were
+    /// left, even unchecking the box in an edit would let it reconnect automatically with the old
+    /// token).
     pub fn register(
         &self,
         profile: &ConnectionProfile,
         credential: Credential,
         save: bool,
     ) -> Result<Arc<dyn FileSystem>, AppError> {
-        // 先に FS を組み立てて種別を検査し、ApiToken 以外では何も永続化しない。
+        // Build the FS first and check the kind, so that nothing is persisted for anything other
+        // than ApiToken.
         let fs = Self::build_fs(profile, Some(&credential))?;
         let registration = Registration {
             username: profile.username.clone(),
@@ -228,11 +237,11 @@ impl SeafileConnections {
             self.repository.delete_credential(&profile)?;
         }
         let key = profile.credential_key();
-        // 登録内容が変わったときだけ置き換えて旧を retire する（#2885）。同じなら既存を返す
-        // ——トークンは利用者ごとに 1 本なので、ログインし直しても登録内容は変わらない。
-        // 置き換えると、旧インスタンスを握る実行中のジョブが次のファイルで落ちる。
-        // 確かめと挿入は 1 つのロックの中で行う（間に `resolve` が挿入した FS を黙って
-        // retire しない）。
+        // Replace and retire the old one only when the registration content has changed (#2885). If
+        // it is the same, return the existing one — the token is one per user, so logging in again
+        // does not change the registration content. Replacing would make a running job that holds
+        // the old instance fail at its next file. The check and the insertion are done inside one
+        // lock (so that an FS that `resolve` inserted in between is not silently retired).
         let mut cache = self.cache.write().unwrap();
         if let Some((cached, existing)) = cache.get(&key)
             && *existing == registration
@@ -242,25 +251,28 @@ impl SeafileConnections {
         let replaced = cache.insert(key, (fs.clone(), registration));
         drop(cache);
         if let Some((old, _)) = replaced {
-            // 置き換えられた旧インスタンスは無効化する（古いトークンで通信を続けさせない）。
+            // Invalidate the old instance that was replaced (so that it does not keep communicating
+            // with the old token).
             old.retire();
         }
         Ok(fs)
     }
 
-    /// 保存済み接続プロファイルの一覧を返す。
+    /// Returns the list of saved connection profiles.
     pub fn list(&self) -> Vec<ConnectionProfile> {
         self.repository.load_all()
     }
 
-    /// エンドポイント (secure, host, port, ユーザー) の [`FileSystem`] を解決する。
+    /// Resolves the [`FileSystem`] of the endpoint (secure, host, port, user).
     ///
-    /// キャッシュヒットならそれを返す。未キャッシュなら保存済みプロファイル／トークンから
-    /// 遅延生成する。プロファイルが未保存、またはトークンが無い（保存しない選択・復号失敗・
-    /// `ApiToken` 以外）なら [`AppError::ConnectionNotRegistered`]。
+    /// On a cache hit it returns that. If not cached, it generates lazily from the saved
+    /// profile / token. [`AppError::ConnectionNotRegistered`] if the profile is not saved or there
+    /// is no token (the choice not to save, a decryption failure, or anything other than
+    /// `ApiToken`).
     ///
-    /// `user` が空のときは、そのエンドポイントに登録済みの接続が**ちょうど 1 つ**ならそれを使う。
-    /// 複数あるときは黙って先頭を選ばず未接続として扱う。
+    /// When `user` is empty, if there is **exactly one** connection registered for that endpoint it
+    /// is used. When there are several, the first is not silently chosen and it is treated as not
+    /// connected.
     pub fn resolve(
         &self,
         host: &str,
@@ -278,7 +290,7 @@ impl SeafileConnections {
 
         let profile = select_profile(self.repository.load_all(), scheme, host, port, user)?;
 
-        // user 空で 1 件に絞れた場合も、そのプロファイルのキャッシュを見る。
+        // Even when user is empty and it narrowed down to one, look at the cache of that profile.
         let key = profile.credential_key();
         if let Some((fs, _)) = self.cache.read().unwrap().get(&key) {
             return Ok(fs.clone());
@@ -303,8 +315,8 @@ impl SeafileConnections {
     }
 }
 
-/// `scheme://host:port`（＋空でなければ `user`）に一致する保存済みプロファイルを 1 件に絞る。
-/// 0 件は未登録、複数件は曖昧（黙って先頭を選ばない）。
+/// Narrows the saved profiles that match `scheme://host:port` (plus `user` if it is not empty) down
+/// to one. Zero is unregistered, several is ambiguous (the first is not silently chosen).
 fn select_profile(
     profiles: Vec<ConnectionProfile>,
     scheme: &str,
@@ -345,12 +357,12 @@ impl ConnectionRegistry for SeafileConnections {
             .contains_key(&profile.credential_key())
     }
 
-    /// キャッシュから外し、**外したインスタンスを無効化する**（#1593）。
+    /// Removes it from the cache and **invalidates the instance that was removed** (#1593).
     ///
-    /// クライアントがトークンを保持しているため、キャッシュから外すだけでは配布済みの `Arc`
-    /// （タブ・実行中ジョブ）が通信を続けられる。[`FileSystem::retire`] でそこも塞ぐ。
-    /// **サーバー側のトークンは失効させない**（モジュール doc 参照: 他クライアントが
-    /// ログアウトされる）。
+    /// The client holds the token, so merely removing it from the cache would let the `Arc`s
+    /// already handed out (tabs, running jobs) keep communicating. [`FileSystem::retire`] closes
+    /// that too. **The token on the server is not revoked** (see the module doc: other clients
+    /// would be logged out).
     fn disconnect(&self, profile: &ConnectionProfile) {
         let removed = self
             .cache
@@ -362,8 +374,9 @@ impl ConnectionRegistry for SeafileConnections {
         }
     }
 
-    /// 消すのはプロファイルと資格情報の 2 点。資格情報を先に消し、失敗したらプロファイルは
-    /// 残したまま中断する（行だけ消えて孤児のトークンが残るのを避ける）。
+    /// Two things are erased: the profile and the credentials. The credentials are erased first,
+    /// and on failure it aborts leaving the profile (to avoid the row disappearing while an
+    /// orphaned token remains).
     fn forget(&self, profile: &ConnectionProfile) -> Result<(), AppError> {
         ConnectionRegistry::disconnect(self, profile);
         self.repository.delete_credential(profile)?;

@@ -1,7 +1,7 @@
-//! [`error`](super) の単体テスト。
+//! Unit tests of [`error`](super).
 //!
-//! 要点は「**ステータスで種別を決め、本文は詳細として載せる**」こと。同じ 400 でも
-//! `name invalid.` だけは名前の不正として区別する。
+//! The key point is that "**the kind is decided by the status and the body is carried as the
+//! detail**". Even among 400s, only `name invalid.` is distinguished as an invalid name.
 
 use super::*;
 

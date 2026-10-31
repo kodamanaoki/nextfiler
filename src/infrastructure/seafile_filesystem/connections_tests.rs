@@ -1,12 +1,13 @@
-//! [`connections`](super) の単体テスト。
+//! Unit tests of [`connections`](super).
 //!
-//! DPAPI を伴う保存はユーザーの実データ領域へ書くため、保存する経路は実データと衝突しない
-//! `.invalid` ホストだけで確かめ、終わったら後片付けする。
+//! Saving with DPAPI writes into the user's real data area, so the routes that save are checked
+//! only with `.invalid` hosts, which do not collide with real data, and cleaned up afterwards.
 
 use super::*;
 use crate::domain::credential::CredentialKind;
 
-/// 実データディレクトリの DPAPI ファイルと衝突しないホスト名（`.invalid` は予約 TLD）。
+/// A host name that does not collide with the DPAPI files of the real data directory (`.invalid`
+/// is a reserved TLD).
 const TEST_HOST: &str = "seafile-registry-test.invalid";
 
 fn connections(dir: &std::path::Path) -> SeafileConnections {
@@ -30,8 +31,8 @@ fn test_scheme_and_default_port_follow_secure() {
     assert_eq!(default_port(false), 80);
 }
 
-/// ユーザーと scheme が `credential_key` に効くこと。効かないと別アカウント／別 scheme が
-/// 同じ DPAPI ファイル（トークン）を奪い合う。
+/// The user and the scheme must affect `credential_key`. If they did not, different accounts /
+/// different schemes would fight over the same DPAPI file (the token).
 #[test]
 fn test_credential_key_distinguishes_user_and_scheme() {
     let a = endpoint_profile("h.example.com", 443, "a@example.com", true);
@@ -39,16 +40,21 @@ fn test_credential_key_distinguishes_user_and_scheme() {
     let plain = endpoint_profile("h.example.com", 443, "a@example.com", false);
     assert_eq!(a.scheme, "seafile");
     assert_eq!(a.username.as_deref(), Some("a@example.com"));
-    assert_ne!(a.credential_key(), b.credential_key(), "user 違いは別キー");
+    assert_ne!(
+        a.credential_key(),
+        b.credential_key(),
+        "a different user is a different key"
+    );
     assert_ne!(
         a.credential_key(),
         plain.credential_key(),
-        "scheme 違いは別キー"
+        "a different scheme is a different key"
     );
 }
 
-/// 句読点だけが違うユーザー名が同じ `credential_key`（＝同じ DPAPI ファイル）に潰れないこと。
-/// `credential_key` は英数字と `-` 以外を `_` にするので、`path` へ生のユーザー名を入れると衝突する。
+/// User names that differ only in punctuation must not collapse into the same `credential_key`
+/// (i.e. the same DPAPI file). `credential_key` turns everything other than alphanumerics and `-`
+/// into `_`, so putting the raw user name into `path` would collide.
 #[test]
 fn test_credential_key_does_not_collide_on_punctuation() {
     let key = |user: &str| endpoint_profile("h.example.com", 443, user, true).credential_key();
@@ -58,7 +64,11 @@ fn test_credential_key_does_not_collide_on_punctuation() {
     assert_ne!(dot, underscore);
     assert_ne!(dot, plus);
     assert_ne!(underscore, plus);
-    assert_eq!(dot, key("john.doe@corp.example"), "同一ユーザーは同じキー");
+    assert_eq!(
+        dot,
+        key("john.doe@corp.example"),
+        "the same user is the same key"
+    );
 }
 
 #[test]
@@ -68,9 +78,9 @@ fn test_endpoint_profile_omits_empty_user() {
     assert_eq!(profile.path, None);
 }
 
-/// 保存物は `ApiToken` だけで、パスワードは経路上に現れない:
-/// `register` が受けるのは `Credential`、`api_token` は `ApiToken` 以外を拒否する。
-/// 拒否された場合は何も永続化されない。
+/// What is stored is only `ApiToken`, and the password never appears on the route:
+/// `register` accepts a `Credential`, and `api_token` rejects anything other than `ApiToken`.
+/// When it is rejected, nothing is persisted.
 #[test]
 fn test_only_api_token_credentials_are_accepted_and_nothing_else_is_persisted() {
     let dir = tempfile::tempdir().unwrap();
@@ -86,7 +96,10 @@ fn test_only_api_token_credentials_are_accepted_and_nothing_else_is_persisted() 
         conns.register(&profile, password, false),
         Err(AppError::ConnectionNotRegistered(_))
     ));
-    assert!(conns.list().is_empty(), "拒否したらプロファイルも書かない");
+    assert!(
+        conns.list().is_empty(),
+        "if rejected, the profile is not written either"
+    );
     assert!(api_token(None, "https://h:443").is_err());
 
     conns
@@ -97,7 +110,7 @@ fn test_only_api_token_credentials_are_accepted_and_nothing_else_is_persisted() 
     assert_eq!(saved[0].credential_kind, Some(CredentialKind::ApiToken));
 }
 
-/// `save = false` は、以前保存したトークンファイルを**削除する**（状態の宣言）。
+/// `save = false` **deletes** the token file saved earlier (a declaration of state).
 #[test]
 fn test_register_without_save_deletes_the_stored_credential() {
     let dir = tempfile::tempdir().unwrap();
@@ -118,10 +131,10 @@ fn test_register_without_save_deletes_the_stored_credential() {
     assert_eq!(
         conns.repository.load_credential(&profile),
         None,
-        "保存しない選択でトークンファイルが残ってはいけない"
+        "the token file must not remain when the choice is not to save"
     );
 
-    // save = true は保存する（後片付けに forget を使い、その削除も確かめる）。
+    // save = true saves (forget is used for the cleanup, and its deletion is checked too).
     conns.register(&profile, credential.clone(), true).unwrap();
     assert_eq!(conns.repository.load_credential(&profile), Some(credential));
     ConnectionRegistry::forget(&conns, &profile).unwrap();
@@ -129,7 +142,7 @@ fn test_register_without_save_deletes_the_stored_credential() {
     assert!(conns.list().is_empty());
 }
 
-/// 切断・削除は、既に配った `Arc` まで無効化する（#1593）。
+/// Disconnecting and deleting invalidate even the `Arc`s that have already been handed out (#1593).
 #[test]
 fn test_releasing_a_connection_retires_the_filesystem_already_handed_out() {
     for release in [
@@ -150,14 +163,15 @@ fn test_releasing_a_connection_retires_the_filesystem_already_handed_out() {
                 handed_out.get_item(std::path::Path::new("/repo-id/k")),
                 Err(AppError::FileSystemRetired(_))
             ),
-            "手放した接続の FS は、配った先から操作できてはいけない"
+            "the FS of a connection that was let go must not be operable from where it was handed out"
         );
     }
 }
 
-/// #2885: 同じトークンでの繋ぎ直し（接続管理の編集で何も変えずに OK 等。トークンは利用者ごとに
-/// 1 本なのでログインし直しても同じ値）は、配ったインスタンスを置き換えない——retire すると、
-/// それを握って実行中のジョブが次のファイルで `FileSystemRetired` になって途中で落ちる。
+/// #2885: Reconnecting with the same token (for example pressing OK in the connection management
+/// edit without changing anything; the token is one per user, so logging in again gives the same
+/// value) does not replace the instance that was handed out — if it were retired, a running job
+/// holding it would get `FileSystemRetired` at its next file and fail midway.
 #[test]
 fn test_reconnecting_with_the_same_registration_keeps_the_filesystem_already_handed_out() {
     let dir = tempfile::tempdir().unwrap();
@@ -172,19 +186,20 @@ fn test_reconnecting_with_the_same_registration_keeps_the_filesystem_already_han
 
     assert!(
         Arc::ptr_eq(&handed_out, &again),
-        "同じ登録内容の再登録は、配布済みのインスタンスを返す"
+        "re-registering the same registration content returns the instance already handed out"
     );
     let resolved = conns
         .resolve(TEST_HOST, 443, "same@example.com", true)
         .unwrap();
     assert!(
         Arc::ptr_eq(&resolved, &handed_out),
-        "キャッシュ上のインスタンスも配布済みのまま"
+        "the instance in the cache also remains the one handed out"
     );
 }
 
-/// 別のトークンでの再登録（サーバー側でトークンを作り直した後の繋ぎ直し等）は、旧インスタンスを
-/// 置き換えて retire する（古いトークンで通信を続けさせない）。
+/// Re-registering with a different token (reconnecting after the token was regenerated on the
+/// server, and the like) replaces the old instance and retires it (so that it does not keep
+/// communicating with the old token).
 #[test]
 fn test_reregistering_with_another_token_retires_the_filesystem_already_handed_out() {
     let dir = tempfile::tempdir().unwrap();
@@ -204,7 +219,7 @@ fn test_reregistering_with_another_token_retires_the_filesystem_already_handed_o
             handed_out.get_item(std::path::Path::new("/repo-id/k")),
             Err(AppError::FileSystemRetired(_))
         ),
-        "置き換えられた旧インスタンスは、配った先から操作できてはいけない"
+        "the old instance that was replaced must not be operable from where it was handed out"
     );
     assert!(!Arc::ptr_eq(&handed_out, &current));
     let resolved = conns
@@ -212,11 +227,11 @@ fn test_reregistering_with_another_token_retires_the_filesystem_already_handed_o
         .unwrap();
     assert!(
         Arc::ptr_eq(&resolved, &current),
-        "キャッシュ上の現行インスタンスは再登録で返った FS"
+        "the current instance in the cache is the FS returned by the re-registration"
     );
 }
 
-/// 切断はキャッシュから外すだけで、保存済み接続は残す。
+/// Disconnecting only removes from the cache and leaves the saved connection.
 #[test]
 fn test_registry_disconnect_keeps_the_saved_connection() {
     let dir = tempfile::tempdir().unwrap();
@@ -232,7 +247,7 @@ fn test_registry_disconnect_keeps_the_saved_connection() {
     assert_eq!(ConnectionRegistry::list(&conns).len(), 1);
 }
 
-/// 同じサーバーの別アカウントを巻き添えにしない。
+/// It does not drag along another account on the same server.
 #[test]
 fn test_registry_forget_keeps_the_other_account_on_the_same_endpoint() {
     let dir = tempfile::tempdir().unwrap();
@@ -262,15 +277,16 @@ fn test_resolve_unregistered_endpoint_reports_not_connected() {
     match conns.resolve("seafile.example.com", 443, "a@example.com", true) {
         Err(AppError::ConnectionNotRegistered(_)) => {}
         Err(other) => panic!("expected ConnectionNotRegistered, got {other:?}"),
-        Ok(_) => panic!("未登録エンドポイントは解決できないはず"),
+        Ok(_) => panic!("an unregistered endpoint should not resolve"),
     }
 }
 
-/// ユーザーを省いた入力は、その host に登録が 1 つだけなら絞り込みが当たる。
+/// Input that omits the user narrows down successfully if there is exactly one registration on that
+/// host.
 #[test]
 fn test_resolve_without_user_uses_the_only_registered_connection() {
     let mine = endpoint_profile("seafile.example.com", 443, "a@example.com", true);
-    // 別ホスト・別スキーム・別ポートは絞り込みで落ちること。
+    // A different host, scheme or port must be dropped by the narrowing.
     let profiles = vec![
         endpoint_profile("other.example.com", 443, "z@example.com", true),
         endpoint_profile("seafile.example.com", 443, "z@example.com", false),
@@ -279,7 +295,7 @@ fn test_resolve_without_user_uses_the_only_registered_connection() {
     ];
 
     let selected = select_profile(profiles, scheme_str(true), "seafile.example.com", 443, "")
-        .expect("登録が 1 つだけなら絞り込める");
+        .expect("it can be narrowed down if there is exactly one registration");
     assert_eq!(selected.username, mine.username);
     assert_eq!(selected.host, "seafile.example.com");
 
@@ -290,11 +306,11 @@ fn test_resolve_without_user_uses_the_only_registered_connection() {
         443,
         "",
     )
-    .expect("1 件だけの Vec でも解決できる");
+    .expect("it can be resolved even from a Vec of just one entry");
     assert_eq!(only.username.as_deref(), Some("a@example.com"));
 }
 
-/// 複数アカウントがあるとき、黙って先頭を選ばない。
+/// When there are several accounts, the first is not silently chosen.
 #[test]
 fn test_resolve_without_user_is_ambiguous_when_several_are_registered() {
     let dir = tempfile::tempdir().unwrap();
@@ -311,11 +327,11 @@ fn test_resolve_without_user_is_ambiguous_when_several_are_registered() {
             assert_eq!(endpoint, "seafile://seafile.example.com:443");
         }
         Err(other) => panic!("got {other:?}"),
-        Ok(_) => panic!("どのアカウントか決められないはず"),
+        Ok(_) => panic!("it should not be able to decide which account"),
     }
 }
 
-/// `seafile://` と `seafilehttp://` は別エンドポイント。
+/// `seafile://` and `seafilehttp://` are different endpoints.
 #[test]
 fn test_secure_and_plain_do_not_resolve_each_other() {
     let dir = tempfile::tempdir().unwrap();
@@ -329,11 +345,11 @@ fn test_secure_and_plain_do_not_resolve_each_other() {
             assert_eq!(endpoint, "seafilehttp://host:443");
         }
         Err(other) => panic!("got {other:?}"),
-        Ok(_) => panic!("平文側は未登録のはず"),
+        Ok(_) => panic!("the plain side should be unregistered"),
     }
 }
 
-/// 登録済み（キャッシュ済み）なら保存が無くても解決できる。
+/// If registered (cached), it can be resolved even without a saved copy.
 #[test]
 fn test_resolve_returns_the_registered_filesystem() {
     let dir = tempfile::tempdir().unwrap();
@@ -346,14 +362,14 @@ fn test_resolve_returns_the_registered_filesystem() {
         .resolve(TEST_HOST, 443, "a@example.com", true)
         .unwrap_or_else(|e| panic!("{e:?}"));
     assert!(Arc::ptr_eq(&registered, &resolved));
-    // user 空でも 1 件なら同じキャッシュを返す。
+    // Even with an empty user, if there is exactly one it returns the same cache entry.
     let resolved = conns
         .resolve(TEST_HOST, 443, "", true)
         .unwrap_or_else(|e| panic!("{e:?}"));
     assert!(Arc::ptr_eq(&registered, &resolved));
 }
 
-/// ログインの分類: 2FA 必須・拒否・成功（mockito）。
+/// Classification of logins: 2FA required, rejected, succeeded (mockito).
 #[test]
 fn test_login_classifies_otp_required_rejected_and_token() {
     let mut server = mockito::Server::new();
@@ -384,7 +400,7 @@ fn test_login_classifies_otp_required_rejected_and_token() {
         Err(AppError::AuthenticationError(detail)) => {
             assert!(
                 format!("{detail:?}").contains("Unable to login"),
-                "サーバー文言を詳細に載せる: {detail:?}"
+                "the server's message is carried as the detail: {detail:?}"
             );
         }
         other => panic!("got {other:?}"),
