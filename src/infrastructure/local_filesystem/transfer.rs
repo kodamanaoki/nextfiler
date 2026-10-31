@@ -781,9 +781,10 @@ fn transfer_items(
 
             // Validation of the destination directory. **This check also stops a transfer mix-up**
             // — without it, a transfer into `dotdir.` lands in the neighbor `dotdir` and returns
-            // `Ok` (measurement; `transfer_into_an_abnormal_destination_does_not_land_in_the_neighbour`
-            // of #1720). If the judgment were split into 2 places, removing one would still be
-            // green, so this stays the sole gatekeeper.
+            // `Ok` (measurement;
+            // `transfer_into_an_abnormal_destination_does_not_land_in_the_neighbour` of #1720). If
+            // the judgment were split into 2 places, removing one would still be green, so this
+            // stays the sole gatekeeper.
             if let Some(name) = dest.file_name()
                 && let Err(e) = validation::validate_new_file_name(&name.to_string_lossy())
             {
@@ -792,8 +793,9 @@ fn transfer_items(
 
             // **The destination goes through the same resolution** (#1720). If an ancestor is an
             // abnormal name, the normal namespace drops the tail, and a transfer into `dotdir.\sub`
-            // **lands in the neighbor `dotdir\sub` and returns `Ok`** (measurement. Since #1719 made
-            // it possible to enter a folder with a trailing period, it is reachable from the UI).
+            // **lands in the neighbor `dotdir\sub` and returns `Ok`** (measurement. Since #1719
+            // made it possible to enter a folder with a trailing period, it is reachable from the
+            // UI).
             //
             // The `validate_new_file_name` above looks only at the **leaf** of the destination, so
             // its coverage does not overlap with this check (if the leaf is an abnormal name, that
@@ -829,9 +831,9 @@ fn transfer_items(
             }
 
             // The `IShellItem` of the destination folder. **It can differ per item** — when merging
-            // into an existing folder with the unattended-mode "skip" (#1448), the items beneath are
-            // queued directly into that folder. The resolved results are made lookable by path (the
-            // same destination is not resolved many times).
+            // into an existing folder with the unattended-mode "skip" (#1448), the items beneath
+            // are queued directly into that folder. The resolved results are made lookable by path
+            // (the same destination is not resolved many times).
             let mut dst_items: std::collections::HashMap<PathBuf, IShellItem> =
                 std::collections::HashMap::new();
 
@@ -863,8 +865,8 @@ fn transfer_items(
                     Err(e) if item.dest_dir == dest => {
                         return (NativeCopyOutcome::default(), Err(AppError::Io(e.into())));
                     }
-                    // Being unable to resolve the merge destination (an existing folder) is a problem
-                    // of that branch only, so the other items are carried.
+                    // Being unable to resolve the merge destination (an existing folder) is a
+                    // problem of that branch only, so the other items are carried.
                     Err(e) => {
                         log::warn!(
                             "skipping because the merge destination cannot be resolved: {:?} ({e})",
@@ -937,15 +939,15 @@ fn transfer_items(
                             Some(AppError::Io(e.into()))
                         }
                     }
-                    // PerformOperations can return a success code (S_OK) even when the user cancels/aborts
-                    // in the OS's native conflict dialog. An abort is detected with
-                    // GetAnyOperationsAborted, and OperationCancelled is returned so that the history
-                    // does not get an Opaque record treated as a success that blocks the older Undo
-                    // (#578).
+                    // PerformOperations can return a success code (S_OK) even when the user
+                    // cancels/aborts in the OS's native conflict dialog. An abort is detected with
+                    // GetAnyOperationsAborted, and OperationCancelled is returned so that the
+                    // history does not get an Opaque record treated as a success that blocks the
+                    // older Undo (#578).
                     //
                     // **However, an "abort" is not necessarily a "cancel"** (#1904).
-                    // `GetAnyOperationsAborted()` becomes true **even when the user stopped nothing**.
-                    // Measurement (`transfer_outcome_probe`; Japanese Windows 11):
+                    // `GetAnyOperationsAborted()` becomes true **even when the user stopped
+                    // nothing**. Measurement (`transfer_outcome_probe`; Japanese Windows 11):
                     //
                     // | What happened | `PerformOperations` | Abort | hr of the item |
                     // | --- | --- | --- | --- |
@@ -954,15 +956,17 @@ fn transfer_items(
                     // | The user pressed [Cancel] in the error UI | `Err` | true | `COPYENGINE_E_USER_CANCELLED` |
                     // | The user pressed [Cancel] in the overwrite confirmation | **`Err`** | true | `COPYENGINE_E_USER_CANCELLED` |
                     //
-                    // Because this was uniformly made `OperationCancelled`, **even a transfer in which
-                    // the user themselves chose [Skip] became "Operation cancelled."** (although the other items
-                    // were carried). A single exclusively locked item gave the same result.
+                    // Because this was uniformly made `OperationCancelled`, **even a transfer in
+                    // which the user themselves chose [Skip] became "Operation cancelled."**
+                    // (although the other items were carried). A single exclusively locked item
+                    // gave the same result.
                     //
-                    // The handling of an abort is decided by [`abort_verdict`] below. **The judgment is
-                    // put out into a function** because this is the boundary between the protection of
+                    // The handling of an abort is decided by [`abort_verdict`] below. **The
+                    // judgment is put out into a function** because this is the boundary between
+                    // the protection of
                     // #578 (do not turn an unexplained abort into a success) and the fix of #1904 (do
-                    // not kill even an explainable abort), and we want both sides to be measurable in
-                    // isolation.
+                    // not kill even an explainable abort), and we want both sides to be measurable
+                    // in isolation.
                     Ok(()) => {
                         aborted_without_error = file_op
                             .GetAnyOperationsAborted()
@@ -1128,10 +1132,10 @@ fn transfer_items(
             (dests, Ok(()))
         }
     };
-    // An item inferred as "carried" because of a missed capture has no written pair, so it cannot be
-    // verified. It is not silently skipped but made a "not verified" row (#1387). **Add this after
-    // `failure` is decided** — the failure judgment looks only at `Failed`, but the order keeps
-    // them from mixing just in case.
+    // An item inferred as "carried" because of a missed capture has no written pair, so it cannot
+    // be verified. It is not silently skipped but made a "not verified" row (#1387). **Add this
+    // after `failure` is decided** — the failure judgment looks only at `Failed`, but the order
+    // keeps them from mixing just in case.
     if collect_verify_pairs {
         unfinished.extend(assumed.into_iter().map(|src| {
             attribute_to_top_level(&top_levels, &placements, src, UnfinishedKind::NotVerified)
@@ -2002,8 +2006,8 @@ pub fn duplicate_item(
         let temp_path = parent_path.join(&temp_name);
         let temp_name_wide: Vec<u16> = temp_name.encode_utf16().chain(std::iter::once(0)).collect();
 
-        // Do not discard a queue failure (#1720). If discarded, only the `E_UNEXPECTED` = "Catastrophic
-        // failure" (the Japanese OS message `致命的なエラーです。`) that an empty
+        // Do not discard a queue failure (#1720). If discarded, only the `E_UNEXPECTED` =
+        // "Catastrophic failure" (the Japanese OS message `致命的なエラーです。`) that an empty
         // `PerformOperations()` returns appears, and the reason does not reach the user.
         if let Err(e) = file_op.CopyItem(
             &src_item,
@@ -2297,8 +2301,8 @@ mod tests {
     #[test]
     fn duplicate_temp_name_does_not_split_a_surrogate_pair() {
         use crate::domain::file_name::MAX_NAME_UTF16_UNITS;
-        // Measure the length of the suffix, and build a name in which the high half of the pair comes
-        // right before the budget.
+        // Measure the length of the suffix, and build a name in which the high half of the pair
+        // comes right before the budget.
         let suffix_units = duplicate_temp_name("").encode_utf16().count();
         let budget = MAX_NAME_UTF16_UNITS - suffix_units;
         // After budget-1 units of 'a', U+1F600 (a surrogate pair = 2 units). The cut position is
@@ -2525,9 +2529,9 @@ mod tests {
         assert!(has(newer, FOFX_KEEPNEWERFILE));
         assert!(!has(newer, FOF_RENAMEONCOLLISION));
 
-        // There is no flag that maps to skip. **Renaming or date comparison must not be substituted**
-        // (if substituted, an item that should have been skipped would appear at the destination
-        // under another name or overwritten).
+        // There is no flag that maps to skip. **Renaming or date comparison must not be
+        // substituted** (if substituted, an item that should have been skipped would appear at the
+        // destination under another name or overwritten).
         let skip = flags(UnattendedPolicy::Skip);
         assert!(!has(skip, FOF_RENAMEONCOLLISION));
         assert!(!has(skip, FOFX_KEEPNEWERFILE));
@@ -3070,7 +3074,8 @@ mod tests {
         let raw = vec![
             ev("C:\\s\\z.txt", PostItemVerdict::Skipped, 0x0027_0005),
             ev("C:\\s\\a.txt", PostItemVerdict::Skipped, 0x0027_0005),
-            // The second event of z.txt. **The order does not move; only the contents are replaced.**
+            // The second event of z.txt. **The order does not move; only the contents are
+            // replaced.**
             ev("C:\\s\\z.txt", PostItemVerdict::Failed, 0x8027_0028),
         ];
         let folded = fold_verdicts(&raw);
@@ -3206,8 +3211,8 @@ mod tests {
 
     #[test]
     fn build_outcomes_existing_dest_is_overwrite() {
-        // Pre-existed and the actual destination = the expected destination → overwrote=true (the OS
-        // replaced it). Case differences are ignored.
+        // Pre-existed and the actual destination = the expected destination → overwrote=true (the
+        // OS replaced it). Case differences are ignored.
         let items = vec![intended("C:\\s\\a.txt", "C:\\d\\a.txt", true)];
         let captured = vec![(PathBuf::from("c:\\s\\a.txt"), PathBuf::from("C:\\d\\a.txt"))];
         let out = build_outcomes(
@@ -3238,8 +3243,8 @@ mod tests {
 
     #[test]
     fn build_outcomes_missing_capture_is_unclean() {
-        // A missed capture (succeeded but the Post callback did not arrive) is overwrote=true on the
-        // safe side.
+        // A missed capture (succeeded but the Post callback did not arrive) is overwrote=true on
+        // the safe side.
         let items = vec![intended("C:\\s\\a.txt", "C:\\d\\a.txt", false)];
         let out = build_outcomes(items, &[], Uncaptured::AssumeTransferred(&HashSet::new()));
         assert!(out[0].overwrote);

@@ -632,7 +632,8 @@ fn probe_error_ui_children() {
         || {
             let mut prev: Option<HWND> = None;
             loop {
-                // SAFETY: the class name is null-terminated UTF-16. Parent None = scan top-level windows.
+                // SAFETY: the class name is null-terminated UTF-16. Parent None = scan top-level
+                // windows.
                 match unsafe { FindWindowExW(None, prev, PCWSTR(class.as_ptr()), PCWSTR::null()) } {
                     Ok(h) if !h.is_invalid() => {
                         // SAFETY: `h` is a valid window.
@@ -743,7 +744,8 @@ fn probe_choosing_skip_in_the_error_ui() {
         || {
             let mut prev: Option<HWND> = None;
             loop {
-                // SAFETY: the class name is null-terminated UTF-16. Parent None = scan top-level windows.
+                // SAFETY: the class name is null-terminated UTF-16. Parent None = scan top-level
+                // windows.
                 match unsafe { FindWindowExW(None, prev, PCWSTR(class.as_ptr()), PCWSTR::null()) } {
                     Ok(h) if !h.is_invalid() => {
                         // SAFETY: `h` is a valid window. Press **only this worker's dialog**.
@@ -845,7 +847,8 @@ fn probe_choosing_skip_in_the_error_ui_while_moving() {
         || {
             let mut prev: Option<HWND> = None;
             loop {
-                // SAFETY: the class name is null-terminated UTF-16. Parent None = scan top-level windows.
+                // SAFETY: the class name is null-terminated UTF-16. Parent None = scan top-level
+                // windows.
                 match unsafe { FindWindowExW(None, prev, PCWSTR(class.as_ptr()), PCWSTR::null()) } {
                     Ok(h) if !h.is_invalid() => {
                         // SAFETY: `h` is a valid window. Press **only this worker's dialog**.
@@ -1080,7 +1083,8 @@ fn probe_error_ui_appears_without_noerrorui() {
         || {
             let mut prev: Option<HWND> = None;
             loop {
-                // SAFETY: the class name is null-terminated UTF-16. Parent None = scan top-level windows.
+                // SAFETY: the class name is null-terminated UTF-16. Parent None = scan top-level
+                // windows.
                 match unsafe { FindWindowExW(None, prev, PCWSTR(class.as_ptr()), PCWSTR::null()) } {
                     Ok(h) if !h.is_invalid() => {
                         // SAFETY: `h` is a valid window.

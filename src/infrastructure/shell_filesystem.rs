@@ -1999,7 +1999,8 @@ mod tests {
     /// Bin (3323 items) and This PC. They are raw values with `0xFFFFFFFF` passed to
     /// `GetAttributes`, so they include the worst case before the mask was narrowed.
     mod measured {
-        /// A folder in the Recycle Bin: FILESYSTEM|FOLDER|FILESYSANCESTOR|HASPROPSHEET|CANDELETE|CANMOVE
+        /// A folder in the Recycle Bin:
+        /// FILESYSTEM|FOLDER|FILESYSANCESTOR|HASPROPSHEET|CANDELETE|CANMOVE
         pub const RECYCLED_FOLDER: u32 = 0x7000_0062;
         /// A file inside the Recycle Bin: FILESYSTEM|STREAM|HASPROPSHEET|CANDELETE|CANMOVE
         pub const RECYCLED_FILE: u32 = 0x4040_0062;

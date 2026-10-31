@@ -82,7 +82,8 @@ pub(super) fn resolved_item_path(path: &Path) -> PathBuf {
 /// Compressed `C` / encrypted `E` do not change through `SetFileAttributesW` (it returns success
 /// and ignores them), so the current attributes are read and delegated to
 /// [`ntfs_attributes::apply`], which changes them with FSCTL / EFS (#1464). `NOT_CONTENT_INDEXED`
-/// is reflected as an ordinary attribute. An unsupported environment yields `AppError::Unsupported`.
+/// is reflected as an ordinary attribute. An unsupported environment yields
+/// `AppError::Unsupported`.
 ///
 /// It is a kernel32 file API, so `\\?\` is attached (so that it does not fail beyond `MAX_PATH`;
 /// #1327). Even within the same file, the side that passes the path to
@@ -481,11 +482,12 @@ fn create_with_shell(parent: &Path, name: &str, kind: NewItemKind, owner: isize)
 /// [`rename_without_shell`].
 ///
 /// **A forward rename does not loosen the validation of the new name.** What passes here is only
-/// the direction of "**fixing** an existing abnormal name"; renaming `foo.txt` to `foo.` (= **creating**
-/// an abnormal name) is rejected by `validate_new_file_name` ([`RenameIntent::NewName`]). Only when
-/// Undo reverts a "fixing rename" (= goes back to an abnormal name that existed before the rename)
-/// does it call [`rename_batch`] with [`RenameIntent::RestoreName`], which lets the abnormal name
-/// pass with a syntax-only validation (#2366).
+/// the direction of "**fixing** an existing abnormal name"; renaming `foo.txt` to `foo.` (=
+/// **creating** an abnormal name) is rejected by `validate_new_file_name`
+/// ([`RenameIntent::NewName`]). Only when Undo reverts a "fixing rename" (= goes back to an
+/// abnormal name that existed before the rename) does it call [`rename_batch`] with
+/// [`RenameIntent::RestoreName`], which lets the abnormal name pass with a syntax-only validation
+/// (#2366).
 ///
 /// # Run it as a [`rename_batch`] of one item (#2346)
 ///
@@ -541,10 +543,10 @@ pub fn rename(target: &Path, new_name: &str, owner: Option<isize>) -> Result<(),
 ///   passes (#2366).
 /// - When the target path, or the new name of the restore destination, cannot be addressed by the
 ///   shell (the "abnormal name" section of [`rename`]), it is processed first, one item at a time,
-///   with [`rename_without_shell`]. If a restore destination of `dot.` were queued to the shell, the
-///   trailing period could be dropped and it could turn into another item (`dot`). This route does
-///   not set `MOVEFILE_REPLACE_EXISTING`, so if the restore destination already exists it gives
-///   `AlreadyExists` and does not overwrite.
+///   with [`rename_without_shell`]. If a restore destination of `dot.` were queued to the shell,
+///   the trailing period could be dropped and it could turn into another item (`dot`). This route
+///   does not set `MOVEFILE_REPLACE_EXISTING`, so if the restore destination already exists it
+///   gives `AlreadyExists` and does not overwrite.
 /// - The rest is queued into one `IFileOperation` (the flags are the same as [`rename`];
 ///   `FOF_NOERRORUI` is not set, so the elevation confirmation is shown). An item that could not be
 ///   queued is a failure. If 0 items could be queued, `PerformOperations` is not called (calling
@@ -965,11 +967,11 @@ pub(crate) fn rename_without_shell(target: &Path, new_name: &str) -> Result<(), 
             Some(code) if code == ERROR_ALREADY_EXISTS.0 || code == ERROR_FILE_EXISTS.0 => {
                 AppError::AlreadyExists(new_name.to_string())
             }
-            // If in use and the holders can be named, a dedicated type (#1348). The remaining access
-            // denied cannot be elevated because it is a direct write. It goes to the dedicated
-            // wording (#2343). What is named is the item we tried to rename — the destination name
-            // can be a temporary name the user does not know, like the set-aside of a link
-            // replacement (`{name}.replaced`; #2347).
+            // If in use and the holders can be named, a dedicated type (#1348). The remaining
+            // access denied cannot be elevated because it is a direct write. It goes to the
+            // dedicated wording (#2343). What is named is the item we tried to rename — the
+            // destination name can be a temporary name the user does not know, like the set-aside
+            // of a link replacement (`{name}.replaced`; #2347).
             _ => in_use_error(code, target)
                 .unwrap_or_else(|| write_denied::admin_required_or(AppError::Io(e.into()), target)),
         }
@@ -1508,9 +1510,9 @@ fn run_delete_into(
         still_present(unresolved)
     };
     if !survived.is_empty() {
-        // Even with a miss, it is not certain that **all the rest were deleted**. The mark is raised
-        // from the difference between the request and what remains (evidence that does not depend
-        // on the capture, in case `Advise` did not go through and not a single item could be
+        // Even with a miss, it is not certain that **all the rest were deleted**. The mark is
+        // raised from the difference between the request and what remains (evidence that does not
+        // depend on the capture, in case `Advise` did not go through and not a single item could be
         // captured), and in addition, if even one item was captured in `captured`, it is regarded
         // as having results — `survived` also contains "top-level paths that were queued and then
         // failed in execution" (#1348), so in the case where only the items under a folder were
@@ -1522,8 +1524,9 @@ fn run_delete_into(
             report.destroyed_without_identity = true;
         }
 
-        // For what could be queried from the Restart Manager, the holders are named (#1348). If they
-        // cannot be obtained, it falls to the conventional generic wording (`ItemsNotDeleted`).
+        // For what could be queried from the Restart Manager, the holders are named (#1348). If
+        // they cannot be obtained, it falls to the conventional generic wording
+        // (`ItemsNotDeleted`).
         let holders = restart_manager::holders_for_failures(&delete_failures);
         let apps = (!holders.is_empty()).then(|| {
             holders
@@ -1790,9 +1793,9 @@ fn delete_without_shell(
             std::fs::remove_file(&exact)
         };
         if let Err(e) = removed {
-            // If in use and the holders can be named, a dedicated type (#1348). The remaining access
-            // denied cannot be elevated because it is a direct deletion. It goes to the dedicated
-            // wording (#2343).
+            // If in use and the holders can be named, a dedicated type (#1348). The remaining
+            // access denied cannot be elevated because it is a direct deletion. It goes to the
+            // dedicated wording (#2343).
             let code = e.raw_os_error().map(|c| c as u32);
             let err = in_use_error(code, path)
                 .unwrap_or_else(|| write_denied::admin_required_or(AppError::Io(e), path));

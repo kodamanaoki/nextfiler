@@ -1245,8 +1245,8 @@ fn archive_name(src: &Path) -> String {
 /// entering the correct key.
 ///
 /// Formats that can verify the key itself (the ZIP password verification value, the 7z header
-/// encryption) are not subject to this limit — their "Incorrect password" is definitive, so a typo can be
-/// retried any number of times.
+/// encryption) are not subject to this limit — their "Incorrect password" is definitive, so a typo
+/// can be retried any number of times.
 fn with_archive_password<F>(req: &ExtractRequest<'_>, mut attempt: F) -> Result<(), AppError>
 where
     F: FnMut(Option<&str>, bool) -> Result<(), AppError>,
@@ -1429,12 +1429,12 @@ fn verify_7z_password(
     }
     // **A failure before entering the callback is handled by the same rule** (PR#1649 review P2).
     // `for_each_entries` builds the decoder stages before calling the callback. For a plaintext
-    // header 7z whose stage after AES is LZMA, a wrong key or corruption makes that **construction**
-    // fail, and `sevenz-rust2` converts it to `MaybeBadPassword` if the key is non-empty. Letting
-    // it through here would bypass the cut-off applied above, and "never ends as long as the user
-    // keeps entering the correct key" would remain **in this common form only** (with AES + Copy
-    // the construction does not fail, so the tests for that form cannot see it). The reader's
-    // record is looked at first ([`sevenz_failure_or_io`]).
+    // header 7z whose stage after AES is LZMA, a wrong key or corruption makes that
+    // **construction** fail, and `sevenz-rust2` converts it to `MaybeBadPassword` if the key is
+    // non-empty. Letting it through here would bypass the cut-off applied above, and "never ends as
+    // long as the user keeps entering the correct key" would remain **in this common form only**
+    // (with AES + Copy the construction does not fail, so the tests for that form cannot see it).
+    // The reader's record is looked at first ([`sevenz_failure_or_io`]).
     walked.map_err(|e| {
         sevenz_failure_or_io(&failure, e, |e| sevenz_failure(src, e, key_may_be_wrong))
     })?;
@@ -1491,10 +1491,10 @@ fn verification_failure(src: &Path, stop: VerifyStop, key_may_be_wrong: bool) ->
 
 /// The reason [`drain_for_verification`] stopped midway (#1397 / PR#1649 review P2).
 ///
-/// **Do not mix the three.** All of them are "could not read", but the answer to return to the
-/// user differs: if it was merely stopped, end silently; for a real I/O failure, show its cause;
-/// only a failed content check can be a matter of the key. Lumping them together would show "the
-/// password is incorrect" and ask again for something that was merely stopped or a disk that was just
+/// **Do not mix the three.** All of them are "could not read", but the answer to return to the user
+/// differs: if it was merely stopped, end silently; for a real I/O failure, show its cause; only a
+/// failed content check can be a matter of the key. Lumping them together would show "the password
+/// is incorrect" and ask again for something that was merely stopped or a disk that was just
 /// broken.
 enum VerifyStop {
     Cancelled,
@@ -1681,15 +1681,16 @@ fn extract_zip(req: &ExtractRequest<'_>, password: Option<&str>) -> Result<(), A
     // picked another candidate that slipped past the verification value there, the partial output
     // that the pre-check closed off would come straight back.
     //
-    // **It is not fixed to one for the whole archive** (PR#2179 review P2). The ZIP key is
-    // per entry, and when something is appended to an existing archive by another tool or in
-    // another environment, a legitimate archive can arise where, with a key of the same spelling,
-    // the existing entries are CP932 and the appended ones are UTF-8. Fixing it to the candidate
-    // that passed first would try only that candidate for the following entries, and "Incorrect password" would
-    // repeat deterministically even if the correct key were entered again. Deciding per entry also
-    // makes a 0-byte entry no problem (in ZipCrypto the CRC is 0 and the verification value is
-    // `0x00`, so the end-of-data check cannot reject a wrong candidate) — 0 bytes decrypted with
-    // a candidate that passed the verification value is the correct content itself.
+    // **It is not fixed to one for the whole archive** (PR#2179 review P2). The ZIP key is per
+    // entry, and when something is appended to an existing archive by another tool or in another
+    // environment, a legitimate archive can arise where, with a key of the same spelling, the
+    // existing entries are CP932 and the appended ones are UTF-8. Fixing it to the candidate that
+    // passed first would try only that candidate for the following entries, and "Incorrect
+    // password" would repeat deterministically even if the correct key were entered again. Deciding
+    // per entry also makes a 0-byte entry no problem (in ZipCrypto the CRC is 0 and the
+    // verification value is `0x00`, so the end-of-data check cannot reject a wrong candidate) — 0
+    // bytes decrypted with a candidate that passed the verification value is the correct content
+    // itself.
     let candidates = password.map(|password| {
         zip_utils::password_candidates(password, req.zip_code_page, zip_utils::ansi_code_page())
     });
@@ -1763,8 +1764,8 @@ fn extract_zip(req: &ExtractRequest<'_>, password: Option<&str>) -> Result<(), A
 ///
 /// - Failed at the verification value (`InvalidPassword`) → the next candidate. If it is the last
 ///   candidate too, then if a candidate that passed the verification value earlier failed at the
-///   end, that failure (the key is already authenticated, so it is not "Incorrect password". #1397); if
-///   there is none, "Incorrect password".
+///   end, that failure (the key is already authenticated, so it is not "Incorrect password".
+///   #1397); if there is none, "Incorrect password".
 /// - Passed the verification value but failed at the end-of-data check (`Content`) → it might be
 ///   a wrong candidate that slipped through, so go to the next one if any remain. If none remain,
 ///   it is corruption. Cancellation and a reader failure are not fixed by changing the candidate,
@@ -2436,9 +2437,9 @@ mod tests {
 
     /// **A transient network error during tar writing is handled by the reader reopening and
     /// resuming from the same position** (#2089). The reader of `write_tar_with` is given a mock,
-    /// wrapped in `ArchiveSource`, that returns os error 59 once midway. The test pins that the body
-    /// is written without gaps or duplicates, and that the reopen happened exactly once. If the
-    /// reader did not go through `ArchiveSource`, the 59 would come back as a failure as it is.
+    /// wrapped in `ArchiveSource`, that returns os error 59 once midway. The test pins that the
+    /// body is written without gaps or duplicates, and that the reopen happened exactly once. If
+    /// the reader did not go through `ArchiveSource`, the 59 would come back as a failure as it is.
     #[test]
     fn tar_source_reopens_on_a_transient_network_error_while_compressing() {
         use crate::infrastructure::local_filesystem::archive_source::testing::Script;
@@ -2741,8 +2742,8 @@ mod tests {
     /// Empty files and empty directories are restored too.
     ///
     /// Entries without a body are handled differently per format (for 7z, `for_each_entries` may
-    /// iterate only the entries that have a stream). Checking only an ordinary tree would stay green
-    /// even if they were dropped. It also checks that the progress reaches the denominator.
+    /// iterate only the entries that have a stream). Checking only an ordinary tree would stay
+    /// green even if they were dropped. It also checks that the progress reaches the denominator.
     #[test]
     fn extract_restores_empty_files_and_directories_for_every_format() {
         for format in ArchiveFormat::ALL {
@@ -5312,8 +5313,8 @@ mod tests {
     /// The source reader (`ArchiveSource`) returns the failure without resuming once the token is
     /// set, but the reading on the compression side passed through with `map_err(AppError::Io)`. A
     /// momentary outage cannot be created, so the test holds the source file with no sharing to
-    /// make `open` fail with `ERROR_SHARING_VIOLATION` (32), and sets the token at the first call of
-    /// the progress callback (which `with_file_progress` calls right before `open`). The walk's
+    /// make `open` fail with `ERROR_SHARING_VIOLATION` (32), and sets the token at the first call
+    /// of the progress callback (which `with_file_progress` calls right before `open`). The walk's
     /// `check_cancellation` has already finished before that, so without the fold at the boundary
     /// it would come out as `Io(32)`.
     #[test]
@@ -5785,8 +5786,8 @@ mod tests {
 
     /// **An archive whose key was encoded in the archive's code page can be extracted** (the form
     /// that bsdtar and old 7-Zip on Japanese Windows create with `秘密`; measurement). The original
-    /// implementation, which passed only UTF-8, said "Incorrect password" for the correct key. An archive with a
-    /// UTF-8 key (made by Unix tools) can still be extracted.
+    /// implementation, which passed only UTF-8, said "Incorrect password" for the correct key. An
+    /// archive with a UTF-8 key (made by Unix tools) can still be extracted.
     #[test]
     fn a_zip_keyed_in_the_archive_code_page_extracts_and_so_does_a_utf8_keyed_one() {
         for (label, key) in [("CP932", SJIS_HIMITSU), ("UTF-8", HIMITSU.as_bytes())] {
@@ -5854,8 +5855,8 @@ mod tests {
     /// ZIP key is per entry, and when something is appended to an existing archive by another tool,
     /// a legitimate archive arises where, with a key of the same spelling, the existing entries are
     /// CP932 and the appended ones are UTF-8. Fixing the whole archive to the candidate that passed
-    /// first would make the second entry "Incorrect password", and the same result would repeat even if the
-    /// correct key were entered again.
+    /// first would make the second entry "Incorrect password", and the same result would repeat
+    /// even if the correct key were entered again.
     #[test]
     fn entries_keyed_in_different_encodings_extract_with_the_same_password() {
         use crate::tests::zip_fixtures::{
@@ -5910,10 +5911,10 @@ mod tests {
     /// a verification value of `0x00`, and a wrong candidate cannot be rejected even by reading to
     /// the end. When, in an archive with a UTF-8 key whose first entry is like `.gitkeep`, the
     /// CP932 wrong candidate passes the verification value (1/256, created deterministically by the
-    /// fixture), fixing the whole archive to that candidate would make the next entry "Incorrect password".
-    /// Because it is decided per entry, the empty entry should use the candidate that passed (the
-    /// decrypted result is empty = the correct content), the entry with a body should use UTF-8,
-    /// and both should extract.
+    /// fixture), fixing the whole archive to that candidate would make the next entry "Incorrect
+    /// password". Because it is decided per entry, the empty entry should use the candidate that
+    /// passed (the decrypted result is empty = the correct content), the entry with a body should
+    /// use UTF-8, and both should extract.
     #[test]
     fn a_zero_byte_first_entry_does_not_lock_a_slipped_candidate() {
         use crate::tests::zip_fixtures::{
@@ -5970,8 +5971,8 @@ mod tests {
     /// there are more candidates** (a regression test of the rule of #1397). Break one byte of the
     /// body of a ZipCrypto archive made with a CP932 key: the first candidate (CP932) passes the
     /// verification value and fails at the CRC, and UTF-8 fails at the verification value. If it
-    /// were overwritten by the later candidate's "Incorrect password", asking again would never end as long as
-    /// the user kept entering the correct key. As before, nothing is written either.
+    /// were overwritten by the later candidate's "Incorrect password", asking again would never end
+    /// as long as the user kept entering the correct key. As before, nothing is written either.
     #[test]
     fn a_corrupt_entry_with_an_authenticated_key_is_still_an_integrity_failure() {
         use crate::tests::zip_fixtures::{ZipCryptoEntry, build_zipcrypto_zip};
@@ -6202,9 +6203,9 @@ mod tests {
             writer.finish().unwrap();
         }
 
-        // **7z puts the header at the end.** What is broken is the pack area that starts right after
-        // the signature header (32 bytes); breaking the end would make it unopenable and the route
-        // we want to see (it opens but the content fails the check) could not be tested.
+        // **7z puts the header at the end.** What is broken is the pack area that starts right
+        // after the signature header (32 bytes); breaking the end would make it unopenable and the
+        // route we want to see (it opens but the content fails the check) could not be tested.
         let mut bytes = fs::read(&archive_path).unwrap();
         bytes[1024] ^= 0xFF;
         fs::write(&archive_path, &bytes).unwrap();
@@ -6343,8 +6344,8 @@ mod tests {
         {
             let mut writer = ArchiveWriter::create(&archive_path).unwrap();
             writer.set_encrypt_header(false);
-            // **Use LZMA1.** Its props are 5 bytes, so the random sequence obtained with a wrong key
-            // is rejected at the construction of `LzmaReader::new_with_props` = it fails before
+            // **Use LZMA1.** Its props are 5 bytes, so the random sequence obtained with a wrong
+            // key is rejected at the construction of `LzmaReader::new_with_props` = it fails before
             // entering the callback. The props of LZMA2 are 1 byte and almost any value passes, so
             // the failure shifts to the middle of reading (inside the callback) and this route
             // cannot be tested (confirmed by measurement).
@@ -6563,9 +6564,9 @@ mod tests {
 
     /// A deterministic `Read` that sets cancellation after the first `read`.
     ///
-    /// **It is given an end** (`Ok(0)` at `MAX_READS`). Without one, an implementation whose cut-off
-    /// does not work would make the test **hang without stopping** — it would be red, but the shape
-    /// of the failure could not be read.
+    /// **It is given an end** (`Ok(0)` at `MAX_READS`). Without one, an implementation whose
+    /// cut-off does not work would make the test **hang without stopping** — it would be red, but
+    /// the shape of the failure could not be read.
     struct CancelAfterFirstRead<'a> {
         token: &'a std::sync::atomic::AtomicBool,
         reads: usize,
@@ -6582,8 +6583,9 @@ mod tests {
                 return Ok(0);
             }
             self.reads += 1;
-            // The situation where "stop" arrives right after the first read is returned. It can still
-            // be read after that (= if the cut-off does not work, it keeps reading to the end).
+            // The situation where "stop" arrives right after the first read is returned. It can
+            // still be read after that (= if the cut-off does not work, it keeps reading to the
+            // end).
             self.token.store(true, std::sync::atomic::Ordering::Relaxed);
             Ok(buf.len())
         }
@@ -6772,10 +6774,11 @@ mod tests {
 
     /// **It cannot be opened without a key.**
     ///
-    /// This is the real check, and the round trip above is not enough — even if `with_aes_encryption`
-    /// / `set_content_methods` were dropped and **a plaintext archive were written**, the check on
-    /// the side that passes the right key would stay green with just "it could be read without using
-    /// the key". Only by seeing that it cannot be opened can we say "it was really encrypted".
+    /// This is the real check, and the round trip above is not enough — even if
+    /// `with_aes_encryption` / `set_content_methods` were dropped and **a plaintext archive were
+    /// written**, the check on the side that passes the right key would stay green with just "it
+    /// could be read without using the key". Only by seeing that it cannot be opened can we say "it
+    /// was really encrypted".
     #[test]
     fn a_password_protected_archive_cannot_be_opened_without_the_password() {
         for format in ArchiveFormat::ALL.iter().filter(|f| f.supports_password()) {
@@ -6804,11 +6807,11 @@ mod tests {
     ///
     /// - ZIP has a password verification value, so a wrong key is clearly recognized, and if asking
     ///   again is still wrong it ends with [`AppError::ArchivePasswordRequired`].
-    /// - The 7z we create has a **plaintext header**, so the archive has nothing to authenticate the
-    ///   key with. A wrong key and corruption cannot be distinguished in principle, so asking again
-    ///   is cut off after one time and it falls to [`AppError::ArchiveIntegrityFailed`]. If this
-    ///   were moved to "Incorrect password", a user trying to open a broken archive with the correct
-    ///   key would keep entering the same key.
+    /// - The 7z we create has a **plaintext header**, so the archive has nothing to authenticate
+    ///   the key with. A wrong key and corruption cannot be distinguished in principle, so asking
+    ///   again is cut off after one time and it falls to [`AppError::ArchiveIntegrityFailed`]. If
+    ///   this were moved to "Incorrect password", a user trying to open a broken archive with the
+    ///   correct key would keep entering the same key.
     ///
     /// The expected values are written out per format because this difference is intended as **a
     /// consequence of turning header encryption off**. Bundling them with a loose `matches!` would
@@ -6957,14 +6960,14 @@ mod tests {
         entry.read_to_end(&mut sink).is_ok() && sink == b"Top Secret"
     }
 
-    /// **The key of a created ZIP is a byte string in the ANSI code page** (#2178). This is the form
-    /// that 7-Zip / bsdtar on the same machine can open with `秘密` (measurement). With the original
-    /// implementation that encrypted in UTF-8, an archive created by NextFiler with a non-ASCII key
-    /// would give "Incorrect password" in other tools.
+    /// **The key of a created ZIP is a byte string in the ANSI code page** (#2178). This is the
+    /// form that 7-Zip / bsdtar on the same machine can open with `秘密` (measurement). With the
+    /// original implementation that encrypted in UTF-8, an archive created by NextFiler with a
+    /// non-ASCII key would give "Incorrect password" in other tools.
     ///
-    /// The `§` of the key exists in every one of 932 / 1252 / 1250 / 1251 / 936 / 949 / 950, and its
-    /// byte string differs from UTF-8 (`C2 A7`), so regardless of the CI machine's ACP we can even
-    /// confirm that "it cannot be opened with UTF-8" (only when the ACP is 65001 do the two
+    /// The `§` of the key exists in every one of 932 / 1252 / 1250 / 1251 / 936 / 949 / 950, and
+    /// its byte string differs from UTF-8 (`C2 A7`), so regardless of the CI machine's ACP we can
+    /// even confirm that "it cannot be opened with UTF-8" (only when the ACP is 65001 do the two
     /// coincide, and that check is trivially skipped).
     #[test]
     fn a_created_zip_is_keyed_in_the_ansi_code_page() {

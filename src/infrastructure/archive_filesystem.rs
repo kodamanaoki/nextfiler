@@ -306,7 +306,8 @@ impl FileSystem for ArchiveFileSystem {
     /// Reads the contents of an entry inside the archive as bytes and returns a read stream.
     ///
     /// When opening a nested archive, the router obtains the bytes of the inner archive through
-    /// this route and extracts them to a temporary file. Delegates to `ArchiveProvider::read_entry`.
+    /// this route and extracts them to a temporary file. Delegates to
+    /// `ArchiveProvider::read_entry`.
     ///
     /// `FileSystem::open_read` has no port for a token, so it is `None` (in #2108 too, the
     /// `open_read` side was left as it was; only the bounded side was wired through).

@@ -428,11 +428,12 @@ impl<'a, 'm> ItemFilter<'a, 'm> {
     /// every watch diff. `ComScope` is harmless because on a thread that is already initialized
     /// (a job worker) it is balanced by `S_FALSE`.
     ///
-    /// An abnormal name the shell cannot address (trailing period or space, #1706) also does no
-    /// I/O and is a mismatch. [`read_item_metadata`](crate::infrastructure::item_metadata::read_item_metadata)
-    /// assumes the caller has already excluded them; passing `a.jpg.` would read a different
-    /// `a.jpg` through Win32 normalization. If cancellation is set ([`Self::with_cancel`]) this
-    /// too is a mismatch without reading.
+    /// An abnormal name the shell cannot address (trailing period or space, #1706) also does no I/O
+    /// and is a mismatch.
+    /// [`read_item_metadata`](crate::infrastructure::item_metadata::read_item_metadata) assumes the
+    /// caller has already excluded them; passing `a.jpg.` would read a different `a.jpg` through
+    /// Win32 normalization. If cancellation is set ([`Self::with_cancel`]) this too is a mismatch
+    /// without reading.
     fn metadata_matches(&self, item: &FileItem, m: &MetadataMatcher) -> bool {
         read_metadata_values(item, self.cancel).is_some_and(|values| m.matches(&values))
     }
@@ -944,8 +945,8 @@ impl SearchFileSystem {
             // If the name matches the exclusion patterns (`exclude:`, #1400), it goes to neither
             // the results nor the recursion — nothing below it is walked, so the contents of an
             // excluded folder never become candidates from the start. For the empty-folder check
-            // (#941), a folder that "has excluded contents" is not called empty, to stay on the safe
-            // side, so it is counted as a non-empty blocker.
+            // (#941), a folder that "has excluded contents" is not called empty, to stay on the
+            // safe side, so it is counted as a non-empty blocker.
             if filter.excluded_by_name(&item) {
                 has_blocker = true;
                 continue;
@@ -1026,12 +1027,12 @@ impl SearchFileSystem {
             // Build the location of the folder descended into, one level. For a base where
             // `child_location_of` returns `None`, everything below flows on without the location.
             //
-            // **Every base that reaches `walk` now has the derivation** (`RecursiveWalkSearchBackend`
-            // is limited to absolute `Physical`, `CloudSearchBackend` to `is_cloud`,
-            // `ConnectionSearchBackend` to `is_connection`. The Recycle Bin is taken over by
-            // `RecycleBinSearchBackend` with the server-side search only and does not fall back to a
-            // walk). Passing `None` anyway is so that, when a base without the derivation reaches
-            // `walk` in the future, it **does not make a false location** — falling to
+            // **Every base that reaches `walk` now has the derivation**
+            // (`RecursiveWalkSearchBackend` is limited to absolute `Physical`, `CloudSearchBackend`
+            // to `is_cloud`, `ConnectionSearchBackend` to `is_connection`. The Recycle Bin is taken
+            // over by `RecycleBinSearchBackend` with the server-side search only and does not fall
+            // back to a walk). Passing `None` anyway is so that, when a base without the derivation
+            // reaches `walk` in the future, it **does not make a false location** — falling to
             // `Some(&self.base)` would say "directly under the origin" and wrongly say that a deep
             // item is inside the limit (over-assignment).
             let child_location =
@@ -1087,9 +1088,9 @@ impl SearchFileSystem {
     /// at the entry boundary of a tar, #2108). Only when the reader returns
     /// [`AppError::OperationCancelled`] is it conveyed as `Err` **rather than collapsed into a
     /// mismatch**. Returning `false` here would turn a cancel set during the read of the last
-    /// candidate into an `Ok` of `list_directory`, because `walk` looks at the token only **before**
-    /// a read (a form that looks at the boundary of sequential processing leaves a hole at the end,
-    /// the same shape as #2109).
+    /// candidate into an `Ok` of `list_directory`, because `walk` looks at the token only
+    /// **before** a read (a form that looks at the boundary of sequential processing leaves a hole
+    /// at the end, the same shape as #2109).
     fn content_matches(
         &self,
         item: &FileItem,
@@ -1114,9 +1115,10 @@ impl SearchFileSystem {
             {
                 Ok(reader) => reader,
                 Err(AppError::OperationCancelled) => return Err(AppError::OperationCancelled),
-                // If the connection itself is lost at a connection file system origin, cut off (#1388,
-                // the same rule as the enumeration of `walk`). Collapsing it into a mismatch would
-                // end with `Ok` and the results still missing, unless an enumeration follows later.
+                // If the connection itself is lost at a connection file system origin, cut off
+                // (#1388, the same rule as the enumeration of `walk`). Collapsing it into a
+                // mismatch would end with `Ok` and the results still missing, unless an enumeration
+                // follows later.
                 Err(e) if self.base.is_connection() && is_connection_lost(&e) => return Err(e),
                 Err(_) => return Ok(false),
             };
@@ -1288,8 +1290,8 @@ impl SearchFileSystem {
         }
     }
 
-    /// The display name of the search location itself. The conditions are shown in the token grammar
-    /// of the Omnibar, so the notation the user typed appears as it is in the tab name.
+    /// The display name of the search location itself. The conditions are shown in the token
+    /// grammar of the Omnibar, so the notation the user typed appears as it is in the tab name.
     fn label(&self) -> String {
         if self.query.is_flatten_only() {
             // A condition of flatten only (#1424) has no Omnibar notation, so the name of the
@@ -1337,9 +1339,10 @@ impl FileSystem for SearchFileSystem {
         )
         .with_cancel(cancel);
         match &self.strategy {
-            // Multiple origins (`in:`, #1400) never come to this route — `CloudSearchBackend::create`
-            // and `RecycleBinSearchBackend::create` reject `!query.roots.is_empty()` in advance, so
-            // `self.roots` always stays the one element `base` itself.
+            // Multiple origins (`in:`, #1400) never come to this route —
+            // `CloudSearchBackend::create` and `RecycleBinSearchBackend::create` reject
+            // `!query.roots.is_empty()` in advance, so `self.roots` always stays the one element
+            // `base` itself.
             SearchStrategy::Server => {
                 debug_assert_eq!(
                     self.roots.len(),
@@ -3073,9 +3076,9 @@ mod tests {
 
     #[test]
     fn test_search_nonexistent_base_returns_error() {
-        // If the search origin does not exist / cannot be read, it is an error rather than "0 items"
-        // (the error kind of the base file system depends on the environment, so only is_err is
-        // verified)
+        // If the search origin does not exist / cannot be read, it is an error rather than "0
+        // items" (the error kind of the base file system depends on the environment, so only is_err
+        // is verified)
         let search_fs = make_search_fs(Path::new(r"C:\__nextfiler_no_such_dir__"), "a");
         let result = collect_directory(&search_fs, &search_url());
         assert!(result.is_err());
@@ -3430,8 +3433,8 @@ mod tests {
         );
     }
 
-    /// A read failure other than a cancel (access denied, etc.) is still a "mismatch" as before, and
-    /// the walk continues (this prevents over-conversion when #2108 changed only
+    /// A read failure other than a cancel (access denied, etc.) is still a "mismatch" as before,
+    /// and the walk continues (this prevents over-conversion when #2108 changed only
     /// `OperationCancelled` to propagate).
     #[test]
     fn a_plain_read_failure_is_still_a_mismatch_not_an_error() {
@@ -3696,7 +3699,8 @@ mod tests {
     fn test_empty_search_treats_hidden_files_as_content() {
         let temp = tempfile::tempdir().unwrap();
         let base = temp.path();
-        // Hidden files are not excluded at the FS layer (the exclusion is in the presentation layer,
+        // Hidden files are not excluded at the FS layer (the exclusion is in the presentation
+        // layer,
         // #835). Missing this would offer a folder with contents as a deletion candidate.
         fs::create_dir(base.join("has_hidden")).unwrap();
         let hidden = base.join("has_hidden").join("desktop.ini");
@@ -3843,8 +3847,8 @@ mod tests {
     fn test_writable_capabilities_delegate_to_base_fs() {
         let temp = tempfile::tempdir().unwrap();
         let search_fs = make_search_fs(temp.path(), "a");
-        // The capability of base (local) is delegated so that delete / rename etc. on an actual path
-        // work
+        // The capability of base (local) is delegated so that delete / rename etc. on an actual
+        // path work
         assert!(search_fs.as_writable().is_some());
         // Compression stays unsupported because the destination would be the search URL
         assert!(search_fs.as_compressible().is_none());
@@ -4590,8 +4594,8 @@ mod tests {
         );
     }
 
-    /// The separator is decided by **the kind of the base** (#1303). Local is the Windows `\`, the 5
-    /// cloud families are the URL `/`. Missing even one cloud would make only that service's
+    /// The separator is decided by **the kind of the base** (#1303). Local is the Windows `\`, the
+    /// 5 cloud families are the URL `/`. Missing even one cloud would make only that service's
     /// column use another style.
     #[test]
     fn location_separator_follows_the_base_kind() {
@@ -5450,9 +5454,10 @@ mod tests {
             PathBuf::from(format!(r"C:\$Recycle.Bin\S-1-5-21-1-1-1-1000\{mangled}")),
             FileType::File,
             4096,
-            // The shell's enumeration carries the size and the modified time (#1571). **Do not put a
-            // shape that does not exist in the fixture** — leaving 0 / `None` would let a test using
-            // this mock pass even on the premise that "there is no value" (the lesson of #1572).
+            // The shell's enumeration carries the size and the modified time (#1571). **Do not put
+            // a shape that does not exist in the fixture** — leaving 0 / `None` would let a test
+            // using this mock pass even on the premise that "there is no value" (the lesson of
+            // #1572).
             Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_704_067_200)),
             0,
         )
@@ -5608,8 +5613,8 @@ mod tests {
         assert!(!backend.supports(&dropbox_base(), &q));
     }
 
-    /// A search whose origin is **below** the Recycle Bin (a deleted folder) is not accepted (PR#1603
-    /// review P2).
+    /// A search whose origin is **below** the Recycle Bin (a deleted folder) is not accepted
+    /// (PR#1603 review P2).
     ///
     /// If accepted, what is enumerated is the contents of that folder, which has no `undelete` verb
     /// = cannot be restored — **it would create, by the route of lowering the origin, the "can be
@@ -5643,11 +5648,11 @@ mod tests {
     /// Only the Recycle Bin **as a shell namespace** is accepted, and it does not ride on the
     /// see-through of `VirtualPath::is_recycle_bin` (the route judgment of #1586).
     ///
-    /// A nested `search://search://shell://…` can only be made by typing it by hand (`search_target`
-    /// inherits the origin, so it does not nest), but if accepted here `to_fs_path()` would return
-    /// `search://…` and the resolution of the base would fail with [`AppError::InvalidPath`] (a
-    /// modal). If not accepted, it passes through every backend and becomes the toast "Cannot
-    /// search from this location".
+    /// A nested `search://search://shell://…` can only be made by typing it by hand
+    /// (`search_target` inherits the origin, so it does not nest), but if accepted here
+    /// `to_fs_path()` would return `search://…` and the resolution of the base would fail with
+    /// [`AppError::InvalidPath`] (a modal). If not accepted, it passes through every backend and
+    /// becomes the toast "Cannot search from this location".
     #[test]
     fn recycle_bin_backend_does_not_claim_a_nested_search_over_the_bin() {
         let backend = RecycleBinSearchBackend::new(stub_resolver(None), no_tags());
@@ -5709,12 +5714,12 @@ mod tests {
         assert!(!backends[hit].supports(&abs_local_base(), &q));
     }
 
-    /// If the condition can be answered by a flat enumeration, it is routed to the search capability
-    /// of the base file system.
+    /// If the condition can be answered by a flat enumeration, it is routed to the search
+    /// capability of the base file system.
     ///
-    /// The observation point is **that the path passed as the origin is the shell parsing name**. If
-    /// this became `search://…` or a canonical URL, `SHCreateItemFromParsingName` could not resolve
-    /// it, and the types would pass while the result became 0 items.
+    /// The observation point is **that the path passed as the origin is the shell parsing name**.
+    /// If this became `search://…` or a canonical URL, `SHCreateItemFromParsingName` could not
+    /// resolve it, and the types would pass while the result became 0 items.
     #[test]
     fn recycle_bin_backend_searches_the_bin_flat_through_the_shell() {
         let mock = RecycleBinMock::new(
@@ -5752,10 +5757,10 @@ mod tests {
     /// A condition that cannot be accepted (`content:` / `empty:folders`) returns the reason
     /// **without falling back to a recursive walk**.
     ///
-    /// The cloud ([`CloudSearchBackend`]) falls back because it has the alternative means of a walk,
-    /// but the Recycle Bin has none. Silently accepting would make `SearchMatcher` drop every item
-    /// that cannot be confirmed to satisfy the condition, and it would be **0 items without any
-    /// error**.
+    /// The cloud ([`CloudSearchBackend`]) falls back because it has the alternative means of a
+    /// walk, but the Recycle Bin has none. Silently accepting would make `SearchMatcher` drop every
+    /// item that cannot be confirmed to satisfy the condition, and it would be **0 items without
+    /// any error**.
     ///
     /// Use a condition that **actually stays unsupported**. `after:` moved to the accepted side in
     /// #1571, so leaving it here would pin a combination, `capable=false`, that the implementation
@@ -5783,9 +5788,9 @@ mod tests {
     /// side of the route of #1586).
     ///
     /// The restore (`FileOperationController::handle_restore_items`) asks **the file system at the
-    /// current location** for `as_shell_actionable()`. If this is `None`, even when "Undo" (Restore)
-    /// appears in the menu nothing happens the moment it is pressed — the return of the "can be
-    /// pressed but bears no fruit" that #1326 stamped out.
+    /// current location** for `as_shell_actionable()`. If this is `None`, even when "Undo"
+    /// (Restore) appears in the menu nothing happens the moment it is pressed — the return of the
+    /// "can be pressed but bears no fruit" that #1326 stamped out.
     #[test]
     fn recycle_bin_search_results_expose_shell_actions_for_restore() {
         let mock = RecycleBinMock::new(true, vec![bin_item("report.txt", "$R0AK2OO.txt")]);
@@ -5877,9 +5882,10 @@ mod tests {
             &SearchQuery::parse_omnibar_text("content:x")
         ));
         // The settings switch is not looked at in `supports` (it is accepted and falls to a walk at
-        // enumeration time, `a_disabled_toggle_makes_an_existing_search_fs_walk_on_the_next_listing`).
-        // If looked at here, a tab opened while it is off would be fixed to the walk backend and
-        // would not use the index even after it is turned back on.
+        // enumeration time,
+        // `a_disabled_toggle_makes_an_existing_search_fs_walk_on_the_next_listing`). If looked at
+        // here, a tab opened while it is off would be fixed to the walk backend and would not use
+        // the index even after it is turned back on.
         let disabled_backend = EverythingSearchBackend::new(
             Arc::new(FakeIndex {
                 covers: true,
@@ -6178,8 +6184,8 @@ mod tests {
         fs::create_dir_all(base.join("proj").join("node_modules")).unwrap();
         fs::write(base.join("proj").join("node_modules").join("lib.js"), b"x").unwrap();
         fs::create_dir(base.join("other")).unwrap();
-        // A node_modules that is a file (no extension). The dir_only exclusion does not apply, and it
-        // should remain in the results.
+        // A node_modules that is a file (no extension). The dir_only exclusion does not apply, and
+        // it should remain in the results.
         fs::write(base.join("other").join("node_modules"), b"x").unwrap();
 
         let fs_ex = make_filtered_fs(base, "node_modules exclude:node_modules/");
