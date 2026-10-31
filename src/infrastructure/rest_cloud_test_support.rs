@@ -1,24 +1,29 @@
-//! フラット id 系 REST provider（Box / Google Drive）共通の契約テストハーネス（#711）。
+//! A contract-test harness common to the flat-id REST providers (Box / Google Drive) (#711).
 //!
-//! [`RestCloudFileSystem`] へ移植した後、Box と Google Drive の `tests.rs` には同名・同型の
-//! テストが並ぶようになった。ボディは「モックサーバーに 1 応答を積む → provider か FS を
-//! 1 回呼ぶ → 結果を照合する」まで一致していて、違うのは URL パターンと JSON の綴りだけ。
-//! その綴りを [`RestCloudProviderCase`] に落とし、契約の側をここへ一本化する。
+//! After they were ported to [`RestCloudFileSystem`], tests of the same name and the same form
+//! lined up in the `tests.rs` of Box and Google Drive. The bodies agreed all the way through
+//! "queue one response on the mock server → call the provider or the file system once → check the
+//! result"; the only differences were the URL patterns and the spelling of the JSON. That
+//! spelling is dropped into [`RestCloudProviderCase`], and the contract side is unified here.
 //!
-//! Dropbox も同じ [`RestCloudFileSystem`] だが、id ではなくパスでアイテムを指すため
-//! ここの契約（`scheme://{id}` の正規化・id を返す作成系）には乗らない。**ケース記述を要さない
-//! [`assert_timestamp_declaration_matches_implementation`] だけは 3 provider 共通**で、
-//! 宣言と実装の対応は provider の形に依らない規約だから（#1846）。
+//! Dropbox is also the same [`RestCloudFileSystem`], but it points at items by path rather than
+//! by id, so it does not fit the contracts here (normalizing `scheme://{id}`, creation that
+//! returns an id). **Only [`assert_timestamp_declaration_matches_implementation`], which needs no
+//! case description, is common to the 3 providers**, because the correspondence between the
+//! declaration and the implementation is a rule that does not depend on the shape of the
+//! provider (#1846).
 //!
-//! 名前は同じでも**中身が同型でない**ものは、意図的に各 `tests.rs` へ残してある。
-//! `test_resolve_virtual_path_fills_parent_chain` は `VirtualPath` の variant が
-//! provider ごとに別で構築も分解もできず、`test_resolve_existing_matches_name` は
-//! Google Drive 側が「見つからない」を別テストへ分けていて応答の形も違う。
-//! 無理に畳むと引数と分岐だけが増えて、何を約束しているのか読めなくなる。
+//! Tests that share a name but are **not the same inside** are intentionally left in each
+//! `tests.rs`. `test_resolve_virtual_path_fills_parent_chain` has a `VirtualPath` variant that
+//! differs per provider and cannot be built or taken apart in common, and in
+//! `test_resolve_existing_matches_name` Google Drive splits "not found" into a separate test and
+//! the shape of the response also differs. Forcing them together would only add arguments and
+//! branches, and it would become unreadable what is being promised.
 //!
-//! 同期版と非同期版に分かれているのは、FS レベルの API が内部で `block_on_async` を使う
-//! ため。tokio ランタイムの中から呼ぶとネストしてハングするので、`#[tokio::test]` から
-//! 呼べるのは provider レベルの [`assert_api_contract`] だけにしてある。
+//! The split into a synchronous version and an asynchronous version is because the file-system
+//! level API uses `block_on_async` internally. Calling it from inside a tokio runtime nests and
+//! hangs, so only the provider-level [`assert_api_contract`] is made callable from
+//! `#[tokio::test]`.
 
 use crate::domain::auth::ServiceType;
 use crate::domain::file_system::{FileType, collect_directory};
@@ -28,74 +33,81 @@ use mockito::{Matcher, Server};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-// ─── ハーネスが固定で期待する値 ───────────────────────────────────────────────
+// ─── Values the harness expects as fixed ──────────────────────────────────────
 //
-// フィクスチャ本文はこれらの id / 名前 / サイズを綴ったものでなければならない。
+// The fixture bodies must spell out these ids / names / sizes.
 
-/// 一覧応答に入れるフォルダーの id と名前。
+/// The id and name of the folder put in the listing response.
 const DIR_ID: &str = "11";
 const DIR_NAME: &str = "docs";
-/// 一覧応答に入れるファイルの id・名前・サイズ。
+/// The id, name and size of the file put in the listing response.
 const FILE_ID: &str = "22";
 const FILE_NAME: &str = "memo.txt";
 const FILE_SIZE: u64 = 42;
-/// ページングのフィクスチャが 1 ページ目・2 ページ目で返す名前。
+/// The names the paging fixture returns on the 1st page and the 2nd page.
 const PAGE1_NAME: &str = "a";
 const PAGE2_NAME: &str = "b";
-/// `create_file` が払い出す id。
+/// The id that `create_file` hands out.
 const CREATED_FILE_ID: &str = "77";
-/// `copy_one` のコピー元 id とコピー後の名前。
+/// The source id of `copy_one` and the name after the copy.
 const COPY_SRC_ID: &str = "10";
 const COPY_NEW_NAME: &str = "copy.txt";
-/// `copy_one` へ渡す出所の更新日時（#1835）。`2001-02-03T04:05:06Z` の epoch 秒で、
-/// **転送時刻と一目で見分けが付く過去**であることに意味がある（現在時刻に近い値だと、
-/// provider が黙って `now` を入れても本文の照合が通ってしまう）。
+/// The modification time of the source passed to `copy_one` (#1835). It is the epoch seconds of
+/// `2001-02-03T04:05:06Z`, and what matters is that it is **a past that is told apart from the
+/// transfer time at a glance** (with a value close to the current time, the check of the body
+/// would pass even if the provider silently put in `now`).
 fn modified_time() -> SystemTime {
     SystemTime::UNIX_EPOCH + Duration::from_secs(981_173_106)
 }
-/// [`modified_time`] の日付部分。綴り（RFC 3339 / epoch 秒）は provider ごとに違うので、
-/// 本文の照合はここだけを見る。
+/// The date part of [`modified_time`]. The spelling (RFC 3339 / epoch seconds) differs per
+/// provider, so the check of the body looks only at this.
 const MODIFIED_DATE: &str = "2001-02-03";
-/// [`modified_time`] の Unix 秒。日付を**クエリ**で運ぶ provider（pCloud の `mtime=`）の照合に使う。
+/// The Unix seconds of [`modified_time`]. Used to check providers that carry the date in the
+/// **query** (pCloud's `mtime=`).
 const MODIFIED_EPOCH: &str = "981173106";
-/// `extract_file_id` に渡す裸 id。
+/// The bare id passed to `extract_file_id`.
 const BARE_ID: &str = "ABC123";
 
-/// 1 エンドポイント分のモック応答。
+/// The mock response for one endpoint.
 pub struct EndpointFixture {
-    /// `POST` するパス（`mockito` にはそのまま渡すので完全一致）。
+    /// The path to `POST` (passed to `mockito` as is, so an exact match).
     pub path: &'static str,
-    /// 応答ステータス。作成系の 201 / 200 は provider ごとに違う。
+    /// The response status. The 201 / 200 of creation differs per provider.
     pub status: usize,
-    /// 応答本文。
+    /// The response body.
     pub body: &'static str,
 }
 
-/// 1 ページに収まる一覧応答。
+/// A listing response that fits in one page.
 pub struct ListPageFixture {
-    /// 一覧要求にマッチする正規表現。
+    /// A regular expression that matches the listing request.
     ///
-    /// **作成日時の要求フィールド（#1748）まで含めること。** mockito は `fields=` を解釈せず
-    /// 本文をそのまま返すため、URL 側で要求を縛らないと、フィールドを落としても本文の
-    /// `created_at` / `createdTime` が読めてしまい緑になる。マッチしなければ mockito は
-    /// 501 を返すのでテストが落ちる。
+    /// **Include even the requested field for the creation time (#1748).** mockito does not
+    /// interpret `fields=` and returns the body as is, so unless the request is pinned on the URL
+    /// side, the `created_at` / `createdTime` of the body can be read even if the field is
+    /// dropped, and the test stays green. If it does not match, mockito returns 501, so the test
+    /// fails.
     pub url_pattern: &'static str,
-    /// [`DIR_ID`]/[`DIR_NAME`] のフォルダーと [`FILE_ID`]/[`FILE_NAME`]/[`FILE_SIZE`] の
-    /// ファイルを 1 ページで返す本文。継続カーソルは含めないこと。
+    /// The body that returns the folder [`DIR_ID`]/[`DIR_NAME`] and the file
+    /// [`FILE_ID`]/[`FILE_NAME`]/[`FILE_SIZE`] in one page. Do not include a continuation cursor.
     pub body: &'static str,
-    /// 上の本文が [`FILE_NAME`] に申告している更新時刻（UNIX 秒）。
+    /// The modification time (UNIX seconds) that the body above declares for [`FILE_NAME`].
     ///
-    /// provider ごとに綴りも時間帯も違う（Box は `modified_at` のオフセット付き、
-    /// Google Drive は `modifiedTime` の Z）ので、期待値は本文と一緒に持たせる。
+    /// The spelling and the time zone differ per provider (Box has an offset in `modified_at`,
+    /// Google Drive has the Z of `modifiedTime`), so the expected value is held together with the
+    /// body.
     pub file_modified_epoch: u64,
-    /// 上の本文が [`FILE_NAME`] に申告している**作成時刻**（UNIX 秒。#1748）。
+    /// The **creation time** (UNIX seconds; #1748) that the body above declares for
+    /// [`FILE_NAME`].
     ///
-    /// **[`file_modified_epoch`](Self::file_modified_epoch) と違う値にすること。** 同値だと
-    /// `created := last_modified` の取り違えが値の一致で緑になる。
+    /// **Make it a different value from [`file_modified_epoch`](Self::file_modified_epoch).** With
+    /// the same value, mixing up `created := last_modified` would stay green because the values
+    /// match.
     pub file_created_epoch: u64,
 }
 
-/// 2 ページに分かれる一覧応答。1 ページ 1 件で、名前は [`PAGE1_NAME`]/[`PAGE2_NAME`]。
+/// A listing response split into 2 pages. One item per page, with the names
+/// [`PAGE1_NAME`]/[`PAGE2_NAME`].
 pub struct PaginationFixture {
     pub page1_pattern: &'static str,
     pub page1_body: &'static str,
@@ -103,19 +115,20 @@ pub struct PaginationFixture {
     pub page2_body: &'static str,
 }
 
-/// ハーネスに渡す 1 provider 分の情報。
+/// The information for one provider passed to the harness.
 pub struct RestCloudProviderCase {
-    /// 失敗メッセージに出す provider 名（`"Box"` / `"Google Drive"`）。
+    /// The provider name shown in failure messages (`"Box"` / `"Google Drive"`).
     pub label: &'static str,
-    /// `AuthConfig` の組み立てに使う（BYO 方式は `client_secret` が要る）。
+    /// Used to build the `AuthConfig` (the BYO scheme needs a `client_secret`).
     pub service_type: ServiceType,
-    /// 仮想パスのスキーム接頭辞（`"box://"` / `"gdrive://"`）。
+    /// The scheme prefix of the virtual path (`"box://"` / `"gdrive://"`).
     pub path_scheme: &'static str,
-    /// provider の `extract_file_id`。モジュール private なので関数ポインタで受け取る。
+    /// The provider's `extract_file_id`. It is module-private, so it is received as a function
+    /// pointer.
     pub extract_file_id: fn(&Path) -> String,
-    /// 一覧の親フォルダー id（ルート）。
+    /// The parent folder id of the listing (the root).
     pub root_id: &'static str,
-    /// 作成 / コピー先の親フォルダー id。
+    /// The parent folder id of the create / copy destination.
     pub write_parent_id: &'static str,
     pub list: ListPageFixture,
     pub pagination: PaginationFixture,
@@ -124,7 +137,7 @@ pub struct RestCloudProviderCase {
 }
 
 impl RestCloudProviderCase {
-    /// `scheme://{id}` 形式の仮想パス。
+    /// A virtual path in the `scheme://{id}` form.
     fn virtual_path(&self, id: &str) -> PathBuf {
         PathBuf::from(format!("{}{}", self.path_scheme, id))
     }
@@ -134,19 +147,21 @@ fn client() -> reqwest::Client {
     crate::infrastructure::http_client::new_client()
 }
 
-/// モックサーバー URL を注入した FS を作る。
+/// Builds a file system with the mock server URL injected.
 fn test_fs<P: CloudProvider>(case: &RestCloudProviderCase, url: &str) -> RestCloudFileSystem<P> {
     let auth_service = auth_service_with_token("dummy_token", case.service_type);
     RestCloudFileSystem::<P>::new(auth_service).with_base_url(url)
 }
 
-/// 同期文脈（`#[test]`）から呼ぶ契約。純粋関数と FS レベルの API を見る。
+/// The contract called from a synchronous context (`#[test]`). It looks at pure functions and
+/// the file-system level API.
 pub fn assert_contract<P: CloudProvider>(case: &RestCloudProviderCase) {
     assert_extract_file_id(case);
     assert_list_directory_paginates::<P>(case);
 }
 
-/// 非同期文脈（`#[tokio::test]`）から呼ぶ契約。provider レベルの単位操作を見る。
+/// The contract called from an asynchronous context (`#[tokio::test]`). It looks at the
+/// provider-level unit operations.
 pub async fn assert_api_contract<P: CloudProvider>(case: &RestCloudProviderCase) {
     assert_list_page_maps_entries::<P>(case).await;
     assert_create_file_returns_id::<P>(case).await;
@@ -158,22 +173,26 @@ pub async fn assert_api_contract<P: CloudProvider>(case: &RestCloudProviderCase)
     .await;
 }
 
-/// `timestamp_change_support()` の宣言と `update_modified_time` の実装が**対**であること
-/// （#1846）。
+/// That the declaration of `timestamp_change_support()` and the implementation of
+/// `update_modified_time` are a **pair** (#1846).
 ///
-/// **ケース記述を要さないので Dropbox からも呼べる。** このハーネスの他の契約は
-/// `scheme://{id}` を前提にしていて Dropbox は乗らないが、宣言と実装の対応は provider の形に
-/// 依らない規約なので、3 provider すべてが同じ 1 本を通る。ここを provider ごとの `tests.rs` へ
-/// 書き写すと、#1828 と #1846 で 2 度踏んだ「片方だけ直して割れる」がテスト側で再発する。
+/// **It needs no case description, so Dropbox can call it too.** The other contracts of this
+/// harness presuppose `scheme://{id}` and Dropbox does not fit them, but the correspondence
+/// between the declaration and the implementation is a rule that does not depend on the shape of
+/// the provider, so all 3 providers go through the same single one. Copying it into each
+/// provider's `tests.rs` would bring back, on the test side, the "fix only one side and it
+/// breaks" that we stepped on twice in #1828 and #1846.
 ///
-/// 両側を見る:
+/// Both sides are examined:
 ///
-/// - 宣言が `None`: `Err(AppError::Unsupported)` を返し、**1 往復も払わない**
-///   （catch-all を `expect(0)` で見張る）。`Ok(())` で黙って成功すると、宣言を読まずに
-///   呼んだ経路が「変更できた」と受け取る（#1828 が接続型で捨てた形）。
-/// - 宣言が `None` 以外: 渡した日時を**載せて送り**、成功すること。本文の綴りは provider ごとに
-///   違う（Drive は `modifiedTime` の RFC 3339）ので、[`MODIFIED_DATE`] が本文のどこかに
-///   現れることだけを見る。載せずに送る実装は、どの catch-all にも一致せず 501 で落ちる。
+/// - The declaration is `None`: it returns `Err(AppError::Unsupported)` and **pays not a single
+///   round trip** (the catch-all is watched with `expect(0)`). If it silently succeeded with
+///   `Ok(())`, a route that called without reading the declaration would take it as "could be
+///   changed" (the form that #1828 discarded in the connection file systems).
+/// - The declaration is other than `None`: it **sends the given date and time along** and
+///   succeeds. The spelling of the body differs per provider (Drive uses the RFC 3339 of
+///   `modifiedTime`), so it only checks that [`MODIFIED_DATE`] appears somewhere in the body. An
+///   implementation that sends without carrying it matches no catch-all and fails with 501.
 pub async fn assert_timestamp_declaration_matches_implementation<P: CloudProvider>(
     label: &str,
     path: &Path,
@@ -181,8 +200,8 @@ pub async fn assert_timestamp_declaration_matches_implementation<P: CloudProvide
     use crate::domain::error::AppError;
     use crate::domain::file_system::TimestampSupport;
 
-    // provider が使いうる動詞を網羅する。mockito はメソッドを完全一致で見るため、
-    // `Matcher::Any` で覆えるのはパスだけ。
+    // Cover every verb a provider might use. mockito matches the method exactly, so only the
+    // path can be covered with `Matcher::Any`.
     const METHODS: [&str; 5] = ["GET", "PUT", "POST", "PATCH", "DELETE"];
 
     let declares_none = P::create().timestamp_change_support() == TimestampSupport::None;
@@ -199,8 +218,9 @@ pub async fn assert_timestamp_declaration_matches_implementation<P: CloudProvide
         };
         mocks.push(mock.create_async().await);
         if !declares_none {
-            // 日付を本文でなく**クエリ**（Unix 秒）で運ぶ provider（pCloud の `mtime=`）の受け皿。
-            // 本文の日付と同じく「渡した日時が要求に載っている」ことだけを見る。
+            // A catcher for providers that carry the date in the **query** (Unix seconds) rather
+            // than the body (pCloud's `mtime=`). As with the date in the body, it only checks
+            // that "the given date and time is carried in the request".
             mocks.push(
                 server
                     .mock(method, Matcher::Regex(format!("mtime={MODIFIED_EPOCH}")))
@@ -211,9 +231,10 @@ pub async fn assert_timestamp_declaration_matches_implementation<P: CloudProvide
             );
         }
     }
-    // 更新日時を書く前に対象のメタデータを引く provider（pCloud は親と名前を `stat` で得る）の
-    // ための受け皿。**`any_mock_matched` の対象に入れない**——これに当たっただけでは日時を
-    // 載せて送ったことにならない（引くだけで書かない実装を緑にしてしまう）。
+    // A catcher for providers that look up the target's metadata before writing the modification
+    // time (pCloud gets the parent and the name with `stat`). **Do not include it in the targets
+    // of `any_mock_matched`** — merely hitting this does not mean the date and time was carried
+    // (it would turn an implementation that only looks up and does not write green).
     let _lookup = if declares_none {
         None
     } else {
@@ -245,28 +266,29 @@ pub async fn assert_timestamp_declaration_matches_implementation<P: CloudProvide
     if declares_none {
         assert!(
             matches!(result, Err(AppError::Unsupported)),
-            "{label}: 宣言が None なら update_modified_time は Unsupported を返すべき: {result:?}"
+            "{label}: if the declaration is None, update_modified_time should return Unsupported: {result:?}"
         );
         for mock in mocks {
             mock.assert_async().await;
         }
     } else {
         result.unwrap_or_else(|e| {
-            panic!("{label}: 宣言した provider は出所の日時を載せて送るべき: {e:?}")
+            panic!("{label}: a provider that declared support should send the source's date and time: {e:?}")
         });
         assert!(
             any_mock_matched(&mocks).await,
-            "{label}: update_modified_time が要求を 1 件も送っていない"
+            "{label}: update_modified_time sent no request at all"
         );
     }
 }
 
-/// 日時を書く要求の受け皿が返す本文。Box / Google Drive / Dropbox は本文を読まない。pCloud は
-/// `result` を見て、`stat` からは `parentfolderid` と `name` を引く。
+/// The body that the catcher for the request writing the date and time returns. Box / Google
+/// Drive / Dropbox do not read the body. pCloud looks at `result`, and takes `parentfolderid` and
+/// `name` from `stat`.
 const PERMISSIVE_BODY: &str =
     r#"{"result":0,"metadata":{"name":"probe.txt","parentfolderid":1,"fileid":10}}"#;
 
-/// [`assert_timestamp_declaration_matches_implementation`] 用。どれか 1 つでも一致したか。
+/// For [`assert_timestamp_declaration_matches_implementation`]. Whether any one of them matched.
 async fn any_mock_matched(mocks: &[mockito::Mock]) -> bool {
     for mock in mocks {
         if mock.matched_async().await {
@@ -276,8 +298,8 @@ async fn any_mock_matched(mocks: &[mockito::Mock]) -> bool {
     false
 }
 
-/// `extract_file_id` は仮想パスからスキームを剥がし、ナビゲーション経由で来る裸 id は
-/// そのまま返す（#462）。
+/// `extract_file_id` strips the scheme from a virtual path, and returns a bare id that arrives
+/// via navigation as is (#462).
 fn assert_extract_file_id(case: &RestCloudProviderCase) {
     let RestCloudProviderCase {
         label,
@@ -287,19 +309,19 @@ fn assert_extract_file_id(case: &RestCloudProviderCase) {
     assert_eq!(
         extract_file_id(&case.virtual_path(BARE_ID)),
         BARE_ID,
-        "{label}: 仮想パスのスキームを剥がすべき"
+        "{label}: should strip the scheme of the virtual path"
     );
     assert_eq!(
         extract_file_id(Path::new(BARE_ID)),
         BARE_ID,
-        "{label}: 裸 id は no-op であるべき"
+        "{label}: a bare id should be a no-op"
     );
 }
 
-/// `list_page` は 1 ページ分のアイテムを `FileItem` へ変換する。
+/// `list_page` converts the items of one page into `FileItem`s.
 ///
-/// folder / file の判別・サイズ・更新時刻・仮想パスまでを見る。全件が 1 ページに収まる
-/// ときは継続カーソルを返さない。
+/// It looks at the distinction of folder / file, the size, the modification time, and down to the
+/// virtual path. When all items fit in one page, it does not return a continuation cursor.
 async fn assert_list_page_maps_entries<P: CloudProvider>(case: &RestCloudProviderCase) {
     let label = case.label;
     let mut server = Server::new_async().await;
@@ -326,56 +348,60 @@ async fn assert_list_page_maps_entries<P: CloudProvider>(case: &RestCloudProvide
         .await
         .unwrap_or_else(|e| panic!("{label}: list_page should succeed: {e:?}"));
 
-    assert_eq!(items.len(), 2, "{label}: 応答の 2 件がそのまま出るべき");
+    assert_eq!(
+        items.len(),
+        2,
+        "{label}: the 2 items of the response should come out as they are"
+    );
     assert_eq!(items[0].name, DIR_NAME, "{label}");
     assert_eq!(
         items[0].file_type,
         FileType::Directory,
-        "{label}: フォルダーと判別すべき"
+        "{label}: should be recognized as a folder"
     );
     assert_eq!(
         items[0].path,
         case.virtual_path(DIR_ID),
-        "{label}: フォルダーのパスも scheme 付きの実 id"
+        "{label}: the path of the folder is also the real id with the scheme"
     );
     assert_eq!(items[1].name, FILE_NAME, "{label}");
     assert_eq!(
         items[1].file_type,
         FileType::File,
-        "{label}: ファイルと判別すべき"
+        "{label}: should be recognized as a file"
     );
-    assert_eq!(items[1].size, FILE_SIZE, "{label}: サイズを申告すべき");
+    assert_eq!(items[1].size, FILE_SIZE, "{label}: should report the size");
     assert_eq!(
         items[1].last_modified,
         Some(SystemTime::UNIX_EPOCH + Duration::from_secs(case.list.file_modified_epoch)),
-        "{label}: 更新時刻は時間帯まで解釈して UTC の同一時点になるべき"
+        "{label}: the modification time should be interpreted down to the time zone and be the same instant in UTC"
     );
     assert_eq!(
         items[1].created,
         Some(SystemTime::UNIX_EPOCH + Duration::from_secs(case.list.file_created_epoch)),
-        "{label}: 作成時刻（#1748）を載せるべき"
+        "{label}: should carry the creation time (#1748)"
     );
     assert_ne!(
         items[1].created, items[1].last_modified,
-        "{label}: 作成日時と更新日時は別々に解決すべき（フィクスチャは別の時刻を申告している）"
+        "{label}: the creation and modification times should be resolved separately (the fixture declares different times)"
     );
     assert_eq!(
         items[0].created, None,
-        "{label}: 作成日時を申告しない項目は None のまま（列は `----`）"
+        "{label}: an item that does not declare a creation time stays None (the column is `----`)"
     );
     assert_eq!(
         items[1].path,
         case.virtual_path(FILE_ID),
-        "{label}: パスは scheme 付きの実 id"
+        "{label}: the path is the real id with the scheme"
     );
     assert_eq!(
         next, None,
-        "{label}: 全件取得済みなら継続カーソルは無いべき"
+        "{label}: there should be no continuation cursor once everything has been fetched"
     );
 }
 
-/// FS 経由の全ページ収集は、継続カーソルが尽きるまでページを進めて集約する
-/// （汎用ループ + provider 固有のカーソル）。
+/// The all-page collection through the file system advances through pages until the continuation
+/// cursor runs out and aggregates them (the generic loop + the provider-specific cursor).
 fn assert_list_directory_paginates<P: CloudProvider>(case: &RestCloudProviderCase) {
     let label = case.label;
     let mut server = Server::new();
@@ -400,12 +426,12 @@ fn assert_list_directory_paginates<P: CloudProvider>(case: &RestCloudProviderCas
     let items = collect_directory(&fs, Path::new(case.root_id))
         .unwrap_or_else(|e| panic!("{label}: pagination should collect all pages: {e:?}"));
 
-    assert_eq!(items.len(), 2, "{label}: 2 ページ分が集約されるべき");
+    assert_eq!(items.len(), 2, "{label}: the 2 pages should be aggregated");
     assert_eq!(items[0].name, PAGE1_NAME, "{label}");
     assert_eq!(items[1].name, PAGE2_NAME, "{label}");
 }
 
-/// `create_file` は空ファイルを作成し、新しい実 id を返す。
+/// `create_file` creates an empty file and returns the new real id.
 async fn assert_create_file_returns_id<P: CloudProvider>(case: &RestCloudProviderCase) {
     let label = case.label;
     let mut server = Server::new_async().await;
@@ -435,11 +461,11 @@ async fn assert_create_file_returns_id<P: CloudProvider>(case: &RestCloudProvide
     assert_eq!(
         id,
         PathBuf::from(CREATED_FILE_ID),
-        "{label}: 応答が払い出した実 id を返すべき"
+        "{label}: should return the real id that the response handed out"
     );
 }
 
-/// `copy_one` はファイルを複製する。コピー元は `scheme://{id}` で渡る。
+/// `copy_one` duplicates a file. The source is passed as `scheme://{id}`.
 async fn assert_copy_one_file<P: CloudProvider>(case: &RestCloudProviderCase) {
     let label = case.label;
     let mut server = Server::new_async().await;
@@ -468,29 +494,34 @@ async fn assert_copy_one_file<P: CloudProvider>(case: &RestCloudProviderCase) {
         .await
         .unwrap_or_else(|e| panic!("{label}: copy_one should succeed for file: {e:?}"));
 
-    // エンドポイントにコピー元 id が入るため、スキームを剥がし損ねるとここで落ちる。
+    // The endpoint contains the source id, so failing to strip the scheme makes it fail here.
     m.assert_async().await;
 
     assert_copy_one_carries_modified_time::<P>(case).await;
 }
 
-/// 更新日時の変更に対応すると**宣言した** provider は、`copy_one` が受け取った出所の更新日時を
-/// リクエストへ載せること（#1835）。ただし**サーバー側が勝手に保つと宣言した provider は逆に、
-/// 載せてはならない**（#1847）。
+/// A provider that **declared** support for changing the modification time must put the source's
+/// modification time that `copy_one` received into the request (#1835). However, **conversely, a
+/// provider that declared that the server side keeps it on its own must not carry it** (#1847).
 ///
-/// サーバーサイドのコピーは新しいオブジェクトを作るので、既定では載せなければ日時はコピー時刻に
-/// なる。「変えられる」と宣言しておきながらコピーでだけ黙って転送時刻になるのは、宣言と実際の
-/// 振る舞いが割れている状態で、#1828 でタイムスタンプの宣言と実装を対にしたのと同じ形。
+/// A server-side copy creates a new object, so by default, unless it is carried, the date and
+/// time becomes the copy time. Declaring "can be changed" and yet silently getting the transfer
+/// time only on copy is a state where the declaration and the actual behavior split, the same
+/// form as pairing the timestamp declaration and implementation in #1828.
 ///
-/// 綴りは provider ごとに違う（Drive は `modifiedTime` の RFC 3339、Box は
-/// `content_modified_at`）ので、**日付が本文のどこかに現れること**だけを見る。宣言が `None` の
-/// provider には何も要求しない——反映する手段が無いのに送るほうが誤りになる。
+/// The spelling differs per provider (Drive uses the RFC 3339 of `modifiedTime`, Box uses
+/// `content_modified_at`), so it only checks that **the date appears somewhere in the body**.
+/// Nothing is required of a provider whose declaration is `None` — sending when there is no
+/// means to reflect it would be the mistake.
 ///
-/// **3 通りの宣言すべてに腕がある。** `server_side_ops_preserve_modified_time()` が `true` の側で
-/// 「載せないこと」まで見るのは、そちらの宣言が
+/// **There is an arm for each of the 3 declarations.** The reason it also checks "does not carry"
+/// on the side where `server_side_ops_preserve_modified_time()` is `true` is that this
+/// declaration lets
 /// [`RestCloudFileSystem::declared_metadata`](super::rest_cloud_filesystem::RestCloudFileSystem)
-/// の往復を省かせるため——載せる実装を残したまま宣言だけ立てると、省いた結果 `None` が送られて
-/// 日時が消える。呼び出し側の省略と provider 側の実装は**対でしか正しくならない**。
+/// skip its round trip — if only the declaration is raised while an implementation that carries
+/// it remains, `None` is sent as a result of the skip and the date and time disappears. The
+/// omission on the caller side and the implementation on the provider side **are correct only as
+/// a pair**.
 async fn assert_copy_one_carries_modified_time<P: CloudProvider>(case: &RestCloudProviderCase) {
     let label = case.label;
     let provider = P::create();
@@ -500,9 +531,10 @@ async fn assert_copy_one_carries_modified_time<P: CloudProvider>(case: &RestClou
     let preserves = provider.server_side_ops_preserve_modified_time();
 
     let mut server = Server::new_async().await;
-    // 日付を含む本文だけを拾う囮を**先に**張る。mockito は作成順に照合するので、本文に日付が
-    // 現れた要求はこちらへ吸われる。「載せる」側は囮が当たること、「保つ」側は当たらないこと
-    // （`expect(0)`）で、同じ 1 つの観測点から逆向きの契約を測る。
+    // Set up a decoy that picks up only bodies containing the date **first**. mockito matches in
+    // creation order, so a request whose body contains the date is absorbed by this. The
+    // "carries" side requires the decoy to be hit and the "keeps" side requires it not to be hit
+    // (`expect(0)`), measuring opposite contracts from the same single observation point.
     let mut carrying = server
         .mock("POST", case.copy_one.path)
         .match_body(Matcher::Regex(MODIFIED_DATE.to_string()))
@@ -512,8 +544,9 @@ async fn assert_copy_one_carries_modified_time<P: CloudProvider>(case: &RestClou
         carrying = carrying.expect(0);
     }
     let carrying = carrying.create_async().await;
-    // 日付を含まない本文の受け皿。これが無いと「保つ」側の要求が 501 で落ちてしまい、
-    // 「載せなかった」と「そもそも投げなかった」が区別できない。
+    // A catcher for bodies that do not contain the date. Without it, the request on the "keeps"
+    // side would fail with 501, and "did not carry it" could not be told apart from "did not send
+    // at all".
     let plain = server
         .mock("POST", case.copy_one.path)
         .with_status(case.copy_one.status)
@@ -533,10 +566,12 @@ async fn assert_copy_one_carries_modified_time<P: CloudProvider>(case: &RestClou
             &case.virtual_path(COPY_SRC_ID),
             Path::new(case.write_parent_id),
             Some(COPY_NEW_NAME),
-            // 保つと宣言した provider には呼び出し側が `None` しか渡さない（`declared_metadata` が
-            // 往復を省く）。ここでもその契約どおりの値を渡す——`Some` を渡して「無視すること」を
-            // 見る形にすると、実装が値を捨てているだけなのか契約を守っているのかが区別できない。
-            // この向きだと囮は「現在時刻などで勝手に埋めていないか」の検査にもなる。
+            // To a provider that declared it keeps the time, the caller passes only `None` (the
+            // `declared_metadata` skips the round trip). Pass the value that follows that
+            // contract here too — if it were arranged to pass `Some` and check "that it is
+            // ignored", one could not tell whether the implementation merely discards the value
+            // or honors the contract. In this direction the decoy also becomes a check on
+            // "whether it fills in the current time or the like on its own".
             (!preserves).then(modified_time),
         )
         .await

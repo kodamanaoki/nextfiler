@@ -1,12 +1,13 @@
-//! 「クラウドドライブ」セクション（`cloud://`）疑似ルートのパス定数。
+//! Path constants of the "Cloud Drives" section (`cloud://`) pseudo root.
 //!
-//! `cloud://` 見出しを ListView で開いたとき、設定で有効化されたクラウドサービス
-//! （SharePoint / OneDrive / Google Drive / Dropbox / Box）のルートを列挙する（#656）。
-//! クラウドサービスの記述子（ラベル/ルートパス/SVG/有効判定/ルート VirtualPath）と、
-//! 直下項目を構築する `build_cloud_children` は、セクション定義と統合された
-//! [`scheme_registry`](crate::application::navigator) に集約されている（#777）。
-//! 本モジュールはセクション疑似ルートのパス定数のみを保持し、`drives_root_filesystem` /
-//! `pinned_root_filesystem` と対をなす。
+//! When the `cloud://` heading is opened in the ListView, the roots of the cloud services enabled
+//! in the settings (SharePoint / OneDrive / Google Drive / Dropbox / Box) are enumerated (#656).
+//! The descriptors of the cloud services (label / root path / SVG / enabled check / root
+//! VirtualPath) and `build_cloud_children`, which builds the direct children, are gathered in
+//! [`scheme_registry`](crate::application::navigator), which is merged with the section
+//! definitions (#777).
+//! This module holds only the path constant of the section pseudo root, and pairs with
+//! `drives_root_filesystem` / `pinned_root_filesystem`.
 
-/// `cloud://` 疑似パス本体。
+/// The `cloud://` pseudo path itself.
 pub const CLOUD_ROOT_PATH: &str = "cloud://";

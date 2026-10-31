@@ -1,80 +1,91 @@
-//! 共有 HTTP クライアント生成。
+//! Construction of the shared HTTP client.
 //!
-//! reqwest を `rustls-no-provider` 構成にしているため (ARM64 Windows で
-//! aws-lc-sys のビルドを回避する目的)、暗号 provider が未指定となる。
-//! `reqwest::Client` を生成する前に ring provider をプロセス既定として
-//! 登録しないと TLS 設定の構築で panic するため、本モジュールの
-//! コンストラクタ経由で生成を一本化する。
+//! Because reqwest is configured as `rustls-no-provider` (to avoid building aws-lc-sys on ARM64
+//! Windows), no crypto provider is specified.
+//! Unless the ring provider is registered as the process default before a `reqwest::Client` is
+//! created, building the TLS configuration panics, so construction goes through the
+//! constructors of this module.
 //!
-//! 一本化した以上、全クライアントに共通で効かせたい設定もここへ置く。現在は
-//! ring provider の登録に加えて接続段階の再試行方針（[`retry_policy`]）を載せている。
-//! `reqwest::Client::builder()` を直に呼ぶと両方とも抜けるので、必ず [`builder`] を通す。
+//! Since construction is funneled through one place, settings that should apply to every client
+//! also live here. Currently, besides registering the ring provider, it carries the retry
+//! policy for the connect stage ([`retry_policy`]).
+//! Calling `reqwest::Client::builder()` directly drops both, so always go through [`builder`].
 
 use std::sync::Once;
 
 static INIT: Once = Once::new();
 
-/// rustls の ring provider をプロセス既定として一度だけ登録する。
+/// Registers rustls's ring provider as the process default, only once.
 ///
-/// 既に他経路で登録済みの場合は `install_default` がエラーを返すが、
-/// その場合は無視してよい (登録済みであれば目的は達成されている)。
+/// If it has already been registered by another route, `install_default` returns an error,
+/// but that can be ignored (the goal has been achieved if it is already registered).
 pub fn ensure_crypto_provider() {
     INIT.call_once(|| {
         let _ = rustls::crypto::ring::default_provider().install_default();
     });
 }
 
-/// 全クライアント共通の設定を載せた `ClientBuilder` を返す。
+/// Returns a `ClientBuilder` carrying the settings common to every client.
 ///
-/// ring provider の登録と再試行方針をここで済ませるため、`reqwest::Client::builder()`
-/// を直に呼ばず必ずこれを通す。個別の timeout やリダイレクト方針は呼び出し側で足す。
+/// Because the ring provider registration and the retry policy are taken care of here, always go
+/// through this instead of calling `reqwest::Client::builder()` directly. Individual timeouts and
+/// redirect policies are added by the caller.
 pub(crate) fn builder() -> reqwest::ClientBuilder {
     ensure_crypto_provider();
     reqwest::Client::builder().retry(retry_policy())
 }
 
-/// 既定構成の `reqwest::Client` を生成する。
+/// Creates a `reqwest::Client` with the default configuration.
 ///
-/// 散在する `reqwest::Client::new()` の置き換えとして用いる。
+/// Used as a replacement for the scattered `reqwest::Client::new()` calls.
 pub(crate) fn new_client() -> reqwest::Client {
     builder()
         .build()
-        .expect("既定構成の HTTP クライアントは生成できるはず")
+        .expect("an HTTP client with the default configuration should be creatable")
 }
 
-/// ローカルポートを確保できなかった接続だけを再試行する方針（#1692）。
+/// A policy that retries only connections for which a local port could not be allocated (#1692).
 ///
-/// Windows は外向き接続のローカルポートを自動で選ぶが、短時間に大量の接続を張ると
-/// たまに確保に失敗する。実測では 2 種類出る。
+/// Windows picks the local port of an outgoing connection automatically, but allocation
+/// occasionally fails when a large number of connections are opened in a short time. Two kinds
+/// show up in measurement.
 ///
-/// - `WSAENOBUFS` (10055) — 段階は `tcp bind local error`。通常の負荷で出るのはこちら。
-/// - `WSAEADDRINUSE` (10048) — 段階は `tcp connect error`。宛先が多く飽和した状態で出る。
+/// - `WSAENOBUFS` (10055) — the stage is `tcp bind local error`. This is the one that appears
+///   under normal load.
+/// - `WSAEADDRINUSE` (10048) — the stage is `tcp connect error`. It appears when there are many
+///   destinations and the ports are saturated.
 ///
-/// どちらも直後に張り直すと成功する（生ソケットでの実測）。放置すると HTTP を使う
-/// テスト全体が 400,000 接続あたり数件の割合でくじを引き、全件実行 20〜30 回に 1 回
-/// どれかが赤くなる。本番でも同じ経路で偽のエラーになりうるので、クライアント生成を
-/// 一本化したこの場所で吸収する。
+/// Both succeed if the connection is opened again right afterwards (measured with raw sockets).
+/// Left alone, the whole set of tests that use HTTP draws a lottery at a rate of a few per
+/// 400,000 connections, and one full run in 20 to 30 turns red somewhere. In production the same
+/// route can also produce a false error, so it is absorbed here, the one place client creation was
+/// funneled through.
 ///
-/// 判定は [`should_retry`] の**2 条件の論理積**にするのが要点。
+/// The key point is that the decision is the **logical AND of two conditions** in
+/// [`should_retry`].
 ///
-/// 1. **接続確立段階の失敗であること**（[`is_connect_stage`]）
-/// 2. チェーンに上の OS エラー番号が居ること（[`has_local_socket_shortage`]）
+/// 1. **The failure is in the connection-establishment stage** ([`is_connect_stage`])
+/// 2. The chain contains one of the OS error numbers above ([`has_local_socket_shortage`])
 ///
-/// 片方だけでは足りない。`WSAENOBUFS` は「ローカル bind に失敗した」専用の番号ではなく、
-/// **確立済みソケットの送信でも返る**。番号だけで拾うと、サーバーへ届いた後に同じ番号で
-/// 失敗した作成・移動・削除の POST を再送し、二重実行させうる。「リクエストは 1 バイトも
-/// 送られていない」が言えるのは接続段階に限った性質なので、その前提自体を条件に入れる。
+/// Either one alone is not enough. `WSAENOBUFS` is not a number dedicated to "the local bind
+/// failed"; it is **also returned when sending on an established socket**. If it were matched by
+/// the number alone, a create / move / delete POST that reached the server and then failed with
+/// the same number would be retried, and could be executed twice. "Not a single byte of the
+/// request has been sent" holds only for the connect stage, so that premise itself is made a
+/// condition.
 ///
-/// 逆に `ConnectionRefused` のような「相手が居ない」失敗まで拾わないのは、失敗を待つ側の
-/// テストが待たされるうえ、本物の障害を隠すから。
+/// Conversely, failures such as `ConnectionRefused` ("the other end is not there") are not
+/// matched, because tests that wait for such a failure would be kept waiting, and a real fault
+/// would be hidden.
 ///
-/// 実測では 1 回の再送で全件（5/5）拾えたが、上限は既定と同じ 2 回のまま明示しておく。
-/// 併せて reqwest 側の予算（既定で 20% の追加負荷まで）が効くので、相手が継続的に落ちて
-/// いても再試行が嵐にはならない。ボディを複製できないストリーミング送信は reqwest が
-/// 再送対象から外すため、アップロードの二重送信も起きない。
+/// In measurement a single retry caught all of them (5/5), but the limit is stated explicitly as
+/// 2, the same as the default. In addition, reqwest's own budget (up to 20% extra load by
+/// default) applies, so even if the other end keeps being down, retries do not become a storm.
+/// reqwest excludes streaming sends whose body cannot be cloned from retrying, so uploads are not
+/// sent twice either.
 ///
-/// なお本プロジェクトは reqwest の `http2` / `http3` を無効にしているため、既定方針
-/// （protocol NACK の再試行）は実質何も再試行しない。置き換えで失うものは無い。
+/// Note that this project disables reqwest's `http2` / `http3`, so the default policy (retrying
+/// protocol NACKs) effectively retries nothing. Nothing is lost by replacing it.
 fn retry_policy() -> reqwest::retry::Builder {
     reqwest::retry::for_host(AnyHost)
         .classify_fn(|req_rep| {
@@ -88,23 +99,25 @@ fn retry_policy() -> reqwest::retry::Builder {
         .max_retries_per_request(2)
 }
 
-/// 接続確立段階の失敗か。段階の判定は reqwest 自身に引かせる
-/// （`hyper_util` の接続エラーがチェーンに居るかを見ている）。
+/// Whether the failure is in the connection-establishment stage. The stage decision is left to
+/// reqwest itself (it checks whether a `hyper_util` connection error is in the chain).
 fn is_connect_stage(err: Option<&(dyn std::error::Error + 'static)>) -> bool {
     err.and_then(|e| e.downcast_ref::<reqwest::Error>())
         .is_some_and(reqwest::Error::is_connect)
 }
 
-/// 再試行してよいか。2 条件の論理積である理由は [`retry_policy`] に書いた。
+/// Whether a retry is allowed. The reason it is the logical AND of two conditions is written in
+/// [`retry_policy`].
 fn should_retry(connect_stage: bool, err: Option<&(dyn std::error::Error + 'static)>) -> bool {
     connect_stage && has_local_socket_shortage(err)
 }
 
-/// `retry::for_host` の scope をホスト非依存にするための番人。
+/// A gatekeeper that makes the scope of `retry::for_host` independent of the host.
 ///
-/// 相手はクラウド各社・WebDAV・S3 互換・テストのモックと開きがあり、ホストで絞る意味が
-/// 無い。`retry::scope::Scope` を自前で実装するには `http` クレートを直接の依存に足して
-/// 引数型を書く必要があるので、依存を増やさずに済む「常に真の比較子」を渡す。
+/// The other ends range widely over the cloud vendors, WebDAV, S3-compatible services and test
+/// mocks, so narrowing by host is pointless. Implementing `retry::scope::Scope` ourselves would
+/// require adding the `http` crate as a direct dependency to write the argument type, so we pass
+/// an "always true" comparator, which avoids adding a dependency.
 struct AnyHost;
 
 impl PartialEq<&str> for AnyHost {
@@ -113,16 +126,17 @@ impl PartialEq<&str> for AnyHost {
     }
 }
 
-/// WinSock の `WSAEADDRINUSE`。`std::io::ErrorKind::AddrInUse` へ落ちる。
+/// WinSock's `WSAEADDRINUSE`. It maps to `std::io::ErrorKind::AddrInUse`.
 const WSAEADDRINUSE: i32 = 10048;
-/// WinSock の `WSAENOBUFS`。対応する [`std::io::ErrorKind`] が無く `Uncategorized` へ
-/// 落ちるため、`ErrorKind` では判別できない。だから生の OS エラー番号で見る。
+/// WinSock's `WSAENOBUFS`. There is no corresponding [`std::io::ErrorKind`] and it falls into
+/// `Uncategorized`, so it cannot be told apart by `ErrorKind`. That is why it is checked by the
+/// raw OS error number.
 const WSAENOBUFS: i32 = 10055;
 
-/// エラーチェーンに「ローカルポートを確保できなかった」I/O エラーが含まれるか。
+/// Whether the error chain contains an I/O error meaning "a local port could not be allocated".
 ///
-/// reqwest のエラーは `reqwest::Error` → hyper-util の接続エラー → `std::io::Error` と
-/// 包まれて届くため、`source()` を辿って `io::Error` を取り出す必要がある。
+/// A reqwest error arrives wrapped as `reqwest::Error` → hyper-util's connection error →
+/// `std::io::Error`, so `source()` has to be followed to extract the `io::Error`.
 fn has_local_socket_shortage(err: Option<&(dyn std::error::Error + 'static)>) -> bool {
     let mut current = err;
     while let Some(e) = current {
@@ -141,7 +155,7 @@ mod tests {
     use super::*;
     use std::io;
 
-    /// `source()` を持つだけの入れ物。reqwest の包み方を模す。
+    /// A container that only has a `source()`. It imitates how reqwest wraps errors.
     #[derive(Debug)]
     struct Wrapper(Box<dyn std::error::Error + Send + Sync + 'static>);
 
@@ -165,11 +179,11 @@ mod tests {
         Wrapper(e)
     }
 
-    /// `WSAENOBUFS` を `ErrorKind` で判別しようとしても届かないことを固定する。
+    /// Pins that trying to tell `WSAENOBUFS` apart by `ErrorKind` does not work.
     ///
-    /// 実際に出るのはこちらなので、`ErrorKind` で書いた判定は「通常の負荷では一度も
-    /// 発火しない」分類器になる（#1692 の実装で一度そうなった）。生の OS エラー番号で
-    /// 見る理由をここに残す。
+    /// Since this is the one that actually appears, a decision written with `ErrorKind` becomes a
+    /// classifier that "never fires under normal load" (that happened once in the implementation
+    /// of #1692). This records the reason for checking the raw OS error number.
     #[test]
     fn wsaenobufs_has_no_dedicated_error_kind() {
         let raw = io::Error::from_raw_os_error(WSAENOBUFS);
@@ -190,11 +204,12 @@ mod tests {
         assert!(has_local_socket_shortage(Some(&e)));
     }
 
-    /// 再試行の可否は「接続段階」と「ローカルポート不足」の**両方**が要る。
+    /// Retrying needs **both** the "connect stage" and the "local port shortage".
     ///
-    /// とくに **接続段階でない × 同じ OS エラー番号** を落とすことが要点。`WSAENOBUFS` は
-    /// 確立済みソケットの送信でも返るので、番号だけで拾うとサーバーへ届いた後の
-    /// 作成・移動・削除の POST を再送し、二重実行させうる。
+    /// The key point is especially to reject **not the connect stage × the same OS error
+    /// number**. `WSAENOBUFS` is also returned when sending on an established socket, so matching
+    /// by the number alone would retry a create / move / delete POST after it has reached the
+    /// server, and could execute it twice.
     #[test]
     fn retrying_needs_both_the_connect_stage_and_a_local_shortage() {
         let shortage = wrap(3, io::Error::from_raw_os_error(WSAENOBUFS));
@@ -203,26 +218,28 @@ mod tests {
         assert!(should_retry(true, Some(&shortage)));
         assert!(
             !should_retry(false, Some(&shortage)),
-            "送信段階で同じ番号が出ても再送してはいけない"
+            "must not retry even if the same number appears at the send stage"
         );
         assert!(!should_retry(true, Some(&other)));
         assert!(!should_retry(false, Some(&other)));
         assert!(!should_retry(true, None));
     }
 
-    /// 拾わない側も、合成した `ErrorKind` ではなく OS が実際に返す番号で押さえる。
+    /// The side that is not matched is also pinned by the numbers the OS actually returns, not by
+    /// a synthesized `ErrorKind`.
     ///
-    /// - `WSAECONNREFUSED` (10061) — 相手が居ない。再試行しても居ないままで、失敗を待つ
-    ///   側のテストが上限回数ぶん待たされる。
-    /// - `WSAETIMEDOUT` (10060) — 相手が応答しない。**接続段階なので再送自体は安全だが**、
-    ///   到達不能なホストを指定した利用者の待ち時間が上限回数ぶん延びるので入れない。
+    /// - `WSAECONNREFUSED` (10061) — the other end is not there. It stays absent after a retry,
+    ///   and tests that wait for the failure would be kept waiting for the limit number of times.
+    /// - `WSAETIMEDOUT` (10060) — the other end does not respond. **Retrying itself is safe
+    ///   because this is the connect stage**, but it is left out because the wait of a user who
+    ///   specified an unreachable host would grow by the limit number of times.
     #[test]
     fn errors_from_the_far_end_are_not_a_local_shortage() {
         for code in [10061, 10060] {
             let e = wrap(3, io::Error::from_raw_os_error(code));
             assert!(
                 !has_local_socket_shortage(Some(&e)),
-                "os error {code} を一過性として拾っている"
+                "os error {code} is matched as transient"
             );
         }
     }
@@ -238,28 +255,31 @@ mod tests {
         assert!(!has_local_socket_shortage(None));
     }
 
-    /// 段階の判定が**実物の `reqwest::Error` で引けること**を押さえる。
+    /// Pins that the stage decision **can be made on a real `reqwest::Error`**.
     ///
-    /// `is_connect_stage` はダウンキャストを通してから `is_connect()` を引く。ここが崩れる
-    /// と分類器は「接続段階でない」と判断して**一度も発火しなくなる**（#1692 で一度踏んだ、
-    /// 緑のまま素通りする形）。合成したエラーでは `reqwest::Error` を作れないので実物で測る。
+    /// `is_connect_stage` goes through a downcast and then calls `is_connect()`. If this breaks,
+    /// the classifier decides "not the connect stage" and **never fires** (a form we stepped on
+    /// once in #1692, slipping through while staying green). A `reqwest::Error` cannot be built
+    /// from a synthesized error, so it is measured with a real one.
     ///
-    /// 宛先はポート 0。**サービスへ割り当てられない**と決まっているので、誰かが listen
-    /// していて接続が成功してしまう余地が無い（「今は空いていそうなポート」を選ぶと、
-    /// それ自体が環境依存の赤になる——このPRが消そうとしているものと同じ形）。
+    /// The destination is port 0. It is defined as **not assignable to a service**, so there is
+    /// no room for someone to be listening and for the connection to succeed (choosing "a port
+    /// that looks free right now" would itself become an environment-dependent red — the same
+    /// form as what this PR sets out to remove).
     #[tokio::test]
     async fn a_real_connect_failure_is_seen_as_the_connect_stage() {
         let err = new_client()
             .get("http://127.0.0.1:0/")
             .send()
             .await
-            .expect_err("ポート 0 へは接続できない");
+            .expect_err("cannot connect to port 0");
         let as_dyn: &(dyn std::error::Error + 'static) = &err;
         assert!(
             is_connect_stage(Some(as_dyn)),
-            "接続段階の失敗として見えるべき: {err:?}"
+            "should be seen as a connect-stage failure: {err:?}"
         );
-        // 段階は合っていても番号が違うので再試行はしない（拒否は相手が居ないだけ）。
+        // The stage matches but the number differs, so no retry (a refusal only means the other
+        // end is absent).
         assert!(!should_retry(is_connect_stage(Some(as_dyn)), Some(as_dyn)));
     }
 }

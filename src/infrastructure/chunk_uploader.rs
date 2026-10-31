@@ -1,13 +1,13 @@
-//! 汎用チャンクアップロード基盤。
+//! The generic chunked-upload foundation.
 //!
-//! [`ChunkUploadStrategy`] トレイトを実装することで、Microsoft Graph API・
-//! Google Drive・S3 など仕様の異なるクラウドストレージに対応できる。
-//! オーケストレーション（チャンク送信・キャンセル・プログレス・ACK）は
-//! [`ChunkUploader`] が担い、プロバイダー固有の HTTP 送信ロジックは
-//! [`ChunkUploadStrategy`] の実装に隠蔽される。
+//! Implementing the [`ChunkUploadStrategy`] trait makes it possible to support cloud storage
+//! services with different specifications, such as the Microsoft Graph API, Google Drive and S3.
+//! Orchestration (chunk sending, cancellation, progress, ACK) is handled by [`ChunkUploader`],
+//! and the provider-specific HTTP sending logic is hidden inside the implementation of
+//! [`ChunkUploadStrategy`].
 //!
-//! 終端（最終チャンク）は [`UploadChunk::is_last`] としてデータと同じメッセージに載る。
-//! チャネルの切断は終端の合図ではない（#1553）。
+//! The end (the last chunk) rides in the same message as the data, as [`UploadChunk::is_last`].
+//! A disconnected channel is not a signal of the end (#1553).
 
 use base64::Engine as _;
 use sha1::{Digest as _, Sha1};
@@ -17,25 +17,27 @@ use std::sync::atomic::Ordering;
 #[cfg(test)]
 mod tests;
 
-// ─── チャネルの要素型 ─────────────────────────────────────────────────────────
+// ─── Element type of the channel ──────────────────────────────────────────────
 
-/// writer からバックグラウンドタスクへ渡すチャンク 1 件。
+/// One chunk handed from the writer to the background task.
 ///
-/// 終端をデータと同じメッセージに載せるための型（#1553）。writer は最終チャンクを
-/// 取り置いて `flush()` で `is_last = true` として送るため、受信側はチャネルの状態
-/// （`try_recv` の `Disconnected` / `Empty`）から終端を推測しない。
+/// A type for putting the end in the same message as the data (#1553). The writer holds back the
+/// last chunk and sends it with `is_last = true` on `flush()`, so the receiving side does not
+/// infer the end from the state of the channel (`Disconnected` / `Empty` of `try_recv`).
 pub(crate) struct UploadChunk {
     pub(crate) data: Vec<u8>,
-    /// このチャンクがファイル末尾であること（Content-Range の total 確定に使う）。
+    /// Whether this chunk is the end of the file (used to fix the total of Content-Range).
     pub(crate) is_last: bool,
 }
 
-/// ACK チャネルが切れたときに、バックグラウンドタスクが残した**本当の**失敗理由を取り出す。
+/// Extracts the **real** failure reason that the background task left behind when the ACK channel
+/// is cut.
 ///
-/// `write()` の `ack_rx.recv()` が返すのは「送信側が drop された」という症状でしかなく、
-/// HTTP のステータスも Content-Range も含まない。[`ChunkUploader::run`] は抜ける前に必ず
-/// `result_tx` へ結果を送ってから `ack_tx` を drop するため、ACK が切れた時点で結果は
-/// 到着済み（または直後に到着する）。それをそのまま呼び出し元へ返す。
+/// What `ack_rx.recv()` in `write()` returns is merely the symptom "the sending side was
+/// dropped", and it contains neither the HTTP status nor the Content-Range. [`ChunkUploader::run`]
+/// always sends the result to `result_tx` before dropping `ack_tx` on the way out, so by the time
+/// the ACK is cut the result has already arrived (or arrives right after). That is returned to
+/// the caller as is.
 pub(crate) fn upload_failure(
     result_rx: &std::sync::mpsc::Receiver<std::io::Result<()>>,
 ) -> std::io::Error {
@@ -48,18 +50,19 @@ pub(crate) fn upload_failure(
     }
 }
 
-// ─── プロバイダー固有トレイト ─────────────────────────────────────────────────
+// ─── Provider-specific trait ──────────────────────────────────────────────────
 
-/// チャンク 1 件のアップロードを担うプロバイダー固有のストラテジー。
+/// The provider-specific strategy that handles the upload of one chunk.
 ///
-/// # 実装ガイド
-/// - リトライは実装側で行う（[`crate::infrastructure::async_utils::with_retry`] を利用推奨）。
-/// - `offset` はファイル先頭からのバイト位置。
-/// - `is_last` が `true` のとき、このチャンクがファイルの末尾であることを示す
-///   （Content-Range の total フィールドを確定させるために利用する）。値は
-///   [`UploadChunk::is_last`] がそのまま渡る＝writer が明示した終端であり、
-///   `total_size` が `None` でも信頼してよい。
-/// - `total_size` はファイルサイズが事前に判明している場合にのみ `Some`。
+/// # Implementation guide
+/// - Retries are done on the implementation side (using
+///   [`crate::infrastructure::async_utils::with_retry`] is recommended).
+/// - `offset` is the byte position from the start of the file.
+/// - When `is_last` is `true`, it indicates that this chunk is the end of the file (used to fix
+///   the total field of Content-Range). The value is [`UploadChunk::is_last`] passed through as
+///   is, i.e. the end the writer stated explicitly, so it can be trusted even when `total_size`
+///   is `None`.
+/// - `total_size` is `Some` only when the file size is known in advance.
 pub(crate) trait ChunkUploadStrategy: Send + Sync {
     fn upload_chunk(
         &self,
@@ -69,22 +72,23 @@ pub(crate) trait ChunkUploadStrategy: Send + Sync {
         total_size: Option<u64>,
     ) -> impl std::future::Future<Output = std::io::Result<()>> + Send;
 
-    /// 全チャンク送信が成功した後に 1 回だけ呼ばれる確定処理。
+    /// The finalization step called exactly once after all chunks were sent successfully.
     ///
-    /// Box のようにアップロードセッションへ全パートを送った後に `commit` が必要な
-    /// プロバイダーで実装する。Microsoft Graph / Google Drive は最終チャンクの
-    /// レスポンスで確定するため確定処理は不要で、既定実装（no-op）をそのまま使う。
+    /// Implement it for providers that need a `commit` after sending all parts to the upload
+    /// session, such as Box. Microsoft Graph / Google Drive finalize with the response of the last
+    /// chunk, so they need no finalization step and use the default implementation (a no-op) as
+    /// is.
     fn finalize(&self) -> impl std::future::Future<Output = std::io::Result<()>> + Send {
         async { Ok(()) }
     }
 }
 
-// ─── 汎用オーケストレーター ───────────────────────────────────────────────────
+// ─── Generic orchestrator ─────────────────────────────────────────────────────
 
-/// プロバイダー非依存のチャンクアップロードオーケストレーター。
+/// The provider-independent chunked-upload orchestrator.
 ///
-/// チャネル管理・キャンセルチェック・プログレスコールバック・ACK 送信を担い、
-/// HTTP 送信は `S` に委譲する。
+/// Handles channel management, cancellation checks, the progress callback and sending ACKs, and
+/// delegates the HTTP sending to `S`.
 pub(crate) struct ChunkUploader<S: ChunkUploadStrategy> {
     strategy: S,
 }
@@ -94,11 +98,11 @@ impl<S: ChunkUploadStrategy> ChunkUploader<S> {
         Self { strategy }
     }
 
-    /// バックグラウンドタスクのメインループ。
+    /// The main loop of the background task.
     ///
-    /// - `rx`: 呼び出し元（`write()`）から届くチャンクデータ。
-    /// - `result_tx`: 最終結果を `flush()` へ送り返す。
-    /// - `ack_tx`: チャンク 1 件アップロード完了ごとに ACK を送り `write()` をアンブロック。
+    /// - `rx`: the chunk data arriving from the caller (`write()`).
+    /// - `result_tx`: sends the final result back to `flush()`.
+    /// - `ack_tx`: sends an ACK each time the upload of one chunk completes, unblocking `write()`.
     pub(crate) async fn run(
         &self,
         mut rx: tokio::sync::mpsc::Receiver<UploadChunk>,
@@ -110,13 +114,13 @@ impl<S: ChunkUploadStrategy> ChunkUploader<S> {
     ) {
         let mut offset: u64 = 0;
         let mut upload_result: std::io::Result<()> = Ok(());
-        // 明示的な `is_last` を観測したか。チャネル切断はその代わりにならない。
+        // Whether an explicit `is_last` was observed. A disconnected channel is no substitute.
         let mut saw_last = false;
 
-        // 終端は `is_last` として届く。チャネルが閉じても（＝writer が最終チャンクを
-        // 送らないまま drop されても）勝手に終端とはみなさない。
+        // The end arrives as `is_last`. Even if the channel closes (i.e. the writer is dropped
+        // without sending the last chunk), it is not taken to be the end on its own.
         while let Some(chunk) = rx.recv().await {
-            // キャンセルチェック
+            // Cancellation check
             if cancellation_token
                 .as_ref()
                 .is_some_and(|t| t.load(Ordering::Relaxed))
@@ -140,38 +144,41 @@ impl<S: ChunkUploadStrategy> ChunkUploader<S> {
                     if let Some(cb) = &progress_callback {
                         cb(chunk_len);
                     }
-                    // ACK を先に送って write() をアンブロックする。この順序が肝で、
-                    // 逆にすると ACK 待ちの write() と次チャンク待ちの rx.recv().await が
-                    // 循環デッドロックになる。
+                    // Send the ACK first to unblock write(). This order is the key; the other
+                    // way round, the write() waiting for the ACK and the rx.recv().await
+                    // waiting for the next chunk would form a circular deadlock.
                     let _ = ack_tx.send(());
                     if chunk.is_last {
-                        // 最終チャンク送信済み。Sender の drop を待たずに確定処理へ進む。
+                        // The last chunk has been sent. Proceed to finalization without waiting
+                        // for the Sender to be dropped.
                         saw_last = true;
                         break;
                     }
                 }
                 Err(e) => {
-                    // break して run() を抜ければ ack_tx と rx(Receiver) が drop され、
-                    // writer 側の ack_rx.recv()／blocking_send が確実にエラーで戻り、
-                    // 失敗が呼び出し元へ伝播する（キャンセル分岐と同じ扱い）。
+                    // Breaking out of run() drops ack_tx and rx (the Receiver), so the writer
+                    // side's ack_rx.recv() / blocking_send reliably return with an error and
+                    // the failure propagates to the caller (the same treatment as the
+                    // cancellation branch).
                     upload_result = Err(e);
                     break;
                 }
             }
         }
 
-        // 最終チャンクを観測しないまま抜けた＝writer が `flush()` に到達せずに drop された
-        // （呼び出し元のキャンセル・読み取り失敗など）。送信済みのぶんはファイル全体ではない
-        // ので、確定処理も成功報告もしない。Box でここを通すと、ACK 済みのパートだけを
-        // commit して**部分ファイルを完成品として確定**してしまう。
+        // Left without observing the last chunk = the writer was dropped without reaching
+        // `flush()` (cancellation by the caller, a read failure, etc.). What has been sent is not
+        // the whole file, so neither finalization nor a success report is made. If Box went
+        // through here, it would commit only the ACKed parts and **finalize a partial file as a
+        // finished product**.
         if upload_result.is_ok() && !saw_last {
             upload_result = Err(std::io::Error::other(
                 "Upload ended before the final chunk was sent",
             ));
         }
 
-        // 全パート送信が成功した場合のみ確定処理を実行する（Box の commit 等）。
-        // 既定実装は no-op のため Graph / Google Drive は影響を受けない。
+        // Run finalization only when all parts were sent successfully (Box's commit, etc.).
+        // The default implementation is a no-op, so Graph / Google Drive are unaffected.
         if upload_result.is_ok() {
             upload_result = self.strategy.finalize().await;
         }
@@ -180,12 +187,12 @@ impl<S: ChunkUploadStrategy> ChunkUploader<S> {
     }
 }
 
-// ─── Microsoft Graph API 実装 ─────────────────────────────────────────────────
+// ─── Microsoft Graph API implementation ───────────────────────────────────────
 
-/// Microsoft Graph API のチャンクアップロード仕様に準拠したストラテジー。
+/// A strategy that conforms to the chunked-upload specification of the Microsoft Graph API.
 ///
-/// SharePoint・OneDrive の両方で使用できる。
-/// リトライ条件: ネットワークエラーまたは 5xx サーバーエラー。
+/// Usable for both SharePoint and OneDrive.
+/// Retry conditions: a network error or a 5xx server error.
 pub(crate) struct GraphApiChunkStrategy {
     client: reqwest::Client,
     upload_url: String,
@@ -243,7 +250,7 @@ impl ChunkUploadStrategy for GraphApiChunkStrategy {
                 .await;
 
             match resp {
-                // ネットワークエラー: リトライ可能
+                // Network error: retryable
                 Err(_e) if attempt < self.max_attempts => {
                     tokio::time::sleep(std::time::Duration::from_millis(500 * u64::from(attempt)))
                         .await;
@@ -254,13 +261,13 @@ impl ChunkUploadStrategy for GraphApiChunkStrategy {
                     if status.is_success() {
                         return Ok(());
                     } else if status.is_server_error() && attempt < self.max_attempts {
-                        // 5xx: リトライ可能
+                        // 5xx: retryable
                         tokio::time::sleep(std::time::Duration::from_millis(
                             500 * u64::from(attempt),
                         ))
                         .await;
                     } else {
-                        // 4xx やその他: 即座に失敗（リトライしない）
+                        // 4xx and others: fail immediately (no retry)
                         let body = r.text().await.unwrap_or_default();
                         return Err(std::io::Error::other(format!(
                             "Upload chunk failed ({}): {}",
@@ -273,19 +280,21 @@ impl ChunkUploadStrategy for GraphApiChunkStrategy {
     }
 }
 
-// ─── Google Drive API 実装 ─────────────────────────────────────────────────────
+// ─── Google Drive API implementation ──────────────────────────────────────────
 
-/// Google Drive の resumable upload 仕様に準拠したストラテジー。
+/// A strategy that conforms to Google Drive's resumable upload specification.
 ///
-/// Graph API との差分:
-/// - 中間チャンクのレスポンスは `308 Resume Incomplete`、最終チャンクは `200`/`201`。
-///   reqwest では 308 は `is_success()` に含まれないため、`308` を明示的に
-///   「チャンク受理・継続」として成功扱いする（`GraphApiChunkStrategy` をそのまま
-///   使うと中間チャンクで失敗する）。
-/// - チャンク PUT はセッション URI 自体が認証済みのため Authorization ヘッダを付けない。
+/// Differences from the Graph API:
+/// - The response for an intermediate chunk is `308 Resume Incomplete`, and for the last chunk
+///   `200`/`201`. In reqwest a 308 is not included in `is_success()`, so `308` is explicitly
+///   treated as success meaning "chunk accepted, continue" (using `GraphApiChunkStrategy` as is
+///   would fail on an intermediate chunk).
+/// - The chunk PUT carries no Authorization header, because the session URI itself is already
+///   authenticated.
 ///
-/// Content-Range の組み立ては Graph 実装と共通のため `GraphApiChunkStrategy` のものを流用する。
-/// リトライ条件: ネットワークエラーまたは 5xx サーバーエラー。
+/// Building the Content-Range is shared with the Graph implementation, so that of
+/// `GraphApiChunkStrategy` is reused.
+/// Retry conditions: a network error or a 5xx server error.
 pub(crate) struct GoogleDriveChunkStrategy {
     client: reqwest::Client,
     session_url: String,
@@ -327,7 +336,7 @@ impl ChunkUploadStrategy for GoogleDriveChunkStrategy {
                 .await;
 
             match resp {
-                // ネットワークエラー: リトライ可能
+                // Network error: retryable
                 Err(_e) if attempt < self.max_attempts => {
                     tokio::time::sleep(std::time::Duration::from_millis(500 * u64::from(attempt)))
                         .await;
@@ -336,22 +345,24 @@ impl ChunkUploadStrategy for GoogleDriveChunkStrategy {
                 Ok(r) => {
                     let status = r.status();
                     if status.is_success() {
-                        // 200/201: アップロード完了。
+                        // 200/201: upload complete.
                         return Ok(());
                     } else if status == reqwest::StatusCode::PERMANENT_REDIRECT && !is_last {
-                        // 308 Resume Incomplete: 中間チャンク受理 → 継続。
-                        // 最終チャンクの 308 は未完了を意味するため成功扱いせず、下の失敗分岐へ。
-                        // 末尾かどうかは writer が明示した `is_last` だけで決める（#1553）。
-                        // total_size はサイズ不明のアップロードでは判定材料にならない。
+                        // 308 Resume Incomplete: intermediate chunk accepted → continue.
+                        // A 308 for the last chunk means incomplete, so it is not treated as
+                        // success and goes to the failure branch below.
+                        // Whether it is the end is decided only by the `is_last` the writer
+                        // stated explicitly (#1553).
+                        // total_size is no basis for the decision in an upload of unknown size.
                         return Ok(());
                     } else if status.is_server_error() && attempt < self.max_attempts {
-                        // 5xx: リトライ可能
+                        // 5xx: retryable
                         tokio::time::sleep(std::time::Duration::from_millis(
                             500 * u64::from(attempt),
                         ))
                         .await;
                     } else {
-                        // 4xx・最終チャンクの 308・その他: 即座に失敗（リトライしない）
+                        // 4xx, a 308 for the last chunk, others: fail immediately (no retry)
                         let body = r.text().await.unwrap_or_default();
                         return Err(std::io::Error::other(format!(
                             "Upload chunk failed ({}): {}",
@@ -364,31 +375,35 @@ impl ChunkUploadStrategy for GoogleDriveChunkStrategy {
     }
 }
 
-// ─── Box API 実装 ──────────────────────────────────────────────────────────────
+// ─── Box API implementation ───────────────────────────────────────────────────
 
-/// Box のチャンクアップロード仕様に準拠したストラテジー。
+/// A strategy that conforms to Box's chunked-upload specification.
 ///
-/// Graph / Google Drive との差分:
-/// - 各パートを `PUT {upload}/files/upload_sessions/{id}` へ送り、パートごとに
-///   `Digest: sha=<base64(SHA-1(part))>` を付与する。レスポンスの `part` オブジェクトを
-///   収集し、`finalize`（commit）でまとめて送る必要がある。
-/// - 全パート送信後に `POST .../commit` を呼び、全体の `Digest: sha=<base64(SHA-1(file))>`
-///   と収集したパート配列を送って初めてファイルが確定する。
-/// - 各パートの `Content-Range` total は常に既知（chunked は総サイズが判明している場合のみ）。
+/// Differences from Graph / Google Drive:
+/// - Each part is sent to `PUT {upload}/files/upload_sessions/{id}`, with
+///   `Digest: sha=<base64(SHA-1(part))>` attached per part. The `part` objects of the responses
+///   have to be collected and sent together at `finalize` (commit).
+/// - After all parts are sent, `POST .../commit` is called, and the file is finalized only once
+///   the whole-file `Digest: sha=<base64(SHA-1(file))>` and the collected array of parts are
+///   sent.
+/// - The `Content-Range` total of each part is always known (chunked only when the total size is
+///   known).
 ///
-/// パート PUT のレスポンス `part` 収集と全体 SHA-1 は内部可変状態として保持する。
-/// リトライ条件: ネットワークエラーまたは 5xx サーバーエラー。
+/// The collection of the `part` of the part PUT responses and the whole-file SHA-1 are held as
+/// internal mutable state.
+/// Retry conditions: a network error or a 5xx server error.
 pub(crate) struct BoxChunkStrategy {
     client: reqwest::Client,
     token: String,
-    /// パート PUT 先（`{upload}/files/upload_sessions/{session_id}`）。
+    /// The part PUT destination (`{upload}/files/upload_sessions/{session_id}`).
     part_url: String,
-    /// commit 先（`{upload}/files/upload_sessions/{session_id}/commit`）。
+    /// The commit destination (`{upload}/files/upload_sessions/{session_id}/commit`).
     commit_url: String,
     max_attempts: u32,
-    /// パート PUT で返る `part` オブジェクトを送信順に収集する（commit 用）。
+    /// Collects the `part` objects returned by the part PUTs in sending order (for commit).
     parts: std::sync::Mutex<Vec<serde_json::Value>>,
-    /// ファイル全体の SHA-1（commit の `Digest` ヘッダー用）。パートを送るたびに更新する。
+    /// The SHA-1 of the whole file (for the `Digest` header of commit). Updated each time a part
+    /// is sent.
     whole_sha1: std::sync::Mutex<Sha1>,
 }
 
@@ -411,7 +426,8 @@ impl BoxChunkStrategy {
         }
     }
 
-    /// バイト列の SHA-1 を base64（標準）にした Box の `Digest` ヘッダー値（`sha=...`）。
+    /// Box's `Digest` header value (`sha=...`): the SHA-1 of a byte sequence in base64
+    /// (standard).
     fn digest_header(bytes: &[u8]) -> String {
         let mut hasher = Sha1::new();
         hasher.update(bytes);
@@ -435,7 +451,7 @@ impl ChunkUploadStrategy for BoxChunkStrategy {
         let range =
             GraphApiChunkStrategy::build_content_range(offset, chunk_len, is_last, total_size);
         let part_digest = Self::digest_header(chunk);
-        // 全体 SHA-1 をパート順に更新する（commit 用）。
+        // Update the whole-file SHA-1 in part order (for commit).
         if let Ok(mut h) = self.whole_sha1.lock() {
             h.update(chunk);
         }
@@ -455,7 +471,7 @@ impl ChunkUploadStrategy for BoxChunkStrategy {
                 .await;
 
             match resp {
-                // ネットワークエラー: リトライ可能
+                // Network error: retryable
                 Err(_e) if attempt < self.max_attempts => {
                     tokio::time::sleep(std::time::Duration::from_millis(500 * u64::from(attempt)))
                         .await;
@@ -464,7 +480,7 @@ impl ChunkUploadStrategy for BoxChunkStrategy {
                 Ok(r) => {
                     let status = r.status();
                     if status.is_success() {
-                        // レスポンスの `part` オブジェクトを収集する（commit で必須）。
+                        // Collect the `part` object of the response (required by commit).
                         let body: serde_json::Value = r
                             .json()
                             .await
@@ -477,13 +493,13 @@ impl ChunkUploadStrategy for BoxChunkStrategy {
                         }
                         return Ok(());
                     } else if status.is_server_error() && attempt < self.max_attempts {
-                        // 5xx: リトライ可能
+                        // 5xx: retryable
                         tokio::time::sleep(std::time::Duration::from_millis(
                             500 * u64::from(attempt),
                         ))
                         .await;
                     } else {
-                        // 4xx やその他: 即座に失敗（リトライしない）
+                        // 4xx and others: fail immediately (no retry)
                         let body = r.text().await.unwrap_or_default();
                         return Err(std::io::Error::other(format!(
                             "Box upload part failed ({}): {}",
@@ -495,7 +511,8 @@ impl ChunkUploadStrategy for BoxChunkStrategy {
         }
     }
 
-    /// 収集した全パートと全体 SHA-1 を `commit` エンドポイントへ送り、ファイルを確定する。
+    /// Sends all the collected parts and the whole-file SHA-1 to the `commit` endpoint and
+    /// finalizes the file.
     async fn finalize(&self) -> std::io::Result<()> {
         let parts = self.parts.lock().map(|p| p.clone()).unwrap_or_default();
         let whole_digest = {
@@ -533,11 +550,12 @@ impl ChunkUploadStrategy for BoxChunkStrategy {
                 Ok(r) => {
                     let status = r.status();
                     if status.is_success() {
-                        // 201 Created: 確定完了。
+                        // 201 Created: finalization complete.
                         return Ok(());
                     } else if status == reqwest::StatusCode::ACCEPTED && attempt < self.max_attempts
                     {
-                        // 202 Accepted: 非同期処理中。Retry-After 後に commit を再試行する。
+                        // 202 Accepted: still processing asynchronously. Retry the commit after
+                        // Retry-After.
                         let retry_after = r
                             .headers()
                             .get(reqwest::header::RETRY_AFTER)

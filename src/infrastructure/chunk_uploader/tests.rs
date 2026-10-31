@@ -1,12 +1,12 @@
-//! chunk_uploader のユニットテスト。
+//! Unit tests of chunk_uploader.
 //!
-//! - `build_content_range`: バイト境界計算の境界値（純粋関数）
-//! - `ChunkUploader::run`: オーケストレーション契約（[`MockChunkStrategy`] 使用）
-//! - 各プロバイダー戦略: ステータスコード分岐（mockito + 逐次応答サーバー）
+//! - `build_content_range`: boundary values of the byte-boundary calculation (a pure function)
+//! - `ChunkUploader::run`: the orchestration contract (uses [`MockChunkStrategy`])
+//! - Each provider strategy: status-code branches (mockito + a sequenced-response server)
 //!
-//! リトライ遷移（5xx→成功、202→201）は「同一リクエストに異なる応答を順に返す」
-//! 必要があるが mockito は応答のシーケンス制御を保証しないため、
-//! 最小の逐次応答 TCP サーバー（[`spawn_sequenced_server`]）で検証する。
+//! Retry transitions (5xx → success, 202 → 201) need "different responses returned in turn for
+//! the same request", but mockito does not guarantee control over the sequence of responses, so
+//! they are verified with a minimal sequenced-response TCP server ([`spawn_sequenced_server`]).
 
 use super::*;
 use crate::tests::mocks::chunk_strategy_mock::MockChunkStrategy;
@@ -15,7 +15,7 @@ use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-// ─── A. build_content_range: バイト境界計算 ──────────────────────────────────
+// ─── A. build_content_range: byte-boundary calculation ────────────────────────
 
 #[test]
 fn content_range_first_chunk_with_total() {
@@ -67,19 +67,20 @@ fn content_range_unknown_total_mid_chunk_uses_star() {
 
 #[test]
 fn content_range_unknown_total_last_chunk_fixes_total() {
-    // total 未知でも最終チャンクなら offset+len で総サイズを確定させる
+    // Even with an unknown total, the last chunk fixes the total size as offset+len
     assert_eq!(
         GraphApiChunkStrategy::build_content_range(100, 50, true, None),
         "bytes 100-149/150"
     );
 }
 
-// ─── B. ChunkUploader::run: オーケストレーション契約 ─────────────────────────
+// ─── B. ChunkUploader::run: orchestration contract ────────────────────────────
 
-/// チャンク列を事前投入してチャネルを閉じた状態で `run()` を完走させ、
-/// (最終結果, ACK 数) を返すテストハーネス。
+/// A test harness that pre-loads a sequence of chunks, closes the channel, runs `run()` to
+/// completion, and returns (final result, number of ACKs).
 ///
-/// 終端は writer と同じ形で伝える: 最後の 1 件だけ `is_last = true` を立てる。
+/// The end is conveyed in the same form as the writer does: only the last one gets
+/// `is_last = true`.
 async fn run_with_chunks(
     strategy: MockChunkStrategy,
     chunks: &[&[u8]],
@@ -118,7 +119,8 @@ async fn run_with_chunks(
     (result, acks)
 }
 
-/// 複数チャンクで offset が累積し、全バイトが順序どおり strategy へ渡る。
+/// With multiple chunks the offset accumulates, and all bytes are passed to the strategy in
+/// order.
 #[tokio::test]
 async fn run_accumulates_offsets_and_forwards_all_bytes() {
     let strategy = MockChunkStrategy::new();
@@ -139,7 +141,7 @@ async fn run_accumulates_offsets_and_forwards_all_bytes() {
     assert!(calls.iter().all(|c| c.total_size == Some(9)));
 }
 
-/// メッセージに載った `is_last` がそのまま strategy へ渡る（#1553）。
+/// The `is_last` carried in the message is passed to the strategy as is (#1553).
 #[tokio::test]
 async fn run_forwards_is_last_from_the_message() {
     let strategy = MockChunkStrategy::new();
@@ -155,7 +157,7 @@ async fn run_forwards_is_last_from_the_message() {
     );
 }
 
-/// 単一チャンクは最初から is_last=true。
+/// A single chunk is is_last=true from the start.
 #[tokio::test]
 async fn run_marks_single_chunk_as_last() {
     let strategy = MockChunkStrategy::new();
@@ -169,15 +171,17 @@ async fn run_marks_single_chunk_as_last() {
     assert!(calls[0].is_last);
 }
 
-/// 送信側 drop（チャネル切断）を終端とみなさない（#1553 の回帰防止）。
+/// The sender being dropped (the channel disconnecting) is not taken to be the end (a regression
+/// guard for #1553).
 ///
-/// 旧実装は `try_recv()` の `Disconnected` を終端の合図にしていたため、writer が
-/// 「最終チャンク送信 → Sender drop」の間で起床したかどうかで `is_last` がぶれた。
-/// 終端はメッセージだけが決める。
+/// The old implementation used `Disconnected` from `try_recv()` as the signal of the end, so
+/// `is_last` wobbled depending on whether the writer woke up between "send the last chunk" and
+/// "drop the Sender". Only the message decides the end.
 ///
-/// 切断で抜けた場合は**失敗**であり、確定処理（Box の commit）も走らせない。
-/// 呼び出し元がキャンセルや読み取り失敗で `flush()` に到達せず writer を drop した
-/// ケースがこれにあたり、成功扱いにすると送信済みパートだけが確定してしまう。
+/// Leaving through a disconnect is a **failure**, and finalization (Box's commit) is not run
+/// either. The case where the caller dropped the writer without reaching `flush()` because of
+/// cancellation or a read failure falls under this, and treating it as success would finalize
+/// only the parts that were already sent.
 #[tokio::test]
 async fn run_does_not_infer_last_from_channel_close() {
     let strategy = MockChunkStrategy::new();
@@ -193,7 +197,7 @@ async fn run_does_not_infer_last_from_channel_close() {
         .await
         .unwrap();
     }
-    drop(tx); // 終端フラグを立てないまま切断する
+    drop(tx); // Disconnect without raising the end flag
 
     let (result_tx, result_rx) = std::sync::mpsc::channel();
     let (ack_tx, _ack_rx) = std::sync::mpsc::channel();
@@ -204,27 +208,27 @@ async fn run_does_not_infer_last_from_channel_close() {
     let err = result_rx
         .try_recv()
         .unwrap()
-        .expect_err("最終チャンクを観測していないなら成功報告してはならない");
+        .expect_err("must not report success if the last chunk was not observed");
     assert!(
         err.to_string().contains("before the final chunk"),
-        "終端未達であることが分かるエラーにする: {}",
+        "make it an error that shows the end was not reached: {}",
         err
     );
     assert_eq!(
         finalize_calls.load(Ordering::SeqCst),
         0,
-        "部分ファイルを commit で確定させてはならない"
+        "must not finalize a partial file with commit"
     );
     let calls = calls.lock().unwrap();
     assert_eq!(calls.len(), 2);
     assert!(
         calls.iter().all(|c| !c.is_last),
-        "チャネル切断から is_last を推測してはならない"
+        "must not infer is_last from the channel disconnecting"
     );
 }
 
-/// 1 チャンクも届かないまま切断された場合も同じ（0 バイト × サイズ不明の経路）。
-/// 何も送っていないのに `finalize` で確定させない。
+/// The same holds when the channel is disconnected without a single chunk having arrived (the
+/// route of 0 bytes × unknown size). Nothing was sent, so `finalize` must not finalize.
 #[tokio::test]
 async fn run_reports_failure_when_no_chunk_arrives() {
     let strategy = MockChunkStrategy::new();
@@ -243,8 +247,9 @@ async fn run_reports_failure_when_no_chunk_arrives() {
     assert_eq!(finalize_calls.load(Ordering::SeqCst), 0);
 }
 
-/// `is_last` のチャンクを送り終えたら、後続がキューに残っていても送信しない。
-/// 終端の判断はメッセージ側にあり、受信側はそれ以上読まない。
+/// Once the `is_last` chunk has been sent, nothing further is sent even if followers remain in
+/// the queue. The decision of the end lies on the message side, and the receiving side reads no
+/// more.
 #[tokio::test]
 async fn run_stops_after_the_last_chunk() {
     let strategy = MockChunkStrategy::new();
@@ -275,7 +280,7 @@ async fn run_stops_after_the_last_chunk() {
     assert_eq!(calls.lock().unwrap().len(), 1);
 }
 
-/// チャンク 1 件成功ごとに ACK が 1 回送られる（writer のアンブロック契約）。
+/// One ACK is sent per successful chunk (the unblock contract of the writer).
 #[tokio::test]
 async fn run_sends_one_ack_per_chunk() {
     let strategy = MockChunkStrategy::new();
@@ -286,7 +291,7 @@ async fn run_sends_one_ack_per_chunk() {
     assert_eq!(acks, 3);
 }
 
-/// progress コールバックへ各チャンクのバイト数が順に通知される。
+/// The byte count of each chunk is notified to the progress callback in order.
 #[tokio::test]
 async fn run_reports_progress_per_chunk() {
     let strategy = MockChunkStrategy::new();
@@ -310,15 +315,16 @@ async fn run_reports_progress_per_chunk() {
     assert_eq!(*progress.lock().unwrap(), vec![1, 3, 2]);
 }
 
-/// キャンセルトークンが立つと Interrupted で中断し、以降のチャンクは送信されない。
+/// When the cancellation token is raised, it aborts with Interrupted, and later chunks are not
+/// sent.
 #[tokio::test]
 async fn run_stops_on_cancellation() {
     let strategy = MockChunkStrategy::new();
     let calls = strategy.calls_handle();
     let finalize_calls = strategy.finalize_calls_handle();
     let token = Arc::new(AtomicBool::new(false));
-    // 1 チャンク目の成功通知（progress）でトークンを立て、2 チャンク目の
-    // ループ冒頭キャンセルチェックに確実に引っ掛ける
+    // Raise the token on the success notification (progress) of the 1st chunk, so that it is
+    // reliably caught by the cancellation check at the top of the loop for the 2nd chunk
     let progress_cb = {
         let token = Arc::clone(&token);
         Arc::new(move |_| token.store(true, Ordering::Relaxed)) as Arc<dyn Fn(u64) + Send + Sync>
@@ -337,11 +343,12 @@ async fn run_stops_on_cancellation() {
     assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
     assert_eq!(calls.lock().unwrap().len(), 1);
     assert_eq!(acks, 1);
-    // 中断時は finalize を呼ばない
+    // finalize is not called on abort
     assert_eq!(finalize_calls.load(Ordering::SeqCst), 0);
 }
 
-/// strategy のエラーで中断し、結果へ伝播、後続チャンクと finalize は実行されない。
+/// It aborts on a strategy error and propagates it to the result; later chunks and finalize are
+/// not executed.
 #[tokio::test]
 async fn run_propagates_chunk_error_and_skips_finalize() {
     let strategy = MockChunkStrategy::new().fail_on_call(2, std::io::ErrorKind::Other);
@@ -351,12 +358,12 @@ async fn run_propagates_chunk_error_and_skips_finalize() {
     let (result, acks) = run_with_chunks(strategy, &[b"aa", b"bb", b"cc"], None, None, None).await;
 
     assert!(result.is_err());
-    assert_eq!(calls.lock().unwrap().len(), 2); // 3 チャンク目は送信されない
-    assert_eq!(acks, 1); // ACK は成功した 1 チャンク目の分のみ
+    assert_eq!(calls.lock().unwrap().len(), 2); // the 3rd chunk is not sent
+    assert_eq!(acks, 1); // only the ACK for the 1st chunk, which succeeded
     assert_eq!(finalize_calls.load(Ordering::SeqCst), 0);
 }
 
-/// 全チャンク成功時に finalize がちょうど 1 回呼ばれる。
+/// finalize is called exactly once when all chunks succeed.
 #[tokio::test]
 async fn run_calls_finalize_exactly_once_on_success() {
     let strategy = MockChunkStrategy::new();
@@ -368,7 +375,7 @@ async fn run_calls_finalize_exactly_once_on_success() {
     assert_eq!(finalize_calls.load(Ordering::SeqCst), 1);
 }
 
-/// finalize のエラーが最終結果として伝播する。
+/// A finalize error propagates as the final result.
 #[tokio::test]
 async fn run_propagates_finalize_error() {
     let strategy = MockChunkStrategy::new().fail_finalize(std::io::ErrorKind::InvalidData);
@@ -381,11 +388,11 @@ async fn run_propagates_finalize_error() {
     assert_eq!(finalize_calls.load(Ordering::SeqCst), 1);
 }
 
-// ─── 逐次応答サーバー（リトライ遷移の検証用） ────────────────────────────────
+// ─── Sequenced-response server (for verifying retry transitions) ──────────────
 
-/// 接続ごとに `responses` から 1 件ずつ順に返す最小 HTTP サーバーを起動し、
-/// リクエスト URL を返す。`connection: close` で応答するため、クライアントの
-/// リトライは必ず新しい接続 = 次の応答に対応する。
+/// Starts a minimal HTTP server that returns one item of `responses` per connection, in order,
+/// and returns the request URL. It responds with `connection: close`, so a retry by the client
+/// is always a new connection = it corresponds to the next response.
 async fn spawn_sequenced_server(responses: Vec<(u16, Vec<(&'static str, String)>)>) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -410,8 +417,8 @@ async fn spawn_sequenced_server(responses: Vec<(u16, Vec<(&'static str, String)>
     format!("http://{}/seq", addr)
 }
 
-/// ヘッダー終端 + Content-Length 分のボディまで読み切る（応答前に切断すると
-/// クライアント側が送信エラーになるため）。
+/// Reads through to the end of the headers + a body of Content-Length (because disconnecting
+/// before responding would cause a send error on the client side).
 async fn read_full_request(sock: &mut tokio::net::TcpStream) {
     let mut buf: Vec<u8> = Vec::new();
     let mut tmp = [0u8; 1024];
@@ -434,9 +441,10 @@ async fn read_full_request(sock: &mut tokio::net::TcpStream) {
     }
 }
 
-// ─── C. GraphApiChunkStrategy: ステータスコード分岐 ──────────────────────────
+// ─── C. GraphApiChunkStrategy: status-code branches ───────────────────────────
 
-/// 2xx で成功し、Content-Range / Content-Length ヘッダーが仕様どおり付く。
+/// It succeeds on 2xx, and the Content-Range / Content-Length headers are attached as the
+/// specification says.
 #[tokio::test]
 async fn graph_success_sends_exact_content_range() {
     let mut server = Server::new_async().await;
@@ -459,7 +467,7 @@ async fn graph_success_sends_exact_content_range() {
     mock.assert_async().await;
 }
 
-/// 5xx はリトライされ、成功応答が返れば Ok になる。
+/// A 5xx is retried, and it becomes Ok if a success response comes back.
 #[tokio::test]
 async fn graph_retries_server_error_then_succeeds() {
     let url = spawn_sequenced_server(vec![(503, vec![]), (200, vec![])]).await;
@@ -471,7 +479,7 @@ async fn graph_retries_server_error_then_succeeds() {
     assert!(result.is_ok());
 }
 
-/// 5xx が続くと max_attempts 回の試行で打ち切り Err になる。
+/// If 5xx continues, it gives up after max_attempts attempts and becomes Err.
 #[tokio::test]
 async fn graph_gives_up_after_max_attempts_on_server_error() {
     let mut server = Server::new_async().await;
@@ -490,10 +498,10 @@ async fn graph_gives_up_after_max_attempts_on_server_error() {
     let result = strategy.upload_chunk(b"hello", 0, true, Some(5)).await;
 
     assert!(result.is_err());
-    mock.assert_async().await; // リクエスト数 = max_attempts（初回 + リトライ）
+    mock.assert_async().await; // number of requests = max_attempts (first try + retries)
 }
 
-/// 4xx はリトライせず即失敗する。
+/// A 4xx fails immediately without a retry.
 #[tokio::test]
 async fn graph_fails_immediately_on_client_error() {
     let mut server = Server::new_async().await;
@@ -512,12 +520,13 @@ async fn graph_fails_immediately_on_client_error() {
     let result = strategy.upload_chunk(b"hello", 0, true, Some(5)).await;
 
     assert!(result.is_err());
-    mock.assert_async().await; // 1 リクエストのみ
+    mock.assert_async().await; // only 1 request
 }
 
-// ─── D. GoogleDriveChunkStrategy: 308 の扱い ─────────────────────────────────
+// ─── D. GoogleDriveChunkStrategy: handling of 308 ─────────────────────────────
 
-/// 中間チャンクの 308 Resume Incomplete は「受理・継続」として成功扱い。
+/// A 308 Resume Incomplete for an intermediate chunk is treated as success, meaning "accepted,
+/// continue".
 #[tokio::test]
 async fn gdrive_accepts_308_for_intermediate_chunk() {
     let mut server = Server::new_async().await;
@@ -532,13 +541,13 @@ async fn gdrive_accepts_308_for_intermediate_chunk() {
         format!("{}/session", server.url()),
         2,
     );
-    // offset+len < total → 中間チャンク
+    // offset+len < total → intermediate chunk
     let result = strategy.upload_chunk(b"hello", 0, false, Some(100)).await;
 
     assert!(result.is_ok());
 }
 
-/// 最終チャンク（is_last=true）への 308 は未完了を意味するため即失敗（リトライなし）。
+/// A 308 for the last chunk (is_last=true) means incomplete, so it fails immediately (no retry).
 #[tokio::test]
 async fn gdrive_rejects_308_for_final_chunk() {
     let mut server = Server::new_async().await;
@@ -560,8 +569,9 @@ async fn gdrive_rejects_308_for_final_chunk() {
     mock.assert_async().await;
 }
 
-/// ファイル末尾判定は `total_size` ではなく `is_last` だけで決める（#1553）。
-/// サイズが既知でも、末尾でないチャンクの 308 は「受理・継続」のまま扱う。
+/// The decision of the end of the file is made only by `is_last`, not by `total_size` (#1553).
+/// Even when the size is known, a 308 for a chunk that is not the end is still treated as
+/// "accepted, continue".
 #[tokio::test]
 async fn gdrive_final_detection_uses_is_last_not_total_size() {
     let mut server = Server::new_async().await;
@@ -576,14 +586,15 @@ async fn gdrive_final_detection_uses_is_last_not_total_size() {
         format!("{}/session", server.url()),
         2,
     );
-    // offset(5)+len(5) == total(10) でも、writer が末尾と言っていないなら中間チャンク。
-    // 旧実装は total_size 優先で最終扱いにしていた（サイズ不明では効かない回避策）。
+    // Even with offset(5)+len(5) == total(10), it is an intermediate chunk unless the writer
+    // said it is the end. The old implementation gave total_size priority and treated it as the
+    // last (a workaround that does not work for unknown sizes).
     let result = strategy.upload_chunk(b"world", 5, false, Some(10)).await;
 
     assert!(result.is_ok());
 }
 
-/// 最終チャンクの 200 で完了する。
+/// It completes with a 200 for the last chunk.
 #[tokio::test]
 async fn gdrive_completes_on_200_for_final_chunk() {
     let mut server = Server::new_async().await;
@@ -604,9 +615,9 @@ async fn gdrive_completes_on_200_for_final_chunk() {
     assert!(result.is_ok());
 }
 
-// ─── E. BoxChunkStrategy: part 収集と commit ─────────────────────────────────
+// ─── E. BoxChunkStrategy: collecting parts and commit ─────────────────────────
 
-/// バイト列の SHA-1 を base64 にした Box の Digest ヘッダー期待値。
+/// The expected value of Box's Digest header: the SHA-1 of a byte sequence in base64.
 fn expected_digest(bytes: &[u8]) -> String {
     let mut hasher = Sha1::new();
     hasher.update(bytes);
@@ -626,8 +637,8 @@ fn box_strategy(server_url: &str, max_attempts: u32) -> BoxChunkStrategy {
     )
 }
 
-/// part PUT に Digest（パート SHA-1）と Bearer が付き、応答の part が収集され
-/// commit ボディへ載る。
+/// The part PUT carries the Digest (the part SHA-1) and the Bearer, and the part of the response
+/// is collected and goes into the commit body.
 #[tokio::test]
 async fn box_uploads_part_with_digest_and_collects_it() {
     let mut server = Server::new_async().await;
@@ -660,7 +671,8 @@ async fn box_uploads_part_with_digest_and_collects_it() {
     commit_mock.assert_async().await;
 }
 
-/// 複数パートが送信順で commit ボディに載り、Digest はファイル全体の SHA-1 になる。
+/// Multiple parts go into the commit body in sending order, and the Digest is the SHA-1 of the
+/// whole file.
 #[tokio::test]
 async fn box_commit_sends_parts_in_order_with_whole_file_digest() {
     let mut server = Server::new_async().await;
@@ -702,7 +714,8 @@ async fn box_commit_sends_parts_in_order_with_whole_file_digest() {
     commit_mock.assert_async().await;
 }
 
-/// part PUT 応答に `part` が無ければ失敗する（commit 不能なパートを握り潰さない）。
+/// It fails if the part PUT response lacks `part` (a part that cannot be committed is not
+/// swallowed).
 #[tokio::test]
 async fn box_fails_when_part_response_lacks_part_object() {
     let mut server = Server::new_async().await;
@@ -720,7 +733,8 @@ async fn box_fails_when_part_response_lacks_part_object() {
     assert!(err.to_string().contains("missing 'part'"));
 }
 
-/// commit の 202 Accepted（非同期処理中）は Retry-After 後に再試行し、201 で完了する。
+/// A 202 Accepted for commit (still processing asynchronously) is retried after Retry-After and
+/// completes with a 201.
 #[tokio::test]
 async fn box_commit_retries_on_202_accepted() {
     let url = spawn_sequenced_server(vec![
@@ -741,7 +755,7 @@ async fn box_commit_retries_on_202_accepted() {
     assert!(result.is_ok());
 }
 
-/// part PUT の 4xx はリトライせず即失敗する。
+/// A 4xx for the part PUT fails immediately without a retry.
 #[tokio::test]
 async fn box_fails_immediately_on_client_error() {
     let mut server = Server::new_async().await;

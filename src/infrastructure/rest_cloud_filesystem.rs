@@ -1,25 +1,27 @@
-//! 簡易REST三種（Dropbox / Box / Google Drive）共通の汎用ファイルシステム基盤。
+//! A generic file-system foundation common to the three simple REST services (Dropbox / Box /
+//! Google Drive).
 //!
-//! これらのクラウドは delete/copy/move が「1件1リクエストの件数ベース逐次ループ」で、
-//! 全ページ収集ループや `ProgressInfo` 構築まで一致する（親 #689 の調査で確定）。
-//! その共通ボディを [`RestCloudFileSystem`] に集約し、provider 固有点だけを
-//! [`CloudProvider`] トレイトへ切り出す。
+//! In these clouds, delete/copy/move is a "count-based sequential loop with one request per
+//! item", and even the all-page collection loop and the `ProgressInfo` construction agree
+//! (established by the investigation of the parent #689). That common body is gathered into
+//! [`RestCloudFileSystem`], and only the provider-specific points are split out into the
+//! [`CloudProvider`] trait.
 //!
-//! - 静的ディスパッチ（ジェネリック `P: CloudProvider`）。`Arc<dyn FileSystem>` へは
-//!   最終的に型消去されるため、配線（`scheme_provider` の `make_fs`）は不変。
-//! - 件数ベースの cancel/progress ループ・全ページ収集・基底フィールド
-//!   （`auth_service` / `client` / `base_url`）と `get_token()` を汎用側が担う。
-//! - 同一アカウント内 copy/move の**衝突解決も汎用側の責務**（#1153）。
-//!   [`WritableFileSystem::supports_native_transfer`] が既定 `true` のため、ジョブ層
-//!   （`job_manager::jobs`）はこの経路で自ら解決せず `ConflictResolver` を
-//!   [`copy_items`](WritableFileSystem::copy_items) /
-//!   [`move_items`](WritableFileSystem::move_items) へ渡すだけになる。ここで宛先の同名を
-//!   検出して `Overwrite` / `Skip` / `KeepBoth` / `Cancel` を尊重しないと、既存を無確認で
-//!   壊す（`GraphFileSystem` / `WebDavFileSystem` と同じ責務分担）。
-//! - reader/writer は各 provider が[`open_read`](CloudProvider::open_read) /
-//!   [`open_write`](CloudProvider::open_write) で持ち込む（薄い橋渡しで共通プリミティブ
-//!   [`spawn_streaming_download`](crate::infrastructure::cloud_primitives::spawn_streaming_download)
-//!   を再利用）。
+//! - Static dispatch (generic `P: CloudProvider`). It is finally type-erased into
+//!   `Arc<dyn FileSystem>`, so the wiring (`make_fs` of `scheme_provider`) is unchanged.
+//! - The generic side handles the count-based cancel/progress loop, the all-page collection, the
+//!   base fields (`auth_service` / `client` / `base_url`) and `get_token()`.
+//! - **Conflict resolution for copy/move within the same account is also the responsibility of
+//!   the generic side** (#1153). [`WritableFileSystem::supports_native_transfer`] defaults to
+//!   `true`, so the job layer (`job_manager::jobs`) does not resolve it itself on this route and
+//!   only passes a `ConflictResolver` to [`copy_items`](WritableFileSystem::copy_items) /
+//!   [`move_items`](WritableFileSystem::move_items). Unless an item of the same name at the
+//!   destination is detected here and `Overwrite` / `Skip` / `KeepBoth` / `Cancel` is honored,
+//!   existing items are destroyed without confirmation (the same division of responsibility as
+//!   `GraphFileSystem` / `WebDavFileSystem`).
+//! - Each provider brings in its reader/writer through [`open_read`](CloudProvider::open_read) /
+//!   [`open_write`](CloudProvider::open_write) (a thin bridge that reuses the common primitive
+//!   [`spawn_streaming_download`](crate::infrastructure::cloud_primitives::spawn_streaming_download)).
 
 use crate::application::auth_service::AuthService;
 use crate::domain::error::AppError;
@@ -39,36 +41,39 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::SystemTime;
 
-/// provider の各 API メソッドへ 1 操作分だけ引き回す HTTP コンテキスト。
+/// The HTTP context passed around to each API method of the provider, for one operation's worth.
 ///
-/// トークンは 1 操作につき 1 回だけ取得してホットループ（delete/copy/move の各件）へ
-/// 使い回す。`base_url` は API のベース URL（Dropbox の content 側など追加 URL は
-/// provider 自身が保持する）。
+/// The token is obtained only once per operation and reused in the hot loop (each item of
+/// delete/copy/move). `base_url` is the base URL of the API (additional URLs such as Dropbox's
+/// content side are held by the provider itself).
 pub struct CloudHttp<'a> {
     pub client: &'a reqwest::Client,
     pub base_url: &'a str,
     pub token: &'a str,
 }
 
-/// 簡易REST三種で共通化できる provider 固有点の最小インターフェース。
+/// The minimal interface of the provider-specific points that can be shared among the three
+/// simple REST services.
 ///
-/// 全ページ収集ループ・件数ベースの cancel/progress ループ・trait ブリッジは
-/// [`RestCloudFileSystem`] が実装するため、provider は「1 ページ / 1 件」の単位操作と、
-/// わずかなポリシー（表示名・複製先導出・一覧整形など）だけを実装すればよい。
+/// The all-page collection loop, the count-based cancel/progress loop and the trait bridge are
+/// implemented by [`RestCloudFileSystem`], so a provider only has to implement the unit
+/// operations of "one page / one item" and a few policies (display names, derivation of the
+/// duplicate destination, listing formatting, etc.).
 pub trait CloudProvider: Send + Sync + Sized + 'static {
-    /// 既定の provider インスタンスを生成する（provider 固有の設定を内包する）。
+    /// Creates the default provider instance (containing the provider-specific settings).
     fn create() -> Self;
 
-    /// API のベース URL（[`RestCloudFileSystem`] の基底フィールドになる）。
+    /// The base URL of the API (it becomes the base field of [`RestCloudFileSystem`]).
     fn base_url(&self) -> String;
 
-    // ─── データ面（1 ページ / 1 件の単位操作）─────────────────────────────
+    // ─── Data plane (unit operations of one page / one item) ──────────────────
 
-    /// 親フォルダーの子アイテムを 1 ページ取得する。
+    /// Fetches one page of the child items of the parent folder.
     ///
-    /// `cursor` が `None` なら最初のページ、`Some` なら継続取得。返り値の第 2 要素が
-    /// `Some(cursor)` の間、汎用側が続きを取りに来る（`None` で打ち切り）。
-    /// cursor+has_more / offset+total_count / pageToken の差異を provider 内に吸収する。
+    /// If `cursor` is `None` it is the first page, and if `Some` it continues fetching. While the
+    /// second element of the return value is `Some(cursor)`, the generic side comes to get the
+    /// rest (`None` stops it). The differences among cursor+has_more / offset+total_count /
+    /// pageToken are absorbed inside the provider.
     fn list_page<'a>(
         &'a self,
         http: &'a CloudHttp<'a>,
@@ -76,15 +81,17 @@ pub trait CloudProvider: Send + Sync + Sized + 'static {
         cursor: Option<String>,
     ) -> impl Future<Output = Result<(Vec<FileItem>, Option<String>), AppError>> + Send + 'a;
 
-    /// サーバーサイド検索（#1301）で `base` 起点の `query` を引き受けられるか。既定 `false`
-    /// （＝検索 API を実装していない provider は再帰走査のまま）。
+    /// Whether server-side search (#1301) can take the `query` with `base` as the origin. The
+    /// default is `false` (= a provider that does not implement a search API stays with the
+    /// recursive traversal).
     ///
-    /// **`base` も見る**のは、配下限定検索の可否が起点に依存する provider があるため。
-    /// Google Drive の `q` は `'{id}' in parents`（直下のみ）しか書けず、サブツリーを限定
-    /// できない——ドライブルート起点のときだけ「限定不要」として成立する。
+    /// **It also looks at `base`** because some providers' ability to search restricted to a
+    /// subtree depends on the origin. Google Drive's `q` can only write `'{id}' in parents`
+    /// (direct children only) and cannot restrict to a subtree — it holds as "no restriction
+    /// needed" only when the origin is the drive root.
     ///
-    /// 表現できない条件では偽を返すこと（黙って落とさない）。詳細は
-    /// [`SearchableFileSystem::supports_search`] を参照。
+    /// For a condition it cannot express, return false (do not silently drop it). See
+    /// [`SearchableFileSystem::supports_search`] for details.
     ///
     /// [`SearchableFileSystem::supports_search`]:
     ///     crate::domain::file_system::SearchableFileSystem::supports_search
@@ -92,12 +99,12 @@ pub trait CloudProvider: Send + Sync + Sized + 'static {
         false
     }
 
-    /// 検索結果を 1 ページ取得する（#1301）。カーソルの意味は
-    /// [`list_page`](Self::list_page) と同じ。
+    /// Fetches one page of search results (#1301). The meaning of the cursor is the same as
+    /// [`list_page`](Self::list_page).
     ///
-    /// [`supports_search`](Self::supports_search) が真を返した組み合わせでのみ呼ばれる。
-    /// 既定は「実装していない」を表すエラーで、`supports_search` を偽のままにしておけば
-    /// 呼ばれることはない。
+    /// Called only for combinations for which [`supports_search`](Self::supports_search)
+    /// returned true. The default is an error meaning "not implemented", and it is never called
+    /// as long as `supports_search` is left false.
     fn search_page<'a>(
         &'a self,
         _http: &'a CloudHttp<'a>,
@@ -108,21 +115,21 @@ pub trait CloudProvider: Send + Sync + Sized + 'static {
         async { Err(AppError::Unsupported) }
     }
 
-    /// 単一アイテムのメタデータを取得する。
+    /// Fetches the metadata of a single item.
     fn get_metadata<'a>(
         &'a self,
         http: &'a CloudHttp<'a>,
         path: &'a Path,
     ) -> impl Future<Output = Result<FileItem, AppError>> + Send + 'a;
 
-    /// `parent_path` の直下に `name` のフォルダーを作成し、**実パス / 実 id** を返す
-    /// （クロス FS コピーの親に使う）。
+    /// Creates a folder named `name` directly under `parent_path` and returns the **real path /
+    /// real id** (used as the parent of a cross-file-system copy).
     ///
-    /// **名前は連結せずに渡る**（#1855）。フラット id 系（Google Drive / Box）は
-    /// `parent_path` を親 id として読み、`name` をそのまま body へ載せること——連結した綴りを
-    /// `Path::file_name()` / `Path::parent()` で割り戻すと、**Drive が許す `/` `\` を含む名前**
-    /// で親 id が壊れる。パスベース（Dropbox）は [`create_file`](Self::create_file) と同じく
-    /// 親の API パスへ `/` で連結してよい。
+    /// **The name is passed without being joined** (#1855). The flat-id kinds (Google Drive /
+    /// Box) read `parent_path` as the parent id and put `name` into the body as is — splitting a
+    /// joined spelling back apart with `Path::file_name()` / `Path::parent()` breaks the parent id
+    /// for **names that contain `/` or `\`, which Drive allows**. The path-based kind (Dropbox)
+    /// may join it to the parent's API path with `/`, as with [`create_file`](Self::create_file).
     fn create_dir<'a>(
         &'a self,
         http: &'a CloudHttp<'a>,
@@ -130,7 +137,7 @@ pub trait CloudProvider: Send + Sync + Sized + 'static {
         name: &'a str,
     ) -> impl Future<Output = Result<PathBuf, AppError>> + Send + 'a;
 
-    /// 空ファイルを作成し、その実パス / 実 id を返す。
+    /// Creates an empty file and returns its real path / real id.
     fn create_file<'a>(
         &'a self,
         http: &'a CloudHttp<'a>,
@@ -138,22 +145,26 @@ pub trait CloudProvider: Send + Sync + Sized + 'static {
         base_name: &'a str,
     ) -> impl Future<Output = Result<PathBuf, AppError>> + Send + 'a;
 
-    /// アイテムをリネームする。
+    /// Renames an item.
     ///
-    /// `modified` は**改名の前にその項目が持っていた更新日時**（#1845）。名前を載せた要求を
-    /// 更新として扱い、更新日時を現在時刻へ進める FS がある（実測 2026-08-23: Google Drive の
-    /// `PATCH /files/{id}` に `name` だけを載せると `modifiedTime` が現在時刻になる。同じ body に
-    /// `modifiedTime` を足せば保たれ、往復も増えない）。ローカル・SFTP・FTP・WebDAV の改名は
-    /// 更新日時を動かさないので、**同じ操作の結果が FS によって割れないようにここで揃える**。
-    /// [`timestamp_change_support`](Self::timestamp_change_support) が `None` 以外の provider は
-    /// この値を反映すること（`copy_one` / `move_one` と同じ契約）。
+    /// `modified` is **the modification time the item had before the rename** (#1845). Some file
+    /// systems treat a request carrying a name as an update and advance the modification time to
+    /// the current time (measurement 2026-08-23: putting only `name` in Google Drive's
+    /// `PATCH /files/{id}` makes `modifiedTime` the current time. Adding `modifiedTime` to the
+    /// same body keeps it, and the round trips do not increase either). A rename on local, SFTP,
+    /// FTP and WebDAV does not move the modification time, so **it is aligned here so that the
+    /// result of the same operation does not split depending on the file system**. A provider
+    /// whose [`timestamp_change_support`](Self::timestamp_change_support) is other than `None`
+    /// must reflect this value (the same contract as `copy_one` / `move_one`).
     ///
-    /// `None` が渡るのは、宣言が `None` の provider（呼び出し側が出所の往復を省く）と、
-    /// 現在値が読めなかった場合。**現在時刻などで埋めないこと。**
+    /// `None` is passed for a provider whose declaration is `None` (the caller skips the round
+    /// trip for the source) and when the current value could not be read. **Do not fill it in
+    /// with the current time or the like.**
     ///
-    /// **フォルダーにも渡る**（`copy_one` / `move_one` と違う点）。改名は既存の実体を指すので
-    /// 宛先の実 id を持てない問題が無く、実測でもフォルダーの `PATCH {name}` は同じく日時を
-    /// 進め、`modifiedTime` を足せば保たれた。
+    /// **It is also passed for folders** (unlike `copy_one` / `move_one`). A rename points at an
+    /// existing actual item, so there is no problem of being unable to hold the destination's
+    /// real id, and in measurement too, the `PATCH {name}` of a folder likewise advances the date
+    /// and time, and adding `modifiedTime` keeps it.
     fn rename<'a>(
         &'a self,
         http: &'a CloudHttp<'a>,
@@ -162,12 +173,14 @@ pub trait CloudProvider: Send + Sync + Sized + 'static {
         modified: Option<SystemTime>,
     ) -> impl Future<Output = Result<(), AppError>> + Send + 'a;
 
-    /// [`delete_one`](Self::delete_one) がサーバー側のごみ箱を経由せず完全に削除するか（#862）。
+    /// Whether [`delete_one`](Self::delete_one) deletes completely without going through the
+    /// server-side trash (#862).
     ///
-    /// 既定は `false`（＝ごみ箱送りかもしれない）。`true` にできるのは Google Drive の
-    /// `DELETE /files/{id}`（trash をバイパスする）のみで、Box の `DELETE /files|folders/{id}`
-    /// と Dropbox の `files/delete_v2` はいずれも trash 行きのため既定のままにすること。
-    /// この宣言は [`WritableFileSystem::supports_permanent_delete`] としてそのまま UI へ伝わる。
+    /// The default is `false` (= it may go to the trash). Only Google Drive's
+    /// `DELETE /files/{id}` (which bypasses the trash) can be `true`; Box's
+    /// `DELETE /files|folders/{id}` and Dropbox's `files/delete_v2` both go to the trash, so leave
+    /// them at the default. This declaration reaches the UI as is, as
+    /// [`WritableFileSystem::supports_permanent_delete`].
     ///
     /// [`WritableFileSystem::supports_permanent_delete`]:
     ///     crate::domain::file_system::WritableFileSystem::supports_permanent_delete
@@ -175,21 +188,22 @@ pub trait CloudProvider: Send + Sync + Sized + 'static {
         false
     }
 
-    /// 通常削除が [`trash_one`](Self::trash_one) でサーバー側ごみ箱へ送られ、
-    /// [`untrash_one`](Self::untrash_one) で元へ戻せるか（#2712）。既定は `false`。
+    /// Whether a normal deletion is sent to the server-side trash by [`trash_one`](Self::trash_one)
+    /// and can be put back by [`untrash_one`](Self::untrash_one) (#2712). The default is `false`.
     ///
-    /// 真なら `trash_one` / `untrash_one` を実装すること。通常削除は `trash_one`、完全削除は
-    /// [`delete_one`](Self::delete_one) を使う。
+    /// If true, implement `trash_one` / `untrash_one`. A normal deletion uses `trash_one`, and a
+    /// permanent deletion uses [`delete_one`](Self::delete_one).
     fn trashes_restorably(&self) -> bool {
         false
     }
 
-    /// 単一アイテムをサーバー側ごみ箱へ送る（#2712）。[`trashes_restorably`](Self::trashes_restorably)
-    /// が真の provider だけが実装する。
+    /// Sends a single item to the server-side trash (#2712). Implemented only by providers for
+    /// which [`trashes_restorably`](Self::trashes_restorably) is true.
     ///
-    /// 戻り値の `Some(key)` は「ごみ箱へ送った。この鍵で [`untrash_one`](Self::untrash_one) へ戻せる」、
-    /// `None` は「ごみ箱へ送ったが戻す鍵が無い」（例: 控えの取れない Dropbox のフォルダー。#2751）。Google Drive は
-    /// ID が変わらないので入力のパスをそのまま鍵として返す。
+    /// `Some(key)` in the return value means "sent to the trash; it can be put back with
+    /// [`untrash_one`](Self::untrash_one) using this key", and `None` means "sent to the trash but
+    /// there is no key to put it back" (e.g. a Dropbox folder for which no note can be taken;
+    /// #2751). Google Drive's ID does not change, so it returns the input path as is as the key.
     fn trash_one<'a>(
         &'a self,
         _http: &'a CloudHttp<'a>,
@@ -200,12 +214,14 @@ pub trait CloudProvider: Send + Sync + Sized + 'static {
         ))
     }
 
-    /// 単一アイテムをサーバー側ごみ箱から元へ戻す（#2712）。
+    /// Puts a single item back from the server-side trash to its original place (#2712).
     ///
-    /// `src` は削除前の元パス（復元前に元の場所の衝突を確かめる用）、`trash` は
-    /// [`trash_one`](Self::trash_one) が返した鍵。
+    /// `src` is the original path before deletion (used to check for a conflict at the original
+    /// place before restoring), and `trash` is the key that [`trash_one`](Self::trash_one)
+    /// returned.
     ///
-    /// `cancel` は 1 項目の中で複数の往復をする provider（Dropbox のフォルダー。#2751）が往復の合間に見る取消。
+    /// `cancel` is the cancellation that a provider making multiple round trips within one item
+    /// (a Dropbox folder; #2751) looks at between round trips.
     fn untrash_one<'a>(
         &'a self,
         _http: &'a CloudHttp<'a>,
@@ -218,16 +234,18 @@ pub trait CloudProvider: Send + Sync + Sized + 'static {
         ))
     }
 
-    /// 単一アイテムを削除する。
+    /// Deletes a single item.
     fn delete_one<'a>(
         &'a self,
         http: &'a CloudHttp<'a>,
         path: &'a Path,
     ) -> impl Future<Output = Result<(), AppError>> + Send + 'a;
 
-    /// 空のディレクトリを 1 つ消す（#2029）。契約は `WritableFileSystem::remove_empty_dir` と同じ
-    /// ——**空でなければ必ず `Err`**。既定は「持たない」。再帰削除しか無い API の provider は
-    /// override しない（[`delete_one`](Self::delete_one) を呼び直す実装を書いてはならない）。
+    /// Removes one empty directory (#2029). The contract is the same as
+    /// `WritableFileSystem::remove_empty_dir` — **it must be `Err` unless it is empty**. The
+    /// default is "does not have it". A provider whose API has only recursive deletion does not
+    /// override it (do not write an implementation that calls [`delete_one`](Self::delete_one)
+    /// again).
     fn remove_empty_dir<'a>(
         &'a self,
         _http: &'a CloudHttp<'a>,
@@ -236,20 +254,23 @@ pub trait CloudProvider: Send + Sync + Sized + 'static {
         std::future::ready(Ok(EmptyDirRemoval::Unsupported))
     }
 
-    /// 単一アイテムを `dest_parent` 配下へコピーする（`new_name` があれば改名）。
+    /// Copies a single item under `dest_parent` (renaming it if `new_name` is given).
     ///
-    /// `modified` は**出所の更新日時**（#1835）。サーバーサイドのコピーは新しいオブジェクトを
-    /// 作るため、指定しなければ更新日時はコピー時刻になる。
-    /// [`timestamp_change_support`](Self::timestamp_change_support) が `None` 以外の provider は
-    /// **この値をコピー先の更新日時として反映すること**——[`update_modified_time`] で
-    /// 「変えられる」と宣言しておきながらコピーでだけ黙って転送時刻になるのは、能力の宣言と
-    /// 実際の振る舞いが割れている状態である（#1828 と同じ形）。
+    /// `modified` is **the modification time of the source** (#1835). A server-side copy creates
+    /// a new object, so unless it is specified the modification time becomes the copy time. A
+    /// provider whose [`timestamp_change_support`](Self::timestamp_change_support) is other than
+    /// `None` must **reflect this value as the modification time of the copy** — declaring "can
+    /// be changed" with [`update_modified_time`] and yet silently getting the transfer time only
+    /// on copy is a state where the declaration of the capability and the actual behavior split
+    /// (the same form as #1828).
     ///
-    /// `None` が渡るのは、宣言が `None` の provider（呼び出し側が出所の往復を省く）と、出所が
-    /// 更新日時を持たない / 取得に失敗した場合。**現在時刻などで埋めないこと。**
+    /// `None` is passed for a provider whose declaration is `None` (the caller skips the round
+    /// trip for the source) and when the source has no modification time / the fetch failed. **Do
+    /// not fill it in with the current time or the like.**
     ///
-    /// **フォルダーが渡るかは [`copies_folders`](Self::copies_folders) の宣言で決まる。**
-    /// 偽を宣言した provider には常にファイルだけが渡り、`modified` も常にファイルの日時になる。
+    /// **Whether folders are passed is decided by the declaration of
+    /// [`copies_folders`](Self::copies_folders).** To a provider that declares false, only files
+    /// are always passed, and `modified` is always the date and time of a file.
     ///
     /// [`update_modified_time`]: Self::update_modified_time
     fn copy_one<'a>(
@@ -261,36 +282,41 @@ pub trait CloudProvider: Send + Sync + Sized + 'static {
         modified: Option<SystemTime>,
     ) -> impl Future<Output = Result<(), AppError>> + Send + 'a;
 
-    /// [`copy_one`](Self::copy_one) がフォルダーを受け付けるか（既定 `true`）。
+    /// Whether [`copy_one`](Self::copy_one) accepts folders (default `true`).
     ///
-    /// 偽を返すと、共通層がフォルダーのコピーを**器の作成（[`create_dir`](Self::create_dir)）＋
-    /// 配下 1 件ずつのコピー**へ置き換える（#1844。バイトはサーバー側に留まる）。実測
-    /// 2026-08-23: Google Drive の `POST /files/{id}/copy` はフォルダーを 403 `cannotCopyFile` で
-    /// 拒む。Box の `/folders/{id}/copy` と Dropbox の `files/copy_v2` は受けるので既定のまま
-    /// ——**既定を `true` にしてあるので、この本文を持たないこと自体が「受け付ける」の表明**に
-    /// なる。
+    /// If it returns false, the common layer replaces the copy of a folder with **creating the
+    /// container ([`create_dir`](Self::create_dir)) + copying the items beneath it one by one**
+    /// (#1844; the bytes stay on the server side). Measurement 2026-08-23: Google Drive's
+    /// `POST /files/{id}/copy` rejects a folder with 403 `cannotCopyFile`. Box's
+    /// `/folders/{id}/copy` and Dropbox's `files/copy_v2` accept it, so they stay at the default
+    /// — **the default is `true`, so not having this body is itself a statement that "it
+    /// accepts"**.
     ///
-    /// **移動は関係ない。** 3 者ともフォルダーの移動（Google Drive なら親の付け替え PATCH）は
-    /// 受け付けるので、[`move_one`](Self::move_one) にはフォルダーがそのまま渡る。「転送」で
-    /// 一括りにして両方を置き換えると、動く経路まで往復の多い形へ落ちる。
+    /// **Move is not involved.** All three accept the move of a folder (for Google Drive, the
+    /// PATCH that swaps the parent), so a folder is passed to [`move_one`](Self::move_one) as is.
+    /// Lumping them together as "transfer" and replacing both would drop even the route that
+    /// works into a form with many round trips.
     fn copies_folders(&self) -> bool {
         true
     }
 
-    /// 単一アイテムを `dest_parent` 配下へ移動する（`new_name` があれば改名）。
+    /// Moves a single item under `dest_parent` (renaming it if `new_name` is given).
     ///
-    /// `new_name` が要るのは「両方残す」（#801）で別名へ移すときだけ。3 者とも移動は
-    /// 1 リクエストで名前まで指定できるので、移動してから改名する 2 往復にはしないこと。
+    /// `new_name` is needed only when moving to a different name for "keep both" (#801). All
+    /// three can specify even the name in a move with one request, so do not make it 2 round
+    /// trips of move then rename.
     ///
-    /// `modified` は**出所の更新日時**（#1835）。移動そのものは既存オブジェクトの付け替えなので
-    /// 日時を動かさないが、**`new_name` を伴う移動は改名でもある**——実測 2026-08-23: Google
-    /// Drive は `name` を載せた PATCH で `modifiedTime` を現在時刻へ進める。同じリクエストに
-    /// `modifiedTime` を載せれば往復を増やさずに保てるので、`copy_one` と同じ契約にしてある
-    /// （[`timestamp_change_support`](Self::timestamp_change_support) が `None` 以外の provider は
-    /// この値を反映すること）。
+    /// `modified` is **the modification time of the source** (#1835). A move itself is re-linking
+    /// an existing object and does not move the date and time, but **a move accompanied by
+    /// `new_name` is also a rename** — measurement 2026-08-23: Google Drive advances
+    /// `modifiedTime` to the current time with a PATCH carrying `name`. Putting `modifiedTime` in
+    /// the same request keeps it without adding round trips, so the contract is the same as
+    /// `copy_one` (a provider whose
+    /// [`timestamp_change_support`](Self::timestamp_change_support) is other than `None` must
+    /// reflect this value).
     ///
-    /// **`new_name` が `None` のときは `None` が渡る**。名前を変えない移動は日時を動かさず、
-    /// 出所を引く往復も要らない。
+    /// **When `new_name` is `None`, `None` is passed.** A move that does not change the name does
+    /// not move the date and time, and the round trip to fetch the source is not needed either.
     fn move_one<'a>(
         &'a self,
         http: &'a CloudHttp<'a>,
@@ -300,22 +326,25 @@ pub trait CloudProvider: Send + Sync + Sized + 'static {
         modified: Option<SystemTime>,
     ) -> impl Future<Output = Result<(), AppError>> + Send + 'a;
 
-    /// `dir` 直下に名前 `name` の項目があればそれを返す（衝突検出、#1153）。
+    /// Returns the item named `name` directly under `dir`, if there is one (conflict detection,
+    /// #1153).
     ///
-    /// ネイティブ転送（同一アカウント内の copy/move）では**ここが唯一の衝突判定点**になる。
-    /// [`WritableFileSystem::supports_native_transfer`] が既定 `true` のため同一アカウント内の
-    /// copy/move は共通層の `cross_fs_copy_items`（＝競合を尋ねる場所）を通らず、ここで
-    /// 検出しないと既存を無確認で上書き / 二重作成してしまう。
+    /// In a native transfer (copy/move within the same account), **this is the only conflict
+    /// decision point**. Because [`WritableFileSystem::supports_native_transfer`] defaults to
+    /// `true`, a copy/move within the same account does not pass through the common layer's
+    /// `cross_fs_copy_items` (= the place that asks about conflicts), and unless it is detected
+    /// here, an existing item is overwritten / duplicated without confirmation.
     ///
-    /// 同期版の [`resolve_existing`](Self::resolve_existing) と役割は同じだが、こちらは
-    /// **非同期文脈から呼べる**ことが要点。`resolve_existing` の実装は `block_on_async` を
-    /// 使うため、`copy_items` の `block_on_async` の中からは呼べない（ネストはハングする）。
-    /// 両方を持つ provider は `resolve_existing` をこのメソッドの薄いラッパーにして、
-    /// 判定手段を 1 つに保つこと。
+    /// The role is the same as the synchronous [`resolve_existing`](Self::resolve_existing), but
+    /// the key point is that this one **can be called from an asynchronous context**. The
+    /// implementation of `resolve_existing` uses `block_on_async`, so it cannot be called from
+    /// inside the `block_on_async` of `copy_items` (nesting hangs). A provider that has both
+    /// should make `resolve_existing` a thin wrapper of this method, keeping the means of
+    /// decision to one.
     ///
-    /// 「無い」と「取得に失敗した」を区別できない provider は `Ok(None)` へ寄せてよい
-    /// （[`FileSystem::exists`] と同じ扱い）。`name` は**実名**（フラット id 系でも id では
-    /// なく人間可読名）で渡る。
+    /// A provider that cannot tell "does not exist" from "the fetch failed" may lean toward
+    /// `Ok(None)` (the same treatment as [`FileSystem::exists`]). `name` is passed as the **real
+    /// name** (a human-readable name, not an id, even for the flat-id kinds).
     ///
     /// [`WritableFileSystem::supports_native_transfer`]:
     ///     crate::domain::file_system::WritableFileSystem::supports_native_transfer
@@ -326,42 +355,47 @@ pub trait CloudProvider: Send + Sync + Sized + 'static {
         name: &'a str,
     ) -> impl Future<Output = Result<Option<FileItem>, AppError>> + Send + 'a;
 
-    /// 名前の同一性規則（既定は大小非区別）。
+    /// The name-equivalence rule (the default is case-insensitive).
     ///
-    /// [`find_existing`](Self::find_existing) の照合、「両方残す」の空き名判定、上書き用の
-    /// 一時名の空き判定がすべてこの宣言を共有する（#1153）。ずれると片方が衝突を見落とし、
-    /// 確認を出さないまま API の 409 で失敗する。[`FileSystem::name_equivalence`] としても
-    /// そのまま公開される（#970）。
+    /// The matching of [`find_existing`](Self::find_existing), the free-name check for "keep
+    /// both", and the free-name check for the temporary name used for overwriting all share this
+    /// declaration (#1153). If they drift apart, one side misses a conflict and fails with the
+    /// API's 409 without showing a confirmation. It is also exposed as is as
+    /// [`FileSystem::name_equivalence`] (#970).
     ///
-    /// 既定 `IgnoreCase` のままでよいのは Dropbox。Box は分音記号も区別しないので
-    /// `IgnoreCaseAndAccents`（#1162）。Google Drive は同一フォルダー内に大小違い（どころか
-    /// 完全な同名）を共存させられるので `Exact` を返す。
+    /// Dropbox is fine with the default `IgnoreCase`. Box does not distinguish diacritics either,
+    /// so it is `IgnoreCaseAndAccents` (#1162). Google Drive can have names differing only in
+    /// case (indeed, completely identical names) coexist in the same folder, so it returns
+    /// `Exact`.
     fn name_equivalence(&self) -> NameEquivalence {
         NameEquivalence::IgnoreCase
     }
 
-    /// `a` と `b` が同じ項目を指すか（既定はパスの一致）。
+    /// Whether `a` and `b` point at the same item (the default is path equality).
     ///
-    /// 「同じフォルダーへの転送」で、宛先に見つかった同名項目が**転送元自身**でないかを
-    /// 確かめるために使う（#1153）。取り違えると上書きの「既存を消してから転送」で
-    /// コピー元を消してしまう。フラット id 系はスキーム付き（`box://{id}`）と裸 id が
-    /// 混在しうるので override すること。
+    /// Used in a "transfer to the same folder" to make sure the item of the same name found at
+    /// the destination is not **the transfer source itself** (#1153). Mixing them up would delete
+    /// the copy source in the overwrite's "delete the existing and then transfer". The flat-id
+    /// kinds can have both the scheme-prefixed form (`box://{id}`) and a bare id mixed together,
+    /// so override it.
     fn is_same_item(&self, a: &Path, b: &Path) -> bool {
         a == b
     }
 
-    /// 更新日時を書き換える。既定は [`AppError::Unsupported`]（#1846）。
+    /// Rewrites the modification time. The default is [`AppError::Unsupported`] (#1846).
     ///
-    /// 実装するかどうかは
-    /// [`timestamp_change_support`](Self::timestamp_change_support) の宣言と**対**にすること
-    /// （[`ConnectionProvider`] が #1828 で採ったのと同じ規約）。既定が `Ok(())` ではなく
-    /// `Err` なのは、宣言を忘れた / 宣言だけ上げた provider が「変更しましたが値は変わって
-    /// いません」を返さないようにするため——共通層は宣言を見て呼ぶか決めるので、宣言と実装が
-    /// 割れたときに黙って成功されるのが最も分かりにくい。
+    /// Whether to implement it must be a **pair** with the declaration of
+    /// [`timestamp_change_support`](Self::timestamp_change_support) (the same convention that
+    /// [`ConnectionProvider`] adopted in #1828). The default is `Err` rather than `Ok(())` so that
+    /// a provider that forgot the declaration / raised only the declaration does not return "it
+    /// was changed but the value has not changed" — the common layer decides whether to call by
+    /// looking at the declaration, so being silently successful when the declaration and the
+    /// implementation split is the most confusing.
     ///
-    /// **既定のままにする provider は、この本文を持たないこと自体が「非対応」の表明**になる。
-    /// 送っても宛先に効かない要求を実装として残すと、宣言を上げた日に「成功と出るのに変わら
-    /// ない」が生まれる（Box が #1846 でその一歩手前にいた）。
+    /// **For a provider that stays at the default, not having this body is itself a statement of
+    /// "unsupported".** Leaving a request that has no effect on the destination even when sent as
+    /// an implementation would produce "it shows success but nothing changes" on the day the
+    /// declaration is raised (Box was one step away from that in #1846).
     ///
     /// [`ConnectionProvider`]: crate::domain::connection_provider::ConnectionProvider
     fn update_modified_time<'a>(
@@ -373,32 +407,37 @@ pub trait CloudProvider: Send + Sync + Sized + 'static {
         std::future::ready(Err(AppError::Unsupported))
     }
 
-    // ─── I/O（provider の薄い reader/writer へ橋渡し）─────────────────────
+    // ─── I/O (bridge to the provider's thin reader/writer) ────────────────────
 
-    /// ダウンロード用のストリーミングリーダーを返す。
+    /// Returns a streaming reader for download.
     fn open_read(
         &self,
         http: &CloudHttp<'_>,
         path: &Path,
     ) -> Result<Box<dyn Read + Send>, AppError>;
 
-    /// 変換して書き出す項目なら、その計画（#1874）。**そのまま運べる項目は `None`**。
+    /// If the item is written out after conversion, its plan (#1874). **An item that can be
+    /// carried as is gets `None`**.
     ///
-    /// 既定は `None`（＝どの項目も変換しない）。実際に返すのは Google Drive だけで、
-    /// ネイティブ形式（`application/vnd.google-apps.*`）を `export` の形式と拡張子つきの
-    /// 名前へ写す。往復は足さない——材料は一覧／`get_item` が既に返した値だけ。
+    /// The default is `None` (= no item is converted). Only Google Drive actually returns one,
+    /// mapping the native formats (`application/vnd.google-apps.*`) to the `export` format and a
+    /// name with an extension. It adds no round trip — the material is only the values that the
+    /// listing / `get_item` already returned.
     ///
-    /// **[`open_export`](Self::open_export) と対で実装すること。** 計画だけ返して開けない
-    /// provider は、宛先の名前を変えてから失敗する形になる（#1846 の「宣言と実装が割れる」の
-    /// 裏返し）。既定の `open_export` が `Err` を返すのはその取り違えを黙って通さないため。
+    /// **Implement it as a pair with [`open_export`](Self::open_export).** A provider that
+    /// returns a plan but cannot open it ends up failing after changing the destination's name
+    /// (the flip side of #1846's "the declaration and the implementation split"). The default
+    /// `open_export` returns `Err` so that such a mix-up is not silently let through.
     fn export_plan(&self, _name: &str, _subkind: Option<ItemSubkind>) -> Option<ExportPlan> {
         None
     }
 
-    /// [`export_plan`](Self::export_plan) が返した計画に沿って本体を開く（#1874）。
+    /// Opens the body according to the plan that [`export_plan`](Self::export_plan) returned
+    /// (#1874).
     ///
-    /// 戻り値の `Option<u64>` は応答が名乗った実バイト数（`Content-Length`）。取れなければ
-    /// `None`——**一覧の `size` で埋めない**（Drive のネイティブ形式では桁が違う）。
+    /// The `Option<u64>` in the return value is the actual number of bytes the response claimed
+    /// (`Content-Length`). If it cannot be obtained, `None` — **do not fill it in with the
+    /// listing's `size`** (for Drive's native formats the orders of magnitude differ).
     fn open_export(
         &self,
         _http: &CloudHttp<'_>,
@@ -408,7 +447,7 @@ pub trait CloudProvider: Send + Sync + Sized + 'static {
         Err(AppError::Unsupported)
     }
 
-    /// アップロード用のライターを返す。
+    /// Returns a writer for upload.
     fn open_write(
         &self,
         http: &CloudHttp<'_>,
@@ -418,81 +457,96 @@ pub trait CloudProvider: Send + Sync + Sized + 'static {
         cancellation_token: Option<Arc<AtomicBool>>,
     ) -> Result<Box<dyn Write + Send>, AppError>;
 
-    // ─── ポリシー hook（既定値は Dropbox 系＝階層パスの挙動）─────────────
+    // ─── Policy hooks (defaults are Dropbox-style = hierarchical-path behavior) ───
 
-    /// 転送・削除対象の**実名**。階層パス系は `path` から、フラット id 系は呼び出し元が
-    /// 引き回した `names[index]`（無ければ id）を使う（#467）。
+    /// The **real name** of the transfer / deletion target. The hierarchical-path kinds use
+    /// `path`, and the flat-id kinds use the `names[index]` the caller passed around (or the id
+    /// if absent) (#467).
     ///
-    /// 進捗ダイアログの表示名であると同時に、[`find_existing`](Self::find_existing) へ渡す
-    /// 衝突検出のキーでもある（#1153）。`names` が無い経路のフォールバックがフラット id 系で
-    /// id になるのは表示の都合で、その場合の衝突検出は空振りする（実運用の呼び出し元は
-    /// 常に実名を渡す）。
+    /// Besides being the display name of the progress dialog, it is also the key of conflict
+    /// detection passed to [`find_existing`](Self::find_existing) (#1153). That the fallback on
+    /// routes without `names` is the id for the flat-id kinds is for display, and conflict
+    /// detection in that case comes up empty (callers in real operation always pass the real
+    /// name).
     fn item_name(&self, path: &Path, names: Option<&[String]>, index: usize) -> String;
 
-    /// 複製（`duplicate_item`）の複製先フォルダー。階層パスは `src.parent()`、
-    /// フラット id は呼び出し元が渡す `dest_dir` を使う。
+    /// The destination folder of a duplicate (`duplicate_item`). The hierarchical path uses
+    /// `src.parent()`, and the flat id uses the `dest_dir` the caller passes.
     fn duplicate_parent<'a>(&self, src: &'a Path, dest_dir: &'a Path) -> &'a Path;
 
-    /// 全ページ収集後の一覧整形（既定は無整形）。Dropbox はフォルダー優先＋名前順に
-    /// クライアント側ソートする。
+    /// Listing formatting after all pages are collected (the default is no formatting). Dropbox
+    /// sorts on the client side, folders first and then by name.
     fn finalize_listing(&self, _items: &mut Vec<FileItem>) {}
 
-    /// 書き込み前に実体（実 id）の作成が必要か（既定 `false`）。**フラット id 系（Box と
-    /// Google Drive）が `true`**——どちらも `{親}/{名前}` を綴っても無効な id にしかならない。
+    /// Whether the actual item (real id) must be created before writing (default `false`). **The
+    /// flat-id kinds (Box and Google Drive) are `true`** — for both, spelling `{parent}/{name}`
+    /// yields only an invalid id.
     ///
-    /// この宣言は書き込みの手順だけでなく、**合成したパスが宛先を指せるか**の判定にも使われる
-    /// （`transfer_timestamps::dest_addressable_by_path`）。片方だけを挙げた綴りにすると、
-    /// もう片方が「パスで指せる」側に見える（#1854 の Issue はこの doc から出発していた）。
+    /// This declaration is used not only for the write procedure but also for deciding **whether
+    /// a composed path can point at the destination**
+    /// (`transfer_timestamps::dest_addressable_by_path`). If the spelling names only one of them,
+    /// the other looks like it is on the "can be pointed at by path" side (the Issue of #1854
+    /// started from this doc).
     fn requires_create_before_write(&self) -> bool {
         false
     }
 
-    /// `create_file` が既存の実体を変えないと保証できるか（既定 `false`）。
-    /// 意味は `WritableFileSystem::supports_exclusive_create` と同じ。
+    /// Whether `create_file` can guarantee that it does not change an existing actual item
+    /// (default `false`). The meaning is the same as
+    /// `WritableFileSystem::supports_exclusive_create`.
     fn supports_exclusive_create(&self) -> bool {
         false
     }
 
-    /// 属性設定（既定 `Ok(())`＝無視）。対応しない provider は `Err` を返す。
+    /// Setting attributes (default `Ok(())` = ignored). A provider that does not support it
+    /// returns `Err`.
     fn set_attributes(&self, _path: &Path, _attributes: u32) -> Result<(), AppError> {
         Ok(())
     }
 
-    /// タイムスタンプ変更の対応範囲（#939）。既定は [`TimestampSupport::None`]（非対応）。
-    /// Google Drive（`modifiedTime` の PATCH）と Box（`content_modified_at` の PUT・#1847）が
-    /// `ModifiedOnly` を返す。一括タイムスタンプ変更ダイアログの日時フィールド活性制御に使う。
+    /// The supported range of timestamp change (#939). The default is
+    /// [`TimestampSupport::None`] (unsupported). Google Drive (a PATCH of `modifiedTime`) and Box
+    /// (a PUT of `content_modified_at`, #1847) return `ModifiedOnly`. Used to control the
+    /// activation of the date-and-time fields of the batch timestamp-change dialog.
     ///
-    /// `None` 以外を返す provider は
-    /// [`update_modified_time`](Self::update_modified_time) を実装すること（#1846）。
-    /// **判定の基準は「API に書き込む口があるか」ではなく「この FS が更新日時として読んでいる
-    /// 値が動くか」**——書ける口があっても読む値と別のフィールドなら、利用者から見て何も
-    /// 変わらない（Box の `content_modified_at` がそれ。下記）。
+    /// A provider that returns anything other than `None` must implement
+    /// [`update_modified_time`](Self::update_modified_time) (#1846).
+    /// **The criterion for the decision is not "does the API have an entry for writing" but "does
+    /// the value this file system reads as the modification time move"** — even if there is an
+    /// entry to write, if it is a different field from the one that is read, nothing changes from
+    /// the user's point of view (Box's `content_modified_at` is exactly that; see below).
     fn timestamp_change_support(&self) -> crate::domain::file_system::TimestampSupport {
         crate::domain::file_system::TimestampSupport::None
     }
 
-    /// サーバーサイドのコピー・改名・移動で更新日時が**サーバー側で保たれる**か（既定 `false`。#1847）。
+    /// Whether the modification time is **kept on the server side** across server-side copy,
+    /// rename and move (default `false`; #1847).
     ///
-    /// `true` の provider には、出所の更新日時を引く往復（[`RestCloudFileSystem::declared_metadata`]）
-    /// を払わせない。渡しても反映する先が無いのではなく、**渡す必要が無い**——コピーは元の値を
-    /// 継承し、名前を載せた要求でも値が動かないので、[`copy_one`](Self::copy_one) /
-    /// [`move_one`](Self::move_one) / [`rename`](Self::rename) には `None` が渡る。
+    /// A provider for which this is `true` is not made to pay the round trip that fetches the
+    /// source's modification time ([`RestCloudFileSystem::declared_metadata`]). It is not that
+    /// there is nowhere to reflect it even if passed, but that **there is no need to pass it** —
+    /// a copy inherits the original value, and the value does not move even with a request
+    /// carrying a name, so `None` is passed to [`copy_one`](Self::copy_one) /
+    /// [`move_one`](Self::move_one) / [`rename`](Self::rename).
     ///
-    /// [`timestamp_change_support`](Self::timestamp_change_support) とは**別の軸**であることに注意。
-    /// あちらは「明示的に日時を変えられるか」で、こちらは「転送・改名が日時を壊すか」。Box は
-    /// 前者が `ModifiedOnly` で後者が `true`（`content_modified_at` は copy で自動継承され、
-    /// `PUT {name}` / `PUT {parent,name}` でも保たれる。実測 2026-08-24）。Google Drive は前者が
-    /// `ModifiedOnly` で後者が `false`（`name` を載せた PATCH が `modifiedTime` を現在時刻へ
-    /// 進めるので、同じ body に値を載せ直す必要がある。#1835 / #1845）。
+    /// Note that this is a **separate axis** from
+    /// [`timestamp_change_support`](Self::timestamp_change_support). That one is "can the date and
+    /// time be changed explicitly", and this one is "does a transfer / rename break the date and
+    /// time". For Box the former is `ModifiedOnly` and the latter is `true` (`content_modified_at`
+    /// is inherited automatically on copy, and is also kept by `PUT {name}` /
+    /// `PUT {parent,name}`; measurement 2026-08-24). For Google Drive the former is `ModifiedOnly`
+    /// and the latter is `false` (a PATCH carrying `name` advances `modifiedTime` to the current
+    /// time, so the value has to be put into the same body again; #1835 / #1845).
     ///
-    /// **`true` を返すなら、日時を載せないことまで含めて対**にすること。載せる実装を残したまま
-    /// 宣言だけ立てると、往復を省いた結果 `None` が送られて日時が消える。
+    /// **If it returns `true`, make it a pair including not carrying the date and time.** If only
+    /// the declaration is raised while an implementation that carries it remains, `None` is sent
+    /// as a result of skipping the round trip and the date and time disappears.
     fn server_side_ops_preserve_modified_time(&self) -> bool {
         false
     }
 
-    /// 上書き対象の実 id 解決（既定 `Ok(None)`）。フラット id 系（Box / GD）が
-    /// `fs` の一覧 API を使って override する。
+    /// Resolves the real id of the overwrite target (default `Ok(None)`). The flat-id kinds
+    /// (Box / GD) override it using `fs`'s listing API.
     fn resolve_existing(
         &self,
         _fs: &RestCloudFileSystem<Self>,
@@ -502,7 +556,8 @@ pub trait CloudProvider: Send + Sync + Sized + 'static {
         Ok(None)
     }
 
-    /// `VirtualPath` の親情報補完（既定は素通し）。Box / GD が `fs` 経由で override する。
+    /// Completes the parent information of a `VirtualPath` (the default is pass-through). Box / GD
+    /// override it via `fs`.
     fn resolve_virtual_path(
         &self,
         _fs: &RestCloudFileSystem<Self>,
@@ -511,18 +566,22 @@ pub trait CloudProvider: Send + Sync + Sized + 'static {
         path
     }
 
-    /// この URL が**不透明な共有リンク**か（既定: 共有リンクという概念を持たない）。
+    /// Whether this URL is an **opaque sharing link** (default: does not have the concept of a
+    /// sharing link).
     ///
-    /// **ドメイン側の判定と同じ 1 本を引くこと**（Dropbox は
-    /// [`VirtualPath::is_dropbox_sharing_url`]）。別に持つと、ドメインが「通常の項目」と読む
-    /// 綴りを FS が共有リンク解決へ投げる食い違いになる（PR #1814 レビュー P2）。
+    /// **Call the same single decision as the domain side** (Dropbox uses
+    /// [`VirtualPath::is_dropbox_sharing_url`]). Holding a separate one produces a mismatch where
+    /// the file system throws a spelling that the domain reads as a "normal item" into sharing-link
+    /// resolution (PR #1814 review P2).
     fn is_sharing_url(_url: &str) -> bool {
         false
     }
 
-    /// 共有リンクを、この FS が普段扱う**正規のパス**へ解決する（#1806）。
+    /// Resolves a sharing link into the **canonical path** that this file system normally
+    /// handles (#1806).
     ///
-    /// 既定は「解決できない」。[`Self::is_sharing_url`] が真を返す provider だけが実装する。
+    /// The default is "cannot resolve". Only a provider for which [`Self::is_sharing_url`] returns
+    /// true implements it.
     fn resolve_sharing_url<'a>(
         &'a self,
         _http: &'a CloudHttp<'a>,
@@ -531,15 +590,16 @@ pub trait CloudProvider: Send + Sync + Sized + 'static {
         async move { Err(AppError::UnsupportedUrl(url.to_string())) }
     }
 
-    /// 項目を既定ブラウザーで表示するための Web URL（#858）。
+    /// The Web URL for showing an item in the default browser (#858).
     ///
-    /// 既定は「開く先が無い」。簡易REST三種はいずれもこれを実装し、Enter / ダブルクリック
-    /// での実行をブラウザー表示へつなげる。デスクトップ Office 用の直リンクは 3 者とも
-    /// 持たないため、[`WebOpenableFileSystem::document_url`](crate::domain::file_system::WebOpenableFileSystem::document_url)
-    /// は既定（`Err`）のままで、実行は必ずこちらへ落ちる。
+    /// The default is "nowhere to open". All three simple REST services implement this, and
+    /// connect execution by Enter / double-click to showing it in the browser. None of the three
+    /// has a direct link for desktop Office, so
+    /// [`WebOpenableFileSystem::document_url`](crate::domain::file_system::WebOpenableFileSystem::document_url)
+    /// stays at the default (`Err`), and execution always falls to this one.
     ///
-    /// `resolve_existing` 同様、API 往復が要る provider は `fs` から HTTP コンテキストを
-    /// 組んで `block_on_async` する。
+    /// As with `resolve_existing`, a provider that needs an API round trip builds the HTTP
+    /// context from `fs` and calls `block_on_async`.
     fn browser_url(
         &self,
         _fs: &RestCloudFileSystem<Self>,
@@ -549,18 +609,20 @@ pub trait CloudProvider: Send + Sync + Sized + 'static {
     }
 }
 
-/// 簡易REST三種共通の汎用ファイルシステム。provider 固有点を [`CloudProvider`] に委ね、
-/// ページ収集ループ・件数ベースの cancel/progress ループ・trait ブリッジを一手に担う。
+/// The generic file system common to the three simple REST services. It delegates the
+/// provider-specific points to [`CloudProvider`] and single-handedly takes on the page
+/// collection loop, the count-based cancel/progress loop and the trait bridge.
 pub struct RestCloudFileSystem<P: CloudProvider> {
     provider: P,
     auth_service: Arc<AuthService>,
     client: reqwest::Client,
     base_url: String,
-    /// 共有リンク URL → 解決済みの正規パスの対応（#1806）。
+    /// The mapping from sharing-link URL → resolved canonical path (#1806).
     ///
-    /// 埋めるのは列挙（ワーカースレッド）だけで、読むのは
-    /// [`FileSystem::resolve_canonical_path`]——UI スレッドから呼ばれるそちらで往復を
-    /// 払わないための持ち物である（`GraphFileSystem::sharing_url_cache` と同じ役割）。
+    /// Only enumeration (the worker thread) fills it, and what reads it is
+    /// [`FileSystem::resolve_canonical_path`] — it is a holding so that that function, called
+    /// from the UI thread, does not pay a round trip (the same role as
+    /// `GraphFileSystem::sharing_url_cache`).
     sharing_url_cache: RwLock<HashMap<String, String>>,
 }
 
@@ -577,8 +639,8 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
         }
     }
 
-    /// テスト用にベース URL を差し替える（モックサーバー向け）。
-    /// フラット id 系 provider（Box / GD）の FS レベルテストで使う。
+    /// Replaces the base URL for tests (for the mock server).
+    /// Used in the file-system-level tests of the flat-id providers (Box / GD).
     #[cfg(test)]
     pub(crate) fn with_base_url(mut self, url: &str) -> Self {
         self.base_url = url.to_string();
@@ -589,26 +651,27 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
         self.auth_service.get_access_token()
     }
 
-    /// provider 固有の材料を**構築直後に 1 度だけ**差し込む（#1885）。
+    /// Plugs in provider-specific material **exactly once, right after construction** (#1885).
     ///
-    /// [`CloudProvider::create`] は引数を取らない——provider ごとに要る材料が違い、汎用側の
-    /// 署名に並べると使わない provider にまで引数が生える。`Arc<dyn FileSystem>` へ入れた後は
-    /// 可変で触れないので、渡せるのはここだけである。
+    /// [`CloudProvider::create`] takes no arguments — the material needed differs per provider,
+    /// and listing it in the signature on the generic side would sprout arguments even on
+    /// providers that do not use them. Once it is put into an `Arc<dyn FileSystem>` it cannot be
+    /// touched mutably, so this is the only place it can be handed over.
     pub fn with_provider_setup(mut self, setup: impl FnOnce(&mut P)) -> Self {
         setup(&mut self.provider);
         self
     }
 
-    /// テスト用: provider へ可変アクセスし、固有フィールド（Dropbox の content URL 等）を
-    /// モックサーバーへ差し替える。
+    /// For tests: mutably accesses the provider and swaps its specific fields (Dropbox's content
+    /// URL, etc.) to the mock server.
     #[cfg(test)]
     pub(crate) fn provider_mut(&mut self) -> &mut P {
         &mut self.provider
     }
 
-    /// 1 操作分の [`CloudHttp`] を組み立てる。`token` は呼び出し側が保持し、その借用が
-    /// http より長生きすること。`resolve_existing` / `resolve_virtual_path` を override する
-    /// provider が `fs` からコンテキストを組むためにも使う。
+    /// Builds a [`CloudHttp`] for one operation. The caller holds `token`, and its borrow must
+    /// outlive the http. It is also used so that a provider overriding `resolve_existing` /
+    /// `resolve_virtual_path` can build the context from `fs`.
     pub(crate) fn http<'a>(&'a self, token: &'a str) -> CloudHttp<'a> {
         CloudHttp {
             client: &self.client,
@@ -617,40 +680,45 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
         }
     }
 
-    /// 全ページを収集して 1 つの一覧にまとめ、provider の整形を適用する。
+    /// Collects all pages into one listing and applies the provider's formatting.
     async fn list_all(&self, path: &Path) -> Result<Vec<FileItem>, AppError> {
         let token = self.get_token()?;
         let http = self.http(&token);
         self.list_all_on(&http, path, None).await
     }
 
-    /// [`list_all`](Self::list_all) の本体。**既に組んである [`CloudHttp`] で列挙する**版。
+    /// The body of [`list_all`](Self::list_all). The version that **enumerates with an
+    /// already-built [`CloudHttp`]**.
     ///
-    /// 階層再現コピー（[`copy_tree`](Self::copy_tree)）は 1 操作ぶんのトークンを使い回す
-    /// 非同期文脈の中から配下を列挙するので、`list_all` のようにここでトークンを取り直すと
-    /// 木の深さ×フォルダー数だけ余計な取得が走る。
+    /// The hierarchy-preserving copy ([`copy_tree`](Self::copy_tree)) enumerates the contents
+    /// from inside an asynchronous context that reuses one operation's worth of token, so
+    /// re-obtaining the token here as `list_all` does would run extra fetches in proportion to
+    /// tree depth × number of folders.
     ///
-    /// **キャンセルはページ境界まで届ける**（#1844 レビュー P2）。フォルダー 1 つの列挙は
-    /// 1 往復とは限らない——Drive の `pageSize` は 1,000 なので、子の多いフォルダーでは継続
-    /// ページが何本も走る。呼び出し側（`copy_tree`）が子 1 件ごとに見るだけでは、**その 1 回の
-    /// 列挙が終わるまで戻ってこない**ので、押した「キャンセル」が進捗ダイアログの中で無反応に
-    /// なる（#1486 の `collect_source_dir_times` が同じ理由でトークンをバッチ境界まで渡している）。
-    /// ループの頭で見るので、**1 ページ目を取りに行く前**にも効く。
+    /// **Cancellation is delivered down to the page boundary** (#1844 review P2). Enumerating one
+    /// folder is not necessarily one round trip — Drive's `pageSize` is 1,000, so a folder with
+    /// many children runs many continuation pages. If the caller (`copy_tree`) only looks once
+    /// per child, **it does not return until that one enumeration finishes**, so the "Cancel"
+    /// that was pressed gets no response in the progress dialog (the `collect_source_dir_times` of
+    /// #1486 passes the token down to the batch boundary for the same reason). It is checked at
+    /// the top of the loop, so it also takes effect **before fetching the first page**.
     async fn list_all_on(
         &self,
         http: &CloudHttp<'_>,
         path: &Path,
         cancellation_token: Option<&AtomicBool>,
     ) -> Result<Vec<FileItem>, AppError> {
-        // 共有リンクの解決も往復なので、**その手前でもキャンセルを見る**。ループ頭の検査だけ
-        // では「1 ページ目を取りに行く前にも効く」という下の契約（#1844 レビュー P2）が、
-        // 解決の 2 往復ぶん破れる。
+        // Resolving a sharing link is also a round trip, so **check for cancellation before that
+        // too**. With only the check at the top of the loop, the contract below that "it also
+        // takes effect before fetching the first page" (#1844 review P2) would break for the 2
+        // round trips of resolution.
         if Self::is_cancelled(cancellation_token) {
             return Err(AppError::OperationCancelled);
         }
-        // 共有リンクの列挙は**正規のパスへの列挙へ差し替える**（#1806）。解決してしまえば
-        // 以降は普通の項目とまったく同じ経路——子のパス・`join` / `parent`・ダウンロード・
-        // 検索が、共有リンク専用の第 2 のパス空間を持たずに成立する。
+        // Enumerating a sharing link is **swapped for enumerating the canonical path** (#1806).
+        // Once resolved, from then on it is exactly the same route as a normal item — the
+        // children's paths, `join` / `parent`, download and search hold without a second,
+        // sharing-link-only path space.
         let resolved = self.resolve_sharing_path(http, path).await?;
         let path = resolved.as_deref().unwrap_or(path);
         let mut all: Vec<FileItem> = Vec::new();
@@ -670,9 +738,10 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
         Ok(all)
     }
 
-    /// 共有リンクなら正規のパスへ解決し、対応をキャッシュへ記録する（#1806）。
+    /// If it is a sharing link, resolves it to the canonical path and records the mapping in the
+    /// cache (#1806).
     ///
-    /// 共有リンクでなければ `None`（＝呼び出し側は受け取ったパスをそのまま使う）。
+    /// `None` if it is not a sharing link (= the caller uses the path it received as is).
     async fn resolve_sharing_path(
         &self,
         http: &CloudHttp<'_>,
@@ -696,16 +765,19 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
         token.map(|t| t.load(Ordering::Relaxed)).unwrap_or(false)
     }
 
-    /// 戻り値は `(消せたトップレベル項目, 結果)`（#1764）。1 件ずつ消していくので**途中で
-    /// 落ちてもそこまでは消えている**——`?` で抜けると実績が伝わらず、実体が消えたのに履歴へ
-    /// 何も載らないまま直後の `Z` が一つ前の無関係な操作を取り消す。件数でなくパスを返すのは、
-    /// 消費者（履歴の絞り込み・タグ追従）が**どれが消えたか**を要るため。
+    /// The return value is `(top-level items that could be deleted, result)` (#1764). Items are
+    /// deleted one at a time, so **even if it fails midway, everything up to that point is
+    /// deleted** — leaving via `?` would not convey the results, and although the actual items
+    /// were deleted, nothing would be recorded in the history and the `Z` right after would undo
+    /// the previous unrelated operation. It returns paths rather than a count because the
+    /// consumers (narrowing the history, tag following) need **which ones were deleted**.
     ///
-    /// `permanent` が偽で provider が [`CloudProvider::trashes_restorably`] なら
-    /// `trash_one`（ごみ箱送り）、それ以外は `delete_one`（#2712）。
+    /// If `permanent` is false and the provider is [`CloudProvider::trashes_restorably`], it uses
+    /// `trash_one` (sent to the trash); otherwise `delete_one` (#2712).
     ///
-    /// 戻り値の第 2 要素は `deleted` と同順の復元の鍵（`trash_one` が返したもの）。`delete_one`
-    /// 経路（`permanent` または `trashes_restorably` でない provider）では常に `None`。
+    /// The second element of the return value is the restore keys in the same order as `deleted`
+    /// (what `trash_one` returned). On the `delete_one` route (`permanent`, or a provider that is
+    /// not `trashes_restorably`) it is always `None`.
     async fn delete_all(
         &self,
         paths: &[PathBuf],
@@ -741,11 +813,13 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
         (deleted, keys, result)
     }
 
-    /// 戻り値は**再現した器の日時**（#1854）と結果の対。
+    /// The return value is a pair of **the dates and times of the containers reproduced** (#1854)
+    /// and the result.
     ///
-    /// **失敗しても採れたぶんを返す**（#1720 と同じ形）。途中で落ちても作り終えた器はもう宛先に
-    /// 在るので、そこまでのぶんは日時を揃えられる——`Result` へ畳むと、部分的に運べた木の
-    /// フォルダーだけが転送時刻のまま残る。
+    /// **Even on failure, it returns what could be collected** (the same form as #1720). Even if
+    /// it fails midway, the containers that were finished are already at the destination, so
+    /// their dates and times can be aligned up to that point — folding into a `Result` would
+    /// leave only the folders of a partially transferred tree at the transfer time.
     #[allow(clippy::too_many_arguments)]
     async fn copy_all(
         &self,
@@ -759,15 +833,16 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
     ) -> CopyAllOutcome {
         let token = match self.get_token() {
             Ok(token) => token,
-            // トークンが取れなかった＝1 件も運んでいない。
+            // The token could not be obtained = not a single item has been carried.
             Err(e) => return (Vec::new(), Vec::new(), Err(e)),
         };
         let http = self.http(&token);
         let total = srcs.len();
         let mut ctx = CopyCtx {
             http: &http,
-            // 宛先に作り終えた項目の走行合計（#1844）。階層再現ではトップレベル 1 件が複数の
-            // 項目を作るので、「何件目を処理中か」とは別物になる（`emit_progress` のドキュメント）。
+            // The running total of items finished at the destination (#1844). In hierarchy
+            // preservation one top-level item creates several items, so it is something other than
+            // "which item is being processed" (see the documentation of `emit_progress`).
             progress: CopyProgress {
                 callback: progress_callback,
                 processed: 0,
@@ -785,8 +860,9 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
                     return Err(AppError::OperationCancelled);
                 }
                 let name = self.provider.item_name(src, names, i);
-                // 宛先で名乗る名前（#1479）。**衝突検出もここから始める**——出所の名前で
-                // 探すと、集中複写で `2024_a.txt` を置くのに `a.txt` の有無を尋ねることになる。
+                // The name it goes by at the destination (#1479). **Conflict detection also starts
+                // from here** — searching by the source's name would ask about the presence of
+                // `a.txt` when placing `2024_a.txt` in a flatten copy.
                 let dest_name = crate::domain::file_system::dest_name_at(dest_names, i, &name);
                 match self
                     .prepare_transfer(&http, conflict, src, &dest_name, dest)
@@ -794,7 +870,8 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
                 {
                     TransferPlan::Skip => continue,
                     TransferPlan::Send(new_name) => {
-                        // 「両方残す」の別名が無くても、宛先名が出所と違えば付け直す（#1479）。
+                        // Even without a "keep both" alias, rename it if the destination name
+                        // differs from the source (#1479).
                         let new_name = new_name.or_else(|| {
                             crate::domain::file_system::dest_rename_at(dest_names, i, &name)
                         });
@@ -803,9 +880,10 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
                         ctx.server_copied.push(src.clone());
                     }
                     TransferPlan::Replace { temp, existing } => {
-                        // 上書きは一時名で運び、後始末の改名で目的の名前へ据える。**運ぶ前に採った
-                        // 日時**を `commit_replace` まで持っていく必要があるので、`copy_item` が
-                        // 実際に載せた値をそのまま受け取る（#1835）。
+                        // An overwrite is carried under a temporary name and set to the target name
+                        // by the rename in cleanup. The **date and time taken before carrying**
+                        // has to be brought through to `commit_replace`, so the value that
+                        // `copy_item` actually carried is received as is (#1835).
                         let modified = self
                             .copy_item(&mut ctx, src, dest, Some(&temp), &name)
                             .await?;
@@ -821,16 +899,20 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
         (ctx.dir_times, ctx.server_copied, result)
     }
 
-    /// 転送 1 件ぶんのコピー。フォルダーを受け付けない provider ではここで階層を再現する（#1844）。
+    /// The copy of one transfer item. For a provider that does not accept folders, the hierarchy
+    /// is reproduced here (#1844).
     ///
-    /// 戻り値は**コピー先へ実際に載せた更新日時**。上書きの後始末（[`commit_replace`]）が同じ値を
-    /// 改名の要求へ載せ直すために要る——渡さないと「同じコピーなのに、宛先に同名が有るかどうかで
-    /// 結果が変わる」ことになる。フォルダーは常に `None`（下記）。
+    /// The return value is **the modification time actually carried to the copy**. The cleanup
+    /// of an overwrite ([`commit_replace`]) needs it to carry the same value into the rename
+    /// request — without passing it, "the same copy would give a different result depending on
+    /// whether the destination has an item of the same name". For a folder it is always `None`
+    /// (see below).
     ///
-    /// `new_name` は**付け直す名前**（「両方残す」の別名・上書きの一時名）で、`None` なら
-    /// 名前を変えない要求になる。`display_name` は進捗ダイアログへ出す名前で、`new_name` とは
-    /// 別に受け取る——上書きは一時名（`a.txt.nextfiler-replacing`）で運ぶので、転送に使う綴りを
-    /// そのまま表示すると利用者には見覚えの無い名前が出る。
+    /// `new_name` is **the name to re-assign** (the alias of "keep both", the temporary name of an
+    /// overwrite), and if `None` the request does not change the name. `display_name` is the name
+    /// shown in the progress dialog, received separately from `new_name` — an overwrite is
+    /// carried under a temporary name (`a.txt.nextfiler-replacing`), so showing the spelling used
+    /// for the transfer as is would display a name the user does not recognize.
     ///
     /// [`commit_replace`]: Self::commit_replace
     async fn copy_item(
@@ -848,30 +930,34 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
                 ctx,
                 src,
                 dest_parent,
-                // 器の名前は**衝突検出が使った綴りと同じ**もの（`new_name` があればその別名、
-                // 無ければ `item_name` が返した名前）にする。ここだけメタデータ由来の実名へ
-                // 寄せると、`find_existing` が見た名前と実際に作る名前が割れる。
+                // The name of the container is the **same spelling that conflict detection used**
+                // (the alias if `new_name` is present, otherwise the name `item_name` returned).
+                // If only here were pulled toward the real name derived from metadata, the name
+                // `find_existing` saw and the name actually created would split.
                 new_name.unwrap_or(display_name),
                 display_name,
-                // 器へ**載せる**値ではなく、ジョブ層が後で書き戻すために控える値（#1854）。
-                // すぐ下の `declared_modified` と違って
-                // [`needs_source_modified`](Self::needs_source_modified) を通さないのは、
-                // 問うていることが別だから——あちらは「コピー要求に日時を載せるか」で、
-                // こちらは「この器の出所はいつだったか」。
+                // Not a value to **carry** to the container, but a value noted so that the job
+                // layer writes it back later (#1854). Unlike `declared_modified` right below, it
+                // does not go through [`needs_source_modified`](Self::needs_source_modified),
+                // because what is being asked is different — that one is "do we carry the date
+                // and time in the copy request", and this one is "when was this container's
+                // source".
                 item.as_ref().and_then(|i| i.last_modified),
             )
             .await?;
             return Ok(None);
         }
-        // フォルダーに日時を載せないのは #1835 の規約（運んだフォルダーの日時は #1486 の
-        // `preserve_dir_timestamps` の担当で、サーバーサイド転送では宛先の実 id を持てないため
-        // 意図的に外してある）。
+        // Not carrying a date and time for a folder is the convention of #1835 (the date and time
+        // of a transferred folder is the job of #1486's `preserve_dir_timestamps`, and it is
+        // intentionally left out because a server-side transfer cannot hold the destination's
+        // real id).
         //
-        // **この腕はどのテストにも掛からない**（変異させて確認済み）。ここへフォルダーが来るのは
-        // 「`copies_folders()` が真」かつ「日時を宣言している」provider だけで、今はその組み合わせ
-        // が無いため。それでも残すのは、上の階層再現へ回らないフォルダーについて**この規約を
-        // 守っている場所が他に無い**から——移動側の同じ規約は `source_modified` にあり、そちらは
-        // フォルダーの「両方残す」移動で実際に通る。
+        // **This arm is hit by no test** (confirmed by mutation). The only folders that come here
+        // are those of a provider with "`copies_folders()` true" and "declares a date and time",
+        // and there is no such combination now. It is kept anyway because, for a folder that does
+        // not go to the hierarchy reproduction above, **there is no other place that honors this
+        // convention** — the same convention on the move side is in `source_modified`, and that
+        // one is actually exercised by the "keep both" move of a folder.
         let modified = if is_dir {
             None
         } else {
@@ -884,29 +970,37 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
         Ok(modified)
     }
 
-    /// フォルダーを**器の作成＋配下 1 件ずつのコピー**で再現する（#1844）。
+    /// Reproduces a folder by **creating the container + copying the items beneath it one by
+    /// one** (#1844).
     ///
-    /// バイトはサーバー側に留まる（配下のファイルは [`CloudProvider::copy_one`] で複製する）ので、
-    /// ストリーミング経路へ落とすより速い。配下ファイルの更新日時は**列挙が返した値をそのまま
-    /// 使う**ので、#1835 の契約を往復ゼロで満たせる。
+    /// The bytes stay on the server side (the files beneath are duplicated with
+    /// [`CloudProvider::copy_one`]), so it is faster than falling to the streaming route. The
+    /// modification time of the files beneath **uses the value the enumeration returned as is**,
+    /// so the contract of #1835 is met with zero round trips.
     ///
-    /// **作った器自身には更新日時を載せない。** それは #1486 の `preserve_dir_timestamps` が扱う
-    /// 別の話で、設定を見ずにここで復元すると設定 OFF でもフォルダーの日時が戻る経路が 1 つだけ
-    /// できる。載せる代わりに `(実 id, 出所の日時)` を [`CopyCtx::dir_times`] へ控え、**設定を
-    /// 見るジョブ層へ渡す**（#1854）。器の日時は配下を書いた時点で進むので、どのみち作った
-    /// 直後に載せても消える。
+    /// **The created container itself is not given a modification time.** That is a separate
+    /// matter handled by #1486's `preserve_dir_timestamps`, and restoring it here without looking
+    /// at the setting would create exactly one route where the folder's date and time is restored
+    /// even with the setting OFF. Instead of carrying it, `(real id, source's date and time)` is
+    /// noted in [`CopyCtx::dir_times`] and **handed to the job layer, which looks at the
+    /// setting** (#1854). The container's date and time advances when the items beneath are
+    /// written, so even if it were carried right after creation, it would be erased anyway.
     ///
-    /// [`CopyCtx::reproduced`] は**この操作で作った器**を積んでいく。**自分の配下へのコピーを
-    /// 終わらせるための終端条件**で、これが無いと `A` を `A\sub` へコピーしたときに、`sub` を
-    /// 列挙した時点でさっき作った `A` の複製が現れて際限なく増え続ける（アプリの規約では copy を
-    /// 自分の配下へ落とすのは許されている——`domain::drop_target::evaluate_drop` の self/child
-    /// 制約は move 限定）。フラット id 系ではパスの包含関係を持てないので、S3 のように入口で
-    /// 弾く形は採れない。照合を [`CloudProvider::is_same_item`] に通すのは、`gdrive://{id}` と
-    /// 裸 id が混ざるため。結果は**開始時点のスナップショット**になる。
+    /// [`CopyCtx::reproduced`] accumulates **the containers created by this operation**. It is
+    /// **the termination condition for finishing a copy into one's own subtree**; without it,
+    /// when `A` is copied to `A\sub`, the duplicate of `A` just created appears at the moment
+    /// `sub` is enumerated and keeps growing without limit (by the app's convention, dropping a
+    /// copy into one's own subtree is allowed — the self/child restriction of
+    /// `domain::drop_target::evaluate_drop` is move-only). The flat-id kinds cannot hold
+    /// containment of paths, so the form of rejecting at the entry point, as S3 does, cannot be
+    /// taken. The matching goes through [`CloudProvider::is_same_item`] because `gdrive://{id}`
+    /// and bare ids are mixed. The result is **a snapshot at the start**.
     ///
-    /// 途中で失敗しても**巻き戻さない**。作った器と運べたぶんは残してエラーを返す——後始末の
-    /// つもりの削除が、ごみ箱を経由しない FS（Google Drive）では取り返しのつかない消失になる
-    /// （`commit_replace` が既存を転送成功まで消さないのと同じ理由）。
+    /// Even if it fails midway, it **does not roll back**. It leaves the containers created and
+    /// what could be carried, and returns the error — a deletion meant as cleanup would be an
+    /// irreversible loss on a file system that does not go through a trash (Google Drive) (the
+    /// same reason `commit_replace` does not delete the existing item until the transfer
+    /// succeeds).
     async fn copy_tree(
         &self,
         ctx: &mut CopyCtx<'_>,
@@ -916,17 +1010,20 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
         display_name: &str,
         src_modified: Option<SystemTime>,
     ) -> Result<(), AppError> {
-        // ここでキャンセルを見ないのは、**入口がどちらも直前に見ているから**——トップレベルは
-        // `copy_all` のループ頭、再帰は下の子ループ。冒頭にもう 1 つ置くと、どの変異でも落ちない
-        // 腕が増えるだけになる（実際に `if false &&` へ変異させて全テストが緑のままなのを確認した）。
-        // 器を作った**後**の窓は `list_all_on` がページ境界で見る（レビュー P2）。
+        // Cancellation is not checked here because **both entry points have just checked it** —
+        // the top level at the head of the `copy_all` loop, the recursion in the child loop below.
+        // Putting one more at the top would only add an arm that no mutation makes fail (we
+        // actually mutated it to `if false &&` and confirmed that all tests stayed green). The
+        // window **after** the container is created is checked by `list_all_on` at the page
+        // boundary (review P2).
         ctx.visited.push(src.to_path_buf());
         let created = self
             .provider
             .create_dir(ctx.http, dest_parent, dir_name)
             .await?;
         ctx.reproduced.push(created.clone());
-        // 器を作った直後に積むので、**親は必ず子より先**に並ぶ（配下へ降りるのはこの後）。
+        // It is pushed right after the container is created, so **a parent always comes before its
+        // children** (descending beneath happens after this).
         if let Some(modified) = src_modified {
             ctx.dir_times.push((created.clone(), modified));
         }
@@ -944,10 +1041,11 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
                 continue;
             }
             if child.is_dir() {
-                // 自分の祖先へ降りようとしていたら飛ばす（#1869）。フォルダーへの
-                // ショートカットは参照先の子を返すので、A の中の「A へのショートカット」に
-                // 降りると**Drive に無限にフォルダーを作り続ける**。器は既に作ってあるので、
-                // 循環の入口はショートカット 1 つぶんの空フォルダーとして残る。
+                // Skip it if it is about to descend into one's own ancestor (#1869). A shortcut
+                // to a folder returns the children of its target, so descending into "a shortcut
+                // to A" inside A would **keep creating folders in Drive without end**. The
+                // container has already been created, so the entry of the cycle remains as one
+                // empty folder for the shortcut.
                 if ctx
                     .visited
                     .iter()
@@ -961,7 +1059,8 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
                     &created,
                     &child.name,
                     &child.name,
-                    // 列挙が返した値をそのまま使う＝出所を引き直す往復は増えない（#1854）。
+                    // Use the value the enumeration returned as is = no extra round trip to look up
+                    // the source again (#1854).
                     child.last_modified,
                 ))
                 .await?;
@@ -982,40 +1081,50 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
         Ok(())
     }
 
-    /// コピーで出所のメタデータを引く（#1835 / #1844）。
+    /// Fetches the source's metadata for a copy (#1835 / #1844).
     ///
-    /// 引く理由は 2 つあり、**条件はここ 1 本にまとめる**——片方を呼び出し側へ散らすと、
-    /// 宣言を変えた日に片方だけ直る形になる。
+    /// There are two reasons to fetch, and **the condition is gathered into this one place** —
+    /// scattering one of them to the callers would mean only one gets fixed on the day the
+    /// declaration changes.
     ///
-    /// 1. コピー先へ引き継ぐ**更新日時**（#1835）。宣言が `None` 以外の provider だけ。
-    /// 2. **フォルダーかどうか**（#1844）。[`CloudProvider::copies_folders`] が偽の provider では
-    ///    フォルダーかどうかで経路そのものが変わるので、日時を要さなくても引く。
+    /// 1. The **modification time** to carry over to the copy (#1835). Only for providers whose
+    ///    declaration is other than `None`.
+    /// 2. **Whether it is a folder** (#1844). For a provider whose
+    ///    [`CloudProvider::copies_folders`] is false, the route itself changes depending on
+    ///    whether it is a folder, so it is fetched even if no date and time is needed.
     ///
-    /// **今のところ 2 つの条件は同じ provider で揃っている**（唯一 `copies_folders()` が偽の
-    /// Google Drive は `ModifiedOnly` も宣言している）ので、片方だけを見ても振る舞いは変わらない。
-    /// それでも両方書くのは、**宣言どうしの暗黙の連結を作らない**ため——`copies_folders()` を
-    /// 偽にする provider が日時を宣言しない日に、routing の材料が黙って消える。
+    /// **For now the two conditions line up on the same provider** (Google Drive, the only one
+    /// whose `copies_folders()` is false, also declares `ModifiedOnly`), so looking at only one
+    /// would not change the behavior. Both are written anyway so as **not to create an implicit
+    /// link between declarations** — on the day a provider that makes `copies_folders()` false
+    /// does not declare a date and time, the material for routing would silently disappear.
     ///
-    /// どちらの理由でも**ベストエフォート**。引けなければ `None` を返して
-    /// [`CloudProvider::copy_one`] へ落とす——バイトはこれから運ぶのに、材料が揃わないことを
-    /// 理由に転送そのものを失敗させるのは筋が違う（`transfer_timestamps::apply_modified` の
-    /// 扱いに揃える）。フォルダーだったなら provider の API がそのまま拒むので、壊れるのは
-    /// **元から壊れていた組み合わせだけ**で済む。
+    /// For either reason it is **best effort**. If it cannot be fetched, it returns `None` and
+    /// falls to [`CloudProvider::copy_one`] — it is off the mark to fail the transfer itself on
+    /// the grounds that the material is incomplete when the bytes are about to be carried anyway
+    /// (aligned with the treatment of `transfer_timestamps::apply_modified`). If it was a folder,
+    /// the provider's API simply rejects it, so what breaks is **only the combination that was
+    /// already broken**.
     async fn copy_source(&self, http: &CloudHttp<'_>, src: &Path) -> Option<FileItem> {
-        // 日時の側の条件は [`needs_source_modified`](Self::needs_source_modified)（#1847）。
-        // `accepts_timestamps()` だと、**サーバーが日時を保つ provider にまで往復を払わせる**
-        // ——Box は `copies_folders()` が既定の `true` なので、ここが唯一の判定になる。
+        // The condition on the date-and-time side is
+        // [`needs_source_modified`](Self::needs_source_modified) (#1847). With
+        // `accepts_timestamps()`, **even providers whose server keeps the date and time would be
+        // made to pay the round trip** — Box has `copies_folders()` at the default `true`, so
+        // this is the only decision.
         if !self.provider.copies_folders() || self.needs_source_modified() {
             return self.provider.get_metadata(http, src).await.ok();
         }
         None
     }
 
-    /// 既に手元にある一覧の項目から、コピー先へ載せる更新日時を採る（#1844）。
+    /// Takes the modification time to carry to the copy from an item of a listing already in
+    /// hand (#1844).
     ///
-    /// 往復は増えない（列挙が返した値をそのまま使う）が、**値を要さない provider へは
-    /// 渡さない**——判定は [`needs_source_modified`](Self::needs_source_modified) の 1 本を通す
-    /// （宣言が `None` の provider に加え、サーバーが日時を保つ provider も対象・#1847）。
+    /// No round trip is added (the value the enumeration returned is used as is), but **it is not
+    /// passed to a provider that does not need the value** — the decision goes through the single
+    /// [`needs_source_modified`](Self::needs_source_modified) (in addition to providers whose
+    /// declaration is `None`, providers whose server keeps the date and time are also covered;
+    /// #1847).
     fn declared_modified(&self, item: &FileItem) -> Option<SystemTime> {
         if !self.needs_source_modified() {
             return None;
@@ -1023,28 +1132,34 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
         item.last_modified
     }
 
-    /// 移動先へ引き継ぐ**出所ファイルの更新日時**を採る（#1835）。
+    /// Takes the **modification time of the source file** to carry over to the move destination
+    /// (#1835).
     ///
-    /// 移動そのものは既存オブジェクトの付け替えなので日時を動かさないが、**名前を載せた要求は
-    /// 改名でもある**——「両方残す」の別名と、上書きが使う一時名がこれ。ストリーミング経路
-    /// （`cross_fs_copy_items`）は #1827 で書き戻すようになったが、同一アカウント内の転送は
-    /// そこを通らない。
+    /// A move itself is re-linking an existing object and does not move the date and time, but
+    /// **a request carrying a name is also a rename** — the alias of "keep both" and the
+    /// temporary name used by an overwrite are this. The streaming route
+    /// (`cross_fs_copy_items`) started writing it back in #1827, but a transfer within the same
+    /// account does not pass through there.
     ///
-    /// **コピー側は [`copy_source`](Self::copy_source) を通る**（#1844）。あちらは日時に加えて
-    /// 「フォルダーかどうか」も要るため、宣言を見る条件がここと違う。
+    /// **The copy side goes through [`copy_source`](Self::copy_source)** (#1844). That one also
+    /// needs "whether it is a folder" in addition to the date and time, so its condition for
+    /// looking at the declaration differs from here.
     ///
-    /// 引くのは**宛先が日時の変更を受け付けるときだけ**。判定は
-    /// [`accepts_timestamps`](Self::accepts_timestamps) の 1 本だけを見る。ネイティブ転送は
-    /// 同一インスタンス内でしか起きないので、出所と宛先の宣言は同じものになる。往復が
-    /// 1 回増えるのも、宣言した provider だけで済む。
+    /// It is fetched **only when the destination accepts a change of the date and time**. The
+    /// decision looks at only the single [`accepts_timestamps`](Self::accepts_timestamps). A
+    /// native transfer happens only within the same instance, so the source's and the
+    /// destination's declarations are the same. The extra round trip also stays confined to
+    /// providers that declared it.
     ///
-    /// **フォルダーは対象外**（`None` を返す）。運んだフォルダーの更新日時は #1486 の
-    /// `preserve_dir_timestamps` が扱う別の話で、そちらはサーバーサイド転送では宛先の実 id を
-    /// 持てないため意図的に外してある。
+    /// **Folders are excluded** (returns `None`). The modification time of a transferred folder
+    /// is a separate matter handled by #1486's `preserve_dir_timestamps`, and it is
+    /// intentionally left out because a server-side transfer cannot hold the destination's real
+    /// id.
     ///
-    /// **ベストエフォート**。取得に失敗しても `None` を返して転送は続ける——バイトはこれから
-    /// 運ぶのに、日時の材料が揃わないことを理由に転送そのものを失敗させるのは筋が違う
-    /// （`transfer_timestamps::apply_modified` の扱いに揃える）。
+    /// **Best effort.** Even if the fetch fails, it returns `None` and the transfer continues —
+    /// it is off the mark to fail the transfer itself on the grounds that the date-and-time
+    /// material is incomplete when the bytes are about to be carried anyway (aligned with the
+    /// treatment of `transfer_timestamps::apply_modified`).
     async fn source_modified(&self, http: &CloudHttp<'_>, src: &Path) -> Option<SystemTime> {
         let item = self.declared_metadata(http, src).await?;
         if item.is_dir() {
@@ -1053,11 +1168,12 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
         item.last_modified
     }
 
-    /// 更新日時のために 1 往復払ってよいかを見て、よければメタデータを引く（#1835 / #1845）。
+    /// Checks whether one round trip may be paid for the modification time, and if so fetches the
+    /// metadata (#1835 / #1845).
     ///
-    /// 値を集める往復が無駄になる provider は
-    /// [`needs_source_modified`](Self::needs_source_modified) で先に断つ。取得の失敗は `None`
-    /// （ベストエフォート）。
+    /// A provider for which the round trip to collect the value would be wasted is turned away
+    /// first by [`needs_source_modified`](Self::needs_source_modified). A fetch failure is `None`
+    /// (best effort).
     async fn declared_metadata(&self, http: &CloudHttp<'_>, path: &Path) -> Option<FileItem> {
         if !self.needs_source_modified() {
             return None;
@@ -1065,16 +1181,18 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
         self.provider.get_metadata(http, path).await.ok()
     }
 
-    /// この provider が更新日時の書き換えを**受け付けるか**（#1835 / #1845 / #1844）。
+    /// Whether this provider **accepts** rewriting the modification time (#1835 / #1845 / #1844).
     ///
-    /// **[`CloudProvider::timestamp_change_support`] を読む腕はここ 1 本だけ**にする。宣言のたびに
-    /// 呼び出し側へ条件が散ると、片方だけ直した日に食い違う。ここに「Google Drive か」のような
-    /// provider 種別の検査を足すと、`transfer_timestamps::dest_accepts_timestamps` と同じ規則が
-    /// 2 か所へ割れる。
+    /// **Make this the only arm that reads [`CloudProvider::timestamp_change_support`].** If the
+    /// condition is scattered to the callers at every declaration, they drift apart on the day
+    /// only one is fixed. Adding a check of the provider kind such as "is it Google Drive" here
+    /// would split the same rule as `transfer_timestamps::dest_accepts_timestamps` into two
+    /// places.
     ///
-    /// **これは「書けるか」であって「値を集めるか」ではない**（#1847）。両者が一致しない
-    /// provider が出たため、値を集める腕（[`declared_metadata`] / [`declared_modified`] /
-    /// [`copy_source`]）は直接ここを見ず、[`needs_source_modified`] を通す。
+    /// **This is "can it write", not "should the value be collected"** (#1847). Since providers
+    /// appeared for which the two do not coincide, the arms that collect the value
+    /// ([`declared_metadata`] / [`declared_modified`] / [`copy_source`]) do not look here
+    /// directly but go through [`needs_source_modified`].
     ///
     /// [`declared_metadata`]: Self::declared_metadata
     /// [`declared_modified`]: Self::declared_modified
@@ -1084,21 +1202,25 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
         self.provider.timestamp_change_support() != TimestampSupport::None
     }
 
-    /// 出所の更新日時を**集める価値があるか**（#1847）。
+    /// Whether it is **worth collecting** the source's modification time (#1847).
     ///
-    /// [`accepts_timestamps`](Self::accepts_timestamps) とは**別の軸**であることに注意。あちらは
-    /// 「日時を書けるか」で、こちらは「転送・改名のために値を用意する必要があるか」。
-    /// [`CloudProvider::server_side_ops_preserve_modified_time`] が `true` の provider では
-    /// サーバーが元の値を保つので、**書けるが集める必要は無い**——`true` を返す Box が
-    /// まさにこれで、宣言は `ModifiedOnly` のまま往復は 1 回も払わない。
+    /// Note that this is a **separate axis** from [`accepts_timestamps`](Self::accepts_timestamps).
+    /// That one is "can the date and time be written", and this one is "is there a need to
+    /// prepare the value for a transfer / rename". For a provider where
+    /// [`CloudProvider::server_side_ops_preserve_modified_time`] is `true`, the server keeps the
+    /// original value, so **it can write but need not collect** — Box, which returns `true`, is
+    /// exactly this, and while its declaration stays `ModifiedOnly` it pays not a single round
+    /// trip.
     ///
-    /// **`accepts_timestamps` 側に畳んではいけない。** あちらはクロス FS の書き戻し
-    /// （`transfer_timestamps::dest_accepts_timestamps` と同じ規則）が見る宣言で、Box でも
-    /// `true` である必要がある——ローカルから運んだバイトの日時は `update_timestamps` で
-    /// 書き戻すしかなく、そこを閉じると #1827 が Box だけ効かなくなる。
+    /// **It must not be folded into the `accepts_timestamps` side.** That one is the declaration
+    /// that the cross-file-system write-back (the same rule as
+    /// `transfer_timestamps::dest_accepts_timestamps`) looks at, and it has to be `true` for Box
+    /// too — the date and time of bytes carried from local can only be written back with
+    /// `update_timestamps`, and closing that would make #1827 stop working for Box alone.
     ///
-    /// 「値を集めるか」を判断する腕は**すべてここを通す**（[`declared_metadata`] の往復も、
-    /// 既に手元にある値を載せる [`declared_modified`] も、コピーの [`copy_source`] も）。
+    /// **Every** arm that decides "whether to collect the value" goes through here (the round
+    /// trip of [`declared_metadata`], [`declared_modified`], which carries a value already in
+    /// hand, and the copy's [`copy_source`]).
     ///
     /// [`declared_metadata`]: Self::declared_metadata
     /// [`declared_modified`]: Self::declared_modified
@@ -1107,21 +1229,24 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
         self.accepts_timestamps() && !self.provider.server_side_ops_preserve_modified_time()
     }
 
-    /// 改名の前に、その項目が今持っている更新日時を採る（#1845）。
+    /// Takes the modification time the item currently has, before a rename (#1845).
     ///
-    /// [`source_modified`](Self::source_modified) と違って**フォルダーも対象**。あちらが
-    /// フォルダーを外すのはサーバーサイド転送が宛先の実 id を持てないからで、改名は既存の
-    /// 実体をそのまま指すのでその制約が無い。実測 2026-08-23: フォルダーの `PATCH {name}` も
-    /// `modifiedTime` を現在時刻へ進め、同じ body に `modifiedTime` を載せれば保たれた。
+    /// Unlike [`source_modified`](Self::source_modified), **folders are also covered**. That one
+    /// leaves folders out because a server-side transfer cannot hold the destination's real id,
+    /// and a rename points at the existing actual item as is, so it has no such constraint.
+    /// Measurement 2026-08-23: the `PATCH {name}` of a folder also advances `modifiedTime` to the
+    /// current time, and putting `modifiedTime` in the same body kept it.
     async fn rename_modified(&self, http: &CloudHttp<'_>, target: &Path) -> Option<SystemTime> {
         self.declared_metadata(http, target).await?.last_modified
     }
 
-    /// 別名で移すときだけ [`source_modified`](Self::source_modified) を通す（#1835）。
+    /// Goes through [`source_modified`](Self::source_modified) only when moving under another
+    /// name (#1835).
     ///
-    /// 名前を変えない移動は既存オブジェクトの付け替えだけで日時が動かないので、出所を引く
-    /// 往復は無駄になる。**日時が動く操作にだけ費用を払う**という線を、`move_all` の腕の中に
-    /// 埋めずにここで 1 か所にする。
+    /// A move that does not change the name is only re-linking an existing object and does not
+    /// move the date and time, so the round trip to fetch the source would be wasted. The line
+    /// "**pay the cost only for operations that move the date and time**" is made a single place
+    /// here rather than buried inside the arms of `move_all`.
     async fn renamed_move_modified(
         &self,
         http: &CloudHttp<'_>,
@@ -1153,7 +1278,8 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
                 return Err(AppError::OperationCancelled);
             }
             let name = self.provider.item_name(src, names, i);
-            // 宛先で名乗る名前（#1479）。理由は `copy_all` と同じ。
+            // The name it goes by at the destination (#1479). The reason is the same as in
+            // `copy_all`.
             let dest_name = crate::domain::file_system::dest_name_at(dest_names, i, &name);
             match self
                 .prepare_transfer(&http, conflict, src, &dest_name, dest)
@@ -1164,18 +1290,22 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
                     let new_name = new_name.or_else(|| {
                         crate::domain::file_system::dest_rename_at(dest_names, i, &name)
                     });
-                    // **名前を変える移動だけ出所を引く**（#1835）。「両方残す」で別名へ移すのは
-                    // 改名でもあり、そのままだと日時が転送時刻へ進む。名前を変えない移動は
-                    // 付け替えだけなので日時は動かず、往復を払う理由が無い。集中移動（#1479）で
-                    // 名前が変わる場合も同じ理屈なので、この `new_name` の判定へ合流させてある。
+                    // **Fetch the source only for a move that changes the name** (#1835). Moving
+                    // under another name for "keep both" is also a rename, and as it stands the
+                    // date and time would advance to the transfer time. A move that does not
+                    // change the name is only re-linking, so the date and time does not move and
+                    // there is no reason to pay a round trip. The case where the name changes in
+                    // a flatten move (#1479) has the same logic, so it is merged into this
+                    // `new_name` decision.
                     let modified = self.renamed_move_modified(&http, src, &new_name).await;
                     self.provider
                         .move_one(&http, src, dest, new_name.as_deref(), modified)
                         .await?;
                 }
                 TransferPlan::Replace { temp, existing } => {
-                    // 上書きは一時名で運ぶ＝ここも改名。さらに後始末の改名がもう一度日時を
-                    // 進めるので、**運ぶ前に採った値**を `commit_replace` まで持っていく。
+                    // An overwrite is carried under a temporary name = this is a rename too.
+                    // Furthermore the rename in cleanup advances the date and time once more, so
+                    // the **value taken before carrying** is brought through to `commit_replace`.
                     let modified = self.source_modified(&http, src).await;
                     self.provider
                         .move_one(&http, src, dest, Some(&temp), modified)
@@ -1189,13 +1319,15 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
         Ok(())
     }
 
-    // ─── 衝突解決（#1153）────────────────────────────────────────────────
+    // ─── Conflict resolution (#1153) ──────────────────────────────────────────
 
-    /// 宛先の同名を検出し、ユーザーの選択に沿って**転送直前の準備まで**済ませる。
+    /// Detects an item of the same name at the destination and, following the user's choice,
+    /// completes **the preparation up to just before the transfer**.
     ///
-    /// 返り値の [`TransferPlan::Send`] が持つのは `copy_one` / `move_one` へ渡す `new_name`
-    /// （`None` なら元の名前のまま）。上書きは [`TransferPlan::Replace`] を返し、既存には
-    /// **まだ手を触れない**（後始末は [`commit_replace`](Self::commit_replace)）。
+    /// What the returned [`TransferPlan::Send`] holds is the `new_name` passed to `copy_one` /
+    /// `move_one` (`None` keeps the original name). An overwrite returns
+    /// [`TransferPlan::Replace`] and **does not touch** the existing item yet (the cleanup is
+    /// [`commit_replace`](Self::commit_replace)).
     async fn prepare_transfer(
         &self,
         http: &CloudHttp<'_>,
@@ -1209,14 +1341,16 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
         let Some(existing) = self.provider.find_existing(http, dest, name).await? else {
             return Ok(TransferPlan::Send(None));
         };
-        // 見つかった「既存」が転送元自身なら、それは同じフォルダーへの転送＝何も起きない
-        // 組み合わせなので飛ばす。ここで尋ねて上書きに進むと、上書きの後始末が
-        // **コピー元を消す**ことになる（Google Drive の削除は trash を経由しないので
-        // 取り返しがつかない）。
+        // If the "existing" item that was found is the transfer source itself, that is a transfer
+        // into the same folder = a combination where nothing happens, so skip it. If we asked here
+        // and proceeded to overwrite, the cleanup of the overwrite would **delete the copy
+        // source** (Google Drive's deletion does not go through the trash, so it cannot be
+        // undone).
         //
-        // UI 側の no-op ガード（`domain::drop_target::is_redundant_transfer`）は
-        // `src.parent()` と宛先を比べるため、パスから親を導けないフラット id 系
-        // （Box / Google Drive）では素通りする。つまりここが最後の砦になる。
+        // The UI-side no-op guard (`domain::drop_target::is_redundant_transfer`) compares
+        // `src.parent()` with the destination, so it lets the flat-id kinds (Box / Google Drive),
+        // whose parent cannot be derived from the path, slip through. In other words this is the
+        // last bastion.
         if self.provider.is_same_item(src, &existing.path) {
             return Ok(TransferPlan::Skip);
         }
@@ -1225,15 +1359,17 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
             .await;
         match conflict.resolve(&info) {
             ConflictResolution::Overwrite => {
-                // 簡易REST三種はいずれも Graph の `@microsoft.graph.conflictBehavior=replace`
-                // に相当する指定を持たない（Dropbox の copy_v2 / move_v2 は `autorename` だけ、
-                // Box の copy は 409、Google Drive は同名を許して二重に作る）。上書きは
-                // 「一時名で転送 → 既存を消す → 目的の名前へ直す」の 3 手で実現する。
+                // None of the three simple REST services has a specification equivalent to Graph's
+                // `@microsoft.graph.conflictBehavior=replace` (Dropbox's copy_v2 / move_v2 have
+                // only `autorename`, Box's copy gives 409, and Google Drive allows the same name
+                // and creates a duplicate). An overwrite is realized in 3 steps: "transfer under a
+                // temporary name → delete the existing item → rename to the target name".
                 //
-                // フォルダー同士だけは投げる前に止める。ここで消せるのは**既存フォルダーの
-                // 中身ごと**で、Explorer やクロス FS コピー（`cross_fs_copy_items`）の
-                // 「マージして中のファイルごとに尋ねる」とは結果が別物になってしまうため
-                // （Graph 側で同じ判断をした #1102 / #1124 と揃える）。
+                // Only folder-onto-folder is stopped before sending. What could be deleted here is
+                // the **existing folder along with its contents**, and the result would differ
+                // from the "merge and ask for each file inside" of Explorer and the cross-file-
+                // system copy (`cross_fs_copy_items`) (aligned with #1102 / #1124, where the same
+                // decision was made on the Graph side).
                 if existing.is_dir() {
                     return Err(AppError::OverwriteUnsupported(name.to_string()));
                 }
@@ -1250,13 +1386,15 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
         }
     }
 
-    /// 競合ダイアログへ渡す比較材料を組み立てる（#801）。
+    /// Builds the comparison material handed to the conflict dialog (#801).
     ///
-    /// 宛先側は競合検出でもう取れているので、増えるのはコピー元の 1 往復だけ。それも走るのは
-    /// **尋ねるときだけ**——「すべて〜」が確定した後は
-    /// [`ConflictResolver::needs_conflict_info`](crate::domain::job_ui::ConflictResolver::needs_conflict_info) が
-    /// `false` になり、名前だけの `ConflictInfo` を返して往復を省く（省かないと多数選択で
-    /// 件数ぶん無駄に払う）。取得に失敗しても名前だけで尋ねられるよう、空の側へ倒す。
+    /// The destination side has already been obtained by conflict detection, so all that is added
+    /// is one round trip for the copy source. Even that runs **only when asking** — after an
+    /// "All …" choice is settled,
+    /// [`ConflictResolver::needs_conflict_info`](crate::domain::job_ui::ConflictResolver::needs_conflict_info)
+    /// becomes `false` and returns a `ConflictInfo` with only the name, skipping the round trip
+    /// (without skipping it, a large selection would pay for nothing once per item). It leans
+    /// toward the empty side so that it can ask with only the name even if the fetch fails.
     async fn conflict_info_for(
         &self,
         http: &CloudHttp<'_>,
@@ -1280,35 +1418,43 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
                 .unwrap_or_default(),
             ConflictSide::of(existing),
         )
-        // `find_existing` は provider の `name_equivalence` で畳んで引き当てるため、
-        // `existing` の実表記は `name` と違いうる（Box の `Test.txt` ↔ `tèst.txt` #1186）。
-        // 上書きで消えるのは `existing` のほうなので、その実名を添える。
+        // `find_existing` looks up by folding with the provider's `name_equivalence`, so the
+        // actual spelling of `existing` can differ from `name` (Box's `Test.txt` ↔ `tèst.txt`
+        // #1186). What gets deleted by an overwrite is `existing`, so its real name is attached.
         .with_dest_name(&existing.name)
     }
 
-    /// 上書きの後始末: 一時名で置いた新しい実体を、目的の名前へ据える（#1153）。
+    /// Cleanup of an overwrite: sets the new actual item placed under the temporary name to the
+    /// target name (#1153).
     ///
-    /// **既存を消すのはここまで来てから**——転送より先に消すと、転送が認証切れ・通信障害・
-    /// quota などで失敗したときに既存だけが失われる（Google Drive の削除は trash を経由しない
-    /// ので取り返しがつかない）。上書きの承認は「転送に失敗したら消えてよい」の承認ではない。
+    /// **The existing item is deleted only after reaching here** — deleting it before the
+    /// transfer would lose only the existing item if the transfer fails because of expired
+    /// authentication, a network failure, quota, etc. (Google Drive's deletion does not go
+    /// through the trash, so it cannot be undone). Approving an overwrite is not approving "it
+    /// may vanish if the transfer fails".
     ///
-    /// 途中で失敗しても**どの段階でも実体は残る**: 削除に失敗すれば新旧の 2 つが残り、改名に
-    /// 失敗すれば新しい実体が一時名のまま残る。いずれもエラーを返して呼び出し元へ伝える。
+    /// Even if it fails midway, **an actual item remains at every stage**: if the deletion fails,
+    /// both the new and the old remain, and if the rename fails, the new actual item remains
+    /// under the temporary name. Either way the error is returned and conveyed to the caller.
     ///
-    /// 一時名から実体を引き直すのは、`copy_one` / `move_one` が生成物のパス / id を返さないため
-    /// （フラット id 系では合成できない）。`temp` は宛先で一意なので取り違えは起きない。
+    /// The actual item is looked up again from the temporary name because `copy_one` / `move_one`
+    /// do not return the path / id of the product (it cannot be composed for the flat-id kinds).
+    /// `temp` is unique at the destination, so no mix-up occurs.
     ///
-    /// `modified` は**出所の更新日時**（#1835）。最後の改名は名前を載せた要求なので、渡さないと
-    /// 転送で揃えた日時をここで現在時刻へ進めてしまう——「同じコピーなのに、宛先に同名が
-    /// 有るかどうかで結果が変わる」ことになる。[`CloudProvider::rename`] が同じ要求に載せるので
-    /// 往復は増えない（#1845 より前は改名のあとに `update_modified_time` を撃つ 2 往復だった）。
+    /// `modified` is **the modification time of the source** (#1835). The last rename is a
+    /// request carrying a name, so without passing it the date and time aligned by the transfer
+    /// would be advanced to the current time here — "the same copy would give a different result
+    /// depending on whether the destination has an item of the same name".
+    /// [`CloudProvider::rename`] carries it in the same request, so no round trip is added
+    /// (before #1845 it was 2 round trips, firing `update_modified_time` after the rename).
     ///
-    /// **`modified` は転送より前に採ったもの**でなければならない。「改名の直前に置かれている
-    /// 実体を観測すればよい」は**移動では成り立たない**——一時名での移動は `move_one` が
-    /// `name` を同じ PATCH に載せるので、**運び終えた時点でもう日時は飛んでいる**（実測: 実
-    /// アカウントで上書き移動が転送時刻になった。モックは自分が書いた日時を返すので、この
-    /// 食い違いは原理的に出ない）。移動そのものが日時を保つこと（親の付け替えだけの PATCH）と
-    /// 混同しないこと。
+    /// **`modified` must be one taken before the transfer.** "It is enough to observe the actual
+    /// item sitting right before the rename" **does not hold for a move** — for a move under the
+    /// temporary name, `move_one` puts `name` in the same PATCH, so **the date and time is
+    /// already gone at the moment the carrying finishes** (measurement: on a real account, an
+    /// overwrite move ended up with the transfer time. A mock returns the date and time it wrote
+    /// itself, so this discrepancy cannot arise in principle). Do not confuse it with the fact
+    /// that a move by itself keeps the date and time (a PATCH that only re-links the parent).
     async fn commit_replace(
         &self,
         http: &CloudHttp<'_>,
@@ -1330,10 +1476,11 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
         Ok(())
     }
 
-    /// 「両方残す」で使う宛先名を解決する（#801）。
+    /// Resolves the destination name used for "keep both" (#801).
     ///
-    /// 名前の規則（`foo.txt` → `foo~1.txt`）は `application::unique_name` の単一ソースを使い、
-    /// クロス FS コピーと同じ名前が出るようにする。
+    /// The naming rule (`foo.txt` → `foo~1.txt`) uses the single source of
+    /// `application::unique_name`, so that the same name comes out as in a cross-file-system
+    /// copy.
     async fn keep_both_name(
         &self,
         http: &CloudHttp<'_>,
@@ -1348,10 +1495,11 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
         ))
     }
 
-    /// 上書きで一時的に使う宛先名を解決する（#1153）。
+    /// Resolves the destination name used temporarily for an overwrite (#1153).
     ///
-    /// `foo.txt` → `foo.txt.nextfiler-replacing`（埋まっていれば ` (2)` … と進む）。見えても
-    /// 何かは分かる名前にしてあるのは、改名の前で失敗するとこの名前のまま残るため。
+    /// `foo.txt` → `foo.txt.nextfiler-replacing` (if taken, it goes on to ` (2)` …). It is given
+    /// a name from which one can tell what it is even if seen, because if it fails before the
+    /// rename it remains under this name.
     async fn replacement_name(
         &self,
         http: &CloudHttp<'_>,
@@ -1366,10 +1514,12 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
         ))
     }
 
-    /// 宛先フォルダー直下の名前を、FS の同一性規則で正規化した集合として集める。
+    /// Collects the names directly under the destination folder as a set normalized by the file
+    /// system's name-equivalence rule.
     ///
-    /// 判定に同期の `name_exists` を使えないため（ここは非同期文脈で、`block_on_async` の
-    /// 入れ子はハングする）、宛先フォルダーを 1 度だけ列挙する。
+    /// The synchronous `name_exists` cannot be used for the decision (this is an asynchronous
+    /// context, and nesting `block_on_async` hangs), so the destination folder is enumerated
+    /// exactly once.
     async fn taken_names(
         &self,
         http: &CloudHttp<'_>,
@@ -1394,17 +1544,19 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
     }
 }
 
-/// 上書きで一時的に付ける名前の接尾辞（[`RestCloudFileSystem::replacement_name`]）。
+/// The suffix of the name given temporarily for an overwrite
+/// ([`RestCloudFileSystem::replacement_name`]).
 const REPLACING_SUFFIX: &str = ".nextfiler-replacing";
 
-/// [`ProgressInfo`] を組み立てて進捗コールバックへ渡す（件数ベース、バイトは 0）。
+/// Builds a [`ProgressInfo`] and passes it to the progress callback (count-based, bytes are 0).
 ///
-/// `processed` は**宛先で処理し終えた項目の走行合計**で、呼び出し側が数える（#1844）。
-/// 「何件目か」を渡して中で `+ 1` しないのは、階層再現コピー
-/// （[`RestCloudFileSystem::copy_tree`]）がトップレベル 1 件の中で複数の項目を作るため——
-/// ここで `index + 1` に固定すると、フォルダー 1 個のコピーが最後まで `processed_items == 0` の
-/// ままになり、**進捗ダイアログが最後まで現れない**（表示の条件が
-/// `processed_items > 0 || total_bytes > 0` で、サーバーサイド転送にはバイトが無い）。
+/// `processed` is **the running total of items finished being processed at the destination**,
+/// counted by the caller (#1844). It does not take "which item it is" and add `+ 1` inside
+/// because the hierarchy-preserving copy ([`RestCloudFileSystem::copy_tree`]) creates several
+/// items within one top-level item — if it were fixed to `index + 1` here, the copy of one folder
+/// would stay at `processed_items == 0` to the end, and **the progress dialog would not appear
+/// until the end** (the display condition is `processed_items > 0 || total_bytes > 0`, and a
+/// server-side transfer has no bytes).
 fn emit_progress(
     callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
     name: &str,
@@ -1423,67 +1575,79 @@ fn emit_progress(
     }
 }
 
-/// コピー中の進捗の座標（#1844）。
+/// The coordinates of progress during a copy (#1844).
 ///
-/// `total` はトップレベル件数のままで、`processed` は**宛先に作った項目**を数える。階層再現では
-/// トップレベル 1 件が器と配下ぶんの複数項目を作るので `processed` が `total` を超えうるが、
-/// これはストリーミング経路（`job_manager::copy_one_item` が配下のファイルごとに
-/// `processed_items` を進める）が既に採っている数え方と同じ。木の総数を先に知るには配下を
-/// 丸ごと 1 度余計に列挙するしかなく、同一アカウント内のコピーで最も高い費用がそれになる。
+/// `total` stays the top-level count, and `processed` counts **the items created at the
+/// destination**. In hierarchy preservation one top-level item creates several items — the
+/// container and those beneath it — so `processed` can exceed `total`, but this is the same way
+/// of counting that the streaming route already takes (`job_manager::copy_one_item` advances
+/// `processed_items` for each file beneath). Knowing the total of the tree beforehand would
+/// require enumerating everything beneath one extra time, and that would be the highest cost in
+/// a copy within the same account.
 struct CopyProgress<'a> {
     callback: Option<&'a (dyn Fn(ProgressInfo) + Send + Sync)>,
     processed: usize,
     total: usize,
 }
 
-/// コピー 1 操作ぶんの文脈（#1844）。
+/// The context for one copy operation (#1844).
 ///
-/// 階層再現は木の深さぶん再帰するので、引き回す物を**1 つにまとめて再帰の呼び出しを短く保つ**。
+/// Hierarchy preservation recurses as deep as the tree, so what is passed around is **gathered
+/// into one to keep the recursive calls short**.
 struct CopyCtx<'a> {
-    /// 1 操作につき 1 回だけ取ったトークンを使い回す HTTP コンテキスト。
+    /// The HTTP context that reuses the token obtained once per operation.
     http: &'a CloudHttp<'a>,
     progress: CopyProgress<'a>,
     cancel: Option<&'a AtomicBool>,
-    /// この操作で作った器（[`RestCloudFileSystem::copy_tree`] の終端条件）。
+    /// The containers created by this operation (the termination condition of
+    /// [`RestCloudFileSystem::copy_tree`]).
     ///
-    /// **トップレベル項目をまたいで積み続ける。** ここに載るのはこの操作が新しく作った実体
-    /// だけで、転送が始まる前から在った項目は決して一致しない——つまり「開始時点のスナップ
-    /// ショットを運ぶ」という規則が、選択が複数件でもそのまま保たれる。
+    /// **It keeps accumulating across top-level items.** What goes in here is only the actual
+    /// items this operation newly created, and items that existed before the transfer started
+    /// never match — that is, the rule "carry a snapshot at the start" is kept as is even when
+    /// the selection has several items.
     reproduced: Vec<PathBuf>,
-    /// 作った器の `(実 id, 出所の更新日時)`（#1854）。**親が必ず子より先**に並ぶ
-    /// （器を作ってから配下へ降りるため）。
+    /// The `(real id, source's modification time)` of the containers created (#1854). **A parent
+    /// always comes before its children** (because the container is created before descending
+    /// beneath).
     ///
-    /// 積むだけで**ここでは書き戻さない**。書き戻すのは設定
-    /// `file_operations.preserve_dir_timestamps` を見るジョブ層で、この値は
-    /// [`NativeCopyOutcome::reproduced_dir_times`] としてそこへ渡る。往復は増えない
-    /// ——器を作るために元から引いているメタデータと、配下の列挙が返した値をそのまま使う。
+    /// It only accumulates and **does not write back here**. What writes back is the job layer,
+    /// which looks at the setting `file_operations.preserve_dir_timestamps`, and this value is
+    /// handed there as [`NativeCopyOutcome::reproduced_dir_times`]. No round trip is added — it
+    /// uses the metadata that was fetched anyway to create the container and the values returned
+    /// by the enumeration of the items beneath.
     ///
     /// [`NativeCopyOutcome::reproduced_dir_times`]:
     ///     crate::domain::file_system::NativeCopyOutcome::reproduced_dir_times
     dir_times: Vec<(PathBuf, SystemTime)>,
-    /// **今降りている経路の祖先**（[`RestCloudFileSystem::copy_tree`] の循環ガード、#1869）。
+    /// **The ancestors of the route currently being descended** (the cycle guard of
+    /// [`RestCloudFileSystem::copy_tree`], #1869).
     ///
-    /// [`reproduced`](Self::reproduced) では足りない。あちらに載るのは*この操作が作った*実体
-    /// だけで、**元から在る循環**——フォルダー A の中に A を指すショートカットが在る形——は
-    /// 1 件も一致しない。フラット id 系は包含関係を持てないので、S3 のように「宛先が出所の
-    /// 配下か」を入口で弾くこともできない（#1844）。そこで祖先を控えて、**自分の祖先へ
-    /// 降りようとしたら**飛ばす。
+    /// [`reproduced`](Self::reproduced) is not enough. What goes in that one is only the actual
+    /// items *this operation created*, and **a cycle that already exists** — the form where
+    /// folder A contains a shortcut pointing at A — matches none of them. The flat-id kinds
+    /// cannot hold containment, so they cannot reject at the entry point "whether the destination
+    /// is beneath the source" as S3 does (#1844). So the ancestors are noted and, **if it is
+    /// about to descend into one's own ancestor**, it is skipped.
     ///
-    /// **降り終えたら降ろす**（スタック）。「この操作で一度でも降りた場所」を積みっぱなしに
-    /// すると、循環でない枝まで飛ばす——A の下に Z（さらに下に Y）と Z へのショートカットが
-    /// 在るとき、ショートカット側を降りたときに Y が既に載っていて**中身が丸ごと欠ける**。
-    /// 飛ばした結果は「コピーされなかった」だけで**エラーにならない**ので、静かに欠ける。
+    /// **Pop it when the descent is finished** (a stack). If "the places descended into even once
+    /// in this operation" were left piled up, it would also skip branches that are not cycles —
+    /// when under A there are Z (with Y further beneath) and a shortcut to Z, by the time the
+    /// shortcut side is descended into, Y is already on the list and **the contents are missing
+    /// entirely**. The result of skipping is merely "not copied" and **is not an error**, so it
+    /// goes missing silently.
     ///
-    /// 途中で `?` を返す腕は降ろさない。そこから先はこの操作自体が終わる（`copy_all` の
-    /// ループも `?` で抜ける）ので、控えが残っていても誰も見ない。
+    /// An arm that returns `?` midway does not pop. Beyond that the operation itself ends (the
+    /// `copy_all` loop also leaves via `?`), so no one looks at the note even if it remains.
     visited: Vec<PathBuf>,
-    /// 実際に送れたトップレベル項目の出所（衝突でスキップした項目は入らない。#1387）。
-    /// 途中で `Err` になっても、それまでの分は残して返す。
+    /// The sources of the top-level items that were actually sent (items skipped due to a
+    /// conflict do not go in; #1387). Even if it becomes `Err` midway, what was done up to then
+    /// is kept and returned.
     server_copied: Vec<PathBuf>,
 }
 
-/// [`RestCloudFileSystem::copy_all`] の戻り値。再現した器の `(実 id, 出所の日時)`・実際に送った
-/// トップレベル項目の出所・結果。
+/// The return value of [`RestCloudFileSystem::copy_all`]. The `(real id, source's date and time)`
+/// of the containers reproduced, the sources of the top-level items actually sent, and the result.
 type CopyAllOutcome = (
     Vec<(PathBuf, SystemTime)>,
     Vec<PathBuf>,
@@ -1491,26 +1655,27 @@ type CopyAllOutcome = (
 );
 
 impl CopyProgress<'_> {
-    /// 1 項目ぶん進めて報告する。
+    /// Advances by one item and reports.
     fn advance(&mut self, name: &str) {
         self.processed += 1;
         emit_progress(self.callback, name, self.processed, self.total);
     }
 }
 
-/// 1 件の転送を宛先の同名を見てどう投げるか（[`RestCloudFileSystem::prepare_transfer`] の結論）。
+/// How to send one transfer after looking at the same name at the destination (the conclusion of
+/// [`RestCloudFileSystem::prepare_transfer`]).
 enum TransferPlan {
-    /// 転送してよい。`Some(name)` は「両方残す」で決めた別名（#801）。
+    /// It may be transferred. `Some(name)` is the alias decided with "keep both" (#801).
     Send(Option<String>),
-    /// 上書き。まず `temp` の名前で転送し、成功したら
-    /// [`commit_replace`](RestCloudFileSystem::commit_replace) で `existing` を消して
-    /// 目的の名前へ直す。**この時点では既存にまだ手を触れていない**（#1153）。
+    /// Overwrite. First transfer under the name `temp`, and on success delete `existing` with
+    /// [`commit_replace`](RestCloudFileSystem::commit_replace) and rename to the target name.
+    /// **At this point the existing item has not been touched yet** (#1153).
     Replace { temp: String, existing: PathBuf },
-    /// この項目は飛ばす（`Skip`）。
+    /// Skip this item (`Skip`).
     Skip,
 }
 
-// ─── FileSystem トレイト実装 ───────────────────────────────────────────────
+// ─── FileSystem trait implementation ──────────────────────────────────────────
 
 impl<P: CloudProvider> FileSystem for RestCloudFileSystem<P> {
     fn list_directory(
@@ -1524,13 +1689,15 @@ impl<P: CloudProvider> FileSystem for RestCloudFileSystem<P> {
         Ok(())
     }
 
-    /// 共有リンク → 解決済みの正規パス（#1806）。**キャッシュを引くだけで往復しない。**
+    /// Sharing link → resolved canonical path (#1806). **It only consults the cache and makes no
+    /// round trip.**
     ///
-    /// 呼ぶのは `SharingUrlResolver`——ナビゲーションの確定点で、UI スレッドから走る。
-    /// ここで API を叩くと「上へ」や履歴移動のたびにネットワークが UI を止める（#881 /
-    /// #1192）。キャッシュを埋めるのは列挙（[`Self::resolve_sharing_path`]）だけで、一覧に
-    /// 失敗したときは埋まらない——そのときは共有リンクのままの値が残るが、`parent()` /
-    /// `join()` がそれを不透明な locator として扱うので壊れない（#1796 / #1808）。
+    /// The caller is `SharingUrlResolver` — the confirmation point of navigation, which runs on
+    /// the UI thread. If the API were hit here, the network would stall the UI on every "Up" or
+    /// history move (#881 / #1192). Only enumeration ([`Self::resolve_sharing_path`]) fills the
+    /// cache, and it is not filled when the listing fails — in that case the value stays as the
+    /// sharing link, but `parent()` / `join()` treat it as an opaque locator, so nothing breaks
+    /// (#1796 / #1808).
     fn resolve_canonical_path(&self, path: &Path) -> Option<PathBuf> {
         let url = path.to_string_lossy();
         if !P::is_sharing_url(url.as_ref()) {
@@ -1546,11 +1713,12 @@ impl<P: CloudProvider> FileSystem for RestCloudFileSystem<P> {
         self.try_exists(path).unwrap_or(false)
     }
 
-    /// `get_metadata` の失敗を「無い」に畳まない（#2139）。「無い」は各 provider が
-    /// `PathNotFound` に写している（Google Drive は `fetch_drive_file` の 404 と `get_metadata`
-    /// のごみ箱内 `trashed: true`（#2165）、Dropbox は 409 `path/not_found`、Box は全族 404 の
-    /// `item_not_found`）ので、それだけ `Ok(false)`。
-    /// トークン取得の失敗・通信断・認証切れは `Err` のまま上げる。
+    /// Does not fold a `get_metadata` failure into "does not exist" (#2139). "Does not exist" is
+    /// mapped to `PathNotFound` by each provider (Google Drive: the 404 of `fetch_drive_file` and
+    /// the in-trash `trashed: true` of `get_metadata` (#2165); Dropbox: 409 `path/not_found`; Box:
+    /// the 404 `item_not_found` of every family), so only that gives `Ok(false)`.
+    /// A token-fetch failure, a network drop and expired authentication are raised as `Err` as
+    /// they are.
     fn try_exists(&self, path: &Path) -> Result<bool, AppError> {
         exists_from_lookup(block_on_async(async {
             let token = self.get_token()?;
@@ -1563,24 +1731,26 @@ impl<P: CloudProvider> FileSystem for RestCloudFileSystem<P> {
         Ok(vec![])
     }
 
-    /// **境界パスの綴りは表示名ではない**ので、名前は出せないと表明する（#1791）。
+    /// **The spelling of a boundary path is not a display name**, so it declares that it cannot
+    /// give a name (#1791).
     ///
-    /// この基盤が受け取るパスは 2 種類あって、どちらも見せられる形ではない——
-    /// フラット ID のクラウド（Google Drive / Box）は `to_fs_path()` が返す**裸の id**、
-    /// 階層 URL のクラウド（Dropbox）は各セグメントが**パーセントエンコード済み**の URL。
-    /// トレイトの既定実装（`Path::file_name()`）はどちらもそのまま返してしまい、タブに
-    /// `%E6%97%A5%E6%9C%AC%E8%AA%9E` や `0` が出る。
+    /// The paths this foundation receives are of 2 kinds, and neither is in a showable form —
+    /// the flat-ID clouds (Google Drive / Box) have the **bare id** that `to_fs_path()` returns,
+    /// and the hierarchical-URL cloud (Dropbox) has a URL whose segments are each
+    /// **percent-encoded**. The trait's default implementation (`Path::file_name()`) returns
+    /// either as is, and the tab shows `%E6%97%A5%E6%9C%AC%E8%AA%9E` or `0`.
     ///
-    /// 実名を持っているのはドメイン側で、`VirtualPath::file_name()` が id チェーンの
-    /// 表示名も復号済みセグメントも既に返せる。`None` を返して**呼び出し元をそちらへ
-    /// 落とす**のが、この基盤に乗る全サービス（＝これから増えるものも含む）を一度に
-    /// 塞ぐ形になる。
+    /// It is the domain side that holds the real name, and `VirtualPath::file_name()` can already
+    /// return both the display names of the id chain and the decoded segments. Returning `None`
+    /// and **dropping the caller down to that** closes off, at once, every service that rides on
+    /// this foundation (including those to be added from now on).
     fn get_display_name(&self, _path: &Path) -> Option<String> {
         None
     }
 
-    /// 名前の同一性規則は provider の宣言をそのまま公開する（#970 / #1153）。衝突検出と
-    /// 一意名の解決も同じ宣言を見るので、判定がここと食い違うことはない。
+    /// The name-equivalence rule exposes the provider's declaration as is (#970 / #1153). Conflict
+    /// detection and unique-name resolution also look at the same declaration, so the decision
+    /// never disagrees with this.
     fn name_equivalence(&self) -> NameEquivalence {
         self.provider.name_equivalence()
     }
@@ -1603,26 +1773,29 @@ impl<P: CloudProvider> FileSystem for RestCloudFileSystem<P> {
         Some(self)
     }
 
-    /// 本体バイトを持たない項目の変換書き出しに対応する（#1874）。実際に変換するかは項目
-    /// ごとに provider の [`CloudProvider::export_plan`] が決め、Dropbox / Box は常に `None`
-    /// を返す（＝どの項目もそのまま運ぶ）。
+    /// Supports converted export of items that have no body bytes (#1874). Whether to actually
+    /// convert is decided per item by the provider's [`CloudProvider::export_plan`], and
+    /// Dropbox / Box always return `None` (= every item is carried as is).
     ///
-    /// 能力の宣言を provider ごとに分けないのは、**同じ答えを返す 2 つ目の綴りを作らない**
-    /// ため（#1842）。「この FS は変換しうるか」は「この項目の計画は在るか」を全項目について
-    /// 集めた答えでしかなく、後者が単一ソースになる。
+    /// The declaration of the capability is not split per provider so as **not to create a second
+    /// spelling that returns the same answer** (#1842). "Might this file system convert?" is
+    /// merely the answer gathered from "does this item have a plan?" over all items, and the
+    /// latter is the single source.
     fn as_exportable(&self) -> Option<&dyn crate::domain::file_system::ExportableFileSystem> {
         Some(self)
     }
 
-    /// サーバーサイド検索に対応する（#1301）。実際に引き受けるかは provider の
-    /// [`CloudProvider::supports_search`] 次第で、偽なら呼び出し元は再帰走査へ落ちる。
+    /// Supports server-side search (#1301). Whether it actually takes it depends on the
+    /// provider's [`CloudProvider::supports_search`], and if false the caller falls to the
+    /// recursive traversal.
     fn as_searchable(&self) -> Option<&dyn SearchableFileSystem> {
         Some(self)
     }
 
-    /// OS シェルで直接実行できない代わりに、ブラウザー経由の外部オープンに対応する（#858）。
-    /// 実際に URL を出せるかは provider の [`CloudProvider::browser_url`] 次第で、
-    /// 出せない場合は実行時に「開く先が無い」旨が通知される。
+    /// Instead of being directly executable in the OS shell, supports external open via the
+    /// browser (#858). Whether a URL can actually be produced depends on the provider's
+    /// [`CloudProvider::browser_url`], and if it cannot, a notice that "there is nowhere to open"
+    /// is given at execution time.
     fn as_web_openable(&self) -> Option<&dyn crate::domain::file_system::WebOpenableFileSystem> {
         Some(self)
     }
@@ -1632,7 +1805,7 @@ impl<P: CloudProvider> FileSystem for RestCloudFileSystem<P> {
     }
 }
 
-// ─── WebOpenableFileSystem トレイト実装（#858）────────────────────────────
+// ─── WebOpenableFileSystem trait implementation (#858) ────────────────────────
 
 impl<P: CloudProvider> crate::domain::file_system::WebOpenableFileSystem
     for RestCloudFileSystem<P>
@@ -1642,12 +1815,12 @@ impl<P: CloudProvider> crate::domain::file_system::WebOpenableFileSystem
     }
 }
 
-// ─── ExportableFileSystem トレイト実装（#1874）────────────────────────────
+// ─── ExportableFileSystem trait implementation (#1874) ────────────────────────
 
 impl<P: CloudProvider> ExportableFileSystem for RestCloudFileSystem<P> {
-    /// 往復を伴わない純粋な写像。トークンも取らない——`export_plan` は
-    /// `copy_one_item` がファイル 1 件ごとに呼ぶので、ここで認証を触ると**変換の対象で
-    /// ないファイルにも**その分の待ちが乗る。
+    /// A pure mapping with no round trip. It does not even take a token — `export_plan` is
+    /// called by `copy_one_item` for every file, so touching authentication here would put that
+    /// wait **even on files that are not subject to conversion**.
     fn export_plan(&self, name: &str, subkind: Option<ItemSubkind>) -> Option<ExportPlan> {
         self.provider.export_plan(name, subkind)
     }
@@ -1663,24 +1836,27 @@ impl<P: CloudProvider> ExportableFileSystem for RestCloudFileSystem<P> {
     }
 }
 
-// ─── SearchableFileSystem トレイト実装（#1301）────────────────────────────
+// ─── SearchableFileSystem trait implementation (#1301) ────────────────────────
 
 impl<P: CloudProvider> SearchableFileSystem for RestCloudFileSystem<P> {
     fn supports_search(&self, base: &Path, query: &SearchQuery) -> bool {
-        // 空フォルダー条件（#941）は配下の再帰的な構成を見ないと決まらず、どのサービスの
-        // 検索 API でも表現できない。provider の宣言以前にここで落とす。
+        // The empty-folder condition (#941) cannot be decided without looking at the recursive
+        // structure beneath, and no service's search API can express it. Reject it here, before
+        // the provider's declaration.
         !query.empty_folders && self.provider.supports_search(base, query)
     }
 
-    /// ページを 1 つ取るたびに `sink` へ流し、キャンセルを見る。
+    /// Streams to the `sink` each time one page is fetched, and checks for cancellation.
     ///
-    /// 全ページを溜めてから返す [`list_all`](RestCloudFileSystem::list_all) と違うのは、検索が
-    /// 「いつ終わるか分からない長い列挙」だから。逐次表示とページ境界でのキャンセルは
-    /// 再帰走査（#652）が既に持っている性質で、サーバーサイドへ移して失うわけにはいかない。
+    /// The difference from [`list_all`](RestCloudFileSystem::list_all), which accumulates all
+    /// pages before returning, is that search is "a long enumeration whose end is unknown".
+    /// Incremental display and cancellation at page boundaries are properties the recursive
+    /// traversal (#652) already has, and we cannot afford to lose them by moving to the server
+    /// side.
     ///
-    /// ページごとに `block_on_async` を回すのは、`ListingSink` が `Send` ではなく非同期
-    /// ブロックへ持ち込めないため。トークンもページごとに取り直すが、`get_token()` は
-    /// キャッシュ済みトークンを返すだけなので往復は増えない。
+    /// `block_on_async` is run per page because `ListingSink` is not `Send` and cannot be carried
+    /// into an asynchronous block. The token is also re-obtained per page, but `get_token()` only
+    /// returns the cached token, so no round trip is added.
     fn search(
         &self,
         base: &Path,
@@ -1710,7 +1886,7 @@ impl<P: CloudProvider> SearchableFileSystem for RestCloudFileSystem<P> {
     }
 }
 
-// ─── WritableFileSystem トレイト実装 ──────────────────────────────────────
+// ─── WritableFileSystem trait implementation ──────────────────────────────────
 
 impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
     fn create_dir_impl(
@@ -1753,15 +1929,18 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
         })?
     }
 
-    /// 改名しても更新日時は動かさない（#1845）。
+    /// A rename does not move the modification time (#1845).
     ///
-    /// ローカル・SFTP・FTP・WebDAV の改名は更新日時を変えないのに、名前を載せた要求を更新と
-    /// みなす FS がある（実測 2026-08-23: Google Drive）。**同じ F2 の結果が FS によって割れる**
-    /// のを、現在値を先に採って同じ要求へ載せることで揃える。
+    /// A rename on local, SFTP, FTP and WebDAV does not change the modification time, yet some
+    /// file systems treat a request carrying a name as an update (measurement 2026-08-23: Google
+    /// Drive). **The result of the same F2 splitting depending on the file system** is aligned by
+    /// taking the current value first and carrying it in the same request.
     ///
-    /// 往復が 1 回増えるのは [`CloudProvider::timestamp_change_support`] が `None` 以外の
-    /// provider だけ（判定は [`rename_modified`](Self::rename_modified) の 1 本）。
-    /// 現在値が読めなくても改名そのものは通す——名前を変えられないほうが利用者の損が大きい。
+    /// The extra round trip applies only to providers whose
+    /// [`CloudProvider::timestamp_change_support`] is other than `None` (the decision is the
+    /// single [`rename_modified`](Self::rename_modified)). Even if the current value cannot be
+    /// read, the rename itself goes through — not being able to change the name is the bigger
+    /// loss for the user.
     fn rename(&self, target: &Path, new_name: &str, _owner: Option<isize>) -> Result<(), AppError> {
         block_on_async(async {
             let token = self.get_token()?;
@@ -1773,7 +1952,8 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
         })?
     }
 
-    /// 恒久削除の可否は provider の削除 API 次第（#862）。宣言は provider へ委譲する。
+    /// Whether permanent deletion is possible depends on the provider's deletion API (#862). The
+    /// declaration is delegated to the provider.
     fn supports_permanent_delete(&self) -> bool {
         self.provider.deletes_permanently()
     }
@@ -1786,17 +1966,19 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&AtomicBool>,
     ) -> Result<Vec<TrashedItem>, AppError> {
-        // 復元の鍵を返せるのは `trashes_restorably` の provider だけ（鍵は元パスと別物になりうる）。
-        // それ以外は空 Vec を返す（Undo 対象外）。
+        // Only a provider that is `trashes_restorably` can return restore keys (a key can differ
+        // from the original path). Others return an empty Vec (not subject to Undo).
         let (outcome, result) =
             self.delete_items_partial(paths, names, owner, progress_callback, cancellation_token);
         result.map(|()| outcome.trashed)
     }
 
-    /// 失敗しても消せた分の実績を返す（#1764）。復元の材料（ごみ箱内パス）を持てるのは
-    /// `trashes_restorably` の provider だけ（#2712。鍵は元パスと別物になりうる）。
-    /// それ以外は「消えたか」の印だけ——それでも要るのは、サーバー側ごみ箱へ移った実体が
-    /// 履歴から落ちると直後の `Z` が一つ前の無関係な操作を取り消すから。
+    /// Even on failure, returns the results of what could be deleted (#1764). Only a provider that
+    /// is `trashes_restorably` can hold the material for restoring (the path inside the trash;
+    /// #2712; a key can differ from the original path). Others have only the mark of "did it
+    /// disappear" — even that is needed because if the actual items that moved to the server-side
+    /// trash dropped out of the history, the `Z` right after would undo the previous unrelated
+    /// operation.
     fn delete_items_partial(
         &self,
         paths: &[PathBuf],
@@ -1812,12 +1994,14 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
             progress_callback,
             cancellation_token,
         )) {
-            // ランタイムを起こせなかった＝1 件も消していない。
+            // The runtime could not be started = not a single item has been deleted.
             Err(e) => (DeleteOutcome::none(), Err(e)),
             Ok((deleted, keys, result)) => {
-                // 消せた全項目が鍵を持つときだけ材料を載せる。1 件でも鍵が無ければ、その削除全体を
-                // 戻せない記録にする——一部だけ材料を載せると `undo_controller::build_delete_record`
-                // が鍵の無い項目を記録から落とし、戻せない項目が履歴から黙って消えるため。
+                // Carry the material only when every item that could be deleted has a key. If even
+                // one has no key, make the whole deletion a record that cannot be undone — if only
+                // part of the material were carried, `undo_controller::build_delete_record` would
+                // drop the keyless item from the record, and an item that cannot be restored would
+                // silently vanish from the history.
                 let all_keyed = self.provider.trashes_restorably()
                     && keys.len() == deleted.len()
                     && keys.iter().all(Option::is_some);
@@ -1841,12 +2025,14 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
         }
     }
 
-    /// `delete_all` を `permanent = true` で直接呼ぶ（#1764 / #2712）。
+    /// Calls `delete_all` directly with `permanent = true` (#1764 / #2712).
     ///
-    /// 既定実装は非 partial 版へ委譲するため**部分実績を落とす**——`Shift+Delete` で途中まで
-    /// 消えたことが履歴に載らず、直後の `Z` が一つ前の無関係な操作を取り消す。
-    /// `delete_items_partial` へ委譲してはいけない（ごみ箱送りの provider では trash に化ける）。
-    /// 恒久削除を宣言できているかの門は既定と同じくここで通す。
+    /// The default implementation delegates to the non-partial version, so it **drops partial
+    /// results** — that part of the items disappeared midway through `Shift+Delete` is not
+    /// recorded in the history, and the `Z` right after undoes the previous unrelated operation.
+    /// It must not delegate to `delete_items_partial` (for a provider that sends to the trash it
+    /// would turn into a trash). The gate for whether permanent deletion has been declared is
+    /// passed here, as in the default.
     fn delete_items_permanently_partial(
         &self,
         paths: &[PathBuf],
@@ -1876,8 +2062,9 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
         }
     }
 
-    /// 既定は `delete_items` へ委譲するため、ごみ箱送りの provider では trash に化ける。
-    /// [`Self::delete_items_permanently_partial`] の結果を返す（#2712）。
+    /// The default delegates to `delete_items`, so for a provider that sends to the trash it
+    /// would turn into a trash. Returns the result of [`Self::delete_items_permanently_partial`]
+    /// (#2712).
     fn delete_items_permanently(
         &self,
         paths: &[PathBuf],
@@ -1900,7 +2087,8 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
         self.provider.trashes_restorably()
     }
 
-    /// 各項目を `untrash_one` で戻す。失敗しても残りを続け、最初の失敗を返す（#2712）。
+    /// Restores each item with `untrash_one`. Even on failure it continues with the rest and
+    /// returns the first failure (#2712).
     fn restore_trashed(
         &self,
         items: &[TrashedItem],
@@ -1919,14 +2107,16 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
                     first_err.get_or_insert(AppError::OperationCancelled);
                     break;
                 }
-                // 実績は鍵（`trash`）で返す。履歴の照合が鍵で行われるため。
+                // The results are returned by key (`trash`), because the matching of the history is
+                // done by key.
                 match self
                     .provider
                     .untrash_one(&http, &item.src, &item.trash, cancellation_token)
                     .await
                 {
                     Ok(()) => outcome.restored.push(item.trash.clone()),
-                    // ごみ箱からも無い項目は「もう戻せない」と確定する（履歴を塞がない。#2712）。
+                    // An item that is not in the trash either is settled as "can no longer be
+                    // restored" (it does not block the history; #2712).
                     Err(e @ AppError::PathNotFound(_)) => {
                         outcome.gone.push(item.trash.clone());
                         first_err.get_or_insert(e);
@@ -1935,7 +2125,8 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
                         first_err.get_or_insert(e);
                     }
                 }
-                // 表示名の既定は元パスから引く（鍵は ID 形式のことがある）。
+                // The default display name is derived from the original path (a key may be in ID
+                // form).
                 let name = self.provider.item_name(&item.src, names, i);
                 emit_progress(progress_callback, &name, i + 1, total);
             }
@@ -1947,8 +2138,8 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
         }
     }
 
-    /// 同一アカウント内のサーバーサイドコピー。`conflict` の扱いは
-    /// [`prepare_transfer`](RestCloudFileSystem::prepare_transfer) を参照（#1153）。
+    /// Server-side copy within the same account. For the handling of `conflict`, see
+    /// [`prepare_transfer`](RestCloudFileSystem::prepare_transfer) (#1153).
     fn copy_items(
         &self,
         srcs: &[PathBuf],
@@ -1960,9 +2151,10 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&AtomicBool>,
     ) -> Result<Vec<TransferDest>, AppError> {
-        // クラウドは実宛先を捕捉できないため空 Vec を返す（Undo 対象外）。再現した器の日時
-        // （#1854）もここでは捨てる——ジョブ層が呼ぶのは
-        // [`copy_items_partial`](Self::copy_items_partial) のほうで、そちらが実体。
+        // A cloud cannot capture the real destinations, so it returns an empty Vec (not subject
+        // to Undo). The dates and times of the reproduced containers (#1854) are also discarded
+        // here — what the job layer calls is
+        // [`copy_items_partial`](Self::copy_items_partial), and that one is the real thing.
         block_on_async(self.copy_all(
             srcs,
             names,
@@ -1976,10 +2168,12 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
         .map(|()| Vec::new())
     }
 
-    /// 失敗しても再現した器の日時を返す（#1854）。ジョブ層はこちらを呼ぶ。
+    /// Returns the dates and times of the reproduced containers even on failure (#1854). The job
+    /// layer calls this one.
     ///
-    /// `dests` は空のまま——実宛先を捕捉できないのは非 partial 版と同じで、これは Undo の材料
-    /// （#560）であって日時の書き戻しとは別の話。**片方が空でももう片方は返せる**。
+    /// `dests` stays empty — being unable to capture the real destinations is the same as the
+    /// non-partial version, and this is material for Undo (#560), a separate matter from writing
+    /// back dates and times. **Even if one side is empty, the other can be returned.**
     fn copy_items_partial(
         &self,
         srcs: &[PathBuf],
@@ -2001,19 +2195,20 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
             progress_callback,
             cancellation_token,
         )) {
-            // ランタイムを起こせなかった＝1 件も運んでいない。
+            // The runtime could not be started = not a single item has been carried.
             Err(e) => (NativeCopyOutcome::default(), Err(e)),
             Ok((reproduced_dir_times, server_copied, result)) => (
                 NativeCopyOutcome {
                     dests: Vec::new(),
                     reproduced_dir_times,
-                    // サーバーサイド転送は項目ごとの顛末を返さない（#1904）。空は
-                    // 「全部運べた」ではなく「取れなかった」——`copy_all` の `Err` が
-                    // 何が起きたかを語る唯一の口で、そこを一覧が肩代わりすることはない。
+                    // A server-side transfer does not return the outcome of each item (#1904).
+                    // Empty means "could not be obtained", not "all were carried" — the `Err` of
+                    // `copy_all` is the only channel that tells what happened, and the list never
+                    // takes that over.
                     unfinished: Vec::new(),
-                    // サーバー内コピーはファイル単位の着地を名指せない（#1387）。
+                    // A copy inside the server cannot name the landing per file (#1387).
                     verify_pairs: None,
-                    // 実際に送った項目だけ（スキップした項目は入らない）。
+                    // Only the items actually sent (skipped items do not go in).
                     server_copied: Some(server_copied),
                 },
                 result,
@@ -2021,7 +2216,7 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
         }
     }
 
-    /// 同一アカウント内のサーバーサイド移動。衝突解決は copy と同じ（#1153）。
+    /// Server-side move within the same account. Conflict resolution is the same as copy (#1153).
     fn move_items(
         &self,
         srcs: &[PathBuf],
@@ -2033,7 +2228,8 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&AtomicBool>,
     ) -> Result<Vec<TransferDest>, AppError> {
-        // クラウドは実宛先を捕捉できないため空 Vec を返す（Undo 対象外）。
+        // A cloud cannot capture the real destinations, so it returns an empty Vec (not subject
+        // to Undo).
         block_on_async(self.move_all(
             srcs,
             names,
@@ -2061,18 +2257,21 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
                 Err(e) => return (None, Err(e)),
             };
             let http = self.http(&token);
-            // 複製もコピーと同じく新しいオブジェクトを作る（#1835）。ローカルの複製は
-            // シェル転送が更新日時を保つので、揃えないと同じ「複製」が FS によって割れる。
+            // A duplicate also creates a new object, like a copy (#1835). A local duplicate keeps
+            // the modification time because the shell transfer does, so unless aligned, the same
+            // "duplicate" would split depending on the file system.
             //
-            // **`copy_all` と同じ `copy_item` を通す**（#1844）。ここだけ `copy_one` を直に
-            // 呼んでいると、フォルダーを受け付けない provider でコピーは直ったのに複製だけ
-            // 落ちる——`copy_one` にフォルダーが渡る経路は「コピー」「上書きの一時名」
-            // 「複製」の 3 つで、動詞で数えると 2 つに見える。
+            // **It goes through the same `copy_item` as `copy_all`** (#1844). If only here called
+            // `copy_one` directly, the copy would be fixed for a provider that does not accept
+            // folders while only the duplicate still fails — the routes by which a folder reaches
+            // `copy_one` are 3: "copy", "the temporary name of an overwrite" and "duplicate", and
+            // counted by verb they look like 2.
             //
-            // 進捗の器は捨てる（`duplicate_item` にコールバックが無い）。複製は 1 件の生成で、
-            // 件数の進捗は呼び出し元の `DuplicateJob` が項目ごとに出している。
-            // 中止の旗は `copy_item` の再帰へ渡す（#2066）——フォルダーの階層再現は子の間で
-            // 止まれる。
+            // The container for progress is discarded (`duplicate_item` has no callback). A
+            // duplicate is the generation of one item, and the count progress is emitted per item
+            // by the caller's `DuplicateJob`.
+            // The cancellation flag is passed to the recursion of `copy_item` (#2066) — the
+            // hierarchy reproduction of a folder can stop between children.
             let mut ctx = CopyCtx {
                 http: &http,
                 progress: CopyProgress {
@@ -2082,7 +2281,8 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
                 },
                 cancel: cancellation_token,
                 reproduced: Vec::new(),
-                // 複製は `preserve_dir_timestamps`（#1486）の対象外——採っても渡す先が無い。
+                // A duplicate is outside `preserve_dir_timestamps` (#1486) — even if taken, there
+                // is nowhere to hand it.
                 dir_times: Vec::new(),
                 visited: Vec::new(),
                 server_copied: Vec::new(),
@@ -2091,12 +2291,14 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
                 .copy_item(&mut ctx, src, parent, Some(new_name), new_name)
                 .await
                 .map(|_| ());
-            // 器（フォルダー）は `copy_tree` が実 id を `reproduced` の先頭へ積む（親は必ず
-            // 子より先に並ぶ）ので、それを合流点にする。`copy_one`（ファイル）は id を返さない
-            // ので、成功したときだけ合成パスで代える（従来と同じ。合成パスはフラット ID の FS
-            // では `exists` で解決できない——`resolve_existing` の doc——が、複製の Undo は
-            // ごみ箱送りなのでローカル限定で、クラウドの記録は履歴の順序を守る印にしかならない）。
-            // 中止・失敗で器も無ければ何も作っていない（#2066 PR#2067 レビュー P1）。
+            // For a container (folder), `copy_tree` pushes the real id to the head of `reproduced`
+            // (a parent always comes before its children), so that is made the merge point.
+            // `copy_one` (a file) does not return an id, so only on success is it replaced with a
+            // composed path (as before. A composed path cannot be resolved by `exists` on a
+            // flat-ID file system — the doc of `resolve_existing` — but the Undo of a duplicate is
+            // a send to the Recycle Bin and so local-only, and a cloud record is merely a mark
+            // that keeps the order of the history). If it was aborted or failed and there is no
+            // container either, nothing was created (#2066 PR#2067 review P1).
             let made = ctx.reproduced.first().cloned().or_else(|| {
                 res.is_ok()
                     .then(|| crate::domain::fs_boundary_path::join_child(parent, new_name))
@@ -2109,13 +2311,15 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
         }
     }
 
-    /// 更新日時だけを書き換える（`created` / `accessed` は握り潰す）。
+    /// Rewrites only the modification time (`created` / `accessed` are swallowed).
     ///
-    /// 受け付けるかは provider 側の宣言で決まる（[`Self::timestamp_change_support`]）。宣言が
-    /// `None` の provider では [`CloudProvider::update_modified_time`] の既定が
-    /// [`AppError::Unsupported`] を返すため、呼び出し口の門番
-    /// （`apply_timestamp_change` / `transfer_timestamps::dest_accepts_timestamps`）を抜けて
-    /// 届いても**黙って成功したことにはならない**（#1846。接続型で #1828 が採ったのと同じ形）。
+    /// Whether it is accepted is decided by the provider's declaration
+    /// ([`Self::timestamp_change_support`]). For a provider whose declaration is `None`, the
+    /// default of [`CloudProvider::update_modified_time`] returns [`AppError::Unsupported`], so
+    /// even if a call gets past the gatekeepers at the call entry
+    /// (`apply_timestamp_change` / `transfer_timestamps::dest_accepts_timestamps`), **it does not
+    /// silently count as successful** (#1846. The same form that #1828 adopted for the
+    /// connection file systems).
     fn update_timestamps(
         &self,
         path: &Path,
@@ -2147,7 +2351,7 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
     }
 
     fn timestamp_change_support(&self) -> crate::domain::file_system::TimestampSupport {
-        // provider 固有（GD と Box が ModifiedOnly、Dropbox は None。#939 / #1846 / #1847）。
+        // Provider-specific (GD and Box are ModifiedOnly, Dropbox is None; #939 / #1846 / #1847).
         self.provider.timestamp_change_support()
     }
 
@@ -2170,7 +2374,8 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
     }
 }
 
-/// `finalize_listing` などで使う共通ソート: フォルダー優先、次に名前順（大文字小文字区別）。
+/// The common sort used by `finalize_listing` and others: folders first, then by name
+/// (case-sensitive).
 pub fn sort_folders_first(items: &mut [FileItem]) {
     items.sort_by(|a, b| {
         let a_dir = a.file_type == FileType::Directory;
