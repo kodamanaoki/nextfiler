@@ -1300,8 +1300,8 @@ mod tests {
         model.set_node_expanded(kids[0], true);
         model.set_node_children(kids[0], vec![dir("a1")]);
         assert_eq!(names(&model), vec!["root", "a", "a1", "b"]);
-        // Rename a to c -> it stays before b (c < b does not hold, so c is after b). The expansion
-        // and children are kept.
+        // Rename a to c -> it moves after b (c < b does not hold). The expansion and children are
+        // kept.
         model.update_child(root, kids[0], dir("c"));
         assert_eq!(names(&model), vec!["root", "b", "c", "a1"]);
         assert!(model.is_node_expanded(kids[0]));

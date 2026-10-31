@@ -2756,7 +2756,7 @@ mod tests {
         // settings change, before re-sorting).
         let _guard = name_sort::NaturalSortGuard::set(true);
         model.insert_item(item("img3.png", FileType::File, 0, 0));
-        // The model stays consistent in dictionary order (img3 before img2, img10 after img1).
+        // The model stays consistent in dictionary order (img3 after img2, img10 after img1).
         assert_eq!(
             names(&model)[3..],
             ["img1.png", "img10.png", "img2.png", "img3.png"]
