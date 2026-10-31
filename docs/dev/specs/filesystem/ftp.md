@@ -110,7 +110,7 @@ connection therefore opens with the user name `anonymous` and an empty password;
 
 `ConnectFlow::connect_ftp`:
 
-1. `FtpConnectDialog` collects host, port, user, password, *Use FTPS (TLS)*, *Anonymous
+1. `FtpConnectDialog` collects host, port, user, password, *Use FTPS (TLS) (recommended)*, *Anonymous
    connection* and *Save credentials* (`collect_result`). Host and user are trimmed (tabs and
    full-width spaces included, #2510); the password is kept as typed. An empty port means 21; `0`
    and values above 65535 are rejected. With *Anonymous connection* the user and password boxes are
@@ -202,7 +202,7 @@ The scheme has to match what the server offers (measured against pyftpdlib):
 | Address | Server | Result |
 | --- | --- | --- |
 | `ftps://` | no TLS | `500 Command "AUTH" not understood.` → `Io(Other)`; the certificate probe fails, the dialog shows the error |
-| `ftp://` | TLS required | the server refuses the login, for example `550 SSL/TLS required on the control channel.` → `Io(Other)` ([§8.3](#83-errors-and-reconnection)) |
+| `ftp://` | TLS required | the server refuses the login; the error depends on its reply ([§8.3](#83-errors-and-reconnection)): pyftpdlib's `550 SSL/TLS required on the control channel.` → `Io(Other)`, a server that answers `530` (vsftpd can) → `AuthenticationError` |
 
 The probe (`probe_cert`, mode `CaptureOnly`) accepts any certificate so that the handshake
 completes without a credential, records what it saw, sends `QUIT` and disconnects. On *Yes* to a
@@ -214,7 +214,9 @@ one. Writing the record, a failed write (the certificate is then trusted for thi
 
 Every other connection — the credential check, the pool, a restart — uses `Strict`. A certificate
 that changes after the dialog (a renewal included) therefore makes listings fail until the user
-connects through the dialog again and accepts the new one.
+connects through the dialog again and accepts the new one. Typing the address again does not open
+the dialog, because `resolve` still succeeds for the saved endpoint; the user has to go through
+*Network > Connect to FTP Server...* or *Edit* in Manage Connections.
 
 **One record, two schemes.** The record key has no scheme, so `ftp://h:21` and `ftps://h:21` share
 it (only `ftps://` ever reads it). *Delete* in Manage Connections removes the record for that
@@ -403,7 +405,8 @@ empty one**. FTP has no "create only if absent", so `supports_exclusive_create` 
 
 **An empty file cannot be written over FTPS** (measured against pyftpdlib 2.2.0 with
 `tls_data_required`, 2026-10-31). A `STOR` that sends no data — `create_file`, and an upload of a
-0-byte file through `FtpWriter` — waits the full 30 s operation timeout and fails with `TimedOut`;
+0-byte file through `FtpWriter` — waits the full 30 s operation timeout and fails (`create_file`
+with `Io(TimedOut)`; `FtpWriter::flush` wraps it as `Io(Other)` "FTP put finish failed: …");
 the server logs `Unexpected SSL EOF` on the data connection. The file is created empty on the
 server anyway, and the session is dropped. A 1-byte upload over the same connection and empty
 uploads over plain FTP finish in milliseconds. *New File* and copying a 0-byte file to an `ftps://`
@@ -482,7 +485,8 @@ returned. A symbolic link is removed by `DELE` like a file, so the target is not
 - No implicit FTPS (port 990) ([§5](#5-ftps-and-certificate-verification-tofu)).
 - No active mode (`PORT`) and no plain `PASV`: a server or firewall that allows only those cannot be
   used ([§8.1](#81-the-pool)).
-- No CA verification: a certificate renewal asks the user again
+- No CA verification: after a certificate renewal, listings fail until the user connects through
+  the dialog again and accepts the new certificate
   ([§5](#5-ftps-and-certificate-verification-tofu)).
 - One user per scheme, server and port ([§2](#2-addresses-and-endpoint-identity)).
 - *New File* can empty a file of the same name created at the same moment; checksum files and text
@@ -490,7 +494,8 @@ returned. A symbolic link is removed by `DELE` like a file, so the target is not
 - Over FTPS, writing an empty file fails after 30 s ([§9.3](#93-new-files)).
 - No server-side copy or move, no FXP and no resume ([§9.4](#94-copy-and-move),
   [§9.1](#91-mapping)).
-- Times come from `LIST` in the server's zone without a correction, to the minute or, for old
+- Times come from `LIST` in the server's zone but are read as UTC, so they are shifted by the
+  server's offset; they are to the minute or, for old
   items, to the day ([§9.2](#92-listing-and-lookup)).
 - Only the modified time can be changed, and only where the server has `MFMT`
   ([§9.6](#96-timestamps-and-attributes)).

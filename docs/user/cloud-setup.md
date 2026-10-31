@@ -74,7 +74,7 @@ if that server is not registered yet, the same dialog opens with the values fill
 With "Connect to FTP Server...", enter the host, the port (21 if left empty), the user name and the
 password, or tick "Anonymous connection" for a server that allows anonymous login.
 
-"Use FTPS (TLS)" is on by default. It encrypts the password, the folder listings and the file
+"Use FTPS (TLS) (recommended)" is on by default. It encrypts the password, the folder listings and the file
 contents. NextFiler uses *explicit* FTPS: it connects to the normal FTP port and switches to TLS
 there. A server that offers only *implicit* FTPS (usually port 990) cannot be used. Turn the box
 off only for a server without TLS; plain FTP sends everything, the password included, unencrypted.
@@ -86,18 +86,19 @@ in.
 - **The first time you connect with FTPS, NextFiler shows the server certificate's fingerprint**
   and asks whether to trust it. Compare it with the fingerprint the server's administrator gives
   you. Self-signed certificates, common on NAS devices, are accepted the same way. From then on the
-  same certificate is required. When the certificate changes — also when it is renewed — a warning
-  appears and the saved connection stops working until you connect again through the dialog and
-  accept it. A changed certificate can also mean that someone is intercepting the connection, so
-  answer *Yes* only when you know it was replaced.
+  same certificate is required. When the certificate changes — also when it is renewed — opening
+  the server fails with an error; typing the address again does not help. Connect again with
+  "Connect to FTP Server..." or "Edit" in "Manage Connections...": a warning then shows the old and
+  the new fingerprint. A changed certificate can also mean that someone is intercepting the
+  connection, so answer *Yes* only when you know it was replaced.
 - With "Save credentials", the password is saved encrypted. Without it — anonymous connections
   included — you connect through the dialog again after restarting the app.
 - `ftp://` and `ftps://` to the same server are separate connections. Each holds one user:
   connecting as another user replaces the earlier one.
 - "Edit" in "Manage Connections..." does not remember the password or "Anonymous connection";
   enter them again.
-- NextFiler uses passive mode (`EPSV`). A server or firewall that allows only active mode cannot be
-  used.
+- NextFiler uses extended passive mode (`EPSV`) only. A server without `EPSV` (one that offers only
+  `PASV`), or a server or firewall that allows only active mode, cannot be used.
 - Copying or moving within the same server downloads and uploads the data again (FTP has no
   server-side copy). Renaming is done on the server. An interrupted transfer starts again from the
   beginning.
@@ -108,8 +109,10 @@ in.
 - Over FTPS, creating a new empty file or copying a file of 0 bytes fails with an error after about
   30 seconds (the empty file is created on the server anyway).
 - Only the modified time can be changed, and only on servers that support it (vsftpd, for example,
-  does not). Times are shown as the server reports them, without a time zone correction; for items
-  older than about six months the server reports only the date.
+  does not). The server reports times in its own time zone without saying which, and NextFiler
+  reads them as UTC, so on a server that does not run in UTC the times are off by the server's
+  offset (a server in Japan that reports 10:00 is shown as 19:00 in Japan). For items older than
+  about six months the server reports only the date.
 - File names must be UTF-8. Names stored in another encoding are shown garbled and cannot be opened.
 - A file opened with `Enter` is a read-only temporary copy, as for SFTP. A symbolic link to a
   folder cannot be opened as the folder; go to the folder it points to by that folder's own path.
