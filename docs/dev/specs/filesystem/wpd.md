@@ -1,251 +1,251 @@
-# WPD（MTP/PTP デバイス）アクセス機能 詳細仕様
+# WPD (MTP/PTP Device) Access: Detailed Specification
 
-NextFiler における、USB でつないだスマートフォン・デジタルカメラ（MTP/PTP）へのアクセス機能の詳細仕様（#1401）。
-実装は `src/infrastructure/wpd_filesystem.rs` と `wpd_filesystem/`、「デバイス」セクションは
-`src/infrastructure/devices_root_filesystem.rs`。
+The detailed specification of NextFiler's access to smartphones and digital cameras (MTP/PTP) connected over USB (#1401).
+The implementation is `src/infrastructure/wpd_filesystem.rs` and `wpd_filesystem/`; the "Devices" section is
+`src/infrastructure/devices_root_filesystem.rs`.
 
 > [!IMPORTANT]
-> WPD は他の接続型（SFTP / FTP）と次の点が違う。
+> WPD differs from the other connection file systems (SFTP / FTP) in the following ways.
 >
-> 1. **保存する接続も資格情報も無い。** デバイスはつながっていれば OS が列挙するので、解決のたびに列挙して名前で引く。
-> 2. **オブジェクトはパスでなく ID で指す。** 名前からの解決は 1 段ずつの列挙になり、デバイスとの往復が高くつくのでキャッシュする（[§4](#4-パス--オブジェクト-id-の解決)）。
-> 3. **「既存オブジェクトの中身を差し替える」操作が無い。** 上書きは「古いものを退避名へ改名してから書き、確定したら退避を消す」（[§5](#5-書き込みと上書き)）。
+> 1. **There is no saved connection and no credentials.** The OS enumerates a device as long as it is connected, so every resolution enumerates and looks the device up by name.
+> 2. **Objects are addressed by ID, not by path.** Resolving from a name is an enumeration one level at a time, and a round trip to the device is expensive, so the results are cached ([§4](#4-resolving-a-path-to-an-object-id)).
+> 3. **There is no operation that "replaces the contents of an existing object".** An overwrite renames the old object to an aside name, writes, and deletes the aside object once the write is committed ([§5](#5-writing-and-overwriting)).
 
-実機（実際の端末）の動作は自動テストの対象外で、手動で確かめる（[§9](#9-テスト)）。
+The behavior of real hardware (an actual device) is outside the automated tests and is checked by hand ([§9](#9-tests)).
 
 ---
 
-## 1. 位置づけ
+## 1. Placement
 
-シェル名前空間（エクスプローラーの「PC」配下に出る端末）を経由しない。シェル項目から中身を読み書きする経路が
-`ShellFileSystem` に無く、MTP の解析名（`\\?\usb#…`）が `\` を含んで親の計算も崩れるため、WPD COM API を直接呼ぶ。
+It does not go through the shell namespace (the device that appears under Explorer's "This PC"). `ShellFileSystem` has no route for reading and writing contents from a shell item,
+and the MTP parsing name (`\\?\usb#…`) contains `\`, which also breaks the parent computation, so the WPD COM API is called directly.
 
-接続型 FS 基盤③（`ConnectionFileSystem<P>` + `ConnectionProvider`、[基盤の要約](../../development/filesystem_requirements.md)）に載せる。
+It sits on connection file system base ③ (`ConnectionFileSystem<P>` + `ConnectionProvider`, [summary of the base](../../development/filesystem_requirements.md)).
 
-| 型 | 所在 | 用途 |
+| Type | Location | Purpose |
 | --- | --- | --- |
-| `WpdProvider` | `wpd_filesystem/provider.rs` | `ConnectionProvider` 実装。1 プロバイダー＝1 デバイス（PnP ID）。パス→ID のキャッシュ（`ObjectIdCache`）を持つ |
-| `WpdSession` | `wpd_filesystem/com.rs` | 開いたデバイス 1 本ぶんの COM 操作。COM の型はこのファイルの外へ出さない |
-| `ObjectIdCache` / `ObjectSource` | `wpd_filesystem/object_tree.rs` | デバイス内パス→オブジェクト ID の解決とキャッシュ。COM に触らず、列挙は `ObjectSource` 越し |
-| `WpdReader` / `WpdWriter` | `wpd_filesystem/transfer.rs` | 転送ストリームの `Read` / `Write` 橋渡し |
-| `WpdDevices` / `connected_devices` / `assign_names` | `wpd_filesystem/devices.rs` | 接続中デバイスの列挙・名前付け・`wpd://` の解決 |
-| `build_devices_children` | `devices_root_filesystem.rs` | 「デバイス」セクション（`devices://`）の子 |
+| `WpdProvider` | `wpd_filesystem/provider.rs` | The `ConnectionProvider` implementation. One provider = one device (PnP ID). Holds the path -> ID cache (`ObjectIdCache`) |
+| `WpdSession` | `wpd_filesystem/com.rs` | The COM operations for one opened device. COM types do not leave this file |
+| `ObjectIdCache` / `ObjectSource` | `wpd_filesystem/object_tree.rs` | Resolution and caching of an in-device path -> object ID. Does not touch COM; enumeration goes through `ObjectSource` |
+| `WpdReader` / `WpdWriter` | `wpd_filesystem/transfer.rs` | The `Read` / `Write` bridge for transfer streams |
+| `WpdDevices` / `connected_devices` / `assign_names` | `wpd_filesystem/devices.rs` | Enumeration and naming of the connected devices, and resolution of `wpd://` |
+| `build_devices_children` | `devices_root_filesystem.rs` | The children of the "Devices" section (`devices://`) |
 
 ---
 
-## 2. URL とデバイス名
+## 2. URL and device names
 
 ```
-wpd://<デバイス名>/<ストレージ>/<フォルダー>/…
+wpd://<device name>/<storage>/<folder>/…
 ```
 
-`VirtualPath::Wpd { device, path }`。`device` は URL のホスト部、`path` はデバイス内パス（必ず `/` 始まり・`/` 区切り、ルートは `/`）。
+`VirtualPath::Wpd { device, path }`. `device` is the host part of the URL, and `path` is the in-device path (always starts with `/`, `/`-separated, and the root is `/`).
 
-- ポートも認証も無いので、接続型の `RemoteFamily` には入れず **`REMOTE_SCHEMES` に載せない**。パーサー（`parse_wpd`）が独自の接頭辞として扱う。
-  スキーム名の綴りは大文字小文字を区別しない。
-- `wpd://dev` と `wpd://dev/` はどちらもデバイスのルート。デバイス名が空の `wpd://` は不正な URL として他の分岐に任せる。
-- デバイス名・パスの各セグメントはパーセント符号化して書き出し、解析でデコードする（空白・日本語・括弧を含みうる）。
-- デバイス名の照合は**大文字小文字を無視**する（`VirtualPath` の等値比較も `WpdDevices::resolve` も ASCII の大文字小文字を区別しない）。
-- ルート（`/`）の親は `devices://`（「デバイス」セクション見出し）。ルート `/` の表示名はデバイス名、それ以外は末尾の区間。
+- There is no port and no authentication, so it does not go into the connection family `RemoteFamily` and is **not put in `REMOTE_SCHEMES`**. The parser (`parse_wpd`) treats it as a prefix of its own.
+  The spelling of the scheme name is case-insensitive.
+- `wpd://dev` and `wpd://dev/` are both the device root. A `wpd://` with an empty device name is left to the other branches as an invalid URL.
+- The device name and each segment of the path are percent-encoded when written out and decoded when parsed (they may contain spaces, Japanese characters, and parentheses).
+- Device names are matched **ignoring case** (both the equality comparison of `VirtualPath` and `WpdDevices::resolve` ignore ASCII case).
+- The parent of the root (`/`) is `devices://` (the "Devices" section heading). The display name of the root `/` is the device name; for anything else it is the last segment.
 
-### 2.1 デバイス名の付け方
+### 2.1 How devices are named
 
-URL のホスト部には利用者向けの名前（OS が返す**フレンドリ名**）を使う——アドレスバーで読めて手で打て、履歴にもそのまま残るため。
-`assign_names` が列挙結果に名前を付ける。
+The host part of the URL uses a name meant for the user (the **friendly name** the OS returns), because it is readable and typeable in the address bar and stays as it is in the history.
+`assign_names` names the enumeration result.
 
-- 並びは **PnP ID 順**。PnP ID は端末のシリアル番号を含むので、同じ 2 台がつながっている限り、抜き差ししても同じ側に同じ名前が付く。
-- 名前は**そのときつながっている顔ぶれ**で決まる。同名の端末が後から加わる・外れると既存の端末の名前が変わり、開いていたタブ・履歴の `wpd://名前/…` は別の端末を指しうる。`WpdDevices::resolve` は名前が変わった端末の `ConnectionFileSystem` を作り直す（古い名前の FS を使い回すと、一覧の各行が古い名前＝別の端末の場所を名乗る）。
-- 名前の中の `/` と `\` は `_` にする（パスの区切りと読まれるため）。前後の空白は落とす。空になったら `Device`。
-- 同じ名前（大文字小文字を区別しない）が続いたら、2 台目以降に ` (2)`, ` (3)` … を付ける。番号付きの名前が別の端末の実名と重なる場合は次の番号へ進む。
+- The order is **by PnP ID**. The PnP ID contains the device's serial number, so as long as the same two devices stay connected, the same name goes to the same one even after unplugging and replugging.
+- A name is decided by **the set of devices connected at that moment**. When a device of the same name is added or removed later, the names of the existing devices change, and a `wpd://name/…` in an open tab or in the history may point to a different device. `WpdDevices::resolve` rebuilds the `ConnectionFileSystem` of a device whose name changed (reusing the FS of the old name would make every row of a listing claim the old name, that is, a location on a different device).
+- `/` and `\` in a name become `_` (they would be read as path separators). Leading and trailing whitespace is dropped. A name that becomes empty is `Device`.
+- When the same name (case-insensitive) repeats, the second and later devices get ` (2)`, ` (3)` … appended. If a numbered name collides with the real name of another device, the numbering moves on to the next number.
 
 ---
 
-## 3. 「デバイス」セクション（`devices://`）
+## 3. The "Devices" section (`devices://`)
 
-ツリーの見出し「デバイス」（表示順は WSL の直後）。実装はセクション記述子（`scheme_registry`）の 1 件で、`SectionRootFileSystem` が `build_devices_children` を子の供給元として使う。
+The tree heading "Devices" (displayed right after WSL). The implementation is one section descriptor (`scheme_registry`), and `SectionRootFileSystem` uses `build_devices_children` as the supplier of its children.
 
-- 子は接続中の各デバイスで、行き先は `wpd://<デバイス名>/` の正規 URL（`FileItem::path` がそのまま完全なロケーション）。
-- **0 台でも見出しを出す**（WSL・同期フォルダーは該当が無いと出ないのと違う）。デバイスは起動後に抜き差しされ、見出しが入口になるため。
-- 列挙（`connected_devices`）は OS の PnP 一覧を読むだけでデバイスとは通信しないので UI スレッドから呼べる。失敗はログに残して空を返す。
-- **ツリーの子は起動時の列挙**（`build_tree_roots`）から始まり、抜き差しのたびに差分で付け外される（§3.1）。**一覧（`devices://` を開く）はその都度列挙する。**
-- 祖先チェーンは `parent()` を辿るだけで `devices://` → `wpd://dev/` → … とつながる。
+- The children are the connected devices, and the destination is the canonical URL `wpd://<device name>/` (`FileItem::path` is the complete location as it is).
+- **The heading is shown even with 0 devices** (unlike WSL and synced folders, which do not appear when nothing applies). Devices are plugged and unplugged after startup, and the heading is the entry point.
+- Enumeration (`connected_devices`) only reads the OS's PnP list and does not communicate with the device, so it can be called from the UI thread. A failure is logged and an empty result is returned.
+- **The tree's children** start from the enumeration at startup (`build_tree_roots`) and are attached and detached by diff at every plug and unplug (§3.1). **The listing (opening `devices://`) enumerates every time.**
+- The ancestor chain connects as `devices://` -> `wpd://dev/` -> … just by following `parent()`.
 
-### 3.1 抜き差しの自動反映（#2758）
+### 3.1 Automatic reflection of plugging and unplugging (#2758)
 
-- 窓ごとに `RegisterDeviceNotificationW` で `GUID_DEVINTERFACE_WPD` のインターフェースの到着・取り外しを登録する（`WM_CREATE` で登録、`WM_DESTROY` で解除）。
-  `WM_DEVICECHANGE` の `DBT_DEVICEARRIVAL` / `DBT_DEVICEREMOVECOMPLETE` のうち WPD のインターフェース通知だけを拾う（`wpd_device_controller.rs`）。
-- 通知を受けたら前回の列挙と今回の列挙を **PnP ID で**突き合わせる（`diff_device_snapshots`）。差は「抜けた」「名前がずれた（同名の端末の増減で ` (2)` の付け替わりが起きる）」「加わった」の 3 種。端末とは通信せず、OS の PnP 一覧を読むだけである。
-- ツリーの「デバイス」の子は差分で付け外す（`TreeController::refresh_devices_section`）。変わらない端末のノードは作り直さないので、展開は畳まれない。並びは PnP ID 順。
-- タブの処置:
+- Each window registers for arrival and removal of the `GUID_DEVINTERFACE_WPD` interface with `RegisterDeviceNotificationW` (registered at `WM_CREATE`, unregistered at `WM_DESTROY`).
+  Of `DBT_DEVICEARRIVAL` / `DBT_DEVICEREMOVECOMPLETE` in `WM_DEVICECHANGE`, only the WPD interface notifications are picked up (`wpd_device_controller.rs`).
+- On a notification, the previous enumeration and the current one are matched **by PnP ID** (`diff_device_snapshots`). The differences are of three kinds: "gone", "name shifted" (the ` (2)` is reassigned when devices of the same name are added or removed), and "added". It does not communicate with the device; it only reads the OS's PnP list.
+- The children of "Devices" in the tree are attached and detached by the diff (`TreeController::refresh_devices_section`). The nodes of devices that did not change are not rebuilt, so expansion is not collapsed. The order is by PnP ID.
+- How tabs are handled:
 
-| 状況 | アクティブタブ | 背面タブ |
+| Situation | Active tab | Background tab |
 | --- | --- | --- |
-| `devices://` を開いている | 読み直す | 触らない（切り替え時に再列挙される） |
-| 抜かれた端末を開いている | 読み直す。`AppError::DeviceNotConnected`（F5 と同じ扱いでトースト） | 触らない（切り替え時に再列挙される） |
-| 開いていた端末が戻った | 読み直す（戻った端末の中身が出る） | 触らない |
-| 名前がずれた端末を開いている | 端末に追従し、URL を新しい名前の同じ場所へ書き換えて遷移する | 列挙せずに URL を新しい名前へ据え直す |
+| Showing `devices://` | Reload | Leave alone (re-enumerated when switched to) |
+| Showing a device that was unplugged | Reload. `AppError::DeviceNotConnected` (a toast, handled the same as F5) | Leave alone (re-enumerated when switched to) |
+| The device that was showing came back | Reload (the contents of the returned device appear) | Leave alone |
+| Showing a device whose name shifted | Follows the device: rewrites the URL to the same place under the new name and navigates | Resets the URL to the new name without enumerating |
 
-- タブがどの端末を開いているかは URL の名前でなく、**タブが掴んでいる FS の PnP ID** で決める（`WpdDevices::device_id_of`）。抜いた端末のタブは URL を変えずに残り、その間に同じ名前を別の端末が引き継ぎうるため。
-  別の端末が同じ名前でつながっても、そのタブは読み直さない（それはタブの端末ではない）。FS から端末が分からないタブ（起動時の復元で解決できなかったもの）だけは、名前で突き合わせる。
-- 列挙に失敗したら何もしない（前回の列挙も据え置く）。失敗を 0 台と読むと全台を「抜けた」と扱ってしまう。
-- アクティブタブが一覧の列挙中なら、読み直しは捨てずに控え、その列挙が（成否を問わず）終わってから流す（`WpdDeviceController::resume_deferred`）。抜いた直後に挿し直すと、戻ったことによる読み直しが先の列挙に重なるため。進行中の列挙は利用者の移動のこともあるので差し替えない。
-- 対象外: `wpd://` を基点にした検索結果のタブ、抜いた端末の接続プールの破棄、履歴（戻る／進む）の URL。名前がずれた後に履歴で戻ると、その名前を今持っている端末へ行く。
+- Which device a tab is showing is decided not by the name in the URL but by **the PnP ID of the FS the tab holds** (`WpdDevices::device_id_of`). The tab of an unplugged device stays with its URL unchanged, and in the meantime another device can take over the same name.
+  Even if another device connects under the same name, that tab is not reloaded (it is not the tab's device). Only a tab whose device cannot be told from its FS (one that could not be resolved when restored at startup) is matched by name.
+- If the enumeration fails, nothing is done (the previous enumeration is kept too). Reading a failure as 0 devices would treat every device as "gone".
+- If the active tab is in the middle of enumerating a listing, the reload is held back instead of discarded, and is run after that enumeration ends (whether it succeeded or not) (`WpdDeviceController::resume_deferred`). If a device is replugged right after being unplugged, the reload caused by its return would overlap the earlier enumeration. The enumeration in progress may be the user's own navigation, so it is not replaced.
+- Out of scope: tabs of search results based at `wpd://`, discarding the connection pool of an unplugged device, and the URLs in the history (back / forward). Going back through the history after a name has shifted goes to the device that now holds that name.
 
 ---
 
-## 4. パス → オブジェクト ID の解決
+## 4. Resolving a path to an object ID
 
-WPD のオブジェクトは MTP のオブジェクトハンドル由来の不透明な ID で指す。`/内部共有ストレージ/DCIM` を ID へ引くには、ルート（ID `DEVICE`）から
-1 段ずつ子を列挙して名前で照合する。この規則は `ObjectIdCache`（`object_tree.rs`）が持つ。
+A WPD object is addressed by an opaque ID derived from the MTP object handle. To look `/Internal shared storage/DCIM` up as an ID, the children are enumerated
+one level at a time from the root (ID `DEVICE`) and matched by name. `ObjectIdCache` (`object_tree.rs`) holds this rule.
 
-| 規則 | 内容 |
+| Rule | Content |
 | --- | --- |
-| ルート直下 | 機能オブジェクト（ストレージ）だけを見せる。ストレージはフォルダーとして降りられる |
-| 最長接頭辞 | キャッシュにある最長の接頭辞から先だけを列挙で引く |
-| 列挙済みフォルダーの不在 | 子を全件列挙して記録したフォルダーに無い名前は、列挙し直さず `PathNotFound`。コピーで新しい名前を書くたびに宛先（DCIM なら数千件）を引き直さないため |
-| `list_dir` | **常に列挙し直し**、記録を差し替える（前回あって今回無い子は配下ごと捨てる）。端末側の変化は一覧の再読み込みで見える |
-| 古い ID | 解決の途中でキャッシュ由来の ID の子を引けなかったら、その接頭辞以下を捨ててルートから 1 回だけ引き直す。解決し終えた ID が古かった場合は `with_object` が `PathNotFound` を見て 1 回だけ引き直す。不在で失敗した操作は何も起こしていないので書き込みでも繰り返してよい |
-| 開き直し | `connect`（デバイスを開いたとき）に**記録をすべて捨てる**。MTP のオブジェクトハンドルはセッションをまたいで保たれる保証が無く（Android は接続ごとに振り直す）、抜き差し前の ID が実在する別のオブジェクトを指しうる——その場合は操作が成功してしまい、`PathNotFound` による引き直しの合図が出ない。抜き差しで古いセッションは切断エラーになり、プールが開き直すので必ずここを通る |
-| 作成・改名・削除 | 作成・改名の直後は 1 件を記録し、削除・改名元はその配下ごと捨てる |
-| 区切り | `/` と `\` を区切りとして受け、空要素は捨てる |
+| Directly under the root | Shows only functional objects (storages). A storage can be descended into as a folder |
+| Longest prefix | Only what follows the longest prefix present in the cache is looked up by enumeration |
+| Absence in an enumerated folder | A name that is not in a folder whose children were all enumerated and recorded is `PathNotFound` without enumerating again. This is so that every time a copy writes a new name, the destination (thousands of entries for DCIM) is not looked up again |
+| `list_dir` | **Always enumerates again** and replaces the record (a child that existed last time and is gone now is dropped together with everything under it). Changes on the device side show up on a reload of the listing |
+| Stale ID | If, partway through a resolution, a child of a cache-derived ID cannot be looked up, everything under that prefix is dropped and the lookup is redone from the root exactly once. If an ID that has been fully resolved was stale, `with_object` sees `PathNotFound` and redoes the lookup exactly once. An operation that failed because of absence has not done anything, so it may be repeated even for writes |
+| Reopening | `connect` (when the device is opened) **drops every record**. MTP object handles are not guaranteed to survive across sessions (Android reassigns them on every connection), and an ID from before an unplug and replug may point to a different object that does exist — in that case the operation succeeds, and the `PathNotFound` signal for redoing the lookup never comes. An unplug and replug turns the old session into a disconnection error and the pool reopens it, so it always passes through here |
+| Create, rename, delete | Right after a create or rename, one entry is recorded; a delete or the source of a rename is dropped together with everything under it |
+| Separators | `/` and `\` are accepted as separators, and empty elements are discarded |
 
-名前はオブジェクトの `WPD_OBJECT_ORIGINAL_FILE_NAME`（実名）。ストレージ（機能オブジェクト）は `WPD_OBJECT_NAME` しか持たないのでそちらへ落ち、
-どちらも無ければ ID を名前にする。サイズはファイルだけ、日時は `WPD_OBJECT_DATE_MODIFIED`（端末のローカル時刻を UTC へ直す。0 は「値なし」）。
+The name is the object's `WPD_OBJECT_ORIGINAL_FILE_NAME` (the real name). A storage (a functional object) has only `WPD_OBJECT_NAME`, so it falls back to that,
+and if neither exists, the ID is the name. The size is only for files, and the date is `WPD_OBJECT_DATE_MODIFIED` (the device's local time converted to UTC; 0 means "no value").
 
-デバイスのルート `/` の `stat` はデバイスと通信せずディレクトリを返す。
-
----
-
-## 5. 書き込みと上書き
-
-`open_write` は `WpdWriter` を返す。
-
-- `size_hint` があればその長さで作成を始め、デバイスへ直接書く。申告より多く書くと `InvalidInput`、少ないまま確定しようとすると `UnexpectedEof`（確定しない）。
-- `size_hint` が無い（エクスポート経路）ときは**一時ファイルに溜め**、`flush` の時点で長さを確定させてから送る。
-- **`flush` で確定する**（`Commit`）。共通層は転送後に必ず `flush` を呼ぶので、デバイス側のエラーはそこで返る。
-  **`flush` されずに drop されたら確定せず破棄する**（キャンセル・途中失敗。作りかけを残さない。FTP の `FtpWriter` が drop でも確定を試みるのと逆）。
-- キャンセル（`cancellation_token`）は `ErrorKind::Other` で中断する（`write_all` が再試行する `Interrupted` は使わない）。
-- 上書きは**古いものを退避名（`aside_name`: `<名前>.nextfiler-<PID>.bak`）へ改名してから本来の名前で書き、確定したら退避を消す**（`Replacement::Aside`）。端末によっては同じフォルダーに同名のオブジェクトを作らせない（実機 A208SH = Android の MTP で実測: 同名で作り始めると書き込みが `E_FAIL` で拒まれ、元のファイルだけが残った）ため、古いものが同じ名前で居るうちに作り始めてはいけない。
-  - 書き込みが失敗・キャンセルされたら（`flush` 無しの drop を含む）退避名を元の名前へ戻し、パス → ID の記録も元のオブジェクトへ戻す（戻さないと、親が列挙済みのまま名前だけ消えていて、元のファイルを不在と答える）。戻せなければ親の「列挙済み」を外す。退避を消せなかったときは警告ログだけで成功を返す（新しい中身は正しい名前で確定している。`.bak` が残る）。
-  - 改名を受け付けない端末（`Unsupported`）では、同名を許す端末とみなして「同名で作って確定してから古いものを消す」に降りる（`Replacement::Alongside`）。
-  - **どちらの道でも、新しい中身が確定する前に元のファイルを消さない。** 一時名で書いて「旧を消してから改名」する形は、改名を拒む端末で元を消してから失敗するので採らない（セルフレビューで指摘）。
-  - アプリが退避の途中で落ちると `.bak` が残る（名前から元が分かる）。
-- **同名がフォルダー（・ストレージ）なら、書く前に `AlreadyExists` で止める**（`existing_file`）。旧の削除は再帰削除なので、通すとファイルを書いた後にフォルダーを中身ごと消してしまう（SFTP・ローカルはディレクトリを書き込みで開く時点で失敗して止まる）。
-- `create_file` は空ファイルを作る。既存のファイルなら上書きと同じ順序（旧を退避 → 作成 → 退避を削除。失敗なら退避を戻す）で置き換える。`create_dir` と改名は既存の同名があれば `AlreadyExists`（同名を許す端末では 2 つでき、パスで引けるのは片方だけになる。許さない端末では端末のエラーになる）。
-- ストレージ直下（デバイスのルート。ストレージの並び）には作成できない（`Unsupported`）。
+`stat` of the device root `/` returns a directory without communicating with the device.
 
 ---
 
-## 6. 操作ごとの扱い
+## 5. Writing and overwriting
 
-| 操作 | 扱い |
+`open_write` returns a `WpdWriter`.
+
+- If there is a `size_hint`, creation starts with that length and the data is written directly to the device. Writing more than declared is `InvalidInput`, and trying to commit having written less is `UnexpectedEof` (it is not committed).
+- When there is no `size_hint` (the export route), the data is **accumulated in a temporary file**, the length is fixed at the time of `flush`, and then it is sent.
+- **It is committed by `flush`** (`Commit`). The common layer always calls `flush` after a transfer, so an error on the device side is returned there.
+  **If it is dropped without `flush`, it is discarded instead of committed** (cancel or failure partway; no half-made object is left. This is the opposite of FTP's `FtpWriter`, which also tries to commit on drop).
+- Cancellation (`cancellation_token`) aborts with `ErrorKind::Other` (it does not use `Interrupted`, which `write_all` retries).
+- An overwrite **renames the old object to an aside name (`aside_name`: `<name>.nextfiler-<PID>.bak`), writes under the real name, and deletes the aside object once committed** (`Replacement::Aside`). Some devices do not let you create an object of the same name in the same folder (measured on the real device A208SH = Android's MTP: starting to create under the same name made the write get refused with `E_FAIL`, and only the original file remained), so creation must not start while the old one still exists under that name.
+  - If the write fails or is canceled (including a drop without `flush`), the aside name is renamed back to the original name, and the path -> ID record is also returned to the original object (without that, the parent is still marked enumerated but the name is gone, and the original file is answered as absent). If it cannot be restored, the parent's "enumerated" mark is removed. If the aside object cannot be deleted, only a warning is logged and success is returned (the new contents are committed under the correct name; the `.bak` remains).
+  - On a device that does not accept renames (`Unsupported`), it is treated as a device that allows the same name and falls back to "create under the same name and commit, then delete the old one" (`Replacement::Alongside`).
+  - **On neither path is the original file deleted before the new contents are committed.** A form that writes under a temporary name and then does "delete the old, then rename" would delete the original and then fail on a device that refuses renames, so it is not adopted (pointed out in self-review).
+  - If the app crashes in the middle of setting aside, a `.bak` remains (the original is recognizable from the name).
+- **If the same name is a folder (or a storage), it is stopped with `AlreadyExists` before writing** (`existing_file`). Deleting the old one is a recursive delete, so letting it through would delete the folder with its contents after writing the file (SFTP and local fail at the point of opening a directory for writing and stop there).
+- `create_file` creates an empty file. If the file already exists, it is replaced in the same order as an overwrite (set the old one aside -> create -> delete the aside object; restore the aside object on failure). `create_dir` and rename return `AlreadyExists` if the same name exists (on a device that allows the same name, two are created and only one can be reached by path; on a device that does not allow it, it becomes the device's error).
+- Nothing can be created directly under the storages (the device root, the list of storages) (`Unsupported`).
+
+---
+
+## 6. Handling per operation
+
+| Operation | Handling |
 | --- | --- |
-| 読み取り | `IPortableDeviceResources::GetStream`（`WPD_RESOURCE_DEFAULT`）のストリームを `WpdReader` で包み、`SessionLease` で 1 本占有する。切断（`NotConnected`）ならセッションをプールへ戻さない |
-| 改名 | `WPD_OBJECT_ORIGINAL_FILE_NAME` の書き換え。続けて表示名（`WPD_OBJECT_NAME`）も揃える（拒まれても無視）。デバイスが実名の書き換えを拒めば `Unsupported`。プロパティ単位の失敗も `VT_ERROR` から拾う |
-| 削除 | `IPortableDeviceContent::Delete` は項目単位で拒んでも呼び出し全体は `S_FALSE`（windows-rs では `Ok`）で返るので、結果の集合の `VT_ERROR` を読んで失敗を返す（`item_codes` / `first_item_error`）。デバイスにごみ箱は無い。通常の削除は `ConnectionFileSystem` の既定どおり仮想ごみ箱へ退避される（取り消し可）。デバイス上の削除そのものはフォルダーなら配下ごとで、再帰削除を受け付けないデバイスでは配下を先に 1 件ずつ消す。ストレージそのものは `Unsupported` |
-| 空フォルダーの削除（`remove_empty_dir`） | 子が 1 つでもあれば消さない（`DirectoryNotEmpty`）。ストレージは `Unsupported` |
-| コピー・移動 | **ネイティブ転送を opt-in しない**（`supports_native_transfer` は `false`）。`IPortableDeviceContent::Copy` / `Move` に対応するデバイスは少なく Android の MTP は受け付けないため、同一デバイス内も共通層のクロス FS ストリーミング（copy=download+upload、move=copy+delete）に任せる。同一デバイス内では、出所を一時ファイルへ読み切ってダウンロードを閉じてから書く（`needs_source_closed_before_write` が `true`、§10・#2796） |
-| 日時変更 | 非対応（`timestamp_change_support` は既定の `None`）。プロパティダイアログの日時フィールドは無効になる（[プロパティ](../ui/dialogs/properties.md)の対応表） |
-| 一覧の並び | フォルダー優先＋名前昇順（大文字小文字無視）。他の接続型と同じ |
+| Read | The stream of `IPortableDeviceResources::GetStream` (`WPD_RESOURCE_DEFAULT`) is wrapped in a `WpdReader`, and one session is occupied with a `SessionLease`. On a disconnection (`NotConnected`), the session is not returned to the pool |
+| Rename | Rewrites `WPD_OBJECT_ORIGINAL_FILE_NAME`. Then the display name (`WPD_OBJECT_NAME`) is also aligned (ignored if refused). If the device refuses to rewrite the real name, `Unsupported`. A per-property failure is also picked up from `VT_ERROR` |
+| Delete | Even if `IPortableDeviceContent::Delete` refuses per item, the call as a whole returns `S_FALSE` (`Ok` in windows-rs), so the `VT_ERROR` in the result collection is read and a failure is returned (`item_codes` / `first_item_error`). A device has no Recycle Bin. A normal delete is set aside to the Virtual Trash as the `ConnectionFileSystem` default (can be undone). The delete itself on the device is with everything under it for a folder, and on a device that does not accept a recursive delete, the contents are deleted first one by one. A storage itself is `Unsupported` |
+| Delete an empty folder (`remove_empty_dir`) | Not deleted if there is even one child (`DirectoryNotEmpty`). A storage is `Unsupported` |
+| Copy / move | **Does not opt in to native transfer** (`supports_native_transfer` is `false`). Few devices support `IPortableDeviceContent::Copy` / `Move`, and Android's MTP does not accept them, so even within the same device the work is left to the common layer's cross-FS streaming (copy = download + upload, move = copy + delete). Within the same device, the source is read to the end into a temporary file and the download is closed before writing (`needs_source_closed_before_write` is `true`, §10, #2796) |
+| Timestamp change | Not supported (`timestamp_change_support` is the default `None`). The timestamp fields of the Properties dialog are disabled (the support table in [Properties](../ui/dialogs/properties.md)) |
+| Listing order | Folders first + name ascending (case-insensitive). Same as the other connection file systems |
 
 ---
 
-## 7. エラー写像
+## 7. Error mapping
 
-`map_hresult`（`com.rs`）が WPD の HRESULT を `AppError` へ写す。
+`map_hresult` (`com.rs`) maps a WPD HRESULT to an `AppError`.
 
 | HRESULT | `AppError` |
 | --- | --- |
-| `ERROR_NOT_FOUND` / `ERROR_FILE_NOT_FOUND` / `ERROR_PATH_NOT_FOUND` | `PathNotFound`（キャッシュの ID が古かったときもこれになり、引き直しの合図になる） |
-| プロパティ単位の `ERROR_NOT_FOUND`（名前の 2 つが揃って） | **名前の読めないオブジェクト**（`WpdObjectKind::Unreadable`、`is_unreadable`）。一覧には出さない。本当に消えたハンドルか、画面ロック中で読めないだけの実在物かは区別できないので、**不在の根拠にしない**——これを含む列挙ではその親を「列挙済み」にせず、名前が見つからなくても読めない子が残っていれば `PathNotFound` でなく判定不能の `Io` を返し（`try_exists` が実在物を不在と答えない）、`object()` も `Io` を返す。実機 A208SH の画面ロック中に DCIM の子 5 件で実測（ID と種別だけが返り、並べると名前の代わりに ID が出て、開くと `ERROR_DEVICE_UNREACHABLE` まで待たされた。ロック解除と抜き差しの後は同じ 5 件が名前付きで返った） |
+| `ERROR_NOT_FOUND` / `ERROR_FILE_NOT_FOUND` / `ERROR_PATH_NOT_FOUND` | `PathNotFound` (this is also what happens when a cached ID was stale, and it is the signal to redo the lookup) |
+| A per-property `ERROR_NOT_FOUND` (both of the two names together) | **An object whose name cannot be read** (`WpdObjectKind::Unreadable`, `is_unreadable`). It is not shown in the listing. We cannot tell a handle that really disappeared from an existing object that is merely unreadable because the screen is locked, so **it is not taken as evidence of absence** — an enumeration that contains one does not mark its parent "enumerated", and even if a name is not found, if an unreadable child remains it returns the undecidable `Io` rather than `PathNotFound` (so that `try_exists` does not answer that an existing object is absent), and `object()` also returns `Io`. Measured on the real device A208SH while the screen was locked, with 5 children of DCIM (only the ID and the kind came back, listing them showed the ID instead of the name, and opening one waited until `ERROR_DEVICE_UNREACHABLE`. After unlocking and replugging, the same 5 came back with names) |
 | `E_NOTIMPL` / `ERROR_NOT_SUPPORTED` | `Unsupported` |
 | `ERROR_ALREADY_EXISTS` / `ERROR_FILE_EXISTS` | `AlreadyExists` |
 | `E_ACCESSDENIED` / `ERROR_ACCESS_DENIED` | `PermissionDenied` |
-| 切断（`E_WPD_DEVICE_NOT_OPEN` / `E_WPD_DEVICE_IS_HUNG` / `ERROR_DEVICE_NOT_CONNECTED` / `ERROR_DEV_NOT_EXIST` / `ERROR_GEN_FAILURE` / `ERROR_NOT_READY` / `ERROR_SEM_TIMEOUT` / `ERROR_DEVICE_UNREACHABLE`） | `Io(ErrorKind::NotConnected)`（`ERROR_BUSY` は切断ではないので含めない）——接続プールの「1 回だけ再接続」と、検索・ジョブの「残りを打ち切る」判定（`is_connection_lost`）に乗る |
-| `ERROR_BUSY`（読み取り系で、§7.1 のやり直しの後も続いたとき） | `DeviceBusy`（下記） |
-| 上記以外 | `Io` |
+| Disconnection (`E_WPD_DEVICE_NOT_OPEN` / `E_WPD_DEVICE_IS_HUNG` / `ERROR_DEVICE_NOT_CONNECTED` / `ERROR_DEV_NOT_EXIST` / `ERROR_GEN_FAILURE` / `ERROR_NOT_READY` / `ERROR_SEM_TIMEOUT` / `ERROR_DEVICE_UNREACHABLE`) | `Io(ErrorKind::NotConnected)` (`ERROR_BUSY` is not a disconnection, so it is not included) — this feeds the connection pool's "reconnect exactly once" and the "abort the rest" decision (`is_connection_lost`) of search and jobs |
+| `ERROR_BUSY` (for reads, when it persists after the retry in §7.1) | `DeviceBusy` (below) |
+| Anything else | `Io` |
 
-デバイスが**つながっていない**（名前で引けない、または PnP ID を開けない）ときは `AppError::DeviceNotConnected`（`error-device-not-connected`）。
-「デバイス {name} が接続されていません。USB ケーブルでつなぎ、端末側で「ファイル転送」を選んでください。」を**トースト**（`Recoverable`）で出す。
-`ConnectionNotRegistered`（接続ダイアログへ誘導）と分けるのは、利用者の次の一手が違うため——WPD に保存する接続は無く、ケーブルをつなぎ直すしかない。
-`connect` で開けないとき `PathNotFound` / `Io` を `DeviceNotConnected` へ寄せるのは、`PathNotFound` のままだと `try_exists` が「その場所は無い」と表明してしまうため。
+When the device is **not connected** (it cannot be looked up by name, or the PnP ID cannot be opened), it is `AppError::DeviceNotConnected` (`error-device-not-connected`).
+It shows "The device {name} is not connected. Connect it with a USB cable and choose "File transfer" on the device." as a **toast** (`Recoverable`).
+It is separate from `ConnectionNotRegistered` (which leads to the connection dialog) because the user's next step is different — WPD has no saved connection, and the only thing to do is reconnect the cable.
+When `connect` cannot open, `PathNotFound` / `Io` is folded into `DeviceNotConnected` because with `PathNotFound` left as it is, `try_exists` would assert that "that place does not exist".
 
-ただし `connect` で開けない理由が**占有中・応答なし**（`ERROR_BUSY`（§7.1 のやり直しの後） / `ERROR_DEVICE_UNREACHABLE` / `E_WPD_DEVICE_IS_HUNG` / `ERROR_SEM_TIMEOUT`）なら `AppError::DeviceUnresponsive`（`error-device-unresponsive`、#2760）。
-ケーブルはつながっているので「つないでください」とは案内せず、「デバイス {name} が応答しません。他のアプリで端末を開いていれば閉じてから、もう一度試してください。それでも開けないときは、端末のロックを解除して USB ケーブルを抜き差ししてください。」を**トースト**（`Recoverable`）で出す。
-最後の一文は、詰まった MTP が抜き差しまで戻らないこと（§10）への案内で、ロックそのものが原因という意味ではない（下の実測）。
-未接続と同じく検索・ジョブの「残りを打ち切る」判定（`is_connection_lost`）に乗る。
-写像は `WpdSession::open`（`open_error`）で行う——`map_hresult` を通した後では、未接続と応答なしがどちらも `Io(NotConnected)` になって区別できない。
-この文言になるのは、**セッションを開くとき**（`connect`。読み取り中に切断を検知して接続プールが 1 回だけ開き直すときと、切断で捨てたセッションの代わりを次の操作で開くときを含む）が占有中・応答なしの HRESULT で失敗したときだけ。
-開いた後の操作そのものが画面ロックで `ERROR_DEVICE_UNREACHABLE` になったときは従来どおり `Io(NotConnected)`（入出力エラーとして出る。書き込みは開き直さずにそのまま返る）。
-**画面ロックではこの文言にならない**（実機 A208SH、#2760 で実測）。アンロック中につないでからロックしても、ロックしたまま抜き差ししても `Open` は数 ms で成功した。前者は一覧も読め、後者は端末直下が 0 項目（ストレージが見えない）でエラーにならない。
-デバイスのルートの列挙が 0 件のときは、一覧のプレースホルダー `NoDeviceStorage`（`placeholder-no-device-storage`）で案内する（#2766）。エラーにしないのは、移動が失敗すると F5 で読み直す道が無くなるため。ロックを解除し（USB の用途選択で「ファイル転送」）F5 を押すと、接続プールの再接続を経てストレージが並ぶことを実機 A208SH で実測した（アクセス許可ダイアログは出ず、USB の用途選択が出た）。ロックしたまま挿し直したときは、§3.1 の抜き差しの自動反映でアクティブタブが読み直されるので、F5 を待たずにこの案内が出る。解除の後の読み直しは F5（［最新の情報に更新］）に任せる。用途の選び直しで到着の通知が来るかは未実測。カード未挿入の PTP カメラのように正当に空のルートもあるので、文言は「空です」とも原因とも言い切らない。ストレージ配下の空フォルダーは従来どおり「空です」。
-`Open` が占有中・応答なしの HRESULT を返す経路（他のアプリの占有など）は実機で未実測。
-NextFiler 自身の並行要求（§10 の、2 本目のセッションを開くときに 1 本目が転送中）では `Open` は拒まれなかった（実機 A208SH、#2759。ダウンロードのストリームを開いたまま 3 本目を開いて成功）。
+However, if the reason `connect` cannot open is **busy or not responding** (`ERROR_BUSY` (after the retry in §7.1) / `ERROR_DEVICE_UNREACHABLE` / `E_WPD_DEVICE_IS_HUNG` / `ERROR_SEM_TIMEOUT`), it is `AppError::DeviceUnresponsive` (`error-device-unresponsive`, #2760).
+The cable is connected, so it does not say "connect it"; it shows "The device {name} is not responding. If another app has it open, close that app and try again. If it still cannot be opened, unlock the device and reconnect the USB cable." as a **toast** (`Recoverable`).
+The last sentence is guidance for the fact that a jammed MTP does not recover until a replug (§10), and does not mean that the lock itself is the cause (see the measurement below).
+Like not connected, it feeds the "abort the rest" decision (`is_connection_lost`) of search and jobs.
+The mapping is done in `WpdSession::open` (`open_error`) — after going through `map_hresult`, not connected and not responding would both be `Io(NotConnected)` and could not be told apart.
+This wording applies only when **opening a session** (`connect`; this includes when the connection pool reopens exactly once after detecting a disconnection during a read, and when the next operation opens a replacement for a session discarded because of a disconnection) fails with a busy or not-responding HRESULT.
+When an operation itself after opening hits `ERROR_DEVICE_UNREACHABLE` because of a screen lock, it is `Io(NotConnected)` as before (it appears as an I/O error; for a write it is returned as it is without reopening).
+**A screen lock does not produce this wording** (measured on the real device A208SH, #2760). `Open` succeeded in a few ms both when connecting while unlocked and then locking, and when replugging while locked. In the former case the listing can also be read; in the latter the device root has 0 items (the storages are not visible) with no error.
+When the enumeration of the device root has 0 entries, the listing placeholder `NoDeviceStorage` (`placeholder-no-device-storage`) gives the guidance (#2766). It is not made an error because if navigating failed, there would be no way to reload with F5. It was measured on the real device A208SH that unlocking (choosing "File transfer" in the USB usage selection) and pressing F5 lines up the storages after the connection pool's reconnection (no permission dialog appeared; the USB usage selection did). When replugged while locked, the active tab is reloaded by the automatic reflection of plugging and unplugging in §3.1, so this guidance appears without waiting for F5. The reload after unlocking is left to F5 (Refresh). Whether a notification of arrival comes when the usage is chosen again is unmeasured. Some roots are legitimately empty, such as a PTP camera with no card inserted, so the wording claims neither "it is empty" nor a cause. An empty folder under a storage is "empty" as before.
+The path by which `Open` returns a busy or not-responding HRESULT (occupation by another app, etc.) is unmeasured on real hardware.
+With NextFiler's own concurrent requests (in §10, when a first session is mid-transfer while a second one is opened), `Open` was not refused (real device A208SH, #2759. A third was opened and succeeded while a download stream was left open).
 
-読み取り系（一覧・メタデータ・ダウンロード開始）が §7.1 のやり直しの後も `ERROR_BUSY` のままなら `AppError::DeviceBusy`（`error-device-busy`、#2759）。
-「デバイス {name} は別の転送の途中のため、今は読み取れません。転送が終わってから、もう一度試してください。」を**トースト**（`Recoverable`）で出す。
-端末は正常で転送が終われば通るので、応答なし（抜き差しを案内する）とは文言を分ける。切断ではないので、検索・ジョブの「残りを打ち切る」判定（`is_connection_lost`）には**乗せない**。
-写像は `WpdSession::read_error`（`map_hresult` の前に `ERROR_BUSY` を拾う）。書き込み系の `ERROR_BUSY` は従来どおり `Io`。
+If a read (listing, metadata, start of a download) is still `ERROR_BUSY` after the retry in §7.1, it is `AppError::DeviceBusy` (`error-device-busy`, #2759).
+It shows "The device {name} is busy with another transfer and cannot be read right now. Try again after the transfer finishes." as a **toast** (`Recoverable`).
+The device is healthy and it will go through once the transfer finishes, so the wording is kept apart from not responding (which guides toward a replug). It is not a disconnection, so it does **not** feed the "abort the rest" decision (`is_connection_lost`) of search and jobs.
+The mapping is done in `WpdSession::read_error` (it picks up `ERROR_BUSY` before `map_hresult`). `ERROR_BUSY` in write operations is `Io` as before.
 
-### 7.1 占有中（`ERROR_BUSY`）のやり直し（#2759）
+### 7.1 Retrying when busy (`ERROR_BUSY`) (#2759)
 
-MTP は 1 台への要求を同時に 1 本しか処理せず、重なると端末が `ERROR_BUSY`（0x800700AA）を返す。接続プールのセッションが 2 本あれば、一覧と転送は並びうる（コピー中の一覧の更新など）。
-そこで**やり直しても何も変えない呼び出しだけ**を、`ERROR_BUSY` のあいだ 200ms 間隔で最大 5 回（待ちの合計 1 秒）やり直す（`retry_busy`、`com.rs`）。
+MTP processes only one request to a device at a time, and when they overlap the device returns `ERROR_BUSY` (0x800700AA). With two sessions in the connection pool, a listing and a transfer can run side by side (such as refreshing the listing during a copy).
+So **only calls that change nothing when retried** are retried while `ERROR_BUSY` persists, at 200ms intervals up to 5 times (1 second of waiting in total) (`retry_busy`, `com.rs`).
 
-| やり直す | やり直さない |
+| Retried | Not retried |
 | --- | --- |
-| `Open`（セッションを開く）、`EnumObjects`〜`Next`（子の列挙。途中の `Next` だけでなく列挙を最初から）、`GetValues`（メタデータ）、`Transfer`〜`GetStream`（ダウンロード開始） | 作成・書き込み・確定・改名・削除、ダウンロード途中の `Read`。接続型 FS の契約どおり、書き込みの再試行は呼び出し側が明示する |
+| `Open` (opening a session), `EnumObjects` through `Next` (enumerating children; the enumeration is redone from the start, not only the `Next` in the middle), `GetValues` (metadata), `Transfer` through `GetStream` (starting a download) | Create, write, commit, rename, delete, and a `Read` in the middle of a download. As the connection file system contract has it, the caller makes a retry of a write explicit |
 
-書き込みの前に行う ID の解決（同名の有無・親の ID）は読み取りなので、やり直しの対象になる。
+The resolution of an ID done before a write (whether the same name exists, the parent's ID) is a read, so it is subject to the retry.
 
-実機 A208SH での実測（`live_busy_is_retried_or_reported`）:
+Measured on the real device A208SH (`live_busy_is_retried_or_reported`):
 
-- ダウンロードの読み始めの直後に出した一覧は 1 回拒まれ、200ms 待つと通った（7 回とも 209〜427ms で成功）。
-- ダウンロードのストリームを開いたまま読むのを止めていると、別セッションのダウンロード開始は 1 秒待っても拒まれ続けた（→ `DeviceBusy`）。同じ間もメタデータ（`GetValues`）と `Open` は通った。
-- 一覧どうしを 2 本のセッションで並べても拒まれなかった（2000 回超）。読み続けるダウンロード（5〜32MB）の最中に一覧を回し続けても、15 回とも拒まれなかった。
-- ただし最初の計測では、16MB のダウンロードの読み終わりまで（1.26 秒）一覧が拒まれ続けた回が 1 回あった（再現せず）。この状態では 1 秒のやり直しでは通らず `DeviceBusy` になる。
-
----
-
-## 8. スレッドと COM
-
-ジョブスレッド・UI スレッドとも STA で、接続プールのセッションはスレッドをまたいで貸し出される。デバイスは **`PortableDeviceFTM`**（free-threaded marshaler を集約した実装）で生成する。
-FTM のオブジェクトはどのアパートメントからでもプロキシ無しで直接呼べるので、`WpdSession` を別スレッドへ渡してよい（`unsafe impl Send`）。
-`PortableDevice`（アパートメント・スレッドの既定の実装）で生成すると、作ったアパートメント以外からの呼び出しが `RPC_E_WRONG_THREAD` になる。
-
-- **FTM でも、生成したアパートメントが消えると使えなくなる**（実機 A208SH で実測）。当初は呼び出しごとに `ComScope`（STA）を取って外していたため、COM 未初期化の作業スレッド（一覧の取得）では開いた直後にその STA が畳まれ、以後の呼び出しが `E_INVALIDARG`（0x80070057）になった。COM の利用者が他にいないプロセス（テスト）では解放時に ACCESS_VIOLATION で落ちた。
-- そこで WPD のオブジェクトは**プロセスの MTA** に住まわせる。MTA は `CoIncrementMTAUsage` で一度だけ保持して解放しない（`keep_process_mta`）。デバイスは使い捨ての MTA スレッドで開いて返す（`WpdSession::open`。STA のジョブスレッドで開くと、そのスレッドが終わった後にプールから貸し出されたセッションが使えない）。各呼び出しの入口は `mta_scope`（`ComScope::new_mta`）——未初期化のスレッドだけを MTA に入れ、STA のスレッド（ジョブ・UI）はそのまま使う（FTM なので STA からも直接呼べる）。
-- `WpdSession` の Drop では COM を初期化しない。初期化して Drop の末尾で外すと、フィールドの解放がその後に走り、未初期化のスレッドでは外した後の解放になる。
-- デバイスは読み書きで開き、アクセス拒否なら読み取り専用で開き直す（PTP のカメラ等、書き込みアクセスを拒むデバイスがある）。クライアントの `SECURITY_QUALITY_OF_SERVICE` は `SECURITY_IMPERSONATION`
-  （既定の匿名レベルだとドライバーが呼び出し元を識別できず、一部の操作を拒む）。
-- **WPD の操作に上限は掛かっていない。** `IPortableDevice::Open` にタイムアウトを渡す口が無く、`connect` はプールの `timeout` を使わない。端末が画面ロック中などで応答を止めたときに待つのはドライバー任せ。プールに残すセッションは 2 本（MTP は 1 デバイスへの要求を直列に処理する）。
-- `WpdDevices::resolve` はこの時点でデバイスを開かない（プールの遅延接続）。PnP ID ごとに `ConnectionFileSystem` を使い回す。
+- A listing issued right after a download started reading was refused once and went through after waiting 200ms (it succeeded in 209 to 427ms all 7 times).
+- While a download stream was left open and not being read, the start of a download in another session kept being refused even after waiting 1 second (-> `DeviceBusy`). During the same time, metadata (`GetValues`) and `Open` went through.
+- Running listings against each other in 2 sessions was not refused (over 2000 times). Even when listings were kept running during a download (5 to 32MB) that kept reading, none was refused in 15 out of 15 times.
+- However, in the first measurement there was one run where listings kept being refused until the end of reading a 16MB download (1.26 seconds) (not reproduced). In this state a 1-second retry does not get through and it becomes `DeviceBusy`.
 
 ---
 
-## 9. テスト
+## 8. Threads and COM
 
-- COM に触らない層を fake で回す: `ObjectSource`（偽のツリーで ID 解決・キャッシュ・不在・古い ID の引き直し、`object_tree.rs`）と
-  `UploadDevice` / `UploadStream`（偽のデバイスで確定・破棄・上書き・サイズ不足、`transfer.rs`）。
-- 名前付け（`assign_names`）、`wpd://` の解析・書き出し・親子（`virtual_path/tests.rs`）、`devices://` の子（`devices_root_filesystem.rs`）、HRESULT の写像（`com.rs`）は純粋な単体テスト。
-- 占有中のやり直し（`retry_busy_with`。待ち方を差し替えて回数・間隔・上限を確かめる）と、やり直しの後の写像（`read_error_of`）も `com.rs` の単体テスト。
-- `retry_busy` と `read_error` を各 COM 呼び出し点（§7.1 の 5 か所）へ通す**配線は、単体テストでは検出できない**（COM に触れる）。外す退行は CI を緑のまま通り、案内が生の `Io` に戻る。`live_busy_is_retried_or_reported` で確かめる。
-- 実機テスト（`#[ignore]`。端末をつないで `--test-threads=1` で手で回す）: `com::tests::live_device_round_trip_across_threads` / `com::tests::live_busy_is_retried_or_reported` / `devices::tests::live_overwrite_through_filesystem` / `devices::tests::live_copy_within_device_through_streaming` / `devices::tests::live_split_join_within_device`。
-- **実機（実際のスマホ・カメラ）の動作は手動検証**。自動テストは端末の有無に依存しない（`connected_devices` の件数は環境依存なので主張しない）。
+Both the job threads and the UI thread are STA, and the connection pool's sessions are lent across threads. The device is created with **`PortableDeviceFTM`** (the implementation that aggregates the free-threaded marshaler).
+An FTM object can be called directly from any apartment without a proxy, so a `WpdSession` may be handed to another thread (`unsafe impl Send`).
+Creating it with `PortableDevice` (the default apartment-threaded implementation) makes a call from any apartment other than the one that created it `RPC_E_WRONG_THREAD`.
+
+- **Even an FTM becomes unusable when the apartment that created it goes away** (measured on the real device A208SH). Initially a `ComScope` (STA) was taken and released on every call, so on a worker thread with COM uninitialized (the listing fetch) that STA was torn down right after opening, and from then on calls became `E_INVALIDARG` (0x80070057). In a process where nothing else uses COM (tests), it crashed with ACCESS_VIOLATION on release.
+- So WPD objects are made to live in **the process's MTA**. The MTA is held once with `CoIncrementMTAUsage` and never released (`keep_process_mta`). The device is opened on a throwaway MTA thread and returned (`WpdSession::open`; if opened on an STA job thread, a session lent from the pool after that thread ends cannot be used). The entry of each call is `mta_scope` (`ComScope::new_mta`) — it puts only an uninitialized thread into the MTA and uses an STA thread (job, UI) as it is (it is an FTM, so it can be called directly from an STA too).
+- `WpdSession`'s Drop does not initialize COM. If it were initialized and released at the end of Drop, the release of the fields would run after that, and on an uninitialized thread it would be a release after the teardown.
+- The device is opened for read and write, and reopened read-only if access is denied (some devices, such as PTP cameras, refuse write access). The client's `SECURITY_QUALITY_OF_SERVICE` is `SECURITY_IMPERSONATION`
+  (at the default anonymous level the driver cannot identify the caller and refuses some operations).
+- **No upper limit is placed on WPD operations.** `IPortableDevice::Open` has no way to pass a timeout, and `connect` does not use the pool's `timeout`. What happens when the device stops responding, such as while its screen is locked, is left to the driver. The pool keeps 2 sessions (MTP processes requests to one device serially).
+- `WpdDevices::resolve` does not open the device at this point (the pool connects lazily). A `ConnectionFileSystem` is reused for each PnP ID.
 
 ---
 
-## 10. 既知の制約とスコープ外
+## 9. Tests
 
-- **端末の画面ロック中は応答が絞られる**（実機 A208SH）。名前の読めないオブジェクトが列挙に混じり、実在のフォルダーも `ERROR_DEVICE_UNREACHABLE`（0x80070141）で一覧できなくなった。エクスプローラーでも同じで、ロックを解除して抜き差しするまで戻らなかった。
-- **同じ端末への同時の要求は `ERROR_BUSY`（0x800700AA）で拒まれうる**（実機 A208SH で、別プロセスの 2 本の転送を並行させて実測）。プールは 1 セッションを 1 スレッドへしか貸さないが、セッションが 2 本あれば一覧と転送は並行しうる。読み取り系は短い待ちでやり直し、それでも拒まれれば転送中の案内（`DeviceBusy`）を出す（§7.1）。書き込みは拒まれたら失敗として返る。実機テストは `--test-threads=1` で直列に回す。
-  - **読むのを止めたダウンロードのストリームがあると、別セッションのダウンロード開始は拒まれ続ける**（§7.1。`DeviceBusy`）。読み続けている最中に 2 本目のダウンロードを始める組み合わせ（同じ端末から 2 本の転送を並べる場合）は未実測。
-  - **同じ端末の中でのコピー・移動（WPD→WPD）は、出所を読み切ってから書く**（#2796）: ダウンロードを開いたまま書き込み（`begin_upload`）や上書きの退避（改名）を始めると `ERROR_BUSY` で拒まれる（実機 A208SH、#2759 で実測）。そこで `WpdProvider` は `needs_source_closed_before_write` を `true` で答え、共通層が出所を `%TEMP%` の一時ファイルへ読み切って読み取りを閉じてから宛先を開く（[ジョブ設計](../../architecture/file_operation_jobs.md)のストリーミング）。一時ファイルぶん（ファイル 1 件の大きさ）のディスクを使う。進捗は前半が読み切り、後半が書き込み。
-    - 衝突の相手が出所そのもの（同じフォルダーへ戻す・配下を畳む移動で一部が既に宛先に居る）なら、上書きを選んでいても書かずに飛ばす（読み切ると自分自身への上書きが通り、移動はその後に同じパスを消すため）。
-    - 「同じ端末」の判定は FS インスタンスの同一性（`is_same_filesystem`）。同名の端末の抜き差しで連番がずれ、同じ物理端末に別のインスタンスができると（古いタブと新しいタブの間など）、読み切らずに流して `ERROR_BUSY` になりうる。実機テストは `devices::tests::live_copy_within_device_through_streaming`。
-  - **同じ端末の中での分割・結合も、読み取りを閉じてから書く**（#2800）: 分割は出所を、結合は全パートを（1 個ずつ開いて閉じながら）`%TEMP%` の一時ファイル 1 本へ読み切ってから書き込みを開く（`file_split.rs`。判定は同じ `needs_source_closed_before_write`）。読み切った実長でパート数と名前を確かめ直し、各書き込みには実際に書く長さを申告する（最後の端数のパートに分割サイズを申告すると、短く書いた書き込みが確定しない）。一時ファイルぶん（分割は元ファイル、結合は出力 1 本の大きさ）のディスクを使う。進捗は前半が読み切り、後半が書き込み。実機テストは `devices::tests::live_split_join_within_device`。
-- **抜き差しはツリーと `devices://` へ自動で反映される**（§3.1）。ただし、つないだままの端末側で増えた項目は、一覧の再読み込みまで見えない（端末の変更は監視しない）。
-  `wpd://` を基点にした検索結果のタブも、抜き差しでは追従しない。
-- 接続管理ダイアログ（保存接続が無いので不要）・サムネイル・ネイティブ Copy/Move・日時変更は対象外。
-- 書き込みは `size_hint`（出所の一覧の大きさ）を申告して直接書くので、出所が一覧と違う長さを返すと失敗する（多ければ `InvalidInput`、少なければ確定しない）。同じ端末の中（WPD→WPD）は読み切った実長を申告するので、`WPD_OBJECT_SIZE` を返さない端末（大きさ 0）でもこれにならない。別の端末を出所にしたときはなる。
-- 登録フォルダー（エイリアス）はデバイス内のパスを URL に継げる（`location_alias`）。
+- The layers that do not touch COM are run with fakes: `ObjectSource` (ID resolution, caching, absence, and re-lookup of stale IDs against a fake tree, `object_tree.rs`) and
+  `UploadDevice` / `UploadStream` (commit, discard, overwrite, and insufficient size against a fake device, `transfer.rs`).
+- Naming (`assign_names`), parsing, writing out, and parent / child of `wpd://` (`virtual_path/tests.rs`), the children of `devices://` (`devices_root_filesystem.rs`), and the HRESULT mapping (`com.rs`) are pure unit tests.
+- The retry on busy (`retry_busy_with`, which swaps out the wait to check the count, interval, and cap) and the mapping after the retry (`read_error_of`) are also unit tests in `com.rs`.
+- The **wiring that passes `retry_busy` and `read_error` through each COM call site (the 5 places in §7.1) cannot be detected by unit tests** (it touches COM). A regression that removes it passes CI green, and the guidance goes back to a raw `Io`. Check it with `live_busy_is_retried_or_reported`.
+- Real-device tests (`#[ignore]`; connect a device and run them by hand with `--test-threads=1`): `com::tests::live_device_round_trip_across_threads` / `com::tests::live_busy_is_retried_or_reported` / `devices::tests::live_overwrite_through_filesystem` / `devices::tests::live_copy_within_device_through_streaming` / `devices::tests::live_split_join_within_device`.
+- **The behavior of real hardware (an actual smartphone or camera) is verified by hand.** The automated tests do not depend on whether a device is present (they do not assert the number from `connected_devices`, since it depends on the environment).
+
+---
+
+## 10. Known constraints and out of scope
+
+- **While a device's screen is locked, responses are throttled** (real device A208SH). Objects whose names cannot be read are mixed into the enumeration, and even existing folders could no longer be listed, failing with `ERROR_DEVICE_UNREACHABLE` (0x80070141). Explorer behaved the same, and it did not recover until the lock was released and the device replugged.
+- **Simultaneous requests to the same device can be refused with `ERROR_BUSY` (0x800700AA)** (measured on the real device A208SH by running two transfers from separate processes in parallel). The pool lends one session to only one thread, but with two sessions a listing and a transfer can run in parallel. Reads retry after a short wait, and if they are still refused the in-transfer guidance (`DeviceBusy`) is shown (§7.1). A write that is refused is returned as a failure. The real-device tests are run serially with `--test-threads=1`.
+  - **While there is a download stream that has stopped being read, the start of a download in another session keeps being refused** (§7.1; `DeviceBusy`). The combination of starting a second download in the middle of one that is still being read (when two transfers from the same device run side by side) is unmeasured.
+  - **A copy or move within the same device (WPD -> WPD) reads the source to the end before writing** (#2796): starting a write (`begin_upload`) or the set-aside of an overwrite (a rename) while a download is open is refused with `ERROR_BUSY` (measured on the real device A208SH, #2759). So `WpdProvider` answers `needs_source_closed_before_write` with `true`, and the common layer reads the source to the end into a temporary file in `%TEMP%`, closes the read, and then opens the destination (the streaming in [Job design](../../architecture/file_operation_jobs.md)). It uses disk space for the temporary file (the size of one file). In the progress, the first half is the read-through and the second half is the write.
+    - If the conflicting party is the source itself (returning to the same folder, or a move that folds things under it where some already sit at the destination), nothing is written and it is skipped even when overwrite is chosen (after a read-through, an overwrite onto itself would go through, and the move would then delete the same path).
+    - The "same device" decision is the identity of the FS instance (`is_same_filesystem`). If replugging devices of the same name shifts the numbering and a different instance is made for the same physical device (such as between an old tab and a new tab), it may stream without reading through and hit `ERROR_BUSY`. The real-device test is `devices::tests::live_copy_within_device_through_streaming`.
+  - **Split and join within the same device also write after closing the read** (#2800): a split reads the source, and a join reads all the parts (opening and closing them one at a time), to the end into a single temporary file in `%TEMP%` before opening the write (`file_split.rs`. The decision is the same `needs_source_closed_before_write`). The part count and names are re-checked with the actual length read, and each write declares the length it will actually write (if the last, fractional part declared the split size, a write that wrote less would not be committed). It uses disk space for the temporary file (the original file for a split, the size of the one output for a join). In the progress, the first half is the read-through and the second half is the write. The real-device test is `devices::tests::live_split_join_within_device`.
+- **Plugging and unplugging are reflected automatically in the tree and `devices://`** (§3.1). However, an item added on the device side while it stays connected is not visible until the listing is reloaded (changes on the device are not watched).
+  A search-result tab based at `wpd://` also does not follow plugging and unplugging.
+- The connection management dialog (not needed, since there is no saved connection), thumbnails, native Copy/Move, and timestamp change are out of scope.
+- A write declares `size_hint` (the size in the source's listing) and writes directly, so if the source returns a length different from the listing, it fails (`InvalidInput` if more; not committed if less). Within the same device (WPD -> WPD) the actual length read is declared, so this does not happen even with a device that does not return `WPD_OBJECT_SIZE` (size 0). It does happen when a different device is the source.
+- A bookmark (alias) can append an in-device path to the URL (`location_alias`).
