@@ -17,9 +17,10 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use zip::read::ZipArchive;
 
-/// `archive_path` を [`ArchiveSource`] 経由で開く（#2082）。NAS 上の一過性ネットワークエラーは
-/// `ArchiveSource` が自動的に開き直して再開する（展開側 [`crate::infrastructure::local_filesystem::archive`]
-/// と共有する読み口）。`cancel` は再開待ちを止めるためのトークン（#2090）。
+/// Opens `archive_path` through an [`ArchiveSource`] (#2082). A transient network error on a NAS
+/// is automatically reopened and resumed by `ArchiveSource` (the reader shared with the
+/// extraction side [`crate::infrastructure::local_filesystem::archive`]). `cancel` is the token
+/// for stopping the wait to resume (#2090).
 fn open_archive<'a>(
     archive_path: &Path,
     cancel: Option<&'a AtomicBool>,
@@ -28,17 +29,19 @@ fn open_archive<'a>(
     open_archive_with(source)
 }
 
-/// 読み口から `ZipArchive` を組み立てる（中央ディレクトリの読み取り）。読み口の失敗の記録
-/// （[`SourceFailure`]）も呼び出し元へ返す。
+/// Builds a `ZipArchive` from the reader (reading the central directory). The record of the
+/// reader's failures ([`SourceFailure`]) is also returned to the caller.
 ///
-/// **読み口の記録は先に見る**（#2082 セルフレビュー）。中央ディレクトリを読む途中で読み口が
-/// 再開を使い切ると、`zip` は原因の I/O 失敗を `ZipError::Io` に包んで返す。それを文字列に
-/// 潰して `ArchiveError` へ落とすと、環境側の失敗が「書庫が壊れている」に化ける。
+/// **Look at the reader's record first** (#2082 self-review). If the reader uses up its
+/// resumptions while reading the central directory, `zip` wraps the causing I/O failure in
+/// `ZipError::Io` and returns it. Collapsing that into a string and dropping it into
+/// `ArchiveError` turns a failure on the environment's side into "the archive is corrupt".
 ///
-/// **開けた後も記録は要る**（PR#2085 レビュー P2）。`by_index_raw` / `by_index` /
-/// `by_index_decrypt` はエントリごとにローカルヘッダーを読み口から seek / read するので、
-/// そこで再開を使い切った失敗も同じく `ZipError::Io` で来る。素通しにすると、列挙は
-/// 「該当エントリを黙って飛ばす」、取り出しは「entry not found」「壊れている」に化ける。
+/// **The record is needed after opening too** (PR#2085 review P2). `by_index_raw` / `by_index` /
+/// `by_index_decrypt` seek / read the local header of each entry from the reader, so a failure
+/// that uses up the resumptions there also comes as `ZipError::Io`. If it is passed through, the
+/// listing turns into "silently skip the entry" and the extraction into "entry not found" or
+/// "corrupt".
 pub(crate) fn open_archive_with<'a, O: SourceOpener>(
     source: ArchiveSource<'a, O>,
 ) -> Result<(ZipArchive<ArchiveSource<'a, O>>, SourceFailure), AppError> {
@@ -48,9 +51,10 @@ pub(crate) fn open_archive_with<'a, O: SourceOpener>(
     Ok((archive, failure))
 }
 
-/// `zip` の失敗を、**読み口の記録を先に見てから** `classify` へ回す（`sevenz_failure_or_io` と
-/// 同じ規則）。読み口が自分の失敗を記録していれば出所は環境側で、原因をそのまま返す。
-/// 本体は形式非依存の [`failure_or_io`]（#2088）。
+/// Routes a failure of `zip` to `classify` **after looking at the reader's record first** (the
+/// same rule as `sevenz_failure_or_io`). If the reader has recorded its own failure, the source is
+/// the environment's side and the cause is returned as it is. The body is the format-independent
+/// [`failure_or_io`] (#2088).
 pub(crate) fn zip_failure_or_io(
     source: &SourceFailure,
     error: zip::result::ZipError,
@@ -59,16 +63,18 @@ pub(crate) fn zip_failure_or_io(
     failure_or_io(source, error, classify)
 }
 
-/// `zip` の失敗を汎用の [`AppError::ArchiveError`] へ落とす（[`zip_failure_or_io`] の `classify`）。
+/// Drops a failure of `zip` into the generic [`AppError::ArchiveError`] (the `classify` of
+/// [`zip_failure_or_io`]).
 pub(crate) fn archive_error(error: zip::result::ZipError) -> AppError {
     AppError::ArchiveError(error.to_string().into())
 }
 
-/// 列挙が `by_index_raw` の失敗を**飛ばしてよいか**。
+/// Whether the enumeration **may skip** a failure of `by_index_raw`.
 ///
-/// 一覧は壊れたエントリ 1 件で書庫全体を出せなくしない（従来どおり飛ばす）が、**読み口の失敗は
-/// 飛ばさない**（PR#2085 レビュー P2）——飛ばすと NAS の瞬断が「不完全な一覧」「存在しない」に
-/// 化ける。読み口が記録していれば `Err(Io)` を返す。
+/// The listing does not make the whole archive unlistable because of one broken entry (it skips as
+/// before), but it **does not skip a failure of the reader** (PR#2085 review P2) — skipping would
+/// turn a momentary NAS drop into an "incomplete listing" or "does not exist". If the reader has
+/// recorded it, `Err(Io)` is returned.
 fn skip_or_io(source: &SourceFailure) -> Result<(), AppError> {
     match source.take() {
         Some(io) => Err(AppError::Io(io)),
@@ -76,8 +82,8 @@ fn skip_or_io(source: &SourceFailure) -> Result<(), AppError> {
     }
 }
 
-/// 開いた書庫の全エントリ（`list_entries` の実体）。読み口を差し替えたテストから呼べるよう、
-/// 開く処理とは分けてある。
+/// All entries of an opened archive (the body of `list_entries`). It is kept separate from the
+/// opening so that tests with the reader swapped out can call it.
 fn entries_of<R: Read + Seek>(
     archive: &mut ZipArchive<R>,
     failure: &SourceFailure,
@@ -86,16 +92,17 @@ fn entries_of<R: Read + Seek>(
     let mut entries = Vec::new();
 
     for i in 0..archive.len() {
-        // **`by_index_raw`（復号を一切試みない入口）で読む**（#1397）。`by_index` は
-        // 暗号化フラグが立ったエントリで**中身に触れる前に**「鍵が要る」を返すため、
-        // これを使うと名前もサイズも平文で中央ディレクトリに入っているのに、
-        // パスワード付き ZIP の一覧が丸ごと出せなくなる。ここで要るのはメタデータだけで、
-        // それは暗号化されていない。
+        // **Read with `by_index_raw` (the entry point that never attempts decryption)** (#1397).
+        // `by_index` returns "a key is needed" for an entry with the encryption flag set **before
+        // touching the contents**, so using it would make the listing of a password-protected ZIP
+        // impossible as a whole, even though the names and sizes are in the central directory in
+        // plain text. All that is needed here is the metadata, and that is not encrypted.
         let file = archive
             .by_index_raw(i)
             .map_err(|e| zip_failure_or_io(failure, e, archive_error))?;
-        // UTF-8 フラグの有無に応じて、フラグありなら zip クレートの復号結果を採用、
-        // なしなら設定済みコードページで再復号する (詳細は decode_entry_name の doc 参照)。
+        // Depending on whether the UTF-8 flag is present: with the flag, the zip crate's decoding
+        // result is adopted; without it, the name is decoded again with the configured code page
+        // (see the doc of decode_entry_name for details).
         let name = zip_utils::decode_entry_name(
             file.name_raw(),
             zip_utils::has_utf8_flag(file.flags().as_u16()),
@@ -107,15 +114,16 @@ fn entries_of<R: Read + Seek>(
             continue;
         }
 
-        // ディレクトリ判定も復号後の名前で行う。`file.is_dir()`（クレートの CP437 復号名を
-        // 見る）のままだと、CP932 の「表」(0x95 0x5C) で終わる**ファイル**をディレクトリと
-        // 分類し、展開側の扱い（#1283 で復号後の名前へ揃えた）と食い違う。
+        // The directory judgment is also made on the decoded name. If `file.is_dir()` (which looks
+        // at the crate's CP437-decoded name) were kept, a **file** ending with `表` (0x95 0x5C) of
+        // CP932 would be classified as a directory, disagreeing with the extraction side (aligned
+        // to the decoded name in #1283).
         let is_dir = zip_utils::is_dir_entry_name(&name);
         let size = file.size();
         let compressed_size = file.compressed_size();
 
         entries.push(ArchiveEntry {
-            name: name.clone(), // ここでのnameはフルパス
+            name: name.clone(), // the name here is the full path
             path: name,
             is_dir,
             size,
@@ -129,8 +137,9 @@ fn entries_of<R: Read + Seek>(
     Ok(entries)
 }
 
-/// `exists` の実体（ルートの早期 `Ok(true)` は呼び出し側 [`ArchiveProvider::exists`] に残す）。
-/// 読み口を差し替えたテストから呼べるよう、開く処理とは分けてある（`entries_of` と同形）。
+/// The body of `exists` (the early `Ok(true)` for the root is left to the caller
+/// [`ArchiveProvider::exists`]). It is kept separate from the opening so that tests with the
+/// reader swapped out can call it (the same form as `entries_of`).
 fn exists_in<R: Read + Seek>(
     archive: &mut ZipArchive<R>,
     failure: &SourceFailure,
@@ -143,14 +152,14 @@ fn exists_in<R: Read + Seek>(
         format!("{}/", path_str)
     };
 
-    // ZipArchive::by_name() は zip クレートが CP437 で復号した名前に対する検索のため、
-    // Shift-JIS 等の非 UTF-8 エントリには到達できない。
-    // 全エントリを走査してデコード後の名前で完全一致 / ディレクトリ一致 / 暗黙的ディレクトリ
-    // のいずれかに該当するか確認する。
+    // ZipArchive::by_name() searches the names that the zip crate decoded as CP437, so it cannot
+    // reach non-UTF-8 entries such as Shift-JIS ones.
+    // Scan all entries and check whether the decoded name matches exactly, matches as a
+    // directory, or falls under an implicit directory.
     for i in 0..archive.len() {
-        // 名前しか見ないので復号を試みない（#1397。`list_entries` の説明を参照）。
-        // `by_index` のままだと、パスワード付き ZIP では全エントリが `Err` になり
-        // 「存在しない」と答えてしまう。
+        // Only the name is looked at, so decryption is not attempted (#1397; see the explanation
+        // in `list_entries`). If `by_index` were kept, every entry of a password-protected ZIP
+        // would be `Err` and it would answer "does not exist".
         match archive.by_index_raw(i) {
             Ok(file) => {
                 let name = zip_utils::decode_entry_name(
@@ -162,8 +171,9 @@ fn exists_in<R: Read + Seek>(
                     return Ok(true);
                 }
             }
-            // 読み口の失敗は「読めなかった」であって「存在しない」ではないので `Err` で返す
-            // （#2127）。復号器側の失敗（読み口は無事）は列挙と同じく飛ばして続行する。
+            // A failure of the reader means "could not be read", not "does not exist", so it is
+            // returned as `Err` (#2127). A failure on the decoder side (the reader is fine) is
+            // skipped and continued, as in the enumeration.
             Err(_) => skip_or_io(failure)?,
         }
     }
@@ -172,19 +182,22 @@ fn exists_in<R: Read + Seek>(
 }
 
 pub struct ZipArchiveProvider {
-    /// UTF-8 フラグ未設定エントリ名の復号に使うコードページの決定点（#1502）。
+    /// The decision point of the code page used to decode entry names without the UTF-8 flag
+    /// (#1502).
     ///
-    /// **1 つの値ではなく解決器を持つ**。書庫ごとの上書きがあるため、コードページは
-    /// 「どの書庫を開いているか」で決まる。展開側（`LocalFileSystem`）へ配るのと同じ
-    /// `Arc` を受け取ることで、一覧に出る名前と展開されるファイル名が必ず揃う（#1283）。
+    /// **It holds a resolver, not a single value.** Because there are per-archive overrides, the
+    /// code page is decided by "which archive is open". By receiving the same `Arc` that is handed
+    /// to the extraction side (`LocalFileSystem`), the names shown in the listing and the file
+    /// names that are extracted always match (#1283).
     encoding: Arc<ArchiveEncoding>,
-    /// 暗号化書庫の鍵の預かり所（#1397）。展開ジョブへ配るのと**同じ `Arc`**。
+    /// The custodian of the keys of encrypted archives (#1397). The **same `Arc`** that is handed
+    /// to the extraction jobs.
     ///
-    /// **ここは尋ねない。** 預かっている鍵があれば使い、無ければ
-    /// [`AppError::ArchivePasswordRequired`] で返す。`read_entry` はプレビュー・内容検索・
-    /// ネストした書庫への進入からワーカースレッド経由で引かれるので、ここでプロンプトを
-    /// 出すと**利用者が始めていない走査**からモーダルが飛び出す
-    /// （[`ArchivePassword`] の説明を参照）。
+    /// **It does not ask here.** If a stored key exists it is used, and if not,
+    /// [`AppError::ArchivePasswordRequired`] is returned. `read_entry` is pulled through worker
+    /// threads from preview, content search and entering nested archives, so showing a prompt here
+    /// would make a modal pop up from **a scan the user did not start** (see the explanation of
+    /// [`ArchivePassword`]).
     password: Arc<ArchivePassword>,
 }
 
@@ -196,30 +209,34 @@ impl ZipArchiveProvider {
         }
     }
 
-    /// アプリで唯一の [`ArchivePassword`] を配る（#1397）。展開ジョブが同じものを持つので、
-    /// 展開のために 1 度入れた鍵でそのまま一覧・プレビューも読める。
+    /// Hands out the application's single [`ArchivePassword`] (#1397). The extraction jobs hold
+    /// the same one, so a key entered once for extraction can be used as it is to read the listing
+    /// and the preview.
     pub fn with_password(mut self, password: Arc<ArchivePassword>) -> Self {
         self.password = password;
         self
     }
 
-    /// 固定のコードページで構築する（テスト用の近道）。
+    /// Constructs with a fixed code page (a shortcut for tests).
     ///
-    /// 本番は [`new`](Self::new) にアプリで唯一の [`ArchiveEncoding`] を渡す。ここで作った
-    /// provider は書庫ごとの上書きを持たないため、どの書庫でも同じコードページで復号する。
+    /// Production passes the application's single [`ArchiveEncoding`] to [`new`](Self::new). The
+    /// provider made here has no per-archive overrides, so it decodes every archive with the same
+    /// code page.
     pub fn with_code_page(code_page: u32) -> Self {
         Self::new(Arc::new(ArchiveEncoding::new(code_page)))
     }
 
-    /// `archive_path` のエントリ名を復号するコードページ。
+    /// The code page that decodes the entry names of `archive_path`.
     ///
-    /// **呼び出しごとに 1 度だけ引く**（エントリごとではない）。列挙は 1 書庫あたり数百〜数千
-    /// エントリを回すので、エントリごとに引くとロックの取得がその回数だけ走る。
+    /// **Look it up only once per call** (not per entry). An enumeration goes through hundreds to
+    /// thousands of entries per archive, so looking it up per entry would take the lock that many
+    /// times.
     fn code_page_for(&self, archive_path: &Path) -> u32 {
         self.encoding.code_page_for(archive_path)
     }
 
-    /// エントリ内容を先頭 `limit` バイトまで読む。`read_entry` / `read_entry_bounded` の実体。
+    /// Reads the entry contents up to the first `limit` bytes. The body of `read_entry` /
+    /// `read_entry_bounded`.
     fn read_entry_limited(
         &self,
         archive_path: &Path,
@@ -232,8 +249,8 @@ impl ZipArchiveProvider {
         let path_str = zip_utils::normalize_path(&entry_path.to_string_lossy());
         let code_page = self.code_page_for(archive_path);
 
-        // ZipArchive::by_name() は CP437 復号後の名前で検索されるため、Shift-JIS 等の
-        // エントリには到達できない。デコード後の名前と一致するインデックスを探す。
+        // ZipArchive::by_name() searches by the CP437-decoded name, so it cannot reach entries such
+        // as Shift-JIS ones. Look for the index that matches the decoded name.
         let mut found_index: Option<usize> = None;
         for i in 0..archive.len() {
             match archive.by_index_raw(i) {
@@ -255,15 +272,17 @@ impl ZipArchiveProvider {
         let index = found_index.ok_or_else(|| {
             AppError::ArchiveError(format!("entry not found: {}", path_str).into())
         })?;
-        // 預かっている鍵があれば使う。無ければ `by_index` が「鍵が要る」で落ちるので、
-        // それを型に載せ替えて返す（[`Self::password`] の doc を参照。ここでは尋ねない）。
+        // If a stored key exists, use it. If not, `by_index` fails with "a key is needed", so
+        // move that onto a type and return it (see the doc of [`Self::password`]; it does not ask
+        // here).
         let Some(password) = self.password.password_for(archive_path) else {
             let file = archive.by_index(index).map_err(|e| {
                 zip_failure_or_io(&failure, e, |e| zip_utils::password_error(e, archive_path))
             })?;
             return read_prefix(file, limit);
         };
-        // 鍵の符号化は名前と同じコードページから試す（[`zip_utils::password_candidates`]）。
+        // The key's encoding is tried starting from the same code page as the names
+        // ([`zip_utils::password_candidates`]).
         let candidates =
             zip_utils::password_candidates(&password, code_page, zip_utils::ansi_code_page());
         read_entry_with_candidates(
@@ -277,23 +296,29 @@ impl ZipArchiveProvider {
     }
 }
 
-/// 鍵のバイト列の候補を順に試して `index` のエントリを読む（#2178）。
+/// Tries the candidates for the key bytes in turn and reads the entry at `index` (#2178).
 ///
-/// 候補の順序と、**検証値をたまたま通った誤候補**の扱いは
-/// [`zip_utils::password_candidates`] の doc。ここでは:
+/// The order of the candidates and the handling of **a wrong candidate that happens to pass the
+/// verification value** are in the doc of [`zip_utils::password_candidates`]. Here:
 ///
-/// - `by_index_decrypt` が `InvalidPassword` → 次の候補。最後の候補でもそうなら、先に検証値を
-///   通った候補が読み出しで落ちていればその失敗（鍵は認証済みなので「違います」ではない。
-///   #1397）、無ければ「パスワードが違います」。
-/// - 検証値を通った候補の読み出しが落ちた → **読み口の記録があれば環境側**なので候補を変えても
-///   直らず、そのまま `Io`（#2074 の「出所で分類」）。無ければ中身の照合失敗（CRC・伸長の
-///   解釈失敗）で、すり抜けた誤候補の可能性があるので次の候補。
+/// - `by_index_decrypt` gives `InvalidPassword` → the next candidate. If it is so for the last
+///   candidate too, then if a candidate that passed the verification value earlier failed in
+///   reading, that failure (the key was authenticated, so it is not "Incorrect"; #1397), and if
+///   there is none, "Incorrect password".
+/// - The reading of a candidate that passed the verification value failed → **if the reader has a
+///   record, it is the environment's side**, so changing the candidate does not fix it, and it is
+///   `Io` as it is ("classify by source" of #2074). If there is none, it is a failure to verify
+///   the contents (a CRC or decompression interpretation failure), and since it may be a wrong
+///   candidate that slipped through, the next candidate.
 ///
-/// `limit` で途中までしか読まないとき（プレビュー）、すり抜けた誤候補の読み出しは末尾の照合に
-/// 届かないので化けたまま返りうる（Deflate でも伸長器が偶然受理すれば同じ。圧縮方式に依らず
-/// 「末尾まで読まない限り検出できない」）。防ぐには末尾まで読む（＝上限の意味が無くなる）しか
-/// なく、確率（ZipCrypto で 1/256・AES で 1/65536）と、候補が 2 つあるのは非 ASCII の鍵だけで
-/// あることから、ここでは払わない。展開側は末尾まで読み捨てる検査を元から持つので、この穴は無い。
+/// When reading only partway because of `limit` (preview), the reading of a wrong candidate that
+/// slipped through does not reach the check at the end, so it may be returned garbled (the same
+/// with Deflate if the decompressor happens to accept it; regardless of the compression method,
+/// "it cannot be detected unless read to the end"). The only way to prevent it is to read to the
+/// end (= the limit would be meaningless), and given the probability (1/256 for ZipCrypto, 1/65536
+/// for AES) and that two candidates exist only for non-ASCII keys, the cost is not paid here. The
+/// extraction side originally has a check that reads and discards to the end, so it has no such
+/// hole.
 fn read_entry_with_candidates<R: Read + Seek>(
     archive: &mut ZipArchive<R>,
     index: usize,
@@ -318,7 +343,8 @@ fn read_entry_with_candidates<R: Read + Seek>(
                 }));
             }
         };
-        // 読み取りの直前に消す——残っているのは前の候補や名前探しの失敗であってはならない。
+        // Clear it right before reading — what remains must not be a failure of an earlier
+        // candidate or of the name search.
         failure.clear();
         match read_prefix(file, limit) {
             Ok(bytes) => return Ok(bytes),
@@ -334,12 +360,13 @@ fn read_entry_with_candidates<R: Read + Seek>(
             }
         }
     }
-    unreachable!("password_candidates は空にならない")
+    unreachable!("password_candidates is never empty")
 }
 
 impl Default for ZipArchiveProvider {
-    /// 設定なしで構築されるテスト・後方互換用フォールバック。
-    /// UTF-8 を仮定するため、ASCII / UTF-8 ファイル名のみで構成された ZIP は問題なく扱える。
+    /// A fallback constructed without settings, for tests and backward compatibility.
+    /// It assumes UTF-8, so a ZIP made up only of ASCII / UTF-8 file names is handled without
+    /// problems.
     fn default() -> Self {
         Self::with_code_page(code_page::CP_UTF8)
     }
@@ -365,18 +392,18 @@ impl ArchiveProvider for ZipArchiveProvider {
         &["zip"]
     }
 
-    /// ZIP のエントリ名は UTF-8 フラグが無ければコードページ依存なので、書庫ごとの指定が効く
-    /// （#1502）。この形式だけが `true` を返す。
+    /// ZIP entry names depend on the code page when the UTF-8 flag is absent, so a per-archive
+    /// setting takes effect (#1502). Only this format returns `true`.
     fn uses_filename_code_page(&self) -> bool {
         true
     }
 
-    /// `ArchivePassword` から鍵を引いて復号する（#2177）。
+    /// Looks up the key from `ArchivePassword` and decrypts (#2177).
     fn accepts_password(&self) -> bool {
         true
     }
 
-    /// ZIP は `zip_edit` で書き換えられる（#1477）。
+    /// A ZIP can be rewritten with `zip_edit` (#1477).
     fn editor(&self) -> Option<&dyn ArchiveEditor> {
         Some(self)
     }
@@ -398,7 +425,7 @@ impl ArchiveProvider for ZipArchiveProvider {
     ) -> Result<Vec<ArchiveEntry>, AppError> {
         let (mut archive, failure) = open_archive(archive_path, cancel)?;
 
-        // 1. パス正規化と検索プレフィックスの生成
+        // 1. Normalize the path and generate the search prefix
         let target_dir = zip_utils::normalize_path(&internal_path.to_string_lossy());
         let target_prefix = if target_dir.is_empty() {
             String::new()
@@ -408,13 +435,15 @@ impl ArchiveProvider for ZipArchiveProvider {
             format!("{}/", target_dir)
         };
 
-        // 2. 疎なメタデータの収集 (ZipArchive の借用制約を回避するため一度インデックスと基本情報を収集)
-        // ZipArchive::by_index() は &mut self を要求するため、イテレータチェーン内で直接
-        // ArchiveEntry を構築し続けるとライフタイム管理が複雑になる。
+        // 2. Collect sparse metadata (to avoid the borrow constraint of ZipArchive, collect the
+        // index and basic information once)
+        // ZipArchive::by_index() requires &mut self, so building ArchiveEntry directly inside the
+        // iterator chain would complicate lifetime management.
         let mut raw_entries = Vec::new();
         let code_page = self.code_page_for(archive_path);
         for i in 0..archive.len() {
-            // メタデータだけなので復号を試みない（#1397。`list_entries` の説明を参照）。
+            // Only the metadata is needed, so decryption is not attempted (#1397; see the
+            // explanation in `list_entries`).
             let file = match archive.by_index_raw(i) {
                 Ok(file) => file,
                 Err(_) => {
@@ -444,7 +473,8 @@ impl ArchiveProvider for ZipArchiveProvider {
             }
         }
 
-        // 3. パイプライン処理: 絞り込み、相対パス解決、重複排除、エントリ構築
+        // 3. Pipeline processing: filtering, relative path resolution, deduplication, entry
+        // construction
         let mut entries = raw_entries
             .into_iter()
             .filter_map(
@@ -454,14 +484,16 @@ impl ArchiveProvider for ZipArchiveProvider {
                         return None;
                     }
 
-                    // 最初の子要素の名前を取り出す (a/b.txt -> a)
+                    // Take out the name of the first child element (a/b.txt -> a)
                     if let Some(idx) = relative_path.find('/') {
                         let entry_name = &relative_path[0..idx];
                         if entry_name.is_empty() {
                             None
                         } else {
-                            // idx + 1 == relative_path.len() のとき末尾が '/' だけなので明示的ディレクトリエントリ
-                            // それ以外はパス途中から補完したディレクトリのため日時不明
+                            // When idx + 1 == relative_path.len(), only the trailing '/' remains,
+                            // so it is an explicit directory entry.
+                            // Otherwise it is a directory filled in from the middle of a path, so
+                            // its date and time are unknown
                             let entry_last_modified = if idx + 1 == relative_path.len() {
                                 last_modified
                             } else {
@@ -477,7 +509,7 @@ impl ArchiveProvider for ZipArchiveProvider {
                             })
                         }
                     } else {
-                        // 直下のファイルまたは明示的なディレクトリ
+                        // A file directly below, or an explicit directory
                         Some(ArchiveEntry {
                             name: relative_path.to_string(),
                             path: full_name,
@@ -489,7 +521,8 @@ impl ArchiveProvider for ZipArchiveProvider {
                     }
                 },
             )
-            // 4. 重複排除 (同一名のエントリを統合; 明示的エントリの last_modified を優先)
+            // 4. Deduplication (merge entries of the same name; the last_modified of the explicit
+            // entry takes priority)
             .fold(
                 (HashMap::<String, usize>::new(), Vec::<ArchiveEntry>::new()),
                 |(mut seen, mut acc), entry| {
@@ -506,7 +539,7 @@ impl ArchiveProvider for ZipArchiveProvider {
             )
             .1;
 
-        // 5. ソート: ディレクトリ優先、その後名前順
+        // 5. Sort: directories first, then by name
         entries.sort_by(|a, b| {
             if a.is_dir != b.is_dir {
                 return b.is_dir.cmp(&a.is_dir);
@@ -524,8 +557,9 @@ impl ArchiveProvider for ZipArchiveProvider {
         cancel: Option<&AtomicBool>,
     ) -> Result<bool, AppError> {
         let path_str = zip_utils::normalize_path(&entry_path.to_string_lossy());
-        // ルートは書庫を開かずに「在る」と答える（`SevenZArchiveProvider::exists` の doc を参照。
-        // 読めるかどうかは列挙の仕事で、ここで潰すと理由が失われる）。
+        // The root answers "present" without opening the archive (see the doc of
+        // `SevenZArchiveProvider::exists`. Whether it can be read is the job of the enumeration,
+        // and collapsing it here would lose the reason).
         if path_str.is_empty() {
             return Ok(true);
         }
@@ -544,7 +578,8 @@ impl ArchiveProvider for ZipArchiveProvider {
         self.read_entry_limited(archive_path, entry_path, u64::MAX, cancel)
     }
 
-    /// ヘッダーの申告サイズは見ずに、実際に展開するバイト数を `limit` で抑える（#1091）。
+    /// Does not look at the size declared in the header, and bounds the number of bytes actually
+    /// extracted with `limit` (#1091).
     fn read_entry_bounded(
         &self,
         archive_path: &Path,
@@ -560,8 +595,9 @@ impl ArchiveProvider for ZipArchiveProvider {
 mod tests {
     use super::*;
     use std::fs::File;
-    // UTF-8 フラグ無しの書庫を組み立てる fixture。展開側（`local_filesystem::archive`）の
-    // テストと**同じ書庫**を材料にするため共有モジュールに置いてある。
+    // Fixtures that assemble an archive without the UTF-8 flag. They are placed in a shared module
+    // so that the material is **the same archives** as in the tests of the extraction side
+    // (`local_filesystem::archive`).
     use crate::tests::zip_fixtures::{
         SJIS_HYOU, SJIS_NIHONGO_TXT, build_legacy_zip, make_zip_with_raw_entry_names,
     };
@@ -641,9 +677,10 @@ mod tests {
 
         // read_entry
         //
-        // このブロックは `feature = "file-viewer"` で囲まれていたが、`read_entry` はネストした
-        // アーカイブの取り出しにも使うため常時コンパイルされる（`ArchiveProvider::read_entry`
-        // の doc を参照）。CI は既定 feature で走るので、ゲートしたままでは検証されない（#1230）。
+        // This block used to be enclosed in `feature = "file-viewer"`, but `read_entry` is also
+        // used to extract nested archives, so it is always compiled (see the doc of
+        // `ArchiveProvider::read_entry`). CI runs with the default features, so it would not be
+        // verified if it stayed gated (#1230).
         let content = provider
             .read_entry(&zip_path, Path::new("hello.txt"), None)
             .expect("Failed to read entry");
@@ -655,13 +692,14 @@ mod tests {
         assert_eq!(inner_content, b"Inner");
     }
 
-    /// `read_entry_bounded()` がエントリの末尾まで読んでいないことを、**読み取りの境界**で
-    /// 検証する（#1091）。
+    /// Verifies, at **the boundary of reading**, that `read_entry_bounded()` does not read to the
+    /// end of the entry (#1091).
     ///
-    /// バイト数の比較だけでは「全量展開してから切り詰めた」実装と区別できない。そこで
-    /// エントリデータの末尾 1 バイトを壊した ZIP を作る。`zip` クレートは EOF に達した時点で
-    /// CRC を照合するので、**最後まで読む実装は必ず失敗する**。上限で手前で止まる実装だけが
-    /// 成功し、しかも正しい先頭バイトを返す。
+    /// Comparing the number of bytes alone cannot distinguish it from an implementation that
+    /// "extracts everything and then truncates". So a ZIP is made in which the last byte of the
+    /// entry data is broken. The `zip` crate checks the CRC when it reaches EOF, so **an
+    /// implementation that reads to the end always fails**. Only an implementation that stops
+    /// short at the limit succeeds, and it also returns the correct leading bytes.
     #[test]
     fn bounded_read_stops_before_the_end_of_the_entry() {
         use std::io::Write;
@@ -675,7 +713,8 @@ mod tests {
         let zip_path = temp_dir.path().join("corrupt-tail.zip");
         let file = File::create(&zip_path).unwrap();
         let mut zip = zip::ZipWriter::new(file);
-        // Stored（無圧縮）にすると、エントリデータがファイル内にそのまま現れるので位置を特定できる。
+        // With Stored (uncompressed), the entry data appears in the file as it is, so its position
+        // can be located.
         zip.start_file(
             "big.bin",
             FileOptions::<()>::default().compression_method(zip::CompressionMethod::Stored),
@@ -684,7 +723,8 @@ mod tests {
         zip.write_all(&content).unwrap();
         zip.finish().unwrap();
 
-        // データ領域の末尾 1 バイトを反転させる（中央ディレクトリには名前しか無いので誤爆しない）。
+        // Flip the last byte of the data area (the central directory holds only the name, so there
+        // is no accidental hit).
         let mut raw = std::fs::read(&zip_path).unwrap();
         let data_start = raw
             .windows(MARKER.len())
@@ -700,16 +740,17 @@ mod tests {
             provider
                 .read_entry(&zip_path, Path::new("big.bin"), None)
                 .is_err(),
-            "末尾まで読む実装は CRC 照合で失敗するはず（テストの前提の確認）"
+            "reading to the end should fail the CRC check (confirms the test premise)"
         );
 
         let prefix = provider
             .read_entry_bounded(&zip_path, Path::new("big.bin"), MARKER.len() as u64, None)
-            .expect("上限まで読むだけなら壊れた末尾に触れないので成功するはず");
+            .expect("reading only up to the limit never touches the broken tail, so it succeeds");
         assert_eq!(prefix, MARKER);
     }
 
-    /// 上限がエントリ全体より大きい場合は、単に全部返す（切り詰めない）。
+    /// When the limit is larger than the whole entry, it simply returns everything (no
+    /// truncation).
     #[test]
     fn bounded_read_returns_whole_entry_when_under_the_limit() {
         use std::io::Write;
@@ -731,10 +772,11 @@ mod tests {
         assert_eq!(bytes, b"Hello World");
     }
 
-    /// ZIP の MS-DOS 日時は現地時刻として解釈する（#1154）。
+    /// The MS-DOS date and time of ZIP are interpreted as local time (#1154).
     ///
-    /// CI は単一タイムゾーンでしか回らないため「UTC で何時か」ではなく、表示側と同じ
-    /// `DateTime<Local>` へ戻したときに**入力と同じ壁時計**になることを検証する。
+    /// CI runs in a single time zone only, so this verifies not "what time it is in UTC" but that,
+    /// when converted back to the same `DateTime<Local>` as the display side uses, it becomes **the
+    /// same wall clock as the input**.
     #[test]
     fn list_reads_dos_timestamp_as_local_wall_clock() {
         use std::io::Write;
@@ -759,28 +801,29 @@ mod tests {
             .expect("list_entries")
             .into_iter()
             .find(|e| e.name == "folder/stamped.txt")
-            .expect("エントリが見つからない");
+            .expect("entry not found");
         assert_eq!(
             local_wall_clock(listed.last_modified),
             "2026-07-30 18:45:00"
         );
 
-        // list_directory は別経路で last_modified を組み立てるので、そちらも確認する
+        // list_directory builds last_modified through a separate route, so check that as well
         let in_dir = provider
             .list_directory(&zip_path, Path::new("folder"), None)
             .expect("list_directory")
             .into_iter()
             .find(|e| e.name == "stamped.txt")
-            .expect("エントリが見つからない");
+            .expect("entry not found");
         assert_eq!(
             local_wall_clock(in_dir.last_modified),
             "2026-07-30 18:45:00"
         );
     }
 
-    /// `SystemTime` を表示側と同じ現地時刻の壁時計文字列へ戻す。
+    /// Converts a `SystemTime` back to a wall-clock string in the same local time as the display
+    /// side.
     fn local_wall_clock(t: Option<std::time::SystemTime>) -> String {
-        let dt: chrono::DateTime<chrono::Local> = t.expect("更新日時が無い").into();
+        let dt: chrono::DateTime<chrono::Local> = t.expect("no modification date").into();
         dt.format("%Y-%m-%d %H:%M:%S").to_string()
     }
 
@@ -914,8 +957,9 @@ mod tests {
 
     #[test]
     fn test_zip_provider_utf8_flag_japanese_filename() {
-        // zip クレートは非 ASCII ファイル名で UTF-8 フラグを自動で立てる。
-        // この場合は name_raw() が UTF-8 バイト列を返すため、ロケールに関わらず正しく復号できる。
+        // The zip crate sets the UTF-8 flag automatically for non-ASCII file names.
+        // In this case name_raw() returns UTF-8 bytes, so it can be decoded correctly regardless of
+        // the locale.
         use std::fs;
         use std::io::Write;
         use zip::write::FileOptions;
@@ -937,7 +981,7 @@ mod tests {
         let entries = provider.list_entries(&zip_path, None).unwrap();
         assert!(
             entries.iter().any(|e| e.name == "日本語.txt"),
-            "UTF-8 フラグ付きの日本語ファイル名が復号されること: got {:?}",
+            "a Japanese file name with the UTF-8 flag should be decoded: got {:?}",
             entries.iter().map(|e| &e.name).collect::<Vec<_>>()
         );
 
@@ -955,18 +999,19 @@ mod tests {
 
     #[test]
     fn test_zip_provider_cp932_encoded_filename() {
-        // UTF-8 フラグなしで CP932 (Shift-JIS) でエンコードされた "日本語.txt" の固定バイト列を
-        // 含む ZIP を組み立て、CP932 設定の ZipArchiveProvider が UTF-8 文字列に復号することを
-        // 確認する (実行環境のロケールに依存しない)。
+        // Assemble a ZIP that contains the fixed bytes of `日本語.txt` encoded in CP932
+        // (Shift-JIS) without the UTF-8 flag, and confirm that a ZipArchiveProvider with the CP932
+        // setting decodes it into a UTF-8 string (independent of the execution environment's
+        // locale).
         use std::fs;
 
-        // 日(0x93 0xFA) 本(0x96 0x7B) 語(0x8C 0xEA) .txt
+        // `日`(0x93 0xFA) `本`(0x96 0x7B) `語`(0x8C 0xEA) .txt
         let cp932_name: &[u8] = b"\x93\xfa\x96\x7b\x8c\xea.txt";
         #[allow(invalid_from_utf8)]
         let cp932_is_invalid_utf8 = std::str::from_utf8(cp932_name).is_err();
         assert!(
             cp932_is_invalid_utf8,
-            "前提: CP932 バイト列は UTF-8 として無効"
+            "precondition: the CP932 bytes are invalid as UTF-8"
         );
 
         let content: &[u8] = b"hello";
@@ -994,7 +1039,7 @@ mod tests {
         assert_eq!(root.len(), 1);
         assert_eq!(root[0].name, "日本語.txt");
 
-        // exists / read_entry も復号後の名前で動作する
+        // exists / read_entry also work with the decoded name
         assert!(
             provider
                 .exists(&zip_path, Path::new("日本語.txt"), None)
@@ -1006,23 +1051,26 @@ mod tests {
                 .unwrap()
         );
 
-        // このブロックは `feature = "file-viewer"` で囲まれていたが、`read_entry` はネストした
-        // アーカイブの取り出しにも使うため常時コンパイルされる（`ArchiveProvider::read_entry`
-        // の doc を参照）。CI は既定 feature で走るので、ゲートしたままでは検証されない（#1230）。
+        // This block used to be enclosed in `feature = "file-viewer"`, but `read_entry` is also
+        // used to extract nested archives, so it is always compiled (see the doc of
+        // `ArchiveProvider::read_entry`). CI runs with the default features, so it would not be
+        // verified if it stayed gated (#1230).
         let read = provider
             .read_entry(&zip_path, Path::new("日本語.txt"), None)
             .expect("read_entry failed");
         assert_eq!(read, content);
     }
 
-    /// 一覧は**書庫ごとの上書き**（#1502）を引く。
+    /// The listing looks up the **per-archive override** (#1502).
     ///
-    /// 1 つの provider が複数の書庫を扱う（`main.rs` が作るのは ZIP 用に 1 インスタンスだけ）
-    /// ので、上書きが**その書庫にだけ**効くことをここで押さえる。中身の同じ 2 つの書庫を
-    /// 同じ provider で読み、片方だけ名前が変わることを見る——対照が無いと、上書きを全書庫へ
-    /// 適用してしまう実装でも緑になる。
+    /// One provider handles several archives (`main.rs` creates only one instance for ZIP), so
+    /// here we make sure the override takes effect **only for that archive**. Two archives with
+    /// the same contents are read with the same provider, and we check that the names change for
+    /// only one of them — without a control, an implementation that applies the override to every
+    /// archive would also be green.
     ///
-    /// 復号は列挙・存在確認・読み出しの 3 経路が別々にコードページを引くので、3 つとも通す。
+    /// Decoding looks up the code page separately in three routes (enumeration, existence check
+    /// and reading), so all three are exercised.
     #[test]
     fn listing_uses_the_per_archive_override() {
         use crate::application::archive_encoding::ArchiveEncoding;
@@ -1036,7 +1084,7 @@ mod tests {
         fs::write(&overridden, &zip_bytes).unwrap();
         fs::write(&untouched, &zip_bytes).unwrap();
 
-        // 既定は UTF-8。CP932 は片方の書庫にだけ効かせる。
+        // The default is UTF-8. CP932 is applied to only one of the archives.
         let encoding = Arc::new(ArchiveEncoding::default());
         encoding.set_override(&overridden, Some(932));
         let provider = ZipArchiveProvider::new(encoding);
@@ -1045,7 +1093,10 @@ mod tests {
             .list_entries(&overridden, None)
             .expect("list_entries failed");
         assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].name, "日本語.txt", "上書きが列挙に効いていない");
+        assert_eq!(
+            entries[0].name, "日本語.txt",
+            "the override does not take effect in the enumeration"
+        );
 
         let root = provider
             .list_directory(&overridden, Path::new(""), None)
@@ -1053,53 +1104,55 @@ mod tests {
         assert_eq!(root.len(), 1);
         assert_eq!(
             root[0].name, "日本語.txt",
-            "上書きが直下の列挙に効いていない"
+            "the override does not take effect in the direct-children listing"
         );
 
         assert!(
             provider
                 .exists(&overridden, Path::new("日本語.txt"), None)
                 .unwrap(),
-            "上書きが存在確認に効いていない"
+            "the override does not take effect in the existence check"
         );
         assert_eq!(
             provider
                 .read_entry(&overridden, Path::new("日本語.txt"), None)
                 .expect("read_entry failed"),
             b"hello",
-            "上書きが読み出しの名前解決に効いていない"
+            "the override does not take effect in the name resolution of reading"
         );
 
-        // **対照**: 同じ provider でも、上書きしていない書庫は既定（UTF-8）のまま。
+        // **Control**: even with the same provider, an archive without an override stays at the
+        // default (UTF-8).
         let untouched_entries = provider
             .list_entries(&untouched, None)
             .expect("list_entries failed");
         assert_eq!(untouched_entries.len(), 1);
         assert_ne!(
             untouched_entries[0].name, "日本語.txt",
-            "上書きを設定していない書庫まで CP932 で復号されている"
+            "even an archive without an override is decoded as CP932"
         );
         assert!(
             !provider
                 .exists(&untouched, Path::new("日本語.txt"), None)
                 .unwrap(),
-            "上書きを設定していない書庫で CP932 の名前が引けている"
+            "the CP932 name can be looked up in an archive without an override"
         );
     }
 
     #[test]
     fn test_zip_provider_cp437_box_drawing_filename() {
-        // UTF-8 フラグなしで CP437 でエンコードされた罫線文字 0xB3 = '│' を含むファイル名の
-        // 旧来の DOS-era ZIP を CP437 設定の Provider が復号できることを確認する。
+        // Confirm that a Provider with the CP437 setting can decode an old DOS-era ZIP whose file
+        // name contains the box-drawing character 0xB3 = '│' encoded in CP437 without the UTF-8
+        // flag.
         use std::fs;
 
-        // 罫線文字 '│' (CP437 0xB3) + ".txt"
+        // The box-drawing character '│' (CP437 0xB3) + ".txt"
         let cp437_name: &[u8] = b"\xb3.txt";
         #[allow(invalid_from_utf8)]
         let cp437_is_invalid_utf8 = std::str::from_utf8(cp437_name).is_err();
         assert!(
             cp437_is_invalid_utf8,
-            "前提: CP437 0xB3 は UTF-8 として無効"
+            "precondition: CP437 0xB3 is invalid as UTF-8"
         );
 
         let zip_bytes = build_legacy_zip(&[(cp437_name, b"hi")]);
@@ -1123,15 +1176,16 @@ mod tests {
         );
     }
 
-    /// UTF-8 フラグ OFF の書庫は、生バイト列が偶発的に妥当な UTF-8 でも設定コードページで復号する。
-    /// zip 9 の `name()` はフラグを見ず UTF-8 を先に試すので、`name()` を使う移植だと
-    /// 「©.txt」になって設定コードページが無視される。
+    /// An archive with the UTF-8 flag OFF is decoded with the configured code page even if the raw
+    /// bytes happen to be valid UTF-8. `name()` of zip 9 does not look at the flag and tries UTF-8
+    /// first, so a port that uses `name()` would give `©.txt` and the configured code page would
+    /// be ignored.
     #[test]
     fn test_zip_provider_flag_off_accidental_utf8_name_uses_code_page() {
         let raw: &[u8] = b"\xc2\xa9.txt";
         assert!(
             std::str::from_utf8(raw).is_ok(),
-            "前提: 偶発的に妥当な UTF-8"
+            "precondition: happens to be valid UTF-8"
         );
         let temp_dir = tempfile::tempdir().unwrap();
         let zip_path = temp_dir.path().join("accidental.zip");
@@ -1144,19 +1198,21 @@ mod tests {
         assert_eq!(entries[0].name, "┬⌐.txt");
     }
 
-    /// フラグ OFF でも Info-ZIP Unicode Path 拡張（0x7075）があれば、その UTF-8 名を使う（#2767）。
+    /// Even with the flag OFF, if the Info-ZIP Unicode Path extension (0x7075) is present, its
+    /// UTF-8 name is used (#2767).
     ///
-    /// 名前復号はクレートの `flags()` の UTF-8 ビットだけを見る。zip 9 は 0x7075 を採用したとき
-    /// `name_raw()` を UTF-8 名へ差し替え**ビットも立てる**——この前提が崩れると、Info-ZIP 製の
-    /// 「CP932 の名前＋0x7075」書庫で UTF-8 名が設定コードページで読まれて化ける。生の名前は
-    /// 非 ASCII にし（ASCII なら早期 return で前提を試さない）、0x7075 の名前は CP932 の復号
-    /// 結果と別物にして、どちらが採られたかを見分ける。
+    /// Name decoding looks only at the UTF-8 bit of the crate's `flags()`. When zip 9 adopts
+    /// 0x7075, it swaps `name_raw()` for the UTF-8 name **and also sets the bit** — if this
+    /// premise breaks, in an Info-ZIP archive with "a CP932 name + 0x7075" the UTF-8 name would be
+    /// read with the configured code page and garbled. The raw name is made non-ASCII (an ASCII
+    /// one would return early and not exercise the premise), and the name of 0x7075 is made
+    /// different from the CP932 decoding result so that which one was taken can be told apart.
     #[test]
     fn test_zip_provider_unicode_path_extra_wins_over_the_code_page() {
         use crate::tests::zip_fixtures::{build_legacy_zip_with_extra, unicode_path_extra};
         use std::fs;
 
-        let raw: &[u8] = b"\x93\xfa\x96\x7b\x8c\xea.txt"; // CP932 の「日本語.txt」
+        let raw: &[u8] = b"\x93\xfa\x96\x7b\x8c\xea.txt"; // `日本語.txt` in CP932
         let unicode = "ユニコード.txt";
         let extra = unicode_path_extra(raw, unicode);
         let temp_dir = tempfile::tempdir().unwrap();
@@ -1173,11 +1229,11 @@ mod tests {
             assert_eq!(
                 file.name_raw(),
                 unicode.as_bytes(),
-                "前提: クレートが 0x7075 を採用して生の名前を差し替える"
+                "precondition: the crate adopts 0x7075 and swaps the raw name"
             );
             assert!(
                 zip_utils::has_utf8_flag(file.flags().as_u16()),
-                "前提: 0x7075 を採用したらクレートが UTF-8 ビットを立てる（ヘッダーのビットは OFF）"
+                "precondition: once it adopts 0x7075 the crate sets the UTF-8 bit (the header bit is OFF)"
             );
         }
 
@@ -1188,12 +1244,13 @@ mod tests {
         assert_eq!(entries[0].name, unicode);
     }
 
-    /// ディレクトリ判定は**復号後の名前**で行う（PR#1284 レビュー P2）。
+    /// The directory judgment is made on **the decoded name** (PR#1284 review P2).
     ///
-    /// CP932 の「表」は `0x95 0x5C` で 2 バイト目が `\`。`ZipFile::is_dir()` はクレートが
-    /// CP437 復号した名前の末尾を見るため、このファイルを「ディレクトリ」と分類してしまう。
-    /// 展開側は復号後の名前で判定する（#1283）ので、一覧側が揃っていないと同じエントリを
-    /// 一覧はフォルダー・展開はファイルとして扱い、閲覧側から開けなくなる。
+    /// `表` in CP932 is `0x95 0x5C`, whose second byte is `\`. `ZipFile::is_dir()` looks at the end
+    /// of the name the crate decoded as CP437, so it classifies this file as a "directory". The
+    /// extraction side judges by the decoded name (#1283), so unless the listing side is aligned,
+    /// the same entry is treated as a folder by the listing and as a file by the extraction, and
+    /// can no longer be opened from the browsing side.
     #[test]
     fn entry_type_is_decided_by_the_decoded_name() {
         use std::fs;
@@ -1202,13 +1259,13 @@ mod tests {
         let zip_path = temp_dir.path().join("cp932-dirlike.zip");
         make_zip_with_raw_entry_names(&zip_path, &[(SJIS_HYOU, b"hyou")]);
 
-        // 前提: クレート自身は（CP437 復号の名前が `ò\` になるので）ディレクトリだと答える。
-        // ここが false なら、この検査は何も試していない。
+        // Premise: the crate itself answers that it is a directory (because the CP437-decoded name
+        // becomes `ò\`). If this is false, this check exercises nothing.
         {
             let mut archive = zip::ZipArchive::new(fs::File::open(&zip_path).unwrap()).unwrap();
             assert!(
                 archive.by_index(0).unwrap().is_dir(),
-                "前提: `ZipFile::is_dir()` は CP437 復号名の末尾 `\\` を見てディレクトリと答える"
+                "precondition: `ZipFile::is_dir()` looks at the trailing `\\` of the CP437-decoded name and says directory"
             );
         }
 
@@ -1221,7 +1278,7 @@ mod tests {
         assert_eq!(entries[0].name, "表");
         assert!(
             !entries[0].is_dir,
-            "list_entries: 復号後の名前は `表` でディレクトリではない"
+            "list_entries: the decoded name is `表`, not a directory"
         );
         assert_eq!(entries[0].size, 4);
 
@@ -1232,10 +1289,10 @@ mod tests {
         assert_eq!(root[0].name, "表");
         assert!(
             !root[0].is_dir,
-            "list_directory: 復号後の名前は `表` でディレクトリではない"
+            "list_directory: the decoded name is `表`, not a directory"
         );
 
-        // ファイルとして分類する以上、中身も取り出せる。
+        // Since it is classified as a file, its contents can also be extracted.
         assert_eq!(
             provider
                 .read_entry(&zip_path, Path::new("表"), None)
@@ -1284,9 +1341,9 @@ mod tests {
         );
     }
 
-    // ── 暗号化書庫（#1397）────────────────────────────────────────────────
+    // ── Encrypted archives (#1397) ──────────────────────────────────────────
 
-    /// `dir/secret.txt` 1 件を AES-256 で暗号化した ZIP を作る。
+    /// Makes a ZIP in which the single entry `dir/secret.txt` is encrypted with AES-256.
     fn make_encrypted_zip(path: &Path, password: &str) {
         use std::io::Write;
         use zip::write::SimpleFileOptions;
@@ -1299,20 +1356,22 @@ mod tests {
         writer.write_all(b"Top Secret").unwrap();
         writer.finish().unwrap();
 
-        // 前提の確認: 実際に暗号化フラグが立っていること（立っていなければ何も試していない）。
+        // Confirm the premise: that the encryption flag is actually set (if it is not, nothing is
+        // being exercised).
         let mut archive = zip::ZipArchive::new(std::fs::File::open(path).unwrap()).unwrap();
         assert!(
             archive.by_index_raw(0).unwrap().encrypted(),
-            "暗号化されていない ZIP を材料にしている"
+            "the material is a ZIP that is not encrypted"
         );
     }
 
-    /// **パスワード付き ZIP でも一覧は出る**（#1397 の回帰）。
+    /// **A password-protected ZIP still shows its listing** (a regression test for #1397).
     ///
-    /// ZIP はエントリ名もサイズも中央ディレクトリに平文で持つので、鍵が無くても一覧できる。
-    /// `by_index`（暗号化フラグを見て中身に触れる前にエラーを返す）で読むと、名前が読めるのに
-    /// **書庫まるごと開けなく**なる。`exists` まで見るのは、そちらが偽を返すと
-    /// `archive://` のパス解決が「中に何も無い」に倒れるため。
+    /// A ZIP holds both the entry names and the sizes in plain text in the central directory, so it
+    /// can be listed even without a key. Reading with `by_index` (which looks at the encryption
+    /// flag and returns an error before touching the contents) would make **the whole archive
+    /// unopenable** even though the names can be read. `exists` is also checked because, if it
+    /// returned false, the path resolution of `archive://` would fall to "there is nothing inside".
     #[test]
     fn an_encrypted_zip_still_lists_its_entries() {
         let temp_dir = tempfile::tempdir().unwrap();
@@ -1323,7 +1382,7 @@ mod tests {
 
         let entries = provider
             .list_entries(&archive_path, None)
-            .expect("鍵が無くても一覧は出るべき");
+            .expect("the listing should be shown even without a key");
         assert_eq!(
             entries.iter().map(|e| e.path.as_str()).collect::<Vec<_>>(),
             vec!["dir/secret.txt"]
@@ -1332,7 +1391,7 @@ mod tests {
 
         let root = provider
             .list_directory(&archive_path, Path::new(""), None)
-            .expect("鍵が無くてもディレクトリ一覧は出るべき");
+            .expect("the directory listing should be shown even without a key");
         assert_eq!(
             root.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
             vec!["dir"]
@@ -1355,10 +1414,10 @@ mod tests {
         );
     }
 
-    /// **中身は鍵が無ければ読めず、その旨が型で返る。**
+    /// **The contents cannot be read without a key, and that is returned as a type.**
     ///
-    /// `ArchiveError` に混ぜると、呼び出し側が「鍵が足りない」と「書庫が壊れている」を
-    /// 区別できず、案内も再試行も出せない。
+    /// If it were mixed into `ArchiveError`, the caller could not distinguish "the key is missing"
+    /// from "the archive is corrupt", and could show neither guidance nor a retry.
     #[test]
     fn reading_an_encrypted_entry_without_a_key_reports_that_a_password_is_required() {
         let temp_dir = tempfile::tempdir().unwrap();
@@ -1368,17 +1427,18 @@ mod tests {
         let provider = ZipArchiveProvider::default();
         let err = provider
             .read_entry(&archive_path, Path::new("dir/secret.txt"), None)
-            .expect_err("鍵なしで読めてしまった");
+            .expect_err("it could be read without a key");
         assert!(
             matches!(err, AppError::ArchivePasswordRequired(_)),
-            "ArchivePasswordRequired 以外で戻った: {err:?}"
+            "returned something other than ArchivePasswordRequired: {err:?}"
         );
     }
 
-    /// **預かっている鍵があれば、閲覧側もそれで読む。**
+    /// **If a stored key exists, the browsing side reads with it too.**
     ///
-    /// 展開で 1 度入れた鍵がそのままプレビューにも効く、という #1397 の中心。預かり所を
-    /// provider へ配り忘れると、展開はできるのに中身が見えないままになる。
+    /// The core of #1397: a key entered once for extraction also takes effect for the preview as
+    /// it is. If the custodian is forgotten when handing it to the provider, extraction works but
+    /// the contents stay invisible.
     #[test]
     fn a_stored_password_lets_the_provider_read_the_entry() {
         let temp_dir = tempfile::tempdir().unwrap();
@@ -1395,11 +1455,11 @@ mod tests {
         assert_eq!(
             provider
                 .read_entry(&archive_path, Path::new("dir/secret.txt"), None)
-                .expect("預かっている鍵で読めるべき"),
+                .expect("it should be readable with the stored key"),
             b"Top Secret"
         );
 
-        // 別の書庫の鍵は使わない（預かりは書庫 1 つ単位）。
+        // The key of another archive is not used (a stored key is per archive).
         let other = temp_dir.path().join("other.zip");
         make_encrypted_zip(&other, "hunter2");
         assert!(matches!(
@@ -1408,8 +1468,8 @@ mod tests {
         ));
     }
 
-    /// **間違った鍵は「違う」として返る。** 「鍵が要る」と同じにすると、呼び出し側が
-    /// 文言を出し分けられず、預かっている鍵を捨てる判断もできない。
+    /// **A wrong key comes back as "incorrect".** If it were the same as "a key is needed", the
+    /// caller could not vary the wording and could not decide to discard the stored key either.
     #[test]
     fn a_wrong_stored_password_reports_that_it_is_incorrect() {
         let temp_dir = tempfile::tempdir().unwrap();
@@ -1425,24 +1485,25 @@ mod tests {
 
         let err = provider
             .read_entry(&archive_path, Path::new("dir/secret.txt"), None)
-            .expect_err("違う鍵で読めてしまった");
+            .expect_err("it could be read with a wrong key");
         assert!(
             matches!(err, AppError::ArchivePasswordIncorrect(_)),
-            "ArchivePasswordIncorrect 以外で戻った: {err:?}"
+            "returned something other than ArchivePasswordIncorrect: {err:?}"
         );
     }
 
-    // ── 鍵の符号化（#2178）────────────────────────────────────────────────
+    // ── Key encoding (#2178) ────────────────────────────────────────────────
     //
-    // 材料の鍵は `秘密`。CP932 では `94 E9 96 A7`、UTF-8 では `E7 A7 98 E5 AF 86`。
-    // provider の書庫コードページを 932 に固定するので、候補は [CP932, (この機の ACP),
-    // UTF-8]——ACP が 932 なら畳まれ、932 に無い文字は無いので、どの CI 機でも 932 が先頭で
-    // UTF-8 が末尾。
+    // The key in the material is `秘密`. In CP932 it is `94 E9 96 A7`, in UTF-8 it is
+    // `E7 A7 98 E5 AF 86`. The provider's archive code page is fixed to 932, so the candidates are
+    // [CP932, (this machine's ACP), UTF-8] — folded if the ACP is 932, and since there is no
+    // character that 932 lacks, on any CI machine 932 comes first and UTF-8 last.
 
     const HIMITSU: &str = "秘密";
     const SJIS_HIMITSU: &[u8] = b"\x94\xe9\x96\xa7";
 
-    /// `dir/secret.txt` 1 件を、**生のバイト列の鍵**で AES-256 暗号化した ZIP を作る。
+    /// Makes a ZIP in which the single entry `dir/secret.txt` is AES-256 encrypted with **a key of
+    /// raw bytes**.
     fn make_encrypted_zip_with_key_bytes(path: &Path, key: &[u8]) {
         use std::io::Write;
         use zip::write::SimpleFileOptions;
@@ -1456,7 +1517,7 @@ mod tests {
         writer.finish().unwrap();
     }
 
-    /// 書庫コードページ 932・鍵 `key` を預けた provider。
+    /// A provider with archive code page 932 and the key `key` stored.
     fn provider_with_key_932(archive_path: &Path, key: &str) -> ZipArchiveProvider {
         let store = Arc::new(ArchivePassword::new());
         store.set(
@@ -1466,9 +1527,10 @@ mod tests {
         ZipArchiveProvider::with_code_page(932).with_password(store)
     }
 
-    /// **鍵を書庫のコードページで符号化した書庫が読める。** 日本語 Windows の 7-Zip・
-    /// Explorer・bsdtar が `秘密` で作る（読む）書庫はこの形（実測）。UTF-8 だけで渡す元の
-    /// 実装では、正しい鍵で「パスワードが違います」になっていた。
+    /// **An archive whose key was encoded in the archive's code page can be read.** The archives
+    /// that 7-Zip, Explorer and bsdtar on Japanese Windows make (read) with `秘密` are of this form
+    /// (measured). The original implementation, which passed only UTF-8, gave "Incorrect password"
+    /// with the correct key.
     #[test]
     fn an_entry_whose_key_was_encoded_in_the_archive_code_page_is_readable() {
         let temp_dir = tempfile::tempdir().unwrap();
@@ -1479,13 +1541,14 @@ mod tests {
         assert_eq!(
             provider
                 .read_entry(&archive_path, Path::new("dir/secret.txt"), None)
-                .expect("CP932 の鍵で読めるべき"),
+                .expect("it should be readable with the CP932 key"),
             b"Top Secret"
         );
     }
 
-    /// **UTF-8 の鍵の書庫（Unix のツール製）も読める**——コードページの候補が検証値で落ちた
-    /// あと UTF-8 を試す。候補を ACP だけにすると、今まで開けていた書庫が開けなくなる。
+    /// **An archive with a UTF-8 key (made by a Unix tool) can also be read** — after the code
+    /// page candidate fails at the verification value, UTF-8 is tried. If the candidates were only
+    /// the ACP, archives that could be opened until now could no longer be opened.
     #[test]
     fn a_utf8_keyed_entry_is_still_readable_after_the_code_page_candidate_fails() {
         let temp_dir = tempfile::tempdir().unwrap();
@@ -1496,15 +1559,18 @@ mod tests {
         assert_eq!(
             provider
                 .read_entry(&archive_path, Path::new("dir/secret.txt"), None)
-                .expect("UTF-8 の鍵で読めるべき"),
+                .expect("it should be readable with the UTF-8 key"),
             b"Top Secret"
         );
     }
 
-    /// **検証値をたまたま通った誤候補は最終回答ではない。** ZipCrypto の検証値は 1 バイトで、
-    /// CP932 の候補が 1/256 で通ってしまう UTF-8 鍵の書庫を決定的に作る（fixture が探索）。
-    /// 通った候補の読み出しが末尾の CRC で落ちたら次の候補（UTF-8）で読み直し、中身が
-    /// 返るべき。「鍵は認証済みなので破損」で終えると、開ける書庫を「壊れている」にする。
+    /// **A wrong candidate that happens to pass the verification value is not the final answer.**
+    /// The ZipCrypto verification value is 1 byte, and this deterministically makes an archive
+    /// with a UTF-8 key that the CP932 candidate passes with probability 1/256 (the fixture
+    /// searches for it). If the reading of the candidate that passed fails at the CRC at the end,
+    /// it should be read again with the next candidate (UTF-8) and the contents returned. Ending
+    /// with "the key was authenticated, so it is corrupt" would turn an openable archive into "the
+    /// archive is corrupt".
     #[test]
     fn a_candidate_that_slips_through_the_check_byte_is_not_the_final_answer() {
         use crate::tests::zip_fixtures::{
@@ -1525,13 +1591,14 @@ mod tests {
             }]),
         )
         .unwrap();
-        // 前提の確認: CP932 の候補が検証値を通る（通らなければ、この材料では何も試していない）。
+        // Confirm the premise: the CP932 candidate passes the verification value (if it does not,
+        // this material exercises nothing).
         {
             let mut archive =
                 zip::ZipArchive::new(std::fs::File::open(&archive_path).unwrap()).unwrap();
             assert!(
                 archive.by_index_decrypt(0, SJIS_HIMITSU).is_ok(),
-                "CP932 の誤候補が検証値で落ちている（すり抜ける材料になっていない）"
+                "the wrong CP932 candidate fails at the verification value (the material does not slip through)"
             );
         }
         let provider = provider_with_key_932(&archive_path, HIMITSU);
@@ -1539,13 +1606,16 @@ mod tests {
         assert_eq!(
             provider
                 .read_entry(&archive_path, Path::new("secret.txt"), None)
-                .expect("すり抜けた候補の後に UTF-8 で読めるべき"),
+                .expect(
+                    "it should be readable with UTF-8 after the candidate that slipped through"
+                ),
             content
         );
     }
 
-    /// **どの符号化でも通らない鍵は「違う」。** 候補が増えても、最後まで検証値で落ちれば
-    /// 従来どおり `ArchivePasswordIncorrect`（尋ね直しの経路に乗る）。
+    /// **A key that passes in no encoding is "incorrect".** Even with more candidates, if every one
+    /// fails at the verification value it is `ArchivePasswordIncorrect` as before (it goes onto the
+    /// ask-again route).
     #[test]
     fn a_wrong_key_in_every_encoding_is_reported_as_incorrect() {
         let temp_dir = tempfile::tempdir().unwrap();
@@ -1555,17 +1625,20 @@ mod tests {
 
         let err = provider
             .read_entry(&archive_path, Path::new("dir/secret.txt"), None)
-            .expect_err("違う鍵で読めてしまった");
+            .expect_err("it could be read with a wrong key");
         assert!(
             matches!(err, AppError::ArchivePasswordIncorrect(_)),
-            "ArchivePasswordIncorrect 以外で戻った: {err:?}"
+            "returned something other than ArchivePasswordIncorrect: {err:?}"
         );
     }
 
-    /// **検証値を通った候補が末尾で落ち、残りの候補が検証値で落ちたら、返すのは末尾の失敗**
-    /// （鍵は認証済みなので「違います」ではない。#1397 の規則）。CP932 の鍵で作った書庫の
-    /// 本文を 1 バイト壊す: 先頭の候補（CP932）が通って CRC で落ち、UTF-8 は検証値で落ちる。
-    /// 後の候補の「違います」で上書きすると、正しい鍵を入れ続ける限り尋ね直しが終わらない。
+    /// **If the candidate that passed the verification value fails at the end and the remaining
+    /// candidates fail at the verification value, what is returned is the failure at the end** (the
+    /// key was authenticated, so it is not "Incorrect"; the rule of #1397). Break one byte of the
+    /// body of an archive made with a CP932 key: the first candidate (CP932) passes and fails at
+    /// the CRC, and UTF-8 fails at the verification value. Overwriting with the "Incorrect" of the
+    /// later candidate would make the ask-again never end as long as the correct key keeps being
+    /// entered.
     #[test]
     fn a_corrupt_entry_read_with_an_authenticated_key_is_not_reported_as_incorrect() {
         use crate::tests::zip_fixtures::{ZipCryptoEntry, build_zipcrypto_zip};
@@ -1577,7 +1650,8 @@ mod tests {
             password: SJIS_HIMITSU,
             header_prefix: [0u8; 11],
         }]);
-        // ローカルヘッダー 30 + 名前 10 + 暗号化ヘッダー 12 の後が本文。最後のバイトを壊す。
+        // The body follows the local header 30 + name 10 + encryption header 12. Break the last
+        // byte.
         let last = 30 + 10 + 12 + content.len() - 1;
         bytes[last] ^= 0xFF;
         let temp_dir = tempfile::tempdir().unwrap();
@@ -1587,43 +1661,45 @@ mod tests {
 
         let err = provider
             .read_entry(&archive_path, Path::new("secret.txt"), None)
-            .expect_err("壊した本文が読めてしまった");
+            .expect_err("the broken body could be read");
         assert!(
             !matches!(
                 err,
                 AppError::ArchivePasswordIncorrect(_) | AppError::ArchivePasswordRequired(_)
             ),
-            "認証済みの鍵の失敗が鍵のせいになった: {err:?}"
+            "the failure of an authenticated key was blamed on the key: {err:?}"
         );
     }
 
-    /// **開く最中に読み口が再開し切れなければ、破損ではなく I/O として返す**（#2082 セルフ
-    /// レビュー）。中央ディレクトリの読み取りで再開を使い切ると `zip` は `ZipError::Io` を
-    /// 返し、文字列に潰すと「書庫が壊れている」に化ける。7z 側と同じ規則で固定する。
+    /// **If the reader cannot finish resuming while opening, it is returned as I/O, not as
+    /// corruption** (#2082 self-review). When the resumptions are used up in reading the central
+    /// directory, `zip` returns `ZipError::Io`, and collapsing it into a string turns it into "the
+    /// archive is corrupt". Pinned with the same rule as the 7z side.
     #[test]
     fn a_source_failure_while_opening_is_reported_as_io_not_as_a_broken_archive() {
         use crate::infrastructure::local_filesystem::archive_source::testing::Script;
         use std::time::Duration;
 
         let script = Script::new(build_legacy_zip(&[(b"hello.txt", b"Hello")]));
-        // MAX_RETRIES (3) を超える回数——再開し続けても最後には諦める。
+        // More than MAX_RETRIES (3) times — even if it keeps resuming, it gives up in the end.
         for _ in 0..4 {
             script.schedule_read_failure(0, 59);
         }
         let source =
-            ArchiveSource::with_opener(script, Duration::ZERO, None).expect("open は成功する");
+            ArchiveSource::with_opener(script, Duration::ZERO, None).expect("open succeeds");
 
         let err = match open_archive_with(source) {
-            Ok(_) => panic!("読み口が失敗し続けているのに開けてしまった"),
+            Ok(_) => panic!("it opened even though the reader keeps failing"),
             Err(e) => e,
         };
         assert!(
             matches!(&err, AppError::Io(e) if e.raw_os_error() == Some(59)),
-            "ArchiveError ではなく Io で戻るべき: {err:?}"
+            "it should come back as Io, not ArchiveError: {err:?}"
         );
     }
 
-    /// **開く最中の一過性の失敗は、開き直して再開すれば普通に開ける**（#2082）。
+    /// **A transient failure while opening can be opened normally if it is reopened and
+    /// resumed** (#2082).
     #[test]
     fn a_transient_failure_while_opening_is_recovered_by_reopening() {
         use crate::infrastructure::local_filesystem::archive_source::testing::Script;
@@ -1633,21 +1709,22 @@ mod tests {
         script.schedule_read_failure(0, 59);
         let opens = script.opens.clone();
         let source =
-            ArchiveSource::with_opener(script, Duration::ZERO, None).expect("open は成功する");
+            ArchiveSource::with_opener(script, Duration::ZERO, None).expect("open succeeds");
 
         let (mut archive, _failure) =
-            open_archive_with(source).expect("一過性の失敗は再開して開けるべき");
+            open_archive_with(source).expect("a transient failure should be resumed and opened");
         assert_eq!(archive.len(), 1);
         assert_eq!(
             archive.by_index_raw(0).unwrap().name().unwrap(),
             "hello.txt"
         );
-        assert_eq!(opens.get(), 2, "初回 + 再開 1 回のはず");
+        assert_eq!(opens.get(), 2, "should be the first open + one resume");
     }
 
-    /// **開けた後、エントリのローカルヘッダーを読むところで読み口が再開し切れなければ、
-    /// 一覧は不完全な結果や「壊れている」ではなく I/O として返す**（PR#2085 レビュー P2）。
-    /// `by_index_raw` は中央ディレクトリの他にローカルヘッダーも読み口から読む。
+    /// **If, after opening, the reader cannot finish resuming at the point where it reads the
+    /// local header of an entry, the listing is returned as I/O, not as an incomplete result or
+    /// "corrupt"** (PR#2085 review P2). `by_index_raw` reads the local header from the reader in
+    /// addition to the central directory.
     #[test]
     fn a_source_failure_while_reading_an_entry_header_is_reported_as_io() {
         use crate::infrastructure::code_page::CP_UTF8;
@@ -1657,24 +1734,26 @@ mod tests {
         let script = Script::new(build_legacy_zip(&[(b"a.txt", b"A"), (b"b.txt", b"B")]));
         let scheduler = script.scheduler();
         let source =
-            ArchiveSource::with_opener(script, Duration::ZERO, None).expect("open は成功する");
-        let (mut archive, failure) = open_archive_with(source).expect("中央ディレクトリは読める");
+            ArchiveSource::with_opener(script, Duration::ZERO, None).expect("open succeeds");
+        let (mut archive, failure) =
+            open_archive_with(source).expect("the central directory can be read");
 
-        // 開けた後に予定する——MAX_RETRIES (3) を超える回数。
+        // Schedule after opening — more than MAX_RETRIES (3) times.
         for _ in 0..4 {
             scheduler.schedule_read_failure(0, 59);
         }
         let err = match entries_of(&mut archive, &failure, CP_UTF8) {
-            Ok(entries) => panic!("読み口が失敗し続けているのに一覧が出た: {entries:?}"),
+            Ok(entries) => panic!("listing succeeded though the reader keeps failing: {entries:?}"),
             Err(e) => e,
         };
         assert!(
             matches!(&err, AppError::Io(e) if e.raw_os_error() == Some(59)),
-            "ArchiveError ではなく Io で戻るべき: {err:?}"
+            "it should come back as Io, not ArchiveError: {err:?}"
         );
     }
 
-    /// **開けた後の一過性の失敗も、開き直して再開すれば一覧は揃う**（PR#2085 レビュー P2）。
+    /// **A transient failure after opening also gives a complete listing if it is reopened and
+    /// resumed** (PR#2085 review P2).
     #[test]
     fn a_transient_failure_while_reading_an_entry_header_is_recovered() {
         use crate::infrastructure::code_page::CP_UTF8;
@@ -1685,18 +1764,20 @@ mod tests {
         let scheduler = script.scheduler();
         let opens = script.opens.clone();
         let source =
-            ArchiveSource::with_opener(script, Duration::ZERO, None).expect("open は成功する");
-        let (mut archive, failure) = open_archive_with(source).expect("中央ディレクトリは読める");
+            ArchiveSource::with_opener(script, Duration::ZERO, None).expect("open succeeds");
+        let (mut archive, failure) =
+            open_archive_with(source).expect("the central directory can be read");
 
         scheduler.schedule_read_failure(0, 59);
-        let entries = entries_of(&mut archive, &failure, CP_UTF8).expect("再開して揃うべき");
+        let entries =
+            entries_of(&mut archive, &failure, CP_UTF8).expect("it should resume and be complete");
         let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, ["a.txt", "b.txt"]);
-        assert_eq!(opens.get(), 2, "初回 + 再開 1 回のはず");
+        assert_eq!(opens.get(), 2, "should be the first open + one resume");
     }
 
-    /// **`exists` も読み口の失敗を `Ok(false)` に畳まず `Io` として返す**（#2127）。
-    /// 畳んで `Ok(false)` を返す回帰で落ちる。
+    /// **`exists` too returns a failure of the reader as `Io` instead of folding it into
+    /// `Ok(false)`** (#2127). Fails on a regression that folds it and returns `Ok(false)`.
     #[test]
     fn exists_reports_a_source_failure_as_io() {
         use crate::infrastructure::code_page::CP_UTF8;
@@ -1706,18 +1787,19 @@ mod tests {
         let script = Script::new(build_legacy_zip(&[(b"a.txt", b"A"), (b"b.txt", b"B")]));
         let scheduler = script.scheduler();
         let source =
-            ArchiveSource::with_opener(script, Duration::ZERO, None).expect("open は成功する");
-        let (mut archive, failure) = open_archive_with(source).expect("中央ディレクトリは読める");
+            ArchiveSource::with_opener(script, Duration::ZERO, None).expect("open succeeds");
+        let (mut archive, failure) =
+            open_archive_with(source).expect("the central directory can be read");
 
-        // 開けた後に予定する——MAX_RETRIES (3) を超える回数。
+        // Schedule after opening — more than MAX_RETRIES (3) times.
         for _ in 0..4 {
             scheduler.schedule_read_failure(0, 59);
         }
         let err = exists_in(&mut archive, &failure, CP_UTF8, "a.txt")
-            .expect_err("読み口が失敗し続けているのに exists できてしまった");
+            .expect_err("exists succeeded even though the reader keeps failing");
         assert!(
             matches!(&err, AppError::Io(e) if e.raw_os_error() == Some(59)),
-            "ArchiveError ではなく Io で戻るべき: {err:?}"
+            "it should come back as Io, not ArchiveError: {err:?}"
         );
     }
 }

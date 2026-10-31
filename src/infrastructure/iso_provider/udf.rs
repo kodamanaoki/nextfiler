@@ -1,34 +1,38 @@
-//! ISO イメージの中の UDF 名前空間（#1856）。
+//! The UDF namespace inside an ISO image (#1856).
 //!
-//! `hadris-udf` に任せるのは**ボリュームを開くところまで**——ボリューム認識シーケンス
-//! （VRS）から Anchor Volume Descriptor Pointer、ボリューム記述子列、File Set Descriptor
-//! までの解決と、記述子の型・タグ検証・FID の切り出し。ディレクトリの走査と ICB の
-//! 読み取りはここで持つ。
+//! What is left to `hadris-udf` is **only opening the volume** — resolving the volume
+//! recognition sequence (VRS), the Anchor Volume Descriptor Pointer, the volume descriptor
+//! sequence and the File Set Descriptor, plus checking descriptor types and tags and cutting out
+//! FIDs. Walking directories and reading ICBs is done here.
 //!
-//! **クレートの一覧（`UdfDir` / `read_file`）に乗らないのは 3 つの理由による。**
+//! **There are three reasons for not going through the crate's listing (`UdfDir` /
+//! `read_file`).**
 //!
-//! 1. `UdfDirEntry` は更新日時を持たない。ISO 9660 側は日時を出しているので、そのまま
-//!    乗ると `ISO 9660 + UDF` の ISO で日付列が消える。
-//! 2. 先頭だけを読む口が無い（`read_file` は全量）。[`ArchiveProvider::read_entry_bounded`]
-//!    の契約——「上限を超える分は展開しない」（#1091）——を満たせない。
-//! 3. `hadris_udf::dir::decode_filename` は CS0 圧縮 ID 16（UTF-16BE）を 1 コードユニット
-//!    ずつ `char::from_u32` に掛けるので、**サロゲートペアが黙って落ちる**
-//!    （`emoji-😀.txt` が `emoji-.txt` になるのを実測）。生バイトは `UdfDirEntry` に
-//!    残らないため、クレートの一覧に乗る限り外からは直せない。
+//! 1. `UdfDirEntry` has no modification time. The ISO 9660 side does report times, so going
+//!    through it would drop the date column for an `ISO 9660 + UDF` ISO.
+//! 2. There is no way to read only the head (`read_file` reads everything). That cannot satisfy
+//!    the contract of [`ArchiveProvider::read_entry_bounded`] — "do not extract anything past
+//!    the limit" (#1091).
+//! 3. `hadris_udf::dir::decode_filename` feeds CS0 compression ID 16 (UTF-16BE) to
+//!    `char::from_u32` one code unit at a time, so **surrogate pairs are silently dropped**
+//!    (measured: `emoji-😀.txt` becomes `emoji-.txt`). The raw bytes do not survive in
+//!    `UdfDirEntry`, so as long as the crate's listing is used this cannot be fixed from the
+//!    outside.
 //!
-//! いずれも **ICB を自分で 1 回読めば同時に解ける**。クレート側の一覧は種別とサイズを埋める
-//! ためだけに子の ICB を読み直すので（Known Limitations の「one extra seek per file」）、
-//! 自前で走査すればその重複も無くなる——ただし**ルート直下だけは例外**で、[`UdfView::open_with`]
-//! がルートの ICB を引くのに `root_dir()` を通るぶん二重に読む（理由と実測はそちら）。
+//! All three are **solved at once by reading the ICB ourselves, once**. The crate's listing
+//! re-reads each child's ICB just to fill in the type and size (the "one extra seek per file" in
+//! Known Limitations), so walking on our own also removes that duplication — with **one
+//! exception, directly under the root**: [`UdfView::open_with`] goes through `root_dir()` to get
+//! the root's ICB, which reads them twice (the reason and the measurements are there).
 //!
 //! [`ArchiveProvider::read_entry_bounded`]: crate::domain::archive_provider::ArchiveProvider::read_entry_bounded
 
-// `hadris-udf` のオンディスク構造体は `bytemuck::Pod` で、読み出した生バイトを
-// そのまま数値として解釈する（クレート内部の `into_native` も `to_le()` = リトル
-// エンディアンでの恒等変換に頼っている）。ビッグエンディアン環境では黙って別の値を
-// 読むので、静かに壊れるより先にビルドを止める。NextFiler の対象は x86_64 と ARM64。
+// The on-disk structs of `hadris-udf` are `bytemuck::Pod`, and the raw bytes that were read are
+// interpreted directly as numbers (the crate's own `into_native` also relies on `to_le()` = an
+// identity conversion on little endian). On a big-endian target it would silently read different
+// values, so stop the build before anything breaks quietly. NextFiler targets x86_64 and ARM64.
 #[cfg(target_endian = "big")]
-compile_error!("UDF のオンディスク構造体はリトルエンディアン前提で読んでいる");
+compile_error!("the UDF on-disk structs are read assuming little endian");
 
 use super::{SharedSource, skip_or_io};
 use crate::domain::error::AppError;
@@ -43,43 +47,46 @@ use std::collections::HashSet;
 use std::io::{Read, Seek, SeekFrom};
 use std::time::SystemTime;
 
-/// エントリ 1 件を指す ICB。UDF ではディレクトリもファイルもこれで指され、
-/// **同一性もこれが持つ**（走査で同じディレクトリへ戻ったかの判定に使う）。
+/// The ICB that points at one entry. UDF points at both directories and files with it, and
+/// **it also carries the identity** (used to decide whether a scan has come back to the same
+/// directory).
 pub(super) type IcbRef = LongAllocationDescriptor;
 
-/// 走査で得たエントリ 1 件。
+/// One entry obtained by a scan.
 pub(super) struct UdfEntry {
     pub name: String,
     pub is_dir: bool,
     pub size: u64,
     pub last_modified: Option<SystemTime>,
-    /// このエントリ自身の ICB。ディレクトリなら次の走査の入口、ファイルなら
-    /// 読み取りの入口になる。
+    /// This entry's own ICB. For a directory it is the entry point of the next scan; for a file,
+    /// the entry point of a read.
     pub icb: IcbRef,
 }
 
-/// 開いた UDF ボリューム。
+/// An opened UDF volume.
 pub(super) struct UdfView<'a> {
-    /// `UdfVolume` から取り戻したイメージ本体。走査も読み取りもこの 1 本で行う
-    /// （ISO 9660 の試行とも共有する読み口。#2088）。
+    /// The image itself, taken back from `UdfVolume`. Both scanning and reading use this single
+    /// handle (the reader shared with the ISO 9660 attempt; #2088).
     file: SharedSource<'a>,
-    /// 読み口の失敗の記録。子の ICB を「読めない 1 件」と見なす前に見る（#2088）。
+    /// The record of reader failures. It is checked before a child ICB is treated as "one
+    /// unreadable entry" (#2088).
     failure: SourceFailure,
-    /// パーティションの開始セクター。論理ブロック番号はここからの相対。
+    /// The start sector of the partition. Logical block numbers are relative to it.
     partition_start: u32,
-    /// ルートディレクトリの ICB。
+    /// The ICB of the root directory.
     root: IcbRef,
-    /// イメージの全長。**改竄された長さで確保しない**ための上界（#1091 と同じ趣旨）。
+    /// The total length of the image. An upper bound so that **nothing is allocated from a
+    /// tampered length** (same intent as #1091).
     image_len: u64,
 }
 
 impl<'a> UdfView<'a> {
-    /// UDF として開く。UDF を持たない ISO では `Err` になる——`parse_vrs` が LBA 16 から
-    /// 16 セクターだけを走査して `BEA01` / `NSR0x` / `TEA01` を探すので、空振りは安い。
+    /// Opens it as UDF. For an ISO without UDF this is `Err` — `parse_vrs` scans only 16 sectors
+    /// from LBA 16 looking for `BEA01` / `NSR0x` / `TEA01`, so a miss is cheap.
     ///
-    /// **読み口の記録は先に見る**（#2088）。`UdfVolume::open` / `root_dir` が読み口の失敗を
-    /// 自分のエラーに包むと、呼び出し側（`IsoView::open_with`）はそれを「UDF でない」と
-    /// 見なして ISO 9660 へ落ちてしまう。記録があれば `AppError::Io` で返す。
+    /// **Check the reader's record first** (#2088). If `UdfVolume::open` / `root_dir` wrap a
+    /// reader failure in their own error, the caller (`IsoView::open_with`) treats it as "not
+    /// UDF" and falls back to ISO 9660. When there is a record, return it as `AppError::Io`.
     pub(super) fn open_with(
         source: SharedSource<'a>,
         failure: SourceFailure,
@@ -91,16 +98,18 @@ impl<'a> UdfView<'a> {
         })?;
         let partition_start = volume.info().partition_start;
 
-        // ルートの ICB は File Set Descriptor にあるが、`UdfVolume` はそれを公開していない。
-        // ECMA-167 4/14.4.3 で、ディレクトリの先頭 FID は親を指す `PARENT` エントリであり、
-        // **ルートのそれはルート自身を指す**。ここだけクレートの一覧を借りて、その ICB を取る。
+        // The root's ICB is in the File Set Descriptor, but `UdfVolume` does not expose it.
+        // By ECMA-167 4/14.4.3, the first FID of a directory is the `PARENT` entry that points at
+        // the parent, and **the root's one points at the root itself**. Only here do we borrow the
+        // crate's listing, to take that ICB.
         //
-        // この 1 回は**ルート直下の子 ICB を余分に読む**（クレートがサイズを埋めるため）。
-        // ルート 500 件で 1.0〜1.3 ms、通常のルート（数件）で 11〜15 µs（実測）。避けるには
-        // ボリューム記述子列の走査と partition map の解決を自前で持つことになり、そちらは
-        // 手持ちのイメージでは確かめきれない分岐（複数パーティション）を抱える。**呼び出し
-        // ごとにイメージを開き直す設計そのものが既に項目数に比例する**ので、ここは定数倍の
-        // 増加に留まると見て、確かめられるほうを採った。
+        // This one call **reads the child ICBs directly under the root an extra time** (because
+        // the crate fills in the size). 1.0 to 1.3 ms for 500 entries in the root, 11 to 15 µs
+        // for a normal root (a few entries) (measured). Avoiding it would mean owning the scan of
+        // the volume descriptor sequence and the resolution of the partition map, and that carries
+        // branches (multiple partitions) that the images at hand cannot confirm. **The design of
+        // reopening the image on every call already scales with the item count**, so this only
+        // adds a constant factor; we took the option that can be verified.
         let root = volume
             .root_dir()
             .map_err(|e| {
@@ -112,7 +121,8 @@ impl<'a> UdfView<'a> {
             .find(|entry| entry.is_parent())
             .map(|entry| entry.icb)
             .ok_or_else(|| {
-                // `all_entries` は読めない FID を黙って終端にするので、ここでも記録を先に見る。
+                // `all_entries` silently ends at an unreadable FID, so check the record first
+                // here too.
                 failure_or_io(&failure, (), |()| {
                     AppError::ArchiveError("udf root: the root directory has no parent FID".into())
                 })
@@ -130,29 +140,30 @@ impl<'a> UdfView<'a> {
         })
     }
 
-    /// ルートディレクトリ。
+    /// The root directory.
     pub(super) fn root(&self) -> IcbRef {
         self.root
     }
 
-    /// ディレクトリ直下のエントリを、記録順のまま返す。
+    /// Returns the entries directly under a directory, in recorded order.
     ///
-    /// `PARENT`（`..`）と `DELETED` の FID は落とす。名前は CS0 を[自前で復号](decode_cs0)する。
+    /// The `PARENT` (`..`) and `DELETED` FIDs are dropped. Names are [decoded by us](decode_cs0)
+    /// from CS0.
     pub(super) fn read_dir(&self, dir: &IcbRef) -> Result<Vec<UdfEntry>, AppError> {
         let icb = self.read_icb(dir)?;
         if !icb.is_dir {
             return Err(AppError::ArchiveError("udf: not a directory".into()));
         }
-        // ディレクトリ本体は全量が要る。`information_length` は改竄されうるので、
-        // 確保の上界はイメージ長で抑える（[`Self::read_bytes`] が行う）。
+        // The whole directory body is needed. `information_length` can be tampered with, so the
+        // allocation is bounded by the image length (done by [`Self::read_bytes`]).
         let fid_data = self.read_bytes(&icb, icb.size)?;
 
         let mut entries = Vec::new();
         for (name, icb) in visible_fids(&fid_data) {
-            // 種別・サイズ・更新日時は FID ではなく子の ICB にある。読めない 1 件で
-            // ディレクトリごと落とさない——ISO 9660 側も壊れたレコードは飛ばす。
-            // ただし**読み口の失敗は飛ばさない**（#2088）——飛ばすと NAS の瞬断が
-            // 「不完全な一覧」に化ける。
+            // The type, size and modification time are in the child's ICB, not in the FID. One
+            // unreadable entry does not drop the whole directory — the ISO 9660 side also skips
+            // a broken record. But **a reader failure is not skipped** (#2088) — skipping it
+            // would turn a momentary NAS drop into an "incomplete listing".
             let child = match self.read_icb(&icb) {
                 Ok(child) => child,
                 Err(_) => {
@@ -171,8 +182,8 @@ impl<'a> UdfView<'a> {
         Ok(entries)
     }
 
-    /// エントリ内容を読む。`limit` が `Some` なら**先頭 `limit` バイトまでしか
-    /// 確保も読み取りもしない**。
+    /// Reads the entry's contents. If `limit` is `Some`, **it allocates and reads at most the first
+    /// `limit` bytes**.
     pub(super) fn read_file(
         &self,
         entry_icb: &IcbRef,
@@ -187,7 +198,8 @@ impl<'a> UdfView<'a> {
         self.read_bytes(&icb, limit.unwrap_or(icb.size))
     }
 
-    /// ICB（File Entry / Extended File Entry）を 1 セクター読んで、必要な値を取り出す。
+    /// Reads one sector of an ICB (File Entry / Extended File Entry) and extracts the values
+    /// needed.
     fn read_icb(&self, icb: &IcbRef) -> Result<Icb, AppError> {
         let block = icb.logical_block_num;
         let sector = self.partition_start as u64 + block as u64;
@@ -196,13 +208,14 @@ impl<'a> UdfView<'a> {
 
         let tag = read_tag(&buffer);
         let identifier = tag.identifier();
-        // `validate` の第 1 引数は「期待するタグ」。ICB として**受け入れる種類は 2 つ**
-        // あるので、ここでは識別子そのものを渡して残りの検査（チェックサム・版・予約
-        // バイト・記録位置）だけを効かせ、種類の判別は下の `match` で行う。
+        // The first argument of `validate` is the "expected tag". An ICB **accepts two kinds**,
+        // so pass the identifier itself here to apply only the remaining checks (checksum,
+        // version, reserved bytes, recorded position), and tell the kinds apart in the `match`
+        // below.
         tag.validate(identifier, block)
             .map_err(|e| AppError::ArchiveError(format!("udf icb: {e:?}").into()))?;
-        // CRC も見る。クレートの `validate_bytes` が同じ順で行っているが、そちらは
-        // `pub(crate)` なので届かない。
+        // Check the CRC too. The crate's `validate_bytes` does the same in the same order, but
+        // it is `pub(crate)` and out of reach.
         if tag.descriptor_crc_length > 0 && !tag.verify_crc(&buffer[DescriptorTag::SIZE..]) {
             return Err(AppError::ArchiveError(
                 "udf icb: descriptor CRC mismatch".into(),
@@ -242,8 +255,8 @@ impl<'a> UdfView<'a> {
             }
         };
 
-        // `extended_attributes_length` / `allocation_descriptors_length` はどちらも
-        // オンディスクの u32 なので、壊れたイメージはセクターの外を指せる。
+        // `extended_attributes_length` and `allocation_descriptors_length` are both on-disk
+        // u32, so a broken image can point outside the sector.
         let end = alloc_offset
             .checked_add(alloc_length)
             .filter(|end| *end <= buffer.len())
@@ -262,12 +275,13 @@ impl<'a> UdfView<'a> {
         })
     }
 
-    /// ICB の割り当て記述子を辿って、先頭 `limit` バイトまでを読む。
+    /// Follows the ICB's allocation descriptors and reads up to the first `limit` bytes.
     ///
-    /// 確保の上限は `min(申告サイズ, limit, イメージ長)` で、`information_length` が嘘でも
-    /// 過大な確保にならない（ISO 9660 側の `read_entry_prefix` と同じ考え方）。中身の
-    /// 組み立ては [`gather_allocation`] が行う——I/O をこの 1 か所へ閉じ込めて、extent
-    /// 種別の扱いをテストから直接見られるようにするため。
+    /// The allocation cap is `min(declared size, limit, image length)`, so even a false
+    /// `information_length` does not lead to an oversized allocation (the same idea as
+    /// `read_entry_prefix` on the ISO 9660 side). Assembling the contents is done by
+    /// [`gather_allocation`] — to confine I/O to this one place and let tests look at the handling
+    /// of extent kinds directly.
     fn read_bytes(&self, icb: &Icb, limit: u64) -> Result<Vec<u8>, AppError> {
         let wanted = icb.size.min(limit).min(self.image_len);
         let wanted = usize::try_from(wanted)
@@ -286,46 +300,50 @@ impl<'a> UdfView<'a> {
         )
     }
 
-    /// イメージの `at` から `buffer` を埋める。イメージの外へ出る要求は先に弾く
-    /// ——`read_exact` に任せると、壊れたイメージでも確保だけは済んでしまう。
+    /// Fills `buffer` from `at` in the image. A request that goes outside the image is rejected
+    /// first — left to `read_exact`, even a broken image would get its allocation done.
     fn read_exact_at(&self, at: u64, buffer: &mut [u8]) -> Result<(), AppError> {
         if at.saturating_add(buffer.len() as u64) > self.image_len {
             return Err(AppError::ArchiveError(
                 "udf: read past the end of the image".into(),
             ));
         }
-        // `SharedSource` は中で `RefCell` を持つ複製ハンドルなので、`&self` から読み口を取れる。
+        // `SharedSource` is a cloned handle holding a `RefCell` inside, so the reader can be taken
+        // from `&self`.
         let mut file = self.file.clone();
         file.seek(SeekFrom::Start(at)).map_err(AppError::Io)?;
         file.read_exact(buffer).map_err(AppError::Io)
     }
 }
 
-/// ICB から取り出した、走査と読み取りに要る値。
+/// The values taken from an ICB that scanning and reading need.
 struct Icb {
     is_dir: bool,
     size: u64,
     last_modified: Option<SystemTime>,
     allocation_type: AllocationType,
-    /// 割り当て記述子の並び（ICB セクターから切り出した写し）。
+    /// The sequence of allocation descriptors (a copy cut out of the ICB sector).
     allocation: Vec<u8>,
 }
 
-/// File Identifier Descriptor の並びから「一覧に載せる項目」を取り出す。
+/// Picks "the items to put in the listing" out of a sequence of File Identifier Descriptors.
 ///
-/// **I/O をしない**——落とすものをテストから直接見られるようにするため。落とすのは 3 種類:
+/// **It does no I/O** — so that tests can look directly at what it drops. It drops three kinds:
 ///
-/// - `PARENT`（`..`）。実イメージでは名前の長さが 0 だが、**名前が空かどうかで代用しない**
-///   ——それだと親を落としているのが「親だから」ではなく「たまたま空だから」になる。
-/// - `DELETED`。マスタリング済みのイメージには現れないが、パケットライトされた UDF には
-///   残る。名前は普通に入っているので、ここで落とさないと消したはずの項目が一覧に出る。
-/// - 名前を復号できなかったもの（未知の CS0 圧縮 ID）。表示にも照合にも使えない。
+/// - `PARENT` (`..`). In a real image its name length is 0, but **do not substitute "the name is
+///   empty"** — then the parent would be dropped not "because it is the parent" but "because it
+///   happens to be empty".
+/// - `DELETED`. It does not appear in a mastered image but remains in packet-written UDF. The
+///   name is present as usual, so unless it is dropped here the item that was supposedly deleted
+///   shows up in the listing.
+/// - Those whose name could not be decoded (an unknown CS0 compression ID). They are of no use
+///   for display or for checking.
 fn visible_fids(fid_data: &[u8]) -> Vec<(String, IcbRef)> {
     let mut entries = Vec::new();
     let mut offset = 0usize;
     while offset + FileIdentifierDescriptor::BASE_SIZE <= fid_data.len() {
         let Ok((fid, variable)) = FileIdentifierDescriptor::from_bytes(&fid_data[offset..]) else {
-            // タグが壊れていたら、その先は並びとして信用できない。
+            // If the tag is broken, what follows cannot be trusted as a sequence.
             break;
         };
         offset += fid.total_size();
@@ -349,40 +367,41 @@ fn visible_fids(fid_data: &[u8]) -> Vec<(String, IcbRef)> {
     entries
 }
 
-/// パーティション内の論理ブロックからバイト列を読む口。
+/// The reader of bytes from a logical block in the partition.
 ///
-/// [`gather_allocation`] が I/O に触れる**唯一の穴**で、テストではイメージの写しを返す
-/// 閉包を渡す。Allocation Extent Descriptor を辿るには走査の途中で読みが要るので、
-/// 「記述子を全部解いてから読む」の順には分けられない。
+/// The **only hole** through which [`gather_allocation`] touches I/O; tests pass a closure that
+/// returns a copy of the image. Following an Allocation Extent Descriptor needs a read in the
+/// middle of the scan, so it cannot be split into "resolve all descriptors, then read".
 type BlockReader<'a> = dyn FnMut(u32, &mut [u8]) -> Result<(), AppError> + 'a;
 
-/// 割り当て記述子の並びを辿って、先頭 `wanted` バイトまでを組み立てる。
+/// Follows a sequence of allocation descriptors and assembles up to the first `wanted` bytes.
 ///
-/// **extent の種別**（`extent_length` の上位 2 bit・ECMA-167 4/14.14.1.1）で扱いが変わる。
-/// `length()` はこの 2 bit を落とすだけなので、**長さだけを見て全部を「記録済みの中身」と
-/// して読むと黙って別のバイト列を返す**:
+/// The handling depends on the **extent kind** (the upper 2 bits of `extent_length`; ECMA-167
+/// 4/14.14.1.1). `length()` merely drops those 2 bits, so **reading everything as "recorded
+/// contents" by looking only at the length silently returns different bytes**:
 ///
-/// - `RecordedAllocated` — その位置から読む。
-/// - `AllocatedNotRecorded` / `NotAllocatedNotRecorded` — 記録されていないので中身はゼロ。
-///   イメージ上のそのセクターには**前の内容が残っている**ことがあり、読むと別のファイルの
-///   断片を返す。
-/// - `NextExtent` — そこにあるのはファイルの中身ではなく Allocation Extent Descriptor
-///   （タグ 258）と、その後ろに続く割り当て記述子。中身として読むと **AED 自体を返し、
-///   しかも残りの extent を丸ごと落とす**（記述子が ICB に収まらない断片化ファイルは
-///   この形になる）。
+/// - `RecordedAllocated` — read from that position.
+/// - `AllocatedNotRecorded` / `NotAllocatedNotRecorded` — not recorded, so the contents are
+///   zeros. That sector on the image may **still hold its previous contents**, and reading it
+///   would return a fragment of another file.
+/// - `NextExtent` — what is there is not file contents but an Allocation Extent Descriptor
+///   (tag 258) followed by more allocation descriptors. Read as contents, it **returns the AED
+///   itself and drops all the remaining extents** (a fragmented file whose descriptors do not
+///   fit in the ICB takes this form).
 fn gather_allocation(
     descriptors: &[u8],
     kind: AllocationType,
     wanted: usize,
     read_block: &mut BlockReader<'_>,
 ) -> Result<Vec<u8>, AppError> {
-    // **`wanted` ぶんを先に確保しない**。`wanted` はイメージ長で抑えてあるだけなので、
-    // 大きなイメージの中に「巨大だと申告するだけで実体は数 KiB」のエントリを置かれると、
-    // 読む前の確保だけが通ってしまう（#1091 と同じ形）。組み立てた分だけ伸ばす。
+    // **Do not allocate `wanted` up front.** `wanted` is only capped by the image length, so if a
+    // large image holds an entry that merely declares itself huge while its real size is a few
+    // KiB, only the allocation before the read would go through (the same shape as #1091). Grow
+    // only by what has been assembled.
     let mut out = Vec::new();
 
     let step = match kind {
-        // 中身が ICB セクターの中に直接入っている（小さなファイル・空ディレクトリ）。
+        // The contents sit directly inside the ICB sector (a small file, an empty directory).
         AllocationType::Embedded => {
             let take = descriptors.len().min(wanted);
             out.extend_from_slice(&descriptors[..take]);
@@ -398,7 +417,8 @@ fn gather_allocation(
     };
 
     let mut current = descriptors.to_vec();
-    // AED が自分自身や既に見たブロックを指す並びは、追い続けると戻ってこない。
+    // A sequence in which an AED points at itself or at a block already seen never comes back
+    // if followed.
     let mut seen_extents = HashSet::new();
 
     loop {
@@ -440,7 +460,7 @@ fn gather_allocation(
     Ok(out)
 }
 
-/// 割り当て記述子 1 つから (長さ, 論理ブロック番号, extent 種別) を取り出す。
+/// Extracts (length, logical block number, extent kind) from one allocation descriptor.
 fn decode_allocation_descriptor(chunk: &[u8], step: usize) -> (u32, u32, ExtentType) {
     if step == SHORT_AD_SIZE {
         let ad = bytemuck::pod_read_unaligned::<ShortAllocationDescriptor>(chunk);
@@ -451,17 +471,20 @@ fn decode_allocation_descriptor(chunk: &[u8], step: usize) -> (u32, u32, ExtentT
     }
 }
 
-/// Allocation Extent Descriptor（ECMA-167 4/14.5）を読み、続きの割り当て記述子を返す。
+/// Reads an Allocation Extent Descriptor (ECMA-167 4/14.5) and returns the allocation descriptors
+/// that follow.
 ///
-/// 並びは AED のヘッダー（タグ 16 + 直前の AED の位置 4 + 記述子の長さ 4）の直後から始まる。
-/// 長さは AED 自身の申告を使い、**`NextExtent` の extent 長でも上から抑える**——どちらも
-/// オンディスクの値なので、片方だけを信じると確保が跳ねる。
+/// The sequence starts right after the AED header (tag 16 + the position of the previous AED 4 +
+/// the descriptor length 4). The length uses the AED's own declaration and is **also capped from
+/// above by the `NextExtent` extent length** — both are on-disk values, so trusting only one of
+/// them makes the allocation jump.
 ///
-/// **CRC は AED 全体を読んでから見る。** `DescriptorCRCLength` は UDF 2.60 §2.3.11.1 で
-/// **8 または `8 + LengthOfAllocationDescriptors`** のどちらかで、後者が正規な AED でも
-/// 普通に使われる。ヘッダーの 8 バイトだけを `verify_crc` へ渡すと、そちらは長さ不足を
-/// 無条件に `false` で返すので、**有効な断片化ファイルを必ず拒否する**（PR#1865 の指摘）。
-/// 長さがこの 2 つのどちらでもない AED は、CRC が任意の前半だけを覆う形になるので弾く。
+/// **The CRC is checked after reading the whole AED.** By UDF 2.60 §2.3.11.1,
+/// `DescriptorCRCLength` is **either 8 or `8 + LengthOfAllocationDescriptors`**, and the latter is
+/// commonly used even by a conforming AED. If only the 8 header bytes are passed to `verify_crc`,
+/// it returns `false` unconditionally for the insufficient length, so **a valid fragmented file
+/// is always rejected** (pointed out in PR#1865). An AED whose length is neither of the two is
+/// rejected, because its CRC would cover an arbitrary first part only.
 fn read_allocation_extent(
     block: u32,
     extent_length: u32,
@@ -476,8 +499,9 @@ fn read_allocation_extent(
 
     let declared = u32::from_le_bytes([header[20], header[21], header[22], header[23]]) as usize;
     let room = (extent_length as usize).saturating_sub(ALLOCATION_EXTENT_HEADER_SIZE);
-    // 申告が自分の extent に収まらない AED は壊れている。黙って切り詰めると、CRC の
-    // 対象範囲も申告と食い違って「壊れているのに通る／正しいのに落ちる」が混ざる。
+    // An AED whose declaration does not fit in its own extent is broken. Truncating it silently
+    // would also make the CRC's covered range disagree with the declaration, mixing "broken but
+    // passes" with "correct but fails".
     if declared > room {
         return Err(AppError::ArchiveError(
             "udf aed: allocation descriptors do not fit the extent".into(),
@@ -510,28 +534,30 @@ fn read_allocation_extent(
     Ok(area)
 }
 
-/// Allocation Extent Descriptor のヘッダー長（タグ 16 + 直前の位置 4 + 記述子長 4）。
+/// The header length of an Allocation Extent Descriptor (tag 16 + previous position 4 +
+/// descriptor length 4).
 const ALLOCATION_EXTENT_HEADER_SIZE: usize = 24;
 
-/// AED のうちタグを除いた部分の長さ（直前の位置 4 + 記述子長 4）。
-/// `DescriptorCRCLength` が取りうる 2 つの値の基になる。
+/// The length of an AED without the tag (previous position 4 + descriptor length 4). It is the
+/// basis of the two values `DescriptorCRCLength` can take.
 const ALLOCATION_EXTENT_PAYLOAD_SIZE: usize = ALLOCATION_EXTENT_HEADER_SIZE - DescriptorTag::SIZE;
 
-/// 1 つの AED が抱えられる割り当て記述子の上限（バイト）。
+/// The upper limit (in bytes) of allocation descriptors one AED can hold.
 ///
-/// 規格上の上限ではなく**確保を跳ねさせないための蓋**。1 MiB は短形式で 13 万本以上に
-/// あたり、実在するイメージでは数セクターに収まる。
+/// Not a limit from the specification but **a lid to keep the allocation from jumping**. 1 MiB
+/// corresponds to more than 130,000 descriptors in the short form, and real images fit in a few
+/// sectors.
 const MAX_ALLOCATION_EXTENT_BYTES: usize = 1024 * 1024;
 
-/// Short Allocation Descriptor のオンディスク長（ECMA-167 4/14.14.1）。
+/// The on-disk length of a Short Allocation Descriptor (ECMA-167 4/14.14.1).
 const SHORT_AD_SIZE: usize = 8;
-/// Long Allocation Descriptor のオンディスク長（ECMA-167 4/14.14.2）。
+/// The on-disk length of a Long Allocation Descriptor (ECMA-167 4/14.14.2).
 const LONG_AD_SIZE: usize = 16;
 
-/// 記述子タグ（先頭 16 バイト）を読む。
+/// Reads a descriptor tag (the first 16 bytes).
 ///
-/// クレートの `DescriptorTag::from_disk_bytes` は `pub(crate)` なので、同じ並びを
-/// ここで組み立てる。検査そのもの（[`DescriptorTag::validate`]）はクレートの実装を使う。
+/// The crate's `DescriptorTag::from_disk_bytes` is `pub(crate)`, so the same layout is built
+/// here. The check itself ([`DescriptorTag::validate`]) uses the crate's implementation.
 fn read_tag(buffer: &[u8]) -> DescriptorTag {
     DescriptorTag {
         tag_identifier: u16::from_le_bytes([buffer[0], buffer[1]]),
@@ -545,13 +571,13 @@ fn read_tag(buffer: &[u8]) -> DescriptorTag {
     }
 }
 
-/// OSTA CS0（圧縮 Unicode）で書かれた名前を復号する。
+/// Decodes a name written in OSTA CS0 (compressed Unicode).
 ///
-/// 先頭 1 バイトが圧縮 ID で、`8` は 1 バイト = 1 コードポイント（U+0000–U+00FF）、
-/// `16` は **UTF-16BE**。16 のときに 1 コードユニットずつ `char` へ変換すると
-/// **サロゲートペアが落ちる**——`hadris_udf::dir::decode_filename` がそうなっていて、
-/// `emoji-😀.txt` が `emoji-.txt` になる。コードユニットを集めてから
-/// `String::from_utf16_lossy` に掛ければペアが組める。
+/// The first byte is the compression ID: `8` is 1 byte = 1 code point (U+0000–U+00FF), and `16`
+/// is **UTF-16BE**. Converting one code unit at a time to `char` for 16 **drops surrogate
+/// pairs** — that is how `hadris_udf::dir::decode_filename` behaves, and it turns
+/// `emoji-😀.txt` into `emoji-.txt`. Collecting the code units first and passing them to
+/// `String::from_utf16_lossy` lets the pairs be assembled.
 fn decode_cs0(data: &[u8]) -> String {
     let Some((&compression_id, content)) = data.split_first() else {
         return String::new();
@@ -567,17 +593,19 @@ fn decode_cs0(data: &[u8]) -> String {
                 .collect();
             String::from_utf16_lossy(&units)
         }
-        // 未知の圧縮 ID。名前として使える保証が無いので空にする（呼び出し側が落とす）。
+        // An unknown compression ID. There is no guarantee it is usable as a name, so make it
+        // empty (the caller drops it).
         _ => String::new(),
     }
 }
 
-/// UDF のタイムスタンプ（ECMA-167 1/7.3）を `SystemTime` にする。
+/// Turns a UDF timestamp (ECMA-167 1/7.3) into a `SystemTime`.
 ///
-/// 記録されている年月日時分秒は `timezone_offset()`（UTC からの**分**）が指す時刻帯での
-/// 値。オフセットが記録されていない（type = agreement / reserved）ときは UTC として
-/// 読む——**日時を捨てるより、時刻帯だけずれる可能性を採る**。ISO 9660 側も
-/// オフセット付きの現地時刻として同じように扱っている。
+/// The recorded year, month, day, hour, minute and second are values in the time zone that
+/// `timezone_offset()` (**minutes** from UTC) points at. When no offset is recorded (type =
+/// agreement / reserved), they are read as UTC — **we accept the possibility that only the time
+/// zone is off rather than discarding the time**. The ISO 9660 side treats it the same way, as a
+/// local time with an offset.
 fn timestamp_to_system_time(timestamp: &UdfTimestamp) -> Option<SystemTime> {
     use chrono::{FixedOffset, TimeZone};
 
@@ -603,20 +631,20 @@ fn timestamp_to_system_time(timestamp: &UdfTimestamp) -> Option<SystemTime> {
 mod tests {
     use super::*;
 
-    /// FID を 1 件組み立てる。`from_bytes` はタグ識別子しか見ない（チェックサムや CRC は
-    /// 見ない）ので、識別子と可変長部の辻褄だけ合わせればよい。
+    /// Builds one FID. `from_bytes` looks only at the tag identifier (not at the checksum or
+    /// CRC), so it is enough to make the identifier and the variable-length part consistent.
     fn build_fid(name: Option<&[u8]>, characteristics: u8, block: u32) -> Vec<u8> {
         let name = name.unwrap_or(&[]);
         let mut bytes = vec![0u8; FileIdentifierDescriptor::BASE_SIZE];
-        // タグ識別子 257 = File Identifier Descriptor
+        // Tag identifier 257 = File Identifier Descriptor
         bytes[0..2].copy_from_slice(&257u16.to_le_bytes());
         bytes[16..18].copy_from_slice(&1u16.to_le_bytes()); // file version number
         bytes[18] = characteristics;
-        bytes[19] = u8::try_from(name.len()).expect("テストの名前は 255 バイト以下");
+        bytes[19] = u8::try_from(name.len()).expect("test names are at most 255 bytes");
         // ICB: extent_length(4) / logical_block_num(4) / partition_ref_num(2) / impl_use(6)
         bytes[20..24].copy_from_slice(&(SECTOR_SIZE as u32).to_le_bytes());
         bytes[24..28].copy_from_slice(&block.to_le_bytes());
-        // implementation use length は 0 のまま
+        // implementation use length stays 0
         bytes.extend_from_slice(name);
         while !bytes.len().is_multiple_of(4) {
             bytes.push(0);
@@ -624,26 +652,27 @@ mod tests {
         bytes
     }
 
-    /// CS0 圧縮 ID 8 の名前バイト列。
+    /// The name bytes with CS0 compression ID 8.
     fn cs0_ascii(name: &str) -> Vec<u8> {
         let mut bytes = vec![8u8];
         bytes.extend_from_slice(name.as_bytes());
         bytes
     }
 
-    /// 一覧に載せるのは普通の項目だけ。
+    /// Only ordinary items go in the listing.
     ///
-    /// **`PARENT` と `DELETED` にはどちらも名前を入れてある**——実イメージの親 FID は
-    /// 名前の長さが 0 なので、名前を空にすると「空だから落ちた」のか「親だから落ちた」のか
-    /// 区別できず、フラグの検査を外す変異が素通りする。
+    /// **Both `PARENT` and `DELETED` are given a name** — the parent FID in a real image has a
+    /// name length of 0, so with an empty name it could not be told whether it was dropped
+    /// "because it is empty" or "because it is the parent", and a mutation that removes the flag
+    /// check would slip through.
     #[test]
     fn fids_drop_parent_deleted_and_undecodable_names() {
         let mut data = Vec::new();
         data.extend(build_fid(Some(&cs0_ascii("..")), 0x08, 2)); // PARENT
         data.extend(build_fid(Some(&cs0_ascii("gone.txt")), 0x04, 3)); // DELETED
-        data.extend(build_fid(Some(&[7u8, b'x']), 0x00, 4)); // 未知の圧縮 ID
+        data.extend(build_fid(Some(&[7u8, b'x']), 0x00, 4)); // unknown compression ID
         data.extend(build_fid(Some(&cs0_ascii("keep.txt")), 0x00, 5));
-        data.extend(build_fid(Some(&cs0_ascii("dir")), 0x02, 6)); // DIRECTORY は残す
+        data.extend(build_fid(Some(&cs0_ascii("dir")), 0x02, 6)); // DIRECTORY is kept
 
         let visible = visible_fids(&data);
         assert_eq!(
@@ -655,31 +684,31 @@ mod tests {
         );
     }
 
-    /// 壊れた FID に当たったらその先は読まない（並びとして信用できない）。
+    /// On hitting a broken FID, nothing after it is read (it cannot be trusted as a sequence).
     #[test]
     fn fids_stop_at_a_broken_descriptor() {
         let mut data = build_fid(Some(&cs0_ascii("first.txt")), 0x00, 5);
         let broken_at = data.len();
         data.extend(build_fid(Some(&cs0_ascii("second.txt")), 0x00, 6));
-        // タグ識別子を FID 以外にする
+        // Make the tag identifier something other than a FID
         data[broken_at..broken_at + 2].copy_from_slice(&261u16.to_le_bytes());
 
         let visible = visible_fids(&data);
-        assert_eq!(visible.len(), 1, "壊れた FID の先まで読んでいる");
+        assert_eq!(visible.len(), 1, "reads past the broken FID");
         assert_eq!(visible[0].0, "first.txt");
     }
 
-    // --- 割り当て記述子の種別（ECMA-167 4/14.14.1.1・PR#1865 のレビュー P1） ---
+    // --- Kinds of allocation descriptors (ECMA-167 4/14.14.1.1; review P1 of PR#1865) ---
     //
-    // [`gather_allocation`] は I/O を [`BlockReader`] の 1 穴に閉じてあるので、
-    // **イメージを作らずに種別ごとの扱いを直接見られる**。実イメージ（IMAPI2FS 製）は
-    // 記録済み extent 1 本で済むため、ここを実物のフィクスチャで測ろうとすると
-    // 未記録も AED も一度も通らない。
+    // [`gather_allocation`] confines I/O to the single hole of [`BlockReader`], so **the handling
+    // of each kind can be looked at directly without building an image**. A real image (made by
+    // IMAPI2FS) needs only one recorded extent, so measuring here with a real fixture would never
+    // pass through an unrecorded extent or an AED.
 
-    /// 検査用の偽イメージ。ブロック番号 → そのブロックの中身。
+    /// A fake image for the checks. Block number → the contents of that block.
     struct FakeBlocks {
         blocks: std::collections::HashMap<u32, Vec<u8>>,
-        /// 読みに行ったブロック。**未記録 extent で読みに行っていないこと**を見るために使う。
+        /// The blocks that were read. Used to check that **an unrecorded extent was not read**.
         read: std::cell::RefCell<Vec<u32>>,
     }
 
@@ -696,7 +725,8 @@ mod tests {
             self
         }
 
-        /// そのブロックを「前の内容が残っている」状態にする（未記録 extent の対照）。
+        /// Puts that block in the state "the previous contents remain" (the control for an
+        /// unrecorded extent).
         fn with_leftovers(self, block: u32) -> Self {
             self.with(block, vec![0xAB; SECTOR_SIZE])
         }
@@ -717,7 +747,7 @@ mod tests {
         }
     }
 
-    /// 短形式の割り当て記述子 1 本。`kind` は extent 種別（上位 2 bit）。
+    /// One short-form allocation descriptor. `kind` is the extent kind (the upper 2 bits).
     fn short_ad(length: u32, block: u32, kind: u32) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(SHORT_AD_SIZE);
         bytes.extend_from_slice(&(length | (kind << 30)).to_le_bytes());
@@ -725,7 +755,8 @@ mod tests {
         bytes
     }
 
-    /// ECMA-167 の CRC-ITU（多項式 0x1021・初期値 0）。AED を本物の形で組むために要る。
+    /// The CRC-ITU of ECMA-167 (polynomial 0x1021, initial value 0). Needed to build an AED in its
+    /// real form.
     fn crc16_itu(data: &[u8]) -> u16 {
         let mut crc: u16 = 0;
         for &byte in data {
@@ -736,7 +767,7 @@ mod tests {
         crc
     }
 
-    /// 記述子タグのチェックサム。4 バイト目（チェックサム自身）を除いた総和。
+    /// The checksum of a descriptor tag. The sum excluding byte 4 (the checksum itself).
     fn tag_checksum(descriptor: &[u8]) -> u8 {
         descriptor[..DescriptorTag::SIZE]
             .iter()
@@ -745,24 +776,25 @@ mod tests {
             .fold(0u8, |sum, (_, byte)| sum.wrapping_add(*byte))
     }
 
-    /// `DescriptorCRCLength` の取りうる 2 つの形（UDF 2.60 §2.3.11.1）。
+    /// The two forms `DescriptorCRCLength` can take (UDF 2.60 §2.3.11.1).
     ///
-    /// **両方を通すこと自体が検査**になる——ヘッダーだけを `verify_crc` へ渡す実装は
-    /// [`AedCrc::WholeDescriptor`] を必ず落とすが、[`AedCrc::HeaderOnly`] だけで測ると
-    /// その退行が見えない。
+    /// **Passing both is itself the check** — an implementation that passes only the header to
+    /// `verify_crc` always rejects [`AedCrc::WholeDescriptor`], but measuring with
+    /// [`AedCrc::HeaderOnly`] alone would not show that regression.
     #[derive(Clone, Copy)]
     enum AedCrc {
-        /// 8（タグを除いたヘッダーぶんだけ）。
+        /// 8 (only the header without the tag).
         HeaderOnly,
-        /// 8 + LengthOfAllocationDescriptors（割り当て記述子まで含める）。
+        /// 8 + LengthOfAllocationDescriptors (includes the allocation descriptors).
         WholeDescriptor,
     }
 
-    /// Allocation Extent Descriptor を 1 ブロック分組み立てる。タグの検査
-    /// （チェックサム・CRC・記録位置）を通る本物の形にする。
+    /// Builds one block of an Allocation Extent Descriptor, in the real form that passes the tag
+    /// checks (checksum, CRC, recorded position).
     fn allocation_extent(block: u32, descriptors: &[u8], crc: AedCrc) -> Vec<u8> {
         let mut payload = vec![0u8; ALLOCATION_EXTENT_PAYLOAD_SIZE];
-        // 直前の AED の位置は 0（先頭）、続く記述子の長さ。
+        // The previous AED's position is 0 (the head), then the length of the descriptors that
+        // follow.
         payload[4..8].copy_from_slice(&(descriptors.len() as u32).to_le_bytes());
         payload.extend_from_slice(descriptors);
 
@@ -791,7 +823,7 @@ mod tests {
         gather_allocation(descriptors, AllocationType::Short, wanted, &mut reader)
     }
 
-    /// 記録済み extent は順に連結される。
+    /// Recorded extents are concatenated in order.
     #[test]
     fn recorded_extents_are_concatenated() {
         let image = FakeBlocks::new()
@@ -803,8 +835,9 @@ mod tests {
         assert_eq!(gather(&ads, 64, &image).unwrap(), b"abcdWXY");
     }
 
-    /// **未記録 extent はゼロ**。その位置に前の内容が残っていても読みに行かない
-    /// ——読むと別のファイルの断片をこのファイルの中身として返す。
+    /// **An unrecorded extent is zeros.** It is not read even if the previous contents remain at
+    /// that position — reading it would return a fragment of another file as this file's
+    /// contents.
     #[test]
     fn unrecorded_extents_are_zero_filled() {
         for kind in [1u32, 2] {
@@ -817,17 +850,17 @@ mod tests {
             assert_eq!(
                 gather(&ads, 64, &image).unwrap(),
                 b"abcd\0\0\0",
-                "種別 {kind} を記録済みとして読んでいる"
+                "kind {kind} is read as recorded"
             );
             assert_eq!(
                 *image.read.borrow(),
                 vec![10],
-                "種別 {kind} のブロックを読みに行っている"
+                "the block of kind {kind} is being read"
             );
         }
     }
 
-    /// AED を指す `NextExtent` の割り当て記述子。
+    /// An allocation descriptor of `NextExtent` that points at an AED.
     fn next_extent_ad(block: u32, descriptors: &[u8]) -> Vec<u8> {
         short_ad(
             (ALLOCATION_EXTENT_HEADER_SIZE + descriptors.len()) as u32,
@@ -836,13 +869,14 @@ mod tests {
         )
     }
 
-    /// `NextExtent` は中身ではなく **Allocation Extent Descriptor** を指す。
-    /// 中身として読むと AED 自身のバイト列を返し、続きの extent も落とす。
+    /// `NextExtent` points not at contents but at an **Allocation Extent Descriptor**. Read as
+    /// contents, it returns the AED's own bytes and also drops the following extents.
     ///
-    /// **`DescriptorCRCLength` の 2 つの形の両方で通す**——ヘッダーの 8 バイトだけを
-    /// `verify_crc` へ渡す実装は、割り当て記述子まで CRC に含める正規な AED を
-    /// 「長さ不足」で必ず落とす（`verify_crc` は `data.len() < crc_length` を無条件に
-    /// `false` で返す）。片方だけで測ると、その退行が見えない。
+    /// **Pass both forms of `DescriptorCRCLength`** — an implementation that passes only the 8
+    /// header bytes to `verify_crc` always rejects a conforming AED whose CRC includes the
+    /// allocation descriptors, for "insufficient length" (`verify_crc` returns `false`
+    /// unconditionally when `data.len() < crc_length`). Measuring with only one form would not
+    /// show that regression.
     #[test]
     fn next_extent_follows_the_allocation_extent_descriptor() {
         for crc in [AedCrc::HeaderOnly, AedCrc::WholeDescriptor] {
@@ -859,13 +893,14 @@ mod tests {
         }
     }
 
-    /// `DescriptorCRCLength` は 8 か `8 + 記述子の長さ` のどちらか（UDF 2.60 §2.3.11.1）。
-    /// それ以外は CRC が任意の前半だけを覆う形になるので受け取らない。
+    /// `DescriptorCRCLength` is either 8 or `8 + the descriptor length` (UDF 2.60 §2.3.11.1).
+    /// Anything else is not accepted, because the CRC would cover an arbitrary first part only.
     #[test]
     fn an_allocation_extent_with_an_odd_crc_length_is_rejected() {
         let continued = short_ad(3, 11, 0);
         let mut aed = allocation_extent(20, &continued, AedCrc::WholeDescriptor);
-        // 8 でも 8 + 記述子長 でもない値へ差し替える（CRC 自体はその範囲で正しくする）。
+        // Replace it with a value that is neither 8 nor 8 + the descriptor length (make the CRC
+        // itself correct for that range).
         let odd = ALLOCATION_EXTENT_PAYLOAD_SIZE + continued.len() - 1;
         aed[10..12].copy_from_slice(&(odd as u16).to_le_bytes());
         let crc = crc16_itu(&aed[DescriptorTag::SIZE..DescriptorTag::SIZE + odd]);
@@ -878,16 +913,17 @@ mod tests {
 
         assert!(
             gather(&next_extent_ad(20, &continued), 64, &image).is_err(),
-            "CRC の対象範囲が規定外の AED を受け取っている"
+            "accepts an AED whose CRC covers a range outside the specification"
         );
     }
 
-    /// CRC が合わない AED は受け取らない。
+    /// An AED whose CRC does not match is not accepted.
     #[test]
     fn an_allocation_extent_with_a_bad_crc_is_rejected() {
         let continued = short_ad(3, 11, 0);
         let mut aed = allocation_extent(20, &continued, AedCrc::WholeDescriptor);
-        // 割り当て記述子側を 1 バイト書き換える。CRC に含まれる範囲なので合わなくなる。
+        // Rewrite one byte on the allocation descriptor side. It is in the CRC's range, so the
+        // CRC no longer matches.
         aed[ALLOCATION_EXTENT_HEADER_SIZE] ^= 0xFF;
 
         let image = FakeBlocks::new()
@@ -896,11 +932,12 @@ mod tests {
 
         assert!(
             gather(&next_extent_ad(20, &continued), 64, &image).is_err(),
-            "CRC の合わない AED を受け取っている"
+            "accepts an AED whose CRC does not match"
         );
     }
 
-    /// AED が自分自身（や既に見たブロック）を指す並びは、辿り続けると戻ってこない。
+    /// A sequence in which an AED points at itself (or at a block already seen) never comes back
+    /// if followed.
     #[test]
     fn an_allocation_extent_cycle_is_rejected() {
         let looping = short_ad(
@@ -913,11 +950,11 @@ mod tests {
 
         assert!(
             gather(&next_extent_ad(20, &looping), 64, &image).is_err(),
-            "循環した AED を辿り続けている"
+            "keeps following a cyclic AED"
         );
     }
 
-    /// 上限を超える分は組み立てない（`read_entry_bounded` の契約・#1091）。
+    /// Nothing past the limit is assembled (the contract of `read_entry_bounded`; #1091).
     #[test]
     fn gathering_stops_at_the_wanted_length() {
         let image = FakeBlocks::new()
@@ -930,11 +967,11 @@ mod tests {
         assert_eq!(
             *image.read.borrow(),
             vec![10],
-            "上限に達した後のブロックまで読んでいる"
+            "reads even the block after the limit was reached"
         );
     }
 
-    /// 中身が ICB に直接入っている形（小さなファイル）。
+    /// The form where the contents sit directly in the ICB (a small file).
     #[test]
     fn embedded_data_comes_from_the_descriptor_area() {
         let image = FakeBlocks::new();
@@ -947,10 +984,13 @@ mod tests {
             gather_allocation(b"inline", AllocationType::Embedded, 3, &mut reader).unwrap(),
             b"inl"
         );
-        assert!(image.read.borrow().is_empty(), "埋め込みで読みに行っている");
+        assert!(
+            image.read.borrow().is_empty(),
+            "reads a block for embedded data"
+        );
     }
 
-    /// 未対応の形は**エラーにする**——黙って別のバイト列を返さない。
+    /// An unsupported form **is made an error** — it does not silently return different bytes.
     #[test]
     fn extended_allocation_descriptors_are_rejected() {
         let image = FakeBlocks::new();
@@ -958,16 +998,17 @@ mod tests {
         assert!(gather_allocation(&[0u8; 16], AllocationType::Extended, 64, &mut reader).is_err());
     }
 
-    /// 圧縮 ID 8 は 1 バイト = 1 コードポイント。
+    /// Compression ID 8 is 1 byte = 1 code point.
     #[test]
     fn cs0_decodes_eight_bit_names() {
         assert_eq!(decode_cs0(&[8, b'h', b'i']), "hi");
-        // U+00E9（é）は 8 ビットの範囲に入る。
+        // U+00E9 (é) falls within the 8-bit range.
         assert_eq!(decode_cs0(&[8, b'c', 0xE9]), "cé");
     }
 
-    /// 圧縮 ID 16 は UTF-16BE。**サロゲートペアが組めること**がここの主眼で、
-    /// 1 コードユニットずつ `char::from_u32` に掛ける実装（クレート側）だと落ちる。
+    /// Compression ID 16 is UTF-16BE. The point here is that **surrogate pairs can be
+    /// assembled**; an implementation that feeds one code unit at a time to `char::from_u32` (the
+    /// crate's side) fails.
     #[test]
     fn cs0_decodes_surrogate_pairs() {
         let mut data = vec![16u8];
@@ -977,14 +1018,15 @@ mod tests {
         assert_eq!(decode_cs0(&data), "あ😀");
     }
 
-    /// 空の名前と未知の圧縮 ID は空文字列。呼び出し側が落とす。
+    /// An empty name and an unknown compression ID give an empty string. The caller drops it.
     #[test]
     fn cs0_rejects_unknown_compression() {
         assert_eq!(decode_cs0(&[]), "");
         assert_eq!(decode_cs0(&[7, b'x']), "");
     }
 
-    /// 時刻帯の適用。UTC 記録（type = 0 / offset = 0）と現地時刻記録の両方を見る。
+    /// Applying the time zone. Covers both a UTC record (type = 0 / offset = 0) and a local-time
+    /// record.
     #[test]
     fn timestamps_apply_the_recorded_offset() {
         let base = UdfTimestamp {
@@ -999,23 +1041,23 @@ mod tests {
             hundreds_of_microseconds: 0,
             microseconds: 0,
         };
-        let utc = timestamp_to_system_time(&base).expect("UTC 記録を読める");
+        let utc = timestamp_to_system_time(&base).expect("a UTC record can be read");
 
-        // type = 1（現地時刻）、offset = +540 分（JST）。同じ瞬間を指すには
-        // 記録上の時刻が 9 時間進んでいる必要がある。
+        // type = 1 (local time), offset = +540 minutes (JST). To point at the same instant, the
+        // recorded time must be 9 hours ahead.
         let local = UdfTimestamp {
             type_and_tz: (1 << 12) | 540,
             hour: 20,
             ..base
         };
         assert_eq!(
-            timestamp_to_system_time(&local).expect("現地時刻記録を読める"),
+            timestamp_to_system_time(&local).expect("a local-time record can be read"),
             utc,
-            "オフセットを適用していないと 9 時間ずれる"
+            "without applying the offset it is off by 9 hours"
         );
     }
 
-    /// ありえない日付は落とす（`chrono` の変換が失敗する前に弾く）。
+    /// An impossible date is dropped (rejected before the `chrono` conversion fails).
     #[test]
     fn invalid_timestamps_are_dropped() {
         let broken = UdfTimestamp {
@@ -1033,14 +1075,15 @@ mod tests {
         assert!(timestamp_to_system_time(&broken).is_none());
     }
 
-    // ── 読み口の記録（#2088）────────────────────────────────────────────────
+    // ── The reader's record (#2088) ─────────────────────────────────────────
 
-    /// **子の ICB を読む途中で読み口が再開し切れなければ、「読めない 1 件」として飛ばさず
-    /// `Io` で返る**（#2088）。飛ばすと瞬断がその 1 件の欠けた一覧に化ける。
+    /// **If the reader cannot fully resume while reading a child ICB, it is not skipped as "one
+    /// unreadable entry" and `Io` is returned** (#2088). Skipping it would turn a momentary drop
+    /// into a listing that lacks that one entry.
     ///
-    /// 子の ICB はディレクトリ本体より前の位置にもありうるので、位置ではなく**呼び出し回数**で
-    /// 落とす——`read_dir` はルートの ICB（1 回目）・本体（2 回目）・最初の子の ICB（3 回目）の
-    /// 順に読む。
+    /// A child ICB can also sit before the directory body, so the failure is injected by **call
+    /// count**, not by position — `read_dir` reads the root's ICB (1st), the body (2nd) and the
+    /// first child's ICB (3rd), in that order.
     #[test]
     fn a_source_failure_while_reading_a_child_icb_is_not_skipped() {
         use crate::infrastructure::local_filesystem::archive_source::ArchiveSource;
@@ -1054,12 +1097,12 @@ mod tests {
         let reads = script.reads.clone();
         let scheduler = script.scheduler();
         let source =
-            ArchiveSource::with_opener(script, Duration::ZERO, None).expect("open は成功する");
+            ArchiveSource::with_opener(script, Duration::ZERO, None).expect("open succeeds");
         let failure = source.failure();
-        let view =
-            UdfView::open_with(SharedSource::new(source), failure).expect("UDF として開ける");
+        let view = UdfView::open_with(SharedSource::new(source), failure).expect("opens as UDF");
 
-        // 開いた直後を基準に、3 回目の read（最初の子の ICB）から落とし続ける。
+        // With the moment just after opening as the baseline, keep failing from the 3rd read (the
+        // first child's ICB).
         let base = reads.get();
         for _ in 0..10 {
             scheduler.schedule_read_failure_on_call(base + 3, ERROR_UNEXP_NET_ERR.0 as i32);
@@ -1068,16 +1111,16 @@ mod tests {
         let err = view
             .read_dir(&view.root())
             .map(|entries| entries.len())
-            .expect_err("読み口が失敗し続けているのに一覧が返った（子を飛ばしている）");
+            .expect_err("listing returned though the reader keeps failing (child skipped)");
         assert!(
             matches!(&err, AppError::Io(e) if e.raw_os_error() == Some(ERROR_UNEXP_NET_ERR.0 as i32)),
-            "Io(59) ではなく別の分類で戻った: {err:?}"
+            "returned with a class other than Io(59): {err:?}"
         );
         assert_eq!(
             reads.get(),
             base + 3 + 3,
-            "落ちたのが 3 回目の read（最初の子の ICB）でない——ルートの ICB や本体で落ちて \
-             いるなら、この検査は子を飛ばす変異を捕まえていない"
+            "the failure was not on the 3rd read (the first child's ICB) — if it failed on the \
+             root's ICB or the body, this check does not catch a mutation that skips children"
         );
     }
 }

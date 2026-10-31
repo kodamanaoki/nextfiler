@@ -13,7 +13,8 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Duration, SystemTime};
 use xz2::read::XzDecoder;
 
-/// `open_tar` が返す書庫の読み口。復号器の種類は拡張子で決まるので箱に入れる。
+/// The reader of the archive that `open_tar` returns. The kind of decoder is decided by the
+/// extension, so it is boxed.
 type TarReader<'a> = Box<dyn Read + 'a>;
 
 #[derive(Default)]
@@ -35,7 +36,8 @@ fn ext_of(path: &Path) -> Option<String> {
         .map(|e| e.to_lowercase())
 }
 
-/// 書庫を開く。読み口は `ArchiveSource`、失敗の記録（[`SourceFailure`]）も呼び出し元へ返す。
+/// Opens the archive. The reader is an `ArchiveSource`, and the record of failures
+/// ([`SourceFailure`]) is also returned to the caller.
 fn open_tar<'a>(
     archive_path: &Path,
     cancel: Option<&'a AtomicBool>,
@@ -46,11 +48,12 @@ fn open_tar<'a>(
     open_tar_with(source, &ext)
 }
 
-/// 読み口を受け取る側。拡張子で復号器を選び、`tar::Archive` に載せる。テストは失敗を
-/// 差し込んだ読み口（`testing::Script`）をここへ渡す（zip の `open_archive_with` と同形）。
+/// The side that receives the reader. Picks the decoder by extension and puts it on a
+/// `tar::Archive`. Tests pass a reader with failures injected (`testing::Script`) here (the same
+/// form as `open_archive_with` of zip).
 ///
-/// 復号器へ渡す前に `failure()` の複製ハンドルを取る。走査中の失敗を [`tar_failure_or_io`] で
-/// 分類するのに要る（#2120）。
+/// Before handing the reader to the decoder, takes a cloned handle of `failure()`. It is needed
+/// to classify failures during the scan with [`tar_failure_or_io`] (#2120).
 fn open_tar_with<'a, O: SourceOpener + 'a>(
     source: ArchiveSource<'a, O>,
     ext: &str,
@@ -72,29 +75,34 @@ fn open_tar_with<'a, O: SourceOpener + 'a>(
     Ok((tar::Archive::new(reader), failure))
 }
 
-/// `tar` / 復号器の失敗を、**読み口の記録を先に見てから** `ArchiveError` へ落とす（#2120）。
+/// Drops a failure of `tar` / the decoder into `ArchiveError` **after looking at the reader's
+/// record first** (#2120).
 ///
-/// 読み口が再開を使い切ると `tar` と各復号器は元の I/O 失敗を `io::Error` のまま返すが、
-/// `to_string()` で `raw_os_error` が落ちるため、NAS の瞬断が「書庫が壊れている」として出る。
-/// 本体は形式非依存の [`failure_or_io`]（`zip_failure_or_io` と同じ委譲）。
+/// When the reader uses up its resumptions, `tar` and each decoder return the original I/O
+/// failure as an `io::Error`, but `to_string()` drops `raw_os_error`, so a momentary NAS drop
+/// shows up as "the archive is corrupt". The body is the format-independent [`failure_or_io`] (the
+/// same delegation as `zip_failure_or_io`).
 fn tar_failure_or_io(failure: &SourceFailure, e: io::Error) -> AppError {
     failure_or_io(failure, e, |e| AppError::ArchiveError(e.to_string().into()))
 }
 
-// 以下の `*_in` は `open_tar` が返した書庫のエントリを順に回す実体で、**エントリ境界ごとに
-// `cancel` を見る**（#2109）。tar は逐次形式で、次のエントリへ進むには前のエントリの本文を
-// 読み飛ばす（＝外側の復号器を通す）ので、一覧だけでもストリーム全体を読み切る。読み口
-// （`ArchiveSource`）に渡したトークンは一過性エラーからの再開待ちにしか効かず、読み口が
-// 失敗しない限りキャンセルは届かない——NAS 上の数 GB の tar は、ここで見ないと一覧が
-// 終わるまで止められない。
+// The `*_in` functions below are the bodies that walk the entries of the archive returned by
+// `open_tar` in order, and they **look at `cancel` at every entry boundary** (#2109). tar is a
+// sequential format, and to advance to the next entry it skips the body of the previous entry
+// (i.e. passes it through the outer decoder), so even a listing reads through the whole stream.
+// The token passed to the reader (`ArchiveSource`) only affects the wait to resume after a
+// transient error, and cancellation does not arrive unless the reader fails — for a tar of
+// several GB on a NAS, the listing cannot be stopped until it finishes unless it is checked here.
 //
-// 開く処理と分けてあるのは、読み口を差し替えたテストから呼ぶため（cab の `entries_from` と
-// 同じ形）。粒度はエントリ 1 件で、巨大な 1 件の本文を読み飛ばしている途中では止まらない。
+// They are kept separate from the opening so that tests with the reader swapped out can call them
+// (the same form as `entries_from` of cab). The granularity is one entry, and it does not stop
+// while the body of a single huge entry is being skipped.
 //
-// `failure` は `open_tar_with` が読み口から取った記録で、走査中の失敗はすべて
-// `tar_failure_or_io` を通して分類する（#2120。`exists_in` も #2127 で同じ規則に揃えた）。
+// `failure` is the record that `open_tar_with` took from the reader, and every failure during the
+// scan is classified through `tar_failure_or_io` (#2120; `exists_in` was also aligned to the same
+// rule in #2127).
 
-/// `list_entries` の実体。
+/// The body of `list_entries`.
 fn list_entries_in(
     archive: &mut tar::Archive<TarReader<'_>>,
     failure: &SourceFailure,
@@ -126,19 +134,20 @@ fn list_entries_in(
             path: name,
             is_dir,
             size,
-            compressed_size: 0, // tar は全体圧縮のためエントリ単位の圧縮サイズなし
+            compressed_size: 0, // tar compresses as a whole: no per-entry compressed size
             last_modified,
         });
     }
-    // 最終エントリの本文を読み飛ばしている間に立ったトークンは、次の `next()` が `None` を
-    // 返すのでループ本体では見られない。ここで見ないと取り消した一覧が `Ok` で成功扱いになる
-    // （合流点は `Err` しか畳まない。PR#2110 レビュー P2）。
+    // A token set while the body of the last entry is being skipped cannot be seen in the loop
+    // body, because the next `next()` returns `None`. Unless it is checked here, a canceled
+    // listing is treated as a success with `Ok` (the merge point folds only `Err`; PR#2110 review
+    // P2).
     check_cancellation(cancel)?;
 
     Ok(entries)
 }
 
-/// `list_directory` の実体。
+/// The body of `list_directory`.
 fn list_directory_in(
     archive: &mut tar::Archive<TarReader<'_>>,
     failure: &SourceFailure,
@@ -176,7 +185,8 @@ fn list_directory_in(
             .map(|secs| SystemTime::UNIX_EPOCH + Duration::from_secs(secs));
         raw_entries.push((name, is_dir, size, last_modified));
     }
-    // `list_entries_in` と同じ——最終本文の読み飛ばし中に立ったトークンを後処理の前に見る。
+    // Same as `list_entries_in` — look at a token set while the last body was being skipped
+    // before the post-processing.
     check_cancellation(cancel)?;
 
     let mut entries = raw_entries
@@ -216,7 +226,8 @@ fn list_directory_in(
             (HashMap::<String, usize>::new(), Vec::<ArchiveEntry>::new()),
             |(mut seen, mut acc), entry| {
                 if let Some(&pos) = seen.get(&entry.name) {
-                    // 暗黙ディレクトリが先に登録された場合、明示エントリの日時で補完
+                    // If an implicit directory was registered first, fill in with the date and
+                    // time of the explicit entry
                     if acc[pos].last_modified.is_none() && entry.last_modified.is_some() {
                         acc[pos].last_modified = entry.last_modified;
                     }
@@ -239,7 +250,8 @@ fn list_directory_in(
     Ok(entries)
 }
 
-/// `exists` の実体。読み口の失敗は「無い」に畳まず `Err` で返す（#2127）。
+/// The body of `exists`. A failure of the reader is returned as `Err` rather than folded into
+/// "absent" (#2127).
 fn exists_in(
     archive: &mut tar::Archive<TarReader<'_>>,
     failure: &SourceFailure,
@@ -265,15 +277,17 @@ fn exists_in(
             return Ok(true);
         }
     }
-    // 見つからずに末尾まで来た場合も、最終本文の読み飛ばし中に立ったトークンを「無い」より先に
-    // 見る（他の 3 走査と同じ。#2141）。ここで見ないと止めた確認が `Ok(false)`＝「確かに無い」に
-    // なり、それを根拠に後戻りできない側（タグの掃除）が動く。
+    // Even when the end is reached without finding it, look at a token set while the last body was
+    // being skipped before answering "absent" (the same as the other 3 scans; #2141). Unless it
+    // is checked here, a stopped check becomes `Ok(false)` = "definitely absent", and the side
+    // that cannot be undone on that basis (cleaning up tags) acts.
     check_cancellation(cancel)?;
 
     Ok(false)
 }
 
-/// `read_entry` / `read_entry_bounded` の実体。エントリ内容を先頭 `limit` バイトまで読む。
+/// The body of `read_entry` / `read_entry_bounded`. Reads the entry contents up to the first
+/// `limit` bytes.
 fn read_entry_in(
     archive: &mut tar::Archive<TarReader<'_>>,
     failure: &SourceFailure,
@@ -294,12 +308,14 @@ fn read_entry_in(
             normalize_path(&p.to_string_lossy())
         };
         if name == path_str {
-            // 本文の読み取りも復号器が包み直した `io::Error` で来るので、読み口の記録を先に見る。
+            // Reading the body also comes as an `io::Error` that the decoder rewrapped, so look at
+            // the reader's record first.
             return io_or_recorded(failure, read_prefix(entry, limit));
         }
     }
-    // 見つからずに末尾まで来た場合も、最終本文の読み飛ばし中に立ったトークンを「無い」より先に
-    // 見る（止めたのに "Entry not found" が出ないように）。
+    // Even when the end is reached without finding it, look at a token set while the last body was
+    // being skipped before answering "absent" (so that "Entry not found" does not appear even
+    // though it was stopped).
     check_cancellation(cancel)?;
 
     Err(AppError::ArchiveError(
@@ -315,7 +331,8 @@ impl ArchiveProvider for TarArchiveProvider {
         ]
     }
 
-    // デフォルト実装は path.extension() で単一拡張子しか見ないため複合拡張子用にオーバーライド
+    // The default implementation looks only at a single extension via path.extension(), so this is
+    // overridden for compound extensions
     fn supports(&self, path: &Path) -> bool {
         let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
             return false;
@@ -351,9 +368,10 @@ impl ArchiveProvider for TarArchiveProvider {
         entry_path: &Path,
         cancel: Option<&AtomicBool>,
     ) -> Result<bool, AppError> {
-        // ルートは書庫を開かずに「在る」と答える（`ArchiveProvider::exists` の契約。7z / zip と
-        // 同じ順序）。開いてから答えると、読み口の失敗が `Err` になり `archive.tar!/` の解決で
-        // 一覧に辿り着けない——理由の分類は列挙の仕事。
+        // The root answers "present" without opening the archive (the contract of
+        // `ArchiveProvider::exists`; the same order as 7z / zip). If it answered after opening, a
+        // failure of the reader would become `Err` and the resolution of `archive.tar!/` could not
+        // reach the listing — classifying the reason is the job of the enumeration.
         if normalize_path(&entry_path.to_string_lossy()).is_empty() {
             return Ok(true);
         }
@@ -371,7 +389,8 @@ impl ArchiveProvider for TarArchiveProvider {
         read_entry_in(&mut archive, &failure, entry_path, u64::MAX, cancel)
     }
 
-    /// tar ヘッダーの申告サイズは見ずに、展開するバイト数そのものを `limit` で抑える（#1091）。
+    /// Does not look at the size declared in the tar header, and bounds the number of bytes
+    /// actually extracted with `limit` (#1091).
     fn read_entry_bounded(
         &self,
         archive_path: &Path,
@@ -489,14 +508,15 @@ mod tests {
         std::fs::write(path, raw_tar).unwrap();
     }
 
-    /// tar のバイト列をコンテナ形式へ包んで書き出す関数。
+    /// A function that wraps the bytes of a tar into a container format and writes it out.
     type ContainerWriter = fn(&Path, &[u8]);
 
-    /// `open_tar` が受け付けるコンテナ形式の一覧（拡張子 × エンコーダ）。
+    /// The list of container formats `open_tar` accepts (extension × encoder).
     ///
-    /// tar 本体の走査ロジックは形式によらず共通で、違うのは外側の伸長器だけ。したがって
-    /// どの形式でも同じ木構造が見えることが契約であり、`assert_tar_container` の検証内容も
-    /// 形式によらず同一でよい。`open_tar` の分岐を増やしたらここへ 1 行足す。
+    /// The scanning logic of the tar itself is common regardless of format, and only the outer
+    /// decompressor differs. So the contract is that the same tree is seen in every format, and
+    /// the contents verified by `assert_tar_container` can be identical for every format. When a
+    /// branch of `open_tar` is added, add one line here.
     const CONTAINER_FORMATS: &[(&str, ContainerWriter)] = &[
         ("test.tar", write_plain_tar),
         ("test.tar.gz", create_tar_gz),
@@ -510,9 +530,11 @@ mod tests {
         ("test.tlz4", create_tar_lz4),
     ];
 
-    /// 1 つのコンテナ形式について、`make_raw_tar()` の木構造が一通り見えることを検証する。
+    /// For one container format, verifies that the tree structure of `make_raw_tar()` is fully
+    /// visible.
     ///
-    /// `label` はファイル名（＝形式）。どの形式で落ちたかが分かるよう全 assert に添える。
+    /// `label` is the file name (= the format). It is attached to every assert so that it is clear
+    /// which format failed.
     fn assert_tar_container(archive_path: &Path, label: &str) {
         use std::time::{Duration, UNIX_EPOCH};
         let provider = TarArchiveProvider;
@@ -520,26 +542,26 @@ mod tests {
 
         assert!(
             provider.supports(archive_path),
-            "{label}: この拡張子を担当すべき"
+            "{label}: should handle this extension"
         );
 
-        // list_entries: フルパスでのフラットな列挙
+        // list_entries: flat enumeration by full path
         let entries = provider
             .list_entries(archive_path, None)
-            .unwrap_or_else(|e| panic!("{label}: list_entries が失敗した: {e}"));
+            .unwrap_or_else(|e| panic!("{label}: list_entries failed: {e}"));
         assert!(
             entries.iter().any(|e| e.name == "hello.txt" && !e.is_dir),
-            "{label}: ルート直下のファイルが列挙されるべき"
+            "{label}: the file directly under the root should be listed"
         );
         assert!(
             entries.iter().any(|e| e.name == "folder" && e.is_dir),
-            "{label}: 明示的なディレクトリエントリが列挙されるべき"
+            "{label}: the explicit directory entry should be listed"
         );
         assert!(
             entries
                 .iter()
                 .any(|e| e.name == "folder/inner.txt" && !e.is_dir),
-            "{label}: 下位のファイルはフルパスで列挙されるべき"
+            "{label}: the file below should be listed by its full path"
         );
 
         // exists
@@ -547,92 +569,91 @@ mod tests {
             provider
                 .exists(archive_path, Path::new("hello.txt"), None)
                 .unwrap(),
-            "{label}: exists(ファイル)"
+            "{label}: exists(file)"
         );
         assert!(
             provider
                 .exists(archive_path, Path::new("folder"), None)
                 .unwrap(),
-            "{label}: exists(ディレクトリ)"
+            "{label}: exists(directory)"
         );
         assert!(
             provider
                 .exists(archive_path, Path::new("folder/inner.txt"), None)
                 .unwrap(),
-            "{label}: exists(下位のファイル)"
+            "{label}: exists(file below)"
         );
         assert!(
             !provider
                 .exists(archive_path, Path::new("nonexistent"), None)
                 .unwrap(),
-            "{label}: 存在しない名前に true を返してはいけない"
+            "{label}: must not return true for a name that does not exist"
         );
 
-        // list_directory(ルート): 直下だけを名前で返す
+        // list_directory(root): returns only the direct children, by name
         let root = provider
             .list_directory(archive_path, Path::new(""), None)
-            .unwrap_or_else(|e| panic!("{label}: list_directory(ルート) が失敗した: {e}"));
-        assert_eq!(root.len(), 2, "{label}: ルート直下は 2 エントリ");
+            .unwrap_or_else(|e| panic!("{label}: list_directory(root) failed: {e}"));
+        assert_eq!(root.len(), 2, "{label}: 2 entries directly under the root");
         let hello = root
             .iter()
             .find(|e| e.name == "hello.txt")
-            .unwrap_or_else(|| panic!("{label}: ルート直下に hello.txt が無い"));
-        assert!(!hello.is_dir, "{label}: hello.txt はファイル");
+            .unwrap_or_else(|| panic!("{label}: hello.txt is missing directly under the root"));
+        assert!(!hello.is_dir, "{label}: hello.txt is a file");
         assert_eq!(
             hello.last_modified,
             Some(expected_mtime),
-            "{label}: tar ヘッダーの mtime が届くべき"
+            "{label}: the mtime of the tar header should arrive"
         );
         assert!(
             root.iter().any(|e| e.name == "folder" && e.is_dir),
-            "{label}: ルート直下に folder があるべき"
+            "{label}: folder should be directly under the root"
         );
 
-        // list_directory(下位ディレクトリ)
+        // list_directory(subdirectory)
         let sub = provider
             .list_directory(archive_path, Path::new("folder"), None)
-            .unwrap_or_else(|e| panic!("{label}: list_directory(folder) が失敗した: {e}"));
-        assert_eq!(sub.len(), 1, "{label}: folder 直下は 1 エントリ");
+            .unwrap_or_else(|e| panic!("{label}: list_directory(folder) failed: {e}"));
+        assert_eq!(sub.len(), 1, "{label}: 1 entry directly under folder");
         let inner = sub
             .iter()
             .find(|e| e.name == "inner.txt")
-            .unwrap_or_else(|| panic!("{label}: folder 直下に inner.txt が無い"));
-        assert!(!inner.is_dir, "{label}: inner.txt はファイル");
+            .unwrap_or_else(|| panic!("{label}: inner.txt is missing directly under folder"));
+        assert!(!inner.is_dir, "{label}: inner.txt is a file");
         assert_eq!(
             inner.last_modified,
             Some(expected_mtime),
-            "{label}: 下位ファイルにも mtime が届くべき"
+            "{label}: the mtime should also arrive for the file below"
         );
 
         // read_entry
         assert_eq!(
             provider
                 .read_entry(archive_path, Path::new("hello.txt"), None)
-                .unwrap_or_else(|e| panic!("{label}: read_entry(hello.txt) が失敗した: {e}")),
+                .unwrap_or_else(|e| panic!("{label}: read_entry(hello.txt) failed: {e}")),
             b"Hello World",
-            "{label}: ルート直下のファイルの内容"
+            "{label}: contents of the file directly under the root"
         );
         assert_eq!(
             provider
                 .read_entry(archive_path, Path::new("folder/inner.txt"), None)
-                .unwrap_or_else(|e| panic!(
-                    "{label}: read_entry(folder/inner.txt) が失敗した: {e}"
-                )),
+                .unwrap_or_else(|e| panic!("{label}: read_entry(folder/inner.txt) failed: {e}")),
             b"Inner",
-            "{label}: 下位のファイルの内容"
+            "{label}: contents of the file below"
         );
         assert!(
             provider
                 .read_entry(archive_path, Path::new("nonexistent"), None)
                 .is_err(),
-            "{label}: 存在しないエントリの読み取りはエラーにすべき"
+            "{label}: reading an entry that does not exist should be an error"
         );
     }
 
-    /// 全コンテナ形式が同じ木構造を見せる（#709）。
+    /// Every container format exposes the same tree structure (#709).
     ///
-    /// 以前は形式ごとに個別のテストがあり、`*_extension` 系は `supports` とファイル 1 件の
-    /// 存在しか見ていなかった。表駆動へ寄せたことで検証の深さが全形式で揃う。
+    /// Previously there was a separate test per format, and the `*_extension` ones looked only at
+    /// `supports` and the existence of one file. Moving to a table-driven form makes the depth of
+    /// verification the same for all formats.
     #[test]
     fn all_container_formats_expose_the_same_tree() {
         let temp_dir = tempfile::tempdir().unwrap();
@@ -645,11 +666,12 @@ mod tests {
         }
     }
 
-    /// 上限を超えるエントリは先頭 `limit` バイトだけ返す（#1091）。
+    /// An entry beyond the limit returns only the first `limit` bytes (#1091).
     ///
-    /// tar は非圧縮の連結だが、外側の gz/xz/zst 等の展開は上限で止まる。ここではエントリの
-    /// 切り出しが上限どおりであることを確認する（境界そのものの検証は
-    /// `gz_provider` / `zip_provider` の「末尾を壊した入力」テストが担う）。
+    /// A tar is an uncompressed concatenation, but the extraction of the outer gz/xz/zst and the
+    /// like stops at the limit. Here we confirm that the cutting out of the entry follows the
+    /// limit (verification of the boundary itself is the job of the "input with a broken tail"
+    /// tests of `gz_provider` / `zip_provider`).
     #[test]
     fn bounded_read_returns_only_the_prefix() {
         let temp_dir = tempfile::tempdir().unwrap();
@@ -672,7 +694,7 @@ mod tests {
             .expect("Failed to read entry");
         assert_eq!(prefix, &payload[..100]);
 
-        // 上限がエントリ全体より大きければ切り詰めない。
+        // If the limit is larger than the whole entry, nothing is truncated.
         let whole = provider
             .read_entry_bounded(&archive_path, Path::new("big.bin"), 1 << 20, None)
             .expect("Failed to read entry");
@@ -748,7 +770,7 @@ mod tests {
 
         // Non-matching
         assert!(!provider.supports(Path::new("file.zip")));
-        assert!(!provider.supports(Path::new("file.gz"))); // 単純な.gzはtar系ではない
+        assert!(!provider.supports(Path::new("file.gz"))); // a plain .gz is not a tar family
         assert!(provider.supports(Path::new("file.tar")));
         assert!(!provider.supports(Path::new("file.txt")));
     }
@@ -763,7 +785,7 @@ mod tests {
         let root = provider
             .list_directory(&archive_path, Path::new(""), None)
             .unwrap();
-        // 暗黙ディレクトリはヘッダーを持たないため last_modified は None
+        // An implicit directory has no header, so last_modified is None
         let dir_entry = root.iter().find(|e| e.name == "a" && e.is_dir).unwrap();
         assert_eq!(dir_entry.last_modified, None);
     }
@@ -772,10 +794,10 @@ mod tests {
     fn test_explicit_dir_after_file_gets_mtime() {
         use std::time::{Duration, UNIX_EPOCH};
 
-        // file が dir エントリより先に来る tar を手動で構築
+        // Build by hand a tar in which the file comes before the dir entry
         let mut builder = tar::Builder::new(Vec::new());
 
-        // 1. folder/inner.txt を先に追加
+        // 1. Add folder/inner.txt first
         let inner_data = b"Inner";
         let mut inner_header = tar::Header::new_gnu();
         inner_header.set_size(inner_data.len() as u64);
@@ -786,7 +808,7 @@ mod tests {
             .append_data(&mut inner_header, "folder/inner.txt", &inner_data[..])
             .unwrap();
 
-        // 2. 明示的な folder/ エントリを後から追加
+        // 2. Add the explicit folder/ entry afterwards
         let mut dir_header = tar::Header::new_gnu();
         dir_header.set_entry_type(tar::EntryType::Directory);
         dir_header.set_size(0);
@@ -813,21 +835,22 @@ mod tests {
         assert_eq!(
             dir_entry.last_modified,
             Some(UNIX_EPOCH + Duration::from_secs(TEST_MTIME)),
-            "明示的ディレクトリエントリの日時が後から補完されるべき"
+            "the date and time of the explicit directory entry should be filled in afterwards"
         );
     }
 
-    // ---- エントリ境界のキャンセル（#2109） ----
+    // ---- Cancellation at the entry boundary (#2109) ----
 
-    /// 1 エントリの本文の大きさ。512 の倍数にして末尾のパディングを無くし、バイト消費を
-    /// ストライドの等式で書けるようにする。
+    /// The size of the body of one entry. Made a multiple of 512 to eliminate the trailing
+    /// padding, so that the byte consumption can be written as an equation of the stride.
     const STRIPE_BODY: u64 = 4096;
-    /// 1 エントリが占めるバイト数（ヘッダー 512 + 本文）。
+    /// The number of bytes one entry occupies (header 512 + body).
     const STRIPE: u64 = 512 + STRIPE_BODY;
     const STRIPE_COUNT: u64 = 8;
 
-    /// `e0.bin`〜`e7.bin` の 8 件、各本文 4096 B の tar。GNU ヘッダー＋短名なので long-name の
-    /// 付随エントリは出ず、k 件目のヘッダーは `k * STRIPE` に置かれる。
+    /// A tar of 8 entries `e0.bin` to `e7.bin`, each body 4096 B. With GNU headers and short
+    /// names no accompanying long-name entry appears, and the header of the k-th entry is placed
+    /// at `k * STRIPE`.
     fn make_striped_tar() -> Vec<u8> {
         let mut builder = tar::Builder::new(Vec::new());
         for k in 0..STRIPE_COUNT {
@@ -843,8 +866,9 @@ mod tests {
         builder.into_inner().unwrap()
     }
 
-    /// 累計読み取りバイトが `at` 以上になった `read` の直後にトークンを立てる読み口。
-    /// 累計は `consumed` で外から読める（tar が本文を読み飛ばした量＝どこまで進んだか）。
+    /// A reader that sets the token right after the `read` at which the cumulative bytes read
+    /// reach `at` or more. The cumulative count can be read from outside via `consumed` (the
+    /// amount tar skipped over the bodies = how far it advanced).
     struct CancelAtOffset<'t> {
         inner: std::io::Cursor<Vec<u8>>,
         token: &'t AtomicBool,
@@ -863,7 +887,8 @@ mod tests {
         }
     }
 
-    /// `at` でトークンが立つ書庫と、その累計読み取り量の観測口。
+    /// An archive whose token is set at `at`, and the observation port for its cumulative read
+    /// amount.
     fn striped_archive<'t>(
         token: &'t AtomicBool,
         at: u64,
@@ -878,8 +903,9 @@ mod tests {
         (tar::Archive::new(Box::new(reader)), consumed)
     }
 
-    /// 走査を伴う `Result` 型の 3 操作。`exists` は `bool` なので別に見る。
-    /// 読み口は `CancelAtOffset`（`ArchiveSource` でない）なので、記録は空のものを渡す。
+    /// The 3 operations with a scan whose type is `Result`. `exists` returns `bool`, so it is
+    /// looked at separately. The reader is `CancelAtOffset` (not an `ArchiveSource`), so an empty
+    /// record is passed.
     type Walk =
         fn(&mut tar::Archive<TarReader<'_>>, Option<&AtomicBool>) -> Result<usize, AppError>;
     const WALKS: &[(&str, Walk)] = &[
@@ -895,37 +921,40 @@ mod tests {
         }),
     ];
 
-    /// e3 のヘッダーを読み切った時点（＝トークンが立つ位置）。ここで止まれば e3 の本文は
-    /// 読まれず、e4 のヘッダーへも進まない。
+    /// The point at which the header of e3 has been fully read (= where the token is set). If it
+    /// stops here, the body of e3 is not read and it does not advance to the header of e4.
     const CANCEL_AT: u64 = 3 * STRIPE + 512;
 
-    /// 走査はトークンが立った次のエントリ境界で `OperationCancelled` になり、それ以上は
-    /// 読まない（#2109）。境界のチェックを消す変異では `Ok` で末尾まで読んで落ちる。
+    /// The scan becomes `OperationCancelled` at the next entry boundary after the token is set,
+    /// and reads no further (#2109). A mutation that removes the boundary check reads to the end
+    /// with `Ok` and fails.
     #[test]
     fn listing_stops_at_the_entry_boundary_when_cancelled() {
         for (label, walk) in WALKS {
             let token = AtomicBool::new(false);
             let (mut archive, consumed) = striped_archive(&token, CANCEL_AT);
             let err = walk(&mut archive, Some(&token))
-                .expect_err(&format!("{label}: 止められたのに Ok で返った"));
+                .expect_err(&format!("{label}: returned Ok even though it was stopped"));
             assert!(
                 matches!(err, AppError::OperationCancelled),
-                "{label}: OperationCancelled 以外で戻った: {err}"
+                "{label}: returned something other than OperationCancelled: {err}"
             );
             assert_eq!(
                 consumed.get(),
                 CANCEL_AT,
-                "{label}: 境界を越えて読んだ（e3 の本文か e4 のヘッダーへ進んだ）"
+                "{label}: read past the boundary (advanced into the body of e3 or the header of e4)"
             );
         }
     }
 
-    /// 最終エントリの本文を読み飛ばしている間に立ったトークンも `OperationCancelled` になる
-    /// （PR#2110 レビュー P2）。その後の `next()` は `None` を返してループ本体の check を通らない
-    /// ので、走査後の check を消す変異では `Ok`（`read_entry` は "Entry not found"）で落ちる。
+    /// A token set while the body of the last entry is being skipped also becomes
+    /// `OperationCancelled` (PR#2110 review P2). The following `next()` returns `None` and does
+    /// not pass through the check in the loop body, so a mutation that removes the post-scan check
+    /// fails with `Ok` (`read_entry` with "Entry not found").
     #[test]
     fn a_cancel_during_the_last_body_is_still_reported() {
-        // e7 のヘッダーを読み切った直後の read（＝e7 の本文の読み飛ばし）でトークンが立つ。
+        // The token is set at the read right after the header of e7 is fully read (= skipping the
+        // body of e7).
         let in_last_body = 7 * STRIPE + 512 + 1;
         let walks: [(&str, Walk); 3] = [
             ("list_entries", |a, c| {
@@ -934,7 +963,7 @@ mod tests {
             ("list_directory", |a, c| {
                 list_directory_in(a, &SourceFailure::new(), Path::new(""), c).map(|v| v.len())
             }),
-            // 見つからない名前で末尾まで走らせる。
+            // Run to the end with a name that is not found.
             ("read_entry", |a, c| {
                 read_entry_in(
                     a,
@@ -949,22 +978,23 @@ mod tests {
         for (label, walk) in walks {
             let token = AtomicBool::new(false);
             let (mut archive, consumed) = striped_archive(&token, in_last_body);
-            let err = walk(&mut archive, Some(&token))
-                .expect_err(&format!("{label}: 最終本文の途中で止めたのに Ok で返った"));
+            let err = walk(&mut archive, Some(&token)).expect_err(&format!(
+                "{label}: returned Ok though stopped in the last body"
+            ));
             assert!(
                 matches!(err, AppError::OperationCancelled),
-                "{label}: OperationCancelled 以外で戻った: {err}"
+                "{label}: returned something other than OperationCancelled: {err}"
             );
             assert!(
                 consumed.get() >= STRIPE_COUNT * STRIPE,
-                "{label}: 前提が崩れている（最終本文の読み飛ばしまで届いていない: {})",
+                "{label}: the premise is broken (did not reach skipping the last body: {})",
                 consumed.get()
             );
         }
     }
 
-    /// `exists` は読み口の失敗を畳まないので、止められたら `Err(OperationCancelled)`
-    /// （在るエントリを探していても、#2127）。
+    /// `exists` does not fold a failure of the reader, so when stopped it is
+    /// `Err(OperationCancelled)` (even when looking for an entry that exists; #2127).
     #[test]
     fn exists_reports_cancelled_at_the_entry_boundary() {
         let token = AtomicBool::new(false);
@@ -975,17 +1005,18 @@ mod tests {
             Path::new("e7.bin"),
             Some(&token),
         )
-        .expect_err("止められたのに Ok を返した");
+        .expect_err("returned Ok even though it was stopped");
         assert!(
             matches!(err, AppError::OperationCancelled),
-            "OperationCancelled 以外で戻った: {err}"
+            "returned something other than OperationCancelled: {err}"
         );
-        assert_eq!(consumed.get(), CANCEL_AT, "境界を越えて読んだ");
+        assert_eq!(consumed.get(), CANCEL_AT, "read past the boundary");
     }
 
-    /// `exists` も、見つからずに末尾まで走った最終本文の途中で立ったトークンを「無い」より先に
-    /// 見る（#2141。他の 3 走査は PR#2110 レビュー P2 で揃えていた）。ループ後の check を消す
-    /// 変異では `Ok(false)`（＝「確かに無い」）で落ちる。
+    /// `exists` too looks at a token set in the middle of the last body, when it ran to the end
+    /// without finding the entry, before answering "absent" (#2141; the other 3 scans were aligned
+    /// in PR#2110 review P2). A mutation that removes the post-loop check fails with `Ok(false)`
+    /// (= "definitely absent").
     #[test]
     fn exists_reports_a_cancel_during_the_last_body() {
         let in_last_body = 7 * STRIPE + 512 + 1;
@@ -997,44 +1028,42 @@ mod tests {
             Path::new("missing.bin"),
             Some(&token),
         )
-        .expect_err("最終本文の途中で止めたのに Ok で返った");
+        .expect_err("returned Ok though stopped in the last body");
         assert!(
             matches!(err, AppError::OperationCancelled),
-            "OperationCancelled 以外で戻った: {err}"
+            "returned something other than OperationCancelled: {err}"
         );
         assert!(
             consumed.get() >= STRIPE_COUNT * STRIPE,
-            "前提が崩れている（最終本文の読み飛ばしまで届いていない: {})",
+            "the premise is broken (did not reach skipping the last body: {})",
             consumed.get()
         );
     }
 
-    /// 対照: トークンが立たなければ読み口は末尾まで流れ、3 操作とも普通に答える
-    /// （`CancelAtOffset` 自身が読みを壊していないことの固定）。
+    /// Control: if the token is not set, the reader flows to the end and all 3 operations answer
+    /// normally (pins that `CancelAtOffset` itself does not break reading).
     #[test]
     fn listing_reads_to_the_end_when_not_cancelled() {
-        // 8 件の本文まで全部。終端の零ブロックをいくつ読んで打ち切るかは tar クレートの
-        // 都合（0.4.46 は 1 つ）なので下限で見る。
+        // Everything up to the bodies of all 8 entries. How many terminating zero blocks are read
+        // before cutting off is up to the tar crate (0.4.46 reads one), so check against a lower
+        // bound.
         let all_bodies = STRIPE_COUNT * STRIPE;
         for (label, walk) in WALKS {
             let token = AtomicBool::new(false);
             let (mut archive, consumed) = striped_archive(&token, u64::MAX);
             let n = walk(&mut archive, Some(&token))
-                .unwrap_or_else(|e| panic!("{label}: 止めていないのに失敗した: {e}"));
+                .unwrap_or_else(|e| panic!("{label}: failed though not stopped: {e}"));
             let expected = if *label == "read_entry" {
                 STRIPE_BODY as usize
             } else {
                 STRIPE_COUNT as usize
             };
-            assert_eq!(n, expected, "{label}: 件数／バイト数");
-            assert!(
-                !token.load(Ordering::Relaxed),
-                "{label}: トークンが立っている"
-            );
+            assert_eq!(n, expected, "{label}: count / number of bytes");
+            assert!(!token.load(Ordering::Relaxed), "{label}: the token is set");
             if *label != "read_entry" {
                 assert!(
                     consumed.get() >= all_bodies,
-                    "{label}: 末尾まで読んでいない ({} < {all_bodies})",
+                    "{label}: did not read to the end ({} < {all_bodies})",
                     consumed.get()
                 );
             }
@@ -1053,10 +1082,11 @@ mod tests {
         );
     }
 
-    /// trait の 5 メソッドは受け取った `cancel` を走査へ渡す（セルフレビュー medium）。
-    /// 上の 3 本は `*_in` を直接呼ぶので、trait 側で `cancel` を落とす変異はここでしか捕まらない。
-    /// 立ったトークンでも `ArchiveSource::open` は開ける（トークンは再開待ちにしか効かない）ので、
-    /// 最初のエントリ境界の check で落ちるのが期待。
+    /// The 5 methods of the trait hand the `cancel` they received to the scan (self-review
+    /// medium). The 3 above call `*_in` directly, so a mutation that drops `cancel` on the trait
+    /// side is caught only here. Even with the token set, `ArchiveSource::open` can open (the
+    /// token affects only the wait to resume), so the expectation is that it fails at the check of
+    /// the first entry boundary.
     #[test]
     fn trait_methods_hand_the_token_to_the_walk() {
         let temp_dir = tempfile::tempdir().unwrap();
@@ -1093,21 +1123,21 @@ mod tests {
             ),
         ];
         for (label, result) in results {
-            let err = result.expect_err(&format!("{label}: 立ったトークンを渡したのに Ok"));
+            let err = result.expect_err(&format!("{label}: Ok though a set token was passed"));
             assert!(
                 matches!(err, AppError::OperationCancelled),
-                "{label}: OperationCancelled 以外で戻った: {err}"
+                "{label}: returned something other than OperationCancelled: {err}"
             );
         }
         let exists_err = provider
             .exists(&archive_path, target, Some(&cancelled))
-            .expect_err("exists: 立ったトークンを渡したのに Ok");
+            .expect_err("exists: Ok though a set token was passed");
         assert!(
             matches!(exists_err, AppError::OperationCancelled),
-            "exists: OperationCancelled 以外で戻った: {exists_err}"
+            "exists: returned something other than OperationCancelled: {exists_err}"
         );
 
-        // 対照: 立っていなければ同じ書庫が普通に読める。
+        // Control: if it is not set, the same archive can be read normally.
         let live = AtomicBool::new(false);
         assert_eq!(
             provider
@@ -1119,11 +1149,12 @@ mod tests {
         assert!(provider.exists(&archive_path, target, Some(&live)).unwrap());
     }
 
-    // ---- 読み口の記録（#2120） ----
+    // ---- The reader's record (#2120) ----
 
-    /// 決定的な擬似乱数列（LCG）。`archive_source::tests::pseudo_random_bytes` と同じ生成式。
-    /// 圧縮が効かない本文にして、gz のバイト列が本文と同じ桁になるようにする（`len / 2` の
-    /// 位置で落とすには、読み口が複数回 `read` を呼ぶ長さが要る）。
+    /// A deterministic pseudo-random sequence (LCG). The same generator expression as
+    /// `archive_source::tests::pseudo_random_bytes`. Makes the body incompressible so that the gz
+    /// bytes are of the same order as the body (to fail at the position `len / 2`, a length is
+    /// needed at which the reader calls `read` several times).
     fn pseudo_random_bytes(len: usize) -> Vec<u8> {
         let mut state: u64 = 0x1234_5678_9abc_def0;
         (0..len)
@@ -1136,7 +1167,7 @@ mod tests {
             .collect()
     }
 
-    /// `raw_tar` を gz で包んだバイト列（`Script` に載せる用）。
+    /// The bytes of `raw_tar` wrapped in gz (for putting on a `Script`).
     fn gz_bytes(raw_tar: &[u8]) -> Vec<u8> {
         use flate2::Compression;
         use flate2::write::GzEncoder;
@@ -1145,26 +1176,28 @@ mod tests {
         enc.finish().unwrap()
     }
 
-    /// `Script` を読み口にして `open_tar_with(…, "tar.gz")` で開く。
+    /// Opens with `open_tar_with(…, "tar.gz")`, using a `Script` as the reader.
     fn open_scripted_tar_gz(
         script: crate::infrastructure::local_filesystem::archive_source::testing::Script,
     ) -> (tar::Archive<TarReader<'static>>, SourceFailure) {
         let source = ArchiveSource::with_opener(script, std::time::Duration::ZERO, None)
-            .expect("open は成功する");
-        open_tar_with(source, "tar.gz").expect("復号器の生成は読み口に触らない")
+            .expect("open succeeds");
+        open_tar_with(source, "tar.gz").expect("creating the decoder does not touch the reader")
     }
 
-    /// **走査中に読み口が再開し切れなければ、`ArchiveError` ではなく `Io` として返る**
-    /// （#2120）。`tar` と復号器は読み口の I/O 失敗を自分のエラーで返すため、走査が読み口の
-    /// 記録を先に見ていないと環境側の失敗（NAS の瞬断）が「書庫が壊れている」に化ける。
-    /// `map_err` を `ArchiveError(e.to_string())` に戻す変異で落ちる。
+    /// **If the reader cannot finish resuming during the scan, it comes back as `Io`, not
+    /// `ArchiveError`** (#2120). `tar` and the decoders return an I/O failure of the reader as
+    /// their own error, so unless the scan looks at the reader's record first, a failure on the
+    /// environment's side (a momentary NAS drop) turns into "the archive is corrupt". Fails with a
+    /// mutation that turns `map_err` back into `ArchiveError(e.to_string())`.
     #[test]
     fn a_source_failure_while_walking_is_reported_as_io() {
         use crate::infrastructure::local_filesystem::archive_source::testing::Script;
         use windows::Win32::Foundation::ERROR_UNEXP_NET_ERR;
 
         let bytes = gz_bytes(&make_raw_tar());
-        // 3 走査 × (初回 + MAX_RETRIES) を超えて失敗し続ける——再開しても最後には諦める。
+        // Keeps failing beyond 3 scans × (first attempt + MAX_RETRIES) — even if it resumes, it
+        // gives up in the end.
         type FailingWalk =
             fn(&mut tar::Archive<TarReader<'_>>, &SourceFailure) -> Result<usize, AppError>;
         let walks: [(&str, FailingWalk); 3] = [
@@ -1185,20 +1218,21 @@ mod tests {
             }
             let (mut archive, failure) = open_scripted_tar_gz(script);
             let err = walk(&mut archive, &failure).expect_err(&format!(
-                "{label}: 読み口が失敗し続けているのに走査できてしまった"
+                "{label}: the scan succeeded even though the reader keeps failing"
             ));
             assert!(
                 matches!(&err, AppError::Io(e) if e.raw_os_error() == Some(ERROR_UNEXP_NET_ERR.0 as i32)),
-                "{label}: Io ではなく別の分類で戻った: {err:?}"
+                "{label}: came back with a classification other than Io: {err:?}"
             );
         }
 
-        // 本文の途中で落ちる形。位置 0 で落とすとヘッダー読みで抜けるので、本文の読み取り
-        // （`read_prefix`）が `Io` で `raw_os_error` を残すことはここでしか固定できない。
-        // なお `io_or_recorded` を外す変異はここでも捕まらない——今の復号器（flate2 等）は
-        // 読み口の `io::Error` を包まずに返し、`read_prefix` はそれを `AppError::Io` に
-        // 載せるだけなので、記録の有無で結果が変わらない。掛けてあるのは docs の規則
-        // （復号器が包み直す形式が来ても分類が崩れない）どおりにするため。
+        // The form that fails in the middle of the body. Failing at position 0 exits at the header
+        // read, so that the body read (`read_prefix`) leaves `raw_os_error` in `Io` can be pinned
+        // only here. Note that a mutation that removes `io_or_recorded` is not caught here either —
+        // the present decoders (flate2 etc.) return the reader's `io::Error` without wrapping it,
+        // and `read_prefix` merely puts it into `AppError::Io`, so the result does not change with
+        // or without the record. It is applied to follow the rule of the docs (the classification
+        // does not break even if a format whose decoder rewraps arrives).
         let (_content, bytes) = big_tar_gz();
         let script = Script::new(bytes.clone());
         for _ in 0..10 {
@@ -1206,14 +1240,14 @@ mod tests {
         }
         let (mut archive, failure) = open_scripted_tar_gz(script);
         let err = read_entry_in(&mut archive, &failure, Path::new("big.bin"), u64::MAX, None)
-            .expect_err("read_entry(本文の途中): 読み口が失敗し続けているのに読めてしまった");
+            .expect_err("read_entry(mid-body): read succeeded though the reader keeps failing");
         assert!(
             matches!(&err, AppError::Io(e) if e.raw_os_error() == Some(ERROR_UNEXP_NET_ERR.0 as i32)),
-            "read_entry(本文の途中): Io ではなく別の分類で戻った: {err:?}"
+            "read_entry(mid-body): came back with a classification other than Io: {err:?}"
         );
     }
 
-    /// 64 KiB の擬似乱数本文 1 件（`big.bin`）の tar.gz。`(本文, 書庫のバイト列)`。
+    /// A tar.gz with one 64 KiB pseudo-random body (`big.bin`). `(body, archive bytes)`.
     fn big_tar_gz() -> (Vec<u8>, Vec<u8>) {
         let content = pseudo_random_bytes(64 * 1024);
         let mut builder = tar::Builder::new(Vec::new());
@@ -1228,8 +1262,9 @@ mod tests {
         (content, bytes)
     }
 
-    /// **走査中の一過性の失敗は、開き直して再開すれば普通に読める**（#2120）。
-    /// 再開せずに最初の失敗で抜ける変異、読み口を `ArchiveSource` に載せない変異で落ちる。
+    /// **A transient failure during the scan can be read normally if it is reopened and resumed**
+    /// (#2120). Fails with a mutation that exits at the first failure without resuming, and with
+    /// one that does not put the reader on an `ArchiveSource`.
     #[test]
     fn a_transient_source_failure_is_retried_while_walking() {
         use crate::infrastructure::local_filesystem::archive_source::testing::Script;
@@ -1237,30 +1272,38 @@ mod tests {
 
         let (content, bytes) = big_tar_gz();
 
-        // 一覧: 1 件が見え、開き直しは 1 回。
+        // Listing: one entry is visible and there is one reopen.
         let script = Script::new(bytes.clone());
         script.schedule_read_failure(bytes.len() as u64 / 2, ERROR_UNEXP_NET_ERR.0 as i32);
         let opens = script.opens.clone();
         let (mut archive, failure) = open_scripted_tar_gz(script);
         let entries = list_entries_in(&mut archive, &failure, None)
-            .expect("一過性の失敗は再開して一覧できるべき");
+            .expect("a transient failure should be resumed and listed");
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].path, "big.bin");
-        assert_eq!(opens.get(), 2, "list_entries: 初回 + 再開 1 回のはず");
+        assert_eq!(
+            opens.get(),
+            2,
+            "list_entries: should be the first open + one resume"
+        );
 
-        // 本文: 復号結果が一致し、開き直しは 1 回。
+        // Body: the decoded result matches and there is one reopen.
         let script = Script::new(bytes.clone());
         script.schedule_read_failure(bytes.len() as u64 / 2, ERROR_UNEXP_NET_ERR.0 as i32);
         let opens = script.opens.clone();
         let (mut archive, failure) = open_scripted_tar_gz(script);
         let read = read_entry_in(&mut archive, &failure, Path::new("big.bin"), u64::MAX, None)
-            .expect("一過性の失敗は再開して読めるべき");
+            .expect("a transient failure should be resumed and read");
         assert_eq!(read, content);
-        assert_eq!(opens.get(), 2, "read_entry: 初回 + 再開 1 回のはず");
+        assert_eq!(
+            opens.get(),
+            2,
+            "read_entry: should be the first open + one resume"
+        );
     }
 
-    /// **`exists` も読み口の失敗を `Ok(false)` に畳まず `Io` として返す**（#2127）。
-    /// 畳んで `Ok(false)` を返す回帰で落ちる。
+    /// **`exists` too returns a failure of the reader as `Io` instead of folding it into
+    /// `Ok(false)`** (#2127). Fails on a regression that folds it and returns `Ok(false)`.
     #[test]
     fn exists_reports_a_source_failure_as_io() {
         use crate::infrastructure::local_filesystem::archive_source::testing::Script;
@@ -1273,29 +1316,30 @@ mod tests {
         }
         let (mut archive, failure) = open_scripted_tar_gz(script);
         let err = exists_in(&mut archive, &failure, Path::new("hello.txt"), None)
-            .expect_err("読み口が失敗し続けているのに exists できてしまった");
+            .expect_err("exists succeeded even though the reader keeps failing");
         assert!(
             matches!(&err, AppError::Io(e) if e.raw_os_error() == Some(ERROR_UNEXP_NET_ERR.0 as i32)),
-            "Io ではなく別の分類で戻った: {err:?}"
+            "came back with a classification other than Io: {err:?}"
         );
     }
 
-    /// **ルートは書庫を開かずに「在る」と答える**（`ArchiveProvider::exists` の契約。PR#2137
-    /// レビュー P2）。開けない書庫（存在しないパス）でもルートは `Ok(true)`、子パスは開こうとして
-    /// `Err`。ルート判定を `open_tar` の後ろへ戻す変異で落ちる。
+    /// **The root answers "present" without opening the archive** (the contract of
+    /// `ArchiveProvider::exists`; PR#2137 review P2). Even for an archive that cannot be opened (a
+    /// nonexistent path) the root is `Ok(true)`, and a child path tries to open and gets `Err`.
+    /// Fails with a mutation that moves the root judgment back after `open_tar`.
     #[test]
     fn the_root_exists_without_opening_the_archive() {
         let provider = TarArchiveProvider;
         let missing = Path::new("C:/nonexistent/archive.tar");
         assert!(
             provider.exists(missing, Path::new(""), None).unwrap(),
-            "ルートは開かずに在ると答えるべき"
+            "the root should answer present without opening"
         );
         assert!(
             provider
                 .exists(missing, Path::new("hello.txt"), None)
                 .is_err(),
-            "子パスは開こうとして失敗するべき"
+            "a child path should try to open and fail"
         );
     }
 }

@@ -1,46 +1,49 @@
-//! OS のファイルキャッシュを通さない読み取り（#1387）。
+//! A read that does not go through the OS file cache (#1387).
 //!
-//! コピー後の検証は「宛先に**書けたもの**」を読み直して照合する。書いた直後に普通に開くと
-//! 読みはシステムキャッシュ（書き込みで載ったページ）から返り、ディスクや USB メディアに
-//! 届いたバイト列ではなく**書いたつもりのバイト列**を照合することになる——それでは検証の
-//! 意味が無い。`FILE_FLAG_NO_BUFFERING` で開けばキャッシュを迂回して記憶装置から読む。
+//! Verification after a copy reads back "what was **written** to the destination" and checks it.
+//! If the file is opened normally right after writing, the read is served from the system cache
+//! (the pages the write loaded), so what is checked is **the bytes we meant to write**, not the
+//! bytes that reached the disk or USB media — and then the verification means nothing. Opening
+//! with `FILE_FLAG_NO_BUFFERING` bypasses the cache and reads from the storage device.
 //!
-//! ネットワーク上の宛先（SMB）で迂回できるのは**このマシン側の**キャッシュだけで、サーバー側の
-//! キャッシュは迂回しない。
+//! For a destination on the network (SMB), only the cache **on this machine** is bypassed; the
+//! server-side cache is not.
 //!
-//! # 整列の制約
+//! # Alignment constraints
 //!
-//! `FILE_FLAG_NO_BUFFERING` の読み取りは、**バッファのアドレス・読み取り長・ファイル位置が
-//! セクターサイズの倍数**でなければ `ERROR_INVALID_PARAMETER` で失敗する。呼び出し側
-//! （[`hash_stream`](crate::application::file_hash::hash_stream) など）が渡すバッファはこれを
-//! 満たさないので、ここで整列したバッファを 1 つ持ち、そこへ固定長で読んでから写す。
-//! ファイル末尾の端数は「要求より短い読み取り」として返るので、長さの切り上げは要らない。
+//! A `FILE_FLAG_NO_BUFFERING` read fails with `ERROR_INVALID_PARAMETER` unless the **buffer
+//! address, the read length and the file position are multiples of the sector size**. The buffer
+//! that the caller (such as [`hash_stream`](crate::application::file_hash::hash_stream)) passes
+//! does not satisfy this, so this module holds one aligned buffer, reads into it with a fixed
+//! length, and then copies from it. A remainder at the end of the file comes back as "a read
+//! shorter than requested", so the length does not need to be rounded up.
 //!
-//! 整列は [`ALIGN`]（4096）。論理セクターが 512 / 4096 のどちらでも倍数になる。
+//! The alignment is [`ALIGN`] (4096). It is a multiple whether the logical sector is 512 or 4096.
 //!
-//! # 開けないときは通常の読みへ落とす
+//! # When the open fails, fall back to a normal read
 //!
-//! キャッシュの迂回を受け付けない場所（一部のネットワークリダイレクターなど）では開く段階で
-//! 失敗しうる。そのときは通常の `open` で読み直す——照合そのものを諦めるより、キャッシュ越しでも
-//! 読み直したほうが「読めない」を「不一致」と取り違えずに済む（読めないなら通常の open も
-//! 失敗し、そのエラーが返る）。
+//! A location that does not accept the cache bypass (some network redirectors, for example) can
+//! fail at the open stage. Then the file is read again with a normal `open` — rather than giving
+//! up the check itself, reading again even through the cache avoids mistaking "cannot read" for
+//! "mismatch" (if it cannot be read, the normal open fails too and that error is returned).
 
 use std::io::Read;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::Path;
 
-/// 整列の単位。論理セクターサイズ（512 / 4096）の倍数。
+/// The unit of alignment. A multiple of the logical sector size (512 / 4096).
 const ALIGN: usize = 4096;
-/// 1 回の読み取り長。[`ALIGN`] の倍数。
+/// The length of one read. A multiple of [`ALIGN`].
 const CHUNK: usize = 1024 * 1024;
 
 const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
 const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
 
-/// [`ALIGN`] に整列した [`CHUNK`] 長の領域。
+/// A region of [`CHUNK`] length aligned to [`ALIGN`].
 ///
-/// `unsafe` の確保（`std::alloc`）を使わず、`ALIGN` ぶん余分に確保した `Vec` の中から整列した
-/// 位置を選ぶ。`Vec` は動かさない（長さを変えない）ので、選んだ位置は寿命のあいだ整列したまま。
+/// It does not use an `unsafe` allocation (`std::alloc`); it picks an aligned position inside a
+/// `Vec` allocated with `ALIGN` extra bytes. The `Vec` is never moved (its length does not
+/// change), so the chosen position stays aligned for its whole lifetime.
 struct AlignedBuf {
     storage: Vec<u8>,
     offset: usize,
@@ -50,7 +53,10 @@ impl AlignedBuf {
     fn new() -> Self {
         let storage = vec![0u8; CHUNK + ALIGN];
         let offset = storage.as_ptr().align_offset(ALIGN);
-        assert!(offset < ALIGN, "u8 の整列オフセットは常に求まる");
+        assert!(
+            offset < ALIGN,
+            "the alignment offset of a u8 is always found"
+        );
         Self { storage, offset }
     }
 
@@ -63,7 +69,8 @@ impl AlignedBuf {
     }
 }
 
-/// キャッシュを迂回して読む読み手。整列バッファへ [`CHUNK`] ずつ読み、呼び出し側へ写す。
+/// A reader that bypasses the cache. It reads [`CHUNK`] bytes at a time into the aligned buffer
+/// and copies them to the caller.
 struct UnbufferedReader {
     file: std::fs::File,
     buf: AlignedBuf,
@@ -96,9 +103,11 @@ impl Read for UnbufferedReader {
     }
 }
 
-/// `path` をキャッシュを迂回して開く。迂回できなければ通常の読みで開く（モジュール文書）。
+/// Opens `path` bypassing the cache. If the bypass is not possible, it opens with a normal read
+/// (see the module documentation).
 ///
-/// `path` は呼び出し側で解決済み（`crud::resolved_item_path` を通したもの）を渡す。
+/// The caller passes a `path` that is already resolved (one that went through
+/// `crud::resolved_item_path`).
 pub(super) fn open(path: &Path) -> std::io::Result<Box<dyn Read + Send>> {
     match open_unbuffered(path) {
         Ok(reader) => Ok(Box::new(reader)),
@@ -112,8 +121,9 @@ pub(super) fn open(path: &Path) -> std::io::Result<Box<dyn Read + Send>> {
     }
 }
 
-/// キャッシュを迂回して開く（落とし先なし）。テストはこちらを直接呼ぶ——[`open`] 越しだと、
-/// 迂回の読みが整列違反で失敗しても通常の読みへ落ちて緑になる。
+/// Opens bypassing the cache (no fallback). Tests call this one directly — through [`open`], a
+/// bypass read that fails on an alignment violation would fall back to a normal read and the test
+/// would stay green.
 fn open_unbuffered(path: &Path) -> std::io::Result<UnbufferedReader> {
     let file = std::fs::OpenOptions::new()
         .read(true)
@@ -136,8 +146,9 @@ mod tests {
         (0..len).map(|i| (i * 31 % 251) as u8).collect()
     }
 
-    /// 端数・チャンク境界・空を含む大きさで、書いたバイト列がそのまま読めること。
-    /// 整列を外した読みは `ERROR_INVALID_PARAMETER` で落ち、端数を捨てる実装は長さで落ちる。
+    /// The bytes that were written read back unchanged, for sizes that include remainders, chunk
+    /// boundaries and empty. A read that breaks alignment fails with `ERROR_INVALID_PARAMETER`,
+    /// and an implementation that drops the remainder fails on the length.
     #[test]
     fn reads_back_exact_bytes_for_unaligned_sizes() {
         let dir = tempfile::tempdir().unwrap();
@@ -146,9 +157,9 @@ mod tests {
             let data = pattern(len);
             std::fs::write(&path, &data).unwrap();
 
-            // 呼び出し側の読みの単位は整列していない（7 バイト・64 KiB 超の端数）。
+            // The caller's read unit is not aligned (7 bytes, and a remainder over 64 KiB).
             for caller_buf in [7usize, 65_536 + 13] {
-                // 迂回の読み手そのものを測る（`open` は失敗を通常の読みで覆い隠す）。
+                // Measure the bypass reader itself (`open` hides a failure behind a normal read).
                 let mut reader = open_unbuffered(&path).unwrap();
                 let mut got = Vec::with_capacity(len);
                 let mut chunk = vec![0u8; caller_buf];
@@ -168,7 +179,7 @@ mod tests {
         }
     }
 
-    /// 読み取り先は本当に整列している（`FILE_FLAG_NO_BUFFERING` の前提）。
+    /// The read target really is aligned (the premise of `FILE_FLAG_NO_BUFFERING`).
     #[test]
     fn buffer_is_aligned() {
         let mut buf = AlignedBuf::new();
@@ -176,7 +187,8 @@ mod tests {
         assert_eq!(buf.as_slice().len(), CHUNK);
     }
 
-    /// 無いファイルは通常の open へ落ちた上でエラーになる（黙って空を返さない）。
+    /// A missing file falls back to a normal open and then becomes an error (it does not silently
+    /// return empty).
     #[test]
     fn missing_file_is_an_error() {
         let dir = tempfile::tempdir().unwrap();

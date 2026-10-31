@@ -1,18 +1,20 @@
-//! NTFS 固有の属性（圧縮 `C` / 暗号化 `E`）の変更（#1464）。
+//! Changing the NTFS-specific attributes (compression `C` / encryption `E`) (#1464).
 //!
-//! `SetFileAttributesW` に `FILE_ATTRIBUTE_COMPRESSED` / `FILE_ATTRIBUTE_ENCRYPTED` を渡しても
-//! **成功を返して何も変わらない**（実機で測った挙動で、文書化された契約ではない）。実際に
-//! 変えるには圧縮は `FSCTL_SET_COMPRESSION`、暗号化は `EncryptFileW` / `DecryptFileW` を
-//! 呼ぶ必要がある。そのため「何をどの順で行うか」を純粋関数 [`plan_steps`] に切り出し、
-//! [`apply`] がそれを順に実行する。
+//! Passing `FILE_ATTRIBUTE_COMPRESSED` / `FILE_ATTRIBUTE_ENCRYPTED` to `SetFileAttributesW`
+//! **returns success and changes nothing** (behavior measured on a real machine, not a documented
+//! contract). To actually change them, compression needs `FSCTL_SET_COMPRESSION` and encryption
+//! needs `EncryptFileW` / `DecryptFileW`. So "what to do in which order" is split out into the
+//! pure function [`plan_steps`], and [`apply`] executes it step by step.
 //!
-//! - 圧縮と暗号化は同時に付けられない（`C` と `E` の両方を含む指定は拒否する）。
-//! - 読み取り専用ファイルは書き込みアクセスで開けないことがあるため、`C` / `E` を変えるときは
-//!   先頭で `R` を外し、最後の `SetAttrs(new)` で戻す。
-//! - `EncryptFileW` は圧縮済みファイルを自分で解凍してから暗号化するので、圧縮解除は挟まない。
-//! - 圧縮に対応しないボリューム（FAT / exFAT / ReFS、圧縮を報告しない共有先など）や
-//!   Windows Home の暗号化は
-//!   `ERROR_INVALID_FUNCTION`(1) / `ERROR_NOT_SUPPORTED`(50) で失敗する → [`AppError::Unsupported`]。
+//! - Compression and encryption cannot be set at the same time (a specification that includes
+//!   both `C` and `E` is rejected).
+//! - A read-only file may not be openable with write access, so when `C` / `E` is changed, `R` is
+//!   removed at the start and restored by the final `SetAttrs(new)`.
+//! - `EncryptFileW` decompresses a compressed file by itself before encrypting, so no
+//!   decompression step is inserted.
+//! - A volume that does not support compression (FAT / exFAT / ReFS, a share that does not report
+//!   compression, and so on) and encryption on Windows Home fail with
+//!   `ERROR_INVALID_FUNCTION`(1) / `ERROR_NOT_SUPPORTED`(50) → [`AppError::Unsupported`].
 
 use crate::domain::error::AppError;
 use std::io;
@@ -33,27 +35,28 @@ const ENCRYPTED: u32 = FILE_ATTRIBUTE_ENCRYPTED.0;
 const READONLY: u32 = FILE_ATTRIBUTE_READONLY.0;
 const REPARSE_POINT: u32 = FILE_ATTRIBUTE_REPARSE_POINT.0;
 
-/// `ERROR_INVALID_FUNCTION`。圧縮に対応しないボリュームの FSCTL が返す。
+/// `ERROR_INVALID_FUNCTION`. Returned by the FSCTL of a volume that does not support compression.
 const ERROR_INVALID_FUNCTION: u32 = 1;
-/// `ERROR_NOT_SUPPORTED`。暗号化に対応しない SKU / ボリュームが返す。
+/// `ERROR_NOT_SUPPORTED`. Returned by a SKU / volume that does not support encryption.
 const ERROR_NOT_SUPPORTED: u32 = 50;
-/// `ERROR_ACCESS_DENIED`。`DecryptFileW` が鍵の無い項目・書き込み拒否で返す（#2668）。
+/// `ERROR_ACCESS_DENIED`. Returned by `DecryptFileW` for an item without a key or on a write
+/// denial (#2668).
 const ERROR_ACCESS_DENIED: u32 = 5;
 
-/// [`plan_steps`] が返す 1 手。
+/// One step returned by [`plan_steps`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Step {
-    /// `SetFileAttributesW` で属性を書く（`C` / `E` ビットは OS が無視する）。
+    /// Writes the attributes with `SetFileAttributesW` (the OS ignores the `C` / `E` bits).
     SetAttrs(u32),
-    /// `DecryptFileW`。
+    /// `DecryptFileW`.
     Decrypt,
-    /// `EncryptFileW`。
+    /// `EncryptFileW`.
     Encrypt,
-    /// `FSCTL_SET_COMPRESSION`（`true` で圧縮、`false` で解除）。
+    /// `FSCTL_SET_COMPRESSION` (`true` to compress, `false` to remove compression).
     Compress(bool),
 }
 
-/// 現在の属性 `cur` から `new` へ変えるための手順を組む（純粋関数）。
+/// Builds the steps to change from the current attributes `cur` to `new` (a pure function).
 pub(super) fn plan_steps(cur: u32, new: u32) -> Result<Vec<Step>, AppError> {
     if new & COMPRESSED != 0 && new & ENCRYPTED != 0 {
         return Err(AppError::Io(io::Error::new(
@@ -64,9 +67,10 @@ pub(super) fn plan_steps(cur: u32, new: u32) -> Result<Vec<Step>, AppError> {
     if (cur ^ new) & (COMPRESSED | ENCRYPTED) == 0 {
         return Ok(vec![Step::SetAttrs(new)]);
     }
-    // リンク（シンボリックリンク / ジャンクション）は拒否する。`CreateFileW` も `EncryptFileW` も
-    // リンク先の実体を開くので、リンク自体を対象にする属性・日時変更の方針（#1402）と食い違い、
-    // 一覧に出ているのとは別の項目を圧縮・暗号化してしまう。
+    // Links (symbolic links / junctions) are rejected. Both `CreateFileW` and `EncryptFileW` open
+    // the entity behind the link, which conflicts with the policy of targeting the link itself for
+    // attribute and timestamp changes (#1402), and would compress or encrypt an item different
+    // from the one shown in the list.
     if cur & REPARSE_POINT != 0 {
         return Err(AppError::Unsupported);
     }
@@ -90,8 +94,8 @@ pub(super) fn plan_steps(cur: u32, new: u32) -> Result<Vec<Step>, AppError> {
     Ok(steps)
 }
 
-/// Win32 エラーコードが「この環境では非対応」を意味するなら [`AppError::Unsupported`] に写し、
-/// それ以外は `err` をそのまま包む。
+/// If the Win32 error code means "not supported in this environment", maps it to
+/// [`AppError::Unsupported`]; otherwise it wraps `err` as is.
 fn map_win32_error(code: u32, err: io::Error) -> AppError {
     match code {
         ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED => AppError::Unsupported,
@@ -99,13 +103,14 @@ fn map_win32_error(code: u32, err: io::Error) -> AppError {
     }
 }
 
-/// `windows::core::Error` から Win32 エラーコードを取り出す。FACILITY_WIN32 の HRESULT
-/// （`0x8007xxxx`）のときだけ `Some`。
+/// Extracts the Win32 error code from a `windows::core::Error`. `Some` only for a FACILITY_WIN32
+/// HRESULT (`0x8007xxxx`).
 ///
-/// `io::Error::from(e).raw_os_error()` は使えない——Win32 コードではなく **HRESULT そのもの**
-/// （例: `ERROR_NOT_SUPPORTED` は `-2147024846` = `0x80070032`）を返すので、1 / 50 と一致せず
-/// 非対応が汎用の入出力エラーとして出ていた（#1464 の実機検証で実測）。下位 16 bit を無条件に
-/// 読むと、今度は別 facility の HRESULT を Win32 コードと取り違える。
+/// `io::Error::from(e).raw_os_error()` cannot be used — it returns **the HRESULT itself**, not
+/// the Win32 code (for example `ERROR_NOT_SUPPORTED` is `-2147024846` = `0x80070032`), so it does
+/// not match 1 / 50 and "not supported" surfaced as a generic I/O error (measured in the in-app
+/// verification of #1464). Reading the lower 16 bits unconditionally would in turn mistake an
+/// HRESULT of another facility for a Win32 code.
 fn win32_code_of(e: &windows::core::Error) -> Option<u32> {
     const FACILITY_WIN32: u32 = 7;
     let hr = e.code().0 as u32;
@@ -120,8 +125,9 @@ fn map_windows_error(e: windows::core::Error) -> AppError {
     }
 }
 
-/// `DecryptFileW` の失敗の写像（#2668）。アクセス拒否は他ユーザーの EFS 鍵が無い場合に
-/// 届くので、`WriteAccessDenied`（管理者権限の案内）へ変わる `Io(5)` ではなく専用の型にする。
+/// The mapping of a `DecryptFileW` failure (#2668). An access denial arrives when another user's
+/// EFS key is missing, so it becomes a dedicated type rather than the `Io(5)` that would turn into
+/// `WriteAccessDenied` (the administrator-rights hint).
 fn map_decrypt_error(e: windows::core::Error) -> AppError {
     if win32_code_of(&e) == Some(ERROR_ACCESS_DENIED) {
         AppError::DecryptKeyUnavailable
@@ -131,10 +137,12 @@ fn map_decrypt_error(e: windows::core::Error) -> AppError {
 }
 
 fn set_compression(path_wide: &[u16], compress: bool) -> Result<(), AppError> {
-    // FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES 相当。
+    // Equivalent to FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES |
+    // FILE_WRITE_ATTRIBUTES.
     let access = GENERIC_READ.0 | GENERIC_WRITE.0;
-    // SAFETY: `path_wide` は NUL 終端済みで、呼び出し中は生存する。返ったハンドルは所有権ごと
-    // `Owned` へ預け、どの経路でも一度だけ閉じさせる（guide 1.10）。
+    // SAFETY: `path_wide` is already NUL-terminated and stays alive during the call. The returned
+    // handle is handed over with its ownership to `Owned`, so that it is closed exactly once on
+    // every route (guide 1.10).
     let handle = unsafe {
         CreateFileW(
             PCWSTR(path_wide.as_ptr()),
@@ -181,8 +189,8 @@ fn run_step(path_wide: &[u16], step: Step) -> Result<(), AppError> {
     }
 }
 
-/// `cur` から `new` へ属性を変える。途中で失敗したら best-effort で `cur` へ戻し
-/// （[`rollback`]）、元のエラーを返す。
+/// Changes the attributes from `cur` to `new`. If it fails midway, it restores `cur` on a
+/// best-effort basis ([`rollback`]) and returns the original error.
 pub(super) fn apply(path_wide: &[u16], cur: u32, new: u32) -> Result<(), AppError> {
     let steps = plan_steps(cur, new)?;
     let multi_step = steps.len() > 1;
@@ -194,9 +202,11 @@ pub(super) fn apply(path_wide: &[u16], cur: u32, new: u32) -> Result<(), AppErro
             return Err(e);
         }
     }
-    // API の成功だけでは C / E が変わったと言えない。`EncryptFileW` は読み取り専用の子を含む
-    // フォルダーに対して**成功を返して暗号化しない**（公式仕様）し、`DecryptFileW` にも同じ形の
-    // 条件がある。成功扱いにするとジョブが適用済みとして履歴へ載せ、利用者は暗号化できたと思う。
+    // The success of the API alone does not mean C / E changed. For a folder that contains
+    // read-only children, `EncryptFileW` **returns success and does not encrypt** (official
+    // specification), and `DecryptFileW` has a condition of the same shape. Treating it as success
+    // would make the job record it in the history as applied, and the user would think it was
+    // encrypted.
     if (cur ^ new) & (COMPRESSED | ENCRYPTED) != 0 {
         let now = unsafe { GetFileAttributesW(PCWSTR(path_wide.as_ptr())) };
         if now == INVALID_FILE_ATTRIBUTES || !ntfs_bits_took_effect(now, new) {
@@ -207,20 +217,23 @@ pub(super) fn apply(path_wide: &[u16], cur: u32, new: u32) -> Result<(), AppErro
     Ok(())
 }
 
-/// 適用後の実属性 `now` の C / E が、要求した `new` と一致しているか。
+/// Whether C / E of the real attributes `now` after applying match the requested `new`.
 fn ntfs_bits_took_effect(now: u32, new: u32) -> bool {
     (now ^ new) & (COMPRESSED | ENCRYPTED) == 0
 }
 
-/// 途中で止まった項目を `cur` へ戻す（best-effort）。
+/// Restores an item that stopped midway to `cur` (best-effort).
 ///
-/// 外した `R` だけでなく、**済ませた C / E の変換も戻す**。暗号化済みの項目へ圧縮を付ける手順は
-/// `Decrypt → Compress` で、圧縮できないボリューム（クラスタ 4KB 超の NTFS 等）では復号だけが
-/// 済んで止まる。ジョブはこの項目を「適用できた分」に数えないので Undo にも載らず、戻さなければ
-/// 利用者が「非対応」の通知しか見ないまま**平文で残る**。
+/// It restores not only the removed `R` but also **the C / E conversions already done**. The
+/// procedure for adding compression to an encrypted item is `Decrypt → Compress`, and on a volume
+/// that cannot compress (NTFS with clusters over 4KB, and so on) only the decryption is done
+/// before it stops. The job does not count this item among "the ones that could be applied", so it
+/// does not go into Undo either, and unless it is restored it **stays in plaintext** while the
+/// user sees only a "not supported" notification.
 ///
-/// 戻す手順は済んだ手順を裏返して組むのではなく、**実際の属性を読み直して [`plan_steps`] に
-/// 組ませる**——`EncryptFileW` が黙って圧縮を解くような副作用まで裏返しの表に持たずに済む。
+/// The restoring steps are not built by inverting the steps already done; instead **the real
+/// attributes are read again and [`plan_steps`] builds them** — so even side effects such as
+/// `EncryptFileW` silently removing compression need not be held in an inverse table.
 fn rollback(path_wide: &[u16], cur: u32) {
     let now = unsafe { GetFileAttributesW(PCWSTR(path_wide.as_ptr())) };
     if now == INVALID_FILE_ATTRIBUTES {
@@ -278,12 +291,13 @@ mod tests {
         );
     }
 
-    /// 戻しは [`plan_steps`] に「止まった時点の実属性 → 元の属性」を組ませる。復号だけ済んで
-    /// 圧縮で止まった項目（R 付き）は、R を外したまま再暗号化して最後に R を戻す。
+    /// The restoration has [`plan_steps`] build "the real attributes at the point it stopped → the
+    /// original attributes". An item (with R) where only the decryption was done and compression
+    /// stopped it is re-encrypted with R still removed, and R is restored at the end.
     #[test]
     fn rollback_plan_after_decrypt_reencrypts() {
         let cur = R | A | ENCRYPTED;
-        // 先頭で R を外し、復号まで済んだ状態。
+        // The state where R was removed at the start and the decryption is done.
         let now = A;
         assert_eq!(
             plan_steps(now, cur).unwrap(),
@@ -291,18 +305,19 @@ mod tests {
         );
     }
 
-    /// `EncryptFileW` が成功を返しても E が立っていなければ未反映（読み取り専用の子を含む
-    /// フォルダー）。C / E 以外のビットの差（OS が付ける A 等）は判定に入れない。
+    /// Even if `EncryptFileW` returns success, it is not reflected unless E is set (a folder that
+    /// contains read-only children). Differences in bits other than C / E (such as the A that the
+    /// OS adds) are not part of the decision.
     #[test]
     fn ntfs_bits_took_effect_checks_only_c_and_e() {
         let dir = 0x10;
         assert!(
             !ntfs_bits_took_effect(dir, dir | ENCRYPTED),
-            "成功扱いの未暗号化"
+            "not encrypted, though treated as success"
         );
         assert!(
             !ntfs_bits_took_effect(dir | ENCRYPTED, dir),
-            "成功扱いの未復号"
+            "not decrypted, though treated as success"
         );
         assert!(!ntfs_bits_took_effect(A, A | COMPRESSED));
         assert!(ntfs_bits_took_effect(dir | ENCRYPTED | A, dir | ENCRYPTED));
@@ -318,13 +333,13 @@ mod tests {
     fn plan_rhsa_only_has_no_ntfs_step() {
         let new = R | H | A | N;
         assert_eq!(plan_steps(0, new).unwrap(), vec![Step::SetAttrs(new)]);
-        // cur に C があり、new にも C が残る場合。
+        // The case where cur has C and new keeps C as well.
         let new = COMPRESSED | H | N;
         assert_eq!(
             plan_steps(COMPRESSED | A, new).unwrap(),
             vec![Step::SetAttrs(new)]
         );
-        // 0 は NORMAL 扱いの全クリアとしてそのまま渡る。
+        // 0 is passed through as is, as a full clear treated as NORMAL.
         assert_eq!(plan_steps(A, 0).unwrap(), vec![Step::SetAttrs(0)]);
     }
 
@@ -339,7 +354,7 @@ mod tests {
             plan_steps(link, link | ENCRYPTED),
             Err(AppError::Unsupported)
         ));
-        // C / E に触れない変更はリンクでも通常どおり。
+        // A change that does not touch C / E goes through as usual even for a link.
         assert_eq!(
             plan_steps(link, link | H).unwrap(),
             vec![Step::SetAttrs(link | H)]
@@ -356,33 +371,35 @@ mod tests {
         assert!(matches!(e, AppError::Io(ref io) if io.raw_os_error() == Some(5)));
     }
 
-    /// API が実際に返す形（`windows::core::Error` の HRESULT）から写す。`map_win32_error` だけを
-    /// 測っていたため、HRESULT を Win32 コードとして渡す退行（実機で「入出力エラー」表示）を
-    /// 見逃した。
+    /// Maps from the form the API actually returns (the HRESULT of `windows::core::Error`). Only
+    /// `map_win32_error` had been measured, so a regression that passes an HRESULT as a Win32 code
+    /// (shown as "I/O error" on a real machine) was missed.
     #[test]
     fn map_windows_error_from_hresult() {
         use windows::core::{Error, HRESULT};
         let err = |hr: u32| Error::from(HRESULT(hr as i32));
-        // HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED / ERROR_INVALID_FUNCTION)。
+        // HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED / ERROR_INVALID_FUNCTION).
         for hr in [0x8007_0032u32, 0x8007_0001] {
             assert!(
                 matches!(map_windows_error(err(hr)), AppError::Unsupported),
                 "{hr:#x}"
             );
         }
-        // HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED) は Io のまま。
+        // HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED) stays Io.
         assert!(matches!(
             map_windows_error(err(0x8007_0005)),
             AppError::Io(_)
         ));
-        // 別 facility で下位 16 bit が 50 のもの（FACILITY_ITF）は Win32 コードとみなさない。
+        // One of another facility whose lower 16 bits are 50 (FACILITY_ITF) is not regarded as a
+        // Win32 code.
         assert!(matches!(
             map_windows_error(err(0x8004_0032)),
             AppError::Io(_)
         ));
     }
 
-    /// 復号のアクセス拒否だけが専用の型になる（#2668）。それ以外は通常の写像のまま。
+    /// Only an access denial in decryption becomes the dedicated type (#2668). Everything else
+    /// keeps the ordinary mapping.
     #[test]
     fn map_decrypt_error_separates_access_denied() {
         use windows::core::{Error, HRESULT};

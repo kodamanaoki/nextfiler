@@ -1,27 +1,30 @@
-//! ローカル実体 FS の並列実行キー解決（#1475）。
+//! Resolution of the parallel-execution key of the local file system (#1475).
 //!
-//! 設計と根拠は `docs/dev/architecture/job_queue_visibility.md`「#1475 の結論」節を参照。
-//! ここでは実装として要点だけ繰り返す。
+//! For the design and its grounds, see the section "Conclusion of #1475" in
+//! `docs/dev/architecture/job_queue_visibility.md`. Here only the main points are repeated, as
+//! the implementation.
 //!
-//! - **ネットワークかどうかを先に見る**（[`is_network_path`]）。
-//! - ネットワークなら UNC へ正規化してから `\\server\share` を取る
-//!   （[`ResourceKey::Share`]）。
-//! - ネットワークでなければローカルボリュームとして解く（[`ResourceKey::Volume`]。
-//!   ドライブレターでは代用しない——`subst` やマウントポイントで同じ実体が別のレターに
-//!   見えるため）。
-//! - どちらも引けなければ [`ResourceKey::All`]（他のあらゆるキーと競合する既定値）へ倒す。
-//!   空のキーやパス文字列の代用で埋めると、同じ実体を別キーと誤認して同一デバイスへの
-//!   同時書き込みが起きる側へ倒れるため、必ず「もっとも安全（＝直列化される）」側へ倒す。
+//! - **Check whether it is a network path first** ([`is_network_path`]).
+//! - For a network path, normalize it to UNC and then take `\\server\share`
+//!   ([`ResourceKey::Share`]).
+//! - If it is not a network path, resolve it as a local volume ([`ResourceKey::Volume`]; a drive
+//!   letter is not used as a substitute — with `subst` or a mount point, the same entity can
+//!   appear under a different letter).
+//! - If neither can be resolved, fall to [`ResourceKey::All`] (the default that conflicts with
+//!   every other key). Filling in with an empty key or a path string would lean toward mistaking
+//!   the same entity for a different key and writing to the same device concurrently, so it
+//!   always falls to the "safest (= serialized)" side.
 //!
-//! # なぜネットワーク判定が先か
+//! # Why the network check comes first
 //!
-//! [`acl::volume_guid_of`] が使う `GetVolumeNameForVolumeMountPointW` は SMB のボリューム
-//! 管理に対応しない。割り当て済みネットワークドライブ（`L:\dir`）に対してローカルの手順を
-//! 先に試すと、ボリューム GUID が取れないまま [`ResourceKey::All`] へ落ちる。そうなると
-//! `L:\dir` への操作と `\\server\share\dir` への操作は**同じ共有を指しているのに別キー**
-//! になり、同時に走ってしまう（キーを設ける目的そのものが失われる）。ネットワーク判定を
-//! 先に行い、マップ済みドライブは [`WNetGetUniversalNameW`] / [`WNetGetConnectionW`] で
-//! UNC へ正規化してから解くことで、同じ共有への操作が同じキーへ収束する。
+//! `GetVolumeNameForVolumeMountPointW`, which [`acl::volume_guid_of`] uses, does not support the
+//! volume management of SMB. If the local procedure is tried first on an assigned network drive
+//! (`L:\dir`), the volume GUID cannot be obtained and the key falls to [`ResourceKey::All`]. Then
+//! an operation on `L:\dir` and an operation on `\\server\share\dir` get **different keys although
+//! they point at the same share**, and run concurrently (the very purpose of having keys is
+//! lost). By doing the network check first and resolving a network drive after normalizing it to
+//! UNC with [`WNetGetUniversalNameW`] / [`WNetGetConnectionW`], operations on the same share
+//! converge on the same key.
 
 use crate::domain::file_system::ResourceKey;
 use crate::infrastructure::dos_device;
@@ -35,18 +38,19 @@ use windows::Win32::NetworkManagement::WNet::{
 };
 use windows::core::PCWSTR;
 
-/// `path` から並列実行キーを解く。解決に失敗したら [`ResourceKey::All`]。
+/// Resolves the parallel-execution key from `path`. If resolution fails, [`ResourceKey::All`].
 ///
-/// **相対パスは解決しない。** `GetVolumePathNameW` は相対パスをプロセスのカレントディレクトリ
-/// 越しに解決してしまい、呼び出し元がどこを指したつもりかとは無関係に「今 CWD があるボリューム」
-/// を返す——実際に触るボリュームとは限らないキーを作ってしまうので、ネットワーク判定より前に
-/// 弾く。
+/// **A relative path is not resolved.** `GetVolumePathNameW` resolves a relative path through the
+/// process's current directory and returns "the volume the CWD is on now", regardless of where
+/// the caller meant to point — that would build a key that is not necessarily the volume actually
+/// touched, so such a path is rejected before the network check.
 pub(crate) fn local_resource_key(path: &Path) -> ResourceKey {
     resolve(path, 0)
 }
 
-/// `subst` の連鎖を辿る上限。`X:` → `Y:` → `Z:` のように張れるが、この深さを超えるものは
-/// 解決を諦めて `All`（循環を追いかけない）。
+/// The upper limit for following a chain of `subst`. A chain like `X:` → `Y:` → `Z:` can be set
+/// up, but anything deeper than this gives up on resolution and becomes `All` (cycles are not
+/// chased).
 const MAX_SUBST_HOPS: usize = 4;
 
 fn resolve(path: &Path, hops: usize) -> ResourceKey {
@@ -58,10 +62,11 @@ fn resolve(path: &Path, hops: usize) -> ResourceKey {
     } else if path.is_absolute() {
         match acl::volume_guid_of(path) {
             Some(guid) => ResourceKey::Volume(guid),
-            // `subst` ドライブはボリュームのマウントポイントではないので `GetVolumePathNameW`
-            // が失敗する。実体のパスへ読み替えてもう一度解く（実機で `X:`＝`subst X: C:\tmp`
-            // が `All` へ落ちて並列化から外れた。安全側ではあるが、同じ実体が別レターに
-            // 見える例として設計文書が真っ先に挙げた形なので、解ける分は解く）。
+            // A `subst` drive is not a mount point of a volume, so `GetVolumePathNameW` fails.
+            // Rewrite it to the path of the real entity and resolve again (on a real machine,
+            // `X:` = `subst X: C:\tmp` fell to `All` and dropped out of parallelization. That is
+            // the safe side, but it is the very first example the design document gives of the
+            // same entity appearing under a different letter, so resolve whatever can be resolved).
             None if hops < MAX_SUBST_HOPS => match subst_target(path) {
                 Some(real) => resolve(&real, hops + 1),
                 None => ResourceKey::All,
@@ -73,25 +78,26 @@ fn resolve(path: &Path, hops: usize) -> ResourceKey {
     }
 }
 
-/// `path` のドライブレターが `subst` なら、実体のパスへ読み替えたものを返す。
+/// If the drive letter of `path` is a `subst`, returns the path rewritten to the real entity.
 ///
-/// `QueryDosDeviceW("X:")` は `subst` なら `\??\C:\tmp\dir` の形を返す（解釈は
-/// [`dos_device::subst_target`] に集約）。実ボリューム
-/// （`\Device\HarddiskVolumeN`）や割り当て済みネットワークドライブ（`\Device\LanmanRedirector\…`）
-/// の形はここでは扱わない——前者は `GetVolumePathNameW` が成功するのでここへ来ず、後者は
-/// ネットワーク判定が先に拾う。
+/// `QueryDosDeviceW("X:")` returns the form `\??\C:\tmp\dir` for a `subst` (the interpretation is
+/// consolidated in [`dos_device::subst_target`]). The forms of a real volume
+/// (`\Device\HarddiskVolumeN`) and of an assigned network drive (`\Device\LanmanRedirector\…`)
+/// are not handled here — the former never gets here because `GetVolumePathNameW` succeeds, and
+/// the latter is caught first by the network check.
 fn subst_target(path: &Path) -> Option<PathBuf> {
     let text = path.to_string_lossy();
     if !is_drive_letter(&text) {
         return None;
     }
     let real = dos_device::subst_target(text.chars().next()?)?;
-    // 実体がドライブ文字のものだけ扱う（従来どおり。UNC 実体は返さない）。
+    // Handle only a real entity that is a drive letter (as before; a UNC entity is not returned).
     let real = real.to_str()?;
     if !is_drive_letter(real) {
         return None;
     }
-    // `X:\a\b` の `\a\b` を実体の後ろへ繋ぐ。`X:` 直下（`X:\`）なら実体そのもの。
+    // Append the `\a\b` of `X:\a\b` after the real entity. Directly under `X:` (`X:\`), it is the
+    // real entity itself.
     let rest = text[2..].trim_start_matches(['\\', '/']);
     let mut joined = PathBuf::from(real);
     if !rest.is_empty() {
@@ -100,33 +106,37 @@ fn subst_target(path: &Path) -> Option<PathBuf> {
     Some(joined)
 }
 
-/// `path` を UNC 文字列（`\\server\share\...`）へ正規化する。UNC に正規化できなければ `None`。
+/// Normalizes `path` to a UNC string (`\\server\share\...`). Returns `None` if it cannot be
+/// normalized to UNC.
 ///
-/// マップ済みネットワークドライブ（ドライブレター）の解決は**実 I/O を伴いうる**
-/// （[`WNetGetUniversalNameW`] / [`WNetGetConnectionW`]）。呼び出し側はディスパッチャ
-/// スレッドで呼ぶこと——UI スレッドを止めない。UNC を直接指した入力（`\\server\share\...`
-/// や拡張長パス接頭辞越し）は文字列操作だけで解決し、API は呼ばない。
+/// Resolving a mapped network drive (a drive letter) **can involve real I/O**
+/// ([`WNetGetUniversalNameW`] / [`WNetGetConnectionW`]). The caller must call it on the
+/// dispatcher thread — so the UI thread is not stalled. An input that points at UNC directly
+/// (`\\server\share\...` or through the extended-length path prefix) is resolved by string
+/// operations alone, and no API is called.
 pub(crate) fn unc_of(path: &Path) -> Option<String> {
     let raw = path.to_string_lossy();
     let text = raw.as_ref();
 
-    // 拡張長パス接頭辞越しの UNC（`\\?\UNC\server\share\...` / `\\.\UNC\server\share\...`）。
+    // UNC through the extended-length path prefix (`\\?\UNC\server\share\...` /
+    // `\\.\UNC\server\share\...`).
     for prefix in [r"\\?\UNC\", r"\\.\UNC\"] {
         if let Some(rest) = strip_prefix_ignore_case(text, prefix) {
             return Some(format!(r"\\{}", rest.replace('/', "\\")));
         }
     }
 
-    // 素の UNC（`\\server\share\...`）、またはスラッシュ区切り（`//server/share/...`）。
+    // Plain UNC (`\\server\share\...`), or slash-separated (`//server/share/...`).
     if text.starts_with(r"\\") || text.starts_with("//") {
         return Some(text.replace('/', "\\"));
     }
 
-    // ドライブレター。マップ済みネットワークドライブの可能性がある（ここまでの分岐は
-    // `is_network_path` が真の入力にしか呼ばれないので、ローカルドライブがここへ来ることは
-    // 通常無いが、念のため API 側の失敗は `None` として扱う）。
+    // A drive letter. It may be a mapped network drive (the branches up to here are called only
+    // for inputs where `is_network_path` is true, so a local drive normally does not get here, but
+    // to be safe a failure on the API side is treated as `None`).
     if is_drive_letter(text) {
-        // 未接続の永続割り当て（`Unavailable`）は従来どおり引けない扱い（挙動を変えない）。
+        // An unconnected persistent assignment (`Unavailable`) is treated as unresolvable, as
+        // before (the behavior is not changed).
         return universal_name_of(text).or_else(|| {
             match network_drive::drive_connection(text.chars().next()?) {
                 DriveConnection::Connected(name) => Some(name),
@@ -153,17 +163,17 @@ fn is_drive_letter(text: &str) -> bool {
     bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
 }
 
-/// `WNetGetUniversalNameW` で `path`（ドライブレター形式）を UNC 化する。
+/// Converts `path` (drive letter form) to UNC with `WNetGetUniversalNameW`.
 fn universal_name_of(path: &str) -> Option<String> {
     let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
 
     let mut size: u32 = 1024;
-    // `UNIVERSAL_NAME_INFOW` はポインタフィールドを持ち 8 バイト境界での配置を要る。
-    // `Vec<u8>` では整列が保証されないため、`u64` 単位で確保してポインタへキャストする
-    // （`acl::build_acl` が `Vec<u32>` で DWORD 境界を揃えているのと同じ考え方）。
+    // `UNIVERSAL_NAME_INFOW` has a pointer field and needs placement on an 8-byte boundary.
+    // Alignment is not guaranteed for a `Vec<u8>`, so allocate in units of `u64` and cast to the
+    // pointer (the same idea as `acl::build_acl` aligning to a DWORD boundary with a `Vec<u32>`).
     let mut buf: Vec<u64> = vec![0u64; size.div_ceil(8) as usize + 1];
-    // SAFETY: `wide` は NUL 終端。`buf` は書き込み先の可変バッファで、`size` にバイト数を
-    //         入れて渡す。
+    // SAFETY: `wide` is NUL-terminated. `buf` is the mutable buffer to write into, and the byte
+    //         count is passed in `size`.
     let mut result = unsafe {
         WNetGetUniversalNameW(
             PCWSTR(wide.as_ptr()),
@@ -174,7 +184,7 @@ fn universal_name_of(path: &str) -> Option<String> {
     };
     if result == ERROR_MORE_DATA {
         buf = vec![0u64; size.div_ceil(8) as usize + 1];
-        // SAFETY: 同上。`size` は直前の呼び出しが返した必要サイズ。
+        // SAFETY: Same as above. `size` is the required size returned by the previous call.
         result = unsafe {
             WNetGetUniversalNameW(
                 PCWSTR(wide.as_ptr()),
@@ -188,13 +198,15 @@ fn universal_name_of(path: &str) -> Option<String> {
         return None;
     }
 
-    // SAFETY: `buf` は上の呼び出しが `UNIVERSAL_NAME_INFOW` を先頭に書き込んだ領域で、
-    //         `u64` 単位の確保のためポインタフィールドの整列を満たす。
+    // SAFETY: `buf` is the region where the call above wrote a `UNIVERSAL_NAME_INFOW` at the
+    //         start, and because it is allocated in units of `u64` it satisfies the alignment of
+    //         the pointer field.
     let info = unsafe { &*(buf.as_ptr() as *const UNIVERSAL_NAME_INFOW) };
     if info.lpUniversalName.is_null() {
         return None;
     }
-    // SAFETY: `lpUniversalName` は `buf`（まだ生存中）の内部を指す NUL 終端のワイド文字列。
+    // SAFETY: `lpUniversalName` is a NUL-terminated wide string that points inside `buf` (still
+    //         alive).
     let wide_name = unsafe { info.lpUniversalName.as_wide() };
     Some(String::from_utf16_lossy(wide_name))
 }
@@ -233,7 +245,8 @@ mod tests {
         assert_eq!(unc_of(Path::new(r"\\.\UNC\s\t")).as_deref(), Some(r"\\s\t"));
     }
 
-    /// 大小だけが違う別名でも同じボリューム GUID になる（API が同じ綴りで返すため）。
+    /// Aliases that differ only in case also give the same volume GUID (because the API returns
+    /// the same spelling).
     #[test]
     fn case_only_aliases_produce_the_same_text() {
         let lower = local_resource_key(Path::new(r"c:\windows"));
@@ -241,13 +254,13 @@ mod tests {
         let extended = local_resource_key(Path::new(r"\\?\C:\Windows"));
 
         let ResourceKey::Volume(lower_guid) = lower else {
-            panic!("ローカルドライブは Volume のはず: {lower:?}");
+            panic!("a local drive should be a Volume: {lower:?}");
         };
         let ResourceKey::Volume(upper_guid) = upper else {
-            panic!("ローカルドライブは Volume のはず: {upper:?}");
+            panic!("a local drive should be a Volume: {upper:?}");
         };
         let ResourceKey::Volume(extended_guid) = extended else {
-            panic!("ローカルドライブは Volume のはず: {extended:?}");
+            panic!("a local drive should be a Volume: {extended:?}");
         };
 
         assert_eq!(lower_guid, upper_guid);
@@ -266,19 +279,20 @@ mod tests {
         ));
     }
 
-    /// UNC パスはサーバー名へ問い合わせず、綴りだけで共有をキーにする（#1475）。
-    /// `is_network_path` は綴りだけで UNC と判定し、`unc_of` は UNC 入力で API を呼ばないので
-    /// CI（マップ済みドライブの無い環境）でも通る。
+    /// A UNC path does not query the server name; the share is keyed by its spelling alone
+    /// (#1475). `is_network_path` decides UNC by spelling alone and `unc_of` calls no API on a UNC
+    /// input, so this passes in CI as well (an environment without network drives).
     #[test]
     fn an_unc_path_is_keyed_by_its_share() {
         let key = local_resource_key(Path::new(r"\\server\share\dir"));
         let ResourceKey::Share(share) = key else {
-            panic!("UNC パスは Share のはず: {key:?}");
+            panic!("a UNC path should be a Share: {key:?}");
         };
         assert_eq!(String::from_utf16_lossy(&share), r"\\server\share");
     }
 
-    /// テストの間だけ張る `subst`（`DefineDosDeviceW`。管理者権限は要らない）。Drop で外す。
+    /// A `subst` set up only for the duration of a test (`DefineDosDeviceW`; no administrator
+    /// rights needed). It is removed on Drop.
     struct TempSubst {
         letter: char,
     }
@@ -287,11 +301,11 @@ mod tests {
         fn new(target: &str) -> Option<Self> {
             use windows::Win32::Storage::FileSystem::{DefineDosDeviceW, GetLogicalDrives};
             use windows::core::HSTRING;
-            // SAFETY: 引数無し。
+            // SAFETY: No arguments.
             let used = unsafe { GetLogicalDrives() };
             let letter = ('Q'..='Z').find(|c| used & (1 << (*c as u8 - b'A')) == 0)?;
             let device = HSTRING::from(format!("{letter}:"));
-            // SAFETY: どちらも NUL 終端の HSTRING。
+            // SAFETY: Both are NUL-terminated HSTRINGs.
             unsafe {
                 DefineDosDeviceW(
                     windows::Win32::Storage::FileSystem::DEFINE_DOS_DEVICE_FLAGS(0),
@@ -309,25 +323,29 @@ mod tests {
             use windows::Win32::Storage::FileSystem::{DDD_REMOVE_DEFINITION, DefineDosDeviceW};
             use windows::core::{HSTRING, PCWSTR};
             let device = HSTRING::from(format!("{}:", self.letter));
-            // SAFETY: `device` は NUL 終端。対象を省略（null）すると現在の定義を外す。
+            // SAFETY: `device` is NUL-terminated. Omitting the target (null) removes the current
+            // definition.
             let _ = unsafe { DefineDosDeviceW(DDD_REMOVE_DEFINITION, &device, PCWSTR::null()) };
         }
     }
 
-    /// `subst` ドライブは実体のボリュームのキーになる（2026-09-13 の実機検証で `All` へ落ちて
-    /// いた）。`GetVolumePathNameW` は `subst` を解決しないので、`QueryDosDeviceW` で実体へ
-    /// 読み替えてから解く。
+    /// A `subst` drive becomes the key of the volume of the real entity (in the in-app
+    /// verification on 2026-09-13 it fell to `All`). `GetVolumePathNameW` does not resolve a
+    /// `subst`, so it is rewritten to the real entity with `QueryDosDeviceW` and then resolved.
     #[test]
     fn a_subst_drive_resolves_to_the_volume_of_its_target() {
         let Some(subst) = TempSubst::new(r"C:\Windows") else {
-            eprintln!("空きドライブレターが無いか subst を張れないため測れない");
+            eprintln!("cannot measure: no free drive letter, or subst could not be set up");
             return;
         };
         let via_subst = local_resource_key(Path::new(&format!(r"{}:\System32", subst.letter)));
         let direct = local_resource_key(Path::new(r"C:\Windows\System32"));
         let (ResourceKey::Volume(a), ResourceKey::Volume(b)) = (&via_subst, &direct) else {
-            panic!("どちらも Volume のはず: {via_subst:?} / {direct:?}");
+            panic!("both should be Volume: {via_subst:?} / {direct:?}");
         };
-        assert_eq!(a, b, "subst 越しでも実体と同じボリューム GUID になるはず");
+        assert_eq!(
+            a, b,
+            "through subst it should give the same volume GUID as the real entity"
+        );
     }
 }

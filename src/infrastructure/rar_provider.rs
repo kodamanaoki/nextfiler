@@ -1,8 +1,8 @@
 use crate::application::archive_password::ArchivePassword;
 use crate::domain::archive_provider::{ArchiveEntry, ArchiveProvider, fail_undelivered};
 use crate::domain::error::AppError;
-// `unrar` の `file_time` は MS-DOS の日付/時刻ビット列 (u32)。タイムゾーン情報を持たない
-// 現地時刻なので `dos_bits_to_system_time` が現地時刻として解釈する（#1154）。
+// `unrar`'s `file_time` is an MS-DOS date/time bit string (u32). It is a local time with no
+// time zone information, so `dos_bits_to_system_time` interprets it as a local time (#1154).
 use crate::infrastructure::dos_time::dos_bits_to_system_time;
 use crate::infrastructure::local_filesystem::archive_source::ArchiveSource;
 use std::collections::HashMap;
@@ -16,31 +16,32 @@ use unrar::{Archive, CursorBeforeFile, CursorBeforeHeader, List, OpenArchive, Pr
 
 #[derive(Default)]
 pub struct RarArchiveProvider {
-    /// 暗号化書庫の鍵の預かり所（#1397 / #2151）。zip / 7z の provider と**同じ `Arc`**
-    /// （`archive_wiring`）。
+    /// The key store for encrypted archives (#1397 / #2151). The **same `Arc`** as the zip / 7z
+    /// providers (`archive_wiring`).
     ///
-    /// **ここは尋ねない**（`SevenZArchiveProvider::password` と同じ分担）。rar は 7z と同じく
-    /// **ヘッダー自体を暗号化できる**（`rar a -hp`）ので、鍵が無いと一覧すら出せない書庫が
-    /// ある。その場合のプロンプトは、利用者が `archive://` を開こうとして失敗した合流点
-    /// （UI スレッド）が出す。ファイルだけを暗号化した書庫（`-p`）は一覧が通り、`read_entry`
-    /// で初めて鍵が要る——rar は展開対象外（閲覧のみの形式）なので、この形に鍵を入れる
-    /// 導線は今のところ無い。
+    /// **This does not ask** (the same division of labor as `SevenZArchiveProvider::password`).
+    /// Like 7z, rar can **encrypt the headers themselves** (`rar a -hp`), so some archives cannot
+    /// even be listed without the key. In that case the prompt is shown by the merge point (the UI
+    /// thread) where the user tried to open `archive://` and failed. An archive that encrypts only
+    /// its files (`-p`) can be listed, and the key is first needed at `read_entry` — rar is not
+    /// extracted (a view-only format), so for now there is no route to put a key into this shape.
     password: Arc<ArchivePassword>,
 }
 
 impl RarArchiveProvider {
-    /// アプリで唯一の [`ArchivePassword`] を配る（#2151）。
+    /// Hands out the app's single [`ArchivePassword`] (#2151).
     pub fn new(password: Arc<ArchivePassword>) -> Self {
         Self { password }
     }
 
-    /// `archive_path` を一覧モードで開く。預かっている鍵があれば `Archive::with_password`
-    /// （`RARSetPassword`）で渡す。この provider が書庫を開く入口はここと
-    /// [`Self::open_for_processing`] の 2 つだけ。
+    /// Opens `archive_path` in listing mode. If there is a stored key, it is passed with
+    /// `Archive::with_password` (`RARSetPassword`). This and [`Self::open_for_processing`] are
+    /// the only two entry points through which this provider opens an archive.
     ///
-    /// 返すガードは [`UNRAR`] のもの。**書庫を閉じ終えるまで持つ**——呼び出し側は
-    /// `let (unrar, archive) = …` の順で束縛し（逆順に落ちるので書庫が先に閉じる）、
-    /// libunrar を使わない後始末（`ensure_not_truncated`）の前に手放す。
+    /// The guard it returns is [`UNRAR`]'s. **Hold it until the archive is closed** — the caller
+    /// binds as `let (unrar, archive) = …` (they drop in reverse order, so the archive closes
+    /// first) and releases it before the cleanup that does not use libunrar
+    /// (`ensure_not_truncated`).
     fn open_for_listing(
         &self,
         archive_path: &Path,
@@ -54,8 +55,8 @@ impl RarArchiveProvider {
         Ok((guard, archive))
     }
 
-    /// `archive_path` を展開モードで開く（`read_entry` 用）。鍵の扱いは
-    /// [`Self::open_for_listing`] と同じ。
+    /// Opens `archive_path` in extraction mode (for `read_entry`). The key is handled the same as
+    /// in [`Self::open_for_listing`].
     fn open_for_processing(
         &self,
         archive_path: &Path,
@@ -71,28 +72,31 @@ impl RarArchiveProvider {
         Ok((guard, archive))
     }
 
-    /// `archive_path` に預かっている鍵を、libunrar へ渡せるバイト列にする。預かっていなければ
-    /// `Ok(None)`。
+    /// Turns the key stored for `archive_path` into bytes that can be passed to libunrar.
+    /// `Ok(None)` if none is stored.
     ///
-    /// **UTF-8 のまま渡してはいけない。** `unrar` クレートの `with_password` は `&[u8]` を
-    /// `CString` にして `RARSetPassword(char*)` へ渡し、libunrar はそれを `CharToWide`＝
-    /// `MultiByteToWideChar(CP_ACP, …)`（`unicode.cpp`）で読む。ワイド版の入口
-    /// （`UCM_NEEDPASSWORDW` コールバック）はクレートが公開していない。UTF-8 を渡すと ASCII
-    /// 以外の鍵が ACP で読み替えられて**別の鍵**になり、利用者は正しい鍵を入れているのに
-    /// 「パスワードが違います」を繰り返す（セルフレビュー high）。7z はクレートが仕様どおり
-    /// UTF-16LE にするので変換不要、zip は作成側ツール依存なので候補を順に試す
-    /// （`zip_utils::password_candidates`、#2178）。
+    /// **It must not be passed as UTF-8.** The `unrar` crate's `with_password` turns a `&[u8]`
+    /// into a `CString` and passes it to `RARSetPassword(char*)`, and libunrar reads it with
+    /// `CharToWide` = `MultiByteToWideChar(CP_ACP, …)` (`unicode.cpp`). The crate does not expose
+    /// the wide entry (the `UCM_NEEDPASSWORDW` callback). Passing UTF-8 makes a non-ASCII key be
+    /// reread through the ACP and become **a different key**, so the user keeps seeing "Incorrect
+    /// password" though they enter the correct key (self-review high). For 7z the crate converts to
+    /// UTF-16LE as the specification says, so no conversion is needed; for zip it depends on the
+    /// authoring tool, so candidates are tried in turn (`zip_utils::password_candidates`, #2178).
     ///
-    /// ACP に表せない文字（絵文字など）を含む鍵は、`char*` の入口では原理的に渡せない。
-    /// best-fit で似た文字に落とすと黙って別の鍵になるので変換せず、**`ArchivePasswordIncorrect`
-    /// として返す**（PR#2176 レビュー P2）。ナビゲーション側は入力値を検証前に預け、
-    /// `ArchivePasswordIncorrect` のときだけ尋ね直す直前に預かりを捨てる
-    /// （`open_archive_password`）——それ以外の失敗（`ArchiveError` 等）では捨てないので、
-    /// 正しい鍵が ASCII の書庫で 1 度 `pass🔑word` と打ち間違えると、渡せない値が同一セッション
-    /// 中その書庫に貼り付き、libunrar に届く前に毎回ここで失敗して正しい鍵を入れ直せなくなる。
-    /// 「違う」として返せば預かりが消えて次は入力し直せる。本当に ACP に無い文字を鍵に持つ
-    /// 書庫はこの入口からは開けない（文言は「パスワードが違います」で理由は出ない）ので、
-    /// 理由はログに残す。
+    /// A key containing characters the ACP cannot represent (such as emoji) cannot in principle
+    /// be passed through the `char*` entry. Falling to a similar character by best-fit would
+    /// silently become a different key, so it is not converted and is **returned as
+    /// `ArchivePasswordIncorrect`** (review P2 of PR#2176). The navigation side stores the input
+    /// value before verification, and discards the stored value just before asking again only on
+    /// `ArchivePasswordIncorrect` (`open_archive_password`) — it is not discarded on other
+    /// failures (`ArchiveError` and so on), so if for an archive whose correct key is ASCII one
+    /// mistypes `pass🔑word` once, the unpassable value sticks to that archive for the rest of the
+    /// session, fails here every time before reaching libunrar, and the correct key can no longer
+    /// be entered again. Returning it as "incorrect" clears the stored value so the next entry
+    /// can be retyped. An archive that truly has a character not in the ACP in its key cannot be
+    /// opened through this entry (the wording is "Incorrect password" and gives no reason), so
+    /// the reason is left in the log.
     fn key(&self, archive_path: &Path) -> Result<Option<Vec<u8>>, AppError> {
         let Some(password) = self.password.password_for(archive_path) else {
             return Ok(None);
@@ -112,9 +116,10 @@ impl RarArchiveProvider {
         }
     }
 
-    /// 鍵の有無で `Archive` の作り方を分ける。`with_password` は鍵を借用で持つので、
-    /// 呼び出し側がバイト列を生かしている間に開き切る（`OpenArchive` は借用を持たない——
-    /// `RARSetPassword` がワイド文字列へ写し終えている）。
+    /// Builds the `Archive` differently depending on whether there is a key. `with_password`
+    /// holds the key by borrow, so the open must finish while the caller keeps the bytes alive
+    /// (`OpenArchive` holds no borrow — `RARSetPassword` has finished copying it into a wide
+    /// string).
     fn archive<'a>(&self, archive_path: &'a Path, key: Option<&'a [u8]>) -> Archive<'a> {
         match key {
             Some(key) => Archive::with_password(archive_path, key),
@@ -123,8 +128,9 @@ impl RarArchiveProvider {
     }
 }
 
-/// 一括読み（#2640）で要らないエントリを飛ばす。ソリッドでは本文の展開になるので、テストでは
-/// 回数を数えて「要らない展開をしていない」ことを確かめる。
+/// Skips an entry that is not needed in a bulk read (#2640). In a solid archive this means
+/// extracting the body, so tests count the calls to confirm that "no unneeded extraction is
+/// done".
 fn skip_entry(
     header: OpenArchive<Process, CursorBeforeFile>,
 ) -> Result<OpenArchive<Process, CursorBeforeHeader>, UnrarError> {
@@ -133,30 +139,34 @@ fn skip_entry(
     header.skip()
 }
 
-/// libunrar の利用をプロセス内で 1 本に絞る錠（#2451）。
+/// A lock that narrows the use of libunrar to one at a time within the process (#2451).
 ///
-/// **libunrar のエラー状態はプロセスに 1 つしかない**（`global.hpp` の `ErrHandler`）。
-/// `RAROpenArchiveEx` は冒頭で `ErrHandler.Clean()` し、rar でないと分かったときは
-/// その時点の `ErrHandler.GetErrorCode()` から `OpenResult` を決める（`dll.cpp`）。一方、
-/// 書き込みは走査・展開の至るところにある（誤鍵の `RARReadHeaderEx` が `RARX_BADPWD` を
-/// 立てる `arcread.cpp` など）。並走すると他スレッドの失敗がこちらの「rar でない」を
-/// 上書きし、ただの `.rar` が「パスワードが違います」（`BadPassword`）や `Io`（`RARX_OPEN`）
-/// で返る——尋ね直しの経路に乗り、鍵では決して開かない。
+/// **libunrar's error state exists only once per process** (`ErrHandler` in `global.hpp`).
+/// `RAROpenArchiveEx` calls `ErrHandler.Clean()` at the start, and when it finds the file is not
+/// a rar it decides `OpenResult` from the `ErrHandler.GetErrorCode()` at that moment
+/// (`dll.cpp`). Meanwhile, writes are all over scanning and extraction (a wrong key's
+/// `RARReadHeaderEx` sets `RARX_BADPWD` in `arcread.cpp`, for example). When they run in
+/// parallel, another thread's failure overwrites this one's "not a rar", and a plain `.rar` is
+/// returned as "Incorrect password" (`BadPassword`) or `Io` (`RARX_OPEN`) — it lands on the
+/// ask-again route, and never opens with any key.
 ///
-/// 粒度は「開いてから閉じるまで」。FFI 呼び出しごとに取るほうが待ちは短いが、走査の `for` を
-/// 全部手書きの `next()` に崩すことになる（open だけに絞っても、open の最中に他スレッドが
-/// 書き込めば同じなので、書き込み側も止めることになり結局全呼び出しを囲む）。
+/// The granularity is "from open to close". Taking it per FFI call would shorten the waits, but
+/// it would break the scan's `for` into hand-written `next()` everywhere (even narrowing to open
+/// only is the same if another thread writes during open, so the writing side would have to be
+/// stopped too, and in the end it would surround every call).
 ///
-/// **代償: 別の書庫どうしでも rar の操作はすべて 1 本に並ぶ。** 一覧・プレビューだけでなく、
-/// 書庫からのコピー（`ArchiveFileSystem::open_read` はエントリごとに `read_entry`）・フォルダー
-/// サイズ・ネスト書庫の取り出しも通る。NAS 上の rar の読み取りが止まっている間は、無関係な
-/// ローカルの rar の一覧も待つ。**錠の待ちは `cancel` を見ない**（効くのは錠を得た後の
-/// `ensure_not_truncated` から）。
+/// **The cost: all rar operations are serialized, even across different archives.**
+/// Not only listing and preview but also copying from an archive (`ArchiveFileSystem::open_read`
+/// calls `read_entry` per entry), folder size, and taking out nested archives go through it.
+/// While reading a rar on a NAS is stalled, even the listing of an unrelated local rar waits.
+/// **The wait for the lock does not look at `cancel`** (it takes effect from
+/// `ensure_not_truncated` after the lock is obtained).
 static UNRAR: Mutex<()> = Mutex::new(());
 
 type UnrarGuard = MutexGuard<'static, ()>;
 
-/// [`UNRAR`] を取る。保持中のスレッドが panic しても `()` に壊れる状態は無いので続行する。
+/// Takes [`UNRAR`]. Even if the holding thread panicked there is no state in `()` that could be
+/// broken, so it continues.
 fn lock_unrar() -> UnrarGuard {
     UNRAR.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -165,44 +175,51 @@ fn normalize_path(name: &str) -> String {
     name.replace('\\', "/").trim_end_matches('/').to_string()
 }
 
-// この provider のエントリ走査（`Archive::new` / `with_password`、パスから直接開く）は
-// `ArchiveSource` を経由せず、そこでは `cancel` を使わない（#2090）。読み口の失敗の分類は
-// `classify` が `UnrarError::code` で行う（#2141）。一方、切断検出 `ensure_not_truncated`（#2150）
-// の読み口は `ArchiveSource` に載っており、瞬断が再開され、`cancel` はその再開待ちの打ち切りに
-// 効く（#2122）。
+// This provider's entry scan (`Archive::new` / `with_password`, opening directly from the path)
+// does not go through `ArchiveSource`, and does not use `cancel` there (#2090). The
+// classification of reader failures is done by `classify` using `UnrarError::code` (#2141).
+// On the other hand, the reader of the truncation detection `ensure_not_truncated` (#2150) rides
+// on `ArchiveSource`, so a momentary drop is resumed, and `cancel` takes effect to cut off the
+// wait for that resume (#2122).
 
-/// `unrar` の失敗を、環境側（I/O）・鍵・書庫側で `AppError` に振り分ける（#2141 / #2151）。
+/// Sorts a `unrar` failure into `AppError` by environment side (I/O), key, or archive side
+/// (#2141 / #2151).
 ///
-/// `UnrarError` は `code` と `when` しか持たず、OS のエラーコードは libunrar が捨てる
-/// （`CreateFile` の失敗を `ERAR_EOPEN` に畳み、`\\?\` 前置で開き直してから戻るので、戻った
-/// 直後の `GetLastError` も契約ではない）。したがって `Io` にしても `raw_os_error()` は `None` で、
-/// 種別は `Other`。それでも `ArchiveError` に潰すよりは正しい——開けない書庫を
-/// 「書庫が壊れている」と見せず、呼び出し側（`try_exists` の「分からない」側）にも I/O として届く。
+/// `UnrarError` has only `code` and `when`, and libunrar discards the OS error code (it folds a
+/// `CreateFile` failure into `ERAR_EOPEN`, and returns after reopening with a `\\?\` prefix, so
+/// even the `GetLastError` right after returning is not a contract). So even as `Io`,
+/// `raw_os_error()` is `None` and the kind is `Other`. Still, that is more correct than
+/// flattening into `ArchiveError` — an archive that cannot be opened is not shown as "the
+/// archive is broken", and reaches the caller (the "unknown" side of `try_exists`) as I/O too.
 ///
-/// **`ERead` は I/O に数えない**（PR#2148 レビュー P2）。libunrar の `RarErrorToDll` は
-/// `RARX_READ`（`ErrorHandler::ReadError`＝読み取りの失敗）だけでなく `RARX_FATAL` も
-/// `ERAR_EREAD` に畳み、後者は書庫側の異常でも立つ——分割ボリュームの次巻が RAR でない
-/// （`Archive::CheckArc`）・巻の途中で暗号化状態が変わる（`volume.cpp`）・未知の暗号化
-/// バージョン（`UnkEncVerMsg`、開くときに `ERead@Open`）。`code` / `when` からは識別できないので、
-/// 曖昧な側は従来どおり `ArchiveError` に残す。走査中の NAS の瞬断が「書庫が壊れている」に
-/// 見える点は rar では直らない。
+/// **`ERead` is not counted as I/O** (review P2 of PR#2148). libunrar's `RarErrorToDll` folds
+/// not only `RARX_READ` (`ErrorHandler::ReadError` = a read failure) but also `RARX_FATAL` into
+/// `ERAR_EREAD`, and the latter is also raised by abnormalities on the archive side — the next
+/// volume of a split archive is not a RAR (`Archive::CheckArc`), the encryption state changes in
+/// the middle of a volume (`volume.cpp`), or an unknown encryption version (`UnkEncVerMsg`,
+/// `ERead@Open` at open). They cannot be identified from `code` / `when`, so the ambiguous side
+/// is left as `ArchiveError` as before. That a momentary NAS drop during a scan looks like "the
+/// archive is broken" cannot be fixed for rar.
 ///
-/// **鍵の問題は型に載せる**（#2151。7z の `password_error` と同じ分担）。`MissingPassword` は
-/// `ArchivePasswordRequired`、`BadPassword` は `ArchivePasswordIncorrect`。汎用の `ArchiveError`
-/// に混ぜると、`archive://` を開けなかった合流点が「鍵が要る」を見分けられず、尋ねて開き直す
-/// 経路に乗らない。`when` は見ない——ヘッダー暗号化書庫は `RAROpenArchiveEx` がコールバック
-/// 未設定のとき HEAD_CRYPT の手前で止まって成功し、鍵が要ると分かるのは最初の
-/// `RARReadHeaderEx`（`@Read`）、ファイルだけ暗号化した書庫は本文を読む `@Process` で、
-/// どちらも同じ 2 つへ落とす。**RAR4 のファイル暗号化に誤鍵を渡した失敗は `BadData`**
-/// （パスワード検証値を持たないので復号結果の CRC 不一致にしかならない）で、ここでは鍵の
-/// せいにしない——書庫が壊れているのと区別できず、正しい鍵で壊れた書庫を「パスワードが
-/// 違います」にすると同じ鍵を入れ続ける限り終わらない（#1397 の規則）。RAR5 は検証値を持ち
-/// `BadPassword` で返る。
+/// **Key problems are carried in the type** (#2151; the same division of labor as 7z's
+/// `password_error`). `MissingPassword` is `ArchivePasswordRequired`, and `BadPassword` is
+/// `ArchivePasswordIncorrect`. Mixed into a generic `ArchiveError`, the merge point that failed
+/// to open `archive://` could not tell "a key is needed", and it would not land on the route
+/// that asks and reopens. `when` is not looked at — a header-encrypted archive succeeds in
+/// `RAROpenArchiveEx` by stopping before HEAD_CRYPT when no callback is set, and a key being
+/// needed is found at the first `RARReadHeaderEx` (`@Read`); for an archive that encrypts only
+/// its files it is `@Process`, which reads the body; both fall to the same two. **A failure of
+/// passing a wrong key to RAR4 file encryption is `BadData`** (there is no password check value,
+/// so it can only be a CRC mismatch of the decryption result), and it is not blamed on the key
+/// here — it cannot be told apart from a broken archive, and if a broken archive with the
+/// correct key is made "Incorrect password", it never ends as long as the same key is entered
+/// (the rule of #1397). RAR5 has a check value and returns `BadPassword`.
 fn classify(e: UnrarError, archive_path: &Path) -> AppError {
     match e.code {
-        // libunrar の `RarErrorToDll`: RARX_OPEN → EOpen（`File::Open` の失敗・次巻が開けない）、
-        // RARX_WRITE → EWrite、RARX_CREATE → ECreate。EClose も閉じられないファイル側の失敗。
-        // どれも書庫側の異常からは立たない。
+        // libunrar's `RarErrorToDll`: RARX_OPEN → EOpen (a `File::Open` failure, the next volume
+        // cannot be opened), RARX_WRITE → EWrite, RARX_CREATE → ECreate. EClose is also a failure
+        // on the file side that cannot be closed. None of them is raised by an abnormality on the
+        // archive side.
         Code::EOpen | Code::EClose | Code::EWrite | Code::ECreate => {
             AppError::Io(std::io::Error::other(e.to_string()))
         }
@@ -212,7 +229,7 @@ fn classify(e: UnrarError, archive_path: &Path) -> AppError {
     }
 }
 
-/// 鍵のエラーに載せる書庫の名前（7z の `password_error` と同じ取り方）。
+/// The archive name carried in a key error (taken the same way as 7z's `password_error`).
 fn archive_name(archive_path: &Path) -> String {
     archive_path
         .file_name()
@@ -220,42 +237,48 @@ fn archive_name(archive_path: &Path) -> String {
         .unwrap_or_default()
 }
 
-/// 書庫の末尾がブロックの途中で切れていないか（#2150）。[`walk_blocks`] の結果。
+/// Whether the end of the archive is cut off in the middle of a block (#2150). The result of
+/// [`walk_blocks`].
 #[derive(Debug, PartialEq, Eq)]
 enum Layout {
-    /// 最後のブロックが ENDARC か、ブロック境界ちょうどでファイルが終わっている。
+    /// The last block is ENDARC, or the file ends exactly on a block boundary.
     Complete,
-    /// `block_pos` から始まるブロックが `block_end` まで続くと申告しているのに、ファイルが
-    /// その手前で終わっている。
+    /// The block starting at `block_pos` declares that it continues to `block_end`, but the file
+    /// ends before that.
     Truncated { block_pos: u64, block_end: u64 },
-    /// ヘッダーが暗号化されている・形式を知らない等で、切断の有無を判定できない。
+    /// Whether it is truncated cannot be determined, because the headers are encrypted, the
+    /// format is unknown, and so on.
     Unverifiable(&'static str),
 }
 
 const RAR4_MARKER: [u8; 7] = *b"Rar!\x1a\x07\x00";
 const RAR5_MARKER: [u8; 8] = *b"Rar!\x1a\x07\x01\x00";
 
-/// 書庫のブロック構造を先頭から辿り、本文の途中で切れていないかを判定する（#2150）。
+/// Walks the archive's block structure from the start and decides whether it is cut off in the
+/// middle of a body (#2150).
 ///
-/// libunrar は本文の途中でファイルが終わると `Archive::UnexpEndArcMsg` で `RARX_WARNING` を
-/// 立てるだけで、`RARReadHeaderEx` は `ERAR_END_ARCHIVE` を返す。`unrar` クレートはそれを
-/// 正常終了（iterator の `None`）に畳むので、切断位置までの部分一覧が `Ok` に、切断以降の
-/// エントリが `Ok(false)`（「確かに無い」）になる。libunrar 自身の判定
-/// （`arcread.cpp` `UnexpEndArcMsg`: `NextBlockPos > ArcSize`）は公開 API に出ないが、
-/// ヘッダーサイズと本文サイズだけで同じ規則を再現できる——RAR4 は `HEAD_SIZE` + `PACK_SIZE`
-/// （`LHD_LARGE` なら上位 32 bit も）、RAR5 は `vint HeadSize` + `vint DataSize`。
+/// When the file ends in the middle of a body, libunrar only raises `RARX_WARNING` with
+/// `Archive::UnexpEndArcMsg`, and `RARReadHeaderEx` returns `ERAR_END_ARCHIVE`. The `unrar`
+/// crate folds that into a normal end (the iterator's `None`), so the partial listing up to the
+/// cut becomes `Ok`, and the entries after the cut become `Ok(false)` ("certainly not there").
+/// libunrar's own decision (`UnexpEndArcMsg` in `arcread.cpp`: `NextBlockPos > ArcSize`) is not
+/// in the public API, but the same rule can be reproduced from the header size and body size
+/// alone — RAR4 is `HEAD_SIZE` + `PACK_SIZE` (plus the upper 32 bits with `LHD_LARGE`), RAR5 is
+/// `vint HeadSize` + `vint DataSize`.
 ///
-/// **libunrar の走査が正常終了した後にだけ呼ぶ前提**。ヘッダー CRC は libunrar が検査済みで、
-/// ここは同じ欄を読み直すだけなので、libunrar が受け入れた書庫で libunrar と違う判定にはならない
-/// （RAR4 でヘッダーの途中で切れた書庫は先に `BadData` で止まる。RAR5 は `ReadHeader50` が
-/// CRC を見る前に `UnexpEndArcMsg` で `ERAR_END_ARCHIVE` にするので、ヘッダー途中の切断も
-/// ここが唯一の観測点）。
+/// **It assumes it is called only after libunrar's scan finished normally.** libunrar has
+/// already checked the header CRC, and this only rereads the same fields, so for an archive
+/// libunrar accepted, it does not decide differently from libunrar (a RAR4 archive cut in the
+/// middle of a header stops earlier with `BadData`. For RAR5, `ReadHeader50` turns it into
+/// `ERAR_END_ARCHIVE` with `UnexpEndArcMsg` before looking at the CRC, so a cut in the middle of
+/// a header too is observable only here).
 ///
-/// libunrar と同じく **ブロック境界ちょうどで切れた書庫は検出できない**（ENDARC だけが欠けた形。
-/// RAR 1.5 の ENDARC 無し書庫と区別が付かない）。**分割ボリュームは渡された巻しか見ない**
-/// （`unrar` クレートは次巻へ続けて走査するが、2 巻目以降の切断はここでは分からない）。
-/// 暗号化ヘッダー（RAR4 `MHD_PASSWORD`、RAR5 の暗号化ヘッダー）と、先頭に signature が無い
-/// ファイル（SFX 前置を含む）は `Unverifiable` で、判定しない。
+/// As with libunrar, **an archive cut exactly on a block boundary cannot be detected** (the form
+/// missing only ENDARC; it cannot be told apart from a RAR 1.5 archive with no ENDARC).
+/// **Split volumes see only the volume that was passed** (the `unrar` crate scans on into the
+/// next volume, but a cut in the 2nd volume or later is not known here). An encrypted header
+/// (RAR4 `MHD_PASSWORD`, RAR5's encrypted header) and a file with no signature at the start
+/// (including one with an SFX prefix) are `Unverifiable`, and are not judged.
 fn walk_blocks<R: Read + Seek>(reader: &mut R, file_len: u64) -> io::Result<Layout> {
     let mut head = [0u8; 8];
     let got = read_at(reader, 0, &mut head)?;
@@ -268,7 +291,8 @@ fn walk_blocks<R: Read + Seek>(reader: &mut R, file_len: u64) -> io::Result<Layo
     }
 }
 
-/// `pos` から `buf` を埋められるだけ読む（末尾で短くなる）。読めたバイト数を返す。
+/// Reads as much as can fill `buf` from `pos` (it comes up short at the end). Returns the
+/// number of bytes read.
 fn read_at<R: Read + Seek>(reader: &mut R, pos: u64, buf: &mut [u8]) -> io::Result<usize> {
     reader.seek(SeekFrom::Start(pos))?;
     let mut filled = 0;
@@ -283,11 +307,11 @@ fn read_at<R: Read + Seek>(reader: &mut R, pos: u64, buf: &mut [u8]) -> io::Resu
     Ok(filled)
 }
 
-/// RAR4（`RARFMT15`）のブロック: `HEAD_CRC u16 / HEAD_TYPE u8 / HEAD_FLAGS u16 / HEAD_SIZE u16`
-/// に続いて、ファイル・サービスヘッダー（0x74 / 0x7a）と保護・旧サービスヘッダー（0x78 / 0x77）
-/// は本文サイズ `u32` を持ち、それ以外は `LONG_BLOCK`（0x8000）が立つときだけ持つ。ファイル
-/// ヘッダーで `LHD_LARGE`（0x0100）が立つと、属性の後ろ（オフセット 32）に上位 32 bit が続く
-/// （`arcread.cpp` `ReadHeader15`）。
+/// A RAR4 (`RARFMT15`) block: after `HEAD_CRC u16 / HEAD_TYPE u8 / HEAD_FLAGS u16 /
+/// HEAD_SIZE u16`, the file / service headers (0x74 / 0x7a) and the protect / old service
+/// headers (0x78 / 0x77) have a body size `u32`, and the others have it only when `LONG_BLOCK`
+/// (0x8000) is set. When `LHD_LARGE` (0x0100) is set in a file header, the upper 32 bits follow
+/// after the attributes (offset 32) (`ReadHeader15` in `arcread.cpp`).
 fn walk_rar4_blocks<R: Read + Seek>(
     reader: &mut R,
     start: u64,
@@ -332,8 +356,9 @@ fn walk_rar4_blocks<R: Read + Seek>(
         }
 
         let is_file = matches!(head_type, HEAD_FILE | HEAD_SERVICE);
-        // `LONG_BLOCK` を見るのは libunrar の `default` 分岐に落ちる種別だけ。main / ENDARC /
-        // 旧コメントは専用の分岐で本文サイズを足さない（main のオフセット 7 は `PosAV`）。
+        // `LONG_BLOCK` is looked at only for kinds that fall to libunrar's `default` branch. main
+        // / ENDARC / the old comment have their own branches and do not add a body size (the
+        // main's offset 7 is `PosAV`).
         let has_data_size = match head_type {
             HEAD_FILE | HEAD_SERVICE | HEAD_OLDSERVICE | HEAD_PROTECT => true,
             HEAD_MAIN | HEAD_ENDARC | HEAD_CMT => false,
@@ -379,11 +404,11 @@ fn walk_rar4_blocks<R: Read + Seek>(
     }
 }
 
-/// RAR5 のブロック: `CRC32 u32 / vint HeadSize / vint HeadType / vint HeadFlags /
-/// [vint ExtraSize if 0x1] / [vint DataSize if 0x2]`。ブロックの終わりは
-/// `pos + 4 + len(vint HeadSize) + HeadSize + DataSize`（`arcread.cpp` `ReadHeader50`）。
-/// libunrar は先頭 7 バイトが読めない時点で `UnexpEndArcMsg` を出す（ENDARC の途中で切れても
-/// `ERAR_END_ARCHIVE`）。
+/// A RAR5 block: `CRC32 u32 / vint HeadSize / vint HeadType / vint HeadFlags /
+/// [vint ExtraSize if 0x1] / [vint DataSize if 0x2]`. The end of the block is
+/// `pos + 4 + len(vint HeadSize) + HeadSize + DataSize` (`ReadHeader50` in `arcread.cpp`).
+/// libunrar emits `UnexpEndArcMsg` the moment the first 7 bytes cannot be read (even a cut in
+/// the middle of ENDARC gives `ERAR_END_ARCHIVE`).
 fn walk_rar5_blocks<R: Read + Seek>(
     reader: &mut R,
     start: u64,
@@ -394,7 +419,7 @@ fn walk_rar5_blocks<R: Read + Seek>(
     const HFL_EXTRA: u64 = 0x1;
     const HFL_DATA: u64 = 0x2;
     const SMALLEST_BLOCK: usize = 7;
-    // CRC 4 + vint 5 本（各 10 バイト以内）。ここで読むのは先頭の数欄だけ。
+    // CRC 4 + 5 vints (each within 10 bytes). Only the first few fields are read here.
     const PREFIX: usize = 4 + 10 * 5;
 
     let mut pos = start;
@@ -419,7 +444,8 @@ fn walk_rar5_blocks<R: Read + Seek>(
             read_vint(&buf[..got], &mut cursor),
             read_vint(&buf[..got], &mut cursor),
         ) else {
-            // ヘッダーの先頭欄すら読み切れない＝ブロックがファイルの外に出ている。
+            // Not even the first fields of the header can be read = the block extends beyond the
+            // file.
             return Ok(Layout::Truncated {
                 block_pos: pos,
                 block_end: header_end,
@@ -459,8 +485,8 @@ fn walk_rar5_blocks<R: Read + Seek>(
     }
 }
 
-/// RAR5 の可変長整数（7 bit ずつ little-endian、最上位 bit が継続）。`buf` の中で終わらなければ
-/// `None`（`cursor` はそのまま）。
+/// A RAR5 variable-length integer (7 bits at a time, little-endian, the top bit means
+/// continuation). `None` if it does not end within `buf` (`cursor` is left as it was).
 fn read_vint(buf: &[u8], cursor: &mut usize) -> Option<u64> {
     let mut value = 0u64;
     for (i, &byte) in buf[*cursor..].iter().enumerate().take(10) {
@@ -473,21 +499,25 @@ fn read_vint(buf: &[u8], cursor: &mut usize) -> Option<u64> {
     None
 }
 
-/// 走査が正常に終わった書庫が本文の途中で切れていないことを確かめる（#2150）。
+/// Confirms that an archive whose scan finished normally is not cut off in the middle of a body
+/// (#2150).
 ///
-/// 一覧の完了・`exists` の `Ok(false)`・`read_entry` の「見つからない」の**直前**で呼ぶ。
-/// 見つかった側（`Ok(true)`）は開かないので、コストが乗るのは否定側の答えだけ。読み口は
-/// `ArchiveSource`（#2122）——NAS の瞬断はここで再開される。
+/// Call it **just before** a listing completes, `exists` returns `Ok(false)`, and `read_entry`
+/// reports "not found". The found side (`Ok(true)`) does not open it, so the cost is added only
+/// to negative answers. The reader is `ArchiveSource` (#2122) — a momentary NAS drop is resumed
+/// here.
 fn ensure_not_truncated(archive_path: &Path, cancel: Option<&AtomicBool>) -> Result<(), AppError> {
     let mut source = ArchiveSource::open(archive_path, cancel).map_err(AppError::Io)?;
     let file_len = source.metadata().map_err(AppError::Io)?.len();
     ensure_not_truncated_in(&mut source, file_len, archive_path)
 }
 
-/// [`ensure_not_truncated`] の判定部分。読み口を切り出してテストできるようにしてある。
+/// The decision part of [`ensure_not_truncated`]. The reader is split out so that it can be
+/// tested.
 ///
-/// 切れていれば `ArchiveError`（走査中に壊れたヘッダーへ当たったときの `BadData` と同じ側）、
-/// 書庫を読めなければ `Io`——どちらも「確かに無い」には畳まない。
+/// If it is cut off, `ArchiveError` (the same side as `BadData` when a broken header is hit
+/// during the scan); if the archive cannot be read, `Io` — neither is folded into "certainly not
+/// there".
 fn ensure_not_truncated_in<R: Read + Seek>(
     reader: &mut R,
     file_len: u64,
@@ -520,7 +550,7 @@ impl ArchiveProvider for RarArchiveProvider {
         &["rar"]
     }
 
-    /// `ArchivePassword` から鍵を引いて復号する（#2177）。
+    /// Looks up the key from `ArchivePassword` and decrypts (#2177).
     fn accepts_password(&self) -> bool {
         true
     }
@@ -549,7 +579,8 @@ impl ArchiveProvider for RarArchiveProvider {
             });
         }
         drop(unrar);
-        // 走査の正常終了は「最後まで読めた」を意味しない（本文途中の切断は `None` に畳まれる）。
+        // A normal end of the scan does not mean "read to the end" (a cut in the middle of a body
+        // is folded into `None`).
         ensure_not_truncated(archive_path, cancel)?;
         Ok(entries)
     }
@@ -608,7 +639,7 @@ impl ArchiveProvider for RarArchiveProvider {
                             is_dir: true,
                             size: 0,
                             compressed_size: 0,
-                            last_modified: None, // 暗黙ディレクトリ: 日時不明
+                            last_modified: None, // implicit directory: time unknown
                         })
                     }
                 } else {
@@ -618,11 +649,11 @@ impl ArchiveProvider for RarArchiveProvider {
                         is_dir: is_dir_entry,
                         size,
                         compressed_size: 0,
-                        last_modified, // 直下エントリ: ヘッダの日時を使用
+                        last_modified, // direct entry: use the header's time
                     })
                 }
             })
-            // 重複排除: 明示的ディレクトリの last_modified で暗黙エントリを補完
+            // Deduplicate: fill in the implicit entry with the explicit directory's last_modified
             .fold(
                 (HashMap::<String, usize>::new(), Vec::<ArchiveEntry>::new()),
                 |(mut seen, mut acc), entry| {
@@ -655,7 +686,8 @@ impl ArchiveProvider for RarArchiveProvider {
         entry_path: &Path,
         cancel: Option<&AtomicBool>,
     ) -> Result<bool, AppError> {
-        // ルートは書庫を開かずに「在る」と答える（`ArchiveProvider::exists` の契約）。
+        // The root answers "exists" without opening the archive (the contract of
+        // `ArchiveProvider::exists`).
         let path_str = normalize_path(&entry_path.to_string_lossy());
         if path_str.is_empty() {
             return Ok(true);
@@ -674,7 +706,8 @@ impl ArchiveProvider for RarArchiveProvider {
         }
 
         drop(unrar);
-        // 「確かに無い」と答える前に、切断以降に在ったかもしれない可能性を消す（#2150）。
+        // Before answering "certainly not there", rule out the possibility that it was there after
+        // a cut (#2150).
         ensure_not_truncated(archive_path, cancel)?;
         Ok(false)
     }
@@ -688,15 +721,17 @@ impl ArchiveProvider for RarArchiveProvider {
         self.read_entry_limited(archive_path, entry_path, None, cancel)
     }
 
-    /// **先頭だけの取り出しには対応できない**（#1091）。unrar は展開結果を `Vec<u8>` で一括に
-    /// しか返さず、データコールバックから途中中断する手段も公開していない。
+    /// **Extracting only the head is not supported** (#1091). unrar returns the extraction result
+    /// only all at once as a `Vec<u8>`, and does not expose a way to abort midway from the data
+    /// callback.
     ///
-    /// 代わりにヘッダー申告の展開サイズで事前に打ち切る。RAR ではこれが健全な上限になる:
-    /// libunrar は `Unpack::UnpWriteData` で申告サイズ（`DestUnpSize`）を超える出力を
-    /// クランプするため（`unrar_sys` 同梱の `vendor/unrar/unpack50.cpp`）、**実際に吐かれる
-    /// バイト数が申告値を上回ることはない**。zip のように「申告が嘘でも読み切る」形とは違う。
+    /// Instead, it is cut off in advance by the extracted size declared in the header. For RAR
+    /// this is a sound limit: libunrar clamps output beyond the declared size (`DestUnpSize`) in
+    /// `Unpack::UnpWriteData` (`vendor/unrar/unpack50.cpp` bundled with `unrar_sys`), so **the
+    /// number of bytes actually emitted never exceeds the declared value**. This differs from
+    /// zip, where "it reads to the end even if the declaration is false".
     ///
-    /// 上限を超えるエントリはエラーになる（呼び出し側はフォールバックする）。
+    /// An entry over the limit becomes an error (the caller falls back).
     fn read_entry_bounded(
         &self,
         archive_path: &Path,
@@ -707,27 +742,33 @@ impl ArchiveProvider for RarArchiveProvider {
         self.read_entry_limited(archive_path, entry_path, Some(limit), cancel)
     }
 
-    /// 書庫を 1 パスで走査して、要るエントリだけを読む（#2640）。
+    /// Scans the archive in one pass and reads only the entries that are needed (#2640).
     ///
-    /// 既定実装（`read_entry_bounded` の繰り返し）はソリッド RAR で O(N²) になる。libunrar は
-    /// ソリッド書庫の `RAR_SKIP` を出力なしの展開で処理する（vendor の `dll.cpp` `ProcessFile`）ので、
-    /// 1 件読むたびに先頭から展開し直すことになる。ここは要るエントリを `read`、それ以外を `skip`
-    /// して、書庫を通常 1 回だけ開く。
+    /// The default implementation (repeating `read_entry_bounded`) is O(N²) for a solid RAR.
+    /// libunrar handles `RAR_SKIP` of a solid archive by extracting without output (`ProcessFile`
+    /// in the vendored `dll.cpp`), so each read would re-extract from the start. Here the needed
+    /// entries are `read` and the others are `skip`ped, and the archive is normally opened just
+    /// once.
     ///
-    /// **上限の扱いは `read_entry_bounded` と同じ**: 申告展開サイズが `limit` を超えるエントリは
-    /// `read` せず [`AppError::ArchiveEntryTooLarge`] を届けて `skip` する。ソリッドの `skip` は
-    /// 展開するが出力を溜めないので、メモリは上限内に収まる。
+    /// **The handling of the limit is the same as `read_entry_bounded`**: an entry whose declared
+    /// extracted size exceeds `limit` is not `read`; [`AppError::ArchiveEntryTooLarge`] is
+    /// delivered and it is `skip`ped. A solid `skip` extracts but does not accumulate the output,
+    /// so memory stays within the limit.
     ///
-    /// 失敗の規則は 7z と揃える。書庫全体の失敗（開けない・ヘッダーが読めない・鍵・I/O・取り消し・
-    /// `skip` の失敗）は未着の全添字へ届ける。**1 エントリの本文の破損（`ArchiveError`）はその要求に
-    /// だけ届け**、書庫を開き直して残りを続ける——クレートの `read` は失敗するとカーソルごと
-    /// 消費するので、同じ走査は続けられない。開き直しは毎回少なくとも 1 件を決着させるので、
-    /// 回数は要求件数で抑えられる。ソリッドで壊れたエントリより後ろは、開き直した走査の `skip`
-    /// がその破損で失敗するので全件へ届く（非ソリッドの `skip` はシークだけで本文を読まない）。
+    /// The failure rules match 7z. A failure of the whole archive (cannot open, header cannot be
+    /// read, key, I/O, cancellation, a `skip` failure) is delivered to all undelivered indices.
+    /// **A corruption of one entry's body (`ArchiveError`) is delivered only to that request**,
+    /// and the archive is reopened to continue with the rest — the crate's `read` consumes the
+    /// cursor along with it when it fails, so the same scan cannot continue. Each reopening
+    /// settles at least one entry, so the number of times is bounded by the number of requests.
+    /// In a solid archive, everything after the broken entry is delivered to all, because the
+    /// reopened scan's `skip` fails on that corruption (a non-solid `skip` only seeks and does
+    /// not read the body).
     ///
-    /// **`on_entry` は [`UNRAR`] の錠を持ったまま呼ぶ**（書庫を開いている間に届けるため）。
-    /// コールバックから rar の操作へ再入するとデッドロックする（`Mutex` は再入できない）し、
-    /// 重い処理をすると無関係な rar の操作まで待たせる。届いた値は控えるだけにすること。
+    /// **`on_entry` is called while holding the [`UNRAR`] lock** (to deliver while the archive is
+    /// open). Re-entering a rar operation from the callback deadlocks (a `Mutex` is not
+    /// reentrant), and heavy work would make even unrelated rar operations wait. Only note the
+    /// delivered value.
     fn read_entries_bounded(
         &self,
         archive_path: &Path,
@@ -741,8 +782,8 @@ impl ArchiveProvider for RarArchiveProvider {
 }
 
 impl RarArchiveProvider {
-    /// エントリ内容を読む。`limit` が `Some` なら、申告展開サイズが上限を超えるエントリは
-    /// 読まずにエラーにする。
+    /// Reads the entry's contents. If `limit` is `Some`, an entry whose declared extracted size
+    /// exceeds the limit is made an error without being read.
     fn read_entry_limited(
         &self,
         archive_path: &Path,
@@ -768,8 +809,10 @@ impl RarArchiveProvider {
                         if let Some(limit) = limit
                             && unpacked_size > limit
                         {
-                            // 「上限超過」は型で伝える（#1094）。汎用の `ArchiveError` に混ぜると、
-                            // 呼び出し側が超過を破損等と区別できず、用途ごとの文言へ変換できない。
+                            // "Over the limit" is conveyed by type (#1094). Mixed into a generic
+                            // `ArchiveError`, the caller could not tell the excess from
+                            // corruption and so on, and could not convert it into wording per
+                            // use.
                             log::debug!(
                                 "rar entry {path_str} unpacks to {unpacked_size} bytes, over the {limit} byte limit; \
                                  the unrar crate cannot yield only the first bytes"
@@ -791,10 +834,12 @@ impl RarArchiveProvider {
         ))
     }
 
-    /// [`ArchiveProvider::read_entries_bounded`] の実体（#2640）。規則はそちらの doc。
+    /// The substance of [`ArchiveProvider::read_entries_bounded`] (#2640). The rules are in its
+    /// doc.
     ///
-    /// 同じ名前のエントリが書庫に複数あれば先勝ち（`read_entry_limited` と同じ）。同じパスの
-    /// 要求が複数あれば、どの添字にも同じ内容を届ける。
+    /// If the archive has several entries with the same name, the first wins (the same as
+    /// `read_entry_limited`). If there are several requests for the same path, the same contents
+    /// are delivered to every index.
     fn read_wanted_entries(
         &self,
         archive_path: &Path,
@@ -812,7 +857,8 @@ impl RarArchiveProvider {
         let mut delivered = vec![false; entry_paths.len()];
         let all: Vec<usize> = (0..entry_paths.len()).collect();
 
-        // 正規化名 -> 要求添字。決着した名前は取り除くので、残りが「まだ探している名前」。
+        // Normalized name -> request indices. A settled name is removed, so what remains are the
+        // "names still being looked for".
         let mut wanted: HashMap<String, Vec<usize>> = HashMap::new();
         for (i, entry_path) in entry_paths.iter().enumerate() {
             wanted
@@ -834,8 +880,9 @@ impl RarArchiveProvider {
                 }
             };
 
-            // 走査を終えたら `false`、1 エントリの破損で開き直すなら `true`。どの `break` でも
-            // 書庫（`cursor`）は閉じ終えている——錠（`unrar`）より先に閉じるため。
+            // `false` when the scan has finished, `true` when reopening because of one entry's
+            // corruption. At every `break` the archive (`cursor`) has already been closed — so
+            // that it closes before the lock (`unrar`).
             let reopen = loop {
                 if wanted.is_empty() {
                     drop(cursor);
@@ -881,9 +928,10 @@ impl RarArchiveProvider {
                         on_entry(i, Err(AppError::ArchiveEntryTooLarge(name.clone())));
                         delivered[i] = true;
                     }
-                    // 残りの要求が無ければ skip しない。ソリッドの skip は本文を展開するので、上限超過の
-                    // 巨大なエントリ 1 件のために全体の展開を待ち、その間 `UNRAR` を握ることになる
-                    // （1 件読みの `read_entry_limited` はヘッダー判定で即座に返していた。PR#2736 P2）。
+                    // If there are no remaining requests, do not skip. A solid skip extracts the
+                    // body, so we would wait for the whole extraction for the sake of one huge
+                    // over-the-limit entry, holding `UNRAR` meanwhile (the single-entry
+                    // `read_entry_limited` returned immediately on the header check; PR#2736 P2).
                     if wanted.is_empty() {
                         drop(header);
                         break false;
@@ -913,14 +961,16 @@ impl RarArchiveProvider {
                     }
                     Err(e) => {
                         let error = classify(e, archive_path);
-                        // 本文の破損だけをこの要求に閉じる。鍵・I/O は他のエントリでも同じなので全件へ。
+                        // Confine only a body corruption to this request. A key or I/O failure
+                        // is the same for other entries, so it goes to all.
                         if !matches!(error, AppError::ArchiveError(_)) {
                             drop(unrar);
                             fail_undelivered(on_entry, &mut delivered, &all, error);
                             return;
                         }
                         fail_undelivered(on_entry, &mut delivered, &indices, error);
-                        // 壊れた件が最後の要求なら開き直さない（NAS では開くだけで待たされる）。
+                        // If the broken one was the last request, do not reopen (on a NAS, merely
+                        // opening makes you wait).
                         break !wanted.is_empty();
                     }
                 }
@@ -933,7 +983,8 @@ impl RarArchiveProvider {
             if wanted.is_empty() {
                 return;
             }
-            // 「見つからない」と答える前に、切断以降に在ったかもしれない可能性を消す（#2150）。
+            // Before answering "not found", rule out the possibility that it was there after a
+            // cut (#2150).
             if let Err(e) = ensure_not_truncated(archive_path, cancel) {
                 fail_undelivered(on_entry, &mut delivered, &all, e);
                 return;
@@ -966,10 +1017,10 @@ mod tests {
             .join(name)
     }
 
-    /// RAR は「先頭だけ取り出す」ができないので、上限を超えるエントリは**読まずにエラー**に
-    /// する（#1091）。呼び出し側はこれを受けて従来経路へフォールバックする。
+    /// RAR cannot "extract only the head", so an entry over the limit is made an **error without
+    /// being read** (#1091). The caller receives it and falls back to the previous route.
     ///
-    /// 上限内のエントリは従来どおり読める。
+    /// An entry within the limit can be read as before.
     #[test]
     fn bounded_read_rejects_entries_over_the_limit() {
         let archive_path = fixture_path("test.rar");
@@ -977,26 +1028,28 @@ mod tests {
 
         let whole = provider
             .read_entry_bounded(&archive_path, Path::new("hello.txt"), 1 << 20, None)
-            .expect("上限内のエントリは読めるべき");
+            .expect("an entry within the limit should be readable");
         assert!(!whole.is_empty());
 
         assert!(
             provider
                 .read_entry_bounded(&archive_path, Path::new("hello.txt"), 1, None)
                 .is_err(),
-            "上限を超えるエントリは展開せずエラーにすべき"
+            "an entry over the limit should be an error without being extracted"
         );
     }
 
-    /// RAR の MS-DOS 日時は現地時刻として解釈する（#1154）。
+    /// The MS-DOS time of RAR is interpreted as a local time (#1154).
     ///
-    /// ZIP / CAB / LZH と違い、`unrar`（libunrar）の `file_time` は**格納された絶対時刻を
-    /// 実行環境の現地時刻へ変換した** MS-DOS ビット列で、ビット列自体がタイムゾーンに依存する
-    /// （`tests/fixtures/test.rar` の `hello.txt` は JST で 09:00、UTC で 00:00）。これを現地
-    /// 時刻として解釈することで、**どのタイムゾーンでも格納された絶対時刻が復元される**。
+    /// Unlike ZIP / CAB / LZH, the `file_time` of `unrar` (libunrar) is an MS-DOS bit string in
+    /// which the **stored absolute time was converted to the local time of the running
+    /// environment**, so the bit string itself depends on the time zone (`hello.txt` in
+    /// `tests/fixtures/test.rar` is 09:00 in JST and 00:00 in UTC). By interpreting it as a local
+    /// time, **the stored absolute time is restored in any time zone**.
     ///
-    /// したがって壁時計はタイムゾーンで変わり検証に使えない。**絶対時刻**で検証する
-    /// （#1171: 壁時計 `1985-01-01 09:00:00` を決め打ちしていたため CI（UTC）で落ちていた）。
+    /// So the wall clock changes with the time zone and cannot be used for verification. Verify
+    /// with the **absolute time** (#1171: it failed on CI (UTC) because the wall clock
+    /// `1985-01-01 09:00:00` had been hardcoded).
     #[test]
     fn list_entries_restores_the_stored_instant_from_local_dos_time() {
         let entry = RarArchiveProvider::default()
@@ -1004,10 +1057,10 @@ mod tests {
             .expect("list_entries")
             .into_iter()
             .find(|e| e.name == "hello.txt")
-            .expect("エントリが見つからない");
+            .expect("entry not found");
 
         let utc: chrono::DateTime<chrono::Utc> =
-            entry.last_modified.expect("更新日時が無い").into();
+            entry.last_modified.expect("no modification time").into();
         assert_eq!(
             utc.format("%Y-%m-%d %H:%M:%S").to_string(),
             "1985-01-01 00:00:00"
@@ -1070,9 +1123,10 @@ mod tests {
 
         // read_entry
         //
-        // このブロックは `feature = "file-viewer"` で囲まれていたが、`read_entry` はネストした
-        // アーカイブの取り出しにも使うため常時コンパイルされる（`ArchiveProvider::read_entry`
-        // の doc を参照）。CI は既定 feature で走るので、ゲートしたままでは検証されない（#1230）。
+        // This block used to be wrapped in `feature = "file-viewer"`, but `read_entry` is also
+        // used to take out nested archives, so it is always compiled (see the doc of
+        // `ArchiveProvider::read_entry`). CI runs with the default features, so it would not be
+        // verified if it stayed gated (#1230).
         let content = provider
             .read_entry(&archive_path, Path::new("hello.txt"), None)
             .expect("read hello.txt");
@@ -1155,29 +1209,31 @@ mod tests {
         assert!(!ab[0].is_dir);
     }
 
-    /// **ルートは書庫を開かずに「在る」と答える**（`ArchiveProvider::exists` の契約。PR#2137
-    /// レビュー P2）。開けない書庫でもルートは `Ok(true)`、子パスは `Err`。
-    /// ルート判定を `open_for_listing` の後ろへ戻す変異で落ちる。
+    /// **The root answers "exists" without opening the archive** (the contract of
+    /// `ArchiveProvider::exists`; review P2 of PR#2137). Even for an archive that cannot be
+    /// opened, the root is `Ok(true)` and a child path is `Err`. It fails under a mutation that
+    /// moves the root check back after `open_for_listing`.
     #[test]
     fn the_root_exists_without_opening_the_archive() {
         let provider = RarArchiveProvider::default();
         let missing = Path::new("C:/nonexistent/archive.rar");
         assert!(
             provider.exists(missing, Path::new(""), None).unwrap(),
-            "ルートは開かずに在ると答えるべき"
+            "the root should answer that it exists without opening"
         );
         assert!(
             provider
                 .exists(missing, Path::new("hello.txt"), None)
                 .is_err(),
-            "子パスは開こうとして失敗するべき"
+            "a child path should try to open and fail"
         );
     }
 
-    /// **開けない書庫は `ArchiveError` ではなく `Io` として返る**（#2141）。`unrar` は
-    /// `ArchiveSource` を通らないので `SourceFailure` の記録は無く、`UnrarError::code`（`EOpen`）
-    /// だけが手掛かり。`classify` を `ArchiveError(e.to_string())` に戻す変異で落ちる。
-    /// 4 経路（`open_for_listing` ×3 と `open_for_processing`）をまとめて見る。
+    /// **An archive that cannot be opened is returned as `Io`, not `ArchiveError`** (#2141).
+    /// `unrar` does not go through `ArchiveSource`, so there is no `SourceFailure` record, and
+    /// `UnrarError::code` (`EOpen`) is the only clue. It fails under a mutation that returns
+    /// `classify` to `ArchiveError(e.to_string())`. The 4 routes (`open_for_listing` ×3 and
+    /// `open_for_processing`) are checked together.
     #[test]
     fn opening_a_missing_archive_is_reported_as_io() {
         let provider = RarArchiveProvider::default();
@@ -1201,16 +1257,16 @@ mod tests {
             ),
         ];
         for (label, result) in attempts {
-            let err = result.expect_err(&format!("{label}: 存在しない書庫で成功した"));
+            let err = result.expect_err(&format!("{label}: succeeded on a nonexistent archive"));
             assert!(
                 matches!(&err, AppError::Io(e) if e.raw_os_error().is_none()),
-                "{label}: Io 以外で戻った: {err:?}"
+                "{label}: returned something other than Io: {err:?}"
             );
         }
     }
 
-    /// 対照: **rar でないファイルは `ArchiveError`のまま**（`BadArchive`）。開く失敗を一律
-    /// `Io` にする変異で落ちる。
+    /// Control: **a file that is not a rar stays `ArchiveError`** (`BadArchive`). It fails under
+    /// a mutation that makes every open failure `Io`.
     #[test]
     fn a_non_rar_file_is_still_an_archive_error() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1219,23 +1275,25 @@ mod tests {
 
         let err = RarArchiveProvider::default()
             .exists(&not_rar, Path::new("hello.txt"), None)
-            .expect_err("rar でないファイルで成功した");
+            .expect_err("succeeded on a file that is not a rar");
         assert!(
             matches!(err, AppError::ArchiveError(_)),
-            "ArchiveError 以外で戻った: {err:?}"
+            "returned something other than ArchiveError: {err:?}"
         );
     }
 
-    /// **他スレッドの rar 操作の失敗が、こちらの「rar でない」に混ざらない**（#2451）。
-    /// libunrar のエラー状態はプロセスに 1 つで、誤鍵の書庫を走査するスレッドが立てる
-    /// `RARX_BADPWD` を、rar でないファイルを開いたスレッドが自分の結果として読む。錠が無いと
-    /// 2000 回中数十回 `ArchivePasswordIncorrect` で返った（フル `--lib` で
-    /// `a_non_rar_file_is_still_an_archive_error` が稀に落ちていた原因）。[`UNRAR`] を外す
-    /// 変異で落ちる。
+    /// **A failure of another thread's rar operation does not mix into this one's "not a rar"**
+    /// (#2451). libunrar's error state is one per process, and the thread that opened a file
+    /// that is not a rar reads, as its own result, the `RARX_BADPWD` raised by a thread scanning
+    /// a wrong-key archive. Without the lock, a few tens of 2000 times returned
+    /// `ArchivePasswordIncorrect` (the cause of `a_non_rar_file_is_still_an_archive_error`
+    /// occasionally failing in the full `--lib`). It fails under a mutation that removes
+    /// [`UNRAR`].
     ///
-    /// 回数はこちらでなく**誤鍵側で決める**。こちらの回数を固定すると、錠が無いときは誤鍵側が
-    /// 走り出す前に終わって重ならないことがある。誤鍵側が走り終えるまで開き続ければ、重なりは
-    /// 錠の有無によらず保証される。
+    /// The count is **decided by the wrong-key side**, not by this side. If this side's count
+    /// were fixed, then without the lock the wrong-key side could finish before it started
+    /// running and they would not overlap. If this side keeps opening until the wrong-key side
+    /// has finished running, the overlap is guaranteed regardless of the lock.
     #[test]
     fn a_concurrent_wrong_password_does_not_leak_into_another_open() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1247,15 +1305,15 @@ mod tests {
                 std::thread::spawn(|| {
                     let encrypted = fixture_path("rar5_encrypted_headers.rar");
                     let provider = provider_with_key(&encrypted, "wrong");
-                    // 前提: 叩く側は `RARX_BADPWD` を立てる経路に乗っている（乗っていなければ
-                    // 何も汚さず、錠が無くても緑になる）。
+                    // Premise: the hammering side is on the route that raises `RARX_BADPWD` (if
+                    // it were not, it would dirty nothing and stay green even without the lock).
                     for _ in 0..100 {
                         assert!(
                             matches!(
                                 provider.list_entries(&encrypted, None),
                                 Err(AppError::ArchivePasswordIncorrect(_))
                             ),
-                            "誤鍵の走査が BadPassword の経路を通っていない"
+                            "the wrong-key scan did not go through the BadPassword route"
                         );
                     }
                 })
@@ -1269,7 +1327,7 @@ mod tests {
             opens += 1;
             match provider.exists(&not_rar, Path::new("hello.txt"), None) {
                 Err(AppError::ArchiveError(_)) => {}
-                other => leaked.push(other.expect_err("rar でないファイルで成功した")),
+                other => leaked.push(other.expect_err("succeeded on a file that is not a rar")),
             }
         }
         for hammer in hammers {
@@ -1277,15 +1335,15 @@ mod tests {
         }
         assert!(
             leaked.is_empty(),
-            "{opens} 回中 {} 回 ArchiveError 以外: {:?}",
+            "{} of {opens} were something other than ArchiveError: {:?}",
             leaked.len(),
             leaked.first()
         );
     }
 
-    /// 対照: **走査中に壊れたヘッダーに当たれば `ArchiveError`**（`BadData@Read`）。fixture を
-    /// 途中で切ると開くところまでは通り、2 件目のヘッダーで落ちる。走査側の `map_err` を
-    /// 一律 `Io` にする変異で落ちる。
+    /// Control: **hitting a broken header during the scan gives `ArchiveError`** (`BadData@Read`).
+    /// If the fixture is cut in the middle, it gets through the open and fails at the 2nd
+    /// header. It fails under a mutation that makes the scan side's `map_err` always `Io`.
     #[test]
     fn a_damaged_header_while_walking_is_an_archive_error() {
         let whole = std::fs::read(fixture_path("test.rar")).expect("fixture");
@@ -1296,28 +1354,29 @@ mod tests {
         let provider = RarArchiveProvider::default();
         let err = provider
             .list_entries(&truncated, None)
-            .expect_err("切れた書庫の走査が成功した");
+            .expect_err("the scan of a cut archive succeeded");
         assert!(
             matches!(err, AppError::ArchiveError(_)),
-            "ArchiveError 以外で戻った: {err:?}"
+            "returned something other than ArchiveError: {err:?}"
         );
-        // 前提: 開くところは通っている（開けなければ `Io` で上の assert が別の理由で落ちる）。
+        // Premise: the open is getting through (if it could not open, the assert above would
+        // fail for a different reason with `Io`).
         assert!(
             provider
                 .exists(&truncated, Path::new("hello.txt"), None)
-                .expect("1 件目までは読める"),
-            "1 件目の hello.txt は切る前に在る"
+                .expect("readable up to the first entry"),
+            "the first entry hello.txt is there before the cut"
         );
     }
 
-    /// `classify` の振り分けを `Code` 全 variant で固定する。`EClose` 等は実ファイルでは
-    /// 作れない（読み口を差し替えられない）ので、ここが唯一の観測点。**`ERead` は書庫側
-    /// （`RARX_FATAL`）も混じるので `ArchiveError` 側**（PR#2148 レビュー P2）。`ERead` を
-    /// `Io` に足す変異で落ちる。
+    /// Pins the sorting of `classify` over every `Code` variant. `EClose` and the like cannot be
+    /// made with a real file (the reader cannot be swapped), so this is the only observation
+    /// point. **`ERead` is on the `ArchiveError` side because the archive side (`RARX_FATAL`) is
+    /// mixed in** (review P2 of PR#2148). It fails under a mutation that adds `ERead` to `Io`.
     ///
-    /// 鍵の 2 つ（`MissingPassword` / `BadPassword`）は第 3 の分類（#2151）。`when` は見ない
-    /// ——ヘッダー暗号化は `@Read`、ファイル暗号化は `@Process` で同じ code が立つので、
-    /// `When` 3 種すべてで同じ答えになることも固定する。
+    /// The two for keys (`MissingPassword` / `BadPassword`) are a third class (#2151). `when` is
+    /// not looked at — header encryption raises the same code at `@Read` and file encryption at
+    /// `@Process`, so it also pins that all 3 `When` kinds give the same answer.
     #[test]
     fn classify_maps_file_side_codes_to_io_password_codes_to_password_and_the_rest_to_archive_error()
      {
@@ -1364,16 +1423,16 @@ mod tests {
         }
     }
 
-    // ---- #2151: 暗号化書庫の鍵 ----
+    // ---- #2151: keys for encrypted archives ----
     //
-    // fixture は `unrar` 0.5.8 クレート同梱 `data/` の複製（WinRAR が無い環境で作れないため。
-    // #2150 の `rar5_single.rar` と同じ供給源）。どちらも `.gitignore` 1 件（18 B、
-    // `target\nCargo.lock\n`）を持つ:
+    // The fixtures are copies of `data/` bundled with the `unrar` 0.5.8 crate (because they
+    // cannot be made in an environment without WinRAR; the same source as `rar5_single.rar` of
+    // #2150). Both have one `.gitignore` (18 B, `target\nCargo.lock\n`):
     //
-    // - `rar5_encrypted_headers.rar` = `comment-hpw-password.rar`（RAR5、`-hp`、鍵 `password`）。
-    //   ヘッダーごと暗号化されており、鍵が無いと一覧も出ない。
-    // - `rar4_encrypted_files.rar` = `crypted.rar`（RAR4、`-p`、鍵 `unrar`）。ヘッダーは平文で
-    //   一覧は通り、本文を読むときだけ鍵が要る。
+    // - `rar5_encrypted_headers.rar` = `comment-hpw-password.rar` (RAR5, `-hp`, key `password`).
+    //   The headers are encrypted too, so without the key it cannot even be listed.
+    // - `rar4_encrypted_files.rar` = `crypted.rar` (RAR4, `-p`, key `unrar`). The headers are
+    //   plaintext so listing works, and the key is needed only when reading the body.
 
     const RAR5_HEADERS_KEY: &str = "password";
     const RAR4_FILES_KEY: &str = "unrar";
@@ -1389,13 +1448,14 @@ mod tests {
         RarArchiveProvider::new(store)
     }
 
-    /// **ヘッダー暗号化の rar は「鍵が要る」として返る。**
+    /// **A header-encrypted rar is returned as "a key is needed".**
     ///
-    /// 7z の `-mhe=on` と同じで一覧すら出せない形。`ArchiveError` に混ぜたままだと（#2141 の
-    /// `classify` がそうだった）、`archive://` を開けなかった合流点が尋ねる経路に乗せられず、
-    /// 「アーカイブエラー: Password for encrypted archive not specified」で終わる。
-    /// ルートの `exists` は書庫を開かずに「在る」と答え、子パスは「分からない」＝`Err` で
-    /// 上がる（#2127。ここで `Ok(false)` に畳むと `resolve` が `PathNotFound` へ潰す）。
+    /// Like 7z's `-mhe=on`, it is a form that cannot even be listed. If it stayed mixed into
+    /// `ArchiveError` (as `classify` of #2141 did), the merge point that failed to open
+    /// `archive://` could not put it on the asking route, and it would end with "Archive error:
+    /// Password for encrypted archive not specified". The root's `exists` answers "exists"
+    /// without opening the archive, and a child path comes up as "unknown" = `Err` (#2127;
+    /// folding it into `Ok(false)` here would make `resolve` flatten it into `PathNotFound`).
     #[test]
     fn a_header_encrypted_rar_reports_that_a_password_is_required() {
         let archive_path = fixture_path("rar5_encrypted_headers.rar");
@@ -1403,10 +1463,10 @@ mod tests {
 
         let err = provider
             .list_entries(&archive_path, None)
-            .expect_err("鍵なしで一覧できてしまった");
+            .expect_err("could list without a key");
         assert!(
             matches!(&err, AppError::ArchivePasswordRequired(name) if name == "rar5_encrypted_headers.rar"),
-            "ArchivePasswordRequired 以外で戻った: {err:?}"
+            "returned something other than ArchivePasswordRequired: {err:?}"
         );
         assert!(matches!(
             provider.list_directory(&archive_path, Path::new(""), None),
@@ -1415,7 +1475,7 @@ mod tests {
 
         assert!(
             provider.exists(&archive_path, Path::new(""), None).unwrap(),
-            "ルートが「無い」と答えると、鍵を尋ねる前に PathNotFound へ潰れる"
+            "if the root answers \"does not exist\", it collapses into PathNotFound before the key is asked"
         );
         assert!(matches!(
             provider.exists(&archive_path, Path::new(ENCRYPTED_ENTRY), None),
@@ -1427,11 +1487,13 @@ mod tests {
         ));
     }
 
-    /// **預かっている鍵があれば、一覧も中身も読める。** 鍵は `Archive::with_password`
-    /// （`RARSetPassword`）で渡す。分類だけ直して受け渡しを忘れると、尋ねたのに渡す口が無く
-    /// 同じ失敗を繰り返す（Issue が「分類と受け渡しは一緒に入れる」とした理由）。
+    /// **If there is a stored key, both the listing and the contents can be read.** The key is
+    /// passed with `Archive::with_password` (`RARSetPassword`). If only the classification were
+    /// fixed and the hand-over forgotten, it would ask but have no way to pass the key, and
+    /// repeat the same failure (the reason the Issue said "put the classification and the
+    /// hand-over in together").
     ///
-    /// 預かりは書庫 1 つ単位——別の書庫の鍵は使わない。
+    /// A stored key is per archive — another archive's key is not used.
     #[test]
     fn a_stored_password_opens_a_header_encrypted_rar() {
         let archive_path = fixture_path("rar5_encrypted_headers.rar");
@@ -1439,7 +1501,7 @@ mod tests {
 
         let entries = provider
             .list_entries(&archive_path, None)
-            .expect("預かっている鍵で一覧できるべき");
+            .expect("should list with the stored key");
         assert_eq!(
             entries.iter().map(|e| e.path.as_str()).collect::<Vec<_>>(),
             vec![ENCRYPTED_ENTRY]
@@ -1452,11 +1514,11 @@ mod tests {
         assert_eq!(
             provider
                 .read_entry(&archive_path, Path::new(ENCRYPTED_ENTRY), None)
-                .expect("預かっている鍵で読めるべき"),
+                .expect("should read with the stored key"),
             ENCRYPTED_ENTRY_BODY
         );
 
-        // 同じ預かり所でも、鍵を預けていない別の書庫には効かない。
+        // Even in the same key store, it does not apply to another archive with no stored key.
         let other = fixture_path("rar4_encrypted_files.rar");
         assert!(matches!(
             provider.read_entry(&other, Path::new(ENCRYPTED_ENTRY), None),
@@ -1464,9 +1526,9 @@ mod tests {
         ));
     }
 
-    /// **間違った鍵は「違う」として返る。** RAR5 はパスワード検証値を持つので、libunrar が
-    /// `ERAR_BAD_PASSWORD` で区別してくれる。呼び出し側はこれで文言を出し分け、尋ね直す前に
-    /// 預かりを捨てる（`open_archive_password`）。
+    /// **A wrong key is returned as "incorrect".** RAR5 has a password check value, so libunrar
+    /// distinguishes it with `ERAR_BAD_PASSWORD`. The caller uses this to vary the wording, and
+    /// discards the stored key before asking again (`open_archive_password`).
     #[test]
     fn a_wrong_stored_password_reports_that_it_is_incorrect() {
         let archive_path = fixture_path("rar5_encrypted_headers.rar");
@@ -1474,10 +1536,10 @@ mod tests {
 
         let err = provider
             .list_entries(&archive_path, None)
-            .expect_err("違う鍵で一覧できてしまった");
+            .expect_err("could list with a wrong key");
         assert!(
             matches!(&err, AppError::ArchivePasswordIncorrect(name) if name == "rar5_encrypted_headers.rar"),
-            "ArchivePasswordIncorrect 以外で戻った: {err:?}"
+            "returned something other than ArchivePasswordIncorrect: {err:?}"
         );
         assert!(matches!(
             provider.read_entry(&archive_path, Path::new(ENCRYPTED_ENTRY), None),
@@ -1485,11 +1547,13 @@ mod tests {
         ));
     }
 
-    /// **ヘッダーが平文なら、鍵が無くても一覧は出る。** 本文を読むときだけ「鍵が要る」になり、
-    /// 預ければ読める（展開モードの入口 `open_for_processing` にも鍵が届いている）。
+    /// **If the headers are plaintext, the listing appears even without a key.** Only reading the
+    /// body becomes "a key is needed", and it can be read once a key is stored (the key reaches
+    /// the extraction-mode entry `open_for_processing` too).
     ///
-    /// 「rar は鍵が無いと何も見えない」と一般化しないための境界。この形は一覧が通るので
-    /// 鍵を尋ねる合流点に届かず、rar は展開対象外なので鍵を入れる導線が無い（docs に明記）。
+    /// A boundary so as not to generalize into "a rar shows nothing without a key". In this form
+    /// the listing goes through, so it never reaches the merge point that asks for the key, and
+    /// since rar is not extracted there is no route to put a key in (stated in the docs).
     #[test]
     fn a_file_only_encrypted_rar_still_lists_its_entries() {
         let archive_path = fixture_path("rar4_encrypted_files.rar");
@@ -1497,7 +1561,7 @@ mod tests {
 
         let entries = provider
             .list_entries(&archive_path, None)
-            .expect("ヘッダーが平文なら鍵なしで一覧できるべき");
+            .expect("plaintext headers should list without a key");
         assert_eq!(
             entries.iter().map(|e| e.path.as_str()).collect::<Vec<_>>(),
             vec![ENCRYPTED_ENTRY]
@@ -1516,17 +1580,19 @@ mod tests {
         assert_eq!(
             provider
                 .read_entry(&archive_path, Path::new(ENCRYPTED_ENTRY), None)
-                .expect("預かっている鍵で読めるべき"),
+                .expect("should read with the stored key"),
             ENCRYPTED_ENTRY_BODY
         );
     }
 
-    /// **RAR4 のファイル暗号化に誤鍵を渡した失敗は書庫側（`ArchiveError`）のまま。**
+    /// **A failure of passing a wrong key to RAR4 file encryption stays on the archive side
+    /// (`ArchiveError`).**
     ///
-    /// RAR4 はパスワード検証値を持たず、誤鍵は復号結果の CRC 不一致＝`ERAR_BAD_DATA` にしか
-    /// ならない。壊れた書庫と区別できないので「パスワードが違います」にしない——#1397 の
-    /// 「正しい鍵で壊れた書庫を鍵のせいにすると同じ鍵を入れ続ける限り終わらない」の規則。
-    /// `BadData` を `ArchivePasswordIncorrect` へ読み替える変更で落ちる。
+    /// RAR4 has no password check value, and a wrong key can only be a CRC mismatch of the
+    /// decryption result = `ERAR_BAD_DATA`. It cannot be told apart from a broken archive, so it
+    /// is not made "Incorrect password" — the rule of #1397, "blaming a broken archive with the
+    /// correct key on the key never ends as long as the same key is entered". It fails under a
+    /// change that reads `BadData` as `ArchivePasswordIncorrect`.
     #[test]
     fn a_wrong_key_on_a_rar4_file_only_archive_reads_as_damage() {
         let archive_path = fixture_path("rar4_encrypted_files.rar");
@@ -1534,27 +1600,29 @@ mod tests {
 
         let err = provider
             .read_entry(&archive_path, Path::new(ENCRYPTED_ENTRY), None)
-            .expect_err("違う鍵で読めてしまった");
+            .expect_err("could read with a wrong key");
         assert!(
             matches!(err, AppError::ArchiveError(_)),
-            "RAR4 の誤鍵は破損と区別できないので ArchiveError のまま: {err:?}"
+            "a RAR4 wrong key cannot be told apart from damage, so it stays ArchiveError: {err:?}"
         );
     }
 
-    /// **ACP に表せない文字を含む鍵は「違う」として返り、UI が預かりを捨てて尋ね直せる**
-    /// （PR#2176 レビュー P2）。
+    /// **A key containing a character the ACP cannot represent is returned as "incorrect", and
+    /// the UI can discard the stored key and ask again** (review P2 of PR#2176).
     ///
-    /// `RARSetPassword(char*)` は libunrar 側で `CP_ACP` として読まれるので、絵文字のように
-    /// ACP に無い文字は渡しようがない。best-fit で似た文字に落とすと黙って別の鍵になる。
-    /// `ArchiveError` にすると UI の破棄経路（`open_archive_password` は
-    /// `ArchivePasswordIncorrect` のときだけ捨てる）に乗らず、打ち間違えた値がその書庫に
-    /// セッション中ずっと貼り付いて正しい鍵を入れ直せない。
+    /// `RARSetPassword(char*)` is read as `CP_ACP` on the libunrar side, so a character that is
+    /// not in the ACP, such as emoji, cannot be passed. Falling to a similar character by
+    /// best-fit would silently become a different key. If it were `ArchiveError`, it would not
+    /// ride on the UI's discard route (`open_archive_password` discards only on
+    /// `ArchivePasswordIncorrect`), and the mistyped value would stick to that archive for the
+    /// whole session and the correct key could not be entered again.
     ///
-    /// 材料は **RAR4 のファイル暗号化**にする——RAR5 ヘッダー暗号化だと、UTF-8 のまま渡す変異でも
-    /// libunrar の `BadPassword` → `Incorrect` になって見分けが付かない。RAR4 は誤鍵が `BadData`
-    /// （`ArchiveError`）なので、`Incorrect` で戻るのは変換の段で止めたときだけ。ACP が UTF-8
-    /// （65001）の環境では表せない文字が無いので、この境界は現れない（`encode` の単体テストが
-    /// 変換そのものを固定している）。
+    /// The material is **RAR4 file encryption** — with RAR5 header encryption, even a mutation
+    /// that passes UTF-8 as is would become libunrar's `BadPassword` → `Incorrect` and could not
+    /// be told apart. In RAR4 a wrong key is `BadData` (`ArchiveError`), so it returns
+    /// `Incorrect` only when stopped at the conversion step. In an environment where the ACP is
+    /// UTF-8 (65001) there is no character that cannot be represented, so this boundary does not
+    /// appear (the unit test of `encode` pins the conversion itself).
     #[test]
     fn a_key_the_system_code_page_cannot_carry_is_reported_as_incorrect_so_the_ui_discards_it() {
         let acp = unsafe { windows::Win32::Globalization::GetACP() };
@@ -1566,12 +1634,12 @@ mod tests {
 
         let err = provider
             .read_entry(&archive_path, Path::new(ENCRYPTED_ENTRY), None)
-            .expect_err("表せない鍵で読めてしまった");
+            .expect_err("could read with an unrepresentable key");
         assert!(
             matches!(&err, AppError::ArchivePasswordIncorrect(name) if name == "rar4_encrypted_files.rar"),
-            "ArchivePasswordIncorrect 以外で戻った: {err:?}"
+            "returned something other than ArchivePasswordIncorrect: {err:?}"
         );
-        // ヘッダー暗号化でも同じ段で止まる（一覧の入口）。
+        // Header encryption also stops at the same step (the listing entry).
         let header_encrypted = fixture_path("rar5_encrypted_headers.rar");
         let provider = provider_with_key(&header_encrypted, "pass\u{1F511}word");
         assert!(matches!(
@@ -1580,13 +1648,14 @@ mod tests {
         ));
     }
 
-    // ---- #2150: 本文の途中で切れた書庫 ----
+    // ---- #2150: an archive cut in the middle of a body ----
     //
-    // `test.rar`（RAR4、170 B）のブロック配置:
-    //   0x00 marker / 0x07 main / 0x14 hello.txt header（本文 0x3d..0x48）/ 0x48 folder /
-    //   0x6e folder/inner.txt header（本文 0x9e..0xa3）/ 0xa3 ENDARC（..0xaa）
-    // `rar5_single.rar`（RAR5、100 B。unrar 0.5.8 クレート同梱 `data/solid.rar` の複製）:
-    //   0x00 marker / 0x08 main / 0x17 .gitignore header（本文 0x3c..0x5c）/ 0x5c ENDARC（..0x64）
+    // Block layout of `test.rar` (RAR4, 170 B):
+    //   0x00 marker / 0x07 main / 0x14 hello.txt header (body 0x3d..0x48) / 0x48 folder /
+    //   0x6e folder/inner.txt header (body 0x9e..0xa3) / 0xa3 ENDARC (..0xaa)
+    // `rar5_single.rar` (RAR5, 100 B; a copy of `data/solid.rar` bundled with the unrar 0.5.8
+    // crate):
+    //   0x00 marker / 0x08 main / 0x17 .gitignore header (body 0x3c..0x5c) / 0x5c ENDARC (..0x64)
 
     fn truncated_copy(dir: &Path, name: &str, len: usize) -> PathBuf {
         let whole = std::fs::read(fixture_path(name)).expect("fixture");
@@ -1599,10 +1668,11 @@ mod tests {
         walk_blocks(&mut std::io::Cursor::new(bytes), bytes.len() as u64).expect("walk")
     }
 
-    /// `walk_blocks` は libunrar の `UnexpEndArcMsg` と同じ規則（`NextBlockPos > ArcSize`）を
-    /// RAR4 で再現する。本文途中（0x42）・ヘッダー途中（0x55）・本文欠落（0x9e）・ENDARC 途中
-    /// （0xa6）は `Truncated`、ブロック境界ちょうど（0x48 / 0xa3）は libunrar 同様に `Complete`。
-    /// 境界判定を `>=` にする変異・ENDARC を要求する変異で落ちる。
+    /// `walk_blocks` reproduces, for RAR4, the same rule as libunrar's `UnexpEndArcMsg`
+    /// (`NextBlockPos > ArcSize`). A cut in the middle of a body (0x42), in the middle of a
+    /// header (0x55), with the body missing (0x9e), or in the middle of ENDARC (0xa6) is
+    /// `Truncated`, and exactly on a block boundary (0x48 / 0xa3) is `Complete`, as in libunrar.
+    /// It fails under a mutation that makes the boundary check `>=` and one that requires ENDARC.
     #[test]
     fn walk_blocks_reproduces_unrar_end_of_archive_rule_for_rar4() {
         let whole = std::fs::read(fixture_path("test.rar")).expect("fixture");
@@ -1625,8 +1695,9 @@ mod tests {
         }
     }
 
-    /// 同じ規則を RAR5 で。`vint DataSize` を読まない変異（本文欠落 0x3c が `Complete` になる）・
-    /// 先頭 7 バイト未満を `Complete` にする変異（ENDARC 途中 0x60）で落ちる。
+    /// The same rule for RAR5. It fails under a mutation that does not read `vint DataSize` (a
+    /// missing body at 0x3c becomes `Complete`) and one that makes fewer than 7 leading bytes
+    /// `Complete` (a cut in the middle of ENDARC at 0x60).
     #[test]
     fn walk_blocks_reproduces_unrar_end_of_archive_rule_for_rar5() {
         let whole = std::fs::read(fixture_path("rar5_single.rar")).expect("fixture");
@@ -1647,8 +1718,9 @@ mod tests {
         }
     }
 
-    /// RAR4 の `LHD_LARGE` は本文サイズの上位 32 bit を属性の後ろに置く。上位を無視する変異では
-    /// `block_end` が `1 << 32` 小さくなって落ちる。
+    /// RAR4's `LHD_LARGE` puts the upper 32 bits of the body size after the attributes. Under a
+    /// mutation that ignores the upper bits, `block_end` becomes smaller by `1 << 32` and it
+    /// fails.
     #[test]
     fn walk_blocks_counts_the_high_pack_size_of_large_rar4_entries() {
         let mut bytes = Vec::new();
@@ -1668,7 +1740,7 @@ mod tests {
         header.push(0x30);
         header.extend_from_slice(&1u16.to_le_bytes());
         header.extend_from_slice(&[0; 4]);
-        assert_eq!(header.len(), 32, "HIGH_PACK_SIZE はオフセット 32");
+        assert_eq!(header.len(), 32, "HIGH_PACK_SIZE is at offset 32");
         header.extend_from_slice(&1u32.to_le_bytes());
         header.extend_from_slice(&0u32.to_le_bytes());
         header.push(b'a');
@@ -1684,10 +1756,10 @@ mod tests {
         );
     }
 
-    /// RAR4 の `LONG_BLOCK`（0x8000）を本文サイズとして足すのは libunrar の `default` 分岐に落ちる
-    /// 種別だけ。main header のオフセット 7 は `PosAV` なので、そこを本文サイズと読む変異では
-    /// ENDARC までしか無い書庫が `Truncated` になって落ちる（libunrar が受け入れる書庫を
-    /// 偽陽性にしない、の固定）。
+    /// RAR4's `LONG_BLOCK` (0x8000) is added as a body size only for kinds that fall to
+    /// libunrar's `default` branch. The main header's offset 7 is `PosAV`, so under a mutation
+    /// that reads it as a body size, an archive that has nothing past ENDARC becomes `Truncated`
+    /// and fails (pinning that an archive libunrar accepts is not made a false positive).
     #[test]
     fn walk_blocks_ignores_long_block_on_headers_unrar_handles_specially() {
         let mut bytes = Vec::new();
@@ -1699,15 +1771,16 @@ mod tests {
         assert_eq!(layout_of(&bytes), Layout::Complete);
     }
 
-    /// 暗号化ヘッダー（RAR4 main header の `MHD_PASSWORD`、RAR5 の暗号化ヘッダー type 4）は
-    /// 以降のヘッダーを読めないので判定しない。暗号化を無視して読み進める変異では、後続の
-    /// 暗号文をヘッダーとして解釈して `Truncated` を返しうるので落ちる。
+    /// An encrypted header (`MHD_PASSWORD` of the RAR4 main header, RAR5's encrypted header
+    /// type 4) makes the following headers unreadable, so it is not judged. Under a mutation
+    /// that ignores the encryption and reads on, the following ciphertext could be interpreted
+    /// as a header and return `Truncated`, so it fails.
     #[test]
     fn walk_blocks_does_not_judge_encrypted_headers() {
         let mut rar4 = Vec::new();
         rar4.extend_from_slice(&RAR4_MARKER);
         rar4.extend_from_slice(&[0, 0, 0x73, 0x80, 0x00, 13, 0, 0, 0, 0, 0, 0, 0]);
-        rar4.extend_from_slice(&[0xff; 24]); // 暗号化されたヘッダーの代役
+        rar4.extend_from_slice(&[0xff; 24]); // stand-in for the encrypted headers
         assert_eq!(
             layout_of(&rar4),
             Layout::Unverifiable("rar4 encrypted headers")
@@ -1715,7 +1788,7 @@ mod tests {
 
         let mut rar5 = Vec::new();
         rar5.extend_from_slice(&RAR5_MARKER);
-        // CRC / size 4 / type 4 (crypt) / flags 0 / version 0 / enc flags 0 、続きは暗号文
+        // CRC / size 4 / type 4 (crypt) / flags 0 / version 0 / enc flags 0, then ciphertext
         rar5.extend_from_slice(&[0, 0, 0, 0, 4, 4, 0, 0, 0]);
         rar5.extend_from_slice(&[0xff; 24]);
         assert_eq!(
@@ -1729,11 +1802,12 @@ mod tests {
         );
     }
 
-    /// **本文の途中で切れた書庫は部分一覧を `Ok` にしない**（#2150）。libunrar は `hello.txt` の
-    /// 本文途中で終わる書庫を `ERAR_END_ARCHIVE` で正常終了させるので、切断以降の
-    /// `folder/inner.txt` が `Ok(false)`（「確かに無い」）に化けていた。`ensure_not_truncated`
-    /// の呼び出しをどれか 1 本外すと、その経路が落ちる。見つかった側の `exists("hello.txt")` は
-    /// 書庫を再度開かずに `Ok(true)` のまま。
+    /// **An archive cut in the middle of a body does not make a partial listing `Ok`** (#2150).
+    /// libunrar ends an archive that stops in the middle of `hello.txt`'s body normally with
+    /// `ERAR_END_ARCHIVE`, so `folder/inner.txt` after the cut had turned into `Ok(false)`
+    /// ("certainly not there"). If any one call of `ensure_not_truncated` is removed, that route
+    /// fails. On the found side, `exists("hello.txt")` stays `Ok(true)` without reopening the
+    /// archive.
     #[test]
     fn a_body_truncated_rar_is_an_archive_error_not_a_partial_listing() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1742,44 +1816,44 @@ mod tests {
 
         let err = provider
             .list_entries(&truncated, None)
-            .expect_err("list_entries: 部分一覧が Ok で返った");
+            .expect_err("list_entries: a partial listing was returned as Ok");
         assert!(matches!(err, AppError::ArchiveError(_)), "{err:?}");
 
         let err = provider
             .list_directory(&truncated, Path::new(""), None)
-            .expect_err("list_directory: 部分一覧が Ok で返った");
+            .expect_err("list_directory: a partial listing was returned as Ok");
         assert!(matches!(err, AppError::ArchiveError(_)), "{err:?}");
 
         let err = provider
             .exists(&truncated, Path::new("folder/inner.txt"), None)
-            .expect_err("exists: 切断以降のエントリが Ok(false) になった");
+            .expect_err("exists: an entry after the cut became Ok(false)");
         assert!(matches!(err, AppError::ArchiveError(_)), "{err:?}");
 
         let err = provider
             .read_entry(&truncated, Path::new("folder/inner.txt"), None)
-            .expect_err("read_entry: 切断以降のエントリで成功した");
+            .expect_err("read_entry: succeeded on an entry after the cut");
         assert!(
             matches!(&err, AppError::ArchiveError(ErrorDetail::Raw(m)) if m.contains("truncated")),
-            "not found でなく truncated と言うべき: {err:?}"
+            "should say truncated, not not found: {err:?}"
         );
 
         assert!(
             provider
                 .exists(&truncated, Path::new("hello.txt"), None)
-                .expect("切断より前のエントリは在る"),
-            "hello.txt のヘッダーは切る前に在る"
+                .expect("an entry before the cut exists"),
+            "hello.txt's header is there before the cut"
         );
     }
 
-    /// RAR5 でも同じ。ファイルヘッダーの途中（0x25）と ENDARC の途中（0x60）で切れた書庫は
-    /// libunrar が `BadData` すら出さずに正常終了する（`ReadHeader50` は CRC より先に
-    /// `UnexpEndArcMsg` で返す）ので、ここが唯一の観測点。
+    /// The same for RAR5. An archive cut in the middle of a file header (0x25) or in the middle
+    /// of ENDARC (0x60) ends normally in libunrar without even a `BadData` (`ReadHeader50`
+    /// returns with `UnexpEndArcMsg` before the CRC), so this is the only observation point.
     #[test]
     fn a_body_truncated_rar5_is_an_archive_error() {
         let provider = RarArchiveProvider::default();
         let whole = provider
             .list_entries(&fixture_path("rar5_single.rar"), None)
-            .expect("無傷の RAR5 は読める");
+            .expect("an undamaged RAR5 can be read");
         assert_eq!(whole.len(), 1);
         assert_eq!(whole[0].name, ".gitignore");
 
@@ -1790,7 +1864,7 @@ mod tests {
                 .list_entries(&truncated, None)
                 .err()
                 .unwrap_or_else(|| {
-                    panic!("cut at {len:#x}: list_entries が部分一覧を Ok で返した")
+                    panic!("cut at {len:#x}: list_entries returned a partial listing as Ok")
                 });
             assert!(
                 matches!(err, AppError::ArchiveError(_)),
@@ -1799,7 +1873,7 @@ mod tests {
             let err = provider
                 .exists(&truncated, Path::new("missing"), None)
                 .err()
-                .unwrap_or_else(|| panic!("cut at {len:#x}: exists が Ok(false) を返した"));
+                .unwrap_or_else(|| panic!("cut at {len:#x}: exists returned Ok(false)"));
             assert!(
                 matches!(err, AppError::ArchiveError(_)),
                 "cut at {len:#x}: {err:?}"
@@ -1807,9 +1881,9 @@ mod tests {
         }
     }
 
-    /// **限界の固定**: ブロック境界ちょうどで切れた書庫（ENDARC だけ欠けた形）は libunrar が
-    /// RAR 1.5 の ENDARC 無し書庫と区別しないので、こちらも受け入れる。ENDARC を要求する変異で
-    /// 落ちる。
+    /// **Pinning the limit**: an archive cut exactly on a block boundary (the form missing only
+    /// ENDARC) is not distinguished by libunrar from a RAR 1.5 archive with no ENDARC, so we
+    /// accept it too. It fails under a mutation that requires ENDARC.
     #[test]
     fn a_rar_cut_exactly_at_a_block_boundary_is_still_accepted() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1817,22 +1891,23 @@ mod tests {
         let provider = RarArchiveProvider::default();
         let entries = provider
             .list_entries(&cut, None)
-            .expect("境界ちょうどの書庫は読める");
+            .expect("an archive cut exactly on a boundary can be read");
         assert_eq!(entries.len(), 3);
         assert!(
             !provider
                 .exists(&cut, Path::new("nonexistent"), None)
-                .expect("境界ちょうどの書庫は確かに無いと答えられる")
+                .expect("an archive cut exactly on a boundary can answer \"certainly not there\"")
         );
     }
 
-    // ---- #2122: 切断検出（`ensure_not_truncated`）の読み口は `ArchiveSource` ----
+    // ---- #2122: truncation detection (`ensure_not_truncated`) reads via `ArchiveSource` ----
 
-    /// **読み口の失敗を `ArchiveError` に潰す／`Unverifiable` に倒す変異で落ちる**。
-    /// `ensure_not_truncated_in` は `walk_blocks` の `io::Error` をそのまま `Io` へ包むので、
-    /// `ArchiveSource` が再開を使い切って返す最後の失敗の `raw_os_error` がそのまま出る。
-    /// 外側の `ensure_not_truncated` が素の `File::open` に戻る変異はここでは捕まらない——
-    /// それを止めるのは `tests/archive_source_open_scan_test.rs`。
+    /// **It fails under a mutation that flattens a reader failure into `ArchiveError` or drops
+    /// it to `Unverifiable`.** `ensure_not_truncated_in` wraps the `io::Error` of `walk_blocks`
+    /// into `Io` as it is, so the `raw_os_error` of the last failure that `ArchiveSource` returns
+    /// after using up its resumes comes out as it is. A mutation where the outer
+    /// `ensure_not_truncated` goes back to a bare `File::open` is not caught here — what stops
+    /// that is `tests/archive_source_open_scan_test.rs`.
     #[test]
     fn a_source_failure_during_the_truncation_check_is_reported_as_io() {
         use crate::infrastructure::local_filesystem::archive_source::testing::Script;
@@ -1841,25 +1916,26 @@ mod tests {
         let bytes = std::fs::read(fixture_path("test.rar")).expect("fixture");
         let code = ERROR_UNEXP_NET_ERR.0 as i32;
         let script = Script::new(bytes.clone());
-        // MAX_RETRIES (3) を超える回数——再開し続けても最後には諦める。
+        // More times than MAX_RETRIES (3) — even resuming again and again, it gives up in the end.
         for _ in 0..10 {
             script.schedule_read_failure(0, code);
         }
         let mut source = ArchiveSource::with_opener(script, std::time::Duration::ZERO, None)
-            .expect("open は成功する");
+            .expect("open succeeds");
 
         let err = ensure_not_truncated_in(&mut source, bytes.len() as u64, Path::new("test.rar"))
-            .expect_err("読み口が失敗し続けているのに判定できてしまった");
+            .expect_err("could judge though the reader keeps failing");
         assert!(
             matches!(&err, AppError::Io(e) if e.raw_os_error() == Some(code)),
-            "Io ではなく別の分類で戻った: {err:?}"
+            "returned with a class other than Io: {err:?}"
         );
     }
 
-    /// **一過性の失敗は開き直して再開すれば普通に判定できる**。
+    /// **A transient failure can be judged normally by reopening and resuming.**
     ///
-    /// `walk_blocks` はブロック境界へ `seek` して小さいヘッダーだけを読むので、本文中ほどの
-    /// 位置に read は来ない——最初の read（先頭 8 バイトの signature 判定、位置 0）に予定する。
+    /// `walk_blocks` seeks to block boundaries and reads only the small headers, so no read comes
+    /// at a position in the middle of a body — schedule it on the first read (the signature check
+    /// of the first 8 bytes, position 0).
     #[test]
     fn a_transient_source_failure_during_the_truncation_check_is_retried() {
         use crate::infrastructure::local_filesystem::archive_source::testing::Script;
@@ -1871,34 +1947,38 @@ mod tests {
         script.schedule_read_failure(0, code);
         let opens = script.opens.clone();
         let mut source = ArchiveSource::with_opener(script, std::time::Duration::ZERO, None)
-            .expect("open は成功する");
+            .expect("open succeeds");
 
         ensure_not_truncated_in(&mut source, bytes.len() as u64, Path::new("test.rar"))
-            .expect("一過性の失敗は再開して判定できるべき");
-        assert_eq!(opens.get(), 2, "初回 + 再開 1 回のはず");
+            .expect("a transient failure should be judged by resuming");
+        assert_eq!(opens.get(), 2, "should be the first open + 1 resume");
     }
 
-    // ---- #2640: 一括読み（read_entries_bounded） ----
+    // ---- #2640: bulk read (read_entries_bounded) ----
     //
-    // ソリッド・複数エントリの fixture は WinRAR が無い環境で作れないため、公開テストスイートから取得:
+    // The solid, multi-entry fixtures cannot be made in an environment without WinRAR, so they
+    // were taken from public test suites:
     //
-    // - `rar5_solid_multi.rar` = libarchive `libarchive/test/test_read_format_rar5_multiple_files_solid.rar.uu`
-    //   を uudecode したもの（BSD-2-Clause）。RAR5・ソリッド・`test1.bin`〜`test4.bin` の 4 件、
-    //   各 4096 B で中身は互いに違う。
-    // - `rar4_solid.rar` = rarfile `test/files/rar3-solid.rar`（ISC）。RAR4・ソリッド・`stest1.txt` /
-    //   `stest2.txt` の 2 件、各 2048 B。2 件目の圧縮本文は 14 B で、1 件目を展開した状態からしか
-    //   復号できない。
+    // - `rar5_solid_multi.rar` = libarchive's
+    //   `libarchive/test/test_read_format_rar5_multiple_files_solid.rar.uu` uudecoded
+    //   (BSD-2-Clause). RAR5, solid, 4 entries `test1.bin` to `test4.bin`, 4096 B each, with
+    //   contents that differ from one another.
+    // - `rar4_solid.rar` = rarfile's `test/files/rar3-solid.rar` (ISC). RAR4, solid, 2 entries
+    //   `stest1.txt` / `stest2.txt`, 2048 B each. The 2nd entry's compressed body is 14 B and
+    //   can be decoded only from the state after extracting the 1st.
 
     thread_local! {
-        /// このスレッドで `open_for_processing` が書庫を開いた回数（1 パスであることの観測点）。
+        /// The number of times `open_for_processing` opened an archive on this thread (the
+        /// observation point for being one pass).
         pub(super) static PROCESSING_OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-        /// このスレッドで一括読みが `skip_entry` を呼んだ回数（ソリッドでは本文の展開になる）。
+        /// The number of times the bulk read called `skip_entry` on this thread (in a solid
+        /// archive this means extracting the body).
         pub(super) static SKIPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
-    /// **残りの要求が無ければ、上限超過のエントリを skip しない**（PR#2736 P2）。ソリッドの skip は
-    /// 本文を展開するので、巨大な 1 件のために全体の展開を待つことになる。後ろに要求が残るときだけ
-    /// skip する（ソリッドの辞書を進める必要がある）。
+    /// **If there are no remaining requests, an over-the-limit entry is not skipped** (PR#2736
+    /// P2). A solid skip extracts the body, so we would wait for the whole extraction for one huge
+    /// entry. It skips only when requests remain after it (the solid dictionary has to advance).
     #[test]
     fn read_entries_bounded_does_not_skip_past_the_last_over_limit_entry() {
         let archive_path = fixture_path("rar5_solid_multi.rar");
@@ -1914,7 +1994,7 @@ mod tests {
         assert_eq!(
             SKIPS.with(|n| n.get()),
             0,
-            "最後の要求を決着させた後に skip した"
+            "skipped after settling the last request"
         );
 
         SKIPS.with(|n| n.set(0));
@@ -1933,14 +2013,14 @@ mod tests {
         assert_eq!(
             SKIPS.with(|n| n.get()),
             1,
-            "後ろに要求が残る test1 だけを skip するはず"
+            "should skip only test1, which has a request remaining after it"
         );
     }
 
     type Delivered = Vec<Result<Vec<u8>, AppError>>;
 
-    /// `read_entries_bounded` を呼び、**各添字にちょうど 1 回**届いたことを確かめて、添字順の結果と
-    /// 書庫を開いた回数を返す。
+    /// Calls `read_entries_bounded`, confirms it was delivered **exactly once to each index**,
+    /// and returns the results in index order and the number of times the archive was opened.
     fn read_batch(
         provider: &RarArchiveProvider,
         archive_path: &Path,
@@ -1953,23 +2033,25 @@ mod tests {
             (0..entries.len()).map(|_| None).collect();
         PROCESSING_OPENS.with(|n| n.set(0));
         provider.read_entries_bounded(archive_path, &paths, limit, cancel, &mut |i, r| {
-            assert!(slots[i].is_none(), "添字 {i} に 2 回届いた");
+            assert!(slots[i].is_none(), "delivered twice to index {i}");
             slots[i] = Some(r);
         });
         let opens = PROCESSING_OPENS.with(|n| n.get());
         let results = slots
             .into_iter()
             .enumerate()
-            .map(|(i, r)| r.unwrap_or_else(|| panic!("添字 {i} に届かなかった")))
+            .map(|(i, r)| r.unwrap_or_else(|| panic!("not delivered to index {i}")))
             .collect();
         (results, opens)
     }
 
-    /// **ソリッド RAR5 の要るエントリを、書庫を 1 回開くだけで読む。** 要求順は書庫内の順と逆でも、
-    /// 先頭の要らないエントリ（`test1.bin`）を飛ばしても、1 件ずつ読んだ値と一致する。
+    /// **Reads the needed entries of a solid RAR5 by opening the archive just once.** Even if the
+    /// request order is the reverse of the order in the archive, and even with the unneeded first
+    /// entry (`test1.bin`) skipped, the values match those read one at a time.
     ///
-    /// 既定実装（1 件ずつ）だと開く回数は要求件数ぶん（3）になる。値の一致は、`skip` がソリッドの
-    /// 展開状態を進めていなければ崩れる（後続の本文は先行エントリの辞書に依存する）。
+    /// With the default implementation (one at a time) the number of opens would be the number of
+    /// requests (3). The match of values breaks unless `skip` advances the solid extraction state
+    /// (later bodies depend on the dictionary of earlier entries).
     #[test]
     fn read_entries_bounded_reads_a_solid_rar5_in_one_pass() {
         let archive_path = fixture_path("rar5_solid_multi.rar");
@@ -1978,25 +2060,28 @@ mod tests {
 
         let (results, opens) = read_batch(&provider, &archive_path, &wanted, 1 << 20, None);
 
-        assert_eq!(opens, 1, "書庫を開き直している（1 パスでない）");
+        assert_eq!(opens, 1, "the archive is being reopened (not one pass)");
         let mut seen = Vec::new();
         for (name, result) in wanted.iter().zip(results) {
             let data = result.unwrap_or_else(|e| panic!("{name}: {e:?}"));
             let expected = provider
                 .read_entry(&archive_path, Path::new(name), None)
-                .expect("1 件読み");
+                .expect("single read");
             assert_eq!(data.len(), 4096, "{name}");
-            assert_eq!(data, expected, "{name} の中身が 1 件読みと違う");
+            assert_eq!(
+                data, expected,
+                "contents of {name} differ from the single read"
+            );
             assert!(
                 !seen.contains(&data),
-                "{name} が別エントリと同じ中身で届いた"
+                "{name} was delivered with the same contents as another entry"
             );
             seen.push(data);
         }
     }
 
-    /// RAR4 のソリッドでも、1 件目を飛ばして 2 件目だけを読める（2 件目の本文は 14 B で、
-    /// 1 件目の展開状態が無いと復号できない）。
+    /// With a solid RAR4 too, the 1st entry can be skipped and only the 2nd read (the 2nd body is
+    /// 14 B and cannot be decoded without the extraction state of the 1st).
     #[test]
     fn read_entries_bounded_reads_a_solid_rar4_entry_after_a_skipped_one() {
         let archive_path = fixture_path("rar4_solid.rar");
@@ -2012,13 +2097,14 @@ mod tests {
             data,
             provider
                 .read_entry(&archive_path, Path::new("stest2.txt"), None)
-                .expect("1 件読み")
+                .expect("single read")
         );
     }
 
-    /// **上限は一括読みでも保つ。** 申告展開サイズが `limit` を超えるエントリは読まずに
-    /// `ArchiveEntryTooLarge`（`read_entry_bounded` と同じ型）、上限内の他のエントリは読める。
-    /// ソリッドで超過エントリを飛ばしても走査は続く。
+    /// **The limit holds in a bulk read too.** An entry whose declared extracted size exceeds
+    /// `limit` is not read and gives `ArchiveEntryTooLarge` (the same type as
+    /// `read_entry_bounded`), and other entries within the limit can be read. The scan continues
+    /// even after skipping an over-the-limit entry in a solid archive.
     #[test]
     fn read_entries_bounded_keeps_the_limit_per_entry() {
         let provider = RarArchiveProvider::default();
@@ -2033,7 +2119,7 @@ mod tests {
         assert_eq!(opens, 1);
         assert!(
             matches!(&results[0], Err(AppError::ArchiveEntryTooLarge(name)) if name == "hello.txt"),
-            "11 B のエントリは上限 8 を超える: {:?}",
+            "an 11 B entry exceeds the limit of 8: {:?}",
             results[0]
         );
         assert_eq!(results[1].as_deref().expect("inner.txt"), b"Inner");
@@ -2051,7 +2137,8 @@ mod tests {
         }
     }
 
-    /// 書庫に無いエントリは「見つからない」、同じパスの重複要求はどの添字にも同じ内容が届く。
+    /// An entry not in the archive is "not found", and for duplicate requests of the same path the
+    /// same contents are delivered to every index.
     #[test]
     fn read_entries_bounded_reports_missing_entries_and_serves_duplicates() {
         let provider = RarArchiveProvider::default();
@@ -2072,12 +2159,13 @@ mod tests {
             results[1]
         );
         assert_eq!(
-            results[2].as_deref().expect("hello.txt (重複)"),
+            results[2].as_deref().expect("hello.txt (duplicate)"),
             b"Hello World"
         );
     }
 
-    /// 取り消し済みなら書庫を開かず、全添字へ `OperationCancelled`。
+    /// If already canceled, the archive is not opened and `OperationCancelled` goes to every
+    /// index.
     #[test]
     fn read_entries_bounded_cancelled_delivers_cancelled_to_every_index() {
         let cancel = AtomicBool::new(true);
@@ -2094,8 +2182,9 @@ mod tests {
         }
     }
 
-    /// 書庫全体の失敗は全添字へ同じ分類で届く: 開けない書庫は `Io`、鍵の無いヘッダー暗号化書庫は
-    /// `ArchivePasswordRequired`（尋ねる経路に乗る型のまま）。
+    /// A failure of the whole archive reaches every index with the same classification: an
+    /// archive that cannot be opened is `Io`, and a header-encrypted archive with no key is
+    /// `ArchivePasswordRequired` (kept as the type that rides on the asking route).
     #[test]
     fn read_entries_bounded_whole_archive_failure_reaches_every_index_once() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -2125,16 +2214,21 @@ mod tests {
         }
     }
 
-    /// **非ソリッドで 1 件の本文が壊れていても、他の件は読める。** 壊れた件にだけ `ArchiveError` を
-    /// 届け、書庫を開き直して残りを続ける（クレートの `read` は失敗でカーソルを消費する）。
+    /// **In a non-solid archive, even if one entry's body is broken, the others can be read.**
+    /// `ArchiveError` is delivered only to the broken one, and the archive is reopened to continue
+    /// with the rest (the crate's `read` consumes the cursor on failure).
     ///
-    /// `test.rar` の `hello.txt` は無圧縮で、本文 `Hello World` がオフセット 61 にある。1 バイト
-    /// 書き換えると CRC が合わなくなる。
+    /// `hello.txt` of `test.rar` is uncompressed, and its body `Hello World` is at offset 61.
+    /// Rewriting one byte makes the CRC mismatch.
     #[test]
     fn read_entries_bounded_damaged_entry_fails_only_itself() {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut bytes = std::fs::read(fixture_path("test.rar")).expect("fixture");
-        assert_eq!(&bytes[61..72], b"Hello World", "fixture の配置が変わった");
+        assert_eq!(
+            &bytes[61..72],
+            b"Hello World",
+            "the fixture's layout changed"
+        );
         bytes[61] = b'J';
         let damaged = dir.path().join("damaged.rar");
         std::fs::write(&damaged, &bytes).expect("write");
@@ -2153,9 +2247,10 @@ mod tests {
             results[0]
         );
         assert_eq!(results[1].as_deref().expect("inner.txt"), b"Inner");
-        assert_eq!(opens, 2, "破損 1 件で 1 回だけ開き直すはず");
+        assert_eq!(opens, 2, "should reopen only once for one corruption");
 
-        // 壊れた件で要求がすべて決着したなら、開き直さない（書庫内の順で最後の要求が壊れた形）。
+        // If all requests are settled by the broken one, do not reopen (the form where the last
+        // request in the archive's order is the broken one).
         let (results, opens) = read_batch(
             &RarArchiveProvider::default(),
             &damaged,
@@ -2168,17 +2263,22 @@ mod tests {
             "{:?}",
             results[0]
         );
-        assert_eq!(opens, 1, "決着済みなのに書庫を開き直した");
+        assert_eq!(
+            opens, 1,
+            "reopened the archive though everything was settled"
+        );
     }
 
-    /// **ソリッドで本文が壊れると、それより後ろの要求も失敗で届く**（誤った内容の `Ok` にならない）。
+    /// **When a body is broken in a solid archive, the requests after it also arrive as
+    /// failures** (it never becomes an `Ok` with wrong contents).
     ///
-    /// 壊れた件には `read` の失敗が届き、開き直した走査ではその件の `skip` が同じ破損で失敗して
-    /// 残りの全件へ届く——libunrar はソリッドの `RAR_SKIP` を展開して CRC を検査するため
-    /// （vendor の `extract.cpp`）。libunrar の更新でこの検査が省かれると、後続は壊れた辞書から
-    /// 展開した内容を `Ok` で受け取りうるので、ここで固定する。
+    /// The broken one receives the failure of `read`, and in the reopened scan the `skip` of that
+    /// entry fails on the same corruption and it reaches all the remaining ones — because
+    /// libunrar extracts a solid `RAR_SKIP` and checks the CRC (`extract.cpp` in vendor). If a
+    /// libunrar update omitted this check, later entries could receive, as `Ok`, contents
+    /// extracted from a broken dictionary, so it is pinned here.
     ///
-    /// `rar5_solid_multi.rar` の `test2.bin` の圧縮本文はオフセット 489 から 25 B。
+    /// The compressed body of `test2.bin` in `rar5_solid_multi.rar` is 25 B from offset 489.
     #[test]
     fn read_entries_bounded_damaged_solid_entry_fails_the_entries_after_it() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -2186,7 +2286,7 @@ mod tests {
         assert_eq!(
             bytes.len(),
             677,
-            "fixture が変わった（オフセットを測り直すこと）"
+            "the fixture changed (re-measure the offsets)"
         );
         bytes[489 + 10] ^= 0xFF;
         let damaged = dir.path().join("damaged_solid.rar");
@@ -2203,11 +2303,12 @@ mod tests {
         for (name, r) in ["test2.bin", "test4.bin"].iter().zip(&results) {
             assert!(matches!(r, Err(AppError::ArchiveError(_))), "{name}: {r:?}");
         }
-        assert_eq!(opens, 2, "破損 1 件で 1 回だけ開き直すはず");
+        assert_eq!(opens, 2, "should reopen only once for one corruption");
     }
 
-    /// 本文の途中で切れた書庫では、切断以降のエントリは「見つからない」でなく切断として返る
-    /// （#2150 の `ensure_not_truncated` を一括読みでも通す）。
+    /// For an archive cut in the middle of a body, entries after the cut are returned as a
+    /// truncation, not "not found" (the `ensure_not_truncated` of #2150 is also applied to the
+    /// bulk read).
     #[test]
     fn read_entries_bounded_reports_truncation_instead_of_not_found() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -2223,7 +2324,7 @@ mod tests {
 
         assert!(
             matches!(&results[0], Err(AppError::ArchiveError(ErrorDetail::Raw(m))) if m.contains("truncated")),
-            "not found でなく truncated と言うべき: {:?}",
+            "should say truncated, not not found: {:?}",
             results[0]
         );
     }

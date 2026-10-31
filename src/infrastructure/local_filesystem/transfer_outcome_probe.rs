@@ -1,30 +1,33 @@
-//! `IFileOperation` が**項目ごとの成否**をどこまで名乗るかを実際に測るライブ検証
-//! （#1904。`#[ignore]`・CI 非対象）。
+//! A live verification that measures how far `IFileOperation` reports the **success or failure
+//! of each item** (#1904. `#[ignore]`, not a CI target).
 //!
-//! # なぜ残すのか
+//! # Why it is kept
 //!
-//! `classify_post_item`（`win32_error_codes`）は「hr の重大度」と「`psinewlycreated` の有無」の
-//! 2 軸で項目の顛末を決めている。**これはシェルの非保証な実行時挙動に乗った規約**なので、
-//! 変わっていないことを直に確かめられる場所を用意しておく（`shell_action_delete_probe` と
-//! 同じ構え）。ユニットテスト側（`win32_error_codes::tests`）が固定しているのは、ここで
-//! 採った値がその後どう分類されるか——**値そのものの出どころはこのファイルにしか無い**。
+//! `classify_post_item` (`win32_error_codes`) decides the outcome of an item on 2 axes, "the
+//! severity of the hr" and "whether `psinewlycreated` is present". **This is a convention
+//! resting on the shell's unguaranteed runtime behavior**, so a place is provided where it can
+//! be confirmed directly that it has not changed (the same stance as
+//! `shell_action_delete_probe`). What the unit tests (`win32_error_codes::tests`) pin is how
+//! the values taken here are then classified — **the source of the values themselves exists
+//! only in this file**.
 //!
-//! # 測っていること
+//! # What it measures
 //!
-//! 1. スキップは**成功 HRESULT** で届き、`psinewlycreated` が来ない（＝重大度だけでは
-//!    運べたものと見分けられない）
-//! 2. 失敗は**エラー HRESULT** で届き、他の項目は運ばれる。1 件失敗しても
-//!    `PerformOperations()` は成功で返りうる（中断フラグだけが立つ）
-//! 3. **中断は「キャンセル」とは限らない**——利用者が「スキップ」を選んだときも立つ
-//! 4. 上書き確認でキャンセルすると `PerformOperations()` は `Err` を返す（＝#578 が
-//!    対象にしていた `Ok` ＋ 中断の腕には入らない）
-//! 5. Post イベントは**配下の葉まで**来る
-//! 6. **既存フォルダーへのマージでも器は実宛先を伴う**（＝偽のスキップにならない）
-//! 7. `FOF_NOERRORUI` を付けないとシェルがモーダルを出して止まる
+//! 1. A skip arrives with a **success HRESULT** and `psinewlycreated` does not come (= severity
+//!    alone cannot tell it from something that was transferred)
+//! 2. A failure arrives with an **error HRESULT** and the other items are transferred. Even if 1
+//!    item fails, `PerformOperations()` may return success (only the abort flag is set)
+//! 3. **An abort is not necessarily a "cancel"** — it is also set when the user chooses [Skip]
+//! 4. When the overwrite confirmation is canceled, `PerformOperations()` returns `Err` (= it does
+//!    not enter the `Ok` + abort arm that #578 targeted)
+//! 5. Post events come **down to the leaves underneath**
+//! 6. **Even when merging into an existing folder, the container is accompanied by an actual
+//!    destination** (= it does not become a false skip)
+//! 7. Without `FOF_NOERRORUI`, the shell shows a modal and stops
 //!
-//! `probe_error_ui_children` はアサートしない診断で、ボタンの id を洗い出すためのもの。
+//! `probe_error_ui_children` is a diagnostic without assertions, for finding the button ids.
 //!
-//! 実行:
+//! Run:
 //!
 //! ```text
 //! cargo test --lib transfer_outcome_probe -- --ignored --nocapture --test-threads=1
@@ -48,18 +51,19 @@ use windows::Win32::UI::Shell::{
 };
 use windows::core::{HRESULT, PCWSTR, Ref, Result, implement};
 
-/// 1 件ぶんの Post イベントの記録。
+/// The record of one Post event.
 #[derive(Debug, Clone)]
 struct Event {
     src: String,
-    /// `psinewlycreated`（空なら来なかった）。
+    /// `psinewlycreated` (empty if it did not come).
     newly: String,
     hr: u32,
 }
 
 impl Event {
-    /// このイベントを、**アプリと同じ写像**（`classify_post_item`）で分類する。
-    /// 分類器をここで書き直さないのは、プローブとアプリが別々の規約を持たないため。
+    /// Classifies this event with **the same mapping as the app** (`classify_post_item`).
+    /// The classifier is not rewritten here so that the probe and the app do not hold separate
+    /// conventions.
     fn verdict(&self) -> PostItemVerdict {
         classify_post_item(self.hr, !self.newly.is_empty())
     }
@@ -82,8 +86,8 @@ impl RecordingSink {
         let Ok(item) = item else {
             return String::new();
         };
-        // SAFETY: `item` は有効な IShellItem。返る PWSTR は CoTaskMemAlloc 由来で、
-        //         コピーが済んでから解放する。
+        // SAFETY: `item` is a valid IShellItem. The returned PWSTR comes from CoTaskMemAlloc and
+        //         is freed after the copy is done.
         let Ok(pw) = (unsafe { item.GetDisplayName(SIGDN_FILESYSPATH) }) else {
             return String::new();
         };
@@ -215,18 +219,18 @@ impl IFileOperationProgressSink_Impl for RecordingSink_Impl {
 
 fn shell_item(path: &Path) -> IShellItem {
     let wide = to_wide(path.as_os_str());
-    // SAFETY: `wide` は null 終端。実在するパスを解決する。
+    // SAFETY: `wide` is null-terminated. Resolves a path that exists.
     unsafe {
         SHCreateItemFromParsingName::<
             PCWSTR,
             Option<&windows::Win32::System::Com::IBindCtx>,
             IShellItem,
         >(PCWSTR(wide.as_ptr()), None)
-        .expect("宛先/出所を解決できること")
+        .expect("the destination/source can be resolved")
     }
 }
 
-/// 1 回の転送の結果。
+/// The result of one transfer.
 struct Run {
     events: Vec<Event>,
     result: windows::core::Result<()>,
@@ -234,14 +238,15 @@ struct Run {
 }
 
 impl Run {
-    /// 名前で 1 件引く。**最後のイベント**を返す——同じ項目に複数届く（`COPYENGINE_S_PENDING`
-    /// の後に本当の結末が来る）ので、最初を採ると保留の値で確定してしまう。
+    /// Looks up one by name. Returns **the last event** — several arrive for the same item
+    /// (the real conclusion comes after `COPYENGINE_S_PENDING`), so taking the first would settle
+    /// on the pending value.
     fn last(&self, name: &str) -> &Event {
         self.events
             .iter()
             .rev()
             .find(|e| e.name() == name)
-            .unwrap_or_else(|| panic!("{name} のイベントが 1 件も来ていない: {:?}", self.events))
+            .unwrap_or_else(|| panic!("no event came for {name}: {:?}", self.events))
     }
 
     fn dump(&self, title: &str) {
@@ -262,10 +267,11 @@ impl Run {
     }
 }
 
-/// `srcs` を `dest` へコピーし、Post イベントと `PerformOperations` の結果を返す。
+/// Copies `srcs` to `dest` and returns the Post events and the result of `PerformOperations`.
 fn run_copy(srcs: &[PathBuf], dest: &Path, flags: FILEOPERATION_FLAGS) -> Run {
     let events: Rc<RefCell<Vec<Event>>> = Rc::new(RefCell::new(Vec::new()));
-    // SAFETY: COM は呼び出し側が初期化済み。以下はすべて同スレッドで完結する。
+    // SAFETY: COM is already initialized by the caller. Everything below completes within the
+    // same thread.
     unsafe {
         let op: IFileOperation =
             CoCreateInstance(&FileOperation, None, CLSCTX_ALL).expect("IFileOperation");
@@ -278,7 +284,7 @@ fn run_copy(srcs: &[PathBuf], dest: &Path, flags: FILEOPERATION_FLAGS) -> Run {
         let dst = shell_item(dest);
         for src in srcs {
             op.CopyItem(&shell_item(src), &dst, None, None)
-                .expect("CopyItem を queue できること");
+                .expect("CopyItem can be queued");
         }
         let result = op.PerformOperations();
         let aborted = op
@@ -297,7 +303,7 @@ fn run_copy(srcs: &[PathBuf], dest: &Path, flags: FILEOPERATION_FLAGS) -> Run {
     }
 }
 
-/// 出所 2 件・宛先 1 件（同名）の temp を組む。
+/// Builds a temp with 2 sources and 1 destination (same name).
 fn fixture(dst_name: &str) -> (tempfile::TempDir, PathBuf, PathBuf) {
     let tmp = tempfile::tempdir().expect("tempdir");
     let src = tmp.path().join("src");
@@ -309,18 +315,19 @@ fn fixture(dst_name: &str) -> (tempfile::TempDir, PathBuf, PathBuf) {
     (tmp, src, dst)
 }
 
-/// **OS の上書き確認ダイアログでキャンセルしたとき、シェルは何を返すのか。**
+/// **What does the shell return when the OS overwrite confirmation dialog is canceled?**
 ///
-/// ここが #578（`GetAnyOperationsAborted` で中断を拾う）が対象にしていた経路そのもの。
-/// #1904 は「中断＝キャンセル」の読み替えをやめたので、**この経路で利用者のキャンセルが
-/// 項目の顛末として届くのかどうか**を実測しないと、成功として返してしまう危険が残る
-/// （PR のセルフレビュー high 指摘）。
+/// This is the very route that #578 (picking up an abort with `GetAnyOperationsAborted`)
+/// targeted. #1904 dropped the reading "abort = cancel", so unless it is measured **whether the
+/// user's cancel on this route arrives as the outcome of an item**, a risk remains that it is
+/// returned as success (PR self-review high finding).
 ///
-/// `FOF_NOCONFIRMATION` を付けないので上書き確認が出る（`FOF_SILENT` は進捗を消すだけで、
-/// 確認 UI は独立。#1021）。**ダイアログのクラスも決め打たない**——エラー UI は `#32770`
-/// だったが、上書き確認は別物でありうる。まず何が出るかを見てから閉じる。
+/// `FOF_NOCONFIRMATION` is not set, so the overwrite confirmation appears (`FOF_SILENT` only
+/// hides the progress, and the confirmation UI is independent. #1021). **The class of the dialog
+/// is not hard-coded either** — the error UI was `#32770`, but the overwrite confirmation may be
+/// something else. First see what appears, then close it.
 #[test]
-#[ignore = "実 FS とシェルを動かすライブ検証"]
+#[ignore = "live verification that drives the real FS and the shell"]
 fn probe_cancelling_the_overwrite_confirmation() {
     use std::sync::mpsc;
     use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -330,7 +337,8 @@ fn probe_cancelling_the_overwrite_confirmation() {
     };
 
     let (_tmp, src, dst) = fixture("dup.txt");
-    // ok.txt も衝突させる（2 件とも確認が出る状態にして、キャンセルの効き方を見る）。
+    // Make ok.txt collide too (put both items into a state where the confirmation appears, and
+    // see how the cancel takes effect).
     std::fs::write(dst.join("dup.txt"), b"dst").unwrap();
     std::fs::write(dst.join("ok.txt"), b"dst").unwrap();
 
@@ -339,43 +347,50 @@ fn probe_cancelling_the_overwrite_confirmation() {
     let dst2 = dst.clone();
     let worker = std::thread::spawn(move || {
         let _com = ComScope::new();
-        // SAFETY: 現在のスレッド ID を取るだけ。
+        // SAFETY: only takes the current thread ID.
         let tid = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
         let _ = tid_tx.send(tid);
-        // **`FOF_NOCONFIRMATION` を付けない**＝既定の経路（上書き確認が出る）。
+        // **`FOF_NOCONFIRMATION` is not set** = the default route (the overwrite confirmation
+        // appears).
         run_copy(&srcs, &dst2, FOF_SILENT)
     });
 
-    let tid = tid_rx.recv().expect("worker のスレッド ID");
+    let tid = tid_rx.recv().expect("thread ID of the worker");
     let closed = std::cell::Cell::new(false);
     crate::tests::wait::until(
         || {
             let mut prev: Option<HWND> = None;
             loop {
-                // クラスを決め打たずに全トップレベルを走査し、このワーカーのものを拾う。
-                // SAFETY: 親 None ＝ トップレベルの列挙。`prev` は直前に得たウィンドウ。
+                // Scan all top-level windows without hard-coding the class, and pick up this
+                // worker's.
+                // SAFETY: parent None = enumeration of top-level windows. `prev` is the window
+                // obtained just before.
                 match unsafe { FindWindowExW(None, prev, PCWSTR::null(), PCWSTR::null()) } {
                     Ok(h) if !h.is_invalid() => {
-                        // SAFETY: `h` は有効なウィンドウ。
+                        // SAFETY: `h` is a valid window.
                         if unsafe { GetWindowThreadProcessId(h, None) } == tid {
-                            // 文言が載るまで少し待つ（生成直後は空のことがある）。
+                            // Wait a little until the text is filled in (it may be empty right
+                            // after creation).
                             std::thread::sleep(std::time::Duration::from_millis(500));
                             let mut cls = [0u16; 128];
                             let mut txt = [0u16; 512];
-                            // SAFETY: 固定長バッファを呼び出しの間だけ渡す。
+                            // SAFETY: fixed-length buffers are passed only for the duration of
+                            // the call.
                             let (cls_len, txt_len) = unsafe {
                                 (GetClassNameW(h, &mut cls), GetWindowTextW(h, &mut txt))
                             };
                             println!(
-                                "\n=== 上書き確認ダイアログ ===\n  class={:?} title={:?}",
+                                "\n=== overwrite confirmation dialog ===\n  class={:?} title={:?}",
                                 String::from_utf16_lossy(&cls[..cls_len.max(0) as usize]),
                                 String::from_utf16_lossy(&txt[..txt_len.max(0) as usize]),
                             );
-                            // 子も洗い出す（次に「どのボタンを押すか」を決めるための材料）。
+                            // Dig out the children too (the material for deciding "which button
+                            // to press" next).
                             let mut child: Option<HWND> = None;
                             let mut seen = 0;
                             while seen < 48 {
-                                // SAFETY: `h` は有効。`child` は直前に得た子。
+                                // SAFETY: `h` is valid. `child` is the child obtained just
+                                // before.
                                 let next = unsafe {
                                     FindWindowExW(Some(h), child, PCWSTR::null(), PCWSTR::null())
                                 };
@@ -383,7 +398,8 @@ fn probe_cancelling_the_overwrite_confirmation() {
                                     Ok(c) if !c.is_invalid() => {
                                         let mut ccls = [0u16; 128];
                                         let mut ctxt = [0u16; 512];
-                                        // SAFETY: 固定長バッファを呼び出しの間だけ渡す。
+                                        // SAFETY: fixed-length buffers are passed only for the
+                                        // duration of the call.
                                         let (a, b, id) = unsafe {
                                             (
                                                 GetClassNameW(c, &mut ccls),
@@ -402,8 +418,10 @@ fn probe_cancelling_the_overwrite_confirmation() {
                                     _ => break,
                                 }
                             }
-                            // **閉じる＝キャンセル**。押すボタンを綴りで決め打たない。
-                            // SAFETY: `h` は有効。モーダルループの外からなので Post。
+                            // **Closing = cancel.** The button to press is not hard-coded by its
+                            // spelling.
+                            // SAFETY: `h` is valid. It comes from outside the modal loop, so
+                            // Post.
                             unsafe {
                                 let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
                             }
@@ -417,18 +435,18 @@ fn probe_cancelling_the_overwrite_confirmation() {
             }
             closed.get() || worker.is_finished()
         },
-        "上書き確認ダイアログ、または転送の完了",
+        "the overwrite confirmation dialog, or the completion of the transfer",
     );
     let run = worker.join().expect("worker");
     run.dump("cancelled overwrite confirmation");
-    println!("  ダイアログを閉じたか: {}", closed.get());
+    println!("  whether the dialog was closed: {}", closed.get());
     println!(
-        "  宛先 ok.txt の中身: {:?}  dup.txt の中身: {:?}",
+        "  contents of destination ok.txt: {:?}  contents of dup.txt: {:?}",
         std::fs::read_to_string(dst.join("ok.txt")).unwrap_or_default(),
         std::fs::read_to_string(dst.join("dup.txt")).unwrap_or_default(),
     );
     println!(
-        "  キャンセルを項目の顛末から見分けられるか: {}",
+        "  whether the cancel can be told apart from the outcomes of the items: {}",
         run.events
             .iter()
             .any(|e| e.verdict() == PostItemVerdict::Failed
@@ -436,26 +454,27 @@ fn probe_cancelling_the_overwrite_confirmation() {
     );
 }
 
-/// **失敗した項目はエラー HRESULT で名乗り、実宛先は来ない。他の項目は運ばれる。**
+/// **A failed item is reported with an error HRESULT, and no actual destination comes. The other
+/// items are transferred.**
 ///
-/// `PerformOperations()` が `Ok` を返しうるのがここの肝——中断フラグだけが立つので、
-/// それを一律「キャンセル」と読むと**排他ロック 1 件が「キャンセルされました」に化ける**
-/// （#1904 で直した現行の穴）。
+/// The crux here is that `PerformOperations()` can return `Ok` — only the abort flag is set, so
+/// reading that uniformly as "cancel" would make **a single exclusive lock turn into "canceled"**
+/// (the hole in the then-current code that #1904 fixed).
 #[test]
-#[ignore = "実 FS とシェルを動かすライブ検証"]
+#[ignore = "live verification that drives the real FS and the shell"]
 fn probe_a_failed_item_is_reported_while_others_are_transferred() {
     let _com = ComScope::new();
     let (_tmp, src, dst) = fixture("locked.txt");
     std::fs::write(dst.join("locked.txt"), b"dst").unwrap();
 
-    // 宛先の locked.txt を共有無しで開いたままにする＝この 1 件だけが失敗する。
+    // Keep the destination's locked.txt open without sharing = only this one item fails.
     use std::os::windows::fs::OpenOptionsExt;
     let _hold = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .share_mode(0)
         .open(dst.join("locked.txt"))
-        .expect("宛先を排他で開けること");
+        .expect("the destination can be opened exclusively");
 
     let run = run_copy(
         &[src.join("ok.txt"), src.join("locked.txt")],
@@ -467,35 +486,41 @@ fn probe_a_failed_item_is_reported_while_others_are_transferred() {
     assert_eq!(
         run.last("locked.txt").verdict(),
         PostItemVerdict::Failed,
-        "排他ロックされた宛先への転送は失敗として届くこと"
+        "a transfer to an exclusively locked destination must arrive as a failure"
     );
     assert!(
         run.last("locked.txt").newly.is_empty(),
-        "失敗した項目に実宛先は付かない"
+        "a failed item gets no actual destination"
     );
     assert_eq!(
         run.last("ok.txt").verdict(),
         PostItemVerdict::Transferred,
-        "他の項目は運ばれること"
+        "the other items must be transferred"
     );
-    assert!(dst.join("ok.txt").exists(), "運ばれた項目は宛先にあること");
-    // **ここが「中断＝キャンセル」と読めない根拠**。
+    assert!(
+        dst.join("ok.txt").exists(),
+        "a transferred item must be in the destination"
+    );
+    // **This is the basis for why it cannot be read as "abort = cancel".**
     assert!(
         run.result.is_ok(),
-        "1 件失敗しても PerformOperations は成功で返りうる: {:?}",
+        "even if 1 item fails, PerformOperations may return success: {:?}",
         run.result
     );
-    assert!(run.aborted, "項目の失敗でも中断フラグは立つ");
+    assert!(
+        run.aborted,
+        "the abort flag is set even for an item failure"
+    );
 }
 
-/// **スキップは成功 HRESULT で届く。** `hr.is_err()` だけで判定すると「運べた」側へ落ちる
-/// ——実宛先が来ないことでしか見分けられない。
+/// **A skip arrives with a success HRESULT.** If decided by `hr.is_err()` alone it falls to the
+/// "transferred" side — it can be told apart only by the actual destination not coming.
 #[test]
-#[ignore = "実 FS とシェルを動かすライブ検証"]
+#[ignore = "live verification that drives the real FS and the shell"]
 fn probe_a_skipped_item_arrives_as_a_success_code_without_a_destination() {
     let _com = ComScope::new();
     let (_tmp, src, dst) = fixture("old.txt");
-    // 宛先を src より後に書いて新しくする。
+    // Write the destination after src to make it newer.
     std::thread::sleep(std::time::Duration::from_millis(1500));
     std::fs::write(dst.join("old.txt"), b"dst-newer").unwrap();
 
@@ -510,32 +535,36 @@ fn probe_a_skipped_item_arrives_as_a_success_code_without_a_destination() {
     assert_eq!(
         skipped.verdict(),
         PostItemVerdict::Skipped,
-        "「新しい方を残す」で外れた項目はスキップとして届くこと"
+        "an item excluded by \"Keep the newer one\" must arrive as a skip"
     );
     assert_eq!(
         skipped.hr & 0x8000_0000,
         0,
-        "スキップは**成功** HRESULT で届く（0x{:08X}）",
+        "a skip arrives with a **success** HRESULT (0x{:08X})",
         skipped.hr
     );
-    assert!(skipped.newly.is_empty(), "スキップに実宛先は付かない");
+    assert!(
+        skipped.newly.is_empty(),
+        "a skip gets no actual destination"
+    );
     assert_eq!(
         std::fs::read_to_string(dst.join("old.txt")).unwrap(),
         "dst-newer",
-        "既存が残っていること"
+        "the existing one must remain"
     );
-    // **スキップでは中断フラグすら立たない。** ここが「一覧を出さないと何も残らない」の根拠。
+    // **Even the abort flag is not set on a skip.** This is the basis for "nothing remains unless
+    // a list is shown".
     assert!(run.result.is_ok());
     assert!(
         !run.aborted,
-        "スキップは中断ではない＝呼び出し側からは完全な成功に見える"
+        "a skip is not an abort = it looks like a complete success from the caller"
     );
 }
 
-/// **Post イベントは配下の葉まで来る。** 来るからこそ、フォルダーの中で 1 件だけ失敗した
-/// ケースをその葉の名前で一覧に出せる。
+/// **Post events come down to the leaves underneath.** Because they come, a case where only 1
+/// item inside a folder failed can be shown in the list by the name of that leaf.
 #[test]
-#[ignore = "実 FS とシェルを動かすライブ検証"]
+#[ignore = "live verification that drives the real FS and the shell"]
 fn probe_events_arrive_for_descendants() {
     let _com = ComScope::new();
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -557,15 +586,16 @@ fn probe_events_arrive_for_descendants() {
         assert_eq!(
             run.last(name).verdict(),
             PostItemVerdict::Transferred,
-            "{name} のイベントが届くこと（トップレベルだけではない）"
+            "the event for {name} must arrive (not only the top level)"
         );
     }
 }
 
-/// エラー UI の子ウィンドウ（クラス・文言・id）を洗い出すための診断。**押す前に何があるかを
-/// 見る**——ボタンの綴りや id を決め打つと、押したつもりで別のものを押す。
+/// A diagnostic for digging out the child windows (class, text, id) of the error UI. **Look at
+/// what is there before pressing** — if the spelling or id of a button is hard-coded, you press
+/// something else thinking you pressed it.
 #[test]
-#[ignore = "実 FS とシェルを動かすライブ検証（診断用・アサートしない）"]
+#[ignore = "live verification that drives the real FS and the shell (diagnostic, no assertions)"]
 fn probe_error_ui_children() {
     use std::os::windows::fs::OpenOptionsExt;
     use std::sync::mpsc;
@@ -582,30 +612,31 @@ fn probe_error_ui_children() {
         .write(true)
         .share_mode(0)
         .open(dst.join("locked.txt"))
-        .expect("宛先を排他で開けること");
+        .expect("the destination can be opened exclusively");
 
     let (tid_tx, tid_rx) = mpsc::channel::<u32>();
     let srcs = vec![src.join("ok.txt"), src.join("locked.txt")];
     let dst2 = dst.clone();
     let worker = std::thread::spawn(move || {
         let _com = ComScope::new();
-        // SAFETY: 現在のスレッド ID を取るだけ。
+        // SAFETY: only takes the current thread ID.
         let tid = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
         let _ = tid_tx.send(tid);
         run_copy(&srcs, &dst2, FOF_SILENT | FOF_NOCONFIRMATION)
     });
 
-    let tid = tid_rx.recv().expect("worker のスレッド ID");
+    let tid = tid_rx.recv().expect("thread ID of the worker");
     let class: Vec<u16> = "#32770\0".encode_utf16().collect();
     let found: RefCell<Option<HWND>> = RefCell::new(None);
     crate::tests::wait::until(
         || {
             let mut prev: Option<HWND> = None;
             loop {
-                // SAFETY: クラス名は null 終端 UTF-16。親 None ＝ トップレベルを走査。
+                // SAFETY: the class name is null-terminated UTF-16. Parent None = scan top-level
+                // windows.
                 match unsafe { FindWindowExW(None, prev, PCWSTR(class.as_ptr()), PCWSTR::null()) } {
                     Ok(h) if !h.is_invalid() => {
-                        // SAFETY: `h` は有効なウィンドウ。
+                        // SAFETY: `h` is a valid window.
                         if unsafe { GetWindowThreadProcessId(h, None) } == tid {
                             *found.borrow_mut() = Some(h);
                             break;
@@ -617,23 +648,23 @@ fn probe_error_ui_children() {
             }
             found.borrow().is_some() || worker.is_finished()
         },
-        "シェルのエラー UI、または転送の完了",
+        "the shell's error UI, or the completion of the transfer",
     );
 
     if let Some(dlg) = *found.borrow() {
-        // 文言が載るまで少し待つ（生成直後は空のことがある）。
+        // Wait a little until the text is filled in (it may be empty right after creation).
         std::thread::sleep(std::time::Duration::from_millis(500));
-        println!("\n=== エラー UI の子ウィンドウ ===");
+        println!("\n=== child windows of the error UI ===");
         let mut prev: Option<HWND> = None;
         let mut seen = 0;
         while seen < 64 {
-            // SAFETY: `dlg` は有効なダイアログ。`prev` は直前に得た子。
+            // SAFETY: `dlg` is a valid dialog. `prev` is the child obtained just before.
             let next = unsafe { FindWindowExW(Some(dlg), prev, PCWSTR::null(), PCWSTR::null()) };
             match next {
                 Ok(h) if !h.is_invalid() => {
                     let mut cls = [0u16; 128];
                     let mut txt = [0u16; 512];
-                    // SAFETY: 固定長バッファを呼び出しの間だけ渡す。
+                    // SAFETY: fixed-length buffers are passed only for the duration of the call.
                     let (cls_len, txt_len, id) = unsafe {
                         (
                             GetClassNameW(h, &mut cls),
@@ -652,7 +683,7 @@ fn probe_error_ui_children() {
                 _ => break,
             }
         }
-        // SAFETY: `dlg` は有効。モーダルループの外からなので Post。
+        // SAFETY: `dlg` is valid. It comes from outside the modal loop, so Post.
         unsafe {
             let _ = PostMessageW(Some(dlg), WM_CLOSE, WPARAM(0), LPARAM(0));
         }
@@ -661,17 +692,19 @@ fn probe_error_ui_children() {
     run.dump("children probe");
 }
 
-/// **既定の経路で利用者が「スキップ」を選んだとき、その項目はどう届くのか。**
+/// **When the user chooses [Skip] on the default route, how does that item arrive?**
 ///
-/// 無人モードでないときはエラー UI が出る（`probe_error_ui_appears_without_noerrorui`）。
-/// そこで「スキップ」を押した項目が**失敗として届く**なら、`ItemsNotTransferred` を返す
-/// #1904 の分岐が既定の経路の結末まで変えてしまう——利用者が自分でスキップを選んだのに
-/// 「転送できませんでした」と出ることになる。**押した結果を実測しないと決められない。**
+/// When not in unattended mode, the error UI appears (`probe_error_ui_appears_without_noerrorui`).
+/// If an item for which [Skip] was pressed there **arrives as a failure**, the #1904 branch that
+/// returns `ItemsNotTransferred` would change even the outcome of the default route — "could not
+/// be transferred" would be shown although the user chose to skip themselves. **It cannot be
+/// decided without measuring the result of pressing.**
 ///
-/// ボタン id は `probe_error_ui_children` が実機で洗い出した値（「スキップ(&S)」＝ 7）。
-/// スキップは何も壊さない選択なので、押すこと自体は安全側。
+/// The button id is the value that `probe_error_ui_children` dug out on a real machine
+/// ("Skip(&S)" = 7). Skip is a choice that breaks nothing, so pressing it is itself on the safe
+/// side.
 #[test]
-#[ignore = "実 FS とシェルを動かすライブ検証"]
+#[ignore = "live verification that drives the real FS and the shell"]
 fn probe_choosing_skip_in_the_error_ui() {
     use std::os::windows::fs::OpenOptionsExt;
     use std::sync::mpsc;
@@ -680,7 +713,7 @@ fn probe_choosing_skip_in_the_error_ui() {
         FindWindowExW, GetWindowThreadProcessId, PostMessageW, WM_COMMAND,
     };
 
-    /// 「スキップ(&S)」の id（実測。`probe_error_ui_children`）。
+    /// The id of "Skip(&S)" (measured; `probe_error_ui_children`).
     const IDSKIP: usize = 7;
 
     let (_tmp, src, dst) = fixture("locked.txt");
@@ -690,33 +723,35 @@ fn probe_choosing_skip_in_the_error_ui() {
         .write(true)
         .share_mode(0)
         .open(dst.join("locked.txt"))
-        .expect("宛先を排他で開けること");
+        .expect("the destination can be opened exclusively");
 
     let (tid_tx, tid_rx) = mpsc::channel::<u32>();
     let srcs = vec![src.join("ok.txt"), src.join("locked.txt")];
     let dst2 = dst.clone();
     let worker = std::thread::spawn(move || {
         let _com = ComScope::new();
-        // SAFETY: 現在のスレッド ID を取るだけ。
+        // SAFETY: only takes the current thread ID.
         let tid = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
         let _ = tid_tx.send(tid);
-        // **既定の経路と同じフラグ**（`FOF_NOERRORUI` を付けない）。
+        // **The same flags as the default route** (`FOF_NOERRORUI` is not set).
         run_copy(&srcs, &dst2, FOF_SILENT | FOF_NOCONFIRMATION)
     });
 
-    let tid = tid_rx.recv().expect("worker のスレッド ID");
+    let tid = tid_rx.recv().expect("thread ID of the worker");
     let class: Vec<u16> = "#32770\0".encode_utf16().collect();
     let pressed = std::cell::Cell::new(false);
     crate::tests::wait::until(
         || {
             let mut prev: Option<HWND> = None;
             loop {
-                // SAFETY: クラス名は null 終端 UTF-16。親 None ＝ トップレベルを走査。
+                // SAFETY: the class name is null-terminated UTF-16. Parent None = scan top-level
+                // windows.
                 match unsafe { FindWindowExW(None, prev, PCWSTR(class.as_ptr()), PCWSTR::null()) } {
                     Ok(h) if !h.is_invalid() => {
-                        // SAFETY: `h` は有効なウィンドウ。**このワーカーのダイアログだけ**を押す。
+                        // SAFETY: `h` is a valid window. Press **only this worker's dialog**.
                         if unsafe { GetWindowThreadProcessId(h, None) } == tid {
-                            // SAFETY: `h` は有効。モーダルループの外からなので Post。
+                            // SAFETY: `h` is valid. It comes from outside the modal loop, so
+                            // Post.
                             unsafe {
                                 let _ =
                                     PostMessageW(Some(h), WM_COMMAND, WPARAM(IDSKIP), LPARAM(0));
@@ -731,38 +766,47 @@ fn probe_choosing_skip_in_the_error_ui() {
             }
             pressed.get() || worker.is_finished()
         },
-        "シェルのエラー UI、または転送の完了",
+        "the shell's error UI, or the completion of the transfer",
     );
     let run = worker.join().expect("worker");
     run.dump("skip in the error UI");
-    println!("  「スキップ」を押したか: {}", pressed.get());
+    println!("  whether [Skip] was pressed: {}", pressed.get());
 
-    assert!(pressed.get(), "エラー UI が出て「スキップ」を押せること");
+    assert!(
+        pressed.get(),
+        "the error UI must appear and [Skip] must be pressable"
+    );
     assert_eq!(
         run.last("locked.txt").verdict(),
         PostItemVerdict::Skipped,
-        "利用者が選んだスキップは**スキップとして**届くこと\
-         （失敗として届くなら、既定の経路が `ItemsNotTransferred` を返すようになってしまう）"
+        "a skip chosen by the user must arrive **as a skip** \
+         (if it arrived as a failure, the default route would come to return `ItemsNotTransferred`)"
     );
     assert!(
         run.result.is_ok(),
-        "スキップを選んだ転送は成功で返ること: {:?}",
+        "a transfer where skip was chosen must return success: {:?}",
         run.result
     );
-    assert!(dst.join("ok.txt").exists(), "他の項目は運ばれていること");
+    assert!(
+        dst.join("ok.txt").exists(),
+        "the other items must have been transferred"
+    );
 }
 
-/// **移動でエラー UI の「スキップ」を選んだ項目は、アプリの実績（`dests`）に載ってはいけない**
-/// （#2502）。
+/// **An item for which [Skip] was chosen in the error UI during a move must not be counted in
+/// the app's results (`dests`)** (#2502).
 ///
-/// スキップは成功で返る（`probe_choosing_skip_in_the_error_ui`）。成功時の組み立ては捕捉漏れを
-/// 「運べた」と推定する（`Uncaptured::AssumeTransferred`）ので、スキップと名乗った項目まで
-/// 推定に巻き込むと、移動の Undo / Redo が記録ごと向こう側へ移り、次の操作の投入前チェックで
-/// 記録が破棄される。**アプリの経路（`transfer::move_items_partial`）そのもの**を測る。
+/// A skip returns as success (`probe_choosing_skip_in_the_error_ui`). The assembly on success
+/// estimates missed captures as "transferred" (`Uncaptured::AssumeTransferred`), so if an item
+/// that claimed to be a skip is also dragged into the estimate, the Undo / Redo of the move
+/// moves the whole record to the other side, and the record is discarded at the pre-submission
+/// check of the next operation. It measures **the app's route (`transfer::move_items_partial`)
+/// itself**.
 ///
-/// 出所を共有無しで開いたままにして、同じボリューム内の移動（＝改名）を共有違反で止める。
+/// The source is kept open without sharing, to stop a move within the same volume (= a rename)
+/// with a sharing violation.
 #[test]
-#[ignore = "実 FS とシェルを動かすライブ検証"]
+#[ignore = "live verification that drives the real FS and the shell"]
 fn probe_choosing_skip_in_the_error_ui_while_moving() {
     use crate::infrastructure::local_filesystem::transfer::{ConflictHandling, move_items_partial};
     use std::os::windows::fs::OpenOptionsExt;
@@ -772,7 +816,7 @@ fn probe_choosing_skip_in_the_error_ui_while_moving() {
         FindWindowExW, GetWindowThreadProcessId, PostMessageW, WM_COMMAND,
     };
 
-    /// 「スキップ(&S)」の id（実測。`probe_error_ui_children`）。
+    /// The id of "Skip(&S)" (measured; `probe_error_ui_children`).
     const IDSKIP: usize = 7;
 
     let (_tmp, src, dst) = fixture("locked.txt");
@@ -781,33 +825,36 @@ fn probe_choosing_skip_in_the_error_ui_while_moving() {
         .write(true)
         .share_mode(0)
         .open(src.join("locked.txt"))
-        .expect("出所を排他で開けること");
+        .expect("the source can be opened exclusively");
 
     let (tid_tx, tid_rx) = mpsc::channel::<u32>();
     let srcs = vec![src.join("ok.txt"), src.join("locked.txt")];
     let dst2 = dst.clone();
     let worker = std::thread::spawn(move || {
         let _com = ComScope::new();
-        // SAFETY: 現在のスレッド ID を取るだけ。
+        // SAFETY: only takes the current thread ID.
         let tid = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
         let _ = tid_tx.send(tid);
-        // **Undo の戻し転送と同じ既定の扱い**（確認もエラー UI も出る）。
+        // **The same default handling as the return transfer of Undo** (both the confirmation
+        // and the error UI appear).
         move_items_partial(&srcs, None, &dst2, None, None, None, ConflictHandling::ASK)
     });
 
-    let tid = tid_rx.recv().expect("worker のスレッド ID");
+    let tid = tid_rx.recv().expect("thread ID of the worker");
     let class: Vec<u16> = "#32770\0".encode_utf16().collect();
     let pressed = std::cell::Cell::new(false);
     crate::tests::wait::until(
         || {
             let mut prev: Option<HWND> = None;
             loop {
-                // SAFETY: クラス名は null 終端 UTF-16。親 None ＝ トップレベルを走査。
+                // SAFETY: the class name is null-terminated UTF-16. Parent None = scan top-level
+                // windows.
                 match unsafe { FindWindowExW(None, prev, PCWSTR(class.as_ptr()), PCWSTR::null()) } {
                     Ok(h) if !h.is_invalid() => {
-                        // SAFETY: `h` は有効なウィンドウ。**このワーカーのダイアログだけ**を押す。
+                        // SAFETY: `h` is a valid window. Press **only this worker's dialog**.
                         if unsafe { GetWindowThreadProcessId(h, None) } == tid {
-                            // SAFETY: `h` は有効。モーダルループの外からなので Post。
+                            // SAFETY: `h` is valid. It comes from outside the modal loop, so
+                            // Post.
                             unsafe {
                                 let _ =
                                     PostMessageW(Some(h), WM_COMMAND, WPARAM(IDSKIP), LPARAM(0));
@@ -822,12 +869,12 @@ fn probe_choosing_skip_in_the_error_ui_while_moving() {
             }
             pressed.get() || worker.is_finished()
         },
-        "シェルのエラー UI、または転送の完了",
+        "the shell's error UI, or the completion of the transfer",
     );
     let (outcome, result) = worker.join().expect("worker");
     drop(hold);
     println!("\n=== skip in the error UI while moving ===");
-    println!("  「スキップ」を押したか: {}", pressed.get());
+    println!("  whether [Skip] was pressed: {}", pressed.get());
     println!("  result = {result:?}");
     for d in &outcome.dests {
         println!(
@@ -839,22 +886,28 @@ fn probe_choosing_skip_in_the_error_ui_while_moving() {
         println!("  unfinished: {:?} {:?}", u.src, u.kind);
     }
 
-    assert!(pressed.get(), "エラー UI が出て「スキップ」を押せること");
+    assert!(
+        pressed.get(),
+        "the error UI must appear and [Skip] must be pressable"
+    );
     assert!(
         result.is_ok(),
-        "スキップを選んだ移動は成功で返ること: {result:?}"
+        "a move where skip was chosen must return success: {result:?}"
     );
-    assert!(dst.join("ok.txt").exists(), "他の項目は運ばれていること");
+    assert!(
+        dst.join("ok.txt").exists(),
+        "the other items must have been transferred"
+    );
     assert!(
         src.join("locked.txt").exists(),
-        "スキップした項目は出所に残ること"
+        "the skipped item must remain at the source"
     );
     assert!(
         outcome
             .dests
             .iter()
             .all(|d| d.src.file_name() != Some(std::ffi::OsStr::new("locked.txt"))),
-        "スキップした項目が「運べた」として実績に載っている: {:?}",
+        "the skipped item is counted in the results as \"transferred\": {:?}",
         outcome.dests
     );
     assert!(
@@ -862,27 +915,29 @@ fn probe_choosing_skip_in_the_error_ui_while_moving() {
             .dests
             .iter()
             .any(|d| d.src.file_name() == Some(std::ffi::OsStr::new("ok.txt"))),
-        "運べた項目は実績に載ること: {:?}",
+        "a transferred item must be counted in the results: {:?}",
         outcome.dests
     );
 }
 
-/// **既存フォルダーへマージしたとき、その器は「運べた」と名乗るのか。**
+/// **When merged into an existing folder, does that container claim to be "transferred"?**
 ///
-/// 「成功 hr ＋ 実宛先なし ⇒ スキップ」という判定（`classify_post_item`）が広すぎないかの
-/// 検査（PR のセルフレビュー medium 指摘）。器を新規作成しないマージで `psinewlycreated` が
-/// 来ないなら、**配下は全部運ばれているのにフォルダーが 1 行「スキップ」として一覧に出る**
-/// ——しかも同じ項目が `dests` 側では「転送済み」になるので、両方に載る。
+/// A check on whether the decision "success hr + no actual destination ⇒ skip"
+/// (`classify_post_item`) is too broad (PR self-review medium finding). If `psinewlycreated`
+/// does not come in a merge that does not newly create the container, **the folder appears in
+/// the list as one "skipped" row although everything underneath was transferred** — and since
+/// the same item is "transferred" on the `dests` side, it is counted in both.
 #[test]
-#[ignore = "実 FS とシェルを動かすライブ検証"]
+#[ignore = "live verification that drives the real FS and the shell"]
 fn probe_merging_into_an_existing_folder() {
     let _com = ComScope::new();
     let tmp = tempfile::tempdir().expect("tempdir");
     let src = tmp.path().join("src");
     let dst = tmp.path().join("dst");
     std::fs::create_dir_all(src.join("box")).unwrap();
-    // **宛先に同名フォルダーが既にある**＝マージになる。中身は衝突させない
-    // （衝突させると確認や上書きの話が混ざり、器の扱いだけを見られない）。
+    // **A folder of the same name already exists in the destination** = it becomes a merge. The
+    // contents are not made to collide (colliding would mix in confirmation and overwrite, and
+    // only the handling of the container could not be observed).
     std::fs::create_dir_all(dst.join("box")).unwrap();
     std::fs::write(src.join("box").join("a.txt"), b"a").unwrap();
     std::fs::write(dst.join("box").join("existing.txt"), b"e").unwrap();
@@ -897,33 +952,37 @@ fn probe_merging_into_an_existing_folder() {
     assert_eq!(
         run.last("a.txt").verdict(),
         PostItemVerdict::Transferred,
-        "配下は運ばれること"
+        "the items underneath must be transferred"
     );
     assert!(
         dst.join("box").join("a.txt").exists(),
-        "配下が実際に宛先へ在ること"
+        "the items underneath must actually be in the destination"
     );
     assert!(
         dst.join("box").join("existing.txt").exists(),
-        "マージなので既存の子は残ること"
+        "it is a merge, so the existing child must remain"
     );
-    // **器の顛末がここの眼目。** `Skipped` なら、運べているフォルダーが一覧に出てしまう。
+    // **The outcome of the container is the point here.** If `Skipped`, a folder that was
+    // transferred appears in the list.
     assert_eq!(
         run.last("box").verdict(),
         PostItemVerdict::Transferred,
-        "既存フォルダーへのマージで、器が「運ばれなかった」側へ落ちている\
-         （一覧に偽のスキップが 1 行出る）"
+        "in a merge into an existing folder, the container falls to the \"not transferred\" side \
+         (one false skip row appears in the list)"
     );
 }
 
-/// **移動で既存フォルダーへマージしても、器はアプリの実績（`dests`）に載る**（#2502）。
+/// **Even when merged into an existing folder during a move, the container is counted in the
+/// app's results (`dests`)** (#2502).
 ///
-/// 成功時の推定は「届かなかったと名乗った項目」を外す（`not_arrived_keys`）。マージの器が
-/// 実宛先なしの成功コード（＝スキップ）で届くなら、運べたフォルダーが実績から落ち、移動の
-/// Undo の戻しが成功しても記録が Undo に居残って次の `Z` で破棄される。コピーの器は
-/// `probe_merging_into_an_existing_folder` が測っている。こちらは移動をアプリの経路で測る。
+/// The estimate on success excludes "items that claimed not to have arrived"
+/// (`not_arrived_keys`). If the merge's container arrives with a success code without an actual
+/// destination (= a skip), a folder that was transferred drops out of the results, and even if
+/// the return of the move's Undo succeeds, the record lingers in Undo and is discarded at the
+/// next `Z`. The container of a copy is measured by `probe_merging_into_an_existing_folder`.
+/// This one measures a move through the app's route.
 #[test]
-#[ignore = "実 FS とシェルを動かすライブ検証"]
+#[ignore = "live verification that drives the real FS and the shell"]
 fn probe_merging_into_an_existing_folder_while_moving() {
     use crate::infrastructure::local_filesystem::transfer::{ConflictHandling, move_items_partial};
     let _com = ComScope::new();
@@ -935,7 +994,7 @@ fn probe_merging_into_an_existing_folder_while_moving() {
     std::fs::write(src.join("box").join("a.txt"), b"a").unwrap();
     std::fs::write(dst.join("box").join("existing.txt"), b"e").unwrap();
 
-    // 衝突はフォルダーだけ（中身は衝突しない）なので確認は出ない。
+    // Only the folder collides (the contents do not), so no confirmation appears.
     let (outcome, result) = move_items_partial(
         &[src.join("box")],
         None,
@@ -957,25 +1016,32 @@ fn probe_merging_into_an_existing_folder_while_moving() {
         println!("  unfinished: {:?} {:?}", u.src, u.kind);
     }
 
-    assert!(result.is_ok(), "マージの移動は成功で返ること: {result:?}");
-    assert!(dst.join("box").join("a.txt").exists(), "配下が運ばれること");
+    assert!(
+        result.is_ok(),
+        "a merge move must return success: {result:?}"
+    );
+    assert!(
+        dst.join("box").join("a.txt").exists(),
+        "the items underneath must be transferred"
+    );
     assert!(
         outcome
             .dests
             .iter()
             .any(|d| d.src.file_name() == Some(std::ffi::OsStr::new("box"))),
-        "マージした器が実績から落ちている（移動の Undo が成功でも居残る）: {:?}",
+        "the merged container dropped out of the results (it lingers even if the Undo of the move succeeds): {:?}",
         outcome.dests
     );
 }
 
-/// **`FOF_NOERRORUI` を付けないと、項目の失敗でシェルがモーダルを出して止まる。**
+/// **Without `FOF_NOERRORUI`, an item failure makes the shell show a modal and stop.**
 ///
-/// 無人モード（#1448）の「確認で止まらない」は、これを付けて初めて失敗時にも成立する。
-/// 別スレッドで転送し、その間にトップレベルの `#32770` を探す。見つけたら文言を控えて
-/// 閉じる（放置するとテストプロセスに残る）。
+/// The unattended mode's (#1448) "does not stop at a confirmation" holds on failure too only
+/// once this is set. It transfers on another thread and in the meantime looks for a top-level
+/// `#32770`. When found, it notes the text and closes it (left alone, it would remain in the
+/// test process).
 #[test]
-#[ignore = "実 FS とシェルを動かすライブ検証"]
+#[ignore = "live verification that drives the real FS and the shell"]
 fn probe_error_ui_appears_without_noerrorui() {
     use std::os::windows::fs::OpenOptionsExt;
     use std::sync::mpsc;
@@ -991,42 +1057,46 @@ fn probe_error_ui_appears_without_noerrorui() {
         .write(true)
         .share_mode(0)
         .open(dst.join("locked.txt"))
-        .expect("宛先を排他で開けること");
+        .expect("the destination can be opened exclusively");
 
     let (tid_tx, tid_rx) = mpsc::channel::<u32>();
     let srcs = vec![src.join("ok.txt"), src.join("locked.txt")];
     let dst2 = dst.clone();
     let worker = std::thread::spawn(move || {
         let _com = ComScope::new();
-        // SAFETY: 現在のスレッド ID を取るだけ。
+        // SAFETY: only takes the current thread ID.
         let tid = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
         let _ = tid_tx.send(tid);
-        // **`FOF_NOERRORUI` を付けない**（#1904 より前のアプリと同じフラグ）。
+        // **`FOF_NOERRORUI` is not set** (the same flags as the app before #1904).
         run_copy(&srcs, &dst2, FOF_SILENT | FOF_NOCONFIRMATION)
     });
 
-    let tid = tid_rx.recv().expect("worker のスレッド ID");
+    let tid = tid_rx.recv().expect("thread ID of the worker");
     let class: Vec<u16> = "#32770\0".encode_utf16().collect();
     let seen: RefCell<Option<String>> = RefCell::new(None);
-    // 締切は共通の上限で測る（#1689）。**ここで秒を直書きしない**——機械が混んでいるだけの
-    // ときも同じ形で落ち、しかも「ダイアログが出なかった」という検査の結論に化ける。
-    // 転送が終わってしまったらもうダイアログは出ないので、そこでも待ちを打ち切る
-    // （出なかったことは下の `assert!` が言う）。
+    // The deadline is measured with the shared upper bound (#1689). **Do not hard-code seconds
+    // here** — it would fail in the same way when the machine is merely busy, and would even turn
+    // into the check's conclusion "the dialog did not appear". Once the transfer has finished the
+    // dialog will no longer appear, so the wait is cut off there too (that it did not appear is
+    // said by the `assert!` below).
     crate::tests::wait::until(
         || {
             let mut prev: Option<HWND> = None;
             loop {
-                // SAFETY: クラス名は null 終端 UTF-16。親 None ＝ トップレベルを走査。
+                // SAFETY: the class name is null-terminated UTF-16. Parent None = scan top-level
+                // windows.
                 match unsafe { FindWindowExW(None, prev, PCWSTR(class.as_ptr()), PCWSTR::null()) } {
                     Ok(h) if !h.is_invalid() => {
-                        // SAFETY: `h` は有効なウィンドウ。
+                        // SAFETY: `h` is a valid window.
                         if unsafe { GetWindowThreadProcessId(h, None) } == tid {
                             let mut buf = [0u16; 512];
-                            // SAFETY: `buf` は呼び出しの間だけ渡す固定長バッファ。
+                            // SAFETY: `buf` is a fixed-length buffer passed only for the
+                            // duration of the call.
                             let len = unsafe { GetWindowTextW(h, &mut buf) };
                             *seen.borrow_mut() =
                                 Some(String::from_utf16_lossy(&buf[..len.max(0) as usize]));
-                            // SAFETY: `h` は有効。モーダルループの外からなので Post。
+                            // SAFETY: `h` is valid. It comes from outside the modal loop, so
+                            // Post.
                             unsafe {
                                 let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
                             }
@@ -1039,20 +1109,20 @@ fn probe_error_ui_appears_without_noerrorui() {
             }
             seen.borrow().is_some() || worker.is_finished()
         },
-        "シェルのエラー UI、または転送の完了",
+        "the shell's error UI, or the completion of the transfer",
     );
     let seen = seen.into_inner();
     let run = worker.join().expect("worker");
     run.dump("no FOF_NOERRORUI");
-    println!("  エラー UI（#32770）: {seen:?}");
+    println!("  error UI (#32770): {seen:?}");
 
     assert!(
         seen.is_some(),
-        "FOF_NOERRORUI を付けないとシェルがエラー UI を出して止まること\
-         （無人モードがこれを付ける根拠）"
+        "without FOF_NOERRORUI the shell must show the error UI and stop \
+         (the basis for the unattended mode setting it)"
     );
     assert!(
         dst.join("ok.txt").exists(),
-        "エラー UI を閉じるまでに他の項目は運ばれている"
+        "the other items have been transferred by the time the error UI is closed"
     );
 }

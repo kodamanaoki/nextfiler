@@ -1,15 +1,17 @@
-//! `ArchiveFileSystem` の書き込み側（#1477）。物理書庫の ZIP だけが書ける。
+//! The write side of `ArchiveFileSystem` (#1477). Only a ZIP that is a physical archive can be
+//! written.
 //!
-//! # 仕組み
+//! # How it works
 //!
-//! 書庫は 1 回の書き換えでしか変えられない（`ArchiveEditor::apply`）。転送ジョブは項目ごとに
-//! `open_write` を呼ぶので、そのまま書くと項目数だけ書庫を書き直す。そこで宛先 FS の
-//! `begin_write_batch` / `commit_write_batch` で挟まれた間の**加える系の操作**は計画
-//! （[`ArchiveEditPlan`]）へ積み、commit の 1 回で適用する。バッチの外ではその場で 1 件の
-//! 計画を作って適用する。
+//! An archive can only be changed by a single rewrite (`ArchiveEditor::apply`). A transfer job
+//! calls `open_write` per item, so writing as is would rewrite the archive as many times as there
+//! are items. So the **additive operations** between the destination FS's `begin_write_batch` and
+//! `commit_write_batch` are queued into a plan ([`ArchiveEditPlan`]) and applied in a single
+//! commit. Outside a batch, a plan of one item is made and applied on the spot.
 //!
-//! 書き換える系の操作（改名・削除・複製）は常にその場で 1 回適用する——`apply` は呼び出し時点の
-//! 書庫を読み直すので、バッチの途中に挟まっても仮置きした追加とは干渉しない。
+//! The rewriting operations (rename, delete, duplicate) are always applied on the spot, once —
+//! `apply` re-reads the archive as of the time of the call, so even when one is interleaved in the
+//! middle of a batch it does not interfere with the staged additions.
 
 use super::ArchiveFileSystem;
 use crate::domain::archive_provider::{
@@ -31,26 +33,30 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::ThreadId;
 use std::time::SystemTime;
 
-/// 書き込みバッチの状態。書き込み手段（[`StagedWriter`]）が FS から独立に生きるので `Arc` で共有する。
+/// The state of write batches. The writer ([`StagedWriter`]) lives independently of the FS, so
+/// it is shared with an `Arc`.
 ///
-/// バッチは**スレッドごと**に持つ。同じ `ArchiveFileSystem` の `Arc` を別ジョブ（別スレッド）が
-/// 並走して使うので（編集の書き戻しは Concurrent レーン、コピーは Exclusive レーン）、FS 単位だと
-/// 他のジョブの書き込みを自分のバッチへ取り込み、そのジョブの commit が失敗したときに黙って消える。
+/// A batch is held **per thread**. Another job (another thread) uses the same `Arc` of the
+/// `ArchiveFileSystem` in parallel (the write-back of an edit runs on the Concurrent lane, a copy
+/// on the Exclusive lane), so if it were per FS, the writes of another job would be taken into
+/// one's own batch and silently vanish when that job's commit fails.
 #[derive(Default)]
 pub(super) struct WriteState {
     batches: Mutex<HashMap<ThreadId, Batch>>,
-    /// 最後に払い出したバッチの世代（スレッドをまたいで一意）。
+    /// The generation of the batch handed out last (unique across threads).
     generation: AtomicU64,
 }
 
 #[derive(Default)]
 struct Batch {
-    /// `begin_write_batch` の入れ子の深さ。0 ならバッチの外。
+    /// The nesting depth of `begin_write_batch`. 0 means outside a batch.
     depth: u32,
-    /// 何番目のバッチか（writer が「開いたときのバッチ」がまだ生きているかを見る）。
+    /// Which batch this is (the writer checks whether "the batch at the time it was opened" is
+    /// still alive).
     generation: u64,
     plan: ArchiveEditPlan,
-    /// バッチ中に書いた中身の仮置き先。commit か失敗で捨てる。
+    /// The staging place for the contents written during the batch. Discarded on commit or
+    /// failure.
     staging: Option<tempfile::TempDir>,
 }
 
@@ -59,7 +65,7 @@ impl WriteState {
         self.batches.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    /// 呼んだスレッドの、生きている（`depth > 0`）バッチに対して `f` を実行する。無ければ `None`。
+    /// Runs `f` on the calling thread's live (`depth > 0`) batch. `None` if there is none.
     fn with_current<R>(&self, f: impl FnOnce(&mut Batch) -> R) -> Option<R> {
         let mut map = self.lock();
         map.get_mut(&std::thread::current().id())
@@ -67,15 +73,15 @@ impl WriteState {
             .map(f)
     }
 
-    /// 呼んだスレッドのバッチから見た `key` の姿。
+    /// What `key` looks like from the calling thread's batch.
     fn staged(&self, key: &str) -> Option<Staged> {
         self.with_current(|b| b.staged(key)).flatten()
     }
 }
 
-/// 書庫内パスを照合用の形へ直す——`'\\'` を `'/'` にし、先頭と末尾の `'/'` を落とす。
-/// `join_child("", name)` は `"/name"` を作るので、これを通さないと衝突検出が素通りする。
-/// ルートは空文字列になる。
+/// Turns an archive-internal path into the form used for matching — `'\\'` becomes `'/'`, and the
+/// leading and trailing `'/'` are dropped. `join_child("", name)` makes `"/name"`, so without
+/// going through this, collision detection is bypassed. The root becomes the empty string.
 pub(super) fn normalize(path: &Path) -> String {
     let s = path.to_string_lossy().replace('\\', "/");
     let trimmed = s.trim_matches('/');
@@ -86,7 +92,7 @@ pub(super) fn normalize(path: &Path) -> String {
     }
 }
 
-/// 空（ルート）を対象にした書き込みを断る。
+/// Refuses a write that targets empty (the root).
 fn non_root(key: String) -> Result<String, AppError> {
     if key.is_empty() {
         Err(AppError::InvalidPath(ErrorDetail::key(
@@ -114,7 +120,7 @@ fn leaf(key: &str) -> &str {
     key.rsplit_once('/').map_or(key, |(_, name)| name)
 }
 
-/// バッチ中に仮置きされた追加から見た、あるパスの姿。
+/// What a path looks like from the additions staged during a batch.
 enum Staged {
     File {
         size: u64,
@@ -124,7 +130,7 @@ enum Staged {
 }
 
 impl Batch {
-    /// `key` そのもの、またはその配下が追加されていれば姿を返す。
+    /// Returns the appearance if `key` itself, or something under it, has been added.
     fn staged(&self, key: &str) -> Option<Staged> {
         if key.is_empty() {
             return None;
@@ -158,7 +164,7 @@ impl ArchiveFileSystem {
         self.provider.editor().ok_or(AppError::Unsupported)
     }
 
-    /// 1 回の書き換えとして `plan` を適用する。
+    /// Applies `plan` as a single rewrite.
     fn apply_now(
         &self,
         plan: &ArchiveEditPlan,
@@ -167,7 +173,8 @@ impl ArchiveFileSystem {
         self.editor()?.apply(&self.archive_path, plan, cancel)
     }
 
-    /// 在るか。バッチ中は仮置きした追加を先に見て、無ければ provider に委譲する。
+    /// Whether it exists. During a batch it looks at the staged additions first, and delegates to
+    /// the provider if there is none.
     fn exists_key(&self, key: &str) -> Result<bool, AppError> {
         if self.writes.staged(key).is_some() {
             return Ok(true);
@@ -176,7 +183,8 @@ impl ArchiveFileSystem {
             .exists(&self.archive_path, Path::new(key), None)
     }
 
-    /// `key` の種類（`Some(true)` = フォルダー）。無ければ `None`。仮置き → provider の順に見る。
+    /// The kind of `key` (`Some(true)` = folder). `None` if it does not exist. Looks at staged →
+    /// provider, in that order.
     fn kind_of(&self, key: &str) -> Result<Option<bool>, AppError> {
         if key.is_empty() {
             return Ok(Some(true));
@@ -196,8 +204,8 @@ impl ArchiveFileSystem {
         Ok(Some(matches!(item.file_type, FileType::Directory)))
     }
 
-    /// 祖先のどれかが既存または仮置きのファイルなら `AlreadyExists`。浅い順に見て、
-    /// 無いと分かった時点で打ち切る（それより深くは在り得ない）。
+    /// `AlreadyExists` if any ancestor is an existing or staged file. Looks from the shallowest,
+    /// and cuts off as soon as one turns out not to exist (nothing deeper can exist).
     fn refuse_file_ancestor(&self, key: &str) -> Result<(), AppError> {
         let mut end = 0;
         while let Some(i) = key[end..].find('/') {
@@ -213,7 +221,7 @@ impl ArchiveFileSystem {
     }
 }
 
-// ─── FileSystem 側から呼ばれる、書き込み状態を見る読み取り ─────────────────
+// ─── Reads called from the FileSystem side that look at the write state ──────
 
 impl ArchiveFileSystem {
     pub(super) fn try_exists_impl(&self, path: &Path) -> Result<bool, AppError> {
@@ -247,7 +255,8 @@ impl ArchiveFileSystem {
             None => {}
         }
 
-        // 親ディレクトリを列挙し、名前一致するエントリの is_dir を権威として用いる（`get_item` の doc）。
+        // List the parent directory and use the is_dir of the entry whose name matches as the
+        // authority (the doc of `get_item`).
         let entries =
             self.provider
                 .list_directory(&self.archive_path, Path::new(parent_key(&key)), None)?;
@@ -278,11 +287,13 @@ impl ArchiveFileSystem {
     }
 }
 
-// ─── 書き込み手段 ──────────────────────────────────────────────────────────
+// ─── Writer ────────────────────────────────────────────────────────────────
 
-/// 仮置き先へ書き、`flush` で書庫への追加として登録する（バッチ外ならその場で適用する）。
+/// Writes to the staging place and, on `flush`, registers it as an addition to the archive
+/// (applied on the spot outside a batch).
 ///
-/// `flush` されずに drop された書き込みは**登録しない**（キャンセル・途中失敗の印）。
+/// A write that is dropped without `flush` is **not registered** (the mark of a cancel or a
+/// mid-way failure).
 struct StagedWriter {
     state: Arc<WriteState>,
     archive_path: PathBuf,
@@ -290,9 +301,10 @@ struct StagedWriter {
     key: String,
     temp: PathBuf,
     file: File,
-    /// バッチ外の書き込みが自分で持つ仮置き先。バッチ中は `None`（バッチの staging に置く）。
+    /// The staging place a write outside a batch holds itself. `None` during a batch (it goes in
+    /// the batch's staging).
     _own_dir: Option<tempfile::TempDir>,
-    /// 開いたスレッドと、そのときのバッチ（バッチ外なら `None`）。
+    /// The thread that opened it, and the batch at that time (`None` if outside a batch).
     thread: ThreadId,
     generation: Option<u64>,
     cancel: Option<Arc<AtomicBool>>,
@@ -322,7 +334,7 @@ impl Write for StagedWriter {
                     source: ArchiveAddSource::File(self.temp.clone()),
                     modified: None,
                 };
-                // 同じ path は後勝ち。
+                // For the same path, the later one wins.
                 batch.plan.additions.retain(|a| a.path != self.key);
                 batch.plan.additions.push(add);
             }
@@ -351,14 +363,15 @@ impl Write for StagedWriter {
 
 impl Drop for StagedWriter {
     fn drop(&mut self) {
-        // 登録されなかった仮置きは消す（バッチの staging に置いたものは commit まで残るので）。
+        // Remove a staged file that was not registered (what was put in the batch's staging
+        // remains until commit).
         if !self.registered {
             let _ = std::fs::remove_file(&self.temp);
         }
     }
 }
 
-// ─── WritableFileSystem ────────────────────────────────────────────────────
+// ─── WritableFileSystem ──────────────────────────────────────────────────────
 
 impl WritableFileSystem for ArchiveFileSystem {
     fn create_dir_impl(
@@ -441,17 +454,18 @@ impl WritableFileSystem for ArchiveFileSystem {
                 byte_scope: ByteProgressScope::Item,
             });
         }
-        // 書庫内の削除は戻せない（ごみ箱が無い）。
+        // A deletion inside an archive cannot be undone (there is no Recycle Bin).
         Ok(Vec::new())
     }
 
-    /// 書庫内の削除は戻せない（SFTP と同じ扱い）。`delete_items_permanently` の既定実装が
-    /// `delete_items` へ委譲する。
+    /// A deletion inside an archive cannot be undone (treated the same as SFTP). The default
+    /// implementation of `delete_items_permanently` delegates to `delete_items`.
     fn supports_permanent_delete(&self) -> bool {
         true
     }
 
-    /// 書庫内の転送は `cross_fs_copy_items` が受け持つ（`copy_items` は来ない）。
+    /// Transfers inside an archive are handled by `cross_fs_copy_items` (`copy_items` is never
+    /// reached).
     fn supports_native_transfer(&self) -> bool {
         false
     }
@@ -520,8 +534,9 @@ impl WritableFileSystem for ArchiveFileSystem {
             return Ok(());
         };
         let key = non_root(normalize(path))?;
-        // バッチ中: 仮置きした追加なら日時を差し替える。そうでなければ書庫に在る path だけを積む
-        // （無い path を commit まで持ち越すと、バッチ全体がそこで落ちる）。
+        // During a batch: if it is a staged addition, swap its date-time. Otherwise queue only a
+        // path that exists in the archive (carrying a nonexistent path over to commit would make
+        // the whole batch fail there).
         let amended = self.writes.with_current(|batch| {
             batch
                 .plan
@@ -558,7 +573,8 @@ impl WritableFileSystem for ArchiveFileSystem {
         Err(AppError::Unsupported)
     }
 
-    /// 書庫のエントリが持つ日時は更新日時だけ（DOS 日時 / 拡張フィールド）。
+    /// The only date-time an archive entry has is the modification time (DOS date-time /
+    /// extended field).
     fn timestamp_change_support(&self) -> TimestampSupport {
         TimestampSupport::ModifiedOnly
     }
@@ -580,13 +596,15 @@ impl WritableFileSystem for ArchiveFileSystem {
         cancellation_token: Option<Arc<AtomicBool>>,
     ) -> Result<Box<dyn Write + Send>, AppError> {
         let key = non_root(normalize(path))?;
-        // 種類の食い違い（フォルダーの上へファイル、ファイルの下へ書く）は書き始める前に断る。
-        // バッチの commit まで持ち越すと、他の項目ごと落ちる。
+        // Refuse a kind mismatch (a file on top of a folder, writing under a file) before starting
+        // to write. Carrying it over to the batch's commit would make the other items fail along
+        // with it.
         if self.kind_of(&key)? == Some(true) {
             return Err(AppError::AlreadyExists(key));
         }
         self.refuse_file_ancestor(&key)?;
-        // 仮置き先の決定とバッチの世代の取得は 1 回のロックで行う（呼んだスレッドのバッチだけを見る）。
+        // Deciding the staging place and getting the batch generation are done under a single lock
+        // (it looks only at the calling thread's batch).
         let in_batch = self.writes.with_current(|batch| {
             batch
                 .staging
@@ -600,7 +618,7 @@ impl WritableFileSystem for ArchiveFileSystem {
                 (own.path().to_path_buf(), Some(own), None)
             }
         };
-        // バッチ中は同じ staging に複数の writer が並ぶので、名前は一意にする。
+        // During a batch, several writers sit in the same staging, so the name is made unique.
         let (file, temp) = {
             let named = tempfile::Builder::new()
                 .prefix("entry")
@@ -624,8 +642,9 @@ impl WritableFileSystem for ArchiveFileSystem {
         }))
     }
 
-    /// バッチを始める（呼んだスレッドのバッチ）。最外では書庫が書き換えてよいものかを先に確かめる
-    /// （断る書庫は何も始めずに `Err`）。
+    /// Starts a batch (the calling thread's batch). At the outermost level it first checks whether
+    /// the archive may be rewritten (an archive that refuses gives `Err` without starting
+    /// anything).
     fn begin_write_batch(&self) -> Result<(), AppError> {
         let thread = std::thread::current().id();
         let outermost = self
@@ -633,7 +652,8 @@ impl WritableFileSystem for ArchiveFileSystem {
             .lock()
             .get(&thread)
             .is_none_or(|batch| batch.depth == 0);
-        // 確認と仮置き先の作成はロックの外で行う（このスレッドのバッチは他のスレッドが触らない）。
+        // The check and the creation of the staging place are done outside the lock (no other
+        // thread touches this thread's batch).
         let fresh = if outermost {
             self.editor()?.check_editable(&self.archive_path)?;
             Some(tempfile::TempDir::new().map_err(AppError::Io)?)
@@ -651,8 +671,8 @@ impl WritableFileSystem for ArchiveFileSystem {
         Ok(())
     }
 
-    /// 最外の commit で、積んだ計画を 1 回の書き換えとして適用する。結果に関わらず仮置きは捨てる
-    /// ——`Err` なら 1 件も確定していない（契約）。
+    /// At the outermost commit, applies the queued plan as a single rewrite. The staged files are
+    /// discarded whatever the result — on `Err`, not one item has been settled (the contract).
     fn commit_write_batch(&self) -> Result<(), AppError> {
         let (plan, _staging) = {
             let mut map = self.writes.lock();
@@ -667,11 +687,12 @@ impl WritableFileSystem for ArchiveFileSystem {
             if batch.depth > 0 {
                 return Ok(());
             }
-            // 終わったスレッドの項目は取り除く（増え続けない）。
+            // Remove the entry of a finished thread (so the map does not keep growing).
             let batch = map.remove(&thread).unwrap_or_default();
             (batch.plan, batch.staging)
         };
-        // `_staging` は適用が終わるまで生かし、関数の終わりで消える。
+        // `_staging` is kept alive until the apply finishes, and disappears at the end of the
+        // function.
         let plan_is_empty = plan.deletions.is_empty()
             && plan.renames.is_empty()
             && plan.copies.is_empty()
@@ -685,9 +706,11 @@ impl WritableFileSystem for ArchiveFileSystem {
 }
 
 impl ArchiveFileSystem {
-    /// バッチ中なら計画へ積み、バッチ外ならその場で 1 件の計画として適用する。
+    /// Queues into the plan during a batch; outside a batch, applies it on the spot as a plan of
+    /// one item.
     fn add_or_apply(&self, addition: ArchiveAddition) -> Result<(), AppError> {
-        // 呼んだスレッドのバッチだけを見る。無ければバッチの外（その場で適用）。
+        // Look only at the calling thread's batch. If there is none, it is outside a batch
+        // (apply on the spot).
         let addition = match self.writes.with_current(|batch| {
             batch.plan.additions.retain(|a| a.path != addition.path);
             batch.plan.additions.push(addition.clone());

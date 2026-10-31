@@ -7,28 +7,30 @@ use std::io::Read;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
-/// 単体 .zst ファイル用プロバイダー。
-/// アーカイブとして開くと、圧縮前のファイル（拡張子を除いた名前）1エントリを返す。
+/// A provider for standalone .zst files.
+/// When opened as an archive, it returns one entry: the file before compression (the name without
+/// the extension).
 #[derive(Default)]
 pub struct ZstArchiveProvider;
 
-/// zstd フレームヘッダーからオリジナルの展開後サイズを読み取る。
-/// サイズが埋め込まれていない場合は 0 を返す。
+/// Reads the original extracted size from the zstd frame header.
+/// Returns 0 if the size is not embedded.
 fn decompressed_size(archive_path: &Path, cancel: Option<&AtomicBool>) -> u64 {
     let Ok(mut file) = ArchiveSource::open(archive_path, cancel) else {
         return 0;
     };
-    // zstd フレームヘッダーの最大サイズ: magic(4) + descriptor(1) + window(1) + dict_id(4) + content_size(8) = 18 bytes
+    // Maximum size of a zstd frame header:
+    // magic(4) + descriptor(1) + window(1) + dict_id(4) + content_size(8) = 18 bytes
     let mut header = [0u8; 18];
     let n = file.read(&mut header).unwrap_or(0);
-    // Ok(Some(n)) = サイズあり / Ok(None) = ヘッダーに未記録 / Err = 不正フレーム
+    // Ok(Some(n)) = has a size / Ok(None) = not recorded in the header / Err = invalid frame
     match zstd::zstd_safe::get_frame_content_size(&header[..n]) {
         Ok(Some(n)) => n,
         _ => 0,
     }
 }
 
-/// `.zst` 拡張子を除いた内部ファイル名を返す。
+/// Returns the inner file name with the `.zst` extension removed.
 fn inner_name(path: &Path) -> String {
     let file_name = path
         .file_name()
@@ -47,7 +49,7 @@ impl ArchiveProvider for ZstArchiveProvider {
         &["zst"]
     }
 
-    // .tar.zst は TarArchiveProvider が担当するため除外する
+    // .tar.zst is handled by TarArchiveProvider, so it is excluded
     fn supports(&self, path: &Path) -> bool {
         let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
             return false;
@@ -115,7 +117,8 @@ impl ArchiveProvider for ZstArchiveProvider {
         read_entry_limited(archive_path, entry_path, u64::MAX, cancel)
     }
 
-    /// 列挙時のサイズは常に `0`（未知）のため、展開するバイト数そのものを抑える（#1091）。
+    /// The size at listing time is always `0` (unknown), so the number of bytes actually extracted
+    /// is bounded (#1091).
     fn read_entry_bounded(
         &self,
         archive_path: &Path,
@@ -127,7 +130,8 @@ impl ArchiveProvider for ZstArchiveProvider {
     }
 }
 
-/// エントリ内容を先頭 `limit` バイトまで読む。`read_entry` / `read_entry_bounded` の実体。
+/// Reads the entry contents up to the first `limit` bytes. The body of `read_entry` /
+/// `read_entry_bounded`.
 fn read_entry_limited(
     archive_path: &Path,
     entry_path: &Path,
@@ -145,8 +149,9 @@ fn read_entry_limited(
     decode_prefix(source, limit)
 }
 
-/// 復号器の失敗より読み口の記録を先に見る（#2088）。`zstd::Decoder::new` は復号コンテキストを
-/// 作るだけで読み口を読まない（`zstd 0.14`）が、`io::Result` を返す入口なので同じ規則で扱う。
+/// Looks at the reader's record before the decoder's failure (#2088). `zstd::Decoder::new` only
+/// creates the decoding context and does not read the reader (`zstd 0.14`), but it is an entry
+/// point that returns `io::Result`, so it is handled by the same rule.
 fn decode_prefix<'a, O: SourceOpener + 'a>(
     source: ArchiveSource<'a, O>,
     limit: u64,
@@ -168,14 +173,14 @@ mod tests {
     fn create_zst(path: &Path, content: &[u8]) {
         let file = std::fs::File::create(path).unwrap();
         let mut enc = zstd::Encoder::new(file, 0).unwrap();
-        // コンテンツサイズをフレームヘッダーに書き込む（zstd コマンドと同挙動）
+        // Write the content size into the frame header (the same behavior as the zstd command)
         enc.set_pledged_src_size(Some(content.len() as u64))
             .unwrap();
         enc.write_all(content).unwrap();
         enc.finish().unwrap();
     }
 
-    /// 上限を超えるストリームは先頭 `limit` バイトだけ復号する（#1091）。
+    /// A stream that exceeds the limit is decoded only up to the first `limit` bytes (#1091).
     #[test]
     fn bounded_read_returns_only_the_prefix() {
         let dir = tempfile::tempdir().unwrap();
@@ -198,8 +203,8 @@ mod tests {
         );
     }
 
-    /// `.zst` はフレームヘッダーへ書き込んだ展開後サイズ（`set_pledged_src_size`）と、
-    /// fs から得た圧縮後サイズの両方を申告する。
+    /// `.zst` reports both the extracted size written into the frame header
+    /// (`set_pledged_src_size`) and the compressed size obtained from the fs.
     #[test]
     fn zst_satisfies_the_single_file_archive_contract() {
         assert_single_file_archive_provider(
@@ -216,9 +221,10 @@ mod tests {
         );
     }
 
-    // ── 読み口の記録（#2088）────────────────────────────────────────────────
+    // ── The reader's record (#2088) ─────────────────────────────────────────
 
-    /// 決定的な擬似乱数列（LCG）。`archive_source::tests::pseudo_random_bytes` と同じ生成式。
+    /// A deterministic pseudo-random sequence (LCG). The same generator formula as
+    /// `archive_source::tests::pseudo_random_bytes`.
     fn pseudo_random_bytes(len: usize) -> Vec<u8> {
         let mut state: u64 = 0x1234_5678_9abc_def0;
         (0..len)
@@ -231,9 +237,10 @@ mod tests {
             .collect()
     }
 
-    /// **復号中に読み口が再開し切れなければ、`ArchiveError` ではなく `Io` として返る**
-    /// （#2088）。`zstd::Decoder` は読み口の I/O 失敗を自分のエラーへ包むため、`decode_prefix`
-    /// が読み口の記録を先に見ていないと環境側の失敗が別の分類に化ける。
+    /// **If the reader cannot resume during decoding, it comes back as `Io`, not as
+    /// `ArchiveError`** (#2088). `zstd::Decoder` wraps the reader's I/O failure into its own
+    /// error, so unless `decode_prefix` looks at the reader's record first, a failure on the
+    /// environment's side turns into a different classification.
     #[test]
     fn a_source_failure_while_decoding_is_reported_as_io() {
         use crate::infrastructure::local_filesystem::archive_source::testing::Script;
@@ -245,24 +252,25 @@ mod tests {
         let bytes = std::fs::read(&zst_path).unwrap();
 
         let script = Script::new(bytes);
-        // MAX_RETRIES (3) を超える回数——再開し続けても最後には諦める。
+        // More times than MAX_RETRIES (3) — even if it keeps resuming, it gives up in the end.
         for _ in 0..10 {
             script.schedule_read_failure(0, ERROR_UNEXP_NET_ERR.0 as i32);
         }
         let source = ArchiveSource::with_opener(script, std::time::Duration::ZERO, None)
-            .expect("open は成功する");
+            .expect("open succeeds");
 
         let err = match decode_prefix(source, u64::MAX) {
-            Ok(_) => panic!("読み口が失敗し続けているのに復号できてしまった"),
+            Ok(_) => panic!("it decoded even though the reader keeps failing"),
             Err(e) => e,
         };
         assert!(
             matches!(&err, AppError::Io(e) if e.raw_os_error() == Some(ERROR_UNEXP_NET_ERR.0 as i32)),
-            "Io ではなく別の分類で戻った: {err:?}"
+            "came back with a different classification instead of Io: {err:?}"
         );
     }
 
-    /// **復号中の一過性の失敗は、開き直して再開すれば普通に復号できる**（#2088）。
+    /// **A transient failure during decoding decodes normally once reopened and resumed**
+    /// (#2088).
     #[test]
     fn a_transient_source_failure_is_retried_while_decoding() {
         use crate::infrastructure::local_filesystem::archive_source::testing::Script;
@@ -278,11 +286,11 @@ mod tests {
         script.schedule_read_failure(bytes.len() as u64 / 2, ERROR_UNEXP_NET_ERR.0 as i32);
         let opens = script.opens.clone();
         let source = ArchiveSource::with_opener(script, std::time::Duration::ZERO, None)
-            .expect("open は成功する");
+            .expect("open succeeds");
 
-        let decoded =
-            decode_prefix(source, u64::MAX).expect("一過性の失敗は再開して復号できるべき");
+        let decoded = decode_prefix(source, u64::MAX)
+            .expect("a transient failure should be resumed and decoded");
         assert_eq!(decoded, content);
-        assert_eq!(opens.get(), 2, "初回 + 再開 1 回のはず");
+        assert_eq!(opens.get(), 2, "should be the first open + 1 resume");
     }
 }

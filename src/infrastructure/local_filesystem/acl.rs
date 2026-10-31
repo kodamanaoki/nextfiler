@@ -1,40 +1,48 @@
-//! 転送後のアクセス権（DACL）の調整（#1583）。
+//! Adjusting the access rights (DACL) after a transfer (#1583).
 //!
-//! [`WritableFileSystem::adjust_transfer_acl`] のローカル FS 実装。転送そのものは
-//! `IFileOperation` に丸投げしたまま（[`transfer`](super::transfer)）で、ここは**終わった後に
-//! 宛先の DACL だけを書き換える**。既定では呼ばれない——設定
-//! （`[file_operations] copy_acl` / `move_acl`）で利用者が選んだときだけ通る。
+//! The local file system implementation of [`WritableFileSystem::adjust_transfer_acl`]. The
+//! transfer itself is still handed over wholesale to `IFileOperation`
+//! ([`transfer`](super::transfer)), and this module **rewrites only the DACL of the destination
+//! after it has finished**. It is not called by default — it runs only when the user chooses it
+//! with the settings (`[file_operations] copy_acl` / `move_acl`).
 //!
-//! ## 触る範囲
+//! ## The range it touches
 //!
-//! 転送したトップレベル項目だけで、配下へは降りない。`SetNamedSecurityInfoW` は DACL を
-//! 設定すると**継承可能な ACE を子オブジェクトへ伝播する**ので、継承だけで権限が決まっている
-//! 配下は自動で追随する（伝播が実際に起きることは `acl_tests.rs` で実測して固定してある——
-//! 文書がそう書いていても、支えているのが偶然なら形を変えた瞬間に消える）。閉じたい事故は
-//! どちらもトップレベルの「遮断」と「明示 ACE」で決まる:
+//! Only the top-level items that were transferred; it does not descend below them.
+//! `SetNamedSecurityInfoW` **propagates inheritable ACEs to child objects** when it sets a DACL,
+//! so descendants whose rights are decided by inheritance alone follow automatically (that the
+//! propagation actually happens was measured and pinned in `acl_tests.rs` — even if a document
+//! says so, if what supports it is a coincidence, it disappears the moment the shape changes).
+//! The accidents we want to close are both decided by the top level's "block" and "explicit ACE":
 //!
-//! - コピー: 継承の遮断が外れ、私的フォルダーが宛先の継承で読めるようになる
-//! - 移動: 明示 ACE と遮断がそのまま運ばれ、移動先の権限が付いてこない
+//! - Copy: the inheritance block is lost, and a private folder becomes readable through the
+//!   destination's inheritance
+//! - Move: the explicit ACEs and the block are carried over as they are, and the rights of the
+//!   move destination do not come along
 //!
-//! ## 明示 ACE だけを持ち回る理由
+//! ## Why only explicit ACEs are carried around
 //!
-//! 読むのも書くのも**継承していない ACE だけ**にしてある（`INHERITED_ACE`＝0x10 が立っている
-//! ACE は落とす）。混ぜたまま書くと、親から降ってきたはずの ACE がその項目の明示 ACE に化け、
-//! 以後は親の権限変更が届かなくなる——**はずだが、そこは OS も守っている**。変異検証で
-//! この絞り込みを外しても宛先に転送元の継承 ACE は現れなかった（`SetNamedSecurityInfoW` が
-//! 継承フラグの立った ACE を捨て、親から継承を引き直すため）。
+//! Both reading and writing are limited to **ACEs that are not inherited** (an ACE with
+//! `INHERITED_ACE` = 0x10 set is dropped). If they were written mixed, an ACE that had come down
+//! from the parent would turn into an explicit ACE of that item, and changes to the parent's
+//! rights would no longer reach it afterwards — **but the OS guards that too**. Even when this
+//! narrowing was removed in a mutation check, the source's inherited ACEs did not appear at the
+//! destination (because `SetNamedSecurityInfoW` discards ACEs with the inherited flag and
+//! re-derives inheritance from the parent).
 //!
-//! したがってこの絞り込みが実際に効いているのは**「調整するものがあるか」の判定**のほうである
-//! （[`Dacl::empty`]）。外すと、継承 ACE しか持たない項目まで「明示 ACE がある」と数えて
-//! 書きに行き、移動では書き戻しの対象が転送した全件へ膨らむ。
+//! So where this narrowing actually has an effect is **the decision of "is there anything to
+//! adjust"** ([`Dacl::empty`]). Without it, even an item that has only inherited ACEs would be
+//! counted as "has explicit ACEs" and be written, and for a move the targets of the write-back
+//! would swell to every transferred item.
 //!
-//! ## パスの渡し方
+//! ## How paths are passed
 //!
-//! `GetNamedSecurityInfoW` / `SetNamedSecurityInfoW` / `GetVolumePathNameW` は**ファイル API**
-//! なので、[`win32_path::file_api_wide`] で `\\?\` 付きへ変換して渡す（#1327）。素の
-//! `to_wide` だと `MAX_PATH` を超える宛先で必ず失敗し、**転送は成功したのにアクセス権だけ
-//! 調整できなかった**というエラーが深い階層でだけ出る。シェル API（`IFileOperation`）とは
-//! 系統が逆で、あちらへは `\\?\` を渡してはいけない。
+//! `GetNamedSecurityInfoW` / `SetNamedSecurityInfoW` / `GetVolumePathNameW` are **file APIs**, so
+//! the path is converted to the `\\?\` form with [`win32_path::file_api_wide`] and passed (#1327).
+//! With a plain `to_wide`, a destination beyond `MAX_PATH` always fails, and the error **"the
+//! transfer succeeded but only the access rights could not be adjusted"** appears only in deep
+//! hierarchies. The route is the opposite of the shell API (`IFileOperation`), to which `\\?\`
+//! must not be passed.
 
 use crate::domain::acl::{AclAction, AclSnapshot};
 use crate::domain::error::AppError;
@@ -54,30 +62,31 @@ use windows::Win32::Security::{
 use windows::Win32::Storage::FileSystem::{
     GetVolumeInformationW, GetVolumeNameForVolumeMountPointW, GetVolumePathNameW,
 };
-// windows-rs は `FILE_PERSISTENT_ACLS`（`GetVolumeInformationW` のフラグ）を
-// `Win32_System_SystemServices` に置いている（`Win32_Storage_FileSystem` ではない）。
+// windows-rs puts `FILE_PERSISTENT_ACLS` (a flag of `GetVolumeInformationW`) in
+// `Win32_System_SystemServices` (not in `Win32_Storage_FileSystem`).
 use windows::Win32::System::SystemServices::FILE_PERSISTENT_ACLS;
 use windows::core::PCWSTR;
 
-/// `ACE_HEADER::AceFlags` の `INHERITED_ACE`。windows-rs の定数は `AceFlags`（`u8`）と型が
-/// 合わないため、`acl_tests.rs` と同じくローカル定数で持つ。
+/// The `INHERITED_ACE` of `ACE_HEADER::AceFlags`. The constant of windows-rs does not match the
+/// type of `AceFlags` (`u8`), so it is held as a local constant, as `acl_tests.rs` does.
 const INHERITED_ACE_FLAG: u8 = 0x10;
 
-/// `AddAce` の「末尾へ足す」を表す位置。`MAXDWORD`。
+/// The position that means "append at the end" for `AddAce`. `MAXDWORD`.
 const ACE_APPEND: u32 = u32::MAX;
 
-/// 1 項目ぶんの DACL のスナップショット（このモジュール内の作業用）。
+/// A snapshot of the DACL of one item (working data inside this module).
 struct Dacl {
-    /// 継承していない ACE だけを詰め直した DACL（DWORD 列）。
+    /// A DACL (a DWORD sequence) repacked with only the ACEs that are not inherited.
     acl: Vec<u32>,
-    /// 継承を遮断していたか。
+    /// Whether inheritance was blocked.
     protected: bool,
-    /// 明示 ACE が 1 つも無く、遮断もされていないか。**「調整しても何も変わらない」の判定**に
-    /// 使う（触らずに済むなら触らない）。
+    /// Whether there is no explicit ACE at all and inheritance is not blocked either. Used for
+    /// **the decision "adjusting would change nothing"** (if we can do without touching it, we do
+    /// not touch it).
     empty: bool,
 }
 
-/// 転送後の DACL 調整（[`WritableFileSystem::adjust_transfer_acl`] の実体）。
+/// DACL adjustment after a transfer (the body of [`WritableFileSystem::adjust_transfer_acl`]).
 ///
 /// [`WritableFileSystem::adjust_transfer_acl`]:
 ///     crate::domain::file_system::WritableFileSystem::adjust_transfer_acl
@@ -92,9 +101,9 @@ pub(crate) fn adjust_transfer_acl(
     let mut snapshots = Vec::new();
     let mut failed: Vec<PathBuf> = Vec::new();
 
-    // `Restore` のときだけ、突き合わせる材料の索引を 1 回組んでおく（#2042）。`apply_one` の
-    // 呼び出し 1 回ごとに `snapshots` を `find` すると、突き合わせのたびに `match_key`
-    // （= `GetLongPathNameW` の syscall）を呼び直すことになる。
+    // Only for `Restore`, build an index of the material to match against once (#2042). If
+    // `snapshots` were searched with `find` on every call of `apply_one`, `match_key` (= the
+    // syscall of `GetLongPathNameW`) would be called again on every match.
     let restore_index = match action {
         AclAction::Restore(snapshots) => Some(index_by_key(
             snapshots.iter().map(|s| (s.path.as_path(), s)),
@@ -104,14 +113,15 @@ pub(crate) fn adjust_transfer_acl(
     };
 
     for dest in dests {
-        // 上書きした項目は対象外。既存オブジェクトに元からあった権限を、利用者の指示なく
-        // 書き換えることになる（宛先を「この転送が作ったもの」と言えるのは上書きでない場合だけ）。
+        // An overwritten item is out of scope. It would rewrite the rights that the existing
+        // object originally had, without the user's instruction (the destination can be called
+        // "what this transfer created" only when it is not an overwrite).
         if dest.overwrote {
             continue;
         }
-        // 同一のローカルボリュームどうしでなければ黙って対象外にする（約束した範囲の外）。
-        // ここでエラーにしないのは、「アクセス権を扱わない場所へ運んだ」だけの転送が
-        // 失敗として見えてしまうため。
+        // Unless both are on the same local volume, silently leave it out of scope (outside the
+        // promised range). It is not made an error here because a transfer that merely "carried
+        // to a place that does not handle access rights" would otherwise look like a failure.
         if !is_adjustable_pair(&dest.src, &dest.dest) {
             continue;
         }
@@ -130,11 +140,11 @@ pub(crate) fn adjust_transfer_acl(
     (snapshots, result)
 }
 
-/// 1 項目を調整する。書き換えたら調整前のスナップショットを返し、**調整しても何も変わらない
-/// ときは書きに行かず `None`** を返す。
+/// Adjusts one item. If it rewrote, it returns the snapshot from before the adjustment; **when
+/// adjusting would change nothing, it does not write and returns `None`**.
 ///
-/// `restore_index` は `action` が `Restore` のときに `adjust_transfer_acl` が 1 回だけ組んだ
-/// 索引（#2042）。`Restore` 以外では `None`。
+/// `restore_index` is the index that `adjust_transfer_acl` built just once when `action` is
+/// `Restore` (#2042). It is `None` for anything other than `Restore`.
 fn apply_one(
     dest: &TransferDest,
     action: &AclAction,
@@ -143,8 +153,9 @@ fn apply_one(
     match action {
         AclAction::SystemDefault => Ok(None),
         AclAction::PreserveFromSource => {
-            // 権限の出所はコピー元。コピー元が明示 ACE も遮断も持たないなら、コピーが作った
-            // 「宛先の継承だけ」がそのまま望みの状態なので触らない。
+            // The source of the rights is the copy source. If the copy source has neither explicit
+            // ACEs nor a block, the "destination's inheritance only" that the copy created is
+            // already the desired state, so it is not touched.
             let desired = read_dacl(&dest.src)?;
             if desired.empty {
                 return Ok(None);
@@ -154,7 +165,8 @@ fn apply_one(
             Ok(Some(snapshot(dest, before)))
         }
         AclAction::ReinheritAtDest => {
-            // 落とす対象は宛先（＝移動で運ばれてきた同じオブジェクト）が持っているもの。
+            // What is dropped is what the destination (= the same object that was carried over by
+            // the move) holds.
             let before = read_dacl(&dest.dest)?;
             if before.empty {
                 return Ok(None);
@@ -170,10 +182,11 @@ fn apply_one(
             Ok(Some(snapshot(dest, before)))
         }
         AclAction::Restore(_) => {
-            // 書き戻す先は「戻し転送で着地したパス」。前向きのときに記録した出所パスと
-            // 突き合わせ、**この戻し転送が実際に動かした項目にだけ**書き戻す。他人のパスを
-            // 拾わないためのガードで、突き合わない項目は黙って飛ばす。索引は
-            // `adjust_transfer_acl` 側で 1 回だけ組んである（#2042）。
+            // The write-back target is "the path where the return transfer landed". It is matched
+            // against the source path recorded at the forward operation, and the write-back goes
+            // **only to items that this return transfer actually moved**. This is a guard so that
+            // someone else's path is not picked up, and an item that does not match is silently
+            // skipped. The index is built just once on the `adjust_transfer_acl` side (#2042).
             let Some(found) = restore_index.and_then(|i| i.get(&match_key(&dest.dest))) else {
                 return Ok(None);
             };
@@ -185,16 +198,18 @@ fn apply_one(
                     empty: false,
                 },
             )?;
-            // 書き戻しは記録しない。Redo は前向きの経路（設定に従う調整）が作り直す。
+            // The write-back is not recorded. Redo is rebuilt by the forward route (the adjustment
+            // that follows the settings).
             Ok(None)
         }
     }
 }
 
-/// 調整前の状態を、**書き戻す先のパス**（＝出所）と対にして持つ。
+/// Holds the state from before the adjustment paired with **the path to write back to** (= the
+/// source).
 ///
-/// 宛先ではなく出所を持つのは、これを使うのが移動の Undo だから——戻し転送が終わったとき、
-/// 項目が居るのは出所のほうである。
+/// It holds the source rather than the destination because what uses this is the Undo of a move —
+/// when the return transfer has finished, the item is at the source.
 fn snapshot(dest: &TransferDest, before: Dacl) -> AclSnapshot {
     AclSnapshot {
         path: dest.src.clone(),
@@ -203,15 +218,15 @@ fn snapshot(dest: &TransferDest, before: Dacl) -> AclSnapshot {
     }
 }
 
-/// `path` の DACL から、継承していない ACE だけを集める。
+/// Collects only the ACEs that are not inherited from the DACL of `path`.
 fn read_dacl(path: &Path) -> Result<Dacl, ()> {
     let wide = win32_path::file_api_wide(path);
     let mut dacl: *mut ACL = std::ptr::null_mut();
     let mut psd = PSECURITY_DESCRIPTOR::default();
 
-    // SAFETY: `wide` は NUL 終端で呼び出し中は生存している。`psd` は成功時にだけ確保され、
-    //         この関数を抜ける前に必ず `LocalFree` する。`dacl` は `psd` の内部を指すので
-    //         個別には解放しない。
+    // SAFETY: `wide` is NUL-terminated and alive during the call. `psd` is allocated only on
+    //         success, and is always freed with `LocalFree` before leaving this function. `dacl`
+    //         points inside `psd`, so it is not freed separately.
     unsafe {
         let status = GetNamedSecurityInfoW(
             PCWSTR(wide.as_ptr()),
@@ -224,9 +239,10 @@ fn read_dacl(path: &Path) -> Result<Dacl, ()> {
             &mut psd,
         );
         if status != ERROR_SUCCESS {
-            // 利用者へ出す文言は「どれが調整できなかったか」までしか言えない（原因が 1 つに
-            // 決まらないため。`ItemsNotTransferred` と同じ規約）。**原因を追える形はログにしか
-            // 残らない**ので、Win32 のコードをここで落とさない。
+            // The wording shown to the user can say only "which ones could not be adjusted" (the
+            // cause is not narrowed to one; the same convention as `ItemsNotTransferred`). **The
+            // only form in which the cause can be traced is the log**, so the Win32 code is not
+            // dropped here.
             log::warn!(
                 "GetNamedSecurityInfoW failed: path={} code={}",
                 path.display(),
@@ -240,13 +256,14 @@ fn read_dacl(path: &Path) -> Result<Dacl, ()> {
         let protected = GetSecurityDescriptorControl(psd, &mut control, &mut revision).is_ok()
             && control & SE_DACL_PROTECTED.0 != 0;
 
-        // **DACL が NULL の項目には触らない**（遮断されていても）。
+        // **Do not touch an item whose DACL is NULL** (even if it is blocked).
         //
-        // NULL の DACL は「誰でも全アクセス」という特別な状態で、**ACE 0 個の DACL
-        // （＝誰も入れない）とは意味が正反対**。ここが持てるのは ACE の列だけなので、
-        // 忠実に写すことも書き戻すこともできない——`protected` が立っているからと
-        // 「0 個の DACL を遮断付きで書く」へ倒すと、全開だった項目を**誰も開けなくする**。
-        // 触らなければ OS の既定の扱い（現行挙動）のまま残るだけで済む。
+        // A NULL DACL is the special state "everyone has full access", and **its meaning is the
+        // exact opposite of a DACL with 0 ACEs (= nobody can enter)**. What this module can hold
+        // is only a sequence of ACEs, so it can neither copy it faithfully nor write it back —
+        // falling to "write a DACL of 0 entries with the block" just because `protected` is set
+        // would **make an item that was wide open unopenable by anyone**. If it is not touched, it
+        // simply stays under the OS's default handling (the current behavior).
         let Some(dacl) = dacl.as_ref() else {
             let _ = LocalFree(Some(HLOCAL(psd.0)));
             return Ok(Dacl {
@@ -281,19 +298,21 @@ fn read_dacl(path: &Path) -> Result<Dacl, ()> {
     }
 }
 
-/// ACE の並びを 1 つの DACL（DWORD 列）へ詰め直す。
+/// Repacks a sequence of ACEs into one DACL (a DWORD sequence).
 ///
 /// # Safety
 ///
-/// `aces` の各要素は、呼び出し中に生きている有効な ACE を指していること。
+/// Each element of `aces` must point at a valid ACE that is alive during the call.
 unsafe fn build_acl(aces: &[&ACE_HEADER]) -> Result<Vec<u32>, ()> {
     let body: usize = aces.iter().map(|a| a.AceSize as usize).sum();
     let size = std::mem::size_of::<ACL>() + body;
-    // `ACL` も個々の ACE も 4 の倍数の大きさを持つので端数は出ないが、将来の値に備えて切り上げる。
+    // Both `ACL` and each ACE have a size that is a multiple of 4, so no remainder arises, but
+    // round up to be ready for future values.
     let mut buf = vec![0u32; size.div_ceil(4)];
     let acl = buf.as_mut_ptr() as *mut ACL;
 
-    // SAFETY: `buf` は `size` バイト以上を連続で持ち、DWORD 境界に置かれている（`Vec<u32>`）。
+    // SAFETY: `buf` holds at least `size` contiguous bytes and is placed on a DWORD boundary
+    //         (`Vec<u32>`).
     unsafe {
         if InitializeAcl(acl, size as u32, ACL_REVISION).is_err() {
             return Err(());
@@ -308,17 +327,17 @@ unsafe fn build_acl(aces: &[&ACE_HEADER]) -> Result<Vec<u32>, ()> {
     Ok(buf)
 }
 
-/// ACE を 1 つも持たない DACL。
+/// A DACL that holds no ACE at all.
 fn empty_acl() -> Vec<u32> {
-    // SAFETY: 空の並びなので参照は 1 つも読まれない。
+    // SAFETY: It is an empty sequence, so no reference is ever read.
     unsafe { build_acl(&[]) }.unwrap_or_default()
 }
 
-/// `path` の DACL を `desired` の内容へ設定する。
+/// Sets the DACL of `path` to the contents of `desired`.
 ///
-/// 遮断の有無は `PROTECTED` / `UNPROTECTED_DACL_SECURITY_INFORMATION` で**必ずどちらかを明示**
-/// する。省略すると現在の遮断状態が据え置かれ、「継承し直す」が遮断されたフォルダーで何も
-/// しないまま成功する。
+/// Whether it is blocked is **always stated explicitly, one way or the other**, with
+/// `PROTECTED` / `UNPROTECTED_DACL_SECURITY_INFORMATION`. If omitted, the current block state is
+/// left as is, and "re-inherit" succeeds without doing anything on a folder that is blocked.
 fn write_dacl(path: &Path, desired: &Dacl) -> Result<(), ()> {
     if desired.acl.is_empty() {
         return Err(());
@@ -329,8 +348,8 @@ fn write_dacl(path: &Path, desired: &Dacl) -> Result<(), ()> {
     } else {
         UNPROTECTED_DACL_SECURITY_INFORMATION
     };
-    // SAFETY: `wide` は NUL 終端。`desired.acl` は [`build_acl`] が組んだ有効な ACL で、
-    //         呼び出し中は生存している。所有者・グループ・SACL は触らないので `None`。
+    // SAFETY: `wide` is NUL-terminated. `desired.acl` is a valid ACL built by [`build_acl`] and
+    //         is alive during the call. The owner, group and SACL are not touched, so `None`.
     let status = unsafe {
         SetNamedSecurityInfoW(
             PCWSTR(wide.as_ptr()),
@@ -345,7 +364,7 @@ fn write_dacl(path: &Path, desired: &Dacl) -> Result<(), ()> {
     if status == ERROR_SUCCESS {
         Ok(())
     } else {
-        // 読み取り側と同じ理由でコードをログへ残す。
+        // Leave the code in the log for the same reason as on the reading side.
         log::warn!(
             "SetNamedSecurityInfoW failed: path={} code={}",
             path.display(),
@@ -355,24 +374,27 @@ fn write_dacl(path: &Path, desired: &Dacl) -> Result<(), ()> {
     }
 }
 
-/// 調整の対象になる `(出所, 宛先)` の組か（#1583, PR #1823 のレビュー P2）。
+/// Whether the `(source, destination)` pair is subject to adjustment (#1583, review P2 of
+/// PR #1823).
 ///
-/// **同一のローカルボリュームどうしに限る**。設定の説明も
-/// [`commands.md`](../../../../docs/dev/specs/operations/commands.md) も「同じドライブの
-/// ローカルフォルダーどうしだけ」と約束しているので、判定もそこへ揃える。宛先が
-/// `FILE_PERSISTENT_ACLS` を返すかだけを見ていると、**NTFS を backing に持つ SMB 共有**が
-/// 素通りする——利用者が「無視される」と思っている共有の DACL を書き換えることになるし、
-/// 別ボリューム間の挙動は #1476 の実測範囲の外（#1589 が未検証のまま残している）。
+/// **Limited to two items on the same local volume.** Both the description of the setting and
+/// [`commands.md`](../../../../docs/dev/specs/operations/commands.md) promise "only between local
+/// folders on the same drive", so the decision is aligned with that. If only whether the
+/// destination returns `FILE_PERSISTENT_ACLS` were checked, **an SMB share backed by NTFS** would
+/// slip through — the DACL of a share that the user believes is "ignored" would be rewritten, and
+/// the behavior between different volumes is outside the range measured in #1476 (#1589 leaves it
+/// unverified).
 ///
-/// 判定は 3 つとも [`volume_of`] の 1 回の問い合わせから導く（同じ材料から 2 度導くと片方を
-/// 忘れる）。どちらかのボリュームを引けない場合は**調整しない側へ倒す**。
+/// All three decisions are derived from one query of [`volume_of`] (deriving them twice from the
+/// same material would forget one of them). If either volume cannot be resolved, it **falls to the
+/// side of not adjusting**.
 pub(crate) fn is_adjustable_pair(src: &Path, dest: &Path) -> bool {
     pair_is_adjustable(volume_of(src).as_ref(), volume_of(dest).as_ref())
 }
 
-/// [`is_adjustable_pair`] の判定そのもの。引き当てと分けてあるのは、**この機械では第 2 の
-/// ローカルボリュームを作れない**（#1589）ため——別ボリュームどうしを弾くことは、パスからは
-/// 材料を組めず、ここでしか測れない。
+/// The decision of [`is_adjustable_pair`] itself. It is separated from the lookup because **this
+/// machine cannot create a second local volume** (#1589) — rejecting two different volumes cannot
+/// be set up from paths and can be measured only here.
 pub(crate) fn pair_is_adjustable(from: Option<&Volume>, to: Option<&Volume>) -> bool {
     match (from, to) {
         (Some(from), Some(to)) => from.guid == to.guid && to.persists_acls,
@@ -380,35 +402,40 @@ pub(crate) fn pair_is_adjustable(from: Option<&Volume>, to: Option<&Volume>) -> 
     }
 }
 
-/// パスが載っているボリュームの素性。
+/// The identity of the volume that a path sits on.
 pub(crate) struct Volume {
-    /// `\\?\Volume{GUID}\` 形式の名前。**ローカルボリュームでしか得られない**ので、これが
-    /// 取れること自体が「ネットワーク上ではない」の判定を兼ねる（UNC もマップしたドライブも
-    /// `GetVolumeNameForVolumeMountPointW` が失敗する）。同一性の比較にも使う——ドライブ文字と
-    /// マウントポイントは同じボリュームに複数付きうるので、根の綴りでは比べられない。
+    /// A name of the form `\\?\Volume{GUID}\`. It is **available only for local volumes**, so
+    /// being able to get it also serves as the decision "not on the network" (for both UNC and a
+    /// network drive, `GetVolumeNameForVolumeMountPointW` fails). It is also used for comparing
+    /// identity — several drive letters and mount points can be attached to the same volume, so
+    /// the spelling of the root cannot be compared.
     pub(crate) guid: Vec<u16>,
-    /// アクセス権を保存するか（`FILE_PERSISTENT_ACLS`）。exFAT / FAT のローカルボリュームは
-    /// 同一でも保存しないので、同一性とは別に見る。
+    /// Whether it persists access rights (`FILE_PERSISTENT_ACLS`). A local exFAT / FAT volume does
+    /// not persist them even when it is the same volume, so this is looked at separately from
+    /// identity.
     pub(crate) persists_acls: bool,
 }
 
-/// `path` が載っているボリュームの GUID 名（`\\?\Volume{GUID}\` 形式の UTF-16 列）を引く。
-/// 引けなければ `None`（＝ネットワーク上・マップしたドライブなど GUID を持たないボリューム）。
+/// Looks up the GUID name (a UTF-16 sequence of the form `\\?\Volume{GUID}\`) of the volume that
+/// `path` sits on. `None` if it cannot be resolved (= a volume without a GUID, such as one on the
+/// network or a network drive).
 ///
-/// **ローカルボリュームでしか得られない**ので、これが取れること自体が「ネットワーク上ではない」
-/// の判定を兼ねる（UNC もマップしたドライブも `GetVolumeNameForVolumeMountPointW` が失敗する）。
-/// 同一性の比較にも使う——ドライブ文字とマウントポイントは同じボリュームに複数付きうるので、
-/// 根の綴りでは比べられない（#1475 の並列化キー解決もここを共有する）。
+/// It is **available only for local volumes**, so being able to get it also serves as the
+/// decision "not on the network" (for both UNC and a network drive,
+/// `GetVolumeNameForVolumeMountPointW` fails). It is also used for comparing identity — several
+/// drive letters and mount points can be attached to the same volume, so the spelling of the root
+/// cannot be compared (the parallelization key resolution of #1475 shares this too).
 pub(crate) fn volume_guid_of(path: &Path) -> Option<Vec<u16>> {
     guid_of_root(&volume_root_of(path)?)
 }
 
-/// `path` が載っているボリュームの同一性の鍵（#2621）。ローカルボリュームは GUID 名、GUID を
-/// 持たないボリューム（ネットワーク共有・マップしたドライブ）は根の綴りを小文字へ畳んだもの。
-/// 根も引けなければ `None`。
+/// The identity key of the volume that `path` sits on (#2621). For a local volume it is the GUID
+/// name; for a volume without a GUID (a network share or a network drive) it is the spelling of
+/// the root case-folded to lowercase. `None` if even the root cannot be resolved.
 ///
-/// 根の綴りで比べるのは GUID が無いときだけ——同じ共有をドライブ文字と UNC で指すと別物に
-/// 見えるが、その誤りは「同じ場所なのに別ボリューム扱い」の側（遅くなるだけ）に倒れる。
+/// The spelling of the root is compared only when there is no GUID — pointing at the same share
+/// by a drive letter and by UNC looks like two different things, but that error falls to the side
+/// of "treated as a different volume although it is the same place" (only slower).
 pub(crate) fn volume_identity_of(path: &Path) -> Option<Vec<u16>> {
     let root = volume_root_of(path)?;
     if let Some(guid) = guid_of_root(&root) {
@@ -423,22 +450,23 @@ pub(crate) fn volume_identity_of(path: &Path) -> Option<Vec<u16>> {
     )
 }
 
-/// `path` が載っているボリュームの根（NUL 終端）。
+/// The root (NUL-terminated) of the volume that `path` sits on.
 fn volume_root_of(path: &Path) -> Option<Vec<u16>> {
     let wide = win32_path::file_api_wide(path);
-    // ボリュームのパスは `MAX_PATH + 1` を超えない（`GetVolumePathNameW` の documented な上限）。
-    // 入力が `\\?\` 付きで長くても、返るのは `\\?\C:\` のような短い形。
+    // The path of a volume does not exceed `MAX_PATH + 1` (the documented upper limit of
+    // `GetVolumePathNameW`). Even if the input is long with `\\?\`, what is returned is a short
+    // form such as `\\?\C:\`.
     let mut root = vec![0u16; 261];
-    // SAFETY: `wide` は NUL 終端。`root` は書き込み先の可変バッファ。
+    // SAFETY: `wide` is NUL-terminated. `root` is the mutable buffer to write into.
     unsafe { GetVolumePathNameW(PCWSTR(wide.as_ptr()), &mut root) }.ok()?;
     Some(root)
 }
 
-/// ボリュームの根から GUID 名（NUL 終端なし）を引く。
+/// Looks up the GUID name (without NUL termination) from the root of a volume.
 fn guid_of_root(root: &[u16]) -> Option<Vec<u16>> {
     let mut guid = vec![0u16; 50];
-    // SAFETY: `root` は `GetVolumePathNameW` が NUL 終端で書いたパス。GUID 名は
-    //         `\\?\Volume{………}\` の 49 文字 + NUL に収まる（documented な形）。
+    // SAFETY: `root` is a path that `GetVolumePathNameW` wrote NUL-terminated. The GUID name fits
+    //         in the 49 characters + NUL of `\\?\Volume{………}\` (the documented form).
     unsafe { GetVolumeNameForVolumeMountPointW(PCWSTR(root.as_ptr()), &mut guid) }.ok()?;
     if let Some(end) = guid.iter().position(|&c| c == 0) {
         guid.truncate(end);
@@ -446,13 +474,15 @@ fn guid_of_root(root: &[u16]) -> Option<Vec<u16>> {
     Some(guid)
 }
 
-/// `path` が載っているボリュームを引く。引けなければ `None`（＝調整しない側へ倒す）。
+/// Looks up the volume that `path` sits on. `None` if it cannot be resolved (= fall to the side
+/// of not adjusting).
 pub(crate) fn volume_of(path: &Path) -> Option<Volume> {
     let root = volume_root_of(path)?;
     let guid = guid_of_root(&root)?;
 
     let mut flags = 0u32;
-    // SAFETY: `root` は上と同じ NUL 終端のパス。他の出力は要らないので `None`。
+    // SAFETY: `root` is the same NUL-terminated path as above. The other outputs are not needed,
+    //         so `None`.
     let ok = unsafe {
         GetVolumeInformationW(
             PCWSTR(root.as_ptr()),

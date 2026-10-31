@@ -1,28 +1,33 @@
-//! ZIP 書庫の編集合成器（#1477）。書庫の中への追加・削除・改名・複製・日時変更を、
-//! **触らないエントリを元のバイト範囲のまま写す**ことで行う。
+//! The editing synthesizer for ZIP archives (#1477). Adding, deleting, renaming, duplicating and
+//! changing the date and time of entries inside an archive is done by **copying the entries it
+//! does not touch as their original byte ranges**.
 //!
-//! # なぜ `zip` クレートで書き直さないのか
+//! # Why not rewrite with the `zip` crate
 //!
-//! `ZipWriter::raw_copy_file` は `file.name()`（UTF-8 フラグ無しの名前を CP437 で復号した文字列）
-//! から名前を作り直し、非 ASCII なら UTF-8 フラグを立てる。CP932 の名前を持つ書庫が不可逆に
-//! 化けるので、既存エントリは**ローカルブロック（ローカルヘッダー + データ + データ記述子）を
-//! そのまま運び、中央ディレクトリの相対オフセット欄だけを書き換える**。名前や日時を変えるときも
-//! ヘッダーの該当欄と名前だけを差し替え、データ部は生のまま写す。
+//! `ZipWriter::raw_copy_file` rebuilds the name from `file.name()` (the name without the UTF-8
+//! flag decoded as CP437) and sets the UTF-8 flag when the name is non-ASCII. An archive that
+//! holds CP932 names would be irreversibly garbled, so existing entries are handled by **carrying
+//! the local block (local header + data + data descriptor) over as it is and rewriting only the
+//! relative-offset field of the central directory**. When a name or a date and time changes, only
+//! the corresponding header field and the name are replaced, and the data part is copied raw.
 //!
-//! 新規エントリだけは `ZipWriter` で一時 zip に書き、その一時 zip のエントリも同じバイト合成で
-//! 取り込む。出力は同じフォルダーの一時ファイルへ書き、`ReplaceFileW` で原子的に置き換える。
-//! 書庫（と追加元）の読み口は素の `File` でなく `ArchiveSource`（NAS の一過性エラーからの再開・
-//! キャンセル・開き直したハンドルの同一性照合）で、他の書庫読み取り経路と揃えてある。
+//! Only new entries are written to a temporary zip with `ZipWriter`, and the entries of that
+//! temporary zip are taken in by the same byte synthesis. The output is written to a temporary
+//! file in the same folder and replaced atomically with `ReplaceFileW`. The reader of the archive
+//! (and of the source being added) is not a plain `File` but an `ArchiveSource` (resumption after
+//! a transient NAS error, cancellation, and identity checking of a reopened handle), aligned with
+//! the other archive-reading routes.
 //!
-//! # 断る書庫
+//! # Archives it refuses
 //!
-//! 暗号化・ZIP64・先頭にデータが付くもの（自己解凍）・分割は、書き始める前に断る
-//! （[`read_index`] も同じ判定）。壊れて見える書庫（ブロックの範囲が重なる等）も断る。
+//! Encrypted ones, ZIP64, those with data prepended (self-extracting) and split ones are refused
+//! before writing starts ([`read_index`] makes the same judgment). Archives that look broken
+//! (block ranges that overlap, etc.) are refused too.
 //!
-//! # 呼び出し元
+//! # Callers
 //!
-//! 計画の型（[`ArchiveEditPlan`] 等）は domain にあり、`ArchiveFileSystem` が
-//! `ArchiveEditor`（`ZipArchiveProvider` が実装）越しに呼ぶ。
+//! The plan types ([`ArchiveEditPlan`] and others) live in the domain, and `ArchiveFileSystem`
+//! calls through `ArchiveEditor` (implemented by `ZipArchiveProvider`).
 
 use crate::domain::archive_provider::{ArchiveAddSource, ArchiveAddition, ArchiveEditPlan};
 use crate::domain::error::{AppError, ErrorDetail};
@@ -59,20 +64,21 @@ const EXTRA_NTFS_TIMES: u16 = 0x000a;
 const FLAG_ENCRYPTED: u16 = 0x0001;
 const FLAG_UTF8: u16 = 0x0800;
 
-/// 日時を表せないときの MS-DOS 日時（1980-01-01 00:00:00）。
+/// The MS-DOS date and time used when a date and time cannot be represented (1980-01-01 00:00:00).
 const DOS_EPOCH: (u16, u16) = (0x0021, 0);
 
-/// 書庫の 1 エントリ（復号後の名前で表す）。
+/// One entry of the archive (represented by its decoded name).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ZipIndexEntry {
-    /// 復号後・`/` 区切り・先頭 `/` なし・ディレクトリは末尾 `/` を落とした形。
+    /// Decoded, `/`-separated, with no leading `/`, and with the trailing `/` of a directory
+    /// dropped.
     pub path: String,
     pub is_dir: bool,
     pub size: u64,
     pub last_modified: Option<SystemTime>,
 }
 
-// ─── エラー ────────────────────────────────────────────────────────────────
+// ─── Errors ────────────────────────────────────────────────────────────────
 
 fn corrupt(what: &str) -> AppError {
     AppError::ArchiveError(ErrorDetail::key_with(
@@ -113,7 +119,7 @@ fn check_cancel(cancel: Option<&AtomicBool>) -> Result<(), AppError> {
     Ok(())
 }
 
-// ─── バイト読み書きの小道具 ──────────────────────────────────────────────
+// ─── Small helpers for reading and writing bytes ─────────────────────────
 
 fn u16_at(b: &[u8], o: usize) -> u16 {
     u16::from_le_bytes([b[o], b[o + 1]])
@@ -144,7 +150,7 @@ fn read_at(file: &mut dyn ReadSeek, offset: u64, len: usize) -> Result<Vec<u8>, 
     Ok(buf)
 }
 
-/// 出力位置を数える書き込み口。
+/// A writer that counts the output position.
 struct Counting<W: Write> {
     inner: W,
     pos: u64,
@@ -162,37 +168,39 @@ impl<W: Write> Write for Counting<W> {
     }
 }
 
-// ─── 読み取り側 ─────────────────────────────────────────────────────────────
+// ─── Reading side ───────────────────────────────────────────────────────────
 
-/// 読み込んだ 1 エントリ。
+/// One entry that was read.
 struct SrcEntry {
-    /// 復号後・正規化・先頭と末尾の `/` を落とした名前。
+    /// The name, decoded and normalized, with the leading and trailing `/` dropped.
     path: String,
     is_dir: bool,
-    /// 展開後サイズ。
+    /// The size after extraction.
     size: u64,
-    /// 中央レコードの MS-DOS (日付, 時刻)。
+    /// The MS-DOS (date, time) of the central record.
     dos: (u16, u16),
-    /// 中央レコード全体（固定部 + 名前 + extra + コメント）。
+    /// The whole central record (fixed part + name + extra + comment).
     central: Vec<u8>,
     header_start: u64,
     data_start: u64,
-    /// ローカルブロックの終端（次のブロックの先頭か中央ディレクトリの開始）。
+    /// The end of the local block (the start of the next block or of the central directory).
     block_end: u64,
 }
 
-/// 書庫の読み口（`ArchiveSource`）を型を消して持つための束。
+/// A bundle for holding the archive's reader (`ArchiveSource`) with its type erased.
 trait ReadSeek: Read + Seek {}
 impl<T: Read + Seek> ReadSeek for T {}
 
-/// 書庫の読み口を 1 本開く手。開いた読み口と、その失敗の記録口（[`SourceFailure`]）を返す。
+/// The means of opening one reader of the archive. It returns the opened reader and the
+/// recording port for its failures ([`SourceFailure`]).
 ///
-/// 本番は [`open_path`]（`ArchiveSource::open`）。テストは開き口を差し替えた `ArchiveSource`
-/// （`archive_source::testing::Script`）を渡し、瞬断の再開・使い切り・取り消しを固定する。
+/// Production uses [`open_path`] (`ArchiveSource::open`). Tests pass an `ArchiveSource` with the
+/// opener swapped out (`archive_source::testing::Script`) and pin down resumption after a
+/// momentary drop, exhaustion of resumptions, and cancellation.
 type OpenSource<'o, 'a> =
     &'o mut dyn FnMut() -> io::Result<(Box<dyn ReadSeek + 'a>, SourceFailure)>;
 
-/// `path` を `ArchiveSource` で開く手（[`OpenSource`] の本番の形）。
+/// The means of opening `path` with `ArchiveSource` (the production form of [`OpenSource`]).
 fn open_path<'a>(
     path: &Path,
     cancel: Option<&'a AtomicBool>,
@@ -222,7 +230,8 @@ struct Eocd {
     comment: Vec<u8>,
 }
 
-/// 末尾から EOCD を探す（コメント長が末尾と整合するものを採る）。
+/// Looks for the EOCD from the end (takes the one whose comment length is consistent with the
+/// end).
 fn find_eocd(file: &mut dyn ReadSeek) -> Result<Eocd, AppError> {
     let len = file.seek(SeekFrom::End(0)).map_err(AppError::Io)?;
     if len < EOCD_FIXED as u64 {
@@ -256,17 +265,18 @@ fn find_eocd(file: &mut dyn ReadSeek) -> Result<Eocd, AppError> {
 }
 
 impl<'a> Src<'a> {
-    /// 書庫を開いて編集可能か確かめ、エントリを読む。断る条件はここに集約する。
+    /// Opens the archive, checks that it can be edited, and reads the entries. The conditions for
+    /// refusing are gathered here.
     fn load(path: &Path, code_page: u32, cancel: Option<&'a AtomicBool>) -> Result<Self, AppError> {
         Self::load_with(&mut open_path(path, cancel), code_page)
     }
 
-    /// [`load`](Self::load) の本体。読み口は `open` で 2 本開く（EOCD の検査とバイト範囲の写し用、
-    /// `ZipArchive` 用）。
+    /// The body of [`load`](Self::load). Two readers are opened with `open` (one for the EOCD
+    /// check and the copying of byte ranges, one for `ZipArchive`).
     fn load_with(open: OpenSource<'_, 'a>, code_page: u32) -> Result<Self, AppError> {
         let (mut file, _) = open().map_err(AppError::Io)?;
 
-        // EOCD 側の拒否条件（ZIP64 / 分割）。
+        // The refusal conditions on the EOCD side (ZIP64 / split).
         let eocd = find_eocd(&mut *file)?;
         if eocd.pos >= 20 {
             let locator = read_at(&mut *file, eocd.pos - 20, 4)?;
@@ -287,8 +297,9 @@ impl<'a> Src<'a> {
             return Err(layout_error());
         }
 
-        // `ZipArchive` は読み口を所有するので、失敗の記録口は先に控える。読み口が記録した I/O 失敗を
-        // `ArchiveError` に化けさせないため、`zip` の失敗は `zip_failure_or_io` で分類する。
+        // `ZipArchive` owns the reader, so the recording port for failures is noted first. So that
+        // an I/O failure the reader recorded is not disguised as `ArchiveError`, failures of `zip`
+        // are classified with `zip_failure_or_io`.
         let (source, failure) = open().map_err(AppError::Io)?;
         let mut archive =
             ZipArchive::new(source).map_err(|e| zip_failure_or_io(&failure, e, zip_error))?;
@@ -296,7 +307,8 @@ impl<'a> Src<'a> {
             return Err(layout_error());
         }
         if archive.len() != eocd.entries_total as usize {
-            // 同じ生の名前が重複していると `ZipArchive` が畳むので、黙って落とさず断る。
+            // `ZipArchive` folds entries when the same raw name is duplicated, so refuse instead of
+            // silently dropping them.
             return Err(corrupt("entry count mismatch"));
         }
         let cd_start = archive.central_directory_start();
@@ -368,7 +380,8 @@ impl<'a> Src<'a> {
         let comment = eocd.comment;
         drop(archive);
 
-        // ローカルブロックの範囲を決める（header_start 順に、次の先頭か中央ディレクトリ開始まで）。
+        // Decide the range of each local block (in header_start order, up to the start of the next
+        // one or of the central directory).
         let mut order: Vec<usize> = (0..entries.len()).collect();
         order.sort_by_key(|&i| entries[i].header_start);
         if let Some(&first) = order.first()
@@ -397,10 +410,12 @@ impl<'a> Src<'a> {
     }
 }
 
-/// 書庫を開いて編集可能か確かめ、索引を返す。`__MACOSX` のメタデータは除く。
+/// Opens the archive, checks that it can be edited, and returns the index. The `__MACOSX`
+/// metadata is excluded.
 pub(crate) fn read_index(archive: &Path, code_page: u32) -> Result<Vec<ZipIndexEntry>, AppError> {
-    // 呼び出し口（`ArchiveEditor::check_editable`）がトークンを持たないので取り消しは渡せない。
-    // 瞬断の再開待ちは最大で `MAX_RETRIES` 回 × 1 秒（ジョブスレッド上なので UI は止まらない）。
+    // The call port (`ArchiveEditor::check_editable`) has no token, so cancellation cannot be
+    // passed. The wait to resume after a momentary drop is at most `MAX_RETRIES` times × 1 second
+    // (it runs on a job thread, so the UI does not stop).
     let src = Src::load(archive, code_page, None)?;
     Ok(src
         .entries
@@ -417,12 +432,13 @@ pub(crate) fn read_index(archive: &Path, code_page: u32) -> Result<Vec<ZipIndexE
         .collect())
 }
 
-// ─── 計画の解決 ─────────────────────────────────────────────────────────────
+// ─── Resolving the plan ─────────────────────────────────────────────────────
 
-/// 出力に載る既存エントリ（名前や日時を変えたものを含む）。
+/// An existing entry that goes into the output (including those whose name or date and time
+/// changed).
 struct Work {
     idx: usize,
-    /// 現在の path（ディレクトリは末尾 `/` なし）。
+    /// The current path (a directory has no trailing `/`).
     path: String,
     renamed: bool,
     dos: Option<(u16, u16)>,
@@ -453,7 +469,7 @@ fn norm_required(p: &str) -> Result<String, AppError> {
     Ok(n)
 }
 
-/// `path` が `base` そのもの、または `base/` の配下か。
+/// Whether `path` is `base` itself or under `base/`.
 fn under(path: &str, base: &str) -> bool {
     path == base
         || (path.len() > base.len()
@@ -461,7 +477,7 @@ fn under(path: &str, base: &str) -> bool {
             && path.as_bytes()[base.len()] == b'/')
 }
 
-/// `path` の祖先（深い順。`a/b/c` なら `a/b`, `a`）。
+/// The ancestors of `path` (deepest first; for `a/b/c`, `a/b` then `a`).
 fn ancestors_deepest_first(path: &str) -> Vec<&str> {
     let mut v = Vec::new();
     let mut end = path.len();
@@ -488,10 +504,11 @@ fn resolve(
         })
         .collect();
     let mut additions: Vec<ArchiveAddition> = Vec::new();
-    // 去ったエントリの祖先を後で保全するための起点。
+    // The origins from which the ancestors of the entries that went away are preserved later.
     let mut removal_roots: Vec<String> = Vec::new();
 
-    // 1. 削除（存在確認は削除前の状態に対して行う。親子を両方指定されても失敗にしない）
+    // 1. Deletion (existence is checked against the state before deletion; specifying both a
+    //    parent and its child does not make it fail)
     let deletions = plan
         .deletions
         .iter()
@@ -507,7 +524,7 @@ fn resolve(
         removal_roots.push(d.clone());
     }
 
-    // 2. 改名
+    // 2. Rename
     for (from, to) in &plan.renames {
         let from = norm_required(from)?;
         let to = norm_required(to)?;
@@ -520,7 +537,8 @@ fn resolve(
         if matched.is_empty() {
             return Err(AppError::PathNotFound(from));
         }
-        // 万単位のエントリを持つフォルダーの改名で `matched.contains` の O(n²) を払わない。
+        // Do not pay the O(n²) of `matched.contains` when renaming a folder with tens of thousands
+        // of entries.
         let mut is_matched = vec![false; works.len()];
         for &i in &matched {
             is_matched[i] = true;
@@ -540,7 +558,7 @@ fn resolve(
         removal_roots.push(from);
     }
 
-    // 3. 複製
+    // 3. Duplication
     for (from, to) in &plan.copies {
         let from = norm_required(from)?;
         let to = norm_required(to)?;
@@ -563,7 +581,7 @@ fn resolve(
         works.extend(copies);
     }
 
-    // 4. 日時変更
+    // 4. Date and time change
     for (path, time) in &plan.retimes {
         let path = norm_required(path)?;
         let dos = system_time_to_dos_local(*time).unwrap_or(DOS_EPOCH);
@@ -576,7 +594,7 @@ fn resolve(
             continue;
         }
         if works.iter().any(|w| under(&w.path, &path)) {
-            // 暗黙のディレクトリ: その時刻の明示エントリを足す。
+            // An implicit directory: add an explicit entry with that time.
             upsert_addition(
                 &mut additions,
                 ArchiveAddition {
@@ -590,10 +608,11 @@ fn resolve(
         }
     }
 
-    // 5. 追加（同名の既存は置き換える）
+    // 5. Addition (an existing entry of the same name is replaced)
     for a in &plan.additions {
         let path = norm_required(&a.path)?;
-        // 同名の既存が種類違い（ファイルの上へフォルダー、フォルダーの上へファイル）なら置き換えない。
+        // If the existing entry of the same name is of a different kind (a folder over a file, or a
+        // file over a folder), it is not replaced.
         let is_directory = matches!(a.source, ArchiveAddSource::Directory);
         if works
             .iter()
@@ -612,7 +631,8 @@ fn resolve(
         );
     }
 
-    // 6. 親フォルダーの保全（最後の 1 件を消しても開いているフォルダーごと消えないように）
+    // 6. Preserving the parent folders (so that deleting the last item does not also delete the
+    //    folder that is open)
     for root in &removal_roots {
         for anc in ancestors_deepest_first(root) {
             let remains = works.iter().any(|w| under(&w.path, anc))
@@ -631,10 +651,11 @@ fn resolve(
     Ok(Resolved { works, additions })
 }
 
-/// 適用後の姿でファイルとフォルダーが同じ名前を取り合わないか確かめる（最後の砦）。
+/// Checks that, in the shape after applying the plan, a file and a folder do not contend for the
+/// same name (the last stronghold).
 ///
-/// - ファイルを足す path の配下に、残るエントリや他の追加がある。
-/// - 足す・改名・複製する path の祖先が、ファイルとして在る。
+/// - Under a path where a file is added, there are remaining entries or other additions.
+/// - An ancestor of a path that is added, renamed or duplicated exists as a file.
 fn check_kinds(
     entries: &[SrcEntry],
     works: &[Work],
@@ -674,13 +695,13 @@ fn check_kinds(
     Ok(())
 }
 
-/// 同じ path の追加は後勝ちにする。
+/// For additions with the same path, the later one wins.
 fn upsert_addition(additions: &mut Vec<ArchiveAddition>, add: ArchiveAddition) {
     additions.retain(|a| a.path != add.path);
     additions.push(add);
 }
 
-// ─── 新規エントリの一時 zip ─────────────────────────────────────────────────
+// ─── The temporary zip for new entries ──────────────────────────────────────
 
 fn dos_datetime(t: SystemTime) -> zip::DateTime {
     let (date, time) = system_time_to_dos_local(t).unwrap_or(DOS_EPOCH);
@@ -742,9 +763,9 @@ fn write_additions_zip(
     Ok(())
 }
 
-// ─── ヘッダーの書き換え ─────────────────────────────────────────────────────
+// ─── Rewriting the headers ──────────────────────────────────────────────────
 
-/// extra から指定 ID のフィールドを取り除く。壊れた末尾はそのまま残す。
+/// Removes the fields with the given IDs from the extra. A broken tail is left as it is.
 fn strip_extra(extra: &[u8], drop_ids: &[u16]) -> Vec<u8> {
     let mut out = Vec::with_capacity(extra.len());
     let mut i = 0;
@@ -768,7 +789,7 @@ struct Patch<'a> {
     dos: Option<(u16, u16)>,
 }
 
-/// ローカルヘッダー / 中央レコードのレイアウト差（欄のオフセット）。
+/// The layout difference (field offsets) between the local header and the central record.
 struct Layout {
     fixed: usize,
     flags: usize,
@@ -796,7 +817,8 @@ const CENTRAL_LAYOUT: Layout = Layout {
     extra_len: 30,
 };
 
-/// 名前・日時を差し替えたレコードを作る。データ部やコメントには触れない。
+/// Builds a record with the name and date and time replaced. The data part and the comment are
+/// not touched.
 fn rewrite_record(rec: &[u8], l: &Layout, patch: &Patch<'_>) -> Result<Vec<u8>, AppError> {
     let n = u16_at(rec, l.name_len) as usize;
     let m = u16_at(rec, l.extra_len) as usize;
@@ -808,7 +830,8 @@ fn rewrite_record(rec: &[u8], l: &Layout, patch: &Patch<'_>) -> Result<Vec<u8>, 
     let name = patch.name.unwrap_or(old_name);
     let mut drop_ids = Vec::new();
     if patch.name.is_some() {
-        // UTF-8 フラグは新しい名前に合わせる。Unicode Path は旧名を指すので残さない。
+        // The UTF-8 flag follows the new name. Unicode Path points at the old name, so it is not
+        // kept.
         let flags = u16_at(&head, l.flags);
         let flags = if name.is_ascii() {
             flags & !FLAG_UTF8
@@ -821,7 +844,7 @@ fn rewrite_record(rec: &[u8], l: &Layout, patch: &Patch<'_>) -> Result<Vec<u8>, 
     if let Some((date, time)) = patch.dos {
         put_u16(&mut head, l.time, time);
         put_u16(&mut head, l.date, date);
-        // 拡張タイムスタンプは DOS 時刻と食い違うので残さない。
+        // The extended timestamps would disagree with the DOS time, so they are not kept.
         drop_ids.push(EXTRA_EXTENDED_TIMESTAMP);
         drop_ids.push(EXTRA_NTFS_TIMES);
     }
@@ -843,13 +866,13 @@ fn rewrite_record(rec: &[u8], l: &Layout, patch: &Patch<'_>) -> Result<Vec<u8>, 
     Ok(out)
 }
 
-// ─── 出力 ───────────────────────────────────────────────────────────────────
+// ─── Output ─────────────────────────────────────────────────────────────────
 
-/// 出力する 1 エントリ。`src` は 0 = 元書庫、1 = 新規エントリの一時 zip。
+/// One entry to output. `src` is 0 = the original archive, 1 = the temporary zip of new entries.
 struct OutItem {
     src: usize,
     idx: usize,
-    /// 名前を差し替えるとき、ディレクトリなら末尾 `/` 付きの新名。
+    /// When the name is replaced, the new name, with a trailing `/` for a directory.
     name: Option<String>,
     dos: Option<(u16, u16)>,
 }
@@ -927,8 +950,8 @@ fn write_archive<W: Write>(
     let comment_len = u16::try_from(comment.len()).map_err(|_| corrupt("comment too long"))?;
     let mut eocd = Vec::with_capacity(EOCD_FIXED + comment.len());
     eocd.extend_from_slice(&SIG_EOCD.to_le_bytes());
-    eocd.extend_from_slice(&0u16.to_le_bytes()); // このディスク
-    eocd.extend_from_slice(&0u16.to_le_bytes()); // CD 開始ディスク
+    eocd.extend_from_slice(&0u16.to_le_bytes()); // this disk
+    eocd.extend_from_slice(&0u16.to_le_bytes()); // disk where the CD starts
     eocd.extend_from_slice(&(centrals.len() as u16).to_le_bytes());
     eocd.extend_from_slice(&(centrals.len() as u16).to_le_bytes());
     eocd.extend_from_slice(&(cd_size as u32).to_le_bytes());
@@ -939,7 +962,7 @@ fn write_archive<W: Write>(
     Ok(())
 }
 
-// ─── 置き換えとロック ───────────────────────────────────────────────────────
+// ─── Replacement and locking ────────────────────────────────────────────────
 
 fn lock_key(path: &Path) -> String {
     path.to_string_lossy().to_lowercase()
@@ -953,8 +976,8 @@ fn archive_lock(path: &Path) -> Arc<Mutex<()>> {
     map.entry(lock_key(path)).or_default().clone()
 }
 
-/// `archive` を `replacement` の中身に置き換える（[`replace_file::replace_file_with`]。置き換え
-/// られなかったときは書庫の文言で断る）。
+/// Replaces `archive` with the contents of `replacement` ([`replace_file::replace_file_with`];
+/// when it cannot be replaced, it refuses with the archive's wording).
 fn replace_file_with(
     archive: &Path,
     replacement: tempfile::TempPath,
@@ -963,11 +986,11 @@ fn replace_file_with(
     replace_file::replace_file_with(archive, replacement, ops, &replace_failed_error)
 }
 
-// ─── 入口 ───────────────────────────────────────────────────────────────────
+// ─── Entry point ────────────────────────────────────────────────────────────
 
-/// `plan` を書庫へ適用する（唯一の書き込み口）。
+/// Applies `plan` to the archive (the only writer).
 ///
-/// 失敗・キャンセルのときは元の書庫を 1 バイトも変えない。
+/// On failure or cancellation the original archive is not changed by a single byte.
 pub(crate) fn apply(
     archive: &Path,
     code_page: u32,
@@ -985,11 +1008,13 @@ pub(crate) fn apply(
     )
 }
 
-/// [`apply`] の本体。元の書庫の読み口を `open_original` から開く（テストが瞬断を差し込む口）。
+/// The body of [`apply`]. Opens the reader of the original archive from `open_original` (the port
+/// where tests inject a momentary drop).
 ///
-/// 失敗のあとは**キャンセルを先に見る**（`local_filesystem::archive::cancelled_or` と同じ規則。
-/// #2710 セルフレビュー M1）。読み口はトークンが立つと再開せずに元の I/O 失敗（NAS の 59 など）を
-/// 返すので、そのまま上げると止めた利用者に「入出力エラー」が出る。
+/// After a failure, **look at cancellation first** (the same rule as
+/// `local_filesystem::archive::cancelled_or`; #2710 self-review M1). Once the token is set, the
+/// reader does not resume but returns the original I/O failure (59 of a NAS, etc.), so raising it
+/// as it is would show "I/O error" to the user who stopped it.
 fn apply_with(
     archive: &Path,
     code_page: u32,
@@ -1017,7 +1042,7 @@ fn apply_body(
     let now = SystemTime::now();
     let resolved = resolve(&original.entries, plan, now)?;
 
-    // 新規エントリを一時 zip に書き、読み直す。
+    // Write the new entries to a temporary zip and read them back.
     let scratch = tempfile::TempDir::new().map_err(AppError::Io)?;
     let mut added = if resolved.additions.is_empty() {
         None
@@ -1027,7 +1052,8 @@ fn apply_body(
         Some(Src::load(&path, CP_UTF8, cancel)?)
     };
 
-    // 出力順: 触らない既存（元の順）→ 書き換えて写したもの → 新規。
+    // Output order: untouched existing entries (in their original order) → those rewritten and
+    // copied → new ones.
     let mut items: Vec<OutItem> = Vec::new();
     for w in resolved.works.iter().filter(|w| w.is_verbatim()) {
         items.push(OutItem {
@@ -1067,8 +1093,9 @@ fn apply_body(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    // 保護された場所（作成を拒む ACL のフォルダー）ではここで Io(5) になる。書庫の読み取りは
-    // 済んでいるので、書き込みの拒否として専用の文言へ写す（elevation.md §6。#2710）。
+    // In a protected location (a folder whose ACL refuses creation) this becomes Io(5). Reading
+    // the archive is already done, so it is mapped to the dedicated wording as a write denial
+    // (elevation.md §6; #2710).
     let mut temp =
         tempfile::NamedTempFile::new_in(parent).map_err(|e| temp_file_denied_or(e, archive))?;
     {
@@ -1087,11 +1114,12 @@ fn apply_body(
     temp.as_file().sync_all().map_err(AppError::Io)?;
     check_cancel(cancel)?;
 
-    // 読み口を閉じてから置き換える。
+    // Close the readers before replacing.
     drop(added);
     drop(original);
     let temp_path = temp.into_temp_path();
-    // 失敗したときは `temp_path` の Drop が一時ファイルを消す（成功時は消えているので `keep` 済み）。
+    // On failure the Drop of `temp_path` deletes the temporary file (on success it is already
+    // gone, so it has been `keep`-ed).
     replace_file_with(archive, temp_path, &Win32ReplaceOps)?;
 
     #[cfg(test)]

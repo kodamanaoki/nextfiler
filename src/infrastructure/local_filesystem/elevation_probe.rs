@@ -1,20 +1,24 @@
-//! 非昇格プロセスが「管理者だけが書ける場所」へ書き込むとき、各経路が**何を返し、シェルが
-//! どんな UI を出すか**を実際に測るライブ検証（#1450。`#[ignore]`・CI 非対象）。
+//! A live verification that measures, when a non-elevated process writes to "a place only an
+//! administrator can write", **what each route returns and what UI the shell shows** (#1450.
+//! `#[ignore]`, not a CI target).
 //!
-//! # 砂場
+//! # Sandbox
 //!
-//! `C:\Program Files` を直接使わない。昇格が黙って通る構成だった場合に実物を壊すため。
-//! 代わりに一時フォルダーの DACL を `Administrators:F / SYSTEM:F / Users:RX` に絞る——
-//! 分割トークンの管理者は `Administrators` が deny-only なので書けず、昇格すれば書ける、という
-//! `Program Files` と同じ関係になる。所有者は自分のままなので WRITE_DAC で元に戻せる。
+//! It does not use `C:\Program Files` directly, because it would break the real thing if the
+//! setup turned out to let elevation pass silently. Instead it narrows the DACL of a temporary
+//! folder to `Administrators:F / SYSTEM:F / Users:RX` — an administrator with a split token has
+//! `Administrators` as deny-only and cannot write, but can write once elevated, the same
+//! relationship as `Program Files`. The owner stays the process itself, so the DACL can be
+//! restored with WRITE_DAC.
 //!
-//! # 観測
+//! # Observation
 //!
-//! 監視スレッドがこのプロセスの可視トップレベル窓を拾い、題名と子の文言を記録してから
-//! `WM_CLOSE`（＝キャンセル）を投げる。**押し進めないので UAC は出ないはず**——出たら
-//! それ自体が記録すべき事実（「いいえ」で閉じる）。
+//! A watcher thread picks up the visible top-level windows of this process, records the title
+//! and the text of the children, and then posts `WM_CLOSE` (= cancel). **It does not push
+//! forward, so UAC should not appear** — if it appears, that itself is a fact to record
+//! (closed with "No").
 //!
-//! 実行:
+//! Run:
 //!
 //! ```text
 //! cargo test --lib elevation_probe -- --ignored --nocapture --test-threads=1
@@ -34,14 +38,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{BOOL, PCWSTR};
 
-/// 管理者だけが書ける砂場。Drop で DACL を戻して消す。
+/// A sandbox only an administrator can write. Drop restores the DACL and removes it.
 struct Sandbox {
-    /// フィールドは宣言順に Drop されるので、`_tmp` より前に置いて DACL を先に戻す。
+    /// Fields are dropped in declaration order, so it is placed before `_tmp` to restore the
+    /// DACL first.
     _acl_reset: AclReset,
     _tmp: tempfile::TempDir,
-    /// 書ける側（移動元・コピー元に使う）。
+    /// The writable side (used as the move source / copy source).
     open: PathBuf,
-    /// 管理者だけが書ける側。
+    /// The side only an administrator can write.
     locked: PathBuf,
 }
 
@@ -71,14 +76,15 @@ impl Sandbox {
             ])
             .output()
             .expect("icacls");
-        // 下の表明で panic しても DACL が戻るよう、表明より前に作る。
+        // Create it before the assertion below, so the DACL is restored even if that panics.
         let acl_reset = AclReset(locked.clone());
         assert!(out.status.success(), "icacls: {:?}", out);
-        // 本当に書けないことを先に確かめる（書けたら以降の測定は無意味）。
+        // First confirm that it really cannot be written (if it could, the measurements that
+        // follow are meaningless).
         let probe = std::fs::write(locked.join("probe.txt"), b"x");
         assert!(
             probe.is_err(),
-            "砂場に書けてしまう（昇格済みで実行している？）"
+            "the sandbox is writable (running elevated?)"
         );
         Self {
             _acl_reset: acl_reset,
@@ -89,7 +95,7 @@ impl Sandbox {
     }
 }
 
-/// 絞った DACL を Drop で戻す（panic しても `TempDir` が消せるように）。
+/// Restores the narrowed DACL on Drop (so the `TempDir` can be removed even after a panic).
 struct AclReset(PathBuf);
 
 impl Drop for AclReset {
@@ -101,8 +107,9 @@ impl Drop for AclReset {
     }
 }
 
-/// フォルダー配下の読み取り専用属性を Drop で外す（panic しても `TempDir` が消せるように）。
-/// 改名された後の項目も拾うよう、ファイルでなくフォルダーを持つ。
+/// Removes the read-only attribute under a folder on Drop (so the `TempDir` can be removed even
+/// after a panic). It holds the folder rather than a file, so that items renamed afterwards are
+/// picked up too.
 struct ReadonlyReset(PathBuf);
 
 impl Drop for ReadonlyReset {
@@ -114,23 +121,24 @@ impl Drop for ReadonlyReset {
     }
 }
 
-/// 観測した 1 枚の窓。
+/// One observed window.
 #[derive(Debug, Clone)]
 struct SeenWindow {
     class: String,
     title: String,
     children: Vec<String>,
-    /// `GW_OWNER`（#2346。確認ダイアログが呼び出し側の窓に付くか）。
+    /// `GW_OWNER` (#2346. Whether the confirmation dialog is attached to the caller's window).
     owner: isize,
 }
 
-/// 観測・操作の対象から外す窓の題名（#2346 の owner 用の窓）。
+/// The title of the window excluded from observation and operation (the owner window of
+/// #2346).
 const OWNER_WINDOW_TITLE: &str = "nf-probe-owner";
 
 fn text_of(h: HWND) -> (String, String) {
     let mut cls = [0u16; 128];
     let mut txt = [0u16; 1024];
-    // SAFETY: 固定長バッファを呼び出しの間だけ渡す。
+    // SAFETY: fixed-length buffers are passed only for the duration of the call.
     let (cl, tl) = unsafe { (GetClassNameW(h, &mut cls), GetWindowTextW(h, &mut txt)) };
     (
         String::from_utf16_lossy(&cls[..cl.max(0) as usize]),
@@ -142,16 +150,16 @@ fn children_of(h: HWND) -> Vec<String> {
     let mut out = Vec::new();
     let mut prev: Option<HWND> = None;
     for _ in 0..128 {
-        // SAFETY: `h` は有効な窓、`prev` は直前の子。
+        // SAFETY: `h` is a valid window and `prev` is the previous child.
         match unsafe { FindWindowExW(Some(h), prev, PCWSTR::null(), PCWSTR::null()) } {
             Ok(c) if !c.is_invalid() => {
                 let (cls, txt) = text_of(c);
-                // SAFETY: `c` は有効な子窓。
+                // SAFETY: `c` is a valid child window.
                 let id = unsafe { GetDlgCtrlID(c) };
                 if !txt.is_empty() {
                     out.push(format!("[{id} {cls}] {txt}"));
                 }
-                // 子の子（DirectUI 等）も一段だけ見る。
+                // Look at the children of the children (DirectUI and the like) one level only.
                 for g in children_of_shallow(c) {
                     out.push(format!("  {g}"));
                 }
@@ -167,7 +175,7 @@ fn children_of_shallow(h: HWND) -> Vec<String> {
     let mut out = Vec::new();
     let mut prev: Option<HWND> = None;
     for _ in 0..64 {
-        // SAFETY: 同上。
+        // SAFETY: same as above.
         match unsafe { FindWindowExW(Some(h), prev, PCWSTR::null(), PCWSTR::null()) } {
             Ok(c) if !c.is_invalid() => {
                 let (cls, txt) = text_of(c);
@@ -188,19 +196,20 @@ struct EnumCtx {
 }
 
 unsafe extern "system" fn enum_proc(h: HWND, lp: LPARAM) -> BOOL {
-    // SAFETY: `lp` は `watch` が渡した `EnumCtx` への排他参照。
+    // SAFETY: `lp` is the exclusive reference to the `EnumCtx` that `watch` passed.
     let ctx = unsafe { &mut *(lp.0 as *mut EnumCtx) };
     let mut pid = 0u32;
-    // SAFETY: `h` は列挙中の有効な窓。
+    // SAFETY: `h` is a valid window being enumerated.
     unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
-    // SAFETY: 同上。
+    // SAFETY: same as above.
     if pid == ctx.pid && unsafe { IsWindowVisible(h) }.as_bool() {
         ctx.found.push(h);
     }
     BOOL(1)
 }
 
-/// `op` を別スレッドで走らせ、その間に出たこのプロセスの窓を記録して閉じる。
+/// Runs `op` on another thread, and records and closes the windows of this process that appear
+/// in the meantime.
 fn observe<T: Send + 'static>(
     label: &str,
     op: impl FnOnce() -> T + Send + 'static,
@@ -218,7 +227,7 @@ fn observe<T: Send + 'static>(
                     pid,
                     found: Vec::new(),
                 };
-                // SAFETY: コールバックは同期に呼ばれ、`ctx` はその間生きている。
+                // SAFETY: the callback is called synchronously, and `ctx` is alive during it.
                 unsafe {
                     let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut _ as isize));
                 }
@@ -226,7 +235,7 @@ fn observe<T: Send + 'static>(
                     if closed.contains(&(h.0 as isize)) {
                         continue;
                     }
-                    // 文言が載るまで少し待つ。
+                    // Wait a little until the text is filled in.
                     std::thread::sleep(Duration::from_millis(700));
                     let (class, title) = text_of(h);
                     if title == OWNER_WINDOW_TITLE {
@@ -234,7 +243,8 @@ fn observe<T: Send + 'static>(
                         continue;
                     }
                     let children = children_of(h);
-                    // SAFETY: `h` は列挙で得た窓。無効なら null が返る。
+                    // SAFETY: `h` is a window obtained by the enumeration. If invalid, null is
+                    // returned.
                     let owner = unsafe {
                         windows::Win32::UI::WindowsAndMessaging::GetWindow(
                             h,
@@ -250,7 +260,7 @@ fn observe<T: Send + 'static>(
                         owner,
                     });
                     closed.push(h.0 as isize);
-                    // SAFETY: モーダルループの外からなので Post。
+                    // SAFETY: it comes from outside the modal loop, so Post.
                     unsafe {
                         let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
                     }
@@ -267,7 +277,7 @@ fn observe<T: Send + 'static>(
     while !worker.is_finished() {
         assert!(
             started.elapsed() < Duration::from_secs(120),
-            "{label}: 120 秒で終わらない"
+            "{label}: does not finish within 120 seconds"
         );
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -280,13 +290,13 @@ fn observe<T: Send + 'static>(
 
 fn report<T: std::fmt::Debug>(label: &str, r: &T, windows: &[SeenWindow], sb: &Sandbox) {
     println!("\n=== {label} ===");
-    println!("  結果: {r:?}");
+    println!("  result: {r:?}");
     if windows.is_empty() {
-        println!("  窓: なし");
+        println!("  windows: none");
     }
     for w in windows {
         println!(
-            "  窓: class={:?} title={:?} owner=0x{:X}",
+            "  window: class={:?} title={:?} owner=0x{:X}",
             w.class, w.title, w.owner
         );
         for c in &w.children {
@@ -301,7 +311,7 @@ fn report<T: std::fmt::Debug>(label: &str, r: &T, windows: &[SeenWindow], sb: &S
         })
         .unwrap_or_default();
     names.sort();
-    println!("  locked の中身: {names:?}");
+    println!("  contents of locked: {names:?}");
 }
 
 fn owner() -> Option<isize> {
@@ -309,14 +319,14 @@ fn owner() -> Option<isize> {
 }
 
 #[test]
-#[ignore = "実 FS とシェルを動かすライブ検証（#1450）"]
+#[ignore = "live verification that drives the real FS and the shell (#1450)"]
 fn probe_elevation_routes() {
     let _com = ComScope::new();
     let sb = Sandbox::new();
 
-    // --- シェル経路 ---
+    // --- shell route ---
     let (src, dst) = (vec![sb.open.join("a.txt")], sb.locked.clone());
-    let (r, w) = observe("copy 1 件（既定）", move || {
+    let (r, w) = observe("copy 1 item (default)", move || {
         transfer::copy_items(
             &src,
             &dst,
@@ -326,7 +336,7 @@ fn probe_elevation_routes() {
             transfer::ConflictHandling::ASK,
         )
     });
-    report("copy 1 件（既定 FOF_ALLOWUNDO|FOF_SILENT）", &r, &w, &sb);
+    report("copy 1 (default FOF_ALLOWUNDO|FOF_SILENT)", &r, &w, &sb);
 
     let (src, dst) = (
         vec![
@@ -336,7 +346,7 @@ fn probe_elevation_routes() {
         ],
         sb.locked.join("folder"),
     );
-    let (r, w) = observe("copy 3 件（既定）", move || {
+    let (r, w) = observe("copy 3 items (default)", move || {
         transfer::copy_items(
             &src,
             &dst,
@@ -346,10 +356,10 @@ fn probe_elevation_routes() {
             transfer::ConflictHandling::ASK,
         )
     });
-    report("copy 3 件（既定）", &r, &w, &sb);
+    report("copy 3 items (default)", &r, &w, &sb);
 
     let (src, dst) = (vec![sb.open.join("a.txt")], sb.locked.join("folder"));
-    let (r, w) = observe("copy 1 件（無人）", move || {
+    let (r, w) = observe("copy 1 item (unattended)", move || {
         transfer::copy_items(
             &src,
             &dst,
@@ -361,7 +371,7 @@ fn probe_elevation_routes() {
             ),
         )
     });
-    report("copy 1 件（無人 FOF_NOERRORUI）", &r, &w, &sb);
+    report("copy 1 item (unattended FOF_NOERRORUI)", &r, &w, &sb);
 
     let (src, dst) = (vec![sb.locked.join("b.txt")], sb.open.clone());
     let (r, w) = observe("move locked→open", move || {
@@ -374,20 +384,20 @@ fn probe_elevation_routes() {
             transfer::ConflictHandling::ASK,
         )
     });
-    report("move locked→open（元の削除が拒否される）", &r, &w, &sb);
+    report("move locked→open (source deletion refused)", &r, &w, &sb);
 
     let src = sb.locked.join("c.txt");
     let (r, w) = observe("duplicate", move || {
         transfer::duplicate_item(&src, "c - dup.txt", owner(), None)
     });
-    report("duplicate（同じ親へ別名コピー）", &r, &w, &sb);
+    report("duplicate (same-parent copy, new name)", &r, &w, &sb);
 
     let target = sb.locked.join("a.txt");
     let (r, w) = observe("rename", move || {
         crud::rename(&target, "renamed.txt", owner())
     });
     report(
-        "rename（FOF_ALLOWUNDO|FOF_RENAMEONCOLLISION|FOF_SILENT）",
+        "rename (FOF_ALLOWUNDO|FOF_RENAMEONCOLLISION|FOF_SILENT)",
         &r,
         &w,
         &sb,
@@ -397,18 +407,18 @@ fn probe_elevation_routes() {
     let (r, w) = observe("delete trash", move || {
         crud::delete_items(&paths, owner(), None, None).map(|v| v.len())
     });
-    report("delete ごみ箱（FOF_NOERRORUI 付き）", &r, &w, &sb);
+    report("delete Recycle Bin (with FOF_NOERRORUI)", &r, &w, &sb);
 
     let paths = vec![sb.locked.join("a.txt"), sb.locked.join("folder")];
     let (r, w) = observe("delete permanent", move || {
         crud::delete_items_permanently(&paths, owner(), None, None)
     });
-    report("delete 恒久 2 件", &r, &w, &sb);
+    report("delete permanent 2 items", &r, &w, &sb);
 
-    // --- シェルを通らない経路 ---
+    // --- routes that do not go through the shell ---
     let p = sb.locked.join("newdir");
     let (r, w) = observe("create_dir", move || crud::create_dir(&p, owner()));
-    report("create_dir（std::fs）", &r, &w, &sb);
+    report("create_dir (std::fs)", &r, &w, &sb);
 
     let p = sb.locked.clone();
     let (r, w) = observe("create_file", move || {
@@ -428,9 +438,9 @@ fn probe_elevation_routes() {
     });
     report("create_link junction", &r, &w, &sb);
 
-    // --- 同じ経路を `LocalFileSystem` 越しに（利用者に届く形。#2343） ---
-    // 上の `crud` / `link` は写す前の生の `Io`。ジョブが呼ぶのはこちらで、書き込み箇所で
-    // `WriteAccessDenied` へ写る。
+    // --- the same routes through `LocalFileSystem` (the form that reaches the user. #2343) ---
+    // The `crud` / `link` above give the raw `Io` before mapping. Jobs call this one, and it is
+    // mapped to `WriteAccessDenied` at the write site.
     use crate::domain::file_system::WritableFileSystem;
     let fs = crate::infrastructure::local_filesystem::LocalFileSystem::new();
     let results = [
@@ -463,48 +473,50 @@ fn probe_elevation_routes() {
         ),
     ];
     for (label, r) in results {
-        println!("=== LocalFileSystem::{label} ===\n  結果: {r:?}");
+        println!("=== LocalFileSystem::{label} ===\n  result: {r:?}");
         assert!(
             matches!(r, Err(crate::domain::error::AppError::WriteAccessDenied(_))),
-            "{label} は WriteAccessDenied で返ること: {r:?}"
+            "{label} must return WriteAccessDenied: {r:?}"
         );
     }
 }
 
 // ---------------------------------------------------------------------------
-// フェーズ B: 「続行」を押して UAC まで進める（利用者が【はい】を押す）
+// Phase B: press "Continue" to advance to UAC (the user presses [Yes])
 // ---------------------------------------------------------------------------
 
-/// 「続行」（id 100）を持つ窓なら「すべての項目に適用」（id 16663）を入れてから押し、
-/// 題名を返す。「続行」が無い窓（進捗など）は触らない。
+/// For a window that has "Continue" (id 100), checks "Do this for all items" (id 16663), then
+/// presses it and returns the title. A window without "Continue" (progress and the like) is
+/// left alone.
 fn press_continue(h: HWND) -> Option<String> {
     use windows::Win32::UI::WindowsAndMessaging::{GetDlgItem, SendMessageW, WM_COMMAND};
     const IDCONTINUE: i32 = 100;
     const IDAPPLYALL: i32 = 16663;
     const BM_SETCHECK: u32 = 0x00F1;
-    // SAFETY: `h` は列挙で得た有効な窓。無ければ Err。
+    // SAFETY: `h` is a valid window obtained by the enumeration. If missing, Err.
     let cont = unsafe { GetDlgItem(Some(h), IDCONTINUE) }.ok()?;
     if cont.is_invalid() {
         return None;
     }
-    // SAFETY: 同上。
+    // SAFETY: same as above.
     if let Ok(apply) = unsafe { GetDlgItem(Some(h), IDAPPLYALL) }
         && !apply.is_invalid()
     {
-        // SAFETY: 別スレッドのチェックボックスへの同期送信。ダイアログはメッセージを回している。
+        // SAFETY: a synchronous send to a checkbox on another thread. The dialog is pumping
+        // messages.
         unsafe {
             SendMessageW(apply, BM_SETCHECK, Some(WPARAM(1)), Some(LPARAM(0)));
         }
     }
     let (_, title) = text_of(h);
-    // SAFETY: モーダルループの外からなので Post。
+    // SAFETY: it comes from outside the modal loop, so Post.
     unsafe {
         let _ = PostMessageW(Some(h), WM_COMMAND, WPARAM(IDCONTINUE as usize), LPARAM(0));
     }
     Some(title)
 }
 
-/// 起動中の consent.exe の PID 一覧。
+/// The list of PIDs of the running consent.exe.
 fn consent_pids() -> Vec<u32> {
     let Ok(out) = Command::new("tasklist")
         .args(["/FI", "IMAGENAME eq consent.exe", "/FO", "CSV", "/NH"])
@@ -519,7 +531,7 @@ fn consent_pids() -> Vec<u32> {
         .collect()
 }
 
-/// `op` を走らせ、「続行」を押しながら UAC（consent.exe）の出現回数を数える。
+/// Runs `op` and counts how many times UAC (consent.exe) appears while pressing "Continue".
 fn drive<T: Send + 'static>(
     label: &str,
     op: impl FnOnce() -> T + Send + 'static,
@@ -537,7 +549,7 @@ fn drive<T: Send + 'static>(
                     pid,
                     found: Vec::new(),
                 };
-                // SAFETY: コールバックは同期に呼ばれ、`ctx` はその間生きている。
+                // SAFETY: the callback is called synchronously, and `ctx` is alive during it.
                 unsafe {
                     let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut _ as isize));
                 }
@@ -554,11 +566,12 @@ fn drive<T: Send + 'static>(
                         pressed.lock().unwrap().push(t);
                         handled.push(h.0 as isize);
                     } else {
-                        // 押さなかった窓（進捗・想定外の確認）も 1 度だけ記録する——止まったときに
-                        // 何が出ていたかを後から読めるように。
+                        // Record a window that was not pressed (progress, an unexpected
+                        // confirmation) once too — so that what had appeared when it stopped
+                        // can be read afterwards.
                         let (class, title) = text_of(h);
                         let line = format!(
-                            "(押さず) class={class:?} title={title:?} {:?}",
+                            "(not pressed) class={class:?} title={title:?} {:?}",
                             children_of(h)
                         );
                         let mut p = pressed.lock().unwrap();
@@ -593,7 +606,7 @@ fn drive<T: Send + 'static>(
     while !worker.is_finished() {
         assert!(
             started.elapsed() < Duration::from_secs(180),
-            "{label}: 180 秒で終わらない。観測した窓: {:#?}",
+            "{label}: does not finish within 180 seconds. Observed windows: {:#?}",
             pressed.lock().unwrap()
         );
         std::thread::sleep(Duration::from_millis(50));
@@ -628,21 +641,21 @@ fn walk(dir: &std::path::Path) -> Vec<String> {
 
 fn report_b<T: std::fmt::Debug>(label: &str, r: &T, pressed: &[String], uac: usize, sb: &Sandbox) {
     println!("\n=== {label} ===");
-    println!("  結果: {r:?}");
-    println!("  「続行」を押した窓: {pressed:?}");
-    println!("  UAC（consent.exe）の出現: {uac} 回");
-    println!("  locked の中身: {:?}", walk(&sb.locked));
-    println!("  open の中身: {:?}", walk(&sb.open));
+    println!("  result: {r:?}");
+    println!("  windows where \"Continue\" was pressed: {pressed:?}");
+    println!("  appearances of UAC (consent.exe): {uac}");
+    println!("  contents of locked: {:?}", walk(&sb.locked));
+    println!("  contents of open: {:?}", walk(&sb.open));
 }
 
-/// 生の `IFileOperation` を 1 回走らせる（アプリの関数に無いフラグを試すため）。
+/// Runs a raw `IFileOperation` once (to try flags that the app's functions do not have).
 fn raw_op(
     flags: windows::Win32::UI::Shell::FILEOPERATION_FLAGS,
     queue: impl FnOnce(&windows::Win32::UI::Shell::IFileOperation),
 ) -> (windows::core::Result<()>, bool) {
     use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
     use windows::Win32::UI::Shell::{FileOperation, IFileOperation};
-    // SAFETY: COM は呼び出し側で初期化済み。同スレッドで完結する。
+    // SAFETY: COM is already initialized by the caller. It completes within the same thread.
     unsafe {
         let op: IFileOperation =
             CoCreateInstance(&FileOperation, None, CLSCTX_ALL).expect("IFileOperation");
@@ -660,7 +673,7 @@ fn raw_op(
 fn item(path: &std::path::Path) -> windows::Win32::UI::Shell::IShellItem {
     use windows::Win32::UI::Shell::{IShellItem, SHCreateItemFromParsingName};
     let wide = crate::infrastructure::process_launch::to_wide(path.as_os_str());
-    // SAFETY: `wide` は null 終端。
+    // SAFETY: `wide` is null-terminated.
     unsafe {
         SHCreateItemFromParsingName::<
             PCWSTR,
@@ -671,9 +684,9 @@ fn item(path: &std::path::Path) -> windows::Win32::UI::Shell::IShellItem {
     }
 }
 
-/// **UAC が出るたびに利用者が【はい】を押す前提**のライブ検証。
+/// A live verification that **assumes the user presses [Yes] every time UAC appears**.
 #[test]
-#[ignore = "UAC に利用者が【はい】を押すライブ検証（#1450）"]
+#[ignore = "live verification where the user presses [Yes] on UAC (#1450)"]
 fn probe_elevation_continue() {
     use windows::Win32::UI::Shell::{
         FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOFX_REQUIREELEVATION,
@@ -681,7 +694,8 @@ fn probe_elevation_continue() {
     let _com = ComScope::new();
     let sb = Sandbox::new();
 
-    // B1: 3 件のコピー。「すべてに適用」を入れて「続行」→ UAC は何回か。
+    // B1: copy of 3 items. Check "Do this for all items" and press "Continue" → how many times
+    // does UAC appear?
     let (src, dst) = (
         vec![
             sb.open.join("a.txt"),
@@ -700,9 +714,9 @@ fn probe_elevation_continue() {
             transfer::ConflictHandling::ASK,
         )
     });
-    report_b("B1 copy 3 件（既定フラグ）", &r, &p, n, &sb);
+    report_b("B1 copy 3 items (default flags)", &r, &p, n, &sb);
 
-    // B2: 直後の別ジョブ（別の PerformOperations）はもう一度 UAC を求めるか。
+    // B2: does a separate job right after (a separate PerformOperations) ask for UAC again?
     let (src, dst) = (vec![sb.open.join("a.txt")], sb.locked.clone());
     let (r, p, n) = drive("B2", move || {
         transfer::copy_items(
@@ -715,50 +729,51 @@ fn probe_elevation_continue() {
         )
     });
     report_b(
-        "B2 直後の別ジョブ copy 1 件（上書き承認済み）",
+        "B2 separate job right after, copy 1 item (overwrite pre-approved)",
         &r,
         &p,
         n,
         &sb,
     );
 
-    // B3: リネーム。
+    // B3: rename.
     let target = sb.locked.join("b.txt");
     let (r, p, n) = drive("B3", move || {
         crud::rename(&target, "b-renamed.txt", owner())
     });
     report_b("B3 rename", &r, &p, n, &sb);
 
-    // B4: 複製（シェルで一時名へコピー → MoveFileExW で改名）。
+    // B4: duplicate (copy to a temporary name with the shell → rename with MoveFileExW).
     let src = sb.locked.join("c.txt");
     let (r, p, n) = drive("B4", move || {
         transfer::duplicate_item(&src, "c - dup.txt", owner(), None)
     });
     report_b("B4 duplicate", &r, &p, n, &sb);
 
-    // B5: FOFX_REQUIREELEVATION は事前ダイアログを省くか。
+    // B5: does FOFX_REQUIREELEVATION skip the preliminary dialog?
     let (s, d) = (sb.open.join("b.txt"), sb.locked.clone());
     let (r, p, n) = drive("B5", move || {
         raw_op(FOF_ALLOWUNDO | FOF_SILENT | FOFX_REQUIREELEVATION, |op| {
-            // SAFETY: 生きている IShellItem を渡す。
+            // SAFETY: passes live IShellItems.
             unsafe { op.CopyItem(&item(&s), &item(&d), None, None) }.unwrap();
         })
     });
     report_b("B5 raw copy + FOFX_REQUIREELEVATION", &r, &p, n, &sb);
 
-    // B6: 削除（アプリと同じ FOF_NOERRORUI）に FOFX_REQUIREELEVATION を足すと昇格するか。
+    // B6: does adding FOFX_REQUIREELEVATION to a delete (with the same FOF_NOERRORUI as the
+    // app) elevate?
     let t = sb.locked.join("folder").join("child.txt");
     let (r, p, n) = drive("B6", move || {
         raw_op(
             FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT | FOFX_REQUIREELEVATION,
             |op| {
-                // SAFETY: 同上。
+                // SAFETY: same as above.
                 unsafe { op.DeleteItem(&item(&t), None) }.unwrap();
             },
         )
     });
     report_b(
-        "B6 raw 恒久削除 + FOF_NOERRORUI + FOFX_REQUIREELEVATION",
+        "B6 raw permanent deletion + FOF_NOERRORUI + FOFX_REQUIREELEVATION",
         &r,
         &p,
         n,
@@ -766,32 +781,32 @@ fn probe_elevation_continue() {
     );
 }
 
-/// **アプリの削除（2 パス）**が「続行」＋ UAC 1 回で消えるか（#1450 self-review M5）。
-/// `probe_elevation_continue` の B6 は生の操作で、アプリの経路を通っていない。
-/// UAC が出るたびに利用者が【はい】を押す前提。
+/// Whether **the app's delete (2 passes)** completes with "Continue" + one UAC (#1450
+/// self-review M5). B6 of `probe_elevation_continue` is a raw operation and does not go through
+/// the app's route. Assumes the user presses [Yes] every time UAC appears.
 #[test]
-#[ignore = "UAC に利用者が【はい】を押すライブ検証（#1450）"]
+#[ignore = "live verification where the user presses [Yes] on UAC (#1450)"]
 fn probe_elevation_app_delete() {
     let _com = ComScope::new();
     let sb = Sandbox::new();
 
-    // C1: 恒久削除 2 件（ファイルと、配下を持つフォルダー）。
+    // C1: permanent deletion of 2 items (a file, and a folder with contents under it).
     let paths = vec![sb.locked.join("a.txt"), sb.locked.join("folder")];
     let (r, p, n) = drive("C1", move || {
         crud::delete_items_permanently(&paths, owner(), None, None)
     });
-    report_b("C1 アプリの恒久削除 2 件", &r, &p, n, &sb);
+    report_b("C1 the app's permanent deletion of 2 items", &r, &p, n, &sb);
 
-    // C2: ごみ箱送り 2 件。捕捉（Undo の材料）が返るか。
+    // C2: sending 2 items to the Recycle Bin. Is the capture (the material for Undo) returned?
     let paths = vec![sb.locked.join("b.txt"), sb.locked.join("c.txt")];
     let (r, p, n) = drive("C2", move || {
         crud::delete_items(&paths, owner(), None, None)
             .map(|v| v.iter().map(|t| format!("{:?}", t)).collect::<Vec<_>>())
     });
-    report_b("C2 アプリのごみ箱送り 2 件（捕捉を表示）", &r, &p, n, &sb);
+    report_b("C2 app Recycle Bin send ×2 (shows capture)", &r, &p, n, &sb);
 }
 
-/// 削除の Post イベントの `hr` だけを記録する sink。
+/// A sink that records only the `hr` of the delete Post events.
 #[windows::core::implement(windows::Win32::UI::Shell::IFileOperationProgressSink)]
 struct DeleteHrSink {
     hrs: Arc<Mutex<Vec<(String, u32)>>>,
@@ -921,24 +936,25 @@ impl windows::Win32::UI::Shell::IFileOperationProgressSink_Impl for DeleteHrSink
     }
 }
 
-/// アプリの削除フラグ（`FOF_NOERRORUI` 付き）で、アクセス拒否の項目が**どの hr で届くか**。
-/// 使用中（共有違反）と見分けられるかを決める材料。UAC は出ない。
+/// With the app's delete flags (with `FOF_NOERRORUI`), **which hr** an access-denied item
+/// arrives with. Material for deciding whether it can be told apart from in use (sharing
+/// violation). UAC does not appear.
 #[test]
-#[ignore = "実 FS とシェルを動かすライブ検証（#1450）"]
+#[ignore = "live verification that drives the real FS and the shell (#1450)"]
 fn probe_delete_access_denied_hr() {
     use windows::Win32::UI::Shell::{
         FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, IFileOperationProgressSink,
     };
     let _com = ComScope::new();
     let sb = Sandbox::new();
-    for (label, extra) in [("ごみ箱", FOF_ALLOWUNDO), ("恒久", Default::default())] {
+    for (label, extra) in [("bin", FOF_ALLOWUNDO), ("permanent", Default::default())] {
         let hrs: Arc<Mutex<Vec<(String, u32)>>> = Arc::default();
         let sink: IFileOperationProgressSink = DeleteHrSink { hrs: hrs.clone() }.into();
         let (a, f) = (sb.locked.join("a.txt"), sb.locked.join("folder"));
         let (r, aborted) = raw_op(
             FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT | extra,
             |op| {
-                // SAFETY: 生きている IShellItem と sink を渡す。
+                // SAFETY: passes live IShellItems and the sink.
                 unsafe {
                     let _ = op.Advise(&sink);
                     op.DeleteItem(&item(&a), None).unwrap();
@@ -946,7 +962,7 @@ fn probe_delete_access_denied_hr() {
                 }
             },
         );
-        println!("\n=== 削除 {label} ===");
+        println!("\n=== delete {label} ===");
         println!("  PerformOperations = {r:?} aborted = {aborted}");
         for (n, hr) in hrs.lock().unwrap().iter() {
             println!("  {n}: hr=0x{hr:08X}");
@@ -954,16 +970,16 @@ fn probe_delete_access_denied_hr() {
     }
 }
 
-/// 昇格の確認で［スキップ］を選んだ項目が**削除実績に載らない**こと（PR#2349 レビュー P2）。
-/// スキップは昇格しないので UAC は出ない。
+/// That an item for which [Skip] was chosen at the elevation confirmation is **not counted in
+/// the delete results** (PR#2349 review P2). Skipping does not elevate, so UAC does not appear.
 #[test]
-#[ignore = "実 FS とシェルを動かすライブ検証（#1450）"]
+#[ignore = "live verification that drives the real FS and the shell (#1450)"]
 fn probe_delete_skip_is_not_counted() {
     use windows::Win32::UI::WindowsAndMessaging::WM_COMMAND;
     const IDSKIP: usize = 7;
     let _com = ComScope::new();
     let sb = Sandbox::new();
-    for (label, permanent) in [("ごみ箱", false), ("恒久", true)] {
+    for (label, permanent) in [("Recycle Bin", false), ("permanent", true)] {
         let paths = vec![sb.locked.join("a.txt"), sb.locked.join("folder")];
         let done = Arc::new(AtomicBool::new(false));
         let skipped = Arc::new(Mutex::new(0usize));
@@ -976,7 +992,7 @@ fn probe_delete_skip_is_not_counted() {
                         pid: std::process::id(),
                         found: Vec::new(),
                     };
-                    // SAFETY: コールバックは同期に呼ばれ、`ctx` はその間生きている。
+                    // SAFETY: the callback is called synchronously, and `ctx` is alive during it.
                     unsafe {
                         let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut _ as isize));
                     }
@@ -986,7 +1002,7 @@ fn probe_delete_skip_is_not_counted() {
                         }
                         std::thread::sleep(Duration::from_millis(500));
                         if children_of(h).iter().any(|c| c.starts_with("[7 ")) {
-                            // SAFETY: モーダルループの外からなので Post。
+                            // SAFETY: it comes from outside the modal loop, so Post.
                             unsafe {
                                 let _ =
                                     PostMessageW(Some(h), WM_COMMAND, WPARAM(IDSKIP), LPARAM(0));
@@ -1007,35 +1023,35 @@ fn probe_delete_skip_is_not_counted() {
         done.store(true, Ordering::SeqCst);
         watcher.join().unwrap();
         let n = *skipped.lock().unwrap();
-        println!("\n=== スキップ {label} ===");
-        println!("  結果: {result:?}");
-        println!("  ［スキップ］を押した回数: {n}");
+        println!("\n=== skip {label} ===");
+        println!("  result: {result:?}");
+        println!("  times [Skip] was pressed: {n}");
         println!(
             "  deleted={:?} deleted_any={} trashed={}",
             outcome.deleted,
             outcome.deleted_any,
             outcome.trashed.len()
         );
-        println!("  locked の中身: {:?}", walk(&sb.locked));
-        assert!(n >= 1, "{label}: 昇格の確認が出ていない");
+        println!("  contents of locked: {:?}", walk(&sb.locked));
+        assert!(n >= 1, "{label}: the elevation confirmation did not appear");
         assert!(
             outcome.deleted.is_empty(),
-            "{label}: スキップした項目が実績に載った"
+            "{label}: a skipped item was counted in the results"
         );
         assert!(
             !outcome.deleted_any,
-            "{label}: 何も消していないのに deleted_any"
+            "{label}: deleted_any although nothing was deleted"
         );
         assert!(sb.locked.join("a.txt").exists() && sb.locked.join("folder").exists());
     }
 }
 
 // ---------------------------------------------------------------------------
-// #2346: 一括リネームの確認と UAC の回数
+// #2346: the confirmation of a batch rename and the number of UAC prompts
 // ---------------------------------------------------------------------------
 
-/// owner に渡す可視のトップレベル窓（呼び出したスレッドが所有する）。観測・操作の対象からは
-/// 題名 [`OWNER_WINDOW_TITLE`] で外す。
+/// A visible top-level window to pass as the owner (owned by the calling thread). It is
+/// excluded from observation and operation by the title [`OWNER_WINDOW_TITLE`].
 fn owner_window() -> HWND {
     use windows::Win32::UI::WindowsAndMessaging::{
         CW_USEDEFAULT, CreateWindowExW, WINDOW_EX_STYLE, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
@@ -1043,7 +1059,8 @@ fn owner_window() -> HWND {
     let class = crate::infrastructure::process_launch::to_wide(std::ffi::OsStr::new("STATIC"));
     let title =
         crate::infrastructure::process_launch::to_wide(std::ffi::OsStr::new(OWNER_WINDOW_TITLE));
-    // SAFETY: 既定クラス STATIC の窓を作るだけ。文字列は null 終端で呼び出しの間生きている。
+    // SAFETY: it only creates a window of the default class STATIC. The strings are
+    // null-terminated and alive during the call.
     unsafe {
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
@@ -1063,7 +1080,8 @@ fn owner_window() -> HWND {
     }
 }
 
-/// 生の `IFileOperation` に `renames` を**まとめて**積んで 1 回で走らせる（アプリの rename と同じフラグ）。
+/// Queues `renames` **together** on a raw `IFileOperation` and runs them in one go (the same
+/// flags as the app's rename).
 fn raw_rename_batch(
     renames: &[(PathBuf, &'static str)],
     owner: Option<HWND>,
@@ -1072,7 +1090,7 @@ fn raw_rename_batch(
     use windows::Win32::UI::Shell::{
         FOF_ALLOWUNDO, FOF_RENAMEONCOLLISION, FOF_SILENT, FileOperation, IFileOperation,
     };
-    // SAFETY: COM は呼び出し側で初期化済み。同スレッドで完結する。
+    // SAFETY: COM is already initialized by the caller. It completes within the same thread.
     unsafe {
         let op: IFileOperation =
             CoCreateInstance(&FileOperation, None, CLSCTX_ALL).expect("IFileOperation");
@@ -1095,12 +1113,14 @@ fn raw_rename_batch(
     }
 }
 
-/// 確認だけを観測して閉じる（UAC は出ない）。
-/// - P1: 現行の一括リネームと同じく**項目ごとに**シェルの改名を呼ぶと、確認は何枚か。
-///   （アプリは最初のキャンセルで止まるので、ここでは件数を数えるため失敗しても続ける。）
-/// - P2: 3 件を**1 回の操作**に積むと、確認は何枚か・owner は付くか・「すべてに適用」はあるか。
+/// Observes only the confirmations and closes them (UAC does not appear).
+/// - P1: if the shell rename is called **per item**, as in the current batch rename, how many
+///   confirmations appear? (The app stops at the first cancel, so here it continues even on
+///   failure in order to count them.)
+/// - P2: if 3 items are queued in **one operation**, how many confirmations appear, is the
+///   owner attached, and is there "Do this for all items"?
 #[test]
-#[ignore = "実 FS とシェルを動かすライブ検証（#2346）"]
+#[ignore = "live verification that drives the real FS and the shell (#2346)"]
 fn probe_batch_rename_confirms() {
     let _com = ComScope::new();
     let sb = Sandbox::new();
@@ -1117,20 +1137,21 @@ fn probe_batch_rename_confirms() {
             .map(|(p, n)| crud::rename(p, n, owner()).map_err(|e| format!("{e:?}")))
             .collect::<Vec<_>>()
     });
-    report("P1 項目ごとの rename × 3（owner なし）", &r, &w, &sb);
+    report("P1 per-item rename × 3 (no owner)", &r, &w, &sb);
 
     let (r, w) = observe("P2", move || {
         let h = owner_window();
         let r = raw_rename_batch(&targets, Some(h));
         (r, format!("owner=0x{:X}", h.0 as isize))
     });
-    report("P2 1 回の操作に RenameItem × 3（owner あり）", &r, &w, &sb);
+    report("P2 RenameItem × 3 in 1 operation (owner)", &r, &w, &sb);
 }
 
-/// **UAC に利用者が【はい】を 1 回押す前提**のライブ検証。
-/// P3: 3 件を 1 回の操作に積み、「すべてに適用」＋「続行」で UAC が何回出て、何件改名されるか。
+/// A live verification that **assumes the user presses [Yes] once on UAC**.
+/// P3: queue 3 items in one operation; with "Do this for all items" + "Continue", how many
+/// times does UAC appear, and how many items are renamed?
 #[test]
-#[ignore = "UAC に利用者が【はい】を押すライブ検証（#2346）"]
+#[ignore = "live verification where the user presses [Yes] on UAC (#2346)"]
 fn probe_batch_rename_continue() {
     let _com = ComScope::new();
     let sb = Sandbox::new();
@@ -1143,7 +1164,7 @@ fn probe_batch_rename_continue() {
         let h = owner_window();
         raw_rename_batch(&targets, Some(h))
     });
-    report_b("P3 1 回の操作に RenameItem × 3 → 続行", &r, &p, n, &sb);
+    report_b("P3 RenameItem × 3 in 1 op → Continue", &r, &p, n, &sb);
 }
 
 fn items_of(targets: &[(PathBuf, &str)]) -> Vec<(PathBuf, String)> {
@@ -1153,12 +1174,13 @@ fn items_of(targets: &[(PathBuf, &str)]) -> Vec<(PathBuf, String)> {
         .collect()
 }
 
-/// 題名が `prefix` で始まる子ボタンを押す（見つからなければ何もしない）。押した窓の文言を返す。
+/// Presses the child button whose title starts with `prefix` (does nothing if not found).
+/// Returns the text of the window it pressed.
 fn press_button(h: HWND, prefix: &str) -> Option<Vec<String>> {
     use windows::Win32::UI::WindowsAndMessaging::WM_COMMAND;
     let mut prev: Option<HWND> = None;
     for _ in 0..128 {
-        // SAFETY: `h` は列挙で得た窓、`prev` は直前の子。
+        // SAFETY: `h` is a window obtained by the enumeration and `prev` is the previous child.
         let c = match unsafe { FindWindowExW(Some(h), prev, PCWSTR::null(), PCWSTR::null()) } {
             Ok(c) if !c.is_invalid() => c,
             _ => return None,
@@ -1166,7 +1188,7 @@ fn press_button(h: HWND, prefix: &str) -> Option<Vec<String>> {
         let (_, txt) = text_of(c);
         if txt.starts_with(prefix) {
             let texts = children_of(h);
-            // SAFETY: `c` は有効な子窓。モーダルループの外からなので Post。
+            // SAFETY: `c` is a valid child window. It comes from outside the modal loop, so Post.
             unsafe {
                 let id = GetDlgCtrlID(c);
                 let _ = PostMessageW(Some(h), WM_COMMAND, WPARAM(id as usize), LPARAM(0));
@@ -1178,7 +1200,8 @@ fn press_button(h: HWND, prefix: &str) -> Option<Vec<String>> {
     None
 }
 
-/// `op` を走らせ、出た確認の「`button`…」を押し続ける（UAC は出ない前提の場所で使う）。
+/// Runs `op` and keeps pressing "`button`…" on the confirmations that appear (used where UAC is
+/// assumed not to appear).
 fn drive_button<T: Send + 'static>(
     label: &str,
     button: &'static str,
@@ -1196,7 +1219,7 @@ fn drive_button<T: Send + 'static>(
                     pid,
                     found: Vec::new(),
                 };
-                // SAFETY: コールバックは同期に呼ばれ、`ctx` はその間生きている。
+                // SAFETY: the callback is called synchronously, and `ctx` is alive during it.
                 unsafe {
                     let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut _ as isize));
                 }
@@ -1222,7 +1245,7 @@ fn drive_button<T: Send + 'static>(
     while !worker.is_finished() {
         assert!(
             started.elapsed() < Duration::from_secs(120),
-            "{label}: 120 秒で終わらない"
+            "{label}: does not finish within 120 seconds"
         );
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -1233,12 +1256,14 @@ fn drive_button<T: Send + 'static>(
     (r, p)
 }
 
-/// アプリの経路（`crud::rename_batch`）。UAC は出ない。
-/// - A: 保護された場所の 3 件。確認は何枚か・owner は付くか（閉じる＝キャンセル）。
-/// - B: 普通のフォルダーで 2 件目を排他で開いたまま 3 件。シェルの確認で「スキップ」を押すと
-///   残りは続くか・`renamed` にスキップ分が入らないか・error は何か。
+/// The app's route (`crud::rename_batch`). UAC does not appear.
+/// - A: 3 items in a protected location. How many confirmations appear, and is the owner
+///   attached (closing = cancel)?
+/// - B: 3 items in an ordinary folder with the 2nd held open exclusively. When [Skip] is pressed
+///   on the shell's confirmation, does the rest continue, are the skipped ones kept out of
+///   `renamed`, and what is the error?
 #[test]
-#[ignore = "実 FS とシェルを動かすライブ検証（#2346）"]
+#[ignore = "live verification that drives the real FS and the shell (#2346)"]
 fn probe_app_batch_rename() {
     use std::os::windows::fs::OpenOptionsExt;
     let _com = ComScope::new();
@@ -1261,7 +1286,7 @@ fn probe_app_batch_rename() {
         (out, format!("owner=0x{:X}", h.0 as isize))
     });
     report(
-        "A アプリの rename_batch × 3（保護・owner あり・キャンセル）",
+        "A the app's rename_batch × 3 (protected, with owner, canceled)",
         &r,
         &w,
         &sb,
@@ -1272,7 +1297,7 @@ fn probe_app_batch_rename() {
         .read(true)
         .share_mode(0)
         .open(open.join("b.txt"))
-        .expect("排他で開く");
+        .expect("open exclusively");
     let items = items_of(&[
         (open.join("a.txt"), "a2.txt"),
         (open.join("b.txt"), "b2.txt"),
@@ -1289,40 +1314,42 @@ fn probe_app_batch_rename() {
         )
     });
     drop(held);
-    println!("\n=== B 使用中の 1 件をスキップ ===");
-    println!("  結果: {r:?}");
+    println!("\n=== B skip 1 item in use ===");
+    println!("  result: {r:?}");
     for p in &pressed {
-        println!("  押した窓: {p:?}");
+        println!("  pressed window: {p:?}");
     }
-    println!("  open の中身: {:?}", walk(&sb.open));
+    println!("  contents of open: {:?}", walk(&sb.open));
 
-    // D: 単独の rename（`crud::rename`）で使用中の項目をスキップすると何が返るか。
+    // D: what is returned when an item in use is skipped in a standalone rename
+    // (`crud::rename`)?
     let held = std::fs::OpenOptions::new()
         .read(true)
         .share_mode(0)
         .open(open.join("b.txt"))
-        .expect("排他で開く");
+        .expect("open exclusively");
     let target = open.join("b.txt");
     let (r, w) = observe("D", move || {
         crud::rename(&target, "b3.txt", None).map_err(|e| format!("{e:?}"))
     });
     drop(held);
     report(
-        "D 単独 rename で使用中の項目（出た窓を記録して閉じる）",
+        "D an item in use in a standalone rename (records and closes the windows that appeared)",
         &r,
         &w,
         &sb,
     );
-    println!("  open の中身: {:?}", walk(&sb.open));
+    println!("  contents of open: {:?}", walk(&sb.open));
 
-    // E: 単独の rename で、保護された場所の確認に「スキップ」を押すと何が返るか（UAC は出ない）。
+    // E: what is returned when [Skip] is pressed on the confirmation for a protected location in
+    // a standalone rename (UAC does not appear).
     let target = sb.locked.join("a.txt");
     let (r, pressed) = drive_button("E", "スキップ", move || {
         crud::rename(&target, "a3.txt", None).map_err(|e| format!("{e:?}"))
     });
-    println!("\n=== E 単独 rename（保護）で確認をスキップ ===");
-    println!("  結果: {r:?}（押した窓 {} 枚）", pressed.len());
-    println!("  locked の中身: {:?}", walk(&sb.locked));
+    println!("\n=== E skip the confirmation in a standalone rename (protected) ===");
+    println!("  result: {r:?} (pressed windows: {})", pressed.len());
+    println!("  contents of locked: {:?}", walk(&sb.locked));
     let items = items_of(&[(sb.locked.join("a.txt"), "a3.txt")]);
     let (r, pressed) = drive_button("E2", "スキップ", move || {
         crud::rename_batch(
@@ -1333,13 +1360,14 @@ fn probe_app_batch_rename() {
             None,
         )
     });
-    println!("\n=== E2 rename_batch 1 件（保護）で確認をスキップ ===");
-    println!("  結果: {r:?}（押した窓 {} 枚）", pressed.len());
+    println!("\n=== E2 skip the confirmation in rename_batch of 1 item (protected) ===");
+    println!("  result: {r:?} (pressed windows: {})", pressed.len());
 }
 
-/// **UAC に利用者が【はい】を 1 回押す前提**。C: アプリの `rename_batch` × 3（保護）→ 続行。
+/// **Assumes the user presses [Yes] once on UAC.** C: the app's `rename_batch` × 3 (protected)
+/// → Continue.
 #[test]
-#[ignore = "UAC に利用者が【はい】を押すライブ検証（#2346）"]
+#[ignore = "live verification where the user presses [Yes] on UAC (#2346)"]
 fn probe_app_batch_rename_continue() {
     let _com = ComScope::new();
     let sb = Sandbox::new();
@@ -1358,20 +1386,22 @@ fn probe_app_batch_rename_continue() {
             None,
         )
     });
-    report_b("C アプリの rename_batch × 3 → 続行", &r, &p, n, &sb);
+    report_b("C the app's rename_batch × 3 → Continue", &r, &p, n, &sb);
 }
 
-/// リンクで置き換えるときの退避（#2347）。`job_manager::jobs::replace_existing_with_link` は
-/// 既存を `{名前}.replaced` へ退避してからリンクを作る。
+/// The set-aside when replacing with a link (#2347).
+/// `job_manager::jobs::replace_existing_with_link` sets the existing item aside to
+/// `{name}.replaced` before creating the link.
 ///
-/// - 以前の退避（シェル経由の `crud::rename`）は確認を出す——押し進めれば UAC になり、続く
-///   リンクの作成（直接 API）は昇格できずに拒まれる（`probe_elevation_routes` の junction）。
-/// - 今の退避（`rename_without_elevation`）は窓を 1 枚も出さずにアクセス拒否で返り、既存は
-///   元の名前のまま残る。
+/// - The previous set-aside (the shell-routed `crud::rename`) shows a confirmation — pushing
+///   forward leads to UAC, and the link creation that follows (a direct API) cannot elevate and
+///   is refused (the junction in `probe_elevation_routes`).
+/// - The current set-aside (`rename_without_elevation`) returns access denied without showing a
+///   single window, and the existing item stays under its original name.
 ///
-/// 確認は `observe` が閉じる（＝キャンセル）ので UAC は出ない。
+/// The confirmation is closed by `observe` (= cancel), so UAC does not appear.
 #[test]
-#[ignore = "実 FS とシェルを動かすライブ検証（#2347）"]
+#[ignore = "live verification that drives the real FS and the shell (#2347)"]
 fn probe_link_replace_backup_does_not_prompt() {
     use crate::domain::file_system::WritableFileSystem;
     use crate::infrastructure::local_filesystem::LocalFileSystem;
@@ -1380,46 +1410,57 @@ fn probe_link_replace_backup_does_not_prompt() {
     let sb = Sandbox::new();
 
     let target = sb.locked.join("a.txt");
-    let (r, w) = observe("退避（以前: シェル経由）", move || {
+    let (r, w) = observe("set-aside (before: via the shell)", move || {
         crud::rename(&target, "a.txt.replaced", owner())
     });
-    report("退避（以前: crud::rename）", &r, &w, &sb);
-    assert!(!w.is_empty(), "シェル経由の退避は確認を出すはず: {r:?}");
+    report("set-aside (before: crud::rename)", &r, &w, &sb);
+    assert!(
+        !w.is_empty(),
+        "the shell-routed set-aside should show a confirmation: {r:?}"
+    );
 
     let target = sb.locked.join("a.txt");
-    let (r, w) = observe("退避（今: 昇格しない）", move || {
+    let (r, w) = observe("set-aside (now: does not elevate)", move || {
         LocalFileSystem::new().rename_without_elevation(&target, "a.txt.replaced")
     });
-    report("退避（今: rename_without_elevation）", &r, &w, &sb);
-    assert!(w.is_empty(), "窓を出さないこと: {w:?}");
-    let err = r.expect_err("保護された場所では改名できないこと");
-    // `windows::core::Error` から作った io::Error は Win32 の 5 でなく HRESULT（0x80070005）を
-    // 運ぶ（実測）。それも専用の文言へ写り、名指すのは退避の一時名でなく既存の項目（#2343）。
+    report("set-aside (now: rename_without_elevation)", &r, &w, &sb);
+    assert!(w.is_empty(), "must not show a window: {w:?}");
+    let err = r.expect_err("cannot rename in a protected location");
+    // An io::Error made from a `windows::core::Error` carries the HRESULT (0x80070005) rather
+    // than Win32's 5 (measured). That too maps to the dedicated message, and what it names is
+    // the existing item, not the temporary name of the set-aside (#2343).
     assert!(
         matches!(&err, crate::domain::error::AppError::WriteAccessDenied(p)
             if p.ends_with("a.txt")),
-        "アクセス拒否が既存の項目を名指す WriteAccessDenied で返ること: {err:?}"
+        "access denied must be returned as a WriteAccessDenied naming the existing item: {err:?}"
     );
-    assert!(sb.locked.join("a.txt").exists(), "既存は元の名前のまま");
+    assert!(
+        sb.locked.join("a.txt").exists(),
+        "the existing item stays under its original name"
+    );
     assert!(!sb.locked.join("a.txt.replaced").exists());
 }
 
-/// リンクで置き換える手順 3（退避の削除）とその巻き戻し（作ったリンクの恒久削除）が
-/// **両方とも**失敗する条件があるかを測る（#2362）。
+/// Measures whether there is a condition under which step 3 of replacing with a link (deleting
+/// the set-aside) and its rollback (permanent deletion of the created link) **both** fail
+/// (#2362).
 ///
-/// - A: 既存が読み取り専用
-/// - B: 親が「作成はできるが削除はできない」ACL（ドロップボックス）で、既存だけに明示の F
+/// - A: the existing item is read-only
+/// - B: the parent has an ACL that "allows create but not delete" (a dropbox), with an explicit F
+///   on the existing item only
 /// - C: A + B
-/// - D: 既存を FILE_SHARE_DELETE 付きで開いたまま
+/// - D: the existing item stays open with FILE_SHARE_DELETE
 ///
-/// 手順は `replace_existing_with_link` と同じ API（`rename_without_elevation` → `create_link`
-/// → `delete_items_permanently`）を直接呼ぶ。窓が出たら `observe` が閉じる（＝キャンセル）。
+/// The steps call directly the same APIs as `replace_existing_with_link`
+/// (`rename_without_elevation` → `create_link` → `delete_items_permanently`). If a window
+/// appears, `observe` closes it (= cancel).
 ///
-/// #2368 で置き換えの削除は昇格しない恒久削除へ移ったので、3・4 の `delete_items_permanently` は
-/// **旧経路の対照**として残してある（B / C / E の 4 で昇格確認が出る）。今の経路は
-/// [`probe_link_replace_deletes_do_not_prompt`] が測る。
+/// In #2368 the delete for replacement moved to a permanent deletion that does not elevate, so
+/// the `delete_items_permanently` of 3 and 4 is kept as a **control for the old route** (an
+/// elevation confirmation appears at 4 of B / C / E). The current route is measured by
+/// [`probe_link_replace_deletes_do_not_prompt`].
 #[test]
-#[ignore = "実 FS とシェルを動かすライブ検証（#2362）"]
+#[ignore = "live verification that drives the real FS and the shell (#2362)"]
 fn probe_link_replace_both_deletes_fail() {
     use crate::domain::file_system::WritableFileSystem;
     use crate::domain::link::LinkKind;
@@ -1442,12 +1483,12 @@ fn probe_link_replace_both_deletes_fail() {
     println!("SID={sid}");
 
     for (label, readonly, dropbox, hold) in [
-        ("A 読み取り専用", true, false, false),
-        ("B ドロップボックス ACL", false, true, false),
-        ("C 読み取り専用 + ドロップボックス", true, true, false),
-        ("D 共有削除つきで開いたまま", false, false, true),
+        ("A read-only", true, false, false),
+        ("B dropbox ACL", false, true, false),
+        ("C read-only + dropbox", true, true, false),
+        ("D stays open with shared delete", false, false, true),
         (
-            "E ドロップボックス + 退避後に共有削除なしで開かれる",
+            "E dropbox + opened without shared delete after the set-aside",
             false,
             true,
             false,
@@ -1461,8 +1502,9 @@ fn probe_link_replace_both_deletes_fail() {
         std::fs::create_dir(&dir).unwrap();
         let existing = dir.join("x.txt");
         std::fs::write(&existing, b"old").unwrap();
-        // 戻しは Drop の逆順で走る: 開いたハンドル → DACL → 読み取り専用属性 → `TempDir`。
-        // ドロップボックス ACL の下では属性を書き換えられないので、属性のガードを先に宣言する。
+        // The restores run in reverse Drop order: open handle → DACL → read-only attribute →
+        // `TempDir`. Under a dropbox ACL the attribute cannot be rewritten, so the attribute
+        // guard is declared first.
         let _readonly_reset = readonly.then(|| ReadonlyReset(dir.clone()));
         let _acl_reset = dropbox.then(|| {
             let out = Command::new("icacls")
@@ -1502,13 +1544,14 @@ fn probe_link_replace_both_deletes_fail() {
         println!("\n##### {label} #####");
         let fs = LocalFileSystem::new();
         let r1 = fs.rename_without_elevation(&existing, "x.txt.replaced");
-        println!("  1 退避: {r1:?}");
-        // 退避の後に他のプロセス（AV・プレビュー等）が共有削除なしで開いた競争を模す。
+        println!("  1 set-aside: {r1:?}");
+        // Imitate the race where, after the set-aside, another process (AV, preview, etc.) opens
+        // it without shared delete.
         let _locked = (lock_after_rename && r1.is_ok()).then(|| {
             use std::os::windows::fs::OpenOptionsExt;
             std::fs::OpenOptions::new()
                 .read(true)
-                .share_mode(3) // READ | WRITE（DELETE なし）
+                .share_mode(3) // READ | WRITE (no DELETE)
                 .open(dir.join("x.txt.replaced"))
                 .unwrap()
         });
@@ -1519,10 +1562,10 @@ fn probe_link_replace_both_deletes_fail() {
                 &target,
                 LinkKind::Symbolic { relative: false },
             );
-            println!("  2 作成: {r2:?}");
+            println!("  2 create: {r2:?}");
             if let Ok(link) = r2 {
                 let backup = dir.join("x.txt.replaced");
-                let (r3, w3) = observe("3 退避の削除", move || {
+                let (r3, w3) = observe("3 delete the set-aside", move || {
                     LocalFileSystem::new().delete_items_permanently(
                         std::slice::from_ref(&backup),
                         None,
@@ -1531,11 +1574,11 @@ fn probe_link_replace_both_deletes_fail() {
                         None,
                     )
                 });
-                println!("  3 退避の削除: {r3:?} 窓={}", w3.len());
+                println!("  3 delete the set-aside: {r3:?} windows={}", w3.len());
                 for w in &w3 {
-                    println!("    窓: {:?} {:?} {:?}", w.class, w.title, w.children);
+                    println!("    window: {:?} {:?} {:?}", w.class, w.title, w.children);
                 }
-                let (r4, w4) = observe("4 リンクの削除", move || {
+                let (r4, w4) = observe("4 delete the link", move || {
                     LocalFileSystem::new().delete_items_permanently(
                         std::slice::from_ref(&link),
                         None,
@@ -1544,20 +1587,24 @@ fn probe_link_replace_both_deletes_fail() {
                         None,
                     )
                 });
-                println!("  4 リンクの削除（巻き戻し相当）: {r4:?} 窓={}", w4.len());
+                println!(
+                    "  4 delete the link (equivalent to rollback): {r4:?} windows={}",
+                    w4.len()
+                );
                 for w in &w4 {
-                    println!("    窓: {:?} {:?} {:?}", w.class, w.title, w.children);
+                    println!("    window: {:?} {:?} {:?}", w.class, w.title, w.children);
                 }
-                // E が #2362 の到達の根拠。4 の窓は昇格確認で、`observe` が閉じる（＝拒む）。
+                // E is the basis for the reachability of #2362. The window at 4 is the elevation
+                // confirmation, and `observe` closes it (= refuses).
                 if lock_after_rename {
                     use crate::domain::error::AppError;
                     assert!(
                         matches!(r3, Err(AppError::ItemsNotDeletedInUse { .. })),
-                        "退避は使用中で消せないこと: {r3:?}"
+                        "the set-aside cannot be deleted because it is in use: {r3:?}"
                     );
                     assert!(
                         matches!(r4, Err(AppError::ItemsNotDeletedAccessDenied(_))),
-                        "作ったリンクは昇格を拒むと消せないこと: {r4:?}"
+                        "the created link cannot be deleted if elevation is refused: {r4:?}"
                     );
                 }
             }
@@ -1569,25 +1616,30 @@ fn probe_link_replace_both_deletes_fail() {
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
         names.sort();
-        println!("  dir の中身: {names:?}");
+        println!("  contents of dir: {names:?}");
     }
 }
 
-/// リンクで置き換える手順 3（退避の削除）とその巻き戻し（作ったリンクの撤去）が、昇格しない
-/// 恒久削除（`delete_permanently_without_elevation`）で**窓を出さずに**失敗することを測る（#2368）。
+/// Measures that step 3 of replacing with a link (deleting the set-aside) and its rollback
+/// (removing the created link) fail **without showing a window** under the permanent deletion
+/// that does not elevate (`delete_permanently_without_elevation`) (#2368).
 ///
-/// - E: [`probe_link_replace_both_deletes_fail`] の E と同じ条件。旧経路（`delete_items_permanently`）
-///   では 4 のリンクの撤去で昇格確認が出た。ここでは窓を出さずアクセス拒否で失敗すること。
-/// - F / H: 既存が読み取り専用で、既存の DACL が属性の書き込みを許さない（改名に要る DELETE は
-///   ある）。退避はできるが退避の削除は失敗する——手順 3 が単独で失敗する条件。旧経路でも
-///   1 パス目の失敗コードがアクセス拒否（`COPYENGINE_E_ACCESS_DENIED_SRC`）でなく 2 パス目へ
-///   回らないので窓は出なかった（実測 2026-10-04）。退避の改名と削除が要る権利は同じ DELETE で、
-///   手順 3 が昇格確認へ届くのは退避の後に ACL が変わる競争くらいしかない。
-/// - G: 既存の DACL が (RX,D) だけで読み取り専用でない——退避の削除は成功する（対照）。
+/// - E: the same condition as E of [`probe_link_replace_both_deletes_fail`]. On the old route
+///   (`delete_items_permanently`), the removal of the link at 4 showed an elevation
+///   confirmation. Here it must fail with access denied without showing a window.
+/// - F / H: the existing item is read-only, and its DACL does not allow writing the attributes
+///   (it does have the DELETE that renaming needs). The set-aside can be done but its deletion
+///   fails — the condition under which step 3 fails on its own. Even on the old route, the
+///   failure code of the 1st pass was not access denied (`COPYENGINE_E_ACCESS_DENIED_SRC`) and
+///   did not go around to the 2nd pass, so no window appeared (measured 2026-10-04). The right
+///   that renaming the set-aside and deleting it need is the same DELETE, and the only way step
+///   3 can reach an elevation confirmation is a race where the ACL changes after the set-aside.
+/// - G: the existing item's DACL is only (RX,D) and it is not read-only — the deletion of the
+///   set-aside succeeds (control).
 ///
-/// 窓が出たら `observe` が閉じる（＝拒む）ので UAC は要らない。
+/// If a window appears, `observe` closes it (= refuses), so UAC is not needed.
 #[test]
-#[ignore = "実 FS とシェルを動かすライブ検証（#2368）"]
+#[ignore = "live verification that drives the real FS and the shell (#2368)"]
 fn probe_link_replace_deletes_do_not_prompt() {
     use crate::domain::error::AppError;
     use crate::domain::file_system::WritableFileSystem;
@@ -1609,29 +1661,30 @@ fn probe_link_replace_deletes_do_not_prompt() {
             .to_string()
     };
 
-    /// 既存の権限の作り方。
+    /// How the permissions of the existing item are made.
     #[derive(Clone, Copy, PartialEq)]
     enum Setup {
-        /// 親が「作成はできるが削除はできない」ACL で既存だけに明示の F。退避の後に退避を
-        /// 共有削除なしで開く。
+        /// The parent has an ACL that "allows create but not delete", with an explicit F on the
+        /// existing item only. After the set-aside, the set-aside is opened without shared
+        /// delete.
         DropboxLockedBackup,
-        /// 既存の継承を切り、DACL を `perm` だけにする。
+        /// Cuts the inheritance of the existing item and makes the DACL only `perm`.
         ExistingOnly(&'static str),
     }
     for (label, setup, readonly) in [
         (
-            "E ドロップボックス + 退避後に共有削除なしで開かれる",
+            "E dropbox + opened without shared delete after the set-aside",
             Setup::DropboxLockedBackup,
             false,
         ),
         (
-            "F 読み取り専用 + 既存は (RX,D) のみ",
+            "F read-only + existing item is (RX,D) only",
             Setup::ExistingOnly("(RX,D)"),
             true,
         ),
-        ("G 既存は (RX,D) のみ", Setup::ExistingOnly("(RX,D)"), false),
+        ("G existing (RX,D)", Setup::ExistingOnly("(RX,D)"), false),
         (
-            "H 読み取り専用 + 既存は (R,D) のみ",
+            "H read-only + existing item is (R,D) only",
             Setup::ExistingOnly("(R,D)"),
             true,
         ),
@@ -1643,7 +1696,8 @@ fn probe_link_replace_deletes_do_not_prompt() {
         std::fs::create_dir(&dir).unwrap();
         let existing = dir.join("x.txt");
         std::fs::write(&existing, b"old").unwrap();
-        // 戻しは Drop の逆順で走る: 開いたハンドル → DACL → 読み取り専用属性 → `TempDir`。
+        // The restores run in reverse Drop order: open handle → DACL → read-only attribute →
+        // `TempDir`.
         let _readonly_reset = ReadonlyReset(dir.clone());
         if readonly {
             let mut p = std::fs::metadata(&existing).unwrap().permissions();
@@ -1686,13 +1740,13 @@ fn probe_link_replace_deletes_do_not_prompt() {
         println!("\n##### {label} #####");
         let fs = LocalFileSystem::new();
         fs.rename_without_elevation(&existing, "x.txt.replaced")
-            .expect("1 退避は成功すること");
+            .expect("1 the set-aside must succeed");
         let backup = dir.join("x.txt.replaced");
         let _locked = (setup == Setup::DropboxLockedBackup).then(|| {
             use std::os::windows::fs::OpenOptionsExt;
             std::fs::OpenOptions::new()
                 .read(true)
-                .share_mode(3) // READ | WRITE（DELETE なし）
+                .share_mode(3) // READ | WRITE (no DELETE)
                 .open(&backup)
                 .unwrap()
         });
@@ -1703,50 +1757,60 @@ fn probe_link_replace_deletes_do_not_prompt() {
                 &target,
                 LinkKind::Symbolic { relative: false },
             )
-            .expect("2 作成は成功すること");
+            .expect("2 the create must succeed");
 
-        let (r3, w3) = observe("3 退避の削除", move || {
+        let (r3, w3) = observe("3 delete the set-aside", move || {
             LocalFileSystem::new()
                 .delete_permanently_without_elevation(std::slice::from_ref(&backup))
         });
-        println!("  3 退避の削除: {r3:?} 窓={}", w3.len());
-        assert!(w3.is_empty(), "3 で窓を出さないこと（{label}）: {w3:?}");
+        println!("  3 delete the set-aside: {r3:?} windows={}", w3.len());
+        assert!(w3.is_empty(), "3 must not show a window ({label}): {w3:?}");
         match label.as_bytes()[0] {
             b'E' => assert!(
                 matches!(r3, Err(AppError::ItemsNotDeletedInUse { .. })),
-                "E の退避は使用中で消せないこと: {r3:?}"
+                "the set-aside of E cannot be deleted because it is in use: {r3:?}"
             ),
             b'G' => {
-                assert!(r3.is_ok(), "G の退避は消せること: {r3:?}");
+                assert!(r3.is_ok(), "the set-aside of G can be deleted: {r3:?}");
                 continue;
             }
-            _ => assert!(r3.is_err(), "{label} の退避は消せないこと: {r3:?}"),
+            _ => assert!(
+                r3.is_err(),
+                "the set-aside of {label} cannot be deleted: {r3:?}"
+            ),
         }
 
-        let (r4, w4) = observe("4 リンクの撤去", move || {
+        let (r4, w4) = observe("4 remove the link", move || {
             LocalFileSystem::new().delete_permanently_without_elevation(std::slice::from_ref(&link))
         });
-        println!("  4 リンクの撤去（巻き戻し）: {r4:?} 窓={}", w4.len());
-        assert!(w4.is_empty(), "4 で窓を出さないこと（{label}）: {w4:?}");
+        println!(
+            "  4 remove the link (rollback): {r4:?} windows={}",
+            w4.len()
+        );
+        assert!(w4.is_empty(), "4 must not show a window ({label}): {w4:?}");
         if setup == Setup::DropboxLockedBackup {
-            // 2 パス目を省いてもアクセス拒否の分類は保つ（`LinkReplaceKeptAside` の文言の材料）。
+            // Even with the 2nd pass skipped, the access-denied classification is kept (the
+            // material for the `LinkReplaceKeptAside` message).
             assert!(
                 matches!(r4, Err(AppError::ItemsNotDeletedAccessDenied(_))),
-                "E の作ったリンクはアクセス拒否で消せないこと: {r4:?}"
+                "the link created by E cannot be deleted because of access denied: {r4:?}"
             );
         } else {
-            assert!(r4.is_ok(), "{label} の作ったリンクは消せること: {r4:?}");
+            assert!(
+                r4.is_ok(),
+                "the link created by {label} can be deleted: {r4:?}"
+            );
         }
     }
 }
 
 // ---------------------------------------------------------------------------
-// #2344: 新規フォルダー / 新規ファイルを `IFileOperation::NewItem` で昇格させられるか
+// #2344: can a new folder / new file be elevated with `IFileOperation::NewItem`?
 // ---------------------------------------------------------------------------
 
 type NewItemPosts = Vec<(String, u32, Option<String>)>;
 
-/// `PostNewItem` の `(名前, hr, 作られた項目の FS パス)` を記録する sink。
+/// A sink that records the `(name, hr, FS path of the created item)` of `PostNewItem`.
 #[windows::core::implement(windows::Win32::UI::Shell::IFileOperationProgressSink)]
 struct NewItemSink {
     posts: Arc<Mutex<NewItemPosts>>,
@@ -1853,7 +1917,7 @@ impl windows::Win32::UI::Shell::IFileOperationProgressSink_Impl for NewItemSink_
         new: windows::core::Ref<'_, windows::Win32::UI::Shell::IShellItem>,
     ) -> windows::core::Result<()> {
         use windows::Win32::UI::Shell::SIGDN_FILESYSPATH;
-        // SAFETY: シェルが渡した null 終端文字列。
+        // SAFETY: a null-terminated string passed by the shell.
         let name = unsafe { n.to_string() }.unwrap_or_default();
         let path = new
             .ok()
@@ -1877,8 +1941,9 @@ impl windows::Win32::UI::Shell::IFileOperationProgressSink_Impl for NewItemSink_
     }
 }
 
-/// 生の `NewItem` を 1 件積んで走らせる。`attrs` は `FILE_ATTRIBUTE_DIRECTORY`（0x10）か
-/// `FILE_ATTRIBUTE_NORMAL`（0x80）。戻りは `(PerformOperations, aborted, PostNewItem の記録)`。
+/// Queues one raw `NewItem` and runs it. `attrs` is `FILE_ATTRIBUTE_DIRECTORY` (0x10) or
+/// `FILE_ATTRIBUTE_NORMAL` (0x80). The return is `(PerformOperations, aborted, the record of
+/// PostNewItem)`.
 fn raw_new_item(
     parent: &std::path::Path,
     name: &'static str,
@@ -1894,7 +1959,7 @@ fn raw_new_item(
     let parent = parent.to_path_buf();
     let (r, aborted) = raw_op(flags, |op| {
         let w = crate::infrastructure::process_launch::to_wide(std::ffi::OsStr::new(name));
-        // SAFETY: 生きている IShellItem・null 終端の名前・sink を渡す。
+        // SAFETY: passes a live IShellItem, a null-terminated name, and the sink.
         unsafe {
             op.NewItem(
                 &item(&parent),
@@ -1910,7 +1975,8 @@ fn raw_new_item(
     (format!("{r:?}"), aborted, posts)
 }
 
-/// `id` のボタンを持つ窓が出たらそのボタンを押す（スキップ 7 / キャンセル 2）。押した回数を返す。
+/// When a window that has the button `id` appears, presses that button (Skip 7 / Cancel 2).
+/// Returns the number of presses.
 fn respond<T: Send + 'static>(id: i32, op: impl FnOnce() -> T + Send + 'static) -> (T, usize) {
     use windows::Win32::UI::WindowsAndMessaging::WM_COMMAND;
     let done = Arc::new(AtomicBool::new(false));
@@ -1925,7 +1991,7 @@ fn respond<T: Send + 'static>(id: i32, op: impl FnOnce() -> T + Send + 'static) 
                     pid: std::process::id(),
                     found: Vec::new(),
                 };
-                // SAFETY: コールバックは同期に呼ばれ、`ctx` はその間生きている。
+                // SAFETY: the callback is called synchronously, and `ctx` is alive during it.
                 unsafe {
                     let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut _ as isize));
                 }
@@ -1935,7 +2001,7 @@ fn respond<T: Send + 'static>(id: i32, op: impl FnOnce() -> T + Send + 'static) 
                     }
                     std::thread::sleep(Duration::from_millis(500));
                     if children_of(h).iter().any(|c| c.starts_with(&tag)) {
-                        // SAFETY: モーダルループの外からなので Post。
+                        // SAFETY: it comes from outside the modal loop, so Post.
                         unsafe {
                             let _ =
                                 PostMessageW(Some(h), WM_COMMAND, WPARAM(id as usize), LPARAM(0));
@@ -1956,7 +2022,7 @@ fn respond<T: Send + 'static>(id: i32, op: impl FnOnce() -> T + Send + 'static) 
     while !worker.is_finished() {
         assert!(
             started.elapsed() < Duration::from_secs(120),
-            "120 秒で終わらない"
+            "does not finish within 120 seconds"
         );
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -1967,21 +2033,24 @@ fn respond<T: Send + 'static>(id: i32, op: impl FnOnce() -> T + Send + 'static) 
     (r, n)
 }
 
-/// UAC を出さずに測れる側（#2344）。
-/// - N0: `std::fs` で既存名を作ると、保護された場所では AlreadyExists とアクセス拒否のどちらか。
-/// - N1〜N4: `FOF_NOERRORUI` 無しの `NewItem` は昇格の確認を出すか（閉じる＝キャンセル）。
-///   既存名の衝突ではどうなるか（`FOF_RENAMEONCOLLISION` を付けない）。
-/// - N5: 確認で［スキップ］を押したときの戻りと `PostNewItem` の hr。
-/// - N6: 保護されていない場所で既存名に `NewItem` すると（RENAMEONCOLLISION なし）。
+/// The side that can be measured without UAC appearing (#2344).
+/// - N0: when `std::fs` creates an existing name in a protected location, which of
+///   AlreadyExists and access denied results?
+/// - N1 to N4: does a `NewItem` without `FOF_NOERRORUI` show an elevation confirmation (closing =
+///   cancel)? What happens on a collision with an existing name (without
+///   `FOF_RENAMEONCOLLISION`)?
+/// - N5: the return and the hr of `PostNewItem` when [Skip] is pressed on the confirmation.
+/// - N6: when `NewItem` targets an existing name in an unprotected location (without
+///   RENAMEONCOLLISION).
 #[test]
-#[ignore = "実 FS とシェルを動かすライブ検証（#2344）"]
+#[ignore = "live verification that drives the real FS and the shell (#2344)"]
 fn probe_new_item_confirms() {
     use windows::Win32::UI::Shell::{FOF_ALLOWUNDO, FOF_SILENT};
     let _com = ComScope::new();
     let sb = Sandbox::new();
     let flags = FOF_ALLOWUNDO | FOF_SILENT;
 
-    println!("\n=== N0 std::fs で既存名 ===");
+    println!("\n=== N0 existing name with std::fs ===");
     let e = std::fs::create_dir(sb.locked.join("folder")).unwrap_err();
     println!(
         "  create_dir(folder): kind={:?} os={:?}",
@@ -2008,8 +2077,8 @@ fn probe_new_item_confirms() {
     for (label, name, attrs) in [
         ("N1 NewItem dir newdir", "newdir", 0x10u32),
         ("N2 NewItem file new.txt", "new.txt", 0x80),
-        ("N3 NewItem dir 既存 folder", "folder", 0x10),
-        ("N4 NewItem file 既存 a.txt", "a.txt", 0x80),
+        ("N3 NewItem dir existing folder", "folder", 0x10),
+        ("N4 NewItem file existing a.txt", "a.txt", 0x80),
     ] {
         let p = sb.locked.clone();
         let (r, w) = observe(label, move || raw_new_item(&p, name, attrs, flags));
@@ -2017,35 +2086,37 @@ fn probe_new_item_confirms() {
     }
 
     for (label, name, attrs) in [
-        ("N5 dir ［スキップ］", "newdir", 0x10u32),
-        ("N5 file ［スキップ］", "new.txt", 0x80),
+        ("N5 dir [Skip]", "newdir", 0x10u32),
+        ("N5 file [Skip]", "new.txt", 0x80),
     ] {
         let p = sb.locked.clone();
         let (r, n) = respond(7, move || raw_new_item(&p, name, attrs, flags));
-        println!("\n=== {label} ===\n  結果: {r:?}\n  押した回数: {n}");
-        println!("  locked の中身: {:?}", walk(&sb.locked));
+        println!("\n=== {label} ===\n  result: {r:?}\n  times pressed: {n}");
+        println!("  contents of locked: {:?}", walk(&sb.locked));
     }
 
     std::fs::create_dir(sb.open.join("dup")).unwrap();
     for (label, name, attrs) in [
-        ("N6 open に既存 dup（dir）", "dup", 0x10u32),
-        ("N6 open に既存 a.txt（file）", "a.txt", 0x80),
+        ("N6 existing dup in open (dir)", "dup", 0x10u32),
+        ("N6 existing a.txt in open (file)", "a.txt", 0x80),
     ] {
         let p = sb.open.clone();
         let (r, w) = observe(label, move || raw_new_item(&p, name, attrs, flags));
-        println!("\n=== {label} ===\n  結果: {r:?}\n  窓: {}", w.len());
+        println!("\n=== {label} ===\n  result: {r:?}\n  windows: {}", w.len());
         for x in &w {
             println!("    {:?} {:?}", x.title, x.children);
         }
-        println!("  open の中身: {:?}", walk(&sb.open));
+        println!("  contents of open: {:?}", walk(&sb.open));
     }
 }
 
-/// **UAC が出るたびに利用者が【はい】を押す前提**（#2344）。
-/// - E1/E2: 「続行」→ UAC で、フォルダー / ファイルが作られ `PostNewItem` が実パスを返すか。UAC の回数。
-/// - E3: 既存名へ「続行」したとき、何が作られどう返るか。
+/// **Assumes the user presses [Yes] every time UAC appears** (#2344).
+/// - E1/E2: with "Continue" → UAC, is the folder / file created and does `PostNewItem` return
+///   the real path? The number of UAC prompts.
+/// - E3: when "Continue" is pressed on an existing name, what is created and how is it
+///   returned?
 #[test]
-#[ignore = "UAC に利用者が【はい】を押すライブ検証（#2344）"]
+#[ignore = "live verification where the user presses [Yes] on UAC (#2344)"]
 fn probe_new_item_elevated() {
     use windows::Win32::UI::Shell::{FOF_ALLOWUNDO, FOF_SILENT};
     let _com = ComScope::new();
@@ -2054,8 +2125,8 @@ fn probe_new_item_elevated() {
     for (label, name, attrs) in [
         ("E1 dir newdir", "newdir", 0x10u32),
         ("E2 file new.txt", "new.txt", 0x80),
-        ("E3 dir 既存 folder", "folder", 0x10),
-        ("E3 file 既存 a.txt", "a.txt", 0x80),
+        ("E3 dir existing folder", "folder", 0x10),
+        ("E3 file existing a.txt", "a.txt", 0x80),
     ] {
         let p = sb.locked.clone();
         let (r, pr, n) = drive(label, move || raw_new_item(&p, name, attrs, flags));
@@ -2063,10 +2134,11 @@ fn probe_new_item_elevated() {
     }
 }
 
-/// **UAC が出るたびに利用者が【はい】を押す前提**（#2344）。アプリの関数（`LocalFileSystem`）を
-/// 通した経路で、確認と UAC が 1 回ずつ出て作られ、実際のパスが返るか。owner は可視の窓。
+/// **Assumes the user presses [Yes] every time UAC appears** (#2344). On the route through the
+/// app's functions (`LocalFileSystem`), do the confirmation and UAC each appear once, is the item
+/// created, and is the actual path returned? The owner is a visible window.
 #[test]
-#[ignore = "UAC に利用者が【はい】を押すライブ検証（#2344）"]
+#[ignore = "live verification where the user presses [Yes] on UAC (#2344)"]
 fn probe_app_create_elevated() {
     use crate::domain::file_system::WritableFileSystem;
     use crate::infrastructure::local_filesystem::LocalFileSystem;
@@ -2077,20 +2149,20 @@ fn probe_app_create_elevated() {
         let h = owner_window();
         LocalFileSystem::new().create_dir(&p, "newdir", Some(h.0 as isize))
     });
-    report_b("F1 アプリの create_dir", &r, &pr, n, &sb);
+    report_b("F1 the app's create_dir", &r, &pr, n, &sb);
     let p = sb.locked.clone();
     let (r, pr, n) = drive("F2", move || {
         let h = owner_window();
         LocalFileSystem::new().create_file(&p, "new.txt", Some(h.0 as isize))
     });
-    report_b("F2 アプリの create_file", &r, &pr, n, &sb);
+    report_b("F2 the app's create_file", &r, &pr, n, &sb);
 }
 
-/// **UAC で利用者が【いいえ】を押す前提**（#2344）。
-/// E4: 「続行」の後の UAC を拒んだとき、`PerformOperations` と `PostNewItem` の hr は何か
-/// （キャンセルとして畳めるか）。
+/// **Assumes the user presses [No] on UAC** (#2344).
+/// E4: when the UAC after "Continue" is refused, what are the hr of `PerformOperations` and
+/// `PostNewItem` (can it be folded into a cancel)?
 #[test]
-#[ignore = "UAC に利用者が【いいえ】を押すライブ検証（#2344）"]
+#[ignore = "live verification where the user presses [No] on UAC (#2344)"]
 fn probe_new_item_uac_denied() {
     use windows::Win32::UI::Shell::{FOF_ALLOWUNDO, FOF_SILENT};
     let _com = ComScope::new();
@@ -2099,23 +2171,29 @@ fn probe_new_item_uac_denied() {
     let (r, pr, n) = drive("E4", move || {
         raw_new_item(&p, "newdir", 0x10, FOF_ALLOWUNDO | FOF_SILENT)
     });
-    report_b("E4 dir newdir（UAC を拒否）", &r, &pr, n, &sb);
+    report_b("E4 dir newdir (UAC refused)", &r, &pr, n, &sb);
 }
 
-/// 異常名を直した改名の Undo（`RenameIntent::RestoreName`）は、改名の後で場所が管理者の権限を
-/// 要するようになると、昇格せずアクセス拒否で失敗する（#2377）。
+/// The Undo of a rename that fixed an abnormal name (`RenameIntent::RestoreName`) fails with
+/// access denied, without elevating, if the location comes to require administrator rights
+/// after the rename (#2377).
 ///
-/// 前向きも戻しも同じ親での `rename_without_shell`（`MoveFileExW`）なので、権限の条件は対称——
-/// 保護された場所では前向きの改名が先に拒まれて記録が積まれない。届くのは前向きの後で権限が
-/// 変わったときだけ。測るのはインフラ層の顛末（何度やっても `WriteAccessDenied` で、対象は直した
-/// 名前のまま残り、確認窓も出ない）まで。履歴の記録が元のスタックへ残ることは
-/// `undo_controller` の `non_batch_rename_failure_keeps_record_even_with_actual` が固定する。
+/// Both the forward rename and the restore are `rename_without_shell` (`MoveFileExW`) in the
+/// same parent, so the permission condition is symmetric — in a protected location the forward
+/// rename is refused first and no record is pushed. It is reached only when the permissions
+/// change after the forward rename. What it measures goes as far as the outcome in the
+/// infrastructure layer (it is `WriteAccessDenied` however many times it is tried, the target
+/// stays under the fixed name, and no confirmation window appears). That the history record
+/// stays on the original stack is pinned by `undo_controller`'s
+/// `non_batch_rename_failure_keeps_record_even_with_actual`.
 ///
-/// 戻しは [`observe`] で包む。経路の判定が退行して戻しがシェルへ積まれると、昇格の確認窓が出て
-/// 実行が止まったままになるので、窓は閉じたうえで「出た」こと自体を失敗にする。
-/// 砂場は [`Sandbox`] と同じ DACL だが、**改名の後で**絞るので自前で作る。
+/// The restore is wrapped in [`observe`]. If the route decision regressed and the restore were
+/// queued to the shell, an elevation confirmation window would appear and the run would stay
+/// stopped, so the window is closed and its having "appeared" is itself made a failure.
+/// The sandbox has the same DACL as [`Sandbox`], but it is narrowed **after the rename**, so it
+/// is built here.
 #[test]
-#[ignore = "実 FS の DACL を変えるライブ検証（#2377）"]
+#[ignore = "live verification that changes the DACL of the real FS (#2377)"]
 fn probe_restore_abnormal_name_after_acl_change() {
     use crate::domain::error::AppError;
     use crate::domain::file_system::RenameIntent;
@@ -2126,7 +2204,7 @@ fn probe_restore_abnormal_name_after_acl_change() {
     std::fs::create_dir(&dir).unwrap();
     std::fs::write(format!(r"\\?\{}\dot.", dir.display()), b"x").unwrap();
 
-    // 書ける間に異常名を直す（前向きの改名）。
+    // While it is writable, fix the abnormal name (the forward rename).
     let forward = crud::rename_batch(
         &[(dir.join("dot."), "dot_x".into())],
         RenameIntent::NewName,
@@ -2136,7 +2214,7 @@ fn probe_restore_abnormal_name_after_acl_change() {
     );
     assert_eq!(forward.renamed, vec![0], "forward: {:?}", forward.error);
 
-    // その後で場所を管理者だけが書けるようにする。
+    // After that, make the location writable only by an administrator.
     let out = Command::new("icacls")
         .arg(&dir)
         .args([
@@ -2152,12 +2230,12 @@ fn probe_restore_abnormal_name_after_acl_change() {
     assert!(out.status.success(), "icacls: {:?}", out);
     assert!(
         std::fs::write(dir.join("probe.txt"), b"x").is_err(),
-        "砂場に書けてしまう（昇格済みで実行している？）"
+        "the sandbox is writable (running elevated?)"
     );
 
-    // Undo の戻しを 2 回（再試行でも進まないことを見る）。
+    // Restore of the Undo twice (to see that it does not progress on a retry either).
     let target = dir.join("dot_x");
-    let (results, windows) = observe("restore dot_x -> dot.（2 回）", move || {
+    let (results, windows) = observe("restore dot_x -> dot. (twice)", move || {
         (0..2)
             .map(|_| {
                 crud::rename_batch(
@@ -2184,7 +2262,10 @@ fn probe_restore_abnormal_name_after_acl_change() {
     println!("windows: {:?}", windows);
     println!("left: {:?}", left);
 
-    assert!(windows.is_empty(), "確認窓が出た（シェル経路へ積まれた？）");
+    assert!(
+        windows.is_empty(),
+        "a confirmation window appeared (queued to the shell route?)"
+    );
     for r in &results {
         assert!(r.renamed.is_empty());
         assert!(

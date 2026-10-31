@@ -7,14 +7,16 @@ use std::io::{Read as _, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
-/// 単体 .xz ファイル用プロバイダー。
-/// アーカイブとして開くと、圧縮前のファイル（拡張子を除いた名前）1エントリを返す。
+/// A provider for standalone .xz files.
+/// When opened as an archive, it returns one entry: the file before compression (the name without
+/// the extension).
 #[derive(Default)]
 pub struct XzArchiveProvider;
 
-/// XZ ファイル全ストリームの展開後合計サイズを返す。
-/// XZ は複数 stream の連結が有効な形式のため、末尾から全 stream を逆走査して合算する。
-/// 解析できない場合は 0 を返す。
+/// Returns the total extracted size of all streams of an XZ file.
+/// XZ is a format in which concatenating multiple streams is valid, so all streams are scanned
+/// backward from the end and summed.
+/// Returns 0 if it cannot be parsed.
 fn decompressed_size(archive_path: &Path, cancel: Option<&AtomicBool>) -> u64 {
     decompressed_size_inner(archive_path, cancel).unwrap_or(0)
 }
@@ -27,7 +29,7 @@ fn decompressed_size_inner(archive_path: &Path, cancel: Option<&AtomicBool>) -> 
     let mut pos = file_size;
 
     while pos >= 12 {
-        // Stream Padding（\x00 の 0-3 バイト）をスキップする
+        // Skip the Stream Padding (0-3 bytes of \x00)
         while pos > 0 {
             file.seek(SeekFrom::Start(pos - 1)).ok()?;
             let mut b = [0u8; 1];
@@ -42,23 +44,23 @@ fn decompressed_size_inner(archive_path: &Path, cancel: Option<&AtomicBool>) -> 
             break;
         }
 
-        // XZ ストリームフッター（12 バイト）
-        // 形式: CRC32(4) + BackwardSize(4) + StreamFlags(2) + Magic "YZ"(2)
+        // XZ stream footer (12 bytes)
+        // Layout: CRC32(4) + BackwardSize(4) + StreamFlags(2) + Magic "YZ"(2)
         file.seek(SeekFrom::Start(pos - 12)).ok()?;
         let mut footer = [0u8; 12];
         file.read_exact(&mut footer).ok()?;
         if footer[10] != 0x59 || footer[11] != 0x5A {
-            break; // Magic bytes 不一致: XZ stream でない
+            break; // Magic bytes mismatch: not an XZ stream
         }
 
-        // BackwardSize: 格納値は (actual / 4) - 1 なので逆算する
+        // BackwardSize: the stored value is (actual / 4) - 1, so work it back
         let stored = u32::from_le_bytes([footer[4], footer[5], footer[6], footer[7]]);
         let backward_size = (stored as u64 + 1) * 4;
         if backward_size + 12 > pos {
             break;
         }
 
-        // インデックス先頭へシーク
+        // Seek to the start of the index
         let index_start = pos - 12 - backward_size;
         file.seek(SeekFrom::Start(index_start)).ok()?;
 
@@ -72,19 +74,19 @@ fn decompressed_size_inner(archive_path: &Path, cancel: Option<&AtomicBool>) -> 
         // Number of Records (VLI)
         let num_records = read_vli(&mut file)?;
 
-        // 各レコードから Unpadded Size と Uncompressed Size を読む
+        // Read Unpadded Size and Uncompressed Size from each record
         let mut block_padded_total = 0u64;
         let mut stream_uncompressed = 0u64;
         for _ in 0..num_records {
             let unpadded_size = read_vli(&mut file)?;
             let uncompressed_size = read_vli(&mut file)?;
-            // ブロックは 4 バイト境界にパディングされる
+            // Blocks are padded to a 4-byte boundary
             block_padded_total += (unpadded_size + 3) & !3;
             stream_uncompressed += uncompressed_size;
         }
         total += stream_uncompressed;
 
-        // ストリーム全体のサイズ = Stream Header(12) + Blocks + Index + Stream Footer(12)
+        // Size of the whole stream = Stream Header(12) + Blocks + Index + Stream Footer(12)
         let stream_size = 12 + block_padded_total + backward_size + 12;
         if stream_size > pos {
             break;
@@ -95,8 +97,8 @@ fn decompressed_size_inner(archive_path: &Path, cancel: Option<&AtomicBool>) -> 
     Some(total)
 }
 
-/// XZ VLI（Variable-Length Integer）を読み取る。
-/// 各バイトの bit7 が 1 なら続きあり、0 なら最終バイト（LEB128 方式）。
+/// Reads an XZ VLI (Variable-Length Integer).
+/// If bit 7 of a byte is 1, more bytes follow; if 0, it is the last byte (LEB128 style).
 fn read_vli(reader: &mut impl std::io::Read) -> Option<u64> {
     let mut result = 0u64;
     let mut shift = 0u32;
@@ -115,7 +117,7 @@ fn read_vli(reader: &mut impl std::io::Read) -> Option<u64> {
     }
 }
 
-/// `.xz` 拡張子を除いた内部ファイル名を返す。
+/// Returns the inner file name with the `.xz` extension removed.
 fn inner_name(path: &Path) -> String {
     let file_name = path
         .file_name()
@@ -134,7 +136,7 @@ impl ArchiveProvider for XzArchiveProvider {
         &["xz"]
     }
 
-    // .tar.xz は TarArchiveProvider が担当するため除外する
+    // .tar.xz is handled by TarArchiveProvider, so it is excluded
     fn supports(&self, path: &Path) -> bool {
         let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
             return false;
@@ -202,7 +204,8 @@ impl ArchiveProvider for XzArchiveProvider {
         read_entry_limited(archive_path, entry_path, u64::MAX, cancel)
     }
 
-    /// 列挙時のサイズは常に `0`（未知）のため、展開するバイト数そのものを抑える（#1091）。
+    /// The size at listing time is always `0` (unknown), so the number of bytes actually extracted
+    /// is bounded (#1091).
     fn read_entry_bounded(
         &self,
         archive_path: &Path,
@@ -214,7 +217,8 @@ impl ArchiveProvider for XzArchiveProvider {
     }
 }
 
-/// エントリ内容を先頭 `limit` バイトまで読む。`read_entry` / `read_entry_bounded` の実体。
+/// Reads the entry contents up to the first `limit` bytes. The body of `read_entry` /
+/// `read_entry_bounded`.
 fn read_entry_limited(
     archive_path: &Path,
     entry_path: &Path,
@@ -232,13 +236,13 @@ fn read_entry_limited(
     decode_prefix(source, limit)
 }
 
-/// 復号器の失敗より読み口の記録を先に見る（#2088）。
+/// Looks at the reader's record before the decoder's failure (#2088).
 fn decode_prefix<'a, O: SourceOpener + 'a>(
     source: ArchiveSource<'a, O>,
     limit: u64,
 ) -> Result<Vec<u8>, AppError> {
     let failure = source.failure();
-    // new_multi_decoder: 連結 XZ ストリームも正しく展開する
+    // new_multi_decoder: also extracts concatenated XZ streams correctly
     let decoder = xz2::read::XzDecoder::new_multi_decoder(source);
     io_or_recorded(&failure, read_prefix(decoder, limit))
 }
@@ -258,7 +262,7 @@ mod tests {
         enc.finish().unwrap();
     }
 
-    /// 2 つの XZ ストリームを連結したファイルを作成する。
+    /// Creates a file made by concatenating two XZ streams.
     fn create_xz_concatenated(path: &Path, content1: &[u8], content2: &[u8]) {
         let file = std::fs::File::create(path).unwrap();
         let mut enc = xz2::write::XzEncoder::new(file, 6);
@@ -269,7 +273,7 @@ mod tests {
         enc2.finish().unwrap();
     }
 
-    /// 上限を超えるストリームは先頭 `limit` バイトだけ復号する（#1091）。
+    /// A stream that exceeds the limit is decoded only up to the first `limit` bytes (#1091).
     #[test]
     fn bounded_read_returns_only_the_prefix() {
         let dir = tempfile::tempdir().unwrap();
@@ -292,7 +296,7 @@ mod tests {
         );
     }
 
-    /// `.xz` はインデックスから展開後サイズを、fs から圧縮後サイズを申告する。
+    /// `.xz` reports the extracted size from the index and the compressed size from the fs.
     #[test]
     fn xz_satisfies_the_single_file_archive_contract() {
         assert_single_file_archive_provider(
@@ -315,7 +319,7 @@ mod tests {
         let archive_path = temp_dir.path().join("data.txt.xz");
         create_xz_concatenated(&archive_path, b"Hello", b" World");
 
-        // 連結ストリームの全展開後サイズを正しく合算できることを確認
+        // Confirm that the whole extracted size of the concatenated streams is summed correctly
         assert_eq!(decompressed_size(&archive_path, None), 11);
     }
 
@@ -332,9 +336,10 @@ mod tests {
         assert_eq!(content, b"Hello World");
     }
 
-    // ── 読み口の記録（#2088）────────────────────────────────────────────────
+    // ── The reader's record (#2088) ─────────────────────────────────────────
 
-    /// 決定的な擬似乱数列（LCG）。`archive_source::tests::pseudo_random_bytes` と同じ生成式。
+    /// A deterministic pseudo-random sequence (LCG). The same generator formula as
+    /// `archive_source::tests::pseudo_random_bytes`.
     fn pseudo_random_bytes(len: usize) -> Vec<u8> {
         let mut state: u64 = 0x1234_5678_9abc_def0;
         (0..len)
@@ -347,9 +352,10 @@ mod tests {
             .collect()
     }
 
-    /// **復号中に読み口が再開し切れなければ、`ArchiveError` ではなく `Io` として返る**
-    /// （#2088）。`XzDecoder` は読み口の I/O 失敗を自分のエラーへ包むため、`decode_prefix` が
-    /// 読み口の記録を先に見ていないと環境側の失敗が別の分類に化ける。
+    /// **If the reader cannot resume during decoding, it comes back as `Io`, not as
+    /// `ArchiveError`** (#2088). `XzDecoder` wraps the reader's I/O failure into its own error, so
+    /// unless `decode_prefix` looks at the reader's record first, a failure on the environment's
+    /// side turns into a different classification.
     #[test]
     fn a_source_failure_while_decoding_is_reported_as_io() {
         use crate::infrastructure::local_filesystem::archive_source::testing::Script;
@@ -361,24 +367,25 @@ mod tests {
         let bytes = std::fs::read(&xz_path).unwrap();
 
         let script = Script::new(bytes);
-        // MAX_RETRIES (3) を超える回数——再開し続けても最後には諦める。
+        // More times than MAX_RETRIES (3) — even if it keeps resuming, it gives up in the end.
         for _ in 0..10 {
             script.schedule_read_failure(0, ERROR_UNEXP_NET_ERR.0 as i32);
         }
         let source = ArchiveSource::with_opener(script, std::time::Duration::ZERO, None)
-            .expect("open は成功する");
+            .expect("open succeeds");
 
         let err = match decode_prefix(source, u64::MAX) {
-            Ok(_) => panic!("読み口が失敗し続けているのに復号できてしまった"),
+            Ok(_) => panic!("it decoded even though the reader keeps failing"),
             Err(e) => e,
         };
         assert!(
             matches!(&err, AppError::Io(e) if e.raw_os_error() == Some(ERROR_UNEXP_NET_ERR.0 as i32)),
-            "Io ではなく別の分類で戻った: {err:?}"
+            "came back with a different classification instead of Io: {err:?}"
         );
     }
 
-    /// **復号中の一過性の失敗は、開き直して再開すれば普通に復号できる**（#2088）。
+    /// **A transient failure during decoding decodes normally once reopened and resumed**
+    /// (#2088).
     #[test]
     fn a_transient_source_failure_is_retried_while_decoding() {
         use crate::infrastructure::local_filesystem::archive_source::testing::Script;
@@ -394,11 +401,11 @@ mod tests {
         script.schedule_read_failure(bytes.len() as u64 / 2, ERROR_UNEXP_NET_ERR.0 as i32);
         let opens = script.opens.clone();
         let source = ArchiveSource::with_opener(script, std::time::Duration::ZERO, None)
-            .expect("open は成功する");
+            .expect("open succeeds");
 
-        let decoded =
-            decode_prefix(source, u64::MAX).expect("一過性の失敗は再開して復号できるべき");
+        let decoded = decode_prefix(source, u64::MAX)
+            .expect("a transient failure should be resumed and decoded");
         assert_eq!(decoded, content);
-        assert_eq!(opens.get(), 2, "初回 + 再開 1 回のはず");
+        assert_eq!(opens.get(), 2, "should be the first open + 1 resume");
     }
 }

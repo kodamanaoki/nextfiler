@@ -1,42 +1,50 @@
-//! 展開先への書き出し（#2081）。
+//! Writing to the extraction destination (#2081).
 //!
-//! `ArchiveSource`（`archive_source.rs`、#2074）は書庫の**読み取り側**の一過性ネットワーク
-//! エラー（`is_transient_network_error`、実測は os error 59 `ERROR_UNEXP_NET_ERR`）を
-//! reopen + seek で再開する。展開先が NAS のときは**書き出し側**でも同じ失敗が起きるが、
-//! 読み取りとは違う問題を抱えている。**`write` が `Ok` を返しても、そのバイト列が相手
-//! （SMB サーバー）に届いたとは限らない。** 既定のキャッシュ書き（buffered I/O）は
-//! `WriteFile` がクライアント側のキャッシュへ書けた時点で成功を返すので、直後に瞬断が
-//! 起きてもアプリからは見えず、再開の起点（「どこまで確実に書けたか」）を持てない。
+//! `ArchiveSource` (`archive_source.rs`, #2074) resumes a transient network error on the
+//! **reading side** of an archive (`is_transient_network_error`; measured as os error 59
+//! `ERROR_UNEXP_NET_ERR`) with reopen + seek. When the extraction destination is a NAS, the same
+//! failure also occurs on the **writing side**, but it carries a different problem from reading.
+//! **Even if `write` returns `Ok`, the bytes have not necessarily reached the other end (the SMB
+//! server).** The default cached write (buffered I/O) returns success as soon as `WriteFile` has
+//! written to the client-side cache, so even if a momentary drop occurs right after, the app
+//! cannot see it, and it cannot hold a starting point for resuming ("how far was written for
+//! sure").
 //!
-//! #2081 の実測（開発機の Buffalo NAS `L:` へ Win32 API を直接叩いた検証。同じ NAS で
-//! `L:`→`L:` の展開を 6 回回す `extract_nas_probe` でも、書き出し側の再開 1 回を含めて
-//! 6/6 が出力バイト一致で完走）で、
+//! The measurement of #2081 (a check that hit the Win32 API directly against the Buffalo NAS `L:`
+//! of the development machine; `extract_nas_probe`, which runs the extraction `L:`→`L:` 6 times on
+//! the same NAS, also completed 6/6 with byte-identical output, including 1 resume on the writing
+//! side) confirmed that
 //!
-//! - `FILE_FLAG_NO_BUFFERING` で開いた同期書きは、`WriteFile` の `Ok` が
-//!   **サーバーの ack** を意味する（`robocopy /J` と同じ経路）。42〜62 MiB/s、内容・長さとも
-//!   実測で一致。
-//! - `FILE_FLAG_WRITE_THROUGH` は 0.5〜3 MiB/s まで速度が落ち、5 回中 5 回失敗した
-//!   （キャッシュ書きより遅いのに再開の根拠にならない）。不採用。
+//! - for a synchronous write on a file opened with `FILE_FLAG_NO_BUFFERING`, the `Ok` of
+//!   `WriteFile` means **the server's ack** (the same route as `robocopy /J`). 42 to 62 MiB/s,
+//!   with content and length matching in the measurement.
+//! - `FILE_FLAG_WRITE_THROUGH` dropped in speed to 0.5 to 3 MiB/s and failed 5 times out of 5
+//!   (slower than a cached write and not a basis for resuming). Not adopted.
 //!
-//! ことを確かめている。よって [`OutputMode::Unbuffered`]（NAS 宛て・`is_network_path` で判定）
-//! のときだけ [`ExtractOutput`] は NO_BUFFERING で開き、`write` の `Ok` が返った分だけ
-//! [`ExtractOutput`] の `acked` を進めて「確実に相手へ届いた」位置として持つ。失敗したら
-//! reopen して `acked` へ seek し直し、そこから書き直す。**`OutputMode::Cached`（ローカル宛て）
-//! では再開しない**——キャッシュ書きの `Ok` は届いたことの証拠にならず、`acked` を信じて
-//! 再開すると二重書き・欠落のどちらにもなりうるので、失敗はそのまま呼び出し元へ返す
-//! （展開の入口が今までどおり「書きかけを消してやり直す」を行う）。
+//! Therefore only for [`OutputMode::Unbuffered`] (aimed at a NAS, decided by `is_network_path`)
+//! does [`ExtractOutput`] open with NO_BUFFERING, and it advances the `acked` of [`ExtractOutput`]
+//! only by the amount for which the `Ok` of `write` returned, holding it as the position that
+//! "surely reached the other end". On a failure it reopens, seeks to `acked` again, and rewrites
+//! from there. **`OutputMode::Cached` (aimed at local) does not resume** — the `Ok` of a cached
+//! write is no proof of arrival, and resuming by trusting `acked` could cause either a double
+//! write or a gap, so the failure is returned to the caller as it is (the entry point of the
+//! extraction does "delete the half-written output and redo" as before).
 //!
-//! NO_BUFFERING には制約がある——書き込みバッファのアドレス、各 `write` の offset と長さが
-//! セクターサイズ（ここでは 4096 で十分。NTFS/SMB の実際のセクターサイズはこれ以下）の倍数で
-//! なければならない。[`ExtractOutput`] は 256 KiB・4096 バイト整列の窓（[`AlignedBuffer`]）に
-//! 入力を溜め、窓が満杯になるたびに書き出す。末尾の半端な長さは 4096 境界までゼロ詰めして
-//! 書いてから、**同一ハンドル**の `set_len` で論理長に切り詰める（実機で動作確認済み）。
+//! NO_BUFFERING has constraints — the address of the write buffer, and the offset and length of
+//! each `write`, must be multiples of the sector size (4096 is enough here; the actual sector
+//! size of NTFS/SMB is at most this). [`ExtractOutput`] accumulates input in a window
+//! ([`AlignedBuffer`]) of 256 KiB aligned to 4096 bytes and writes it out each time the window
+//! fills. A fractional length at the end is zero-padded to a 4096 boundary and written, and then
+//! truncated to the logical length with `set_len` on the **same handle** (confirmed to work on a
+//! real machine).
 //!
-//! **開き直した先が同じファイルであることは、パスではなく同一性で確かめる**（#2102 と同じ規則。
-//! PR#2123 レビュー P2）。開き直しはパスで `open` するので、瞬断待ちの間に別プロセスが出力を
-//! rename して同名の別ファイルを置くと、長さの関門（`len() >= acked`）だけではそのファイルへ
-//! 残りを書き、`finish` で切り詰めてしまう。初回ハンドルの [`SourceFileId`] を保持し、開き直した
-//! ハンドル（再開でも `set_len` のやり直しでも）の同一性が違えば再開せずに中断する。
+//! **That the reopened target is the same file is verified not by path but by identity** (the same
+//! rule as #2102; review P2 of PR#2123). The reopen does an `open` by path, so if another process
+//! renames the output and puts a different file of the same name there while waiting out a
+//! momentary drop, the length gate (`len() >= acked`) alone would write the rest into that file
+//! and truncate it at `finish`. The [`SourceFileId`] of the first handle is held, and if the
+//! identity of the reopened handle (whether for a resume or for redoing `set_len`) differs, it
+//! aborts without resuming.
 
 use super::archive_source::{
     MAX_RETRIES, SourceFileId, SourceIdentity, is_transient_network_error, pause_unless_cancelled,
@@ -53,28 +61,30 @@ use std::time::Duration;
 
 use windows::Win32::Storage::FileSystem::FILE_FLAG_NO_BUFFERING;
 
-/// 窓の大きさ。4096 の倍数であれば足りる（NO_BUFFERING の整列制約）。
+/// The size of the window. Any multiple of 4096 is enough (the alignment constraint of
+/// NO_BUFFERING).
 const WINDOW_SIZE: usize = 256 * 1024;
-/// NO_BUFFERING が要求する整列単位。
+/// The alignment unit that NO_BUFFERING requires.
 const SECTOR: usize = 4096;
 
-/// `n` を `align` の倍数へ切り上げる。
+/// Rounds `n` up to a multiple of `align`.
 fn align_up(n: usize, align: usize) -> usize {
     n.div_ceil(align) * align
 }
 
-/// 展開先の書き方。
+/// How the extraction destination is written.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OutputMode {
-    /// 既定のキャッシュ書き。`write` の `Ok` は相手への到達を意味しないので再開しない。
+    /// The default cached write. The `Ok` of `write` does not mean arrival at the other end, so it
+    /// does not resume.
     Cached,
-    /// `FILE_FLAG_NO_BUFFERING` の同期書き。`write` の `Ok` はサーバーの ack を意味するので、
-    /// 一過性のネットワークエラーは reopen + `acked` への seek で再開する。
+    /// A synchronous write with `FILE_FLAG_NO_BUFFERING`. The `Ok` of `write` means the server's
+    /// ack, so a transient network error is resumed with reopen + seek to `acked`.
     Unbuffered,
 }
 
 impl OutputMode {
-    /// `dest` が NAS（ネットワークパス）なら [`Self::Unbuffered`]、それ以外は [`Self::Cached`]。
+    /// [`Self::Unbuffered`] if `dest` is a NAS (a network path), otherwise [`Self::Cached`].
     pub fn for_dest(dest: &Path) -> Self {
         if is_network_path(dest) {
             Self::Unbuffered
@@ -84,17 +94,18 @@ impl OutputMode {
     }
 }
 
-/// 開いた出力ハンドルに要る操作（`File` に実装。テストはモック）。
+/// The operations needed on an opened output handle (implemented for `File`; tests use a mock).
 ///
-/// `len` はコレクションの要素数ではなくファイルのバイト長なので、`is_empty` は意味を持たない
-/// （`clippy::len_without_is_empty` を抑止する）。
+/// `len` is the byte length of a file, not the number of elements of a collection, so `is_empty`
+/// has no meaning (this suppresses `clippy::len_without_is_empty`).
 #[allow(clippy::len_without_is_empty)]
 pub trait OutputHandle {
-    /// 今のファイル長。
+    /// The current file length.
     fn len(&self) -> io::Result<u64>;
-    /// ファイル長を切り詰める／伸ばす。
+    /// Truncates / extends the file length.
     fn set_len(&self, len: u64) -> io::Result<()>;
-    /// このハンドルが指すファイルの同一性。`Ok(None)` は「取れない FS」で照合しない。
+    /// The identity of the file this handle points at. `Ok(None)` means "a file system that
+    /// cannot provide it", and no check is done.
     fn identity(&self) -> io::Result<Option<SourceFileId>>;
 }
 
@@ -112,16 +123,17 @@ impl OutputHandle for File {
     }
 }
 
-/// 出力ハンドルを開く手段。本番は [`FileOutputOpener`]。テストはモック。
+/// The means of opening an output handle. In production it is [`FileOutputOpener`]; tests use a
+/// mock.
 pub trait OutputOpener {
     type Output: Write + Seek + OutputHandle;
-    /// 新規作成（既存があれば truncate）。
+    /// Creates anew (truncates if one already exists).
     fn create(&mut self) -> io::Result<Self::Output>;
-    /// 既存のファイルを開き直す（truncate しない・create しない）。
+    /// Reopens the existing file (no truncate, no create).
     fn reopen(&mut self) -> io::Result<Self::Output>;
 }
 
-/// `File` 用の [`OutputOpener`]。
+/// The [`OutputOpener`] for `File`.
 pub struct FileOutputOpener {
     path: PathBuf,
     mode: OutputMode,
@@ -139,8 +151,8 @@ impl FileOutputOpener {
             options.create(true).truncate(true);
         }
         if self.mode == OutputMode::Unbuffered {
-            // `.0` は `FILE_FLAGS_AND_ATTRIBUTES` の生値（u32）。`custom_flags` は生の
-            // フラグビットを取る（`std::os::windows::fs::OpenOptionsExt`）。
+            // `.0` is the raw value (u32) of `FILE_FLAGS_AND_ATTRIBUTES`. `custom_flags` takes raw
+            // flag bits (`std::os::windows::fs::OpenOptionsExt`).
             options.custom_flags(FILE_FLAG_NO_BUFFERING.0);
         }
         options.open(&self.path)
@@ -159,11 +171,11 @@ impl OutputOpener for FileOutputOpener {
     }
 }
 
-/// `create` / `set_len` / `create_dir_all` / 書きかけの削除に共通の再試行。
+/// The retry common to `create` / `set_len` / `create_dir_all` / deleting a half-written output.
 ///
-/// `op` が一過性のネットワークエラーで失敗したら、最大 [`MAX_RETRIES`] 回まで
-/// [`pause_unless_cancelled`] で待ってからやり直す。トークンが立っていれば待たず・やり直さず
-/// 最後の失敗をそのまま返す。一過性でない失敗は即座に返す。
+/// If `op` fails with a transient network error, it waits with [`pause_unless_cancelled`] and
+/// retries, up to [`MAX_RETRIES`] times. If the token is set, it neither waits nor retries and
+/// returns the last failure as it is. A failure that is not transient is returned immediately.
 pub fn retry_transient_io<T>(
     what: &str,
     pause: Duration,
@@ -185,7 +197,7 @@ pub fn retry_transient_io<T>(
         }
         retries += 1;
         log::warn!(
-            "{what} が一過性のネットワークエラーで失敗しました。やり直します ({retries}/{MAX_RETRIES}): {error}"
+            "{what} failed with a transient network error; retrying ({retries}/{MAX_RETRIES}): {error}"
         );
         if !pause_unless_cancelled(pause, token, std::thread::sleep) {
             return Err(error);
@@ -193,7 +205,7 @@ pub fn retry_transient_io<T>(
     }
 }
 
-/// 4096 バイト整列で確保した固定長バッファ（NO_BUFFERING の窓）。
+/// A fixed-length buffer allocated with 4096-byte alignment (the NO_BUFFERING window).
 struct AlignedBuffer {
     ptr: *mut u8,
     len: usize,
@@ -203,9 +215,9 @@ struct AlignedBuffer {
 impl AlignedBuffer {
     fn new(len: usize, align: usize) -> Self {
         let layout = std::alloc::Layout::from_size_align(len, align)
-            .expect("窓のサイズ・整列は固定値で常に有効");
-        // SAFETY: `layout` はサイズ非ゼロで有効なレイアウト。`alloc_zeroed` は失敗すると
-        // null を返すので、直後に確認する。
+            .expect("the window size and alignment are fixed values and always valid");
+        // SAFETY: `layout` is a valid layout with a non-zero size. `alloc_zeroed` returns null on
+        // failure, so it is checked right after.
         let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
         if ptr.is_null() {
             std::alloc::handle_alloc_error(layout);
@@ -217,45 +229,46 @@ impl AlignedBuffer {
 impl Deref for AlignedBuffer {
     type Target = [u8];
     fn deref(&self) -> &[u8] {
-        // SAFETY: `ptr` は `new` で `layout`（サイズ `len`）ぶん確保した領域を指し、
-        // `self` が生きている間は有効。
+        // SAFETY: `ptr` points at the region allocated in `new` for `layout` (size `len`), and is
+        // valid while `self` is alive.
         unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
     }
 }
 
 impl DerefMut for AlignedBuffer {
     fn deref_mut(&mut self) -> &mut [u8] {
-        // SAFETY: `deref` と同じ根拠。`&mut self` なので排他的にアクセスできる。
+        // SAFETY: Same grounds as `deref`. It is `&mut self`, so access is exclusive.
         unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
     }
 }
 
 impl Drop for AlignedBuffer {
     fn drop(&mut self) {
-        // SAFETY: `ptr` / `layout` は `new` で `alloc_zeroed` に渡したものと同一。
+        // SAFETY: `ptr` / `layout` are the same as what was passed to `alloc_zeroed` in `new`.
         unsafe { std::alloc::dealloc(self.ptr, self.layout) }
     }
 }
 
-/// 展開先の書き出し。`OutputMode::Unbuffered` のときだけ、一過性のネットワークエラーを
-/// reopen + seek で再開する。詳細はモジュール doc を参照。
+/// Writing to the extraction destination. Only for `OutputMode::Unbuffered` does it resume a
+/// transient network error with reopen + seek. For details, see the module doc.
 pub struct ExtractOutput<'a, O: OutputOpener = FileOutputOpener> {
     opener: O,
     inner: O::Output,
     mode: OutputMode,
-    /// 相手へ確実に届いた（`Unbuffered` の `write` が `Ok` を返した）位置。再開の起点。
+    /// The position that surely reached the other end (where the `write` of `Unbuffered` returned
+    /// `Ok`). The origin for resuming.
     acked: u64,
     window: AlignedBuffer,
     filled: usize,
     pause: Duration,
     cancellation_token: Option<&'a AtomicBool>,
-    /// 初回に作ったハンドルの同一性。開き直したハンドルをこれと照合する。
-    /// `None` は「この出力では同一性が取れない」で、照合しない。
+    /// The identity of the handle created the first time. A reopened handle is checked against it.
+    /// `None` means "identity cannot be obtained for this output", and no check is done.
     identity: Option<SourceFileId>,
 }
 
 impl<'a> ExtractOutput<'a, FileOutputOpener> {
-    /// 本番用。`path` に新規作成し、`pause` は 1 秒。
+    /// For production. Creates anew at `path`, and `pause` is 1 second.
     pub fn create(
         path: &Path,
         mode: OutputMode,
@@ -277,23 +290,25 @@ impl<'a, O: OutputOpener> ExtractOutput<'a, O> {
         pause: Duration,
         cancellation_token: Option<&'a AtomicBool>,
     ) -> io::Result<Self> {
-        // `create` の再試行は `Unbuffered` のときだけ——`Cached` はそもそも `write` の `Ok` を
-        // 再開の根拠にできないので、`create` 自体も再試行せず失敗をそのまま返す。
+        // `create` is retried only for `Unbuffered` — `Cached` cannot use the `Ok` of `write` as a
+        // basis for resuming in the first place, so `create` itself is not retried either and the
+        // failure is returned as it is.
         let inner = match mode {
             OutputMode::Unbuffered => {
-                retry_transient_io("展開先の作成", pause, cancellation_token, || {
+                retry_transient_io("destination creation", pause, cancellation_token, || {
                     opener.create()
                 })?
             }
             OutputMode::Cached => opener.create()?,
         };
-        // 同一性が取れないのは作れないのとは別で、書き口としては使える。照合を諦めるだけ
-        // にして、その事実は残す（`ArchiveSource::with_opener` と同じ扱い）。
+        // Failing to obtain the identity is separate from failing to create, and the output is
+        // still usable as a writer. Only give up the check, and leave a record of the fact (the
+        // same handling as `ArchiveSource::with_opener`).
         let identity = match inner.identity() {
             Ok(identity) => identity,
             Err(e) => {
                 log::warn!(
-                    "展開先の出力の同一性が取れませんでした。開き直し先の照合は行いません: {e}"
+                    "could not obtain the identity of the extraction output; the reopened target will not be checked: {e}"
                 );
                 None
             }
@@ -311,7 +326,7 @@ impl<'a, O: OutputOpener> ExtractOutput<'a, O> {
         })
     }
 
-    /// 窓へ溜め、満杯になった窓を書く。
+    /// Accumulates into the window and writes the window when it fills.
     pub fn write(&mut self, data: &[u8]) -> io::Result<()> {
         let mut data = data;
         while !data.is_empty() {
@@ -328,8 +343,8 @@ impl<'a, O: OutputOpener> ExtractOutput<'a, O> {
         Ok(())
     }
 
-    /// 残りを書き切る。`Unbuffered` で端数があれば 4096 境界までゼロ詰めで書いてから、
-    /// `set_len` で論理長に切り詰める。
+    /// Writes out the rest. For `Unbuffered`, if there is a remainder, it is zero-padded to a 4096
+    /// boundary and written, and then truncated to the logical length with `set_len`.
     pub fn finish(&mut self) -> io::Result<()> {
         if self.filled == 0 {
             return Ok(());
@@ -352,7 +367,8 @@ impl<'a, O: OutputOpener> ExtractOutput<'a, O> {
         Ok(())
     }
 
-    /// `window[..len]` を書く。`Cached` はそのまま `write_all`、`Unbuffered` は再開規則を掛ける。
+    /// Writes `window[..len]`. `Cached` does a plain `write_all`; `Unbuffered` applies the resume
+    /// rule.
     fn write_window(&mut self, len: usize) -> io::Result<()> {
         match self.mode {
             OutputMode::Cached => {
@@ -364,8 +380,8 @@ impl<'a, O: OutputOpener> ExtractOutput<'a, O> {
         }
     }
 
-    /// `Unbuffered` での窓書き。`write` は部分書きもありうるので、返った長さぶんだけ `acked`
-    /// を進めて自分でループする（`write_all` には頼らない）。
+    /// Window writing under `Unbuffered`. `write` can also be a partial write, so it advances
+    /// `acked` only by the returned length and loops by itself (it does not rely on `write_all`).
     fn write_window_unbuffered(&mut self, len: usize) -> io::Result<()> {
         let mut offset = 0usize;
         let mut retries = 0u32;
@@ -383,7 +399,8 @@ impl<'a, O: OutputOpener> ExtractOutput<'a, O> {
                     if offset == len {
                         return Ok(());
                     }
-                    // 部分書きが成功した。回数は数え直す（成功したら数え直す規則）。
+                    // A partial write succeeded. The count starts over (the rule is to start
+                    // over on success).
                     retries = 0;
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -392,11 +409,11 @@ impl<'a, O: OutputOpener> ExtractOutput<'a, O> {
         }
     }
 
-    /// 一過性のネットワークエラー `error` から、`acked` の位置まで戻す。
+    /// Goes back to the position `acked` from a transient network error `error`.
     ///
-    /// 戻れないとき（一過性でない・回数超過・キャンセル済み）は最後の失敗を返す。
-    /// `Ok(())` で返ったときは `inner` が `acked` を指しており、`write` をやり直してよい
-    /// （`ArchiveSource::recover` と同じ形）。
+    /// When it cannot go back (not transient, over the retry count, already canceled), it returns
+    /// the last failure. When it returns `Ok(())`, `inner` points at `acked` and `write` may be
+    /// redone (the same shape as `ArchiveSource::recover`).
     fn recover(&mut self, retries: &mut u32, mut error: io::Error) -> io::Result<()> {
         loop {
             if !is_transient_network_error(&error) || *retries >= MAX_RETRIES {
@@ -410,26 +427,27 @@ impl<'a, O: OutputOpener> ExtractOutput<'a, O> {
             }
             *retries += 1;
             log::warn!(
-                "展開先への書き出しが一過性のネットワークエラーで失敗しました。開き直して再開します ({retries}/{MAX_RETRIES}): {error}"
+                "writing to the extraction destination failed with a transient network error; reopening and resuming ({retries}/{MAX_RETRIES}): {error}"
             );
             if !pause_unless_cancelled(self.pause, self.cancellation_token, std::thread::sleep) {
                 return Err(error);
             }
             match self.reopen_and_seek() {
                 Ok(()) => return Ok(()),
-                // 開き直し自体の失敗（reopen・len・seek）も同じ規則で回数を消費してやり直す
-                // （`write` には戻らない）。
+                // A failure of the reopen itself (reopen, len, seek) also consumes a retry by the
+                // same rule and is redone (it does not return to `write`).
                 Err(reopen_err) => error = reopen_err,
             }
         }
     }
 
-    /// 開き直して**同一性を照合し**、`acked` へ seek する。
+    /// Reopens, **checks the identity**, and seeks to `acked`.
     ///
-    /// 開き直した先が初回と別のファイルなら（[`verify_reopened_identity`]）、あるいは
-    /// `acked` より短ければ（相手が既に ack したバイトを失っている）、再開せず中断する。
-    /// どちらも `raw_os_error` を持たない失敗で返す——[`recover`](Self::recover) はそれを
-    /// 「一過性でない」と読んで再試行しない。
+    /// If the reopened target is a different file from the first time
+    /// ([`verify_reopened_identity`]), or shorter than `acked` (the other end has lost bytes it
+    /// already acked), it aborts without resuming. Both are returned as failures without a
+    /// `raw_os_error` — [`recover`](Self::recover) reads that as "not transient" and does not
+    /// retry.
     fn reopen_and_seek(&mut self) -> io::Result<()> {
         let reopened = self.reopen_same_file()?;
         let len = reopened.len()?;
@@ -444,28 +462,29 @@ impl<'a, O: OutputOpener> ExtractOutput<'a, O> {
         Ok(())
     }
 
-    /// 開き直して初回と同じファイルであることを確かめる。再開（[`reopen_and_seek`]）と
-    /// `set_len` のやり直し（[`set_len_with_retry`]）の両方がここを通る——切り詰めも別ファイルに
-    /// 掛けてはいけない。
+    /// Reopens and confirms that it is the same file as the first time. Both the resume
+    /// ([`reopen_and_seek`]) and the redo of `set_len` ([`set_len_with_retry`]) pass through here —
+    /// the truncation must not be applied to a different file either.
     ///
     /// [`reopen_and_seek`]: Self::reopen_and_seek
     /// [`set_len_with_retry`]: Self::set_len_with_retry
     fn reopen_same_file(&mut self) -> io::Result<O::Output> {
         let reopened = self.opener.reopen()?;
         if let Some(expected) = self.identity {
-            // 取れなかった（`Err`）のは開き直しの失敗と同じ扱い——一過性ならもう一度開き直す。
-            verify_reopened_identity("展開先の出力", expected, reopened.identity()?)?;
+            // Failing to obtain it (`Err`) is handled the same as a reopen failure — if it is
+            // transient, reopen once more.
+            verify_reopened_identity("extraction output", expected, reopened.identity()?)?;
         }
         Ok(reopened)
     }
 
-    /// `finish` の末尾切り詰め。一過性のネットワークエラーで失敗したら、reopen して
-    /// **同じ新しいハンドル**で `set_len` をやり直す。
+    /// The tail truncation of `finish`. If it fails with a transient network error, it reopens and
+    /// redoes `set_len` on **the same new handle**.
     fn set_len_with_retry(&mut self, logical_len: u64) -> io::Result<()> {
         let pause = self.pause;
         let token = self.cancellation_token;
         let mut first = true;
-        retry_transient_io("展開先の切り詰め", pause, token, || {
+        retry_transient_io("destination truncation", pause, token, || {
             if !first {
                 self.inner = self.reopen_same_file()?;
             }
@@ -483,7 +502,8 @@ mod tests {
     use std::rc::Rc;
     use windows::Win32::Foundation::ERROR_UNEXP_NET_ERR;
 
-    /// 決定的な擬似乱数列（LCG）。`archive_source::tests` と同じ生成規則。
+    /// A deterministic pseudo-random sequence (LCG). The same generation rule as
+    /// `archive_source::tests`.
     fn pseudo_random_bytes(len: usize) -> Vec<u8> {
         let mut state: u64 = 0x1234_5678_9abc_def0;
         (0..len)
@@ -500,17 +520,19 @@ mod tests {
         data: Vec<u8>,
         writes: Vec<(u64, usize)>,
         opens: usize,
-        /// この offset 以上の write を（残り回数ぶん）失敗させる。
+        /// Fails writes at or after this offset (for the remaining count).
         fail_write_at_or_after: Option<(u64, i32, u32)>,
         fail_set_len: Option<(i32, u32)>,
         fail_create: Option<(i32, u32)>,
-        /// 次の reopen でこの長さぶん末尾を削る（一度きり）。
+        /// On the next reopen, cuts this many bytes off the tail (only once).
         lose_tail_on_reopen: usize,
         mode: OutputMode,
-        /// 「パスの今のファイル」の同一性。`replace_on_reopen` で進む（別ファイルに置き換わった形）。
-        /// `None` は「同一性が取れない FS」。
+        /// The identity of "the file the path points at now". It advances with
+        /// `replace_on_reopen` (the form of being replaced by a different file). `None` means "a
+        /// file system that cannot provide identity".
         identity: Option<u64>,
-        /// 次の reopen の前にパスの先を別ファイルへ置き換える（一度きり）。
+        /// Before the next reopen, replaces what the path points at with a different file (only
+        /// once).
         replace_on_reopen: bool,
     }
 
@@ -545,7 +567,8 @@ mod tests {
     struct MockOutput {
         store: Rc<RefCell<MockStore>>,
         pos: u64,
-        /// 開いた時点の同一性（開いたハンドルは置き換えの影響を受けない）。
+        /// The identity at the time of opening (an opened handle is not affected by a
+        /// replacement).
         identity: Option<u64>,
     }
 
@@ -653,7 +676,7 @@ mod tests {
                 store.lose_tail_on_reopen = 0;
             }
             if store.replace_on_reopen {
-                // 同名の別ファイル（長さは十分にある＝長さの関門は通る）。
+                // A different file of the same name (long enough = it passes the length gate).
                 store.identity = store.identity.map(|i| i + 1);
                 store.replace_on_reopen = false;
             }
@@ -677,31 +700,35 @@ mod tests {
 
         let mut output =
             ExtractOutput::with_opener(opener, OutputMode::Unbuffered, Duration::ZERO, None)
-                .expect("create は成功する");
+                .expect("create succeeds");
 
         for chunk in data.chunks(64 * 1024) {
-            output.write(chunk).expect("再開して書き切れる");
+            output.write(chunk).expect("resumes and writes to the end");
         }
-        output.finish().expect("finish は成功する");
+        output.finish().expect("finish succeeds");
 
         let store = store.borrow();
-        assert_eq!(store.data, data, "出力がバイト一致していない");
-        assert_eq!(store.opens, 2, "reopen の回数が想定と違う");
-        // 4 つの窓（0 / 256K / 512K / 768K）＋ finish の端数窓（1024K）が、重複や欠落なく
-        // ちょうど 1 回ずつ書かれている。先頭からの書き直しになっていれば 0 の記録が 2 回に
-        // なり、途中から再開できていなければ 256K の記録が欠けるか別の offset になる。
+        assert_eq!(store.data, data, "the output is not byte-identical");
+        assert_eq!(
+            store.opens, 2,
+            "the number of reopens differs from expected"
+        );
+        // The 4 windows (0 / 256K / 512K / 768K) plus the remainder window of finish (1024K) are
+        // each written exactly once, with no duplicates or gaps. If it had rewritten from the
+        // start, the record for 0 would appear twice, and if it had not resumed from the middle,
+        // the record for 256K would be missing or at a different offset.
         let offsets: Vec<u64> = store.writes.iter().map(|&(offset, _)| offset).collect();
         assert_eq!(
             offsets,
             vec![0, 256 * 1024, 512 * 1024, 768 * 1024, 1024 * 1024],
-            "失敗時点の acked から書き直していない（先頭からの書き直しか、窓の欠落がある）"
+            "it did not rewrite from the acked position at the time of failure (it rewrote from the start, or a window is missing)"
         );
     }
 
     #[test]
     fn write_refuses_to_resume_when_the_reopened_file_is_shorter_than_acked() {
-        // 2 つの窓（0 / 256K）を跨ぐ大きさ。2 つ目の窓の書き出し開始時点で
-        // `self.inner` の位置が 256K（= 失敗の閾値）に達している。
+        // A size that spans 2 windows (0 / 256K). By the time the writing of the second window
+        // starts, the position of `self.inner` has reached 256K (= the failure threshold).
         let data = pseudo_random_bytes(600 * 1024);
         let store = Rc::new(RefCell::new(MockStore::new(OutputMode::Unbuffered)));
         {
@@ -713,7 +740,7 @@ mod tests {
 
         let mut output =
             ExtractOutput::with_opener(opener, OutputMode::Unbuffered, Duration::ZERO, None)
-                .expect("create は成功する");
+                .expect("create succeeds");
 
         let mut result = Ok(());
         for chunk in data.chunks(64 * 1024) {
@@ -722,17 +749,19 @@ mod tests {
                 break;
             }
         }
-        let err = result.expect_err("ack 済みバイトを失った再開は拒否される");
+        let err = result.expect_err("a resume that lost acked bytes is refused");
         assert!(
             err.raw_os_error().is_none(),
-            "同一性の欠落は OS エラーではない（再試行の対象に見えてはいけない）: {err}"
+            "a loss of acked bytes is not an OS error (it must not look retryable): {err}"
         );
-        assert_eq!(store.borrow().opens, 2, "それ以上再試行していない");
+        assert_eq!(store.borrow().opens, 2, "it did not retry any further");
     }
 
-    /// **開き直した先が別のファイルなら再開しない**（PR#2123 レビュー P2・#2102 と同じ規則）。
-    /// 瞬断待ちの間に出力が rename で同名の別ファイルに置き換わると、長さの関門だけでは
-    /// そこへ残りを書いてしまう。同一性の不一致は OS エラーでない失敗で返り、再試行されない。
+    /// **It does not resume if the reopened target is a different file** (review P2 of PR#2123;
+    /// the same rule as #2102). If the output is replaced by a different file of the same name by
+    /// a rename while waiting out a momentary drop, the length gate alone would write the rest
+    /// there. A mismatch of identity is returned as a failure that is not an OS error, and is not
+    /// retried.
     #[test]
     fn write_refuses_to_resume_when_the_reopened_file_is_a_different_file() {
         let data = pseudo_random_bytes(600 * 1024);
@@ -746,7 +775,7 @@ mod tests {
 
         let mut output =
             ExtractOutput::with_opener(opener, OutputMode::Unbuffered, Duration::ZERO, None)
-                .expect("create は成功する");
+                .expect("create succeeds");
 
         let mut result = Ok(());
         for chunk in data.chunks(64 * 1024) {
@@ -755,26 +784,28 @@ mod tests {
                 break;
             }
         }
-        let err = result.expect_err("別ファイルへの再開は拒否される");
+        let err = result.expect_err("a resume into a different file is refused");
         assert!(
             err.raw_os_error().is_none(),
-            "再試行の対象に見えてはいけない: {err}"
+            "it must not look retryable: {err}"
         );
         assert!(
             err.to_string().contains("file replaced during retry"),
-            "同一性の不一致として返っていない: {err}"
+            "it was not returned as an identity mismatch: {err}"
         );
         let store = store.borrow();
-        assert_eq!(store.opens, 2, "それ以上再試行していない");
-        // 置き換わった先へは 1 バイトも書いていない（write の記録は最初の窓だけ）。
+        assert_eq!(store.opens, 2, "it did not retry any further");
+        // Not a single byte was written to the replacement (the write record is only the first
+        // window).
         assert_eq!(
             store.writes,
             vec![(0, 256 * 1024)],
-            "別ファイルへ書き込んでいる"
+            "it wrote into a different file"
         );
     }
 
-    /// 同一性が取れない FS（`None`）では照合せずに再開する（現状維持）。
+    /// On a file system that cannot provide identity (`None`), it resumes without checking (the
+    /// status quo is kept).
     #[test]
     fn write_resumes_without_identity_when_the_filesystem_does_not_provide_one() {
         let data = pseudo_random_bytes(600 * 1024);
@@ -788,16 +819,18 @@ mod tests {
 
         let mut output =
             ExtractOutput::with_opener(opener, OutputMode::Unbuffered, Duration::ZERO, None)
-                .expect("create は成功する");
+                .expect("create succeeds");
         for chunk in data.chunks(64 * 1024) {
-            output.write(chunk).expect("同一性が無くても再開できる");
+            output
+                .write(chunk)
+                .expect("it can resume even without identity");
         }
-        output.finish().expect("finish は成功する");
+        output.finish().expect("finish succeeds");
         assert_eq!(store.borrow().data, data);
     }
 
-    /// `set_len` のやり直しでも開き直した先の同一性を照合する——切り詰めを別ファイルに
-    /// 掛けてはいけない。
+    /// The redo of `set_len` also checks the identity of the reopened target — the truncation must
+    /// not be applied to a different file.
     #[test]
     fn set_len_retry_refuses_a_different_file() {
         let data = pseudo_random_bytes(1234);
@@ -811,23 +844,24 @@ mod tests {
 
         let mut output =
             ExtractOutput::with_opener(opener, OutputMode::Unbuffered, Duration::ZERO, None)
-                .expect("create は成功する");
-        output.write(&data).expect("write は成功する");
+                .expect("create succeeds");
+        output.write(&data).expect("write succeeds");
         let err = output
             .finish()
-            .expect_err("別ファイルへの切り詰めは拒否される");
+            .expect_err("a truncation of a different file is refused");
         assert!(
             err.to_string().contains("file replaced during retry"),
             "{err}"
         );
-        // 別ファイルは切り詰められていない（ゼロ詰めの 4096 バイトのまま）。
+        // The different file was not truncated (it stays at the zero-padded 4096 bytes).
         assert_eq!(store.borrow().data.len(), 4096);
     }
 
     #[test]
     fn write_does_not_resume_in_cached_mode() {
-        // ちょうど 1 窓ぶん書いて、`write` の中で実際に flush が起きるようにする
-        // （窓に満たない量は `finish` まで `inner` に触れないので失敗を再現できない）。
+        // Write exactly one window so that a flush actually happens inside `write` (an amount
+        // smaller than a window does not touch `inner` until `finish`, so the failure cannot be
+        // reproduced).
         let data = pseudo_random_bytes(WINDOW_SIZE);
         let store = Rc::new(RefCell::new(MockStore::new(OutputMode::Cached)));
         store.borrow_mut().fail_write_at_or_after = Some((0, ERROR_UNEXP_NET_ERR.0 as i32, 1));
@@ -835,13 +869,13 @@ mod tests {
 
         let mut output =
             ExtractOutput::with_opener(opener, OutputMode::Cached, Duration::ZERO, None)
-                .expect("create は成功する");
+                .expect("create succeeds");
 
         let err = output
             .write(&data)
-            .expect_err("Cached は一過性エラーでも再開しない");
+            .expect_err("Cached does not resume even on a transient error");
         assert_eq!(err.raw_os_error(), Some(ERROR_UNEXP_NET_ERR.0 as i32));
-        assert_eq!(store.borrow().opens, 1, "reopen していない");
+        assert_eq!(store.borrow().opens, 1, "it did not reopen");
     }
 
     #[test]
@@ -853,9 +887,11 @@ mod tests {
 
         let mut output =
             ExtractOutput::with_opener(opener, OutputMode::Unbuffered, Duration::ZERO, None)
-                .expect("create は成功する");
+                .expect("create succeeds");
 
-        let err = output.write(&data).expect_err("再開し切れず諦める");
+        let err = output
+            .write(&data)
+            .expect_err("cannot resume fully and gives up");
         assert_eq!(err.raw_os_error(), Some(ERROR_UNEXP_NET_ERR.0 as i32));
         assert_eq!(store.borrow().opens, 1 + MAX_RETRIES as usize);
     }
@@ -874,13 +910,13 @@ mod tests {
             Duration::ZERO,
             Some(&token),
         )
-        .expect("create は成功する");
+        .expect("create succeeds");
 
         let err = output
             .write(&data)
-            .expect_err("キャンセル済みなら待たずに失敗する");
+            .expect_err("if already canceled, it fails without waiting");
         assert_eq!(err.raw_os_error(), Some(ERROR_UNEXP_NET_ERR.0 as i32));
-        assert_eq!(store.borrow().opens, 1, "止められた後に開き直している");
+        assert_eq!(store.borrow().opens, 1, "it reopened after being stopped");
     }
 
     #[test]
@@ -891,16 +927,16 @@ mod tests {
 
         let mut output =
             ExtractOutput::with_opener(opener, OutputMode::Unbuffered, Duration::ZERO, None)
-                .expect("create は成功する");
-        output.write(&data).expect("write は成功する");
-        output.finish().expect("finish は成功する");
+                .expect("create succeeds");
+        output.write(&data).expect("write succeeds");
+        output.finish().expect("finish succeeds");
 
         let store = store.borrow();
-        let last_write = store.writes.last().expect("write が記録されている");
-        assert_eq!(last_write.1 % 4096, 0, "最後の write が整列されていない");
+        let last_write = store.writes.last().expect("a write is recorded");
+        assert_eq!(last_write.1 % 4096, 0, "the last write is not aligned");
         assert_eq!(
             store.data, data,
-            "端数を切り詰めた後の内容が入力と一致しない"
+            "the content after trimming the remainder does not match the input"
         );
     }
 
@@ -913,15 +949,15 @@ mod tests {
 
         let mut output =
             ExtractOutput::with_opener(opener, OutputMode::Unbuffered, Duration::ZERO, None)
-                .expect("create は成功する");
-        output.write(&data).expect("write は成功する");
+                .expect("create succeeds");
+        output.write(&data).expect("write succeeds");
         output
             .finish()
-            .expect("set_len を再試行して finish が成功する");
+            .expect("finish succeeds by retrying set_len");
 
         let store = store.borrow();
         assert_eq!(store.data, data);
-        assert_eq!(store.opens, 2, "set_len の再試行で reopen していない");
+        assert_eq!(store.opens, 2, "it did not reopen when retrying set_len");
     }
 
     #[test]
@@ -930,7 +966,7 @@ mod tests {
         store.borrow_mut().fail_create = Some((ERROR_UNEXP_NET_ERR.0 as i32, 1));
         let opener = MockOpener::new(store.clone());
         ExtractOutput::with_opener(opener, OutputMode::Unbuffered, Duration::ZERO, None)
-            .expect("Unbuffered は create の一過性失敗を再試行する");
+            .expect("Unbuffered retries a transient failure of create");
         assert_eq!(store.borrow().opens, 2);
 
         let store = Rc::new(RefCell::new(MockStore::new(OutputMode::Cached)));
@@ -938,19 +974,23 @@ mod tests {
         let opener = MockOpener::new(store.clone());
         let err = ExtractOutput::with_opener(opener, OutputMode::Cached, Duration::ZERO, None)
             .map(|_| ())
-            .expect_err("Cached は create を再試行しない");
+            .expect_err("Cached does not retry create");
         assert_eq!(err.raw_os_error(), Some(ERROR_UNEXP_NET_ERR.0 as i32));
-        assert_eq!(store.borrow().opens, 1, "1 回試しただけで諦めていない");
+        assert_eq!(
+            store.borrow().opens,
+            1,
+            "it did not give up after trying once"
+        );
     }
 
     #[test]
     fn retry_transient_io_gives_up_on_a_non_network_error() {
         let mut calls = 0u32;
-        let err = retry_transient_io("テスト操作", Duration::ZERO, None, || {
+        let err = retry_transient_io("test operation", Duration::ZERO, None, || {
             calls += 1;
             Err::<(), _>(io::Error::from(io::ErrorKind::NotFound))
         })
-        .expect_err("非ネットワークエラーは 1 回で返る");
+        .expect_err("a non-network error is returned after one call");
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
         assert_eq!(calls, 1);
     }
@@ -958,16 +998,16 @@ mod tests {
     #[test]
     fn retry_transient_io_gives_up_after_max_retries() {
         let mut calls = 0u32;
-        let err = retry_transient_io("テスト操作", Duration::ZERO, None, || {
+        let err = retry_transient_io("test operation", Duration::ZERO, None, || {
             calls += 1;
             Err::<(), _>(io::Error::from_raw_os_error(ERROR_UNEXP_NET_ERR.0 as i32))
         })
-        .expect_err("最大再試行回数を超えたら失敗を返す");
+        .expect_err("it returns the failure once the maximum retries are exceeded");
         assert_eq!(err.raw_os_error(), Some(ERROR_UNEXP_NET_ERR.0 as i32));
         assert_eq!(
             calls,
             1 + MAX_RETRIES,
-            "初回 + MAX_RETRIES 回のやり直しで諦めていない（無限に再試行している可能性がある）"
+            "it did not give up after the first try + MAX_RETRIES retries (it may be retrying forever)"
         );
     }
 
@@ -975,69 +1015,73 @@ mod tests {
     fn retry_transient_io_stops_when_cancelled() {
         let mut calls = 0u32;
         let token = AtomicBool::new(true);
-        let err = retry_transient_io("テスト操作", Duration::ZERO, Some(&token), || {
+        let err = retry_transient_io("test operation", Duration::ZERO, Some(&token), || {
             calls += 1;
             Err::<(), _>(io::Error::from_raw_os_error(ERROR_UNEXP_NET_ERR.0 as i32))
         })
-        .expect_err("キャンセル済みなら失敗を返す");
+        .expect_err("if already canceled, it returns the failure");
         assert_eq!(err.raw_os_error(), Some(ERROR_UNEXP_NET_ERR.0 as i32));
-        assert_eq!(calls, 1, "キャンセル済みなら待たずに 1 回で諦める");
+        assert_eq!(
+            calls, 1,
+            "if already canceled, it gives up after one call without waiting"
+        );
     }
 
     #[test]
     fn reopen_keeps_the_existing_content_on_the_real_filesystem() {
-        let dir = tempfile::tempdir().expect("tempdir を作れる");
+        let dir = tempfile::tempdir().expect("tempdir can be created");
         let path = dir.path().join("reopen.bin");
         let mut opener = FileOutputOpener::new(path.clone(), OutputMode::Unbuffered);
 
         let original = pseudo_random_bytes(4096 * 3);
         {
-            let mut handle = opener.create().expect("create は成功する");
-            handle.write_all(&original).expect("write_all は成功する");
+            let mut handle = opener.create().expect("create succeeds");
+            handle.write_all(&original).expect("write_all succeeds");
         }
 
-        // trait 経由で開き直す（`reopen` が truncate 側へ倒れる変異をここで捕まえる）。
-        let mut handle = opener.reopen().expect("reopen は成功する");
+        // Reopen through the trait (this catches here the mutation where `reopen` falls to the
+        // truncate side).
+        let mut handle = opener.reopen().expect("reopen succeeds");
         assert_eq!(
-            OutputHandle::len(&handle).expect("len は取れる"),
+            OutputHandle::len(&handle).expect("len can be obtained"),
             original.len() as u64,
-            "reopen で truncate されている（既存の内容を失っている）"
+            "reopen truncated it (the existing content was lost)"
         );
 
         let overwrite = vec![0xEEu8; 4096];
-        handle.seek(SeekFrom::Start(8192)).expect("seek は成功する");
-        handle.write_all(&overwrite).expect("write_all は成功する");
+        handle.seek(SeekFrom::Start(8192)).expect("seek succeeds");
+        handle.write_all(&overwrite).expect("write_all succeeds");
         drop(handle);
 
-        let actual = std::fs::read(&path).expect("read は成功する");
+        let actual = std::fs::read(&path).expect("read succeeds");
         let mut expected = original.clone();
         expected[8192..12288].copy_from_slice(&overwrite);
         assert_eq!(
             actual, expected,
-            "先頭 8192 バイトは元のまま、末尾 4096 バイトは書き足した内容と一致するはず"
+            "the first 8192 bytes should stay as the original, and the last 4096 bytes should match the added content"
         );
     }
 
     #[test]
     fn unbuffered_output_writes_a_byte_exact_file_on_the_real_filesystem() {
-        let dir = tempfile::tempdir().expect("tempdir を作れる");
+        let dir = tempfile::tempdir().expect("tempdir can be created");
         for len in [0usize, 1, 4096, 256 * 1024 + 1, 1024 * 1024 + 1234] {
             let data = pseudo_random_bytes(len);
             let path = dir.path().join(format!("out_{len}.bin"));
             let mut output =
                 ExtractOutput::<FileOutputOpener>::create(&path, OutputMode::Unbuffered, None)
-                    .unwrap_or_else(|e| panic!("create({len}) に失敗: {e}"));
+                    .unwrap_or_else(|e| panic!("create({len}) failed: {e}"));
             for chunk in data.chunks(37 * 1024) {
                 output
                     .write(chunk)
-                    .unwrap_or_else(|e| panic!("write({len}) に失敗: {e}"));
+                    .unwrap_or_else(|e| panic!("write({len}) failed: {e}"));
             }
             output
                 .finish()
-                .unwrap_or_else(|e| panic!("finish({len}) に失敗: {e}"));
+                .unwrap_or_else(|e| panic!("finish({len}) failed: {e}"));
 
-            let actual = std::fs::read(&path).unwrap_or_else(|e| panic!("read({len}) に失敗: {e}"));
-            assert_eq!(actual, data, "len={len} で内容が一致しない");
+            let actual = std::fs::read(&path).unwrap_or_else(|e| panic!("read({len}) failed: {e}"));
+            assert_eq!(actual, data, "the content does not match at len={len}");
         }
     }
 }

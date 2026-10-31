@@ -21,21 +21,23 @@ use std::time::SystemTime;
 const EXT_HEADER_FILENAME: u8 = 0x01;
 const EXT_HEADER_PATH: u8 = 0x02;
 
-/// 上書きが無いときに LZH のエントリ名を読むコードページ（#1633）。
+/// The code page used to read LZH entry names when there is no override (#1633).
 ///
-/// **設定 `zip_filename_encoding`（＝閲覧者の ACP）へ落とさない。** LZH ヘッダーは ZIP の
-/// UTF-8 フラグに相当するものを持たず、実在する書庫はほぼ日本語圏の道具で作られた CP932。
-/// 閲覧者の環境が 1252 でも既定は CP932 が正しい（[`ArchiveProvider::filename_code_page_default`]
-/// の doc を参照）。ほかの文字コードで作られた書庫は書庫ごとの指定（#1502）で読み替える。
+/// **Do not fall back to the setting `zip_filename_encoding` (= the viewer's ACP).** An LZH
+/// header has nothing equivalent to ZIP's UTF-8 flag, and the archives that exist in the wild are
+/// almost all CP932, made by tools from Japan. Even if the viewer's environment is 1252, the
+/// default is correctly CP932 (see the doc of [`ArchiveProvider::filename_code_page_default`]).
+/// An archive made with another character encoding is reread with a per-archive setting (#1502).
 pub const LZH_DEFAULT_CODE_PAGE: u32 = 932;
 
 pub struct LzhArchiveProvider {
-    /// エントリ名の復号に使うコードページの決定点（#1502 / #1633）。
+    /// The decision point of the code page used to decode entry names (#1502 / #1633).
     ///
-    /// **1 つの値ではなく解決器を持つ**。書庫ごとの上書きがあるため、コードページは
-    /// 「どの書庫を開いているか」で決まる。アプリで唯一の [`ArchiveEncoding`] を受け取る。
+    /// **It holds a resolver, not a single value.** Because of the per-archive override, the code
+    /// page is decided by "which archive is being opened". It receives the app's single
+    /// [`ArchiveEncoding`].
     encoding: Arc<ArchiveEncoding>,
-    /// 上書きが無いときの値。本番は [`LZH_DEFAULT_CODE_PAGE`]。
+    /// The value when there is no override. In production it is [`LZH_DEFAULT_CODE_PAGE`].
     default_code_page: u32,
 }
 
@@ -47,10 +49,11 @@ impl LzhArchiveProvider {
         }
     }
 
-    /// 上書きの無い書庫を固定のコードページで読む provider（テスト用の近道）。
+    /// A provider that reads archives with no override using a fixed code page (a shortcut for
+    /// tests).
     ///
-    /// 申告（[`ArchiveProvider::filename_code_page_default`]）も同じ値を返すので、復号と
-    /// 「既定」の表示は本番と同じく一致する。
+    /// The declaration ([`ArchiveProvider::filename_code_page_default`]) returns the same value,
+    /// so the decoding and the "default" display match, as in production.
     pub fn with_code_page(code_page: u32) -> Self {
         Self {
             encoding: Arc::new(ArchiveEncoding::default()),
@@ -58,15 +61,16 @@ impl LzhArchiveProvider {
         }
     }
 
-    /// `archive_path` のエントリ名を復号する復号器。
+    /// The decoder that decodes the entry names of `archive_path`.
     ///
-    /// **呼び出しごとに 1 度だけ作る**（エントリごとではない）。先行バイト範囲の取得も
-    /// 上書き表の引き当ても、1 回の列挙で 1 度で足りる。
+    /// **Build it only once per call** (not per entry). Fetching the lead-byte range and looking
+    /// up the override table are each needed only once per listing.
     ///
-    /// 形式の既定は**申告と同じ式**（[`ArchiveProvider::filename_code_page_default`]）から取る。
-    /// フィールドを直に読むと、申告だけ書き換えたときに**「既定 (1252)」と表示しながら CP932 で
-    /// 読む**状態が作れてしまう（実機の対照ビルドで実際に再現した）。ここを通しておけば、
-    /// 表示と復号は構造として割れない。
+    /// The format's default is taken from **the same expression as the declaration**
+    /// ([`ArchiveProvider::filename_code_page_default`]). If the field were read directly,
+    /// rewriting only the declaration could produce a state that **reads with CP932 while
+    /// displaying "Default (1252)"** (actually reproduced with a control build on a real
+    /// machine). By going through here, the display and the decoding cannot structurally diverge.
     fn decoder_for(&self, archive_path: &Path) -> CodePageDecoder {
         CodePageDecoder::new(
             self.encoding
@@ -76,19 +80,22 @@ impl LzhArchiveProvider {
 }
 
 impl Default for LzhArchiveProvider {
-    /// 設定なしで構築されるテスト・後方互換用フォールバック。既定は [`LZH_DEFAULT_CODE_PAGE`]。
+    /// A fallback for tests and backward compatibility, built without settings. The default is
+    /// [`LZH_DEFAULT_CODE_PAGE`].
     fn default() -> Self {
         Self::new(Arc::new(ArchiveEncoding::default()))
     }
 }
 
-/// コードページを考慮してパス区切りで各コンポーネントに分割し、デコードして `/` 結合する。
+/// Splits into components at path separators with the code page taken into account, decodes
+/// them, and joins them with `/`.
 ///
-/// 区切り文字: `\` (0x5C)、`/` (0x2F)、`\xFF`。
-/// **先行バイトの直後の 1 バイトは区切り文字と見なさない**（CP932 の「表」= `0x95 0x5C`)。
-/// どのバイトが先行バイトかは `decoder` が持つ——コードページを差し替えたら分割規則も一緒に
-/// 動かないと、2 バイト目が `0x5C` / `0x2F` の文字を含む名前でパスが誤分割される（#1633）。
-/// `.` / `..` コンポーネントはパストラバーサル防止のため除外する。
+/// Separators: `\` (0x5C), `/` (0x2F), `\xFF`.
+/// **The one byte right after a lead byte is not treated as a separator** (CP932's `表` =
+/// `0x95 0x5C`). Which bytes are lead bytes is held by `decoder` — unless the splitting rule
+/// moves together when the code page is swapped, a name containing a character whose 2nd byte is
+/// `0x5C` / `0x2F` has its path split wrongly (#1633).
+/// `.` / `..` components are excluded to prevent path traversal.
 fn decode_path_bytes(data: &[u8], decoder: &CodePageDecoder) -> String {
     let mut parts: Vec<String> = Vec::new();
     let mut current: Vec<u8> = Vec::new();
@@ -97,7 +104,8 @@ fn decode_path_bytes(data: &[u8], decoder: &CodePageDecoder) -> String {
     while i < data.len() {
         let b = data[i];
         if decoder.is_lead_byte(b) {
-            // 先行バイト: 後続バイトと合わせて 1 文字として扱う（後続バイトを区切りと見なさない）
+            // Lead byte: treated as one character together with the trail byte (the trail byte is
+            // not treated as a separator)
             current.push(b);
             if i + 1 < data.len() {
                 current.push(data[i + 1]);
@@ -115,7 +123,7 @@ fn decode_path_bytes(data: &[u8], decoder: &CodePageDecoder) -> String {
             }
             i += 1;
         } else if b == 0x00 {
-            // NUL 終端: 以降を無視
+            // NUL terminator: ignore the rest
             break;
         } else {
             current.push(b);
@@ -130,11 +138,10 @@ fn decode_path_bytes(data: &[u8], decoder: &CodePageDecoder) -> String {
     parts.join("/")
 }
 
-/// コードページを考慮して単一ファイル名コンポーネントをデコードする。
+/// Decodes a single file name component with the code page taken into account.
 ///
-/// `EXT_HEADER_FILENAME` はパスではなくファイル名単体を格納するため、
-/// パス区切り文字 (`\`, `/`, `\xFF`) は `_` に置換してコンポーネントの
-/// 分割・パストラバーサルを防ぐ。
+/// `EXT_HEADER_FILENAME` stores a file name alone, not a path, so path separators (`\`, `/`,
+/// `\xFF`) are replaced with `_` to prevent splitting into components and path traversal.
 fn decode_filename_single(data: &[u8], decoder: &CodePageDecoder) -> String {
     let mut sanitized: Vec<u8> = Vec::with_capacity(data.len());
     let mut i = 0;
@@ -161,11 +168,11 @@ fn decode_filename_single(data: &[u8], decoder: &CodePageDecoder) -> String {
     decoder.decode(&sanitized)
 }
 
-/// ヘッダーからアーカイブ内パスを、指定のコードページでデコードする。
+/// Decodes the archive-internal path from the header, with the specified code page.
 ///
-/// Level 0/1: `header.filename` に生バイトのフルパスが格納されている。
-/// Level 2/3: extra headers の `EXT_HEADER_PATH` (0x02) にディレクトリ、
-///            `EXT_HEADER_FILENAME` (0x01) にファイル名が格納される。
+/// Level 0/1: `header.filename` stores the full path as raw bytes.
+/// Level 2/3: the extra headers store the directory in `EXT_HEADER_PATH` (0x02) and the file
+///            name in `EXT_HEADER_FILENAME` (0x01).
 fn decode_lzh_path(header: &delharc::LhaHeader, decoder: &CodePageDecoder) -> String {
     let mut ext_filename: Option<Vec<u8>> = None;
     let mut ext_path: Option<Vec<u8>> = None;
@@ -183,8 +190,8 @@ fn decode_lzh_path(header: &delharc::LhaHeader, decoder: &CodePageDecoder) -> St
     }
 
     if let Some(filename_bytes) = ext_filename {
-        // Level 2/3: extra header からファイル名を取得
-        // NUL 終端まで取得してから単一コンポーネントとしてデコード
+        // Level 2/3: get the file name from the extra header
+        // Take it up to the NUL terminator, then decode it as a single component
         let fname = if let Some(nul) = filename_bytes.iter().position(|&b| b == 0) {
             &filename_bytes[..nul]
         } else {
@@ -206,36 +213,38 @@ fn decode_lzh_path(header: &delharc::LhaHeader, decoder: &CodePageDecoder) -> St
 
         path
     } else {
-        // Level 0/1: header.filename にフルパスが格納されている
+        // Level 0/1: header.filename stores the full path
         decode_path_bytes(&header.filename, decoder)
     }
 }
 
-/// アーカイブ内パスを正規化する（バックスラッシュをスラッシュに変換し末尾スラッシュを除去）。
+/// Normalizes an archive-internal path (converts backslashes to slashes and removes the trailing
+/// slash).
 fn normalize_path(path: &str) -> String {
     path.replace('\\', "/").trim_end_matches('/').to_string()
 }
 
-/// エントリがディレクトリか。**圧縮法 `-lhd-` だけで決める**（delharc 0.7 までの
-/// `LhaHeader::is_directory` と同じ）。
+/// Whether the entry is a directory. **Decided only by the compression method `-lhd-`** (the same
+/// as `LhaHeader::is_directory` up to delharc 0.7).
 ///
-/// delharc 0.8 の `is_directory` は、無圧縮 `-lh0-` でサイズ 0 のエントリについて level 0/1 の
-/// 名前の**生バイト末尾**が区切り文字（`\` = 0x5C）ならディレクトリと見なす。CP932 では「表」
-/// （`0x95 0x5C`）や「ソ」（`0x83 0x5C`）の 2 バイト目が 0x5C なので、それで終わる空ファイルが
-/// フォルダーに化ける（ZIP の #1283 と同じ型）。名前の復号はコードページを知る
-/// [`decode_lzh_path`] の領分で、生バイトを見る判定には寄せない。
+/// For an uncompressed `-lh0-` entry of size 0, delharc 0.8's `is_directory` treats it as a
+/// directory if the **last raw byte** of the level 0/1 name is a separator (`\` = 0x5C). In CP932
+/// the 2nd byte of `表` (`0x95 0x5C`) and `ソ` (`0x83 0x5C`) is 0x5C, so an empty file ending in
+/// them turns into a folder (the same type as ZIP's #1283). Decoding names is the domain of
+/// [`decode_lzh_path`], which knows the code page, and is not moved into a check that looks at
+/// raw bytes.
 fn is_directory_entry(header: &delharc::LhaHeader) -> bool {
     header
         .compression_method()
         .is_ok_and(|method| method.is_directory())
 }
 
-/// `TimestampResult` を `Option<SystemTime>` に変換する。
+/// Converts a `TimestampResult` to an `Option<SystemTime>`.
 ///
-/// level 0/1 の MS-DOS 時刻は `Naive`（タイムゾーン情報を持たない現地時刻）として返るため、
-/// 現地時刻として解釈する。level 2/3 の Unix 時刻や拡張ヘッダーの Windows FILETIME は
-/// `Utc` として返るのでそのまま使う。`to_utc()` は両者を潰して `Naive` も UTC 扱いにして
-/// しまうので使わない（#1154）。
+/// The MS-DOS time of level 0/1 is returned as `Naive` (a local time with no time zone
+/// information), so it is interpreted as a local time. The Unix time of level 2/3 and the Windows
+/// FILETIME of the extension header are returned as `Utc`, so they are used as is. `to_utc()`
+/// would collapse the two and treat `Naive` as UTC too, so it is not used (#1154).
 fn ts_to_system_time(ts: delharc::TimestampResult) -> Option<SystemTime> {
     match ts {
         delharc::TimestampResult::Naive(naive) => dos_time::dos_local_to_system_time(naive),
@@ -244,10 +253,12 @@ fn ts_to_system_time(ts: delharc::TimestampResult) -> Option<SystemTime> {
     }
 }
 
-/// 読み口が渡したバイト数の観測口（[`Counted`] の外側ハンドル、[`SourceFailure`] と同じ形）。
+/// An observation port for the number of bytes the reader has handed over (the outer handle of
+/// [`Counted`], the same shape as [`SourceFailure`]).
 ///
-/// `LhaDecodeReader` は内側の読み口への参照を出さない（`into_inner` / `take_inner` だけ）ので、
-/// 走査の途中で「どこまで読んだか」を知るには読み口の外に複製ハンドルを置くしかない。
+/// `LhaDecodeReader` does not expose a reference to the inner reader (only `into_inner` /
+/// `take_inner`), so to know "how far it has read" in the middle of a scan, the only way is to
+/// place a cloned handle outside the reader.
 #[derive(Clone, Default)]
 struct Consumed(Rc<Cell<u64>>);
 
@@ -261,10 +272,11 @@ impl Consumed {
     }
 }
 
-/// `read` が返したバイト数を数えるだけの読み口（#2159）。
+/// A reader that only counts the bytes `read` returned (#2159).
 ///
-/// 数えるのは**実際に渡した**バイトだけ。`ArchiveSource` の再開は `read` の中で完結して
-/// 同じ位置から続きを返すので、瞬断で読み直した分は二重に数えない。
+/// It counts only the bytes **actually handed over**. The resume of `ArchiveSource` completes
+/// inside `read` and returns the continuation from the same position, so what was reread after a
+/// momentary drop is not counted twice.
 struct Counted<R> {
     inner: R,
     consumed: Consumed,
@@ -278,7 +290,7 @@ impl<R> Counted<R> {
         }
     }
 
-    /// 復号器へ渡す前に取る複製ハンドル。
+    /// The cloned handle taken before passing it to the decoder.
     fn consumed(&self) -> Consumed {
         self.consumed.clone()
     }
@@ -292,32 +304,38 @@ impl<R: Read> Read for Counted<R> {
     }
 }
 
-/// 開いた書庫の走査に要る 4 点。走査ループ（[`entries_in`] / [`exists_in`] / [`read_entry_in`]）はこれを
-/// 値で受け取って読み口を消費する。
+/// The 4 things a scan of an opened archive needs. The scan loops ([`entries_in`] /
+/// [`exists_in`] / [`read_entry_in`]) take this by value and consume the reader.
 ///
-/// `consumed` は `reader` の内側の読み口と同じものを指すハンドルであること（`open_lzh_with` が
-/// 組む。テストで `Counted` 以外の読み口を使うときは、その読み口が持つハンドルを渡す）。
+/// `consumed` must be a handle that points at the same thing as the reader inside `reader`
+/// (`open_lzh_with` builds it. When a test uses a reader other than `Counted`, pass the handle
+/// that reader holds).
 struct OpenedLzh<R: Read> {
-    /// `has_header` が偽のときは読み口を持たない `LhaDecodeReader::default()`（走査ループが
-    /// 一度も回らないので触られない）。
+    /// When `has_header` is false, a `LhaDecodeReader::default()` that holds no reader (the scan
+    /// loop never runs, so it is never touched).
     reader: LhaDecodeReader<R>,
-    /// 読み口の失敗の記録（`Io` と `ArchiveError` の分類に使う）。
+    /// The record of reader failures (used to classify `Io` versus `ArchiveError`).
     failure: SourceFailure,
-    /// 読み口が渡した累計バイト数（本文の途中で切れた書庫の検出に使う）。
+    /// The cumulative number of bytes the reader has handed over (used to detect an archive cut
+    /// in the middle of a body).
     consumed: Consumed,
-    /// 先頭のヘッダーが読めたか。`false` は**空の書庫**（終端バイト `0x00` だけ、または
-    /// 0 バイト。#2161）で、走査ループは一度も回さない。終端マーカーの後ろに何かある形は
-    /// `open_lzh_with` が `ArchiveError` にするので、ここまで来ない。
+    /// Whether the first header could be read. `false` is an **empty archive** (only the
+    /// terminator byte `0x00`, or 0 bytes; #2161), and the scan loop is never run. A form with
+    /// something after the terminator marker is made an `ArchiveError` by `open_lzh_with`, so it
+    /// does not get this far.
     has_header: bool,
 }
 
-/// 書庫を開いて先頭のヘッダーまで読む。読み口は `ArchiveSource`、失敗の記録
-/// （[`SourceFailure`]）も呼び出し元へ返す（tar の `open_tar` と同形、#2149）。
+/// Opens an archive and reads up to the first header. The reader is `ArchiveSource`, and the
+/// record of failures ([`SourceFailure`]) is also returned to the caller (the same shape as
+/// tar's `open_tar`, #2149).
 ///
-/// `delharc::parse_file` は `File::open` → [`LhaDecodeReader::new`] の便利関数にすぎず、
-/// `LhaDecodeReader::new` 自体は任意の `Read` を受け取るので、読み口を `ArchiveSource` に
-/// 載せられる（NAS の瞬断の再開・キャンセルトークン・失敗の出所の記録が他形式と同じに乗る）。
-/// ここでは `new` でなく同じ読み方の [`LhaDecodeReader::begin_new`] を使う（下の `open_lzh_with`）。
+/// `delharc::parse_file` is merely a convenience function for `File::open` →
+/// [`LhaDecodeReader::new`], and `LhaDecodeReader::new` itself accepts any `Read`, so the reader
+/// can be put on `ArchiveSource` (the resume from a momentary NAS drop, the cancel token, and the
+/// record of where a failure came from ride on it the same as for other formats). Here, instead
+/// of `new`, we use [`LhaDecodeReader::begin_new`], which reads the same way (see
+/// `open_lzh_with` below).
 fn open_lzh<'a>(
     archive_path: &Path,
     cancel: Option<&'a AtomicBool>,
@@ -326,31 +344,36 @@ fn open_lzh<'a>(
     open_lzh_with(source)
 }
 
-/// 読み口を受け取る側。テストは失敗を差し込んだ読み口（`testing::Script`）をここへ渡す。
+/// The side that receives the reader. Tests pass a reader with failures injected
+/// (`testing::Script`) here.
 ///
-/// 先頭のヘッダーは `LhaDecodeReader::begin_new` がここで読むので、開く失敗も走査と同じ規則
-/// （[`lzh_failure_or_io`]）で分類する。復号器へ渡す前に `failure()` / `consumed()` の
-/// 複製ハンドルを取る。
+/// The first header is read here by `LhaDecodeReader::begin_new`, so open failures are also
+/// classified by the same rule as the scan ([`lzh_failure_or_io`]). The cloned handles of
+/// `failure()` / `consumed()` are taken before passing it to the decoder.
 ///
-/// **`LhaDecodeReader::new` でなく `default()` + `begin_new` で開く（#2161）。** 両者は同じ
-/// `LhaHeader::read` + 復号器の構築だが、先頭にヘッダーが無い（先頭バイトが終端マーカー
-/// `0x00`、または EOF）とき `new` は `HeaderParse("a header is missing")` を返し、`begin_new` は
-/// `Ok(false)` を返す。LHA for UNIX の `lha a`（`lhadd.c` の `cmd_add`）は入力を 1 件も
-/// 読めなくても終端バイトだけの書庫を書き出すので、終端バイトのみの lzh は実在する
-/// 「エントリ 0 件の書庫」であり、zip の空書庫と同じく `list_entries` が `Ok(vec![])`、
-/// `exists(子)` が `Ok(false)` で答える（同 `cmd_delete` は 1 バイト以下を「空」として書庫ごと
-/// 消す＝ 0 バイトも 1 バイトも空の書庫）。エラー文字列の照合で判定しないのは、公開 API の
-/// 戻り値（`Ok(false)` = 「ヘッダーが無い」）が仕様として文書化されているのに対し、
-/// メッセージの文面は版で変わりうるため。
+/// **It opens with `default()` + `begin_new` instead of `LhaDecodeReader::new` (#2161).** Both
+/// do the same `LhaHeader::read` + decoder construction, but when there is no header at the start
+/// (the first byte is the terminator marker `0x00`, or EOF), `new` returns
+/// `HeaderParse("a header is missing")` and `begin_new` returns `Ok(false)`. LHA for UNIX's
+/// `lha a` (`cmd_add` in `lhadd.c`) writes an archive of only the terminator byte even if it
+/// could not read a single input, so an lzh of only the terminator byte is a real "archive with 0
+/// entries", and like a zip's empty archive `list_entries` answers `Ok(vec![])` and
+/// `exists(child)` answers `Ok(false)` (the same program's `cmd_delete` treats 1 byte or less as
+/// "empty" and deletes the whole archive = both 0 bytes and 1 byte are an empty archive). We do
+/// not decide by matching the error string because the public API's return value (`Ok(false)` =
+/// "there is no header") is documented as a specification, whereas the wording of a message can
+/// change between versions.
 ///
-/// **「空」と言えるのは、終端マーカー（または EOF）の後ろに何も無いときだけ。** `begin_new` は
-/// 先頭バイトが `0x00` なら後続が何バイトあっても `Ok(false)` を返すので、そのまま空と答えると
-/// ゼロ埋めされたコピー途中の `.lzh`（`CopyFile` は宛先の長さを先に確保し、未書き込み領域は
-/// 0 で読める）が「確かに空」＝ `exists(子)` の `Ok(false)`（タグ掃除 #2138 / Undo #2140 の
-/// 「確かに無い」の根拠）になる。#2139 / #2162 で潰した「判別できないときは不在に倒す」の同型
-/// なので、ヘッダーが無かったときは読み口を 1 バイトだけ探り（[`ensure_nothing_follows`]）、
-/// 何か返れば `ArchiveError`（セルフレビュー medium）。`lha a` が作る空の書庫は 1 バイト
-/// ちょうど、0 バイトは EOF なので、正規の 2 形はこの関門を通る。
+/// **It can be called "empty" only when nothing follows the terminator marker (or EOF).**
+/// `begin_new` returns `Ok(false)` if the first byte is `0x00` however many bytes follow, so
+/// answering empty as is would make a zero-filled `.lzh` that is mid-copy (`CopyFile` allocates
+/// the destination length first, and the unwritten area reads as 0) "certainly empty" =
+/// `exists(child)`'s `Ok(false)` (the basis of "certainly not there" for tag cleanup #2138 / Undo
+/// #2140). Since this is the same type as "fall to absent when it cannot be told" that was
+/// stamped out in #2139 / #2162, when there was no header the reader is probed for just 1 byte
+/// ([`ensure_nothing_follows`]), and if anything comes back it is an `ArchiveError` (self-review
+/// medium). The empty archive `lha a` makes is exactly 1 byte, and 0 bytes is EOF, so the two
+/// legitimate forms pass this gate.
 fn open_lzh_with<'a, O: SourceOpener + 'a>(
     source: ArchiveSource<'a, O>,
 ) -> Result<OpenedLzh<Counted<ArchiveSource<'a, O>>>, AppError> {
@@ -364,8 +387,9 @@ fn open_lzh_with<'a, O: SourceOpener + 'a>(
     let reader = if has_header {
         reader
     } else {
-        // `Ok(false)` の後の復号器は `UnsupportedDecoder(rd.take(0))` なので `into_inner` は
-        // panic せずに読み口を返す（`delharc::decode.rs` の `begin_new` / `into_inner`）。
+        // The decoder after `Ok(false)` is `UnsupportedDecoder(rd.take(0))`, so `into_inner`
+        // returns the reader without panicking (`begin_new` / `into_inner` in
+        // `delharc::decode.rs`).
         ensure_nothing_follows(reader.into_inner(), &failure)?;
         LhaDecodeReader::default()
     };
@@ -377,9 +401,10 @@ fn open_lzh_with<'a, O: SourceOpener + 'a>(
     })
 }
 
-/// 空の書庫の関門（[`open_lzh_with`] の doc）。終端マーカー（または EOF）の直後に置かれた
-/// 読み口から 1 バイト読み、返れば「ヘッダーが無いのに続きがある」として `ArchiveError`。
-/// 読み口自体の失敗は走査と同じ規則（読み口の記録を先に見る）で `Io` に分類する。
+/// The gate for an empty archive (see the doc of [`open_lzh_with`]). Reads 1 byte from the reader
+/// placed right after the terminator marker (or EOF), and if one comes back it is an
+/// `ArchiveError` as "there is no header but something follows". A failure of the reader itself
+/// is classified as `Io` by the same rule as the scan (the reader's record is checked first).
 fn ensure_nothing_follows<R: Read>(mut rest: R, failure: &SourceFailure) -> Result<(), AppError> {
     let mut probe = [0u8; 1];
     let n = rest
@@ -393,23 +418,26 @@ fn ensure_nothing_follows<R: Read>(mut rest: R, failure: &SourceFailure) -> Resu
     Ok(())
 }
 
-/// `delharc` の失敗を、**読み口の記録を先に見てから** `ArchiveError` へ落とす（#2149）。
+/// Drops a `delharc` failure to `ArchiveError`, **after checking the reader's record first**
+/// (#2149).
 ///
-/// 読み口が再開を使い切ると `delharc` はその `io::Error` を `LhaError::Io` に包んで返すが、
-/// `to_string()` で `raw_os_error` が落ちるため、NAS の瞬断が「書庫が壊れている」として出る。
-/// 本体は形式非依存の [`failure_or_io`]（`tar_failure_or_io` と同じ委譲）。
+/// When the reader has used up its resumes, `delharc` wraps that `io::Error` in `LhaError::Io`
+/// and returns it, but `to_string()` loses the `raw_os_error`, so a momentary NAS drop shows up as
+/// "the archive is broken". The body is the format-independent [`failure_or_io`] (the same
+/// delegation as `tar_failure_or_io`).
 ///
-/// **variant では分類しない。** `LhaError::Io` は読み口の失敗だけでなく、書庫が途中で切れて
-/// いるときに `delharc` 自身が合成する `UnexpectedEof`（`bitstream.rs` / `stub_io.rs::read_exact`）
-/// でも立つ。読み口の記録が無い `Io` は書庫側なので、`HeaderParse` / `Decompress` / `Checksum` と
-/// 同じく `ArchiveError`。
+/// **It is not classified by variant.** `LhaError::Io` is raised not only by a reader failure but
+/// also by the `UnexpectedEof` that `delharc` itself synthesizes when the archive is cut in the
+/// middle (`bitstream.rs` / `stub_io.rs::read_exact`). An `Io` with no reader record is on the
+/// archive side, so it is an `ArchiveError`, like `HeaderParse` / `Decompress` / `Checksum`.
 fn lzh_failure_or_io(failure: &SourceFailure, e: LhaError<io::Error>) -> AppError {
     failure_or_io(failure, e, |e| AppError::ArchiveError(e.to_string().into()))
 }
 
-/// 本文読み（`read_prefix`）の失敗に同じ規則を掛ける。`std::io::Read for LhaDecodeReader` は
-/// `LhaError` を `io::Error` へ畳んで返す（`Decompress` / `Checksum` は `InvalidData`）ので、
-/// `read_prefix` の `AppError::Io` は読み口の記録が無ければ書庫側——`ArchiveError` に直す。
+/// Applies the same rule to a failure of body reading (`read_prefix`). `std::io::Read for
+/// LhaDecodeReader` folds `LhaError` into `io::Error` and returns it (`Decompress` / `Checksum`
+/// are `InvalidData`), so `read_prefix`'s `AppError::Io` is on the archive side if there is no
+/// reader record — turn it into `ArchiveError`.
 fn lzh_read_failure_or_io(failure: &SourceFailure, e: AppError) -> AppError {
     failure_or_io(failure, e, |e| match e {
         AppError::Io(io) => AppError::ArchiveError(io.to_string().into()),
@@ -417,37 +445,44 @@ fn lzh_read_failure_or_io(failure: &SourceFailure, e: AppError) -> AppError {
     })
 }
 
-/// 今のヘッダーの本文が終わる位置（読み口の累計バイト数で）。**ヘッダーを読んだ直後に呼ぶ。**
+/// The position where the current header's body ends (in the reader's cumulative byte count).
+/// **Call it right after reading a header.**
 ///
-/// `LhaHeader::read` は `Parser` が要求量ちょうど `read_exact` する（先読み無し。level 2 の
-/// パディング 1 バイトも、level 1 の拡張ヘッダーもこの中で読み切る）ので、戻った時点の累計が
-/// 本文の先頭。`delharc` はそこから `header.compressed_size`（level 1 は拡張ヘッダー分を引いた
-/// 後の値）の `Take` を復号器に渡す。復号器の `new` は先読みしない（`BitStream::new` は
-/// バッファを空で作る）ので、`next_file` / `LhaDecodeReader::begin_new` が戻った直後なら、
-/// どの level・圧縮法でも「累計 + `compressed_size`」が本文の終端に一致する。
+/// `LhaHeader::read` has its `Parser` `read_exact` exactly the requested amount (no read-ahead;
+/// even level 2's 1 padding byte and level 1's extended headers are read through within it), so
+/// the cumulative count at the time it returns is the start of the body. From there `delharc`
+/// passes a `Take` of `header.compressed_size` (for level 1, the value after subtracting the
+/// extended headers) to the decoder. The decoder's `new` does not read ahead (`BitStream::new`
+/// creates the buffer empty), so right after `next_file` / `LhaDecodeReader::begin_new` returns,
+/// for any level or compression method "cumulative + `compressed_size`" matches the end of the
+/// body.
 fn body_end_of<R: Read>(reader: &LhaDecodeReader<R>, consumed: &Consumed) -> u64 {
     consumed
         .get()
         .saturating_add(reader.header().compressed_size)
 }
 
-/// 走査の終端（`next_file` が `Ok(false)` を返した直後）で呼ぶ。否定側の答え（一覧の完了・
-/// `exists` の `Ok(false)`・`read_entry` の「見つからない」）の**直前**に置く唯一の合流点（#2159）。
+/// Called at the end of a scan (right after `next_file` returns `Ok(false)`). The single merge
+/// point placed **just before** a negative answer (a listing completing, `exists`'s `Ok(false)`,
+/// `read_entry`'s "not found") (#2159).
 ///
-/// 1. 最終本文の読み飛ばし中に立ったトークン（`next_file` が `Ok(false)` を返すのでループ本体
-///    では見えない。tar の PR#2110 レビュー P2 と同じ穴）。
-/// 2. **本文の途中で切れた書庫**。`delharc` の `next_file` は前の本文を `discard_to_end` で
-///    EOF まで読むだけで `Take` の残量を見ず、続く `LhaHeader::read` は EOF を `Ok(None)`＝正常な
-///    終端と読む。そのままだと切断位置までの部分一覧が `Ok`、`exists` が切断以降を `Ok(false)`
-///    （「確かに無い」＝タグ掃除 #2138 / Undo #2140 の根拠）になる（rar #2150 と同形）。
-///    正常終端なら累計は「本文の終端」（終端バイト無しの EOF）か「本文の終端 + 1」（終端バイト
-///    `0x00`）なので、届いていなければ切断。追加 I/O は無い。
+/// 1. A token raised while skipping the last body (`next_file` returns `Ok(false)`, so the loop
+///    body cannot see it. The same hole as review P2 of tar's PR#2110).
+/// 2. **An archive cut in the middle of a body.** `delharc`'s `next_file` only reads the previous
+///    body to EOF with `discard_to_end` without looking at the remainder of the `Take`, and the
+///    following `LhaHeader::read` reads EOF as `Ok(None)` = a normal end. As it is, the partial
+///    listing up to the cut would be `Ok`, and `exists` would give `Ok(false)` for anything
+///    after the cut (= "certainly not there", the basis of tag cleanup #2138 / Undo #2140) (the
+///    same shape as rar #2150). At a normal end the cumulative count is "the end of the body"
+///    (EOF with no terminator byte) or "the end of the body + 1" (terminator byte `0x00`), so if
+///    it has not been reached it is a cut. There is no additional I/O.
 ///
-/// 見つかった側（`exists_in` の `Ok(true)`・`read_entry_in` の本文読み）は通さない——一致した
-/// ヘッダーが読めたことが前の本文が揃っていた証拠（#2160。切れた書庫でも切断より前のエントリの
-/// `exists` は `Ok(true)`）。
-/// **検出できない限界**: 本文の終端ちょうどで切れた（終端バイトだけ欠けた）書庫は、終端マーカーを
-/// 書かない正常な書庫と区別できない（`delharc` も EOF を終端と読む）。
+/// The found side (`exists_in`'s `Ok(true)`, the body read of `read_entry_in`) does not go
+/// through it — that the matching header could be read is evidence that the previous bodies were
+/// complete (#2160; even for a cut archive, `exists` of an entry before the cut is `Ok(true)`).
+/// **A limit that cannot be detected**: an archive cut exactly at the end of a body (missing only
+/// the terminator byte) cannot be told apart from a normal archive that does not write a
+/// terminator marker (`delharc` also reads EOF as a terminator).
 fn end_of_walk(
     consumed: &Consumed,
     body_end: u64,
@@ -467,11 +502,12 @@ fn end_of_walk(
     Ok(())
 }
 
-/// LZH アーカイブの全エントリを列挙して返す。
+/// Lists and returns all entries of an LZH archive.
 ///
-/// `next_file` は前のエントリの本文を読み飛ばしてから次のヘッダーを読む逐次形式なので、
-/// 一覧だけでもストリーム全体を読み切る。読み口のトークンは再開待ちにしか効かないため、
-/// **エントリ境界で自分でもキャンセルを見る**（tar と同じ、#2109）。
+/// `next_file` is a sequential form that skips the previous entry's body and then reads the next
+/// header, so even a listing alone reads the entire stream. The reader's token takes effect only
+/// on the wait for a resume, so **we look at cancellation ourselves at entry boundaries too**
+/// (the same as tar; #2109).
 fn entries_in<R: Read>(
     opened: OpenedLzh<R>,
     decoder: &CodePageDecoder,
@@ -485,8 +521,9 @@ fn entries_in<R: Read>(
     } = opened;
     let failure = &failure;
     let mut entries = Vec::new();
-    // ループ先頭で毎回控え、`Ok(false)` で抜けた後に読む（最後のヘッダーの本文の終端）。
-    // ヘッダーが 1 件も無い空の書庫（#2161）は本文も無いので 0 のまま。
+    // Noted at the top of the loop every time, and read after leaving with `Ok(false)` (the end
+    // of the last header's body). An empty archive with no header at all (#2161) has no body
+    // either, so it stays 0.
     let mut body_end = 0;
 
     while has_header {
@@ -514,27 +551,31 @@ fn entries_in<R: Read>(
             .next_file()
             .map_err(|e| lzh_failure_or_io(failure, LhaError::from(e)))?;
     }
-    // 一覧の完了は否定側の答え（「これで全部」）なので、取り消しと切断を先に見る。
-    // 空の書庫もここを通る（`Ok(vec![])` も否定側の答え）。
+    // A listing completing is a negative answer ("that is all"), so cancellation and truncation
+    // are checked first. An empty archive also passes through here (`Ok(vec![])` is also a
+    // negative answer).
     end_of_walk(&consumed, body_end, cancel)?;
 
     Ok(entries)
 }
 
-// この provider の読み口は `ArchiveSource`（`open_lzh`）。`cancel` は読み口の再開待ちと、
-// 走査のエントリ境界（`entries_in` / `exists_in` / `read_entry_in`）で見る（#2149）。
+// This provider's reader is `ArchiveSource` (`open_lzh`). `cancel` is looked at in the reader's
+// wait for a resume and at the scan's entry boundaries (`entries_in` / `exists_in` /
+// `read_entry_in`) (#2149).
 impl ArchiveProvider for LzhArchiveProvider {
     fn supported_extensions(&self) -> &[&str] {
         &["lzh", "lha"]
     }
 
-    /// LZH ヘッダーは ZIP の UTF-8 フラグに相当するものを持たないので、エントリ名の文字コードは
-    /// 外から与えるしかない。書庫ごとの指定（#1502）が効く 2 つ目の形式（#1633）。
+    /// An LZH header has nothing equivalent to ZIP's UTF-8 flag, so the character encoding of
+    /// entry names has to be given from outside. The second format on which the per-archive
+    /// setting (#1502) takes effect (#1633).
     fn uses_filename_code_page(&self) -> bool {
         true
     }
 
-    /// 上書きが無いときは [`LZH_DEFAULT_CODE_PAGE`]（設定 `zip_filename_encoding` ではない）。
+    /// When there is no override, [`LZH_DEFAULT_CODE_PAGE`] (not the setting
+    /// `zip_filename_encoding`).
     fn filename_code_page_default(&self) -> Option<u32> {
         Some(self.default_code_page)
     }
@@ -618,9 +659,10 @@ impl ArchiveProvider for LzhArchiveProvider {
         entry_path: &Path,
         cancel: Option<&AtomicBool>,
     ) -> Result<bool, AppError> {
-        // ルートは書庫を開かずに「在る」と答える（`ArchiveProvider::exists` の契約。tar / zip と
-        // 同じ順序）。開いてから答えると、読み口の失敗が `Err` になり `archive.lzh!/` の解決で
-        // 一覧に辿り着けない——理由の分類は列挙の仕事。
+        // The root answers "exists" without opening the archive (the contract of
+        // `ArchiveProvider::exists`; the same order as tar / zip). If it answered after opening,
+        // a reader failure would become `Err` and the resolution of `archive.lzh!/` could not
+        // reach the listing — classifying the reason is the job of the listing.
         if normalize_path(&entry_path.to_string_lossy().replace('\\', "/")).is_empty() {
             return Ok(true);
         }
@@ -643,7 +685,8 @@ impl ArchiveProvider for LzhArchiveProvider {
         )
     }
 
-    /// ヘッダーの申告サイズは見ずに、展開するバイト数そのものを `limit` で抑える（#1091）。
+    /// Without looking at the size declared in the header, caps the number of bytes actually
+    /// extracted with `limit` (#1091).
     fn read_entry_bounded(
         &self,
         archive_path: &Path,
@@ -661,10 +704,12 @@ impl ArchiveProvider for LzhArchiveProvider {
     }
 }
 
-/// エントリ内容を先頭 `limit` バイトまで読む。`read_entry` / `read_entry_bounded` の実体。
+/// Reads the entry's contents up to the first `limit` bytes. The substance of `read_entry` /
+/// `read_entry_bounded`.
 ///
-/// 探すのは**列挙に出たのと同じ復号結果**なので、`decoder` は列挙側と同じものを渡す。
-/// 別のコードページで引くと、一覧に見えている名前で開けない。
+/// What is searched for is **the same decoding result that appeared in the listing**, so pass
+/// the same `decoder` as the listing side. Looking up with a different code page cannot open a
+/// name visible in the listing.
 fn read_entry_limited(
     archive_path: &Path,
     entry_path: &Path,
@@ -676,7 +721,8 @@ fn read_entry_limited(
     read_entry_in(opened, entry_path, limit, decoder, cancel)
 }
 
-/// 書庫を開いて全エントリを列挙する。`list_entries` / `list_directory` の実体。
+/// Opens an archive and lists all entries. The substance of `list_entries` /
+/// `list_directory`.
 fn list_all_entries(
     archive_path: &Path,
     decoder: &CodePageDecoder,
@@ -686,21 +732,26 @@ fn list_all_entries(
     entries_in(opened, decoder, cancel)
 }
 
-/// `exists` の走査側（tar の `exists_in` と同形、#2160）。**一致した時点で `Ok(true)` を返し、
-/// 末尾まで読まない。** `next_file` は前の本文を読み飛ばすので、全列挙してから探すと 1 件目で
-/// 一致しても書庫全体を読む（NAS 上の大きな lzh でタブ復元・タグ掃除・Undo の存在確認が
-/// 一覧と同じコストになっていた）。
+/// The scan side of `exists` (the same shape as tar's `exists_in`, #2160). **It returns
+/// `Ok(true)` the moment it matches and does not read to the end.** `next_file` skips the
+/// previous body, so searching after listing everything reads the whole archive even if the 1st
+/// entry matches (on a large lzh on a NAS, the existence check for tab restore, tag cleanup and
+/// Undo had cost the same as a listing).
 ///
-/// 一致は「ファイル一致」または「ディレクトリ接頭辞一致」。暗黙ディレクトリ（`subdir/inner.txt`
-/// だけがあって `subdir` エントリが無い）も `starts_with("subdir/")` で走査中に決まるので、
-/// 全列挙は要らない。ルート（空の `target`）は tar と同じく走査せずに `Ok(true)`——`exists` は
-/// 書庫を開く前に答えるのでここへは来ないが、`dir_prefix` が `"/"` になって非空の書庫のルートを
-/// `Ok(false)`（「確かに無い」）と答える形を関数の中でも塞ぐ。
+/// A match is a "file match" or a "directory prefix match". An implicit directory (only
+/// `subdir/inner.txt` exists and there is no `subdir` entry) is also decided during the scan by
+/// `starts_with("subdir/")`, so a full listing is not needed. The root (an empty `target`) is
+/// `Ok(true)` without scanning, as in tar — `exists` answers before opening the archive so this
+/// is never reached, but the form where `dir_prefix` becomes `"/"` and answers `Ok(false)`
+/// ("certainly not there") for the root of a non-empty archive is also closed inside the
+/// function.
 ///
-/// 見つかった側は [`end_of_walk`] を**通さない**（一致したヘッダーが読めたことが、その前の本文が
-/// 揃っていた証拠。一致したエントリ自身の本文が切れていても「在る」——`read_entry` が同じ
-/// エントリを読んで初めて `ArchiveError`）。見つからない側は `entries_in` / `read_entry_in` と
-/// 同じく否定側の答えなので、`Ok(false)` の直前で `end_of_walk`（取り消しと切断）を通す。
+/// The found side does **not** go through [`end_of_walk`] (that the matching header could be
+/// read is evidence that the bodies before it were complete. Even if the matching entry's own
+/// body is cut it is "there" — only when `read_entry` reads the same entry does it become an
+/// `ArchiveError`). The not-found side is a negative answer like `entries_in` /
+/// `read_entry_in`, so it goes through `end_of_walk` (cancellation and truncation) just before
+/// `Ok(false)`.
 fn exists_in<R: Read>(
     opened: OpenedLzh<R>,
     entry_path: &Path,
@@ -719,8 +770,9 @@ fn exists_in<R: Read>(
         return Ok(true);
     }
     let dir_prefix = format!("{}/", target);
-    // ループ先頭で毎回控え、`Ok(false)` で抜けた後に読む（最後のヘッダーの本文の終端）。
-    // ヘッダーが 1 件も無い空の書庫（#2161）は本文も無いので 0 のまま。
+    // Noted at the top of the loop every time, and read after leaving with `Ok(false)` (the end
+    // of the last header's body). An empty archive with no header at all (#2161) has no body
+    // either, so it stays 0.
     let mut body_end = 0;
 
     while has_header {
@@ -736,15 +788,15 @@ fn exists_in<R: Read>(
             .next_file()
             .map_err(|e| lzh_failure_or_io(failure, LhaError::from(e)))?;
     }
-    // 「無い」は否定側の答え（タグ掃除 #2138 / Undo #2140 の「確かに無い」の根拠）——
-    // 取り消しと切断を先に見る。
+    // "Not there" is a negative answer (the basis of "certainly not there" for tag cleanup #2138
+    // / Undo #2140) — cancellation and truncation are checked first.
     end_of_walk(&consumed, body_end, cancel)?;
 
     Ok(false)
 }
 
-/// [`read_entry_limited`] の走査側。目的のエントリまで前の本文を読み飛ばすので、
-/// [`entries_in`] と同じくエントリ境界でキャンセルを見る。
+/// The scan side of [`read_entry_limited`]. It skips the previous bodies up to the target
+/// entry, so like [`entries_in`] it looks at cancellation at entry boundaries.
 fn read_entry_in<R: Read>(
     opened: OpenedLzh<R>,
     entry_path: &Path,
@@ -760,8 +812,9 @@ fn read_entry_in<R: Read>(
     } = opened;
     let failure = &failure;
     let target = normalize_path(&entry_path.to_string_lossy().replace('\\', "/"));
-    // ループ先頭で毎回控え、`Ok(false)` で抜けた後に読む（最後のヘッダーの本文の終端）。
-    // ヘッダーが 1 件も無い空の書庫（#2161）は本文も無いので 0 のまま。
+    // Noted at the top of the loop every time, and read after leaving with `Ok(false)` (the end
+    // of the last header's body). An empty archive with no header at all (#2161) has no body
+    // either, so it stays 0.
     let mut body_end = 0;
 
     while has_header {
@@ -777,8 +830,8 @@ fn read_entry_in<R: Read>(
             .next_file()
             .map_err(|e| lzh_failure_or_io(failure, LhaError::from(e)))?;
     }
-    // 「見つからない」も否定側の答え——`entries_in` と同じ終端の判定を先に通す
-    // （切れた書庫で "Entry not found" と言わない）。
+    // "Not found" is also a negative answer — it first goes through the same end-of-walk check as
+    // `entries_in` (a cut archive does not say "Entry not found").
     end_of_walk(&consumed, body_end, cancel)?;
 
     Err(AppError::ArchiveError(
@@ -799,11 +852,12 @@ mod tests {
         path
     }
 
-    // --- `tests/fixtures/test.lzh` の中身（静的にコミット済みなので期待値は固定できる） ---
+    // --- The contents of `tests/fixtures/test.lzh` (committed statically, so the expected values
+    // can be fixed) ---
     //
-    // level 0 ヘッダーが 2 件。ディレクトリエントリは持たず、`subdir` は
-    // `subdir/inner.txt` のパスから暗黙に導かれる（`test_lzh_implicit_directories`）。
-    // 圧縮方式は無圧縮の `-lh0-` なので `compressed_size` は `size` と同値。
+    // Two level 0 headers. It has no directory entry, and `subdir` is implicitly derived from the
+    // path `subdir/inner.txt` (`test_lzh_implicit_directories`). The compression method is the
+    // uncompressed `-lh0-`, so `compressed_size` equals `size`.
 
     const ROOT_FILE: &str = "hello.txt";
     const ROOT_FILE_CONTENT: &[u8] = b"Hello LZH World\n";
@@ -812,7 +866,7 @@ mod tests {
     const INNER_PATH: &str = "subdir/inner.txt";
     const INNER_CONTENT: &[u8] = b"Inner file content\n";
 
-    /// フィクスチャに存在しない名前。否定側の検証に使う。
+    /// A name that does not exist in the fixture. Used for the negative checks.
     const MISSING: &str = "NONEXISTENT_XYZ.TXT";
 
     fn root_file_size() -> u64 {
@@ -823,7 +877,7 @@ mod tests {
         INNER_CONTENT.len() as u64
     }
 
-    /// 上限を超えるエントリは先頭 `limit` バイトだけ展開する（#1091）。
+    /// An entry over the limit extracts only the first `limit` bytes (#1091).
     #[test]
     fn bounded_read_returns_only_the_prefix() {
         let archive_path = fixture_path();
@@ -851,23 +905,24 @@ mod tests {
         );
     }
 
-    /// LZH level 0/1 の MS-DOS 日時は現地時刻として解釈する（#1154）。
+    /// The MS-DOS time of LZH level 0/1 is interpreted as a local time (#1154).
     ///
-    /// `tests/fixtures/test.lzh` は MS-DOS 時刻フィールドが `00 00 00 00` で
-    /// `parse_last_modified()` が `None` を返すため、そのままでは日時の回帰を検出できない。
-    /// ここでは先頭エントリの日時フィールドだけを書き換え、level 0 ヘッダーのチェックサムを
-    /// 再計算した一時ファイルを作って検証する。
+    /// In `tests/fixtures/test.lzh` the MS-DOS time field is `00 00 00 00` and
+    /// `parse_last_modified()` returns `None`, so a time regression cannot be detected as is.
+    /// Here we rewrite only the first entry's time fields, and verify with a temporary file whose
+    /// level 0 header checksum has been recomputed.
     ///
-    /// CI は単一タイムゾーンでしか回らないため「UTC で何時か」ではなく、表示側と同じ
-    /// `DateTime<Local>` へ戻したときに**入力と同じ壁時計**になることを検証する。
+    /// CI runs in only a single time zone, so instead of "what time in UTC", we verify that when
+    /// converted back to the same `DateTime<Local>` as the display side, it gives **the same wall
+    /// clock as the input**.
     #[test]
     fn list_entries_reads_dos_timestamp_as_local_wall_clock() {
-        // MS-DOS 形式の 2026-07-30 18:45:00（秒フィールドは 2 秒単位なので 0）
+        // 2026-07-30 18:45:00 in MS-DOS format (the seconds field is in 2-second units, so 0)
         const DOS_TIME: u16 = (18 << 11) | (45 << 5);
         const DOS_DATE: u16 = ((2026 - 1980) << 9) | (7 << 5) | 30;
 
-        // level 0 ヘッダー: [0]=ヘッダーサイズ [1]=チェックサム [15..17]=時刻 [17..19]=日付。
-        // チェックサムは [2, 2+ヘッダーサイズ) のバイト和の下位 8 bit。
+        // level 0 header: [0]=header size [1]=checksum [15..17]=time [17..19]=date.
+        // The checksum is the low 8 bits of the byte sum over [2, 2+header size).
         let mut raw = std::fs::read(fixture_path()).expect("fixture");
         raw[15..17].copy_from_slice(&DOS_TIME.to_le_bytes());
         raw[17..19].copy_from_slice(&DOS_DATE.to_le_bytes());
@@ -885,24 +940,26 @@ mod tests {
             .expect("list_entries")
             .into_iter()
             .find(|e| e.name == "hello.txt")
-            .expect("エントリが見つからない");
+            .expect("entry not found");
 
         let local: chrono::DateTime<chrono::Local> =
-            entry.last_modified.expect("更新日時が無い").into();
+            entry.last_modified.expect("no modification time").into();
         assert_eq!(
             local.format("%Y-%m-%d %H:%M:%S").to_string(),
             "2026-07-30 18:45:00"
         );
     }
 
-    // --- decode_path_bytes のユニットテスト ---
+    // --- Unit tests of decode_path_bytes ---
 
-    /// 既定（CP932）の復号器。書庫ごとの指定が無いときに provider が使うのと同じ値。
+    /// The default (CP932) decoder. The same value the provider uses when there is no
+    /// per-archive setting.
     fn cp932() -> CodePageDecoder {
         CodePageDecoder::new(LZH_DEFAULT_CODE_PAGE)
     }
 
-    /// CP932 の「表」（`0x95 0x5C`）。**2 バイト目がパス区切りと同じ値**の材料。
+    /// CP932's `表` (`0x95 0x5C`). Material whose **2nd byte has the same value as the path
+    /// separator**.
     const SJIS_HYOU: &[u8] = &[0x95, 0x5C];
 
     #[test]
@@ -936,32 +993,32 @@ mod tests {
 
     #[test]
     fn test_decode_path_bytes_cp932_0x5c_trail() {
-        // CP932 の「表」= 0x95 0x5C: 後続バイト 0x5C をパス区切りと誤認してはいけない
-        let bytes: &[u8] = &[0x95, 0x5C, 0x2E, 0x74, 0x78, 0x74]; // 表.txt
+        // CP932's `表` = 0x95 0x5C: the trail byte 0x5C must not be mistaken for a path separator
+        let bytes: &[u8] = &[0x95, 0x5C, 0x2E, 0x74, 0x78, 0x74]; // `表.txt`
         assert_eq!(decode_path_bytes(bytes, &cp932()), "表.txt");
     }
 
     #[test]
     fn test_decode_path_bytes_cp932_dir_with_0x5c() {
-        // CP932 の「表\hello.txt」: ディレクトリ「表」とファイル「hello.txt」に分かれる
-        // 「表」= 0x95 0x5C, 「\」= 0x5C（パス区切り）
-        // ただし先行バイト 0x95 の後の 0x5C は後続バイトなので区切らない
-        // 次の 0x5C は単独の ASCII バックスラッシュなので区切り
+        // CP932's `表\hello.txt`: it splits into the directory `表` and the file `hello.txt`
+        // `表` = 0x95 0x5C, `\` = 0x5C (path separator)
+        // But the 0x5C after the lead byte 0x95 is a trail byte, so it does not split
+        // The next 0x5C is a standalone ASCII backslash, so it is a separator
         let bytes: &[u8] = &[
-            0x95, 0x5C, // 表 (CP932)
-            0x5C, // \ (ASCII パス区切り)
+            0x95, 0x5C, // `表` (CP932)
+            0x5C, // \ (ASCII path separator)
             b'h', b'e', b'l', b'l', b'o', b'.', b't', b'x', b't',
         ];
         assert_eq!(decode_path_bytes(bytes, &cp932()), "表/hello.txt");
     }
 
-    /// **分割規則は選ばれたコードページに追随する**（#1633 の非自明点）。
+    /// **The splitting rule follows the chosen code page** (the non-obvious point of #1633).
     ///
-    /// `0xA8` は CP932 では単独の半角カナ、GBK（936）では先行バイト。同じ `0xA8 0x5C` が
-    /// 前者では「`¨` + 区切り」で 2 コンポーネントに割れ、後者では 1 文字になる。
-    /// 復号器だけ差し替えて先行バイト範囲を CP932 に固定したままだと、GBK の書庫で
-    /// **2 バイト目が `0x5C` の文字を含む名前がパスとして誤分割される**（ZIP が #1283 で
-    /// 踏んだのと同じ形）。
+    /// `0xA8` is a standalone half-width katakana in CP932 and a lead byte in GBK (936). The same
+    /// `0xA8 0x5C` splits into 2 components as "`¨` + separator" in the former, and is 1
+    /// character in the latter. If only the decoder is swapped and the lead-byte range stays
+    /// fixed to CP932, then in a GBK archive **a name containing a character whose 2nd byte is
+    /// `0x5C` is wrongly split as a path** (the same shape ZIP stepped into in #1283).
     #[test]
     fn test_decode_path_bytes_split_follows_the_code_page() {
         let bytes: &[u8] = &[0xA8, 0x5C, b'a', b'.', b't', b'x', b't'];
@@ -969,19 +1026,19 @@ mod tests {
         let via_cp932 = decode_path_bytes(bytes, &cp932());
         assert!(
             via_cp932.contains('/'),
-            "CP932 では 0xA8 は先行バイトではないので 0x5C が区切りになる: {via_cp932}"
+            "in CP932 0xA8 is not a lead byte, so 0x5C becomes a separator: {via_cp932}"
         );
 
         let via_gbk = decode_path_bytes(bytes, &CodePageDecoder::new(936));
         assert!(
             !via_gbk.contains('/'),
-            "GBK では 0xA8 0x5C で 1 文字なので区切ってはいけない: {via_gbk}"
+            "in GBK 0xA8 0x5C is 1 character, so it must not be split: {via_gbk}"
         );
     }
 
-    /// 単一バイトのコードページでは、CP932 の 2 バイト文字も 2 つの文字として読まれ、
-    /// 2 バイト目が `0x5C` ならそこで割れる。「表.txt」が別物になるのは正しい挙動で、
-    /// 利用者はそれを見て別の候補を選ぶ。
+    /// In a single-byte code page, a CP932 two-byte character is also read as two characters, and
+    /// if the 2nd byte is `0x5C` it splits there. That `表.txt` becomes something else is correct
+    /// behavior, and the user sees it and chooses another candidate.
     #[test]
     fn test_decode_path_bytes_single_byte_code_page_splits_at_0x5c() {
         let mut bytes = SJIS_HYOU.to_vec();
@@ -991,46 +1048,48 @@ mod tests {
         assert_eq!(
             decode_path_bytes(&bytes, &CodePageDecoder::new(1252)),
             "•/.txt",
-            "CP1252 では 0x95 が 1 文字・0x5C が区切りになる"
+            "in CP1252 0x95 is 1 character and 0x5C is a separator"
         );
     }
 
-    /// **偶発的に妥当な UTF-8 でも、設定されたコードページで読む**（#1633）。
+    /// **Even if it happens to be valid UTF-8, it is read with the configured code page**
+    /// (#1633).
     ///
-    /// 旧実装は「まず UTF-8 として読めたらそれを使う」だったため、CP932 の書庫でも
-    /// UTF-8 として妥当なバイト列だけ別の読みになっていた。LZH には ZIP の UTF-8 フラグに
-    /// 相当するものが無く、「読めた」は根拠にならない（#1283 が ZIP で出した結論）。
+    /// The old implementation was "use it if it can first be read as UTF-8", so even in a CP932
+    /// archive only the byte sequences valid as UTF-8 were read differently. LZH has nothing
+    /// equivalent to ZIP's UTF-8 flag, and "it could be read" is no grounds (the conclusion
+    /// #1283 reached for ZIP).
     #[test]
     fn test_decode_path_bytes_prefers_the_code_page_over_valid_utf8() {
-        // CP932 の「あ」= 0x82 0xA0。UTF-8 としても妥当な 2 バイト列ではないので、
-        // UTF-8 として妥当かつ CP932 でも読めるものを使う: 0xC2 0xA9（UTF-8 なら ©）。
+        // CP932's `あ` = 0x82 0xA0. That is not a valid 2-byte UTF-8 sequence, so use one that is
+        // valid as UTF-8 and also readable in CP932: 0xC2 0xA9 (© in UTF-8).
         let raw: &[u8] = b"\xc2\xa9.txt";
         assert!(
             std::str::from_utf8(raw).is_ok(),
-            "前提: raw は偶発的に妥当な UTF-8"
+            "premise: raw happens to be valid UTF-8"
         );
 
         assert_eq!(
             decode_path_bytes(raw, &cp932()),
             "ﾂｩ.txt",
-            "CP932 指定なら 0xC2 0xA9 は半角カナ 2 文字として読む"
+            "with CP932 specified, 0xC2 0xA9 is read as 2 half-width katakana"
         );
         assert_eq!(
             decode_path_bytes(raw, &CodePageDecoder::new(CP_UTF8)),
             "©.txt",
-            "UTF-8 を選んだときだけ UTF-8 として読む"
+            "it is read as UTF-8 only when UTF-8 is chosen"
         );
     }
 
     #[test]
     fn test_decode_path_bytes_percent_literal() {
-        // ファイル名に % が含まれる場合: そのまま通過すること（percent decode しない）
+        // When the file name contains %: it must pass through as is (no percent decoding)
         assert_eq!(decode_path_bytes(b"a%2Fb.txt", &cp932()), "a%2Fb.txt");
     }
 
     #[test]
     fn test_decode_path_bytes_dotdot_stripped() {
-        // .. コンポーネントはパストラバーサル防止のため除外
+        // `..` components are excluded to prevent path traversal
         assert_eq!(decode_path_bytes(b"../etc/passwd", &cp932()), "etc/passwd");
     }
 
@@ -1039,7 +1098,7 @@ mod tests {
         assert_eq!(decode_path_bytes(b"./hello.txt", &cp932()), "hello.txt");
     }
 
-    // --- decode_filename_single のユニットテスト ---
+    // --- Unit tests of decode_filename_single ---
 
     #[test]
     fn test_decode_filename_single_plain() {
@@ -1048,7 +1107,7 @@ mod tests {
 
     #[test]
     fn test_decode_filename_single_separator_replaced() {
-        // パス区切りを含む場合は _ に置換（パストラバーサル防止）
+        // When it contains a path separator it is replaced with _ (to prevent path traversal)
         assert_eq!(decode_filename_single(b"a/b.txt", &cp932()), "a_b.txt");
         assert_eq!(decode_filename_single(b"a\\b.txt", &cp932()), "a_b.txt");
         assert_eq!(decode_filename_single(b"a\xFFb.txt", &cp932()), "a_b.txt");
@@ -1056,17 +1115,19 @@ mod tests {
 
     #[test]
     fn test_decode_filename_single_cp932_0x5c_preserved() {
-        // CP932「表」(0x95 0x5C) の後続バイト 0x5C は _ に置換されてはいけない
-        let bytes: &[u8] = &[0x95, 0x5C, 0x2E, 0x74, 0x78, 0x74]; // 表.txt
+        // The trail byte 0x5C of CP932 `表` (0x95 0x5C) must not be replaced with _
+        let bytes: &[u8] = &[0x95, 0x5C, 0x2E, 0x74, 0x78, 0x74]; // `表.txt`
         assert_eq!(decode_filename_single(bytes, &cp932()), "表.txt");
     }
 
-    /// ファイル名単体の置換規則も選ばれたコードページに追随する（`decode_path_bytes` と同じ穴）。
+    /// The replacement rule for a lone file name also follows the chosen code page (the same hole
+    /// as `decode_path_bytes`).
     ///
-    /// **`'_'` を含むかでは測らない。** 置換してしまった `0x5F` が先行バイトの後続として
-    /// 別の 1 文字に化けると、結果に `'_'` は現れず「置換していない」と見分けが付かない
-    /// （変異検証で実際に緑のまま通った）。置換が起きていないことは**バイト列をそのまま
-    /// 復号した結果と一致するか**で見る。
+    /// **Do not measure by whether it contains `'_'`.** If a replaced `0x5F` becomes a different
+    /// single character as the trail of a lead byte, no `'_'` appears in the result and it cannot
+    /// be told apart from "not replaced" (it actually passed green under mutation testing). That
+    /// no replacement happened is checked by **whether it matches the result of decoding the byte
+    /// sequence as is**.
     #[test]
     fn test_decode_filename_single_replacement_follows_the_code_page() {
         let bytes: &[u8] = &[0xA8, 0x5C, b'a'];
@@ -1078,21 +1139,21 @@ mod tests {
                 "{}_a",
                 crate::infrastructure::code_page::decode(&[0xA8], 932)
             ),
-            "CP932 では 0x5C は単独の区切り＝ _ へ置換"
+            "in CP932 0x5C is a standalone separator = replaced with _"
         );
 
         let gbk = CodePageDecoder::new(936);
         assert_eq!(
             decode_filename_single(bytes, &gbk),
             gbk.decode(bytes),
-            "GBK では 0xA8 0x5C で 1 文字＝置換せずそのまま復号すべき"
+            "in GBK 0xA8 0x5C is 1 character = it should be decoded as is without replacement"
         );
     }
 
-    // --- 書庫単位のエンコーディング指定（#1633） ---
+    // --- Per-archive encoding setting (#1633) ---
 
-    /// MS-DOS / LZH の CRC16（多項式 0xA001）。組み立てたヘッダーに正しい値を入れるためだけの
-    /// 実装で、`delharc` が読み飛ばさないようにする。
+    /// The CRC16 of MS-DOS / LZH (polynomial 0xA001). An implementation only for putting the
+    /// correct value in assembled headers, so that `delharc` does not skip them.
     fn crc16(data: &[u8]) -> u16 {
         let mut crc: u16 = 0;
         for &byte in data {
@@ -1108,20 +1169,23 @@ mod tests {
         crc
     }
 
-    /// **生バイトの名前**を 1 件だけ持つ level 0（無圧縮 `-lh0-`）の LZH を組み立てる。
+    /// Builds a level 0 (uncompressed `-lh0-`) LZH that has just one **raw-byte name**.
     ///
-    /// コミット済みの `test.lzh` は ASCII 名しか持たず、コードページを変えても表示が変わらない
-    /// ——名前の復号を provider 越しに見るには、2 バイト文字の名前を持つ書庫がここで要る。
+    /// The committed `test.lzh` has only ASCII names, and the display does not change even when
+    /// the code page is changed — to see name decoding through the provider, an archive with a
+    /// name containing two-byte characters is needed here.
     ///
-    /// level 0 ヘッダー: `[0]`=ヘッダーサイズ（`[2]` 以降の長さ） `[1]`=チェックサム
-    /// `[2..7]`=圧縮法 `[7..11]`=圧縮後サイズ `[11..15]`=元サイズ `[15..19]`=MS-DOS 日時
-    /// `[19]`=属性 `[20]`=レベル `[21]`=名前長 `[22..]`=名前 + データの CRC16。
+    /// level 0 header: `[0]`=header size (the length from `[2]` on) `[1]`=checksum
+    /// `[2..7]`=compression method `[7..11]`=compressed size `[11..15]`=original size
+    /// `[15..19]`=MS-DOS date-time `[19]`=attributes `[20]`=level `[21]`=name length
+    /// `[22..]`=name + the data's CRC16.
     fn build_lzh_with_raw_name(raw_name: &[u8], body: &[u8]) -> Vec<u8> {
         build_lzh(&[(raw_name, body)])
     }
 
-    /// level 0（無圧縮 `-lh0-`）のエントリを並べた LZH を組み立てる（複数エントリ版）。
-    /// 走査の失敗・キャンセル境界のテストは、本文の読み飛ばしを挟む 2 件以上の書庫が要る。
+    /// Builds an LZH lining up level 0 (uncompressed `-lh0-`) entries (the multi-entry version).
+    /// Tests of scan failures and cancel boundaries need an archive of 2 or more entries with a
+    /// body skip in between.
     fn build_lzh(entries: &[(&[u8], &[u8])]) -> Vec<u8> {
         let mut archive: Vec<u8> = Vec::new();
         for (raw_name, body) in entries {
@@ -1129,9 +1193,9 @@ mod tests {
             header.extend_from_slice(b"-lh0-");
             header.extend_from_slice(&(body.len() as u32).to_le_bytes());
             header.extend_from_slice(&(body.len() as u32).to_le_bytes());
-            header.extend_from_slice(&0u16.to_le_bytes()); // 時刻
-            header.extend_from_slice(&0u16.to_le_bytes()); // 日付
-            header.push(0x20); // 属性
+            header.extend_from_slice(&0u16.to_le_bytes()); // time
+            header.extend_from_slice(&0u16.to_le_bytes()); // date
+            header.push(0x20); // attributes
             header.push(0x00); // level 0
             header.push(raw_name.len() as u8);
             header.extend_from_slice(raw_name);
@@ -1142,30 +1206,38 @@ mod tests {
             archive.extend_from_slice(&header);
             archive.extend_from_slice(body);
         }
-        archive.push(0x00); // 終端（ヘッダーサイズ 0）
+        archive.push(0x00); // terminator (header size 0)
         archive
     }
 
-    /// level 1 / level 2 のヘッダーを持つ LZH を組み立てる（#2159）。`method` は圧縮法の
-    /// 識別子（`b"-lh5-"` など）で、**本文は復号しないので中身は何でもよい**——一覧の走査は
-    /// 圧縮法に依らず `Take(compressed_size)` を読み飛ばすだけで、復号器はヘッダー直後に
-    /// 作られるが先読みしない。その前提（`body_end_of` の等式）を圧縮法を宣言した書庫で見る。
+    /// Builds an LZH with level 1 / level 2 headers (#2159). `method` is the identifier of the
+    /// compression method (such as `b"-lh5-"`), and **the body is not decoded, so its contents
+    /// can be anything** — the listing scan only skips `Take(compressed_size)` regardless of the
+    /// compression method, and the decoder is created right after the header but does not read
+    /// ahead. That premise (the equation of `body_end_of`) is checked on archives that declare a
+    /// compression method.
     ///
-    /// `delharc` の `LhaHeader::read` が読む順のとおりに並べる（`header/parser.rs`）:
-    /// - level 1: `[0]`=ヘッダーサイズ `[1]`=チェックサム `[2..21]`=基本 19 B（圧縮法・圧縮後
-    ///   サイズ・元サイズ・日時・属性・level）`[21]`=名前長・名前・CRC16・OS 種別・**次ヘッダー
-    ///   サイズ u16**（ヘッダーサイズはここまでを数える）・拡張ヘッダー列（各: 種別 1 B + データ +
-    ///   次サイズ u16）。**圧縮後サイズには
-    ///   拡張ヘッダーの総バイト数を含める**（skip size。`delharc` が引いた値を `Take` に渡す）。
-    ///   チェックサムは `[2..]` から次ヘッダーサイズ u16 まで（拡張ヘッダーは含まない）。
-    /// - level 2: `[0..2]`=ヘッダー全長 u16・基本 19 B・CRC16・OS 種別・次ヘッダーサイズ u16・
-    ///   拡張ヘッダー列・**パディング 1 B**（全長を「読んだ量 + 1」にすると `delharc` がそこで
-    ///   1 B 読む分岐に入る）。名前は拡張ヘッダー `0x01` に置く（基本ヘッダーに名前欄が無い）。
+    /// Laid out in the order `delharc`'s `LhaHeader::read` reads (`header/parser.rs`):
+    /// - level 1: `[0]`=header size `[1]`=checksum `[2..21]`=the basic 19 B (compression method,
+    ///   compressed size, original size, date-time, attributes, level) `[21]`=name length, name,
+    ///   CRC16, OS type, **next-header size u16** (the header size counts up to here), and the
+    ///   sequence of extended headers (each: type 1 B + data + next size u16). **The compressed
+    ///   size includes the total bytes of the extended headers** (the skip size; `delharc` passes
+    ///   the value after subtracting them to `Take`). The checksum covers from `[2..]` to the
+    ///   next-header size u16 (not including the extended headers).
+    /// - level 2: `[0..2]`=total header length u16, the basic 19 B, CRC16, OS type, next-header
+    ///   size u16, the sequence of extended headers, and **1 B of padding** (making the total
+    ///   length "amount read + 1" takes the branch where `delharc` reads 1 B there). The name goes
+    ///   in extended header `0x01` (the basic header has no name field).
     fn build_lzh_at(level: u8, method: &[u8; 5], entries: &[(&[u8], &[u8])]) -> Vec<u8> {
-        assert!(level == 1 || level == 2, "level 0 は build_lzh、3 は未対応");
+        assert!(
+            level == 1 || level == 2,
+            "use build_lzh for level 0; level 3 is unsupported"
+        );
         let mut archive: Vec<u8> = Vec::new();
         for (raw_name, body) in entries {
-            // 拡張ヘッダー: level 1 は MS-DOS 属性（0x40）、level 2 はファイル名（0x01）。
+            // Extended header: for level 1 the MS-DOS attributes (0x40), for level 2 the file
+            // name (0x01).
             let mut ext: Vec<u8> = Vec::new();
             if level == 1 {
                 ext.push(0x40);
@@ -1174,7 +1246,7 @@ mod tests {
                 ext.push(0x01);
                 ext.extend_from_slice(raw_name);
             }
-            ext.extend_from_slice(&0u16.to_le_bytes()); // 次ヘッダーサイズ 0（最後）
+            ext.extend_from_slice(&0u16.to_le_bytes()); // next-header size 0 (the last)
 
             let compressed = if level == 1 {
                 body.len() + ext.len()
@@ -1185,21 +1257,21 @@ mod tests {
             base.extend_from_slice(method);
             base.extend_from_slice(&(compressed as u32).to_le_bytes());
             base.extend_from_slice(&(body.len() as u32).to_le_bytes());
-            base.extend_from_slice(&0u32.to_le_bytes()); // 日時
-            base.push(0x20); // 属性
+            base.extend_from_slice(&0u32.to_le_bytes()); // date-time
+            base.push(0x20); // attributes
             base.push(level);
             if level == 1 {
                 base.push(raw_name.len() as u8);
                 base.extend_from_slice(raw_name);
             }
             base.extend_from_slice(&crc16(body).to_le_bytes());
-            base.push(b'M'); // OS 種別
+            base.push(b'M'); // OS type
             base.extend_from_slice(&(ext.len() as u16).to_le_bytes());
 
             if level == 1 {
-                // ヘッダーサイズ = `[2..]` の基本部の長さ（次ヘッダーサイズ u16 まで含む。
-                // `delharc` は「先頭 2 B を含めて読んだ量」と比べるので、ここが 2 少ないと
-                // "wrong header size"）。
+                // Header size = the length of the basic part from `[2..]` (including up to the
+                // next-header size u16). `delharc` compares it with "the amount read including
+                // the first 2 B", so if this is 2 short it gives "wrong header size".
                 archive.push(base.len() as u8);
                 archive.push(base.iter().fold(0u8, |acc, b| acc.wrapping_add(*b)));
                 archive.extend_from_slice(&base);
@@ -1209,15 +1281,15 @@ mod tests {
                 archive.extend_from_slice(&(total as u16).to_le_bytes());
                 archive.extend_from_slice(&base);
                 archive.extend_from_slice(&ext);
-                archive.push(0x00); // パディング
+                archive.push(0x00); // padding
             }
             archive.extend_from_slice(body);
         }
-        archive.push(0x00); // 終端
+        archive.push(0x00); // terminator
         archive
     }
 
-    /// 「表.txt」（CP932）の名前を持つ書庫を一時ディレクトリへ書き出す。
+    /// Writes an archive with the name `表.txt` (CP932) to a temporary directory.
     fn sjis_archive(dir: &std::path::Path) -> (std::path::PathBuf, Vec<u8>) {
         let mut raw = SJIS_HYOU.to_vec();
         raw.extend_from_slice(b".txt");
@@ -1235,11 +1307,11 @@ mod tests {
             .collect()
     }
 
-    /// **CP932 の「表」で終わる空ファイルはファイルのまま**（delharc 0.8、#2767）。
+    /// **An empty file ending in CP932 `表` stays a file** (delharc 0.8, #2767).
     ///
-    /// level 0・`-lh0-`・サイズ 0 で名前の生バイト末尾が 0x5C（「表」の 2 バイト目）。
-    /// delharc 0.8 の `LhaHeader::is_directory` はこれをディレクトリと答える
-    /// （前提として表明する）ので、判定をそちらへ戻すとこのテストが落ちる。
+    /// Level 0, `-lh0-`, size 0, and the last raw byte of the name is 0x5C (the 2nd byte of `表`).
+    /// delharc 0.8's `LhaHeader::is_directory` answers that this is a directory (asserted as a
+    /// premise), so this test fails if the decision is moved back to it.
     #[test]
     fn an_empty_file_ending_in_a_0x5c_trail_byte_stays_a_file() {
         let dir = tempfile::tempdir().unwrap();
@@ -1249,7 +1321,7 @@ mod tests {
         let reader = delharc::parse_file(&archive).expect("parse archive");
         assert!(
             reader.header().is_directory(),
-            "前提: delharc はこのエントリをディレクトリと判定する"
+            "premise: delharc judges this entry to be a directory"
         );
 
         let provider =
@@ -1257,13 +1329,14 @@ mod tests {
         let entries = provider.list_entries(&archive, None).expect("list_entries");
         assert_eq!(entries.len(), 1, "{entries:?}");
         assert_eq!(entries[0].path, "表");
-        assert!(!entries[0].is_dir, "空ファイルがディレクトリに化けた");
+        assert!(!entries[0].is_dir, "the empty file turned into a directory");
     }
 
-    /// **LZH の既定は設定 `zip_filename_encoding` ではなく CP932**（#1633 / 案 A）。
+    /// **The LZH default is CP932, not the setting `zip_filename_encoding`** (#1633 / option A).
     ///
-    /// 閲覧者の環境が CP1252 でも、LZH の名前は CP932 として読む。ここが設定値へ落ちると、
-    /// 非日本語環境では従来（Shift_JIS 決め打ち）読めていた書庫が既定で化ける。
+    /// Even if the viewer's environment is CP1252, LZH names are read as CP932. If this fell back
+    /// to the setting value, then in a non-Japanese environment archives that used to be readable
+    /// (with Shift_JIS hardcoded) would be garbled by default.
     #[test]
     fn the_setting_does_not_override_the_lzh_default() {
         let dir = tempfile::tempdir().unwrap();
@@ -1280,7 +1353,8 @@ mod tests {
         );
     }
 
-    /// 書庫ごとの指定が一覧まで届き、解除で既定へ戻る（#1502 の基盤 × LZH）。
+    /// A per-archive setting reaches the listing, and clearing it returns to the default (the
+    /// foundation of #1502 × LZH).
     #[test]
     fn a_per_archive_override_changes_the_listed_names() {
         let dir = tempfile::tempdir().unwrap();
@@ -1299,24 +1373,29 @@ mod tests {
             via_big5,
             vec![decode_path_bytes(&raw, &CodePageDecoder::new(950))]
         );
-        assert_ne!(via_big5, vec!["表.txt".to_string()], "指定が効いていない");
+        assert_ne!(
+            via_big5,
+            vec!["表.txt".to_string()],
+            "the setting has no effect"
+        );
         assert!(
             !via_big5[0].contains('/'),
-            "Big5 でも 0x95 は先行バイト＝分割してはいけない: {via_big5:?}"
+            "in Big5 too 0x95 is a lead byte = it must not be split: {via_big5:?}"
         );
 
         encoding.set_override(&archive, None);
         assert_eq!(
             listed_paths(&provider, &archive),
             vec!["表.txt".to_string()],
-            "解除で LZH の既定へ戻る"
+            "clearing it returns to the LZH default"
         );
     }
 
-    /// **申告した既定と、実際に復号に使う値は同じ**（#1633）。
+    /// **The declared default and the value actually used for decoding are the same** (#1633).
     ///
-    /// ポップアップの「既定」表示はこの申告を出す。片方だけ別の値を見ると「既定 (932)」と
-    /// 出しながら別のコードページで読む状態になり、利用者は何を選び直せばよいか判断できない。
+    /// The popup's "Default" display shows this declaration. If only one side saw a different
+    /// value, it would read with another code page while showing "Default (932)", and the user
+    /// could not judge what to choose again.
     #[test]
     fn the_declared_default_is_the_one_actually_used() {
         let dir = tempfile::tempdir().unwrap();
@@ -1328,12 +1407,13 @@ mod tests {
             assert_eq!(
                 listed_paths(&provider, &archive),
                 vec![decode_path_bytes(&raw, &CodePageDecoder::new(code_page))],
-                "CP{code_page} の申告と復号がずれている"
+                "the declaration and the decoding of CP{code_page} have diverged"
             );
         }
     }
 
-    /// 読み出しは**一覧に出た名前**で引ける（列挙と `read_entry` が同じ復号器を使う）。
+    /// Reading can look up **the name that appeared in the listing** (the listing and
+    /// `read_entry` use the same decoder).
     #[test]
     fn read_entry_finds_the_name_as_listed() {
         let dir = tempfile::tempdir().unwrap();
@@ -1354,14 +1434,15 @@ mod tests {
         assert_eq!(
             provider
                 .read_entry(&archive, Path::new(&listed[0]), None)
-                .expect("指定後も一覧の名前で開けるべき"),
+                .expect("should open by the listed name even after the setting"),
             b"body"
         );
     }
 
-    // --- LzhArchiveProvider の統合テスト ---
+    // --- Integration tests of LzhArchiveProvider ---
 
-    /// LZH はファイル名の文字コードを書庫の中に持たないので、書庫ごとの指定が効く（#1633）。
+    /// LZH does not hold the file name encoding inside the archive, so the per-archive setting
+    /// takes effect (#1633).
     #[test]
     fn test_lzh_uses_filename_code_page() {
         assert!(LzhArchiveProvider::default().uses_filename_code_page());
@@ -1376,15 +1457,15 @@ mod tests {
         assert!(!provider.supports(Path::new("file.zip")));
     }
 
-    /// 全エントリをフラットに列挙する。ヘッダーの格納順そのままで、
-    /// ディレクトリエントリは含まれない（`test_lzh_implicit_directories` を参照）。
+    /// Lists all entries flat. In the header storage order as is, and directory entries are not
+    /// included (see `test_lzh_implicit_directories`).
     #[test]
     fn test_lzh_list_entries() {
         let entries = LzhArchiveProvider::default()
             .list_entries(&fixture_path(), None)
             .unwrap();
 
-        // list_entries の name はルートからのフルパス（= path と同値）。
+        // The name of list_entries is the full path from the root (the same value as path).
         assert_eq!(
             summarize(&entries),
             vec![
@@ -1412,7 +1493,7 @@ mod tests {
             .list_directory(&fixture_path(), Path::new(""), None)
             .unwrap();
 
-        // ルート直下はディレクトリが先、その中で名前順。
+        // Directly under the root, directories come first, and by name within each.
         assert_eq!(
             summarize(&entries),
             vec![
@@ -1437,7 +1518,8 @@ mod tests {
             .list_directory(&path, Path::new(SUBDIR), None)
             .unwrap();
 
-        // list_directory の name は直下のエントリ名だけ、path はルートからのフルパス。
+        // The name of list_directory is only the entry name directly under it; path is the full
+        // path from the root.
         assert_eq!(
             summarize(&sub),
             vec![(
@@ -1449,8 +1531,8 @@ mod tests {
             )]
         );
 
-        // LZH は全エントリのパスを前方一致で絞り込むだけなので、存在しないディレクトリは
-        // 空になる（ISO のようにエラーにはならない）。照合は大文字小文字を区別する。
+        // LZH only narrows the paths of all entries by prefix match, so a nonexistent directory
+        // becomes empty (it is not an error as in ISO). Matching is case-sensitive.
         assert!(
             provider
                 .list_directory(&path, Path::new("no_such_dir"), None)
@@ -1477,11 +1559,12 @@ mod tests {
         let path = fixture_path();
         let provider = LzhArchiveProvider::default();
 
-        // ルート直下のファイル・暗黙ディレクトリ・その配下のファイルをそれぞれ明示的に見る。
+        // Look explicitly at a file directly under the root, an implicit directory, and a file
+        // inside it.
         for entry_path in [ROOT_FILE, SUBDIR, INNER_PATH] {
             assert!(
                 provider.exists(&path, Path::new(entry_path), None).unwrap(),
-                "{entry_path} はフィクスチャに存在する"
+                "{entry_path} exists in the fixture"
             );
         }
 
@@ -1490,18 +1573,19 @@ mod tests {
             !provider
                 .exists(&path, Path::new(&format!("{SUBDIR}/{MISSING}")), None)
                 .unwrap(),
-            "親ディレクトリが存在しても、その配下に無い名前は存在しない"
+            "a name that is not under an existing parent directory does not exist"
         );
         assert!(
             !provider
                 .exists(&path, Path::new(&SUBDIR[..SUBDIR.len() - 1]), None)
                 .unwrap(),
-            "パスは前方一致ではなくコンポーネント単位で一致すべき"
+            "a path should match by component, not by prefix"
         );
     }
 
-    /// LZH はディレクトリエントリを持たないため、子のパスから親ディレクトリを導く。
-    /// 「列挙には現れないが、ディレクトリとしては見える」ことがこの契約の中身。
+    /// LZH has no directory entries, so parent directories are derived from the paths of their
+    /// children. The content of this contract is "it does not appear in the listing, but it is
+    /// visible as a directory".
     #[test]
     fn test_lzh_implicit_directories() {
         let path = fixture_path();
@@ -1510,7 +1594,7 @@ mod tests {
         let entries = provider.list_entries(&path, None).unwrap();
         assert!(
             !entries.iter().any(|e| e.is_dir || e.path == SUBDIR),
-            "フィクスチャは明示的なディレクトリエントリを持たない: {:?}",
+            "the fixture has no explicit directory entry: {:?}",
             summarize(&entries)
         );
 
@@ -1523,20 +1607,21 @@ mod tests {
         assert_eq!(
             dirs,
             vec![SUBDIR],
-            "{INNER_PATH} のパスから {SUBDIR} を導くべき"
+            "{SUBDIR} should be derived from the path {INNER_PATH}"
         );
 
         assert!(
             provider.exists(&path, Path::new(SUBDIR), None).unwrap(),
-            "暗黙ディレクトリも存在するものとして扱うべき"
+            "an implicit directory should also be treated as existing"
         );
     }
 
-    /// エントリ内容を最後まで展開する。
+    /// Extracts the entry's contents to the end.
     ///
-    /// このテストは `feature = "file-viewer"` で囲まれていたが、`read_entry` はネストした
-    /// アーカイブの取り出しにも使うため常時コンパイルされる（`ArchiveProvider::read_entry`
-    /// の doc を参照）。CI は既定 feature で走るので、ゲートしたままでは検証されない（#709）。
+    /// This test used to be wrapped in `feature = "file-viewer"`, but `read_entry` is also used
+    /// to take out nested archives, so it is always compiled (see the doc of
+    /// `ArchiveProvider::read_entry`). CI runs with the default features, so it would not be
+    /// verified if it stayed gated (#709).
     #[test]
     fn test_lzh_read_entry() {
         let path = fixture_path();
@@ -1559,41 +1644,44 @@ mod tests {
             provider
                 .read_entry(&path, Path::new(MISSING), None)
                 .is_err(),
-            "存在しないエントリの読み取りはエラーにすべき"
+            "reading a nonexistent entry should be an error"
         );
         assert!(
             provider.read_entry(&path, Path::new(SUBDIR), None).is_err(),
-            "暗黙ディレクトリはファイルとして読めない"
+            "an implicit directory cannot be read as a file"
         );
     }
 
-    // --- 読み口（`ArchiveSource`）の失敗の分類とキャンセル境界（#2149） ---
+    // --- Classification of reader (`ArchiveSource`) failures and cancel boundaries (#2149) ---
 
     use crate::infrastructure::local_filesystem::archive_source::testing::Script;
     use std::sync::atomic::Ordering;
     use windows::Win32::Foundation::ERROR_UNEXP_NET_ERR;
 
-    /// 64 KiB の本文 1 件（`big.bin`）の無圧縮 LZH。`(本文, 書庫のバイト列)`。
-    /// 本文が書庫の大半を占めるので、位置 `len / 2` は本文の中に落ちる。
+    /// An uncompressed LZH with one 64 KiB body (`big.bin`). `(body, the archive's bytes)`.
+    /// The body takes up most of the archive, so the position `len / 2` falls inside the body.
     fn big_lzh() -> (Vec<u8>, Vec<u8>) {
         let content: Vec<u8> = (0..64 * 1024u32).map(|i| (i % 251) as u8).collect();
         let bytes = build_lzh(&[(b"big.bin", &content[..])]);
         (content, bytes)
     }
 
-    /// `Script` を読み口にして `open_lzh_with` で開く（tar の `open_scripted_tar_gz` と同形）。
+    /// Opens with `open_lzh_with` using a `Script` as the reader (the same shape as tar's
+    /// `open_scripted_tar_gz`).
     fn open_scripted_lzh(script: Script) -> OpenedLzh<Counted<ArchiveSource<'static, Script>>> {
         let source = ArchiveSource::with_opener(script, std::time::Duration::ZERO, None)
-            .expect("open は成功する");
-        open_lzh_with(source).expect("先頭のヘッダーは読み口が失敗する前に読める")
+            .expect("open succeeds");
+        open_lzh_with(source).expect("the first header can be read before the reader fails")
     }
 
-    /// 走査を伴う操作。読み口を消費するので値で受け取る関数ポインタで持つ。
+    /// An operation that involves a scan. It consumes the reader, so it is held as a function
+    /// pointer that takes it by value.
     type ScriptedWalk =
         fn(OpenedLzh<Counted<ArchiveSource<'static, Script>>>) -> Result<usize, AppError>;
 
-    /// **開けない書庫は `ArchiveError` ではなく `Io`（`raw_os_error` 付き）として返る**。
-    /// `ArchiveSource::open` の失敗は `File::open` の `io::Error` そのもの。5 入口すべてで見る。
+    /// **An archive that cannot be opened is returned as `Io` (with `raw_os_error`), not
+    /// `ArchiveError`.** The failure of `ArchiveSource::open` is `File::open`'s `io::Error`
+    /// itself. Checked at all 5 entry points.
     #[test]
     fn opening_a_missing_archive_is_reported_as_io() {
         let provider = LzhArchiveProvider::default();
@@ -1623,18 +1711,20 @@ mod tests {
             ),
         ];
         for (label, result) in attempts {
-            let err = result.expect_err(&format!("{label}: 存在しない書庫で成功した"));
+            let err = result.expect_err(&format!("{label}: succeeded on a nonexistent archive"));
             assert!(
                 matches!(&err, AppError::Io(e) if e.raw_os_error().is_some()),
-                "{label}: raw_os_error 付きの Io 以外で戻った: {err:?}"
+                "{label}: returned something other than an Io with raw_os_error: {err:?}"
             );
         }
     }
 
-    /// **先頭のヘッダーを読む段階で読み口が再開し切れなくても `Io` として返る**。tar の
-    /// `open_tar_with` は復号器を組むだけで読まないが、lzh は `LhaDecodeReader::begin_new` が
-    /// ここで先頭のヘッダーを読むので、`open_lzh_with` の `map_err` は走査ループとは別の
-    /// 分類点になる（セルフレビュー medium）。ここだけ `ArchiveError(e.to_string())` に戻す変異で落ちる。
+    /// **Even if the reader cannot fully resume at the stage of reading the first header, `Io`
+    /// is returned.** tar's `open_tar_with` only builds the decoder and does not read, but in lzh
+    /// `LhaDecodeReader::begin_new` reads the first header here, so the `map_err` of
+    /// `open_lzh_with` is a classification point separate from the scan loop (self-review
+    /// medium). It fails under a mutation that returns only this one to
+    /// `ArchiveError(e.to_string())`.
     #[test]
     fn a_source_failure_while_opening_is_reported_as_io() {
         let (_content, bytes) = big_lzh();
@@ -1643,40 +1733,41 @@ mod tests {
             script.schedule_read_failure(0, ERROR_UNEXP_NET_ERR.0 as i32);
         }
         let source = ArchiveSource::with_opener(script, std::time::Duration::ZERO, None)
-            .expect("open 自体は成功する（失敗するのは read）");
+            .expect("open itself succeeds (what fails is read)");
         let err = open_lzh_with(source)
             .err()
-            .expect("読み口が失敗し続けているのに先頭のヘッダーが読めてしまった");
+            .expect("the first header could be read though the reader keeps failing");
         assert!(
             matches!(&err, AppError::Io(e) if e.raw_os_error() == Some(ERROR_UNEXP_NET_ERR.0 as i32)),
-            "Io(59) ではなく別の分類で戻った: {err:?}"
+            "returned with a class other than Io(59): {err:?}"
         );
     }
 
-    /// 対照: **lzh でないファイルは `ArchiveError`**。`delharc::parse_file` 経由だった頃は
-    /// `HeaderParse` が `io::Error(InvalidData)` に畳まれて `Io` で出ていた（rar の
-    /// `a_non_rar_file_is_still_an_archive_error` と同じ対照）。読み口の記録が無い失敗を
-    /// `Io` にする変異で落ちる。
+    /// Control: **a file that is not an lzh is `ArchiveError`.** In the days of going through
+    /// `delharc::parse_file`, `HeaderParse` was folded into `io::Error(InvalidData)` and came out
+    /// as `Io` (the same control as rar's `a_non_rar_file_is_still_an_archive_error`). It fails
+    /// under a mutation that makes a failure with no reader record `Io`.
     #[test]
     fn a_non_lzh_file_is_an_archive_error() {
         let dir = tempfile::tempdir().expect("tempdir");
         let not_lzh = dir.path().join("plain.lzh");
-        // 先頭バイトをヘッダー長と読んでも足りるだけの長さにして、EOF ではなく解析で落とす。
+        // Make it long enough that reading the first byte as the header length is not short, so
+        // that it fails in parsing rather than at EOF.
         std::fs::write(&not_lzh, vec![b'x'; 512]).expect("write");
 
         let err = LzhArchiveProvider::default()
             .exists(&not_lzh, Path::new("hello.txt"), None)
-            .expect_err("lzh でないファイルで成功した");
+            .expect_err("succeeded on a file that is not an lzh");
         assert!(
             matches!(err, AppError::ArchiveError(_)),
-            "ArchiveError 以外で戻った: {err:?}"
+            "returned something other than ArchiveError: {err:?}"
         );
     }
 
-    // --- 空の書庫（#2161） ---
+    // --- Empty archives (#2161) ---
 
-    /// `bytes` を `.lzh` として置き、5 入口すべてが「エントリ 0 件の書庫」として答えることを見る。
-    /// `label` は失敗時にどちらの形（終端バイトのみ / 0 バイト）かを示す。
+    /// Places `bytes` as a `.lzh` and checks that all 5 entry points answer as an "archive with 0
+    /// entries". `label` shows, on failure, which form it was (terminator byte only / 0 bytes).
     fn assert_empty_archive(label: &str, bytes: &[u8]) {
         let provider = LzhArchiveProvider::default();
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1686,29 +1777,29 @@ mod tests {
 
         let listed = provider
             .list_entries(&path, None)
-            .unwrap_or_else(|e| panic!("{label}: list_entries が失敗した: {e:?}"));
+            .unwrap_or_else(|e| panic!("{label}: list_entries failed: {e:?}"));
         assert!(
             listed.is_empty(),
-            "{label}: 空の書庫に項目が出た: {listed:?}"
+            "{label}: an item appeared in an empty archive: {listed:?}"
         );
         let root = provider
             .list_directory(&path, Path::new(""), None)
-            .unwrap_or_else(|e| panic!("{label}: list_directory が失敗した: {e:?}"));
+            .unwrap_or_else(|e| panic!("{label}: list_directory failed: {e:?}"));
         assert!(
             root.is_empty(),
-            "{label}: 空の書庫のルートに項目が出た: {root:?}"
+            "{label}: an item appeared in the root of an empty archive: {root:?}"
         );
         assert!(
             provider
                 .exists(&path, Path::new(""), None)
-                .unwrap_or_else(|e| panic!("{label}: exists(ルート) が失敗した: {e:?}")),
-            "{label}: 書庫のルートは在る"
+                .unwrap_or_else(|e| panic!("{label}: exists(root) failed: {e:?}")),
+            "{label}: the archive's root exists"
         );
         assert!(
             !provider
                 .exists(&path, child, None)
-                .unwrap_or_else(|e| panic!("{label}: exists(子) が失敗した: {e:?}")),
-            "{label}: 空の書庫に子が在ると答えた"
+                .unwrap_or_else(|e| panic!("{label}: exists(child) failed: {e:?}")),
+            "{label}: answered that a child exists in an empty archive"
         );
         for (entry, result) in [
             ("read_entry", provider.read_entry(&path, child, None)),
@@ -1717,37 +1808,40 @@ mod tests {
                 provider.read_entry_bounded(&path, child, 16, None),
             ),
         ] {
-            let err = result.expect_err(&format!("{label}: {entry} が空の書庫で成功した"));
+            let err = result.expect_err(&format!("{label}: {entry} succeeded on an empty archive"));
             assert!(
                 matches!(&err, AppError::ArchiveError(ErrorDetail::Raw(m)) if m.contains("Entry not found")),
-                "{label}: {entry} が「見つからない」以外で戻った: {err:?}"
+                "{label}: {entry} returned something other than \"not found\": {err:?}"
             );
         }
     }
 
-    /// **終端バイト `0x00` だけの lzh は「エントリ 0 件の書庫」として開ける。** LHA for UNIX の
-    /// `lha a`（`lhadd.c` の `cmd_add`）は入力を 1 件も読めなくても終端バイトだけを書き出すので
-    /// 実在する形。`LhaDecodeReader::new` はこれを `HeaderParse("a header is missing")` にするので、
-    /// `open_lzh_with` を `new` に戻す変異で `ArchiveError` になって落ちる。
+    /// **An lzh of only the terminator byte `0x00` can be opened as an "archive with 0 entries".**
+    /// LHA for UNIX's `lha a` (`cmd_add` in `lhadd.c`) writes only the terminator byte even if it
+    /// could not read a single input, so it is a form that exists. `LhaDecodeReader::new` turns
+    /// this into `HeaderParse("a header is missing")`, so it fails under a mutation that returns
+    /// `open_lzh_with` to `new`, by becoming an `ArchiveError`.
     #[test]
     fn an_empty_lzh_is_a_listing_of_zero_entries() {
-        assert_empty_archive("終端バイトのみ", &[0x00]);
+        assert_empty_archive("terminator byte only", &[0x00]);
     }
 
-    /// **0 バイトの lzh も空の書庫。** `LhaHeader::read` は先頭の EOF を終端マーカーと同じ
-    /// `Ok(None)` にし（`end_of_walk` が終端バイト無しの EOF を正常終端として受け入れるのと同じ
-    /// 読み方）、LHA for UNIX の `cmd_delete` も `new_archive_size <= 1` を「空」として扱う。
-    /// 0 バイトだけ `ArchiveError` に分ける変更で落ちる（分けるなら根拠をここに書き直すこと）。
+    /// **A 0-byte lzh is also an empty archive.** `LhaHeader::read` makes an EOF at the start
+    /// `Ok(None)` like the terminator marker (the same reading as `end_of_walk` accepting an EOF
+    /// with no terminator byte as a normal end), and LHA for UNIX's `cmd_delete` also treats
+    /// `new_archive_size <= 1` as "empty". It fails under a change that separates only 0 bytes
+    /// into `ArchiveError` (if you do separate it, rewrite the grounds here).
     #[test]
     fn a_zero_byte_lzh_is_also_an_empty_archive() {
-        assert_empty_archive("0 バイト", &[]);
+        assert_empty_archive("0 bytes", &[]);
     }
 
-    /// **対照: 終端マーカーの後ろに何かあるファイルは「空」でなく `ArchiveError`。** ゼロ埋め
-    /// されたコピー途中の `.lzh` がこの形（先頭 `0x00` + 残り 0）で、`begin_new` は後続を見ずに
-    /// `Ok(false)` を返す。そのまま空と答えると `exists(子)` の `Ok(false)` が「確かに無い」の
-    /// 根拠になる（#2139 / #2162 の同型、セルフレビュー medium）。`ensure_nothing_follows` を
-    /// 外す変異で `Ok(vec![])` / `Ok(false)` になって落ちる。
+    /// **Control: a file with something after the terminator marker is an `ArchiveError`, not
+    /// "empty".** A zero-filled `.lzh` that is mid-copy is this form (leading `0x00` + the rest
+    /// 0), and `begin_new` returns `Ok(false)` without looking at what follows. Answering empty as
+    /// is would make `exists(child)`'s `Ok(false)` the basis of "certainly not there" (the same
+    /// type as #2139 / #2162, self-review medium). It fails under a mutation that removes
+    /// `ensure_nothing_follows`, by becoming `Ok(vec![])` / `Ok(false)`.
     #[test]
     fn a_zero_filled_lzh_is_not_an_empty_archive() {
         let provider = LzhArchiveProvider::default();
@@ -1757,23 +1851,24 @@ mod tests {
 
         let err = provider
             .list_entries(&path, None)
-            .expect_err("先頭 0x00 の後ろにデータがあるのに空の一覧として開けた");
+            .expect_err("opened as an empty listing though data follows the leading 0x00");
         assert!(
             matches!(&err, AppError::ArchiveError(ErrorDetail::Raw(m)) if m.contains("follows")),
-            "ArchiveError 以外で戻った: {err:?}"
+            "returned something other than ArchiveError: {err:?}"
         );
         let err = provider
             .exists(&path, Path::new("hello.txt"), None)
-            .expect_err("判別できないファイルで exists が答えた");
+            .expect_err("exists answered for a file that cannot be told apart");
         assert!(
             matches!(err, AppError::ArchiveError(_)),
-            "ArchiveError 以外で戻った: {err:?}"
+            "returned something other than ArchiveError: {err:?}"
         );
     }
 
-    /// **空の書庫でも走査の終端 `end_of_walk` は通る。** 立っているトークンは
-    /// `OperationCancelled` で返る。`has_header` が偽のとき `end_of_walk` を飛ばして
-    /// `Ok(vec![])` / 「見つからない」を先に返す変異で落ちる（どちらも否定側の答え）。
+    /// **Even for an empty archive, the scan's end `end_of_walk` is passed through.** A token that
+    /// is raised comes back as `OperationCancelled`. It fails under a mutation that skips
+    /// `end_of_walk` when `has_header` is false and returns `Ok(vec![])` / "not found" first (both
+    /// are negative answers).
     #[test]
     fn an_empty_lzh_still_honours_cancellation() {
         let provider = LzhArchiveProvider::default();
@@ -1794,125 +1889,140 @@ mod tests {
                     .map(|_| ()),
             ),
         ] {
-            let err = result.expect_err(&format!("{label}: 取り消し済みのトークンで成功した"));
+            let err = result.expect_err(&format!("{label}: succeeded with a canceled token"));
             assert!(
                 matches!(err, AppError::OperationCancelled),
-                "{label}: OperationCancelled 以外で戻った: {err:?}"
+                "{label}: returned something other than OperationCancelled: {err:?}"
             );
         }
     }
 
-    /// **走査中に読み口が再開し切れなければ、`ArchiveError` ではなく `Io` として返る**。
-    /// `delharc` は読み口の `io::Error` を `LhaError::Io` に包み、本文読みでは `io::Error` へ
-    /// 畳み直して返すので、読み口の記録を先に見ないと NAS の瞬断が「書庫が壊れている」に化ける。
-    /// `map_err` を `ArchiveError(e.to_string())` に戻す変異、本文読みの `Io` をそのまま返す
-    /// 変異（`lzh_read_failure_or_io` を外す）で落ちる。
+    /// **If the reader cannot fully resume during a scan, `Io` is returned instead of
+    /// `ArchiveError`.** `delharc` wraps the reader's `io::Error` in `LhaError::Io` and, for body
+    /// reads, folds it back into an `io::Error` and returns it, so without checking the reader's
+    /// record first a momentary NAS drop turns into "the archive is broken". It fails under a
+    /// mutation that returns `map_err` to `ArchiveError(e.to_string())`, and one that returns the
+    /// body read's `Io` as is (removing `lzh_read_failure_or_io`).
     #[test]
     fn a_source_failure_while_walking_is_reported_as_io() {
         let (_content, bytes) = big_lzh();
         let walks: [(&str, ScriptedWalk); 4] = [
-            // 本文の読み飛ばし（`next_file` の `discard_to_end`）で落ちる。
+            // Fails while skipping a body (`discard_to_end` of `next_file`).
             ("list_entries", |o| {
                 entries_in(o, &cp932(), None).map(|v| v.len())
             }),
-            // 見つからない名前で末尾まで走らせる——同じく読み飛ばしで落ちる。
+            // Run to the end with a name that is not found — likewise fails while skipping.
             ("exists", |o| {
                 exists_in(o, Path::new("missing.bin"), &cp932(), None).map(usize::from)
             }),
-            ("read_entry(走査)", |o| {
+            ("read_entry(scan)", |o| {
                 read_entry_in(o, Path::new("missing.bin"), u64::MAX, &cp932(), None)
                     .map(|v| v.len())
             }),
-            // 本文そのものの読み取り（`read_prefix`）で落ちる。
-            ("read_entry(本文)", |o| {
+            // Fails in reading the body itself (`read_prefix`).
+            ("read_entry(body)", |o| {
                 read_entry_in(o, Path::new("big.bin"), u64::MAX, &cp932(), None).map(|v| v.len())
             }),
         ];
         for (label, walk) in walks {
             let script = Script::new(bytes.clone());
-            // (初回 + MAX_RETRIES) を超えて失敗し続ける——再開しても最後には諦める。
+            // Keep failing beyond (first attempt + MAX_RETRIES) — even resuming, it gives up in
+            // the end.
             for _ in 0..10 {
                 script.schedule_read_failure(bytes.len() as u64 / 2, ERROR_UNEXP_NET_ERR.0 as i32);
             }
             let opened = open_scripted_lzh(script);
             let err = walk(opened).expect_err(&format!(
-                "{label}: 読み口が失敗し続けているのに走査できてしまった"
+                "{label}: could scan though the reader keeps failing"
             ));
             assert!(
                 matches!(&err, AppError::Io(e) if e.raw_os_error() == Some(ERROR_UNEXP_NET_ERR.0 as i32)),
-                "{label}: Io(59) ではなく別の分類で戻った: {err:?}"
+                "{label}: returned with a class other than Io(59): {err:?}"
             );
         }
     }
 
-    /// **走査中の一過性の失敗は、開き直して再開すれば普通に読める**。
-    /// 読み口を `ArchiveSource` に載せない（`File` 直読み）変異で落ちる。
+    /// **A transient failure during a scan can be read normally by reopening and resuming.**
+    /// It fails under a mutation that does not put the reader on `ArchiveSource` (reading the
+    /// `File` directly).
     #[test]
     fn a_transient_source_failure_is_retried_while_walking() {
         let (content, bytes) = big_lzh();
 
-        // 一覧: 1 件が見え、開き直しは 1 回。
+        // Listing: 1 entry is visible, and there is 1 reopen.
         let script = Script::new(bytes.clone());
         script.schedule_read_failure(bytes.len() as u64 / 2, ERROR_UNEXP_NET_ERR.0 as i32);
         let opens = script.opens.clone();
         let opened = open_scripted_lzh(script);
-        let entries =
-            entries_in(opened, &cp932(), None).expect("一過性の失敗は再開して一覧できるべき");
+        let entries = entries_in(opened, &cp932(), None)
+            .expect("a transient failure should list by resuming");
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].path, "big.bin");
-        assert_eq!(opens.get(), 2, "list_entries: 初回 + 再開 1 回のはず");
+        assert_eq!(
+            opens.get(),
+            2,
+            "list_entries: should be the first open + 1 resume"
+        );
 
-        // 本文: 読み取り結果が一致し、開き直しは 1 回。
+        // Body: the read result matches, and there is 1 reopen.
         let script = Script::new(bytes.clone());
         script.schedule_read_failure(bytes.len() as u64 / 2, ERROR_UNEXP_NET_ERR.0 as i32);
         let opens = script.opens.clone();
         let opened = open_scripted_lzh(script);
         let read = read_entry_in(opened, Path::new("big.bin"), u64::MAX, &cp932(), None)
-            .expect("一過性の失敗は再開して読めるべき");
+            .expect("a transient failure should read by resuming");
         assert_eq!(read, content);
-        assert_eq!(opens.get(), 2, "read_entry: 初回 + 再開 1 回のはず");
+        assert_eq!(
+            opens.get(),
+            2,
+            "read_entry: should be the first open + 1 resume"
+        );
     }
 
-    /// 対照: **書庫が途中で切れていれば `ArchiveError`**。`delharc` は EOF を自前で
-    /// `LhaError::Io(UnexpectedEof)` に**合成**する（`stub_io::read_exact` / `bitstream`）ので、
-    /// variant で `Io → AppError::Io` に振り分けると切れた書庫が I/O エラーに化ける。読み口の
-    /// 記録が無い `Io` を `AppError::Io` にする変異で落ちる。走査（2 件目のヘッダーの途中で
-    /// 切る）と本文読み（本文の途中で切る）の 2 経路。
+    /// Control: **if the archive is cut in the middle, `ArchiveError`.** `delharc` **synthesizes**
+    /// an EOF into `LhaError::Io(UnexpectedEof)` by itself (`stub_io::read_exact` / `bitstream`),
+    /// so routing `Io → AppError::Io` by variant would turn a cut archive into an I/O error. It
+    /// fails under a mutation that makes an `Io` with no reader record an `AppError::Io`. Two
+    /// routes: the scan (cut in the middle of the 2nd header) and the body read (cut in the
+    /// middle of a body).
     #[test]
     fn a_truncated_archive_is_still_an_archive_error() {
         let provider = LzhArchiveProvider::default();
         let dir = tempfile::tempdir().expect("tempdir");
 
-        // 走査: 2 件目のヘッダーの途中で切る（1 件目のヘッダー 29 B + 本文 100 B + 2 件目の 10 B）。
+        // Scan: cut in the middle of the 2nd header (the 1st header 29 B + body 100 B + 10 B of
+        // the 2nd).
         let two = build_lzh(&[(b"a.bin", &[1u8; 100]), (b"b.bin", &[2u8; 100])]);
         let cut_in_header = dir.path().join("header.lzh");
         std::fs::write(&cut_in_header, &two[..2 + 22 + 5 + 100 + 10]).expect("write");
         let err = provider
             .list_entries(&cut_in_header, None)
-            .expect_err("ヘッダーの途中で切れた書庫の走査が成功した");
+            .expect_err("the scan of an archive cut in the middle of a header succeeded");
         assert!(
             matches!(err, AppError::ArchiveError(_)),
-            "走査: ArchiveError 以外で戻った: {err:?}"
+            "scan: returned something other than ArchiveError: {err:?}"
         );
 
-        // 本文読み: 本文の途中で切る。見つかった側（`Ok(true)`）は走査の終端判定を通らないので、
-        // ここで見るのは `read_prefix` の失敗の分類だけ（一覧側の切断検出は下の 2 本）。
+        // Body read: cut in the middle of a body. The found side (`Ok(true)`) does not go through
+        // the scan's end check, so all that is looked at here is the classification of the
+        // `read_prefix` failure (the truncation detection on the listing side is in the 2 below).
         let (_content, bytes) = big_lzh();
         let cut_in_body = dir.path().join("body.lzh");
         std::fs::write(&cut_in_body, &bytes[..bytes.len() / 2]).expect("write");
         let err = provider
             .read_entry(&cut_in_body, Path::new("big.bin"), None)
-            .expect_err("本文の途中で切れたエントリの読み取りが成功した");
+            .expect_err("reading an entry cut in the middle of a body succeeded");
         assert!(
             matches!(err, AppError::ArchiveError(_)),
-            "本文読み: ArchiveError 以外で戻った: {err:?}"
+            "body read: returned something other than ArchiveError: {err:?}"
         );
     }
 
-    // --- 本文の途中で切れた書庫の検出（rar の #2150 と同形、#2159） ---
+    // --- Detecting an archive cut in the middle of a body (same shape as rar's #2150, #2159) ---
 
-    /// `a.bin`(100 B) / `b.bin`(100 B) の 2 件書庫。level 0 ヘッダーは 2 + 22 + 名前長(5) = 29 B
-    /// なので、各エントリは 129 B、本文の終端は 258、終端バイトを足して 259 B。
+    /// A 2-entry archive of `a.bin` (100 B) / `b.bin` (100 B). A level 0 header is 2 + 22 + name
+    /// length (5) = 29 B, so each entry is 129 B, the end of the bodies is 258, and adding the
+    /// terminator byte gives 259 B.
     const TWO_ENTRY_HEADER: usize = 2 + 22 + 5;
     const TWO_ENTRY_BODY: usize = 100;
     const TWO_ENTRY_STRIDE: usize = TWO_ENTRY_HEADER + TWO_ENTRY_BODY;
@@ -1925,18 +2035,21 @@ mod tests {
         assert_eq!(
             bytes.len(),
             2 * TWO_ENTRY_STRIDE + 1,
-            "fixture の前提が崩れている"
+            "the fixture's premise has broken down"
         );
         bytes
     }
 
-    /// **本文の途中で切れた書庫は部分一覧の `Ok` にならず、`exists` も `Ok(false)` にならない。**
-    /// `delharc` の `next_file` は本文の読み飛ばしで EOF に当たっても `Ok(false)`＝正常終端と
-    /// 読むので、`end_of_walk` の判定を外す変異では `list_entries` が切断位置までの一覧を `Ok`、
-    /// `exists(切断以降の名前)` が `Ok(false)`（「確かに無い」）、`read_entry(同)` が
-    /// "Entry not found" で落ちる。1 件目の本文の途中と 2 件目（最終）の本文の途中の 2 位置。
-    /// 探す名前は切断より後ろのもの（1 件目で切れば `b.bin`、2 件目で切れば無い名前）——
-    /// 切断より前で見つかる側は `Ok(true)` / 本文読みの `UnexpectedEof`（#2149）で、ここの主題ではない。
+    /// **An archive cut in the middle of a body does not become a partial listing `Ok`, and
+    /// `exists` does not become `Ok(false)` either.** `delharc`'s `next_file` reads an EOF hit
+    /// while skipping a body as `Ok(false)` = a normal end, so under a mutation that removes the
+    /// `end_of_walk` check, `list_entries` gives the listing up to the cut as `Ok`,
+    /// `exists(a name after the cut)` gives `Ok(false)` ("certainly not there"), and
+    /// `read_entry(the same)` gives "Entry not found", and it fails. Two positions: in the middle
+    /// of the 1st body and in the middle of the 2nd (last) body. The name searched for is one
+    /// after the cut (`b.bin` if cut in the 1st, a name that does not exist if cut in the 2nd) —
+    /// the side found before the cut is `Ok(true)` / the body read's `UnexpectedEof` (#2149) and
+    /// is not the subject here.
     #[test]
     fn a_body_truncated_lzh_is_an_archive_error_not_a_partial_listing() {
         let provider = LzhArchiveProvider::default();
@@ -1944,12 +2057,12 @@ mod tests {
         let whole = two_entry_lzh();
         let cuts = [
             (
-                "1 件目の本文",
+                "1st entry's body",
                 TWO_ENTRY_HEADER + TWO_ENTRY_BODY / 2,
                 "b.bin",
             ),
             (
-                "2 件目の本文",
+                "2nd entry's body",
                 TWO_ENTRY_STRIDE + TWO_ENTRY_HEADER + TWO_ENTRY_BODY / 2,
                 "c.bin",
             ),
@@ -1973,7 +2086,7 @@ mod tests {
                     "exists",
                     provider
                         .exists(&path, Path::new(beyond), None)
-                        .map(|found| assert!(!found, "切断以降の {beyond} が見つかった")),
+                        .map(|found| assert!(!found, "{beyond} after the cut was found")),
                 ),
                 (
                     "read_entry",
@@ -1984,36 +2097,39 @@ mod tests {
             ];
             for (entry, result) in attempts {
                 let err = result.err().unwrap_or_else(|| {
-                    panic!("{label}で切った書庫の {entry} が Ok で戻った（部分一覧 / 確かに無い）")
+                    panic!("{entry} of the archive cut at the {label} returned Ok (partial listing / certainly not there)")
                 });
                 assert!(
                     matches!(&err, AppError::ArchiveError(ErrorDetail::Raw(m)) if m.contains("truncated")),
-                    "{label}で切った書庫の {entry}: truncated の ArchiveError 以外で戻った: {err:?}"
+                    "{entry} of the archive cut at the {label}: returned something other than a truncated ArchiveError: {err:?}"
                 );
             }
         }
     }
 
-    /// **切断より前に在るエントリの `exists` は `Ok(true)`**（#2160）。見つかった側は `end_of_walk`
-    /// を通らない——一致したヘッダーが読めたことが前の本文が揃っていた証拠で、一致したエントリ
-    /// 自身の本文が切れていても「在る」（`read_entry` が同じエントリを読んで初めて `ArchiveError`）。
-    /// 全列挙してから探す旧形（`list_all_entries` → `any`）や、一致側にも `end_of_walk` を通す
-    /// 変異では `Err(truncated)` になって落ちる。上のテストの `exists(切断以降)` → `Err` と対。
+    /// **`exists` of an entry that is before the cut is `Ok(true)`** (#2160). The found side does
+    /// not go through `end_of_walk` — that the matching header could be read is evidence that the
+    /// previous bodies were complete, and even if the matching entry's own body is cut it is
+    /// "there" (only when `read_entry` reads the same entry does it become an `ArchiveError`). The
+    /// old form that lists everything and then searches (`list_all_entries` → `any`), and a
+    /// mutation that also passes the matching side through `end_of_walk`, give `Err(truncated)` and
+    /// fail. The counterpart of `exists(after the cut)` → `Err` in the test above.
     #[test]
     fn exists_of_an_entry_before_the_cut_is_true() {
         let provider = LzhArchiveProvider::default();
         let dir = tempfile::tempdir().expect("tempdir");
         let whole = two_entry_lzh();
         let cuts: [(&str, usize, &[&str]); 2] = [
-            // 1 件目の本文の途中: a.bin のヘッダーは読めている（本文は切れている）。
+            // In the middle of the 1st body: a.bin's header is readable (the body is cut).
             (
-                "1 件目の本文",
+                "1st entry's body",
                 TWO_ENTRY_HEADER + TWO_ENTRY_BODY / 2,
                 &["a.bin"],
             ),
-            // 2 件目の本文の途中: a.bin は本文も揃い、b.bin はヘッダーだけ読める。
+            // In the middle of the 2nd body: a.bin's body is complete, and only b.bin's header is
+            // readable.
             (
-                "2 件目の本文",
+                "2nd entry's body",
                 TWO_ENTRY_STRIDE + TWO_ENTRY_HEADER + TWO_ENTRY_BODY / 2,
                 &["a.bin", "b.bin"],
             ),
@@ -2025,17 +2141,23 @@ mod tests {
                 let found = provider
                     .exists(&path, Path::new(name), None)
                     .unwrap_or_else(|e| {
-                        panic!("{label}で切った書庫の exists({name}) が Err で戻った: {e:?}")
+                        panic!(
+                            "exists({name}) of the archive cut at the {label} returned Err: {e:?}"
+                        )
                     });
-                assert!(found, "{label}で切った書庫の {name} が見つからない");
+                assert!(
+                    found,
+                    "{name} of the archive cut at the {label} was not found"
+                );
             }
         }
     }
 
-    /// 対照: **本文の終端ちょうどで切れた（終端バイト `0x00` だけ欠けた）書庫は正常として通る。**
-    /// 終端マーカーを書かない正常な書庫と区別できないので検出しない（docs の「検出できない
-    /// 限界」）。同時に判定の off-by-one（`<=` にする変異）を止める——それは終端バイトの無い
-    /// 正常な書庫を全部「切れている」にする。
+    /// Control: **an archive cut exactly at the end of a body (missing only the terminator byte
+    /// `0x00`) passes as normal.** It cannot be told apart from a normal archive that does not
+    /// write a terminator marker, so it is not detected (the "limit that cannot be detected" in the
+    /// docs). At the same time it stops an off-by-one in the check (a mutation making it `<=`) —
+    /// that would make every normal archive without a terminator byte "cut".
     #[test]
     fn a_lzh_cut_exactly_at_the_body_end_is_accepted() {
         let provider = LzhArchiveProvider::default();
@@ -2046,27 +2168,29 @@ mod tests {
 
         let listed: Vec<String> = provider
             .list_entries(&path, None)
-            .expect("終端バイトだけ欠けた書庫は正常として一覧できるべき")
+            .expect("an archive missing only the terminator byte should list as normal")
             .into_iter()
             .map(|e| e.path)
             .collect();
         assert_eq!(listed, ["a.bin", "b.bin"]);
         assert!(
-            !provider
-                .exists(&path, Path::new("c.bin"), None)
-                .expect("終端バイトだけ欠けた書庫の exists は判定できるべき"),
-            "無い名前が見つかった"
+            !provider.exists(&path, Path::new("c.bin"), None).expect(
+                "exists on an archive missing only the terminator byte should be decidable"
+            ),
+            "a name that does not exist was found"
         );
     }
 
-    /// **「ヘッダー直後の累計 + `compressed_size` = 本文の終端」は level 1 / level 2 と圧縮法の
-    /// 宣言があっても成立する。** `end_of_walk` は正常な一覧すべてが通る関門になったので、
-    /// 等式が level 0 `-lh0-` でしか合っていないと、実在する書庫の大半（level 2・`-lh5-`）が
-    /// 「truncated」で開けなくなる（セルフレビュー M1）。level 1 は `delharc` が拡張ヘッダー分を
-    /// 引いた `compressed_size` を `Take` に渡す分岐、level 2 はパディング 1 B を `LhaHeader::read`
-    /// 内で読み切る分岐。`-lh5-` を宣言した本文は一覧では復号されない（復号器はヘッダー直後に
-    /// 作られるが先読みしない）ので、中身は何でもよい。等式が 1 B でもずれると (a) 完全な書庫が
-    /// `Err`、または (c) 終端ちょうどの書庫が `Err` になる。
+    /// **"The cumulative count right after a header + `compressed_size` = the end of the body"
+    /// holds for level 1 / level 2 and with a declared compression method.** `end_of_walk` has
+    /// become a gate that every normal listing passes through, so if the equation held only for
+    /// level 0 `-lh0-`, most archives that exist (level 2, `-lh5-`) would fail to open with
+    /// "truncated" (self-review M1). Level 1 is the branch where `delharc` passes to `Take` a
+    /// `compressed_size` minus the extended headers, and level 2 is the branch where 1 B of
+    /// padding is read through inside `LhaHeader::read`. A body that declares `-lh5-` is not
+    /// decoded in a listing (the decoder is created right after the header but does not read
+    /// ahead), so its contents can be anything. If the equation is off by even 1 B, (a) a complete
+    /// archive becomes `Err`, or (c) an archive cut exactly at the end becomes `Err`.
     #[test]
     fn the_body_end_equation_holds_for_level_1_and_2_headers() {
         let provider = LzhArchiveProvider::default();
@@ -2075,50 +2199,60 @@ mod tests {
         let b: &[u8] = &[2u8; TWO_ENTRY_BODY];
         for level in [1u8, 2u8] {
             let whole = build_lzh_at(level, b"-lh5-", &[(b"a.bin", a), (b"b.bin", b)]);
-            // 1 件目のヘッダーの長さは、1 件だけの書庫の長さから本文と終端バイトを引いて求める。
+            // The length of the 1st header is found by subtracting the body and the terminator
+            // byte from the length of an archive with just one entry.
             let first_header = build_lzh_at(level, b"-lh5-", &[(b"a.bin", a)]).len() - a.len() - 1;
             let label = format!("level {level}");
 
-            // (a) 完全な書庫は 2 件が一覧できる（ヘッダーの組み立てが delharc に通る前提の確認も兼ねる）。
+            // (a) A complete archive lists 2 entries (this also confirms the premise that the
+            // assembled headers pass delharc).
             let complete = dir.path().join(format!("l{level}-complete.lzh"));
             std::fs::write(&complete, &whole).expect("write");
             let listed: Vec<String> = provider
                 .list_entries(&complete, None)
-                .unwrap_or_else(|e| panic!("{label}: 完全な書庫が一覧できない: {e:?}"))
+                .unwrap_or_else(|e| panic!("{label}: a complete archive cannot be listed: {e:?}"))
                 .into_iter()
                 .map(|e| e.path)
                 .collect();
-            assert_eq!(listed, ["a.bin", "b.bin"], "{label}: 完全な書庫の一覧");
+            assert_eq!(
+                listed,
+                ["a.bin", "b.bin"],
+                "{label}: listing of a complete archive"
+            );
 
-            // (b) 1 件目の本文の途中で切ると truncated。
+            // (b) Cutting in the middle of the 1st body gives truncated.
             let cut = dir.path().join(format!("l{level}-cut.lzh"));
             std::fs::write(&cut, &whole[..first_header + a.len() / 2]).expect("write");
             let err = provider.list_entries(&cut, None).expect_err(&format!(
-                "{label}: 本文の途中で切った書庫が Ok で一覧できた"
+                "{label}: an archive cut in the middle of a body listed as Ok"
             ));
             assert!(
                 matches!(&err, AppError::ArchiveError(ErrorDetail::Raw(m)) if m.contains("truncated")),
-                "{label}: truncated の ArchiveError 以外で戻った: {err:?}"
+                "{label}: returned something other than a truncated ArchiveError: {err:?}"
             );
 
-            // (c) 終端バイトだけ欠けた書庫は正常（等式の off-by-one をここで止める）。
+            // (c) An archive missing only the terminator byte is normal (the equation's
+            // off-by-one is stopped here).
             let exact = dir.path().join(format!("l{level}-exact.lzh"));
             std::fs::write(&exact, &whole[..whole.len() - 1]).expect("write");
             assert_eq!(
                 provider
                     .list_entries(&exact, None)
-                    .unwrap_or_else(|e| panic!("{label}: 終端バイトだけ欠けた書庫が Err: {e:?}"))
+                    .unwrap_or_else(|e| panic!(
+                        "{label}: an archive missing only the terminator byte is Err: {e:?}"
+                    ))
                     .len(),
                 2,
-                "{label}: 終端バイトだけ欠けた書庫の一覧"
+                "{label}: listing of an archive missing only the terminator byte"
             );
         }
     }
 
-    // --- エントリ境界のキャンセル（tar の #2109 と同型） ---
+    // --- Cancellation at entry boundaries (the same shape as tar's #2109) ---
 
-    /// 縞状の書庫: `e0.bin` … `e7.bin` の 8 件、各本文 `STRIPE_BODY` バイト。level 0 ヘッダーは
-    /// 2 + 22 + 名前長(6) = 30 バイトなので、k 件目のヘッダーは `k * STRIPE` に置かれる。
+    /// A striped archive: 8 entries `e0.bin` … `e7.bin`, each with `STRIPE_BODY` bytes of body. A
+    /// level 0 header is 2 + 22 + name length (6) = 30 bytes, so the k-th header is placed at
+    /// `k * STRIPE`.
     const STRIPE_COUNT: u64 = 8;
     const STRIPE_HEADER: u64 = 2 + 22 + 6;
     const STRIPE_BODY: u64 = 4096;
@@ -2139,9 +2273,10 @@ mod tests {
         build_lzh(&entries)
     }
 
-    /// 累計読み取りバイトが `at` 以上になった `read` の直後にトークンを立てる読み口。
-    /// 累計は `consumed` で外から読める（どこまで読み飛ばしたか）。本番の `Counted` と同じ
-    /// ハンドル型で持ち、`OpenedLzh::consumed` にもそのまま渡す。
+    /// A reader that raises the token right after a `read` that brings the cumulative bytes read
+    /// to `at` or more. The cumulative count can be read from outside through `consumed` (how far
+    /// it skipped). It is held in the same handle type as production's `Counted`, and passed as is
+    /// to `OpenedLzh::consumed` too.
     struct CancelAtOffset<'t> {
         inner: std::io::Cursor<Vec<u8>>,
         token: &'t AtomicBool,
@@ -2160,8 +2295,9 @@ mod tests {
         }
     }
 
-    /// `at` でトークンが立つ書庫と、その累計読み取り量の観測口。
-    /// 読み口は `CancelAtOffset`（`ArchiveSource` でない）なので、失敗の記録は空のものを渡す。
+    /// An archive whose token is raised at `at`, and the observation port of its cumulative read
+    /// amount. The reader is `CancelAtOffset` (not `ArchiveSource`), so an empty failure record is
+    /// passed.
     fn striped_archive<'t>(
         token: &'t AtomicBool,
         at: u64,
@@ -2186,19 +2322,21 @@ mod tests {
     type CancelWalk =
         fn(OpenedLzh<CancelAtOffset<'_>>, Option<&AtomicBool>) -> Result<usize, AppError>;
 
-    /// e3 のヘッダーを読み切った時点（＝トークンが立つ位置）。ここで止まれば e3 の本文は
-    /// 読まれず、e4 のヘッダーへも進まない。
+    /// The point where e3's header has been read through (= the position where the token is
+    /// raised). If it stops here, e3's body is not read and it does not advance to e4's header.
     const CANCEL_AT: u64 = 3 * STRIPE + STRIPE_HEADER;
 
-    /// 走査はトークンが立った次のエントリ境界で `OperationCancelled` になり、それ以上は
-    /// 読まない。境界のチェックを消す変異では `Ok` で末尾まで読んで落ちる。
+    /// A scan becomes `OperationCancelled` at the next entry boundary after the token is raised,
+    /// and reads no further. Under a mutation that removes the boundary check, it reads to the end
+    /// with `Ok` and fails.
     #[test]
     fn walking_stops_at_the_entry_boundary_when_cancelled() {
         let walks: [(&str, CancelWalk); 3] = [
             ("list_entries", |o, c| {
                 entries_in(o, &cp932(), c).map(|v| v.len())
             }),
-            // 一致するのは境界より後ろ（e7）——止まらなければ `Ok(true)` で返る。
+            // The match is after the boundary (e7) — if it did not stop, it would return
+            // `Ok(true)`.
             ("exists", |o, c| {
                 exists_in(o, Path::new("e7.bin"), &cp932(), c).map(usize::from)
             }),
@@ -2210,32 +2348,33 @@ mod tests {
             let token = AtomicBool::new(false);
             let (opened, consumed) = striped_archive(&token, CANCEL_AT);
             let err = walk(opened, Some(&token))
-                .expect_err(&format!("{label}: 止められたのに Ok で返った"));
+                .expect_err(&format!("{label}: returned Ok though it was stopped"));
             assert!(
                 matches!(err, AppError::OperationCancelled),
-                "{label}: OperationCancelled 以外で戻った: {err}"
+                "{label}: returned something other than OperationCancelled: {err}"
             );
             assert_eq!(
                 consumed.get(),
                 CANCEL_AT,
-                "{label}: 境界を越えて読んだ（e3 の本文か e4 のヘッダーへ進んだ）"
+                "{label}: read past the boundary (advanced into e3's body or e4's header)"
             );
         }
     }
 
-    /// 最終エントリの本文を読み飛ばしている間に立ったトークンも `OperationCancelled` になる。
-    /// その後の `next_file` は `Ok(false)` を返してループ本体の check を通らないので、
-    /// 走査後の check を消す変異では `Ok`（`exists` は `Ok(false)`＝「確かに無い」、`read_entry` は
-    /// "Entry not found"）で落ちる。
+    /// A token raised while skipping the last entry's body also becomes `OperationCancelled`.
+    /// The following `next_file` returns `Ok(false)` and does not pass the loop body's check, so
+    /// under a mutation that removes the check after the scan it fails with `Ok` (`exists` gives
+    /// `Ok(false)` = "certainly not there", `read_entry` gives "Entry not found").
     #[test]
     fn a_cancel_during_the_last_body_is_still_reported() {
-        // e7 のヘッダーを読み切った直後の read（＝e7 の本文の読み飛ばし）でトークンが立つ。
+        // The token is raised on the read right after e7's header was read through (= skipping
+        // e7's body).
         let in_last_body = 7 * STRIPE + STRIPE_HEADER + 1;
         let walks: [(&str, CancelWalk); 3] = [
             ("list_entries", |o, c| {
                 entries_in(o, &cp932(), c).map(|v| v.len())
             }),
-            // 見つからない名前で末尾まで走らせる。
+            // Run to the end with a name that is not found.
             ("exists", |o, c| {
                 exists_in(o, Path::new("missing.bin"), &cp932(), c).map(usize::from)
             }),
@@ -2246,22 +2385,24 @@ mod tests {
         for (label, walk) in walks {
             let token = AtomicBool::new(false);
             let (opened, consumed) = striped_archive(&token, in_last_body);
-            let err = walk(opened, Some(&token))
-                .expect_err(&format!("{label}: 最終本文の途中で止めたのに Ok で返った"));
+            let err = walk(opened, Some(&token)).expect_err(&format!(
+                "{label}: returned Ok though stopped in the middle of the last body"
+            ));
             assert!(
                 matches!(err, AppError::OperationCancelled),
-                "{label}: OperationCancelled 以外で戻った: {err}"
+                "{label}: returned something other than OperationCancelled: {err}"
             );
             assert!(
                 consumed.get() >= STRIPE_COUNT * STRIPE,
-                "{label}: 前提が崩れている（最終本文の読み飛ばしまで届いていない: {})",
+                "{label}: the premise has broken down (it did not reach skipping the last body: {})",
                 consumed.get()
             );
         }
     }
 
-    /// `exists` は失敗を畳まないので、止められたら `Err(OperationCancelled)`（在るエントリを
-    /// 探していても）。provider の入口からトークンが走査まで届くことの確認。
+    /// `exists` does not fold failures, so when stopped it is `Err(OperationCancelled)` (even when
+    /// looking for an entry that exists). Confirms that the token reaches the scan from the
+    /// provider's entry point.
     #[test]
     fn exists_reports_cancelled_at_the_entry_boundary() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -2270,17 +2411,18 @@ mod tests {
         let raised = AtomicBool::new(true);
         let err = LzhArchiveProvider::default()
             .exists(&path, Path::new("e0.bin"), Some(&raised))
-            .expect_err("止められたのに Ok で返った");
+            .expect_err("returned Ok though it was stopped");
         assert!(
             matches!(err, AppError::OperationCancelled),
-            "OperationCancelled 以外で戻った: {err}"
+            "returned something other than OperationCancelled: {err}"
         );
     }
 
-    // --- `exists` は一致した時点で読むのをやめる（#2160） ---
+    // --- `exists` stops reading the moment it matches (#2160) ---
 
-    /// 本番の `Counted` でメモリ上の書庫を包み、`LhaDecodeReader::new` で先頭のヘッダーまで読む。
-    /// 読み口は `ArchiveSource` でないので失敗の記録は空のものを渡す（`striped_archive` と同形）。
+    /// Wraps an in-memory archive in production's `Counted` and reads up to the first header with
+    /// `LhaDecodeReader::new`. The reader is not `ArchiveSource`, so an empty failure record is
+    /// passed (the same shape as `striped_archive`).
     fn counted_archive(bytes: Vec<u8>) -> (OpenedLzh<Counted<std::io::Cursor<Vec<u8>>>>, Consumed) {
         let counted = Counted::new(std::io::Cursor::new(bytes));
         let consumed = counted.consumed();
@@ -2294,56 +2436,64 @@ mod tests {
         (opened, consumed)
     }
 
-    /// **`exists_in` は一致した時点で `Ok(true)` を返し、一致したエントリの本文も次のヘッダーも
-    /// 読まない**（消費バイト数の等式）。`next_file` は前の本文を読み飛ばすので、全列挙してから
-    /// 探す旧形（`list_all_entries` → `any`）では累計が書庫全長になって落ちる。ファイル一致と
-    /// 暗黙ディレクトリの接頭辞一致の 2 形——接頭辞一致だけ全列挙後に回す変異も後者で落ちる。
+    /// **`exists_in` returns `Ok(true)` the moment it matches, and reads neither the matching
+    /// entry's body nor the next header** (an equation on the consumed byte count). `next_file`
+    /// skips the previous body, so the old form that lists everything and then searches
+    /// (`list_all_entries` → `any`) makes the cumulative count the whole archive length and fails.
+    /// Two forms, file match and implicit-directory prefix match — a mutation that defers only the
+    /// prefix match until after a full listing also fails on the latter.
     #[test]
     fn exists_stops_reading_at_the_first_match() {
-        // level 0 ヘッダーは 2 + 22 + 名前長。`sub/x.bin` は 9 文字なので 33 B。
+        // A level 0 header is 2 + 22 + name length. `sub/x.bin` is 9 characters, so 33 B.
         let nested = build_lzh(&[(b"sub/x.bin", &[1u8; 100]), (b"y.bin", &[2u8; 100])]);
         let nested_len = nested.len() as u64;
         let cases: [(&str, Vec<u8>, &str, u64); 2] = [
-            // e3 のヘッダーを読み切った位置で止まる（e3 の本文にも e4 のヘッダーにも進まない）。
+            // Stops at the position where e3's header has been read through (it advances neither
+            // into e3's body nor into e4's header).
             (
-                "ファイル一致",
+                "file match",
                 make_striped_lzh(),
                 "e3.bin",
                 3 * STRIPE + STRIPE_HEADER,
             ),
-            // `sub` エントリは無く、`sub/x.bin` の接頭辞で 1 件目のヘッダーだけで決まる。
-            ("暗黙ディレクトリ", nested, "sub", 2 + 22 + 9),
+            // There is no `sub` entry, and it is decided by the prefix of `sub/x.bin` from just the
+            // 1st header.
+            ("implicit directory", nested, "sub", 2 + 22 + 9),
         ];
         for (label, bytes, target, expected) in cases {
             let whole = bytes.len() as u64;
             let (opened, consumed) = counted_archive(bytes);
             let found = exists_in(opened, Path::new(target), &cp932(), None)
-                .unwrap_or_else(|e| panic!("{label}: exists_in({target}) が Err: {e:?}"));
-            assert!(found, "{label}: {target} が見つからない");
+                .unwrap_or_else(|e| panic!("{label}: exists_in({target}) is Err: {e:?}"));
+            assert!(found, "{label}: {target} was not found");
             assert_eq!(
                 consumed.get(),
                 expected,
-                "{label}: 一致した後も読み進めた（書庫全長 {whole}）"
+                "{label}: kept reading after the match (archive total length {whole})"
             );
         }
-        // 対照: 見つからない名前は末尾（終端バイトまで）を読む——早期 return が「探さない」に
-        // なっていないことの確認。
+        // Control: a name that is not found reads to the end (up to the terminator byte) —
+        // confirming that the early return does not amount to "not searching".
         let (opened, consumed) = counted_archive(build_lzh(&[
             (b"sub/x.bin", &[1u8; 100]),
             (b"y.bin", &[2u8; 100]),
         ]));
         assert!(
             !exists_in(opened, Path::new("z.bin"), &cp932(), None).expect("exists_in(z.bin)"),
-            "無い名前が見つかった"
+            "a name that does not exist was found"
         );
-        assert_eq!(consumed.get(), nested_len, "無い名前は末尾まで読む");
-        // ルート（空の名前）は走査せずに `Ok(true)`（tar の `exists_in` と同じ）。`dir_prefix` が
-        // `"/"` になって `Ok(false)` を返す形で落ちる。
+        assert_eq!(
+            consumed.get(),
+            nested_len,
+            "a name that does not exist reads to the end"
+        );
+        // The root (an empty name) is `Ok(true)` without scanning (the same as tar's `exists_in`).
+        // It fails in the form where `dir_prefix` becomes `"/"` and `Ok(false)` is returned.
         let (opened, consumed) = counted_archive(make_striped_lzh());
         assert!(
-            exists_in(opened, Path::new(""), &cp932(), None).expect("exists_in(ルート)"),
-            "ルートが「無い」になった"
+            exists_in(opened, Path::new(""), &cp932(), None).expect("exists_in(root)"),
+            "the root became \"does not exist\""
         );
-        assert_eq!(consumed.get(), STRIPE_HEADER, "ルートは走査しない");
+        assert_eq!(consumed.get(), STRIPE_HEADER, "the root is not scanned");
     }
 }
