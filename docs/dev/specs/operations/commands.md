@@ -4888,8 +4888,8 @@ local side is passed as it is.
 #### Copy Folder Structure (Relative Paths)
 
 - **Behavior**: Copies **only the folders** underneath to the clipboard as multiple lines of relative
-  paths (CRLF-separated, no trailing line break) (#1365). It is for pasting into [Create Multiple
-  Files](#bulk-creation) to replicate the folder structure in another place.
+  paths (CRLF-separated, no trailing line break) (#1365). It is for pasting into the [Bulk
+  Creation](#bulk-creation) field of New Folder to replicate the folder structure in another place.
 - **Trigger**: The "Copy Path" submenu of the context menu and the command palette (`copy-dir-tree`). It
   has no default key assignment.
 - **Target and base**:
