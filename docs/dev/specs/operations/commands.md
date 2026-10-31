@@ -1130,7 +1130,7 @@ tar 系 / 単体圧縮 / CAB / ISO / LZH は従来どおり読み取り専用。
     設定で分けると同じコピー操作の結果が経路によって割れるためである。運び終えたファイルごとに
     書き戻し、条件はフォルダー側と同じ 1 本——**宛先の `timestamp_change_support()` が `None`
     以外のときだけ**で、受け付けない宛先（宣言は
-    [§4.3 の表](../ui/dialogs/properties.md#43-filesystem-側の対応能力照会)）では転送時刻のままになる。
+    [§4.3 の表](../ui/dialogs/properties.md#43-filesystem-support-capability-query)）では転送時刻のままになる。
     出所が更新日時を返さない場合も何もしない（現在時刻などで埋めない）。
     **書き戻せなくても転送は成功として扱う**。
     - **書き戻すのは書き込みハンドルを閉じた後**。`flush()` が返った時点で宛先の実体が確定して
@@ -1146,7 +1146,7 @@ tar 系 / 単体圧縮 / CAB / ISO / LZH は従来どおり読み取り専用。
     結果は同じく出所の日時になる（#1847。`server_side_ops_preserve_modified_time()`。
     詳細は[cloud_storage_providers.md](../../development/cloud_storage_providers.md)）。
     受け付けない宛先（宣言は
-    [§4.3 の表](../ui/dialogs/properties.md#43-filesystem-側の対応能力照会)）ではコピー時刻のままになる。
+    [§4.3 の表](../ui/dialogs/properties.md#43-filesystem-support-capability-query)）ではコピー時刻のままになる。
     **複製（`B`）も同じ扱い**で、ローカルの複製が日時を保つのと揃う。
     - **書き戻せなくても転送は成功として扱う**。出所が更新日時を返さない場合も何もしない
       （現在時刻などで埋めない）。
@@ -1170,7 +1170,7 @@ tar 系 / 単体圧縮 / CAB / ISO / LZH は従来どおり読み取り専用。
     - **既にあるフォルダーへマージした場合、その宛先フォルダー自身の更新日時も出所の値になる**。
     - **宛先が日時の変更を受け付ける場合だけ**書き戻す（`timestamp_change_support()` が
       `None` 以外。宣言は
-      [§4.3 の表](../ui/dialogs/properties.md#43-filesystem-側の対応能力照会)）。**クラウド / 接続型はベストエフォート**
+      [§4.3 の表](../ui/dialogs/properties.md#43-filesystem-support-capability-query)）。**クラウド / 接続型はベストエフォート**
       で、とくに FTP の `MFMT` はサーバー任意の拡張＋フォルダーを拒むサーバーがあるため、
       多くの環境で転送時刻のまま残る。**書き戻せなくても転送は成功として扱う**。
     - **同一クラウド内で完結する転送（サーバーサイドの `copy_items` / `move_items`）**。宛先の
@@ -2246,7 +2246,7 @@ tar 系 / 単体圧縮 / CAB / ISO / LZH は従来どおり読み取り専用。
     ごみ箱・書き込めない書庫（ZIP 以外の書庫とネストした書庫。物理書庫の ZIP の中は更新日時だけ
     変更できる。#1477）・タイムスタンプ変更に対応しないクラウドも同じトーストで止まる。判定は
     FS の `as_writable()` と `timestamp_change_support()` で、FS ごとの対応は
-    [properties.md §4.3](../ui/dialogs/properties.md#43-filesystem-側の対応能力照会) の表を正典とする。
+    [properties.md §4.3](../ui/dialogs/properties.md#43-filesystem-support-capability-query) の表を正典とする。
 
 #### ブロックの解除
 
@@ -2396,7 +2396,7 @@ tar 系 / 単体圧縮 / CAB / ISO / LZH は従来どおり読み取り専用。
   - シートを開く FS は**対象の置き場所**で決まる（一覧はそのペイン、ツリーはそのノード、
     IPC は渡されたパス）。OS シェルへ渡せない場所（クラウド／接続型／アーカイブ内）では
     シートを開けないため、その旨をトーストで知らせる。詳細:
-    [プロパティダイアログ](../ui/dialogs/properties.md#22-どの-fs-で開くか入口ごと)
+    [プロパティダイアログ](../ui/dialogs/properties.md#22-which-fs-is-used-per-entry-point)
 
 #### 圧縮
 

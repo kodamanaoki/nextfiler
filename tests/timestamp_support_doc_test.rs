@@ -46,7 +46,7 @@ const TRAITS: [&str; 3] = ["WritableFileSystem", "CloudProvider", "ConnectionPro
 const HOOK: &str = "timestamp_change_support";
 
 /// §4.3 の表がある見出し。
-const DEV_DOC_HEADING: &str = "### 4.3 FileSystem 側の対応（能力照会）";
+const DEV_DOC_HEADING: &str = "### 4.3 FileSystem support (capability query)";
 
 /// 利用者向けの 2 つの列挙。`(` の直後から `)` までを名前の並びとして読む。
 const USER_DOC_ANCHORS: [(&str, bool); 2] = [
@@ -56,11 +56,11 @@ const USER_DOC_ANCHORS: [(&str, bool); 2] = [
 
 /// 文書に出る FS 名 → その宣言を持つ型。
 ///
-/// 1 つの型が複数の名前で呼ばれる（`FTP` / `FTPS`、開発者向けの `ローカル` と
+/// 1 つの型が複数の名前で呼ばれる（`FTP` / `FTPS`、開発者向けの `Local` と
 /// 利用者向けの `this PC`、`S3` と `Amazon S3`）。OneDrive と SharePoint は
 /// どちらも `GraphFileSystem` の宣言で決まる——Graph 双子は provider 側にフックを持たない。
-const NAMES: [(&str, &str); 19] = [
-    ("ローカル", "LocalFileSystem"),
+const NAMES: [(&str, &str); 18] = [
+    ("Local", "LocalFileSystem"),
     ("this PC", "LocalFileSystem"),
     ("Google Drive", "GoogleDriveProvider"),
     ("Box", "BoxProvider"),
@@ -77,7 +77,6 @@ const NAMES: [(&str, &str); 19] = [
     ("Seafile", "SeafileFileSystem"),
     ("MEGA", "MegaFileSystem"),
     ("WPD", "WpdProvider"),
-    ("ZIP 書庫の中", "ArchiveFileSystem"),
     ("inside a ZIP archive", "ArchiveFileSystem"),
 ];
 
@@ -812,7 +811,7 @@ fn parse_dev_doc_table() -> BTreeMap<String, Support> {
 
         let cells = split_table_row(line);
         assert_eq!(cells.len(), 3, "{DEV_DOC}: 想定と違う列数の行: {line}");
-        if cells[0] == "ファイルシステム" || cells[0].starts_with("---") {
+        if cells[0] == "File system" || cells[0].starts_with("---") {
             continue;
         }
         rows += 1;
