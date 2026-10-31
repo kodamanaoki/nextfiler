@@ -1,81 +1,88 @@
-# 資格情報の共通抽象
+# Shared Credential Abstraction
 
-プロトコル非依存の資格情報・接続プロファイルの共通抽象。OAuth 前提だった認証スタックを
-一般化し、パスワード・秘密鍵・接続プロファイルを統一的に扱う（#885）。
+A protocol-independent shared abstraction for credentials and connection profiles. It generalizes
+the authentication stack that assumed OAuth, so that passwords, private keys, and connection
+profiles are handled uniformly (#885).
 
-SMB がこの抽象の最初の利用者であり、SFTP（#539）・WebDAV（#870）・FTP/FTPS（#871）・
-S3（#407）・Seafile（#2537）・MEGA（#2536）の各接続型 FS も同じ抽象を使っている
-（接続プロファイルは `*_filesystem/repository.rs` が `JsonConnectionProfileStore::for_scheme(..)` で保存する）。
+SMB was the first user of this abstraction, and the connection file systems for SFTP (#539),
+WebDAV (#870), FTP/FTPS (#871), S3 (#407), Seafile (#2537), and MEGA (#2536) use the same
+abstraction (each `*_filesystem/repository.rs` saves its connection profiles with
+`JsonConnectionProfileStore::for_scheme(..)`).
 
 ---
 
-## 1. レイヤー構成
+## 1. Layer structure
 
 ```text
 Domain
   Credential (enum)                src/domain/credential.rs
-    ├─ UsernamePassword            ユーザー名 + パスワード（SMB/FTP/WebDAV）
-    ├─ PrivateKey                  秘密鍵ファイル + パスフレーズ（SFTP）
-    ├─ SshAgent                    SSH エージェントへ署名委譲（SFTP、#949。秘匿部を持たない）
-    ├─ AccessKey                   アクセスキー ID + シークレットアクセスキー + リージョン（S3、#407）
-    ├─ ApiToken                    ログイン名 + API トークン（Seafile、#2537。パスワードは保存しない）
-    ├─ MegaSession                 ログイン名 + セッション（MEGA、#2536。`0x01 || ECB(sek, master) || sid` の base64url。パスワードは保存しない。接続の削除で `sml` してサーバー側も閉じる）
-    └─ Oauth(AuthToken)            OAuth 2.0 トークン（クラウド）
-  CredentialKind (enum)            種別のみ（接続プロファイルへ記録）
-  CredentialStore (trait)          秘匿部の save/load/delete
-  ConnectionProfile (struct)       src/domain/connection_profile.rs（非秘匿メタデータ）
-  ConnectionProfileStore (trait)   プロファイル一覧の load_all/save_all
+    ├─ UsernamePassword            username + password (SMB/FTP/WebDAV)
+    ├─ PrivateKey                  private key file + passphrase (SFTP)
+    ├─ SshAgent                    delegates signing to an SSH agent (SFTP, #949; holds no secret part)
+    ├─ AccessKey                   access key ID + secret access key + region (S3, #407)
+    ├─ ApiToken                    login name + API token (Seafile, #2537; the password is not saved)
+    ├─ MegaSession                 login name + session (MEGA, #2536; base64url of `0x01 || ECB(sek, master) || sid`; the password is not saved; deleting the connection sends `sml` so the server side is closed too)
+    └─ Oauth(AuthToken)            OAuth 2.0 token (cloud)
+  CredentialKind (enum)            the kind only (recorded in the connection profile)
+  CredentialStore (trait)          save/load/delete of the secret part
+  ConnectionProfile (struct)       src/domain/connection_profile.rs (non-secret metadata)
+  ConnectionProfileStore (trait)   load_all/save_all of the profile list
 
 Infrastructure
   dpapi_crypto                     src/infrastructure/dpapi_crypto.rs
-                                     DPAPI encrypt/decrypt プリミティブ（全ストア共有）
+                                     DPAPI encrypt/decrypt primitives (shared by all stores)
   DpapiCredentialStore             src/infrastructure/credential/
-                                     Credential を DPAPI 暗号化 JSON で保存
-  JsonConnectionProfileStore         ConnectionProfile を平文 JSON で保存
+                                     saves Credential as DPAPI-encrypted JSON
+  JsonConnectionProfileStore         saves ConnectionProfile as plain JSON
 ```
 
-秘匿部（`Credential`）は DPAPI で暗号化し、非秘匿メタデータ（`ConnectionProfile`）は平文 JSON で
-保存する（接続一覧を復号なしに表示できる）。両者は `ConnectionProfile::credential_key()` で
-導出される同一キーで対応づく。
+The secret part (`Credential`) is encrypted with DPAPI, and the non-secret metadata
+(`ConnectionProfile`) is saved as plain JSON (so the list of connections can be shown without
+decrypting anything). The two correspond through the same key, derived by
+`ConnectionProfile::credential_key()`.
 
 ---
 
-## 2. 永続化レイアウト
+## 2. Persistence layout
 
-| 種別 | パス | 形式 |
+| Kind | Path | Format |
 |------|------|------|
-| 接続プロファイル | `%APPDATA%\nextfiler\connections\<scheme>.json` | 平文 JSON（`Vec<ConnectionProfile>`）|
-| 資格情報 | `%APPDATA%\nextfiler\<credential_key>.dat` | DPAPI 暗号化 JSON（`Credential`）|
-| OAuth トークン | `%APPDATA%\nextfiler\<STORAGE_KEY>.dat` | DPAPI 暗号化 JSON（`Credential::Oauth`）|
+| Connection profile | `%APPDATA%\nextfiler\connections\<scheme>.json` | Plain JSON (`Vec<ConnectionProfile>`) |
+| Credential | `%APPDATA%\nextfiler\<credential_key>.dat` | DPAPI-encrypted JSON (`Credential`) |
+| OAuth token | `%APPDATA%\nextfiler\<STORAGE_KEY>.dat` | DPAPI-encrypted JSON (`Credential::Oauth`) |
 
-`Credential` は `#[serde(tag = "type", content = "data")]` の隣接タグ付きで JSON 化する。
-これにより旧来の「素の `AuthToken` JSON」等と構造が明確に異なり（`type` フィールドの有無）、
-読み込み側で新旧を判別して遅延移行できる。
-
----
-
-## 3. 新しいプロトコル FS への組み込み手順
-
-1. `Credential` の適切な variant を選ぶ（新方式が必要なら variant を追加。例: S3 のアクセスキー、Seafile の API トークン、MEGA のセッション）。
-2. 接続入力を集めて `ConnectionProfile { scheme: "<scheme>", host, port, path, .. }` を組み立てる。
-3. `JsonConnectionProfileStore::for_scheme("<scheme>")` でプロファイルを永続化する。
-4. `DpapiCredentialStore::with_key(&profile.credential_key())` で `Credential` を保存・復元する。
-
-SMB の実装（[`src/infrastructure/smb_connection_repository.rs`](../../../../src/infrastructure/smb_connection_repository.rs)
-・[`src/application/smb_connection_service.rs`](../../../../src/application/smb_connection_service.rs)）が
-参考実装となる。
+`Credential` is serialized to JSON with the adjacently tagged form `#[serde(tag = "type", content = "data")]`.
+As a result its structure is clearly different from the old "bare `AuthToken` JSON" and similar
+formats (the `type` field is present or absent), so the reading side can tell old from new and
+perform a lazy migration.
 
 ---
 
-## 4. 既存経路との関係（移行方針）
+## 3. Steps to integrate into a new protocol file system
 
-新抽象は既存の稼働経路と後方互換を保ちながら統合する。ファイル名（DPAPI キー）は不変とし、
-読み込み時に旧形式を検出したら新形式へ書き戻す**遅延移行**を行う。
+1. Choose the appropriate variant of `Credential` (add a variant if a new method is needed. Examples: S3's access key, Seafile's API token, MEGA's session).
+2. Collect the connection input and build `ConnectionProfile { scheme: "<scheme>", host, port, path, .. }`.
+3. Persist the profile with `JsonConnectionProfileStore::for_scheme("<scheme>")`.
+4. Save and restore the `Credential` with `DpapiCredentialStore::with_key(&profile.credential_key())`.
 
-| 既存経路 | 旧形式 | 統合後 |
+The SMB implementation
+([`src/infrastructure/smb_connection_repository.rs`](../../../../src/infrastructure/smb_connection_repository.rs)
+and [`src/application/smb_connection_service.rs`](../../../../src/application/smb_connection_service.rs))
+is the reference implementation.
+
+---
+
+## 4. Relationship to the existing routes (migration policy)
+
+The new abstraction is integrated while staying backward compatible with the existing live routes.
+The file name (the DPAPI key) does not change, and when the old format is detected on load it is
+written back in the new format (**lazy migration**).
+
+| Existing route | Old format | After integration |
 |----------|--------|--------|
-| OAuth トークン | 素の `AuthToken` JSON | `DpapiTokenStorage` が `DpapiCredentialStore` 上のファサードとなり `Credential::Oauth` で保存。`TokenStorage` trait は温存 |
-| SMB パスワード | `AuthToken.access_token` にパスワードを詰めた JSON | `Credential::UsernamePassword` で保存。プロファイルの username/domain で復元 |
+| OAuth token | A bare `AuthToken` JSON | `DpapiTokenStorage` becomes a facade over `DpapiCredentialStore` and saves as `Credential::Oauth`. The `TokenStorage` trait is kept |
+| SMB password | JSON with the password packed into `AuthToken.access_token` | Saved as `Credential::UsernamePassword`. Restored with the profile's username/domain |
 
-いずれも判別・移行の判定ロジックは DPAPI 非依存の純粋関数として実装しユニットテストする
-（`DpapiTokenStorage::parse_token_bytes` / `SmbConnectionRepository::parse_credential_bytes`）。
+In every case, the logic that detects and migrates is implemented as a pure function independent of
+DPAPI and is unit tested (`DpapiTokenStorage::parse_token_bytes` /
+`SmbConnectionRepository::parse_credential_bytes`).

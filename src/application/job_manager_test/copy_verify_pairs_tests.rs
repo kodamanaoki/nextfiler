@@ -1,8 +1,9 @@
-//! コピー後の検証（#1387）の対象の収集——`cross_fs_copy_items` の `verify_pairs`。
+//! Collection of the targets of post-copy verification (#1387) — `verify_pairs` of
+//! `cross_fs_copy_items`.
 //!
-//! 積むのは「書き込みを終えたファイル」だけで、その着地は実際に書いた先であること。
-//! スキップ・変換書き出しが混ざらないことは、検証が「在るはずのない宛先」を読みに行かない
-//! ために要る。
+//! Only "files whose writing has finished" are pushed, and their landing must be where they were
+//! actually written. Skips and converted writes must not get mixed in, so that verification does not
+//! go and read a "destination that cannot exist".
 
 use super::super::cross_fs_copy_items;
 use crate::application::copy_verify::VerifyPair;
@@ -12,7 +13,7 @@ use crate::tests::mocks::{FixedChoiceDelegate, MockFileSystem};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-/// `src` → `dest` を `cross_fs_copy_items` で運び、積まれた対を返す。
+/// Carries `src` → `dest` with `cross_fs_copy_items` and returns the pairs that were pushed.
 fn collect_pairs(
     srcs: Vec<PathBuf>,
     src: Arc<MockFileSystem>,
@@ -38,7 +39,7 @@ fn collect_pairs(
         None,
         Some(&cell),
     );
-    assert!(result.is_ok(), "コピーは成功するはず: {result:?}");
+    assert!(result.is_ok(), "the copy should succeed: {result:?}");
     cell.into_inner()
 }
 
@@ -53,7 +54,7 @@ fn file_item(path: &str, name: &str) -> FileItem {
     )
 }
 
-/// 出所: `C:\src\dir\{a,b}.txt` を持つフォルダー `dir` と単独の `solo.txt`。
+/// Source: the folder `dir` holding `C:\src\dir\{a,b}.txt`, and a standalone `solo.txt`.
 fn source_with_a_folder_and_a_file() -> Arc<MockFileSystem> {
     let src = Arc::new(MockFileSystem::new(vec![
         "C:\\src\\dir",
@@ -79,10 +80,12 @@ fn source_with_a_folder_and_a_file() -> Arc<MockFileSystem> {
     src
 }
 
-/// フォルダー配下のファイルとトップレベルのファイルの**全部**が、実際の着地つきで積まれる。
+/// **All** of the files under the folder and the top-level files are pushed, with their actual
+/// landings.
 ///
-/// 配下を落とす（トップレベルだけ積む）変異、`is_root` のファイルを落とす変異、着地を
-/// 合成パスでなく別のものにする変異で落ちる。フォルダー自身は積まない。
+/// Fails under a mutation that drops the files under the folder (pushing only the top level), a
+/// mutation that drops the `is_root` file, and a mutation that makes the landing something other
+/// than the synthetic path. The folder itself is not pushed.
 #[test]
 fn streaming_copy_collects_verify_pairs_for_descendants() {
     let src = source_with_a_folder_and_a_file();
@@ -129,19 +132,21 @@ fn streaming_copy_collects_verify_pairs_for_descendants() {
             ),
         ]
     );
-    // 再試行の材料は、投入時のトップレベル項目（配下はフォルダー、単独はそれ自身）。
+    // The material for a retry is the top-level item at submission (the folder for the files under
+    // it, the file itself for a standalone one).
     assert_eq!(pairs[0].top_src, PathBuf::from("C:\\src\\dir"));
     assert_eq!(pairs[2].top_src, PathBuf::from("C:\\src\\solo.txt"));
 }
 
-/// 衝突でスキップしたファイルは積まれない（運んだものだけが積まれる）。
+/// A file skipped because of a conflict is not pushed (only what was carried is pushed).
 ///
-/// スキップ後も積む変異で落ちる——在るはずのない（あるいは利用者の既存の）宛先を、
-/// 検証が出所と比べて「不一致」と報せてしまう。
+/// Fails under a mutation that pushes even after the skip — verification would compare a
+/// destination that cannot exist (or the user's pre-existing one) with the source and report a
+/// "mismatch".
 #[test]
 fn streaming_copy_does_not_collect_skipped_items() {
     let src = source_with_a_folder_and_a_file();
-    // `solo.txt` だけ宛先に居る＝スキップを選ばせる。
+    // Only `solo.txt` is already in the destination = make it choose skip.
     let dest = Arc::new(MockFileSystem::new(vec!["C:\\dest", "C:\\dest\\solo.txt"]));
 
     let pairs = collect_pairs(
@@ -158,16 +163,19 @@ fn streaming_copy_does_not_collect_skipped_items() {
         pairs
             .iter()
             .all(|p| p.src.as_path() != std::path::Path::new("C:\\src\\solo.txt")),
-        "スキップした solo.txt が積まれている: {pairs:?}"
+        "the skipped solo.txt was pushed: {pairs:?}"
     );
-    // 衝突しなかった配下の 2 件は運ばれて積まれる（空にする変異との区別）。
+    // The two items under the folder that did not conflict are carried and pushed (to tell this
+    // apart from a mutation that empties the list).
     assert_eq!(pairs.len(), 2, "{pairs:?}");
 }
 
-/// 「両方残す」で別名に着地したら、積まれた対は**その別名**を `dest_name` に持つ（#1387）。
+/// When "keep both" lands under an alternative name, the pushed pair holds **that alternative
+/// name** in `dest_name` (#1387).
 ///
-/// 再試行が元の名前（`solo.txt`）で入ると、残した既存のほうを上書きする。`dest_name` を
-/// 常に `name` にする変異で落ちる。名前の規則は `unique_name::resolve_duplicate_name`。
+/// If the retry came in under the original name (`solo.txt`), it would overwrite the existing file
+/// that was kept. Fails under a mutation that always sets `dest_name` to `name`. The naming rule is
+/// `unique_name::resolve_duplicate_name`.
 #[test]
 fn keep_both_records_the_landed_name() {
     let src = source_with_a_folder_and_a_file();

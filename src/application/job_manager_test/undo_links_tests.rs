@@ -1,7 +1,8 @@
-//! リンク作成の Undo ジョブ（`UndoLinksJob`, #2369）。
+//! The Undo job for link creation (`UndoLinksJob`, #2369).
 //!
-//! 控え（`LinkIdentity`）と今の項目の照合結果ごとに、ごみ箱へ送る・送らない、`links.settled` へ
-//! 入れる・入れない、返すエラーが決まることを、投入口（`request_undo_create_links`）から確かめる。
+//! Checks, through the submission entry (`request_undo_create_links`), that for each result of
+//! matching the noted identity (`LinkIdentity`) against the current item, it is decided whether to
+//! send to the Recycle Bin, whether to put into `links.settled`, and which error to return.
 
 use super::super::*;
 use crate::domain::link::LinkIdentity;
@@ -17,12 +18,12 @@ fn at(s: u64) -> SystemTime {
     SystemTime::UNIX_EPOCH + Duration::from_secs(s)
 }
 
-/// 作成日時が `secs` 秒の項目から取った控え。
+/// The noted identity taken from an item whose creation time is `secs` seconds.
 fn identity(secs: u64) -> LinkIdentity {
     let probe = MockFileSystem::new(vec![]);
     probe.script_get_item(PathBuf::from("C:\\probe"), vec![Created(at(secs))]);
     LinkIdentity::of(&probe.get_item(&PathBuf::from("C:\\probe")).unwrap())
-        .expect("日時のある項目から控えが取れる")
+        .expect("the identity can be noted from an item that has a timestamp")
 }
 
 fn path(name: &str) -> PathBuf {
@@ -30,7 +31,7 @@ fn path(name: &str) -> PathBuf {
 }
 
 struct Run {
-    /// 完了通知（`Ok` か、エラー文言）。
+    /// The completion notification (`Ok`, or the error message).
     result: Result<(), String>,
     info: TransferUndoInfo,
     deleted_calls: Vec<Vec<PathBuf>>,
@@ -56,14 +57,14 @@ fn run(fs: &Arc<MockFileSystem>, items: Vec<(PathBuf, Option<LinkIdentity>)>) ->
     );
     let dest_fs: Arc<dyn FileSystem> = fs.clone();
     mgr.request_undo_create_links(items, dest_fs, None)
-        .expect("項目があれば投入される");
+        .expect("it is submitted if there are items");
     notifier.wait_for_completion(file_op::DELETE_ITEMS);
     let result = notifier
         .completions
         .lock()
         .unwrap()
         .last()
-        .expect("完了通知")
+        .expect("completion notification")
         .1
         .clone();
     let info = notifier
@@ -73,7 +74,7 @@ fn run(fs: &Arc<MockFileSystem>, items: Vec<(PathBuf, Option<LinkIdentity>)>) ->
         .last()
         .cloned()
         .flatten()
-        .expect("実績は成否に関わらず載る");
+        .expect("the results are carried regardless of success or failure");
     let deleted_calls = fs
         .get_calls()
         .into_iter()
@@ -89,8 +90,9 @@ fn run(fs: &Arc<MockFileSystem>, items: Vec<(PathBuf, Option<LinkIdentity>)>) ->
     }
 }
 
-/// 控えと同じ項目なら、ごみ箱へ送って片付いた扱いにする。照合が常に「不一致」になる・送らずに
-/// 終わる・settled へ入れ損ねる退行で落ちる。
+/// If the item is the same as the noted identity, it is sent to the Recycle Bin and treated as
+/// settled. Fails on regressions where the matching always yields "mismatch", where it finishes
+/// without sending, or where it fails to put it into settled.
 #[test]
 fn same_identity_after_recovery_is_trashed() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -102,8 +104,9 @@ fn same_identity_after_recovery_is_trashed() {
     assert_eq!(r.info.deleted_paths, vec![path("a.txt")]);
 }
 
-/// 別の項目に入れ替わっていたら消さない（他人の項目を消さない）。片付いた扱いで、エラーは
-/// `replaced` に名前を載せる。照合を飛ばして消す退行で落ちる。
+/// If it has been swapped for a different item, it is not deleted (someone else's item is not
+/// deleted). It is treated as settled, and the error carries the name in `replaced`. Fails on a
+/// regression that skips the matching and deletes.
 #[test]
 fn replaced_item_is_not_deleted() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -111,15 +114,16 @@ fn replaced_item_is_not_deleted() {
     let r = run(&fs, vec![(path("a.txt"), Some(identity(2)))]);
     assert!(r.deleted_calls.is_empty(), "{:?}", r.deleted_calls);
     assert_eq!(r.info.links.settled, vec![path("a.txt")]);
-    let message = r.result.expect_err("Err で終わること");
+    let message = r.result.expect_err("must end with Err");
     assert!(
         message.contains("replaced by another item: a.txt") && !message.contains("checked"),
         "{message}"
     );
 }
 
-/// 照会が失敗したら消さず、settled にも入れない（接続が戻ってから再度 Undo できるよう
-/// Undo 側に残す）。エラーは `held` に名前を載せる。判定不能を「無い」扱いで片付ける退行で落ちる。
+/// If the query fails, it is not deleted and is not put into settled either (it is left on the Undo
+/// side so that Undo can be done again once the connection returns). The error carries the name in
+/// `held`. Fails on a regression that settles an indeterminate result by treating it as "absent".
 #[test]
 fn unknown_is_held() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -127,15 +131,16 @@ fn unknown_is_held() {
     let r = run(&fs, vec![(path("a.txt"), Some(identity(2)))]);
     assert!(r.deleted_calls.is_empty(), "{:?}", r.deleted_calls);
     assert!(r.info.links.settled.is_empty());
-    let message = r.result.expect_err("Err で終わること");
+    let message = r.result.expect_err("must end with Err");
     assert!(
         message.contains("could not be checked: a.txt") && !message.contains("replaced"),
         "{message}"
     );
 }
 
-/// 確かに無いなら削除を呼ばずに片付いた扱いにする（エラーにもしない）。無いものを削除へ
-/// 渡して失敗させる退行・settled へ入れ損ねる退行で落ちる。
+/// If it is certainly absent, it is treated as settled without calling deletion (and it is not an
+/// error either). Fails on a regression that passes a nonexistent item to deletion and makes it
+/// fail, or one that fails to put it into settled.
 #[test]
 fn absent_is_settled_without_delete() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -146,8 +151,9 @@ fn absent_is_settled_without_delete() {
     assert_eq!(r.info.links.settled, vec![path("a.txt")]);
 }
 
-/// 控えが無い項目は照合せず従来どおり削除する——今の項目が何であっても、照会が失敗しても。
-/// 控えの取れなかった通常作成のリンクを Undo できなくする退行で落ちる。
+/// An item with no noted identity is deleted as before without matching — whatever the current item
+/// is, and even if the query fails. Fails on a regression that makes it impossible to Undo an
+/// ordinarily created link whose identity could not be noted.
 #[test]
 fn no_identity_is_deleted_as_before() {
     for step in [Created(at(9)), Fail("network".into())] {
@@ -160,9 +166,10 @@ fn no_identity_is_deleted_as_before() {
     }
 }
 
-/// 控えが無くても、確かに無いなら削除を呼ばずに片付いた扱いにする（セルフレビュー M1）。
-/// 投入前の存在確認を外したので、無いものを削除へ渡すと失敗で終わって片付かず、記録が
-/// undo の先頭で失敗し続ける（#561 の詰まり）退行で落ちる。
+/// Even with no noted identity, if it is certainly absent it is treated as settled without calling
+/// deletion (self-review M1). Since the existence check before submission was removed, passing a
+/// nonexistent item to deletion would end in failure without settling, and the record would keep
+/// failing at the head of undo (the jam of #561); fails on that regression.
 #[test]
 fn absent_without_identity_is_settled_without_delete() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -173,9 +180,10 @@ fn absent_without_identity_is_settled_without_delete() {
     assert_eq!(r.info.links.settled, vec![path("a.txt")]);
 }
 
-/// 削除そのものが失敗したら、その失敗を返し、消えなかった項目は settled に入れない（記録に残し
-/// 次の Undo で再び照合する）。保留した項目も settled に入らない。失敗した削除を片付いた扱いに
-/// する・削除の失敗を入れ替わり／保留の文言で覆い隠す退行で落ちる。
+/// If the deletion itself fails, that failure is returned, and items that were not deleted are not
+/// put into settled (they are kept in the record and matched again at the next Undo). Held items do
+/// not go into settled either. Fails on regressions that treat a failed deletion as settled, or that
+/// mask a deletion failure with the swapped / held message.
 #[test]
 fn a_failed_delete_is_reported_and_not_settled() {
     let fs = Arc::new(MockFileSystem::new(vec!["C:\\dst\\a.txt"]));
@@ -189,7 +197,7 @@ fn a_failed_delete_is_reported_and_not_settled() {
             (path("b.txt"), Some(identity(2))),
         ],
     );
-    let message = r.result.expect_err("Err で終わること");
+    let message = r.result.expect_err("must end with Err");
     assert!(message.contains("in use"), "{message}");
     assert!(
         r.info.links.settled.is_empty(),
@@ -198,8 +206,9 @@ fn a_failed_delete_is_reported_and_not_settled() {
     );
 }
 
-/// 一致 1 件と判定不能 1 件の混在: 一致分だけを送り、settled は一致分のみ、エラーは held。
-/// 1 件の判定不能で全件を止める・全件を送る退行で落ちる。
+/// A mix of 1 match and 1 indeterminate: only the matching one is sent, settled has only the
+/// matching one, and the error is held. Fails on regressions where one indeterminate item stops
+/// everything or where everything is sent.
 #[test]
 fn a_mix_deletes_only_the_confirmed_one() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -214,6 +223,6 @@ fn a_mix_deletes_only_the_confirmed_one() {
     );
     assert_eq!(r.deleted_calls, vec![vec![path("a.txt")]]);
     assert_eq!(r.info.links.settled, vec![path("a.txt")]);
-    let message = r.result.expect_err("Err で終わること");
+    let message = r.result.expect_err("must end with Err");
     assert!(message.contains("could not be checked: b.txt"), "{message}");
 }

@@ -1,43 +1,50 @@
-//! コピー / 移動で運んだ宛先の項目へ、出所の**更新日時**を書き戻す。
+//! Writes the source's **modification time** back to the destination items carried by a copy /
+//! move.
 //!
-//! フォルダーは設定 `file_operations.preserve_dir_timestamps` を選んだときだけ（#1486）、
-//! **ファイルは常に**（#1827）。ファイルの側を設定で切り替えないのは、ネイティブ転送
-//! （`IFileOperation`）が設定なしで既に更新日時を保持しているためで、経路によって
-//! 「コピーすると日時が変わる / 変わらない」が割れるのを避ける。
+//! For a folder, only when the setting `file_operations.preserve_dir_timestamps` is chosen
+//! (#1486); for a **file, always** (#1827). The file side is not switched by the setting because
+//! the native transfer (`IFileOperation`) already preserves the modification time without the
+//! setting, and this avoids "copying changes the time / does not change it" splitting by route.
 //!
-//! # 更新日時だけを書き戻す
+//! # Only the modification time is written back
 //!
-//! 作成日時・アクセス日時には触らない。**ファイルが現に保持しているのが更新日時だけ**
-//! だからで、フォルダーをファイルと同じ扱いに揃えるのがこの機能の意味になる（実測:
-//! ローカル → ローカルのコピーではファイルの作成日時も転送時刻になり、ボリューム跨ぎの
-//! 移動では OS が作成日時を保持する。フォルダーもそれに追随する）。
+//! The creation time and the access time are not touched. This is because **the only time a file
+//! actually keeps is the modification time**, and the point of this feature is to treat a folder
+//! the same as a file (measurement: in a local → local copy the creation time of a file also
+//! becomes the transfer time, and in a move across volumes the OS preserves the creation time.
+//! Folders follow that).
 //!
-//! # 書き戻すのは「もう書き込まれない」ことが確定してから
+//! # Write back only after it is settled that "nothing will be written anymore"
 //!
-//! フォルダーの更新日時は**子を書き込んだ時点で進む**ので、作った直後に設定しても意味が
-//! ない。実測でも `IFileOperationProgressSink` の `PostCopyItem` は親 → 子 → 孫の順に届く
-//! （親の Post は子を書く前に発火する）ので、シェル任せの経路でも「その場で設定する」は
-//! 成立しない。**必ず、そのツリーを書き終えてから** [`apply_modified`] を呼ぶこと。
+//! The modification time of a folder **advances when a child is written**, so setting it right
+//! after creating the folder is meaningless. By measurement too, `PostCopyItem` of
+//! `IFileOperationProgressSink` arrives in the order parent → child → grandchild (the parent's
+//! Post fires before its children are written), so "set it on the spot" does not hold on the
+//! route left to the shell either. **Always call [`apply_modified`] after the tree has been
+//! written.**
 //!
-//! ファイルにも同じ制約がある。**宛先の実体が確定するのは `flush()` が返った時点とは
-//! 限らない**ため（詳細は [`apply_file_modified`]）。
+//! The same constraint applies to a file, because **the destination entity is not necessarily
+//! settled at the moment `flush()` returns** (see [`apply_file_modified`] for details).
 //!
-//! # フォルダーの収集の経路が 3 つあるのは、宛先の実アドレスを知っている場所が違うから
+//! # Why there are three routes for collecting folders: the place that knows the real address of the destination differs
 //!
-//! - ストリーミング経路（クロス FS）は `copy_one_item` が `create_dir` の戻り値を持って
-//!   いる。**追加の列挙ゼロ**で集まり、`gdrive://{id}` のような ID ベース FS でも実 id が
-//!   得られる唯一の場所。
-//! - ネイティブ経路（シェル任せ＝実質ローカル）は途中経過を覗けないので、転送**前**に
-//!   出所ツリーを走査して相対セグメント列を採る（[`collect_source_dir_times`]）。移動では
-//!   出所が消えるため事前採取以外に手が無く、コピーも同じ形に揃えてある。
-//! - サーバーサイド転送がフォルダーを受け付けない FS（Google Drive）は、共通層が**器を作って
-//!   配下をコピー**する（#1844）ので、`create_dir` の戻り値を持っているのは FS 自身になる。
-//!   その `(実 id, 出所の日時)` を `NativeCopyOutcome::reproduced_dir_times` で返させ、ジョブ層
-//!   が設定を見て [`apply_modified`] に通す（#1854）。相対セグメント列では指せない
-//!   （[`dest_addressable_by_path`] が偽）ので、2 つ目の経路とは併用にならない。
+//! - The streaming route (cross-FS): `copy_one_item` holds the return value of `create_dir`. It
+//!   is gathered with **zero additional enumeration**, and it is the only place where the real id
+//!   is obtained even on an ID-based FS such as `gdrive://{id}`.
+//! - The native route (left to the shell = effectively local) cannot peek at the intermediate
+//!   progress, so it walks the source tree **before** the transfer and takes a list of relative
+//!   segments ([`collect_source_dir_times`]). In a move the source disappears, so there is no
+//!   means other than collecting in advance, and the copy is aligned to the same form.
+//! - For an FS whose server-side transfer does not accept folders (Google Drive), the common layer
+//!   **creates the container and copies what is under it** (#1844), so the one holding the return
+//!   value of `create_dir` is the FS itself. It is made to return that `(real id, source time)`
+//!   through `NativeCopyOutcome::reproduced_dir_times`, and the job layer looks at the setting and
+//!   passes it to [`apply_modified`] (#1854). It cannot be pointed at with a list of relative
+//!   segments ([`dest_addressable_by_path`] is false), so it is not used together with the second
+//!   route.
 //!
-//! ファイルには収集が要らない。運ぶ直前の `get_item` が返す `last_modified` がそのまま
-//! 使えて、出所側の往復は 1 回も増えない。
+//! A file needs no collection. The `last_modified` returned by the `get_item` just before carrying
+//! it can be used as is, and the round trips on the source side do not increase even once.
 
 use crate::domain::error::AppError;
 use crate::domain::file_system::{FileSystem, FileType, TimestampSupport, VecSink};
@@ -45,60 +52,68 @@ use crate::domain::fs_boundary_path::join_child;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-/// 出所フォルダー 1 つぶん: 起点からの相対セグメント列と、その更新日時。
+/// One source folder: the list of relative segments from the origin, and its modification time.
 ///
-/// 起点そのものは `rel` が空。セグメント列で持つのは、表示用に連結した文字列を割り戻せない
-/// FS があるため（Google Drive はフォルダー名に `/` を置ける。#1645 / #1772 と同じ規約）。
+/// The origin itself has an empty `rel`. It is held as a list of segments because some FSs cannot
+/// split a string joined for display back apart (Google Drive can put `/` in a folder name; the
+/// same convention as #1645 / #1772).
 pub(super) struct SourceDirTime {
     pub(super) rel: Vec<String>,
     pub(super) modified: SystemTime,
 }
 
-/// 宛先 FS が更新日時の書き換えを受け付けるか（#1486）。
+/// Whether the destination FS accepts rewriting the modification time (#1486).
 ///
-/// 判定は [`FileSystem::timestamp_change_support`] の 1 本だけを見る。ここで
-/// 「ローカルかどうか」のような FS 種別の検査を足すと、能力の判定が FS 側とここの 2 か所に
-/// 割れる（#1583 の `adjust_transfer_acl` と同じ方針）。
+/// The decision looks only at the single [`FileSystem::timestamp_change_support`]. If a check of
+/// the FS kind such as "is it local" were added here, the capability decision would split into two
+/// places, the FS side and here (the same policy as `adjust_transfer_acl` of #1583).
 pub(super) fn dest_accepts_timestamps(dest_fs: &dyn FileSystem) -> bool {
     dest_fs
         .as_writable()
         .is_some_and(|w| w.timestamp_change_support() != TimestampSupport::None)
 }
 
-/// ネイティブ経路が相対セグメント列で子を指せるか（#1486）。
+/// Whether the native route can point at a child with a list of relative segments (#1486).
 ///
-/// ID ベース FS（`gdrive://{id}` 等）では合成したパスが無効な id になるため、転送前に採った
-/// 相対セグメント列から宛先の子フォルダーを指せない——実 id を返すのは `create_dir` だけで、
-/// シェル任せ / サーバーサイドの転送はその戻り値を持たない。判定には `copy_one_item` が
-/// 同じ目的で使っている述語をそのまま使う。
+/// On an ID-based FS (`gdrive://{id}` and the like) a composed path becomes an invalid id, so the
+/// child folder of the destination cannot be pointed at from the list of relative segments taken
+/// before the transfer — only `create_dir` returns the real id, and a transfer left to the shell
+/// or done server-side does not hold that return value. For the decision, the predicate that
+/// `copy_one_item` uses for the same purpose is used as is.
 ///
-/// **`false` は「戻せない」ではない。** 器を作ったのが宛先 FS 自身なら実 id を持っているので、
-/// そちらから返させる経路がある（`NativeCopyOutcome::reproduced_dir_times`。#1854）。ここが
-/// 決めているのは「前走査を走らせるか」だけで、走らせないなら走査の費用も払わない。
+/// **`false` does not mean "cannot restore".** If the destination FS itself created the container
+/// it holds the real id, so there is a route that makes it return the times from there
+/// (`NativeCopyOutcome::reproduced_dir_times`; #1854). What is decided here is only "whether to
+/// run the pre-scan", and if it is not run the cost of the scan is not paid either.
 pub(super) fn dest_addressable_by_path(dest_fs: &dyn FileSystem) -> bool {
     dest_fs
         .as_writable()
         .is_some_and(|w| !w.requires_create_before_write())
 }
 
-/// 出所ツリーのフォルダーを走査し、起点からの相対セグメント列と更新日時を集める（#1486）。
+/// Walks the folders of the source tree and collects the list of relative segments from the
+/// origin and the modification times (#1486).
 ///
-/// **親が子より先**に並ぶ（[`apply_modified`] が逆順に適用するための前提）。
+/// **Parents come before children** (the premise for [`apply_modified`] to apply them in reverse
+/// order).
 ///
-/// reparse point（ジャンクション / シンボリックリンク）には降りない（#1516 と同じ規則）。
-/// 自分の祖先を指すジャンクションでこの走査が終わらなくなるため。シェルはリンク先の実体を
-/// 複製するので、その配下に作られた宛先フォルダーの更新日時は転送時刻のままになる——
-/// クラウド同様のベストエフォートとして受け入れる。
+/// It does not descend into a reparse point (junction / symbolic link; the same rule as #1516),
+/// because this walk would never end with a junction that points at its own ancestor. The shell
+/// duplicates the entity of the link target, so the modification time of the destination folders
+/// created under it stays at the transfer time — this is accepted as best-effort, as with the
+/// cloud.
 ///
-/// 列挙に失敗したフォルダーはそこで打ち切る（そのフォルダー自身の日時は既に採ってある）。
-/// 日時を持たない項目（`last_modified` が `None`）は黙って落とす。
+/// A folder whose enumeration fails is cut off there (the time of that folder itself has already
+/// been taken). An item that has no time (`last_modified` is `None`) is silently dropped.
 ///
-/// **キャンセルは `list_directory` まで渡す**。これは転送が 1 バイトも動く前に走る前処理で、
-/// 深い木では列挙だけで数秒かかる。ここで止まれないと、押した「キャンセル」が進捗ダイアログの
-/// 中で無反応になる。フォルダーの境界で見るだけでは足りない——項目数の多い**単一フォルダー**
-/// では、その 1 回の列挙が終わるまで戻ってこないため、トークンをバッチ境界まで届ける
-/// （[`collect_directory`] は内部で `None` を渡すので使えない）。途中で抜けたぶんが欠けても
-/// 構わない——その転送自体も同じトークンで止まる。
+/// **Cancellation is passed down to `list_directory`.** This is preprocessing that runs before the
+/// transfer moves even one byte, and in a deep tree the enumeration alone takes several seconds.
+/// If it cannot stop here, the "Cancel" that was pressed becomes unresponsive inside the progress
+/// dialog. Checking only at folder boundaries is not enough — for a **single folder** with many
+/// items, control does not return until that one enumeration finishes, so the token is delivered
+/// down to the batch boundary ([`collect_directory`] cannot be used because it passes `None`
+/// internally). It does not matter if the part skipped by leaving midway is missing — the transfer
+/// itself also stops with the same token.
 ///
 /// [`collect_directory`]: crate::domain::file_system::collect_directory
 pub(super) fn collect_source_dir_times(
@@ -119,8 +134,9 @@ pub(super) fn collect_source_dir_times(
             modified,
         });
     }
-    // 降りる前にその子を `out` へ積むので、**親は必ず子より前**に並ぶ（`apply` の逆順適用が
-    // 「深いほうが先」になる前提）。走査順そのものは LIFO で、この前提には関わらない。
+    // Its children are pushed onto `out` before descending, so **a parent always comes before its
+    // children** (the premise for `apply`'s reverse-order application to be "deeper first"). The
+    // walk order itself is LIFO, and that does not matter to this premise.
     let mut queue: Vec<(PathBuf, Vec<String>)> = vec![(top_src.to_path_buf(), Vec::new())];
     while let Some((dir, rel)) = queue.pop() {
         if cancellation_token.is_some_and(|t| t.load(std::sync::atomic::Ordering::Relaxed)) {
@@ -129,9 +145,10 @@ pub(super) fn collect_source_dir_times(
         let mut sink = VecSink::default();
         match src_fs.list_directory(&dir, &mut sink, cancellation_token) {
             Ok(()) => {}
-            // 列挙の途中で押された。採れたぶんを持って抜ける。
+            // Pressed in the middle of the enumeration. Leave with what has been collected.
             Err(AppError::OperationCancelled) => return out,
-            // 読めない枝は飛ばす（そのフォルダー自身の日時は既に採ってある）。
+            // Skip a branch that cannot be read (the time of that folder itself has already been
+            // taken).
             Err(_) => continue,
         }
         for child in sink.items {
@@ -155,10 +172,12 @@ pub(super) fn collect_source_dir_times(
     out
 }
 
-/// [`collect_source_dir_times`] の結果を、トップレベルの実宛先を起点に実パスへ解く（#1486）。
+/// Resolves the result of [`collect_source_dir_times`] into real paths, starting from the real
+/// top-level destination (#1486).
 ///
-/// 連結は [`join_child`] を 1 セグメントずつ通す——FS 境界パスは https:// URL のクエリを
-/// 末尾に持つことがあり、素朴な [`Path::join`] だとクエリの後ろへ子が付く（#1804）。
+/// The joining goes through [`join_child`] one segment at a time — an FS boundary path can carry
+/// the query of an https:// URL at its end, and with a naive [`Path::join`] the child would be
+/// attached after the query (#1804).
 pub(super) fn resolve_dest_paths(
     top_dest: &Path,
     times: &[SourceDirTime],
@@ -175,23 +194,27 @@ pub(super) fn resolve_dest_paths(
         .collect()
 }
 
-/// 運び終えた宛先の項目へ更新日時を書き戻す（#1486 / #1827）。
+/// Writes the modification time back to the destination items that have been carried (#1486 /
+/// #1827).
 ///
-/// `pairs` は **親が子より先**に並んでいること（作成順そのまま）。ここは逆順に——つまり
-/// 深いほうから——適用する。子の日時を書き換えても親の更新日時は動かないが、順序を
-/// 親側に依存させないための保険で、`Vec` の並びだけで表せる（`gdrive://{id}` のような
-/// ID ベースのパスは階層の深さを綴りから読めないので、パスを見て並べ替える形は採れない）。
+/// `pairs` must have **parents before children** (the creation order as is). This applies them in
+/// reverse order — that is, deepest first. Rewriting the time of a child does not move the
+/// modification time of its parent, but this is insurance so as not to make the order depend on
+/// the parent side, and it can be expressed by the order of the `Vec` alone (an ID-based path such
+/// as `gdrive://{id}` does not let the depth of the hierarchy be read from its spelling, so a form
+/// that sorts by looking at the path cannot be taken).
 ///
-/// **ベストエフォート**。1 件の失敗で転送そのものを失敗させない——バイトはもう運び終わって
-/// おり、日時が揃わないことを理由に「コピーに失敗しました」を出すのは事実に反する。
-/// 失敗は warn ログに残す。
+/// **Best-effort.** The failure of one item does not fail the transfer itself — the bytes have
+/// already been carried, and showing "the copy failed" because the times do not match would be
+/// contrary to the fact. A failure is left in the warn log.
 ///
-/// 戻り値は **1 件でも書き換えたか**（#2633）。途中で失敗した転送が既存のフォルダーへ結合して
-/// いたとき、作った物は無くても既存フォルダーの日時はここで変わる——呼び出し側はそれを実変更
-/// として数える。
+/// The return value is **whether even one item was rewritten** (#2633). When a transfer that
+/// failed midway had merged into an existing folder, the time of the existing folder changes here
+/// even though nothing was created — the caller counts that as an actual change.
 pub(super) fn apply_modified(dest_fs: &dyn FileSystem, pairs: &[(PathBuf, SystemTime)]) -> bool {
-    // 能力の判定は [`dest_accepts_timestamps`] の 1 本だけを通す。ここで
-    // `timestamp_change_support()` をもう一度書くと、同じ規則が 2 か所に割れる。
+    // Pass the capability decision through the single [`dest_accepts_timestamps`]. If
+    // `timestamp_change_support()` were written once more here, the same rule would split into two
+    // places.
     if pairs.is_empty() || !dest_accepts_timestamps(dest_fs) {
         return false;
     }
@@ -208,20 +231,23 @@ pub(super) fn apply_modified(dest_fs: &dyn FileSystem, pairs: &[(PathBuf, System
     changed
 }
 
-/// 運び終えた**ファイル 1 件**へ、出所の更新日時を書き戻す（#1827）。
+/// Writes the source's modification time back to **one file** that has been carried (#1827).
 ///
-/// **呼ぶ前に書き込みハンドル（`open_write` の戻り値）を落としておくこと。**
-/// `flush()` が返った時点で宛先の実体が確定しているとは限らない——`DropboxWriter` は
-/// `Drop` でアップロードセッションを確定する（`finish(false)`。#1080）。落とす前に日時を
-/// 書けば、まだ在らない実体を相手にするか、その後の確定に上書きされる。フォルダーの
-/// 「配下を書き終えてから」（[`apply_modified`]）と同じ規則が、1 つのファイルの中にも効く。
+/// **Drop the write handle (the return value of `open_write`) before calling this.** The
+/// destination entity is not necessarily settled at the moment `flush()` returns —
+/// `DropboxWriter` finalizes the upload session in `Drop` (`finish(false)`; #1080). If the time is
+/// written before dropping, it either targets an entity that does not exist yet or is overwritten
+/// by the finalization that follows. The same rule as the folder's "after what is under it has
+/// been written" ([`apply_modified`]) also applies inside a single file.
 ///
-/// ローカル FS では逆順でも結果は変わらない（実測: `File` を開いたまま別ハンドルで
-/// `SetFileTime` しても、クローズで転送時刻へ戻されはしなかった）。**そこに寄りかからない**
-/// ——順序の正しさを「宛先がどの時点で実体を確定するか」に依存させないための規則である。
+/// On the local FS the result does not change in the reverse order either (measurement: even when
+/// `SetFileTime` was called through another handle while the `File` was still open, closing did
+/// not reset it to the transfer time). **Do not lean on that** — the rule exists so that the
+/// correctness of the order does not depend on "at what point the destination settles the
+/// entity".
 ///
-/// 適用の可否・失敗の扱いは [`apply_modified`] と同じ（宛先が受け付けるときだけ・
-/// ベストエフォート）。
+/// Whether to apply it and how a failure is handled are the same as for [`apply_modified`] (only
+/// when the destination accepts it; best-effort).
 pub(super) fn apply_file_modified(dest_fs: &dyn FileSystem, dest: &Path, modified: SystemTime) {
     apply_modified(dest_fs, &[(dest.to_path_buf(), modified)]);
 }

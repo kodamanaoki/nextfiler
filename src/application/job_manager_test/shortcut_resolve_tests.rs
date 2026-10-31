@@ -1,10 +1,11 @@
-//! `ShortcutResolveJob` が `.url` の候補を**リンク先の実体**で確定させることの検証
-//! （#1055 / #1063）。
+//! Verification that `ShortcutResolveJob` settles the candidate of a `.url` by **the actual entity of
+//! the link target** (#1055 / #1063).
 //!
-//! `cloud_location_for_url()` は URL の構文しか見ていないので、正規 URL がフォルダーか
-//! ファイルかを決められない。ジョブがリンク先の FS へ `get_item()` を投げ、ディレクトリなら
-//! 遷移対象（`Location`）、ファイルなら外部で開く URI つき（`CloudFile`）へ確定させる。
-//! どちらも確定できなければ `Unresolved`（＝`.url` 自体をシェルへ委譲＝ブラウザー）へ落とす。
+//! `cloud_location_for_url()` looks only at the URL's syntax, so it cannot decide whether a
+//! canonical URL is a folder or a file. The job throws `get_item()` at the link target's FS and
+//! settles it to a navigation target (`Location`) for a directory, or to one carrying a URI to open
+//! externally (`CloudFile`) for a file. If neither can be settled, it falls to `Unresolved` (= the
+//! `.url` itself is delegated to the shell = the browser).
 
 use crate::application::job_manager::{
     JobManager, LinkSubject, NoopShortcutResolvedNotifier, ShortcutResolveJob,
@@ -18,16 +19,17 @@ use crate::tests::mocks::MockFileSystem;
 use std::path::Path;
 use std::sync::{Arc, Mutex, mpsc};
 
-/// リンクファイルをどちらの入口で解決したか（#1062）。
+/// Through which entry point the link file was resolved (#1062).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ResolveEntry {
-    /// パスをそのままシェル API へ渡す経路（ローカル）。
+    /// The route that passes the path as is to the shell API (local).
     Local,
-    /// `open_read()` → 一時ファイル経由の経路（クラウド／アーカイブ／リモート）。
+    /// The route via `open_read()` → a temporary file (cloud / archive / remote).
     Remote,
 }
 
-/// 解決結果を固定し、どちらの入口が呼ばれたかを記録する `ShortcutResolver` の差し替え。
+/// A substitute `ShortcutResolver` that fixes the resolution result and records which entry point was
+/// called.
 struct StubResolver {
     target: ShortcutTarget,
     entry: Mutex<Option<ResolveEntry>>,
@@ -59,7 +61,7 @@ impl ShortcutResolver for StubResolver {
     }
 }
 
-/// 完了通知を受け取る `ShortcutResolvedNotifier`。
+/// A `ShortcutResolvedNotifier` that receives the completion notification.
 struct CapturingNotifier(Mutex<mpsc::Sender<ShortcutTarget>>);
 
 impl ShortcutResolvedNotifier for CapturingNotifier {
@@ -68,19 +70,21 @@ impl ShortcutResolvedNotifier for CapturingNotifier {
     }
 }
 
-/// `resolver` が返す候補をジョブへ通し、UI へ届く確定結果を返す。
-/// `sharepoint_fs` を `Some` で渡すと SharePoint スロットへ投入する（＝ログイン済み相当）。
+/// Passes the candidate returned by `resolver` through the job and returns the settled result that
+/// reaches the UI. Passing `sharepoint_fs` as `Some` puts it into the SharePoint slot (= equivalent
+/// to being logged in).
 fn run_job(
     candidate: ShortcutTarget,
     sharepoint_fs: Option<Arc<MockFileSystem>>,
 ) -> ShortcutTarget {
-    // `.url` の置き場所はローカル（シェル能力あり）＝ 従来どおりパスを直接解決する経路。
+    // The `.url` is located locally (has shell capability) = the route that resolves the path directly
+    // as before.
     let source_fs = Arc::new(MockFileSystem::new(vec![]).shell_actionable());
     run_job_on(candidate, sharepoint_fs, source_fs).0
 }
 
-/// `source_fs`（リンクファイルの置き場所）を指定してジョブを走らせ、
-/// `(確定結果, 使われた解決の入口)` を返す。
+/// Runs the job with `source_fs` (where the link file is located) specified and returns
+/// `(settled result, resolution entry point used)`.
 fn run_job_on(
     candidate: ShortcutTarget,
     sharepoint_fs: Option<Arc<MockFileSystem>>,
@@ -110,7 +114,7 @@ fn run_job_on(
     }));
     let target = rx
         .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
-        .expect("解決完了が通知されるべき");
+        .expect("resolution completion should be notified");
     let entry = *resolver.entry.lock().unwrap();
     (target, entry)
 }
@@ -121,7 +125,7 @@ fn sharepoint(url: &str) -> VirtualPath {
     }
 }
 
-/// リンク先がディレクトリだと確認できたら遷移対象として通す。
+/// If the link target is confirmed to be a directory, it is passed through as a navigation target.
 #[test]
 fn confirms_directory_target_against_link_filesystem() {
     let url = "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Reports";
@@ -131,18 +135,18 @@ fn confirms_directory_target_against_link_filesystem() {
     assert_eq!(
         run_job(ShortcutTarget::Location(sharepoint(url)), Some(fs)),
         ShortcutTarget::Location(sharepoint(url)),
-        "ディレクトリと確認できた候補は遷移対象のまま通すべき"
+        "a candidate confirmed to be a directory should be passed through as a navigation target"
     );
 }
 
-/// リンク先がファイルなら、**外部で開く URI まで確定させて**返す（#1063）。
+/// If the link target is a file, it returns **settled down to the URI to open externally** (#1063).
 ///
-/// Office 対象拡張子で直リンクが取れるので、ブラウザーのダウンロードではなくデスクトップ
-/// Office の URI になる（ペイン内で同じファイルを Enter したときと同じ結果）。
+/// A direct link can be obtained for Office-target extensions, so it becomes a desktop Office URI
+/// rather than a browser download (the same result as pressing Enter on the same file in a pane).
 #[test]
 fn resolves_office_file_target_to_desktop_office_uri() {
     let url = "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/memo.xlsx";
-    // `mark_as_dir` しない ＝ `get_item()` はファイルとして返す。
+    // No `mark_as_dir` = `get_item()` returns it as a file.
     let fs = Arc::new(MockFileSystem::new(vec![url]).web_openable());
     fs.document_urls
         .lock()
@@ -155,11 +159,11 @@ fn resolves_office_file_target_to_desktop_office_uri() {
             location: sharepoint(url),
             uri: format!("ms-excel:ofe|u|{url}"),
         },
-        "Office 対象のリンク先はデスクトップ Office の URI にするべき"
+        "the link target of an Office-target file should become a desktop Office URI"
     );
 }
 
-/// Office 対象外の拡張子はブラウザー URL で開く（#1063）。
+/// Extensions that are not Office targets are opened with the browser URL (#1063).
 #[test]
 fn resolves_non_office_file_target_to_browser_url() {
     let url = "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/spec.pdf";
@@ -179,10 +183,11 @@ fn resolves_non_office_file_target_to_browser_url() {
     );
 }
 
-/// **拡張子を持たないファイル**も、実体がファイルならファイルとして扱う（#1063）。
+/// A **file with no extension** is also treated as a file if the actual entity is a file (#1063).
 ///
-/// 以前は末尾セグメントの拡張子で推測していたため、`README` のようなファイルがフォルダーと
-/// 誤判定されて遷移し、列挙エラーのトーストになっていた。実体で分けるので拡張子は要らない。
+/// Previously it was guessed from the extension of the last segment, so a file like `README` was
+/// misjudged as a folder and navigated into, producing an enumeration-error toast. The distinction
+/// is made by the actual entity, so no extension is needed.
 #[test]
 fn resolves_extensionless_file_target_as_file() {
     let url = "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/README";
@@ -199,15 +204,16 @@ fn resolves_extensionless_file_target_as_file() {
             location: sharepoint(url),
             uri: browser.to_string(),
         },
-        "拡張子が無くても実体がファイルならファイルとして開くべき"
+        "even without an extension it should be opened as a file if the actual entity is a file"
     );
 }
 
-/// リンク先はファイルだが URL を引けないときは従来経路へ落とす（無反応にしない）。
+/// When the link target is a file but its URL cannot be obtained, it falls to the existing route
+/// (it must not be left unresponsive).
 #[test]
 fn falls_back_when_file_target_has_no_url() {
     let url = "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/memo.xlsx";
-    // web_openable だが URL 未登録 ＝ `document_url()` / `browser_url()` とも失敗する。
+    // web_openable but no URL registered = both `document_url()` and `browser_url()` fail.
     let fs = Arc::new(MockFileSystem::new(vec![url]).web_openable());
 
     assert_eq!(
@@ -216,7 +222,7 @@ fn falls_back_when_file_target_has_no_url() {
     );
 }
 
-/// Web URL 能力を持たない FS のファイルも従来経路へ落とす。
+/// A file on an FS without the Web URL capability also falls to the existing route.
 #[test]
 fn falls_back_when_link_filesystem_is_not_web_openable() {
     let url = "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/memo.xlsx";
@@ -228,7 +234,8 @@ fn falls_back_when_link_filesystem_is_not_web_openable() {
     );
 }
 
-/// リンク先を引けない（項目が無い / API エラー）ときも従来経路へ落とす。無反応にしない。
+/// When the link target cannot be looked up (no such item / API error), it also falls to the
+/// existing route. It must not be left unresponsive.
 #[test]
 fn falls_back_when_link_target_cannot_be_read() {
     let url = "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Gone";
@@ -241,7 +248,8 @@ fn falls_back_when_link_target_cannot_be_read() {
     );
 }
 
-/// 対象サービスの FS が未投入（＝未ログイン）なら確認できないので従来経路へ落とす。
+/// If the target service's FS has not been put in (= not logged in), it cannot be confirmed, so it
+/// falls to the existing route.
 #[test]
 fn falls_back_when_service_filesystem_is_absent() {
     let url = "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Reports";
@@ -249,24 +257,26 @@ fn falls_back_when_service_filesystem_is_absent() {
     assert_eq!(
         run_job(ShortcutTarget::Location(sharepoint(url)), None),
         ShortcutTarget::Unresolved,
-        "未ログインでは確認できないのでブラウザーへ落とすべき"
+        "when not logged in it cannot be confirmed, so it should fall to the browser"
     );
 }
 
-/// 共有リンクは `get_item()` で引けないため確認を飛ばし、URL の種別マーカーの判定を活かす。
-/// ここで FS へ問い合わせると必ず失敗し、フォルダーの共有リンクが開けなくなる。
+/// A share link cannot be looked up with `get_item()`, so the confirmation is skipped and the
+/// decision from the URL's kind marker is used. Querying the FS here would always fail, and folder
+/// share links could no longer be opened.
 #[test]
 fn skips_confirmation_for_sharing_links() {
     let target = sharepoint("https://contoso.sharepoint.com/:f:/s/Team/Ec_AbC123?e=xYz");
-    // FS を投入しない＝問い合わせれば必ず失敗する状況でも通ること。
+    // It must pass even in a situation where no FS is put in = any query would always fail.
     assert_eq!(
         run_job(ShortcutTarget::Location(target.clone()), None),
         ShortcutTarget::Location(target),
-        "共有リンクは実体確認を飛ばすべき"
+        "a share link should skip the confirmation of the actual entity"
     );
 }
 
-/// `.lnk` 由来の結果（ローカル参照先）は確認の対象外でそのまま通る。
+/// A result derived from a `.lnk` (a local reference target) is outside the confirmation and passes
+/// through as is.
 #[test]
 fn leaves_local_shortcut_results_untouched() {
     let dir = std::path::PathBuf::from("C:\\link_target");
@@ -277,38 +287,39 @@ fn leaves_local_shortcut_results_untouched() {
     assert_eq!(run_job(ShortcutTarget::File, None), ShortcutTarget::File);
 }
 
-/// リンクファイルの**置き場所**でどちらの入口を使うかが決まる（#1062）。
+/// Which entry point is used is decided by **where the link file is located** (#1062).
 ///
-/// 判定は「開く」の振り分けと同じ `as_shell_actionable()`。シェル能力を持たない FS
-/// （クラウド／WebDAV／FTP／SFTP／アーカイブ）でパスを直接シェル API へ渡すと必ず失敗し、
-/// リモート上の `.lnk` がショートカットとして機能しない。
+/// The decision is the same `as_shell_actionable()` as the "open" dispatch. Passing a path directly
+/// to the shell API on an FS without shell capability (cloud / WebDAV / FTP / SFTP / archive) always
+/// fails, and a `.lnk` on a remote would not function as a shortcut.
 #[test]
 fn chooses_resolve_entry_by_source_filesystem_capability() {
     let local = Arc::new(MockFileSystem::new(vec![]).shell_actionable());
     assert_eq!(
         run_job_on(ShortcutTarget::Unresolved, None, local).1,
         Some(ResolveEntry::Local),
-        "シェルへパスを渡せる FS はそのまま解決するべき"
+        "an FS that can pass the path to the shell should resolve it as is"
     );
 
-    // クラウド相当（シェル能力なし・Web URL 能力あり）。
+    // Equivalent to cloud (no shell capability, has Web URL capability).
     let cloud = Arc::new(MockFileSystem::new(vec![]).web_openable());
     assert_eq!(
         run_job_on(ShortcutTarget::Unresolved, None, cloud).1,
         Some(ResolveEntry::Remote),
-        "クラウド上のリンクファイルは一時ファイル経由で解決するべき"
+        "a link file on the cloud should be resolved via a temporary file"
     );
 
-    // アーカイブ相当（どちらの能力も無い）。
+    // Equivalent to an archive (has neither capability).
     let archive = Arc::new(MockFileSystem::new(vec![]));
     assert_eq!(
         run_job_on(ShortcutTarget::Unresolved, None, archive).1,
         Some(ResolveEntry::Remote),
-        "アーカイブ内のリンクファイルも一時ファイル経由で解決するべき"
+        "a link file inside an archive should also be resolved via a temporary file"
     );
 }
 
-/// リモート経路の結果（`LocalFile`）は `.url` の確定処理の対象外でそのまま通る（#1062）。
+/// A result from the remote route (`LocalFile`) is outside the `.url` settling process and passes
+/// through as is (#1062).
 #[test]
 fn leaves_remote_shortcut_file_results_untouched() {
     let target = std::path::PathBuf::from("C:\\link_target\\app.exe");
@@ -319,8 +330,9 @@ fn leaves_remote_shortcut_file_results_untouched() {
     );
 }
 
-/// SFTP 上のシンボリックリンクの行を解決ジョブへ通し、`(確定結果, 解決器が呼ばれたか, 運ばれた行)`
-/// を返す（#2879）。`fs` はリンクの置き場所（シェル能力なし）。
+/// Passes a symbolic-link row on SFTP through the resolve job and returns
+/// `(settled result, whether the resolver was called, the row that was carried)` (#2879). `fs` is
+/// where the link is located (no shell capability).
 fn run_symlink_job(
     fs: Arc<MockFileSystem>,
     link: &str,
@@ -363,14 +375,15 @@ fn run_symlink_job(
     }));
     let payload = rx
         .recv_timeout(crate::tests::wait::ASYNC_RESULT_TIMEOUT)
-        .expect("解決完了が通知されるべき");
+        .expect("resolution completion should be notified");
     let entry = *resolver.entry.lock().unwrap();
     (payload.target, entry, payload.symlink_item)
 }
 
-/// シンボリックリンクは**置き場所の FS にたどらせて**種別を決める（#2879）。参照先がフォルダーなら
-/// リンク行そのものへ入る指示（`LinkedDirectory`）を返し、行を UI へ持ち帰る。リンクファイル用の
-/// 解決器（中身を読む）は呼ばない——SFTP のリンクには読む中身が無い。
+/// A symbolic link has its kind decided by **having the FS where it is located follow it** (#2879).
+/// If the referent is a folder, it returns the instruction to enter the link row itself
+/// (`LinkedDirectory`) and carries the row back to the UI. The resolver for link files (which reads
+/// the contents) is not called — an SFTP link has no contents to read.
 #[test]
 fn symlink_to_directory_resolves_to_linked_directory() {
     let link = "/upload/link";
@@ -381,14 +394,15 @@ fn symlink_to_directory_resolves_to_linked_directory() {
     assert_eq!(target, ShortcutTarget::LinkedDirectory);
     assert_eq!(
         entry, None,
-        "シンボリックリンクにリンクファイルの解決器を使わない"
+        "the link-file resolver is not used for a symbolic link"
     );
-    let row = row.expect("フォルダー行と同じ入口へ流すため、行を持ち帰るべき");
+    let row = row.expect("carry the row back so it flows to the same entry as a folder row");
     assert_eq!(row.path, std::path::PathBuf::from(link));
     assert_eq!(row.file_type, crate::domain::FileType::Symlink);
 }
 
-/// 参照先がファイルなら従来のファイル経路（`File` → 項目自体を FS の能力どおりに開く）。
+/// If the referent is a file, the existing file route (`File` → open the item itself according to the
+/// FS's capability).
 #[test]
 fn symlink_to_file_resolves_to_file_route() {
     let link = "/upload/flink";
@@ -396,7 +410,7 @@ fn symlink_to_file_resolves_to_file_route() {
     assert_eq!(run_symlink_job(fs, link).0, ShortcutTarget::File);
 }
 
-/// 参照先が無い（たどった先が `PathNotFound`）ならリンク切れ。
+/// If there is no referent (the followed target is `PathNotFound`), the link is broken.
 #[test]
 fn dangling_symlink_resolves_to_broken_link() {
     let link = "/upload/dangling";
@@ -408,8 +422,8 @@ fn dangling_symlink_resolves_to_broken_link() {
     assert_eq!(run_symlink_job(fs, link).0, ShortcutTarget::BrokenLink);
 }
 
-/// 「無い」以外の失敗は確かめられなかったことを返す。ファイル経路へ落とすと、フォルダーへの
-/// リンクに「このファイルを開けない」の通知が出る。
+/// A failure other than "does not exist" returns that it could not be verified. Falling to the file
+/// route would show a "cannot open this file" notification for a link to a folder.
 #[test]
 fn unreadable_symlink_target_is_reported_not_opened_as_file() {
     let link = "/upload/denied";
@@ -418,8 +432,9 @@ fn unreadable_symlink_target_is_reported_not_opened_as_file() {
     assert_eq!(run_symlink_job(fs, link).0, ShortcutTarget::UnreadableLink);
 }
 
-/// リンクをたどらない FS（FTP の `stat` は親の LIST から引くので `Symlink` のまま返る）では
-/// 種別を決められないので従来経路（`Unresolved`）へ落とす。フォルダーと決めつけて入らない。
+/// On an FS that does not follow links (FTP's `stat` is derived from the parent's LIST, so it comes
+/// back as `Symlink`), the kind cannot be decided, so it falls to the existing route
+/// (`Unresolved`). It does not assume a folder and enter it.
 #[test]
 fn symlink_on_non_following_filesystem_falls_back() {
     let link = "/pub/link";
@@ -428,11 +443,13 @@ fn symlink_on_non_following_filesystem_falls_back() {
     assert_eq!(run_symlink_job(fs, link).0, ShortcutTarget::Unresolved);
 }
 
-/// no-op 通知先が公開されていることの確認（ヘッドレス構成の回帰）。
+/// Confirms that the no-op notification target is public (a regression guard for the headless
+/// configuration).
 ///
-/// **検証はコンパイルそのもの**（型の公開・`dyn` への coerce = オブジェクト安全性）で、
-/// no-op の実行結果には観測点が無いため assert は置かない。無検証テストの棚卸し（#894）で
-/// 毎回蒸し返さないようにここに理由を残す。
+/// **The verification is compilation itself** (the type being public, and coercion to `dyn` = object
+/// safety); there is no observation point in the no-op's execution result, so no assert is placed.
+/// The reason is left here so that it is not raised again every time in the audit of untested tests
+/// (#894).
 #[test]
 fn noop_notifier_is_constructible() {
     let _: Arc<dyn ShortcutResolvedNotifier> = Arc::new(NoopShortcutResolvedNotifier);

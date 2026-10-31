@@ -372,7 +372,7 @@ Files v4.1.5 のパンくず右クリックに倣ったもので、現在地へ�
 門には前者を渡します。落としたものを渡すと `np ` が語形に入り、**外部プロセス起動の分岐が空白の有無で
 広がります**。順序を文の並びに委ねず戻り値で分けてあるのは、`WindowState` を要する `handle_return_key`
 の中に置くとテストから測れないためです（#1538 は対照ビルドを実機で走らせて確かめています）。空白を落とす
-理由そのものは [path_handling.md](../filesystem/path_handling.md#43-ドライブレター補完-issue-102) 側。
+理由そのものは [path_handling.md](../filesystem/path_handling.md#43-drive-letter-completion-issue-102) 側。
 
 **打鍵即実行を許す入口はここ（Omnibar の `Edit`）だけ**です。移動先（Goto）ダイアログ・argv / IPC・
 履歴ドロップダウンは「場所」を受け取る入口なので通しません。入口を足したときに落ちる方向

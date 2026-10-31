@@ -1,13 +1,15 @@
-//! `DuplicateNameResolveJob` の検証（#1087）。
+//! Verification of `DuplicateNameResolveJob` (#1087).
 //!
-//! 複製の一意名解決は UI スレッドから外してある。判定（`name_exists`）はクラウド FS で
-//! `block_on_async` の同期 HTTP になり、既存の `foo~1`, `foo~2` … を 1 つずつ潰す探索なので、
-//! 同じ項目を繰り返し複製するほど往復が増えるため。ここではジョブが
+//! The unique-name resolution for duplicates has been moved off the UI thread. The decision
+//! (`name_exists`) becomes a synchronous HTTP call via `block_on_async` on a cloud FS, and it is a
+//! search that rules out the existing `foo~1`, `foo~2` … one at a time, so the more often the same
+//! item is duplicated, the more round trips it takes. Here we check that the job
 //!
-//! - FS 能力に応じた判定（階層系は `exists`、フラット ID 系は `resolve_existing`）で採番すること
-//! - 陳腐化した要求（キャンセル済み）では通知しないこと
+//! - numbers names with the decision matching the FS capability (`exists` for hierarchical ones,
+//!   `resolve_existing` for flat-ID ones)
+//! - does not notify for a stale (already canceled) request
 //!
-//! を見る。名前の生成規則そのものは `application::unique_name` のテストが持つ。
+//! The name generation rules themselves are covered by the tests of `application::unique_name`.
 
 use crate::application::job_manager::{
     DuplicateNameResolveJob, DuplicateNameResolveRequest, DuplicateNameResolvedNotifier,
@@ -20,7 +22,7 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
-/// 完了通知を受け取る `DuplicateNameResolvedNotifier`。
+/// A `DuplicateNameResolvedNotifier` that receives the completion notification.
 #[derive(Default)]
 struct CapturingNotifier(Mutex<Vec<DuplicateNameResolvedPayload>>);
 
@@ -32,7 +34,8 @@ impl DuplicateNameResolvedNotifier for CapturingNotifier {
 
 fn noop_progress(_: crate::domain::file_system::ProgressInfo) {}
 
-/// ジョブを単体で（ワーカースレッドを介さず）実行し、UI へ届いたペイロードを返す。
+/// Runs the job on its own (without going through a worker thread) and returns the payloads that
+/// reached the UI.
 fn run_job(
     fs: Arc<dyn crate::domain::FileSystem>,
     dest_dir: &str,
@@ -43,8 +46,9 @@ fn run_job(
     run_job_with_token(fs, dest_dir, &[display_name], &token)
 }
 
-/// 呼び出し側が用意したキャンセルトークンでジョブを実行する（解決の**途中で**キャンセルされる
-/// 状況を作るため）。対象は複数渡せる（#1427）。全項目が同じ `dest_dir` を持つ場合の薄い包み。
+/// Runs the job with a cancellation token prepared by the caller (to create the situation where it
+/// is canceled **midway through** the resolution). Multiple targets can be passed (#1427). A thin
+/// wrapper for the case where all items share the same `dest_dir`.
 fn run_job_with_token(
     fs: Arc<dyn crate::domain::FileSystem>,
     dest_dir: &str,
@@ -61,8 +65,8 @@ fn run_job_with_token(
     )
 }
 
-/// 項目ごとに違う `dest_dir` を持たせてジョブを実行する（#2261）。`items` は
-/// `(複製先, 表示名)`。
+/// Runs the job giving each item a different `dest_dir` (#2261). `items` is
+/// `(duplicate destination, display name)`.
 fn run_job_multi_dest(
     fs: Arc<dyn crate::domain::FileSystem>,
     items: &[(&str, &str)],
@@ -91,8 +95,8 @@ fn run_job_multi_dest(
         duplicate_name_notifier: notifier.clone(),
     };
     assert_eq!(job.op_type(), file_op::RESOLVE_DUPLICATE_NAME);
-    // 進捗ダイアログを伴わない読み取り系。Exclusive レーンへ載せると、実行中のコピー等が
-    // 終わるまで入力ダイアログが開かない。
+    // A read-only kind that comes with no progress dialog. If it were put on the Exclusive lane, the
+    // input dialog would not open until a running copy or the like finished.
     assert_eq!(job.lane(), JobLane::Concurrent);
 
     let progress: &(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync) =
@@ -114,7 +118,8 @@ fn run_job_multi_dest(
 
 #[test]
 fn resolves_next_free_name_on_hierarchical_fs() {
-    // 階層系（ローカル/Dropbox/SMB）は `exists` で判定する。既存の `foo~1.txt` を避けること。
+    // Hierarchical ones (local/Dropbox/SMB) are decided with `exists`. The existing `foo~1.txt` must
+    // be avoided.
     let fs = Arc::new(MockFileSystem::new(vec![
         "C:\\dir\\foo.txt",
         "C:\\dir\\foo~1.txt",
@@ -124,10 +129,11 @@ fn resolves_next_free_name_on_hierarchical_fs() {
     assert_eq!(payloads[0].items.len(), 1);
     assert!(
         payloads[0].approved_listing.is_none(),
-        "通常モードは承認済みにしない"
+        "normal mode must not mark it as approved"
     );
     assert_eq!(payloads[0].items[0].new_name, "foo~2.txt");
-    // 投入元の識別子と複製先はそのまま運ぶ（受信側の陳腐化判定と投入に要る）。
+    // The submitter's identifier and the duplicate destination are carried as is (needed by the
+    // receiver for the staleness check and for submission).
     assert_eq!(payloads[0].job_id, JobId::from_raw(7));
     assert_eq!(payloads[0].view_id, ViewId(1));
     assert_eq!(
@@ -141,7 +147,8 @@ fn resolves_next_free_name_on_hierarchical_fs() {
     );
 }
 
-/// #2677: 連番モードは 1 項目を複製数ぶんの名前へ展開し、承認時点の一覧を運ぶ。
+/// #2677: Sequence mode expands one item into as many names as the duplicate count, and carries the
+/// list as of approval.
 #[test]
 fn series_mode_expands_one_item_into_count_names_and_is_pre_approved() {
     use crate::application::job_manager::DuplicateSeries;
@@ -188,7 +195,7 @@ fn series_mode_expands_one_item_into_count_names_and_is_pre_approved() {
     assert_eq!(
         payloads[0].approved_listing.as_ref(),
         Some(&dest),
-        "連番の結果は承認済みで、承認時点の一覧を運ぶ"
+        "the sequence result is approved and carries the list as of approval"
     );
     let names: Vec<&str> = payloads[0]
         .items
@@ -203,11 +210,12 @@ fn series_mode_expands_one_item_into_count_names_and_is_pre_approved() {
     }
 }
 
-/// #1427: 複数対象の名前は**1 回の要求で**まとめて解決し、要求と同順で返すこと。
+/// #1427: The names of multiple targets must be resolved together **in a single request** and
+/// returned in the same order as the request.
 ///
-/// バッチ内で名前がぶつからないことも同時に見る——`foo.txt` と `foo~1.txt` はどちらも
-/// 実在するので、1 件ずつ独立に解決すると両方 `foo~2.txt` になる（採番の確保集合を外すと
-/// ここが赤になる）。
+/// It also checks that names do not collide within the batch — `foo.txt` and `foo~1.txt` both
+/// exist, so resolving each independently would give both `foo~2.txt` (removing the reserved set
+/// for numbering turns this red).
 #[test]
 fn resolves_all_requested_names_in_order_without_collision() {
     let fs = Arc::new(MockFileSystem::new(vec![
@@ -217,14 +225,19 @@ fn resolves_all_requested_names_in_order_without_collision() {
     ]));
     let token = AtomicBool::new(false);
     let payloads = run_job_with_token(fs, "C:\\dir", &["foo.txt", "foo~1.txt", "bar.txt"], &token);
-    assert_eq!(payloads.len(), 1, "通知は 1 回にまとめること");
+    assert_eq!(
+        payloads.len(),
+        1,
+        "the notification must be consolidated into one"
+    );
     let names: Vec<&str> = payloads[0]
         .items
         .iter()
         .map(|i| i.new_name.as_str())
         .collect();
     assert_eq!(names, vec!["foo~2.txt", "foo~3.txt", "bar~1.txt"]);
-    // 表示名と複製元は要求のものがそのまま対応して返ること（対応がずれると別の項目を複製する）。
+    // The display names and duplicate sources must be returned corresponding to those of the request
+    // as is (if the correspondence shifts, a different item gets duplicated).
     let sources: Vec<&str> = payloads[0]
         .items
         .iter()
@@ -235,9 +248,10 @@ fn resolves_all_requested_names_in_order_without_collision() {
 
 #[test]
 fn resolves_name_on_flat_id_cloud_via_resolve_existing() {
-    // #774: フラット ID 系（Box/GD）は合成パスが有効な id にならず `exists` が常に false を
-    // 返す。`name_exists` 経由なら `resolve_existing` で既存同名を検知して採番できること
-    // （#1087 以前は presentation 側に同じ判定が書き写されていた）。
+    // #774: On flat-ID ones (Box/GD), the synthetic path does not become a valid id and `exists`
+    // always returns false. Going through `name_exists`, an existing item of the same name must be
+    // detected via `resolve_existing` so that numbering works (before #1087 the same decision was
+    // copied into the presentation side).
     let fs = Arc::new(
         MockFileSystem::new(vec![]).with_flat_id_children("box://0", vec!["foo.txt", "foo~1.txt"]),
     );
@@ -246,9 +260,10 @@ fn resolves_name_on_flat_id_cloud_via_resolve_existing() {
     assert_eq!(payloads[0].items[0].new_name, "foo~2.txt");
 }
 
-/// 1 回目の `exists` でキャンセルを立て、問い合わせ回数を数える FS。
+/// An FS that raises cancellation on the first `exists` and counts the number of queries.
 ///
-/// 「解決の**途中で**ユーザーが移動した」状況を決定的に作るための細工。
+/// A device for deterministically creating the situation where "the user navigated away **midway
+/// through** the resolution".
 struct CancelOnFirstExists {
     inner: MockFileSystem,
     token: Arc<AtomicBool>,
@@ -290,7 +305,8 @@ impl crate::domain::FileSystem for CancelOnFirstExists {
         self.inner.open_read(path)
     }
 
-    /// 階層パス系として扱わせる（`name_exists` が `exists` へ落ちる経路を通す）。
+    /// Makes it be treated as a hierarchical-path kind (takes the route where `name_exists` falls
+    /// through to `exists`).
     fn as_writable(&self) -> Option<&dyn crate::domain::file_system::WritableFileSystem> {
         None
     }
@@ -298,9 +314,10 @@ impl crate::domain::FileSystem for CancelOnFirstExists {
 
 #[test]
 fn cancellation_stops_further_probes_mid_search() {
-    // 採番は空き番号が見つかるまで `foo~1`, `foo~2` … を 1 つずつ潰す。開始時にしか
-    // キャンセルを見ないと、捨てたジョブが残りの往復（クラウドでは同期 HTTP）を最後まで
-    // 続けてしまう。1 回目の問い合わせでキャンセルが立ったら、そこで探索を止めること。
+    // Numbering rules out `foo~1`, `foo~2` … one at a time until a free number is found. If
+    // cancellation were checked only at the start, a discarded job would keep running the remaining
+    // round trips (synchronous HTTP on the cloud) to the very end. Once cancellation is raised at
+    // the first query, the search must stop right there.
     let token = Arc::new(AtomicBool::new(false));
     let fs = Arc::new(CancelOnFirstExists {
         inner: MockFileSystem::new(vec![
@@ -318,40 +335,45 @@ fn cancellation_stops_further_probes_mid_search() {
     assert_eq!(
         fs.calls.load(std::sync::atomic::Ordering::Relaxed),
         1,
-        "キャンセル後は問い合わせを続けないこと（空き番号まで潰し続けてはいけない）"
+        "must not continue querying after cancellation (must not keep ruling out numbers until a free one)"
     );
     assert!(
         payloads.is_empty(),
-        "打ち切った探索の結果を通知してはいけない"
+        "must not notify the result of an aborted search"
     );
 }
 
 #[test]
 fn cancelled_request_notifies_nothing() {
-    // 解決中にユーザーが別の場所へ移動したら結果は捨てる。通知すると、今いる場所と無関係な
-    // 項目の複製ダイアログが後から突然開く。
+    // If the user navigates elsewhere during resolution, the result is discarded. If it were
+    // notified, the duplicate dialog for an item unrelated to the current location would suddenly
+    // open later.
     let fs = Arc::new(MockFileSystem::new(vec!["C:\\dir\\foo.txt"]));
     let payloads = run_job(fs, "C:\\dir", "foo.txt", true);
-    assert!(payloads.is_empty(), "キャンセル済みの要求は通知しないべき");
+    assert!(
+        payloads.is_empty(),
+        "a canceled request should not be notified"
+    );
 }
 
 #[test]
 fn resolution_runs_on_the_job_not_the_caller() {
-    // 判定が FS へ届いていること（＝解決がジョブの中で起きていること）を呼び出し記録で見る。
-    // ここが空なら解決は別のどこか（UI スレッド）で済まされている。
+    // Check from the call record that the decision reached the FS (i.e. that the resolution happened
+    // inside the job). If this is empty, the resolution was done somewhere else (the UI thread).
     let fs = Arc::new(MockFileSystem::new(vec!["C:\\dir\\foo.txt"]));
     let calls_before = fs.get_calls().len();
     let payloads = run_job(fs.clone(), "C:\\dir", "foo.txt", false);
     assert_eq!(payloads.len(), 1);
     assert!(
         fs.get_calls().len() > calls_before,
-        "一意名の判定は FS への問い合わせを伴うべき"
+        "the unique-name decision should involve queries to the FS"
     );
 }
 
-/// #2261: 宛先が違う項目どうしは**別々に**予約集合を持つこと。1 つの予約集合で畳むと、
-/// 別フォルダーの同名どうしが互いを避け合って片方が余計に採番されてしまう
-/// （`a.txt` が両方とも `a~1.txt` のはずが、片方だけ `a~2.txt` になる）。
+/// #2261: Items with different destinations must hold **separate** reserved sets. If folded into a
+/// single reserved set, same-named items in different folders would avoid each other and one of
+/// them would be numbered unnecessarily (both `a.txt` should become `a~1.txt`, but only one ends up
+/// as `a~2.txt`).
 #[test]
 fn names_are_resolved_per_destination() {
     let fs = Arc::new(MockFileSystem::new(vec![
@@ -370,16 +392,17 @@ fn names_are_resolved_per_destination() {
     assert_eq!(
         names,
         vec!["a~1.txt", "a~1.txt"],
-        "別の宛先どうしは互いの採番を避け合わないこと"
+        "different destinations must not avoid each other's numbering"
     );
 }
 
-/// #2261: 既存名の判定（`name_exists`）は**その項目自身の**複製先に対して行うこと。他の項目
-/// の宛先を使って判定すると、まだ何も無い側の宛先にまで既存物の採番がにじむ。
+/// #2261: The existing-name decision (`name_exists`) must be made against **that item's own**
+/// duplicate destination. If another item's destination were used for the decision, the numbering
+/// of existing items would bleed into a destination that still has nothing in it.
 #[test]
 fn existence_is_asked_against_each_items_own_parent() {
-    // dir1 には `a.txt` と `a~1.txt` が既にある（次は `a~2.txt`）。
-    // dir2 には `a.txt` しかない（次は `a~1.txt`）。
+    // dir1 already has `a.txt` and `a~1.txt` (next is `a~2.txt`).
+    // dir2 has only `a.txt` (next is `a~1.txt`).
     let fs = Arc::new(MockFileSystem::new(vec![
         "C:\\dir1\\a.txt",
         "C:\\dir1\\a~1.txt",
@@ -397,6 +420,6 @@ fn existence_is_asked_against_each_items_own_parent() {
     assert_eq!(
         names,
         vec!["a~2.txt", "a~1.txt"],
-        "各項目は自分の複製先だけを見て採番すること"
+        "each item must be numbered by looking only at its own duplicate destination"
     );
 }

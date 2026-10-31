@@ -1,480 +1,477 @@
-# Box アクセス機能 詳細仕様
+# Box Access Specification
 
-NextFiler における Box ファイルシステムへのアクセス機能の詳細仕様。
+Detailed specification of NextFiler's access to the Box file system.
 
 > [!IMPORTANT]
-> Box は OneDrive / SharePoint（いずれも Microsoft Graph の **URL パスベース**）と異なり、
-> ファイル/フォルダーを **ID で一意に識別する ID ベース** のストレージである（Google Drive と同型）。
-> 本仕様の各所でこの差異が現れる。
+> Unlike OneDrive / SharePoint (both **URL-path-based** on Microsoft Graph), Box is **ID-based** storage
+> that identifies files and folders uniquely by ID (the same type as Google Drive).
+> This difference shows up throughout this specification.
 
 ---
 
-## 1. ファイルシステムの構成要素
+## 1. Components of the file system
 
-### 1.1 ドメインモデル
+### 1.1 Domain model
 
-Box は簡易 REST 三種（Dropbox / Box / Google Drive）の共通基盤 `RestCloudFileSystem<P>`
-に載っており、`BoxFileSystem` は**型エイリアス**である（`box_filesystem.rs`）:
+Box sits on `RestCloudFileSystem<P>`, the shared foundation of the simple REST cluster (Dropbox / Box / Google Drive),
+and `BoxFileSystem` is a **type alias** (`box_filesystem.rs`):
 
 ```rust
 pub type BoxFileSystem = RestCloudFileSystem<BoxProvider>;
 ```
 
-`src/infrastructure/box_filesystem.rs` および `box_filesystem/` 配下に定義される主要型:
+The main types defined in `src/infrastructure/box_filesystem.rs` and under `box_filesystem/`:
 
-| 型 | 所在 | 用途 |
+| Type | Location | Purpose |
 | --- | --- | --- |
-| `RestCloudFileSystem<P>` | `rest_cloud_filesystem.rs` | `FileSystem` / `WritableFileSystem` トレイトの実装本体（共通）。`auth_service` / `reqwest::Client` / `base_url` と provider を保持し、全ページ収集ループ・件数ベースの cancel/progress ループ・トレイトブリッジを担う |
-| `BoxProvider` | `box_filesystem/provider.rs` | `CloudProvider` 実装。「1 ページ / 1 件」単位の API 呼び出しと Box 固有ポリシー（フラット id・`/folders`↔`/files`↔`/web_links` の 404 フォールバック・複製先導出・進捗表示名・`requires_create_before_write() == true`・`supports_exclusive_create() == true`）のみを持つ |
-| `open_read` | `box_filesystem/reader.rs` | ダウンロードの実体（`GET /files/{id}/content`）。失敗後にだけ種別を確かめ、`web_link` は `Unsupported` に落とす（#1864）。`BoxProvider::open_read()` はここへ委譲するだけ |
-| `CloudStreamingReader` | `cloud_primitives.rs` | ダウンロードのストリーミング `Read` 実装（クラウド FS 共通）。`spawn_streaming_download()` が生成する |
-| `BoxWriter` | `box_filesystem/writer.rs` | アップロードの `Write` 実装（Simple multipart / chunked upload セッションを内包）。モジュール内の非公開型で、`open_write()` が `Box<dyn Write + Send>` として返す |
+| `RestCloudFileSystem<P>` | `rest_cloud_filesystem.rs` | The body of the `FileSystem` / `WritableFileSystem` trait implementation (shared). It holds `auth_service` / `reqwest::Client` / `base_url` and the provider, and carries the collect-all-pages loop, the count-based cancel/progress loop and the trait bridge |
+| `BoxProvider` | `box_filesystem/provider.rs` | The `CloudProvider` implementation. It holds only the API calls in units of "one page / one item" and the Box-specific policies (flat ids, the 404 fallback across `/folders` ↔ `/files` ↔ `/web_links`, derivation of the duplicate destination, the display name for progress, `requires_create_before_write() == true`, `supports_exclusive_create() == true`) |
+| `open_read` | `box_filesystem/reader.rs` | The body of the download (`GET /files/{id}/content`). It checks the kind only after a failure, and drops a `web_link` to `Unsupported` (#1864). `BoxProvider::open_read()` only delegates to it |
+| `CloudStreamingReader` | `cloud_primitives.rs` | The streaming `Read` implementation of the download (shared by the cloud file systems). It is produced by `spawn_streaming_download()` |
+| `BoxWriter` | `box_filesystem/writer.rs` | The `Write` implementation of the upload (it contains a simple multipart / chunked upload session). A private type inside the module that `open_write()` returns as `Box<dyn Write + Send>` |
 
-REST API レスポンスのデシリアライズに使用する内部 serde 型（`box_filesystem/models.rs`）:
+The internal serde types used to deserialize REST API responses (`box_filesystem/models.rs`):
 
-| 型 | 用途 |
+| Type | Purpose |
 | --- | --- |
-| `BoxEntry` | ファイル/フォルダーのメタデータ（`type`, `id`, `name`, `size`, `modified_at`, `content_modified_at`, `created_at`, `parent`） |
-| `BoxFolderItems` | `{ "entries": [...], "total_count", "offset", "limit" }` の一覧レスポンス |
-| `BoxUploadResult` | simple upload の `{ "entries": [file] }` レスポンス |
-| `BoxUploadSession` | chunked upload セッション（`id`, `part_size`, `session_endpoints`） |
-| `BoxUploadSessionEndpoints` | パート PUT / commit の実 URL（`upload_part`, `commit`） |
+| `BoxEntry` | Metadata of a file/folder (`type`, `id`, `name`, `size`, `modified_at`, `content_modified_at`, `created_at`, `parent`) |
+| `BoxFolderItems` | The listing response `{ "entries": [...], "total_count", "offset", "limit" }` |
+| `BoxUploadResult` | The simple upload response `{ "entries": [file] }` |
+| `BoxUploadSession` | A chunked upload session (`id`, `part_size`, `session_endpoints`) |
+| `BoxUploadSessionEndpoints` | The actual URLs for part PUT / commit (`upload_part`, `commit`) |
 
-`BoxEntry::to_file_item()` が `BoxEntry` を内部 `FileItem` に変換する。フォルダー判定は
-`type == "folder"` で行う。
+`BoxEntry::to_file_item()` converts a `BoxEntry` into the internal `FileItem`. A folder is recognized by
+`type == "folder"`.
 
-### 1.2 ベース URL
+### 1.2 Base URLs
 
-| 用途 | URL |
+| Purpose | URL |
 | --- | --- |
-| Content API（一覧・メタデータ・作成・更新・削除・コピー・移動） | `https://api.box.com/2.0` |
-| アップロード（simple / chunked） | `https://upload.box.com/api/2.0` |
+| Content API (list, metadata, create, update, delete, copy, move) | `https://api.box.com/2.0` |
+| Upload (simple / chunked) | `https://upload.box.com/api/2.0` |
 
-既定値は `https://api.box.com/2.0`。テスト時は `with_base_url()` で差し替え可能。アップロード用
-ベース URL は `upload_base()` が `api.box.com/2.0` → `upload.box.com/api/2.0` の置換で導出する
-（テストではモックサーバー URL のため置換は no-op となり同一サーバーへ向かう）。
+The default is `https://api.box.com/2.0`. In tests it can be replaced with `with_base_url()`. The upload
+base URL is derived by `upload_base()` by replacing `api.box.com/2.0` → `upload.box.com/api/2.0`
+(in tests the base URL is the mock server's, so the replacement is a no-op and requests go to the same server).
 
 ---
 
 ## 2. VirtualPath::Box
 
-### 2.1 パス表現
+### 2.1 Path representation
 
-`src/domain/virtual_path.rs` に定義される Box パス表現:
+The Box path representation defined in `src/domain/virtual_path.rs`:
 
 ```rust
 VirtualPath::Box {
-    segments: Vec<(String, String)>,  // (item_id, display_name) のチェーン
+    segments: Vec<(String, String)>,  // chain of (item_id, display_name)
 }
 ```
 
-各セグメントは `(item_id, 表示名)` のタプルで、ルートから現在地までの経路を保持する。
+Each segment is a tuple of `(item_id, display name)` and holds the route from the root to the current location.
 
 ```text
-ルート:        [("0", "Box")]
-ネストパス:    [("0", "Box"), ("folder_id_1", "フォルダー1"), ("file_id_2", "メモ.txt")]
+Root:          [("0", "Box")]
+Nested path:   [("0", "Box"), ("folder_id_1", "Folder1"), ("file_id_2", "memo.txt")]
 ```
 
 > [!NOTE]
-> `segments` は「どの親をたどって現在地に来たか」を記録する**包み紙**に過ぎない。FileSystem 操作で
-> 実際に意味を持つのは**末尾セグメントの `item_id`** のみ。`to_fs_path()` / `to_path_buf()` は末尾の ID
-> （未指定時は `"0"`）を返す。ルートフォルダーは特殊な物理パスではなく Box の予約 ID 文字列 `"0"` で表す。
+> `segments` is merely a **wrapper** that records "which parents were followed to reach the current location". What
+> actually matters for FileSystem operations is only the **`item_id` of the last segment**. `to_fs_path()` / `to_path_buf()` return the last ID
+> (`"0"` when none is given). The root folder is represented not by a special physical path but by Box's reserved ID string `"0"`.
 
 > [!NOTE]
-> Rust の `box` は予約語のため、バリアントは `VirtualPath::Box`、構造体は `BoxFileSystem`、モジュールは
-> `box_filesystem`、`AppConfig` のフィールドは `box_storage`（`#[serde(rename = "box")]` で toml セクションは
-> `[box]`）としている。
+> Because `box` is a reserved word in Rust, the variant is `VirtualPath::Box`, the struct is `BoxFileSystem`, the module is
+> `box_filesystem`, and the `AppConfig` field is `box_storage` (the toml section is
+> `[box]` through `#[serde(rename = "box")]`).
 
-### 2.2 正規 URL 形式（`box://`）
+### 2.2 Canonical URL form (`box://`)
 
-`to_canonical_url()` は次の形式の文字列を返す（`display.rs`）:
+`to_canonical_url()` returns a string of the following form (`display.rs`):
 
 ```text
 box://{id}:{name}/{id}:{name}/...
-例（ルート）:   box://0:Box
-例（ネスト）:   box://0:Box/folder_id_1:フォルダー1/file_id_2:メモ%2Etxt
+Example (root):    box://0:Box
+Example (nested):  box://0:Box/folder_id_1:Folder1/file_id_2:memo%2Etxt
 ```
 
-- `id` と `name` は `:` で区切り、`name` は URL エンコードする
-- 後方互換として `:` を含まない `box://{id}` 形式（ID のみ）も受け付ける
+- `id` and `name` are separated by `:`, and `name` is URL-encoded
+- For backward compatibility the `box://{id}` form (ID only), which has no `:`, is also accepted
 
-### 2.3 URL 判定・パース
+### 2.3 URL detection and parsing
 
-`parser.rs` は `box://` プレフィックスを検出して `VirtualPath::Box` にパースする。`/` でセグメントに
-分割し、各セグメントを `id:name`（`name` はデコード）または `id` のみとして解釈する。空（`box://`）は
-ルート `[("0", "Box")]` にフォールバックする。
+`parser.rs` detects the `box://` prefix and parses into `VirtualPath::Box`. It splits into segments at `/` and
+interprets each segment as `id:name` (`name` is decoded) or as `id` alone. An empty one (`box://`) falls back to
+the root `[("0", "Box")]`.
 
-### 2.4 パス操作
+### 2.4 Path operations
 
-| 操作 | 動作 |
+| Operation | Behavior |
 | --- | --- |
-| `to_canonical_url()` | 上記 `box://...` 形式を返す |
-| `address_bar_path()` | 各セグメントの表示名を `/` で連結した人間可読パス（例 `Box/フォルダー1`） |
-| `parent()` | `segments.len() <= 1`（ルート）なら `Some(Physical("cloud://"))`（ツリー階層の「クラウドドライブ」セクション、#656）、それ以外は末尾セグメントを除去 |
-| `box_child(id, name)` | `segments` に `(id, name)` を追加した子パスを返す（一覧/ナビ時に ID チェーンを保つ） |
-| `file_name()` | 末尾セグメントの表示名（未設定時は ID または `"Box"`） |
-| `normalize()` | `.` / `..` の概念がないため no-op（自身を複製して返す） |
+| `to_canonical_url()` | Returns the `box://...` form above |
+| `address_bar_path()` | A human-readable path joining the display names of the segments with `/` (e.g. `Box/Folder1`) |
+| `parent()` | `Some(Physical("cloud://"))` if `segments.len() <= 1` (the root) (the "Cloud Drives" section of the tree hierarchy, #656), otherwise removes the last segment |
+| `box_child(id, name)` | Returns the child path with `(id, name)` appended to `segments` (keeps the ID chain while listing/navigating) |
+| `file_name()` | The display name of the last segment (the ID or `"Box"` when unset) |
+| `normalize()` | A no-op because there is no concept of `.` / `..` (returns a clone of itself) |
 
 > [!NOTE]
-> アドレスバーや移動ダイアログには `address_bar_path()` の人間可読パス（例 `Box/フォルダー1`）が表示・入力
-> される。これを ID チェーン付き `VirtualPath::Box` へ戻すため、`keyboard/navigation.rs` の
-> `resolve_cloud_display_path`（Google Drive と共通）が「完全一致・祖先・直下の子（子は list view の
-> 名前→id で解決）」を逆引きする。
+> The address bar and the move dialog show and accept the human-readable path of `address_bar_path()` (e.g. `Box/Folder1`).
+> To turn it back into a `VirtualPath::Box` with an ID chain, `resolve_cloud_display_path` in `keyboard/navigation.rs`
+> (shared with Google Drive) reverse-resolves "an exact match, an ancestor, or a direct child (a child is resolved from the
+> name → id of the list view)".
 
 ---
 
-## 3. アクセス方法
+## 3. Ways to access
 
-### 3.0 認証情報の登録（Bring-your-own credentials）
+### 3.0 Registering credentials (Bring-your-own credentials)
 
-Box 連携は **Bring-your-own credentials 方式**である。ユーザーが自分の Box Developer Console で作成した
-OAuth 2.0 アプリの `client_id` / `client_secret` を NextFiler に登録して利用する。
-
-> [!IMPORTANT]
-> Box の OAuth 2.0 は **confidential client（`client_secret` 必須）** であり、**PKCE 非対応**（authorize に
-> `code_challenge` パラメーターが定義されていない）。信頼は `client_secret` で担保する。Dropbox の PKCE 移行
-> （secret 廃止）とは逆で、Google Drive と同じく公式 secret を**同梱しない**。配布バイナリ・公開ソースに Box の
-> `client_secret` は含まれない。
-
-#### セットアップ手順
-
-1. [Box Developer Console](https://app.box.com/developers/console) で **カスタムアプリ** を新規作成する。
-2. 認証方式は **「ユーザー認証 (OAuth 2.0)」** を選択する（JWT / Client Credentials は不可）。
-3. 構成（Configuration）タブで:
-   - **OAuth 2.0 リダイレクト URI** に `http://localhost:48485` を追加する。
-   - **アプリケーションスコープ** で「すべてのファイルとフォルダーの読み取り/書き込み」（`root_readwrite` 相当）を有効化する。
-   - 変更を保存する。
-4. `client_id` / `client_secret` を取得する。
-5. NextFiler の **設定ダイアログ → 「Box」** カテゴリで `client_id` / `client_secret` を入力して OK する。
-   設定は再起動なしで即時反映される（`AuthService` の config を差し替え）。
+The Box integration uses the **Bring-your-own credentials approach**. The user registers in NextFiler the `client_id` / `client_secret` of an
+OAuth 2.0 app that they created in their own Box Developer Console.
 
 > [!IMPORTANT]
-> **リダイレクト URI はポートまで完全一致**で照合される。Box には Google のような「localhost ならポート
-> 任意」の特例が無いため、NextFiler は Box 用に**固定ポート `48485`** を使用する
-> （`oauth_token_provider.rs` の `bind_addr`、Dropbox と同方式）。Developer Console には必ず
-> `http://localhost:48485` を登録すること。
+> Box's OAuth 2.0 is a **confidential client (`client_secret` required)** and **does not support PKCE** (no `code_challenge` parameter is
+> defined for authorize). Trust rests on the `client_secret`. This is the opposite of Dropbox's move to PKCE
+> (dropping the secret); as with Google Drive, no official secret is **bundled**. The Box
+> `client_secret` is not contained in the distributed binary or the public source.
+
+#### Setup steps
+
+1. Create a new **custom app** in the [Box Developer Console](https://app.box.com/developers/console).
+2. Select **"User Authentication (OAuth 2.0)"** as the authentication method (JWT / Client Credentials do not work).
+3. On the Configuration tab:
+   - Add `http://localhost:48485` to the **OAuth 2.0 Redirect URIs**.
+   - Under **Application Scopes**, enable "Read and write all files and folders" (the equivalent of `root_readwrite`).
+   - Save the changes.
+4. Obtain the `client_id` / `client_secret`.
+5. In NextFiler, enter the `client_id` / `client_secret` in the **Settings dialog → "Box"** category and click OK.
+   The settings take effect immediately without a restart (the config of `AuthService` is swapped).
+
+> [!IMPORTANT]
+> **The redirect URI is matched exactly, down to the port.** Box has no special case like Google's "any port for localhost", so NextFiler uses the
+> **fixed port `48485`** for Box
+> (`bind_addr` in `oauth_token_provider.rs`, the same scheme as Dropbox). Always register
+> `http://localhost:48485` in the Developer Console.
 >
-> また、**Enterprise 管理アカウントでは管理者のセキュリティポリシーにより `http://localhost` 形式の
-> リダイレクト URI 登録が拒否される**ことがある（保存時にエラーになる）。その場合は管理者にポリシー緩和を
-> 依頼するか、個人の Box 開発者アカウントでアプリを作成する。
+> Also, **on an Enterprise managed account the administrator's security policy may reject registering a redirect URI of the `http://localhost` form**
+> (an error occurs on save). In that case, ask the administrator to relax the policy, or
+> create the app with a personal Box developer account.
 
-#### 保存形式
+#### Storage format
 
-| 項目 | 保存先 |
+| Item | Stored in |
 | --- | --- |
-| `client_id` | `config.toml` の `[box]`（公開識別子のため平文） |
-| `client_secret` | DPAPI 暗号化ファイル `<data_dir>/nextfiler/box_client_secret.dat`（**config.toml には書かない**） |
-| アクセストークン / リフレッシュトークン | DPAPI 暗号化ファイル（`box_token.dat`） |
+| `client_id` | `[box]` in `config.toml` (plain text, because it is a public identifier) |
+| `client_secret` | The DPAPI-encrypted file `<data_dir>/nextfiler/box_client_secret.dat` (**not written to config.toml**) |
+| Access token / refresh token | A DPAPI-encrypted file (`box_token.dat`) |
 
 > [!NOTE]
-> 旧バージョンで `config.toml` の `[box]` に平文の `client_secret` を記載していた場合は、起動時に自動で
-> DPAPI ストアへ移行し、`config.toml` からは除去される
-> (`dpapi_secret_store::resolve_or_migrate_box_secret`)。
+> If an older version had written a plain-text `client_secret` in `[box]` of `config.toml`, it is automatically migrated to the
+> DPAPI store at startup and removed from `config.toml`
+> (`dpapi_secret_store::resolve_or_migrate_box_secret`).
 
-未登録（`client_id` または `client_secret` が欠落）の状態で Box ログイン／`box://` への遷移を行うと、
-設定ダイアログへ誘導する案内が表示され、ブラウザー認証は開始されない（`AuthConfig::is_ready()` が `false`）。
+When Box sign-in or navigation to `box://` is attempted while unregistered (`client_id` or `client_secret` is missing),
+guidance that leads to the Settings dialog is shown and browser authentication is not started (`AuthConfig::is_ready()` is `false`).
 
-### 3.1 アドレスバー入力
+### 3.1 Address bar input
 
 ```text
 box://
 box://0:Box
-box://folder_id_1:フォルダー1
-Box/フォルダー1            # 人間可読の表示パス（resolve_cloud_display_path が逆解決）
+box://folder_id_1:Folder1
+Box/Folder1            # human-readable display path (reverse-resolved by resolve_cloud_display_path)
 ```
 
-### 3.2 認証済みセッション
+### 3.2 Authenticated session
 
-- メニュー「ネットワーク → Box ログイン」で OAuth 2.0 認証を実行
-- 認証成功後、`AuthService` がアクセストークンを保持し、トークンリフレッシュタイマーを開始
-- `Navigator`（`filesystem_router`）は `VirtualPath::Box` への遷移時に `BoxFileSystem` を構築
-- 各 API 呼び出し直前に `get_token()` でトークンを取得し、`Authorization: Bearer {token}` を付与する
+- OAuth 2.0 authentication is run from the menu "Network → Sign in to Box"
+- After a successful authentication, `AuthService` holds the access token and starts the token refresh timer
+- `Navigator` (`filesystem_router`) builds a `BoxFileSystem` on navigation to `VirtualPath::Box`
+- Immediately before each API call, the token is obtained with `get_token()` and `Authorization: Bearer {token}` is attached
 
 ---
 
-## 4. ファイルシステムのブラウズ
+## 4. Browsing the file system
 
-### 4.1 一覧の取得
+### 4.1 Fetching a listing
 
 ```text
 GET /folders/{folder_id}/items?fields=id,name,type,size,modified_at,content_modified_at,created_at&limit=1000&offset={offset}
 ```
 
 - `fields`: `id,name,type,size,modified_at,content_modified_at,created_at`
-  - 更新日時は `content_modified_at` から採るが、`modified_at` も要求する。`web_link` が
-    `content_modified_at` を持たず、そちらへフォールバックするため（#1847。4.2 参照）
-- `limit=1000`（Box の上限）
+  - The modification time is taken from `content_modified_at`, but `modified_at` is requested too, because a `web_link` has no
+    `content_modified_at` and falls back to it (#1847; see 4.2)
+- `limit=1000` (Box's maximum)
 
-### 4.2 レスポンスのマッピング
+### 4.2 Response mapping
 
-| Box API フィールド | `FileItem` フィールド | 備考 |
+| Box API field | `FileItem` field | Notes |
 | --- | --- | --- |
-| `name` | `name` | ファイル/フォルダー名 |
-| `size` | `size` | バイト数（フォルダー等は省略され `0`） |
-| `type` | `file_type` | `"folder"` → `Directory`、その他 → `File` |
-| `content_modified_at` | `last_modified` | 更新日時（#1847）。RFC 3339（オフセット付き）→ `SystemTime` 変換。Box Web UI が "Modified" として出しているのもこの値（実測 2026-08-24）。クライアントから `PUT` で指定でき、コピーでは元の値が自動継承され、改名・移動でも保たれる |
-| `modified_at` | （`content_modified_at` の代替） | **サーバー側の最終更新時刻**で、更新日時としては読まない。クライアントから指定できず、`PUT /files/{id}` を撃つたび——たとえ改名だけでも——現在時刻へ進む。使うのは `content_modified_at` を持たない `web_link`（Box のブックマーク）のフォールバックとしてだけ（#1847。落とすと web_link の更新日時が空欄になる） |
-| `created_at` | `created` | 作成日時（#1748）。RFC 3339 → `SystemTime` 変換。**`content_created_at` ではない**——更新日時を `content_modified_at` へ移した（#1847）今も、作成日時はこちら。**フォルダーでは `content_created_at` が `content_modified_at` に連動して動く**（実測 2026-08-24: `PUT /folders/{id}` に `content_modified_at` だけを送ると `content_created_at` も同じ値になった）ので、そちらへ移すと「更新日時だけ変えられる」という `ModifiedOnly` の宣言がフォルダーに対して振る舞いと割れる |
-| `id` | `path` (PathBuf) | `box://{id}` 形式で格納し、後続操作にそのまま渡せるようにする |
+| `name` | `name` | File/folder name |
+| `size` | `size` | Bytes (omitted for folders and the like, giving `0`) |
+| `type` | `file_type` | `"folder"` → `Directory`, anything else → `File` |
+| `content_modified_at` | `last_modified` | The modification time (#1847). RFC 3339 (with offset) → `SystemTime` conversion. This is also the value the Box web UI shows as "Modified" (measured 2026-08-24). It can be specified by the client with `PUT`, is inherited automatically from the original on copy, and is preserved by rename and move |
+| `modified_at` | (a substitute for `content_modified_at`) | The **server-side last-update time**; it is not read as the modification time. The client cannot specify it, and every `PUT /files/{id}` — even a mere rename — advances it to the current time. It is used only as the fallback for a `web_link` (a Box bookmark), which has no `content_modified_at` (#1847. Dropping it leaves the web_link's modification time blank) |
+| `created_at` | `created` | The creation time (#1748). RFC 3339 → `SystemTime` conversion. **Not `content_created_at`** — even now that the modification time has moved to `content_modified_at` (#1847), the creation time comes from this field. **For folders `content_created_at` moves in step with `content_modified_at`** (measured 2026-08-24: sending only `content_modified_at` to `PUT /folders/{id}` made `content_created_at` the same value too), so moving to it would make the declaration of `ModifiedOnly`, "only the modification time can be changed", disagree with the behavior for folders |
+| `id` | `path` (PathBuf) | Stored in the `box://{id}` form so that it can be passed as is to subsequent operations |
 
 > [!NOTE]
-> 一覧から返す各アイテムの `path` は `box://{id}` 形式（ID のみ）。コピー/削除/リネーム時はこの形式の
-> まま渡ってくるため、API 呼び出し前に `extract_file_id` でスキームを剥がして ID を取り出す。
+> The `path` of each item returned from a listing is in the `box://{id}` form (ID only). Copy/delete/rename receive this form
+> as is, so before an API call `extract_file_id` strips the scheme to get the ID.
 
-### 4.3 ページネーション
+### 4.3 Pagination
 
-`offset` ベースのページネーション。`offset + len(entries) >= total_count` になるか `entries` が空になる
-まで `offset` を進めて全アイテムを収集してから返す。
+`offset`-based pagination. `offset` is advanced until `offset + len(entries) >= total_count` or until `entries` is empty,
+all items are collected, and only then are they returned.
 
-### 4.4 メタデータ取得と種別の判別
+### 4.4 Fetching metadata and determining the kind
 
-Box の ID は種別を持たず、エンドポイントは **`files` / `folders` / `web_links` の 3 族**に分かれる。
-アプリが持つのは `box://{id}` だけなので、当たるまで順に試すしかない（`try_item_kinds`）。
-取得（`fetch_entry`）は `GET /folders/{id}` → `404` なら `GET /files/{id}` → `404` なら
-`GET /web_links/{id}`。この 404 フォールバックは rename / move / delete / copy でも種別判別に用いる。
+A Box ID carries no kind, and the endpoints fall into **three families: `files` / `folders` / `web_links`**.
+The app holds only `box://{id}`, so there is no choice but to try them in order until one hits (`try_item_kinds`).
+The fetch (`fetch_entry`) is `GET /folders/{id}` → on `404` `GET /files/{id}` → on `404`
+`GET /web_links/{id}`. This 404 fallback is also used to determine the kind in rename / move / delete / copy.
 
-- **`web_links` は必ず最後に試す**（#1858）。ブックマークは稀なので、3 族目を足してもファイルは
-  1 往復・フォルダーは 2 往復のままで、増えるのは web_link のときだけ（3 往復）。
-- **試す族は操作ごとに違う。** タイムスタンプ変更だけは `files` / `folders` の 2 族で、`web_links` を
-  含めてはならない（5.1 の「タイムスタンプ変更」参照）。
-- **最後の族まで `404` なら `AppError::PathNotFound`。** 最終腕を `check_box_response` に通すと
-  Box の生 JSON を載せた `BoxError` になり、「消えた項目」と「Box 側の異常」が同じ顔をする。
-  継続の判定は**残りの族があるかどうか**で行う——先頭の族名を決め打ちすると、族を足したときに
-  最後の腕が黙って握り潰される。
+- **`web_links` is always tried last** (#1858). Bookmarks are rare, so adding a third family keeps files at
+  one round trip and folders at two; the increase happens only for a web_link (three round trips).
+- **The families tried differ per operation.** Only timestamp change uses the two families `files` / `folders`, and must
+  not include `web_links` (see "Timestamp change" in 5.1).
+- **If the last family also gives `404`, the result is `AppError::PathNotFound`.** Passing the final arm through `check_box_response`
+  yields a `BoxError` carrying Box's raw JSON, and "a vanished item" and "a Box-side anomaly" look the same.
+  Whether to continue is decided by **whether any family remains** — hard-coding the name of the first family
+  silently swallows the last arm when a family is added.
 
 > [!NOTE]
-> **`web_link`（Box のブックマーク）は普通のファイルとして一覧に並ぶ**（`type` が `folder` 以外は
-> `File`）。実測 2026-08-24（#1858）: `GET /web_links/{id}` は `fields=` に `size` と
-> `content_modified_at` を含めても**返さない**。`BoxEntry` の既定（`0` / `None` → `modified_at`
-> へフォールバック）で吸収する。`path_collection` は返るので所在の補完（`resolve_virtual_path`）も
-> そのまま効く。**本体バイトは持たない**ので `open_read`（`GET /files/{id}/content`）だけは届かない。
-> ただし `FileType` へ丸めた種別とは別に、`BoxEntry::subkind()` が `FileItem::subkind`
-> （`ItemSubkind::Bookmark`）を載せて presentation まで運ぶ（#1873）——Web URL の経路が
-> `/web_link/{id}` と別なので、パスコピーがそれを読む（5.1.1）。
+> **A `web_link` (a Box bookmark) appears in the listing as an ordinary file** (anything whose `type` is not `folder` is
+> `File`). Measured 2026-08-24 (#1858): `GET /web_links/{id}` **does not return** `size` or
+> `content_modified_at` even when they are included in `fields=`. This is absorbed by the `BoxEntry` defaults (`0` / `None` → fallback to `modified_at`).
+> `path_collection` is returned, so the location completion (`resolve_virtual_path`) also
+> works as is. **It has no body bytes**, so only `open_read` (`GET /files/{id}/content`) cannot reach it.
+> However, separately from the kind rounded into `FileType`, `BoxEntry::subkind()` puts `FileItem::subkind`
+> (`ItemSubkind::Bookmark`) on the item and carries it to the presentation layer (#1873) — the Web URL route is
+> `/web_link/{id}`, a different one, so copy path reads it (5.1.1).
 
 ---
 
-## 5. ファイル操作
+## 5. File operations
 
-`BoxFileSystem`（= `RestCloudFileSystem<BoxProvider>`）は `FileSystem` / `WritableFileSystem`
-トレイトを実装する。トレイトメソッドの本体は共通基盤側にあり、下表の各 API 呼び出しは
-`BoxProvider` の単位操作として実装される。
+`BoxFileSystem` (= `RestCloudFileSystem<BoxProvider>`) implements the `FileSystem` / `WritableFileSystem`
+traits. The bodies of the trait methods are on the shared foundation side, and each API call in the table below is
+implemented as a unit operation of `BoxProvider`.
 
-### 5.1 実装状況
+### 5.1 Implementation status
 
-| 操作 | メソッド | 状態 | Box REST API |
+| Operation | Method | Status | Box REST API |
 | --- | --- | --- | --- |
-| 一覧取得 | `list_directory` | ✅ 実装済 | `GET /folders/{id}/items` |
-| 存在確認 | `exists` / `try_exists` | ✅ 実装済 | `GET /folders\|files\|web_links/{id}`（`try_exists` は 404 だけ `Ok(false)`、他の失敗は `Err`、#2139） |
-| アイテム取得 | `get_item` | ✅ 実装済 | `GET /folders\|files\|web_links/{id}` |
-| ダウンロード | `open_read` | ✅ 実装済 | `GET /files/{id}/content`（302 追従）。実体は `box_filesystem/reader.rs`。`web_link` は本体バイトを持たないので `AppError::Unsupported`（#1864） |
-| アップロード | `open_write` | ✅ 実装済 | `POST /files/{id}/content`（simple） / upload session（chunked） |
-| リネーム | `rename` | ✅ 実装済 | `PUT /files\|folders\|web_links/{id}` `{ "name": ... }` |
-| 削除 | `delete_items` | ✅ 実装済 | `DELETE /files\|web_links/{id}` ／ `DELETE /folders/{id}?recursive=true`（`recursive` はフォルダーの腕にだけ付く）。ごみ箱行きで、`Z` は `POST /{files\|folders\|web_links}/{id}` で戻す（`trashes_restorably`、#2713） |
-| コピー | `copy_items` | ✅ 実装済 | `POST /files\|folders\|web_links/{id}/copy` |
-| 移動 | `move_items` | ✅ 実装済 | `PUT /files\|folders\|web_links/{id}` `{ "parent": { "id": ... } }` |
-| 複製 | `duplicate_item` | ✅ 実装済 | `POST /files\|folders\|web_links/{id}/copy`（ラッパー） |
-| フォルダー作成 | `create_dir` | ✅ 実装済 | `POST /folders` `{ name, parent }` |
-| ファイル作成 | `create_file` | ✅ 実装済 | 空ファイルの simple upload（`POST /files/content`）。同名があると 409 `item_name_in_use` で既存は変わらない（`supports_exclusive_create() == true`、#2627） |
-| 空フォルダー削除 | `remove_empty_dir` | ✅ 実装済 | `DELETE /folders/{id}`（`recursive` を付けない）。空でなければ 409 `folder_not_empty`、ファイル id は `folders` で 404 になりフォルダー以外は消えない（#2029） |
-| 検索 | サーバー側検索 | ✅ 実装済 | `GET /search`（offset は 10000 で頭打ち）。詳細は [search_backends.md](../../development/search_backends.md) |
-| タイムスタンプ変更 | `update_timestamps` | ✅ 実装済（更新日時のみ） | `PUT /files\|folders/{id}` `{ "content_modified_at": ... }`。`TimestampSupport::ModifiedOnly`（#1847）。読み側を `content_modified_at` へ移したことで、**書ける口と読む値が同じフィールドになった**（#1846 の時点で非対応だったのは、読み側が指定不能な `modified_at` だったため）。作成日時は不可——`content_created_at` はフォルダーで `content_modified_at` に連動して動き、独立に指定できない。**秒未満は落として送る**（Box は小数部を RFC 3339 と認めず 400 を返す。実測 2026-08-24。Google Drive は逆に秒未満まで渡す必要がある・#1845）。**ここだけ試す族が 2 つで、`web_links` を含めてはならない**（#1858）。改名・移動・削除・コピーは `web_links` を 3 族目に足したが、`content_modified_at` を載せた `PUT /web_links/{id}` は **200 を返して黙って無視し、`modified_at` はその PUT で「今」へ進む**（実測 2026-08-24）——足すと「成功と出るのに変わらない」（#1828 と同じ形）になる。**同じ `update_item` を通る操作でも「web_link に届くか」は操作ごとに違う。** そこで `web_link` は `AppError::Unsupported` へ落とす（#1847。`PUT /files\|folders/{id}` が両方 404 になり、そのままだと実体は在るのに「見つからない」という嘘のエラーになるため）。判定は失敗した後の `GET /web_links/{id}` 1 本なので、成功経路の往復は増えない |
-| 属性変更 | `set_attributes` | ❌ 非サポート | （`AppError::Unsupported`） |
-| ブラウザー URL 取得 | `browser_url` | ✅ 実装済 | `box://{id}` から合成するが、**綴りを決める種別を訊く往復が 1 本要る**（#1859。`GET /files\|folders\|web_links/{id}`、ファイル先行なので通常のファイルは 1 往復）。URL の経路は種別ごとに厳密で、取り違えると Box 内の 404 になる（5.1.1） |
-| Office 直リンク取得 | `document_url` | ❌ 非サポート | Box にデスクトップ Office 用の直リンクは無い |
+| List | `list_directory` | ✅ Implemented | `GET /folders/{id}/items` |
+| Existence check | `exists` / `try_exists` | ✅ Implemented | `GET /folders\|files\|web_links/{id}` (`try_exists` returns `Ok(false)` only for 404; any other failure is `Err`, #2139) |
+| Get item | `get_item` | ✅ Implemented | `GET /folders\|files\|web_links/{id}` |
+| Download | `open_read` | ✅ Implemented | `GET /files/{id}/content` (follows 302). The body is `box_filesystem/reader.rs`. A `web_link` has no body bytes, so `AppError::Unsupported` (#1864) |
+| Upload | `open_write` | ✅ Implemented | `POST /files/{id}/content` (simple) / upload session (chunked) |
+| Rename | `rename` | ✅ Implemented | `PUT /files\|folders\|web_links/{id}` `{ "name": ... }` |
+| Delete | `delete_items` | ✅ Implemented | `DELETE /files\|web_links/{id}` / `DELETE /folders/{id}?recursive=true` (`recursive` is attached only to the folder arm). It goes to the trash, and `Z` restores with `POST /{files\|folders\|web_links}/{id}` (`trashes_restorably`, #2713) |
+| Copy | `copy_items` | ✅ Implemented | `POST /files\|folders\|web_links/{id}/copy` |
+| Move | `move_items` | ✅ Implemented | `PUT /files\|folders\|web_links/{id}` `{ "parent": { "id": ... } }` |
+| Duplicate | `duplicate_item` | ✅ Implemented | `POST /files\|folders\|web_links/{id}/copy` (a wrapper) |
+| Create folder | `create_dir` | ✅ Implemented | `POST /folders` `{ name, parent }` |
+| Create file | `create_file` | ✅ Implemented | Simple upload of an empty file (`POST /files/content`). A same-name item gives 409 `item_name_in_use` and the existing one is unchanged (`supports_exclusive_create() == true`, #2627) |
+| Remove empty folder | `remove_empty_dir` | ✅ Implemented | `DELETE /folders/{id}` (without `recursive`). A non-empty folder gives 409 `folder_not_empty`, and a file id gives 404 on `folders`, so nothing but a folder is deleted (#2029) |
+| Search | server-side search | ✅ Implemented | `GET /search` (offset is capped at 10000). See [search_backends.md](../../development/search_backends.md) for details |
+| Timestamp change | `update_timestamps` | ✅ Implemented (modification time only) | `PUT /files\|folders/{id}` `{ "content_modified_at": ... }`. `TimestampSupport::ModifiedOnly` (#1847). Because the read side moved to `content_modified_at`, **the field that can be written and the value that is read are now the same field** (it was unsupported at the time of #1846 because the read side was `modified_at`, which cannot be specified). The creation time is not possible — `content_created_at` moves in step with `content_modified_at` for folders and cannot be specified independently. **Sub-seconds are dropped before sending** (Box does not accept a fractional part as RFC 3339 and returns 400. Measured 2026-08-24. Google Drive, conversely, needs sub-seconds to be passed, #1845). **This is the only place where two families are tried, and it must not include `web_links`** (#1858). Rename, move, delete and copy added `web_links` as a third family, but `PUT /web_links/{id}` carrying `content_modified_at` **returns 200 and silently ignores it, and `modified_at` advances to "now" through that PUT** (measured 2026-08-24) — adding it would give "it shows success but nothing changes" (the same shape as #1828). **Even among operations that go through the same `update_item`, whether they "reach a web_link" differs per operation.** So a `web_link` is dropped to `AppError::Unsupported` (#1847. `PUT /files\|folders/{id}` gives 404 on both, and left as is it would be a false "not found" error even though the entity exists). The determination is a single `GET /web_links/{id}` after the failure, so the round trips on the success route do not increase |
+| Attribute change | `set_attributes` | ❌ Not supported | (`AppError::Unsupported`) |
+| Get browser URL | `browser_url` | ✅ Implemented | Synthesized from `box://{id}`, but **one round trip is needed to ask the kind that decides the spelling** (#1859. `GET /files\|folders\|web_links/{id}`; files go first, so an ordinary file takes one round trip). The URL route is strict per kind, and mixing them up gives a 404 inside Box (5.1.1) |
+| Get Office direct link | `document_url` | ❌ Not supported | Box has no direct link for desktop Office |
 
-### 5.1.1 ファイルの実行（外部オープン、#858）
+### 5.1.1 Running a file (external open, #858)
 
-Box 上のファイルは OS シェルで直接実行できないため、`as_web_openable()` で
-`WebOpenableFileSystem` を提供する。デスクトップ Office 用の直リンクは持たないので
-`document_url` は既定の `Err` のままで、実行（Enter / ダブルクリック）は**必ずブラウザー経路**
-に落ちる。
+A file on Box cannot be run directly by the OS shell, so `as_web_openable()` provides
+`WebOpenableFileSystem`. It has no direct link for desktop Office, so
+`document_url` stays at the default `Err`, and running (Enter / double-click) **always falls to the browser route**.
 
-Box の Web URL は id だけで決まる純関数（`domain/cloud_web_url.rs` の `box_web_url`）だが、
-**経路は種別ごとに 3 つに分かれ、取り違えると Box 内の 404 ページになる**（実測 2026-08-26・
-#1859: ブックマークの id を `/file/` に載せると「お探しのページが見つかりません。」）。
+Box's Web URL is a pure function of the id alone (`box_web_url` in `domain/cloud_web_url.rs`), but
+**the route splits into three by kind, and mixing them up gives a 404 page inside Box** (measured 2026-08-26,
+#1859: putting a bookmark's id on `/file/` gives "The page you are looking for could not be found.").
 
-| 種別 | URL | 備考 |
+| Kind | URL | Notes |
 | --- | --- | --- |
-| ファイル | `https://app.box.com/file/{id}` | |
-| フォルダー | `https://app.box.com/folder/{id}` | ルートは id `0` |
-| ブックマーク（`web_link`） | `https://app.box.com/web_link/{id}` | **Box 側が参照先へリダイレクトする**（実測 2026-08-26: `web_link/48284096920` → `folder/394572347602`）。参照先 URL を API から引き直す必要は無い |
+| File | `https://app.box.com/file/{id}` | |
+| Folder | `https://app.box.com/folder/{id}` | The root is id `0` |
+| Bookmark (`web_link`) | `https://app.box.com/web_link/{id}` | **Box redirects to the referent** (measured 2026-08-26: `web_link/48284096920` → `folder/394572347602`). There is no need to re-fetch the referent URL from the API |
 
-`box://{id}` は種別を運ばないので、**種別の入手経路は 2 つあり、払えるコストが違う**:
+`box://{id}` does not carry the kind, so **there are two ways to obtain the kind, and the cost each can pay differs**:
 
-- **実行経路**（`browser_url`）は `GET /files|folders|web_links/{id}` を 1 本撃って訊く（#1859）。
-  利用者が明示的に開いた 1 項目に対する 1 要求なので、UI スレッドが 1 往復ぶん止まることを
-  受け入れられる（Google Drive の同名メソッドが `webViewLink` を引くのと同じ判断）。
-- **パスコピー**（#863）は `V` 押下から同期で走り、複数選択なら 1 件ごとに往復することになる
-  ため往復を持てない。そこで**列挙のときに種別を一緒に運ぶ**——`BoxEntry::subkind()` が
-  `FileItem::subkind`（`ItemSubkind::Bookmark`）を載せ、presentation 側はそれを読む（#1873）。
+- The **run route** (`browser_url`) fires one `GET /files|folders|web_links/{id}` to ask (#1859).
+  It is one request for the one item the user explicitly opened, so it is acceptable for the UI thread to stall for
+  one round trip (the same decision as Google Drive's method of the same name fetching `webViewLink`).
+- **Copy path** (#863) runs synchronously from the `V` press, and a multi-selection would mean one round trip per item,
+  so it cannot afford a round trip. So **the kind is carried along at listing time** — `BoxEntry::subkind()` puts
+  `FileItem::subkind` (`ItemSubkind::Bookmark`) on the item, and the presentation side reads it (#1873).
 
-どちらも写像は `BoxItemKind::from_item` 1 つで、`BoxEntry::web_url_kind()` はそれを
-`(is_folder, subkind)` から呼ぶだけなので、**2 つの経路が別々の綴りへ分かれることはない**。
+In both, the mapping is the single `BoxItemKind::from_item`, and `BoxEntry::web_url_kind()` only calls it
+from `(is_folder, subkind)`, so **the two routes can never split into different spellings**.
 
 ### 5.2 create-before-write
 
-`requires_create_before_write()` が `true` を返す。Box にはメタデータのみのファイル作成エンドポイントが
-無いため、`create_file()` で**空ファイルを simple upload** して**実 ID を取得**し、その後 `open_write()` が
-その ID へ**新バージョン**をアップロードする（Google Drive と同パターン）。
+`requires_create_before_write()` returns `true`. Box has no endpoint that creates a metadata-only file, so
+`create_file()` **simple-uploads an empty file** to **obtain the real ID**, and `open_write()` then uploads a
+**new version** to that ID (the same pattern as Google Drive).
 
-`create_file()` は同名のファイルがあると 409 `item_name_in_use` を返し、既存の中身を変えない。
-`supports_exclusive_create()` は `true`（#2627。実アカウントの生 API プローブ、2026-10-13）。
+`create_file()` returns 409 `item_name_in_use` when a file of the same name exists, and does not change the existing content.
+`supports_exclusive_create()` is `true` (#2627. A raw API probe against a real account, 2026-10-13).
 
-### 5.3 ダウンロード（`open_read`）
+### 5.3 Download (`open_read`)
 
-`GET /files/{id}/content` を呼び、`302` リダイレクト（実体の配信 URL）を追従してストリーミング受信する。
-実体は `box_filesystem/reader.rs` の `open_read` で、`BoxProvider::open_read()` はそこへ委譲するだけ。
-`open_read` は共通プリミティブ `spawn_streaming_download()`（`cloud_primitives.rs`）へ
-リクエストと Box 固有のレスポンス検証を渡し、実体の `Read` は共通の
-`CloudStreamingReader`（バックグラウンドスレッド + `sync_channel` バッファ 4）である。
+It calls `GET /files/{id}/content`, follows the `302` redirect (the delivery URL of the entity), and receives by streaming.
+The body is `open_read` in `box_filesystem/reader.rs`, and `BoxProvider::open_read()` only delegates to it.
+`open_read` hands the request and the Box-specific response validation to the shared primitive `spawn_streaming_download()` (`cloud_primitives.rs`),
+and the `Read` of the entity is the shared
+`CloudStreamingReader` (a background thread + a `sync_channel` buffer of 4).
 
-ダウンロードが失敗したときにだけ `GET /web_links/{id}` で種別を確かめ、`web_link`（ブックマーク）なら
-`AppError::Unsupported` に落とす（#1864）。ブックマークに本体バイトは無く `/files/{id}/content` は 404 に
-なるため。成功経路には往復を足さない。
+Only when the download fails does it check the kind with `GET /web_links/{id}`, and if it is a `web_link` (a bookmark) it drops to
+`AppError::Unsupported` (#1864), because a bookmark has no body bytes and `/files/{id}/content` gives 404.
+No round trip is added to the success route.
 
-### 5.4 アップロード（`open_write`）
+### 5.4 Upload (`open_write`)
 
-`BoxWriter` はサイズに応じて戦略を切り替える（閾値は writer 内定数 `CHUNK_THRESHOLD = 20 MiB`）:
+`BoxWriter` switches strategy by size (the threshold is the constant inside the writer, `CHUNK_THRESHOLD = 20 MiB`):
 
-| サイズ | 戦略 | API |
+| Size | Strategy | API |
 | --- | --- | --- |
-| ≤ 20 MiB / 不明 | **Simple multipart** | `POST /files/{id}/content`（`attributes` + `file` の multipart） |
-| > 20 MiB | **Chunked upload session** | `POST /files/{id}/upload_sessions` → 各パート `PUT` → `commit` |
+| ≤ 20 MiB / unknown | **Simple multipart** | `POST /files/{id}/content` (a multipart of `attributes` + `file`) |
+| > 20 MiB | **Chunked upload session** | `POST /files/{id}/upload_sessions` → `PUT` each part → `commit` |
 
-- **simple**: multipart/form-data に `attributes`（JSON）と `file` パートを送る。新バージョンでは
-  `attributes` は空オブジェクト `{}`、新規作成では `{ name, parent }` を入れる。`attributes` パートは
-  Box が必須とするため省略しない。
-- **chunked**: `file_size` を指定してセッションを作成し、レスポンスの `part_size` 単位でパートを送る。
-  各パート PUT には `Digest: sha=<base64(SHA-1(part))>` と `Content-Range` を付け、レスポンスの `part`
-  オブジェクトを収集する。全パート送信後、`commit` に全パート配列と全体の `Digest: sha=<base64(SHA-1(file))>`
-  を送って確定する。
-- パート PUT / commit の URL は**自前で組み立てず、セッション作成レスポンスの `session_endpoints` を使う**
-  （リージョン等で upload ホストが変わり得るため）。
-- chunked はセッション作成時に総サイズが必須のため、**サイズ不明時は simple にフォールバック**する。
-- `write()` は ACK 待ちでバックプレッシャーをかけ、実アップロード速度に律速。
-- チャンク失敗時は最大 `MAX_CHUNK_ATTEMPTS = 3` 回試行（初回 + リトライ 2 回）。
+- **simple**: sends `attributes` (JSON) and a `file` part as multipart/form-data. For a new version
+  `attributes` is an empty object `{}`, and for a new creation it holds `{ name, parent }`. The `attributes` part is not omitted, because
+  Box requires it.
+- **chunked**: creates the session specifying `file_size`, and sends parts in units of the response's `part_size`.
+  Each part PUT carries `Digest: sha=<base64(SHA-1(part))>` and `Content-Range`, and collects the response's `part`
+  objects. After all parts are sent, it finalizes by sending `commit` the array of all parts and the whole-file `Digest: sha=<base64(SHA-1(file))>`.
+- The part PUT / commit URLs are **not built by ourselves; the `session_endpoints` of the session-creation response are used**
+  (because the upload host can change by region and so on).
+- Chunked needs the total size at session creation, so **it falls back to simple when the size is unknown**.
+- `write()` applies backpressure by waiting for the ACK, and is rate-limited by the actual upload speed.
+- On a chunk failure it tries at most `MAX_CHUNK_ATTEMPTS = 3` times (the first attempt + 2 retries).
 
 > [!NOTE]
-> chunked upload は共有の `ChunkUploader`（`chunk_uploader.rs`）にオーケストレーションを委譲する。
-> Box 固有の commit を表現するため、`ChunkUploadStrategy` に **既定 no-op の `finalize()` フック**を追加し、
-> `BoxChunkStrategy::finalize()` が commit を行う。Microsoft Graph / Google Drive は最終チャンクの
-> レスポンスで確定するため `finalize()` の既定実装（no-op）をそのまま使い、挙動は変わらない。
+> Chunked upload delegates the orchestration to the shared `ChunkUploader` (`chunk_uploader.rs`).
+> To express Box's specific commit, a **`finalize()` hook that is a no-op by default** was added to `ChunkUploadStrategy`, and
+> `BoxChunkStrategy::finalize()` performs the commit. Microsoft Graph / Google Drive finalize with the response to
+> the last chunk, so they use the default implementation of `finalize()` (a no-op) as is, and their behavior does not change.
 
-### 5.5 リネーム / 移動 / コピー / 削除
+### 5.5 Rename / move / copy / delete
 
-いずれも `files` → `folders` → `web_links` の順に試す（4.4）。`404` は「その族には無い」だけなので
-次の族へ進み、最後まで `404` なら `PathNotFound`。
+All try `files` → `folders` → `web_links` in this order (4.4). `404` only means "not in that family", so
+it moves to the next family, and if it is `404` to the end the result is `PathNotFound`.
 
-- **リネーム**: `PUT /files\|folders\|web_links/{id}` `{ "name": ... }`。
-- **移動**: `PUT /files\|folders\|web_links/{id}` `{ "parent": { "id": dest } }`（親 ID の付け替え。Box は単一親）。
-- **コピー**: `POST /files\|folders\|web_links/{id}/copy` `{ "parent": { "id": dest }, "name"? }`。
-- **削除**: `DELETE /files\|web_links/{id}`、フォルダーだけ `DELETE /folders/{id}?recursive=true`（ごみ箱行き）。
-  `trashes_restorably` は `true`（#2713）。`trash_one` は同じ DELETE で、id が変わらないので入力パスを鍵として返す。
-  **`recursive=true` はフォルダーの腕にだけ付ける**——配下を持たない種別へ引きずらない。
-- **復元**（`untrash_one`, #2713）: `POST /files|folders|web_links/{id}`（body `{}`）。`files` → `folders` →
-  `web_links` の順に試し、404 なら次の族、全族 404 なら `PathNotFound`（もう戻せない）。実測（2026-10-21）:
-  成功は 201（id 不変・元の親へ・フォルダーは中身ごと）。元の親に同名がある → 409 `item_name_in_use`
-  （既存は変わらない）→ `GET /{kind}/{id}/trash?fields=name` の名前で `AlreadyExists`。親もごみ箱にある → 400
-  `invalid_request_parameters`（親を戻せば子も戻る）。すでに生きている項目へ POST → 403
-  `access_denied_insufficient_permissions` → `GET /{kind}/{id}?fields=item_status` が `active` なら外で戻された
-  のでこちらも成功扱い。汎用の `try_item_kinds` は 404 以外を `check_box_response` へ通して 409 / 403 を区別
-  できないので、専用のループを持つ。
+- **Rename**: `PUT /files\|folders\|web_links/{id}` `{ "name": ... }`.
+- **Move**: `PUT /files\|folders\|web_links/{id}` `{ "parent": { "id": dest } }` (swapping the parent ID. Box has a single parent).
+- **Copy**: `POST /files\|folders\|web_links/{id}/copy` `{ "parent": { "id": dest }, "name"? }`.
+- **Delete**: `DELETE /files\|web_links/{id}`, and for folders only `DELETE /folders/{id}?recursive=true` (goes to the trash).
+  `trashes_restorably` is `true` (#2713). `trash_one` is the same DELETE, and since the id does not change it returns the input path as the key.
+  **`recursive=true` is attached only to the folder arm** — do not drag it into kinds that have no children.
+- **Restore** (`untrash_one`, #2713): `POST /files|folders|web_links/{id}` (body `{}`). It tries `files` → `folders` →
+  `web_links` in this order; on 404 it goes to the next family, and if all families give 404, `PathNotFound` (it can no longer be restored). Measured (2026-10-21):
+  success is 201 (id unchanged, to the original parent, a folder with its contents). A same-name item exists in the original parent → 409 `item_name_in_use`
+  (the existing one is unchanged) → `AlreadyExists` with the name from `GET /{kind}/{id}/trash?fields=name`. The parent is also in the trash → 400
+  `invalid_request_parameters` (restoring the parent restores the children too). A POST to an item that is already alive → 403
+  `access_denied_insufficient_permissions` → if `GET /{kind}/{id}?fields=item_status` is `active`, it was restored
+  from outside, so this too is treated as success. The generic `try_item_kinds` passes everything other than 404 to `check_box_response` and cannot
+  tell 409 / 403 apart, so it has a dedicated loop.
 
-`web_link`（ブックマーク）にもこの 4 つはすべて届く（実測 2026-08-24・#1858）。届かないのは
-ダウンロードとタイムスタンプ変更だけ。削除の行き先も files / folders と同じくごみ箱で
-（`DELETE /web_links/{id}` の `204` のあと `GET /web_links/{id}/trash` が `item_status:"trashed"` と
-30 日後の `purged_at` を返す）、`deletes_permanently()` は `false` のままでよい。
+All four of these reach a `web_link` (a bookmark) too (measured 2026-08-24, #1858). Only
+download and timestamp change do not. The destination of a delete is also the trash, as with files / folders
+(after the `204` of `DELETE /web_links/{id}`, `GET /web_links/{id}/trash` returns `item_status:"trashed"` and a
+`purged_at` 30 days later), and `deletes_permanently()` can stay `false`.
 
-「両方残す」で別名へ移すときは、移動の `PUT` のボディに `name` を併記して 1 往復で済ませる。
+When moving to another name for "keep both", the `name` is put in the body of the move `PUT` alongside, finishing in one round trip.
 
-### 5.5.1 同一アカウント内 copy/move の衝突解決（#1153）
+### 5.5.1 Conflict resolution for copy/move within the same account (#1153)
 
-この経路は `supports_native_transfer()` が `true` のため共通層の `cross_fs_copy_items`（＝競合を
-尋ねる場所）を通らない。宛先の同名検出と `ConflictResolver` の反映は FS 側で行う。
+This route does not pass through the shared layer's `cross_fs_copy_items` (= the place that asks about conflicts), because `supports_native_transfer()` is `true`. The detection of a same name at the destination and the application of `ConflictResolver` are done on the FS side.
 
-- **検出**: 宛先フォルダーの子を列挙して名前一致を引く（`resolve_existing` と同じ手段。フラット id
-  では合成パスが有効な id にならず `exists` が常に false になるため, #774）。
-- **上書き**: copy に replace 相当の指定が無く、同名があると `409 item_name_in_use` になるので、
-  **①一時名で転送 → ②列挙で置けたことを確認 → ③既存 id を削除 → ④`PUT` で目的の名前へ改名**の
-  4 手で行う。**消すのは転送が成功してから**（先に消すと転送の失敗が既存の消失になる）。この削除は
-  trash 行きで復元できる（#862）。
-- **フォルダー同士の上書き**: 投げる前に `AppError::OverwriteUnsupported`（既存フォルダーを中身ごと
-  消すことになるため）。
-- **両方残す**: `resolve_duplicate_name`（`foo.txt` → `foo~1.txt`）を copy の `name` に載せる。
+- **Detection**: enumerate the children of the destination folder and look up a name match (the same means as `resolve_existing`. With flat ids
+  a synthesized path does not become a valid id and `exists` is always false, #774).
+- **Overwrite**: copy has no replace-equivalent specification, and a same name gives `409 item_name_in_use`, so it is done in
+  four steps: **(1) transfer under a temporary name → (2) confirm by listing that it was placed → (3) delete the existing id → (4) rename to the target name with `PUT`**.
+  **Deletion happens only after the transfer succeeds** (deleting first would turn a failed transfer into the loss of the existing item). This deletion
+  goes to the trash and can be restored (#862).
+- **Folder-over-folder overwrite**: `AppError::OverwriteUnsupported` before sending (because it would delete the existing folder
+  together with its contents).
+- **Keep both**: put `resolve_duplicate_name` (`foo.txt` → `foo~1.txt`) in the `name` of the copy.
 
-詳細は [クラウドストレージ provider の追加手順](../../development/cloud_storage_providers.md#conflict-resolution-for-copymove-within-the-same-account)。
+See [Steps to add a cloud storage provider](../../development/cloud_storage_providers.md#conflict-resolution-for-copymove-within-the-same-account) for details.
 
-### 5.6 進捗監視
+### 5.6 Progress monitoring
 
-コピー/移動/削除はアイテム単位（`processed_items / total_items`）で進捗を報告する。`box://{id}` パスからは
-実名を復元できないため、進捗 UI には呼び出し元が渡した表示名（`names`）を優先して用いる。
+Copy/move/delete report progress per item (`processed_items / total_items`). The real name cannot be restored from a `box://{id}` path, so
+the display name passed by the caller (`names`) is preferred in the progress UI.
 
-### 5.7 ローカル ↔ Box 間の操作
+### 5.7 Operations between local ↔ Box
 
-`open_read` / `open_write` を通じてクロス FS コピーが可能。`job_manager::cross_fs_copy_items` が
-ソース側 `open_read`・デスティネーション側 `open_write` を組み合わせてストリーミング転送する。
-20 MiB 超のファイルは chunked upload セッション経由で送られる。
-
----
-
-## 6. 非同期とスレッドの設計
-
-`FileSystem` / `WritableFileSystem` の同期シグネチャから内部の async 実装を呼ぶため、
-`infrastructure/async_utils.rs` の `block_on_async` を用いる:
-
-- Tokio コンテキストが存在する場合: `std::thread::scope` で別スレッドを建てて `rt.block_on()`（デッドロック回避）
-- 存在しない場合: `new_current_thread` で新規ランタイムを生成して実行
-
-chunked upload のバックグラウンドタスクは既存の Tokio ランタイム上（または `open_write` 内で生成した
-専用ランタイム上）で動作し、`write()`/`flush()` とは mpsc + ACK チャネルで連携する。
+Cross-FS copy is possible through `open_read` / `open_write`. `job_manager::cross_fs_copy_items` combines the
+source side's `open_read` and the destination side's `open_write` and transfers by streaming.
+Files over 20 MiB are sent through a chunked upload session.
 
 ---
 
-## 7. エラーハンドリング
+## 6. Async and thread design
 
-### 7.1 エラー型
+To call the internal async implementation from the synchronous signatures of `FileSystem` / `WritableFileSystem`,
+`block_on_async` in `infrastructure/async_utils.rs` is used:
 
-`AppError::BoxError(String)` — Box 関連の全エラーを包括。
+- When a Tokio context exists: build a separate thread with `std::thread::scope` and `rt.block_on()` (to avoid deadlock)
+- When none exists: create a new runtime with `new_current_thread` and run on it
 
-| エラー場面 | 返却型 |
+The background task of a chunked upload runs on the existing Tokio runtime (or on a dedicated runtime created inside `open_write`), and
+cooperates with `write()`/`flush()` through an mpsc + ACK channel.
+
+---
+
+## 7. Error handling
+
+### 7.1 Error types
+
+`AppError::BoxError(String)` — covers all Box-related errors.
+
+| Error situation | Returned type |
 | --- | --- |
-| トークン無効（HTTP 401） | `AppError::Unauthorized` |
-| HTTP / ネットワーク / JSON パース失敗 | `AppError::BoxError` |
-| 属性変更 | `AppError::Unsupported` |
-| `web_link` の `open_read` / 更新日時の変更 | `AppError::Unsupported`（#1864 / #1847） |
-| `files` / `folders` / `web_links` の最後の族まで 404 | `AppError::PathNotFound`（4.4） |
-| キャンセル | `AppError::OperationCancelled` |
+| Invalid token (HTTP 401) | `AppError::Unauthorized` |
+| HTTP / network / JSON parse failure | `AppError::BoxError` |
+| Attribute change | `AppError::Unsupported` |
+| `open_read` / modification-time change of a `web_link` | `AppError::Unsupported` (#1864 / #1847) |
+| 404 through the last family of `files` / `folders` / `web_links` | `AppError::PathNotFound` (4.4) |
+| Cancel | `AppError::OperationCancelled` |
 
 ---
 
-## Appendix: REST API エンドポイント一覧
+## Appendix: List of REST API endpoints
 
-ベース URL: `https://api.box.com/2.0`（アップロードのみ `https://upload.box.com/api/2.0`）
+Base URL: `https://api.box.com/2.0` (only uploads use `https://upload.box.com/api/2.0`)
 
-| 操作 | メソッド | エンドポイント | 主なパラメーター |
+| Operation | Method | Endpoint | Main parameters |
 | --- | --- | --- | --- |
-| 一覧取得 | GET | `/folders/{id}/items` | `fields`, `limit`, `offset` |
-| メタデータ取得（フォルダー） | GET | `/folders/{id}` | `fields` |
-| メタデータ取得（ファイル） | GET | `/files/{id}` | `fields` |
-| メタデータ取得（ブックマーク） | GET | `/web_links/{id}` | `fields`（`size` / `content_modified_at` は返らない） |
-| ダウンロード | GET | `/files/{id}/content` | （302 追従） |
-| フォルダー作成 | POST | `/folders` | body: `{ name, parent: { id } }` |
-| アップロード（simple） | POST | `{upload}/files/content` ／ `{upload}/files/{id}/content` | multipart: `attributes` + `file` |
-| アップロードセッション作成 | POST | `{upload}/files/{id}/upload_sessions` | body: `{ file_size }` |
-| パートアップロード | PUT | `{session_endpoints.upload_part}` | `Digest`, `Content-Range` |
-| アップロード確定 | POST | `{session_endpoints.commit}` | `Digest`, body: `{ parts }` |
-| リネーム / 移動 | PUT | `/files\|folders\|web_links/{id}` | body: `{ name }` / `{ parent: { id } }`。タイムスタンプ変更だけは `/web_links` を含めない（5.1） |
-| コピー | POST | `/files\|folders\|web_links/{id}/copy` | body: `{ parent: { id }, name? }` |
-| 削除（ファイル / ブックマーク） | DELETE | `/files\|web_links/{id}` | — |
-| 削除（フォルダー） | DELETE | `/folders/{id}` | `recursive=true` |
-| ごみ箱からの復元（#2713） | POST | `/files\|folders\|web_links/{id}` | body: `{}`。404 は次の族、409 `item_name_in_use` は `GET /{kind}/{id}/trash?fields=name`、403 は `GET /{kind}/{id}?fields=item_status` で確認 |
+| List | GET | `/folders/{id}/items` | `fields`, `limit`, `offset` |
+| Get metadata (folder) | GET | `/folders/{id}` | `fields` |
+| Get metadata (file) | GET | `/files/{id}` | `fields` |
+| Get metadata (bookmark) | GET | `/web_links/{id}` | `fields` (`size` / `content_modified_at` are not returned) |
+| Download | GET | `/files/{id}/content` | (follows 302) |
+| Create folder | POST | `/folders` | body: `{ name, parent: { id } }` |
+| Upload (simple) | POST | `{upload}/files/content` / `{upload}/files/{id}/content` | multipart: `attributes` + `file` |
+| Create upload session | POST | `{upload}/files/{id}/upload_sessions` | body: `{ file_size }` |
+| Upload part | PUT | `{session_endpoints.upload_part}` | `Digest`, `Content-Range` |
+| Commit upload | POST | `{session_endpoints.commit}` | `Digest`, body: `{ parts }` |
+| Rename / move | PUT | `/files\|folders\|web_links/{id}` | body: `{ name }` / `{ parent: { id } }`. Only timestamp change excludes `/web_links` (5.1) |
+| Copy | POST | `/files\|folders\|web_links/{id}/copy` | body: `{ parent: { id }, name? }` |
+| Delete (file / bookmark) | DELETE | `/files\|web_links/{id}` | — |
+| Delete (folder) | DELETE | `/folders/{id}` | `recursive=true` |
+| Restore from the trash (#2713) | POST | `/files\|folders\|web_links/{id}` | body: `{}`. 404 goes to the next family, 409 `item_name_in_use` is checked with `GET /{kind}/{id}/trash?fields=name`, and 403 with `GET /{kind}/{id}?fields=item_status` |
 
-OAuth 2.0 エンドポイント:
+OAuth 2.0 endpoints:
 
-| 用途 | URL |
+| Purpose | URL |
 | --- | --- |
 | authorize | `https://account.box.com/api/oauth2/authorize` |
 | token | `https://api.box.com/oauth2/token` |
-| redirect（固定） | `http://localhost:48485` |
-| スコープ | `root_readwrite` |
+| redirect (fixed) | `http://localhost:48485` |
+| Scope | `root_readwrite` |

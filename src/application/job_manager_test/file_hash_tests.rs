@@ -1,8 +1,8 @@
-//! ファイル検証（#643）のハッシュ計算ジョブ。
+//! The hash computation job of file verification (#643).
 //!
-//! ダイジェストそのものは `application::file_hash` のユニットテストが公開テストベクターで
-//! 押さえているので、ここは**ジョブとしての振る舞い**——FS からの読み出し、1 件失敗しても
-//! 続けること、キャンセルの伝播、進捗の意味——を見る。
+//! The digests themselves are covered by the unit tests of `application::file_hash` with public
+//! test vectors, so what is checked here is the **behavior as a job** — reading from the FS,
+//! continuing even if one item fails, propagation of cancellation, and the meaning of progress.
 
 use super::super::*;
 use crate::application::file_hash::{FileHashEntry, HashAlgorithm, HashTarget};
@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
-/// `"abc"` の SHA-256（NIST の公開テストベクター）。
+/// The SHA-256 of `"abc"` (NIST's public test vector).
 const ABC_SHA256: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
 
 fn target(name: &str, size: u64) -> HashTarget {
@@ -26,7 +26,8 @@ fn target(name: &str, size: u64) -> HashTarget {
     }
 }
 
-/// ジョブを単体で（ワーカースレッドを介さず）実行する。集めた進捗も返す。
+/// Runs a job on its own (without going through a worker thread). Also returns the progress
+/// collected.
 fn run(job: &dyn FileJob, token: &AtomicBool) -> (Result<(), AppError>, Vec<ProgressInfo>) {
     let seen: Mutex<Vec<ProgressInfo>> = Mutex::new(Vec::new());
     let result = {
@@ -70,8 +71,8 @@ fn hash_job_with_verifier(
     }
 }
 
-/// 何も変わっていない実体の目印。テストはここからフィールドを 1 つだけずらして
-/// 「何を見て検出しているか」を絞り込む。
+/// The marker of an entity in which nothing has changed. A test shifts just one field from here
+/// to narrow down "what is being looked at to detect it".
 fn identity_of(file_id: u8) -> FileIdentity {
     FileIdentity {
         volume: 1,
@@ -82,11 +83,13 @@ fn identity_of(file_id: u8) -> FileIdentity {
     }
 }
 
-/// 署名検証のスタブ。**どのパスを何回問い合わせたかを記録する**——「検証したつもりで
-/// 呼んでいない」経路（キャンセル後、読み取り失敗後）を押さえるのに要る。
+/// A stub for signature verification. It **records which paths were queried and how many
+/// times** — needed to pin the routes where "it was supposed to be verified but was not called"
+/// (after cancellation, after a read failure).
 ///
-/// `identities` は `identity()` が返す値を呼ばれた順に配る（前後で違う値を返させて、
-/// 検証中の差し替えを再現する）。空なら常に同じ目印を返す。
+/// `identities` hands out the values `identity()` returns in call order (making it return
+/// different values before and after reproduces a swap during verification). If empty, it always
+/// returns the same marker.
 struct StubVerifier {
     result: Result<SignatureReport, AppError>,
     asked: Mutex<Vec<PathBuf>>,
@@ -115,7 +118,7 @@ impl StubVerifier {
         }
     }
 
-    /// `identity()` の戻り値を呼ばれる順に仕込む。
+    /// Sets up the return values of `identity()` in the order they are called.
     fn returning_identities(self, values: Vec<Option<FileIdentity>>) -> Self {
         *self.identities.lock().unwrap() = values.into();
         self
@@ -140,7 +143,8 @@ impl SignatureVerifier for StubVerifier {
     }
 }
 
-/// FS の中身を読んで結果を積む。ジョブは読み取り専用なので `Concurrent` レーン。
+/// Reads the contents of the FS and accumulates the results. The job is read-only, so it is in
+/// the `Concurrent` lane.
 #[test]
 fn hash_job_reads_from_the_file_system_and_collects_results() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -154,24 +158,28 @@ fn hash_job_reads_from_the_file_system_and_collects_results() {
 
     let entries = collected.lock().unwrap().clone();
     assert_eq!(entries.len(), 1);
-    let outcome = entries[0].outcome.as_ref().expect("読めるはず");
+    let outcome = entries[0].outcome.as_ref().expect("it should be readable");
     assert_eq!(outcome.get(HashAlgorithm::Sha256), Some(ABC_SHA256));
     assert_eq!(outcome.bytes_hashed, 3);
-    assert!(!outcome.truncated, "全体を読んだので打ち切りではない");
+    assert!(
+        !outcome.truncated,
+        "the whole was read, so it was not cut off"
+    );
     assert!(
         fs.get_calls()
             .contains(&CallLog::OpenRead(PathBuf::from(r"C:\work\a.bin"))),
-        "FS の open_read を通るべき: {:?}",
+        "it should go through the FS's open_read: {:?}",
         fs.get_calls()
     );
 }
 
-/// **1 件読めなくても他を捨てない。** 権限やロックで 1 つ失敗しただけで、他のファイルの
-/// 計算結果まで失われてはならない。失敗は握り潰さずエントリに残す。
+/// **Even if one item cannot be read, the others are not discarded.** A single failure caused by
+/// permissions or a lock must not lose the computation results of the other files. The failure
+/// is not swallowed but kept in the entry.
 #[test]
 fn one_unreadable_file_does_not_abort_the_batch() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
-    // `missing.bin` には read_data を入れない＝モックは NotFound を返す。
+    // No read_data is put into `missing.bin` = the mock returns NotFound.
     fs.set_read_data(PathBuf::from(r"C:\work\a.bin"), b"abc".to_vec());
     fs.set_read_data(PathBuf::from(r"C:\work\z.bin"), b"abc".to_vec());
     let collected = Arc::new(Mutex::new(Vec::new()));
@@ -186,24 +194,27 @@ fn one_unreadable_file_does_not_abort_the_batch() {
     );
 
     let (result, _) = run(&job, &AtomicBool::new(false));
-    assert!(result.is_ok(), "1 件の失敗でジョブ全体を失敗にしない");
+    assert!(result.is_ok(), "one failure does not fail the whole job");
 
     let entries = collected.lock().unwrap().clone();
-    assert_eq!(entries.len(), 3, "失敗した分も結果として残す");
+    assert_eq!(entries.len(), 3, "the failed one is kept as a result too");
     assert!(entries[0].outcome.is_ok());
-    assert!(entries[1].outcome.is_err(), "読めなかったことが残るべき");
+    assert!(
+        entries[1].outcome.is_err(),
+        "the fact that it could not be read should remain"
+    );
     assert!(
         !entries[1].outcome.as_ref().unwrap_err().is_empty(),
-        "理由の文言が空では何が起きたか分からない"
+        "an empty reason text does not tell what happened"
     );
     assert!(
         entries[2].outcome.is_ok(),
-        "失敗の後ろの項目も計算されるべき（ここで打ち切っていない）"
+        "the item after the failure should be computed too (it is not cut off here)"
     );
 }
 
-/// キャンセルはジョブ全体の中断。**「読めなかったファイル」として畳んではいけない**——
-/// ユーザーが自分で止めたことが失敗に見える。
+/// Cancellation interrupts the whole job. **It must not be folded into "a file that could not be
+/// read"** — what the user stopped themselves would look like a failure.
 #[test]
 fn cancellation_aborts_the_job_instead_of_being_recorded_as_a_failure() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -222,11 +233,11 @@ fn cancellation_aborts_the_job_instead_of_being_recorded_as_a_failure() {
     assert!(matches!(result, Err(AppError::OperationCancelled)));
     assert!(
         collected.lock().unwrap().is_empty(),
-        "キャンセルは失敗エントリを残さない"
+        "cancellation leaves no failure entry"
     );
 }
 
-/// 途中でキャンセルされたら、そこまでの結果は残しつつ以降は読まない。
+/// If canceled midway, the results up to that point are kept and nothing after is read.
 #[test]
 fn cancellation_midway_stops_reading_further_files() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -240,7 +251,8 @@ fn cancellation_midway_stops_reading_further_files() {
     );
 
     let token = AtomicBool::new(false);
-    // 1 件目を積んだ時点で立てる。ジョブは項目の頭で見るので 2 件目に入る前に抜ける。
+    // Raise it at the point the 1st item has been accumulated. The job checks at the head of an
+    // item, so it exits before entering the 2nd.
     let seen: Mutex<Vec<ProgressInfo>> = Mutex::new(Vec::new());
     let result = {
         let record = |info: ProgressInfo| {
@@ -267,36 +279,39 @@ fn cancellation_midway_stops_reading_further_files() {
     assert_eq!(
         collected.lock().unwrap().len(),
         1,
-        "止めるまでに終えた分は残る"
+        "what finished before stopping remains"
     );
     assert!(
         !fs.get_calls()
             .contains(&CallLog::OpenRead(PathBuf::from(r"C:\work\b.bin"))),
-        "キャンセル後のファイルを読んではならない: {:?}",
+        "must not read a file after cancellation: {:?}",
         fs.get_calls()
     );
 }
 
-/// **1 ファイルの読み出し途中で止めたときも、失敗エントリにしない。**
+/// **Even when stopped midway through reading one file, it is not made a failure entry.**
 ///
-/// ループ先頭のチェックで抜ける他のキャンセルと違い、こちらは `hash_stream` の中から
-/// `OperationCancelled` が返る経路。畳んでしまうと「計算できませんでした: 操作が
-/// キャンセルされました」という行が結果に残り、**最後の 1 件だった場合はジョブが `Ok` で
-/// 終わるので結果ダイアログまで開く**（自分で止めたことが読み取り失敗に見える）。
+/// Unlike the other cancellations that exit at the check at the head of the loop, this is the
+/// route where `OperationCancelled` is returned from inside `hash_stream`. If folded, a row
+/// "Could not compute: Operation cancelled." would remain in the results, and **if it was the
+/// last item the job ends with `Ok`, so even the result dialog opens** (what the user stopped
+/// themselves looks like a read failure).
 #[test]
 fn cancellation_inside_a_single_file_is_not_recorded_as_a_read_failure() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
-    // チャンク（64 KiB）を何度かまたぐ大きさにして、読み出しの途中で止められるようにする。
+    // Make it large enough to span several chunks (64 KiB) so that it can be stopped midway
+    // through reading.
     let size = 200_000u64;
     fs.set_read_data(PathBuf::from(r"C:\work\big.bin"), vec![b'x'; size as usize]);
     let collected = Arc::new(Mutex::new(Vec::new()));
-    // 対象は 1 件だけ。次の項目のループ先頭チェックに助けられない構成にする。
+    // Only one target. Set it up so that it is not rescued by the check at the head of the loop
+    // for the next item.
     let job = hash_job(&fs, vec![target("big.bin", size)], &collected);
 
     let token = AtomicBool::new(false);
     let result = {
-        // まだ 1 件も終わっていない（processed_items == 0）のにバイトが進んでいる＝読み出しの
-        // 最中。そこで初めて立てる。
+        // No item has finished yet (processed_items == 0) but bytes have advanced = in the middle
+        // of reading. Only then raise it.
         let record = |info: ProgressInfo| {
             if info.processed_items == 0 && info.processed_bytes > 0 {
                 token.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -318,17 +333,18 @@ fn cancellation_inside_a_single_file_is_not_recorded_as_a_read_failure() {
 
     assert!(
         matches!(result, Err(AppError::OperationCancelled)),
-        "読み出し途中のキャンセルはジョブ全体の中断として返るべき: {result:?}"
+        "a cancellation midway through reading should come back as an interruption of the whole job: {result:?}"
     );
     assert!(
         collected.lock().unwrap().is_empty(),
-        "キャンセルを読み取り失敗のエントリとして残してはならない: {:?}",
+        "must not leave the cancellation as a read-failure entry: {:?}",
         collected.lock().unwrap()
     );
 }
 
-/// 進捗はジョブ全体のバイト量（`ByteProgressScope::Job`）で報告する。全件のサイズを先に
-/// 知れるので、転送速度と残り時間（#904）がそのまま出せる。
+/// Progress is reported in terms of the byte volume of the whole job (`ByteProgressScope::Job`).
+/// The sizes of all items are known beforehand, so the transfer speed and the remaining time
+/// (#904) can be shown as they are.
 #[test]
 fn progress_is_reported_as_job_wide_bytes() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -349,13 +365,13 @@ fn progress_is_reported_as_job_wide_bytes() {
         assert_eq!(
             info.byte_scope,
             crate::domain::file_system::ByteProgressScope::Job,
-            "Item スコープだと複数項目では残り時間を出せない"
+            "with the Item scope the remaining time cannot be shown for multiple items"
         );
         assert_eq!(info.total_items, 2);
-        assert_eq!(info.total_bytes, 8, "全件のサイズ合計");
+        assert_eq!(info.total_bytes, 8, "the sum of all items' sizes");
         assert!(
             info.processed_bytes <= info.total_bytes,
-            "割合が 100% を超えてはならない: {info:?}"
+            "the ratio must not exceed 100%: {info:?}"
         );
     }
     let last = seen.last().unwrap();
@@ -364,24 +380,27 @@ fn progress_is_reported_as_job_wide_bytes() {
     assert_eq!(last.current_item_name, "b.bin");
 }
 
-/// 一覧のサイズが実体より小さくても割合が壊れない（分子を総量で止める）。
+/// The ratio does not break even if the size in the listing is smaller than the entity (the
+/// numerator is capped by the total).
 ///
-/// 一覧を取ってからファイルが育った・クラウドが概算を返した、で実際に起こる。
+/// This really happens when the file grew after the listing was taken, or when the cloud
+/// returned an estimate.
 #[test]
 fn progress_stays_within_bounds_when_the_listed_size_is_stale() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
     fs.set_read_data(PathBuf::from(r"C:\work\a.bin"), vec![b'x'; 100]);
     let collected = Arc::new(Mutex::new(Vec::new()));
-    // 一覧では 10 バイトだったが実体は 100 バイト。
+    // It was 10 bytes in the listing but the entity is 100 bytes.
     let job = hash_job(&fs, vec![target("a.bin", 10)], &collected);
 
     let (result, seen) = run(&job, &AtomicBool::new(false));
     assert!(result.is_ok());
     assert!(
         seen.iter().all(|i| i.processed_bytes <= i.total_bytes),
-        "進捗が総量を超えている: {seen:?}"
+        "progress exceeds the total: {seen:?}"
     );
-    // 実際に読めた量は結果側が正しく持つ（進捗の丸めは表示だけの話）。
+    // The amount actually read is held correctly on the results side (the rounding of progress is
+    // only a matter of display).
     assert_eq!(
         collected.lock().unwrap()[0]
             .outcome
@@ -392,7 +411,8 @@ fn progress_stays_within_bounds_when_the_listed_size_is_stale() {
     );
 }
 
-/// 失敗した項目の分も進捗を進める。足さないと割合が総量に届かず、バーが最後まで行かない。
+/// Progress is also advanced for the failed item. Without adding it, the ratio does not reach
+/// the total and the bar does not go to the end.
 #[test]
 fn progress_advances_past_files_that_could_not_be_read() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -410,11 +430,12 @@ fn progress_advances_past_files_that_could_not_be_read() {
     assert_eq!(last.total_bytes, 10);
     assert_eq!(
         last.processed_bytes, 10,
-        "読めなかった分もサイズ分だけ進めないとバーが最後まで行かない"
+        "the bar does not go to the end unless the unreadable one is also advanced by its size"
     );
 }
 
-/// 対象が空ならジョブを起こさない（進捗ダイアログだけが開いて閉じるのを避ける）。
+/// If the target is empty, no job is started (avoiding a progress dialog that merely opens and
+/// closes).
 #[test]
 fn requesting_hashes_for_no_items_does_not_submit_a_job() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -429,7 +450,8 @@ fn requesting_hashes_for_no_items_does_not_submit_a_job() {
     assert!(submitted.is_none());
 }
 
-/// 検証器を渡さなければ署名は**未検証**（`None`）のまま。「署名が無い」と言ってはならない。
+/// If no verifier is passed, the signature stays **unverified** (`None`). It must not say "there
+/// is no signature".
 #[test]
 fn without_a_verifier_the_signature_stays_unchecked() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -441,7 +463,8 @@ fn without_a_verifier_the_signature_stays_unchecked() {
     assert_eq!(collected.lock().unwrap()[0].signature, None);
 }
 
-/// 検証器を渡すと、対象のパスで検証され結果がエントリに入る（#1240）。
+/// When a verifier is passed, verification is done with the target's path and the result goes
+/// into the entry (#1240).
 #[test]
 fn a_verifier_is_asked_for_each_readable_target() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -464,7 +487,7 @@ fn a_verifier_is_asked_for_each_readable_target() {
             PathBuf::from(r"C:\work\a.bin"),
             PathBuf::from(r"C:\work\b.bin")
         ],
-        "対象そのもののパスで問い合わせるべき"
+        "it should query with the target's own path"
     );
     let entries = collected.lock().unwrap().clone();
     assert_eq!(
@@ -479,8 +502,9 @@ fn a_verifier_is_asked_for_each_readable_target() {
     );
 }
 
-/// **署名の検証に失敗してもバッチを捨てない。** ハッシュ側と同じ原則で、理由を持ったまま
-/// 結果を返す（ハッシュは計算できているのに全部消えるのが最悪）。
+/// **Even if signature verification fails, the batch is not discarded.** By the same principle
+/// as the hash side, the result is returned carrying the reason (the worst case is everything
+/// vanishing although the hashes could be computed).
 #[test]
 fn a_failing_verifier_does_not_abort_the_batch() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -502,18 +526,18 @@ fn a_failing_verifier_does_not_abort_the_batch() {
             .unwrap()
             .get(HashAlgorithm::Sha256),
         Some(ABC_SHA256),
-        "署名が見られなくてもハッシュは残る"
+        "the hash remains even if the signature could not be examined"
     );
     let message = entries[0]
         .signature
         .as_ref()
-        .expect("検証を試みた記録は残るべき")
+        .expect("a record of the verification attempt should remain")
         .as_ref()
-        .expect_err("失敗として残るべき");
-    assert!(message.contains("wintrust boom"), "実際: {message}");
+        .expect_err("it should remain as a failure");
+    assert!(message.contains("wintrust boom"), "actual: {message}");
 }
 
-/// 1 件を検証し、集まったエントリを返す。
+/// Verifies one item and returns the entries collected.
 fn run_with_verifier(verifier: Arc<StubVerifier>) -> FileHashEntry {
     let fs = Arc::new(MockFileSystem::new(vec![]));
     fs.set_read_data(PathBuf::from(r"C:\work\a.bin"), b"abc".to_vec());
@@ -526,13 +550,15 @@ fn run_with_verifier(verifier: Arc<StubVerifier>) -> FileHashEntry {
     entry
 }
 
-/// **ハッシュと署名は同じ実体のものでなければならない。** 両者は別々にファイルを開くので、
-/// その間に差し替えられると「旧内容のハッシュ」と「新内容の署名は有効」が同じ行に並ぶ。
-/// 検出したら**どちらの結果も出さない**（片方だけ残すと、残した側が確かめ済みに見える）。
+/// **The hash and the signature must be of the same entity.** The two open the file separately,
+/// so if it is swapped in between, "the hash of the old contents" and "the signature of the new
+/// contents is valid" end up side by side on the same row. When detected, **neither result is
+/// shown** (if only one were kept, the kept side would look verified).
 ///
-/// **差し替えはサイズと更新日時を保ったまま行える**（同じ長さのファイルを置いて時刻を書き戻す。
-/// 時刻を保存するコピーでも起こる）。この 2 つだけを見ていると素通りするので、ここでは
-/// **ファイル ID だけが違う**目印を前後で返させる。
+/// **A swap can be done while keeping the size and the modification time** (put a file of the
+/// same length and write the time back; this also happens with a time-preserving copy). Looking
+/// at only these two would let it slip through, so here the markers before and after are made to
+/// differ **only in the file ID**.
 #[test]
 fn a_replacement_with_the_same_size_and_timestamp_still_invalidates_the_entry() {
     let before = identity_of(1);
@@ -540,7 +566,7 @@ fn a_replacement_with_the_same_size_and_timestamp_still_invalidates_the_entry() 
     assert_eq!(
         (before.size, before.last_write, before.change_time),
         (after.size, after.last_write, after.change_time),
-        "この test の前提——サイズも更新日時も変更時刻も同じでなければ意味がない"
+        "the premise of this test — it is meaningless unless the size, the modification time and the change time are all the same"
     );
 
     let entry = run_with_verifier(Arc::new(
@@ -549,16 +575,16 @@ fn a_replacement_with_the_same_size_and_timestamp_still_invalidates_the_entry() 
 
     assert!(
         entry.outcome.is_err(),
-        "実体が変わったのにハッシュを結果として出してはならない"
+        "must not show the hash as a result although the entity changed"
     );
     assert_eq!(
         entry.signature, None,
-        "署名だけ残すと、そちらが確かめ済みに見える"
+        "if only the signature is kept, it looks verified"
     );
 }
 
-/// 中身を上書きして更新日時を書き戻す（＝ファイル ID は変わらない）場合は、**変更時刻**が
-/// 進むことで捕まる。
+/// When the contents are overwritten and the modification time is written back (= the file ID
+/// does not change), it is caught because the **change time** advances.
 #[test]
 fn an_in_place_overwrite_with_a_restored_timestamp_is_detected() {
     let before = identity_of(1);
@@ -575,8 +601,9 @@ fn an_in_place_overwrite_with_a_restored_timestamp_is_detected() {
     assert_eq!(entry.signature, None);
 }
 
-/// **目印を撮れなかったら「変わっていない」ではなく「確かめられない」。**
-/// `None == None` を一致として通すと、消えたファイルや権限の変化を黙って素通りさせる。
+/// **If the marker could not be taken, it is "cannot be verified", not "unchanged".**
+/// Letting `None == None` pass as a match would silently let a vanished file or a permission
+/// change slip through.
 #[test]
 fn an_unobtainable_identity_is_treated_as_inconclusive() {
     for identities in [
@@ -589,13 +616,14 @@ fn an_unobtainable_identity_is_treated_as_inconclusive() {
         ));
         assert!(
             entry.outcome.is_err(),
-            "目印が {identities:?} のとき確かめられたことにしてはならない"
+            "must not count as verified when the markers are {identities:?}"
         );
         assert_eq!(entry.signature, None);
     }
 }
 
-/// 実体が変わっていなければ、当然どちらの結果もそのまま残る（過剰検出の回帰止め）。
+/// If the entity has not changed, of course both results remain as they are (a regression guard
+/// against over-detection).
 #[test]
 fn an_unchanged_file_keeps_both_results() {
     let entry = run_with_verifier(Arc::new(StubVerifier::trusted()));
@@ -607,8 +635,9 @@ fn an_unchanged_file_keeps_both_results() {
     assert!(entry.signature.is_some());
 }
 
-/// **読めなかったファイルには署名検証を掛けない。** 同じ理由で `WinVerifyTrust` も失敗し、
-/// 1 ファイルの行に理由の違う失敗が 2 つ並ぶだけになる。
+/// **Signature verification is not applied to a file that could not be read.** For the same
+/// reason `WinVerifyTrust` fails too, and the row of one file would merely carry two failures
+/// with different reasons side by side.
 #[test]
 fn an_unreadable_file_is_not_asked_for_its_signature() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -624,7 +653,7 @@ fn an_unreadable_file_is_not_asked_for_its_signature() {
     assert!(run(&job, &AtomicBool::new(false)).0.is_ok());
     assert!(
         verifier.asked.lock().unwrap().is_empty(),
-        "読めなかった相手に署名を問い合わせるべきでない"
+        "should not query the signature of a file that could not be read"
     );
     assert_eq!(collected.lock().unwrap()[0].signature, None);
 }

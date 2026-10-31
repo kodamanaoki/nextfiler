@@ -1,254 +1,254 @@
-# SMB接続 仕様書
+# SMB Connection Specification
 
-NextFiler における SMB/CIFS ネットワーク共有へのアクセス機能の仕様。
-Win32 `WNetAddConnection2W` で接続を確立し、資格情報は Windows DPAPI で暗号化して永続化する。
+The specification of NextFiler's access to SMB/CIFS network shares.
+A connection is established with Win32 `WNetAddConnection2W`, and credentials are encrypted with Windows DPAPI and persisted.
 
-SMB は資格情報の共通抽象（[`docs/dev/specs/auth/credentials.md`](../auth/credentials.md)）の
-最初の利用者であり、接続情報は汎用の `ConnectionProfile` + `Credential` として保存する。
-
----
-
-## 1. アーキテクチャ概要
-
-```
-Presentation 層
-  SmbConnectDialog          ユーザー入力 (サーバー・共有・資格情報)
-  command_handler/network   接続操作のディスパッチ
-
-Application 層
-  SmbConnectionService      接続の追加・削除・再接続
-
-Infrastructure 層
-  SmbConnectionManager      Win32 WNetAddConnection2W でのSMB接続
-  SmbConnectionRepository   接続の永続化。汎用ストアへ委譲する薄いアダプタ:
-    ├─ JsonConnectionProfileStore   接続プロファイル(非秘匿)の JSON 永続化
-    └─ DpapiCredentialStore         資格情報(秘匿)の DPAPI 暗号化保存
-```
-
-実装ファイル:
-- [`src/infrastructure/smb_filesystem.rs`](../../../../src/infrastructure/smb_filesystem.rs) — 接続管理
-- [`src/infrastructure/smb_filesystem/connection.rs`](../../../../src/infrastructure/smb_filesystem/connection.rs) — Win32 実装
-- [`src/infrastructure/smb_connection_repository.rs`](../../../../src/infrastructure/smb_connection_repository.rs) — 永続化（汎用ストアへのアダプタ + 旧形式移行）
-- [`src/application/smb_connection_service.rs`](../../../../src/application/smb_connection_service.rs) — ユースケース
-- [`src/domain/credential.rs`](../../../../src/domain/credential.rs) / [`src/domain/connection_profile.rs`](../../../../src/domain/connection_profile.rs) — 共通抽象
-- [`src/infrastructure/credential.rs`](../../../../src/infrastructure/credential.rs) — 汎用ストア
+SMB is the first user of the common credential abstraction ([`docs/dev/specs/auth/credentials.md`](../auth/credentials.md)),
+and the connection information is saved as a generic `ConnectionProfile` + `Credential`.
 
 ---
 
-## 2. 認証フロー
-
-### 2.1 新規接続
-
-ダイアログは **`AppMessage::ShowModalDialog(ModalDialogKind::SmbConnect { .. })` を投函してから**開く（#1940）。メニューの腕もアドレスバー Enter も `&mut WindowState` を握っている最中で、`run_modal_loop` はその借用と重なるため。
+## 1. Architecture overview
 
 ```
-NetworkHandler::post_modal(ModalDialogKind::SmbConnect { .. })   ← メニュー / KeyboardHandler::preflight_unc（§9.3）
-    ↓ 配送（ここで借用は 1 つも生きていない）
+Presentation layer
+  SmbConnectDialog          User input (server, share, credentials)
+  command_handler/network   Dispatch of connection operations
+
+Application layer
+  SmbConnectionService      Add, remove, and reconnect a connection
+
+Infrastructure layer
+  SmbConnectionManager      SMB connection through Win32 WNetAddConnection2W
+  SmbConnectionRepository   Persistence of connections. A thin adapter that delegates to the generic stores:
+    ├─ JsonConnectionProfileStore   JSON persistence of the connection profile (non-secret)
+    └─ DpapiCredentialStore         DPAPI-encrypted storage of the credentials (secret)
+```
+
+Implementation files:
+- [`src/infrastructure/smb_filesystem.rs`](../../../../src/infrastructure/smb_filesystem.rs) — connection management
+- [`src/infrastructure/smb_filesystem/connection.rs`](../../../../src/infrastructure/smb_filesystem/connection.rs) — Win32 implementation
+- [`src/infrastructure/smb_connection_repository.rs`](../../../../src/infrastructure/smb_connection_repository.rs) — persistence (adapter to the generic stores + migration from the old format)
+- [`src/application/smb_connection_service.rs`](../../../../src/application/smb_connection_service.rs) — use cases
+- [`src/domain/credential.rs`](../../../../src/domain/credential.rs) / [`src/domain/connection_profile.rs`](../../../../src/domain/connection_profile.rs) — common abstractions
+- [`src/infrastructure/credential.rs`](../../../../src/infrastructure/credential.rs) — generic store
+
+---
+
+## 2. Authentication flow
+
+### 2.1 New connection
+
+The dialog is opened **after posting `AppMessage::ShowModalDialog(ModalDialogKind::SmbConnect { .. })`** (#1940). Both the menu arm and Enter in the address bar are in the middle of holding `&mut WindowState`, and `run_modal_loop` would overlap that borrow.
+
+```
+NetworkHandler::post_modal(ModalDialogKind::SmbConnect { .. })   <- menu / KeyboardHandler::preflight_unc (§9.3)
+    ↓ delivery (no borrow is alive at this point)
 NetworkHandler::open_smb_connect()
     ↓
 SmbConnectDialog::show()
     ↓ SmbConnectResult (server, share, credential: Option<Credential>, save_credentials)
-SmbConnectionManager::connect()        ← Win32 WNetAddConnection2W
-    ↓ 成功
+SmbConnectionManager::connect()        <- Win32 WNetAddConnection2W
+    ↓ success
 SmbConnectionService::add()
-    ├─ connections/smb.json に ConnectionProfile を保存（ユーザー名・ドメイン等）
-    ├─ save_credentials=true の場合
+    ├─ Save the ConnectionProfile to connections/smb.json (user name, domain, etc.)
+    ├─ If save_credentials=true
     │   └─ SmbConnectionRepository::save_credential()
-    │          └─ Credential::UsernamePassword を CryptProtectData で暗号化
+    │          └─ Encrypt Credential::UsernamePassword with CryptProtectData
     │             → %APPDATA%/nextfiler/smb_{server}_{share}.dat
-    └─ それ以外（「保存しない」・資格情報なし）
-        └─ SmbConnectionRepository::delete_credential()   ← 同じ接続先の古い .dat を消す（§4.2, #2480）
+    └─ Otherwise ("do not save" or no credentials)
+        └─ SmbConnectionRepository::delete_credential()   <- delete the old .dat of the same connection target (§4.2, #2480)
 ```
 
-- **成功後の移動先**: アドレスバー / 移動先ダイアログから来た経路は入力どおりの深さへ移動する。ただしダイアログで
-  server / share を書き換えて接続したときは、元の入力が別の共有を指すので、接続した共有のルートへ移動する
-  （`smb_connect_target`。比較は大小文字を区別しない, #2503）。メニュー起動は接続した共有のルートへ。
-- **失敗時**: エラーダイアログを出したあと、入力で直りうる失敗なら接続ダイアログを**投函し直して**開き直す
-  （`SmbConnectInitial::retry_after`）。分類は UNC の自動接続と同じ `needs_connect_dialog`（`SmbAuthError`・
-  アクセス拒否 5・共有名不明 67・1244・31, #2503）。初期値は**書き換えた後の** server / share と username /
-  domain・「保存する」で、パスワードは空。移動先（`navigate_to`）は最初の入力のまま運ぶ。到達不能などそれ以外の
-  失敗はエラーを出して終える。31 の期間中（§6 の注）は資格情報なしの［接続］が再び 31 になるので、開き直した
-  ダイアログで資格情報を入れるか、時間を置いて再試行する（詳細文がそれを伝える）。
+- **Where to navigate after success**: a route that came from the address bar / the Go to Location dialog navigates to the depth that was entered. However, when the dialog was used to
+  rewrite the server / share and connect, the original input points to a different share, so it navigates to the root of the share that was connected
+  (`smb_connect_target`. The comparison is case-insensitive, #2503). A menu launch goes to the root of the share that was connected.
+- **On failure**: after showing an error dialog, if the failure can be fixed by changing the input, the connection dialog is opened again by **posting it again**
+  (`SmbConnectInitial::retry_after`). The classification is `needs_connect_dialog`, the same as the automatic connection of a UNC (`SmbAuthError`,
+  access denied 5, unknown share name 67, 1244, 31, #2503). The initial values are the server / share **after the rewrite**, the username /
+  domain, and "Save credentials", and the password is empty. The destination to navigate to (`navigate_to`) is carried over as the first input. For other
+  failures such as unreachable, an error is shown and it ends. During the period of 31 (the note in §6), "Connect" without credentials becomes 31 again, so in the reopened
+  dialog enter credentials or wait a while and retry (the detail text says so).
 
-### 2.2 手動再接続（接続管理ダイアログ）
+### 2.2 Manual reconnection (connection management dialog)
 
-`SmbConnectionService::reconnect()` を呼ぶのは、接続管理ダイアログ
-（[`smb_connections_dialog.rs`](../../../../src/presentation/dialogs/smb_connections_dialog.rs)）で
-共有を選んで［再接続］を押したときだけ。
+`SmbConnectionService::reconnect()` is called only when, in the connection management dialog
+([`smb_connections_dialog.rs`](../../../../src/presentation/dialogs/smb_connections_dialog.rs)),
+a share is selected and "Reconnect" is pressed.
 
 ```
 SmbConnectionService::reconnect()
     ↓
-SmbConnectionRepository::load_all()    ← connections/smb.json から ConnectionProfile 取得
+SmbConnectionRepository::load_all()    <- get the ConnectionProfile from connections/smb.json
 SmbConnectionRepository::load_credential()
-    └─ CryptUnprotectData → Credential::UsernamePassword 復号
-        ↓ 資格情報なし → username + 空パスワード（＝パスワードを使わない, §3.1）で接続（旧実装踏襲）
-        ↓ username もなし → None（ログオンセッションの既定の資格情報で接続, §3.1）
-        （プロファイルは server / share を大小文字を区別せずに引く。.dat があれば username の有無に
-          かかわらず使う。解決は UNC の自動接続と同じ saved_credential_impl, #2478）
-SmbConnectionManager::connect()        ← 復元した資格情報で再接続
-    ↓ 認証系の失敗（is_smb_auth_failure: SmbAuthError / アクセス拒否 5）
-エラーダイアログ → SmbConnectDialog::show(SmbConnectInitial::from_profile)
-    └─ server / share / username / domain を埋め、パスワードは空（再入力させる）
-       接続 → 成功なら SmbConnectionService::add() → 一覧更新
-            → 入力で直りうる失敗（SmbConnectInitial::retry_after: needs_connect_dialog）なら
-              直前の入力値で再表示（キャンセルで一覧へ戻る, #2503）
-            → それ以外の失敗はエラー表示で終了
+    └─ CryptUnprotectData → decrypt Credential::UsernamePassword
+        ↓ no credentials → connect with username + empty password (= do not use a password, §3.1) (carried over from the old implementation)
+        ↓ no username either → None (connect with the logon session's default credentials, §3.1)
+        (The profile is looked up by server / share ignoring case. If a .dat exists it is used regardless of whether
+          there is a username. The resolution is saved_credential_impl, the same as the automatic connection of a UNC, #2478)
+SmbConnectionManager::connect()        <- reconnect with the restored credentials
+    ↓ authentication-type failure (is_smb_auth_failure: SmbAuthError / access denied 5)
+Error dialog → SmbConnectDialog::show(SmbConnectInitial::from_profile)
+    └─ Fill in server / share / username / domain, and leave the password empty (make the user enter it again)
+       Connect → on success SmbConnectionService::add() → update the list
+            → for a failure that can be fixed by the input (SmbConnectInitial::retry_after: needs_connect_dialog),
+              show it again with the previous input values (cancel returns to the list, #2503)
+            → other failures end with an error display
 ```
 
-認証系の失敗に 67（共有名不明）と 1244（開発機の NAS が存在しない共有へ返した値, #2491）は含めない。新規接続では共有名の誤りだが、保存済み接続の再接続では共有の消失で、
-資格情報の再入力では直らない（#2480）。31（1244 の直後の失敗の残り, #2497）も含めない。資格情報の誤りの証拠ではなく、
-1 分足らずで消える。到達不能などその他の失敗はエラー文を出して終わる。
+67 (unknown share name) and 1244 (the value the NAS on the development machine returned for a share that does not exist, #2491) are not included in authentication-type failures. For a new connection they mean a wrong share name, but for reconnecting a saved connection they mean the share disappeared, and
+re-entering credentials does not fix it (#2480). 31 (the remnant of the failure right after 1244, #2497) is not included either. It is not evidence of wrong credentials, and
+it goes away in under a minute. Other failures such as unreachable end with an error message.
 
-この除外は［再接続］ボタンそのものの失敗（保存済みの接続先）だけに効く。開いた接続ダイアログから送った入力の
-失敗は、［新規］も再入力も §2.1 と同じ `retry_after`（67 / 1244 / 31 を含む）で開き直す——利用者がその場で共有名を
-直せるため（#2503）。
+This exclusion applies only to a failure of the "Reconnect" button itself (a saved connection target). A failure of the input sent from the opened connection dialog
+is reopened by the same `retry_after` as §2.1 (including 67 / 1244 / 31), for both "New Connection..." and re-entry — because the user can
+fix the share name on the spot (#2503).
 
-接続ダイアログは一覧ダイアログを親にして**直に入れ子で**開く（［新規］も同じ `prompt_and_connect` を通る）。
-一覧ダイアログの wndproc は `&mut WindowState` を握らないので #1940 の借用の重なりは起きず、
-`ModalDialogKind::SmbConnect` の投函（メイン窓を親にし、接続後にペインを移動する）は使わない。
+The connection dialog is opened **directly nested** with the list dialog as its parent ("New Connection..." goes through the same `prompt_and_connect`).
+The list dialog's wndproc does not hold `&mut WindowState`, so the borrow overlap of #1940 does not occur, and
+the posting of `ModalDialogKind::SmbConnect` (which takes the main window as its parent and moves the pane after connecting) is not used.
 
-再入力ダイアログの server / share も編集できる。書き換えて接続すると、`add` は別の接続先として**新しい行を足し**、
-元の行はそのまま残る（元の接続先の設定を消すのは［削除］だけ）。
+The server / share of the re-entry dialog can also be edited. If you rewrite them and connect, `add` **adds a new row** as a different connection target, and
+the original row stays as it is (only "Disconnect & Remove" deletes the settings of the original connection target).
 
-**起動時の自動再接続は無い**（#135 の要件では「オプション」で、実装されていない）。
+**There is no automatic reconnection at startup** (in the requirements of #135 it is "optional", and it is not implemented).
 
-- UNC のタブはセッション保存時に除外され、復元されない（`layout_controller.rs` の `is_kept`）。起動時に
-  開きにいく UNC が無いので、再接続を掛ける契機も無い。
-- 接続は `CONNECT_TEMPORARY`・ドライブ文字なしで張る。`CONNECT_TEMPORARY` は「次回ログオンへ記憶しない」
-  という意味でしかなく、接続そのものはログオンセッションに属する。アプリは終了時に切断しない
-  （`disconnect_share` を呼ぶのは接続管理ダイアログの［削除］だけ）ので、**同じログオン中はアプリを再起動しても
-  OS 側に接続が残りうる**（Win32 の契約からの推論で、実測していない）。一方、接続済みかどうかのアプリ側の記録
-  （`is_connected`）はプロセス内だけで、再起動すると空になる。
+- UNC tabs are excluded when the session is saved and are not restored (`is_kept` in `layout_controller.rs`). There is no UNC to
+  open at startup, so there is no occasion to reconnect either.
+- A connection is made with `CONNECT_TEMPORARY` and no drive letter. `CONNECT_TEMPORARY` only means
+  "do not remember for the next logon", and the connection itself belongs to the logon session. The app does not disconnect at exit
+  (only "Disconnect & Remove" in the connection management dialog calls `disconnect_share`), so **within the same logon, the connection
+  can remain on the OS side even if the app is restarted** (an inference from the Win32 contract, not measured). On the other hand, the app-side record of whether it is connected
+  (`is_connected`) is in-process only and becomes empty on restart.
 
-再起動後に UNC を開くとき、アドレスバー / 移動先ダイアログの入口だけは `ensure_smb_connected` を通り、
-`SmbConnectionService::auto_connect()` で接続する（到達性の事前チェックは §8.2）:
+When a UNC is opened after a restart, only the entry points of the address bar / Go to Location dialog go through `ensure_smb_connected` and
+connect with `SmbConnectionService::auto_connect()` (the reachability pre-check is §8.2):
 
 ```
 SmbConnectionService::auto_connect()
-    ↓ 保存済み資格情報（.dat）あり、かつこのプロセスで弾かれていない → その資格情報で connect
-    │     ├─ 成功 → remember_auto_connected（§4.2）
-    │     ├─ 保存済みが弾かれた（is_saved_credential_rejected: 認証系の失敗 86 / 1326 / 5 と、
-    │     │   アカウント制限 1327・パスワード期限切れ 1330・無効 1331・期限切れ 1793・ロックアウト 1909）
-    │     │     → 弾かれた接続先として記録し、下の資格情報なしへ進む
-    │     ├─ 1219（同じサーバーへ別の資格情報の接続がある）→ 記録せずに下の資格情報なしへ進む
-    │     └─ それ以外の失敗（31 / 1244 を含む）→ そのまま返す（2 回目は試さない）
-    ↓ 保存済みなし（username だけでパスワード未保存も含む）／弾かれた記録あり
-資格情報なしで connect → 成功なら remember_auto_connected（§4.2）
-    ↓ 失敗
-ensure_smb_connected: needs_connect_dialog（SmbAuthError・アクセス拒否 5・共有名不明 67・1244・31）なら接続ダイアログ、それ以外は通知
+    ↓ saved credentials (.dat) exist and have not been rejected in this process → connect with those credentials
+    │     ├─ success → remember_auto_connected (§4.2)
+    │     ├─ the saved ones were rejected (is_saved_credential_rejected: authentication-type failures 86 / 1326 / 5, and
+    │     │   account restriction 1327, password expired 1330, disabled 1331, expired 1793, lockout 1909)
+    │     │     → record it as a rejected connection target and proceed to "without credentials" below
+    │     ├─ 1219 (a connection with other credentials exists to the same server) → proceed to "without credentials" below without recording
+    │     └─ any other failure (including 31 / 1244) → return it as it is (do not try a second time)
+    ↓ nothing saved (including username only with no password saved) / a rejection is recorded
+connect without credentials → on success remember_auto_connected (§4.2)
+    ↓ failure
+ensure_smb_connected: for needs_connect_dialog (SmbAuthError, access denied 5, unknown share name 67, 1244, 31) the connection dialog, otherwise a notification
 ```
 
-- 資格情報の解決は［再接続］・再入力ダイアログの「保存する」の初期値と同じ `saved_credential_impl`。接続先の
-  プロファイルを大小文字を区別せずに引き、そのプロファイルで .dat を読む（無ければ接続先だけの最小プロファイル）。
-  .dat のファイルは接続先だけで決まるが、**旧形式の .dat（パスワードだけ）は読み手のプロファイルの username /
-  domain で組み立てて新形式へ書き戻す**（`SmbConnectionRepository::load_credential`）ので、最小プロファイルで
-  読むと username が空のまま恒久的に移行されてしまう。
-- ［再接続］の「username + 空パスワード」の代替は使わない。資格情報なしの `WNetAddConnection2W` はログオン中の
-  資格情報や資格情報マネージャーで通ることがあり、そちらを優先する。
-- 保存済みが弾かれたときに資格情報なしへ進むのは、保存済みを先に試したことで従来開けていた共有を開けなくしない
-  ため。期限切れ・ロックアウトなどは `map_wnet_error` が `SmbAuthError` に写さないので、`is_smb_auth_failure`
-  （［再接続］ボタンの分岐。`needs_connect_dialog` を通して自動接続とダイアログの開き直しの分類にも入る）とは別の分類で拾う。資格情報で直らない失敗（到達不能・共有名不明 67 / 1244・直前の失敗の残り 31 など）で
-  2 回目を試さないのは、UI スレッドの待ちを倍にしないため。
-- **弾かれた保存済みは、同じプロセスではその接続先へ二度と送らない**（プロセス内の記録、接続先は大小文字を区別
-  しない）。UNC を開くたびに誤ったパスワードを送ると、ドメインのアカウントロックアウトを誘発しうるため（保存した
-  username がログオンユーザーと同じ構成はありふれている）。記録を外すのは、接続ダイアログからの接続成功（`add`）と
-  ［再接続］の成功。再起動すると記録は消えるので、古い保存済みは起動ごとに最大 1 回だけ送られる。1219 は保存済みが
-  誤っている証拠ではないので記録しない。
-- 保存済みの資格情報でつながった後も、古い保存済みが弾かれて資格情報なしでつながった後も、既存のプロファイルと
-  .dat は書き換えない（何も宣言していない入口なので, #2480）。プロファイルが無ければ足す（.dat だけ残っていても
-  接続一覧に行が出て、［削除］で消せる）。
+- The resolution of credentials is `saved_credential_impl`, the same as the initial value of "Save credentials" in "Reconnect" and the re-entry dialog. The profile of the connection
+  target is looked up ignoring case, and the .dat is read with that profile (if there is none, a minimal profile of the connection target only).
+  The .dat file is decided by the connection target alone, but **an old-format .dat (password only) is assembled with the reader's profile's username /
+  domain and written back in the new format** (`SmbConnectionRepository::load_credential`), so
+  reading with the minimal profile would permanently migrate it with the username left empty.
+- The "username + empty password" substitute of "Reconnect" is not used. `WNetAddConnection2W` without credentials can succeed with the logged-on
+  credentials or Credential Manager, and that is given priority.
+- Proceeding to "without credentials" when the saved ones are rejected is so that trying the saved ones first does not make a share that previously opened unopenable.
+  Expiry, lockout, and the like are not mapped to `SmbAuthError` by `map_wnet_error`, so they are caught by a classification separate from `is_smb_auth_failure`
+  (the branch of the "Reconnect" button. Through `needs_connect_dialog` it also enters the classification of the automatic connection and the reopening of the dialog). The reason a second attempt is not made for failures that credentials cannot fix (unreachable, unknown share name 67 / 1244, the remnant of the previous failure 31, etc.) is
+  not to double the wait of the UI thread.
+- **A rejected saved credential is never sent to that connection target again in the same process** (an in-process record; the connection target is case-insensitive).
+  Sending a wrong password every time a UNC is opened could trigger a domain account lockout (a setup where the saved
+  username is the same as the logged-on user is common). The record is removed on a successful connection from the connection dialog (`add`) and on a successful
+  "Reconnect". The record disappears on restart, so an old saved credential is sent at most once per startup. 1219 is not evidence that the saved credential is
+  wrong, so it is not recorded.
+- Whether connected with the saved credentials or connected without credentials after the old saved ones were rejected, the existing profile and
+  .dat are not rewritten (because this is an entry point that declares nothing, #2480). If there is no profile, one is added (even if only the .dat remains,
+  a row appears in the connection list and can be removed with "Disconnect & Remove").
 
-お気に入り・履歴・ツリー・argv などそれ以外の入口は `ensure_smb_connected` を通らず、一覧の列挙
-（`LocalFileSystem`）が直接共有へ触る。
+The other entry points such as favorites, history, the tree, and argv do not go through `ensure_smb_connected`, and the listing enumeration
+(`LocalFileSystem`) touches the share directly.
 
-### 2.3 セッション切断時
+### 2.3 When a session is disconnected
 
-**アプリは WNet の接続を張り直さない。** UNC の一覧・ファイル操作は `LocalFileSystem` 経由で Win32 API を直接呼び、
-`SmbConnectionManager` を通らない。`ERROR_NETNAME_DELETED (64)` などのネットワーク断は一覧の列挙失敗として
-表示し、表示中の場所は「在るかもしれない」側に倒して外さない（`presence_from_error`）。接続の張り直しは OS
-（SMB リダイレクター）に任せる。手で張り直すには接続管理ダイアログの［再接続］（§2.2）を使う。
+**The app does not re-establish the WNet connection.** The listing and file operations of a UNC call Win32 APIs directly through `LocalFileSystem`, and
+do not go through `SmbConnectionManager`. A network break such as `ERROR_NETNAME_DELETED (64)` is
+shown as a listing enumeration failure, and the displayed location is not dropped, leaning toward "it may exist" (`presence_from_error`). Re-establishing the connection is left to the OS
+(the SMB redirector). To re-establish it by hand, use "Reconnect" in the connection management dialog (§2.2).
 
-- 一過性のネットワークエラーで操作を続けるのは、ネットワーク越しの書庫の読み口と展開先の書き込みだけ
-  （開き直して続きから。[commands.md](../operations/commands.md) の #2074 / #2081）。接続を張り直すわけではない。
-- サーバーが応答しないとき OS のタイムアウトを待たずに失敗するのは、§8.2 の事前チェックを掛けた経路
-  （一覧の列挙・UNC の自動接続・argv）だけ。コピーなどのジョブやプレビューの読み取りには掛からない。また到達可の
-  判定は 30 秒キャッシュするので（§8.1）、切断の直後は一覧でも素通りしうる。
+- Continuing an operation through a transient network error is limited to the reader of an archive over the network and the writing of the extraction destination
+  (reopen and continue from where it left off. #2074 / #2081 in [commands.md](../operations/commands.md)). The connection is not re-established.
+- Failing without waiting for the OS timeout when the server does not respond applies only to the routes that have the pre-check of §8.2
+  (listing enumeration, the automatic connection of a UNC, argv). It does not apply to jobs such as copying or to reading for the preview. Also, because the reachable
+  decision is cached for 30 seconds (§8.1), right after a disconnection even a listing may slip through.
 
-### 2.4 切断・削除
+### 2.4 Disconnecting and removing
 
-`SmbConnectionService::remove()` は切断失敗時もログ警告のみで設定を削除する（切断エラーはユーザーに通知しない）。
+`SmbConnectionService::remove()` deletes the settings with only a log warning even when the disconnection fails (a disconnection error is not notified to the user).
 
-### 2.5 ネットワークドライブ（ドライブ文字の割り当て）との関係（#1378）
+### 2.5 Relation to network drives (drive letter assignment) (#1378)
 
-この文書の接続は**ドライブ文字を持たない**（`lpLocalName` が NULL・`CONNECT_TEMPORARY`）。共有をドライブ文字へ
-割り当てる `map-network-drive` / `disconnect-network-drive` は別機能で、OS 標準の割り当てダイアログ
-（`WNetConnectionDialog1W`）と `WNetCancelConnection2W(CONNECT_UPDATE_PROFILE)` を
-[`src/infrastructure/network_drive.rs`](../../../../src/infrastructure/network_drive.rs) から呼ぶ。
+The connection in this document **has no drive letter** (`lpLocalName` is NULL, `CONNECT_TEMPORARY`). `map-network-drive` / `disconnect-network-drive`, which
+assign a share to a drive letter, are a separate feature that calls the OS's standard assignment dialog
+(`WNetConnectionDialog1W`) and `WNetCancelConnection2W(CONNECT_UPDATE_PROFILE)` from
+[`src/infrastructure/network_drive.rs`](../../../../src/infrastructure/network_drive.rs).
 
-- 資格情報は OS の資格情報マネージャーに入り、`connections\smb.json`・DPAPI ファイルには入らない。
-  接続管理ダイアログ（§2.2）の一覧にも出ない。
-- 逆に、接続管理ダイアログの［削除］はネットワークドライブを切らない（ドライブ文字の無い接続だけを扱う）。
-- 同じサーバーへ両方の接続があるとき、別の資格情報で張ろうとすると OS が 1219 で拒むのは従来どおり（WNet の制約）。
+- The credentials go into the OS's Credential Manager and not into `connections\smb.json` or the DPAPI files.
+  They also do not appear in the list of the connection management dialog (§2.2).
+- Conversely, "Disconnect & Remove" in the connection management dialog does not disconnect network drives (it handles only connections without a drive letter).
+- When both connections exist to the same server, the OS refusing with 1219 when trying to connect with different credentials is the same as before (a WNet constraint).
 
 ---
 
-## 3. 資格情報の構造
+## 3. Credential structure
 
-SMB は資格情報の共通抽象を用いる（詳細は [`docs/dev/specs/auth/credentials.md`](../auth/credentials.md)）。
+SMB uses the common credential abstraction (see [`docs/dev/specs/auth/credentials.md`](../auth/credentials.md) for details).
 
-### 3.1 メモリ上の資格情報（非永続）
+### 3.1 Credentials in memory (not persisted)
 
-SMB では常に `Credential::UsernamePassword`（資格情報なしなら `None`）。
+For SMB it is always `Credential::UsernamePassword` (`None` when there are no credentials).
 
 ```rust
 // src/domain/credential.rs
 pub enum Credential {
     UsernamePassword { username: String, domain: Option<String>, password: String },
-    PrivateKey { .. },   // SFTP 等（SMB では未使用）
-    SshAgent { .. },     // SFTP のエージェント認証（SMB では未使用）
-    AccessKey { .. },    // S3 / S3 互換（#407。SMB では未使用）
-    ApiToken { .. },     // Seafile（#2537。SMB では未使用）
-    Oauth(AuthToken),    // クラウド（SMB では未使用）
+    PrivateKey { .. },   // SFTP etc. (unused by SMB)
+    SshAgent { .. },     // SFTP agent authentication (unused by SMB)
+    AccessKey { .. },    // S3 / S3-compatible (#407. Unused by SMB)
+    ApiToken { .. },     // Seafile (#2537. Unused by SMB)
+    Oauth(AuthToken),    // Cloud (unused by SMB)
 }
 ```
 
-`SmbConnectionManager::connect()` に `None`、または `UsernamePassword` 以外の種別を渡すと、
-`WNetAddConnection2W` へ username / password を NULL のまま渡す。**NULL は匿名ではない**
-（[`WNetAddConnection2W` の契約](https://learn.microsoft.com/en-us/windows/win32/api/winnetwk/nf-winnetwk-wnetaddconnection2w)）:
+If `None`, or a kind other than `UsernamePassword`, is passed to `SmbConnectionManager::connect()`,
+the username / password are passed to `WNetAddConnection2W` as NULL. **NULL is not anonymous**
+([the contract of `WNetAddConnection2W`](https://learn.microsoft.com/en-us/windows/win32/api/winnetwk/nf-winnetwk-wnetaddconnection2w)):
 
-| 引数 | 値 | 意味 |
+| Argument | Value | Meaning |
 |------|----|------|
-| `lpUserName` | NULL | 既定のユーザー名（プロセスのユーザーコンテキスト） |
-| `lpPassword` | NULL | そのユーザーの現在の既定パスワード |
-| `lpPassword` | 空文字列 | パスワードを使わない |
+| `lpUserName` | NULL | The default user name (the process's user context) |
+| `lpPassword` | NULL | That user's current default password |
+| `lpPassword` | Empty string | Do not use a password |
 
-本書の「資格情報なし」は、NextFiler が資格情報を渡さない（NULL）ことを指し、OS 側ではログオンセッションの
-既定の資格情報で接続される。
+"Without credentials" in this document means that NextFiler passes no credentials (NULL), and on the OS side
+the connection is made with the logon session's default credentials.
 
-### 3.2 永続化される接続プロファイル（パスワードなし）
+### 3.2 Persisted connection profile (no password)
 
 ```rust
 // src/domain/connection_profile.rs
 pub struct ConnectionProfile {
-    pub scheme: String,               // SMB では "smb"
-    pub host: String,                 // 例: "fileserver.local"（旧 server）
-    pub port: Option<u16>,            // SMB では None
-    pub path: Option<String>,         // 例: "documents"（旧 share）
+    pub scheme: String,               // "smb" for SMB
+    pub host: String,                 // e.g. "fileserver.local" (formerly server)
+    pub port: Option<u16>,            // None for SMB
+    pub path: Option<String>,         // e.g. "documents" (formerly share)
     pub username: Option<String>,
     pub domain: Option<String>,
-    pub display_name: Option<String>, // UI表示用（現在未使用）
+    pub display_name: Option<String>, // For UI display (currently unused)
     pub credential_kind: Option<CredentialKind>,
 }
 ```
 
 ---
 
-## 4. 永続化スキーマ
+## 4. Persistence schema
 
-### 4.1 接続プロファイルファイル
+### 4.1 Connection profile file
 
-**パス:** `%APPDATA%\nextfiler\connections\smb.json`
+**Path:** `%APPDATA%\nextfiler\connections\smb.json`
 
 ```json
 [
@@ -268,262 +268,262 @@ pub struct ConnectionProfile {
 ]
 ```
 
-- 値が `None` のフィールドは省略される（`skip_serializing_if`）
-- ファイルが存在しない場合は空リストを返す（ログは出さない）。存在するのに読めない場合は警告ログを出して空リストにフォールバックする
-- JSON のデシリアライズに失敗した場合も警告ログを出して空リストにフォールバックする
-- 保存（`save_all`）は書く直前に現ファイルを読み直す（#2875）。解釈できない原本は `smb.json.invalid` へ複製してから書き（中身の違う以前の退避があれば `.invalid.1` 以降へ。消さない）、複製できないとき・読めないとき（I/O エラー）は書かずにエラーを返す。空リストとして読んだ壊れたファイルを 1 件だけで上書きして、他の保存済み接続を消さないため
-- 書き込みは同じフォルダーの一時ファイルへ書き切ってから置き換える（途中で落ちても旧版か新版のどちらかが残る）
+- Fields whose value is `None` are omitted (`skip_serializing_if`)
+- If the file does not exist, an empty list is returned (nothing is logged). If it exists but cannot be read, a warning is logged and it falls back to an empty list
+- If JSON deserialization fails, a warning is also logged and it falls back to an empty list
+- Saving (`save_all`) rereads the current file just before writing (#2875). An original that cannot be interpreted is copied to `smb.json.invalid` before writing (if an earlier set-aside copy with different contents exists, it goes to `.invalid.1` and later; nothing is deleted), and when it cannot be copied or cannot be read (an I/O error), it returns an error without writing. This is so that a corrupt file read as an empty list is not overwritten with a single entry, wiping out the other saved connections
+- A write is written out completely to a temporary file in the same folder and then swapped in (even if it crashes midway, either the old or the new version remains)
 
-**旧形式からの移行:** `connections\smb.json` が未作成で旧 `%APPDATA%\nextfiler\smb_connections.json`
-が存在する場合、初回アクセス時に自動で新形式へ移行する（`{server, share, ...}` → `ConnectionProfile`）。
-旧ファイルは削除しない。
+**Migration from the old format:** When `connections\smb.json` has not been created and the old `%APPDATA%\nextfiler\smb_connections.json`
+exists, it is migrated to the new format automatically on first access (`{server, share, ...}` → `ConnectionProfile`).
+The old file is not deleted.
 
-### 4.2 暗号化資格情報ファイル
+### 4.2 Encrypted credentials file
 
-**パス:** `%APPDATA%\nextfiler\smb_{server}_{share}.dat`（バイナリ）
+**Path:** `%APPDATA%\nextfiler\smb_{server}_{share}.dat` (binary)
 
-ファイル名のキーは `ConnectionProfile::credential_key()` が `scheme` / `host` / `path` を
-以下のルールでサニタイズし、`smb_{host}_{path}` として生成する（旧実装と同一）：
+The file name key is generated by `ConnectionProfile::credential_key()`, which sanitizes `scheme` / `host` / `path` by
+the following rules into `smb_{host}_{path}` (identical to the old implementation):
 
-| 入力文字 | 変換後 |
+| Input character | After conversion |
 |---------|-------|
-| 英数字・ハイフン | そのまま |
-| それ以外（`.` `/` `\` スペース等） | `_` |
+| Alphanumerics, hyphen | As is |
+| Anything else (`.` `/` `\` space, etc.) | `_` |
 
-例:
+Examples:
 - `"fileserver.local"` + `"docs"` → `smb_fileserver_local_docs.dat`
 - `"my-server"` + `"share name"` → `smb_my-server_share_name.dat`
 
-`save_credentials` チェックボックスをオフにした場合（資格情報なしの接続を含む）、資格情報ファイルは作成されず、
-同じ接続先の既存ファイルは**削除される**（`SmbConnectionService::add`。「保存しない」は状態の宣言で、
-古い資格情報を残すと次の［再接続］がそれを優先して再び失敗するため。SFTP / FTP と同じ規約, #2480）。
-キーは接続先だけで決まり username を含まないので、username を変えて入れ直しても同じファイルが消える。
+When the `save_credentials` checkbox is off (including a connection without credentials), the credentials file is not created, and
+the existing file of the same connection target is **deleted** (`SmbConnectionService::add`. "Do not save" is a declaration of state, and
+leaving old credentials would make the next "Reconnect" give them priority and fail again. The same convention as SFTP / FTP, #2480).
+The key is decided by the connection target alone and does not include the username, so re-entering with a different username deletes the same file.
 
-UNC の自動接続（`ensure_smb_connected` → `auto_connect`）が資格情報なしで成功した場合は `add` を通らず
-`SmbConnectionService::remember_auto_connected` で記録する。**同じ接続先のプロファイルが既にあれば何もしない**
-（username も .dat も残す）。「同じ」はサーバー名・共有名を**大小文字を区別せず**比べる（`\\SRV\DOCS` と
-`\\srv\docs` は同じ共有で、.dat も Windows のファイル名比較で同じファイルを指す）。無ければプロファイルを足すだけで、
-資格情報の削除経路（`add`）は通らない。利用者は UNC を開いただけで資格情報について何も宣言しておらず、OS 側に残った接続や
-ログオン資格情報で資格情報なしの connect が通ったときに保存済みのパスワードを消してはならないため（#2480）。
+When the automatic connection of a UNC (`ensure_smb_connected` → `auto_connect`) succeeds without credentials, it does not go through `add` and is recorded with
+`SmbConnectionService::remember_auto_connected`. **If a profile for the same connection target already exists, nothing is done**
+(the username and the .dat are both kept). "Same" compares the server name and share name **ignoring case** (`\\SRV\DOCS` and
+`\\srv\docs` are the same share, and the .dat also points to the same file under Windows file name comparison). If there is none, it only adds the profile, and
+the credential deletion route (`add`) is not taken. The user has declared nothing about credentials just by opening a UNC, and when a connection without credentials succeeds through a connection left on the OS side or
+the logon credentials, saved passwords must not be deleted (#2480).
 
-接続ダイアログを再入力のために開き直すとき、「保存する」の初期チェックは、［再接続］の初回ならその接続先に .dat が
-在るか、2 回目以降なら直前の入力に従う。既定値のまま押しただけで、保存を選んでいた接続が「保存しない」へ変わらない
-ようにするため。
+When the connection dialog is reopened for re-entry, the initial check of "Save credentials" follows whether the .dat exists for that connection target on the first
+"Reconnect", and follows the previous input from the second time on. This is so that merely pressing the default does not change a connection that had chosen to save
+into "do not save".
 
 ---
 
-## 5. DPAPI 暗号化
+## 5. DPAPI encryption
 
-Windows Data Protection API (`CryptProtectData` / `CryptUnprotectData`) を使用する。
-暗号プリミティブは [`src/infrastructure/dpapi_crypto.rs`](../../../../src/infrastructure/dpapi_crypto.rs)
-に集約され、OAuth トークン・BYO シークレット・SMB 資格情報が共有する。
+It uses the Windows Data Protection API (`CryptProtectData` / `CryptUnprotectData`).
+The cryptographic primitives are gathered in [`src/infrastructure/dpapi_crypto.rs`](../../../../src/infrastructure/dpapi_crypto.rs)
+and shared by OAuth tokens, BYO secrets, and SMB credentials.
 
-| 特性 | 内容 |
+| Property | Content |
 |------|------|
-| 暗号化スコープ | 同一ユーザー・同一コンピュータのみ復号可能 |
-| UI | `CRYPTPROTECT_UI_FORBIDDEN` — ダイアログ表示なし |
-| エントロピー | なし（追加エントロピー未使用） |
-| 内部形式 | `Credential::UsernamePassword` を隣接タグ付き JSON 化し DPAPI で暗号化したバイナリ |
-| 復号失敗時 | `AppError` を返す。`load_credential()` はこれを `None` に変換してフォールバック |
+| Encryption scope | Only the same user on the same computer can decrypt |
+| UI | `CRYPTPROTECT_UI_FORBIDDEN` — no dialog is shown |
+| Entropy | None (no additional entropy is used) |
+| Internal format | Binary made by turning `Credential::UsernamePassword` into adjacently tagged JSON and encrypting it with DPAPI |
+| On decryption failure | Returns an `AppError`. `load_credential()` converts this to `None` as a fallback |
 
-**旧パスワード形式からの移行:** 旧実装はパスワードを `AuthToken.access_token` に詰めた JSON で
-保存していた。`load_credential()` は新形式（`Credential`）としてパースできない場合に旧 `AuthToken`
-形式として読み、接続プロファイルの username/domain を組み合わせて `UsernamePassword` を復元し、
-新形式へ書き戻す（ファイル名は不変）。
+**Migration from the old password format:** The old implementation saved the password as JSON with it packed into `AuthToken.access_token`.
+When it cannot be parsed as the new format (`Credential`), `load_credential()` reads it as the old `AuthToken`
+format, combines it with the connection profile's username/domain to restore a `UsernamePassword`, and
+writes it back in the new format (the file name does not change).
 
-マシン移行やユーザープロファイル移行を行った場合、暗号化ファイルは復号不能になる。
-その場合は `.dat` ファイルを削除し、再度接続ダイアログから資格情報を入力する。
+After a machine migration or a user profile migration, the encrypted file becomes undecryptable.
+In that case, delete the `.dat` file and enter the credentials again from the connection dialog.
 
 ---
 
-## 6. エラー処理
+## 6. Error handling
 
-Win32 `WNetAddConnection2W` の戻り値は `map_wnet_error()` で `AppError` に変換される
-([`src/infrastructure/smb_filesystem/connection.rs`](../../../../src/infrastructure/smb_filesystem/connection.rs))。
+The return value of Win32 `WNetAddConnection2W` is converted to an `AppError` by `map_wnet_error()`
+([`src/infrastructure/smb_filesystem/connection.rs`](../../../../src/infrastructure/smb_filesystem/connection.rs)).
 
-| Win32 エラーコード | 定数名 | AppError バリアント |
+| Win32 error code | Constant name | AppError variant |
 |------------------|--------|-------------------|
 | 5 | `ERROR_ACCESS_DENIED` | `SmbConnectionError` |
-| 31 | `ERROR_GEN_FAILURE` | `SmbConnectionError`（直前の失敗の残り。専用の詳細文を付ける。下の注を参照） |
-| 53 | `ERROR_BAD_NETPATH` | `SmbConnectionError` (サーバー到達不能) |
-| 64 | `ERROR_NETNAME_DELETED` | `SmbConnectionError` (セッション切断) |
-| 67 | `ERROR_BAD_NET_NAME` | `SmbConnectionError` (共有名不明) |
+| 31 | `ERROR_GEN_FAILURE` | `SmbConnectionError` (the remnant of the previous failure. A dedicated detail text is attached. See the note below) |
+| 53 | `ERROR_BAD_NETPATH` | `SmbConnectionError` (server unreachable) |
+| 64 | `ERROR_NETNAME_DELETED` | `SmbConnectionError` (session disconnected) |
+| 67 | `ERROR_BAD_NET_NAME` | `SmbConnectionError` (unknown share name) |
 | 121 | `ERROR_SEM_TIMEOUT` | `SmbTimeout` |
-| 1231 | `ERROR_NETWORK_UNREACHABLE` | `SmbConnectionError` (ネットワーク未到達) |
-| 1244 | `ERROR_NOT_AUTHENTICATED` | `SmbConnectionError`（共有名不明または未認証。67 と同じく `SmbAuthError` へ写さない。下の注を参照） |
-| 86 | `ERROR_INVALID_PASSWORD` | `SmbAuthError`（誤ったパスワード。`\\localhost\C$` で実測, #2480） |
+| 1231 | `ERROR_NETWORK_UNREACHABLE` | `SmbConnectionError` (network unreachable) |
+| 1244 | `ERROR_NOT_AUTHENTICATED` | `SmbConnectionError` (unknown share name or not authenticated. As with 67, it is not mapped to `SmbAuthError`. See the note below) |
+| 86 | `ERROR_INVALID_PASSWORD` | `SmbAuthError` (wrong password. Measured with `\\localhost\C$`, #2480) |
 | 1326 | `ERROR_LOGON_FAILURE` | `SmbAuthError` |
-| その他 | — | `SmbConnectionError { win32_code: Some(n) }` |
+| Other | — | `SmbConnectionError { win32_code: Some(n) }` |
 
-1244 の注（#2491）: 開発機の NAS は、存在しない共有へ資格情報なしで接続すると 67 でなく 1244 を返した（Windows の
-`\\localhost` は 67）。同じ NAS で、実在する共有は資格情報なしで通り、架空ユーザーでは共有の有無によらず 86 が先に返った。
-資格情報ありで存在しない共有へ繋いだときの値と、ゲスト接続を許さない構成で実在する共有へ資格情報なしで繋いだときの値は
-未実測。
+Note on 1244 (#2491): the NAS on the development machine, when connected without credentials to a share that does not exist, returned 1244 rather than 67 (Windows
+`\\localhost` gives 67). On the same NAS, a share that exists went through without credentials, and with a fictitious user 86 came back first regardless of whether the share existed.
+The value when connecting with credentials to a share that does not exist, and the value when connecting without credentials to a share that exists in a configuration that does not allow guest connections, are
+unmeasured.
 
-31 の注（#2497）: 開発機の NAS へ資格情報なしで失敗（1244）したあと、1 分足らずのあいだ、同じサーバー名への資格情報なしの
-試行はサーバーへ行かずに 31（`ERROR_GEN_FAILURE`）が即答された（30 秒おきの試行では 1244 と 31 が交互に返り、31 の試行はこの
-期間を延ばさない）。共有名が違っても 31 で、ホスト名と IP は別に数えられる。既存の `net use` 接続の有無とは関係しない。
-31 の期間中でも資格情報付きの試行はサーバーまで届いた（架空ユーザーで 86）。31 は汎用の失敗で他の原因でも返るため、
-詳細文は観測した原因と対処（資格情報を指定するか、1 分ほど待つ）を伝える文にしている。この期間中、自動接続から開いた
-接続ダイアログで資格情報なしのまま［接続］しても再び 31 になる（直るのは資格情報を入れたときか、期間が過ぎたとき）。
+Note on 31 (#2497): after a failure without credentials to the NAS on the development machine (1244), for a little under a minute, an attempt without credentials to the same server name
+was answered immediately with 31 (`ERROR_GEN_FAILURE`) without going to the server (with an attempt every 30 seconds, 1244 and 31 came back alternately, and an attempt answered with 31 does not extend this
+period). It is 31 even if the share name differs, and a host name and an IP are counted separately. It is unrelated to whether an existing `net use` connection exists.
+Even during the period of 31, an attempt with credentials reached the server (86 with a fictitious user). 31 is a generic failure that is also returned for other causes, so
+the detail text conveys the observed cause and the remedy (specify credentials, or wait about a minute). During this period, even pressing "Connect" in the connection dialog opened from an automatic connection
+without credentials still gives 31 again (it is fixed when credentials are entered or when the period passes).
 
-### UIでのエラー表示
+### Error display in the UI
 
-- 接続ダイアログから送った接続（メニュー / アドレスバー / 移動先ダイアログ / 接続一覧の［新規］と再入力）の失敗 →
-  `needs_connect_dialog`（認証系に加え 67（共有名不明）・1244・31）ならエラーダイアログを表示してから接続ダイアログを
-  再表示（`SmbConnectInitial::retry_after`, #2503）。初期値は直前の入力の server / share / username / domain・「保存する」
-- UNC の自動接続（`ensure_smb_connected`）も同じ `needs_connect_dialog` で接続ダイアログへ回す（§2.2）。新規の接続先なので
-  共有名を直せ、31 の期間中でも資格情報付きの試行は届く
-- 接続一覧の［再接続］ボタンそのものの失敗は認証系（`is_smb_auth_failure`: `SmbAuthError` とアクセス拒否 5）だけで
-  再入力ダイアログを開く。67 / 1244 / 31 は足さない（保存済みの接続先にとっては共有の消失・直前の失敗の残りで、
-  資格情報の再入力では直らない）
-- その他エラー → エラーダイアログを表示して終了
+- A failure of a connection sent from the connection dialog (the menu / address bar / Go to Location dialog / "New Connection..." and re-entry of the connection list) →
+  for `needs_connect_dialog` (authentication-type plus 67 (unknown share name), 1244, 31), the error dialog is shown and then the connection dialog is
+  shown again (`SmbConnectInitial::retry_after`, #2503). The initial values are the previous input's server / share / username / domain and "Save credentials"
+- The automatic connection of a UNC (`ensure_smb_connected`) is also routed to the connection dialog by the same `needs_connect_dialog` (§2.2). It is a new connection target, so
+  the share name can be fixed, and an attempt with credentials gets through even during the period of 31
+- A failure of the "Reconnect" button of the connection list itself opens the re-entry dialog only for authentication-type failures (`is_smb_auth_failure`: `SmbAuthError` and access denied 5).
+  67 / 1244 / 31 are not added (for a saved connection target they mean the share disappeared or the remnant of the previous failure, and
+  re-entering credentials does not fix them)
+- Other errors → show the error dialog and end
 
 ---
 
-## 7. 既知の制約
+## 7. Known constraints
 
-| 制約 | 詳細 |
+| Constraint | Detail |
 |------|------|
-| Windows 専用 | `WNetAddConnection2W` は Win32 API。Linux・macOS では動作しない |
-| アプリ側の自動再接続なし | 起動時にも、セッション切断（`ERROR_NETNAME_DELETED`）時にもアプリは WNet の接続を張り直さない。張り直しは OS（SMB リダイレクター）に任せ、アプリから張り直す手段は接続管理ダイアログの［再接続］だけ（§2.2 / §2.3） |
-| 同一マシン限定のパスワード復号 | DPAPI の制約。マシン移行時は再入力が必要 |
-| 到達性は TCP 445 だけで見る | 445 を通さない経路で開ける共有——139（NetBIOS）だけの SMB、SMB over QUIC（UDP 443）、`@` も `DavWWWRoot` も付かない綴りで WebClient が拾う WebDAV——は、445 が予算内に応答しないと到達不能と判定して開けない。`[network] reachability_timeout_ms = 0` で事前チェックを切る（§8） |
-| `display_name` 未使用 | `ConnectionProfile.display_name` は将来の UI 拡張用。現在は常に未設定 |
-| 永続化失敗は静音 | `SmbConnectionService::add()` で JSON 保存が失敗してもエラーを表示せず、接続は維持する |
-| 破損 JSON は空リスト扱い | `connections\smb.json` が壊れた場合、全接続設定が失われたように見える（自動修復なし） |
+| Windows only | `WNetAddConnection2W` is a Win32 API. It does not work on Linux or macOS |
+| No automatic reconnection by the app | The app does not re-establish the WNet connection, either at startup or when the session is disconnected (`ERROR_NETNAME_DELETED`). Re-establishing is left to the OS (the SMB redirector), and the only way to re-establish from the app is "Reconnect" in the connection management dialog (§2.2 / §2.3) |
+| Password decryption on the same machine only | A DPAPI constraint. Re-entry is needed after a machine migration |
+| Reachability is checked on TCP 445 only | Shares that open through a route that does not pass 445 — SMB on 139 (NetBIOS) only, SMB over QUIC (UDP 443), WebDAV picked up by WebClient with a spelling that has neither `@` nor `DavWWWRoot` — are judged unreachable and cannot be opened if 445 does not respond within the budget. The pre-check is turned off with `[network] reachability_timeout_ms = 0` (§8) |
+| `display_name` unused | `ConnectionProfile.display_name` is for a future UI extension. It is currently always unset |
+| Persistence failure is silent | If saving the JSON fails in `SmbConnectionService::add()`, no error is shown and the connection is kept |
+| Corrupt JSON is treated as an empty list | If `connections\smb.json` is corrupted, it looks as if all the connection settings were lost (no automatic repair) |
 
 ---
 
-## 8. 到達性の事前チェック（#1376）
+## 8. Reachability pre-check (#1376)
 
-到達不能な IP の UNC へ `GetFileAttributesW` / `FindFirstFileW` / `WNetAddConnection2W` を掛けると、
-初回は約 21 秒ブロックする（直後の再問い合わせは SMB リダイレクターの否定キャッシュで即座に返る）。
-名前解決できないホストは約 1.3 秒で失敗するので対象ではない。そこで共有へ触る前に、サーバーの
-TCP 445 へ予算内（既定 2500ms、[設定](../operations/configuration.md) の `[network]`）で接続を試みる。
+Applying `GetFileAttributesW` / `FindFirstFileW` / `WNetAddConnection2W` to the UNC of an unreachable IP
+blocks for about 21 seconds the first time (a re-query right after returns immediately from the SMB redirector's negative cache).
+A host whose name cannot be resolved fails in about 1.3 seconds, so it is not a target. So before touching the share, a connection to the server's
+TCP 445 is attempted within a budget (default 2500ms, `[network]` in [Settings](../operations/configuration.md)).
 
-実装: [`src/infrastructure/network_reachability.rs`](../../../../src/infrastructure/network_reachability.rs)
+Implementation: [`src/infrastructure/network_reachability.rs`](../../../../src/infrastructure/network_reachability.rs)
 
-### 8.1 判定
+### 8.1 Decision
 
-| 結果 | 条件 | 扱い |
+| Result | Condition | Handling |
 | --- | --- | --- |
-| `Reachable` | いずれかのアドレスへ接続成功、または拒否（`ConnectionRefused`） | 従来どおり進む（SMB の可否は OS が決める） |
-| `Unreachable` | 解決した**全**アドレスへの接続が予算いっぱい応答しない（タイムアウト）・ホスト/ネットワーク未到達 | `AppError::NetworkUnreachable`（Recoverable＝トースト）で即失敗 |
-| `Unknown` | 対象外・名前解決の失敗・名前解決だけで予算を使い切った・その他のエラー・無効（予算 0） | 従来どおり進む |
+| `Reachable` | A connection to any address succeeded, or was refused (`ConnectionRefused`) | Proceeds as before (whether SMB is possible is up to the OS) |
+| `Unreachable` | The connection to **all** the resolved addresses got no response for the whole budget (timeout), or the host/network is unreachable | Fails immediately with `AppError::NetworkUnreachable` (Recoverable = toast) |
+| `Unknown` | Not a target, name resolution failed, the budget was used up by name resolution alone, any other error, or disabled (budget 0) | Proceeds as before |
 
-- **「分からない」を「到達不能」に潰さない**（`PathPresence` の 3 値と同じ方針）。止めるのは応答が無いと
-  確かめられたときだけ。
-- **予算切れの意味は段で違う。** 名前解決の予算切れは `Unknown`（接続を 1 本も試していない）、接続の
-  予算切れは `Unreachable`（応答が無かった）。
-- **アドレスは並列に試す。** 名前が IPv6 と IPv4 の両方へ解決され IPv6 の 445 だけが捨てられる環境でも、
-  IPv4 で通れば到達可になる（1 本ずつ順に試すと、先頭で予算を使い切って残りを試さないまま到達不能と言う）。
-  並列に試すのは先頭 8 件までで、それを超えて**試していないアドレスが残ったときは、試した分が全部無応答でも
-  `Unknown`**（残りで通るかもしれないので到達不能と言い切らない）。
-- 対象ホストは UNC（`\\server\…` / `\\?\UNC\server\…`）と、マップドライブ（`GetDriveTypeW` が
-  `DRIVE_REMOTE` のときだけ `WNetGetUniversalNameW`、駄目なら `WNetGetConnectionW` で UNC へ解く）。
-  `tsclient`（RDP のドライブ転送）・`wsl$` / `wsl.localhost`（9P）・`@` を含むホスト（WebDAV
-  リダイレクター）・共有名が `DavWWWRoot` のもの（WebClient が 80 番で拾う WebDAV）は SMB ではないので対象外。
-- 結果はホスト単位でプロセス全域にキャッシュする（到達可 30 秒・不能 10 秒・不明 10 秒）。
-- Windows は拒否を受けても SYN を再送し、拒否が返るまで約 2.05 秒かかる。既定の予算はこれを上回るよう
-  2500ms にしてある。
+- **Do not collapse "unknown" into "unreachable"** (the same policy as the three values of `PathPresence`). It stops only when it has been
+  confirmed that there is no response.
+- **The meaning of running out of budget differs by stage.** Running out of budget in name resolution is `Unknown` (not a single connection was tried), and running out of the connection
+  budget is `Unreachable` (there was no response).
+- **Addresses are tried in parallel.** Even in an environment where the name resolves to both IPv6 and IPv4 and only 445 on IPv6 is dropped,
+  it is reachable if IPv4 gets through (trying one at a time in order would use up the budget on the first and call it unreachable without trying the rest).
+  At most the first 8 are tried in parallel, and when **untried addresses remain beyond that, it is
+  `Unknown` even if every one tried got no response** (the rest might get through, so it does not assert unreachable).
+- The target hosts are a UNC (`\\server\…` / `\\?\UNC\server\…`) and a network drive (only when `GetDriveTypeW` gives
+  `DRIVE_REMOTE`, resolved to a UNC with `WNetGetUniversalNameW`, or with `WNetGetConnectionW` if that fails).
+  `tsclient` (RDP drive redirection), `wsl$` / `wsl.localhost` (9P), a host containing `@` (the WebDAV
+  redirector), and a share name of `DavWWWRoot` (WebDAV picked up by WebClient on port 80) are not SMB and so are not targets.
+- The result is cached process-wide per host (reachable 30 seconds, unreachable 10 seconds, unknown 10 seconds).
+- Windows resends the SYN even when refused, and it takes about 2.05 seconds until the refusal comes back. The default budget is set to
+  2500ms to exceed this.
 
-### 8.2 掛ける場所
+### 8.2 Where it is applied
 
-| 経路 | スレッド | 扱い |
+| Route | Thread | Handling |
 | --- | --- | --- |
-| 一覧の列挙（`Navigator::list_for_request`。移動・戻る/進む・更新・新規タブ・背景タブの活性化などすべて） | ワーカー | 正規化（`canonical_physical`）の前に判定し、到達不能なら列挙へ進まない |
-| 列挙失敗の後処理（`report_listing_failure_with`） | UI | `NetworkUnreachable` で表示中パスがネットワーク越しなら、表示中パスの自己消失判定（`GetFileAttributesW`）を呼ばない。速く失敗させた結果、否定キャッシュが冷えたままここへ来ると UI が約 21 秒止まるため。表示中がローカルなら判定は速いので従来どおり呼ぶ |
-| 起動時の初回列挙（`apply_initial_listing`） | UI（WM_CREATE） | ネットワークパスは同期列挙を見送り「読み込み中」にして、HWND 確定後の開き直し（非同期・上の判定つき）に任せる |
-| 起動時の存在確認（`startup_tabs` のプローブ） | メイン | ネットワークパスは確かめず「在る」とする。欠落は非同期列挙の失敗処理に任せる |
-| argv の分類（`command_from_args`） | メイン（窓の前） | 到達不能なら `is_dir()` を呼ばずフォルダー扱い |
-| タブのアイコン（`icon_helper::get_tab_icon`。タブを足すたび） | UI | ネットワーク越しのパスは実体へ `SHGetFileInfoW` を掛けず、ドライブルートは標準のネットワークドライブアイコン、それ以外は属性だけの汎用フォルダーアイコンにする。実パスの問い合わせはシェルが `WNetGetResourceInformationW` 経由で各ネットワークプロバイダー（WebDAV の WinHTTP を含む）へ回し、到達不能なら約 21 秒返らない（復元タブ・argv のタブで窓ごと止まっていたのはここ。停止中のスタックで実測）。到達性の判定は掛けない（判定の予算ぶんでもタブ 1 枚ごとに UI が待つため） |
-| UNC を開く入口の自動接続（`preflight_unc` → `ensure_smb_connected`。アドレスバー・移動先ダイアログ・一覧の共有行、§9.3） | UI | 未接続なら `WNetAddConnection2W` の前に判定し、到達不能なら通知して終える（UI は最大で予算ぶん待つ）。**判定できない（名前解決が遅い）ホストと 445 を拒否するホスト（拒否が返るまで約 2 秒）では、その待ちが接続の前に上乗せされる**——判定のキャッシュで入り直すたびには繰り返さない |
+| Listing enumeration (`Navigator::list_for_request`. All of navigation, back / forward, refresh, a new tab, activation of a background tab, etc.) | Worker | Decided before normalization (`canonical_physical`); if unreachable, it does not proceed to the enumeration |
+| Post-processing of an enumeration failure (`report_listing_failure_with`) | UI | When it is `NetworkUnreachable` and the displayed path is over the network, the self-disappearance check of the displayed path (`GetFileAttributesW`) is not called. Because as a result of failing fast, if the negative cache is still cold when it gets here, the UI would stop for about 21 seconds. If the displayed one is local the check is fast, so it is called as before |
+| Initial enumeration at startup (`apply_initial_listing`) | UI (WM_CREATE) | A network path skips the synchronous enumeration and shows "Loading", leaving it to the reopen after the HWND is fixed (asynchronous, with the decision above) |
+| Existence check at startup (the `startup_tabs` probe) | Main | A network path is not checked and is taken as "exists". A missing one is left to the failure handling of the asynchronous enumeration |
+| Classification of argv (`command_from_args`) | Main (before the window) | If unreachable, it does not call `is_dir()` and treats it as a folder |
+| Tab icon (`icon_helper::get_tab_icon`. Every time a tab is added) | UI | A path over the network does not apply `SHGetFileInfoW` to the real object; a drive root gets the standard network drive icon, and anything else a generic folder icon from attributes only. A query of the real path is routed by the shell through `WNetGetResourceInformationW` to each network provider (including WebDAV's WinHTTP), and when unreachable it does not return for about 21 seconds (this is where the whole window stopped for restored tabs and argv tabs; measured with a stopped stack). The reachability decision is not applied (because the UI would wait per tab even for the decision's budget) |
+| Automatic connection at the entry points that open a UNC (`preflight_unc` → `ensure_smb_connected`. Address bar, Go to Location dialog, a share row of the listing, §9.3) | UI | If not connected, the decision is made before `WNetAddConnection2W`, and if unreachable it notifies and ends (the UI waits at most for the budget). **For a host that cannot be decided (name resolution is slow) and a host that refuses 445 (about 2 seconds until the refusal comes back), that wait is added before the connection** — it is not repeated every time by re-entering, thanks to the decision cache |
 
-ツリーの展開（`TreeExpansionJob`）は対象外（ワーカーで動き UI を止めない）。
+Tree expansion (`TreeExpansionJob`) is not a target (it runs on a worker and does not stop the UI).
 
-列挙の失敗の見せ方は従来どおり: 表示中の場所（新規タブ・更新）ならエラーのプレースホルダー、
-別の場所への移動なら元の一覧を残して通知だけ出す（#897）。
+How an enumeration failure is shown is as before: for the displayed location (a new tab, refresh), an error placeholder;
+for navigation to another location, the original listing is kept and only a notification is shown (#897).
 
 ---
 
-## 9. ネットワークのブラウズ（#1489）
+## 9. Network browsing (#1489)
 
-ツリー末尾のシェルの「ネットワーク」ノード → サーバー（`\\HOST`）→ 共有（`\\HOST\share`）と辿れる。
+You can follow the shell's "Network" node at the end of the tree → server (`\\HOST`) → share (`\\HOST\share`).
 
-### 9.1 ホストの発見はシェルに任せる
+### 9.1 Host discovery is left to the shell
 
-ホストの一覧はシェルの「ネットワーク」フォルダー（`::{F02C1A0D-…}`、`NETWORK_SHELL_PARSING_NAME`）を
-`ShellFileSystem` で列挙したもの（Explorer の「ネットワーク」と同じ。発見は OS の Function Discovery
-＝WSD / NetBIOS などが担う）。`NetServerEnum` や `WNetOpenEnum` でワークグループを辿る方式は、SMB1 の
-コンピューターブラウザーに依存し、Windows 11 では `net view` が 9.9 秒待って 6118
-（`ERROR_NO_BROWSER_SERVERS_FOUND`）になる（実測）ので使わない。
+The list of hosts is the shell's "Network" folder (`::{F02C1A0D-…}`, `NETWORK_SHELL_PARSING_NAME`)
+enumerated with `ShellFileSystem` (the same as Explorer's "Network". Discovery is handled by the OS's Function Discovery
+= WSD / NetBIOS and so on). The approach of walking the workgroup with `NetServerEnum` or `WNetOpenEnum` depends on SMB1's
+Computer Browser, and on Windows 11 `net view` waits 9.9 seconds and gets 6118
+(`ERROR_NO_BROWSER_SERVERS_FOUND`) (measured), so it is not used.
 
-ネットワーク探索が無効（Public プロファイル等）だと、シェルの列挙は 0 件になる。
+When network discovery is disabled (Public profile, etc.), the shell's enumeration is 0 entries.
 
-#### 既知のサーバーを補う（#2561）
+#### Supplementing known servers (#2561)
 
-シェルの列挙結果の末尾へ、利用者が既に使っているサーバーを `\\HOST` の行として補う
-（`known_network_hosts.rs`。`ShellFileSystem::with_network_hosts` で起動時に注入し、ネットワーク
-フォルダーちょうどの列挙でだけ呼ぶ）。本番の `ShellFileSystem` は 1 インスタンスで、一覧・ツリー展開・
-ツリーの同期取り直し・パンくずのフライアウトが同じ列挙を通るので、補完はどの経路にも同じに出る。
+At the end of the shell's enumeration result, servers the user already uses are supplemented as `\\HOST` rows
+(`known_network_hosts.rs`. Injected at startup with `ShellFileSystem::with_network_hosts` and called only for the enumeration of exactly the Network
+folder). The production `ShellFileSystem` is a single instance, and the listing, tree expansion,
+the tree's synchronous refetch, and the breadcrumb flyout all go through the same enumeration, so the supplement appears the same on every route.
 
-- 出所: 保存済み SMB 接続（`connections\smb.json` の `host`）と、WNet の接続中
-  （`WNetOpenEnumW(RESOURCE_CONNECTED)`＝割り当て済みドライブ・ドライブ文字なしの `net use`）・
-  記憶済み（`RESOURCE_REMEMBERED`＝再接続待ちの永続割り当て）の資源の `lpRemoteName` のサーバー部。
-  後者 2 つはローカルの接続表を読むだけでネットワークへ出ない（9.1 で避けた `RESOURCE_GLOBALNET` の
-  ワークグループ巡回とは別物）。所要は初回 11ms・以後 1ms 程度（実測、保存 4 件・接続 3 件）。
-- WNet の資源は SMB（LanMan）プロバイダーのもの（`lpProvider` が `WNetGetProviderNameW(WNNC_NET_LANMAN)`
-  と一致）だけを採る。WebDAV（`\\host@SSL\…`）やリモートデスクトップ（`\\tsclient\…`）の資源も
-  サーバー名の形をしているが、`\\HOST` を開く `ServerShareFileSystem` は SMB の共有を列挙するので並べない。
-  プロバイダー名は表示名なので定数で持たず実行時に引き、引けなければ WNet 由来は採らない。
-- 補った行は並べるだけで触らない（到達不能なサーバーでも列挙は止まらない）。アイコンは `\\HOST` が
-  相対パス扱いのため仮想扱い（`resolves_as_virtual`）で、シェル API へ渡らない。
-- 重複はホスト名の大小無視で除き、**シェルが返した綴りを優先**する（シェルは大文字の NetBIOS 名で
-  返すことが多い）。IP / FQDN と NetBIOS 名は同一か判定できないので別の行になる。
-- シェルの列挙そのものが失敗したときは補わず、従来どおりエラーにする。
+- Sources: the saved SMB connections (`host` in `connections\smb.json`), and the server part of `lpRemoteName` of WNet's connected
+  (`WNetOpenEnumW(RESOURCE_CONNECTED)` = assigned drives and drive-letterless `net use`) and
+  remembered (`RESOURCE_REMEMBERED` = persistent assignments waiting to reconnect) resources.
+  The latter two only read the local connection table and do not go out to the network (different from the workgroup walk of
+  `RESOURCE_GLOBALNET` avoided in 9.1). The time taken is about 11ms the first time and about 1ms afterwards (measured, 4 saved and 3 connected).
+- Only WNet resources of the SMB (LanMan) provider (`lpProvider` matches `WNetGetProviderNameW(WNNC_NET_LANMAN)`)
+  are taken. Resources of WebDAV (`\\host@SSL\…`) and Remote Desktop (`\\tsclient\…`) also have the form of
+  a server name, but `ServerShareFileSystem`, which opens `\\HOST`, enumerates SMB shares, so they are not listed.
+  The provider name is a display name, so it is not held as a constant but looked up at run time, and if it cannot be looked up, the ones from WNet are not taken.
+- The supplemented rows are only listed and not touched (the enumeration does not stop even for an unreachable server). Their icons are treated as virtual
+  (`resolves_as_virtual`) because `\\HOST` is handled as a relative path, and are not passed to the shell API.
+- Duplicates are removed ignoring case of the host name, and **the spelling the shell returned is preferred** (the shell often
+  returns uppercase NetBIOS names). An IP / FQDN and a NetBIOS name cannot be judged to be the same, so they become separate rows.
+- When the shell's enumeration itself fails, nothing is supplemented and it is an error as before.
 
-シェルも既知のサーバーも 0 件のときは、プレースホルダー `NoNetworkHosts`
-（`placeholder-no-network-hosts`）で、探索が無効の可能性とアドレスバーへ `\\サーバー名` を入れて直接開く
-道を示す（空フォルダーと区別するため）。
+When both the shell and the known servers are 0 entries, the placeholder `NoNetworkHosts`
+(`placeholder-no-network-hosts`) shows that discovery may be disabled and the way to open directly by entering `\\servername` in the address bar
+(to distinguish it from an empty folder).
 
-### 9.2 サーバーの共有一覧（`ServerShareFileSystem`）
+### 9.2 A server's share list (`ServerShareFileSystem`)
 
-`\\HOST`（共有名なし）だけを扱う読み取り専用 FS
-（[`src/infrastructure/server_share_filesystem.rs`](../../../../src/infrastructure/server_share_filesystem.rs)）。
-`WNetOpenEnumW(RESOURCE_GLOBALNET, RESOURCETYPE_DISK)` でディスク共有を列挙し、行は `\\HOST\share` の
-フォルダー。IPC$ と隠し共有（`$` 終わり）は WNet が返さない。実測: 既知の NAS で 8ms、存在しないホストは
-約 2.7 秒後に 1707。一覧はジョブ（ワーカー）で取り、UI スレッドでは呼ばない（ツリーの隠しファイル再取得
-`refresh_tree_path` も `\\HOST` は飛ばす）。
+A read-only FS that handles only `\\HOST` (no share name)
+([`src/infrastructure/server_share_filesystem.rs`](../../../../src/infrastructure/server_share_filesystem.rs)).
+It enumerates disk shares with `WNetOpenEnumW(RESOURCE_GLOBALNET, RESOURCETYPE_DISK)`, and the rows are `\\HOST\share`
+folders. IPC$ and hidden shares (ending in `$`) are not returned by WNet. Measured: 8ms for a known NAS, and for a nonexistent host
+1707 after about 2.7 seconds. The listing is fetched by a job (worker) and not called on the UI thread (`refresh_tree_path`, the refetch of hidden files in the tree,
+also skips `\\HOST`).
 
-- Rust の `std::path` は `\\HOST` を `Prefix::UNC` にしない（`is_smb()` 偽・相対扱い）。形の判定は
-  `virtual_path::unc_server_root` を単一ソースにし、ルーター（`ServerSharesSchemeProvider`、Local より前）・
-  ツリー展開のフォールバック・正規化（`normalize_path_buf` が `\server` に畳まない）・ルート相対連結
-  （`PathResolver::normalize`）がこれを見る。
-- 親子: `\\HOST\share` の親は `\\HOST`、`\\HOST` の親はネットワークノード（#2107 の「共有ルートに親なし」を
-  改めた）。WSL の共有ルートの親は従来どおり `wsl://`。
+- Rust's `std::path` does not make `\\HOST` a `Prefix::UNC` (`is_smb()` is false; treated as relative). The shape decision uses
+  `virtual_path::unc_server_root` as the single source, and the router (`ServerSharesSchemeProvider`, before Local),
+  the tree-expansion fallback, normalization (`normalize_path_buf` does not fold it into `\server`), and root-relative joining
+  (`PathResolver::normalize`) all look at it.
+- Parent / child: the parent of `\\HOST\share` is `\\HOST`, and the parent of `\\HOST` is the Network node (this revises the "a share root has no parent" of #2107).
+  The parent of a WSL share root is `wsl://` as before.
 
-### 9.3 共有を開く前の接続（`preflight_unc`）
+### 9.3 Connecting before opening a share (`preflight_unc`)
 
-利用者が明示的に UNC を開く入口——アドレスバー・移動先ダイアログ・一覧の行（`open_directory_listing_item`）——は
-すべて `KeyboardHandler::preflight_unc` を通る。共有の分解は一覧の判定と同じ `unc_share_parts`
-（`\\?\UNC\…` も受ける）。
+The entry points where the user explicitly opens a UNC — the address bar, the Go to Location dialog, and a row of the listing (`open_directory_listing_item`) —
+all go through `KeyboardHandler::preflight_unc`. The decomposition of a share is `unc_share_parts`, the same as the listing's decision
+(it also accepts `\\?\UNC\…`).
 
-| 入力 | 扱い |
+| Input | Handling |
 | --- | --- |
-| `\\HOST` | そのまま移動（接続は要らない。列挙は背景） |
-| 共有ルート / 共有以下 | `ensure_smb_connected`（§8 の判定 → 自動接続）。資格情報が要れば `SmbConnect` を投函し、接続後に入力の深さへ移動 |
-| それ以外（`\\` だけ等） | `unc-path-missing-share` を通知 |
+| `\\HOST` | Navigate as is (no connection is needed. The enumeration is in the background) |
+| A share root / below a share | `ensure_smb_connected` (the decision of §8 → automatic connection). If credentials are needed, post `SmbConnect` and navigate to the depth of the input after connecting |
+| Anything else (`\\` alone, etc.) | Notify `unc-path-missing-share` |
 
-一覧は**共有ルートちょうど**（`unc_share_root`。WSL は除く）の行だけを通す。配下のフォルダーは
-共有が既に開けている前提で素通しする。
+The listing lets through only rows of **exactly the share root** (`unc_share_root`. WSL excluded). Folders under it
+pass through on the premise that the share can already be opened.
 
-**ツリーの選択は通さない。** 選択の変化は矢印キーで通過するだけでも起き、未接続の共有ごとに到達性の判定と
-接続が UI スレッドで走り、資格情報の要る共有では通過のたびに接続ダイアログが出るため。ツリーから開いた
-共有が繋がらなければ一覧のエラー表示になる（列挙は背景ジョブ）。
+**A tree selection does not go through it.** A change of selection happens even just by passing through with the arrow keys, so for every unconnected share the reachability decision and
+the connection would run on the UI thread, and for a share that needs credentials the connection dialog would appear on every pass. If a
+share opened from the tree cannot connect, it becomes the listing's error display (the enumeration is a background job).
 
-ツリーの追随（`sync_tree_to_current`）は、ネットワークノードをセクション見出しと同じく展開しない。
-`\\HOST` がネットワークの子に居ない（IP・FQDN での入力、探索が無効、シェルが別の綴りで返す）ときは
-ネットワークを取り直さず、ハイライトが付かないだけにする。
+The tree's follow (`sync_tree_to_current`) does not expand the Network node, the same as a section heading.
+When `\\HOST` is not among the children of Network (entered as an IP or FQDN, discovery disabled, the shell returns a different spelling), the
+Network is not refetched and the highlight is simply not applied.
 
-`\\HOST` は共有ルートと同じく「ルートの場所」（`is_root_location`）で、削除・改名・転送の対象にならない。
+`\\HOST` is, like a share root, a "root location" (`is_root_location`) and is not a target of delete, rename, or transfer.

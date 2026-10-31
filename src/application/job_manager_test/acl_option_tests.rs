@@ -1,11 +1,13 @@
-//! 転送後のアクセス権の調整が、ジョブから FS まで届くかの配線テスト（#1583）。
+//! Wiring test: does the post-transfer access-rights adjustment reach the FS from the job (#1583)?
 //!
-//! **何を DACL に書くか**は `local_filesystem/acl_tests.rs` が実 ACE で測っている。ここで見るのは
-//! その手前——ジョブが (1) 設定から解いた指示をそのまま宛先 FS へ渡し、(2) 転送した実績
-//! （[`TransferDest`]）を渡し、(3) 返ってきた調整前のアクセス権を Undo 基盤へ運ぶか。
+//! **What gets written to the DACL** is measured with real ACEs by `local_filesystem/acl_tests.rs`.
+//! What is checked here is the step before that: does the job (1) pass the instruction resolved
+//! from the settings to the destination FS as is, (2) pass the transfer results
+//! ([`TransferDest`]), and (3) carry the returned pre-adjustment access rights to the Undo
+//! infrastructure?
 //!
-//! この 3 つはどれも DACL を見ても分からない。実 ACE のテストは調整関数を直に呼ぶので、
-//! **ジョブが調整を 1 度も呼ばなくても緑のまま**通る。
+//! None of these three can be seen by looking at the DACL. The real-ACE tests call the adjustment
+//! function directly, so they **stay green even if the job never calls the adjustment once**.
 
 use super::super::{CopyJob, DuplicateJob, FileJob, JobContext, MoveJob};
 use crate::domain::acl::{AclAction, AclSnapshot};
@@ -20,26 +22,30 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
-/// 調整 1 回ぶんの記録＝`(渡された実績, 渡された指示)`。
+/// Record of one adjustment = `(results passed, instruction passed)`.
 type AdjustCall = (Vec<TransferDest>, AclAction);
 
-/// 転送は `MockFileSystem` に任せ、**アクセス権の調整だけ**を記録して答える FS。
+/// An FS that leaves transfers to `MockFileSystem` and records and answers **only the access-rights
+/// adjustment**.
 ///
-/// 調整の中身は持たない（DACL を書く真似もしない）——ここで測りたいのは配線だけで、モックに
-/// 判断させると被テスト側の呼び出しを外してもモックが肩代わりして緑になる。
+/// It holds no adjustment logic (it does not pretend to write a DACL) — only the wiring is being
+/// measured here, and if the mock made decisions, it would cover for a removed call on the side
+/// under test and the test would stay green.
 struct RecordingAclFs {
     base: MockFileSystem,
-    /// 渡された `(実績, 指示)` の記録。**呼ばれなかったこと**も測れるよう、件数ごと持つ。
+    /// Record of the `(results, instruction)` passed. It holds the count too, so that **not being
+    /// called** can also be measured.
     calls: Arc<Mutex<Vec<AdjustCall>>>,
-    /// 調整の戻り値として返すスナップショット。
+    /// The snapshots returned as the adjustment's return value.
     snapshots: Vec<AclSnapshot>,
 }
 
 impl RecordingAclFs {
     fn new(snapshots: Vec<AclSnapshot>) -> Self {
         Self {
-            // 実宛先を捕捉する側のモック（ローカル FS 相当）。捕捉しない設定のままだと
-            // `dests` が常に空になり、「実績を渡しているか」を測れない。
+            // A mock on the side that captures the actual destination (equivalent to the local FS).
+            // Left in the non-capturing setting, `dests` would always be empty and "are the results
+            // passed?" could not be measured.
             base: MockFileSystem::new(vec![]).capture_transfer_dests(),
             calls: Arc::new(Mutex::new(Vec::new())),
             snapshots,
@@ -195,7 +201,7 @@ impl WritableFileSystem for RecordingAclFs {
     }
 }
 
-/// 記録用のスナップショット 1 件。
+/// One snapshot for recording.
 fn snapshot(path: &str) -> AclSnapshot {
     AclSnapshot {
         path: PathBuf::from(path),
@@ -204,7 +210,8 @@ fn snapshot(path: &str) -> AclSnapshot {
     }
 }
 
-/// ジョブを 1 本走らせ、`(調整の記録, 完了通知へ載った調整前のアクセス権)` を返す。
+/// Runs one job and returns `(adjustment records, pre-adjustment access rights carried in the
+/// completion notification)`.
 fn run(
     is_move: bool,
     action: AclAction,
@@ -259,7 +266,7 @@ fn run(
         }
         .execute(&ctx)
     };
-    result.expect("転送");
+    result.expect("transfer");
 
     let recorded = calls.lock().unwrap().clone();
     let carried = ctx
@@ -271,33 +278,36 @@ fn run(
     (recorded, carried)
 }
 
-/// 既定（何もしない）のときは **FS を呼ばない**。
+/// With the default (do nothing), **the FS is not called**.
 ///
-/// 呼んでも結果は同じだが、判定が「指示が既定か」の 1 か所に無いと、アクセス権を持たない FS の
-/// 既定実装まで毎回通ることになる——設定を触っていない利用者の転送に、意味のない一段が挟まる。
+/// The result would be the same if it were called, but unless the decision lives in one place —
+/// "is the instruction the default?" — even the default implementation of an FS that has no access
+/// rights would be reached every time: a meaningless extra step would be inserted into the
+/// transfers of users who never touched the setting.
 #[test]
 fn the_default_action_never_reaches_the_filesystem() {
     for is_move in [false, true] {
         let (calls, carried) = run(is_move, AclAction::SystemDefault, vec![snapshot("C:\\x")]);
         assert!(
             calls.is_empty(),
-            "is_move={is_move}: 既定なのに FS へ調整を頼んでいる"
+            "is_move={is_move}: asked the FS to adjust although the action is the default"
         );
         assert!(
             carried.is_empty(),
-            "is_move={is_move}: 呼んでいないのに記録が載っている"
+            "is_move={is_move}: a record is carried although the FS was not called"
         );
     }
 }
 
-/// コピーは**設定から解いた指示と、転送した実績**を宛先 FS へ渡す。
+/// A copy passes **the instruction resolved from the settings and the transfer results** to the
+/// destination FS.
 #[test]
 fn a_copy_hands_the_action_and_the_captured_destinations_to_the_filesystem() {
     let (calls, _) = run(false, AclAction::PreserveFromSource, Vec::new());
 
-    assert_eq!(calls.len(), 1, "調整が 1 度も呼ばれていない");
+    assert_eq!(calls.len(), 1, "the adjustment was never called");
     let (dests, action) = &calls[0];
-    assert_eq!(*action, AclAction::PreserveFromSource, "指示が違う");
+    assert_eq!(*action, AclAction::PreserveFromSource, "wrong instruction");
     assert_eq!(
         dests,
         &vec![TransferDest {
@@ -305,12 +315,13 @@ fn a_copy_hands_the_action_and_the_captured_destinations_to_the_filesystem() {
             dest: PathBuf::from("C:\\dest\\a.txt"),
             overwrote: false,
         }],
-        "転送の実績が渡っていない"
+        "the transfer results were not passed"
     );
 }
 
-/// **コピーは調整前のアクセス権を履歴へ運ばない**。Undo が宛先ごとごみ箱へ送るので、調整も
-/// 一緒に消える——運ぶと、消えたはずの宛先へ書き戻そうとする記録が残る。
+/// **A copy does not carry the pre-adjustment access rights into the history.** Undo sends the
+/// destination to the Recycle Bin as a whole, so the adjustment disappears with it — if they were
+/// carried, a record would remain that tries to write back to a destination that should be gone.
 #[test]
 fn a_copy_does_not_carry_the_snapshots_into_the_history() {
     let (calls, carried) = run(
@@ -319,26 +330,38 @@ fn a_copy_does_not_carry_the_snapshots_into_the_history() {
         vec![snapshot("C:\\x")],
     );
 
-    assert_eq!(calls.len(), 1, "調整が呼ばれていない（前提が崩れている）");
-    assert!(carried.is_empty(), "コピーが調整前の記録を履歴へ運んでいる");
+    assert_eq!(
+        calls.len(),
+        1,
+        "the adjustment was not called (premise broken)"
+    );
+    assert!(
+        carried.is_empty(),
+        "the copy carried pre-adjustment records into the history"
+    );
 }
 
-/// **移動は調整前のアクセス権を履歴へ運ぶ**。移動は同じオブジェクトの付け替えなので、
-/// 戻し転送だけでは権限が戻らない。
+/// **A move carries the pre-adjustment access rights into the history.** A move re-attaches the
+/// same object, so the permissions are not restored by the reverse transfer alone.
 #[test]
 fn a_move_carries_the_snapshots_into_the_history() {
     let expected = vec![snapshot("C:\\src\\a.txt")];
     let (calls, carried) = run(true, AclAction::ReinheritAtDest, expected.clone());
 
-    assert_eq!(calls.len(), 1, "調整が 1 度も呼ばれていない");
-    assert_eq!(calls[0].1, AclAction::ReinheritAtDest, "指示が違う");
-    assert_eq!(carried, expected, "調整前の記録が履歴へ運ばれていない");
+    assert_eq!(calls.len(), 1, "the adjustment was never called");
+    assert_eq!(calls[0].1, AclAction::ReinheritAtDest, "wrong instruction");
+    assert_eq!(
+        carried, expected,
+        "the pre-adjustment records were not carried into the history"
+    );
 }
 
-/// 複製も**コピーと同じ指示**を FS へ渡し、作れた生成物を実績として渡す（#1583）。
+/// A duplicate also passes **the same instruction as a copy** to the FS, and passes the created
+/// items as the results (#1583).
 ///
-/// 複製先は同じ親フォルダーだが、継承を遮断したフォルダーの遮断が外れるのはコピーと同じ。
-/// 「転送」の 2 つだけを配線して複製を取り残すと、同じ事故が 1 経路だけ残る。
+/// The duplicate lands in the same parent folder, but a folder with inheritance blocked loses that
+/// block just as with a copy. If only the two "transfer" paths are wired and the duplicate is left
+/// behind, the same accident remains on one route.
 #[test]
 fn a_duplicate_hands_the_copy_action_and_its_created_items_to_the_filesystem() {
     let fs = Arc::new(RecordingAclFs::new(Vec::new()));
@@ -371,11 +394,19 @@ fn a_duplicate_hands_the_copy_action_and_its_created_items_to_the_filesystem() {
         acl: AclAction::PreserveFromSource,
     }
     .execute(&ctx)
-    .expect("複製");
+    .expect("duplicate");
 
     let calls = calls.lock().unwrap();
-    assert_eq!(calls.len(), 1, "複製で調整が呼ばれていない");
-    assert_eq!(calls[0].1, AclAction::PreserveFromSource, "指示が違う");
+    assert_eq!(
+        calls.len(),
+        1,
+        "the adjustment was not called for the duplicate"
+    );
+    assert_eq!(
+        calls[0].1,
+        AclAction::PreserveFromSource,
+        "wrong instruction"
+    );
     assert_eq!(
         calls[0].0,
         vec![TransferDest {
@@ -383,18 +414,22 @@ fn a_duplicate_hands_the_copy_action_and_its_created_items_to_the_filesystem() {
             dest: PathBuf::from("C:\\dir\\a~1.txt"),
             overwrote: false,
         }],
-        "生成物が実績として渡っていない"
+        "the created items were not passed as the results"
     );
 }
 
-/// Undo の戻し転送は [`AclAction::Restore`] をそのまま FS へ渡す。**空の書き戻しは呼ばない**。
+/// The reverse transfer of Undo passes [`AclAction::Restore`] to the FS as is. **An empty
+/// write-back is not called.**
 #[test]
 fn a_restoring_move_passes_the_recorded_permissions_through() {
     let recorded = vec![snapshot("C:\\src\\a.txt")];
     let (calls, _) = run(true, AclAction::Restore(recorded.clone()), Vec::new());
-    assert_eq!(calls.len(), 1, "書き戻しが FS へ届いていない");
+    assert_eq!(calls.len(), 1, "the write-back did not reach the FS");
     assert_eq!(calls[0].1, AclAction::Restore(recorded));
 
     let (empty, _) = run(true, AclAction::Restore(Vec::new()), Vec::new());
-    assert!(empty.is_empty(), "書き戻す材料が無いのに FS を呼んでいる");
+    assert!(
+        empty.is_empty(),
+        "called the FS although there is nothing to write back"
+    );
 }

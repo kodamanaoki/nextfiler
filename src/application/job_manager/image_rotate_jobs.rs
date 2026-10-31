@@ -1,10 +1,12 @@
-//! 画像ファイルを回して書き戻すジョブ（#2016）。
+//! The job that rotates image files and writes them back (#2016).
 //!
-//! 回転そのもの（WIC・JPEG の無劣化判定・原子的な置き換え）は [`ImageRotator`] の実装が担う。
-//! ここはジョブの器——進捗とキャンセル・結果の振り分け・部分失敗の集計——に徹する。
+//! The rotation itself (WIC, the lossless check for JPEG, the atomic replacement) is done by the
+//! implementation of [`ImageRotator`]. This file sticks to the job's container — progress and
+//! cancellation, sorting into results, and aggregating partial failures.
 //!
-//! 無劣化で回せない JPEG（`NeedsReencode`）と対象外形式（`Unsupported`）は**失敗ではない**。
-//! 触らずに結果へ振り分け、件数は UI が別に出す。
+//! A JPEG that cannot be rotated losslessly (`NeedsReencode`) and an unsupported format
+//! (`Unsupported`) are **not failures**. They are sorted into the results untouched, and the UI
+//! shows the counts separately.
 
 use super::file_op;
 use super::jobs::{FileJob, JobContext, bulk_change_result, report_named_item_progress};
@@ -14,29 +16,33 @@ use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
-/// 回す 1 ファイル。
+/// One file to rotate.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RotateTarget {
     pub path: PathBuf,
-    /// 表示名。
+    /// Display name.
     pub name: String,
 }
 
-/// 回転ジョブの途中経過と結果。エラーで終わっても、そこまでの分は書いてある。
+/// The progress and result of a rotate job. Even when it ends with an error, the part done so far
+/// has been written.
 #[derive(Default, Debug, Clone)]
 pub struct RotateImagesOutcome {
-    /// 実際に回したファイルのパス（入力の綴りのまま。Undo 記録の材料）。
+    /// Paths of the files that were actually rotated (in the spelling of the input; the material
+    /// for the Undo record).
     pub rotated: Vec<PathBuf>,
-    /// 無劣化では回せず触らなかった項目（再エンコードを頼み直すため target ごと持つ）。
+    /// Items that could not be rotated losslessly and were left untouched (held as whole targets
+    /// so that the re-encode can be requested again).
     pub needs_reencode: Vec<RotateTarget>,
-    /// 対象外の形式だった項目の表示名。
+    /// Display names of the items whose format was unsupported.
     pub unsupported: Vec<String>,
-    /// JPEG を再エンコードして回した項目の表示名。
+    /// Display names of the items that were rotated by re-encoding the JPEG.
     pub reencoded: Vec<String>,
 }
 
-/// 画像ファイルを回して書き戻すジョブ。失敗した項目は飛ばして続行し、集計して返す
-/// （[`bulk_change_result`]）。接続そのものを失ったら残りは試さない。
+/// The job that rotates image files and writes them back. An item that fails is skipped and the
+/// job continues, and the failures are aggregated and returned ([`bulk_change_result`]). If the
+/// connection itself is lost, the rest are not tried.
 pub struct RotateImagesJob {
     pub items: Vec<RotateTarget>,
     pub turn: QuarterTurn,
@@ -77,7 +83,7 @@ impl FileJob for RotateImagesJob {
                 }
                 Err(e) => {
                     let lost = crate::domain::connection_provider::is_connection_lost(&e);
-                    log::warn!("画像の回転に失敗: {}: {e}", item.path.display());
+                    log::warn!("Failed to rotate image: {}: {e}", item.path.display());
                     failures.push((item.name.clone(), e));
                     if lost {
                         untried = self.items[i + 1..]
@@ -89,9 +95,12 @@ impl FileJob for RotateImagesJob {
                 }
             }
         }
-        // 回した実体があることを、成否と独立して完了通知へ載せる。部分失敗・キャンセルで `Err` に
-        // 終わっても履歴に記録が積まれ古い Redo が捨てられるようにするため（積まないと直後の `Z` が
-        // 一つ前の無関係な操作を取り消す）。`items` は回せたパスの対（属性一括変更と同じ形）。
+        // Put the fact that rotated entities exist into the completion notification, independent of
+        // success or failure. This is so that even when the job ends with `Err` through a partial
+        // failure or cancellation, the record is pushed onto the history and the old Redo is
+        // discarded (without pushing it, the next `Z` would undo the unrelated previous
+        // operation). `items` is the pairs of paths that could be rotated (the same shape as the
+        // bulk attribute change).
         *ctx.transfer_undo.borrow_mut() = Some(crate::application::job_manager::TransferUndoInfo {
             items: outcome
                 .rotated

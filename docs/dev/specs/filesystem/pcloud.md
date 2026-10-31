@@ -1,303 +1,304 @@
-# pCloud アクセス機能 詳細仕様
+# pCloud Access Specification
 
-NextFiler における pCloud ファイルシステムへのアクセス機能の詳細仕様（#2534）。
+Detailed specification of NextFiler's access to the pCloud file system (#2534).
 
 > [!IMPORTANT]
-> pCloud は Box / Google Drive と同じ **ID ベース**のストレージだが、次の 3 点が他のクラウドと違う。
+> pCloud is **ID-based** storage like Box / Google Drive, but it differs from the other clouds in the following three points.
 >
-> 1. **エラーは常に HTTP 200 で返り、本文の `result`（0 = 成功）で成否が決まる。** HTTP ステータスだけで判定してはならない。
-> 2. **アカウントごとにリージョン（`api.pcloud.com` / `eapi.pcloud.com`）の一方だけが通る。**
->    違うほうへ投げた正しいトークンも「不正なトークン」（2094）で返る。
-> 3. **認証はトークン（implicit）フロー**で、利用者が資格情報を登録する必要がない（埋め込みの公開 `client_id` だけで動く）。
+> 1. **Errors always come back with HTTP 200, and the `result` in the body (0 = success) decides success or failure.** The HTTP status alone must not be used to judge.
+> 2. **For each account only one of the regions (`api.pcloud.com` / `eapi.pcloud.com`) works.**
+>    A correct token sent to the other one also comes back as "invalid token" (2094).
+> 3. **Authentication uses the token (implicit) flow**, and the user does not need to register credentials (it works with only the embedded public `client_id`).
 
-> 実測はすべて 2026-10-20、実アカウント（US リージョン）。文書と実際が食い違う箇所は
-> [§8](#8-実測で分かった落とし穴) にまとめた。
+> All measurements were taken on 2026-10-20 with a real account (US region). The places where the documentation and reality disagree
+> are collected in [§8](#8-pitfalls-found-by-measurement).
 
 ---
 
-## 1. ファイルシステムの構成要素
+## 1. Components of the file system
 
-### 1.1 ドメインモデル
+### 1.1 Domain model
 
-pCloud は簡易 REST クラスタ（Dropbox / Box / Google Drive）の共通基盤 `RestCloudFileSystem<P>` に載り、
-`PCloudFileSystem` は**型エイリアス**である（`pcloud_filesystem.rs`）:
+pCloud sits on `RestCloudFileSystem<P>`, the shared foundation of the simple REST cluster (Dropbox / Box / Google Drive),
+and `PCloudFileSystem` is a **type alias** (`pcloud_filesystem.rs`):
 
 ```rust
 pub type PCloudFileSystem = RestCloudFileSystem<PCloudProvider>;
 ```
 
-| 型 | 所在 | 用途 |
+| Type | Location | Purpose |
 | --- | --- | --- |
-| `PCloudProvider` | `pcloud_filesystem/provider.rs` | `CloudProvider` 実装。API 呼び出しの唯一の口 `api_call` / `api_request`（リージョン解決とエラー写像）と、各単位操作・ポリシー hook を持つ |
-| `PCloudEntry` ほか | `pcloud_filesystem/models.rs` | `listfolder` / `stat` / `uploadfile` / `getfilelink` の serde 型、`pcloud://` の組立・分解（`extract_id` / `parse_id` / `format_id`） |
-| `open_read` | `pcloud_filesystem/reader.rs` | `getfilelink` が返した署名済み URL からのストリーミングダウンロード（認証ヘッダー無し） |
-| `PCloudWriter` | `pcloud_filesystem/writer.rs` | アップロードの `Write` 実装。一時ファイルへ溜め、`flush` で長さ付きの 1 回の `PUT uploadfile` として送る |
+| `PCloudProvider` | `pcloud_filesystem/provider.rs` | The `CloudProvider` implementation. It holds `api_call` / `api_request`, the only entry points for API calls (region resolution and error mapping), plus the unit operations and the policy hooks |
+| `PCloudEntry` and others | `pcloud_filesystem/models.rs` | The serde types of `listfolder` / `stat` / `uploadfile` / `getfilelink`, and the assembly and decomposition of `pcloud://` (`extract_id` / `parse_id` / `format_id`) |
+| `open_read` | `pcloud_filesystem/reader.rs` | Streaming download from the signed URL that `getfilelink` returned (no authentication header) |
+| `PCloudWriter` | `pcloud_filesystem/writer.rs` | The `Write` implementation of the upload. It accumulates into a temporary file and sends it at `flush` as one length-prefixed `PUT uploadfile` |
 
-### 1.2 ベース URL
+### 1.2 Base URLs
 
-| ホスト | リージョン |
+| Host | Region |
 | --- | --- |
 | `https://api.pcloud.com` | US |
 | `https://eapi.pcloud.com` | EU |
 
-`PCloudProvider` は候補のベース URL の列 `hosts`（既定は上の 2 つ）を持つ。`base_url()` は**空文字**を返し
-（＝固定なし）、`CloudHttp.base_url` は製品では使わない。空でない値が渡ったときだけそのホストに固定する
-（テストの継ぎ目。共通契約ハーネスがモックサーバーの URL を渡す）。
+`PCloudProvider` holds `hosts`, the list of candidate base URLs (the default is the two above). `base_url()` returns an **empty string**
+(= not pinned), and the product does not use `CloudHttp.base_url`. Only when a non-empty value is passed does it pin to that host
+(a test seam: the shared contract harness passes the mock server's URL).
 
 ---
 
 ## 2. VirtualPath::PCloud
 
-### 2.1 パス表現
+### 2.1 Path representation
 
 ```rust
-VirtualPath::PCloud { segments: Vec<(String, String)> }   // (id, 表示名)
+VirtualPath::PCloud { segments: Vec<(String, String)> }   // (id, display name)
 ```
 
-**id は種別の接頭辞込み**で、`d<folderid>`（フォルダー）／`f<fileid>`（ファイル）。接頭辞だけで種別が判るので、
-Box のように `files` → `folders` を順に試す必要が無い。
+**The id includes the kind prefix**: `d<folderid>` (folder) / `f<fileid>` (file). The prefix alone tells the kind,
+so there is no need to try `files` → `folders` in turn as with Box.
 
-| 場所 | 例 |
+| Location | Example |
 | --- | --- |
-| ルート | `[("d0", "pCloud")]` |
-| フォルダー | `[("d0", "pCloud"), ("d123", "資料")]` |
-| ファイル | `[("d0", "pCloud"), ("d123", "資料"), ("f456", "a.txt")]` |
+| Root | `[("d0", "pCloud")]` |
+| Folder | `[("d0", "pCloud"), ("d123", "Documents")]` |
+| File | `[("d0", "pCloud"), ("d123", "Documents"), ("f456", "a.txt")]` |
 
-`FileItem.path` と FS 境界へ渡す生パスは `pcloud://d123` / `pcloud://f456`（裸の `d123` も同義）。
-`extract_id` が `pcloud://` を剥がして id にし、裸 id には no-op。
+`FileItem.path` and the raw path passed to the FS boundary are `pcloud://d123` / `pcloud://f456` (a bare `d123` means the same).
+`extract_id` strips `pcloud://` to get the id, and is a no-op on a bare id.
 
-### 2.2 正規 URL 形式（`pcloud://`）
+### 2.2 Canonical URL form (`pcloud://`)
 
-`pcloud://d0:pCloud/d123:%E8%B3%87%E6%96%99`（`id:URL エンコードした表示名` を `/` で連ねる）。`pcloud://` 単独、
-および表示名を持たない `pcloud://d0` はルート（`pCloud`）へ補完される。同一性（`PartialEq`）は id チェーンだけで決まり、
-表示名は無視される。
+`pcloud://d0:pCloud/d123:%E8%B3%87%E6%96%99` (`id:URL-encoded display name` joined with `/`). `pcloud://` alone
+and `pcloud://d0`, which has no display name, are completed to the root (`pCloud`). Identity (`PartialEq`) is decided by the id chain only,
+and the display name is ignored.
 
-### 2.3 パス操作
+### 2.3 Path operations
 
-| 操作 | 挙動 |
+| Operation | Behavior |
 | --- | --- |
-| `parent()` | 末尾セグメントを落とす。ルートの親は `cloud://`（ツリー階層と一致） |
-| `is_root_location()` | 段数ではなく**ルート id（`d0`）との一致**で判定（一覧項目 `pcloud://f456` は単段でも子） |
-| `to_fs_path()` / `fs_boundary_path()` | 末尾セグメントの id（`d123` / `f456`） |
+| `parent()` | Drops the last segment. The parent of the root is `cloud://` (matches the tree hierarchy) |
+| `is_root_location()` | Decided by **a match with the root id (`d0`)**, not by the number of levels (the listing item `pcloud://f456` is a child even with a single level) |
+| `to_fs_path()` / `fs_boundary_path()` | The id of the last segment (`d123` / `f456`) |
 | `service_type()` | `ServiceType::PCloud` |
-| `is_cloud()` / `is_id_based()` | どちらも真 |
-| `resolve_virtual_path` | 単一セグメントの `pcloud://f456` を、`parentfolderid` をルートまで 1 段ずつたどって `(id, 名前)` のチェーンに補完する。ルートまで揃わなければ組まずに入力のまま返す |
+| `is_cloud()` / `is_id_based()` | Both true |
+| `resolve_virtual_path` | Completes a single-segment `pcloud://f456` into an `(id, name)` chain by following `parentfolderid` one level at a time up to the root. If it does not reach the root, it does not assemble anything and returns the input as it is |
 
 ---
 
-## 3. 認証（トークンフロー）
+## 3. Authentication (token flow)
 
-### 3.1 なぜ認可コードフローを使わないか
+### 3.1 Why the authorization code flow is not used
 
-pCloud の認可コードフローは、コードの交換（`oauth2_token`）に **`client_secret` が必須**で、**PKCE も無い**。
-公開リポジトリに secret は埋め込めず（[認証仕様](../auth/oauth.md)）、Box のように利用者に独自アプリの登録を
-求めるのも避けたい。そこで **`client_id` だけで完結するトークン（implicit）フロー**を使う。
+pCloud's authorization code flow **requires `client_secret`** for the code exchange (`oauth2_token`) and has **no PKCE**.
+A secret cannot be embedded in the public repository ([authentication specification](../auth/oauth.md)), and we also want to avoid asking the user to
+register their own app as with Box. So we use the **token (implicit) flow, which completes with only a `client_id`**.
 
-### 3.2 フロー
+### 3.2 Flow
 
-1. 埋め込みの公開 `client_id`（`PCLOUD_CLIENT_ID`、NextFiler 公式アプリ）で
+1. Open
    `https://my.pcloud.com/oauth2/authorize?client_id=…&response_type=token&redirect_uri=http://localhost:48486&state=…`
-   をブラウザーで開く。アプリ登録側で「Allow implicit grant」と Redirect URI `http://localhost:48486` を許可してある。
-2. `127.0.0.1:48486` で待ち受ける（ポートは Dropbox 48484 / Box 48485 の次で固定。pCloud も redirect URI の完全一致で照合する）。
-3. **トークンは URL フラグメント（`#access_token=…`）で返る**ので、サーバーには届かない。リダイレクト直後の
-   クエリの無い `GET /` には**中継ページ**を返し、ページのスクリプトがフラグメントを `/cb?…` のクエリへ移して読み直させる。
-4. `/cb`（またはクエリ付きの `/`）で認可応答が決まる。`/favicon.ico` など認可応答でない接続は受け付けを続ける
-   （認可コードフローが接続 1 本で終わるのと違い、リダイレクトと中継の 2 本以上を受ける）。
-5. **`state` が一致しないトークンは失敗にする**（待ち受け中のポートへ別の誰かがトークンを送り込む CSRF 対策）。
-   拒否（`error=access_denied`）とエラーは何も保存しないので `state` を問わない。
-6. 締切は 120 秒（呼び出し側が外から掛ける）。
+   in the browser with the embedded public `client_id` (`PCLOUD_CLIENT_ID`, the official NextFiler app).
+   The app registration allows "Allow implicit grant" and the Redirect URI `http://localhost:48486`.
+2. Listen on `127.0.0.1:48486` (the port is fixed as the next after Dropbox 48484 / Box 48485. pCloud also matches the redirect URI exactly).
+3. **The token comes back in the URL fragment (`#access_token=…`)**, so it never reaches the server. For the query-less
+   `GET /` right after the redirect, it returns a **relay page**, and the page's script moves the fragment into the query of `/cb?…` and has it read again.
+4. `/cb` (or `/` with a query) decides the authorization response. Connections that are not authorization responses, such as `/favicon.ico`, are
+   skipped and listening continues (unlike the authorization code flow, which ends with one connection, it receives two or more: the redirect and the relay).
+5. **A token whose `state` does not match is made a failure** (CSRF protection against someone else sending a token to the port while it is listening).
+   A denial (`error=access_denied`) and an error save nothing, so `state` does not matter for them.
+6. The deadline is 120 seconds (applied from outside by the caller).
 
-### 3.3 トークンの寿命
+### 3.3 Token lifetime
 
-- pCloud のトークンに**リフレッシュトークンは無い**。応答にも有効期限が無いため、保存時の有効期限は **1 年の仮置き**
-  （`PCLOUD_TOKEN_LIFETIME`）。
-- 実際の失効はサーバー側で決まる。失効したトークンは 2094（不正なトークン）で返り `AppError::Unauthorized` になるので、
-  利用者は再ログインする。
-- 応答の `hostname`（`api` / `eapi`）は**保存しない**（§4）。
-- ユーザー情報は `userinfo` を両ホストへ順に試し、`result: 0` のほうの `email` を採る（どちらも駄目なら空）。
-  取得失敗はログインの失敗にしない。
+- pCloud's token has **no refresh token**. The response also has no expiry, so the expiry at save time is **a provisional 1 year**
+  (`PCLOUD_TOKEN_LIFETIME`).
+- The actual expiry is decided on the server side. An expired token comes back as 2094 (invalid token) and becomes `AppError::Unauthorized`, so
+  the user signs in again.
+- The response's `hostname` (`api` / `eapi`) is **not saved** (§4).
+- For the user information, `userinfo` is tried on both hosts in turn, and the `email` of the one with `result: 0` is taken (empty if both fail).
+  A failure to fetch it does not make the sign-in fail.
 
-### 3.4 保存
+### 3.4 Storage
 
-`STORAGE_KEY_PCLOUD = "pcloud_token"`（DPAPI 暗号化。`pcloud_token.dat`）。`config.toml` に資格情報は書かない
-（`[pcloud]` は `enabled` だけ。[configuration.md](../operations/configuration.md)）。
+`STORAGE_KEY_PCLOUD = "pcloud_token"` (DPAPI-encrypted; `pcloud_token.dat`). No credentials are written to `config.toml`
+(`[pcloud]` has only `enabled`; [configuration.md](../operations/configuration.md)).
 
 ---
 
-## 4. リージョンの解決
+## 4. Region resolution
 
-アカウントごとに `api.pcloud.com`（US）か `eapi.pcloud.com`（EU）の一方だけが通る。**他方へ投げた正しいトークンも 2094 で返る**
-ので、2094 だけでは「リージョン違い」か「本当に不正なトークン」か区別できない。
+For each account only one of `api.pcloud.com` (US) and `eapi.pcloud.com` (EU) works. **A correct token sent to the other one also comes back as 2094**,
+so 2094 alone cannot tell "wrong region" from "really an invalid token".
 
-**ホストをトークンに持たせない。** `AuthToken` へサービス固有の欄を足さずに済ませ、保存形式を他のサービスと揃えるため、
-リージョンは FS 側が実際の要求で決める。
+**The host is not held in the token.** To avoid adding a service-specific field to `AuthToken` and to keep the storage format the same as the other services,
+the FS side decides the region from actual requests.
 
-`PCloudProvider::api_request`（`api_call` は `put_body = None` の薄いラッパー）が**唯一の口**で、読み取りも書き込みも
-アップロードの小さな PUT も同じ規則を通る:
+`PCloudProvider::api_request` (`api_call` is a thin wrapper with `put_body = None`) is the **only entry point**, and reads, writes and
+the small PUT of an upload all go through the same rule:
 
-| 状況 | 動作 |
+| Situation | Behavior |
 | --- | --- |
-| `CloudHttp.base_url` が空でない | そのホストに固定（解決を通さない。テストの継ぎ目） |
-| そのトークンのホストが解決済み | **そこだけ**へ投げる。2094 / 1000 は `Unauthorized`（再試行しない） |
-| 未解決 | 候補を順に**実際の要求そのもの**で試す。2094 / 1000 なら次の候補へ。それ以外（成功・他のエラー）を返した候補を**トークン単位でキャッシュ**してその結果を返す |
-| 全候補が 2094 / 1000 | `Unauthorized` |
+| `CloudHttp.base_url` is non-empty | Pinned to that host (resolution is skipped; a test seam) |
+| The host of that token is already resolved | Send **only there**. 2094 / 1000 is `Unauthorized` (no retry) |
+| Not resolved | Try the candidates in order with **the actual request itself**. On 2094 / 1000, move to the next candidate. The candidate that returned anything else (success or another error) is **cached per token** and its result is returned |
+| Every candidate is 2094 / 1000 | `Unauthorized` |
 
-リージョン違いは認証の段階で弾かれ副作用が無いので（実測）、`createfolder` のような作成系でもこの再試行は安全。
-同期の `open_read` / `open_write` も同じ解決を使う（`block_on_async` で `api_call` を回す。`open_write` は先に `stat` で
-リージョンを解決・キャッシュし、書き込み本体＝別スレッドはそのホストへ直接送る）。
+A wrong region is rejected at the authentication stage and has no side effects (measured), so this retry is safe even for creating operations such as `createfolder`.
+The synchronous `open_read` / `open_write` use the same resolution (they run `api_call` through `block_on_async`. `open_write` first resolves and caches the
+region with `stat`, and the write body, which runs on another thread, sends directly to that host).
 
 ---
 
-## 5. エラーの写像
+## 5. Error mapping
 
-pCloud は失敗でも **HTTP 200** を返す。判定は本文の `result`（と文言 `error`）で行い、`map_api_error` の 1 関数に集約している。
+pCloud returns **HTTP 200** even for failures. The judgment is made from the body's `result` (and the message `error`), and it is gathered into the single function `map_api_error`.
 
-| `result` | 意味 | `AppError` |
+| `result` | Meaning | `AppError` |
 | --- | --- | --- |
-| 0 | 成功 | — |
-| 2094 | 不正なトークン（リージョン違いも同じ） | `Unauthorized` |
+| 0 | Success | — |
+| 2094 | Invalid token (a wrong region is the same) | `Unauthorized` |
 | 1000 | Log in required | `Unauthorized` |
 | 2009 | File not found | `PathNotFound("pcloud://…")` |
 | 2005 | Directory does not exist | `PathNotFound("pcloud://…")` |
-| 2004 | File or folder already exists | `AlreadyExists(<衝突した名前>)` |
-| 2006 | Folder is not empty | `PCloudError`（専用の `AppError` は無い。Box の `folder_not_empty` と同じ扱い） |
-| 2001 | 不正な名前（`/` を含む等） | `PCloudError` |
-| 2008 | 容量超過 | `PCloudError` |
-| その他 | — | `PCloudError("<method>: <result> <error>")` |
+| 2004 | File or folder already exists | `AlreadyExists(<the conflicting name>)` |
+| 2006 | Folder is not empty | `PCloudError` (there is no dedicated `AppError`. Treated the same as Box's `folder_not_empty`) |
+| 2001 | Invalid name (contains `/`, etc.) | `PCloudError` |
+| 2008 | Quota exceeded | `PCloudError` |
+| Others | — | `PCloudError("<method>: <result> <error>")` |
 
-- `AlreadyExists` に載せる文字列は、作成系の `create_dir` / `create_file`、`rename` / `move_one` / `copy_one` が
-  衝突した**名前**へ差し替える（Box の `item_name_in_use` → `AlreadyExists(name)`、Dropbox の `path/conflict` と同じ写像）。
-- HTTP 自体の失敗: 401 は `Unauthorized`、それ以外の非 200 と接続断は `PCloudError("<method>: HTTP … ")`。
-- `AppError::PCloudError` の表示キーは `error-pcloud`（引数 `message`）。
+- The string carried by `AlreadyExists` is replaced, in the creating operations `create_dir` / `create_file` and in `rename` / `move_one` / `copy_one`, with the
+  conflicting **name** (the same mapping as Box's `item_name_in_use` → `AlreadyExists(name)` and Dropbox's `path/conflict`).
+- Failures of HTTP itself: 401 is `Unauthorized`, and any other non-200 and a dropped connection are `PCloudError("<method>: HTTP … ")`.
+- The display key of `AppError::PCloudError` is `error-pcloud` (argument `message`).
 
 ---
 
-## 6. ファイルシステムのブラウズ
+## 6. Browsing the file system
 
-| 項目 | 内容 |
+| Item | Content |
 | --- | --- |
-| 一覧 | `GET /listfolder?folderid=<n>&timeformat=timestamp` → `metadata.contents[]`。**ページング無し**（全件一括）なのでカーソルは常に `None` |
-| 要素 | `id`（`d…`/`f…`）, `name`, `isfolder`, `folderid`｜`fileid`, `parentfolderid`, `size`（ファイルのみ）, `modified`, `created`（`timeformat=timestamp` で Unix 秒の整数） |
-| メタデータ | ファイルは `GET /stat?fileid=<n>`、フォルダーは `listfolder` に `nofiles=1`。ルートの名前（pCloud は `"/"`）はアプリ側の綴り `pCloud` へ揃える |
-| 存在しない id | ファイル 2009、フォルダー 2005（どちらも `PathNotFound`） |
-| 名前の同一性 | `NameEquivalence::Exact`（大文字小文字を区別。§8） |
+| Listing | `GET /listfolder?folderid=<n>&timeformat=timestamp` → `metadata.contents[]`. **No paging** (everything at once), so the cursor is always `None` |
+| Elements | `id` (`d…`/`f…`), `name`, `isfolder`, `folderid` / `fileid`, `parentfolderid`, `size` (files only), `modified`, `created` (integers in Unix seconds with `timeformat=timestamp`) |
+| Metadata | `GET /stat?fileid=<n>` for a file, `listfolder` with `nofiles=1` for a folder. The name of the root (`"/"` in pCloud) is aligned to the app's spelling `pCloud` |
+| Nonexistent id | 2009 for a file, 2005 for a folder (both are `PathNotFound`) |
+| Name identity | `NameEquivalence::Exact` (case-sensitive; §8) |
 
 ---
 
-## 7. ファイル操作
+## 7. File operations
 
-### 7.1 実装状況と使う API
+### 7.1 Implementation status and APIs used
 
-すべて `GET`（`uploadfile` のみ `PUT`）で、`Authorization: Bearer <token>` を付ける。
+All are `GET` (only `uploadfile` is `PUT`), with `Authorization: Bearer <token>` attached.
 
-| 操作 | メソッド | pCloud API |
+| Operation | Method | pCloud API |
 | --- | --- | --- |
-| 一覧 | `list_page` | `listfolder` |
-| メタデータ | `get_metadata` | `stat`（ファイル）／`listfolder?nofiles=1`（フォルダー） |
-| ダウンロード | `open_read` | `getfilelink?fileid=` → `https://<hosts[0]><path>` を**認証ヘッダー無し**で GET（`Range` に 206） |
-| フォルダー作成 | `create_dir` | `createfolder?folderid=&name=` → `pcloud://d<folderid>` |
-| ファイル作成 | `create_file` | `POST uploadfile?folderid=&nopartial=1&renameifexists=1`（0 バイトなので空のファイル部 1 つの multipart。§7.3）。返った名前が要求名と違えば別名ファイルを `deletefile` で消して `AlreadyExists` |
-| アップロード（上書き） | `open_write` | `stat` で親と名前を得て `PUT uploadfile?folderid=<親>&filename=<名前>&nopartial=1`（同じ fileid へ上書き） |
-| 改名 | `rename` | `renamefile?fileid=&toname=&noover=1`／`renamefolder?folderid=&toname=&noover=1` |
-| 移動 | `move_one` | `renamefile?fileid=&tofolderid=&noover=1[&toname=]`／`renamefolder?folderid=&tofolderid=&noover=1[&toname=]` |
-| コピー（ファイル） | `copy_one` | `copyfile?fileid=&tofolderid=&noover=1[&toname=][&mtime=]` |
-| コピー（フォルダー） | 共通層の `copy_tree` | `createfolder` で器を作り、配下を `copyfile` で 1 件ずつ（`copyfolder` は使わない） |
-| 削除 | `delete_one` | `deletefile?fileid=`／`deletefolderrecursive?folderid=`（どちらもごみ箱行き） |
-| 空フォルダー削除 | `remove_empty_dir` | `deletefolder?folderid=`（空でなければ 2006） |
-| 更新日時の変更 | `update_modified_time` | 自分自身への `copyfile`（`fileid`, `tofolderid=<親>`, `toname=<自分の名前>`, `mtime`, `ctime=<元の作成日時>`。親・名前・作成日時は `stat`。**`noover` は付けない**） |
-| 属性変更 | `set_attributes` | ❌ 非サポート（`Unsupported`） |
+| Listing | `list_page` | `listfolder` |
+| Metadata | `get_metadata` | `stat` (file) / `listfolder?nofiles=1` (folder) |
+| Download | `open_read` | `getfilelink?fileid=` → GET `https://<hosts[0]><path>` **without an authentication header** (`Range` gets 206) |
+| Create folder | `create_dir` | `createfolder?folderid=&name=` → `pcloud://d<folderid>` |
+| Create file | `create_file` | `POST uploadfile?folderid=&nopartial=1&renameifexists=1` (0 bytes, so a multipart with one empty file part; §7.3). If the returned name differs from the requested one, the renamed file is removed with `deletefile` and `AlreadyExists` is returned |
+| Upload (overwrite) | `open_write` | Get the parent and name with `stat`, then `PUT uploadfile?folderid=<parent>&filename=<name>&nopartial=1` (overwrites the same fileid) |
+| Rename | `rename` | `renamefile?fileid=&toname=&noover=1` / `renamefolder?folderid=&toname=&noover=1` |
+| Move | `move_one` | `renamefile?fileid=&tofolderid=&noover=1[&toname=]` / `renamefolder?folderid=&tofolderid=&noover=1[&toname=]` |
+| Copy (file) | `copy_one` | `copyfile?fileid=&tofolderid=&noover=1[&toname=][&mtime=]` |
+| Copy (folder) | `copy_tree` in the shared layer | Create the container with `createfolder`, then copy what is under it one item at a time with `copyfile` (`copyfolder` is not used) |
+| Delete | `delete_one` | `deletefile?fileid=` / `deletefolderrecursive?folderid=` (both go to the trash) |
+| Delete an empty folder | `remove_empty_dir` | `deletefolder?folderid=` (2006 if not empty) |
+| Change modified time | `update_modified_time` | `copyfile` onto itself (`fileid`, `tofolderid=<parent>`, `toname=<its own name>`, `mtime`, `ctime=<the original creation time>`. The parent, name and creation time come from `stat`. **`noover` is not attached**) |
+| Change attributes | `set_attributes` | ❌ Not supported (`Unsupported`) |
 
-### 7.2 衝突の扱い
+### 7.2 Handling of conflicts
 
-衝突は**サーバーに任せず、必ず `noover=1` を付けて 2004 で止める**（`renamefile` / `copyfile` は付けないと黙って上書きする。§8）。
-衝突解決（上書き・両方残す・スキップ）は共通基盤側の責務で、既存同名の判定は 2 つの口から入る:
+Conflicts are **not left to the server; `noover=1` is always attached so that they stop with 2004** (`renamefile` / `copyfile` silently overwrite without it; §8).
+Conflict resolution (overwrite, keep both, skip) is the responsibility of the shared foundation, and the check for an existing item of the same name comes in through two entry points:
 
-- 同一アカウント内の copy/move — 非同期の `find_existing`（子を列挙して**大文字小文字を区別して**名前一致）。
-- 別 FS からのコピー・新規作成の一意名の採番（`unique_name::name_exists`）・既存フォルダーへの降下（`ensure_dest_subdir`）—
-  同期の `resolve_existing`。中身は `find_existing` の同期ラッパーで、見つかった項目の**実 id**（`d…` / `f…`）を返す。
+- copy/move within the same account — the asynchronous `find_existing` (lists the children and matches the name **case-sensitively**).
+- Copying from another FS, numbering a unique name for a new creation (`unique_name::name_exists`), and descending into an existing folder (`ensure_dest_subdir`) —
+  the synchronous `resolve_existing`. Its body is a synchronous wrapper of `find_existing`, and it returns the **real id** (`d…` / `f…`) of the item it found.
 
-`resolve_existing` は **override 必須**。既定の `Ok(None)` は `requires_create_before_write() == true` と組むと
-「既存なし」と決め打ちされ、採番が効かず `createfolder` / `uploadfile` が 2004 で落ちる。
+`resolve_existing` **must be overridden**. The default `Ok(None)`, combined with `requires_create_before_write() == true`,
+is taken to mean "nothing exists", numbering does not work, and `createfolder` / `uploadfile` fail with 2004.
 
-### 7.3 アップロード
+### 7.3 Upload
 
-- 本文は**ファイルの生バイト**（multipart でない）。`Content-Length` が必須で明示する
-  （reqwest は本文の長さヘッダーを付けないことがある。#1077 / #1080）。
-- **0 バイトだけは `PUT` で送らない。** 長さ 0 の `PUT uploadfile` はサーバーが**約 2 分応答を返さない**
-  （ファイルはその後で作られる。実機検証で新規ファイル作成が 2 分固まり、その間 pCloud の後続ジョブも待たされて発覚）。
-  本文の無い `POST` は即 200 だが何も作らない。**空のファイル部 1 つを持つ `multipart/form-data` の `POST`** なら
-  0.7 秒以内に作られ、`renameifexists`・同名の上書き（同じ fileid のまま 0 バイト）・UTF-8 の名前も `PUT` と同じに振る舞う。
-  名前は**ファイル部の `filename`** が使われ、クエリの `filename` は無視される（2026-10-20 実測）。
-  `create_file` と、0 バイトへの上書き（`PCloudWriter` の `flush`）の両方がこの形で送る（`empty_upload_form`）。
-- `PCloudWriter` は書き込みを一時ファイル（`tempfile::tempfile()`）へ溜め、**明示的な `flush`** で長さを確定して 1 回の PUT として送る。
-  `size_hint` は当てにならず、チャンク転送は使えないため。進捗は送ったバイト数、キャンセルは 64KiB の塊の境界で確認する。
-- **`Drop` では送らない**。書き込み前に中断された経路で空の本文を送ると、上書き対象の既存ファイルが 0 バイトになる。
-- 分割アップロード（`upload_create` / `upload_write` / `upload_save`）は使わない（対象外、§9）。
+- The body is the **raw bytes of the file** (not multipart). `Content-Length` is required and is stated explicitly
+  (reqwest sometimes does not attach the body length header; #1077 / #1080).
+- **Only 0 bytes is not sent with `PUT`.** A zero-length `PUT uploadfile` makes the server **not respond for about 2 minutes**
+  (the file is created after that. It was found when, in in-app verification, creating a new file hung for 2 minutes, and during that time the following pCloud jobs were made to wait too).
+  A `POST` with no body returns 200 immediately but creates nothing. A **`POST` of `multipart/form-data` with one empty file part**
+  creates it within 0.7 seconds, and `renameifexists`, overwriting a file of the same name (0 bytes with the same fileid) and UTF-8 names behave the same as with `PUT`.
+  The name used is **the `filename` of the file part**, and the `filename` in the query is ignored (measured 2026-10-20).
+  Both `create_file` and the overwrite to 0 bytes (`flush` of `PCloudWriter`) send in this form (`empty_upload_form`).
+- `PCloudWriter` accumulates writes into a temporary file (`tempfile::tempfile()`) and fixes the length at an **explicit `flush`**, then sends it as one PUT.
+  This is because `size_hint` cannot be relied on and chunked transfer cannot be used. Progress is the number of bytes sent, and cancellation is checked at the boundary of each 64 KiB block.
+- **Nothing is sent on `Drop`**. If an empty body were sent on a route aborted before writing, the existing file to be overwritten would become 0 bytes.
+- The split upload (`upload_create` / `upload_write` / `upload_save`) is not used (out of scope, §9).
 
-### 7.4 ポリシー hook の宣言値
+### 7.4 Declared values of the policy hooks
 
-| hook | 値 | 理由 |
+| hook | Value | Reason |
 | --- | --- | --- |
-| `requires_create_before_write` | `true` | ID 系。`{親}/{名前}` を綴っても有効な id にならないので、書き込み前に `create_file` で実 id を得る（`open_write` は既存 fileid への上書き） |
-| `supports_exclusive_create` | `true` | `create_file` は `renameifexists=1` で別名に逃がし、別名になったら片付けて断るので、既存の実体を変えない（#2627） |
-| `copies_folders` | `false` | `copyfolder` は `toname` を無視し同名フォルダーへ中身を混ぜる。共通層が器の作成＋配下 1 件ずつのコピーに置き換える |
-| `deletes_permanently` | `false` | `deletefile` / `deletefolderrecursive` はごみ箱行き |
-| `trashes_restorably` | `false` | ごみ箱の一覧・復元 API は OAuth トークンでは 1000 で使えない。`trash_one` / `untrash_one` は実装しない |
-| `timestamp_change_support` | `ModifiedOnly` | 更新日時だけ変えられる（自己コピー）。作成日時を指定の値にする操作は宣言しない（自己コピーでは `stat` の作成日時を `ctime` で渡し直して保つだけ） |
-| `server_side_ops_preserve_modified_time` | `false`（既定） | `copyfile` は `mtime` を載せないと modified がコピー時刻になるので、出所の日時を引いて載せる。改名・移動は日時を使わない（§8） |
-| `set_attributes` | `Err(Unsupported)` | pCloud に属性の概念が無い |
-| `name_equivalence` | `Exact` | 大文字小文字を区別する |
-| `base_url()` | 空文字 | リージョンは `api_call` が決める（§1.2 / §4） |
+| `requires_create_before_write` | `true` | An ID-based service. Spelling `{parent}/{name}` does not give a valid id, so the real id is obtained with `create_file` before writing (`open_write` overwrites an existing fileid) |
+| `supports_exclusive_create` | `true` | `create_file` escapes to another name with `renameifexists=1`, and if it became another name it cleans up and refuses, so it does not change an existing entity (#2627) |
+| `copies_folders` | `false` | `copyfolder` ignores `toname` and mixes the contents into a folder of the same name. The shared layer replaces it with creating the container plus copying what is under it one item at a time |
+| `deletes_permanently` | `false` | `deletefile` / `deletefolderrecursive` go to the trash |
+| `trashes_restorably` | `false` | The trash's listing and restore APIs cannot be used with an OAuth token (1000). `trash_one` / `untrash_one` are not implemented |
+| `timestamp_change_support` | `ModifiedOnly` | Only the modified time can be changed (self-copy). An operation that sets the creation time to a given value is not declared (a self-copy only keeps it by passing `stat`'s creation time again as `ctime`) |
+| `server_side_ops_preserve_modified_time` | `false` (default) | Without `mtime`, `copyfile` makes the modified time the time of the copy, so the source's time is fetched and attached. Rename and move do not use the time (§8) |
+| `set_attributes` | `Err(Unsupported)` | pCloud has no concept of attributes |
+| `name_equivalence` | `Exact` | Case-sensitive |
+| `base_url()` | Empty string | `api_call` decides the region (§1.2 / §4) |
 
-### 7.5 非同期とスレッド
+### 7.5 Async and threads
 
-HTTP の async は Tokio で同期の `FileSystem` 契約へ橋渡しする。`open_read` / `open_write` / `resolve_virtual_path` の同期入口は
-`block_on_async`、ダウンロードは `spawn_streaming_download`（専用スレッド＋自前の単一スレッド Tokio ランタイム）、アップロードの flush は
-`block_on_async`。いずれも UI スレッドでは実行しない（ジョブスレッド）。
+The async side of HTTP is bridged to the synchronous `FileSystem` contract with Tokio. The synchronous entries of `open_read` / `open_write` / `resolve_virtual_path` use
+`block_on_async`, the download uses `spawn_streaming_download` (a dedicated thread plus its own single-threaded Tokio runtime), and the upload's flush uses
+`block_on_async`. None of them runs on the UI thread (they run on a job thread).
 
 ---
 
-## 8. 実測で分かった落とし穴
+## 8. Pitfalls found by measurement
 
-2026-10-20、実アカウント（US）。文書や常識と異なるものを含む。
+2026-10-20, a real account (US). Includes things that differ from the documentation and from common sense.
 
-| 項目 | 実測 | 対処 |
+| Item | Measurement | Handling |
 | --- | --- | --- |
-| エラーの返し方 | 常に HTTP 200。本文の `result` で判定 | `api_call` で `result` を見る。HTTP ステータスだけで判定しない（テスト `result_nonzero_on_http_200_is_error`） |
-| リージョン違い | 正しいトークンでも他方のホストは 2094 | §4 の解決規則 |
-| `renamefile` | **同名の既存ファイルを黙って上書きする**（応答に `deletedfileid`）。**`noover=1` を付けると 2004 で止まる**（文書に無いが実測で効く） | rename / move に常に `noover=1`（テスト `rename_sends_noover` / `move_sends_noover`） |
-| `renamefolder` | 同名があると 2004（`noover=1` も付けておく） | 同上 |
-| `copyfile` | `noover=1` で既存があれば 2004。付けないと上書き。`mtime` 無しのコピーは modified=今 | `noover=1` と、出所の更新日時を `mtime` で載せる |
-| `copyfolder` | **`toname` を無視し、同名フォルダーがあると中身を混ぜる** | 使わない。`copies_folders() == false` で `copy_tree` に任せる |
-| `uploadfile` | **同名があれば同じ fileid のまま上書き**（中身・modified・created が新しくなる）。`renameifexists=1` で上書きせず `a (2).txt` のような別名で作る。`mtime` を付けると modified（と created）がその値になる。応答の `metadata` / `fileids` は**配列** | `create_file` は `renameifexists=1`＋別名なら片付けて断る。`open_write` は同名上書きを利用して同じ fileid を保つ |
-| 本文 | multipart でなく生バイト。`Content-Length` 必須。**長さ 0 の `PUT` は約 2 分応答が無い** → 0 バイトは空のファイル部の multipart `POST` | §7.3 |
-| 名前 | **大文字小文字を区別する**（`a.txt` と `A.TXT`、`dirA` と `DIRA` が同じフォルダーに共存）。UTF-8 はそのまま往復。`/` は 2001、`:` `*` は通る | `NameEquivalence::Exact` |
-| `listfolder` | ページング無し（全件一括）。存在しない folderid は 2005 | カーソルは常に `None` |
-| `getfilelink` | `{hosts, path, expires}`。`https://<hosts[0]><path>` を**認証ヘッダー無し**で GET すると本体。`Range` に 206 | `reader.rs` |
-| 自分自身への `copyfile` | `fileid=X&tofolderid=<親>&toname=<自分の名前>&mtime=T` で **modified を T に変えられる**（fileid は変わらない）。**`ctime` を渡さないと created が今になる** → `stat` で得た作成日時を `ctime` で渡し直すと保たれる（2026-10-21 実測。PR #2747 レビュー P2）。`noover` を付けると自分と衝突して 2004 | `update_modified_time` |
-| 改名での modified | 改名で modified は変わらない | `rename` / `move_one` は `modified` 引数を使わない（`ModifiedOnly` 宣言で出所日時を引かれても無視する） |
-| 削除 | `deletefile` / `deletefolderrecursive` はごみ箱行き（成功は result 0、再削除は 2009）。`deletefolder` は空でなければ 2006 | 削除は `deletes_permanently() == false` |
-| ごみ箱 API | `trash_list` / `listtokens` などは **OAuth トークンでは 1000** で使えない | ごみ箱からの復元は対象外 |
-| `userinfo` の項目 | 文書の `uid` は実際は `userid` | 表示には `email` のみ使う |
-| ID | フォルダー `metadata.id = "d<folderid>"`、ファイル `"f<fileid>"`。ルートは `folderid=0`・`id="d0"`・`name="/"` | `pcloud://d…` / `pcloud://f…` |
+| How errors are returned | Always HTTP 200. Judged by the body's `result` | `api_call` looks at `result`. The HTTP status alone is not used to judge (test `result_nonzero_on_http_200_is_error`) |
+| Wrong region | Even a correct token gets 2094 on the other host | The resolution rule of §4 |
+| `renamefile` | **Silently overwrites an existing file of the same name** (`deletedfileid` in the response). **With `noover=1` it stops with 2004** (not in the documentation, but it works as measured) | Always `noover=1` on rename / move (tests `rename_sends_noover` / `move_sends_noover`) |
+| `renamefolder` | 2004 if the same name exists (`noover=1` is attached too) | Same as above |
+| `copyfile` | With `noover=1`, 2004 if one exists. Without it, it overwrites. A copy without `mtime` has modified = now | `noover=1`, and attach the source's modified time as `mtime` |
+| `copyfolder` | **Ignores `toname`, and mixes the contents if a folder of the same name exists** | Not used. `copies_folders() == false` leaves it to `copy_tree` |
+| `uploadfile` | **If the same name exists, it overwrites with the same fileid** (the content, modified and created become new). With `renameifexists=1` it does not overwrite but creates under another name such as `a (2).txt`. With `mtime`, modified (and created) becomes that value. The response's `metadata` / `fileids` are **arrays** | `create_file` uses `renameifexists=1` and, if it became another name, cleans up and refuses. `open_write` uses the same-name overwrite to keep the same fileid |
+| Body | Raw bytes, not multipart. `Content-Length` is required. **A zero-length `PUT` gets no response for about 2 minutes** → for 0 bytes, a multipart `POST` with an empty file part | §7.3 |
+| Names | **Case-sensitive** (`a.txt` and `A.TXT`, `dirA` and `DIRA` coexist in the same folder). UTF-8 round-trips as is. `/` is 2001, and `:` `*` pass | `NameEquivalence::Exact` |
+| `listfolder` | No paging (everything at once). A nonexistent folderid is 2005 | The cursor is always `None` |
+| `getfilelink` | `{hosts, path, expires}`. A GET of `https://<hosts[0]><path>` **without an authentication header** returns the body. `Range` gets 206 | `reader.rs` |
+| `copyfile` onto itself | `fileid=X&tofolderid=<parent>&toname=<its own name>&mtime=T` **can change modified to T** (the fileid does not change). **Without `ctime`, created becomes now** → passing the creation time obtained with `stat` again as `ctime` keeps it (measured 2026-10-21. PR #2747 review P2). With `noover` it collides with itself and gets 2004 | `update_modified_time` |
+| Modified time on rename | Rename does not change modified | `rename` / `move_one` do not use the `modified` argument (even if the source time is fetched because of the `ModifiedOnly` declaration, it is ignored) |
+| Delete | `deletefile` / `deletefolderrecursive` go to the trash (success is result 0, deleting again is 2009). `deletefolder` is 2006 if not empty | Deletion is `deletes_permanently() == false` |
+| Trash API | `trash_list` / `listtokens` and the like **cannot be used with an OAuth token (1000)** | Restoring from the trash is out of scope |
+| Fields of `userinfo` | The documentation's `uid` is actually `userid` | Only `email` is used for display |
+| ID | Folder `metadata.id = "d<folderid>"`, file `"f<fileid>"`. The root is `folderid=0`, `id="d0"`, `name="/"` | `pcloud://d…` / `pcloud://f…` |
 
 ---
 
-## 9. 対象外
+## 9. Out of scope
 
-次は実装していない（または実機で使えない）。
+The following are not implemented (or cannot be used on a real account).
 
-- **Crypto**（暗号化フォルダー）
-- **共有リンク**（`pcloud` の公開リンク・招待）
-- **ごみ箱からの復元**（OAuth トークンではごみ箱 API が 1000 で使えない）
-- **サーバー側検索**（`supports_search` は偽。再帰走査のまま）
-- **ブラウザーで開く**（`browser_url`）、**クリップボードの Web URL**（`path_text` の Web URL 合成。pCloud の Web URL は未実測で、
-  アドレスバー表記へのフォールバックのまま）
-- **分割アップロード**（`upload_create` / `upload_write` / `upload_save`）。一時ファイルへ溜めて 1 回の PUT で送る
+- **Crypto** (encrypted folders)
+- **Sharing links** (`pcloud` public links and invitations)
+- **Restoring from the trash** (the trash API cannot be used with an OAuth token, 1000)
+- **Server-side search** (`supports_search` is false. Recursive traversal remains)
+- **Open in browser** (`browser_url`) and **web URL on the clipboard** (synthesizing a web URL in `path_text`. pCloud's web URL has not been measured,
+  so it stays as the fallback to the address bar notation)
+- **Split upload** (`upload_create` / `upload_write` / `upload_save`). Data is accumulated into a temporary file and sent as one PUT
 
 ---
 
-## 10. 設定
+## 10. Settings
 
-`config.toml` の `[pcloud]` は `enabled` だけ（既定は非表示）。ログインは［ネットワーク］メニューの「pCloud ログイン」から。
-資格情報の設定は不要。詳細は [configuration.md](../operations/configuration.md)。
+`[pcloud]` in `config.toml` has only `enabled` (hidden by default). Sign-in is from "Sign in to pCloud" in the Network menu.
+No credential setup is needed. For details see [configuration.md](../operations/configuration.md).

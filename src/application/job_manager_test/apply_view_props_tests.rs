@@ -1,7 +1,8 @@
-//! 表示設定のサブツリー一括適用（#485）の走査ジョブ `ApplyViewPropsJob`。
+//! `ApplyViewPropsJob`, the scan job for applying view settings to a whole subtree (#485).
 //!
-//! 起点の可否（`supports_apply_view_props`）は起点しか見ないので、走査の途中で並ぶ
-//! ファイルシステムでない Shell 名前空間（PC 等）へ降りないことをジョブの側で縛る（#2298）。
+//! Whether the origin is eligible (`supports_apply_view_props`) looks only at the origin, so the job
+//! itself pins down that it does not descend into Shell namespaces that are not file systems (PC
+//! and the like) lined up in the middle of the scan (#2298).
 
 use super::super::*;
 use crate::domain::file_system::{FileItem, FileType};
@@ -41,8 +42,9 @@ fn dir_item(name: &str, path: &str) -> FileItem {
     )
 }
 
-/// `shell:Desktop` のように FS ビットの立つ Shell の直下に PC が並んでも、PC へは降りない
-/// （降りると子のドライブから全ドライブを走査する）。実フォルダーの子へは従来どおり降りる。
+/// Even when PC is lined up directly under a Shell that has the FS bit set, such as
+/// `shell:Desktop`, it does not descend into PC (descending would scan every drive via the child
+/// drives). It descends into the children of real folders as before.
 #[test]
 fn walk_does_not_descend_into_a_non_filesystem_shell_child() {
     let start = VirtualPath::from_string("shell:Desktop");
@@ -69,6 +71,6 @@ fn walk_does_not_descend_into_a_non_filesystem_shell_child() {
     assert_eq!(
         keys,
         vec![VirtualPath::from_string(r"C:\desk\work").to_canonical_url()],
-        "PC とその子（ドライブ）は収集しない"
+        "PC and its children (drives) are not collected"
     );
 }

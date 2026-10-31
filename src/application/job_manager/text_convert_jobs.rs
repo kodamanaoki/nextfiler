@@ -1,22 +1,31 @@
-//! テキストの文字コード・改行コードの分析ジョブと一括変換ジョブ（#1369）。
+//! The job that analyzes the character encoding and line endings of text, and the job that
+//! converts them in bulk (#1369).
 //!
-//! 判定・復号・符号化そのものは [`crate::application::text_convert`] の純関数が担う。ここは
-//! ジョブの器——FS の読み書き・`.bak` の確保・進捗とキャンセル・部分失敗の集計——に徹する。
+//! The detection, decoding and encoding themselves are done by the pure functions of
+//! [`crate::application::text_convert`]. This file sticks to the job's container — reading and
+//! writing the FS, reserving the `.bak`, progress and cancellation, and aggregating partial
+//! failures.
 //!
-//! # 書き換えの手順（元を壊さない順）
+//! # The rewrite procedure (in an order that does not destroy the original)
 //!
-//! 1. 全体を読み、変換後のバイト列を**先に**組む（表せない文字・読めないバイト列はここで
-//!    失敗する。元には触れていない）。
-//! 2. 元のバイト列を `.bak` へ書く。`.bak` の名前は `create_file` の排他的な確保で決める
-//!    （既存の `.bak` は決して上書きしない。空き名が出るまで `(2)` `(3)` …と進む）。
-//! 3. [`open_overwrite_existing`](crate::domain::file_system::WritableFileSystem::open_overwrite_existing)
-//!    で元を置き換える。**open の失敗**は元がまだ無傷なので `.bak` を片付ける。**open 後の書き込みの
-//!    失敗**は元が壊れた可能性があるので、利用者が `keep_backup` を外していても `.bak` を残す。
+//! 1. Read the whole file and build the converted byte sequence **first** (characters that cannot
+//!    be represented and byte sequences that cannot be read fail here. The original has not been
+//!    touched).
+//! 2. Write the original bytes to a `.bak`. The name of the `.bak` is decided by an exclusive
+//!    reservation with `create_file` (an existing `.bak` is never overwritten; it advances
+//!    through `(2)`, `(3)`, … until a free name comes out).
+//! 3. Replace the original with
+//!    [`open_overwrite_existing`](crate::domain::file_system::WritableFileSystem::open_overwrite_existing).
+//!    A **failure of the open** leaves the original intact, so the `.bak` is cleaned up. A
+//!    **failure of the write after the open** may have damaged the original, so the `.bak` is kept
+//!    even if the user turned off `keep_backup`.
 //!
-//! 変更なしの項目は読むだけで、`.bak` も作らず書きもしない（mtime を動かさない）。
+//! An unchanged item is only read: no `.bak` is created and nothing is written (the mtime is not
+//! moved).
 //!
-//! 作成は排他的な新規作成を保証できる FS だけ（チェックサムファイルの作成と同じ理由。
-//! [`WritableFileSystem::supports_exclusive_create`](crate::domain::file_system::WritableFileSystem::supports_exclusive_create)）。
+//! The creation is limited to FSs that can guarantee an exclusive create (the same reason as the
+//! creation of a checksum file;
+//! [`WritableFileSystem::supports_exclusive_create`](crate::domain::file_system::WritableFileSystem::supports_exclusive_create)).
 
 use super::file_op;
 use super::jobs::{FileJob, JobContext, JobLane, bulk_change_result, report_named_item_progress};
@@ -35,42 +44,47 @@ use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
-/// 空き名を探す `.bak` の候補数の上限。
+/// The upper limit on the number of `.bak` candidates tried while looking for a free name.
 const BAK_NAME_ATTEMPTS: usize = 1000;
 
-/// 1 ファイルの分析結果。
+/// The analysis result of one file.
 #[derive(Clone, Debug)]
 pub struct AnalyzedText {
     pub target: HashTarget,
     pub detection: Detection,
-    /// 先頭 [`SAMPLE_BYTES`] までの生バイト列。変換元を選び直したときの「冒頭」列の復号に使う。
+    /// The raw bytes up to the first [`SAMPLE_BYTES`]. Used to decode the "head" column when the
+    /// conversion source is chosen again.
     pub sample: Vec<u8>,
-    /// 読めなかった（`detection.exclusion == Some(Unreadable)`）ときの理由。表示時に解決する
-    /// ため文言でなくキーと引数のまま運ぶ（`ErrorDetail` の規約）。
+    /// The reason when it could not be read (`detection.exclusion == Some(Unreadable)`). It is
+    /// resolved at display time, so it is carried as a key and arguments rather than as wording
+    /// (the convention of `ErrorDetail`).
     pub error: Option<ErrorDetail>,
 }
 
-/// 変換する 1 ファイルと、それを読む文字コード。
+/// One file to convert, and the character encoding to read it with.
 #[derive(Clone, Debug)]
 pub struct ConvertItem {
     pub target: HashTarget,
     pub source: TextEncoding,
 }
 
-/// 変換ジョブの途中経過と結果。エラーで終わっても、そこまでの分は書いてある。
+/// The progress and result of a convert job. Even when it ends with an error, the part done so far
+/// has been written.
 #[derive(Default, Debug, Clone)]
 pub struct ConvertTextOutcome {
-    /// 書き換えた項目の表示名。
+    /// Display names of the items that were rewritten.
     pub converted: Vec<String>,
-    /// 出力が元と同じで書かなかった項目の表示名。
+    /// Display names of the items that were not written because the output was the same as the
+    /// original.
     pub unchanged: Vec<String>,
-    /// 残した `.bak` の名前。
+    /// Names of the `.bak` files that were kept.
     pub backups: Vec<String>,
-    /// 書き込み途中の失敗で、`keep_backup = false` でも残した `.bak` の名前。
+    /// Names of the `.bak` files that were kept even with `keep_backup = false`, because of a
+    /// failure in the middle of writing.
     pub preserved_backups: Vec<String>,
 }
 
-/// 上限 +1 バイトまで読み、超えたら `None`。
+/// Reads up to the limit + 1 byte, and returns `None` if it is exceeded.
 fn read_limited(fs: &dyn FileSystem, path: &Path) -> Result<Option<Vec<u8>>, AppError> {
     let mut reader = fs.open_read(path)?;
     let mut bytes = Vec::new();
@@ -82,17 +96,20 @@ fn read_limited(fs: &dyn FileSystem, path: &Path) -> Result<Option<Vec<u8>>, App
     Ok((bytes.len() as u64 <= TEXT_CONVERT_MAX_BYTES).then_some(bytes))
 }
 
-/// 文字コードと改行コードを調べるだけのジョブ（読み取りのみ）。
+/// The job that only examines the character encoding and line endings (read-only).
 ///
-/// 読み取りしかしないので `Concurrent` レーン。**キャンセル以外で `Err` を返さない**——
-/// 読めないファイルは結果の行（`Unreadable`）に畳み、他の結果を捨てない。
+/// It only reads, so it is in the `Concurrent` lane. **It never returns `Err` except for
+/// cancellation** — a file that cannot be read is folded into a row of the results (`Unreadable`),
+/// and the other results are not thrown away.
 pub struct AnalyzeTextJob {
     pub items: Vec<HashTarget>,
     pub fs: Arc<dyn FileSystem>,
-    /// BOM も UTF-8 の妥当性も無い本文を読む候補。投入する側がシステムの ANSI コードページから
-    /// 決めて渡す（application 層は `GetACP` を引かない）。
+    /// The candidate for reading a body that has neither a BOM nor valid UTF-8. The submitting
+    /// side decides it from the system's ANSI code page and passes it in (the application layer
+    /// does not call `GetACP`).
     pub ansi: TextEncoding,
-    /// 入力と同じ順で書かれる。キャンセルされたときは処理済みの分まで。
+    /// Written in the same order as the input. When canceled, it holds up to the part already
+    /// processed.
     pub outcome: Arc<Mutex<Vec<AnalyzedText>>>,
 }
 
@@ -106,7 +123,7 @@ impl AnalyzeTextJob {
                 error,
             })
         };
-        // 一覧のサイズは古いことがあるが、明らかに大きいものは開きもしない。
+        // The size from the list can be stale, but an obviously large one is not even opened.
         if item.size > TEXT_CONVERT_MAX_BYTES {
             return excluded(Exclusion::TooLarge, Vec::new(), None);
         }
@@ -123,7 +140,10 @@ impl AnalyzeTextJob {
             Ok(None) => excluded(Exclusion::TooLarge, Vec::new(), None),
             Err(AppError::OperationCancelled) => Err(AppError::OperationCancelled),
             Err(e) => {
-                log::warn!("テキストの分析で読めない: {}: {e}", item.path.display());
+                log::warn!(
+                    "Cannot read for text analysis: {}: {e}",
+                    item.path.display()
+                );
                 excluded(Exclusion::Unreadable, Vec::new(), Some(e.as_detail()))
             }
         }
@@ -170,21 +190,25 @@ impl FileJob for AnalyzeTextJob {
     }
 }
 
-/// 文字コード・改行コードを変換して元のファイルを書き換えるジョブ。
+/// The job that converts the character encoding and line endings and rewrites the original file.
 ///
-/// 手順と理由はモジュールドキュメント。失敗した項目は飛ばして続行し、集計して返す
-/// （[`bulk_change_result`]）。接続そのものを失ったら残りは試さず、変換できなかった項目に含める。
+/// The procedure and the reasons are in the module documentation. An item that fails is skipped
+/// and the job continues, and the failures are aggregated and returned ([`bulk_change_result`]). If
+/// the connection itself is lost, the rest are not tried and are included in the items that could
+/// not be converted.
 pub struct ConvertTextJob {
     pub items: Vec<ConvertItem>,
     pub fs: Arc<dyn FileSystem>,
     pub target: TargetEncoding,
     pub eol: EolTarget,
-    /// 成功した項目の `.bak` を残すか。書き込み途中で失敗した項目の `.bak` は、これに関係なく残す。
+    /// Whether to keep the `.bak` of an item that succeeded. The `.bak` of an item that failed in
+    /// the middle of writing is kept regardless of this.
     pub keep_backup: bool,
     pub outcome: Arc<Mutex<ConvertTextOutcome>>,
 }
 
-/// `.bak` を確保する。`create_file` が `AlreadyExists` を返す間は次の候補へ進み、既存を上書きしない。
+/// Reserves a `.bak`. While `create_file` returns `AlreadyExists` it advances to the next
+/// candidate, and it never overwrites an existing one.
 fn reserve_backup(
     w: &dyn WritableFileSystem,
     parent: &Path,
@@ -206,7 +230,7 @@ fn reserve_backup(
 }
 
 impl ConvertTextJob {
-    /// 1 項目を変換する。書き換えたら `true`、変更なしなら `false`。
+    /// Converts one item. Returns `true` if it was rewritten, `false` if nothing changed.
     fn convert_one(
         &self,
         w: &dyn WritableFileSystem,
@@ -236,7 +260,7 @@ impl ConvertTextJob {
             return Err(e);
         }
 
-        // open の失敗は元が無傷なので `.bak` を片付ける。
+        // A failure of the open leaves the original intact, so clean up the `.bak`.
         let mut writer = match w.open_overwrite_existing(path) {
             Ok(writer) => writer,
             Err(e) => {
@@ -244,7 +268,8 @@ impl ConvertTextJob {
                 return Err(e);
             }
         };
-        // ここから先の失敗は元が壊れた可能性がある。`.bak` が唯一の復元手段なので必ず残す。
+        // A failure from here on may have damaged the original. The `.bak` is the only means of
+        // restoring it, so always keep it.
         let written = writer
             .write_all(&output)
             .and_then(|()| writer.flush())
@@ -271,8 +296,9 @@ impl FileJob for ConvertTextJob {
 
     fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
         let w = writable(self.fs.as_ref())?;
-        // `.bak` は `create_file` で確保したものだけを自分の物として扱う。既存を拒否する
-        // `create_file` でしか成り立たないので、宣言の無い FS では始めない。
+        // Treat only a `.bak` reserved with `create_file` as our own. This holds only with a
+        // `create_file` that rejects an existing item, so do not start on an FS that does not
+        // declare it.
         if !w.supports_exclusive_create() {
             return Err(AppError::Unsupported);
         }
@@ -292,10 +318,14 @@ impl FileJob for ConvertTextJob {
                 Ok(false) => outcome.unchanged.push(item.target.name.clone()),
                 Err(e) => {
                     let lost = crate::domain::connection_provider::is_connection_lost(&e);
-                    log::warn!("テキストの変換に失敗: {}: {e}", item.target.path.display());
+                    log::warn!(
+                        "Failed to convert text: {}: {e}",
+                        item.target.path.display()
+                    );
                     failures.push((item.target.name.clone(), e));
                     if lost {
-                        // 接続そのものを失った。残りを 1 件ずつ再接続・再認証させない。
+                        // The connection itself was lost. Do not make the rest reconnect and
+                        // re-authenticate one by one.
                         untried = self.items[i + 1..]
                             .iter()
                             .map(|it| it.target.name.clone())
@@ -305,10 +335,12 @@ impl FileJob for ConvertTextJob {
                 }
             }
         }
-        // 実体を書き換えた（書き換えの途中で失敗したものを含む）ことを、成否と独立して完了通知へ
-        // 載せる。部分失敗・キャンセルで `Err` に終わっても、履歴に記録が積まれ古い Redo が
-        // 捨てられるようにするため——積まないと直後の `Z` が一つ前の無関係な操作を取り消し、
-        // 古い Redo が書き換え済みの実体へ当たる（`UndoController::has_mutation_evidence`）。
+        // Put the fact that entities were rewritten (including those that failed in the middle of
+        // the rewrite) into the completion notification, independent of success or failure. This is
+        // so that even when the job ends with `Err` through a partial failure or cancellation, the
+        // record is pushed onto the history and the old Redo is discarded — without pushing it, the
+        // next `Z` would undo the unrelated previous operation, and the old Redo would hit the
+        // already rewritten entity (`UndoController::has_mutation_evidence`).
         let changed_any = !outcome.converted.is_empty() || !outcome.preserved_backups.is_empty();
         *ctx.transfer_undo.borrow_mut() = Some(crate::application::job_manager::TransferUndoInfo {
             changed_any,

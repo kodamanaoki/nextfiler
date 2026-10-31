@@ -1,107 +1,128 @@
-//! 集中複写 / 集中移動でマークしたフォルダーの配下全階層を集める（#1984）。
+//! Collects every level under a folder marked for flatten copy / flatten move (#1984).
 //!
-//! #1479 で入ったのは**配置だけ**——一覧が載せた所在を名前の頭へ畳む形で、畳むのは
-//! トップレベル項目の名前だけだった。マークしたフォルダーは `src_a_img` と改名されるが、
-//! 配下は元の階層のまま運ばれる。あふw の「集中複写・集中移動」の主な使い方（普通の
-//! フォルダー一覧でフォルダーをマークして中身を集める）はそれではできない。
+//! What #1479 brought in was **the placement only** — a form that folds the location the list
+//! carries into the head of the name, and what it folded was only the name of the top-level item.
+//! A marked folder is renamed to `src_a_img`, but what is under it is carried with its original
+//! hierarchy. The main use of AFxW's "flatten copy / flatten move" (marking a folder in an ordinary
+//! folder list and gathering its contents) cannot be done with that.
 //!
-//! # なぜグループ分けの前で展開するのか
+//! # Why expand before the grouping
 //!
-//! 「降りる」を [`copy_one_item`](crate::application::job_manager) の中に書くと、
-//! **ローカル同士のネイティブ転送を通らない**。同一インスタンスの転送は
-//! `copy_items_partial`（`IFileOperation`）へトップレベル項目のまま渡るので、器を作らずに
-//! 配下を撒く判断がシェルの内側に届かない。降ろせるのは
-//! [`group_transfer_items`](super::jobs::group_transfer_items) より**前**、ジョブの入口だけ。
+//! If the "descend" were written inside [`copy_one_item`](crate::application::job_manager), it
+//! would **not go through the native transfer between locals**. A transfer within the same
+//! instance is handed to `copy_items_partial` (`IFileOperation`) as top-level items, so the
+//! decision to scatter what is under a folder without creating a container does not reach the
+//! inside of the shell. The descent can only be done **before**
+//! [`group_transfer_items`](super::jobs::group_transfer_items), at the entrance of the job.
 //!
-//! ここで展開すると、以降の項目は**すべてファイル**になり、畳んだ名前は既存の
-//! [`TransferSource::dest_name`] にそのまま乗る（トップレベル項目の改名は #1479 が
-//! 両経路で通してある）。つまりネイティブ / ストリーミングのどちらも 1 行も変えなくてよい。
+//! Once expanded here, the items from then on are **all files**, and the folded name rides on the
+//! existing [`TransferSource::dest_name`] as is (the renaming of top-level items was passed
+//! through both routes by #1479). That is, neither the native nor the streaming route needs to
+//! change by even one line.
 //!
-//! # 決めたこと
+//! # What was decided
 //!
-//! - **起点はマークしたフォルダーの親**（＝一覧の起点）。フォルダー自身の名前が畳んだ名前の
-//!   頭に残るので、`img/a/x.png` と `doc/a/x.png` を同時にマークしても衝突しない。
-//! - **サブフォルダー自身は項目にしない。** 集めるのはファイルなので、空のフォルダーは
-//!   宛先に現れない。
-//! - **空になった出所フォルダーは、移動では消す（#2029）。** 原語は
-//!   [`WritableFileSystem::remove_empty_dir`]（空でなければ失敗する。持たない FS は既定で
-//!   何もしない）。開いたフォルダーを [`OpenedSource`] として持ち帰り、`MoveJob` が運び終えた
-//!   あとに深い順で試す。空でない（列挙が返さなかった子・スキップした子・運べなかった子が
-//!   残っている）フォルダーは原語が失敗するので残る。列挙に失敗したフォルダーと reparse point
-//!   の起点は対象にしない。copy では出所が残るのが正しいので呼ばない。Undo は
-//!   `ensure_dest_subdir` が中間フォルダーを作り直すので影響を受けない。
-//! - **降下した move も可逆**（#2030 / #2033）。判断は投入側から記録側へ移った——投入側は降下の
-//!   有無に関わらず `selection_src_parent` をそのまま渡し、記録側（`build_transfer_record` /
-//!   `build_partial_transfer_record`）が `PendingTransfer::descended` を見て、`TransferUndoInfo`
-//!   の [`DescendedPlacement`] から `OperationRecord::Move::undo_placements`（宛先パス →
-//!   戻し先の相対階層と元の名前）を導く。配置はここ（`expand_descended`）が展開時に FS から
-//!   返された**実名**で組む——実績パスの綴りを割って導く形と違い、パーセントエンコード済みの
-//!   URL（SharePoint / OneDrive / Dropbox）でもフラット id（Google Drive / Box）でも同じ経路で
-//!   扱える。**導けなければ今までどおり `Opaque`**（`origin_of` が `None` を返す場合。理由は
-//!   同関数の doc を参照）。copy は生成物をごみ箱送りするだけなので、この変更に関わらず
-//!   展開後も可逆のまま。
-//! - **一覧（#1904）からの再試行も降下のまま**。展開でトップレベルが入れ替わるので、
-//!   ジョブが実際に扱った項目列を `TransferReport::sources` で持ち帰り、降りなかった行には
-//!   畳み済み接頭辞（[`folded_prefix`]）を添える。どちらも欠けると再試行が壊れる
-//!   ——前者が無いと展開後のファイルの行が owner を引き当てられずに黙って落ち、後者が
-//!   無いと再試行した枝が接頭辞を失う（PR#2027 の再レビュー）。
+//! - **The origin is the parent of the marked folder** (= the origin of the list). The name of the
+//!   folder itself remains at the head of the folded name, so marking `img/a/x.png` and
+//!   `doc/a/x.png` at the same time does not collide.
+//! - **A subfolder itself does not become an item.** What is gathered is files, so an empty folder
+//!   does not appear at the destination.
+//! - **A source folder that became empty is deleted in a move (#2029).** The primitive is
+//!   [`WritableFileSystem::remove_empty_dir`] (it fails if the folder is not empty; an FS that has
+//!   none does nothing by default). The opened folders are brought back as [`OpenedSource`], and
+//!   after `MoveJob` has finished carrying, it tries them in deepest-first order. A folder that is
+//!   not empty (a child the enumeration did not return, a skipped child, or a child that could not
+//!   be carried remains) is left because the primitive fails. A folder whose enumeration failed and
+//!   an origin that is a reparse point are not targets. For a copy, the source correctly remains, so it
+//!   is not called. Undo is unaffected because `ensure_dest_subdir` recreates the intermediate
+//!   folders.
+//! - **A move with descent is also reversible** (#2030 / #2033). The decision moved from the
+//!   submitting side to the recording side — the submitting side passes `selection_src_parent` as
+//!   is regardless of whether there is a descent, and the recording side (`build_transfer_record` /
+//!   `build_partial_transfer_record`) looks at `PendingTransfer::descended` and derives
+//!   `OperationRecord::Move::undo_placements` (destination path → the relative hierarchy of the
+//!   restore destination and the original name) from the [`DescendedPlacement`] of
+//!   `TransferUndoInfo`. The placement is built here (`expand_descended`) at expansion time from
+//!   the **real names** the FS returned — unlike a form that splits the spelling of the results
+//!   path to derive it, a percent-encoded URL (SharePoint / OneDrive / Dropbox) and a flat id
+//!   (Google Drive / Box) are handled by the same route. **If it cannot be derived, it is `Opaque`
+//!   as before** (when `origin_of` returns `None`; see the doc of that function for the reason). A
+//!   copy only sends its products to the Recycle Bin, so it stays reversible after the expansion
+//!   regardless of this change.
+//! - **A retry from the list (#1904) also stays a descent.** The expansion replaces the top level,
+//!   so the list of items the job actually handled is brought back in `TransferReport::sources`,
+//!   and rows that were not descended get the folded prefix ([`folded_prefix`]) attached. If either
+//!   is missing the retry breaks — without the former, the rows of the expanded files cannot find
+//!   their owner and are silently dropped, and without the latter the retried branch loses its
+//!   prefix (the re-review of PR#2027).
 //!
-//! # 引き上げも同じ入口で展開する（#1439）
+//! # Lift is also expanded at the same entrance (#1439)
 //!
-//! 「サブフォルダー内容の引き上げ」（選択したフォルダーの直下の子をそのまま 1 段上へ move し、
-//! 空になった器を消す）は [`Descend::Flatten`] と同じ入口（`group_transfer_items` の前）で
-//! 展開するが、違いは 3 つ——**1 段だけ降りる**（配下全階層は降りない）、**名前を畳まない**
-//! （`dest_name` は付けない）、**サブフォルダーは階層ごと 1 項目**（`Flatten` はファイルへ展開
-//! するがサブフォルダー自身は項目にしない）。器は深さ 0 の [`OpenedSource`] としてだけ持ち帰る
-//! ——直下の子は展開しないので、これより深い `OpenedSource` は積まない。
+//! The "lift the contents of a subfolder" (move the direct children of the selected folder as they
+//! are up by one level, and delete the container that became empty) is expanded at the same
+//! entrance as [`Descend::Flatten`] (before `group_transfer_items`), but with three differences —
+//! it **descends only one level** (not every level under it), it **does not fold the name** (no
+//! `dest_name` is attached), and **a subfolder is one item with its whole hierarchy** (`Flatten`
+//! expands into files but does not make the subfolder itself an item). The container is brought
+//! back only as an [`OpenedSource`] of depth 0 — the direct children are not expanded, so no
+//! `OpenedSource` deeper than this is pushed.
 //!
 //! [`WritableFileSystem`]: crate::domain::file_system::WritableFileSystem
 //!
-//! # #2229 マスクによる範囲指定
+//! # #2229 Scoping by a mask
 //!
-//! 保持フィルター（#1347）の照合語を、フォルダーを選んだコピー / 移動の「配下の列挙」にも
-//! 効かせる（[`TransferSource::subtree`]）。ここで（`copy_one_item` の中や FS 実装の中でなく）
-//! 展開する理由は [`Descend`] と同じ——**ネイティブ転送（`IFileOperation`）もこの絞り込みを
-//! 通る**必要があるので、`group_transfer_items` より前で個々のファイル項目へ分解しておくしか
-//! ない。
+//! The matching words of the held filter (#1347) are also applied to the "enumeration of what is
+//! under" a folder in a copy / move that selected a folder ([`TransferSource::subtree`]). The
+//! reason for expanding here (rather than inside `copy_one_item` or inside an FS implementation) is
+//! the same as for [`Descend`] — **the native transfer (`IFileOperation`) also needs to go through
+//! this narrowing**, so there is no choice but to break it down into individual file items before
+//! `group_transfer_items`.
 //!
-//! マスクは `descend` と独立に付く（フォルダーをマークしただけで平坦化も引き上げも指示しない
-//! 通常のコピー / 移動でも効く）。決めたこと:
+//! The mask is attached independently of `descend` (it also works in an ordinary copy / move that
+//! merely marked a folder and instructs neither flattening nor lifting). What was decided:
 //!
-//! - **フォルダーは必ず辿り、ファイルは一致したものだけを項目化する。** 空の展開（1 件も
-//!   一致しない）はエラーにしない——利用者は「その照合語に合う配下だけ」を期待しているので、
-//!   0 件は正しい答えでありうる。
-//! - **一致ゼロで終わったフォルダーには宛先で空の器を作らない。** 器を作ってから空チェックで
-//!   消す形は、途中で消えたはずの器が中断や失敗で残る競争を生む。展開の時点で「運ぶファイルが
-//!   1 件もない」と分かっているなら、そもそも項目化しない。
-//! - **move の後始末（#2029 `opened`）は「運び出した」フォルダーだけに絞る。** マスクなしの
-//!   降下集約は配下を空にする前提（全部運ぶ）なので、開いたフォルダーは無条件に後始末の対象
-//!   にしてよかった。マスク付きでは「元から空だった」「一致ゼロで空のまま残った」フォルダーが
-//!   混ざるので、それらまで `remove_emptied_sources` に渡すと、**利用者が意図的に残したはずの
-//!   ファイルが無い枝を、たまたま空だったからと消してしまう**——運ばなかった枝は元のまま
-//!   残るのが正しい。
-//! - **コピーの Undo は宛先に作ったフォルダーを残す（既知の限界）。** Undo が扱うのは展開後の
-//!   ファイル（生成物をごみ箱へ送る）だけで、`ensure_dest_subdir` が宛先に作ったサブフォルダーは
-//!   記録に載らない——階層再現（#1645）と同じ。
-//! - **メタデータ条件（`width:` / `taken:` / `artist:` 等, #2577）はジョブが 1 件ずつ読んで評価する。**
-//!   [`ItemCondition::parse`](crate::application::item_condition::ItemCondition::parse) はこれらを
-//!   落とす（読み取りに I/O が要る）ので、照合は [`SubtreeMask`] に委ねる——安い条件（名前・サイズ・
-//!   日付）を先に当て、通ったファイルだけ `RoleKind::Metadata` で値を読む。フォルダー・相対パス・
-//!   異常名は読まず不一致（ローカル実体の無い起点ではメタデータ条件は 0 件）。直接選んだファイルに
-//!   マスクが付いた場合も、メタデータ条件があるときだけ評価する（[`expand_descended`]）。
-//! - [`Descend::Lift`] はマスクを無視する。引き上げは「器の直下の子を 1 段上へ」運ぶ操作で、
-//!   配下を列挙する操作ではない。
+//! - **Folders are always walked, and only the files that match become items.** An empty expansion
+//!   (nothing matches) is not an error — the user expects "only what is under it that fits that
+//!   matching word", so zero items can be the correct answer.
+//! - **No empty container is created at the destination for a folder that ended with zero
+//!   matches.** A form that creates the container and then removes it by an empty check creates a
+//!   race in which a container that was supposed to disappear remains because of an interruption
+//!   or a failure. If it is already known at the time of expansion that "there is not a single file
+//!   to carry", the folder is not made an item in the first place.
+//! - **The cleanup of a move (#2029 `opened`) is narrowed to only the folders that were "carried
+//!   out".** The descent aggregation without a mask presupposes emptying what is under it (carrying
+//!   everything), so the opened folders could unconditionally be targets of the cleanup. With a
+//!   mask, folders that "were empty from the start" and "stayed empty with zero matches" are mixed
+//!   in, so if those too were passed to `remove_emptied_sources`, **a branch with no files, which
+//!   the user presumably left on purpose, would be deleted just because it happened to be empty**
+//!   — the correct outcome is that a branch that was not carried stays as it was.
+//! - **The Undo of a copy leaves the folders created at the destination (a known limitation).**
+//!   What Undo handles is only the expanded files (it sends the products to the Recycle Bin), and
+//!   the subfolders that `ensure_dest_subdir` created at the destination are not in the record —
+//!   the same as the hierarchy-preserving copy (#1645).
+//! - **Metadata conditions (`width:` / `taken:` / `artist:` etc., #2577) are read and evaluated
+//!   one item at a time by the job.** [`ItemCondition::parse`](crate::application::item_condition::ItemCondition::parse)
+//!   drops them (reading needs I/O), so the matching is delegated to [`SubtreeMask`] — the cheap
+//!   conditions (name, size, date) are applied first, and only the files that pass have their value
+//!   read with `RoleKind::Metadata`. A folder, a relative path or an abnormal name is not read and
+//!   does not match (at an origin with no local entity, a metadata condition yields zero items).
+//!   When a mask is attached to a file that was selected directly, it is also evaluated only if
+//!   there is a metadata condition ([`expand_descended`]).
+//! - [`Descend::Lift`] ignores the mask. A lift is an operation that carries "the direct children
+//!   of the container up by one level", not an operation that enumerates what is under it.
 //!
-//! # #1406 除外パターン
+//! # #1406 Exclude patterns
 //!
-//! 包含マスクの裏返し（[`SubtreeFilter::Exclude`]）。同じ入口で展開する理由も同じだが、
-//! 形は違う——包含マスクは「一致したファイルだけ」を運ぶのでファイルへ分解するしかないのに
-//! 対し、除外は「除外に当たらない残り全部」を運ぶので、**除外物を 1 つも含まない枝は
-//! フォルダーのまま運べる**。分解は除外物を含む枝（汚れた枝）にだけ限る（詳細は
-//! [`expand_excluded`]）。空のフォルダーも「中身が全部除外されたフォルダー」も宛先に現れる
-//! （後者は [`DescendExpansion::ensure_dirs`] で器だけ作る）。[`Descend::Flatten`] /
-//! [`Descend::Lift`] とは併用しない（除外付きの転送は通常の配置でしか投入されない）ので、
-//! 両者の腕では除外を見ない。
+//! The flip side of the include mask ([`SubtreeFilter::Exclude`]). The reason for expanding at the
+//! same entrance is the same, but the shape differs — the include mask carries "only the files that
+//! matched" so there is no choice but to break it down into files, whereas an exclude carries "all
+//! the rest that do not hit an exclusion", so **a branch that contains no excluded thing at all can
+//! be carried as a folder**. The breakdown is limited to branches that contain an excluded thing
+//! (dirty branches; see [`expand_excluded`] for details). Both an empty folder and a "folder whose
+//! contents were all excluded" appear at the destination (for the latter, only the container is
+//! created by [`DescendExpansion::ensure_dirs`]). It is not used together with
+//! [`Descend::Flatten`] / [`Descend::Lift`] (a transfer with an exclusion is submitted only with
+//! the ordinary placement), so the arms of those two do not look at the exclusion.
 
 use crate::application::job_manager::UnfinishedRows;
 use crate::application::roles_updater::RoleResolver;
@@ -119,60 +140,70 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// [`expand_descended`] の結果（#2033 / #2029）。
+/// The result of [`expand_descended`] (#2033 / #2029).
 pub(super) struct DescendExpansion {
-    /// 展開後の項目列（従来の戻り値そのもの）。
+    /// The list of items after the expansion (the conventional return value itself).
     pub items: Vec<TransferSource>,
-    /// 項目ごとの配置。**キーは出所パス**（[`TransferSource::path`] ＝ 実績
-    /// `TransferUndoInfo::items` の `src` と同じ値）。降下の指示が 1 つも無ければ空。
+    /// The placement of each item. **The key is the source path** ([`TransferSource::path`] = the
+    /// same value as `src` of the results `TransferUndoInfo::items`). Empty if there is not a
+    /// single descent instruction.
     pub placements: HashMap<PathBuf, DescendedPlacement>,
-    /// 降下で開いた出所フォルダー（#2029）。移動が運び終えたあとに深い順で消しに行く材料。
-    /// 降下の指示が無ければ空。
+    /// The source folders opened by the descent (#2029). The material for going to delete them in
+    /// deepest-first order after the move has finished carrying. Empty if there is no descent
+    /// instruction.
     pub opened: Vec<OpenedSource>,
-    /// 宛先に**空で**作るサブフォルダーの相対階層（#1406）。除外の展開で「中身が全部除外された」
-    /// フォルダーは運ぶ項目を 1 件も持たないので、グループの `ensure_dest_subdir` が作らない
-    /// ——ジョブはグループの転送より前にこれらを作る。除外の指示が無ければ空。
+    /// The relative hierarchy of subfolders to create **empty** at the destination (#1406). In the
+    /// exclude expansion, a folder "whose contents were all excluded" has no item to carry, so the
+    /// group's `ensure_dest_subdir` does not create it — the job creates these before the group's
+    /// transfer. Empty if there is no exclusion instruction.
     pub ensure_dirs: Vec<Vec<String>>,
 }
 
-/// 降下で開いた出所フォルダー（#2029）。
+/// A source folder opened by the descent (#2029).
 ///
-/// `top_src` はそのフォルダーを開いた投入時トップレベル項目の境界パス（`item.path`）、
-/// `sub_dirs` は起点から辿ったサブフォルダーの実名列（起点自身は空）。深さは `sub_dirs.len()`
-/// （起点＝0）で、[`remove_emptied_sources`] が深い順に消すために使う——
-/// `path.components().count()` で比べられるのはパス型 FS だけで、フラット id の FS
-/// （Google Drive / Box）では 1 セグメントしか無い。`top_src` と `sub_dirs` は消した結果を
-/// タグ追従（#2784）へ返すときにも使う。
+/// `top_src` is the boundary path (`item.path`) of the submitted top-level item that opened that
+/// folder, and `sub_dirs` is the list of real names of the subfolders walked from the origin (empty
+/// for the origin itself). The depth is `sub_dirs.len()` (origin = 0), used by
+/// [`remove_emptied_sources`] to delete in deepest-first order — only a path-based FS can be
+/// compared by `path.components().count()`, and on a flat-id FS (Google Drive / Box) there is only
+/// one segment. `top_src` and `sub_dirs` are also used when returning the result of the deletion to
+/// tag following (#2784).
 pub(super) struct OpenedSource {
     pub fs: Arc<dyn crate::domain::FileSystem>,
     pub path: PathBuf,
     pub top_src: PathBuf,
-    /// 起点フォルダーの FS が返した実名（#2784）。Undo の戻し先 `src_parent` からの階層は
-    /// `[top_name] + sub_dirs`。
+    /// The real name that the FS of the origin folder returned (#2784). The hierarchy from Undo's
+    /// restore destination `src_parent` is `[top_name] + sub_dirs`.
     pub top_name: String,
     pub sub_dirs: Vec<String>,
 }
 
-/// 出所での居場所を組む（#2033）。**導けないときは `None`** で、記録側はそれを見て転送ごと
-/// 非可逆へ倒す。
+/// Builds the position at the source (#2033). **`None` when it cannot be derived**, and the
+/// recording side sees that and leans the whole transfer toward irreversible.
 ///
-/// 導けないのは 2 つの場合:
+/// There are two cases where it cannot be derived:
 ///
-/// - **一覧が所在を載せている**（`folded` が真）… 集中複写 / 集中移動は所在を名前の頭へ畳むので、
-///   `dest_name` が埋まっているのは「この項目が一覧の起点の直下に居なかった」ことを意味する。
-///   戻し先（`PendingTransfer::src_dir`）は**選択項目が並んでいた場所**なので、そこからの相対を
-///   ここで組む材料が無い。**「導けなかった」を既定の場所へ化けさせない**（#1947 の教訓）。
-///   なお、いま所在を載せる一覧（検索 / タグ集約）は合成一覧なので `src_dir` 自体が `None` になり
-///   記録は非可逆へ倒れるが、それは別の場所が持つ性質なので**ここで暗黙の前提にしない**。
-/// - **1 段の子として解釈できない綴り**が混ざっている… `TransferSource::with_rel_segments` /
-///   `with_dest_name` は「検証済みの値をそのまま写す」契約なので、検査はここでしか行われない。
-///   Google Drive は名前に `/` を置けるので、そのままセグメントにすると宛先で 2 段になる。
+/// - **The list carries a location** (`folded` is true) … flatten copy / flatten move folds the
+///   location into the head of the name, so a filled `dest_name` means "this item was not directly
+///   under the origin of the list". The restore destination (`PendingTransfer::src_dir`) is **the
+///   place where the selected items were lined up**, so there is no material here to build the
+///   relative path from there. **Do not let "could not derive" turn into a default location** (the
+///   lesson of #1947). Note that the lists that carry a location now (search / tag aggregation) are
+///   synthetic lists, so `src_dir` itself becomes `None` and the record leans toward irreversible,
+///   but that is a property held elsewhere, so **do not make it an implicit premise here**.
+/// - **A spelling that cannot be interpreted as a child of one level is mixed in** …
+///   `TransferSource::with_rel_segments` / `with_dest_name` have the contract "copy a validated
+///   value as is", so the inspection is done only here. Google Drive can put `/` in a name, so
+///   using it as is for a segment would make two levels at the destination.
 ///
-/// 検査は [`is_plain_child_name`](crate::domain::fs_boundary_path::is_plain_child_name) で行う。
-/// [`is_generatable_name`](crate::domain::file_name::is_generatable_name)（Windows の生成規則）は
-/// **課さない**——ここで決めるのは「これから作る名前」ではなく**その FS に現にあった名前**で、
-/// 戻し先は出所そのものだから。厳しい側へ倒すと `a*b.txt`（Google Drive / WebDAV では実在する）が
-/// 1 件混ざるだけでバッチ全体の Undo が無言で消える（#2030 のセルフレビュー medium）。
+/// The inspection is done with
+/// [`is_plain_child_name`](crate::domain::fs_boundary_path::is_plain_child_name).
+/// [`is_generatable_name`](crate::domain::file_name::is_generatable_name) (Windows' generation
+/// rules) is **not imposed** — what is decided here is not "a name to be created from now on" but
+/// **a name that actually existed on that FS**, because the restore destination is the source
+/// itself. Leaning toward the strict side would make the Undo of the whole batch vanish silently
+/// just because one `a*b.txt` (which really exists on Google Drive / WebDAV) is mixed in (the
+/// self-review medium of #2030).
 fn origin_of(rel_dir: &[String], name: &str, folded: bool) -> Option<DescendOrigin> {
     if folded {
         return None;
@@ -192,56 +223,66 @@ fn origin_of(rel_dir: &[String], name: &str, folded: bool) -> Option<DescendOrig
     })
 }
 
-/// 列挙中に進捗を出す間隔（見つけたファイル数）。
+/// The interval (in found files) at which progress is reported during enumeration.
 ///
-/// 進捗ダイアログは `processed_items > 0` になるまで `reveal` しない（#904 の表示規則）ので、
-/// ここで出す通知は**分母を先に届けるだけ**でバーは見えない。件数ごとに間引くのは、
-/// 巨大な木で 1 ファイルごとにウィンドウメッセージを撃たないため。
+/// The progress dialog does not `reveal` until `processed_items > 0` (the display rule of #904), so
+/// the notification issued here **only delivers the denominator ahead of time** and the bar is not
+/// visible. Thinning out by count is so as not to fire a window message for every single file in a
+/// huge tree.
 const PROGRESS_EVERY: usize = 64;
 
-/// 降下集約（#1984）の指示が付いた項目を、配下のファイル 1 件 1 項目へ展開する。
+/// Expands an item that carries a descent aggregation (#1984) instruction into one item per file
+/// under it.
 ///
-/// [`TransferSource::descend`] が `None` の項目はそのまま通す。[`Descend::Flatten`] でも
-/// **実体がディレクトリでなければそのまま通す**——一覧のスナップショットは古くなりうるので、
-/// 降りる前に出所 FS へ引き直す。**引けなかった項目は運ばず** `unfinished` へ載せる
-/// （理由は本体のコメント）。
+/// An item whose [`TransferSource::descend`] is `None` is passed through as is. Even for
+/// [`Descend::Flatten`], **if the entity is not a directory it is passed through as is** — the
+/// snapshot of the list can go stale, so it is re-fetched from the source FS before descending.
+/// **An item that could not be fetched is not carried** and is put into `unfinished` (the reason is
+/// in the comment of the body).
 ///
-/// # 進捗と中断
+/// # Progress and interruption
 ///
-/// 列挙は投入時ではなくジョブスレッドで走るので UI は塞がない。クラウドでは列挙自体が遅い
-/// （#445）ため、[`PROGRESS_EVERY`] 件ごとに「見つけた件数」を分母として通知する。中断は
-/// **項目ごとの確認と、FS へ渡したトークンの両方**で見る（[`list_children`]）——呼び出し側の
-/// 確認だけでは 1 ディレクトリの列挙が終わるまで効かない。展開し終えた時点で分母は
-/// **真のファイル数**になるので、転送の進捗（`cross_fs_copy_items` の `total_items`）は
-/// 今より正確になる（#904 / #1234）。
+/// The enumeration runs on the job thread, not at submission time, so it does not block the UI. On
+/// the cloud the enumeration itself is slow (#445), so every [`PROGRESS_EVERY`] items the "number
+/// found" is notified as the denominator. The interruption is checked by **both the per-item check
+/// and the token handed to the FS** ([`list_children`]) — the caller's check alone does not take
+/// effect until the enumeration of one directory finishes. Once the expansion is done the
+/// denominator becomes **the true number of files**, so the transfer's progress (`total_items` of
+/// `cross_fs_copy_items`) becomes more accurate than now (#904 / #1234).
 ///
-/// # 降りないもの
+/// # What it does not descend into
 ///
-/// - `..`（[`FileType::ParentDir`]）… 列挙が返す親エントリ。**一覧には載せない**——実体では
-///   ないので、利用者から見て「運ばれなかった項目」ではない。
-/// - reparse point（ジャンクション / シンボリックリンク）… #1516 と同じ規約。自分の祖先を
-///   指すジャンクションで際限なく深くなる。**起点そのもの**（マークしたフォルダー）は
-///   利用者が明示的に選んだので 1 回だけ降りる——`copy_one_item` の `top_src` と同じ扱い。
-/// - 列挙に失敗したフォルダー … そのフォルダーの配下だけを諦めて先へ進む。1 つの失敗で
-///   選択全体を落とすと、運べるはずだった残りまで運べなくなる。
+/// - `..` ([`FileType::ParentDir`]) … the parent entry the enumeration returns. **It is not put in
+///   the list** — it is not an entity, so from the user's point of view it is not an "item that was
+///   not carried".
+/// - A reparse point (junction / symbolic link) … the same convention as #1516. A junction that
+///   points at its own ancestor would make it endlessly deep. **The origin itself** (the marked
+///   folder) was explicitly chosen by the user, so it is descended into just once — the same
+///   treatment as `top_src` of `copy_one_item`.
+/// - A folder whose enumeration failed … only what is under that folder is given up and it moves
+///   on. Dropping the whole selection because of one failure would make even the rest, which could
+///   have been carried, impossible to carry.
 ///
-/// **降りなかったものは `unfinished` へ載せる**（#1904）。`log::warn!` だけで済ませると、
-/// 「配下全階層を集める」と言った機能が黙って一部を取りこぼしたことに利用者が気付けない
-/// ——ログに書いても誰も読まない。`copy_one_item` が降りなかった reparse point に対して
-/// `note_skipped` するのと同じ扱いで、あちらと違って**ここで載せないと誰も載せない**
-/// （展開後の項目はファイルばかりなので、転送側は降りなかったリンクの存在を知らない）。
+/// **What was not descended into is put into `unfinished`** (#1904). If it were left to
+/// `log::warn!` alone, the user could not notice that a feature that said "gather every level under
+/// it" had silently missed part of it — nobody reads what is written in the log. It is the same
+/// treatment as `copy_one_item` doing `note_skipped` for a reparse point it did not descend into,
+/// and unlike that side, **if it is not put here nobody puts it** (the items after the expansion
+/// are all files, so the transfer side does not know the link that was not descended into existed).
 ///
-/// 置き場所（[`UnfinishedItem::rel_dir`]）には**その枝の畳み済み接頭辞**を入れる
-/// （[`folded_prefix`]。起点自身が列挙できなかった行だけは空——[`failed_listing_prefix`]）。
-/// 集中複写は宛先の下にサブフォルダーを切らないので、一覧から再試行
-/// した項目の着地点は宛先の直下だが、**名前の頭に付く接頭辞は残さないと失われる**
-/// ——`img/a/broken` を再試行して `broken_x.png` になると、別フォルダーの同名ファイルとの
-/// 衝突をこの機能が防げない。読み替えは `transfer_report_controller::retry_sources` が
-/// `owner.descend` を見て行う。
+/// The placement ([`UnfinishedItem::rel_dir`]) gets **the folded prefix of that branch**
+/// ([`folded_prefix`]; only the row where the origin itself could not be enumerated is empty —
+/// [`failed_listing_prefix`]). Flatten copy does not cut a subfolder under the destination, so the
+/// landing point of an item retried from the list is directly under the destination, but **the
+/// prefix attached to the head of the name is lost unless it is kept** — if `img/a/broken` is
+/// retried and becomes `broken_x.png`, this feature can no longer prevent a collision with a file
+/// of the same name in another folder. The re-reading is done by
+/// `transfer_report_controller::retry_sources` looking at `owner.descend`.
 ///
-/// マスクのメタデータ条件（#2577）の値は `metadata` で読む。本番のジョブ（`jobs.rs`）は
-/// `infrastructure::item_metadata::MetadataResolver` を渡し、テストは偽のリゾルバを渡す
-/// （この層を Infrastructure へ依存させない。`docs/dev/architecture.md` の原則 2）。
+/// The values of the mask's metadata conditions (#2577) are read with `metadata`. The production
+/// job (`jobs.rs`) passes `infrastructure::item_metadata::MetadataResolver`, and tests pass a fake
+/// resolver (so that this layer does not depend on Infrastructure; principle 2 of
+/// `docs/dev/architecture.md`).
 pub(super) fn expand_descended(
     items: &[TransferSource],
     progress: &(dyn Fn(ProgressInfo) + Send + Sync),
@@ -249,8 +290,8 @@ pub(super) fn expand_descended(
     rows_out: &mut UnfinishedRows,
     metadata: &dyn RoleResolver,
 ) -> Result<DescendExpansion, AppError> {
-    // 降下の指示もマスクも 1 つも無ければ、従来の転送と 1 バイトも違わない道を通す
-    // （`get_item` の往復も 1 回払わない）。
+    // If there is not a single descent instruction or mask, take a path that differs from the
+    // conventional transfer by not even one byte (not even one `get_item` round trip is paid).
     if items
         .iter()
         .all(|item| item.descend.is_none() && item.subtree.is_none())
@@ -268,14 +309,16 @@ pub(super) fn expand_descended(
     let mut opened: Vec<OpenedSource> = Vec::new();
     let mut ensure_dirs: Vec<Vec<String>> = Vec::new();
     let mut found = 0usize;
-    // 直接選んだファイルに付いたマスク（#2577）の解釈。投入側は全項目に同じマスクを配るので、
-    // 文字列が変わったときだけ組み直す（ファイルごとに解析・正規表現の組み立てを繰り返さない）。
+    // The interpretation of the mask (#2577) attached to a file that was selected directly. The
+    // submitting side hands the same mask to every item, so it is rebuilt only when the string
+    // changes (the parsing and the building of the regular expression are not repeated per file).
     let mut top_mask: Option<(String, SubtreeMask)> = None;
-    // 展開が長引いたときだけ「収集中」を知らせる（#2577）。
+    // Only when the expansion drags on, tell the user it is "collecting" (#2577).
     let mut ticker = CollectTicker::new();
-    // 項目ごとの取りこぼし行（#2648）。内部ヘルパーは `Vec` に積むので、**その項目由来の行**を
-    // 次の項目の頭（と最後）で `item.fs` と対にして `rows_out` へ移す。`continue` の経路も
-    // 同じ場所で拾える。`?` で抜けるときは `expand_descended` ごと `Err` で、一覧は書かれない。
+    // The missed rows of each item (#2648). The internal helpers push onto a `Vec`, so **the rows
+    // that came from that item** are moved to `rows_out`, paired with `item.fs`, at the head of the
+    // next item (and at the end). The `continue` routes can be picked up at the same place. When it
+    // exits with `?`, the whole of `expand_descended` is `Err` and the list is not written.
     let mut unfinished: Vec<UnfinishedItem> = Vec::new();
     let mut unfinished_fs: Option<&Arc<dyn FileSystem>> = None;
 
@@ -284,16 +327,18 @@ pub(super) fn expand_descended(
             rows_out.extend(fs, std::mem::take(&mut unfinished));
         }
         unfinished_fs = Some(&item.fs);
-        // 直接選んだファイルもメタデータを 1 件ずつ読みうる（#2577）ので、項目ごとに中断を見る。
+        // A file selected directly may also have its metadata read one item at a time (#2577), so
+        // check for interruption for every item.
         if cancellation_token.load(Ordering::Relaxed) {
             return Err(AppError::OperationCancelled);
         }
         ticker.tick(expanded.len(), &item.name, progress);
         let descend = match item.descend {
             None => {
-                // `descend` の指示は無いが配下の絞り込みだけ付いている——通常のコピー / 移動で
-                // フォルダーを選んだが、配下は照合語（保持フィルター #2229 / 条件付き転送
-                // #1451）で絞りたい、または除外パターン（#1406）で間引きたい場合。
+                // There is no `descend` instruction but only a narrowing of what is under it — the
+                // case where a folder was selected in an ordinary copy / move, but what is under it
+                // is to be narrowed by a matching word (held filter #2229 / conditional transfer
+                // #1451) or thinned out by an exclude pattern (#1406).
                 let Some(filter) = item.subtree.as_ref() else {
                     placements.insert(
                         item.path.clone(),
@@ -307,12 +352,16 @@ pub(super) fn expand_descended(
                     expanded.push(item.clone());
                     continue;
                 };
-                // 絞り込みありは `Descend::Flatten` と同じ理由でここで一度実体を引き直す
-                // （投入までの間に消えている / 別物になっていることがあるため）。
+                // With a narrowing, for the same reason as `Descend::Flatten`, re-fetch the entity
+                // once here (because it may have disappeared or become something else before the
+                // submission).
                 let entry = match item.fs.get_item(&item.path) {
                     Ok(entry) => entry,
                     Err(e) => {
-                        log::warn!("配下を絞る対象 {:?} を引けないため運ばない: {e}", item.path);
+                        log::warn!(
+                            "Not carrying {:?}, the target whose contents are narrowed, because it cannot be fetched: {e}",
+                            item.path
+                        );
                         unfinished.push(UnfinishedItem {
                             src: item.path.clone(),
                             name: item.name.clone(),
@@ -327,15 +376,18 @@ pub(super) fn expand_descended(
                     }
                 };
                 if !entry.is_dir() {
-                    // ファイルそのものに付いた絞り込みは、原則効かせない（利用者が明示的に選んだ）。
-                    // 除外パターンに当たる直接選択のファイルは投入側（`selection_sources_inner`）
-                    // が落としている。保持スコープ（#2229）もファイルにマスクを付けないので
-                    // 「直接選んだファイルは常に対象」の規約は変わらない。
+                    // As a rule, a narrowing attached to a file itself is not applied (the user
+                    // explicitly chose it). A directly selected file that hits an exclude pattern
+                    // has been dropped by the submitting side (`selection_sources_inner`). The hold
+                    // scope (#2229) does not attach a mask to a file either, so the convention
+                    // "a directly selected file is always a target" does not change.
                     //
-                    // 例外（#2577）: 包含マスクがメタデータ条件を読むときだけ評価する。直接選んだ
-                    // ファイルにマスクが付くのは、条件付き操作（#1451 / #2240）がメタデータ条件を
-                    // UI スレッドで読めないため投入側がジョブへ委ねたときだけ。不一致なら黙って
-                    // 運ばない（`placements` / `expanded` / `unfinished` のどれにも載せない）。
+                    // Exception (#2577): evaluate only when the include mask reads a metadata
+                    // condition. A mask is attached to a directly selected file only when the
+                    // submitting side entrusted it to the job because a conditional operation
+                    // (#1451 / #2240) cannot read the metadata condition on the UI thread. If it
+                    // does not match, it is silently not carried (it is put in none of
+                    // `placements` / `expanded` / `unfinished`).
                     if let SubtreeFilter::Include(mask) = filter {
                         if top_mask.as_ref().is_none_or(|(text, _)| text != mask) {
                             top_mask = Some((mask.clone(), SubtreeMask::parse(mask)));
@@ -374,8 +426,9 @@ pub(super) fn expand_descended(
                         metadata,
                         &mut ticker,
                     )?,
-                    // 除外は「運び出して空にした」フォルダーを作らない——降りたフォルダーには
-                    // 必ず除外物が残るので、移動の後始末（`opened`）は積まない。
+                    // An exclude never produces a folder that was "carried out and emptied" — an
+                    // excluded thing always remains in a folder that was descended into, so the
+                    // cleanup of a move (`opened`) is not pushed.
                     SubtreeFilter::Exclude(patterns) => expand_excluded(
                         item,
                         entry,
@@ -395,20 +448,25 @@ pub(super) fn expand_descended(
             }
             Some(d) => d,
         };
-        // 一覧が「フォルダー」と言っていても、投入までの間に消えている / 別物になっている
-        // ことはある。降りる前に出所 FS へ引き直す。
+        // Even if the list says "folder", it may have disappeared or become something else before
+        // the submission. Re-fetch it from the source FS before descending.
         //
-        // **引けなかったら運ばない**（PR#2027 レビュー P2）。ここでそのまま通すと、`get_item`
-        // が一時的に失敗しただけの場合に**フォルダー全体が階層付きで運ばれる**——利用者が
-        // 頼んだのは平坦化なのに、後段の `copy_items_partial` / `move_items_partial` は別の
-        // 呼び出しなので成功しうる。move ではさらに悪く、**残すはずの器まで動く**。
+        // **If it cannot be fetched, it is not carried** (PR#2027 review P2). If it were passed
+        // through as is here, then when `get_item` merely failed temporarily **the whole folder
+        // would be carried with its hierarchy** — the user asked for flattening, but the later
+        // `copy_items_partial` / `move_items_partial` are separate calls and can succeed. In a
+        // move it is even worse: **even the container that was supposed to stay would move**.
         //
-        // 落としても黙って減りはしない——列挙に失敗した枝と同じく `unfinished` へ載せるので、
-        // 完了時の一覧に理由付きで並び、そこから再試行できる。
+        // Dropping it does not silently reduce the result — like a branch whose enumeration
+        // failed, it is put into `unfinished`, so it is lined up with its reason in the list at
+        // completion, and a retry is possible from there.
         let entry = match item.fs.get_item(&item.path) {
             Ok(entry) => entry,
             Err(e) => {
-                log::warn!("降下集約の対象 {:?} を引けないため運ばない: {e}", item.path);
+                log::warn!(
+                    "Not carrying {:?}, the target of descent aggregation, because it cannot be fetched: {e}",
+                    item.path
+                );
                 unfinished.push(UnfinishedItem {
                     src: item.path.clone(),
                     name: item.name.clone(),
@@ -455,33 +513,36 @@ pub(super) fn expand_descended(
             continue;
         }
 
-        // 起点が reparse point なら、配下のファイルは降りて運ぶが（`copy_one_item` の
-        // `top_src` と同じ規約）、後始末（#2029）の対象にはしない——`remove_dir` はジャンクションを
-        // リンク先が空でなくても消してしまう。
+        // If the origin is a reparse point, the files under it are descended into and carried (the
+        // same convention as `top_src` of `copy_one_item`), but it is not made a target of the
+        // cleanup (#2029) — `remove_dir` deletes a junction even if its link target is not empty.
         let origin_is_reparse = entry.is_reparse_point();
 
-        // 畳んだ名前の頭。一覧が所在を載せていれば #1479 が畳んだ名前（`src_img`）、
-        // 載せていなければ**FS が返した実名**——`TransferSource::name` は進捗ダイアログ用の
-        // 表示名で、フラット id の FS では実名と一致する保証が無い（#467）。
+        // The head of the folded name. If the list carries a location, it is the name that #1479
+        // folded (`src_img`); if not, **the real name the FS returned** — `TransferSource::name` is
+        // the display name for the progress dialog, and on a flat-id FS there is no guarantee that
+        // it matches the real name (#467).
         let top_name = entry.name.clone();
         let base = item.dest_name.clone().unwrap_or(entry.name);
 
-        // 保持フィルター（#2229）。マスクが付いていれば、集中複写でもファイルは一致した
-        // ものだけへ絞る。1 回だけ組んで while ループ全体で使い回す。
-        // メタデータ条件（#2577）はここで 1 件ずつ読んで評価する。
+        // The held filter (#2229). If a mask is attached, even in a flatten copy the files are
+        // narrowed to only those that matched. It is built once and reused throughout the while
+        // loop. The metadata condition (#2577) is read and evaluated here one item at a time.
         let mask_condition = item.include_mask().map(SubtreeMask::parse);
         let mask_matcher = mask_condition.as_ref().map(|m| m.matcher(metadata));
         let mask_matches_all = mask_condition
             .as_ref()
             .map(SubtreeMask::is_empty)
             .unwrap_or(true);
-        // opened の絞り込み（マスクがある場合だけ。無ければ従来どおり無条件で積む）。
+        // The narrowing of opened (only when there is a mask; without one it is pushed
+        // unconditionally as before).
         let mut masked_opened_candidates: Vec<(Vec<String>, PathBuf)> = Vec::new();
         let mut masked_carried: HashSet<Vec<String>> = HashSet::new();
 
-        // 幅優先（`pop_front`）。列挙が返した順のまま、浅い側から並ぶ。3 つめは**そのフォルダー
-        // 自身の名前**——列挙に失敗したときの一覧の名前欄に使う。`dir` から導かないのは、
-        // フラット id 系では `file_name()` が id を返すから（`UnfinishedItem::name` の規約）。
+        // Breadth-first (`pop_front`). It is lined up from the shallow side, in the order the
+        // enumeration returned. The third is **the name of that folder itself** — used for the name
+        // column of the list when the enumeration fails. It is not derived from `dir` because on
+        // flat-id systems `file_name()` returns the id (the convention of `UnfinishedItem::name`).
         let mut queue: VecDeque<(PathBuf, Vec<String>, String)> = VecDeque::new();
         queue.push_back((item.path.clone(), Vec::new(), top_name.clone()));
 
@@ -491,12 +552,15 @@ pub(super) fn expand_descended(
             }
             let children = match list_children(item.fs.as_ref(), &dir, cancellation_token) {
                 Ok(children) => children,
-                // 中断は「運べなかった項目」ではない。利用者が止めたのだから、一覧へ載せずに
-                // ジョブごと畳む（`copy_one_item` が競合ダイアログのキャンセルを一覧へ載せない
-                // のと同じ規約）。
+                // An interruption is not an "item that could not be carried". The user stopped it,
+                // so it is not put in the list but the whole job is wound up (the same convention
+                // as `copy_one_item` not putting the cancellation of a conflict dialog in the
+                // list).
                 Err(e) if matches!(e, AppError::OperationCancelled) => return Err(e),
                 Err(e) => {
-                    log::warn!("降下集約の列挙に失敗したため配下を諦める {dir:?}: {e}");
+                    log::warn!(
+                        "Giving up on what is under {dir:?} because the enumeration for descent aggregation failed: {e}"
+                    );
                     unfinished.push(UnfinishedItem {
                         src: dir,
                         name: dir_name,
@@ -510,13 +574,15 @@ pub(super) fn expand_descended(
                     continue;
                 }
             };
-            // 開いたフォルダー（#2029）。起点（`sub_dirs` が空）が reparse point のときだけ除く
-            // ——列挙に失敗したフォルダーはこの match で既に `continue` しているので、ここに
-            // 来る時点で「列挙に成功したフォルダー」に絞れている。
+            // The opened folder (#2029). Exclude only when the origin (`sub_dirs` is empty) is a
+            // reparse point — a folder whose enumeration failed has already hit `continue` in this
+            // match, so by the time we get here it is already narrowed to "folders whose
+            // enumeration succeeded".
             if !(sub_dirs.is_empty() && origin_is_reparse) {
                 if item.include_mask().is_some() {
-                    // マスクありは「運び出した」フォルダーだけに絞るので、いったん候補として
-                    // 控えるだけにする（下の for ループ末で確定させる）。
+                    // With a mask it is narrowed to only the folders that were "carried out", so
+                    // for now just note it as a candidate (settled at the end of the for loop
+                    // below).
                     masked_opened_candidates.push((sub_dirs.clone(), dir));
                 } else {
                     opened.push(OpenedSource {
@@ -535,10 +601,11 @@ pub(super) fn expand_descended(
                 if child.file_type == FileType::ParentDir {
                     continue;
                 }
-                // 中身を透過的に読める tag（重複除去など）は実体なので運ぶ（#2402）。
+                // A tag whose content can be read transparently (deduplication, etc.) is an entity,
+                // so it is carried (#2402).
                 if child.is_opaque_reparse_point() {
                     log::warn!(
-                        "降下集約は起点より下の reparse point へ降りない（#1516）: {:?}",
+                        "Descent aggregation does not descend into a reparse point below the origin (#1516): {:?}",
                         child.path
                     );
                     unfinished.push(UnfinishedItem {
@@ -562,13 +629,14 @@ pub(super) fn expand_descended(
                     && !mask_matches_all
                     && !matcher.matches(&child)
                 {
-                    // 一致しないファイルは黙って飛ばす（unfinished に載せない）。
+                    // A file that does not match is silently skipped (not put in unfinished).
                     continue;
                 }
                 let dest_name = descended_flatten_name(&base, &sub_dirs, &child.name, separator);
-                // 出所での居場所。`top_name` を先頭に置いて `sub_dirs` を続けた列——`base`
-                // （畳んだ名前。一覧が所在を載せていると `src_img` のような合成名になる）
-                // ではなく、FS が返した実名の列。
+                // The position at the source. A sequence with `top_name` at the head followed by
+                // `sub_dirs` — not `base` (the folded name; when the list carries a location it
+                // becomes a composite name such as `src_img`) but the sequence of real names the FS
+                // returned.
                 let mut origin_rel = Vec::with_capacity(sub_dirs.len() + 1);
                 origin_rel.push(top_name.clone());
                 origin_rel.extend(sub_dirs.iter().cloned());
@@ -586,11 +654,13 @@ pub(super) fn expand_descended(
                     path: child.path,
                     name: child.name,
                     fs: item.fs.clone(),
-                    // 集中複写はサブフォルダーを切らない（#1479）ので実際には空だが、
-                    // 器の値をそのまま引き継ぐ——ここで `Vec::new()` と書くと、器に
-                    // 相対階層が載る日に黙って落ちる。
+                    // Flatten copy does not cut subfolders (#1479), so this is actually empty, but the
+                    // value of the container is carried over as is — if `Vec::new()` were written
+                    // here, it would silently be dropped on the day a relative hierarchy is put in
+                    // the container.
                     rel_dir: item.rel_dir.clone(),
-                    // 展開し終えた項目はファイル。二度目の降下は起きない。
+                    // An item that has been fully expanded is a file. A second descent does not
+                    // happen.
                     descend: None,
                     subtree: None,
                 });
@@ -623,7 +693,8 @@ pub(super) fn expand_descended(
         rows_out.extend(fs, unfinished);
     }
 
-    // 分母を確定させた 1 通（進捗ダイアログはここで作られ、転送が始まるまで現れない）。
+    // One notification that settles the denominator (the progress dialog is created here, and does
+    // not appear until the transfer starts).
     progress(collecting(expanded.len(), "", ticker.scope()));
     Ok(DescendExpansion {
         items: expanded,
@@ -633,22 +704,27 @@ pub(super) fn expand_descended(
     })
 }
 
-/// 条件付き削除（#2240）の走査用。[`expand_descended`] を呼び、展開後の項目列だけを返す薄い
-/// 包み——削除は転送と違って配置（`placements`）も開いたフォルダーの後始末（`opened`）も要らない
-/// （Undo は #541 の通常の削除履歴が担い、この走査は結果を数えるためだけの読み取り）。
+/// For the scan of a conditional delete (#2240). A thin wrapper that calls [`expand_descended`]
+/// and returns only the list of items after the expansion — unlike a transfer, a delete needs
+/// neither the placements (`placements`) nor the cleanup of opened folders (`opened`) (Undo is
+/// handled by the ordinary delete history of #541, and this scan is a read only for counting the
+/// results).
 ///
-/// マスク付きフォルダーは一致するファイルへ展開され、フォルダー自身は項目にならない。
-/// マスクの無い直接選択のファイルはそのまま通る。**呼び出し側はフォルダーに必ずマスクを付ける
-/// こと**——マスクの無いフォルダーを渡すと [`expand_descended`] はそれをそのまま通すため、
-/// 結果にフォルダーが残ってしまう（削除ではあってはならない）。
+/// A folder with a mask is expanded into the files that match, and the folder itself does not
+/// become an item. A directly selected file without a mask passes through as is. **The caller must
+/// always attach a mask to a folder** — if a folder without a mask is passed, [`expand_descended`]
+/// passes it through as is, so the folder would remain in the result (which must never happen in a
+/// delete).
 ///
-/// # 起点の reparse point へは降りない
+/// # It does not descend into a reparse point origin
 ///
-/// 転送の展開（[`expand_masked`]）は、利用者が明示的に選んだ起点なら reparse point でも
-/// 1 回だけ降りる（`copy_one_item` の `top_src` と同じ規約）。削除でそれをすると、
-/// ジャンクション / シンボリックリンクを選んだだけで**リンク先の実ファイル**がごみ箱へ行く
-/// ——通常の削除はリンク自体だけを消し、リンク先には触れない。ここではマスク付きの起点を
-/// 引き直し、reparse point なら展開せず `unfinished` へ [`UnfinishedKind::Skipped`] で載せる。
+/// The expansion of a transfer ([`expand_masked`]) descends just once even into a reparse point if
+/// it is an origin the user explicitly chose (the same convention as `top_src` of
+/// `copy_one_item`). Doing that in a delete would send **the real files of the link target** to the
+/// Recycle Bin merely because a junction / symbolic link was selected — an ordinary delete removes
+/// only the link itself and does not touch the link target. Here the origin with a mask is
+/// re-fetched, and if it is a reparse point it is not expanded but is put into `unfinished` as
+/// [`UnfinishedKind::Skipped`].
 pub(super) fn collect_masked_files(
     items: &[TransferSource],
     progress: &(dyn Fn(ProgressInfo) + Send + Sync),
@@ -661,7 +737,8 @@ pub(super) fn collect_masked_files(
         if cancellation_token.load(Ordering::Relaxed) {
             return Err(AppError::OperationCancelled);
         }
-        // 引けなかった起点は展開側が `unfinished` へ載せるので、ここでは判定だけに使う。
+        // An origin that could not be fetched is put into `unfinished` by the expansion side, so
+        // here it is used only for the decision.
         if item.include_mask().is_some()
             && let Ok(entry) = item.fs.get_item(&item.path)
             && entry.is_dir()
@@ -679,7 +756,8 @@ pub(super) fn collect_masked_files(
         }
         descendable.push(item.clone());
     }
-    // 件数しか使わないので、出所 FS つきの集約へ受けてから行だけを渡す。
+    // Only the count is used, so receive into the aggregate that carries the source FS and then
+    // pass on only the rows.
     let mut rows = UnfinishedRows::new();
     let expansion = expand_descended(
         &descendable,
@@ -692,12 +770,14 @@ pub(super) fn collect_masked_files(
     Ok(expansion.items)
 }
 
-/// [`Descend::Lift`] の展開（#1439）。直下の子（ファイルもフォルダーも）をそのまま 1 件 1 項目に
-/// して親（`item.rel_dir`）へ運び、名前は畳まない。列挙は 1 段だけ（非再帰）。
+/// The expansion of [`Descend::Lift`] (#1439). Each direct child (files and folders alike) becomes
+/// one item as is and is carried to the parent (`item.rel_dir`), and the name is not folded. The
+/// enumeration is only one level (non-recursive).
 ///
-/// `entry` は呼び出し元が `get_item` で引き直した実体。**実体がフォルダーでなければ運ばない**
-/// ——引き上げは「自分の親へ運ぶ」操作なので、[`Descend::Flatten`] のようにそのまま通すと
-/// 自己転送（親であり自分自身でもある器へ、自分自身を move しようとする）になる。
+/// `entry` is the entity the caller re-fetched with `get_item`. **If the entity is not a folder it
+/// is not carried** — a lift is an operation that "carries to one's own parent", so passing it
+/// through as is, like [`Descend::Flatten`], would become a self-transfer (trying to move itself
+/// into a container that is both its parent and itself).
 #[allow(clippy::too_many_arguments)]
 fn expand_lifted(
     item: &TransferSource,
@@ -727,7 +807,7 @@ fn expand_lifted(
         Err(e) if matches!(e, AppError::OperationCancelled) => return Err(e),
         Err(e) => {
             log::warn!(
-                "引き上げの対象 {:?} の列挙に失敗したため運ばない: {e}",
+                "Not carrying {:?}, the target of the lift, because its enumeration failed: {e}",
                 item.path
             );
             unfinished.push(UnfinishedItem {
@@ -744,8 +824,8 @@ fn expand_lifted(
         }
     };
 
-    // 起点が reparse point なら、開いたフォルダーとしては後始末（#2029）の対象にしない
-    // ——`remove_dir` はジャンクションをリンク先が空でなくても消してしまう。
+    // If the origin is a reparse point, it is not made a target of the cleanup (#2029) as an opened
+    // folder — `remove_dir` deletes a junction even if its link target is not empty.
     if !entry.is_reparse_point() {
         opened.push(OpenedSource {
             fs: item.fs.clone(),
@@ -765,7 +845,8 @@ fn expand_lifted(
         if child.file_type == FileType::ParentDir {
             continue;
         }
-        // 器と同名の子は、引き上げた先（親）で器自身と衝突するので運ばない。
+        // A child with the same name as the container collides with the container itself at the
+        // place it is lifted to (the parent), so it is not carried.
         if item.fs.name_equivalence().name_key(&child.name) == name_key {
             unfinished.push(UnfinishedItem {
                 src: child.path,
@@ -793,7 +874,7 @@ fn expand_lifted(
             rel_dir: item.rel_dir.clone(),
             dest_name: None,
             descend: None,
-            // 引き上げはマスクを無視する（#2229）。
+            // A lift ignores the mask (#2229).
             subtree: None,
         });
         *found += 1;
@@ -805,22 +886,26 @@ fn expand_lifted(
     Ok(())
 }
 
-/// 保持フィルター（#2229）の展開。フォルダーの配下を幅優先で辿り、フォルダーは必ず項目化せず
-/// 通過し、ファイルは `mask`（検索トークン文法の照合語）に一致したものだけを 1 件 1 項目へ
-/// 展開する。名前は畳まない（[`Descend::Flatten`] と違い `dest_name` は付けない）ので、
-/// 宛先の階層は出所と同じ形になる——[`TransferSource::rel_dir`] に `item.rel_dir` を土台として
-/// `[base] + sub_dirs` を積む。
+/// The expansion of the held filter (#2229). It walks what is under a folder breadth-first; a
+/// folder always passes through without becoming an item, and a file is expanded into one item per
+/// file only if it matches `mask` (a matching word in the search token grammar). The name is not
+/// folded (unlike [`Descend::Flatten`], no `dest_name` is attached), so the hierarchy at the
+/// destination has the same shape as the source — `[base] + sub_dirs` is pushed onto
+/// [`TransferSource::rel_dir`] with `item.rel_dir` as the foundation.
 ///
-/// `entry` は呼び出し元が `get_item` で引き直した実体（フォルダーであることは確認済み）。
+/// `entry` is the entity the caller re-fetched with `get_item` (it has been confirmed to be a
+/// folder).
 ///
-/// # opened は「運び出した」フォルダーだけ（#2229）
+/// # opened is only the folders that were "carried out" (#2229)
 ///
-/// [`OpenedSource`] は move の後始末（#2029）が空フォルダーを消す材料。マスクなしの展開と違い、
-/// **一致ゼロで終わった枝のフォルダーを積んではいけない**——元から空だった、または一致する
-/// ファイルが 1 件も無かった枝は、利用者がマスクで意図的に除いた場所であって、運び終えて
-/// 空になったわけではない。開いた候補は `(sub_dirs, path)` で控えておき、一致ファイルを
-/// 1 件項目化するたびにその祖先（`sub_dirs` の全接頭辞、空列＝起点を含む）を「運び出した」
-/// 集合へ入れ、最後にその集合に含まれる候補だけ [`OpenedSource`] として積む。
+/// [`OpenedSource`] is the material for the cleanup of a move (#2029) to delete empty folders.
+/// Unlike an expansion without a mask, **the folders of a branch that ended with zero matches must
+/// not be pushed** — a branch that was empty from the start, or that had no matching file at all,
+/// is a place the user intentionally excluded with the mask, not one that became empty after being
+/// carried. The opened candidates are noted as `(sub_dirs, path)`, and each time a matching file is
+/// made an item, its ancestors (all prefixes of `sub_dirs`, including the empty sequence = the
+/// origin) are put into the "carried out" set; finally only the candidates contained in that set
+/// are pushed as [`OpenedSource`].
 #[allow(clippy::too_many_arguments)]
 fn expand_masked(
     item: &TransferSource,
@@ -836,24 +921,28 @@ fn expand_masked(
     metadata: &dyn RoleResolver,
     ticker: &mut CollectTicker,
 ) -> Result<(), AppError> {
-    // 評価に I/O が要るトークン（`content:` / `empty:` / `tag:`）は `ItemCondition::parse` が
-    // 落とす（一覧の表示と同じ読み方）。メタデータ条件（#2577）だけはここで 1 件ずつ読んで評価する。
-    // 条件が 1 つも残らなければ絞らない（全ファイル一致）。
+    // Tokens whose evaluation needs I/O (`content:` / `empty:` / `tag:`) are dropped by
+    // `ItemCondition::parse` (the same reading as the list display). Only the metadata condition
+    // (#2577) is read and evaluated here one item at a time. If no condition remains, it does not
+    // narrow (all files match).
     let parsed = SubtreeMask::parse(mask);
     let matcher = parsed.matcher(metadata);
     let match_all = parsed.is_empty();
 
-    // 起点が reparse point なら、配下のファイルは降りて運ぶが（`copy_one_item` の `top_src`
-    // と同じ規約）、後始末（#2029）の対象にはしない。
+    // If the origin is a reparse point, the files under it are descended into and carried (the
+    // same convention as `top_src` of `copy_one_item`), but it is not made a target of the cleanup
+    // (#2029).
     let origin_is_reparse = entry.is_reparse_point();
     let top_name = entry.name.clone();
     let base = item.dest_name.clone().unwrap_or(entry.name);
 
-    // 幅優先（`pop_front`）。3 つめは列挙に失敗したときの一覧の名前欄用。
+    // Breadth-first (`pop_front`). The third is for the name column of the list when the
+    // enumeration fails.
     let mut queue: VecDeque<(PathBuf, Vec<String>, String)> = VecDeque::new();
     queue.push_back((item.path.clone(), Vec::new(), top_name.clone()));
 
-    // 開いた候補と、実際にファイルを運び出した接頭辞の集合（空列 ＝ 起点自身を含む）。
+    // The opened candidates, and the set of prefixes from which a file was actually carried out
+    // (the empty sequence = including the origin itself).
     let mut opened_candidates: Vec<(Vec<String>, PathBuf)> = Vec::new();
     let mut carried: HashSet<Vec<String>> = HashSet::new();
 
@@ -863,10 +952,12 @@ fn expand_masked(
         }
         let children = match list_children(item.fs.as_ref(), &dir, cancellation_token) {
             Ok(children) => children,
-            // 中断は「運べなかった項目」ではない。
+            // An interruption is not an "item that could not be carried".
             Err(e) if matches!(e, AppError::OperationCancelled) => return Err(e),
             Err(e) => {
-                log::warn!("保持フィルターの展開で列挙に失敗したため配下を諦める {dir:?}: {e}");
+                log::warn!(
+                    "Giving up on what is under {dir:?} because the enumeration in the held-filter expansion failed: {e}"
+                );
                 unfinished.push(UnfinishedItem {
                     src: dir,
                     name: dir_name,
@@ -890,10 +981,11 @@ fn expand_masked(
             if child.file_type == FileType::ParentDir {
                 continue;
             }
-            // 中身を透過的に読める tag（重複除去など）は実体なので運ぶ（#2402）。
+            // A tag whose content can be read transparently (deduplication, etc.) is an entity, so
+            // it is carried (#2402).
             if child.is_opaque_reparse_point() {
                 log::warn!(
-                    "保持フィルターの展開は起点より下の reparse point へ降りない（#1516）: {:?}",
+                    "The held-filter expansion does not descend into a reparse point below the origin (#1516): {:?}",
                     child.path
                 );
                 unfinished.push(UnfinishedItem {
@@ -914,7 +1006,7 @@ fn expand_masked(
             }
             ticker.tick(expanded.len(), &child.name, progress);
             if !match_all && !matcher.matches(&child) {
-                // 一致しないファイルは黙って飛ばす（unfinished に載せない）。
+                // A file that does not match is silently skipped (not put in unfinished).
                 continue;
             }
 
@@ -922,14 +1014,16 @@ fn expand_masked(
             rel_dir.push(base.clone());
             rel_dir.extend(sub_dirs.iter().cloned());
 
-            // 出所での居場所。`top_name`（FS が返した実名）を先頭に置いて `sub_dirs` を
-            // 続けた列——`base` はトップ項目の宛先名（別名コピーで変わりうる）で、居場所には
-            // 使わない。folded は `false`——ここで組む origin の `rel_dir` / `name` は常に
-            // 実名から導けており（`base` の畳み方や別名コピーの有無に関わらない）、戻し先
-            // `src_parent` は投入時に捕捉した実ディレクトリなので、別名コピーであっても
-            // `src_parent / origin.rel_dir / origin.name` は元の実位置を指す
-            // （[`origin_of`] の folded は「一覧が所在を載せた合成一覧」を締め出すためのもので、
-            // ここではその状況が起きない）。
+            // The position at the source. A sequence with `top_name` (the real name the FS
+            // returned) at the head followed by `sub_dirs` — `base` is the destination name of the
+            // top item (which can change in a copy under a different name) and is not used for the
+            // position. folded is `false` — the `rel_dir` / `name` of the origin built here can
+            // always be derived from real names (regardless of how `base` is folded or whether it
+            // is a copy under a different name), and the restore destination `src_parent` is the
+            // real directory captured at submission time, so even for a copy under a different
+            // name `src_parent / origin.rel_dir / origin.name` points at the original real
+            // position (the folded of [`origin_of`] is for shutting out "a synthetic list in which
+            // the list carried a location", and that situation does not occur here).
             let mut origin_rel = Vec::with_capacity(sub_dirs.len() + 1);
             origin_rel.push(top_name.clone());
             origin_rel.extend(sub_dirs.iter().cloned());
@@ -976,7 +1070,7 @@ fn expand_masked(
     Ok(())
 }
 
-/// [`expand_excluded`] の出力先（引数の数を抑えるための束）。
+/// The output destinations of [`expand_excluded`] (a bundle to keep the number of arguments down).
 struct ExcludeOut<'a> {
     unfinished: &'a mut Vec<UnfinishedItem>,
     placements: &'a mut HashMap<PathBuf, DescendedPlacement>,
@@ -985,22 +1079,29 @@ struct ExcludeOut<'a> {
     found: &'a mut usize,
 }
 
-/// [`expand_excluded`] の走査で見たフォルダー 1 つ。
+/// One folder seen in the scan of [`expand_excluded`].
 struct ExcludeNode {
     path: PathBuf,
-    /// 起点からこのフォルダーまでに通ったサブフォルダーの名前（起点自身は空）。
+    /// The names of the subfolders passed from the origin to this folder (empty for the origin
+    /// itself).
     sub_dirs: Vec<String>,
-    /// 親ノードの添字（起点は `None`）。幅優先で積むので親は必ず自分より前にいる。
+    /// The index of the parent node (`None` for the origin). It is pushed breadth-first, so the
+    /// parent is always before itself.
     parent: Option<usize>,
-    /// 除外に当たらず運ぶファイル（reparse point のファイルを含む）。
+    /// Files that do not hit an exclusion and are carried (including files that are reparse
+    /// points).
     files: Vec<FileItem>,
-    /// 除外に当たらず、降りたサブフォルダー（ノードの添字と実体）。
+    /// Subfolders that do not hit an exclusion and were descended into (the node index and the
+    /// entity).
     dirs: Vec<(usize, FileItem)>,
-    /// 降りない reparse point のフォルダー（#1516）。汚れたノードでだけ「運ばなかった」と報告する。
+    /// Folders that are reparse points and are not descended into (#1516). Reported as "not
+    /// carried" only on a tainted node.
     reparse_dirs: Vec<FileItem>,
-    /// 自分か配下に「フォルダーのままでは運べない」理由がある——除外に当たる子、列挙の失敗。
+    /// This folder or something under it has a reason why "it cannot be carried as a folder" — a
+    /// child that hits an exclusion, or a failure of the enumeration.
     tainted: bool,
-    /// 列挙に失敗した（`unfinished` へ載せ済み）。宛先に器を作らない。
+    /// The enumeration failed (already put into `unfinished`). No container is created at the
+    /// destination.
     failed: bool,
 }
 
@@ -1019,29 +1120,34 @@ impl ExcludeNode {
     }
 }
 
-/// 除外パターン（#1406）付きのフォルダー 1 件を展開する。
+/// Expands one folder that carries an exclude pattern (#1406).
 ///
-/// **2 パス**で動く。まず配下を全部辿って（除外に当たるフォルダーへは降りない）、フォルダーごとに
-/// 「除外に当たる子を自分か配下に持つか」（汚れ）を決め、次に起点から項目を積む:
+/// It works in **two passes**. First it walks everything under it (without descending into a folder
+/// that hits an exclusion) and decides for each folder "whether it has a child that hits an
+/// exclusion in itself or under it" (tainted); then it pushes the items starting from the origin:
 ///
-/// - **汚れていないフォルダーはフォルダーのまま 1 項目**にする。ネイティブ転送の速さ・空の
-///   サブフォルダー・フォルダー単位の移動（名前の付け替え）がそのまま生きる。起点が汚れて
-///   いなければ、起点自身が絞り込みなしの 1 項目になる（除外が 1 件も当たらなかった転送は
-///   従来と同じ形）。
-/// - **汚れたフォルダーは中へ降りる**——除外に当たらないファイルを 1 件 1 項目、サブフォルダーは
-///   再び同じ判定。宛先の器は [`DescendExpansion::ensure_dirs`] に積んでおく（中身が全部除外
-///   されたフォルダーも「除外分だけ欠けた複製」として空で現れる）。
-/// - **列挙に失敗したフォルダーは汚れとして扱い**、自分は `unfinished` へ載せて運ばない。
-///   中を読めない以上「除外物を含まない」とは言えず、フォルダーのまま運ぶと除外を素通りしうる。
-/// - 汚れたフォルダーの直下の reparse point のフォルダーは降りずに Skipped で報告する（#1516。
-///   [`expand_masked`] と同じ）。汚れていないフォルダーの中のものは、フォルダーごとの転送が
-///   普段どおり扱う。**reparse point のファイルは運ぶ**——クラウド同期のプレースホルダー
-///   （OneDrive 等）はこの属性を持つ普通のファイルで、落とすと同期フォルダーを運べなくなる。
+/// - **An untainted folder becomes one item as a folder.** The speed of the native transfer, empty
+///   subfolders and folder-level moves (renaming) all stay alive. If the origin is not tainted, the
+///   origin itself becomes one item without any narrowing (a transfer in which no exclusion hit at
+///   all has the same shape as before).
+/// - **A tainted folder is descended into** — files that do not hit an exclusion become one item
+///   per file, and subfolders get the same decision again. The containers at the destination are
+///   pushed onto [`DescendExpansion::ensure_dirs`] in advance (a folder whose contents were all
+///   excluded also appears, empty, as a "duplicate missing only the excluded part").
+/// - **A folder whose enumeration failed is treated as tainted**, and it itself is put into
+///   `unfinished` and not carried. As long as its contents cannot be read it cannot be said to
+///   "contain no excluded thing", and carrying it as a folder could let the exclusion slip through.
+/// - A folder that is a reparse point directly under a tainted folder is not descended into and is
+///   reported as Skipped (#1516; the same as [`expand_masked`]). Those inside an untainted folder
+///   are handled as usual by the folder-level transfer. **A file that is a reparse point is
+///   carried** — a cloud-sync placeholder (OneDrive, etc.) is an ordinary file that has this
+///   attribute, and dropping it would make a synced folder impossible to carry.
 ///
-/// 移動の後始末（#2029 `opened`）は積まない。降りたフォルダーは除外物か失敗を抱えているので
-/// 空にならない。
+/// The cleanup of a move (#2029 `opened`) is not pushed. A folder that was descended into holds an
+/// excluded thing or a failure, so it does not become empty.
 ///
-/// 配置（[`DescendedPlacement`]）は項目ごとに実名で組む（[`expand_masked`] と同じ形。Undo 用）。
+/// The placement ([`DescendedPlacement`]) is built per item with real names (the same shape as
+/// [`expand_masked`]; for Undo).
 fn expand_excluded(
     item: &TransferSource,
     entry: FileItem,
@@ -1053,7 +1159,8 @@ fn expand_excluded(
     let top_name = entry.name.clone();
     let base = item.dest_name.clone().unwrap_or_else(|| entry.name.clone());
 
-    // ---- 1 パス目: 走査して汚れを決める（幅優先。`nodes` 自体を待ち行列に使う） ----
+    // ---- First pass: scan and decide the taint (breadth-first; `nodes` itself is used as the
+    // queue) ----
     let mut nodes: Vec<ExcludeNode> = vec![ExcludeNode::new(item.path.clone(), Vec::new(), None)];
     let mut scanned = 0usize;
     let mut next = 0usize;
@@ -1066,10 +1173,12 @@ fn expand_excluded(
         let dir = nodes[index].path.clone();
         let children = match list_children(item.fs.as_ref(), &dir, cancellation_token) {
             Ok(children) => children,
-            // 中断は「運べなかった項目」ではない。
+            // An interruption is not an "item that could not be carried".
             Err(e) if matches!(e, AppError::OperationCancelled) => return Err(e),
             Err(e) => {
-                log::warn!("除外パターンの展開で列挙に失敗したため配下を諦める {dir:?}: {e}");
+                log::warn!(
+                    "Giving up on what is under {dir:?} because the enumeration in the exclude-pattern expansion failed: {e}"
+                );
                 let sub_dirs = &nodes[index].sub_dirs;
                 let name = sub_dirs.last().cloned().unwrap_or_else(|| top_name.clone());
                 out.unfinished.push(UnfinishedItem {
@@ -1099,7 +1208,8 @@ fn expand_excluded(
                 progress(collecting(scanned, &top_name, ByteProgressScope::Item));
             }
             if patterns.excludes(&child.name, child.is_dir()) {
-                // 除外に当たる子は黙って飛ばす（利用者が頼んだ結果で、運べなかった項目ではない）。
+                // A child that hits an exclusion is silently skipped (it is the result of what the
+                // user asked for, not an item that could not be carried).
                 nodes[index].tainted = true;
                 continue;
             }
@@ -1118,7 +1228,8 @@ fn expand_excluded(
             }
         }
     }
-    // 子は親より後ろに積まれているので、後ろから親へ汚れを伝えれば 1 周で決まる。
+    // Children are pushed after their parents, so propagating the taint to the parents from the back
+    // settles it in one sweep.
     for index in (1..nodes.len()).rev() {
         if nodes[index].tainted
             && let Some(parent) = nodes[index].parent
@@ -1127,9 +1238,9 @@ fn expand_excluded(
         }
     }
 
-    // ---- 2 パス目: 項目を積む ----
+    // ---- Second pass: push the items ----
     if !nodes[0].tainted {
-        // 1 件も当たらなかった。起点を絞り込みなしのフォルダー 1 項目として運ぶ。
+        // Nothing hit. Carry the origin as one folder item without any narrowing.
         out.placements.insert(
             item.path.clone(),
             DescendedPlacement {
@@ -1157,7 +1268,8 @@ fn expand_excluded(
         rel_dir.extend(node.sub_dirs.iter().cloned());
         out.ensure_dirs.push(rel_dir.clone());
 
-        // 出所での居場所（`top_name` ＝ FS が返した実名から。理由は `expand_masked` と同じ）。
+        // The position at the source (from `top_name` = the real name the FS returned; the reason is
+        // the same as in `expand_masked`).
         let mut origin_rel = Vec::with_capacity(node.sub_dirs.len() + 1);
         origin_rel.push(top_name.clone());
         origin_rel.extend(node.sub_dirs.iter().cloned());
@@ -1190,7 +1302,7 @@ fn expand_excluded(
         }
         for child in &node.reparse_dirs {
             log::warn!(
-                "除外パターンの展開は起点より下の reparse point へ降りない（#1516）: {:?}",
+                "The exclude-pattern expansion does not descend into a reparse point below the origin (#1516): {:?}",
                 child.path
             );
             out.unfinished.push(UnfinishedItem {
@@ -1211,18 +1323,21 @@ fn expand_excluded(
     Ok(())
 }
 
-/// 開いた出所フォルダーの後始末（#2029）。
+/// The cleanup of opened source folders (#2029).
 ///
-/// `remove_dir_all` 相当は使わない——1 件ずつ [`WritableFileSystem::remove_empty_dir`]（空でなければ
-/// 失敗する）を呼ぶ。**深い順に試す**のは、親を先に試すとまだ子フォルダーが残っていて必ず
-/// 失敗するため。ローカルのシェル経路にある前例
-/// `local_filesystem::transfer::remove_emptied_sources` と同じ規約——空でないフォルダーは削除
-/// そのものが失敗する原語に乗る。
+/// It does not use anything equivalent to `remove_dir_all` — it calls
+/// [`WritableFileSystem::remove_empty_dir`] (which fails if the folder is not empty) one at a time.
+/// **It tries deepest first** because trying a parent first would always fail, as the child folders
+/// still remain. The same convention as the precedent on the local shell route,
+/// `local_filesystem::transfer::remove_emptied_sources` — a folder that is not empty rides on a
+/// primitive whose deletion itself fails.
 ///
-/// **`Err` で止めない**。空でないための失敗は正しい振る舞いで、警告にはしない（`log::debug!`）。
+/// **It does not stop on `Err`.** A failure because the folder is not empty is correct behavior,
+/// and it is not made a warning (`log::debug!`).
 ///
-/// 戻り値は**実際に消えたフォルダーだけ**（`Unsupported`・`Err`・書き込み能力なし・中断で
-/// 試さなかった残りは載せない）。読み手はタグ追従（#2784）。
+/// The return value is **only the folders that were actually deleted** (the rest that were not
+/// tried because of `Unsupported`, `Err`, no write capability or an interruption are not listed).
+/// The reader is tag following (#2784).
 pub(super) fn remove_emptied_sources(
     mut opened: Vec<OpenedSource>,
     cancellation_token: &AtomicBool,
@@ -1235,14 +1350,14 @@ pub(super) fn remove_emptied_sources(
         }
         let Some(w) = o.fs.as_writable() else {
             log::debug!(
-                "出所 FS は書き込み能力を持たないため空フォルダーの後始末をしない: {:?}",
+                "Not cleaning up the empty folder because the source FS has no write capability: {:?}",
                 o.path
             );
             continue;
         };
         match w.remove_empty_dir(&o.path) {
             Ok(EmptyDirRemoval::Removed) => {
-                log::info!("空になった出所フォルダーを削除: {:?}", o.path);
+                log::info!("Deleted the source folder that became empty: {:?}", o.path);
                 removed.push(super::RemovedSource {
                     fs: super::SourceFs(o.fs.clone()),
                     path: o.path,
@@ -1252,26 +1367,35 @@ pub(super) fn remove_emptied_sources(
                 });
             }
             Ok(EmptyDirRemoval::Unsupported) => {
-                log::debug!("この FS は空フォルダー削除の原語を持たない: {:?}", o.path);
+                log::debug!(
+                    "This FS has no primitive for deleting an empty folder: {:?}",
+                    o.path
+                );
             }
             Err(e) => {
-                log::debug!("出所フォルダーは空でないため残す: {:?} ({e})", o.path);
+                log::debug!(
+                    "Keeping the source folder because it is not empty: {:?} ({e})",
+                    o.path
+                );
             }
         }
     }
     removed
 }
 
-/// 降りなかった項目の [`UnfinishedItem::rel_dir`] に入れる**畳み済み接頭辞の列**（#1984）。
+/// The **sequence of folded prefixes** to put into [`UnfinishedItem::rel_dir`] of an item that was
+/// not descended into (#1984).
 ///
-/// 枠の意味は「トップレベル項目の名前から始まる、その項目を包んでいたものの列」で、通常の
-/// 転送では**宛先の下に切るサブフォルダー**として読まれる。集中複写はサブフォルダーを切らない
-/// ので、`retry_sources` は同じ列を**名前の頭へ畳む材料**として読む（読み替えの分岐は
-/// `owner.descend` が持つ）。
+/// The meaning of the slot is "the sequence of things that wrapped the item, starting from the name
+/// of the top-level item", and in an ordinary transfer it is read as **the subfolders cut under the
+/// destination**. Flatten copy does not cut subfolders, so `retry_sources` reads the same sequence
+/// as **the material to fold into the head of the name** (the branch for that re-reading is held
+/// by `owner.descend`).
 ///
-/// ここを空にすると、再試行した項目が接頭辞を失って宛先の直下へ素の名前で落ちる
-/// ——`img/broken` を再試行すると `img_broken_x.png` ではなく `broken_x.png` になり、
-/// 別フォルダーの同名ファイルとの衝突をこの機能が防げなくなる（PR#2027 の再レビュー）。
+/// If this is left empty, a retried item loses its prefix and drops directly under the destination
+/// with its bare name — retrying `img/broken` gives `broken_x.png` instead of `img_broken_x.png`,
+/// and this feature can no longer prevent a collision with a file of the same name in another
+/// folder (the re-review of PR#2027).
 fn folded_prefix(base: &str, sub_dirs: &[String]) -> Vec<String> {
     let mut prefix = Vec::with_capacity(sub_dirs.len() + 1);
     prefix.push(base.to_string());
@@ -1279,14 +1403,15 @@ fn folded_prefix(base: &str, sub_dirs: &[String]) -> Vec<String> {
     prefix
 }
 
-/// 列挙に失敗したフォルダーの行が持つ [`UnfinishedItem::rel_dir`]（集中複写 #1984 と保持
-/// フィルター #2229 の展開で共通）。
+/// The [`UnfinishedItem::rel_dir`] held by the row of a folder whose enumeration failed (common to
+/// the expansions of flatten copy #1984 and the held filter #2229).
 ///
-/// サブフォルダーなら**自分の名前（`sub_dirs` の末尾）を落とした** [`folded_prefix`]。
-/// **起点自身（`sub_dirs` が空）なら空にする**（#2233）——`get_item` が失敗した起点の行と
-/// 同じ形。再試行はこの行を再び展開させ、展開が改めて `base` を頭に積むので、ここで
-/// `[base]` を持たせると二重になる。集中複写では `descended_retry` が `[img]` と自分の名前
-/// `img` を畳んで `img_img_x.png` を作り、保持フィルターでは宛先に `img/img/` を切る。
+/// For a subfolder it is [`folded_prefix`] **with its own name (the last of `sub_dirs`) dropped**.
+/// **For the origin itself (`sub_dirs` is empty) it is made empty** (#2233) — the same shape as the
+/// row of an origin whose `get_item` failed. A retry makes this row expand again, and the expansion
+/// pushes `base` at the head anew, so holding `[base]` here would double it. In flatten copy,
+/// `descended_retry` would fold `[img]` and its own name `img` and make `img_img_x.png`, and with
+/// the held filter it would cut `img/img/` at the destination.
 fn failed_listing_prefix(base: &str, sub_dirs: &[String]) -> Vec<String> {
     match sub_dirs.split_last() {
         Some((_own_name, parents)) => folded_prefix(base, parents),
@@ -1294,14 +1419,16 @@ fn failed_listing_prefix(base: &str, sub_dirs: &[String]) -> Vec<String> {
     }
 }
 
-/// 1 ディレクトリを列挙する。**中断トークンを FS まで渡す**（PR#2027 レビュー P2）。
+/// Enumerates one directory. **It passes the interruption token down to the FS** (PR#2027 review
+/// P2).
 ///
-/// [`collect_directory`](crate::domain::file_system::collect_directory) を使わないのはそのため
-/// ——あちらは `list_directory(.., None)` を呼ぶので、**トークンは 1 ディレクトリの列挙が
-/// 終わってからしか見られない**。呼び出し側のループで確認しても、巨大な単一ディレクトリや
-/// クラウドの列挙の**最中**には効かず、Issue が問題にしている列挙コストへの中断にならない。
-/// 実装側は列挙ループの中で見ている（`local_filesystem::query` / Graph の `check_cancellation`）
-/// ので、渡せば実際に効く。
+/// That is why [`collect_directory`](crate::domain::file_system::collect_directory) is not used —
+/// it calls `list_directory(.., None)`, so **the token can only be looked at after the enumeration
+/// of one directory has finished**. Even if it is checked in the caller's loop, it does not take
+/// effect **in the middle of** the enumeration of a huge single directory or of the cloud, and it
+/// would not be an interruption of the enumeration cost that the Issue is concerned about. The
+/// implementation side looks at it inside the enumeration loop (`local_filesystem::query` / Graph's
+/// `check_cancellation`), so passing it actually takes effect.
 fn list_children(
     fs: &dyn crate::domain::FileSystem,
     dir: &std::path::Path,
@@ -1312,19 +1439,22 @@ fn list_children(
     Ok(sink.items)
 }
 
-/// 展開がこの時間を超えて続いたら「収集中」を知らせ始める（#2577）。一瞬で終わる展開で
-/// 進捗ダイアログを出さない（上書き確認が先に出る転送で、その手前にダイアログが割り込まない）。
+/// If the expansion continues beyond this time, start notifying "collecting" (#2577). So that no
+/// progress dialog is shown for an expansion that finishes in an instant (in a transfer where the
+/// overwrite confirmation comes first, a dialog does not cut in before it).
 const SLOW_COLLECT: std::time::Duration = std::time::Duration::from_millis(500);
-/// 「収集中」を送る最短の間隔。メッセージキューを埋めない。
+/// The shortest interval at which "collecting" is sent. So as not to fill the message queue.
 const COLLECT_TICK: std::time::Duration = std::time::Duration::from_millis(250);
 
-/// 長引いた展開でだけ [`ByteProgressScope::Collecting`] の進捗を送る（#2577）。
+/// Sends [`ByteProgressScope::Collecting`] progress only for an expansion that drags on (#2577).
 ///
-/// 展開中の進捗（[`collecting`]）は処理件数が 0 のままなので、UI は進捗ダイアログを出さない
-/// ——メタデータを 1 件ずつ読む展開（`width:>4000` で数千枚を調べる等）では、何も見えず
-/// キャンセルの手段も無いまま長く待たせる。調べた項目ごとに [`Self::tick`] を呼べば、
-/// 開始から [`SLOW_COLLECT`] を過ぎたあと [`COLLECT_TICK`] おきに知らせる（一致件数ではなく
-/// 時間で間引くので、一致が 0 件の展開でも届く）。
+/// The progress during expansion ([`collecting`]) keeps the processed count at 0, so the UI does
+/// not show a progress dialog — in an expansion that reads metadata one item at a time (examining
+/// thousands of images with `width:>4000`, etc.), the user would wait a long time seeing nothing
+/// and with no means of canceling. If [`Self::tick`] is called for each examined item, it notifies
+/// every [`COLLECT_TICK`] after [`SLOW_COLLECT`] has passed since the start (it is thinned out by
+/// time rather than by the number of matches, so it gets through even for an expansion with zero
+/// matches).
 pub(super) struct CollectTicker {
     started: std::time::Instant,
     last: Option<std::time::Instant>,
@@ -1335,7 +1465,8 @@ impl CollectTicker {
         Self::started_at(std::time::Instant::now())
     }
 
-    /// 開始時刻を指定して作る（テストが壁時計に頼らず「長引いた」状態を作るため）。
+    /// Creates it with the start time specified (so that tests can create the "dragged on" state
+    /// without relying on the wall clock).
     pub(super) fn started_at(started: std::time::Instant) -> Self {
         Self {
             started,
@@ -1343,8 +1474,9 @@ impl CollectTicker {
         }
     }
 
-    /// 既存の収集中の通知（[`collecting`]）に載せる種別。知らせ始めた後は
-    /// [`ByteProgressScope::Collecting`]、それまでは [`ByteProgressScope::Item`]（ダイアログを出さない）。
+    /// The kind to put on the existing collecting notification ([`collecting`]). After it has
+    /// started notifying it is [`ByteProgressScope::Collecting`]; until then it is
+    /// [`ByteProgressScope::Item`] (no dialog is shown).
     pub(super) fn scope(&self) -> ByteProgressScope {
         if self.last.is_some() {
             ByteProgressScope::Collecting
@@ -1353,8 +1485,8 @@ impl CollectTicker {
         }
     }
 
-    /// 項目を 1 つ調べるたびに呼ぶ。`found` はそれまでに運ぶと決まった件数、`current` は
-    /// 調べている項目の名前。
+    /// Call it each time one item is examined. `found` is the number decided so far to be carried,
+    /// and `current` is the name of the item being examined.
     pub(super) fn tick(
         &mut self,
         found: usize,
@@ -1381,12 +1513,12 @@ impl CollectTicker {
     }
 }
 
-/// 列挙中の進捗通知。`processed_items` は 0 のままなので、ダイアログは作られても現れない
-/// （長引いたときは [`CollectTicker`] が別に知らせる）。
+/// The progress notification during enumeration. `processed_items` stays 0, so the dialog is
+/// created but does not appear (when it drags on, [`CollectTicker`] notifies separately).
 ///
-/// `scope` は通常 [`ByteProgressScope::Item`]。[`CollectTicker`] が知らせ始めた後は
-/// [`CollectTicker::scope`] で [`ByteProgressScope::Collecting`] を渡す——Item のままだと、表示中の
-/// ダイアログで速度の行が「対象を集めています」と空欄の間でちらつく。
+/// `scope` is normally [`ByteProgressScope::Item`]. After [`CollectTicker`] has started notifying,
+/// pass [`ByteProgressScope::Collecting`] via [`CollectTicker::scope`] — if it stayed Item, the
+/// speed row of the displayed dialog would flicker between "Collecting items" and blank.
 fn collecting(found: usize, current: &str, scope: ByteProgressScope) -> ProgressInfo {
     ProgressInfo {
         total_items: found,

@@ -10,7 +10,8 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-/// テスト用: 進捗 no-op・キャンセル無し・常に Overwrite で `cross_fs_copy_items` を呼ぶ。
+/// For tests: calls `cross_fs_copy_items` with no-op progress, no cancellation, and always
+/// Overwrite.
 fn run_mock_copy(
     srcs: Vec<PathBuf>,
     src_fs: Arc<dyn FileSystem>,

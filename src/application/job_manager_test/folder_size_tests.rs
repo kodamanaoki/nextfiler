@@ -1,12 +1,14 @@
-//! フォルダーサイズ計算（#39）の走査ジョブ。
+//! The scan job for folder size calculation (#39).
 //!
-//! 走査そのもの（再帰・reparse point・読めない枝）は `application::folder_size` のユニット
-//! テストが押さえているので、ここは**ジョブとしての振る舞い**——複数対象の足し合わせ、
-//! 1 件失敗しても続けること、キャンセルの伝播、そして**通知の局面と順序**を見る。
+//! The scan itself (recursion, reparse points, unreadable branches) is covered by the unit tests of
+//! `application::folder_size`, so this file looks at **behavior as a job** — summing multiple
+//! targets, continuing even if one fails, propagation of cancellation, and **the phases and order of
+//! notifications**.
 //!
-//! 通知の順序が要点になるのは、UI がこの経路だけで結果を知るため。完了を告げるより先に
-//! 収集先を読まれると空の結果が出るし、中断を完了と区別できないと**途中までの合計が
-//! 最終値の顔で表示される**。
+//! The order of notifications is the crux because the UI learns the result through this route alone.
+//! If the collection target is read before completion is announced, an empty result appears, and if
+//! an abort cannot be told apart from completion, **a partial total is displayed as if it were the
+//! final value**.
 
 use super::super::*;
 use crate::application::folder_size::{FolderSizeEntry, FolderSizeTarget, FolderSizeTotals};
@@ -17,10 +19,11 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
-/// 通知を局面つきで記録するテスト用 `FolderSizeNotifier`。
+/// A test `FolderSizeNotifier` that records notifications together with their phase.
 ///
-/// 完了時点で収集先に何件積まれていたかも一緒に控える。「完了を告げる前に結果を積み終えて
-/// いるか」は、後から `collected` を見るだけでは分からない（テスト実行時には既に揃っている）。
+/// It also notes how many items had been pushed into the collection target at the time of
+/// completion. "Were the results fully pushed before completion was announced?" cannot be known by
+/// looking at `collected` afterwards (by the time the test runs they are already all there).
 #[derive(Default)]
 struct RecordingNotifier {
     seen: Mutex<Vec<(FolderSizePhase, FolderSizeTotals, usize)>>,
@@ -53,9 +56,14 @@ impl RecordingNotifier {
             .collect()
     }
 
-    /// 最後の通知（＝完了か中断）。
+    /// The last notification (= completion or abort).
     fn last(&self) -> (FolderSizePhase, FolderSizeTotals, usize) {
-        *self.seen.lock().unwrap().last().expect("通知が 1 件も無い")
+        *self
+            .seen
+            .lock()
+            .unwrap()
+            .last()
+            .expect("there is not a single notification")
     }
 }
 
@@ -96,7 +104,7 @@ fn file_target(path: &str, name: &str, size: u64) -> FolderSizeTarget {
     }
 }
 
-/// ジョブを単体で（ワーカースレッドを介さず）実行する。
+/// Runs the job on its own (without going through a worker thread).
 fn run(job: &dyn FileJob, token: &AtomicBool) -> Result<(), AppError> {
     let progress: &(dyn Fn(ProgressInfo) + Send + Sync) = &|_| {};
     let ui = crate::domain::job_ui::NoopJobUiDelegate;
@@ -112,7 +120,7 @@ fn run(job: &dyn FileJob, token: &AtomicBool) -> Result<(), AppError> {
     job.execute(&ctx)
 }
 
-/// ジョブと、その通知先・収集先を組み立てる。
+/// Assembles the job together with its notification target and collection target.
 fn size_job(
     fs: &Arc<MockFileSystem>,
     targets: Vec<FolderSizeTarget>,
@@ -135,8 +143,9 @@ fn size_job(
     (job, notifier, collected)
 }
 
-/// 複数対象を足し合わせ、対象ごとの内訳も残す。読み取り専用なので `Concurrent` レーン、
-/// 完了通知は汎用経路に載せない（`Dedicated`）。
+/// Sums multiple targets and also keeps a per-target breakdown. It is read-only, so it goes on the
+/// `Concurrent` lane, and the completion notification is not put on the generic route
+/// (`Dedicated`).
 #[test]
 fn folder_size_job_sums_targets_and_keeps_the_breakdown() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -162,18 +171,18 @@ fn folder_size_job_sums_targets_and_keeps_the_breakdown() {
     assert_eq!(
         file_op::completion_route(file_op::FOLDER_SIZE),
         file_op::CompletionRoute::Dedicated,
-        "汎用経路に載せると進捗ダイアログが開き、完了で再列挙まで走る"
+        "on the generic route the progress dialog would open and re-enumeration would even run on completion"
     );
     assert!(run(&job, &AtomicBool::new(false)).is_ok());
 
     let (phase, totals, entries_at_finish) = notifier.last();
     assert_eq!(phase, FolderSizePhase::Finished);
-    assert_eq!(totals.bytes, 307, "3 対象の合計");
+    assert_eq!(totals.bytes, 307, "total of the 3 targets");
     assert_eq!(totals.files, 3);
     assert!(!totals.is_partial());
     assert_eq!(
         entries_at_finish, 3,
-        "完了を告げる前に結果を積み終えているべき（UI はこの通知で収集先を読む）"
+        "the results should be fully pushed before completion is announced (the UI reads the collection target on this notification)"
     );
 
     let entries = collected.lock().unwrap();
@@ -182,15 +191,16 @@ fn folder_size_job_sums_targets_and_keeps_the_breakdown() {
         .map(|e| {
             (
                 e.target.name.as_str(),
-                e.outcome.as_ref().expect("読めるはず").bytes,
+                e.outcome.as_ref().expect("should be readable").bytes,
             )
         })
         .collect();
     assert_eq!(by_name, vec![("a", 100), ("b", 200), ("c.txt", 7)]);
 }
 
-/// 1 件読めなくても他の対象は返す。読めなかった対象は但し書きに数える——数えないと、
-/// **1 つも読めていないのに `0 B` が確定値の顔で出る**。
+/// Even if one target is unreadable, the other targets are still returned. Unreadable targets are
+/// counted in the caveat — if they were not counted, **`0 B` would appear as if it were a settled
+/// value even though not a single one could be read**.
 #[test]
 fn a_target_that_cannot_be_read_does_not_kill_the_batch() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -198,7 +208,7 @@ fn a_target_that_cannot_be_read_does_not_kill_the_batch() {
         PathBuf::from(r"C:\work\ok"),
         vec![file_item("x.txt", r"C:\work\ok", 50)],
     );
-    // `denied` は登録しない＝列挙が失敗する。
+    // `denied` is not registered = enumeration fails.
     let (job, notifier, collected) = size_job(
         &fs,
         vec![
@@ -211,18 +221,28 @@ fn a_target_that_cannot_be_read_does_not_kill_the_batch() {
 
     let (phase, totals, _) = notifier.last();
     assert_eq!(phase, FolderSizePhase::Finished);
-    assert_eq!(totals.bytes, 50, "読めた対象の合計は返すべき");
+    assert_eq!(
+        totals.bytes, 50,
+        "the total of the readable targets should be returned"
+    );
     assert_eq!(totals.unreadable, 1);
-    assert!(totals.is_partial(), "但し書きが要る状態のはず");
+    assert!(totals.is_partial(), "should be a state that needs a caveat");
 
     let entries = collected.lock().unwrap();
-    assert_eq!(entries.len(), 2, "失敗した対象も内訳に残す");
-    assert!(entries[0].outcome.is_err(), "失敗は理由付きで残る");
+    assert_eq!(
+        entries.len(),
+        2,
+        "the failed target is kept in the breakdown too"
+    );
+    assert!(
+        entries[0].outcome.is_err(),
+        "the failure is kept together with its reason"
+    );
     assert!(entries[1].outcome.is_ok());
 }
 
-/// キャンセルは完了と区別して通知する。`Finished` を送ってしまうと、途中までの合計が
-/// 最終値として表示に残る。
+/// Cancellation is notified distinctly from completion. If `Finished` were sent, the partial total
+/// would remain on display as the final value.
 #[test]
 fn cancellation_is_reported_as_cancelled_not_finished() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -234,12 +254,13 @@ fn cancellation_is_reported_as_cancelled_not_finished() {
     assert_eq!(
         notifier.phases(),
         vec![FolderSizePhase::Cancelled],
-        "中断だけを告げるべき（完了を混ぜない）"
+        "should announce the abort only (do not mix in completion)"
     );
 }
 
-/// 対象が空ならジョブを起こさない（`JobManager` 側の入口）。起こすと、何も測らない通知が
-/// 1 往復して表示だけが「フォルダーサイズ 0 B」に変わる。
+/// If the targets are empty, no job is started (the entry point on the `JobManager` side). If one
+/// were started, a notification that measures nothing would make a round trip and only the display
+/// would change to "Folder size 0 B".
 #[test]
 fn an_empty_target_list_does_not_create_a_job() {
     let jm = JobManager::new(Arc::new(
@@ -258,18 +279,18 @@ fn an_empty_target_list_does_not_create_a_job() {
     assert!(id.is_none());
 }
 
-/// ローカルのフォルダーは、投入時の `modified`（一覧の値。ここでは陳腐化を確かめるため
-/// `UNIX_EPOCH` を渡す）ではなく、`FolderSizeJob` が計算前に直接 stat した値を記録する
-/// （#2327）。一覧の mtime のまま記録すると、次に開いたときのキャッシュ照合が
-/// 常に不一致になる（#1415 の実測）。
+/// For a local folder, what is recorded is not the `modified` at submission (the listing's value;
+/// here `UNIX_EPOCH` is passed to check for staleness) but the value that `FolderSizeJob` stat'ed
+/// directly before the calculation (#2327). If the listing's mtime were recorded as is, the cache
+/// match the next time the folder is opened would never agree (measured in #1415).
 #[test]
 fn folder_size_job_records_the_direct_stat_mtime() {
     use crate::infrastructure::local_filesystem::LocalFileSystem;
 
     let temp_dir = tempfile::TempDir::new().expect("tempdir");
     let dir = temp_dir.path().join("target");
-    std::fs::create_dir(&dir).expect("フォルダー作成");
-    std::fs::write(dir.join("x.txt"), b"hello").expect("ファイル作成");
+    std::fs::create_dir(&dir).expect("create folder");
+    std::fs::write(dir.join("x.txt"), b"hello").expect("create file");
 
     let fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::new());
     let target = FolderSizeTarget {
@@ -299,11 +320,11 @@ fn folder_size_job_records_the_direct_stat_mtime() {
     let recorded = entries[0]
         .target
         .modified
-        .expect("直接 stat の値が記録されるはず");
+        .expect("the directly stat'ed value should be recorded");
     assert_ne!(
         recorded,
         std::time::UNIX_EPOCH,
-        "投入時の一覧値のまま残ってはいけない"
+        "must not remain as the listing value from submission"
     );
     let expected = std::fs::metadata(&dir)
         .expect("stat")
@@ -314,18 +335,19 @@ fn folder_size_job_records_the_direct_stat_mtime() {
         .unwrap_or_else(|e| e.duration());
     assert!(
         diff.as_secs() < 1,
-        "直接 stat の値と一致するはず: recorded={recorded:?}, expected={expected:?}"
+        "should match the directly stat'ed value: recorded={recorded:?}, expected={expected:?}"
     );
 }
 
-/// 実 FS の 1 フォルダー（5000 バイト。小さいファイルは MFT 常駐で占有 0 になりうるので大きめのファイル 1 つ）を `on_disk` 指定で測った合計。
+/// The total measured with `on_disk` specified for one folder on the real FS (5000 bytes; small
+/// files can be MFT-resident and occupy 0, so a single larger file).
 fn measure_real_folder(on_disk: bool) -> FolderSizeTotals {
     use crate::infrastructure::local_filesystem::LocalFileSystem;
 
     let temp_dir = tempfile::TempDir::new().expect("tempdir");
     let dir = temp_dir.path().join("target");
-    std::fs::create_dir(&dir).expect("フォルダー作成");
-    std::fs::write(dir.join("x.txt"), vec![7u8; 5000]).expect("ファイル作成");
+    std::fs::create_dir(&dir).expect("create folder");
+    std::fs::write(dir.join("x.txt"), vec![7u8; 5000]).expect("create file");
 
     let fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::new());
     let target = FolderSizeTarget {
@@ -351,13 +373,14 @@ fn measure_real_folder(on_disk: bool) -> FolderSizeTotals {
     assert!(run(&job, &AtomicBool::new(false)).is_ok());
 
     let entries = collected.lock().unwrap();
-    let totals = entries[0].outcome.clone().expect("測れるはず");
-    // 完了通知の総計にも同じ値が乗る（`add` 経由）。
+    let totals = entries[0].outcome.clone().expect("should be measurable");
+    // The same value is carried in the completion notification's grand total too (via `add`).
     assert_eq!(notifier.last().1.allocated, totals.allocated);
     totals
 }
 
-/// `on_disk == false` は probe を呼ばず、占有関連はすべて 0 のまま（従来の計測を変えない）。
+/// `on_disk == false` does not call the probe, and everything related to occupancy stays 0 (the
+/// existing measurement is not changed).
 #[test]
 fn folder_size_job_without_on_disk_leaves_allocation_zero() {
     let totals = measure_real_folder(false);
@@ -368,18 +391,20 @@ fn folder_size_job_without_on_disk_leaves_allocation_zero() {
     assert_eq!(totals.deduped_links, 0);
 }
 
-/// `on_disk == true` は実 FS の占有（クラスタ丸め。1 バイト以上のファイルで > 0）を求める。
+/// `on_disk == true` obtains the occupancy on the real FS (rounded to clusters; > 0 for a file of 1
+/// byte or more).
 #[test]
 fn folder_size_job_with_on_disk_measures_allocation() {
     let totals = measure_real_folder(true);
 
-    assert_eq!(totals.bytes, 5000, "論理サイズは変わらない");
-    assert!(totals.allocated > 0, "実際: {}", totals.allocated);
+    assert_eq!(totals.bytes, 5000, "the logical size does not change");
+    assert!(totals.allocated > 0, "actual: {}", totals.allocated);
     assert_eq!(totals.alloc_unknown, 0);
 }
 
-/// Physical でない対象は `on_disk: true` でも占有を求められないので、論理サイズで代用して
-/// 完了通知の総計に `alloc_unknown == files` / `allocated == bytes` が乗る。
+/// A target that is not Physical cannot have its occupancy obtained even with `on_disk: true`, so
+/// the logical size is substituted and the completion notification's grand total carries
+/// `alloc_unknown == files` / `allocated == bytes`.
 #[test]
 fn folder_size_job_on_disk_substitutes_for_non_physical_target() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -400,7 +425,7 @@ fn folder_size_job_on_disk_substitutes_for_non_physical_target() {
     assert!(run(&job, &AtomicBool::new(false)).is_ok());
 
     let entries = collected.lock().unwrap();
-    let totals = entries[0].outcome.clone().expect("測れるはず");
+    let totals = entries[0].outcome.clone().expect("should be measurable");
     assert_eq!(totals.files, 2);
     assert_eq!(totals.alloc_unknown, totals.files);
     assert_eq!(totals.allocated, totals.bytes);
@@ -409,12 +434,14 @@ fn folder_size_job_on_disk_substitutes_for_non_physical_target() {
     assert_eq!(last.allocated, 30);
 }
 
-/// フォルダーサイズ・ディスク使用量とも、実 FS（`LocalFileSystem`）で tag を合成した DFS link /
-/// HSM のフォルダーへ降りず、`skipped_links` に数える（#2409）。tag は `list_directory` に
-/// `0x410`＋tag で載り、中の列挙は担当フィルターが無いので 1920 で失敗する。
+/// Both folder size and disk usage, on the real FS (`LocalFileSystem`), do not descend into a DFS
+/// link / HSM folder whose tag was synthesized, and count it in `skipped_links` (#2409). The tag
+/// appears in `list_directory` as `0x410` + tag, and enumerating inside fails with 1920 because
+/// there is no responsible filter.
 ///
-/// 落ちる条件: `measure_tree` のフォルダーの判定を `is_link_reparse_point()` に戻す（降りて 1920
-/// になり、`unreadable` 2・`dirs` 2 になる。修正前に実測）。Cloud tag は消せなくなるので合成しない。
+/// Fails when: the folder decision in `measure_tree` is reverted to `is_link_reparse_point()` (it
+/// descends and gets 1920, giving `unreadable` 2 and `dirs` 2; measured before the fix). A Cloud
+/// tag cannot be removed afterwards, so it is not synthesized.
 #[test]
 fn folder_size_job_skips_synthetic_opaque_reparse_folders() {
     use crate::infrastructure::local_filesystem::LocalFileSystem;
@@ -422,11 +449,11 @@ fn folder_size_job_skips_synthetic_opaque_reparse_folders() {
 
     let temp_dir = tempfile::TempDir::new().expect("tempdir");
     let dir = temp_dir.path().join("target");
-    std::fs::create_dir(&dir).expect("フォルダー作成");
-    std::fs::write(dir.join("x.txt"), vec![7u8; 5000]).expect("ファイル作成");
+    std::fs::create_dir(&dir).expect("create folder");
+    std::fs::write(dir.join("x.txt"), vec![7u8; 5000]).expect("create file");
     for (name, tag) in [("dfs", 0x8000_000A), ("hsm", 0x8000_0004)] {
         let d = dir.join(name);
-        std::fs::create_dir(&d).expect("フォルダー作成");
+        std::fs::create_dir(&d).expect("create folder");
         set_reparse_tag(&d, tag);
     }
 
@@ -453,11 +480,11 @@ fn folder_size_job_skips_synthetic_opaque_reparse_folders() {
         let totals = collected.lock().unwrap()[0]
             .outcome
             .clone()
-            .expect("測れるはず");
+            .expect("should be measurable");
         assert_eq!(totals.skipped_links, 2, "on_disk={on_disk}: {totals:?}");
         assert_eq!(
             totals.unreadable, 0,
-            "on_disk={on_disk}: 読めなかったのではなく飛ばした: {totals:?}"
+            "on_disk={on_disk}: skipped rather than unreadable: {totals:?}"
         );
         assert_eq!(totals.dirs, 0, "on_disk={on_disk}");
         assert_eq!(totals.files, 1, "on_disk={on_disk}");

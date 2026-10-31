@@ -1,7 +1,9 @@
-//! ジョブが宣言する「操作の対象」（`FileJob::log_subjects`、#1449）と、完了通知での受け渡し。
+//! The "operation subjects" a job declares (`FileJob::log_subjects`, #1449) and how they are handed
+//! over in the completion notification.
 //!
-//! 記録するのは実体を変えうるジョブだけで、読むだけのジョブは `None` を返す。対象はラベル
-//! （要約）ではなくジョブ自身から取る——Undo/Redo で投入されたジョブはラベルの合流点を通らない。
+//! Only jobs that can change the underlying items are recorded; read-only jobs return `None`. The
+//! subjects are taken from the job itself rather than from the label (summary) — jobs submitted by
+//! Undo/Redo do not pass through the label's merge point.
 
 use super::super::*;
 use crate::application::batch_rename::{EntryStatus, RenamePlan, RenamePlanEntry};
@@ -25,7 +27,8 @@ fn mock() -> (Arc<MockFileSystem>, Arc<dyn FileSystem>) {
     (fs, dyn_fs)
 }
 
-/// 表示名を**パスと違う綴り**にして、名前をパスから導いていないことも縛る。
+/// Gives the display names a **spelling different from the path**, which also pins down that the
+/// names are not derived from the path.
 fn sources(fs: &Arc<dyn FileSystem>) -> Vec<TransferSource> {
     TransferSource::all_from(
         vec![
@@ -66,7 +69,9 @@ fn names_and_paths(s: &OperationSubjects) -> Vec<(&str, &str)> {
 #[test]
 fn copy_job_declares_sources_and_destination() {
     let (_, fs) = mock();
-    let s = copy_job(&fs).log_subjects().expect("コピーは記録対象");
+    let s = copy_job(&fs)
+        .log_subjects()
+        .expect("a copy is a recorded subject");
     assert_eq!(
         names_and_paths(&s),
         vec![("表示A", "C:\\src\\a.txt"), ("表示B", "C:\\src\\b.txt")]
@@ -89,7 +94,7 @@ fn move_job_declares_sources_and_destination() {
         timestamp_tolerance: Default::default(),
         verify: false,
     };
-    let s = job.log_subjects().expect("移動は記録対象");
+    let s = job.log_subjects().expect("a move is a recorded subject");
     assert_eq!(
         names_and_paths(&s),
         vec![("表示A", "C:\\src\\a.txt"), ("表示B", "C:\\src\\b.txt")]
@@ -97,7 +102,7 @@ fn move_job_declares_sources_and_destination() {
     assert_eq!(s.destination.as_deref(), Some("D:\\moved"));
 }
 
-/// 恒久削除は Undo の対象外だが、だからこそ操作ログに残る。
+/// A permanent deletion is outside Undo, but that is exactly why it stays in the operation log.
 #[test]
 fn permanent_delete_declares_every_item() {
     let (_, fs) = mock();
@@ -110,10 +115,10 @@ fn permanent_delete_declares_every_item() {
         };
         let s = job
             .log_subjects()
-            .unwrap_or_else(|| panic!("削除は記録対象 (permanent={permanent})"));
+            .unwrap_or_else(|| panic!("a deletion is a recorded subject (permanent={permanent})"));
         assert_eq!(s.total, 2, "permanent={permanent}");
         assert_eq!(s.items[0].name, "表示A");
-        assert_eq!(s.destination, None, "削除に宛先は無い");
+        assert_eq!(s.destination, None, "a deletion has no destination");
     }
 }
 
@@ -127,7 +132,7 @@ fn rename_job_declares_from_and_to() {
         fs,
         hwnd: None,
     };
-    let s = job.log_subjects().expect("改名は記録対象");
+    let s = job.log_subjects().expect("a rename is a recorded subject");
     assert_eq!(s.items.len(), 1);
     assert_eq!(s.items[0].path, "C:\\src\\a.txt");
     assert_eq!(s.items[0].to.as_deref(), Some("C:\\src\\z.txt"));
@@ -155,8 +160,10 @@ fn batch_rename_declares_each_pair() {
         fs,
         hwnd: None,
     };
-    let s = job.log_subjects().expect("一括改名は記録対象");
-    // 実行しない項目（変化なし）は載せない。
+    let s = job
+        .log_subjects()
+        .expect("a batch rename is a recorded subject");
+    // Items that are not executed (unchanged) are not carried.
     assert_eq!(s.total, 2);
     assert_eq!(s.items[0].name, "a.txt");
     assert_eq!(s.items[0].path, "C:\\src\\a.txt");
@@ -193,7 +200,9 @@ fn sync_apply_declares_deletes_and_copies() {
         hwnd: None,
         timestamp_tolerance: Default::default(),
     };
-    let s = job.log_subjects().expect("同期の適用は記録対象");
+    let s = job
+        .log_subjects()
+        .expect("a sync apply is a recorded subject");
     assert_eq!(
         names_and_paths(&s),
         vec![
@@ -202,15 +211,17 @@ fn sync_apply_declares_deletes_and_copies() {
         ]
     );
     assert_eq!(s.total, 2);
-    // 書き込む先（上書きされうる右側）を宛先パスで引けるよう、コピーは項目ごとに `to` を持つ
-    // （PR レビュー P2。同期は `transfer_undo` を作らないので、完了後の確かめ直しでは補えない）。
+    // So that the write target (the right side, which may be overwritten) can be looked up by
+    // destination path, a copy holds a `to` per item (PR review P2. Sync does not build
+    // `transfer_undo`, so it cannot be compensated for by re-verifying after completion).
     assert_eq!(s.items[1].to.as_deref(), Some("C:\\dst\\new.txt"));
-    assert_eq!(s.items[0].to, None, "削除には行き先が無い");
+    assert_eq!(s.items[0].to, None, "a deletion has no target location");
 }
 
-/// ID 方式（Google Drive）の宛先へ同期したコピーは、宛先フォルダーの表示パスと子の名前、
-/// 宛先フォルダーの id を残す（PR レビュー P2）。`join` → `to_fs_path` で組むと子の**名前**
-/// だけが id の位置に入り、別のクラウドフォルダーへの同期と区別が付かなくなる。
+/// A copy synced to an ID-based destination (Google Drive) keeps the destination folder's display
+/// path, the child's name, and the destination folder's id (PR review P2). If built with `join` →
+/// `to_fs_path`, only the child's **name** goes into the id position, and it can no longer be
+/// told apart from a sync to a different cloud folder.
 #[test]
 fn sync_into_an_id_based_folder_keeps_the_folder_identity() {
     let (_, fs) = mock();
@@ -240,19 +251,25 @@ fn sync_into_an_id_based_folder_keeps_the_folder_identity() {
         hwnd: None,
         timestamp_tolerance: Default::default(),
     };
-    let s = job.log_subjects().expect("同期の適用は記録対象");
-    let to = s.items[0].to.clone().expect("コピーは行き先を持つ");
-    assert_ne!(to, "new.txt", "子の名前だけになっている");
+    let s = job
+        .log_subjects()
+        .expect("a sync apply is a recorded subject");
+    let to = s.items[0].to.clone().expect("a copy has a target location");
+    assert_ne!(to, "new.txt", "it has become just the child's name");
     assert!(
         to.starts_with("Google Drive/Backup/new.txt"),
-        "宛先フォルダーの表示パスと子の名前が無い: {to}"
+        "the destination folder's display path and the child's name are missing: {to}"
     );
-    assert!(to.contains("12345"), "宛先フォルダーの id が無い: {to}");
+    assert!(
+        to.contains("12345"),
+        "the destination folder's id is missing: {to}"
+    );
 }
 
-/// フォルダー作成は**実際に作ったもの**で記録する（PR レビュー P2）。実績は `(親, 作ったもの)`
-/// なので既定の照合は当たらない。合成した `{親}/{名前}` のままだと、id ベースのクラウドでは
-/// 存在しないパス、シェルが `名前 (2)` へ作り直したローカルでは別の既存フォルダーを指す。
+/// Folder creation is recorded with **what was actually created** (PR review P2). The results are
+/// `(parent, created item)`, so the default matching does not hit. With the synthesized
+/// `{parent}/{name}` left as is, it points to a nonexistent path on an id-based cloud, and to a
+/// different existing folder on a local FS where the shell recreated it as `name (2)`.
 #[test]
 fn created_dir_is_recorded_where_it_was_actually_created() {
     let (_, fs) = mock();
@@ -262,7 +279,9 @@ fn created_dir_is_recorded_where_it_was_actually_created() {
         fs,
         hwnd: None,
     };
-    let mut s = job.log_subjects().expect("作成は記録対象");
+    let mut s = job
+        .log_subjects()
+        .expect("a creation is a recorded subject");
     job.land_subjects(
         &mut s,
         &TransferUndoInfo {
@@ -273,12 +292,13 @@ fn created_dir_is_recorded_where_it_was_actually_created() {
     assert_eq!(s.items[0].path, "C:\\src\\new (2)");
     assert_eq!(
         s.items[0].name, "new",
-        "名前は宣言のまま（パスから導かない）"
+        "the name stays as declared (not derived from the path)"
     );
 }
 
-/// 一括フォルダー作成の実績の右は「その項目を持つ最上位の新しいフォルダー」で、着地先では
-/// ない。既定の照合を使うと、行き先へ最上位のフォルダーが書かれてしまう。
+/// The right of a batch folder creation's results is "the topmost new folder that holds that item",
+/// not the landing destination. If the default matching were used, the topmost folder would be
+/// written as the target location.
 #[test]
 fn bulk_created_dirs_do_not_take_the_owning_root_as_a_destination() {
     let (_, fs) = mock();
@@ -289,7 +309,9 @@ fn bulk_created_dirs_do_not_take_the_owning_root_as_a_destination() {
         hwnd: None,
         outcome: Default::default(),
     };
-    let mut s = job.log_subjects().expect("作成は記録対象");
+    let mut s = job
+        .log_subjects()
+        .expect("a creation is a recorded subject");
     let key = PathBuf::from(&s.items[0].path);
     job.land_subjects(
         &mut s,
@@ -301,7 +323,7 @@ fn bulk_created_dirs_do_not_take_the_owning_root_as_a_destination() {
     assert_eq!(s.items[0].to, None);
 }
 
-/// 読むだけのジョブは記録しない（新しい操作ログの行を増やさない）。
+/// Read-only jobs are not recorded (no new operation log rows are added).
 #[test]
 fn read_only_jobs_declare_nothing() {
     use crate::application::file_hash::{HashAlgorithm, HashTarget};
@@ -353,13 +375,14 @@ fn run_job_carries_subjects_to_the_completion() {
     assert_eq!(carried.len(), 1);
     let s = carried[0]
         .as_ref()
-        .expect("完了通知にジョブの宣言した対象が載るべき");
+        .expect("the completion notification should carry the subjects declared by the job");
     assert_eq!(s.total, 2);
     assert_eq!(s.destination.as_deref(), Some("C:\\dest"));
 }
 
-/// 待機中にキャンセルされたジョブも、実行はされないが対象は完了通知に載る（何をしようとして
-/// 止めたかが操作ログの材料になる）。
+/// A job canceled while waiting is not executed either, but its subjects are carried in the
+/// completion notification (what it was about to do and stopped becomes material for the operation
+/// log).
 #[test]
 fn cancelled_before_start_still_carries_subjects() {
     struct GateJob {
@@ -400,7 +423,7 @@ fn cancelled_before_start_still_carries_subjects() {
     }
     assert!(
         started.load(Ordering::SeqCst),
-        "先行ジョブがワーカーを占有する"
+        "the preceding job occupies the worker"
     );
 
     let id = manager.submit(Box::new(copy_job(&fs)));
@@ -412,17 +435,21 @@ fn cancelled_before_start_still_carries_subjects() {
     let (_, res) = completions
         .iter()
         .find(|(op, _)| *op == file_op::COPY_ITEMS)
-        .expect("コピーの完了");
+        .expect("completion of the copy");
     assert_eq!(res, &Err(AppError::OperationCancelled.to_string()));
-    // 先行ジョブ（記録しない）が先、キャンセルされたコピーが後。
+    // The preceding job (not recorded) comes first, the canceled copy after.
     let carried = notifier.subjects.lock().unwrap();
     assert_eq!(carried.len(), 2);
-    assert!(carried[0].is_none(), "記録しないジョブは None");
+    assert!(
+        carried[0].is_none(),
+        "a job that is not recorded gives None"
+    );
     assert_eq!(carried[1].as_ref().map(|s| s.total), Some(2));
 }
 
-/// 改名の着地が計画と違えば（衝突回避の `b (2).txt`、#2353）、記録の行き先は実績になる。
-/// 計画値のままだと、操作ログが**別の既存ファイル**を「行き先」として指す（セルフレビュー high）。
+/// If a rename's landing differs from the plan (the collision-avoidance `b (2).txt`, #2353), the
+/// recorded target location becomes the results. With the planned value left as is, the operation
+/// log would point to **a different existing file** as the "target location" (self-review high).
 #[test]
 fn rename_records_where_it_actually_landed() {
     let (_, fs) = mock();
@@ -433,7 +460,7 @@ fn rename_records_where_it_actually_landed() {
         fs,
         hwnd: None,
     };
-    let mut s = job.log_subjects().expect("改名は記録対象");
+    let mut s = job.log_subjects().expect("a rename is a recorded subject");
     job.land_subjects(
         &mut s,
         &TransferUndoInfo {
@@ -447,8 +474,9 @@ fn rename_records_where_it_actually_landed() {
     assert_eq!(s.items[0].to.as_deref(), Some("C:\\src\\b (2).txt"));
 }
 
-/// 新規ファイルは実行時に一意名へ採番される。記録は**実際に作ったもの**になる——`run_job` が
-/// 実績で確かめ直すことを、完了通知に載った対象で見る。
+/// A new file is numbered to a unique name at run time. The record becomes **what was actually
+/// created** — that `run_job` re-verifies with the results is checked through the subjects carried
+/// in the completion notification.
 #[test]
 fn created_file_is_recorded_under_its_actual_name() {
     let (_, fs) = mock();
@@ -456,7 +484,7 @@ fn created_file_is_recorded_under_its_actual_name() {
     let manager = JobManager::new(notifier.clone());
     manager.submit(Box::new(CreateFileJob {
         parent_path: PathBuf::from("C:\\src"),
-        // 既にある名前なので、ジョブは別の名前へ採番する。
+        // The name already exists, so the job numbers it to a different name.
         base_name: "a.txt".to_string(),
         fs,
         hwnd: None,
@@ -464,15 +492,17 @@ fn created_file_is_recorded_under_its_actual_name() {
     notifier.wait_for_completion(file_op::CREATE_FILE);
 
     let carried = notifier.subjects.lock().unwrap();
-    let s = carried[0].as_ref().expect("作成は記録対象");
+    let s = carried[0]
+        .as_ref()
+        .expect("a creation is a recorded subject");
     assert_eq!(s.items.len(), 1);
     assert_ne!(
         s.items[0].path, "C:\\src\\a.txt",
-        "計画値（既存のファイル）のまま記録している"
+        "recorded the planned value (the existing file) as is"
     );
     assert!(
         s.items[0].path.starts_with("C:\\src\\"),
-        "作った場所が記録されていない: {:?}",
+        "the place where it was created is not recorded: {:?}",
         s.items[0]
     );
     assert_eq!(
