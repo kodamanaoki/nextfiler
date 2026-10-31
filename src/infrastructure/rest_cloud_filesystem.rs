@@ -173,7 +173,7 @@ pub trait CloudProvider: Send + Sync + Sized + 'static {
         modified: Option<SystemTime>,
     ) -> impl Future<Output = Result<(), AppError>> + Send + 'a;
 
-    /// Whether [`delete_one`](Self::delete_one) deletes completely without going through the
+    /// Whether [`delete_one`](Self::delete_one) permanently deletes without going through the
     /// server-side trash (#862).
     ///
     /// The default is `false` (= it may go to the trash). Only Google Drive's

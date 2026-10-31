@@ -506,7 +506,7 @@ impl OAuthTokenProvider {
             .map_err(|e| AppError::AuthenticationError(e.to_string().into()))?;
 
         let name = json.get("name").and_then(|v| v.as_str()).map(String::from);
-        // The login of Box is the primary email address.
+        // The `login` of Box is the primary email address.
         let email = json.get("login").and_then(|v| v.as_str()).map(String::from);
 
         Ok((name, email, None))

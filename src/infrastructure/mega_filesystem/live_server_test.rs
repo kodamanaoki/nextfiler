@@ -17,7 +17,7 @@
 //! ```
 //!
 //! Passing `*` uses **the registered MEGA connection if there is exactly one** (the same rule as
-//! `resolve("")`; if there are several it fails as ambiguous). This saves writing the login name on
+//! `resolve("")`; if there are several it fails as ambiguous). This saves writing the sign-in name on
 //! the command line.
 //!
 //! If the environment variable is not set, **the test exits successfully without verifying
@@ -44,8 +44,8 @@ use std::time::Duration;
 /// 5 MiB it crosses several boundaries). A fraction is added so that the last chunk is partial.
 const MULTI_CHUNK_LEN: usize = 5 * 1024 * 1024 + 123;
 
-/// Reads the login name from the environment variable. `None` if absent (the test is skipped). `*`
-/// is read as an empty login name (the only registered connection).
+/// Reads the sign-in name from the environment variable. `None` if absent (the test is skipped). `*`
+/// is read as an empty sign-in name (the only registered connection).
 fn login_from_env() -> Option<String> {
     std::env::var("NEXTFILER_MEGA_LOGIN")
         .ok()

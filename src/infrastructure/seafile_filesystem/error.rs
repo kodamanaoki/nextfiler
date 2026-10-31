@@ -4,7 +4,7 @@
 //!
 //! - `{"error_msg": "Library <id> not found."}` — a general API error
 //! - `{"detail": "Invalid token"}` — an error of the authentication layer (Django REST framework)
-//! - `{"non_field_errors": ["Unable to login with provided credentials."]}` — a login failure
+//! - `{"non_field_errors": ["Unable to login with provided credentials."]}` — a sign-in failure
 //!
 //! The message taken from the body is carried as the detail, but **the kind is decided by the
 //! status** (because the wording can change with the server's version and language setting). The

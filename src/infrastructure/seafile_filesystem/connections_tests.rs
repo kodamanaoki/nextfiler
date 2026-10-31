@@ -169,7 +169,7 @@ fn test_releasing_a_connection_retires_the_filesystem_already_handed_out() {
 }
 
 /// #2885: Reconnecting with the same token (for example pressing OK in the connection management
-/// edit without changing anything; the token is one per user, so logging in again gives the same
+/// edit without changing anything; the token is one per user, so signing in again gives the same
 /// value) does not replace the instance that was handed out — if it were retired, a running job
 /// holding it would get `FileSystemRetired` at its next file and fail midway.
 #[test]
@@ -369,7 +369,7 @@ fn test_resolve_returns_the_registered_filesystem() {
     assert!(Arc::ptr_eq(&registered, &resolved));
 }
 
-/// Classification of logins: 2FA required, rejected, succeeded (mockito).
+/// Classification of sign-ins: 2FA required, rejected, succeeded (mockito).
 #[test]
 fn test_login_classifies_otp_required_rejected_and_token() {
     let mut server = mockito::Server::new();

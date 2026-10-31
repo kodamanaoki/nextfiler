@@ -18,7 +18,7 @@
 //! - A single negative number — failure of the whole request. `-3` (EAGAIN) is exponential backoff,
 //!   and `-4` (ERATELIMIT) waits and resends. Any other negative number is, as in the SDK's
 //!   `reqs.servererror`, **distributed as a failure of every command** (the caller reads it the
-//!   same whether the `-9` / `-26` of a login arrives for the whole request or as an array
+//!   same whether the `-9` / `-26` of a sign-in arrives for the whole request or as an array
 //!   element).
 //! - HTTP 500 and a connection failure — resend with exponential backoff (`RETRY_SERVERS_BUSY` /
 //!   `RETRY_CONNECTIVITY`).
@@ -121,7 +121,7 @@ impl Default for RetryPolicy {
 }
 
 impl RetryPolicy {
-    /// For synchronous requests where the user is waiting for the result (the login from the
+    /// For synchronous requests where the user is waiting for the result (the sign-in from the
     /// connection dialog, and the check right after it). It tightens the upper limit of waiting: at
     /// most 3 retries on connection failure, and the PoW for at most 1 round and 30 seconds (even
     /// so, in the worst case it can make the user wait 1 to 2 minutes). With the default (for
@@ -152,7 +152,7 @@ impl RetryPolicy {
     }
 }
 
-/// A logged-in session.
+/// A signed-in session.
 #[derive(Clone)]
 pub struct MegaSession {
     /// The session ID (43 bytes of base64url; it goes into the `sid=` of the URL as it is).
@@ -206,7 +206,7 @@ impl MegaSession {
 /// The result of [`MegaClient::login`].
 #[derive(Debug, Clone)]
 pub enum LoginOutcome {
-    /// Login succeeded.
+    /// Sign-in succeeded.
     LoggedIn(MegaSession),
     /// 2FA is enabled and no code was sent (`-26`).
     MfaRequired,
@@ -665,9 +665,9 @@ impl MegaClient {
         }
     }
 
-    // ─── Login ───────────────────────────────────────────────────────
+    // ─── Sign-in ──────────────────────────────────────────────────────
 
-    /// Logs in (the SDK's `MegaClient::login` / `login2` / `CommandPrelogin` / `CommandLogin`).
+    /// Signs in (the SDK's `MegaClient::login` / `login2` / `CommandPrelogin` / `CommandLogin`).
     ///
     /// 1. Obtain the account version with `us0` (`user`) (v1 / v2; for v2 `s` = salt).
     /// 2. Key derivation. v2: the first 16 bytes of PBKDF2-SHA512 ([`crypto::derive_v2`]) are the
@@ -825,12 +825,12 @@ impl MegaClient {
     /// Steps: if it begins with `0x01` and is 60 bytes (v1), it is `ECB(sek, master)` and `sid`; if
     /// 59 bytes, it is the old format (`master || sid`). It attaches `sid` to the URL and sends a `us`
     /// (without `user` / `uh`) that carries only a **new random `sek`**. Decrypting v1's
-    /// `ECB(sek, master)` with the `sek` of the response (the one the server kept at login) returns
+    /// `ECB(sek, master)` with the `sek` of the response (the one the server kept at sign-in) returns
     /// the master key. The `privk` of the response is decrypted with that master key into the RSA
     /// private key (for `tsid`, there is no RSA and only the master key is verified). `u` is the
     /// user handle.
     ///
-    /// `-15` (ESID) means the session has expired: `AppError::Unauthorized` (a new login is needed).
+    /// `-15` (ESID) means the session has expired: `AppError::Unauthorized` (a new sign-in is needed).
     pub async fn resume_session(
         &self,
         blob: &[u8],
@@ -1226,7 +1226,7 @@ fn parse_upload_response(text: &str) -> Result<UploadChunkResponse> {
     }
 }
 
-/// Derives the keys for login. The return value is `(password key, material for uh)`.
+/// Derives the keys for sign-in. The return value is `(password key, material for uh)`.
 fn derive_login_keys(
     version: i64,
     password: &str,

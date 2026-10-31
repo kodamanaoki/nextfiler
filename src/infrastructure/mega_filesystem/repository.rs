@@ -131,7 +131,7 @@ mod tests {
         assert!(repo.load_all().is_empty());
     }
 
-    /// A different login name is a different connection (the credential key also differs).
+    /// A different sign-in name is a different connection (the credential key also differs).
     #[test]
     fn test_different_logins_are_distinct_connections() {
         let dir = tempfile::tempdir().unwrap();

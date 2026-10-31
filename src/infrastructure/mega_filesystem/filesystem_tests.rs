@@ -324,7 +324,7 @@ fn sc_failure_keeps_the_tree_within_ttl_then_refetches() {
 }
 
 /// If `sc` gives `-15` (session expiry), it is `Unauthorized`, and the marker is set so that the
-/// connection holder can guide the user to log in again.
+/// connection holder can guide the user to sign in again.
 #[test]
 fn sc_esid_marks_the_session_expired() {
     let m = mega();
@@ -340,7 +340,7 @@ fn sc_esid_marks_the_session_expired() {
 }
 
 /// #2885: Even if an `sc` sent with the old session returns `-15` after the session was switched by
-/// logging in again, the FS after the switch is not treated as expired — if the marker were set, the
+/// signing in again, the FS after the switch is not treated as expired — if the marker were set, the
 /// connection holder would remove and retire the valid FS at the next resolution, and tabs and
 /// running jobs could no longer operate.
 #[test]

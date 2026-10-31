@@ -935,7 +935,7 @@ mod tests {
                 .unwrap()
                 .trust
                 .has_signature(),
-            "confirmation of the material: the neighbor must be signed"
+            "premise check: the neighbor must be signed"
         );
         let report = AuthenticodeVerifier.verify(&odd).unwrap();
         assert!(

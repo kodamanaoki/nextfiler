@@ -120,7 +120,7 @@ pub fn aes_ctr_apply(key: &[u8; 16], nonce: &[u8; 8], pos: u64, data: &mut [u8])
 ///
 /// The return value is `(password_key, user_hash_raw)`. The first 16 bytes are the password key (for
 /// decrypting the master key), and the last 16 bytes become, **as they are without hashing**, the
-/// material of the login `uh` (base64url).
+/// material of the sign-in `uh` (base64url).
 pub fn derive_v2(password: &[u8], salt: &[u8]) -> ([u8; 16], [u8; 16]) {
     let mut derived = [0u8; 32];
     pbkdf2::pbkdf2_hmac::<Sha512>(password, salt, 100_000, &mut derived);
@@ -173,7 +173,7 @@ pub fn prepare_key_v1(password: &[u8]) -> [u8; 16] {
     block.into()
 }
 
-/// The login hash of v1 (`MegaClient::stringhash64`). `email_lower` is the **already lowercased**
+/// The sign-in hash of v1 (`MegaClient::stringhash64`). `email_lower` is the **already lowercased**
 /// email address, and `key` is the result of [`prepare_key_v1`]. The 8 bytes returned are
 /// base64url-encoded to make `uh`.
 ///

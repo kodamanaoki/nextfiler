@@ -16,7 +16,7 @@
 //!
 //! Only `Credential::ApiToken { username, token }` is stored, and **the password is not stored**.
 //! A user with 2FA enabled cannot reuse the password, and the token is one per user and has the same
-//! value no matter how many times one logs in (measurement). For that reason, deleting a connection
+//! value no matter how many times one signs in (measurement). For that reason, deleting a connection
 //! does not revoke the token on the server (revoking it would also log the same user out of their
 //! other clients).
 //!
@@ -47,7 +47,7 @@
 //! - [`client`] — A thin Seafile client on top of reqwest (token authentication, each API).
 //! - [`transfer`] — The transfer streams that bridge synchronous `Read`/`Write` and async HTTP.
 //! - `repository` — Persistence of connection profiles (JSON) and API tokens (DPAPI).
-//! - `connections` — The shared holder of connections (login, registration, scheme resolution,
+//! - `connections` — The shared holder of connections (sign-in, registration, scheme resolution,
 //!   `ConnectionRegistry`).
 
 pub mod client;

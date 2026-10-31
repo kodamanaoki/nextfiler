@@ -2737,7 +2737,7 @@ fn fallback_location_is_absolute_so_keepdir_transfer_does_not_reproduce_it() {
     )
     .unwrap();
 
-    let item = sink.items.first().expect("1 件返る");
+    let item = sink.items.first().expect("one item returned");
     let rel = item.relative_dir.as_ref().expect("the location is carried");
     assert_eq!(rel.display(), "Box/Other");
 

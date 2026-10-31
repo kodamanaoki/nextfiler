@@ -7,8 +7,8 @@
 //!
 //! # Endpoint identity
 //!
-//! It is identified by **a fixed host (`mega.nz`) + the login name**. The login name is MEGA's login
-//! name (an email address; it is not case-sensitive, so it is normalized to lowercase). It is
+//! It is identified by **a fixed host (`mega.nz`) + the sign-in name**. The sign-in name is MEGA's
+//! sign-in name (an email address; it is not case-sensitive, so it is normalized to lowercase). It is
 //! included in the identity so that several accounts can be used at the same time on the same
 //! machine.
 //!
@@ -19,9 +19,9 @@
 //! handed to `register` as a type.
 //!
 //! **Unlike Seafile, deleting a connection closes the session on the server side (`sml`).**
-//! Seafile's token is one per user and has the same value however many times one logs in, so
-//! revoking it would also log out the other clients. A MEGA session is separate for every login, so
-//! closing it affects nothing else. The closing communication is **done on a background thread and
+//! Seafile's token is one per user and has the same value however many times one signs in, so
+//! revoking it would also sign out the other clients. A MEGA session is separate for every sign-in,
+//! so closing it affects nothing else. The closing communication is **done on a background thread and
 //! its result is not awaited** (because it is called from the connection management dialog = the UI
 //! thread; the deletion finishes immediately even offline). The deletion continues even if it fails
 //! (best effort).
@@ -37,7 +37,7 @@
 //!
 //! Even if resuming fails with `Unauthorized`, the saved credentials are **not deleted** (Seafile
 //! too does not automatically delete an expired token). This is so that credentials are not lost to
-//! a transient failure, and when the user logs in again and calls
+//! a transient failure, and when the user signs in again and calls
 //! [`register`](MegaConnections::register) they are overwritten.
 
 use crate::domain::connection_profile::ConnectionProfile;
@@ -60,21 +60,21 @@ pub(crate) const MEGA_SCHEME: &str = "mega";
 /// The host is fixed (there is no server the user can choose).
 pub(crate) const MEGA_HOST: &str = "mega.nz";
 
-/// The canonical form of a login name (lowercase, with surrounding whitespace removed). MEGA is not
-/// case-sensitive about login names ([`MegaClient::login`] also applies the same normalization
+/// The canonical form of a sign-in name (lowercase, with surrounding whitespace removed). MEGA is
+/// not case-sensitive about sign-in names ([`MegaClient::login`] also applies the same normalization
 /// before sending to the server).
 fn normalize_login(login: &str) -> String {
     login.trim().to_lowercase()
 }
 
-/// Builds a MEGA endpoint profile from a login name.
+/// Builds a MEGA endpoint profile from a sign-in name.
 ///
-/// The login name goes into **both `username` and `path`**. `username` is the normalized name used
+/// The sign-in name goes into **both `username` and `path`**. `username` is the normalized name used
 /// for display and for matching in resolve. `path` is needed because
 /// [`ConnectionProfile::credential_key`] builds the key only from `scheme/host/port/path` — without
 /// it here, different accounts would **fight over the same DPAPI file**.
 ///
-/// `path` takes not the raw login name but a **reversible, alphanumeric-only encoding** (`u` + the
+/// `path` takes not the raw sign-in name but a **reversible, alphanumeric-only encoding** (`u` + the
 /// lowercase hex of the UTF-8). `credential_key` collapses everything other than alphanumerics and
 /// `-` into `_`, so putting the raw name in would make `a.b@x` and `a_b@x` (and `a+b@x`) the same
 /// key, and the registration of one would overwrite the session of the other and return someone
@@ -100,13 +100,13 @@ pub fn endpoint_profile(login: &str) -> ConnectionProfile {
 /// The result of [`MegaConnections::login`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum LoginOutcome {
-    /// Login succeeded. The credentials for saving ([`Credential::MegaSession`]).
+    /// Sign-in succeeded. The credentials for saving ([`Credential::MegaSession`]).
     LoggedIn(Credential),
     /// 2FA is enabled and a one-time code is needed.
     MfaRequired,
 }
 
-/// Turns a logged-in session into credentials for saving. The master key goes in only in the form
+/// Turns a signed-in session into credentials for saving. The master key goes in only in the form
 /// `ECB(session key, master key)` ([`MegaSession::to_blob`]).
 fn session_credential(login: &str, session: &MegaSession) -> Credential {
     Credential::MegaSession {
@@ -169,7 +169,7 @@ impl MegaConnections {
         MegaClient::new(self.api_base.clone())
     }
 
-    /// Logs in with the login name and password (and an optional one-time code), and obtains the
+    /// Signs in with the sign-in name and password (and an optional one-time code), and obtains the
     /// credentials for saving.
     ///
     /// When 2FA is enabled and there is no code it returns [`LoginOutcome::MfaRequired`] (the caller
@@ -246,16 +246,16 @@ impl MegaConnections {
     /// a declaration of state, and if it were left, the old session could automatically reconnect
     /// even after the check is unchecked in an edit).
     ///
-    /// If an FS for the same login name is already in the cache and has not expired, **it is returned
+    /// If an FS for the same sign-in name is already in the cache and has not expired, **it is returned
     /// and not replaced** (#2885). Other connection holders avoid replacing only when the
     /// registration content ([`Registration`]) is the same, but MEGA gets a different session on
-    /// every login, so comparing down to the credentials would replace it even when the
+    /// every sign-in, so comparing down to the credentials would replace it even when the
     /// connection management "Edit" is closed without changing anything, and a running job holding
-    /// the old instance would get `FileSystemRetired` on the next file. The login name is in the
+    /// the old instance would get `FileSystemRetired` on the next file. The sign-in name is in the
     /// key, so the only thing that can change under the same key is the session. **The newly
     /// verified session is inserted** into the instance that is kept ([`MegaFileSystem::adopt_session`])
     /// — even when the old session has not been resumed yet, or is dead without the server side
-    /// having noticed it expired, one new login fixes it, and the saved session and the session in
+    /// having noticed it expired, one new sign-in fixes it, and the saved session and the session in
     /// use match. Only an FS known to be expired ([`MegaFileSystem::is_session_expired`]) is replaced
     /// and invalidated. The old session is not closed on the server side (the same as when it was
     /// replaced).
@@ -268,7 +268,7 @@ impl MegaConnections {
         save: bool,
     ) -> Result<Arc<MegaFileSystem>, AppError> {
         // Build the FS first and check the kind and validity, and persist nothing if invalid. This
-        // is right after the connection dialog (the user is waiting for the login), so here it
+        // is right after the connection dialog (the user is waiting for the sign-in), so here it
         // resumes and checks.
         let fs = self.build_fs(profile, Some(&credential), true)?;
         let mut profile = profile.clone();
@@ -312,7 +312,7 @@ impl MegaConnections {
             .cloned()
     }
 
-    /// Resolves the [`MegaFileSystem`] of a login name.
+    /// Resolves the [`MegaFileSystem`] of a sign-in name.
     ///
     /// On a cache hit it returns that. If not cached, it builds, from the saved profile / session, an
     /// FS that holds the session **without resuming it** (no communication; resuming happens on the
@@ -339,7 +339,7 @@ impl MegaConnections {
 
         let profile = select_profile(self.repository.load_all(), &login)?;
 
-        // Even when an empty login was narrowed to one entry, look at the cache for that profile.
+        // Even when an empty `login` was narrowed to one entry, look at the cache for that profile.
         let key = profile.credential_key();
         if let Some(fs) = self.cached(&key) {
             return self.unless_expired(&key, fs);

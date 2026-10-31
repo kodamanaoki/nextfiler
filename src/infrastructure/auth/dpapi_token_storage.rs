@@ -21,7 +21,7 @@ pub const STORAGE_KEY_PCLOUD: &str = "pcloud_token";
 /// physical storage is unified into the general-purpose credentials store. When a read detects the
 /// legacy "bare `AuthToken` JSON" format, it writes the token back in the new format
 /// (`Credential::Oauth`) (lazy migration). The file name (`<key>.dat`) does not change, so existing
-/// logins are preserved.
+/// sign-ins are preserved.
 pub struct DpapiTokenStorage {
     store: DpapiCredentialStore,
 }

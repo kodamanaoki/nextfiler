@@ -8,7 +8,7 @@
 //!
 //! # Endpoint identity
 //!
-//! Identified by **(scheme, host, port, user)**. The user is the Seafile login name (an email
+//! Identified by **(scheme, host, port, user)**. The user is the Seafile sign-in name (an email
 //! address). It is included in the identity so that the same server can be used by several accounts
 //! at the same time.
 //!
@@ -83,7 +83,7 @@ pub fn endpoint_profile(host: &str, port: u16, user: &str, secure: bool) -> Conn
 /// The result of [`SeafileConnections::login`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoginOutcome {
-    /// Login succeeded. The API token.
+    /// Sign-in succeeded. The API token.
     Token(String),
     /// 2FA is enabled and a one-time code is required.
     OtpRequired,
@@ -238,7 +238,7 @@ impl SeafileConnections {
         }
         let key = profile.credential_key();
         // Replace and retire the old one only when the registration content has changed (#2885). If
-        // it is the same, return the existing one — the token is one per user, so logging in again
+        // it is the same, return the existing one — the token is one per user, so signing in again
         // does not change the registration content. Replacing would make a running job that holds
         // the old instance fail at its next file. The check and the insertion are done inside one
         // lock (so that an FS that `resolve` inserted in between is not silently retired).
@@ -362,7 +362,7 @@ impl ConnectionRegistry for SeafileConnections {
     /// The client holds the token, so merely removing it from the cache would let the `Arc`s
     /// already handed out (tabs, running jobs) keep communicating. [`FileSystem::retire`] closes
     /// that too. **The token on the server is not revoked** (see the module doc: other clients
-    /// would be logged out).
+    /// would be signed out).
     fn disconnect(&self, profile: &ConnectionProfile) {
         let removed = self
             .cache

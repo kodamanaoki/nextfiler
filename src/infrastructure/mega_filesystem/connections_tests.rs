@@ -1,8 +1,8 @@
 //! Unit tests of [`connections`](super).
 //!
 //! Saving with DPAPI writes to the user's real data area, so the routes that save are checked only
-//! with `.invalid` login names that do not collide with real data, and cleaned up afterward (each
-//! test uses a different login name = parallel runs do not fight over the same DPAPI file). The
+//! with `.invalid` sign-in names that do not collide with real data, and cleaned up afterward (each
+//! test uses a different sign-in name = parallel runs do not fight over the same DPAPI file). The
 //! server is mockito's `cs`.
 
 use super::*;
@@ -71,7 +71,7 @@ fn endpoint_profile_is_fixed_host_plus_login() {
     assert_eq!(profile.host, "mega.nz");
     assert_eq!(profile.port, None);
     assert_eq!(profile.username.as_deref(), Some("me@example.com"));
-    // Login names that differ only in case are the same connection.
+    // Sign-in names that differ only in case are the same connection.
     assert_eq!(
         profile.credential_key(),
         endpoint_profile("me@example.com").credential_key()
@@ -80,9 +80,9 @@ fn endpoint_profile_is_fixed_host_plus_login() {
     assert_eq!((empty.username, empty.path), (None, None));
 }
 
-/// Login names that differ only in punctuation must not collapse into the same `credential_key`
+/// Sign-in names that differ only in punctuation must not collapse into the same `credential_key`
 /// (= the same DPAPI file). `credential_key` turns everything other than alphanumerics and `-` into
-/// `_`, so putting the raw login name into `path` would collide.
+/// `_`, so putting the raw sign-in name into `path` would collide.
 #[test]
 fn credential_key_distinguishes_similar_emails() {
     let key = |login: &str| endpoint_profile(login).credential_key();
@@ -95,7 +95,7 @@ fn credential_key_distinguishes_similar_emails() {
     assert_eq!(
         dot,
         key("john.doe@corp.example"),
-        "the same login name gives the same key"
+        "the same sign-in name gives the same key"
     );
 }
 
@@ -275,7 +275,7 @@ fn resolve_without_credential_is_not_registered() {
 }
 
 /// If not in the cache, it resumes the saved session and makes it an FS, and from then on returns
-/// the cache (resuming happens once). The case of the login name is not distinguished. If `login`
+/// the cache (resuming happens once). The case of the sign-in name is not distinguished. If `login`
 /// is empty, it resolves only when there is exactly one registration.
 #[test]
 fn resolve_resumes_the_stored_session_once() {
@@ -353,7 +353,7 @@ fn resolve_keeps_the_credential_when_the_session_expired() {
     ));
     assert!(conns.repository.load_credential(&profile).is_some());
     // The resolution after that rebuilds from the saved session (so it does not get stuck even
-    // until it is overwritten by a new login).
+    // until it is overwritten by a new sign-in).
     assert!(conns.resolve(login).is_ok());
     cleanup(&conns, login);
 }
@@ -375,7 +375,7 @@ fn register_hands_the_fs_a_client_with_the_default_policy() {
     cleanup(&conns, login);
 }
 
-/// A session that differs only in the `sid` byte (a reproduction of MEGA, where every new login
+/// A session that differs only in the `sid` byte (a reproduction of MEGA, where every new sign-in
 /// gives a different session).
 fn credential_with_sid(login: &str, sid_byte: u8) -> Credential {
     session_credential(
@@ -403,7 +403,7 @@ fn resume_with_sid(server: &mut ServerGuard, sid_byte: u8, body: String) -> Mock
         .create()
 }
 
-/// #2885: A registration after logging in again with the same login name (such as OK in the
+/// #2885: A registration after signing in again with the same sign-in name (such as OK in the
 /// connection management edit without changing anything) does not replace the instance already
 /// handed out even if the session is different — retiring it would make a running job that holds it
 /// get `FileSystemRetired` on the next file and fail midway. The instance that is kept runs on the
@@ -428,7 +428,7 @@ fn reregistering_the_same_login_keeps_the_filesystem_already_handed_out() {
 
     assert!(
         Arc::ptr_eq(&handed_out, &again),
-        "re-registering the same login name returns the instance already handed out"
+        "re-registering the same sign-in name returns the instance already handed out"
     );
     assert!(Arc::ptr_eq(&handed_out, &conns.resolve(login).unwrap()));
     assert_eq!(
@@ -448,7 +448,7 @@ fn reregistering_the_same_login_keeps_the_filesystem_already_handed_out() {
 
 /// Even when re-registering onto an FS that was only resolved (the saved session not resumed yet),
 /// the instance is kept and runs on the new session — even if the old session is dead on the server
-/// side, one new login fixes it. What is saved is also the new session, matching the session in use.
+/// side, one new sign-in fixes it. What is saved is also the new session, matching the session in use.
 #[test]
 fn reregistering_over_an_unresumed_session_switches_it_to_the_new_one() {
     let login = "reregister-pending@nextfiler.invalid";
@@ -498,8 +498,8 @@ fn reregistering_over_an_unresumed_session_switches_it_to_the_new_one() {
     cleanup(&conns, login);
 }
 
-/// The FS of an expired session is replaced and retired by re-registration even with the same login
-/// name (the very purpose of logging in again is that replacement).
+/// The FS of an expired session is replaced and retired by re-registration even with the same sign-in
+/// name (the very purpose of signing in again is that replacement).
 #[test]
 fn reregistering_over_an_expired_session_replaces_and_retires_it() {
     let login = "reregister-expired@nextfiler.invalid";

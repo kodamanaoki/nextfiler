@@ -14,8 +14,8 @@
 //!   RSA decryption, the file key, attributes, the MAC, chunk boundaries, base64url). **The primary
 //!   source of the specification is the C++ source of the MEGA SDK**, and the expected values are
 //!   taken from the SDK's official unit tests.
-//! - [`hashcash`] — Solving the PoW (`X-Hashcash`) at login.
-//! - [`client`] — The API client on top of reqwest (sending and receiving `cs` and its retries, login,
+//! - [`hashcash`] — Solving the PoW (`X-Hashcash`) at sign-in.
+//! - [`client`] — The API client on top of reqwest (sending and receiving `cs` and its retries, sign-in,
 //!   saving and resuming the session, node operations, raw HTTP for transfers).
 //! - [`error`] — The mapping of the API's negative codes, HTTP statuses and reqwest errors to
 //!   `AppError`.
@@ -29,14 +29,14 @@
 //! - [`filesystem`] — The implementation of `FileSystem` / `WritableFileSystem` (fetching the tree
 //!   and its TTL, reflecting one's own operations into the tree, checking for conflicts beforehand).
 //! - `repository` — Persistence of the connection profiles (JSON) and the sessions (DPAPI).
-//! - `connections` — The shared holder of connections (login, registration, session resume,
+//! - `connections` — The shared holder of connections (sign-in, registration, session resume,
 //!   `ConnectionRegistry`).
 //!
 //! # The credentials are the session only
 //!
 //! Only [`Credential::MegaSession`](crate::domain::credential::Credential::MegaSession) is stored,
 //! and **the password is not stored**. An account with 2FA enabled cannot reuse the password, while
-//! a session can be resumed without logging in again. A session is separate for every login (unlike
+//! a session can be resumed without signing in again. A session is separate for every sign-in (unlike
 //! Seafile's token, it is not shared with other clients), so deleting a connection also closes the
 //! session on the server side with `sml`.
 

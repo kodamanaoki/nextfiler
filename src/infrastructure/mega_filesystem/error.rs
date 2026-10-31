@@ -14,7 +14,7 @@
 //! | -9 | ENOENT | `PathNotFound` |
 //! | -11 | EACCESS | `PermissionDenied` |
 //! | -12 | EEXIST | `AlreadyExists` |
-//! | -15 | ESID | `Unauthorized` (a new login is needed) |
+//! | -15 | ESID | `Unauthorized` (a new sign-in is needed) |
 //! | -17 / -24 / -29 | Capacity and transfer quotas | `MegaError` (the kind of quota is distinguished by the wording) |
 //! | -14 | EKEY (cryptographic inconsistency) | `MegaError` |
 //! | -16 | EBLOCKED | `MegaError` |

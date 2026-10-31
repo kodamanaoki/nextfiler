@@ -17,7 +17,7 @@ fn api_codes_map_to_the_documented_kinds() {
         map_api_error(-12, "p"),
         AppError::AlreadyExists(_)
     ));
-    // An expired session needs a new login.
+    // An expired session needs a new sign-in.
     assert!(matches!(map_api_error(-15, "f"), AppError::Unauthorized));
     for code in [-17, -24, -29] {
         assert!(

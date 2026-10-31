@@ -1,4 +1,4 @@
-//! The login PoW of MEGA (`X-Hashcash`, #2536).
+//! The sign-in PoW of MEGA (`X-Hashcash`, #2536).
 //!
 //! The server returns `X-Hashcash: 1:<easiness>:<timestamp>:<token>` and asks for a retry. The
 //! client looks for a 4-byte nonce and resends the same request with

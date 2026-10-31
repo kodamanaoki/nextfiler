@@ -151,10 +151,10 @@ enum Verb {
 /// the write created (#2763).
 type PendingLanding = (PathBuf, Arc<Mutex<Option<String>>>);
 
-/// A file system that represents one MEGA account (+ one login session).
+/// A file system that represents one MEGA account (+ one sign-in session).
 pub struct MegaFileSystem {
     client: Arc<MegaClient>,
-    /// The login name (email address). Made the display name of the root.
+    /// The sign-in name (email address). Made the display name of the root.
     login: String,
     tree: SharedTree,
     /// The successors of nodes replaced by an overwrite (old handle → new handle). They vanish when
@@ -190,7 +190,7 @@ pub struct MegaFileSystem {
     pending_session: Mutex<Option<Vec<u8>>>,
     /// A marker that the server rejected the resume of the saved session (it had expired). The
     /// connection holder removes this FS from the cache at the next resolution and guides the user
-    /// to log in again ([`is_session_expired`](Self::is_session_expired)).
+    /// to sign in again ([`is_session_expired`](Self::is_session_expired)).
     session_expired: AtomicBool,
     /// The generation of the session. It advances on every [`adopt_session`](Self::adopt_session).
     /// It is used so that the expiry of a request sent before the switch is not carried over to the
@@ -203,7 +203,7 @@ pub struct MegaFileSystem {
 }
 
 impl MegaFileSystem {
-    /// Creates it from a client that already has a session set (right after login, or already
+    /// Creates it from a client that already has a session set (right after sign-in, or already
     /// resumed).
     pub fn new(client: Arc<MegaClient>, login: String) -> Self {
         Self {
@@ -225,7 +225,7 @@ impl MegaFileSystem {
     }
 
     /// Whether the resume of the saved session was rejected as expired. If true, this FS fails its
-    /// later operations too with [`AppError::Unauthorized`] (until a new login and re-creation).
+    /// later operations too with [`AppError::Unauthorized`] (until a new sign-in and re-creation).
     pub fn is_session_expired(&self) -> bool {
         self.session_expired.load(Ordering::Acquire)
     }
@@ -243,7 +243,7 @@ impl MegaFileSystem {
         fs
     }
 
-    /// Switches to a session logged in again on the same account, **keeping the instance** (#2885;
+    /// Switches to a session signed in again on the same account, **keeping the instance** (#2885;
     /// called from the connection holder's re-registration).
     ///
     /// A saved session that has not been resumed is discarded (an operation that was waiting for the
@@ -318,7 +318,7 @@ impl MegaFileSystem {
     /// that arrive at the same time wait for the single resume (it is not resumed twice). This wait
     /// cannot be canceled (when offline they line up for as long as the default retry policy). On
     /// failure it returns still holding it, and tries again on the next operation. On an expiry
-    /// (`Unauthorized`) it sets the marker (the connection holder guides the user to log in again at
+    /// (`Unauthorized`) it sets the marker (the connection holder guides the user to sign in again at
     /// the next resolution).
     fn ensure_session(&self) -> Result<(), AppError> {
         let mut pending = self
@@ -562,7 +562,7 @@ impl MegaFileSystem {
         })
     }
 
-    /// The item for listing a node. Only the root node takes the login name as its name.
+    /// The item for listing a node. Only the root node takes the sign-in name as its name.
     fn item_of(&self, node: &MegaNode, path: PathBuf) -> FileItem {
         let mut item = node_item(node, path);
         if node.kind == NodeKind::Root {
@@ -1302,7 +1302,7 @@ impl FileSystem for MegaFileSystem {
         self.stat(path)
     }
 
-    /// The name of a node (the root is the login name). It looks at **only the tree already fetched**
+    /// The name of a node (the root is the sign-in name). It looks at **only the tree already fetched**
     /// so as not to communicate on every display (if not fetched, it falls back to the default
     /// display = the handle).
     fn get_display_name(&self, path: &Path) -> Option<String> {

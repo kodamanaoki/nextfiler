@@ -106,7 +106,7 @@ impl SeafileEndpoint {
 /// The result of `auth_token`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuthTokenOutcome {
-    /// Login succeeded. The API token.
+    /// Sign-in succeeded. The API token.
     Token(String),
     /// 2FA is enabled and an OTP is required (the request was made without an OTP).
     OtpRequired,
@@ -151,7 +151,7 @@ pub struct SeafileDirent {
 pub struct SeafileClient {
     http: reqwest::Client,
     endpoint: SeafileEndpoint,
-    /// The API token. `None` before login (the stage where `auth_token` is called).
+    /// The API token. `None` before sign-in (the stage where `auth_token` is called).
     token: RwLock<Option<String>>,
     /// Whether this connection has been retired (disconnect, delete; #1593). Once set it does not
     /// return.
@@ -187,7 +187,7 @@ impl SeafileClient {
         &self.endpoint
     }
 
-    /// Sets the API token afterwards (right after login, for example).
+    /// Sets the API token afterwards (right after sign-in, for example).
     pub fn set_token(&self, token: String) {
         *self.token.write().unwrap_or_else(|e| e.into_inner()) = Some(token);
     }
@@ -260,7 +260,7 @@ impl SeafileClient {
     /// although an OTP was sent** is read as a rejection, not as a "request". If the two were
     /// confused, a wrong code would merely reopen the input field and the rejection message would
     /// never reach the user. Attaching the OTP header for a user without 2FA still gives 200. The
-    /// token has the same value no matter how many times one logs in.
+    /// token has the same value no matter how many times one signs in.
     /// No Authorization is attached to this request (even if a token already exists).
     pub async fn auth_token(
         &self,

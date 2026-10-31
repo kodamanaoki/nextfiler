@@ -764,7 +764,7 @@ fn encode_path(inner: &str) -> String {
 impl WebOpenableFileSystem for SeafileFileSystem {
     /// A file is `{origin}/lib/{repo_id}/file{path}`, a folder is
     /// `{origin}/library/{repo_id}/{name}{path}`, a library is `{origin}/library/{repo_id}/{name}/`,
-    /// and the root is `{origin}/` (to the login screen if not signed in).
+    /// and the root is `{origin}/` (to the sign-in screen if not signed in).
     fn browser_url(&self, path: &Path) -> Result<String, AppError> {
         let origin = self.client.endpoint().origin();
         match parse_location(path) {

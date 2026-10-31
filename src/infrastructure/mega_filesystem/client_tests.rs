@@ -1,7 +1,7 @@
 //! Unit tests of `client` (mockito).
 //!
 //! What they look at is **the shape of requests (id, body, query, headers) and the retry rules**,
-//! **the flow of keys in login**, and **the interpretation of responses**. The login ciphertext is
+//! **the flow of keys in sign-in**, and **the interpretation of responses**. The sign-in ciphertext is
 //! assembled inside the test by using M1's `crypto` (verified against the SDK's official vectors) in
 //! reverse. The RSA key pair is the same Python-generated value as M1's `crypto_tests`.
 
@@ -293,7 +293,7 @@ async fn api_solves_hashcash_on_402() {
     assert!(head <= hashcash::threshold_from_easiness(255));
 }
 
-/// The interactive policy (login from the connection dialog) solves the PoW for at most one round.
+/// The interactive policy (sign-in from the connection dialog) solves the PoW for at most one round.
 /// If 402 continues even after solving, it returns an error without waiting on (it does not leave
 /// the UI thread stopped in a non-cancelable state).
 #[tokio::test]
@@ -410,7 +410,7 @@ async fn api_rejects_malformed_responses() {
     assert!(client.api(vec![json!({"a": "x"})], None).await.is_err());
 }
 
-// ─── Login ───────────────────────────────────────────────────────────
+// ─── Sign-in ───────────────────────────────────────────────────────────
 
 const RSA_P: &str = "b4b7efb9194539d84ec39511f8cb9e5e62318424c2b95a10837889d0e0a819e9";
 const RSA_Q: &str = "c85814d7c1c18798860af554424cc4aac13a44cf9814e4995c4c925e080b4bbd";

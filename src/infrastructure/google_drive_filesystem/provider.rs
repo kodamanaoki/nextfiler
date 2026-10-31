@@ -697,7 +697,7 @@ impl CloudProvider for GoogleDriveProvider {
         Ok(())
     }
 
-    /// `DELETE /files/{id}` deletes completely without going through the trash (#862). `delete_one`
+    /// `DELETE /files/{id}` permanently deletes without going through the trash (#862). `delete_one`
     /// is for permanent deletion, and normal deletion is `trash_one` (#2712).
     fn deletes_permanently(&self) -> bool {
         true

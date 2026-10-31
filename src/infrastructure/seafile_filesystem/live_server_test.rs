@@ -32,7 +32,7 @@
 //! library's trash on the server side (because there is no API that permanently deletes a single
 //! item; they can be emptied from the web).
 //!
-//! The normal tests only obtain a token by logging in and **write nothing to the real data area**.
+//! The normal tests only obtain a token by signing in and **write nothing to the real data area**.
 //! Only [`live_register_connection_for_gui`] writes to the real data area (the connection profile
 //! and the DPAPI token), so run it alone with `--exact` without mixing it with the other tests.
 
@@ -90,7 +90,7 @@ impl LiveConfig {
         SeafileConnections::new()
     }
 
-    /// Logs in and obtains an API token.
+    /// Signs in and obtains an API token.
     fn token(&self) -> String {
         match self
             .connections()
@@ -306,7 +306,7 @@ fn pattern(len: usize) -> Vec<u8> {
 
 // ─── Authentication ───────────────────────────────────────────────────
 
-/// A token is obtained by logging in and `ping` succeeds. A wrong password is an authentication
+/// A token is obtained by signing in and `ping` succeeds. A wrong password is an authentication
 /// error.
 #[test]
 #[ignore]

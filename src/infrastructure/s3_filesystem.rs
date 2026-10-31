@@ -26,7 +26,7 @@
 //! Unlike the five OAuth clouds, which keep "one service, one account permanently in the tree", it
 //! is treated as **the same connection family as SMB / SFTP / FTP / WebDAV**. Each endpoint has a
 //! [`ConnectionProfile`] and a [`Credential::AccessKey`], and the credentials are stored with DPAPI
-//! encryption (added from `Network > Connect to S3`). This shape is needed because AWS, Wasabi, R2
+//! encryption (added from `Network > Connect to S3 Storage`). This shape is needed because AWS, Wasabi, R2
 //! and MinIO must be registrable **at the same time**.
 //!
 //! # Mapping between keys and folders
