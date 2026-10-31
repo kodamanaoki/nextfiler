@@ -397,7 +397,7 @@ fn probe_elevation_routes() {
         crud::rename(&target, "renamed.txt", owner())
     });
     report(
-        "rename（FOF_ALLOWUNDO|FOF_RENAMEONCOLLISION|FOF_SILENT）",
+        "rename (FOF_ALLOWUNDO|FOF_RENAMEONCOLLISION|FOF_SILENT)",
         &r,
         &w,
         &sb,
@@ -418,7 +418,7 @@ fn probe_elevation_routes() {
     // --- routes that do not go through the shell ---
     let p = sb.locked.join("newdir");
     let (r, w) = observe("create_dir", move || crud::create_dir(&p, owner()));
-    report("create_dir（std::fs）", &r, &w, &sb);
+    report("create_dir (std::fs)", &r, &w, &sb);
 
     let p = sb.locked.clone();
     let (r, w) = observe("create_file", move || {

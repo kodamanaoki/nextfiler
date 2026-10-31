@@ -22,7 +22,7 @@
 //! (`L:\dir`), the volume GUID cannot be obtained and the key falls to [`ResourceKey::All`]. Then
 //! an operation on `L:\dir` and an operation on `\\server\share\dir` get **different keys although
 //! they point at the same share**, and run concurrently (the very purpose of having keys is
-//! lost). By doing the network check first and resolving a mapped drive after normalizing it to
+//! lost). By doing the network check first and resolving a network drive after normalizing it to
 //! UNC with [`WNetGetUniversalNameW`] / [`WNetGetConnectionW`], operations on the same share
 //! converge on the same key.
 
@@ -281,7 +281,7 @@ mod tests {
 
     /// A UNC path does not query the server name; the share is keyed by its spelling alone
     /// (#1475). `is_network_path` decides UNC by spelling alone and `unc_of` calls no API on a UNC
-    /// input, so this passes in CI as well (an environment without mapped drives).
+    /// input, so this passes in CI as well (an environment without network drives).
     #[test]
     fn an_unc_path_is_keyed_by_its_share() {
         let key = local_resource_key(Path::new(r"\\server\share\dir"));

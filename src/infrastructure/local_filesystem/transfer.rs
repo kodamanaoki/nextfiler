@@ -296,7 +296,7 @@ fn is_plain_dir(path: &Path) -> bool {
 ///
 /// Policies for which the merge works on the shell's side are left alone:
 ///
-/// - **Overwrite** (`FOF_NOCONFIRMATION`) and **keep the newer** (`FOFX_KEEPNEWERFILE`) take
+/// - **Overwrite** (`FOF_NOCONFIRMATION`) and **"Keep the newer one"** (`FOFX_KEEPNEWERFILE`) take
 ///   effect per file inside the merge (confirmed on a real file system).
 /// - **Skip** has no corresponding flag, so the colliding leaves are dropped here. If the
 ///   top-level folder were dropped as a whole without descending, merely because a same-named
@@ -2523,8 +2523,8 @@ mod tests {
         assert!(has(keep_both, FOF_RENAMEONCOLLISION));
         assert!(!has(keep_both, FOFX_KEEPNEWERFILE));
 
-        // Keep the newer is the shell's date comparison. It does not rename (renaming would keep
-        // both).
+        // "Keep the newer one" is the shell's date comparison. It does not rename (renaming would
+        // keep both).
         let newer = flags(UnattendedPolicy::KeepNewer);
         assert!(has(newer, FOFX_KEEPNEWERFILE));
         assert!(!has(newer, FOF_RENAMEONCOLLISION));

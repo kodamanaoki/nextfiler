@@ -167,7 +167,7 @@ where
 // "this should not happen".
 //
 // The numbers follow roughly what 7-Zip / DOpus assign to the same step. The priority is that the
-// names of the steps (fastest, normal, best compression) read the same across formats; they are
+// names of the steps ("Fastest", "Normal", "Best") read the same across formats; they are
 // not matched to the crates' own defaults.
 
 /// The ZIP compression method and the Deflate level. No compression makes the method itself
@@ -1824,7 +1824,7 @@ fn resolve_zip_key<R: Read + std::io::Seek>(
 ///
 /// Directories are created first from the header's listing, and the file bodies are written in
 /// **one pass** of `for_each_entries`. Reopening for each entry (the `read_entry` form) would, for
-/// a solid archive, decompress the preceding entries again every time until the target is reached,
+/// a solid archive, decode the preceding entries again every time until the target is reached,
 /// and the cost grows with the square of the number of entries.
 fn extract_7z(
     req: &ExtractRequest<'_>,
@@ -2980,7 +2980,7 @@ mod tests {
             .unwrap_or_else(|e| panic!("{format:?}: compression failed: {e}"));
 
             for (origin, archive_path) in [
-                ("own", own),
+                ("自作", own),
                 (
                     "libarchive",
                     third_party.join(format!("test.{}", format.extension())),
@@ -4087,7 +4087,7 @@ mod tests {
 
     /// The stronger the step, the number passed **does not get weaker** (#1454).
     ///
-    /// A typo in the table (e.g. only "high compression" being 3) slips through a check that
+    /// A typo in the table (e.g. only "Good" being 3) slips through a check that
     /// looks at the size of the result, because that compares only the two end steps.
     #[test]
     fn codec_levels_never_decrease_as_the_step_gets_stronger() {

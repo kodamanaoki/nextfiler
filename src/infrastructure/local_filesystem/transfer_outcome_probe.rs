@@ -535,7 +535,7 @@ fn probe_a_skipped_item_arrives_as_a_success_code_without_a_destination() {
     assert_eq!(
         skipped.verdict(),
         PostItemVerdict::Skipped,
-        "an item excluded by \"keep the newer\" must arrive as a skip"
+        "an item excluded by \"Keep the newer one\" must arrive as a skip"
     );
     assert_eq!(
         skipped.hr & 0x8000_0000,

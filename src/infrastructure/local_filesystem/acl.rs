@@ -406,7 +406,7 @@ pub(crate) fn pair_is_adjustable(from: Option<&Volume>, to: Option<&Volume>) -> 
 pub(crate) struct Volume {
     /// A name of the form `\\?\Volume{GUID}\`. It is **available only for local volumes**, so
     /// being able to get it also serves as the decision "not on the network" (for both UNC and a
-    /// mapped drive, `GetVolumeNameForVolumeMountPointW` fails). It is also used for comparing
+    /// network drive, `GetVolumeNameForVolumeMountPointW` fails). It is also used for comparing
     /// identity — several drive letters and mount points can be attached to the same volume, so
     /// the spelling of the root cannot be compared.
     pub(crate) guid: Vec<u16>,
@@ -418,10 +418,10 @@ pub(crate) struct Volume {
 
 /// Looks up the GUID name (a UTF-16 sequence of the form `\\?\Volume{GUID}\`) of the volume that
 /// `path` sits on. `None` if it cannot be resolved (= a volume without a GUID, such as one on the
-/// network or a mapped drive).
+/// network or a network drive).
 ///
 /// It is **available only for local volumes**, so being able to get it also serves as the
-/// decision "not on the network" (for both UNC and a mapped drive,
+/// decision "not on the network" (for both UNC and a network drive,
 /// `GetVolumeNameForVolumeMountPointW` fails). It is also used for comparing identity — several
 /// drive letters and mount points can be attached to the same volume, so the spelling of the root
 /// cannot be compared (the parallelization key resolution of #1475 shares this too).
@@ -430,7 +430,7 @@ pub(crate) fn volume_guid_of(path: &Path) -> Option<Vec<u16>> {
 }
 
 /// The identity key of the volume that `path` sits on (#2621). For a local volume it is the GUID
-/// name; for a volume without a GUID (a network share or a mapped drive) it is the spelling of
+/// name; for a volume without a GUID (a network share or a network drive) it is the spelling of
 /// the root case-folded to lowercase. `None` if even the root cannot be resolved.
 ///
 /// The spelling of the root is compared only when there is no GUID — pointing at the same share

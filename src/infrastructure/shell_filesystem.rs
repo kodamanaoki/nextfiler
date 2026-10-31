@@ -955,7 +955,7 @@ impl ShellFileSystem {
 /// Search based at the Recycle Bin (#1586).
 ///
 /// This FS takes on **only the Recycle Bin**; the other shell namespaces (This PC / Network /
-/// Control Panel) remain, as before, "cannot be searched in this location". The Recycle Bin is
+/// Control Panel) remain, as before, "Cannot search from this location". The Recycle Bin is
 /// treated specially because it is **the only place where the original name can be seen only
 /// through the shell** — the real item has an obscure name like `C:\$Recycle.Bin\…\$R0AK2OO.txt`,
 /// and scanning with the local FS cannot find the target file by name (the measurement table in

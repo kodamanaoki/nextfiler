@@ -463,7 +463,7 @@ pub(crate) fn presence_from_error(code: u32) -> PathPresence {
 /// The selection (`exact_wide` for an abnormal name, `file_api_wide` otherwise; beyond
 /// `MAX_PATH` it is made `\\?\` on the `file_api_wide` side) is unified in
 /// [`win32_path::existing_item_wide`]. Success is `Ok(attributes)`, failure is
-/// `Err(GetLastError)`. It may involve unready media or a disconnected mapped drive, so it is
+/// `Err(GetLastError)`. It may involve unready media or a disconnected network drive, so it is
 /// wrapped in [`with_fail_critical_errors`]
 /// ([`crate::infrastructure::drives_root_filesystem::with_fail_critical_errors`]).
 fn probe_attributes(path: &Path) -> Result<u32, u32> {
@@ -511,7 +511,7 @@ pub(crate) fn exists_from_probe(probe: Result<u32, u32>) -> Result<bool, AppErro
 /// 1-second-period `WM_TIMER`, so with the former the app would freeze for tens of seconds
 /// (#1198).
 ///
-/// It may involve unready media or a disconnected mapped drive, so it is wrapped in
+/// It may involve unready media or a disconnected network drive, so it is wrapped in
 /// [`with_fail_critical_errors`](crate::infrastructure::drives_root_filesystem::with_fail_critical_errors)
 /// (without wrapping, an "insert a disk" dialog appears / it blocks for a long time).
 /// The error mode is a **per-thread** setting, so it must be wrapped inside the calling thread

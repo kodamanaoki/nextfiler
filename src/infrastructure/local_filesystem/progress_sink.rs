@@ -53,9 +53,8 @@ impl TransferCapture {
     /// failing to put in even one kind breaks that convention. In fact, when only successes were
     /// sent to `captured` and the outcome was not recorded, an item that was carried by
     /// [Copy and Replace] after the OS's overwrite confirmation **was listed with the reason
-    /// "Unknown"** —
-    /// because `COPYENGINE_S_PENDING` (while the confirmation UI was shown) stayed, and the
-    /// success that came later did not overwrite it (found in the in-app verification of
+    /// "Unknown"** — because `COPYENGINE_S_PENDING` (while the confirmation UI was shown) stayed,
+    /// and the success that came later did not overwrite it (found in the in-app verification of
     /// PR#1915).
     ///
     /// The items that were transferred are removed from the list **after** folding
@@ -542,7 +541,7 @@ impl IFileOperationProgressSink_Impl for ProgressSink_Impl {
 /// Success codes are not enumerated and matched (the same reason as `classify_post_item` — a
 /// spelling not in the table would be silently misclassified the day it arrives). Instead **the
 /// result itself** is looked at: whether an item in the Recycle Bin was returned, or otherwise
-/// whether the real item is gone from the original place.
+/// whether the real item is gone from the original location.
 ///
 /// **Only an absence confirmed by a query is counted as "gone"** (re-review P2 of PR#2349). When
 /// the query fails (access denial, a momentary NAS drop, and so on), it falls to the "exists"

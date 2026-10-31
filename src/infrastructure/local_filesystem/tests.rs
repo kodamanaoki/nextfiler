@@ -698,7 +698,7 @@ fn unattended_policies_land_their_own_result_without_a_dialog() {
         "keep both was chosen but there is only 1 item"
     );
 
-    // Keep the newer: the source is newer, so it is replaced. **It does not become 2 items by
+    // "Keep the newer one": the source is newer, so it is replaced. **It does not become 2 items by
     // renaming.**
     let (_tmp, src, dest_dir) = fixture("dup.txt");
     transfer::copy_items(
@@ -718,7 +718,7 @@ fn unattended_policies_land_their_own_result_without_a_dialog() {
     assert_eq!(
         std::fs::read_dir(&dest_dir).expect("read dir").count(),
         1,
-        "keep the newer was chosen but a duplicate under another name was made"
+        "\"Keep the newer one\" was chosen but a duplicate under another name was made"
     );
 }
 
@@ -867,7 +867,7 @@ fn unattended_move_of_a_locked_source_names_the_holder() {
     assert!(src.exists(), "the locked source remains");
 }
 
-/// With "keep the newer", **the existing item remains when the source is older** (#1448).
+/// With "Keep the newer one", **the existing item remains when the source is older** (#1448).
 ///
 /// Only paired with the forward direction above (the source is newer) can it be said that
 /// `FOFX_KEEPNEWERFILE` looks at the timestamps — with the forward direction alone it cannot be
@@ -1059,7 +1059,7 @@ fn keep_both_merges_and_renames_only_the_colliding_file() {
     );
 }
 
-/// "Keep the newer" **merges** (#1448; paired with the above to pin the difference in
+/// "Keep the newer one" **merges** (#1448; paired with the above to pin the difference in
 /// granularity).
 ///
 /// `FOFX_KEEPNEWERFILE` compares timestamps instead of renaming, so it mixes what is below into

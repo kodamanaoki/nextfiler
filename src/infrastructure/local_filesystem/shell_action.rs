@@ -75,7 +75,7 @@ pub(crate) fn restore_items(
         Err(e) => return (RestoreOutcome::none(), Err(e)),
     };
     // **A single failure does not cut it off** (#1935). Only here did a form that bails out with
-    // `?` remain — an item whose original place is lost cannot be restored even by Explorer, so
+    // `?` remain — an item whose original location is lost cannot be restored even by Explorer, so
     // cutting off there **drags down the restorable items after it**. To the user it looks like
     // "only the first few of the selection came back", and to the test cleanup (`Recycled`) the
     // leftovers stay in the Recycle Bin as they are.
@@ -113,7 +113,7 @@ pub(crate) fn restore_items(
 /// into this function so that everyone goes through it.
 ///
 /// The failure report (`log::warn!`) is done inside `run`. How an item is named differs per call
-/// (display name / original place), so lifting it here would make one of them thinner.
+/// (display name / original location), so lifting it here would make one of them thinner.
 ///
 /// It is a pure part that does not raise the shell, so "does not cut off" can be pinned by a unit
 /// test (same reason as [`match_position`]).
@@ -129,8 +129,8 @@ fn apply_to_all<T>(items: &[T], mut run: impl FnMut(&T) -> Result<(), AppError>)
 
 /// **Actually confirms** that items came back and builds the results of the restore (#1784).
 ///
-/// An item that came back to its original place disappears from the Recycle Bin, so the absence of
-/// the given `$R` path is itself the results. **Cuts off as soon as one is confirmed** — all the
+/// An item that came back to its original location disappears from the Recycle Bin, so the absence
+/// of the given `$R` path is itself the results. **Cuts off as soon as one is confirmed** — all the
 /// record needs is "did even one come back", and this is a route that can loop as many times as
 /// there are items (a selection restore runs synchronously on the UI thread).
 ///
@@ -434,7 +434,7 @@ impl MatchedRecycleBinItems {
 /// Restores all items in the Recycle Bin to their original paths (#1326).
 ///
 /// Unlike [`restore_items`] there are no targets to match, so `undelete` is run on every
-/// enumerated item. **A single failure does not cut it off** — an item whose original place is
+/// enumerated item. **A single failure does not cut it off** — an item whose original location is
 /// lost (e.g. the folder it was deleted from is gone too) cannot be restored even by Explorer, and
 /// stopping there drags down the restorable items after it. Only the failure count is collected
 /// and returned all at once at the end.
@@ -491,7 +491,7 @@ pub(crate) fn restore_all_items(window: Option<isize>) -> (RestoreOutcome, Resul
 /// ([`on_volume`](Self::on_volume)) for the caller to judge **whether there are items that did not
 /// appear in the enumeration** (#1953).
 pub(crate) struct DeletedUnder {
-    /// The real paths (`$R…`) of the items whose "original place" was under `root`.
+    /// The real paths (`$R…`) of the items whose "original location" was under `root`.
     pub(crate) paths: Vec<PathBuf>,
     /// The number whose real path could not be resolved.
     pub(crate) unresolved: usize,
@@ -503,7 +503,7 @@ pub(crate) struct DeletedUnder {
     pub(crate) on_volume: usize,
 }
 
-/// **Collects the real paths (`$R…`)** of the Recycle Bin items whose "original place" is under
+/// **Collects the real paths (`$R…`)** of the Recycle Bin items whose "original location" is under
 /// `root` (#1920 / #1922. **Only for the test sweep**).
 ///
 /// `volume` is the root of the volume where `root` lives (`C:\` etc.). It is not used for the hit
@@ -514,7 +514,7 @@ pub(crate) struct DeletedUnder {
 ///
 /// # It only collects and does not delete here (#1922)
 ///
-/// It used to call [`invoke_undelete`] here and restore to the original place. But **running a
+/// It used to call [`invoke_undelete`] here and restore to the original location. But **running a
 /// shell verb registers with the progress aggregation (class `OperationStatusWindow`)** — there is
 /// no way to suppress it (all three of `CMIC_MASK_FLAG_NO_UI` / `CMIC_MASK_NOASYNC` /
 /// `CMINVOKECOMMANDINFOEX` + `CMIC_MASK_UNICODE` were measured to have no effect), and "N actions
@@ -527,7 +527,7 @@ pub(crate) struct DeletedUnder {
 /// done by the caller ([`crate::tests::recycle_bin`]) — to put the decision to touch the Recycle
 /// Bin directly, and its safety valve, with the owner of the sweep.
 ///
-/// # Why select by the "original place" and not by the `$R` path
+/// # Why select by the "original location" and not by the `$R` path
 ///
 /// [`restore_items`] matches by the `$R` path captured at deletion. That is enough for what a test
 /// sent itself (`Recycled` of #1786), but a **Recycle Bin send that happens inside a job** — the
@@ -542,12 +542,12 @@ pub(crate) struct DeletedUnder {
 ///
 /// # The enumeration is done once
 ///
-/// Writing "select by the original place → pass the `$R` paths to [`restore_items`]" would
+/// Writing "select by the original location → pass the `$R` paths to [`restore_items`]" would
 /// **enumerate the Recycle Bin twice**, when selecting and when matching. Enumerating the Recycle
 /// Bin is proportional to its contents (hundreds of ms to seconds at a measured 8170 items; #1571),
 /// so here the real path is taken on the spot at the time of selecting.
 ///
-/// # The original place is `System.Recycle.DeletedFrom`
+/// # The original location is `System.Recycle.DeletedFrom`
 ///
 /// windows-rs has no PKEY constant, so it is looked up from the name with
 /// [`PSGetPropertyKeyFromName`]. Copying the GUID into the source would **quietly give 0 items
@@ -564,7 +564,7 @@ pub(crate) fn items_deleted_under(root: &Path, volume: &Path) -> Result<DeletedU
         // SAFETY: `child` is a valid IShellItem returned by the enumeration. COM is already
         // initialized by the caller.
         let Some(from) = (unsafe { deleted_from(child, &key) }) else {
-            // For an item whose "original place" cannot be read, **decide where it lives by the
+            // For an item whose "original location" cannot be read, **decide where it lives by the
             // real path** (#1953). This is the only place that pulls `GetDisplayName`, but items
             // that cannot be read are rare, so it does not take the form of "scanning the whole
             // Recycle Bin" (the section below).
@@ -580,9 +580,9 @@ pub(crate) fn items_deleted_under(root: &Path, volume: &Path) -> Result<DeletedU
             }
             continue;
         };
-        // `$R` goes into the Recycle Bin of the **same volume** as the original place, so the
-        // volume of the "original place" directly says where it lives (taking the real path would
-        // make `GetDisplayName` cost as much as the number of items; the section below).
+        // `$R` goes into the Recycle Bin of the **same volume** as the original location, so the
+        // volume of the "original location" directly says where it lives (taking the real path
+        // would make `GetDisplayName` cost as much as the number of items; the section below).
         if is_under(&from, volume) {
             on_volume += 1;
         }
@@ -633,8 +633,8 @@ pub(crate) fn deleted_from_key() -> Result<PROPERTYKEY, AppError> {
     Ok(key)
 }
 
-/// The "original place" of a Recycle Bin item (the **parent folder** before deletion). `None` if it
-/// cannot be obtained.
+/// The "original location" of a Recycle Bin item (the **parent folder** before deletion). `None` if
+/// it cannot be obtained.
 ///
 /// The spelling is taken **losslessly as an `OsString`** (#1789). Folding a path that contains a
 /// name that is not valid UTF-16 (#1563) to lossy turns the under-`root` test into the test of a
@@ -2107,7 +2107,7 @@ mod live_shell_tests {
         assert_eq!(matched.items.len(), 1);
     }
 
-    /// **The real `undelete` verb can restore to the original place** — an item with an ordinary
+    /// **The real `undelete` verb can restore to the original location** — an item with an ordinary
     /// name and an item with a lone-surrogate name picked up from the Recycle Bin view's row, in
     /// one [`restore_items`] (moved here from the three above in #2683). It used to run the real
     /// `undelete` also for "lone surrogate × `$R` path", but that was left out — the matching

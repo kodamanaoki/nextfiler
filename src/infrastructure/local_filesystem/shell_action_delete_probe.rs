@@ -220,8 +220,8 @@ fn delete_probe_cancel_is_ok_but_deletes_nothing() {
         "results are set although it was canceled — the history is pushed on this mark, so a no-op would block Z"
     );
 
-    // It should still be there, so it must be restorable to its original place. The cleanup itself
-    // is done by the guard's `Drop`, so this is a check that "restoring works" (#1786).
+    // It should still be there, so it must be restorable to its original location. The cleanup
+    // itself is done by the guard's `Drop`, so this is a check that "restoring works" (#1786).
     shell_action::restore_items(&trash, None)
         .1
         .expect("can be restored to the original place");
@@ -234,7 +234,7 @@ fn delete_probe_cancel_is_ok_but_deletes_nothing() {
 /// Before the fix, the lookup failed to find it here, and it became `RecycleBinDeleteFailed(1)`
 /// without even showing a confirmation. **We press "No"** — what we want to confirm is "whether the
 /// target could be grabbed", and actually deleting it would leave nothing to confirm against. The
-/// cleanup restores it to the original place with `undelete`.
+/// cleanup restores it to the original location with `undelete`.
 ///
 /// The name check of the confirmation uses an ASCII prefix. The dialog text carries the original
 /// name (from `$I…`), so it contains a lone surrogate, and passing it through `window_text`'s
@@ -279,7 +279,7 @@ fn delete_probe_lone_surrogate_name_reaches_the_confirmation() {
         "results are set although it was canceled"
     );
 
-    // Cleanup. It should still be there, so restore it to the original place.
+    // Cleanup. It should still be there, so restore it to the original location.
     shell_action::restore_items(&trash, None)
         .1
         .expect("can be restored to the original place");
