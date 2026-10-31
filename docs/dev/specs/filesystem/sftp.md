@@ -307,7 +307,10 @@ layers, and "never on the UI thread" cannot be guaranteed.
 - **Lazy**: no session until the first operation.
 - **Reuse**: a healthy session goes back to the pool after each operation; at most 4 idle sessions
   are kept (`DEFAULT_MAX_IDLE`), more are closed. The number of sessions in use at once is not
-  capped: each operation that finds no idle session opens a new one.
+  capped: each operation that finds no idle session opens a new one. Before taking a session back
+  the pool asks the provider (`ConnectionProvider::is_reusable`, #2908); a session the provider
+  calls unusable is closed even when the error was not a disconnect. SFTP keeps the default
+  (`true`); FTP uses it ([FTP §8.3](ftp.md#83-errors-and-reconnection)).
 - **Transfers hold a session** for the life of the stream (`acquire_lease`). Dropping a healthy
   reader or writer returns it; an I/O error calls `SessionLease::poison` so a broken session is
   not reused. The file is closed before the session is returned (field order in `SftpReader` /

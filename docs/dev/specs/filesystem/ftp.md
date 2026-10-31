@@ -326,6 +326,19 @@ checked first).
 another session, writes and transfers do not; the rules are the same as for SFTP, see
 [SFTP §8.3](sftp.md#83-errors-and-reconnection).
 
+**A session left out of sync is not reused** (#2908). A failure that stops `suppaftp` partway
+through a reply leaves the rest of it on the control connection, and the next command would read
+it as its own reply: measured against a mock server, the next `MKD` failed on the stale `226`
+and the one after that succeeded on the stale `257` of the previous `MKD`. Such failures are a
+reply that cannot be parsed (`BadResponse`), a reply over 256 KiB, and a TLS error on the control
+connection; all three become `Io(InvalidData)`, which is not a disconnect kind, so the pool alone
+would take the session back. Every command therefore goes through `FtpSession::run`, which marks
+the session broken on any failure other than `UnexpectedResponse` (a complete reply such as `426`
+or `550`, which keeps the connection in step), and `FtpProvider::is_reusable` keeps a broken
+session out of the pool. A broken session sends no further command: `run` fails at once with
+`NotConnected`, so an operation that sends several commands (a recursive delete, a lookup) stops
+instead of reading the leftovers, and a read operation retries once on a new session.
+
 ---
 
 ## 9. Operations
