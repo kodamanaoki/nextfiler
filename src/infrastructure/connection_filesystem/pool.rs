@@ -6,6 +6,7 @@
 //! - **遅延接続**: 最初の操作時に接続を確立する（構築時には繋がない）。
 //! - **再利用**: 借用した健全なセッションはプールへ返し（`max_idle` 本まで）、次の操作で使い回す。
 //!   転送（read/write）も [`SessionLease`] 経由で健全終了時にプールへ戻す。
+//!   provider が再利用不可と判断したセッション（[`ConnectionProvider::is_reusable`]）は返却時に閉じる。
 //! - **切断検出＋再接続（読み取り系のみ）**: 冪等な**読み取り操作**が
 //!   [`ConnectionProvider::is_fatal_disconnect`] なエラーを返したときだけ、そのセッションを捨てて
 //!   1 回だけ再接続し再試行する（[`with_session_read`](ConnectionPool::with_session_read)）。
@@ -72,9 +73,13 @@ impl<P: ConnectionProvider> Shared<P> {
     /// 無効化済みなら**プールへ戻さず閉じる**。貸出中のリースは
     /// [`ConnectionPool::retire`] の対象外（転送を途中で壊さないため）で、返却は retire の
     /// あとに起きる。ここで受け取ってしまうと、手放したはずのエンドポイントに生きた
-    /// セッションが復活する（#1593）。
+    /// セッションが復活する（#1593）。また provider が再利用不可（[`ConnectionProvider::is_reusable`]）
+    /// と判断したセッションも、切断種別のエラーでなくても返さず閉じる。
     fn checkin(&self, session: P::Session) {
         if self.retired.load(Ordering::Acquire) {
+            return;
+        }
+        if !self.provider.is_reusable(&session) {
             return;
         }
         if let Ok(mut guard) = self.idle.lock()
@@ -563,5 +568,58 @@ mod tests {
         pool.with_session_read(|s| pool.provider().stat(s, Path::new("/")))
             .unwrap();
         assert_eq!(connects.load(Ordering::SeqCst), 2, "poison で破棄→再接続");
+    }
+
+    /// 落ちる条件: `checkin` が `is_reusable` を見ない（非切断エラーで返ったセッションが戻る）。
+    #[test]
+    fn test_unreusable_session_is_closed_after_a_non_disconnect_error() {
+        let remote = MockRemote::with_dirs(&["/"]);
+        let connects = remote.connect_count();
+        let pool =
+            ConnectionPool::new(MockConnectionProvider::new(remote.clone()), profile(), None);
+        let result: Result<(), AppError> = pool.with_session_write(|s| {
+            remote.spoil_session(s);
+            Err(AppError::PathNotFound("/nope".to_string()))
+        });
+        assert!(matches!(result, Err(AppError::PathNotFound(_))));
+        assert_eq!(pool.idle_count(), 0, "再利用不可なセッションは返さない");
+        pool.with_session_read(|s| pool.provider().stat(s, Path::new("/")))
+            .unwrap();
+        assert_eq!(connects.load(Ordering::SeqCst), 2, "閉じたので再接続になる");
+    }
+
+    /// 落ちる条件: リース返却コールバックの `checkin` が `is_reusable` を見ない。
+    #[test]
+    fn test_unreusable_session_is_closed_on_lease_return() {
+        let remote = MockRemote::with_dirs(&["/"]);
+        let connects = remote.connect_count();
+        let pool =
+            ConnectionPool::new(MockConnectionProvider::new(remote.clone()), profile(), None);
+        {
+            let lease = pool.acquire_lease().unwrap();
+            remote.spoil_session(lease.get());
+        }
+        assert_eq!(pool.idle_count(), 0);
+        pool.with_session_read(|s| pool.provider().stat(s, Path::new("/")))
+            .unwrap();
+        assert_eq!(connects.load(Ordering::SeqCst), 2, "閉じたので再接続になる");
+    }
+
+    /// 落ちる条件: 成功経路の `checkin` が `is_reusable` を見ない。
+    #[test]
+    fn test_unreusable_session_is_closed_after_success() {
+        let remote = MockRemote::with_dirs(&["/"]);
+        let connects = remote.connect_count();
+        let pool =
+            ConnectionPool::new(MockConnectionProvider::new(remote.clone()), profile(), None);
+        pool.with_session_read(|s| {
+            remote.spoil_session(s);
+            pool.provider().stat(s, Path::new("/"))
+        })
+        .unwrap();
+        assert_eq!(pool.idle_count(), 0);
+        pool.with_session_read(|s| pool.provider().stat(s, Path::new("/")))
+            .unwrap();
+        assert_eq!(connects.load(Ordering::SeqCst), 2, "閉じたので再接続になる");
     }
 }
