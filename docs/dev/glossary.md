@@ -154,3 +154,8 @@ When a concept is missing, add it here in the same PR that first needs it.
 | 付け替え | re-pointing | `TagKeyChange::Moved` | Moving an assignment from an old key to a new one. |
 | 照合キー | collation key | | A key built once from a name so that names compare by it instead of by their raw text. |
 | 相手 | counterpart | | The item with the same name in the other pane, in a folder comparison or folder sync. |
+| 材料 | material | | What a step keeps so that a later step can restore or write something back, such as what a cloud trash record holds for Undo. |
+| 囮 | decoy | | A test item placed next to the target so that a test fails if the code acts on the wrong one. |
+| 受け皿 | catcher | | Something placed in advance to receive what arrives later: a slot that a write fills with the id of the item it created, or a mock handler for the requests of one kind. |
+| 退避路 | fallback route | | The route taken when the preferred one cannot be used, such as a full re-fetch when an incremental update cannot catch up. |
+| フラット id 系 / パスベース | flat-id kinds / path-based kinds | `CloudProvider` | Cloud services that address an item by an id with no path (Google Drive, Box) versus by a path (Dropbox). |
