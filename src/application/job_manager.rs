@@ -116,11 +116,11 @@ pub mod file_op {
     /// The constants and the classification are derived from the same input, so "added the
     /// constant but forgot to put it in the early-return list" structurally cannot happen (`SORT`
     /// fell into exactly this hole in #1098). It has the same shape as `define_menu_ids!` (#1015,
-    /// #1158), and for the same reason no values are written out — with a hand-written "maximum
-    /// + 1", concurrent PRs each look at the maximum at their branch point, so they all pick the
-    /// same number, stay green on each branch, and collide only after merging (the actual case in
-    /// #1156; the history is in #1158). With automatic numbering in declaration order, the values
-    /// stay unique even when additions at different positions are merged.
+    /// #1158), and for the same reason no values are written out — with a hand-written
+    /// "maximum + 1", concurrent PRs each look at the maximum at their branch point, so they all
+    /// pick the same number, stay green on each branch, and collide only after merging (the actual
+    /// case in #1156; the history is in #1158). With automatic numbering in declaration order, the
+    /// values stay unique even when additions at different positions are merged.
     macro_rules! define_file_ops {
         ($(
             $(#[$attr:meta])*
