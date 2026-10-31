@@ -4700,8 +4700,8 @@ mod tests {
         mock
     }
 
-    /// Accepts only the 5 kinds of connection base, regardless of the conditions. Cloud and local
-    /// are the domain of other backends.
+    /// Accepts only the connection bases (SFTP, FTP, WebDAV, S3, Seafile, MEGA), regardless of the
+    /// conditions. Cloud and local are the domain of other backends.
     #[test]
     fn connection_backend_supports_only_connection_bases() {
         let backend = ConnectionSearchBackend::new(stub_resolver(None), no_tags());
