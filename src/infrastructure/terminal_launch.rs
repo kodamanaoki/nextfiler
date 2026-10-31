@@ -1,60 +1,70 @@
-//! カレントフォルダーを作業ディレクトリにしてターミナルを起動する（#877）。
+//! Launches a terminal with the current folder as its working directory (#877).
 //!
-//! 起動先は優先順に Windows Terminal → PowerShell 7（`pwsh`）→ Windows PowerShell
-//! （`powershell`）。未インストールの判定は**起動の失敗**で行う（`wt.exe` は
-//! `%LOCALAPPDATA%\Microsoft\WindowsApps` のアプリ実行エイリアスとして PATH 上に残るため、
-//! ファイルの存在で判定すると未インストール環境で誤検出する）。
+//! The launch targets are, in priority order, Windows Terminal → PowerShell 7 (`pwsh`) → Windows
+//! PowerShell (`powershell`). Whether one is not installed is decided by **the failure of the
+//! launch** (`wt.exe` remains on PATH as an app execution alias in
+//! `%LOCALAPPDATA%\Microsoft\WindowsApps`, so deciding by the existence of the file would give a
+//! false detection in an environment where it is not installed).
 //!
-//! # OS の「既定のターミナル アプリ」への追従（#1503）
+//! # Following the OS's "default terminal application" (#1503)
 //!
-//! Windows 11 は、コンソールアプリが新しいコンソールを起こしたときのホストを OS が差し替える
-//! （**コンソールの引き渡し**）。したがって `pwsh` / `powershell` を `CREATE_NEW_CONSOLE` で
-//! 起こせば、ホストは利用者が設定した既定のターミナルになる——conhost でも、引き渡しに対応した
-//! サードパーティ端末でも。**`wt.exe` を先頭に置くことがこの仕組みを迂回していた**のが #1503。
+//! On Windows 11, when a console app creates a new console, the OS swaps in the host (**console
+//! handoff**). So if `pwsh` / `powershell` is started with `CREATE_NEW_CONSOLE`, the host becomes
+//! the default terminal the user set — whether conhost or a third-party terminal that supports the
+//! handoff. #1503 was that **placing `wt.exe` first bypassed this mechanism**.
 //!
-//! ただし `wt.exe` を単に外すと 2 つ退行する。`wt.exe` は Windows Terminal の**既定プロファイル**
-//! で開くのに対し引き渡しでは渡した `pwsh` がそのまま載ること、そして Windows 10 には引き渡しの
-//! 仕組みが無く Windows Terminal 利用者が常に conhost になること。そこで
-//! [`prefers_windows_terminal`] で「`wt.exe` を試してよいか」だけを決め、既定が明示的に
-//! Windows Terminal 以外のときにこの候補を飛ばす。
+//! However, simply removing `wt.exe` causes two regressions. `wt.exe` opens with Windows Terminal's
+//! **default profile**, whereas with the handoff the `pwsh` that was passed is loaded as is; and
+//! Windows 10 has no handoff mechanism, so Windows Terminal users would always get conhost. So
+//! [`prefers_windows_terminal`] decides only "whether `wt.exe` may be tried", and skips this
+//! candidate when the default is explicitly something other than Windows Terminal.
 //!
-//! 起動は [`CreateProcessW`] を直接呼ぶ。より短く書ける 2 つの手段は実機で確かめたうえで
-//! 退けている:
+//! The launch calls [`CreateProcessW`] directly. Two means that could be written more briefly were
+//! confirmed on a real machine and then rejected:
 //!
-//! - **`std::process::Command`**: 標準ハンドルを継承させる（継承時に `STARTF_USESTDHANDLES` を
-//!   立てる）ため、NextFiler をコンソールから起動していると（`cargo run` 等）**開いた
-//!   シェルの入出力が起動元の端末へ流れ込む**。同条件の A/B で、`Command` 版では起動元の
-//!   コンソールに子シェルのプロンプトが現れ、`bInheritHandles = FALSE` の本実装では
-//!   現れないことを確認した。GUI 起動時（コンソール無し）は逆に、継承した無効なハンドルを
-//!   掴んだシェルが `CREATE_NEW_CONSOLE` で開いた新しいコンソールを使えない。
-//! - **`ShellExecuteW`**（`external_open.rs` と同じ手）: 何も起動できなかった場合でも 32 より
-//!   大きい値（＝成功）を返すことがあり（実測）、**フォールバックの判断材料にならない**。
+//! - **`std::process::Command`**: it makes the child inherit the standard handles (it sets
+//!   `STARTF_USESTDHANDLES` when inheriting), so if NextFiler is started from a console
+//!   (`cargo run`, etc.), **the input and output of the opened shell flow into the terminal it was
+//!   started from**. In an A/B under the same conditions, we confirmed that with the `Command`
+//!   version the child shell's prompt appears in the launching console, and that it does not appear
+//!   with this implementation using `bInheritHandles = FALSE`. Conversely, on a GUI launch (no
+//!   console), a shell that grabbed the inherited invalid handles cannot use the new console opened
+//!   with `CREATE_NEW_CONSOLE`.
+//! - **`ShellExecuteW`** (the same approach as `external_open.rs`): it may return a value greater
+//!   than 32 (= success) even when nothing could be launched (measured), so it **is no basis for
+//!   judging the fallback**.
 //!
-//! なお `CreateProcessW` に渡す `lpApplicationName` は `None` にする。実行ファイルの検索を
-//! OS に任せることで、`wt.exe` のアプリ実行エイリアス（0 バイトの reparse point）も解決される。
+//! Note that the `lpApplicationName` passed to `CreateProcessW` is `None`. By leaving the
+//! executable search to the OS, `wt.exe`'s app execution alias (a 0-byte reparse point) is also
+//! resolved.
 //!
-//! `wt.exe` にだけ作業ディレクトリを `-d` 引数で渡すのは、`wt.exe` が端末そのものではなく
-//! **起動役**で、`lpCurrentDirectory` を引き継がず既定プロファイルの開始ディレクトリで
-//! 開くため。`pwsh` / `powershell` は `lpCurrentDirectory` をそのまま作業ディレクトリにする。
+//! The working directory is passed with the `-d` argument only to `wt.exe`, because `wt.exe` is not
+//! the terminal itself but a **launcher**, and it does not inherit `lpCurrentDirectory` and opens
+//! at the default profile's starting directory. `pwsh` / `powershell` use `lpCurrentDirectory` as
+//! the working directory as is.
 //!
-//! # 管理者として開く（#1360）
+//! # Opening as administrator (#1360)
 //!
-//! 昇格だけは `CreateProcessW` では起こせない（昇格は AppInfo サービスが仲介するため、
-//! シェルの `runas` verb を通す必要がある）。そこで [`open_admin_terminal_at`] だけが
-//! `ShellExecuteExW` を使う。候補表と [`prefers_windows_terminal`] は通常版と共有する。
+//! Only elevation cannot be raised by `CreateProcessW` (elevation is mediated by the AppInfo
+//! service, so it has to go through the shell's `runas` verb). So only [`open_admin_terminal_at`]
+//! uses `ShellExecuteExW`. The candidate table and [`prefers_windows_terminal`] are shared with the
+//! normal version.
 //!
-//! この経路の肝は**フォールバックを打ち切る条件**で、失敗の分類は
-//! [`classify_failure`] に集約してある。「居ない」以外で次候補へ進むと、UAC の同意ダイアログが
-//! 候補の数だけ連続で出る。
+//! The crux of this route is **the condition for cutting off the fallback**, and the classification
+//! of failures is consolidated in [`classify_failure`]. Moving on to the next candidate for
+//! anything other than "not there" would show the UAC consent dialog as many times in a row as
+//! there are candidates.
 //!
-//! 実機で確かめた 2 点（2026-08-14）:
+//! Two points confirmed on a real machine (2026-08-14):
 //!
-//! - **`wt.exe` のアプリ実行エイリアスは `runas` でも解決される**（昇格した Windows Terminal が
-//!   開き、非昇格プロセスからは `OpenProcess` が拒否された）。作業ディレクトリも届いている
-//!   （NextFiler を落としたあとも対象フォルダーだけが削除できず、対照のフォルダーは消せた）。
-//! - **既に昇格した Windows Terminal が動いていると、2 回目は同意を求めずそこへ載る**。
-//!   `wt.exe` が既存の昇格インスタンスへ引き渡すためで、こちらの分岐とは無関係。
-//!   キャンセルの検証をするときは、先に昇格 WT が居ないことを確かめないと**測れていない緑**になる。
+//! - **`wt.exe`'s app execution alias is also resolved with `runas`** (an elevated Windows Terminal
+//!   opened, and `OpenProcess` was refused from a non-elevated process). The working directory also
+//!   arrived (after NextFiler was shut down, only the target folder could not be deleted, while the
+//!   control folder could be removed).
+//! - **If an already elevated Windows Terminal is running, the second launch loads into it without
+//!   asking for consent.** This is because `wt.exe` hands off to the existing elevated instance,
+//!   and it has nothing to do with the branching here. When verifying cancellation, unless you
+//!   first check that no elevated WT is present, you get a **green that did not actually measure**.
 
 use crate::domain::error::AppError;
 use crate::infrastructure::elevation_trust;
@@ -74,18 +84,22 @@ use windows::Win32::UI::Shell::{SEE_MASK_FLAG_NO_UI, SHELLEXECUTEINFOW, ShellExe
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{PCWSTR, w};
 
-/// Windows Terminal の実行ファイル名。候補表と「飛ばす候補」の指定で同じ綴りを使う。
+/// The executable name of Windows Terminal. The same spelling is used in the candidate table and in
+/// the specification of "the candidate to skip".
 const WINDOWS_TERMINAL: &str = "wt.exe";
 
-/// 起動を試みるターミナルの 1 候補。
+/// One candidate terminal to try to launch.
 pub struct TerminalCandidate {
-    /// 実行ファイル名。パス解決は `CreateProcessW` に委ねる（アプリ実行エイリアスも解決される）。
+    /// The executable name. Path resolution is left to `CreateProcessW` (app execution aliases are
+    /// also resolved).
     pub program: &'static str,
-    /// 作業ディレクトリを引数（`-d <dir>`）でも渡す必要があるか（Windows Terminal のみ）。
+    /// Whether the working directory also needs to be passed as an argument (`-d <dir>`) (Windows
+    /// Terminal only).
     pub dir_as_arg: bool,
 }
 
-/// 起動を試みる順。前から順に起動を試し、最初に成功したものを使う。
+/// The order in which launches are tried. It tries them from the front and uses the first that
+/// succeeds.
 pub const CANDIDATES: &[TerminalCandidate] = &[
     TerminalCandidate {
         program: WINDOWS_TERMINAL,
@@ -101,52 +115,59 @@ pub const CANDIDATES: &[TerminalCandidate] = &[
     },
 ];
 
-/// 「既定のターミナル アプリ」の設定が置かれるキー（`HKEY_CURRENT_USER` 配下）。
+/// The key (under `HKEY_CURRENT_USER`) where the "default terminal application" setting is stored.
 ///
-/// `%%` はキー名の一部（環境変数の展開ではない）。Windows Terminal の `AppxManifest.xml` が
-/// このキーを `virtualization:ExcludedKey` に挙げている＝パッケージごとの仮想レジストリではなく
-/// **ここが設定の実体**であることが確かめられる。
+/// `%%` is part of the key name (not an environment-variable expansion). Windows Terminal's
+/// `AppxManifest.xml` lists this key in `virtualization:ExcludedKey`, which confirms that **this is
+/// where the setting really lives**, not in a per-package virtual registry.
 const DELEGATION_KEY: &str = r"Console\%%Startup";
 
-/// ターミナル側の引き渡し先を指す値の名前。コンソール側の `DelegationConsole` と対で書かれるが、
-/// ここが見たいのは「どのターミナルが載るか」なのでターミナル側だけを読む。
+/// The name of the value that points to the terminal-side handoff target. It is written as a pair
+/// with the console-side `DelegationConsole`, but what we want to see here is "which terminal gets
+/// loaded", so only the terminal side is read.
 const DELEGATION_TERMINAL: &str = "DelegationTerminal";
 
-/// 「Windows に決定させる」＝**端末を選んでいない**ことを表す値（2026-08-13 に設定 UI を
-/// 切り替えながらレジストリを読んで実測）。同じ実測で「Windows コンソール ホスト」は
-/// `{B23D10C0-E52E-411E-9D5B-C09FDF709C7D}` という別の CLSID だと分かっている——
-/// **ゼロ GUID をコンソール ホストと読むと、設定を一度も触っていない環境まで巻き込む。**
+/// The value meaning "Let Windows decide" = **no terminal was chosen** (measured on 2026-08-13 by
+/// reading the registry while switching the settings UI). The same measurement shows that "Windows
+/// Console Host" is a different CLSID, `{B23D10C0-E52E-411E-9D5B-C09FDF709C7D}` — **reading the
+/// zero GUID as the console host would drag in even environments where the setting was never
+/// touched.**
 const NO_EXPLICIT_CHOICE: &str = "00000000-0000-0000-0000-000000000000";
 
-/// この値が設定されていれば `wt.exe` を直接起動してよい。
+/// If this value is set, `wt.exe` may be launched directly.
 ///
-/// 波括弧の有無と大文字小文字は問わない（[`prefers_windows_terminal`] で正規化する）。
+/// The presence of braces and letter case do not matter (normalized in
+/// [`prefers_windows_terminal`]).
 const WINDOWS_TERMINAL_ALLOWED: &[&str] = &[
-    // Windows Terminal（安定版）が `com.microsoft.windows.console.host` 拡張で登録する
-    // terminal 側の CLSID（`AppxManifest.xml` の実測）。
+    // The terminal-side CLSID that Windows Terminal (stable) registers through the
+    // `com.microsoft.windows.console.host` extension (measured from `AppxManifest.xml`).
     "E12CFF52-A866-4C77-9A90-F570A7AA2C6B",
     NO_EXPLICIT_CHOICE,
 ];
 
-/// `HKCU\Console\%%Startup\DelegationTerminal` を読む。未設定なら `None`。
+/// Reads `HKCU\Console\%%Startup\DelegationTerminal`. `None` if unset.
 ///
-/// キーごと無い環境（引き渡しの仕組みが無い Windows 10 など）でも `None` になる。
+/// It is also `None` in an environment where the key itself is absent (Windows 10, which has no
+/// handoff mechanism, etc.).
 fn delegation_terminal() -> Option<String> {
     RegKey::open(HKEY_CURRENT_USER, DELEGATION_KEY)?.read_string(DELEGATION_TERMINAL)
 }
 
-/// 設定値から「`wt.exe` を候補に含めてよいか」を決める。
+/// Decides from the setting value "whether `wt.exe` may be included among the candidates".
 ///
-/// 見ているのは「利用者が**明示的に**別の端末を選んだか」だけ。
+/// All it looks at is whether the user **explicitly** chose a different terminal.
 ///
-/// - `None`（値もキーも無い＝引き渡しの仕組みが無い Windows 10 など）: **含める**。
-/// - [`NO_EXPLICIT_CHOICE`]（「Windows に決定させる」）: **含める**。端末を選んでいない状態まで
-///   OS の判断へ委ねると、**設定を触っていない環境の挙動が変わってしまう**（この開発機では
-///   引き渡し先が conhost だと実測）。#1503 が直したいのは「変更したのに反映されない」ほうで、
-///   触っていない人の既定を変えることではない。
-/// - Windows Terminal の CLSID: 含める。`wt.exe` 経由なら既定プロファイルで開ける。
-/// - それ以外（コンソール ホストを明示、サードパーティ端末）: **含めない**。
-///   `pwsh` / `powershell` を新しいコンソールで起こし、ホストの選択は OS の引き渡しに任せる。
+/// - `None` (neither value nor key exists = Windows 10, which has no handoff mechanism, etc.):
+///   **include**.
+/// - [`NO_EXPLICIT_CHOICE`] ("Let Windows decide"): **include**. If even the state where no
+///   terminal was chosen were left to the OS's judgment, **the behavior of environments where the
+///   setting was not touched would change** (on this development machine the handoff target was
+///   measured to be conhost). What #1503 wants to fix is "I changed it but it is not reflected",
+///   not changing the default of people who did not touch it.
+/// - Windows Terminal's CLSID: include. Via `wt.exe` it opens with the default profile.
+/// - Anything else (console host chosen explicitly, a third-party terminal): **do not include**.
+///   `pwsh` / `powershell` is started in a new console, and the choice of host is left to the OS's
+///   handoff.
 fn prefers_windows_terminal(delegation_terminal: Option<&str>) -> bool {
     let Some(value) = delegation_terminal else {
         return true;
@@ -161,22 +182,25 @@ fn prefers_windows_terminal(delegation_terminal: Option<&str>) -> bool {
         .any(|allowed| id.eq_ignore_ascii_case(allowed))
 }
 
-/// 実際に起動を試す候補列。`prefers_wt` が false なら Windows Terminal を飛ばす。
+/// The candidate sequence actually tried. If `prefers_wt` is false, Windows Terminal is skipped.
 ///
-/// 並び順ではなく名前で外す。候補表の順序が変わっても意図がずれない。
+/// It is excluded by name, not by position. Even if the order of the candidate table changes, the
+/// intent does not drift.
 fn candidates_for(prefers_wt: bool) -> impl Iterator<Item = &'static TerminalCandidate> {
     CANDIDATES
         .iter()
         .filter(move |candidate| prefers_wt || candidate.program != WINDOWS_TERMINAL)
 }
 
-/// 解決済みの `program`（絶対パス）を `dir` で起動するためのコマンドライン（NUL 終端）。
+/// The command line (NUL-terminated) for launching the resolved `program` (an absolute path) in
+/// `dir`.
 ///
-/// パスは `String` を経由せず **UTF-16 のまま**組み立てる（理由は
-/// [`process_launch`](crate::infrastructure::process_launch)）。
+/// The paths are assembled **in UTF-16** without going through `String` (the reason is in
+/// [`process_launch`](crate::infrastructure::process_launch)).
 ///
-/// **実行ファイルのパスも引用する**。解決先には空白が入りうるので
-/// （`C:\Program Files\PowerShell\7\pwsh.exe`）、裸で置くと `C:\Program` を起動しようとする。
+/// **The executable's path is also quoted.** The resolved location can contain whitespace
+/// (`C:\Program Files\PowerShell\7\pwsh.exe`), and placed bare it would try to launch
+/// `C:\Program`.
 fn command_line_for(program: &OsStr, candidate: &TerminalCandidate, dir: &Path) -> Vec<u16> {
     let mut command_line: Vec<u16> = Vec::new();
     push_quoted(&mut command_line, program);
@@ -188,27 +212,29 @@ fn command_line_for(program: &OsStr, candidate: &TerminalCandidate, dir: &Path) 
     command_line
 }
 
-/// `dir` を作業ディレクトリとしてターミナルを開く。
+/// Opens a terminal with `dir` as the working directory.
 ///
-/// 候補を順に試し、どれも起動できなければ [`AppError::ExternalOpenFailed`] を返す。
-/// 呼び出し側は無反応にせずトーストで知らせること。
+/// It tries the candidates in order, and if none can be launched it returns
+/// [`AppError::ExternalOpenFailed`]. The caller must not stay unresponsive and should notify with a
+/// toast.
 pub fn open_terminal_at(dir: &Path) -> Result<(), AppError> {
     let setting = delegation_terminal();
     let prefers_wt = prefers_windows_terminal(setting.as_deref());
-    // 実機での観測点。どちらへ倒れたかは起動したプロセスからは追えない（引き渡し後のホストは
-    // 他セッションのものと見分けが付かない）ので、判定材料と決定をここに残す。
+    // An observation point on a real machine. Which way it fell cannot be traced from the launched
+    // process (the host after the handoff is indistinguishable from those of other sessions), so
+    // the inputs to the decision and the decision are left here.
     log::info!(
-        "open_terminal_at: 既定ターミナル={} → {} を{}",
-        setting.as_deref().unwrap_or("(未設定)"),
+        "open_terminal_at: default terminal={} → {} will be {}",
+        setting.as_deref().unwrap_or("(unset)"),
         WINDOWS_TERMINAL,
-        if prefers_wt { "試す" } else { "飛ばす" }
+        if prefers_wt { "tried" } else { "skipped" }
     );
 
     for candidate in candidates_for(prefers_wt) {
         match launch(candidate, dir) {
             Ok(()) => {
                 log::info!(
-                    "open_terminal_at: {} で起動 ({})",
+                    "open_terminal_at: launched {} ({})",
                     candidate.program,
                     dir.display()
                 );
@@ -216,25 +242,26 @@ pub fn open_terminal_at(dir: &Path) -> Result<(), AppError> {
             }
             Err(error) => {
                 log::debug!(
-                    "open_terminal_at: {} を起動できず ({error})",
+                    "open_terminal_at: failed to launch {} ({error})",
                     candidate.program
                 );
             }
         }
     }
 
-    // 通知は「外部アプリの起動失敗」（`error-external-open`）へ合流させる。文言が
-    // 「対応するアプリがインストールされているか確認してください」なので、
-    // 差し込むのは実行ファイル名ではなくユーザーが探せる製品名にする。**試していない製品は
-    // 挙げない**——既定がコンソール ホストで `wt.exe` を飛ばしたのに Windows Terminal を
-    // 探させるのは誤った案内になる。
-    log::warn!("open_terminal_at: 起動できるターミナルが無い");
+    // The notification is merged into "failure to launch an external app" (`error-external-open`).
+    // The wording is "Check that the corresponding app is installed.", so what is inserted is not
+    // the executable name but a product name the user can look for. **Products that were not tried
+    // are not named** — making the user look for Windows Terminal when the default was the console
+    // host and `wt.exe` was skipped would be misleading guidance.
+    log::warn!("open_terminal_at: no terminal can be launched");
     Err(AppError::ExternalOpenFailed(
         failure_message(prefers_wt).to_string(),
     ))
 }
 
-/// 全候補が起動できなかったときにトーストへ差し込む製品名。試した候補だけを挙げる。
+/// The product name inserted into the toast when no candidate could be launched. Only the
+/// candidates that were tried are named.
 fn failure_message(prefers_wt: bool) -> &'static str {
     if prefers_wt {
         "Windows Terminal / PowerShell"
@@ -243,14 +270,16 @@ fn failure_message(prefers_wt: bool) -> &'static str {
     }
 }
 
-/// 1 候補を起動する。未インストールなら解決に失敗するか、`CreateProcessW` が失敗する。
+/// Launches one candidate. If it is not installed, either resolution fails or `CreateProcessW`
+/// fails.
 ///
-/// 実行ファイルは [`resolve_program`] で**現在ディレクトリを見ずに**絶対パスへ解決してから
-/// 渡す（理由は [`process_launch`](crate::infrastructure::process_launch)）。解決できない＝
-/// その候補が居ないということなので、呼び出し側は次の候補へ進んでよい。
+/// The executable is passed after being resolved to an absolute path by [`resolve_program`]
+/// **without looking at the current directory** (the reason is in
+/// [`process_launch`](crate::infrastructure::process_launch)). Being unable to resolve it = that
+/// candidate is not there, so the caller may move on to the next candidate.
 ///
-/// `CREATE_NEW_CONSOLE` を付けるのはこの経路だけ。開くのがコンソールアプリなので、
-/// 付けないと NextFiler 自身のコンソール（あれば）を掴んでしまう。
+/// `CREATE_NEW_CONSOLE` is attached only on this route. What is opened is a console app, so without
+/// it the app would grab NextFiler's own console (if any).
 fn launch(candidate: &TerminalCandidate, dir: &Path) -> windows::core::Result<()> {
     let Some(program) = resolve_program(candidate.program) else {
         return Err(windows::core::Error::from_hresult(
@@ -262,65 +291,72 @@ fn launch(candidate: &TerminalCandidate, dir: &Path) -> windows::core::Result<()
     spawn_detached(&mut command_line, Some(&directory), CREATE_NEW_CONSOLE)
 }
 
-// ===== 管理者として開く（#1360）=====
+// ===== Opening as administrator (#1360) =====
 //
-// 昇格だけは [`CreateProcessW`] では起こせない（昇格は AppInfo サービスが仲介するので、
-// シェルの `runas` verb を通す必要がある）。そのため**この経路だけ** `ShellExecuteExW` を使う。
-// 候補表と [`prefers_windows_terminal`] は通常版と共有する——分けると #1503 の
-// 「既定のターミナル アプリへの追従」が管理者側だけ黙って切れる。
+// Only elevation cannot be raised by [`CreateProcessW`] (elevation is mediated by the AppInfo
+// service, so it has to go through the shell's `runas` verb). That is why **only this route** uses
+// `ShellExecuteExW`. The candidate table and [`prefers_windows_terminal`] are shared with the
+// normal version — if they were separated, #1503's "following the default terminal application"
+// would silently break on the administrator side alone.
 
-/// 昇格ターミナルの起動結果（#1360）。
+/// The result of launching an elevated terminal (#1360).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TerminalLaunch {
-    /// 起動した。
+    /// Launched.
     Started,
-    /// UAC の同意ダイアログで「いいえ」が選ばれた。**失敗ではない**ので、呼び出し側は
-    /// 何も通知しない（Explorer も同じ）。
+    /// "No" was chosen in the UAC consent dialog. This is **not a failure**, so the caller shows no
+    /// notification (Explorer does the same).
     Cancelled,
 }
 
-/// 昇格起動を 1 候補試した結果。**フォールバックを続けてよいか**がここで決まる。
+/// The result of trying one candidate for an elevated launch. **Whether the fallback may continue**
+/// is decided here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Attempt {
-    /// 起動した。
+    /// Launched.
     Started,
-    /// その候補が居ない（未インストール）。次の候補を試してよい。
+    /// That candidate is not there (not installed). The next candidate may be tried.
     Missing,
-    /// 居るが、実体を**非管理者が差し替えられる**（#1360 / PR #1629）。昇格には使わず
-    /// 次の候補を試す。UAC は出していないので、続けても同意ダイアログは増えない。
+    /// It is there, but its real entity **can be replaced by a non-administrator** (#1360 /
+    /// PR #1629). It is not used for elevation and the next candidate is tried. UAC has not been
+    /// shown, so continuing does not add consent dialogs.
     Untrusted,
-    /// 利用者が UAC で拒否した。打ち切る（通知もしない）。
+    /// The user refused at UAC. Cut off (and show no notification).
     Cancelled,
-    /// それ以外の失敗。打ち切って理由を通知する。
+    /// Any other failure. Cut off and notify the reason.
     Failed(String),
 }
 
-/// `ShellExecuteExW` の失敗を [`Attempt`] へ写す。`win32_code` は `GetLastError` 相当の値で、
-/// 取り出しは [`win32_code`](crate::infrastructure::local_filesystem::win32_error_codes::win32_code)
-/// が唯一の入口（HRESULT を素のまま比べると分岐が丸ごと死ぬ。#1673）。
+/// Maps a `ShellExecuteExW` failure to an [`Attempt`]. `win32_code` is a value equivalent to
+/// `GetLastError`, and
+/// [`win32_code`](crate::infrastructure::local_filesystem::win32_error_codes::win32_code) is the
+/// only entry for extracting it (comparing an HRESULT as is kills the whole branch; #1673).
 ///
-/// **既知の「居ない」だけを次へ進める**のがこの関数の設計で、分からない失敗は打ち切る側に
-/// 倒してある。`runas` のフォールバックで最も避けたい壊れ方は「UAC の同意ダイアログが候補の
-/// 数だけ連続で出る」ことで、未知の失敗を素通しするとそこへ落ちる。逆に倒した場合の損は
-/// 「昇格できるはずの候補を試さない」だけで、しかも未インストールは
-/// [`ERROR_FILE_NOT_FOUND`] としてここに明示されている。
+/// The design of this function is that **only the known "not there" moves on to the next**, and
+/// unknown failures fall to the cut-off side. The breakage most to be avoided in the `runas`
+/// fallback is "the UAC consent dialog appears as many times in a row as there are candidates", and
+/// letting an unknown failure pass through falls into it. The loss when it falls the other way is
+/// only "not trying a candidate that might have been elevatable", and not-installed is moreover
+/// stated explicitly here as [`ERROR_FILE_NOT_FOUND`].
 ///
-/// 2026-08-14 に実機で測った値（`ShellExecuteExW` + `runas` を直に叩いたもの）:
+/// The values measured on a real machine on 2026-08-14 (calling `ShellExecuteExW` + `runas`
+/// directly):
 ///
-/// - 実在しない実行ファイル → `GetLastError` / `hInstApp` とも **2**（[`ERROR_FILE_NOT_FOUND`]）。
-///   **同意ダイアログは出ない**（存在確認が先に終わるため）＝「居ない」を次へ進めても
-///   UAC は増えない。
-/// - UAC で「いいえ」 → **1223**（[`ERROR_CANCELLED`]）。ここで打ち切ると 2 つめの
-///   同意ダイアログが出ないことを、拒否したあと `pwsh` / `powershell` が試されないことで確認した。
+/// - A nonexistent executable → both `GetLastError` / `hInstApp` are **2**
+///   ([`ERROR_FILE_NOT_FOUND`]). **No consent dialog appears** (the existence check finishes first)
+///   = moving on from "not there" to the next does not add UAC prompts.
+/// - "No" at UAC → **1223** ([`ERROR_CANCELLED`]). That cutting off here keeps a second consent
+///   dialog from appearing was confirmed by the fact that `pwsh` / `powershell` are not tried after
+///   a refusal.
 fn classify_failure(win32_code: Option<u32>, message: String) -> Attempt {
     const MISSING: &[u32] = &[
         ERROR_FILE_NOT_FOUND.0,
         ERROR_PATH_NOT_FOUND.0,
         ERROR_NO_ASSOCIATION.0,
     ];
-    // `HRESULT_FROM_WIN32` の形でない失敗（COM 由来）は Win32 コードを持たない＝どの分類にも
-    // 当たらず [`Attempt::Failed`] へ落ちる。以前はここを 0 で表していたが、0 は
-    // `ERROR_SUCCESS` でもあるので「コードが無い」と「成功」が同じ値になっていた。
+    // A failure not in the `HRESULT_FROM_WIN32` form (from COM) has no Win32 code = it matches no
+    // classification and falls to [`Attempt::Failed`]. This used to be represented by 0 here, but 0
+    // is also `ERROR_SUCCESS`, so "no code" and "success" were the same value.
     let Some(win32_code) = win32_code else {
         return Attempt::Failed(message);
     };
@@ -333,44 +369,43 @@ fn classify_failure(win32_code: Option<u32>, message: String) -> Attempt {
     }
 }
 
-/// 候補を順に試す本体。`attempt` を差し替えられるので、打ち切りの規則を実 UAC 抜きで
-/// 検証できる（UAC はテストから押せない）。
+/// The core that tries the candidates in order. `attempt` can be swapped out, so the cut-off rules
+/// can be verified without a real UAC (UAC cannot be clicked from a test).
 fn run_elevated_chain(
     prefers_wt: bool,
     mut attempt: impl FnMut(&TerminalCandidate) -> Attempt,
 ) -> Result<TerminalLaunch, AppError> {
-    // 「居なかった」のか「信頼できないので使わなかった」のかで、尽きたときの案内が変わる。
+    // Whether it was "not there" or "not used because it is untrusted" changes the guidance when
+    // the candidates run out.
     let mut skipped_untrusted = false;
     for candidate in candidates_for(prefers_wt) {
         match attempt(candidate) {
             Attempt::Started => {
-                log::info!("open_admin_terminal_at: {} で起動", candidate.program);
+                log::info!("open_admin_terminal_at: launched {}", candidate.program);
                 return Ok(TerminalLaunch::Started);
             }
             Attempt::Missing => {
-                log::debug!(
-                    "open_admin_terminal_at: {} が見つからない",
-                    candidate.program
-                );
+                log::debug!("open_admin_terminal_at: {} not found", candidate.program);
             }
             Attempt::Untrusted => {
-                // 実機の観測点。「なぜ WT ではなく PowerShell が開いたのか」がここだけで分かる。
+                // An observation point on a real machine. "Why did PowerShell open instead of WT"
+                // can be told from here alone.
                 log::warn!(
-                    "open_admin_terminal_at: {} は非管理者が差し替えられるため昇格に使わない",
+                    "open_admin_terminal_at: {} is replaceable by a non-admin, not used to elevate",
                     candidate.program
                 );
                 skipped_untrusted = true;
             }
             Attempt::Cancelled => {
                 log::info!(
-                    "open_admin_terminal_at: {} の昇格を利用者が拒否",
+                    "open_admin_terminal_at: the user refused elevation of {}",
                     candidate.program
                 );
                 return Ok(TerminalLaunch::Cancelled);
             }
             Attempt::Failed(message) => {
                 log::warn!(
-                    "open_admin_terminal_at: {} の昇格に失敗 ({message})",
+                    "open_admin_terminal_at: elevation of {} failed ({message})",
                     candidate.program
                 );
                 return Err(AppError::ElevationFailed(message));
@@ -378,44 +413,48 @@ fn run_elevated_chain(
         }
     }
 
-    // 信頼できずに飛ばした候補があるなら、「インストールを確認してください」は誤った案内。
-    // 実体は在ったのに使わなかったのだから、そう言う（#1360 / PR #1629）。
+    // If there was a candidate skipped as untrusted, "check the installation" is misleading
+    // guidance. The real entity was there but was not used, so say so (#1360 / PR #1629).
     if skipped_untrusted {
-        log::warn!("open_admin_terminal_at: 信頼できる実体の候補が無い");
+        log::warn!("open_admin_terminal_at: no candidate with a trusted real entity");
         return Err(AppError::ElevationUntrusted);
     }
 
-    // 全候補が「居ない」で尽きた場合だけ、通常版と同じ「インストールを確認してください」へ
-    // 合流させる（この文言が正しいのはこの分岐だけ）。
-    log::warn!("open_admin_terminal_at: 起動できるターミナルが無い");
+    // Only when all candidates run out as "not there" does it merge into the same "check the
+    // installation" as the normal version (this wording is correct only in this branch).
+    log::warn!("open_admin_terminal_at: no terminal can be launched");
     Err(AppError::ExternalOpenFailed(
         failure_message(prefers_wt).to_string(),
     ))
 }
 
-/// `dir` を作業ディレクトリとして、管理者としてターミナルを開く（#1360）。
+/// Opens a terminal as administrator with `dir` as the working directory (#1360).
 ///
-/// UAC の同意ダイアログは OS が出す。同意しなかった場合は [`TerminalLaunch::Cancelled`] で
-/// 返り、**次の候補へは進まない**（進むと同意ダイアログが候補の数だけ出る）。
+/// The OS shows the UAC consent dialog. If consent is not given, it returns
+/// [`TerminalLaunch::Cancelled`] and **does not move on to the next candidate** (moving on would
+/// show the consent dialog as many times as there are candidates).
 pub fn open_admin_terminal_at(dir: &Path) -> Result<TerminalLaunch, AppError> {
     let setting = delegation_terminal();
     let prefers_wt = prefers_windows_terminal(setting.as_deref());
-    // 実機での観測点（#1494 / #1503 と同じ形）。昇格後のプロセスは所有者が違うだけで
-    // 見分けが付きにくいので、判定材料と決定をここに残す。
+    // An observation point on a real machine (the same form as #1494 / #1503). A process after
+    // elevation differs only in its owner and is hard to tell apart, so the inputs to the decision
+    // and the decision are left here.
     log::info!(
-        "open_admin_terminal_at: 既定ターミナル={} → {} を{}",
-        setting.as_deref().unwrap_or("(未設定)"),
+        "open_admin_terminal_at: default terminal={} → {} will be {}",
+        setting.as_deref().unwrap_or("(unset)"),
         WINDOWS_TERMINAL,
-        if prefers_wt { "試す" } else { "飛ばす" }
+        if prefers_wt { "tried" } else { "skipped" }
     );
 
     run_elevated_chain(prefers_wt, |candidate| launch_elevated(candidate, dir))
 }
 
-/// `wt.exe` へ渡す引数（NUL 終端）。実行ファイル名は `lpFile` が持つので、ここには載せない。
+/// The arguments passed to `wt.exe` (NUL-terminated). The executable name is held by `lpFile`, so
+/// it is not put here.
 ///
-/// 引用規則は通常版と同じ [`push_quoted`] を通す——`wt.exe` は受け取った文字列を
-/// `CommandLineToArgvW` で解くので、`ShellExecuteExW` 経由でも末尾の `\` は倍にする必要がある。
+/// The quoting rules go through the same [`push_quoted`] as the normal version — `wt.exe` parses
+/// the received string with `CommandLineToArgvW`, so even via `ShellExecuteExW` a trailing `\` must
+/// be doubled.
 fn elevated_parameters(dir: &Path) -> Vec<u16> {
     let mut parameters: Vec<u16> = "-d ".encode_utf16().collect();
     push_quoted(&mut parameters, dir.as_os_str());
@@ -423,21 +462,22 @@ fn elevated_parameters(dir: &Path) -> Vec<u16> {
     parameters
 }
 
-/// 1 候補を `runas` verb で起動する。
+/// Launches one candidate with the `runas` verb.
 ///
-/// `lpFile` へ渡すのは [`resolve_program`] が返した**絶対パス**。裸の名前を渡すと
-/// 現在ディレクトリを含む探索順で解決され、そこに置かれた同名の exe へ利用者が
-/// UAC の同意を与えてしまう（PR #1629 のレビュー指摘。理由は
-/// [`process_launch`](crate::infrastructure::process_launch)）。
+/// What is passed to `lpFile` is the **absolute path** returned by [`resolve_program`]. Passing a
+/// bare name would resolve it in a search order that includes the current directory, and the user
+/// would give UAC consent to an exe of the same name placed there (PR #1629 review finding; the
+/// reason is in [`process_launch`](crate::infrastructure::process_launch)).
 fn launch_elevated(candidate: &TerminalCandidate, dir: &Path) -> Attempt {
     let Some(program) = resolve_program(candidate.program) else {
-        // 探索した場所のどこにも無い＝その候補は居ない。次の候補へ進んでよい。
+        // It is nowhere in the searched places = that candidate is not there. The next candidate
+        // may be tried.
         return Attempt::Missing;
     };
-    // **絶対パスであることは信頼境界にならない**——`PATH` には利用者が書き換えられる
-    // ディレクトリが普通に載っている（実測: `wt.exe` の実体は
-    // `%LOCALAPPDATA%\Microsoft\WindowsApps` で本人が FullControl）。差し替えられる実体を
-    // `runas` に渡すと、利用者は意図した端末のつもりで別のバイナリへ同意することになる。
+    // **Being an absolute path is not a trust boundary** — `PATH` normally contains directories the
+    // user can rewrite (measured: the real `wt.exe` is in `%LOCALAPPDATA%\Microsoft\WindowsApps`,
+    // where the user has FullControl). If a replaceable real entity is handed to `runas`, the user
+    // consents to a different binary while believing it is the intended terminal.
     if !elevation_trust::is_admin_only_writable(Path::new(&program)) {
         return Attempt::Untrusted;
     }
@@ -447,8 +487,9 @@ fn launch_elevated(candidate: &TerminalCandidate, dir: &Path) -> Attempt {
 
     let mut info = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
-        // シェルにエラーダイアログを出させない。失敗はこちらがトーストで返す（出させると
-        // 「見つからない」候補ごとにモーダルが出て、フォールバックが成立しない）。
+        // Do not let the shell show an error dialog. We return failures as a toast (if it were
+        // allowed, a modal would appear for every "not found" candidate and the fallback would not
+        // work).
         fMask: SEE_MASK_FLAG_NO_UI,
         lpVerb: w!("runas"),
         lpFile: PCWSTR(file.as_ptr()),
@@ -460,9 +501,9 @@ fn launch_elevated(candidate: &TerminalCandidate, dir: &Path) -> Attempt {
         ..Default::default()
     };
 
-    // SAFETY: `info` は `cbSize` を埋めた有効な `SHELLEXECUTEINFOW`。`lpVerb` は static な
-    //         NUL 終端文字列で、`lpFile` / `lpParameters` / `lpDirectory` が指す 3 つの
-    //         バッファは NUL 終端かつ呼び出しの間は生存している。
+    // SAFETY: `info` is a valid `SHELLEXECUTEINFOW` with `cbSize` filled in. `lpVerb` is a static
+    //         NUL-terminated string, and the three buffers that `lpFile` / `lpParameters` /
+    //         `lpDirectory` point to are NUL-terminated and live during the call.
     match unsafe { ShellExecuteExW(&mut info) } {
         Ok(()) => Attempt::Started,
         Err(error) => classify_failure(win32_code(&error), error.message()),
@@ -474,38 +515,41 @@ mod tests {
     use super::*;
     use std::ffi::OsString;
 
-    /// NUL 終端のコマンドラインを、比較しやすいよう文字列へ戻す。
-    /// 妥当な UTF-16 でない入力を扱うテストだけは `Vec<u16>` のまま突き合わせる。
+    /// Converts a NUL-terminated command line back to a string for easy comparison.
+    /// Only the test that handles input that is not valid UTF-16 compares as a `Vec<u16>`.
     fn text(command_line: &[u16]) -> String {
-        assert_eq!(command_line.last(), Some(&0), "NUL 終端であること");
-        String::from_utf16(&command_line[..command_line.len() - 1]).expect("妥当な UTF-16")
+        assert_eq!(command_line.last(), Some(&0), "must be NUL-terminated");
+        String::from_utf16(&command_line[..command_line.len() - 1]).expect("valid UTF-16")
     }
 
-    /// 候補の並びは「Windows Terminal → PowerShell 7 → Windows PowerShell」（#877）。
-    /// 逆順になると、Windows Terminal がある環境でも素の PowerShell が開いてしまう。
+    /// The order of the candidates is "Windows Terminal → PowerShell 7 → Windows PowerShell"
+    /// (#877). If reversed, plain PowerShell would open even in an environment that has Windows
+    /// Terminal.
     #[test]
     fn candidates_are_ordered_from_the_most_preferred() {
         let programs: Vec<_> = CANDIDATES.iter().map(|c| c.program).collect();
         assert_eq!(programs, vec!["wt.exe", "pwsh.exe", "powershell.exe"]);
     }
 
-    /// 「Windows コンソール ホスト」を**明示的に**選んだときの値（2026-08-13 に設定 UI を
-    /// 切り替えて実測）。ゼロ GUID ではないことがこの Issue の肝。
+    /// The value when "Windows Console Host" is chosen **explicitly** (measured on 2026-08-13 by
+    /// switching the settings UI). That it is not the zero GUID is the crux of this Issue.
     const CONSOLE_HOST: &str = "{B23D10C0-E52E-411E-9D5B-C09FDF709C7D}";
 
-    /// 設定が読めないとき（未設定・キーが無い Windows 10 など）は現行どおり `wt.exe` から
-    /// 試す（#1503）。ここを false にすると、引き渡しの仕組みが無い環境で Windows Terminal
-    /// 利用者が常に conhost になる。
+    /// When the setting cannot be read (unset, or Windows 10 where the key does not exist, etc.),
+    /// `wt.exe` is tried first as at present (#1503). If this were false, Windows Terminal users
+    /// would always get conhost in an environment with no handoff mechanism.
     #[test]
     fn missing_setting_keeps_windows_terminal_first() {
         assert!(prefers_windows_terminal(None));
     }
 
-    /// 「Windows に決定させる」（ゼロ GUID）＝端末を選んでいない状態も `wt.exe` から試す。
+    /// "Let Windows decide" (the zero GUID) = the state where no terminal was chosen also tries
+    /// `wt.exe` first.
     ///
-    /// **これを飛ばす側に入れると、設定を一度も触っていない環境の挙動まで変わる**（この開発機
-    /// では引き渡し先が conhost だと実測済み）。#1503 が直すのは「変更したのに反映されない」
-    /// ほうで、触っていない人の既定ではない。
+    /// **If this were put on the skipping side, the behavior would change even for environments
+    /// where the setting was never touched** (on this development machine the handoff target is
+    /// measured to be conhost). What #1503 fixes is "I changed it but it is not reflected", not the
+    /// default of people who did not touch it.
     #[test]
     fn let_windows_decide_keeps_windows_terminal_first() {
         assert!(prefers_windows_terminal(Some(
@@ -513,9 +557,10 @@ mod tests {
         )));
     }
 
-    /// 既定が Windows Terminal なら `wt.exe` を使う（既定プロファイルで開くため）。
-    /// 波括弧の有無・大文字小文字・前後の空白は問わない——レジストリの綴りは環境によって
-    /// 揺れうるので、1 形だけに合わせると追従が黙って切れる。
+    /// If the default is Windows Terminal, `wt.exe` is used (to open with the default profile).
+    /// The presence of braces, letter case, and surrounding whitespace do not matter — the registry
+    /// spelling can vary by environment, so matching only one form would silently break the
+    /// following.
     #[test]
     fn windows_terminal_clsid_keeps_windows_terminal_first() {
         for value in [
@@ -525,24 +570,27 @@ mod tests {
         ] {
             assert!(
                 prefers_windows_terminal(Some(value)),
-                "{value} は Windows Terminal"
+                "{value} is Windows Terminal"
             );
         }
     }
 
-    /// 既定に Windows コンソール ホストを**選んだ**なら `wt.exe` を飛ばす（#1503 の本体）。
-    /// 飛ばして `pwsh` を新しいコンソールで起こすと、ホストは OS の引き渡しが conhost に決める。
+    /// If Windows Console Host was **chosen** as the default, `wt.exe` is skipped (the core of
+    /// #1503). When it is skipped and `pwsh` is started in a new console, the OS handoff decides
+    /// conhost as the host.
     #[test]
     fn console_host_clsid_skips_windows_terminal() {
         assert!(!prefers_windows_terminal(Some(CONSOLE_HOST)));
-        // 小文字・波括弧なしでも同じ判定であること（レジストリの綴りに依存しない）。
+        // The same decision even in lowercase and without braces (does not depend on the registry
+        // spelling).
         assert!(!prefers_windows_terminal(Some(
             "b23d10c0-e52e-411e-9d5b-c09fdf709c7d"
         )));
     }
 
-    /// 見知らぬ CLSID（サードパーティ端末・Windows Terminal Preview など）も飛ばす側。
-    /// `wt.exe` で開くと利用者が選んだ端末とは別の端末が出るため、引き渡しに任せる。
+    /// An unknown CLSID (a third-party terminal, Windows Terminal Preview, etc.) is also on the
+    /// skipping side. Opening with `wt.exe` would bring up a terminal other than the one the user
+    /// chose, so it is left to the handoff.
     #[test]
     fn unknown_clsid_skips_windows_terminal() {
         assert!(!prefers_windows_terminal(Some(
@@ -550,7 +598,7 @@ mod tests {
         )));
     }
 
-    /// 飛ばすのは Windows Terminal だけで、PowerShell 側の並びは変えない。
+    /// Only Windows Terminal is skipped, and the order on the PowerShell side does not change.
     #[test]
     fn skipping_windows_terminal_leaves_the_powershell_order() {
         let tried =
@@ -559,8 +607,8 @@ mod tests {
         assert_eq!(tried(false), vec!["pwsh.exe", "powershell.exe"]);
     }
 
-    /// 全滅時のトーストには**試した製品だけ**を挙げる。`wt.exe` を飛ばしたのに
-    /// Windows Terminal を探させるのは誤った案内。
+    /// The toast when everything fails names **only the products that were tried**. Making the user
+    /// look for Windows Terminal although `wt.exe` was skipped would be misleading guidance.
     #[test]
     fn failure_message_names_only_what_was_tried() {
         assert!(failure_message(true).contains("Windows Terminal"));
@@ -568,29 +616,30 @@ mod tests {
         assert!(failure_message(false).contains("PowerShell"));
     }
 
-    /// 解決済みの実行ファイルパス。実環境の解決結果に依存しないよう固定値を使い、
-    /// **空白を含む**ものにしておく（`C:\Program Files\PowerShell\7\pwsh.exe` が実在の形）。
+    /// A resolved executable path. A fixed value is used so as not to depend on the real
+    /// environment's resolution result, and it is made one **containing whitespace**
+    /// (`C:\Program Files\PowerShell\7\pwsh.exe` is the real form).
     fn program() -> OsString {
         OsString::from(r"C:\Program Files\Fake\term.exe")
     }
 
-    /// **実行ファイルのパスも引用する**（#1360 / PR #1629）。解決先には空白が入りうるので、
-    /// 裸で置くと `C:\Program` を起動しようとする。
+    /// **The executable's path is also quoted** (#1360 / PR #1629). The resolved location can
+    /// contain whitespace, and placed bare it would try to launch `C:\Program`.
     #[test]
     fn the_program_path_is_quoted_too() {
         for candidate in CANDIDATES {
             let command_line = command_line_for(&program(), candidate, Path::new(r"C:\work"));
             assert!(
                 text(&command_line).starts_with(r#""C:\Program Files\Fake\term.exe""#),
-                "{} で実行ファイルを引用していない: {}",
+                "{} does not quote the executable: {}",
                 candidate.program,
                 text(&command_line)
             );
         }
     }
 
-    /// Windows Terminal には `-d <dir>` を渡す。`lpCurrentDirectory` だけでは既定プロファイルの
-    /// 開始ディレクトリで開いてしまうため。
+    /// `-d <dir>` is passed to Windows Terminal, because with `lpCurrentDirectory` alone it would
+    /// open at the default profile's starting directory.
     #[test]
     fn windows_terminal_receives_the_directory_as_an_argument() {
         let command_line = command_line_for(
@@ -604,7 +653,8 @@ mod tests {
         );
     }
 
-    /// PowerShell 系は引数を取らない（`lpCurrentDirectory` だけで開始位置が決まる）。
+    /// The PowerShell family takes no arguments (the starting position is decided by
+    /// `lpCurrentDirectory` alone).
     #[test]
     fn powershell_takes_no_arguments() {
         for candidate in &CANDIDATES[1..] {
@@ -616,17 +666,19 @@ mod tests {
             assert_eq!(
                 text(&command_line),
                 r#""C:\ps\shell.exe""#,
-                "{} に引数を渡さない",
+                "no arguments are passed to {}",
                 candidate.program
             );
         }
     }
 
-    /// 末尾の `\` は倍にして閉じ引用符を守る。`"C:\"` のままでは `CommandLineToArgvW` が
-    /// 引用符をエスケープ済みとみなし、`wt.exe` へ `C:"` が渡る（ドライブ直下で必ず起きる）。
+    /// A trailing `\` is doubled to protect the closing quote. With `"C:\"` as is,
+    /// `CommandLineToArgvW` regards the quote as already escaped, and `C:"` is passed to `wt.exe`
+    /// (this always happens for a drive root).
     ///
-    /// 引用規則そのものの検証は [`process_launch`](crate::infrastructure::process_launch) に
-    /// あるので、ここでは**この経路が実際にその規則を通っている**ことだけを見る。
+    /// The verification of the quoting rules themselves is in
+    /// [`process_launch`](crate::infrastructure::process_launch), so here it checks only that
+    /// **this route actually goes through those rules**.
     #[test]
     fn trailing_backslashes_are_doubled_before_the_closing_quote() {
         let command_line = command_line_for(
@@ -637,9 +689,9 @@ mod tests {
         assert_eq!(text(&command_line), r#""C:\wt\wt.exe" -d "C:\\""#);
     }
 
-    /// UNC 共有（`\\server\share`）もそのまま渡す（#877）。Windows Terminal は UNC を
-    /// 開始ディレクトリにできるため、ローカルドライブと同じ扱いでよい。先頭の `\\` は
-    /// 引用符の直前ではないので倍にしない。
+    /// A UNC share (`\\server\share`) is also passed as is (#877). Windows Terminal can use a UNC
+    /// path as the starting directory, so it can be treated the same as a local drive. The leading
+    /// `\\` is not right before a quote, so it is not doubled.
     #[test]
     fn unc_paths_are_passed_through_unchanged() {
         let command_line = command_line_for(
@@ -653,25 +705,27 @@ mod tests {
         );
     }
 
-    // ===== 管理者として開く（#1360）=====
+    // ===== Opening as administrator (#1360) =====
 
-    /// 昇格経路の `wt.exe` へ渡す引数には**実行ファイル名を載せない**（`lpFile` が持つ）。
-    /// 通常版の [`command_line_for`] をそのまま渡すと `wt.exe wt.exe -d …` になる。
+    /// The arguments passed to `wt.exe` on the elevated route **do not carry the executable name**
+    /// (`lpFile` holds it). Passing the normal version's [`command_line_for`] as is would give
+    /// `wt.exe wt.exe -d …`.
     #[test]
     fn elevated_parameters_carry_only_the_directory() {
         let parameters = elevated_parameters(Path::new(r"C:\work\project"));
         assert_eq!(text(&parameters), r#"-d "C:\work\project""#);
     }
 
-    /// 引用規則は通常版と同じ経路を通る。`ShellExecuteExW` 経由でも `wt.exe` は受け取った
-    /// 文字列を `CommandLineToArgvW` で解くため、末尾の `\` を倍にしないとドライブ直下で壊れる。
+    /// The quoting rules go through the same route as the normal version. Even via
+    /// `ShellExecuteExW`, `wt.exe` parses the received string with `CommandLineToArgvW`, so without
+    /// doubling a trailing `\` a drive root breaks.
     #[test]
     fn elevated_parameters_double_trailing_backslashes() {
         let parameters = elevated_parameters(Path::new(r"C:\"));
         assert_eq!(text(&parameters), r#"-d "C:\\""#);
     }
 
-    /// 未インストールだけが次の候補へ進む。
+    /// Only not-installed moves on to the next candidate.
     #[test]
     fn missing_programs_allow_the_next_candidate() {
         for code in [
@@ -682,12 +736,12 @@ mod tests {
             assert_eq!(
                 classify_failure(Some(code), "見つからない".to_string()),
                 Attempt::Missing,
-                "{code} は未インストール扱い"
+                "{code} is treated as not installed"
             );
         }
     }
 
-    /// UAC で「いいえ」を選んだら打ち切る。
+    /// If "No" is chosen at UAC, cut off.
     #[test]
     fn user_refusal_is_classified_as_cancelled() {
         assert_eq!(
@@ -696,12 +750,12 @@ mod tests {
         );
     }
 
-    /// **分からない失敗は打ち切る側**（[`classify_failure`] の設計）。ここが
-    /// [`Attempt::Missing`] に倒れると、昇格が禁止された環境で UAC の同意ダイアログが
-    /// 候補の数だけ連続で出る。
+    /// **Unknown failures are on the cut-off side** (the design of [`classify_failure`]). If this
+    /// fell to [`Attempt::Missing`], in an environment where elevation is prohibited the UAC
+    /// consent dialog would appear as many times in a row as there are candidates.
     #[test]
     fn unknown_failures_stop_the_chain_instead_of_falling_through() {
-        // `ERROR_ACCESS_DENIED`（5）は「居ない」ではないので次へ進めない。
+        // `ERROR_ACCESS_DENIED` (5) is not "not there", so it cannot move on to the next.
         let attempt = classify_failure(Some(5), "アクセスが拒否されました".to_string());
         assert_eq!(
             attempt,
@@ -709,13 +763,14 @@ mod tests {
         );
     }
 
-    /// `HRESULT_FROM_WIN32` の形（`0x8007xxxx`）からだけ Win32 コードを取り出す。
-    /// COM 由来の HRESULT を Win32 コードと読むと、下位 16 ビットがたまたま
-    /// [`ERROR_FILE_NOT_FOUND`] と一致したときに未インストール扱いで次候補へ進んでしまう。
+    /// A Win32 code is extracted only from the `HRESULT_FROM_WIN32` form (`0x8007xxxx`). If a
+    /// COM-derived HRESULT were read as a Win32 code, then when its low 16 bits happened to match
+    /// [`ERROR_FILE_NOT_FOUND`], it would be treated as not installed and move on to the next
+    /// candidate.
     ///
-    /// 取り出しそのものは共有ヘルパー側のテストが押さえている（#1673）。ここが測るのは
-    /// **この呼び出し側が実際にそのヘルパーを通していること**——ヘルパーだけを直しても、
-    /// 呼び出し側が生 HRESULT を比べ続けていれば分岐は死んだままになる。
+    /// The extraction itself is pinned by the tests on the shared helper side (#1673). What this
+    /// measures is **that this caller actually goes through that helper** — even if only the helper
+    /// were fixed, the branch would stay dead if the caller kept comparing the raw HRESULT.
     #[test]
     fn win32_code_is_extracted_only_from_win32_facility_hresults() {
         let win32 =
@@ -726,12 +781,12 @@ mod tests {
             Attempt::Cancelled
         );
 
-        // `E_INVALIDARG`（0x80070057）は Win32 ファシリティなのでそのまま 0x57。
+        // `E_INVALIDARG` (0x80070057) is in the Win32 facility, so it is 0x57 as is.
         let invalid_arg =
             windows::core::Error::from_hresult(windows::core::HRESULT(0x8007_0057u32 as i32));
         assert_eq!(win32_code(&invalid_arg), Some(0x57));
 
-        // `E_FAIL`（0x80004005）は Win32 ファシリティではない → コード無し（＝Failed へ落ちる）。
+        // `E_FAIL` (0x80004005) is not in the Win32 facility → no code (i.e. it falls to Failed).
         let e_fail =
             windows::core::Error::from_hresult(windows::core::HRESULT(0x8000_4005u32 as i32));
         assert_eq!(win32_code(&e_fail), None);
@@ -741,18 +796,20 @@ mod tests {
         ));
     }
 
-    /// 候補を試した順を記録しながら鎖を回す。
+    /// Runs the chain while recording the order in which candidates were tried.
     fn chain_with(outcomes: Vec<Attempt>) -> (Result<TerminalLaunch, AppError>, Vec<&'static str>) {
         let mut tried = Vec::new();
         let mut remaining = outcomes.into_iter();
         let result = run_elevated_chain(true, |candidate| {
             tried.push(candidate.program);
-            remaining.next().expect("候補より多く試している")
+            remaining
+                .next()
+                .expect("tried more candidates than there are")
         });
         (result, tried)
     }
 
-    /// 最初に起動できた候補で止まる。
+    /// It stops at the first candidate that could be launched.
     #[test]
     fn elevated_chain_stops_at_the_first_started_candidate() {
         let (result, tried) = chain_with(vec![Attempt::Started]);
@@ -760,7 +817,7 @@ mod tests {
         assert_eq!(tried, vec!["wt.exe"]);
     }
 
-    /// 未インストールなら次を試す。
+    /// If not installed, it tries the next.
     #[test]
     fn elevated_chain_falls_through_missing_candidates() {
         let (result, tried) = chain_with(vec![Attempt::Missing, Attempt::Started]);
@@ -768,17 +825,21 @@ mod tests {
         assert_eq!(tried, vec!["wt.exe", "pwsh.exe"]);
     }
 
-    /// **UAC を拒否したら残りの候補を試さない**（#1360 の肝）。ここが通り抜けると、
-    /// 「いいえ」を押すたびに次の同意ダイアログが出る。
+    /// **If UAC is refused, the remaining candidates are not tried** (the crux of #1360). If this
+    /// slipped through, the next consent dialog would appear every time "No" is pressed.
     #[test]
     fn refusing_uac_does_not_prompt_for_the_remaining_candidates() {
         let (result, tried) = chain_with(vec![Attempt::Cancelled]);
         assert_eq!(result.unwrap(), TerminalLaunch::Cancelled);
-        assert_eq!(tried, vec!["wt.exe"], "拒否のあとに別の候補を試している");
+        assert_eq!(
+            tried,
+            vec!["wt.exe"],
+            "another candidate was tried after the refusal"
+        );
     }
 
-    /// 昇格そのものが失敗した場合も打ち切る。通知は
-    /// [`AppError::ElevationFailed`]——「インストールを確認してください」ではない。
+    /// It also cuts off when elevation itself fails. The notification is
+    /// [`AppError::ElevationFailed`] — not "check the installation".
     #[test]
     fn elevation_failure_stops_the_chain_and_reports_the_reason() {
         let (result, tried) = chain_with(vec![Attempt::Failed("拒否されました".to_string())]);
@@ -789,11 +850,12 @@ mod tests {
         assert_eq!(tried, vec!["wt.exe"]);
     }
 
-    /// **信頼できない実体は飛ばして次の候補を試す**（#1360 / PR #1629）。
+    /// **An untrusted real entity is skipped and the next candidate is tried** (#1360 / PR #1629).
     ///
-    /// この機の実測では `wt.exe` の実体が `%LOCALAPPDATA%\Microsoft\WindowsApps` にあり
-    /// 本人が FullControl を持つため、管理者ターミナルは `pwsh` へ落ちる。UAC は出していない
-    /// ので、続けても同意ダイアログは増えない（`Cancelled` と違って打ち切らない理由）。
+    /// In measurement on this machine, the real `wt.exe` is in
+    /// `%LOCALAPPDATA%\Microsoft\WindowsApps` where the user has FullControl, so the administrator
+    /// terminal falls to `pwsh`. UAC has not been shown, so continuing does not add consent dialogs
+    /// (the reason it does not cut off, unlike `Cancelled`).
     #[test]
     fn untrusted_candidates_are_skipped_and_the_next_one_is_used() {
         let (result, tried) = chain_with(vec![Attempt::Untrusted, Attempt::Started]);
@@ -801,9 +863,10 @@ mod tests {
         assert_eq!(tried, vec!["wt.exe", "pwsh.exe"]);
     }
 
-    /// 信頼できずに飛ばした末に尽きたら、「インストールを確認してください」ではなく
-    /// [`AppError::ElevationUntrusted`]。**実体は在ったのに使わなかった**のだから、
-    /// 存在しない原因（未インストール）の調査へ送ってはいけない。
+    /// If the candidates run out after skipping untrusted ones, the result is
+    /// [`AppError::ElevationUntrusted`], not "check the installation". **The real entity was there
+    /// but was not used**, so the user must not be sent to investigate a nonexistent cause (not
+    /// installed).
     #[test]
     fn exhausting_untrusted_candidates_does_not_blame_a_missing_install() {
         let (result, tried) = chain_with(vec![
@@ -815,17 +878,17 @@ mod tests {
         assert_eq!(tried, vec!["wt.exe", "pwsh.exe", "powershell.exe"]);
     }
 
-    /// 「居ない」と「信頼できない」が混ざっても、1 件でも信頼できずに飛ばしていれば
-    /// 案内は [`AppError::ElevationUntrusted`] 側。未インストール扱いのほうが強いと
-    /// 誤った案内になる。
+    /// Even when "not there" and "untrusted" are mixed, if even one was skipped as untrusted, the
+    /// guidance is on the [`AppError::ElevationUntrusted`] side. If the not-installed treatment
+    /// won, the guidance would be misleading.
     #[test]
     fn a_single_untrusted_skip_decides_the_message() {
         let (result, _) = chain_with(vec![Attempt::Untrusted, Attempt::Missing, Attempt::Missing]);
         assert!(matches!(result, Err(AppError::ElevationUntrusted)));
     }
 
-    /// 全候補が未インストールで尽きたときだけ、通常版と同じ「インストールを確認して
-    /// ください」（[`AppError::ExternalOpenFailed`]）へ合流する。
+    /// Only when all candidates run out as not installed does it merge into the same "check the
+    /// installation" as the normal version ([`AppError::ExternalOpenFailed`]).
     #[test]
     fn exhausting_every_candidate_reports_what_was_tried() {
         let (result, tried) =
@@ -837,8 +900,9 @@ mod tests {
         assert_eq!(tried, vec!["wt.exe", "pwsh.exe", "powershell.exe"]);
     }
 
-    /// 昇格経路も #1503 の「既定のターミナル アプリへの追従」に従う。候補列を通常版と
-    /// 共有していることの確認で、分けると管理者側だけ `wt.exe` を開き続ける。
+    /// The elevated route also follows #1503's "following the default terminal application". This
+    /// confirms that the candidate sequence is shared with the normal version; if separated, only
+    /// the administrator side would keep opening `wt.exe`.
     #[test]
     fn elevated_chain_skips_windows_terminal_when_the_default_is_not_wt() {
         let mut tried = Vec::new();
@@ -849,15 +913,17 @@ mod tests {
         assert_eq!(tried, vec!["pwsh.exe", "powershell.exe"]);
     }
 
-    /// 妥当な UTF-16 でないフォルダー名（未対のサロゲート）も欠落させない（レビュー指摘 P2）。
+    /// A folder name that is not valid UTF-16 (a lone surrogate) is not lost either (review finding
+    /// P2).
     ///
-    /// `to_string_lossy()` を挟むとサロゲートが U+FFFD へ置換され、`wt.exe` にも
-    /// `lpCurrentDirectory` にも**存在しない別のパス**が渡って全候補の起動が失敗する。
+    /// Going through `to_string_lossy()` replaces the surrogate with U+FFFD, and a **different path
+    /// that does not exist** is passed to both `wt.exe` and `lpCurrentDirectory`, so the launch of
+    /// every candidate fails.
     #[test]
     fn lone_surrogates_in_folder_names_survive() {
         use std::os::windows::ffi::OsStringExt;
 
-        // `C:\<未対サロゲート>\`
+        // `C:\<lone surrogate>\`
         let raw = [0x0043, 0x003A, 0x005C, 0xD800, 0x005C];
         let dir = OsString::from_wide(&raw);
 
@@ -866,10 +932,10 @@ mod tests {
 
         let mut expected: Vec<u16> = r#""C:\wt\wt.exe" -d ""#.encode_utf16().collect();
         expected.extend_from_slice(&raw);
-        // 末尾の `\` を倍にしてから閉じる。
+        // Double the trailing `\` and then close.
         expected.extend("\\\"".encode_utf16().chain(std::iter::once(0)));
         assert_eq!(command_line, expected);
-        // 置換文字が混ざっていないこと（U+FFFD）。
+        // The replacement character (U+FFFD) is not mixed in.
         assert!(!command_line.contains(&0xFFFD));
     }
 }

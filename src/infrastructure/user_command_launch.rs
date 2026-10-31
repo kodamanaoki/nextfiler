@@ -1,44 +1,51 @@
-//! ユーザー定義外部コマンドの起動（#867）。
+//! Launching user-defined external commands (#867).
 //!
-//! 設定 `[[user_commands]]` に登録された「実行ファイル + 引数テンプレート + 作業ディレクトリ」
-//! を、選択状態から取った値で埋めて起動する。テンプレートの読み方（マクロの綴り）は
-//! [`user_command`](crate::domain::user_command) が持ち、ここは**値の差し込みと引用**だけを
-//! 受け持つ。
+//! It launches the "executable + argument template + working directory" registered in the
+//! `[[user_commands]]` setting, filling it with values taken from the selection state. How to read
+//! the template (the spelling of macros) is held by [`user_command`](crate::domain::user_command),
+//! and this module handles only **inserting values and quoting**.
 //!
-//! # 引用の責任分界（ビューアー #855 との違い）
+//! # Division of quoting responsibility (the difference from the viewer, #855)
 //!
-//! ビューアーの設定は「コマンドラインの前置き 1 本」で、引用は利用者の責任だった（引数付きの
-//! 登録をそのまま通すため）。こちらは実行ファイルと引数を別々に持つので、**引用はすべて
-//! こちらで行う**:
+//! The viewer's setting is "one command-line prefix", and quoting was the user's responsibility (to
+//! pass a registration with arguments through as is). Here the executable and the arguments are
+//! held separately, so **all quoting is done here**:
 //!
-//! - 実行ファイル: 常に 1 引数として引用する（`C:\Program Files\...` を利用者が囲まなくてよい）。
-//!   ただし利用者が自分で `"` を付けていたらそのまま通す（二重引用にしない）。
-//! - マクロで差し込むパス: 1 つずつ引用する。`$MF` は**チェックした件数ぶんの引数**へ広がる。
-//! - テンプレートのリテラル部分: そのまま。オプションの綴り（`--diff=`）を壊さないため。
+//! - The executable: always quoted as one argument (the user need not enclose
+//!   `C:\Program Files\...`). However, if the user has put `"` on it themselves, it is passed
+//!   through as is (no double quoting).
+//! - Paths inserted by macros: quoted one by one. `$MF` expands into **as many arguments as the
+//!   number of checked items**.
+//! - The literal parts of the template: as is, so as not to break the spelling of options
+//!   (`--diff=`).
 //!
-//! したがってテンプレートに `"$F"` と書く必要はない（書くと二重引用になる）。
+//! Therefore there is no need to write `"$F"` in the template (writing it would double-quote).
 //!
-//! # 起動できない場合
+//! # When it cannot be launched
 //!
-//! 使っているマクロの値が今の選択状態から取れないとき（`$O` を使うのに 1 ペイン表示、
-//! `$F` を使うのにカーソル行が無い）は起動せず [`MissingMacro`] を返す。値を空文字列で
-//! 埋めて起動すると、外部ツールは「引数が足りない」ではなく**別の対象**（多くはカレント
-//! ディレクトリ）に対して動いてしまう。
+//! When the value of a macro in use cannot be taken from the current selection state (one-pane
+//! display although `$O` is used, no cursor row although `$F` is used), it does not launch and
+//! returns [`MissingMacro`]. If the value were filled with an empty string and launched, the
+//! external tool would act not on "missing arguments" but on **a different target** (often the
+//! current directory).
 //!
-//! # 環境変数と `$I`（#1537）
+//! # Environment variables and `$I` (#1537)
 //!
-//! `%NAME%` は定義されていれば値へ展開する（引数・作業ディレクトリ・実行ファイル）。未定義なら
-//! `%NAME%` のまま出す。展開結果は引用しない（利用者が `"%X%"` と書いて囲む）。差し込んだ
-//! マクロの値（パス）には展開を掛けない——ファイル名の `%` を守るため。`$I` の入力が空文字列
-//! のときは値なし扱いで起動しない（空の引数を渡すと外部ツールが別の対象で動くため）。
+//! `%NAME%` is expanded to its value if defined (arguments, working directory, executable). If
+//! undefined, it is output as `%NAME%`. The expansion result is not quoted (the user encloses it by
+//! writing `"%X%"`). Expansion is not applied to the values of inserted macros (paths) — to protect
+//! a `%` in a file name. When the input of `$I` is an empty string, it is treated as having no
+//! value and does not launch (passing an empty argument would make the external tool act on a
+//! different target).
 //!
-//! # 1 件ずつ繰り返し起動する登録（#1345）
+//! # Registrations launched repeatedly, one item at a time (#1345)
 //!
-//! [`MacroValues::per_marked_item`] が「チェック項目 1 件ぶんずつの値」の並びを作る。**何回
-//! 起こすか・そもそも割るかを決めるのはここではない**——テンプレートが項目を指しているか
-//! （`CommandMacro::is_per_item`）と `per_item` の設定を突き合わせるのは呼び出し側で、ここは
-//! 値の変換だけを受け持つ。[`run_user_command`] は 1 回ぶんを起こして戻る（終了は待たない）
-//! ので、並びを順に渡すことが「マーク順に起こす」ことそのものになる。
+//! [`MacroValues::per_marked_item`] builds the sequence of "values for each checked item". **It is
+//! not decided here how many times to launch or whether to split at all** — matching whether the
+//! template points to items (`CommandMacro::is_per_item`) against the `per_item` setting is done by
+//! the caller, and this module handles only the conversion of values. [`run_user_command`] launches
+//! one run and returns (it does not wait for exit), so passing the sequence in order is itself
+//! "launching in mark order".
 
 use crate::domain::user_command::{CommandMacro, Token};
 use crate::infrastructure::process_launch::{push_quoted, spawn_detached, to_wide};
@@ -49,68 +56,79 @@ use windows::Win32::System::Threading::PROCESS_CREATION_FLAGS;
 
 const SPACE: u16 = b' ' as u16;
 
-/// マクロへ差し込む値。呼び出し側（UI）が現在の選択状態から埋める。
+/// The values inserted into macros. The caller (the UI) fills them from the current selection
+/// state.
 ///
-/// パスは `String` を経由せず [`PathBuf`] のまま持つ（`to_string_lossy()` を挟むと未対
-/// サロゲートが U+FFFD へ置換され、存在しない別のパスが外部ツールへ渡る）。
+/// Paths are held as [`PathBuf`] without going through `String` (going through `to_string_lossy()`
+/// would replace a lone surrogate with U+FFFD, and a different path that does not exist would be
+/// passed to the external tool).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct MacroValues {
-    /// カーソル項目のフルパス（`$F` / `$N`）。無ければ `None`。
+    /// The full path of the cursor item (`$F` / `$N`). `None` if there is none.
     pub focused: Option<PathBuf>,
-    /// `$N` に使う名前を**呼び出し側が明示する**ときの値（#1735）。未設定なら
-    /// [`focused`](Self::focused) の `file_name()` から作る。
+    /// The value for when **the caller specifies explicitly** the name used for `$N` (#1735). If
+    /// unset, it is made from the `file_name()` of [`focused`](Self::focused).
     ///
-    /// ツリーのドライブルート（`C:\`）のように、**対象としては正当なのに `file_name()` が
-    /// `None` になる**ものがあるため。パスから機械的に導けない名前を知っているのは、その
-    /// ノードを選んだ側だけである（一覧の項目は必ず名前を持つので供給しない）。
+    /// This is because there are things, like a tree drive root (`C:\`), that are **valid as a
+    /// target yet have `file_name()` as `None`**. The only one who knows a name that cannot be
+    /// derived mechanically from the path is the side that selected that node (items in the list
+    /// always have a name, so nothing is supplied for them).
     pub focused_name: Option<OsString>,
-    /// アクティブペインのカレントフォルダー（`$D`）。
+    /// The current folder of the active pane (`$D`).
     pub current_dir: Option<PathBuf>,
-    /// チェック項目すべて（`$MF`）。未チェックならカーソル項目 1 件が入る。
+    /// All checked items (`$MF`). If none is checked, the one cursor item goes in.
     pub marked: Vec<PathBuf>,
-    /// 逆ペインのカレントフォルダー（`$O`）。1 ペイン表示なら `None`。
+    /// The current folder of the opposite pane (`$O`). `None` in one-pane display.
     pub other_pane: Option<PathBuf>,
-    /// 逆ペインのカーソル項目のフルパス（`$OF` / `$OC` / `$OX`）。1 ペイン表示・`..`・
-    /// ローカル実体でない場合は `None`。
+    /// The full path of the opposite pane's cursor item (`$OF` / `$OC` / `$OX`). `None` for
+    /// one-pane display, `..`, or a non-local real entity.
     pub other_focused: Option<PathBuf>,
-    /// 逆ペインのチェック項目すべて（`$MO`）。未チェックならカーソル項目 1 件が入る。
+    /// All checked items of the opposite pane (`$MO`). If none is checked, the one cursor item goes
+    /// in.
     pub other_marked: Vec<PathBuf>,
-    /// `$I` の入力値。尋ねる前・空入力は `None`（空文字列は値なし扱い。空の引数を渡すと
-    /// 外部ツールが別の対象で動くため）。
+    /// The input value of `$I`. `None` before asking and for empty input (an empty string is
+    /// treated as no value; passing an empty argument would make the external tool act on a
+    /// different target).
     pub input: Option<OsString>,
-    /// NextFiler の実行ファイルのフォルダー（`$~`）。
+    /// The folder of NextFiler's executable (`$~`).
     pub app_dir: Option<PathBuf>,
 }
 
-/// 値が無くて起動できなかったマクロ。UI はどれが足りないかを文言に差し込む。
+/// A macro that could not be launched because it had no value. The UI inserts which one is missing
+/// into the message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MissingMacro(pub CommandMacro);
 
 impl MacroValues {
-    /// このマクロへ差し込める値があるか。
+    /// Whether there is a value that can be inserted into this macro.
     ///
-    /// 起動前の可否判定（UI 側）と実際の組み立てが**同じ判断**を使うために公開する。
-    /// 別々に持つと「起動できると判定したのに組み立てで拒否される」がずれて出る。
+    /// It is public so that the pre-launch feasibility check (on the UI side) and the actual
+    /// assembly use **the same decision**. If held separately, "judged launchable but rejected at
+    /// assembly" would show up as a drift.
     pub fn has_value(&self, command_macro: CommandMacro) -> bool {
         !self.values(command_macro).is_empty()
     }
 
-    /// チェック項目 1 件ぶんずつの値へ割る（#1345）。並びは [`marked`](Self::marked) の順。
+    /// Splits into values for each checked item (#1345). The order is that of
+    /// [`marked`](Self::marked).
     ///
-    /// 各要素では `$F` / `$N` / `$MF` がその 1 件だけを指し、`$D` / `$O` は据え置く——
-    /// 場所を指すマクロは項目ごとに変わらない。逆ペインの値（`$OF` 系・`$MO`）・`$I`・`$~` も
-    /// 同じく据え置く（チェック項目 1 件ごとには変わらない）。
+    /// In each element `$F` / `$N` / `$MF` point to that single item only, and `$D` / `$O` are left
+    /// as they are — a macro that points to a place does not change per item. The opposite pane's
+    /// values (the `$OF` family, `$MO`), `$I`, and `$~` are likewise left as they are (they do not
+    /// change per checked item).
     ///
-    /// # `focused_name` を引き継ぐ条件
+    /// # The condition for carrying over `focused_name`
     ///
-    /// 呼び出し側が明示した名前（#1735 のツリーノード）は、**その名前が指していた項目**の
-    /// ぶんにだけ引き継ぐ。無条件に配ると、複数件へ割ったときに全部が同じ名前になり、
-    /// `$N` が「別の項目の名前」で埋まる（外部ツールは成功するので気付けない）。
-    /// 引き継がなかった要素はパスから導く既定の経路へ落ちる。
+    /// A name specified explicitly by the caller (the tree node of #1735) is carried over **only to
+    /// the item that name pointed to**. If handed out unconditionally, splitting into several would
+    /// make all of them the same name, and `$N` would be filled with "the name of another item"
+    /// (the external tool succeeds, so it goes unnoticed). Elements it was not carried over to fall
+    /// to the default route of deriving from the path.
     ///
-    /// `marked` が空なら空を返す。呼び出し側は「割った結果が空なら反復しない」ではなく
-    /// **割る前に値の有無を判定する**こと——`$MF` の値が無いことは起動を止める理由
-    /// （[`MissingMacro`]）であって、0 回起動して成功したことにしてよい状態ではない。
+    /// If `marked` is empty, it returns empty. The caller must not "skip iteration if the split
+    /// result is empty" but **decide whether there is a value before splitting** — having no value
+    /// for `$MF` is a reason to stop the launch ([`MissingMacro`]), not a state where launching
+    /// zero times may count as success.
     pub fn per_marked_item(&self) -> Vec<MacroValues> {
         self.marked
             .iter()
@@ -130,13 +148,14 @@ impl MacroValues {
             .collect()
     }
 
-    /// マクロ 1 つが展開する値の並び。値が無ければ空。
+    /// The sequence of values one macro expands to. Empty if there is no value.
     fn values(&self, command_macro: CommandMacro) -> Vec<OsString> {
         match command_macro {
             CommandMacro::FullPath => self.one(self.focused.as_deref()),
-            // 名前だけ（拡張子込み）。呼び出し側が名前を明示していればそれを使い、
-            // 無ければパスから作る。ドライブ直下のように親を持たないパスでは `file_name()` が
-            // `None` になるので、明示も無ければ値なし扱いにする（#867 / #1735）。
+            // The name only (with the extension). If the caller specified a name explicitly, use
+            // it, otherwise make it from the path. For a path with no parent such as a drive root,
+            // `file_name()` is `None`, so with no explicit name either it is treated as having no
+            // value (#867 / #1735).
             CommandMacro::Name => match &self.focused_name {
                 Some(name) => vec![name.clone()],
                 None => self.one(
@@ -171,7 +190,7 @@ impl MacroValues {
                 .iter()
                 .map(|path| path.as_os_str().to_os_string())
                 .collect(),
-            // 空入力は値なし（空の引数で起動しない）。
+            // Empty input has no value (do not launch with an empty argument).
             CommandMacro::Input => self
                 .input
                 .iter()
@@ -189,10 +208,10 @@ impl MacroValues {
     }
 }
 
-/// ファイル名から拡張子を除いたもの（`$OX`）。規則は
-/// [`split_stem_ext`](crate::domain::file_name::split_stem_ext) と同じ（最後の `.` 以降が
-/// 拡張子。先頭ドットのみ・末尾ドットは拡張子扱いしない）。未対サロゲートを含みうるので
-/// `String` を通さず UTF-16 単位で処理する。
+/// The file name with the extension removed (`$OX`). The rule is the same as
+/// [`split_stem_ext`](crate::domain::file_name::split_stem_ext) (everything after the last `.` is
+/// the extension; a leading dot only or a trailing dot is not treated as an extension). It may
+/// contain a lone surrogate, so it is processed in UTF-16 units without going through `String`.
 fn stem_of(name: &OsStr) -> OsString {
     let wide: Vec<u16> = name.encode_wide().collect();
     let dot = u16::from(b'.');
@@ -203,10 +222,12 @@ fn stem_of(name: &OsStr) -> OsString {
     OsString::from_wide(&wide[..end])
 }
 
-/// 環境変数の引き当て。注入できるようにして、テストが実環境に依存しないようにする。
+/// The lookup of environment variables. It is made injectable so that tests do not depend on the
+/// real environment.
 type EnvLookup<'a> = &'a dyn Fn(&str) -> Option<OsString>;
 
-/// `program` と展開済みテンプレートから、起動用のコマンドライン（NUL 終端）を組み立てる。
+/// Assembles the command line for launching (NUL-terminated) from `program` and the expanded
+/// template.
 fn command_line_for(
     program: &str,
     tokens: &[Token],
@@ -235,7 +256,8 @@ fn command_line_with(
     Ok(command_line)
 }
 
-/// 実行ファイルを 1 引数として置く。利用者が既に `"` で囲んでいればそのまま通す。
+/// Places the executable as one argument. If the user has already enclosed it in `"`, it is passed
+/// through as is.
 fn push_program(out: &mut Vec<u16>, program: &OsStr) {
     if program.encode_wide().next() == Some(u16::from(b'"')) {
         out.extend(program.encode_wide());
@@ -244,7 +266,7 @@ fn push_program(out: &mut Vec<u16>, program: &OsStr) {
     }
 }
 
-/// 環境変数 1 つぶんを UTF-16 で出す。未定義なら `%name%` のまま。
+/// Outputs one environment variable in UTF-16. If undefined, it stays `%name%`.
 fn push_env(out: &mut Vec<u16>, name: &str, env: EnvLookup<'_>) {
     match env(name) {
         Some(value) => out.extend(value.encode_wide()),
@@ -256,24 +278,25 @@ fn push_env(out: &mut Vec<u16>, name: &str, env: EnvLookup<'_>) {
     }
 }
 
-/// `$` を解釈せず `%NAME%` だけを展開する（実行ファイルの欄用）。
+/// Expands only `%NAME%` without interpreting `$` (for the executable field).
 fn expand_env_only(text: &str, env: EnvLookup<'_>) -> Vec<u16> {
     let mut out: Vec<u16> = Vec::new();
     for token in crate::domain::user_command::parse_env_only(text) {
         match token {
             Token::Literal(text) => out.extend(text.encode_utf16()),
             Token::Env(name) => push_env(&mut out, &name, env),
-            Token::Macro(_) => unreachable!("parse_env_only はマクロを返さない"),
+            Token::Macro(_) => unreachable!("parse_env_only never returns a macro"),
         }
     }
     out
 }
 
-/// トークン列を UTF-16 の文字列へ展開する。
+/// Expands a token sequence into a UTF-16 string.
 ///
-/// `quote_values` が真なら差し込む値を Win32 の引用規則で囲む（コマンドライン用）。作業
-/// ディレクトリのように「1 引数として解釈されない」文字列を作るときは囲まない——`"` ごと
-/// パスの一部として扱われ、存在しないディレクトリになる。
+/// If `quote_values` is true, the inserted values are enclosed in Win32 quoting rules (for a
+/// command line). When building a string that is "not interpreted as one argument", such as a
+/// working directory, they are not enclosed — the `"` would be treated as part of the path and it
+/// would become a directory that does not exist.
 fn expand_with(
     tokens: &[Token],
     values: &MacroValues,
@@ -284,7 +307,8 @@ fn expand_with(
     for token in tokens {
         match token {
             Token::Literal(text) => out.extend(text.encode_utf16()),
-            // 展開結果は引用しない。差し込んだマクロの値には掛けない（下の腕で直接出す）。
+            // The expansion result is not quoted. It is not applied to inserted macro values (those
+            // are output directly in the arm below).
             Token::Env(name) => push_env(&mut out, name, env),
             Token::Macro(command_macro) => {
                 let expanded = values.values(*command_macro);
@@ -292,7 +316,7 @@ fn expand_with(
                     return Err(MissingMacro(*command_macro));
                 }
                 for (index, value) in expanded.iter().enumerate() {
-                    // 複数値（`$MF`）は空白区切りの別々の引数にする。
+                    // Multiple values (`$MF`) become separate whitespace-separated arguments.
                     if index > 0 {
                         out.push(SPACE);
                     }
@@ -308,19 +332,22 @@ fn expand_with(
     Ok(out)
 }
 
-/// 作業ディレクトリのテンプレートで、**実際に 2 件以上の値へ広がる**マクロを返す（#2395）。
+/// Returns the macro in the working-directory template that **actually expands to two or more
+/// values** (#2395).
 ///
-/// 作業ディレクトリは 1 つのパスしか受け取れないので、そこへ複数の値を差し込むと空白で
-/// 連結された存在しないパスになる。判定を `CommandMacro::is_multi_valued` ではなく**値の件数**
-/// で行うのは、1 件に落ちる場面では正当な 1 つのパスになるため——「チェックしたフォルダーで
-/// 起動する」登録をそれで書ける。`$MF` はチェック 1 件以下・`per_item` の各回・ツリーや
-/// タブからの起動で、`$MO` は逆ペインのチェックが 1 件以下のときに 1 件になる（`$MO` は
-/// `per_item` で割られない）。
+/// A working directory can receive only one path, so inserting several values into it gives a
+/// nonexistent path joined by whitespace. The decision is made on **the number of values** rather
+/// than `CommandMacro::is_multi_valued` because in a situation that falls to one value it is a
+/// valid single path — a registration that "launches in the checked folder" can be written with it.
+/// `$MF` is one when at most one item is checked, in each run of `per_item`, and on a launch from
+/// the tree or a tab, and `$MO` is one when the opposite pane has at most one checked item (`$MO`
+/// is not split by `per_item`).
 ///
-/// 起動前の判定（UI 側）と組み立て（[`working_dir_with`]）が**同じ判断**を使うために公開する
-/// （[`MacroValues::has_value`] と同じ理由）。
+/// It is public so that the pre-launch check (on the UI side) and the assembly
+/// ([`working_dir_with`]) use **the same decision** (the same reason as
+/// [`MacroValues::has_value`]).
 pub fn working_dir_conflict(template: Option<&str>, values: &MacroValues) -> Option<CommandMacro> {
-    // 空欄の扱いは組み立て側（`working_dir_with`）と揃える。
+    // The handling of a blank field is aligned with the assembly side (`working_dir_with`).
     let template = template.filter(|t| !t.trim().is_empty())?;
     let tokens = crate::domain::user_command::parse_template(template);
     crate::domain::user_command::macros_used(&tokens)
@@ -328,7 +355,7 @@ pub fn working_dir_conflict(template: Option<&str>, values: &MacroValues) -> Opt
         .find(|&command_macro| values.values(command_macro).len() > 1)
 }
 
-/// 作業ディレクトリのテンプレートを展開する（NUL 終端）。テンプレートが空なら `None`。
+/// Expands the working-directory template (NUL-terminated). `None` if the template is empty.
 fn working_dir_for(
     template: Option<&str>,
     values: &MacroValues,
@@ -344,8 +371,8 @@ fn working_dir_with(
     let Some(template) = template.filter(|t| !t.trim().is_empty()) else {
         return Ok(None);
     };
-    // 複数の値を空白で連結して 1 本のパスにはしない（#2395）。UI 側の判定を通らない経路が
-    // できても、存在しないパスで起動することはない。
+    // Do not join several values with whitespace into one path (#2395). Even if a route that does
+    // not pass the UI-side check appears, it will never launch with a nonexistent path.
     if let Some(command_macro) = working_dir_conflict(Some(template), values) {
         return Err(UserCommandError::MultiValuedWorkingDir(command_macro));
     }
@@ -358,11 +385,11 @@ fn working_dir_with(
     Ok(Some(expanded))
 }
 
-/// 登録された外部コマンドを起動する。
+/// Launches a registered external command.
 ///
-/// 起動できたかどうかだけを返す（終了は待たない）。実行ファイルが見つからない・値が
-/// 足りないといった失敗は呼び出し側がトーストで知らせること——無反応にすると、登録内容の
-/// 打ち間違いに気付く手段が無い。
+/// It returns only whether the launch succeeded (it does not wait for exit). Failures such as the
+/// executable not being found or values missing must be notified by the caller with a toast — if it
+/// stayed unresponsive, there would be no way to notice a typo in the registered content.
 pub fn run_user_command(
     program: &str,
     args_template: &str,
@@ -376,30 +403,30 @@ pub fn run_user_command(
     match spawn_detached(
         &mut command_line,
         working_dir.as_deref(),
-        // ビューアー（#855）と同じく GUI アプリ前提なので `CREATE_NEW_CONSOLE` は付けない
-        // （付けると起動のたびに空のコンソールウィンドウが出る）。
+        // As with the viewer (#855), a GUI app is assumed, so `CREATE_NEW_CONSOLE` is not attached
+        // (attaching it would show an empty console window on every launch).
         PROCESS_CREATION_FLAGS(0),
     ) {
         Ok(()) => {
-            log::info!("run_user_command: {program} を起動");
+            log::info!("run_user_command: launched {program}");
             Ok(())
         }
         Err(error) => {
-            log::warn!("run_user_command: {program} を起動できず ({error})");
+            log::warn!("run_user_command: failed to launch {program} ({error})");
             Err(UserCommandError::LaunchFailed)
         }
     }
 }
 
-/// 起動できなかった理由。
+/// The reason it could not be launched.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UserCommandError {
-    /// テンプレートが使っているマクロの値が今の状態から取れない。
+    /// The value of a macro the template uses cannot be taken from the current state.
     Missing(CommandMacro),
-    /// 作業ディレクトリのマクロが複数の値へ広がった（#2395）。作業ディレクトリは 1 つしか
-    /// 受け取れない。
+    /// A working-directory macro expanded to several values (#2395). A working directory can
+    /// receive only one.
     MultiValuedWorkingDir(CommandMacro),
-    /// `CreateProcessW` が失敗した（実行ファイルが無い・パスの打ち間違い）。
+    /// `CreateProcessW` failed (no executable, or a typo in the path).
     LaunchFailed,
 }
 
@@ -414,10 +441,10 @@ mod tests {
     use super::*;
     use crate::domain::user_command::parse_template;
 
-    /// NUL 終端のコマンドラインを、比較しやすいよう文字列へ戻す。
+    /// Converts a NUL-terminated command line back to a string for easy comparison.
     fn text(command_line: &[u16]) -> String {
-        assert_eq!(command_line.last(), Some(&0), "NUL 終端であること");
-        String::from_utf16(&command_line[..command_line.len() - 1]).expect("妥当な UTF-16")
+        assert_eq!(command_line.last(), Some(&0), "must be NUL-terminated");
+        String::from_utf16(&command_line[..command_line.len() - 1]).expect("valid UTF-16")
     }
 
     fn values() -> MacroValues {
@@ -435,56 +462,58 @@ mod tests {
 
     fn built(program: &str, template: &str) -> String {
         let tokens = parse_template(template);
-        text(&command_line_for(program, &tokens, &values()).expect("値は揃っている"))
+        text(&command_line_for(program, &tokens, &values()).expect("the values are all there"))
     }
 
-    /// 実行ファイルとマクロは引用し、テンプレートのリテラルはそのまま通す（#867）。
+    /// The executable and macros are quoted, and the template's literals pass through as they are
+    /// (#867).
     ///
-    /// 引用を落とすと空白を含むパスが複数の引数へ割れ（外部ツールが「存在しないファイル」を
-    /// 開く）、逆にリテラルまで引用すると `--diff=` のようなオプションの綴りが壊れる。
+    /// Dropping the quoting would split a path containing whitespace into several arguments (the
+    /// external tool would open a "file that does not exist"), and conversely quoting even the
+    /// literals would break the spelling of options such as `--diff=`.
     #[test]
     fn program_and_macro_values_are_quoted_but_literals_are_not() {
-        // (説明, 実行ファイル, 引数テンプレート, 期待するコマンドライン)
+        // (description, executable, argument template, expected command line)
         let cases = [
-            ("引数なしの登録", "notepad.exe", "", r#""notepad.exe""#),
+            ("no-arg registration", "notepad.exe", "", r#""notepad.exe""#),
             (
-                "空白を含む実行ファイルは利用者が囲まなくてよい",
+                "an executable containing whitespace need not be enclosed by the user",
                 r"C:\Program Files\Tool\tool.exe",
                 "$F",
                 r#""C:\Program Files\Tool\tool.exe" "C:\work\a.txt""#,
             ),
             (
-                "利用者が囲んでいれば二重にしない",
+                "if the user has enclosed it, it is not doubled",
                 r#""C:\Program Files\Tool\tool.exe""#,
                 "$F",
                 r#""C:\Program Files\Tool\tool.exe" "C:\work\a.txt""#,
             ),
             (
-                "オプションのリテラルは引用しない",
+                "an option literal is not quoted",
                 "tool.exe",
                 "--input $F --quiet",
                 r#""tool.exe" --input "C:\work\a.txt" --quiet"#,
             ),
             (
-                "オプションに直結する値も引用は値だけ",
+                "for a value attached directly to an option, only the value is quoted",
                 "tool.exe",
                 "--input=$F",
                 r#""tool.exe" --input="C:\work\a.txt""#,
             ),
             (
-                "2 ペインの差分ツール",
+                "a two-pane diff tool",
                 "diff.exe",
                 "$D $O",
                 r#""diff.exe" "C:\work" "D:\backup""#,
             ),
             (
-                "名前だけのマクロ",
+                "a macro for the name only",
                 "tool.exe",
                 "$N",
                 r#""tool.exe" "a.txt""#,
             ),
             (
-                "チェック項目は件数ぶんの引数へ広がる",
+                "checked items expand into as many arguments as the count",
                 "tool.exe",
                 "$MF",
                 r#""tool.exe" "C:\work\a.txt" "C:\work\b c.txt""#,
@@ -496,16 +525,19 @@ mod tests {
         }
     }
 
-    /// チェック項目ごとに割った値は、項目系マクロだけがその 1 件を指す（#1345）。
+    /// In the values split per checked item, only the item macros point to that single item
+    /// (#1345).
     ///
-    /// 場所（`$D` / `$O`）まで割ってしまうと、2 件目以降の作業ディレクトリや逆ペインが
-    /// 消えて **`$D` を併記した登録だけが 1 件目しか動かない**。順序を落とすと、外部ツールへ
-    /// 渡る並びがマーク順と食い違う（連番を振る用途で結果が変わる）。
+    /// If even the places (`$D` / `$O`) were split, the working directory and the opposite pane of
+    /// the second and later items would vanish, and **only a registration that also writes `$D`
+    /// would run just the first item**. If the order were dropped, the sequence passed to the
+    /// external tool would disagree with the mark order (the result changes for uses that number
+    /// things sequentially).
     #[test]
     fn splitting_per_marked_item_moves_only_the_item_macros() {
         let split = values().per_marked_item();
 
-        assert_eq!(split.len(), 2, "チェック件数ぶんに割れる");
+        assert_eq!(split.len(), 2, "splits into as many as the checked count");
         for (index, (expected, values)) in [r"C:\work\a.txt", r"C:\work\b c.txt"]
             .iter()
             .zip(&split)
@@ -515,19 +547,20 @@ mod tests {
             assert_eq!(
                 values.focused.as_ref(),
                 Some(&expected),
-                "{index} 件目の $F"
+                "$F of item {index}"
             );
-            assert_eq!(values.marked, vec![expected], "{index} 件目の $MF");
-            // 場所は据え置き。
+            assert_eq!(values.marked, vec![expected], "$MF of item {index}");
+            // The places are left as they are.
             assert_eq!(values.current_dir, Some(PathBuf::from(r"C:\work")));
             assert_eq!(values.other_pane, Some(PathBuf::from(r"D:\backup")));
         }
 
-        // 引数の組み立てまで通して、実際に 1 件ずつのコマンドラインになること。
+        // Pass through to the assembly of arguments, and check that they really become one command
+        // line per item.
         let tokens = parse_template("$MF");
         let built: Vec<String> = split
             .iter()
-            .map(|values| text(&command_line_for("tool.exe", &tokens, values).expect("値がある")))
+            .map(|values| text(&command_line_for("tool.exe", &tokens, values).expect("has value")))
             .collect();
         assert_eq!(
             built,
@@ -538,10 +571,11 @@ mod tests {
         );
     }
 
-    /// 明示された名前（#1735）は、その名前が指していた項目のぶんにだけ引き継ぐ（#1345）。
+    /// An explicit name (#1735) is carried over only to the item that name pointed to (#1345).
     ///
-    /// 無条件に配ると全要素の `$N` が同じ名前で埋まり、**2 件目以降が別の項目の名前で
-    /// 起動する**。引き継がなかった要素はパスから導く既定の経路へ落ちる。
+    /// If handed out unconditionally, the `$N` of every element is filled with the same name, and
+    /// **the second and later items launch with another item's name**. Elements it was not carried
+    /// over to fall to the default route of deriving from the path.
     #[test]
     fn an_explicit_name_follows_only_its_own_item() {
         let values = MacroValues {
@@ -553,22 +587,26 @@ mod tests {
         let split = values.per_marked_item();
 
         assert_eq!(split[0].focused_name.as_deref(), Some(OsStr::new("C:")));
-        assert_eq!(split[1].focused_name, None, "別の項目へは配らない");
-        // 引き継がなかった側は `file_name()` から導かれる。
+        assert_eq!(
+            split[1].focused_name, None,
+            "not handed out to another item"
+        );
+        // The side it was not carried over to is derived from `file_name()`.
         assert_eq!(
             split[1].values(CommandMacro::Name),
             vec![OsString::from("a.txt")]
         );
-        // 引き継いだ側は、パスからは導けない名前をそのまま出す。
+        // The side it was carried over to outputs the name, which cannot be derived from the path,
+        // as is.
         assert_eq!(
             split[0].values(CommandMacro::Name),
             vec![OsString::from("C:")]
         );
     }
 
-    /// チェックが無ければ割る先も無い（#1345）。呼び出し側が「0 回起動して成功」にしない
-    /// ための足場——`$MF` の値が無いことは [`MissingMacro`] であって、静かに何もしない
-    /// 状態ではない。
+    /// With nothing checked there is nothing to split into (#1345). This is a foothold so that the
+    /// caller does not treat it as "launched zero times, success" — having no value for `$MF` is
+    /// [`MissingMacro`], not a state of quietly doing nothing.
     #[test]
     fn splitting_an_empty_selection_yields_nothing() {
         let values = MacroValues {
@@ -582,10 +620,11 @@ mod tests {
         );
     }
 
-    /// 値が取れないマクロを使っていたら起動しない（#867）。
+    /// If a macro whose value cannot be obtained is used, it does not launch (#867).
     ///
-    /// 空文字列で埋めて起動すると、外部ツールは引数不足ではなく**別の対象**（多くはカレント
-    /// ディレクトリ）に対して動く。どれが足りないかを返して、UI がその旨を知らせる。
+    /// If filled with an empty string and launched, the external tool acts not on "missing
+    /// arguments" but on **a different target** (often the current directory). It returns which one
+    /// is missing, and the UI notifies accordingly.
     #[test]
     fn missing_values_stop_the_launch_and_name_the_macro() {
         let no_other_pane = MacroValues {
@@ -597,7 +636,7 @@ mod tests {
             Err(MissingMacro(CommandMacro::OtherPane))
         );
 
-        // 使っていないマクロの値が無いことは妨げにならない。
+        // A missing value for a macro that is not used is no obstacle.
         assert!(command_line_for("tool.exe", &parse_template("$D"), &no_other_pane).is_ok());
 
         let nothing_selected = MacroValues {
@@ -615,10 +654,10 @@ mod tests {
         );
     }
 
-    /// 作業ディレクトリは**引用しない**（1 引数として解釈される場所ではない）。
+    /// The working directory is **not quoted** (it is not a place interpreted as one argument).
     ///
-    /// 引用すると `"` ごとディレクトリ名の一部になり、`CreateProcessW` が
-    /// 「そんなディレクトリは無い」で失敗する＝コマンド全体が起動しない。
+    /// If quoted, the `"` becomes part of the directory name, and `CreateProcessW` fails with "no
+    /// such directory" = the whole command does not launch.
     #[test]
     fn the_working_directory_is_expanded_without_quotes() {
         let values = MacroValues {
@@ -626,16 +665,16 @@ mod tests {
             ..values()
         };
         let dir = working_dir_for(Some("$D"), &values)
-            .expect("値は揃っている")
-            .expect("テンプレートがある");
+            .expect("the values are all there")
+            .expect("there is a template");
         assert_eq!(text(&dir), r"C:\My Work");
 
-        // 未設定・空欄は「指定しない」。
+        // Unset or blank means "not specified".
         assert_eq!(working_dir_for(None, &values), Ok(None));
         assert_eq!(working_dir_for(Some("   "), &values), Ok(None));
     }
 
-    /// 作業ディレクトリのマクロも値が無ければ起動しない。
+    /// A working-directory macro also does not launch if it has no value.
     #[test]
     fn the_working_directory_reports_missing_values_too() {
         let no_other_pane = MacroValues {
@@ -648,13 +687,15 @@ mod tests {
         );
     }
 
-    /// 作業ディレクトリが止まるのは、マクロが**実際に 2 件以上へ広がったとき**だけ（#2395）。
+    /// The working directory stops only when the macro **actually expanded to two or more**
+    /// (#2395).
     ///
-    /// `is_multi_valued` で判定すると、チェック 1 件の `$MF`（チェックしたフォルダーで起動する
-    /// 登録）まで止まる。逆に判定を外すと、2 件が空白で連結された存在しないパスになる。
+    /// Deciding by `is_multi_valued` would stop even a `$MF` with one checked item (a registration
+    /// that launches in the checked folder). Conversely, dropping the check turns two items into a
+    /// nonexistent path joined by whitespace.
     #[test]
     fn working_dir_conflict_only_when_values_actually_spread() {
-        let two = values(); // marked は 2 件
+        let two = values(); // marked has 2 items
         let one = MacroValues {
             marked: vec![PathBuf::from(r"C:\work\sub")],
             other_marked: vec![PathBuf::from(r"D:\backup\x")],
@@ -664,33 +705,34 @@ mod tests {
             other_marked: vec![PathBuf::from(r"D:\a"), PathBuf::from(r"D:\b")],
             ..one.clone()
         };
-        // (説明, テンプレート, 値, 期待)
+        // (description, template, values, expected)
         let cases = [
-            ("2 件の $MF", Some("$MF"), &two, Some(CommandMacro::Marked)),
+            ("2-item $MF", Some("$MF"), &two, Some(CommandMacro::Marked)),
             (
-                "リテラルに続く 2 件の $MF",
+                "2-item $MF following a literal",
                 Some(r"$MF\sub"),
                 &two,
                 Some(CommandMacro::Marked),
             ),
             (
-                "2 件の $MO",
+                "$MO with 2 items",
                 Some("$MO"),
                 &other_two,
                 Some(CommandMacro::OtherMarked),
             ),
-            ("1 件の $MF", Some("$MF"), &one, None),
-            ("1 件の $MO", Some("$MO"), &one, None),
-            ("$D は単一値", Some("$D"), &two, None),
-            ("テンプレートなし", None, &two, None),
+            ("$MF with 1 item", Some("$MF"), &one, None),
+            ("$MO with 1 item", Some("$MO"), &one, None),
+            ("$D is a single value", Some("$D"), &two, None),
+            ("no template", None, &two, None),
         ];
         for (desc, template, values, expected) in cases {
             assert_eq!(working_dir_conflict(template, values), expected, "{desc}");
         }
     }
 
-    /// 組み立て側も複数値を連結せずに拒否する（#2395）。UI の判定を通らない経路ができても、
-    /// 空白で連結した存在しないパスで `CreateProcessW` を呼ばない番人。
+    /// The assembly side also rejects multiple values without joining them (#2395). Even if a route
+    /// that does not pass the UI check appears, this is the gatekeeper that keeps `CreateProcessW`
+    /// from being called with a nonexistent path joined by whitespace.
     #[test]
     fn working_dir_with_rejects_multiple_values() {
         assert_eq!(
@@ -704,20 +746,21 @@ mod tests {
             ..values()
         };
         let dir = working_dir_for(Some("$MF"), &one)
-            .expect("1 件なら展開できる")
-            .expect("テンプレートがある");
+            .expect("it can expand with 1 item")
+            .expect("there is a template");
         assert_eq!(text(&dir), r"C:\My Work");
     }
 
-    /// 妥当な UTF-16 でないファイル名（未対のサロゲート）も欠落させない。
+    /// A file name that is not valid UTF-16 (a lone surrogate) is not lost either.
     ///
-    /// 経路として `String` を通していないことの番人。通すとサロゲートが U+FFFD へ置換され、
-    /// 外部ツールには**存在しない別のファイル**が渡る（起動はするので失敗に見えない）。
+    /// A gatekeeper that the route does not go through `String`. If it did, the surrogate would be
+    /// replaced with U+FFFD, and a **different file that does not exist** would be passed to the
+    /// external tool (the launch happens, so it does not look like a failure).
     #[test]
     fn lone_surrogates_reach_the_command_line() {
         use std::os::windows::ffi::OsStringExt;
 
-        // `C:\<未対サロゲート>.txt`
+        // `C:\<lone surrogate>.txt`
         let raw = [
             0x0043, 0x003A, 0x005C, 0xD800, 0x002E, 0x0074, 0x0078, 0x0074,
         ];
@@ -726,8 +769,8 @@ mod tests {
             ..Default::default()
         };
 
-        let command_line =
-            command_line_for("tool.exe", &parse_template("$F"), &values).expect("値は揃っている");
+        let command_line = command_line_for("tool.exe", &parse_template("$F"), &values)
+            .expect("values are all there");
 
         let mut expected: Vec<u16> = r#""tool.exe" ""#.encode_utf16().collect();
         expected.extend_from_slice(&raw);
@@ -736,11 +779,12 @@ mod tests {
         assert!(!command_line.contains(&0xFFFD));
     }
 
-    /// ドライブ直下（`C:\`）が対象でも引用規則を通る。`$N` は名前を持たないので値なし。
+    /// Even when the target is a drive root (`C:\`), it goes through the quoting rules. `$N` has no
+    /// name, so it has no value.
     ///
-    /// **これは「パスから名前を導けない」ことの規定**であって、「ドライブルートでは `$N` を
-    /// 使えない」という規定ではない。名前を知っている側が
-    /// [`MacroValues::focused_name`] で供給すればそちらが勝つ（#1735。下のテスト）。
+    /// **This pins that "a name cannot be derived from the path"**; it is not a rule that "`$N`
+    /// cannot be used at a drive root". If the side that knows the name supplies it via
+    /// [`MacroValues::focused_name`], that wins (#1735; the test below).
     #[test]
     fn drive_roots_have_no_name_but_still_expand_as_a_path() {
         let values = MacroValues {
@@ -757,11 +801,11 @@ mod tests {
         );
     }
 
-    /// 明示された名前は `file_name()` より優先される（#1735）。
+    /// An explicit name takes priority over `file_name()` (#1735).
     ///
-    /// ツリーのドライブルートのように、対象としては正当なのにパスから名前を導けないものを
-    /// 呼び出し側が救うための経路。これが無いと、`$N` を使う登録がドライブノードでだけ
-    /// 「値が取れない」で止まる。
+    /// This is the route for the caller to rescue things like a tree drive root, which is valid as
+    /// a target yet whose name cannot be derived from the path. Without it, a registration using
+    /// `$N` would stop with "the value cannot be obtained" at drive nodes only.
     #[test]
     fn an_explicit_name_wins_over_the_path() {
         let values = MacroValues {
@@ -774,7 +818,8 @@ mod tests {
             r#""tool.exe" "C:""#
         );
 
-        // 名前を持つ対象でも、明示された値が勝つ（供給側が 1 か所で決められる）。
+        // Even for a target that has a name, the explicit value wins (the supplying side can decide
+        // in one place).
         let renamed = MacroValues {
             focused: Some(PathBuf::from(r"C:\work\a.txt")),
             focused_name: Some(OsString::from("表示名")),
@@ -797,7 +842,7 @@ mod tests {
         }
     }
 
-    /// 注入した環境変数 `X`→`VAL` だけが定義されている世界。
+    /// A world in which only the injected environment variable `X`→`VAL` is defined.
     fn fake_env(name: &str) -> Option<OsString> {
         (name == "X").then(|| OsString::from("VAL"))
     }
@@ -805,11 +850,11 @@ mod tests {
     fn built_with_env(program: &str, template: &str, values: &MacroValues) -> String {
         text(
             &command_line_with(program, &parse_template(template), values, &fake_env)
-                .expect("値は揃っている"),
+                .expect("the values are all there"),
         )
     }
 
-    /// 逆ペインのマクロは other_focused / other_marked から展開される（#1537）。
+    /// Opposite-pane macros expand from other_focused / other_marked (#1537).
     #[test]
     fn other_pane_macros_expand_to_the_other_pane_values() {
         let values = with_other();
@@ -819,7 +864,7 @@ mod tests {
         );
     }
 
-    /// `$OX` は `split_stem_ext` と同じ規則（#1537）。
+    /// `$OX` follows the same rule as `split_stem_ext` (#1537).
     #[test]
     fn other_stem_follows_split_stem_ext() {
         for name in [
@@ -854,7 +899,7 @@ mod tests {
         }
     }
 
-    /// 未対サロゲートを含む名前でも `$OX` は欠落・置換しない。
+    /// Even for a name containing a lone surrogate, `$OX` neither drops nor replaces it.
     #[test]
     fn other_stem_keeps_lone_surrogates() {
         let raw = [0xD800, 0x002E, 0x0074];
@@ -881,7 +926,7 @@ mod tests {
         );
     }
 
-    /// 空入力は値なし（空の引数で外部ツールを起こさない）。
+    /// Empty input has no value (the external tool is not launched with an empty argument).
     #[test]
     fn empty_input_is_missing() {
         let empty = MacroValues {
@@ -914,7 +959,7 @@ mod tests {
         );
     }
 
-    /// リテラルの `%X%` は展開し、差し込んだパスの `%X%` は展開しない。
+    /// A literal `%X%` is expanded, and a `%X%` in an inserted path is not.
     #[test]
     fn env_vars_expand_in_literals_but_not_in_substituted_paths() {
         let values = MacroValues {

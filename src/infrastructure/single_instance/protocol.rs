@@ -1,41 +1,45 @@
-//! シングルインスタンス IPC のワイヤープロトコル。
+//! Wire protocol of the single-instance IPC.
 //!
-//! 第 2 インスタンスから第 1 インスタンスへ渡すコマンドを [`IpcCommand`] として型付けし、
-//! JSON（`serde_json`）でシリアライズする。第 1 インスタンス自身の起動引数も同じ
-//! `IpcCommand` に落として UI スレッドへ渡すため、外部起動の入口はこの 1 型に集約される。
+//! The commands that the second instance hands to the first instance are typed as [`IpcCommand`]
+//! and serialized as JSON (`serde_json`). The first instance's own startup arguments are also
+//! lowered to the same `IpcCommand` before being passed to the UI thread, so every entry point for
+//! an external launch converges on this single type.
 //!
-//! Dolphin の `org.freedesktop.FileManager1`（`ShowFolders` / `ShowItems` /
-//! `ShowItemProperties`）に対応する 3 コマンドと、引数なし二重起動時に既存ウィンドウを
-//! 前面化する [`IpcCommand::Activate`] を持つ。
+//! It has three commands that correspond to Dolphin's `org.freedesktop.FileManager1`
+//! (`ShowFolders` / `ShowItems` / `ShowItemProperties`), plus [`IpcCommand::Activate`], which
+//! brings the existing window to the front when a second instance is started without arguments.
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-/// 外部アプリ / コマンドライン / 二重起動から第 1 インスタンスへ渡す要求。
+/// A request handed to the first instance from an external app, the command line, or a second
+/// launch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IpcCommand {
-    /// 各フォルダーを新規タブで開く（Dolphin `ShowFolders` 相当）。
+    /// Opens each folder in a new tab (equivalent to Dolphin's `ShowFolders`).
     ShowFolders(Vec<PathBuf>),
-    /// 親フォルダーを開き、対象アイテムを選択する（Dolphin `ShowItems` 相当）。
+    /// Opens the parent folder and selects the target items (equivalent to Dolphin's `ShowItems`).
     ShowItems(Vec<PathBuf>),
-    /// 各アイテムのプロパティシートを開く（Dolphin `ShowItemProperties` 相当）。
+    /// Opens the property sheet of each item (equivalent to Dolphin's `ShowItemProperties`).
     ShowItemProperties(Vec<PathBuf>),
-    /// 既存ウィンドウを前面化する（引数なしの二重起動時）。
+    /// Brings the existing window to the front (when a second instance is started without
+    /// arguments).
     Activate,
-    /// 新しいトップレベルウィンドウを建て、各フォルダーをそのタブとして開く（#798）。
-    /// 空なら config の起動時の判断（前回のセッション / 固定フォルダー / ホーム）で開く。
-    /// argv の `--new-window` スイッチが起こす。ファイルと混ざっていても「親を開いて選択」
-    /// はしない（ディレクトリ判定の前にスイッチで分岐する）。
+    /// Builds a new top-level window and opens each folder as a tab of it (#798).
+    /// If empty, it opens according to the startup decision in the config (previous session /
+    /// pinned folders / home). It is raised by the `--new-window` switch in argv. Even when files
+    /// are mixed in, it does not "open the parent and select" (the switch branches before the
+    /// directory check).
     NewWindow(Vec<PathBuf>),
 }
 
 impl IpcCommand {
-    /// `IpcCommand` を JSON 文字列へシリアライズする。
+    /// Serializes an `IpcCommand` into a JSON string.
     pub fn serialize(&self) -> Result<String, serde_json::Error> {
         serde_json::to_string(self)
     }
 
-    /// JSON 文字列から `IpcCommand` を復元する。
+    /// Restores an `IpcCommand` from a JSON string.
     pub fn deserialize(s: &str) -> Result<Self, serde_json::Error> {
         serde_json::from_str(s)
     }
@@ -45,7 +49,7 @@ impl IpcCommand {
 mod tests {
     use super::*;
 
-    /// 各バリアントが JSON ラウンドトリップで同値に戻ることを保証する。
+    /// Guarantees that every variant returns to an equal value through a JSON round trip.
     #[test]
     fn round_trip_all_variants() {
         let cases = vec![
@@ -66,7 +70,7 @@ mod tests {
         }
     }
 
-    /// 空のパスリストも壊れずにラウンドトリップする（引数の縮退ケース）。
+    /// An empty path list also round-trips intact (the degenerate case of the arguments).
     #[test]
     fn round_trip_empty_paths() {
         let cmd = IpcCommand::ShowFolders(vec![]);
@@ -74,7 +78,7 @@ mod tests {
         assert_eq!(IpcCommand::deserialize(&json).expect("deserialize"), cmd);
     }
 
-    /// バックスラッシュを含む Windows パスが JSON を通して保持される。
+    /// A Windows path containing backslashes is preserved through JSON.
     #[test]
     fn preserves_windows_backslashes() {
         let p = PathBuf::from(r"C:\Program Files\App\data file.txt");
@@ -86,7 +90,7 @@ mod tests {
         }
     }
 
-    /// 不正な JSON は Err になる（受信側でのフォールバック判定に使う）。
+    /// Invalid JSON becomes an Err (used by the receiving side to decide on a fallback).
     #[test]
     fn rejects_invalid_json() {
         assert!(IpcCommand::deserialize("not json at all").is_err());

@@ -1,11 +1,13 @@
-//! シングルインスタンス化 + 名前付きパイプ IPC（Issue #487）。
+//! Single-instancing + named-pipe IPC (Issue #487).
 //!
-//! 外部アプリ / コマンドライン / エクスプローラーの「送る」からの起動を、既存の 1 プロセスへ
-//! 集約する。二重起動を防ぎつつ、渡されたパスを既存ウィンドウで開く／選択する／プロパティを
-//! 表示する。Dolphin の `org.freedesktop.FileManager1` に相当する連携口を Windows で提供する。
+//! Launches from an external app, the command line, or Explorer's "Send to" are consolidated into
+//! the one existing process. While preventing a second launch, it opens / selects the passed paths
+//! in the existing window or shows their properties. It provides on Windows an integration point
+//! equivalent to Dolphin's `org.freedesktop.FileManager1`.
 //!
-//! - [`protocol`] — 搬送するコマンド型 [`IpcCommand`](protocol::IpcCommand)（JSON）。
-//! - [`pipe`] — シングルインスタンス判定（`FILE_FLAG_FIRST_PIPE_INSTANCE`）と送受信。
+//! - [`protocol`] — the command type [`IpcCommand`](protocol::IpcCommand) that is transported
+//!   (JSON).
+//! - [`pipe`] — the single-instance decision (`FILE_FLAG_FIRST_PIPE_INSTANCE`) and send / receive.
 
 pub mod pipe;
 pub mod protocol;
@@ -18,23 +20,28 @@ use std::path::{Path, PathBuf};
 use windows::Win32::Storage::FileSystem::GetFullPathNameW;
 use windows::core::PCWSTR;
 
-/// コマンドライン引数（実行ファイル名を除いたパス群）を単一の [`IpcCommand`] へ分類する。
+/// Classifies the command-line arguments (the paths, excluding the executable name) into a single
+/// [`IpcCommand`].
 ///
-/// - パスが無ければ [`IpcCommand::Activate`]（引数なし二重起動 → 既存ウィンドウ前面化）。
-/// - すべて「開ける場所」なら [`IpcCommand::ShowFolders`]（各フォルダーをタブで開く）。
-/// - ファイルが 1 つでも含まれれば [`IpcCommand::ShowItems`]（親を開いて選択）。
+/// - With no paths, [`IpcCommand::Activate`] (second launch without arguments → bring the existing
+///   window to the front).
+/// - If all of them are "places that can be opened", [`IpcCommand::ShowFolders`] (open each folder
+///   in a tab).
+/// - If even one file is included, [`IpcCommand::ShowItems`] (open the parent and select).
 ///
-/// ディレクトリ判定は `is_dir` クロージャに委譲し、純粋関数としてテスト可能にする
-/// （本番は [`std::path::Path::is_dir`] を渡す）。
+/// The directory check is delegated to the `is_dir` closure so that this is a pure function and
+/// testable (production passes [`std::path::Path::is_dir`]).
 ///
-/// `drives://` / `wsl://` のような疑似パス（#1073）、`https://` / `sftp://` のようなリモート
-/// パス、`shell:` / `::{GUID}` のようなシェルパース名（#1078）は、ローカルに実体が無いため
-/// `is_dir` が必ず false になる（判定は [`is_non_physical_arg`]）。しかしこれらは
-/// 「親を開いて選択する対象」ではなく「開ける場所」なので `ShowFolders` 側へ入れる。
-/// これを怠ると、実ディレクトリと混ぜて渡したときに実ディレクトリまで `ShowItems` に落ちる。
+/// Pseudo paths such as `drives://` / `wsl://` (#1073), remote paths such as `https://` /
+/// `sftp://`, and shell parsing names such as `shell:` / `::{GUID}` (#1078) have no local real
+/// entity, so `is_dir` is always false for them (the decision is [`is_non_physical_arg`]). But
+/// they are "places that can be opened", not "targets to open the parent of and select", so they go
+/// to the `ShowFolders` side. If this is neglected, when they are passed together with real
+/// directories, even the real directories fall into `ShowItems`.
 ///
-/// リモートのディレクトリ判定は通信しないと分からないので、物理パスでない引数は種別を問わず
-/// 一律「開ける場所」に寄せる（ファイルを渡された場合の面倒は見ない）。
+/// A remote directory check cannot be known without communicating, so arguments that are not
+/// physical paths are uniformly treated as "places that can be opened" regardless of kind (the
+/// trouble when a file is passed is not handled).
 pub fn classify_paths<F>(paths: Vec<PathBuf>, is_dir: F) -> IpcCommand
 where
     F: Fn(&PathBuf) -> bool,
@@ -42,28 +49,31 @@ where
     classify_paths_with(paths, is_dir, LaunchSwitches::default())
 }
 
-/// サインイン時の自動起動が付ける起動スイッチ（#2191）。トレイアイコンが出せたなら最初の窓を
-/// 隠したまま建て、既存インスタンスがあれば何もせず終える。`Run` 値
-/// （[`startup_registration::run_command_line`]）と [`split_switches`] の**単一ソース**——
-/// 別々に書くと登録側だけ改名して起動側が「開けない場所」としてタブにする。
+/// The startup switch that the sign-in autostart attaches (#2191). If the tray icon could be shown,
+/// the first window is built hidden, and if an instance already exists, it does nothing and exits.
+/// This is the **single source** for the `Run` value
+/// ([`startup_registration::run_command_line`]) and [`split_switches`] — if they were written
+/// separately, only the registration side would be renamed and the launch side would make a tab out
+/// of it as a "place that cannot be opened".
 ///
 /// [`startup_registration::run_command_line`]: crate::infrastructure::startup_registration::run_command_line
 pub const TRAY_SWITCH: &str = "--tray";
 
-/// argv から剥がした起動スイッチ（#798）。パスではない引数はここへ集める。
+/// The startup switches stripped from argv (#798). Arguments that are not paths are collected here.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LaunchSwitches {
-    /// `--new-window` / `-n`: 既存ウィンドウのタブではなく新しいウィンドウで開く。
+    /// `--new-window` / `-n`: open in a new window instead of a tab of the existing window.
     pub new_window: bool,
-    /// [`TRAY_SWITCH`]: トレイ格納状態で静かに起動する（#2191）。
+    /// [`TRAY_SWITCH`]: start quietly in the tray-docked state (#2191).
     pub tray: bool,
 }
 
-/// argv（実行ファイル名を除く）からスイッチを剥がし、残りを返す。
+/// Strips the switches from argv (excluding the executable name) and returns the rest.
 ///
-/// **[`normalize_args`] より前に通す**——通さないと `absolutize_arg` が `--new-window` を
-/// カレントディレクトリ相対のパス `C:\cwd\--new-window` へ変形し、後段のどの判定にも
-/// 掛からないまま「開けない場所」としてタブになる（#1078 の `shell:` と同じ型の事故）。
+/// **Run it before [`normalize_args`]** — otherwise `absolutize_arg` transforms `--new-window` into
+/// the current-directory-relative path `C:\cwd\--new-window`, and without matching any later check
+/// it becomes a tab as a "place that cannot be opened" (the same kind of accident as `shell:` in
+/// #1078).
 pub fn split_switches<I>(args: I) -> (LaunchSwitches, Vec<std::ffi::OsString>)
 where
     I: IntoIterator<Item = std::ffi::OsString>,
@@ -80,9 +90,10 @@ where
     (switches, rest)
 }
 
-/// [`classify_paths`] のスイッチ付き版。`new_window` が立っていればディレクトリ判定を
-/// 待たずに [`IpcCommand::NewWindow`]（パス無しでも `Activate` にはならない——「新しい窓を
-/// 開け」と言われて前面化だけで済ませない）。
+/// The version of [`classify_paths`] with switches. If `new_window` is set, it returns
+/// [`IpcCommand::NewWindow`] without waiting for the directory check (even with no paths it does
+/// not become `Activate` — when told to "open a new window", it does not settle for just bringing a
+/// window to the front).
 pub fn classify_paths_with<F>(
     paths: Vec<PathBuf>,
     is_dir: F,
@@ -104,26 +115,30 @@ where
     }
 }
 
-/// 引数 1 件を送信側プロセスのパス解決状態で完全修飾する。
+/// Fully qualifies one argument using the sending process's path-resolution state.
 ///
-/// 相対パスのまま先へ流すと 2 つ壊れる（#1073）:
+/// Letting a relative path flow downstream breaks two things (#1073):
 ///
-/// - `Cargo.toml` のような区切りを持たない相対ファイルは [`Path::parent`] が `Some("")` になり、
-///   [`show_items_target`] が「親なし」と誤認してファイル自体を開いてしまう（親を開いて選択する
-///   という [`IpcCommand::ShowItems`] の契約を外れる）。
-/// - 第 2 インスタンスから転送された相対パスは、受け側（第 1 インスタンス）の異なるカレント
-///   ディレクトリで解決されてしまう。**送り側で完全修飾する**のが正しい。
+/// - A relative file with no separator, like `Cargo.toml`, makes [`Path::parent`] return
+///   `Some("")`, and [`show_items_target`] mistakes it for "no parent" and opens the file itself
+///   (breaking the contract of [`IpcCommand::ShowItems`], which is to open the parent and select).
+/// - A relative path forwarded from the second instance gets resolved against a different current
+///   directory on the receiving side (the first instance). **Fully qualifying on the sending side**
+///   is correct.
 ///
-/// 解決は自前の連結ではなく `GetFullPathNameW` に委ねる。Windows の相対パスには
-/// カレントディレクトリ相対（`foo`）・ルート相対（`\foo`）だけでなく **ドライブ相対
-/// （`X:foo` = X ドライブのプロセス固有カレント基準）** があり、[`Path::join`] は最後の形を
-/// 解決できずそのまま返す。それを転送すると受け側の別のドライブカレントで解決され、後段の
-/// `normalize_path_buf` に渡れば `X:\foo`（ドライブルート基準）と解釈されて元の指定先とずれる。
-/// `GetFullPathNameW` はこの 3 形すべてをプロセスのパス解決規則どおりに完全修飾する
-/// （ファイルシステムへは触れない純粋な字句 + カレント解決）。
+/// Resolution is left to `GetFullPathNameW` rather than done by our own concatenation. Windows
+/// relative paths include not only current-directory-relative (`foo`) and root-relative (`\foo`)
+/// but also **drive-relative (`X:foo` = based on the process-specific current directory of drive
+/// X)**, and [`Path::join`] cannot resolve the last form and returns it as is. If that were
+/// forwarded, it would be resolved against a different per-drive current directory on the receiving
+/// side, and once passed to the later `normalize_path_buf` it would be interpreted as `X:\foo`
+/// (based on the drive root) and deviate from what was originally specified. `GetFullPathNameW`
+/// fully qualifies all three forms according to the process's path-resolution rules (pure lexical
+/// plus current-directory resolution, without touching the file system).
 ///
-/// 疑似パス（`drives://` 等）は `is_absolute()` が false になるが実体のパスではないので素通しする
-/// （[`needs_full_qualification`] が弾く）。解決に失敗した場合は入力をそのまま返す。
+/// Pseudo paths (`drives://` etc.) have `is_absolute()` false but are not real-entity paths, so
+/// they pass through (rejected by [`needs_full_qualification`]). If resolution fails, the input is
+/// returned as is.
 pub fn absolutize_arg(path: PathBuf) -> PathBuf {
     if !needs_full_qualification(&path) {
         return path;
@@ -131,44 +146,49 @@ pub fn absolutize_arg(path: PathBuf) -> PathBuf {
     full_path_name(&path).unwrap_or(path)
 }
 
-/// 引用符に食われたパス区切りと**引数の境界**を復元する（#1641）。1 引数が複数へ割れうる。
+/// Restores the path separators eaten by quoting and the **argument boundaries** (#1641). One
+/// argument may split into several.
 ///
-/// `nextfiler.exe "C:\"` のように**末尾がパス区切りのパスを引用符で囲んで**渡されると、
-/// `CommandLineToArgvW`（[`std::env::args_os`] の解釈規則）は `\"` を「引用符そのもの」と
-/// 読む。[`jump_list::quote_argument`] が末尾の `\` を 2 倍にしているのと同じ規則の、
-/// **書き手が自分でないぶん手が出せない側**。
+/// When a path **ending in a path separator is passed enclosed in quotes**, as in `nextfiler.exe
+/// "C:\"`, `CommandLineToArgvW` (the interpretation rule of [`std::env::args_os`]) reads `\"` as
+/// "the quote character itself". This is the same rule by which [`jump_list::quote_argument`]
+/// doubles a trailing `\`, but it is **the side we cannot touch, since we are not the writer**.
 ///
 /// [`jump_list::quote_argument`]: crate::infrastructure::jump_list
 ///
-/// 壊れるのは末尾の区切りだけではない。**引用が閉じないまま次の引数を巻き込む**ので、
-/// 区切りごと 1 引数へ融合する（2026-08-14 に `CommandLineToArgvW` へ直接食わせて実測）:
+/// What breaks is not only the trailing separator. **The quote stays unclosed and drags in the next
+/// argument**, so the arguments fuse into one together with the separator (measured on 2026-08-14
+/// by feeding them directly to `CommandLineToArgvW`):
 ///
-/// | 生のコマンドライン | 実際の argv |
+/// | Raw command line | Actual argv |
 /// | --- | --- |
 /// | `"C:\"` | `C:"` |
-/// | `"C:\" "D:\data"` | `C:" D:\data`（1 引数） |
-/// | `"C:\" "D:\" "E:\x"` | `C:" D:"` と `E:\x` |
-/// | `"C:\My Dir\" "D:\x"` | `C:\My Dir" D:\x`（1 引数） |
+/// | `"C:\" "D:\data"` | `C:" D:\data` (1 argument) |
+/// | `"C:\" "D:\" "E:\x"` | `C:" D:"` and `E:\x` |
+/// | `"C:\My Dir\" "D:\x"` | `C:\My Dir" D:\x` (1 argument) |
 ///
-/// したがって「末尾の `"` を戻す」だけでは足りず、**`"` の位置で割り直す**。`"` は
-/// 「元は `\` + 引数の区切り」だった跡なので、各断片へ `\` を戻し、続く空白を区切りとして落とす。
+/// So merely "putting back the trailing `"`" is not enough; **re-split at the position of each
+/// `"`**. A `"` is the trace of what was originally `\` + an argument separator, so put `\` back on
+/// each fragment and drop the following whitespace as the separator.
 ///
-/// 引数の中の `"` は誤りだと**一意に決まる**——Windows のファイル名は `"` を使えないので、
-/// `"` を含む argv 要素は上の変換を経たものしかない。リモートの正規 URL もこの位置に生の `"` を
-/// 持たない（パーセントエンコードされる）。`"` を含まない引数は一切触らない。
+/// A `"` inside an argument is **uniquely determined** to be an error — Windows file names cannot
+/// use `"`, so an argv element containing `"` can only be one that went through the conversion
+/// above. A canonical remote URL also has no raw `"` in this position (it is percent-encoded).
+/// Arguments that contain no `"` are not touched at all.
 ///
-/// **[`absolutize_arg`] より前**に行う必要がある。`C:"` は「ドライブ相対」に見えるため、
-/// 先に `GetFullPathNameW` へ渡すとカレントディレクトリ基準で解決され、**まったく別の場所**が
-/// 開く（実際、`C:\` を開いたつもりが worktree のディレクトリが開いた）。
+/// This must run **before [`absolutize_arg`]**. `C:"` looks "drive-relative", so if it were passed
+/// to `GetFullPathNameW` first it would be resolved against the current directory and a
+/// **completely different place** would open (in fact, the worktree's directory opened when `C:\`
+/// was meant).
 fn repair_shell_quoted_paths(path: PathBuf) -> Vec<PathBuf> {
     use std::ffi::OsString;
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     const QUOTE: u16 = b'"' as u16;
     const BACKSLASH: u16 = b'\\' as u16;
-    // `CommandLineToArgvW` が引数の区切りとみなす空白（空白とタブ）。
+    // The whitespace that `CommandLineToArgvW` regards as an argument separator (space and tab).
     const DELIMITERS: [u16; 2] = [b' ' as u16, b'\t' as u16];
 
-    // UTF-16 単位で見るのは、`to_string_lossy` が非 UTF-8 のパスを潰すため（#1563）。
+    // We look at UTF-16 units because `to_string_lossy` collapses non-UTF-8 paths (#1563).
     let units: Vec<u16> = path.as_os_str().encode_wide().collect();
     if !units.contains(&QUOTE) {
         return vec![path];
@@ -178,10 +198,11 @@ fn repair_shell_quoted_paths(path: PathBuf) -> Vec<PathBuf> {
     let last = pieces.len() - 1;
     let mut out = Vec::with_capacity(pieces.len());
     for (index, piece) in pieces.iter().enumerate() {
-        // 融合した引数では、`"` の**直後**に元の区切り（空白）が残っている。落としてよいのは
-        // そこだけ——**先頭の断片は最初の `"` より前、つまり元のパスそのもの**なので、
-        // 先頭の空白はファイル名の一部（Windows は先頭の空白を持つ名前を作れる）。
-        // ここを一律に trim すると、`" foo\"` が `foo\` になって別の場所を開く（PR#1642 レビュー）。
+        // In a fused argument, the original separator (whitespace) remains **right after** a `"`.
+        // That is the only place it is safe to drop — **the leading fragment lies before the first
+        // `"`, i.e. it is the original path itself**, so leading whitespace is part of the file
+        // name (Windows can create names with leading whitespace). Trimming uniformly here would
+        // turn `" foo\"` into `foo\` and open a different place (PR#1642 review).
         let piece = if index == 0 {
             &piece[..]
         } else {
@@ -195,7 +216,8 @@ fn repair_shell_quoted_paths(path: PathBuf) -> Vec<PathBuf> {
             continue;
         }
         let mut restored = piece.to_vec();
-        // 最後の断片の後ろには `"` が無い＝区切りを食われていないので、`\` は戻さない。
+        // There is no `"` after the last fragment, i.e. its separator was not eaten, so `\` is not
+        // put back.
         if index != last {
             restored.push(BACKSLASH);
         }
@@ -204,21 +226,23 @@ fn repair_shell_quoted_paths(path: PathBuf) -> Vec<PathBuf> {
     out
 }
 
-/// argv / IPC の引数が「ローカルの物理パスではない」形か。
+/// Whether an argv / IPC argument has a form that is "not a local physical path".
 ///
-/// スキーム付き（`https://` / `sftp://` / `wsl://` …。判定は [`is_pseudo_root_path`]）と
-/// シェルパース名（`shell:` / `::{GUID}`）が該当する。
+/// Scheme-prefixed ones (`https://` / `sftp://` / `wsl://` …; decided by [`is_pseudo_root_path`])
+/// and shell parsing names (`shell:` / `::{GUID}`) qualify.
 ///
-/// **この集合は 3 箇所で一致していなければならない**（PR#1083 レビュー P2）:
+/// **This set must agree in three places** (PR#1083 review P2):
 ///
-/// - [`needs_full_qualification`] — 物理パス向けのカレント基準解決を通してはいけないもの。
-/// - [`virtual_path_from_arg`] — [`VirtualPath::from_string`] に解決させるもの。
-/// - [`classify_paths`] — ローカルの `is_dir()` で判定できず「開ける場所」に寄せるもの。
+/// - [`needs_full_qualification`] — what must not go through the current-directory-based
+///   resolution meant for physical paths.
+/// - [`virtual_path_from_arg`] — what [`VirtualPath::from_string`] is made to resolve.
+/// - [`classify_paths`] — what cannot be decided by the local `is_dir()` and is steered to "places
+///   that can be opened".
 ///
-/// ずれると、前処理が引数を物理パスへ変形した結果、後段の判定が空振りする。実際
-/// `shell:Desktop` は `is_pseudo_root_path` が false（`://` を含まない）なので
-/// `GetFullPathNameW` に渡され、`C:\<cwd>\shell:Desktop` になってから
-/// [`virtual_path_from_arg`] へ届いていた。
+/// If they drift apart, the preprocessing transforms the argument into a physical path and the
+/// later check misses. In fact `shell:Desktop` has `is_pseudo_root_path` false (it contains no
+/// `://`), so it was passed to `GetFullPathNameW`, became `C:\<cwd>\shell:Desktop`, and only then
+/// reached [`virtual_path_from_arg`].
 fn is_non_physical_arg(path: &Path) -> bool {
     is_pseudo_root_path(path)
         || path
@@ -226,23 +250,27 @@ fn is_non_physical_arg(path: &Path) -> bool {
             .is_some_and(VirtualPath::is_shell_parsing_name)
 }
 
-/// 引数の前後の空白を落とす。**落とした結果が「ローカルの物理パスではない」形になるときだけ**
-/// （#1894）。
+/// Trims whitespace around an argument, **but only when the trimmed result has a form that is "not
+/// a local physical path"** (#1894).
 ///
-/// 引用の仕方によっては空白が引数の中へ残る（`app.exe " https://host/x"` を
-/// `CommandLineToArgvW` に食わせると `" https://host/x"` がそのまま 1 引数になる——2026-08-29 に
-/// 実測）。残ったままだと [`is_pseudo_root_path`] が `" https"` の先頭を英字でないと読んで偽を
-/// 返し、URL が [`needs_full_qualification`] を通って `GetFullPathNameW` へ落ちる。結果は
-/// `C:\<cwd>\ https:\host\x` という**実在しないローカルパス**で、利用者には「見つかりません」
-/// として届く（`shell:Desktop` が同じ穴に落ちていた PR#1083 レビュー P2 と同型）。
+/// Depending on how it is quoted, whitespace can remain inside an argument (feeding `app.exe "
+/// https://host/x"` to `CommandLineToArgvW` makes `" https://host/x"` a single argument as is —
+/// measured on 2026-08-29). If it stays, [`is_pseudo_root_path`] reads the leading `" https"` as
+/// not starting with a letter and returns false, and the URL passes through
+/// [`needs_full_qualification`] and falls into `GetFullPathNameW`. The result is `C:\<cwd>\
+/// https:\host\x`, a **local path that does not exist**, which reaches the user as "Not found" (the
+/// same kind as PR#1083 review P2, where `shell:Desktop` fell into the same hole).
 ///
-/// **一律には落とさない。** [`repair_shell_quoted_paths`] が明文で置いている契約——先頭の空白は
-/// ファイル名の一部であり、落とすと `" foo\"` が `foo\` になって別の場所が開く（PR#1642
-/// レビュー）——を壊すため。落とすかどうかを [`is_non_physical_arg`] で決めると、物理パスは
-/// 一切触らないまま URL とシェルパース名だけが救われ、判定の規則も 1 つのまま保てる。
+/// **It is not trimmed uniformly.** That would break the contract that
+/// [`repair_shell_quoted_paths`] states explicitly — leading whitespace is part of a file name, and
+/// dropping it turns `" foo\"` into `foo\` and opens a different place (PR#1642 review). Deciding
+/// whether to trim by [`is_non_physical_arg`] saves only URLs and shell parsing names while leaving
+/// physical paths completely untouched, and the decision rule stays a single one.
 ///
-/// アドレスバー / 移動先ダイアログ側（`trim_location_input`）が一律に落とすのとは意図的に違う。
-/// あちらは人が打つ・貼る文字列を受ける入口で、ここはシェルが渡す引数を受ける入口。
+/// This is intentionally different from the address bar / destination dialog side
+/// (`trim_location_input`), which trims uniformly. That one is the entry that receives strings a
+/// person types or pastes, while this one is the entry that receives the arguments the shell
+/// passes.
 fn trim_non_physical_arg(path: PathBuf) -> PathBuf {
     let Some(s) = path.to_str() else {
         return path;
@@ -255,16 +283,17 @@ fn trim_non_physical_arg(path: PathBuf) -> PathBuf {
     }
 }
 
-/// [`absolutize_arg`] が `GetFullPathNameW` へ渡すべきパスか。
+/// Whether the path is one that [`absolutize_arg`] should pass to `GetFullPathNameW`.
 ///
-/// [`Path::is_absolute`] は Windows では「プレフィックス + ルートを持つ（＝完全修飾）」の意味なので、
-/// `X:foo` / `\foo` はここで `true`（要解決）になる。物理パスでないもの
-/// （[`is_non_physical_arg`]）はカレントと連結すると壊れるので素通しする。
+/// On Windows, [`Path::is_absolute`] means "has a prefix + a root (i.e. fully qualified)", so
+/// `X:foo` / `\foo` give `true` here (resolution needed). Things that are not physical paths
+/// ([`is_non_physical_arg`]) would break if joined with the current directory, so they pass
+/// through.
 pub fn needs_full_qualification(path: &Path) -> bool {
     !path.is_absolute() && !is_non_physical_arg(path)
 }
 
-/// `GetFullPathNameW` でパスを完全修飾する。失敗時は `None`。
+/// Fully qualifies a path with `GetFullPathNameW`. `None` on failure.
 fn full_path_name(path: &Path) -> Option<PathBuf> {
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     let wide: Vec<u16> = path
@@ -272,8 +301,9 @@ fn full_path_name(path: &Path) -> Option<PathBuf> {
         .encode_wide()
         .chain(std::iter::once(0))
         .collect();
-    // SAFETY: wide は null 終端済み。1 回目で必要長を得て確保し、2 回目で書き込む
-    // （`transfer::match_key` の GetLongPathNameW と同じ二段呼び出し）。
+    // SAFETY: wide is already null-terminated. The first call gets the required length and we
+    // allocate, and the second call writes (the same two-step call as GetLongPathNameW in
+    // `transfer::match_key`).
     unsafe {
         let len = GetFullPathNameW(PCWSTR(wide.as_ptr()), None, None);
         if len == 0 {
@@ -290,30 +320,32 @@ fn full_path_name(path: &Path) -> Option<PathBuf> {
     }
 }
 
-/// argv / IPC で受け取った 1 件のパスを [`VirtualPath`] へ変換する。
+/// Converts one path received via argv / IPC into a [`VirtualPath`].
 ///
-/// [`IpcCommand`] は搬送形式として [`PathBuf`] を使うが、中身はローカルの物理パスとは限らない。
-/// `https://…`（SharePoint / OneDrive / Dropbox）・`gdrive://`・`sftp://`・`search://` などの
-/// スキーム付き文字列も同じ口から入って来る。これらを無条件に [`VirtualPath::from_physical`] で
-/// 包むと、`LocalFileSystem` の禁止文字チェックが `:` を見て「無効なファイル名です」で弾く
-/// （#1078。アドレスバー経路が動くのは、そちらが [`VirtualPath::from_string`] を通るため）。
+/// [`IpcCommand`] uses [`PathBuf`] as its transport form, but the content is not necessarily a
+/// local physical path. Scheme-prefixed strings such as `https://…` (SharePoint / OneDrive /
+/// Dropbox), `gdrive://`, `sftp://`, and `search://` also come in through the same entry. If these
+/// were wrapped unconditionally with [`VirtualPath::from_physical`], the `LocalFileSystem`
+/// forbidden-character check would see the `:` and reject them as "invalid file name" (#1078. The
+/// address-bar route works because it goes through [`VirtualPath::from_string`]).
 ///
-/// 物理パスでないもの（[`is_non_physical_arg`]）だけを `from_string` に解決させ、残りは
-/// 物理パスとして包む。ローカルパスをあえて `from_string` に通さないのは、
-/// [`Path::to_str`] が `None` になる非 UTF-8 パスを [`Path::to_string_lossy`] で潰さずに
-/// [`PathBuf`] のまま運ぶため。Windows のファイル名は `:` を禁止しているので、物理パスが
-/// この分岐に迷い込むことはない。
+/// Only what is not a physical path ([`is_non_physical_arg`]) is resolved by `from_string`, and the
+/// rest is wrapped as a physical path. Local paths are deliberately not passed through
+/// `from_string` so that a non-UTF-8 path, for which [`Path::to_str`] is `None`, is carried as a
+/// [`PathBuf`] instead of being collapsed by [`Path::to_string_lossy`]. Windows file names forbid
+/// `:`, so a physical path never strays into this branch.
 ///
-/// 物理パス側も `from_physical` で素通しにはできない。`C:\work\src.zip\Report.txt` のような
-/// **アーカイブ内部のパス**は `Physical` のままだと `LocalFileSystem` へ落ち、アーカイブ
-/// ファイルをディレクトリとして列挙して失敗するため、
-/// [`VirtualPath::from_physical_resolving_archives`] でアーカイブ成分を解決する（#1199）。
+/// The physical-path side cannot simply pass through `from_physical` either. An **archive-internal
+/// path** such as `C:\work\src.zip\Report.txt`, left as `Physical`, would fall to `LocalFileSystem`
+/// and fail by enumerating the archive file as a directory, so the archive component is resolved by
+/// [`VirtualPath::from_physical_resolving_archives`] (#1199).
 ///
-/// 「その成分が実体としてアーカイブファイルか」の判定（`is_archive_file`）は**呼び出し側から
-/// 渡す**。物理パスの実在確認とアーカイブ内エントリの種別引きが要り、どちらもここでは持って
-/// いない FS 側の知識だから（本番は `Navigator::is_archive_file`）。拡張子だけで決めると、
-/// `foo.zip` という名前のディレクトリや ZIP 内の `assets.zip/` ディレクトリを誤認して、
-/// **一覧では開ける場所が argv からだけ開けなくなる**。
+/// The check "is that component really an archive file" (`is_archive_file`) is **passed in by the
+/// caller**. It needs an existence check of the physical path and a kind lookup of the entry inside
+/// the archive, and both are file-system-side knowledge that is not held here (production uses
+/// `Navigator::is_archive_file`). Deciding by extension alone would misjudge a directory named
+/// `foo.zip` or an `assets.zip/` directory inside a ZIP, and **a place that can be opened from the
+/// listing would become unopenable only from argv**.
 pub fn virtual_path_from_arg<F>(path: &Path, is_archive_file: F) -> VirtualPath
 where
     F: Fn(&VirtualPath) -> bool,
@@ -324,39 +356,43 @@ where
     }
 }
 
-/// [`IpcCommand::ShowItems`] 1 件分の「開く場所」と「開いた後に選択する項目名」を決める。
+/// Decides, for one [`IpcCommand::ShowItems`] entry, the "place to open" and the "item name to
+/// select after opening".
 ///
-/// 親があれば親を開いて対象を選択する。親が無ければ（ドライブ直下・疑似ルート・サービスの
-/// ルートなど）パス自体を開く。
+/// If there is a parent, it opens the parent and selects the target. If there is no parent (a drive
+/// root, a pseudo root, a service root, etc.), it opens the path itself.
 ///
-/// 階層の辿り方は [`virtual_path_from_arg`] の変換結果で分ける:
+/// How to walk the hierarchy depends on the result of [`virtual_path_from_arg`]:
 ///
-/// - [`VirtualPath::Physical`]（ローカル物理パスと疑似ルート）は [`Path`] ベースで親を取る。
-///   [`Path::parent`] は `"drives://"` や `"foo"`（区切りを含まない相対名）に対して **`Some("")`**
-///   を返す。これをそのままナビゲーションへ渡すと空パスのタブが開き、タブ名が空文字列になって
-///   `DrawTextW` が空スライスで呼ばれ、プロセスごと落ちていた（#1073）。空の親は「親なし」として
-///   扱い、パス自体を開く。実体のパスは [`absolutize_arg`] が入口で絶対化するため、ここへ空の親で
-///   到達するのは疑似ルートとドライブ直下だけになる（相対ファイルはカレントディレクトリを親として
-///   持って来る）。
-/// - スキーム付きのバリアントは [`VirtualPath::parent`] / [`VirtualPath::file_name`] という
-///   スキームごとの階層規則に委ねる（#1078）。`https://host` のようにパス部を持たない URL を
-///   [`Path::parent`] に通すと `https:` へ壊れるため、こちらを `Path` で扱ってはいけない。
-///   疑似ルートを同じ経路に流せないのも同じ理由で、`sharepoint-root://` が親 `cloud://` +
-///   選択名 `sharepoint-root:` に化ける（上の `Physical` 分岐が受け止める）。
-/// - [`VirtualPath::Archive`]（#1199）も同じスキーム付きの枝に入る。アーカイブ内部のパスは
-///   `virtual_path_from_arg` が `Archive` へ組み立てるので、`VirtualPath::parent()` が
-///   アーカイブ内の親（`internal_path` が空ならアーカイブのルート）を返し、一覧から入って
-///   その項目を選択したときと同じ場所・同じ選択状態になる。`Path::parent()` で扱うと
-///   アーカイブファイル自身を物理ディレクトリとして開いてしまう（本 Issue の症状）。
-/// - [`VirtualPath::Search`] だけは例外で、常にそのまま開く。検索結果は「場所」であって
-///   選択対象の項目ではなく、`file_name()` が返すのは検索条件の文字列だから。
+/// - [`VirtualPath::Physical`] (local physical paths and pseudo roots) takes the parent in a
+///   [`Path`]-based way. [`Path::parent`] returns **`Some("")`** for `"drives://"` or `"foo"` (a
+///   relative name without a separator). Passing that straight to navigation opens a tab with an
+///   empty path, the tab name becomes an empty string, `DrawTextW` is called with an empty slice,
+///   and the whole process went down (#1073). An empty parent is treated as "no parent" and the
+///   path itself is opened. Real-entity paths are made absolute at the entry by [`absolutize_arg`],
+///   so only pseudo roots and drive roots reach here with an empty parent (a relative file brings
+///   the current directory as its parent).
+/// - Scheme-prefixed variants are left to the per-scheme hierarchy rules of [`VirtualPath::parent`]
+///   / [`VirtualPath::file_name`] (#1078). Passing a URL with no path part, like `https://host`,
+///   through [`Path::parent`] breaks it into `https:`, so these must not be handled as a `Path`.
+///   The same reason keeps pseudo roots from flowing through the same route: `sharepoint-root://`
+///   would turn into the parent `cloud://` + the selection name `sharepoint-root:` (the `Physical`
+///   branch above catches it).
+/// - [`VirtualPath::Archive`] (#1199) also goes into the same scheme-prefixed branch. An
+///   archive-internal path is assembled into `Archive` by `virtual_path_from_arg`, so
+///   `VirtualPath::parent()` returns the parent inside the archive (the archive root if
+///   `internal_path` is empty), giving the same place and the same selection state as entering from
+///   the listing and selecting that item. Handling it with `Path::parent()` would open the archive
+///   file itself as a physical directory (the symptom of this Issue).
+/// - Only [`VirtualPath::Search`] is an exception and is always opened as is. A search result is a
+///   "place", not an item to select, and what `file_name()` returns is the search-condition string.
 pub fn show_items_target<F>(path: &Path, is_archive_file: F) -> (VirtualPath, Option<String>)
 where
     F: Fn(&VirtualPath) -> bool,
 {
     match virtual_path_from_arg(path, is_archive_file) {
         VirtualPath::Physical(physical) => {
-            // `parent()` の借用をここで畳んでおく（親なしの枝で physical を move するため）。
+            // Fold the borrow from `parent()` here (because the no-parent branch moves physical).
             let parent = physical
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
@@ -372,11 +408,13 @@ where
                 None => (VirtualPath::from_physical(physical), None),
             }
         }
-        // 検索結果は「項目」ではなく「場所」。`parent()` は検索元フォルダー、`file_name()` は
-        // 検索条件の文字列（`SearchQuery::to_omnibar_text`）なので、下の枝へ流すと検索元を
-        // 開いて検索語という名前の項目を選択しようとしてしまう。
+        // A search result is a "place", not an "item". `parent()` is the search-origin folder and
+        // `file_name()` is the search-condition string (`SearchQuery::to_omnibar_text`), so letting
+        // it flow into the branch below would open the search origin and try to select an item
+        // named after the search term.
         search @ VirtualPath::Search { .. } => (search, None),
-        // スキーム付き。親と名前の両方が取れたときだけ「親を開いて選択」する。
+        // Scheme-prefixed. Only when both a parent and a name are obtained does it "open the parent
+        // and select".
         other => match (other.parent(), other.file_name()) {
             (Some(parent), Some(name)) => (parent, Some(name)),
             _ => (other, None),
@@ -384,13 +422,15 @@ where
     }
 }
 
-/// 第 1 インスタンス自身の起動引数から `--new-window` を**最初の 1 枚へ消費する**（#798）。
+/// **Consumes `--new-window` into the first window** from the first instance's own startup
+/// arguments (#798).
 ///
-/// `--new-window` は「既存インスタンスに窓を足す」指定で、未起動なら足す先が無い。そのまま
-/// 起動時の既定の窓を建ててから [`IpcCommand::NewWindow`] を投函すると、1 回の起動で 2 枚
-/// 開く。戻り値は `(最初の窓が開くパス群, 残りのコマンド)`——パス群があれば最初の窓の
-/// タブ列に使い、コマンドは `Activate`（何もしない）へ落とす。パス無しの `--new-window` は
-/// 既定の窓 1 枚と同じ。他のコマンドはそのまま。
+/// `--new-window` is a specification to "add a window to an existing instance", and if none is
+/// running there is nothing to add to. If the default startup window were built as is and then
+/// [`IpcCommand::NewWindow`] were posted, one launch would open two windows. The return value is
+/// `(the paths the first window opens, the remaining command)` — if there are paths, they are used
+/// for the first window's tab list and the command falls to `Activate` (does nothing). A
+/// `--new-window` without paths is the same as one default window. Other commands are unchanged.
 pub fn consume_new_window_for_first_instance(
     command: IpcCommand,
 ) -> (Option<Vec<PathBuf>>, IpcCommand) {
@@ -401,11 +441,13 @@ pub fn consume_new_window_for_first_instance(
     }
 }
 
-/// 第 2 インスタンスが既存インスタンスへ転送するコマンド。`None` なら何も送らずに終える。
+/// The command the second instance forwards to the existing instance. With `None`, it finishes
+/// without sending anything.
 ///
-/// [`TRAY_SWITCH`] だけ（パス無し）の起動は転送しない（#2191）——サインイン時の自動起動が、
-/// 既に動いている（あるいは同時に立ち上がった）インスタンスの窓を前面へ引き出さない。
-/// パスを添えた起動は `--tray` が付いていても通常どおり転送する（開けと言われた場所は開く）。
+/// A launch with only [`TRAY_SWITCH`] (no paths) is not forwarded (#2191) — the sign-in autostart
+/// does not pull the window of an already running (or simultaneously started) instance to the
+/// front. A launch accompanied by paths is forwarded as usual even if `--tray` is attached (a place
+/// it was told to open is opened).
 pub fn command_to_forward(command: IpcCommand, switches: LaunchSwitches) -> Option<IpcCommand> {
     match command {
         IpcCommand::Activate if switches.tray => None,
@@ -413,16 +455,18 @@ pub fn command_to_forward(command: IpcCommand, switches: LaunchSwitches) -> Opti
     }
 }
 
-/// 第 1 インスタンスの最初の窓を隠したまま建てるか（#2191）。
+/// Whether to build the first instance's first window hidden (#2191).
 ///
-/// `--tray` が付いていても、**トレイアイコンが実際に出ていなければ隠さない**——config の
-/// `tray = true` で決めると、サインイン直後に `Shell_NotifyIconW(NIM_ADD)` が失敗したとき
-/// 戻す手段の無い窓を作る（#1441 の「格納の可否はアイコンの実在に結ぶ」と同じ規則）。
-/// そのときは通常起動へ倒れる。
+/// Even with `--tray` attached, **it is not hidden unless the tray icon is actually shown** —
+/// deciding by the config's `tray = true` would create a window with no way to bring it back when
+/// `Shell_NotifyIconW(NIM_ADD)` fails right after sign-in (the same rule as #1441, "tie whether
+/// docking is allowed to the actual existence of the icon"). In that case it falls to the safe side
+/// of a normal startup.
 ///
-/// `first_window_has_paths` は [`consume_new_window_for_first_instance`] が最初の窓のタブ列へ
-/// 消費したパス群の有無。`--tray -n C:\foo` はこの経路で `Activate` に落ちて IPC の前面化を
-/// 通らないので、隠すと開けと言われた場所を持った窓が出てこない——開く場所があれば隠さない。
+/// `first_window_has_paths` is whether [`consume_new_window_for_first_instance`] consumed paths
+/// into the first window's tab list. `--tray -n C:\foo` falls to `Activate` on this route and does
+/// not pass through the IPC bring-to-front, so hiding it would leave the window holding the place
+/// it was told to open from ever appearing — if there is a place to open, it is not hidden.
 pub fn first_window_starts_hidden(
     switches: LaunchSwitches,
     tray_icon_shown: bool,
@@ -431,8 +475,9 @@ pub fn first_window_starts_hidden(
     switches.tray && tray_icon_shown && !first_window_has_paths
 }
 
-/// 実行ファイル名を除いたコマンドライン引数を [`IpcCommand`] へ分類する（本番用）。
-/// 剥がしたスイッチも返す——`--tray` は分類ではなく起動の形（隠すか・転送するか）を変える。
+/// Classifies the command-line arguments, excluding the executable name, into an [`IpcCommand`]
+/// (for production). It also returns the stripped switches — `--tray` changes not the
+/// classification but the form of startup (whether to hide, whether to forward).
 pub fn command_from_args() -> (IpcCommand, LaunchSwitches) {
     let (switches, args) = split_switches(std::env::args_os().skip(1));
     (
@@ -452,11 +497,12 @@ pub fn command_from_args() -> (IpcCommand, LaunchSwitches) {
     )
 }
 
-/// argv のパスをフォルダーとして扱うか（#1376）。
+/// Whether to treat an argv path as a folder (#1376).
 ///
-/// 到達不能なネットワークパスには `is_dir()` を呼ばない（約 21 秒ブロックする）。**フォルダー
-/// 扱い**にして、後段の非同期列挙が即座に `NetworkUnreachable` で失敗してトーストを出す。
-/// 到達可・不明は従来どおり実体に問う。ローカルパスでは到達性を見ない。
+/// `is_dir()` is not called on an unreachable network path (it blocks for about 21 seconds). It is
+/// **treated as a folder**, so the later asynchronous enumeration fails immediately with
+/// `NetworkUnreachable` and shows a toast. Reachable or unknown ones ask the real entity as before.
+/// Reachability is not checked for local paths.
 fn arg_is_dir(
     path: &Path,
     is_network: bool,
@@ -470,19 +516,23 @@ fn arg_is_dir(
     is_dir(path)
 }
 
-/// argv（実行ファイル名を除く）を、[`IpcCommand`] へ載せられるパス列へ正規化する。
+/// Normalizes argv (excluding the executable name) into a path list that can be put in an
+/// [`IpcCommand`].
 ///
-/// 順序が要件になっている:
+/// The order is a requirement:
 ///
-/// 1. [`repair_shell_quoted_paths`] — 引用符に食われたパス区切りと引数の境界を戻す。
-///    **1 引数が複数へ割れうる**ので、後段の 1 対 1 変換より前に置く。
-/// 2. [`trim_non_physical_arg`] — URL / シェルパース名に付いた前後の空白を落とす。割り直しの
-///    **後**（断片ごとに判定する）、絶対化の**前**（空白が残ったままだと URL が
-///    `GetFullPathNameW` へ落ちる）。
-/// 3. [`absolutize_arg`] — 完全修飾パスへ揃える（自プロセスで起動する場合も、第 1 インスタンスへ
-///    転送する場合も、送り側のこの時点で解決しておく必要がある）。
+/// 1. [`repair_shell_quoted_paths`] — restores the path separators and argument boundaries eaten by
+///    quoting. **One argument may split into several**, so this goes before the later one-to-one
+///    conversions.
+/// 2. [`trim_non_physical_arg`] — trims the whitespace around URLs / shell parsing names. It comes
+///    **after** the re-split (it decides per fragment) and **before** making paths absolute (if the
+///    whitespace stayed, a URL would fall into `GetFullPathNameW`).
+/// 3. [`absolutize_arg`] — aligns everything to fully qualified paths (both when launching in this
+///    process and when forwarding to the first instance, it has to be resolved at this point on the
+///    sending side).
 ///
-/// argv の入口をこの 1 本に閉じてあるのは、**片方だけ通す経路を作らせない**ため。
+/// The argv entry is closed into this single function so as to **prevent anyone from creating a
+/// route that passes through only one of them**.
 pub fn normalize_args<I>(args: I) -> Vec<PathBuf>
 where
     I: IntoIterator<Item = std::ffi::OsString>,
@@ -499,13 +549,13 @@ where
 mod tests {
     use super::*;
 
-    /// アーカイブと無関係なケース用の述語（何もアーカイブとみなさない）。#1199 以前の
-    /// 挙動をそのまま検証するテストはこれを渡す。
+    /// A predicate for cases unrelated to archives (it regards nothing as an archive). Tests that
+    /// verify the behavior from before #1199 as is pass this.
     fn no_archives(_: &VirtualPath) -> bool {
         false
     }
 
-    /// 到達不能なネットワーク引数は `is_dir` に触らずフォルダー扱い。
+    /// An unreachable network argument is treated as a folder without touching `is_dir`.
     #[test]
     fn unreachable_network_arg_is_treated_as_folder() {
         use crate::infrastructure::network_reachability::Reachability as R;
@@ -514,16 +564,16 @@ mod tests {
             p,
             true,
             |_| R::Unreachable,
-            |_| panic!("到達不能なのに is_dir を呼んだ")
+            |_| panic!("is_dir was called although the path is unreachable")
         ));
         assert!(!arg_is_dir(p, true, |_| R::Reachable, |_| false));
         assert!(arg_is_dir(p, true, |_| R::Unknown, |_| true));
         assert!(!arg_is_dir(p, true, |_| R::Unknown, |_| false));
-        // ローカルでは到達性を見ない。
+        // Reachability is not checked for local paths.
         assert!(arg_is_dir(
             Path::new(r"C:\x"),
             false,
-            |_| panic!("check を呼んだ"),
+            |_| panic!("check was called"),
             |_| true
         ));
     }
@@ -542,8 +592,8 @@ mod tests {
         );
     }
 
-    /// `--new-window` はパスではない（#798）。`normalize_args` へ流すと `absolutize_arg` が
-    /// カレント相対のパスへ変形するので、その前に剥がす。
+    /// `--new-window` is not a path (#798). If it flowed into `normalize_args`, `absolutize_arg`
+    /// would transform it into a current-directory-relative path, so it is stripped before that.
     #[test]
     fn new_window_switch_is_not_a_path() {
         use std::ffi::OsString;
@@ -553,16 +603,17 @@ mod tests {
         ]);
         assert!(switches.new_window);
         assert_eq!(rest, vec![OsString::from(r"C:\a")]);
-        // 短い綴りも同じ。位置はどこでもよい。
+        // The short spelling is the same. The position can be anywhere.
         let (switches, rest) = split_switches(vec![OsString::from(r"C:\a"), OsString::from("-n")]);
         assert!(switches.new_window);
         assert_eq!(rest, vec![OsString::from(r"C:\a")]);
-        // スイッチが無ければ何も剥がさない。
+        // Without a switch, nothing is stripped.
         let (switches, rest) = split_switches(vec![OsString::from(r"C:\a")]);
         assert_eq!(switches, LaunchSwitches::default());
         assert_eq!(rest, vec![OsString::from(r"C:\a")]);
 
-        // 分類: スイッチが立っていればファイル混在でも `NewWindow`（親を開いて選択しない）。
+        // Classification: if the switch is set, it is `NewWindow` even with files mixed in (it does
+        // not open the parent and select).
         let paths = vec![PathBuf::from(r"C:\a"), PathBuf::from(r"C:\a\f.txt")];
         assert_eq!(
             classify_paths_with(paths.clone(), |_| false, switches_new_window()),
@@ -584,8 +635,9 @@ mod tests {
         }
     }
 
-    /// `--tray` はパスではない（#2191）。`rest` に残ると `normalize_args` が
-    /// `C:\cwd\--tray` へ変形して「開けない場所」のタブになる（`--new-window` と同じ型）。
+    /// `--tray` is not a path (#2191). If it stayed in `rest`, `normalize_args` would transform it
+    /// into `C:\cwd\--tray` and it would become a tab for a "place that cannot be opened" (the same
+    /// kind as `--new-window`).
     #[test]
     fn split_switches_strips_tray() {
         use std::ffi::OsString;
@@ -593,16 +645,18 @@ mod tests {
             split_switches(vec![OsString::from("--tray"), OsString::from(r"C:")]);
         assert_eq!(switches, switches_tray());
         assert_eq!(rest, vec![OsString::from(r"C:")]);
-        // 両方付いていれば両方立つ。
+        // If both are attached, both are set.
         let (switches, rest) = split_switches(vec![OsString::from("--tray"), OsString::from("-n")]);
         assert!(switches.tray && switches.new_window);
         assert!(rest.is_empty());
-        // 定数と剥がす文字列がずれていない（`Run` 値の単一ソース）。
+        // The constant and the string that is stripped have not drifted apart (the single source of
+        // the `Run` value).
         assert_eq!(TRAY_SWITCH, "--tray");
     }
 
-    /// `--tray` だけの起動は既存インスタンスへ何も送らない（前面化しない）。パスを添えた
-    /// 起動とスイッチ無しの `Activate` は従来どおり転送する。
+    /// A launch with only `--tray` sends nothing to the existing instance (does not bring it to the
+    /// front). A launch accompanied by paths and an `Activate` without the switch are forwarded as
+    /// before.
     #[test]
     fn tray_only_launch_is_not_forwarded_to_existing_instance() {
         assert_eq!(
@@ -620,9 +674,10 @@ mod tests {
         );
     }
 
-    /// 隠すのは `--tray` かつ**アイコンが実際に出ている**かつ**開く場所が無い**ときだけ。
-    /// 出ていないのに隠すと戻す手段の無い窓になり、スイッチ無しで隠れれば通常起動が見えなくなり、
-    /// `--tray -n C:\foo` で隠すと開けと言われた場所を持った窓が出てこない。
+    /// It hides only when `--tray` is given, **the icon is actually shown**, and **there is no
+    /// place to open**. Hiding without the icon shown makes a window with no way to bring it back,
+    /// hiding without the switch makes a normal startup invisible, and hiding with `--tray -n
+    /// C:\foo` keeps the window holding the place it was told to open from appearing.
     #[test]
     fn first_window_hides_only_when_the_tray_icon_is_shown_and_nothing_to_open() {
         assert!(first_window_starts_hidden(switches_tray(), true, false));
@@ -640,9 +695,9 @@ mod tests {
         ));
     }
 
-    /// 未起動で `--new-window <paths>` を実行したら、既定の窓＋パスの窓の 2 枚ではなく
-    /// **パスの窓 1 枚**で始まる。落ちるのは最初の窓を建てた後で `NewWindow` を投函する
-    /// 経路に戻ったとき。
+    /// When `--new-window <paths>` is run with nothing already running, it starts with **one window
+    /// of the paths**, not two windows (a default window + a window of the paths). It fails when
+    /// the route is reverted to posting `NewWindow` after building the first window.
     #[test]
     fn first_instance_consumes_new_window_into_the_first_window() {
         let paths = vec![PathBuf::from(r"C:\a")];
@@ -650,12 +705,14 @@ mod tests {
             consume_new_window_for_first_instance(IpcCommand::NewWindow(paths.clone())),
             (Some(paths), IpcCommand::Activate)
         );
-        // パス無しは既定の窓 1 枚と同じ（Activate は初回起動では何もしない）。
+        // Without paths it is the same as one default window (Activate does nothing on the first
+        // launch).
         assert_eq!(
             consume_new_window_for_first_instance(IpcCommand::NewWindow(vec![])),
             (None, IpcCommand::Activate)
         );
-        // 他のコマンドはそのまま通す（既定の窓を建ててからタブとして開く）。
+        // Other commands pass through unchanged (the default window is built and then opened as
+        // tabs).
         let show = IpcCommand::ShowFolders(vec![PathBuf::from(r"C:\b")]);
         assert_eq!(
             consume_new_window_for_first_instance(show.clone()),
@@ -663,15 +720,16 @@ mod tests {
         );
     }
 
-    /// パス無しの `--new-window` は `Activate`（前面化）ではなく空の `NewWindow`
-    /// ——「新しい窓を開け」と言われて前面化だけで済ませない。
+    /// A `--new-window` without paths is an empty `NewWindow`, not `Activate` (bring to front) —
+    /// when told to "open a new window", it does not settle for just bringing a window to the
+    /// front.
     #[test]
     fn new_window_without_paths_is_new_window_empty() {
         assert_eq!(
             classify_paths_with(vec![], |_| false, switches_new_window()),
             IpcCommand::NewWindow(vec![])
         );
-        // スイッチ無しの空は従来どおり Activate。
+        // Empty without the switch is Activate as before.
         assert_eq!(
             classify_paths_with(vec![], |_| false, LaunchSwitches::default()),
             IpcCommand::Activate
@@ -683,7 +741,7 @@ mod tests {
         let dir = PathBuf::from(r"C:\dir");
         let file = PathBuf::from(r"C:\dir\f.txt");
         let paths = vec![dir.clone(), file.clone()];
-        // dir だけ true、file は false を返す判定。
+        // A check that returns true only for dir and false for file.
         let cmd = classify_paths(paths.clone(), move |p| *p == dir);
         assert_eq!(cmd, IpcCommand::ShowItems(paths));
     }
@@ -697,7 +755,8 @@ mod tests {
         );
     }
 
-    /// 疑似ルート単独。実体が無いので `is_dir` は false だが「開ける場所」として扱う（#1073）。
+    /// A pseudo root alone. It has no real entity so `is_dir` is false, but it is treated as a
+    /// "place that can be opened" (#1073).
     #[test]
     fn pseudo_root_is_show_folders() {
         for p in ["drives://", "wsl://", "cloud://", "pinned://"] {
@@ -710,8 +769,8 @@ mod tests {
         }
     }
 
-    /// 実ディレクトリと疑似ルートの混在。疑似ルートに引きずられて実ディレクトリまで
-    /// `ShowItems` に落ちないこと（#1073）。
+    /// A mix of a real directory and a pseudo root. The real directory must not be dragged along by
+    /// the pseudo root and fall into `ShowItems` (#1073).
     #[test]
     fn dir_and_pseudo_root_mix_is_show_folders() {
         let dir = PathBuf::from(r"C:\dir");
@@ -721,7 +780,7 @@ mod tests {
         assert_eq!(cmd, IpcCommand::ShowFolders(paths));
     }
 
-    /// ファイルが混ざれば従来どおり `ShowItems`。
+    /// If a file is mixed in, it is `ShowItems` as before.
     #[test]
     fn pseudo_root_with_file_is_show_items() {
         let paths = vec![PathBuf::from("drives://"), PathBuf::from(r"C:\dir\f.txt")];
@@ -731,7 +790,8 @@ mod tests {
         );
     }
 
-    /// `C://Windows` はドライブレター + 二重スラッシュの物理パス。疑似ルート扱いしない。
+    /// `C://Windows` is a physical path of a drive letter + a double slash. It is not treated as a
+    /// pseudo root.
     #[test]
     fn drive_letter_double_slash_is_not_pseudo_root() {
         let paths = vec![PathBuf::from("C://Windows")];
@@ -748,7 +808,8 @@ mod tests {
         assert_eq!(name.as_deref(), Some("f.txt"));
     }
 
-    /// `Path::parent()` が `Some("")` を返す形。空パスへ遷移せず、パス自体を開く（#1073）。
+    /// The form for which `Path::parent()` returns `Some("")`. It does not navigate to an empty
+    /// path and opens the path itself (#1073).
     #[test]
     fn show_items_target_treats_empty_parent_as_none() {
         for p in ["drives://", "wsl://", "foo"] {
@@ -762,10 +823,10 @@ mod tests {
         }
     }
 
-    /// 疑似ルートのうち `VirtualPath::parent()` が親を返すもの（`sharepoint-root://` →
-    /// `cloud://`）も、argv 経路では「開ける場所」として自分自身を開く（#1078）。スキーム付き
-    /// バリアントと同じ枝へ流すと、親 `cloud://` を開いて `sharepoint-root:` という壊れた名前を
-    /// 選択しようとしてしまう。
+    /// Among pseudo roots, those for which `VirtualPath::parent()` returns a parent
+    /// (`sharepoint-root://` → `cloud://`) also open themselves as a "place that can be opened" on
+    /// the argv route (#1078). If they flowed into the same branch as the scheme-prefixed variants,
+    /// it would open the parent `cloud://` and try to select the broken name `sharepoint-root:`.
     #[test]
     fn show_items_target_pseudo_root_with_section_parent_opens_itself() {
         for p in ["sharepoint-root://", "onedrive-root://", "cloud://"] {
@@ -779,7 +840,7 @@ mod tests {
         }
     }
 
-    /// ドライブ直下は `Path::parent()` が `None`。従来どおりそのまま開く。
+    /// For a drive root, `Path::parent()` is `None`. It is opened as is, as before.
     #[test]
     fn show_items_target_drive_root_opens_itself() {
         let (open, name) = show_items_target(Path::new(r"C:\"), no_archives);
@@ -787,8 +848,9 @@ mod tests {
         assert_eq!(name, None);
     }
 
-    /// スキーム付きは `VirtualPath` 自身の階層で親を決める（#1078）。SharePoint のアイテムは
-    /// ライブラリ配下の親 URL を開き、末尾セグメントをデコードした名前で選択する。
+    /// A scheme-prefixed path decides its parent by the hierarchy of `VirtualPath` itself (#1078).
+    /// A SharePoint item opens the parent URL under the library and selects by the name obtained by
+    /// decoding the last segment.
     #[test]
     fn show_items_target_sharepoint_item_opens_parent_and_selects() {
         let (open, name) = show_items_target(
@@ -807,7 +869,7 @@ mod tests {
         assert_eq!(name.as_deref(), Some("Q1.xlsx"));
     }
 
-    /// SharePoint のライブラリルートは `parent()` が `None`。そのまま開く（選択なし）。
+    /// For a SharePoint library root, `parent()` is `None`. It is opened as is (no selection).
     #[test]
     fn show_items_target_sharepoint_library_root_opens_itself() {
         let url = "https://contoso.sharepoint.com/sites/Team/Shared%20Documents";
@@ -821,21 +883,23 @@ mod tests {
         assert_eq!(name, None);
     }
 
-    /// `search://` は「場所」なので、親（検索元フォルダー）へ降ろさずそのまま開く。`file_name()`
-    /// が返すのは検索条件の文字列なので、選択名として使うと検索語という名前の項目を探しに行く。
+    /// `search://` is a "place", so it is opened as is without descending to the parent (the
+    /// search-origin folder). What `file_name()` returns is the search-condition string, so using
+    /// it as the selection name would go looking for an item named after the search term.
     #[test]
     fn show_items_target_search_opens_itself() {
         let (open, name) =
             show_items_target(Path::new("search://file:///C:/dir?q=foo"), no_archives);
         assert!(
             matches!(open, VirtualPath::Search { .. }),
-            "検索結果は自分自身を開く: {open:?}"
+            "a search result opens itself: {open:?}"
         );
         assert_eq!(name, None);
     }
 
-    /// SFTP も同様に POSIX 階層で親を取る。`Path::parent()` に通すと区切りが `\` へ化けて
-    /// 別物になるため、スキーム付きを `Path` で扱ってはいけないことの回帰テスト。
+    /// SFTP likewise takes its parent from the POSIX hierarchy. Passing it through `Path::parent()`
+    /// turns the separator into `\` and makes it something else, so this is a regression test that
+    /// scheme-prefixed paths must not be handled as a `Path`.
     #[test]
     fn show_items_target_sftp_opens_parent_and_selects() {
         let (open, name) =
@@ -852,8 +916,9 @@ mod tests {
         assert_eq!(name.as_deref(), Some("f.txt"));
     }
 
-    /// 解決対象の判定。Windows の相対パスは 3 形（カレント相対・ルート相対・ドライブ相対）あり、
-    /// `Path::is_absolute()` はそのいずれにも false を返す（＝すべて要解決）。
+    /// The decision of what to resolve. Windows relative paths come in three forms
+    /// (current-directory-relative, root-relative, drive-relative), and `Path::is_absolute()`
+    /// returns false for all of them (i.e. all need resolution).
     #[test]
     fn needs_full_qualification_covers_all_relative_forms() {
         for p in ["Cargo.toml", r"src\domain", r"\foo", r"X:foo", "."] {
@@ -868,8 +933,8 @@ mod tests {
             "drives://",
             "wsl://",
             "cloud://",
-            // シェルパース名は `://` を含まないので `is_pseudo_root_path` では拾えない
-            // （PR#1083 レビュー P2）。
+            // A shell parsing name contains no `://`, so `is_pseudo_root_path` cannot catch it
+            // (PR#1083 review P2).
             "shell:Desktop",
             "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}",
         ] {
@@ -880,9 +945,10 @@ mod tests {
         }
     }
 
-    /// 区切りを持たない相対ファイルはカレント基準で完全修飾され、親（カレント）を開いて選択される
-    /// （#1073 レビュー指摘）。完全修飾しないと `Path::parent()` が `Some("")` になり、
-    /// `show_items_target` が「親なし」と誤認してファイル自体を開いてしまう。
+    /// A relative file with no separator is fully qualified against the current directory, and the
+    /// parent (the current directory) is opened and the file selected (#1073 review finding).
+    /// Without full qualification, `Path::parent()` would be `Some("")` and `show_items_target`
+    /// would mistake it for "no parent" and open the file itself.
     #[test]
     fn relative_file_is_qualified_then_opens_parent() {
         let cwd = std::env::current_dir().expect("cwd");
@@ -894,7 +960,7 @@ mod tests {
         assert_eq!(name.as_deref(), Some("Cargo.toml"));
     }
 
-    /// 相対サブディレクトリも同様。
+    /// The same for a relative subdirectory.
     #[test]
     fn relative_subdir_is_qualified() {
         let cwd = std::env::current_dir().expect("cwd");
@@ -904,30 +970,31 @@ mod tests {
         );
     }
 
-    /// **ドライブ相対（`X:foo`）も完全修飾される**（#1073 レビュー指摘 P2）。`Path::join` は
-    /// この形を解決できずそのまま返すため、転送すると受け側の別のドライブカレントで解決され得た。
-    /// X ドライブにカレントが設定されていない環境ではドライブルート基準になる。
+    /// **A drive-relative path (`X:foo`) is also fully qualified** (#1073 review finding P2).
+    /// `Path::join` cannot resolve this form and returns it as is, so when forwarded it could be
+    /// resolved against a different per-drive current directory on the receiving side. In an
+    /// environment where no current directory is set for drive X, it is based on the drive root.
     #[test]
     fn drive_relative_is_fully_qualified() {
         let resolved = absolutize_arg(PathBuf::from(r"X:foo"));
         assert!(
             resolved.is_absolute(),
-            "ドライブ相対のまま残してはいけない: {resolved:?}"
+            "must not be left drive-relative: {resolved:?}"
         );
         assert!(
             resolved
                 .to_string_lossy()
                 .to_uppercase()
                 .starts_with(r"X:\"),
-            "指定ドライブは変わらない: {resolved:?}"
+            "the specified drive does not change: {resolved:?}"
         );
         assert!(
             resolved.ends_with("foo"),
-            "末尾要素は保たれる: {resolved:?}"
+            "the last element is preserved: {resolved:?}"
         );
     }
 
-    /// ルート相対（`\foo`）はカレントのドライブを引き継ぐ。
+    /// A root-relative path (`\foo`) inherits the current drive.
     #[test]
     fn root_relative_inherits_current_drive() {
         let cwd = std::env::current_dir().expect("cwd");
@@ -938,7 +1005,8 @@ mod tests {
         assert_eq!(absolutize_arg(PathBuf::from(r"\foo")), expected);
     }
 
-    /// 疑似パスは `is_absolute()` が false でも解決しない（カレントと連結すると壊れる）。
+    /// A pseudo path is not resolved even though `is_absolute()` is false (joining it with the
+    /// current directory would break it).
     #[test]
     fn pseudo_root_is_not_qualified() {
         for p in ["drives://", "wsl://", "cloud://"] {
@@ -946,11 +1014,12 @@ mod tests {
         }
     }
 
-    /// argv のシェルパース名（`shell:` / `::{GUID}`）は絶対化してはいけない（PR#1083 レビュー P2）。
-    /// `GetFullPathNameW` に渡すとカレントディレクトリ基準の物理パスへ変形され、
-    /// [`virtual_path_from_arg`] に届く頃には [`VirtualPath::is_shell_parsing_name`] が false に
-    /// なって `Shell` へ解決されなくなる（`absolutize_arg` を通らない IPC 直接指定でしか
-    /// シェル分岐が効かない、という不整合になる）。
+    /// An argv shell parsing name (`shell:` / `::{GUID}`) must not be made absolute (PR#1083 review
+    /// P2). Passing it to `GetFullPathNameW` transforms it into a current-directory-based physical
+    /// path, and by the time it reaches [`virtual_path_from_arg`],
+    /// [`VirtualPath::is_shell_parsing_name`] is false and it is no longer resolved to `Shell` (an
+    /// inconsistency where the shell branch works only for direct IPC specification, which does not
+    /// go through `absolutize_arg`).
     #[test]
     fn shell_parsing_name_arg_survives_absolutize() {
         for p in [
@@ -959,24 +1028,26 @@ mod tests {
             "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}",
         ] {
             let abs = absolutize_arg(PathBuf::from(p));
-            assert_eq!(abs, PathBuf::from(p), "{p} は絶対化してはいけない");
+            assert_eq!(abs, PathBuf::from(p), "{p} must not be made absolute");
             assert!(
                 matches!(
                     virtual_path_from_arg(&abs, no_archives),
                     VirtualPath::Shell(_)
                 ),
-                "{p} は Shell へ解決されるべき: {:?}",
+                "{p} should be resolved to Shell: {:?}",
                 virtual_path_from_arg(&abs, no_archives)
             );
         }
     }
 
-    /// 生のコマンドラインを**本物の `CommandLineToArgvW`**（`std::env::args_os` の下回り）で
-    /// 分割する（実行ファイル名は除く）。
+    /// Splits a raw command line with the **real `CommandLineToArgvW`** (what underlies
+    /// `std::env::args_os`), excluding the executable name.
     ///
-    /// 分割規則を自分で書き写すと、**壊れ方の理解が間違っていても緑になる**。実際の壊れ方は
-    /// 「末尾の `"` が残る」だけではなく「引用が閉じず次の引数を巻き込む」で、後者は写経では
-    /// 出てこなかった（PR#1642 のレビュー指摘）。OS に分割させれば、その取り違えごと落ちる。
+    /// If we copied the splitting rules ourselves, the test **would be green even if our
+    /// understanding of how it breaks were wrong**. The actual breakage is not only "a trailing `"`
+    /// remains" but also "the quote stays unclosed and drags in the next argument", and the latter
+    /// did not come out of transcription (PR#1642 review finding). If the OS does the splitting,
+    /// the test fails along with that misreading.
     fn tokenize_command_line(command_line: &str) -> Vec<std::ffi::OsString> {
         use std::ffi::OsString;
         use std::os::windows::ffi::OsStringExt;
@@ -987,10 +1058,11 @@ mod tests {
             .chain(std::iter::once(0))
             .collect();
         let mut count = 0i32;
-        // SAFETY: `wide` は NUL 終端済み。返る配列は `count` 個の有効な NUL 終端文字列。
+        // SAFETY: `wide` is already NUL-terminated. The returned array holds `count` valid
+        // NUL-terminated strings.
         unsafe {
             let argv = CommandLineToArgvW(PCWSTR(wide.as_ptr()), &mut count);
-            assert!(!argv.is_null(), "CommandLineToArgvW が失敗した");
+            assert!(!argv.is_null(), "CommandLineToArgvW failed");
             (1..count as usize)
                 .map(|i| {
                     let arg = *argv.add(i);
@@ -1004,30 +1076,33 @@ mod tests {
         }
     }
 
-    /// [`tokenize_command_line`] の結果を [`normalize_args`]（復元 + 完全修飾）へ通す。
+    /// Passes the result of [`tokenize_command_line`] through [`normalize_args`] (restoration +
+    /// full qualification).
     fn paths_from_command_line(command_line: &str) -> Vec<PathBuf> {
         normalize_args(tokenize_command_line(command_line))
     }
 
-    /// **引用符に食われたパス区切りと引数の境界を戻す**（#1641）。
+    /// **Restores the path separators eaten by quoting and the argument boundaries** (#1641).
     ///
-    /// 送り手（シェルの verb 登録など）は `%1` を置換するときにエスケープしないので、
-    /// 末尾が区切りのパスを引用符で囲むと `\"` が「引用符そのもの」と読まれる。戻さないと
-    /// `C:"` は「ドライブ相対」に見え、`GetFullPathNameW` がカレントディレクトリ基準で解決して
-    /// **まったく別の場所**を開く（実機で踏んだ症状そのもの）。
+    /// The sender (a shell verb registration, etc.) does not escape when substituting `%1`, so if a
+    /// path ending in a separator is enclosed in quotes, `\"` is read as "the quote character
+    /// itself". Without restoring, `C:"` looks "drive-relative", and `GetFullPathNameW` resolves it
+    /// against the current directory and opens a **completely different place** (the very symptom
+    /// hit on a real machine).
     #[test]
     fn quoted_trailing_separators_survive_tokenization() {
-        // 1 引数。末尾の区切りだけが食われる。
+        // One argument. Only the trailing separator is eaten.
         assert_eq!(
             paths_from_command_line(r#"app.exe "C:\""#),
             vec![PathBuf::from(r"C:\")]
         );
-        // **2 引数が 1 つへ融合する**（引用が閉じないまま次を巻き込む）。境界ごと戻す。
+        // **Two arguments fuse into one** (the quote stays unclosed and drags in the next). The
+        // boundary is restored too.
         assert_eq!(
             paths_from_command_line(r#"app.exe "C:\" "D:\data""#),
             vec![PathBuf::from(r"C:\"), PathBuf::from(r"D:\data")]
         );
-        // 融合が連鎖する形。
+        // The form where the fusion chains.
         assert_eq!(
             paths_from_command_line(r#"app.exe "C:\" "D:\" "E:\x""#),
             vec![
@@ -1036,22 +1111,24 @@ mod tests {
                 PathBuf::from(r"E:\x")
             ]
         );
-        // 空白を含むパスでも境界を取り違えない（区切りは食われた `"` の直後にある）。
+        // The boundary is not mistaken even for a path containing whitespace (the separator is
+        // right after the eaten `"`).
         assert_eq!(
             paths_from_command_line(r#"app.exe "C:\My Dir\" "D:\x""#),
             vec![PathBuf::from(r"C:\My Dir\"), PathBuf::from(r"D:\x")]
         );
-        // UNC の共有ルート。
+        // The root of a UNC share.
         assert_eq!(
             paths_from_command_line(r#"app.exe "\\server\share\""#),
             vec![PathBuf::from(r"\\server\share\")]
         );
     }
 
-    /// 生のコマンドラインを本物の `CommandLineToArgvW` で分割し、**復元だけ**を通した結果を返す。
+    /// Splits a raw command line with the real `CommandLineToArgvW` and returns the result of
+    /// passing through **the restoration only**.
     ///
-    /// [`paths_from_command_line`] と違い [`absolutize_arg`] を通さないので、カレントディレクトリに
-    /// 依存せず相対パスのまま照合できる。
+    /// Unlike [`paths_from_command_line`], it does not pass through [`absolutize_arg`], so it can
+    /// be compared as relative paths without depending on the current directory.
     fn repaired_from_command_line(command_line: &str) -> Vec<PathBuf> {
         tokenize_command_line(command_line)
             .into_iter()
@@ -1060,25 +1137,28 @@ mod tests {
             .collect()
     }
 
-    /// **先頭の断片の空白は落とさない**（PR#1642 レビュー指摘）。
+    /// **The whitespace of the leading fragment is not dropped** (PR#1642 review finding).
     ///
-    /// 区切りの空白が残るのは食われた `"` の**後ろ**の断片だけで、先頭の断片は最初の `"` より前
-    /// ——つまり元のパスそのもの。Windows は先頭に空白を持つ名前を作れるので、ここを trim すると
-    /// ` foo` が `foo` になり、**別の場所**を開く。
+    /// The separator whitespace remains only in fragments **after** an eaten `"`, while the leading
+    /// fragment lies before the first `"` — that is, it is the original path itself. Windows can
+    /// create names with leading whitespace, so trimming here would turn ` foo` into `foo` and open
+    /// a **different place**.
     #[test]
     fn a_leading_space_in_the_first_piece_is_part_of_the_name() {
         assert_eq!(
             repaired_from_command_line("app.exe \" foo\\\""),
             vec![PathBuf::from(" foo\\")]
         );
-        // 融合したときも、先頭の断片だけは保たれる（2 つ目以降は区切りを落とす）。
+        // Even when fused, only the leading fragment is preserved (from the second one on, the
+        // separator is dropped).
         assert_eq!(
             repaired_from_command_line("app.exe \" foo\\\" \"C:\\x\""),
             vec![PathBuf::from(" foo\\"), PathBuf::from(r"C:\x")]
         );
     }
 
-    /// 壊れていない引数は素通し。**`"` を含まない引数には一切触らない**という契約。
+    /// Well-formed arguments pass through. The contract is that **arguments containing no `"` are
+    /// not touched at all**.
     #[test]
     fn well_formed_arguments_are_untouched() {
         assert_eq!(
@@ -1103,8 +1183,9 @@ mod tests {
         }
     }
 
-    /// 戻したドライブルートが「開ける場所」として扱われること。ここまで繋がって初めて
-    /// `nextfiler.exe "C:\"` がドライブルートを開く（戻すだけでは分類の先で落ちうる）。
+    /// The restored drive root is treated as a "place that can be opened". Only when it is
+    /// connected this far does `nextfiler.exe "C:\"` open the drive root (restoring alone can still
+    /// fail further along, at classification).
     #[test]
     fn repaired_drive_root_opens_itself() {
         let repaired = paths_from_command_line(r#"app.exe "C:\""#);
@@ -1117,7 +1198,7 @@ mod tests {
         assert_eq!(name, None);
     }
 
-    /// 完全修飾済みの絶対パス・UNC はそのまま。
+    /// Already fully qualified absolute paths and UNC paths are left as they are.
     #[test]
     fn absolute_and_unc_are_unchanged() {
         for p in [r"C:\Windows\notepad.exe", r"\\server\share\f.txt"] {
@@ -1125,24 +1206,27 @@ mod tests {
         }
     }
 
-    /// **前後に空白の付いた URL / シェルパース名が argv から開ける**こと（#1894）。
+    /// **A URL / shell parsing name padded with whitespace can be opened from argv** (#1894).
     ///
-    /// 空白が残ったままだと [`is_pseudo_root_path`] が偽を返し、URL が
-    /// [`needs_full_qualification`] を通って `GetFullPathNameW` へ落ちて
-    /// `C:\<cwd>\ https:\host\x` という実在しないローカルパスに化ける。**空白が argv に載ること
-    /// 自体**を本物の `CommandLineToArgvW` で先に確かめてから測る（引数の整形で落ちる送り手が
-    /// あるため、送り手側の実測を argv 側の実測の代用にはしない）。
+    /// If the whitespace stays, [`is_pseudo_root_path`] returns false, and the URL passes through
+    /// [`needs_full_qualification`], falls into `GetFullPathNameW`, and turns into the nonexistent
+    /// local path `C:\<cwd>\ https:\host\x`. **That the whitespace lands in argv at all** is first
+    /// confirmed with the real `CommandLineToArgvW` before measuring (some senders trim the
+    /// argument when formatting, so a measurement on the sender side is not substituted for one on
+    /// the argv side).
     #[test]
     fn a_url_padded_with_whitespace_survives_argv() {
-        // 到達性。引用符で囲めば先頭の空白は分割を生き残り、1 引数の一部として届く。
+        // Reachability. When enclosed in quotes, the leading whitespace survives the split and
+        // arrives as part of one argument.
         assert_eq!(
             tokenize_command_line("app.exe \" https://www.dropbox.com/login\""),
             vec![std::ffi::OsString::from(" https://www.dropbox.com/login")],
-            "先頭の空白が argv に載らないなら、この経路の穴は到達不能ということになる"
+            "if the leading whitespace does not land in argv, the hole on this route is unreachable"
         );
 
-        // 落とした結果が URL / 疑似ルート / シェルパース名になるものは落とす。絶対化は通らず、
-        // 綴りがそのまま `VirtualPath::from_string` へ届く。
+        // Whitespace is trimmed when the trimmed result is a URL / pseudo root / shell parsing
+        // name. It does not go through absolutization, and the spelling reaches
+        // `VirtualPath::from_string` as is.
         for (command_line, expected) in [
             (
                 "app.exe \" https://www.dropbox.com/login\"",
@@ -1160,27 +1244,29 @@ mod tests {
             assert_eq!(
                 paths_from_command_line(command_line),
                 vec![PathBuf::from(expected)],
-                "空白を落として綴りごと届けること: {command_line}"
+                "the whitespace must be trimmed and the spelling delivered: {command_line}"
             );
         }
 
-        // **物理パスには触らない。** 先頭の空白はファイル名の一部という
-        // [`repair_shell_quoted_paths`] の契約（PR#1642 レビュー）をここで壊さない。
+        // **Physical paths are not touched.** This does not break the contract of
+        // [`repair_shell_quoted_paths`] that leading whitespace is part of the file name (PR#1642
+        // review).
         for p in [" foo\\", " report.txt", r"C:\dir\ foo", " C:\\dir"] {
             assert_eq!(
                 trim_non_physical_arg(PathBuf::from(p)),
                 PathBuf::from(p),
-                "物理パスの空白は落とさないこと: {p:?}"
+                "whitespace in a physical path must not be trimmed: {p:?}"
             );
         }
     }
 
-    /// スキーム付きの引数が期待どおりのバリアントへ解決されること（#1078）。ここが
-    /// `from_physical` 固定だったため、`LocalFileSystem` の禁止文字チェックが `:` を見て
-    /// 「無効なファイル名です」で弾いていた。
+    /// A scheme-prefixed argument is resolved to the expected variant (#1078). Because this was
+    /// fixed to `from_physical`, the `LocalFileSystem` forbidden-character check saw the `:` and
+    /// rejected it as "invalid file name".
     #[test]
     fn virtual_path_from_arg_resolves_schemes() {
-        /// バリアント名だけを取り出す（フィールドの中身は各スキームの parser 側でテスト済み）。
+        /// Extracts only the variant name (the field contents are already tested on the parser side
+        /// of each scheme).
         fn variant(v: &VirtualPath) -> &'static str {
             match v {
                 VirtualPath::Physical(_) => "Physical",
@@ -1223,8 +1309,9 @@ mod tests {
             ("webdav://host/dav", "WebDav"),
             ("davs://host/dav", "WebDav"),
             ("search://file:///C:/dir?q=foo", "Search"),
-            // タグ集約（#1318）。id 付きだけがこのバリアントで、見出し `tag://` は Physical
-            // （`virtual_path_from_arg_keeps_physical_paths` が対で押さえている）。
+            // Tag aggregation (#1318). Only one with an id is this variant, and the heading
+            // `tag://` is Physical (`virtual_path_from_arg_keeps_physical_paths` pins it as a
+            // pair).
             ("tag://t1", "TagQuery"),
             ("archive://C:/a.zip!/dir", "Archive"),
             ("shell://Desktop", "Shell"),
@@ -1232,13 +1319,17 @@ mod tests {
         ];
         for (input, expected) in cases {
             let vpath = virtual_path_from_arg(Path::new(input), no_archives);
-            assert_eq!(variant(&vpath), expected, "{input} の解決先: {vpath:?}");
+            assert_eq!(
+                variant(&vpath),
+                expected,
+                "resolution of {input}: {vpath:?}"
+            );
         }
     }
 
-    /// スキームを持たない引数は従来どおり `Physical` のまま。疑似ルートも `from_string` が
-    /// `Physical` へ落とすので、ここでの見た目は変わらない（`\` 混じりのローカルパスを
-    /// URL として解釈し直したりしないことの確認）。
+    /// An argument without a scheme stays `Physical` as before. Pseudo roots are also dropped to
+    /// `Physical` by `from_string`, so the result looks the same here (a check that a local path
+    /// containing `\` is not reinterpreted as a URL).
     #[test]
     fn virtual_path_from_arg_keeps_physical_paths() {
         for p in [
@@ -1247,7 +1338,8 @@ mod tests {
             "C://Windows",
             "drives://",
             "wsl://",
-            // タグの**見出し**。id が無いので `TagQuery` にならず、`pinned://` 等と同じ疑似ルート。
+            // The tag **heading**. It has no id so it does not become `TagQuery`; it is a pseudo
+            // root like `pinned://`.
             "tag://",
             r"\\wsl.localhost\Ubuntu\home",
         ] {
@@ -1259,8 +1351,9 @@ mod tests {
         }
     }
 
-    /// リモートパスは `is_dir` が必ず false になるが「開ける場所」として `ShowFolders` へ入る
-    /// （#1078。ここが `ShowItems` に落ちると親を開いて選択しようとしてしまう）。
+    /// For a remote path `is_dir` is always false, but it goes to `ShowFolders` as a "place that
+    /// can be opened" (#1078. If it fell into `ShowItems`, it would try to open the parent and
+    /// select).
     #[test]
     fn remote_scheme_paths_are_show_folders() {
         for p in [
@@ -1278,8 +1371,9 @@ mod tests {
         }
     }
 
-    /// シェルパース名も「開ける場所」（PR#1083 レビュー P2）。実ディレクトリと混ぜたときに
-    /// 実ディレクトリまで `ShowItems` へ落とさないことまで確認する。
+    /// A shell parsing name is also a "place that can be opened" (PR#1083 review P2). It also
+    /// checks that, when mixed with a real directory, the real directory is not dropped into
+    /// `ShowItems`.
     #[test]
     fn shell_parsing_name_args_are_show_folders() {
         for p in ["shell:Desktop", "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"] {
@@ -1295,25 +1389,29 @@ mod tests {
             assert_eq!(
                 classify_paths(mixed.clone(), move |q| *q == dir),
                 IpcCommand::ShowFolders(mixed),
-                "{p} と実ディレクトリの混在で ShowItems に落ちてはいけない"
+                "a mix of {p} and a real directory must not fall into ShowItems"
             );
         }
     }
 
-    // ─── アーカイブ内部のパス（#1199） ──────────────────────────────────────────
-    // 分割規則そのものは `VirtualPath::from_physical_resolving_archives` のテスト（domain、
-    // 述語注入で純粋）で、実体判定は `FileSystemRouter::is_archive_file` のテスト（application）
-    // で見る。ここで確かめるのは**この層の配線**——変換が述語をそのまま流し、`show_items_target`
-    // が一覧から入ったときと同じ場所・同じ選択状態を返すこと。
+    // ─── Archive-internal paths (#1199) ─────────────────────────────────────────
+    // The splitting rule itself is covered by the test of
+    // `VirtualPath::from_physical_resolving_archives` (domain, pure through predicate injection),
+    // and the real-entity decision by the test of `FileSystemRouter::is_archive_file`
+    // (application). What is checked here is **the wiring of this layer** — that the conversion
+    // passes the predicate through as is, and that `show_items_target` returns the same place and
+    // the same selection state as when entering from the listing.
 
-    /// 本番の述語（ルーター経由）の代わりに、物理パスだけを実体で判定する述語。
-    /// この層のテストは 1 段のアーカイブしか作らないので、これで本番と同じ分岐を通る。
+    /// A predicate that, in place of the production one (via the router), decides only physical
+    /// paths by their real entity. Tests in this layer build only a one-level archive, so this goes
+    /// through the same branch as production.
     fn physical_archive_probe(vpath: &VirtualPath) -> bool {
         matches!(vpath, VirtualPath::Physical(p) if p.is_file())
     }
 
-    /// アーカイブ内部のパスは `Archive` へ解決される。ここが `Physical` のままだと
-    /// `LocalFileSystem` がアーカイブをディレクトリとして列挙し `ERROR_DIRECTORY_INVALID`。
+    /// An archive-internal path is resolved to `Archive`. If it stayed `Physical`,
+    /// `LocalFileSystem` would enumerate the archive as a directory and hit
+    /// `ERROR_DIRECTORY_INVALID`.
     #[test]
     fn virtual_path_from_arg_resolves_archive_internal_path() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1329,8 +1427,9 @@ mod tests {
         );
     }
 
-    /// `ShowItems` の解決先が、一覧から Enter で入った場合（`VirtualPath::enter_archive`）と
-    /// **同じ場所**になること。選択名はアーカイブ内のエントリ名。
+    /// The destination `ShowItems` resolves to is **the same place** as when entering from the
+    /// listing with Enter (`VirtualPath::enter_archive`). The selection name is the entry name
+    /// inside the archive.
     #[test]
     fn show_items_target_opens_archive_root_and_selects_entry() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1344,13 +1443,14 @@ mod tests {
                 &VirtualPath::from_physical(dir.path().to_path_buf()),
                 archive,
             ),
-            "一覧から入ったときと同じアーカイブルートを開くべき"
+            "should open the same archive root as when entering from the listing"
         );
         assert_eq!(name.as_deref(), Some("Report.txt"));
     }
 
-    /// **アーカイブと同じ拡張子を持つディレクトリは従来どおり物理ディレクトリ**。拡張子だけで
-    /// 判定すると、今まで開けていた `foo.zip\bar.txt` が開けなくなる。
+    /// **A directory with the same extension as an archive stays a physical directory, as before**.
+    /// Deciding by extension alone would make `foo.zip\bar.txt`, which could be opened until now,
+    /// unopenable.
     #[test]
     fn archive_like_directory_stays_physical() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1367,9 +1467,10 @@ mod tests {
         assert_eq!(name.as_deref(), Some("Report.txt"));
     }
 
-    /// 分類は従来どおり。アーカイブ内部のパスはローカルに実体が無く `is_dir()` が false に
-    /// なるので `ShowItems`（親を開いて選択）へ入る——これはアーカイブ内のファイルでも
-    /// ディレクトリでも正しい振る舞いなので、[`is_non_physical_arg`] 側へ寄せる必要はない。
+    /// Classification is as before. An archive-internal path has no local real entity and
+    /// `is_dir()` is false, so it goes to `ShowItems` (open the parent and select) — this is the
+    /// correct behavior for both files and directories inside the archive, so there is no need to
+    /// move it to the [`is_non_physical_arg`] side.
     #[test]
     fn archive_internal_path_is_show_items() {
         let paths = vec![PathBuf::from(r"C:\work\src.zip\Report.txt")];
