@@ -242,6 +242,12 @@ impl ConnectionProvider for FtpProvider {
         Ok(session)
     }
 
+    /// 応答を途中まで読んで止まった失敗（[`FtpSession::run`]）のあとのセッションは、制御接続の
+    /// 応答の同期がずれているので、プールへ戻さず閉じさせる（#2908）。
+    fn is_reusable(&self, session: &Self::Session) -> bool {
+        !session.is_broken()
+    }
+
     fn list_dir(&self, session: &Self::Session, path: &Path) -> Result<Vec<FileItem>, AppError> {
         let dir = to_remote_path(path);
         let lines = list_dir_raw(session, &dir)?;
@@ -267,7 +273,7 @@ impl ConnectionProvider for FtpProvider {
     fn create_dir(&self, session: &Self::Session, path: &Path) -> Result<PathBuf, AppError> {
         let remote = to_remote_path(path);
         session
-            .with(|ftp| ftp.mkdir(&remote))
+            .run(|ftp| ftp.mkdir(&remote))
             .map_err(map_ftp_error)?;
         Ok(path.to_path_buf())
     }
@@ -282,7 +288,7 @@ impl ConnectionProvider for FtpProvider {
         // FTP に touch は無いため、空バイト列を STOR して空ファイルを作る（既存なら切り詰め）。
         // `put_file` は空のリーダーだと 1 度も書かず、FTPS で完了応答を 30 秒待つ（#2901）。
         session
-            .with(|ftp| ftp.put_with_stream(&full).and_then(finish_upload))
+            .run(|ftp| ftp.put_with_stream(&full).and_then(finish_upload))
             .map_err(map_ftp_error)?;
         Ok(PathBuf::from(full))
     }
@@ -296,7 +302,7 @@ impl ConnectionProvider for FtpProvider {
         let old = to_remote_path(target);
         let new = join_remote(&parent_remote(&old), new_name);
         session
-            .with(|ftp| ftp.rename(&old, &new))
+            .run(|ftp| ftp.rename(&old, &new))
             .map_err(map_ftp_error)
     }
 
@@ -314,7 +320,7 @@ impl ConnectionProvider for FtpProvider {
     ) -> Result<EmptyDirRemoval, AppError> {
         let remote = to_remote_path(path);
         session
-            .with(|ftp| ftp.rmdir(&remote))
+            .run(|ftp| ftp.rmdir(&remote))
             .map_err(map_ftp_error)
             .map(|_| EmptyDirRemoval::Removed)
     }
@@ -330,7 +336,7 @@ impl ConnectionProvider for FtpProvider {
         // `MFMT`（RFC 3659 の草案由来・任意拡張）。suppaftp はコマンドを持たないので
         // `custom_command` で直接送る。成功応答は 213（`213 Modify=<stamp>; <path>`）。
         session
-            .with(|ftp| ftp.custom_command(format!("MFMT {stamp} {remote}"), &[Status::File]))
+            .run(|ftp| ftp.custom_command(format!("MFMT {stamp} {remote}"), &[Status::File]))
             .map(|_| ())
             .map_err(|e| map_mfmt_error(&remote, e))
     }
@@ -361,7 +367,7 @@ impl ConnectionProvider for FtpProvider {
         let remote = to_remote_path(path);
         let data = lease
             .get()
-            .with(|ftp| ftp.retr_as_stream(&remote))
+            .run(|ftp| ftp.retr_as_stream(&remote))
             .map_err(map_ftp_error)?;
         Ok(Box::new(FtpReader::new(data, lease)))
     }
@@ -377,7 +383,7 @@ impl ConnectionProvider for FtpProvider {
         let remote = to_remote_path(path);
         let data = lease
             .get()
-            .with(|ftp| ftp.put_with_stream(&remote))
+            .run(|ftp| ftp.put_with_stream(&remote))
             .map_err(map_ftp_error)?;
         Ok(Box::new(FtpWriter::new(
             data,
@@ -400,7 +406,7 @@ impl ConnectionProvider for FtpProvider {
 /// LIST の生の行ベクタを取得する（`stat`・`delete_recursive` からも使う）。
 fn list_dir_raw(session: &FtpSession, dir: &str) -> Result<Vec<String>, AppError> {
     session
-        .with(|ftp| ftp.list(Some(dir)))
+        .run(|ftp| ftp.list(Some(dir)))
         .map_err(map_ftp_error)
 }
 
@@ -441,13 +447,15 @@ fn to_file_item(file: &FtpFile, remote_path: &str) -> FileItem {
 /// 削除に失敗する。
 fn delete_recursive(session: &FtpSession, remote: &str) -> Result<(), AppError> {
     // まず DELE（ファイル削除）を試す。成功すればファイルだった。
-    if session.with(|ftp| ftp.rm(remote)).is_ok() {
+    // rm が応答を途中まで読んで止まる壊れた失敗をしても、`run` が壊れたセッションへの次のコマンドを
+    // 送らず NotConnected を返すので、直後の list でそのエラーが伝播する（#2908）。
+    if session.run(|ftp| ftp.rm(remote)).is_ok() {
         return Ok(());
     }
     // DELE 失敗＝ディレクトリ（またはアクセス不可）。配下を列挙して再帰削除し、最後に RMD する。
     // ここで LIST が失敗する場合は真のエラー（存在しない・権限不足）なので伝播する。
     let lines = session
-        .with(|ftp| ftp.list(Some(remote)))
+        .run(|ftp| ftp.list(Some(remote)))
         .map_err(map_ftp_error)?;
     for line in lines {
         let Some(file) = parse_list_line(&line) else {
@@ -459,7 +467,7 @@ fn delete_recursive(session: &FtpSession, remote: &str) -> Result<(), AppError> 
         }
         delete_recursive(session, &join_remote(remote, name))?;
     }
-    session.with(|ftp| ftp.rmdir(remote)).map_err(map_ftp_error)
+    session.run(|ftp| ftp.rmdir(remote)).map_err(map_ftp_error)
 }
 
 /// `&Path`（サーバー上の絶対パス）を FTP が使う `/` 区切りの文字列へ変換する。
@@ -830,5 +838,277 @@ mod tests {
         assert!(!is_ls_total_header("total 12 extra"));
         assert!(!is_ls_total_header(""));
         assert!(!is_ls_total_header(GARBAGE));
+    }
+
+    /// 筋書きモックの記録。接続ごとの命令列（受けた順）。
+    type Commands = Arc<std::sync::Mutex<Vec<Vec<String>>>>;
+
+    /// 筋書きモックの後始末。drop で accept ループを終わらせる。
+    struct ScriptedServer {
+        port: u16,
+        commands: Commands,
+        stop: Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl ScriptedServer {
+        fn connections(&self) -> usize {
+            self.commands.lock().unwrap().len()
+        }
+
+        fn commands_of(&self, connection: usize) -> Vec<String> {
+            self.commands.lock().unwrap()[connection].clone()
+        }
+    }
+
+    impl Drop for ScriptedServer {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    /// 1 接続ぶんの筋書き。名前に `broken` を含む STOR / RNTO には、完了応答の前に壊れた行
+    /// `2x` を挟む。`aborted` を含む STOR は完全な `426` で失敗させる。
+    fn serve_connection(socket: std::net::TcpStream, commands: Commands, index: usize) {
+        use std::io::{BufRead, BufReader};
+        let _ = socket.set_nonblocking(false);
+        let _ = socket.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut writer = socket.try_clone().unwrap();
+        let mut reader = BufReader::new(socket);
+        let mut data_listener: Option<std::net::TcpListener> = None;
+        let _ = writer.write_all(b"220 ready\r\n");
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                break;
+            }
+            let text = line.trim_end().to_string();
+            commands.lock().unwrap()[index].push(text.clone());
+            let (verb, arg) = match text.split_once(' ') {
+                Some((v, a)) => (v.to_ascii_uppercase(), a.to_string()),
+                None => (text.to_ascii_uppercase(), String::new()),
+            };
+            let reply = match verb.as_str() {
+                "USER" => "331 password\r\n".to_string(),
+                "PASS" => "230 logged in\r\n".to_string(),
+                "TYPE" => "200 ok\r\n".to_string(),
+                "EPSV" => {
+                    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                    let dport = listener.local_addr().unwrap().port();
+                    data_listener = Some(listener);
+                    format!("229 Entering Extended Passive Mode (|||{dport}|)\r\n")
+                }
+                "STOR" => {
+                    let _ = writer.write_all(b"150 opening data connection\r\n");
+                    if let Some(listener) = data_listener.take()
+                        && let Ok((mut data, _)) = listener.accept()
+                    {
+                        let _ = data.set_read_timeout(Some(Duration::from_secs(5)));
+                        let mut sink = Vec::new();
+                        let _ = data.read_to_end(&mut sink);
+                    }
+                    if arg.contains("broken") {
+                        "2x\r\n226 ok\r\n".to_string()
+                    } else if arg.contains("aborted") {
+                        "426 aborted\r\n".to_string()
+                    } else {
+                        "226 ok\r\n".to_string()
+                    }
+                }
+                "RNFR" => "350 ready\r\n".to_string(),
+                "RNTO" => {
+                    if arg.contains("broken") {
+                        "2x\r\n250 ok\r\n".to_string()
+                    } else {
+                        "250 ok\r\n".to_string()
+                    }
+                }
+                "MKD" => format!("257 \"{arg}\" created\r\n"),
+                "QUIT" => {
+                    let _ = writer.write_all(b"221 bye\r\n");
+                    break;
+                }
+                _ => "200 ok\r\n".to_string(),
+            };
+            if writer.write_all(reply.as_bytes()).is_err() {
+                break;
+            }
+        }
+    }
+
+    /// 接続を次々に受ける筋書きモックを起動する。
+    fn scripted_server() -> ScriptedServer {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let commands: Commands = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let handle = {
+            let commands = commands.clone();
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                let mut workers = Vec::new();
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((socket, _)) => {
+                            let index = {
+                                let mut guard = commands.lock().unwrap();
+                                guard.push(Vec::new());
+                                guard.len() - 1
+                            };
+                            let commands = commands.clone();
+                            workers.push(std::thread::spawn(move || {
+                                serve_connection(socket, commands, index)
+                            }));
+                        }
+                        Err(_) => std::thread::sleep(Duration::from_millis(10)),
+                    }
+                }
+                for worker in workers {
+                    let _ = worker.join();
+                }
+            })
+        };
+        ScriptedServer {
+            port,
+            commands,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn mock_profile(port: u16) -> ConnectionProfile {
+        ConnectionProfile {
+            scheme: "ftp".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: Some(port),
+            username: Some("tester".to_string()),
+            path: None,
+            domain: None,
+            display_name: None,
+            credential_kind: None,
+        }
+    }
+
+    fn mock_credential() -> Credential {
+        Credential::UsernamePassword {
+            username: "tester".to_string(),
+            domain: None,
+            password: "secret".to_string(),
+        }
+    }
+
+    fn mock_provider(dir: &Path) -> FtpProvider {
+        FtpProvider::new(
+            Arc::new(TrustedCertsStore::with_path(dir.join("certs.json"))),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        )
+    }
+
+    fn mock_pool(
+        server: &ScriptedServer,
+        dir: &Path,
+    ) -> crate::infrastructure::connection_filesystem::ConnectionPool<FtpProvider> {
+        crate::infrastructure::connection_filesystem::ConnectionPool::with_config(
+            mock_provider(dir),
+            mock_profile(server.port),
+            Some(mock_credential()),
+            Duration::from_secs(5),
+            4,
+        )
+    }
+
+    fn assert_io_kind(result: Result<impl std::fmt::Debug, AppError>, kind: std::io::ErrorKind) {
+        match result {
+            Err(AppError::Io(e)) => assert_eq!(e.kind(), kind),
+            other => panic!("Io({kind:?}) を期待したが {other:?}"),
+        }
+    }
+
+    /// 完了応答の前に壊れた行が来た `create_file` のセッションは、プールへ戻らない（#2908）。
+    ///
+    /// 落ちる条件: 壊れたセッションが戻り、次の MKD が前の `226` を読んで失敗する。
+    #[test]
+    fn broken_reply_to_create_file_does_not_return_the_session_to_the_pool() {
+        let server = scripted_server();
+        let dir = tempfile::tempdir().unwrap();
+        let pool = mock_pool(&server, dir.path());
+        let provider = mock_provider(dir.path());
+
+        let result =
+            pool.with_session_write(|s| provider.create_file(s, Path::new("/"), "broken.txt"));
+        assert_io_kind(result, std::io::ErrorKind::InvalidData);
+        pool.with_session_write(|s| provider.create_dir(s, Path::new("/d")))
+            .expect("新しい接続の MKD は成功する");
+        assert_eq!(server.connections(), 2);
+    }
+
+    /// 完了応答の前に壊れた行が来た RNTO のセッションも、プールへ戻らない（#2908）。
+    ///
+    /// 落ちる条件: 壊れたセッションが戻り、次の MKD が前の `250` を読んで失敗する。
+    #[test]
+    fn broken_reply_to_rename_does_not_return_the_session_to_the_pool() {
+        let server = scripted_server();
+        let dir = tempfile::tempdir().unwrap();
+        let pool = mock_pool(&server, dir.path());
+        let provider = mock_provider(dir.path());
+
+        let result =
+            pool.with_session_write(|s| provider.rename(s, Path::new("/a.txt"), "broken.txt"));
+        assert_io_kind(result, std::io::ErrorKind::InvalidData);
+        pool.with_session_write(|s| provider.create_dir(s, Path::new("/d")))
+            .expect("新しい接続の MKD は成功する");
+        assert_eq!(server.connections(), 2);
+    }
+
+    /// 完全な失敗応答（`426`）は同期を崩さないので、セッションは戻る（#2908）。
+    ///
+    /// 落ちる条件: `UnexpectedResponse` まで壊れた扱いにする（判定が広すぎて毎回再接続する）。
+    #[test]
+    fn complete_failure_reply_keeps_the_session() {
+        let server = scripted_server();
+        let dir = tempfile::tempdir().unwrap();
+        let pool = mock_pool(&server, dir.path());
+        let provider = mock_provider(dir.path());
+
+        let result =
+            pool.with_session_write(|s| provider.create_file(s, Path::new("/"), "aborted.txt"));
+        assert!(result.is_err(), "426 は失敗として返る");
+        pool.with_session_write(|s| provider.create_dir(s, Path::new("/d")))
+            .expect("同じセッションの MKD は成功する");
+        assert_eq!(server.connections(), 1);
+    }
+
+    /// 壊れたセッションには、以後のコマンドを送らない（#2908）。
+    ///
+    /// 落ちる条件: `run` が壊れたセッションでもコマンドを送る（サーバーの命令列に MKD が載る）。
+    #[test]
+    fn broken_session_sends_no_further_commands() {
+        let server = scripted_server();
+        let dir = tempfile::tempdir().unwrap();
+        let provider = mock_provider(dir.path());
+        let session = provider
+            .connect(
+                &mock_profile(server.port),
+                Some(&mock_credential()),
+                Duration::from_secs(5),
+            )
+            .expect("モックへ接続できる");
+
+        let result = provider.create_file(&session, Path::new("/"), "broken.txt");
+        assert_io_kind(result, std::io::ErrorKind::InvalidData);
+        assert!(!provider.is_reusable(&session));
+        let result = provider.create_dir(&session, Path::new("/d"));
+        assert_io_kind(result, std::io::ErrorKind::NotConnected);
+        assert!(
+            !server.commands_of(0).iter().any(|c| c.starts_with("MKD")),
+            "壊れたセッションへ MKD を送ってはならない: {:?}",
+            server.commands_of(0)
+        );
     }
 }
