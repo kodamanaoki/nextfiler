@@ -17,7 +17,7 @@ is merged (§3.4).
 | --- | --- | --- | --- |
 | D1 | #2593 | This policy, the [glossary](../glossary.md), the English catalog's term fixes, and the guards in §6 | — |
 | D2 | #2594 | User-facing text: `README.md`, `docs/user/**`, `packaging/README.dist.md`, `SECURITY.md`, `CONTRIBUTING.md`, and the headings that `src/third_party_licenses.rs` writes into `THIRD-PARTY-NOTICES.md` | 11 Markdown files (6 in `docs/user`), about 4,000 lines |
-| D3 | #2595 | `docs/dev/**` | 64 files (all of `docs/dev` except this policy and the glossary), about 38,000 lines |
+| D3 | #2595 | `docs/dev/**` | 64 files (all of `docs/dev` except this policy and the glossary), about 38,000 lines; done in #2854–#2858, which also dropped the Markdown half of the Japanese spelling tables (§2) |
 | D4 | #2596 | Comments (including doc comments) and non-catalog string literals (§3.3) in `src/`, `tests/`, `build.rs`, `Cargo.toml`, `packaging/*.ps1`, `.github/workflows/*.yml` | 125,000 Japanese comment lines; split per §5 |
 | D5 | #2597 | Commit messages, PR bodies, Issues, `.github/ISSUE_TEMPLATE/*`, and the operating rules in `guide.md` | — |
 | D6 | #2598 | The agent configuration under `.claude/` (not tracked by this repository) | — |
@@ -41,9 +41,11 @@ steps start from the English text that D2–D4 produce.
 - **Test data that is Japanese on purpose**: file names, archive entries, search queries and
   other inputs that exercise non-ASCII handling, migemo, IME-related paths or the Japanese
   catalog. Only the *messages* around them (assertion text, comments) are translated.
-- **The Japanese spelling tables** `JA_TERMS` / `JA_DOC_TERMS` in `src/infrastructure/i18n.rs`
-  and the checks built on them. Once D2/D3 leave no Japanese Markdown, their Markdown half checks
-  nothing; D3 decides whether to narrow them to the catalog or drop that half.
+- **The Japanese spelling table** `JA_TERMS` in `src/infrastructure/i18n.rs` and its check of the
+  ja catalog. Once D2/D3 left no Japanese Markdown, the Markdown half of the check had nothing left
+  to read but the glossary's Japanese column, which `tests/glossary_test.rs` already binds to the ja
+  catalog; D3 (#2858) therefore dropped that half, and with it `JA_DOC_TERMS`, the table of terms
+  that only documents and code used.
 - **The Japanese column of the glossary.**
 - **History**: existing commits, Issues, PRs and review comments (§3.2).
 
@@ -140,7 +142,7 @@ same PR as the translation of the document they read:
 
 | Test | Reads |
 | --- | --- |
-| `tests/user_docs_test.rs` | `docs/user/**`, `README.md`, every Markdown file (spelling) |
+| `tests/user_docs_test.rs` | `docs/user/**`, `README.md`, every Markdown file (links and anchors) |
 | `tests/settings_category_doc_test.rs` | the settings category tree and panel table |
 | `tests/publishing_test.rs` | `README.md`, `CONTRIBUTING.md`, `SECURITY.md`, `THIRD-PARTY-NOTICES.md` |
 | `tests/architecture_dependency_doc_test.rs` | `docs/dev/architecture.md` |
@@ -233,7 +235,11 @@ catalog and the glossary in the same PR.
 `tests/english_docs_test.rs` checks every tracked Markdown file. A file must not contain Japanese
 unless it is listed in `PENDING_JA` — the documents that D2/D3 have not translated yet. A listed
 file that no longer contains Japanese also fails, so the list can only shrink, and D2/D3 remove
-entries as they go. The glossary is exempt because its Japanese column is the point of it.
+entries as they go; it has been empty since D3 finished (#2858). The glossary is exempt because its
+Japanese column is the point of it, and so are the documents listed in `JAPANESE_BY_DESIGN` with
+the reason their Japanese is data (§2). A document that is English except for a few Japanese
+literals (such as the shell text quoted in `commands.md`) is listed in `JAPANESE_LITERALS`
+instead, which allows only those literals and keeps the rest of the file under the check.
 
 The same test also checks the GitHub Issue templates under `.github/ISSUE_TEMPLATE/`, which are
 not Markdown: from D5 (#2597) on they must not contain Japanese, with no pending list.

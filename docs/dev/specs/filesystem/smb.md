@@ -170,7 +170,7 @@ shown as a listing enumeration failure, and the displayed location is not droppe
 (the SMB redirector). To re-establish it by hand, use "Reconnect" in the connection management dialog (§2.2).
 
 - Continuing an operation through a transient network error is limited to the reader of an archive over the network and the writing of the extraction destination
-  (reopen and continue from where it left off. #2074 / #2081 in [commands.md](../operations/commands.md)). The connection is not re-established.
+  (reopen and continue from where it left off. #2074 / #2081 in [commands.md](../operations/commands.md#extract)). The connection is not re-established.
 - Failing without waiting for the OS timeout when the server does not respond applies only to the routes that have the pre-check of §8.2
   (listing enumeration, the automatic connection of a UNC, argv). It does not apply to jobs such as copying or to reading for the preview. Also, because the reachable
   decision is cached for 30 seconds (§8.1), right after a disconnection even a listing may slip through.

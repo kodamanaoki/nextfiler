@@ -340,7 +340,7 @@ the whole band is drawn as **an island that looks the same as the input field** 
 When the string confirmed in `Edit` mode matches the `alias` of `[[user_commands]]` (#1344), that registration is
 launched. It is the equivalent of Total Commander's Alias: typing `np` and pressing `Enter` opens the editor
 (it is confirmed by keystroke rather than chosen from a list. The rules of aliases are in
-[commands.md](../operations/commands.md) (the "User commands" section)).
+[commands.md](../operations/commands.md#user-defined-commands-1344)).
 
 ### 10.1 Conditions for launching (suppressing misfires)
 
@@ -747,7 +747,7 @@ An alias is the optional item `RegisteredFolder.alias: Option<String>` of a book
 
 ## 13. Go to place (#1425)
 
-`OmnibarMode::Go`, opened by the command `go-to-place` (alias `places` / `jump`, Navigation, listed in the palette). It merges bookmarks, Pinned, drives, standard folders and visit history into a single candidate list, and narrows it down to move. The container is the same Omnibar drop-down as the tab list (`Tabs`, #1392), the pure model is [`goto_list.rs`](../../../../src/presentation/windows/window_state/goto_list.rs), and the collection of candidate sources and the confirmation are handled by `activate_go` / `gather_go_sources` / `on_go_query_changed` / `execute_selected_go` / `deactivate_go` of `omnibar_controller.rs`. The description of the command is in [commands.md](../operations/commands.md) (the "Go to place" section).
+`OmnibarMode::Go`, opened by the command `go-to-place` (alias `places` / `jump`, Navigation, listed in the palette). It merges bookmarks, Pinned, drives, standard folders and visit history into a single candidate list, and narrows it down to move. The container is the same Omnibar drop-down as the tab list (`Tabs`, #1392), the pure model is [`goto_list.rs`](../../../../src/presentation/windows/window_state/goto_list.rs), and the collection of candidate sources and the confirmation are handled by `activate_go` / `gather_go_sources` / `on_go_query_changed` / `execute_selected_go` / `deactivate_go` of `omnibar_controller.rs`. The description of the command is in [commands.md](../operations/commands.md#go-to-place).
 
 ### 13.1 Candidate sources and order
 

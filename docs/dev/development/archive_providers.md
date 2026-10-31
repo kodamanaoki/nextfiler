@@ -151,7 +151,7 @@ There are three reasons.
    With `reopen` + `seek` on the same NAS everything could be read, so it is a momentary disconnection, not a disconnect). A `File` has to keep using the failed
    handle, but for a code that matches `is_transient_network_error`, `ArchiveSource` reopens, `seek`s to the logical position,
    and redoes the same operation. The user-facing rule for the number of attempts and the interval is written in
-   [the "Extract" section of commands.md](../specs/operations/commands.md) (it is not duplicated here). **Whether the file that was reopened is the same file is checked not by path but by identity** (#2102. It is compared with the `SourceFileId` of the first handle,
+   [the "Extract" section of commands.md](../specs/operations/commands.md#extract) (it is not duplicated here). **Whether the file that was reopened is the same file is checked not by path but by identity** (#2102. It is compared with the `SourceFileId` of the first handle,
    and if they differ it stops treating the failure as transient and aborts. On a FS where identity cannot be obtained it does not compare).
 2. **Record where a failure came from.** std folds os error 59 into `ErrorKind::Uncategorized`, so
    the kind alone cannot tell "the archive is corrupt" from "a failure on the environment side". The reader records its own failures in
@@ -468,7 +468,7 @@ always returns `None`. `test_read_only_operations_return_none` guards "formats w
 Write commands (delete, rename, new folder, paste, and so on) are blocked **before they run** when this `as_writable()` is
 `None` (the menu is grayed out, and running one from a key binding gives a warning toast).
 The rule and the list of target commands are in
-[the "Read-only locations" section of commands.md](../specs/operations/commands.md).
+[the "Read-Only Locations" section of commands.md](../specs/operations/commands.md#read-only-locations).
 The decision looks only at the capability (`as_writable()`) and does not branch on "is it an archive?", so when ZIP became
 writable, the write commands went through without any change on the UI side.
 
@@ -529,7 +529,7 @@ the create side has an enum `ArchiveFormat` (`src/domain/archive_format.rs`) (#8
 have no means of writing and are not in `ArchiveFormat`.
 
 The formats that can be created and extracted are the seven ZIP / 7z / TAR / TAR+gzip / TAR+bzip2 / TAR+xz / TAR+zstd, and
-for the list see [the "Compress" section of commands.md](../specs/operations/commands.md). When adding a format, add one line to the macro invocation of `ArchiveFormat` and fill in the
+for the list see [the "Compress" section of commands.md](../specs/operations/commands.md#compress). When adding a format, add one line to the macro invocation of `ArchiveFormat` and fill in the
 `match` of `compress_items` and `extract_items` (`ALL` and the UI choices are generated from it). **Do not add a format to the create side alone when the read side has no provider**
 — the round-trip test in `archive.rs` loops over `ArchiveFormat::ALL` and verifies that what was written can be read back with the corresponding provider, so
 it would no longer compile. The alias extensions you add with `| "alias"` in the macro must also be **only spellings that the browsing side accepts**

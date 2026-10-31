@@ -42,10 +42,10 @@ application. It is serialized to and deserialized from TOML directly.
 | `keyboard_layout` | `Option<String>` | The layout that selects the layout differences of the default key bindings (`"jis"` / `"us"`; an unknown value is JIS). With `None` it is determined and saved on the first launch, and from then on the saved value is followed (#1529). See [keyboard.md § Customizing key bindings](keyboard.md#customizing-key-bindings-41) |
 | `incremental_search` | `Option<IncrementalSearchConfig>` | The modifier keys that start incremental search (`forward` / `backward` in `[incremental_search]`; a combination of `Ctrl` / `Alt` / `Shift`, or `"none"`. When unset they are `Shift` / `Ctrl+Shift`; #2585 moved the forward default from `Ctrl`). The reserved band follows it (#1380). See [incremental_search.md § Configuring the start modifier keys](incremental_search.md#setting-the-start-modifier-keys-1380). The `match_mode` of the same section selects the match method (`"prefix"` prefix match, the default / `"substring"` substring match) (#1469, [§ Configuring the match method](incremental_search.md#setting-the-match-mode-1469)) |
 | `zip_filename_encoding` | `Option<u32>` | The Windows code page number used to decode entry names of an archive (the default unless the format declares its own default). See [1.3](#13-initial-determination-of-zip_filename_encoding) |
-| `last_compress_format` | `Option<String>` | The archive format chosen last in the compress command (`"zip"` / `"7z"` / `"tar"` / `"tar.gz"` / `"tar.bz2"` / `"tar.xz"` / `"tar.zst"`). Used for the next initial selection. Unset and unknown values are treated as ZIP. It is not shown in the settings dialog, and is updated each time a compression is run. See [the Compress section of commands.md](commands.md) |
-| `last_compress_level` | `Option<String>` | The compression level chosen last in the compress command (`"store"` / `"fastest"` / `"fast"` / `"normal"` / `"good"` / `"best"`). Used for the next initial selection. Unset and unknown values are treated as "Normal". It is not remembered separately for each format. It is not shown in the settings dialog, and is updated each time a compression is run in a format that offers a level. See [the Compress section of commands.md](commands.md) |
-| `last_create_dir_enter_created` | `Option<bool>` | Whether the check box was checked last time in the new folder command ("Open this folder after creating it"). Used for the next initial value. Unset is false = stay where the folder was created, as before. It is not shown in the settings dialog, and is updated only when the value changes as a result of creating a folder. See [the "Enter the created folder" section of commands.md](commands.md) |
-| `last_extract_skip_single_root` | `Option<bool>` | Whether the check box was checked last time in the extract command ("If the contents are a single folder, do not create that level"). Used for the next initial value. Unset is false = create the level, as before. It is not shown in the settings dialog, and is updated only when the value changes as a result of an extraction. **Whether an archive can be stripped is decided on the extraction side**, so what is stored here is only the user's intent. See [the Extract section of commands.md](commands.md) |
+| `last_compress_format` | `Option<String>` | The archive format chosen last in the compress command (`"zip"` / `"7z"` / `"tar"` / `"tar.gz"` / `"tar.bz2"` / `"tar.xz"` / `"tar.zst"`). Used for the next initial selection. Unset and unknown values are treated as ZIP. It is not shown in the settings dialog, and is updated each time a compression is run. See [the Compress section of commands.md](commands.md#compress) |
+| `last_compress_level` | `Option<String>` | The compression level chosen last in the compress command (`"store"` / `"fastest"` / `"fast"` / `"normal"` / `"good"` / `"best"`). Used for the next initial selection. Unset and unknown values are treated as "Normal". It is not remembered separately for each format. It is not shown in the settings dialog, and is updated each time a compression is run in a format that offers a level. See [the Compress section of commands.md](commands.md#compress) |
+| `last_create_dir_enter_created` | `Option<bool>` | Whether the check box was checked last time in the new folder command ("Open this folder after creating it"). Used for the next initial value. Unset is false = stay where the folder was created, as before. It is not shown in the settings dialog, and is updated only when the value changes as a result of creating a folder. See [the "Enter the Created Folder" section of commands.md](commands.md#enter-the-created-folder) |
+| `last_extract_skip_single_root` | `Option<bool>` | Whether the check box was checked last time in the extract command ("If the contents are a single folder, do not create that level"). Used for the next initial value. Unset is false = create the level, as before. It is not shown in the settings dialog, and is updated only when the value changes as a result of an extraction. **Whether an archive can be stripped is decided on the extraction side**, so what is stored here is only the user's intent. See [the Extract section of commands.md](commands.md#extract) |
 | `batch_rename_presets` | `Option<Vec<BatchRenamePresetConfig>>` | The named presets of the batch rename dialog (array order = drop-down order = saved order). It is not shown in the settings dialog, and is updated only when a preset is saved or deleted in the dialog. See [1.22](#122-batch-rename-presets-batch_rename_presets) |
 | `mark_pattern_presets` | `Option<Vec<MarkPatternPresetConfig>>` | The named presets of Mark by Pattern (`G`) (array order = popup order = saved order). See [1.25](#125-mark-pattern-presets-mark_pattern_presets) |
 | `saved_filters` | `Option<Vec<SavedFilterConfig>>` | The named presets of the savable filter (array order = order of the list in the settings panel = saved order). See [1.33](#133-saved-filter-presets-saved_filters) |
@@ -236,7 +236,7 @@ For the details of the data model and the UI see the [bookmarks specification](r
 #### TabDecorationEntry
 
 One entry of the tab color and custom name (#1437). It applies to all the tabs that open the same
-`path` ([the "Rename Tab / Tab Color" section of commands.md](commands.md)).
+`path` ([the "Rename Tab / Tab Color" section of commands.md](commands.md#rename-tab--tab-color)).
 
 | Field | Type | Description |
 | --- | --- | --- |
@@ -314,7 +314,7 @@ hard-coded default**. `AppConfig` has resolve / update helpers for each item.
   `apply_view_properties_to` replaces the whole entry (in a subtree-wide application, so that an item
   unset = `None` in the starting folder is also made `None` in the descendants, bringing them to the
   same upper fallback).
-- `clear_folder_view` **deletes the whole entry** of one folder ([the "Reset view settings to default" section of commands.md](commands.md)).
+- `clear_folder_view` **deletes the whole entry** of one folder ([the "Reset View Settings for This Folder" section of commands.md](commands.md#reset-view-settings-for-this-folder)).
   It does not write `None` back item by item because the sentinel `"none"` of `group_role` is a
   state different from "no key", and leaving the key would not return it to the global default. An
   empty `folder_views` is collapsed to `None` — unlike `pinned_folders`, "not yet seeded" and
@@ -348,7 +348,7 @@ code page (`GetACP()`), writes it to this field, and saves it to the settings fi
 the saved value is used. Examples: `932` (CP932/Shift-JIS), `1252` (Windows-1252), `65001` (UTF-8).
 
 This value is used by **both browsing (the listing when an archive is opened as `archive://`) and
-extraction ([the Extract section of commands.md](commands.md))**. If it were given to only one of
+extraction ([the Extract section of commands.md](commands.md#extract))**. If it were given to only one of
 them, the names shown in the listing and the file names that are extracted would disagree for the
 same archive (#1283).
 
@@ -360,7 +360,7 @@ physical path of the target archive on each call and look up this one place by t
 answers always agree.
 
 This setting is **the default when there is no override**. An override for a single archive can be
-set from [the "Specify the archive character encoding" section of commands.md](commands.md), and it
+set from [the "Pick Archive File Name Encoding" section of commands.md](commands.md#pick-archive-file-name-encoding), and it
 lasts only for the session and is not left in this file.
 
 **When a format declares its own default, that takes priority over this setting** (#1633). The
@@ -527,7 +527,7 @@ commands = ['"C:\tools\binviewer.exe"']
 - When it does not launch (not registered, a folder, non-local, no matching row, command line length
   exceeded), instead of doing nothing it tells the reason with a toast. **The wording differs for each
   reason** — the place to go to fix it is different, so folding them would give guidance that does
-  not match the facts. For details see [the "View" section of the command specification](commands.md).
+  not match the facts. For details see [the "Open in Viewer" section of the command specification](commands.md#open-in-viewer).
 
 #### Why the container of the dispatch is `[viewer]` (#1384 / #1358)
 
@@ -560,13 +560,13 @@ settings dialog.
 | `name` | `Option<String>` | The display name shown in the launcher. A registration with it blank is not listed |
 | `alias` | `Option<String>` | An English word name for naming the command from the command palette and `[keybindings]` (#1344). Unset means launcher only |
 | `program` | `Option<String>` | The path of the executable, or a name on PATH. Exactly one of this and `steps` (#1536); a registration with both empty or both present is not listed |
-| `args` | `Option<String>` | The argument template (macros and `%NAME%` environment variables can be used; for the list see [the command specification](commands.md)). Unset or blank means "no arguments" |
+| `args` | `Option<String>` | The argument template (macros and `%NAME%` environment variables can be used; for the list see [the command specification](commands.md#user-commands)). Unset or blank means "no arguments" |
 | `working_dir` | `Option<String>` | The template of the working directory (macros and environment variables can be used). Unset or blank is the same as NextFiler's |
 | `patterns` | `Option<String>` | The file name pattern of the targets for which this registration is listed (#1358). Unset or blank means always listed. It is written the same way as `patterns` of `[[viewer.rules]]` |
 | `when` | `Option<String>` | The condition of the targets for which this registration is listed (#1736). The search token grammar of `ItemCondition` (`type:image` / `size:>1MB` / `attr:hidden` / `after:` and so on). A separate field from `patterns`, combined with AND. Unset or blank means always listed |
 | `context_menus` | `Option<Vec<String>>` | The right-click menus in which this registration is listed (#1440 / #1735). `"item"` (on an item of the list) / `"background"` (the blank area of the list) / `"tree"` (the folder tree). Unset or an empty array means launcher only |
 | `per_item` | `Option<bool>` | Launch once for each checked item (#1345). Unset or `false` launches only once, as before |
-| `steps` | `Option<Vec<String>>` | A sequence of built-in command names to run in order instead of an external program (#1536). Exactly one of this and `program`. The names are resolved all at once at launch, and if even one cannot be found, nothing is started. See [the "Sequence of built-in commands (#1536)" section of the command specification](commands.md) |
+| `steps` | `Option<Vec<String>>` | A sequence of built-in command names to run in order instead of an external program (#1536). Exactly one of this and `program`. The names are resolved all at once at launch, and if even one cannot be found, nothing is started. See [the "Sequences of Built-in Commands (#1536)" section of the command specification](commands.md#sequences-of-built-in-commands-1536) |
 
 ```toml
 [[user_commands]]
@@ -594,7 +594,7 @@ when = "type:image size:<10MB"
   (doing so causes double quoting). The literal parts of the template are not enclosed, so a spelling
   such as `--input=$F` does not break either. The convention differs from the viewer
   ([1.6](#16-viewer-viewer)), which is "one prefix, quoting is the user's responsibility".
-- For the macros that can be used, see [the "User commands" section of the command specification](commands.md).
+- For the macros that can be used, see [the "User commands" section of the command specification](commands.md#user-commands).
   `$$` is `$` itself, and an unknown spelling (such as `$JAVA_HOME`) passes through as a literal.
 - A registration without a display name, and a registration that does not have exactly one of an
   executable and `steps` (`is_runnable`), are dropped by `AppConfig::user_commands()` (the settings
@@ -605,7 +605,7 @@ when = "type:image size:<10MB"
   commands, and a key can be assigned to it from `[keybindings]` (#1344). For the convention of the
   word form, the priority when it collides with a built-in command, and the mechanism by which key
   bindings follow reordering, see
-  [the "User-defined commands (#1344)" section of the command specification](commands.md).
+  [the "User-Defined Commands (#1344)" section of the command specification](commands.md#user-defined-commands-1344).
   A value whose word form is outside the convention, or one that collides with a built-in, is not
   adopted and falls to `log::warn!` (the settings dialog gives the reason when typing and refuses
   it).
@@ -652,7 +652,7 @@ when = "type:image size:<10MB"
   - **A launch named by an alias or a key binding is not narrowed** (handled the same as
     `patterns`).
 - Only when launched from `"tree"`, **the target of the macros is the right-clicked node, not the
-  list** (#1735). For details see [the "User commands" section of the command specification](commands.md).
+  list** (#1735). For details see [the "User commands" section of the command specification](commands.md#user-commands).
 - A registration that has `per_item` is launched **once for each checked item** (#1345). In each run
   `$F` / `$N` / `$MF` point to that one item only, and `$D` / `$O` are kept fixed (the opposite-pane
   item macros of the `$OF` family, `$MO`, `$I` and `$~` are also kept fixed, #1537). It is meant for
@@ -1237,8 +1237,7 @@ Implementation: `src/application/name_sort.rs` (the rule and the run-time flag),
 
 ### 1.13 Quick filter and always hidden (filter)
 
-The handling of "Up" during the [quick filter](commands.md) (`/`) (#1442; the "Quick filter" section
-of commands.md), and the always-hidden patterns shared by all folders (#1457). A settings file with
+The handling of "Up" during the [instant filter](commands.md#instant-filter) (`/`) (#1442), and the always-hidden patterns shared by all folders (#1457). A settings file with
 no such section is treated as the default for both (a single press moves to the parent folder, as
 before, and no always-hidden patterns).
 
@@ -1259,8 +1258,8 @@ held_scopes_operations = true
   and the number of levels moved are no longer one to one, so it is an opt-in that leaves the current
   feel of operation unchanged (the same judgment as the dimming `panes`). There is an ON/OFF check box
   in "Navigation > Cursor" of the settings dialog.
-- The target is the route called as ["Up"](commands.md) (`BackSpace`, and the "Up" button of the
-  command bar; the "Go to parent directory" section of commands.md). Opening the `..` row with
+- The target is the route called as ["Up"](commands.md#go-to-parent-directory) (`BackSpace`, and the "Up" button of the
+  command bar). Opening the `..` row with
   Enter / double-click, and the spring transition of a drag dwell, **move as they are even during a
   filter**. For the former, the target row has been chosen by looking at it, so there is no point in
   making it two steps; for the latter, if one cannot spring to `..` during a filter, the means of
@@ -1298,7 +1297,7 @@ held_scopes_operations = true
   the new filter the next time they are collapsed and opened (re-fetching all visible nodes would
   collapse the tree up to the top).
 - **The temporary suspension is session-only and is not saved** (`GlobalHideState::suspended`). For
-  the command that toggles it, see [commands.md](commands.md).
+  the command that toggles it, see [commands.md](commands.md#suspend-always-hidden-patterns).
 - **`held_scopes_operations` is off by default.** It is an opt-in that makes the matching word of a
   held filter also apply to a copy / move with a folder selected and to the descendant computation of
   folder size (#2229). When turned on, in a transfer made while a held filter is still applied, files
@@ -1355,7 +1354,7 @@ on_folder_gone = "close-tab"
   would make a larger folder look "still small" and slip past the threshold).
 - **The pattern of `excludes` points at a folder, and excludes that folder itself and everything under
   it.** `*` / `?` / `[...]` can be used, and the way they are read is shared with the masks of
-  [batch rename](commands.md) (the "Batch rename" section of commands.md) and of the quick filter.
+  [batch rename](commands.md#batch-rename) and of the quick filter.
   Case is not distinguished, and whether there is a trailing `\` does not matter. For UNC, the
   ancestors cannot be traced back with only the server name (`\\server\share` is the root), so to
   exclude per server, write `\\server\*`.
@@ -1537,8 +1536,7 @@ remember_cursor_positions = true
   area to the right of the last column are also `None` in the hit test, and the latter is handled
   first by collapsing / expanding ([group display in listview.md](../ui/listview.md)). It does not
   work in the tree view.
-- What is called is the same `navigate_go_up` as ["Up"](commands.md) (the "Go to parent directory"
-  section of commands.md). It is not `navigate_go_up_ignoring_filter`, which is used by Enter /
+- What is called is the same `navigate_go_up` as ["Up"](commands.md#go-to-parent-directory). It is not `navigate_go_up_ignoring_filter`, which is used by Enter /
   double-click on the `..` row, so if `filter` ([1.13](#113-quick-filter-and-always-hidden-filter)) is on, the
   first press during narrowing is spent on clearing the filter. The blank area is not a target chosen
   by looking at it, so it is not put on the "always move" side.
@@ -1728,7 +1726,7 @@ section).
 | `preserve_dir_timestamps` | `Option<bool>` | Whether to restore the **modification time** of the folders that were carried to the same time as the source. `None` / unset and `false` are disabled (default, current behavior = the time the contents were written) |
 | `unattended` | `Option<String>` | The default behavior for a same-name conflict (unattended mode). `"off"` (default, current behavior = ask every time) / `"overwrite"` / `"skip"` / `"keep-both"` / `"newer"` (keep the newer one) |
 | `timestamp_tolerance_secs` | `Option<u32>` | The tolerance (seconds) within which modification times are regarded as "the same time" in a comparison. `None` / unset is **2 seconds**, and `0` is a strict comparison. Clamped to 0 to 86400 (1 day) when read |
-| `flatten_separator` | `Option<String>` | The separator character used when [Copy / Move with Folders Flattened](commands.md) concatenates the location into the name (the "Copy flattened / Move flattened" section of commands.md). `None` / unset is `"_"`. It must be **one character usable in a file name**, and an empty string, two or more characters, `\ / : * ? " < > \|`, and control characters all fall to the default |
+| `flatten_separator` | `Option<String>` | The separator character used when [Copy / Move with Folders Flattened](commands.md#copy-flattening-folders--move-flattening-folders) concatenates the location into the name (the "Copy flattened / Move flattened" section of commands.md). `None` / unset is `"_"`. It must be **one character usable in a file name**, and an empty string, two or more characters, `\ / : * ? " < > \|`, and control characters all fall to the default |
 | `parallel_transfers` | `Option<bool>` | Whether to run operations between unrelated destinations (copy / move / duplicate / compress / extract) at the same time. `None` / unset and `false` are disabled (default, current behavior = one at a time) |
 | `verify_after_copy` | `Option<bool>` | (The default of) whether to re-read the source and the destination after a copy and compare them with SHA-256. `None` / unset and `false` are disabled (default, current behavior = no verification) |
 | `verify_after_move` | `Option<bool>` | (The default of) whether, for a move across file systems or across volumes, to re-read the source and the destination before deleting the source and compare them with SHA-256 (#2621). `None` / unset and `false` are disabled (default, current behavior = no verification) |
@@ -1768,15 +1766,14 @@ clipboard_history_size = 15
   must not fall to the side of "rewriting the permissions without anyone knowing" (the same
   convention as `theme.backdrop` #1421). Case is also distinguished, so `"Preserve"` becomes the
   default.
-- The range in which it takes effect is as written in [Copy](commands.md) / [Move](commands.md) (the
-  "Copy" and "Move" sections of commands.md), and is limited to **the top-level items transferred,
+- The range in which it takes effect is as written in [Copy](commands.md#copy) / [Move](commands.md#move), and is limited to **the top-level items transferred,
   items that were not overwritten, and a source and a destination on the same local volume**. Of
   course clouds / connection file systems are out, and **an SMB share is out of scope even if it has
   NTFS as its backing** (the judgment is by a match of the volume GUID, and a path on the network has
   no GUID). Between different volumes is also out of scope, which is the range that #1589 leaves
   unverified.
 - A move adjusted with `move_acl = "reinherit"` also **gets its permissions back with
-  [Undo](commands.md)** (the "Undo" section of commands.md). The values to restore are those recorded
+  [Undo](commands.md#undo)**. The values to restore are those recorded
   at the time of transfer, and even if the setting is changed later, that move is restored as
   recorded.
 - The setting is **read every time a transfer is submitted** (`ConfigStore::load`). It takes effect
@@ -1809,8 +1806,7 @@ clipboard_history_size = 15
 - **Under a reparse point (junction / symbolic link) is out of scope.** The scan of the source does
   not descend into links by the same rule as #1516, so a destination folder created by the shell
   duplicating the entity at the link target stays at the transfer time.
-- **It does not apply to [Duplicate](commands.md) or [Folder Sync](commands.md)** (the "Duplicate" and
-  "Folder sync" sections of commands.md). Duplicate is a separate route, `duplicate_item`, and sync is
+- **It does not apply to [Duplicate](commands.md#duplicate) or [Folder Sync](commands.md#synchronize-folders)**. Duplicate is a separate route, `duplicate_item`, and sync is
   a separate operation with its own confirmation flow.
 - **This setting is for folders only. There is no setting for the modification time of files**
   (#1827. A local native transfer has always had the OS preserve it, and the cross-FS streaming route
@@ -1818,7 +1814,7 @@ clipboard_history_size = 15
   copying from a cloud or an archive to local does not lose the file's dates. The same is true for
   folder sync. However, as with folders, this holds **only when the destination accepts changing the
   time**, and a server-side transfer completed within the same cloud is not specified, as stated in
-  [Copy](commands.md) (the "Copy" section of commands.md).
+  [Copy](commands.md#copy).
 - The collection routes divide into three by the nature of the destination FS. In every case **the
   write-back is after everything underneath has been written**, and the convention for applying it is
   common.
@@ -1843,11 +1839,10 @@ through without showing a confirmation dialog**. There are four choices, "Overwr
 both" and "Keep the newer one", and the default `"off"` is the current behavior of asking every time.
 
 - **It applies to copy and move, and up to Redo.** It is not applied to the restoring transfer of
-  [Undo](commands.md) (the "Undo" section of commands.md) — something at the restore destination means
+  [Undo](commands.md#undo) — something at the restore destination means
   "the operation to be undone had overwritten it", and silently handling that by the policy of the
   setting would make the undo a second destruction. It also does not apply to
-  [Duplicate](commands.md), [Folder Sync](commands.md) and [Extract](commands.md) (the "Duplicate",
-  "Folder sync" and "Extract" sections of commands.md) (sync has its own confirmation flow and is a
+  [Duplicate](commands.md#duplicate), [Folder Sync](commands.md#synchronize-folders) and [Extract](commands.md#extract) (sync has its own confirmation flow and is a
   separate route for the same reason as `preserve_dir_timestamps`).
 - **An unknown spelling falls to `"off"`.** A typo must not fall to the side of "overwriting without
   anyone knowing" (the same convention as `copy_acl`).
@@ -1910,7 +1905,7 @@ both" and "Keep the newer one", and the default `"off"` is the current behavior 
 - **Items that were not carried are shown in a list at completion** (#1904). Unattended mode, in
   exchange for "not stopping at confirmation", becomes practical only when paired with **a means of
   checking afterwards what was not carried**. For details see
-  [the "Copy" section of commands.md](commands.md).
+  [the "Copy" section of commands.md](commands.md#copy).
 - As with `copy_acl`, the setting is **read every time a transfer is submitted**. There is a combo box
   in "Confirmations > Unattended" of the settings dialog.
 - **Overriding for a single transfer** (#2017). The "Conflict" combo of the copy / move destination
@@ -1949,12 +1944,11 @@ same time"**. `None` (unset) is **2 seconds**, and `0` is a strict comparison. I
 86400 (1 day) when read.
 
 - **It takes effect in three places.**
-    - "Newer than the opposite pane" in [Mark by Folder Comparison](commands.md) (the "Mark by folder
-      comparison" section of commands.md)
-    - The difference judgment of [Folder Sync](commands.md) (it passes through the same index as the
-      comparison marks) (the "Folder sync" section of commands.md)
-    - The "newer" mark that the [overwrite confirmation dialog](commands.md) puts on the modification
-      time row (the "Copy" section of commands.md)
+    - "Newer than the opposite pane" in [Mark by Folder Comparison](commands.md#mark-by-folder-comparison)
+    - The difference judgment of [Folder Sync](commands.md#synchronize-folders) (it passes through the same index as the
+      comparison marks)
+    - The "newer" mark that the [overwrite confirmation dialog](commands.md#copy) puts on the modification
+      time row
 - **It does not apply to the "Keep the newer one" of unattended mode.** A transfer between local
   locations entrusts this policy to `FOFX_KEEPNEWERFILE`, and it is Windows that compares the times,
   with no means of passing a tolerance. Loosening only here would make **the same setting and the same
@@ -1989,7 +1983,7 @@ and comparison), `src/application/folder_compare.rs` (`FolderIndex` holds the va
 Settings for the feature that replaces the normal deletion on storage locations without a Recycle Bin
 (SFTP / FTP, WebDAV, S3, and local shares, network drives and removable media) with setting items
 aside into `virtual-trash\` next to the exe. The mechanism is in
-[the deletion section of commands.md](commands.md), and the record is in
+[the deletion section of commands.md](commands.md#delete), and the record is in
 [undo_redo.md](../../architecture/undo_redo.md#virtual-trash-1434).
 
 - `virtual_trash_days` is the number of days to keep. Each time something is set aside, only the
@@ -2047,11 +2041,11 @@ large-capacity media, that the byte sequence that reached the destination is the
 
 - **The default is off.** It takes time for the re-reading (roughly the time to read the target twice).
 - This value is the **default**, and becomes the initial value of the "Verify after copying" check box
-  of the destination input dialog ([Copy](commands.md), the "Copy" section of commands.md). The check
+  of the destination input dialog ([Copy](commands.md#copy)). The check
   takes effect for that one transfer only and is not written back to the settings. A transfer that does
   not go through the dialog (drag and drop, paste, transfer to a bookmark) stays at the value of the
   setting.
-- **This key applies only to copy and its [Redo](commands.md)** (the "Redo" section of commands.md).
+- **This key applies only to copy and its [Redo](commands.md#redo)**.
   The restoring transfer of duplicate, folder sync, extract and Undo is not verified. A move is decided
   by a separate key, `verify_after_move` ("`verify_after_move`" below).
 - **What is compared is only the files that the transfer actually wrote.** For a shell transfer
@@ -2092,8 +2086,7 @@ large-capacity media, that the byte sequence that reached the destination is the
   for that one time in the destination input dialog). This is so that a re-copy meant to fix a
   "Verification mismatch" does not end in success without being verified.
 - **Cancel**: if stopped during the copy, there is no verification. If stopped during verification the
-  result becomes canceled, but what was carried remains able to be [undone](commands.md) (the "Undo"
-  section of commands.md). A canceled job does not show the list dialog, like other transfers, so the
+  result becomes canceled, but what was carried remains able to be [undone](commands.md#undo). A canceled job does not show the list dialog, like other transfers, so the
   mismatches found up to then remain **only in the details of the job history**.
 - **When the source changed after the copy** (such as a log being appended to) it also becomes a
   "Verification mismatch". A change in the source and corruption of the destination are not
@@ -2116,8 +2109,7 @@ across volumes is "copy and then delete the source", so the source and the desti
 
 - **The default is off.** It takes time for the re-reading.
 - This value is the **default**, and becomes the initial value of the "Verify before deleting the
-  source" check box of the destination input dialog ([Move](commands.md), the "Move" section of
-  commands.md). The check takes effect for that one transfer only and is not written back to the
+  source" check box of the destination input dialog ([Move](commands.md#move)). The check takes effect for that one transfer only and is not written back to the
   settings.
 - A move within the same volume (re-attaching the name) and a move completed within the server of the
   same account are not compared (the default `false` of `native_move_rewrites_data`). A move within an
@@ -2474,7 +2466,7 @@ confirm_threshold = 10
 - When nothing is launched (a folder, the Recycle Bin, a file system that cannot hand items to an
   external app, a row whose source cannot be resolved, a command line that is too long) and when a
   launch fails, the reason is shown in a toast instead of doing nothing. For the details of the
-  decision, see [the "Edit" section of commands.md](commands.md).
+  decision, see [the "Edit" section of commands.md](commands.md#edit).
 
 Implementation: `src/infrastructure/external_app_launch.rs` (assembling the command line and
 launching; shared with the viewer) ·
@@ -2489,7 +2481,7 @@ conditions and the gate on the item count) ·
 ### 1.22 Batch rename presets (batch_rename_presets)
 
 Save the full set of settings of the Batch Rename dialog
-([the "Batch Rename" section of commands.md](commands.md)) under a name, so that from the next
+([the "Batch Rename" section of commands.md](commands.md#batch-rename)) under a name, so that from the next
 time on it can be recalled just by choosing the name (#1452).
 
 ```toml
@@ -2656,7 +2648,7 @@ command = '"C:\tools\largefileviewer.exe" -readonly'
 - Deleting all the dispatch in the settings dialog saves `open_rules = []` (because removing the
   key would leave the old value).
 - It does not apply to folders. With `X`, when the cursor is on a folder it moves into it ([the
-  "Execute" section of the command spec](commands.md)), so it never enters the route that
+  "Execute" section of the command spec](commands.md#execute)), so it never enters the route that
   consults this table.
 - **For an archive (`FileType::Archive`), only `X` applies.** Enter / double-click / right-click
   "Open" **go into** the archive (the activation route of `listview_notify_handler` /
@@ -2753,9 +2745,9 @@ testing).
 ### 1.25 Mark pattern presets (mark_pattern_presets)
 
 Register the input of Mark by pattern (`G`;
-[the "Mark by pattern" section of commands.md](commands.md)) under a name so that it can be
+[the "Mark by Pattern" section of commands.md](commands.md#mark-by-pattern)) under a name so that it can be
 recalled from the popup of Mark by preset
-([the "Mark by preset" section of commands.md](commands.md)) (#1487).
+([the "Mark by Preset" section of commands.md](commands.md#mark-by-preset)) (#1487).
 
 ```toml
 [[mark_pattern_presets]]
@@ -2770,7 +2762,7 @@ pattern = 'm/^img\d+\.jpg$/'
 | Key | Type | Meaning |
 | --- | --- | --- |
 | `name` | `Option<String>` | The name shown in the list. **An entry with a blank name is not shown in the list** (it would be an item that cannot be chosen) |
-| `pattern` | `Option<String>` | The same one line (switches included) as typed into the input field of `G`. For the syntax, see [the "Mark by pattern" section of commands.md](commands.md) |
+| `pattern` | `Option<String>` | The same one line (switches included) as typed into the input field of `G`. For the syntax, see [the "Mark by Pattern" section of commands.md](commands.md#mark-by-pattern) |
 
 **Conventions**
 
@@ -2972,9 +2964,9 @@ Implementation: `src/domain/config.rs` (`NewTabPosition` and `AppConfig::new_tab
 ### 1.30 Preview (preview)
 
 When the file stepping of the preview
-([the "Preview file stepping" section of commands.md](commands.md); #1408) reaches the edge of the
+([the "Advance Preview Through Files" section of commands.md](commands.md#advance-preview-through-files); #1408) reaches the edge of the
 folder: whether to continue browsing into the neighboring folder; the auto-advance interval of the
-slideshow ([the "Preview slideshow" section of commands.md](commands.md); #2015); and the exclusion
+slideshow ([the "Preview Slideshow" section of commands.md](commands.md#preview-slideshow); #2015); and the exclusion
 patterns for automatic loading (#1471). A config file that lacks the whole section is treated as
 the default (stop at the edge of the folder, 5-second interval, no exclusions).
 
@@ -3300,7 +3292,7 @@ chip, and posting the execution).
 ### 1.35 Diff tool (diff)
 
 The explicit specification of the external tool to which "Compare with diff tool" (`compare-files`,
-[the "Compare with diff tool" section of commands.md](commands.md)) passes 2 items (#1382). A
+[the "Compare with Diff Tool" section of commands.md](commands.md#compare-with-diff-tool)) passes 2 items (#1382). A
 config that lacks the whole section means "no explicit specification" and falls to automatic
 detection of WinMerge.
 
@@ -3735,7 +3727,7 @@ For the details of the mechanism and the procedure for adding a new migration, s
 
 ### 2.4 Tab sets (tab_sets.toml)
 
-Named tab configurations ([the "Tab sets" section of commands.md](commands.md); #1396) are placed
+Named tab configurations ([the "Tab Sets" section of commands.md](commands.md#tab-sets); #1396) are placed
 in `tab_sets.toml` (next to the exe, `app_paths::tab_sets_file()`), separate from `config.toml`. The settings are
 written back as a whole at exit, so if they lived in the same file, a save in which the settings
 fell to the defaults would erase the tab sets too — the same reason as `tags.toml`.
