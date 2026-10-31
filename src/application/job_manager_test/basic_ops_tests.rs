@@ -5,7 +5,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// 全項目が同一 FS の転送項目列（`Arc<MockFileSystem>` をそのまま渡せる薄い包み）。
+/// A sequence of transfer items that are all on the same FS (a thin wrapper that can take an
+/// `Arc<MockFileSystem>` as is).
 fn local_sources<F: FileSystem + 'static>(paths: Vec<PathBuf>, fs: &Arc<F>) -> Vec<TransferSource> {
     let fs: Arc<dyn FileSystem> = fs.clone();
     TransferSource::all_from(paths, Vec::new(), &fs)
@@ -31,8 +32,9 @@ fn test_request_create_dir() {
     assert_eq!(calls.len(), 1);
     match &calls[0] {
         CallLog::CreateDir(p, n) => {
-            // 親と名前は**分かれたまま**届く（#1855）。連結して渡すと、フラット id 系では
-            // 名前の中の区切りで親 id が壊れる。
+            // The parent and the name arrive **still separate** (#1855). If they were concatenated
+            // and passed, then on flat-id kinds the parent id would be broken by a separator inside
+            // the name.
             assert_eq!(
                 (p.as_path(), n.as_str()),
                 (Path::new("C:\\test"), "new_dir")
@@ -52,22 +54,26 @@ fn test_request_create_dir() {
     assert!(completions[0].1.is_ok());
 }
 
-/// 作成ジョブは**実際に作られた場所**を完了通知へ載せる（#1412）。
+/// A create job puts **the location that was actually created** in the completion notification
+/// (#1412).
 ///
 /// [`WritableFileSystem::create_dir`](crate::domain::file_system::WritableFileSystem::create_dir)
-/// の戻り値は入力と一致するとは限らない——ローカルは正規化後のパス（ドライブ相対 `X:new` →
-/// `X:\new`, #958）、id ベースのクラウドは新しく振られた id。その中へ子を入れる側
-/// （作成に続けて選択項目を移動する経路）はこの値を親に使うので、載っていないと合成した
-/// `{親}/{名前}` へ落ちるしかなくなる。**FS が入力と違う値を返す**ケースで押さえる。
+/// return value does not necessarily match the input — for the local FS it is the path after
+/// normalization (drive-relative `X:new` → `X:\new`, #958), and for an id-based cloud it is a
+/// newly assigned id. The side that puts children into it (the route that moves the selected items
+/// after the creation) uses this value as the parent, so if it is not carried, it can only fall
+/// back to the synthesized `{parent}/{name}`. This is pinned in the case where **the FS returns a
+/// value different from the input**.
 #[test]
 fn create_dir_reports_the_path_the_filesystem_actually_created() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
     let notifier = Arc::new(CapturingFileOperationNotifier::new());
     let service = JobManager::new(notifier.clone());
 
-    // ドライブ相対を渡すと `LocalFileSystem` は絶対パスへ正規化して返す（#958）。モックは
-    // 渡されたパスをそのまま返すので、ここでは「入力と同じ」ことだけが確かめられる——
-    // 大事なのは**通知に生成物が載ること**そのもの。
+    // Given a drive-relative path, `LocalFileSystem` normalizes it to an absolute path and returns
+    // that (#958). The mock returns the path it was given as is, so here only "the same as the
+    // input" can be confirmed — what matters is **that the created item is carried in the
+    // notification** itself.
     let target_path = PathBuf::from("C:\\test\\new_dir");
     service.request_create_dir(
         PathBuf::from("C:\\test"),
@@ -81,21 +87,22 @@ fn create_dir_reports_the_path_the_filesystem_actually_created() {
     let info = undos
         .first()
         .and_then(|u| u.as_ref())
-        .expect("生成物が完了通知に載っていない");
+        .expect("the created item is not carried in the completion notification");
     assert_eq!(
         info.items,
         vec![(PathBuf::from("C:\\test"), target_path)],
-        "`(親, 生成物の実パス)` の 1 対で載る"
+        "carried as exactly one pair `(parent, actual path of the created item)`"
     );
-    assert!(!info.changed_any, "作成は削除を伴わない");
+    assert!(!info.changed_any, "a creation does not involve a deletion");
 }
 
-/// 「すべて元に戻す」は**実績を完了通知へ載せる**（#1784）。
+/// "Restore all" **puts the results in the completion notification** (#1784).
 ///
-/// この経路は pending 文脈を持たないので、履歴に積むかどうかは完了通知の側が決める。そこで
-/// `success` を実変更の代理にできない——このコマンドは空のごみ箱でも実行でき、`undelete` は
-/// 衝突ダイアログをキャンセルされても `Ok` を返す。**成功したまま実績だけが立たない**回を
-/// ここで固定する。
+/// This route has no pending context, so whether to push onto the history is decided by the
+/// completion notification side. `success` therefore cannot stand in for an actual change — this
+/// command can run even on an empty Recycle Bin, and `undelete` returns `Ok` even when the
+/// conflict dialog is canceled. The case in which **it succeeds but no results are set** is
+/// pinned here.
 #[test]
 fn restore_all_reports_whether_anything_actually_came_back() {
     for restored in [true, false] {
@@ -113,30 +120,31 @@ fn restore_all_reports_whether_anything_actually_came_back() {
 
         assert!(
             fs.get_calls().contains(&CallLog::RestoreAllItems),
-            "restored={restored}: シェルへ届いていない"
+            "restored={restored}: it did not reach the shell"
         );
         let completions = notifier.completions.lock().unwrap();
         assert!(
             completions[0].1.is_ok(),
-            "restored={restored}: どちらの回も成功で返る（だから実績が要る）"
+            "restored={restored}: both runs return success (which is why the results are needed)"
         );
         let undos = notifier.transfer_undos.lock().unwrap();
         let info = undos
             .first()
             .and_then(|u| u.as_ref())
-            .expect("restored={restored}: 実績が完了通知に載っていない");
+            .expect("restored={restored}: results missing from completion notification");
         assert_eq!(
             info.changed_any, restored,
-            "restored={restored}: 実変更の印が実績と食い違っている"
+            "restored={restored}: the actual-change mark disagrees with the results"
         );
         assert!(
             info.items.is_empty(),
-            "復元は逆操作を持たない（`Opaque`）ので材料は運ばない"
+            "a restore has no reverse operation (`Opaque`), so it carries no material"
         );
     }
 }
 
-/// 失敗した作成では生成物を載せない（#1412）。載せると、続きの move が存在しない場所へ投げる。
+/// A failed creation does not carry a created item (#1412). If it did, the following move would
+/// be thrown at a place that does not exist.
 #[test]
 fn a_failed_create_dir_reports_no_created_item() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -155,7 +163,7 @@ fn a_failed_create_dir_reports_no_created_item() {
     let undos = notifier.transfer_undos.lock().unwrap();
     assert!(
         undos.first().map(|u| u.is_none()).unwrap_or(true),
-        "失敗したのに生成物が載っている"
+        "a created item is carried even though it failed"
     );
 }
 
@@ -199,7 +207,7 @@ fn test_request_create_file() {
     let service = JobManager::new(notifier.clone());
 
     let parent_path = PathBuf::from("C:\\test");
-    // 渡すのは基底名。衝突が無いのでそのまま使われる（#1079）。
+    // What is passed is the base name. There is no conflict, so it is used as is (#1079).
     service.request_create_file(
         parent_path.clone(),
         "New File".to_string(),
@@ -211,7 +219,7 @@ fn test_request_create_file() {
 
     let calls = fs.get_calls();
 
-    // 衝突が無ければ基底名のまま作成される。
+    // If there is no conflict, it is created under the base name as is.
     let create_call = calls
         .iter()
         .find(|c| matches!(c, CallLog::CreateFile(_, _)));
@@ -266,8 +274,9 @@ fn test_request_delete_items() {
     assert!(completions[0].1.is_ok());
 }
 
-/// 恒久削除（#862）は `delete_items_permanently` を呼び、完了通知は通常削除と同じ
-/// `DELETE_ITEMS` で流す（進捗ダイアログの振り分けを分けないため）。
+/// A permanent deletion (#862) calls `delete_items_permanently`, and the completion notification
+/// goes out under the same `DELETE_ITEMS` as a normal deletion (so as not to split the routing of
+/// the progress dialog).
 #[test]
 fn test_request_delete_items_permanently() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -412,7 +421,8 @@ fn test_request_rename() {
     assert!(completions[0].1.is_ok());
 }
 
-/// #2366: 投入時の意図がそのまま FS の `rename_batch` へ届く（単独・一括とも）。
+/// #2366: The intent at submission time reaches the FS's `rename_batch` as is (both for a single
+/// rename and for a batch).
 #[test]
 fn test_request_rename_passes_the_intent_to_the_fs() {
     use crate::application::batch_rename::{ExtensionScope, FixedStringReplace, build_plan};
@@ -480,7 +490,8 @@ fn test_request_batch_rename() {
 
     notifier.wait_for_completion(file_op::BATCH_RENAME);
 
-    // 実行対象（old1/old2）のみ rename され、Unchanged の keep.txt は触られない。
+    // Only the execution targets (old1/old2) are renamed, and the Unchanged keep.txt is not
+    // touched.
     let renames: Vec<_> = fs
         .get_calls()
         .into_iter()
@@ -497,13 +508,14 @@ fn test_request_batch_rename() {
         ]
     );
 
-    // 昇格確認の親窓（投入時の hwnd）がジョブから FS まで届く（#2346）。
+    // The parent window of the elevation confirmation (the hwnd at submission time) reaches the FS
+    // from the job (#2346).
     assert_eq!(
         *fs.rename_owners.lock().unwrap(),
         vec![Some(0x1234), Some(0x1234)]
     );
 
-    // 完了通知は BATCH_RENAME・成功。
+    // The completion notification is BATCH_RENAME, success.
     let completions = notifier.completions.lock().unwrap();
     assert_eq!(completions.len(), 1);
     assert_eq!(
@@ -522,7 +534,7 @@ fn test_request_batch_rename_no_applicable_returns_none() {
     let notifier = Arc::new(CapturingFileOperationNotifier::new());
     let service = JobManager::new(notifier.clone());
 
-    // ヒットしないルール → 全項目 Unchanged → 実行対象 0 件。
+    // A rule that hits nothing → every item Unchanged → 0 execution targets.
     let rule = FixedStringReplace::new("zzz", "yyy");
     let items = vec![(PathBuf::from("C:\\d\\a.txt"), "a.txt".to_string())];
     let plan = build_plan(
@@ -540,8 +552,9 @@ fn test_request_batch_rename_no_applicable_returns_none() {
         None,
     );
 
-    // 実行対象が 0 件なのでジョブは投入されない（`request_batch_rename` はワーカーへ渡す前に
-    // 同期で判定して `None` を返す）。待つ対象が無いため待ち合わせも不要。
+    // There are 0 execution targets, so no job is submitted (`request_batch_rename` decides
+    // synchronously before handing off to the worker and returns `None`). There is nothing to wait
+    // for, so no synchronization is needed either.
 
     assert!(job_id.is_none());
     assert!(fs.get_calls().is_empty());
@@ -580,9 +593,10 @@ fn test_request_change_attributes() {
     assert!(completions[0].1.is_ok());
 }
 
-/// ジョブは entry の mask をそのまま FS へ渡す（#1464）。mask を落として `set_attributes`
-/// （ローカルでは全ビット＝`u32::MAX` 扱い）へ退行すると、一覧の古い値で圧縮・暗号化を
-/// 巻き戻す。既存テストは `u32::MAX` しか渡さないので、ここだけがその退行を捕まえる。
+/// The job passes the entry's mask to the FS as is (#1464). If it regressed to dropping the mask
+/// and going to `set_attributes` (treated as all bits = `u32::MAX` on the local FS), it would
+/// roll back compression/encryption with the stale values of the listing. The existing tests pass
+/// only `u32::MAX`, so this is the only one that catches that regression.
 #[test]
 fn test_request_change_attributes_passes_mask() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -606,7 +620,8 @@ fn test_request_change_attributes_passes_mask() {
 
 #[test]
 fn test_request_change_attributes_multi() {
-    // 複数対象を 1 ジョブで処理し、各パスへ set_attributes が呼ばれる（#939）。
+    // Multiple targets are processed in one job, and set_attributes is called for each path
+    // (#939).
     let fs = Arc::new(MockFileSystem::new(vec![]));
     let notifier = Arc::new(CapturingFileOperationNotifier::new());
     let service = JobManager::new(notifier.clone());
@@ -625,7 +640,7 @@ fn test_request_change_attributes_multi() {
     assert_eq!(calls[0], CallLog::SetAttributes(a, 1));
     assert_eq!(calls[1], CallLog::SetAttributes(b, 2));
 
-    // 空 entries はジョブを起こさない。
+    // Empty entries do not start a job.
     assert!(
         service
             .request_change_attributes(vec![], fs.clone())
@@ -633,8 +648,9 @@ fn test_request_change_attributes_multi() {
     );
 }
 
-/// 属性変更ジョブを直接走らせ、結果と Undo 用の適用集合を返す（#2668）。
-/// 完了通知は文言（`String`）しか運ばないので、`mixed` のような型の中身はここで見る。
+/// Runs the attribute change job directly and returns the result and the applied set for Undo
+/// (#2668). The completion notification carries only the message (`String`), so the contents of a
+/// type such as `mixed` are examined here.
 fn run_change_attributes(
     fs: &Arc<MockFileSystem>,
     paths: &[&PathBuf],
@@ -667,8 +683,9 @@ fn run_change_attributes(
     (result, applied)
 }
 
-/// 途中の 1 件が失敗しても残りへ続行し、失敗した項目だけを名指しする（#2668）。
-/// 最初の失敗で打ち切りへ戻すと、`c` に `set_attributes` が呼ばれず calls が 2 件になる。
+/// Even if one item in the middle fails, it continues with the rest and names only the failed
+/// item (#2668). If it reverted to aborting at the first failure, `set_attributes` would not be
+/// called for `c` and calls would be 2.
 #[test]
 fn change_attributes_continues_past_failure_and_names_it() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -705,14 +722,14 @@ fn change_attributes_continues_past_failure_and_names_it() {
     let message = completions[0]
         .1
         .clone()
-        .expect_err("失敗として完了すること");
+        .expect_err("it must complete as a failure");
     assert!(message.contains("b.txt"), "{message}");
     assert!(
         !message.contains("a.txt") && !message.contains("c.txt"),
         "{message}"
     );
 
-    // 型の中身（names / cause / mixed）はジョブを直接走らせて見る。
+    // The contents of the type (names / cause / mixed) are examined by running the job directly.
     let (result, _) = run_change_attributes(
         &fs,
         &[
@@ -735,11 +752,12 @@ fn change_attributes_continues_past_failure_and_names_it() {
             assert!(matches!(*cause, AppError::Unsupported));
             assert!(!mixed);
         }
-        other => panic!("AttributesNotChanged を期待: {other:?}"),
+        other => panic!("expected AttributesNotChanged: {other:?}"),
     }
 }
 
-/// 失敗した項目は Undo の適用集合に入らない（#2668）。適用できた a と c だけが載る。
+/// A failed item does not enter the applied set for Undo (#2668). Only a and c, which could be
+/// applied, are carried.
 #[test]
 fn change_attributes_failure_records_only_applied_items() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -764,13 +782,14 @@ fn change_attributes_failure_records_only_applied_items() {
     notifier.wait_for_completion(file_op::CHANGE_ATTRIBUTES);
 
     let undos = notifier.transfer_undos.lock().unwrap();
-    let info = undos[0].as_ref().expect("実績が載ること");
-    assert!(!info.clean, "部分失敗なので clean=false");
+    let info = undos[0].as_ref().expect("the results must be carried");
+    assert!(!info.clean, "partial failure, so clean=false");
     let applied: Vec<PathBuf> = info.items.iter().map(|(_, d)| d.clone()).collect();
     assert_eq!(applied, vec![a, c]);
 }
 
-/// 失敗の原因が揃わないと `mixed` が立つ（#2668）。原因は最初の失敗のものを添える。
+/// If the causes of the failures do not match, `mixed` is set (#2668). The cause attached is that
+/// of the first failure.
 #[test]
 fn change_attributes_mixed_causes_sets_mixed() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -797,13 +816,14 @@ fn change_attributes_mixed_causes_sets_mixed() {
             assert!(matches!(*cause, AppError::Unsupported));
             assert!(mixed);
         }
-        other => panic!("AttributesNotChanged を期待: {other:?}"),
+        other => panic!("expected AttributesNotChanged: {other:?}"),
     }
     assert!(applied.is_empty());
 }
 
-/// キーが同じでも OS のコードが違う `Io` どうしは別の原因（#2668）。`message_key` だけで比べると
-/// 「消えた」と「使用中」が 1 つの原因として畳まれ、`mixed` が偽になる。
+/// `Io` errors with the same key but different OS codes are different causes (#2668). Comparing
+/// only by `message_key` would fold "gone" and "in use" into a single cause, and `mixed` would be
+/// false.
 #[test]
 fn change_attributes_io_with_different_codes_is_mixed() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -827,7 +847,7 @@ fn change_attributes_io_with_different_codes_is_mixed() {
         "{result:?}"
     );
 
-    // 同じ原因なら mixed は偽。
+    // If the cause is the same, mixed is false.
     let fs = Arc::new(MockFileSystem::new(vec![]));
     {
         let mut errors = fs.attribute_errors.lock().unwrap();
@@ -844,8 +864,8 @@ fn change_attributes_io_with_different_codes_is_mixed() {
     );
 }
 
-/// 対象が 1 件なら包まず元のエラーを返す（#2668）。どの項目かは利用者に分かっており、
-/// 包むと `Unsupported` のトーストがモーダルへ変わる。
+/// With a single target, the original error is returned without wrapping (#2668). The user knows
+/// which item it is, and wrapping would turn the `Unsupported` toast into a modal.
 #[test]
 fn change_attributes_single_failure_returns_original_error() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -859,8 +879,9 @@ fn change_attributes_single_failure_returns_original_error() {
     assert!(applied.is_empty());
 }
 
-/// 属性変更ジョブを、`cancel_at` 回目の進捗報告でキャンセルを立てて走らせる（#2668）。
-/// 進捗は各項目の処理直前に報告され、キャンセルはその次の項目の前で効く。
+/// Runs the attribute change job, raising the cancellation at the `cancel_at`-th progress report
+/// (#2668). Progress is reported just before each item is processed, and the cancellation takes
+/// effect before the next item.
 fn run_change_attributes_cancelling(
     fs: &Arc<MockFileSystem>,
     paths: &[&PathBuf],
@@ -895,8 +916,9 @@ fn run_change_attributes_cancelling(
     (result, clean)
 }
 
-/// 失敗のあとでキャンセルしても、失敗の通知を優先する（#2668）。キャンセルの判定を先に置くと
-/// 失敗した項目が Notice のトーストに埋もれる。キャンセル以降の項目は処理しない。
+/// Even if canceled after a failure, the failure notification takes priority (#2668). If the
+/// cancellation check were placed first, the failed item would be buried in the Notice toast.
+/// Items after the cancellation are not processed.
 #[test]
 fn change_attributes_cancel_after_failure_reports_failure() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -907,7 +929,7 @@ fn change_attributes_cancel_after_failure_reports_failure() {
         .lock()
         .unwrap()
         .insert(a.clone(), || AppError::Unsupported);
-    // 2 回目の報告（b の直前）で立てる → b は処理され、c の前で止まる。
+    // Raised at the 2nd report (just before b) → b is processed, and it stops before c.
     let (result, clean) = run_change_attributes_cancelling(&fs, &[&a, &b, &c], 2);
     match result {
         Err(AppError::AttributesNotChanged { names, .. }) => {
@@ -916,7 +938,7 @@ fn change_attributes_cancel_after_failure_reports_failure() {
                 "{names}"
             );
         }
-        other => panic!("AttributesNotChanged を期待: {other:?}"),
+        other => panic!("expected AttributesNotChanged: {other:?}"),
     }
     assert!(!clean);
     assert_eq!(
@@ -925,7 +947,7 @@ fn change_attributes_cancel_after_failure_reports_failure() {
     );
 }
 
-/// 失敗なしのキャンセルは従来どおり `OperationCancelled`（#2668）。
+/// A cancellation without a failure is `OperationCancelled` as before (#2668).
 #[test]
 fn change_attributes_cancel_without_failure_is_cancelled() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -940,8 +962,8 @@ fn change_attributes_cancel_without_failure_is_cancelled() {
     assert!(fs.get_calls().is_empty());
 }
 
-/// ブロックの解除（#1373）はフォルダーを再帰するが、reparse point のフォルダーへは降りない。
-/// フォルダー自身（起点も配下も）も削除対象に入る。
+/// Unblocking (#1373) recurses into folders but does not descend into a folder that is a reparse
+/// point. The folders themselves (both the origin and those below it) are also deletion targets.
 #[test]
 fn unblock_recurses_into_folders_but_not_into_reparse_points() {
     use crate::domain::file_system::{FileItem, FileType};
@@ -993,7 +1015,8 @@ fn unblock_recurses_into_folders_but_not_into_reparse_points() {
             0,
         )],
     );
-    // reparse point の配下。降りていないことをこの一覧が呼ばれていないことで確認する。
+    // Below a reparse point. That it was not descended into is confirmed by this listing not being
+    // called.
     fs.set_directory_listing(
         link.clone(),
         vec![FileItem::new(
@@ -1023,7 +1046,7 @@ fn unblock_recurses_into_folders_but_not_into_reparse_points() {
     assert_eq!(targets, expected);
     assert!(
         !targets.contains(&c),
-        "reparse point の配下は対象に入らない"
+        "what is below a reparse point is not a target"
     );
     assert_eq!(removed.load(std::sync::atomic::Ordering::Relaxed), 5);
 
@@ -1032,7 +1055,7 @@ fn unblock_recurses_into_folders_but_not_into_reparse_points() {
     assert!(completions[0].1.is_ok());
 }
 
-/// `removed` には `remove_zone_identifier` が実際に消した件数だけが積まれる。
+/// Only the count that `remove_zone_identifier` actually removed is accumulated in `removed`.
 #[test]
 fn unblock_counts_only_removed_streams() {
     let fs = Arc::new(MockFileSystem::new(vec![]).zone_identifier_removal());
@@ -1053,8 +1076,9 @@ fn unblock_counts_only_removed_streams() {
     assert_eq!(removed.load(std::sync::atomic::Ordering::Relaxed), 2);
 }
 
-/// 途中の 1 件が失敗しても、他の対象の解除は止めない（可逆性が無い操作なので途中で
-/// 打ち切る理由が無い）。ただし完了通知はエラーになる。
+/// Even if one item in the middle fails, unblocking the other targets does not stop (it is an
+/// operation without reversibility, so there is no reason to abort midway). The completion
+/// notification, however, becomes an error.
 #[test]
 fn unblock_continues_after_a_failure_and_reports_it() {
     let fs = Arc::new(MockFileSystem::new(vec![]).zone_identifier_removal());
@@ -1070,7 +1094,11 @@ fn unblock_continues_after_a_failure_and_reports_it() {
     notifier.wait_for_completion(file_op::UNBLOCK_ITEMS);
 
     let calls = fs.get_calls();
-    assert_eq!(calls.len(), 2, "1 件目の失敗で止まらない");
+    assert_eq!(
+        calls.len(),
+        2,
+        "it does not stop at the failure of the first item"
+    );
     assert_eq!(calls[0], CallLog::RemoveZoneIdentifier(a));
     assert_eq!(calls[1], CallLog::RemoveZoneIdentifier(b));
 
@@ -1080,10 +1108,11 @@ fn unblock_continues_after_a_failure_and_reports_it() {
     assert_eq!(removed.load(std::sync::atomic::Ordering::Relaxed), 0);
 }
 
-/// 起点フォルダーの 1 つが列挙できなくても（アクセス拒否等）、そのフォルダー自身と**他の起点**の
-/// 解除は行い、失敗は完了通知に載せる。起点が複数ある本ジョブで `ApplyViewPropsJob` と同じ
-/// 「起点の失敗＝ジョブ失敗」にすると、10 件のファイルと読めないフォルダー 1 つを選んだ利用者は
-/// 1 件も解除されずにエラーだけ見ることになる（セルフレビュー指摘）。
+/// Even if one of the origin folders cannot be enumerated (access denied, etc.), the folder itself
+/// and **the other origins** are unblocked, and the failure is carried in the completion
+/// notification. If, in this job with multiple origins, "an origin failure = job failure" were
+/// used as in `ApplyViewPropsJob`, a user who selected 10 files and one unreadable folder would
+/// see only an error with nothing unblocked (self-review finding).
 #[test]
 fn unblock_keeps_going_when_a_root_folder_cannot_be_listed() {
     let fs = Arc::new(MockFileSystem::new(vec![]).zone_identifier_removal());
@@ -1110,7 +1139,7 @@ fn unblock_keeps_going_when_a_root_folder_cannot_be_listed() {
     assert_eq!(
         targets,
         vec![bad, a],
-        "読めないフォルダー自身と、他の起点のファイルは解除されること"
+        "the unreadable folder itself and the files of the other origins must be unblocked"
     );
     assert_eq!(removed.load(std::sync::atomic::Ordering::Relaxed), 2);
 
@@ -1118,14 +1147,16 @@ fn unblock_keeps_going_when_a_root_folder_cannot_be_listed() {
     assert_eq!(completions.len(), 1);
     assert!(
         completions[0].1.is_err(),
-        "列挙の失敗は黙らず完了通知に載せること"
+        "an enumeration failure must not be silent and must be carried in the completion notification"
     );
 }
 
-/// **配下**のフォルダーが列挙できないときも、黙って成功にしない（PR#2180 レビュー P1）。
-/// 読めなかった枝の子孫は 1 件も対象に入らないので、`Ok` で終えると完了側が「解除しました」の
-/// 成功トーストを出し、利用者はその枝の `Zone.Identifier` が残ったことを知れない。
-/// 他の枝（`a.txt`）と読めないフォルダー自身は解除しつつ、完了通知は `Err` にする。
+/// Even when a folder **below** cannot be enumerated, it is not silently treated as a success
+/// (PR#2180 review P1). No descendant of the branch that could not be read becomes a target, so
+/// ending with `Ok` would make the completion side show an "unblocked" success toast, and the user
+/// could not learn that the `Zone.Identifier` of that branch remained. The other branch (`a.txt`)
+/// and the unreadable folder itself are unblocked, while the completion notification becomes
+/// `Err`.
 #[test]
 fn unblock_reports_failure_when_a_subfolder_cannot_be_listed() {
     use crate::domain::file_system::{FileItem, FileType};
@@ -1151,7 +1182,8 @@ fn unblock_reports_failure_when_a_subfolder_cannot_be_listed() {
             FileItem::new("a.txt".to_string(), a.clone(), FileType::File, 0, None, 0),
         ],
     );
-    // `bad` は一覧に登録せず、`exists` にも無いので `list_directory` が `PathNotFound` を返す。
+    // `bad` is not registered in the listing and is not in `exists` either, so `list_directory`
+    // returns `PathNotFound`.
     let removed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     service.request_unblock_items(vec![root.clone()], fs.clone(), removed.clone());
 
@@ -1168,17 +1200,17 @@ fn unblock_reports_failure_when_a_subfolder_cannot_be_listed() {
     assert_eq!(
         targets,
         vec![root, bad, a],
-        "読めない枝以外は解除されること"
+        "everything except the unreadable branch must be unblocked"
     );
     let completions = notifier.completions.lock().unwrap();
     assert_eq!(completions.len(), 1);
     assert!(
         completions[0].1.is_err(),
-        "配下の列挙失敗を成功扱いにしてはならない"
+        "an enumeration failure below must not be treated as a success"
     );
 }
 
-/// 空の `roots` はジョブを起こさない。
+/// Empty `roots` do not start a job.
 #[test]
 fn unblock_with_no_roots_submits_nothing() {
     let fs = Arc::new(MockFileSystem::new(vec![]).zone_identifier_removal());
@@ -1193,11 +1225,12 @@ fn unblock_with_no_roots_submits_nothing() {
     );
 }
 
-/// `supports_zone_identifier_removal()` が `false` の FS では、1 件も触らずに失敗する
-/// （UI 側が先に弾く前提だが、ジョブ側も最後の砦として確かめる）。
+/// On an FS where `supports_zone_identifier_removal()` is `false`, it fails without touching a
+/// single item (the premise is that the UI side rejects it first, but the job side also checks as
+/// the last line of defense).
 #[test]
 fn unblock_on_a_filesystem_without_the_capability_fails_without_touching_it() {
-    let fs = Arc::new(MockFileSystem::new(vec![])); // zone_identifier_removal() を呼ばない
+    let fs = Arc::new(MockFileSystem::new(vec![])); // does not call zone_identifier_removal()
     let notifier = Arc::new(CapturingFileOperationNotifier::new());
     let service = JobManager::new(notifier.clone());
 
@@ -1215,14 +1248,15 @@ fn unblock_on_a_filesystem_without_the_capability_fails_without_touching_it() {
         !calls
             .iter()
             .any(|c| matches!(c, CallLog::RemoveZoneIdentifier(_))),
-        "対応していない FS は 1 件も触らない"
+        "an FS that does not support it is not touched at all"
     );
     assert_eq!(removed.load(std::sync::atomic::Ordering::Relaxed), 0);
 }
 
 #[test]
 fn test_request_update_timestamps_multi() {
-    // 複数対象を 1 ジョブで処理し、各パスへ update_timestamps が呼ばれる（#939）。
+    // Multiple targets are processed in one job, and update_timestamps is called for each path
+    // (#939).
     use crate::domain::file_system::FileTimestamps;
     let fs = Arc::new(MockFileSystem::new(vec![]));
     let notifier = Arc::new(CapturingFileOperationNotifier::new());
@@ -1256,7 +1290,7 @@ fn test_request_update_timestamps_multi() {
     );
     assert!(completions[0].1.is_ok());
 
-    // 空 entries はジョブを起こさない。
+    // Empty entries do not start a job.
     assert!(
         service
             .request_update_timestamps(vec![], vec![], fs.clone(), None)
@@ -1266,8 +1300,9 @@ fn test_request_update_timestamps_multi() {
 
 #[test]
 fn test_update_timestamps_partial_failure_reports_applied_subset() {
-    // 途中で失敗しても「実際に適用できた分」を完了通知へ載せる（#939）。これが無いと部分変更が
-    // Undo 履歴に残らず、次の `Z`（Undo）が 1 つ前の無関係な操作を取り消してしまう。
+    // Even if it fails midway, "the part that could actually be applied" is carried in the
+    // completion notification (#939). Without this, a partial change would not remain in the Undo
+    // history, and the next `Z` (Undo) would cancel the unrelated previous operation.
     use crate::domain::file_system::FileTimestamps;
     let fs = Arc::new(MockFileSystem::new(vec![]));
     let notifier = Arc::new(CapturingFileOperationNotifier::new());
@@ -1276,7 +1311,7 @@ fn test_update_timestamps_partial_failure_reports_applied_subset() {
     let a = PathBuf::from("C:\\test\\a.txt");
     let b = PathBuf::from("C:\\test\\b.txt");
     let c = PathBuf::from("C:\\test\\c.txt");
-    // 2 件目で失敗させる。
+    // Makes the 2nd item fail.
     fs.set_error(b.clone(), "boom".to_string());
 
     let ts = FileTimestamps {
@@ -1292,28 +1327,34 @@ fn test_update_timestamps_partial_failure_reports_applied_subset() {
 
     notifier.wait_for_completion(file_op::UPDATE_TIMESTAMPS);
 
-    // 失敗した 2 件目を飛ばして 3 件目も試行する（#2672）。
+    // Skips the failed 2nd item and also tries the 3rd (#2672).
     let calls = fs.get_calls();
     assert_eq!(calls.len(), 3);
     assert_eq!(calls[0], CallLog::UpdateTimestamps(a.clone()));
     assert_eq!(calls[1], CallLog::UpdateTimestamps(b));
     assert_eq!(calls[2], CallLog::UpdateTimestamps(c.clone()));
 
-    // 完了通知はエラー。ただし適用できた a と c だけが実績として載る。
+    // The completion notification is an error. Only a and c, which could be applied, are carried as
+    // the results.
     let completions = notifier.completions.lock().unwrap();
     assert_eq!(completions.len(), 1);
     assert!(completions[0].1.is_err());
 
     let undos = notifier.transfer_undos.lock().unwrap();
-    let info = undos[0].as_ref().expect("実績が載っていること");
-    assert!(!info.clean, "部分失敗なので clean=false");
+    let info = undos[0].as_ref().expect("the results must be carried");
+    assert!(!info.clean, "partial failure, so clean=false");
     let applied: Vec<&PathBuf> = info.items.iter().map(|(p, _)| p).collect();
-    assert_eq!(applied, vec![&a, &c], "成功した a と c だけが適用済み");
+    assert_eq!(
+        applied,
+        vec![&a, &c],
+        "only the successful a and c are applied"
+    );
 }
 
-/// タイムスタンプ変更ジョブを直接走らせ、結果と Undo 用の適用集合を返す（#2672）。
-/// `cancel_at` 回目の進捗報告でキャンセルを立てる（0 なら最初から立てる、`None` は立てない）。
-/// 進捗は各項目の処理直前に報告され、キャンセルはその次の項目の前で効く。
+/// Runs the timestamp change job directly and returns the result and the applied set for Undo
+/// (#2672). Raises the cancellation at the `cancel_at`-th progress report (0 raises it from the
+/// start, `None` does not raise it). Progress is reported just before each item is processed, and
+/// the cancellation takes effect before the next item.
 fn run_update_timestamps(
     fs: &Arc<MockFileSystem>,
     paths: &[&PathBuf],
@@ -1322,7 +1363,8 @@ fn run_update_timestamps(
     run_update_timestamps_named(fs, paths, vec![], cancel_at)
 }
 
-/// [`run_update_timestamps`] に表示名（投入側が運ぶ名前）を渡せる版。
+/// The version of [`run_update_timestamps`] that can be given display names (the names the
+/// submission side carries).
 fn run_update_timestamps_named(
     fs: &Arc<MockFileSystem>,
     paths: &[&PathBuf],
@@ -1334,7 +1376,8 @@ fn run_update_timestamps_named(
     (result, applied, clean)
 }
 
-/// [`run_update_timestamps_named`] に加え、進捗報告が受けた `current_item_name` を順に返す（#2674）。
+/// In addition to [`run_update_timestamps_named`], returns in order the `current_item_name` that
+/// the progress reports received (#2674).
 fn run_update_timestamps_with_progress(
     fs: &Arc<MockFileSystem>,
     paths: &[&PathBuf],
@@ -1384,7 +1427,7 @@ fn run_update_timestamps_with_progress(
     (result, applied, clean, progress_names.into_inner().unwrap())
 }
 
-/// 失敗した項目だけを名指しし、他の項目は名前に入れない（#2672）。
+/// Names only the failed items and does not put the other items in the names (#2672).
 #[test]
 fn update_timestamps_continues_past_failure_and_names_it() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -1409,13 +1452,14 @@ fn update_timestamps_continues_past_failure_and_names_it() {
             );
             assert!(!mixed);
         }
-        other => panic!("TimestampsNotChanged を期待: {other:?}"),
+        other => panic!("expected TimestampsNotChanged: {other:?}"),
     }
     assert_eq!(applied, vec![a, c]);
     assert!(!clean);
 }
 
-/// 失敗の原因が揃わないと `mixed` が立つ。原因は最初の失敗のものを添える（#2672）。
+/// If the causes of the failures do not match, `mixed` is set. The cause attached is that of the
+/// first failure (#2672).
 #[test]
 fn update_timestamps_mixed_causes_sets_mixed() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -1440,12 +1484,12 @@ fn update_timestamps_mixed_causes_sets_mixed() {
             );
             assert!(mixed);
         }
-        other => panic!("TimestampsNotChanged を期待: {other:?}"),
+        other => panic!("expected TimestampsNotChanged: {other:?}"),
     }
     assert_eq!(applied, vec![a]);
 }
 
-/// 対象が 1 件なら包まず元のエラーを返す（#2672）。
+/// With a single target, the original error is returned without wrapping (#2672).
 #[test]
 fn update_timestamps_single_failure_returns_original_error() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -1459,7 +1503,8 @@ fn update_timestamps_single_failure_returns_original_error() {
     assert!(applied.is_empty());
 }
 
-/// 失敗のあとでキャンセルしても、失敗の通知を優先する（#2672）。キャンセル以降の項目は処理しない。
+/// Even if canceled after a failure, the failure notification takes priority (#2672). Items after
+/// the cancellation are not processed.
 #[test]
 fn update_timestamps_cancel_after_failure_reports_failure() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -1467,7 +1512,7 @@ fn update_timestamps_cancel_after_failure_reports_failure() {
     let b = PathBuf::from("C:\\test\\b.txt");
     let c = PathBuf::from("C:\\test\\c.txt");
     fs.set_error(a.clone(), "boom".to_string());
-    // 2 回目の報告（b の直前）で立てる → b は処理され、c の前で止まる。
+    // Raised at the 2nd report (just before b) → b is processed, and it stops before c.
     let (result, applied, clean) = run_update_timestamps(&fs, &[&a, &b, &c], Some(2));
     match result {
         Err(AppError::TimestampsNotChanged { names, .. }) => {
@@ -1476,7 +1521,7 @@ fn update_timestamps_cancel_after_failure_reports_failure() {
                 "{names}"
             );
         }
-        other => panic!("TimestampsNotChanged を期待: {other:?}"),
+        other => panic!("expected TimestampsNotChanged: {other:?}"),
     }
     assert_eq!(applied, vec![b.clone()]);
     assert!(!clean);
@@ -1486,8 +1531,9 @@ fn update_timestamps_cancel_after_failure_reports_failure() {
     );
 }
 
-/// クラウドのフラット ID パスでは `file_name` が ID になる。失敗通知には投入側が運んだ表示名を
-/// 出す（#2672）。`file_name` へ退行すると names に `1AbCdEf` が出る。
+/// On a cloud flat-ID path, `file_name` becomes the ID. The failure notification shows the display
+/// name that the submission side carried (#2672). If it regressed to `file_name`, `1AbCdEf` would
+/// appear in names.
 #[test]
 fn update_timestamps_names_failure_by_display_name_not_flat_id() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -1506,12 +1552,13 @@ fn update_timestamps_names_failure_by_display_name_not_flat_id() {
             assert!(!names.contains("1AbCdEf"), "{names}");
             assert!(!names.contains("memo.txt"), "{names}");
         }
-        other => panic!("TimestampsNotChanged を期待: {other:?}"),
+        other => panic!("expected TimestampsNotChanged: {other:?}"),
     }
 }
 
-/// 進捗ダイアログの項目名も投入側が運んだ表示名で出す（#2674）。`report_item_progress(path)`
-/// へ退行すると `file_name` 由来の file id（`1AbCdEf`）が出る。
+/// The item name in the progress dialog is also shown with the display name that the submission
+/// side carried (#2674). If it regressed to `report_item_progress(path)`, the file id derived from
+/// `file_name` (`1AbCdEf`) would appear.
 #[test]
 fn update_timestamps_progress_shows_display_name_not_flat_id() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -1527,8 +1574,9 @@ fn update_timestamps_progress_shows_display_name_not_flat_id() {
     assert_eq!(progress, vec!["report.txt", "memo.txt"]);
 }
 
-/// 表示名が運ばれない（添字が範囲外）ときは、進捗の項目名をパスのファイル名へ落とす（#2674）。
-/// 落とし先が空文字列になると、進捗ダイアログの項目名が空になる。
+/// When no display name is carried (the index is out of range), the progress item name falls back
+/// to the path's file name (#2674). If the fallback became an empty string, the item name in the
+/// progress dialog would be empty.
 #[test]
 fn update_timestamps_progress_falls_back_to_file_name_without_names() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -1540,8 +1588,9 @@ fn update_timestamps_progress_falls_back_to_file_name_without_names() {
     assert_eq!(progress, vec!["first.txt", "b.txt"]);
 }
 
-/// 接続そのものを失ったら残りは試さず、変更できなかった項目に含める（#2672）。続行すると
-/// 残り全件が 1 件ずつ再接続・再認証を試みる。
+/// If the connection itself is lost, the rest are not tried and are included among the items that
+/// could not be changed (#2672). If it continued, every remaining item would try to reconnect and
+/// re-authenticate one by one.
 #[test]
 fn update_timestamps_stops_on_connection_loss() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -1561,7 +1610,7 @@ fn update_timestamps_stops_on_connection_loss() {
             assert!(!names.contains("a.txt"), "{names}");
             assert!(matches!(*cause, AppError::Io(_)));
         }
-        other => panic!("TimestampsNotChanged を期待: {other:?}"),
+        other => panic!("expected TimestampsNotChanged: {other:?}"),
     }
     assert_eq!(
         fs.get_calls(),
@@ -1574,7 +1623,7 @@ fn update_timestamps_stops_on_connection_loss() {
     assert!(!clean);
 }
 
-/// 失敗なしのキャンセルは従来どおり `OperationCancelled`（#2672）。
+/// A cancellation without a failure is `OperationCancelled` as before (#2672).
 #[test]
 fn update_timestamps_cancel_without_failure_is_cancelled() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -1589,8 +1638,10 @@ fn update_timestamps_cancel_without_failure_is_cancelled() {
     assert!(fs.get_calls().is_empty());
 }
 
-/// `(複製元, 表示名, 生成する名前)` から投入用の項目を組む（#1427）。複製先は複製元の親
-/// フォルダー——このファイルのテストはすべて複製元と同じ親を宛先に使う通常ビューの形。
+/// Builds an item for submission from `(duplicate source, display name, name to generate)`
+/// (#1427). The duplicate destination is the parent folder of the duplicate source — all the tests
+/// in this file are in the form of a normal view that uses the same parent as the duplicate source
+/// for the destination.
 fn dup_item(source: &str, new_name: &str) -> crate::application::job_manager::DuplicateItem {
     let source = PathBuf::from(source);
     let dest_dir = crate::domain::virtual_path::VirtualPath::from_physical(
@@ -1643,18 +1694,21 @@ fn test_request_duplicate_item() {
     assert!(completions[0].1.is_ok());
 }
 
-/// #1427: 複数対象は 1 ジョブで全件複製し、実績（`(複製元, 生成物)`）を載せること。
+/// #1427: Multiple targets are all duplicated in one job, and the results
+/// (`(duplicate source, created item)`) are carried.
 ///
-/// 生成物のパスは `join_child(dest_dir, new_name)` で組む——`dest_dir.join()` は URL / ID
-/// チェーンに `\` を挿すので、FS 境界の規約を破る（#1086 と同型）。ここは Undo が消しに行く
-/// 対象なので、形が崩れると `Z` が何も消せない。
+/// The path of the created item is built with `join_child(dest_dir, new_name)` —
+/// `dest_dir.join()` inserts `\` into a URL / ID chain and breaks the convention of the FS
+/// boundary (the same kind as #1086). This is what Undo goes to delete, so if the form is broken
+/// `Z` cannot delete anything.
 #[test]
 fn duplicate_job_processes_every_item_and_reports_created_paths() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
     let notifier = Arc::new(CapturingFileOperationNotifier::new());
     let service = JobManager::new(notifier.clone());
 
-    // 宛先は SharePoint 相当の URL。`dest_dir.join(name)` だと `…/Folder1\a~1.txt` になる。
+    // The destination is a URL equivalent to SharePoint. With `dest_dir.join(name)` it would be
+    // `…/Folder1\a~1.txt`.
     const CLOUD_DIR: &str = "https://example.sharepoint.com/Shared%20Documents/Folder1";
     service.request_duplicate_items(
         vec![
@@ -1668,7 +1722,11 @@ fn duplicate_job_processes_every_item_and_reports_created_paths() {
     notifier.wait_for_completion(file_op::DUPLICATE_ITEM);
 
     let calls = fs.get_calls();
-    assert_eq!(calls.len(), 2, "選んだ件数ぶん複製すること");
+    assert_eq!(
+        calls.len(),
+        2,
+        "as many items as were chosen must be duplicated"
+    );
     assert!(matches!(&calls[1], CallLog::DuplicateItem(s, d, n)
         if s == &PathBuf::from(format!("{CLOUD_DIR}/b.txt"))
             && d == &PathBuf::from(CLOUD_DIR)
@@ -1677,10 +1735,10 @@ fn duplicate_job_processes_every_item_and_reports_created_paths() {
     let completions = notifier.completions.lock().unwrap();
     assert!(completions[0].1.is_ok());
     let undos = notifier.transfer_undos.lock().unwrap();
-    let info = undos[0].as_ref().expect("実績が載っていること");
-    assert!(info.clean, "全件成功なので clean=true");
-    // `PathBuf` の `==` は Windows で `/` と `\` を同一視するため素通りする（#958 / #1086）。
-    // 文字列で見ること。
+    let info = undos[0].as_ref().expect("the results must be carried");
+    assert!(info.clean, "everything succeeded, so clean=true");
+    // `==` on `PathBuf` treats `/` and `\` as the same on Windows, so it lets this through
+    // (#958 / #1086). Compare as strings.
     let created: Vec<String> = info
         .items
         .iter()
@@ -1692,7 +1750,7 @@ fn duplicate_job_processes_every_item_and_reports_created_paths() {
             format!("{CLOUD_DIR}/a~1.txt"),
             format!("{CLOUD_DIR}/b~1.txt")
         ],
-        "FS 境界のパスは `/` で組み立てるべき"
+        "a path at the FS boundary should be built with `/`"
     );
     let sources: Vec<&PathBuf> = info.items.iter().map(|(src, _)| src).collect();
     assert_eq!(
@@ -1701,15 +1759,17 @@ fn duplicate_job_processes_every_item_and_reports_created_paths() {
             &PathBuf::from(format!("{CLOUD_DIR}/a.txt")),
             &PathBuf::from(format!("{CLOUD_DIR}/b.txt"))
         ],
-        "複製元は投入した値をそのまま返すこと（Undo レコードの突き合わせキー）"
+        "the duplicate source must return the value that was submitted as is (the matching key of the Undo record)"
     );
 }
 
-/// #1427: 1 件失敗しても残りは複製し、**作れた分**を実績に載せて取りこぼしを名指しすること。
+/// #1427: Even if one item fails, the rest are duplicated, **the part that could be created** is
+/// carried in the results, and the items missed are named.
 ///
-/// 複数選択の複製は独立した N 個の生成なので、異常名（末尾ピリオド等）が 1 つ混ざっただけで
-/// 他が全部落ちるのは筋が通らない。実績を載せないと、作られた分が履歴に残らず直後の `Z` が
-/// 1 つ前の無関係な操作を取り消す（#1720 の教訓）。
+/// A duplication of multiple selections is N independent creations, so it makes no sense for
+/// everything else to fail just because one abnormal name (trailing period, etc.) is mixed in. If
+/// the results were not carried, the part that was created would not remain in the history and the
+/// immediately following `Z` would cancel the unrelated previous operation (the lesson of #1720).
 #[test]
 fn duplicate_job_keeps_going_after_a_failure_and_names_the_skipped() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -1728,34 +1788,40 @@ fn duplicate_job_keeps_going_after_a_failure_and_names_the_skipped() {
     );
     notifier.wait_for_completion(file_op::DUPLICATE_ITEM);
 
-    assert_eq!(fs.get_calls().len(), 2, "失敗した次の項目も試みること");
+    assert_eq!(
+        fs.get_calls().len(),
+        2,
+        "the item after the failed one must also be tried"
+    );
     let completions = notifier.completions.lock().unwrap();
     let err = completions[0]
         .1
         .as_ref()
-        .expect_err("部分失敗は Err で返す");
+        .expect_err("a partial failure is returned as Err");
     assert_eq!(
         err,
         &crate::domain::error::AppError::ItemsNotTransferred("a.txt".to_string()).to_string(),
-        "作れなかった複製元を名指しすること"
+        "the duplicate source that could not be created must be named"
     );
     let undos = notifier.transfer_undos.lock().unwrap();
-    let info = undos[0].as_ref().expect("実績が載っていること");
-    assert!(!info.clean, "部分失敗なので clean=false");
+    let info = undos[0].as_ref().expect("the results must be carried");
+    assert!(!info.clean, "partial failure, so clean=false");
     let created: Vec<&PathBuf> = info.items.iter().map(|(src, _)| src).collect();
     assert_eq!(
         created,
         vec![&PathBuf::from("C:\\test\\b.txt")],
-        "成功した分だけが実績になること"
+        "only the successful part must become the results"
     );
 }
 
-/// #2677: 連番（同じ source が複数回現れるバッチ）では、その source の 1 件が失敗したら
-/// **その source の残りは試さず**、取りこぼしとして `new_name` で報告する。他の source は続行する。
+/// #2677: In a numbered series (a batch in which the same source appears multiple times), if one
+/// item of that source fails, **the rest of that source are not tried** and are reported by
+/// `new_name` as missed items. The other sources continue.
 ///
-/// ここは連番 `a` の**先頭**を複製元ごと失敗させる形（`b` は先に成功し、実績は `b` の 1 件）。
-/// 途中の 1 個が失敗する形は `duplicate_job_keeps_a_series_prefix_when_a_middle_copy_fails`。
-/// 打ち切り規則を消すと `a~2` / `a~3` も試されて呼び出しが 4 件になり落ちる。
+/// This is the form in which the **first** of the series `a` fails together with its duplicate
+/// source (`b` succeeds first, and the results are the one item of `b`). The form in which one in
+/// the middle fails is `duplicate_job_keeps_a_series_prefix_when_a_middle_copy_fails`. If the
+/// abort rule is removed, `a~2` / `a~3` are also tried, calls become 4, and the test fails.
 #[test]
 fn duplicate_job_stops_the_rest_of_a_series_after_a_failure() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -1777,7 +1843,11 @@ fn duplicate_job_stops_the_rest_of_a_series_after_a_failure() {
     notifier.wait_for_completion(file_op::DUPLICATE_ITEM);
 
     let calls = fs.get_calls();
-    assert_eq!(calls.len(), 2, "失敗した連番の残りは試さないこと");
+    assert_eq!(
+        calls.len(),
+        2,
+        "the rest of the failed series must not be tried"
+    );
     assert!(
         !calls.iter().any(
             |c| matches!(c, CallLog::DuplicateItem(_, _, n) if n == "a~2.txt" || n == "a~3.txt")
@@ -1788,23 +1858,24 @@ fn duplicate_job_stops_the_rest_of_a_series_after_a_failure() {
         completions[0]
             .1
             .as_ref()
-            .expect_err("部分失敗は Err で返す"),
+            .expect_err("a partial failure is returned as Err"),
         &crate::domain::error::AppError::ItemsNotTransferred(
             "a~1.txt, a~2.txt, a~3.txt".to_string()
         )
         .to_string(),
-        "連番の取りこぼしは new_name で名指しすること"
+        "the missed items of the series must be named by new_name"
     );
     let undos = notifier.transfer_undos.lock().unwrap();
-    let info = undos[0].as_ref().expect("実績が載っていること");
+    let info = undos[0].as_ref().expect("the results must be carried");
     assert_eq!(info.items.len(), 1);
     assert_eq!(info.items[0].0, PathBuf::from("C:\\test\\b.txt"));
 }
 
-/// #2677: 連番の**途中**が失敗したら、それより前に作れた分は残し、後ろは試さない——実績が
-/// 複製元の項目列の先頭からの連続になること。Undo 側（`duplicate_actuals`）は同じ複製元の
-/// 項目と実績を出現順に対にするので、ここが崩れる（`a~2` が失敗して `a~3` が作られる）と
-/// `a~3` の生成物が `a~2` の記録に結び付く。
+/// #2677: If the **middle** of a series fails, the part created before it is kept and the part
+/// after it is not tried — the results must be contiguous from the start of the sequence of items
+/// of the duplicate source. The Undo side (`duplicate_actuals`) pairs the items of the same
+/// duplicate source with the results in order of appearance, so if this breaks (`a~2` fails and
+/// `a~3` is created), the created item of `a~3` gets tied to the record of `a~2`.
 #[test]
 fn duplicate_job_keeps_a_series_prefix_when_a_middle_copy_fails() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -1835,18 +1906,22 @@ fn duplicate_job_keeps_a_series_prefix_when_a_middle_copy_fails() {
             _ => None,
         })
         .collect();
-    assert_eq!(names, vec!["a~1.txt", "a~2.txt"], "失敗の後ろは試さない");
+    assert_eq!(
+        names,
+        vec!["a~1.txt", "a~2.txt"],
+        "nothing after the failure is tried"
+    );
     let completions = notifier.completions.lock().unwrap();
     assert_eq!(
         completions[0]
             .1
             .as_ref()
-            .expect_err("部分失敗は Err で返す"),
+            .expect_err("a partial failure is returned as Err"),
         &crate::domain::error::AppError::ItemsNotTransferred("a~2.txt, a~3.txt".to_string())
             .to_string(),
     );
     let undos = notifier.transfer_undos.lock().unwrap();
-    let info = undos[0].as_ref().expect("実績が載っていること");
+    let info = undos[0].as_ref().expect("the results must be carried");
     let created: Vec<String> = info
         .items
         .iter()
@@ -1856,11 +1931,12 @@ fn duplicate_job_keeps_a_series_prefix_when_a_middle_copy_fails() {
     assert!(created[0].ends_with("a~1.txt"), "{created:?}");
 }
 
-/// #2066: 中止の旗は項目の**内部**にも届く。1 件目の複製中に旗が立ったら 2 件目へ進まず、
-/// 作れた 1 件だけを実績に載せて `OperationCancelled` で終わること。
+/// #2066: The abort flag also reaches the **inside** of an item. If the flag is raised while the
+/// first item is being duplicated, it does not go on to the second, carries only the one item
+/// that could be created in the results, and ends with `OperationCancelled`.
 ///
-/// `DuplicateJob` が `ctx.cancellation_token` を `duplicate_item` へ渡していないと、モックは
-/// 旗を立てられず 2 件とも作られて `Ok` になる。
+/// If `DuplicateJob` does not pass `ctx.cancellation_token` to `duplicate_item`, the mock cannot
+/// raise the flag, both items are created, and the result is `Ok`.
 #[test]
 fn duplicate_job_stops_inside_an_item_when_cancelled() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -1880,7 +1956,11 @@ fn duplicate_job_stops_inside_an_item_when_cancelled() {
     notifier.wait_for_completion(file_op::DUPLICATE_ITEM);
 
     let calls = fs.get_calls();
-    assert_eq!(calls.len(), 1, "1 件目の内部で止まり 2 件目へ進まないこと");
+    assert_eq!(
+        calls.len(),
+        1,
+        "it must stop inside the first item and not go on to the second"
+    );
     assert!(matches!(&calls[0], CallLog::DuplicateItem(s, _, n)
         if s == &PathBuf::from("C:\\test\\a.txt") && n == "a~1.txt"));
 
@@ -1888,24 +1968,31 @@ fn duplicate_job_stops_inside_an_item_when_cancelled() {
     assert_eq!(
         completions[0].1,
         Err(crate::domain::error::AppError::OperationCancelled.to_string()),
-        "中止で終わること"
+        "it must end with an abort"
     );
 
     let undos = notifier.transfer_undos.lock().unwrap();
-    let info = undos[0].as_ref().expect("実績が載っていること");
-    assert!(!info.clean, "中止なので clean=false");
-    assert_eq!(info.items.len(), 1, "作れた 1 件だけが実績になること");
+    let info = undos[0].as_ref().expect("the results must be carried");
+    assert!(!info.clean, "aborted, so clean=false");
+    assert_eq!(
+        info.items.len(),
+        1,
+        "only the one item that could be created must become the results"
+    );
     assert_eq!(info.items[0].0, PathBuf::from("C:\\test\\a.txt"));
 }
 
-/// #2066（PR#2067 レビュー P1）: 1 件の**内部**で宛先を途中まで作ってから中止されたら、その
-/// 部分生成物を実績に載せること。載せないと部分複製が残ったまま履歴が積まれず
-/// （`build_duplicate_record` は実績が空なら記録しない）、次の `Z` が 1 つ前の無関係な操作を
-/// 取り消す。
+/// #2066 (PR#2067 review P1): If the job is aborted after the destination has been partially
+/// created **inside** one item, that partially created item must be carried in the results. If
+/// not, the partial duplicate would remain with no history pushed (`build_duplicate_record` does
+/// not record when the results are empty), and the next `Z` would cancel the unrelated previous
+/// operation.
 ///
-/// 載る値は**合成パスでなく、FS が戻り値で返した実 id**であること（帰属が FS 側にある
-/// 印。合成パス `join_child(dest_dir, new_name)` に戻す変異でも赤にならないと縛れていない）。
-/// 中止で `created` へ積まない実装では `items` が空で赤。
+/// The carried value must be **not the synthesized path but the actual id the FS returned as its
+/// return value** (a sign that the attribution lies on the FS side; it is not pinned unless a
+/// mutation that reverts to the synthesized path `join_child(dest_dir, new_name)` also turns the
+/// test red). An implementation that does not push to `created` on abort leaves `items` empty and
+/// turns the test red.
 #[test]
 fn duplicate_job_records_the_partial_product_of_a_cancelled_item() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -1925,25 +2012,25 @@ fn duplicate_job_records_the_partial_product_of_a_cancelled_item() {
     assert_eq!(
         completions[0].1,
         Err(crate::domain::error::AppError::OperationCancelled.to_string()),
-        "結末は中止のまま"
+        "the outcome remains an abort"
     );
     let undos = notifier.transfer_undos.lock().unwrap();
-    let info = undos[0].as_ref().expect("実績が載っていること");
-    assert!(!info.clean, "中止なので clean=false");
+    let info = undos[0].as_ref().expect("the results must be carried");
+    assert!(!info.clean, "aborted, so clean=false");
     assert_eq!(
         info.items,
         vec![(
             PathBuf::from("C:\\test\\dir"),
             PathBuf::from("mock-real-id:dir~1")
         )],
-        "FS が返した実 id が生成物として載ること"
+        "the actual id returned by the FS must be carried as the created item"
     );
 }
 
-/// #1427: 1 件も作れなかったときは最初のエラーをそのまま返すこと。
+/// #1427: When not a single item could be created, the first error is returned as is.
 ///
-/// 名前を挙げる形（`ItemsNotTransferred`）へ丸めると、単一複製の失敗が現行より粗くなる
-/// ——理由が唯一の手掛かりなので握り潰さない。
+/// Rounding it into the form that lists names (`ItemsNotTransferred`) would make the failure of a
+/// single duplicate coarser than it is now — the reason is the only clue, so it is not swallowed.
 #[test]
 fn duplicate_job_surfaces_the_original_error_when_nothing_was_created() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -1960,18 +2047,22 @@ fn duplicate_job_surfaces_the_original_error_when_nothing_was_created() {
     notifier.wait_for_completion(file_op::DUPLICATE_ITEM);
 
     let completions = notifier.completions.lock().unwrap();
-    let err = completions[0].1.as_ref().expect_err("失敗は Err で返す");
-    assert!(err.contains("boom"), "元のエラーをそのまま返すこと: {err}");
+    let err = completions[0].1.as_ref().expect_err("fails with Err");
+    assert!(
+        err.contains("boom"),
+        "the original error must be returned as is: {err}"
+    );
     assert!(
         !err.contains(
             &crate::domain::error::AppError::ItemsNotTransferred(String::new()).to_string()
         ),
-        "名前を挙げる形へ丸めないこと: {err}"
+        "it must not be rounded into the form that lists names: {err}"
     );
 }
 
-/// #1427: 対象が空なら投入しない。ジョブが 1 件も触らずに完了すると、進捗ダイアログと
-/// 再列挙だけが起きて履歴に空のレコードが積まれる。
+/// #1427: If the targets are empty, nothing is submitted. If a job completed without touching a
+/// single item, only the progress dialog and a re-enumeration would occur, and an empty record
+/// would be pushed onto the history.
 #[test]
 fn duplicate_request_with_no_items_is_not_submitted() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -1986,8 +2077,10 @@ fn duplicate_request_with_no_items_is_not_submitted() {
     assert!(fs.get_calls().is_empty());
 }
 
-/// `(複製元, 生成する名前, 複製先)` から投入用の項目を組む——`dup_item` と違い、複製先を
-/// 明示的に指定できる（検索結果からの複製のように親が複製元と一致しない項目を作るため, #2261）。
+/// Builds an item for submission from `(duplicate source, name to generate, duplicate
+/// destination)` — unlike `dup_item`, the duplicate destination can be specified explicitly (to
+/// create an item whose parent does not match the duplicate source, such as a duplicate from
+/// search results, #2261).
 fn dup_item_to(
     source: &str,
     new_name: &str,
@@ -2002,8 +2095,9 @@ fn dup_item_to(
     }
 }
 
-/// #2261: 項目ごとに違う宛先へ複製すること。全項目を 1 つの `dest_dir` へまとめて渡していた
-/// 頃の実装へ戻す変異では、2 件目が 1 件目の宛先へ複製されて赤になる。
+/// #2261: Each item is duplicated to a different destination. In a mutation that reverts to the
+/// implementation from when all items were passed together to a single `dest_dir`, the second
+/// item is duplicated to the first item's destination and the test turns red.
 #[test]
 fn each_item_is_duplicated_into_its_own_dest_dir() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -2029,9 +2123,10 @@ fn each_item_is_duplicated_into_its_own_dest_dir() {
         if s == &PathBuf::from("C:\\b\\x.txt") && d == &PathBuf::from("C:\\b") && n == "x~1.txt"));
 }
 
-/// 宛先の第 1 階層（`C:\a` / `C:\b`）ごとに違う `ResourceKey::Volume` を宣言する FS。
-/// `MockFileSystem` は `resource_key` を宣言しない（既定 `None` → `Instance`、常に 1 つに
-/// 畳まる）ので、実在のローカル FS がボリュームごとに分けるのと同じ状況を作るための代役。
+/// An FS that declares a different `ResourceKey::Volume` for each first level of the destination
+/// (`C:\a` / `C:\b`). `MockFileSystem` does not declare a `resource_key` (the default is `None` →
+/// `Instance`, always folded into one), so this is a stand-in to create the same situation as the
+/// real local FS dividing by volume.
 struct PerTopSegmentVolumeFs(MockFileSystem);
 
 impl FileSystem for PerTopSegmentVolumeFs {
@@ -2053,7 +2148,7 @@ impl FileSystem for PerTopSegmentVolumeFs {
         self.0.get_item(path)
     }
     fn resource_key(&self, path: &Path) -> Option<ResourceKey> {
-        // ボリュームを解決できない場所（subst・ジャンクション先など）の代役。
+        // A stand-in for a place whose volume cannot be resolved (subst, a junction target, etc.).
         if path.starts_with("C:\\unresolved") {
             return Some(ResourceKey::All);
         }
@@ -2071,9 +2166,10 @@ impl FileSystem for PerTopSegmentVolumeFs {
     }
 }
 
-/// #2261: `resource_keys` は宛先が複数あれば両方を含み、同じ宛先が複数件あっても重複しない
-/// こと。重複したまま予約すると同じ資源キーを持つはずのジョブどうしが誤って並走したり、
-/// 逆に無関係な資源まで直列化したりする。
+/// #2261: `resource_keys` includes both when there are multiple destinations, and does not contain
+/// duplicates even when the same destination appears more than once. If reserved with the
+/// duplicates left in, jobs that should hold the same resource key could wrongly run in parallel,
+/// or conversely even unrelated resources could be serialized.
 #[test]
 fn resource_keys_cover_every_destination() {
     let fs: Arc<dyn FileSystem> = Arc::new(PerTopSegmentVolumeFs(MockFileSystem::new(vec![])));
@@ -2088,7 +2184,11 @@ fn resource_keys_cover_every_destination() {
         acl: Default::default(),
     };
     let keys = job.resource_keys();
-    assert_eq!(keys.len(), 2, "宛先 2 つぶんのキーに畳むこと: {keys:?}");
+    assert_eq!(
+        keys.len(),
+        2,
+        "it must be folded into keys for the 2 destinations: {keys:?}"
+    );
     let expected_a =
         crate::domain::file_system::resource_key_of(fs.as_ref(), &PathBuf::from("C:\\a"));
     let expected_b =
@@ -2096,19 +2196,21 @@ fn resource_keys_cover_every_destination() {
     assert!(
         keys.iter()
             .any(|k| crate::application::job_manager::scheduler::conflicts(k, &expected_a)),
-        "C:\\a 宛のキーが無い: {keys:?}"
+        "there is no key for C:\\a: {keys:?}"
     );
     assert!(
         keys.iter()
             .any(|k| crate::application::job_manager::scheduler::conflicts(k, &expected_b)),
-        "C:\\b 宛のキーが無い: {keys:?}"
+        "there is no key for C:\\b: {keys:?}"
     );
 }
 
-/// #2261: 宛先の 1 つでもボリュームを解決できなければ（`All`）、ジョブ全体が `All` になる
-/// こと。`conflicts` で重複を判定すると `All` は何とでも競合するので、**先に別のキーが入って
-/// いると `All` のほうが捨てられ**、解決できなかった宛先を使う別のジョブと並走する
-/// （`transfer_keys` が 2026-09-13 に実機で踏んだ形）。`All` を 2 件目以降に置くのが要点。
+/// #2261: If the volume of even one destination cannot be resolved (`All`), the whole job becomes
+/// `All`. If duplicates are judged with `conflicts`, `All` conflicts with anything, so **if a
+/// different key has already been put in, the `All` is discarded** and the job runs in parallel
+/// with another job that uses the destination that could not be resolved (the form that
+/// `transfer_keys` stepped on in a real run on 2026-09-13). The point is to put `All` at the
+/// second or later position.
 #[test]
 fn resource_keys_fall_back_to_all_when_a_later_destination_is_unresolved() {
     let fs: Arc<dyn FileSystem> = Arc::new(PerTopSegmentVolumeFs(MockFileSystem::new(vec![])));
@@ -2124,7 +2226,7 @@ fn resource_keys_fall_back_to_all_when_a_later_destination_is_unresolved() {
     let keys = job.resource_keys();
     assert!(
         matches!(keys.as_slice(), [ResourceKey::All]),
-        "解決できない宛先が 1 つでもあればジョブ全体を All にすること: {keys:?}"
+        "if even one destination cannot be resolved, the whole job must be All: {keys:?}"
     );
 }
 
@@ -2135,8 +2237,9 @@ fn test_request_compress_items() {
     let service = JobManager::new(notifier.clone());
 
     let srcs = vec![PathBuf::from("C:\\src\\file1.txt")];
-    // 宛先の拡張子（`.zip`）と選んだ形式（7z）をわざとずらし、ジョブが**形式のほうを**
-    // 運んでいることを確かめる（#866）。一致させると取り違えても緑になる。
+    // The destination's extension (`.zip`) and the chosen format (7z) are deliberately made to
+    // differ, to confirm that the job carries **the format** (#866). If they matched, the test
+    // would be green even if the two were mixed up.
     let dst = PathBuf::from("C:\\dst\\archive.zip");
     service.request_compress_items(
         srcs.clone(),
@@ -2160,8 +2263,8 @@ fn test_request_compress_items() {
             assert_eq!(s, &srcs);
             assert_eq!(d, &dst);
             assert_eq!(*format, ArchiveFormat::SevenZ);
-            // 鍵もジョブを通って FS まで届く（#1650）。ここを見ないと、ジョブが鍵を
-            // 落としても「圧縮は動いた」だけで緑になる。
+            // The key also travels through the job to the FS (#1650). Without checking this, even
+            // if the job dropped the key, the test would be green with only "the compression ran".
             assert_eq!(password.as_deref(), Some("hunter2"));
         }
         _ => panic!("Unexpected call: {:?}", calls[0]),
@@ -2217,8 +2320,8 @@ fn test_request_extract_items() {
 
 #[test]
 fn test_request_create_file_resolves_unique_name() {
-    // #1079: 一意名の解決はジョブ（ワーカースレッド）が行う。既存の "New File" があれば
-    // "New File (2)" へ採番されること。
+    // #1079: Resolving a unique name is done by the job (worker thread). If "New File" already
+    // exists, it must be numbered to "New File (2)".
     let fs = Arc::new(MockFileSystem::new(vec!["C:\\test\\New File"]));
     let notifier = Arc::new(CapturingFileOperationNotifier::new());
     let service = JobManager::new(notifier.clone());
@@ -2254,10 +2357,11 @@ fn test_request_empty_lists_no_call() {
     let notifier = Arc::new(CapturingFileOperationNotifier::new());
     let service = JobManager::new(notifier.clone());
 
-    // 空リストはいずれもジョブを投入しない（`request_*` はワーカーへ渡す前に同期で弾く）。
-    // 待つ対象が無いため待ち合わせは不要だが、その代わりに「投入されなかったこと」を
-    // 戻り値の `None` で直接押さえる。`fs.get_calls()` が空であることだけを見ていると、
-    // ジョブが投入されていてもワーカーが動く前に読んだだけで緑になり得る。
+    // An empty list never submits a job (`request_*` rejects it synchronously before handing off
+    // to the worker). There is nothing to wait for, so no synchronization is needed, but instead
+    // "nothing was submitted" is pinned directly by the return value `None`. If only
+    // `fs.get_calls()` being empty were checked, the test could be green merely because it read
+    // before the worker ran, even if a job had been submitted.
     assert!(service.request_delete_items(vec![], None).is_none());
     assert!(
         service
@@ -2459,8 +2563,9 @@ fn test_error_notification_op_types_for_critical_ops() {
         Default::default(),
     );
 
-    // 3 ジョブとも既定の Exclusive レーン（直列キュー）なので、投入順に完了する。
-    // 通知の並びまで検証するため、op_type ではなく件数で待つ。
+    // All 3 jobs are on the default Exclusive lane (a serial queue), so they complete in
+    // submission order. To verify even the order of the notifications, it waits on the count
+    // rather than on op_type.
     notifier.wait_for_completion_count(3);
 
     let completions = notifier.completions.lock().unwrap();
@@ -2489,8 +2594,8 @@ fn test_error_notification_op_types_for_critical_ops() {
 fn test_cancellation_behavior() {
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    // 実行開始を通知し、キャンセルされるまでスピンするテスト用ジョブ。
-    // 並行実行下でも決定的にキャンセルを観測できるようにする。
+    // A test job that signals the start of execution and spins until canceled. It lets the
+    // cancellation be observed deterministically even under concurrent execution.
     struct SpinJob {
         started: Arc<AtomicBool>,
     }
@@ -2519,17 +2624,17 @@ fn test_cancellation_behavior() {
         started: started.clone(),
     }));
 
-    // ジョブが実行を開始するまで待つ（Exclusive ワーカーが取り出すまで）。
+    // Waits until the job starts executing (until the Exclusive worker picks it up).
     while !started.load(Ordering::SeqCst) {
         std::thread::yield_now();
     }
 
-    // 実行中ジョブを JobId 指定でキャンセルする。
+    // Cancels the running job by specifying its JobId.
     service.request_cancel(id);
 
-    // 完了通知が記録されるまで待つ。
-    // （registry の削除は notify_complete より前に行われるため、通知の到達を待てば
-    //   job_status は確実に `None` を返す）
+    // Waits until the completion notification is recorded.
+    // (The registry removal happens before notify_complete, so once the notification has arrived,
+    //  job_status reliably returns `None`.)
     let mut waited = 0;
     loop {
         if notifier.completions.lock().unwrap().len() == 1 {
@@ -2542,11 +2647,11 @@ fn test_cancellation_behavior() {
         waited += 1;
     }
 
-    // 完了（キャンセル）したジョブは registry から削除される（#450）。
+    // A job that has completed (canceled) is removed from the registry (#450).
     assert_eq!(service.job_status(id), None);
 
     let completions = notifier.completions.lock().unwrap();
     assert_eq!(completions.len(), 1);
-    // OperationCancelled は notify_complete でそのまま Err として記録される。
+    // OperationCancelled is recorded as is as an Err by notify_complete.
     assert!(completions[0].1.is_err());
 }

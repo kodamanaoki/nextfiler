@@ -1,11 +1,13 @@
-//! 重複ファイル検索（#879）の走査ジョブ。
+//! The scan job of duplicate file search (#879).
 //!
-//! グループ化そのものは `application::duplicate_finder` のユニットテストが押さえているので、
-//! ここは**ジョブとしての振る舞い**——再帰列挙、段階比較が実際に読む量を削っていること、
-//! 読めなかったものを黙って落とさないこと、キャンセル、進捗——を見る。
+//! The grouping itself is covered by the unit tests of `application::duplicate_finder`, so this
+//! file looks at the **behavior as a job** — recursive enumeration, the staged comparison actually
+//! cutting down the amount read, not silently dropping what could not be read, cancellation, and
+//! progress.
 //!
-//! 「段階比較になっている」は結果からは分からない（全部を全部と比べても答えは同じ）。
-//! **FS の呼び出し記録**（`OpenRead` / `OpenReadBounded`）で、読んでいないことまで確かめる。
+//! "The comparison is staged" cannot be told from the result (comparing everything with everything
+//! gives the same answer). The **FS call log** (`OpenRead` / `OpenReadBounded`) is used to confirm
+//! even that nothing was read.
 
 use super::super::*;
 use crate::application::duplicate_finder::{
@@ -19,7 +21,7 @@ use std::sync::{Arc, Mutex};
 
 const ROOT: &str = r"C:\work";
 
-/// reparse point（シンボリックリンク / ジャンクション）の属性ビット。
+/// The attribute bit of a reparse point (symbolic link / junction).
 const REPARSE: u32 = 0x0000_0400;
 
 fn path(rel: &str) -> PathBuf {
@@ -38,13 +40,14 @@ fn dir_item(rel: &str, attributes: u32) -> FileItem {
     FileItem::new(name, p, FileType::Directory, 0, None, attributes)
 }
 
-/// `rel` に中身 `data` のファイルを置き、`FileItem`（サイズは実体と同じ）を返す。
+/// Places a file with content `data` at `rel` and returns its `FileItem` (the size equals the
+/// real one).
 fn place(fs: &MockFileSystem, rel: &str, data: &[u8]) -> FileItem {
     fs.set_read_data(path(rel), data.to_vec());
     file_item(rel, data.len() as u64, 0)
 }
 
-/// 走査結果を「名前 → 場所」の対応に落とす。
+/// Reduces a scan result to a "name → location" mapping.
 fn locations(scan: &DuplicateScan) -> Vec<(String, String)> {
     scan.groups
         .iter()
@@ -67,12 +70,13 @@ fn scan_job(fs: &Arc<MockFileSystem>, collected: &Arc<Mutex<DuplicateScan>>) -> 
     }
 }
 
-/// ジョブを単体で（ワーカースレッドを介さず）実行する。集めた進捗も返す。
+/// Runs the job on its own (without going through a worker thread). Also returns the progress
+/// collected.
 fn run(job: &dyn FileJob, token: &AtomicBool) -> (Result<(), AppError>, Vec<ProgressInfo>) {
     run_with(job, token, |_| {})
 }
 
-/// 進捗を見ながら実行する（キャンセルを途中で立てる用）。
+/// Runs while watching the progress (for raising the cancellation midway).
 fn run_with(
     job: &dyn FileJob,
     token: &AtomicBool,
@@ -100,7 +104,7 @@ fn run_with(
     (result, seen.into_inner().unwrap())
 }
 
-/// 走査結果を「組ごとの名前」に落とす（順序を保ったまま比べる）。
+/// Reduces a scan result to "the names per group" (compared with the order preserved).
 fn group_names(scan: &DuplicateScan) -> Vec<Vec<String>> {
     scan.groups
         .iter()
@@ -117,14 +121,15 @@ fn opened_head(fs: &MockFileSystem, rel: &str) -> bool {
         .contains(&CallLog::OpenReadBounded(path(rel), PARTIAL_HASH_BYTES))
 }
 
-/// 内容が一致するファイルが組になり、一致しないものは出ない（受け入れ基準 1）。
+/// Files with identical content form a group, and those that do not match do not appear
+/// (acceptance criterion 1).
 #[test]
 fn identical_files_are_grouped_and_others_are_not() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
     let items = vec![
         place(&fs, "a.txt", b"same content"),
         place(&fs, "b.txt", b"same content"),
-        // 長さが違う＝サイズ群にすら入らない。
+        // A different length = it does not even enter the size group.
         place(&fs, "c.txt", b"different"),
     ];
     fs.set_directory_listing(PathBuf::from(ROOT), items);
@@ -140,10 +145,11 @@ fn identical_files_are_grouped_and_others_are_not() {
     assert_eq!(scan.groups[0].size, "same content".len() as u64);
 }
 
-/// 先頭ハッシュ（bounded 読み取り）の入口へキャンセルトークンが渡る（#2108）。
+/// The cancel token is handed to the entry point of the head hash (bounded read) (#2108).
 ///
-/// 書庫の読み口（NAS の再開待ち・tar のエントリ境界）はトークンが届いて初めて止められる。
-/// `hash_file` が `open_read_bounded` を `None` で呼ぶ変異はここで検出する。
+/// The reader of an archive (waiting for a NAS to resume, a tar entry boundary) can be stopped
+/// only once the token reaches it. A mutation where `hash_file` calls `open_read_bounded` with
+/// `None` is detected here.
 #[test]
 fn head_hash_hands_the_cancel_token_to_the_bounded_read() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -160,18 +166,18 @@ fn head_hash_hands_the_cancel_token_to_the_bounded_read() {
     let supplied = fs.open_read_bounded_cancel_supplied.lock().unwrap();
     assert!(
         !supplied.is_empty(),
-        "先頭ハッシュは bounded 読み取りを使うはず"
+        "the head hash should use a bounded read"
     );
     assert!(
         supplied.iter().all(|&v| v),
-        "bounded 読み取りの全呼び出しにキャンセルトークンを渡すべき: {supplied:?}"
+        "the cancel token should be passed to every bounded read call: {supplied:?}"
     );
 }
 
-/// **サイズが同じでも内容が違えば重複ではない**（受け入れ基準 2）。
+/// **Files of the same size but different content are not duplicates** (acceptance criterion 2).
 ///
-/// 違いを先頭ブロックより**後ろ**に置く。先頭だけを見て判定していればここで落ちる
-/// （両者は先頭 64 KiB が完全に同一）。
+/// The difference is placed **after** the head block. If the judgment looked only at the head,
+/// this would fail here (the first 64 KiB of the two are completely identical).
 #[test]
 fn same_size_with_different_content_is_not_a_duplicate() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -180,7 +186,11 @@ fn same_size_with_different_content_is_not_a_duplicate() {
     a.extend_from_slice(b"tail-A");
     let mut b = head;
     b.extend_from_slice(b"tail-B");
-    assert_eq!(a.len(), b.len(), "サイズは同じでなければ検証にならない");
+    assert_eq!(
+        a.len(),
+        b.len(),
+        "the sizes must be the same or this verifies nothing"
+    );
 
     let items = vec![place(&fs, "a.bin", &a), place(&fs, "b.bin", &b)];
     fs.set_directory_listing(PathBuf::from(ROOT), items);
@@ -195,18 +205,20 @@ fn same_size_with_different_content_is_not_a_duplicate() {
     let scan = collected.lock().unwrap().clone();
     assert!(
         scan.groups.is_empty(),
-        "末尾だけが違うファイルを重複としてはならない: {:?}",
+        "files that differ only at the end must not be reported as duplicates: {:?}",
         group_names(&scan)
     );
-    // 先頭が一致したので全体を読む段まで進んだ（＝第 3 段が実際に効いている）。
+    // The heads matched, so it went on to the stage that reads the whole file (= the 3rd stage is
+    // actually working).
     assert!(
         opened_whole(&fs, "a.bin") && opened_whole(&fs, "b.bin"),
-        "先頭一致の組は全体を読んで判定すべき: {:?}",
+        "a pair whose heads match should be judged by reading the whole file: {:?}",
         fs.get_calls()
     );
 }
 
-/// 先頭ブロックの時点で違えば、**全体は読まない**（第 2 段が候補を削っている）。
+/// If they already differ at the head block, **the whole file is not read** (the 2nd stage is
+/// cutting down the candidates).
 #[test]
 fn files_differing_in_the_head_are_never_read_in_full() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -226,17 +238,18 @@ fn files_differing_in_the_head_are_never_read_in_full() {
     assert!(collected.lock().unwrap().groups.is_empty());
     assert!(
         opened_head(&fs, "a.bin"),
-        "先頭は上限つきで読むべき: {:?}",
+        "the head should be read with an upper limit: {:?}",
         fs.get_calls()
     );
     assert!(
         !opened_whole(&fs, "a.bin") && !opened_whole(&fs, "b.bin"),
-        "先頭で違いが出た組を全体まで読んではならない: {:?}",
+        "a pair that differs at the head must not be read in full: {:?}",
         fs.get_calls()
     );
 }
 
-/// **サイズが一意なファイルは 1 バイトも読まない**（第 1 段が最も効く部分）。
+/// **A file with a unique size is not read at all, not even one byte** (the part where the 1st
+/// stage works best).
 #[test]
 fn files_with_a_unique_size_are_never_opened() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -256,12 +269,12 @@ fn files_with_a_unique_size_are_never_opened() {
 
     assert!(
         !opened_head(&fs, "lonely.txt") && !opened_whole(&fs, "lonely.txt"),
-        "サイズが一意なファイルを開いてはならない: {:?}",
+        "a file with a unique size must not be opened: {:?}",
         fs.get_calls()
     );
 }
 
-/// 0 バイトどうしも内容一致として組にする（黙って落とさない）。
+/// Zero-byte files are also grouped as matching content (not silently dropped).
 #[test]
 fn zero_byte_files_are_reported_as_duplicates() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -280,7 +293,7 @@ fn zero_byte_files_are_reported_as_duplicates() {
     );
 }
 
-/// サブフォルダーをまたいで探す（重複が同じフォルダーに並んでいるとは限らない）。
+/// Searches across subfolders (duplicates are not necessarily in the same folder).
 #[test]
 fn duplicates_are_found_across_subdirectories() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -310,11 +323,12 @@ fn duplicates_are_found_across_subdirectories() {
     assert_eq!(
         group_names(&scan),
         vec![vec!["top.txt", "deep.txt", "deepest.txt"]],
-        "深さに関係なく 1 つの組になるべき"
+        "they should form one group regardless of depth"
     );
-    // 場所は**走査が下りながら**組み立てた起点からの相対パス。`path.parent()` から導くと、
-    // ID ベースのクラウド FS（`gdrive://{id}`）で全行が同じ文字列になり、同名ファイルを
-    // 見分けられなくなる（#1164 と同じ、パスの形に寄りかかる判断の罠）。
+    // The location is the path relative to the origin, built **while the scan descends**. Deriving
+    // it from `path.parent()` would make every row the same string on an ID-based cloud FS
+    // (`gdrive://{id}`), so files with the same name could not be told apart (the same trap as
+    // #1164: a judgment that leans on the shape of the path).
     assert_eq!(
         locations(&scan),
         vec![
@@ -322,14 +336,16 @@ fn duplicates_are_found_across_subdirectories() {
             ("deep.txt".to_string(), "sub".to_string()),
             ("deepest.txt".to_string(), "sub/inner".to_string()),
         ],
-        "起点直下は空・以降は相対パスであるべき"
+        "directly under the origin should be empty, and below it a relative path"
     );
 }
 
-/// reparse point はファイル・フォルダーのどちらも辿らず、件数を数える（#940 と同じ規則）。
+/// A reparse point is followed neither as a file nor as a folder, and is counted (the same rule
+/// as #940).
 ///
-/// フォルダーを辿ると junction cycle で終わらなくなり、ファイルは独立した複製ではないので
-/// 削除候補に出してはいけない。**黙って落とさない**ことまで見る。
+/// Following a folder would never terminate because of a junction cycle, and a file is not an
+/// independent copy, so it must not be offered as a deletion candidate. This also checks that
+/// **nothing is silently dropped**.
 #[test]
 fn reparse_points_are_skipped_and_counted() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -358,25 +374,31 @@ fn reparse_points_are_skipped_and_counted() {
     assert_eq!(
         group_names(&scan),
         vec![vec!["a.txt", "b.txt"]],
-        "リンクを組に入れてはならない"
+        "links must not be put into a group"
     );
-    assert_eq!(scan.skipped_links, 2, "ファイルとフォルダーの両方を数える");
+    assert_eq!(
+        scan.skipped_links, 2,
+        "both the file and the folder are counted"
+    );
     assert!(
         !fs.get_calls()
             .contains(&CallLog::ListDirectory(path("junction"))),
-        "ジャンクションの中へ入ってはならない: {:?}",
+        "must not enter the junction: {:?}",
         fs.get_calls()
     );
 }
 
-/// 重複除去ファイル（reparse だが中身を透過的に読める）は候補に入り、同内容の通常ファイルと
-/// 組になる。読めない tag（AppExecLink）は従来どおり数えて飛ばす（#2402）。
+/// A deduplicated file (a reparse point whose content can still be read transparently) becomes a
+/// candidate and is grouped with a normal file of the same content. A tag that cannot be read
+/// (AppExecLink) is counted and skipped as before (#2402).
 ///
-/// 名前代理でない opaque なフォルダー（DFS link）へも降りない。AppExecLink は `Symlink` 型なので
-/// 種別の側でも止まるが、DFS link は `Directory` 型なので reparse の判定だけが止める。
+/// It also does not descend into an opaque folder that is not a name surrogate (a DFS link).
+/// AppExecLink is of type `Symlink`, so the file type also stops it, but a DFS link is of type
+/// `Directory`, so only the reparse judgment stops it.
 ///
-/// 落ちる条件: 重複検索 `walk` の判定を `is_reparse_point()` に戻す（重複除去が組に入らない）、
-/// または `is_link_reparse_point()` へ緩める（DFS link の中の同内容ファイルが組に入る）。
+/// Fails when: the judgment of the duplicate search `walk` is reverted to `is_reparse_point()`
+/// (the deduplicated file no longer enters a group), or loosened to `is_link_reparse_point()` (a
+/// file of the same content inside the DFS link enters a group).
 #[test]
 fn a_dedup_file_is_a_candidate_but_an_app_exec_link_is_skipped() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -413,21 +435,26 @@ fn a_dedup_file_is_a_candidate_but_an_app_exec_link_is_skipped() {
     assert_eq!(
         group_names(&scan),
         vec![vec!["a.txt", "dedup.bin"]],
-        "重複除去ファイルは実体として組に入る"
+        "a deduplicated file enters a group as a real file"
     );
-    assert_eq!(scan.skipped_links, 2, "AppExecLink と DFS link を数える");
+    assert_eq!(
+        scan.skipped_links, 2,
+        "AppExecLink and the DFS link are counted"
+    );
 }
 
-/// **属性ビットを持たない FS のリンクも対象外にする。**
+/// **Links on an FS that has no attribute bits are excluded too.**
 ///
-/// SFTP / FTP はリンクを `FileType::Symlink` + `attributes = 0` で返す（属性ビットは
-/// ローカル FS だけが立てる）。属性だけを見ていると、これらのリンクは通常ファイルの候補に
-/// 入り、`open_read` がサーバー側で参照先を辿るので**実体と同じ組に並ぶ**。ユーザーが
-/// リンクを残して実体を消せば参照元が壊れる。
+/// SFTP / FTP return a link as `FileType::Symlink` + `attributes = 0` (only the local FS sets the
+/// attribute bits). If only the attributes were looked at, these links would become candidates as
+/// normal files, and since `open_read` follows the target on the server side, they would **line
+/// up in the same group as the real file**. If the user then keeps the link and deletes the real
+/// file, the link breaks.
 #[test]
 fn symlinks_without_the_reparse_attribute_are_skipped_too() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
-    // 参照先と同じ内容が読めるリンク（サーバー側で辿られた状態）。属性は 0。
+    // A link from which the same content as the target can be read (as followed on the server
+    // side). The attributes are 0.
     fs.set_read_data(path("link.txt"), b"payload".to_vec());
     let link = FileItem::new(
         "link.txt".to_string(),
@@ -457,27 +484,29 @@ fn symlinks_without_the_reparse_attribute_are_skipped_too() {
     assert_eq!(
         group_names(&scan),
         vec![vec!["a.txt", "b.txt"]],
-        "リンクを実体と同じ組に並べてはならない"
+        "a link must not line up in the same group as the real file"
     );
     assert_eq!(scan.skipped_links, 1);
     assert!(
         !opened_head(&fs, "link.txt") && !opened_whole(&fs, "link.txt"),
-        "リンクを読みにいってはならない: {:?}",
+        "must not go and read the link: {:?}",
         fs.get_calls()
     );
 }
 
-/// **「先頭だけ読めない」を「読めない」に畳まない。**
+/// **Do not fold "only the head cannot be read" into "cannot be read".**
 ///
-/// 逐次読みできない形式（RAR）は上限を超えるエントリの先頭を取り出せず
-/// [`AppError::ArchiveEntryTooLarge`] を返す契約（#1094）。読み取り失敗として畳むと、
-/// そのエントリは内容が同じでも必ず候補から消え、しかも「読めませんでした」と数えられる
-/// ——実際には読めるのに。全体を読んで判定を続けるべき。
+/// A format that cannot be read sequentially (RAR) cannot extract the head of an entry that
+/// exceeds the limit, and the contract is to return [`AppError::ArchiveEntryTooLarge`] (#1094).
+/// If that were folded into a read failure, the entry would always vanish from the candidates even
+/// when its content is the same, and would even be counted as "could not be read" — although it
+/// can in fact be read. The judgment should continue by reading the whole file.
 #[test]
 fn entries_that_cannot_be_read_bounded_fall_back_to_a_whole_read() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
-    // 先頭が一致する 3 件。**1 件目**を「先頭だけは読めない」形式にする——群の途中で諦めると
-    // そこから先の候補が記帳を素通りするので、先頭に置いて経路を最大限に通す。
+    // Three files whose heads match. The **first one** is made the "only the head cannot be read"
+    // kind — giving up midway through a group would let the candidates after it slip past the
+    // bookkeeping, so it is put first to push the route through as far as possible.
     let size = PARTIAL_HASH_BYTES as usize + 200;
     let data = vec![b'r'; size];
     let items = vec![
@@ -496,20 +525,21 @@ fn entries_that_cannot_be_read_bounded_fall_back_to_a_whole_read() {
     assert_eq!(
         group_names(&scan),
         vec![vec!["a.bin", "b.bin", "c.bin"]],
-        "先頭だけ読めない側を候補から落としてはならない"
+        "the one whose head alone cannot be read must not be dropped from the candidates"
     );
     assert_eq!(
         scan.unreadable_files, 0,
-        "読めているものを「読み取れませんでした」に数えてはならない"
+        "what could be read must not be counted as \"could not be read\""
     );
     assert!(
         opened_whole(&fs, "a.bin"),
-        "上限つきで失敗したら全体を読むべき: {:?}",
+        "when the bounded read fails, the whole file should be read: {:?}",
         fs.get_calls()
     );
 
-    // **途中の進捗まで見る。** 完了結果だけを見ていると、群末尾の `sync_to` が帳尻を合わせる
-    // ので「全部 0 のまま最後に一気に飛ぶ」進捗を緑で通してしまう。
+    // **Look at the progress midway too.** If only the completion result were looked at, the
+    // `sync_to` at the end of the group would make the books balance, so a progress that "stays at
+    // 0 throughout and jumps all at once at the end" would pass green.
     let byte_progress: Vec<&ProgressInfo> = seen
         .iter()
         .filter(|i| i.byte_scope == ByteProgressScope::Job)
@@ -518,17 +548,19 @@ fn entries_that_cannot_be_read_bounded_fall_back_to_a_whole_read() {
         byte_progress
             .iter()
             .any(|i| i.processed_items > 0 && i.processed_items < 3),
-        "全体ハッシュ中に件数が進んでいない: {:?}",
+        "the count did not advance during the whole-file hash: {:?}",
         byte_progress
             .iter()
             .map(|i| i.processed_items)
             .collect::<Vec<_>>()
     );
-    // **最後の 1 件を読み終えた時点で総量に届いていること**まで見る。群末尾の `sync_to` は
-    // 帳尻を合わせてしまうので、「最後にそこへ飛んだ」のか「読みながら積み上がった」のかは
-    // 最終値だけでは区別が付かない。総量に達した報告が 2 回（読み終えた時点＋群の切れ目）
-    // あることで、記帳が候補ごとに欠けていないと言える——1 件でも先頭ぶんを積み損ねていると、
-    // 読み終えた時点の値は総量に届かず 1 回きりになる。
+    // Also check **that the total has been reached at the moment the last file finishes being
+    // read**. The `sync_to` at the end of the group makes the books balance, so whether it "jumped
+    // there at the end" or "built up while reading" cannot be told from the final value alone.
+    // Having two reports that reach the total (at the moment reading finishes + at the group
+    // boundary) shows that the bookkeeping is not missing for any candidate — if even one file
+    // failed to add up its head portion, the value at the moment reading finishes would not reach
+    // the total and there would be only one such report.
     let total = (size * 3) as u64;
     let reached = byte_progress
         .iter()
@@ -536,20 +568,20 @@ fn entries_that_cannot_be_read_bounded_fall_back_to_a_whole_read() {
         .count();
     assert!(
         reached >= 2,
-        "読み終えた時点で総量に届いていない（候補ごとに先頭ぶんが欠けている）: {:?}",
+        "the total was not reached when reading finished (the head portion is missing per candidate): {:?}",
         byte_progress
             .iter()
             .map(|i| i.processed_bytes)
             .collect::<Vec<_>>()
     );
-    let last = byte_progress.last().expect("バイト進捗があるはず");
+    let last = byte_progress.last().expect("there should be byte progress");
     assert_eq!(last.processed_bytes, total);
     assert_eq!(last.processed_items, 3);
 }
 
-/// 読めなかったフォルダーは飛ばして続けるが、件数は残す。
+/// A folder that could not be read is skipped and the scan continues, but the count is kept.
 ///
-/// 握り潰すと、その枝にある重複を「無い」と伝えることになる。
+/// Swallowing it would report the duplicates in that branch as "none".
 #[test]
 fn unreadable_subdirectory_is_skipped_but_counted() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -558,39 +590,46 @@ fn unreadable_subdirectory_is_skipped_but_counted() {
         vec![
             place(&fs, "a.txt", b"payload"),
             place(&fs, "b.txt", b"payload"),
-            // listing を設定しない＝列挙が失敗する。
+            // No listing is set = the enumeration fails.
             dir_item("locked", 0),
         ],
     );
 
     let collected = Arc::new(Mutex::new(DuplicateScan::default()));
     let (result, _) = run(&scan_job(&fs, &collected), &AtomicBool::new(false));
-    assert!(result.is_ok(), "配下の 1 枝が読めないだけで失敗にしない");
+    assert!(
+        result.is_ok(),
+        "a single unreadable branch below must not make the job fail"
+    );
 
     let scan = collected.lock().unwrap().clone();
     assert_eq!(group_names(&scan), vec![vec!["a.txt", "b.txt"]]);
     assert_eq!(scan.unreadable_dirs, 1);
     assert!(
         !scan.is_conclusively_empty(),
-        "読めなかった枝がある限り「重複はありません」とは言えない"
+        "as long as there is a branch that could not be read, \"no duplicates\" cannot be claimed"
     );
 }
 
-/// **起点そのものが読めないのはジョブの失敗。** 0 件と区別できないと、探せていないのに
-/// 「重複はありません」と表示される。
+/// **When the origin itself cannot be read, the job fails.** If that cannot be told apart from 0
+/// results, "no duplicates" would be displayed even though nothing could be searched.
 #[test]
 fn unreadable_root_fails_the_job() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
     let collected = Arc::new(Mutex::new(DuplicateScan::default()));
     let (result, _) = run(&scan_job(&fs, &collected), &AtomicBool::new(false));
-    assert!(result.is_err(), "起点が読めなければ失敗として返すべき");
+    assert!(
+        result.is_err(),
+        "if the origin cannot be read, it should be returned as a failure"
+    );
 }
 
-/// 読めなかったファイルは候補から外すが、件数は残す。**重複でないことは確かめられていない。**
+/// A file that could not be read is removed from the candidates, but the count is kept. **It has
+/// not been confirmed that it is not a duplicate.**
 #[test]
 fn unreadable_file_is_counted_and_does_not_abort_the_scan() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
-    // `ghost.txt` は listing にだけ載せ、read_data は入れない（＝開けない）。
+    // `ghost.txt` is put only in the listing and gets no read_data (= it cannot be opened).
     fs.set_directory_listing(
         PathBuf::from(ROOT),
         vec![
@@ -602,20 +641,24 @@ fn unreadable_file_is_counted_and_does_not_abort_the_scan() {
 
     let collected = Arc::new(Mutex::new(DuplicateScan::default()));
     let (result, _) = run(&scan_job(&fs, &collected), &AtomicBool::new(false));
-    assert!(result.is_ok(), "1 件読めないだけで走査全体を捨てない");
+    assert!(
+        result.is_ok(),
+        "a single unreadable file must not throw away the whole scan"
+    );
 
     let scan = collected.lock().unwrap().clone();
     assert_eq!(
         group_names(&scan),
         vec![vec!["a.txt", "b.txt"]],
-        "読めた分の判定は続くべき"
+        "the judgment for what could be read should continue"
     );
     assert_eq!(scan.unreadable_files, 1);
     assert!(!scan.is_conclusively_empty());
 }
 
-/// 走査中にキャンセルできる（受け入れ基準 3）。**途中までの結果は書かない**——
-/// まだ調べていない場所にある相手を見落としたまま削除させることになる。
+/// The scan can be canceled midway (acceptance criterion 3). **A partial result is not
+/// written** — it would let the user delete files while a counterpart in a place not yet examined
+/// is overlooked.
 #[test]
 fn cancellation_during_the_scan_aborts_without_writing_results() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -634,14 +677,14 @@ fn cancellation_during_the_scan_aborts_without_writing_results() {
     assert_eq!(
         *collected.lock().unwrap(),
         DuplicateScan::default(),
-        "キャンセルで途中結果を書いてはならない"
+        "a partial result must not be written on cancellation"
     );
 }
 
-/// ハッシュ計算の最中に止めても中断として返る。
+/// Stopping in the middle of the hash computation is also returned as an abort.
 ///
-/// 列挙のループ先頭のチェックだけでは、大きいファイルを 1 つ読んでいる間ずっと止まれない
-/// （#643 が変異テストで踏んだ穴と同じ経路）。
+/// The check at the top of the enumeration loop alone cannot stop it while a single large file is
+/// being read (the same route as the hole #643 stepped into in a mutation test).
 #[test]
 fn cancellation_during_hashing_aborts_the_job() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -653,7 +696,8 @@ fn cancellation_during_hashing_aborts_the_job() {
 
     let collected = Arc::new(Mutex::new(DuplicateScan::default()));
     let token = AtomicBool::new(false);
-    // 列挙が終わってバイトの分母が出た（＝ハッシュ段に入った）ら止める。
+    // Stop once the enumeration has finished and the byte denominator is out (= the hash stage was
+    // entered).
     let (result, _) = run_with(&scan_job(&fs, &collected), &token, |info| {
         if info.byte_scope == ByteProgressScope::Job && info.processed_bytes > 0 {
             token.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -662,13 +706,14 @@ fn cancellation_during_hashing_aborts_the_job() {
 
     assert!(
         matches!(result, Err(AppError::OperationCancelled)),
-        "ハッシュ計算中のキャンセルも中断として返るべき: {result:?}"
+        "cancellation during the hash computation should also be returned as an abort: {result:?}"
     );
     assert_eq!(*collected.lock().unwrap(), DuplicateScan::default());
 }
 
-/// 列挙中は「総量を算出中」（#1234）。分母が無いのに `Job` を名乗ると、速度推定が
-/// 走査中の進捗を 1 サンプル分の転送量として読んで初速が跳ねる。
+/// While enumerating, it is "calculating the total" (#1234). If it claimed to be `Job` without a
+/// denominator, the speed estimation would read the progress during the scan as one sample's
+/// worth of transferred amount and the initial speed would spike.
 #[test]
 fn progress_reports_calculating_while_enumerating() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -686,21 +731,22 @@ fn progress_reports_calculating_while_enumerating() {
     assert_eq!(
         seen.first().map(|i| i.byte_scope),
         Some(ByteProgressScope::Calculating),
-        "列挙中は分母が無い: {seen:?}"
+        "there is no denominator while enumerating: {seen:?}"
     );
     assert!(
         seen.iter().any(|i| i.byte_scope == ByteProgressScope::Job),
-        "ハッシュ段では分母が判明する: {seen:?}"
+        "the denominator becomes known at the hash stage: {seen:?}"
     );
 }
 
-/// **進捗は総量まで届く。** 第 2 段で脱落したファイル（＝全体を読まなかったぶん）を記帳
-/// しないと、バーが途中で止まったまま完了する。
+/// **The progress reaches the total.** If the files that dropped out at the 2nd stage (= the
+/// portion that was not read in full) were not booked, the bar would complete while stopped
+/// midway.
 #[test]
 fn progress_reaches_the_total_even_when_candidates_drop_out_early() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
     let size = PARTIAL_HASH_BYTES as usize + 500;
-    // 同じサイズの 4 件。2 件は先頭で脱落し、2 件は全体まで読んで一致する。
+    // Four files of the same size. Two drop out at the head, and two are read in full and match.
     let dup = vec![b'd'; size];
     let mut odd_a = vec![b'a'; size];
     odd_a[0] = b'1';
@@ -728,26 +774,31 @@ fn progress_reaches_the_total_even_when_candidates_drop_out_early() {
         .iter()
         .filter(|i| i.byte_scope == ByteProgressScope::Job)
         .collect();
-    let last = byte_progress.last().expect("バイト進捗があるはず");
-    assert_eq!(last.total_bytes, (size * 4) as u64, "候補 4 件のサイズ合計");
+    let last = byte_progress.last().expect("there should be byte progress");
+    assert_eq!(
+        last.total_bytes,
+        (size * 4) as u64,
+        "the total size of the 4 candidates"
+    );
     assert_eq!(
         last.processed_bytes, last.total_bytes,
-        "脱落した候補のぶんを記帳しないとバーが最後まで行かない"
+        "unless the dropped candidates' portion is booked, the bar does not reach the end"
     );
     assert_eq!(last.processed_items, 4);
-    // **件数は群の切れ目を待たずに進む。** サイズ群が 1 つしか無い走査（ここがまさにそれ）で
-    // 切れ目でしか数えないと、進捗ダイアログの件数バーは最後まで 0 の位置に張り付く。
+    // **The count advances without waiting for the group boundary.** In a scan with only one size
+    // group (which is exactly this case), counting only at the boundary would leave the count bar
+    // of the progress dialog stuck at 0 until the very end.
     assert!(
         seen.iter()
             .any(|i| i.processed_items > 0 && i.processed_items < 4),
-        "第 2 段の途中で件数が進んでいない: {:?}",
+        "the count did not advance during the 2nd stage: {:?}",
         seen.iter().map(|i| i.processed_items).collect::<Vec<_>>()
     );
     assert!(
         byte_progress
             .windows(2)
             .all(|w| w[0].processed_items <= w[1].processed_items),
-        "件数は巻き戻ってはならない: {:?}",
+        "the count must not go backward: {:?}",
         byte_progress
             .iter()
             .map(|i| i.processed_items)
@@ -757,22 +808,23 @@ fn progress_reaches_the_total_even_when_candidates_drop_out_early() {
         byte_progress
             .windows(2)
             .all(|w| w[0].processed_bytes <= w[1].processed_bytes),
-        "割合は巻き戻ってはならない: {byte_progress:?}"
+        "the ratio must not go backward: {byte_progress:?}"
     );
     assert!(
         byte_progress
             .iter()
             .all(|i| i.processed_bytes <= i.total_bytes),
-        "割合が 100% を超えてはならない: {byte_progress:?}"
+        "the ratio must not exceed 100%: {byte_progress:?}"
     );
 }
 
-/// 一覧のサイズが実体より小さくても割合が壊れない（分子を総量で止める）。
+/// The ratio does not break even when the listed size is smaller than the real one (the
+/// numerator is capped at the total).
 #[test]
 fn progress_stays_within_bounds_when_the_listed_size_is_stale() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
-    // 一覧では 10 バイトと言っているが実体は 100 バイト。両者とも同じサイズを名乗るので
-    // 第 1 段は通り、実際に読む量が総量を上回る。
+    // The listing says 10 bytes but the real size is 100 bytes. Both claim the same size, so the
+    // 1st stage passes, and the amount actually read exceeds the total.
     for name in ["a.bin", "b.bin"] {
         fs.set_read_data(path(name), vec![b'x'; 100]);
     }
@@ -786,13 +838,14 @@ fn progress_stays_within_bounds_when_the_listed_size_is_stale() {
     assert!(result.is_ok());
     assert!(
         seen.iter().all(|i| i.processed_bytes <= i.total_bytes),
-        "進捗が総量を超えている: {seen:?}"
+        "the progress exceeds the total: {seen:?}"
     );
 }
 
-/// 完了経路は `GenericNoRefresh`。**進捗ダイアログとキャンセルは使うが再列挙はしない**——
-/// 走査は何も変えないので、再列挙しても新しい情報は 1 つも得られず、両ペインの選択状態が
-/// 揺れてクラウド FS では不要な一覧 API を叩くだけになる（#643 と同じ判断）。
+/// The completion route is `GenericNoRefresh`. **It uses the progress dialog and cancellation but
+/// does not re-enumerate** — the scan changes nothing, so re-enumerating would yield no new
+/// information, would only make the selection state of both panes waver, and on a cloud FS would
+/// only hit the listing API needlessly (the same judgment as #643).
 #[test]
 fn completion_route_uses_the_progress_dialog_without_relisting() {
     assert_eq!(
@@ -801,7 +854,7 @@ fn completion_route_uses_the_progress_dialog_without_relisting() {
     );
 }
 
-// ---- 全重複の複数起点・基準ファイル・絞り込み（#1466） ----
+// ---- Multiple origins, reference files and filtering for all duplicates (#1466) ----
 
 fn root_of(path: &str, label: &str, fs: &Arc<MockFileSystem>) -> DuplicateScanRoot {
     DuplicateScanRoot {
@@ -826,7 +879,7 @@ fn job_with(
     }
 }
 
-/// 基準 1 件（`fs` 上のフルパス `full` に中身 `data`）。
+/// One reference (the full path `full` on `fs`, with content `data`).
 fn reference_on(fs: &Arc<MockFileSystem>, full: &str, data: &[u8]) -> DuplicateReference {
     let p = PathBuf::from(full);
     fs.set_read_data(p.clone(), data.to_vec());
@@ -850,7 +903,8 @@ fn scan_of(job: &DuplicateScanJob, collected: &Arc<Mutex<DuplicateScan>>) -> Dup
     collected.lock().unwrap().clone()
 }
 
-/// 2 起点にまたがる組が出て、場所は `ラベル/相対パス`（起点直下は `ラベル`）になる。
+/// A group spanning two origins appears, and the location is `label/relative-path` (directly
+/// under an origin it is `label`).
 #[test]
 fn multiple_roots_find_cross_root_duplicates() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -909,7 +963,7 @@ fn multiple_roots_find_cross_root_duplicates() {
     );
 }
 
-/// 起点 X と X/sub を両方渡しても、X/sub のファイルが自分自身と組にならない。
+/// Even when both origin X and X/sub are passed, a file in X/sub is not grouped with itself.
 #[test]
 fn nested_roots_do_not_pair_a_file_with_itself() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -930,12 +984,12 @@ fn nested_roots_do_not_pair_a_file_with_itself() {
     let scan = scan_of(&job, &collected);
     assert!(
         scan.groups.is_empty(),
-        "同じファイルが 2 回見つかって自分と組になってはならない: {:?}",
+        "the same file must not be found twice and grouped with itself: {:?}",
         group_names(&scan)
     );
 }
 
-/// 絞り込みはファイルにだけかかり、フォルダーは絞らずに降りる。
+/// The filter applies only to files; folders are descended into without being filtered.
 #[test]
 fn filter_excludes_non_matching_files_but_descends_folders() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -967,12 +1021,13 @@ fn filter_excludes_non_matching_files_but_descends_folders() {
     assert_eq!(group_names(&scan), vec![vec!["c.txt", "d.txt"]]);
     assert!(
         !opened_head(&fs, "a.bin") && !opened_whole(&fs, "a.bin"),
-        "絞り込みで外れたファイルは読まない: {:?}",
+        "files excluded by the filter must not be read: {:?}",
         fs.get_calls()
     );
 }
 
-/// 基準モードは基準を含む群だけを報告する（基準と無関係な重複は出さない）。
+/// Reference mode reports only the groups that contain a reference (duplicates unrelated to a
+/// reference are not shown).
 #[test]
 fn reference_mode_reports_only_groups_with_reference() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -1000,7 +1055,7 @@ fn reference_mode_reports_only_groups_with_reference() {
     assert!(!scan.groups[0].files[1].is_reference);
 }
 
-/// 基準が探索先の配下にあっても、基準が自分自身と組にならない。
+/// Even when a reference is under the search target, the reference is not grouped with itself.
 #[test]
 fn reference_mode_never_pairs_reference_with_itself() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -1018,12 +1073,13 @@ fn reference_mode_never_pairs_reference_with_itself() {
     let scan = scan_of(&job, &collected);
     assert!(
         scan.groups.is_empty(),
-        "基準と同じパスの候補は組にしない: {:?}",
+        "a candidate with the same path as the reference must not be grouped: {:?}",
         group_names(&scan)
     );
 }
 
-/// 別 FS 上の基準は、その FS 経由で読まれて組が出る（探索先の FS では開けない）。
+/// A reference on another FS is read through that FS and a group appears (it cannot be opened on
+/// the search target's FS).
 #[test]
 fn reference_on_other_fs_is_read_through_its_own_fs() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -1048,16 +1104,17 @@ fn reference_on_other_fs_is_read_through_its_own_fs() {
     };
     assert!(
         reference_fs.get_calls().iter().any(touches_ref),
-        "基準は自分の FS で読むべき: {:?}",
+        "the reference should be read on its own FS: {:?}",
         reference_fs.get_calls()
     );
     assert!(
         !fs.get_calls().iter().any(touches_ref),
-        "探索先の FS で基準を開いてはならない"
+        "the reference must not be opened on the search target's FS"
     );
 }
 
-/// 基準と無関係な同サイズの重複は 1 バイトも読まれない。
+/// Duplicates of the same size that are unrelated to a reference are not read at all, not even
+/// one byte.
 #[test]
 fn reference_mode_skips_size_groups_without_reference() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -1083,16 +1140,17 @@ fn reference_mode_skips_size_groups_without_reference() {
     for rel in ["x.txt", "y.txt"] {
         assert!(
             !opened_head(&fs, rel) && !opened_whole(&fs, rel),
-            "基準と無関係なサイズ群を読んではならない({rel}): {:?}",
+            "a size group unrelated to the reference must not be read ({rel}): {:?}",
             fs.get_calls()
         );
     }
 }
 
-// ---- 起点の一部失敗・全失敗（#1466） ----
+// ---- Partial and total failure of origins (#1466) ----
 
-/// 片方の起点が列挙できなくても、読めた側の組は出る。失敗は `unreadable_dirs` に数える
-/// （結果は不完全なので「重複はありません」とは言えない）。ジョブは Err にならない。
+/// Even if one origin cannot be enumerated, the groups from the side that could be read appear.
+/// The failure is counted in `unreadable_dirs` (the result is incomplete, so "no duplicates"
+/// cannot be claimed). The job does not become an Err.
 #[test]
 fn partial_root_failure_keeps_results_and_counts_unreadable() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -1119,7 +1177,7 @@ fn partial_root_failure_keeps_results_and_counts_unreadable() {
     );
     fs.set_read_data(PathBuf::from(r"C:\a\one.txt"), b"payload".to_vec());
     fs.set_read_data(PathBuf::from(r"C:\a\two.txt"), b"payload".to_vec());
-    // `C:\b` は listing を設定しない＝起点の列挙が失敗する。
+    // No listing is set for `C:\b` = the enumeration of the origin fails.
 
     let collected = Arc::new(Mutex::new(DuplicateScan::default()));
     let job = job_with(
@@ -1134,7 +1192,7 @@ fn partial_root_failure_keeps_results_and_counts_unreadable() {
     assert!(!scan.is_conclusively_empty());
 }
 
-/// 全起点が列挙できなければジョブの失敗。結果は書かない（既定のまま）。
+/// If no origin can be enumerated, the job fails. No result is written (it stays at the default).
 #[test]
 fn all_roots_failing_is_an_error() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -1146,11 +1204,14 @@ fn all_roots_failing_is_an_error() {
         &collected,
     );
     let (result, _) = run(&job, &AtomicBool::new(false));
-    assert!(result.is_err(), "全起点が読めなければ失敗: {result:?}");
+    assert!(
+        result.is_err(),
+        "if no origin can be read, it fails: {result:?}"
+    );
     assert_eq!(*collected.lock().unwrap(), DuplicateScan::default());
 }
 
-// ---- 実体の ID による別名の畳み込み（#1466） ----
+// ---- Folding aliases by the ID of the real file (#1466) ----
 
 fn identity(file_id: u128) -> crate::domain::file_system::FileIdentity {
     crate::domain::file_system::FileIdentity {
@@ -1159,9 +1220,11 @@ fn identity(file_id: u128) -> crate::domain::file_system::FileIdentity {
     }
 }
 
-/// パスが違っても実体の ID が同じ 2 件（junction 経由・ドライブ割り当てと UNC・ハードリンク）は
-/// 組にならない。別の実体 `c.bin` とは組になる。
-/// 落ちる条件: `push_confirmed` の畳み込みを外す（a と b が組になり、削除で唯一の実体が消える）。
+/// Two files whose real-file ID is the same even though their paths differ (via a junction, a
+/// drive assignment vs. UNC, a hard link) are not grouped. They are grouped with a different real
+/// file, `c.bin`.
+/// Fails when: the folding in `push_confirmed` is removed (a and b become a group, and deleting
+/// removes the only real file).
 #[test]
 fn identity_aliases_are_folded_and_not_reported() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -1182,7 +1245,7 @@ fn identity_aliases_are_folded_and_not_reported() {
     let scan = scan_of(&job, &collected);
     assert_eq!(group_names(&scan), vec![vec!["a.bin", "c.bin"]]);
 
-    // 別の実体が無ければ組そのものができない。
+    // Without a different real file, no group is formed at all.
     let fs = Arc::new(MockFileSystem::new(vec![]));
     fs.set_directory_listing(
         PathBuf::from(ROOT),
@@ -1195,14 +1258,16 @@ fn identity_aliases_are_folded_and_not_reported() {
     let scan = scan_of(&job, &collected);
     assert!(
         scan.groups.is_empty(),
-        "同じ実体を重複として報告してはならない: {:?}",
+        "the same real file must not be reported as a duplicate: {:?}",
         group_names(&scan)
     );
 }
 
-/// 基準と探索先の別パスが同じ実体なら組にしない（パスが違うのでパスの除外では漏れる）。
-/// 別の実体の候補とは組になり、基準が残る。
-/// 落ちる条件: 畳み込みを外す／畳むときに基準でなく候補を残す。
+/// If a reference and a search-target path with a different path are the same real file, they are
+/// not grouped (the paths differ, so excluding by path would let it through). It is grouped with
+/// a candidate that is a different real file, and the reference remains.
+/// Fails when: the folding is removed / the candidate rather than the reference is kept when
+/// folding.
 #[test]
 fn reference_alias_of_itself_is_not_reported() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -1229,7 +1294,7 @@ fn reference_alias_of_itself_is_not_reported() {
     assert_eq!(group_names(&scan), vec![vec!["orig.txt", "real_copy.txt"]]);
     assert!(scan.groups[0].files[0].is_reference);
 
-    // 相手が別名しか無ければ群ごと捨てる。
+    // If the only counterpart is an alias, the whole group is discarded.
     let fs = Arc::new(MockFileSystem::new(vec![]));
     fs.set_directory_listing(
         PathBuf::from(ROOT),
@@ -1248,13 +1313,15 @@ fn reference_alias_of_itself_is_not_reported() {
     let scan = scan_of(&job, &collected);
     assert!(
         scan.groups.is_empty(),
-        "基準の別名は組にしない: {:?}",
+        "an alias of the reference must not be grouped: {:?}",
         group_names(&scan)
     );
 }
 
-/// ID が違えば従来どおり組になる。ID を取れない（`None`）もの同士も畳まず組になる。
-/// 落ちる条件: `None` どうしを同一視して畳む／ID が違うのに畳む。
+/// If the IDs differ, they are grouped as before. Files whose ID cannot be obtained (`None`) are
+/// also grouped without being folded.
+/// Fails when: `None`s are treated as identical and folded / files are folded although their IDs
+/// differ.
 #[test]
 fn distinct_identities_still_pair() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -1280,9 +1347,10 @@ fn distinct_identities_still_pair() {
     assert_eq!(group_names(&scan), vec![vec!["a.bin", "b.bin"]]);
 }
 
-// ---- ハッシュのセッション内キャッシュ（#2565） ----
+// ---- In-session cache of hashes (#2565) ----
 
-/// 更新日時つきの `FileItem`（キャッシュの対象になる）。`secs` は UNIX epoch からの秒。
+/// A `FileItem` with a modification time (eligible for the cache). `secs` is seconds since the
+/// UNIX epoch.
 fn dated_item(rel: &str, size: u64, secs: u64) -> FileItem {
     let p = path(rel);
     let name = p.file_name().unwrap().to_string_lossy().into_owned();
@@ -1290,7 +1358,8 @@ fn dated_item(rel: &str, size: u64, secs: u64) -> FileItem {
     FileItem::new(name, p, FileType::File, size, Some(modified), 0)
 }
 
-/// `cache` を共有するジョブで 1 回走査し、結果と**その走査で増えた** FS 呼び出しを返す。
+/// Scans once with a job that shares `cache`, and returns the result and the FS calls **added by
+/// that scan**.
 fn scan_with_cache(
     fs: &Arc<MockFileSystem>,
     cache: &Arc<DuplicateHashCache>,
@@ -1305,7 +1374,7 @@ fn scan_with_cache(
     (scan, fs.get_calls().split_off(before))
 }
 
-/// その走査で `rel` を（先頭でも全体でも）開いたか。
+/// Whether `rel` was opened (either the head or the whole file) in that scan.
 fn opened_in(calls: &[CallLog], rel: &str) -> bool {
     calls.iter().any(|c| match c {
         CallLog::OpenRead(p) | CallLog::OpenReadBounded(p, _) => *p == path(rel),
@@ -1313,7 +1382,8 @@ fn opened_in(calls: &[CallLog], rel: &str) -> bool {
     })
 }
 
-/// 先頭 64KiB を超える（＝第 3 段まで行く）同サイズ 3 件。a と b は同内容、c は末尾だけ違う。
+/// Three files of the same size that exceed the first 64 KiB (= they reach the 3rd stage). a and
+/// b have the same content; c differs only at the end.
 fn cached_fixture(fs: &MockFileSystem) {
     let size = PARTIAL_HASH_BYTES as usize + 1000;
     let mut a = vec![7u8; size];
@@ -1335,9 +1405,10 @@ fn cached_listing(fs: &MockFileSystem, secs: [u64; 3]) {
     );
 }
 
-/// 同じキャッシュを共有する 2 回目の走査は、サイズ・日時が変わっていなければ 1 バイトも
-/// 読まず（先頭も全体も）、結果は 1 回目と同じ。キャッシュが効いていることと、効いても
-/// 答えが変わらないことの両方を守る。
+/// A second scan that shares the same cache reads nothing at all (neither the head nor the whole
+/// file) if the size and modification time have not changed, and the result is the same as the
+/// first. It guards both that the cache is effective and that the answer does not change even
+/// when it is.
 #[test]
 fn second_scan_reuses_hashes_without_reading() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -1349,7 +1420,7 @@ fn second_scan_reuses_hashes_without_reading() {
     assert_eq!(group_names(&first), vec![vec!["a.bin", "b.bin"]]);
     assert!(
         opened_in(&first_calls, "a.bin") && opened_in(&first_calls, "c.bin"),
-        "1 回目は読む: {first_calls:?}"
+        "the first scan reads: {first_calls:?}"
     );
 
     let (second, second_calls) = scan_with_cache(&fs, &cache);
@@ -1357,13 +1428,13 @@ fn second_scan_reuses_hashes_without_reading() {
     for name in ["a.bin", "b.bin", "c.bin"] {
         assert!(
             !opened_in(&second_calls, name),
-            "2 回目は {name} を読み直さない: {second_calls:?}"
+            "the second scan does not re-read {name}: {second_calls:?}"
         );
     }
 }
 
-/// 一覧の更新日時が変わったファイルだけが読み直される。他は読まれない（古い値の流用も、
-/// 全部の読み直しも落ちる）。
+/// Only the file whose listed modification time changed is re-read. The others are not read
+/// (both reusing a stale value and re-reading everything fail).
 #[test]
 fn changed_modified_rehashes() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -1375,13 +1446,14 @@ fn changed_modified_rehashes() {
     cached_listing(&fs, [11, 20, 30]);
     let (second, calls) = scan_with_cache(&fs, &cache);
     assert_eq!(group_names(&second), vec![vec!["a.bin", "b.bin"]]);
-    assert!(opened_in(&calls, "a.bin"), "a は読み直す");
-    assert!(!opened_in(&calls, "b.bin"), "b は読まない: {calls:?}");
-    assert!(!opened_in(&calls, "c.bin"), "c は読まない: {calls:?}");
+    assert!(opened_in(&calls, "a.bin"), "a is re-read");
+    assert!(!opened_in(&calls, "b.bin"), "b is not read: {calls:?}");
+    assert!(!opened_in(&calls, "c.bin"), "c is not read: {calls:?}");
 }
 
-/// 更新日時を持たない一覧（`None`）は、キャッシュを共有していても毎回読む。日時なしで
-/// 当てると、中身の変更を検知する手段が無くなる。
+/// A listing without a modification time (`None`) is read every time, even when the cache is
+/// shared. If a match were made without a timestamp, there would be no way to detect a change of
+/// content.
 #[test]
 fn unknown_modified_never_uses_cache() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -1403,19 +1475,20 @@ fn unknown_modified_never_uses_cache() {
     for name in ["a.bin", "b.bin", "c.bin"] {
         assert!(
             opened_in(&calls, name),
-            "日時なしは {name} を読み直す: {calls:?}"
+            "without a timestamp, {name} is re-read: {calls:?}"
         );
     }
 }
 
-/// 読めなかったファイルの失敗はキャッシュしない。2 回目に読めるようになったら読みにいき、
-/// 重複として報告できる（失敗を値として覚えると、直っても永久に見逃す）。
+/// The failure of a file that could not be read is not cached. Once it becomes readable on the
+/// second scan, it is read and can be reported as a duplicate (if the failure were remembered as
+/// a value, it would be missed forever even after being fixed).
 #[test]
 fn failed_hash_is_not_cached() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
     fs.set_read_data(path("a.txt"), b"payload".to_vec());
     fs.set_read_data(path("b.txt"), b"payload".to_vec());
-    // `ghost.txt` は listing にだけ載せ、read_data は入れない（＝開けない）。
+    // `ghost.txt` is put only in the listing and gets no read_data (= it cannot be opened).
     fs.set_directory_listing(
         PathBuf::from(ROOT),
         vec![
@@ -1432,7 +1505,7 @@ fn failed_hash_is_not_cached() {
     let (second, calls) = scan_with_cache(&fs, &cache);
     assert!(
         opened_in(&calls, "ghost.txt"),
-        "失敗は覚えず読みにいく: {calls:?}"
+        "the failure is not remembered and the file is read: {calls:?}"
     );
     assert_eq!(second.unreadable_files, 0);
     assert_eq!(
@@ -1441,11 +1514,13 @@ fn failed_hash_is_not_cached() {
     );
 }
 
-/// 基準ファイルはキャッシュ越しでも毎回読み直す（PR 前セルフレビュー high）。
+/// A reference file is re-read every time, even through the cache (pre-PR self-review high).
 ///
-/// 基準のサイズと日時はペインの一覧を写したもので、ジョブ内では列挙し直さない。一覧が古いまま
-/// 基準の中身が変わると、古い値で当たって**旧い中身と同じファイルを「基準の重複」として**
-/// 削除候補に出す。ここでは一覧の値を据え置いたまま中身だけ差し替え、組にならないことを見る。
+/// The size and modification time of a reference are a copy of the pane's listing and are not
+/// re-enumerated within the job. If the content of the reference changes while the listing stays
+/// stale, the cache would match on the old values and offer **a file identical to the old
+/// content as a "duplicate of the reference"** as a deletion candidate. Here the listed values
+/// are left as they are while only the content is swapped, and we check that no group forms.
 #[test]
 fn reference_is_reread_even_when_its_listed_metadata_is_unchanged() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -1474,7 +1549,7 @@ fn reference_is_reread_even_when_its_listed_metadata_is_unchanged() {
     let first = scan_once(reference);
     assert_eq!(group_names(&first), vec![vec!["orig.txt", "copy.txt"]]);
 
-    // 基準の中身だけが変わる（同じサイズ）。ペインの一覧は古いまま。
+    // Only the content of the reference changes (same size). The pane's listing stays stale.
     reference_fs.set_read_data(reference_path.clone(), b"WANTED".to_vec());
     let before = reference_fs.get_calls().len();
     let second = scan_once(DuplicateReference {
@@ -1486,18 +1561,20 @@ fn reference_is_reread_even_when_its_listed_metadata_is_unchanged() {
         calls
             .iter()
             .any(|c| matches!(c, CallLog::OpenReadBounded(p, _) if *p == reference_path)),
-        "基準は読み直す: {calls:?}"
+        "the reference is re-read: {calls:?}"
     );
     assert!(
         second.groups.is_empty(),
-        "旧い中身のファイルを基準の重複にしてはならない: {:?}",
+        "a file with the old content must not become a duplicate of the reference: {:?}",
         group_names(&second)
     );
 }
 
-/// 先頭だけ読めない対象（#1094）を含む群でも、2 回目は全体を読み直さず、結果も進捗の到達も
-/// 1 回目と同じ。この群では「先頭が当たる候補」と「先頭は外れて全体で当たる候補」が混ざるので、
-/// 記帳が候補ごとに揃っていることまで見る。
+/// Even in a group that contains a target whose head alone cannot be read (#1094), the second
+/// scan does not re-read the whole file, and both the result and the progress reached are the
+/// same as the first. This group mixes "candidates whose head matches" with "candidates whose
+/// head does not match but which match on the whole file", so this also checks that the
+/// bookkeeping is complete per candidate.
 #[test]
 fn whole_group_fallback_reuses_whole_hashes() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -1528,7 +1605,7 @@ fn whole_group_fallback_reuses_whole_hashes() {
     let calls = fs.get_calls().split_off(before);
     assert!(
         !calls.iter().any(|c| matches!(c, CallLog::OpenRead(_))),
-        "2 回目は全体を読み直さない: {calls:?}"
+        "the second scan does not re-read the whole file: {calls:?}"
     );
     let second = collected.lock().unwrap().clone();
     assert_eq!(group_names(&second), group_names(&first));
@@ -1537,7 +1614,7 @@ fn whole_group_fallback_reuses_whole_hashes() {
     let last = seen
         .iter()
         .rfind(|i| i.byte_scope == ByteProgressScope::Job)
-        .expect("バイト進捗があるはず");
+        .expect("there should be byte progress");
     assert_eq!(last.processed_bytes, size * 3);
     assert_eq!(last.processed_items, 3);
 }
