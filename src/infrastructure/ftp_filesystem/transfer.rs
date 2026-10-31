@@ -46,6 +46,25 @@ fn discard<T: TlsStream>(data: Option<TransferStream<T>>, lease: &mut SessionLea
     lease.poison();
 }
 
+/// アップロードのデータ接続を閉じ、完了応答（226）を読む。0 バイトでも待ちが入らない（#2901）。
+///
+/// suppaftp 12.2.1 の `TransferStream::finish` は、TLS のデータ接続を閉じる前に受信の残り
+/// （TLS 1.3 の session ticket）を読み捨てる drain を、**`write` が 1 度でも呼ばれたときだけ**行う。
+/// 1 バイトも書かないと drain が飛び、drop の `flush` で済んだハンドシェイクの受信の残りを
+/// 抱えたまま閉じるので OS が RST を送る。pyftpdlib はこの RST で SSL の shutdown を空回りさせて
+/// 226 を返さず、クライアントは `op_timeout`（既定 30 秒）まで止まる（実測 2026-10-31）。
+///
+/// 空の `write` を先に 1 回呼ぶと、rustls の `Stream::write` がハンドシェイクを完了させ、
+/// `TransferStream` も drain の経路に乗る。書き込み済みでも平文でも害は無い（0 バイトを送るだけ）。
+/// その失敗は記録だけして `finish` の結果を成否とする——ここで返すと `finish` を経ずに drop され、
+/// drop が同じ応答待ちをするため。
+pub(crate) fn finish_upload<T: TlsStream>(mut data: TransferStream<T>) -> suppaftp::FtpResult<()> {
+    if let Err(e) = data.write(&[]) {
+        log::debug!("FTP upload: empty write before finish failed: {e}");
+    }
+    data.finish()
+}
+
 /// FTP ファイルのダウンロード用リーダー。
 ///
 /// `data`（データ接続）を読み切る（EOF）と `finish` で制御応答を読み、健全なら
@@ -176,8 +195,7 @@ impl<T: TlsStream> FtpWriter<T> {
         let Some(data) = self.data.take() else {
             return Ok(());
         };
-        let result = data.finish();
-        match result {
+        match finish_upload(data) {
             Ok(()) => Ok(()),
             Err(e) => {
                 self.lease.poison();
