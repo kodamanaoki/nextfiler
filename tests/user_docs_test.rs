@@ -598,7 +598,8 @@ fn heading_slug_follows_github_rules() {
         "22-どの-fs-で開くか入口ごと"
     );
     // `_` は残る。ここを装飾扱いで剥がすと、実在するアンカーを壊れていると誤検出する
-    // （configuration.md#13-zip_filename_encoding-の初回確定 が実際にこの形）。
+    // （#2857 で英訳する前の configuration.md#13-zip_filename_encoding-の初回確定 がこの形。
+    // 英訳後の #13-initial-determination-of-zip_filename_encoding も `_` を残す）。
     assert_eq!(
         heading_slug("1.3 `zip_filename_encoding` の初回確定"),
         "13-zip_filename_encoding-の初回確定"

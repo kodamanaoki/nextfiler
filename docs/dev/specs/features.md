@@ -412,7 +412,7 @@ Detailed specification: [Incremental search](operations/incremental_search.md) /
   containing a Unicode bidirectional control character that reverses the order of characters, names
   with 4 or more spaces packed just before the extension (`document.txt          .exe`), and double
   extensions where an executable extension follows a harmless one (`invoice.pdf.exe` /
-  `invoice.pdf.lnk` / `請求書.pdf.js`; spaces between the extensions are ignored in the decision). It is a
+  `invoice.pdf.lnk` / `invoice.pdf.js`; spaces between the extensions are ignored in the decision). It is a
   display meant to prevent wrong execution in the Downloads folder, so it remains even if the coloring
   by extension is turned off (it can be turned off separately with `warn_suspicious_names` in
   `[file_colors]`).

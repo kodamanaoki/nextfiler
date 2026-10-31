@@ -56,7 +56,7 @@ nothing** (`Ctrl+R` does not run the rename).
 **Note**: [Toggle marks for the previous pattern](commands.md) and
 [Mark by folder comparison](commands.md) used to be assigned to **End** / **W**, but they have **no
 default key** (#1525). The former only has a meaning right after confirming a pattern with **G**,
-and the latter only works in two-pane display, so we judged that they were not frequent enough to
+and the latter only works in dual-pane display, so we judged that they were not frequent enough to
 justify occupying a bare alphanumeric key. Besides running them from the Edit menu and the command
 palette (`:`), you can assign `mark-pattern-toggle` / `compare-mark` to any key in `[keybindings]`
 of `config.toml`.
@@ -272,8 +272,8 @@ Edit menu**. In `[keybindings]` they can be assigned as `copy-path-quoted` /
 | **3** | Toggle the folder tree display |
 | **F3** | Toggle the preview pane (modeled on `F3` = View in Total Commander / AFx / FD). **Works regardless of focus** (handled like `F1`. Since #1362 the preview itself can hold the focus, and without this it could not be closed while you are there) |
 | **Ctrl+mouse wheel** | Change the icon size step by step (details → medium → large → extra large) |
-| **O** | Move the opposite pane to the same path as this pane (only in two-pane display) |
-| **Ctrl+O** | Move this pane to the same path as the opposite pane (only in two-pane display; moved from `Shift+O` in #2585) |
+| **O** | Move the opposite pane to the same path as this pane (only in dual-pane display) |
+| **Ctrl+O** | Move this pane to the same path as the opposite pane (only in dual-pane display; moved from `Shift+O` in #2585) |
 | **←** | Collapse the group (while the list is shown grouped) |
 | **→** | Expand the group (while the list is shown grouped) |
 
@@ -838,7 +838,7 @@ stops the `WM_CONTEXTMENU` (the context menu) that `DefWindowProc` produces.
   (#1428) is not the default: handing out only the free `4` to `9` would shift the numbers and the
   digits. Writing `"Ctrl+4" = "select-tab-4"` in `[keybindings]` lets the exact match take priority,
   so the assignment itself is possible. What is lost when writing to `Ctrl+1` to `Ctrl+3` is **only
-  the fallback path of that chord**: the override is per chord, so **the display mode switching with
+  the fallback route of that chord**: the override is per chord, so **the display mode switching with
   the bare `1` / `2` / `3` can be pressed as before**.
 - **The `Alt` tier is derived from the table, so it works normally** (the interception with `Alt` is
   derived from the binding table by `intercept_alt_in_view()`). However, `Alt`+letters take the menu

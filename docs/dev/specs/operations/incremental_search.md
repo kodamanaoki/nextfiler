@@ -119,7 +119,7 @@ the details view, the list, and the grid (large icons / thumbnails).
 
 - **Range**: for prefix match, the length of the query from the beginning of the name; for substring match,
   the leftmost match. When matched by a migemo candidate, the length of the candidate word (for example:
-  `kessan` → the 2 characters of 「決算」). When both ASCII and a candidate match at the same position the
+  `kessan` → the 2 characters of `決算`). When both ASCII and a candidate match at the same position the
   longer one is taken, and when they match at different positions the left one is taken.
 - **Color**: the text color is not changed, and the background is painted with an opaque marker color (a
   pale yellow in light, a dark amber in dark. The token `search_match_fill`). In high contrast it is not
@@ -136,9 +136,9 @@ the details view, the list, and the grid (large icons / thumbnails).
   switching the tab / pane with the mouse, and so on) the highlight disappears too.
 - The matcher is handed from the search state to the view by sharing (`Arc`), and a redraw is done only when
   the matcher is rebuilt because the query, the dictionary or the mode changed. The place that distributes it
-  is the one place `SearchController::sync_highlight`, and it is called from 6 places: the 4 places of the
+  is the one place `SearchController::sync_highlight`, and it is called from 6 places: 4 places — the
   2 scans (`perform_search_and_jump` / `_backward`), `end_search`, and the branch at the completion of
-  loading the dictionary that does not rescan, plus the case where the match mode changed on re-applying
+  loading the dictionary that does not rescan — plus the case where the match mode changed on re-applying
   the settings, and the switching by `Tab` / `Shift+Space` during a search (#2293). Whether mark search is
   active is also distributed together with the matcher, and the view does not paint unmarked rows.
 
@@ -277,14 +277,14 @@ match_mode = "substring"  # substring match (the default is "prefix" = prefix ma
   `report.txt`). The search-start check "does the current item already match?", next / previous-item
   search, and the reset to 1 character when nothing matches after extending all work with the same
   decision (the rules are the same as for prefix match).
-- The same method applies to migemo candidates too. With substring match, `kessan` also hits 「2026年決算.xlsx」.
+- The same method applies to migemo candidates too. With substring match, `kessan` also hits `2026年決算.xlsx`.
 
 ---
 
 ## migemo (searching Japanese file names with romaji)
 
 When a migemo dictionary is configured, you can jump to Japanese file names while typing romaji (#864).
-Typing `kessan` hits 「決算資料.xlsx」. Because **the dictionary is not bundled**, by default the behavior of
+Typing `kessan` hits `決算資料.xlsx`. Because **the dictionary is not bundled**, by default the behavior of
 this section does not occur, and it works with only the ASCII match above (prefix / substring match).
 
 - Settings: `enabled` / `dict_path` of `[migemo]` ([configuration specification](configuration.md#110-migemo-migemo))
@@ -299,12 +299,12 @@ when the display name **starts with** any of them. In substring match mode (`mat
 it matches when the display name contains any of them anywhere — so as not to create a mismatch in
 which only ASCII hits in the middle and Japanese names hit only at the beginning.
 
-- `kessan` → reading `けっさん` → candidates 「決算」「けっさん」「ケッサン」
+- `kessan` → reading `けっさん` → candidates `決算``けっさん``ケッサン`
 - An input whose end does not finish on a vowel (the `s` of `kes`) is treated as undetermined, and it is
   looked up supplementing the kana that may follow (the sa row) and the **sokuon** (the small っ). Without
-  supplementing the sokuon, 「決算(けっさん)」 would not appear until `kessa` is typed
-- A trailing `n` is looked up both as a reading that ends with 「ん」 and as being on the way to continue
-  into the na row (`sin` hits both 「新」 and 「品」). When `nn` is typed explicitly, it is settled as 「ん」
+  supplementing the sokuon, `決算(けっさん)` would not appear until `kessa` is typed
+- A trailing `n` is looked up both as a reading that ends with `ん` and as being on the way to continue
+  into the na row (`sin` hits both `新` and `品`). When `nn` is typed explicitly, it is settled as `ん`
 
 ### Relation to the ASCII match
 

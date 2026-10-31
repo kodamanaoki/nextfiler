@@ -1164,7 +1164,7 @@ judgment), `src/infrastructure/migemo_dict_loader.rs` (file loading and encoding
 
 ### 1.11 How panes are shown (panes)
 
-To make it easy to see which one is the operation target in two-pane use, **the contents of the
+To make it easy to see which one is the operation target in dual-pane use, **the contents of the
 inactive pane are uniformly dimmed** (#1429). A settings file with no such section is treated as the
 default (no dimming).
 
@@ -1569,7 +1569,7 @@ remember_cursor_positions = true
 
 #### The three cursor movement toggles (#1482)
 
-The manners of the two-pane keyboard file manager (AFxW) are provided as three independent opt-ins.
+The manners of the dual-pane keyboard file manager (AFxW) are provided as three independent opt-ins.
 All are **off by default** and can be switched in "Navigation > Cursor" of the settings dialog, and
 they **do not apply to the folder tree** (in the tree `↑` / `↓` are folder movement as they are, and
 `←` already has "collapse / go to parent"). The view (`ItemListView`) does not hold the config, so
@@ -2185,7 +2185,7 @@ the current behavior**.
 | `before_move` | `Option<bool>` | `false` | Confirm before a move starts |
 | `before_delete` | `Option<bool>` | **`true`** | Confirm before a delete that sends items to the Recycle Bin |
 | `before_permanent_delete` | `Option<bool>` | **`true`** | Confirm before a permanent deletion (#862) |
-| `ask_transfer_destination` | `Option<bool>` | `false` | Show the destination input dialog for a two-pane copy / move too (the initial value is the opposite pane; #1403) |
+| `ask_transfer_destination` | `Option<bool>` | `false` | Show the destination input dialog for a dual-pane copy / move too (the initial value is the opposite pane; #1403) |
 | `unmarked_action` | `Option<String>` | `"operate"` | What happens when an operation key is pressed with no mark. `"operate"` / `"mark"` / `"nothing"` |
 
 ```toml

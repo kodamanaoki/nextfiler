@@ -146,6 +146,8 @@ When a concept is missing, add it here in the same PR that first needs it.
 | 預かり所 | custodian | `ArchivePassword` | The single object that holds the keys of encrypted archives for the whole application. |
 | 偽装名 | disguised name | `RISKY_FINAL_EXTENSIONS` | A file name that hides its real type, such as a double extension (`invoice.pdf.exe`) or a bidirectional control character (#1372, #1987). |
 | 帯 | band | | A group of keys or values treated together: the `Ctrl`+letter band of the key bindings, the elapsed-time bands of the list colors. |
+| 段 | tier | | A layer of the key bindings by modifier: the unmodified tier, the `Shift` tier, the `Ctrl` tier, the `Alt` tier. |
+| レーン | lane | `intercept_ctrl_in_view`, `intercept_exact_in_view` | One of the separate routes by which a key reaches the key bindings, such as the exact-match lane. Jobs have their own *job lane*. |
 | 横取り | intercept | `intercept_ctrl_in_view`, `intercept_exact_in_view` | A view taking a key before the key bindings see it. |
 | 素通し | pass-through | `key_mapping::is_pass_through_key` | A key handed on unchanged to the control's default behavior. |
 | 常駐運用 | resident operation | `[resident]` | Storing the window in the system tray instead of closing it, and bringing it back with a global hotkey (#1441). |

@@ -55,10 +55,6 @@ const JAPANESE_BY_DESIGN: &[(&str, &str)] = &[
         "its dictionary-format and matching examples are Japanese data (english_policy.md §2)",
     ),
     (
-        "docs/dev/specs/features.md",
-        "its disguised-name example is a Japanese file name (english_policy.md §2)",
-    ),
-    (
         "docs/dev/specs/operations/configuration.md",
         "its examples are Japanese data: a disguised file name, a migemo match and the names \
          Japanese Windows gives copies (english_policy.md §2)",
