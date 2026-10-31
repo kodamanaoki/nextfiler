@@ -580,7 +580,7 @@ mod tests {
     /// continues.
     #[cfg(debug_assertions)]
     #[test]
-    #[should_panic(expected = "正規 URL が渡された")]
+    #[should_panic(expected = "a canonical URL was passed")]
     fn test_to_remote_path_rejects_canonical_url() {
         let _ = to_remote_path(Path::new("sftp://tester@127.0.0.1:2222/upload"));
     }

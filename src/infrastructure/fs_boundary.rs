@@ -39,7 +39,7 @@
 pub(crate) fn debug_assert_server_path(fs_label: &str, raw: &str) {
     debug_assert!(
         !raw.contains("://"),
-        "{fs_label} FS へ正規 URL が渡された（fs_boundary_path() を使うこと）: {raw}"
+        "a canonical URL was passed to the {fs_label} FS (use fs_boundary_path()): {raw}"
     );
     if raw.contains("://") {
         log::warn!("{fs_label} FS received a URL instead of a server path: {raw}");
@@ -72,7 +72,7 @@ mod tests {
     /// `log::warn!` and continues, so this check is done only under `debug_assertions`.
     #[cfg(debug_assertions)]
     #[test]
-    #[should_panic(expected = "正規 URL が渡された")]
+    #[should_panic(expected = "a canonical URL was passed")]
     fn rejects_canonical_url() {
         debug_assert_server_path("WebDAV", "webdav://alice@localhost:8080/gui-crud");
     }

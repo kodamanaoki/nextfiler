@@ -179,6 +179,13 @@ When a concept is missing, add it here in the same PR that first needs it.
 | 囮 | decoy | | Something placed next to the target so that a test fails if the code acts on the wrong one: a neighboring test item, or a mock that answers only the wrong request. |
 | 受け皿 | catcher | | Something placed in advance to receive what arrives later: a slot that a write fills with the id of the item it created, or a mock handler for the requests of one kind. |
 | 退避路 | fallback route | | The route taken when the preferred one cannot be used, such as a full re-fetch when an incremental update cannot catch up. |
+| 手放す / 配った先 | release / where it was handed out | `retire` | A connection file system giving up a connection (on disconnect or re-registration), and the holders of the `Arc` it had already handed out, which must no longer be able to operate on it. |
+| 付与表 | assignment table | `TagManager` | The table in `tags.toml` that maps an item's key to the tags assigned to it. |
+| 窓口 | gateway | `ArchiveReadCoordinator`, `ReplaceOps` | The single entry point every caller goes through for one kind of operation, such as the process-wide entry for reading archive entries for thumbnails. |
+| 起動先 | launch target | | The program a launcher starts (a terminal, an external application, a user command). |
+| 番兵 | sentinel | | A value placed to mark the end or the absence of something, so that a check can tell it from a real value. |
+| 被覆 | coverage | `everything_search::coverage` | Whether Everything's index covers the whole base of a search, which decides whether the search may be answered from it. |
+| 世代 (backup) | generation | `.bak` | One of the kept copies of the settings file, written before an overwrite so that a broken save can be rolled back. |
 | フラット id 系 / パスベース | flat-id kinds / path-based kinds | `CloudProvider` | Cloud services that address an item by an id with no path (Google Drive, Box) versus by a path (Dropbox). |
 | 基準タブ | reference tab | | The tab a tab command acts on: the tab that was right-clicked, or the active tab when run as a command. |
 | 照合語 | matching word | | The text typed into an instant filter, matched against item names. |

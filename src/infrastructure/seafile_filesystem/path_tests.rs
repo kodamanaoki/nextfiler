@@ -109,7 +109,7 @@ fn test_reject_library_level_is_unsupported_with_reason() {
 
 #[cfg(debug_assertions)]
 #[test]
-#[should_panic(expected = "正規 URL が渡された")]
+#[should_panic(expected = "a canonical URL was passed")]
 fn test_parse_location_rejects_canonical_url() {
     parse_location(Path::new("seafile://alice@host/r1/a"));
 }
