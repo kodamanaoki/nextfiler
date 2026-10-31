@@ -47,44 +47,52 @@ use crate::presentation::windows::window_state::{
 use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::HWND;
 
-/// FS 操作の**対象**（FS 境界形のパスと表示名）と、その対象を持つ**FS** の組（#1545）。
-/// 二つは必ず一組で決める——片方だけを差し替えると本 Issue の不整合が戻る。
+/// A pair of the **target** of an FS operation (a path in FS boundary form and a display name) and
+/// the **FS** that holds that target (#1545).
+/// The two are always decided as a pair — replacing only one of them brings back the inconsistency
+/// of this Issue.
 type SelectionTarget = (
     Vec<(PathBuf, String)>,
     std::sync::Arc<dyn crate::domain::FileSystem>,
 );
 
-/// 圧縮の対象（FS 境界形のパスと表示名の列）・FS・書庫を置く宛先ディレクトリの組（#2106）。
-/// [`FileOperationController::compress_target`] / [`FileOperationController::cross_fs_listing_compress_target`]
-/// が返す。
+/// A triple of the compression targets (a list of paths in FS boundary form and display names), the
+/// FS, and the destination directory where the archive is placed (#2106).
+/// Returned by [`FileOperationController::compress_target`] /
+/// [`FileOperationController::cross_fs_listing_compress_target`].
 type CompressTarget = (
     Vec<(PathBuf, String)>,
     std::sync::Arc<dyn crate::domain::FileSystem>,
     PathBuf,
 );
 
-/// 書庫まるごとの展開の対象（FS 境界形の書庫パス）・その書庫を持つ FS・展開先入力欄の既定値の組
-/// （#2113）。[`FileOperationController::extract_target`] /
-/// [`FileOperationController::cross_fs_listing_extract_target`] が返す。
+/// A triple of the target of extracting a whole archive (the archive path in FS boundary form), the
+/// FS that holds that archive, and the default value of the extraction-destination input field
+/// (#2113). Returned by [`FileOperationController::extract_target`] /
+/// [`FileOperationController::cross_fs_listing_extract_target`].
 ///
-/// FS を対象と一組で持つのは圧縮の [`CompressTarget`] と同じ理由——`ExtractJob` は `src_fs`
-/// 1 本で読みも書きも行うので、ペインのカレント FS で代表させると横断集約一覧で読み取り専用の
-/// セクション疑似 FS を見ることになる。
+/// The FS is held as a pair with the target for the same reason as [`CompressTarget`] of
+/// compression — `ExtractJob` does both reading and writing through the single `src_fs`, so
+/// representing it by the pane's current FS would make a cross-FS aggregated listing see the
+/// read-only section pseudo file system.
 type ExtractTarget = (
     PathBuf,
     std::sync::Arc<dyn crate::domain::FileSystem>,
     String,
 );
 
-/// 改名の対象（FS 境界形のパスと表示名の列）・FS・改名追従（#1319）の出所キー表の組
-/// （#2114）。[`FileOperationController::rename_target`] /
-/// [`FileOperationController::cross_fs_listing_rename_target`] が返す。
+/// A triple of the rename targets (a list of paths in FS boundary form and display names), the FS,
+/// and the table of source keys for rename following (#1319) (#2114).
+/// Returned by [`FileOperationController::rename_target`] /
+/// [`FileOperationController::cross_fs_listing_rename_target`].
 ///
-/// キー表は `HashMap<PathBuf, String>`（転送側の `selection_transfer_sources_with_tag_keys` が
-/// 返す [`crate::application::tag_follow::TagSourceKeys`] ではない）——対象は必ず単一 FS
-/// （横断集約一覧は行の FS が揃わなければ `RenameRefusal::Scattered` で拒否する）なので、
-/// FS ごとに表を分ける必要が無い。鍵は FS 境界形のパス（[`TagFollowPlan::BatchRename`] /
-/// [`TagFollowPlan::Rename`] が突き合わせに使う形と同じ）。
+/// The key table is a `HashMap<PathBuf, String>` (not the
+/// [`crate::application::tag_follow::TagSourceKeys`] that
+/// `selection_transfer_sources_with_tag_keys` on the transfer side returns) — the targets are
+/// always on a single FS (a cross-FS aggregated listing is refused with `RenameRefusal::Scattered`
+/// unless the FS of the rows is uniform), so there is no need to split the table per FS. The key is
+/// a path in FS boundary form (the same form that [`TagFollowPlan::BatchRename`] /
+/// [`TagFollowPlan::Rename`] use for matching).
 ///
 /// [`TagFollowPlan::BatchRename`]: crate::application::tag_follow::TagFollowPlan::BatchRename
 /// [`TagFollowPlan::Rename`]: crate::application::tag_follow::TagFollowPlan::Rename
@@ -94,13 +102,15 @@ type RenameTarget = (
     std::collections::HashMap<PathBuf, String>,
 );
 
-/// 選択された 1 項目の `(FS 境界形のパス, 表示名, 一覧が載せた所在, ディレクトリか)`（#1645）。
-/// 所在は [`FileItem::relative_dir`](crate::domain::FileItem::relative_dir)（#1303）。
+/// `(path in FS boundary form, display name, location the list carried, is a directory)` of one
+/// selected item (#1645).
+/// The location is [`FileItem::relative_dir`](crate::domain::FileItem::relative_dir) (#1303).
 ///
-/// 4 つめは**ディレクトリか**（#1984）。集中複写 / 集中移動は、マークされたのがフォルダーなら
-/// 配下全階層を降りて集めるので、降下の指示（[`TransferSource::descend`]）を載せる
-/// 相手をここで見分ける。**一覧が既に持っている値**なので、判定のために FS を引き直さない
-/// ——投入は UI スレッドで、`get_item` はクラウドで往復になる（#881）。
+/// The fourth is **whether it is a directory** (#1984). A flatten copy / flatten move descends
+/// through every level under a marked folder and collects what it finds, so this is where we tell
+/// which entries get the descent instruction ([`TransferSource::descend`]). It is a **value the
+/// list already holds**, so the FS is not queried again for the decision — submission runs on the
+/// UI thread, and `get_item` is a round trip on the cloud (#881).
 pub(super) type SelectionEntry = (
     PathBuf,
     String,
@@ -108,59 +118,66 @@ pub(super) type SelectionEntry = (
     bool,
 );
 
-/// 転送元の解決で、対象をどの条件で絞るか（#2229 / #1451）。
+/// By which condition the targets are narrowed when the transfer sources are resolved (#2229 /
+/// #1451).
 ///
-/// 呼び分けは [`FileOperationController::selection_sources_inner`] の doc にまとめてある。
+/// When to use which is summarized in the doc of
+/// [`FileOperationController::selection_sources_inner`].
 #[derive(Debug, Clone, Copy)]
 enum SourceScope<'a> {
-    /// 絞らない（削除・リンク・クリップボード等、コピー / 移動以外の入口）。
+    /// No narrowing (entry points other than copy / move: delete, link, clipboard, etc.).
     Unscoped,
-    /// 保持フィルター（#1347）が操作に効く設定なら、その照合語で一覧経路のフォルダーを絞る
-    /// （#2229）。
+    /// If the setting makes the held filter (#1347) apply to the operation, narrows the folders of
+    /// the listing route by its matching term (#2229).
     Held,
-    /// 利用者がその場で選んだ保存フィルターの条件で絞る（条件付きコピー / 移動, #1451）。
+    /// Narrows by the condition of a saved filter the user chose on the spot (conditional copy /
+    /// move, #1451).
     Explicit(&'a str),
-    /// 利用者がその場で打った除外パターンで対象から落とす（除外してコピー / 移動, #1406）。
+    /// Drops targets by an exclude pattern the user typed on the spot (copy / move with exclusion,
+    /// #1406).
     Exclude(&'a crate::domain::exclude_patterns::ExcludePatterns),
 }
 
-/// [`FileOperationController::transfer_paths_inner`] が対象を絞る材料（#1451 / #1406）。
+/// The material by which [`FileOperationController::transfer_paths_inner`] narrows the targets
+/// (#1451 / #1406).
 ///
-/// [`SourceScope`] と役目が近いが、こちらは「その場で入力された生の絞り込み材料」を運ぶ
-/// ——[`SourceScope`] への変換は `transfer_paths_inner` の中でだけ行う。
+/// Its role is close to [`SourceScope`], but this one carries "the raw narrowing material that was
+/// typed on the spot" — the conversion to [`SourceScope`] is done only inside
+/// `transfer_paths_inner`.
 enum TransferFilter<'a> {
-    /// 条件付きコピー / 移動（#1451）。保存フィルターの条件。
+    /// Conditional copy / move (#1451). The condition of a saved filter.
     Query(&'a str),
-    /// 除外してコピー / 移動（#1406）。その場で打った除外パターン。
+    /// Copy / move with exclusion (#1406). The exclude pattern typed on the spot.
     Exclude(&'a crate::domain::exclude_patterns::ExcludePatterns),
 }
 
-/// 条件付きコピー / 移動（#1451）が保存フィルターの条件を断る理由。
+/// Why conditional copy / move (#1451) refuses the condition of a saved filter.
 #[derive(Debug, PartialEq, Eq)]
 enum FilteredTransferRefusal {
-    /// 既知キーなのに値が読めないトークン（`after:tomorrow` 等、入力の綴りのまま）。
+    /// A token with a known key whose value cannot be read (`after:tomorrow`, etc., in the spelling
+    /// of the input).
     UnreadableToken(Vec<String>),
-    /// 照合から落ちるトークン（`content` / `empty` / `tag`）を含む。
+    /// Contains a token that drops out of matching (`content` / `empty` / `tag`).
     UnsupportedToken(Vec<&'static str>),
-    /// 絞る条件が 1 つも無い。
+    /// There is not a single narrowing condition.
     NoCondition,
-    /// 名前部が読めない正規表現。
+    /// A regular expression whose name part cannot be read.
     BadPattern(crate::domain::name_matcher::NamePatternError),
 }
 
-/// 条件付きコピー / 移動に `query` を使えるかを判定する。使えるなら `None`。
+/// Decides whether `query` can be used for conditional copy / move. `None` if it can.
 ///
-/// 理由は [`FileOperationController::handle_transfer_filtered`] の doc。判定の順は
-/// 「読めない値 → 落ちるトークン → 条件なし → 読めない名前」——どれも、条件が黙って
-/// 消えた理由を名指しして断る（`content:foo` だけの登録も「条件なし」ではなく
-/// `content:` を名指しする）。
+/// The reasons are in the doc of [`FileOperationController::handle_transfer_filtered`]. The order
+/// of the decision is "unreadable value → dropped token → no condition → unreadable name" — each
+/// refuses by naming the reason the condition would have silently disappeared (a registration with
+/// only `content:foo` also names `content:` instead of saying "no condition").
 fn filtered_transfer_refusal(query: &str) -> Option<FilteredTransferRefusal> {
     let unreadable = crate::domain::virtual_path::SearchQuery::unreadable_condition_tokens(query);
     if !unreadable.is_empty() {
         return Some(FilteredTransferRefusal::UnreadableToken(unreadable));
     }
-    // メタデータ条件（#2572）は落とさない——ジョブの展開（`SubtreeMask`）が 1 件ずつ読んで
-    // 評価する（#2577）。
+    // Metadata conditions (#2572) are not dropped — the job's expansion (`SubtreeMask`) reads and
+    // evaluates them one item at a time (#2577).
     let parsed = crate::application::item_condition::ItemCondition::parse_for_listing(query);
     if !parsed.dropped.is_empty() {
         return Some(FilteredTransferRefusal::UnsupportedToken(parsed.dropped));
@@ -173,8 +190,9 @@ fn filtered_transfer_refusal(query: &str) -> Option<FilteredTransferRefusal> {
         .map(FilteredTransferRefusal::BadPattern)
 }
 
-/// [`filtered_transfer_refusal`] の理由を、利用者へ見せる文言に変える。条件付きコピー / 移動
-/// （#1451）と条件付き削除（#2240）が共有する——断る理由も文言も動詞に依らず同じであるため。
+/// Turns the reason from [`filtered_transfer_refusal`] into the wording shown to the user. Shared
+/// by conditional copy / move (#1451) and conditional delete (#2240) — because neither the reason
+/// for refusing nor the wording depends on the verb.
 pub(super) fn filtered_refusal_message(query: &str) -> Option<String> {
     filtered_transfer_refusal(query).map(|refusal| match refusal {
         FilteredTransferRefusal::UnreadableToken(tokens) => crate::fl!(
@@ -198,11 +216,12 @@ pub(super) fn filtered_refusal_message(query: &str) -> Option<String> {
     })
 }
 
-/// 除外パターン（#1406）に一致する行を `entries` から落とす。
+/// Drops from `entries` the rows that match an exclude pattern (#1406).
 ///
-/// `excludes(name, is_dir)` はファイル・フォルダーの両方に効きうる——落ちるのはツリー起点でも
-/// 一覧経路でも、直接選んだ項目そのものが一致したとき（フォルダーの配下は投入後にジョブ層
-/// `flatten_descend::expand_excluded` が展開しながら落とす）。
+/// `excludes(name, is_dir)` can apply to both files and folders — what drops is, whether the origin
+/// is the tree or the listing route, the directly selected item itself when it matches (what is
+/// under a folder is dropped after submission by the job layer's `flatten_descend::expand_excluded`
+/// while it expands).
 fn retain_not_excluded(
     entries: Vec<SelectionEntry>,
     patterns: &crate::domain::exclude_patterns::ExcludePatterns,
@@ -213,68 +232,76 @@ fn retain_not_excluded(
         .collect()
 }
 
-/// 新規フォルダー作成ダイアログを開く前（区間 1）に揃えた材料（#1942）。
+/// The material gathered before the New Folder dialog is opened (segment 1) (#1942).
 ///
-/// `WindowState` を借りたものは 1 つも入らない——ここに入れられるのは、モーダルループを
-/// 跨いで持てる値だけ。
+/// Nothing that borrows `WindowState` goes in — only values that can be held across the modal loop
+/// can be put here.
 struct CreateDirRequest {
     ctx: OperationContext,
-    /// 押した時点のアクティブペイン。「作ったフォルダーへ進入する」（#1483）はこのペインで
-    /// 起きるべきなので、閉じた後に引き直さず連れていく。
+    /// The active pane at the moment of the press. "Enter the created folder" (#1483) should happen
+    /// in this pane, so it is carried along instead of being looked up again after closing.
     active_idx: usize,
-    /// 作る先（＝そのペインのカレント）。
+    /// Where to create (= the current folder of that pane).
     current: VirtualPath,
-    /// 「選択項目をこのフォルダーへ移動する」を出すか。
+    /// Whether to offer "move the selected items into this folder".
     offer_move: bool,
-    /// そのチェックボックスの初期値。
+    /// The initial value of that checkbox.
     prefer_move: bool,
-    /// 「作成後にこのフォルダーを開く」の初期値（前回の選択）。
+    /// The initial value of "open this folder after creating" (the previous choice).
     entered_last_time: bool,
 }
 
-/// 圧縮ダイアログを開く前（区間 0）に確定させた材料（#1942）。
+/// The material fixed before the compress dialog is opened (segment 0) (#1942).
 ///
-/// **対象・宛先の親・FS は押した時点のもの**。ダイアログを開いている間にも列挙や監視は
-/// 配送されるので、閉じた後に選択を読み直すと別のものを固めうる。
+/// **The targets, the parent of the destination and the FS are those at the moment of the press.**
+/// Enumeration and watching are still delivered while the dialog is open, so re-reading the
+/// selection after closing could pin down something different.
 pub struct CompressRequest {
-    /// 固める対象（FS 境界形）。
+    /// The targets to bundle (FS boundary form).
     paths: Vec<PathBuf>,
-    /// 対象の表示名（既定名と個別圧縮の名前解決に使う）。
+    /// The display names of the targets (used for the default name and for resolving names in
+    /// individual compression).
     selected_names: Vec<String>,
-    /// 書庫を置く親フォルダー（FS 境界形。対象と同じ FS 上）。
+    /// The parent folder where the archive is placed (FS boundary form; on the same FS as the
+    /// targets).
     dest_dir: PathBuf,
-    /// 対象を持つ FS（書庫もこの FS に作る）。
+    /// The FS that holds the targets (the archive is created on this FS too).
     fs: std::sync::Arc<dyn crate::domain::FileSystem>,
-    /// 形式・圧縮レベルの初期選択（前回値）。閉じた後の「変わったか」判定にも使う。
+    /// The initial selection of format and compression level (the previous values). Also used to
+    /// decide "did it change" after closing.
     initial_format: ArchiveFormat,
     initial_level: crate::domain::archive_format::CompressionLevel,
-    /// 名前欄の既定値。
+    /// The default value of the name field.
     default_name: String,
 }
 
-/// 展開ダイアログを開く前（区間 0）に確定させた材料（#1942）。
+/// The material fixed before the extract dialog is opened (segment 0) (#1942).
 ///
-/// 動詞は 1 つでも、対象がどこに在るかで出すダイアログと投入先が変わる
-/// （[`FileOperationController::handle_extract_paths`] のコメント）。
+/// Even with a single verb, the dialog shown and the submission destination change depending on
+/// where the target is located (the comment of
+/// [`FileOperationController::handle_extract_paths`]).
 pub enum ExtractRequest {
-    /// 書庫ファイルを選んでいる（通常のフォルダー）。まるごと [`ExtractJob`] へ出す。
+    /// An archive file is selected (an ordinary folder). Hand the whole archive to [`ExtractJob`].
     ///
     /// [`ExtractJob`]: crate::application::job_manager::jobs::ExtractJob
     WholeArchive {
-        /// 書庫（FS 境界形）。
+        /// The archive (FS boundary form).
         path: PathBuf,
-        /// 書庫を持つ FS。`ExtractJob` はこの 1 本で読みも書きも行う。横断集約一覧の行なら
-        /// ペインのカレント FS ではなく行の実 FS（#2113）。
+        /// The FS that holds the archive. `ExtractJob` does both reading and writing through this
+        /// single one. For a row of a cross-FS aggregated listing, it is the row's real FS, not
+        /// the pane's current FS (#2113).
         active_fs: std::sync::Arc<dyn crate::domain::FileSystem>,
-        /// 宛先 FS の解決を行うペイン。
+        /// The pane that resolves the destination FS.
         active_idx: usize,
-        /// 展開先の入力欄の既定値（書庫が置かれているフォルダー）。
+        /// The default value of the extraction-destination input field (the folder where the
+        /// archive is located).
         initial_dest: String,
-        /// 「単一のフォルダーなら階層を作らない」の初期値（前回値）。閉じた後の
-        /// 「変わったか」判定にも使う。
+        /// The initial value of "do not create a hierarchy if there is a single folder" (the
+        /// previous value). Also used to decide "did it change" after closing.
         initially_checked: bool,
     },
-    /// 書庫の中を開いている（`archive://`）。選んだ項目だけをコピーとして取り出す（#1364）。
+    /// The inside of an archive is open (`archive://`). Takes out only the selected items, as a
+    /// copy (#1364).
     FromOpenArchive {
         sources: Vec<TransferSource>,
         active_idx: usize,
@@ -282,37 +309,41 @@ pub enum ExtractRequest {
     },
 }
 
-/// 分割ダイアログを開く前（区間 0）に確定させた材料（#868 / #1942）。
+/// The material fixed before the split dialog is opened (segment 0) (#868 / #1942).
 pub struct SplitRequest {
-    /// 分割する 1 件。名前とサイズを既定値と進捗に使う。
+    /// The one item to split. Its name and size are used for the default value and the progress.
     item: crate::domain::FileItem,
-    /// パートを書き出すフォルダー（FS 境界形）。
+    /// The folder where the parts are written (FS boundary form).
     dest_dir: PathBuf,
     active_fs: std::sync::Arc<dyn crate::domain::FileSystem>,
 }
 
-/// 複製の承認の結果（#1924 / #1942）。
+/// The result of approving a duplicate (#1924 / #1942).
 ///
-/// 「承認を出す場所は 1 か所」（[`FileOperationController::confirm_duplicate`]）を保ったまま、
-/// **モーダルループを回すダイアログだけを投函へ回す**ための区別。
+/// A distinction made so that, while keeping "there is one place that issues approval"
+/// ([`FileOperationController::confirm_duplicate`]), **only the dialogs that run a modal loop are
+/// routed to a post**.
 enum DuplicateApproval {
-    /// そのまま投入してよい（複数件で、確認が off）。
+    /// May be submitted as is (several items, and confirmation is off).
     Approved(Vec<crate::application::job_manager::DuplicateItem>),
-    /// 複数件で確認が要る。投函して配送先で訊く（#1957）。
+    /// Several items and confirmation is needed. Post it and ask at the delivery destination
+    /// (#1957).
     ///
-    /// `MessageBoxW` もモーダルの間は投函済みの `AppMessage` を配送するので、
-    /// [`AskName`](Self::AskName) と同じ扱いになった。
+    /// `MessageBoxW` also delivers already-posted `AppMessage`s while it is modal, so it came to be
+    /// treated the same as [`AskName`](Self::AskName).
     AskConfirm(Vec<crate::application::job_manager::DuplicateItem>),
-    /// 1 件——名前の入力ダイアログが承認を兼ねる。投函して配送先で訊く。
+    /// One item — the name input dialog doubles as the approval. Post it and ask at the delivery
+    /// destination.
     AskName(crate::application::job_manager::DuplicateItem),
-    /// 対象が無い、または断られた。
+    /// There is no target, or it was declined.
     Declined,
 }
 
-/// 転送の確認ダイアログを開く前（区間 0）に確定させた材料（#1484 / #1957）。
+/// The material fixed before the transfer confirmation dialog is opened (segment 0) (#1484 /
+/// #1957).
 ///
-/// `submit_transfer_with_policy` の引数をそのまま連れていく——**門番を通した後の値**なので、
-/// 配送先が引き直すものは 1 つも無い。
+/// It carries the arguments of `submit_transfer_with_policy` as they are — they are **values after
+/// passing the gatekeeper**, so there is nothing for the delivery destination to look up again.
 pub struct TransferConfirmRequest {
     pub(super) is_move: bool,
     pub(super) sources: Vec<TransferSource>,
@@ -321,27 +352,29 @@ pub struct TransferConfirmRequest {
     pub(super) undo_src_dir: Option<PathBuf>,
     pub(super) tag_keys: TagSourceKeys,
     pub(super) policy: super::TransferPolicy,
-    /// 投入時に立て直す進捗ラベル（「コピー」「移動」）。投函の前に降ろしておく——
-    /// `current_op_label` を消費するのは `with_job_manager_history` の `take()` だけなので、
-    /// 残したままだと次に投入されたラベルを持たないジョブが「コピー」と名乗る。
+    /// The progress label ("Copy", "Move") to be set up again at submission. Take it down before
+    /// the post — the only thing that consumes `current_op_label` is the `take()` in
+    /// `with_job_manager_history`, so if it is left in place, the next submitted job that carries
+    /// no label calls itself "Copy".
     pub(super) op_label: Option<OpLabel>,
-    /// 貼り付けの後始末（#873 / #874）。**確認を跨いで連れていく**——投函した時点で `JobId`
-    /// はまだ無く、呼び出し元は控えを積めないため（#1957）。
+    /// The cleanup of a paste (#873 / #874). **Carried across the confirmation** — at the moment of
+    /// the post there is no `JobId` yet, so the caller cannot queue the notes (#1957).
     pub(super) paste_follow_up: PasteFollowUp,
 }
 
-/// 外部ドロップの門番を通した結果（#1957）。
+/// The result of passing the external drop through the gatekeeper (#1957).
 enum ExternalDropPlan {
-    /// 確認より手前で答えが出た（並べ替え・ショートカット作成・不適格）。値がそのまま
-    /// `IDropTarget::Drop` の返す効果になる。
+    /// The answer came before the confirmation (reorder, shortcut creation, ineligible). The value
+    /// becomes, as it is, the effect that `IDropTarget::Drop` returns.
     Handled(bool),
-    /// 確認（要るなら）と投入へ進む。
+    /// Proceed to the confirmation (if needed) and the submission.
     Transfer(Box<ExternalDropTransfer>),
 }
 
-/// 外部ドロップで確定した投入の材料（#1957）。
+/// The material of the submission fixed by an external drop (#1957).
 ///
-/// 門番を通した後の値なので、**確認を跨いで引き直すものは 1 つも無い**。
+/// Values after passing the gatekeeper, so **there is nothing to look up again across the
+/// confirmation**.
 struct ExternalDropTransfer {
     is_move: bool,
     sources: Vec<TransferSource>,
@@ -349,33 +382,38 @@ struct ExternalDropTransfer {
     dest_fs: std::sync::Arc<dyn crate::domain::FileSystem>,
     undo_src_dir: Option<PathBuf>,
     policy: super::TransferPolicy,
-    /// 操作前の確認（#1484）を出すなら、その `DialogService`。`None` は訊かない設定。
+    /// If the confirmation before the operation (#1484) is to be shown, its `DialogService`. `None`
+    /// is the setting that does not ask.
     ///
-    /// **`Arc` で連れていくのは借用を閉じてから使うため。** ここが `Some` の間だけ区間 2 が
-    /// 走り、その間 `WindowState` の借用は 1 つも生きていない。
+    /// **It is carried as an `Arc` so that it can be used after the borrow is closed.** Only while
+    /// this is `Some` does segment 2 run, and during it no borrow of `WindowState` is alive.
     confirm_with: Option<std::sync::Arc<dyn crate::presentation::dialogs::service::DialogService>>,
 }
 
-/// 貼り付けの投入に伴う後始末（#873 / #874）。
+/// The cleanup that goes with the submission of a paste (#873 / #874).
 ///
-/// どちらも **`JobId` が決まってからでないと控えられない**のに、操作前の確認（#1484）が
-/// 要るときは投函して戻る＝呼び出し元は `JobId` を得られない（#1957）。そこで控えを合流点へ
-/// 預け、投入できた側で積む／できなければ捨てる。
+/// Neither can be noted **until the `JobId` is decided**, yet when the confirmation before the
+/// operation (#1484) is needed, we post and return = the caller cannot obtain the `JobId` (#1957).
+/// So the notes are deposited at the merge point, and the side that managed to submit queues them /
+/// discards them if it could not.
 ///
-/// 預けずに呼び出し元で `JobId` を見て積む形に戻すと、**確認を on にした利用者の貼り付けだけ**
-/// が壊れる——切り取りの完了申告が黙って落ち（`declare_move`）、実体化した一時ディレクトリは
-/// 「投入できなかった」と誤判定されて**確認に答える前に消える**（`temp_dir`）。
+/// If this is turned back into the form where the caller sees the `JobId` and queues them without
+/// depositing, **only the pastes of users who turned the confirmation on** break — the completion
+/// declaration of a cut silently drops (`declare_move`), and the materialized temporary directory
+/// is wrongly judged "could not be submitted" and **disappears before the confirmation is
+/// answered** (`temp_dir`).
 #[derive(Default)]
 pub struct PasteFollowUp {
-    /// 切り取り→貼り付けの move 完了申告（#873）。move のときだけ載る。
+    /// The move completion declaration of cut → paste (#873). Set only for a move.
     pub(super) declare_move: Option<PendingPasteMove>,
-    /// 他アプリの仮想ファイルを実体化した一時ディレクトリ（#874）。投入できたらジョブの完了時に
-    /// 削除し（`pending_paste_temp`）、できなければその場で消す。
+    /// The temporary directory in which virtual files of another app were materialized (#874). If
+    /// submitted, it is deleted when the job completes (`pending_paste_temp`); if not, it is
+    /// removed on the spot.
     pub(super) temp_dir: Option<PathBuf>,
 }
 
 impl PasteFollowUp {
-    /// 投入できたので控える（＝[`Drop`] の後始末を解除する）。
+    /// Submitted, so keep the notes (= release the cleanup of [`Drop`]).
     fn keep(&mut self, state: &mut WindowState, job_id: crate::application::job_manager::JobId) {
         if let Some(pending) = self.declare_move.take() {
             state.ui.pending_paste_move.insert(job_id, pending);
@@ -386,16 +424,18 @@ impl PasteFollowUp {
     }
 }
 
-/// **投入されなかった控えは落ちるときに片付ける。**
+/// **Notes that were not submitted are cleaned up when dropped.**
 ///
-/// [`keep`](PasteFollowUp::keep) を通らなかった経路が 1 つでもあると、実体化した一時
-/// ディレクトリ（#874。数 GB になりうる）が永久に残る。そして**その経路は数え上げられない**
-/// ——投函が `PostMessageW` の失敗で落ちる、配送先が `state_of` を取れずに早期 return する、
-/// といった「要求ごと捨てられる」形があるため（PR#1963 レビュー P3）。
+/// If even one route does not go through [`keep`](PasteFollowUp::keep), the materialized temporary
+/// directory (#874; it can reach several GB) stays forever. And **those routes cannot be
+/// enumerated** — there are forms where "the whole request is thrown away", such as the post
+/// failing on a `PostMessageW` failure, or the delivery destination returning early because it
+/// cannot get `state_of` (PR#1963 review P3).
 ///
-/// 明示的な `discard()` を各所に置く形にすると、その一覧を保つのは人の仕事になる。所有権が
-/// 落ちる場所は必ず 1 つなので、そこへ寄せる。切り取り元アプリの状態は触らない（何も起きて
-/// いないので申告することが無い）。
+/// If explicit `discard()` calls were placed in various spots, keeping that list complete would be
+/// a human's job. The place where ownership drops is always exactly one, so it is gathered there.
+/// The state of the cut-source app is not touched (nothing has happened, so there is nothing to
+/// declare).
 impl Drop for PasteFollowUp {
     fn drop(&mut self) {
         if let Some(dir) = self.temp_dir.take()
@@ -406,49 +446,58 @@ impl Drop for PasteFollowUp {
     }
 }
 
-/// ピン留めセクション内の並べ替えドロップ（#1899）。
+/// A reorder drop within the Pinned section (#1899).
 ///
-/// `slot` は `PinnedFolderManager::get()` の**現在の並び**で数えた挿入位置（`slot` 番目の
-/// 手前へ入れる。件数と等しければ末尾）。取り除いてからの index へ直す調整は
-/// [`PinnedFolderManager::reorder`](crate::application::pinned_folder_manager::PinnedFolderManager::reorder)
-/// が持つ。
+/// `slot` is the insertion position counted in the **current order** of
+/// `PinnedFolderManager::get()` (insert before the `slot`-th; the end if it equals the count). The
+/// adjustment to the index after removal is held by
+/// [`PinnedFolderManager::reorder`](crate::application::pinned_folder_manager::PinnedFolderManager::reorder).
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct PinnedReorder {
-    /// 動かすピンの正規 URL。
+    /// The canonical URL of the pin being moved.
     pub source_url: String,
-    /// 挿入位置。
+    /// The insertion position.
     pub slot: usize,
 }
 
-/// ドロップの宛先が**何を意味するか**（#1730 の転送 / #1899 の並べ替え / #1770 のタグ付与）。
+/// **What the destination of a drop means** (the transfer of #1730 / the reorder of #1899 / the tag
+/// assignment of #1770).
 ///
-/// [`FileOperationController::resolve_drop_target`] の戻り値。可否カーソルと投入の 4 か所が
-/// この 1 つの値を通るので、意味を足しても**網羅マッチをコンパイラが強制する**——
-/// 前置ガードを 4 つ並べる形にすると、次に入口が増えたときに片方だけ取り残される。
+/// The return value of [`FileOperationController::resolve_drop_target`]. The four places — the
+/// allowed/not-allowed cursor and the submission — all pass through this one value, so even when a
+/// meaning is added, **the compiler enforces an exhaustive match** — with four leading guards, the
+/// next time an entry point is added, one of them would be left behind.
 enum ResolvedDrop {
-    /// 転送（コピー / 移動 / ショートカット作成）。宛先のロケーションとその FS。
+    /// A transfer (copy / move / shortcut creation). The destination location and its FS.
     Transfer(VirtualPath, std::sync::Arc<dyn crate::domain::FileSystem>),
-    /// ピン留めセクション内の並べ替え（#1899）。FS 操作を伴わない config の編集。
+    /// A reorder within the Pinned section (#1899). An edit of the config that involves no FS
+    /// operation.
     PinnedReorder(PinnedReorder),
-    /// ツリーのタグノード（`tag://{id}`）へのドロップ＝落とした項目へそのタグを付与する
-    /// （#1770）。FS 操作を伴わない `tags.toml` の編集で、コピーでも移動でもないので修飾キーは
-    /// 見ない。可否カーソルは [`DropEffectKind::Link`]（Files と同じくリンクの絵）。
+    /// A drop onto a tag node of the tree (`tag://{id}`) = assign that tag to the dropped items
+    /// (#1770). It is an edit of `tags.toml` that involves no FS operation and is neither a copy
+    /// nor a move, so the modifier keys are not looked at. The allowed/not-allowed cursor is
+    /// [`DropEffectKind::Link`] (the link picture, as in Files).
     TagAssign(crate::domain::tag::TagId),
 }
 
-/// ホバーしたピンと行の上下半分から、並べ替えの挿入位置を決める（#1899）。
+/// Decides the insertion position of a reorder from the hovered pin and the upper/lower half of the
+/// row (#1899).
 ///
-/// `order` は現在のピンの並び（正規 URL）。`below` はカーソルが行の下半分にあるか。
-/// **ピン行の中央に「そのフォルダーへ転送」のゾーンは作らない**——ピンは登録レコードなので
-/// （`Delete` がピン留めの解除である #1755 と同じ語彙）、セクション内では行の上下だけを
-/// 意味に使い、実体の移動は一覧ペインから行う。中央を転送にすると、並べ替えのつもりの
-/// ドロップが**実フォルダーの移動**へ化ける事故が構造的に残る。
+/// `order` is the current order of the pins (canonical URLs). `below` is whether the cursor is in
+/// the lower half of the row. **No "transfer to that folder" zone is made in the middle of a pin
+/// row** — a pin is a registration record (the same vocabulary as #1755, where `Delete` is the
+/// removal of the pin), so within the section only the upper/lower parts of a row are used for
+/// meaning, and moving the real entity is done from the list pane. If the middle were a transfer,
+/// the accident of a drop meant as a reorder turning into a **move of a real folder** would remain
+/// structurally.
 ///
-/// 動かない位置（自分の手前・自分の直後）でも `Some` を返す。挿入線は出したうえで
-/// `PinnedFolderManager::reorder` が `false` を返して後始末ごと省く——Explorer の
-/// クイックアクセスと同じ見え方で、そこだけ禁止カーソルになるより素直。
+/// It returns `Some` even for positions that do not move (right before itself, right after itself).
+/// The insertion line is shown, and then `PinnedFolderManager::reorder` returns `false` and skips
+/// the whole cleanup — the same look as Explorer's Quick access, and more natural than showing a
+/// not-allowed cursor only there.
 ///
-/// ソース・ホバー先のどちらかが現在のピン一覧に無ければ `None`（並べ替えではない）。
+/// `None` if either the source or the hover target is not in the current pin list (it is not a
+/// reorder).
 fn pinned_reorder_from(
     order: &[String],
     source_url: &str,
@@ -463,72 +512,86 @@ fn pinned_reorder_from(
     })
 }
 
-/// クリップボード貼り付けの**宛先**（#873 / #1501）。
+/// The **destination** of a clipboard paste (#873 / #1501).
 ///
-/// [`SelectionTarget`] と同じ理由でロケーションと FS を 1 つの値に束ねる——アクティブペインの
-/// カレントへ貼る場合は両方ともペインから来るが、一覧で選んだサブフォルダーへ貼る場合は
-/// パスが行由来・FS がルーター由来になる。別々の引数にすると、片方だけ差し替えた組
-/// （実パスを疑似 FS へ渡す等, #1545）を作れてしまう。
+/// For the same reason as [`SelectionTarget`], the location and the FS are bundled into one value —
+/// when pasting into the active pane's current folder, both come from the pane, but when pasting
+/// into a subfolder selected in the list, the path comes from the row and the FS from the router.
+/// With separate arguments, a pair with only one of them replaced could be built (passing a real
+/// path to a pseudo file system, etc., #1545).
 struct PasteDest {
-    /// 貼り付け先のロケーション。FS 境界形は必ずここから導く（`fs_boundary_path`）。
+    /// The destination location. The FS boundary form is always derived from here
+    /// (`fs_boundary_path`).
     dest: VirtualPath,
-    /// [`dest`](Self::dest) を持つ FS。
+    /// The FS that holds [`dest`](Self::dest).
     fs: std::sync::Arc<dyn crate::domain::FileSystem>,
 }
 
-/// 選択サブフォルダーを貼り付け先にできない理由（#1501）。
+/// Why the selected subfolder cannot be made the paste destination (#1501).
 ///
-/// 2 つに分けるのは**案内の文言が違う**ため。「選び直せば通る」のか「その場所では通らない」のか
-/// で利用者のとる行動が変わり、片方の文言でまとめると誤った理由の警告になる（#1274 の型）。
+/// It is split in two because **the wording of the guidance differs**. Whether "it will go through
+/// if you select again" or "it will not go through in that place" changes what the user does, and
+/// lumping them into one wording gives a warning with a wrong reason (the pattern of #1274).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum PasteDestRefusal {
-    /// 一覧の対象が 1 件のフォルダーに定まらない（ツリー操作中・複数選択・ファイル・`..`）。
-    /// 選び直せば通る。
+    /// The target of the list is not fixed to a single folder (tree operation in progress, multiple
+    /// selection, a file, `..`). It will go through if selected again.
     NoSingleFolder,
-    /// フォルダーは選ばれているが、その行から宛先を導けない。ごみ箱やセクション見出し
-    /// （`drives://` 等）のように子のロケーションを組めない場所か、FS の解決に失敗した場合
-    /// （サインアウト・接続断）。選び直しても通らない。
+    /// A folder is selected, but the destination cannot be derived from that row. Either a place
+    /// where a child location cannot be built, such as the Recycle Bin or a section heading
+    /// (`drives://`, etc.), or the FS resolution failed (sign-out, connection loss). It will not go
+    /// through even if selected again.
     Unresolvable,
 }
 
-/// 選択から出所を組めなかった理由（#2115）。
+/// Why the source could not be built from the selection (#2115).
 ///
-/// 理由は性質の違う 2 群に分かれる。
+/// The reasons fall into two groups of different nature.
 ///
-/// - **FS を引けない**（[`Self::TreeNode`] / [`Self::CrossListingRows`]）——出所になるはずの FS を
-///   特定できなかった（ツリーの選択ノードが無い・サインアウト・接続断など）。選び直すか接続が
-///   戻れば通りうる。
-/// - **出所にできない場所**（[`Self::RecycleBinItems`] / [`Self::NotFileSystemRows`], #2408）——
-///   FS は引ける（ペインの `ShellFileSystem` もローカル FS もある）が、行が複製・移動の出所に
-///   してよい実体を指していないので断る。何度やり直しても通らない。
+/// - **The FS cannot be looked up** ([`Self::TreeNode`] / [`Self::CrossListingRows`]) — the FS that
+///   should have been the source could not be identified (no selected node in the tree, sign-out,
+///   connection loss, etc.). It can go through if the user selects again or the connection comes
+///   back.
+/// - **A place that cannot be a source** ([`Self::RecycleBinItems`] / [`Self::NotFileSystemRows`],
+///   #2408) — the FS can be looked up (the pane's `ShellFileSystem` and the local FS both exist),
+///   but the row does not point to a real entity that may be the source of a duplicate or move, so
+///   it is refused. It will not go through however many times it is retried.
 ///
-/// [`FileOperationController::selection_transfer_sources`] 系（と Shell 一覧・横断集約一覧の
-/// 改名・圧縮・展開の対象解決、Shell 一覧の引き上げ）が `Err` で返す。利用者へ伝える出し口は
-/// [`FileOperationController::notify_source_resolve_failure`] の 1 か所。
+/// Returned as `Err` by the [`FileOperationController::selection_transfer_sources`] family (and by
+/// the target resolution of rename, compress and extract in Shell listings and cross-FS aggregated
+/// listings, and by the lift in Shell listings). The one outlet that tells the user is
+/// [`FileOperationController::notify_source_resolve_failure`].
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(super) enum SourceResolveFailure {
-    /// （FS を引けない）ツリーの選択ノードが無い／ノードの FS を引けない（サインアウト・接続断, #1545）。
+    /// (The FS cannot be looked up) There is no selected node in the tree / the node's FS cannot be
+    /// looked up (sign-out, connection loss, #1545).
     TreeNode,
-    /// （FS を引けない）横断集約一覧（`pinned://` / `tag://{id}` / `sync://`）の行で FS を解決できない（#1644）。
-    /// `count` は解決できなかった行数、`first_name` はその先頭の表示名。
+    /// (The FS cannot be looked up) The FS cannot be resolved for rows of a cross-FS aggregated
+    /// listing (`pinned://` / `tag://{id}` / `sync://`) (#1644). `count` is the number of rows that
+    /// could not be resolved, `first_name` is the display name of the first of them.
     CrossListingRows { count: usize, first_name: String },
-    /// （出所にできない場所）ごみ箱の文脈（ごみ箱そのもの・ごみ箱を基点にした検索）の選択（#2408）。行の
-    /// `C:\$Recycle.Bin\{SID}\$R…` は削除済み項目の内部表現で、ローカル FS で引き直しても
-    /// 元の名前では見つからず、複製や移動の出所にしてよい実体でもない。
+    /// (A place that cannot be a source) A selection in a Recycle Bin context (the Recycle Bin
+    /// itself, or a search based on the Recycle Bin) (#2408). The row's
+    /// `C:\$Recycle.Bin\{SID}\$R…` is the internal representation of a deleted item; looking it up
+    /// again on the local FS does not find it under the original name, and it is not a real entity
+    /// that may be the source of a duplicate or move either.
     ///
-    /// 出どころは 2 つ。カレントがごみ箱と判定される一覧の転送（`selection_sources_inner`）と、
-    /// ごみ箱と判定されない綴り（正規化を通らずに残った `shell:RecycleBinFolder`, #2416）の
-    /// Shell 一覧で行がこの内部表現だったとき（[`FileOperationController::shell_listing_sources`]
-    /// が行側で判定）。Shell 一覧の改名・圧縮・展開・引き上げに届くのは後者だけ。
+    /// There are two origins. A transfer from a listing whose current folder is judged to be the
+    /// Recycle Bin (`selection_sources_inner`), and the case where, in a Shell listing of a
+    /// spelling that is not judged to be the Recycle Bin (`shell:RecycleBinFolder` that remained
+    /// without going through normalization, #2416), a row is this internal representation
+    /// ([`FileOperationController::shell_listing_sources`] judges on the row side). Only the latter
+    /// reaches rename, compress, extract and lift in Shell listings.
     RecycleBinItems,
-    /// （出所にできない場所）Shell 一覧（`shell:Desktop` 等）の行のうち、解析名が実ファイルシステムのパスでない行
-    /// （`::{GUID}` のコントロールパネル項目など, #2408）。`count` はその行数、`first_name` は
-    /// 先頭の表示名。
+    /// (A place that cannot be a source) Among the rows of a Shell listing (`shell:Desktop`, etc.),
+    /// the rows whose parsing name is not a path of the real file system (Control Panel items of
+    /// `::{GUID}`, etc., #2408). `count` is the number of those rows, `first_name` is the display
+    /// name of the first.
     NotFileSystemRows { count: usize, first_name: String },
 }
 
 impl SourceResolveFailure {
-    /// 利用者へ伝える文言。
+    /// The wording that tells the user.
     fn message(&self) -> String {
         match self {
             Self::TreeNode => crate::fl!("error-source-fs-unavailable"),
@@ -553,120 +616,139 @@ impl SourceResolveFailure {
     }
 }
 
-/// 圧縮の対象を決められない理由（#2106）。
+/// Why the compression targets cannot be decided (#2106).
 ///
-/// [`FileOperationController::compress_target`] が返す。理由ごとにトーストの出し方が違うので
-/// （無音で戻る／文言で案内する）、`Option` ではなく列挙にして呼び出し側の網羅 `match` に
-/// 案内漏れを検査させる。
+/// Returned by [`FileOperationController::compress_target`]. Because how the toast is shown differs
+/// per reason (return silently / tell with wording), this is an enum rather than an `Option`, so
+/// that the caller's exhaustive `match` checks for a missing notice.
 #[derive(Clone, PartialEq, Eq, Debug)]
 enum CompressRefusal {
-    /// 対象が無い（`..` にカーソルがあるだけ等）。無音で戻る既存の挙動を保つ。
+    /// There is no target (the cursor is only on `..`, etc.). Keeps the existing behavior of
+    /// returning silently.
     Empty,
-    /// 出所を組めない——対象・FS を解決できない（サインアウト・接続断・横断集約一覧の項目の
-    /// FS 解決失敗等）か、出所にできない場所（Shell 一覧のごみ箱の行・非ファイルシステム行,
-    /// #2408）。内訳は [`SourceResolveFailure`]。
+    /// The source could not be built — the target / FS cannot be resolved (sign-out, connection
+    /// loss, FS resolution failure of an item of a cross-FS aggregated listing, etc.), or a place
+    /// that cannot be a source (a Recycle Bin row of a Shell listing, a non-file-system row,
+    /// #2408). The breakdown is [`SourceResolveFailure`].
     Unresolvable(SourceResolveFailure),
-    /// 対象の FS が圧縮に対応していない。
+    /// The target's FS does not support compression.
     Unsupported,
-    /// 書庫を置く親フォルダーが無い（ツリーのルート級ノード＝セクション疑似ルート）。
+    /// There is no parent folder to place the archive in (a root-level node of the tree = a section
+    /// pseudo root).
     NoParent,
-    /// 横断集約一覧の選択行が複数のフォルダーにまたがっており、宛先を 1 つに決められない。
+    /// The selected rows of a cross-FS aggregated listing span several folders, so the destination
+    /// cannot be decided as one.
     Scattered,
 }
 
 impl CompressRefusal {
-    /// 利用者へ伝える文言。`None` は無音で戻る理由。
+    /// The wording that tells the user. `None` is a reason that returns silently.
     ///
-    /// 無音なのは「対象が無い」だけ——フォルダーを開いた直後の常態（`..` にカーソルがある
-    /// だけ）で毎回鳴らすものではない。FS を解決できないのは `handle_compress_paths` が先に
-    /// [`FileOperationController::notify_source_resolve_failure`] へ倒す（#2115）ので、ここへは
-    /// 届かない。それ以外は黙って戻らず理由を伝える——無音の no-op は入口が増えたときに
-    /// 「押しても何も起きない」になる。
+    /// Only "there is no target" is silent — it is the normal state right after opening a folder
+    /// (the cursor is only on `..`) and not something to sound every time. An unresolvable FS is
+    /// routed by `handle_compress_paths` first to
+    /// [`FileOperationController::notify_source_resolve_failure`] (#2115), so it does not reach
+    /// here. Everything else tells the reason instead of returning quietly — a silent no-op becomes
+    /// "I pressed it and nothing happens" when an entry point is added.
     fn toast_message(&self) -> Option<String> {
         match self {
             Self::Empty => None,
             Self::Unresolvable(_) => None,
-            // 対象の FS が圧縮能力を持たない（クラウド等）。ダイアログを出す前に伝え、ジョブ
-            // 実行時の生 I/O エラーを回避する（#468）。
+            // The target's FS has no compression capability (cloud, etc.). Tell before showing the
+            // dialog, avoiding a raw I/O error at job execution (#468).
             Self::Unsupported => Some(crate::fl!("toast-compress-unsupported")),
-            // ドライブやサービスのルートは書庫を置く親が無い（#656 のセクション疑似ルート）。
+            // The root of a drive or a service has no parent to place the archive in (the section
+            // pseudo root of #656).
             Self::NoParent => Some(crate::fl!("toast-compress-no-parent")),
-            // 横断集約一覧の行が別々のフォルダーにあり、書庫を置く場所を 1 つに決められない。
+            // The rows of a cross-FS aggregated listing are in separate folders, so the place to
+            // put the archive cannot be decided as one.
             Self::Scattered => Some(crate::fl!("toast-compress-scattered")),
         }
     }
 }
 
-/// 書庫まるごとの展開の対象を決められない理由（#2113）。
+/// Why the targets for extracting a whole archive cannot be decided (#2113).
 ///
-/// [`FileOperationController::extract_target`] が返す。形は [`CompressRefusal`] と同じで、
-/// 無音で戻る理由と文言で案内する理由を列挙にして、呼び出し側の網羅 `match` に案内漏れを
-/// 検査させる。宛先は展開ダイアログで訊くので、圧縮の `NoParent` / `Scattered` に当たる理由は無い。
+/// Returned by [`FileOperationController::extract_target`]. The shape is the same as
+/// [`CompressRefusal`]: the reasons that return silently and the reasons that tell with wording are
+/// enumerated, so that the caller's exhaustive `match` checks for a missing notice. The destination
+/// is asked in the extract dialog, so there is no reason corresponding to the `NoParent` /
+/// `Scattered` of compression.
 #[derive(Clone, PartialEq, Eq, Debug)]
 enum ExtractRefusal {
-    /// 対象が 1 件でない（`..` にカーソルがあるだけ・複数選択）。無音で戻る既存の挙動を保つ。
+    /// The target is not exactly one (the cursor is only on `..`, multiple selection). Keeps the
+    /// existing behavior of returning silently.
     Empty,
-    /// 出所を組めない——横断集約一覧の行の FS を解決できない（サインアウト・接続断等）か、
-    /// 出所にできない場所（Shell 一覧のごみ箱の行・非ファイルシステム行, #2408）。内訳は
-    /// [`SourceResolveFailure`]。
+    /// The source could not be built — the FS of a row of a cross-FS aggregated listing cannot be
+    /// resolved (sign-out, connection loss, etc.), or a place that cannot be a source (a Recycle
+    /// Bin row of a Shell listing, a non-file-system row, #2408). The breakdown is
+    /// [`SourceResolveFailure`].
     Unresolvable(SourceResolveFailure),
-    /// 書庫を持つ FS が展開（圧縮能力）に対応していない。
+    /// The FS that holds the archive does not support extraction (compression capability).
     Unsupported,
 }
 
 impl ExtractRefusal {
-    /// 利用者へ伝える文言。`None` は無音で戻る理由。
+    /// The wording that tells the user. `None` is a reason that returns silently.
     ///
-    /// FS を解決できないのは `handle_extract_paths` が先に
-    /// [`FileOperationController::notify_source_resolve_failure`] へ倒す（#2115）ので、ここへは
-    /// 届かない。
+    /// An unresolvable FS is routed by `handle_extract_paths` first to
+    /// [`FileOperationController::notify_source_resolve_failure`] (#2115), so it does not reach
+    /// here.
     fn toast_message(&self) -> Option<String> {
         match self {
             Self::Empty => None,
             Self::Unresolvable(_) => None,
-            // 展開は ExtractJob がソース（書庫）側 FS の圧縮能力を要求する。非対応（クラウド等）
-            // なら、宛先入力ダイアログを出す前にグレースフルに不可を伝える（#468）。
+            // For extraction, ExtractJob requires the compression capability of the FS on the
+            // source (archive) side. If it is unsupported (cloud, etc.), gracefully tell that it is
+            // not possible before showing the destination input dialog (#468).
             Self::Unsupported => Some(crate::fl!("toast-extract-unsupported")),
         }
     }
 }
 
-/// 改名の対象を決められない理由（#2114）。
+/// Why the rename targets cannot be decided (#2114).
 ///
-/// [`FileOperationController::rename_target`] が返す。形は [`CompressRefusal`] と同じで、
-/// 理由ごとにトーストの出し方が違うので、呼び出し側の網羅 `match` に案内漏れを検査させる。
+/// Returned by [`FileOperationController::rename_target`]. The shape is the same as
+/// [`CompressRefusal`]; because how the toast is shown differs per reason, the caller's exhaustive
+/// `match` checks for a missing notice.
 #[derive(Clone, PartialEq, Eq, Debug)]
 enum RenameRefusal {
-    /// 対象が無い（`..` にカーソルがあるだけ等）。無音で戻る既存の挙動を保つ。
+    /// There is no target (the cursor is only on `..`, etc.). Keeps the existing behavior of
+    /// returning silently.
     Empty,
-    /// 出所を組めない——対象・FS を解決できない（サインアウト・接続断・横断集約一覧の項目の
-    /// FS 解決失敗等）か、出所にできない場所（Shell 一覧のごみ箱の行・非ファイルシステム行,
-    /// #2408）。内訳は [`SourceResolveFailure`]。
+    /// The source could not be built — the target / FS cannot be resolved (sign-out, connection
+    /// loss, FS resolution failure of an item of a cross-FS aggregated listing, etc.), or a place
+    /// that cannot be a source (a Recycle Bin row of a Shell listing, a non-file-system row,
+    /// #2408). The breakdown is [`SourceResolveFailure`].
     Unresolvable(SourceResolveFailure),
-    /// `pinned://` の行はピンという登録レコードで、実体を改名する意味が未定義
-    /// （ツリーのピン留めノード #1050 と同じく拒否する）。
+    /// A `pinned://` row is a registration record called a pin, and the meaning of renaming the
+    /// real entity is undefined (refused, as with the pinned node of the tree, #1050).
     PinnedRow,
-    /// `sync://` の行は同期クライアントのルートそのもので、ここから改名するとクラウド側まで
-    /// 影響する（#2440）。ツリーの同期ノードは [`Self::PseudoTreeNode`] で既に拒否している。
+    /// A `sync://` row is the root of a sync client itself, and renaming from here would affect
+    /// even the cloud side (#2440). The sync node of the tree is already refused by
+    /// [`Self::PseudoTreeNode`].
     SyncedRow,
-    /// 横断集約一覧の選択行が複数の接続先にまたがっており、1 回の改名にまとめられない。
+    /// The selected rows of a cross-FS aggregated listing span several connection destinations and
+    /// cannot be gathered into one rename.
     Scattered,
-    /// ツリーの選択ノードが疑似ノード（セクション見出し・ドライブ・クラウドルート・ピン留め）で、
-    /// 改名の対象にならない（#1050 / #2129）。`F2` のその場編集と同じく無音で空振りする。
+    /// The tree's selected node is a pseudo node (section heading, drive, cloud root, pinned) and
+    /// does not become a rename target (#1050 / #2129). Like the edit in place of `F2`, it idles
+    /// silently.
     PseudoTreeNode,
-    /// Shell 一覧（「PC」`::{20D04FE0-…}` 等）の行がドライブなど**根**（パス末尾の無い実パス）で、
-    /// 改名の対象にならない（#2414）。ツリーのドライブノード（[`Self::PseudoTreeNode`]）と同じく
-    /// 無音で空振りする——通すと `C:\` をローカル FS の改名へ投げ、旧名に表示名
-    /// （`ローカル ディスク (C:)`）を載せた戻せない記録が残る。
+    /// A row of a Shell listing ("This PC" `::{20D04FE0-…}`, etc.) is a **root** such as a drive (a
+    /// real path with no trailing path component), and does not become a rename target (#2414).
+    /// Like the drive node of the tree ([`Self::PseudoTreeNode`]), it idles silently — if let
+    /// through, `C:\` would be thrown at a rename on the local FS, leaving an irreversible record
+    /// that carries the display name (`ローカル ディスク (C:)`) as the old name.
     RootRow,
 }
 
 impl RenameRefusal {
-    /// 利用者へ伝える文言。`None` は無音で戻る理由。
+    /// The wording that tells the user. `None` is a reason that returns silently.
     ///
-    /// FS を解決できないのは `handle_rename_path` / `handle_batch_rename` が先に
-    /// [`FileOperationController::notify_source_resolve_failure`] へ倒す（#2115）ので、ここへは
-    /// 届かない。
+    /// An unresolvable FS is routed by `handle_rename_path` / `handle_batch_rename` first to
+    /// [`FileOperationController::notify_source_resolve_failure`] (#2115), so it does not reach
+    /// here.
     fn toast_message(&self) -> Option<String> {
         match self {
             Self::Empty => None,
@@ -680,25 +762,28 @@ impl RenameRefusal {
     }
 }
 
-/// インラインリネーム（#899）の開始判断。
+/// The start decision of inline rename (#899).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum InlineRenameStart {
-    /// その場編集を開始した。
+    /// The edit in place has started.
     Started,
-    /// 改名してよい対象ではないので何もしない（`..`）。ダイアログへも落とさない。
+    /// The target is not one that may be renamed, so nothing is done (`..`). It is not dropped to
+    /// the dialog either.
     Ignored,
-    /// その場編集はできないので従来のダイアログ経路へ。
+    /// The edit in place is not possible, so go to the conventional dialog route.
     Fallback,
 }
 
 impl FileOperationController {
-    /// モーダルダイアログを開く要求を投函する（#1942）。
+    /// Posts a request to open a modal dialog (#1942).
     ///
-    /// ファイル操作の入口はどれも `&mut WindowState` を握った文脈（`dispatch_commands!` の腕・
-    /// 完了通知のハンドラー）から呼ばれる。そこで直接開くと `run_modal_loop` が配送する
-    /// メッセージで `wnd_proc` が再入し、`GWLP_USERDATA` から作られる別の `&mut WindowState`
-    /// と排他参照が重なる。入口は**要求を投函するところまで**にして、開くのは配送先に任せる
-    /// （`tests/modal_dialog_borrow_test.rs` が場所を名指しせずに縛っている）。
+    /// Every entry point of file operations is called from a context that holds `&mut WindowState`
+    /// (an arm of `dispatch_commands!`, the completion notification handler). Opening directly
+    /// there makes `wnd_proc` re-enter on a message that `run_modal_loop` delivers, and an
+    /// exclusive reference overlaps with another `&mut WindowState` built from `GWLP_USERDATA`.
+    /// Entry points go **only as far as posting the request**, and leave the opening to the
+    /// delivery destination (`tests/modal_dialog_borrow_test.rs` binds this without naming the
+    /// places).
     pub(super) fn post_modal(window: HWND, kind: ModalDialogKind) {
         post_app_message(window, AppMessage::ShowModalDialog(kind));
     }
@@ -712,12 +797,14 @@ impl FileOperationController {
         Self::with_job_manager_recorded(state, None, f);
     }
 
-    /// `with_job_manager` に加えて、可逆操作の場合は Undo 履歴へ前向きレコードを登録する版（#541）。
-    /// `record` が `Some` のとき、採番された `JobId` に `Forward` 文脈で紐付け、完了成功で
-    /// `undo_stack` へ昇格させる。
+    /// A version that, in addition to `with_job_manager`, registers a forward record in the Undo
+    /// history for a reversible operation (#541).
+    /// When `record` is `Some`, it is tied to the assigned `JobId` in the `Forward` context and
+    /// promoted to `undo_stack` on successful completion.
     ///
-    /// 属性/タイムスタンプ一括変更（#939）も同じ Forward 経路で登録するため、`window_state`
-    /// 配下の他コントローラー（`FilePropertiesController`）からも呼べるよう可視性を広げている。
+    /// Bulk change of attributes/timestamps (#939) is also registered through the same Forward
+    /// route, so the visibility is widened to allow calls from other controllers under
+    /// `window_state` (`FilePropertiesController`).
     pub(in crate::presentation::windows::window_state) fn with_job_manager_recorded<F>(
         state: &mut WindowState,
         record: Option<OperationRecord>,
@@ -730,15 +817,18 @@ impl FileOperationController {
         let _ = Self::with_job_manager_history(state, record.map(JobHistoryContext::Forward), f);
     }
 
-    /// `with_job_manager_recorded` の一般化版。前向きレコードを `Forward` 固定ではなく任意の
-    /// [`JobHistoryContext`] として pending 登録する（#939 の一括変更は「実際に適用できた
-    /// subset だけを記録する」ため専用文脈 `ForwardBulkChange` が要る）。
+    /// A generalized version of `with_job_manager_recorded`. Registers the forward record as
+    /// pending under an arbitrary [`JobHistoryContext`] instead of fixing it to `Forward` (the bulk
+    /// change of
+    /// #939 "records only the subset that could actually be applied", so it needs the dedicated
+    /// context `ForwardBulkChange`).
     ///
-    /// 記帳の合流点は [`Self::record_job_submission`]（#2018）。ここが持つのは、そこには
-    /// 寄せられない 2 つの登録——ツリーの親リロード（`pending_parent_reloads`）と履歴文脈
-    /// （`UndoController::register_pending`）——で、どちらも他の投入経路（サブツリーのビュー
-    /// 設定適用・Undo/Redo の巻き戻し）では積まないのが正しい挙動のため、記帳の共通部へは
-    /// 移していない。
+    /// The merge point of bookkeeping is [`Self::record_job_submission`] (#2018). What is held here
+    /// is the two registrations that cannot be gathered there — the tree's parent reload
+    /// (`pending_parent_reloads`) and the history context (`UndoController::register_pending`) —
+    /// and since the correct behavior is for neither to be queued by the other submission routes
+    /// (applying view settings to a subtree, the rollback of Undo/Redo), they have not been moved
+    /// to the common part of bookkeeping.
     pub(in crate::presentation::windows::window_state) fn with_job_manager_history<F>(
         state: &mut WindowState,
         ctx: Option<JobHistoryContext>,
@@ -749,16 +839,17 @@ impl FileOperationController {
             &crate::application::job_manager::JobManager,
         ) -> Option<crate::application::job_manager::JobId>,
     {
-        // 投入直前にセットされた操作ラベルを取り出し、採番された JobId に紐付ける。
+        // Take out the operation label set just before submission and tie it to the assigned JobId.
         let label = state.ui.current_op_label.take();
-        // 操作元は**投入時にしか分からない**（#1306）。ツリーの選択ノードを対象にした操作は
-        // そのノード自身を消す/差し替えることがあり、完了後に親を取り直さないとノードが
-        // 残る。完了時のフォーカスで判定すると、投入後にユーザーが一覧へフォーカスを移した
-        // だけで取りこぼす（逆に一覧の操作を誤ってツリー由来と読むこともある）。
+        // The origin of the operation is **known only at submission** (#1306). An operation that
+        // targets the tree's selected node can remove/replace that node itself, and unless the
+        // parent is fetched again after completion, the node remains. Deciding by the focus at
+        // completion misses it just because the user moved the focus to the list after submission
+        // (conversely, it could also misread a list operation as coming from the tree).
         let tree_parent = TreeController::tree_selected_parent_vpath(state);
         let job_id = state.services.job_manager.as_ref().and_then(f);
         if let Some(id) = job_id {
-            // 他の未完了操作の控えを消さない（同時に走るため）。
+            // Do not erase the notes of other unfinished operations (they run concurrently).
             if let Some(vpath) = tree_parent {
                 state
                     .ui
@@ -774,70 +865,85 @@ impl FileOperationController {
         job_id
     }
 
-    /// ジョブ投入を UI へ記帳する**唯一の場所**（#2018）。処理中カウント・操作ラベル・
-    /// ステータスバー・進捗ダイアログの残り件数表示という、投入経路によらず共通の後始末を
-    /// ここへ集める。ここが 1 本であることは `tests/job_bookkeeping_convergence_test.rs` が
-    /// 縛る。
+    /// The **only place** that books a job submission to the UI (#2018). The processing count, the
+    /// operation label, the status bar, and the remaining-count display of the progress dialog —
+    /// the cleanup common regardless of the submission route — are gathered here. That this is a
+    /// single place is bound by `tests/job_bookkeeping_convergence_test.rs`.
     ///
-    /// 畳んだ理由は #1306 の再来を避けるため。この 4 行は元々 3 つの投入経路
-    /// （[`Self::with_job_manager_history`] / `start_apply_view_props` /
-    /// `UndoController::finish_submit`）がそれぞれ独立に書き写しており、後ろ 2 つはジョブ
-    /// 一覧（#2019）が読む記帳から漏れていた。各経路に固有の登録（親リロード・履歴文脈・
-    /// サブツリー適用の収集先・Undo の pending）はここへは寄せず、呼び出し元にそれぞれ残す。
+    /// The reason it was folded together is to avoid a recurrence of #1306. These four lines were
+    /// originally copied independently by three submission routes
+    /// ([`Self::with_job_manager_history`] / `start_apply_view_props` /
+    /// `UndoController::finish_submit`), and the latter two had missed the bookkeeping that the job
+    /// list (#2019) reads. The registrations specific to each route (parent reload, history
+    /// context, the collection destination of subtree application, the pending of Undo) are not
+    /// moved here and stay with each caller.
     pub(in crate::presentation::windows::window_state) fn record_job_submission(
         state: &mut WindowState,
         id: crate::application::job_manager::JobId,
         label: Option<OpLabel>,
     ) {
         state.ui.processing_tasks_count += 1;
-        // 内蔵コマンドの列（#1536）は、ステップが投入したジョブの完了を待つ。汎用経路の
-        // ジョブはどれもここを通る（processing カウントを +1 する唯一の場所）ので、ここで
-        // 控えれば入口ごとに足す必要が無い。
+        // A sequence of built-in commands (#1536) waits for the completion of the job that a step
+        // submitted. Every job of the generic route passes through here (the only place that adds 1
+        // to the processing count), so noting it here means there is no need to add it per entry
+        // point.
         super::super::CommandSequenceController::on_job_submitted(state, id);
-        // 完了時アクション（#1460）の台帳へ、この窓が処理中になったことを書く。
+        // Write into the ledger of the completion action (#1460) that this window has become busy.
         crate::presentation::windows::finish_action::sync_window(state);
         if let Some(label) = label {
             state.ui.pending_op_labels.insert(id, label);
         }
         StatusUiController::update_status_bar(state);
-        // 表示中ダイアログがあれば、増えた残り件数を反映する。
+        // If a dialog is being shown, reflect the increased remaining count.
         Self::refresh_progress_dialog_labels(state);
     }
 
-    /// move の Undo の戻し先となる「コピー元ディレクトリ」を、現在の選択経路から決める（#542）。
-    /// ListView 選択は現在ディレクトリ、TreeView 選択はノード自身が対象でその親が戻し先になる。
-    /// FS 境界形（GD は実フォルダー ID）で返す。メニュー操作・内部 D&D（#587）で使う。
+    /// Decides, from the current selection route, the "copy-source directory" that becomes the
+    /// restore destination of the Undo of a move (#542).
+    /// For a ListView selection it is the current directory; for a TreeView selection the node
+    /// itself is the target and its parent becomes the restore destination.
+    /// Returned in FS boundary form (for GD, the real folder ID). Used by menu operations and the
+    /// internal D&D (#587).
     ///
-    /// **合成一覧（`pinned://` / `search://`）では `None`**（#1644）。合成一覧の項目は
-    /// それぞれ別の場所の実体を指しているので「戻し先のディレクトリ」が 1 つに定まらない。
-    /// カレントをそのまま返すと、`pinned://` という**どこも指さない文字列**が戻し転送の
-    /// 宛先になる（ツリー側は疑似ルートを除外していたが、一覧側にその除外が無かった）。
-    /// `None` を受けた `submit_transfer` はその move を非可逆として記録する——外部ドロップで
-    /// 複数の親が混ざるとき（`common_parent` が `None`）とまったく同じ扱い。
+    /// **`None` for synthetic listings (`pinned://` / `search://`)** (#1644). The items of a
+    /// synthetic listing each point to a real entity in a different place, so the "restore
+    /// destination directory" is not fixed to one. If the current folder were returned as is, the
+    /// **string that points nowhere**, `pinned://`, would become the destination of the return
+    /// transfer (the tree side excluded pseudo roots, but the list side lacked that exclusion).
+    /// `submit_transfer`, having received `None`, records that move as irreversible — exactly the
+    /// same handling as when several parents are mixed in an external drop (`common_parent` is
+    /// `None`).
     ///
-    /// **Shell 一覧（`shell:Desktop` 等, ごみ箱を除く）では行の物理的な親**（#2408）。カレントの
-    /// 解析名（`::{GUID}`）は戻し先にならないので、選択全体の親が全件で一致するときだけ返す。
-    /// 親は条件付き・除外してのコピー / 移動で落とす前の選択から求めるので、落とした行だけが
-    /// 別の親にあると `None`（戻せない側）へ倒れる——誤った場所へ戻す側には外れない。
+    /// **For Shell listings (`shell:Desktop`, etc., excluding the Recycle Bin), the physical parent
+    /// of the row** (#2408). The parsing name of the current folder (`::{GUID}`) does not become a
+    /// restore destination, so it is returned only when the parents of the whole selection agree
+    /// for every item. The parent is obtained from the selection before rows are dropped by
+    /// conditional copy / move or copy / move with exclusion, so if only a dropped row has a
+    /// different parent it falls to `None` (the side that cannot be undone) — it does not go wrong
+    /// on the side that returns to a wrong place.
     pub(super) fn selection_src_parent(state: &WindowState) -> Option<PathBuf> {
         Self::selection_src_parent_for(state, state.ui.layout_state.last_focused_pane)
     }
 
-    /// [`selection_src_parent`](Self::selection_src_parent) を、**出所の所在を明示して**引く。
+    /// Looks up [`selection_src_parent`](Self::selection_src_parent) **with the location of the
+    /// source made explicit**.
     ///
-    /// 対象を一覧からしか採らない経路（書庫の中からの取り出し, #1364）は、出所も一覧に固定する。
-    /// 運ぶ項目と Undo の戻し先を別々の場所（対象は一覧・戻し先はフォーカスの所在）から引くと、
-    /// 両者が別の場所を指す組み合わせが**構造として**残る——`last_focused_pane` が `TreeView`
-    /// のまま呼ばれる入口が現れた時点で事故になる。
+    /// A route that takes its targets only from the list (taking out from inside an archive, #1364)
+    /// also fixes the source to the list. If the items to carry and the restore destination of Undo
+    /// are looked up from separate places (the targets from the list, the restore destination from
+    /// the location of the focus), a combination in which the two point to different places remains
+    /// **structurally** — it becomes an accident the moment an entry point appears that is called
+    /// with `last_focused_pane` still `TreeView`.
     ///
-    /// なお現状の UI にその入口は無い（#2087）。コマンドパレットは実行の前にパレットを畳んで
-    /// 一覧へフォーカスを戻す（[`OmnibarController::execute_selected_command`] →
-    /// `deactivate_command` → `restore_path_mode` → `lv.set_focus()`。`SetFocus` は同期に
-    /// `ILVN_GOT_FOCUS` を起こし `last_focused_pane = ListView` にしてから
-    /// `CommandHandler::handle` が走る）ので、
-    /// 「ツリーへフォーカスが移ったままパレットから実行する」状態は作れない（#2079 の実機で
-    /// 確認）。ここで明示するのは到達可能な欠陥の修正ではなく、対象と出所を同じ側から引く
-    /// という**規約の明示**。
+    /// Note that the current UI has no such entry point (#2087). The command palette collapses the
+    /// palette before executing and returns the focus to the list
+    /// ([`OmnibarController::execute_selected_command`] → `deactivate_command` →
+    /// `restore_path_mode` → `lv.set_focus()`. `SetFocus` synchronously raises `ILVN_GOT_FOCUS` and
+    /// sets `last_focused_pane = ListView`, and only then does `CommandHandler::handle` run), so
+    /// the state of "executing from the palette with the focus still moved to the tree" cannot be
+    /// created (confirmed on a real machine in #2079). What is made explicit here is not a fix of a
+    /// reachable defect but the **statement of a convention** that the targets and the source are
+    /// looked up from the same side.
     ///
     /// [`OmnibarController::execute_selected_command`]: crate::presentation::windows::window_state::OmnibarController::execute_selected_command
     pub(super) fn selection_src_parent_for(
@@ -853,10 +959,12 @@ impl FileOperationController {
         {
             return None;
         }
-        // Shell 一覧（`shell:Desktop` 等, ごみ箱を除く）の行は実パスで、戻し先は**行の親**
-        // （#2408）。カレントの解析名（`::{GUID}`）は戻し転送の宛先にならない。`shell:Desktop`
-        // はユーザーとパブリックのデスクトップが混在するので、親が全件で一致するときだけ
-        // 返し、割れていれば 1 つに定まらない（`None`＝非可逆の記録）。
+        // The rows of a Shell listing (`shell:Desktop`, etc., excluding the Recycle Bin) are real
+        // paths, and the restore destination is the **parent of the row** (#2408). The parsing name
+        // of the current folder (`::{GUID}`) does not become the destination of the return
+        // transfer. `shell:Desktop` mixes the user's and the public desktop, so it is returned only
+        // when the parents agree for every item, and if they split it is not fixed to one (`None` =
+        // an irreversible record).
         if focused == FocusedPane::ListView && Self::is_shell_listing(&current_path) {
             return shell_listing_common_parent(&Self::pane_selection_entries(state));
         }
@@ -870,18 +978,22 @@ impl FileOperationController {
         )
     }
 
-    /// 選択項目が並んでいた**一覧のロケーション**（#1319）を、**出所の所在を明示して**引く
-    /// （`focused`。理由は [`selection_src_parent_for`](Self::selection_src_parent_for) と同じ、
-    /// #1364）。行の値が落ちていない一覧でのキー導出に使う（`source_keys(Some(..))`）。境界形へ
-    /// 落とす経路は `TagController::transfer_tag_keys`（#2069）。
+    /// Looks up the **location of the list** (#1319) in which the selected items were lined up,
+    /// **with the location of the source made explicit** (`focused`; the reason is the same as
+    /// [`selection_src_parent_for`](Self::selection_src_parent_for), #1364). Used for key
+    /// derivation in a list whose row values have not been dropped (`source_keys(Some(..))`). The
+    /// route that drops to boundary form is `TagController::transfer_tag_keys` (#2069).
     ///
-    /// 対象の決め方は [`selection_src_parent`](Self::selection_src_parent) と同じ規則
-    /// （`source_parent_location`）だが、**合成一覧を弾かない**。あちらが弾くのは move の
-    /// 戻し先を一意に定められないからで、キーの導出には支障が無い——合成一覧の項目は
-    /// `item.path` 自身が完全なロケーションなので、`identity_key_of` がそのまま解釈できる。
+    /// The way of deciding the targets follows the same rule as
+    /// [`selection_src_parent`](Self::selection_src_parent) (`source_parent_location`), but it
+    /// **does not reject synthetic listings**. The other one rejects them because the restore
+    /// destination of a move cannot be fixed uniquely, which is no obstacle to deriving keys — the
+    /// `item.path` of an item of a synthetic listing is itself a complete location, so
+    /// `identity_key_of` can interpret it as is.
     ///
-    /// 周囲のフォーカスで引く版（`selection_listing`）は #2114 で無くした——単一 / 一括
-    /// リネームのキーを投函時に確定させて連れていく形（#2069）へ揃え、唯一の呼び出し元が消えた。
+    /// The version that looks up by the surrounding focus (`selection_listing`) was removed in
+    /// #2114 — the keys of single / batch rename were aligned to the form where they are fixed at
+    /// post time and carried along (#2069), and its only caller disappeared.
     pub(super) fn selection_listing_for(state: &WindowState, focused: FocusedPane) -> VirtualPath {
         let active_index = state.ui.pane_manager.active_pane_index();
         let current_path = state.ui.pane_manager.panes[active_index]
@@ -895,36 +1007,43 @@ impl FileOperationController {
         )
     }
 
-    /// copy/move を投入し、Undo 基盤（#560）へ `ForwardTransfer` 文脈を登録する。
-    /// 完了通知の実宛先（`TransferUndoInfo`）と突き合わせて可逆なら Copy/Move を記録する。
+    /// Submits a copy/move and registers the `ForwardTransfer` context with the Undo foundation
+    /// (#560). It is matched against the actual destination of the completion notification
+    /// (`TransferUndoInfo`) and, if reversible, a Copy/Move is recorded.
     ///
-    /// `dest` は宛先の**ロケーション**。FS 境界形はここで 1 回だけ落とす——タグの同一性キー
-    /// （#1319）は境界パスからは組めない（接続型 FS の境界形は `/home/alice` で、正規 URL の
-    /// `sftp://host/home/alice` と別物）ので、落とす前の値が要る。
+    /// `dest` is the **location** of the destination. The FS boundary form is derived only once,
+    /// here — a tag's identity key (#1319) cannot be built from the boundary path (the boundary
+    /// form of a connection file system is `/home/alice`, which is different from the canonical URL
+    /// `sftp://host/home/alice`), so the value before deriving is needed.
     ///
-    /// `tag_keys` は境界形へ落とす前に確定した出所キーの表（`TagController::transfer_tag_keys`）。
-    /// アプリの一覧を経由しない出所（外部ドロップ・`CF_HDROP`）は `tag_follow::source_keys(None, …)`
-    /// でローカルパス自身から組む。
+    /// `tag_keys` is the table of source keys fixed before dropping to boundary form
+    /// (`TagController::transfer_tag_keys`). For a source that does not go through the app's list
+    /// (external drop, `CF_HDROP`), they are built from the local path itself with
+    /// `tag_follow::source_keys(None, …)`.
     ///
-    /// `undo_src_dir` は move の Undo 戻し先（FS 境界形）。`None` は戻し先を一意に定められない
-    /// ことを表し、その move は非可逆（`Opaque`）として記録される。外部ドロップ（#588）で
-    /// CF_HDROP が複数の親を含む場合と、合成一覧からの転送（#1644。項目ごとに親が違う）で
-    /// `None` を渡す。copy では使われない。
+    /// `undo_src_dir` is the restore destination of the Undo of a move (FS boundary form). `None`
+    /// means that the restore destination cannot be fixed uniquely, and that move is recorded as
+    /// irreversible (`Opaque`). `None` is passed when the `CF_HDROP` of an external drop (#588)
+    /// contains several parents, and for a transfer from a synthetic listing (#1644; each item has
+    /// a different parent). It is not used for copy.
     ///
-    /// `sources` が**複数の FS にまたがる**場合、戻し先 FS も 1 つに定まらないので
-    /// `PendingTransfer::src_fs` に `None` を載せる（#1644）。代表 1 つを載せると、逆操作が
-    /// 別 FS のパスをその FS へ投げることになる（#1545 の事故形）。ジョブ側も複数グループの
-    /// 転送を非可逆として記録する（`TransferUndoAccumulator::note_group_count`）ので、
-    /// 判定は二重だが**逆操作の材料そのものを持たせない**のがここの役目。
+    /// When `sources` **spans several FSs**, the restore-destination FS is not fixed to one either,
+    /// so `None` is put in `PendingTransfer::src_fs` (#1644). If one representative were put there,
+    /// the reverse operation would throw a path of another FS at that FS (the accident form of
+    /// #1545). The job side also records a transfer of several groups as irreversible
+    /// (`TransferUndoAccumulator::note_group_count`), so the judgment is doubled, but the role here
+    /// is to **not even hold the material of the reverse operation**.
     ///
-    /// `paste_follow_up` は貼り付けの後始末（#873 / #874）。**`JobId` を受け取って呼び出し側が
-    /// 積む形にできない**——操作前の確認（#1484）が要るときは投函して戻るので、その時点で
-    /// `JobId` はまだ無い（#1957）。だから控えを預かり、投入できた側で積む／できなければ
-    /// 捨てる。貼り付け以外は [`PasteFollowUp::default`]。
+    /// `paste_follow_up` is the cleanup of a paste (#873 / #874). **It cannot be made a form where
+    /// the caller receives the `JobId` and queues it** — when the confirmation before the operation
+    /// (#1484) is needed, we post and return, so at that point there is no `JobId` yet (#1957). So
+    /// it holds on to the notes, and the side that managed to submit queues them / discards
+    /// them if it could not. For anything other than a paste, [`PasteFollowUp::default`].
     ///
-    /// 採番された `JobId` を返す（投入できなかった、または確認へ回した場合は `None`）。
-    /// **`None` は「投入されなかった」であって「断られた」ではない**——確認へ回した時点でも
-    /// `None` になるので、可否を見たい呼び出し側はこの戻り値では測れない。
+    /// Returns the assigned `JobId` (`None` if it could not be submitted, or if it was routed to
+    /// the confirmation). **`None` means "was not submitted", not "was declined"** — it is also
+    /// `None` at the moment it is routed to the confirmation, so a caller that wants to know
+    /// whether it was accepted cannot measure it with this return value.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn submit_transfer(
         state: &mut WindowState,
@@ -937,9 +1056,10 @@ impl FileOperationController {
         tag_keys: TagSourceKeys,
         paste_follow_up: PasteFollowUp,
     ) -> Option<crate::application::job_manager::JobId> {
-        // 設定から解いた方針でそのまま投入する。方針を差し替えるのは再試行（#1904。無人モードを
-        // 外す）と宛先入力ダイアログ（#2017。その転送 1 回だけの衝突方針）だけなので、
-        // 実体は [`submit_transfer_with_policy`] に置いてある。
+        // Submit as is with the policy resolved from the settings. The policy is replaced only by a
+        // retry (#1904; turns off unattended mode) and the destination input dialog (#2017; the
+        // conflict policy for that one transfer only), so the substance is placed in
+        // [`submit_transfer_with_policy`].
         let policy = super::transfer_policy(state);
         Self::submit_transfer_with_policy(
             state,
@@ -955,22 +1075,27 @@ impl FileOperationController {
         )
     }
 
-    /// [`submit_transfer`] の本体。**方針を引数で受ける**のが違い（#1904）。
+    /// The body of [`submit_transfer`]. The difference is that it **receives the policy as an
+    /// argument** (#1904).
     ///
-    /// 一覧からの再試行は無人モードを外して投入する——方針どおりスキップされた項目を同じ
-    /// 方針で投入しても、同じ理由でまたスキップされるだけだから。宛先入力ダイアログを通る
-    /// 転送（#2017）は、そこで選ばれた衝突方針で `unattended` を上書きしてから来る。設定を
-    /// 読む場所を増やさないために、読むのは [`submit_transfer`] と
-    /// [`super::transfer_policy`] を直に引く上記 2 経路だけにしてある。
+    /// A retry from the list submits with unattended mode turned off — because submitting an item
+    /// that was skipped according to the policy with the same policy would just be skipped again
+    /// for the same reason. A transfer that goes through the destination input dialog (#2017)
+    /// arrives after overwriting `unattended` with the conflict policy chosen there. So as not to
+    /// increase the places that read the settings, the only readers are [`submit_transfer`] and the
+    /// two routes above that call [`super::transfer_policy`] directly.
     ///
-    /// **操作前の確認（#1484）はこの関数が持つ。** 薄い包みの側に置くと、一覧から再試行した
-    /// ときだけ確認を迂回する——`before_copy = true` を明示した利用者に、確認なしで転送が
-    /// 始まることになる（PR#1915 レビューの 2 つめの P2）。
+    /// **This function holds the confirmation before the operation (#1484).** If it were placed on
+    /// the thin wrapper's side, only a retry from the list would bypass the confirmation — a
+    /// transfer would start without confirmation for a user who explicitly set `before_copy = true`
+    /// (the second P2 of the PR#1915 review).
     ///
-    /// **一覧で行を選ぶことは「対象の選択」であって、設定の無効化ではない。** 「一覧 →
-    /// 操作前確認 → 上書き確認」と重なるのは確認を自分で有効にした利用者だけで、その人は
-    /// まさに「始める前に訊いてほしい」と言っている。#1484 が合流点を 1 つに絞った狙い
-    /// （入口を足すたびの取りこぼしを防ぐ。#1672 と同じ型）も、ここに置いて初めて満たされる。
+    /// **Selecting a row in the list is "selection of the target", not the disabling of a
+    /// setting.** The only users for whom "list → confirmation before the operation → overwrite
+    /// confirmation" overlap are those who enabled the confirmation themselves, and such a person
+    /// is precisely saying "ask me before starting". The aim of #1484 in narrowing the merge point
+    /// to one (preventing misses every time an entry point is added; the same pattern as #1672) is
+    /// also satisfied only by placing it here.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::presentation::windows::window_state) fn submit_transfer_with_policy(
         state: &mut WindowState,
@@ -984,18 +1109,19 @@ impl FileOperationController {
         policy: super::TransferPolicy,
         paste_follow_up: PasteFollowUp,
     ) -> Option<crate::application::job_manager::JobId> {
-        // マスク付き（保持フィルター、#2229）の項目が自分自身・配下フォルダーへ向かう転送は
-        // 確認より前に断る。マスクなしならシェル/FS 側が「宛先が出所のサブフォルダー」を
-        // 拒否するが、マスク付きはフォルダーを作らずファイルへ分解して運ぶためその保護が
-        // 働かず、素通りすると `A\A\…` を黙って作ってしまう（`evaluate_drop` の
-        // `IntoSelfOrChild` と同じ判定を共有する）。
+        // A transfer in which an item with a mask (held filter, #2229) heads into itself or a
+        // folder under it is refused before the confirmation. Without a mask, the shell/FS side
+        // refuses "the destination is a subfolder of the source", but with a mask the items are
+        // broken down into files and carried without creating the folder, so that protection does
+        // not work, and if let through it would silently create `A\A\…` (the same decision as
+        // `IntoSelfOrChild` of `evaluate_drop` is shared).
         if crate::domain::drop_target::masked_into_self(
             &sources,
             &dest.fs_boundary_path(),
             dest_fs.as_ref(),
         ) {
-            // 除外パターン（#1406）でも同じ理由で断るが、「マスク」は利用者が付けたものでは
-            // ないので文言を分ける。
+            // An exclude pattern (#1406) is refused for the same reason, but the "mask" is not
+            // something the user attached, so the wording is separated.
             let excluded = sources
                 .iter()
                 .any(|s| matches!(s.subtree, Some(SubtreeFilter::Exclude(_))));
@@ -1007,61 +1133,69 @@ impl FileOperationController {
             Self::warn_and_restore(state, message);
             return None;
         }
-        // 操作前の確認（#1484）。**利用者が起こすコピー / 移動の合流点はここ**——メニュー /
-        // キーのコピー・移動、内部 / 外部 D&D、クリップボードの貼り付け、登録フォルダーへの
-        // 転送、選択を新しいフォルダーへ移す（#1412）、そして完了一覧からの再試行（#1904）が
-        // 全部ここへ来る。入口ごとに置くと、入口を足すたびに取りこぼしが再発する
-        // （#1672 と同じ型）。
+        // The confirmation before the operation (#1484). **The merge point of the copies / moves
+        // the user starts is here** — menu / key copy and move, internal / external D&D, clipboard
+        // paste, transfer to a bookmark, moving the selection into a new folder (#1412), and a
+        // retry from the completion list (#1904) all come here. If it were placed per entry point,
+        // misses would recur every time an entry point is added (the same pattern as #1672).
         //
-        // **ただし「合流点は 1 つ」ではない。** 転送ジョブを直に投入する経路が別に 3 本ある
-        // （#1916 で数え直した）。ここに門番を足す人は、その 3 本それぞれで足りているかを
-        // 判断すること——足りていないまま増やすと、同じ設定が経路ごとに違う意味を持つ。
+        // **But it is not "one merge point".** There are three other routes that submit a transfer
+        // job directly (recounted in #1916). Whoever adds a gatekeeper here must judge whether it
+        // is enough for each of those three — if increased while not enough, the same setting would
+        // have a different meaning per route.
         //
-        // 1. **Undo / Redo の戻し転送**（`UndoController::submit_reverse` / `submit_forward`）。
-        //    この設定で取り消しが止まることはない——#1448 が無人モードを戻し転送に効かせない
-        //    のと同じ理由で、取り消しは利用者が既に一度答えた操作の巻き戻しにあたる。
-        // 2. **フォルダーの同期**（`FolderSyncController::open_preview`）。実行内容が
-        //    `(sources, dest)` に落ちないので寄せられない。**恒久的な例外と決めた**（#1916）。
-        // 3. **複製**（`Self::submit_duplicate`）。宛先がカレント固定の別コマンド
-        //    で、`(sources, dest)` ではなく「項目ごとの新しい名前」を運ぶので寄せられない。
-        //    **操作前の確認だけは投入元へ足した**（#1924）——承認は `Self::confirm_duplicate`
-        //    の 1 か所で、1 件は名前入力が兼ね、複数件は `before_copy` を引く。
+        // 1. **The return transfer of Undo / Redo** (`UndoController::submit_reverse` /
+        //    `submit_forward`). This setting never stops an Undo — for the same reason that #1448
+        //    does not make unattended mode apply to the return transfer, an Undo is the rollback of
+        //    an operation the user has already answered once.
+        // 2. **Folder sync** (`FolderSyncController::open_preview`). What is executed does not
+        //    reduce to `(sources, dest)`, so it cannot be gathered. **Decided to be a permanent
+        //    exception** (#1916).
+        // 3. **Duplicate** (`Self::submit_duplicate`). A separate command whose destination is
+        //    fixed to the current folder, and it carries "a new name per item" rather than
+        //    `(sources, dest)`, so it cannot be gathered. **Only the confirmation before the
+        //    operation was added to the submission source** (#1924) — approval is in the single
+        //    place `Self::confirm_duplicate`, where for one item the name input doubles as it and
+        //    for several items it consults `before_copy`.
         //
-        // 2 と 3 の投入がどちらも `open_*` / `submit_*` に居るのは、ダイアログを投函して開く
-        // ようにしたため（#1942）。判断（承認・門番）は投函の前に残してある。
+        // The submissions of 2 and 3 both live in `open_*` / `submit_*` because dialogs came to be
+        // posted and opened (#1942). The decisions (approval, gatekeeper) are left before the post.
         //
-        // 2 と 3 は投入地点のコメントに理由の全文がある。
+        // The full reasons for 2 and 3 are in the comments at their submission points.
         //
-        // この一覧は `tests/transfer_convergence_test.rs` が AST で数えて縛る。4 本目が生えたら
-        // テストが赤くなるので、**一覧に足すか合流点へ寄せるかを決めてからでないと通らない**。
+        // This list is bound by `tests/transfer_convergence_test.rs`, which counts it by AST. When
+        // a fourth appears the test turns red, so **it will not pass until it is decided whether to
+        // add it to the list or gather it into the merge point**.
         //
-        // 断られたら `None`。呼び出し側は「投入できなかった」と同じ扱いになる（クリップボード
-        // 貼り付け #873 の move 申告も JobId を得られないので何も申告しない）。
+        // `None` if declined. The caller handles it the same as "could not be submitted" (the move
+        // declaration of the clipboard paste #873 also cannot get a JobId, so it declares nothing).
         //
-        // **確認を出すなら投函する**（#1957）。ここは `&mut WindowState` を握った文脈で、
-        // `MessageBoxW` も OS の中で投函済みの `AppMessage` を同じスレッドの `wnd_proc` へ
-        // 配送する。確認が要らない設定（既定）ならそのまま投入するので、投函を挟むのは実際に
-        // 尋ねるときだけ（削除の確認 #1942 と同じ作法）。
+        // **If the confirmation is to be shown, post** (#1957). This is a context that holds
+        // `&mut WindowState`, and `MessageBoxW` too delivers the already-posted `AppMessage`s
+        // inside the OS to the `wnd_proc` of the same thread. With the setting that needs no
+        // confirmation (the default) it is submitted as is, so a post is interposed only when
+        // actually asking (the same manner as the delete confirmation, #1942).
         //
-        // **引き上げ（#1439）は設定に関わらず確認する**——移動に空フォルダーの削除が続く
-        // 操作で、Files の Flatten と同じく破壊的操作として扱う。`before_move` が on でも
-        // 文言は引き上げ専用の 1 回だけ（`transfer_confirm_text` が `lifts_contents` を
-        // 先に見る）。
+        // **A lift (#1439) is confirmed regardless of the setting** — an operation in which a move
+        // is followed by the deletion of an empty folder, treated as a destructive operation like
+        // Files' Flatten. Even if `before_move` is on, the wording is the lift-specific one only
+        // once (`transfer_confirm_text` looks at `lifts_contents` first).
         //
-        // **保持フィルターのマスク付き転送（#2229）も、引き上げと同じく設定に関わらず
-        // 確認する。** フォルダーの配下から一部だけを黙って運ぶ操作で、利用者がそれを承知
-        // してから始めるようにする（気付かないうちに一部だけがコピーされると、データ欠落と
-        // 誤認されうる）。
+        // **A transfer with a held-filter mask (#2229) is also confirmed regardless of the setting,
+        // like a lift.** It is an operation that silently carries only part of what is under a
+        // folder, so the user is made to start it only after knowing that (if only part is copied
+        // without their noticing, it could be mistaken for data loss).
         if Self::transfer_needs_confirm(state, is_move)
             || Self::lifts_contents(&sources)
             || Self::masks_scope(&sources).is_some()
         {
-            // **ラベルも降ろす。** `current_op_label` を消費するのは
-            // [`with_job_manager_history`](Self::with_job_manager_history) の `take()` だけで、
-            // 呼び出し側はどれもここへ来る直前に「コピー」「移動」を立てている。ここは
-            // **ラベルを立てたあとに初めて置かれた早期 return** なので、降ろさないと残留し、
-            // 次に投入されたラベルを持たないジョブ（新規フォルダー・新規ファイル）の進捗が
-            // 「コピー」と名乗る。投入は配送先が続けるので、ラベルは要求に載せて連れていく。
+            // **Take the label down too.** The only thing that consumes `current_op_label` is the
+            // `take()` in [`with_job_manager_history`](Self::with_job_manager_history), and every
+            // caller sets "Copy" or "Move" just before coming here. This is **an early return
+            // placed, for the first time, after the label was set**, so if it is not taken down it
+            // lingers, and the progress of the next submitted job that carries no label (new
+            // folder, new file) calls itself "Copy". The submission is continued by the delivery
+            // destination, so the label is put on the request and carried along.
             let op_label = state.ui.current_op_label.take();
             Self::post_modal(
                 window,
@@ -1095,11 +1229,12 @@ impl FileOperationController {
         )
     }
 
-    /// 承認済みの転送を投入する（#1484 の確認を投函へ倒した #1957 の分割）。
+    /// Submits an approved transfer (the split of #1957, which turned the confirmation of #1484
+    /// into a post).
     ///
-    /// **門番は 1 つも持たない。** ここへ来るのは「確認が要らない設定」か「確認に答えて
-    /// もらった」もののどちらかで、判断は [`Self::submit_transfer_with_policy`] と
-    /// [`Self::confirm_transfer_and_submit`] に残してある。
+    /// **It holds no gatekeeper at all.** What comes here is either "the setting that needs no
+    /// confirmation" or "the confirmation was answered", and the decisions are left in
+    /// [`Self::submit_transfer_with_policy`] and [`Self::confirm_transfer_and_submit`].
     #[allow(clippy::too_many_arguments)]
     fn submit_confirmed_transfer(
         state: &mut WindowState,
@@ -1113,17 +1248,18 @@ impl FileOperationController {
         policy: super::TransferPolicy,
         mut paste_follow_up: PasteFollowUp,
     ) -> Option<crate::application::job_manager::JobId> {
-        // 対象の要約（#2018）。動詞ごとの合流点はここ 1 か所——転送を投入する経路は
-        // `submit_transfer_with_policy` の先頭コメントが数える複数本あるが、確認を挟む/
-        // 挟まないに関わらずすべてここで合流する。宛先は `address_bar_path()`
-        // （[`Self::transfer_confirm_text`] と同じ規約。`fs_boundary_path()` は ID ベースの
-        // クラウドで裸の ID になり利用者には読めない）。
+        // The summary of the targets (#2018). The merge point per verb is this single place — there
+        // are several routes that submit a transfer, counted in the leading comment of
+        // `submit_transfer_with_policy`, but all of them merge here regardless of whether a
+        // confirmation is interposed. The destination is `address_bar_path()` (the same convention
+        // as [`Self::transfer_confirm_text`]; `fs_boundary_path()` becomes a bare ID on ID-based
+        // clouds and is unreadable to the user).
         if let Some(label) = state.ui.current_op_label.as_mut() {
             let names: Vec<String> = sources.iter().map(|s| s.name.clone()).collect();
             label.target = Some(summarize_targets(&names, Some(&dest.address_bar_path())));
-            // 保持フィルターのマスク付き転送（#2229）は動詞を書き換える。進捗ダイアログは
-            // `operation` だけを出す（[`OpLabel`] の doc）ので、マスクが付いていることを
-            // 伝える場所はここしか無い。
+            // A transfer with a held-filter mask (#2229) rewrites the verb. The progress dialog
+            // shows only `operation` (the doc of [`OpLabel`]), so this is the only place that can
+            // tell that a mask is attached.
             if let Some(mask) = Self::masks_scope(&sources) {
                 let mask_label = crate::domain::suspicious_name::display_safe(mask).into_owned();
                 label.operation = crate::fl!(
@@ -1134,10 +1270,11 @@ impl FileOperationController {
             }
         }
         let target_dir = dest.fs_boundary_path();
-        // 完了時の一覧（#1904）で使う素性を控える。**完了通知は「どこへ向かう転送だったか」を
-        // 運ばない**ので、再投入に要る材料はここでしか採れない。
-        // この転送が実際に使う照合の旗（移動は `verify_move`、コピーは `verify`）。ジョブへ渡す
-        // `behavior` と同じ値を、一覧の再試行と Undo の記録（Redo）へ控える（#2621）。
+        // Note the identity used by the list at completion (#1904). **The completion notification
+        // does not carry "where the transfer was heading"**, so the material needed for
+        // resubmission can be taken only here. The verification flag this transfer actually uses
+        // (`verify_move` for a move, `verify` for a copy). The same value as the `behavior` handed
+        // to the job is noted for the list's retry and the Undo record (Redo) (#2621).
         let verify = if is_move {
             policy.verify_move
         } else {
@@ -1151,7 +1288,8 @@ impl FileOperationController {
                 dest_fs: dest_fs.clone(),
                 verify,
             };
-        // 出所 FS も宛先での配置も、**ジョブへ渡すのと同じ項目列**から導く（#1644 / #1645）。
+        // Both the source FS and the placement at the destination are derived from **the same item
+        // list as is handed to the job** (#1644 / #1645).
         let pending =
             crate::presentation::windows::window_state::undo_controller::PendingTransfer::from_sources(
                 is_move,
@@ -1161,13 +1299,16 @@ impl FileOperationController {
                 undo_src_dir,
             )
             .with_verify(verify);
-        // タグ追従（#1319）も同じ項目列から。出所のキーは境界形へ落とす前に確定した表
-        // （`tag_keys`）から（完了通知が返すのは FS 境界パスで、そこから正規 URL は
-        // 復元できない, #2069）。
+        // Tag following (#1319) also comes from the same item list. The source keys come from the
+        // table fixed before dropping to boundary form (`tag_keys`) (what the completion
+        // notification returns is an FS boundary path, and the canonical URL cannot be restored
+        // from it, #2069).
         let follow = Self::transfer_tag_follow(state, is_move, &sources, &dest, &dest_fs, tag_keys);
-        // 転送の振る舞い（アクセス権 #1583 / フォルダーの更新日時 #1486 / 無人モード #1448）は
-        // 投入の直前に設定から解く。**借用を閉じてから**渡す——`with_job_manager_history` の
-        // クロージャの中で config を読み直すと、同じ操作の途中で設定を読む場所が 2 つになる。
+        // The behavior of the transfer (access rights #1583 / folder modification time #1486 /
+        // unattended mode #1448) is resolved from the settings just before submission. It is handed
+        // over **after the borrow is closed** — re-reading the config inside the closure of
+        // `with_job_manager_history` would make two places that read the settings in the middle of
+        // the same operation.
         let job_id = Self::with_job_manager_history(
             state,
             Some(JobHistoryContext::ForwardTransfer(pending)),
@@ -1197,26 +1338,27 @@ impl FileOperationController {
         if let Some(id) = job_id {
             state.ui.pending_transfer_report.insert(id, report_pending);
         }
-        // 貼り付けの後始末（#873 / #874）を `JobId` と結ぶ。投入できなかったときに捨てるのは
-        // `PasteFollowUp` の `Drop` の仕事なので、ここは控える側だけを書く。
+        // Tie the cleanup of a paste (#873 / #874) to the `JobId`. Discarding it when it could not
+        // be submitted is the job of `PasteFollowUp`'s `Drop`, so only the keeping side is written
+        // here.
         if let Some(id) = job_id {
             paste_follow_up.keep(state, id);
         }
         job_id
     }
 
-    /// 転送を始める前に確認し、承認されたら投入する（#1484、投函は
-    /// [`ModalDialogKind::TransferConfirm`] の配送先 #1957）。
+    /// Confirms before starting a transfer and, if approved, submits it (#1484; the post goes to
+    /// the delivery destination of [`ModalDialogKind::TransferConfirm`], #1957).
     ///
-    /// 借用は 3 区間（`popup_host` と同じ形）。門番はすべて
-    /// [`Self::submit_transfer_with_policy`] で済んでいて、ここに残っているのは「尋ねて、
-    /// 答えを投入につなぐ」ことだけ。**材料は引き直さない**——モーダル中もナビゲーションや
-    /// 監視イベントは配送されるので、閉じた後に選択や宛先を取り直すと、答えた内容と違う
-    /// 転送になる。
+    /// The borrow is in 3 segments (the same shape as `popup_host`). All gatekeepers are already
+    /// done in [`Self::submit_transfer_with_policy`], and what remains here is only "ask, and
+    /// connect the answer to the submission". **The material is not looked up again** — navigation
+    /// and watch events are still delivered while modal, so re-taking the selection or the
+    /// destination after closing would make a transfer different from what was answered.
     ///
     /// # Safety
     ///
-    /// UI スレッドから呼ぶこと。`window` はメインウィンドウであること。
+    /// Call from the UI thread. `window` must be the main window.
     pub(crate) unsafe fn confirm_transfer_and_submit(
         window: HWND,
         request: TransferConfirmRequest,
@@ -1232,25 +1374,27 @@ impl FileOperationController {
             op_label,
             paste_follow_up,
         } = request;
-        // --- 1. 開く前 ---
+        // --- 1. Before opening ---
         let Some(dialog_service) = (unsafe { popup_host::state_of(window) })
             .map(|state| state.services.dialog_service.clone())
         else {
             return;
         };
-        // --- 2. モーダル中: 借用ゼロ ---
+        // --- 2. While modal: zero borrows ---
         let (title, message) = Self::transfer_confirm_text(is_move, &sources, &dest);
         let confirmed = dialog_service.show_confirm_dialog(Some(window), &title, &message);
-        // --- 3. 閉じた後 ---
+        // --- 3. After closing ---
         let Some(state) = (unsafe { popup_host::state_of(window) }) else {
             return;
         };
         if !confirmed {
-            // 断られた＝投入されない。実体化物（#874）は `paste_follow_up` が落ちるときに片付く。
+            // Declined = not submitted. The materialized items (#874) are cleaned up when
+            // `paste_follow_up` is dropped.
             LayoutController::restore_focus(state);
             return;
         }
-        // 降ろしておいたラベルを立て直す（`with_job_manager_history` の `take()` が消費する）。
+        // Set up again the label that was taken down (consumed by the `take()` of
+        // `with_job_manager_history`).
         state.ui.current_op_label = op_label;
         Self::submit_confirmed_transfer(
             state,
@@ -1266,41 +1410,46 @@ impl FileOperationController {
         );
     }
 
-    /// 転送を始める前に確認するか（#1484 の門番の述語）。
+    /// Whether to confirm before starting a transfer (the gatekeeper predicate of #1484).
     ///
-    /// 引くのは 2 か所——合流点（[`Self::submit_transfer_with_policy`]）と、外部ドロップ
-    /// （[`Self::handle_external_drop`]）。**述語と文言（[`Self::transfer_confirm_text`]）を
-    /// 共有しているので、設定の読み方が経路で分かれることはない**。違うのは訊き方だけで、
-    /// 合流点は投函し、外部ドロップは借用を閉じてその場で待つ（#1957。理由は
-    /// `handle_external_drop` の doc）。
+    /// It is consulted in two places — the merge point ([`Self::submit_transfer_with_policy`]) and
+    /// the external drop ([`Self::handle_external_drop`]). **Since the predicate and the wording
+    /// ([`Self::transfer_confirm_text`]) are shared, the way of reading the setting never diverges
+    /// between routes.** Only the way of asking differs: the merge point posts, while the external
+    /// drop closes the borrow and waits on the spot (#1957; the reason is in the doc of
+    /// `handle_external_drop`).
     pub(super) fn transfer_needs_confirm(state: &WindowState, is_move: bool) -> bool {
         state.confirmation_policy().before_transfer(is_move)
     }
 
-    /// 転送の確認ダイアログの文言。
+    /// The wording of the transfer confirmation dialog.
     ///
-    /// 組むのは出すと決まってから——設定を使っていない利用者に、転送のたびに文字列の
-    /// 組み立てを負わせない（判定は [`Self::submit_transfer_with_policy`] が持つ）。
+    /// It is built only after it has been decided to show it — a user who is not using the setting
+    /// is not made to bear the building of strings on every transfer (the decision is held by
+    /// [`Self::submit_transfer_with_policy`]).
     ///
-    /// 1 件のときだけ名前を出すのは削除の確認（[`Self::delete_paths_inner`]）と同じ作法。
-    /// 「1 件を…へコピーします」では、何を運ぼうとしているのかが分からない。
+    /// Showing the name only for a single item is the same manner as the delete confirmation
+    /// ([`Self::delete_paths_inner`]). With "Copy 1 item to …", it is unclear what is about to be
+    /// carried.
     ///
-    /// 宛先は `address_bar_path()`（人が読む形）。`fs_boundary_path()` は FS へ渡す形で、
-    /// ID ベースのクラウドでは裸の ID になり利用者には読めない。
+    /// The destination is `address_bar_path()` (the form people read). `fs_boundary_path()` is the
+    /// form handed to the FS and becomes a bare ID on ID-based clouds, which the user cannot read.
     ///
-    /// **引き上げ（#1439）は専用の文言**（`confirm-lift*`）を先に返す——素の移動と同じ文言
-    /// では「空になったフォルダーを削除する」ことが伝わらない。
+    /// **A lift (#1439) returns dedicated wording first** (`confirm-lift*`) — with the same wording
+    /// as a plain move, "the emptied folder is deleted" would not get across.
     fn transfer_confirm_text(
         is_move: bool,
         sources: &[TransferSource],
         dest: &VirtualPath,
     ) -> (String, String) {
-        // 名前も宛先も双方向制御文字を開いてから差し込む（#1987）。`fl!` は
-        // `set_use_isolating(false)` で挿入値を FSI/PDI で囲まないため、名前に残った
-        // `U+202E` は**続く宛先パスの並びまで反転させる**——「`photoexe.png` を `…\pmeT\` へ
-        // 移動しますか」という、名前も行き先も偽の文で「はい」を押させることになる。
-        // 宛先も同じ扱い（PR#2070 レビュー）——Windows のフォルダー名には Bidi 制御文字を
-        // 置けるので、カレントの綴りで「削除します」以降の見え方を偽装できる。
+        // Both the name and the destination are inserted after the bidirectional control characters
+        // are opened up (#1987). `fl!` uses `set_use_isolating(false)` and does not enclose
+        // inserted values in FSI/PDI, so a `U+202E` left in a name **reverses even the order of the
+        // destination path that follows** — it would make the user press "Yes" on a sentence in
+        // which both the name and the destination are fake, such as "Move `photoexe.png` to
+        // `…\pmeT\`?". The destination gets the same treatment (PR#2070 review) — a Windows folder
+        // name can contain a Bidi control character, so the spelling of the current folder could
+        // disguise how the text after "will be deleted" looks.
         let dest_label =
             crate::domain::suspicious_name::display_safe(&dest.address_bar_path()).into_owned();
         let safe_name =
@@ -1355,8 +1504,8 @@ impl FileOperationController {
                 },
             )
         };
-        // 保持フィルターのマスク（#2229）が付いているなら、本文の末尾に注記を足す
-        // （引き上げは併用しても `mask` を見ないので、上の分岐で先に返っている）。
+        // If a held-filter mask (#2229) is attached, add a note at the end of the body (a lift does
+        // not look at `mask` even when combined, so it has already returned in the branch above).
         if let Some(mask) = Self::masks_scope(sources) {
             let mask_label = crate::domain::suspicious_name::display_safe(mask).into_owned();
             message.push_str("\n\n");
@@ -1368,10 +1517,11 @@ impl FileOperationController {
         (title, message)
     }
 
-    /// 転送のタグ追従計画（#1319）。タグが 1 件も付いていなければ組まない。
+    /// The tag-following plan of a transfer (#1319). Not built if not a single tag is attached.
     ///
-    /// 出所のキーは**ジョブへ渡すのと同じ項目列**から導く。一覧の `FileItem` を引き直すと、
-    /// 同じ材料から 2 度導く形になって片方だけ古くなる（#1645）。
+    /// The source keys are derived from **the same item list as is handed to the job**. Looking up
+    /// the list's `FileItem` again would derive twice from the same material, and one of them would
+    /// become stale (#1645).
     fn transfer_tag_follow(
         state: &WindowState,
         is_move: bool,
@@ -1381,7 +1531,8 @@ impl FileOperationController {
         tag_keys: TagSourceKeys,
     ) -> Option<crate::application::tag_follow::TagFollowPlan> {
         let store = state.ui.tags.store()?;
-        // タグを使っていない利用者にはキーの導出コストも掛けない（#1317 の `is_empty` と同じ入口）。
+        // A user who is not using tags is not charged the cost of deriving keys either (the same
+        // entry as the `is_empty` of #1317).
         if store.is_empty() {
             return None;
         }
@@ -1396,26 +1547,32 @@ impl FileOperationController {
         )
     }
 
-    /// delete を投入し、Undo 基盤（#563）へ `ForwardDelete` 文脈を登録する。完了通知の
-    /// ごみ箱内パス（`TransferUndoInfo`）と突き合わせて、捕捉できた削除のみ可逆 Delete を記録する。
+    /// Submits a delete and registers the `ForwardDelete` context with the Undo foundation (#563).
+    /// It is matched against the in-Recycle-Bin path of the completion notification
+    /// (`TransferUndoInfo`), and only a deletion that could be captured records a reversible
+    /// Delete.
     ///
-    /// `permanent` が true の恒久削除（#862）はごみ箱内パスが生まれず復元できないため、
-    /// `ForwardDelete` 文脈を登録しない。**ただし履歴には載る**——文脈が無いまま完了通知が
-    /// 届くと `UndoController::handle_completion` が `Opaque`（Undo 不可）として積む（#1758）。
-    /// ここで文脈を登録し直すと、その `Opaque` と二重に積まれる。
+    /// A permanent deletion with `permanent` true (#862) produces no in-Recycle-Bin path and cannot
+    /// be restored, so the `ForwardDelete` context is not registered. **But it does go into the
+    /// history** — if the completion notification arrives with no context,
+    /// `UndoController::handle_completion` queues it as `Opaque` (cannot be undone) (#1758).
+    /// Registering a context here again would queue it twice together with that `Opaque`.
     ///
-    /// `sources` が**複数の FS にまたがる**場合（横断集約一覧からの削除, #1757）、逆操作の
-    /// 戻し先 FS も再削除先 FS も 1 つに定まらないので `PendingDelete::fs` に `None` が載り、
-    /// その削除は `Opaque` として記録される（[`PendingDelete::from_sources`]）。
+    /// When `sources` **spans several FSs** (deletion from a cross-FS aggregated listing, #1757),
+    /// neither the restore-destination FS nor the re-delete-destination FS of the reverse operation
+    /// is fixed to one, so `None` is put in `PendingDelete::fs` and that deletion is recorded as
+    /// `Opaque` ([`PendingDelete::from_sources`]).
     ///
-    /// 恒久削除のタグ追従（#1319）のキーは `tag_keys`（境界形へ落とす前に
-    /// `TagController::transfer_tag_keys` で確定した表, #2069）。`permanent = true` で呼ぶ経路を
-    /// 足すなら、対象を集めた側でキーも集めて渡すこと。
+    /// The keys for the tag following of a permanent deletion (#1319) are `tag_keys` (the table
+    /// fixed by `TagController::transfer_tag_keys` before dropping to boundary form, #2069). If a
+    /// route that calls with `permanent = true` is added, the side that gathers the targets must
+    /// gather the keys too and pass them.
     ///
-    /// `virtual_trash` は、ごみ箱の無い保存先の項目を仮想ごみ箱（#1434）へ退避させるか。真に
-    /// するのは利用者が削除として選んだ経路だけ——外部への移動の出所削除
-    /// （[`Self::submit_virtual_move_delete`]）は中身を運び終えているので、退避すると転送量が
-    /// 倍になり、上限で移動が「コピーだけ」に終わる。
+    /// `virtual_trash` is whether to set aside the items of a location without a Recycle Bin into
+    /// the Virtual Trash (#1434). Only the route the user chose as a deletion makes it true — the
+    /// source deletion of a move to the outside ([`Self::submit_virtual_move_delete`]) has already
+    /// finished carrying the contents, so setting aside would double the transfer volume, and at
+    /// the limit the move would end as "only a copy".
     ///
     /// [`PendingDelete::from_sources`]:
     ///     crate::presentation::windows::window_state::undo_controller::PendingDelete::from_sources
@@ -1427,23 +1584,26 @@ impl FileOperationController {
         permanent: bool,
         virtual_trash: bool,
     ) {
-        // 対象の要約（#2018）。動詞ごとの合流点はここ 1 か所——恒久削除・ごみ箱送りの
-        // どちらも、ツリー由来の仮想 move の出所削除（`submit_virtual_move_delete`）も、
-        // ここへ合流する。
+        // The summary of the targets (#2018). The merge point per verb is this single place — both
+        // permanent deletion and sending to the Recycle Bin, as well as the source deletion of a
+        // tree-originated virtual move (`submit_virtual_move_delete`), merge here.
         if let Some(label) = state.ui.current_op_label.as_mut() {
             let names: Vec<String> = sources.iter().map(|s| s.name.clone()).collect();
             label.target = Some(summarize_targets(&names, None));
         }
-        // 対象 FS も paths/names も、**ジョブへ渡すのと同じ項目列**から導く（#1757）。
+        // Both the target FS and the paths/names are derived from **the same item list as is handed
+        // to the job** (#1757).
         let pending =
             crate::presentation::windows::window_state::undo_controller::PendingDelete::from_sources(
                 &sources,
             );
-        // 恒久削除（#862）はごみ箱内パスが生まれず復元できないため文脈を登録しない。完了時に
-        // `Opaque` として積まれる（#1758）ので、履歴を飛び越えられることは無い。
+        // A permanent deletion (#862) produces no in-Recycle-Bin path and cannot be restored, so no
+        // context is registered. It is queued as `Opaque` on completion (#1758), so the history
+        // cannot be skipped over.
         let ctx = (!permanent).then(|| JobHistoryContext::ForwardDelete(pending));
-        // タグ追従（#1319）は**恒久削除だけ**。ごみ箱送りは「退避」で、Undo でも Explorer から
-        // でも復元されうるので、付与を残しておくのが正しい。
+        // Tag following (#1319) is **for permanent deletion only**. Sending to the Recycle Bin is
+        // "set aside" and can be restored by Undo or from Explorer, so it is right to leave the
+        // assignments in place.
         let follow = permanent
             .then(|| Self::permanent_delete_tag_follow(state, &tag_keys))
             .flatten();
@@ -1451,7 +1611,8 @@ impl FileOperationController {
             if permanent {
                 jm.request_delete_items_permanently(sources, Some(window.into()))
             } else if virtual_trash {
-                // 利用者が選んだ削除だけが仮想ごみ箱（#1434）を使う。方針は今の設定。
+                // Only a deletion the user chose uses the Virtual Trash (#1434). The policy is the
+                // current setting.
                 jm.request_delete_items_to_virtual_trash(
                     sources,
                     Some(window.into()),
@@ -1466,24 +1627,30 @@ impl FileOperationController {
         }
     }
 
-    /// 恒久削除のタグ追従計画（#1319）。タグが 1 件も付いていなければ組まない。
+    /// The tag-following plan of a permanent deletion (#1319). Not built if not a single tag is
+    /// attached.
     ///
-    /// 消すのは対象**とその配下**の付与（`TagFollowPlan::Forget` が接頭辞で拾う）。適用は
-    /// **実際に消えた項目だけ**——部分失敗で残ったファイルのタグまで落とすと、実体は在るのに
-    /// タグだけ黙って消える。
+    /// What is removed is the assignments of the target **and what is under it**
+    /// (`TagFollowPlan::Forget` picks them up by prefix). It is applied to **only the items that
+    /// were actually removed** — if even the tags of files that remained after a partial failure
+    /// were dropped, only the tag would silently disappear although the real entity exists.
     ///
-    /// 突き合わせの材料は [`TransferUndoInfo::deleted_paths`]（#1764）。#1757 の
-    /// [`TransferUndoInfo::changed_any`] は「**何かは**消えた」までしか言わないので判定材料に
-    /// ならず、以前はジョブ全体の成功を条件にしていた——それだと部分失敗で**消えた側のタグが
-    /// 残り**、[掃除](super::super::TagController::handle_sweep_missing)へ回すしかなかった。
+    /// The matching material is [`TransferUndoInfo::deleted_paths`] (#1764). The
+    /// [`TransferUndoInfo::changed_any`] of #1757 says only that "**something** was removed", so it
+    /// cannot serve as the judgment material, and previously the success of the whole job was the
+    /// condition — in that case, on a partial failure **the tags of the side that was removed
+    /// remained**, and the only recourse was to hand them to the
+    /// [sweep](super::super::TagController::handle_sweep_missing).
     ///
     /// [`TransferUndoInfo::changed_any`]:
     ///     crate::application::job_manager::TransferUndoInfo::changed_any
     /// [`TransferUndoInfo::deleted_paths`]:
     ///     crate::application::job_manager::TransferUndoInfo::deleted_paths
     ///
-    /// キーは投入側が境界形へ落とす前に確定した表（`selection_transfer_sources_with_tag_keys`）。
-    /// 横断集約一覧（`tag://{id}`）の接続型 FS / フラット ID の行は境界パスから戻せない（#2069）。
+    /// The keys are the table fixed by the submitting side before dropping to boundary form
+    /// (`selection_transfer_sources_with_tag_keys`). The rows of a connection file system / flat ID
+    /// in a cross-FS aggregated listing (`tag://{id}`) cannot be restored from the boundary path
+    /// (#2069).
     fn permanent_delete_tag_follow(
         state: &WindowState,
         tag_keys: &TagSourceKeys,
@@ -1512,17 +1679,18 @@ impl FileOperationController {
         }
     }
 
-    /// 選択中アイテムの (path, 表示名) ペアを返す。表示名はパス由来ではなく実名
-    /// (`FileItem.name` / ツリーノードのテキスト) を保持するため、`gdrive://{id}` のように
-    /// パスと表示名が一致しない FS でも確認ダイアログ等に実名を表示できる。
+    /// Returns the (path, display name) pairs of the selected items. The display name holds the
+    /// real name (`FileItem.name` / the tree node's text) rather than one derived from the path, so
+    /// even on an FS where the path and the display name do not match, such as `gdrive://{id}`, the
+    /// real name can be shown in confirmation dialogs and the like.
     ///
-    /// **ツリー側のパスは表示・ログ用のロッシー形**（接続型では正規 URL、フラット ID の
-    /// クラウドでは裸の ID）。FS 操作の対象にするなら [`Self::selection_operation_target`]
-    /// を使うこと（#1545。圧縮も #2086 で揃えた）。**この形を `VirtualPath::from_string` で
-    /// 復元してはいけない**——往復するのは `Physical` と正規 URL を返す FS だけで、
-    /// Google Drive / Box は戻らない
-    /// （#1880）。パスとして意味を要するなら
-    /// [`TreeController::get_tree_selected_vpath_with_name`] でノードの `VirtualPath` を直に取る。
+    /// **The path on the tree side is a lossy form for display and logs** (the canonical URL for
+    /// connection file systems, a bare ID for flat-ID clouds). To make it the target of an FS
+    /// operation, use [`Self::selection_operation_target`] (#1545; compression was aligned in
+    /// #2086). **This form must not be restored with `VirtualPath::from_string`** — only `Physical`
+    /// and FSs that return a canonical URL round-trip, and Google Drive / Box do not come back
+    /// (#1880). If the meaning as a path is needed, take the node's `VirtualPath` directly with
+    /// [`TreeController::get_tree_selected_vpath_with_name`].
     pub(super) fn get_selected_items(state: &WindowState) -> Vec<(PathBuf, String)> {
         match state.ui.layout_state.last_focused_pane {
             FocusedPane::TreeView => {
@@ -1538,25 +1706,30 @@ impl FileOperationController {
         }
     }
 
-    /// FS 操作の**対象**と、その対象を持つ**FS** を一組で返す（#1545）。
+    /// Returns the **target** of an FS operation and the **FS** that holds that target as a pair
+    /// (#1545).
     ///
-    /// 対象を決めた側が FS も決める。以前は対象だけが `last_focused_pane` で切り替わり、FS は
-    /// 無条件でアクティブペインのカレントだったため、ツリーがアクティブペインと別の場所を
-    /// 指していると「ローカルのパスをクラウド FS へ」「クラウドの生 ID をローカル FS へ」と
-    /// いう組み合わせで投入されていた。後者はローカルでは**相対パス**になり、削除は
-    /// `SHCreateItemFromParsingName` の失敗が握り潰されて無音で何も起きず、転送は
-    /// `create_dir_all` がプロセスのカレント配下に実ディレクトリを作る。
+    /// The side that decides the target also decides the FS. Previously only the target switched on
+    /// `last_focused_pane`, and the FS was unconditionally the active pane's current folder, so
+    /// when the tree pointed to a place different from the active pane, it was submitted as a
+    /// combination such as "a local path to the cloud FS" or "a raw cloud ID to the local FS". The
+    /// latter becomes a **relative path** locally; for a delete, the failure of
+    /// `SHCreateItemFromParsingName` was swallowed and nothing happened silently, and for a
+    /// transfer `create_dir_all` created a real directory under the process's current directory.
     ///
-    /// 返すパスは**FS 境界形**。ツリーのノードから FS を引き当てても、渡すパスが
-    /// `to_path_buf()`（接続型では正規 URL）のままでは #870 の取り違えに化けるため、
-    /// FS とパス形は必ず一緒に決める。
+    /// The returned path is in **FS boundary form**. Even if the FS is looked up from the tree
+    /// node, leaving the path handed over as `to_path_buf()` (the canonical URL for connection file
+    /// systems) turns into the mix-up of #870, so the FS and the path form are always decided
+    /// together.
     ///
-    /// FS の解決に失敗した（スキームに対応する provider が無い／アーカイブを開けない等）
-    /// ときは `None`。`Navigator::resolve_fs` が `&mut` を要するので `&mut WindowState` を取る。
+    /// `None` when the FS resolution fails (no provider corresponds to the scheme / the archive
+    /// cannot be opened, etc.). `Navigator::resolve_fs` needs `&mut`, so this takes
+    /// `&mut WindowState`.
     ///
-    /// 横断集約一覧の行は別 FS の実体を指すので、圧縮・改名は呼び出し側で行ごとに解決する
-    /// （[`Self::cross_fs_listing_compress_target`] #2106 / [`Self::cross_fs_listing_rename_target`]
-    /// #2114）。
+    /// A row of a cross-FS aggregated listing points to a real entity on another FS, so compress
+    /// and rename are resolved per row on the caller's side
+    /// ([`Self::cross_fs_listing_compress_target`]
+    /// #2106 / [`Self::cross_fs_listing_rename_target`] #2114).
     fn selection_operation_target(state: &mut WindowState) -> Option<SelectionTarget> {
         let items = Self::selection_operation_items(state);
         let fs = match state.ui.layout_state.last_focused_pane {
@@ -1571,11 +1744,13 @@ impl FileOperationController {
         Some((items, fs))
     }
 
-    /// FS 操作の**対象**だけを返す（FS 境界形のパスと表示名）。
+    /// Returns only the **target** of an FS operation (a path in FS boundary form and a display
+    /// name).
     ///
-    /// [`Self::get_selected_items`] との違いはツリー側のパス形だけで、こちらは FS へ渡せる形
-    /// （#1545 / #963）。FS は必ず [`Self::selection_operation_target`] か
-    /// [`Self::transfer_source_fs`] と対で決めること——単独で使うと本 Issue の不整合が戻る。
+    /// The only difference from [`Self::get_selected_items`] is the path form on the tree side;
+    /// this one is a form that can be handed to the FS (#1545 / #963). The FS must always be
+    /// decided as a pair with [`Self::selection_operation_target`] or [`Self::transfer_source_fs`]
+    /// — using it alone brings back the inconsistency of this Issue.
     pub(super) fn selection_operation_items(state: &WindowState) -> Vec<(PathBuf, String)> {
         Self::selection_operation_entries(state)
             .into_iter()
@@ -1583,20 +1758,23 @@ impl FileOperationController {
             .collect()
     }
 
-    /// [`Self::selection_operation_items`] に**一覧が載せた所在**を添えて返す（#1645）。
+    /// Returns [`Self::selection_operation_items`] with the **location the list carried** attached
+    /// (#1645).
     ///
-    /// 3 つめは [`FileItem::relative_dir`](crate::domain::FileItem::relative_dir)——再帰列挙の
-    /// 起点から見た、その項目の所在フォルダー（#1303）。階層再現コピーだけが読む。
+    /// The third is [`FileItem::relative_dir`](crate::domain::FileItem::relative_dir) — the folder
+    /// where the item is located, seen from the origin of the recursive enumeration (#1303). Only a
+    /// hierarchy-preserving copy reads it.
     ///
-    /// **対象の決め方はここ 1 か所**。所在を要る側と要らない側で別々に選択を辿ると、`..` の
-    /// 除外やフォーカス行へのフォールバックのような規則が 2 か所に散り、片方を直したときに
-    /// もう片方が取り残される（#1753 と同じ型）。
+    /// **The way of deciding the targets is in this single place.** If the side that needs the
+    /// location and the side that does not walked the selection separately, rules such as the
+    /// exclusion of `..` and the fallback to the focused row would be scattered over two places,
+    /// and when one is fixed the other is left behind (the same pattern as #1753).
     ///
-    /// ツリーのノードには所在が無い（`None`）。ツリーの選択は 1 件でありその場所そのものなので、
-    /// 宛先の下に切るサブフォルダーは存在しない。
+    /// A tree node has no location (`None`). The tree's selection is a single item and is the place
+    /// itself, so there is no subfolder to cut under the destination.
     fn selection_operation_entries(state: &WindowState) -> Vec<SelectionEntry> {
         match state.ui.layout_state.last_focused_pane {
-            // ツリーのノードは常にフォルダー（#1984）。
+            // A tree node is always a folder (#1984).
             FocusedPane::TreeView => TreeController::get_tree_selected_boundary_item(state)
                 .into_iter()
                 .map(|(path, name)| (path, name, None, true))
@@ -1605,35 +1783,41 @@ impl FileOperationController {
         }
     }
 
-    /// アクティブペインの一覧の選択を項目列にする（フォーカスの所在を見ない）。
+    /// Turns the selection of the active pane's list into an item list (does not look at where the
+    /// focus is).
     ///
-    /// [`Self::selection_operation_entries`] の一覧側の枝を切り出したもの。ツリーを見ない
-    /// 経路（書庫の中からの取り出し, #1364）が同じ導出を書き写さずに済むようにしてある——
-    /// 2 か所に書くと、一覧が載せる材料が増えたときに片方だけ取り残される。
+    /// The list-side branch of [`Self::selection_operation_entries`] cut out. It lets the routes
+    /// that do not look at the tree (taking out from inside an archive, #1364) avoid copying the
+    /// same derivation — written in two places, one would be left behind when the material the list
+    /// carries grows.
     fn pane_selection_entries(state: &WindowState) -> Vec<SelectionEntry> {
         state.ui.pane_manager.panes[state.ui.pane_manager.active_pane_index()]
             .get_selected_file_items()
             .into_iter()
             .map(|item| {
-                // `is_dir()` は `path` / `name` を move する前に評価する（#1984）。
+                // Evaluate `is_dir()` before moving `path` / `name` (#1984).
                 let is_dir = item.is_dir();
                 (item.path, item.name, item.relative_dir, is_dir)
             })
             .collect()
     }
 
-    /// `VirtualPath` から、その場所を持つ FS を解決する（#1545）。**アクティブペイン**で解決する。
+    /// Resolves, from a `VirtualPath`, the FS that holds that location (#1545). It resolves with
+    /// the **active pane**.
     ///
-    /// [`Self::commit_inline_rename_tree`]（#1050）が持っていた解決をヘルパーへ出したもの。
-    /// ルーターはパスのスキームで FS を選ぶので、アクティブペインがどこを開いていても結果は
-    /// 変わらない（アーカイブだけは開いている実体の再利用判定に現在地を使う）。
+    /// The resolution that [`Self::commit_inline_rename_tree`] (#1050) held, moved out into a
+    /// helper. The router picks the FS by the path's scheme, so the result does not change wherever
+    /// the active pane is open (only for archives is the current location used to decide whether to
+    /// reuse the opened entity).
     ///
-    /// 使うのはツリーのノードに限らない——**アクティブペインのカレント FS で代用できない
-    /// 場所**を対象にするときは常にこちら。一覧の行を宛先にする貼り付け（#1501）も、
-    /// 横断集約一覧（`pinned://` / `tag://{id}`）の行が別 FS の実体を指すため同じ扱いになる。
+    /// It is not limited to tree nodes — it is always this one when the target is a **place that
+    /// cannot be substituted by the active pane's current FS**. A paste whose destination is a row
+    /// of the list (#1501) is treated the same way too, because the rows of a cross-FS aggregated
+    /// listing (`pinned://` / `tag://{id}`) point to real entities on other FSs.
     ///
-    /// 通知元ペインが必ずしもアクティブペインとは限らない呼び出し側（[`Self::commit_inline_rename`]、
-    /// #2114）は、こちらではなく [`Self::resolve_fs_in_pane`] を直接使うこと。
+    /// A caller whose notifying pane is not necessarily the active pane
+    /// ([`Self::commit_inline_rename`], #2114) should use [`Self::resolve_fs_in_pane`] directly
+    /// instead of this.
     fn resolve_node_fs(
         state: &mut WindowState,
         vpath: &VirtualPath,
@@ -1642,11 +1826,13 @@ impl FileOperationController {
         Self::resolve_fs_in_pane(state, active_idx, vpath)
     }
 
-    /// `VirtualPath` から、その場所を持つ FS を**指定ペインの navigator**で解決する（#1545 / #2114）。
+    /// Resolves, from a `VirtualPath`, the FS that holds that location with the **navigator of the
+    /// specified pane** (#1545 / #2114).
     ///
-    /// [`Self::resolve_node_fs`] の本体（元は `active_pane_index()` に固定していた）をここへ
-    /// 出したもの。通知元ペイン（`pane_index`）がアクティブペインと限らない
-    /// [`Self::commit_inline_rename`] のように、解決に使う navigator を呼び出し側が選べる必要がある。
+    /// The body of [`Self::resolve_node_fs`] (originally fixed to `active_pane_index()`) moved out
+    /// here. As with [`Self::commit_inline_rename`], where the notifying pane (`pane_index`) is not
+    /// necessarily the active pane, the caller needs to be able to choose the navigator used for
+    /// the resolution.
     fn resolve_fs_in_pane(
         state: &mut WindowState,
         pane_index: usize,
@@ -1665,29 +1851,31 @@ impl FileOperationController {
         }
     }
 
-    /// 新規フォルダーを作る（`K` / `IDM_DIR_NEW`）。
+    /// Creates a new folder (`K` / `IDM_DIR_NEW`).
     ///
-    /// ダイアログは投函して開く（#1942）。ここで開くと `run_modal_loop` の中へ
-    /// `&mut WindowState` を持ち込むことになる。
+    /// The dialog is posted and opened (#1942). Opening it here would bring `&mut WindowState` into
+    /// `run_modal_loop`.
     pub fn handle_create_dir(window: HWND) {
         Self::post_modal(window, ModalDialogKind::CreateDir { prefer_move: false });
     }
 
-    /// 新規フォルダーを作り、選択項目をその中へまとめて移動する
-    /// （`IDM_DIR_NEW_WITH_SELECTION`, #1412）。
+    /// Creates a new folder and moves the selected items into it all at once
+    /// (`IDM_DIR_NEW_WITH_SELECTION`, #1412).
     ///
-    /// 開くダイアログは `K` と同じで、「選択項目をこのフォルダーへ移動する」に最初から
-    /// チェックが入っている点だけが違う。ダイアログ側の Shift+Enter と結末は同じ——
-    /// 修飾キーに隠れない入口をメニューとパレットへ出すためのもの（Dolphin #1340 の提案）。
+    /// The dialog that opens is the same as for `K`; the only difference is that "move the selected
+    /// items into this folder" is checked from the start. The outcome is the same as Shift+Enter on
+    /// the dialog side — it is meant to put an entry point that is not hidden behind a modifier key
+    /// into the menu and the palette (a proposal from Dolphin, #1340).
     pub fn handle_create_dir_with_selection(window: HWND) {
         Self::post_modal(window, ModalDialogKind::CreateDir { prefer_move: true });
     }
 
-    /// 新規フォルダー作成の**開く前**（区間 1）。ダイアログの材料を値で揃える。
+    /// The **before-opening** part of creating a new folder (segment 1). Gathers the dialog's
+    /// material as values.
     ///
-    /// 読み取り専用の場所（アーカイブ等）や検索結果などの合成ビューには作れない
-    /// （#1328 / #2256）。メニュー・パレットは `needs_writable_real_dest` でグレーになるが、
-    /// `[keybindings]` のキーはそこを通らない。
+    /// Nothing can be created in a read-only place (an archive, etc.) or a synthetic view such as
+    /// search results (#1328 / #2256). The menu and the palette are grayed out by
+    /// `needs_writable_real_dest`, but a `[keybindings]` key does not pass through there.
     fn create_dir_request(state: &mut WindowState, prefer_move: bool) -> Option<CreateDirRequest> {
         let ctx = OperationContext::from_state(state);
         let active_idx = state.ui.pane_manager.active_pane_index();
@@ -1697,12 +1885,14 @@ impl FileOperationController {
         let current = state.ui.pane_manager.panes[active_idx]
             .get_current_path()
             .clone();
-        // チェックボックスを出すかは**安い判定だけ**で決める（#1412）。項目ごとの FS 解決は
-        // ルーターを通す（未サインインのクラウドなら確認、アーカイブなら実体を開く）ので、
-        // 素の作成のたびに起こしてよいものではない。実際の解決はダイアログの後。
+        // Whether to show the checkbox is decided by **only a cheap judgment** (#1412). Per-item FS
+        // resolution goes through the router (a confirmation for a cloud that is not signed in,
+        // opening the real entity for an archive), so it is not something to trigger on every plain
+        // creation. The actual resolution comes after the dialog.
         let offer_move = Self::can_offer_move_into_new_dir(state);
-        // 「作成後にこのフォルダーを開く」の初期値は前回の選択（#1483）。設定の読み書きは
-        // UI スレッドから行う規約（展開の `last_extract_skip_single_root` と同じ作法）。
+        // The initial value of "open this folder after creating" is the previous choice (#1483).
+        // Reading and writing the settings is done from the UI thread by convention (the same
+        // manner as `last_extract_skip_single_root` of extraction).
         let entered_last_time = state
             .services
             .config_repository
@@ -1718,11 +1908,13 @@ impl FileOperationController {
         })
     }
 
-    /// 一括フォルダー作成（#1365）を投入する。`parent` は作成先の**親**の FS 境界パス、
-    /// `entries` の各項目は親からのセグメント列（`parse_bulk_dir_input` の結果）。
+    /// Submits a bulk folder creation (#1365). `parent` is the FS boundary path of the **parent**
+    /// of the creation destination, and each item of `entries` is a sequence of segments from the
+    /// parent (the result of `parse_bulk_dir_input`).
     ///
-    /// 履歴（`ForwardCreateDirs`）と結果の受け皿（`pending_create_dirs`）を同じ `JobId` で
-    /// 登録する。結果は完了通知の受信時に `handle_file_op_complete` がトーストへ変える。
+    /// The history (`ForwardCreateDirs`) and the receptacle for the result (`pending_create_dirs`)
+    /// are registered under the same `JobId`. The result is turned into a toast by
+    /// `handle_file_op_complete` when the completion notification is received.
     pub(crate) fn submit_create_dirs(
         state: &mut WindowState,
         window: HWND,
@@ -1764,7 +1956,8 @@ impl FileOperationController {
         job_id
     }
 
-    /// 一括作成の入力（#1365）を解釈できなかった理由をトーストの文言にする。
+    /// Turns the reason the bulk-creation input (#1365) could not be interpreted into toast
+    /// wording.
     fn bulk_dir_input_error_message(e: &crate::domain::bulk_dir_spec::BulkDirInputError) -> String {
         use crate::domain::bulk_dir_spec::BulkDirInputError;
         match e {
@@ -1775,19 +1968,21 @@ impl FileOperationController {
         }
     }
 
-    /// 新規フォルダー作成の本体（[`ModalDialogKind::CreateDir`] の配送先, #1942）。
+    /// The body of creating a new folder (the delivery destination of
+    /// [`ModalDialogKind::CreateDir`], #1942).
     ///
-    /// 借用を「開く前 / モーダル中 / 閉じた後」の 3 区間へ割る（`popup_host` と同じ形）。
-    /// **投函に載せるのは `prefer_move` だけ**——作る場所はアクティブペインのカレントで
-    /// `WindowState` から取り直せる。移動の材料（選択）はもともと**ダイアログの後**に
-    /// 揃える設計（[`Self::plan_move_into_new_dir`] のコメント）なので、押した時点で値に
-    /// して連れていく必要も無い。
+    /// Splits the borrow into 3 segments, "before opening / while modal / after closing" (the same
+    /// shape as `popup_host`). **Only `prefer_move` is put on the post** — the place to create is
+    /// the active pane's current folder and can be taken again from `WindowState`. The material for
+    /// the move (the selection) is by design gathered **after the dialog** (the comment of
+    /// [`Self::plan_move_into_new_dir`]), so there is no need to turn it into a value at the moment
+    /// of the press and carry it along.
     ///
     /// # Safety
     ///
-    /// UI スレッドから呼ぶこと。`window` はメインウィンドウであること。
+    /// Call from the UI thread. `window` must be the main window.
     pub(crate) unsafe fn open_create_dir(window: HWND, prefer_move: bool) {
-        // --- 1. 開く前: 必要な値を取り出して借用を閉じる ---
+        // --- 1. Before opening: take out the needed values and close the borrow ---
         let Some(request) = (unsafe { popup_host::state_of(window) })
             .and_then(|state| Self::create_dir_request(state, prefer_move))
         else {
@@ -1810,7 +2005,7 @@ impl FileOperationController {
             registered_folder_manager,
         } = ctx;
 
-        // --- 2. モーダル中: `WindowState` の借用はゼロ ---
+        // --- 2. While modal: zero borrows of `WindowState` ---
         let outcome = dialog_service
             .show_create_dir_dialog(
                 window,
@@ -1828,7 +2023,7 @@ impl FileOperationController {
                 None
             });
 
-        // --- 3. 閉じた後: 取り直してから続きをやる ---
+        // --- 3. After closing: take it again, then continue ---
         let Some(state) = (unsafe { popup_host::state_of(window) }) else {
             return;
         };
@@ -1837,26 +2032,30 @@ impl FileOperationController {
             return;
         };
 
-        // 次回の初期値として記憶する（#1483）。変わったときだけ書くのは、`K` を押すたびに
-        // 設定ファイルを書き換えないため（展開と同じ）。
+        // Remember it as the next initial value (#1483). It is written only when it changed, so as
+        // not to rewrite the settings file every time `K` is pressed (the same as extraction).
         if enter_created != entered_last_time
             && let Some(repo) = state.services.config_repository.as_ref()
         {
             let mut config = repo.load();
             config.last_create_dir_enter_created = Some(enter_created);
             if let Err(e) = repo.save(&config) {
-                log::warn!("新規フォルダー作成オプションの保存に失敗: {e}");
+                log::warn!("Failed to save the new folder creation options: {e}");
             }
         }
 
-        // 一括作成（#1365）の振り分け。区切り（`|`・改行・`\`・`/`）を含まない入力は解釈せず
-        // 従来の単一作成へ渡す——作れる名前の判定は FS に任せてきた（クラウドは `?` 等を許す）ので、
-        // 区切りの無い名前へ新しい検査を掛けると、作れていた名前を弾く退行になる。
+        // The dispatch of bulk creation (#1365). Input that contains no separator (`|`, newline,
+        // `\`, `/`) is not interpreted and is handed to the conventional single creation — deciding
+        // which names can be created has been left to the FS (clouds allow `?` and the like), so
+        // applying a new check to a name with no separator would be a regression that rejects names
+        // that could be created.
         //
-        // 区切りを含む入力は、**階層の無い 1 項目に畳めたとき以外**すべて一括作成のジョブで作る。
-        // 1 項目の階層（`a\b\c`）も従来の単一作成へは回さない——`CreateDirJob` は名前を分割せず
-        // FS へそのまま渡すので、`\` を名前に許す Google Drive では `a\b` という 1 つのフォルダーが
-        // でき、SFTP 等は親が無くて失敗する。一括作成のジョブは段ごとに作る。
+        // Input that contains a separator is created by the bulk-creation job in every case
+        // **except when it folds into one item with no hierarchy**. A one-item hierarchy (`a\b\c`)
+        // is not sent to the conventional single creation either — `CreateDirJob` does not split
+        // the name and passes it to the FS as is, so on Google Drive, which allows `\` in a name,
+        // one folder named `a\b` would be created, and on SFTP and the like it would fail for lack
+        // of a parent. The bulk-creation job creates level by level.
         let (new_name, bulk) = if new_name.contains(['|', '\n', '\r', '\\', '/']) {
             let entries = match crate::domain::bulk_dir_spec::parse_bulk_dir_input(&new_name) {
                 Ok(entries) => entries,
@@ -1868,33 +2067,39 @@ impl FileOperationController {
             if crate::domain::bulk_dir_spec::is_single_plain(&entries) {
                 (entries[0][0].clone(), None)
             } else if entries.len() > 1 && move_selection {
-                // 移動先が 1 つに決まらない。何も作らずに断る（作ってから移動だけ落とすと、
-                // 利用者がまとめたかった選択が散らばったまま、作成だけが起きる）。
+                // The move destination is not fixed to one. Refuse without creating anything (if we
+                // created and then dropped only the move, the selection the user wanted to gather
+                // would stay scattered while only the creation happened).
                 Self::warn_and_restore(state, crate::fl!("toast-create-dirs-move-needs-single"));
                 return;
             } else {
-                // 1 項目なら移動・進入の宛先は結果が運ぶ各段の実パス（`CreateDirsOutcome::chain`）。
-                // 控えに載せる名前は表示と門番の合成パス用で、階層を `\` でつないだもの。
+                // For one item, the destination of the move / entry is the real path of each level
+                // that the result carries (`CreateDirsOutcome::chain`). The name put in the notes
+                // is for the display and the synthetic path of the gatekeeper, with the hierarchy
+                // joined by `\`.
                 (entries[0].join("\\"), Some(entries))
             }
         } else {
             (new_name, None)
         };
-        // 複数作成では進入しない（どれへ入るかが決まらない）。設定の記憶は上で済んでいる。
+        // Do not enter on a multiple creation (which one to enter is not decided). Remembering the
+        // setting was already done above.
         let enter_created = enter_created && bulk.as_ref().is_none_or(|e| e.len() == 1);
 
-        // 移動の材料はここで揃える。**作成は必ず行う**——材料が揃わなくてもフォルダーを
-        // 作らずに戻ると、利用者が打った名前ごと捨てることになる（部分失敗を自動で巻き戻さない
-        // 既存方針, #543 / #544 と同じ）。揃わない理由はトーストで知らせる。
+        // Gather the material for the move here. **The creation is always performed** — returning
+        // without creating the folder just because the material is not complete would throw away
+        // even the name the user typed (the existing policy of not rolling back a partial failure
+        // automatically, the same as #543 / #544). The reason it is not complete is told by a
+        // toast.
         let pending = move_selection
             .then(|| Self::plan_move_into_new_dir(state, &current, &new_name))
             .flatten();
 
-        // FS へ渡すのは「FS 境界のパス」（#778 の `fs_boundary_path`）。`to_path_buf()` は
-        // 接続型（sftp/ftp/webdav）で**正規 URL**を返すため、そのまま渡すと
-        // `MKCOL /webdav://user@host:port/new` のような不正パスになり 409 で失敗する。
-        // URL/ID ベースのクラウドに対しては `fs_boundary_path()` が `to_path_buf()` へ
-        // 委譲するので、挙動は変わらない。
+        // What is handed to the FS is the "FS boundary path" (`fs_boundary_path` of #778).
+        // `to_path_buf()` returns the **canonical URL** for connection file systems
+        // (sftp/ftp/webdav), so passing it as is gives an invalid path such as
+        // `MKCOL /webdav://user@host:port/new` and fails with 409. For URL/ID-based clouds
+        // `fs_boundary_path()` delegates to `to_path_buf()`, so the behavior does not change.
         let current_path = current.fs_boundary_path();
         let job_id = match bulk {
             Some(entries) => {
@@ -1917,9 +2122,10 @@ impl FileOperationController {
         if let (Some(job_id), Some(pending)) = (job_id, pending) {
             state.ui.pending_move_into_new_dir.insert(job_id, pending);
         }
-        // 進入は移動と違って**材料を揃える必要が無い**（門番も要らない——作ったばかりの
-        // フォルダーは必ず開ける）。控えるのは「どのペインの、どこに作ったか」だけで、
-        // 実際の遷移先は完了通知が運ぶ実パスから組み立てる（#1483）。
+        // Unlike the move, the entry **needs no material gathered** (no gatekeeper either — a
+        // folder that was just created can always be opened). All that is noted is "in which pane,
+        // and where it was created", and the actual transition destination is built from the real
+        // path the completion notification carries (#1483).
         if let (Some(job_id), true) = (job_id, enter_created) {
             state.ui.pending_enter_created_dir.insert(
                 job_id,
@@ -1933,17 +2139,19 @@ impl FileOperationController {
         LayoutController::restore_focus(state);
     }
 
-    /// 作成したフォルダーをそのまま開く（#1483）。
+    /// Opens the created folder as is (#1483).
     ///
-    /// 開くのは**完了通知が運ぶ実際に作られた場所**。合成した `{親}/{名前}` を使わないのは
-    /// [`move_into_created_dir`](Self::move_into_created_dir) と同じ理由で、ローカルでは
-    /// 正規化前のパス、id ベースのクラウド（Google Drive / Box）では存在しない id になるため。
+    /// What is opened is **the place actually created, which the completion notification carries**.
+    /// The synthetic `{parent}/{name}` is not used for the same reason as
+    /// [`move_into_created_dir`](Self::move_into_created_dir): locally it would be the path before
+    /// normalization, and on id-based clouds (Google Drive / Box) an id that does not exist.
     ///
-    /// **そのペインのアクティブタブが作成先にまだ居るときだけ開く。** 作成はジョブなので、
-    /// クラウドでは完了までに数百 ms〜数秒かかる。その間にフォルダーを移ったりタブを切り替えたり
-    /// していたら、`K` を押した覚えのないタブを別のフォルダーへ飛ばすことになる。見るのは
-    /// **場所であってタブの同一性ではない**ので、同じ場所を開く別のタブへ切り替えていた場合は
-    /// そちらが開く。
+    /// **It opens only when the pane's active tab is still at the creation destination.** Creation
+    /// is a job, so on the cloud it takes hundreds of ms to several seconds until completion. If
+    /// the user moved to another folder or switched tabs in the meantime, it would send a tab they
+    /// do not remember pressing `K` in to another folder. What is checked is **the location, not
+    /// the identity of the tab**, so if the user switched to another tab that has the same location
+    /// open, that tab is the one that opens.
     pub(super) fn enter_created_dir(
         state: &mut WindowState,
         window: HWND,
@@ -1951,81 +2159,95 @@ impl FileOperationController {
         created: Option<Vec<PathBuf>>,
     ) {
         let Some(created) = created.filter(|c| !c.is_empty()) else {
-            // 作成は成功したのに実パスが載っていない。合成パスで代用すると id ベースの
-            // クラウドで存在しない場所を開きにいくので、進入はしない。
-            log::error!("作成は成功したが生成物のパスが完了通知に無い（進入を中止）");
+            // The creation succeeded but the real path is not carried. Substituting a synthetic
+            // path would try to open a place that does not exist on id-based clouds, so we do not
+            // enter.
+            log::error!(
+                "The creation succeeded but the path of the created item is missing from the completion notification (entry aborted)"
+            );
             return;
         };
         let Some(pane) = state.ui.pane_manager.panes.get(pending.pane_index) else {
             return;
         };
         if pane.get_current_path().to_canonical_url() != pending.parent.to_canonical_url() {
-            // 作成を投入した後にフォルダーかタブが動いた。黙って留まる——「進入しなかった」
-            // ことは画面がそのままであることで伝わるので、トーストは出さない。
+            // The folder or the tab moved after the creation was submitted. Stay silently — "did
+            // not enter" is conveyed by the screen staying as it is, so no toast is shown.
             return;
         }
         let target = created_dir_location(&pending.parent, &created, &pending.name);
         NavigationController::navigate_to_path(state, window, pending.pane_index, target, None);
     }
 
-    /// 「選択項目をこのフォルダーへ移動する」を提示してよいか（#1412）。
+    /// Whether "move the selected items into this folder" may be offered (#1412).
     ///
-    /// **一覧にフォーカスがあり、選択が空でないとき**だけ。ツリーを外すのは、ツリーの選択が
-    /// 「その場所そのもの」だから——カレントの直下に作ったフォルダーへ、そのカレント自身
-    /// （やその祖先）を入れる形になりうる。1 件の場所を動かしたいなら移動コマンドの仕事で、
-    /// 「散らばった選択をまとめる」というこの機能の意味からも外れる。
+    /// **Only when the list has the focus and the selection is not empty.** The tree is excluded
+    /// because the tree's selection is "the place itself" — it could end up putting the current
+    /// folder itself (or its ancestor) into the folder created directly under it. Moving a single
+    /// place is the job of the move command, and it also departs from the meaning of this feature,
+    /// "gather a scattered selection".
     ///
-    /// ここでは FS を引かない（[`Self::create_dir`] のコメント参照）。
+    /// No FS is looked up here (see the comment of [`Self::create_dir`]).
     pub(super) fn can_offer_move_into_new_dir(state: &WindowState) -> bool {
         state.ui.layout_state.last_focused_pane == FocusedPane::ListView
             && !Self::selection_operation_items(state).is_empty()
     }
 
-    /// 作成に続けて投入する move の材料を組む（#1412）。組めなければトーストを出して `None`。
+    /// Builds the material of the move to be submitted following the creation (#1412). If it cannot
+    /// be built, shows a toast and returns `None`.
     ///
-    /// 門番は [`evaluate_drop`] へ寄せる——自己 / 子孫・冗長・出所や宛先の読み取り専用は
-    /// D&D と同じ規則で判定されるべきで、ここで書き直すと 2 か所に割れる（#1753 の型）。
-    /// 宛先そのものはまだ存在しないので、**判定にはこれから作る場所の合成パス**を使う。
-    /// 実際に転送へ渡す宛先は完了通知が運ぶ実パスから組み直す（[`PendingMoveIntoNewDir`]）。
+    /// The gatekeeper is gathered into [`evaluate_drop`] — self / descendant, redundant, and
+    /// read-only source or destination should be judged by the same rules as D&D, and rewriting
+    /// them here would split them into two places (the pattern of #1753). The destination itself
+    /// does not exist yet, so **the synthetic path of the place about to be created is used for the
+    /// judgment**. The destination actually handed to the transfer is rebuilt from the real path
+    /// the completion notification carries ([`PendingMoveIntoNewDir`]).
     ///
-    /// **合成パスが実物と一致しない FS では、パスの包含で見る判定（自己 / 子孫・冗長）だけが
-    /// 近似になる**——id ベースのクラウド（Google Drive / Box）の `join` は新しい id を知らず
-    /// フォルダー名を積むため。近似が外れる向きは「通してしまう」側で、その先はジョブが実 id で
-    /// 正しく扱う。読み取り専用の判定は FS そのものを見るのでここでも厳密。
+    /// **On an FS whose synthetic path does not match the real one, only the judgments that look at
+    /// path containment (self / descendant, redundant) become approximate** — because the `join` of
+    /// id-based clouds (Google Drive / Box) does not know the new id and stacks up the folder name.
+    /// The approximation errs in the direction of "letting it through", and beyond that the job
+    /// handles it correctly with the real id. The read-only judgment looks at the FS itself, so it
+    /// is exact here too.
     fn plan_move_into_new_dir(
         state: &mut WindowState,
         parent: &VirtualPath,
         name: &str,
     ) -> Option<PendingMoveIntoNewDir> {
-        // ルート（ドライブ / クラウドサービスのルート）は転送元にできない（#1164）。
+        // A root (the root of a drive / cloud service) cannot be a transfer source (#1164).
         if Self::selection_contains_root(state) {
             Self::warn_and_restore(state, crate::fl!("toast-move-into-new-folder-failed"));
             return None;
         }
-        // 同期フォルダーのルートは動かせない（#2440）。今の UI からは到達しない防御——提示は一覧
-        // フォーカスに限られ（`can_offer_move_into_new_dir`）、`sync://` 一覧ではカレントが読み取り
-        // 専用で作成自体が断られる。提示条件や作成先の規則が変わっても同期ルートを動かさないために置く。
+        // The root of a synced folder cannot be moved (#2440). A defense not reachable from the
+        // current UI — the offer is limited to list focus (`can_offer_move_into_new_dir`), and in a
+        // `sync://` listing the current folder is read-only and the creation itself is refused. It
+        // is placed so that the sync root is not moved even if the offer conditions or the rules
+        // for the creation destination change.
         if Self::synced_root_selection(state) {
             Self::warn_and_restore(state, crate::fl!("toast-synced-root-not-movable"));
             return None;
         }
-        // 解決失敗（#2115）はここでは合流点を通さない——この入口は専用トースト
-        // `toast-move-into-new-folder-failed` を既に持ち、理由を問わず同じ案内でよい。
+        // A resolution failure (#2115) is not routed through the merge point here — this entry
+        // point already has the dedicated toast `toast-move-into-new-folder-failed`, and the same
+        // notice is fine whatever the reason.
         let sources =
             Self::selection_transfer_sources_with_tag_keys(state, TransferPlacement::Flat)
                 .ok()
                 .filter(|(s, _)| !s.is_empty());
         let Some((sources, tag_keys)) = sources else {
-            // 出所 FS を引けなかった（サインアウト・接続断 #1545 / 合成一覧 #1644）か、
-            // 提示した後に選択が消えた。どちらも同じ案内で正しい。
+            // The source FS could not be looked up (sign-out, connection loss #1545 / synthetic
+            // listing #1644), or the selection disappeared after the offer. The same notice is
+            // right for both.
             Self::warn_and_restore(state, crate::fl!("toast-move-into-new-folder-failed"));
             return None;
         };
         let dest_fs =
             state.ui.pane_manager.panes[state.ui.pane_manager.active_pane_index()].get_current_fs();
-        // 配下を持たない場所（不透明な共有リンク、#1808）には、そもそもフォルダーを作れない
-        // ＝宛先の合成パスも組めない。ここで落とさないと `join` の結果が「別の共有 URL」に
-        // なり、門番が**まったく別の場所**を見て可否を決めることになる。
+        // A place with nothing under it (an opaque sharing link, #1808) cannot have a folder
+        // created in the first place = the synthetic path of the destination cannot be built
+        // either. If it were not dropped here, the result of `join` would become "another sharing
+        // URL", and the gatekeeper would decide on **a completely different place**.
         let Some(planned) = parent.join(name) else {
             Self::warn_and_restore(state, crate::fl!("toast-move-into-new-folder-failed"));
             return None;
@@ -2050,13 +2272,14 @@ impl FileOperationController {
         })
     }
 
-    /// 作成が終わったフォルダーへ、控えておいた選択項目を移動する（#1412）。
+    /// Moves the noted selected items into the folder whose creation has finished (#1412).
     ///
-    /// `created` は完了通知が運ぶ**実際に作られた場所**（FS 境界形。各段の実パスの列で、末尾が
-    /// 作ったフォルダー——[`created_dir_location`] 参照）。合成した
-    /// `{親}/{名前}` を使わないのは [`WritableFileSystem::create_dir`] の規約どおり——
-    /// ローカルでは正規化後のパス、id ベースのクラウドでは新しく振られた id で、どちらも
-    /// 投入時には分からない。
+    /// `created` is **the place actually created, which the completion notification carries** (FS
+    /// boundary form; a sequence of the real path of each level whose last element is the created
+    /// folder — see [`created_dir_location`]). The synthetic `{parent}/{name}` is not used, in line
+    /// with the convention of [`WritableFileSystem::create_dir`] — locally it is the path after
+    /// normalization, and on id-based clouds the newly assigned id, neither of which is known at
+    /// submission.
     ///
     /// [`WritableFileSystem::create_dir`]: crate::domain::file_system::WritableFileSystem::create_dir
     pub(super) fn move_into_created_dir(
@@ -2066,9 +2289,12 @@ impl FileOperationController {
         created: Option<Vec<PathBuf>>,
     ) {
         let Some(created) = created.filter(|c| !c.is_empty()) else {
-            // 作成は成功したのに実パスが載っていない。合成パスで代用すると id ベースの
-            // クラウドで別の場所（存在しない id）へ投げるので、移動はしない。
-            log::error!("作成は成功したが生成物のパスが完了通知に無い（移動を中止）");
+            // The creation succeeded but the real path is not carried. Substituting a synthetic
+            // path would throw it at another place (a nonexistent id) on id-based clouds, so we do
+            // not move.
+            log::error!(
+                "The creation succeeded but the path of the created item is missing from the completion notification (move aborted)"
+            );
             Self::warn_and_restore(state, crate::fl!("toast-move-into-new-folder-failed"));
             return;
         };
@@ -2087,24 +2313,27 @@ impl FileOperationController {
         );
     }
 
-    /// 新規フォルダー作成の Undo レコードを組み立てる（#1086）。
+    /// Builds the Undo record of creating a new folder (#1086).
     ///
-    /// `dir` は FS 境界のディレクトリパス。ここで `dir.join(name)` を使うと、URL / サーバー
-    /// 絶対パス / ID チェーンにも Windows の `\` が挿さる（[`join_child`] の規約 #1079）。
-    /// 危ういのは **`\` 入りのパスが `OperationRecord::Create.created` として記録され、後続
-    /// 操作の入力になる側**で、`graph_api_utils::encode_item_path_for_api` は `/` でしか
-    /// 分割しないため `\` を含むセグメントは `%5C` になり、Graph はその名前の項目を
-    /// 見つけられない。
+    /// `dir` is the FS boundary directory path. Using `dir.join(name)` here would also insert
+    /// Windows' `\` into a URL / server absolute path / ID chain (the convention of [`join_child`],
+    /// #1079). The dangerous part is **the side where a path containing `\` is recorded as
+    /// `OperationRecord::Create.created` and becomes the input of a later operation**:
+    /// `graph_api_utils::encode_item_path_for_api` splits only on `/`, so a segment containing `\`
+    /// becomes `%5C`, and Graph cannot find an item of that name.
     ///
-    /// ただし**その後続操作は現状クラウドでは起きない**（#1086 の実機検証）。`created` を使う
-    /// のは Undo / Redo だけで、`OperationRecord::Create` の `is_undoable()` は
-    /// `fs.as_shell_actionable().is_some()`（ローカル / シェル FS 限定）なので、クラウドでは
-    /// 「直前の操作は取り消せません」で止まる。ここを直す理由は実害の除去ではなく、FS 境界の
-    /// パス規約（#963 / #970 / #1079）を組み立て側で守り切ること——`\` を吸収しない FS が
-    /// 増えたときや、クラウドの Undo を可能にしたときに黙って壊れないようにするため。
+    /// However, **that later operation does not currently occur on the cloud** (real-machine
+    /// verification of #1086). Only Undo / Redo use `created`, and the `is_undoable()` of
+    /// `OperationRecord::Create` is `fs.as_shell_actionable().is_some()` (local / shell FS only),
+    /// so on the cloud it stops at "The last operation cannot be undone". The reason for fixing
+    /// this is not to remove actual harm but to fully uphold the FS boundary path convention (#963
+    /// / #970 /
+    /// #1079) on the building side — so that it does not break silently when an FS that does not
+    /// absorb `\` increases, or when Undo is made possible on the cloud.
     ///
-    /// **ジョブへ渡るのはこの合成パスではなく `(親, 名前)` の対**（#1855）。ここが組むのは
-    /// あくまで履歴に載る生成物の綴りで、実際に作られた場所は完了通知が運ぶ実パス。
+    /// **What is handed to the job is not this synthetic path but the `(parent, name)` pair**
+    /// (#1855). What is built here is only the spelling of the created item that goes into the
+    /// history; the place actually created is the real path the completion notification carries.
     fn create_dir_record(
         fs: std::sync::Arc<dyn crate::domain::FileSystem>,
         dir: &std::path::Path,
@@ -2120,26 +2349,29 @@ impl FileOperationController {
         }
     }
 
-    /// カレントフォルダーへ空ファイル（`New File`）を作る（`N` / `IDM_FILE_NEW`）。
+    /// Creates an empty file (`New File`) in the current folder (`N` / `IDM_FILE_NEW`).
     ///
-    /// **一意名の解決はここで行わない**（#1079）。判定は `exists` / `resolve_existing` の
-    /// 呼び出しで、クラウド FS では `block_on_async` の同期 HTTP になる。SharePoint は
-    /// site/drive 解決込みで 1 回の判定が複数往復し、同名が増えるほどループするため、UI
-    /// スレッドで回すとジョブ投入前に数百 ms〜数秒固まっていた。解決はジョブ（ワーカー
-    /// スレッド）へ委ね、ここは基底名を渡して投入するだけにする。
+    /// **The resolution of a unique name is not done here** (#1079). The judgment is calls to
+    /// `exists` / `resolve_existing`, which on cloud FSs become synchronous HTTP via
+    /// `block_on_async`. SharePoint takes several round trips per judgment including site/drive
+    /// resolution, and loops more as same-named items increase, so running it on the UI thread
+    /// froze it for hundreds of ms to several seconds before the job was submitted. The resolution
+    /// is entrusted to the job (worker thread), and here we only pass the base name and submit.
     ///
-    /// #541 の「Undo が生成物を特定できる」は、`ForwardCreateFile` 文脈を登録しておき、
-    /// 完了通知が運ぶ**実際に作られたパス**でレコードを確定することで満たす（copy/move #560・
-    /// delete #563・一括リネーム #935 と同じ形）。
+    /// The "Undo can identify the created item" of #541 is satisfied by registering the
+    /// `ForwardCreateFile` context and finalizing the record with **the path actually created**,
+    /// which the completion notification carries (the same form as copy/move #560, delete #563 and
+    /// batch rename #935).
     pub fn handle_create_file(state: &mut WindowState, active_idx: usize, window: HWND) {
         use crate::application::unique_name::NEW_FILE_BASE_NAME;
 
         let pane = &state.ui.pane_manager.panes[active_idx];
-        // FS 境界のパスを渡す（接続型で正規 URL になるのを避ける。`handle_create_dir` 参照）。
+        // Pass the FS boundary path (to avoid it becoming the canonical URL for connection file
+        // systems; see `handle_create_dir`).
         let current_path = pane.get_current_path().fs_boundary_path();
         let active_fs = pane.get_current_fs();
-        // 読み取り専用の場所や検索結果などの合成ビューには作れない
-        // （#1328 / #2256。`handle_create_dir` と同じ理由）。
+        // Nothing can be created in a read-only place or a synthetic view such as search results
+        // (#1328 / #2256; the same reason as `handle_create_dir`).
         if !Self::real_dest_or_warn(state, active_idx, &active_fs) {
             return;
         }
@@ -2148,8 +2380,8 @@ impl FileOperationController {
             parent: current_path.clone(),
             base_name: NEW_FILE_BASE_NAME.to_string(),
         };
-        // 対象名は投入後にジョブが採番する（衝突を避けて `(2)` 等へ送る）ので、ここでは
-        // 動詞だけ立てる。
+        // The target name is assigned by the job after submission (moved on to `(2)` etc. to avoid
+        // a collision), so only the verb is set up here.
         state.ui.current_op_label =
             Some(OpLabel::new(crate::fl!("progress-operation-create-file")));
         Self::with_job_manager_history(
@@ -2166,15 +2398,18 @@ impl FileOperationController {
         );
     }
 
-    /// シェルの「新規作成」テンプレートからカレントフォルダーへファイルを作る（#884）。
+    /// Creates a file in the current folder from the shell's "New" templates (#884).
     ///
-    /// `menu_index` は [`shell_new::templates`](crate::infrastructure::shell_new::templates) に
-    /// おける位置（サブメニューは同じ並びの先頭 n 件を載せるので、メニュー上の位置と一致する）。
-    /// 生成名は Explorer 準拠で、衝突時は `(2)`, `(3)` … と送る（[`Self::unique_template_name`]）。
+    /// `menu_index` is the position in
+    /// [`shell_new::templates`](crate::infrastructure::shell_new::templates) (the submenu carries
+    /// the first n entries of the same order, so it matches the position on the menu). The
+    /// generated name follows Explorer, and on a collision moves on to `(2)`, `(3)` …
+    /// ([`Self::unique_template_name`]).
     ///
-    /// テンプレートの実体はローカルのファイルシステムへ直接書くため、カレントがローカルの物理
-    /// フォルダーでなければ作れない。非ローカルではメニューにテンプレートを並べないが、メニューを
-    /// 開いたあとにペインが変わることもあるのでここでも判定する（`.lnk` 作成 #882 と同じ扱い）。
+    /// The template's entity is written directly to the local file system, so it cannot be created
+    /// unless the current folder is a local physical folder. The menu does not list templates for
+    /// non-local locations, but the pane can also change after the menu is opened, so it is judged
+    /// here too (the same handling as `.lnk` creation #882).
     pub fn handle_create_from_template(state: &mut WindowState, menu_index: usize) {
         use crate::presentation::components::toast_notification::ToastOptions;
 
@@ -2195,10 +2430,11 @@ impl FileOperationController {
         let pane = &state.ui.pane_manager.panes[active_idx];
         let active_fs = pane.get_current_fs();
         let current_path = pane.get_current_path().fs_boundary_path();
-        // 一意名を投入前に確定させる（生成パスを決定的にして Undo が対象を特定できるようにする。
-        // #541）。テンプレート作成は直前の `local_physical_dest_ok` でローカル実体フォルダーに
-        // 限定済みで、`exists` はローカルの syscall のため UI スレッドで解決してよい
-        // （クラウドで同期 HTTP になる新規ファイル作成はジョブ側へ移した。#1079）。
+        // Fix the unique name before submission (making the generated path deterministic so that
+        // Undo can identify the target; #541). Template creation is already limited to a local real
+        // folder by the preceding `local_physical_dest_ok`, and `exists` is a local syscall, so it
+        // may be resolved on the UI thread (new file creation, which becomes synchronous HTTP on
+        // the cloud, was moved to the job side; #1079).
         let name = {
             let fs = active_fs.clone();
             let parent = current_path.clone();
@@ -2221,18 +2457,19 @@ impl FileOperationController {
         Self::with_job_manager_recorded(state, Some(record), |jm| {
             jm.request_create_from_template(template, created)
         });
-        // 一覧に現れ次第その場編集へ入る（#899 経由）。Explorer の「新規作成」と同じ操作感で、
-        // 生成直後に名前を打ち換えられる。
+        // Enter the edit in place as soon as it appears in the list (via #899). With the same feel
+        // as Explorer's "New", the name can be retyped right after creation.
         state.ui.pane_manager.panes[active_idx]
             .active_tab_mut()
             .pending_inline_rename = Some(PendingInlineEdit::by_name(name));
     }
 
-    /// テンプレート作成（#884）の Undo/Redo レコードを組み立てる。
+    /// Builds the Undo/Redo record of template creation (#884).
     ///
-    /// **`CreateKind::File` にしてはいけない**。あちらの Redo は空ファイルの作成なので、
-    /// `.zip`（`Data`）や Office のひな形（`FileName`）が Undo → Redo で 0 バイトに化ける
-    /// （PR #1067 レビュー P1）。テンプレートは値なのでそのまま記録に持てる。
+    /// **It must not be made `CreateKind::File`.** The Redo of that one creates an empty file, so a
+    /// `.zip` (`Data`) or an Office template (`FileName`) would turn into 0 bytes on Undo → Redo
+    /// (PR
+    /// #1067 review P1). The template is a value, so it can be held in the record as is.
     fn template_create_record(
         fs: std::sync::Arc<dyn crate::domain::FileSystem>,
         parent: &std::path::Path,
@@ -2251,11 +2488,12 @@ impl FileOperationController {
         }
     }
 
-    /// テンプレートから作るファイルの一意名を決める（#884）。
+    /// Decides the unique name of a file created from a template (#884).
     ///
-    /// 基底名はレジストリの `ShellNew\ItemName`（`.zip` の「新しい圧縮された (ZIP) フォルダー」等）を
-    /// 優先し、無ければ種別名から「新しい&lt;種別名&gt;」を i18n で組み立てる。連番の付け方は
-    /// [`Self::unique_name_with_stem`]。
+    /// The base name gives priority to the registry's `ShellNew\ItemName` (for `.zip`,
+    /// `新しい圧縮された (ZIP) フォルダー` and the like), and if there is none, builds
+    /// "New &lt;kind&gt;" from the kind name with i18n. How the sequence number is attached is
+    /// [`Self::unique_name_with_stem`].
     fn unique_template_name<F>(
         template: &crate::domain::shell_new::ShellNewTemplate,
         exists: F,
@@ -2266,21 +2504,23 @@ impl FileOperationController {
         Self::unique_name_with_stem(&Self::template_stem(template), &template.extension, exists)
     }
 
-    /// テンプレートから作るファイルの基底名（拡張子なし）。レジストリの `ShellNew\ItemName` を
-    /// 優先し、無ければ種別名から「新しい&lt;種別名&gt;」を組み立てる。ファイル一括作成（#2678）の
-    /// 前置きの既定も同じ規則で決める。
+    /// The base name (without extension) of a file created from a template. Gives priority to the
+    /// registry's `ShellNew\ItemName`, and if there is none, builds "New &lt;kind&gt;" from the
+    /// kind name. The default prefix of bulk file creation (#2678) is decided by the same rule.
     pub(crate) fn template_stem(template: &crate::domain::shell_new::ShellNewTemplate) -> String {
         template.item_name.clone().unwrap_or_else(|| {
             crate::fl!("shellnew-item-name", kind = template.display_name.clone())
         })
     }
 
-    /// `<stem><ext>` を基底に、衝突していれば Explorer と同じく「…… (2)」「…… (3)」と
-    /// **拡張子の手前**へ連番を入れる（末尾に付けると拡張子が変わって関連付けが外れる）。
+    /// Taking `<stem><ext>` as the base, if it collides, puts a sequence number **before the
+    /// extension**, as "... (2)", "... (3)", like Explorer (attaching it at the end would change
+    /// the extension and break the association).
     ///
-    /// i18n に触れない純関数として切り出してある（[`Self::unique_template_name`] は基底名の
-    /// 決め方だけを持つ）。連番規則のテストがグローバルな翻訳ローダーの初期化順に左右されない
-    /// ようにするため——`fl!` はローダー未初期化だとキー文字列を返し、単体実行だけ落ちる。
+    /// It is cut out as a pure function that does not touch i18n ([`Self::unique_template_name`]
+    /// holds only how the base name is decided). This is so that the test of the numbering rule is
+    /// not affected by the initialization order of the global translation loader — `fl!` returns
+    /// the key string when the loader is uninitialized, and only a standalone run fails.
     fn unique_name_with_stem<F>(stem: &str, ext: &str, exists: F) -> String
     where
         F: Fn(&str) -> bool,
@@ -2294,23 +2534,30 @@ impl FileOperationController {
         name
     }
 
-    /// 一覧が更新されたとき、保留していた行（新規作成物 #884 / `Tab` の移動先 #1453）が
-    /// 現れていればその場編集を開始する。
+    /// When the list is updated, starts the edit in place if the row that was held pending (a newly
+    /// created item #884 / the destination of `Tab` #1453) has appeared.
     ///
-    /// 呼ぶのは列挙完了処理（`handle_list_dir_complete`）の**末尾**だけ。一覧が動く経路は他にも
-    /// あるが、そのどれで始めても直後に踏み潰されて編集が消える——実機で確認した:
+    /// It is called only at the **end** of the enumeration-completion handling
+    /// (`handle_list_dir_complete`). There are other routes by which the list moves, but starting
+    /// from any of them gets trampled right after and the edit disappears — confirmed on a real
+    /// machine:
     ///
-    /// - ファイル監視の差分（`apply_fs_events`）は最も早く行を挿すが、続く作成ジョブ完了後の
-    ///   再列挙が `set_model` でモデルごと作り直す。
-    /// - その再列挙の反映直後（`apply_items_to_pane`）も早すぎる。列挙中に保留されていた監視
-    ///   イベントが直後に `apply_fs_events` で適用され、差分がモデルを触って編集を畳む。
+    /// - The differential of the file watch (`apply_fs_events`) inserts the row earliest, but the
+    ///   re-enumeration after the following creation job completes rebuilds the whole model with
+    ///   `set_model`.
+    /// - Right after that re-enumeration is reflected (`apply_items_to_pane`) is also too early.
+    ///   The watch events held pending during the enumeration are applied by `apply_fs_events`
+    ///   right after, and the differential touches the model and folds the edit.
     ///
-    /// 再列挙は作成ジョブの完了時（`refresh_ui_after_op`）に必ず走る。行がまだ無ければ保留値は
-    /// 消費せず、次の再列挙に持ち越す（作成の完了と一覧更新の順序は保証されないため）。
+    /// The re-enumeration always runs when the creation job completes (`refresh_ui_after_op`). If
+    /// the row is not there yet, the pending value is not consumed and is carried over to the next
+    /// re-enumeration (because the order of the creation's completion and the list update is not
+    /// guaranteed).
     ///
-    /// 監視イベントの stat が背景で走っている間も見送る (#1206)。その結果が戻ると差分がモデルを
-    /// 触るので、ここで始めても踏み潰される。stat 完了側（`handle_fs_events_statted`）が差分適用の
-    /// **後**に呼び直す。
+    /// It also waits while the stat of the watch events is running in the background (#1206). When
+    /// that result returns, the differential touches the model, so starting here would also get
+    /// trampled. The stat-completion side (`handle_fs_events_statted`) calls it again **after** the
+    /// differential is applied.
     pub(in crate::presentation::windows::window_state) fn try_begin_pending_inline_rename(
         state: &mut WindowState,
         pane_index: usize,
@@ -2340,23 +2587,24 @@ impl FileOperationController {
         };
         lv.set_selected_item(index);
         lv.ensure_visible(index);
-        // カーソルを合わせるだけの保留（スマートペースト #1367）は編集を始めない。
+        // A pending that only places the cursor (smart paste #1367) does not start an edit.
         let started = pending.edit.then(|| {
             let rows_named_by_path = Self::is_shell_listing(pane.get_current_path());
             Self::start_inline_rename_at(lv.as_ref(), index as usize, rows_named_by_path)
         });
-        // 行は見つかったので、開始できてもできなくても保留は使い切る。残すと次の再列挙で
-        // 何度も編集が始まってしまう。
+        // The row was found, so the pending is used up whether or not the start succeeded. If it
+        // were left, the edit would start over and over at the next re-enumerations.
         if let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) {
             pane.active_tab_mut().pending_inline_rename = None;
         }
-        // 新規作成物が一覧の末尾寄りに並ぶと `ensure_visible` の飛距離が大きい。ビューはこの
-        // プログラム的スクロールを親へ通知しないため、現れた行のロール解決をここで投入する
-        // （#1116）。直前の列挙完了時の seed はスクロール前の可視範囲で投入済み。
+        // When a newly created item lines up near the end of the list, `ensure_visible` jumps a
+        // long way. The view does not notify its parent of this programmatic scroll, so the role
+        // resolution of the row that appeared is submitted here (#1116). The seed at the previous
+        // enumeration completion was submitted for the visible range before the scroll.
         RolesController::update_roles_viewport_for_active_tab(state, pane_index);
         if started.is_some_and(|s| s != InlineRenameStart::Started) {
             log::debug!(
-                "{} のその場編集を開始できなかった（選択のみ）",
+                "Could not start the edit in place for {} (selection only)",
                 pending.name
             );
         }
@@ -2366,50 +2614,57 @@ impl FileOperationController {
         Self::handle_delete_selection(state, window, false);
     }
 
-    /// ごみ箱を経由しない恒久削除（#862、`Shift+Delete` / `Ctrl+D`）。恒久削除を保証できない
-    /// FS（`supports_permanent_delete` が false）では通常削除として扱う。
+    /// Permanent deletion that does not go through the Recycle Bin (#862, `Shift+Delete` /
+    /// `Ctrl+D`). On an FS that cannot guarantee permanent deletion (`supports_permanent_delete` is
+    /// false), it is treated as a normal delete.
     pub fn handle_delete_paths_permanently(state: &mut WindowState, window: HWND) {
         Self::handle_delete_selection(state, window, true);
     }
 
-    /// いまフォーカスのある側の**選択**を対象に削除する。
+    /// Deletes the **selection** on the side that currently has the focus.
     ///
-    /// 対象と FS は [`Self::selection_transfer_sources`] が**項目ごとに一組で**返す
-    /// （#1545 / #1757）。以前は対象だけがフォーカスで切り替わり、FS はアクティブペインの
-    /// カレント固定だったため、ツリーのノードを別 FS へ投げていた。対象 FS が常に確定するので、
-    /// 読み取り専用ガード（#1328）もフォーカスに関係なく適用できる。
+    /// The target and the FS are returned by [`Self::selection_transfer_sources`] **as a pair per
+    /// item** (#1545 / #1757). Previously only the target switched with the focus and the FS was
+    /// fixed to the active pane's current folder, so a tree node was thrown at another FS. Since
+    /// the target FS is always determined, the read-only guard (#1328) can also be applied
+    /// regardless of the focus.
     ///
-    /// **収集は転送と同じ 1 か所**。横断集約一覧（`tag://{id}`, #1318）の行はローカルとクラウドが
-    /// 同居するので、対象は項目ごとに FS を解決しなければならない——それをここで別に書くと、
-    /// `..` の除外やフォーカス行へのフォールバックの規則が 2 か所に散り、片方を直したときに
-    /// もう片方が取り残される（#1753 と同じ型）。削除に宛先は無いので配置は常に
-    /// [`TransferPlacement::Flat`]。
+    /// **The collection is the same single place as for transfers.** The rows of a cross-FS
+    /// aggregated listing (`tag://{id}`, #1318) have local and cloud items living together, so the
+    /// FS must be resolved per item — writing that separately here would scatter rules such as the
+    /// exclusion of `..` and the fallback to the focused row over two places, and when one is fixed
+    /// the other is left behind (the same pattern as #1753). A deletion has no destination, so the
+    /// placement is always [`TransferPlacement::Flat`].
     fn handle_delete_selection(state: &mut WindowState, window: HWND, permanent: bool) {
-        // ごみ箱の項目を消せるのはシェルの `delete` verb だけ（#1600）。`WritableFileSystem` の
-        // 経路（下）は `ShellFileSystem` が `as_writable()` を持たないので必ず警告で返る。
-        // **通常削除も恒久削除もここへ来る**——既にごみ箱にある項目をごみ箱へ送る意味は無く、
-        // Explorer も「削除」1 つだけを出す。
+        // Only the shell's `delete` verb can remove an item in the Recycle Bin (#1600). The
+        // `WritableFileSystem` route (below) always returns with a warning because
+        // `ShellFileSystem` has no `as_writable()`. **Both normal deletion and permanent deletion
+        // come here** — there is no point in sending an item already in the Recycle Bin to the
+        // Recycle Bin, and Explorer too shows only a single "Delete".
         if Self::is_recycle_bin_list_selection(state) {
             Self::delete_recycle_bin_selection(state, window);
             return;
         }
-        // ピンは**登録レコード**で、参照先のフォルダーではない（#1755）。`pinned://` 一覧の行と
-        // ツリーのピンノードを消すのは、そのレコードを消すこと——実体には触らない。
-        // **通常削除も恒久削除もここへ来る**（レコードに「恒久」という段階は無い）。
+        // A pin is a **registration record**, not the folder it refers to (#1755). Deleting a row
+        // of the `pinned://` listing or a pin node of the tree is deleting that record — the real
+        // entity is not touched. **Both normal deletion and permanent deletion come here** (a
+        // record has no "permanent" stage).
         if Self::unpin_selection_if_pin_record(state) {
             LayoutController::restore_focus(state);
             return;
         }
-        // 選択が空なら黙って戻る。**ルート判定より前**に置くこと——空の選択に対して
-        // 「ルートは削除できません」を出さないため（`handle_transfer_paths` と同じ順）。
+        // If the selection is empty, return silently. Put this **before the root check** — so that
+        // "Drives and cloud service roots cannot be deleted" is not shown for an empty selection
+        // (the same order as `handle_transfer_paths`).
         if Self::selection_operation_items(state).is_empty() {
             LayoutController::restore_focus(state);
             return;
         }
-        // 「同期フォルダー」節直下（ツリーのノード・`sync://` 一覧の行）は同期クライアントの
-        // ルートそのもの。消すとクラウド側も全削除になる（#1508 / #2440）。ピン節の
-        // 「Delete＝ピン解除」に慣れた利用者が押す想定で、実階層側の同じフォルダーは従来どおり
-        // （構造判定なので区別できる）。
+        // Directly under the "synced folder" section (a tree node, a row of the `sync://` listing)
+        // is the root of the sync client itself. Deleting it deletes everything on the cloud side
+        // too (#1508 / #2440). It is expected to be pressed by users accustomed to "Delete = remove
+        // pin" in the Pinned section, and the same folder in the real hierarchy is as before (it
+        // can be told apart because the judgment is structural).
         if Self::synced_root_selection(state) {
             crate::presentation::error_notification::ErrorPresenter::post_message(
                 window,
@@ -2419,15 +2674,17 @@ impl FileOperationController {
             LayoutController::restore_focus(state);
             return;
         }
-        // ルート自体は削除できない（#1759）。ドライブ（`C:\`）に加え、クラウドサービスの
-        // ルート（ツリーの「Dropbox」ノード等）とセクション見出しも対象。**転送（#1164）に
-        // 入れた同じ門番を削除にも置く**——ここで止めないと FS へ「親のないパス」がそのまま
-        // 渡り、生の API エラーになる。
+        // A root itself cannot be deleted (#1759). Besides drives (`C:\`), the roots of cloud
+        // services (the "Dropbox" node of the tree, etc.) and section headings are also covered.
+        // **The same gatekeeper put into transfers (#1164) is placed on deletion too** — without
+        // stopping here, a "path with no parent" would be passed to the FS as is and become a raw
+        // API error.
         //
-        // 一覧側で露見していなかったのは疑似ルート一覧（`drives://` 等）のカレント FS が
-        // 読み取り専用で `writable_or_warn` が止めていたからで、**対象がルートだからでは
-        // ない**（＝偶然）。横断集約一覧（`tag://{id}`）の行は項目ごとに実 FS を引くので
-        // その偶然が効かず、ルートを指すキーがあれば実 FS の削除 API まで届く。
+        // The reason it had not surfaced on the list side is that the current FS of a pseudo root
+        // listing (`drives://`, etc.) is read-only and `writable_or_warn` stopped it, **not because
+        // the target is a root** (= a coincidence). The rows of a cross-FS aggregated listing
+        // (`tag://{id}`) look up the real FS per item, so that coincidence does not apply, and if
+        // there is a key that points to a root it reaches the real FS's delete API.
         if Self::selection_contains_root(state) {
             crate::presentation::error_notification::ErrorPresenter::post_message(
                 window,
@@ -2448,15 +2705,17 @@ impl FileOperationController {
         Self::delete_paths_inner(state, sources, tag_keys, window, permanent);
     }
 
-    /// 削除の対象が**ごみ箱の一覧の選択**か（#1600）。
+    /// Whether the target of the deletion is **a selection in the Recycle Bin listing** (#1600).
     ///
-    /// 一覧にフォーカスがあり、かつカレントがごみ箱の文脈のときだけ真。判定は
-    /// [`VirtualPath::is_recycle_bin`] の 1 本に乗るので、ごみ箱の一覧とごみ箱を基点にした
-    /// 検索結果（#1586）で同じ挙動になる——検索結果の行が持つのは `C:\$Recycle.Bin\…` という
-    /// ローカルの物理パスで、**項目側からはごみ箱だと判別できない**（基点を見るしかない）。
+    /// True only when the list has the focus and the current folder is a Recycle Bin context. The
+    /// judgment rides on the single [`VirtualPath::is_recycle_bin`], so the Recycle Bin listing and
+    /// search results based on the Recycle Bin (#1586) behave the same — what the rows of search
+    /// results hold is a local physical path of `C:\$Recycle.Bin\…`, and **from the item side it
+    /// cannot be told to be the Recycle Bin** (only the base can be looked at).
     ///
-    /// ツリーにフォーカスがあるときは偽にする。そのときの対象はツリーのノード（ごみ箱ノード
-    /// そのもの）で、ごみ箱の中の項目ではない。通常経路へ落として実行時ガードに任せる。
+    /// False when the tree has the focus. The target then is the tree node (the Recycle Bin node
+    /// itself), not an item inside the Recycle Bin. It falls to the normal route and is left to the
+    /// runtime guard.
     pub(super) fn is_recycle_bin_list_selection(state: &WindowState) -> bool {
         state.ui.layout_state.last_focused_pane == FocusedPane::ListView
             && state.ui.pane_manager.panes[state.ui.pane_manager.active_pane_index()]
@@ -2464,15 +2723,17 @@ impl FileOperationController {
                 .is_recycle_bin()
     }
 
-    /// 削除の対象が「ピンというレコード」なら解除して真を返す（#1755）。
+    /// If the target of the deletion is "a record called a pin", removes it and returns true
+    /// (#1755).
     ///
-    /// 真を返したら**実体の削除へは進ませない**。解除できた件数は見ない——既に消えている
-    /// ピンを選んでいた（一覧が古い）ときに実フォルダーの削除へ落ちてはいけないので、
-    /// 分岐は「対象がレコードか」だけで決める。
+    /// When it returns true, **it is not allowed to proceed to deleting the real entity**. The
+    /// number that could be removed is not looked at — when a pin that has already disappeared was
+    /// selected (the list is stale), it must not fall through to deleting the real folder, so the
+    /// branch is decided only by "is the target a record".
     ///
-    /// 参照先に触れないので、読み取り専用ガードも確認ダイアログも Undo 履歴も通らない。
-    /// 解除は `^`（トグル）と同じくすぐ戻せるもので、Explorer のクイックアクセスもピン外しに
-    /// 確認を出さない。
+    /// It does not touch the referent, so it passes through neither the read-only guard, nor the
+    /// confirmation dialog, nor the Undo history. Removal can be reversed at once, like `^` (the
+    /// toggle), and Explorer's Quick access too shows no confirmation when removing a pin.
     fn unpin_selection_if_pin_record(state: &mut WindowState) -> bool {
         let Some(paths) = Self::pin_record_selection(state) else {
             return false;
@@ -2481,27 +2742,33 @@ impl FileOperationController {
         true
     }
 
-    /// ツリーにフォーカスがあり、選択ノードが**改名できない疑似ノード**か（#2461）。
+    /// Whether the tree has the focus and the selected node is a **pseudo node that cannot be
+    /// renamed** (#2461).
     ///
-    /// 疑似ノード（セクション見出し・ドライブ・クラウドルート・ピン留め・同期フォルダー項目）の
-    /// 判定は [`TreeController::renamable_selected_tree_node`] そのもの。改名の合流点
-    /// （[`Self::rename_target`]）の拒否と、メニュー・パレットの淡色
-    /// （`CommandContext::unrenamable_tree_target`）が共有する 1 本の述語で、規則を 2 か所に
-    /// 持たない。構造とパスの形だけを見るので FS は引かない（選択が動くたびに通るホットパス, #1266）。
-    /// 選択が無いときも真になるが、そのときは `has_target` が偽で既に淡色。
+    /// The judgment of a pseudo node (section heading, drive, cloud root, pinned, synced-folder
+    /// item) is exactly [`TreeController::renamable_selected_tree_node`]. It is the single
+    /// predicate shared by the refusal at the merge point of rename ([`Self::rename_target`]) and
+    /// the graying of the menu and palette (`CommandContext::unrenamable_tree_target`), so the rule
+    /// is not held in two places. It looks only at the structure and the shape of the path, so it
+    /// does not look up the FS (a hot path that is passed every time the selection moves, #1266).
+    /// It is also true when there is no selection, but then `has_target` is false and it is already
+    /// grayed.
     pub(crate) fn unrenamable_tree_selection(state: &WindowState) -> bool {
         state.ui.layout_state.last_focused_pane == FocusedPane::TreeView
             && TreeController::renamable_selected_tree_node(state).is_none()
     }
 
-    /// 選択が「同期フォルダー」のルートそのものか（#1508 / #2440）。次の 2 つのどちらか。
+    /// Whether the selection is the root of a "synced folder" itself (#1508 / #2440). Either of the
+    /// following two.
     ///
-    /// - ツリーにフォーカスがあり、選択ノードが「同期フォルダー」節直下の行
-    ///   （`is_pinned_section_node` と同じ構造判定）
-    /// - 一覧にフォーカスがあり、アクティブペインのカレントが `sync://`（行は同期クライアントの
-    ///   ルート。`is_cross_fs_listing` に入れたので、改名・移動・削除が届いてしまう）
+    /// - The tree has the focus and the selected node is a row directly under the "synced folder"
+    ///   section (the same structural judgment as `is_pinned_section_node`)
+    /// - The list has the focus and the active pane's current folder is `sync://` (the rows are
+    ///   roots of the sync client. Because it was put into `is_cross_fs_listing`, rename, move and
+    ///   delete would reach them)
     ///
-    /// 削除・条件付き削除・移動・D&D の入口が共有する述語。消す・動かすとクラウド側まで影響する。
+    /// A predicate shared by the entry points of delete, conditional delete, move and D&D. Deleting
+    /// or moving affects even the cloud side.
     pub(crate) fn synced_root_selection(state: &WindowState) -> bool {
         match state.ui.layout_state.last_focused_pane {
             FocusedPane::TreeView => state
@@ -2518,19 +2785,21 @@ impl FileOperationController {
         }
     }
 
-    /// 選択が「ピンというレコード」なら、その正規 URL 群を返す（#1755）。
+    /// If the selection is "a record called a pin", returns its canonical URLs (#1755).
     ///
-    /// 対象は 2 つ——`pinned://` 一覧の選択（複数可）と、ツリーの「ピン留め」セクション直下の
-    /// ノード。**実階層に現れる同じフォルダーは対象外**で、そちらは従来どおり実体の削除。
-    /// ツリー側の判定は右クリックの「ピン留めを解除」と同じ述語を共有する（#1753）。
+    /// There are two targets — the selection of the `pinned://` listing (multiple allowed) and the
+    /// node directly under the tree's "Pinned" section. **The same folder that appears in the real
+    /// hierarchy is out of scope**, and that is, as before, deletion of the real entity. The
+    /// tree-side judgment shares the same predicate as the right-click "Remove Pin" (#1753).
     ///
-    /// 空の `Vec` は「レコードだが対象が無い」（選択なし）で、`None`（レコードではない）とは
-    /// 意味が違う。
+    /// An empty `Vec` means "a record, but no target" (no selection), which differs in meaning from
+    /// `None` (not a record).
     ///
-    /// 一覧側の判定は `is_pinned_root` で、[`is_cross_fs_listing`] **ではない**。合成一覧を
-    /// まとめて扱う述語をここへ持ち込むと、`tag://`（#1318）を足した日に**タグ一覧の削除が
-    /// 黙ってタグ外しへ化ける**——あちらの行はファイル実体なので実体の削除が正しく、必要なのは
-    /// FS 横断削除の器（#1757）のほう。
+    /// The list-side judgment is `is_pinned_root`, **not** [`is_cross_fs_listing`]. If a predicate
+    /// that handles synthetic listings together were brought in here, on the day `tag://` (#1318)
+    /// is added **deleting from a tag listing would silently turn into removing the tag** — the
+    /// rows there are real file entities, so deleting the real entity is correct, and what is
+    /// needed is the container for cross-FS deletion (#1757).
     ///
     /// [`is_cross_fs_listing`]: crate::application::navigator::is_cross_fs_listing
     pub(super) fn pin_record_selection(state: &WindowState) -> Option<Vec<String>> {
@@ -2541,9 +2810,9 @@ impl FileOperationController {
                 if !crate::presentation::utils::is_pinned_root(current) {
                     return None;
                 }
-                // 正規 URL の導出はメニューのラベル判定（`focused_dir_canonical_url`）と同じ
-                // [`item_canonical_url`] に乗せる——表示（「ピン留めを解除」と出るか）と動作を
-                // 同じソースから決める。
+                // The derivation of the canonical URL rides on the same [`item_canonical_url`] as
+                // the menu's label judgment (`focused_dir_canonical_url`) — the display (whether it
+                // says "Remove Pin") and the behavior are decided from the same source.
                 Some(
                     state.ui.pane_manager.panes[idx]
                         .get_selected_file_items()
@@ -2570,26 +2839,30 @@ impl FileOperationController {
         }
     }
 
-    /// ごみ箱の選択項目を恒久削除する（#1600）。
+    /// Permanently deletes the selected items in the Recycle Bin (#1600).
     ///
-    /// **確認ダイアログは自前で出さない**。シェルの `delete` verb が件数入りの確認を出すため
-    /// （`CMIC_MASK_FLAG_NO_UI` を立てても抑止されない、実測）、重ねると同じ問いが 2 回になる。
-    /// [`Self::handle_empty_recycle_bin`] と同じ扱い。
+    /// **It does not show a confirmation dialog of its own.** The shell's `delete` verb shows a
+    /// confirmation with the count (it is not suppressed even by setting `CMIC_MASK_FLAG_NO_UI`,
+    /// measured), so stacking one would ask the same question twice. The same handling as
+    /// [`Self::handle_empty_recycle_bin`].
     ///
-    /// 同期実行なのは [`Self::handle_restore_items`] と同じ理由——シェルの確認がモーダルで
-    /// 出ている間、利用者は他の操作をしない。
+    /// It runs synchronously for the same reason as [`Self::handle_restore_items`] — while the
+    /// shell's confirmation is shown modally, the user does no other operation.
     ///
-    /// [取り消し](Self::submit_delete)の履歴には**記録だけを積む**（恒久削除なので戻せない。
-    /// #1765）。積むのは実体が消えたと確かめられたときだけで、シェルの確認をキャンセルした
-    /// ときは積まない——キャンセルでも `InvokeCommand` は `Ok` を返すので、戻り値ではなく
-    /// 実績（[`DeleteOutcome::deleted_any`]）で決める。積まないと直後の `Z` が一つ前の
-    /// 無関係な操作を取り消し、積みすぎると何もしていない操作で `Z` が塞がれる。
+    /// Into the [Undo](Self::submit_delete) history it **pushes only a record** (it is a permanent
+    /// deletion and cannot be reverted, #1765). It is pushed only when it has been confirmed that
+    /// the real entity was deleted, and not when the shell's confirmation was canceled — even on a
+    /// cancel `InvokeCommand` returns `Ok`, so it is decided by the results
+    /// ([`DeleteOutcome::deleted_any`]) rather than the return value. If it is not pushed, the `Z`
+    /// right after would undo the previous unrelated operation, and if pushed too much, `Z` would
+    /// be blocked by an operation that did nothing.
     ///
     /// [`DeleteOutcome::deleted_any`]: crate::domain::file_system::DeleteOutcome::deleted_any
     fn delete_recycle_bin_selection(state: &mut WindowState, window: HWND) {
         let paths = Self::get_selected_paths(state);
         if paths.is_empty() {
-            // `..` にカーソルがあるだけの状態がここへ来る（[`Self::handle_restore_items`] と同じ）。
+            // The state where the cursor is only on `..` comes here (the same as
+            // [`Self::handle_restore_items`]).
             LayoutController::restore_focus(state);
             return;
         }
@@ -2600,8 +2873,9 @@ impl FileOperationController {
         if let Some(shell_fs) = active_fs.as_shell_actionable() {
             let (outcome, result) =
                 shell_fs.delete_recycle_bin_items(&paths, Some(window.0 as isize));
-            // **記録はエラー通知より先**。通知はモーダルになりうるので、実績を先に確定させる
-            // （一部が見つからず `Err` でも、消えた分は履歴へ載せる。#1764 と同じ理由）。
+            // **Record before the error notification.** The notification can become modal, so the
+            // results are fixed first (even if some were not found and it is `Err`, what was
+            // deleted goes into the history; the same reason as #1764).
             if outcome.deleted_any {
                 UndoController::record_forward_opaque(state, file_op::DELETE_ITEMS);
             }
@@ -2613,18 +2887,21 @@ impl FileOperationController {
             }
         }
 
-        // 同期実行の後始末（完了通知を持たない経路）。[`Self::handle_restore_items`] と同じ。
+        // Cleanup of the synchronous run (a route with no completion notification). The same as
+        // [`Self::handle_restore_items`].
         Self::refresh_ui_after_op(state, window, None);
     }
 
-    /// 削除する FS を**明示して**削除する。
+    /// Deletes with the FS to delete from **made explicit**.
     ///
-    /// [`handle_delete_selection`](Self::handle_delete_selection) は「いまの選択」から対象と FS を
-    /// 導くが、対象を集めてから削除するまでに時間が空く経路（重複ファイル検索 #879 の
-    /// 走査 → 結果ダイアログ）では、その間にペインが別の場所（別 FS）へ移りうる。集めたときの
-    /// FS で消さなければ、別の FS に対して同じパスを消しにいくことになる。
-    /// この入口はごみ箱送り（`permanent = false`）でしか呼ばれず `Forget` は組まれない。
-    /// 恒久削除で呼ぶなら対象を集めた側でキーも集める（#2069）。
+    /// [`handle_delete_selection`](Self::handle_delete_selection) derives the target and the FS
+    /// from "the current selection", but on a route where time passes between gathering the targets
+    /// and deleting (the scan of duplicate file search #879 → the result dialog), the pane can move
+    /// to another place (another FS) in the meantime. Unless it is deleted with the FS at the time
+    /// of gathering, it would try to delete the same path on a different FS. This entry point is
+    /// called only for sending to the Recycle Bin (`permanent = false`), and `Forget` is not built.
+    /// If it is called for permanent deletion, the side that gathers the targets must gather the
+    /// keys too (#2069).
     pub fn handle_delete_paths_with_fs(
         state: &mut WindowState,
         items: Vec<(PathBuf, String)>,
@@ -2642,8 +2919,8 @@ impl FileOperationController {
         );
     }
 
-    /// 削除の実体。`sources` は項目ごとに**その項目自身の FS** を持つ（#1757。呼び出し口が
-    /// 対象と FS を一組で決める）。
+    /// The substance of deletion. `sources` carries, per item, **that item's own FS** (#1757; the
+    /// caller decides the target and the FS as a pair).
     fn delete_paths_inner(
         state: &mut WindowState,
         sources: Vec<TransferSource>,
@@ -2651,48 +2928,56 @@ impl FileOperationController {
         window: HWND,
         permanent: bool,
     ) {
-        // `..`（`ParentDir`）を落とす。`..` の `FileItem` は **path が親フォルダー自身**なので、
-        // 通すとカレントの親フォルダーを削除してしまう。選択経由の対象は
-        // [`Pane::get_selected_file_items`] が中央で落とす（#1274）が、この関数は重複ファイル
-        // 検索（#879）の結果ダイアログからも呼ばれる——**選択とは別のソース**なので中央の
-        // フィルターが効かない。恒久削除（#862）はごみ箱にも残らず取り返しがつかないため、
-        // 別ソースの経路にもガードを残す。この層に届くのは `TransferSource`（パス・表示名・
-        // 出所 FS）だけで種別の印を持たないため、判定は名前で行う。
+        // Drop `..` (`ParentDir`). The `FileItem` of `..` has **its path as the parent folder
+        // itself**, so letting it through would delete the current folder's parent. Targets via the
+        // selection are dropped centrally by [`Pane::get_selected_file_items`] (#1274), but this
+        // function is also called from the result dialog of duplicate file search (#879) — **a
+        // source different from the selection**, so the central filter does not apply. A permanent
+        // deletion (#862) does not even remain in the Recycle Bin and cannot be taken back, so the
+        // guard is kept on the other-source route too. What reaches this layer is only
+        // `TransferSource` (path, display name, source FS) and it carries no mark of the kind, so
+        // the judgment is made by the name.
         let sources: Vec<TransferSource> = sources.into_iter().filter(|s| s.name != "..").collect();
         if sources.is_empty() {
             LayoutController::restore_focus(state);
             return;
         }
 
-        // 読み取り専用の場所（アーカイブ等）では消せない（#1328）。**確認ダイアログより前**に
-        // 弾く——通してしまうと「削除しますか」に答えたあとでジョブが失敗する。
+        // Nothing can be deleted in a read-only place (an archive, etc.) (#1328). Reject **before
+        // the confirmation dialog** — if let through, the job would fail after the user answered
+        // "Are you sure you want to delete".
         //
-        // 判定は**項目ごとの FS**で、1 つでも書き込み不可なら選択全体を拒否する（#1644 の
-        // move と同じ規則, #1757）。「消せる項目だけ消す」にはしない——利用者が選んだ集合と
-        // 実際に消えるものがずれる。
+        // The judgment is by **the FS of each item**, and if even one is not writable the whole
+        // selection is refused (the same rule as the move of #1644, #1757). We do not make it
+        // "delete only the deletable items" — the set the user chose and what is actually deleted
+        // would diverge.
         if !Self::sources_writable_or_warn(state, &sources) {
             return;
         }
 
-        // 恒久削除を保証できない FS では通常削除へ倒す（#862）。OneDrive / SharePoint / Box /
-        // Dropbox の削除はサーバー側のごみ箱行きで復元できてしまうため、そのまま恒久削除として
-        // 扱うと UI が「元に戻せません」と嘘をつき、Undo 文脈も無駄に捨てることになる。
+        // On an FS that cannot guarantee permanent deletion, fall to normal deletion (#862).
+        // Deleting on OneDrive / SharePoint / Box / Dropbox goes to the server-side trash and can
+        // be restored, so treating it as a permanent deletion as is would make the UI lie with
+        // "This cannot be undone", and would also needlessly discard the Undo context.
         //
-        // **1 つでも保証できない FS が混ざれば選択全体を通常削除へ倒す**（#1757）。利用者が
-        // 答える確認は 1 つなので、判定も 1 つに倒す——項目ごとに分けると、「元に戻せません」と
-        // 答えたのに一部だけ戻せる（あるいはその逆）ことになる。
+        // **If even one FS that cannot guarantee it is mixed in, the whole selection falls to
+        // normal deletion** (#1757). The confirmation the user answers is one, so the judgment also
+        // falls to one — if split per item, only some could be restored (or the reverse) even
+        // though the user answered "This cannot be undone".
         let permanent = permanent
             && sources.iter().all(|s| {
                 s.fs.as_writable()
                     .is_some_and(|w| w.supports_permanent_delete())
             });
 
-        // ごみ箱へ送れない項目（異常名。#1706）は、ごみ箱送りの対象から**外す**。
+        // Items that cannot be sent to the Recycle Bin (abnormal names, #1706) are **removed** from
+        // the targets of sending to the Recycle Bin.
         //
-        // 選択全体を恒久削除へ倒すことはしない——「ごみ箱へ移動しますか」に答えた利用者に
-        // 対して、戻せない削除を巻き添えでするのは答えた問いと違う。外した分は次の一手
-        // （`Shift+Delete`）ごとトーストで知らせる。恒久削除ならこの経路は通らないので、
-        // 異常名も含めてそのまま消せる。
+        // We do not drop the whole selection to permanent deletion — for a user who answered "Move
+        // to the Recycle Bin?", doing an irreversible deletion as collateral differs from the
+        // question they answered. What was removed is told by a toast together with the next move
+        // (`Shift+Delete`). A permanent deletion does not pass through this route, so abnormal
+        // names too can be deleted as they are.
         let sources = if permanent {
             sources
         } else {
@@ -2707,26 +2992,31 @@ impl FileOperationController {
 
         let names: Vec<String> = sources.iter().map(|s| s.name.clone()).collect();
 
-        // 確認を出すかは設定で決まる（#1484）。**既定は通常削除・恒久削除とも出す＝現行挙動**で、
-        // ここは確認を**減らす**側のトグルになる（コピー / 移動は逆で、既定 off から増やす）。
+        // Whether to show the confirmation is decided by the settings (#1484). **The default is to
+        // show it for both normal and permanent deletion = the current behavior**, so this is a
+        // toggle on the side that **reduces** confirmations (copy / move are the opposite,
+        // increasing from the default off).
         //
-        // 判定は `permanent` を倒したあと——恒久削除を保証できない FS が混ざれば上で通常削除へ
-        // 倒れているので、実際に行う削除の種別で引く。倒す前に引くと、通常削除として実行される
-        // 操作に恒久削除側のトグルが効いてしまう。
+        // The judgment is made after `permanent` has been dropped — if an FS that cannot guarantee
+        // permanent deletion is mixed in, it has already fallen to normal deletion above, so it is
+        // looked up by the kind of deletion actually performed. If looked up before dropping, the
+        // permanent-deletion toggle would apply to an operation executed as a normal deletion.
         //
-        // **ごみ箱の中の恒久削除（#1600）とごみ箱を空にする（#1326）はこの経路を通らない**。
-        // どちらもシェルの `delete` verb / `SHEmptyRecycleBin` が自前の確認を出し、
-        // `CMIC_MASK_FLAG_NO_UI` を立てても抑止できない（実測, #1765）ので、設定で消すことも
-        // できない。
+        // **Permanent deletion inside the Recycle Bin (#1600) and emptying the Recycle Bin (#1326)
+        // do not pass through this route.** In both, the shell's `delete` verb /
+        // `SHEmptyRecycleBin` shows a confirmation of its own and it cannot be suppressed even by
+        // setting `CMIC_MASK_FLAG_NO_UI` (measured, #1765), so it cannot be turned off by the
+        // settings either.
         let op = if permanent {
             ConfirmableOp::PermanentDelete
         } else {
             ConfirmableOp::Delete
         };
-        // 恒久削除は取り消せないため、通常削除とは文言の異なる確認ダイアログを出す（#862）。
-        // ダイアログは**投函して開く**（#1942）——ここは `&mut WindowState` を握った文脈で、
-        // モーダルループを回すと再入した `wnd_proc` が作る借用と重なる。確認が要らない設定
-        // （#1484）ならそのまま投入するので、投函を挟むのは実際に尋ねるときだけ。
+        // A permanent deletion cannot be undone, so a confirmation dialog with wording different
+        // from normal deletion is shown (#862). The dialog is **posted and opened** (#1942) — this
+        // is a context that holds `&mut WindowState`, and running the modal loop would overlap with
+        // the borrow made by the re-entered `wnd_proc`. With the setting that needs no confirmation
+        // (#1484) it is submitted as is, so a post is interposed only when actually asking.
         if state.confirmation_policy().before(op) {
             Self::post_modal(
                 window,
@@ -2743,16 +3033,16 @@ impl FileOperationController {
         Self::submit_confirmed_delete(state, sources, tag_keys, window, permanent);
     }
 
-    /// 削除の確認を出し、承認されたら投入する（[`ModalDialogKind::DeleteConfirm`] の配送先,
-    /// #1942）。
+    /// Shows the delete confirmation and, if approved, submits it (the delivery destination of
+    /// [`ModalDialogKind::DeleteConfirm`], #1942).
     ///
-    /// 借用は 3 区間（`popup_host` と同じ形）。門番はすべて
-    /// [`Self::delete_paths_inner`] で済んでいて、ここに残っているのは「尋ねて、答えを実行に
-    /// つなぐ」ことだけ。
+    /// The borrow is in 3 segments (the same shape as `popup_host`). All gatekeepers are already
+    /// done in [`Self::delete_paths_inner`], and what remains here is only "ask, and connect the
+    /// answer to the execution".
     ///
     /// # Safety
     ///
-    /// UI スレッドから呼ぶこと。`window` はメインウィンドウであること。
+    /// Call from the UI thread. `window` must be the main window.
     pub(crate) unsafe fn open_delete_confirm(
         window: HWND,
         sources: Vec<TransferSource>,
@@ -2761,7 +3051,7 @@ impl FileOperationController {
         tag_keys: TagSourceKeys,
         summary: Option<String>,
     ) {
-        // --- 1. 開く前 ---
+        // --- 1. Before opening ---
         let Some((h_font, dialog_service)) =
             (unsafe { popup_host::state_of(window) }).map(|state| {
                 (
@@ -2772,7 +3062,7 @@ impl FileOperationController {
         else {
             return;
         };
-        // --- 2. モーダル中: 借用ゼロ ---
+        // --- 2. While modal: zero borrows ---
         let confirmed = dialog_service.show_delete_confirm_dialog(
             window,
             &names,
@@ -2780,7 +3070,7 @@ impl FileOperationController {
             permanent,
             summary.as_deref(),
         );
-        // --- 3. 閉じた後 ---
+        // --- 3. After closing ---
         let Some(state) = (unsafe { popup_host::state_of(window) }) else {
             return;
         };
@@ -2791,7 +3081,8 @@ impl FileOperationController {
         Self::submit_confirmed_delete(state, sources, tag_keys, window, permanent);
     }
 
-    /// 承認済みの削除を投入する（確認が要らない設定なら [`Self::delete_paths_inner`] から直接）。
+    /// Submits an approved delete (directly from [`Self::delete_paths_inner`] if the setting needs
+    /// no confirmation).
     fn submit_confirmed_delete(
         state: &mut WindowState,
         sources: Vec<TransferSource>,
@@ -2804,24 +3095,28 @@ impl FileOperationController {
         } else {
             crate::fl!("progress-operation-delete")
         }));
-        // Delete の Undo（#563）。完了時にごみ箱内パスの捕捉結果と突き合わせて Delete レコードを
-        // 確定するため、投入時は元 paths/names を `ForwardDelete` 文脈として登録する。
-        // 恒久削除（#862）は復元できないため `submit_delete` 側で文脈を登録しないが、完了時に
-        // `Opaque` として履歴には積まれる（#1758）。
+        // Undo of Delete (#563). To finalize the Delete record at completion by matching it against
+        // the capture result of the in-Recycle-Bin path, the original paths/names are registered as
+        // the `ForwardDelete` context at submission. A permanent deletion (#862) cannot be
+        // restored, so `submit_delete` does not register the context, but it is still queued into
+        // the history as `Opaque` at completion (#1758).
         Self::submit_delete(state, sources, tag_keys, window, permanent, true);
         LayoutController::restore_focus(state);
     }
 
-    /// ごみ箱へ送れない項目（#1706）を対象から外し、外した分をトーストで知らせる。
+    /// Removes the items that cannot be sent to the Recycle Bin (#1706) from the targets and tells
+    /// what was removed with a toast.
     ///
-    /// 戻り値はごみ箱へ送る対象。全部外れて何も残らなければ `None`（呼び出し側は削除を
-    /// 始めない）。**確認ダイアログより前**に呼ぶこと——「削除しますか」に答えた後で
-    /// 対象が減ると、利用者が承認した内容と実際の操作がずれる。
+    /// The return value is the targets to send to the Recycle Bin. `None` if all were removed and
+    /// nothing remains (the caller does not start the deletion). Call it **before the confirmation
+    /// dialog** — if the targets shrink after the user answered "Are you sure you want to delete",
+    /// what the user approved and the actual operation diverge.
     ///
-    /// 判定は**項目ごとの FS**で行う（#1757）。ごみ箱へ送れるかは FS の実装ごとに違うので、
-    /// 代表 1 つで判定すると、横断集約一覧の選択で別 FS の項目が誤って外れる／通る。
-    /// 書き込み能力を持たない FS の項目はここでは触らない（手前の
-    /// [`Self::sources_writable_or_warn`] が既に弾いている）。
+    /// The judgment is made by **the FS of each item** (#1757). Whether an item can be sent to the
+    /// Recycle Bin differs per FS implementation, so judging with one representative would wrongly
+    /// remove / let through an item of another FS in a selection of a cross-FS aggregated listing.
+    /// Items of an FS without write capability are not touched here (the earlier
+    /// [`Self::sources_writable_or_warn`] has already rejected them).
     pub(super) fn split_off_untrashable(
         window: HWND,
         sources: Vec<TransferSource>,
@@ -2845,23 +3140,28 @@ impl FileOperationController {
         (!trashable.is_empty()).then_some(trashable)
     }
 
-    /// 改名の対象・FS・改名追従（#1319）の出所キー表を一組で決める（#1545 / #2069 / #2114）。
+    /// Decides, as a set, the rename targets, the FS, and the table of source keys for rename
+    /// following (#1319) (#1545 / #2069 / #2114).
     ///
-    /// アクティブペインが横断集約一覧（`pinned://` / `tag://{id}`）を開いていて、かつフォーカスが
-    /// 一覧のときは [`Self::cross_fs_listing_rename_target`] へ委譲する。フォーカス条件を必ず
-    /// 入れるのは [`Self::extract_target`] と同じ理由——横断集約分岐は `pane_selection_entries`
-    /// （一覧固定）で対象を採るため、条件なしだとツリーフォーカス時に一覧のカーソル行を対象に
-    /// してしまう。
+    /// When the active pane has a cross-FS aggregated listing (`pinned://` / `tag://{id}`) open and
+    /// the focus is on the list, it delegates to [`Self::cross_fs_listing_rename_target`]. The
+    /// focus condition is always included for the same reason as [`Self::extract_target`] — the
+    /// cross-FS aggregated branch takes the targets with `pane_selection_entries` (fixed to the
+    /// list), so without the condition it would make the list's cursor row the target when the tree
+    /// has the focus.
     ///
-    /// ツリーにフォーカスがあるとき、疑似ノード（セクション見出し・ドライブ・クラウドルート・
-    /// ピン留め）は改名できない（#1050）。特に**ピン留め項目は実フォルダーのパスを持つ**ため、
-    /// ここで弾かないと [`TreeController::get_tree_selected_boundary_item`] がピンの参照先の
-    /// 実パスを返し、ダイアログ経由で参照先そのものを改名できてしまう。門番は入口
-    /// （[`Self::handle_rename_path`] / [`Self::handle_batch_rename`]）ではなくこの合流点に置く
-    /// ——入口ごとに書くと `R` にはあって一括リネームには無い、が起きる（#2129）。`F2` の
-    /// その場編集（[`Self::handle_inline_rename`]）とも判定を共有し、入口による差を作らない。
+    /// When the tree has the focus, a pseudo node (section heading, drive, cloud root, pinned)
+    /// cannot be renamed (#1050). In particular, **a pinned item carries the path of a real
+    /// folder**, so unless it is rejected here, [`TreeController::get_tree_selected_boundary_item`]
+    /// would return the real path of the pin's referent, and the referent itself could be renamed
+    /// via the dialog. The gatekeeper is placed not at the entry points
+    /// ([`Self::handle_rename_path`] / [`Self::handle_batch_rename`]) but at this merge point —
+    /// written per entry point, it would happen that `R` has it but batch rename does not (#2129).
+    /// The judgment is shared with the edit in place of `F2` ([`Self::handle_inline_rename`]) as
+    /// well, so no difference arises between entry points.
     ///
-    /// それ以外は [`Self::selection_operation_target`] の規約（対象と FS は一組）どおり。
+    /// Everything else follows the convention of [`Self::selection_operation_target`] (target and
+    /// FS are a pair).
     fn rename_target(state: &mut WindowState) -> Result<RenameTarget, RenameRefusal> {
         match state.ui.layout_state.last_focused_pane {
             FocusedPane::ListView => {
@@ -2885,8 +3185,9 @@ impl FileOperationController {
 
         let (items, fs) = Self::selection_operation_target(state)
             .ok_or(RenameRefusal::Unresolvable(SourceResolveFailure::TreeNode))?;
-        // 通常の一覧・ツリーは行の値と改名ジョブへ渡すパスが同じ（横断集約一覧のような
-        // 境界形への落とし込みが要らない）。
+        // For an ordinary list or the tree, the row's value and the path handed to the rename job
+        // are the same (no dropping to boundary form is needed, unlike a cross-FS aggregated
+        // listing).
         let tag_keys = TagController::transfer_tag_keys(
             state,
             items
@@ -2904,13 +3205,16 @@ impl FileOperationController {
         Ok((items, fs, table))
     }
 
-    /// Shell 一覧（`shell:Desktop` 等、ごみ箱を除く）からの改名対象を決める（#2414）。
+    /// Decides the rename targets from a Shell listing (`shell:Desktop`, etc., excluding the
+    /// Recycle Bin) (#2414).
     ///
-    /// ペインの FS は `ShellFileSystem`（`as_writable` を持たない）で、そのまま渡すと改名が断られる。
-    /// 行の `FileItem.path` は実パスなので、転送（#2408）と同じ [`Self::shell_listing_sources`] で
-    /// ローカル FS へ解く。名前は**実名**（パス末尾）——行の表示名は拡張子が落ち、`desktop.ini` の
-    /// 別名にもなるので、改名ダイアログの初期値や衝突判定に使えない。全行が同じローカル FS なので
-    /// [`Self::cross_fs_listing_rename_target`] にある `Scattered` の判定は要らない。
+    /// The pane's FS is `ShellFileSystem` (which has no `as_writable`), and passing it as is would
+    /// get the rename refused. The row's `FileItem.path` is a real path, so it is resolved to the
+    /// local FS by [`Self::shell_listing_sources`], the same as the transfer (#2408). The name is
+    /// the **real name** (the end of the path) — the row's display name drops the extension and can
+    /// also be an alias of `desktop.ini`, so it cannot be used for the initial value of the rename
+    /// dialog or for collision judgment. All rows are on the same local FS, so the `Scattered`
+    /// judgment found in [`Self::cross_fs_listing_rename_target`] is not needed.
     fn shell_listing_rename_target(state: &mut WindowState) -> Result<RenameTarget, RenameRefusal> {
         let items = Self::pane_selection_entries(state);
         if items.is_empty() {
@@ -2923,7 +3227,7 @@ impl FileOperationController {
         }
         let fs = state.services.file_system.clone();
 
-        // タグの出所キー（#2069）。`items` と `sources` は同順・同数。
+        // The source keys of tags (#2069). `items` and `sources` are in the same order and count.
         let tag_keys = TagController::transfer_tag_keys(
             state,
             items
@@ -2951,12 +3255,13 @@ impl FileOperationController {
         Ok((items, fs, table))
     }
 
-    /// 行を改名できない一覧（`pinned://` / `sync://`）のカレントなら、その拒否理由を返す。
+    /// If the current folder is a listing whose rows cannot be renamed (`pinned://` / `sync://`),
+    /// returns its refusal reason.
     ///
-    /// `pinned://` の行は登録レコード（ピン）で実体を改名する意味が未定義、`sync://` の行は
-    /// 同期クライアントのルートそのもので改名するとクラウド側まで影響する（#2440）。
-    /// 一括（[`Self::cross_fs_listing_rename_target`]）と 1 行（[`Self::cross_fs_listing_row_fs`]）で
-    /// 同じ規則を共有する。
+    /// A `pinned://` row is a registration record (a pin) and the meaning of renaming the real
+    /// entity is undefined; a `sync://` row is the root of a sync client itself and renaming it
+    /// would affect even the cloud side (#2440). Batch ([`Self::cross_fs_listing_rename_target`])
+    /// and a single row ([`Self::cross_fs_listing_row_fs`]) share the same rule.
     fn record_row_refusal(current: &VirtualPath) -> Option<RenameRefusal> {
         if crate::presentation::utils::is_pinned_root(current) {
             Some(RenameRefusal::PinnedRow)
@@ -2967,19 +3272,22 @@ impl FileOperationController {
         }
     }
 
-    /// 横断集約一覧（`pinned://` / `sync://` / `tag://{id}`）からの改名対象を決める（#2114）。
+    /// Decides the rename targets from a cross-FS aggregated listing (`pinned://` / `sync://` /
+    /// `tag://{id}`) (#2114).
     ///
-    /// `pinned://` の行は登録レコード（ピン）で、実体を改名する意味が未定義——ツリーの
-    /// ピン留めノード（#1050）と同じく拒否する（`sync://` の行も同様, #2440）。それ以外の行は
-    /// [`Self::cross_fs_listing_sources`]（#1644）で行ごとに実 FS を引き、全行が同一 FS
-    /// （[`is_same_filesystem`]）でなければ拒否する——`request_batch_rename` は FS 1 本を要求し、
-    /// Undo も「1 バッチ＝1 操作」（[`Self::submit_batch_rename`]）なので、複数 FS にまたがる
-    /// 選択を 1 回の改名にまとめられない。
+    /// A `pinned://` row is a registration record (a pin) and the meaning of renaming the real
+    /// entity is undefined — refused, as with the pinned node of the tree (#1050) (a `sync://` row
+    /// likewise,
+    /// #2440). For other rows, the real FS is looked up per row with
+    /// [`Self::cross_fs_listing_sources`] (#1644), and it is refused unless all rows are on the
+    /// same FS ([`is_same_filesystem`]) — `request_batch_rename` requires a single FS, and Undo is
+    /// also "one batch = one operation" ([`Self::submit_batch_rename`]), so a selection spanning
+    /// several FSs cannot be gathered into one rename.
     ///
-    /// 行のパスを `to_string_lossy` → [`VirtualPath::from_string`] で復元しているのは
-    /// [`Self::cross_fs_listing_compress_target`]（#2106）と同じ往復で、**ここでは無損失**——
-    /// この一覧の行は `pinned_folders`（config）／`tags.toml` のキーという UTF-8 の文字列から
-    /// `from_string` で組まれる。
+    /// Restoring the row's path with `to_string_lossy` → [`VirtualPath::from_string`] is the same
+    /// round trip as [`Self::cross_fs_listing_compress_target`] (#2106), and **it is lossless
+    /// here** — the rows of this listing are built with `from_string` from UTF-8 strings that are
+    /// the keys of `pinned_folders` (config) / `tags.toml`.
     fn cross_fs_listing_rename_target(
         state: &mut WindowState,
     ) -> Result<RenameTarget, RenameRefusal> {
@@ -2991,8 +3299,8 @@ impl FileOperationController {
         if items.is_empty() {
             return Err(RenameRefusal::Empty);
         }
-        // 対象の有無を先に見る——ピン 0 件の `pinned://` で押しても、対象が無いのに
-        // 「ピン留めは改名できません」と出さない。
+        // Look at whether there is a target first — even if pressed in a `pinned://` with 0 pins,
+        // "Pinned items cannot be renamed" is not shown when there is no target.
         if let Some(refusal) = Self::record_row_refusal(&current) {
             return Err(refusal);
         }
@@ -3006,8 +3314,9 @@ impl FileOperationController {
             return Err(RenameRefusal::Scattered);
         }
 
-        // タグの出所キー（#2069）は**境界形へ落とす前**の行の値から組む（`selection_sources_inner`
-        // と同じ規約）。`items` と `sources` は同順・同数。
+        // The source keys of tags (#2069) are built from the row's value **before dropping to
+        // boundary form** (the same convention as `selection_sources_inner`). `items` and `sources`
+        // are in the same order and count.
         let tag_keys = TagController::transfer_tag_keys(
             state,
             items
@@ -3035,12 +3344,12 @@ impl FileOperationController {
         Ok((items, first_fs, table))
     }
 
-    /// 改名の対象を決められなかったことを利用者に伝える（#2114）。
+    /// Tells the user that the rename targets could not be decided (#2114).
     ///
-    /// FS を解決できないのは合流点（[`Self::notify_source_resolve_failure`]、#2115）へ、それ以外
-    /// （`Empty` / `PinnedRow` / `Scattered`）は [`RenameRefusal::toast_message`] の文言でトースト
-    /// （`None` なら無音）——[`Self::handle_compress_paths`] / [`Self::handle_extract_paths`] と
-    /// 同じ形。
+    /// An unresolvable FS goes to the merge point ([`Self::notify_source_resolve_failure`], #2115);
+    /// everything else (`Empty` / `PinnedRow` / `Scattered`) is a toast with the wording of
+    /// [`RenameRefusal::toast_message`] (silent for `None`) — the same shape as
+    /// [`Self::handle_compress_paths`] / [`Self::handle_extract_paths`].
     fn refuse_rename(state: &mut WindowState, window: HWND, refusal: RenameRefusal) {
         if let RenameRefusal::Unresolvable(failure) = refusal {
             Self::notify_source_resolve_failure(state, window, &failure);
@@ -3052,13 +3361,16 @@ impl FileOperationController {
         }
     }
 
-    /// 横断集約一覧の 1 行を、実 FS へ解決する（`F2` のその場編集用, #2114）。
+    /// Resolves one row of a cross-FS aggregated listing to its real FS (for the edit in place of
+    /// `F2`,
+    /// #2114).
     ///
-    /// [`Self::cross_fs_listing_sources`] は一覧の**選択全体**を対象にするが、その場編集は
-    /// フォーカス行 1 件だけを見る。`pinned://` / `sync://` の行は拒否し（[`Self::record_row_refusal`]）、それ以外は
-    /// `pane_index` のペインの navigator（[`Self::resolve_fs_in_pane`]）で行の FS を解決する
-    /// ——`ILVN_RENAME_COMMIT` の通知元ペイン（[`Self::commit_inline_rename`]）はアクティブペイン
-    /// とは限らないため、アクティブペイン固定の [`Self::resolve_node_fs`] は使えない。
+    /// [`Self::cross_fs_listing_sources`] targets the **whole selection** of the list, but the edit
+    /// in place looks at only the single focused row. Rows of `pinned://` / `sync://` are refused
+    /// ([`Self::record_row_refusal`]), and for the others the row's FS is resolved with the
+    /// navigator of the pane `pane_index` ([`Self::resolve_fs_in_pane`]) — the notifying pane of
+    /// `ILVN_RENAME_COMMIT` ([`Self::commit_inline_rename`]) is not necessarily the active pane, so
+    /// [`Self::resolve_node_fs`], fixed to the active pane, cannot be used.
     fn cross_fs_listing_row_fs(
         state: &mut WindowState,
         pane_index: usize,
@@ -3081,12 +3393,15 @@ impl FileOperationController {
         Ok((vpath.fs_boundary_path(), fs))
     }
 
-    /// Shell 一覧の 1 行を、改名できる実パスとして検証する（その場編集用, #2414）。
+    /// Validates one row of a Shell listing as a real path that can be renamed (for the edit in
+    /// place,
+    /// #2414).
     ///
-    /// [`Self::shell_listing_sources`] に 1 要素を渡し、`::{GUID}` の行・ごみ箱の内部表現の行を
-    /// [`RenameRefusal::Unresolvable`] で、ドライブ等の根の行を [`RenameRefusal::RootRow`] で断る
-    /// （[`Self::shell_listing_rename_target`] と同じ規則）。返すのは行の実パス。FS はローカル FS
-    /// （`state.services.file_system`）で、呼び出し側が添える。
+    /// Passes one element to [`Self::shell_listing_sources`], and refuses a `::{GUID}` row or a row
+    /// in the Recycle Bin's internal representation with [`RenameRefusal::Unresolvable`], and a
+    /// root row such as a drive with [`RenameRefusal::RootRow`] (the same rule as
+    /// [`Self::shell_listing_rename_target`]). What is returned is the row's real path. The FS is
+    /// the local FS (`state.services.file_system`), which the caller attaches.
     fn shell_listing_row(
         state: &WindowState,
         item: &crate::domain::FileItem,
