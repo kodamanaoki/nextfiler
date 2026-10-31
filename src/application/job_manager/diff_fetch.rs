@@ -23,7 +23,9 @@
 //!
 //! - 開く用（#2880）は、関連付けのアプリで開くための取得。差分用と同じく**読み取り専用**にし、
 //!   SHA-256 は計算しない。一覧がサイズを持たない経路があるので、進捗の総量は取得元の
-//!   `get_item` から引く。
+//!   `get_item` から引く。関連付けのアプリがプログラムやスクリプトをそのまま起動するので、
+//!   読み取り専用にする前に取得元の `fetched_copy_zone` のゾーンで Mark of the Web を付ける
+//!   （#2896。差分用・編集用には付けない）。書けなければコピーを消して失敗させる。
 //!
 //! 完了通知の `op_type` は用途で分ける（`FETCH_FOR_DIFF` / `FETCH_FOR_EDIT` / `FETCH_FOR_OPEN`）。受け取る UI の
 //! 側が違うので、同じ値だと取り違える。
@@ -71,7 +73,8 @@ pub enum FetchPurpose {
     Diff,
     /// 外部エディターで編集する（#1458）。読み取り専用にせず、内容の SHA-256 を返す。
     Edit,
-    /// 関連付けのアプリで開く（#2880）。取得後に読み取り専用にする（差分用と同じ）。
+    /// 関連付けのアプリで開く（#2880）。取得後に Mark of the Web を付け（#2896）、読み取り専用に
+    /// する（差分用と同じ）。
     Open,
 }
 
@@ -92,31 +95,51 @@ impl DiffFetchJob {
         if let Some(parent) = target.dest.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let result = Self::copy_into(target, ctx, report, done_bytes, purpose);
+        let result = Self::copy_into(target, ctx, report, done_bytes, purpose)
+            .and_then(|(written, digest)| Self::finish(target, purpose, digest).map(|()| written));
         match result {
-            Ok((written, digest)) => match purpose {
-                FetchPurpose::Diff | FetchPurpose::Open => {
-                    // 読み取り専用にする。一時ファイルを差分ツールで編集して保存しても元へは戻らない
-                    // ので、保存の時点でツールに止めさせる（WinMerge は上書きするかを尋ねる。属性を
-                    // 画面に出すかはツール次第で、WinMerge は出さない）。
-                    let mut permissions = std::fs::metadata(&target.dest)?.permissions();
-                    permissions.set_readonly(true);
-                    std::fs::set_permissions(&target.dest, permissions)?;
-                    Ok(written)
-                }
-                FetchPurpose::Edit => {
-                    // 編集用は書き込み可能なまま渡す。内容の指紋は、取得が済んだこの時点で確定する。
-                    if let (Some(slot), Some(digest)) = (&target.digest, digest) {
-                        let _ = slot.set(digest);
-                    }
-                    Ok(written)
-                }
-            },
+            Ok(written) => Ok(written),
+            // 後処理（マーク・読み取り専用）の失敗も書きかけと同じに消す。マークの無いコピーを
+            // 残すと、開く経路の外（利用者が一時フォルダーから直接開く）で警告なしに起動する。
             Err(e) => {
                 let _ = std::fs::remove_file(&target.dest);
                 Err(e)
             }
         }
+    }
+
+    /// 書き終えたコピーの後処理（用途ごと）。
+    fn finish(
+        target: &DiffFetchTarget,
+        purpose: FetchPurpose,
+        digest: Option<[u8; 32]>,
+    ) -> Result<(), AppError> {
+        match purpose {
+            FetchPurpose::Diff | FetchPurpose::Open => {
+                // 開く用は関連付けのアプリ（プログラムやスクリプトならそれ自身）が起動するので、
+                // 出所のゾーンで Mark of the Web を付ける（#2896）。読み取り専用のファイルには
+                // ストリームを書けないので、その前に書く。差分用はツールが読むだけで実行しない。
+                if purpose == FetchPurpose::Open
+                    && let Some(zone) = target.fs.fetched_copy_zone(&target.path)
+                {
+                    crate::infrastructure::zone_identifier::write(&target.dest, zone)?;
+                }
+                // 読み取り専用にする。一時ファイルを差分ツールで編集して保存しても元へは戻らない
+                // ので、保存の時点でツールに止めさせる（WinMerge は上書きするかを尋ねる。属性を
+                // 画面に出すかはツール次第で、WinMerge は出さない）。
+                let mut permissions = std::fs::metadata(&target.dest)?.permissions();
+                permissions.set_readonly(true);
+                std::fs::set_permissions(&target.dest, permissions)?;
+            }
+            FetchPurpose::Edit => {
+                // 編集用は書き込み可能なまま渡す（マークも付けない。Office の保護ビューが編集を
+                // 止める）。内容の指紋は、取得が済んだこの時点で確定する。
+                if let (Some(slot), Some(digest)) = (&target.digest, digest) {
+                    let _ = slot.set(digest);
+                }
+            }
+        }
+        Ok(())
     }
 
     fn copy_into(

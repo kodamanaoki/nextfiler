@@ -280,6 +280,74 @@ fn open_fetch_marks_the_copy_read_only_and_reports_its_own_op_type() {
     );
 }
 
+/// 開く用の取得（#2896）は、取得元が答えるゾーンでコピーに Mark of the Web を付け、そのうえで
+/// 読み取り専用にする。マークを付けない／読み取り専用の後に書こうとして失敗する実装だと落ちる。
+/// 取得元はローカル FS なので、答えるのは取得元ファイル自身のマーク。
+#[test]
+fn open_fetch_marks_the_copy_before_making_it_read_only() {
+    use crate::domain::zone_identifier::ZoneId;
+
+    let temp = tempfile::tempdir().unwrap();
+    let src = write(temp.path(), "setup.bat", b"@echo off");
+    crate::infrastructure::zone_identifier::write(&src, ZoneId::Internet).unwrap();
+    let dest = temp.path().join("session").join("setup.bat");
+    let job = DiffFetchJob {
+        targets: vec![target(src, dest.clone(), 9)],
+        purpose: FetchPurpose::Open,
+    };
+
+    let (result, _) = run(&job, &AtomicBool::new(false), &|_| {});
+    assert!(result.is_ok(), "{result:?}");
+
+    assert_eq!(
+        crate::infrastructure::zone_identifier::read(&dest),
+        Some(ZoneId::Internet)
+    );
+    assert!(std::fs::metadata(&dest).unwrap().permissions().readonly());
+}
+
+/// 取得元がゾーンを答えない（`None`）ときは、開く用でもマークを付けない（#2896）。
+#[test]
+fn open_fetch_leaves_no_mark_when_the_source_has_no_zone() {
+    let temp = tempfile::tempdir().unwrap();
+    let src = write(temp.path(), "notes.txt", b"plain");
+    let dest = temp.path().join("session").join("notes.txt");
+    let job = DiffFetchJob {
+        targets: vec![target(src, dest.clone(), 5)],
+        purpose: FetchPurpose::Open,
+    };
+
+    let (result, _) = run(&job, &AtomicBool::new(false), &|_| {});
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(crate::infrastructure::zone_identifier::read(&dest), None);
+}
+
+/// 差分用・編集用のコピーには、取得元にマークがあっても付けない（#2896）。ツールは実行せず、
+/// 編集用は Office の保護ビューが編集を止める。用途の判定が漏れると落ちる。
+#[test]
+fn diff_and_edit_fetches_are_not_marked() {
+    use crate::domain::zone_identifier::ZoneId;
+
+    for purpose in [FetchPurpose::Diff, FetchPurpose::Edit] {
+        let temp = tempfile::tempdir().unwrap();
+        let src = write(temp.path(), "doc.txt", b"text");
+        crate::infrastructure::zone_identifier::write(&src, ZoneId::Internet).unwrap();
+        let dest = temp.path().join("session").join("doc.txt");
+        let job = DiffFetchJob {
+            targets: vec![target(src, dest.clone(), 4)],
+            purpose,
+        };
+
+        let (result, _) = run(&job, &AtomicBool::new(false), &|_| {});
+        assert!(result.is_ok(), "{purpose:?}: {result:?}");
+        assert_eq!(
+            crate::infrastructure::zone_identifier::read(&dest),
+            None,
+            "{purpose:?} のコピーにマークが付いた"
+        );
+    }
+}
+
 /// 開く用は一覧のサイズを持たない経路があり `size: 0` で来る。進捗の総量は取得元の
 /// `get_item` から取る。引かないと総量が 0 のままで落ちる。
 #[test]
