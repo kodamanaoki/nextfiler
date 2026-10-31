@@ -173,6 +173,61 @@ dialog opens with the values filled in, the path as the base path.
 - A cancelled upload can leave the part already sent on the server as an incomplete file; delete
   it, or copy the file again.
 
+### S3
+
+With "Connect to S3 Storage...", enter the following and sign in with an access key (there is no
+anonymous access):
+
+- **Endpoint** — the host name of the service. You can paste the whole endpoint URL from the
+  service's console: the `https://` and anything after the host name are dropped, and a `:port` is
+  taken into the port. The `http://` or `https://` you paste does not change "Use HTTPS
+  (recommended)": for a server without HTTPS (often MinIO), turn the box off yourself, or the
+  connection fails with a connection error.
+- **Port** — 443 with "Use HTTPS (recommended)", or 80 without it, if left empty.
+- **Region** — `us-east-1` if left empty.
+- **Bucket / path** — where to start. Leave it empty to start from the list of buckets.
+- **Access key ID** and **Secret access key**.
+
+| Service | Endpoint | Region |
+| --- | --- | --- |
+| Amazon S3 | `s3.<region>.amazonaws.com` | the bucket's region, for example `ap-northeast-1` |
+| Wasabi | `s3.<region>.wasabisys.com` | that region |
+| Cloudflare R2 | `<account id>.r2.cloudflarestorage.com` | `auto` |
+| MinIO or your own server | its host name and port | as the server requires; for a server without HTTPS, turn off "Use HTTPS (recommended)" |
+
+On Amazon S3 the region must be the one the bucket is in: with a wrong region every operation
+fails, and connecting shows an error that tells you to check the region.
+
+You can also type an address such as `s3://AKIAEXAMPLE@s3.ap-northeast-1.amazonaws.com/my-bucket`
+(or `s3http://` for plain HTTP) in the address bar. **`s3://` is the HTTPS one**, the other way
+round from FTP and WebDAV. If that endpoint is not registered yet, the dialog opens with the values
+filled in. You can register several access keys for one endpoint; put the access key ID in the
+address to choose one (with only one registered, it can be left out).
+
+- A key limited to one bucket can be registered by entering that bucket in "Bucket / path". With
+  it left empty, the key must be allowed to list buckets (`s3:ListAllMyBuckets`).
+- The server's certificate is checked by Windows, and NextFiler shows no fingerprint prompt. An
+  HTTPS server with a self-signed certificate or one from a private CA that Windows does not trust
+  cannot be used; use plain HTTP (`s3http://`) for it.
+- With "Save credentials", the secret access key and the region are saved encrypted. Without it,
+  you go through the dialog again after restarting the app, entering the region again too.
+- "Edit" in "Manage Connections..." does not remember the region, the secret access key or the
+  path. The region goes back to `us-east-1`, so enter it again.
+- Copying or moving within the same connection is done on the server, without downloading the
+  data. Moving and renaming are "copy, then delete", so a large folder takes time.
+- Deleting is permanent on the server. A normal delete sets the items aside in Virtual Trash and
+  can be undone, as for SFTP. Older versions kept by a bucket with versioning are not visible from
+  NextFiler.
+- Buckets cannot be created, deleted or renamed; use the AWS console or CLI.
+- Times and attributes cannot be changed, and a copy gets a new modified time.
+- Opening a file with `Enter` opens a read-only temporary copy, as for SFTP. To change a file and
+  send it back from NextFiler, use *Edit* (`E`).
+- A file and a folder with the same name (an object `foo` and objects under `foo/`) are both shown,
+  but copying, moving and deleting them is refused.
+- When an upload is cancelled, the file that was being sent is not left half-written, and a file of
+  the same name that was already there is not damaged. Files that had finished before the cancel
+  stay.
+
 ### Seafile
 
 With "Connect to Seafile...", enter the server name, the user name (email address) and the password.

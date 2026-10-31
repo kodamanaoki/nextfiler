@@ -648,7 +648,7 @@ server-side change watching are outside the initial scope (separate Issues if ne
 
 ### S3 / S3-compatible (#407) mapping
 
-Implemented (`infrastructure/s3_filesystem/`). **It is not put on any of the three foundations, and `FileSystem` /
+Implemented (`infrastructure/s3_filesystem/`); the full specification is [S3](../specs/filesystem/s3.md). **It is not put on any of the three foundations, and `FileSystem` /
 `WritableFileSystem` are implemented directly.** The reasons are the same type as for WebDAV, and in addition the authentication method is decisive:
 
 - ①'s `CloudProvider` presupposes "**OAuth + REST-JSON + cursor paging**", and `CloudHttp` carries around
