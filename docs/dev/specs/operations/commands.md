@@ -2414,372 +2414,446 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
     in different folders can be renamed together. A row of `pinned://` is not a target. For details, see
     [Rename](#リネーム).
 
-#### 新規フォルダー作成
+#### New Folder
 
-- **動作**: 現在のフォルダーに新しいフォルダーを作成する。
-- **詳細**:
-  - フォルダー名を入力するダイアログが表示される。
-  - フォルダー名が空の場合、何もしない。
-  - フォルダー名が既に存在する場合、エラーメッセージを表示する。
-  - **複数のフォルダーを一度に作れる**（#1365）。詳細は[一括作成](#一括作成)。
-  - 管理者の権限が要る場所では、Windows の「対象のフォルダーへのアクセスは拒否されました［続行］」を
-    経て UAC で昇格して作れる（#2344）。詳細は [UAC 昇格](elevation.md#7-new-folder--new-file)。
-  - **一覧に選択があるとき**は「選択項目をこのフォルダーへ移動する」チェックボックスが 1 行
-    現れる。詳細は[選択項目を新しいフォルダーへ移動](#選択項目を新しいフォルダーへ移動)。
-  - 「作成後にこのフォルダーを開く」チェックボックスが 1 行**常に**現れる。詳細は
-    [作成したフォルダーへ進入](#作成したフォルダーへ進入)。
-  - [読み取り専用の場所](#読み取り専用の場所)では実行できない。メニュー項目は淡色になり、キー割当
-    から呼んだ場合は入力ダイアログを出す前に警告トーストで返す。検索結果・タグの一覧など、実体を
-    持たない合成ビューでも同じく実行できない（#2256）。
+- **Behavior**: Creates a new folder in the current folder.
+- **Details**:
+  - A dialog for entering the folder name is shown.
+  - If the folder name is empty, nothing is done.
+  - If the folder name already exists, an error message is shown.
+  - **Multiple folders can be created at once** (#1365). For details, see [Bulk Creation](#一括作成).
+  - In a place that requires administrator permission, the folder can be created by elevating with UAC
+    after Windows' "Access to the destination folder was denied [Continue]" (#2344). For details, see
+    [UAC elevation](elevation.md#7-new-folder--new-file).
+  - **When the list has a selection**, one row with the checkbox "Move the selected items into it"
+    appears. For details, see [Move Selection to New Folder](#選択項目を新しいフォルダーへ移動).
+  - One row with the checkbox "Open the new folder after creating it" appears **always**. For details,
+    see [Enter the Created Folder](#作成したフォルダーへ進入).
+  - It cannot be executed in a [read-only location](#読み取り専用の場所). The menu item is grayed out,
+    and when it is called from a key assignment, it returns with a warning toast before the input
+    dialog is shown. It likewise cannot be executed in a synthetic view that has no entity of its
+    own, such as search results or a tag list (#2256).
 
-#### 一括作成
+#### Bulk Creation
 
-- **動作**: 入力欄に区切りを含めると、複数のフォルダーや階層をまとめて作る（#1365）。
-- **書き方**:
-  - `|` と改行が**項目**の区切り、`\` と `/` が**階層**の区切り。`2024|2025\Q1\a` は
-    `2024`・`2025`・`2025\Q1`・`2025\Q1\a` を作る。
-  - 入力欄は 1 行なので、**改行を含むテキストを貼り付けると ` | ` 区切りの 1 行へ畳んで入る**
-    （各行の前後の空白と空行は捨てる）。改行を含まない貼り付けは通常どおり。
-  - 項目・階層の前後の空白、空の項目、大文字小文字だけが違う重複は捨てる。
-  - 区切りで始まる絶対パス・ドライブ指定・`.` / `..`・作れない名前を含む入力は、
-    **何も作らずに**警告トーストで知らせる。
-  - **区切りを 1 つも含まない入力は従来どおり**そのまま 1 つのフォルダー名として FS へ渡す
-    （作れる名前の判定は FS に任せる。クラウドで使える記号を新たに弾かないため）。
-  - 区切りを含む入力の名前は、作成先の FS を問わず **Windows で作れる名前**に限る（`?` `:` 等を
-    含む名前は、クラウドや SFTP では作れても一括作成では受け付けない）。
-- **作り方**:
-  - 段ごとに既にあるかを確かめ、無い段だけを作る。**既にあるフォルダーはスキップ**して中へ進む。
-    同じ名前のファイルがある項目と、作成に失敗した項目はその項目だけを失敗にして残りを続ける
-    （作れた分は巻き戻さない）。
-  - 完了時に、作成数・スキップ数（あれば）・失敗数と最初の失敗の理由をトーストで知らせる。
-  - バックグラウンドのジョブで作る（クラウドでも UI を止めない）。次の段の親には、作成が返した
-    実パスを使う（id ベースのクラウドでも階層を作れる）。
-- **取り消し**: 1 回の一括作成が 1 操作。Undo は**この操作で新しく作った最上位のフォルダー**だけを
-  ごみ箱へ送り、既にあったフォルダーには触れない。Redo は同じ入力で作り直す（既にあるものは
-  スキップ）。Redo で新しく作った段は前回と違いうるので、次の Undo の対象は Redo の結果から
-  決め直す。取り消せるのはローカルだけ（[新規フォルダー作成](#新規フォルダー作成)と同じ）。
-- **他のチェックボックスとの組み合わせ**:
-  - 項目が 1 つ（`a\b\c` のような階層を含む）なら「移動」「開く」が効き、宛先は**末端**の
-    フォルダー（既にあっても可）。作り方は上と同じく段ごとで、取り消しも新しく作った段だけ。
-  - 項目が 2 つ以上なら「作成後にこのフォルダーを開く」は無視する（どこへ入るかが決まらない）。
-    「選択項目を移動」にチェックがあると、移動先が決まらないので**何も作らずに**警告トーストで知らせる。
-- **構造の複製**: [フォルダー構造のコピー](#フォルダー構造のコピー)でコピーしたテキストを
-  別の場所でこの入力欄へ貼り付けると、同じフォルダー構成が作られる。
+- **Behavior**: When the input field contains separators, multiple folders or hierarchies are created
+  together (#1365).
+- **Notation**:
+  - `|` and a line break separate **items**, and `\` and `/` separate **levels**. `2024|2025\Q1\a`
+    creates `2024`, `2025`, `2025\Q1` and `2025\Q1\a`.
+  - The input field is a single line, so **when text containing line breaks is pasted, it is folded
+    into a single line delimited by ` | `** (whitespace around each line and empty lines are dropped).
+    Pasting text without line breaks works as usual.
+  - Whitespace around an item or a level, empty items, and duplicates that differ only in case are
+    dropped.
+  - An input that contains an absolute path starting with a separator, a drive specification, `.` /
+    `..`, or a name that cannot be created is reported with a warning toast, **without creating
+    anything**.
+  - **An input that contains no separator at all behaves as before**: it is passed to the file system
+    as it is, as a single folder name (whether the name can be created is left to the file system, so
+    that symbols usable on the cloud are not newly rejected).
+  - The names in an input that contains separators are limited to **names that can be created on
+    Windows**, regardless of the file system of the destination (a name containing `?` `:` etc. can be
+    created on the cloud or SFTP but is not accepted by bulk creation).
+- **How it creates**:
+  - It checks level by level whether the folder already exists, and creates only the levels that do
+    not exist. **An existing folder is skipped** and the process goes into it. An item for which a
+    file of the same name exists, and an item whose creation fails, fail only that item and the rest
+    continue (what could be created is not rolled back).
+  - On completion, a toast reports the created count, the skipped count (if any), the failed count and
+    the reason for the first failure.
+  - It is created by a background job (the UI is not blocked even on the cloud). The parent of the
+    next level is the real path that the creation returned (so hierarchies can be created even on
+    id-based clouds).
+- **Undo**: One bulk creation is one operation. Undo sends only **the topmost folders newly created by
+  this operation** to the Recycle Bin and does not touch folders that already existed. Redo creates
+  again with the same input (existing ones are skipped). The levels newly created by Redo may differ
+  from the previous time, so the target of the next Undo is decided anew from the result of Redo. Only
+  local creation can be undone (the same as [New Folder](#新規フォルダー作成)).
+- **Combination with the other checkboxes**:
+  - If there is one item (including a hierarchy such as `a\b\c`), "Move" and "Open" take effect, and
+    the destination is the **leaf** folder (it may already exist). The way of creating is the same as
+    above, level by level, and Undo covers only the newly created levels.
+  - If there are two or more items, "Open the new folder after creating it" is ignored (where to enter
+    is not determined). If "Move the selected items" is checked, the destination is not determined, so
+    a warning toast reports it **without creating anything**.
+- **Duplicating a structure**: When the text copied by
+  [Copy Folder Structure (Relative Paths)](#フォルダー構造のコピー) is pasted into this input field at
+  another location, the same folder structure is created.
 
-#### 作成したフォルダーへ進入
+#### Enter the Created Folder
 
-- **動作**: [新規フォルダー作成](#新規フォルダー作成)でフォルダーを作った直後に、そのフォルダーを
-  開く。作ってすぐ中で作業を始める流れが 1 手短くなる。
-- **入口**: [新規フォルダー作成](#新規フォルダー作成)のダイアログのチェックボックス
-  「作成後にこのフォルダーを開く」だけ。専用コマンドもキー割当も持たない。
-- **詳細**:
-  - チェックボックスは**選択の有無に依らず常に現れる**。中で作業を始めたいかどうかは、いま何が
-    選ばれているかと関係が無いため（移動のチェックボックスとはそこが違う）。
-  - チェックの状態は設定 [`last_create_dir_enter_created`](configuration.md) に記憶され、次に
-    作成するときの初期値になる。既定は「開かない」（従来の挙動）。**1 回きりの選択にしないのは、
-    毎回チェックし直すのでは手数が減らないため。**
-  - 開く先は**実際に作られた場所**（`WritableFileSystem::create_dir` の戻り値）。合成した
-    `{親}/{名前}` は使わない——理由は
-    [選択項目を新しいフォルダーへ移動](#選択項目を新しいフォルダーへ移動)と同じである。
-  - 作成が失敗（同名が既にある等）したときは進入しない。
-  - **開くのは、作成を投入したペインのアクティブタブが作成先にまだ居るときだけ。** 作成は
-    ジョブなので、クラウドでは完了までに時間がかかる。その間にフォルダーを移ったりタブを
-    切り替えたりした利用者にとって、後からそのタブが飛ぶのは事故になる。判定は
-    「いまそのペインが作成先を開いているか」なので、同じ場所を開く別のタブへ切り替えていた
-    場合はそちらが開く。進入しなかったことは何も知らせない——画面がそのままであることで
-    伝わる。
-  - [選択項目を新しいフォルダーへ移動](#選択項目を新しいフォルダーへ移動)とは**独立**で、両方
-    選べば両方起きる（移動を投入してからそのフォルダーへ入るので、移動の完了は中で見ることに
-    なる）。
+- **Behavior**: Right after a folder is created by [New Folder](#新規フォルダー作成), opens that
+  folder. The flow of creating and starting work inside it right away becomes one step shorter.
+- **Entry point**: Only the checkbox "Open the new folder after creating it" in the dialog of
+  [New Folder](#新規フォルダー作成). It has no dedicated command and no key assignment.
+- **Details**:
+  - The checkbox **always appears, regardless of whether there is a selection**. Whether you want to
+    start working inside has nothing to do with what is selected at the moment (this is where it
+    differs from the move checkbox).
+  - The state of the check is remembered in the setting
+    [`last_create_dir_enter_created`](configuration.md) and becomes the initial value the next time
+    a folder is created. The default is "do not open" (the previous behavior). **It is not made a
+    one-time choice because having to check it again every time would not reduce the number of
+    steps.**
+  - The place to open is **the place that was actually created** (the return value of
+    `WritableFileSystem::create_dir`). The composed `{parent}/{name}` is not used — the reason is the
+    same as in [Move Selection to New Folder](#選択項目を新しいフォルダーへ移動).
+  - When the creation fails (a folder of the same name already exists, etc.), it does not enter.
+  - **It opens only when the active tab of the pane that submitted the creation is still at the
+    destination of the creation.** The creation is a job, so on the cloud it takes time to complete.
+    For a user who has moved to another folder or switched tabs in the meantime, having that tab jump
+    afterwards is an accident. The check is "is that pane currently opening the destination of the
+    creation", so if the user has switched to another tab that opens the same place, that one opens.
+    Nothing is reported when it did not enter — it is conveyed by the screen staying as it is.
+  - It is **independent** of [Move Selection to New Folder](#選択項目を新しいフォルダーへ移動), and if
+    both are chosen, both happen (the move is submitted and then the folder is entered, so the
+    completion of the move is seen inside).
 
-#### 選択項目を新しいフォルダーへ移動
+#### Move Selection to New Folder
 
-- **動作**: 新しいフォルダーを作り、コマンドを起動した時点で選択されていた項目をその中へ
-  まとめて移動する。散らばったファイルを 1 つのフォルダーへまとめる操作が 1 手で終わる。
-- **入口**: 3 つあり、どれも同じダイアログ・同じ結末になる。
-  - [新規フォルダー作成](#新規フォルダー作成)（`K`）のダイアログで **`Shift+Enter`** を押す。
-    チェックボックスが立ってから確定する。
-  - 同じダイアログのチェックボックスを入れて `Enter` / OK。
-  - 「ディレクトリ」メニュー、またはコマンドパレットの
-    `new-folder-with-selection`。開いた時点でチェックボックスが入っている。
-- **詳細**:
-  - チェックボックスが現れるのは、**一覧にフォーカスがあり選択があるとき**だけ。ツリーの
-    選択は「その場所そのもの」で、カレント直下に作ったフォルダーへ自分自身や祖先を入れる形に
-    なりうるため対象外とする。
-  - 移動は通常の[移動](#移動)と同じジョブで行うため、[取り消し](#取り消し)できる。作成と移動は
-    **別々の 2 操作**として履歴に積まれる（取り消しを 2 回実行すると、移動が戻ってからフォルダーが消える）。
-  - 宛先は**実際に作られた場所**（`WritableFileSystem::create_dir` の戻り値）を使う。合成した
-    `{親}/{名前}` は使わない——ローカルでは正規化前のパス、ID ベースのクラウド（Google Drive /
-    Box）では存在しない ID になるため。
-  - 作成が失敗（同名が既にある等）したときは移動を行わない。
-  - 移動そのものが成立しない選択（ルートを含む・出所が読み取り専用・自己や子孫を宛先にする形）
-    では、**フォルダーの作成だけを行い**、移動できなかったことを警告トーストで知らせる。判定は
-    ドラッグ＆ドロップと同じ規則（`evaluate_drop`）を通す。
-  - `Shift+Enter` が意味を持つのはこのチェックボックスだけ。**同じダイアログの
-    「作成後にこのフォルダーを開く」**（[作成したフォルダーへ進入](#作成したフォルダーへ進入),
-    #1483）、展開先のダイアログ（[展開](#展開)の「単一フォルダーの階層を作らない」, #1364）、
-    圧縮のダイアログ（[圧縮](#圧縮)の「選択項目ごとに個別のアーカイブを作成」, #1478）も
-    チェックボックスを持つが、`Shift+Enter` の意味づけは**このチェックボックスにしか無い**ので、
-    そちらの `Shift+Enter` は素の `Enter` と同じである。修飾を引く側が行の種別を名指しで見て
-    いる（`move_selection_row`）ため、チェックボックスを持つ行が増えても意味づけは移らない。
-    リネーム・分割にはチェックボックス自体が無い。
+- **Behavior**: Creates a new folder and moves the items that were selected at the moment the command
+  was invoked into it together. The operation of gathering scattered files into one folder finishes
+  in one step.
+- **Entry points**: There are three, and all lead to the same dialog and the same result.
+  - Press **`Shift+Enter`** in the dialog of [New Folder](#新規フォルダー作成) (`K`). The checkbox is
+    checked and then the dialog is confirmed.
+  - Check the checkbox in the same dialog and press `Enter` / OK.
+  - The "Directory" menu, or `new-folder-with-selection` in the command palette. The checkbox is
+    already checked when the dialog opens.
+- **Details**:
+  - The checkbox appears only **when the list has focus and there is a selection**. The selection in
+    the tree is "that place itself", and it could end up putting the folder itself or its ancestor
+    into a folder created directly under the current one, so it is out of scope.
+  - The move is done by the same job as the ordinary [Move](#移動), so it can be [undone](#取り消し).
+    The creation and the move are put in the history as **two separate operations** (executing Undo
+    twice returns the move and then removes the folder).
+  - The destination uses **the place that was actually created** (the return value of
+    `WritableFileSystem::create_dir`). The composed `{parent}/{name}` is not used — because locally it
+    would be the path before normalization, and on id-based clouds (Google Drive / Box) it would be an
+    ID that does not exist.
+  - When the creation fails (a folder of the same name already exists, etc.), the move is not done.
+  - For a selection for which the move itself does not hold (it contains a root, the source is
+    read-only, or the destination would be itself or a descendant), **only the folder is created** and
+    a warning toast reports that the move could not be done. The judgment goes through the same rule
+    as drag & drop (`evaluate_drop`).
+  - The checkbox is the only place where `Shift+Enter` has a meaning. **"Open the new folder after
+    creating it" in the same dialog** ([Enter the Created Folder](#作成したフォルダーへ進入), #1483),
+    the extraction destination dialog ("Skip the top folder if the archive contains only one" of
+    [Extract](#展開), #1364) and the compression dialog ("Create a separate archive for each selected
+    item" of [Compress](#圧縮), #1478) also have checkboxes, but the meaning of `Shift+Enter` exists
+    **only for this checkbox**, so `Shift+Enter` there is the same as a plain `Enter`. The side that
+    looks up the modifier looks at the kind of row by name (`move_selection_row`), so even if the
+    number of rows having a checkbox increases, the meaning does not move. Rename and Split have no
+    checkbox at all.
 
-#### 新規ファイル作成
+#### New File
 
-- **動作**: 現在のフォルダーに新しい空のファイルを作成する。
-- **詳細**:
-  - **ダイアログは表示しない**。名前は `New File` 固定で、既に存在する場合は `New File (2)`,
-    `New File (3)` … と重複しない名前を自動で決める。
-  - 名前を決めてから作成するため、[取り消し](#取り消し)で生成物を特定して削除できる。
-  - 管理者の権限が要る場所では、[新規フォルダー作成](#新規フォルダー作成)と同じく確認と UAC を経て
-    作れる（#2344）。
-  - 名前を付けて作りたい場合は[テンプレートからの新規作成](#テンプレートからの新規作成)を使う
-    （作成直後に[その場編集](#その場編集)へ入る）。
-  - [読み取り専用の場所](#読み取り専用の場所)では実行できない（[新規フォルダー作成](#新規フォルダー作成)と同じ扱い）。
-    検索結果・タグの一覧など、実体を持たない合成ビューでも同じく実行できない（#2256）。
-- **将来の実装候補**:
-  - ファイル名入力ダイアログを表示する。ファイル名の初期値は複製コマンドと同様とする。
+- **Behavior**: Creates a new empty file in the current folder.
+- **Details**:
+  - **No dialog is shown.** The name is fixed to `New File`, and if it already exists, a
+    non-duplicate name such as `New File (2)`, `New File (3)` … is decided automatically.
+  - The name is decided before the creation, so [Undo](#取り消し) can identify the created item and
+    delete it.
+  - In a place that requires administrator permission, it can be created after the confirmation and
+    UAC, the same as [New Folder](#新規フォルダー作成) (#2344).
+  - To create one with a name of your choice, use [New from Template](#テンプレートからの新規作成)
+    (it enters [in-place editing](#その場編集) right after the creation).
+  - It cannot be executed in a [read-only location](#読み取り専用の場所) (the same treatment as
+    [New Folder](#新規フォルダー作成)). It likewise cannot be executed in a synthetic view that has no
+    entity of its own, such as search results or a tag list (#2256).
+- **Future implementation candidate**:
+  - Show a file name input dialog. The initial value of the file name would be the same as for the
+    Duplicate command.
 
-#### テンプレートからの新規作成
+#### New from Template
 
-- **動作**: シェルに登録された拡張子別テンプレート（ShellNew）から、現在のフォルダーへファイルを作成する。
-- **入口**: ファイル一覧の**余白（行の無い場所）を右クリック** →「新規作成」サブメニュー。
-  同じサブメニューに「フォルダー」（`K`）と「空のファイル」（`N`）も並び、末尾には
-  [ファイル一括作成](#ファイル一括作成)（#2678）が並ぶ。
-  行の上での右クリックは従来どおり項目向けメニュー、列ヘッダー上は「表示する列」メニュー。
-- **詳細**:
-  - 一覧はレジストリ `HKCR\<拡張子>\ShellNew` と `HKCR\<拡張子>\<ProgID>\ShellNew` から作る
-    （Office 系は後者にしか登録しない）。値の型ごとに `NullFile`＝空ファイル、`FileName`＝ひな形の
-    コピー、`Data`＝バイト列の書き出し。
-  - `Command`（アプリ起動）と `Handler`（COM ハンドラー）の 2 型は**対象外**。生成を外部へ委ねる方式で
-    生成物をこちらで決められないため、メニューにも出さない。`.lnk` / `.library-ms` がこれに当たる。
-  - 表示名は `MenuText` → テンプレートを登録した ProgID の型名 → 拡張子の既定 ProgID の型名の順。
-    ファイル名は `ItemName` があればそれ、無ければ「新しい&lt;表示名&gt;」。既存と衝突したら
-    「…… (2)」と拡張子の手前へ連番を送る。
-  - 作成後、その項目が一覧に現れた時点で**その場編集**（`F2` と同じインラインリネーム）に入る。
-  - **ローカルの物理フォルダーでのみ**利用できる。クラウド・アーカイブ・疑似ルート（`drives://` 等）を
-    開いているときはテンプレートを並べない（ショートカット作成 #882 と同じ判定を共有する）。
-  - 取り消しで作成したファイルを削除できる。
+- **Behavior**: Creates a file in the current folder from the per-extension templates (ShellNew)
+  registered with the shell.
+- **Entry point**: **Right-click on the margin of the file list (a place with no row)** → the "New"
+  submenu. The same submenu also lists "Folder" (`K`) and "Empty File" (`N`), and at the end lists
+  [Create Multiple Files](#ファイル一括作成) (#2678). A right-click on a row is the item-oriented menu
+  as before, and on a column header it is the "Columns to Show" menu.
+- **Details**:
+  - The list is built from the registry `HKCR\<extension>\ShellNew` and
+    `HKCR\<extension>\<ProgID>\ShellNew` (Office products register only in the latter). By the type
+    of the value, `NullFile` = an empty file, `FileName` = a copy of the template file, and `Data` =
+    writing out the byte sequence.
+  - The two types `Command` (launching an application) and `Handler` (a COM handler) are **out of
+    scope**. They leave the generation to an external party and the product cannot be decided on our
+    side, so they are not shown in the menu either. `.lnk` / `.library-ms` fall under this.
+  - The display name is, in order, `MenuText`, the type name of the ProgID that registered the
+    template, and the type name of the default ProgID of the extension. The file name is `ItemName` if
+    present, otherwise "New &lt;display name&gt;". If it collides with an existing one, a sequence
+    number is put before the extension, as in "... (2)".
+  - After the creation, when that item appears in the list, it enters **in-place editing** (the inline
+    rename the same as `F2`).
+  - It is available **only in a local physical folder**. While a cloud, an archive or a pseudo root
+    (`drives://`, etc.) is open, templates are not listed (the same judgment as Create Shortcut #882
+    is shared).
+  - The created file can be deleted by Undo.
 
-#### 属性変更
+#### Change Attributes
 
-- **動作**: 選択された項目の属性を変更する。
-- **詳細**:
-  - 1つ以上の項目が選択されている場合は、選択されている項目を属性変更する。
-  - 1つの項目も選択されていない場合は、カーソル位置の項目を属性変更する。
-  - 属性変更ダイアログが表示される。
-  - 変更対象の属性は、ファイルシステムごとに異なる。
-    - ローカルファイルシステムの場合は、読み取り専用、隠しファイル、システム、アーカイブ、
-      インデックスを作成しない、圧縮、暗号化とする（後ろの 3 つは #1464。圧縮と暗号化は排他で、
-      対応しないボリュームや Windows Home の暗号化は失敗として通知する）。
-  - 属性ビットを持たない場所（クラウド・アーカイブ内・ごみ箱）では、ダイアログの前に
-    「この場所は属性変更に対応していません」と警告トーストで返す。
-  - フォルダーツリーにフォーカスがある状態の `A` は、**ツリーで選択中のノード 1 件**を対象とする
-    別コマンド（`folder-attributes`）として動く。対象とファイルシステムはノード自身から決まるため、
-    アクティブペインが別の場所を開いていても取り違えない。セクション見出し（「ドライブ」「クラウド」
-    「ピン留め」）とクラウドの疑似ルート、および**ドライブのルート（`C:\` など）**は対象にならず、
-    上と同じ警告トーストで返す。
-    [取り消し](#取り消し)に使う旧属性はファイルシステムから読み直すため、それが取れない場合は
-    通知してダイアログを開かない（旧属性が無いまま取り消すと全属性を落としてしまうため）。
+- **Behavior**: Changes the attributes of the selected items.
+- **Details**:
+  - If one or more items are selected, the attributes of the selected items are changed.
+  - If no item is selected, the attributes of the item at the cursor position are changed.
+  - The Change Attributes dialog is shown.
+  - The attributes that can be changed differ by file system.
+    - For the local file system, they are read-only, hidden, system, archive, not content indexed,
+      compressed and encrypted (the last 3 are #1464. Compression and encryption are mutually
+      exclusive, and encryption on an unsupported volume or on Windows Home is notified as a failure).
+  - In a place that has no attribute bits (cloud, inside an archive, Recycle Bin), a warning toast
+    "Attribute change is not supported in this location" returns before the dialog.
+  - `A` while the folder tree has focus works as a separate command (`folder-attributes`) that targets
+    **the one node selected in the tree**. The target and the file system are decided from the node
+    itself, so it is not mixed up even if the active pane is opening a different place. Section
+    headings ("Drives", "Cloud Drives", "Pinned"), the pseudo roots of the cloud, and **the root of a
+    drive (such as `C:\`)** are not targets, and return with the same warning toast as above.
+    The old attributes used for [Undo](#取り消し) are re-read from the file system, so if they cannot
+    be obtained, it notifies and does not open the dialog (undoing without the old attributes would
+    drop all attributes).
 
-#### タイムスタンプ変更
+#### Change Timestamp
 
-- **動作**: 選択された項目の作成日時、更新日時などを変更する。
-- **詳細**:
-  - 1つ以上の項目が選択されている場合は、選択されている項目をタイムスタンプ変更する。
-  - 1つの項目も選択されていない場合は、カーソル位置の項目をタイムスタンプ変更する。
-  - 日時指定ダイアログが表示される。
-  - 日時の決め方は**絶対指定**（既定）と**相対シフト**の 2 通りで、ダイアログ上端のラジオで選ぶ。
-    相対シフトは元の日時からずらす指定（`[±]年:月:日 [±]時:分:秒`、時刻だけなら `[±]時:分:秒`）で、
-    デジカメの時計ズレ補正のように**各ファイルの日時の間隔を保ったまま**まとめて動かす。ずらす量は
-    3 種に共通の 1 つで、どの日時をずらすかはチェックボックスが決める。元の日時を求められない項目は
-    その項目ごと対象から外し、件数をトーストで知らせる。
-  - 変更対象のタイムスタンプは、ファイルシステムごとに異なる。
-    - ローカルファイルシステムの場合は、作成日時、更新日時、アクセス日時とする。
-  - **reparse point（ジャンクション / シンボリックリンク）はリンク自体の日時を変更し、リンク先の
-    実体は変更しない**。辿ってしまうとリンク先のファイル/フォルダーの日時を意図せず書き換える
-    ことになるためである。ダイアログの初期値と[取り消し](#取り消し)用の旧値も同じくリンク自体
-    から読む。一覧に出る更新日時もリンク自体のものなので、表示・変更・取り消しの対象が揃う。
-  - [読み取り専用の場所](#読み取り専用の場所)では実行できない。従来からダイアログの前に
-    「この場所はタイムスタンプ変更に対応していません」と警告トーストで返しており、加えてメニュー・
-    パレットの項目も淡色になる。
-  - フォルダーツリーにフォーカスがある状態の `T` は、**ツリーで選択中のノード 1 件**を対象とする
-    別コマンド（`folder-timestamp`）として動く。対象とファイルシステムはノード自身から決まるため、
-    アクティブペインが別の場所を開いていても取り違えない。セクション見出し（「ドライブ」「クラウド」
-    「ピン留め」）とクラウドの疑似ルートは実体を持たないので対象にならず、上と同じ警告トーストで返す。
-    ごみ箱・書き込めない書庫（ZIP 以外の書庫とネストした書庫。物理書庫の ZIP の中は更新日時だけ
-    変更できる。#1477）・タイムスタンプ変更に対応しないクラウドも同じトーストで止まる。判定は
-    FS の `as_writable()` と `timestamp_change_support()` で、FS ごとの対応は
-    [properties.md §4.3](../ui/dialogs/properties.md#43-filesystem-support-capability-query) の表を正典とする。
+- **Behavior**: Changes the created date, the modified date and so on of the selected items.
+- **Details**:
+  - If one or more items are selected, the timestamps of the selected items are changed.
+  - If no item is selected, the timestamps of the item at the cursor position are changed.
+  - The date-time specification dialog is shown.
+  - There are two ways to decide the date-time, **absolute specification** (the default) and
+    **relative shift**, chosen with the radio at the top of the dialog. The relative shift is a
+    specification that shifts from the original date-time (`[±]years:months:days [±]hours:minutes:seconds`,
+    or `[±]hours:minutes:seconds` for time only), and moves them together **while keeping the
+    intervals between the date-times of the files**, like correcting a clock drift of a digital
+    camera. The amount to shift is one common to the 3 kinds, and which date-time is shifted is
+    decided by the checkboxes. An item whose original date-time cannot be obtained is excluded from
+    the target on a per-item basis, and a toast reports the count.
+  - The timestamps that can be changed differ by file system.
+    - For the local file system, they are the created date-time, the modified date-time and the
+      accessed date-time.
+  - **A reparse point (junction / symbolic link) has the date-time of the link itself changed, and the
+    entity of the link target is not changed.** This is because following it would unintentionally
+    rewrite the date-times of the file/folder of the link target. The initial values of the dialog and
+    the old values for [Undo](#取り消し) are likewise read from the link itself. The modified date-time
+    shown in the list is also that of the link itself, so the targets of display, change and Undo line
+    up.
+  - It cannot be executed in a [read-only location](#読み取り専用の場所). As before, it returns with
+    the warning toast "Timestamp change is not supported in this location" before the dialog, and in
+    addition the menu and palette items are grayed out.
+  - `T` while the folder tree has focus works as a separate command (`folder-timestamp`) that targets
+    **the one node selected in the tree**. The target and the file system are decided from the node
+    itself, so it is not mixed up even if the active pane is opening a different place. Section
+    headings ("Drives", "Cloud Drives", "Pinned") and the pseudo roots of the cloud have no entity, so
+    they are not targets, and return with the same warning toast as above. The Recycle Bin, archives
+    that cannot be written (archives other than ZIP and nested archives; inside a ZIP of a physical
+    archive only the modified date-time can be changed. #1477), and clouds that do not support
+    timestamp change also stop with the same toast. The judgment is made by `as_writable()` and
+    `timestamp_change_support()` of the file system, and the support per file system is canonically
+    given by the table in
+    [properties.md §4.3](../ui/dialogs/properties.md#43-filesystem-support-capability-query).
 
-#### ブロックの解除
+#### Unblock
 
-- **動作**: 選択された項目の `Zone.Identifier`（Mark of the Web）ストリームを一括削除する。
-  Explorer のプロパティで 1 件ずつ行う「許可する」の一括版。
-- **詳細**:
-  - 1つ以上の項目が選択されている場合は、選択されている項目を対象とする。
-  - 1つの項目も選択されていない場合は、カーソル位置の項目を対象とする（`..` は除外）。
-  - 対応はローカルファイルシステムとローカル基底の検索結果だけ
-    （`WritableFileSystem::supports_zone_identifier_removal`）。非対応の場所では
-    「この場所はブロックの解除に対応していません」と警告トーストで返す。
-  - **フォルダーは配下を常に再帰する**（フォルダー自身のストリームも消す）。reparse point
-    （ジャンクション / シンボリックリンク）のフォルダーには降りない。
-  - 選択にフォルダーが含まれるときだけ確認ダイアログを出す——フォルダーは選択した数より
-    多くの項目に触れるため。ファイルだけの選択では、害の無い操作として Explorer の
-    「許可する」と同じく無確認で実行する。
-  - 削除対象が読み取り専用の場合は、属性を一時的に外して削除し、成否に関わらず元へ戻す。
-  - [取り消し](#取り消し)の対象外。ストリームを作り直す逆操作には意味が無い。
-  - 完了時に実際に消したストリーム数をトーストで知らせる。**失敗・キャンセルで終わったときは
-    件数を出さない**（失敗はエラー通知が出る。途中まで消えた分は「ゾーン」列の再列挙で見える）。
-    起点でも配下でも読めないフォルダーがあれば、他の枝の処理は続けたうえで結果は失敗にする（読めなかった
-    枝の `Zone.Identifier` が残ったことを成功トーストで隠さない）。詳細表示の「ゾーン」列
-    （[listview.md](../ui/listview.md)）は同じストリームを見ているため、完了後の再列挙で
-    対象だった項目の値は空になる。
-  - **トリガー**: メニューバー「ツール」、選択項目の右クリックメニュー（ローカルの項目で
-    ごみ箱でないときだけ）、コマンドパレット（`unblock`）。既定のキー割当は持たない。
-    ツリー版のコマンドは無い。
+- **Behavior**: Deletes the `Zone.Identifier` (Mark of the Web) streams of the selected items in bulk.
+  This is the bulk version of "Unblock", which Explorer's Properties does one item at a time.
+- **Details**:
+  - If one or more items are selected, the selected items are the target.
+  - If no item is selected, the item at the cursor position is the target (`..` is excluded).
+  - Only the local file system and search results based on a local file system are supported
+    (`WritableFileSystem::supports_zone_identifier_removal`). In an unsupported place, a warning toast
+    "Unblock is not supported in this location" returns.
+  - **A folder is always traversed recursively** (the folder's own stream is also removed). It does
+    not descend into a folder that is a reparse point (junction / symbolic link).
+  - A confirmation dialog is shown only when the selection contains a folder — because a folder
+    touches more items than the number selected. For a selection of files only, it is executed
+    without confirmation as a harmless operation, the same as Explorer's "Unblock".
+  - If a target is read-only, the attribute is temporarily removed for the deletion and restored
+    regardless of success or failure.
+  - It is out of scope for [Undo](#取り消し). The inverse operation of recreating a stream has no
+    meaning.
+  - On completion, a toast reports the number of streams actually removed. **When it ends in failure
+    or cancel, no count is shown** (a failure produces an error notification. What was removed partway
+    can be seen by re-enumerating the "Zone" column). If there is a folder that cannot be read, neither
+    at the origin nor underneath, the processing of the other branches continues and the result is
+    made a failure (the fact that the `Zone.Identifier` of the unreadable branch remains is not hidden
+    by a success toast). The "Zone" column of the details view ([listview.md](../ui/listview.md))
+    looks at the same stream, so after completion, the value of the target items becomes empty on
+    re-enumeration.
+  - **Triggers**: the "Tools" menu bar, the right-click menu of the selected items (only for local
+    items that are not in the Recycle Bin), and the command palette (`unblock`). It has no default key
+    assignment. There is no tree version of the command.
 
-#### 編集
+#### Edit
 
-- **動作**: アクティブペインでカーソルのある 1 項目を、エディターで開く。開くアプリは
-  `[editor] command` の指定があればそれ、無ければ関連付け（`edit` 動詞）が決める。
-- **トリガー**: `E`、コマンドパレット。メニューバーには載せない。**`E` が効くのは一覧に
-  フォーカスがあるときだけ**である（`Scope::List`。ツリーにフォーカスがあるあいだはキーが
-  転送されても未束縛で何も起きない）。フォーカスに依らない
-  [ファイルの実行](#ファイルの実行)（`X`）・[閲覧](#閲覧)（`V`）とはここが違う。
-- **詳細**:
-  - **開くアプリ**は設定 `[editor] command` で決まる（#1490）。値は[閲覧](#閲覧)（`V`）と
-    まったく同じ**コマンドラインの前置き**で、引数も書け、開くファイルのパスは引用符付きで
-    末尾へ足される。前置き側の引用は利用者の責任という規約まで含めて `V` と共有しており
-    （実装も `external_app_launch` の 1 か所）、「`V` では動く書き方が `E` では動かない」を
-    作らない。登録は設定ダイアログの「外部アプリ > エディター」からもできる。
-  - **指定が無ければ**従来どおり Windows の **`edit` 動詞**（`ShellExecuteW`）で開く。
-    開くアプリは拡張子ごとの関連付けが決める。
-  - 対象は既定では**アクティブペインでカーソルのある 1 項目**だけで、チェック済みの複数選択は
-    対象にしない。`[editor] multiple` を設定した利用者だけが複数選択に到達する。
+- **Behavior**: Opens the one item under the cursor in the active pane in an editor. The application
+  to open is the one specified by `[editor] command` if there is one, and otherwise the one decided by
+  the file association (the `edit` verb).
+- **Trigger**: `E` and the command palette. It is not placed in the menu bar. **`E` works only when the
+  list has focus** (`Scope::List`. While the tree has focus, the key is unbound and nothing happens
+  even if it is forwarded). This is where it differs from [Execute](#ファイルの実行) (`X`) and
+  [Open in Viewer](#閲覧) (`V`), which do not depend on focus.
+- **Details**:
+  - **The application to open** is decided by the setting `[editor] command` (#1490). The value is
+    exactly the same **command-line prefix** as for [Open in Viewer](#閲覧) (`V`): arguments can be
+    written, and the path of the file to open is appended at the end with quotation marks. It is shared
+    with `V` including the convention that quoting on the prefix side is the user's responsibility
+    (the implementation is also in a single place, `external_app_launch`), so that "a notation that
+    works with `V` but does not work with `E`" is not created. It can also be registered from "External
+    apps > Editor" in the settings dialog.
+  - **If nothing is specified**, as before it opens with the **`edit` verb** (`ShellExecuteW`) of
+    Windows. The application to open is decided by the association for each extension.
+  - By default the target is only **the one item under the cursor in the active pane**, and a checked
+    multiple selection is not a target. Only a user who has set `[editor] multiple` reaches a multiple
+    selection.
 
-    | 値 | 動作 |
+    | Value | Behavior |
     | --- | --- |
-    | `"focused"`（既定） | カーソル行の 1 件だけを開く |
-    | `"together"` | チェックしたすべてを**1 回の起動**で開く |
-    | `"separate"` | チェックしたすべてを**1 件ずつ**別々に開く |
+    | `"focused"` (default) | Opens only the one item at the cursor row |
+    | `"together"` | Opens everything checked in **one launch** |
+    | `"separate"` | Opens everything checked **one by one**, separately |
 
-    既定を `"focused"` にしてあるのは、`E` が #1886 まで一貫して 1 件だったから——設定を
-    触っていない環境の挙動を黙って変えない。`"together"` は `command` の指定があって初めて
-    成立し、無ければ `"separate"` と同じ動作になる（`edit` 動詞は 1 回に 1 ファイルしか
-    受け取らない）。**config の値は畳まずそのまま保つ**ので、エディターを指定し直せば
-    `"together"` がそのまま効く。
-  - 対象が `[editor] confirm_threshold` 件**以上**なら、起動する前に確認ダイアログを出す
-    （既定 10 件、`0` で確認しない、#1371）。数えるのは**ファイルの件数**で、起こす
-    プロセスの数ではない——`"together"` の 1 プロセスでも 500 件を渡せば事故である。
-  - [閲覧](#閲覧)（`V`）は**複数選択に対応しない**まま据え置く。ビューアーは 1 ファイルを
-    見るための道具で、まとめて渡す意味が無いから。`E` を対応させたのは、エディターが
-    複数のファイルを 1 つのウィンドウで扱う（タブで開く）道具だからで、しかも既定は
-    `"focused"` なので**設定した利用者だけが到達する**。`V` にも同じ設定を足すかは
-    #1384（ビューアーの外部アプリ振り分け）の領分。
-  - 実行先は**アクティブペインの FS**で決まる（#1886）。[ファイルの実行](#ファイルの実行)が
-    #857 で移った合流点をこちらも通るので、横断集約一覧（`pinned://` / `tag://{id}`）では
-    行ごとに出所の FS を引き直す。
-  - 次の場合は起動せず、理由をトーストで知らせる（無反応にはしない）。判定順もこの順で、
-    ごみ箱のフォルダー行には「ファイルだけ」を返す——そちらのほうが次に取れる行動に直結する。
-    複数選択では、**開けない行が 1 件でも混ざっていれば 1 件も起動しない**。部分的に開くと
-    どれが開かなかったかを返す手段が無い（トーストは 1 本で N 件の理由を運べない）ので、
-    全部止めて理由を 1 つに定める。
-    - 対象がフォルダー（`..` を含む）。書庫（`Archive`）は含まれず、従来どおり開く対象に
-      なる（中へ入るのは活性化側の役目）。ただし**複数選択ではフォルダーだけを落として
-      残りを開く**——ビュー全体を選んでから押す使い方は普通にあり、混ざっていること自体は
-      利用者の誤りではない。落とした結果 0 件なら 1 件のときと同じ文言になる
-    - 対象がごみ箱の中の項目（#1672）。行のパスは `C:\$Recycle.Bin\{SID}\$R…` という実在の
-      ローカルパスなので、素通しすると**削除済みファイルがエディターで開く**。文言も経路も
-      [ファイルの実行](#ファイルの実行)と共有する
-    - 置き場所の FS が対象を外部へ渡せない。**判定は開き方で変わる**——`edit` 動詞は FS 自身が
-      実行するので「OS シェルへパスを渡せるか」で足りるが、明示指定のエディターは外部
-      プロセスへ OS のパスを直接渡すので「ローカル実体 FS か」まで見る。ここに残るのは
-      ローカル実体でない OS シェルの名前空間だけで、クラウド / 接続型 / S3 / 書庫は下の
-      [リモートファイルの編集](#リモートファイルの編集)へ回る。検索結果（`search://`）の
-      ヒット行は基底で決まる（基底がローカルなら**起動し**、非ローカルならリモート編集）
-    - リモートの項目を含む**複数選択**（#1458）。リモート編集は 1 件ずつ監視・確認するので、
-      まとめて始めるとどの確認がどのファイルのものか取り違えさせる
-    - リモートだが**書き戻せない置き場所**（書庫など、#1458）。編集しても保存の行き先が無い
-    - 横断集約一覧の行から出所の FS を解決できない（サインアウト / 未対応スキーム）。
-      「ローカルファイルだけ」とは別の文言にする——原因が違うため
-    - 明示指定のエディターへ渡す**コマンドラインが長すぎる**（`CreateProcessW` の上限は
-      終端 NUL を含めて 32,767 文字）。`"together"` で長いパスを大量に選ぶと届く。
-      **起動を試みる前に**断る——超えたまま渡すとプロセス生成そのものが失敗し、1 件も
-      開かないうえに「外部アプリで開けませんでした（&lt;登録した前置き&gt;…」という
-      **原因の違う案内**になる（登録したエディターが悪いように読める）。判定は
-      **起動 1 回ぶんごと**なので、`"separate"` なら同じ選択でも開ける
-    - `edit` 動詞の経路にこの条件は無い（`ShellExecuteW` は 1 件ずつ渡すため）
-  - **起動の失敗もトーストで返す。** とくに `edit` 動詞に応えるアプリが関連付けられていない
-    ときは専用の文言になる（`ShellExecuteW` の `SE_ERR_NOASSOC`。`edit` を持つ拡張子は
-    `open` を持つ拡張子よりずっと少なく、ここが最頻の失敗になるため）。複数を開く途中で
-    失敗しても**残りは開き**、通知は最初の 1 件ぶんだけ出す——諦める判断はアプリのもの
-    ではなく、トーストを N 本積むと最初の理由が読めなくなるため。
+    The default is `"focused"` because `E` consistently handled one item until #1886 — the behavior of
+    an environment whose settings were not touched is not changed silently. `"together"` holds only
+    when `command` is specified, and if it is not, it behaves the same as `"separate"` (the `edit` verb
+    accepts only one file at a time). **The value in config is kept as it is without being folded**, so
+    if the editor is specified again, `"together"` takes effect as it is.
+  - If the target is `[editor] confirm_threshold` items **or more**, a confirmation dialog is shown
+    before launching (the default is 10 items, `0` means no confirmation, #1371). What is counted is
+    **the number of files**, not the number of processes to start — even one process of `"together"` is
+    an accident if it is handed 500 items.
+  - [Open in Viewer](#閲覧) (`V`) is left **not supporting multiple selection**. A viewer is a tool for
+    looking at one file, and there is no point in handing it several together. `E` was made to support
+    it because an editor is a tool that handles several files in one window (opening them in tabs), and
+    since the default is `"focused"`, **only users who set it reach it**. Whether to add the same
+    setting to `V` is within the domain of #1384 (routing the viewer to external apps).
+  - The execution target is decided by **the file system of the active pane** (#1886). It also goes
+    through the merge point to which [Execute](#ファイルの実行) moved in #857, so in a cross-aggregated
+    list (`pinned://` / `tag://{id}`) the file system of the source is looked up again for each row.
+  - In the following cases it does not launch and reports the reason with a toast (it is not left
+    unresponsive). The order of judgment is also this order, and for a folder row in the Recycle Bin it
+    returns "only files" — because that is more directly tied to the next action that can be taken. For
+    a multiple selection, **if even one row that cannot be opened is mixed in, none is launched**. If
+    some were opened, there would be no means to return which ones were not opened (one toast cannot
+    carry the reasons for N items), so everything is stopped and the reason is fixed as one.
+    - The target is a folder (including `..`). An archive (`Archive`) is not included and, as before,
+      is a target to open (entering it is the job of the activation side). However, **in a multiple
+      selection only the folders are dropped and the rest are opened** — selecting the whole view and
+      then pressing the key is an ordinary use, and the mix itself is not the user's mistake. If the
+      result of dropping is 0 items, it has the same wording as for 1 item.
+    - The target is an item inside the Recycle Bin (#1672). The path of the row is a real local path
+      such as `C:\$Recycle.Bin\{SID}\$R…`, so letting it pass through would **open a deleted file in
+      the editor**. The wording and the route are shared with [Execute](#ファイルの実行).
+    - The file system of the location cannot hand the target to the outside. **The judgment changes
+      with the way of opening** — the `edit` verb is executed by the file system itself, so "can the
+      path be handed to the OS shell" is enough, but an explicitly specified editor hands the OS path
+      directly to an external process, so it also checks "is it a local-entity file system". What
+      remains here is only the namespace of the OS shell that is not a local entity, and cloud /
+      connection / S3 / archive go to [Editing Remote Files](#リモートファイルの編集) below. The hit
+      rows of search results (`search://`) are decided by the base (if the base is local, it **is
+      launched**, and if non-local, it is a remote edit).
+    - A **multiple selection** that contains a remote item (#1458). Remote editing monitors and
+      confirms one item at a time, so starting them together would make it mix up which confirmation
+      belongs to which file.
+    - A remote **location that cannot be written back to** (an archive, etc., #1458). Even if edited,
+      there is no destination to save to.
+    - The file system of the source cannot be resolved from a row of a cross-aggregated list (signed
+      out / unsupported scheme). The wording is made different from "only local files" — because the
+      cause is different.
+    - The **command line to hand to the explicitly specified editor is too long** (the limit of
+      `CreateProcessW` is 32,767 characters including the terminating NUL). It is reached when many long
+      paths are selected with `"together"`. It is refused **before trying to launch** — if it were
+      handed over beyond the limit, the process creation itself would fail, no item would be opened, and
+      the guidance would be "Could not open with an external app (&lt;the registered prefix&gt;…", a
+      **guidance with a different cause** (it would read as if the registered editor were at fault). The
+      judgment is **per launch**, so with `"separate"` the same selection can be opened.
+    - This condition does not exist on the `edit` verb route (because `ShellExecuteW` is handed one
+      item at a time).
+  - **A launch failure is also returned with a toast.** In particular, when no application that
+    responds to the `edit` verb is associated, there is a dedicated wording (`SE_ERR_NOASSOC` of
+    `ShellExecuteW`; the extensions that have `edit` are far fewer than those that have `open`, so this
+    is the most frequent failure). Even if it fails partway through opening several, **the rest are
+    opened** and the notification is shown only for the first one — the decision to give up is not the
+    application's, and stacking N toasts would make the first reason unreadable.
 
-##### リモートファイルの編集
+##### Editing Remote Files
 
-ローカル実体でもシェルの名前空間でもない FS（SFTP / FTP / WebDAV / S3 / Seafile / クラウド、
-およびそれらを基底にした検索結果）の 1 件に `E` を押すと、一時コピーを編集して書き戻す（#1458）。
+When `E` is pressed on one item of a file system that is neither a local entity nor the shell
+namespace (SFTP / FTP / WebDAV / S3 / Seafile / cloud, and search results based on them), a temporary
+copy is edited and written back (#1458).
 
-1. **取得** — 対象を `%TEMP%\nextfiler-edit\<セッション>\<名前>` へ取得する（進捗は他の
-   ジョブと同じ。キャンセル・失敗なら一時フォルダーを消して終わる）。取得と同時に内容の
-   SHA-256 を取り、これを「書き戻し済みの内容」の初期値にする。
-2. **起動** — 開くアプリは上と同じ（`[editor] command`、無ければ `edit` 動詞）。起動した
-   プロセスのハンドルを取って終了を待つ。
-3. **保存の検知** — 一時フォルダーを監視し、変化のたびに内容のハッシュを取る。書き戻し済み・
-   断った・確認中・書き戻し中の内容と同じなら何もしない（**無変更の保存では尋ねない**）。
-   変わっていれば「変更を書き戻す」と尋ね（エディターが前面にいるので最前面で出す）、
-   ［はい］で**編集した項目そのもの**——取得に使ったパス、ID 方式の FS（Google Drive /
-   Box）ならその ID の実体——へ上書きする。コピー（転送）は通らない：宛先を名前で引き
-   直すと、同じフォルダーに同名のファイルを置ける Google Drive で別の実体を壊すため。
-   操作前の確認（`before_copy`）も通らない（書き戻しの確認が兼ねる）。送るのは確認後に作った
-   一時コピーの写しで、**その内容が確認した内容と一致するときだけ**送る。確認の後に保存が
-   始まっていて一致しなければ送らず、新しい保存が既に観測されていればその内容で、まだなら
-   その保存の通知を待って尋ね直す（写しを 2 回読んで一致しても、保存の途中——切り詰めた
-   直後の空など——でないとは言えないため）。
-   ［いいえ］の内容は、内容が変わるまでもう尋ねない。書き戻しに失敗した内容は自動では
-   尋ね直さず、保存し直せば尋ねる。確認中や書き戻し中に保存された分は、それが終わって
-   から改めて尋ねる。確認に出す置き場所は表示中のフォルダー（検索結果なら行の所在）で、
-   分からない行では場所を伏せて尋ねる。
-4. **終了** — エディターのプロセスが終わったら、その時点の内容で最後の確認をしてから
-   セッションを締める。ただし**起動から 5 秒以内に内容を変えずに終わった**ときは、単一
-   インスタンスのエディター（VS Code・Notepad++・Windows 11 のメモ帳など）が既存の窓へ
-   引き渡したものとみなし、**窓を閉じるまで監視を続ける**。ハンドルが返らない起動
-   （DDE など）も同じ。プロセスの終了だけに頼らないのはこのためで、終了で比べるだけだと
-   これらのエディターでは編集を一切拾えない。
-5. **後始末** — 締めたとき、書き戻していない変更が無ければ一時フォルダーを消す。残って
-   いれば**消さずに**場所をトーストで知らせる（利用者の編集がそこにしか無い）。残したものは
-   次回起動時に 7 日より古ければ消す。窓を閉じたときも同じ規則で片付ける。
+1. **Fetch** — The target is fetched to `%TEMP%\nextfiler-edit\<session>\<name>` (the progress is the
+   same as other jobs. If it is canceled or fails, the temporary folder is deleted and it ends).
+   Along with the fetch, the SHA-256 of the content is taken, and this becomes the initial value of
+   "the content already written back".
+2. **Launch** — The application to open is the same as above (`[editor] command`, otherwise the `edit`
+   verb). The handle of the launched process is obtained and its termination is waited for.
+3. **Detecting a save** — The temporary folder is monitored, and the hash of the content is taken at
+   every change. If it is the same as the content already written back, declined, being confirmed or
+   being written back, nothing is done (**a save with no change does not ask**). If it has changed, it
+   asks "Upload changes" (it is shown on top because the editor is in front), and on [Yes] it
+   overwrites **the edited item itself** — the path used for the fetch, or for a file system of the ID
+   method (Google Drive / Box), the entity of that ID. It does not go through the copy (transfer): if
+   the destination were looked up again by name, it would break a different entity on Google Drive,
+   where files of the same name can be placed in the same folder. It also does not go through the
+   confirmation before the operation (`before_copy`) (the confirmation of the write-back doubles as
+   it). What is sent is a copy of the temporary copy made after the confirmation, and it is sent
+   **only when that content matches the confirmed content**. If a save has started after the
+   confirmation and it does not match, it is not sent; if a new save has already been observed, it
+   asks again with that content, and if not yet, it waits for the notification of that save and asks
+   again (even if two reads of the copy match, it cannot be said that the save is not in the middle —
+   for example, empty right after truncation).
+   The content for which [No] was chosen is not asked about again until the content changes. The content
+   whose write-back failed is not asked about again automatically, and is asked about if saved again.
+   What was saved while being confirmed or written back is asked about anew after those finish. The
+   location shown in the confirmation is the folder being displayed (for search results, the location
+   of the row), and for a row where it is not known, the location is omitted when asking.
+4. **End** — When the editor's process ends, a final confirmation is made with the content at that
+   time, and then the session is closed. However, when it **ended within 5 seconds of launch without
+   changing the content**, it is regarded as having been handed over to an existing window by a
+   single-instance editor (VS Code, Notepad++, Notepad of Windows 11, etc.), and **monitoring continues
+   until the window is closed**. The same applies to a launch for which no handle is returned (DDE,
+   etc.). This is why it does not rely only on the termination of the process: comparing only at
+   termination would pick up no edit at all in these editors.
+5. **Cleanup** — When closing, if there are no changes that have not been written back, the temporary
+   folder is deleted. If there are any remaining, it is **not deleted** and a toast reports the
+   location (the user's edits exist only there). What was left is deleted at the next startup if it is
+   older than 7 days. When the window is closed, it is cleaned up by the same rule.
 
-編集中にリモート側が別の人に変更されたかは見ない（書き戻しは常に上書き）。
+Whether the remote side was changed by someone else during editing is not checked (the write-back
+always overwrites).
 
-#### プロパティ表示
+#### Properties
 
-- **動作**: 選択された項目のプロパティ情報を表示する。
-- **詳細**: Windows標準のプロパティダイアログが表示される。
-  - シートを開く FS は**対象の置き場所**で決まる（一覧はそのペイン、ツリーはそのノード、
-    IPC は渡されたパス）。OS シェルへ渡せない場所（クラウド／接続型／アーカイブ内）では
-    シートを開けないため、その旨をトーストで知らせる。詳細:
-    [プロパティダイアログ](../ui/dialogs/properties.md#22-which-fs-is-used-per-entry-point)
+- **Behavior**: Shows the property information of the selected items.
+- **Details**: The standard Windows Properties dialog is shown.
+  - The file system that opens the sheet is decided by **the location of the target** (for the list,
+    that pane; for the tree, that node; for IPC, the path that was passed). In a place that cannot be
+    handed to the OS shell (cloud / connection types / inside an archive), the sheet cannot be opened,
+    so a toast reports that. For details:
+    [Properties dialog](../ui/dialogs/properties.md#22-which-fs-is-used-per-entry-point)
 
-#### 圧縮
+#### Compress
 
-- **動作**: 選択された項目をアーカイブにまとめる。形式は作成時に選べる（#866）。**項目ごとに
-  別々の書庫へ分けることもできる**（#1478）。
-- **詳細**:
-  - アーカイブ名の入力欄と、**形式選択のドロップダウン**・**圧縮レベルのドロップダウン**・
-    **パスワード欄**・**個別圧縮のチェックボックス**を持つダイアログが表示される。作成先は、
-    一覧の選択が対象なら現在開いているフォルダー、ツリーのノードが対象ならそのノードの
-    親フォルダーである（書庫は対象と同じファイルシステム上に作るため）。対象とファイル
-    システムは[削除](#削除)などと同じく**対象を決めた側が一緒に決める**（#1545 / #2086）。
-    ドライブやクラウドサービスのルートのように親フォルダーを持たないノードは対象にできず、
-    警告トーストで返す。
-  - **作成できる形式**は次の 7 種類。`ArchiveFormat`（`src/domain/archive_format.rs`）が
-    一覧・拡張子・表示ラベルの単一の定義元で、ここに 1 行足せば UI の選択肢まで追随する。
+- **Behavior**: Packs the selected items into an archive. The format can be chosen at creation (#866).
+  **The items can also be split into separate archives, one per item** (#1478).
+- **Details**:
+  - A dialog is shown that has an archive name field, a **format selection dropdown**, a
+    **compression level dropdown**, a **password field** and a **checkbox for individual
+    compression**. The destination is the currently open folder if the target is the selection of the
+    list, and the parent folder of that node if the target is a tree node (because the archive is
+    created on the same file system as the target). The target and the file system are, as with
+    [Delete](#削除) and others, **decided together by the side that decided the target** (#1545 /
+    #2086). A node that has no parent folder, such as the root of a drive or a cloud service, cannot be
+    a target and returns with a warning toast.
+  - **The formats that can be created** are the following 7 kinds. `ArchiveFormat`
+    (`src/domain/archive_format.rs`) is the single source of definition for the list, the extensions
+    and the display labels, and adding one row there makes the UI choices follow.
 
-    | 形式 | 拡張子 | 使用クレート |
+    | Format | Extension | Crate used |
     | --- | --- | --- |
-    | ZIP（既定） | `.zip` | `zip`（Deflate） |
+    | ZIP (default) | `.zip` | `zip` (Deflate) |
     | 7z | `.7z` | `sevenz-rust2` |
     | TAR | `.tar` | `tar` |
     | TAR + gzip | `.tar.gz` | `tar` + `flate2` |
@@ -2787,963 +2861,1170 @@ cannot be pressed" does more harm, which is the same judgment as the first stage
     | TAR + xz | `.tar.xz` | `tar` + `xz2` |
     | TAR + zstd | `.tar.zst` | `tar` + `zstd` |
 
-  - **圧縮レベルを選べる**（#1454）。段階は形式をまたいで共通の 6 つで、弱い順に
-    「無圧縮（格納）／最速／高速／標準／高圧縮／最高圧縮」。既定は**標準**である。
-    - **出す段階は形式で変わる。** 単一の定義元は `ArchiveFormat::compression_levels()`。
+  - **The compression level can be chosen** (#1454). There are 6 stages, common across formats, and from
+    the weakest they are "Store (no compression) / Fastest / Fast / Normal / Good / Best". The default
+    is **Normal**.
+    - **The stages offered change with the format.** The single source of definition is
+      `ArchiveFormat::compression_levels()`.
 
-      | 形式 | 出す段階 | 理由 |
+      | Format | Stages offered | Reason |
       | --- | --- | --- |
-      | ZIP / 7z | 6 段階すべて | 無圧縮を「格納」（ZIP は `Stored`、7z は `COPY`）として本当に表せる |
-      | TAR + gzip / bzip2 / xz / zstd | 無圧縮を除く 5 段階 | ここでの「無圧縮」は tar をそのまま置くことであり、それは **TAR 形式を選ぶこと**で得られる |
-      | TAR | 無し（欄はグレーアウト） | 器だけで圧縮を持たない |
+      | ZIP / 7z | All 6 stages | "No compression" can truly be expressed as "store" (`Stored` for ZIP, `COPY` for 7z) |
+      | TAR + gzip / bzip2 / xz / zstd | 5 stages excluding no compression | "No compression" here would mean putting the tar as it is, and that is obtained by **choosing the TAR format** |
+      | TAR | None (the field is grayed out) | It is only a container and has no compression |
 
-      形式を変えるとドロップダウンの中身が入れ替わり、**選んでいた段階はできるだけ保たれる**
-      （`ArchiveFormat::nearest_level()`）。保てないのは無圧縮の ZIP から tar 系へ移ったときだけで、
-      そのときは最速へ寄る。TAR の間は欄が空になり、形式を戻せば元の選択が戻る。
-    - **各段階が実際に渡す値**は形式ごとに読み替える（`infrastructure::local_filesystem::archive`）。
-      段階の名前が形式をまたいで同じ意味に読めることを優先しており、クレートの既定値には
-      合わせていない。
+      When the format is changed, the contents of the dropdown are swapped, and **the stage that was
+      selected is kept as far as possible** (`ArchiveFormat::nearest_level()`). The only case where it
+      cannot be kept is when moving from ZIP with no compression to a tar type, and then it moves to
+      the fastest. While TAR is selected the field is empty, and when the format is returned, the
+      original selection comes back.
+    - **The value each stage actually passes** is read differently for each format
+      (`infrastructure::local_filesystem::archive`). Priority is given to the names of the stages
+      reading with the same meaning across formats, and they are not matched to the crates' defaults.
 
-      | 段階 | ZIP (Deflate) | 7z (LZMA2) | gzip | bzip2 | xz | zstd |
+      | Stage | ZIP (Deflate) | 7z (LZMA2) | gzip | bzip2 | xz | zstd |
       | --- | --- | --- | --- | --- | --- | --- |
-      | 無圧縮 | `Stored` | `COPY` | (1) | (1) | (0) | (1) |
-      | 最速 | 1 | 1 | 1 | 1 | 0 | 1 |
-      | 高速 | 3 | 3 | 3 | 3 | 2 | 3 |
-      | 標準 | 6 | 6 | 6 | 6 | 6 | 6 |
-      | 高圧縮 | 8 | 8 | 8 | 8 | 8 | 12 |
-      | 最高圧縮 | 9 | 9 | 9 | 9 | 9 | 19 |
+      | Store (no compression) | `Stored` | `COPY` | (1) | (1) | (0) | (1) |
+      | Fastest | 1 | 1 | 1 | 1 | 0 | 1 |
+      | Fast | 3 | 3 | 3 | 3 | 2 | 3 |
+      | Normal | 6 | 6 | 6 | 6 | 6 | 6 |
+      | Good | 8 | 8 | 8 | 8 | 8 | 12 |
+      | Best | 9 | 9 | 9 | 9 | 9 | 19 |
 
-      括弧付きは**選択肢には出ないが届きうる**組み合わせ（下記）。zstd の最高圧縮を 22 でなく
-      19 にしてあるのは、20 以上が展開側にも大きなメモリを要求する「ultra」の領域だからである。
-    - **形式が出さない段階が届いたときは、最も近い段階へ寄せて書く。** 名前欄へ打った拡張子は
-      形式の選択より優先される（下記）ので、ZIP で無圧縮を選んでから `backup.tar.bz2` と打つ経路が
-      残る。パスワードと違って実害が無い（利用者の期待より強く圧縮されるだけ）ため、拒否せず
-      そのまま作る。読み替えは**全形式 × 全段階を網羅**しており、「起こらないはず」には
-      頼っていない——bzip2 はレベル 0 で panic する。
-    - **前回選んだ段階を覚える**（設定 `last_compress_level`）。ただし**その形式が実際に
-      選ばせたときだけ**で、TAR で確定しても記憶は動かない（欄が無効なので利用者の選択ではない）。
-  - **パスワードを掛けられる**（#1650）。ダイアログの形式の下にパスワード欄があり、入力すると
-    その鍵で暗号化した書庫を作る。空欄なら暗号化しない。
-    - **対応するのは ZIP（AES-256）と 7z（AES-256）だけ**である。tar 系は形式そのものに暗号化が
-      無いため、これらを選んでいる間パスワード欄は無効（グレーアウト）になり、入力済みの鍵は
-      そこで消える（無効な欄はその場で打ち直せないため、残すと下の拒否から抜け出せなくなる）。
-      対応可否の単一の定義元は `ArchiveFormat::supports_password()` で、形式を足すと網羅 `match`
-      が可否の判断を迫る。
-    - **名前欄へ直接 tar 系の拡張子を打った場合は、圧縮せずトーストで終わる。** 手入力の拡張子は
-      形式の選択より優先される（下記）ため、パスワード欄が有効なまま `backup.tar` と打つ経路が
-      残る。ここを通すと利用者が暗号化したつもりの平文の書庫ができるので、パスワードを消すか
-      対応する形式を選ぶよう促して投入しない。
-    - **7z のファイル名は暗号化しない**（7-Zip の `-mhe=off` 相当）。鍵なしでも一覧は出て、中身の
-      取り出しだけが失敗する。その帰結として、**作成した 7z を誤った鍵で展開したときは
-      「パスワードが違います」ではなく破損として扱われる**——鍵を認証する材料が書庫に無く、
-      誤鍵と破損を原理的に区別できないためである（[展開](#展開)の判定規約を参照）。ZIP は
-      パスワード検証値を持つので誤鍵とはっきり分かる。
-    - **入力した鍵はどこにも残さない。** 設定ファイルにも履歴にも書かず、ジョブ 1 回ぶんの指定
-      として運ぶだけである（残るのは形式とレベルだけ）。作成した書庫をあとで
-      閲覧・展開するときは、[展開](#展開)と同じくあらためてパスワードを尋ねられる。
-  - **選択項目ごとに個別の書庫を作れる**（#1478）。「選択項目ごとに個別のアーカイブを作成
-    （名前は各項目名から）」にチェックを入れると、選択をまとめず **1 項目 = 1 書庫**として
-    項目の数だけ圧縮ジョブを投入する。フォルダーを選んでいれば、その中身がまるごと 1 つの
-    書庫になる。複数のフォルダーを個別にバックアップする用途を想定した機能である。
-    - **出力名は各項目名から作る**（`separate_archive_names`）。基底の取り方は既定名と同じ
-      規則（拡張子を 1 つ落とす）で、`report.txt` → `report.zip`、フォルダー `sub` → `sub.zip`
-      になる。形式・圧縮レベル・パスワードは全ジョブで共通である。
-    - **名前欄の名前部分は使われないが、そこへ打った拡張子は形式の指定として効き続ける。**
-      規約を個別圧縮だけ別にすると「手入力の拡張子が優先される」規則が 2 つになるため、
-      下記の調停はモードによらず同じ 1 本を通す。個別圧縮のときだけ**名前欄が空でも実行できる**
-      ——名前部分が使われない以上「欄を空にする」操作は自然で、そこを弾くと黙って何も起きない。
-    - **出力名は選択項目とも、出力名どうしとも衝突しない。** 前者を避けないと `backup.zip` を
-      選んだときに宛先が入力自身になり（下記の理由で中身が消える）、後者を避けないと
-      `backup.zip` と `backup.txt` を同時に選んだときに両方が `backup~1.zip` になり、
-      後のジョブが先に作った書庫を潰す。避け方は既定名と同じ `~N`（`backup~1.zip`,
-      `backup~2.zip`）で、判定はファイルシステムの名前規則（`NameEquivalence`）に従う。
-    - **チェックの状態は覚えない**（形式・圧縮レベルと違う点）。既定は常にオフである——
-      記憶すると、次に「まとめて 1 つ」を作りたい利用者が、名前欄に打った名前が使われないまま
-      項目の数だけ書庫を受け取ることになる。
-    - ジョブは項目ごとに独立しているため、進捗も履歴に積まれる単位も項目ごとになる
-      （圧縮そのものは記録されるだけで[取り消し](#取り消し)はできない。これは単一モードと同じ）。
-  - **形式は前回選んだものを覚える**（設定 `last_compress_format`）。既定名は先頭の選択項目から
-    拡張子を除いた `<名前>.<前回形式の拡張子>` になる。未設定・未知の値は ZIP へ倒す。
-  - **宛先を圧縮対象そのものにはできない。** `backup.7z` を選んで 7z 形式で固めると宛先名が
-    その `backup.7z` 自身になりうるが、書き出しは走査より先に宛先を truncate するため、通すと
-    入力書庫の中身が消える。既定名は選択項目と衝突する場合に `~1` を挟んで避け（`backup~1.7z`）、
-    手入力で同名を指定した場合はジョブを投入せず「圧縮対象と同じ名前は指定できません」の
-    トーストで終わる。同名かどうかの判定はファイルシステムの名前規則（`NameEquivalence`）に従う
-    ため、Windows ローカルでは `BACKUP.ZIP` と `backup.zip` も同名として扱う。
-  - ドロップダウンで形式を変えると、名前欄の拡張子も追従する（名前部分は保たれる）。
-    逆に**名前欄へ直接打った拡張子はドロップダウンの選択より優先される**——`backup.7z` と
-    打てば、ドロップダウンが ZIP のままでも 7z で作られる。名前が形式を名乗っていないとき
-    （`backup.old` や拡張子なし）だけドロップダウンの選択が使われる。
-  - **ローカルファイルシステム限定**である。圧縮能力（`CompressibleFileSystem`）を実装しているのは
-    ローカルだけで、クラウド・アーカイブ内・検索結果・疑似フォルダーを開いているときは、名前入力
-    ダイアログを出す前に「この場所は圧縮に対応していません」のトーストで終わる。
-  - 閲覧（ブラウズ）できる書庫形式は上記 7 種類以外にも多数あるが、**読めることと作成・展開できることは
-    別**である。対応形式の一覧は [archive_providers.md](../../development/archive_providers.md) を参照。
-    なお名前欄で認識される拡張子には、主拡張子の別名（`.tgz` / `.tbz2` / `.txz`）も含まれる。
-    `backup.tgz` と打てば TAR + gzip で作られる（作成後の名前は打ったとおり `backup.tgz`）。
+      Those in parentheses are combinations that **are not shown as choices but can arrive** (see
+      below). The Best of zstd is 19 and not 22 because 20 and above is the "ultra" territory that also
+      demands a large amount of memory on the extraction side.
+    - **When a stage that the format does not offer arrives, it is written after moving to the nearest
+      stage.** An extension typed into the name field takes priority over the format selection (see
+      below), so a route remains where "no compression" is chosen on ZIP and then `backup.tar.bz2` is
+      typed. Unlike the password, there is no real harm (it is only compressed more strongly than the
+      user expects), so it is not rejected and is created as it is. The reading covers **all formats ×
+      all stages** and does not rely on "it should not happen" — bzip2 panics at level 0.
+    - **The stage chosen last time is remembered** (the setting `last_compress_level`). However, this
+      is **only when that format actually let the user choose**, and confirming with TAR does not move
+      the memory (the field is disabled, so it is not the user's choice).
+  - **A password can be set** (#1650). The dialog has a password field under the format, and when
+    something is entered, an archive encrypted with that key is created. If it is empty, it is not
+    encrypted.
+    - **Only ZIP (AES-256) and 7z (AES-256) are supported.** The tar types have no encryption in the
+      format itself, so while one of them is selected the password field is disabled (grayed out) and
+      the key already entered is erased at that point (a disabled field cannot be retyped on the spot,
+      so leaving it would make it impossible to get out of the refusal below). The single source of
+      definition of whether it is supported is `ArchiveFormat::supports_password()`, and adding a format
+      makes the exhaustive `match` force a decision on it.
+    - **When a tar-type extension is typed directly into the name field, it ends with a toast without
+      compressing.** An extension typed by hand takes priority over the format selection (see below),
+      so a route remains where `backup.tar` is typed while the password field is still enabled. If this
+      were let through, it would produce a plaintext archive that the user thought was encrypted, so
+      the job is not submitted, and the user is urged to clear the password or choose a supported
+      format.
+    - **The file names of a 7z are not encrypted** (equivalent to `-mhe=off` of 7-Zip). Even without a
+      key the list is shown, and only the extraction of the contents fails. As a consequence, **when a
+      7z that was created is extracted with a wrong key, it is treated as corrupted and not as
+      "Incorrect password"** — the archive has no material to authenticate the key, so a wrong key and
+      corruption cannot in principle be distinguished (see the judgment convention of
+      [Extract](#展開)). ZIP has a password verification value, so a wrong key is clearly recognized.
+    - **The key that was entered is not kept anywhere.** It is not written to the settings file or the
+      history, and is only carried as the specification for one job (only the format and the level
+      remain). When the created archive is later browsed or extracted, the password is asked for again,
+      the same as in [Extract](#展開).
+  - **A separate archive can be created for each selected item** (#1478). When "Create a separate
+    archive for each selected item (named after each item)" is checked, the selection is not gathered,
+    and compression jobs are submitted for the number of items, as **1 item = 1 archive**. If a folder
+    is selected, its whole contents become one archive. It is a feature intended for backing up
+    multiple folders individually.
+    - **The output name is built from each item name** (`separate_archive_names`). The way of taking the
+      base is the same rule as the default name (drop one extension), and `report.txt` → `report.zip`,
+      and the folder `sub` → `sub.zip`. The format, the compression level and the password are common
+      to all jobs.
+    - **The name part of the name field is not used, but an extension typed there continues to work as
+      a specification of the format.** If the convention were made different only for individual
+      compression, there would be two rules for "an extension typed by hand takes priority", so the
+      arbitration below goes through the same single path regardless of the mode. Only for individual
+      compression, **it can be executed even when the name field is empty** — since the name part is
+      not used, the operation of "emptying the field" is natural, and rejecting it would make nothing
+      silently happen.
+    - **The output names collide neither with the selected items nor with each other.** If the former
+      were not avoided, selecting `backup.zip` would make the destination the input itself (and the
+      contents would be erased for the reason below), and if the latter were not avoided, selecting
+      `backup.zip` and `backup.txt` at the same time would make both `backup~1.zip`, and the later job
+      would destroy the archive made earlier. The way of avoiding is the same `~N` as the default name
+      (`backup~1.zip`, `backup~2.zip`), and the judgment follows the name rule of the file system
+      (`NameEquivalence`).
+    - **The state of the check is not remembered** (a difference from the format and the compression
+      level). The default is always off — if it were remembered, a user who next wants to create "one
+      together" would receive as many archives as there are items, with the name typed in the name field
+      unused.
+    - Jobs are independent per item, so both the progress and the unit put in the history are per item
+      (the compression itself is only recorded and cannot be [undone](#取り消し). This is the same as the
+      single mode).
+  - **The format chosen last time is remembered** (the setting `last_compress_format`). The default name
+    is `<name>.<extension of the previous format>`, which is the first selected item with its extension
+    removed. An unset or unknown value falls back to ZIP.
+  - **The destination cannot be the compression target itself.** If `backup.7z` is selected and packed
+    in the 7z format, the destination name can become that `backup.7z` itself, but the writing
+    truncates the destination before the scan, so letting it through would erase the contents of the
+    input archive. The default name avoids a collision with a selected item by inserting `~1`
+    (`backup~1.7z`), and when the same name is specified by hand, the job is not submitted and it ends
+    with the toast "Cannot use the name of an item being compressed". The judgment of whether the names
+    are the same follows the name rule of the file system (`NameEquivalence`), so on Windows local,
+    `BACKUP.ZIP` and `backup.zip` are also treated as the same name.
+  - When the format is changed with the dropdown, the extension in the name field follows (the name part
+    is kept). Conversely, **an extension typed directly into the name field takes priority over the
+    dropdown selection** — if `backup.7z` is typed, it is created as 7z even if the dropdown is still
+    ZIP. Only when the name does not declare a format (`backup.old` or no extension) is the dropdown
+    selection used.
+  - It is **limited to the local file system**. Only the local one implements the compression
+    capability (`CompressibleFileSystem`), and while a cloud, the inside of an archive, search results
+    or a pseudo folder is open, it ends with the toast "Compression is not supported in this location"
+    before the name input dialog is shown.
+  - There are many archive formats that can be browsed other than the 7 kinds above, but **being able to
+    read and being able to create and extract are different**. For the list of supported formats, see
+    [archive_providers.md](../../development/archive_providers.md). Note that the extensions recognized in
+    the name field also include aliases of the main extensions (`.tgz` / `.tbz2` / `.txz`). If
+    `backup.tgz` is typed, it is created as TAR + gzip (the name after creation is `backup.tgz` as
+    typed).
 
-#### 展開
+#### Extract
 
-- **動作**: 選択された書庫ファイルを展開（解凍）する。**書庫の中を開いている場合は、選んだ
-  項目だけを取り出す**（#1364）。
-- **詳細**:
-  - 展開先の指定ダイアログが表示される。初期値は現在開いているフォルダーである。展開先に検索
-    結果・タグの一覧など、実体を持たない合成ビューを入力しても実行できない（#2256）。
-  - 対象は**単一選択のときだけ**である。2 件以上選択している場合は何もしない
-    （書庫の中から取り出す場合は複数選択できる。下記「[書庫の中から取り出す](#書庫の中から取り出す)」を参照）。
-  - **書庫の中身が単一のフォルダーだけなら、その階層を作らずに展開できる**（#1364）。展開先の
-    ダイアログにチェックボックスがあり、入れると `dest\src\file.txt` ではなく
-    `dest\file.txt` として書き出される。
-    - **剥がせるかどうかは書庫が決める。** チェックを入れても、次のいずれかに当てはまる書庫は
-      従来どおり展開する。
-      - トップレベルのエントリが 2 つ以上ある（＝「単一のフォルダー」ではない）。
-      - トップレベルにファイルがある（フォルダー 1 つだけ、ではない）。
-      - そのフォルダーの下にエントリが 1 件も無い（空フォルダーを固めただけ。剥がすと
-        展開結果が何も残らない）。
-      - 先頭のセグメントが平名でない（`..` やドライブ文字）。**剥がすと
-        [展開先の外を指すエントリの検査](#展開)を素通りしてしまう**ため、ここは剥がさない。
-    - 剥がすかどうかの判定は**書き出しに使うのと同じ名前**で行う。ZIP のエントリ名は
-      [`zip_filename_encoding`](configuration.md#13-initial-determination-of-zip_filename_encoding)（および
-      [書庫単位の上書き](#書庫の文字コードを指定)）で復号した後の綴りを見るので、日本語の
-      フォルダー名でも同じように剥がれる。
-    - 剥がしたときも**進捗の分母は書庫内の総エントリ数のまま**で、書き出さないルートの
-      エントリぶんも件数は進む。
-    - チェックの状態は設定 [`last_extract_skip_single_root`](configuration.md) に記憶され、
-      次に展開するときの初期値になる。既定は「作る」（従来の挙動）。
-    - **展開先の外を指すエントリの検査は剥がした後の名前に対して働く。** `root/../../x.txt`
-      のようなエントリは、剥がして `../../x.txt` になった時点で拒否される。
-  - **展開できるのは[圧縮](#圧縮)で作成できるのと同じ 7 形式**である（#1275）。形式は書庫の
-    ファイル名から決める——圧縮側と違い、展開側には「この書庫は何か」を名前以外に伝えるものが
-    無いためである。判定には主拡張子に加えて閲覧側と同じ**別名拡張子**も使う（`.tgz` / `.tbz2` /
-    `.txz`）。
-  - **ZIP のエントリ名は閲覧側と同じ復号を通る**（#1283）。UTF-8 フラグが立っていない ZIP の
-    名前は設定 [`zip_filename_encoding`](configuration.md#13-initial-determination-of-zip_filename_encoding)
-    のコードページで復号するので、Shift-JIS で名前が書かれた書庫でも一覧に出るのと同じ名前で
-    ディスクへ書かれる。ディレクトリかどうかの判定と展開先の外の検査も復号後の名前で行う。
-    [書庫の文字コードを指定](#書庫の文字コードを指定)で書庫ごとの上書きを設定している場合は、
-    展開もその値を使う（一覧と展開が別々の名前になることはない）。
-  - **パスワード付きの ZIP / 7z を展開できる**（#1397）。鍵が要る書庫では展開の開始時に
-    パスワード入力ダイアログが出て、正しい鍵を入れると展開が進む。間違えると「パスワードが
-    違います」を添えて入力し直しになり、キャンセルすると何も展開せずに終わる。
-    - **鍵の要否も可否も書き出す前に決まる。** 誤ったパスワードを入れても、展開先には
-      **1 バイトも書かれない**（平文エントリが先にある混在 ZIP でも同じ）。判定は形式ごとに違う。
-      - ZIP: 中央ディレクトリの暗号化フラグで要否を判定し、可否は暗号化エントリを**末尾まで
-        読み捨てて**（AES は認証コード、ZipCrypto は CRC が照合される）確かめる。復号リーダーを
-        組めるかだけでは足りない——構築時に見るのは AES で 2 バイト・ZipCrypto で 1 バイトの
-        パスワード検証値だけで、誤った鍵をそれぞれ 1/65536・1/256 で受理してしまう。
-      - 7z: ブロックのコーダー連鎖で要否を判定し、可否は**中身を最後まで復号して CRC まで
-        照合**して確かめる。ヘッダーが平文の 7z は誤った鍵でも書庫を開けてしまい、しかも
-        伸長を伴わない格納（`Copy`）では誤鍵の乱数列を読んでもデコーダーが落ちないため、
-        途中で打ち切ると誤鍵を成功と誤判定する。代償は暗号化された 7z を復号し直す 1 周ぶん。
-        なお **CRC を持たない 7z は誤鍵を検出できない**（照合するものが無い）。
-      - どちらの形式でも、検証は**読み取りのたびにキャンセルを見る**。巨大なエントリ 1 件
-        （ソリッドなら巨大なブロック）を復号し終えるまでキャンセルが効かない、という状態を
-        作らないため。
-      - **鍵が既に認証された後の失敗は、パスワードのせいにしない。** ZIP のパスワード検証値を
-        通った後や、ヘッダー暗号化 7z を開けた後で内容の照合に失敗するのは、正しい鍵で書庫が
-        壊れているケースである。ここで「パスワードが違います」を出すと**同じ正しい鍵を入れ続ける
-        限り再入力を促され続ける**ので、「書庫の中身を復元できませんでした。壊れている可能性が
-        あります」として終わる。
-      - **ヘッダーが平文の 7z は鍵と破損を区別できないので、入力し直しは 1 度まで。** この形式は
-        鍵を認証する材料を持たず、誤ったパスワードでも正しいパスワード＋破損でも同じ「復号結果が
-        照合を通らない」になる。1 度目は打ち間違いとみて入力し直しになるが、**入れ直した
-        パスワードでも同じなら**パスワードの問題ではないと判断して破損として終わる。
-      - **復号以前の入出力の失敗（デバイスが外れた・権限が落ちた等）は、その原因のまま出す。**
-        パスワードとは無関係なので、入力し直しの対象にしない。判定は失敗の**種別ではなく出所**で
-        行う（#2074）——書庫を読む口が自分の失敗を記録し、読み取りが失敗したときにその記録が
-        あれば環境側、無ければ復号器（＝書庫の中身）の失敗とみなす。種別の許可リストで環境側を
-        当てる形では、NAS（SMB）越しの読み取りで返る「予期しないネットワーク エラー」
-        （os error 59）のように分類の無い種別を取りこぼし、「書庫の中身を復元できませんでした」
-        と誤診していた。
-    - **暗号化されていない書庫では一切訊かない。** 展開は必ず「鍵なし」で試し、鍵が要ると
-      分かってから初めて尋ねる。
-    - **入れた鍵はそのセッションのあいだ、その書庫について覚えている。** 同じ書庫を続けて
-      展開するときも、`archive://` として開いて中を見るときも訊き直さない。設定ファイルへは
-      書かないので、アプリを閉じると忘れる。間違った鍵は覚えない。
-    - 対応するのは ZIP（ZipCrypto / AES）と 7z。tar 系は形式として暗号化を持たない。
-  - **ネットワーク越しの書庫は、一過性のネットワークエラーで読み取りが失敗しても開き直して
-    続きから読む**（#2074）。対象は `ERROR_UNEXP_NET_ERR` / `ERROR_NETNAME_DELETED` /
-    `ERROR_BAD_NETPATH` 等の接続の瞬断に相当する Win32 エラーで、1 回の読み取りにつき最大 3 回
-    （1 秒間隔）。キャンセルされていれば待たずに失敗させ、その失敗は**取り消しとして扱う**
-    （入出力エラーのダイアログにはならず、ジョブ履歴も「キャンセル」になる。#2126）。再開しても
-    直らなければ、その入出力エラーがそのまま出る。同じ読み口を `archive://` として開く閲覧
-    （一覧・プレビュー・書庫の中の書庫への進入）と、圧縮の元ファイルの読み取りも使う
-    （#2082 / #2088 / #2089）。**RAR の閲覧だけは例外**で、ライブラリがパスから直接開く
-    ため再開されず、瞬断の入出力エラーがそのまま出る（LZH は #2149 で同じ読み口に乗った）。実装側の規則は
-    [archive_providers.md の「書庫ファイルの読み口」](../../development/archive_providers.md#reading-archive-files-archivesource)。
-  - **展開先がネットワーク越しなら、書き出し側の一過性のネットワークエラーも開き直して続きから
-    書く**（#2081）。展開先がネットワークパス（UNC またはネットワークドライブ）のときは出力
-    ファイルを**非キャッシュ（`FILE_FLAG_NO_BUFFERING`）の同期書き**で開く。既定のキャッシュ書き
-    では `write` の成功がクライアント側のキャッシュへ入ったことしか意味せず、瞬断の後に「どこまで
-    相手に届いたか」を知る手段が無い（届いていない区間を穴のまま残して「完全」なファイルを作り
-    かねない）。非キャッシュの同期書きなら成功した分は相手が受け取っているので、失敗したら
-    開き直して**成功済みの位置へ戻り**、そこから書き直す。対象のエラー・回数・間隔・キャンセル時の
-    扱いは読み取り側と同じで、出力ファイルの作成・ディレクトリ作成・末尾の切り詰めにも同じ規則を
-    掛ける。開き直した先が成功済みの長さより短ければ（相手が受け取ったはずのデータを失っている）
-    再開せず失敗させる。**ローカルの展開先では今までどおりキャッシュ書きで、再開もしない**
-    （ローカルディスクはこの種のエラーを返さず、非キャッシュ書きの代償——64 KiB より大きな
-    整列した書き込みが要り、実測でキャッシュ書きの 0.6〜0.9 倍の速度——を払う理由が無い）。
-    `FILE_FLAG_WRITE_THROUGH` を使わないのは、開発機の NAS で 0.5〜3 MiB/s まで落ちたうえ
-    全回失敗したため。
-  - **途中で失敗・キャンセルしたときは、書きかけの出力ファイルを消す**（#2074）。切れたファイルは
-    見た目が完全なファイルと区別できない。それまでに書き終えたファイルはそのまま残る
-    （[ファイルの分割](#ファイルの分割)と同じ規約）。キャンセルは書き出しの途中（64 KiB ごと）でも効く。
-    削除自体が一過性のネットワークエラーで失敗したときも、読み取りと同じ規則（最大 3 回・1 秒間隔）で
-    やり直す——展開先が NAS なら、書き出しを落とした瞬断が直後の削除にも掛かるため。それでも
-    消せなければ警告ログに残して、元の失敗をそのまま出す。
-  - **閲覧できるが展開できない形式がある。** `.rar` / `.iso` / `.lzh` / `.cab` / 単体圧縮
-    （`.gz` / `.bz2` / `.xz` / `.zst` / `.lz4`）は作成手段が無く、展開コマンドも扱わない。
-    実行すると「展開に対応していない形式です」のエラーになる。これらは書庫を `archive://` として
-    開き、中身をコピーして取り出す。
-  - **展開先の外を指すエントリは書き出さずに飛ばす。** 検査は 2 段で、全形式が同じ経路を通る。
-    - **名前の字句検査**: `../` や絶対パス・ドライブ文字を含むエントリ名を拒否する（zip-slip）。
-    - **実パスの検査**: 書き込み直前に、既に存在する最も深い親を実パスへ解決し、それが展開先
-      （同じく実パスへ解決したもの）の配下に留まることを確かめる。展開先に前から在る
-      ジャンクションやシンボリックリンク（例: `dest\link` が `C:\outside` を指す）を辿って
-      外へ書くのを防ぐ。名前が `link/victim.txt` なら字句検査は通ってしまうため、字句検査
-      だけでは足りない。**リンク先がまだ無いリンク（dangling）も辿らない**——リンクを辿る
-      存在判定では「無い」と見えてしまい、書き込みがリンク先に実体を作ってしまうため、
-      リンク自体の有無で判定する。展開先そのものがジャンクションでも、その実体の配下なら
-      通常どおり展開する。
+- **Behavior**: Extracts (decompresses) the selected archive file. **When the inside of an archive is
+  open, only the selected items are taken out** (#1364).
+- **Details**:
+  - The extraction destination specification dialog is shown. The initial value is the currently open
+    folder. Even if a synthetic view that has no entity of its own, such as search results or a tag list,
+    is entered as the extraction destination, it cannot be executed (#2256).
+  - The target is **only for a single selection**. If 2 or more are selected, nothing is done (when
+    taking out from inside an archive, multiple selection is possible. See "[Taking Out from Inside an
+    Archive](#書庫の中から取り出す)" below).
+  - **If the contents of the archive are only a single folder, it can be extracted without creating that
+    hierarchy** (#1364). There is a checkbox in the extraction destination dialog, and when it is
+    checked, the output is `dest\file.txt` instead of `dest\src\file.txt`.
+    - **Whether it can be peeled is decided by the archive.** Even if the checkbox is checked, an
+      archive that meets any of the following is extracted as before.
+      - There are 2 or more top-level entries (i.e. it is not "a single folder").
+      - There is a file at the top level (not just one folder).
+      - There is not a single entry under that folder (an empty folder was merely packed. If peeled,
+        nothing would remain as the extraction result).
+      - The first segment is not a plain name (`..` or a drive letter). **If peeled, it would slip
+        through [the check of entries pointing outside the extraction destination](#展開)**, so it is
+        not peeled here.
+    - The judgment of whether to peel is made with **the same name that is used for writing**. The entry
+      names of a ZIP look at the spelling after decoding with
+      [`zip_filename_encoding`](configuration.md#13-initial-determination-of-zip_filename_encoding) (and
+      [the per-archive override](#書庫の文字コードを指定)), so a Japanese folder name is peeled in the
+      same way.
+    - Even when peeled, **the denominator of the progress remains the total number of entries in the
+      archive**, and the count also advances for the entry of the root that is not written.
+    - The state of the check is remembered in the setting
+      [`last_extract_skip_single_root`](configuration.md) and becomes the initial value the next time
+      an extraction is done. The default is "create" (the previous behavior).
+    - **The check of entries pointing outside the extraction destination works on the name after
+      peeling.** An entry such as `root/../../x.txt` is rejected at the point where it becomes
+      `../../x.txt` after peeling.
+  - **What can be extracted are the same 7 formats as can be created by [Compress](#圧縮)** (#1275). The
+    format is decided from the file name of the archive — unlike the compression side, the extraction
+    side has nothing other than the name to tell "what this archive is". For the judgment, in addition to
+    the main extension, the same **alias extensions** as on the browsing side are used (`.tgz` / `.tbz2`
+    / `.txz`).
+  - **The entry names of a ZIP go through the same decoding as on the browsing side** (#1283). The names
+    of a ZIP without the UTF-8 flag are decoded with the code page of the setting
+    [`zip_filename_encoding`](configuration.md#13-initial-determination-of-zip_filename_encoding), so
+    even an archive whose names are written in Shift-JIS is written to disk with the same names as shown
+    in the list. The judgment of whether it is a directory and the check outside the extraction
+    destination are also made on the decoded names. If a per-archive override is set in
+    [Pick Archive File Name Encoding](#書庫の文字コードを指定), the extraction also uses that
+    value (the list and the extraction never end up with different names).
+  - **ZIP / 7z with a password can be extracted** (#1397). For an archive that needs a key, a password
+    input dialog appears at the start of the extraction, and when the correct key is entered, the
+    extraction proceeds. If it is wrong, it goes back to input again with "Incorrect password" attached,
+    and if canceled, it ends without extracting anything.
+    - **Both whether a key is needed and whether it is correct are decided before writing.** Even if a
+      wrong password is entered, **not a single byte is written** to the extraction destination (the same
+      for a mixed ZIP with plaintext entries first). The judgment differs by format.
+      - ZIP: Whether it is needed is judged by the encryption flag of the central directory, and
+        whether it is correct is confirmed by **reading and discarding to the end** the encrypted
+        entries (for AES the authentication code, and for ZipCrypto the CRC, is verified). Whether a
+        decryption reader can be built is not enough — what is looked at on construction is only the
+        password verification value, 2 bytes for AES and 1 byte for ZipCrypto, and a wrong key would be
+        accepted with probability 1/65536 and 1/256 respectively.
+      - 7z: Whether it is needed is judged by the coder chain of the block, and whether it is correct is
+        confirmed by **decrypting the contents to the end and verifying up to the CRC**. A 7z whose header
+        is plaintext can open the archive even with a wrong key, and with storage that involves no
+        decompression (`Copy`), the decoder does not fail even when reading the random sequence of a wrong
+        key, so cutting off partway would misjudge a wrong key as a success. The cost is one pass of
+        decrypting the encrypted 7z again. Note that **a 7z without a CRC cannot detect a wrong key**
+        (there is nothing to verify against).
+      - In both formats, the verification **checks for cancellation at every read**, so as not to create a
+        state where the cancellation does not take effect until one huge entry (a huge block if solid)
+        has been decrypted.
+      - **A failure after the key has already been authenticated is not blamed on the password.** A
+        failure of the verification of the contents after passing the password verification value of ZIP,
+        or after opening a header-encrypted 7z, is a case where the archive is corrupted with the correct
+        key. If "Incorrect password" were shown here, **the user would keep being urged to re-enter as long
+        as the same correct key is entered**, so it ends as "The archive contents could not be restored; it
+        may be damaged".
+      - **A 7z whose header is plaintext cannot distinguish a key from corruption, so re-entry is
+        allowed only once.** This format has no material to authenticate the key, and both a wrong password
+        and the correct password plus corruption result in the same "the decryption result does not pass
+        verification". The first time it is taken as a typo and goes back to input, but **if the re-entered
+        password gives the same result**, it is judged not to be a password problem and ends as corruption.
+      - **An I/O failure before decryption (a device was removed, permission was lost, etc.) is shown with
+        that cause as it is.** It is unrelated to the password, so it is not made a target of re-entry. The
+        judgment is made by the **origin, not the kind** of the failure (#2074) — the entry that reads the
+        archive records its own failures, and when a read fails, if that record exists it is regarded as
+        the environment side, and if not, as a failure of the decoder (i.e. the contents of the archive). In
+        the form that identified the environment side with an allowlist of kinds, a kind with no
+        classification, such as the "unexpected network error" (os error 59) returned by a read over a NAS
+        (SMB), was missed and misdiagnosed as "The archive contents could not be restored".
+    - **An archive that is not encrypted is never asked.** The extraction always tries "without a key" and
+      asks only after it is known that a key is needed.
+    - **The key that was entered is remembered for that archive during that session.** It is not asked
+      again when the same archive is extracted in succession, nor when it is opened as `archive://` to look
+      inside. It is not written to the settings file, so it is forgotten when the app is closed. A wrong
+      key is not remembered.
+    - What is supported is ZIP (ZipCrypto / AES) and 7z. The tar types have no encryption as a format.
+  - **For an archive over a network, even if a read fails with a transient network error, it is reopened
+    and read on from where it left off** (#2074). The targets are Win32 errors equivalent to a momentary
+    disconnection, such as `ERROR_UNEXP_NET_ERR` / `ERROR_NETNAME_DELETED` / `ERROR_BAD_NETPATH`, up to 3
+    times per read (1-second intervals). If it has been canceled, it fails without waiting, and that
+    failure is **treated as a cancel** (it does not become an I/O error dialog, and the job history also
+    becomes "Canceled". #2126). If it does not recover even after resuming, that I/O error is shown as it
+    is. Browsing that opens the same read entry as `archive://` (the list, the preview, and entering an
+    archive inside an archive) and the reading of the source files of compression also use it (#2082 /
+    #2088 / #2089). **Only the browsing of RAR is an exception**: the library opens it directly from the
+    path, so it is not resumed, and the I/O error of the momentary disconnection is shown as it is (LZH
+    got onto the same read entry in #2149). For the rule on the implementation side, see
+    ["Reading archive files" of archive_providers.md](../../development/archive_providers.md#reading-archive-files-archivesource).
+  - **When the extraction destination is over a network, a transient network error on the writing side is
+    also handled by reopening and writing on from where it left off** (#2081). When the extraction
+    destination is a network path (UNC or a network drive), the output file is opened with **uncached
+    (`FILE_FLAG_NO_BUFFERING`) synchronous writes**. With the default cached writes, the success of
+    `write` only means that the data entered the cache on the client side, and after a momentary
+    disconnection there is no means to know "how far it reached the other side" (a section that did not
+    arrive could be left as a hole and make a "complete" file). With uncached synchronous writes, what
+    succeeded has been received by the other side, so on failure it reopens, **returns to the position
+    that has succeeded**, and writes again from there. The targeted errors, the count, the interval and the
+    handling on cancel are the same as on the reading side, and the same rule is applied to the creation
+    of the output file, the creation of directories and the truncation at the end. If the reopened one is
+    shorter than the length that had succeeded (data that the other side should have received has been
+    lost), it is not resumed and fails. **For a local extraction destination, it is cached writes as
+    before, and it does not resume** (a local disk does not return this kind of error, and there is no
+    reason to pay the cost of uncached writes — aligned writes larger than 64 KiB are required, and by
+    measurement it runs at 0.6 to 0.9 times the speed of cached writes). `FILE_FLAG_WRITE_THROUGH` is not
+    used because it dropped to 0.5 to 3 MiB/s on the NAS of the development machine and failed every
+    time.
+  - **When it fails or is canceled partway, the partially written output file is deleted** (#2074). A cut
+    file cannot be distinguished by appearance from a complete file. Files that have been completely
+    written up to then remain as they are (the same convention as [Split File](#ファイルの分割)). The
+    cancel takes effect even in the middle of writing (every 64 KiB). When the deletion itself fails with
+    a transient network error, it is retried with the same rule as reading (up to 3 times, 1-second
+    intervals) — if the extraction destination is a NAS, the momentary disconnection that dropped the
+    writing also affects the deletion right after. If it still cannot be deleted, it is left in the
+    warning log and the original failure is shown as it is.
+  - **There are formats that can be browsed but not extracted.** `.rar` / `.iso` / `.lzh` / `.cab` /
+    single-file compression (`.gz` / `.bz2` / `.xz` / `.zst` / `.lz4`) have no means of creation, and the
+    extract command does not handle them either. When executed, it becomes the error "Extraction does not
+    support this archive format". For these, the archive is opened as `archive://` and the contents are
+    copied out.
+  - **Entries pointing outside the extraction destination are skipped without being written.** The check
+    has 2 stages, and all formats go through the same route.
+    - **Lexical check of names**: Rejects entry names that contain `../`, an absolute path or a drive
+      letter (zip-slip).
+    - **Check of the real path**: Just before writing, resolves the deepest parent that already exists to
+      the real path, and confirms that it stays under the extraction destination (also resolved to the
+      real path). This prevents writing outside by following a junction or symbolic link that already
+      exists in the extraction destination (for example, `dest\link` pointing to `C:\outside`). If the
+      name is `link/victim.txt`, the lexical check passes, so the lexical check alone is not enough.
+      **A link whose target does not exist yet (dangling) is not followed either** — an existence check
+      that follows the link would see "nothing there", and the write would create the entity at the link
+      target, so the judgment is made by whether the link itself exists. Even if the extraction
+      destination itself is a junction, it is extracted as usual if it is under that entity.
 
-    どちらで弾いても展開自体はエラーにならず、残りのエントリは通常どおり展開される。
-  - **ローカルファイルシステム限定**である。非対応の場所では「この場所は展開に対応していません」の
-    トーストで終わる。
+    Whichever rejects it, the extraction itself does not become an error, and the remaining entries are
+    extracted as usual.
+  - It is **limited to the local file system**. In an unsupported place, it ends with the toast
+    "Extraction is not supported in this location".
 
-##### 書庫の中から取り出す
+##### Taking Out from Inside an Archive
 
-書庫を仮想フォルダーとして開いている（`archive://`）状態で展開を実行すると、**選んだ項目だけを
-取り出す**（#1364）。書庫まるごとの展開とは別の経路で、次の点が違う。
+When extraction is executed while an archive is open as a virtual folder (`archive://`), **only the
+selected items are taken out** (#1364). It is a route separate from extracting the whole archive, and
+differs in the following points.
 
-- **複数選択できる。** フォルダーを選べば配下ごと取り出す。
-- 展開先の指定ダイアログが**必ず**表示される（2 ペインでも反対ペインへ黙って運ばない）。初期値は
-  **書庫ファイルが置かれているフォルダー**——カレントは書庫の中で、ZIP 以外やネストした書庫では読み取り専用であり、そのまま
-  確定できる値にならないためである。入れ子の書庫では、実体のある一番外側の書庫の場所まで戻る。
-- 実体は通常の[コピー](#コピー)と同じジョブなので、進捗・上書き確認・[取り消し](#取り消し)・
-  タグの追随はすべてコピーと同じ規則で動く。
-- 「単一フォルダーの階層を作らない」チェックは**出ない**。利用者が項目を名指ししている以上、
-  選んだフォルダーを黙って剥がすのは意図に反する。外したい階層があれば、その中へ入って選び直す。
-- **`.rar` / `.iso` / `.lzh` / `.cab` / 単体圧縮でも使える。** 書庫まるごとの展開が対応する 7 形式に
-  限られるのに対し、こちらは閲覧できる形式ならすべて通る（閲覧側のプロバイダーがそのまま使われる）。
-- **入口**: 一覧のコンテキストメニュー「展開...」（書庫の中でだけ現れる）、`U`、
-  コマンドパレット（`extract`）。どれも同じコマンド（`IDM_FILE_EXTRACT`）で、対象がどこに
-  在るかで動作が分かれる。
+- **Multiple selection is possible.** If a folder is selected, it is taken out together with everything
+  under it.
+- The extraction destination specification dialog is shown **always** (even with 2 panes, it is not
+  silently carried to the opposite pane). The initial value is **the folder where the archive file is
+  placed** — the current folder is inside the archive, which is read-only for archives other than ZIP and
+  for nested archives, so it would not be a value that can be confirmed as it is. For a nested archive, it
+  goes back to the location of the outermost archive that has an entity.
+- The substance is the same job as the ordinary [Copy](#コピー), so the progress, the overwrite
+  confirmation, [Undo](#取り消し) and the following of tags all work by the same rules as Copy.
+- The "Skip the top folder if the archive contains only one" checkbox **does not appear**. Since the user
+  names the items, silently peeling the selected folder goes against the intent. If there is a hierarchy
+  to remove, enter it and select again.
+- **It can also be used for `.rar` / `.iso` / `.lzh` / `.cab` / single-file compression.** While
+  extracting a whole archive is limited to the 7 supported formats, this passes for every format that
+  can be browsed (the provider on the browsing side is used as it is).
+- **Entry points**: the context menu "Extract..." of the list (it appears only inside an archive), `U`,
+  and the command palette (`extract`). All are the same command (`IDM_FILE_EXTRACT`), and the behavior
+  splits according to where the target is.
 
-#### ファイルの分割
+#### Split File
 
-- **動作**: 選択されたファイルを、指定サイズごとの連番ファイルに分ける（#868）。
-- **トリガー**: メニューバーの「ツール > ファイルの分割…」、コマンドパレット（`split` / `divide`）。
-  **既定のキー割当は持たない**（`[keybindings]` に `split` として割り当てられる）。
-- **詳細**:
-  - パートの基底名の入力欄と、**分割サイズのドロップダウン**を持つダイアログが表示される。
-    作成先は現在開いているフォルダーで、**元のファイルはそのまま残る**（移動ではない）。
-  - パート名は **元の名前 + `.001`** である（`report.pdf` → `report.pdf.001`,
-    `report.pdf.002`, …）。拡張子を落とさないので、[結合](#ファイルの結合)は `.NNN` を
-    剥がすだけで元の名前と拡張子を復元できる。連番は 3 桁ゼロ埋めで、999 を超えると
-    `.1000` のように桁が伸びる。
-  - **分割サイズはドロップダウンから選んでも手で書いてもよい**（編集可能なコンボ）。プリセットは
-    1440 KB（フロッピー）/ 10 MB（メール添付）/ 100 MB / 700 MB（CD-R）/ 2 GB /
-    4095 MB（FAT32 上限）。手入力は `10M` / `10MB` / `1.5G` / `1048576`（単位なしはバイト）を
-    受け付け、**接頭辞は 1024 進**である（一覧のサイズ表示と同じ尺度）。プリセットの括弧書きは
-    読み飛ばされるため、選んだ文字列をそのまま編集して使える。
-  - 読めない綴りを指定した場合はジョブを起こさず、「分割サイズを解釈できません」のトーストで終わる。
-  - **パートが多くなりすぎる指定は拒否する**。上限は 99,999 個で、`10 MB` のつもりで `10` と
-    打ったときのような単位の取り違えを事故にしないための歯止めである。
-  - **同じ名前のパートが既にある場合は 1 バイトも書かずに中止する**。上書きすると前回の分割の
-    残骸と今回のパートが混ざった連番ができ、結合結果が静かに壊れるためである。
-  - **途中で失敗・キャンセルしたときは、作りかけのパートを消す**。半端に残った連番は結合側の
-    入力になり得る。元ファイルには触れないので失われるものは無い。
-  - 空のファイルも 0 バイトのパートが 1 個できる（結合すれば空のまま戻る）。
-  - 対象は**単一ファイルのときだけ**である。複数選択・フォルダー選択では
-    「分割するファイルを 1 つ選んでください」のトーストで終わる。
-  - **書き込める場所であれば FS を問わない**（ローカル・クラウド・接続型）。読み書きに使うのは
-    汎用のストリームだけで、圧縮のような FS 固有の能力を必要としない。アーカイブ内など
-    書き込めない場所では「この場所は分割に対応していません」のトーストで終わる。
+- **Behavior**: Splits the selected file into numbered files of the specified size (#868).
+- **Trigger**: "Tools > Split File..." in the menu bar, and the command palette (`split` / `divide`).
+  **It has no default key assignment** (it can be assigned as `split` in `[keybindings]`).
+- **Details**:
+  - A dialog is shown that has an input field for the base name of the parts and a **dropdown for the
+    split size**. The destination is the currently open folder, and **the original file remains as it
+    is** (it is not a move).
+  - The part name is **the original name + `.001`** (`report.pdf` → `report.pdf.001`,
+    `report.pdf.002`, …). The extension is not dropped, so [Join Files](#ファイルの結合) can restore the
+    original name and extension merely by stripping `.NNN`. The sequence number is zero-padded to 3
+    digits, and beyond 999 the digits grow, as in `.1000`.
+  - **The split size can be chosen from the dropdown or written by hand** (an editable combo). The
+    presets are 1440 KB (floppy) / 10 MB (email attachment) / 100 MB / 700 MB (CD-R) / 2 GB / 4095 MB
+    (FAT32 limit). Manual input accepts `10M` / `10MB` / `1.5G` / `1048576` (no unit means bytes), and
+    **the prefixes are base 1024** (the same scale as the size display of the list). The parenthesized
+    note of a preset is skipped when reading, so the selected string can be edited and used as it is.
+  - If a spelling that cannot be read is specified, no job is created and it ends with the toast
+    "Cannot read the part size".
+  - **A specification that would produce too many parts is rejected.** The upper limit is 99,999, a
+    brake so that a mix-up of units, such as typing `10` when `10 MB` was meant, does not become an
+    accident.
+  - **If parts of the same names already exist, it aborts without writing a single byte.** Overwriting
+    would produce a sequence in which the remains of the previous split and the parts of this one are
+    mixed, and the joined result would be silently broken.
+  - **When it fails or is canceled partway, the parts under construction are deleted.** A sequence left
+    half-done could become the input of the join side. The original file is not touched, so nothing is
+    lost.
+  - An empty file also yields one part of 0 bytes (joining it returns it as empty).
+  - The target is **only for a single file**. For a multiple selection or a folder selection, it ends
+    with the toast "Select a single file to split".
+  - **Any file system will do as long as it is a writable place** (local, cloud, connection type). What
+    is used for reading and writing is only a generic stream, and it does not need a file-system-specific
+    capability like compression. In a place that cannot be written to, such as inside an archive, it ends
+    with the toast "Splitting is not supported in this location".
 
-#### ファイルの結合
+#### Join Files
 
-- **動作**: [分割](#ファイルの分割)で作られた連番パートを 1 本のファイルに戻す（#868）。
-- **トリガー**: メニューバーの「ツール > ファイルの結合…」、コマンドパレット（`join` / `merge` /
-  `concat`）。**既定のキー割当は持たない**（`[keybindings]` に `join` として割り当てられる）。
-- **詳細**:
-  - 出力ファイル名の入力ダイアログが表示される。初期値は選択したパートから `.NNN` を剥がした
-    名前で、作成先は現在開いているフォルダーである。
-  - 選ぶのは連番のどのパートでもよい。**結合は常に `.001` から始まる**（`.002` を選んでも
-    そこから先だけを繋いだ半端なファイルは作らない）。
-  - **`.001` から最大番号まで揃っていなければ 1 バイトも書かない**。欠けたところで打ち切ると、
-    エラーも出さずに中身が途中までのファイルができるためである。足りないときは「連番の一部が
-    見つかりません」として、最初に欠けたパート名を示す。パートと同じ名前のフォルダーがあった
-    場合も、読めない実体なので欠番として扱う。
-  - **出力名が既に使われている場合は中止する**（結合結果で既存ファイルを潰さない）。分割した
-    元のファイルが同じフォルダーに残っている場合は、先に退けるか別の名前を指定する。
-  - 途中で失敗・キャンセルしたときは、書きかけの出力ファイルを消す。
-  - 連番でない名前を選んだ場合は、ダイアログを開かずに「連番のパート（.001 / .002 …）では
-    ありません」のトーストで終わる。
-  - 対象 FS の条件は[分割](#ファイルの分割)と同じ。
+- **Behavior**: Restores the numbered parts made by [Split File](#ファイルの分割) into a single file
+  (#868).
+- **Trigger**: "Tools > Join Files..." in the menu bar, and the command palette (`join` / `merge` /
+  `concat`). **It has no default key assignment** (it can be assigned as `join` in `[keybindings]`).
+- **Details**:
+  - An input dialog for the output file name is shown. The initial value is the name obtained by
+    stripping `.NNN` from the selected part, and the destination is the currently open folder.
+  - Any part of the sequence may be selected. **The join always starts from `.001`** (even if `.002` is
+    selected, a half-finished file that joins only from there on is not created).
+  - **If the parts are not all present from `.001` to the maximum number, not a single byte is
+    written.** If it stopped at the gap, a file whose contents end partway would be produced without
+    even an error. When parts are missing, it reports "A part of the sequence is missing" and shows the
+    name of the first missing part. A folder with the same name as a part is also treated as a missing
+    number, because it is an entity that cannot be read.
+  - **If the output name is already in use, it aborts** (an existing file is not crushed by the joined
+    result). If the original file that was split remains in the same folder, move it away first or
+    specify another name.
+  - When it fails or is canceled partway, the partially written output file is deleted.
+  - If a name that is not numbered is selected, it ends with the toast "Not a numbered part (.001, .002,
+    ...)" without opening the dialog.
+  - The conditions for the target file system are the same as [Split File](#ファイルの分割).
 
-#### ファイルの実行
+#### Execute
 
-- **動作**: アクティブペインでカーソルのある 1 項目を実行する。
-- **トリガー**: `X`（ツリーにフォーカスがあっても同じ）、コマンドパレット。メニューバーには
-  載せない。
-- **詳細**:
-  - Windowsの「ファイル名を指定して実行」と同様のコンテキストで、必要に応じて引数を指定して起動する。
-  - 対象は**アクティブペインでカーソルのある 1 項目**だけ。チェック済みの複数選択は対象に
-    しない（[閲覧](#閲覧)と同じ理由）。ツリーにフォーカスがあるときも対象はアクティブペインの
-    カーソル行で、ツリーの選択ノード（常にフォルダー）ではない。
-  - カーソル行がフォルダーのときは、[実行とディレクトリ移動](#実行とディレクトリ移動)と同じ
-    合流点でその中へ移動する（`..` は「上へ」、書庫は関連付け実行のまま——書庫の中へ入るのは
-    活性化側の役目）。
-  - **開くアプリはファイル名で上書きできる**（#1358）。`[[open_rules]]` を**上から順に**見て
-    最初に一致した行の前置きで起動し、どれにも一致しなければ従来どおり Windows の関連付けへ
-    落ちる。**関連付け自体は書き換えない**——この表は上から被せるだけである。パターンの書き方は
-    [即時フィルター](#即時フィルター)・[閲覧](#閲覧)と同じで、`;` 区切りの複数マスクを OR で見る
-    （`*` / `?` を含まない綴りは部分一致、`m/…/` と書けば正規表現）。詳細は
-    [設定仕様の 1.23](configuration.md#123-dispatching-the-apps-to-open-with-open_rules)。
-    - **一致した行に 2 つ以上のアプリを書いておくと、どれで開くかのメニューが出る**（#1919）。
-      並びは書いた順そのままで、先頭 9 件には数字キーが振られる。`Esc` で閉じれば何も起動
-      しない。メニューはアクティブペインの一覧の左上に出る（キーボードからも開くので、
-      カーソル位置には出さない）。
-    - 振り分けが効くのは**外部プロセスへ OS のパスを渡せる項目だけ**。クラウド・書庫の中・
-      疑似 FS・ごみ箱・シェル名前空間では表を引かずに従来経路へ落ちる。候補が 2 つ以上でも
-      同じで、渡せない項目にメニューは出ない。
-    - **ローカルの `.lnk` は `.lnk` 自身の名前で照合する。** リンク先がフォルダーならペイン内で
-      遷移するが（#1054 / #1055）、ファイルを指すローカルのショートカットは `.lnk` 自体をシェルへ
-      渡す設計（#1062）で、参照先を取り出して自前で起動すると `.lnk` が持つ**引数・作業ディレクトリ**
-      が失われるため。したがって `*.md` の行を書いても `report.md` へのショートカットは関連付けで
-      開く（`*.lnk` の行を書けばショートカット自体を振り分けられる）。**リモート FS 上の `.lnk`**
-      だけは `.lnk` をシェルへ渡せず参照先を直接実行するので、そのときは**参照先の名前**で照合する。
-    - 組み立てたコマンドラインが上限（32,767 文字）を超えるときは、**関連付けへ落とさず**
-      トーストで理由を知らせる。落とすと「振り分けを書いたのに既定のアプリで開いた」になり、
-      設定が効いていないのと区別が付かない（[閲覧](#閲覧)・[編集](#編集)と同じ規約）。
-      候補が 2 つ以上ある行では、この判定は**選んだ後**に候補ごとに行う——並べる前に落とすと
-      「登録したはずのアプリがメニューに出ない」という、原因が読み取れない消え方になる。
-    - この振り分けは Enter / ダブルクリック / 右クリック「開く」と**同じ 1 か所**（`open_directly`）
-      に置いてある。入口ごとに書くと、増えた入口の数だけ取りこぼしが再発する。表を引く関数
-      （`launch_by_open_rule`）を呼ぶのは、ここと**リモート FS 上の `.lnk` の参照先を直接実行
-      する枝**（上記）の 2 つだけで、判定そのもの（`open_rule_action`）は 1 つ。
+- **Behavior**: Executes the one item under the cursor in the active pane.
+- **Trigger**: `X` (the same even when the tree has focus) and the command palette. It is not placed in
+  the menu bar.
+- **Details**:
+  - In a context similar to Windows' "Run", it launches with arguments specified as needed.
+  - The target is **only the one item under the cursor in the active pane**. A checked multiple
+    selection is not a target (for the same reason as [Open in Viewer](#閲覧)). Even when the tree has
+    focus, the target is the cursor row of the active pane, not the selected node of the tree (which is
+    always a folder).
+  - When the cursor row is a folder, it moves into it at the same merge point as
+    [Execute and Go to Directory](#実行とディレクトリ移動) (`..` is "up", and an archive remains an
+    association execution — entering an archive is the job of the activation side).
+  - **The application to open can be overridden by file name** (#1358). `[[open_rules]]` is looked at
+    **from the top in order**, it launches with the prefix of the first row that matches, and if none
+    matches it falls back to the Windows association as before. **The association itself is not
+    rewritten** — this table is merely laid over it. The way of writing the pattern is the same as
+    [Instant Filter](#即時フィルター) and [Open in Viewer](#閲覧), and multiple `;`-separated masks are
+    ORed (a spelling that contains no `*` / `?` is a substring match, and if written as `m/…/` it is a
+    regular expression). For details, see
+    [section 1.23 of the configuration specification](configuration.md#123-dispatching-the-apps-to-open-with-open_rules).
+    - **If 2 or more applications are written on a matching row, a menu for choosing which to open with
+      appears** (#1919). The order is exactly the order written, and the first 9 items are assigned
+      number keys. If it is closed with `Esc`, nothing is launched. The menu appears at the upper left of
+      the list of the active pane (it is also opened from the keyboard, so it is not shown at the cursor
+      position).
+    - The routing takes effect **only for items whose OS path can be handed to an external process**. For
+      the cloud, inside an archive, pseudo file systems, the Recycle Bin and the shell namespace, it falls
+      back to the previous route without consulting the table. It is the same even with 2 or more
+      candidates, and no menu appears for an item that cannot be handed over.
+    - **A local `.lnk` is matched by the name of the `.lnk` itself.** If the link target is a folder, it
+      navigates within the pane (#1054 / #1055), but a local shortcut that points to a file is designed to
+      hand the `.lnk` itself to the shell (#1062), because extracting the reference target and launching it
+      ourselves would lose the **arguments and working directory** that the `.lnk` holds. Therefore, even
+      if a `*.md` row is written, a shortcut to `report.md` opens by the association (if a `*.lnk` row is
+      written, the shortcut itself can be routed). Only **a `.lnk` on a remote file system** cannot be
+      handed to the shell and executes the reference target directly, so in that case it is matched by
+      **the name of the reference target**.
+    - When the assembled command line exceeds the limit (32,767 characters), a toast reports the reason
+      **without falling back to the association**. Falling back would become "I wrote a routing but it
+      opened with the default application", which cannot be distinguished from the setting not taking
+      effect (the same convention as [Open in Viewer](#閲覧) and [Edit](#編集)). On a row with 2 or more
+      candidates, this judgment is made for each candidate **after choosing** — dropping them before
+      listing would make them vanish in a way whose cause cannot be read: "the application I registered
+      does not appear in the menu".
+    - This routing is placed at **the same single place** (`open_directly`) as Enter / double-click / the
+      right-click "Open". Writing it per entry point would make the omissions recur as many times as the
+      number of entry points added. The function that consults the table (`launch_by_open_rule`) is called
+      only from here and from **the branch that directly executes the reference target of a `.lnk` on a
+      remote file system** (above) — two places — and the judgment itself (`open_rule_action`) is one.
 
-#### ターミナルをここで開く
+#### Open terminal here
 
-- **動作**: アクティブペインの現在フォルダーを作業ディレクトリとして、ターミナルを開く。
-- **トリガー**: `Shift+F4`（#1494。Dolphin の「ツール > ターミナルを開く」に倣った割当で、
-  ツリーにフォーカスがあっても同じ動作）、メニューバーの「ツール > ターミナルをここで開く」、
-  一覧の余白の右クリックメニュー、コマンドパレット。
-- **詳細**:
-  - 対象は選択項目ではなく**現在フォルダー**である。何も選択していなくても、`..` にカーソルが
-    あっても、開く場所は変わらない。
-  - 起動先は Windows Terminal（`wt.exe -d <フォルダー>`）→ PowerShell 7（`pwsh`）→
-    Windows PowerShell（`powershell`）の順に試し、最初に起動できたものを使う（先頭を飛ばす条件は
-    次項）。Windows Terminal に
-    だけフォルダーを引数で渡すのは、それが端末そのものではなく起動役で、作業ディレクトリを
-    引き継がず既定プロファイルの開始ディレクトリで開くためである。
-  - **Windows の「既定のターミナル アプリ」に従う**（#1503）。利用者が Windows Terminal 以外を
-    **明示的に選んでいる**とき（「Windows コンソール ホスト」、および引き渡しに対応した
-    サードパーティ端末）は先頭の `wt.exe` を飛ばし、`pwsh` / `powershell` を新しいコンソールで
-    起こす。起こしたコンソールをどの端末が受け持つかは OS の**コンソールの引き渡し**が決めるため、
-    これで設定どおりの端末が開く。
-  - 判定は `HKCU\Console\%%Startup` の `DelegationTerminal` を読んで行う。設定 UI を切り替えながら
-    実測した値は「Windows に決定させる」＝`{00000000-…}` / 「Windows コンソール ホスト」＝
-    `{B23D10C0-E52E-411E-9D5B-C09FDF709C7D}` / 「Windows ターミナル」＝
-    `{E12CFF52-A866-4C77-9A90-F570A7AA2C6B}`。**「Windows に決定させる」と値なし**（引き渡しの
-    仕組みが無い Windows 10 など）は端末を選んでいない状態なので、従来どおり `wt.exe` から試す
-    ——ここまで OS へ委ねると、設定を一度も触っていない環境の挙動まで変わってしまう。
-  - どれも起動できなかった場合はエラートーストで知らせる（無反応にしない）。差し込む製品名は
-    **実際に試した候補だけ**にする（`wt.exe` を飛ばしたときに Windows Terminal を探させない）。
-  - **ローカル**（UNC 共有を含む）でのみ実行できる。クラウド／アーカイブ／疑似 FS を開いている
-    ときはメニューでグレーアウトし、右クリックメニューには項目自体が出ない。ターミナルへ渡せるのは
-    OS のファイルシステムパスだけで、これらには対応する実体が無いためである。
+- **Behavior**: Opens a terminal with the current folder of the active pane as the working directory.
+- **Trigger**: `Shift+F4` (#1494. An assignment modeled on Dolphin's "Tools > Open Terminal"; the
+  behavior is the same even when the tree has focus), "Tools > Open Terminal Here" in the menu bar, the
+  right-click menu on the margin of the list, and the command palette.
+- **Details**:
+  - The target is not the selected items but **the current folder**. The place to open does not change
+    even if nothing is selected or the cursor is on `..`.
+  - The launch target is tried in the order Windows Terminal (`wt.exe -d <folder>`) → PowerShell 7
+    (`pwsh`) → Windows PowerShell (`powershell`), and the first one that could be launched is used (the
+    condition for skipping the first is in the next item). The folder is passed as an argument only to
+    Windows Terminal because it is not the terminal itself but a launcher, and it does not inherit the
+    working directory and opens at the start directory of the default profile.
+  - **It follows the Windows "Default terminal application"** (#1503). When the user has
+    **explicitly chosen** something other than Windows Terminal ("Windows Console Host", or a third-party
+    terminal that supports the handover), the leading `wt.exe` is skipped and `pwsh` / `powershell` is
+    started in a new console. Which terminal takes charge of the started console is decided by the OS's
+    **console handover**, so the terminal as configured opens.
+  - The judgment is made by reading `DelegationTerminal` of `HKCU\Console\%%Startup`. The values measured
+    while switching the settings UI are "Let Windows decide" = `{00000000-…}` / "Windows Console Host" =
+    `{B23D10C0-E52E-411E-9D5B-C09FDF709C7D}` / "Windows Terminal" =
+    `{E12CFF52-A866-4C77-9A90-F570A7AA2C6B}`. **"Let Windows decide" and no value** (such as Windows 10,
+    which has no handover mechanism) are states in which no terminal has been chosen, so it tries from
+    `wt.exe` as before — delegating this far to the OS would change even the behavior of an environment
+    whose settings were never touched.
+  - If none could be launched, an error toast reports it (it is not left unresponsive). The product names
+    inserted are **only the candidates actually tried** (when `wt.exe` is skipped, it does not make the
+    user look for Windows Terminal).
+  - It can be executed **only locally** (including UNC shares). While a cloud / archive / pseudo file
+    system is open, it is grayed out in the menu, and the item itself does not appear in the right-click
+    menu. What can be passed to a terminal is only an OS file system path, and these have no corresponding
+    entity.
 
-#### 管理者としてターミナルをここで開く
+#### Open terminal here as administrator
 
-- **動作**: [ターミナルをここで開く](#ターミナルをここで開く)と同じ場所を、**管理者として**
-  昇格したターミナルで開く（#1360）。
-- **トリガー**: メニューバーの「ツール > 管理者としてターミナルを開く」、コマンドパレット。
-  既定のキー割当は持たない。
-- **詳細**:
-  - 対象の決め方・候補の順・「既定のターミナル アプリ」への追従は通常版と**同じ**
-    （実装も候補表と判定を共有している）。違うのは `runas` verb で起こすことだけである。
-  - 昇格は `CreateProcessW` では起こせない（AppInfo サービスが仲介する）ため、この経路だけ
-    `ShellExecuteExW` を使う。UAC の同意ダイアログは OS が出す。
-  - **同意しなかったときは何もしない**（通知も出さない）。利用者が自分で断った操作であり、
-    Explorer も同じく無言で終わる。
-  - **同意しなかった場合に次の候補へ進まない**。ここを通り抜けると、「いいえ」を押すたびに
-    次の候補の同意ダイアログが出る。フォールバックを続けてよいのは失敗の理由が
-    「その候補が居ない」（`ERROR_FILE_NOT_FOUND` / `ERROR_PATH_NOT_FOUND` /
-    `ERROR_NO_ASSOCIATION`）のときだけで、**分からない失敗は打ち切る側に倒す**。
-    実測値は、実在しない実行ファイルが `2`（`ERROR_FILE_NOT_FOUND`。**同意ダイアログは出ない**）、
-    UAC の「いいえ」が `1223`（`ERROR_CANCELLED`）。
-  - **起動する実行ファイルは、現在ディレクトリを見ずに絶対パスへ解決してから渡す**。
-    裸の実行ファイル名は現在ディレクトリを含む探索順で解決されるため、そこに同名の exe を
-    置かれると**利用者が意図した端末のつもりで別のバイナリへ UAC の同意を与える**。
-    探索するのはシステムディレクトリ → Windows ディレクトリ → `PATH` の**絶対パスの
-    エントリだけ**で、相対エントリ（`.` / `bin` / `\tools`）は落とす。
-    通常版の[ターミナル](#ターミナルをここで開く)と[エクスプローラー](#エクスプローラーで開く)も
-    同じ解決を通す（`CreateProcessW` も同様に現在ディレクトリを探索するため）。
-    - この開発機で同名 exe を現在ディレクトリと `lpDirectory` の両方へ置いて測った限りでは
-      **3 候補とも本物が起動した**（`pwsh` / `powershell` は `App Paths` の登録が先に効き、
-      `wt.exe` はアプリ実行エイリアスのため）。ただし**その保護は名前ごとにも環境ごとにも
-      違う仕組みで、こちらが制御できない**——`App Paths` を持たない配置の `pwsh.exe` は
-      ファイルシステム探索へ落ちる。昇格を伴う起動で非保証の挙動には頼らない。
-  - **解決しただけでは足りない。昇格に使う前に、その実体を非管理者が差し替えられないことを
-    DACL で確かめる**（差し替えられるなら次の候補へ送る）。**絶対パスは信頼境界にならない**——
-    `PATH` には利用者が書き換えられるディレクトリが普通に載っている。実測:
-    - `wt.exe` は**ユーザー PATH にしか無く**、実体は `%LOCALAPPDATA%\Microsoft\WindowsApps`＝
-      **本人が FullControl** を持つ場所。したがってこの開発機では
-      **管理者ターミナルは `wt.exe` を使わず `pwsh` になる**（通常版は従来どおり `wt.exe`）。
-    - 「マシン PATH（`HKLM`）なら安全」も成立しない——この機のマシン PATH には
-      `C:\home\bin\nodejs` と `C:\Users\<user>\AppData\Local\nvm` が入っていた。**どの
-      レジストリ由来かでは決められない。**
-    - 判定は対象ファイルとルートまでの全ての親を見る。信頼する主体は Administrators /
-      LocalSystem / TrustedInstaller だけ。**途中のディレクトリと末端のファイルで見る権限は
-      分ける**——`C:\` の既定 ACL は `Authenticated Users` に「フォルダーの作成」を与えており、
-      これを危険に数えると**配下のあらゆるパスが信頼できなくなる**（実際、最初の実装は
-      System32 まで弾いた）。ディレクトリで見るのは「その要素を消せるか」と「子を消せるか」
-      （`FILE_DELETE_CHILD`）。
-    - **DACL だけでなく所有者も見る**。所有者は DACL に何が書いてあっても暗黙の `WRITE_DAC` を
-      持つので、DACL しか見ないと次の手で抜けられる——自分が所有するディレクトリと exe の
-      DACL を「Administrators だけ」に見えるよう書き換えておけば検査を通過でき、起動の直前に
-      所有者権限で DACL を戻して中身を差し替えられる。所有者が信頼できる主体でなければ、
-      DACL がどれだけ綺麗でも信頼しない。
-    - 限界として **TOCTOU は残る**（判定と起動の間の差し替え）。ただし攻撃者はその時点で
-      既にそのユーザー権限を持つ必要があり、「書ける場所は最初から使わない」ことで仕込みの
-      置き場所そのものを潰している。
-    - **非昇格の経路には適用しない**。同じユーザー権限で動くものが差し替わるだけで、権限の
-      昇格にならないため。
-    - 信頼できずに全候補が尽きたときは、「インストールされているか確認してください」ではなく
-      **専用の文言**で知らせる（実体は在ったのに使わなかったので、未インストールの調査へ
-      送ってはいけない）。
-  - `wt.exe` はアプリ実行エイリアスだが `runas` でも解決され、作業ディレクトリも届く（実測）。
-  - **既に昇格した Windows Terminal が動いていると、2 回目以降は同意を求めずそこへ載る**
-    （`wt.exe` が既存の昇格インスタンスへ引き渡すため）。本アプリの分岐とは無関係の
-    Windows Terminal の挙動だが、キャンセルの検証をするときは先に昇格 WT が居ないことを
-    確かめないと**測れていない緑**になる。
-  - 昇格そのものに失敗した場合（グループポリシーで禁止されている等）は、理由を添えた
-    専用のエラートーストで知らせる。通常版と同じ「インストールされているか確認してください」は
-    使わない——未インストールではない失敗にこの文言を出すと、存在しない原因の調査へ送ってしまう。
-    全候補が「居ない」で尽きたときだけ、あちらと同じ文言へ合流する。
-  - 有効条件は通常版と同じ（ローカルのみ）。「昇格できるか」は押してみるまで分からない
-    （UAC の可否はポリシーでも変わる）ため、先読みしてグレーアウトはしない。
-  - **一覧の余白の右クリックメニューには出さない**。Explorer の余白メニューにも無く、UAC を
-    伴う操作を右クリック直下の常設項目にすると誤操作の代償が大きい。
+- **Behavior**: Opens the same place as [Open terminal here](#ターミナルをここで開く) in a terminal
+  elevated **as administrator** (#1360).
+- **Trigger**: "Tools > Open Terminal Here as Administrator" in the menu bar and the command palette. It
+  has no default key assignment.
+- **Details**:
+  - How the target is decided, the order of candidates and following the "Default terminal application"
+    are **the same** as the normal version (the implementation also shares the candidate table and the
+    judgment). The only difference is that it is started with the `runas` verb.
+  - Elevation cannot be done with `CreateProcessW` (the AppInfo service mediates), so only this route
+    uses `ShellExecuteExW`. The UAC consent dialog is shown by the OS.
+  - **When the user does not consent, nothing is done** (no notification is shown either). It is an
+    operation the user declined on their own, and Explorer likewise ends silently.
+  - **When the user does not consent, it does not proceed to the next candidate.** If this were passed
+    through, the consent dialog of the next candidate would appear every time "No" is pressed. The
+    fallback may continue only when the reason for the failure is "that candidate does not exist"
+    (`ERROR_FILE_NOT_FOUND` / `ERROR_PATH_NOT_FOUND` / `ERROR_NO_ASSOCIATION`), and **an unrecognized
+    failure is resolved toward aborting**. The measured values are `2` (`ERROR_FILE_NOT_FOUND`. **The
+    consent dialog does not appear**) for an executable that does not exist, and `1223`
+    (`ERROR_CANCELLED`) for "No" on UAC.
+  - **The executable to launch is resolved to an absolute path without looking at the current directory
+    before being passed.** A bare executable name is resolved in a search order that includes the current
+    directory, so if an exe of the same name is placed there, **the user gives UAC consent to a different
+    binary while believing it is the intended terminal**. What is searched is the system directory → the
+    Windows directory → **only the absolute-path entries** of `PATH`, and relative entries (`.` / `bin` /
+    `\tools`) are dropped. The [terminal](#ターミナルをここで開く) and
+    [File Explorer](#エクスプローラーで開く) of the normal version also go through the same resolution
+    (because `CreateProcessW` likewise searches the current directory).
+    - As far as was measured on this development machine by placing an exe of the same name in both the
+      current directory and `lpDirectory`, **the genuine one was launched for all 3 candidates** (`pwsh` /
+      `powershell` because the `App Paths` registration takes effect first, and `wt.exe` because it is an
+      app execution alias). However, **that protection is a mechanism that differs per name and per
+      environment, and we cannot control it** — a `pwsh.exe` in a layout without `App Paths` falls
+      through to the file system search. For a launch accompanied by elevation, we do not rely on
+      unguaranteed behavior.
+  - **Resolving alone is not enough. Before using it for elevation, it is confirmed with the DACL that
+    a non-administrator cannot replace that entity** (if it can be replaced, it is sent to the next
+    candidate). **An absolute path does not become a trust boundary** — `PATH` ordinarily contains
+    directories that the user can rewrite. Measurement:
+    - `wt.exe` is **only in the user PATH**, and its entity is under
+      `%LOCALAPPDATA%\Microsoft\WindowsApps` = a place where **the user has FullControl**. Therefore on
+      this development machine **the administrator terminal does not use `wt.exe` and becomes `pwsh`**
+      (the normal version uses `wt.exe` as before).
+    - "It is safe if it is the machine PATH (`HKLM`)" does not hold either — the machine PATH of this
+      machine contained `C:\home\bin\nodejs` and `C:\Users\<user>\AppData\Local\nvm`. **It cannot be
+      decided by which registry it came from.**
+    - The judgment looks at the target file and all the parents up to the root. The principals trusted are
+      only Administrators / LocalSystem / TrustedInstaller. **The permissions to look at are separated
+      between the intermediate directories and the file at the end** — the default ACL of `C:\` gives
+      `Authenticated Users` "create folders", and counting this as dangerous would make **every path under
+      it untrustworthy** (in fact, the first implementation rejected even System32). What is looked at for
+      a directory is "can that element be deleted" and "can its children be deleted"
+      (`FILE_DELETE_CHILD`).
+    - **Not only the DACL but also the owner is looked at.** The owner has an implicit `WRITE_DAC`
+      regardless of what is written in the DACL, so looking only at the DACL can be bypassed by the
+      following move — if the DACL of a directory and an exe that one owns is rewritten so that it looks
+      like "Administrators only", the check can be passed, and just before the launch the DACL can be
+      restored with owner rights and the contents replaced. If the owner is not a trusted principal, it is
+      not trusted however clean the DACL is.
+    - As a limit, **TOCTOU remains** (replacement between the judgment and the launch). However, the
+      attacker must already have that user's privileges at that point, and by "not using a writable place
+      from the start" the place where the trap could be planted is itself eliminated.
+    - **It is not applied to the non-elevated route.** Something running with the same user privileges
+      merely gets replaced, which is not an elevation of privilege.
+    - When all candidates are exhausted without being trusted, it reports with a **dedicated wording**
+      instead of "check that it is installed" (the entity existed but was not used, so the user must not
+      be sent off to investigate a missing installation).
+  - `wt.exe` is an app execution alias, but it is also resolved with `runas`, and the working directory
+    also arrives (measurement).
+  - **If an already elevated Windows Terminal is running, from the second time on it rides on it without
+    asking for consent** (because `wt.exe` hands over to the existing elevated instance). It is a
+    behavior of Windows Terminal unrelated to this app's branches, but when verifying cancellation, unless
+    it is first confirmed that no elevated WT is present, it becomes **a green that was not measured**.
+  - When the elevation itself fails (prohibited by group policy, etc.), a dedicated error toast with the
+    reason attached reports it. The "check that it is installed" of the normal version is not used — if
+    this wording were shown for a failure that is not a missing installation, it would send the user off
+    to investigate a cause that does not exist. Only when all candidates are exhausted with "not found"
+    does it merge into the same wording as the normal version.
+  - The enabling condition is the same as the normal version (local only). Whether "elevation is
+    possible" is not known until it is tried (the availability of UAC also changes with policy), so it is
+    not read ahead and grayed out.
+  - **It is not shown in the right-click menu on the margin of the list.** It is not in Explorer's margin
+    menu either, and making an operation accompanied by UAC a permanent item directly under the
+    right-click would make the cost of a mis-operation large.
 
-#### エクスプローラーで開く
+#### Open in File Explorer
 
-- **動作**: アクティブペインの現在フォルダーを、Windows のエクスプローラーで開く（#1360）。
-- **トリガー**: メニューバーの「ツール > エクスプローラーで開く」、一覧の余白の右クリック
-  メニュー、コマンドパレット。既定のキー割当は持たない。
-- **詳細**:
-  - 対象は選択項目ではなく**現在フォルダー**である（ターミナルと同じ）。
-  - `explorer.exe <フォルダー>` を起こすだけで、昇格はしない。
-  - フォルダーは必ず引用符で囲んで渡す。`explorer.exe` は受け取った文字列を
-    `CommandLineToArgvW` の規則で解き、さらにカンマを引数の区切りに使う（`/select,<パス>`）ため、
-    裸で渡すと `,` を含むフォルダー名が途中で切られて別の場所が開く。**実測**では、
-    `a,b` と `a` を両方作って同じ形で渡すと、引用したほうは `a,b` を、引用しないほうは `a` を
-    開いた。起動自体は成功するので、**引用しない実装でも一見動いてしまう**。
-  - **「管理者でエクスプローラーを開く」は提供しない**。`ShellExecuteExW` に `runas` で
-    `explorer.exe` を渡すと**成功を返す**が、開いた窓の持ち主は非昇格の `explorer.exe` だった
-    （実測。非昇格プロセスから `OpenProcess` できた）。シェルが常駐プロセスへ引き渡すためで、
-    昇格したウィンドウは得られない。「押せるのに効かない」コマンドになるので載せない。
-  - 作業ディレクトリ（`lpCurrentDirectory`）は渡さない。渡すと起動したプロセスがそのフォルダーを
-    掴み、削除や改名が弾かれる。
-  - `explorer.exe` は起動するとすぐ終了し、表示は常駐しているシェルのプロセスが引き受ける。
-    したがって検出できるのは「`explorer.exe` を起こせたか」までで、ウィンドウが出たかどうかは
-    追えない。
-  - **ローカル**（UNC 共有を含む）でのみ実行できる。条件と挙動は
-    [ターミナルをここで開く](#ターミナルをここで開く)と同じである。
+- **Behavior**: Opens the current folder of the active pane in Windows' File Explorer (#1360).
+- **Trigger**: "Tools > Open in File Explorer" in the menu bar, the right-click menu on the margin of
+  the list, and the command palette. It has no default key assignment.
+- **Details**:
+  - The target is not the selected items but **the current folder** (the same as the terminal).
+  - It merely starts `explorer.exe <folder>` and does not elevate.
+  - The folder is always passed enclosed in quotation marks. `explorer.exe` parses the received string by
+    the rules of `CommandLineToArgvW` and also uses a comma as an argument separator
+    (`/select,<path>`), so if passed bare, a folder name containing `,` is cut off partway and a different
+    place opens. In **measurement**, when both `a,b` and `a` were created and passed in the same form, the
+    quoted one opened `a,b` and the unquoted one opened `a`. The launch itself succeeds, so **an
+    implementation that does not quote seems to work at a glance**.
+  - **"Open File Explorer as administrator" is not provided.** Passing `explorer.exe` to `ShellExecuteExW`
+    with `runas` **returns success**, but the owner of the window that opened was a non-elevated
+    `explorer.exe` (measurement. It could be reached with `OpenProcess` from a non-elevated process). This
+    is because the shell hands over to the resident process, and an elevated window cannot be obtained. It
+    would be a command that "can be pressed but has no effect", so it is not offered.
+  - The working directory (`lpCurrentDirectory`) is not passed. If it is passed, the launched process
+    holds that folder, and deletion and renaming are rejected.
+  - `explorer.exe` exits immediately after launching, and the display is taken over by the resident shell
+    process. Therefore what can be detected is only up to "could `explorer.exe` be started", and whether
+    the window appeared cannot be tracked.
+  - It can be executed **only locally** (including UNC shares). The conditions and behavior are the same
+    as [Open terminal here](#ターミナルをここで開く).
 
-#### ユーザーコマンド
+#### User commands
 
-- **動作**: 設定に登録した外部コマンドをポップアップ（ランチャー）に並べ、選んだものを
-  選択状態から作った引数で起動する。
-- **トリガー**: `Ctrl+U`、メニューバーの「ツール > ユーザーコマンド…」、コマンドパレット。
-  個々の登録は `alias` を書けばコマンドパレット・`[keybindings]`・アドレス欄からも直接起動でき
-  （#1344 / #1538）、`context_menus` を書けば一覧（#1440）・フォルダーツリー（#1735）・
-  タブ（#1734）の右クリックメニューにも並ぶ。
-- **詳細**:
-  - 登録は設定ダイアログの「外部アプリ > ユーザーコマンド」、または `config.toml` の
-    `[[user_commands]]`（[設定仕様 1.7](configuration.md#17-user-defined-external-commands-user_commands)）。
-    1 件が表示名・エイリアス・実行ファイル・引数テンプレート・作業ディレクトリ・掲載を絞る
-    ファイル名パターン・右クリックメニューのスコープを持つ。
-  - **個々の登録はメニューバーに並べない**。メニューバーは起動時に 1 度だけ組み立てるため、
-    設定で足したコマンドが次回起動まで出てこない。ポップアップと右クリックメニューは開くたびに
-    組むので、この陳腐化が構造的に起きない。
-  - **右クリックメニューへの掲載はオプトイン**（#1440 / #1735 / #1734）。`context_menus` に
-    `"item"`（一覧の項目の上）/ `"background"`（一覧の余白）/ `"tree"`（フォルダーツリー）/
-    `"tab"`（タブ）を書いた登録だけが、そのメニューの末尾へフラットに並ぶ。
-    サブメニューへ畳まないのは、1 クリックで届くことがランチャー（`Ctrl+U`）との違いだから。
-    項目 id はランチャーと同じ動的帯を使う。
-  - **帯 id は「表示した並びの位置」で、`config.user_commands()` での位置ではない**
-    （#1440 / #1358 / PR #1923）。以前は後者だったが、`patterns` の絞り込みが入ると 2 つが
-    ずれる——しかも**上限（64 件）の判定が絞り込みより先に効く**ため、条件に合う登録が上限より
-    後ろにあると、`Ctrl+U` は「実行できる項目が 1 つも無いポップアップ」になり、右クリック
-    メニューは同じ登録を黙って落としていた。**絞り込んでから上限を当て**、id は残った並びの
-    位置にする（タグ帯 #1317 と同じ作法）。
-  - **起動対象は「メニューを並べたときの並びそのもの」から決める。** 選択後に `config.toml` を
-    読み直すと、メニューを開いている隙に外部エディターで登録が並べ替えられた場合に**利用者が
-    見てクリックした名前とは別の外部プロセスが起動する**（id が有効な範囲に収まっている限り
-    範囲検査でも防げない）。そのためこの帯は `WM_COMMAND` へ流さない——`WM_COMMAND` は id しか
-    運べず、受信側は設定を読み直すしかないためである。ポップアップは選ばれた id を同期に返すので、
-    `popup_host::with_state` の `PopupRequest::with_data`（#1725 で入った「閉じた後まで持ち越す
-    値」の枠）へ `MenuEntries`（並べた登録そのもの）を載せ、`entry_for_command_id` → `run_entry`
-    と解決する。**「同じスナップショットを渡す」という呼び出し側の約束事は型が持つ**ので、
-    渡し違えようがない。`[keybindings]` の名指し（[ユーザー定義コマンド](#ユーザー定義コマンド1344)）が
-    `WM_COMMAND` を通れるのは、運ぶのが index ではなく**エイリアスの slot** で、並べ替えても
-    同じ登録を指すからである。
-  - **候補を並べる場所は `patterns` で絞れる**（#1358）。書いた登録は対象のファイル名に一致した
-    ときだけランチャーと右クリックメニューに並び、書かない登録は従来どおり常に並ぶ。対象は
-    `Ctrl+U` と一覧の右クリックがカーソル行 / 押した行、ツリーの右クリックが押したノード、
-    タブの右クリックが押したタブのフォルダー名。
-    **対象が決まらない場所（一覧の余白）では、`patterns` を書いた登録は出ない。**
-    - **これは上の「掲載時には起動できるかを見ない」の例外ではない。** あちらは非ローカルや値
-      欠けという**環境側の**事情で、こちらは利用者が「この名前のときだけ出す」と明示的に書いた
-      条件である。
-    - **エイリアス・`[keybindings]`・アドレス欄からの名指し起動は絞り込まない。** 利用者がその
-      登録を名指ししている以上、対象の名前で黙って無反応にするほうが説明が付かない。
-    - **項目 id は絞り込んだ後の表示順（slot）で振り、解決も同じ並びへ戻す**（上の帯の項を参照）。
-      絞り込みの前に上限を当てると、条件に合う登録が上限より後ろにあるときに到達できなくなる。
-  - **候補を並べる場所は `when` でも絞れる**（#1736）。書いた登録は対象が条件
-    （`ItemCondition` の検索トークン文法、`type:image` / `size:>1MB` / `attr:hidden` /
-    `after:` / 名前マスクなど）に一致したときだけランチャーと右クリックメニューに並ぶ。
-    `patterns`（対象のファイル名）とは別欄で、両方書いた登録は **AND**（両方に一致したときだけ
-    並ぶ）。
-    - 一覧の右クリックとランチャー（`Ctrl+U`）は、**`$MF` と同じ選択集合**（チェック項目、
-      未チェックならカーソル行）の**全項目が一致したときだけ**出る。1 件でも不一致なら出ない。
-    - ツリー・タブの右クリックは、押したノード／タブのフォルダーを**名前とフォルダーとして**
-      照合する。size / 日付 / 属性のように読むのにファイルシステムへの追加アクセスが要る条件を
-      含む `when` は、ツリー・タブには出さない（`patterns` と同じ、名前だけで決まる絞り込みの
-      範囲に留める）。種類は**常にフォルダー**として見るので、書庫のルートを開いたタブ
-      （名前は `a.zip`）でも `type:archive` には一致しない（名前マスク `*.zip` なら一致する）。
-    - 対象が決まらない場所（一覧の余白）では、`when` を書いた登録は出ない（`patterns` と同じ）。
-    - 設定ダイアログは、値を読めないトークン（`size:big` / `after:tomorrow` など。検索トークンの
-      パーサーは黙って捨てるので、保存すると意図より広い条件になる）を含む `when` を拒否し、
-      下の落とすトークンを含む `when` は確認のうえで保存する。
-    - メタデータ条件（`width:` / `taken:` / `artist:` など、#2578）は落とさず
-      （`ItemCondition::parse_for_listing`）、一覧モデルが**既に走査済みの値**
-      （`SortKey.metadata`。メタデータでの並べ替え・グループ化・即時フィルター、またはメタデータ条件の
-      タグ自動付与ルールで走査されたもの）で評価する。メニューを開くたびに全件を読むことはしない
-      ので、ここからは走査を起こさない。未走査・値なしの項目は満たすと確かめられず不一致——その
-      登録は出ない（ツリー・タブの「場所」はフォルダーなので常に不一致）。
-    - `content:` / `empty:` / `tag:` / `in:` / `exclude:` は `ItemCondition::parse_for_listing` が
-      読めずに落とす（`dropped`）。これらのトークンしか書いていない（落とした結果が空になる）ときは
-      絞り込みなしとして扱う——書いたのに何も出ない事故より、意図しない条件が効かず常に出る
-      事故のほうが実害が小さい。
-    - **エイリアス・`[keybindings]`・アドレス欄からの名指し起動は絞り込まない**（`patterns` と
-      同じ理由）。
-  - 掲載時には**起動できるかを見ない**。非ローカル・マクロの値欠けは実行時のトーストが理由を
-    言う（判定は下の「起動しない条件」1 か所のまま）。利用者が明示的にそのメニューへ出すと
-    書いた登録を黙って消すと、「設定したのに出ない」になる。
-  - 引数テンプレートには次のマクロが書ける。`$$` は `$` そのもので、未知の綴り
-    （`$JAVA_HOME` など）はリテラルとして外部ツールへ渡る。綴りの大文字小文字は区別しない。
+- **Behavior**: Lists the external commands registered in the settings in a popup (a launcher), and
+  launches the chosen one with arguments built from the selection state.
+- **Trigger**: `Ctrl+U`, "Tools > User Commands..." in the menu bar, and the command palette. Each
+  individual registration can also be launched directly from the command palette, `[keybindings]` and
+  the address bar if an `alias` is written (#1344 / #1538), and if `context_menus` is written, it also
+  appears in the right-click menus of the list (#1440), the folder tree (#1735) and the tabs (#1734).
+- **Details**:
+  - Registration is done in "External apps > User commands" of the settings dialog, or in
+    `[[user_commands]]` of `config.toml`
+    ([configuration spec 1.7](configuration.md#17-user-defined-external-commands-user_commands)). One entry
+    has a display name, an alias, an executable, an argument template, a working directory, a file name
+    pattern that narrows where it is listed, and the scope of the right-click menu.
+  - **Individual registrations are not placed in the menu bar.** The menu bar is built only once at
+    startup, so a command added in the settings would not appear until the next startup. The popup and
+    the right-click menu are built every time they are opened, so this staleness cannot structurally
+    occur.
+  - **Listing in a right-click menu is opt-in** (#1440 / #1735 / #1734). Only registrations whose
+    `context_menus` contains `"item"` (on an item of the list) / `"background"` (the margin of the list) /
+    `"tree"` (the folder tree) / `"tab"` (a tab) are listed flat at the end of that menu. They are not
+    folded into a submenu because being reachable in one click is the difference from the launcher
+    (`Ctrl+U`). The item ids use the same dynamic band as the launcher.
+  - **The band id is "the position in the displayed order" and not the position in
+    `config.user_commands()`** (#1440 / #1358 / PR #1923). It used to be the latter, but when narrowing by
+    `patterns` was introduced the two diverged — moreover, **the judgment of the limit (64 entries) took
+    effect before the narrowing**, so if a registration that matched the condition was located beyond the
+    limit, `Ctrl+U` became "a popup with not a single executable item", and the right-click menu silently
+    dropped the same registration. **The limit is applied after narrowing**, and the id is the position in
+    the remaining order (the same practice as the tag band #1317).
+  - **The launch target is decided from "the order itself in which the menu was laid out".** If
+    `config.toml` were re-read after the selection, then when the registrations are reordered with an
+    external editor while the menu is open, **an external process different from the name the user saw
+    and clicked would be launched** (this cannot be prevented even by a range check as long as the id
+    stays within the valid range). Therefore this band is not sent to `WM_COMMAND` — `WM_COMMAND` can carry
+    only an id, and the receiving side would have to re-read the settings. The popup returns the chosen id
+    synchronously, so `MenuEntries` (the laid-out registrations themselves) is placed in
+    `PopupRequest::with_data` of `popup_host::with_state` (the slot for "a value carried over until after
+    closing" that came in with #1725), and it is resolved as `entry_for_command_id` → `run_entry`. **The
+    caller's promise "pass the same snapshot" is held by the type**, so there is no way to pass the wrong
+    one. The naming in `[keybindings]` ([User-Defined Commands](#ユーザー定義コマンド1344)) can go through
+    `WM_COMMAND` because what is carried is not an index but **the slot of the alias**, which points to the
+    same registration even after reordering.
+  - **Where the candidates are listed can be narrowed with `patterns`** (#1358). A registration that has
+    it is listed in the launcher and the right-click menu only when it matches the name of the target, and
+    a registration without it is always listed as before. The target is the cursor row / the pressed row
+    for `Ctrl+U` and the right-click of the list, the pressed node for the right-click of the tree, and the
+    folder name of the pressed tab for the right-click of a tab.
+    **In a place where the target is not determined (the margin of the list), a registration that has
+    `patterns` does not appear.**
+    - **This is not an exception to "listing does not check whether it can be launched" above.** That is
+      a matter on the **environment side**, such as non-local or a missing value, whereas this is a
+      condition the user explicitly wrote as "show it only for this name".
+    - **Launching by name from an alias, `[keybindings]` or the address bar is not narrowed.** Since the
+      user names that registration, silently making it unresponsive because of the name of the target
+      would be unexplainable.
+    - **The item id is assigned in the display order after narrowing (slot), and the resolution also
+      returns to the same order** (see the item on the band above). If the limit were applied before
+      narrowing, a registration that matches the condition but lies beyond the limit would become
+      unreachable.
+  - **Where the candidates are listed can also be narrowed with `when`** (#1736). A registration that has
+    it is listed in the launcher and the right-click menu only when the target matches the condition (the
+    search token grammar of `ItemCondition`: `type:image` / `size:>1MB` / `attr:hidden` / `after:` / a name
+    mask, etc.). It is a separate field from `patterns` (the file name of the target), and a registration
+    with both is **AND** (listed only when both match).
+    - The right-click of the list and the launcher (`Ctrl+U`) show it **only when all the items** of the
+      **same selection set as `$MF`** (the checked items, or the cursor row if none is checked) match. If
+      even one does not match, it does not appear.
+    - The right-click of the tree and tabs matches the folder of the pressed node / tab **as a name and a
+      folder**. A `when` that contains a condition that needs additional access to the file system to read,
+      such as size / date / attribute, is not shown in the tree or tabs (kept within the range of narrowing
+      decided by the name alone, the same as `patterns`). The kind is always seen as **a folder**, so even a
+      tab that opens the root of an archive (the name is `a.zip`) does not match `type:archive` (it does
+      match the name mask `*.zip`).
+    - In a place where the target is not determined (the margin of the list), a registration that has
+      `when` does not appear (the same as `patterns`).
+    - The settings dialog rejects a `when` that contains a token whose value cannot be read (`size:big` /
+      `after:tomorrow`, etc. — the parser of the search tokens silently discards them, so saving would
+      make the condition broader than intended), and saves a `when` that contains the tokens to be dropped
+      below after confirmation.
+    - Metadata conditions (`width:` / `taken:` / `artist:`, etc., #2578) are not dropped
+      (`ItemCondition::parse_for_listing`) and are evaluated with **the values the list model has already
+      scanned** (`SortKey.metadata`; those scanned by sorting or grouping by metadata, the instant filter,
+      or the tag auto-assignment rules with metadata conditions). All items are not read every time the
+      menu is opened, so no scan is triggered from here. An item that is not scanned or has no value
+      cannot be confirmed to satisfy the condition and is a mismatch — that registration does not appear
+      (the "location" of the tree and tabs is a folder, so it is always a mismatch).
+    - `content:` / `empty:` / `tag:` / `in:` / `exclude:` cannot be read by
+      `ItemCondition::parse_for_listing` and are dropped (`dropped`). When only these tokens are written
+      (the result of dropping is empty), it is treated as no narrowing — an accident where an unintended
+      condition does not take effect and it always appears is less harmful than an accident where it was
+      written but nothing appears.
+    - **Launching by name from an alias, `[keybindings]` or the address bar is not narrowed** (for the same
+      reason as `patterns`).
+  - At the time of listing, **whether it can be launched is not checked.** For non-local and for a missing
+    macro value, the toast at execution time states the reason (the judgment remains in the one place,
+    "Conditions under which it does not launch", below). If a registration that the user explicitly wrote
+    to appear in that menu were silently removed, it would become "I set it but it does not appear".
+  - The following macros can be written in the argument template. `$$` is `$` itself, and an unknown
+    spelling (such as `$JAVA_HOME`) is passed to the external tool as a literal. The spelling is
+    case-insensitive.
 
-    | マクロ | 差し込まれる値 |
+    | Macro | Value inserted |
     | --- | --- |
-    | `$F` | カーソル項目のフルパス |
-    | `$N` | カーソル項目の名前（拡張子込み） |
-    | `$D` | アクティブペインのカレントフォルダー |
-    | `$MF` | チェック項目すべて（未チェックならカーソル項目）。**件数ぶんの引数**へ広がる |
-    | `$O` | 逆ペインのカレントフォルダー |
-    | `$OF` | 逆ペインのカーソル項目のフルパス（#1537） |
-    | `$OC` | 逆ペインのカーソル項目の名前（拡張子込み） |
-    | `$OX` | 逆ペインのカーソル項目の拡張子を除いた名前。拡張子は最後の `.` 以降で、先頭ドットのみ（`.gitignore`）・末尾ドットは拡張子扱いしない（一括リネームの `split_stem_ext` と同じ規則）。フォルダーにも同じ規則を当てる |
-    | `$MO` | 逆ペインのチェック項目すべて（未チェックならカーソル項目）。`$MF` の逆ペイン版 |
-    | `$I` | 起動直前に入力ダイアログで尋ねた文字列（1 引数として引用） |
-    | `$~` | NextFiler の実行ファイルがあるフォルダー |
+    | `$F` | The full path of the cursor item |
+    | `$N` | The name of the cursor item (with extension) |
+    | `$D` | The current folder of the active pane |
+    | `$MF` | All checked items (the cursor item if none is checked). Expands to **as many arguments as there are items** |
+    | `$O` | The current folder of the opposite pane |
+    | `$OF` | The full path of the cursor item of the opposite pane (#1537) |
+    | `$OC` | The name of the cursor item of the opposite pane (with extension) |
+    | `$OX` | The name of the cursor item of the opposite pane without the extension. The extension is what follows the last `.`, and a leading dot only (`.gitignore`) or a trailing dot is not treated as an extension (the same rule as `split_stem_ext` of Batch Rename). The same rule is applied to folders |
+    | `$MO` | All checked items of the opposite pane (the cursor item if none is checked). The opposite-pane version of `$MF` |
+    | `$I` | The string asked for in an input dialog just before launching (quoted as 1 argument) |
+    | `$~` | The folder where the NextFiler executable is located |
 
-    - 綴りの照合は最長一致で、直後が識別子の続き（ASCII 英数字か `_`）なら一致しない。`$O` と
-      `$OF` は接頭辞が重なるが、`$OF` は `$OF` として、`$O F` は `$O` + ` F` として読む。
-    - 逆ペインの項目（`$OF` / `$OC` / `$OX` / `$MO`）は 2 ペイン表示で、逆ペインがローカルの
-      実体を開いているときだけ値を持つ。`$O` がフォルダーとしての可否（`local_physical_dest_ok`）
-      で、こちらが項目としての可否（`local_physical_source_ok`）なのは、アクティブ側の `$D` と
-      `$F` の使い分けと同じである。`..` は対象にしない。
-    - **`$I` は値を選択状態から取らない**ので、下の「起動しない条件」の値欠けの判定から外す
-      （外さないと `$I` の登録が常に止まる）。起動を確定させた後に入力ダイアログを出し、
-      初期値はカーソル項目の名前（無ければ空）。テンプレートに何度書いても、`per_item` でも
-      **尋ねるのは 1 回**で、全起動へ同じ値を配る。キャンセルなら何も起動せずトーストも出さない。
-      空のまま OK した場合は値欠けとして止める（空の引数を渡すと外部ツールが別の対象で動く）。
-      件数の確認（下の `confirm_threshold`）が要る登録では、**入力を先に**訊く——入力を
-      キャンセルした利用者に件数を訊いても意味がない。
-    - `$~` の綴りが `$` + 記号なのはだいなファイラーに倣ったもの。`~` は識別子の続きでないので
-      `--config=$~\tools.ini` のように続けて書ける。
-    - **マクロが効くのは引数テンプレートと作業ディレクトリだけ**で、実行ファイルの欄は環境変数
-      （下）しか展開しない。実行ファイルに `$~\tools\x.exe` と書いてもそのまま渡り、起動に
-      失敗する。
-  - **`%NAME%` は環境変数に展開する**（#1537）。展開するのは引数テンプレートの**リテラル部分**・
-    作業ディレクトリ・実行ファイルで、マクロで差し込んだ値（パス）には掛けない——ファイル名に
-    `%` を含むパスを壊さないため。展開結果は引用しない（空白を含みうるなら利用者が
-    `"%NAME%"` と囲む）。
-    - 未定義の変数は `%NAME%` のまま渡す（cmd と同じ）。
-    - `NAME` は `%` を含まない空でない文字列で、**空白と `$` を含むものは環境変数とみなさない**。
-      その `%` は 1 文字のリテラルとして通し、次の `%` から読み直す——`50% %PATH%` で PATH を
-      拾い、`%$F%` の `$F` をマクロとして生かすため。対の無い `%`（`100%`）もリテラルで、`%%` に
-      エスケープの意味は無い。
+    - Matching of the spelling is longest match, and does not match if what follows is a continuation of an
+      identifier (an ASCII alphanumeric or `_`). `$O` and `$OF` have overlapping prefixes, but `$OF` is read
+      as `$OF`, and `$O F` is read as `$O` + ` F`.
+    - The opposite-pane items (`$OF` / `$OC` / `$OX` / `$MO`) have a value only in the 2-pane display and
+      only when the opposite pane is opening a local entity. `$O` is for whether it is possible as a folder
+      (`local_physical_dest_ok`) and these are for whether it is possible as an item
+      (`local_physical_source_ok`), the same as the distinction between `$D` and `$F` on the active side.
+      `..` is not a target.
+    - **`$I` does not take its value from the selection state**, so it is excluded from the missing-value
+      judgment of "Conditions under which it does not launch" below (otherwise a registration with `$I`
+      would always be stopped). The input dialog is shown after the launch has been decided, and the
+      initial value is the name of the cursor item (empty if none). No matter how many times it is written
+      in the template, and even with `per_item`, **it is asked only once** and the same value is handed to
+      all launches. On cancel, nothing is launched and no toast is shown. If OK is pressed while empty, it
+      is stopped as a missing value (passing an empty argument would make the external tool act on a
+      different target). For a registration that needs the count confirmation (`confirm_threshold` below),
+      **the input is asked first** — there is no point in asking the count of a user who canceled the input.
+    - The spelling `$~` as `$` + a symbol is modeled on Daina Filer (`だいなファイラー`). `~` is not a
+      continuation of an identifier, so it can be followed directly, as in `--config=$~\tools.ini`.
+    - **Macros take effect only in the argument template and the working directory**, and the executable
+      field expands only environment variables (below). Even if `$~\tools\x.exe` is written in the
+      executable, it is passed as it is and the launch fails.
+  - **`%NAME%` expands to an environment variable** (#1537). What is expanded is the **literal part** of the
+    argument template, the working directory and the executable, and it is not applied to values (paths)
+    inserted by macros — so as not to break a path whose file name contains `%`. The expanded result is not
+    quoted (if it may contain whitespace, the user encloses it as `"%NAME%"`).
+    - An undefined variable is passed as `%NAME%` as it is (the same as cmd).
+    - `NAME` is a non-empty string not containing `%`, and **one that contains whitespace or `$` is not
+      regarded as an environment variable**. That `%` is passed through as a 1-character literal and reading
+      resumes from the next `%` — so that `50% %PATH%` picks up PATH, and the `$F` of `%$F%` stays alive as
+      a macro. An unpaired `%` (`100%`) is also a literal, and `%%` has no escape meaning.
 
-  - **`per_item` を書いた登録は、チェック項目 1 件ごとに 1 回ずつ起動する**（#1345）。各回の
-    `$F` / `$N` / `$MF` はその 1 件だけを指し、`$D` / `$O` は据え置く（逆ペインの項目
-    `$OF` / `$OC` / `$OX` / `$MO`・`$I`・`$~` も据え置き、反復の判定にも数えない）。
-    1 ファイル = 1 プロセスを
-    前提とする外部ツール（変換・アップロード系）へ渡すためのもので、`$MF` の「1 プロセスへ
-    全件」とは渡し方が違う。既定は書いていない状態＝**1 回だけ**である——既定で反復させると、
-    `$MF` を書いた既存の登録が設定を触っていない環境で黙って N プロセスを起こす。
-    - **反復するのは項目に紐づくマクロ（`$F` / `$N` / `$MF`）を使っている登録だけ**である。
-      `$D` しか使わない登録を N 回起こしても、どの起動もその項目と無関係で、同じ引数の
-      プロセスが N 個並ぶだけになる（外部ツール側は成功するので、事故に見えない形の事故に
-      なる）。判定の材料はチェックの件数ではなく**テンプレートが何を指しているか**で、これは
-      下の「起動しない条件」が「実際に使っているマクロ」だけを見るのと同じ規則である。
-    - 対象は `$MF` と同じ集合（`Pane::get_selected_file_items` 由来）なので、未チェックなら
-      カーソル行 1 件へ落ち、`..` は除かれる。**対象が空のときは 0 回起動して成功、にはしない**
-      ——値が無いことは下の「起動しない条件」の値欠けであって、静かに何もしない状態ではない。
-    - 起動順は**マーク順**（＝一覧の並び）。**「直列」なのは起動の順序だけで、前のプロセスの
-      終了は待たない**。待つと UI スレッドが外部ツールの実行時間ぶん止まる（`CreateProcessW`
-      は起動したら戻る）。完了を待って次を起こす形は #1536（内蔵コマンドの列挙）の領分で、
-      ジョブ完了イベントを列の駆動に使えるようにしてから決める。
-    - 途中の 1 件が起動できなくても**残りは続ける**。利用者が求めたのは「この並びに対して
-      実行すること」で、諦める判断はこちらのものではない（[編集](#編集)の複数起動と同じ）。
-      トーストで知らせるのは**最初の失敗だけ**——1 本しか出ないので、N 件ぶん積むと画面が
-      埋まって最初の理由が読めなくなる。
-    - **ツリーの右クリックから起動したときは対象がノード 1 件**なので、起動も 1 回である。
-      ここで一覧のチェック集合を見に行くと、押していないフォルダーの中身に対して N 回起動する
-      （#1103 / #1113 と同型）。
-    - 起動が `[user_command] confirm_threshold`（既定 10 回、`0` で無効）**以上**になるなら、
-      起こす前に確認ダイアログを出す（#1345 / #1371）。数えるのは**起動回数**で、対象の件数
-      ではない——`$MF` は件数が伸びてもプロセスは 1 つなので訊かない（#1371 で「趣旨が違うので
-      別 Issue」と判断済み）。確認は `&mut WindowState` を握ったまま開けないので、
-      `AppMessage`（`ModalDialogKind::UserCommandPrompt`）を投函してから訊く（#1957）。
-      `$I` の入力ダイアログも同じ投函に載り、入力 → 件数確認の順に訊く（#1537）。
+  - **A registration with `per_item` is launched once for each checked item** (#1345). In each round,
+    `$F` / `$N` / `$MF` point to that one item only, and `$D` / `$O` stay fixed (the opposite-pane items
+    `$OF` / `$OC` / `$OX` / `$MO`, `$I` and `$~` also stay fixed and are not counted in the judgment of
+    iteration). It is for handing over to external tools that assume 1 file = 1 process (conversion and
+    upload types), and differs in the way of handing over from `$MF`'s "all items to 1 process". The
+    default is the unwritten state = **once only** — if it iterated by default, an existing registration
+    that has `$MF` would silently start N processes in an environment whose settings were not touched.
+    - **Only a registration that uses item-bound macros (`$F` / `$N` / `$MF`) is iterated.** Even if a
+      registration that uses only `$D` is started N times, every launch is unrelated to that item, and just
+      N processes with the same arguments line up (the external tool succeeds, so it becomes an accident
+      that does not look like an accident). The basis of the judgment is not the number of checks but **what
+      the template points to**, which is the same rule as "Conditions under which it does not launch" below
+      looking only at "the macros actually used".
+    - The target is the same set as `$MF` (derived from `Pane::get_selected_file_items`), so if nothing is
+      checked it falls to the one cursor row, and `..` is removed. **When the target is empty, it does not
+      "launch 0 times and succeed"** — having no value is a missing value in "Conditions under which it
+      does not launch" below, not a state of quietly doing nothing.
+    - The launch order is the **mark order** (= the order of the list). **Only the launch order is "serial",
+      and it does not wait for the previous process to finish.** Waiting would stop the UI thread for the
+      execution time of the external tool (`CreateProcessW` returns once it has launched). The form of
+      waiting for completion and then launching the next is within the domain of #1536 (sequences of
+      built-in commands), and will be decided after the job completion event can be used to drive the
+      sequence.
+    - Even if one item partway cannot be launched, **the rest continue**. What the user asked for is "to
+      run this against this sequence", and the decision to give up is not ours (the same as the multiple
+      launch of [Edit](#編集)). The toast reports **only the first failure** — only one is shown, so
+      stacking N of them would fill the screen and make the first reason unreadable.
+    - **When launched from the right-click of the tree, the target is the one node**, so the launch is also
+      once. If the check set of the list were consulted here, it would launch N times against the contents of
+      a folder that was not pressed (the same type as #1103 / #1113).
+    - If the number of launches is `[user_command] confirm_threshold` (default 10 times, `0` disables)
+      **or more**, a confirmation dialog is shown before launching (#1345 / #1371). What is counted is
+      **the number of launches**, not the number of target items — `$MF` is one process however much the
+      item count grows, so it does not ask (judged in #1371 as "a different purpose, so a separate Issue").
+      The confirmation cannot be opened while holding `&mut WindowState`, so it asks after posting an
+      `AppMessage` (`ModalDialogKind::UserCommandPrompt`) (#1957). The input dialog of `$I` also rides on
+      the same post, and it asks in the order input → count confirmation (#1537).
 
-  - **ツリーの右クリックから起動したときだけ、対象が一覧ではなくツリーのノードになる**
-    （#1735）。表の「カーソル項目」「アクティブペインのカレント」がどちらもそのノードを指す。
+  - **Only when launched from the right-click of the tree, the target is a node of the tree and not the
+    list** (#1735). "The cursor item" and "the current of the active pane" in the table both point to that
+    node.
 
-    | マクロ | ツリーから起動したときの値 |
+    | Macro | Value when launched from the tree |
     | --- | --- |
-    | `$F` | 右クリックしたノードのフルパス |
-    | `$N` | そのノードの名前。ドライブルート（`C:\`）や UNC 共有のルートは `file_name()` が無いので**接頭辞**（`C:` / `\\server\share`）を使う |
-    | `$D` | **そのノード自身**（親フォルダーではない） |
-    | `$MF` | そのノード 1 件 |
-    | `$O` | 逆ペインのカレントフォルダー（一覧起点と同じ） |
-    | `$OF` / `$OC` / `$OX` / `$MO` | 逆ペインの一覧の項目（一覧起点と同じ。#1537） |
+    | `$F` | The full path of the right-clicked node |
+    | `$N` | The name of that node. A drive root (`C:\`) or the root of a UNC share has no `file_name()`, so the **prefix** (`C:` / `\\server\share`) is used |
+    | `$D` | **That node itself** (not the parent folder) |
+    | `$MF` | That one node |
+    | `$O` | The current folder of the opposite pane (the same as when started from the list) |
+    | `$OF` / `$OC` / `$OX` / `$MO` | The items of the list of the opposite pane (the same as when started from the list. #1537) |
 
-    ノードは「項目」であると同時に「場所」で、中身を覗いている容れ物が別にあるわけではない
-    ので `$F` と `$D` が一致する。`$D` を親フォルダーにすると、**利用者が押していないフォルダー**
-    が対象になり、[操作の対象](#操作の対象)が避けている取り違え（#1103 / #1113）と同じ形になる。
-    `$MF` をノード 1 件に落とすのは、一覧側の「未チェックならカーソル行 1 件」と同じ規則の
-    適用である（値なしにすると `$MF` を書いた登録だけツリーで黙って動かない）。
-    どのノードかは**ツリーの選択ノード**で決まる（[操作の対象](#操作の対象)と同じ規則）。
-    行の上での右クリックは `WM_RBUTTONDOWN` がその行を単独選択済みなので押した行と一致するが、
-    余白の右クリックでは選択が動かないため、そのときは選択中のノードが対象になる
-    （「新しいタブで開く」#1418 と同じ）。
-  - ツリーのノードのうち、**セクション見出し**（`pinned://` / `drives://` / `cloud://`）・
-    クラウドの合成ルート・クラウド上のフォルダー・アーカイブの中・ごみ箱では、`$F` / `$N` /
-    `$D` / `$MF` に値を供給しない（外部プロセスへ渡せる OS のパスが無いため）。マクロを使う
-    登録は下の「起動しない条件」の**ローカル限定**で止まる。掲載自体は止めない。
-  - **引用は NextFiler が行う**。実行ファイルも差し込むパスも 1 引数として囲まれるので、
-    テンプレートに `"` を書く必要はない（書くと二重引用になる）。リテラル部分は囲まないため
-    `--input=$F` のような綴りは壊れない。作業ディレクトリは 1 引数として解釈される場所では
-    ないので囲まない。
-  - `..` にカーソルがあるときは `$F` / `$N` / `$MF` の対象にしない。`..` の項目が持つパスは
-    親フォルダー自身で、通すと外部ツールが親フォルダーに対して動くため（[複製](#複製) /
-    [プロパティ表示](#プロパティ表示)と同じ扱い）。
-  - 起動は `CreateProcessW` を直接呼ぶ（[閲覧](#閲覧)と同じ理由）。対応するのは実行イメージ
-    （`.exe` / `.com`）で、「参照…」のフィルターにも `.bat` / `.cmd` は載せない。
-  - 次の場合は起動せず、理由をトーストで知らせる（無反応にはしない）。
-    - 登録が 1 件も無い（ポップアップも出さない）
-    - 登録はあるが、`patterns` / `when` のいずれかに一致しない（#1358 / #1736）。**「登録が無い」
-      とは別の文言**にする——絞り込みを書いている利用者に「登録されていません」と出すのは事実と
-      違い、直しに行く先（登録を足すのか、`patterns` / `when` を直すのか）も変わる
-    - **マクロを使う登録**で、対象がローカルの実体でない（クラウド／アーカイブ／疑似 FS／
-      ごみ箱）。マクロを使わない登録（アプリを起動するだけ）はどこを開いていても実行できる
-    - 使っているマクロの値が今の状態から取れない（1 ペイン表示で `$O` を使う等）。空文字列で
-      埋めて起動すると、外部ツールは引数不足ではなく**別の対象**に対して動いてしまう
-    - 上の 2 つのどちらにするかは、**足りないマクロが値を取る側ごと**に決める（#2396）。
-      `$F` / `$N` / `$D` / `$MF` は起点（アクティブペイン・押したノードやタブ）、`$O` 系・`$MO`
-      は逆ペインを見て、その側がローカルの実体を開いていなければ前者（場所を移せば解決する）、
-      開いていれば後者（どのマクロが埋まらなかったかを示す）。1 ペイン表示で逆ペインが無いのは
-      ペイン構成の問題なので後者。足りないマクロの側が混ざるときは、書いた場所（引数／作業
-      ディレクトリ）の順に依らず前者を優先する
-    - 作業ディレクトリの `$MF` / `$MO` が**実際に 2 件以上の項目を指している**（#2395）。
-      作業ディレクトリは 1 つのパスしか受け取れず、連結すると存在しないパスになる。
-      保存時には拒否しない——`$MF` はチェック 1 件以下・`per_item` の各回・ツリーやタブからの
-      起動で、`$MO` は逆ペインのチェックが 1 件以下のときに 1 件に落ち、「チェックした
-      フォルダーで起動する」登録として正当に使えるため（`$MO` は `per_item` で割られず、
-      ツリーやタブから起動しても逆ペインのチェック全件を指す）。判定は
-      `per_item` で割った**後**の各回で行い、入力（`$I`）や件数の確認より前に止める
-    - 実行ファイルを起動できなかった（登録の打ち間違い）
-  - **掲載する登録**が帯の上限（64 件）を超える分はポップアップに載せず、載せなかった件数を
-    その場に出す。数えるのは絞り込みを通った登録だけで、一致しなかった登録は「載りきらなかった」
-    に数えない（出るはずのないものが隠れていると読めるため）。
+    A node is both an "item" and a "place", and there is no separate container peeking at its contents, so
+    `$F` and `$D` coincide. If `$D` were the parent folder, **a folder the user did not press** would become
+    the target, which is the same shape as the mix-up (#1103 / #1113) that [Operation Target](#操作の対象)
+    avoids. Reducing `$MF` to the one node is the application of the same rule as the list side's "if
+    nothing is checked, the one cursor row" (making it valueless would mean only registrations that have
+    `$MF` silently do not work in the tree). Which node it is is decided by **the selected node of the
+    tree** (the same rule as [Operation Target](#操作の対象)). On a right-click on a row, `WM_RBUTTONDOWN`
+    has already selected that row alone, so it coincides with the pressed row, but a right-click on the
+    margin does not move the selection, so in that case the selected node is the target (the same as "Open
+    in new tab" #1418).
+  - Among the tree nodes, for a **section heading** (`pinned://` / `drives://` / `cloud://`), the synthetic
+    root of a cloud, a folder on a cloud, the inside of an archive and the Recycle Bin, no value is supplied
+    to `$F` / `$N` / `$D` / `$MF` (because there is no OS path that can be handed to an external process). A
+    registration that uses a macro is stopped by **local only** in "Conditions under which it does not
+    launch" below. The listing itself is not stopped.
+  - **Quoting is done by NextFiler.** Both the executable and the inserted paths are enclosed as 1
+    argument, so there is no need to write `"` in the template (writing it would double-quote). The literal
+    part is not enclosed, so a spelling such as `--input=$F` is not broken. The working directory is not a
+    place interpreted as 1 argument, so it is not enclosed.
+  - When the cursor is on `..`, it is not made a target of `$F` / `$N` / `$MF`. The path held by the `..`
+    item is the parent folder itself, and letting it through would make the external tool act on the
+    parent folder (the same treatment as [Duplicate](#複製) / [Properties](#プロパティ表示)).
+  - It launches by calling `CreateProcessW` directly (for the same reason as [Open in Viewer](#閲覧)). What
+    is supported is an executable image (`.exe` / `.com`), and `.bat` / `.cmd` are not put in the filter of
+    "Browse..." either.
+  - In the following cases it does not launch and reports the reason with a toast (it is not left
+    unresponsive).
+    - There is no registration at all (the popup is not shown either)
+    - There are registrations, but none match `patterns` / `when` (#1358 / #1736). It uses **a wording
+      different from "no registration"** — showing "No external command is registered" to a user who wrote
+      a narrowing is contrary to the facts, and where to go to fix it (add a registration, or fix
+      `patterns` / `when`) also changes
+    - For a **registration that uses a macro**, the target is not a local entity (cloud / archive / pseudo
+      file system / Recycle Bin). A registration that does not use a macro (it merely launches an
+      application) can be executed wherever is open
+    - The value of a macro in use cannot be obtained from the current state (`$O` is used in the 1-pane
+      display, etc.). If it were launched filled with an empty string, the external tool would act on a
+      **different target** rather than complain of missing arguments
+    - Which of the above 2 applies is decided **for each side from which the missing macro takes its
+      value** (#2396). `$F` / `$N` / `$D` / `$MF` look at the origin (the active pane, the pressed node or
+      tab), and `$O`-family and `$MO` look at the opposite pane; if that side is not opening a local
+      entity, it is the former (it is solved by moving the place), and if it is open, it is the latter (it
+      shows which macro was not filled). The absence of the opposite pane in the 1-pane display is a
+      problem of the pane configuration, so it is the latter. When the sides of the missing macros are
+      mixed, the former is prioritized regardless of the order of the place written (arguments / working
+      directory)
+    - `$MF` / `$MO` in the working directory **actually point to 2 or more items** (#2395). The working
+      directory can accept only one path, and concatenation would produce a path that does not exist. It is
+      not rejected at save time — `$MF` falls to one item when there is at most one check, in each round of
+      `per_item`, and when launched from the tree or a tab, and `$MO` when the opposite pane has at most
+      one check, so they can be legitimately used as a registration that "launches in the checked folder"
+      (`$MO` is not split by `per_item`, and even when launched from the tree or a tab, it points to all
+      the checks of the opposite pane). The judgment is made in each round **after** splitting by
+      `per_item`, and stops before the input (`$I`) and the count confirmation
+    - The executable could not be launched (a typo in the registration)
+  - **Registrations to be listed** beyond the band limit (64 entries) are not put in the popup, and the
+    number not put in is shown on the spot. What is counted is only the registrations that passed the
+    narrowing, and registrations that did not match are not counted as "did not fit" (because it would read
+    as if something that should appear were hidden).
 
-#### タグを付ける
+#### Tag items (pick with number keys)
 
-- **動作**: 登録済みのファイルタグ（[tags.md](../ui/tags.md)）をポップアップに並べ、選んだタグを
-  選択項目へトグルする。**先頭 9 件には数字キー 1〜9** が振ってあり、押した時点で確定して閉じる。
-- **トリガー**: コマンドパレット（`tag-items`）と `[keybindings]`。**既定キーは持たない**
-  （[キーバインド § 割り当てる前に](keyboard.md#before-assigning) の原則 1）。項目を右クリック →
-  「タグ」サブメニューが常設の入口で、そちらにも同じ番号が付く。
-- **詳細**:
-  - 対象・トグルの意味・チェックの立ち方は右クリックの「タグ」サブメニューとまったく同じ
-    （「選択の全部に付いていれば外す、そうでなければ全部に付ける」。[tags.md § 付与 / 解除](../ui/tags.md#assigning--removing)）。
-    ポップアップは**同じタグ帯 id を組み立てるだけ**で、判断は `TagController::handle_toggle_tag`
-    1 か所に残る。
-  - **並び順 index を載せた帯を `WM_COMMAND` へ流してよい**のがユーザーコマンド（#1440）との
-    違いである。受信側が引き直すのはメモリ上のタグ一覧（`TagController::tags`）で、転送は
-    `popup_host::forward_as_command` の**同期送信**——閉じてから捌かれるまでにメッセージが
-    1 通も挟まらないので、並べたときと同じ一覧になる。ユーザーコマンドが流せないのは、
-    受信側が `config.toml` を**読み直す**しかないためだった（そちらは #1358 / PR #1923 で
-    `MenuEntries` を持ち回る形になり、id の基準も表示順の slot へ揃っている）。
-  - 出す位置はアクティブペインの一覧の左上（ユーザーコマンドのランチャーと同じ
-    `popup_host::active_list_anchor`）。キーとパレットから開くので、マウスカーソル位置に出すと
-    別モニターに開きうる。
-  - 番号を振るのは**先頭 9 件だけ**。`10` は 1 打鍵目が `1` と区別できず、1 件目と取り合いに
-    なる。10 件目以降のアクセラレータは従来どおりタグ名の先頭文字になる。
-  - タグ名の中の `&` は `&&` へ逃がす。逃がさないと名前の一部が画面から消え、消えた文字が
-    アクセラレータを奪う。
-  - 定義済みタグが 0 件でも開く（「タグの管理...」が同じポップアップにあるので、そこから作れる）。
-  - 次の場合は開かず、理由をトーストで知らせる。右クリックのサブメニューは条件が揃わなければ
-    **出ない**ので理由が要らないが、キーとパレットからはいつでも起動でき、黙って何も起きないと
-    「効かないキー」に見える。
-    - `[tags] enabled = false`（利用者自身のオプトアウト）
-    - ごみ箱の中（今のパスに付けても復元後には残らない）
-    - 選択が無い、または同一性キーを作れない場所の項目しか選ばれていない
+- **Behavior**: Lists the registered file tags ([tags.md](../ui/tags.md)) in a popup and toggles the
+  chosen tag on the selected items. **The first 9 items are assigned the number keys 1 to 9**, and
+  pressing one confirms and closes at that moment.
+- **Trigger**: The command palette (`tag-items`) and `[keybindings]`. **It has no default key**
+  (principle 1 of [Keyboard § Before assigning](keyboard.md#before-assigning)). The permanent entry
+  point is right-clicking an item → the "Tags" submenu, which has the same numbers.
+- **Details**:
+  - The target, the meaning of the toggle and the way checks are set are exactly the same as the
+    right-click "Tags" submenu ("if it is attached to all of the selection, remove it; otherwise attach it
+    to all", [tags.md § Assigning / removing](../ui/tags.md#assigning--removing)). The popup **only builds
+    the same tag band ids**, and the decision remains in the one place `TagController::handle_toggle_tag`.
+  - The difference from user commands (#1440) is that **a band carrying the order index may be sent to
+    `WM_COMMAND`**. What the receiving side looks up again is the in-memory tag list
+    (`TagController::tags`), and the forwarding is the **synchronous send** of
+    `popup_host::forward_as_command` — no message gets in between closing and being handled, so it is the
+    same list as when it was laid out. User commands could not be sent because the receiving side had no
+    choice but to **re-read** `config.toml` (that side became a form that carries `MenuEntries` around in
+    #1358 / PR #1923, and the basis of the id was also aligned to the slot of the display order).
+  - The position to show is the upper left of the list of the active pane (the same
+    `popup_host::active_list_anchor` as the launcher of user commands). It is opened from the key and the
+    palette, so showing it at the mouse cursor position could open it on another monitor.
+  - Numbers are assigned to **the first 9 items only**. For `10`, the first keystroke cannot be told apart
+    from `1`, and it would compete with the first item. The accelerators of the 10th item and later are the
+    first character of the tag name, as before.
+  - A `&` in a tag name is escaped to `&&`. If it were not escaped, a part of the name would disappear from
+    the screen, and the vanished character would steal the accelerator.
+  - It opens even when there are 0 defined tags ("Manage Tags..." is in the same popup, so one can be
+    created from there).
+  - In the following cases it does not open and reports the reason with a toast. The right-click submenu
+    does **not appear** unless the conditions are met, so it needs no reason, but the key and the palette
+    can be invoked at any time, and if nothing silently happens it looks like "a key that does not work".
+    - `[tags] enabled = false` (the user's own opt-out)
+    - Inside the Recycle Bin (even if attached to the current path, it would not remain after restoration)
+    - There is no selection, or only items in a place where an identity key cannot be built are selected
 
-#### タグをすべて外す
+#### Remove all tags
 
-- **動作**: 選択項目に付いているタグを一括で外す。1 つも付いていなければ何も起きない。
-- **トリガー**: 右クリック →「タグ」→「すべてのタグを外す」、上のポップアップ、コマンドパレット
-  （`clear-tags`）。**既定キーは持たない**。
-- **詳細**:
-  - 対象はタグ帯のトグルと同じ「アクティブペインの選択」で、[起動しない条件](#タグを付ける)も
-    同じ。
-  - **確認は挟まず、Undo 履歴にも積まない。** 付け外しと同じくタグ付与そのものの編集で、
-    ファイル操作の厳密逆順に混ぜる種類の変更ではない（[tags.md § 付与 / 解除](../ui/tags.md#assigning--removing)）。
-    同じ操作を繰り返せば付け直せる。実体が見つからない付与の掃除
-    （[tags.md § 移動 / リネームへの追従](../ui/tags.md#following-moves--renames-1319)）が確認を挟むのは、
-    落ちる対象が画面に見えていないからで、こちらは選択そのものが対象である。
-  - メニュー項目の有効 / 無効は「選択のどれか 1 つでもタグが付いているか」で決める。判定は
-    ポップアップと右クリックのサブメニューで**同じ関数**を通す（片方だけ押せる状態を作らない）。
+- **Behavior**: Removes the tags attached to the selected items in bulk. If none is attached, nothing
+  happens.
+- **Trigger**: Right-click → "Tags" → "Remove All Tags", the popup above, and the command palette
+  (`clear-tags`). **It has no default key.**
+- **Details**:
+  - The target is the same "selection of the active pane" as the toggle of the tag band, and the
+    [conditions under which it does not launch](#タグを付ける) are also the same.
+  - **No confirmation is inserted, and it is not put in the Undo history either.** Like attaching and
+    detaching, it is an edit of the tag assignment itself, and not a kind of change to be mixed into the
+    strict reverse order of file operations
+    ([tags.md § Assigning / removing](../ui/tags.md#assigning--removing)). Repeating the same operation can
+    attach them again. The cleanup of assignments whose entity cannot be found
+    ([tags.md § Following moves / renames](../ui/tags.md#following-moves--renames-1319)) inserts a
+    confirmation because what gets dropped is not visible on the screen, whereas here the selection itself is
+    the target.
+  - Whether the menu item is enabled or disabled is decided by "does any one of the selection have a tag
+    attached". The judgment goes through **the same function** in the popup and the right-click submenu (so
+    that a state where only one of them can be pressed is not created).
 
-#### 新しい一時タグにまとめる
+#### Group into new temporary tag
 
-- **動作**: 選択項目を新しい**一時タグ**（使い捨ての作業セット）に付け、名前と件数をトーストで
-  知らせる。一時タグは `tags.toml` に保存されず、アプリの終了で消える
-  （[tags.md § 一時タグ](../ui/tags.md#temporary-tags-1769)）。
-- **トリガー**: 右クリック →「タグ」→「新しい一時タグにまとめる」、[クイック付与ポップアップ](#タグを付ける)、
-  コマンドパレット（`new-temporary-tag`）。**既定キーは持たない**。
-- **詳細**:
-  - 名前は自動採番（`作業セット 1` …）で、色はグレー。改名・色変更・通常タグへの昇格は
-    「タグの管理...」で行う（「一時タグ」チェックを外して「更新」）。
-  - 対象と[起動しない条件](#タグを付ける)はタグ帯のトグルと同じ。
-  - ツリーの「タグ」節やメニューでは名前に「（一時）」が付く。
+- **Behavior**: Attaches the selected items to a new **temporary tag** (a disposable work set), and
+  reports the name and the count with a toast. A temporary tag is not saved to `tags.toml` and disappears
+  when the app exits ([tags.md § Temporary tags](../ui/tags.md#temporary-tags-1769)).
+- **Trigger**: Right-click → "Tags" → "Group into New Temporary Tag", the
+  [quick assignment popup](#タグを付ける), and the command palette (`new-temporary-tag`). **It has no
+  default key.**
+- **Details**:
+  - The name is auto-numbered (`Work set 1` …), and the color is gray. Renaming, changing the color and
+    promoting to a normal tag are done in "Manage Tags..." (uncheck "Temporary (discarded on exit)" and
+    press "Update").
+  - The target and the [conditions under which it does not launch](#タグを付ける) are the same as the
+    toggle of the tag band.
+  - In the "Tags" section of the tree and in menus, " (temporary)" is appended to the name.
 
-#### ファイルの検証
+#### Verify Files
 
-- **動作**: 選択したファイルの MD5 / SHA-1 / SHA-256 とデジタル署名（Authenticode）を検証して
-  一覧表示し、配布元が公開しているハッシュを貼り付けて一致を判定する。
-- **トリガー**: メニューバーの「ツール > ファイルの検証…」、コマンドパレット。既定のキー割当は
-  持たない。
-- **詳細**:
-  - 対象は選択中の**ファイル**である。フォルダーと `..` は落とす（フォルダーを通すと配下の再帰
-    ハッシュという別の機能になるため）。ファイルが 1 つも選ばれていなければトーストで知らせ、
-    計算は始めない。
-  - 計算は `JobManager` の Concurrent レーンで走り、進捗ダイアログでキャンセルできる。転送速度と
-    残り時間も出る（全対象のサイズを先に合計できるため）。
-  - **ローカルに限らない**。読み取りストリームを開ける FS（ローカル / アーカイブ内 / クラウド /
-    SFTP / FTP / WebDAV）はすべて対象で、ダウンロードせずにクラウド上のファイルを検証したり、
-    ZIP を展開せずに中のファイルのハッシュを取ったりできる。
-  - 3 種類は**ストリームを 1 回読むだけで同時に計算する**。3 回読み直すとネットワーク越しの FS で
-    転送量が 3 倍になるためである。
-  - 1 件が読めなくても（権限・ロック・ネットワーク断）他のファイルの計算は続き、読めなかった行は
-    理由付きで一覧に残る。
-  - 期待値の照合に使うアルゴリズムは、貼り付けられた値の**桁数**（MD5=32 / SHA-1=40 / SHA-256=64）
-    から決まるため、ユーザーが選ぶ必要はない。`sha256sum` の出力（`<hex>  <ファイル名>`）、
-    `certutil -hashfile` のグループ表記、コロン区切りもそのまま貼れる。
-  - 桁数が合わない入力は「一致しません」ではなく「読み取れません」と表示する。「一致しません」は
-    改ざんを疑わせる主張であり、貼り間違いに対して出すと両者を区別できなくなるためである。
-  - 複数ファイルを選んでいるときは、一致したファイル名を示す（「どれがこの値のファイルか」を
-    突き止める用途）。
-  - **デジタル署名（Authenticode）はローカルのファイルだけが対象**である（#1240）。`WinVerifyTrust`
-    が実ファイルパスを要求するため、クラウド・アーカイブ内・接続型 FS・検索結果では検証しない。
-    検証しなかった場合はその旨を一覧の下に添える（署名の行が無い理由が結果からは読み取れないため）。
-  - 署名は**信頼判定の結論**まで出す。OS のプロパティシートの「デジタル署名」タブは証明書を見せる
-    だけで有効かどうかを言わないため、そこが自前で出す価値になる。判定は「有効 / 無効」の 2 つに
-    畳まず、「署名されていません」「署名された後にファイルが変更されています」「ルート証明書が
-    信頼されていません」「失効しているかどうかを確認できませんでした」等を区別する（取るべき行動が
-    それぞれ違うため）。判定が付かなかった場合は HRESULT を添える。
-  - **失効確認はチェーン全体に対して行い、ネットワークにも出る**。キャッシュのみに限ると、失効した
-    証明書で署名された配布物を「有効」と表示するか、常に「確認できません」になるかのどちらかに倒れ、
-    結論を出すという目的が失われるためである。このため署名検証は計算と同じジョブ（Concurrent レーン）で
-    走り、UI スレッドからは呼ばない。`WinVerifyTrust` 自体は中断できないので、キャンセルの効きは
-    ファイル単位になる。
-  - 「署名されていません」は、通常 Authenticode 署名が付く形式（`.exe` / `.dll` / `.sys` / `.msi` /
-    `.cab` / `.ps1` / `.msix` など）にだけ表示する。画像やテキストにまで出すと、実行形式が未署名だと
-    いう本当に見るべき事実がその中に埋もれるためである。署名が実際に付いていれば拡張子は問わない。
-  - **カタログ署名も検証する。** Windows のシステムファイルやドライバーの多くは、ファイルに署名を
-    埋め込まず**カタログ**（`.cat`）でのみ署名されている。埋め込み署名が見つからなかった場合は
-    ファイルのハッシュから所属カタログを引き当てて検証し、見つかれば「署名の種類: カタログ署名」の
-    行を添える。埋め込み署名だけを見て「署名されていません」と断定すると、一般的な Windows バイナリに
-    対して逆の結論を表示することになるためである（OS のプロパティシートはそれらにタブを出さないが、
-    「無い」と言っているわけではない）。カタログ署名は**ファイルに付いて回らない**ので、別のマシンへ
-    コピーした同じファイルは未署名になる — 配布物の検証では埋め込み署名と同一には扱えない。
-  - **ハッシュと署名は同じ実体のものであることを確かめる。** 両者はファイルを別々に開くため、その間に
-    差し替えられると「旧内容のハッシュ」と「新内容の署名は有効」が同じ行に並びうる（ダウンロードの
-    完了や別プロセスの更新で起こる）。読み取りの前後で**ボリューム連番・ファイル ID・サイズ・更新日時・
-    変更時刻**を突き合わせ、変わっていればどちらの結果も出さず「検証中にファイルが変更されたため、
-    結果を確定できません」と表示する。サイズと更新日時だけでは足りない — 同じ長さのファイルへ
-    差し替えて日時を書き戻せば一致してしまう（時刻を保存するコピーでも起こる）ためで、差し替えは
-    ファイル ID が、日時の書き戻しを伴う上書きは変更時刻が捕まえる。目印そのものを取得できなかった
-    場合も「変わっていない」とは言えないので、理由を分けたうえで同じく結果を出さない。
+- **Behavior**: Verifies the MD5 / SHA-1 / SHA-256 and the digital signature (Authenticode) of the
+  selected files and shows them in a list, and judges a match by pasting the hash published by the
+  distributor.
+- **Trigger**: "Tools > Verify Files..." in the menu bar and the command palette. It has no default key
+  assignment.
+- **Details**:
+  - The target is the selected **files**. Folders and `..` are dropped (letting a folder through would
+    become a different feature, a recursive hash of what is under it). If no file is selected, a toast
+    reports it and the computation is not started.
+  - The computation runs in the Concurrent lane of `JobManager` and can be canceled in the progress
+    dialog. The transfer speed and the remaining time are also shown (because the sizes of all targets can
+    be totaled first).
+  - **It is not limited to local.** Every file system that can open a read stream (local / inside an
+    archive / cloud / SFTP / FTP / WebDAV) is a target, so a file on the cloud can be verified without
+    downloading it, and the hash of a file inside a ZIP can be taken without extracting it.
+  - The 3 kinds are **computed simultaneously by reading the stream only once**. Reading it again 3 times
+    would triple the transfer volume on a file system over a network.
+  - Even if one item cannot be read (permission, lock, network loss), the computation of the other files
+    continues, and the row that could not be read remains in the list with the reason.
+  - The algorithm used to check the expected value is decided by the **number of digits** of the pasted
+    value (MD5 = 32 / SHA-1 = 40 / SHA-256 = 64), so the user does not need to choose. The output of
+    `sha256sum` (`<hex>  <file name>`), the group notation of `certutil -hashfile`, and colon-separated
+    values can also be pasted as they are.
+  - An input whose number of digits does not fit is displayed as "Not a recognizable hash value" and not as
+    "Does not match". "Does not match" is an assertion that makes one suspect tampering, and if it were
+    shown for a mispaste, the two could no longer be distinguished.
+  - When multiple files are selected, the matched file name is shown (for the purpose of tracking down
+    "which file is the one for this value").
+  - **The digital signature (Authenticode) targets only local files** (#1240). `WinVerifyTrust` requires a
+    real file path, so it is not verified on the cloud, inside an archive, on connection file systems or
+    in search results. When it was not verified, a note to that effect is added below the list (because the
+    reason for the absence of a signature row cannot be read from the result).
+  - The signature goes as far as the **conclusion of the trust judgment**. The "Digital Signatures" tab of
+    the OS property sheet only shows the certificate and does not say whether it is valid, and that is where
+    our own display has value. The judgment is not folded into the two of "valid / invalid", and
+    distinguishes "Not signed", "The file was modified after it was signed", "The root certificate is not
+    trusted", "Could not determine whether the certificate was revoked", etc. (because the action to take
+    differs for each). When no judgment could be reached, the HRESULT is attached.
+  - **The revocation check is done against the whole chain and also goes out to the network.** If it were
+    limited to the cache only, it would fall to either displaying a distributable signed with a revoked
+    certificate as "valid" or always being "could not determine", and the purpose of giving a conclusion
+    would be lost. For this reason the signature verification runs in the same job as the computation (the
+    Concurrent lane) and is not called from the UI thread. `WinVerifyTrust` itself cannot be interrupted, so
+    cancellation takes effect per file.
+  - "Not signed" is displayed only for formats that normally carry an Authenticode signature (`.exe` /
+    `.dll` / `.sys` / `.msi` / `.cab` / `.ps1` / `.msix`, etc.). If it were shown even for images and text,
+    the fact that should really be seen — that an executable format is unsigned — would be buried among
+    them. If a signature is actually attached, the extension does not matter.
+  - **Catalog signatures are also verified.** Many Windows system files and drivers have no signature
+    embedded in the file and are signed **only by a catalog** (`.cat`). When no embedded signature is
+    found, the catalog it belongs to is looked up from the hash of the file and verified, and if found, a
+    row "Signature type: Catalog signature (not embedded in the file itself)" is added. If it were asserted
+    "Not signed" by looking only at the embedded signature, the opposite conclusion would be displayed for
+    common Windows binaries (the OS property sheet shows no tab for them, but that does not mean it says
+    "there is none"). A catalog signature **does not travel with the file**, so the same file copied to
+    another machine becomes unsigned — it cannot be treated the same as an embedded signature when
+    verifying a distributable.
+  - **It is confirmed that the hash and the signature are of the same entity.** The two open the file
+    separately, so if it is replaced in between, "the hash of the old contents" and "the signature of the
+    new contents is valid" can line up in the same row (this happens with the completion of a download or
+    an update by another process). The **volume serial number, file ID, size, modified date-time and change
+    time** before and after reading are compared, and if they have changed, neither result is shown and "The
+    file changed while it was being checked, so the result is inconclusive" is displayed. Size and modified
+    date-time alone are not enough — if it is replaced with a file of the same length and the date-time is
+    written back, they match (this also happens with a copy that preserves times); the replacement is caught
+    by the file ID, and an overwrite accompanied by writing back the date-time is caught by the change
+    time. When the marker itself could not be obtained, it cannot be said that "it has not changed" either,
+    so the reason is distinguished and the result is likewise not shown.
 
-#### チェックサムファイルの作成
+#### Create Checksum File
 
-- **動作**: 選択したファイルのハッシュを計算し、チェックサムファイル（`.sha256` / `.sha1` / `.md5` /
-  `.sfv`）として現在のフォルダーへ書き出す（#1391）。配布物に添えるチェックサムを作る用途向け。
-- **トリガー**: メニューバーの「ツール > チェックサムファイルの作成…」、コマンドパレット
-  （`create-checksum`、エイリアス `sfv` `crc-create`）。既定のキー割当は持たない。
-- **詳細**:
-  - 対象は選択中の**ファイル**で、フォルダーと `..` は落とす（[ファイルの検証](#ファイルの検証)と同じ）。
-    ファイルが 1 つも無ければトーストで知らせ、ダイアログは出さない。
-  - **ファイルのリンク**（シンボリックリンク・SFTP / FTP のリンク・中身を透過的に読めない reparse point）を
-    選択に含むときは、ダイアログを出す前に「リンクは対象にできません: <名前>」と断る（#2634）。
-    [チェックサムファイルで検証](#チェックサムファイルで検証)はリンクを辿らないので、リンク先を
-    ハッシュした行は自分で検証できなくなるため。リンクだけ黙って落とすと「全部確かめたつもりで一部しか
-    見ていない」成果物になるので、選択全体を断る。
-  - **作成できるのは、出力を既存のファイルを変えずに作れる場所だけ**——ローカル・SFTP・WebDAV・S3・
-    OneDrive / SharePoint・Box・Dropbox・Google Drive・Seafile。FTP（標準で排他的な作成が無い）と、
-    書庫内・検索結果・タグの一覧では、ダイアログを出す前にトーストで知らせる（`[keybindings]` で割り当てた
-    キーからも同じ）。ほかの FS のファイル作成は既存を空にして成功を返しうるので、計算している間に
-    同名のファイルが現れると、それを壊して後始末で消しかねないからである。各 FS は同名があれば作成を
-    拒否する（Google Drive だけは同名の別ファイルを作り、既存には触れない。検証では同名が並ぶと照合しない。
-    Seafile はサーバーが自動改名した実体を消してから断る——消せなければ `名前 (1)` が残り、エラーでその名前を
-    伝える）。WebDAV / S3 / SFTP はサーバーが条件付き要求（`If-None-Match` / `O_EXCL`）を正しく扱うことが
-    前提で、条件を無視するサーバーでは既存を上書きしうる（確認したのは wsgidav / Nextcloud / MinIO / OpenSSH）。
-    検証はどの FS でもできる。
-  - オプションダイアログで選ぶもの: 形式（SHA-256 / SHA-1 / MD5 / SFV (CRC32)。既定は SHA-256）、
-    作り方（**1 つのファイルにまとめる** / **ファイルごとに作る**）、まとめるときのファイル名。選んだ設定は
-    保存せず、毎回既定から始まる。
-    - まとめるときの既定名は、対象が 1 件なら `<その名前>.<拡張子>`、複数ならフォルダー名
-      （`dist.sha256`）。フォルダー名が取れない場所（ドライブ直下・クラウドやサーバーのルート・Seafile のライブラリ直下）では `checksums.<拡張子>`。
-      1 件でも、その名前が `/`・`\`・`:` を含む（SFTP の `x:y.txt`・Google Drive の `a\b.txt`）ときは複数件と
-      同じくフォルダー名か `checksums`（#2664。`/` を含む名前はそもそも作成の入口で断る）。出力名は FS を問わず `/` `\` `:` を含めない——FS が許しても
-      NextFiler はパスを割るときに `\` を区切り、`x:` をドライブ指定として読むため。
-      形式を切り替えると、名前が前の形式の拡張子で終わっているときだけ拡張子を差し替える（自分で付けた
-      名前は書き換えない）。まとめるときに付けた名前が `/` `\` `:` を含む・`.` か `..` のときは、作成を
-      始めずにトーストで断る。
-    - ファイルごとに作ると、各ファイルの隣に `<ファイル名>.<拡張子>`（`setup.exe.sha256`）を 1 行ずつ書く。
-      対象に `:` か `\` を含む名前があると、その名前のチェックサムファイル名を作れないので、作成を始めずに
-      トーストで断る（#2664）。名前を変えて作ることはしない（隣の `<ファイル名>.<拡張子>` という対応が崩れる）。
-      1 つにまとめれば作成も検証もできる。
-  - **書式**: SHA-256 / SHA-1 / MD5 は GNU coreutils の形式 `<16進小文字> *<ファイル名>`、SFV は
-    `<ファイル名> <CRC32 の 16 進大文字>`（先頭に `;` のコメント行）。文字コードは UTF-8（BOM なし）、
-    改行は LF。Linux / macOS の `sha256sum -c` でそのまま検証できる形にするためである。名前に `\`・改行・CR を
-    含む場合は GNU の規則どおり行頭に `\` を付けてエスケープする（CR は coreutils 9 系と同じく `\r` と書く。
-    生のまま書くと、名前の末尾の CR が検証で行末の CR として削れるため。#2645）。ただし `\r` を読めるのは
-    coreutils 9 系からで、8.x の `sha256sum -c` は名前に CR を含む行を「improperly formatted」として
-    読まない（8.32 で実測）。CR を含まない名前の行は 8.x でもそのまま検証できる。SFV は `;` で始まる行をコメントとして
-    読み飛ばすので、名前が `;` で始まるファイルを SFV で書こうとすると、ダイアログを閉じたところで
-    トースト「「;」で始まる名前は SFV で書けません」で断り、何も計算しない（その行が検証で黙って抜け落ちる
-    ため。SHA-256 などなら書ける）。SFV にはエスケープの規則が無いので、名前に `\` か改行を含むファイル
-    （Google Drive / SFTP / WebDAV などでは付けられる）は「「\」か改行を含む名前は SFV で書けません」、
-    末尾が空白（全角空白を含む）のファイルは「末尾が空白の名前は SFV で書けません」で同じように断る
-    （検証で `\` は区切り、改行は行の切れ目として読まれ、末尾の空白は削れて、自分で作ったファイルを
-    「見つかりません」にするため。SHA-256 などなら GNU のエスケープで書ける）。
-    名前に `/` を含むファイル（Google Drive では付けられる）は、どの形式でも `/` が区切りとして読まれて戻らないので、
-    ダイアログを閉じたところでトースト「「/」を含む名前はチェックサムファイルに書けません」で断る。
-  - **途中で失敗したら何も残さない**。書き出す名前が 1 つでも既にあれば、**計算も書き込みもせずに**
-    エラーにする（上書きはしない——ほかのツールが作った同名のファイルを黙って置き換えないため）。
-    読めないファイルが 1 つでもあれば何も書かない（一部の行が欠けたチェックサムファイルは「全部検証した
-    つもりで一部しか見ていない」成果物になる）。書き出しの途中でキャンセル・失敗したときは、作った分を
-    消す。名前の空きは計算の前に確かめるが、書く直前にも出力をまず新規作成で確保し、その間に同名の
-    ファイルが現れていれば（作成が拒否される。Google Drive では同名の別ファイルになる）それには触れずに止める——後始末で
-    消すのも、このジョブが作ったものだけ。
-  - 計算と書き出しはジョブで行い、進捗ダイアログでキャンセルできる。完了すると作ったファイル数を
-    トーストで知らせ、一覧を読み直す。
-  - 操作履歴には記録するが、取り消し（Undo）の対象にはしない（作ったファイルを消す逆操作は持たない。
-    [ファイルの分割](#ファイルの分割)と同じ扱い）。
+- **Behavior**: Computes the hashes of the selected files and writes them to the current folder as a
+  checksum file (`.sha256` / `.sha1` / `.md5` / `.sfv`) (#1391). It is intended for creating the
+  checksums to accompany a distributable.
+- **Trigger**: "Tools > Create Checksum File..." in the menu bar and the command palette
+  (`create-checksum`, aliases `sfv` `crc-create`). It has no default key assignment.
+- **Details**:
+  - The target is the selected **files**, and folders and `..` are dropped (the same as
+    [Verify Files](#ファイルの検証)). If there is no file, a toast reports it and the dialog is not shown.
+  - When the selection contains a **file link** (a symbolic link, an SFTP / FTP link, or a reparse point
+    whose contents cannot be read transparently), it is refused before the dialog is shown with "Links
+    can't be included: <name>" (#2634). [Verify with Checksum File](#チェックサムファイルで検証) does not
+    follow links, so a row that hashed the link target could not be verified by itself. If only the link
+    were silently dropped, it would become a product that "I thought I checked everything but looked at
+    only a part", so the whole selection is refused.
+  - **What can be created is only a place where the output can be created without changing an existing
+    file** — local, SFTP, WebDAV, S3, OneDrive / SharePoint, Box, Dropbox, Google Drive and Seafile. For FTP
+    (which has no exclusive creation as standard) and inside an archive, search results and a tag list, a
+    toast reports it before the dialog is shown (the same from a key assigned in `[keybindings]`). File
+    creation on other file systems can empty an existing file and return success, so if a file of the same
+    name appears during the computation, it could break it and delete it in the cleanup. Each file system
+    refuses the creation if there is one of the same name (only Google Drive creates a separate file of the
+    same name and does not touch the existing one. In verification, it does not match when the same names
+    line up. Seafile deletes the entity that the server auto-renamed and then refuses — if it cannot be
+    deleted, `name (1)` remains, and the error tells that name). For WebDAV / S3 / SFTP, it is assumed that
+    the server handles the conditional request (`If-None-Match` / `O_EXCL`) correctly, and on a server that
+    ignores the condition an existing file can be overwritten (what was confirmed is wsgidav / Nextcloud /
+    MinIO / OpenSSH). Verification can be done on any file system.
+  - What is chosen in the options dialog: the format (SHA-256 / SHA-1 / MD5 / SFV (CRC32). The default is
+    SHA-256), the way of creating (**put into one file** / **create per file**), and the file name when
+    putting into one. The chosen settings are not saved, and it starts from the defaults every time.
+    - The default name when putting into one is `<that name>.<extension>` if there is 1 target, and the
+      folder name if there are several (`dist.sha256`). In a place where the folder name cannot be obtained
+      (directly under a drive, the root of a cloud or a server, directly under a Seafile library), it is
+      `checksums.<extension>`. Even with 1 item, if its name contains `/`, `\` or `:` (`x:y.txt` of SFTP, `a\b.txt`
+      of Google Drive), it is the folder name or `checksums` as with several items (#2664. A name containing
+      `/` is refused at the entry point of the creation in the first place). The output name does not
+      contain `/` `\` `:` regardless of the file system — even if the file system allows it, NextFiler
+      splits a path at `\` and reads `x:` as a drive specification.
+      When the format is switched, the extension is replaced only if the name ends with the extension of the
+      previous format (a name the user gave is not rewritten). When the name given for putting into one
+      contains `/` `\` `:` or is `.` or `..`, a toast refuses it without starting the creation.
+    - When creating per file, one line is written next to each file as `<file name>.<extension>`
+      (`setup.exe.sha256`). If a target has a name containing `:` or `\`, the checksum file name for that
+      name cannot be made, so a toast refuses it without starting the creation (#2664). It does not create
+      it under a changed name (the correspondence `<file name>.<extension>` next to it would break). If put
+      into one file, both creation and verification are possible.
+  - **Format**: SHA-256 / SHA-1 / MD5 are in the GNU coreutils form `<lowercase hex> *<file name>`, and SFV
+    is `<file name> <uppercase hex of CRC32>` (with a `;` comment line at the top). The character encoding
+    is UTF-8 (no BOM) and the line break is LF. This is so that it can be verified as it is with
+    `sha256sum -c` on Linux / macOS. When a name contains `\`, a line break or CR, it is escaped by putting
+    `\` at the start of the line according to the GNU rule (CR is written as `\r`, the same as coreutils 9.x.
+    If written raw, the CR at the end of the name would be trimmed as the CR at the end of the line during
+    verification. #2645). However, `\r` can be read only from coreutils 9.x, and `sha256sum -c` of 8.x does
+    not read a line whose name contains CR, treating it as "improperly formatted" (measured on 8.32). A line
+    whose name has no CR can be verified as it is even on 8.x. SFV skips lines starting with `;` as comments,
+    so if one tries to write a file whose name starts with `;` in SFV, it is refused when the dialog is
+    closed with the toast "SFV cannot store names starting with ";"" and nothing is computed (because that
+    line would silently drop out in verification. SHA-256 and the like can write it). SFV has no escape
+    rule, so a file whose name contains `\` or a line break (which can be given on Google Drive / SFTP /
+    WebDAV, etc.) is refused in the same way with "SFV cannot store names containing "\" or line breaks", and
+    a file whose end is whitespace (including full-width whitespace) with "SFV cannot store names ending
+    with a space" (in verification, `\` is read as a separator and a line break as the break of a line, and
+    trailing whitespace is trimmed, which would make a file the user created "not found". SHA-256 and the
+    like can write it with the GNU escape). A file whose name contains `/` (which can be given on Google
+    Drive) is read with `/` as a separator in any format and does not come back, so it is refused when the
+    dialog is closed with the toast "Checksum files cannot store names containing "/"".
+  - **If it fails partway, nothing is left.** If even one name to be written already exists, it makes it an
+    error **without computing or writing** (it does not overwrite — so as not to silently replace a file of
+    the same name made by another tool). If there is even one file that cannot be read, nothing is written
+    (a checksum file lacking some lines would become a product that "I thought I verified everything but
+    looked at only a part"). When canceled or failed partway through writing, what was made is deleted. The
+    availability of the name is checked before the computation, but just before writing too, the output is
+    first secured by a new creation, and if a file of the same name has appeared in between (the creation is
+    refused. On Google Drive it becomes a separate file of the same name), it stops without touching it —
+    what is deleted in the cleanup is also only what this job made.
+  - The computation and the writing are done by a job and can be canceled in the progress dialog. On
+    completion, a toast reports the number of files made, and the list is re-read.
+  - It is recorded in the operation history, but it is not a target of Undo (there is no inverse operation
+    of deleting the file made. The same treatment as [Split File](#ファイルの分割)).
 
-#### チェックサムファイルで検証
+#### Verify with Checksum File
 
-- **動作**: 選択したチェックサムファイル（`.sha256` / `.sha1` / `.md5` / `.sfv`、`SHA256SUMS` のような
-  拡張子の無い名前も可）を読み、書かれた全ファイルのハッシュを計算して一括で照合する（#1391）。
-- **トリガー**: メニューバーの「ツール > チェックサムファイルで検証…」、コマンドパレット
-  （`verify-checksum`、エイリアス `sfv-check` `crc-check`）。既定のキー割当は持たない。チェックサム
-  ファイルを Enter で開いたときの動作（関連付けられたアプリで開く）は変えない。
-- **詳細**:
-  - 複数のチェックサムファイルを選べる（ファイルごとに作った `*.sha256` をまとめて検証する用途）。
-  - **書かれたパスは現在のフォルダーを基準に解決する**。`sub/file.txt` のようなサブフォルダーの指定も、
-    `/` と `\` のどちらの区切りも読む。名前はフォルダーの一覧と照合して探すので、大文字小文字の違いや
-    Google Drive のようにパスと名前が別物の FS でも見つかる。大文字小文字だけ違う項目が並ぶときは書かれた
-    名前と完全に同じ方を選び、完全に同じ名前の項目が複数ある（Google Drive は並べられる）など 1 つに
-    決められないときは照合せずに「同じ名前の項目が複数あり、決められません」とする。GNU 形式・BSD 形式で
-    エスケープされた行（行頭 `\`）の `\` は名前の一部として扱い、区切りは `/` だけにする（自分で作った、名前に
-    `\` を含むファイルの行がそのまま検証できる）。ドライブ指定とみなすのは `C:\…`・`C:/…` のように英字＋`:`＋区切りで始まる行だけで、
-    `x:y.txt` のように 2 文字目が `:` の名前（SFTP などでは付けられる）は名前として探す。
-    絶対パスや `..` を含む行は基準のフォルダーの
-    外を指しうるので読まず、「場所を解決できません」とする。書かれたパスの途中や末尾が**リンク**
-    （ローカルのジャンクション・シンボリックリンク、SFTP / FTP のリンク）に当たる行も、字面が素直でも
-    リンク先が基準の外でありうるので辿らず、同じく「場所を解決できません」とする（#2634）。中身を
-    透過的に読めないその他の reparse point（HSM・Azure File Sync で階層化済みのファイル・DFS link・
-    AppExecLink など）も、コピー等の走査と同じく辿らない。重複除去など中身を透過的に読める reparse
-    point は実体として通常どおり読む。Google Drive のフォルダーへのショートカットは通常のフォルダーとして
-    列挙されるため、この判定の対象外（辿る）。作成も同じ判定でリンクを断るので、本アプリで
-    作ったチェックサムの行がこの扱いになることはない。
-  - 検索結果・タグ・横断集約（ピン留め）・セクション見出しの一覧では断る（行が別々のフォルダーから
-    来ていて基準が定まらないため）。書庫の中・クラウド・接続型 FS のフォルダーでは検証できる。
-  - **読める形式**: GNU coreutils の形式（`<hex>  <名前>` / `<hex> *<名前>`、行頭 `\` のエスケープ。
-    `\\`・`\n`・`\r` を戻す）、
-    BSD の形式（`SHA256 (<名前>) = <hex>`。`sha256sum --tag` が名前に `\`・改行（9 系は CR も）を含むときに書く行頭 `\` の
-    エスケープ `\SHA256 (a\\b) = <hex>` も読む）、SFV（`<名前> <CRC32>`。拡張子 `.sfv` のとき。拡張子が違っても、
-    GNU / BSD として 1 行も読めず SFV としてなら読めるときは SFV とみなす）。SFV の区切りは半角の空白・
-    タブだけで、全角空白などで区切られた行は読めない行として数える。アルゴリズムは
-    **行ごとに 16 進の桁数から決まる**（64 桁 = SHA-256 / 40 桁 = SHA-1 / 32 桁 = MD5）ので、拡張子を
-    付け間違えたファイルや種類が混在するファイルも正しく照合できる。SHA-512 などそれ以外の桁数は読まない。
-    文字コードは UTF-8 / UTF-16（BOM）を見て、どちらでもなければシステムの ANSI コードページで読む。
-  - **結果の区別**: 一致 / 不一致 / 見つかりません / 読み取れません（理由付き）/ 場所を解決できません /
-    同じ名前の項目が複数あり、決められません（要約ではこの 2 つを「場所を解決できません」の件数に含める）。
-    **書式として読めない行は「不一致」にせず、件数だけを「読み取れない行」として知らせる**——不一致は
-    改ざんを疑わせる主張で、壊れた行や途中で切れた行に対して出すと区別が付かなくなるため
-    （[ファイルの検証](#ファイルの検証)の「読み取れません」と同じ考え方）。チェックサムファイル自体が
-    読めない・大きすぎる（16 MiB 超）・読める行が 1 行も無い場合は、そのことを一覧の先頭に出す。
-  - 一覧は**問題のある行を先に**並べる（不一致 → 見つかりません → 読み取れません → 場所を解決できません →
-    一致）。同じ結果の中ではファイルに書かれた順。下に件数の要約を出し、［結果をコピー］で一覧と要約を
-    タブ区切りでクリップボードへ載せる。
-  - 列は「結果 / ファイル / 方式」。**チェックサムファイルを 2 つ以上検証したときだけ**、2 列目に行の由来を
-    示す「チェックサム」列を足す（#2629。同じ名前の行が複数のチェックサムファイルにあっても、どれが不一致か
-    見分けられる）。数には読めなかった・行が無かったチェックサムファイルも含め、その行は名前を「チェックサム」
-    列に出して「ファイル」列を空にする。1 つのときは由来が自明なので 3 列のまま、問題の行は名前を「ファイル」
-    列に出す。［結果をコピー］の見出しと列も一覧と同じ。由来は名前で示すので、完全に同じ名前の
-    チェックサムファイル（Google Drive は同じフォルダーに並べられる）どうしは、この列でも区別できない。
-  - 計算はジョブ（読み取り専用、Concurrent レーン）で走り、進捗ダイアログでキャンセルできる。同じ
-    ファイルが複数の行（別のアルゴリズム）に出ていても読むのは 1 回。1 件が読めなくても他の照合は続く。
+- **Behavior**: Reads the selected checksum file (`.sha256` / `.sha1` / `.md5` / `.sfv`, and also a name
+  with no extension such as `SHA256SUMS`), computes the hashes of all the files written in it, and checks
+  them together (#1391).
+- **Trigger**: "Tools > Verify with Checksum File..." in the menu bar and the command palette
+  (`verify-checksum`, aliases `sfv-check` `crc-check`). It has no default key assignment. The behavior when
+  a checksum file is opened with Enter (opening it with the associated application) is not changed.
+- **Details**:
+  - Multiple checksum files can be selected (for the purpose of verifying the `*.sha256` files made per
+    file all together).
+  - **The written paths are resolved relative to the current folder.** A subfolder specification such as
+    `sub/file.txt` is also supported, and both `/` and `\` separators are read. The name is searched by
+    matching against the folder listing, so it is found even with a difference in case or on a file system
+    such as Google Drive where the path and the name are different things. When items differing only in case
+    line up, the one exactly the same as the written name is chosen, and when it cannot be narrowed to one,
+    such as when there are several items with exactly the same name (Google Drive can list them), it does
+    not match and shows "Several items share this name". The `\` of a line escaped in the GNU / BSD form
+    (`\` at the start of the line) is treated as a part of the name, and only `/` is the separator (so a line
+    of a file the user made whose name contains `\` can be verified as it is). What is regarded as a drive
+    specification is only a line that starts with a letter + `:` + a separator, such as `C:\…` and `C:/…`,
+    and a name whose second character is `:`, such as `x:y.txt` (which can be given on SFTP, etc.), is
+    searched as a name. A line containing an absolute path or `..` could point outside the base folder, so
+    it is not read and is shown as "Cannot resolve location". A line whose written path hits a **link**
+    partway or at the end (a local junction or symbolic link, an SFTP / FTP link) is likewise not followed
+    even if the spelling looks innocent, because the link target could be outside the base, and is shown as
+    "Cannot resolve location" (#2634). Other reparse points whose contents cannot be read transparently
+    (HSM, a file tiered by Azure File Sync, a DFS link, AppExecLink, etc.) are not followed either, the same
+    as the traversal for copy and so on. A reparse point whose contents can be read transparently, such as
+    deduplication, is read as an entity as usual. A shortcut to a folder on Google Drive is enumerated as a
+    normal folder, so it is outside this judgment (it is followed). The creation also refuses links by the
+    same judgment, so a line of a checksum made by this app never gets this treatment.
+  - It is refused in a list of search results, tags, a cross-aggregated list (pinned) or section headings
+    (because the rows come from separate folders and the base cannot be determined). It can be verified in
+    the folder of the inside of an archive, the cloud and a connection file system.
+  - **Readable formats**: the GNU coreutils form (`<hex>  <name>` / `<hex> *<name>`, with the `\` escape at
+    the start of the line, restoring `\\`, `\n` and `\r`), the BSD form (`SHA256 (<name>) = <hex>`. The
+    escape `\SHA256 (a\\b) = <hex>` with `\` at the start of the line, which `sha256sum --tag` writes when
+    a name contains `\` or a line break (and CR in 9.x), is also read), and SFV (`<name> <CRC32>`. When the
+    extension is `.sfv`. Even with a different extension, if not a single line can be read as GNU / BSD and
+    it can be read as SFV, it is regarded as SFV). The separator of SFV is only a half-width space or tab,
+    and a line separated by a full-width space and the like is counted as an unreadable line. The algorithm
+    is **decided per line from the number of hex digits** (64 digits = SHA-256 / 40 digits = SHA-1 / 32
+    digits = MD5), so a file with a wrongly given extension or a file with mixed kinds can also be checked
+    correctly. Other digit counts such as SHA-512 are not read. For the character encoding, UTF-8 / UTF-16
+    (BOM) is looked at, and if it is neither, it is read with the system's ANSI code page.
+  - **Distinction of results**: OK / Mismatch / Missing / Unreadable (with a reason) / Cannot resolve
+    location / Several items share this name (in the summary, these last 2 are included in the count of
+    "Cannot resolve location"). **A line that cannot be read as a format is not made a "Mismatch", and only
+    its count is reported as "unreadable lines"** — a mismatch is an assertion that makes one suspect
+    tampering, and if it were shown for a broken line or a line cut off partway, they could no longer be
+    distinguished (the same idea as "Not a recognizable hash value" of [Verify Files](#ファイルの検証)). If
+    the checksum file itself cannot be read, is too large (over 16 MiB), or has not a single readable line,
+    that fact is shown at the top of the list.
+  - The list puts **rows with problems first** (Mismatch → Missing → Unreadable → Cannot resolve location →
+    OK). Within the same result, it is the order written in the file. A summary of the counts is shown
+    below, and [Copy Results] puts the list and the summary on the clipboard as tab-separated text.
+  - The columns are "Result / File / Algorithm". **Only when 2 or more checksum files have been verified**,
+    a "Checksum file" column showing the origin of the row is added as the 2nd column (#2629. Even if rows of
+    the same name are in multiple checksum files, which one mismatches can be told). The count includes the
+    checksum files that could not be read or had no lines, and that row shows the name in the "Checksum
+    file" column and leaves the "File" column empty. With 1, the origin is self-evident, so it stays at 3
+    columns, and a problem row shows the name in the "File" column. The heading and columns of [Copy Results]
+    are also the same as the list. The origin is shown by name, so checksum files of exactly the same name
+    (Google Drive can list them in the same folder) cannot be distinguished from each other in this column
+    either.
+  - The computation runs in a job (read-only, the Concurrent lane) and can be canceled in the progress
+    dialog. Even if the same file appears in multiple lines (with different algorithms), it is read only
+    once. Even if one item cannot be read, the other checks continue.
 
-#### 文字コード・改行コードの変換
+#### Convert Text Encoding / Line Endings
 
-- **動作**: 選択したテキストファイルの文字コードと改行コードを、まとめて別の形式へ書き換える（#1369）。
-  Shift_JIS のファイルを UTF-8 にそろえる、LF と CRLF が混ざったソースを統一する、といった用途向け。
-- **トリガー**: メニューバーの「ツール > 文字コード・改行コードの変換…」、コマンドパレット
-  （`convert-text`、エイリアス `chgtxt` `encoding`）。既定のキー割当は持たない。
-- **対象**: 選択したファイル（フォルダーは対象外）。**実フォルダー（書き込める場所）のみ**で、
-  クラウド・書庫・検索結果など書き換えられない場所ではトースト「このフォルダーでは変換できません」で断る。
-  ファイルが 1 つも無いときもトーストで断る。
-- **流れ**: 判定ジョブが各ファイルの文字コード・改行コードを調べる → ダイアログに一覧
-  （ファイル・文字コード・改行・冒頭・状態）を出す → 変換ジョブが書き換える。ダイアログでは
-  - 行ごとに**変換元**を選び直せる（判定が外れたとき、また判定不能のファイルを対象に戻すとき）。
-    冒頭の表示は選び直した文字コードで読み直した結果になる。
-  - **変換先**は UTF-8 / UTF-8 (BOM) / Shift_JIS / UTF-16LE。**改行**は変更しない / CRLF / LF。
-  - 「変換前のファイルを .bak として残す」（既定オン）。
-- **判定の順**: BOM → ISO-2022-JP のエスケープ列 → UTF-8 → システムの ANSI コードページ →
-  （ANSI が Shift_JIS なら）EUC-JP。**欠けなく読めた最初のもの**を採り、どれでも読めなければ
-  「判定不能」として既定では対象から外す。
-- **対象外**: NUL を含むもの（バイナリ。BOM の無い UTF-16 を含む）、64 MiB を超えるもの、読めなかったもの。
-- **無損失**: 変換元として読めないバイト列、または変換先で表せない文字を含むファイルは、
-  **置き換えずに失敗**として書かずに飛ばす（残りは続行し、失敗した名前を原因つきで知らせる）。
-  変換後が元と同じバイト列になるファイルは「変更なし」で、書かず `.bak` も作らず更新日時も動かさない。
-- **`.bak`**: 名前は `name.bak`。既にあれば `name (2).bak`、`name (3).bak` …と進み、**既存の `.bak` は
-  決して上書きしない**。元のバイト列を `.bak` へ書いてから本体を置き換える。本体を開けなかったとき
-  （元は無傷）は `.bak` を消す。**本体への書き込みの途中で失敗したときは、元が壊れた可能性があるので
-  「.bak を残す」の設定に関係なく `.bak` を残し**、トーストで知らせる。
-  本体は属性・ACL・作成日時を保ったまま中身だけ置き換える（隠しファイルも変換できる）。
-- 計算と書き込みはジョブで行い、進捗ダイアログでキャンセルできる。完了すると変換した件数を
-  トーストで知らせ、一覧を読み直す。
-- 操作履歴には記録するが、取り消し（Undo）の対象にはしない。戻すときは `.bak` を使う。
+- **Behavior**: Rewrites the character encoding and the line endings of the selected text files together
+  into another form (#1369). It is intended for uses such as unifying Shift_JIS files into UTF-8 and
+  unifying sources in which LF and CRLF are mixed.
+- **Trigger**: "Tools > Convert Text Encoding / Line Endings..." in the menu bar and the command palette
+  (`convert-text`, aliases `chgtxt` `encoding`). It has no default key assignment.
+- **Target**: The selected files (folders are not targets). **Only a real folder (a writable place)**; in a
+  place that cannot be rewritten, such as the cloud, an archive or search results, it is refused with the
+  toast "Cannot convert in this folder". It is also refused with a toast when there is no file.
+- **Flow**: The detection job examines the character encoding and the line endings of each file → a list
+  (File, Encoding, Line endings, Beginning, Status) is shown in the dialog → the conversion job rewrites. In
+  the dialog:
+  - The **source** can be chosen again for each row (when the detection was wrong, or when returning an
+    undetectable file to the target). The display of the beginning becomes the result of re-reading with the
+    re-chosen encoding.
+  - The **destination** is UTF-8 / UTF-8 (BOM) / Shift_JIS / UTF-16LE. The **line endings** are Keep as is /
+    CRLF / LF.
+  - "Keep the original file as .bak" (on by default).
+- **Order of detection**: BOM → the escape sequence of ISO-2022-JP → UTF-8 → the system's ANSI code page →
+  (if ANSI is Shift_JIS) EUC-JP. **The first one that could be read without gaps** is taken, and if none
+  could be read, it is "cannot detect" and is excluded from the target by default.
+- **Out of scope**: Those containing NUL (binary. This includes UTF-16 without a BOM), those over 64 MiB, and
+  those that could not be read.
+- **Lossless**: A file that contains a byte sequence that cannot be read as the source, or a character that
+  cannot be represented in the destination, is skipped as a **failure without being replaced** and not
+  written (the rest continue, and the failed names are reported with the cause). A file whose converted
+  result is the same byte sequence as the original is "Unchanged", and nothing is written, no `.bak` is
+  made and the modified date-time is not moved.
+- **`.bak`**: The name is `name.bak`. If it already exists, it advances to `name (2).bak`, `name (3).bak`
+  …, and **an existing `.bak` is never overwritten**. The original byte sequence is written to the `.bak`
+  and then the body is replaced. When the body could not be opened (the original is intact), the `.bak` is
+  deleted. **When it fails partway through writing to the body, the original may have been broken, so the
+  `.bak` is kept regardless of the "keep .bak" setting** and a toast reports it. The body has only its
+  contents replaced while keeping the attributes, ACL and created date-time (hidden files can also be
+  converted).
+- The computation and the writing are done by a job and can be canceled in the progress dialog. On
+  completion, a toast reports the number converted, and the list is re-read.
+- It is recorded in the operation history, but it is not a target of Undo. Use the `.bak` to restore.
 
 #### 画像ファイルの回転
 
