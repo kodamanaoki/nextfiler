@@ -1,33 +1,34 @@
-//! 項目メタデータの読み取りと解決バックエンド（#1385）。
+//! Reading item metadata and the resolution backend (#1385).
 //!
-//! EXIF（撮影日時・画像サイズ）・ID3/Vorbis（タイトル・アーティスト・アルバム）・文書情報
-//! （ページ数）は、形式ごとの自前パーサーを持たず **Windows のプロパティシステム**
-//! （`SHGetPropertyStoreFromParsingName`）から読む。Explorer の詳細列と同じ値が、OS が持つ
-//! プロパティハンドラー経由で得られる。ハンドラーの無い形式（標準ハンドラーの無い PDF など）は
-//! 何も返さず、空セルになる。
+//! EXIF (date taken, image size), ID3/Vorbis (title, artist, album) and document information (page
+//! count) are read from the **Windows property system** (`SHGetPropertyStoreFromParsingName`)
+//! without a parser of our own for each format. The same values as Explorer's details columns are
+//! obtained through the property handlers the OS has. A format with no handler (such as a PDF,
+//! which has no standard handler) returns nothing and becomes an empty cell.
 //!
-//! # 実測（2026-10, Windows 11, `Shell.Application` の `ExtendedProperty`）
+//! # Measurements (2026-10, Windows 11, `ExtendedProperty` of `Shell.Application`)
 //!
-//! - JPEG: `System.Photo.DateTaken` は **UTC の FILETIME**（EXIF のローカル時刻 2021:05:06
-//!   07:08:09 が 2021-05-05 22:08:09 UTC で返る）。`System.Image.HorizontalSize` /
-//!   `VerticalSize` は u32。`System.Image.Dimensions`（文字列）は U+202A / U+202C の双方向制御
-//!   文字を含むので使わない。
-//! - MP3（ID3）/ FLAC: `System.Title`（文字列）・`System.Music.AlbumTitle`、そして
-//!   `System.Music.Artist` は **文字列の配列**（ID3 の `歌手A/歌手B` が 2 要素）。
-//! - DOCX: `System.Document.PageCount`（Int32）と `System.Title`。
+//! - JPEG: `System.Photo.DateTaken` is a **UTC FILETIME** (the EXIF local time 2021:05:06 07:08:09
+//!   comes back as 2021-05-05 22:08:09 UTC). `System.Image.HorizontalSize` / `VerticalSize` are
+//!   u32. `System.Image.Dimensions` (a string) contains the bidirectional control characters U+202A
+//!   / U+202C, so it is not used.
+//! - MP3 (ID3) / FLAC: `System.Title` (a string) and `System.Music.AlbumTitle`, and
+//!   `System.Music.Artist` is an **array of strings** (the ID3 value `歌手A/歌手B` becomes 2
+//!   elements).
+//! - DOCX: `System.Document.PageCount` (Int32) and `System.Title`.
 //!
-//! # Cloud Files のプレースホルダーを開かない
+//! # Do not open Cloud Files placeholders
 //!
-//! プロパティハンドラーはファイル本文を読む（JPEG なら EXIF の入った先頭部、MP3 ならタグ、DOCX
-//! なら zip の中身）。未ハイドレートの OneDrive プレースホルダーに対して既定のフラグで開くと、
-//! 可視範囲の項目が次々とダウンロードされてしまう。そこで先に属性を読み、
-//! `FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS` か `FILE_ATTRIBUTE_OFFLINE` が立っていれば
-//! `GPS_FASTPROPERTIESONLY`（本文を読まず、キャッシュ済みの高速なプロパティだけ）で開く
-//! （[`store_flags_for`]）。
+//! A property handler reads the body of the file (the head part containing the EXIF for a JPEG, the
+//! tag for an MP3, the contents of the zip for a DOCX). Opening an unhydrated OneDrive placeholder
+//! with the default flags would download the visible items one after another. So the attributes are
+//! read first, and if `FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS` or `FILE_ATTRIBUTE_OFFLINE` is set, it
+//! is opened with `GPS_FASTPROPERTIESONLY` (does not read the body; only the fast, cached
+//! properties) ([`store_flags_for`]).
 //!
-//! COM は `JobManager` の Concurrent レーンが各ワーカースレッド起動時に STA で初期化済み
-//! （[`crate::infrastructure::com_scope::ComScope`]）のため、本モジュールでは追加の COM 初期化を
-//! 行わない（`sync_status.rs` と同じ）。
+//! COM is already initialized as an STA by the Concurrent lane of `JobManager` when each worker
+//! thread starts ([`crate::infrastructure::com_scope::ComScope`]), so this module does no
+//! additional COM initialization (the same as `sync_status.rs`).
 
 use crate::application::roles_updater::{RoleItem, RoleKind, RoleResolver, RoleValue};
 use crate::domain::error::AppError;
@@ -50,12 +51,13 @@ use windows::Win32::UI::Shell::PropertiesSystem::{
 };
 use windows::core::{HSTRING, PCWSTR};
 
-/// `FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS`（未ハイドレートの Cloud Files プレースホルダー）。
+/// `FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS` (an unhydrated Cloud Files placeholder).
 const ATTR_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
-/// `FILE_ATTRIBUTE_OFFLINE`（本文が別の記憶域にある）。
+/// `FILE_ATTRIBUTE_OFFLINE` (the body is in other storage).
 const ATTR_OFFLINE: u32 = 0x0000_1000;
 
-/// 読むプロパティの正規名。GUID + PID を写さず `PSGetPropertyKeyFromName` で引く。
+/// The canonical names of the properties to read. They are looked up with
+/// `PSGetPropertyKeyFromName` instead of copying the GUID + PID.
 const NAMES: [&str; 7] = [
     "System.Photo.DateTaken",
     "System.Image.HorizontalSize",
@@ -73,25 +75,27 @@ const I_ARTIST: usize = 4;
 const I_ALBUM: usize = 5;
 const I_PAGE_COUNT: usize = 6;
 
-/// 7 つの `PROPERTYKEY`。解決は 1 プロセス 1 回（可視アイテムごとに propsys を叩かない）。
-/// 引けなかったキーは `None` として記憶し、そのフィールドは常に空になる。
+/// The 7 `PROPERTYKEY`s. Resolution happens once per process (propsys is not hit for every visible
+/// item). A key that could not be looked up is remembered as `None`, and its field is always empty.
 fn property_keys() -> &'static [Option<PROPERTYKEY>; 7] {
     static KEYS: OnceLock<[Option<PROPERTYKEY>; 7]> = OnceLock::new();
     KEYS.get_or_init(|| {
         NAMES.map(|name| {
             let name = HSTRING::from(name);
             let mut key = PROPERTYKEY::default();
-            // SAFETY: `name` は null 終端 UTF-16 として生存し、`key` は書き込み先として有効。
+            // SAFETY: `name` lives as null-terminated UTF-16, and `key` is valid as a write
+            // destination.
             let hr = unsafe { PSGetPropertyKeyFromName(PCWSTR(name.as_ptr()), &mut key) };
             hr.ok().map(|_| key)
         })
     })
 }
 
-/// 属性ビットからプロパティストアを開くフラグを決める。
+/// Decides the flags for opening the property store from the attribute bits.
 ///
-/// プレースホルダー（`RECALL_ON_DATA_ACCESS`）とオフライン項目は `GPS_FASTPROPERTIESONLY`
-/// （ハンドラーに本文を読ませない）、それ以外は `GPS_DEFAULT`。モジュール doc の理由による。
+/// A placeholder (`RECALL_ON_DATA_ACCESS`) and an offline item get `GPS_FASTPROPERTIESONLY` (the
+/// handler is not made to read the body), anything else gets `GPS_DEFAULT`. The reason is in the
+/// module doc.
 fn store_flags_for(attributes: u32) -> GETPROPERTYSTOREFLAGS {
     if attributes & (ATTR_RECALL_ON_DATA_ACCESS | ATTR_OFFLINE) != 0 {
         GPS_FASTPROPERTIESONLY
@@ -100,9 +104,10 @@ fn store_flags_for(attributes: u32) -> GETPROPERTYSTOREFLAGS {
     }
 }
 
-/// `FILETIME`（1601-01-01 UTC からの 100ns 数）を `SystemTime` へ。UNIX 時刻より前は `None`。
+/// Converts a `FILETIME` (the number of 100ns ticks since 1601-01-01 UTC) to a `SystemTime`. Before
+/// the UNIX epoch it is `None`.
 fn filetime_to_system_time(low: u32, high: u32) -> Option<SystemTime> {
-    /// 1601-01-01 から 1970-01-01 までの 100ns 数。
+    /// The number of 100ns ticks from 1601-01-01 to 1970-01-01.
     const UNIX_EPOCH_TICKS: u64 = 116_444_736_000_000_000;
     let ticks = (u64::from(high) << 32) | u64::from(low);
     let since_epoch = ticks.checked_sub(UNIX_EPOCH_TICKS)?;
@@ -115,16 +120,18 @@ fn filetime_to_system_time(low: u32, high: u32) -> Option<SystemTime> {
     )
 }
 
-/// 文字列または文字列配列の値を、空要素を除いた `Vec` へ。スカラーは 1 要素として扱われる。
+/// Turns a string or string-array value into a `Vec` without empty elements. A scalar is treated as
+/// one element.
 fn strings(value: &PROPVARIANT) -> Vec<String> {
     if value.is_empty() {
         return Vec::new();
     }
-    // SAFETY: `value` は有効な PROPVARIANT。要素数の照会のみ。
+    // SAFETY: `value` is a valid PROPVARIANT. Only the element count is queried.
     let count = unsafe { PropVariantGetElementCount(value) };
     let mut out = Vec::new();
     for i in 0..count {
-        // SAFETY: `i < count`。成功時の PWSTR は CoTaskMemAlloc 由来なので読んだ後に解放する。
+        // SAFETY: `i < count`. On success the PWSTR comes from CoTaskMemAlloc, so it is freed after
+        // being read.
         unsafe {
             let Ok(p) = PropVariantGetStringElem(value, i) else {
                 continue;
@@ -158,22 +165,24 @@ fn date(value: &PROPVARIANT) -> Option<SystemTime> {
     if value.is_empty() {
         return None;
     }
-    // SAFETY: `value` は有効な PROPVARIANT。
+    // SAFETY: `value` is a valid PROPVARIANT.
     let ft = unsafe { PropVariantToFileTime(value, PSTF_UTC) }.ok()?;
     filetime_to_system_time(ft.dwLowDateTime, ft.dwHighDateTime)
 }
 
-/// 実パス `path` のメタデータを読む。どのフィールドにも値が無ければ `None`。
+/// Reads the metadata of the real path `path`. `None` if no field has a value.
 ///
-/// プロパティストアは 1 回だけ開き、7 キーをまとめて読む。1 アイテムごとにハンドラーを起動する
-/// I/O を伴うので、UI スレッドから直接呼ばずロール解決ジョブ（Concurrent レーン）から呼ぶこと。
+/// The property store is opened only once and the 7 keys are read together. It involves I/O that
+/// starts a handler for each item, so do not call it directly from the UI thread; call it from the
+/// role resolution job (Concurrent lane).
 pub fn read_item_metadata(path: &Path) -> Option<ItemMetadata> {
-    // 属性を先に読んでフラグを決める（モジュール doc の「Cloud Files のプレースホルダーを開かない」）。
-    // シェルで指せない異常名（末尾ピリオド / スペース, #1706）は呼び出し側（`resolves_as_virtual`）で
-    // 仮想として除外済みの前提。ここで名前そのものを指すのは属性の照会（`existing_item_wide`）だけで、
-    // プロパティストアには素のパスを渡す。
+    // Read the attributes first to decide the flags (see "Do not open Cloud Files placeholders" in
+    // the module doc). It is a premise that an abnormal name the shell cannot point to (a trailing
+    // period / space, #1706) has already been excluded as virtual by the caller
+    // (`resolves_as_virtual`). The only thing here that points at the name itself is the attribute
+    // query (`existing_item_wide`), and the plain path is passed to the property store.
     let wide = win32_path::existing_item_wide(path);
-    // SAFETY: `wide` は null 終端 UTF-16 として呼び出し中は生存する。
+    // SAFETY: `wide` lives as null-terminated UTF-16 during the call.
     let attributes = unsafe { GetFileAttributesW(PCWSTR(wide.as_ptr())) };
     if attributes == INVALID_FILE_ATTRIBUTES {
         return None;
@@ -182,14 +191,14 @@ pub fn read_item_metadata(path: &Path) -> Option<ItemMetadata> {
 
     let keys = property_keys();
     let path_hstring = HSTRING::from(path.as_os_str());
-    // SAFETY: `path_hstring` は null 終端 UTF-16 として呼び出し中は生存する。COM はワーカー
-    // スレッドで STA 初期化済み。`IPropertyStore` / `PROPVARIANT` は RAII で解放される。
+    // SAFETY: `path_hstring` lives as null-terminated UTF-16 during the call. COM is already
+    // STA-initialized on the worker thread. `IPropertyStore` / `PROPVARIANT` are released by RAII.
     let store: IPropertyStore = unsafe {
         SHGetPropertyStoreFromParsingName(PCWSTR(path_hstring.as_ptr()), None, flags).ok()?
     };
     let get = |index: usize| -> Option<PROPVARIANT> {
         let key = keys[index].as_ref()?;
-        // SAFETY: `key` は有効な PROPERTYKEY。
+        // SAFETY: `key` is a valid PROPERTYKEY.
         unsafe { store.GetValue(key) }.ok()
     };
 
@@ -209,7 +218,7 @@ pub fn read_item_metadata(path: &Path) -> Option<ItemMetadata> {
     }
 }
 
-/// `RoleKind::Metadata` の解決バックエンド（#1385）。
+/// The resolution backend of `RoleKind::Metadata` (#1385).
 pub struct MetadataResolver;
 
 impl RoleResolver for MetadataResolver {
@@ -221,8 +230,9 @@ impl RoleResolver for MetadataResolver {
     }
 }
 
-/// 1 アイテム分のメタデータ。`sync_status.rs` の `sync_status_for` と同じ理由で、仮想パス
-/// （実体がローカルに無いか触ると副作用がある）と `..` は対象外。ディレクトリにも本文は無い。
+/// The metadata of one item. For the same reason as `sync_status_for` in `sync_status.rs`, virtual
+/// paths (the real entity is not local, or touching it has side effects) and `..` are excluded. A
+/// directory has no body either.
 fn metadata_for(item: &RoleItem) -> Option<ItemMetadata> {
     if item.is_virtual || item.file_type == FileType::ParentDir || item.file_type.is_dir() {
         return None;
@@ -230,13 +240,14 @@ fn metadata_for(item: &RoleItem) -> Option<ItemMetadata> {
     read_item_metadata(&item.path)
 }
 
-/// 実ファイルでメタデータを読むテストの fixture（検索 FS のテストと共有, #2572）。
+/// Fixtures for tests that read metadata from real files (shared with the search file system tests,
+/// #2572).
 #[cfg(all(test, windows))]
 pub(crate) mod fixtures {
     use windows::core::{HSTRING, PCWSTR};
 
-    /// EXIF（`DateTimeOriginal` = `date_time_original`、`YYYY:MM:DD HH:MM:SS` のローカル時刻の文字列）を
-    /// 持つ `width` x `height` の最小 JPEG。
+    /// A minimal JPEG of `width` x `height` with EXIF (`DateTimeOriginal` = `date_time_original`, a
+    /// local-time string of the form `YYYY:MM:DD HH:MM:SS`).
     pub(crate) fn jpeg_bytes_with(width: u16, height: u16, date_time_original: &str) -> Vec<u8> {
         fn seg(marker: u8, payload: &[u8]) -> Vec<u8> {
             let mut v = vec![0xff, marker];
@@ -244,7 +255,8 @@ pub(crate) mod fixtures {
             v.extend_from_slice(payload);
             v
         }
-        // IFD: (tag, type, count, value)。値が 4 バイトを超えるものは IFD の直後へ置く。
+        // IFD: (tag, type, count, value). A value larger than 4 bytes is placed right after the
+        // IFD.
         fn ifd(entries: &[(u16, u16, u32, Vec<u8>)], base: u32) -> Vec<u8> {
             let n = entries.len() as u32;
             let mut body = (n as u16).to_le_bytes().to_vec();
@@ -308,12 +320,12 @@ pub(crate) mod fixtures {
         out
     }
 
-    /// EXIF 2021:05:06 07:08:09 を持つ 16x8 の最小 JPEG。
+    /// A minimal 16x8 JPEG with the EXIF 2021:05:06 07:08:09.
     pub(crate) fn jpeg_bytes() -> Vec<u8> {
         jpeg_bytes_with(16, 8, "2021:05:06 07:08:09")
     }
 
-    /// ID3v2.3（TIT2 / TPE1 `歌手A/歌手B` / TALB、UTF-16）の後ろに MPEG フレームを並べた MP3。
+    /// An MP3 with MPEG frames laid out after ID3v2.3 (TIT2 / TPE1 `歌手A/歌手B` / TALB, UTF-16).
     pub(crate) fn mp3_bytes() -> Vec<u8> {
         fn frame(id: &str, text: &str) -> Vec<u8> {
             let mut payload = vec![0x01, 0xff, 0xfe];
@@ -346,7 +358,8 @@ pub(crate) mod fixtures {
         out
     }
 
-    /// 拡張子 `ext` にプロパティハンドラーが登録されているか（`HKLM\...\PropertyHandlers\<ext>`）。
+    /// Whether a property handler is registered for the extension `ext`
+    /// (`HKLM\...\PropertyHandlers\<ext>`).
     pub(crate) fn handler_registered(ext: &str) -> bool {
         use windows::Win32::System::Registry::{
             HKEY, HKEY_LOCAL_MACHINE, KEY_READ, RegCloseKey, RegOpenKeyExW,
@@ -355,7 +368,8 @@ pub(crate) mod fixtures {
             r"SOFTWARE\Microsoft\Windows\CurrentVersion\PropertySystem\PropertyHandlers\{ext}"
         ));
         let mut key = HKEY::default();
-        // SAFETY: `sub` は null 終端 UTF-16 として生存し、`key` は書き込み先として有効。開けたら閉じる。
+        // SAFETY: `sub` lives as null-terminated UTF-16, and `key` is valid as a write destination.
+        // If opened, it is closed.
         unsafe {
             let ok = RegOpenKeyExW(
                 HKEY_LOCAL_MACHINE,
@@ -379,7 +393,7 @@ mod tests {
     use super::*;
     use std::io::Write;
 
-    /// Vorbis コメント（TITLE / ARTIST / ALBUM）を持つ FLAC。
+    /// A FLAC with Vorbis comments (TITLE / ARTIST / ALBUM).
     fn flac_bytes() -> Vec<u8> {
         fn block(kind: u8, last: bool, data: &[u8]) -> Vec<u8> {
             let mut v = vec![if last { 0x80 } else { 0 } | kind];
@@ -410,7 +424,8 @@ mod tests {
         out
     }
 
-    /// 3 ページの PDF。標準のプロパティハンドラーが無く、何も返らない（空セル）ことの対照。
+    /// A 3-page PDF. The control for the fact that there is no standard property handler and
+    /// nothing is returned (an empty cell).
     fn pdf_bytes() -> Vec<u8> {
         let objs: Vec<&str> = vec![
             "<< /Type /Catalog /Pages 2 0 R >>",
@@ -440,7 +455,7 @@ mod tests {
         pdf.into_bytes()
     }
 
-    /// `Pages` = 7、題名 `Docx題名` の最小 DOCX。
+    /// A minimal DOCX with `Pages` = 7 and the title `Docx題名`.
     fn docx_bytes() -> Vec<u8> {
         let mut buf = std::io::Cursor::new(Vec::new());
         {
@@ -505,12 +520,14 @@ mod tests {
         let docx = write("doc.docx", docx_bytes());
         let pdf = write("doc.pdf", pdf_bytes());
 
-        // 撮影日時は UTC の時刻点（EXIF のローカル 2021:05:06 07:08:09 が JST 相当で
-        // 2021-05-05T22:08:09Z になる実測。ローカル時刻のオフセットは機械依存なので、
-        // 実測値の UTC 一致は開発機（JST）に依存しないよう、ローカル→UTC 変換で期待値を作る）。
-        // 値を返すのは OS のプロパティハンドラーで、その有無は機械による（CI の Windows Server には
-        // メディア系のハンドラーが入っていないことがある）。登録されている形式だけを厳密に検証し、
-        // 未登録の形式は「何も返さない」ことを検証する——どちらの環境でも素通りはしない。
+        // The date taken is a point in time in UTC (measured: the EXIF local 2021:05:06 07:08:09
+        // becomes 2021-05-05T22:08:09Z at JST-equivalent. The local-time offset depends on the
+        // machine, so the expected value is built by a local → UTC conversion so that the UTC match
+        // of the measured value does not depend on the development machine (JST)). What returns the
+        // values is the OS's property handler, and whether it exists depends on the machine (the
+        // Windows Server of CI may not have media handlers installed). Only the formats that are
+        // registered are verified strictly, and for an unregistered format it is verified that
+        // "nothing is returned" — in neither environment does the test pass vacuously.
         if handler_registered(".jpg") {
             let m = read_item_metadata(&jpg).expect("jpg metadata");
             assert_eq!((m.width, m.height), (Some(16), Some(8)));
@@ -521,7 +538,10 @@ mod tests {
                     .single()
                     .map(SystemTime::from)
             };
-            assert_eq!(m.date_taken, expected, "DateTaken は UTC の時刻点");
+            assert_eq!(
+                m.date_taken, expected,
+                "DateTaken is a point in time in UTC"
+            );
         }
 
         if handler_registered(".mp3") {
@@ -545,12 +565,16 @@ mod tests {
         }
 
         if !handler_registered(".pdf") {
-            assert_eq!(read_item_metadata(&pdf), None, "PDF はハンドラーが無く空");
+            assert_eq!(
+                read_item_metadata(&pdf),
+                None,
+                "PDF has no handler, so it is empty"
+            );
         }
         assert_eq!(
             read_item_metadata(&dir.path().join("missing.jpg")),
             None,
-            "存在しない項目は None"
+            "a nonexistent item is None"
         );
     }
 
@@ -562,7 +586,7 @@ mod tests {
             GPS_FASTPROPERTIESONLY
         );
         assert_eq!(store_flags_for(ATTR_OFFLINE), GPS_FASTPROPERTIESONLY);
-        // 実在の定数と一致していること（値の写し間違いの検出）。
+        // It matches the real constants (detects a mistake in copying the values).
         assert_eq!(
             ATTR_RECALL_ON_DATA_ACCESS,
             windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0
@@ -575,7 +599,7 @@ mod tests {
 
     #[test]
     fn filetime_conversion_matches_unix_epoch() {
-        // 1970-01-01 = 116444736000000000 ticks。
+        // 1970-01-01 = 116444736000000000 ticks.
         let ticks: u64 = 116_444_736_000_000_000;
         assert_eq!(
             filetime_to_system_time(ticks as u32, (ticks >> 32) as u32),
@@ -593,17 +617,17 @@ mod tests {
 
         let resolve = |item: &RoleItem, kind| match MetadataResolver.resolve(item, kind).unwrap() {
             RoleValue::Metadata(m) => m,
-            other => panic!("Metadata 以外が返った: {other:?}"),
+            other => panic!("something other than Metadata was returned: {other:?}"),
         };
-        // 対照: 普通のファイルは読める。
+        // Control: an ordinary file can be read.
         let ok = resolve(
             &role_item(jpg.clone(), FileType::File, false),
             RoleKind::Metadata,
         );
         if handler_registered(".jpg") {
-            assert!(ok.is_some(), "実ファイルは読める");
+            assert!(ok.is_some(), "a real file can be read");
         }
-        // 仮想・親・ディレクトリは触らない。
+        // Virtual, parent and directory are not touched.
         assert!(
             resolve(
                 &role_item(jpg.clone(), FileType::File, true),
@@ -625,7 +649,7 @@ mod tests {
             )
             .is_none()
         );
-        // 別の kind は値なし。
+        // Another kind has no value.
         assert!(resolve(&role_item(jpg, FileType::File, false), RoleKind::Icon).is_none());
     }
 }

@@ -1,17 +1,18 @@
-//! サムネイル生成バックエンド（`IShellItemImageFactory::GetImage`）。
+//! The thumbnail generation backend (`IShellItemImageFactory::GetImage`).
 //!
-//! 可視範囲ロール解決層（[`crate::application::roles_updater`]）の `RoleKind::Thumbnail` を
-//! 解決する [`RoleResolver`] 実装。`SHCreateItemFromParsingName` でシェル項目を作り
-//! `IShellItemImageFactory::GetImage` で `HBITMAP` を生成する。UI 部品は持たず OS 機能への
-//! 接続のみを担うため presentation ではなく infrastructure に置く（既定アイコンリゾルバ
-//! [`crate::infrastructure::system_icon::DefaultRoleResolver`] と同じ方針）。
+//! A [`RoleResolver`] implementation that resolves `RoleKind::Thumbnail` of the visible-range role
+//! resolution layer ([`crate::application::roles_updater`]). It creates a shell item with
+//! `SHCreateItemFromParsingName` and generates an `HBITMAP` with
+//! `IShellItemImageFactory::GetImage`. It has no UI parts and only connects to OS functions, so it
+//! is placed in infrastructure rather than presentation (the same policy as the default icon
+//! resolver [`crate::infrastructure::system_icon::DefaultRoleResolver`]).
 //!
-//! クラウド等の仮想パスはアイコンへ落とすが、書庫内の画像は `RoleItem::entry_fs` 越しに中身を
-//! 読んで WIC でデコードし、サムネイルを生成する（#1445）。
+//! A virtual path such as cloud falls to an icon, but an image inside an archive is read through
+//! `RoleItem::entry_fs`, decoded with WIC, and made into a thumbnail (#1445).
 //!
-//! COM は `JobManager` の Concurrent レーンが各ワーカースレッド起動時に STA
-//! (`COINIT_APARTMENTTHREADED`) で初期化済み（[`crate::infrastructure::com_scope::ComScope`]）
-//! のため、本モジュールでは追加の COM 初期化を行わない。
+//! COM is already initialized as an STA (`COINIT_APARTMENTTHREADED`) by the Concurrent lane of
+//! `JobManager` when each worker thread starts ([`crate::infrastructure::com_scope::ComScope`]), so
+//! this module does no additional COM initialization.
 
 use crate::application::icon_tuning::IconTuning;
 use crate::application::preview::{MAX_IMAGE_BYTES, PreviewCategory, classify_ext};
@@ -30,24 +31,28 @@ use windows::Win32::UI::Shell::{
 };
 use windows::core::{Interface, PCWSTR};
 
-/// 既定のサムネイル要求サイズ（正方・ピクセル）。`GetImage` にはこのサイズを渡す。
-/// 実際の返却ビットマップはこれ以上になり得る（`SIIGBF_BIGGERSIZEOK`）。
+/// The default thumbnail request size (square, in pixels). This size is passed to `GetImage`.
+/// The bitmap actually returned can be larger than this (`SIIGBF_BIGGERSIZEOK`).
 pub const DEFAULT_THUMBNAIL_SIZE: i32 = 96;
 
-/// `IShellItemImageFactory::GetImage` が返した `HBITMAP` を所有し、Drop で `DeleteObject` する。
+/// Owns the `HBITMAP` that `IShellItemImageFactory::GetImage` returned and calls `DeleteObject` on
+/// Drop.
 ///
-/// ワーカースレッド → UI スレッドへ move で渡すため `Send`。ハンドル所有権は一意（Clone 不可）で、
-/// この値が落ちる全経路（ジョブのキャンセル後破棄・ビュー側 LRU 退避/クリア）で解放されるため
-/// リークしない（#534）。
+/// It is `Send` because it is passed from a worker thread to the UI thread by move. Handle
+/// ownership is unique (no Clone), and it is released on every path on which this value is dropped
+/// (discard after a job's cancellation, LRU eviction/clearing on the view side), so it does not
+/// leak (#534).
 #[derive(Debug)]
 struct GdiThumbBitmap(HBITMAP);
 
-// SAFETY: `HBITMAP` は GDI のプロセスグローバルなハンドルで、生成スレッドに束縛されない。
-// 所有権は本ラッパで一意化されており（Clone 不可・move のみ）、別スレッドでの `DeleteObject`
-// も安全。ワーカースレッドで生成し UI スレッドの LRU キャッシュへ move するために `Send` にする。
+// SAFETY: `HBITMAP` is a process-global GDI handle and is not bound to the thread that created it.
+// Ownership is made unique by this wrapper (no Clone, move only), so `DeleteObject` on another
+// thread is safe too. It is made `Send` so that it can be created on a worker thread and moved into
+// the UI thread's LRU cache.
 //
-// 要求元: `ThumbBitmap: Send`（`src/application/roles_updater.rs`）。`HBITMAP` は `*mut c_void`
-// を包むので自動では `Send` にならない。許可リストは `tests/unsafe_send_sync_test.rs`。
+// Required by: `ThumbBitmap: Send` (`src/application/roles_updater.rs`). `HBITMAP` wraps a
+// `*mut c_void`, so it is not `Send` automatically. The allow list is
+// `tests/unsafe_send_sync_test.rs`.
 unsafe impl Send for GdiThumbBitmap {}
 
 impl ThumbBitmap for GdiThumbBitmap {
@@ -66,33 +71,37 @@ impl Drop for GdiThumbBitmap {
     }
 }
 
-/// 書庫内エントリの読み出しの、プロセスで唯一の窓口（#1445 / #2636）。
+/// The only gateway in the process for reading archive entries (#1445 / #2636).
 static ARCHIVE_READS: ArchiveReadCoordinator = ArchiveReadCoordinator::new();
 
-/// 待っている間に取り消されていないかを見直す間隔。
+/// The interval at which a waiter re-checks whether it was canceled while waiting.
 const ARCHIVE_READ_POLL: std::time::Duration = std::time::Duration::from_millis(100);
 
-/// 書庫内エントリの読み出しを**プロセス全体で 1 本に直列化しつつ、待っている要求を相乗りさせる**
-/// 窓口（#2636）。
+/// A gateway that **serializes reads of archive entries into one for the whole process while
+/// letting the waiting requests ride along** (#2636).
 ///
-/// 可視範囲の全件は 1 ジョブ 1 スレッドでほぼ同時に来る。1 件ずつ読むとソリッド 7z は毎回
-/// ブロックの先頭から復号し直し、N 件で O(N²) になる（#1445 の実測で可視 34 件に 93 秒）。
-/// そこで、読み手（リーダー）は**その時点で待っている同じ FS の要求をまとめて**
-/// [`FileSystem::read_many_bounded`] で 1 パスで読む。結果は 1 件届くたびに渡し、待ち手は
-/// それぞれのスレッドで（窓口の外で）デコードする。
+/// All the items in the visible range arrive almost simultaneously, one thread per job. Reading one
+/// at a time makes a solid 7z decode again from the head of the block every time, which is O(N²)
+/// for N items (measured in #1445: 93 seconds for 34 visible items). So the reader (the leader)
+/// reads **the requests for the same file system that are waiting at that moment, together** in one
+/// pass with [`FileSystem::read_many_bounded`]. Each result is handed over as soon as it arrives,
+/// and each waiter decodes it on its own thread (outside the gateway).
 ///
-/// 待ち手は [`ARCHIVE_READ_POLL`] ごとに自分の取り消しを見て、取り消されていれば読まずに抜ける。
-/// リーダーが取り消されたときは、他の要求の**失敗**は渡さない（取り消しで止まった読みの失敗で
-/// 待ち手をアイコンへ落とさない）。待ち手は次のリーダーで読み直す。取り消されたリーダー自身の
-/// 要求は「読み中」を下ろすのと同じロックで外すので、次の一括読みには入らない（#2670）。
+/// A waiter checks its own cancellation every [`ARCHIVE_READ_POLL`], and if canceled leaves without
+/// reading. When the leader is canceled, the **failures** of the other requests are not handed over
+/// (a failure of a read stopped by the cancellation must not drop a waiter to an icon). The waiter
+/// re-reads under the next leader. The canceled leader's own request is removed under the same
+/// lock that lowers "reading", so it does not enter the next batch read (#2670).
 ///
-/// 要求は待ち手の取り消しフラグ（[`CancelRef`]）を持ち、一括読みを組むリーダーは取り消し済みの
-/// 要求を除く。条件変数で寝ている間に取り消された待ち手が、起きて自分を外す前に次の一括読みに
-/// 入ることはない（#2679）。一括読みを組んだ後に取り消された要求は読む（結果は捨てる）。
+/// A request carries the waiter's cancel flag ([`CancelRef`]), and the leader that builds a batch
+/// read excludes requests that are already canceled. A waiter that was canceled while sleeping on
+/// the condition variable does not enter the next batch read before it wakes and removes itself
+/// (#2679). A request canceled after the batch read was built is read (its result is discarded).
 struct ArchiveReadCoordinator {
     state: std::sync::Mutex<CoordinatorState>,
     changed: std::sync::Condvar,
-    /// テスト用の縫い目: リーダーが一括読みから戻り、ロックを取り直す前に呼ぶ。
+    /// A seam for tests: called after the leader returns from the batch read and before it retakes
+    /// the lock.
     #[cfg(test)]
     after_batch: std::sync::Mutex<Option<CoordinatorHook>>,
 }
@@ -101,12 +110,13 @@ struct ArchiveReadCoordinator {
 type CoordinatorHook = Box<dyn Fn(&ArchiveReadCoordinator) + Send + Sync>;
 
 struct CoordinatorState {
-    /// リーダーが読んでいる最中か。
+    /// Whether a leader is in the middle of reading.
     reading: bool,
     next_ticket: u64,
-    /// 結果を待っている要求（読み中の分も含む）。
+    /// The requests waiting for a result (including those being read).
     pending: Vec<PendingRead>,
-    /// 届いた結果（チケット → 結果）。受け取るか、要求が離れたときに消す。
+    /// The results that arrived (ticket → result). Removed when received or when the request goes
+    /// away.
     done: std::collections::BTreeMap<u64, Result<Vec<u8>, AppError>>,
 }
 
@@ -114,31 +124,39 @@ struct PendingRead {
     ticket: u64,
     fs: std::sync::Arc<dyn FileSystem>,
     path: std::path::PathBuf,
-    /// 上限。一括読みは 1 つの上限で読むので、上限の違う要求は同じ一括読みに混ぜない。
+    /// The limit. A batch read reads with a single limit, so requests with different limits are
+    /// not mixed into the same batch read.
     limit: u64,
-    /// 要求した待ち手の取り消し。一括読みを組むときに取り消し済みの要求を除く（#2679）。
+    /// The cancellation of the waiter that made the request. Requests already canceled are
+    /// excluded when a batch read is built (#2679).
     cancel: CancelRef,
 }
 
-/// 待ち手の取り消しフラグ（`&AtomicBool`）を、`static` の窓口の待ち行列に載せるための借用の写し。
+/// A copy of the borrow of the waiter's cancel flag (`&AtomicBool`), for putting it on the waiting
+/// queue of the `static` gateway.
 ///
-/// フラグはジョブの `cancellation_token` で `RoleResolver::resolve_cancellable` から借用で
-/// 届くので、`'static` の待ち行列には参照のまま置けない。`Arc` 化は application 層の
-/// `JobContext` とトレイトへ波及するため、寿命は次の不変条件で担保する（#2679）:
+/// The flag is the job's `cancellation_token` and arrives as a borrow from
+/// `RoleResolver::resolve_cancellable`, so it cannot be placed in the `'static` waiting queue as a
+/// reference. Making it an `Arc` would spread to the application layer's `JobContext` and the
+/// trait, so the lifetime is guaranteed by the following invariants (#2679):
 ///
-/// - 写しは [`ArchiveReadCoordinator::read`] の中で `pending` に入り、`read` から戻る前に必ず
-///   窓口のロックの中で外れる（`wait_for` の戻り口の `retain` か、panic の巻き戻しも含む
-///   [`Registration`] の `Drop`）。
-/// - 読むのは窓口のロックを持ち、写しが `pending` に載っている間だけ（[`Self::is_set`]）。
+/// - The copy enters `pending` inside [`ArchiveReadCoordinator::read`], and is always removed under
+///   the gateway's lock before returning from `read` (by the `retain` at the exit of `wait_for`,
+///   or by the `Drop` of [`Registration`], which also covers unwinding from a panic).
+/// - It is read only while holding the gateway's lock and while the copy is on `pending`
+///   ([`Self::is_set`]).
 ///
-/// 載っている間は要求したスレッドがまだ `read` の中にいて、`cancel` の借用は生きている。
+/// While it is on the list, the requesting thread is still inside `read`, and the borrow of
+/// `cancel` is alive.
 struct CancelRef(std::ptr::NonNull<std::sync::atomic::AtomicBool>);
 
-// SAFETY: 指す先は `AtomicBool`（`Sync`）で、別スレッドから読んでよい。寿命は型の doc の不変条件
-// （`pending` に載っている間だけ、窓口のロックの中で読む）で担保する。
+// SAFETY: the pointee is an `AtomicBool` (`Sync`) and may be read from another thread. The lifetime
+// is guaranteed by the invariants in the type's doc (it is read only while on `pending`, under the
+// gateway's lock).
 //
-// 要求元: `static ARCHIVE_READS` の `Mutex<CoordinatorState>: Sync`（`CoordinatorState: Send` が要る）。
-// `NonNull` は自動では `Send` にならない。許可リストは `tests/unsafe_send_sync_test.rs`。
+// Required by: `Mutex<CoordinatorState>: Sync` of `static ARCHIVE_READS` (which needs
+// `CoordinatorState: Send`). `NonNull` is not `Send` automatically. The allow list is
+// `tests/unsafe_send_sync_test.rs`.
 unsafe impl Send for CancelRef {}
 
 impl CancelRef {
@@ -146,18 +164,20 @@ impl CancelRef {
         Self(std::ptr::NonNull::from(cancel))
     }
 
-    /// 取り消されているか。
+    /// Whether it is canceled.
     ///
     /// # Safety
     ///
-    /// 窓口のロックを持ち、この写しを持つ要求が `pending` に載っている間だけ呼ぶこと。
+    /// Call it only while holding the gateway's lock and while the request that holds this copy is
+    /// on `pending`.
     unsafe fn is_set(&self) -> bool {
-        // SAFETY: 呼び出し側の約束により、要求したスレッドは `read` の中にいて借用が生きている。
+        // SAFETY: by the caller's promise, the requesting thread is inside `read` and the borrow is
+        // alive.
         unsafe { self.0.as_ref() }.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
-/// 要求の登録を、どの経路で抜けても外す。
+/// Removes the registration of a request on whichever path it exits.
 struct Registration<'a> {
     coordinator: &'a ArchiveReadCoordinator,
     ticket: u64,
@@ -171,14 +191,15 @@ impl Drop for Registration<'_> {
     }
 }
 
-/// リーダーの読みが終わったら（panic でも）「読み中」を下ろし、待ち手を起こす。下ろし忘れると
-/// 以後の書庫サムネイルが誰も読まないまま待ち続ける。
+/// When the leader's read ends (even by a panic), lowers "reading" and wakes the waiters. If it
+/// were forgotten, later archive thumbnails would keep waiting with nobody reading.
 struct ReadingGuard<'a>(&'a ArchiveReadCoordinator);
 
 impl ReadingGuard<'_> {
-    /// 取り直したロックの中で「読み中」を下ろす。リーダーは同じロックのまま自分の結果と取り消しを
-    /// 見て登録を外すので、下ろしたのを見た次のリーダーが、取り消されたリーダーの要求を
-    /// 「まだ届いていない要求」として読み直すことはない（#2670）。
+    /// Lowers "reading" inside the retaken lock. The leader checks its own result and cancellation
+    /// under the same lock and removes its registration, so the next leader that saw "reading"
+    /// lowered does not re-read the canceled leader's request as a "request that has not arrived
+    /// yet" (#2670).
     fn release(self, state: &mut CoordinatorState) {
         state.reading = false;
         self.0.changed.notify_all();
@@ -219,7 +240,7 @@ impl ArchiveReadCoordinator {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// `path` の先頭 `limit` バイトを読む。取り消されたら `Interrupted`。
+    /// Reads the first `limit` bytes of `path`. `Interrupted` if canceled.
     fn read(
         &self,
         fs: &std::sync::Arc<dyn FileSystem>,
@@ -257,8 +278,9 @@ impl ArchiveReadCoordinator {
         use std::sync::atomic::Ordering;
         let mut state = self.lock();
         loop {
-            // 抜けるときは同じロックの中で登録も外す。外すのを `Registration` の Drop（ロックを
-            // 放した後）に任せると、その隙に次のリーダーが「まだ届いていない要求」として読み直す。
+            // When leaving, also remove the registration inside the same lock. If removing it were
+            // left to the Drop of `Registration` (after the lock is released), in that gap the next
+            // leader would re-read it as a "request that has not arrived yet".
             if let Some(result) = state.done.remove(&ticket) {
                 state.pending.retain(|p| p.ticket != ticket);
                 return result;
@@ -275,14 +297,16 @@ impl ArchiveReadCoordinator {
                         std::sync::Arc::ptr_eq(&p.fs, fs)
                             && p.limit == limit
                             && !state.done.contains_key(&p.ticket)
-                            // 寝ている間に取り消された待ち手の要求は読まない（#2679）。
-                            // SAFETY: ロックを持ち、`p` は `pending` に載っている。
+                            // Do not read the request of a waiter that was canceled while sleeping
+                            // (#2679).
+                            // SAFETY: the lock is held, and `p` is on `pending`.
                             && !unsafe { p.cancel.is_set() }
                     })
                     .map(|p| (p.ticket, p.path.clone()))
                     .collect();
-                // 自分の要求は上の判定の後に自分が取り消されたときだけ除かれる。空の一括読みで
-                // 書庫を開かず、ループ先頭の取り消しで抜ける。
+                // Our own request is excluded only when we were canceled after the check above. Do
+                // not open the archive for an empty batch read; leave through the cancellation
+                // check at the top of the loop.
                 if batch.is_empty() {
                     continue;
                 }
@@ -294,7 +318,8 @@ impl ArchiveReadCoordinator {
                 if let Some(hook) = self.after_batch.lock().unwrap().as_ref() {
                     hook(self);
                 }
-                // 「読み中」を下ろすのは、ループ先頭で登録を外すのと同じロックの中（#2670）。
+                // "Reading" is lowered inside the same lock in which the registration is removed at
+                // the top of the loop (#2670).
                 state = self.lock();
                 reading.release(&mut state);
                 continue;
@@ -307,8 +332,8 @@ impl ArchiveReadCoordinator {
         }
     }
 
-    /// `batch` を 1 パスで読み、届いた順に `done` へ入れて待ち手を起こす。`cancel` はリーダーの
-    /// 取り消し。
+    /// Reads `batch` in one pass, puts the results into `done` in the order they arrive, and wakes
+    /// the waiters. `cancel` is the leader's cancellation.
     fn read_batch(
         &self,
         fs: &dyn FileSystem,
@@ -324,8 +349,8 @@ impl ArchiveReadCoordinator {
                 return;
             };
             delivered[i].set(true);
-            // リーダーが取り消されたなら、失敗は取り消しで止まった読みのものかもしれない。
-            // 待ち手には渡さず、次のリーダーで読み直させる。
+            // If the leader was canceled, the failure may be that of a read stopped by the
+            // cancellation. Do not hand it to the waiter; let it be re-read under the next leader.
             if result.is_err() && cancel.load(Ordering::Relaxed) {
                 return;
             }
@@ -339,7 +364,8 @@ impl ArchiveReadCoordinator {
         if cancel.load(Ordering::Relaxed) {
             return;
         }
-        // 契約（各添字に 1 回）を破った FS でも、待ち手が読み直しを繰り返さないよう失敗で埋める。
+        // Even for a file system that broke the contract (once per index), fill in with a failure
+        // so that waiters do not repeat re-reading.
         let missing: Vec<usize> = (0..batch.len()).filter(|&i| !delivered[i].get()).collect();
         for i in missing {
             deliver(
@@ -352,21 +378,22 @@ impl ArchiveReadCoordinator {
     }
 }
 
-/// サムネイル解決バックエンド（`IShellItemImageFactory`）。`RoleKind::Thumbnail` の投入時に
-/// submitter（`RolesController::submit_role_jobs`）が kind で選び分けて使う（#534）。生成に
-/// 失敗した場合やクラウド等の仮想パスの場合はアイコン索引へフォールバックする。書庫内の画像は
-/// 中身を読んで生成する（#1445）。
+/// The thumbnail resolution backend (`IShellItemImageFactory`). When `RoleKind::Thumbnail` is
+/// submitted, the submitter (`RolesController::submit_role_jobs`) chooses it by kind (#534). If
+/// generation fails, or for a virtual path such as cloud, it falls back to the icon index. An image
+/// inside an archive is generated by reading its contents (#1445).
 pub struct ThumbnailResolver {
-    /// 既定の要求サイズ（正方・ピクセル）。1 件ごとの
-    /// [`RoleItem::thumb_size`](crate::application::roles_updater::RoleItem::thumb_size) が
-    /// 未指定（`0` 以下）のときに使うフォールバック。
+    /// The default request size (square, in pixels). The fallback used when the per-item
+    /// [`RoleItem::thumb_size`](crate::application::roles_updater::RoleItem::thumb_size) is
+    /// unspecified (`0` or less).
     size: i32,
-    /// アイコンへフォールバックするときに使うチューニング（#1374）。
+    /// The tuning used when falling back to an icon (#1374).
     tuning: IconTuning,
-    /// 本物のサムネイルだけを返すか（#1435）。`SIIGBF_BIGGERSIZEOK` だけだと、サムネイルを
-    /// 作れない項目でもシェルは大きなアイコンを描いた画像を成功で返す。グリッドはそれでよい
-    /// （枠を埋める絵が要る）が、インフォチップに添えると「同じアイコンの拡大」が出るだけなので、
-    /// チップ用は `SIIGBF_THUMBNAILONLY` を足して失敗させ、アイコンへフォールバックさせる。
+    /// Whether to return only real thumbnails (#1435). With `SIIGBF_BIGGERSIZEOK` alone, even for
+    /// an item that cannot make a thumbnail the shell returns an image of a large icon as a
+    /// success. That is fine for the grid (a picture to fill the frame is needed), but attached to
+    /// an info chip it would only show "an enlargement of the same icon", so for the chip
+    /// `SIIGBF_THUMBNAILONLY` is added to make it fail and fall back to the icon.
     thumbnail_only: bool,
 }
 
@@ -375,7 +402,7 @@ impl ThumbnailResolver {
         Self::with_tuning(IconTuning::default())
     }
 
-    /// アイコン取得のチューニングを与えて作る（#1374）。
+    /// Creates one with the icon acquisition tuning given (#1374).
     pub fn with_tuning(tuning: IconTuning) -> Self {
         Self {
             size: DEFAULT_THUMBNAIL_SIZE,
@@ -384,8 +411,8 @@ impl ThumbnailResolver {
         }
     }
 
-    /// 本物のサムネイルだけを返すリゾルバ（インフォチップ用, #1435）。サムネイルを作れない
-    /// 項目はアイコンへフォールバックする（呼び出し側は `RoleValue::Icon` を「絵なし」と読む）。
+    /// A resolver that returns only real thumbnails (for info chips, #1435). An item that cannot
+    /// make a thumbnail falls back to an icon (the caller reads `RoleValue::Icon` as "no picture").
     pub fn thumbnail_only(tuning: IconTuning) -> Self {
         Self {
             thumbnail_only: true,
@@ -393,14 +420,15 @@ impl ThumbnailResolver {
         }
     }
 
-    /// 実ファイルのサムネイルを生成する。`size` は要求サイズ（正方・実ピクセル）。失敗時は `Err`
-    /// を返し、呼び出し側でアイコンへフォールバックする。
+    /// Generates the thumbnail of a real file. `size` is the request size (square, in real pixels).
+    /// On failure it returns `Err`, and the caller falls back to an icon.
     ///
-    /// セッションを跨ぐ永続キャッシュはこの `GetImage` が OS のサムネイルキャッシュ
-    /// （thumbcache）に作るため、アプリ側では持たない（#1399。別プロセスからのヒット・
-    /// サイズ段・更新日時での失効を実測済み。`docs/dev/specs/ui/listview.md`「Thumbnail resolution」）。
-    /// `SIIGBF_BIGGERSIZEOK` 以外のフラグ（`SIIGBF_ICONONLY` / `SIIGBF_MEMORYONLY` /
-    /// `SIIGBF_INCACHEONLY` 等）を足すときはこの前提を測り直すこと。
+    /// The persistent cache across sessions is created by this `GetImage` in the OS's thumbnail
+    /// cache (thumbcache), so the app does not keep one (#1399. Hits from another process, the size
+    /// tier and expiry by modification time were measured; see "Thumbnail resolution" in
+    /// `docs/dev/specs/ui/listview.md`). When adding a flag other than `SIIGBF_BIGGERSIZEOK`
+    /// (`SIIGBF_ICONONLY` / `SIIGBF_MEMORYONLY` / `SIIGBF_INCACHEONLY` etc.), measure this premise
+    /// again.
     fn generate(
         &self,
         path: &std::path::Path,
@@ -408,8 +436,9 @@ impl ThumbnailResolver {
     ) -> Result<Box<dyn ThumbBitmap>, AppError> {
         let path_str = path.to_string_lossy();
         let path_wide: Vec<u16> = path_str.encode_utf16().chain(std::iter::once(0)).collect();
-        // SAFETY: `path_wide` は null 終端 UTF-16。COM はワーカースレッドで STA 初期化済み。
-        // 生成した `HBITMAP` は即座に所有ラッパ `GdiThumbBitmap` へ格納し RAII 管理する。
+        // SAFETY: `path_wide` is null-terminated UTF-16. COM is already STA-initialized on the
+        // worker thread. The `HBITMAP` created is immediately stored in the owning wrapper
+        // `GdiThumbBitmap` and managed by RAII.
         unsafe {
             let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(path_wide.as_ptr()), None)
                 .map_err(|e| AppError::Io(e.into()))?;
@@ -428,14 +457,16 @@ impl ThumbnailResolver {
         }
     }
 
-    /// 書庫内の画像エントリを読んでサムネイルを生成する（#1445）。`size` は要求サイズ（正方・実
-    /// ピクセル）で、長辺がそれを超えるときだけ縮小デコードする。失敗時は `Err`（呼び出し側が
-    /// アイコンへフォールバックする）。
+    /// Reads an image entry inside an archive and generates a thumbnail (#1445). `size` is the
+    /// request size (square, in real pixels), and a shrinking decode is done only when the long
+    /// side exceeds it. On failure it is `Err` (the caller falls back to an icon).
     ///
-    /// OS の thumbcache は書庫内を扱わないのでディスクキャッシュは無い（ビュー側 LRU のみ）。
-    /// 鍵を尋ねない入口（`read_many_bounded`）なので、暗号化で鍵が無ければ `Err`＝アイコン。
-    /// 読み出しは [`ArchiveReadCoordinator`] を通し、同時に待っている要求とまとめて 1 パスで読む
-    /// （#2636）。RAR はプロセス全体の unrar ロックで直列化される。
+    /// The OS's thumbcache does not handle the inside of an archive, so there is no disk cache
+    /// (only the view-side LRU). This is an entry point that does not ask for a key
+    /// (`read_many_bounded`), so if the archive is encrypted and there is no key, it is `Err` =
+    /// icon. Reading goes through [`ArchiveReadCoordinator`], which reads together in one pass with
+    /// the requests waiting at the same time (#2636). RAR is serialized by the process-wide unrar
+    /// lock.
     fn generate_from_entry(
         &self,
         fs: &std::sync::Arc<dyn FileSystem>,
@@ -460,11 +491,12 @@ impl ThumbnailResolver {
         Ok(Box::new(dib))
     }
 
-    /// この 1 件の要求サイズ（正方・実ピクセル, #883）。
+    /// The request size for this one item (square, in real pixels, #883).
     ///
-    /// ビューのアイコンサイズ段が [`RoleItem::thumb_size`] に載っていればそれを、載っていない
-    /// （`0` 以下）ならこのリゾルバの既定サイズを使う。ツリーのアイコン解決のように段を持たない
-    /// 呼び出し元が `0` を渡すため、単純な `max` ではなく「未指定なら既定」の分岐にしている。
+    /// If the view's icon size tier is carried in [`RoleItem::thumb_size`], that is used; if it is
+    /// not (`0` or less), this resolver's default size is used. A caller that has no tier, such as
+    /// the tree's icon resolution, passes `0`, so this is a branch of "default if unspecified"
+    /// rather than a simple `max`.
     fn requested_size(&self, item: &RoleItem) -> i32 {
         if item.thumb_size > 0 {
             item.thumb_size
@@ -473,12 +505,13 @@ impl ThumbnailResolver {
         }
     }
 
-    /// アイコン索引へのフォールバック値を返す。判定と取得は
-    /// [`resolve_icon`] に委ねる（#1374。サムネイル生成に失敗したときのフォールバックでも
-    /// アイコン取得のチューニングは効く）。
+    /// Returns the fallback value to the icon index. The decision and the acquisition are left to
+    /// [`resolve_icon`] (#1374. The icon acquisition tuning applies to the fallback after a
+    /// thumbnail generation failure too).
     fn icon_fallback(&self, item: &RoleItem) -> RoleValue {
-        // チップ用（#1435）はアイコンを「絵なし」と読んで捨てるので、シェルへ引きに行かない
-        // （ネットワーク上では 1 回ずつの `SHGetFileInfoW` が無駄な I/O になる）。
+        // The chip variant (#1435) reads the icon as "no picture" and throws it away, so it does
+        // not go to the shell for it (over a network, an individual `SHGetFileInfoW` would be
+        // wasted I/O).
         if self.thumbnail_only {
             return RoleValue::Icon(crate::application::item_model::IconRef::default());
         }
@@ -492,7 +525,7 @@ impl ThumbnailResolver {
     }
 }
 
-/// 名前（無ければパス）の拡張子が画像か。
+/// Whether the extension of the name (or of the path if the name has none) is an image.
 fn is_image_name(name: &str, path: &std::path::Path) -> bool {
     let ext = std::path::Path::new(name)
         .extension()
@@ -520,8 +553,9 @@ impl RoleResolver for ThumbnailResolver {
     ) -> Result<RoleValue, AppError> {
         match kind {
             RoleKind::Thumbnail => {
-                // クラウド等の仮想パスは対象外（アイコン）。ただし書庫内の画像（`entry_fs` あり）は
-                // 中身を読んで生成する（#1445）。画像でない項目は読まずにアイコンへ落とす。
+                // A virtual path such as cloud is out of scope (icon). But an image inside an
+                // archive (with `entry_fs`) is generated by reading its contents (#1445). An item
+                // that is not an image falls to an icon without being read.
                 if item.is_virtual {
                     if let Some(RoleEntryFs(fs)) = item.entry_fs.as_ref()
                         && is_image_name(&item.name, &item.path)
@@ -538,17 +572,21 @@ impl RoleResolver for ThumbnailResolver {
                 }
                 match self.generate(&item.path, self.requested_size(item)) {
                     Ok(thumb) => Ok(RoleValue::Thumbnail(thumb)),
-                    // 生成失敗（未対応拡張子・アクセス不可等）はアイコンへフォールバック。
+                    // A generation failure (unsupported extension, inaccessible, etc.) falls back
+                    // to an icon.
                     Err(_) => Ok(self.icon_fallback(item)),
                 }
             }
-            // 選択配線上ここへ Icon は来ないが、防御的にアイコンへフォールバックする。
+            // An Icon does not come here given the selection wiring, but fall back to an icon
+            // defensively.
             RoleKind::Icon => Ok(self.icon_fallback(item)),
-            // クラウド同期状態（#1105）は `SyncStatusResolver` の担当。ここへ来たら「状態なし」。
+            // The cloud sync state (#1105) is handled by `SyncStatusResolver`. If it comes here,
+            // "no state".
             RoleKind::SyncStatus => Ok(RoleValue::SyncStatus(None)),
-            // Zone.Identifier のゾーン（#1373）は `ZoneIdResolver` の担当。ここへ来たら「状態なし」。
+            // The Zone.Identifier zone (#1373) is handled by `ZoneIdResolver`. If it comes here,
+            // "no state".
             RoleKind::ZoneId => Ok(RoleValue::ZoneId(None)),
-            // メタデータ（#1385）は `MetadataResolver` の担当。ここへ来たら「値なし」。
+            // The metadata (#1385) is handled by `MetadataResolver`. If it comes here, "no value".
             RoleKind::Metadata => Ok(RoleValue::Metadata(None)),
         }
     }
@@ -564,7 +602,8 @@ mod tests {
         make_role_item_sized(path, 0)
     }
 
-    /// 要求サイズ（#883）を明示した `RoleItem`。`0` はリゾルバの既定サイズを使う指示。
+    /// A `RoleItem` with the request size (#883) given explicitly. `0` is an instruction to use the
+    /// resolver's default size.
     fn make_role_item_sized(path: std::path::PathBuf, thumb_size: i32) -> RoleItem {
         RoleItem {
             index: 0,
@@ -577,20 +616,21 @@ mod tests {
         }
     }
 
-    /// 幅・高さ `n` の単色 24bpp BMP を手組みする（外部エンコーダ不要で実画像を用意する）。
+    /// Hand-builds a single-color 24bpp BMP of width and height `n` (a real image is prepared
+    /// without an external encoder).
     fn make_bmp(n: i32) -> Vec<u8> {
         let (width, height) = (n, n);
-        let row_bytes = (((width * 3) + 3) / 4) * 4; // 4 バイト境界へパディング
+        let row_bytes = (((width * 3) + 3) / 4) * 4; // padded to a 4-byte boundary
         let pixel_bytes = (row_bytes * height) as usize;
         let file_size = 54 + pixel_bytes;
         let mut buf = Vec::with_capacity(file_size);
-        // BITMAPFILEHEADER (14 バイト)
+        // BITMAPFILEHEADER (14 bytes)
         buf.extend_from_slice(b"BM");
         buf.extend_from_slice(&(file_size as u32).to_le_bytes());
         buf.extend_from_slice(&0u16.to_le_bytes()); // reserved1
         buf.extend_from_slice(&0u16.to_le_bytes()); // reserved2
         buf.extend_from_slice(&54u32.to_le_bytes()); // offBits
-        // BITMAPINFOHEADER (40 バイト)
+        // BITMAPINFOHEADER (40 bytes)
         buf.extend_from_slice(&40u32.to_le_bytes());
         buf.extend_from_slice(&width.to_le_bytes());
         buf.extend_from_slice(&height.to_le_bytes());
@@ -602,7 +642,7 @@ mod tests {
         buf.extend_from_slice(&2835i32.to_le_bytes()); // yPelsPerMeter
         buf.extend_from_slice(&0u32.to_le_bytes()); // clrUsed
         buf.extend_from_slice(&0u32.to_le_bytes()); // clrImportant
-        // ピクセル（青で塗る。BGR 順）
+        // Pixels (filled with blue; BGR order)
         for _ in 0..height {
             let mut written = 0;
             for _ in 0..width {
@@ -617,12 +657,13 @@ mod tests {
         buf
     }
 
-    /// 実画像ファイル（tempfile の BMP）に対し `IShellItemImageFactory::GetImage` が有効な
-    /// `HBITMAP` を返すことを確認する（#534 Phase 2）。Win32 シェル API 必須のため
-    /// `windows-latest` CI でのみ実行される。
+    /// Confirms that `IShellItemImageFactory::GetImage` returns a valid `HBITMAP` for a real image
+    /// file (a tempfile BMP) (#534 Phase 2). It needs the Win32 shell API, so it runs only in the
+    /// `windows-latest` CI.
     #[test]
     fn get_image_returns_valid_hbitmap_for_real_image() {
-        // ワーカースレッド相当の COM 初期化（本番は JobManager の Concurrent レーンが行う）。
+        // COM initialization equivalent to a worker thread (in production the Concurrent lane of
+        // JobManager does it).
         let _com = crate::infrastructure::com_scope::ComScope::new();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("thumb_test.bmp");
@@ -643,7 +684,8 @@ mod tests {
                     0,
                     "generated HBITMAP handle must be non-null"
                 );
-                // Drop で DeleteObject が呼ばれる（リーク検証は Phase 3 のキャッシュ側で行う）。
+                // DeleteObject is called on Drop (leak verification is done on the Phase 3 cache
+                // side).
             }
             other => {
                 panic!("expected a thumbnail HBITMAP for a real BMP, got {other:?}")
@@ -651,9 +693,10 @@ mod tests {
         }
     }
 
-    /// サムネイルを作れない項目（テキスト）に対し、既定のリゾルバはアイコンを描いた画像を
-    /// サムネイルとして返し、チップ用（`thumbnail_only`）はアイコンへ落ちる（#1435）。前者は
-    /// `thumbnail_only` が要る理由そのもので、シェルの振る舞いが変わればここが知らせる。
+    /// For an item that cannot make a thumbnail (text), the default resolver returns an image of an
+    /// icon as the thumbnail, and the chip variant (`thumbnail_only`) falls to an icon (#1435). The
+    /// former is the very reason `thumbnail_only` is needed, and if the shell's behavior changes
+    /// this test reports it.
     #[test]
     fn thumbnail_only_rejects_items_without_a_real_thumbnail() {
         let _com = crate::infrastructure::com_scope::ComScope::new();
@@ -672,7 +715,7 @@ mod tests {
                 plain.resolve(&make_role_item(text.clone()), RoleKind::Thumbnail),
                 Ok(RoleValue::Thumbnail(_))
             ),
-            "既定のリゾルバはテキストにもアイコンを描いた画像を返す（前提）"
+            "the default resolver returns an image of an icon even for text (premise)"
         );
         let tip = ThumbnailResolver::thumbnail_only(IconTuning::default());
         assert!(
@@ -680,23 +723,25 @@ mod tests {
                 tip.resolve(&make_role_item(text), RoleKind::Thumbnail),
                 Ok(RoleValue::Icon(_))
             ),
-            "チップ用はテキストに絵を返さない"
+            "the chip variant returns no picture for text"
         );
         assert!(
             matches!(
                 tip.resolve(&make_role_item(image), RoleKind::Thumbnail),
                 Ok(RoleValue::Thumbnail(_))
             ),
-            "チップ用でも画像にはサムネイルを返す"
+            "even the chip variant returns a thumbnail for an image"
         );
     }
 
-    /// 1 件ごとの要求サイズ（#883）が `GetImage` へ渡る値を決め、未指定（`0` 以下）だけが既定へ
-    /// 落ちる。
+    /// The per-item request size (#883) decides the value passed to `GetImage`, and only an
+    /// unspecified one (`0` or less) falls to the default.
     ///
-    /// 実際に返る `HBITMAP` の画素数は検証しない。`SIIGBF_BIGGERSIZEOK` で「要求以上」の
-    /// キャッシュ済みサイズが返り得るため、シェルの都合で寸法が変わる値を固定するとテストが
-    /// 環境依存で落ちる。ここで守りたいのは「ビューの段が要求へ届いているか」＝この分岐だけ。
+    /// The pixel count of the `HBITMAP` actually returned is not verified. With
+    /// `SIIGBF_BIGGERSIZEOK` a cached size "at least the request" can be returned, so pinning a
+    /// value whose dimensions change at the shell's convenience would make the test fail depending
+    /// on the environment. What is to be protected here is "whether the view's tier reaches the
+    /// request" = this branch only.
     #[test]
     fn requested_size_prefers_the_per_item_value() {
         let resolver = ThumbnailResolver::new();
@@ -705,10 +750,10 @@ mod tests {
             assert_eq!(
                 resolver.requested_size(&make_role_item_sized(path.clone(), requested)),
                 requested,
-                "要求サイズ {requested} がそのまま使われること"
+                "the request size {requested} must be used as it is"
             );
         }
-        // 未指定（段を持たないツリー等）と不正値は既定へ落ちる。
+        // Unspecified (a tree etc. that has no tier) and invalid values fall to the default.
         for unset in [0, -1] {
             assert_eq!(
                 resolver.requested_size(&make_role_item_sized(path.clone(), unset)),
@@ -718,7 +763,8 @@ mod tests {
         }
     }
 
-    /// クラウド等の仮想パス（`entry_fs` なし）はサムネイル生成対象外で、アイコンへフォールバックする。
+    /// A virtual path such as cloud (without `entry_fs`) is out of scope for thumbnail generation
+    /// and falls back to an icon.
     #[test]
     fn virtual_item_falls_back_to_icon() {
         let _com = crate::infrastructure::com_scope::ComScope::new();
@@ -739,7 +785,7 @@ mod tests {
         );
     }
 
-    // ---- 書庫内エントリ（#1445） ----
+    // ---- Entries inside an archive (#1445) ----
 
     use crate::application::roles_updater::RoleEntryFs as EntryFs;
     use std::sync::Arc;
@@ -757,10 +803,11 @@ mod tests {
         }
     }
 
-    /// `open_read_bounded` の呼び出し回数を数え、`reader` の結果を返すテスト用 FS。
+    /// A test file system that counts the calls of `open_read_bounded` and returns the result of
+    /// `reader`.
     struct CountingFs {
         calls: AtomicUsize,
-        /// `open_read_bounded` が `cancel` を `Some` で受け取ったか。
+        /// Whether `open_read_bounded` received `cancel` as `Some`.
         saw_cancel: std::sync::atomic::AtomicBool,
         make: Box<dyn Fn() -> Result<Box<dyn std::io::Read + Send>, AppError> + Send + Sync>,
     }
@@ -812,8 +859,8 @@ mod tests {
         })
     }
 
-    /// 書庫内の画像エントリは中身を読んでサムネイルになる。`is_virtual` で即アイコンに
-    /// 打ち切る実装が残っていると落ちる。
+    /// An image entry inside an archive becomes a thumbnail by reading its contents. It fails if an
+    /// implementation that cuts straight to an icon on `is_virtual` remains.
     #[test]
     fn archive_image_entry_yields_thumbnail() {
         use crate::infrastructure::archive_filesystem::ArchiveFileSystem;
@@ -842,7 +889,8 @@ mod tests {
         }
     }
 
-    /// 画像でない書庫内エントリは読まずにアイコンへ落ちる（`open_read_bounded` 0 回）。
+    /// A non-image entry inside an archive falls to an icon without being read (`open_read_bounded`
+    /// 0 times).
     #[test]
     fn archive_non_image_entry_is_not_read() {
         let _com = crate::infrastructure::com_scope::ComScope::new();
@@ -855,11 +903,13 @@ mod tests {
         assert_eq!(fs.calls.load(Ordering::Relaxed), 0);
     }
 
-    /// 上限（`MAX_IMAGE_BYTES`）を超える書庫内画像はデコードせずアイコンへ落ちる。
+    /// An image inside an archive that exceeds the limit (`MAX_IMAGE_BYTES`) falls to an icon
+    /// without being decoded.
     ///
-    /// 先頭は有効な BMP で、後ろをゼロで上限 + 1 まで埋める。WIC は BMP の後ろの余りを無視して
-    /// デコードできるので、上限の判定を外すとサムネイルが返って落ちる（ゼロだけの中身では
-    /// デコード失敗でもアイコンになり、上限を守っているかを区別できない）。
+    /// The head is a valid BMP, and the rest is padded with zeros up to the limit + 1. WIC can
+    /// decode a BMP while ignoring the leftover after it, so if the limit check were removed a
+    /// thumbnail would be returned and the test would fail (with zero-only contents, a decode
+    /// failure would also give an icon, and it could not be told whether the limit was honored).
     #[test]
     fn archive_entry_over_cap_falls_back() {
         let _com = crate::infrastructure::com_scope::ComScope::new();
@@ -879,7 +929,8 @@ mod tests {
         assert_eq!(fs.calls.load(Ordering::Relaxed), 1);
     }
 
-    /// 鍵が無い暗号化エントリ（`ArchivePasswordRequired`）はエラーにせずアイコンへ落ちる。
+    /// An encrypted entry with no key (`ArchivePasswordRequired`) falls to an icon instead of
+    /// becoming an error.
     #[test]
     fn archive_password_required_falls_back() {
         let _com = crate::infrastructure::com_scope::ComScope::new();
@@ -891,7 +942,7 @@ mod tests {
         assert!(matches!(value, RoleValue::Icon(_)), "{value:?}");
     }
 
-    /// ジョブの取り消しフラグが provider の読み出しへ `Some` で届く。`None` を渡していると落ちる。
+    /// The job's cancel flag reaches the provider's read as `Some`. It fails if `None` is passed.
     #[test]
     fn archive_read_receives_the_job_cancel_flag() {
         let _com = crate::infrastructure::com_scope::ComScope::new();
@@ -905,7 +956,8 @@ mod tests {
         assert!(fs.saw_cancel.load(Ordering::Relaxed));
     }
 
-    /// 取り消し済みのジョブは書庫を読まずアイコンへ落ちる。ゲート取得後の取り消し確認が無いと落ちる。
+    /// A canceled job falls to an icon without reading the archive. It fails if there is no
+    /// cancellation check after acquiring the gate.
     #[test]
     fn cancelled_archive_job_does_not_read() {
         let _com = crate::infrastructure::com_scope::ComScope::new();
@@ -919,8 +971,8 @@ mod tests {
         assert_eq!(fs.calls.load(Ordering::Relaxed), 0);
     }
 
-    /// `FileSystem::read_many_bounded` の既定実装は、取り消し済みなら読みに行かず、各添字へ
-    /// ちょうど 1 回 `OperationCancelled` を届ける（#2636）。
+    /// The default implementation of `FileSystem::read_many_bounded`, when already canceled, does
+    /// not go to read and delivers `OperationCancelled` exactly once to each index (#2636).
     #[test]
     fn default_read_many_bounded_honours_cancel() {
         let fs = counting_fs(|| Ok(Box::new(std::io::Cursor::new(b"x".to_vec()))));
@@ -937,9 +989,10 @@ mod tests {
         assert_eq!(fs.calls.load(Ordering::Relaxed), 0);
     }
 
-    /// 一括読み（`read_many_bounded`）の回数と中身を記録し、**最初の 1 回だけ**関門で止める FS。
-    /// 各件はパス文字列のバイト列を返す。リーダーの取り消しが立っていれば全件を取り消しで返す
-    /// （既定実装と同じ振る舞い）。
+    /// A file system that records the number and contents of batch reads (`read_many_bounded`) and
+    /// stops **only the first one** at a gate. Each item returns the bytes of its path string. If
+    /// the leader's cancellation is set, it returns every item as canceled (the same behavior as
+    /// the default implementation).
     struct BatchFs {
         batches: std::sync::Mutex<Vec<Vec<String>>>,
         gate: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
@@ -991,7 +1044,8 @@ mod tests {
         }
     }
 
-    /// `BatchFs` と、その関門を開ける送り口・一括読みの開始を受ける受け口。
+    /// `BatchFs`, the sender that opens its gate, and the receiver that is notified when a batch
+    /// read starts.
     fn batch_fs() -> (
         Arc<BatchFs>,
         std::sync::mpsc::Sender<()>,
@@ -1009,20 +1063,22 @@ mod tests {
 
     const WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
-    /// 窓口に `n` 件の要求が登録されるまで待つ（固定 sleep でなく状態で待つ）。
+    /// Waits until `n` requests are registered at the gateway (waits on the state, not on a fixed
+    /// sleep).
     fn wait_pending(coordinator: &ArchiveReadCoordinator, n: usize) {
         let deadline = std::time::Instant::now() + WAIT;
         while coordinator.lock().pending.len() < n {
             assert!(
                 std::time::Instant::now() < deadline,
-                "要求が {n} 件そろわない"
+                "the {n} requests do not all arrive"
             );
             std::thread::yield_now();
         }
     }
 
-    /// リーダーが読んでいる間に来た要求は、次の 1 回の一括読みにまとめられる（#2636）。
-    /// 1 件ずつ読む実装（旧ゲート）だと一括読みが 6 回になって落ちる。
+    /// Requests that arrive while the leader is reading are gathered into the next single batch
+    /// read (#2636). An implementation that reads one at a time (the old gate) would make 6 batch
+    /// reads and fail.
     #[test]
     fn coordinator_batches_waiting_requests_into_one_read() {
         let coordinator = ArchiveReadCoordinator::new();
@@ -1039,7 +1095,7 @@ mod tests {
             });
             started
                 .recv_timeout(WAIT)
-                .expect("最初の一括読みが始まらない");
+                .expect("the first batch read does not start");
             let waiters: Vec<_> = ["b", "c", "d", "e", "f"]
                 .into_iter()
                 .map(|name| {
@@ -1074,10 +1130,12 @@ mod tests {
         assert!(coordinator.lock().done.is_empty());
     }
 
-    /// 待っている間に取り消された要求は、リーダーの読みが終わるのを待たずに抜け、抜けた後の一括読み
-    /// の対象には入らない。取り消しを見ずに条件変数で待ち続けると、関門を開けるまで抜けずに落ちる。
-    /// 寝ている間に取り消され、抜ける前に次の一括読みが組まれる窓は
-    /// `coordinator_batch_skips_waiter_cancelled_while_asleep` が見る。
+    /// A request canceled while waiting leaves without waiting for the leader's read to finish, and
+    /// does not enter the batch read after it left. If it kept waiting on the condition variable
+    /// without looking at the cancellation, it would not leave until the gate is opened, and the
+    /// test would fail. The window in which it is canceled while asleep and the next batch read is
+    /// built before it leaves is covered by
+    /// `coordinator_batch_skips_waiter_cancelled_while_asleep`.
     #[test]
     fn coordinator_cancelled_waiter_leaves_without_read() {
         let coordinator = ArchiveReadCoordinator::new();
@@ -1095,7 +1153,7 @@ mod tests {
             });
             started
                 .recv_timeout(WAIT)
-                .expect("最初の一括読みが始まらない");
+                .expect("the first batch read does not start");
             let (done_tx, done_rx) = std::sync::mpsc::channel();
             s.spawn(|| {
                 let done_tx = done_tx;
@@ -1107,7 +1165,7 @@ mod tests {
             waiter_cancel.store(true, Ordering::Relaxed);
             let result = done_rx
                 .recv_timeout(WAIT)
-                .expect("取り消した待ち手が抜けない");
+                .expect("the canceled waiter does not leave");
             assert!(
                 matches!(&result, Err(AppError::Io(e)) if e.kind() == std::io::ErrorKind::Interrupted),
                 "{result:?}"
@@ -1119,10 +1177,12 @@ mod tests {
         assert!(coordinator.lock().pending.is_empty());
     }
 
-    /// 待ち手のスレッドを走らせずに、条件変数で寝ている待ち手の要求を登録する。
+    /// Registers the request of a waiter sleeping on the condition variable, without running a
+    /// waiter thread.
     ///
-    /// `read` を通らないので [`CancelRef`] の不変条件（`read` から戻る前に外れる）の外にある。
-    /// `cancel` は `coordinator` より長く生かし、登録はテストの末尾で自分で外すこと。
+    /// It does not go through `read`, so it is outside the invariant of [`CancelRef`] (removed
+    /// before returning from `read`). Keep `cancel` alive longer than `coordinator`, and remove the
+    /// registration yourself at the end of the test.
     fn register_sleeping(
         coordinator: &ArchiveReadCoordinator,
         fs: &Arc<dyn FileSystem>,
@@ -1142,10 +1202,12 @@ mod tests {
         ticket
     }
 
-    /// 条件変数で寝ている間に取り消された待ち手の要求は、その待ち手が起きて自分を外す前に組まれた
-    /// 一括読みにも入らない（#2679）。起床順はスレッドでは決められないので、「登録済み・取り消し
-    /// 済み・まだ起きていない」状態を直に作る。取り消しで除かないと一括読みに `"b"` が混ざって
-    /// 落ち、取り消されていない `"d"` まで除くと欠けて落ちる。
+    /// The request of a waiter canceled while sleeping on the condition variable does not enter a
+    /// batch read built before that waiter wakes and removes itself (#2679). The wake-up order
+    /// cannot be decided with threads, so the state "registered, canceled, and not yet awake" is
+    /// built directly. If cancellation did not exclude it, `"b"` would be mixed into the batch read
+    /// and the test would fail, and if `"d"`, which is not canceled, were excluded too it would be
+    /// missing and the test would fail.
     #[test]
     fn coordinator_batch_skips_waiter_cancelled_while_asleep() {
         let cancelled = std::sync::atomic::AtomicBool::new(true);
@@ -1162,7 +1224,8 @@ mod tests {
         batches.iter_mut().for_each(|b| b.sort());
         assert_eq!(batches, vec![vec!["c".to_string(), "d".to_string()]]);
         let mut state = coordinator.lock();
-        // 寝ている待ち手の登録はリーダーが外さない（起きた待ち手が自分で外す）。
+        // The leader does not remove the registration of a sleeping waiter (the waiter removes it
+        // itself when it wakes).
         assert!(state.pending.iter().any(|p| p.ticket == asleep));
         assert!(!state.done.contains_key(&asleep));
         assert!(state.done.contains_key(&control));
@@ -1170,13 +1233,16 @@ mod tests {
         state.done.clear();
     }
 
-    /// リーダーが取り消されても、待ち手は失敗（＝アイコン）にならず、次のリーダーで読み直して
-    /// 正しいバイト列を得る。取り消しで止まった読みの失敗を待ち手へ渡すと落ちる。
+    /// Even if the leader is canceled, the waiter does not fail (= icon) and instead re-reads under
+    /// the next leader and gets the correct bytes. Handing the failure of a read stopped by the
+    /// cancellation to the waiter would fail the test.
     ///
-    /// 取り消されたリーダー自身の要求は次の一括読みに入らず、リーダーは `Interrupted` で返る
-    /// （#2670）。縫い目で「一括読みから戻ってロックを取り直すまで」の隙間を広げ、その時点で
-    /// 「読み中」が既に下りていれば次のリーダーの一括読みが始まるまで待つ。「読み中」を下ろすのと
-    /// 登録を外すのが別のロックだと、次の一括読みが `["a", "b"]` になって決定的に落ちる。
+    /// The canceled leader's own request does not enter the next batch read, and the leader returns
+    /// with `Interrupted` (#2670). The seam widens the gap "from returning from the batch read
+    /// until retaking the lock", and if "reading" has already been lowered at that point, it waits
+    /// until the next leader's batch read starts. If lowering "reading" and removing the
+    /// registration happened under different locks, the next batch read would be `["a", "b"]` and
+    /// the test would fail deterministically.
     #[test]
     fn coordinator_leader_cancel_does_not_fail_others() {
         let coordinator = ArchiveReadCoordinator::new();
@@ -1199,7 +1265,7 @@ mod tests {
                 .spawn(|| coordinator.read(&dyn_fs, std::path::Path::new("a"), 16, &leader_cancel));
             started
                 .recv_timeout(WAIT)
-                .expect("最初の一括読みが始まらない");
+                .expect("the first batch read does not start");
             let waiter = s.spawn(|| {
                 coordinator.read(
                     &dyn_fs,
@@ -1222,8 +1288,8 @@ mod tests {
         assert_eq!(batches, vec![vec!["a".to_string()], vec!["b".to_string()]]);
     }
 
-    /// 別の FS（別の書庫）の要求は同じ一括読みに混ざらない。混ざると、書庫 A の FS で書庫 B の
-    /// パスを読むことになる。
+    /// Requests for another file system (another archive) are not mixed into the same batch read.
+    /// If they were, the file system of archive A would read a path of archive B.
     #[test]
     fn coordinator_does_not_mix_filesystems() {
         let coordinator = ArchiveReadCoordinator::new();
@@ -1238,7 +1304,7 @@ mod tests {
                 s.spawn(|| coordinator.read(&dyn_fs1, std::path::Path::new("a"), 16, &no_cancel));
             started1
                 .recv_timeout(WAIT)
-                .expect("最初の一括読みが始まらない");
+                .expect("the first batch read does not start");
             let same =
                 s.spawn(|| coordinator.read(&dyn_fs1, std::path::Path::new("b"), 16, &no_cancel));
             let other =

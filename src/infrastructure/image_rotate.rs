@@ -1,21 +1,26 @@
-//! 画像ファイルそのものを WIC で回して書き戻す（#2016）。
+//! Rotates the image file itself with WIC and writes it back (#2016).
 //!
-//! 規則（無劣化の条件・EXIF Orientation の扱い）は [`crate::application::image_rotate`] に
-//! まとめてある。ここは WIC の呼び出しと書き戻しだけを持つ。
+//! The rules (the conditions for lossless rotation and the handling of EXIF Orientation) are
+//! gathered in [`crate::application::image_rotate`]. This module holds only the WIC calls and the
+//! write-back.
 //!
-//! - **JPEG**: エンコーダーの `BitmapTransform` で回す。デコーダーのフレームをそのまま
-//!   `WriteSource` へ渡すと、寸法が MCU の倍数のときは DCT 係数のまま回る（無劣化）。条件を
-//!   外れると WIC は黙って再エンコードするので、そうなる組み合わせは [`RotateMode::LosslessOnly`]
-//!   では書かずに断る。メタデータ（EXIF・ICC・XMP）はブロック単位で写し、回すと寸法と合わなく
-//!   なる埋め込みサムネイル（`/app1/thumb`）は消し、EXIF の画素寸法（`PixelX/YDimension`）は
-//!   入れ替える。
-//! - **PNG / BMP**: 可逆な形式なので `IWICBitmapFlipRotator` で回した画素をそのまま同じ形式で
-//!   書く（画素は変わらない）。パレット・解像度・カラープロファイル・メタデータを引き継ぐ。
+//! - **JPEG**: rotates with the encoder's `BitmapTransform`. If the decoder's frame is passed as it
+//!   is to `WriteSource`, then when the dimensions are multiples of the MCU it is rotated as DCT
+//!   coefficients (lossless). Outside that condition WIC silently re-encodes, so a combination
+//!   that would do so is refused rather than written in [`RotateMode::LosslessOnly`]. The metadata
+//!   (EXIF, ICC, XMP) is copied block by block; the embedded thumbnail (`/app1/thumb`), which would
+//!   no longer match the dimensions after rotation, is removed, and the EXIF pixel dimensions
+//!   (`PixelX/YDimension`) are swapped.
+//! - **PNG / BMP**: these are lossless formats, so the pixels rotated with `IWICBitmapFlipRotator`
+//!   are written as they are in the same format (the pixels do not change). The palette,
+//!   resolution, color profile and metadata are carried over.
 //!
-//! 書き戻しは同じフォルダーの一時ファイルへ全体を書いてから `ReplaceFileW` で差し替える
-//! （[`replace_file`](crate::infrastructure::replace_file)）。失敗しても元のファイルは変わらない。
+//! The write-back writes the whole content to a temporary file in the same folder and then swaps it
+//! in with `ReplaceFileW` ([`replace_file`](crate::infrastructure::replace_file)). Even on failure
+//! the original file does not change.
 //!
-//! COM は呼び出しスレッドで初期化済みが前提（ジョブのワーカーは `ComScope` で初期化する）。
+//! COM is assumed to be initialized on the calling thread (the job's worker initializes it with
+//! `ComScope`).
 
 use crate::application::image_rotate::{
     ImageRotator, JpegLayout, QuarterTurn, RotateMode, RotateResult, carries_extra_images,
@@ -39,19 +44,21 @@ use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IStrea
 use windows::Win32::System::Variant::VARIANT;
 use windows::core::{GUID, Interface, PCWSTR, w};
 
-/// 再エンコードするときの JPEG の品質（0.0〜1.0）。WIC の既定（0.9）より 1 段高くして、回すたびの
-/// 劣化を抑える。
+/// The JPEG quality (0.0 to 1.0) when re-encoding. One step higher than WIC's default (0.9), to
+/// limit the degradation on each rotation.
 const REENCODE_QUALITY: f32 = 0.95;
 
-/// EXIF Orientation（IFD0 のタグ 274）。
+/// EXIF Orientation (tag 274 of IFD0).
 const ORIENTATION_QUERY: PCWSTR = w!("/app1/ifd/{ushort=274}");
-/// EXIF の画素寸法（`PixelXDimension` / `PixelYDimension`）。回すと縦横が入れ替わる。
+/// The EXIF pixel dimensions (`PixelXDimension` / `PixelYDimension`). Width and height swap when
+/// rotated.
 const PIXEL_X_QUERY: PCWSTR = w!("/app1/ifd/exif/{ushort=40962}");
 const PIXEL_Y_QUERY: PCWSTR = w!("/app1/ifd/exif/{ushort=40963}");
-/// EXIF の埋め込みサムネイル（IFD1）。回した本体と向きが合わなくなるので消す。
+/// The EXIF embedded thumbnail (IFD1). Its orientation no longer matches the rotated body, so it is
+/// removed.
 const THUMBNAIL_QUERY: PCWSTR = w!("/app1/thumb");
 
-/// 本番の回転器。
+/// The production rotator.
 pub struct WicImageRotator;
 
 impl ImageRotator for WicImageRotator {
@@ -65,11 +72,12 @@ impl ImageRotator for WicImageRotator {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.display().to_string());
-        // リンクは辿らずに見て断る。読むのはリンク先なのに、書き戻しの `ReplaceFileW` は
-        // リンクそのものを回した通常のファイルへ置き換える（リンクが壊れ、リンク先は回らない）。
-        // コマンドの入口も選択時に断るが、Undo / Redo と再エンコードの確認からの頼み直しは
-        // そこを通らず、確認ダイアログを開いている間にリンクへ差し替わることもあるので、
-        // 全経路が通るここで実行時に確かめる（PR#2741 レビュー P2）。
+        // Look at a link without following it and refuse. What is read is the link target, but the
+        // write-back `ReplaceFileW` replaces the link itself with an ordinary rotated file (the
+        // link breaks and the target is not rotated). The command's entry point also refuses at
+        // selection time, but a re-request from Undo / Redo or from the re-encode confirmation does
+        // not pass through it, and the file can be swapped for a link while the confirmation dialog
+        // is open, so it is checked at run time here, where every route passes (PR#2741 review P2).
         if is_link(path)? {
             return Err(AppError::ImageRotateLink(name));
         }
@@ -79,7 +87,7 @@ impl ImageRotator for WicImageRotator {
             Ok(Encoded::NeedsReencode) => return Ok(RotateResult::NeedsReencode),
             Ok(Encoded::Unsupported) => return Ok(RotateResult::Unsupported),
             Err(e) => {
-                log::warn!("画像を回せませんでした: {}: {e}", path.display());
+                log::warn!("could not rotate the image: {}: {e}", path.display());
                 return Err(AppError::ImageRotateFailed(name));
             }
         };
@@ -88,16 +96,17 @@ impl ImageRotator for WicImageRotator {
     }
 }
 
-/// `path` 自身（リンク先でなく）が回さずに断るリンクか。`FindFirstFileW`（リンクを辿らない）で
-/// 属性とリパースタグを引き、入口と同じ [`is_unrotatable_link`] で決める——重複除去などの
-/// 透過的なタグは普通のファイルとして回す（PR#2741 レビュー P2）。
+/// Whether `path` itself (not its target) is a link that is refused without rotating. It fetches
+/// the attributes and the reparse tag with `FindFirstFileW` (which does not follow links) and
+/// decides with the same [`is_unrotatable_link`] as the entry point — a transparent tag such as
+/// deduplication is rotated as an ordinary file (PR#2741 review P2).
 fn is_link(path: &Path) -> Result<bool, AppError> {
     let item = crate::infrastructure::local_filesystem::query::get_item(path)?;
     Ok(is_unrotatable_link(&item))
 }
 
-/// `path` を `bytes` で置き換える。一時ファイルは同じフォルダーに作る（`ReplaceFileW` は同じ
-/// ボリューム内でしか差し替えられない）。
+/// Replaces `path` with `bytes`. The temporary file is created in the same folder (`ReplaceFileW`
+/// can swap only within the same volume).
 fn write_replacing(path: &Path, bytes: &[u8], name: &str) -> Result<(), AppError> {
     let parent = path
         .parent()
@@ -113,25 +122,26 @@ fn write_replacing(path: &Path, bytes: &[u8], name: &str) -> Result<(), AppError
     })
 }
 
-/// 回した結果のバイト列。
+/// The bytes of the rotated result.
 pub(crate) enum Encoded {
     Bytes { bytes: Vec<u8>, reencoded: bool },
     NeedsReencode,
     Unsupported,
 }
 
-/// メモリ上の画像を回す。ファイルには触れない（試験はここを直接叩く）。
+/// Rotates an in-memory image. It does not touch files (the tests call this directly).
 pub(crate) fn rotate_bytes(
     bytes: &[u8],
     turn: QuarterTurn,
     mode: RotateMode,
 ) -> windows::core::Result<Encoded> {
-    // 付随の画像（MPF・APNG）は WIC のフレームに現れず、書き直すと消える。触らずに断る。
+    // Accompanying images (MPF, APNG) do not appear as WIC frames and disappear when rewritten.
+    // Refuse without touching.
     if carries_extra_images(bytes) {
         return Ok(Encoded::Unsupported);
     }
-    // SAFETY: すべて COM 呼び出し。COM は呼び出しスレッドで初期化済み。生成した COM オブジェクトは
-    // RAII（Drop で Release）される。
+    // SAFETY: everything is a COM call. COM is already initialized on the calling thread. The COM
+    // objects created are released by RAII (Release on Drop).
     unsafe {
         let factory: IWICImagingFactory =
             CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
@@ -167,9 +177,9 @@ fn transform_of(turn: QuarterTurn) -> WICBitmapTransformOptions {
     }
 }
 
-/// `frame` の EXIF Orientation。無い・読めないなら `None`。
+/// The EXIF Orientation of `frame`. `None` if there is none or it cannot be read.
 unsafe fn orientation(frame: &IWICBitmapFrameDecode) -> Option<u16> {
-    // SAFETY: COM 呼び出し。`value` は呼び出しの間生きている。
+    // SAFETY: a COM call. `value` lives during the call.
     unsafe {
         let reader = frame.GetMetadataQueryReader().ok()?;
         let mut value = PROPVARIANT::default();
@@ -180,7 +190,7 @@ unsafe fn orientation(frame: &IWICBitmapFrameDecode) -> Option<u16> {
     }
 }
 
-/// エンコーダーのオプションを 1 つ書く。
+/// Writes one encoder option.
 unsafe fn write_option(
     bag: &IPropertyBag2,
     name: PCWSTR,
@@ -190,11 +200,11 @@ unsafe fn write_option(
         pstrName: windows::core::PWSTR(name.0 as *mut u16),
         ..Default::default()
     };
-    // SAFETY: `prop` と `value` は呼び出しの間生きている。`pstrName` は読まれるだけ。
+    // SAFETY: `prop` and `value` live during the call. `pstrName` is only read.
     unsafe { bag.Write(1, &prop, &value) }
 }
 
-/// 空のメモリストリームへ書くエンコーダーと、その最初のフレーム。
+/// An encoder that writes to an empty memory stream, and its first frame.
 unsafe fn new_encoder(
     factory: &IWICImagingFactory,
     container: &GUID,
@@ -204,7 +214,7 @@ unsafe fn new_encoder(
     IWICBitmapFrameEncode,
     IPropertyBag2,
 )> {
-    // SAFETY: COM 呼び出し。
+    // SAFETY: a COM call.
     unsafe {
         let output = windows::Win32::UI::Shell::SHCreateMemStream(None)
             .ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_OUTOFMEMORY))?;
@@ -221,10 +231,11 @@ unsafe fn new_encoder(
     }
 }
 
-/// 元のフレームのメタデータを、ブロック単位でそのまま新しいフレームへ写す。写せない形式・
-/// 失敗は回転そのものを止めない（画素が正しく回ることのほうが大事）。
+/// Copies the metadata of the original frame as it is, block by block, into the new frame. A format
+/// that cannot be copied, or a failure, does not stop the rotation itself (the pixels rotating
+/// correctly matters more).
 unsafe fn copy_metadata_blocks(source: &IWICBitmapFrameDecode, target: &IWICBitmapFrameEncode) {
-    // SAFETY: COM 呼び出し。
+    // SAFETY: a COM call.
     unsafe {
         let (Ok(reader), Ok(writer)) = (
             source.cast::<IWICMetadataBlockReader>(),
@@ -233,19 +244,19 @@ unsafe fn copy_metadata_blocks(source: &IWICBitmapFrameDecode, target: &IWICBitm
             return;
         };
         if let Err(e) = writer.InitializeFromBlockReader(&reader) {
-            log::warn!("画像のメタデータを引き継げませんでした: {e}");
+            log::warn!("could not carry over the image metadata: {e}");
         }
     }
 }
 
-/// エンコーダーを閉じ、書いたバイト列を取り出す。
+/// Closes the encoder and takes out the bytes that were written.
 unsafe fn finish(
     output: &IStream,
     encoder: &IWICBitmapEncoder,
     frame: &IWICBitmapFrameEncode,
 ) -> windows::core::Result<Vec<u8>> {
     use windows::Win32::System::Com::{STATFLAG_NONAME, STATSTG, STREAM_SEEK_SET};
-    // SAFETY: COM 呼び出し。読み先は `len` バイトちょうど確保した `buf`。
+    // SAFETY: a COM call. The read destination is `buf`, allocated for exactly `len` bytes.
     unsafe {
         frame.Commit()?;
         encoder.Commit()?;
@@ -264,7 +275,8 @@ unsafe fn finish(
     }
 }
 
-/// JPEG を回す。無劣化で回せない組み合わせは `mode` が許すときだけ再エンコードする。
+/// Rotates a JPEG. A combination that cannot be rotated losslessly is re-encoded only when `mode`
+/// allows it.
 unsafe fn rotate_jpeg(
     factory: &IWICImagingFactory,
     frame: &IWICBitmapFrameDecode,
@@ -272,7 +284,7 @@ unsafe fn rotate_jpeg(
     turn: QuarterTurn,
     mode: RotateMode,
 ) -> windows::core::Result<Encoded> {
-    // SAFETY: COM 呼び出し。
+    // SAFETY: a COM call.
     unsafe {
         let pixel_turn = turn.under_orientation(orientation(frame));
         let lossless = layout.lossless(pixel_turn);
@@ -287,7 +299,7 @@ unsafe fn rotate_jpeg(
         )?;
         if !lossless {
             write_option(&bag, w!("ImageQuality"), VARIANT::from(REENCODE_QUALITY))?;
-            // 元のサンプリングを保つ（既定の 4:2:0 へ落とすと 4:4:4 の色がにじむ）。
+            // Keep the original sampling (dropping to the default 4:2:0 would smear 4:4:4 colors).
             let subsampling = match (layout.mcu_width, layout.mcu_height) {
                 (8, 8) => Some(WICJpegYCrCbSubsampling444),
                 (16, 8) => Some(WICJpegYCrCbSubsampling422),
@@ -311,10 +323,11 @@ unsafe fn rotate_jpeg(
     }
 }
 
-/// 回したことで合わなくなる EXIF を直す。埋め込みサムネイルを消し、画素寸法を入れ替える。
-/// どれも無ければ何もしない（失敗も回転を止めない）。
+/// Fixes the EXIF that no longer matches because of the rotation. Removes the embedded thumbnail
+/// and swaps the pixel dimensions. If neither exists it does nothing (a failure does not stop the
+/// rotation either).
 unsafe fn fix_rotated_exif(target: &IWICBitmapFrameEncode) {
-    // SAFETY: COM 呼び出し。各 `PROPVARIANT` は呼び出しの間生きている。
+    // SAFETY: a COM call. Each `PROPVARIANT` lives during the call.
     unsafe {
         let Ok(writer) = target.GetMetadataQueryWriter() else {
             return;
@@ -325,32 +338,32 @@ unsafe fn fix_rotated_exif(target: &IWICBitmapFrameEncode) {
             .is_ok()
             && let Err(e) = writer.RemoveMetadataByName(THUMBNAIL_QUERY)
         {
-            log::warn!("EXIF の埋め込みサムネイルを消せませんでした: {e}");
+            log::warn!("could not remove the EXIF embedded thumbnail: {e}");
         }
         let mut x = PROPVARIANT::default();
         let mut y = PROPVARIANT::default();
         if writer.GetMetadataByName(PIXEL_X_QUERY, &mut x).is_ok()
             && writer.GetMetadataByName(PIXEL_Y_QUERY, &mut y).is_ok()
         {
-            // 型（SHORT / LONG）は元のまま、値だけを入れ替える。
+            // Keep the types (SHORT / LONG) as they are and swap only the values.
             let swapped = writer
                 .SetMetadataByName(PIXEL_X_QUERY, &y)
                 .and_then(|()| writer.SetMetadataByName(PIXEL_Y_QUERY, &x));
             if let Err(e) = swapped {
-                log::warn!("EXIF の画素寸法を入れ替えられませんでした: {e}");
+                log::warn!("could not swap the EXIF pixel dimensions: {e}");
             }
         }
     }
 }
 
-/// 可逆な形式（PNG / BMP）を、画素を回して同じ形式で書き直す。
+/// Rewrites a lossless format (PNG / BMP) in the same format by rotating the pixels.
 unsafe fn rotate_pixels(
     factory: &IWICImagingFactory,
     frame: &IWICBitmapFrameDecode,
     container: &GUID,
     turn: QuarterTurn,
 ) -> windows::core::Result<Encoded> {
-    // SAFETY: COM 呼び出し。
+    // SAFETY: a COM call.
     unsafe {
         let rotator = factory.CreateBitmapFlipRotator()?;
         rotator.Initialize(frame, transform_of(turn))?;
@@ -363,8 +376,9 @@ unsafe fn rotate_pixels(
         let source_format = frame.GetPixelFormat()?;
         let mut format = source_format;
         target.SetPixelFormat(&mut format)?;
-        // エンコーダーが元の画素形式を書けないと、別の形式へ置き換えて返す（`WriteSource` は
-        // 変換して書く）。画素の表現が変わり「そのまま回した」と言えなくなるので回さない。
+        // If the encoder cannot write the original pixel format, it substitutes another format and
+        // returns it (`WriteSource` converts and writes). The representation of the pixels would
+        // change and it could no longer be said to be "rotated as it is", so do not rotate.
         if format != source_format {
             return Ok(Encoded::Unsupported);
         }
@@ -387,13 +401,14 @@ unsafe fn rotate_pixels(
     }
 }
 
-/// カラープロファイル（PNG の iCCP 等）を引き継ぐ。無い・写せないなら何もしない。
+/// Carries over the color profile (iCCP of PNG, etc.). If there is none or it cannot be copied, it
+/// does nothing.
 unsafe fn copy_color_contexts(
     factory: &IWICImagingFactory,
     frame: &IWICBitmapFrameDecode,
     target: &IWICBitmapFrameEncode,
 ) {
-    // SAFETY: COM 呼び出し。`contexts` は `count` 個ちょうど。
+    // SAFETY: a COM call. `contexts` has exactly `count` entries.
     unsafe {
         let mut count = 0u32;
         if frame.GetColorContexts(&mut [], &mut count).is_err() || count == 0 {

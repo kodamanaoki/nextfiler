@@ -1,10 +1,10 @@
-//! システムイメージリストのアイコン索引を Win32 シェル API から解決する。
+//! Resolves the icon index of the system image list from the Win32 shell API.
 //!
-//! `SHGetFileInfoW` / `SHParseDisplayName` を用いてファイル・仮想パスの `iIcon`
-//! （システムイメージリストのインデックス）を返す。UI 部品は持たず OS 機能への
-//! 接続のみを担うため presentation ではなく infrastructure に置く。可視範囲ロール
-//! 解決の具体実装 [`DefaultRoleResolver`] も、application の [`RoleResolver`] trait を
-//! 実装する Win32 バックエンドとして同居させる。
+//! Returns the `iIcon` (the index into the system image list) of a file or virtual path by using
+//! `SHGetFileInfoW` / `SHParseDisplayName`. It has no UI parts and only connects to OS functions,
+//! so it is placed in infrastructure rather than presentation. The concrete implementation of
+//! visible-range role resolution, [`DefaultRoleResolver`], also lives here as a Win32 backend that
+//! implements the application's [`RoleResolver`] trait.
 
 use crate::application::icon_tuning::IconTuning;
 use crate::application::item_model::IconRef;
@@ -22,11 +22,11 @@ use windows::Win32::UI::Shell::{
 };
 use windows::core::PCWSTR;
 
-/// `SHGFI_OVERLAYINDEX` を付けたときに `SHFILEINFOW::iIcon` を分解する（#898）。
+/// Splits `SHFILEINFOW::iIcon` when `SHGFI_OVERLAYINDEX` was given (#898).
 ///
-/// シェルは 1 つの `iIcon` に「本体アイコン索引（下位 24bit）」と「オーバーレイ索引
-/// （上位 8bit）」を詰めて返す。ビュー側の `CUSTOM_ICON_BASE`（`1 << 24`）が上位側と
-/// 重なるため、ここで必ず分解してから持ち回る。
+/// The shell packs "the base icon index (low 24 bits)" and "the overlay index (high 8 bits)" into
+/// one `iIcon`. `CUSTOM_ICON_BASE` (`1 << 24`) on the view side overlaps the high side, so it must
+/// always be split here before being carried around.
 fn split_overlay(raw: i32) -> IconRef {
     IconRef {
         index: raw & 0x00FF_FFFF,
@@ -34,22 +34,24 @@ fn split_overlay(raw: i32) -> IconRef {
     }
 }
 
-/// 索引とオーバーレイの両方を得るための `SHGetFileInfoW` フラグ（#898）。
+/// The `SHGetFileInfoW` flags for obtaining both the index and the overlay (#898).
 ///
-/// **`SHGFI_OVERLAYINDEX` は `SHGFI_ICON` と併用しないと効かない。** 実測（2026-07-29,
-/// `.lnk` に対して）で、`SHGFI_SYSICONINDEX | SHGFI_OVERLAYINDEX` だけだと `iIcon` は
-/// `0x00000032`（オーバーレイ 0）だが、`SHGFI_ICON` を足すと `0x02000032`（オーバーレイ 2
-/// ＝リンクの矢印）になった。MSDN の「requires that SHGFI_ICON be set as well」は正しい。
+/// **`SHGFI_OVERLAYINDEX` does not work unless it is used together with `SHGFI_ICON`.** Measured
+/// (2026-07-29, on a `.lnk`): with `SHGFI_SYSICONINDEX | SHGFI_OVERLAYINDEX` alone, `iIcon` was
+/// `0x00000032` (overlay 0), but adding `SHGFI_ICON` gave `0x02000032` (overlay 2 = the link
+/// arrow). The MSDN statement "requires that SHGFI_ICON be set as well" is correct.
 ///
-/// 代償として実 `HICON` も生成されるため、呼び出し側は必ず `DestroyIcon` する
-/// （[`icon_ref_from`] が担当）。この取得はロール解決ジョブ＝背景スレッドで走る。
+/// As a cost a real `HICON` is also created, so the caller must always `DestroyIcon` it
+/// ([`icon_ref_from`] does that). This acquisition runs in the role resolution job = a background
+/// thread.
 const ICON_QUERY_FLAGS: windows::Win32::UI::Shell::SHGFI_FLAGS =
     windows::Win32::UI::Shell::SHGFI_FLAGS(
         SHGFI_SYSICONINDEX.0 | SHGFI_SMALLICON.0 | SHGFI_OVERLAYINDEX.0 | SHGFI_ICON.0,
     );
 
-/// [`ICON_QUERY_FLAGS`] で埋めた `SHFILEINFOW` から [`IconRef`] を作り、副産物の `HICON` を
-/// 解放する。`hIcon` を捨てないとロール解決のたびにアイコンハンドルがリークする。
+/// Builds an [`IconRef`] from a `SHFILEINFOW` filled with [`ICON_QUERY_FLAGS`], and releases the
+/// byproduct `HICON`. If `hIcon` were not discarded, an icon handle would leak on every role
+/// resolution.
 unsafe fn icon_ref_from(shfi: &SHFILEINFOW) -> IconRef {
     if !shfi.hIcon.is_invalid() {
         unsafe {
@@ -59,11 +61,12 @@ unsafe fn icon_ref_from(shfi: &SHFILEINFOW) -> IconRef {
     split_overlay(shfi.iIcon)
 }
 
-/// クラウド FS (SharePoint/OneDrive) など実ファイルが存在しない場合のアイコン取得。
+/// Acquires an icon when no real file exists, as with a cloud file system (SharePoint/OneDrive).
 ///
-/// `SHGFI_USEFILEATTRIBUTES` フラグにより、ファイルシステムへのアクセスなしに
-/// ファイル名の拡張子とファイル属性だけからシステムイメージリストのインデックスを返す。
-/// 実体を見ないためシェルのオーバーレイ（#898）は付き得ず、`SHGFI_OVERLAYINDEX` も付けない。
+/// With the `SHGFI_USEFILEATTRIBUTES` flag, it returns the index into the system image list from
+/// only the file name's extension and the file attributes, without accessing the file system.
+/// The real entity is not looked at, so a shell overlay (#898) cannot be attached, and
+/// `SHGFI_OVERLAYINDEX` is not given either.
 pub fn get_file_icon_index_virtual(file_type: &FileType, name: &str) -> i32 {
     unsafe {
         let mut shfi: SHFILEINFOW = std::mem::zeroed();
@@ -93,9 +96,9 @@ pub fn get_file_icon_index_virtual(file_type: &FileType, name: &str) -> i32 {
     }
 }
 
-/// 列挙直後の仮アイコン（フォルダー/ファイル）。可視範囲ロール解決完了までの
-/// プレースホルダとして `pane_controller` / `tree_controller` から使う。
-/// 起動時に 1 回だけ `SHGetFileInfoW(SHGFI_USEFILEATTRIBUTES)` を呼んで保持する。
+/// The provisional icon (folder/file) right after listing. It is used from `pane_controller` /
+/// `tree_controller` as a placeholder until visible-range role resolution completes.
+/// `SHGetFileInfoW(SHGFI_USEFILEATTRIBUTES)` is called only once at startup and the result is kept.
 pub fn placeholder_icon_index(file_type: &FileType) -> i32 {
     use std::sync::OnceLock;
     static FOLDER: OnceLock<i32> = OnceLock::new();
@@ -107,21 +110,23 @@ pub fn placeholder_icon_index(file_type: &FileType) -> i32 {
     }
 }
 
-/// 実在パスのアイコン参照を取得する。`SHGFI_OVERLAYINDEX` を併せて指定し、シェルが付ける
-/// オーバーレイ（ショートカットの矢印・同期状態バッジ等）の索引も取り出す（#898）。
+/// Acquires the icon reference of an existing path. `SHGFI_OVERLAYINDEX` is specified as well, to
+/// also take out the index of the overlay the shell attaches (the shortcut arrow, a sync state
+/// badge, etc.) (#898).
 ///
-/// **モジュール外へは出さない（#1374）。** 実パスをシェルへ渡す＝ネットワーク越しなら秒級に
-/// なりうる唯一の入口なので、外からは必ずチューニング判定を通る [`resolve_icon`] を呼ばせる。
-/// `pub` に戻すと、取得経路を 1 つ足すたびに「簡易モードが効かない経路」が静かに増える
-/// （入口ごとのガードは入口を足すと再発する, #1274）。
+/// **It is not exposed outside the module (#1374).** Passing a real path to the shell = the only
+/// entry point that can take seconds over a network, so callers from outside must call
+/// [`resolve_icon`], which always goes through the tuning decision. If it were made `pub` again,
+/// each time an acquisition route is added, routes where "the simplified mode does not take effect"
+/// would silently increase (a guard per entry point recurs when an entry point is added, #1274).
 fn get_file_icon(path: &Path) -> IconRef {
     unsafe {
         let path_str = path.to_string_lossy().to_string();
         let path_hstring = windows::core::HSTRING::from(&path_str);
 
         if VirtualPath::is_shell_parsing_name(&path_str) {
-            // シェルパーシング名（::{GUID}）はファイルシステム上に存在しないため、
-            // SHParseDisplayName で PIDL を取得してから SHGFI_PIDL 経由でアイコンを取得する
+            // A shell parsing name (::{GUID}) does not exist on the file system, so obtain a PIDL
+            // with SHParseDisplayName and then acquire the icon via SHGFI_PIDL
             let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
             if SHParseDisplayName(PCWSTR(path_hstring.as_ptr()), None, &mut pidl, 0, None).is_ok()
                 && !pidl.is_null()
@@ -153,17 +158,18 @@ fn get_file_icon(path: &Path) -> IconRef {
     }
 }
 
-/// アイコン 1 件を解決する。**アプリ内のアイコン取得はすべてここを通る**（#1374）。
+/// Resolves one icon. **Every icon acquisition in the app goes through here** (#1374).
 ///
-/// `is_virtual` はパスの性質からくる「実パスをシェルへ渡せない／渡してはいけない」
-/// （クラウド URL・WSL 共有ルート・アーカイブ内。[`resolves_as_virtual`] が決める）で、
-/// `tuning` は利用者の設定からくる「渡さないほうが速い」。前者は真なら無条件、後者は
-/// [`IconTuning::simplifies`] が決める。どちらでも同じ簡易アイコン
-/// （[`get_file_icon_index_virtual`]）へ落ちる。
+/// `is_virtual` comes from the nature of the path: "a real path cannot / must not be passed to the
+/// shell" (cloud URL, WSL share root, inside an archive; decided by [`resolves_as_virtual`]), and
+/// `tuning` comes from the user's settings: "it is faster not to pass it". The former is
+/// unconditional when true, and the latter is decided by [`IconTuning::simplifies`]. Either way it
+/// falls to the same simplified icon ([`get_file_icon_index_virtual`]).
 ///
-/// 通常取得に掛かった時間はここで [`IconTuning::note_elapsed`] へ渡す。**UI スレッドからの
-/// 呼び出しでも渡す**——その 1 件は既に待ってしまっているが、同じボリュームの**次の 1 件**を
-/// 止められる（背景ワーカーが学習するまで待たない）。
+/// The time a normal acquisition took is passed to [`IconTuning::note_elapsed`] here. **It is
+/// passed for calls from the UI thread too** — that one item has already been waited for, but the
+/// **next one** on the same volume can be stopped (without waiting for the background worker to
+/// learn).
 ///
 /// [`resolves_as_virtual`]: crate::presentation::windows::window_state::roles_controller::resolves_as_virtual
 pub fn resolve_icon(
@@ -182,13 +188,15 @@ pub fn resolve_icon(
     icon
 }
 
-/// 既定の [`RoleResolver`]。`SHGetFileInfoW` を用いてアイコン索引を解決する Win32
-/// バックエンド。`RoleResolveJob` から呼び出され、UI スレッドへの通知は別経路
-/// (`RoleResolvedNotifier`) を介して行う。将来 `RoleKind::Thumbnail` などを追加する際も
-/// Win32/シェル API への接続として本モジュールで実装する（#534 サムネイル基盤と整合）。
+/// The default [`RoleResolver`]. A Win32 backend that resolves the icon index using
+/// `SHGetFileInfoW`. It is called from `RoleResolveJob`, and the notification to the UI thread goes
+/// through another route (`RoleResolvedNotifier`). When `RoleKind::Thumbnail` etc. are added in the
+/// future, they too will be implemented in this module as connections to the Win32/shell API
+/// (consistent with the thumbnail foundation of #534).
 ///
-/// アイコン取得のチューニング（#1374）は解決器が保持する。ビュー単位の設定（アイコンサイズ段
-/// #883）と違ってアプリ全体で 1 つなので、1 件ごとの [`RoleItem`] ではなくここに載せてよい。
+/// The tuning of icon acquisition (#1374) is held by the resolver. Unlike per-view settings (the
+/// icon size tier, #883) it is one for the whole app, so it may be carried here rather than in each
+/// [`RoleItem`].
 #[derive(Default)]
 pub struct DefaultRoleResolver {
     tuning: IconTuning,
@@ -211,18 +219,20 @@ impl RoleResolver for DefaultRoleResolver {
         );
         match kind {
             RoleKind::Icon => Ok(RoleValue::Icon(icon)),
-            // 既定リゾルバはアイコン索引専用。サムネイル生成は Phase 2 の `ThumbnailResolver`
-            // (`IShellItemImageFactory`) が担当し、投入は kind で resolver を選び分ける（#534）。
-            // #534 のサムネイルゲートは既定 OFF のため通常ここへ Thumbnail は来ないが、万一
-            // 到達した場合はアイコンへフォールバックする。
+            // The default resolver is dedicated to the icon index. Thumbnail generation is handled
+            // by the Phase 2 `ThumbnailResolver` (`IShellItemImageFactory`), and submission chooses
+            // the resolver by kind (#534). The thumbnail gate of #534 is OFF by default, so a
+            // Thumbnail does not normally come here, but if one does arrive it falls back to the
+            // icon.
             RoleKind::Thumbnail => Ok(RoleValue::Icon(icon)),
-            // クラウド同期状態（#1105）は `SyncStatusResolver` の担当。選択配線上ここへは来ないが、
-            // 万一届いたらアイコンではなく「状態なし」で返す（列に無関係な値を載せない）。
+            // The cloud sync state (#1105) is handled by `SyncStatusResolver`. It does not come
+            // here given the selection wiring, but if one does arrive it is returned as "no state"
+            // rather than an icon (an unrelated value is not put in the column).
             RoleKind::SyncStatus => Ok(RoleValue::SyncStatus(None)),
-            // Zone.Identifier のゾーン（#1373）は `ZoneIdResolver` の担当。選択配線上ここへは
-            // 来ないが、万一届いたら「状態なし」で返す。
+            // The Zone.Identifier zone (#1373) is handled by `ZoneIdResolver`. It does not come
+            // here given the selection wiring, but if one does arrive it is returned as "no state".
             RoleKind::ZoneId => Ok(RoleValue::ZoneId(None)),
-            // メタデータ（#1385）は `MetadataResolver` の担当。ここへ来たら「値なし」。
+            // The metadata (#1385) is handled by `MetadataResolver`. If it comes here, "no value".
             RoleKind::Metadata => Ok(RoleValue::Metadata(None)),
         }
     }
@@ -232,13 +242,14 @@ impl RoleResolver for DefaultRoleResolver {
 mod tests {
     use super::*;
 
-    /// ビューがカスタム（SVG）イメージリストの目印に使う値。生の `iIcon` を分解せずに
-    /// 持ち回ると、この値とオーバーレイ索引 1 が区別できなくなる（#898）。
+    /// The value the view uses as the marker of the custom (SVG) image list. If the raw `iIcon`
+    /// were carried around without splitting, this value and overlay index 1 could not be told
+    /// apart (#898).
     const CUSTOM_ICON_BASE: i32 = 1 << 24;
 
     #[test]
     fn split_overlay_keeps_plain_index_untouched() {
-        // オーバーレイが無い（上位 8bit が 0）なら索引はそのまま、overlay は 0。
+        // With no overlay (the high 8 bits are 0), the index is kept as it is and overlay is 0.
         assert_eq!(split_overlay(0), IconRef::plain(0));
         assert_eq!(split_overlay(12), IconRef::plain(12));
         assert_eq!(split_overlay(0x00FF_FFFF), IconRef::plain(0x00FF_FFFF));
@@ -246,7 +257,7 @@ mod tests {
 
     #[test]
     fn split_overlay_extracts_upper_eight_bits() {
-        // ショートカットの矢印のようなオーバーレイは上位 8bit に載って返る。
+        // An overlay such as the shortcut arrow comes back in the high 8 bits.
         assert_eq!(
             split_overlay(12 | (2 << 24)),
             IconRef {
@@ -254,7 +265,8 @@ mod tests {
                 overlay: 2
             }
         );
-        // オーバーレイ索引は 1..=15 だが、上位 8bit 全体を受けても壊れない。
+        // Overlay indexes are 1..=15, but it does not break even when the whole high 8 bits are
+        // received.
         assert_eq!(
             split_overlay(7 | (15 << 24)),
             IconRef {
@@ -266,9 +278,9 @@ mod tests {
 
     #[test]
     fn split_overlay_disambiguates_custom_icon_base() {
-        // 生の `iIcon` のままだと「オーバーレイ索引 1」がカスタムアイコンの目印
-        // （`CUSTOM_ICON_BASE`）と同じ値になり、描画時に別のイメージリストを引いてしまう。
-        // 分解して初めて両者を区別できる。
+        // With the raw `iIcon`, "overlay index 1" would have the same value as the custom icon
+        // marker (`CUSTOM_ICON_BASE`), and drawing would pull from a different image list. The two
+        // can be told apart only after splitting.
         let raw = CUSTOM_ICON_BASE; // = 0 | (1 << 24)
         assert_eq!(
             split_overlay(raw),

@@ -1,7 +1,8 @@
-//! アイテム状態オーバーレイ（#479）の提供元の具体実装。
+//! Concrete implementations of the providers for the item-state overlay (#479).
 //!
-//! [`OverlayProvider`](crate::application::overlay_provider::OverlayProvider) の実装はいずれも
-//! OS・外部コマンド・ネットワークへの接続を伴うため infrastructure に置く。登録は
-//! `WindowServices` の初期化で行い、ビューはレジストリ越しにしか触らない。
+//! Every implementation of
+//! [`OverlayProvider`](crate::application::overlay_provider::OverlayProvider) involves the OS, an
+//! external command or a network connection, so they live in infrastructure. They are registered
+//! when `WindowServices` is initialized, and the view touches them only through the registry.
 
 pub mod git_status;

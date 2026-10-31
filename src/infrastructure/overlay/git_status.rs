@@ -1,30 +1,34 @@
-//! Git 作業ツリーの状態を返す [`OverlayProvider`]（#479）。Dolphin の Git プラグイン相当。
+//! An [`OverlayProvider`] that returns the state of a Git working tree (#479). The equivalent of
+//! Dolphin's Git plugin.
 //!
-//! 1 ディレクトリにつき `git` を 2 回起動する（リポジトリの根を引く `rev-parse` と、状態を
-//! 読む `status`）。どちらも [`OverlayProvider::begin`] の中＝**UI スレッド以外**で走る。
+//! For each directory it launches `git` twice (`rev-parse` to find the root of the repository, and
+//! `status` to read the state). Both run inside [`OverlayProvider::begin`] = **off the UI thread**.
 //!
-//! # 決めごと
+//! # Decisions
 //!
-//! - **`--porcelain=v1 -z`**。`-z` を付けると NUL 区切りになり、パスの引用・エスケープが
-//!   一切行われない。`-z` 無しでは非 ASCII や空白を含む名前が `"..."` で括られて `\303\251`
-//!   のような 8 進エスケープになり、日本語のファイル名がまるごと一致しなくなる。
-//! - **`--no-optional-locks`**。`git status` は既定でインデックスの更新（stat 情報の書き戻し）を
-//!   試み、`.git/index.lock` を取る。一覧を眺めるたびにそれをやると、利用者が別のシェルで
-//!   実行した git と競合しうる。読むだけなので任意ロックは外す。
-//! - **`-- .`** で対象を今のディレクトリ配下へ絞る。巨大なリポジトリの深い場所を開いたときに、
-//!   無関係な差分まで数える必要が無い。
-//! - **子ディレクトリの状態は畳んで親へ出す。** `src/a.rs` が変更されていてリポジトリの根を
-//!   開いているなら、`src` フォルダーに「変更あり」を出す（Dolphin と同じ）。畳まないと、
-//!   フォルダーを開くまで中に変更があることが分からない。
+//! - **`--porcelain=v1 -z`**. With `-z` the output is NUL-separated and no quoting or escaping of
+//!   paths happens at all. Without `-z`, a name that contains non-ASCII characters or whitespace is
+//!   enclosed in `"..."` and becomes an octal escape like `\303\251`, and Japanese file names would
+//!   not match at all.
+//! - **`--no-optional-locks`**. By default `git status` tries to update the index (writing stat
+//!   information back) and takes `.git/index.lock`. Doing that every time a list is viewed could
+//!   conflict with a git the user runs in another shell. This only reads, so the optional lock is
+//!   dropped.
+//! - **`-- .`** narrows the target to under the current directory. When a deep place in a huge
+//!   repository is opened, there is no need to count unrelated differences.
+//! - **The state of a child directory is folded up into the parent.** If `src/a.rs` is changed and
+//!   the root of the repository is open, the `src` folder shows "changed" (the same as Dolphin).
+//!   Without folding, you would not know there is a change inside until you open the folder.
 //!
-//! # パスの突き合わせ
+//! # Matching paths
 //!
-//! `--porcelain` が返すパスは**リポジトリの根からの相対**で、区切りは `/`。一覧の
-//! [`FileItem::path`] は列挙が返した実際のパス（Windows なので `\`）。そのままでは
-//! `HashMap<PathBuf, _>` で引けない（`Path` の比較は区切りを同一視するが、**ハッシュは
-//! バイト列**なので `C:/a/b` と `C:\a\b` は別キーになる）。加えて Windows のファイル名は
-//! 大文字小文字を区別せず、git はコミット時の綴りを返す。そこで両側を
-//! [`to_slash_lower`]（`/` 区切り・小文字）へ通した文字列をキーにする。
+//! The paths `--porcelain` returns are **relative to the root of the repository** and separated by
+//! `/`. [`FileItem::path`] of the list is the real path the listing returned (`\`, because this is
+//! Windows). As it is, it cannot be looked up in a `HashMap<PathBuf, _>` (the comparison of `Path`
+//! treats separators as the same, but **the hash is of the byte sequence**, so `C:/a/b` and
+//! `C:\a\b` are different keys). In addition, Windows file names are case-insensitive, and git
+//! returns the spelling at commit time. So both sides are passed through [`to_slash_lower`]
+//! (`/`-separated, lowercase) and the resulting string is used as the key.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -37,12 +41,12 @@ use crate::domain::file_system::FileItem;
 use crate::domain::overlay_state::OverlayState;
 use crate::domain::virtual_path::VirtualPath;
 
-/// コンソールウィンドウを出さずに子プロセスを起動する（`CREATE_NO_WINDOW`）。
+/// Launches the child process without showing a console window (`CREATE_NO_WINDOW`).
 ///
-/// これが無いと、フォルダーを開くたびに黒いコンソールが一瞬ちらつく。
+/// Without it, a black console flickers for a moment every time a folder is opened.
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-/// Git 作業ツリーの状態を返すプロバイダー。
+/// The provider that returns the state of a Git working tree.
 #[derive(Debug, Default)]
 pub struct GitStatusProvider;
 
@@ -57,19 +61,22 @@ impl OverlayProvider for GitStatusProvider {
         "git"
     }
 
-    /// 右下。シェル由来のオーバーレイ（#898）はベースアイコンの左下へ合成されるので重ならない。
+    /// Bottom right. The shell-derived overlay (#898) is composited at the bottom left of the base
+    /// icon, so they do not overlap.
     fn corner(&self) -> OverlayCorner {
         OverlayCorner::BottomRight
     }
 
     fn begin(&self, dir: &VirtualPath) -> Result<Option<Box<dyn OverlaySession>>, AppError> {
-        // ローカルの実パスだけが対象。クラウド・アーカイブ内・疑似 FS には作業ツリーが無い。
+        // Only real local paths are targets. Cloud, inside an archive and pseudo file systems have
+        // no working tree.
         let Some(path) = dir.as_physical_path() else {
             return Ok(None);
         };
         let Some(root) = repo_root(path) else {
-            // git が無い／リポジトリではない。どちらも「対象外」で、エラーにはしない
-            // （非 Git フォルダーを開くたびに警告が出ると、本物の失敗が埋もれる）。
+            // There is no git, or this is not a repository. Both are "out of scope" and are not
+            // errors (if a warning appeared every time a non-Git folder was opened, real failures
+            // would be buried).
             return Ok(None);
         };
         let Some(output) = run_git(path, &["status", "--porcelain=v1", "-z", "--", "."]) else {
@@ -82,7 +89,7 @@ impl OverlayProvider for GitStatusProvider {
     }
 }
 
-/// 1 ディレクトリぶんの状態表。キーは [`to_slash_lower`] を通したフルパス。
+/// The state table for one directory. The key is the full path passed through [`to_slash_lower`].
 struct GitStatusSession {
     states: HashMap<String, OverlayState>,
 }
@@ -93,7 +100,8 @@ impl OverlaySession for GitStatusSession {
     }
 }
 
-/// `path` を含むリポジトリの作業ツリーの根。git が無い・リポジトリでないなら `None`。
+/// The root of the working tree of the repository that contains `path`. `None` if there is no git
+/// or it is not a repository.
 fn repo_root(path: &Path) -> Option<String> {
     let output = run_git(path, &["rev-parse", "--show-toplevel"])?;
     let root = String::from_utf8_lossy(&output).trim().to_string();
@@ -103,11 +111,11 @@ fn repo_root(path: &Path) -> Option<String> {
     Some(to_slash_lower(Path::new(&root)))
 }
 
-/// `git` を `dir` で実行し、成功時のみ標準出力を返す。
+/// Runs `git` in `dir` and returns standard output only on success.
 ///
-/// 失敗（git が無い・リポジトリでない・その他のエラー）はすべて `None`。呼び出し側が
-/// 「対象外」と「実行できない」を区別する必要がある箇所だけ、事前の `rev-parse` の結果で
-/// 切り分ける。
+/// Every failure (no git, not a repository, any other error) is `None`. Only where the caller needs
+/// to tell "out of scope" from "cannot run" is it separated, by the result of the preceding
+/// `rev-parse`.
 fn run_git(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
     #[cfg(windows)]
     use std::os::windows::process::CommandExt;
@@ -123,16 +131,18 @@ fn run_git(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
     Some(output.stdout)
 }
 
-/// `git status --porcelain=v1 -z` の出力を `(リポジトリ根からの相対パス, 状態)` の列にする。
+/// Turns the output of `git status --porcelain=v1 -z` into a sequence of `(path relative to the
+/// repository root, state)`.
 ///
-/// `-z` の 1 エントリは `XY<空白><パス>\0`。リネーム/コピー（`R` / `C`）だけは続けて
-/// **移動元のパス**がもう 1 フィールド入るので、読み飛ばす（読み飛ばさないと移動元の
-/// パスを次のエントリの状態文字列として解釈し、そこから先が総崩れになる）。
+/// One entry of `-z` is `XY<space><path>\0`. Only for a rename/copy (`R` / `C`) is one more field,
+/// the **source path**, included right after, so it is skipped (if it were not skipped, the source
+/// path would be interpreted as the state string of the next entry and everything after it would
+/// collapse).
 fn parse_porcelain_z(out: &[u8]) -> Vec<(String, OverlayState)> {
     let mut result = Vec::new();
     let mut fields = out.split(|&b| b == 0).filter(|f| !f.is_empty());
     while let Some(field) = fields.next() {
-        // `XY` + 空白 + パス。3 バイト未満は壊れた行として捨てる。
+        // `XY` + space + path. Anything under 3 bytes is dropped as a broken line.
         if field.len() < 4 {
             continue;
         }
@@ -140,7 +150,7 @@ fn parse_porcelain_z(out: &[u8]) -> Vec<(String, OverlayState)> {
         let y = field[1] as char;
         let path = String::from_utf8_lossy(&field[3..]).to_string();
         if x == 'R' || x == 'C' {
-            // 移動元パスのフィールドを読み飛ばす。
+            // Skip the field of the source path.
             let _ = fields.next();
         }
         if let Some(state) = classify(x, y) {
@@ -150,10 +160,11 @@ fn parse_porcelain_z(out: &[u8]) -> Vec<(String, OverlayState)> {
     result
 }
 
-/// porcelain v1 の `XY` を状態へ写す。`None` は「バッジを出さない」。
+/// Maps the `XY` of porcelain v1 to a state. `None` means "show no badge".
 ///
-/// 判定順が意味を持つ: 未解決（`U` を含む・`AA` / `DD`）が最優先で、次に未追跡、次に削除。
-/// 逆順にすると、衝突中のファイルが単なる「変更あり」に見える。
+/// The order of the checks matters: unresolved (containing `U`, `AA` / `DD`) comes first, then
+/// untracked, then deleted. In the reverse order, a file in conflict would look like a mere
+/// "changed".
 fn classify(x: char, y: char) -> Option<OverlayState> {
     if x == '?' && y == '?' {
         return Some(OverlayState::Untracked);
@@ -173,23 +184,26 @@ fn classify(x: char, y: char) -> Option<OverlayState> {
     Some(OverlayState::Modified)
 }
 
-/// リポジトリ根からの相対パス列を、**今開いているディレクトリの直下の項目**へ畳む。
+/// Folds the sequence of paths relative to the repository root into **the items directly under the
+/// directory that is open now**.
 ///
-/// `dir` より深いエントリ（`src/net/http.rs`）は、`dir` の直下にある要素（`src`）の状態として
-/// 数える。同じ要素に複数の状態が集まったら [`priority`] の高い方を採る。
+/// An entry deeper than `dir` (`src/net/http.rs`) is counted as the state of the element directly
+/// under `dir` (`src`). When several states gather on the same element, the one with the higher
+/// [`priority`] is taken.
 fn fold_to_directory(
     entries: &[(String, OverlayState)],
     root: &str,
     dir: &Path,
 ) -> HashMap<String, OverlayState> {
     let dir_key = to_slash_lower(dir);
-    // `dir` のリポジトリ根からの相対位置。根そのものなら空。
+    // The position of `dir` relative to the repository root. Empty for the root itself.
     let dir_rel = if dir_key == root {
         String::new()
     } else if let Some(rest) = dir_key.strip_prefix(&format!("{root}/")) {
         format!("{rest}/")
     } else {
-        // `-C dir` で得た根なので通常は起こらない（シンボリックリンク経由等の保険）。
+        // The root was obtained with `-C dir`, so this does not normally happen (insurance for
+        // cases such as going through a symbolic link).
         return HashMap::new();
     };
 
@@ -197,9 +211,10 @@ fn fold_to_directory(
     for (rel, state) in entries {
         let lower = rel.to_lowercase();
         let Some(under) = lower.strip_prefix(dir_rel.as_str()) else {
-            continue; // `-- .` で絞っているので通常は来ない。
+            continue; // Narrowed with `-- .`, so this does not normally come.
         };
-        // 直下の要素名。未追跡ディレクトリは `sub/` の形で来るので、末尾の `/` も切れる。
+        // The name of the element directly under. An untracked directory comes in the form `sub/`,
+        // so the trailing `/` is cut off too.
         let segment = under.split('/').next().unwrap_or_default();
         if segment.is_empty() {
             continue;
@@ -216,10 +231,11 @@ fn fold_to_directory(
     out
 }
 
-/// 1 つの項目に複数の状態が集まったときの優先度（大きい方を出す）。
+/// The priority when several states gather on one item (the larger one is shown).
 ///
-/// フォルダーの中に「衝突 1 件・変更 10 件」があるとき、出すべきは衝突。**未追跡が最下位**なのは、
-/// 追跡下のファイルに起きた変化のほうが利用者の関心が高いため。
+/// When a folder contains "1 conflict and 10 changes", the conflict is what should be shown.
+/// **Untracked is the lowest** because a change that happened to a tracked file is of more interest
+/// to the user.
 fn priority(state: OverlayState) -> u8 {
     match state {
         OverlayState::Conflict => 4,
@@ -230,14 +246,16 @@ fn priority(state: OverlayState) -> u8 {
     }
 }
 
-/// パスを「`/` 区切り・小文字・末尾の区切り無し」へ正規化する。
+/// Normalizes a path to "`/`-separated, lowercase, no trailing separator".
 ///
-/// git の出力（`/` 区切り・コミット時の綴り）と列挙が返すパス（`\` 区切り・実際の綴り）を
-/// 同じ土俵へ載せるための唯一の関数。**両側が必ずここを通ること**が突き合わせの前提で、
-/// 片側だけ変えると全項目が静かに一致しなくなる。
+/// The only function that puts git's output (`/`-separated, spelling at commit time) and the paths
+/// the listing returns (`\`-separated, real spelling) on the same footing. The premise of the
+/// matching is that **both sides always pass through here**; changing only one side makes every
+/// item silently stop matching.
 fn to_slash_lower(path: &Path) -> String {
     let text = path.to_string_lossy().replace('\\', "/").to_lowercase();
-    // `C:/` のようなドライブ直下は末尾の `/` を残すと `c:` + `//sub` になるため落とす。
+    // For something directly under a drive such as `C:/`, keeping the trailing `/` would give `c:`
+    // + `//sub`, so it is dropped.
     text.trim_end_matches('/').to_string()
 }
 
@@ -273,8 +291,8 @@ mod tests {
 
     #[test]
     fn rename_entries_consume_their_source_path() {
-        // `R` の直後のフィールドは移動元のパス。読み飛ばさないと、それを `XY` として
-        // 解釈した先が総崩れになる（次の本物のエントリが消える）。
+        // The field right after `R` is the source path. If it is not skipped, everything after it
+        // is interpreted as `XY` and collapses (the next real entry disappears).
         let out = z(&["R  new.txt", "old.txt", " M other.txt"]);
         let parsed = parse_porcelain_z(&out);
         assert_eq!(
@@ -288,7 +306,7 @@ mod tests {
 
     #[test]
     fn non_ascii_paths_survive_because_of_z() {
-        // `-z` があるので引用もエスケープも無い。日本語のファイル名がそのまま来る。
+        // With `-z` there is neither quoting nor escaping. Japanese file names come as they are.
         let out = z(&[" M 日本語 の名前.txt"]);
         assert_eq!(
             parse_porcelain_z(&out),
@@ -312,7 +330,7 @@ mod tests {
 
     #[test]
     fn the_strongest_state_wins_for_a_folder() {
-        // フォルダーの中に衝突が 1 件あるなら、変更が何件あっても衝突を出す。
+        // If a folder contains one conflict, show the conflict however many changes there are.
         let entries = vec![
             ("src/a.rs".to_string(), OverlayState::Modified),
             ("src/b.rs".to_string(), OverlayState::Conflict),
@@ -330,7 +348,7 @@ mod tests {
         ];
         let folded = fold_to_directory(&entries, "c:/repo", Path::new(r"C:\repo\src"));
         assert_eq!(folded.get("c:/repo/src/net"), Some(&OverlayState::Modified));
-        assert_eq!(folded.len(), 1, "別の枝まで拾っている");
+        assert_eq!(folded.len(), 1, "it picks up another branch too");
     }
 
     #[test]
@@ -342,8 +360,9 @@ mod tests {
 
     #[test]
     fn matching_ignores_separator_style_and_case() {
-        // git は `/` 区切り・コミット時の綴りを返し、列挙は `\` 区切り・実際の綴りを返す。
-        // 片側だけ正規化すると全項目が静かに一致しなくなる。
+        // git returns `/`-separated paths in the spelling at commit time, and the listing returns
+        // `\`-separated paths in the real spelling. Normalizing only one side makes every item
+        // silently stop matching.
         let entries = vec![("Src/Main.rs".to_string(), OverlayState::Modified)];
         let folded = fold_to_directory(&entries, "c:/repo", Path::new(r"C:\Repo"));
         let session = GitStatusSession { states: folded };
@@ -380,23 +399,29 @@ mod tests {
         let cloud = VirtualPath::OneDrive {
             url: "https://onedrive.live.com/Documents".to_string(),
         };
-        assert!(provider.begin(&cloud).expect("エラーにしない").is_none());
+        assert!(
+            provider
+                .begin(&cloud)
+                .expect("must not be an error")
+                .is_none()
+        );
     }
 
-    /// 実際の `git` に対して端から端まで通す。パーサの固定文字列テストは、**こちらの出力形式が
-    /// 想定どおりであること**を確かめないと意味が無い（`-z` の区切り・相対パスの基準・
-    /// 未追跡ディレクトリの畳み方は、いずれもここでしか検証できない）。
+    /// Runs end to end against a real `git`. The fixed-string tests of the parser are meaningless
+    /// unless they confirm **that the output format is as assumed** (the `-z` separators, the
+    /// base of relative paths and how untracked directories are folded can be verified only here).
     ///
-    /// CI（`windows-latest`）にも開発環境にも `git` は必ずある（本プロジェクト自体が git 管理）
-    /// ため、無ければ skip せず失敗させる——skip する作りにすると、`git` の呼び出し方を壊しても
-    /// 静かに緑のままになる。
+    /// `git` is always present in CI (`windows-latest`) and in the development environment (this
+    /// project itself is under git), so if it is missing the test fails instead of skipping —
+    /// if it were built to skip, it would stay silently green even after the way `git` is called
+    /// was broken.
     #[test]
     fn a_real_repository_reports_each_state() {
-        let repo = tempfile::tempdir().expect("一時ディレクトリ");
+        let repo = tempfile::tempdir().expect("temporary directory");
         let root = repo.path();
         let git = |args: &[&str]| {
             let out = run_git(root, args).unwrap_or_else(|| {
-                panic!("git {args:?} が失敗した（git が入っているか確認すること）")
+                panic!("git {args:?} failed (check that git is installed on this machine)")
             });
             String::from_utf8_lossy(&out).to_string()
         };
@@ -404,27 +429,28 @@ mod tests {
         git(&["init", "-q"]);
         git(&["config", "user.email", "t@example.com"]);
         git(&["config", "user.name", "t"]);
-        std::fs::write(root.join("tracked.txt"), b"one").expect("書き込み");
-        std::fs::write(root.join("doomed.txt"), b"two").expect("書き込み");
-        std::fs::create_dir(root.join("sub")).expect("作成");
-        std::fs::write(root.join("sub").join("deep.txt"), b"three").expect("書き込み");
+        std::fs::write(root.join("tracked.txt"), b"one").expect("write");
+        std::fs::write(root.join("doomed.txt"), b"two").expect("write");
+        std::fs::create_dir(root.join("sub")).expect("create");
+        std::fs::write(root.join("sub").join("deep.txt"), b"three").expect("write");
         git(&["add", "-A"]);
         git(&["commit", "-q", "-m", "init"]);
 
-        // 追跡済みの変更・削除・新規追加（index）・未追跡・子ディレクトリの変更。
-        std::fs::write(root.join("tracked.txt"), b"changed").expect("書き込み");
-        std::fs::remove_file(root.join("doomed.txt")).expect("削除");
-        std::fs::write(root.join("staged.txt"), b"new").expect("書き込み");
+        // A tracked change, a deletion, a new addition (index), an untracked file, and a change in
+        // a child directory.
+        std::fs::write(root.join("tracked.txt"), b"changed").expect("write");
+        std::fs::remove_file(root.join("doomed.txt")).expect("remove");
+        std::fs::write(root.join("staged.txt"), b"new").expect("write");
         git(&["add", "staged.txt"]);
-        std::fs::write(root.join("untracked.txt"), b"free").expect("書き込み");
-        std::fs::write(root.join("sub").join("deep.txt"), b"edited").expect("書き込み");
+        std::fs::write(root.join("untracked.txt"), b"free").expect("write");
+        std::fs::write(root.join("sub").join("deep.txt"), b"edited").expect("write");
 
         let provider = GitStatusProvider::new();
         let dir = VirtualPath::from_physical(root.to_path_buf());
         let session = provider
             .begin(&dir)
-            .expect("走査できること")
-            .expect("リポジトリとして認識されること");
+            .expect("must be scannable")
+            .expect("must be recognized as a repository");
 
         let item = |name: &str, is_dir: bool| {
             FileItem::new(
@@ -456,20 +482,25 @@ mod tests {
             session.state(&item("untracked.txt", false)),
             Some(OverlayState::Untracked)
         );
-        // 子ディレクトリの中の変更は、そのディレクトリの状態として出る。
+        // A change inside a child directory shows as the state of that directory.
         assert_eq!(
             session.state(&item("sub", true)),
             Some(OverlayState::Modified)
         );
     }
 
-    /// git 管理下でないフォルダーは「対象外」であってエラーではない。ここがエラーになると、
-    /// 普通のフォルダーを開くたびに警告ログが出る。
+    /// A folder not under git is "out of scope", not an error. If this became an error, a warning
+    /// log would appear every time an ordinary folder is opened.
     #[test]
     fn a_plain_folder_is_not_a_repository() {
-        let plain = tempfile::tempdir().expect("一時ディレクトリ");
+        let plain = tempfile::tempdir().expect("temporary directory");
         let provider = GitStatusProvider::new();
         let dir = VirtualPath::from_physical(plain.path().to_path_buf());
-        assert!(provider.begin(&dir).expect("エラーにしない").is_none());
+        assert!(
+            provider
+                .begin(&dir)
+                .expect("must not be an error")
+                .is_none()
+        );
     }
 }
