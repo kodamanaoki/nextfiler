@@ -1,13 +1,14 @@
-//! クロス FS のストリーミングコピーが reparse point を辿らないこと（#1516）。
+//! A cross-FS streaming copy does not follow a reparse point (#1516).
 //!
-//! ローカル→ローカルのコピー/移動は `IFileOperation` に委ねているので、この穴はローカル→
-//! クラウド / SFTP / FTP / WebDAV の自前コピー経路（`cross_fs_copy_items`）にしか無い。宛先を
-//! `MockFileSystem` にすれば実クラウドは要らず、**出所側だけ本物のローカル FS** にできる。
+//! Local-to-local copy/move is left to `IFileOperation`, so this hole exists only in the own copy
+//! route (`cross_fs_copy_items`) from local to cloud / SFTP / FTP / WebDAV. Making the destination
+//! a `MockFileSystem` removes the need for a real cloud and lets **only the source side be the
+//! real local FS**.
 //!
-//! 出所を本物にするのが要点である。ローカル FS はディレクトリのジャンクションを
-//! `FileType::Symlink` ではなく `FileType::Directory` + `FILE_ATTRIBUTE_REPARSE_POINT` として
-//! 返すため、`is_dir()` が true になって降りていく。モックで属性ビットを立てただけでは
-//! 「本当にそう列挙されるか」を確かめたことにならない。
+//! Making the source real is the point. The local FS returns a directory junction not as
+//! `FileType::Symlink` but as `FileType::Directory` + `FILE_ATTRIBUTE_REPARSE_POINT`, so
+//! `is_dir()` is true and it descends into it. Merely setting the attribute bit on a mock does
+//! not confirm "whether it really is enumerated that way".
 
 use super::super::{ItemOutcome, ItemOutcomeKind, cross_fs_copy_items};
 use crate::domain::error::AppError;
@@ -20,8 +21,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tempfile::TempDir;
 
-/// 宛先を出所と別インスタンスにして cross-FS 経路を強制するラッパー。
-/// `is_same_filesystem` はインスタンス同一性なので、別インスタンスなら必ず異 FS 扱いになる。
+/// A wrapper that makes the destination a separate instance from the source to force the
+/// cross-FS route. `is_same_filesystem` is instance identity, so a separate instance is always
+/// treated as a different FS.
 struct DestFs(Arc<MockFileSystem>);
 
 impl FileSystem for DestFs {
@@ -50,15 +52,18 @@ impl FileSystem for DestFs {
     }
 }
 
-/// 宛先ルート。`join_child` が絶対パスとして扱うよう、ドライブ付きにしておく。
+/// The destination root. It is given a drive so that `join_child` treats it as an absolute path.
 const DEST_ROOT: &str = "C:\\dest";
 
-/// 本物のローカル FS を出所、`MockFileSystem` を宛先にして `cross_fs_copy_items` を走らせる。
+/// Runs `cross_fs_copy_items` with the real local FS as the source and a `MockFileSystem` as the
+/// destination.
 ///
-/// **別スレッド + `recv_timeout` で囲む。** 走査ガードが無いと junction cycle を際限なく降り、
-/// 止まるのは `MAX_PATH` に当たったときだけ——という偶然の歯止めに頼った状態になる。歯止めが
-/// 効かない条件（起点が短い / 将来 `\\?\` 形式へ寄せる）へ回帰したとき、素直に呼んでいると
-/// テスト全体がハングして「落ちた」ではなく「終わらない」になり、CI で原因が読めない。
+/// **It is wrapped in a separate thread + `recv_timeout`.** Without the traversal guard it would
+/// descend a junction cycle endlessly and stop only when it hits `MAX_PATH` — a state relying on
+/// an accidental safeguard. If it regressed to a condition where that safeguard does not work
+/// (a short origin, or a future move toward the `\\?\` form), calling it naively would hang the
+/// whole test run, so it would be "never finishes" rather than "failed", and the cause could not
+/// be read in CI.
 fn copy_from_local(
     srcs: Vec<PathBuf>,
     dest: &Arc<MockFileSystem>,
@@ -93,12 +98,13 @@ fn copy_from_local(
     });
     let out = rx
         .recv_timeout(std::time::Duration::from_secs(secs))
-        .expect("コピーが返らない — reparse point を辿って junction cycle に入っている (#1516)");
+        .expect("the copy never returns: it follows a reparse point into a junction cycle (#1516)");
     handle.join().unwrap();
     out
 }
 
-/// 宛先に作られたディレクトリのパス一覧（`create_dir` の呼び出し記録）。
+/// The list of paths of directories created at the destination (the record of `create_dir`
+/// calls).
 fn created_dirs(dest: &MockFileSystem) -> Vec<PathBuf> {
     dest.get_calls()
         .into_iter()
@@ -109,7 +115,7 @@ fn created_dirs(dest: &MockFileSystem) -> Vec<PathBuf> {
         .collect()
 }
 
-/// 宛先へ書かれたファイルのうち、名前が `name` のものの件数。
+/// The number of files written to the destination whose name is `name`.
 fn written_named(dest: &MockFileSystem, name: &str) -> usize {
     dest.get_calls()
         .into_iter()
@@ -120,16 +126,18 @@ fn written_named(dest: &MockFileSystem, name: &str) -> usize {
         .count()
 }
 
-/// 配下にジャンクションを含むフォルダーのクロス FS コピー。
+/// A cross-FS copy of a folder that contains a junction below it.
 ///
-/// リンクの中へ降りないこと・リンク先の実体を二重に運ばないことの両方をここで固定する。
-/// `tree/loop` は `tree` 自身を指す（`C:\Users\<user>\Application Data` と同じ、自分の祖先を
-/// 指すジャンクション）ので、辿ると `tree/loop/loop/loop/…` と限りなく深くなる。
+/// This pins both that it does not descend into the link and that it does not carry the link
+/// target's entity twice. `tree/loop` points at `tree` itself (a junction pointing at its own
+/// ancestor, like `C:\Users\<user>\Application Data`), so following it goes endlessly deep as
+/// `tree/loop/loop/loop/…`.
 ///
-/// ガードを外した実測（#1516）では 42 階層降り、宛先に空フォルダーを 43 個作った末に
-/// `ERROR_PATH_NOT_FOUND` でジョブ全体が失敗した。キューが LIFO でリンクの側から降りるため、
-/// **`leaf.txt` は 1 バイトも書かれない**。だから「エラーで返ること」を期待値にしてはいけない
-/// ——降りていないことは宛先に作られたフォルダーで見る。
+/// In the measurement with the guard removed (#1516), it descended 42 levels, created 43 empty
+/// folders at the destination, and then the whole job failed with `ERROR_PATH_NOT_FOUND`. The
+/// queue is LIFO and descends from the link's side, so **not a single byte of `leaf.txt` is
+/// written**. Therefore "it returns with an error" must not be made the expected value — that it
+/// did not descend is checked by the folders created at the destination.
 #[test]
 fn a_junction_inside_the_tree_is_not_followed() {
     let temp = TempDir::new().expect("temp dir");
@@ -139,40 +147,42 @@ fn a_junction_inside_the_tree_is_not_followed() {
     make_junction(&tree.join("loop"), &tree);
 
     let dest = Arc::new(MockFileSystem::new(vec![]));
-    // 結果種別は `skipping_a_link_keeps_the_move_source` が受け持つ。ここは走査だけを見る。
+    // The outcome kind is handled by `skipping_a_link_keeps_the_move_source`. Here only the
+    // traversal is checked.
     let (_outcomes, _unfinished, result) = copy_from_local(vec![tree.clone()], &dest, 60);
-    assert!(result.is_ok(), "コピーが失敗した: {result:?}");
+    assert!(result.is_ok(), "the copy failed: {result:?}");
 
-    // ジャンクションの中へは降りない＝宛先に `loop` は作られない。
+    // It does not descend into the junction = `loop` is not created at the destination.
     let dirs = created_dirs(&dest);
     assert!(
         !dirs.iter().any(|p| p.ends_with("loop")),
-        "ジャンクションを辿って宛先に複製している: {dirs:?}"
+        "it followed the junction and replicated it at the destination: {dirs:?}"
     );
     assert_eq!(
         dirs,
         vec![PathBuf::from(DEST_ROOT).join("tree")],
-        "作られるのはトップレベルのフォルダーだけのはず"
+        "only the top-level folder should be created"
     );
 
-    // リンク先の実体（= tree 自身）を二重に運ばない。
+    // The link target's entity (= tree itself) is not carried twice.
     assert_eq!(
         written_named(&dest, "leaf.txt"),
         1,
-        "リンク先の実体を二重に転送している"
+        "the link target's entity is transferred twice"
     );
     assert_eq!(
         dest.get_write_data(&PathBuf::from(DEST_ROOT).join("tree").join("leaf.txt")),
         Some(b"leaf".to_vec()),
-        "リンク以外の中身は普通に運ばれること"
+        "contents other than the link are carried normally"
     );
 }
 
-/// リンクを飛ばした項目は「完全コピー」ではない（#1516）。
+/// An item whose link was skipped is not a "complete copy" (#1516).
 ///
-/// ここが `Copied` だと、クロス FS の Move が出所を削除する。リンク先の実体は無傷でも
-/// **ジャンクションそのものが黙って消える**ので、競合スキップと同じ `CopiedPartial` にして
-/// 出所を残す。`MoveJob` はこの種別だけを見て削除対象を決めている。
+/// If this is `Copied`, a cross-FS Move deletes the source. Even if the link target's entity is
+/// intact, **the junction itself silently disappears**, so it is made `CopiedPartial`, the same
+/// as a conflict skip, and the source is kept. `MoveJob` decides what to delete by looking only
+/// at this kind.
 #[test]
 fn skipping_a_link_keeps_the_move_source() {
     let temp = TempDir::new().expect("temp dir");
@@ -187,7 +197,7 @@ fn skipping_a_link_keeps_the_move_source() {
 
     let dest = Arc::new(MockFileSystem::new(vec![]));
     let (outcomes, _unfinished, result) = copy_from_local(vec![tree.clone()], &dest, 60);
-    assert!(result.is_ok(), "コピーが失敗した: {result:?}");
+    assert!(result.is_ok(), "the copy failed: {result:?}");
 
     assert!(
         matches!(
@@ -197,29 +207,30 @@ fn skipping_a_link_keeps_the_move_source() {
                 ..
             }]
         ),
-        "リンクを飛ばしたのに完全コピー扱いになっている（Move が出所を消す）: {outcomes:?}"
+        "treated as a complete copy although the link was skipped (Move would delete the source): {outcomes:?}"
     );
     assert_eq!(
         written_named(&dest, "payload.txt"),
         0,
-        "リンク先の中身を運んでいる"
+        "it is carrying the link target's contents"
     );
 
-    // リンク先の実体は元のまま（走査が触れていない）。
+    // The link target's entity stays as it was (the traversal did not touch it).
     assert_eq!(
-        std::fs::read(target.join("payload.txt")).expect("payload 読み取り"),
+        std::fs::read(target.join("payload.txt")).expect("read payload"),
         b"important data"
     );
 }
 
-/// ファイルのシンボリックリンクも飛ばす。
+/// A file symbolic link is skipped as well.
 ///
-/// ファイルのリパースポイントは `FileType::Symlink` として列挙されるので `is_dir()` は false、
-/// つまり cycle にはならない。それでも飛ばすのは、辿るとリンク先の実体を二重に運ぶうえ、
-/// 再帰する他の 5 箇所（フォルダーサイズ / 同期 / 重複検索 / 検索 / 表示プロパティ）が
-/// すべて種別ではなく `is_reparse_point()` で弾いているためである。
+/// A file's reparse point is enumerated as `FileType::Symlink`, so `is_dir()` is false, i.e. it
+/// does not form a cycle. It is still skipped because following it carries the link target's
+/// entity twice, and because the other 5 places that recurse (folder size / sync / duplicate
+/// search / search / view properties) all reject it by `is_reparse_point()` rather than by kind.
 ///
-/// シンボリックリンクの作成には特権が要るので、作れない環境ではスキップする。
+/// Creating a symbolic link requires a privilege, so the test is skipped in environments where
+/// it cannot be created.
 #[test]
 fn a_file_symlink_inside_the_tree_is_not_followed() {
     let temp = TempDir::new().expect("temp dir");
@@ -235,12 +246,12 @@ fn a_file_symlink_inside_the_tree_is_not_followed() {
 
     let dest = Arc::new(MockFileSystem::new(vec![]));
     let (outcomes, _unfinished, result) = copy_from_local(vec![tree.clone()], &dest, 60);
-    assert!(result.is_ok(), "コピーが失敗した: {result:?}");
+    assert!(result.is_ok(), "the copy failed: {result:?}");
 
     assert_eq!(
         written_named(&dest, "link.txt"),
         0,
-        "ファイルシンボリックリンクを辿ってリンク先の実体を運んでいる"
+        "it followed the file symbolic link and carried the link target's entity"
     );
     assert!(
         matches!(
@@ -250,25 +261,28 @@ fn a_file_symlink_inside_the_tree_is_not_followed() {
                 ..
             }]
         ),
-        "リンクを飛ばしたのに完全コピー扱いになっている: {outcomes:?}"
+        "treated as a complete copy although the link was skipped: {outcomes:?}"
     );
 }
 
-/// ユーザーが明示的に選んだ起点は、それ自体がジャンクションでも 1 回降りる（#1516）。
+/// An origin the user explicitly selected is descended into once even if it is itself a junction
+/// (#1516).
 ///
-/// フォルダーサイズ（`application::folder_size`）と同じ規約。「このジャンクションをクラウドへ
-/// 上げたい」に対して空のフォルダーを作るのは答えになっていないし、ローカル同士のコピーが
-/// リンク先の実体を複製する（#1402 で実測・仕様化）のとも揃う。
+/// The same rule as folder size (`application::folder_size`). Creating an empty folder in answer
+/// to "I want to upload this junction to the cloud" is not an answer, and it also matches
+/// local-to-local copy replicating the link target's entity (measured and specified in #1402).
 ///
-/// 起点を降りた先の reparse point は弾かれるので、起点が自分の祖先を指していても有限で終わる。
-/// それを確かめるため、リンク先の中にもう 1 つジャンクションを置いてある。
+/// A reparse point below the descended origin is rejected, so it ends in finite time even if the
+/// origin points at its own ancestor. To confirm that, one more junction is placed inside the
+/// link target.
 #[test]
 fn the_selected_root_is_descended_once_even_if_it_is_a_junction() {
     let temp = TempDir::new().expect("temp dir");
     let target = temp.path().join("target");
     std::fs::create_dir(&target).expect("target");
     std::fs::write(target.join("payload.txt"), b"important data").expect("payload");
-    // リンク先の中の入れ子ジャンクション（自分の親を指す）。起点の 1 段下なので弾かれる。
+    // A nested junction inside the link target (pointing at its own parent). It is one level
+    // below the origin, so it is rejected.
     make_junction(&target.join("inner"), &target);
 
     let link = temp.path().join("link");
@@ -276,19 +290,20 @@ fn the_selected_root_is_descended_once_even_if_it_is_a_junction() {
 
     let dest = Arc::new(MockFileSystem::new(vec![]));
     let (outcomes, _unfinished, result) = copy_from_local(vec![link.clone()], &dest, 60);
-    assert!(result.is_ok(), "コピーが失敗した: {result:?}");
+    assert!(result.is_ok(), "the copy failed: {result:?}");
 
     assert_eq!(
         dest.get_write_data(&PathBuf::from(DEST_ROOT).join("link").join("payload.txt")),
         Some(b"important data".to_vec()),
-        "起点のジャンクションの中身が運ばれていない（起点は 1 回降りる）"
+        "the contents of the origin junction were not carried (the origin is descended into once)"
     );
     let dirs = created_dirs(&dest);
     assert!(
         !dirs.iter().any(|p| p.ends_with("inner")),
-        "起点の 1 段下のジャンクションまで辿っている: {dirs:?}"
+        "it followed even the junction one level below the origin: {dirs:?}"
     );
-    // 起点自身は「降りた」ので完全コピー。中で弾いた `inner` があるため partial になる。
+    // The origin itself was "descended into", so it would be a complete copy. Because there is an
+    // `inner` rejected inside, it becomes partial.
     assert!(
         matches!(
             outcomes.as_slice(),
@@ -301,7 +316,8 @@ fn the_selected_root_is_descended_once_even_if_it_is_a_junction() {
     );
 }
 
-/// 出所をモック FS にして `cross_fs_copy_items` を走らせる（同期。合成 tag は実 FS で読めない）。
+/// Runs `cross_fs_copy_items` with a mock FS as the source (synchronously; a synthetic tag
+/// cannot be read on a real FS).
 fn copy_from_mock(
     src: &Arc<MockFileSystem>,
     srcs: Vec<PathBuf>,
@@ -331,14 +347,14 @@ fn copy_from_mock(
     )
 }
 
-/// 配下の重複除去ファイル（reparse だが中身を透過的に読める）は実体として運ぶ。
-/// 読めない tag（AF_UNIX）は今までどおり運ばず、未完了一覧に載せて `CopiedPartial` にする
-/// （#2402）。
+/// A deduplicated file below (a reparse point whose contents can be read transparently) is
+/// carried as an entity. A tag that cannot be read (AF_UNIX) is, as before, not carried, and is
+/// listed in the unfinished list and made `CopiedPartial` (#2402).
 ///
-/// 合成 tag のファイルを実 FS で読むと 1920 で失敗するので、出所はモックにしている。
+/// Reading a file with a synthetic tag on a real FS fails with 1920, so the source is a mock.
 ///
-/// 落ちる条件: `copy_one_item` の子の判定を `is_reparse_point()` に戻す
-/// （重複除去の子が書かれず、`Copied` でなく `CopiedPartial` になる）。
+/// Fails when: the child decision in `copy_one_item` is reverted to `is_reparse_point()` (the
+/// deduplicated child is not written, and it becomes `CopiedPartial` instead of `Copied`).
 #[test]
 fn a_dedup_file_inside_the_tree_is_copied() {
     use crate::domain::file_system::{FileItem, FileType};
@@ -364,15 +380,15 @@ fn a_dedup_file_inside_the_tree_is_copied() {
     );
     let dest = Arc::new(MockFileSystem::new(vec![]));
     let (outcomes, unfinished, result) = copy_from_mock(&src, vec![tree.clone()], &dest);
-    assert!(result.is_ok(), "コピーが失敗した: {result:?}");
+    assert!(result.is_ok(), "the copy failed: {result:?}");
     assert_eq!(
         dest.get_write_data(&PathBuf::from(DEST_ROOT).join("tree").join("dedup.bin")),
         Some(b"dedup-body".to_vec()),
-        "重複除去ファイルが宛先へ運ばれていない"
+        "the deduplicated file was not carried to the destination"
     );
     assert!(
         unfinished.is_empty(),
-        "未完了に載ってはならない: {unfinished:?}"
+        "must not be listed as unfinished: {unfinished:?}"
     );
     assert!(
         matches!(
@@ -382,10 +398,11 @@ fn a_dedup_file_inside_the_tree_is_copied() {
                 ..
             }]
         ),
-        "運びきったので完全コピー（Move は出所を消してよい）: {outcomes:?}"
+        "everything was carried, so it is a complete copy (Move may delete the source): {outcomes:?}"
     );
 
-    // 比較: 読めない tag は今までどおり運ばず、未完了に載せて部分コピーにする。
+    // Comparison: a tag that cannot be read is, as before, not carried, and is listed as
+    // unfinished and made a partial copy.
     src.set_directory_listing(
         tree.clone(),
         vec![
@@ -402,7 +419,7 @@ fn a_dedup_file_inside_the_tree_is_copied() {
     );
     let dest = Arc::new(MockFileSystem::new(vec![]));
     let (outcomes, unfinished, result) = copy_from_mock(&src, vec![tree], &dest);
-    assert!(result.is_ok(), "コピーが失敗した: {result:?}");
+    assert!(result.is_ok(), "the copy failed: {result:?}");
     assert_eq!(written_named(&dest, "sock"), 0);
     assert_eq!(unfinished.len(), 1, "{unfinished:?}");
     assert_eq!(unfinished[0].src, sock_path);

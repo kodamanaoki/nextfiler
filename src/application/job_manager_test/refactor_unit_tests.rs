@@ -14,7 +14,7 @@ fn test_cancellation_guard_sets_token_in_store() {
         let locked = store.lock().unwrap();
         assert!(
             locked.contains_key(&id),
-            "new() 後はストアに当該ジョブのトークンが入っているべき"
+            "after new(), the store should hold the token of that job"
         );
     }
 }
@@ -29,7 +29,7 @@ fn test_cancellation_guard_clears_store_on_drop() {
     let locked = store.lock().unwrap();
     assert!(
         !locked.contains_key(&id),
-        "Drop 後はストアから当該ジョブのトークンが消えているべき"
+        "after Drop, the token of that job should be gone from the store"
     );
 }
 
@@ -39,7 +39,7 @@ fn test_cancellation_guard_token_starts_false() {
     let guard = CancellationGuard::new(&store, JobId::from_raw(1));
     assert!(
         !guard.token().load(std::sync::atomic::Ordering::Relaxed),
-        "初期値は false であるべき"
+        "the initial value should be false"
     );
 }
 
@@ -50,7 +50,7 @@ fn noop_token() -> std::sync::atomic::AtomicBool {
     std::sync::atomic::AtomicBool::new(false)
 }
 
-/// ジョブを単体で（ワーカースレッドを介さず）実行するヘルパー。
+/// A helper that runs a job on its own (without going through a worker thread).
 fn run_job(job: &dyn FileJob) -> Result<(), AppError> {
     let token = noop_token();
     let progress: &(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync) =
@@ -68,8 +68,8 @@ fn run_job(job: &dyn FileJob) -> Result<(), AppError> {
     job.execute(&ctx)
 }
 
-/// `run_job` に加えて、ジョブが `ctx.transfer_undo` へ書き出した実績も返す（#1079）。
-/// `JobManager::run_job` と同じく **成否に関わらず** `take()` する。
+/// In addition to `run_job`, also returns the results the job wrote to `ctx.transfer_undo`
+/// (#1079). Like `JobManager::run_job`, it calls `take()` **regardless of success or failure**.
 fn run_job_capturing_undo(
     job: &dyn FileJob,
 ) -> (
@@ -119,8 +119,8 @@ fn test_create_dir_job_calls_fs() {
     );
 }
 
-/// #2344: ジョブが持つ親ウィンドウを、そのまま FS の `create_file` へ渡す。
-/// 渡さないと、ローカル FS がシェルの確認・昇格の UI を出すときの親を失う。
+/// #2344: the parent window the job holds is passed as is to the FS's `create_file`. Without
+/// it, the local FS loses the parent for the shell's confirmation / elevation UI.
 #[test]
 fn create_file_job_passes_owner() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -137,8 +137,8 @@ fn create_file_job_passes_owner() {
 
 #[test]
 fn test_create_file_job_resolves_unique_name() {
-    // #1079: 一意名の解決はジョブ（ワーカースレッド）の責務。既存の "New File" を避けて
-    // "New File (2)" で作成すること。
+    // #1079: resolving a unique name is the responsibility of the job (the worker thread). It
+    // must avoid the existing "New File" and create "New File (2)".
     let fs = Arc::new(MockFileSystem::new(vec!["C:\\test\\New File"]));
 
     let job = CreateFileJob {
@@ -158,13 +158,14 @@ fn test_create_file_job_resolves_unique_name() {
         calls
             .iter()
             .any(|c| matches!(c, CallLog::CreateFile(_, name) if name == "New File (2)")),
-        "既存名を避けて採番された名前で作成されるべき: {:?}",
+        "should be created under a numbered name that avoids the existing one: {:?}",
         calls
     );
 }
 
-/// #1079: 生成物を Undo が特定できるよう、ジョブは **FS が返した実パス**を完了通知へ載せる。
-/// `(親ディレクトリ, 生成物)` の 1 対で運ぶ（presentation 側が `Create` レコードを組む）。
+/// #1079: so that Undo can identify the created item, the job puts the **real path the FS
+/// returned** into the completion notification. It is carried as a `(parent directory, created
+/// item)` pair (the presentation side builds the `Create` record).
 #[test]
 fn test_create_file_job_reports_created_path() {
     let fs = Arc::new(MockFileSystem::new(vec!["C:\\test\\New File"]));
@@ -177,7 +178,7 @@ fn test_create_file_job_reports_created_path() {
 
     let (result, undo) = run_job_capturing_undo(&job);
     assert!(result.is_ok());
-    let undo = undo.expect("生成ジョブは実績を載せるべき");
+    let undo = undo.expect("a create job should record its results");
     assert_eq!(
         undo.items,
         vec![(
@@ -187,8 +188,8 @@ fn test_create_file_job_reports_created_path() {
     );
 }
 
-/// #1079: 作成に失敗したら実績を載せない。生成物が無いのにレコードを積むと、`Z` が存在しない
-/// パスを削除しにいく。
+/// #1079: if the creation fails, no results are recorded. Pushing a record when no item was
+/// created would make `Z` go and delete a path that does not exist.
 #[test]
 fn test_create_file_job_reports_nothing_on_failure() {
     let fs = Arc::new(MockReadOnlyFs(MockFileSystem::new(vec![])));
@@ -201,7 +202,10 @@ fn test_create_file_job_reports_nothing_on_failure() {
 
     let (result, undo) = run_job_capturing_undo(&job);
     assert!(result.is_err());
-    assert!(undo.is_none(), "失敗時に生成物の実績を載せてはいけない");
+    assert!(
+        undo.is_none(),
+        "must not record results for the created item on failure"
+    );
 }
 
 #[test]
@@ -223,11 +227,11 @@ fn test_job_unsupported_fs_returns_error() {
     assert!(result.is_err());
     match result.unwrap_err() {
         AppError::Io(e) => assert_eq!(e.kind(), std::io::ErrorKind::Unsupported),
-        other => panic!("期待と異なるエラー: {:?}", other),
+        other => panic!("unexpected error: {:?}", other),
     }
 }
 
-// ---- JobManager の状態追跡 ----
+// ---- JobManager state tracking ----
 
 #[test]
 fn test_job_manager_tracks_status() {
@@ -239,13 +243,15 @@ fn test_job_manager_tracks_status() {
 
     let id = manager
         .request_create_dir(PathBuf::from("C:\\test"), "d".to_string(), fs, None)
-        .expect("create_dir はジョブを投入するはず");
+        .expect("create_dir should submit a job");
 
-    // ワーカーが完了するまで待つ。registry からの削除は `notify_complete` より前に行われるため、
-    // 完了通知を観測した時点で `job_status` は確実に `None` を返す。
+    // Wait until the worker finishes. The removal from the registry happens before
+    // `notify_complete`, so once the completion notification is observed, `job_status` reliably
+    // returns `None`.
     notifier.wait_for_completion(file_op::CREATE_DIR);
 
-    // registry は実行中追跡専用のため、完了したジョブのエントリは削除され `None` を返す（#450）。
+    // The registry is dedicated to tracking running jobs, so the entry of a completed job is
+    // removed and `None` is returned (#450).
     assert_eq!(manager.job_status(id), None);
     assert_eq!(manager.job_status(JobId(99999)), None);
 }
@@ -256,8 +262,9 @@ fn test_concurrent_lane_runs_in_parallel() {
     use std::sync::Barrier;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    // Concurrent レーンのジョブが本当に並列実行されることを検証する。
-    // 2 ジョブが Barrier(2) で互いの到達を待ち合わせるため、直列実行なら永久に揃わずタイムアウトする。
+    // Verifies that jobs in the Concurrent lane really run in parallel.
+    // The 2 jobs wait for each other's arrival at a Barrier(2), so with serial execution they
+    // would never meet and would time out.
     struct BarrierJob {
         barrier: Arc<Barrier>,
         counter: Arc<AtomicUsize>,
@@ -295,7 +302,8 @@ fn test_concurrent_lane_runs_in_parallel() {
         counter: counter.clone(),
     }));
 
-    // 両ジョブが完了するまで待つ（並列でなければ Barrier で揃わずタイムアウトする）。
+    // Wait until both jobs complete (if they are not parallel, they do not meet at the Barrier
+    // and time out).
     let mut waited = 0;
     while counter.load(Ordering::SeqCst) < 2 && waited < 2000 {
         std::thread::sleep(std::time::Duration::from_millis(1));
@@ -305,9 +313,9 @@ fn test_concurrent_lane_runs_in_parallel() {
     assert_eq!(
         counter.load(Ordering::SeqCst),
         2,
-        "両 Concurrent ジョブが並列実行されるべき"
+        "both Concurrent jobs should run in parallel"
     );
-    // 完了したジョブは registry から削除される（#450）。
+    // A completed job is removed from the registry (#450).
     assert_eq!(manager.job_status(id1), None);
     assert_eq!(manager.job_status(id2), None);
 }
@@ -317,11 +325,11 @@ fn test_exclusive_lane_runs_serially_in_fifo_order() {
     use crate::tests::mocks::CapturingFileOperationNotifier;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    // Exclusive レーンのジョブが「同時に 2 件以上実行されない（単一ワーカー）」かつ
-    // 「投入順に実行される（FIFO）」ことを検証する。並列性テスト
-    // (test_concurrent_lane_runs_in_parallel) と対になる直列性の検証。
-    // worker_loop を per-job spawn へ並列化すると、各ジョブの保持時間中に実行が
-    // 重なって max_concurrent > 1 となり、本テストが失敗する。
+    // Verifies that jobs in the Exclusive lane are "never run two or more at the same time
+    // (single worker)" and "run in submission order (FIFO)". This is the serial counterpart of
+    // the parallelism test (test_concurrent_lane_runs_in_parallel).
+    // If worker_loop is parallelized into a per-job spawn, executions overlap during each job's
+    // hold time, max_concurrent becomes > 1, and this test fails.
     struct SerialJob {
         index: usize,
         active: Arc<AtomicUsize>,
@@ -334,12 +342,13 @@ fn test_exclusive_lane_runs_serially_in_fifo_order() {
             crate::application::job_manager::file_op::CREATE_DIR
         }
         fn execute(&self, _ctx: &JobContext) -> Result<(), AppError> {
-            // 実行順を投入順（FIFO）の検証用に記録する。
+            // Record the execution order to verify the submission order (FIFO).
             self.order.lock().unwrap().push(self.index);
-            // 現在の同時実行数を測る。直列なら常に 1。
+            // Measure the current number of concurrent executions. With serial execution it is
+            // always 1.
             let current = self.active.fetch_add(1, Ordering::SeqCst) + 1;
             self.max_concurrent.fetch_max(current, Ordering::SeqCst);
-            // 並列化された場合に実行が重なるよう保持時間を設ける。
+            // Provide a hold time so that executions overlap if it was parallelized.
             std::thread::sleep(std::time::Duration::from_millis(20));
             self.active.fetch_sub(1, Ordering::SeqCst);
             self.completed.fetch_add(1, Ordering::SeqCst);
@@ -373,7 +382,7 @@ fn test_exclusive_lane_runs_serially_in_fifo_order() {
         }));
     }
 
-    // 全ジョブが完了するまで待つ。
+    // Wait until all jobs complete.
     let mut waited = 0;
     while completed.load(Ordering::SeqCst) < N && waited < 5000 {
         std::thread::sleep(std::time::Duration::from_millis(1));
@@ -383,17 +392,17 @@ fn test_exclusive_lane_runs_serially_in_fifo_order() {
     assert_eq!(
         completed.load(Ordering::SeqCst),
         N,
-        "全 Exclusive ジョブが完了するべき"
+        "all Exclusive jobs should complete"
     );
     assert_eq!(
         max_concurrent.load(Ordering::SeqCst),
         1,
-        "Exclusive レーンは同時に 2 件以上実行してはならない（単一ワーカー直列）"
+        "the Exclusive lane must not run two or more at once (single worker, serial)"
     );
     assert_eq!(
         *order.lock().unwrap(),
         (0..N).collect::<Vec<_>>(),
-        "Exclusive レーンは投入順（FIFO）に実行するべき"
+        "the Exclusive lane should run in submission order (FIFO)"
     );
 }
 
@@ -402,13 +411,14 @@ fn test_exclusive_queued_job_cancelled_before_run() {
     use crate::tests::mocks::CapturingFileOperationNotifier;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    // submit がキャンセルトークンを採番し registry に登録するため、キュー待機中の
-    // ジョブも request_cancel でキャンセルできることを検証する。
-    // 先行ジョブ A が単一ワーカーを占有している間に後続ジョブ B を投入し、B が
-    // キューで待機中にキャンセルする。B の execute 本体は実行されず（worker_loop が
-    // 実行前のトークンで Cancelled 打ち切り）、B の完了は OperationCancelled になる。
+    // Since submit numbers the cancel token and registers it in the registry, this verifies that
+    // a job waiting in the queue can also be canceled with request_cancel.
+    // While the preceding job A occupies the single worker, the following job B is submitted,
+    // and B is canceled while waiting in the queue. The body of B's execute is not run
+    // (worker_loop aborts with Cancelled based on the token checked before running), and B's
+    // completion becomes OperationCancelled.
 
-    // A: gate が開くまで worker を占有し続けるジョブ。
+    // A: a job that keeps occupying the worker until the gate opens.
     struct GateJob {
         started: Arc<AtomicBool>,
         gate: Arc<AtomicBool>,
@@ -421,7 +431,7 @@ fn test_exclusive_queued_job_cancelled_before_run() {
         fn execute(&self, _ctx: &JobContext) -> Result<(), AppError> {
             self.executed.store(true, Ordering::SeqCst);
             self.started.store(true, Ordering::SeqCst);
-            // gate が開く（テストが B を投入・キャンセルする）まで worker を占有する。
+            // Occupy the worker until the gate opens (the test submits and cancels B).
             let mut waited = 0;
             while !self.gate.load(Ordering::SeqCst) && waited < 5000 {
                 std::thread::sleep(std::time::Duration::from_millis(1));
@@ -438,7 +448,7 @@ fn test_exclusive_queued_job_cancelled_before_run() {
         }
     }
 
-    // B: 実行されたら executed を立てるジョブ（キャンセルされれば立たない）。
+    // B: a job that sets executed if it runs (it is not set if B is canceled).
     struct MarkerJob {
         executed: Arc<AtomicBool>,
     }
@@ -468,7 +478,7 @@ fn test_exclusive_queued_job_cancelled_before_run() {
     let a_executed = Arc::new(AtomicBool::new(false));
     let b_executed = Arc::new(AtomicBool::new(false));
 
-    // A を投入し、worker が A の実行を開始するまで待つ。
+    // Submit A and wait until the worker starts running A.
     let id_a = manager.submit(Box::new(GateJob {
         started: a_started.clone(),
         gate: a_gate.clone(),
@@ -481,41 +491,42 @@ fn test_exclusive_queued_job_cancelled_before_run() {
     }
     assert!(
         a_started.load(Ordering::SeqCst),
-        "先行ジョブ A が実行開始し worker を占有しているべき"
+        "the preceding job A should have started running and be occupying the worker"
     );
 
-    // B を投入。A が worker を占有中のため B はキューで待機する。
+    // Submit B. A is occupying the worker, so B waits in the queue.
     let id_b = manager.submit(Box::new(MarkerJob {
         executed: b_executed.clone(),
     }));
 
-    // submit が registry に登録したため、待機中の B は Queued として観測できる。
+    // Because submit registered it in the registry, the waiting B can be observed as Queued.
     assert_eq!(
         manager.job_status(id_b),
         Some(JobStatus::Queued),
-        "worker 占有中に投入した B は registry に Queued として登録されるべき"
+        "B, submitted while the worker is occupied, should be registered in the registry as Queued"
     );
 
-    // キュー待機中の B をキャンセルし、A を解放する。
+    // Cancel B, which is waiting in the queue, and release A.
     manager.request_cancel(id_b);
     a_gate.store(true, Ordering::SeqCst);
 
-    // A・B の完了通知が揃うまで待つ。
+    // Wait until the completion notifications of A and B have both arrived.
     let mut waited = 0;
     while completions.lock().unwrap().len() < 2 && waited < 5000 {
         std::thread::sleep(std::time::Duration::from_millis(1));
         waited += 1;
     }
 
-    assert!(a_executed.load(Ordering::SeqCst), "A は実行されるべき");
+    assert!(a_executed.load(Ordering::SeqCst), "A should be executed");
     assert!(
         !b_executed.load(Ordering::SeqCst),
-        "キュー待機中にキャンセルされた B の本体は実行されないべき"
+        "the body of B, canceled while waiting in the queue, should not be executed"
     );
 
-    // B の完了は OperationCancelled として通知されるべき（op_type で B を識別する）。
-    // エラー種別まで検証する: notifier は文字列で保持するため、Display 文字列を
-    // `AppError::OperationCancelled` のものと突き合わせる（他のエラーへの退行を捕捉）。
+    // B's completion should be notified as OperationCancelled (B is identified by op_type).
+    // The error kind is verified too: the notifier holds a string, so the Display string is
+    // compared with that of `AppError::OperationCancelled` (catching a regression to another
+    // error).
     let logs = completions.lock().unwrap();
     let b_completion = logs
         .iter()
@@ -523,17 +534,17 @@ fn test_exclusive_queued_job_cancelled_before_run() {
     assert_eq!(
         b_completion.map(|(_, res)| res.clone()),
         Some(Err(AppError::OperationCancelled.to_string())),
-        "キャンセルされた B の完了は OperationCancelled で通知されるべき: {:?}",
+        "the completion of the canceled B should be notified as OperationCancelled: {:?}",
         *logs
     );
     drop(logs);
 
-    // 完了したジョブは registry から削除される（#450）。
+    // A completed job is removed from the registry (#450).
     assert_eq!(manager.job_status(id_a), None);
     assert_eq!(manager.job_status(id_b), None);
 }
 
-// ---- ApplyViewPropsJob (#485 サブツリー走査) ----
+// ---- ApplyViewPropsJob (#485 subtree traversal) ----
 
 #[test]
 fn test_apply_view_props_job_collects_descendant_urls_dfs() {
@@ -554,7 +565,7 @@ fn test_apply_view_props_job_collects_descendant_urls_dfs() {
     let file = |name: &str, path: &str| {
         FileItem::new(name.into(), PathBuf::from(path), FileType::File, 0, None, 0)
     };
-    // C:\root ├ a ├ a1 (leaf) └ b (leaf) + f.txt(ファイルは無視)
+    // C:\root ├ a ├ a1 (leaf) └ b (leaf) + f.txt (files are ignored)
     fs.set_directory_listing(
         PathBuf::from(r"C:\root"),
         vec![
@@ -581,7 +592,8 @@ fn test_apply_view_props_job_collects_descendant_urls_dfs() {
         crate::application::job_manager::file_op::APPLY_VIEW_PROPS
     );
     assert!(run_job(&job).is_ok());
-    // DFS 順で子孫フォルダーのみ（ファイルは除外・起点自身は含めない）。
+    // Descendant folders only, in DFS order (files are excluded and the origin itself is not
+    // included).
     assert_eq!(
         *collected.lock().unwrap(),
         vec![
@@ -629,7 +641,7 @@ fn test_apply_view_props_job_skips_reparse_points() {
         collected: collected.clone(),
     };
     assert!(run_job(&job).is_ok());
-    // reparse point（junction）は収集も再帰もしない。
+    // A reparse point (junction) is neither collected nor recursed into.
     assert_eq!(
         *collected.lock().unwrap(),
         vec!["file:///C:/root/normal".to_string()]
@@ -641,16 +653,20 @@ fn test_apply_view_props_job_propagates_root_error_but_skips_descendant_errors()
     use crate::domain::file_system::{FileItem, FileType};
     use crate::domain::virtual_path::VirtualPath;
 
-    // 起点自身が読めない → ジョブ失敗（0 件と区別）。
+    // The origin itself cannot be read -> the job fails (distinguished from 0 results).
     let fs = Arc::new(MockFileSystem::new(vec![]));
     let job = ApplyViewPropsJob {
         start: VirtualPath::from_physical(PathBuf::from(r"C:\missing")),
         fs,
         collected: Arc::new(Mutex::new(Vec::new())),
     };
-    assert!(run_job(&job).is_err(), "起点の列挙エラーは伝播する");
+    assert!(
+        run_job(&job).is_err(),
+        "an enumeration error at the origin propagates"
+    );
 
-    // 配下が読めない子（bad）は、その子自身は収集しつつ subtree エラーはスキップして続行。
+    // For a child whose contents cannot be read (bad), the child itself is collected while the
+    // subtree error is skipped and processing continues.
     let fs2 = Arc::new(MockFileSystem::new(vec![]));
     fs2.set_directory_listing(
         PathBuf::from(r"C:\root"),
@@ -673,7 +689,8 @@ fn test_apply_view_props_job_propagates_root_error_but_skips_descendant_errors()
             ),
         ],
     );
-    // C:\root\bad は listing 未登録 → 列挙エラー（スキップされる）。good は空 listing。
+    // C:\root\bad has no listing registered -> enumeration error (skipped). good has an empty
+    // listing.
     fs2.set_directory_listing(PathBuf::from(r"C:\root\good"), vec![]);
     let collected = Arc::new(Mutex::new(Vec::new()));
     let job2 = ApplyViewPropsJob {
@@ -683,7 +700,7 @@ fn test_apply_view_props_job_propagates_root_error_but_skips_descendant_errors()
     };
     assert!(
         run_job(&job2).is_ok(),
-        "配下のエラーはジョブ全体を失敗させない"
+        "an error below does not fail the whole job"
     );
     assert_eq!(
         *collected.lock().unwrap(),
@@ -691,13 +708,13 @@ fn test_apply_view_props_job_propagates_root_error_but_skips_descendant_errors()
             "file:///C:/root/bad".to_string(),
             "file:///C:/root/good".to_string()
         ],
-        "bad は収集し（実在フォルダー）、その配下エラーは黙ってスキップ"
+        "bad is collected (an existing folder) and the error below it is silently skipped"
     );
 }
 
-// ---- PreviewJob キャンセル（#795）----
+// ---- PreviewJob cancellation (#795) ----
 
-/// テキストを 1 件返すだけのスタブ解決器。
+/// A stub resolver that just returns one piece of text.
 struct StubTextResolver;
 impl crate::application::preview::PreviewResolver for StubTextResolver {
     fn resolve(
@@ -715,7 +732,7 @@ impl crate::application::preview::PreviewResolver for StubTextResolver {
     }
 }
 
-/// 通知回数を数えるスパイ notifier。
+/// A spy notifier that counts notifications.
 #[derive(Default)]
 struct CountingPreviewNotifier {
     count: std::sync::atomic::AtomicUsize,
@@ -769,22 +786,23 @@ fn preview_job_notifies_when_not_cancelled() {
     assert_eq!(
         run_preview_job(false),
         1,
-        "未キャンセルなら結果を 1 回通知する"
+        "if not canceled, the result is notified once"
     );
 }
 
 #[test]
 fn preview_job_skips_notification_when_pre_cancelled() {
-    // 選択が高速に移動して実行前に request_cancel された状況（#795 受け入れ条件）。
+    // The situation where the selection moved quickly and request_cancel was called before
+    // running (acceptance condition of #795).
     assert_eq!(
         run_preview_job(true),
         0,
-        "実行前にキャンセル済みなら通知しない（前の生成が破棄される）"
+        "if already canceled before running, nothing is notified (the previous generation is discarded)"
     );
 }
 
-/// 失敗を返すだけのスタブ解決器。`AppError` は `Clone` でないため、渡す 1 回分を
-/// `Mutex<Option<_>>` で預かって `take()` する。
+/// A stub resolver that just returns a failure. `AppError` is not `Clone`, so the single value
+/// to hand over is held in a `Mutex<Option<_>>` and `take()`n.
 struct FailingResolver(Mutex<Option<AppError>>);
 impl crate::application::preview::PreviewResolver for FailingResolver {
     fn resolve(
@@ -796,11 +814,11 @@ impl crate::application::preview::PreviewResolver for FailingResolver {
             .lock()
             .unwrap()
             .take()
-            .expect("resolve は 1 回だけ呼ぶ"))
+            .expect("resolve is called only once"))
     }
 }
 
-/// 直近の payload を捕まえるスパイ notifier。
+/// A spy notifier that captures the most recent payload.
 #[derive(Default)]
 struct CapturingPreviewNotifier {
     last: Mutex<Option<PreviewReadyPayload>>,
@@ -811,7 +829,8 @@ impl PreviewReadyNotifier for CapturingPreviewNotifier {
     }
 }
 
-/// `resolver` が返した `err` から `PreviewJob` 実行後のメタ表示理由を取り出す。
+/// Extracts the reason shown in the meta display after running `PreviewJob` from the `err` the
+/// `resolver` returned.
 fn preview_job_meta_reason(err: AppError) -> crate::application::preview::MetaReason {
     let notifier = Arc::new(CapturingPreviewNotifier::default());
     let job = PreviewJob {
@@ -839,19 +858,20 @@ fn preview_job_meta_reason(err: AppError) -> crate::application::preview::MetaRe
         .lock()
         .unwrap()
         .take()
-        .expect("通知が届くべき");
+        .expect("a notification should arrive");
     match payload.result {
         crate::application::preview::PreviewResult::Meta(meta) => meta.reason,
-        other => panic!("Meta フォールバックへ落ちるべき: {other:?}"),
+        other => panic!("should fall back to Meta: {other:?}"),
     }
 }
 
-/// **書庫が鍵を要求した失敗／預かっている鍵が拒否された失敗は、`DecodeFailed` に潰さず
-/// 理由を運ぶ**（#2177）。プレビューはここでしか鍵が要ることを利用者に見せられない
-/// ——潰すと「プレビューを生成できませんでした」しか出ず、鍵を入れる導線に気づけない。
+/// **A failure where the archive demanded a key / a failure where the held key was rejected is
+/// not collapsed into `DecodeFailed` but carries the reason** (#2177). The preview is the only
+/// place that can show the user that a key is needed — if collapsed, only "Could not generate
+/// the preview" appears and the user cannot find the way to enter a key.
 ///
-/// それ以外の失敗（汎用の `ArchiveError` 等）は従来どおり `DecodeFailed` のままであることも
-/// 一緒に固定する（片方だけ直すと退行が見えない）。
+/// It also pins that other failures (a generic `ArchiveError`, etc.) remain `DecodeFailed` as
+/// before (fixing only one side would hide a regression).
 #[test]
 fn preview_job_reports_a_password_required_archive_as_such() {
     assert_eq!(
@@ -859,25 +879,26 @@ fn preview_job_reports_a_password_required_archive_as_such() {
         crate::application::preview::MetaReason::ArchivePasswordRequired {
             archive: "a.rar".to_string()
         },
-        "鍵が要る書庫の失敗が DecodeFailed に潰れている"
+        "the failure of an archive that needs a key is collapsed into DecodeFailed"
     );
     assert_eq!(
         preview_job_meta_reason(AppError::ArchivePasswordIncorrect("a.rar".to_string())),
         crate::application::preview::MetaReason::ArchivePasswordIncorrect {
             archive: "a.rar".to_string()
         },
-        "鍵が拒否された失敗が DecodeFailed に潰れている"
+        "the failure where the key was rejected is collapsed into DecodeFailed"
     );
     assert_eq!(
         preview_job_meta_reason(AppError::ArchiveError("x".into())),
         crate::application::preview::MetaReason::DecodeFailed,
-        "鍵と無関係な失敗まで理由付きへ変わっている"
+        "even a failure unrelated to keys has changed to one carrying a reason"
     );
 }
 
-// ---- list_jobs (#2018 ジョブ一覧の土台) ----
+// ---- list_jobs (#2018 foundation of the job list) ----
 
-/// [`JobManager::list_jobs`] の検証用に、gate が開くまでワーカーを占有し続けるジョブ。
+/// A job that keeps occupying the worker until the gate opens, for verifying
+/// [`JobManager::list_jobs`].
 struct ListJobsGate {
     op_type: usize,
     lane: JobLane,
@@ -895,7 +916,7 @@ impl FileJob for ListJobsGate {
         self.started.store(true, Ordering::SeqCst);
         crate::tests::wait::until(
             || self.gate.load(Ordering::SeqCst),
-            "テストが gate を開くの",
+            "the test to open the gate",
         );
         Ok(())
     }
@@ -909,7 +930,7 @@ impl FileJob for ListJobsGate {
     }
 }
 
-/// `(ジョブ, 実行開始フラグ, gate)` を組む。
+/// Builds `(job, execution-started flag, gate)`.
 fn list_jobs_gate(
     op_type: usize,
     lane: JobLane,
@@ -929,10 +950,12 @@ fn list_jobs_gate(
     (job, started, gate)
 }
 
-/// 一覧の主目的——**待機中と実行中の両方**が、レーン・操作種別つきで投入順に出ること。
+/// The main purpose of the list — **both waiting and running jobs** appear in submission order,
+/// with their lane and operation type.
 ///
-/// 実行中だけを返す実装だと、Exclusive レーンのキューで順番待ちしているジョブは今日と同じく
-/// UI から見えないままになる（それが #1354 の欠けているもの）。
+/// With an implementation that returns only running jobs, jobs waiting their turn in the
+/// Exclusive lane's queue would stay invisible in the UI, as they are today (which is what #1354
+/// lacks).
 #[test]
 fn list_jobs_reports_both_the_running_and_the_queued_job() {
     use crate::tests::mocks::CapturingFileOperationNotifier;
@@ -942,7 +965,7 @@ fn list_jobs_reports_both_the_running_and_the_queued_job() {
     let completions = notifier.completions.clone();
     let manager = JobManager::new(notifier);
 
-    // A を投入し、単一ワーカーを占有するまで待つ。
+    // Submit A and wait until it occupies the single worker.
     let (job_a, a_started, a_gate) = list_jobs_gate(
         crate::application::job_manager::file_op::COPY_ITEMS,
         JobLane::Exclusive,
@@ -950,10 +973,10 @@ fn list_jobs_reports_both_the_running_and_the_queued_job() {
     let id_a = manager.submit(job_a);
     crate::tests::wait::until(
         || a_started.load(Ordering::SeqCst),
-        "先行ジョブ A の実行開始",
+        "the preceding job A to start running",
     );
 
-    // B はキューで待つ（A がワーカーを占有中）。
+    // B waits in the queue (A is occupying the worker).
     let (job_b, _b_started, b_gate) = list_jobs_gate(
         crate::application::job_manager::file_op::MOVE_ITEMS,
         JobLane::Exclusive,
@@ -981,23 +1004,25 @@ fn list_jobs_reports_both_the_running_and_the_queued_job() {
                 crate::application::job_manager::file_op::MOVE_ITEMS
             ),
         ],
-        "実行中の A と待機中の B が、レーン・操作種別つきで投入順に並ぶべき"
+        "the running A and the waiting B should line up in submission order, with lane and operation type"
     );
-    // 投入時刻は投入順に単調（同じ時計の刻みに収まれば等しい）。
+    // The submission time is monotonic in submission order (equal if it falls within the same
+    // clock tick).
     assert!(
         jobs[0].submitted_at <= jobs[1].submitted_at,
-        "投入時刻が投入順に並んでいるべき"
+        "the submission times should be in submission order"
     );
 
     a_gate.store(true, Ordering::SeqCst);
     b_gate.store(true, Ordering::SeqCst);
-    crate::tests::wait::until(|| completions.lock().unwrap().len() >= 2, "A・B の完了通知");
+    crate::tests::wait::until(|| completions.lock().unwrap().len() >= 2, "A, B completed");
 }
 
-/// 完了したジョブは一覧から消える（#450 の「registry は実行中追跡専用」を崩さない）。
+/// A completed job disappears from the list (without breaking #450's "the registry is dedicated
+/// to tracking running jobs").
 ///
-/// ここが残る実装にすると、長時間セッションで一覧が際限なく伸びる。完了の見返しは別の
-/// リングバッファ（#2020）の仕事。
+/// If completed jobs stayed here, the list would grow without bound in a long session. Looking
+/// back at completions is the job of a separate ring buffer (#2020).
 #[test]
 fn list_jobs_drops_completed_jobs() {
     use crate::tests::mocks::CapturingFileOperationNotifier;
@@ -1012,27 +1037,32 @@ fn list_jobs_drops_completed_jobs() {
         JobLane::Exclusive,
     );
     manager.submit(job);
-    crate::tests::wait::until(|| started.load(Ordering::SeqCst), "ジョブの実行開始");
-    assert_eq!(manager.list_jobs().len(), 1, "実行中は一覧に出るべき");
+    crate::tests::wait::until(|| started.load(Ordering::SeqCst), "job to start running");
+    assert_eq!(
+        manager.list_jobs().len(),
+        1,
+        "a running job should appear in the list"
+    );
 
     gate.store(true, Ordering::SeqCst);
-    crate::tests::wait::until(|| !completions.lock().unwrap().is_empty(), "完了通知");
+    crate::tests::wait::until(|| !completions.lock().unwrap().is_empty(), "completion");
 
     assert!(
         manager.list_jobs().is_empty(),
-        "完了したジョブは registry から消えるので一覧にも出ないべき（#450）"
+        "a completed job disappears from the registry, so it should not appear in the list either (#450)"
     );
 }
 
-/// **中止を頼んだことが記述子に出ること（#2019）。**
+/// **The fact that a cancel was requested shows up in the descriptor (#2019).**
 ///
-/// `request_cancel` はトークンを立てるだけで registry を変えない。待機中のジョブは
-/// **ワーカーが取り出すまで `Queued` のまま**なので、`status` だけを見る一覧では中止を
-/// 押しても行が何一つ変わらない——先頭で長い転送が走っていればその間ずっと、
-/// **押しても何も起きないボタン**に見える（2026-09-09 の実機検証で実際にそう見えた）。
+/// `request_cancel` only sets the token and does not change the registry. A waiting job stays
+/// **`Queued` until the worker takes it out**, so in a list that looks only at `status`, the row
+/// changes in no way even when cancel is pressed — while a long transfer runs at the head, it
+/// looks like a **button that does nothing when pressed** (it really looked that way in the
+/// in-app verification of 2026-09-09).
 ///
-/// 待機中の B にだけ中止を頼み、**実行中の A は旗が立たないまま**であることも同時に見る
-/// （全件 `true` を返す実装で緑にならないように）。
+/// Cancel is requested only for the waiting B, and this also checks that **the running A keeps
+/// its flag unset** (so that an implementation returning `true` for every row does not pass).
 #[test]
 fn list_jobs_reports_that_a_queued_job_was_asked_to_cancel() {
     use crate::tests::mocks::CapturingFileOperationNotifier;
@@ -1049,7 +1079,7 @@ fn list_jobs_reports_that_a_queued_job_was_asked_to_cancel() {
     let id_a = manager.submit(job_a);
     crate::tests::wait::until(
         || a_started.load(Ordering::SeqCst),
-        "先行ジョブ A の実行開始",
+        "the preceding job A to start running",
     );
 
     let (job_b, _b_started, b_gate) = list_jobs_gate(
@@ -1071,20 +1101,21 @@ fn list_jobs_reports_that_a_queued_job_was_asked_to_cancel() {
             (id_a.to_raw(), JobStatus::Running, false),
             (id_b.to_raw(), JobStatus::Queued, true),
         ],
-        "中止を頼んだ B にだけ旗が立ち、状態は `Queued` のままであるべき\
-         （状態が変わらないからこそ、旗を出さないと UI で中止が見えない）"
+        "the flag should be set only on B, for which cancel was requested, and its status should \
+         stay `Queued` (precisely because the status does not change, the UI cannot show the \
+         cancel unless the flag is exposed)"
     );
 
     a_gate.store(true, Ordering::SeqCst);
     b_gate.store(true, Ordering::SeqCst);
-    crate::tests::wait::until(|| completions.lock().unwrap().len() >= 2, "A・B の完了通知");
+    crate::tests::wait::until(|| completions.lock().unwrap().len() >= 2, "A, B completed");
 }
 
-/// Concurrent レーンのジョブが `Concurrent` として出ること。
+/// A job in the Concurrent lane appears as `Concurrent`.
 ///
-/// レーンを `Exclusive` 決め打ちで積むと、一覧は「順番を待っている」と「既に走っている」を
-/// 区別できなくなる——「残り N 件」が Concurrent まで数えている既存の欠陥（#2022）と同じ
-/// 間違いを、記述子の側で作り直すことになる。
+/// If the lane is hard-coded to `Exclusive`, the list can no longer tell "waiting for its turn"
+/// from "already running" — it would recreate, on the descriptor side, the same mistake as the
+/// existing defect (#2022) where "N remaining" also counts Concurrent jobs.
 #[test]
 fn list_jobs_reports_the_concurrent_lane() {
     use crate::tests::mocks::CapturingFileOperationNotifier;
@@ -1101,21 +1132,21 @@ fn list_jobs_reports_the_concurrent_lane() {
     manager.submit(job);
     crate::tests::wait::until(
         || started.load(Ordering::SeqCst),
-        "Concurrent ジョブの実行開始",
+        "the Concurrent job to start running",
     );
 
     let jobs = manager.list_jobs();
     assert_eq!(
         jobs.iter().map(|d| d.lane).collect::<Vec<_>>(),
         vec![JobLane::Concurrent],
-        "Concurrent レーンのジョブは Concurrent として出るべき"
+        "a job in the Concurrent lane should appear as Concurrent"
     );
 
     gate.store(true, Ordering::SeqCst);
-    crate::tests::wait::until(|| !completions.lock().unwrap().is_empty(), "完了通知");
+    crate::tests::wait::until(|| !completions.lock().unwrap().is_empty(), "completion");
 }
 
-// ---- CreateDirsJob（#1365）----
+// ---- CreateDirsJob (#1365) ----
 
 fn create_dirs_job(
     fs: Arc<dyn FileSystem>,
@@ -1151,7 +1182,8 @@ fn create_dir_calls(fs: &MockFileSystem) -> Vec<(PathBuf, String)> {
         .collect()
 }
 
-/// 既にある段は作らず、無い段だけを作る。葉まで既にある項目はスキップに数える。
+/// Levels that already exist are not created; only the missing levels are. An item whose leaf
+/// already exists is counted as a skip.
 #[test]
 fn create_dirs_skips_existing_and_creates_missing_segments() {
     let fs = Arc::new(MockFileSystem::new(vec!["C:\\test\\a"]));
@@ -1175,16 +1207,22 @@ fn create_dirs_skips_existing_and_creates_missing_segments() {
     assert!(outcome.failed.is_empty());
     drop(outcome);
 
-    // 葉まで既にある項目だけなら、何も作らずスキップに数える。
+    // If only items whose leaf already exists remain, nothing is created and they are counted as
+    // skips.
     let (job, outcome) = create_dirs_job(fs.clone(), "C:\\test", &[&["a"]]);
     let before = create_dir_calls(&fs).len();
     assert!(run_job(&job).is_ok());
-    assert_eq!(create_dir_calls(&fs).len(), before, "既存の葉は作らない");
+    assert_eq!(
+        create_dir_calls(&fs).len(),
+        before,
+        "an existing leaf is not created"
+    );
     let outcome = outcome.lock().unwrap();
     assert_eq!((outcome.created, outcome.skipped), (0, 1));
 }
 
-/// Undo の対象は各項目で最初に新規になった段（根）だけ。既存の `a` は含めない。
+/// The Undo targets are only the first level that became new in each item (the root). The
+/// existing `a` is not included.
 #[test]
 fn create_dirs_returns_only_newly_created_roots() {
     let fs = Arc::new(MockFileSystem::new(vec!["C:\\test\\a"]));
@@ -1196,7 +1234,7 @@ fn create_dirs_returns_only_newly_created_roots() {
 
     let (result, undo) = run_job_capturing_undo(&job);
     assert!(result.is_ok());
-    let undo = undo.expect("新規に作った項目があれば実績を載せる");
+    let undo = undo.expect("results should be recorded if any item was newly created");
     assert_eq!(
         undo.items,
         vec![(
@@ -1205,34 +1243,36 @@ fn create_dirs_returns_only_newly_created_roots() {
         )]
     );
     assert!(undo.clean);
-    // 根の下の段（y）も作った数には入る。
+    // The level below the root (y) is also included in the number created.
     assert_eq!(outcome.lock().unwrap().created, 2);
 }
 
-/// 葉と同名のファイルがある項目は失敗にするが、後続の項目は作り続ける。実績は残し、
-/// 失敗があるので `clean` は偽、ジョブは `Err` を返す。
+/// An item whose leaf has a same-named file is made a failure, but the following items keep
+/// being created. The results are kept; since there is a failure, `clean` is false and the job
+/// returns `Err`.
 #[test]
 fn create_dirs_continues_after_a_failed_entry() {
     let fs = Arc::new(MockFileSystem::new(vec!["C:\\test\\f"]));
     let (job, outcome) = create_dirs_job(fs.clone(), "C:\\test", &[&["f"], &["g"]]);
 
     let (result, undo) = run_job_capturing_undo(&job);
-    assert!(result.is_err(), "失敗した項目があれば Err");
+    assert!(result.is_err(), "Err if any item failed");
     assert_eq!(
         create_dir_calls(&fs),
         vec![(PathBuf::from("C:\\test"), "g".to_string())],
-        "失敗した項目の後続も作る"
+        "the items after the failed one are created too"
     );
     let outcome = outcome.lock().unwrap();
     assert_eq!(outcome.created, 1);
     assert_eq!(outcome.failed.len(), 1);
     assert_eq!(outcome.failed[0].0, "f");
-    let undo = undo.expect("作れた分の実績は失敗でも載せる");
+    let undo = undo.expect("the results of what was created are recorded even on failure");
     assert_eq!(undo.items.len(), 1);
     assert!(!undo.clean);
 }
 
-/// 次の段の親は `create_dir` の**戻り値**。id ベースの FS では合成パスが無効なため。
+/// The parent of the next level is the **return value** of `create_dir`, because a synthesized
+/// path is invalid on an ID-based FS.
 #[test]
 fn create_dirs_chains_returned_path_as_parent() {
     let inner = Arc::new(MockFileSystem::new(vec![]));
@@ -1247,16 +1287,16 @@ fn create_dirs_chains_returned_path_as_parent() {
             (PathBuf::from("root-id"), "a".to_string()),
             (PathBuf::from("ID::a"), "b".to_string()),
         ],
-        "2 段目の親は 1 段目の戻り値（ID::a）であるべき"
+        "the parent of the 2nd level should be the return value of the 1st level (ID::a)"
     );
     assert_eq!(
-        undo.expect("実績").items,
+        undo.expect("results").items,
         vec![(key("root-id", &["a", "b"]), PathBuf::from("ID::a"))]
     );
 }
 
-/// 前の項目が作った中間（`a`）は、同じジョブの後の項目から既存として扱われる。実 FS で測る
-/// （モックは作った項目を足さない）。
+/// An intermediate level (`a`) created by an earlier item is treated as existing by later items
+/// of the same job. Measured on a real FS (the mock does not add the items it created).
 #[test]
 fn create_dirs_treats_intermediate_made_by_earlier_entry_as_existing() {
     use crate::infrastructure::local_filesystem::LocalFileSystem;
@@ -1272,20 +1312,22 @@ fn create_dirs_treats_intermediate_made_by_earlier_entry_as_existing() {
     assert!(dir.path().join("a").join("c").is_dir());
     let outcome = outcome.lock().unwrap();
     assert_eq!((outcome.created, outcome.skipped), (3, 1));
-    let items = undo.expect("実績").items;
+    let items = undo.expect("results").items;
     let mut roots: Vec<PathBuf> = Vec::new();
     for (_, r) in &items {
         if !roots.contains(r) {
             roots.push(r.clone());
         }
     }
-    // `a\c` は前の項目が作った `a` の配下なので根に数えない（入れ子の根は Undo を失敗させる）。
+    // `a\c` is under the `a` created by an earlier item, so it is not counted as a root (a
+    // nested root makes Undo fail).
     assert_eq!(roots, vec![dir.path().join("a")]);
 }
 
-/// 大文字小文字だけが違う項目（`A | a\b`）でも根を入れ子にしない（#1365）。2 つめの項目は
-/// 既存の `A` を入力の綴り `a` で辿るので、大文字小文字を区別する包含判定では `…\a\b` が
-/// `…\A` の配下に見えず、Undo が先に `A` を消した後で `a\b` を見失う。
+/// Roots are not nested even for items that differ only in case (`A | a\b`) (#1365). The second
+/// item walks the existing `A` by the input spelling `a`, so with a case-sensitive containment
+/// check `…\a\b` does not look like it is under `…\A`, and after Undo deletes `A` first it loses
+/// sight of `a\b`.
 #[test]
 fn create_dirs_does_not_nest_roots_that_differ_only_in_case() {
     use crate::infrastructure::local_filesystem::LocalFileSystem;
@@ -1297,20 +1339,21 @@ fn create_dirs_does_not_nest_roots_that_differ_only_in_case() {
 
     let (result, undo) = run_job_capturing_undo(&job);
     assert!(result.is_ok(), "{result:?}");
-    let items = undo.expect("実績").items;
+    let items = undo.expect("results").items;
     assert_eq!(
         items,
         vec![
             (key(&parent, &["A"]), dir.path().join("A")),
             (key(&parent, &["a", "b"]), dir.path().join("A")),
         ],
-        "根は A だけで、a\\b も A に属する"
+        "the only root is A, and a\\b also belongs to A"
     );
 }
 
-/// 項目ごとに「属する根」を実績へ載せる（#2492）。作らなかった項目でも、辿った段が既知の根の
-/// 配下ならその根に属し（`a\b` の後の `a`）、根の配下に畳まれた項目（`a\c`）も同じ。既存の
-/// フォルダーだけの項目は載せない。
+/// The "root it belongs to" is recorded in the results per item (#2492). Even an item that
+/// created nothing belongs to a known root if the level it walked is under that root (the `a`
+/// after `a\b`), and so does an item folded under a root (`a\c`). An item consisting only of
+/// existing folders is not recorded.
 #[test]
 fn create_dirs_attributes_each_entry_to_its_root() {
     use crate::infrastructure::local_filesystem::LocalFileSystem;
@@ -1328,23 +1371,24 @@ fn create_dirs_attributes_each_entry_to_its_root() {
     let (result, undo) = run_job_capturing_undo(&job);
     assert!(result.is_ok(), "{result:?}");
     assert_eq!(
-        undo.expect("実績").items,
+        undo.expect("results").items,
         vec![
             (key(&parent, &["a", "b"]), dir.path().join("a")),
             (key(&parent, &["a"]), dir.path().join("a")),
             (key(&parent, &["a", "c"]), dir.path().join("a")),
             (key(&parent, &["x"]), dir.path().join("x")),
         ],
-        "既存の e だけの項目は載らない"
+        "an item consisting only of the existing e is not recorded"
     );
 }
 
-/// id ベースの FS（Google Drive / Box）の `resolve_existing` は同名の**ファイル**も返す。
-/// それをフォルダーとして辿らず、その項目を失敗にする（#1365）。スキップに数えると、作られて
-/// いないフォルダーを「既存」と報告し、中間の段ならファイルの id を親にして作りにいく。
+/// `resolve_existing` of an ID-based FS (Google Drive / Box) also returns a same-named
+/// **file**. The job does not walk it as a folder and makes that item a failure (#1365). If it
+/// were counted as a skip, a folder that was never created would be reported as "existing", and
+/// for an intermediate level the job would go and create under the file's id as the parent.
 #[test]
 fn create_dirs_fails_an_entry_whose_existing_match_is_a_file() {
-    // モックの `get_item` は、ディレクトリとして仕込んでいないパスをファイルとして返す。
+    // The mock's `get_item` returns a path that was not set up as a directory as a file.
     let inner = Arc::new(MockFileSystem::new(vec![]));
     let fs = Arc::new(
         super::id_based_cross_fs_tests::GdMockFs::new(inner.clone())
@@ -1357,19 +1401,20 @@ fn create_dirs_fails_an_entry_whose_existing_match_is_a_file() {
     let outcome = outcome.lock().unwrap();
     assert_eq!(
         outcome.skipped, 0,
-        "ファイルを既存のフォルダーとして数えない"
+        "a file is not counted as an existing folder"
     );
     assert_eq!(outcome.failed.len(), 1);
     assert_eq!(outcome.failed[0].0, "a\\x");
     assert_eq!(
         create_dir_calls(&inner),
         vec![(PathBuf::from("root-id"), "b".to_string())],
-        "ファイルの id を親にして作りにいかない"
+        "nothing is created with a file's id as the parent"
     );
 }
 
-/// 1 項目なら末端の実パス（作った・既にあったを問わない）を結果に載せ、複数項目なら載せない
-/// （#1365）。1 項目の階層入力に続く「開く」「移動」の宛先は、Undo の根ではなくこれ。
+/// With one item, the real path of the end (whether it was created or already existed) is put
+/// into the result; with several items it is not (#1365). The destination of the "open" / "move"
+/// that follows a single-item hierarchy input is this, not the Undo root.
 #[test]
 fn create_dirs_reports_the_chain_only_for_a_single_entry() {
     use crate::infrastructure::local_filesystem::LocalFileSystem;
@@ -1384,7 +1429,8 @@ fn create_dirs_reports_the_chain_only_for_a_single_entry() {
     assert!(run_job_capturing_undo(&job).0.is_ok());
     assert_eq!(outcome.lock().unwrap().chain, expected);
 
-    // 末端まで既にあっても宛先は載る（何も作らなくても開ける）。
+    // Even if everything up to the end already exists, the destination is recorded (it can be
+    // opened even though nothing was created).
     let (job, outcome) = create_dirs_job(fs.clone(), &parent, &[&["a", "b"]]);
     assert!(run_job_capturing_undo(&job).0.is_ok());
     assert_eq!(outcome.lock().unwrap().chain, expected);
@@ -1394,8 +1440,9 @@ fn create_dirs_reports_the_chain_only_for_a_single_entry() {
     assert_eq!(outcome.lock().unwrap().chain, None);
 }
 
-/// id ベースの FS では、各段の実パスは `create_dir` が返した**実 id**（#1365）。中間の段を
-/// 名前で組むと、`..` やパンくずで戻った先が存在しない id を列挙する。
+/// On an ID-based FS, the real path of each level is the **real id** that `create_dir` returned
+/// (#1365). If an intermediate level were built from its name, going back with `..` or the
+/// breadcrumbs would enumerate an id that does not exist.
 #[test]
 fn create_dirs_chain_carries_the_real_id_of_every_segment() {
     let inner = Arc::new(MockFileSystem::new(vec![]));
@@ -1409,7 +1456,7 @@ fn create_dirs_chain_carries_the_real_id_of_every_segment() {
     );
 }
 
-// ---- CreateFilesFromTemplateJob（#2678）----
+// ---- CreateFilesFromTemplateJob (#2678) ----
 
 fn create_files_job(
     template: crate::domain::shell_new::ShellNewTemplate,
@@ -1437,7 +1484,8 @@ fn data_template(
     }
 }
 
-/// 名前の数だけ、テンプレートの中身で作る（`Data` も `FileName` も）。
+/// Creates as many as there are names, with the contents of the template (both `Data` and
+/// `FileName`).
 #[test]
 fn create_files_from_template_creates_all_with_template_content() {
     use crate::domain::shell_new::ShellNewContent;
@@ -1472,7 +1520,8 @@ fn create_files_from_template_creates_all_with_template_content() {
     assert_eq!(outcome.lock().unwrap().created, 1);
 }
 
-/// 既存の名前はその項目だけ失敗し、中身は上書きされず、他の項目は作られる。
+/// An existing name fails only that item, its contents are not overwritten, and the other items
+/// are created.
 #[test]
 fn create_files_existing_name_fails_only_that_item_and_keeps_content() {
     use crate::domain::shell_new::ShellNewContent;
@@ -1493,7 +1542,7 @@ fn create_files_existing_name_fails_only_that_item_and_keeps_content() {
     assert_eq!(o.failed[0].0, "b.dat");
 }
 
-/// 開始前に取り消されていれば何も作らず、`OperationCancelled` を返す。
+/// If canceled before starting, nothing is created and `OperationCancelled` is returned.
 #[test]
 fn create_files_cancel_reports_only_created() {
     use crate::domain::shell_new::ShellNewContent;
@@ -1526,7 +1575,8 @@ fn create_files_cancel_reports_only_created() {
     assert_eq!(outcome.lock().unwrap().created, 0);
 }
 
-/// Undo 用の実績は作れた項目の `(dest, dest)` だけで、失敗があれば `clean == false`。
+/// The results for Undo are only the `(dest, dest)` of the items that could be created, and if
+/// there is a failure, `clean == false`.
 #[test]
 fn create_files_undo_info_lists_created_paths() {
     use crate::domain::shell_new::ShellNewContent;
@@ -1538,7 +1588,7 @@ fn create_files_undo_info_lists_created_paths() {
     );
     let (result, undo) = run_job_capturing_undo(&job);
     assert!(result.is_ok());
-    let undo = undo.expect("実績が書かれる");
+    let undo = undo.expect("results are written");
     assert!(undo.clean);
     assert_eq!(
         undo.items,
@@ -1555,7 +1605,7 @@ fn create_files_undo_info_lists_created_paths() {
     );
     let (result, undo) = run_job_capturing_undo(&job);
     assert!(result.is_err());
-    let undo = undo.expect("部分成功でも実績が書かれる");
+    let undo = undo.expect("results are written even on partial success");
     assert!(!undo.clean);
     assert_eq!(
         undo.items,
@@ -1563,8 +1613,10 @@ fn create_files_undo_info_lists_created_paths() {
     );
 }
 
-/// 作りかけを消せずに残した失敗（`left_behind`）は、失敗に数えつつ実績へも載せる（Undo が
-/// ごみ箱へ送れるように。PR#2694 レビュー P2 の再指摘）。消せた失敗は実績へ載せない。
+/// A failure that could not remove its half-created leftovers (`left_behind`) is counted as a
+/// failure and also recorded in the results (so that Undo can send it to the Recycle Bin;
+/// raised again in the PR#2694 review P2). A failure whose leftovers were removed is not
+/// recorded in the results.
 #[test]
 fn create_files_records_a_failed_item_that_was_left_behind() {
     use crate::infrastructure::shell_new::TemplateCreateError;
@@ -1610,7 +1662,7 @@ fn create_files_records_a_failed_item_that_was_left_behind() {
             ),
             (PathBuf::from(r"C:\d\ok.txt"), PathBuf::from(r"C:\d\ok.txt")),
         ],
-        "残した失敗と成功だけが実績に載る"
+        "only the left-behind failure and the successes are recorded in the results"
     );
     assert_eq!(outcome.created, 1);
     let failed_names: Vec<&str> = outcome.failed.iter().map(|(n, _)| n.as_str()).collect();

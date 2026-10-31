@@ -1,14 +1,16 @@
-//! コピー / 移動で更新日時を保持する。フォルダーは設定を選んだときだけ（#1486）、
-//! ファイルは常に（#1827）。
+//! Copy / move preserve the modification time. For folders only when the setting is chosen
+//! (#1486); for files always (#1827).
 //!
-//! 実物のローカル FS を使う検証が主役。ここで固定したいのは「宛先フォルダーの更新日時が
-//! 出所と一致する」という **ディスク上の事実** で、モックの呼び出しログでは
-//! 「`update_timestamps` を呼んだ」しか言えない——配下を書き終える前に呼んでいれば、
-//! ログは同じでも実際の日時は転送時刻に戻ってしまう。
+//! The main part is verification using the real local FS. What is pinned here is the **fact on
+//! disk** that "the modification time of the destination folder matches the source"; a mock's
+//! call log can only say that "`update_timestamps` was called" — if it was called before the
+//! contents were finished being written, the log is the same but the actual time reverts to the
+//! transfer time.
 //!
-//! 経路の分岐（`use_native_transfer`）は **同じ `Arc` かどうか** で決まるので、同じ
-//! `LocalFileSystem` を共有すればネイティブ経路、別インスタンスを渡せばストリーミング経路を
-//! 通せる。両方とも実ディスクへ書くので、順序の誤りはそのまま日時のずれとして出る。
+//! The route branch (`use_native_transfer`) is decided by **whether the `Arc` is the same**, so
+//! sharing one `LocalFileSystem` takes the native route, and passing a separate instance takes
+//! the streaming route. Both write to the real disk, so a mistake in ordering shows up directly
+//! as a time discrepancy.
 
 use super::super::{JobManager, file_op};
 use crate::domain::file_system::{FileSystem, TransferSource, WritableFileSystem};
@@ -21,28 +23,30 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-/// 出所の日時に使う固定値（2020-09-13 前後）。`SystemTime::now()` から十分離れているので、
-/// 「保持された」と「転送時刻になった」を秒精度で確実に区別できる。
+/// A fixed value (around 2020-09-13) used for the source's time. It is far enough from
+/// `SystemTime::now()` that "preserved" and "became the transfer time" can be told apart reliably
+/// at second precision.
 fn fixed_time(secs_ago: u64) -> SystemTime {
     SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000 - secs_ago)
 }
 
 fn modified_of(fs: &LocalFileSystem, path: &Path) -> SystemTime {
     fs.read_timestamps(path)
-        .unwrap_or_else(|e| panic!("日時が読めない {}: {e:?}", path.display()))
+        .unwrap_or_else(|e| panic!("cannot read the time {}: {e:?}", path.display()))
         .modified
-        .unwrap_or_else(|| panic!("更新日時が無い {}", path.display()))
+        .unwrap_or_else(|| panic!("no modification time {}", path.display()))
 }
 
-/// `top/inner/a.txt` を作り、フォルダー 2 つとファイルへ別々の固定日時を入れる。
+/// Creates `top/inner/a.txt` and gives the two folders and the file separate fixed times.
 ///
-/// 戻り値はトップレベル（`top`）のパス。
+/// The return value is the path of the top level (`top`).
 fn build_source_tree(fs: &LocalFileSystem, base: &Path) -> PathBuf {
     let top = fs.create_dir(base, "top", None).expect("top");
     let inner = fs.create_dir(&top, "inner", None).expect("inner");
     let file = fs.create_file(&inner, "a.txt", None).expect("a.txt");
     std::fs::write(&file, b"hello").expect("write");
-    // ファイル → 内側 → 外側の順に入れる。子を書くと親の更新日時が進むため、外側を後にする。
+    // Set them in the order file -> inner -> outer. Writing a child advances the parent's
+    // modification time, so the outer one goes last.
     fs.update_timestamps(&file, None, Some(fixed_time(100)), None, None)
         .expect("stamp file");
     fs.update_timestamps(&inner, None, Some(fixed_time(200)), None, None)
@@ -57,8 +61,8 @@ fn sources(paths: Vec<PathBuf>, fs: &Arc<LocalFileSystem>) -> Vec<TransferSource
     TransferSource::all_from(paths, Vec::new(), &fs)
 }
 
-/// 転送を 1 本投入して完了を待つ。`src_fs` と `dest_fs` に同じ `Arc` を渡すとネイティブ経路、
-/// 別インスタンスを渡すとストリーミング経路になる。
+/// Submits one transfer and waits for completion. Passing the same `Arc` as `src_fs` and
+/// `dest_fs` gives the native route; passing separate instances gives the streaming route.
 fn run_transfer(
     is_move: bool,
     src_fs: &Arc<LocalFileSystem>,
@@ -99,17 +103,18 @@ fn run_transfer(
     let completions = notifier.completions.lock().unwrap();
     assert!(
         completions.iter().all(|(_, r)| r.is_ok()),
-        "転送が失敗した: {completions:?}"
+        "the transfer failed: {completions:?}"
     );
 }
 
 // -------------------------------------------------------------------------
-// ネイティブ経路（同一インスタンス＝シェル任せの転送）
+// Native route (same instance = a transfer left to the shell)
 // -------------------------------------------------------------------------
 
-/// **これが #1486 の本題**。ローカル同士のコピーで、作られたフォルダーの更新日時が出所と
-/// 一致する。トップレベルだけでなく入れ子のフォルダーも見る——シェルの `PostCopyItem` は
-/// 親 → 子の順に届くので、入れ子まで正しく戻せているかは別の事実。
+/// **This is the core of #1486.** In a local-to-local copy, the modification time of the created
+/// folder matches the source. Nested folders are checked, not only the top level — the shell's
+/// `PostCopyItem` arrives in parent -> child order, so whether the nested ones are also restored
+/// correctly is a separate fact.
 #[test]
 fn native_copy_restores_folder_modified_times() {
     let _com = ComScope::new();
@@ -123,15 +128,20 @@ fn native_copy_restores_folder_modified_times() {
 
     let d_top = dest.join("top");
     let d_inner = d_top.join("inner");
-    assert!(d_inner.join("a.txt").exists(), "配下が運ばれていない");
+    assert!(
+        d_inner.join("a.txt").exists(),
+        "the contents were not carried"
+    );
     assert_eq!(modified_of(&fs, &d_top), fixed_time(300));
     assert_eq!(modified_of(&fs, &d_inner), fixed_time(200));
-    // ファイルの更新日時は元から OS が保持する（この機能とは無関係に成り立つ）。
+    // The OS preserves a file's modification time to begin with (this holds regardless of this
+    // feature).
     assert_eq!(modified_of(&fs, &d_inner.join("a.txt")), fixed_time(100));
 }
 
-/// 対照。設定オフでは従来どおり転送時刻になる。**この検査が無いと、実装が何もしなくても
-/// 上のテストが通ってしまう**（出所と宛先がたまたま同じ値になる経路が無いことの裏取り）。
+/// Control. With the setting off, the time becomes the transfer time as before. **Without this
+/// check, the test above would pass even if the implementation did nothing** (confirming that
+/// there is no route by which the source and the destination happen to get the same value).
 #[test]
 fn native_copy_leaves_folder_modified_times_when_disabled() {
     let _com = ComScope::new();
@@ -148,9 +158,11 @@ fn native_copy_leaves_folder_modified_times_when_disabled() {
     assert_ne!(modified_of(&fs, &d_top.join("inner")), fixed_time(200));
 }
 
-/// 同一ボリュームの移動は OS が日時ごと付け替える（実測済み）。設定オンでも**同じ値を
-/// 書き直すだけ**で、壊さないことを固定する。転送前に採った日時を宛先へ書くという形が
-/// 逆向きに効く（採り損ねて空を書く・別の項目へ書く）となら、ここで日時が崩れる。
+/// A move within the same volume has the OS re-link the item together with its time (measured).
+/// This pins that even with the setting on, it **only rewrites the same value** and breaks
+/// nothing. If the approach of writing the time taken before the transfer to the destination
+/// works the wrong way (failing to take it and writing an empty value, or writing to a
+/// different item), the time breaks here.
 #[test]
 fn native_move_within_volume_keeps_folder_modified_times() {
     let _com = ComScope::new();
@@ -163,25 +175,28 @@ fn native_move_within_volume_keeps_folder_modified_times() {
     run_transfer(true, &fs, &fs, &top, &dest, true);
 
     let d_top = dest.join("top");
-    assert!(!top.exists(), "出所が残っている＝移動していない");
+    assert!(!top.exists(), "the source remains = it was not moved");
     assert_eq!(modified_of(&fs, &d_top), fixed_time(300));
     assert_eq!(modified_of(&fs, &d_top.join("inner")), fixed_time(200));
 }
 
 // -------------------------------------------------------------------------
-// ストリーミング経路（別インスタンス＝クロス FS 扱い）
+// Streaming route (separate instances = treated as cross-FS)
 // -------------------------------------------------------------------------
 
-/// ストリーミングコピー（クラウド / 書庫 / 接続先が通る経路）でも同じ結果になる。
+/// A streaming copy (the route taken by cloud / archive / connection destinations) gives the
+/// same result.
 ///
-/// **この 1 本が「配下を書き終えた後に設定する」の歯**（#1486 の要点）。`copy_one_item` の
-/// ループの中で `create_dir` の直後に日時を入れる実装にすると、直後に子を書き込んだ時点で
-/// 親の更新日時が進み、`top` と `inner` の期待値が転送時刻へ流れて落ちる。
+/// **This single test is the teeth of "set it after the contents are written"** (the point of
+/// #1486). If an implementation set the time right after `create_dir` inside the loop of
+/// `copy_one_item`, writing a child right after that would advance the parent's modification
+/// time, and the expected values of `top` and `inner` would drift to the transfer time and fail.
 #[test]
 fn streaming_copy_restores_folder_modified_times() {
     let _com = ComScope::new();
     let temp = recycle_bin::temp_dir();
-    // 別インスタンス＝`is_same_filesystem`（ptr_eq）が偽になり、ストリーミング経路へ振れる。
+    // A separate instance makes `is_same_filesystem` (ptr_eq) false, which sends it to the
+    // streaming route.
     let src_fs = Arc::new(LocalFileSystem::new());
     let dest_fs = Arc::new(LocalFileSystem::new());
     let src_root = src_fs.create_dir(temp.path(), "src", None).expect("src");
@@ -192,19 +207,25 @@ fn streaming_copy_restores_folder_modified_times() {
 
     let d_top = dest.join("top");
     let d_inner = d_top.join("inner");
-    assert!(d_inner.join("a.txt").exists(), "配下が運ばれていない");
+    assert!(
+        d_inner.join("a.txt").exists(),
+        "the contents were not carried"
+    );
     assert_eq!(modified_of(&dest_fs, &d_top), fixed_time(300));
     assert_eq!(modified_of(&dest_fs, &d_inner), fixed_time(200));
 }
 
-/// ストリーミング経路の移動（コピーしてから出所を消す形）でも保持される。
+/// Also preserved by a move on the streaming route (the form that copies and then deletes the
+/// source).
 ///
-/// 移動は**運び終えた時点で出所が消えている**ので、日時をどこで採るかが効く。この経路は
-/// コピー中の `get_item` から採るため、出所が残っているうちに手に入る。
+/// A move **has the source gone by the time it finishes carrying**, so where the time is taken
+/// matters. This route takes it from `get_item` during the copy, so it is obtained while the
+/// source still remains.
 #[test]
 fn streaming_move_restores_folder_modified_times() {
     let _com = ComScope::new();
-    // 出所削除はジョブ内部の**ごみ箱送り**。`temp_dir` の掃き出しが引き受ける（#1920 / #1929）。
+    // Deleting the source is done by the job internally by **sending it to the Recycle Bin**.
+    // The sweep of `temp_dir` takes care of it (#1920 / #1929).
     let temp = recycle_bin::temp_dir();
     let src_fs = Arc::new(LocalFileSystem::new());
     let dest_fs = Arc::new(LocalFileSystem::new());
@@ -215,12 +236,12 @@ fn streaming_move_restores_folder_modified_times() {
     run_transfer(true, &src_fs, &dest_fs, &top, &dest, true);
 
     let d_top = dest.join("top");
-    assert!(!top.exists(), "出所が残っている＝移動していない");
+    assert!(!top.exists(), "the source remains = it was not moved");
     assert_eq!(modified_of(&dest_fs, &d_top), fixed_time(300));
     assert_eq!(modified_of(&dest_fs, &d_top.join("inner")), fixed_time(200));
 }
 
-/// 対照。ストリーミング経路も設定オフでは従来どおり。
+/// Control. The streaming route also behaves as before with the setting off.
 #[test]
 fn streaming_copy_leaves_folder_modified_times_when_disabled() {
     let _com = ComScope::new();
@@ -239,10 +260,10 @@ fn streaming_copy_leaves_folder_modified_times_when_disabled() {
 }
 
 // -------------------------------------------------------------------------
-// ファイルの更新日時（#1827）— 設定に関係なく常に保持する
+// The modification time of files (#1827) — always preserved, regardless of settings
 // -------------------------------------------------------------------------
 
-/// 出所に単体のファイルを 1 つ作り、固定の更新日時を入れる。
+/// Creates a single file at the source and gives it a fixed modification time.
 fn build_source_file(fs: &LocalFileSystem, dir: &Path, name: &str, body: &[u8]) -> PathBuf {
     let file = fs.create_file(dir, name, None).expect("create_file");
     std::fs::write(&file, body).expect("write");
@@ -251,10 +272,11 @@ fn build_source_file(fs: &LocalFileSystem, dir: &Path, name: &str, body: &[u8]) 
     file
 }
 
-/// ストリーミング経路を、`cross_fs_copy_items` を直に呼んで通す。
+/// Goes through the streaming route by calling `cross_fs_copy_items` directly.
 ///
-/// 競合の応答を差し替えたいテスト用。ジョブ経由（[`run_transfer`]）では上書きダイアログの
-/// 応答を注入できないため、上書き / 別名保存はここから駆動する。
+/// For tests that want to swap the conflict response. Via a job ([`run_transfer`]) the response
+/// of the overwrite dialog cannot be injected, so overwrite / save-under-another-name are driven
+/// from here.
 fn stream_copy(
     srcs: Vec<PathBuf>,
     src_fs: &Arc<LocalFileSystem>,
@@ -280,14 +302,15 @@ fn stream_copy(
         None,
         None,
     );
-    result.expect("ストリーミングコピーが失敗した");
+    result.expect("the streaming copy failed");
 }
 
-/// **これが #1827 の本題**。クラウド / 書庫 / 接続先 → ローカルが通るストリーミング経路でも、
-/// ファイルの更新日時が出所と一致する。
+/// **This is the core of #1827.** Even on the streaming route taken by cloud / archive /
+/// connection -> local, the modification time of the file matches the source.
 ///
-/// ここは実ディスクの値で見るしかない。書き込みハンドルを落とす前に日時を設定する実装でも
-/// `update_timestamps` の呼び出しログは同じで、**クローズの時点で転送時刻へ戻される**。
+/// This can only be seen through the values on the real disk. Even for an implementation that
+/// sets the time before dropping the write handle, the call log of `update_timestamps` is the
+/// same, and **the time is reverted to the transfer time at close**.
 #[test]
 fn streaming_copy_restores_file_modified_time() {
     let _com = ComScope::new();
@@ -303,7 +326,8 @@ fn streaming_copy_restores_file_modified_time() {
     assert_eq!(modified_of(&dest_fs, &dest.join("a.txt")), fixed_time(100));
 }
 
-/// 中身が空でも同じ。書き込みループが 1 回も回らない経路（`read` が即 0 を返す）を通る。
+/// The same holds for empty contents. This goes through the route where the write loop never
+/// runs even once (`read` returns 0 immediately).
 #[test]
 fn streaming_copy_restores_file_modified_time_for_an_empty_file() {
     let _com = ComScope::new();
@@ -322,11 +346,12 @@ fn streaming_copy_restores_file_modified_time_for_an_empty_file() {
     );
 }
 
-/// ストリーミング経路の移動でも保持される。
+/// Also preserved by a move on the streaming route.
 #[test]
 fn streaming_move_restores_file_modified_time() {
     let _com = ComScope::new();
-    // 出所削除はジョブ内部の**ごみ箱送り**。`temp_dir` の掃き出しが引き受ける（#1920 / #1929）。
+    // Deleting the source is done by the job internally by **sending it to the Recycle Bin**.
+    // The sweep of `temp_dir` takes care of it (#1920 / #1929).
     let temp = recycle_bin::temp_dir();
     let src_fs = Arc::new(LocalFileSystem::new());
     let dest_fs = Arc::new(LocalFileSystem::new());
@@ -336,14 +361,15 @@ fn streaming_move_restores_file_modified_time() {
 
     run_transfer(true, &src_fs, &dest_fs, &file, &dest, false);
 
-    assert!(!file.exists(), "出所が残っている＝移動していない");
+    assert!(!file.exists(), "the source remains = it was not moved");
     assert_eq!(modified_of(&dest_fs, &dest.join("a.txt")), fixed_time(100));
 }
 
-/// **フォルダーの設定（`preserve_dir_timestamps`）とは独立**であることの歯。
+/// The teeth for being **independent of the folder setting (`preserve_dir_timestamps`)**.
 ///
-/// 設定オフでフォルダーの日時は転送時刻のままなのに、同じ転送の中でファイルだけは保持される。
-/// ファイル側をこの設定に相乗りさせる実装にすると、この 1 本が落ちる。
+/// With the setting off the folder's time stays at the transfer time, yet within the same
+/// transfer only the files are preserved. An implementation that makes the file side piggyback
+/// on this setting fails this test.
 #[test]
 fn streaming_copy_restores_file_time_even_when_the_folder_setting_is_off() {
     let _com = ComScope::new();
@@ -358,20 +384,20 @@ fn streaming_copy_restores_file_time_even_when_the_folder_setting_is_off() {
 
     let d_top = dest.join("top");
     let d_inner = d_top.join("inner");
-    // フォルダーは設定オフなので転送時刻のまま。
+    // The folder stays at the transfer time because the setting is off.
     assert_ne!(modified_of(&dest_fs, &d_top), fixed_time(300));
     assert_ne!(modified_of(&dest_fs, &d_inner), fixed_time(200));
-    // 入れ子の中のファイルは保持される。
+    // The file inside the nesting is preserved.
     assert_eq!(
         modified_of(&dest_fs, &d_inner.join("a.txt")),
         fixed_time(100)
     );
 }
 
-/// 上書きで書いた宛先にも出所の日時が載る。
+/// The source's time is applied to a destination written by overwrite as well.
 ///
-/// 既存ファイルの日時が**出所とも転送時刻とも違う**ようにしてあるので、「何もしなかった」
-/// （既存の日時が残る）と「書き戻した」を区別できる。
+/// The existing file's time is set up to **differ from both the source and the transfer time**,
+/// so "did nothing" (the existing time remains) can be told apart from "wrote it back".
 #[test]
 fn streaming_copy_restores_file_modified_time_on_overwrite() {
     let _com = ComScope::new();
@@ -381,7 +407,7 @@ fn streaming_copy_restores_file_modified_time_on_overwrite() {
     let src_root = src_fs.create_dir(temp.path(), "src", None).expect("src");
     let dest = dest_fs.create_dir(temp.path(), "dst", None).expect("dst");
     let file = build_source_file(&src_fs, &src_root, "a.txt", b"new");
-    // 宛先に別の日時を持つ同名ファイルを置く。
+    // Place at the destination a same-named file that has a different time.
     let existing = dest_fs.create_file(&dest, "a.txt", None).expect("existing");
     std::fs::write(&existing, b"old").expect("write existing");
     dest_fs
@@ -400,10 +426,12 @@ fn streaming_copy_restores_file_modified_time_on_overwrite() {
     assert_eq!(modified_of(&dest_fs, &existing), fixed_time(100));
 }
 
-/// 別名保存（`KeepBoth`）では、**新しく書いた側**に出所の日時が載り、既存はそのまま残る。
+/// With save-under-another-name (`KeepBoth`), the source's time is applied to **the side that
+/// was newly written**, and the existing one remains as it is.
 ///
-/// 書き戻し先を `join_child(dest_dir, item.name)`（＝出所の名前）で組む実装にすると、
-/// 既存の `a.txt` の日時を書き換えてしまう。それを弾くための対照。
+/// An implementation that builds the write-back target with `join_child(dest_dir, item.name)`
+/// (i.e. the source's name) would rewrite the time of the existing `a.txt`. This is the control
+/// that rejects that.
 #[test]
 fn streaming_copy_stamps_the_new_name_on_keep_both() {
     let _com = ComScope::new();
@@ -428,20 +456,20 @@ fn streaming_copy_stamps_the_new_name_on_keep_both() {
     );
 
     let renamed = dest.join("a~1.txt");
-    assert!(renamed.exists(), "別名で書かれていない");
+    assert!(renamed.exists(), "it was not written under another name");
     assert_eq!(modified_of(&dest_fs, &renamed), fixed_time(100));
-    // 既存には触れない。
+    // The existing one is not touched.
     assert_eq!(std::fs::read(&existing).expect("read"), b"old");
     assert_eq!(modified_of(&dest_fs, &existing), fixed_time(900));
 }
 
 // -------------------------------------------------------------------------
-// ファイルの書き戻しを抑える 2 つの門（#1827）
+// The two gates that suppress writing back a file's time (#1827)
 // -------------------------------------------------------------------------
 
-/// どちらの門も、実ディスクでは「保持された」と見分けが付かない結果になりうる
-/// （転送時刻と出所の日時がたまたま近い等）。ここはモックの呼び出しログで、
-/// **`update_timestamps` を呼んだかどうか**そのものを見る。
+/// For either gate, the result on the real disk can be indistinguishable from "preserved" (for
+/// example when the transfer time and the source's time happen to be close). Here the mock's
+/// call log is used to check **whether `update_timestamps` was called** itself.
 mod file_gates {
     use super::*;
     use crate::domain::file_system::TimestampSupport;
@@ -483,7 +511,8 @@ mod file_gates {
         stamped_calls(dest_inner.get_calls())
     }
 
-    /// 正の対照。宛先が受け付け、出所が日時を持つときは、**書いた宛先へちょうど 1 回**。
+    /// Positive control. When the destination accepts it and the source has a time, it is
+    /// called **exactly once, on the destination that was written**.
     #[test]
     fn a_capable_dest_is_stamped_once_on_the_written_path() {
         let stamp =
@@ -498,8 +527,9 @@ mod file_gates {
         );
     }
 
-    /// 門 1: 宛先が日時の書き換えを受け付けない（`TimestampSupport::None` を宣言する FS。
-    /// どれがそうかは `docs/dev/specs/ui/dialogs/properties.md` の §4.3）なら、1 回も呼ばない。
+    /// Gate 1: if the destination does not accept rewriting the time (an FS that declares
+    /// `TimestampSupport::None`; which ones those are is in §4.3 of
+    /// `docs/dev/specs/ui/dialogs/properties.md`), it is never called.
     #[test]
     fn a_dest_that_cannot_change_timestamps_is_never_asked() {
         let stamp =
@@ -510,8 +540,9 @@ mod file_gates {
         assert!(copy_one_mock_file(src, dest).is_empty());
     }
 
-    /// 門 2: 出所が更新日時を返さない（列挙に日時が無い FS）なら、何も書かない。
-    /// ここで `SystemTime::now()` などを埋めると、宛先に**嘘の日時**が載る。
+    /// Gate 2: if the source returns no modification time (an FS whose enumeration has no time),
+    /// nothing is written. Filling in `SystemTime::now()` or the like here would put a **false
+    /// time** on the destination.
     #[test]
     fn a_source_without_a_modified_time_is_left_alone() {
         let src = MockFileSystem::new(vec![]);
@@ -523,15 +554,16 @@ mod file_gates {
 }
 
 // -------------------------------------------------------------------------
-// 書き戻すのは writer を落とした後（#1827）
+// Write back only after the writer has been dropped (#1827)
 // -------------------------------------------------------------------------
 
-/// **`flush()` が返った時点で宛先の実体が確定しているとは限らない。**
-/// `DropboxWriter` はアップロードセッションを `Drop` で確定する（`finish(false)`。#1080）。
+/// **When `flush()` returns, the destination's entity is not necessarily finalized.**
+/// `DropboxWriter` finalizes the upload session in `Drop` (`finish(false)`; #1080).
 ///
-/// ローカル FS ではこの順序を逆にしても結果が変わらない（実測: `File` を開いたまま別ハンドルで
-/// `SetFileTime` してもクローズで戻されない）ので、実ディスクのテストでは順序の誤りが素通りする。
-/// ここは **`Drop` で初めて実体が現れる宛先**を置いて、その 1 点だけを測る。
+/// On the local FS, reversing this order does not change the result (measured: calling
+/// `SetFileTime` through another handle while the `File` is still open is not reverted at
+/// close), so a mistake in ordering slips through a real-disk test. Here a **destination whose
+/// entity appears only at `Drop`** is placed, and only that one point is measured.
 mod writer_lifetime {
     use super::*;
     use crate::domain::error::AppError;
@@ -542,16 +574,18 @@ mod writer_lifetime {
     use std::collections::HashSet;
     use std::sync::Mutex;
 
-    /// 書き込みが確定するのが `Drop` の宛先 FS。`flush()` では何も確定しない。
+    /// A destination FS where the write is finalized at `Drop`. `flush()` finalizes nothing.
     struct LateFinalizingFs {
         inner: Arc<MockFileSystem>,
-        /// 実体が確定した宛先。
+        /// Destinations whose entity has been finalized.
         finalized: Arc<Mutex<HashSet<PathBuf>>>,
-        /// `update_timestamps` が呼ばれた `(宛先, その時点で確定していたか)`。
+        /// `(destination, whether it was finalized at that point)` for each `update_timestamps`
+        /// call.
         stamps: Mutex<Vec<(PathBuf, bool)>>,
     }
 
-    /// `Drop` で初めて宛先を「確定」させる writer（Dropbox の `finish(false)` に相当）。
+    /// A writer that "finalizes" the destination only at `Drop` (equivalent to Dropbox's
+    /// `finish(false)`).
     struct LateWriter {
         path: PathBuf,
         finalized: Arc<Mutex<HashSet<PathBuf>>>,
@@ -562,7 +596,7 @@ mod writer_lifetime {
             Ok(buf.len())
         }
         fn flush(&mut self) -> std::io::Result<()> {
-            // **ここでは確定しない**。これがこのモックの全部。
+            // **Nothing is finalized here.** That is the whole point of this mock.
             Ok(())
         }
     }
@@ -630,7 +664,7 @@ mod writer_lifetime {
             TimestampSupport::ModifiedOnly
         }
 
-        // ─── 以降はこのテストで未使用。内部モックへ委譲する ───
+        // ─── The rest is unused by this test. Delegate to the inner mock ───
         fn create_dir_impl(
             &self,
             path: &Path,
@@ -712,9 +746,10 @@ mod writer_lifetime {
         }
     }
 
-    /// 日時を書くのは、その宛先が確定した**後**でなければならない。
+    /// The time must be written **after** the destination has been finalized.
     ///
-    /// 実装が `drop(writer)` より前に書き戻すと、記録される確定フラグが `false` になる。
+    /// If the implementation writes back before `drop(writer)`, the recorded finalized flag
+    /// becomes `false`.
     #[test]
     fn the_stamp_lands_after_the_writer_is_dropped() {
         let stamp = fixed_time(100);
@@ -752,13 +787,13 @@ mod writer_lifetime {
         assert_eq!(
             stamps,
             vec![(PathBuf::from("C:\\dst\\a.txt"), true)],
-            "宛先が確定してから日時を書くべき; got: {stamps:?}"
+            "the time should be written after the destination is finalized; got: {stamps:?}"
         );
     }
 }
 
 // -------------------------------------------------------------------------
-// 収集・適用ヘルパーの単体検証
+// Unit verification of the collect / apply helpers
 // -------------------------------------------------------------------------
 
 mod helpers {
@@ -773,12 +808,14 @@ mod helpers {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    /// `list_directory` がキャンセルトークンを受け取ったかを記録し、**受け取ったときだけ**
-    /// 「列挙の途中で押された」を模して `OperationCancelled` を返す出所 FS。
+    /// A source FS that records whether `list_directory` received the cancel token, and **only
+    /// when it did** simulates "pressed in the middle of enumeration" by returning
+    /// `OperationCancelled`.
     ///
-    /// 渡し忘れ（`None`）のときは普通に子を返すので、**トークンが届いていない実装では
-    /// 走査が配下まで進んでしまう**——それがこのモックの検出点。実 FS（`LocalFileSystem`）は
-    /// バッチ境界で同じことをする（`FindClose` して `OperationCancelled`）。
+    /// When the token was forgotten (`None`) it returns the children normally, so **in an
+    /// implementation where the token does not arrive, the traversal goes on into the
+    /// descendants** — that is what this mock detects. The real FS (`LocalFileSystem`) does the
+    /// same at a batch boundary (`FindClose` and then `OperationCancelled`).
     struct CancelProbeFs {
         inner: Arc<MockFileSystem>,
         seen: Mutex<Vec<bool>>,
@@ -791,7 +828,7 @@ mod helpers {
                 seen: Mutex::new(Vec::new()),
             }
         }
-        /// `list_directory` の呼び出しごとに「トークンが `Some` だったか」。
+        /// For each `list_directory` call, "whether the token was `Some`".
         fn seen_tokens(&self) -> Vec<bool> {
             self.seen.lock().unwrap().clone()
         }
@@ -806,7 +843,8 @@ mod helpers {
         ) -> Result<(), AppError> {
             self.seen.lock().unwrap().push(cancel.is_some());
             if let Some(token) = cancel {
-                // 「この列挙の最中に利用者が押した」。実 FS はバッチ境界でこう振る舞う。
+                // "The user pressed it during this enumeration." The real FS behaves this way at a
+                // batch boundary.
                 token.store(true, Ordering::Relaxed);
                 return Err(AppError::OperationCancelled);
             }
@@ -826,8 +864,8 @@ mod helpers {
         }
     }
 
-    /// 採取は **親が必ず子より前**（適用側が逆順に回して深いほうを先に処理する前提）。
-    /// ファイルは含めない。
+    /// Collection puts **the parent always before its children** (on the premise that the apply
+    /// side walks it in reverse and handles the deeper ones first). Files are not included.
     #[test]
     fn collect_orders_parents_before_children_and_skips_files() {
         let _com = ComScope::new();
@@ -840,14 +878,15 @@ mod helpers {
         assert_eq!(
             rels,
             vec![Vec::<String>::new(), vec!["inner".to_string()]],
-            "起点そのもの → 配下フォルダー の順で、ファイル（a.txt）は入らない"
+            "the origin itself -> the folders below it, in that order, and the file (a.txt) is not included"
         );
         assert_eq!(times[0].modified, fixed_time(300));
         assert_eq!(times[1].modified, fixed_time(200));
     }
 
-    /// 採取はキャンセルで止まる。転送が 1 バイトも動く前に走る前処理なので、ここで止まれないと
-    /// 深い木で「キャンセルを押しても進捗ダイアログが無反応」になる。
+    /// Collection stops on cancellation. It is preprocessing that runs before a single byte of
+    /// the transfer moves, so if it cannot stop here, in a deep tree "pressing cancel leaves the
+    /// progress dialog unresponsive".
     #[test]
     fn collect_stops_on_cancellation() {
         use std::sync::atomic::AtomicBool;
@@ -859,20 +898,22 @@ mod helpers {
 
         let cancelled = AtomicBool::new(true);
         let times = collect_source_dir_times(&fs, &top, Some(&cancelled));
-        // 起点そのもの（列挙の前に採る）だけが残り、配下の `inner` へは降りない。
+        // Only the origin itself (taken before enumeration) remains, and it does not descend into
+        // `inner` below it.
         assert_eq!(times.len(), 1);
         assert!(times[0].rel.is_empty());
     }
 
-    /// **キャンセルは `list_directory` まで届く**（レビュー P2）。
+    /// **Cancellation reaches `list_directory`** (review P2).
     ///
-    /// フォルダーの境界で見るだけでは、項目数の多い**単一フォルダー**でその 1 回の列挙が
-    /// 終わるまで戻ってこない。上の `collect_stops_on_cancellation` は呼ぶ前から立っている
-    /// ケースなので、この経路を区別できない。
+    /// Checking only at folder boundaries does not return until that single enumeration finishes
+    /// for a **single folder** with many items. The `collect_stops_on_cancellation` above is a
+    /// case where the flag is already set before the call, so it cannot tell this route apart.
     ///
-    /// [`CancelProbeFs`] は、トークンを渡されたときだけ「列挙中に押された」を模して
-    /// `OperationCancelled` を返し、渡されなければ普通に子を返す。したがって
-    /// **トークンを渡し忘れると子まで採ってしまい、このテストが落ちる**。
+    /// [`CancelProbeFs`] simulates "pressed during enumeration" by returning
+    /// `OperationCancelled` only when it is given the token, and returns the children normally
+    /// otherwise. Therefore **if the token is forgotten, the children are collected too and this
+    /// test fails**.
     #[test]
     fn collect_hands_the_cancellation_token_to_list_directory() {
         use std::sync::atomic::AtomicBool;
@@ -902,17 +943,18 @@ mod helpers {
         assert_eq!(
             fs.seen_tokens(),
             vec![true],
-            "list_directory へキャンセルトークンが渡っていない"
+            "the cancel token was not passed to list_directory"
         );
         assert_eq!(
             times.len(),
             1,
-            "列挙の途中で打ち切ったのに配下まで採っている"
+            "enumeration was cut off midway, yet the descendants were collected"
         );
         assert!(times[0].rel.is_empty());
     }
 
-    /// 起点がファイルなら何も採らない（コピーの対象がファイル 1 件のとき無駄が出ない）。
+    /// If the origin is a file, nothing is collected (so there is no waste when the copy target
+    /// is a single file).
     #[test]
     fn collect_returns_nothing_for_a_file() {
         let _com = ComScope::new();
@@ -925,9 +967,9 @@ mod helpers {
         assert!(collect_source_dir_times(&fs, &file, None).is_empty());
     }
 
-    /// 相対セグメント列は [`join_child`] を通して解く。https:// URL のクエリは
-    /// **末尾に残る**——素朴な `Path::join` だとクエリの後ろへ子が付いて別の場所を指す
-    /// （#1804）。
+    /// A relative segment list is resolved through [`join_child`]. The query of an https:// URL
+    /// **stays at the end** — with a naive `Path::join` the child would be appended after the
+    /// query and point to a different place (#1804).
     ///
     /// [`join_child`]: crate::domain::fs_boundary_path::join_child
     #[test]
@@ -955,7 +997,7 @@ mod helpers {
         );
     }
 
-    /// 能力の判定は [`TimestampSupport`] の 1 本だけを見る。
+    /// The capability decision looks at [`TimestampSupport`] alone.
     #[test]
     fn dest_capability_is_read_from_the_declaration() {
         let none = MockFileSystem::new(vec![]);
@@ -967,17 +1009,18 @@ mod helpers {
         assert!(dest_accepts_timestamps(&all));
     }
 
-    /// 適用は**深いほうから**。子の日時を書き換えても親の更新日時は動かないので、順序が
-    /// 逆でも実ディスク上の結果は変わらない——だからこの規約は**呼び出し順を直に見る**しか
-    /// 固定できない。正規化で到達不能にした防御的な腕をテストが素通りするのと同じ形なので、
-    /// ここだけは呼び出しログで押さえる。
+    /// Application goes **from the deeper ones first**. Rewriting a child's time does not move
+    /// the parent's modification time, so even in the reverse order the result on the real disk
+    /// does not change — so this rule can only be pinned by **looking directly at the call
+    /// order**. It has the same shape as a test slipping past a defensive arm made unreachable by
+    /// normalization, so only here it is pinned with the call log.
     #[test]
     fn apply_writes_deepest_first() {
         use crate::application::job_manager::transfer_timestamps::apply_modified;
         use crate::tests::mocks::CallLog;
 
         let fs = MockFileSystem::new(vec![]).timestamp_support(TimestampSupport::ModifiedOnly);
-        // 採取と同じ並び（親が先）で渡す。
+        // Pass them in the same order as collection (parent first).
         let pairs = vec![
             (PathBuf::from("C:\\dst\\top"), fixed_time(300)),
             (PathBuf::from("C:\\dst\\top\\inner"), fixed_time(200)),
@@ -1003,7 +1046,8 @@ mod helpers {
         );
     }
 
-    /// 日時の変更を受け付けない宛先には 1 度も触らない（クラウドはベストエフォート）。
+    /// A destination that does not accept time changes is never touched (the cloud is best
+    /// effort).
     #[test]
     fn apply_does_nothing_when_the_dest_cannot_change_timestamps() {
         use crate::application::job_manager::transfer_timestamps::apply_modified;
@@ -1013,8 +1057,9 @@ mod helpers {
         assert!(fs.get_calls().is_empty());
     }
 
-    /// 採った日時は**出所が消えた後でも**宛先へ書ける。ネイティブ経路が転送の前に採る
-    /// 理由そのもの——移動は運び終えた時点で出所が無く、後から読み直すことはできない。
+    /// The collected times can be written to the destination **even after the source is gone**.
+    /// This is exactly the reason the native route collects them before the transfer — a move has
+    /// no source by the time it finishes carrying, and cannot re-read it afterwards.
     #[test]
     fn captured_times_survive_the_source_disappearing() {
         let _com = ComScope::new();
@@ -1024,10 +1069,11 @@ mod helpers {
         let top = build_source_tree(&fs, &src_root);
 
         let times = collect_source_dir_times(&fs, &top, None);
-        std::fs::remove_dir_all(&src_root).expect("出所を消す");
+        std::fs::remove_dir_all(&src_root).expect("remove the source");
         assert!(!top.exists());
 
-        // 宛先側に同じ形の木を（転送の代わりに）用意して書き戻す。
+        // Prepare a tree of the same shape on the destination side (in place of a transfer) and
+        // write back to it.
         let d_top = fs.create_dir(temp.path(), "top", None).expect("d_top");
         fs.create_dir(&d_top, "inner", None).expect("d_inner");
         let pairs = resolve_dest_paths(&d_top, &times);
@@ -1037,29 +1083,32 @@ mod helpers {
         assert_eq!(modified_of(&fs, &d_top.join("inner")), fixed_time(200));
     }
 
-    /// ID ベース FS は相対セグメント列で子を指せない＝ネイティブ経路の事前採取は行わない。
-    /// （ストリーミング経路は `create_dir` の戻り値を持っているのでこの制約を受けない。）
+    /// An ID-based FS cannot point at a child with a relative segment list = the native route
+    /// does no up-front collection. (The streaming route has the return value of `create_dir`,
+    /// so it is not subject to this restriction.)
     #[test]
     fn id_based_dest_is_not_addressable_by_relative_path() {
         let path_based = MockFileSystem::new(vec![]);
         assert!(dest_addressable_by_path(&path_based));
-        // フラット id 系（Box / GD 相当）は `requires_create_before_write()` が真になる。
+        // Flat-id kinds (equivalent to Box / GD) make `requires_create_before_write()` true.
         let id_based = MockFileSystem::new(vec![]).with_flat_id_children("gdrive://root", vec![]);
         assert!(!dest_addressable_by_path(&id_based));
     }
 }
 
 // -------------------------------------------------------------------------
-// 宛先 FS が階層を再現した経路（#1854）
+// The route where the destination FS reproduced the hierarchy (#1854)
 // -------------------------------------------------------------------------
 
-/// サーバーサイド転送がフォルダーを受け付けない FS（Google Drive）は、共通層が**器を作って
-/// 配下をコピー**する（#1844）。器の実 id を知っているのは FS 自身だけなので、前走査からは
-/// 書き戻せない——`dest_addressable_by_path` が偽で、そもそも走査自体が走らない。
+/// For an FS whose server-side transfer does not accept folders (Google Drive), the common layer
+/// **creates the container and copies what is below it** (#1844). Only the FS itself knows the
+/// container's real id, so it cannot be written back from the pre-scan —
+/// `dest_addressable_by_path` is false, and the scan itself does not run at all.
 ///
-/// ここで測るのは**関門が設定であること**の 1 点。FS は往復ゼロで採れる値を無条件に返すので、
-/// 「戻すかどうか」を決めているのはジョブ層でなければならない。設定 OFF でも戻る実装になると、
-/// この機能だけが Google Drive で勝手に効く。
+/// What is measured here is the single point that **the gate is the setting**. The FS returns
+/// the values obtainable with zero round trips unconditionally, so it must be the job layer that
+/// decides "whether to write back". If an implementation wrote back even with the setting OFF,
+/// only this feature would take effect on Google Drive on its own.
 mod reproduced_dirs {
     use super::*;
     use crate::domain::error::AppError;
@@ -1069,12 +1118,15 @@ mod reproduced_dirs {
     use crate::tests::mocks::MockFileSystem;
     use std::sync::Mutex;
 
-    /// コピーのたびに「再現した器」を申告する宛先 FS（Google Drive 相当）。
+    /// A destination FS that reports the "reproduced container" on every copy (equivalent to
+    /// Google Drive).
     struct ReproducingFs {
         inner: Arc<MockFileSystem>,
-        /// `copy_items_partial` が返す `(実 id, 出所の更新日時)`。親が子より先。
+        /// The `(real id, source's modification time)` that `copy_items_partial` returns. Parents
+        /// come before children.
         reproduced: Vec<(PathBuf, SystemTime)>,
-        /// `update_timestamps` が呼ばれた `(宛先, 更新日時)` を呼ばれた順に。
+        /// The `(destination, modification time)` of each `update_timestamps` call, in call
+        /// order.
         stamps: Mutex<Vec<(PathBuf, Option<SystemTime>)>>,
     }
 
@@ -1119,7 +1171,8 @@ mod reproduced_dirs {
         ) -> (NativeCopyOutcome, Result<(), AppError>) {
             (
                 NativeCopyOutcome {
-                    // 実宛先は捕捉できない（Undo 対象外）。**片方が空でももう片方は返る**。
+                    // The real destination cannot be captured (not an Undo target). **Even if one
+                    // side is empty, the other is still returned.**
                     dests: Vec::new(),
                     reproduced_dir_times: self.reproduced.clone(),
                     unfinished: Vec::new(),
@@ -1149,13 +1202,14 @@ mod reproduced_dirs {
             TimestampSupport::ModifiedOnly
         }
 
-        /// フラット id 系（Google Drive 相当）＝相対セグメント列で子を指せない。前走査の側
-        /// （`capture_native_dir_times`）はここで閉じるので、記録に混ざるのは再現の経路だけ。
+        /// A flat-id kind (equivalent to Google Drive) = it cannot point at a child with a
+        /// relative segment list. The pre-scan side (`capture_native_dir_times`) closes here, so
+        /// only the reproduction route gets into the record.
         fn requires_create_before_write(&self) -> bool {
             true
         }
 
-        // ─── 以降はこのテストで未使用。内部モックへ委譲する ───
+        // ─── The rest is unused by this test. Delegate to the inner mock ───
         fn open_write(
             &self,
             path: &Path,
@@ -1214,7 +1268,7 @@ mod reproduced_dirs {
             _progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
             _cancel: Option<&std::sync::atomic::AtomicBool>,
         ) -> Result<Vec<TransferDest>, AppError> {
-            panic!("ジョブ層は copy_items_partial を呼ぶこと（#1720 / #1854）");
+            panic!("the job layer must call copy_items_partial (#1720 / #1854)");
         }
         fn move_items(
             &self,
@@ -1244,7 +1298,8 @@ mod reproduced_dirs {
         }
     }
 
-    /// 器 2 つ（親 `200` → 子 `201`）を再現した転送を 1 本流し、書き戻しの記録を返す。
+    /// Runs one transfer that reproduced two containers (parent `200` -> child `201`) and returns
+    /// the record of write-backs.
     fn run_copy(preserve: bool) -> Vec<(PathBuf, Option<SystemTime>)> {
         let fs = Arc::new(ReproducingFs {
             inner: Arc::new(MockFileSystem::new(vec![])),
@@ -1257,7 +1312,8 @@ mod reproduced_dirs {
 
         let notifier = Arc::new(CapturingFileOperationNotifier::new());
         let service = JobManager::new(notifier.clone());
-        // 出所と宛先に**同じ `Arc`** を渡してネイティブ経路へ落とす（`use_native_transfer`）。
+        // Pass the **same `Arc`** as source and destination to drop into the native route
+        // (`use_native_transfer`).
         let any_fs: Arc<dyn FileSystem> = fs.clone();
         let items = TransferSource::all_from(
             vec![PathBuf::from("gdrive://10")],
@@ -1280,11 +1336,13 @@ mod reproduced_dirs {
         stamps.clone()
     }
 
-    /// 設定を選んだら、FS が申告した器へ**深いほうから**書き戻す。
+    /// When the setting is chosen, it writes back to the containers the FS reported **from the
+    /// deeper ones first**.
     ///
-    /// 順序を測るのは、逆順の適用（`apply_modified`）が親子どちらの経路でも効いていること
-    /// を固定するため——親を先に直しても、その後に子を直せば親の日時は動かないが、規約を
-    /// 「並びだけで表す」に寄せている以上、並びが崩れたら気付けるようにしておく。
+    /// The order is measured to pin that the reverse-order application (`apply_modified`) is in
+    /// effect on both the parent and the child route — fixing the parent first and the child
+    /// afterwards does not move the parent's time, but since the rule is expressed "by the order
+    /// alone", it is set up so that a broken order is noticed.
     #[test]
     fn the_setting_writes_back_the_folders_the_destination_reproduced() {
         let stamps = run_copy(true);
@@ -1294,20 +1352,21 @@ mod reproduced_dirs {
                 (PathBuf::from("201"), Some(fixed_time(200))),
                 (PathBuf::from("200"), Some(fixed_time(300))),
             ],
-            "再現した器へ深いほうから書き戻すべき; got: {stamps:?}"
+            "should write back to the reproduced containers from the deeper one first; got: {stamps:?}"
         );
     }
 
-    /// **設定を選んでいないなら 1 件も書かない。**
+    /// **If the setting is not chosen, nothing at all is written.**
     ///
-    /// FS の側は設定を知らず、往復ゼロで採れる値を無条件に返す。ここが関門でなくなると、
-    /// フォルダーの更新日時が Google Drive でだけ設定と無関係に戻るようになる。
+    /// The FS side does not know the setting and returns the values obtainable with zero round
+    /// trips unconditionally. If this stops being the gate, folder modification times would be
+    /// written back on Google Drive alone, regardless of the setting.
     #[test]
     fn the_destination_report_alone_does_not_write_anything_back() {
         let stamps = run_copy(false);
         assert!(
             stamps.is_empty(),
-            "設定 OFF では書き戻さないべき; got: {stamps:?}"
+            "should not write back with the setting OFF; got: {stamps:?}"
         );
     }
 }

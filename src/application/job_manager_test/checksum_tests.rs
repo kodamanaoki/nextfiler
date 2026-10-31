@@ -1,9 +1,10 @@
-//! チェックサムファイルの作成ジョブと一括検証ジョブ（#1391）。
+//! The checksum-file creation job and the bulk verification job (#1391).
 //!
-//! 書式化・解析・ダイジェストそのものは `checksum_file` / `file_hash` のユニットテストが
-//! 押さえている。ここは**ジョブとしての振る舞い**——書く前の衝突確認、1 件読めなければ何も
-//! 書かないこと、キャンセル時の後始末、名前を一覧の照合で解決すること、同じファイルを 1 回
-//! しか読まないこと——を見る。
+//! Formatting, parsing and the digests themselves are covered by the unit tests of
+//! `checksum_file` / `file_hash`. What is checked here is the **behavior as a job** — the
+//! conflict check before writing, writing nothing if even one item cannot be read, the cleanup
+//! on cancellation, resolving names by matching against the listing, and reading the same file
+//! only once.
 
 use super::super::*;
 use crate::application::checksum_file::{
@@ -53,7 +54,7 @@ fn dir_item(dir: &str, name: &str) -> FileItem {
     )
 }
 
-/// `DIR` 直下にファイルを並べた模擬 FS（内容つき）。
+/// A mock FS with files laid out directly under `DIR` (with contents).
 fn mock_with_files(files: &[(&str, &[u8])]) -> Arc<MockFileSystem> {
     let fs = MockFileSystem::new(vec![DIR]);
     let mut items = Vec::new();
@@ -74,7 +75,7 @@ fn hex(algorithm: HashAlgorithm, data: &[u8]) -> String {
         .to_string()
 }
 
-/// ジョブを単体で実行する。`on_progress` は進捗のたびに呼ばれる。
+/// Runs a job on its own. `on_progress` is called on every progress notification.
 fn run_with(
     job: &dyn FileJob,
     token: &AtomicBool,
@@ -126,7 +127,7 @@ fn verify_job(
         sources,
         fs,
         base_dir: PathBuf::from(DIR),
-        // テストは OS の言語版に依らない固定値で読む。
+        // The tests read with a fixed value that does not depend on the OS language edition.
         ansi: crate::application::preview::TextEncoding::Windows1252,
         outcome: outcome.clone(),
     };
@@ -150,8 +151,9 @@ fn open_reads(fs: &MockFileSystem, p: &PathBuf) -> usize {
         .count()
 }
 
-/// 複数ファイルを 1 本へ。中身は `format_document` の期待値と完全一致（選択順）。
-/// 落ちる条件: 行の順・書式・出力先・出力名のどれかが変わる。
+/// Several files into one. The contents match the expected value of `format_document` exactly
+/// (in selection order). Fails when: any of the line order, the format, the output destination
+/// or the output name changes.
 #[test]
 fn create_combined_writes_all_lines() {
     let fs = mock_with_files(&[("a.txt", b"abc"), ("b.bin", b"hello")]);
@@ -163,7 +165,7 @@ fn create_combined_writes_all_lines() {
             name: "out.sha256".to_string(),
         },
     );
-    run(&job).expect("成功する");
+    run(&job).expect("succeeds");
 
     let expected = format_document(
         ChecksumFormat::Sha256,
@@ -174,7 +176,7 @@ fn create_combined_writes_all_lines() {
     );
     let body = fs
         .get_write_data(&path("out.sha256"))
-        .expect("書かれている");
+        .expect("it is written");
     assert_eq!(String::from_utf8(body).unwrap(), expected);
     assert!(
         expected
@@ -186,7 +188,8 @@ fn create_combined_writes_all_lines() {
     );
 }
 
-/// ファイルごとに `<name>.<ext>` を 1 本ずつ。落ちる条件: 出力名の規則・1 行ずつの分離が崩れる。
+/// One `<name>.<ext>` per file. Fails when: the output naming rule or the one-line-each
+/// separation breaks.
 #[test]
 fn create_per_file_writes_one_file_each() {
     let fs = mock_with_files(&[("a.txt", b"abc"), ("b.bin", b"hello")]);
@@ -196,7 +199,7 @@ fn create_per_file_writes_one_file_each() {
         ChecksumFormat::Md5,
         ChecksumCreateMode::PerFile,
     );
-    run(&job).expect("成功する");
+    run(&job).expect("succeeds");
 
     let a = String::from_utf8(fs.get_write_data(&path("a.txt.md5")).unwrap()).unwrap();
     let b = String::from_utf8(fs.get_write_data(&path("b.bin.md5")).unwrap()).unwrap();
@@ -208,8 +211,9 @@ fn create_per_file_writes_one_file_each() {
     );
 }
 
-/// 出力名が既にあれば 1 バイトも書かず、ハッシュも計算しない（入力を開かない）。
-/// 落ちる条件: 衝突確認が計算や書き出しの後ろへ回る。
+/// If the output name already exists, not a single byte is written and no hash is computed (the
+/// input is not opened). Fails when: the conflict check moves after the computation or the
+/// writing.
 #[test]
 fn create_refuses_when_name_taken_without_writing() {
     let fs = mock_with_files(&[("a.txt", b"abc"), ("out.sha256", b"old")]);
@@ -221,24 +225,29 @@ fn create_refuses_when_name_taken_without_writing() {
             name: "out.sha256".to_string(),
         },
     );
-    let err = run(&job).expect_err("衝突する");
+    let err = run(&job).expect_err("it conflicts");
     assert!(matches!(err, AppError::AlreadyExists(ref n) if n == "out.sha256"));
 
     assert!(
         fs.get_write_data(&path("out.sha256")).is_none(),
-        "既存を書き換えない"
+        "the existing one is not rewritten"
     );
-    assert_eq!(open_reads(&fs, &path("a.txt")), 0, "ハッシュ前に止まる");
+    assert_eq!(
+        open_reads(&fs, &path("a.txt")),
+        0,
+        "it stops before hashing"
+    );
     assert!(
         !fs.get_calls()
             .iter()
             .any(|c| matches!(c, CallLog::OpenWrite(..) | CallLog::CreateFile(..))),
-        "何も作らない"
+        "nothing is created"
     );
     assert!(outcome.lock().unwrap().is_none());
 }
 
-/// 出力名の衝突は大文字小文字を畳んで見る（PerFile で `a.txt` と `A.TXT` は同じ出力名になる）。
+/// Output-name conflicts are checked with case folded (in PerFile, `a.txt` and `A.TXT` get the
+/// same output name).
 #[test]
 fn create_refuses_output_names_that_collide_with_each_other() {
     let fs = mock_with_files(&[("a.txt", b"abc"), ("A.TXT", b"abd")]);
@@ -252,10 +261,10 @@ fn create_refuses_output_names_that_collide_with_each_other() {
     assert_eq!(open_reads(&fs, &path("a.txt")), 0);
 }
 
-/// 2 件目が読めなければ何も書かない（部分的なチェックサムファイルを作らない）。
+/// If the 2nd item cannot be read, nothing is written (no partial checksum file is created).
 #[test]
 fn create_writes_nothing_when_a_source_is_unreadable() {
-    // b.bin は一覧にあるが内容を持たない＝ open_read が失敗する。
+    // b.bin is in the listing but has no contents = open_read fails.
     let fs = mock_with_files(&[("a.txt", b"abc")]);
     let (job, outcome) = create_job(
         fs.clone(),
@@ -265,18 +274,19 @@ fn create_writes_nothing_when_a_source_is_unreadable() {
             name: "out.sha1".to_string(),
         },
     );
-    let err = run(&job).expect_err("読めない");
+    let err = run(&job).expect_err("it cannot be read");
     assert!(matches!(err, AppError::Io(_)));
     assert!(
         !fs.get_calls()
             .iter()
             .any(|c| matches!(c, CallLog::OpenWrite(..) | CallLog::CreateFile(..))),
-        "何も書かない"
+        "nothing is written"
     );
     assert!(outcome.lock().unwrap().is_none());
 }
 
-/// PerFile で 1 本書いたあとキャンセルされたら、作った分を恒久削除で片付ける。
+/// If canceled after writing one in PerFile, what was created is cleaned up by permanent
+/// deletion.
 #[test]
 fn create_cancel_removes_partial_outputs() {
     let fs = mock_with_files(&[("a.txt", b"abc"), ("b.bin", b"hello")]);
@@ -287,13 +297,13 @@ fn create_cancel_removes_partial_outputs() {
         ChecksumCreateMode::PerFile,
     );
     let cancel = AtomicBool::new(false);
-    // 1 本目（a.txt.md5）を書き終えた報告でキャンセルする。
+    // Cancel on the report that the 1st (a.txt.md5) has been written.
     let on_progress = |info: &ProgressInfo| {
         if info.current_item_name == "a.txt.md5" {
             cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         }
     };
-    let err = run_with(&job, &cancel, &on_progress).expect_err("キャンセルされる");
+    let err = run_with(&job, &cancel, &on_progress).expect_err("it is canceled");
     assert!(matches!(err, AppError::OperationCancelled));
 
     let deleted: Vec<Vec<PathBuf>> = fs
@@ -307,23 +317,25 @@ fn create_cancel_removes_partial_outputs() {
     assert_eq!(
         deleted,
         vec![vec![path("a.txt.md5")]],
-        "作った 1 本だけを片付ける"
+        "only the one that was created is cleaned up"
     );
     assert!(
         !fs.get_calls()
             .iter()
             .any(|c| matches!(c, CallLog::OpenWrite(p, _) if *p == path("b.bin.md5"))),
-        "キャンセル後は 2 本目を作らない"
+        "the 2nd is not created after cancellation"
     );
     assert!(outcome.lock().unwrap().is_none());
 }
 
-/// 空きを確かめた後（ハッシュ計算の間）に同名が現れても、そのファイルを切り詰めたり消したり
-/// しない。出力は `create_file` で実体を確保してから書くので、確保に失敗した時点で止まる。
+/// Even if a same-named file appears after the free-name check (during hash computation), that
+/// file is neither truncated nor deleted. The output is written after securing the entity with
+/// `create_file`, so it stops at the point where securing fails.
 #[test]
 fn create_does_not_touch_an_output_that_appeared_after_the_check() {
-    // 1 本目は作れるが、2 本目は確認（一覧）の後に誰かが作った。一覧には載らず、実体だけある
-    // ——モックの `create_file` は排他的な作成の宣言どおり `AlreadyExists` を返す。
+    // The 1st can be created, but the 2nd was created by someone after the check (the listing).
+    // It is not in the listing and only the entity exists — the mock's `create_file` returns
+    // `AlreadyExists`, as declared for exclusive creation.
     let mut inner = MockFileSystem::new(vec![DIR]);
     inner.existing_paths.push(path("b.bin.md5"));
     let mut items = Vec::new();
@@ -339,7 +351,7 @@ fn create_does_not_touch_an_output_that_appeared_after_the_check() {
         ChecksumFormat::Md5,
         ChecksumCreateMode::PerFile,
     );
-    let err = run(&job).expect_err("2 本目を確保できずに失敗する");
+    let err = run(&job).expect_err("it fails because the 2nd cannot be secured");
     assert!(
         matches!(err, AppError::AlreadyExists(ref n) if n == "b.bin.md5"),
         "{err:?}"
@@ -349,7 +361,7 @@ fn create_does_not_touch_an_output_that_appeared_after_the_check() {
         !calls
             .iter()
             .any(|c| matches!(c, CallLog::OpenWrite(p, _) if *p == path("b.bin.md5"))),
-        "確保できなかった出力へ書いてはならない: {calls:?}"
+        "must not write to an output that could not be secured: {calls:?}"
     );
     let deleted: Vec<PathBuf> = calls
         .iter()
@@ -362,7 +374,7 @@ fn create_does_not_touch_an_output_that_appeared_after_the_check() {
     assert_eq!(
         deleted,
         vec![path("a.txt.md5")],
-        "後始末は自分が作った 1 本目だけ（現れた 2 本目は消さない）"
+        "cleanup covers only the 1st that it created (the 2nd that appeared is not deleted)"
     );
     assert!(outcome.lock().unwrap().is_none());
 }
@@ -381,8 +393,9 @@ fn create_requires_writable_fs() {
     assert!(matches!(run(&job), Err(AppError::Unsupported)));
 }
 
-/// SFV で `;` から始まる名前は、検証でコメントとして読み飛ばされて黙って抜け落ちるので、
-/// 書く前に断る（読みも書きもしない）。GNU 形式なら同じ名前でも書ける。
+/// In SFV, a name starting with `;` would be skipped as a comment during verification and
+/// silently drop out, so it is refused before writing (neither read nor written). The same name
+/// can be written in the GNU format.
 #[test]
 fn create_refuses_sfv_names_that_would_read_as_comments() {
     let fs = mock_with_files(&[(";readme.txt", b"abc")]);
@@ -392,7 +405,7 @@ fn create_refuses_sfv_names_that_would_read_as_comments() {
         ChecksumFormat::Sfv,
         ChecksumCreateMode::PerFile,
     );
-    let err = run(&job).expect_err("SFV では書けない");
+    let err = run(&job).expect_err("it cannot be written in SFV");
     assert!(
         matches!(err, AppError::InvalidFileName(ref n) if n == ";readme.txt"),
         "{err:?}"
@@ -402,11 +415,12 @@ fn create_refuses_sfv_names_that_would_read_as_comments() {
             c,
             CallLog::OpenRead(_) | CallLog::CreateFile(..) | CallLog::OpenWrite(..)
         )),
-        "読みも作りもしない"
+        "neither read nor created"
     );
     assert!(outcome.lock().unwrap().is_none());
 
-    // 対照: SHA-256（GNU 形式）なら同じ名前で書け、検証で一致する。
+    // Control: with SHA-256 (GNU format) the same name can be written and matches on
+    // verification.
     let (job, _) = create_job(
         fs.clone(),
         vec![target(";readme.txt", 3)],
@@ -416,9 +430,11 @@ fn create_refuses_sfv_names_that_would_read_as_comments() {
     run(&job).unwrap();
 }
 
-/// SFV で `\`・改行・末尾の空白を含む名前は、書いても自分で検証できない（`\` は区切り、改行は
-/// 行の切れ目、末尾の空白は解析で削れる）ので、書く前に断る。これらの名前は GNU 形式なら書ける。
-/// これらの名前はローカルには（末尾の全角空白を除き）付かず、リモート FS への作成（#2627）で届く。
+/// In SFV, a name containing `\`, a newline or trailing whitespace could not be verified even if
+/// written (`\` is a separator, a newline is a line break, and trailing whitespace is trimmed by
+/// parsing), so it is refused before writing. These names can be written in the GNU format.
+/// These names cannot be given locally (except a trailing full-width space) and arrive through
+/// creation on a remote FS (#2627).
 #[test]
 fn create_refuses_sfv_names_with_backslash_newline_or_trailing_space() {
     for name in ["a\\b.txt", "a\nb.txt", "a.txt ", "a.txt\u{3000}"] {
@@ -431,7 +447,7 @@ fn create_refuses_sfv_names_with_backslash_newline_or_trailing_space() {
                 name: "out.sfv".to_string(),
             },
         );
-        let err = run(&job).expect_err("SFV では書けない");
+        let err = run(&job).expect_err("it cannot be written in SFV");
         assert!(
             matches!(err, AppError::InvalidFileName(ref n) if n == name),
             "{name:?}: {err:?}"
@@ -441,11 +457,11 @@ fn create_refuses_sfv_names_with_backslash_newline_or_trailing_space() {
                 c,
                 CallLog::OpenRead(_) | CallLog::CreateFile(..) | CallLog::OpenWrite(..)
             )),
-            "{name:?}: 読みも作りもしない"
+            "{name:?}: neither read nor created"
         );
         assert!(outcome.lock().unwrap().is_none(), "{name:?}");
 
-        // 対照: SHA-256（GNU 形式）なら同じ名前で書ける。
+        // Control: with SHA-256 (GNU format) the same name can be written.
         let (job, _) = create_job(
             fs.clone(),
             vec![target(name, 3)],
@@ -458,8 +474,9 @@ fn create_refuses_sfv_names_with_backslash_newline_or_trailing_space() {
     }
 }
 
-/// 名前に `/` を含むファイル（Google Drive では付けられる）は、どの形式にもエスケープが無く、検証で
-/// 区切りとして割られて戻らないので、4 形式すべてで書く前に断る。
+/// A file whose name contains `/` (possible on Google Drive) has no escape in any format and is
+/// split as a separator during verification and cannot be restored, so it is refused before
+/// writing in all 4 formats.
 #[test]
 fn create_refuses_names_with_a_slash_in_every_format() {
     let name = "a/b.txt";
@@ -472,7 +489,7 @@ fn create_refuses_names_with_a_slash_in_every_format() {
             format,
             ChecksumCreateMode::Combined { name: out },
         );
-        let err = run(&job).expect_err("`/` はどの形式でも書けない");
+        let err = run(&job).expect_err("`/` cannot be written in any format");
         assert!(
             matches!(err, AppError::InvalidFileName(ref n) if n == name),
             "{format:?}: {err:?}"
@@ -482,11 +499,12 @@ fn create_refuses_names_with_a_slash_in_every_format() {
                 c,
                 CallLog::OpenRead(_) | CallLog::CreateFile(..) | CallLog::OpenWrite(..)
             )),
-            "{format:?}: 読みも作りもしない"
+            "{format:?}: neither read nor created"
         );
         assert!(outcome.lock().unwrap().is_none(), "{format:?}");
     }
-    // ファイルごとに作るときも、出力名（`a/b.txt.sha256`）でなく入力名で断る。
+    // Even when creating per file, it is refused by the input name rather than the output name
+    // (`a/b.txt.sha256`).
     let fs = mock_with_files(&[(name, b"abc")]);
     let (job, _) = create_job(
         fs.clone(),
@@ -494,15 +512,16 @@ fn create_refuses_names_with_a_slash_in_every_format() {
         ChecksumFormat::Sha256,
         ChecksumCreateMode::PerFile,
     );
-    let err = run(&job).expect_err("ファイルごとでも書けない");
+    let err = run(&job).expect_err("it cannot be written per file either");
     assert!(
         matches!(err, AppError::InvalidFileName(ref n) if n == name),
         "{err:?}"
     );
 }
 
-/// 排他的な新規作成を保証できない FS（SFTP / FTP / WebDAV / S3 / クラウド相当）では始めない。
-/// そこでの `create_file` は既存を上書きするので、計算中に現れた同名を壊し、後始末で消しうる。
+/// It does not start on an FS that cannot guarantee exclusive new creation (SFTP / FTP / WebDAV /
+/// S3 / cloud equivalents). There, `create_file` overwrites an existing item, so it could break
+/// a same-named item that appeared during computation and delete it during cleanup.
 #[test]
 fn create_refuses_a_fs_without_exclusive_create() {
     let fs = mock_with_files(&[("a.txt", b"abc")]);
@@ -520,12 +539,12 @@ fn create_refuses_a_fs_without_exclusive_create() {
             c,
             CallLog::OpenRead(_) | CallLog::CreateFile(..) | CallLog::OpenWrite(..)
         )),
-        "読みも作りもしない: {calls:?}"
+        "neither read nor created: {calls:?}"
     );
     assert!(outcome.lock().unwrap().is_none());
 }
 
-/// 出力名は出力先直下の 1 セグメントでなければならない。
+/// The output name must be a single segment directly under the output destination.
 #[test]
 fn create_rejects_path_like_combined_name() {
     let fs = mock_with_files(&[("a.txt", b"abc")]);
@@ -537,7 +556,7 @@ fn create_rejects_path_like_combined_name() {
             name: r"..\x.sha256".to_string(),
         },
     );
-    let err = run(&job).expect_err("拒否される");
+    let err = run(&job).expect_err("it is rejected");
     assert!(matches!(err, AppError::InvalidFileName(ref n) if n == r"..\x.sha256"));
     assert_eq!(open_reads(&fs, &path("a.txt")), 0);
 }
@@ -546,7 +565,7 @@ fn sums_line(algorithm: HashAlgorithm, data: &[u8], name: &str) -> String {
     format!("{} *{name}\n", hex(algorithm, data))
 }
 
-/// 一致・不一致・欠落・読めない・基準の外、がそれぞれの判定になる。
+/// Match, mismatch, missing, unreadable and outside the base each become their own verdict.
 #[test]
 fn verify_reports_match_mismatch_missing_unreadable_unresolvable() {
     let sums = [
@@ -562,7 +581,7 @@ fn verify_reports_match_mismatch_missing_unreadable_unresolvable() {
         ("bad.txt", b"abc"),
         ("sums.sha256", sums.as_bytes()),
     ]);
-    // locked.txt は一覧にあるが内容を持たない＝読めない。
+    // locked.txt is in the listing but has no contents = unreadable.
     let mut listing = vec![
         file_item(DIR, "ok.txt", 3),
         file_item(DIR, "bad.txt", 3),
@@ -572,7 +591,7 @@ fn verify_reports_match_mismatch_missing_unreadable_unresolvable() {
     fs.set_directory_listing(PathBuf::from(DIR), listing);
 
     let (job, outcome) = verify_job(fs.clone(), vec![target("sums.sha256", sums.len() as u64)]);
-    run(&job).expect("成功する");
+    run(&job).expect("succeeds");
 
     let v = verdicts(&outcome);
     assert_eq!(v.len(), 5);
@@ -590,7 +609,7 @@ fn verify_reports_match_mismatch_missing_unreadable_unresolvable() {
     assert_eq!(sources[0].problem, None);
 }
 
-/// 名前は一覧の名前キー照合で解決する（大文字小文字を畳む）。
+/// Names are resolved by name-key matching against the listing (case is folded).
 #[test]
 fn verify_resolves_names_by_listing_case_insensitively() {
     let sums = sums_line(HashAlgorithm::Sha256, b"abc", "A.TXT");
@@ -600,7 +619,7 @@ fn verify_resolves_names_by_listing_case_insensitively() {
     assert_eq!(verdicts(&outcome), vec![ChecksumVerdict::Match]);
 }
 
-/// サブフォルダーの行は `/` でも `\` でも降りて解決できる。
+/// A row in a subfolder can be descended into and resolved with either `/` or `\`.
 #[test]
 fn verify_resolves_subdirectory_entries() {
     let sums = [
@@ -634,17 +653,17 @@ fn verify_resolves_subdirectory_entries() {
             ChecksumVerdict::Missing,
             ChecksumVerdict::Missing,
         ],
-        "途中がファイル・最後がフォルダーは欠落"
+        "a file in the middle, or a folder at the end, is missing"
     );
     let listed = fs
         .get_calls()
         .iter()
         .filter(|c| matches!(c, CallLog::ListDirectory(p) if p.as_path() == std::path::Path::new("C:/work/sub")))
         .count();
-    assert_eq!(listed, 1, "同じフォルダーの一覧は 1 回だけ");
+    assert_eq!(listed, 1, "the same folder is listed only once");
 }
 
-/// 同じファイルを複数アルゴリズムの行で参照しても、読むのは 1 回。
+/// Even if the same file is referenced by rows of several algorithms, it is read only once.
 #[test]
 fn verify_hashes_a_shared_file_once() {
     let sums = [
@@ -662,7 +681,8 @@ fn verify_hashes_a_shared_file_once() {
     assert_eq!(open_reads(&fs, &path("a.txt")), 1);
 }
 
-/// 読める行が無いチェックサムファイルは「不一致」ではなく NoEntries（壊れた行は別に数える）。
+/// A checksum file with no readable rows is NoEntries, not "Mismatch" (broken rows are counted
+/// separately).
 #[test]
 fn verify_unparseable_checksum_file_reports_no_entries_not_mismatch() {
     let sums = "garbage\nmore garbage\n";
@@ -679,7 +699,7 @@ fn verify_unparseable_checksum_file_reports_no_entries_not_mismatch() {
     assert!(out.sources[0].unreadable_lines > 0);
 }
 
-/// 拡張子 `.sfv`（大文字小文字無視）なら CRC32 の行として読む。
+/// With the extension `.sfv` (case-insensitive), it is read as CRC32 rows.
 #[test]
 fn verify_sfv_by_extension() {
     let sums = "; comment\na.txt 352441C2\n";
@@ -693,8 +713,9 @@ fn verify_sfv_by_extension() {
     );
 }
 
-/// 拡張子が `.sfv` でなくても、GNU / BSD として読めず SFV としてなら読めれば SFV とみなす
-/// （作成ダイアログの名前欄は自由入力で、SFV を `checksums.txt` の名前で書き出せる）。
+/// Even if the extension is not `.sfv`, if it cannot be read as GNU / BSD but can be read as SFV,
+/// it is regarded as SFV (the name field of the creation dialog is free input, and an SFV can be
+/// written out under the name `checksums.txt`).
 #[test]
 fn verify_sfv_content_without_the_sfv_extension() {
     let sums = "; comment\na.txt 352441C2\n";
@@ -704,12 +725,13 @@ fn verify_sfv_content_without_the_sfv_extension() {
     assert_eq!(verdicts(&outcome), vec![ChecksumVerdict::Match]);
 }
 
-/// 同じ名前キーの項目が複数あるとき（大文字小文字だけ違う 2 件）は、書かれた名前と完全に
-/// 一致する方を読む。先頭を取る作りに戻ると、別の実体を照合して不一致と言う。
+/// When several items have the same name key (2 items differing only in case), the one that
+/// matches the written name exactly is read. If it reverted to taking the first one, it would
+/// check a different entity and report a mismatch.
 #[test]
 fn verify_prefers_the_exact_name_among_same_key_candidates() {
     let sums = sums_line(HashAlgorithm::Sha256, b"abc", "a.txt");
-    // 一覧の先頭に `A.txt`（中身が違う）を置く。
+    // Put `A.txt` (with different contents) at the head of the listing.
     let fs = mock_with_files(&[
         ("A.txt", b"other"),
         ("a.txt", b"abc"),
@@ -719,11 +741,16 @@ fn verify_prefers_the_exact_name_among_same_key_candidates() {
     run(&job).unwrap();
     assert_eq!(verdicts(&outcome), vec![ChecksumVerdict::Match]);
     assert_eq!(open_reads(&fs, &path("a.txt")), 1);
-    assert_eq!(open_reads(&fs, &path("A.txt")), 0, "名前の違う方は読まない");
+    assert_eq!(
+        open_reads(&fs, &path("A.txt")),
+        0,
+        "the one with a different name is not read"
+    );
 }
 
-/// ハッシュの途中で止めたら `OperationCancelled` で抜け、結果を書かない（UI は `is_ok()` で
-/// 結果ダイアログを出すかを決めるが、受け皿が空である契約も守る）。
+/// If stopped midway through hashing, it exits with `OperationCancelled` and writes no result
+/// (the UI decides whether to show the result dialog by `is_ok()`, but the contract that the
+/// receptacle is empty is kept too).
 #[test]
 fn verify_cancelled_while_hashing_writes_no_outcome() {
     let sums = format!(
@@ -738,37 +765,42 @@ fn verify_cancelled_while_hashing_writes_no_outcome() {
     ]);
     let (job, outcome) = verify_job(fs.clone(), vec![target("sums.sha256", sums.len() as u64)]);
     let cancel = AtomicBool::new(false);
-    // 1 本目のハッシュに入った報告で止める。
+    // Stop on the report that the 1st hash has begun.
     let on_progress = |info: &ProgressInfo| {
         if info.current_item_name == "a.txt" {
             cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         }
     };
-    let err = run_with(&job, &cancel, &on_progress).expect_err("キャンセルされる");
+    let err = run_with(&job, &cancel, &on_progress).expect_err("it is canceled");
     assert!(matches!(err, AppError::OperationCancelled));
     assert_eq!(*outcome.lock().unwrap(), ChecksumVerifyOutcome::default());
-    assert_eq!(open_reads(&fs, &path("b.txt")), 0, "止めた後は次を読まない");
+    assert_eq!(
+        open_reads(&fs, &path("b.txt")),
+        0,
+        "the next one is not read after stopping"
+    );
 }
 
-/// 解決の前に止められていれば、チェックサムファイルすら開かない。
+/// If stopped before resolution, not even the checksum file is opened.
 #[test]
 fn verify_cancelled_before_resolution_reads_nothing() {
     let sums = sums_line(HashAlgorithm::Sha256, b"abc", "a.txt");
     let fs = mock_with_files(&[("a.txt", b"abc"), ("sums.sha256", sums.as_bytes())]);
     let (job, outcome) = verify_job(fs.clone(), vec![target("sums.sha256", sums.len() as u64)]);
-    let err = run_with(&job, &AtomicBool::new(true), &|_| {}).expect_err("キャンセルされる");
+    let err = run_with(&job, &AtomicBool::new(true), &|_| {}).expect_err("it is canceled");
     assert!(matches!(err, AppError::OperationCancelled));
     assert_eq!(*outcome.lock().unwrap(), ChecksumVerifyOutcome::default());
     assert_eq!(open_reads(&fs, &path("sums.sha256")), 0);
 }
 
-/// 完全に同じ名前の項目が 2 件ある（Google Drive は並べられる）と、どちらを照合するか決められない。
-/// 先頭を取ると無関係な実体で一致・不一致を言うので、照合せずに `Ambiguous` にする。
+/// If there are 2 items with exactly the same name (Google Drive can list them), it cannot decide
+/// which one to check. Taking the first would report a match or mismatch for an unrelated
+/// entity, so it becomes `Ambiguous` without checking.
 #[test]
 fn verify_does_not_pick_one_of_several_exactly_named_items() {
     let sums = sums_line(HashAlgorithm::Sha256, b"abc", "a.txt");
     let fs = MockFileSystem::new(vec![DIR]);
-    // 同じ名前・別 ID の 2 件（パスは id の代わり）。
+    // 2 items with the same name and different IDs (the path stands in for the id).
     let first = PathBuf::from(format!("{DIR}/id-1"));
     let second = PathBuf::from(format!("{DIR}/id-2"));
     fs.set_read_data(first.clone(), b"abc".to_vec());
@@ -796,12 +828,13 @@ fn verify_does_not_pick_one_of_several_exactly_named_items() {
     let (job, outcome) = verify_job(fs.clone(), vec![target("sums.sha256", sums.len() as u64)]);
     run(&job).unwrap();
     assert_eq!(verdicts(&outcome), vec![ChecksumVerdict::Ambiguous]);
-    assert_eq!(open_reads(&fs, &first), 0, "どちらも読まない");
-    assert_eq!(open_reads(&fs, &second), 0, "どちらも読まない");
+    assert_eq!(open_reads(&fs, &first), 0, "neither is read");
+    assert_eq!(open_reads(&fs, &second), 0, "neither is read");
 }
 
-/// 名前に `\` を含むファイル（Google Drive / SFTP では付けられる）を SHA-256 でまとめて作り、
-/// そのまま検証すると一致する。作成側は GNU のエスケープを付け、検証側はそれを区切りと読まない。
+/// Files whose names contain `\` (possible on Google Drive / SFTP) are created together with
+/// SHA-256, and verifying them as is gives a match. The creating side adds the GNU escape, and
+/// the verifying side does not read it as a separator.
 #[test]
 fn verify_round_trips_a_name_containing_a_backslash() {
     let name = "a\\b.txt";
@@ -814,7 +847,7 @@ fn verify_round_trips_a_name_containing_a_backslash() {
     );
     assert!(
         document.starts_with('\\'),
-        "GNU のエスケープ付きで書かれる: {document}"
+        "written with the GNU escape: {document}"
     );
     fs.set_read_data(path("sums.sha256"), document.as_bytes().to_vec());
     fs.set_directory_listing(
@@ -839,8 +872,9 @@ fn verify_round_trips_a_name_containing_a_backslash() {
     assert_eq!(verdicts(&outcome), vec![ChecksumVerdict::Match]);
 }
 
-/// 2 文字目が `:` の名前（SFTP などでは付けられる）を SHA-256 でまとめて作り、そのまま検証すると
-/// 一致する。ドライブ指定（`C:\`・`C:/`）と取り違えて「場所を解決できません」にしない。
+/// Files whose names have `:` as the 2nd character (possible on SFTP and others) are created
+/// together with SHA-256, and verifying them as is gives a match. They are not mistaken for a
+/// drive specification (`C:\`, `C:/`) and turned into "Cannot resolve location".
 #[test]
 fn verify_round_trips_a_name_with_a_colon_second() {
     let name = "x:y.txt";
@@ -874,9 +908,9 @@ fn verify_round_trips_a_name_with_a_colon_second() {
     assert_eq!(verdicts(&outcome), vec![ChecksumVerdict::Match]);
 }
 
-/// 名前の末尾が CR のファイル（SFTP / Google Drive では付けられる）を SHA-256 で作り、そのまま
-/// 検証すると一致する（#2645）。CR を生のまま書くと、解析が CRLF の行末として名前の CR を落とし
-/// 「見つかりません」になる。
+/// A file whose name ends in CR (possible on SFTP / Google Drive) is created with SHA-256, and
+/// verifying it as is gives a match (#2645). If the CR were written raw, parsing would drop the
+/// name's CR as a CRLF line ending and the result would be "Missing".
 #[test]
 fn verify_round_trips_a_name_ending_in_cr() {
     let name = "a.txt\r";
@@ -889,7 +923,7 @@ fn verify_round_trips_a_name_ending_in_cr() {
     );
     assert!(
         document.starts_with('\\') && !document.contains('\r'),
-        "CR は行頭 `\\` 付きの `\\r` で書かれる: {document:?}"
+        "CR is written as `\\r` with a leading `\\` on the line: {document:?}"
     );
     fs.set_read_data(path("sums.sha256"), document.as_bytes().to_vec());
     fs.set_directory_listing(
@@ -914,8 +948,9 @@ fn verify_round_trips_a_name_ending_in_cr() {
     assert_eq!(verdicts(&outcome), vec![ChecksumVerdict::Match]);
 }
 
-/// `sha256sum --tag` が名前に `\` を含むファイルに書く行（`\SHA256 (a\\b.txt) = …`、
-/// coreutils 8.32 で実測した形）を読み、名前の `\` を区切りと読まずに照合して一致する。
+/// It reads the line that `sha256sum --tag` writes for a file whose name contains `\`
+/// (`\SHA256 (a\\b.txt) = …`, the form measured with coreutils 8.32), and checks it without
+/// reading the name's `\` as a separator, giving a match.
 #[test]
 fn verify_reads_an_escaped_bsd_tagged_line() {
     let name = "a\\b.txt";
@@ -949,7 +984,7 @@ fn verify_reads_an_escaped_bsd_tagged_line() {
     assert_eq!(verdicts(&outcome), vec![ChecksumVerdict::Match]);
 }
 
-/// 上限を超えるチェックサムファイルは読まずに TooLarge（他の source は続ける）。
+/// A checksum file over the limit is not read and becomes TooLarge (the other sources continue).
 #[test]
 fn verify_too_large_checksum_file() {
     let big = vec![b'0'; MAX_CHECKSUM_FILE_BYTES as usize + 1];
@@ -978,12 +1013,12 @@ fn verify_too_large_checksum_file() {
     assert_eq!(out.rows[0].verdict, ChecksumVerdict::Match);
 }
 
-/// チェックサムファイル自体が開けないときは ReadFailed（ジョブは失敗しない）。
+/// When the checksum file itself cannot be opened, it is ReadFailed (the job does not fail).
 #[test]
 fn verify_unreadable_checksum_file_is_reported_not_raised() {
     let fs = mock_with_files(&[("a.txt", b"abc")]);
     let (job, outcome) = verify_job(fs, vec![target("missing.sha256", 10)]);
-    run(&job).expect("失敗にしない");
+    run(&job).expect("it is not made a failure");
     let out = outcome.lock().unwrap();
     assert!(matches!(
         out.sources[0].problem,
@@ -991,7 +1026,8 @@ fn verify_unreadable_checksum_file_is_reported_not_raised() {
     ));
 }
 
-/// 作成ジョブの出力を検証ジョブに通すと全件一致する（書式と解析が噛み合っている）。
+/// Passing the creation job's output through the verification job matches every item (the format
+/// and the parsing mesh).
 #[test]
 fn create_then_verify_round_trip() {
     for format in ChecksumFormat::ALL {
@@ -1005,7 +1041,7 @@ fn create_then_verify_round_trip() {
         );
         run(&create).unwrap();
 
-        // 書かれた内容を読み返せる実体としてモックへ載せ直す。
+        // Put what was written back onto the mock as an entity that can be read back.
         let body = fs.get_write_data(&path(&name)).unwrap();
         fs.set_read_data(path(&name), body.clone());
         fs.set_directory_listing(
@@ -1027,11 +1063,13 @@ fn create_then_verify_round_trip() {
     }
 }
 
-/// 途中・末尾がリンクの行は辿らずに「場所を解決できません」（#2634）。リンクは字面が素直でも
-/// 基準のフォルダーの外を指しうる。中身を透過的に読める reparse（重複除去）は実体として読む。
+/// A row whose middle or end is a link is not followed and becomes "Cannot resolve location"
+/// (#2634). A link can point outside the base folder even if its literal form looks innocent. A
+/// reparse point whose contents can be read transparently (deduplication) is read as an entity.
 ///
-/// 落ちる条件: リンクの判定を外す（全部 Match）／属性だけで判定する（SFTP 型の `Symlink` +
-/// 属性 0 が Match）／透過 tag まで弾く（`dedup.txt` が Unresolvable）。
+/// Fails when: the link check is removed (everything is Match), the decision is made by
+/// attributes alone (an SFTP-style `Symlink` + attribute 0 is Match), or even transparent tags
+/// are rejected (`dedup.txt` is Unresolvable).
 #[test]
 fn verify_does_not_follow_links_inside_the_base() {
     const REPARSE: u32 = 0x400;
@@ -1053,15 +1091,15 @@ fn verify_does_not_follow_links_inside_the_base() {
         vec![
             file_item(DIR, "a.txt", 3),
             file_item(DIR, "sums.sha256", sums.len() as u64),
-            // ローカルのジャンクションは `Directory` + reparse 属性で列挙される。
+            // A local junction is enumerated as `Directory` + the reparse attribute.
             item("link", FileType::Directory, REPARSE | 0x10, 0xA000_0003),
             item("link.txt", FileType::Symlink, REPARSE | 0x20, 0xA000_000C),
-            // SFTP / FTP のリンクは `Symlink` + 属性 0。
+            // An SFTP / FTP link is `Symlink` + attribute 0.
             item("sftp_link.txt", FileType::Symlink, 0, 0),
             item("dedup.txt", FileType::File, REPARSE | 0x20, 0x8000_0013),
         ],
     );
-    // 辿れば一致してしまう中身を置いておく。
+    // Place contents that would match if followed.
     fs.set_directory_listing(
         PathBuf::from("C:/work/link"),
         vec![file_item("C:/work/link", "x.txt", 3)],
@@ -1090,21 +1128,22 @@ fn verify_does_not_follow_links_inside_the_base() {
     let listed_link = fs.get_calls().iter().any(|c| {
         matches!(c, CallLog::ListDirectory(p) if p.as_path() == std::path::Path::new("C:/work/link"))
     });
-    assert!(!listed_link, "リンクのフォルダーへ降りない");
+    assert!(!listed_link, "it does not descend into a link folder");
     for p in [
         "C:/work/link/x.txt",
         "C:/work/link.txt",
         "C:/work/sftp_link.txt",
     ] {
-        assert_eq!(open_reads(&fs, &PathBuf::from(p)), 0, "{p} を読まない");
+        assert_eq!(open_reads(&fs, &PathBuf::from(p)), 0, "{p} is not read");
     }
 }
 
-/// 本物のローカル FS で、ジャンクション（と、作れる環境ならファイルのシンボリックリンク）の
-/// 先にある基準の外のファイルを読まない（#2634）。モックの属性ではなく、列挙が実際にリンクを
-/// そう返すかまで含めて確かめる。
+/// On the real local FS, it does not read files outside the base that lie beyond a junction (and,
+/// where it can be created, a file symbolic link) (#2634). It verifies not the mock's attributes
+/// but whether the enumeration actually returns the link that way.
 ///
-/// 落ちる条件: ローカルの一覧がリンクを返す形に対してガードが効かない（`j/a.txt` が Match）。
+/// Fails when: the guard does not work against the form in which the local listing returns the
+/// link (`j/a.txt` is Match).
 #[test]
 fn verify_does_not_follow_a_real_junction_or_symlink() {
     use crate::infrastructure::local_filesystem::LocalFileSystem;

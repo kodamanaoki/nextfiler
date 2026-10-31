@@ -9,7 +9,8 @@ use crate::tests::mocks::{
 use std::path::PathBuf;
 use std::sync::Arc;
 
-/// テスト用: `cross_fs_copy_items` を固定の上書き選択で呼ぶ。outcomes は破棄して Result を返す。
+/// For tests: calls `cross_fs_copy_items` with a fixed overwrite choice. Discards the outcomes
+/// and returns the Result.
 fn run_cross_fs_copy(
     srcs: Vec<PathBuf>,
     src_fs: Arc<dyn FileSystem>,
@@ -36,8 +37,9 @@ fn run_cross_fs_copy(
     result
 }
 
-/// src と別インスタンスにして cross-FS パスを強制するラッパー。
-/// `is_same_filesystem` はインスタンス同一性（`Arc::ptr_eq`）なので別インスタンスなら必ず異 FS 扱いになる。
+/// A wrapper that makes it a separate instance from src to force the cross-FS route.
+/// `is_same_filesystem` is instance identity (`Arc::ptr_eq`), so a separate instance is always
+/// treated as a different FS.
 struct DestMockFs(Arc<MockFileSystem>);
 
 impl FileSystem for DestMockFs {
@@ -80,11 +82,12 @@ fn open_write_paths(calls: &[CallLog]) -> Vec<PathBuf> {
 }
 
 // -----------------------------------------------------------------------
-// 競合解決: Skip
+// Conflict resolution: Skip
 // -----------------------------------------------------------------------
 #[test]
 fn test_cross_fs_copy_conflict_skip() {
-    // コピー先に同名ファイルが存在し Skip を選択したとき OpenWrite が呼ばれない
+    // When a same-named file exists at the copy destination and Skip is chosen, OpenWrite is not
+    // called
     let src = MockFileSystem::new(vec![]);
     let file_path = PathBuf::from("C:\\src\\file.txt");
     src.set_read_data(file_path.clone(), b"hello".to_vec());
@@ -108,12 +111,12 @@ fn test_cross_fs_copy_conflict_skip() {
 }
 
 // -----------------------------------------------------------------------
-// 競合解決: SkipAll
+// Conflict resolution: SkipAll
 // -----------------------------------------------------------------------
 #[test]
 fn test_cross_fs_copy_conflict_skip_all() {
-    // 2ファイルともコピー先に存在し、最初のファイルで SkipAll を選択したとき
-    // 残りも自動的にスキップされ OpenWrite が一切呼ばれない
+    // When both files exist at the copy destination and SkipAll is chosen at the first file,
+    // the rest are skipped automatically and OpenWrite is never called
     let src = MockFileSystem::new(vec![]);
     let file1 = PathBuf::from("C:\\src\\file1.txt");
     let file2 = PathBuf::from("C:\\src\\file2.txt");
@@ -142,12 +145,12 @@ fn test_cross_fs_copy_conflict_skip_all() {
 }
 
 // -----------------------------------------------------------------------
-// 競合解決: OverwriteAll
+// Conflict resolution: OverwriteAll
 // -----------------------------------------------------------------------
 #[test]
 fn test_cross_fs_copy_conflict_overwrite_all() {
-    // 2ファイルともコピー先に存在し、最初のファイルで OverwriteAll を選択したとき
-    // 両ファイルが上書きされる
+    // When both files exist at the copy destination and OverwriteAll is chosen at the first
+    // file, both files are overwritten
     let src = MockFileSystem::new(vec![]);
     let file1 = PathBuf::from("C:\\src\\file1.txt");
     let file2 = PathBuf::from("C:\\src\\file2.txt");
@@ -178,11 +181,12 @@ fn test_cross_fs_copy_conflict_overwrite_all() {
 }
 
 // -----------------------------------------------------------------------
-// 競合解決: KeepBoth（#801）
+// Conflict resolution: KeepBoth (#801)
 // -----------------------------------------------------------------------
 #[test]
 fn test_cross_fs_copy_conflict_keep_both_writes_a_new_name() {
-    // 既存の宛先には触れず、`foo~1.txt` へ書く（複製と同じ命名規則）。
+    // The existing destination is left untouched, and it writes to `foo~1.txt` (the same naming
+    // rule as duplication).
     let src = MockFileSystem::new(vec![]);
     let file_path = PathBuf::from("C:\\src\\file.txt");
     src.set_read_data(file_path.clone(), b"hello".to_vec());
@@ -202,13 +206,14 @@ fn test_cross_fs_copy_conflict_keep_both_writes_a_new_name() {
     assert_eq!(
         open_write_paths(&dest_inner.get_calls()),
         vec![PathBuf::from("C:\\dest\\file~1.txt")],
-        "KeepBoth: 既存を避けた別名へ書くこと"
+        "KeepBoth: must write to another name that avoids the existing one"
     );
 }
 
 #[test]
 fn test_cross_fs_copy_conflict_keep_both_all_applies_to_the_rest() {
-    // 「以降に適用」は KeepBoth でも効く（受け入れ条件）。2 件目以降も尋ねずに別名で書く。
+    // "Apply to the rest" works for KeepBoth too (acceptance condition). The 2nd and later items
+    // are also written under another name without asking.
     let src = MockFileSystem::new(vec![]);
     let file1 = PathBuf::from("C:\\src\\file1.txt");
     let file2 = PathBuf::from("C:\\src\\file2.txt");
@@ -241,7 +246,8 @@ fn test_cross_fs_copy_conflict_keep_both_all_applies_to_the_rest() {
     );
 }
 
-/// 渡された競合情報を記録し、固定の選択を返す delegate（#801 の比較材料の検証用）。
+/// A delegate that records the conflict information it was given and returns a fixed choice (for
+/// verifying the comparison material of #801).
 struct RecordingDelegate {
     choice: OverwriteChoice,
     seen: std::sync::Mutex<Vec<crate::domain::job_ui::ConflictInfo>>,
@@ -260,13 +266,14 @@ impl crate::domain::job_ui::JobUiDelegate for RecordingDelegate {
 
 #[test]
 fn test_cross_fs_copy_conflict_passes_both_sides_to_the_dialog() {
-    // ダイアログには名前だけでなく両側のサイズが渡る（#801 の受け入れ条件）。
+    // The dialog is given the sizes of both sides, not only the name (acceptance condition of
+    // #801).
     let src = MockFileSystem::new(vec![]);
     let file_path = PathBuf::from("C:\\src\\file.txt");
-    src.set_read_data(file_path.clone(), b"12345".to_vec()); // 5 バイト
+    src.set_read_data(file_path.clone(), b"12345".to_vec()); // 5 bytes
 
     let dest_inner = Arc::new(MockFileSystem::new(vec!["C:\\dest\\file.txt"]));
-    dest_inner.set_read_data(PathBuf::from("C:\\dest\\file.txt"), b"12".to_vec()); // 2 バイト
+    dest_inner.set_read_data(PathBuf::from("C:\\dest\\file.txt"), b"12".to_vec()); // 2 bytes
     let src_fs: Arc<dyn FileSystem> = Arc::new(src);
     let dest_fs: Arc<dyn FileSystem> = Arc::new(DestMockFs(dest_inner));
 
@@ -294,19 +301,29 @@ fn test_cross_fs_copy_conflict_passes_both_sides_to_the_dialog() {
     let seen = ui.seen.lock().unwrap();
     assert_eq!(seen.len(), 1);
     assert_eq!(seen[0].name, "file.txt");
-    assert_eq!(seen[0].source.size, Some(5), "コピー元のサイズが渡ること");
-    assert_eq!(seen[0].dest.size, Some(2), "コピー先のサイズが渡ること");
+    assert_eq!(
+        seen[0].source.size,
+        Some(5),
+        "the copy source's size is passed"
+    );
+    assert_eq!(
+        seen[0].dest.size,
+        Some(2),
+        "the copy destination's size is passed"
+    );
 }
 
-/// 大小を畳んで衝突を検出する宛先 FS（Windows ローカル FS / OneDrive / Dropbox の挙動）。
+/// A destination FS that detects conflicts with case folded (the behavior of the Windows local
+/// FS / OneDrive / Dropbox).
 ///
-/// 問い合わせに来たパスを実在する項目の**実表記**へ寄せてから委譲する。`exists` は大小違いでも
-/// 真を返し、`get_item` は実表記の名前を返す —— Windows の `FindFirstFileW` が `cFileName` に
-/// 格納名を返すのと同じ。`MockFileSystem` は問い合わせたパスから名前を導いてしまうので、この
-/// 寄せを挟まないと「畳んで検出した競合」を再現できない。
+/// It snaps the queried path to the **real spelling** of the existing item before delegating.
+/// `exists` returns true even for a different case, and `get_item` returns the real-spelling
+/// name — the same as Windows' `FindFirstFileW` returning the stored name in `cFileName`.
+/// `MockFileSystem` derives the name from the queried path, so without this snapping a "conflict
+/// detected by folding" cannot be reproduced.
 struct CaseFoldingDestFs {
     inner: Arc<MockFileSystem>,
-    /// 宛先に実在する項目の実パス。
+    /// The real path of the item that actually exists at the destination.
     real: PathBuf,
 }
 
@@ -350,19 +367,21 @@ impl FileSystem for CaseFoldingDestFs {
 
 #[test]
 fn test_cross_fs_copy_folded_conflict_passes_the_real_dest_name() {
-    // 畳んで検出した競合では、ダイアログへ**宛先の実名**まで渡ること（#1186）。
-    // `Report.txt` を書こうとして `report.txt` に当たる場面で、消えるのは後者。ここが
-    // コピー元の表記のままだと、ユーザーは宛先に存在しない名前を見せられて上書きを承認する。
+    // For a conflict detected by folding, the dialog must be passed the **real name at the
+    // destination** (#1186). In the scene where writing `Report.txt` hits `report.txt`, the one
+    // that disappears is the latter. If this stays the copy source's spelling, the user is shown
+    // a name that does not exist at the destination and approves the overwrite.
     //
-    // ダイアログ側の単体テストは「`dest_name` が入っていれば出す」ことしか守らない。実名を
-    // **積む側**（`conflict_info`）が抜けても気付けるよう、コピー経路を通して観測する。
+    // The dialog side's unit test only guards "show `dest_name` if it is set". So that a missing
+    // real name on the **side that fills it in** (`conflict_info`) is noticed, it is observed
+    // through the copy route.
     let src = MockFileSystem::new(vec![]);
     let file_path = PathBuf::from("C:\\src\\Report.txt");
-    src.set_read_data(file_path.clone(), b"12345".to_vec()); // 5 バイト
+    src.set_read_data(file_path.clone(), b"12345".to_vec()); // 5 bytes
 
     let real_dest = PathBuf::from("C:\\dest\\report.txt");
     let dest_inner = Arc::new(MockFileSystem::new(vec!["C:\\dest\\report.txt"]));
-    dest_inner.set_read_data(real_dest.clone(), b"12".to_vec()); // 2 バイト
+    dest_inner.set_read_data(real_dest.clone(), b"12".to_vec()); // 2 bytes
     let src_fs: Arc<dyn FileSystem> = Arc::new(src);
     let dest_fs: Arc<dyn FileSystem> = Arc::new(CaseFoldingDestFs {
         inner: dest_inner,
@@ -392,24 +411,29 @@ fn test_cross_fs_copy_folded_conflict_passes_the_real_dest_name() {
 
     let seen = ui.seen.lock().unwrap();
     assert_eq!(seen.len(), 1);
-    assert_eq!(seen[0].name, "Report.txt", "コピー元は書こうとしている名前");
+    assert_eq!(
+        seen[0].name, "Report.txt",
+        "the copy source is the name being written"
+    );
     assert_eq!(
         seen[0].dest_name(),
         "report.txt",
-        "コピー先は実在する項目の名前"
+        "the copy destination is the name of the item that actually exists"
     );
     assert!(seen[0].names_differ());
-    // 実名と比較材料が同じ 1 往復から取れていること（畳んだ先のメタデータに届いている）。
+    // The real name and the comparison material must come from the same single round trip (the
+    // metadata of the folded target is reached).
     assert_eq!(seen[0].source.size, Some(5));
     assert_eq!(seen[0].dest.size, Some(2));
 }
 
 // -----------------------------------------------------------------------
-// 競合解決: Cancel
+// Conflict resolution: Cancel
 // -----------------------------------------------------------------------
 #[test]
 fn test_cross_fs_copy_conflict_cancel() {
-    // コピー先に同名ファイルが存在し Cancel を選択したとき OperationCancelled が返る
+    // When a same-named file exists at the copy destination and Cancel is chosen,
+    // OperationCancelled is returned
     let src = MockFileSystem::new(vec![]);
     let file_path = PathBuf::from("C:\\src\\file.txt");
     src.set_read_data(file_path.clone(), b"data".to_vec());
@@ -429,13 +453,13 @@ fn test_cross_fs_copy_conflict_cancel() {
 }
 
 // -----------------------------------------------------------------------
-// エラー伝播: ソース読み込み失敗
+// Error propagation: source read failure
 // -----------------------------------------------------------------------
 #[test]
 fn test_cross_fs_copy_src_read_failure() {
-    // open_read に失敗するとき（read_data が未設定）エラーが伝播する
+    // When open_read fails (read_data is not set), the error propagates
     let src = MockFileSystem::new(vec![]);
-    // read_data を意図的に設定しない → open_read が Err を返す
+    // read_data is intentionally not set -> open_read returns Err
     let file_path = PathBuf::from("C:\\src\\missing.txt");
 
     let dest_inner = Arc::new(MockFileSystem::new(vec![]));
@@ -453,11 +477,11 @@ fn test_cross_fs_copy_src_read_failure() {
 }
 
 // -----------------------------------------------------------------------
-// エラー伝播: 書き込み先オープン失敗
+// Error propagation: failure to open the write target
 // -----------------------------------------------------------------------
 #[test]
 fn test_cross_fs_copy_dest_write_failure() {
-    // open_write が失敗するとき（open_write_fail = true）エラーが伝播する
+    // When open_write fails (open_write_fail = true), the error propagates
     let src = MockFileSystem::new(vec![]);
     let file_path = PathBuf::from("C:\\src\\file.txt");
     src.set_read_data(file_path.clone(), b"data".to_vec());
@@ -479,16 +503,16 @@ fn test_cross_fs_copy_dest_write_failure() {
 }
 
 // -----------------------------------------------------------------------
-// クロスFS移動: コピー成功・削除失敗
+// Cross-FS move: copy succeeds, deletion fails
 // -----------------------------------------------------------------------
 #[test]
 fn test_cross_fs_move_copy_ok_delete_fails() {
-    // クロスFS移動でコピーは成功するが、元ファイルの削除が失敗したとき
-    // JobManager のコンプリーションに Err が通知される
+    // When a cross-FS move succeeds in copying but deleting the original file fails, Err is
+    // notified to JobManager's completion
     let src = MockFileSystem::new(vec![]);
     let file_path = PathBuf::from("C:\\src\\file.txt");
     src.set_read_data(file_path.clone(), b"content".to_vec());
-    // 削除時にエラーを発生させる
+    // Make an error occur on deletion
     src.set_error(file_path.clone(), "delete denied".to_string());
 
     let dest_inner = Arc::new(MockFileSystem::new(vec![]));
@@ -517,11 +541,11 @@ fn test_cross_fs_move_copy_ok_delete_fails() {
 }
 
 // -----------------------------------------------------------------------
-// 読み取り専用デスト: request_copy_items
+// Read-only destination: request_copy_items
 // -----------------------------------------------------------------------
 #[test]
 fn test_request_copy_readonly_dest() {
-    // as_writable() が None を返す FS にコピーしようとすると Err が通知される
+    // Trying to copy to an FS whose as_writable() returns None notifies Err
     let src = MockFileSystem::new(vec![]);
     let file_path = PathBuf::from("C:\\src\\file.txt");
     src.set_read_data(file_path.clone(), b"data".to_vec());
@@ -551,11 +575,11 @@ fn test_request_copy_readonly_dest() {
 }
 
 // -----------------------------------------------------------------------
-// 読み取り専用デスト: request_move_items
+// Read-only destination: request_move_items
 // -----------------------------------------------------------------------
 #[test]
 fn test_request_move_readonly_dest() {
-    // as_writable() が None を返す FS に移動しようとすると Err が通知される
+    // Trying to move to an FS whose as_writable() returns None notifies Err
     let src = MockFileSystem::new(vec![]);
     let file_path = PathBuf::from("C:\\src\\file.txt");
     src.set_read_data(file_path.clone(), b"data".to_vec());
@@ -585,11 +609,12 @@ fn test_request_move_readonly_dest() {
 }
 
 // -----------------------------------------------------------------------
-// 無人モード（#1448）: ジョブが設定の方針をリゾルバへ渡している
+// Unattended mode (#1448): the job passes the configured policy to the resolver
 // -----------------------------------------------------------------------
 
-/// 尋ねられた回数を数える委譲先。**尋ねたら結果が変わる選択**（`Cancel`）を返すので、
-/// 「呼んでいない」と「方針どおりに動いた」が同時に落ちる。
+/// A delegate that counts how many times it was asked. It returns a **choice that changes the
+/// result if asked** (`Cancel`), so both "was not called" and "acted according to the policy"
+/// fail at the same time.
 struct CountingDelegate(std::sync::atomic::AtomicUsize);
 
 impl crate::domain::job_ui::JobUiDelegate for CountingDelegate {
@@ -603,9 +628,9 @@ impl crate::domain::job_ui::JobUiDelegate for CountingDelegate {
     }
 }
 
-/// 衝突する 1 件を FS 跨ぎで運ぶジョブを、指定の方針で実行する。
+/// Runs a job that carries one conflicting item across FSs, with the given policy.
 ///
-/// 返すのは `(結果, 尋ねられた回数, 宛先 FS の呼び出し履歴)`。
+/// It returns `(result, number of times asked, call history of the destination FS)`.
 fn run_unattended_transfer(
     is_move: bool,
     policy: Option<crate::domain::job_ui::UnattendedPolicy>,
@@ -613,8 +638,9 @@ fn run_unattended_transfer(
     run_unattended_transfer_timed(is_move, policy, None)
 }
 
-/// 同上に、両側の更新日時（`(出所, 宛先)`）を与えられるようにしたもの。`None` は
-/// 「どちらも日時を持たない FS」で、`MockFileSystem` の既定。
+/// The same as above, but able to be given the modification times of both sides (`(source,
+/// destination)`). `None` means "an FS where neither has a time", the default of
+/// `MockFileSystem`.
 fn run_unattended_transfer_timed(
     is_move: bool,
     policy: Option<crate::domain::job_ui::UnattendedPolicy>,
@@ -682,10 +708,10 @@ fn run_unattended_transfer_timed(
     (result, asked, calls)
 }
 
-/// 方針が設定されていれば、コピーも移動も **delegate へ一度も尋ねない**（#1448）。
+/// If a policy is configured, neither copy nor move **ever asks the delegate** (#1448).
 ///
-/// `CopyJob` と `MoveJob` の両方を見るのは、リゾルバを作る行が 2 か所あるから——片方だけ
-/// `ConflictResolver::new` のまま残しても、もう片方のテストは緑のまま通る。
+/// Both `CopyJob` and `MoveJob` are checked because there are 2 lines that create the resolver —
+/// even if only one is left as `ConflictResolver::new`, the other's test stays green.
 #[test]
 fn an_unattended_job_never_asks_the_delegate() {
     use crate::domain::job_ui::UnattendedPolicy;
@@ -698,49 +724,52 @@ fn an_unattended_job_never_asks_the_delegate() {
             UnattendedPolicy::KeepNewer,
         ] {
             let (result, asked, _) = run_unattended_transfer(is_move, Some(policy));
-            assert_eq!(asked, 0, "is_move={is_move} {policy:?}: 尋ねている");
+            assert_eq!(asked, 0, "is_move={is_move} {policy:?}: it is asking");
             assert!(result.is_ok(), "is_move={is_move} {policy:?}: {result:?}");
         }
     }
 }
 
-/// 方針ごとに宛先で起きることが違う（#1448）。「尋ねない」だけでは、どの方針でも同じ
-/// 一つの動作へ畳んでしまった実装を見逃す。
+/// What happens at the destination differs per policy (#1448). "Does not ask" alone would miss
+/// an implementation that folded every policy into the same single behavior.
 #[test]
 fn each_policy_reaches_the_destination_differently() {
     use crate::domain::job_ui::UnattendedPolicy;
 
-    // 上書き: 衝突した名前をそのまま書く。
+    // Overwrite: writes the conflicting name as is.
     let (_, _, calls) = run_unattended_transfer(false, Some(UnattendedPolicy::Overwrite));
     assert_eq!(
         open_write_paths(&calls),
         vec![PathBuf::from("C:\\dest\\file.txt")]
     );
 
-    // スキップ: 何も書かない。
+    // Skip: writes nothing.
     let (_, _, calls) = run_unattended_transfer(false, Some(UnattendedPolicy::Skip));
-    assert!(open_write_paths(&calls).is_empty(), "スキップなのに書いた");
+    assert!(open_write_paths(&calls).is_empty(), "wrote despite Skip");
 
-    // 両方残す: 一意名（#801 の `~1`）へ書く。
+    // Keep both: writes to a unique name (the `~1` of #801).
     let (_, _, calls) = run_unattended_transfer(false, Some(UnattendedPolicy::KeepBoth));
     assert_eq!(
         open_write_paths(&calls),
         vec![PathBuf::from("C:\\dest\\file~1.txt")]
     );
 
-    // 新しい方を残す: モックの両側とも更新日時を持たないので、既存を壊さない側＝スキップ。
+    // Keep the newer one: neither side of the mock has a modification time, so the side that does
+    // not break the existing one = skip.
     let (_, _, calls) = run_unattended_transfer(false, Some(UnattendedPolicy::KeepNewer));
     assert!(
         open_write_paths(&calls).is_empty(),
-        "日時が分からないのに上書きした"
+        "overwrote although the times are unknown"
     );
 }
 
-/// 「新しい方を残す」が**両側の更新日時を実際に見て**分岐する（#1448）。
+/// "Keep the newer one" branches by **actually looking at both sides' modification times**
+/// (#1448).
 ///
-/// `ConflictResolver::needs_conflict_info()` が他の方針と同じ `false` へ倒れると、FS は
-/// `ConflictInfo::named` を渡してきて両側の日時が `None` になり、方針が黙って全件スキップに
-/// 化ける。**述語だけを見るテストではこの帰結を捕まえられない**ので、宛先に何が起きたかで測る。
+/// If `ConflictResolver::needs_conflict_info()` falls to `false` like the other policies, the FS
+/// passes `ConflictInfo::named`, both sides' times become `None`, and the policy silently turns
+/// into skipping everything. **A test that looks only at the predicate cannot catch this
+/// consequence**, so it is measured by what happened at the destination.
 #[test]
 fn keep_newer_reads_the_timestamps_that_reach_the_resolver() {
     use crate::domain::job_ui::UnattendedPolicy;
@@ -748,7 +777,7 @@ fn keep_newer_reads_the_timestamps_that_reach_the_resolver() {
     let day = std::time::Duration::from_secs(24 * 60 * 60);
     let now = std::time::SystemTime::now();
 
-    // 出所が新しい → 上書き（衝突した名前へそのまま書く）。
+    // The source is newer -> overwrite (writes to the conflicting name as is).
     let (_, _, calls) = run_unattended_transfer_timed(
         false,
         Some(UnattendedPolicy::KeepNewer),
@@ -757,10 +786,10 @@ fn keep_newer_reads_the_timestamps_that_reach_the_resolver() {
     assert_eq!(
         open_write_paths(&calls),
         vec![PathBuf::from("C:\\dest\\file.txt")],
-        "出所のほうが新しいのに書いていない"
+        "did not write although the source is newer"
     );
 
-    // 宛先が新しい → スキップ（別名でも書かない）。
+    // The destination is newer -> skip (does not write even under another name).
     let (_, _, calls) = run_unattended_transfer_timed(
         false,
         Some(UnattendedPolicy::KeepNewer),
@@ -768,26 +797,32 @@ fn keep_newer_reads_the_timestamps_that_reach_the_resolver() {
     );
     assert!(
         open_write_paths(&calls).is_empty(),
-        "宛先のほうが新しいのに書いている"
+        "wrote although the destination is newer"
     );
 }
 
-/// 方針が無い（既定）ジョブは従来どおり尋ねる。
+/// A job with no policy (the default) asks as before.
 ///
-/// ここが尋ねない側へ倒れると、設定を触っていない利用者の衝突が黙って処理される。
+/// If this falls to the not-asking side, conflicts of users who have not touched the settings
+/// would be silently handled.
 #[test]
 fn a_job_without_a_policy_still_asks() {
     let (result, asked, _) = run_unattended_transfer(false, None);
-    assert_eq!(asked, 1, "既定は 1 件目で尋ねるべき");
-    // `CountingDelegate` は `Cancel` を返すので、尋ねた事実が結果にも出る。
-    assert!(result.is_err(), "キャンセルが伝播していない: {result:?}");
+    assert_eq!(asked, 1, "the default should ask at the 1st item");
+    // `CountingDelegate` returns `Cancel`, so the fact that it asked shows up in the result too.
+    assert!(
+        result.is_err(),
+        "the cancellation did not propagate: {result:?}"
+    );
 }
 
-/// ジョブが持つ許容差が、リゾルバを通ってダイアログ（delegate）まで届く（#1485）。
+/// The tolerance the job holds reaches the dialog (delegate) through the resolver (#1485).
 ///
-/// `CopyJob` / `MoveJob` は値を受け取って `for_policy` へ渡すだけの中間層で、渡し先を
-/// `Default::default()` に書き換えても他のテストは 1 件も落ちない。**届いた値そのもの**を
-/// 見るのは、印の出方で測ると「刻み忘れ」と「許容差 2 秒の設定」が区別できないため。
+/// `CopyJob` / `MoveJob` are just an intermediate layer that receives the value and passes it to
+/// `for_policy`; even if the destination is rewritten to `Default::default()`, not a single
+/// other test fails. **The arrived value itself** is checked because, if measured by how the
+/// mark appears, "forgot to carry it" and "a tolerance setting of 2 seconds" cannot be told
+/// apart.
 #[test]
 fn a_jobs_timestamp_tolerance_reaches_the_dialog() {
     use super::super::{CopyJob, FileJob, JobContext, MoveJob};
@@ -849,10 +884,10 @@ fn a_jobs_timestamp_tolerance_reaches_the_dialog() {
         let _ = job.execute(&ctx);
 
         let seen = ui.seen.lock().unwrap();
-        assert_eq!(seen.len(), 1, "is_move={is_move}: 尋ねていない");
+        assert_eq!(seen.len(), 1, "is_move={is_move}: it did not ask");
         assert_eq!(
             seen[0].timestamp_tolerance, tolerance,
-            "is_move={is_move}: 許容差が届いていない"
+            "is_move={is_move}: the tolerance did not arrive"
         );
     }
 }
