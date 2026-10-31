@@ -1723,6 +1723,39 @@ impl AppConfig {
             .map(|(_, props)| props)
     }
 
+    /// Carries the per-folder view settings over to the new user's URL after a connection was
+    /// reconnected as another user (#2886). `f` is given the stored spelling of each key and
+    /// returns `Some(new_key)` for the entries to move there (`None` leaves the entry alone).
+    /// The `ViewProperties` value is moved as it is.
+    ///
+    /// If an entry for the same location (matched by [`location_match_key`]) already exists at
+    /// the destination, neither side is touched, so no value is lost. Returns `true` when at
+    /// least one entry was moved; `false` when `folder_views` is `None`.
+    pub fn rekey_folder_views(&mut self, mut f: impl FnMut(&str) -> Option<String>) -> bool {
+        let Some(views) = self.folder_views.as_mut() else {
+            return false;
+        };
+        let candidates: Vec<(String, String)> = views
+            .keys()
+            .filter_map(|key| f(key).map(|new_key| (key.clone(), new_key)))
+            .collect();
+        let mut moved = false;
+        for (old_key, new_key) in candidates {
+            let new_match = location_match_key(&new_key);
+            let collides = views
+                .keys()
+                .any(|key| *key != old_key && location_match_key(key) == new_match);
+            if collides {
+                continue;
+            }
+            if let Some(props) = views.remove(&old_key) {
+                views.insert(new_key, props);
+                moved = true;
+            }
+        }
+        moved
+    }
+
     /// Returns the per-folder view settings entry for `canonical_url` for writing (#2302).
     ///
     /// If there is an exact-match key, it is returned as it is. Otherwise every existing key that
@@ -7469,6 +7502,69 @@ nonexistent-group = "#FFFFFF"
         assert_eq!(
             gd.column_widths,
             Some(BTreeMap::from([("name".to_string(), 300)]))
+        );
+    }
+
+    /// `rekey_folder_views` moves the mapped entry to the new key with its value intact (#2886).
+    #[test]
+    fn rekey_folder_views_moves_the_entry() {
+        let mut config = AppConfig::default();
+        assert!(!config.rekey_folder_views(|_| Some("x".to_string())));
+
+        config.folder_views = Some(BTreeMap::from([(
+            "sftp://alice@nas:22/home".to_string(),
+            ViewProperties {
+                sort_role: Some("size".to_string()),
+                ..Default::default()
+            },
+        )]));
+        assert!(config.rekey_folder_views(|k| Some(k.replace("alice@", "bob@"))));
+        assert!(config.folder_view("sftp://alice@nas:22/home").is_none());
+        assert_eq!(
+            config
+                .folder_view("sftp://bob@nas:22/home")
+                .and_then(|p| p.sort_role.as_deref()),
+            Some("size")
+        );
+        assert!(!config.rekey_folder_views(|_| None));
+    }
+
+    /// An existing entry at the destination is never overwritten, and the source stays (#2886).
+    #[test]
+    fn rekey_folder_views_does_not_overwrite_an_existing_entry() {
+        let mut config = AppConfig {
+            folder_views: Some(BTreeMap::from([
+                (
+                    "sftp://alice@nas:22/home".to_string(),
+                    ViewProperties {
+                        sort_role: Some("size".to_string()),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "sftp://bob@nas:22/home".to_string(),
+                    ViewProperties {
+                        sort_role: Some("name".to_string()),
+                        ..Default::default()
+                    },
+                ),
+            ])),
+            ..Default::default()
+        };
+        assert!(
+            !config.rekey_folder_views(|k| {
+                k.contains("alice@").then(|| k.replace("alice@", "bob@"))
+            })
+        );
+        let views = config.folder_views.as_ref().unwrap();
+        assert_eq!(views.len(), 2);
+        assert_eq!(
+            views["sftp://alice@nas:22/home"].sort_role.as_deref(),
+            Some("size")
+        );
+        assert_eq!(
+            views["sftp://bob@nas:22/home"].sort_role.as_deref(),
+            Some("name")
         );
     }
 
