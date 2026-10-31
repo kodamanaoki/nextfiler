@@ -43,20 +43,24 @@ pub struct FtpSession {
 }
 
 impl FtpSession {
-    /// 制御ストリームを可変借用してクロージャを実行する（単位操作の共通経路）。
+    /// 制御ストリームを可変借用してクロージャを実行する。
     ///
     /// プールの排他保証により実行時借用は衝突しないが、万一の再入（同一スレッドでの二重借用）は
     /// [`RefCell`] が panic で検出する（データ競合より安全側に倒す）。
     ///
-    /// 生のソケットに触る経路（`quit`・転送の shutdown）用。コマンドを送るなら [`run`](Self::run) を使う。
-    pub(crate) fn with<R>(&self, f: impl FnOnce(&mut RustlsFtpStream) -> R) -> R {
+    /// **このモジュールの外へは出さない**（#2908）。外からコマンドを送る経路は [`run`](Self::run)
+    /// だけにして、壊れたセッションの記録を素通りする道を型で塞ぐ。ソケットに直接触る用途は
+    /// [`quit`](Self::quit) と [`shutdown_control`](Self::shutdown_control) に分けてある。
+    fn with<R>(&self, f: impl FnOnce(&mut RustlsFtpStream) -> R) -> R {
         f(&mut self.ftp.borrow_mut())
     }
 
     /// 制御接続へコマンドを送る単位操作の共通経路（#2908）。
     ///
     /// 壊れたと記録済みなら `f` を呼ばず（コマンドを送らず）`NotConnected` を返す。`NotConnected` は
-    /// 切断種別なので、読み取り操作はプールが新しい接続で 1 回だけ再試行する。
+    /// 切断種別なので、プールはそのセッションを捨てる（読み取り操作なら新しい接続で 1 回だけ
+    /// 再試行する）。複数のコマンドを送る操作が途中で壊れたとき、残りのコマンドがずれた応答を
+    /// 読み進めないための関門。
     ///
     /// `f` が失敗したとき、[`FtpError::UnexpectedResponse`] **以外**なら壊れたと記録する。
     /// `UnexpectedResponse`（`426` など）は完全な 1 応答を読み終えているので同期は保たれる。
@@ -84,6 +88,21 @@ impl FtpSession {
     /// 応答の同期がずれたと記録されているか（プールが返却前に確かめる）。
     pub(crate) fn is_broken(&self) -> bool {
         self.broken.get()
+    }
+
+    /// `QUIT` を送って制御接続を閉じる（best-effort。結果は見ない）。使い捨てのセッション
+    /// （資格情報の事前検証・証明書のプローブ）を閉じるときだけ使う。
+    pub(crate) fn quit(&self) {
+        self.with(|ftp| {
+            let _ = ftp.quit();
+        });
+    }
+
+    /// 制御ソケットを両方向とも `shutdown` する（中途の転送を捨てるとき。応答待ちを即座に失敗させる）。
+    pub(crate) fn shutdown_control(&self) {
+        self.with(|ftp| {
+            let _ = ftp.get_ref().shutdown(std::net::Shutdown::Both);
+        });
     }
 }
 
@@ -208,9 +227,7 @@ pub(crate) fn probe_cert(
         false,
     )?;
     // プローブは証明書取得だけが目的。制御接続を明示的に閉じる（best-effort）。
-    session.with(|ftp| {
-        let _ = ftp.quit();
-    });
+    session.quit();
     captured.ok_or_else(|| {
         AppError::InternalError("FTPS server certificate was not captured during handshake".into())
     })

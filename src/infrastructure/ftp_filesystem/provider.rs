@@ -93,9 +93,7 @@ impl FtpProvider {
             true,
         )?;
         // 認証まで通ったので即座に切断する（best-effort）。
-        session.with(|ftp| {
-            let _ = ftp.quit();
-        });
+        session.quit();
         Ok(())
     }
 
@@ -447,10 +445,13 @@ fn to_file_item(file: &FtpFile, remote_path: &str) -> FileItem {
 /// 削除に失敗する。
 fn delete_recursive(session: &FtpSession, remote: &str) -> Result<(), AppError> {
     // まず DELE（ファイル削除）を試す。成功すればファイルだった。
-    // rm が応答を途中まで読んで止まる壊れた失敗をしても、`run` が壊れたセッションへの次のコマンドを
-    // 送らず NotConnected を返すので、直後の list でそのエラーが伝播する（#2908）。
-    if session.run(|ftp| ftp.rm(remote)).is_ok() {
-        return Ok(());
+    match session.run(|ftp| ftp.rm(remote)) {
+        Ok(()) => return Ok(()),
+        // セッションが壊れた失敗（応答を途中まで読んで止まった・接続の異常）は、ディレクトリの
+        // 合図ではない。LIST へ進むと `run` の `NotConnected` が返り、元の原因が消えるので、
+        // ここで元のエラーを返す（#2908）。
+        Err(e) if session.is_broken() => return Err(map_ftp_error(e)),
+        Err(_) => {}
     }
     // DELE 失敗＝ディレクトリ（またはアクセス不可）。配下を列挙して再帰削除し、最後に RMD する。
     // ここで LIST が失敗する場合は真のエラー（存在しない・権限不足）なので伝播する。
@@ -870,7 +871,7 @@ mod tests {
         }
     }
 
-    /// 1 接続ぶんの筋書き。名前に `broken` を含む STOR / RNTO には、完了応答の前に壊れた行
+    /// 1 接続ぶんの筋書き。名前に `broken` を含む STOR / RNTO / DELE には、完了応答の前に壊れた行
     /// `2x` を挟む。`aborted` を含む STOR は完全な `426` で失敗させる。
     fn serve_connection(socket: std::net::TcpStream, commands: Commands, index: usize) {
         use std::io::{BufRead, BufReader};
@@ -920,6 +921,13 @@ mod tests {
                     }
                 }
                 "RNFR" => "350 ready\r\n".to_string(),
+                "DELE" => {
+                    if arg.contains("broken") {
+                        "2x\r\n250 deleted\r\n".to_string()
+                    } else {
+                        "250 deleted\r\n".to_string()
+                    }
+                }
                 "RNTO" => {
                     if arg.contains("broken") {
                         "2x\r\n250 ok\r\n".to_string()
@@ -1108,6 +1116,33 @@ mod tests {
         assert!(
             !server.commands_of(0).iter().any(|c| c.starts_with("MKD")),
             "壊れたセッションへ MKD を送ってはならない: {:?}",
+            server.commands_of(0)
+        );
+    }
+
+    /// `DELE` が壊れた応答で失敗した削除は、ディレクトリとして LIST へ進まず元のエラーを返す（#2908）。
+    ///
+    /// 落ちる条件: `delete_recursive` が `DELE` の失敗を一律に「ディレクトリ」と読み、`run` の
+    /// `NotConnected`（切断扱い）で元の原因を上書きする。
+    #[test]
+    fn broken_reply_to_dele_returns_the_original_error() {
+        let server = scripted_server();
+        let dir = tempfile::tempdir().unwrap();
+        let provider = mock_provider(dir.path());
+        let session = provider
+            .connect(
+                &mock_profile(server.port),
+                Some(&mock_credential()),
+                Duration::from_secs(5),
+            )
+            .expect("モックへ接続できる");
+
+        let result = provider.delete_one(&session, Path::new("/broken.txt"));
+        assert_io_kind(result, std::io::ErrorKind::InvalidData);
+        assert!(!provider.is_reusable(&session));
+        assert!(
+            !server.commands_of(0).iter().any(|c| c.starts_with("LIST")),
+            "壊れたセッションで LIST へ進んではならない: {:?}",
             server.commands_of(0)
         );
     }

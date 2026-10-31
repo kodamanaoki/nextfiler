@@ -336,8 +336,14 @@ would take the session back. Every command therefore goes through `FtpSession::r
 the session broken on any failure other than `UnexpectedResponse` (a complete reply such as `426`
 or `550`, which keeps the connection in step), and `FtpProvider::is_reusable` keeps a broken
 session out of the pool. A broken session sends no further command: `run` fails at once with
-`NotConnected`, so an operation that sends several commands (a recursive delete, a lookup) stops
-instead of reading the leftovers, and a read operation retries once on a new session.
+`NotConnected`, so an operation that sends several commands stops instead of reading the
+leftovers. The recursive delete returns the original error when its first `DELE` breaks the
+session, rather than taking the failure for a folder and going on to `LIST`.
+
+The rule leans to the safe side: a failure after a complete reply that still is not
+`UnexpectedResponse` — an `EPSV` reply whose address cannot be parsed, or a data connection that
+cannot be opened — also closes the session, so on a network where data connections never get
+through, every attempt opens and logs in a new session.
 
 ---
 

@@ -38,9 +38,7 @@ use suppaftp::{TlsStream, TransferStream};
 fn discard<T: TlsStream>(data: Option<TransferStream<T>>, lease: &mut SessionLease<FtpSession>) {
     if let Some(data) = data {
         let _ = data.get_ref().get_ref().shutdown(Shutdown::Both);
-        lease.get().with(|ftp| {
-            let _ = ftp.get_ref().shutdown(Shutdown::Both);
-        });
+        lease.get().shutdown_control();
         drop(data);
     }
     lease.poison();
@@ -365,7 +363,7 @@ mod tests {
         let lease = connect(port);
         let data = lease
             .get()
-            .with(|ftp| ftp.retr_as_stream("file.bin"))
+            .run(|ftp| ftp.retr_as_stream("file.bin"))
             .expect("RETR が 150 で始まる");
         let mut reader = FtpReader::new(data, lease);
         let mut buf = [0u8; 7];
@@ -390,7 +388,7 @@ mod tests {
         let lease = connect(port);
         let data = lease
             .get()
-            .with(|ftp| ftp.put_with_stream("file.bin"))
+            .run(|ftp| ftp.put_with_stream("file.bin"))
             .expect("STOR が 150 で始まる");
         let cancel = Arc::new(AtomicBool::new(false));
         let mut writer = FtpWriter::new(data, lease, None, Some(cancel.clone()));
@@ -569,7 +567,7 @@ St9cGG6ZV5XDthtu2gF/t4r0FWD/QiIIHaNam5slQUJSZ9gN5GGcDFOP
         let lease = connect_ftps(port);
         let data = lease
             .get()
-            .with(|ftp| ftp.put_with_stream("empty.bin"))
+            .run(|ftp| ftp.put_with_stream("empty.bin"))
             .expect("STOR が 150 で始まる");
         let mut writer = FtpWriter::new(data, lease, None, None);
         let result = writer.flush();
@@ -606,7 +604,7 @@ St9cGG6ZV5XDthtu2gF/t4r0FWD/QiIIHaNam5slQUJSZ9gN5GGcDFOP
         let lease = connect_ftps(port);
         let data = lease
             .get()
-            .with(|ftp| ftp.put_with_stream("data.bin"))
+            .run(|ftp| ftp.put_with_stream("data.bin"))
             .expect("STOR が 150 で始まる");
         let mut writer = FtpWriter::new(data, lease, None, None);
         writer.write_all(b"hello").unwrap();
