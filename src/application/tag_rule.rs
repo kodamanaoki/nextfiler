@@ -1,61 +1,72 @@
-//! タグの自動付与ルール（#1455）。
+//! Automatic assignment rules for tags (#1455).
 //!
-//! 名前パターンや条件（`type:` / `after:` …）に一致した項目へ、手で付けたのと同じタグを
-//! **その場で**足す。Directory Opus の Label Assignments に相当する（調査 #1338）。
+//! Adds the same tag as one attached by hand, **on the spot**, to items that match a name pattern
+//! or conditions (`type:` / `after:` ...). This corresponds to Directory Opus's Label Assignments
+//! (investigation #1338).
 //!
-//! # 付与表には書かない
+//! # Not written into the assignment table
 //!
-//! ルールが配るタグは**評価のたびに導く派生値**で、`tags.toml` の `[assignments]` には
-//! 一切書かない。材料化（一致した時点で付与表へ書き込む形）を採らないのは 3 つの理由による:
+//! The tags a rule hands out are **derived values worked out at every evaluation**, and are never
+//! written into `[assignments]` of `tags.toml`. There are three reasons for not taking
+//! materialization (the form that writes into the assignment table at the moment of a match):
 //!
-//! - **発火点が列挙しか無い。** NAS やクラウドのフォルダーを一度眺めただけで数千行の付与が
-//!   書き込まれ、`tags.toml` が際限なく育つ。
-//! - **ルールを直した瞬間に古くなる。** 書き込んだ付与は条件の変更に追随しないので、
-//!   「前の条件で付いた分」を消して回る清算パスが別途要る。派生なら常に今の条件に一致する。
-//!   `enabled = false` で止めた瞬間にきれいに消えるのも同じ性質。
-//! - **移動の追従（#1319）と掃除が巻き込む。** [`TagFollowPlan`] はコピー先へも付与を複製し、
-//!   「見つからない付与の掃除」は付与表を走査する。ルール由来を混ぜると、条件から外れた
-//!   コピー先にタグが焼き付いたり、掃除の件数にルール由来が混ざったりする。
+//! - **The only firing point is enumeration.** Merely looking at a NAS or cloud folder once would
+//!   write thousands of rows of assignments, and `tags.toml` would grow without bound.
+//! - **It goes stale the moment a rule is fixed.** Written assignments do not follow a change of
+//!   condition, so a separate settlement pass is needed to go around deleting "what was attached
+//!   under the previous condition". A derived value always matches the current condition. The fact
+//!   that it disappears cleanly the moment it is stopped with `enabled = false` is the same
+//!   property.
+//! - **Move following (#1319) and cleanup get dragged in.** [`TagFollowPlan`] also duplicates
+//!   assignments to the copy destination, and "cleanup of assignments that are not found" scans the
+//!   assignment table. If rule-derived ones were mixed in, a tag would get burned onto a copy
+//!   destination that no longer meets the condition, and the count of the cleanup would be mixed
+//!   with rule-derived ones.
 //!
 //! [`TagFollowPlan`]: crate::application::tag_follow::TagFollowPlan
 //!
-//! **その代わり、横断集約ビュー（`tag://{id}`, #1318）にはルール由来の項目が出ない。**
-//! 集約の供給元は付与表（[`TagManager::items_with`]）で、ルールには「どこを走査すれば
-//! 一致する項目が見つかるか」という起点が無いためである（全ドライブ・全クラウドを舐めるしか
-//! 手が無い）。検索の `tag:`（#1319）は歩いている項目ごとに評価するので、そちらは効く。
+//! **In exchange, items derived from rules do not appear in the cross-cutting aggregate view
+//! (`tag://{id}`, #1318).** The supplier of the aggregation is the assignment table
+//! ([`TagManager::items_with`]), and a rule has no starting point of "where to scan to find
+//! matching items" (the only way would be to sweep every drive and every cloud). The search's
+//! `tag:` (#1319) is evaluated for each item it walks, so that one does work.
 //!
 //! [`TagManager::items_with`]: crate::application::tag_manager::TagManager::items_with
 //!
-//! # 条件は [`SearchQuery`] をそのまま持つ
+//! # The condition holds a [`SearchQuery`] as it is
 //!
-//! 検索のトークン文法（#650 / #800 / #941 / #1319 / #1356）を流用する。独自の文法を建てない
-//! ので、利用者が検索で覚えた `type:image` や `after:2026-01-01` がそのまま書ける。名前部と
-//! メタデータ部の分割・照合は [`ItemCondition`] が持ち（即時フィルター #642 と共用）、ここは
-//! 保存前提の後始末（I/O トークンを落として報告する・場所の限定・重複タグの畳み込み）だけを
-//! 追加で持つ。
+//! It reuses the search token grammar (#650 / #800 / #941 / #1319 / #1356). It does not build its
+//! own grammar, so `type:image` and `after:2026-01-01`, which users have learned in search, can be
+//! written as they are. The split and matching of the name part and the metadata part are held by
+//! [`ItemCondition`] (shared with the immediate filter #642), and this additionally holds only the
+//! cleanup that assumes saving (dropping I/O tokens and reporting them, limiting the location, and
+//! folding duplicate tags ).
 //!
-//! ただし**評価に I/O や走査が要るトークンは読み込み時に落とす**（[`parse_condition`]）。
-//! 行の装飾は可視行ごと・再描画ごとに走るので、そこで中身を読んだり配下を数えたりはできない:
+//! However, **tokens whose evaluation needs I/O or a scan are dropped at load time**
+//! ([`parse_condition`]). The decoration of rows runs per visible row and per repaint, so it cannot
+//! read contents or count what is underneath there:
 //!
-//! | 落とすもの | 理由 |
+//! | What is dropped | Reason |
 //! | --- | --- |
-//! | `content:` | 行を描くたびにファイルの中身を読むことになる |
-//! | `empty:` | 配下の再帰走査が要る（1 行の描画で済む量ではない） |
-//! | `tag:` | ルールがタグを参照すると、ルールの評価がルールの評価を呼んで循環する |
-//! | `in:` `exclude:` | 走査の起点・除外は検索にしか意味が無い |
+//! | `content:` | The contents of the file would be read every time a row is drawn |
+//! | `empty:` | A recursive scan of what is underneath is needed (more than drawing one row can afford) |
+//! | `tag:` | If a rule refers to a tag, the evaluation of a rule calls the evaluation of a rule, and it becomes circular |
+//! | `in:` `exclude:` | The scan's starting point and exclusion mean something only to search |
 //!
-//! **メタデータ条件（`width:` `taken:` `artist:` …、#2578）は落とさない。** 値の読み取りには
-//! 1 件ごとの I/O が要るが、描画の側では読まない: 一覧モデルが全件走査（`MetadataScanJob`）で
-//! 載せた**走査済みの値**を呼び出し側が渡し（[`tags_for`](TagRuleSet::tags_for) の `metadata`）、
-//! 未走査は不一致として扱う。走査はルールが持つ場所（`under`）に入るファイルだけを対象にする
-//! （[`metadata_rules_apply_to`](TagRuleSet::metadata_rules_apply_to)）。検索の `tag:` は
-//! バッジと食い違わないよう、歩いた項目をその場で読んで同じ口へ渡す。
+//! **Metadata conditions (`width:` `taken:` `artist:` ..., #2578) are not dropped.** Reading a
+//! value needs I/O per item, but the drawing side does not read: the caller passes the **scanned
+//! values** that the list model loaded by a full scan (`MetadataScanJob`) (`metadata` of
+//! [`tags_for`](TagRuleSet::tags_for)), and unscanned is treated as a non-match. The scan targets
+//! only files that enter the location the rule has (`under`)
+//! ([`metadata_rules_apply_to`](TagRuleSet::metadata_rules_apply_to)). The search's `tag:` reads
+//! the item it walked on the spot and hands it to the same port, so that it does not disagree with
+//! the badge.
 //!
-//! # 名前パターン
+//! # Name patterns
 //!
-//! 名前条件は [`SearchQuery::term`] に載るが、読み方をここで再実装しない。[`ItemCondition`] が
-//! `NameMatcher` への切り分けを持つので、ルールと即時フィルターで同じ `[2024]報告` の解釈が
-//! 食い違うことはない。
+//! A name condition rides on [`SearchQuery::term`], but how to read it is not reimplemented here.
+//! [`ItemCondition`] holds the separation into `NameMatcher`, so the interpretation of the same
+//! `[2024]報告` between a rule and the immediate filter cannot drift apart.
 
 use crate::application::item_condition::ItemCondition;
 use crate::application::navigator::is_key_at_or_under;
@@ -64,24 +75,29 @@ use crate::domain::item_metadata::MetadataSortValues;
 use crate::domain::tag::TagId;
 use crate::domain::virtual_path::{SearchQuery, VirtualPath};
 
-/// ルール 1 件。
+/// One rule.
 ///
-/// 参照するのは [`TagId`] であって名前ではない（付与表と同じ理由——改名で迷子にならない）。
+/// What it refers to is a [`TagId`], not a name (the same reason as the assignment table — it does
+/// not get lost on a rename).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TagRule {
-    /// 配るタグ。定義に無い ID のルールは評価時に無視される。
+    /// The tag to hand out. A rule whose ID is not in the definitions is ignored at evaluation.
     pub tag: TagId,
-    /// 一致条件。[`parse_condition`] を通ったもの（I/O トークンは含まない）。
+    /// The match condition. One that passed through [`parse_condition`] (it contains no I/O
+    /// tokens).
     pub query: SearchQuery,
-    /// 場所の限定。この正規 URL の**配下**（自身を含む）だけを対象にする。`None` なら場所で
-    /// 絞らない。DOpus の「特定フォルダー限定ルール」に相当する。
+    /// Limiting the location. Only what is **under** this canonical URL (including itself) is
+    /// targeted. If `None`, it does not narrow by location. This corresponds to DOpus's rule
+    /// limited to a specific folder.
     pub under: Option<String>,
-    /// 有効か。偽なら評価しない（条件を消さずに一時的に止められる）。
+    /// Whether it is enabled. If false it is not evaluated (it can be stopped temporarily without
+    /// deleting the condition).
     pub enabled: bool,
 }
 
 impl TagRule {
-    /// 条件文字列と場所から組む。どちらも解釈・正規化を通す。
+    /// Builds from the condition string and the location. Both go through interpretation and
+    /// normalization.
     pub fn new(tag: TagId, condition: &str, under: &str, enabled: bool) -> Self {
         Self {
             tag,
@@ -91,39 +107,44 @@ impl TagRule {
         }
     }
 
-    /// 条件の表記（[`parse_condition`] で元へ戻る）。ダイアログの編集欄と `tags.toml` が使う。
+    /// The notation of the condition (it returns to the original via [`parse_condition`]). Used by
+    /// the dialog's edit field and `tags.toml`.
     pub fn condition_text(&self) -> String {
         self.query.to_omnibar_text()
     }
 
-    /// 条件も場所も無いか。真なら**すべての項目に一致してしまう**ので評価しない。
+    /// Whether there is neither a condition nor a location. If true it would **match every item**,
+    /// so it is not evaluated.
     ///
-    /// 検索が「条件が 1 つも無ければ走査を打ち切る」（[`SearchQuery::is_empty`]）のと同じ
-    /// 判断。場所だけのルール（`under` のみ）は「このフォルダー配下は全部このタグ」という
-    /// 意味のある指定なので、こちらは残す。
+    /// The same judgment as search's "if there is no condition at all, abort the scan"
+    /// ([`SearchQuery::is_empty`]). A location-only rule (`under` only) is a meaningful
+    /// specification, "everything under this folder gets this tag", so that is kept.
     pub fn is_unbounded(&self) -> bool {
         self.query.is_empty() && self.under.is_none()
     }
 }
 
-/// 場所の指定を正規 URL へ揃える。空欄は `None`。
+/// Aligns the specification of a location to a canonical URL. A blank is `None`.
 ///
-/// [`VirtualPath::to_canonical_url`] を通すのは、比較相手が項目の**所在**（`item_canonical_url`）
-/// だから。ここは**利用者が手で打つ唯一のロケーション**なので、素の変換だけでは足りず
-/// 2 段の始末が要る。どちらも欠くと、一覧にも `tags.toml` にも正しく見えるのに
-/// **1 件も一致しないルール**ができ、原因が画面から一切読めない。
+/// The reason for going through [`VirtualPath::to_canonical_url`] is that the thing compared
+/// against is the item's **location** (`item_canonical_url`). This is **the only location the user
+/// types by hand**, so a plain conversion is not enough and two steps of cleanup are needed.
+/// Lacking either one yields a **rule that matches not a single item** even though it looks correct
+/// in the list and in `tags.toml`, and the cause cannot be read from the screen at all.
 ///
-/// 1. [`normalize`](VirtualPath::normalize) を通す。末尾の区切り（`C:\work\` →
-///    `file:///C:/work/`）とスラッシュ区切り（`C:/work` → `file:///C%3A%2Fwork`）は、
-///    素の変換では別物の文字列になる。どちらもエクスプローラーからの貼り付けで普通に起きる。
-/// 2. **末尾の `/` を 1 つ落とす。** ドライブルート（`C:\`）の正規 URL は `file:///C:/` で、
-///    配下の判定（[`is_key_at_or_under`]）は「接頭辞一致かつ直後が `/`」なので、末尾に `/` が
-///    残っていると子（`file:///C:/a.txt`）が**必ず外れる**——ドライブ全体を対象にするルールが
-///    絶対に発火しない。落とせば `file:///C:` になり、区切りを足す判定にそのまま乗る。
+/// 1. Go through [`normalize`](VirtualPath::normalize). A trailing separator (`C:\work\` →
+///    `file:///C:/work/`) and a slash separator (`C:/work` → `file:///C%3A%2Fwork`) become
+///    different strings with a plain conversion. Both happen normally when pasted from Explorer.
+/// 2. **Drop one trailing `/`.** The canonical URL of a drive root (`C:\`) is `file:///C:/`, and
+///    the under-check ([`is_key_at_or_under`]) is "prefix match and immediately followed by `/`",
+///    so if a trailing `/` is left, a child (`file:///C:/a.txt`) **always falls out** — a rule
+///    targeting the whole drive never fires. If dropped, it becomes `file:///C:`, which rides on
+///    the check that adds a separator as it is.
 ///
-/// **大文字小文字は畳まない。** `is_key_at_or_under` はバイト比較で、項目の所在も一覧が
-/// 辿った経路の綴りをそのまま持つ（アプリのどこにもドライブレターを揃える処理は無い）。
-/// ここだけ揃えると、小文字で辿っている一覧に対して**新たに**一致しなくなる。
+/// **Case is not folded.** `is_key_at_or_under` compares bytes, and an item's location also holds
+/// the spelling of the route the list followed as it is (nowhere in the app is there processing
+/// that aligns drive letters). If only this place were aligned, it would **newly** stop matching
+/// for a list followed in lowercase.
 fn normalize_under(under: &str) -> Option<String> {
     let trimmed = under.trim();
     if trimmed.is_empty() {
@@ -135,44 +156,48 @@ fn normalize_under(under: &str) -> Option<String> {
     Some(url.strip_suffix('/').unwrap_or(&url).to_string())
 }
 
-/// [`parse_condition`] の結果（[`ItemCondition::parse`] のそれと同じ型。`query` / `dropped` を読む）。
+/// The result of [`parse_condition`] (the same type as that of [`ItemCondition::parse`]. Read
+/// `query` / `dropped`).
 pub use crate::application::item_condition::ParsedCondition;
 
-/// 条件文字列を解釈し、**評価に I/O や走査が要るトークンを落とす**。
+/// Interprets the condition string and **drops tokens whose evaluation needs I/O or a scan**.
 ///
-/// 黙って落とさずキーを返すのは、編集した利用者に「書いたのに効かない条件」を伝えるため。
-/// 保存されるのは落とした後の形なので、`tags.toml` には評価できる条件しか残らない。
-/// メタデータ条件（#2578）は走査済みの値で評価できるので落とさない。
+/// The key is returned rather than dropped silently so as to tell the user who edited "a condition
+/// that was written but has no effect". What is saved is the form after dropping, so only
+/// conditions that can be evaluated remain in `tags.toml`. Metadata conditions (#2578) can be
+/// evaluated with scanned values, so they are not dropped.
 ///
-/// 分割・落とし方の実体は [`ItemCondition::parse_for_listing`] が持つ。ここはルールの入口
-/// としての名前を残す薄い委譲。
+/// The substance of the splitting and dropping is held by [`ItemCondition::parse_for_listing`].
+/// This is a thin delegation that keeps the name as the entry point of rules.
 pub fn parse_condition(text: &str) -> ParsedCondition {
     ItemCondition::parse_for_listing(text)
 }
 
-/// 前処理済みのルール 1 件。
+/// One preprocessed rule.
 struct CompiledRule {
     tag: TagId,
-    /// 名前条件とメタデータ条件の分割・照合。読み方は即時フィルターと共通（[`ItemCondition`]）。
+    /// The split and matching of the name condition and the metadata condition. How to read is
+    /// shared with the immediate filter ([`ItemCondition`]).
     condition: ItemCondition,
     under: Option<String>,
 }
 
-/// ルールを 1 度だけ前処理して持つ。正規表現のコンパイルを項目ごとに繰り返さないための形。
+/// Preprocesses the rules only once and holds them. A form so that the compilation of regular
+/// expressions is not repeated per item.
 ///
-/// 行の装飾は可視行ごと・再描画ごとに走るので、ここを都度組むと打鍵のたびに正規表現を
-/// コンパイルすることになる。組み直すのは
-/// [`TagManager`](crate::application::tag_manager::TagManager) がルールを差し替えたときだけ。
+/// The decoration of rows runs per visible row and per repaint, so if this were built each time,
+/// regular expressions would be compiled on every keystroke. It is rebuilt only when
+/// [`TagManager`](crate::application::tag_manager::TagManager) replaces the rules.
 #[derive(Default)]
 pub struct TagRuleSet {
     rules: Vec<CompiledRule>,
 }
 
 impl TagRuleSet {
-    /// 有効で意味のあるルールだけを前処理して持つ。
+    /// Preprocesses and holds only the enabled, meaningful rules.
     ///
-    /// 無効なルールと[条件の無いルール](TagRule::is_unbounded)はここで落とすので、
-    /// [`is_empty`](Self::is_empty) は「評価すべきものが 1 つも無い」を意味する。
+    /// Disabled rules and [rules without a condition](TagRule::is_unbounded) are dropped here, so
+    /// [`is_empty`](Self::is_empty) means "there is not a single thing to evaluate".
     pub fn compile(rules: &[TagRule]) -> Self {
         Self {
             rules: rules
@@ -187,27 +212,33 @@ impl TagRuleSet {
         }
     }
 
-    /// 評価すべきルールが 1 つも無いか。真なら呼び出し側は同一性キーを組む前に抜けられる。
+    /// Whether there is not a single rule to evaluate. If true, the caller can leave before
+    /// building the identity key.
     pub fn is_empty(&self) -> bool {
         self.rules.is_empty()
     }
 
-    /// この項目へルールが配るタグ ID を、**ルールの定義順**で返す（重複は畳む）。
+    /// Returns the tag IDs that the rules hand out to this item, in **the definition order of the
+    /// rules** (duplicates are folded).
     ///
-    /// `scope` は場所の限定を判定する**祖先の証人**（`scope_witness` が組む）。項目の `path`
-    /// は FS 境界パスなのでクラウドでは使えず、付与表の**同一性キーでも駄目**——Google Drive /
-    /// Box のそれは項目自身の不透明 ID（`gdrive://abc123`）で祖先を持たないため、祖先判定が
-    /// 全件外れる。判定材料が無い場所では `None` で、そのとき**場所つきのルールは一致しない**
-    /// （確かめられないものは除外する、という更新日時と同じ倒し方）。場所を持たないルールは
-    /// `None` でも通常どおり効く。
+    /// `scope` is the **ancestor witness** that decides the location limit (built by
+    /// `scope_witness`). The item's `path` is an FS boundary path, so it cannot be used for the
+    /// cloud, and **the identity key of the assignment table does not work either** — that of
+    /// Google Drive / Box is the item's own opaque ID (`gdrive://abc123`) and has no ancestors, so
+    /// the ancestor check fails for every item. At a place with no material to decide, it is
+    /// `None`, and then **a rule with a location does not match** (what cannot be confirmed is
+    /// excluded, the same way of leaning as for modification time). A rule without a location works
+    /// as usual even with `None`.
     ///
-    /// **安い判定から順に当てる**（場所 → 名前・その他の条件）。場所で落ちる行は
-    /// [`ItemCondition::matcher`] を組まずに済む（照合器はクエリを借りるのでここへ持てず、
-    /// 項目ごとに組む）。名前とその他の条件は 1 つの照合器の中で名前 → 残りの順に当たる。
+    /// **Apply the cheap checks in order** (location → name and other conditions). A row that drops
+    /// by location does not need to build [`ItemCondition::matcher`] (the matcher borrows the query
+    /// so it cannot be held here, and is built per item). The name and the other conditions are
+    /// applied inside one matcher in the order name → the rest.
     ///
-    /// `metadata` はメタデータ条件（#2578）を持つルールのための**値の提供口**。呼ばれるのは
-    /// 場所・名前・その他の条件を通った後だけで、1 回の呼び出しで高々 1 度（結果を使い回す）。
-    /// `None` を返す（未走査・値なし）と、メタデータ条件を持つルールは一致しない。
+    /// `metadata` is the **port that provides values** for rules that have a metadata condition
+    /// (#2578). It is called only after passing location, name and other conditions, and at most
+    /// once per call (the result is reused). If it returns `None` (unscanned, no value), a rule
+    /// with a metadata condition does not match.
     pub fn tags_for(
         &self,
         scope: Option<&str>,
@@ -215,15 +246,16 @@ impl TagRuleSet {
         metadata: &dyn Fn() -> Option<MetadataSortValues>,
     ) -> Vec<TagId> {
         let mut out: Vec<TagId> = Vec::new();
-        // 名前の小文字化は 1 回だけ（[`NameMatcher::matches`] は小文字化済みを前提に取る）。
-        // ルールごとに畳むと、ルールの本数ぶん割り当てが走る。名前条件を持つルールが 1 つも
-        // 無ければ、そもそも畳む必要が無い。
+        // Lowercase the name only once ([`NameMatcher::matches`] takes it assuming it is already
+        // lowercased). If folded per rule, allocations run for the number of rules. If there is not
+        // a single rule that has a name condition, there is no need to fold at all.
         let mut name_lower: Option<String> = None;
-        // メタデータの値は最初に必要になったときに 1 度だけ引く（外側の `Option` が「引いたか」）。
+        // The metadata value is fetched only once, when first needed (the outer `Option` is
+        // "whether it was fetched").
         let mut fetched: Option<Option<MetadataSortValues>> = None;
         for rule in &self.rules {
             if out.contains(&rule.tag) {
-                continue; // 同じタグを配る 2 本目は評価するまでもない。
+                continue; // The second rule handing out the same tag need not even be evaluated.
             }
             if let Some(under) = &rule.under
                 && !scope.is_some_and(|s| is_key_at_or_under(s, under))
@@ -235,7 +267,7 @@ impl TagRuleSet {
                     .get_or_insert_with(|| item.name.to_lowercase())
                     .as_str()
             } else {
-                "" // 名前条件が無いルールは名前を見ないので、畳まずに済ませる。
+                "" // A rule without a name condition does not look at the name, so folding can be skipped.
             };
             let matcher = rule.condition.matcher();
             if !matcher.matches_ignoring_metadata(item, lower) {
@@ -252,20 +284,24 @@ impl TagRuleSet {
         out
     }
 
-    /// メタデータ条件（#2578）を読むルールが 1 本でもあるか。真なら一覧は全件走査を要する。
+    /// Whether there is even one rule that reads a metadata condition (#2578). If true, the list
+    /// needs a full scan.
     pub fn reads_metadata(&self) -> bool {
         self.rules.iter().any(|r| r.condition.reads_metadata())
     }
 
-    /// メタデータ条件を読むルールのうち、`item`（`scope` は [`tags_for`](Self::tags_for) と同じ
-    /// 祖先の証人）へ効きうるものがあるか。場所（`tags_for` と同じ [`is_key_at_or_under`]。証人が
-    /// 無ければ場所つきは効かない）と、メタデータ以外の安い条件（名前・種類・日付など。
-    /// [`ItemConditionMatcher::matches_ignoring_metadata`]）を通るルールだけを数える。
+    /// Whether, among the rules that read a metadata condition, there is one that can apply to
+    /// `item` (`scope` is the same ancestor witness as for [`tags_for`](Self::tags_for)). Counts
+    /// only rules that pass the location (the same [`is_key_at_or_under`] as `tags_for`. If there
+    /// is no witness, one with a location does not apply) and the cheap non-metadata conditions
+    /// (name, kind, date, etc.: [`ItemConditionMatcher::matches_ignoring_metadata`]).
     ///
-    /// 走査を「値を読めばタグが変わりうるファイルだけ」に絞るための問い。`tags_for` が値を引くのと
-    /// 同じ条件で絞るので、`*.jpg width:>1000` のルールで `.txt` を読むことはない。
+    /// A question for narrowing the scan to "only files whose tags could change if the value were
+    /// read". It narrows by the same condition as the one `tags_for` uses to fetch values, so a
+    /// rule `*.jpg width:>1000` never reads a `.txt`.
     ///
-    /// [`ItemConditionMatcher::matches_ignoring_metadata`]: crate::application::item_condition::ItemConditionMatcher::matches_ignoring_metadata
+    /// [`ItemConditionMatcher::matches_ignoring_metadata`]:
+    /// crate::application::item_condition::ItemConditionMatcher::matches_ignoring_metadata
     pub fn metadata_rules_apply_to(&self, scope: Option<&str>, item: &FileItem) -> bool {
         let mut name_lower: Option<String> = None;
         self.rules.iter().any(|r| {
@@ -323,9 +359,10 @@ mod tests {
         TagRuleSet::compile(rules).tags_for(Some(&key(name)), &item(name), &|| None)
     }
 
-    // ---- 名前パターン ----
+    // ---- Name patterns ----
 
-    /// ワイルドカードは**全体一致**。部分一致のままだと `*.bak` が `a.bak.txt` にも当たる。
+    /// A wildcard is a **whole match**. If it stayed a partial match, `*.bak` would also hit
+    /// `a.bak.txt`.
     #[test]
     fn a_wildcard_pattern_matches_the_whole_name() {
         let rules = [rule("*.bak", "")];
@@ -333,8 +370,8 @@ mod tests {
         assert!(applied(&rules, "report.bak.txt").is_empty());
     }
 
-    /// ワイルドカードを含まない語は検索と同じ**部分一致**。`term` の意味を変えないための
-    /// 切り分けそのものを固定する。
+    /// A word without a wildcard is a **partial match** the same as in search. This pins the very
+    /// split that keeps the meaning of `term` unchanged.
     #[test]
     fn a_plain_term_still_matches_a_substring() {
         let rules = [rule("report", "")];
@@ -350,7 +387,8 @@ mod tests {
         );
     }
 
-    /// 文字集合はマスクの**中で**だけ効く。`*` / `?` が無ければ角括弧だけでマスクへ倒さない。
+    /// A character set works only **inside** a mask. If there is no `*` / `?`, square brackets
+    /// alone do not tip it into a mask.
     #[test]
     fn a_character_class_works_inside_a_mask() {
         let rules = [rule("img[0-9]?.png", "")];
@@ -358,20 +396,21 @@ mod tests {
         assert!(applied(&rules, "imgxa.png").is_empty());
     }
 
-    /// **角括弧だけではマスクにしない**（`NameMatcher` #859 と同じ判断）。ここを揃えないと、
-    /// 同じ `[2024]報告` が即時フィルターでは部分一致で引けるのにルールでは文字集合と読まれ、
-    /// `[2024]報告書.xlsx` に一生当たらない。
+    /// **Square brackets alone do not make a mask** (the same judgment as `NameMatcher` #859). If
+    /// this is not aligned, the same `[2024]報告` can be found by partial match in the immediate
+    /// filter but is read as a character set in a rule, and never hits `[2024]報告書.xlsx`.
     #[test]
     fn brackets_alone_do_not_switch_to_mask_mode() {
         let rules = [rule("[2024]報告", "")];
         assert_eq!(applied(&rules, "[2024]報告書.xlsx"), vec![tag("t1")]);
         assert!(
             applied(&rules, "2報告").is_empty(),
-            "文字集合として読んでいない"
+            "it is not read as a character set"
         );
     }
 
-    /// `;` 区切りの OR も即時フィルターと同じに効く（読み方を `NameMatcher` へ委ねた結果）。
+    /// An OR separated by `;` also works the same as the immediate filter (a result of leaving the
+    /// reading to `NameMatcher`).
     #[test]
     fn semicolon_separated_masks_are_ored() {
         let rules = [rule("*.jpg;*.png", "")];
@@ -380,10 +419,10 @@ mod tests {
         assert!(applied(&rules, "a.gif").is_empty());
     }
 
-    // ---- 条件トークン ----
+    // ---- Condition tokens ----
 
-    /// `type:` は [`SearchQuery`] の解釈をそのまま使う。ここが通れば #1356 が足すトークンも
-    /// 同じ経路で効く。
+    /// `type:` uses the interpretation of [`SearchQuery`] as it is. If this passes, tokens that
+    /// #1356 adds work through the same route.
     #[test]
     fn the_type_token_is_evaluated_through_the_search_query() {
         let rules = [rule("type:png", "")];
@@ -401,14 +440,16 @@ mod tests {
             set.tags_for(Some(&key("a.txt")), &fresh, &|| None),
             vec![tag("t1")]
         );
-        // 更新日時が取れない項目は「条件を満たすと確認できない」ので落とす（検索と同じ倒し方）。
+        // An item whose modification time cannot be obtained "cannot be confirmed to meet the
+        // condition", so it is dropped (the same way of leaning as search).
         assert!(
             set.tags_for(Some(&key("a.txt")), &item("a.txt"), &|| None)
                 .is_empty()
         );
     }
 
-    /// 名前と条件は AND。片方だけ通った項目に付けてはいけない。
+    /// The name and the condition are AND. It must not be attached to an item that passed only one
+    /// of them.
     #[test]
     fn the_name_and_the_other_conditions_are_anded() {
         let rules = [rule("report type:txt", "")];
@@ -417,7 +458,8 @@ mod tests {
         assert!(applied(&rules, "notes.txt").is_empty());
     }
 
-    /// #1356 で足した `size:` / `attr:` もルール側は何もせず追随する（[`ItemCondition`] 経由）。
+    /// `size:` / `attr:` added in #1356 are also followed by the rule side without doing anything
+    /// (via [`ItemCondition`]).
     #[test]
     fn rules_honour_size_and_attr() {
         let rules = [rule("size:>1KB attr:hidden", "")];
@@ -440,10 +482,10 @@ mod tests {
         );
     }
 
-    // ---- 落とすトークン ----
+    // ---- Dropped tokens ----
 
-    /// 評価に I/O や走査が要るトークンは保存前に落とす。残すと行の描画でファイルを読む
-    /// ことになり、`tag:` は評価の循環になる。
+    /// Tokens whose evaluation needs I/O or a scan are dropped before saving. If kept, drawing a
+    /// row would read files, and `tag:` would become a circle of evaluation.
     #[test]
     fn conditions_that_need_io_or_recursion_are_dropped() {
         let parsed = parse_condition("report content:secret empty:folders tag:作業中");
@@ -451,7 +493,7 @@ mod tests {
         assert!(!parsed.query.empty_folders);
         assert!(parsed.query.tags.is_empty());
         assert_eq!(parsed.dropped, vec!["content", "empty", "tag"]);
-        // 落ちるのは 3 つだけ。残りはそのまま効く。
+        // Only 3 are dropped. The rest work as they are.
         assert_eq!(parsed.query.term, "report");
     }
 
@@ -461,8 +503,8 @@ mod tests {
         assert!(parsed.dropped.is_empty());
     }
 
-    /// 保存される形（[`TagRule::condition_text`]）は解釈で元へ戻る。戻らないと、開いて
-    /// 保存しただけで条件が変わる。
+    /// The form that is saved ([`TagRule::condition_text`]) returns to the original through
+    /// interpretation. If it did not, just opening and saving would change the condition.
     #[test]
     fn the_stored_condition_round_trips() {
         let original = "*.bak type:txt after:2026-01-01";
@@ -471,7 +513,7 @@ mod tests {
         assert_eq!(rule.query, again.query);
     }
 
-    // ---- メタデータ条件（#2578） ----
+    // ---- Metadata conditions (#2578) ----
 
     fn width(w: u32) -> MetadataSortValues {
         MetadataSortValues::from(std::sync::Arc::new(
@@ -482,7 +524,8 @@ mod tests {
         ))
     }
 
-    /// メタデータ条件のルールは、渡された値で判定する。値を無視する（常に配る・常に配らない）と落ちる。
+    /// A rule with a metadata condition judges by the value passed. If the value is ignored (always
+    /// hand out, or never hand out), it fails.
     #[test]
     fn metadata_rule_matches_with_value() {
         let set = TagRuleSet::compile(&[rule("*.jpg width:>1000", "")]);
@@ -495,7 +538,8 @@ mod tests {
         assert!(set.tags_for(Some(&k), &it, &|| Some(width(10))).is_empty());
     }
 
-    /// 未走査・値なし（提供口が `None`）は不一致。配ってしまうと走査前に全部のバッジが付く。
+    /// Unscanned or no value (the port is `None`) is a non-match. If handed out, all badges would
+    /// be attached before the scan.
     #[test]
     fn metadata_rule_without_value_does_not_match() {
         let set = TagRuleSet::compile(&[rule("*.jpg width:>1000", "")]);
@@ -505,8 +549,9 @@ mod tests {
         );
     }
 
-    /// 提供口は安い条件を通った行でだけ、1 回の呼び出しで高々 1 度呼ぶ。名前で落ちる行で呼ぶ・
-    /// 一致ルールの数だけ呼ぶと落ちる（行の描画のたびにファイルを読むことになる）。
+    /// The port is called only for rows that pass the cheap conditions, at most once per call.
+    /// Calling it for a row that drops by name, or calling it for as many times as there are
+    /// matching rules, fails (the file would be read every time a row is drawn).
     #[test]
     fn metadata_provider_called_once_and_only_after_cheap_checks() {
         let calls = std::cell::Cell::new(0);
@@ -520,21 +565,21 @@ mod tests {
         ];
         let set = TagRuleSet::compile(&rules);
 
-        // 名前で落ちる行では呼ばない。
+        // It is not called for a row that drops by name.
         assert!(
             set.tags_for(Some(&key("a.png")), &item("a.png"), &provider)
                 .is_empty()
         );
         assert_eq!(calls.get(), 0);
 
-        // 2 本とも一致しても 1 度だけ。
+        // Even if both match, only once.
         assert_eq!(
             set.tags_for(Some(&key("a.jpg")), &item("a.jpg"), &provider),
             vec![tag("t1"), tag("t2")]
         );
         assert_eq!(calls.get(), 1);
 
-        // 場所で落ちるルールだけなら呼ばない。
+        // It is not called if only rules that drop by location are present.
         calls.set(0);
         let scoped =
             TagRuleSet::compile(&[TagRule::new(tag("t1"), "width:>1", r"D:\elsewhere", true)]);
@@ -546,8 +591,9 @@ mod tests {
         assert_eq!(calls.get(), 0);
     }
 
-    /// メタデータ条件は落とさず、保存形（`condition_text`）で往復する。落とすと `width:` が
-    /// 黙って消え、ルールが全 jpg に効く。
+    /// A metadata condition is not dropped and round-trips through the saved form
+    /// (`condition_text`). If dropped, `width:` would vanish silently and the rule would apply to
+    /// every jpg.
     #[test]
     fn parse_condition_keeps_metadata() {
         let parsed = parse_condition("*.jpg width:>1000");
@@ -560,7 +606,8 @@ mod tests {
         assert_eq!(rule.query, again.query);
     }
 
-    /// 走査の需要は「メタデータを読むルールがあり、その場所に効く」ときだけ。
+    /// The demand for a scan arises only "when there is a rule that reads metadata and it applies
+    /// to that location".
     #[test]
     fn metadata_rules_apply_only_within_their_scope() {
         let jpg = item("a.jpg");
@@ -579,8 +626,9 @@ mod tests {
         assert!(global.metadata_rules_apply_to(None, &jpg));
     }
 
-    /// 走査の需要は、ルールのメタデータ以外の条件（名前など）を通るファイルにだけ立つ。
-    /// 落ちる条件: 場所だけで判定する（`*.jpg width:>1000` のルールで `.txt` まで読む）。
+    /// The demand for a scan arises only for files that pass the rule's non-metadata conditions
+    /// (name, etc.). The condition that drops: judged by location alone (a rule `*.jpg width:>1000`
+    /// would even read a `.txt`).
     #[test]
     fn metadata_rules_apply_only_to_items_passing_cheap_conditions() {
         let set = TagRuleSet::compile(&[rule("*.jpg width:>1000", "")]);
@@ -588,9 +636,10 @@ mod tests {
         assert!(!set.metadata_rules_apply_to(Some(&key("a.txt")), &item("a.txt")));
     }
 
-    // ---- 場所の限定 ----
+    // ---- Limiting the location ----
 
-    /// 生のパスで書かれた場所も付与表と同じ正規 URL へ揃える。揃えないと一生一致しない。
+    /// A location written as a raw path is also aligned to the same canonical URL as the assignment
+    /// table. If not aligned, it never matches.
     #[test]
     fn the_scope_is_normalized_to_a_canonical_url() {
         let rule = TagRule::new(tag("t1"), "*.txt", r"C:\work", true);
@@ -600,9 +649,9 @@ mod tests {
         );
     }
 
-    /// **ドライブルートを対象にできる。** 素の正規 URL は `file:///C:/` で末尾に `/` が残り、
-    /// 「接頭辞一致かつ直後が `/`」の配下判定から子が必ず外れる——ドライブ全体のルールが
-    /// 絶対に発火しない状態になっていた。
+    /// **A drive root can be targeted.** The plain canonical URL is `file:///C:/` and a trailing
+    /// `/` remains, so a child always fell out of the under-check "prefix match and immediately
+    /// followed by `/`" — a rule for the whole drive was in a state where it never fires.
     #[test]
     fn a_drive_root_scope_matches_everything_on_that_drive() {
         let set = TagRuleSet::compile(&[rule("*.txt", r"C:\")]);
@@ -611,10 +660,10 @@ mod tests {
             assert_eq!(
                 set.tags_for(Some(&key), &item("a.txt"), &|| None),
                 vec![tag("t1")],
-                "{path} が対象から外れている"
+                "{path} falls out of the target"
             );
         }
-        // 別のドライブは対象外（区切りを足す判定がそのまま効く）。
+        // A different drive is out of scope (the check that adds a separator works as it is).
         let other = VirtualPath::from_string(r"D:\a.txt").to_canonical_url();
         assert!(
             set.tags_for(Some(&other), &item("a.txt"), &|| None)
@@ -622,7 +671,8 @@ mod tests {
         );
     }
 
-    /// 末尾に区切りを付けて書いても同じ場所として扱う（貼り付けで普通に起きる形）。
+    /// A location written with a trailing separator is treated as the same location (a form that
+    /// happens normally with pasting).
     #[test]
     fn a_trailing_separator_in_the_scope_is_ignored() {
         let with = TagRule::new(tag("t1"), "*.txt", r"C:\work\", true);
@@ -630,8 +680,9 @@ mod tests {
         assert_eq!(with.under, without.under);
     }
 
-    /// スラッシュ区切りで書いても同じ場所として扱う。素の変換ではセグメント全体が
-    /// パーセントエンコードされて（`file:///C%3A%2Fwork`）別物になる。
+    /// A location written with slash separators is treated as the same location too. With the plain
+    /// conversion the whole segment is percent-encoded (`file:///C%3A%2Fwork`) and becomes
+    /// something else.
     #[test]
     fn a_forward_slash_scope_resolves_to_the_same_place() {
         let slash = TagRule::new(tag("t1"), "*.txt", "C:/work", true);
@@ -639,8 +690,9 @@ mod tests {
         assert_eq!(slash.under, backslash.under);
     }
 
-    /// 配下の判定は区切りを足して行う。足さないと `C:\work2` が `C:\work` の配下に見え、
-    /// 隣のフォルダーまでルールが効く（#1319 の追従と同じ罠）。
+    /// The under-check is done by adding a separator. If not added, `C:\work2` would look like it
+    /// is under `C:\work`, and the rule would act on the neighboring folder too (the same trap as
+    /// the following in #1319).
     #[test]
     fn the_scope_does_not_leak_into_a_sibling_with_a_shared_prefix() {
         let set = TagRuleSet::compile(&[rule("*.txt", r"C:\work")]);
@@ -656,29 +708,33 @@ mod tests {
         );
     }
 
-    /// **フラット ID のクラウドでも場所の限定が効く。** 判定材料に付与表の同一性キー
-    /// （Google Drive なら `gdrive://abc123` ＝祖先を持たない不透明 ID）を使うと、直下の項目に
-    /// も子孫にも一致しない。所在（`item_canonical_url` の形）を渡すことが要件そのもの。
+    /// **The location limit works for clouds with flat IDs too.** If the identity key of the
+    /// assignment table (for Google Drive, `gdrive://abc123` = an opaque ID with no ancestors) is
+    /// used as the material for the decision, it matches neither an item directly under nor a
+    /// descendant. Passing the location (the form of `item_canonical_url`) is the requirement
+    /// itself.
     #[test]
     fn a_scope_works_on_a_flat_id_cloud() {
         let folder = VirtualPath::from_string("gdrive://root:Google%20Drive/fld123:報告");
         let set = TagRuleSet::compile(&[rule("*.txt", &folder.to_canonical_url())]);
 
-        // 所在は祖先と表示名を連ねた形なので、接頭辞 + 区切りの判定に乗る。
+        // The location is a form that strings together the ancestors and the display name, so it
+        // rides on the prefix + separator check.
         let inside = format!("{}/abc123:a.txt", folder.to_canonical_url());
         assert_eq!(
             set.tags_for(Some(&inside), &item("a.txt"), &|| None),
             vec![tag("t1")]
         );
 
-        // 同じ項目の**同一性キー**は不透明 ID 単体。これを渡すと一致しない——ここが
-        // 取り違えると場所限定ルールが全件外れる分岐である。
+        // The **identity key** of the same item is the opaque ID alone. Passing it does not match —
+        // this is the branch where, if mixed up, the location-limited rule fails for every item.
         assert!(
             set.tags_for(Some("gdrive://abc123"), &item("a.txt"), &|| None)
                 .is_empty()
         );
 
-        // 別フォルダーの配下は対象外（区切りを足す判定がそのまま効く）。
+        // Under a different folder is out of scope (the check that adds a separator works as it
+        // is).
         let outside = "gdrive://root:Google%20Drive/other:別/def456:a.txt";
         assert!(
             set.tags_for(Some(outside), &item("a.txt"), &|| None)
@@ -686,9 +742,10 @@ mod tests {
         );
     }
 
-    /// 証人が無い場所（横断集約のフラット ID 行など）では、**場所つきのルールだけ**が
-    /// 一致しなくなる。確かめられないものを除外する倒し方で、場所を持たないルールは通常
-    /// どおり効く——ここを「全部一致」にすると、限定したはずのタグが無関係な場所へ広がる。
+    /// At a place with no witness (a flat-ID row of the cross-cutting aggregation, etc.), **only
+    /// rules with a location** stop matching. It is a way of leaning that excludes what cannot be
+    /// confirmed, and rules without a location work as usual — if this were made "match all", a tag
+    /// that was supposed to be limited would spread to unrelated places.
     #[test]
     fn without_a_witness_only_the_scoped_rules_stop_matching() {
         let scoped = TagRule::new(tag("t1"), "*.txt", r"C:\work", true);
@@ -700,7 +757,8 @@ mod tests {
         );
     }
 
-    /// 場所だけのルールは意味がある（「この配下は全部このタグ」）ので落とさない。
+    /// A location-only rule is meaningful ("everything under this gets this tag"), so it is not
+    /// dropped.
     #[test]
     fn a_scope_only_rule_is_kept() {
         let rule = TagRule::new(tag("t1"), "", r"C:\work", true);
@@ -713,10 +771,11 @@ mod tests {
         );
     }
 
-    // ---- 評価しないルール ----
+    // ---- Rules that are not evaluated ----
 
-    /// 条件も場所も無いルールは**全項目に当たってしまう**ので評価しない。打ちかけのルールを
-    /// 保存しただけで一覧が一色になるのを防ぐ。
+    /// A rule with neither a condition nor a location would **hit every item**, so it is not
+    /// evaluated. This prevents the whole list from turning one color just by saving a half-written
+    /// rule.
     #[test]
     fn a_rule_with_no_condition_at_all_is_not_evaluated() {
         let rule = TagRule::new(tag("t1"), "", "", true);
@@ -730,16 +789,17 @@ mod tests {
         assert!(TagRuleSet::compile(&[rule]).is_empty());
     }
 
-    /// 解釈で条件が空になる指定（`after:tomorrow` のような不正値）も、結果として全項目に
-    /// 当たる形なので落とす。
+    /// A specification whose interpretation makes the condition empty (an invalid value like
+    /// `after:tomorrow`) also ends up hitting every item, so it is dropped.
     #[test]
     fn a_condition_that_parses_to_nothing_is_not_evaluated() {
         assert!(TagRuleSet::compile(&[rule("after:tomorrow", "")]).is_empty());
     }
 
-    // ---- 複数ルール ----
+    // ---- Multiple rules ----
 
-    /// 複数のタグを重ね掛けできる（DOpus と同じ）。並びはルールの定義順。
+    /// Multiple tags can be layered (the same as DOpus). The order is the definition order of the
+    /// rules.
     #[test]
     fn several_rules_can_stack_their_tags_on_one_item() {
         let rules = [
@@ -749,8 +809,9 @@ mod tests {
         assert_eq!(applied(&rules, "report.txt"), vec![tag("t1"), tag("t2")]);
     }
 
-    /// 同じタグを配るルールが 2 本あっても 1 つに畳む。畳まないとバッジが二重に描かれ、
-    /// 「タグ」列に同じ名前が 2 度出る。
+    /// Even if there are two rules handing out the same tag, they are folded into one. If not
+    /// folded, the badge would be drawn twice and the same name would appear twice in the "Tags"
+    /// column.
     #[test]
     fn two_rules_granting_the_same_tag_yield_it_once() {
         let rules = [
@@ -760,7 +821,8 @@ mod tests {
         assert_eq!(applied(&rules, "report.txt"), vec![tag("t1")]);
     }
 
-    /// 一致しない項目には何も配らない（`term` が空でないルールで `contains("")` に落ちない）。
+    /// Nothing is handed out to a non-matching item (it does not fall to `contains("")` for a rule
+    /// whose `term` is not empty).
     #[test]
     fn an_item_matching_nothing_gets_no_tag() {
         assert!(applied(&[rule("*.bak", "")], "report.txt").is_empty());
