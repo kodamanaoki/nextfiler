@@ -234,27 +234,18 @@ and both the layout and the hit test draw from it.
   For the details of the steps, see [listview.md](listview.md).
 - A lone letter key does not start an incremental search. It starts with `Shift+letter` (the modifier key can be changed
   with `[incremental_search]`. [Incremental search](../operations/incremental_search.md)).
-- The preview pane is a child window that embeds `PreviewHost`, and is opened and closed with `F3`. The preview's
-  display destination is only this pane (formerly the Quick Look popup (#40) laid the same host in a separate top-level window,
-  but #1531 unified it into this).
-- At the top edge of the pane there is a [Details | Preview] tab band (#1507). It is not a separate window but a display mode of `PreviewHost`, so the width, the divider, the theme, the DPI, the `Tab` cycle and the focus return when hiding are common to both tabs.
-  The rule of opening and closing is one: **if it is open showing the command's tab, close it; otherwise open it with that tab**
-  (`F3` is the preview tab, `toggle-info-pane` is the details tab. The pure function `side_pane_command`). A click on the tab band
-  and the command `switch-side-pane-tab` (#2611. No default key; disabled while closed) switch only the tab without
-  opening or closing (both through `PreviewController::select_tab`). While on the details tab, no preview-generation job is submitted
-  (one already in progress at the time of switching is also discarded).
-- The side pane can be moved to a floating separate window (#1443, `toggle-preview-window`. No default key).
-  It merely moves `PreviewHost` to the separate window, so the content (tabs, paging, slideshow, search, image operations) is the same as the right dock.
-  The separate window is always on top by default (`toggle-preview-window-topmost`), is shown inactive, and the focus stays on
-  the list. It is saved to `window.preview_floating`, `window.preview_window_topmost` (default `true`) and
-  `window.preview_window_bounds` (screen coordinates, physical px).
-- The content follows the active pane's selection. The entry points are 2 routes: **the movement of the cursor** (`ILVN_COMMAND_TARGET_CHANGED`) and
-  **the replacement of the list** (the fixing point of a folder move). The latter is needed because the former's notification is sent only on a difference of the display index,
-  and is not sent when the index before and after the move coincides, as with `IDM_NAV_UP` (#1569).
-  It redraws only when what is shown (a digest of multiple selection / a single file / folder information) changes,
-  so a re-enumeration of the same folder (F5, file watching) does not rebuild the preview.
+- The preview pane is a child window on the right edge that embeds `PreviewHost`, and is opened and closed with `F3`
+  ([preview_pane.md §2](preview_pane.md#2-showing-and-hiding)). The preview's display destination is only this pane
+  (formerly the Quick Look popup (#40) laid the same host in a separate top-level window, but #1531 unified it into this).
+- At the top edge of the pane there is a [Details | Preview] tab band (#1507). It is not a separate window but a display mode
+  of `PreviewHost`, so the width, the divider, the theme, the DPI, the `Tab` cycle and the focus return when hiding are common to both tabs.
+  The open / close rule and the tab switching are in [preview_pane.md §2](preview_pane.md#2-showing-and-hiding).
+- The side pane can be moved to a floating separate window (#1443, `toggle-preview-window`. No default key). While it is
+  floating the dock takes no width ([preview_pane.md §10](preview_pane.md#10-floating-window-1443)).
+- The content follows the active pane's selection, and redraws only when what is shown changes, so a re-enumeration of the same
+  folder (F5, file watching) does not rebuild the preview ([preview_pane.md §3](preview_pane.md#3-choosing-what-to-show)).
 
-> Detailed specifications: [ListView](listview.md) / [TreeView](treeview.md)
+> Detailed specifications: [ListView](listview.md) / [TreeView](treeview.md) / [Preview Pane](preview_pane.md)
 
 ### 2.5 Status bar
 

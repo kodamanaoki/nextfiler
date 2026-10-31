@@ -378,6 +378,7 @@ The following key operations are available when the folder tree has the focus.
   `should_handle_in_list_view()`. It therefore **takes none of the list's keys**: the `Ctrl+C` in the
   body (the EDIT default behavior) needs no binding, and the `/` of the search stands on its own,
   separate from the list's filter start.
+  What the preview shows and how each viewer behaves is specified in [preview_pane.md §11](../ui/preview_pane.md#11-keyboard-focus-and-mouse).
   - What this lane consumes in the body is `/` (only while text is displayed; opens the search), the
     `Escape` while the band is open, `Ctrl+A` (select all), and **`Ctrl+C` and `Escape` while a
     rectangle selection exists** (#2003). The rest is handed to the read-only EDIT's default

@@ -919,7 +919,7 @@ The implementation of `LocalFileSystem` is split into submodules by responsibili
 | `cloud_status_icons.rs` | Cloud connection state icons                               |
 | `date_time_field.rs`    | The date and time input field. Owner-draw, following the dark theme (split into model/renderer/state under `date_time_field/`) |
 | `pane.rs`               | Pane management                                            |
-| `preview_host.rs`       | The preview rendering host (renders the resolved preview content to a child window, #795). The COM calls of `IPreviewHandler` are made by `preview_host/handler_session.rs` on a dedicated STA thread per display, and are abandoned if there is no response (#1363) |
+| `preview_host.rs`       | The preview rendering host (renders the resolved preview content to a child window, #795). The COM calls of `IPreviewHandler` are made by `preview_host/handler_session.rs` on a dedicated STA thread per display, and are abandoned if there is no response (#1363). Details: [specs/ui/preview_pane.md](specs/ui/preview_pane.md) |
 | `tab_control.rs`        | The tab control (split into event_handler/renderer/state under `tab_control/`) |
 | `info_tip.rs`           | The info tip shown when hovering an item (#896)            |
 | `tooltip.rs`            | Per-rectangle tooltips (a thin wrapper of `TOOLTIPS_CLASS`) |

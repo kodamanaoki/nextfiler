@@ -3033,6 +3033,8 @@ excludes = ['\\*', 'L:\*', '*.iso']
   the settings dialog. A changed exclusion takes effect on the file currently displayed too,
   without selecting it again.
 
+The specification of the whole preview pane is in [preview_pane.md](../ui/preview_pane.md).
+
 Implementation: `src/domain/config.rs` (`PreviewConfig`, `AppConfig::preview_advance_across_folders`,
 `AppConfig::preview_slideshow_interval_secs`) · `src/application/preview_exclusion.rs`
 (interpreting the exclusions) ·
