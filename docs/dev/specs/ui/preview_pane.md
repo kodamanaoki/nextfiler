@@ -82,10 +82,14 @@ All callers merge into `PreviewController::update_for_selection(state, pane_inde
 
 | Caller | Why |
 | --- | --- |
-| `listview_notify_handler.rs` (`ILVN_COMMAND_TARGET_CHANGED`, `ILVN_GOT_FOCUS`) | The cursor or the marks moved |
+| `listview_notify_handler.rs` (`ILVN_COMMAND_TARGET_CHANGED`) | The cursor or the marks moved |
+| `listview_notify_handler.rs` (`ILVN_GOT_FOCUS`) | The focus moved to the other pane, whose selection summary did not change and so sends no notification |
 | `directory_listing_controller.rs` (the point where a folder move is committed, and the first streaming batch) | The list was replaced. The notification above carries only display indexes and does not fire when the index is the same before and after the move (`IDM_NAV_UP`, #1569) |
 | `archive_password_controller.rs` | A password was entered for the archive being shown |
 | `preview_advance_controller.rs` via `follow_cursor` | Stepping (#1408) and the slideshow (#2015) landed on a row |
+
+Inside the controller, `show`, `select_tab`, `restore_after_init` and `apply_config` also call
+it, and so does the slideshow when it switches the pane from the Details tab to the Preview tab.
 
 The function decides one value, `PreviewShown`, and **does nothing when it equals the previous
 value**. As a result, re-enumerating the same folder (`F5`, file watching) does not resubmit the
@@ -110,9 +114,12 @@ job, does not flash "Loading…", and keeps a manual encoding choice.
   leak into the other pane or another tab showing the same folder.
 - The details strip shows Type / Size / Modified / Attributes (and Encoding for text). It is built
   from the values the list already holds, without I/O.
-- The title of the floating window and the heading of the meta display pass through `safe_title`
+- The title of the floating window, the heading of the details strip, and the headings of the
+  file meta display and of the current-folder information pass through `safe_title`
   (`suspicious_name::display_safe` makes bidirectional control characters visible, #1987; see
-  [configuration.md](../operations/configuration.md)). The body is not passed through it.
+  [configuration.md](../operations/configuration.md)). The body is not passed through it. The
+  heading of a **subfolder** under the cursor (`show_folder_info`) is currently drawn from the raw
+  name and does not pass through it.
 
 ## 4. Choosing the kind of content
 
@@ -143,8 +150,9 @@ searched in this order: `HKCR\.ext\shellex\{…}` → `HKCR\<ProgID of .ext>\she
 | `TEXT_PREVIEW_FULL_LIMIT_BYTES` | 8 MiB, read only on "Load the Whole Text" | Truncated again; the note points to the viewer (`V`) |
 | `MAX_HANDLER_SPILL_BYTES` | 64 MiB of a virtual file written to a temporary file | `TooLarge` |
 
-Sizes are checked against the item's size first and again while reading (one byte past the limit
-is read), so a file system that reports no size is still bounded.
+Images and spills are checked against the item's size first; every kind is also bounded while
+reading (one byte past the limit is read), so a file system that reports no size, or a size that
+is smaller than the real data, is still bounded. Text has no size check before reading.
 
 The 256 KiB default must not be raised (#2002): putting the body into the EDIT costs about
 93 ms/MiB on the UI thread (measured: 32 ms at 256 KiB, 742 ms at 8 MiB), and that cost is paid
@@ -152,8 +160,11 @@ every time the selection moves.
 
 ### 4.2 Virtual files
 
-Images and text are read through `FileSystem::open_read`, so local files, cloud files and archive
-entries take the same path. An `IPreviewHandler` needs a real file: a local file is passed by its
+Images, text and spills are read through `FileSystem::open_read_bounded` with the limit plus one
+byte (`read_bounded`, #1091), so local files, cloud files and archive entries take the same path.
+`open_read` must not be used here: an archive's `open_read` extracts the whole entry before
+returning, so the limit has to reach the file system's entry point (test:
+`text_preview_reads_through_bounded_entry_point`). An `IPreviewHandler` needs a real file: a local file is passed by its
 own path; a virtual file (cloud, archive) is spilled to a temporary directory under the fixed name
 `preview.<ext>` (never the item name, which could contain `..\`). The temporary directory is
 dropped after the handler is unloaded.
@@ -190,7 +201,7 @@ update_for_selection ─► show_file ─► submit_preview ─► JobManager::r
 - `handle_preview_ready` drops any result whose `target` differs from the current generation.
 - Switching to a digest or to folder information calls `invalidate` (generation + cancellation)
   first, so a late result of the previous file cannot overwrite it.
-- If the job dies without returning a result (a panic on its dedicated lane), the controller builds
+- If the job dies without returning a result (a panic in the job), the controller builds
   the same `DecodeFailed` meta display from the remembered request (`dedicated_panic.rs::release_preview`,
   #2646).
 - `PREVIEW` is a `Dedicated` operation type (`job_manager.rs`): its completion is delivered only
@@ -223,9 +234,12 @@ keyboard or mouse input while a surrogate hangs.
   deadline, the pending request falls back without waiting.
 - The handler's process is never killed (an Office handler can share a process with a document the
   user has open).
+- Most handlers run in `prevhost.exe` or in their application's own process, so their crash does
+  not reach NextFiler.
 - **Not isolated**: an in-process handler without a surrogate runs inside NextFiler, so its crash
-  takes the program down; if it hangs while drawing, closing the window can wait on it, because the
-  holder is a child of the main window.
+  takes the program down. If it hangs while drawing, it can still be detached from the display, but
+  closing the window can wait on it, because the holder is a descendant of NextFiler's window (the
+  main window, or the floating window while floating).
 
 Tests: the pure `SessionTable` in `handler_session.rs`
 (`loading_session_times_out_and_quarantines_clsid`, `late_completion_after_timeout_is_disposed_and_lifts_quarantine`,
@@ -241,7 +255,8 @@ Detection (`decode_text_from`): BOM → valid UTF-8 → otherwise the **system A
 EUC-KR/UHC, Big5, Windows-874, Windows-1250 to 1258). The result appears in the Encoding row of the
 details strip.
 
-A manual choice (`preview-encoding`, right-click "Reopen with Encoding", #1361) offers Auto-detect
+A manual choice (`preview-encoding`, the right-click "Reopen with Encoding" or the same item of the
+View menu, #1361) offers Auto-detect
 plus `TextEncoding::MENU_CANDIDATES`: UTF-8, UTF-16LE, UTF-16BE, Shift_JIS, EUC-JP, ISO-2022-JP,
 GBK, EUC-KR, Big5, Windows-1251, Windows-1252. Re-decoding uses the raw bytes kept in
 `preview_text_source`, so **no file read happens**. The choice is valid only while that file is
@@ -252,7 +267,9 @@ shown; it is cleared when the target changes, and kept across "Load the Whole Te
 The body is a read-only `EDIT` (`text_body.rs`), so selection, `Ctrl+C`, scrolling, `PageUp` /
 `PageDown` / `Home` / `End` are Win32's own. `Ctrl+A` is sent explicitly (`NFPV_SELECT_ALL`),
 because a read-only EDIT does not implement it. A truncated body ends with `preview-truncated`
-(more can be loaded) or `preview-truncated-full` (the 8 MiB limit was reached).
+(more can be loaded) or `preview-truncated-full` (the 8 MiB limit was reached). "Load the Whole
+Text" is reached from the right-click, the same item of the View menu, and the command
+`preview-load-full`.
 
 The EDIT sends `WM_CTLCOLORSTATIC` (not `WM_CTLCOLOREDIT`) because it is read-only, so the host
 answers both. Only `DarkMode_Explorer` is applied, for the scroll bar.
@@ -289,13 +306,14 @@ right-click "Copy Selection", `preview-copy-text`) joins the rows with `\r\n`; w
   neither negative widths nor transforms. Changing the orientation returns to fit. Only the display
   changes; the file is never rewritten, and a new file starts unrotated.
 - **Copy** (`preview-copy-image`): `CF_DIB` in the orientation as seen, **composited onto white and
-  opaque** (most receivers read only BGR from a 32bpp DIB, so translucent areas would turn black).
+  opaque** (most receivers read only BGR from a 32bpp DIB, so translucent areas would turn black;
+  `CF_DIBV5` alone, which can carry alpha, could not be pasted into receivers that do not read V5).
 - Entry points: the image right-click menu (rotate left / right, flip horizontal / vertical, actual
   size, fit, copy), the commands `preview-rotate-left` / `-right`, `preview-flip-horizontal` /
   `-vertical`, `preview-actual-size`, `preview-fit`, `preview-copy-image`, and `[` / `]` while the
   preview has focus and shows an image. The key lane posts `NFPV_IMAGE_OP` and the command lane calls
-  `PreviewHost::apply_image_op`; both end in the same `apply_image_op`. These items are not in the
-  menu bar's View menu.
+  `PreviewHost::apply_image_op`; both end in the same `apply_image_op`. These image items are not in
+  the menu bar's View menu (unlike the encoding choice and "Load the Whole Text", §7).
 - Transparent images are drawn with `AlphaBlend` over the pane background.
 
 ## 9. Stepping, slideshow and exclusion
@@ -360,7 +378,8 @@ are never taken.
 
 A key that would do nothing is not consumed (#1379). Keys handled earlier by `GlobalKeyHandler`
 behave the same inside the preview: the focus-independent allow list (`F1`, `F3`, `F6`, and
-`preview-next` / `preview-prev` / `preview-slideshow` when bound to a key), `Tab`, and
+`preview-next` / `preview-prev` / `preview-slideshow` when bound to a function key `F1`–`F24`),
+`Tab`, and
 `Ctrl+{Insert, F4, PageUp, PageDown}` (`Ctrl+Insert` opens a new tab, not a copy). The details are in
 [keyboard.md](../operations/keyboard.md).
 
