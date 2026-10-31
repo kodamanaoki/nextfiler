@@ -154,3 +154,14 @@ When a concept is missing, add it here in the same PR that first needs it.
 | 付け替え | re-pointing | `TagKeyChange::Moved` | Moving an assignment from an old key to a new one. |
 | 照合キー | collation key | | A key built once from a name so that names compare by it instead of by their raw text. |
 | 相手 | counterpart | | The item with the same name in the other pane, in a folder comparison or folder sync. |
+| 昇格 | elevation | | Running a file operation with administrator rights after the UAC prompt, as the shell does for a protected location. |
+| 異常名 | abnormal name | `validation.rs` | A name the ordinary Win32 namespace rewrites or cannot reach, such as one with a trailing period or space (`dotdir.`); it is reached only through `\\?\`. |
+| 無人モード | unattended mode | | Running a transfer with a fixed conflict action (skip, overwrite, keep both, keep the newer) instead of asking per item. |
+| 捕捉 / 捕捉漏れ | capture / missed capture | `Uncaptured` | Recording, from the shell's Post callbacks, where each item of a transfer actually landed; a missed capture is an item whose callback did not arrive. |
+| 取りこぼし | miss | | An item a job meant to process but did not, reported apart from the items that failed. |
+| 顛末 | outcome | | How one item of a shell operation ended, decided from its last Post event. |
+| 一過性のネットワークエラー | transient network error | `is_transient_network_error` | A network failure that a retry after a short wait is expected to clear; reading and writing resume instead of failing. |
+| 瞬断 | momentary drop | | A network connection that drops for a moment and comes back, the typical cause of a transient network error. |
+| 書き口 | writer | `ExtractOutput` | The one object through which extraction writes a file, resuming at the acknowledged position after a transient network error. The counterpart of the *reader*. |
+| 単一ルート | single root | `SingleRootProbe` | An archive whose entries all sit under one top-level folder, which extraction can strip. |
+| 取得コピー | fetched copy | `fetched_copy_zone` | The local temporary copy of a remote file made so that an application can open it. |
