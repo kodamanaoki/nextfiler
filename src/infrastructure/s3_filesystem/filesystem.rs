@@ -878,8 +878,8 @@ impl WritableFileSystem for S3FileSystem {
 
     /// Removes one empty directory (#2029).
     ///
-    /// S3 has no directories, and a folder is expressed by the marker key (the 0 bytes of `key/`)
-    /// + `CommonPrefixes`. The `DeleteObject` of the marker touches no children at all, so nothing
+    /// S3 has no directories, and a folder is expressed by the marker key (the 0 bytes of
+    /// `key/`) + `CommonPrefixes`. The `DeleteObject` of the marker touches no children at all, so nothing
     /// is lost even if a race gets in between the check and the deletion — the contract's "fails
     /// if not empty" is satisfied by the one round trip of checking (listing what is below).
     fn remove_empty_dir(
