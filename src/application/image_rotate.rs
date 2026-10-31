@@ -1,44 +1,51 @@
-//! 画像ファイルそのものの回転（#2016）の型と純粋な規則。
+//! Types and pure rules for rotating the image file itself (#2016).
 //!
-//! プレビュー内の回転（#1488）は表示だけを変える。こちらは実ファイルの画素を回して書き戻す。
-//! 実装は `infrastructure::image_rotate`（WIC）で、ここには Win32 の型を持ち込まない。ジョブ
-//! （`application`）は [`ImageRotator`] だけを知り、具体実装は `presentation` が注入する
-//! （署名検証 `file_signature` と同じ形）。テストがスタブを差し込めるのもこの分離による。
+//! The rotation within the preview (#1488) changes only the display. This one rotates the pixels of
+//! the real file and writes them back. The implementation is `infrastructure::image_rotate` (WIC),
+//! and no Win32 types are brought in here. The job (`application`) knows only [`ImageRotator`], and
+//! the concrete implementation is injected by `presentation` (the same form as the signature
+//! verification `file_signature`). That tests can plug in a stub is also owed to this separation.
 //!
-//! # JPEG は無劣化で回せるときだけ黙って回す
+//! # JPEG is silently rotated only when it can be rotated losslessly
 //!
-//! WIC の JPEG エンコーダーは `BitmapTransform` を指定すると DCT 係数のまま回す（往復で画素が
-//! 完全に一致する。#2016 で実測）。ただし**寸法が MCU の倍数でないと、何も言わずに再エンコード
-//! へ落ちる**（往復で画素値が最大 73 ずれた）。どちらに落ちたかは結果から判別できないので、
-//! 先に [`JpegLayout`] で判定し、無劣化で回せないものには触らずに [`RotateResult::NeedsReencode`]
-//! を返す。再エンコードは利用者が確かめてから [`RotateMode::AllowReencode`] で頼む。
+//! The JPEG encoder of WIC rotates as DCT coefficients when `BitmapTransform` is specified (a round
+//! trip matches the pixels exactly. Measured in #2016). However, **if the dimensions are not a
+//! multiple of the MCU, it silently falls to re-encoding** (pixel values deviated by up to 73 in a
+//! round trip). Which one it fell to cannot be told from the result, so it is first judged with
+//! [`JpegLayout`], and for one that cannot be rotated losslessly it is not touched and
+//! [`RotateResult::NeedsReencode`] is returned. The user confirms and then asks for re-encoding
+//! with [`RotateMode::AllowReencode`].
 //!
-//! 条件は jpegtran と同じで、右回転（時計回り）は**高さ**、左回転は**幅**が MCU の倍数で
-//! あること（160×97 / 161×96 / 161×97 の往復で実測）。無劣化の回転の逆も無劣化なので、
-//! 右へ回せたものは左へ回して元の画素へ戻る——Undo を逆回転で表せる根拠はここにある。
+//! The condition is the same as jpegtran: a right rotation (clockwise) requires the **height**, and
+//! a left rotation the **width**, to be a multiple of the MCU (measured with round trips of 160×97
+//! / 161×96 / 161×97). The inverse of a lossless rotation is also lossless, so what was rotated
+//! right returns to the original pixels when rotated left — this is the basis for expressing Undo
+//! as the reverse rotation.
 //!
-//! # EXIF Orientation はそのまま残す
+//! # The EXIF Orientation is left as it is
 //!
-//! 画素を回し、タグは書き換えない。タグを読むビューアーでの見え方は「タグの変換 ∘ 画素」で、
-//! 回転どうしは可換なので、タグが回転（1/3/6/8）なら画素を回した向きのまま見える。タグが鏡像
-//! （2/4/5/7）のときは鏡像と回転が反可換（`H ∘ R = R⁻¹ ∘ H`）なので、**逆向きに**回すと利用者の
-//! 見ている絵が頼んだ向きに回る（[`QuarterTurn::under_orientation`]）。
+//! The pixels are rotated and the tag is not rewritten. How it looks in a viewer that reads the tag
+//! is "the transformation of the tag ∘ the pixels", and rotations commute with each other, so if
+//! the tag is a rotation (1/3/6/8) it looks in the direction the pixels were rotated. When the tag
+//! is a mirror (2/4/5/7), a mirror and a rotation anticommute (`H ∘ R = R⁻¹ ∘ H`), so rotating **in
+//! the opposite direction** makes the picture the user is seeing rotate in the requested direction
+//! ([`QuarterTurn::under_orientation`]).
 
 use crate::domain::error::AppError;
 use crate::domain::file_system::{FileItem, FileType};
 use std::path::Path;
 
-/// 四半回転の向き。
+/// The direction of a quarter turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QuarterTurn {
-    /// 時計回り（右回転）。
+    /// Clockwise (right rotation).
     Clockwise,
-    /// 反時計回り（左回転）。
+    /// Counterclockwise (left rotation).
     CounterClockwise,
 }
 
 impl QuarterTurn {
-    /// 逆向き。Undo はこの向きで同じ項目を回す。
+    /// The opposite direction. Undo rotates the same item in this direction.
     pub fn inverse(self) -> Self {
         match self {
             Self::Clockwise => Self::CounterClockwise,
@@ -46,8 +53,10 @@ impl QuarterTurn {
         }
     }
 
-    /// EXIF Orientation の値 `orientation` を持つ画像で、見えている絵を `self` の向きへ回すために
-    /// 画素を回す向き。鏡像のタグ（2/4/5/7）なら逆向き、それ以外（1/3/6/8・不正値・無し）はそのまま。
+    /// For an image with the EXIF Orientation value `orientation`, the direction in which to rotate
+    /// the pixels in order to rotate the picture being seen to the direction of `self`. For a
+    /// mirror tag (2/4/5/7) it is the opposite direction, and otherwise (1/3/6/8, an invalid value,
+    /// none) it is as is.
     pub fn under_orientation(self, orientation: Option<u16>) -> Self {
         match orientation {
             Some(2 | 4 | 5 | 7) => self.inverse(),
@@ -56,31 +65,35 @@ impl QuarterTurn {
     }
 }
 
-/// 無劣化で回せない画像をどうするか。
+/// What to do with an image that cannot be rotated losslessly.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RotateMode {
-    /// 無劣化で回せるものだけ回す。回せない JPEG には触らず [`RotateResult::NeedsReencode`]。
+    /// Rotate only what can be rotated losslessly. A JPEG that cannot be rotated is not touched and
+    /// [`RotateResult::NeedsReencode`] is returned.
     LosslessOnly,
-    /// 無劣化で回せない JPEG を再エンコードして回す（画質がわずかに落ちる）。
+    /// Re-encode and rotate a JPEG that cannot be rotated losslessly (the image quality drops
+    /// slightly).
     AllowReencode,
 }
 
-/// 1 ファイルの回転の結果。失敗は `Err` で返す。
+/// The result of rotating one file. A failure is returned as `Err`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RotateResult {
-    /// 回した。`reencoded` は JPEG を再エンコードしたか（`AllowReencode` でだけ真になる）。
+    /// Rotated. `reencoded` is whether a JPEG was re-encoded (true only with `AllowReencode`).
     Rotated { reencoded: bool },
-    /// 無劣化では回せない JPEG で、`LosslessOnly` だったので触らなかった。
+    /// A JPEG that cannot be rotated losslessly, and it was `LosslessOnly` so it was not touched.
     NeedsReencode,
-    /// 回転を書き戻せない形式（GIF・TIFF・WebP・HEIC など）。触らなかった。
+    /// A format whose rotation cannot be written back (GIF, TIFF, WebP, HEIC, etc.). Not touched.
     Unsupported,
 }
 
-/// 画像ファイルを回して書き戻す依頼口。実装は `infrastructure::image_rotate::WicImageRotator`。
+/// The request port that rotates an image file and writes it back. The implementation is
+/// `infrastructure::image_rotate::WicImageRotator`.
 ///
-/// **ローカルの実ファイル限定**（WIC と `ReplaceFileW` が実ファイルパスを要求する）。判定は
-/// 呼び出し側が場所で済ませてからジョブを投げる。失敗したときは元のファイルを 1 バイトも
-/// 変えない（新しい中身を一時ファイルへ書き上げてから原子的に置き換える）。
+/// **Local real files only** (WIC and `ReplaceFileW` require a real file path). The decision is
+/// settled by the caller by location before throwing the job. On failure, the original file is not
+/// changed by a single byte (the new content is written up to a temporary file and then replaced
+/// atomically).
 pub trait ImageRotator: Send + Sync {
     fn rotate(
         &self,
@@ -90,10 +103,12 @@ pub trait ImageRotator: Send + Sync {
     ) -> Result<RotateResult, AppError>;
 }
 
-/// 回転の対象にする拡張子（小文字）。WIC が標準で書き戻せる、単一フレームの形式に限る。
+/// The extensions (lowercase) made the target of rotation. Limited to single-frame formats that WIC
+/// can write back by default.
 const SUPPORTED_EXTENSIONS: &[&str] = &["jpg", "jpeg", "jpe", "jfif", "png", "bmp"];
 
-/// 名前の拡張子から、回転の対象になりうる画像か。中身が本当にその形式かはジョブが確かめる。
+/// Whether it is an image that could be a target of rotation, from the extension of the name.
+/// Whether the content really is that format is confirmed by the job.
 pub fn is_rotatable_image_name(name: &str) -> bool {
     Path::new(name)
         .extension()
@@ -105,26 +120,30 @@ pub fn is_rotatable_image_name(name: &str) -> bool {
         })
 }
 
-/// 回さずに断るリンクか。シンボリックリンクと、中身を透過的に読めない（不透明な）リパース
-/// ポイントだけ（[`FileItem::is_opaque_reparse_point`]）。
+/// A link that is refused without rotating. Only symbolic links and reparse points whose content
+/// cannot be read transparently (opaque) ([`FileItem::is_opaque_reparse_point`]).
 ///
-/// 書き戻しの `ReplaceFileW` はリンクそのものを通常のファイルへ置き換えるので、リンクは回さない。
-/// ただし重複除去（`0x80000013`）・WOF・Cloud Files のように担当フィルターが実体として見せる
-/// タグは普通のファイルとして回す——リパース属性だけで断ると、重複除去ボリュームや SMB 共有の
-/// JPEG が回せなくなる（PR#2741 レビュー P2）。コマンドの入口（選択の判定）と回転器（実行時の
-/// 判定）が同じこの 1 つで決める。
+/// The `ReplaceFileW` of the write-back replaces the link itself with a normal file, so a link is
+/// not rotated. However, a tag that the responsible filter presents as a real entity, such as
+/// deduplication (`0x80000013`), WOF, and Cloud Files, is rotated as a normal file — if refused by
+/// the reparse attribute alone, JPEGs on deduplication volumes and SMB shares could no longer be
+/// rotated (PR#2741 review P2). The entry of the command (the decision of the selection) and the
+/// rotator (the decision at execution time) decide with this one.
 pub fn is_unrotatable_link(item: &FileItem) -> bool {
     item.file_type == FileType::Symlink || item.is_opaque_reparse_point()
 }
 
-/// WIC が「フレーム」として見せない付随の画像を持つか。持つなら回さない（[`RotateResult::Unsupported`]）。
+/// Whether it has an accompanying image that WIC does not present as a "frame". If it has, it is
+/// not rotated ([`RotateResult::Unsupported`]).
 ///
-/// 書き戻しはエンコーダーが一から組み立てるストリームなので、WIC のフレーム数（1）に現れない
-/// データは失われる（セルフレビュー H1）:
+/// The write-back is a stream that the encoder assembles from scratch, so data that does not appear
+/// in the WIC frame count (1) is lost (self-review H1):
 ///
-/// - **JPEG の MPF**（APP2 の `MPF\0`）。Ultra HDR のゲインマップ・MPO の別視点が EOI の後ろに
-///   連結されていて、MPF がその位置を指す。回すと付随の画像が消え、Undo でも戻らない。
-/// - **APNG**（IDAT より前の `acTL`）。WIC の PNG デコーダーはアニメーションのフレームを列挙しない。
+/// - **MPF of JPEG** (the `MPF\0` of APP2). The gain map of Ultra HDR or another viewpoint of MPO
+///   is concatenated after the EOI, and the MPF points at that position. Rotating erases the
+///   accompanying image, and Undo does not bring it back.
+/// - **APNG** (`acTL` before IDAT). The PNG decoder of WIC does not enumerate the frames of the
+///   animation.
 pub fn carries_extra_images(bytes: &[u8]) -> bool {
     if bytes.starts_with(&[0xFF, 0xD8]) {
         return jpeg_has_mpf(bytes);
@@ -136,7 +155,7 @@ pub fn carries_extra_images(bytes: &[u8]) -> bool {
     false
 }
 
-/// SOS より前に `MPF\0` で始まる APP2 があるか。
+/// Whether there is an APP2 starting with `MPF\0` before the SOS.
 fn jpeg_has_mpf(bytes: &[u8]) -> bool {
     let mut i = 2;
     loop {
@@ -173,7 +192,7 @@ fn jpeg_has_mpf(bytes: &[u8]) -> bool {
     }
 }
 
-/// IDAT より前に `acTL` があるか（シグネチャの後ろのチャンク列を渡す）。
+/// Whether there is an `acTL` before the IDAT (pass the chunk sequence after the signature).
 fn png_is_animated(chunks: &[u8]) -> bool {
     let mut i = 0;
     while let Some(header) = chunks.get(i..i + 8) {
@@ -191,19 +210,22 @@ fn png_is_animated(chunks: &[u8]) -> bool {
     false
 }
 
-/// JPEG のフレームヘッダー（SOF）から読んだ寸法と MCU。
+/// The dimensions and the MCU read from the frame header (SOF) of a JPEG.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct JpegLayout {
     pub width: u32,
     pub height: u32,
-    /// MCU の幅（画素）。成分の水平サンプリング係数の最大 × 8。
+    /// The width of the MCU (pixels). The maximum of the horizontal sampling factors of the
+    /// components × 8.
     pub mcu_width: u32,
-    /// MCU の高さ（画素）。成分の垂直サンプリング係数の最大 × 8。
+    /// The height of the MCU (pixels). The maximum of the vertical sampling factors of the
+    /// components × 8.
     pub mcu_height: u32,
 }
 
 impl JpegLayout {
-    /// `turn` の向きへ無劣化で回せるか。右回転は高さ、左回転は幅が MCU の倍数であること。
+    /// Whether it can be rotated losslessly in the direction of `turn`. A right rotation requires
+    /// the height, and a left rotation the width, to be a multiple of the MCU.
     pub fn lossless(&self, turn: QuarterTurn) -> bool {
         match turn {
             QuarterTurn::Clockwise => self.height.is_multiple_of(self.mcu_height),
@@ -212,15 +234,15 @@ impl JpegLayout {
     }
 }
 
-/// JPEG のバイト列から最初のフレームヘッダーを読む。JPEG でない・壊れている・寸法が 0
-/// （DNL で後から決まる形）なら `None`。
+/// Reads the first frame header from the byte sequence of a JPEG. `None` if it is not a JPEG, it is
+/// broken, or the dimension is 0 (a form decided later by DNL).
 pub fn parse_jpeg_layout(bytes: &[u8]) -> Option<JpegLayout> {
     if bytes.get(..2)? != [0xFF, 0xD8] {
         return None;
     }
     let mut i = 2;
     loop {
-        // マーカーの前の詰め物（0xFF の連続）を飛ばす。
+        // Skip the padding before the marker (a run of 0xFF).
         while *bytes.get(i)? != 0xFF {
             i += 1;
         }
@@ -230,9 +252,9 @@ pub fn parse_jpeg_layout(bytes: &[u8]) -> Option<JpegLayout> {
         let marker = *bytes.get(i)?;
         i += 1;
         match marker {
-            // 長さを持たない単独マーカー（RSTn・TEM）。
+            // A standalone marker that has no length (RSTn, TEM).
             0xD0..=0xD7 | 0x01 => continue,
-            // 画像の終わり・スキャンの始まりまでにフレームヘッダーが無い。
+            // There is no frame header before the end of the image / the start of the scan.
             0xD9 | 0xDA => return None,
             _ => {}
         }
@@ -241,7 +263,8 @@ pub fn parse_jpeg_layout(bytes: &[u8]) -> Option<JpegLayout> {
             return None;
         }
         let body = bytes.get(i + 2..i + len)?;
-        // SOF0〜SOF15。ただし DHT（C4）・JPG（C8）・DAC（CC）は同じ帯にある別物。
+        // SOF0 to SOF15. However, DHT (C4), JPG (C8), and DAC (CC) are different things in the same
+        // band.
         if (0xC0..=0xCF).contains(&marker) && !matches!(marker, 0xC4 | 0xC8 | 0xCC) {
             return frame_layout(body);
         }
@@ -249,7 +272,8 @@ pub fn parse_jpeg_layout(bytes: &[u8]) -> Option<JpegLayout> {
     }
 }
 
-/// SOF の本体（精度・高さ・幅・成分数・成分ごとの [id, 係数, 量子化表]）から寸法と MCU を出す。
+/// Derives the dimensions and the MCU from the body of an SOF (precision, height, width, number of
+/// components, and per component [id, factor, quantization table]).
 fn frame_layout(body: &[u8]) -> Option<JpegLayout> {
     let height = u16::from_be_bytes([*body.get(1)?, *body.get(2)?]) as u32;
     let width = u16::from_be_bytes([*body.get(3)?, *body.get(4)?]) as u32;
@@ -267,7 +291,8 @@ fn frame_layout(body: &[u8]) -> Option<JpegLayout> {
         h_max = h_max.max(h);
         v_max = v_max.max(v);
     }
-    // 成分が 1 つのときは係数に関係なく 8×8 のブロック単位（非インターリーブ）。
+    // When there is one component, it is in units of 8×8 blocks regardless of the factor
+    // (non-interleaved).
     if components == 1 {
         (h_max, v_max) = (1, 1);
     }
@@ -283,7 +308,7 @@ fn frame_layout(body: &[u8]) -> Option<JpegLayout> {
 mod tests {
     use super::*;
 
-    /// SOI + APP0（ダミー）+ SOF0 + SOS の最小の並び。
+    /// The minimal sequence of SOI + APP0 (dummy) + SOF0 + SOS.
     fn jpeg_with_sof(marker: u8, w: u16, h: u16, comps: &[u8]) -> Vec<u8> {
         let mut v = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x04, 0xAA, 0xBB];
         let len = 2 + 6 + comps.len() * 3;
@@ -311,17 +336,17 @@ mod tests {
         assert_eq!(
             (l.mcu_width, l.mcu_height),
             (8, 8),
-            "4:4:4・プログレッシブの SOF2"
+            "SOF2 of 4:4:4 and progressive"
         );
         let l = parse_jpeg_layout(&jpeg_with_sof(0xC0, 100, 50, &[0x22])).unwrap();
         assert_eq!(
             (l.mcu_width, l.mcu_height),
             (8, 8),
-            "グレースケールは係数に関係なく 8"
+            "Grayscale is 8 regardless of the factor"
         );
     }
 
-    /// DHT（C4）は SOF の帯にあるがフレームヘッダーではない。読み飛ばして本物の SOF を拾う。
+    /// DHT (C4) is in the band of SOF but is not a frame header. Skip it and pick up the real SOF.
     #[test]
     fn dht_in_the_sof_band_is_skipped() {
         let mut v = vec![0xFF, 0xD8, 0xFF, 0xC4, 0x00, 0x03, 0x00];
@@ -335,10 +360,11 @@ mod tests {
         assert_eq!(parse_jpeg_layout(b"\x89PNG\r\n\x1a\n"), None);
         assert_eq!(parse_jpeg_layout(&[0xFF, 0xD8, 0xFF]), None);
         let v = jpeg_with_sof(0xC0, 0, 16, &[0x11]);
-        assert_eq!(parse_jpeg_layout(&v), None, "高さ 0（DNL）は判定しない");
+        assert_eq!(parse_jpeg_layout(&v), None, "Height 0 (DNL) is not judged");
     }
 
-    /// 右回転は高さ、左回転は幅だけを見る（160×97 / 161×96 の往復で実測した規則）。
+    /// A right rotation looks only at the height, and a left rotation only at the width (the rule
+    /// measured with round trips of 160×97 / 161×96).
     #[test]
     fn lossless_depends_on_the_turn() {
         let l = |w, h| JpegLayout {
@@ -372,8 +398,8 @@ mod tests {
         }
     }
 
-    /// 落ちる条件: MPF を持つ JPEG・APNG を回してしまう（付随の画像が消える）／MPF でない
-    /// APP2（ICC プロファイル）や普通の PNG まで断る。
+    /// Condition to fail: rotating a JPEG that has an MPF / an APNG (the accompanying image is
+    /// lost) / refusing even an APP2 that is not an MPF (an ICC profile) or an ordinary PNG.
     #[test]
     fn extra_images_are_detected_for_mpf_jpeg_and_apng() {
         let app2 = |payload: &[u8]| {
@@ -421,8 +447,8 @@ mod tests {
         assert!(!carries_extra_images(b"BM not checked"));
     }
 
-    /// 落ちる条件: 透過的なタグ（重複除去・Cloud Files）までリンクとして断る／シンボリック
-    /// リンク・名前代理・タグ不明のリパースを通す。
+    /// Condition to fail: refusing even a transparent tag (deduplication, Cloud Files) as a link /
+    /// letting through a symbolic link, a name surrogate, or a reparse of unknown tag.
     #[test]
     fn only_symlinks_and_opaque_reparse_points_are_unrotatable() {
         const REPARSE: u32 = 0x400;
