@@ -61,7 +61,7 @@ fn header_safe_json_escapes_non_ascii() {
     let s = header_safe_json(&v);
     // Everything is converted to ASCII and can be put into reqwest's HeaderValue
     assert!(s.is_ascii(), "output must be ASCII-only, got: {}", s);
-    // `日` = U+65E5 is escaped to `日`
+    // `日` = U+65E5 is escaped to `\u65e5`
     assert!(s.contains("\\u65e5"), "got: {}", s);
     assert!(!s.contains('日'));
     // The structure and the ASCII part of the path are preserved
